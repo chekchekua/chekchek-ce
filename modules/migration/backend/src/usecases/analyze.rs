@@ -3,16 +3,16 @@
 //! рахунку», also the account, the period, the organization, the levels and the indicators. It only
 //! reads.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use super::{LevelChoice, SheetChoice};
 use crate::access::PROCESSOR;
 use crate::request::{Options, Request, decode_files};
 use crate::sheet::SheetOverride;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct AnalyzeInput {
         org: ["required", "uuid"],
@@ -40,23 +40,23 @@ impl Query for Analyze {
         "Розпізнавання файлів BAS / 1С: формат, кодування, вид таблиці, колонки";
     /// Reading the processor's screen takes its `VIEW`.
     const ACCESS: Access = Access::processor(PROCESSOR, ProcAction::View);
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["migration.preview"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = crate::request::Files<AnalyzeInput>;
     type Output = crate::run::Analysis;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         crate::request::Files(input): crate::request::Files<AnalyzeInput>,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<crate::run::Analysis> {
         crate::run::organization(ctx, &input.org)?;
         let files: Vec<(String, String)> = input

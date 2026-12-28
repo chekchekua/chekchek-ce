@@ -12,25 +12,27 @@ pub mod print {
 use std::collections::BTreeMap;
 
 use crate::rules::notices::ClosingNotice;
-use engine::acc;
-use engine::core_catalogs::{ContractData, SALE_CONTRACTS};
-use engine::document::Phase;
-use engine::kinds::{Contract, Counterparty};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{ContractData, SALE_CONTRACTS};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::gl::SubcontoKey;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::aging::Debtor;
+use module_sdk_ledger::typed::{
     Account, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, Kind, Ref, TypedRow,
 };
 
-use super::common::posted;
-use crate::domain::receivables::ReserveArticle;
-use crate::model::MODULE;
+use super::common::{form_rows, posted};
+use crate::domain::receivables::{BUYER_ACCOUNTS, RECEIVABLE_GROUPS, ReserveArticle};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Оцінка сумнівної дебіторської заборгованості».
     pub DoubtfulDebtAssessment = "closing.doubtful_debt_assessment"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     DoubtfulDebtAssessment => header = AssessmentHeader, tables = AssessmentTables, totals = AssessmentTotals
 );
 
@@ -71,7 +73,7 @@ pub struct DebtRow {
     /// The debtor: the party of the row whose receivable is assessed.
     #[field(
         label = "Дебітор",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::DEBTOR, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -97,14 +99,15 @@ pub struct DebtRow {
 /// The choice of a row's account: a current receivable (34, 36, 37), a sub-account. The invariants
 /// of [`DoubtfulDebtAssessment`] reject 371, 378, 379 ([`ReserveArticle::of`]).
 pub(crate) fn receivable_account(f: FieldMeta) -> FieldMeta {
-    f.choice(ChoiceParam::values("$account", &["34", "36", "37"]).message(CURRENT_RECEIVABLES))
+    f.choice(ChoiceParam::values("$account", RECEIVABLE_GROUPS).message(CURRENT_RECEIVABLES))
         .choice(
             ChoiceParam::value("$leaf", json!(true))
                 .message("рахунок {value} має субрахунки — оберіть субрахунок"),
         )
 }
 
-/// The choice of a row's contract: the debtor's contracts, sale contracts by default.
+/// The choice of a row's contract: the debtor's contracts, sale contracts by default for a debt of
+/// a buyer.
 fn debt_contract(f: FieldMeta) -> FieldMeta {
     let c = ContractData::F;
     f.choice(
@@ -114,19 +117,20 @@ fn debt_contract(f: FieldMeta) -> FieldMeta {
     .choice(
         ChoiceParam::values(c.kind.name(), SALE_CONTRACTS)
             .soft()
+            .when(Condition::field_in(DebtRow::F.account, BUYER_ACCOUNTS))
             .message("договір «{value}» має вид «{actual}»: дебіторську заборгованість покупця зазвичай обліковують за договором продажу"),
     )
     .auto_fill()
 }
 
 /// The table parts of the act: the assessed debts and the commission that signs it (the
-/// organization's employee records, `engine::people::CommissionMember`).
+/// organization's employee records, `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct AssessmentTables {
     #[table(label = DEBTS_LABEL)]
     pub debts: Vec<DebtRow>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// The totals of `recalc` (no key shown as is).
@@ -141,10 +145,10 @@ pub struct AssessmentTotals {
 /// The debit balance of a row's account for its debtor (and contract) on `at`; zero for a row
 /// without a debtor or with an account that is not in the chart.
 ///
-/// A bounded read of one object of the account ([`engine::gl::SubcontoKey`]: the debtor, the
-/// contract).
+/// A bounded read of one object of the account ([`module_sdk_ledger::gl::SubcontoKey`]: the debtor,
+/// the contract).
 fn balance_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     account: Option<&Account>,
     counterparty: Option<Ref<Counterparty>>,
@@ -157,7 +161,7 @@ fn balance_of(
     if ctx.account(account.code())?.is_none() {
         return Ok(Amount::ZERO);
     }
-    let mut key = engine::gl::SubcontoKey::new(account.code(), cp.id());
+    let mut key = SubcontoKey::new(account.code(), cp.id());
     if let Some(c) = contract {
         key = key.sub2(c.id());
     }
@@ -181,13 +185,15 @@ impl DocumentType for DoubtfulDebtAssessment {
         .tables_of::<AssessmentTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = MomentBound::end_of_day(doc.date);
         let org = doc.org;
         let table = AssessmentTables::F.debts;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let rows = doc.table_draft(table).value;
+        let rows = form_rows(doc, table);
         let mut total = Amount::ZERO;
         let mut doubtful = Amount::ZERO;
         for (row, r) in doc.rows_mut(table.name()).iter_mut().zip(&rows) {
@@ -215,7 +221,7 @@ impl DocumentType for DoubtfulDebtAssessment {
     /// the gap is not discovered at year end.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -268,32 +274,30 @@ pub fn fill_assessment(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
     let table = AssessmentTables::F.debts;
     let f = DebtRow::F;
     // A row without an account matches no debtor of the reserve base.
-    let present: std::collections::HashSet<(Option<String>, Option<Id>, Option<Id>)> = doc
-        .table_draft(table)
-        // saturate(input): `fill_assessment` reads the input of a form, card or draft before it is
-        // saved; the generic save check names a malformed field
-        .value
-        .iter()
-        .map(|r| {
-            (
-                r.account.as_ref().map(|a| a.code().to_string()),
-                r.counterparty.map(|c| c.id()),
-                r.contract.map(|c| c.id()),
-            )
-        })
-        .collect();
+    let present: std::collections::HashSet<(Option<String>, Option<Id>, Option<Id>)> =
+        form_rows(doc, table)
+            .iter()
+            .map(|r| {
+                (
+                    r.account.as_ref().map(|a| a.code().to_string()),
+                    r.counterparty.map(|c| c.id()),
+                    r.contract.map(|c| c.id()),
+                )
+            })
+            .collect();
     let names = ctx.names();
     // (the name of the debtor, the account, the debtor, the contract)
     let mut missing: Vec<MissingRow> = Vec::new();
     for (r, _) in base {
-        let engine::settlements::aging::Debtor::Counterparty(cp) = r.debtor else {
+        let Debtor::Counterparty(cp) = r.debtor else {
             continue;
         };
         if !r.balance.is_positive() {
             continue;
         }
-        let contract = engine::stored_id(r.contract.as_deref(), "аналітика «Договір» проводки")?
-            .map(Ref::<Contract>::new);
+        let contract =
+            module_sdk_ledger::stored_id(r.contract.as_deref(), "аналітика «Договір» проводки")?
+                .map(Ref::<Contract>::new);
         let key = (
             Some(r.account.clone()),
             Some(cp.id()),
@@ -314,7 +318,7 @@ pub fn fill_assessment(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
     let rows = doc.tables.entry(table.name().to_string()).or_default();
     for (_, account, cp, contract) in missing {
         let mut row = Row::new();
-        row.write(f.account, engine::typed::Account::parse(&account, &chart)?);
+        row.write(f.account, Account::parse(&account, &chart)?);
         row.write(f.counterparty, cp);
         if let Some(c) = contract {
             row.write(f.contract, c);
@@ -356,20 +360,20 @@ pub fn assessed_amounts(
 }
 
 /// The structural invariants of «Оцінка сумнівної дебіторської заборгованості»
-/// (`engine::typed::DocInvariants`): the debtors are on the accounts of the reserve, each listed
-/// once per contract, and the doubtful amount is not negative and not above the debt (П(С)БО 10
-/// п. 8). The pipeline runs them on posting together with the generic checks and reports all errors
-/// together (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): the debtors are on the accounts of the reserve,
+/// each listed once per contract, and the doubtful amount is not negative and not above the debt
+/// (П(С)БО 10 п. 8). The pipeline runs them on posting together with the generic checks and reports
+/// all errors together (1001).
 impl DocInvariants for DoubtfulDebtAssessment {
     type Reading = DocDraft<DoubtfulDebtAssessment>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             AssessmentTables::F.commission,
             &doc.tables.commission,
             // The document has no materially responsible person.
@@ -432,8 +436,8 @@ impl DocInvariants for DoubtfulDebtAssessment {
                     f.amount,
                     format!(
                         "сумнівна заборгованість {} більша за заборгованість дебітора {} на дату оцінки (НП(С)БО 10 п. 8: резерв не перевищує заборгованість)",
-                        kernel::format_amount_ua(amount),
-                        kernel::format_amount_ua(balance.max_of(Amount::ZERO))
+                        module_sdk_ledger::kernel::format_amount_ua(amount),
+                        module_sdk_ledger::kernel::format_amount_ua(balance.max_of(Amount::ZERO))
                     ),
                 ));
             }
@@ -445,7 +449,6 @@ impl DocInvariants for DoubtfulDebtAssessment {
 /// Registers the document type with its invariants and its print form.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(DoubtfulDebtAssessment)
-        .place(MODULE, 30)
         .print(print::doubtful_debt_assessment_act::DoubtfulAssessmentAct)
         .typed::<DoubtfulDebtAssessment>()
         .invariants();

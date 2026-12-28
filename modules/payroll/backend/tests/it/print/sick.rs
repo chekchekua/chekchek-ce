@@ -1,8 +1,10 @@
 //! «Розрахунок допомоги по тимчасовій непрацездатності».
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{
+    assert_text, document_source, render_checked, render_document,
+};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, document_source, render_checked, render_document};
 
 use super::common::*;
 

@@ -129,9 +129,6 @@ pub fn options_of(kind: OrgKind, at_state_registration: bool) -> SetupTaxOptions
     ]
     .into_iter()
     .filter(|s| OrgTax::of_parts(kind, *s, None, false, None).is_ok())
-    // The general system of a ФОП is not created by the wizard yet: its status is entered by the
-    // document «Податковий статус» (engine/docs/help «Обмеження»).
-    .filter(|s| !(kind == OrgKind::Fop && *s == OrgTaxSystem::General))
     .map(|system| {
         let mut rates = Vec::new();
         let mut rates_refusal = None;
@@ -279,12 +276,13 @@ mod tests {
         assert_eq!(codes(&legal), ["GENERAL", "SINGLE_3"]);
         assert!(legal.diia_city_refusal.is_none());
         let fop = options_of(OrgKind::Fop, false);
-        assert_eq!(codes(&fop), ["SINGLE_3", "SINGLE_2", "SINGLE_1"]);
+        assert_eq!(codes(&fop), ["GENERAL", "SINGLE_3", "SINGLE_2", "SINGLE_1"]);
+        assert!(fop.systems[0].vat_choice, "ст. 177, 181 ПКУ: VAT apart");
         assert!(fop.diia_city_refusal.is_some());
-        let g1 = &fop.systems[2];
+        let g1 = &fop.systems[3];
         assert!(g1.employees_refusal.is_some(), "the group 1 has no staff");
-        assert!(fop.systems[1].employees_refusal.is_none());
-        let g3 = &fop.systems[0];
+        assert!(fop.systems[2].employees_refusal.is_none());
+        let g3 = &fop.systems[1];
         assert_eq!(g3.rates.len(), 2);
         assert!(g3.rates_refusal.is_none());
         assert!(!g3.vat_choice, "the rate decides the VAT");

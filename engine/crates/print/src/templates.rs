@@ -281,6 +281,66 @@ impl Reader<'_> {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`Expr` of Typst has about 50 kinds: a method and a named function are told apart, any other callee is walked"
+    )]
+    fn call(&mut self, node: &SyntaxNode, env: &mut Env) {
+        let Some(call) = node.cast::<ast::FuncCall>() else {
+            return;
+        };
+        // What the first parameter of a closure among the arguments is.
+        let mut item = None;
+        match call.callee() {
+            Expr::FieldAccess(fa) => {
+                // `target.method(…)`: the method is not a key of the data
+                self.walk(fa.target().to_untyped(), env);
+                let target = self.resolve(fa.target(), env);
+                let method = fa.field().get().as_str();
+                if method == "at" {
+                    if let Some(p) = self.resolve(Expr::FuncCall(call), env) {
+                        self.record(p, node);
+                    } else if let Some(p) = self.defaulted(call, target.clone()) {
+                        // `x.at("k", default: …)` treats the key as optional: so does
+                        // the whole template (`if present(s.at("title", default:
+                        // none)) { s.title }`)
+                        self.optional.insert(p);
+                    }
+                }
+                if ITEM_METHODS.contains(&method) {
+                    item = target.map(|mut p| {
+                        p.push(Seg::Item);
+                        p
+                    });
+                }
+            }
+            Expr::Ident(id) if id.get() == "val" => {
+                // `val(d, "x")` of lib.typ: an optional read
+                let mut pos = call.args().items().filter_map(|a| match a {
+                    ast::Arg::Pos(e) => Some(e),
+                    ast::Arg::Named(_) | ast::Arg::Spread(_) => None,
+                });
+                if let (Some(target), Some(Expr::Str(k))) = (pos.next(), pos.next())
+                    && let Some(mut p) = self.resolve(target, env)
+                {
+                    p.push(Seg::Key(k.get().to_string()));
+                    self.optional.insert(p);
+                }
+            }
+            other => self.walk(other.to_untyped(), env),
+        }
+        for arg in call.args().items() {
+            match arg {
+                ast::Arg::Pos(Expr::Closure(c)) if item.is_some() => {
+                    self.closure(c.to_untyped(), env, item.clone())
+                }
+                other @ (ast::Arg::Pos(_) | ast::Arg::Named(_) | ast::Arg::Spread(_)) => {
+                    self.walk(other.to_untyped(), env)
+                }
+            }
+        }
+    }
+
     fn closure(&mut self, node: &SyntaxNode, env: &Env, item: Option<DataPath>) {
         let Some(c) = node.cast::<ast::Closure>() else {
             return self.children(node, &mut env.clone());
@@ -359,60 +419,7 @@ impl Reader<'_> {
                 self.walk(f.body().to_untyped(), &mut inner);
             }
             SyntaxKind::Closure => self.closure(node, env, None),
-            SyntaxKind::FuncCall => {
-                let Some(call) = node.cast::<ast::FuncCall>() else {
-                    return;
-                };
-                let mut item = None;
-                match call.callee() {
-                    Expr::FieldAccess(fa) => {
-                        // `target.method(…)`: the method is not a key of the data
-                        self.walk(fa.target().to_untyped(), env);
-                        let target = self.resolve(fa.target(), env);
-                        let method = fa.field().get().as_str();
-                        if method == "at" {
-                            if let Some(p) = self.resolve(Expr::FuncCall(call), env) {
-                                self.record(p, node);
-                            } else if let Some(p) = self.defaulted(call, target.clone()) {
-                                // `x.at("k", default: …)` treats the key as optional: so does
-                                // the whole template (`if present(s.at("title", default:
-                                // none)) { s.title }`)
-                                self.optional.insert(p);
-                            }
-                        }
-                        if ITEM_METHODS.contains(&method) {
-                            item = target.map(|mut p| {
-                                p.push(Seg::Item);
-                                p
-                            });
-                        }
-                    }
-                    Expr::Ident(id) if id.get() == "val" => {
-                        // `val(d, "x")` of lib.typ: an optional read
-                        let mut pos = call.args().items().filter_map(|a| match a {
-                            ast::Arg::Pos(e) => Some(e),
-                            ast::Arg::Named(_) | ast::Arg::Spread(_) => None,
-                        });
-                        if let (Some(target), Some(Expr::Str(k))) = (pos.next(), pos.next())
-                            && let Some(mut p) = self.resolve(target, env)
-                        {
-                            p.push(Seg::Key(k.get().to_string()));
-                            self.optional.insert(p);
-                        }
-                    }
-                    other => self.walk(other.to_untyped(), env),
-                }
-                for arg in call.args().items() {
-                    match arg {
-                        ast::Arg::Pos(Expr::Closure(c)) if item.is_some() => {
-                            self.closure(c.to_untyped(), env, item.clone())
-                        }
-                        other @ (ast::Arg::Pos(_) | ast::Arg::Named(_) | ast::Arg::Spread(_)) => {
-                            self.walk(other.to_untyped(), env)
-                        }
-                    }
-                }
-            }
+            SyntaxKind::FuncCall => self.call(node, env),
             SyntaxKind::FieldAccess => {
                 if let Some(fa) = node.cast::<ast::FieldAccess>() {
                     if let Some(p) = self.resolve(Expr::FieldAccess(fa), env) {

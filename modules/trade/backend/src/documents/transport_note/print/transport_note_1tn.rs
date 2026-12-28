@@ -15,10 +15,13 @@
 //! details required by the law and the column order of п. 11.6 (unverified: check the layout
 //! against the file).
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::codes::TRANSPORT_NOTE;
@@ -129,71 +132,9 @@ impl PrintForm for TransportNote1Tn {
         let h = TransportNoteHeader::read_draft(&doc.header).strict()?;
         let title = "Товарно-транспортна накладна";
         let org = ctx.organization(&doc.org, doc.date)?;
-        let mut parties = vec![("Замовник (вантажовідправник)".to_string(), org.clone())];
-        match h.carrier.filter(|_| h.own_transport != Some(true)) {
-            Some(c) => parties.push((
-                "Автомобільний перевізник".to_string(),
-                ctx.party(&c.id(), doc.date)?,
-            )),
-            None => parties.push((
-                "Автомобільний перевізник (власний транспорт)".to_string(),
-                org.clone(),
-            )),
-        }
-        if let Some(c) = h.counterparty {
-            parties.push((
-                "Вантажоодержувач".to_string(),
-                ctx.party(&c.id(), doc.date)?,
-            ));
-        }
-        let dims = format!(
-            "довжина {} м, ширина {} м, висота {} м; загальна вага з вантажем {} кг",
-            qty_or_dash(h.length),
-            qty_or_dash(h.width),
-            qty_or_dash(h.height),
-            qty_or_dash(h.gross_weight_with_cargo),
-        );
-        // Uses the full name from the person card, as the 1-ТН form asks (ст. 48 ч. 3 Закону
-        // № 2344-III: прізвище, ім'я, по батькові водія).
-        let driver_name = match h.driver {
-            Some(p) => engine::people::person_name(ctx, p)?.map(|n| n.full()),
-            None => None,
-        };
-        let driver = format!(
-            "{}, посвідчення водія {}",
-            text_or_dash(driver_name),
-            text_or_dash(h.driver_license.clone())
-        );
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Найменування вантажу", 3),
-            Col::center("Од. вим."),
-            Col::number("Кількість"),
-            Col::number("Ціна з ПДВ"),
-            Col::number("Сума з ПДВ"),
-            Col::text("Вид пакування", 1),
-            Col::number("Кількість місць"),
-            Col::number("Маса брутто, кг"),
-        ]);
-        let rows = doc.table_draft(TransportNoteTables::F.goods).strict()?;
-        for (i, r) in rows.iter().enumerate() {
-            let (name, unit) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
-            table.row(vec![
-                (i + 1).to_string(),
-                name,
-                unit,
-                qty_or_dash(r.qty),
-                match r.price {
-                    Some(p) => format::price(p),
-                    None => String::new(),
-                },
-                amount_text(r.amount),
-                text_or_dash(r.packaging.clone()),
-                qty_or_dash(r.places),
-                qty_or_dash(r.gross_weight_kg),
-            ]);
-        }
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        let parties = parties(ctx, doc, &h, &org)?;
+        let transport = transport_rows(ctx, &h)?;
+        let table = goods_table(ctx, doc)?;
         let t = TransportNoteTotals::read_draft(&doc.totals).strict()?;
         let total = match t.total {
             Some(a) => a,
@@ -219,36 +160,7 @@ impl PrintForm for TransportNote1Tn {
                 text_or_dash(h.place_of_issue),
             ]],
             parties,
-            transport: vec![
-                ["Водій".to_string(), driver],
-                [
-                    "Автомобіль".to_string(),
-                    vehicle(
-                        h.vehicle_make,
-                        h.vehicle_model,
-                        h.vehicle_type,
-                        h.vehicle_reg_number,
-                    ),
-                ],
-                [
-                    "Причіп / напівпричіп".to_string(),
-                    vehicle(
-                        h.trailer_make,
-                        h.trailer_model,
-                        h.trailer_type,
-                        h.trailer_reg_number,
-                    ),
-                ],
-                ["Параметри транспортного засобу".to_string(), dims],
-                [
-                    "Пункт завантаження".to_string(),
-                    text_or_dash(h.loading_point),
-                ],
-                [
-                    "Пункт розвантаження".to_string(),
-                    text_or_dash(h.unloading_point),
-                ],
-            ],
+            transport,
             lines: table,
             totals: vec![
                 ["Усього з ПДВ".to_string(), format::amount(total)],
@@ -264,30 +176,134 @@ impl PrintForm for TransportNote1Tn {
                     text_or_dash(h.accompanying_documents),
                 ],
             ],
-            signatures: vec![
-                data::signature(
-                    "Здав (відповідальна особа вантажовідправника)",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-                data::signature(
-                    "Прийняв водій (експедитор)",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-                data::signature(
-                    "Здав водій (експедитор)",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-                data::signature(
-                    "Прийняв (відповідальна особа вантажоодержувача)",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-            ],
+            signatures: [
+                "Здав (відповідальна особа вантажовідправника)",
+                "Прийняв водій (експедитор)",
+                "Здав водій (експедитор)",
+                "Прийняв (відповідальна особа вантажоодержувача)",
+            ]
+            .map(|who| data::signature(who, "", &module_sdk_ledger::kernel::SignatoryName::BLANK))
+            .to_vec(),
             comment: &doc.comment,
         };
         data::source(TEMPLATE, &data, data::document_file_name(title, doc))
     }
+}
+
+/// The parties of the carriage: the consignor, the carrier (the organization itself with its own
+/// transport) and the consignee.
+fn parties(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    h: &<TransportNoteHeader as FieldSet>::Draft,
+    org: &Party,
+) -> Result<Vec<(String, Party)>> {
+    let mut parties = vec![("Замовник (вантажовідправник)".to_string(), org.clone())];
+    match h.carrier.filter(|_| h.own_transport != Some(true)) {
+        Some(c) => parties.push((
+            "Автомобільний перевізник".to_string(),
+            ctx.party(&c.id(), doc.date)?,
+        )),
+        None => parties.push((
+            "Автомобільний перевізник (власний транспорт)".to_string(),
+            org.clone(),
+        )),
+    }
+    if let Some(c) = h.counterparty {
+        parties.push((
+            "Вантажоодержувач".to_string(),
+            ctx.party(&c.id(), doc.date)?,
+        ));
+    }
+    Ok(parties)
+}
+
+/// The cargo by items.
+fn goods_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Table> {
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text("Найменування вантажу", 3),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number("Ціна з ПДВ"),
+        Col::number("Сума з ПДВ"),
+        Col::text("Вид пакування", 1),
+        Col::number("Кількість місць"),
+        Col::number("Маса брутто, кг"),
+    ]);
+    let rows = doc.table_draft(TransportNoteTables::F.goods).strict()?;
+    for (i, r) in rows.iter().enumerate() {
+        let (name, unit) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
+        table.row(vec![
+            (i + 1).to_string(),
+            name,
+            unit,
+            qty_or_dash(r.qty),
+            match r.price {
+                Some(p) => format::price(p),
+                None => String::new(),
+            },
+            amount_text(r.amount),
+            text_or_dash(r.packaging.clone()),
+            qty_or_dash(r.places),
+            qty_or_dash(r.gross_weight_kg),
+        ]);
+    }
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(table)
+}
+
+/// The driver, the vehicle and the points of the carriage.
+fn transport_rows(
+    ctx: &PrintCtx<'_>,
+    h: &<TransportNoteHeader as FieldSet>::Draft,
+) -> Result<Vec<[String; 2]>> {
+    let dims = format!(
+        "довжина {} м, ширина {} м, висота {} м; загальна вага з вантажем {} кг",
+        qty_or_dash(h.length),
+        qty_or_dash(h.width),
+        qty_or_dash(h.height),
+        qty_or_dash(h.gross_weight_with_cargo),
+    );
+    // Uses the full name from the person card, as the 1-ТН form asks (ст. 48 ч. 3 Закону
+    // № 2344-III: прізвище, ім'я, по батькові водія).
+    let driver_name = match h.driver {
+        Some(p) => module_sdk_ledger::people::person_name(ctx, p)?.map(|n| n.full()),
+        None => None,
+    };
+    let driver = format!(
+        "{}, посвідчення водія {}",
+        text_or_dash(driver_name),
+        text_or_dash(h.driver_license.clone())
+    );
+    Ok(vec![
+        ["Водій".to_string(), driver],
+        [
+            "Автомобіль".to_string(),
+            vehicle(
+                h.vehicle_make.clone(),
+                h.vehicle_model.clone(),
+                h.vehicle_type.clone(),
+                h.vehicle_reg_number.clone(),
+            ),
+        ],
+        [
+            "Причіп / напівпричіп".to_string(),
+            vehicle(
+                h.trailer_make.clone(),
+                h.trailer_model.clone(),
+                h.trailer_type.clone(),
+                h.trailer_reg_number.clone(),
+            ),
+        ],
+        ["Параметри транспортного засобу".to_string(), dims],
+        [
+            "Пункт завантаження".to_string(),
+            text_or_dash(h.loading_point.clone()),
+        ],
+        [
+            "Пункт розвантаження".to_string(),
+            text_or_dash(h.unloading_point.clone()),
+        ],
+    ])
 }

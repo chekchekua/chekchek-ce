@@ -1,7 +1,7 @@
 //! Pure arithmetic of the profit tax: the loss of previous years a payer deducts (п. 140.4.4 ПКУ)
 //! and the label of a rate.
 
-use kernel::{Amount, Percent, Rounding, Share};
+use module_sdk_ledger::kernel::{Amount, Percent, Rounding, Share};
 
 /// The limits on the loss of previous years that a large taxpayer deducts (п. 140.4.4 абз. 3–5 ПКУ,
 /// first applied to the periods of 2022: п. 4-2 підрозд. 4 розд. XX). They are norms read as of the
@@ -43,7 +43,7 @@ pub fn losses_deducted(
 /// the parameters of legislation keep (`closing.profit_tax_rate` = `"0.18"`), as the computations wrote
 /// the parameter itself before the rate became a [`Percent`].
 pub mod as_fraction {
-    use kernel::Percent;
+    use module_sdk_ledger::kernel::Percent;
     use serde::{Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(rate: &Percent, serializer: S) -> Result<S::Ok, S::Error> {

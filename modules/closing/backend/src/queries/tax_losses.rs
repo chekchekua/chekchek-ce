@@ -10,12 +10,14 @@
 //!   fingerprint of the months of the year, so changing it after a closing makes them
 //!   `needs_reclose`.
 
-use engine::prelude::*;
-use rusqlite::OptionalExtension;
+use module_sdk_ledger::audit::AuditEntity;
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::closing::compute_profit_tax;
 use crate::domain::format::money;
+use crate::queries::profit_tax_regime::first_changed_day;
 
 /// Where the loss of previous years comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -50,24 +52,21 @@ pub struct PriorLosses {
 }
 
 /// Whether December of `year` is closed for the organization: its last closing recorded by the
-/// closing of the core is done ([`engine::closing::recorded_closed_months`]).
+/// closing of the core is done ([`module_sdk_ledger::closing::recorded_closed_months`]).
 pub fn december_closed(ctx: &ReadCtx<'_>, org: &Id, year: i32) -> Result<bool> {
     let Ok(december) = Period::new(year, 12) else {
         return Ok(false);
     };
-    Ok(engine::closing::recorded_closed_months(ctx, org)?.contains(&december))
+    Ok(module_sdk_ledger::closing::recorded_closed_months(ctx, org)?.contains(&december))
 }
 
 /// Opening value of the loss entered for 1 January of `year`.
 pub fn opening_tax_loss(ctx: &ReadCtx<'_>, org: &Id, year: i32) -> Result<Option<Amount>> {
-    Ok(ctx
-        .own_tables()
-        .prepare_cached(
-            "SELECT amount FROM pri_closing_tax_losses WHERE org_id = ?1 AND year = ?2",
-        )?
-        .query_row(rusqlite::params![org, year], |r| r.get::<_, i64>(0))
-        .optional()?
-        .map(Amount::from_scaled))
+    ctx.own_tables().first(
+        "SELECT amount FROM pri_closing_tax_losses WHERE org_id = ?1 AND year = ?2",
+        own::params![org, year],
+        |r| r.get(0),
+    )
 }
 
 /// Loss of previous years not covered on 1 January of `year`.
@@ -97,7 +96,7 @@ pub fn prior_tax_losses(ctx: &ReadCtx<'_>, org: &Id, year: i32) -> Result<PriorL
     })
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `profitTax.taxLoss.set` wrote: the loss entered on 1 January of `year` (`None` if the
     /// entered value was removed). The state of the register, with the loss carried and deducted,
     /// is computed: the client reads it again with `profitTax.taxLoss.get`.
@@ -173,28 +172,24 @@ pub fn set_opening_tax_loss(
             year - 1
         )));
     }
-    let first_day = Period::new(year, 1)
-        .map_err(|e| Error::field("year", e.to_string()))?
-        .first_day();
-    // `write_own` applies the period lock of the core on 1 January of the year.
+    let first_day = first_changed_day(&ctx.read(), org, year)?;
     let updated_at = ctx.stamp().to_string();
-    let table = crate::model::schema::TAX_LOSSES;
-    ctx.write_own(table, Some(org), ChangeFrom::Date(first_day), |conn| {
+    ctx.write_rows(crate::model::schema::TAX_LOSSES, Some(org), ChangeFrom::Date(first_day), |table| {
         if amount.is_zero() {
-            conn.execute(
+            table.execute(
                 "DELETE FROM pri_closing_tax_losses WHERE org_id = ?1 AND year = ?2",
-                rusqlite::params![org, year],
+                own::params![org, year],
             )
         } else {
-            conn.execute(
+            table.execute(
                 "INSERT INTO pri_closing_tax_losses(org_id, year, amount, updated_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(org_id, year) DO UPDATE SET amount = excluded.amount,
                    updated_at = excluded.updated_at",
-                rusqlite::params![org, year, amount.to_scaled(), updated_at],
+                own::params![org, year, amount, updated_at],
             )
         }
     })?;
-    ctx.notify(engine::audit::AuditEntity::Closing, org, "CHANGED");
+    ctx.notify(AuditEntity::Closing, org, "CHANGED");
     tracing::info!(%org, year, amount = %money(amount), "opening tax loss set");
     Ok(TaxLossEntered {
         org: *org,

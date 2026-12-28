@@ -8,7 +8,7 @@ import 'api_docs_routes.dart';
 /// of a schema, and the methods and recipes around a method. These are pure
 /// functions over the responses of `api.method` and `api.schema`, so the
 /// completeness test against a live server builds every page the way the screen
-/// does (`integration_api/api_docs_test.dart`).
+/// does (`edition/client/integration_api/api_docs_test.dart`).
 
 /// How one thing relates to the method or the schema of a page.
 enum ApiRelationKind {

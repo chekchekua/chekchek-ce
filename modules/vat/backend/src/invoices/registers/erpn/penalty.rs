@@ -3,13 +3,14 @@
 //! rates and the deadlines are those of [`DeadlineRules`].
 
 use chrono::NaiveDate;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use super::simulator::{
-    StatusLine, adjusted_id, buyer_registers, consolidated_of, of_198_5, reason_of, sum_of,
+    adjusted_id, buyer_registers, consolidated_of, of_198_5, reason_of, sum_of,
 };
+use super::status_lines::StatusLine;
 use crate::domain::rules::{DeadlineRules, MinBasePenalty, PenaltyBase, citation};
 use crate::invoices::documents::rows::InvoiceTotals;
 use crate::invoices::documents::{TAX_ADJUSTMENT, TAX_INVOICE};
@@ -52,7 +53,7 @@ pub struct ScaleRisk {
 /// decreasing adjustment. Under martial law the deadline of п. 89 and the scale of п. 90 підрозд. 2
 /// розд. XX apply (2 % of the VAT of the adjustment, in absolute value, for up to 15 days).
 pub fn late_penalty(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     rules: &DeadlineRules,
     doc: &Document,
     on: NaiveDate,
@@ -169,7 +170,7 @@ struct PenaltyRule {
 ///   version of `vat.late_penalty_min_base` on its date (by volume);
 /// - an adjustment is treated as the tax invoice it adjusts, by the date of that tax invoice;
 /// - any other document is fined by its VAT.
-fn penalty_rule(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<PenaltyRule> {
+fn penalty_rule(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<PenaltyRule> {
     const BY_VAT: PenaltyRule = PenaltyRule {
         by: PenaltyBase::Vat,
         min_base: false,

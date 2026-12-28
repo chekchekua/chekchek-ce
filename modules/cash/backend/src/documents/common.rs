@@ -3,16 +3,18 @@
 //! payment's accounts.
 //!
 //! The shared concepts are services of the core: a money holder and the movement of `cash` are in
-//! [`engine::cash`] (`Holder`, `HolderKind`, `CashMove`); an amount in two currencies is
+//! [`module_sdk_ledger::cash`] (`Holder`, `HolderKind`, `CashMove`); an amount in two currencies is
 //! [`engine::fx::Money`]; the side of settlements, the split of a payment into the debt and the
-//! advance and the `settlements` movement are in [`engine::settlements`]; the movement of
-//! `accountable` is in [`engine::accountable`].
+//! advance and the `settlements` movement are in [`module_sdk_ledger::settlements`]; the movement
+//! of
+//! `accountable` is in [`module_sdk_ledger::accountable`].
 
-use engine::cash::{BankAccountData, BankAccountKind, CashDeskData};
-use engine::cash::{CashRecord, Holder, HolderKind};
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::typed::{AnyDocRef, Kind, Ref};
+use module_sdk_ledger::cash::{CashRecord, Holder, HolderKind};
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::RegKey;
+use module_sdk_ledger::typed::{AnyDocRef, Kind, Ref};
 
 /// A text in a sentence: «Аванс від покупця» → «аванс від покупця».
 pub(crate) fn lower_first(text: &str) -> String {
@@ -42,9 +44,22 @@ pub(crate) fn in_card(card: &str, name: &str, e: Error) -> Error {
     }
 }
 
-/// The item of the catalog `K` seeded with `code` (`engine::seeding::seeded`), typed.
-pub fn seeded_ref<K: Kind>(ctx: &dyn engine::BoundedReads, code: &str) -> Result<Option<Ref<K>>> {
+/// The item of the catalog `K` seeded with `code` (`module_sdk_ledger::seeding::seeded`), typed.
+pub fn seeded_ref<K: Kind>(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    code: &str,
+) -> Result<Option<Ref<K>>> {
     Ok(seeded(ctx, K::CODE, code)?.map(Ref::new))
+}
+
+/// The subconto of the money account of `holder`: the holder and the cash-flow item. An item that
+/// is not seeded and not chosen stays blank in the entry.
+pub(crate) fn holder_subs(holder: &Holder, item: Option<impl ToString>) -> [String; 2] {
+    let item = match item {
+        Some(item) => item.to_string(),
+        None => String::new(),
+    };
+    [holder.id.to_string(), item]
 }
 
 /// Checks before posting that an outflow does not overdraw the holder. The engine runs the same
@@ -55,13 +70,17 @@ pub fn check_available(ctx: &PostingCtx<'_>, holder: &Holder, outflow: Amount) -
         return Ok(());
     }
     let before = ctx
-        .balance_total(engine::cash::REGISTER, &holder.cash_filter())?
+        .balance_total(module_sdk_ledger::cash::REGISTER, &holder.cash_filter())?
         .amount(CashRecord::F.cur_amount.name())?;
     let after = before - outflow;
     let dims = holder.control_dims();
     // A bank account with «Овердрафт» may go as low as minus its limit (the same floor as the
-    // engine's check after posting, `engine::cash::overdraft_floor`).
-    let floor = Amount::from_scaled(engine::cash::overdraft_floor(ctx, &ctx.org(), &dims)?);
+    // engine's check after posting, `module_sdk_ledger::cash::overdraft_floor`).
+    let floor = Amount::from_scaled(module_sdk_ledger::cash::overdraft_floor(
+        ctx,
+        &ctx.org(),
+        &dims,
+    )?);
     if after >= floor {
         return Ok(());
     }
@@ -76,7 +95,7 @@ pub fn check_available(ctx: &PostingCtx<'_>, holder: &Holder, outflow: Amount) -
     Err(Error::InsufficientStock {
         register: "cash".into(),
         register_label: "Грошові кошти".into(),
-        shortages: vec![engine::Shortage {
+        shortages: vec![module_sdk_ledger::Shortage {
             key: format!(
                 "{} «{}» (залишок {} {}, списується {}){overdraft}",
                 holder.kind.label(),
@@ -109,7 +128,7 @@ pub fn clear_statement_line_fields(doc: &mut Document) {
 /// within the bound. `recalc` uses it to preview posting results (posting itself reads through
 /// `PostingCtx`, which already excludes the document).
 pub fn balance_excluding(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     register: &str,
     org: &Id,
     at: MomentBound,
@@ -123,7 +142,7 @@ pub fn balance_excluding(
 /// counterparty of the settlements): the form preview reads one key, not the whole register. A
 /// filter without the first dimension is an internal error.
 pub fn key_balance_excluding(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     register: &str,
     org: &Id,
     at: MomentBound,
@@ -131,7 +150,7 @@ pub fn key_balance_excluding(
     exclude: AnyDocRef,
 ) -> Result<RegRow> {
     let def = ctx.app().register_def(register)?;
-    let key = engine::registers::RegKey::from_filter(def, filter).ok_or_else(|| {
+    let key = RegKey::from_filter(def, filter).ok_or_else(|| {
         Error::internal(format!(
             "залишок регістру «{register}» у формі читається лише за ключем (перший вимір)"
         ))
@@ -150,53 +169,35 @@ pub fn preview_bound(doc: &Document) -> MomentBound {
 }
 
 /// Id of a seeded catalog item by code, when it exists (the core's lookup).
-pub use engine::seeding::seeded;
+pub use module_sdk_ledger::seeding::seeded;
 
-/// The default holder of an organization: the first undeleted item by code, preferring hryvnia
-/// current accounts.
-///
-/// The organization's holders are read as a bounded page: the whole catalog of the organization or
-/// an error.
-pub fn default_holder(
-    ctx: &dyn engine::BoundedReads,
+/// Shows the currency of the foreign account or cash desk chosen in `field` under the field: the
+/// name of an account does not tell it, and the amount of the document is in this currency.
+pub fn show_currency(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    field: &str,
     kind: HolderKind,
-    org: &Id,
-) -> Result<Option<Id>> {
-    let mut items: Vec<CatalogItem> = ctx.catalog_items_page(kind.catalog(), Some(org))?;
-    items.sort_by(|a, b| a.code.cmp(&b.code));
-    let uah = ctx
-        .catalog_by_code("currency", engine::info::UAH)?
-        .map(|c| c.id);
-    // The kind of card that holds a damaged value, in the genitive, for the message of [`in_card`].
-    let card = match kind {
-        HolderKind::Bank => "банківського рахунку",
+    holder: Option<Id>,
+    out: &mut DocView,
+) -> Result<()> {
+    let Some(card) = holder
+        .map(|h| ctx.catalog_item_opt(&h))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    let currency = module_sdk_ledger::fx::currency_of(ctx, &card)?;
+    if !module_sdk_ledger::fx::is_foreign(&currency) {
+        return Ok(());
+    }
+    let what = match kind {
+        HolderKind::Bank => "рахунку",
         HolderKind::Cash => "каси",
     };
-    let rank = |i: &CatalogItem| -> Result<u8> {
-        let currency = match kind {
-            HolderKind::Bank => i.data.read(BankAccountData::F.currency),
-            HolderKind::Cash => i.data.read(CashDeskData::F.currency),
-        }
-        .map_err(|e| in_card(card, &i.name, e))?;
-        let is_uah = currency.map(|c| c.id()) == uah;
-        let is_current = kind == HolderKind::Cash
-            || i.data
-                .read(BankAccountData::F.kind)
-                .map_err(|e| in_card(card, &i.name, e))?
-                == Some(BankAccountKind::Current);
-        Ok(match (is_current, is_uah) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
-        })
-    };
-    let mut best: Option<(u8, Id)> = None;
-    for i in &items {
-        let r = rank(i)?;
-        if best.is_none_or(|(b, _)| r < b) {
-            best = Some((r, i.id));
-        }
-    }
-    Ok(best.map(|(_, id)| id))
+    out.state(
+        field,
+        FieldState::default().with_hint(format!("Валюта {what} — {currency}")),
+    );
+    Ok(())
 }

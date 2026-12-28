@@ -4,15 +4,15 @@
 //! [`StaffUnits`] (`super::StaffUnits`).
 
 use chrono::NaiveDate;
-use engine::kinds::Division;
-use engine::people::position::Position;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::people::position::Position;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use super::{StaffSchedule, StaffUnits};
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     StaffSchedule => header = StaffScheduleHeader,
     tables = StaffScheduleTables,
     totals = StaffScheduleTotals
@@ -106,7 +106,7 @@ pub struct FillParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {

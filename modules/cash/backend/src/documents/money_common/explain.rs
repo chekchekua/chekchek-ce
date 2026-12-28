@@ -2,19 +2,19 @@
 //! (`amountUah`, «Сума, грн»), such as «100,00 USD × 41,25 = 4 125,00 грн», which is the amount of
 //! the document in the currency of its bank account or cash desk times the NBU rate on its date
 //! (НП(С)БО 21 п. 5). The recalculation ([`super::recalc`]) builds the trace with the same
-//! arithmetic that writes the field ([`kernel::trace::Calc::to_uah`], the formula of
-//! [`kernel::FxRate::convert`]). A document in hryvnias has no explanation of `amountUah`, since it
-//! is the amount itself.
+//! arithmetic that writes the field ([`module_sdk_ledger::kernel::trace::Calc::to_uah`], the
+//! formula of [`module_sdk_ledger::kernel::FxRate::convert`]). A document in hryvnias has no
+//! explanation of `amountUah`, since it is the amount itself.
 //!
 //! The norm is НП(С)БО 21 п. 5 as amended on 05.11.2024 (наказ Мінфіну № 460 від 24.09.2024), read
 //! from zakon.rada.gov.ua: «Операції в іноземній валюті під час первісного визнання відображаються
 //! у валюті звітності шляхом перерахунку суми в іноземній валюті із застосуванням валютного курсу
 //! на початок дня, дати здійснення господарської операції …».
 
-use engine::Basis;
-use engine::explain::CalcRule;
-use engine::prelude::*;
-use kernel::trace::Unit;
+use module_sdk_ledger::Basis;
+use module_sdk_ledger::explain::CalcRule;
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::MONEY_DOCS;
 
@@ -33,5 +33,5 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     for spec in MONEY_DOCS {
         rule = rule.subject(spec.code, "field:amountUah");
     }
-    m.contribute::<engine::explain::CalcRules>(rule);
+    m.contribute::<module_sdk_ledger::explain::CalcRules>(rule);
 }

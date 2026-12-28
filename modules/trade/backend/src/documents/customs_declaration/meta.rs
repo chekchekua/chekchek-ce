@@ -2,8 +2,8 @@
 //! the settlement account, the rate) and the goods, each with its receipt, customs value, duty,
 //! excise and VAT.
 
-use engine::core_catalogs::{ItemData, STOCK_ITEM_KINDS};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{ItemData, STOCK_ITEM_KINDS};
+use module_sdk_ledger::prelude::*;
 
 use super::CUSTOMS_ACCOUNTS;
 use super::model::{CustomsDeclarationHeader, CustomsDeclarationTables, CustomsTotals};
@@ -36,7 +36,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .command(
         DocumentCommand::new(crate::usecases::CUSTOMS_DECLARATION_FILL, "Заповнити за надходженням")
             .hint("Рядки — товари надходження, ще не оформлені іншими деклараціями, з кількістю, фактурною вартістю й ставкою ПДВ; рядки інших надходжень того самого договору лишаються (Alt+F)")
-            .params(<super::CustomsFillParams as engine::typed::FieldSet>::field_metas()),
+            .params(<super::CustomsFillParams as module_sdk_ledger::typed::FieldSet>::field_metas()),
     )
     .header_of::<CustomsDeclarationHeader>()
     // Semantic groups; the declaration, the customs and the contract are the declaration itself.

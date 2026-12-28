@@ -76,6 +76,9 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
   void onLeave() => _onFocus();
 
   @override
+  bool commitTyped() => _commit();
+
+  @override
   bool get holdsTyping => _dirty;
 
   void _onFocus() {
@@ -158,7 +161,9 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
   /// A form command key commits a short form being typed (`221225`);
   /// `+`, `-` and `т` change the date ([Fmt.dateKeyInput]).
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (_dirty && _isFormCommand(event)) _commit();
+    if (_dirty && _isFormCommand(event) && !_commit()) {
+      return KeyEventResult.handled;
+    }
     // Handles an Enter that the browser delivers to the field just left
     // ([keepEnterKey]).
     if (!widget.readOnly &&
@@ -203,8 +208,10 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
     accepts: _chars.hasMatch,
   );
 
-  void _commit() {
-    if (widget.readOnly || !_dirty) return;
+  /// Passes the typed date on to the form. `false` if the text is not a date:
+  /// the field has gone back to its value and said why ([_rejected]).
+  bool _commit() {
+    if (widget.readOnly || !_dirty) return true;
     _dirty = false;
     final text = _controller.text;
     final iso = text.trim().isEmpty
@@ -224,7 +231,7 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
       );
       _setLocalError(null);
       part.onRange(range);
-      return;
+      return true;
     }
     if (iso == null && text.trim().isNotEmpty) {
       setState(() {
@@ -232,13 +239,11 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
         _controller.text = Fmt.date(e.value?.toString());
       });
       part?.onError(null);
-      if (mounted) {
-        _rejected(
-          context,
-          Fmt.dateInputNoSuchDay(text, reference: _reference) ?? _dateFormat,
-        );
-      }
-      return;
+      final why =
+          Fmt.dateInputNoSuchDay(text, reference: _reference) ?? _dateFormat;
+      if (mounted) _rejected(context, why);
+      if (!_focus.hasFocus) _droppedWith(why);
+      return false;
     }
     final shown = Fmt.date(iso);
     // The field may keep the focus (Ctrl+S): move the caret to the end.
@@ -248,7 +253,14 @@ class _DateEditorState extends State<_DateEditor> with PausableEditor {
     );
     _setLocalError(null);
     e.onChanged(iso, null, commit: true);
+    return true;
   }
+
+  /// The typed text is gone from a field that has been left
+  /// ([EditorPause.dropped]).
+  void _droppedWith(String why) => EditorPause.dropped(() {
+    if (mounted) _rejected(context, why);
+  });
 
   /// Applies [char] (`т`, `+` or `-`) as its key would ([Fmt.dateKeyInput]),
   /// for the buttons of the touch mode ([_menu]).

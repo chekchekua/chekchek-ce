@@ -2,6 +2,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/theme/app_theme.dart';
+import 'package:oblik/core/ui/actions/action_host/action_host.dart';
+import 'package:oblik/core/ui/actions/app_action.dart';
 import 'package:oblik/core/ui/dense_table/dense_table.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/input_mode/input_mode.dart';
@@ -27,6 +29,51 @@ GridLookHarness _grid(WidgetTester tester) =>
 
 void main() {
   _touchGroups();
+
+  testWidgets('Enter opens the row, with Alt too, unless the page has an '
+      'action with Alt+Enter: then that key is of the page', (tester) async {
+    final heard = <String>[];
+    Future<void> press({required bool action}) async {
+      heard.clear();
+      await _pumpAlone(
+        tester,
+        ActionHost(
+          actions: [
+            if (action)
+              AppAction(
+                id: 'own',
+                label: 'Дія сторінки',
+                shortcut: const SingleActivator(
+                  LogicalKeyboardKey.enter,
+                  alt: true,
+                ),
+                run: () async {
+                  heard.add('дія');
+                  return null;
+                },
+              ),
+          ],
+          child: DenseTable<String>(
+            key: const Key('grid'),
+            autofocus: true,
+            rows: const ['РН-1'],
+            onActivate: (_, r) => heard.add('відкрити $r'),
+            columns: [
+              GridColumn(id: 'number', label: 'Номер', value: (r) => r),
+            ],
+          ),
+        ),
+      );
+      final keys = ScreenHarness(tester).keys;
+      await keys.alt(LogicalKeyboardKey.enter);
+      await keys.enter();
+    }
+
+    await press(action: false);
+    expect(heard, ['відкрити РН-1', 'відкрити РН-1']);
+    await press(action: true);
+    expect(heard, ['дія', 'відкрити РН-1']);
+  });
 
   group('a table wider than its place', () {
     Future<DenseTableHarness> pump(

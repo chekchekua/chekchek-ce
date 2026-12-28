@@ -18,16 +18,18 @@
 //! The figures come from the computed report: its opening balance and the day groups with their
 //! documents (number, person, corresponding accounts, receipt, expense).
 
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::kernel;
 use std::collections::BTreeSet;
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_docs::OpeningBalance;
-use engine::kernel::SignatoryName;
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::Kind as _;
-use print::words::{self, Gender};
-use print::{data, format};
+use module_sdk_ledger::core_docs::OpeningBalance;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::print::{words, words::Gender};
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::Kind as _;
 use serde::Serialize;
 
 use crate::print::common::{cashier, date_quoted};
@@ -35,7 +37,7 @@ use crate::reports::book::{
     BALANCE, BookOf, CASH_PARTNER_LABEL, CORR_ACCOUNT, CORR_ACCOUNT_LABEL, DATE, EXPENSE, NUMBER,
     NUMBER_LABEL, PARTNER, RECEIPT,
 };
-use engine::cash::{Holder, HolderKind};
+use module_sdk_ledger::cash::{Holder, HolderKind};
 
 /// Code of the form.
 pub const CASH_BOOK_SHEET: &str = "cash.book_sheet";
@@ -115,7 +117,7 @@ fn operation_days(
 ) -> Result<BTreeSet<NaiveDate>> {
     // saturate: January 1 of an existing year: the fallback is unreachable
     let start = NaiveDate::from_ymd_opt(from.year(), 1, 1).unwrap_or(from);
-    let q = MovementQuery::new(engine::cash::REGISTER, org)
+    let q = MovementQuery::new(module_sdk_ledger::cash::REGISTER, org)
         .filter(h.cash_filter())
         .after(MomentBound::start_of_day(start))
         .through(MomentBound::end_of_day(month_end(to)));
@@ -169,6 +171,86 @@ fn closing_notes(days: &BTreeSet<NaiveDate>, day: NaiveDate, to: NaiveDate) -> V
     out
 }
 
+/// The operations of a day from the rows of the report.
+#[derive(Default)]
+struct Operations {
+    rows: Vec<[String; 5]>,
+    received: Amount,
+    paid: Amount,
+    receipt_docs: usize,
+    expense_docs: usize,
+}
+
+impl Operations {
+    fn of(group: &ReportRow) -> Result<Operations> {
+        let mut day = Operations::default();
+        for row in &group.children {
+            let received = row.cells.get_amount(RECEIPT.key())?;
+            let paid = row.cells.get_amount(EXPENSE.key())?;
+            day.received += received;
+            day.paid += paid;
+            if received.is_positive() {
+                day.receipt_docs += 1;
+            }
+            if paid.is_positive() {
+                day.expense_docs += 1;
+            }
+            day.rows.push([
+                row.cells.text_of(NUMBER.key(), NUMBER_LABEL)?,
+                row.cells.text_of(PARTNER.key(), CASH_PARTNER_LABEL)?,
+                row.cells.text_of(CORR_ACCOUNT.key(), CORR_ACCOUNT_LABEL)?,
+                format::amount_or_blank(received),
+                format::amount_or_blank(paid),
+            ]);
+        }
+        Ok(day)
+    }
+}
+
+/// The sheets of the days of the report `result`; `all_days` ([`operation_days`]) number them. A day
+/// with the opening balance only has no sheet; its amount is carried forward.
+fn sheets(
+    result: &ReportResult,
+    all_days: &BTreeSet<NaiveDate>,
+    to: NaiveDate,
+) -> Result<Vec<Day>> {
+    // The book starts with the row of the opening balance.
+    let mut balance = match result.rows.first() {
+        Some(first) if first.style == RowStyle::Total => first.cells.get_amount(BALANCE.key())?,
+        Some(_) | None => Amount::ZERO,
+    };
+    let mut days = Vec::new();
+    for group in result.rows.iter().filter(|r| r.style == RowStyle::Group) {
+        let Some(day) = group.cells.get_date(DATE.key())? else {
+            continue;
+        };
+        let opening = balance;
+        let operations = Operations::of(group)?;
+        balance = opening + operations.received - operations.paid;
+        if !all_days.contains(&day) {
+            continue;
+        }
+        let page = all_days
+            .iter()
+            .filter(|d| d.year() == day.year() && **d <= day)
+            .count();
+        days.push(Day {
+            date: date_quoted(day),
+            page: page.to_string(),
+            opening: format::amount(opening),
+            separate: operations.rows.len() > ONE_PAGE_ROWS,
+            rows: operations.rows,
+            receipt: format::amount(operations.received),
+            expense: format::amount(operations.paid),
+            closing: format::amount(balance),
+            receipt_docs: count_text(operations.receipt_docs),
+            expense_docs: count_text(operations.expense_docs),
+            notes: closing_notes(all_days, day, to),
+        });
+    }
+    Ok(days)
+}
+
 impl PrintForm for CashBookSheet {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(CASH_BOOK_SHEET, "Вкладний аркуш касової книги (КО-4)")
@@ -184,75 +266,11 @@ impl PrintForm for CashBookSheet {
         };
         let p = BookOf::cash(params)?;
         let (org, from, to, desk) = (p.org(), p.from, p.to, p.holder);
-        let h = Holder::load(
-            ctx,
-            HolderKind::Cash,
-            &org,
-            engine::cash::HolderRef::new(desk),
-        )?;
+        let h = Holder::load(ctx, HolderKind::Cash, &org, HolderRef::new(desk))?;
         let party = ctx.organization(&org, to)?;
         let all_days = operation_days(ctx, org, &h, from, to)?;
 
-        let mut balance = result
-            .rows
-            .first()
-            .filter(|r| r.style == RowStyle::Total)
-            .map(|r| r.cells.get_amount(BALANCE.key()))
-            .transpose()?
-            // saturate: a key without movements has a zero balance
-            .unwrap_or(Amount::ZERO);
-        let mut days = Vec::new();
-        for group in result.rows.iter().filter(|r| r.style == RowStyle::Group) {
-            let Some(day) = group.cells.get_date(DATE.key())? else {
-                continue;
-            };
-            let opening = balance;
-            let (mut d_in, mut d_out) = (Amount::ZERO, Amount::ZERO);
-            let (mut n_in, mut n_out) = (0usize, 0usize);
-            let mut rows = Vec::new();
-            for r in &group.children {
-                let cin = r.cells.get_amount(RECEIPT.key())?;
-                let cout = r.cells.get_amount(EXPENSE.key())?;
-                d_in += cin;
-                d_out += cout;
-                if cin.is_positive() {
-                    n_in += 1;
-                }
-                if cout.is_positive() {
-                    n_out += 1;
-                }
-                rows.push([
-                    r.cells.text_of(NUMBER.key(), NUMBER_LABEL)?,
-                    r.cells.text_of(PARTNER.key(), CASH_PARTNER_LABEL)?,
-                    r.cells.text_of(CORR_ACCOUNT.key(), CORR_ACCOUNT_LABEL)?,
-                    format::amount_or_blank(cin),
-                    format::amount_or_blank(cout),
-                ]);
-            }
-            balance = opening + d_in - d_out;
-            // A day with the opening balance only has no sheet; its amount is carried forward.
-            if !all_days.contains(&day) {
-                continue;
-            }
-            let page = all_days
-                .iter()
-                .filter(|d| d.year() == day.year() && **d <= day)
-                .count();
-            days.push(Day {
-                date: date_quoted(day),
-                page: page.to_string(),
-                opening: format::amount(opening),
-                separate: rows.len() > ONE_PAGE_ROWS,
-                rows,
-                receipt: format::amount(d_in),
-                expense: format::amount(d_out),
-                closing: format::amount(balance),
-                receipt_docs: count_text(n_in),
-                expense_docs: count_text(n_out),
-                notes: closing_notes(&all_days, day, to),
-            });
-        }
-
+        let days = sheets(result, &all_days, to)?;
         let foreign = h.is_foreign();
         let title = "Касова книга";
         let subtitle = format!("{}, {}", h.name, period_subtitle(from, to));

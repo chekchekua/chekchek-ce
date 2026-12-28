@@ -1,12 +1,13 @@
 //! The catalog objects of a run: the in-memory index of the database, matching keys, links from
 //! earlier migrations, and creation and update by the update policies.
 
-use engine::accounting::assets::FixedAsset;
-use engine::core_catalogs::ContractData;
-use engine::kinds::Organization;
-use engine::kinds::{BankAccount, CashDesk, Contract, Division, Employee};
-use engine::prelude::*;
-use engine::typed::{FieldId, FieldValue, Kind, Ref, TypedRow};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::kinds::{BankAccount, CashDesk, Contract, Division, Employee};
+use module_sdk_ledger::meta::ADDRESS_ACCOUNT;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldId, FieldValue, Kind, Ref, TypedRow};
 use serde_json::Map;
 
 use super::Run;
@@ -61,18 +62,6 @@ impl Desired {
     pub fn set_json<T>(&mut self, field: FieldId<T, impl Sized>, value: Value) {
         self.data.insert(field.name().to_string(), value);
     }
-
-    /// A field that another module adds to a card of the core (its catalog extension, e.g. the
-    /// payroll fields of an employee or the depreciation of a fixed asset): its name is the data
-    /// of that module, not a type this module may name.
-    pub fn set_ext(&mut self, name: &str, value: Value) {
-        self.data.insert(name.to_string(), value);
-    }
-
-    /// [`Desired::set_ext`] for a value derived by the program.
-    pub fn ext_by_default(&mut self, name: &str, value: Value) {
-        self.defaults.insert(name.to_string(), value);
-    }
 }
 
 /// The organization that owns an item of an org-scoped type. Every such card has this field under
@@ -110,7 +99,16 @@ fn text_of(v: &Value) -> String {
     }
 }
 
-/// Values equal for the accountant: texts trimmed, numbers as decimals (`"30000.00"` = `30000`).
+/// Whether the stored object has every part that the object of the file gives: the parts the program
+/// has filled in itself (the expense item of a cost address) are not a difference.
+fn covers(stored: &Map<String, Value>, given: &Map<String, Value>) -> bool {
+    given
+        .iter()
+        .all(|(part, value)| same(stored.get(part), Some(value)))
+}
+
+/// Values equal for the accountant: texts trimmed, numbers as decimals (`"30000.00"` = `30000`),
+/// objects by the parts that the file (`b`) gives.
 pub fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
     if is_empty(a) && is_empty(b) {
         return true;
@@ -120,6 +118,9 @@ pub fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
     };
     if let (Value::Bool(x), Value::Bool(y)) = (a, b) {
         return x == y;
+    }
+    if let (Value::Object(stored), Value::Object(given)) = (a, b) {
+        return covers(stored, given);
     }
     let (x, y) = (text_of(a), text_of(b));
     if x == y {
@@ -206,7 +207,7 @@ impl Run<'_> {
         }
         links::save(
             ctx,
-            engine::typed::Ref::new(self.org_id),
+            Ref::new(self.org_id),
             ty,
             key,
             &id,
@@ -265,6 +266,16 @@ impl Run<'_> {
         }
     }
 
+    /// The data of a new card: the fields of the file over the ones the program derives.
+    pub(super) fn card_data(&self, ty: &str, d: &Desired) -> Map<String, Value> {
+        let mut data = d.defaults.clone();
+        data.extend(d.data.clone());
+        if org_scoped(ty) {
+            data.write(ORG, Ref::new(self.org_id));
+        }
+        data
+    }
+
     /// Creates an object referenced by a balance row (an item of the report, `row` = the row of
     /// the balances, `source` = the value of the subconto).
     pub fn create_ref(
@@ -275,11 +286,7 @@ impl Run<'_> {
         source: &str,
         d: Desired,
     ) -> std::result::Result<Id, Issue> {
-        let mut data = d.defaults;
-        data.extend(d.data);
-        if org_scoped(ty) {
-            data.write(ORG, Ref::new(self.org_id));
-        }
+        let data = self.card_data(ty, &d);
         let changes = self.changes_of_new(ctx, ty, &d.name, &data);
         let item = self.save(
             ctx,
@@ -293,24 +300,11 @@ impl Run<'_> {
             place,
         )?;
         let id = item.id;
-        let rec = ItemRecord {
-            file: place.file.clone(),
-            sheet: place.sheet,
-            row: place.row,
-            object_type: ty.to_string(),
-            action: "create".into(),
-            source_text: source.to_string(),
-            name: item.name.clone(),
-            matched_by: None,
+        self.report.item(ItemRecord {
             id: self.shown(Some(id)),
             changes,
-            conflicts: Vec::new(),
-            duplicate_of: None,
-            message: None,
-            counterparty: None,
-            counterparty_matched_by: None,
-        };
-        self.report.item(rec);
+            ..ItemRecord::of(place, ty, "create", source, &item.name)
+        });
         Ok(id)
     }
 
@@ -333,6 +327,9 @@ impl Run<'_> {
     fn display(ctx: &ReadCtx<'_>, ty: &str, field: &str, v: &Value) -> Value {
         let meta = ctx.app().catalog_meta(ty);
         let f = meta.and_then(|m| m.fields.iter().find(|f| f.name == field));
+        if let Some(address) = f.filter(|f| f.kind == FieldKind::CostAddress && v.is_object()) {
+            return json!(Self::address_text(ctx, address, v));
+        }
         match v {
             Value::String(s) if f.is_some_and(|f| f.kind == FieldKind::Ref) && !s.is_empty() => {
                 json!(ctx.repr(s).unwrap_or_else(|_| s.clone()))
@@ -350,17 +347,32 @@ impl Run<'_> {
         }
     }
 
-    /// A value for `to` / `from` / `file` / `base`: references are given by name, other values as
-    /// they are stored («6», `true`).
+    /// A cost address in words: «93, стаття витрат «Амортизація»».
+    fn address_text(ctx: &ReadCtx<'_>, field: &FieldMeta, address: &Value) -> String {
+        let part_text = |part: &FieldMeta| {
+            let path = format!("/{}", part.name.replace('.', "/"));
+            let value = address.pointer(&path)?.as_str()?;
+            if part.name == ADDRESS_ACCOUNT {
+                return Some(value.to_string());
+            }
+            let name = ctx.repr(value).ok()?;
+            Some(format!("{} «{name}»", part.label.to_lowercase()))
+        };
+        let parts: Vec<String> = field.parts.iter().filter_map(part_text).collect();
+        parts.join(", ")
+    }
+
+    /// A value for `to` / `from` / `file` / `base`: references and cost addresses are given in words,
+    /// other values as they are stored («6», `true`).
     fn value_of(ctx: &ReadCtx<'_>, ty: &str, field: &str, v: &Value) -> Value {
         let shown = Self::display(ctx, ty, field, v);
-        let is_ref = ctx
+        let in_words = ctx
             .app()
             .catalog_meta(ty)
             .and_then(|m| m.fields.iter().find(|f| f.name == field))
-            .is_some_and(|f| f.kind == FieldKind::Ref);
+            .is_some_and(|f| [FieldKind::Ref, FieldKind::CostAddress].contains(&f.kind));
         if let Value::String(_) = shown
-            && is_ref
+            && in_words
         {
             shown
         } else {
@@ -377,7 +389,7 @@ impl Run<'_> {
         }
     }
 
-    fn changes_of_new(
+    pub(super) fn changes_of_new(
         &self,
         ctx: &ReadCtx<'_>,
         ty: &str,
@@ -413,197 +425,19 @@ impl Run<'_> {
         ctx: &mut WriteCtx<'_>,
         at: UpsertAt<'_>,
         d: Desired,
-        found: Option<(Id, String)>,
+        found: Option<Found>,
         link_key: Option<&str>,
     ) -> (Option<Id>, ItemRecord) {
-        let UpsertAt {
-            ty,
-            place,
-            text: source,
-        } = at;
-        let mut rec = ItemRecord {
-            file: place.file.clone(),
-            sheet: place.sheet,
-            row: place.row,
-            object_type: ty.to_string(),
-            action: "create".into(),
-            source_text: source.to_string(),
-            name: d.name.clone(),
-            matched_by: None,
-            id: None,
-            changes: Vec::new(),
-            conflicts: Vec::new(),
-            duplicate_of: None,
-            message: None,
-            counterparty: None,
-            counterparty_matched_by: None,
-        };
-        let policy = self.req.options.update;
-        let result = match found {
-            None => {
-                let mut data = d.defaults.clone();
-                data.extend(d.data.clone());
-                if org_scoped(ty) {
-                    data.write(ORG, Ref::new(self.org_id));
-                }
-                rec.changes = self.changes_of_new(&ctx.read(), ty, &d.name, &data);
-                self.save(
-                    ctx,
-                    ty,
-                    CatalogItemInput {
-                        code: d.code.clone(),
-                        name: Some(d.name.clone()),
-                        data: Some(data),
-                        ..Default::default()
-                    },
-                    place,
-                )
-            }
-            Some((id, matched_by)) => {
-                rec.matched_by = Some(matched_by);
-                let base = match self.get(ty, &id).cloned() {
-                    Some(b) => b,
-                    None => match ctx.catalog_item_opt(&id) {
-                        Ok(Some(b)) => b,
-                        _ => {
-                            rec.action = "error".into();
-                            return (None, rec);
-                        }
-                    },
-                };
-                rec.name = base.name.clone();
-                let mut new_name = base.name.clone();
-                let mut new_code = base.code.clone();
-                let mut data = base.data.clone();
-                let r = ctx.read();
-                if normalize_name(&d.name) != normalize_name(&base.name) && !d.name.is_empty() {
-                    match policy {
-                        Policy::Overwrite => {
-                            rec.changes.push(FieldChange {
-                                field: "name".into(),
-                                label: "Найменування".into(),
-                                from: json!(base.name),
-                                to: json!(d.name),
-                                text: d.name.clone(),
-                            });
-                            new_name = d.name.clone();
-                        }
-                        Policy::FillEmpty => rec.conflicts.push(FieldConflict {
-                            field: "name".into(),
-                            label: "Найменування".into(),
-                            file: json!(d.name),
-                            base: json!(base.name),
-                        }),
-                        Policy::Never => {}
-                    }
-                }
-                if let Some(code) = &d.code
-                    && !code.is_empty()
-                    && code != &base.code
-                {
-                    match policy {
-                        Policy::Overwrite => {
-                            rec.changes.push(FieldChange {
-                                field: "code".into(),
-                                label: "Код".into(),
-                                from: json!(base.code),
-                                to: json!(code),
-                                text: code.clone(),
-                            });
-                            new_code = code.clone();
-                        }
-                        Policy::FillEmpty if base.code.is_empty() => {
-                            rec.changes.push(FieldChange {
-                                field: "code".into(),
-                                label: "Код".into(),
-                                from: Value::Null,
-                                to: json!(code),
-                                text: code.clone(),
-                            });
-                            new_code = code.clone();
-                        }
-                        Policy::FillEmpty => rec.conflicts.push(FieldConflict {
-                            field: "code".into(),
-                            label: "Код".into(),
-                            file: json!(code),
-                            base: json!(base.code),
-                        }),
-                        Policy::Never => {}
-                    }
-                }
-                for (k, v) in &d.data {
-                    if is_empty(Some(v)) {
-                        continue;
-                    }
-                    let bv = base.data.get(k).cloned();
-                    let bool_field = v.is_boolean();
-                    let base_empty = if bool_field {
-                        false
-                    } else {
-                        is_empty(bv.as_ref())
-                    };
-                    let bv_cmp = if bool_field && is_empty(bv.as_ref()) {
-                        Some(json!(false))
-                    } else {
-                        bv.clone()
-                    };
-                    if same(bv_cmp.as_ref(), Some(v)) {
-                        continue;
-                    }
-                    let change = FieldChange {
-                        field: k.clone(),
-                        label: Self::label(&r, ty, k),
-                        from: bv
-                            .as_ref()
-                            .map(|b| Self::value_of(&r, ty, k, b))
-                            // saturate: a value missing from the card compares as null
-                            .unwrap_or(Value::Null),
-                        to: Self::value_of(&r, ty, k, v),
-                        text: format!(
-                            "{} → {}",
-                            Self::text_of(&r, ty, k, bv.as_ref()),
-                            Self::text_of(&r, ty, k, Some(v))
-                        ),
-                    };
-                    match policy {
-                        Policy::Overwrite => {
-                            rec.changes.push(change);
-                            data.insert(k.clone(), v.clone());
-                        }
-                        Policy::FillEmpty if base_empty => {
-                            rec.changes.push(change);
-                            data.insert(k.clone(), v.clone());
-                        }
-                        Policy::FillEmpty => rec.conflicts.push(FieldConflict {
-                            field: k.clone(),
-                            label: change.label,
-                            file: change.to,
-                            base: change.from,
-                        }),
-                        Policy::Never => {}
-                    }
-                }
-                if rec.changes.is_empty() {
-                    rec.action = "match".into();
-                    Ok(base)
-                } else {
-                    rec.action = "update".into();
-                    self.save(
-                        ctx,
-                        ty,
-                        CatalogItemInput {
-                            id: Some(id),
-                            code: Some(new_code),
-                            name: Some(new_name.clone()),
-                            data: Some(data),
-                            ..Default::default()
-                        },
-                        place,
-                    )
-                }
+        let UpsertAt { ty, place, text } = at;
+        let mut rec = ItemRecord::of(place, ty, "create", text, &d.name);
+        let saved = match found {
+            None => self.create(ctx, at, d, &mut rec),
+            Some(found) => {
+                rec.matched_by = Some(found.by.to_string());
+                self.update(ctx, at, &d, &found.id, &mut rec)
             }
         };
-        match result {
+        match saved {
             Ok(item) => {
                 rec.name = item.name.clone();
                 rec.id = self.shown(Some(item.id));
@@ -621,6 +455,210 @@ impl Run<'_> {
                 (None, rec)
             }
         }
+    }
+
+    fn create(
+        &mut self,
+        ctx: &mut WriteCtx<'_>,
+        at: UpsertAt<'_>,
+        d: Desired,
+        rec: &mut ItemRecord,
+    ) -> std::result::Result<CatalogItem, Issue> {
+        let data = self.card_data(at.ty, &d);
+        rec.changes = self.changes_of_new(&ctx.read(), at.ty, &d.name, &data);
+        self.save(
+            ctx,
+            at.ty,
+            CatalogItemInput {
+                code: d.code,
+                name: Some(d.name),
+                data: Some(data),
+                ..Default::default()
+            },
+            at.place,
+        )
+    }
+
+    /// Puts the row over the stored card. A card that nothing changes is not saved.
+    fn update(
+        &mut self,
+        ctx: &mut WriteCtx<'_>,
+        at: UpsertAt<'_>,
+        d: &Desired,
+        id: &Id,
+        rec: &mut ItemRecord,
+    ) -> std::result::Result<CatalogItem, Issue> {
+        let base = match self.get(at.ty, id) {
+            Some(item) => item.clone(),
+            None => ctx
+                .read()
+                .catalog_item(id)
+                .map_err(|e| at.place.at("catalog_error", e.to_string()))?,
+        };
+        rec.name = base.name.clone();
+
+        let merged = Merged::of(&ctx.read(), at.ty, &base, d, self.req.options.update);
+        rec.changes = merged.changes;
+        rec.conflicts = merged.conflicts;
+        if rec.changes.is_empty() {
+            rec.action = "match".into();
+            return Ok(base);
+        }
+        rec.action = "update".into();
+        self.save(
+            ctx,
+            at.ty,
+            CatalogItemInput {
+                id: Some(*id),
+                code: Some(merged.code),
+                name: Some(merged.name),
+                data: Some(merged.data),
+                ..Default::default()
+            },
+            at.place,
+        )
+    }
+}
+
+/// A stored card with the values of a row put over it by the update policy.
+struct Merged {
+    policy: Policy,
+    name: String,
+    code: String,
+    data: Map<String, Value>,
+    changes: Vec<FieldChange>,
+    conflicts: Vec<FieldConflict>,
+}
+
+impl Merged {
+    fn of(ctx: &ReadCtx<'_>, ty: &str, base: &CatalogItem, d: &Desired, policy: Policy) -> Self {
+        let mut merged = Merged {
+            policy,
+            name: base.name.clone(),
+            code: base.code.clone(),
+            data: base.data.clone(),
+            changes: Vec::new(),
+            conflicts: Vec::new(),
+        };
+        merged.put_name(base, d);
+        merged.put_code(base, d);
+        for (field, value) in &d.data {
+            merged.put_field(ctx, ty, field, value);
+        }
+        merged
+    }
+
+    /// Records the value of the file as a change of the card or as a conflict with it. `true` if the
+    /// policy takes the value: always, or only into a blank field.
+    fn takes(&mut self, blank: bool, change: FieldChange) -> bool {
+        let takes = match self.policy {
+            Policy::Overwrite => true,
+            Policy::FillEmpty => blank,
+            Policy::Never => return false,
+        };
+        if takes {
+            self.changes.push(change);
+        } else {
+            self.conflicts.push(FieldConflict {
+                field: change.field,
+                label: change.label,
+                file: change.to,
+                base: change.from,
+            });
+        }
+        takes
+    }
+
+    fn put_name(&mut self, base: &CatalogItem, d: &Desired) {
+        if d.name.is_empty() || normalize_name(&d.name) == normalize_name(&base.name) {
+            return;
+        }
+        let change = FieldChange {
+            field: "name".into(),
+            label: "Найменування".into(),
+            from: json!(base.name),
+            to: json!(d.name),
+            text: d.name.clone(),
+        };
+        if self.takes(false, change) {
+            self.name.clone_from(&d.name);
+        }
+    }
+
+    fn put_code(&mut self, base: &CatalogItem, d: &Desired) {
+        let Some(code) = d
+            .code
+            .as_ref()
+            .filter(|c| !c.is_empty() && **c != base.code)
+        else {
+            return;
+        };
+        let filled = base.code.is_empty() && matches!(self.policy, Policy::FillEmpty);
+        let change = FieldChange {
+            field: "code".into(),
+            label: "Код".into(),
+            from: if filled {
+                Value::Null
+            } else {
+                json!(base.code)
+            },
+            to: json!(code),
+            text: code.clone(),
+        };
+        if self.takes(base.code.is_empty(), change) {
+            self.code.clone_from(code);
+        }
+    }
+
+    /// A field of the card. A blank value of the file says nothing, and a blank flag of the card is
+    /// «Ні», not a field to fill.
+    fn put_field(&mut self, ctx: &ReadCtx<'_>, ty: &str, field: &str, value: &Value) {
+        if is_empty(Some(value)) {
+            return;
+        }
+        let stored = self.data.get(field).cloned();
+        let blank = is_empty(stored.as_ref());
+        let unchanged = if value.is_boolean() && blank {
+            same(Some(&json!(false)), Some(value))
+        } else {
+            same(stored.as_ref(), Some(value))
+        };
+        if unchanged {
+            return;
+        }
+
+        let change = FieldChange {
+            field: field.to_string(),
+            label: Run::label(ctx, ty, field),
+            from: stored
+                .as_ref()
+                .map(|b| Run::value_of(ctx, ty, field, b))
+                // saturate: a value missing from the card compares as null
+                .unwrap_or(Value::Null),
+            to: Run::value_of(ctx, ty, field, value),
+            text: format!(
+                "{} → {}",
+                Run::text_of(ctx, ty, field, stored.as_ref()),
+                Run::text_of(ctx, ty, field, Some(value))
+            ),
+        };
+        if self.takes(blank && !value.is_boolean(), change) {
+            self.data.insert(field.to_string(), value.clone());
+        }
+    }
+}
+
+/// An item of the database matched with a row of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    pub id: Id,
+    /// What they matched by, as the report shows it: `link`, `code`, `iban`, `name`…
+    pub by: &'static str,
+}
+
+impl Found {
+    pub fn by(id: Id, by: &'static str) -> Self {
+        Found { id, by }
     }
 }
 

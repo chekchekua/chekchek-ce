@@ -1,14 +1,16 @@
-//! The module's register [`consignment.stock_at_agents`]: one file with its record, its declaration
-//! as a valued register and its mirror on 283 / 206.
+//! The module's registers, one file each: [`stock_at_agents`] with its record, its declaration as a
+//! valued register and its mirror on 283 / 206, and [`committent_sales`], the goods of committents
+//! that we have sold and not reported.
 
+pub mod committent_sales;
 pub mod stock_at_agents;
 
 pub use stock_at_agents::{AgentStockRecord, STOCK_AT_AGENTS};
 
-use engine::ModuleBuilder;
-use engine::accounting::invariants::ValuedZeroQtyZeroAmount;
-use engine::core_docs::OpeningContributors;
-use engine::stock::ValuedRegisters;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::core_docs::OpeningContributors;
+use module_sdk_ledger::invariants::ValuedZeroQtyZeroAmount;
+use module_sdk_ledger::stock::ValuedRegisters;
 
 use crate::model::CONTRACT_KINDS;
 
@@ -24,9 +26,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     }
     m.register(stock_at_agents::def())
         .mirror(stock_at_agents::mirror());
+    m.register(committent_sales::def());
     // Adds the «Запаси в комісіонерів і переробників» tab to «Введення залишків», derived from the
     // mirror: it has the same rows as 283 / 206 in «Залишки по рахунках».
-    m.contribute::<OpeningContributors>(engine::core_docs::MirrorOpening {
+    m.contribute::<OpeningContributors>(module_sdk_ledger::core_docs::MirrorOpening {
         register: STOCK_AT_AGENTS,
         table: stock_at_agents::OPENING_TAB,
         label: stock_at_agents::LABEL,

@@ -3,15 +3,16 @@
 //! and the last record of the employment terms.
 
 use chrono::NaiveDate;
-use engine::info::InfoRecord;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::params_object;
-use engine::typed::{FieldId, FieldValue, Ref, ReportParams, TypedRow};
+use module_sdk_ledger::info::InfoRecord;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::params_object;
+use module_sdk_ledger::typed::{FieldId, FieldValue, Ref, ReportParams, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::registers::payroll_hr::HR_REGISTER;
+use crate::hr::registers::record_value;
 
 /// The organization of a report: the first parameter of every report of the area.
 #[derive(ReportParams, Debug, Clone, PartialEq)]
@@ -76,13 +77,24 @@ pub(crate) fn dec_cell(d: Decimal) -> String {
     d.normalize().to_string()
 }
 
-pub(crate) fn name(ctx: &ReadCtx<'_>, id: Option<Id>) -> String {
-    // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-    // nothing to the books
-    id.and_then(|i| ctx.catalog_item_opt(&i).ok().flatten())
-        .map(|i| i.name)
-        // saturate: text for the user: a missing value shows as empty text
-        .unwrap_or_else(|| "Без підрозділу".into())
+/// The representation of the referenced object; blank without one.
+pub(crate) fn repr(ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<String> {
+    match id {
+        Some(id) => ctx.repr(&id.to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+/// The name of the card `id`; «Без підрозділу» without one.
+pub(crate) fn name(ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<String> {
+    let item = match id {
+        Some(id) => ctx.catalog_item_opt(&id)?,
+        None => None,
+    };
+    Ok(match item {
+        Some(item) => item.name,
+        None => "Без підрозділу".into(),
+    })
 }
 
 /// Whether the employee record takes part in the HR reports (civil-law contractors do not).
@@ -123,9 +135,7 @@ pub(crate) fn recorded<'a, T: FieldValue>(
     field: FieldId<T, impl Sized>,
 ) -> Result<Option<T>> {
     for r in records.rev() {
-        let Some(v) = r.value.as_object() else {
-            continue;
-        };
+        let v = record_value(r)?;
         if v.stored_at(field).is_none_or(Value::is_null) {
             continue;
         }

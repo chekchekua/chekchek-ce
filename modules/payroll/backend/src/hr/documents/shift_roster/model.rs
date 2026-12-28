@@ -4,16 +4,16 @@
 //! days), of their typed reading and of the field identifiers.
 
 use chrono::NaiveDate;
-use engine::kinds::{Division, Employee};
-use engine::meta::MatrixShape;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldSet, Ref};
-use kernel::Hours;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::meta::MatrixShape;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldSet, Ref};
 
 use super::ShiftRoster;
 use crate::hr::model::catalogs::work_schedule::WorkSchedule;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ShiftRoster => header = ShiftRosterHeader,
     tables = ShiftRosterTables
 );

@@ -9,9 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-engine = { workspace = true }
-kernel = { workspace = true }
-rusqlite = { workspace = true }
+module-sdk-ledger = { workspace = true }
 rust_decimal = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
@@ -20,7 +18,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 indexmap = { workspace = true }
 schemars = { workspace = true, features = ["chrono04"] }
-# Typed use case inputs (`engine::input!`)
+# Typed use case inputs (`module_sdk_ledger::input!`)
 livr = { workspace = true }
 base64 = { workspace = true }
 encoding_rs = { workspace = true }
@@ -34,8 +32,8 @@ quick-xml = { workspace = true }
 rust_xlsxwriter = { workspace = true }
 
 [dev-dependencies]
-# The test harness (`engine::testing::TestApp`): only in the builds of the tests
-engine = { workspace = true, features = ["test-stubs"] }
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
 proptest = { workspace = true }
 pretty_assertions = { workspace = true }
 

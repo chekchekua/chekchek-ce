@@ -14,6 +14,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
+import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/rpc/rpc_client.dart';
 
 import '../../../harness_core/harness.dart';
@@ -313,6 +314,69 @@ void main() {
       await goods.keys.escape();
       expect(form.leaveDialog.title, _ask);
       expect(app.location, '/documents/$invoiceId');
+    });
+  });
+
+  group('a draft nobody has typed into closes without a question', () {
+    const basedOn = '/documents/new/trade.sales_invoice?basedOn=$paymentId';
+
+    testWidgets('entered «на підставі»: Esc on the open form', (tester) async {
+      final rpc = _rpc()..onValue('doc.new', invoiceJson(id: null));
+      final app = await pumpApp(tester, rpc, location: '/documents');
+      final form = await _open(app, basedOn);
+      expect(form.isDirty, isFalse);
+
+      await app.screen.keys.escape();
+      expect(app.screen, hidesText(_ask));
+      expect(app.location, '/documents');
+    });
+
+    testWidgets('entered «на підставі»: Esc while the form opens', (
+      tester,
+    ) async {
+      final answer = Completer<Object?>();
+      final rpc = _rpc()..on('doc.new', (_) => answer.future);
+      final app = await pumpApp(tester, rpc, location: '/documents');
+      // The spinner of the opening form never settles.
+      HarnessSettle.framesOnly();
+      unawaited(app.router.push<Object?>(basedOn));
+      await app.screen.settle();
+      expect(app.location, basedOn);
+
+      await app.screen.keys.escape();
+      expect(app.screen, hidesText(_ask));
+      expect(app.location, '/documents');
+      answer.complete(invoiceJson(id: null));
+      await app.screen.settle();
+      expect(app.screen, hidesText(_ask));
+    });
+
+    testWidgets('a copy that opens ready made', (tester) async {
+      final app = await pumpApp(tester, _rpc(), location: '/documents');
+      const address = '/documents/new/trade.sales_invoice';
+      unawaited(
+        app.router.push<Object?>(
+          address,
+          extra: Document.fromJson(invoiceJson(id: null)),
+        ),
+      );
+      await app.screen.settle();
+      expect(app.documentForm.isDirty, isFalse);
+
+      await app.screen.keys.escape();
+      expect(app.screen, hidesText(_ask));
+      expect(app.location, '/documents');
+    });
+
+    testWidgets('after the first edit it asks', (tester) async {
+      final rpc = _rpc()..onValue('doc.new', invoiceJson(id: null));
+      final app = await pumpApp(tester, rpc, location: '/documents');
+      final form = await _open(app, basedOn);
+      await _makeDirty(form);
+
+      await app.screen.keys.escape();
+      expect(form.leaveDialog.title, _ask);
+      expect(app.location, basedOn);
     });
   });
 

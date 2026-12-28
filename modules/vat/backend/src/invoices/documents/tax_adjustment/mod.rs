@@ -4,22 +4,34 @@
 pub mod print {
     pub mod vat_adjustment;
 }
+mod change_date;
 pub mod groups;
 mod invariants;
 mod model;
+mod non_payer;
 mod posting;
 
 pub use model::{TaxAdjustment, TaxAdjustmentHeader};
-pub use posting::{decrease_entry, decrease_registered_on};
+pub use posting::{decrease_entry, decrease_registered_on, decreases_by_registration};
 
-use engine::ModuleBuilder;
-use engine::core_catalogs::Item;
-use engine::document::{BasedOnCheck, Phase};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FieldSet, FromBasis, Ref, Remainder, Taken, TypedRow};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::caps::refs::{
+    MoneyPaymentBank, MoneyPaymentCash, SupplyPriceChangeCustomer, SupplyReturnCustomer,
+};
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::core_catalogs::Item;
+use module_sdk_ledger::document::{BasedOnCheck, Phase};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::requisites::KeptRequisite;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{
+    AnyDocRef, ByCap, CapSource, DocDraft, FieldSet, FromBasis, NoFields, Ref, Remainder, Taken,
+    TypedRow,
+};
 
-use crate::invoices::documents::common::{adjusted_invoice, draft_of_ref, erpn_extra};
+use crate::invoices::documents::common::adjustments_of;
+use crate::invoices::documents::common::{adjusted_invoice, erpn_extra};
 use crate::invoices::documents::numbering;
 use crate::invoices::documents::rows::{
     self, AdjustmentRow, AdjustmentTables, InvoiceRow, InvoiceTotals, ROWS,
@@ -41,6 +53,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<TaxAdjustment>()
         .invariants()
         .based_on::<TaxInvoice>()
+        .based_on::<ByCap<SupplyReturnCustomer>>()
+        .based_on::<ByCap<SupplyPriceChangeCustomer>>()
+        .based_on::<ByCap<MoneyPaymentBank>>()
+        .based_on::<ByCap<MoneyPaymentCash>>()
         .legal_path(super::DATED_BY_EVENT);
 }
 
@@ -179,7 +195,7 @@ pub fn decreases_credit(doc: &Document) -> Result<bool> {
     }
     for r in doc.rows(ROWS) {
         if r.read(InvoiceRow::F.vat_rate)?
-            .is_some_and(engine::vat::VatRate::is_taxed)
+            .is_some_and(module_sdk_ledger::vat::VatRate::is_taxed)
         {
             return Ok(true);
         }
@@ -223,7 +239,7 @@ pub fn redundant_rows(invoice: &Document) -> Result<Vec<Row>> {
             i64::try_from(i + 1)
                 .map_err(|_| Error::internal("забагато рядків ПН"))
                 .and_then(|n| {
-                    engine::typed::LineRef::new(n)
+                    module_sdk_ledger::typed::LineRef::new(n)
                         .ok_or_else(|| Error::internal("забагато рядків ПН"))
                 })?,
         );
@@ -237,8 +253,46 @@ pub fn redundant_rows(invoice: &Document) -> Result<Vec<Row>> {
 /// Such an adjustment books nothing and, together with the invoice it adjusts, stays out of the
 /// return.
 pub fn is_redundant(doc: &Document) -> Result<bool> {
-    Ok(doc.doc_type == crate::invoices::documents::TAX_ADJUSTMENT
-        && doc.header.read(H.redundant)? == Some(true))
+    Ok(doc.doc_type == TAX_ADJUSTMENT && doc.header.read(H.redundant)? == Some(true))
+}
+
+/// The latest adjustment registered in ЄРПН to the redundant tax invoice that `doc` corrects, for an
+/// adjustment of type 20. With it, the supplier registers the adjustment, whose sections А and Б
+/// stay blank and which names the earlier adjustment (Порядок № 1307 п. 25 абз. 7–9).
+pub fn earlier_of_redundant(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
+    if !is_redundant(doc)? {
+        return Ok(None);
+    }
+    let Some(invoice) = doc.header.read(H.tax_invoice)? else {
+        return Ok(None);
+    };
+    let own = AnyDocRef(doc.id);
+    let others = adjustments_of(ctx, &invoice.id(), Some(&own))?;
+    let mut earlier = None;
+    for other in others {
+        if other.is_posted()
+            && !other.deletion_mark
+            && !is_redundant(&other)?
+            && erpn::submission(ctx, &other.id)?.is_some_and(|s| s.registered_at.is_some())
+        {
+            earlier = Some(other);
+        }
+    }
+    Ok(earlier)
+}
+
+/// Whether the document `invoice` is a tax invoice of type 22, the export of separate kinds of goods
+/// (п. 97 підрозд. 2 розд. XX ПКУ).
+pub fn special_export(ctx: &dyn module_sdk_ledger::BoundedReads, invoice: &Id) -> Result<bool> {
+    use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
+    let Some(doc) = ctx.document_opt(invoice)? else {
+        return Ok(false);
+    };
+    Ok(doc.doc_type == TAX_INVOICE
+        && doc.header.read(TaxInvoiceHeader::F.reason_type)? == Some(ReasonType::ExportSpecial))
 }
 
 /// Whether the adjustment changes neither the liabilities nor the volumes ([`Effect::NoChange`]:
@@ -305,7 +359,10 @@ impl PreviousInvoice {
 /// The tax invoice that the adjustment `doc` adjusts: the document of the program it links,
 /// otherwise the tax invoice of the previous program that its number and date name. Returns `None`
 /// if there is neither (a draft that the accountant completes).
-pub fn adjusted(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Adjusted>> {
+pub fn adjusted(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Adjusted>> {
     if let Some(ti) = doc.header.read(H.tax_invoice)? {
         return Ok(ctx
             .document_opt(&ti.id())?
@@ -321,7 +378,7 @@ pub fn adjusted(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option
 /// or if it is one of the previous program that the opening balances do not hold (its rows are
 /// those the accountant typed).
 pub fn adjusted_document(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<Document>> {
     Ok(match adjusted(ctx, doc)? {
@@ -336,7 +393,7 @@ pub fn adjusted_document(
             let Some((opening, advance)) = found else {
                 return Ok(None);
             };
-            let rates = engine::vat::VatRates::on(ctx, opening.date)?;
+            let rates = module_sdk_ledger::vat::VatRates::on(ctx, opening.date)?;
             let name = contract_name(ctx, &contract.id())?;
             match advance.rate(&rates) {
                 Some(rate) => Some(crate::invoices::queries::previous::invoice_of(
@@ -354,10 +411,10 @@ pub fn adjusted_document(
 }
 
 /// The name of a contract for a text.
-fn contract_name(ctx: &dyn engine::BoundedReads, contract: &Id) -> Result<String> {
+fn contract_name(ctx: &dyn module_sdk_ledger::BoundedReads, contract: &Id) -> Result<String> {
     Ok(ctx
         .catalog_item_of(
-            <engine::kinds::Contract as engine::typed::Kind>::CODE,
+            <module_sdk_ledger::kinds::Contract as module_sdk_ledger::typed::Kind>::CODE,
             contract,
         )?
         .name)
@@ -403,7 +460,7 @@ pub fn adjusts_reverse_charge(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool>
 /// A row found in the invoice that has no code of goods / services takes the code of that
 /// invoice row: the adjustment corrects the indicators of that very row (п. 23 Порядку № 1307 —
 /// показники рядка ПН, що коригується), and ЄРПН refuses a row without the code (п. 201.1 ПКУ).
-fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+fn fill_invoice_lines(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let (r, a) = (InvoiceRow::F, AdjustmentRow::F);
     // The tax invoice of the program or of the previous program.
     let Some(invoice) = adjusted_document(ctx, doc)? else {
@@ -419,10 +476,8 @@ fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
                 // damaged number is an error.
                 l.get_i64(groups::LINE)?,
                 l.read(r.item)?,
-                // saturate: a line without a description has none
-                l.read(r.description)?.unwrap_or_default(),
-                // saturate: a line without УКТ ЗЕД has none
-                l.read(r.uktzed)?.unwrap_or_default().trim().to_string(),
+                l.read_or_default(r.description)?,
+                l.read_or_default(r.uktzed)?.trim().to_string(),
             ))
         })
         .collect::<Result<_>>()?;
@@ -438,8 +493,7 @@ fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
             continue;
         }
         let item = row.read(r.item)?;
-        // saturate: a row without a description matches by the item only
-        let description = row.read(r.description)?.unwrap_or_default();
+        let description = row.read_or_default(r.description)?;
         let matches = |k: &(i64, Option<Ref<Item>>, String, String)| {
             (item.is_some() && k.1 == item) || (!description.is_empty() && k.2 == description)
         };
@@ -455,7 +509,7 @@ fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
             // shown as the difference ([`groups`]).
             match found
                 .or((keys.len() == 1).then_some(0))
-                .and_then(|i| engine::typed::LineRef::new(keys[i].0))
+                .and_then(|i| module_sdk_ledger::typed::LineRef::new(keys[i].0))
             {
                 Some(line) => rows::set(row, a.invoice_line, line),
                 None => row.unset(a.invoice_line),
@@ -473,9 +527,7 @@ fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
         }
         // This is the invoice row that the adjustment row names, or the one it was matched with.
         if let Some(pos) = pos.filter(|p| found == Some(*p) || (explicit && found.is_none()))
-            // saturate: a row without УКТ ЗЕД counts as blank, so the code below gives it the
-            // invoice row's code
-            && row.read(r.uktzed)?.unwrap_or_default().trim().is_empty()
+            && row.read_or_default(r.uktzed)?.trim().is_empty()
             && !keys[pos].3.is_empty()
         {
             rows::set_taken(row, r.uktzed, keys[pos].3.clone());
@@ -484,14 +536,62 @@ fn fill_invoice_lines(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     Ok(())
 }
 
+/// Gives the rows of an adjustment that the program draws up the descriptions of the rows of the
+/// invoice they correct (with what the accountant added there: a VIN code, IMEI of the units), so
+/// the accountant changes the description for the new row from it, and a description other than
+/// that of the invoice is one typed by hand ([`groups::NewDescription`]). An adjustment of the
+/// goods themselves names the new ones.
+pub(crate) fn describe_by_invoice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
+    if is_nomenclature(doc)? || is_no_change(doc)? {
+        return Ok(());
+    }
+    let Some(invoice) = adjusted_document(ctx, doc)? else {
+        return Ok(());
+    };
+    fill_invoice_lines(ctx, doc)?;
+    let (lines, _) = groups::current_lines(ctx, &invoice, Some(doc))?;
+    let r = InvoiceRow::F;
+    for row in doc.rows_mut(ROWS) {
+        let Some(line) = row.read(AdjustmentRow::F.invoice_line)? else {
+            continue;
+        };
+        let item = row.read(r.item)?;
+        for l in &lines {
+            if l.get_i64(groups::LINE)? == line.as_i64()
+                && item.is_some()
+                && l.read(r.item)? == item
+            {
+                rows::set_taken(row, r.description, l.read_or_default(r.description)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DocumentType for TaxAdjustment {
+    /// Those it was submitted to ЄРПН with ([`erpn::requisites`]).
+    fn keeps_own_requisites(&self) -> bool {
+        true
+    }
+
+    fn kept_requisites(
+        &self,
+        ctx: &ReadCtx<'_>,
+        doc: &Document,
+    ) -> Result<Option<Vec<KeptRequisite>>> {
+        erpn::requisites::against_cards(ctx, doc)
+    }
+
     /// Setting the flag «Зайво складена ПН» on an adjustment whose table holds no change yet (only
     /// the rows «на підставі» the invoice, or none) decreases the invoice in full: every row of it
     /// with «−», code 301, a decrease for an error (Порядок № 1307 п. 25). Otherwise the table
     /// would have to be typed by hand, row by row, against the invoice.
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -517,7 +617,10 @@ impl DocumentType for TaxAdjustment {
         };
         doc.header.write(H.kind, AdjustmentKind::Decrease);
         doc.header.write(H.reason, AdjustmentReason::Error);
-        *doc.rows_mut(ROWS) = redundant_rows(&invoice)?;
+        *doc.rows_mut(ROWS) = match earlier_of_redundant(ctx, doc)? {
+            Some(_) => Vec::new(),
+            None => redundant_rows(&invoice)?,
+        };
         Ok(())
     }
 
@@ -527,16 +630,29 @@ impl DocumentType for TaxAdjustment {
             "Розрахунок коригування",
             "Розрахунки коригування")
 .total_labels(&crate::invoices::documents::rows::InvoiceTotals::LABELS).moves(&["vat.invoices"])
-        .capability(Cap::VatAdjustment(engine::settlements::Side::Customer))
+        .capability(Cap::VatAdjustment(Side::Customer))
         .number_prefix("РК-")
         .hryvnia_only()
         .based_on(&[TAX_INVOICE])
+        // The documents that change an invoiced supply or give back its money (п. 192.1 ПКУ).
+        .based_on_capability(Cap::SupplyReturn(Side::Customer))
+        .based_on_capability(Cap::SupplyPriceChange(Side::Customer))
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Bank))
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Cash))
         // An adjustment corrects a tax invoice already drawn up (п. 192.1 ПКУ), so it is not dated
         // before it. The error goes on «Дата», where the fix usually is.
         .base_date(
             BaseDate::consumes("коригують уже складену податкову накладну (п. 192.1 ПКУ)")
+                .of(&[TAX_INVOICE])
                 .field_on_date(H.tax_invoice.name())
                 .message("Дата РК не може бути раніше дати податкової накладної ({baseDate}): {reason}, а «{base}» складено пізніше за {date}"),
+        )
+        .base_date(
+            BaseDate::consumes("коригують зміну, яку записав цей документ (п. 192.1 ПКУ)")
+                .of_capability(Cap::SupplyReturn(Side::Customer))
+                .of_capability(Cap::SupplyPriceChange(Side::Customer))
+                .of_capability(Cap::MoneyPayment(HolderKind::Bank))
+                .of_capability(Cap::MoneyPayment(HolderKind::Cash)),
         )
         // An adjustment of a tax invoice is made «до податкової накладної» (п. 192.1 ПКУ), so it
         // takes that invoice's buyer and contract, which are read-only while the invoice is its
@@ -552,10 +668,10 @@ impl DocumentType for TaxAdjustment {
         .totals_of::<InvoiceTotals>()
     }
 
-    /// Only a posted tax invoice is adjusted.
+    /// Only a posted tax invoice is adjusted, by a posted document of the change.
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         crate::invoices::documents::based_on::adjustment(ctx, src)
@@ -573,14 +689,18 @@ impl DocumentType for TaxAdjustment {
         })
     }
 
-    fn extra_json(&self, ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Value>> {
+    fn extra_json(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+    ) -> Result<Option<Value>> {
         erpn_extra(ctx, doc)
     }
 
     /// [`Phase::Edit`]: details without which ЄРПН rejects the document (УКТЗЕД / ДКПП, unit) are shown at save and post time but do not block posting ([`rows::registration_warnings`]). [`Phase::Withdraw`]: an adjustment registered in ЄРПН (or under review, or awaiting the buyer) cannot be unposted or marked for deletion ([`erpn::check_can_unpost`]). The warnings that read the other adjustments of the invoice and the books run on posting ([`Self::check_books`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -604,15 +724,7 @@ impl DocumentType for TaxAdjustment {
                 TaxAdjustmentHeader::F.counterparty.error(msg),
             ));
         }
-        out.notices(crate::invoices::documents::unit_codes::ambiguity_warnings(
-            ctx, doc,
-        )?);
-        out.notices(crate::invoices::documents::unit_codes::imei_warnings(
-            ctx, doc,
-        )?);
-        out.notices(crate::invoices::documents::unit_codes::confirmed_non_standard(doc)?);
-        out.notices(crate::invoices::documents::unit_codes::unconfirmed_adjustment(doc)?);
-        out.notices(non_payer_warning(ctx, doc)?);
+        out.notices(non_payer::warning(ctx, doc)?);
         out.notices(services_return_warning(ctx, doc)?);
         out.notices(regime_change_date_warning(doc)?);
         Ok(())
@@ -620,8 +732,9 @@ impl DocumentType for TaxAdjustment {
 
     /// The warnings of posting, which read other documents and the books: rows that a decrease
     /// cannot show against the current rows of the invoice after its earlier adjustments
-    /// ([`groups::warnings`]), and a decrease that the books do not record
-    /// ([`unbacked_decrease_warning`]).
+    /// ([`groups::warnings`]), a decrease that the books do not record
+    /// ([`unbacked_decrease_warning`]) and a date that is not the date of the change
+    /// ([`change_date`]; before a return it is an error).
     fn check_books(
         &self,
         ctx: &dyn PostingReads,
@@ -631,18 +744,30 @@ impl DocumentType for TaxAdjustment {
     ) -> Result<()> {
         if phase == Phase::Commit && out.shows_warnings() {
             out.notices(groups::warnings(ctx, doc)?);
+            out.notices(invariants::other_goods_warnings(ctx, doc)?);
             out.notices(unbacked_decrease_warning(ctx, doc)?);
+            out.notices(change_date::warning(ctx, doc)?);
+        } else if phase == Phase::Commit {
+            out.errors(change_date::too_early(ctx, doc)?);
         }
         Ok(())
     }
 
     /// Fills the sequential number under monthly numbering (п. 6 Порядку № 1307). It reads the
     /// documents of the month, so it runs only on saving ([`numbering::fill`]).
-    fn fill_on_save(&self, ctx: &dyn engine::PostingReads, doc: &mut Document) -> Result<()> {
+    fn fill_on_save(
+        &self,
+        ctx: &dyn module_sdk_ledger::PostingReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         numbering::fill(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         if let Some(ti) = doc.header.read(H.tax_invoice)?
             && let Some(src) = ctx.document_opt(&ti.id())?
         {
@@ -653,18 +778,9 @@ impl DocumentType for TaxAdjustment {
         fill_invoice_lines(ctx, doc)?;
         rows::recalc_document_rows(ctx, doc)?;
         // A correction without a change of the sums has no sums of its own; a change of the
-        // nomenclature keeps its signed rows even when they give zero (the units named in the tax
-        // invoice on an advance).
+        // nomenclature keeps its signed rows even when they give zero.
         if doc.header.read(H.kind)? == Some(AdjustmentKind::NoChange) {
             rows::zero_change_rows(doc);
-        }
-        crate::invoices::documents::unit_codes::normalize(doc);
-        // The flag is written only when the column is shown, so documents without such goods stay
-        // as they were.
-        if crate::invoices::documents::unit_codes::shown(ctx, doc)? {
-            rows::set(&mut doc.header, H.unit_codes_shown, true);
-        } else {
-            doc.header.unset(H.unit_codes_shown);
         }
         groups::store(ctx, doc)
     }
@@ -681,11 +797,72 @@ impl DocumentType for TaxAdjustment {
         &self,
         tx: &mut WriteCtx<'_>,
         doc: &Document,
-        _event: engine::document::Event,
+        _event: module_sdk_ledger::document::Event,
     ) -> Result<()> {
         erpn::keep_in_step(tx, doc)
     }
 }
+
+/// Fills `doc` with the adjustment the generator would draw up (`draft`): the invoice with its
+/// buyer and contract, the kind, the reason, the document of the change, the date and the rows.
+fn take_generated(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    doc: &mut Document,
+    draft: &Document,
+) -> Result<()> {
+    let generated = TaxAdjustmentHeader::read_draft(&draft.header).strict()?;
+    doc.header.write_opt(H.tax_invoice, generated.tax_invoice);
+    doc.header.write_opt(H.counterparty, generated.counterparty);
+    doc.header.write_opt(H.contract, generated.contract);
+    if let Some(kind) = generated.kind {
+        doc.header.write(H.kind, kind);
+    }
+    if let Some(reason) = generated.reason {
+        doc.header.write(H.reason, reason);
+    }
+    if let Some(source) = generated.source_document {
+        doc.header.write(H.source_document, source);
+    }
+    let closed = ctx
+        .lock_date(&doc.org)?
+        .is_some_and(|lock| draft.date <= lock);
+    if !closed || doc.date < draft.date {
+        doc.date = draft.date;
+    }
+    *doc.rows_mut(ROWS) = draft.rows(ROWS).to_vec();
+    doc.comment = draft.comment.clone();
+    describe_by_invoice(ctx, doc)
+}
+
+/// «Розрахунок коригування» на підставі the document of the change: a return of the buyer, a change
+/// of the price, a refund. The generator tells which tax invoice it corrects and by how much
+/// ([`crate::invoices::documents::generator::adjustment_on`]); a change spread over several
+/// invoices gives the next one each time.
+macro_rules! on_the_change {
+    ($($marker:ty),* $(,)?) => {$(
+        impl FromBasis<ByCap<$marker>> for TaxAdjustment {
+            fn from_basis(
+                basis: &CapSource<NoFields>,
+                taken: &Taken,
+                ctx: &dyn module_sdk_ledger::InteractiveReads,
+                doc: &mut Document,
+            ) -> Result<Remainder<()>> {
+                let draft = taken.rest(|_| {
+                    crate::invoices::documents::generator::adjustment_on(ctx, &basis.doc)
+                })?;
+                take_generated(ctx, doc, draft.get())?;
+                Ok(draft.map(|_| ()))
+            }
+        }
+    )*};
+}
+
+on_the_change!(
+    SupplyReturnCustomer,
+    SupplyPriceChangeCustomer,
+    MoneyPaymentBank,
+    MoneyPaymentCash,
+);
 
 /// «Розрахунок коригування» на підставі «Податкова накладна» adjusts that invoice and takes its
 /// buyer and contract. If the books record a decrease for the invoice (a return, a refund, a
@@ -695,12 +872,12 @@ impl FromBasis<TaxInvoice> for TaxAdjustment {
     fn from_basis(
         basis: &DocDraft<TaxInvoice>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let src = &basis.doc;
         doc.header
-            .write(H.tax_invoice, engine::typed::Link::new(src.id));
+            .write(H.tax_invoice, module_sdk_ledger::typed::Link::new(src.id));
         // Takes the deal party and contract of the invoice (they use the same keys).
         if let Some(cp) = basis.header.counterparty {
             doc.header.write(H.counterparty, cp);
@@ -708,9 +885,8 @@ impl FromBasis<TaxInvoice> for TaxAdjustment {
         if let Some(contract) = basis.header.contract {
             doc.header.write(H.contract, contract);
         }
-        // The date stays that of the draft: `doc.new` without a date already gives one not earlier
-        // than the base, and a date the caller gives is kept unless it is earlier than the
-        // decrease.
+        // The date is that of the decrease (п. 192.1 ПКУ, [`change_date`]), not the day of the entry.
+        // In a closed period it stays the date of the draft, which can be saved.
         //
         // The decrease the books hold for this invoice (a return, a refund, a «Коригування
         // реалізації») gives the reason, the document and the rows, as the generator draws them up
@@ -722,21 +898,7 @@ impl FromBasis<TaxInvoice> for TaxAdjustment {
         let pending = taken
             .rest(|_| crate::invoices::documents::generator::pending_adjustment_for(ctx, src))?;
         if let Some(draft) = pending.get() {
-            let generated = TaxAdjustmentHeader::read_draft(&draft.header).strict()?;
-            if let Some(kind) = generated.kind {
-                doc.header.write(H.kind, kind);
-            }
-            if let Some(reason) = generated.reason {
-                doc.header.write(H.reason, reason);
-            }
-            if let Some(source) = generated.source_document {
-                doc.header.write(H.source_document, source);
-            }
-            if doc.date < draft.date {
-                doc.date = draft.date;
-            }
-            *doc.rows_mut(ROWS) = draft.rows(ROWS).to_vec();
-            doc.comment = draft.comment.clone();
+            take_generated(ctx, doc, draft)?;
             return Ok(pending.map(|_| ()));
         }
         // With no decrease in the books, the rows of the invoice come without the change and
@@ -763,7 +925,7 @@ impl FromBasis<TaxInvoice> for TaxAdjustment {
                 );
                 // Keeps the description, the code, the unit and the rate of the invoice line.
                 rows::mark_taken(&mut row);
-                if let Some(line) = engine::typed::LineRef::new(line) {
+                if let Some(line) = module_sdk_ledger::typed::LineRef::new(line) {
                     rows::set(&mut row, AdjustmentRow::F.invoice_line, line);
                 }
                 Ok(row)
@@ -773,47 +935,6 @@ impl FromBasis<TaxInvoice> for TaxAdjustment {
         doc.header.unset(H.reason);
         Ok(taken.whole())
     }
-}
-
-/// Warns about a decrease of the price (or of the volume of services) of a supply to a buyer who
-/// was not a VAT payer on the date of the supply (a tax invoice of type 02). ПКУ п. 192.2 абз. 2:
-/// «Зменшення суми податкових зобов'язань платника податку - постачальника в разі зміни суми
-/// компенсації вартості товарів/послуг, наданих особам, що не були платниками цього податку на дату
-/// такого постачання, дозволяється лише при поверненні раніше поставлених товарів у власність
-/// постачальника з наданням отримувачу повної грошової компенсації їх вартості, у тому числі при
-/// перегляді цін, пов'язаних з гарантійною заміною товарів або низькоякісних товарів відповідно до
-/// закону або договору». «У тому числі» belongs to the return: a revision of the price for low
-/// quality without the return of the goods does not lower the liabilities either. This is a
-/// warning, not a block, because an adjustment entered by hand may stand for a return.
-fn non_payer_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Notice>> {
-    // saturate(input): `non_payer_warning` reads the input of a form, a card or a draft before it
-    // is saved; the generic check of the save reports a malformed field
-    let h = TaxAdjustmentHeader::read_draft(&doc.header).value;
-    if is_increase(doc)?
-        || is_no_change(doc)?
-        || !matches!(
-            h.reason,
-            Some(AdjustmentReason::Price | AdjustmentReason::Qty)
-        )
-    {
-        return Ok(None);
-    }
-    let Some(ti) = h.tax_invoice else {
-        return Ok(None);
-    };
-    let Some(invoice) = draft_of_ref::<TaxInvoice>(ctx, ti.r())? else {
-        return Ok(None);
-    };
-    if invoice.header.reason_type != Some(ReasonType::NonPayer) {
-        return Ok(None);
-    }
-    Ok(Some(Notice::on(
-        VatNotice::NonPayerDecrease,
-        FieldError::new(
-            H.reason.name(),
-            "Покупець не був платником ПДВ на дату постачання (ПН типу 02): зменшити податкові зобов'язання через зміну ціни чи обсягу без повернення товару не можна, і через низьку якість теж — лише в разі повернення товару з повною грошовою компенсацією його вартості (п. 192.2 ПКУ)",
-        ),
-    )))
 }
 
 /// Warns about a decrease of the liabilities that the books do not record: a decreasing adjustment
@@ -882,7 +1003,7 @@ fn unbacked_decrease_warning(ctx: &dyn PostingReads, doc: &Document) -> Result<O
 /// service cannot be returned: its volume (102) or its price (101) changes (the ДПС codes of
 /// reasons, п. 23 Порядку № 1307).
 fn services_return_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<Notice>> {
     if doc.header.read(H.reason)? != Some(AdjustmentReason::Return) {
@@ -915,11 +1036,12 @@ fn services_return_warning(
 
 /// Warns about a decrease for the reason «Зміна номенклатури»: the advance is offset by a supply
 /// under another VAT regime («Без ПДВ» against a rate with VAT), which gives the code 103 and a new
-/// tax invoice (a provisional decision). The program dates both by the shipment, but the date is
-/// disputed. ДПС names the date of the event that changed the regime (ЗІР 101.12 № 42773), and a
-/// change of the purpose of an advance is dated by the change itself. With the advance «Без ПДВ» on
-/// 03.03, the additional agreement on 25.03 and the shipment on 10.04, the VAT 1 000,00 falls in
-/// March or in April. The accountant is told; the question is open.
+/// tax invoice. Both, and the liabilities, are dated by the change of the subject of the supply that
+/// a document confirms before the shipment, otherwise by the shipment. The program learns of such a
+/// document from the «Ручна операція» that moves the advance to the contract of the supplementary
+/// agreement (`manual_operation::advance` of the core): with the advance «Без ПДВ» on 03.03, the
+/// agreement on 25.03 and the shipment on 10.04 the VAT 1 000,00 is of March. An advance left under
+/// its contract is offset by the shipment, and the accountant is told what the date rests on.
 fn regime_change_date_warning(doc: &Document) -> Result<Option<Notice>> {
     if doc.header.read(H.kind)? != Some(AdjustmentKind::Decrease)
         || doc.header.read(H.reason)? != Some(AdjustmentReason::Nomenclature)
@@ -927,10 +1049,10 @@ fn regime_change_date_warning(doc: &Document) -> Result<Option<Notice>> {
         return Ok(None);
     }
     Ok(Some(Notice::on(
-        VatNotice::RegimeChangeDateDisputed,
+        VatNotice::RegimeChangeDate,
         FieldError::new(
             H.reason.name(),
-            "Аванс зараховано постачанням іншого режиму ПДВ («Без ПДВ» проти ставки з ПДВ): цей розрахунок коригування (код причини 103) і нову податкову накладну програма датує відвантаженням — тимчасове рішення, правило уточнюється. Дата спірна: якщо предмет поставки змінено раніше (додаткова угода, специфікація), ДПС називає дату події, що змінила режим (ЗІР 101.12 № 42773), — тоді податкові зобов'язання виникають у місяці цієї події. Перевірте дату перед реєстрацією",
+            "Аванс зараховано постачанням іншого режиму ПДВ («Без ПДВ» проти ставки з ПДВ): розрахунок коригування (код причини 103), нову податкову накладну й зобов'язання датовано відвантаженням. Якщо предмет постачання змінено документом до відвантаження (додаткова угода, специфікація), їхня дата — дата цього документа: заведіть для угоди окремий договір, датою угоди перенесіть на нього аванс ручною операцією Дт 681 Кт 681, відвантаження оформіть за цим договором і сформуйте податкові документи ще раз",
         ),
     )))
 }

@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use engine::platform::reference::PackStore;
-use engine::prelude::*;
-use engine::testing::TestApp;
 use mod_cash::CashModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::reference::PackStore;
+use module_sdk_ledger::testing::TestApp;
+use module_sdk_ledger::testing::sql::Connection;
 use pretty_assertions::assert_eq;
-use rusqlite::Connection;
 
 use crate::common::stubs;
 

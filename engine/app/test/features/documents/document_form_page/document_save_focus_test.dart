@@ -3,10 +3,12 @@
 // the form there is a new page, where the focus would be on no field
 // (`FLUTTER-VIEW` in the browser). The same field, «Коментар» or the same cell
 // gets it back; a saved document keeps it as it was.
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -42,6 +44,44 @@ Future<TestApp> _openNew(WidgetTester tester) =>
     pumpApp(tester, _rpc(), location: '/documents/new/trade.sales_invoice');
 
 void main() {
+  testWidgets('a new document: a comment typed while it is being saved stays '
+      'and is saved next', (tester) async {
+    final gate = Completer<void>();
+    final rpc = _rpc();
+    JsonMap saved(JsonMap doc) => {
+      ...recalcInvoice(doc),
+      'id': invoiceId,
+      'number': 'РН-000100',
+      'version': 1,
+      'status': 'DRAFT',
+    };
+    rpc.on('doc.save', (p) async {
+      await gate.future;
+      return saved(asJsonMap(p['doc']));
+    });
+    final app = await pumpApp(
+      tester,
+      rpc,
+      location: '/documents/new/trade.sales_invoice',
+    );
+    final form = app.documentForm;
+    HarnessSettle.framesOnly();
+    await form.save();
+    await form.comment.enterText('Дзвонили зі складу');
+    gate.complete();
+    HarnessSettle.reset();
+    await tester.pumpAndSettle();
+    expect(app.documentForm.comment.value, 'Дзвонили зі складу');
+    expect(app.documentForm.isDirty, isTrue);
+
+    await app.documentForm.save();
+    final sent = asJsonMap(rpc.lastParams('doc.save')['doc']);
+    expect(sent['id'], invoiceId);
+    expect(sent['comment'], 'Дзвонили зі складу');
+    expect(app.location, AppRoutes.document(invoiceId));
+    expect(app.documentForm.isDirty, isFalse);
+  });
+
   testWidgets('a new document: after Ctrl+S at its own address the same '
       'header field has the keyboard', (tester) async {
     final app = await _openNew(tester);

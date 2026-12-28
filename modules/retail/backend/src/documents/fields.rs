@@ -2,9 +2,9 @@
 //! block), the choices of a store row's item ([`store_item`]) and of the inventory count that a
 //! write-off or a surplus is based on ([`inventory_choices`]).
 
-use engine::core_catalogs::{ItemData, ItemKind};
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldSet, Ref};
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldSet, Ref};
 
 use crate::model::catalogs::RetailStore;
 

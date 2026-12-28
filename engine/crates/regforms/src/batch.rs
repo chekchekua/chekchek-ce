@@ -236,7 +236,7 @@ pub fn export(
             "ПН і РК вивантажують за місяць: вкажіть період як 2026-10",
         ));
     }
-    let taxpayer = match Taxpayer::load(&ctx.read(), org)? {
+    let taxpayer = match Taxpayer::load(&ctx.read(), org, period.last_day())? {
         Ok(t) => t,
         Err(issues) => {
             return Err(Error::Validation {
@@ -249,75 +249,49 @@ pub fn export(
         }
     };
     let forms = forms_of(&ctx.read(), names, taxpayer.kind, &period)?;
-    let (from, to) = (period.first_day(), period.last_day());
+
     let mut rows: Vec<BatchDoc> = Vec::new();
     let mut messages: Vec<FieldError> = Vec::new();
     for form in &forms {
+        let code = &form.package.code;
         let Some(doc_type) = form.package.per_document.clone() else {
             continue;
         };
         let docs = ctx.read().all_documents(&DocFilter {
             org: Some(*org),
-            types: Some(vec![doc_type.clone()]),
-            from: Some(from),
-            to: Some(to),
+            types: Some(vec![doc_type]),
+            from: Some(period.first_day()),
+            to: Some(period.last_day()),
             include_deleted: Some(false),
             ascending: true,
             ..Default::default()
         })?;
+
         for doc in docs {
-            let mut outcome = Outcome::Draft;
-            let mut package = None;
-            let mut message = None;
-            if doc.status != DocStatus::Posted {
-                message = Some(
-                    "Документ не проведено: файл для ЄРПН формується лише з проведеного документа"
-                        .to_string(),
-                );
-            } else if let Some(s) = submitted(&ctx.read(), org, &form.package.code, &doc.id)? {
-                package = Some(s.package_id);
-                if scope == Scope::All {
-                    outcome = Outcome::Included;
-                } else {
-                    outcome = Outcome::AlreadyExported;
-                    message = Some(format!(
-                        "Файл {} вивантажено {} ({}): повторно в журнал подань не записується",
-                        s.file_name,
-                        s.d_fill.format("%d.%m.%Y"),
-                        s.status.label()
-                    ));
-                }
+            let done = if doc.status == DocStatus::Posted {
+                export_document(ctx, org, period, code, &doc.id, scope)?
             } else {
-                let params = BuildParams {
-                    org: *org,
-                    form: form.package.code.clone(),
-                    period,
-                    state: crate::document::DocState::Original,
-                    doc_id: Some(doc.id),
-                    params: Default::default(),
-                };
-                match ctx.try_savepoint(|tx| service::export(tx, &params, &[], None))? {
-                    Ok(id) => {
-                        outcome = Outcome::Exported;
-                        package = Some(id);
-                    }
-                    Err(e) => {
-                        outcome = Outcome::Error;
-                        message = Some(e.to_string());
-                    }
+                Done {
+                    outcome: Outcome::Draft,
+                    package: None,
+                    message: Some(
+                        "Документ не проведено: файл для ЄРПН формується лише з проведеного документа"
+                            .to_string(),
+                    ),
                 }
-            }
-            if let Some(m) = message {
+            };
+            if let Some(m) = done.message {
                 messages.push(FieldError::new(format!("rows[{}]", rows.len()), m));
             }
             rows.push(BatchDoc {
                 doc_id: doc.id,
-                form: Code::new(form.package.code.as_str())?,
-                outcome: Code::new(outcome.code())?,
-                package,
+                form: Code::new(code.as_str())?,
+                outcome: Code::new(done.outcome.code())?,
+                package: done.package,
             });
         }
     }
+
     Ok(Batch {
         period: Code::new(period.to_string())?,
         forms: forms
@@ -328,6 +302,66 @@ pub fn export(
         rows,
         messages: Messages::new(messages),
     })
+}
+
+/// What the run did with one document.
+struct Done {
+    outcome: Outcome,
+    package: Option<Id>,
+    message: Option<String>,
+}
+
+/// Exports the form `form` of the posted document `doc`, unless its file is already in the journal.
+fn export_document(
+    ctx: &mut WriteCtx<'_>,
+    org: &Id,
+    period: ReportPeriod,
+    form: &str,
+    doc: &Id,
+    scope: Scope,
+) -> Result<Done> {
+    if let Some(s) = submitted(&ctx.read(), org, form, doc)? {
+        let (outcome, message) = match scope {
+            Scope::All => (Outcome::Included, None),
+            Scope::NotExported => (
+                Outcome::AlreadyExported,
+                Some(format!(
+                    "Файл {} вивантажено {} ({}): повторно в журнал подань не записується",
+                    s.file_name,
+                    s.d_fill.format("%d.%m.%Y"),
+                    s.status.label()
+                )),
+            ),
+        };
+        return Ok(Done {
+            outcome,
+            package: Some(s.package_id),
+            message,
+        });
+    }
+
+    let params = BuildParams {
+        org: *org,
+        form: form.to_string(),
+        period,
+        state: crate::document::DocState::Original,
+        doc_id: Some(*doc),
+        params: Default::default(),
+    };
+    Ok(
+        match ctx.try_savepoint(|tx| service::export(tx, &params, &[], None))? {
+            Ok(id) => Done {
+                outcome: Outcome::Exported,
+                package: Some(id),
+                message: None,
+            },
+            Err(e) => Done {
+                outcome: Outcome::Error,
+                package: None,
+                message: Some(e.to_string()),
+            },
+        },
+    )
 }
 
 /// Builds the `regforms.documents.export` response from its receipt: every document of the run as

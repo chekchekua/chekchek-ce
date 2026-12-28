@@ -1,18 +1,18 @@
 //! The tax invoice on a buyer's advance drawn up in the previous program, before the start of
 //! accounting. «Введення залишків» holds the advance of the contract (Кт 681, its VAT on 643 «ПДВ
 //! авансу») and, in the same row, the rate, the number and the date of its tax invoice
-//! (`engine::core_docs::SettlementLine`). A shipment that takes the advance at another rate needs
-//! the calculation of adjustment with the code 104 to that tax invoice (п. 192.1 ПКУ; Порядок
-//! № 1307 п. 21, 23). The adjustment names that invoice by its number and date
+//! (`module_sdk_ledger::core_docs::SettlementLine`). A shipment that takes the advance at another
+//! rate needs the calculation of adjustment with the code 104 to that tax invoice (п. 192.1 ПКУ;
+//! Порядок № 1307 п. 21, 23). The adjustment names that invoice by its number and date
 //! (`tax_adjustment::PreviousInvoice`), and the invoice's one row (the advance at its rate) is the
 //! row that the adjustment takes out with «−» ([`invoice_of`]).
 
-use engine::core_docs::{OpeningBalance, OpeningSide, SettlementLine};
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, TypedRow};
-use engine::vat::VatRate;
-use kernel::{GrossAmount, NetAmount};
+use module_sdk_ledger::core_docs::{OpeningBalance, OpeningSide, SettlementLine};
+use module_sdk_ledger::kernel::{GrossAmount, NetAmount};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::documents::rows::{self as doc_rows, InvoiceRow, ROWS};
@@ -53,9 +53,9 @@ pub struct AdvanceInvoiceRow {
     pub line: Option<i64>,
     pub description: Option<String>,
     pub uktzed: Option<String>,
-    pub unit: Option<engine::typed::Ref<engine::core_catalogs::Unit>>,
-    pub qty: Option<kernel::Qty>,
-    pub price: Option<kernel::Price>,
+    pub unit: Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::core_catalogs::Unit>>,
+    pub qty: Option<module_sdk_ledger::kernel::Qty>,
+    pub price: Option<module_sdk_ledger::kernel::Price>,
 }
 
 /// The buyer's advance of `contract` in the posted «Введення залишків» `opening`: its rows of the
@@ -68,7 +68,7 @@ pub fn opening_advance(opening: &Document, contract: &Id) -> Result<Option<Openi
     let f = SettlementLine::F;
     let mut out: Option<OpeningAdvance> = None;
     for row in opening.rows(
-        engine::core_docs::OpeningBalanceTables::F
+        module_sdk_ledger::core_docs::OpeningBalanceTables::F
             .settlements
             .name(),
     ) {
@@ -137,15 +137,18 @@ pub fn opening_advance(opening: &Document, contract: &Id) -> Result<Option<Openi
 /// and date. This is a bounded read (a draft hook groups the rows of an adjustment against it): it
 /// reads the opening balances that name the buyer of the contract, by the index of the parties.
 pub fn advance_of_invoice(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     contract: &Ref<Contract>,
     invoice: &PreviousInvoice,
 ) -> Result<Option<(Document, OpeningAdvance)>> {
-    let card = ctx.catalog_item_of(<engine::kinds::Contract as Kind>::CODE, &contract.id())?;
+    let card = ctx.catalog_item_of(
+        <module_sdk_ledger::kinds::Contract as Kind>::CODE,
+        &contract.id(),
+    )?;
     let Some(buyer) = card
         .data
-        .read(engine::core_catalogs::ContractData::F.counterparty)?
+        .read(module_sdk_ledger::core_catalogs::ContractData::F.counterparty)?
     else {
         return Ok(None);
     };
@@ -165,8 +168,9 @@ pub fn advance_of_invoice(
 impl OpeningAdvance {
     /// The rate of the advance: the one the row gives, else the taxed rate in force on the date of
     /// the opening balances at which the VAT share of the advance equals its VAT (as the event of
-    /// the opening balances reads it, `engine::core_docs` `opening_vat_event`); `None` if unknown.
-    pub fn rate(&self, rates: &engine::vat::VatRates) -> Option<VatRate> {
+    /// the opening balances reads it, `module_sdk_ledger::core_docs` `opening_vat_event`); `None`
+    /// if unknown.
+    pub fn rate(&self, rates: &module_sdk_ledger::vat::VatRates) -> Option<VatRate> {
         self.rate.or_else(|| {
             VatRate::ALL.iter().copied().find(|r| {
                 r.is_taxed()
@@ -205,12 +209,12 @@ pub fn invoice_of(
     doc_rows::set(
         &mut doc.header,
         h.counterparty,
-        engine::typed::Ref::new(advance.counterparty),
+        module_sdk_ledger::typed::Ref::new(advance.counterparty),
     );
     doc_rows::set(
         &mut doc.header,
         h.contract,
-        engine::typed::Ref::new(advance.contract),
+        module_sdk_ledger::typed::Ref::new(advance.contract),
     );
     doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Payment);
     if let Some(i) = invoice

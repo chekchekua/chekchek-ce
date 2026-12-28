@@ -2,10 +2,11 @@
 //! written by the document «Податковий статус», read by `model::status::Timeline`
 //! (`InfoRegisterDef` for the report builder).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, InfoRecordValue, RegisterRecord};
-use engine::{
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue, RegisterRecord};
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -101,8 +102,8 @@ impl GroupStaffLimits {
                 Finding::new(format!(
                     "У {} одночасно {} {}; для групи 2 — не більше {}",
                     period.label_ua(),
-                    kernel::words::plural(n, ["працювала", "працювали", "працювали"]),
-                    kernel::words::counted(
+                    words::plural(n, ["працювала", "працювали", "працювали"]),
+                    words::counted(
                         n,
                         ["наймана особа", "наймані особи", "найманих осіб"]
                     ),

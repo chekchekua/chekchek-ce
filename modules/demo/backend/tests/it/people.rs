@@ -4,11 +4,11 @@
 //! into the same database (a reset keeps its people) skips the names it already has. A caller
 //! without «Користувачі й ролі» adds nobody. Seeding a whole template is not tested here.
 
-use engine::demo::{DEMO_PASSWORD, Demo, DemoPerson};
-use engine::prelude::*;
-use engine::testing::TestApp;
-use engine::usecase::{Access, DryRun};
 use mod_demo::templates::people::PEOPLE;
+use module_sdk_ledger::demo::{DEMO_PASSWORD, Demo, DemoPerson};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::TestApp;
+use module_sdk_ledger::usecase::{Access, DryRun};
 use serde_json::json;
 
 /// The demo-people part of every template, exposed as a method that the test can call as any user.
@@ -56,7 +56,7 @@ impl Command for AdminPerson {
         demo.people(&[DemoPerson::new(
             "Богдан Яковенко",
             "Адміністратор системи",
-            engine::access::roles::SYSTEM_ADMINISTRATOR,
+            module_sdk_ledger::access::roles::SYSTEM_ADMINISTRATOR,
         )])?;
         Ok(())
     }
@@ -86,7 +86,7 @@ impl Module for X {
 fn app() -> TestApp {
     TestApp::builder()
         .module(X)
-        .module(engine::testing::RoleSetFixture)
+        .module(module_sdk_ledger::testing::RoleSetFixture)
         .build()
 }
 
@@ -146,14 +146,14 @@ fn the_demo_people_get_their_roles_and_the_password_demo() {
     t.ok("x.people", json!({}));
     let have = people(&mut t);
     let mut want: Vec<_> = PEOPLE.iter().map(of).collect();
-    want.sort_by_key(|p| engine::users::name_key(&p.0));
+    want.sort_by_key(|p| module_sdk_ledger::users::name_key(&p.0));
     let mut have = have;
-    have.sort_by_key(|p| engine::users::name_key(&p.0));
+    have.sort_by_key(|p| module_sdk_ledger::users::name_key(&p.0));
     assert_eq!(have, want);
     // The password is `demo`, shorter than the minimum length for a password a user sets.
     for p in PEOPLE {
         let id = t.read(|r| {
-            Ok(r.users(engine::users::UserFilter::ENABLED)?
+            Ok(r.users(module_sdk_ledger::users::UserFilter::ENABLED)?
                 .into_iter()
                 .find(|u| u.name == p.name)
                 .unwrap()
@@ -161,7 +161,7 @@ fn the_demo_people_get_their_roles_and_the_password_demo() {
         });
         let hash = t.read(|r| r.user_password_hash(&id)).unwrap();
         assert!(
-            engine::users::verify_password(DEMO_PASSWORD, &hash),
+            module_sdk_ledger::users::verify_password(DEMO_PASSWORD, &hash),
             "{}",
             p.name
         );

@@ -16,13 +16,13 @@
 //! accrual two sources (П(С)БО 16 п. 7: an expense belongs to the period it is incurred in and to
 //! the division that incurs it; Інструкція № 291, рах. 23, 91–93).
 
-use engine::analytics::Analytics;
+use module_sdk_ledger::analytics::Analytics;
 use std::borrow::Cow;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use super::employment::{Terms, Timeline};
 use crate::hr::model::catalogs::employee::Employee;
@@ -74,9 +74,10 @@ pub struct WageDims {
 }
 
 impl WageDims {
-    /// The regulated place (П1, `engine::gl::split_regulated`): the account, the division and the
-    /// expense item without the values of R, that is, the place the same books would have without
-    /// the types of R. An amount split between places is first split between the regulated places.
+    /// The regulated place (П1, `module_sdk_ledger::gl::split_regulated`): the account, the
+    /// division and the expense item without the values of R, that is, the place the same books
+    /// would have without the types of R. An amount split between places is first split between the
+    /// regulated places.
     pub fn regulated(&self) -> WageDims {
         WageDims {
             dims: Analytics::new(),
@@ -142,8 +143,11 @@ impl Timeline {
             Some(s) => (s.from.min(d), s.terms.clone()),
             None => (d, Terms::of_card(emp)),
         };
-        match kernel::Timeline::new([(since, EmploymentDims::of_terms(&terms, emp))])
-            .map(|t| t.into_on(d))
+        match module_sdk_ledger::kernel::Timeline::new([(
+            since,
+            EmploymentDims::of_terms(&terms, emp),
+        )])
+        .map(|t| t.into_on(d))
         {
             Ok(Some(on)) => on,
             Ok(None) => unreachable!("one version in force since {since} is read on {d}"),
@@ -202,7 +206,7 @@ impl WagePlaces<'static> {
     pub fn load(
         ctx: &dyn PostingReads,
         org: &Id,
-        id: Ref<engine::kinds::Employee>,
+        id: Ref<module_sdk_ledger::kinds::Employee>,
     ) -> Result<Self> {
         let emp = Employee::load(ctx, &id.id())?;
         let tl = Timeline::load(ctx, org, &emp)?;
@@ -251,7 +255,7 @@ mod tests {
     use crate::hr::model::catalogs::employee::PayType;
     use crate::hr::model::work_rate::WorkRate;
     use crate::hr::queries::employment::Event;
-    use kernel::Percent;
+    use module_sdk_ledger::kernel::Percent;
     use rust_decimal_macros::dec;
 
     fn d(s: &str) -> NaiveDate {
@@ -294,10 +298,11 @@ mod tests {
             sick_percent: Some(Percent::new(dec!(1))),
             hire_date: None,
             dismissal_date: None,
-            person: engine::typed::Ref::new(Id::new()),
+            person: module_sdk_ledger::typed::Ref::new(Id::new()),
             division: Some(division),
             employment: EmploymentType::Main,
             main_record: None,
+            first_half_sum: None,
             esv_min_exempt: false,
             part_time: false,
             indexation_base_month: None,

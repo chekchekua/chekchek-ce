@@ -19,11 +19,11 @@
 //! expenses, but installation may take months. The number of days is a setting of the program
 //! (typically 30), not a norm. Nothing is written or changed: the rule only reads.
 
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::Days;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::{AssetCard, CATALOG};
 use crate::queries::state::{self, Standing};
@@ -57,8 +57,8 @@ pub fn waiting(ctx: &ReadCtx<'_>, org: &Id, today: Date, days: Days) -> Result<V
     for account in ACCOUNTS {
         for row in ctx.account_balance(org, &AccountQuery::new(account).by_subconto(1), at)? {
             let what = "аналітика «Основний засіб» рахунку";
-            let Some(asset) =
-                engine::stored_id(row.sub[0].as_deref(), what)?.map(Ref::<FixedAsset>::new)
+            let Some(asset) = module_sdk_ledger::stored_id(row.sub[0].as_deref(), what)?
+                .map(Ref::<FixedAsset>::new)
             else {
                 continue;
             };

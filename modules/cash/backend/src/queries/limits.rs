@@ -3,10 +3,12 @@
 //! and direction, with the counterparty's limit; the excesses a document takes part in; and the day
 //! totals of `cash.daySettlements.get`.
 
-use engine::cash::{Holder, HolderKind};
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::documents::advance_report::AdvanceReportKind;
 use crate::documents::money_common::shared::{MoneyShared, amount_of, id_at};
@@ -39,11 +41,11 @@ fn cash_order_payment(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<P
     let Some(desk) = spec.holder_of(doc)? else {
         return Ok(None);
     };
-    let Some(holder) = engine::unless_refused(Holder::load(
+    let Some(holder) = module_sdk_ledger::unless_refused(Holder::load(
         ctx,
         HolderKind::Cash,
         &doc.org,
-        engine::cash::HolderRef::new(desk),
+        HolderRef::new(desk),
     ))?
     else {
         return Ok(None);
@@ -216,7 +218,7 @@ pub fn excesses(
     out.sort_by_cached_key(|g| {
         (
             g.date,
-            engine::catalog::uk_sort_key(&g.counterparty_name),
+            module_sdk_ledger::catalog::uk_sort_key(&g.counterparty_name),
             g.direction == Direction::Out,
         )
     });

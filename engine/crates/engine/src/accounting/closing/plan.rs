@@ -8,18 +8,21 @@
 //!   ([`super::orchestrator`]) must hold for every month closed on the way: a month is closed after
 //!   the last closed one or is the last closed one (re-closed), and the month before it, if closed,
 //!   is current. So the plan is:
-//!   * nothing closed yet: close the months from the first month of the year of `T` (or of the
-//!     start of accounting) to `T`;
+//!   * nothing closed yet: close the months from the first one with work of these books to `T`
+//!     ([`first_to_close`]): a month of a past year that was never closed comes before January;
 //!   * `T` after the last closed month `L`: close `L+1..=T`; when `L` «потребує перезакриття» and
 //!     the run of such months ending at `L` begins at `S`, reopen `S+1` (which reopens `S+1..=L`),
 //!     re-close `S`, then close `S+1..=T` («Відкрити лютий, перезакрити січень і закрити 11
 //!     місяців»);
 //!   * `T` closed and «потребує перезакриття»: the same, from the run ending at `T` through the
 //!     last closed month: the closings that the reopening cancels are made again, so none is lost;
+//!   * `T` closed and left as it is by an update of the program ([`super::left`]): the same, from
+//!     `T` itself. Such a month begins no run and holds nothing up; only the accountant's wish to
+//!     close it again does;
 //!   * `T` closed and current: nothing to close (before later closings, the rejection of
 //!     `closing.month.close` itself);
 //!   * `T` before the first closed month and not closed: reopen the first closed month, then close
-//!     from the first month of the year of `T` through the last closed one.
+//!     from the first month that is not closed ([`first_to_close`]) through the last closed one.
 //!
 //!   A month before the start of accounting, or one that has not begun, cannot be closed: the plan
 //!   has no steps and says why (the rejections of `closing.month.close` itself).
@@ -31,7 +34,10 @@
 //! call runs only the first step of the plan that the server builds now, and only if the caller's
 //! plan is that plan ([`ClosingPlan::code`]): the rest of a plan is the plan built again after its
 //! first step, so a plan the accountant confirmed runs to the end unless the books changed in the
-//! meantime. The journal of the run is in the database (`sys_core_base_meta`, [`key`]): the months
+//! meantime. The first step may reopen months after the month of the plan, and the ledger does not
+//! say that they are to be closed again: the last month of the plan is in its journal
+//! ([`Books::end_of_run`]). If the remainder cannot run, the answer of the step says why
+//! ([`StepReport::stopped`]). The journal of the run is in the database (`sys_core_base_meta`, [`key`]): the months
 //! that a stopped plan left open say so on the screen ([`opened_note`]), and the rebuilt plan says
 //! how far the run got. Stopping between steps leaves every closed month closed.
 
@@ -41,7 +47,10 @@ use chrono::NaiveDate;
 use kernel::{Id, Period};
 use serde::{Deserialize, Serialize};
 
-use super::filed_year::reason_needed;
+use super::absent::Operation;
+use super::filed_year::{filed_years, reason_needed};
+use super::hooks::{FiledReport, FiledReports};
+use super::left::Standing;
 use super::orchestrator::{
     ClosingState, PeriodRow, ReopenReport, after_start, begun, check_order, load_rows,
     stalenesses_of,
@@ -49,7 +58,8 @@ use super::orchestrator::{
 use super::usecases::done::{MonthCloseDone, MonthClosed, code_of as code_text, of_code};
 use crate::accounting::format::{period_genitive, period_title};
 use crate::ctx::{ReadCtx, WriteCtx};
-use crate::error::{Error, Result};
+use crate::error::{Error, FieldError, Result};
+use crate::posting::BoundedReads;
 use crate::usecase::{Code, Messages};
 
 /// What a plan is for (`goal` of `closing.plan.get`).
@@ -225,11 +235,11 @@ impl ClosingPlan {
 
 // ---- the books the plan reads ---------------------------------------------------------------
 
-/// Whether each closed month is stale, read once per year of closed months (the closed months of
+/// The [`Standing`] of each closed month, read once per year of closed months (the closed months of
 /// a year cost one reading of the ledger, [`stalenesses_of`]).
 pub(crate) struct StaleMonths<'r> {
     rows: &'r [PeriodRow],
-    known: BTreeMap<Period, bool>,
+    known: BTreeMap<Period, Standing>,
     years: BTreeSet<i32>,
 }
 
@@ -242,23 +252,22 @@ impl<'r> StaleMonths<'r> {
         }
     }
 
-    /// Stores stalenesses already read (`closing.month.list` reads its year); `whole` means they
+    /// Stores standings already read (`closing.month.list` reads its year); `whole` means they
     /// cover every closed month of `year`.
     pub(crate) fn seed(
         &mut self,
         year: i32,
         whole: bool,
-        stale: impl IntoIterator<Item = (Period, bool)>,
+        standings: impl IntoIterator<Item = (Period, Standing)>,
     ) {
-        self.known.extend(stale);
+        self.known.extend(standings);
         if whole {
             self.years.insert(year);
         }
     }
 
-    /// Whether the closed month `period` «потребує перезакриття» (`false` for a month not
-    /// closed).
-    pub(crate) fn stale(&mut self, ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<bool> {
+    /// The standing of the closed month `period` (`Current` for a month not closed).
+    fn standing(&mut self, ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Standing> {
         if let Some(s) = self.known.get(&period) {
             return Ok(*s);
         }
@@ -269,15 +278,15 @@ impl<'r> StaleMonths<'r> {
                 .filter(|r| r.state == ClosingState::Closed && r.period.year() == period.year())
                 .collect();
             let stale = stalenesses_of(ctx, org, &year)?;
-            for (row, s) in year.iter().zip(stale) {
-                self.known.insert(row.period, !s.is_current());
-            }
+            let standings = super::left::standings(ctx, &year, &stale)?;
+            self.known
+                .extend(year.iter().map(|r| r.period).zip(standings));
         }
         // Every closed month of a year that has been read is known, so one that is not known is not
         // closed and not stale.
         Ok(match self.known.get(&period) {
-            Some(stale) => *stale,
-            None => false,
+            Some(standing) => *standing,
+            None => Standing::Current,
         })
     }
 }
@@ -291,6 +300,10 @@ pub(crate) struct Books<'r> {
     pub(crate) today: NaiveDate,
     pub(crate) lock: Option<NaiveDate>,
     pub(crate) stale: StaleMonths<'r>,
+    /// The months already asked about the rows of a module the build lacks ([`super::absent`]).
+    absent: BTreeMap<Period, bool>,
+    /// The journal of the plan run, once it is read.
+    run: Option<Option<Journal>>,
 }
 
 impl<'r> Books<'r> {
@@ -325,7 +338,56 @@ impl<'r> Books<'r> {
             today,
             lock,
             stale: StaleMonths::new(rows),
+            absent: BTreeMap::new(),
+            run: None,
         }
+    }
+
+    /// The last month that a run of the plan of closing `target` has still to close: it reopened
+    /// the months after `target`. `None` without such a run.
+    fn end_of_run(&mut self, ctx: &ReadCtx<'_>, target: Period) -> Result<Option<Period>> {
+        let run = match self.run.take() {
+            Some(read) => read,
+            None => load(ctx, &self.org)?,
+        };
+
+        Ok(self
+            .run
+            .insert(run)
+            .as_ref()
+            .filter(|j| j.goal == PlanGoal::Close && j.period == target)
+            .and_then(|j| j.last_open(&self.closed)))
+    }
+
+    /// Why `operation` of the month is refused because a module the build lacks wrote rows of its
+    /// books ([`super::absent::refusal`]); each month is read once.
+    pub(crate) fn absent_author(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        p: Period,
+        operation: Operation,
+    ) -> Result<Option<String>> {
+        if self.absent.get(&p) == Some(&false) {
+            return Ok(None);
+        }
+        let why = super::absent::refusal(ctx, &self.org, p, operation)?;
+        self.absent.insert(p, why.is_some());
+        Ok(why)
+    }
+
+    /// [`Books::absent_author`] of the months that a reopening of `p` reopens.
+    pub(crate) fn reopening_blocked(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        p: Period,
+    ) -> Result<Option<String>> {
+        let months: Vec<Period> = self.closed.iter().copied().filter(|c| *c >= p).collect();
+        for m in months {
+            if let Some(why) = self.absent_author(ctx, m, Operation::Reopen)? {
+                return Ok(Some(why));
+            }
+        }
+        Ok(None)
     }
 
     fn is_closed(&self, p: Period) -> bool {
@@ -339,7 +401,7 @@ impl<'r> Books<'r> {
             return Ok(false);
         }
         if let Some(s) = self.stale.known.get(&p) {
-            return Ok(*s);
+            return Ok(*s == Standing::Stale);
         }
         let Some(row) = self
             .stale
@@ -349,19 +411,20 @@ impl<'r> Books<'r> {
         else {
             return Ok(false);
         };
-        let stale = !stalenesses_of(ctx, &self.org, &[row])?
-            .first()
-            .is_none_or(|s| s.is_current());
-        self.stale.known.insert(p, stale);
-        Ok(stale)
+        let stale = stalenesses_of(ctx, &self.org, &[row])?;
+        let Some(standing) = super::left::standings(ctx, &[row], &stale)?.pop() else {
+            return Ok(false);
+        };
+        self.stale.known.insert(p, standing);
+        Ok(standing == Standing::Stale)
     }
 
-    fn stale(&mut self, ctx: &ReadCtx<'_>, p: Period) -> Result<bool> {
+    fn standing(&mut self, ctx: &ReadCtx<'_>, p: Period) -> Result<Standing> {
         if !self.is_closed(p) {
-            return Ok(false);
+            return Ok(Standing::Current);
         }
         let org = self.org;
-        self.stale.stale(ctx, &org, p)
+        self.stale.standing(ctx, &org, p)
     }
 
     /// The first month of the run of closed months «потребує перезакриття» that ends at `at`
@@ -369,7 +432,7 @@ impl<'r> Books<'r> {
     fn stale_run(&mut self, ctx: &ReadCtx<'_>, at: Period) -> Result<Option<Period>> {
         let mut first = None;
         let mut p = at;
-        while self.stale(ctx, p)? {
+        while self.standing(ctx, p)? == Standing::Stale {
             first = Some(p);
             let prev = p.prev();
             if prev == p {
@@ -380,15 +443,82 @@ impl<'r> Books<'r> {
         Ok(first)
     }
 
-    /// The first month to close when nothing before `target` is closed: January of its year, or the
-    /// month of the start of accounting if that is later.
-    fn first_to_close(&self, target: Period) -> Result<Period> {
-        let january = Period::new(target.year(), 1).map_err(|e| Error::internal(e.to_string()))?;
-        Ok(match self.start.map(Period::of) {
-            Some(start) if start > january => start.min(target),
-            _ => january,
-        })
+    /// [`first_to_close`] of these books.
+    pub(crate) fn first_to_close(&self, ctx: &ReadCtx<'_>, target: Period) -> Result<Period> {
+        first_to_close(ctx, &self.org, self.start, target)
     }
+}
+
+/// The first month to close when nothing before `target` is closed: January of its year, or the
+/// month of the start of accounting if that is later.
+///
+/// When the books have entries of an earlier year, it is the month of the first of them, not
+/// before the start of accounting: the result of those months has not reached 44 and their tax is
+/// not accrued, so a closing that begins in January would leave them out of both years. The months
+/// before the first entry have nothing to close.
+fn first_to_close(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    start: Option<NaiveDate>,
+    target: Period,
+) -> Result<Period> {
+    let january = Period::new(target.year(), 1).map_err(|e| Error::internal(e.to_string()))?;
+    let start = start.map(Period::of);
+    if let Some(start) = start.filter(|start| *start > january) {
+        return Ok(start.min(target));
+    }
+    let Some(first) = ctx.entries_span(org)?.0 else {
+        return Ok(january);
+    };
+
+    let first = match start {
+        Some(start) => start.max(Period::of(first)),
+        // Balances brought in by manual operations, without «Введення залишків», are dated the last
+        // day before the books begin.
+        None => Period::of(kernel::dates::next_day(first)),
+    };
+    Ok(first.min(january))
+}
+
+/// The first month of a past year that has work of these books and is left open while `first`, the
+/// first closed month, is closed ([`first_to_close`]). `None` when `first` is not the first one.
+pub(super) fn left_open_before(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    closed: &[Period],
+    first: Period,
+) -> Result<Option<Period>> {
+    if closed.iter().any(|p| *p < first) {
+        return Ok(None);
+    }
+    let from = first_to_close(ctx, org, super::accounting_start(ctx, org)?, first)?;
+    Ok((from.year() < first.year()).then_some(from))
+}
+
+/// The months before `target` that are still to be closed, in the order the plan of closing
+/// `target` closes them ([`PlanGoal::Close`]): the months after the last closed one, or, when no
+/// month before `target` is closed, from [`first_to_close`]. Empty when the month before
+/// `target` is closed.
+///
+/// A document posted before these months are closed asks this function what their closings will
+/// still accrue: the disposal of an asset must neither accrue their depreciation itself nor leave
+/// it out of the residual value.
+pub fn months_to_close_before(
+    ctx: &dyn BoundedReads,
+    org: &Id,
+    target: Period,
+) -> Result<Vec<Period>> {
+    let read = crate::posting::bounded_read_ctx(ctx);
+    let last = super::orchestrator::last_closed_before(read, org, target)?;
+    let first = match last {
+        Some(last) => last.next(),
+        None => first_to_close(read, org, super::accounting_start(ctx, org)?, target)?,
+    };
+    Ok(if first < target {
+        first.through(target.prev()).collect()
+    } else {
+        Vec::new()
+    })
 }
 
 /// A step before it is described.
@@ -417,10 +547,18 @@ fn close_steps(
     }
     let (Some(first), Some(last)) = (books.closed.first().copied(), books.closed.last().copied())
     else {
-        let from = books.first_to_close(target)?;
-        return Ok(Ok(from.through(target).map(Raw::Close).collect()));
+        let from = books.first_to_close(ctx, target)?;
+        let end = match books.end_of_run(ctx, target)? {
+            Some(end) => target.max(end),
+            None => target,
+        };
+        return Ok(Ok(from.through(end).map(Raw::Close).collect()));
     };
-    if closed_target && !books.stale(ctx, target)? {
+    let standing = books.standing(ctx, target)?;
+    // The months that a run of this plan reopened after the target are closed again by it.
+    let end_of_run = books.end_of_run(ctx, target)?.filter(|end| *end > last);
+    let done = closed_target && standing == Standing::Current;
+    if done && end_of_run.is_none() {
         // A current closed month has nothing to close: the screen never offered «Закрити місяць» on
         // it. Before later closings, the rejection of `closing.month.close` itself applies.
         if let Some(why) = super::orchestrator::refusal(check_order(&books.closed, target))? {
@@ -433,20 +571,26 @@ fn close_steps(
     }
     if !closed_target && target < first {
         // A month before the first closing: the closings from it are cancelled and made again.
-        let from = books.first_to_close(target)?;
+        let from = books.first_to_close(ctx, target)?;
         let mut steps = vec![Raw::Open(first, last)];
         steps.extend(from.through(last.max(target)).map(Raw::Close));
         return Ok(Ok(steps));
     }
     // The month whose closing must be current for the rest: the last closed month before a month to
     // close, or the target itself if it is closed.
-    let (anchor, end) = if closed_target {
-        (target, last.max(target))
+    let anchor = if closed_target && !done { target } else { last };
+    let end = end_of_run.map_or_else(|| last.max(target), |end| last.max(target).max(end));
+    let run = if standing == Standing::Left {
+        // The accountant closes again a month that nothing else waits for.
+        match books.stale_run(ctx, target.prev())? {
+            Some(first) => Some(first),
+            None => Some(target),
+        }
     } else {
-        (last, target)
+        books.stale_run(ctx, anchor)?
     };
     let mut steps = Vec::new();
-    match books.stale_run(ctx, anchor)? {
+    match run {
         Some(s) if s < last => {
             steps.push(Raw::Open(s.next(), last));
             steps.push(Raw::Reclose(s));
@@ -476,7 +620,7 @@ pub(crate) fn close_refusal(
         Ok(steps) => {
             let mut why = None;
             for s in &steps {
-                why = step_blocked(books, *s)?;
+                why = step_blocked(ctx, books, *s)?;
                 if why.is_some() {
                     break;
                 }
@@ -487,14 +631,18 @@ pub(crate) fn close_refusal(
 }
 
 /// Why a step cannot run, by the rules of its method.
-fn step_blocked(books: &Books<'_>, step: Raw) -> Result<Option<String>> {
+fn step_blocked(ctx: &ReadCtx<'_>, books: &mut Books<'_>, step: Raw) -> Result<Option<String>> {
     match step {
-        Raw::Open(..) => Ok(None),
+        Raw::Open(p, _) => books.reopening_blocked(ctx, p),
         Raw::Reclose(p) | Raw::Close(p) => {
             let closed = books.is_closed(p);
-            super::orchestrator::refusal(
+            let why = super::orchestrator::refusal(
                 after_start(books.start, p, || Ok(closed)).and_then(|()| begun(books.today, p)),
-            )
+            )?;
+            match why {
+                Some(why) => Ok(Some(why)),
+                None => books.absent_author(ctx, p, Operation::Close),
+            }
         }
     }
 }
@@ -621,8 +769,48 @@ fn plan_label(steps: &[Raw], target: Period) -> String {
     upper_first(&text)
 }
 
+/// The reports already filed for the months from `from` on, whose figures a re-closing may change:
+/// the filed forms by name and the years of the filed annual statements. `None` if there are none.
+fn filed_text(ctx: &ReadCtx<'_>, org: &Id, from: Period) -> Result<Option<String>> {
+    let filed = match ctx.port::<dyn FiledReports>() {
+        Some(port) => port.filed_since(ctx, org, from)?,
+        None => Vec::new(),
+    };
+    // One form may be filed for several periods: «Декларація … за січень 2027, лютий 2027».
+    let mut forms: Vec<(String, Vec<String>)> = Vec::new();
+    for FiledReport { title, period } in filed {
+        match forms.iter_mut().find(|(t, _)| *t == title) {
+            Some((_, periods)) if periods.contains(&period) => {}
+            Some((_, periods)) => periods.push(period),
+            None => forms.push((title, vec![period])),
+        }
+    }
+    let mut named: Vec<String> = forms
+        .into_iter()
+        .map(|(title, periods)| format!("{title} за {}", periods.join(", ")))
+        .collect();
+    named.extend(
+        filed_years(ctx, org)?
+            .into_iter()
+            .filter(|year| *year >= from.year())
+            .map(|year| format!("річну фінансову звітність за {year} рік")),
+    );
+    if named.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Уже позначено як подану звітність, на яку можуть вплинути ці місяці: {}. Програма її не змінить: після перезакриття звірте суми й, якщо вони інші, подайте уточнюючу.",
+        named.join("; ")
+    )))
+}
+
 /// What a plan of `steps` does, for the confirmation.
-fn plan_text(books: &Books<'_>, steps: &[Raw], target: Period) -> String {
+fn plan_text(
+    ctx: &ReadCtx<'_>,
+    books: &mut Books<'_>,
+    steps: &[Raw],
+    target: Period,
+) -> Result<String> {
     let mut out: Vec<String> = Vec::new();
     for step in steps {
         if let Raw::Open(p, last) = step {
@@ -648,10 +836,17 @@ fn plan_text(books: &Books<'_>, steps: &[Raw], target: Period) -> String {
         })
         .collect();
     for p in &recloses {
-        out.push(format!(
-            "{} потребує перезакриття: його буде закрито ще раз.",
-            period_title(*p)
-        ));
+        out.push(if books.standing(ctx, *p)? == Standing::Left {
+            format!(
+                "{} лишено закритим після оновлення програми: його буде закрито ще раз за новим розрахунком.",
+                period_title(*p)
+            )
+        } else {
+            format!(
+                "{} потребує перезакриття: його буде закрито ще раз.",
+                period_title(*p)
+            )
+        });
     }
     let closes: Vec<Period> = steps
         .iter()
@@ -677,12 +872,26 @@ fn plan_text(books: &Books<'_>, steps: &[Raw], target: Period) -> String {
     if out.is_empty() {
         out.push(format!("Буде закрито {}.", target.label_ua()));
     }
-    out.join(" ")
+    // The first month whose closing the plan makes again: the later ones follow from it.
+    let again = steps
+        .iter()
+        .filter_map(|s| match s {
+            Raw::Open(p, _) | Raw::Reclose(p) => Some(*p),
+            // The months of a past year closed for the first time change its figures too.
+            Raw::Close(p) => (p.year() < target.year()).then_some(*p),
+        })
+        .min();
+    if let Some(from) = again
+        && let Some(filed) = filed_text(ctx, &books.org, from)?
+    {
+        out.push(filed);
+    }
+    Ok(out.join(" "))
 }
 
 /// A plan step with its wording.
-fn describe(ctx: &ReadCtx<'_>, books: &Books<'_>, step: Raw) -> Result<PlanStep> {
-    let blocked = step_blocked(books, step)?;
+fn describe(ctx: &ReadCtx<'_>, books: &mut Books<'_>, step: Raw) -> Result<PlanStep> {
+    let blocked = step_blocked(ctx, books, step)?;
     Ok(match step {
         Raw::Open(p, last) => {
             let reopens: Vec<Period> = books.closed.iter().copied().filter(|c| *c >= p).collect();
@@ -757,7 +966,7 @@ pub fn build(ctx: &ReadCtx<'_>, org: &Id, period: Period, goal: PlanGoal) -> Res
     };
     let steps: Vec<PlanStep> = raw
         .iter()
-        .map(|s| describe(ctx, &books, *s))
+        .map(|s| describe(ctx, &mut books, *s))
         .collect::<Result<_>>()?;
     let blocked = blocked.or_else(|| steps.iter().find_map(|s| s.blocked.clone()));
     let label = match goal {
@@ -770,7 +979,7 @@ pub fn build(ctx: &ReadCtx<'_>, org: &Id, period: Period, goal: PlanGoal) -> Res
     };
     let text = match goal {
         PlanGoal::Close if raw.is_empty() => String::new(),
-        PlanGoal::Close => plan_text(&books, &raw, period),
+        PlanGoal::Close => plan_text(ctx, &mut books, &raw, period)?,
         PlanGoal::Reopen => match steps.first().map(|s| s.reopens.as_slice()) {
             Some([_, .., last]) => format!(
                 "Разом з {} буде відкрито пізніші закриті місяці: закриття {} буде скасовано.",
@@ -838,11 +1047,22 @@ struct Journal {
     /// The months the run reopened and has not closed again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     opened: Vec<Period>,
+    /// The last month the plan closes, as confirmed; absent in the journal of an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through: Option<Period>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<String>,
 }
 
 impl Journal {
+    /// The last month of the plan if it is not among the `closed` ones; in the journal of an
+    /// earlier release, the last month left open.
+    fn last_open(&self, closed: &[Period]) -> Option<Period> {
+        self.through
+            .or_else(|| self.opened.iter().max().copied())
+            .filter(|p| !closed.contains(p))
+    }
+
     fn progress(&self) -> PlanProgress {
         PlanProgress {
             label: self.label.clone(),
@@ -864,6 +1084,12 @@ fn load(ctx: &ReadCtx<'_>, org: &Id) -> Result<Option<Journal>> {
         Some(t) => Some(serde_json::from_str(&t)?),
         None => None,
     })
+}
+
+/// Whether a plan of `org` runs or stopped halfway: its months are the plan's, and the background
+/// does not try them.
+pub(super) fn runs(ctx: &ReadCtx<'_>, org: &Id) -> Result<bool> {
+    Ok(load(ctx, org)?.is_some())
 }
 
 fn save(ctx: &WriteCtx<'_>, org: &Id, journal: &Journal) -> Result<()> {
@@ -947,6 +1173,9 @@ pub struct StepReport {
     pub next: Option<PlanStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// Why the plan stops here with months still to close, although this step is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 crate::receipt! {
@@ -1000,7 +1229,7 @@ fn reason_notices(s: &PlanStep) -> Messages {
     Messages::new(
         s.reason_needed
             .iter()
-            .map(|r| crate::error::FieldError::new("reasonNeeded", r.as_str()))
+            .map(|r| FieldError::new("reasonNeeded", r.as_str()))
             .collect(),
     )
 }
@@ -1022,6 +1251,9 @@ crate::receipt! {
         pub total: usize,
         pub rest: Vec<PlanStepRef>,
         pub next_reason: Messages,
+        /// Why the rest of the plan cannot run; empty if it can or nothing is left.
+        #[serde(default)]
+        pub stopped: Messages,
     }
 }
 
@@ -1051,6 +1283,7 @@ impl StepReport {
             done: done.done,
             total: done.total,
             code: (!rest.is_empty()).then(|| code_of(goal, done.period, &rest)),
+            stopped: reason(&done.stopped),
             next: rest.into_iter().next(),
         })
     }
@@ -1073,6 +1306,92 @@ struct ReopenParams {
     reason: Option<String>,
 }
 
+/// The journal of this plan continues; a different plan starts a new one.
+fn journal_of(ctx: &ReadCtx<'_>, plan: &ClosingPlan) -> Result<Journal> {
+    let mut journal = match load(ctx, &plan.org)? {
+        Some(j) if j.goal == plan.goal && j.period == plan.period && j.done < j.total => j,
+        // The months an earlier run left open stay listed until they are closed.
+        earlier => Journal {
+            goal: plan.goal,
+            period: plan.period,
+            label: plan.label.clone(),
+            total: plan.steps.len(),
+            done: 0,
+            through: match plan.goal {
+                PlanGoal::Close => plan.steps.last().map(|s| s.period),
+                PlanGoal::Reopen => None,
+            },
+            opened: match earlier {
+                Some(j) => j.opened,
+                None => Vec::new(),
+            },
+            stopped: None,
+        },
+    };
+    journal.stopped = None;
+    Ok(journal)
+}
+
+/// Reopens the month of `step`; the journal of a plan to close remembers the months left open.
+fn reopen(
+    ctx: &mut WriteCtx<'_>,
+    plan: &ClosingPlan,
+    step: &PlanStep,
+    reason: Option<&str>,
+    journal: &mut Journal,
+) -> Result<ReopenReport> {
+    // Uses the accountant's reason. The plan names itself only where no reason is required:
+    // a year with filed statements needs the accountant's own (without it the reopening
+    // returns 1001 for the field `reason`).
+    let given = reason.map(str::trim).filter(|r| !r.is_empty());
+    let reason = match (given, &step.reason_needed) {
+        (Some(r), _) => Some(r.to_string()),
+        (None, None) => Some(format!("План закриття: {}", plan.label)),
+        (None, Some(_)) => None,
+    };
+    let report: ReopenReport = serde_json::from_value(ctx.call_method(
+        "closing.month.reopen",
+        serde_json::to_value(ReopenParams {
+            org: plan.org,
+            period: step.period,
+            reason,
+        })?,
+    )?)?;
+    if plan.goal == PlanGoal::Close {
+        for p in &report.reopened {
+            if !journal.opened.contains(p) {
+                journal.opened.push(*p);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Closes a month; the journal remembers why the plan stopped at it.
+fn close(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    period: Period,
+    lock: bool,
+    journal: &mut Journal,
+) -> Result<MonthClosed> {
+    let report: MonthClosed = serde_json::from_value(ctx.call_method(
+        "closing.month.close",
+        serde_json::to_value(CloseParams { org, period, lock })?,
+    )?)?;
+    if report.closed {
+        journal.opened.retain(|p| *p != period);
+    } else {
+        journal.stopped = Some(
+            report
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("{} не закрито", period.label_ua())),
+        );
+    }
+    Ok(report)
+}
+
 /// Runs the first step of `plan` (`closing.plan.step`): the reopening or closing of one month.
 /// `lock` makes the closings set the lock date; `reason` is the reason for a reopening (the journal
 /// records it, and a year with filed statements requires it).
@@ -1091,99 +1410,40 @@ pub fn step(
     if let Some(why) = plan.blocked.as_ref().filter(|_| !plan.feasible) {
         return Err(Error::business(why.clone()));
     }
-    // The journal of this plan continues; a different plan starts a new one.
-    let mut journal = match load(&ctx.read(), &org)? {
-        Some(j) if j.goal == plan.goal && j.period == plan.period && j.done < j.total => j,
-        // The months an earlier run left open stay listed until they are closed.
-        earlier => Journal {
-            goal: plan.goal,
-            period: plan.period,
-            label: plan.label.clone(),
-            total: plan.steps.len(),
-            done: 0,
-            opened: match earlier {
-                Some(j) => j.opened,
-                None => Vec::new(),
-            },
-            stopped: None,
-        },
-    };
-    journal.stopped = None;
+    let mut journal = journal_of(&ctx.read(), plan)?;
     let (month, reopened) = match first.kind {
-        PlanStepKind::Open => {
-            // Uses the accountant's reason. The plan names itself only where no reason is required:
-            // a year with filed statements needs the accountant's own (without it the reopening
-            // returns 1001 for the field `reason`).
-            let given = reason.map(str::trim).filter(|r| !r.is_empty());
-            let reason = match (given, &first.reason_needed) {
-                (Some(r), _) => Some(r.to_string()),
-                (None, None) => Some(format!("План закриття: {}", plan.label)),
-                (None, Some(_)) => None,
-            };
-            let report: ReopenReport = serde_json::from_value(ctx.call_method(
-                "closing.month.reopen",
-                serde_json::to_value(ReopenParams {
-                    org,
-                    period: first.period,
-                    reason,
-                })?,
-            )?)?;
-            if plan.goal == PlanGoal::Close {
-                for p in &report.reopened {
-                    if !journal.opened.contains(p) {
-                        journal.opened.push(*p);
-                    }
-                }
-            }
-            (None, Some(report))
-        }
-        PlanStepKind::Reclose | PlanStepKind::Close => {
-            let report: MonthClosed = serde_json::from_value(ctx.call_method(
-                "closing.month.close",
-                serde_json::to_value(CloseParams {
-                    org,
-                    period: first.period,
-                    lock,
-                })?,
-            )?)?;
-            if report.closed {
-                journal.opened.retain(|p| *p != first.period);
-            } else {
-                journal.stopped = Some(
-                    report
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| format!("{} не закрито", first.period.label_ua())),
-                );
-            }
-            (Some(report), None)
-        }
+        PlanStepKind::Open => (None, Some(reopen(ctx, plan, &first, reason, &mut journal)?)),
+        PlanStepKind::Reclose | PlanStepKind::Close => (
+            Some(close(ctx, org, first.period, lock, &mut journal)?),
+            None,
+        ),
     };
     let failed = month.as_ref().is_some_and(|m| !m.closed);
     if !failed {
         journal.done = journal.done.saturating_add(1);
     }
-    // The remainder: the plan built again after the step.
-    let rest = if failed {
-        None
+
+    let closed_now = super::recorded_closed_months(&ctx.read(), &org)?;
+    let (rest, stopped) = if failed {
+        (Vec::new(), None)
     } else {
-        Some(build(&ctx.read(), &org, plan.period, plan.goal)?)
+        remainder(ctx, plan, &journal, &closed_now)?
     };
-    let rest: Vec<PlanStep> = match rest {
-        Some(r) if r.feasible => r.steps,
-        _ => Vec::new(),
-    };
-    if rest.is_empty() && !failed {
+    if rest.is_empty() && !failed && stopped.is_none() {
         journal.done = journal.total.max(journal.done);
     }
+    if stopped.is_some() {
+        journal.stopped.clone_from(&stopped);
+    }
+
     // A month closed again by any way is not left open by the plan.
-    let closed_now = super::recorded_closed_months(&ctx.read(), &org)?;
     journal.opened.retain(|p| !closed_now.contains(p));
     if journal.opened.is_empty() && (rest.is_empty() || failed) {
         remove(ctx, &org)?;
     } else {
         save(ctx, &org, &journal)?;
     }
+
     Ok(PlanStepDone {
         org,
         period: plan.period,
@@ -1200,7 +1460,35 @@ pub fn step(
             None => Messages::default(),
         },
         rest: rest.iter().map(PlanStepRef::of).collect::<Result<_>>()?,
+        stopped: Messages::new(
+            stopped
+                .iter()
+                .map(|why| FieldError::new("stopped", why.as_str()))
+                .collect(),
+        ),
     })
+}
+
+/// What is left of `plan` after its first step: the steps of the plan built again, or why they
+/// cannot run although the months of the plan are not all closed.
+fn remainder(
+    ctx: &mut WriteCtx<'_>,
+    plan: &ClosingPlan,
+    journal: &Journal,
+    closed: &[Period],
+) -> Result<(Vec<PlanStep>, Option<String>)> {
+    // The plan is built from the journal: the ledger does not tell which months it reopened.
+    save(ctx, &plan.org, journal)?;
+    let rest = build(&ctx.read(), &plan.org, plan.period, plan.goal)?;
+    if rest.feasible {
+        return Ok((rest.steps, None));
+    }
+
+    let stopped = journal.last_open(closed).map(|last| {
+        rest.blocked
+            .unwrap_or_else(|| format!("{} не закрито", last.label_ua()))
+    });
+    Ok((Vec::new(), stopped))
 }
 
 #[cfg(test)]

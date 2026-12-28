@@ -18,6 +18,7 @@
                   "product": "$bread",
                   "expenseItem": "$expense_item:production_materials",
                   "amount": "12.3000",
+                  "unitTotal": "12.3000",
                   "product$": "Хліб",
                   "expenseItem$": "Матеріали, передані у виробництво"
                 }
@@ -47,6 +48,7 @@
                 "product": "$bread",
                 "expenseItem": "$expense_item:production_materials",
                 "amount": "12.3000",
+                "unitTotal": "12.3000",
                 "product$": "Хліб",
                 "expenseItem$": "Матеріали, передані у виробництво"
               }
@@ -129,6 +131,7 @@
                 "product": "$bread",
                 "expenseItem": "$expense_item:production_materials",
                 "amount": "12.3000",
+                "unitTotal": "12.3000",
                 "product$": "Хліб",
                 "expenseItem$": "Матеріали, передані у виробництво"
               }

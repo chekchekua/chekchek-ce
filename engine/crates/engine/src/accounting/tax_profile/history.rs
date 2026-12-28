@@ -99,7 +99,8 @@ pub fn dated_status(
 
 /// Puts the tax status that the dated history gives on `date` into the card fields (`taxSystem`,
 /// `vatPayer`) of the organization data; the data stays unchanged when no record covers the date
-/// (the card applies). Returns the status from the history.
+/// (the card applies). The kinds of activity of that date go with it
+/// ([`super::activities::with_activities_on`]). Returns the status from the history.
 pub fn with_status_on(
     ctx: &dyn crate::posting::BoundedReads,
     org: &Id,
@@ -110,6 +111,7 @@ pub fn with_status_on(
     if let Some(s) = &status {
         s.put_into(data);
     }
+    super::activities::with_activities_on(ctx, org, date, data)?;
     Ok(status)
 }
 

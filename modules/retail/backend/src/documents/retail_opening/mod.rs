@@ -10,11 +10,11 @@ pub mod print {
     pub mod retail_opening_list;
 }
 
-use engine::acc;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Ref, TypedRow};
 
 use super::common::{
     GOODS_LABEL, check_store_item, path, row_msg, s282, s285, store_for_recalc,
@@ -24,16 +24,16 @@ use super::fields::{AT_COST_STORE, SalePriceStoreField, store_item};
 use crate::model::policy::RetailPolicy;
 use crate::registers::{RetailStockRecord, price_write, stock_movement};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Введення залишків роздробу».
     pub RetailOpening = "retail.opening"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailOpening => header = RetailOpeningHeader, tables = RetailOpeningTables, totals = RetailOpeningTotals
 );
 
 /// Code of the document type.
-pub const RETAIL_OPENING: &str = <RetailOpening as engine::typed::Kind>::CODE;
+pub const RETAIL_OPENING: &str = <RetailOpening as module_sdk_ledger::typed::Kind>::CODE;
 
 /// The header: the store.
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -100,7 +100,7 @@ impl DocumentType for RetailOpeningType {
             ("sale", "У цінах продажу"),
             ("cost", "Собівартість"),
             ("markup", "Торгова націнка"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
         .moves(&[RetailStockRecord::CODE])
         .number_prefix("ВЗР-")
@@ -108,7 +108,11 @@ impl DocumentType for RetailOpeningType {
         .tables_of::<RetailOpeningTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = RetailOpeningHeader::read_draft(&doc.header).value;
@@ -183,15 +187,15 @@ impl DocumentType for RetailOpeningType {
     }
 }
 
-/// The invariants of «Введення залишків роздробу» (`engine::typed::DocInvariants`): the store keeps
-/// goods at sale prices; the rows (an item, a quantity and a price, or the sale value for an
-/// amount-only store); the cost does not exceed the sale value.
+/// The invariants of «Введення залишків роздробу» (`module_sdk_ledger::typed::DocInvariants`): the
+/// store keeps goods at sale prices; the rows (an item, a quantity and a price, or the sale value
+/// for an amount-only store); the cost does not exceed the sale value.
 impl DocInvariants for RetailOpening {
     type Reading = DocDraft<RetailOpening>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -231,22 +235,19 @@ impl DocInvariants for RetailOpening {
                         row_msg(GOODS_LABEL, i, "не заповнено поле «Номенклатура»"),
                     )),
                 }
-                // saturate: a blank quantity is zero here and rejected just below as not positive
-                if !row.qty.unwrap_or_default().is_positive() {
+                if !row.qty.is_some_and(|value| value.is_positive()) {
                     errors.push(FieldError::new(
                         at(i, f.qty.name()),
                         row_msg(GOODS_LABEL, i, "кількість має бути більшою за нуль"),
                     ));
                 }
-                // saturate: a blank price is zero here and rejected just below as not positive
-                if !row.price.unwrap_or_default().is_positive() {
+                if !row.price.is_some_and(|value| value.is_positive()) {
                     errors.push(FieldError::new(
                         at(i, f.price.name()),
                         row_msg(GOODS_LABEL, i, "роздрібна ціна має бути більшою за нуль"),
                     ));
                 }
-            // saturate: a blank sales value is zero here and rejected just below as not positive
-            } else if !row.sale.unwrap_or_default().is_positive() {
+            } else if !row.sale.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     at(i, f.sale.name()),
                     row_msg(GOODS_LABEL, i, "продажна вартість має бути більшою за нуль"),
@@ -284,23 +285,24 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .place(crate::model::MODULE, 5)
         // «Введення залишків роздробу» is an opening: Дт 282 Кт 00 (a store's stock at sale value)
         // and Дт 00 Кт 285 (its markup), against the auxiliary account 00 of opening balances.
-        .legal_path(engine::invariants::OPENING_ACCOUNT_ONLY_OPENING_DOCS)
+        .legal_path(module_sdk_ledger::invariants::OPENING_ACCOUNT_ONLY_OPENING_DOCS)
         .typed::<RetailOpening>()
         .invariants()
         // An opening is a manual entry, so it is excluded from the «Роздріб» bricks and granted by
         // `manual_entries`.
         .restricted();
-    m.contribute::<engine::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
+    m.contribute::<module_sdk_ledger::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
 }
 
 /// Grants every action of «Введення залишків роздрібу» through the core brick «Ручні операції й
 /// введення залишків».
-const OPENING_TO_MANUAL_ENTRIES: engine::access::Grant = engine::access::Grant::into_brick(
-    engine::access::bricks::MANUAL_ENTRIES,
-    &[engine::access::Part::doc::<RetailOpening>(
-        engine::access::Level::Work,
-    )],
-);
+const OPENING_TO_MANUAL_ENTRIES: module_sdk_ledger::access::Grant =
+    module_sdk_ledger::access::Grant::into_brick(
+        module_sdk_ledger::access::bricks::MANUAL_ENTRIES,
+        &[module_sdk_ledger::access::Part::doc::<RetailOpening>(
+            module_sdk_ledger::access::Level::Work,
+        )],
+    );
 
 /// Registers the print forms of the document.
 pub(super) fn register_print_forms(m: &mut ModuleBuilder<'_>) {

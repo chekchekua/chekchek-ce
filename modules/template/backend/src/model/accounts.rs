@@ -8,10 +8,11 @@
 //! module uses the account as the chart provides it and never rewrites the subconto of a core
 //! account.
 //!
-//! The account is a typed constant of the chart (`engine::acc`), and its type carries the kinds of
-//! its analytics, `ChartAccount<(Option<Item>, Option<Counterparty>)>`. So an entry side built with
+//! The account is a typed constant of the chart (`module_sdk_ledger::acc`), and its type carries
+//! the kinds of its analytics, `ChartAccount<(Option<Item>, Option<Counterparty>)>`. So an entry
+//! side built with
 //! `CUSTODY.with((Some(item), Some(owner)))` cannot put the owner where the item belongs, and a
 //! mistyped number does not compile.
 
 /// «Матеріальні цінності на відповідальному зберіганні».
-pub use engine::acc::VALUABLES_IN_CUSTODY as CUSTODY;
+pub use module_sdk_ledger::acc::VALUABLES_IN_CUSTODY as CUSTODY;

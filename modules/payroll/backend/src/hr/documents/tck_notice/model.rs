@@ -3,18 +3,18 @@
 //! [`TckEvent`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::links::Source;
-use engine::prelude::*;
-use engine::typed::{AnyDoc, DocFields, DocTables, FieldEnum, Link, Ref, TypedRow};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::links::Source;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDoc, DocFields, DocTables, FieldEnum, Link, Ref, TypedRow};
 
 use super::TckNotice;
 use crate::hr::model::catalogs::person::DataChangeKind;
 use crate::hr::model::catalogs::tck::Tck;
 use crate::hr::model::choice::worked_in_month;
-use engine::people::person::Person;
+use module_sdk_ledger::people::person::Person;
 
-engine::typed_document!(TckNotice => header = TckNoticeHeader, tables = TckNoticeTables);
+module_sdk_ledger::typed_document!(TckNotice => header = TckNoticeHeader, tables = TckNoticeTables);
 
 /// The way the notice is submitted: the values of [`super::METHODS`], in its order.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,7 +183,7 @@ pub struct TckNoticeTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_enums_their_codes() {

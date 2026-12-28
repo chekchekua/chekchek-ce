@@ -5,10 +5,10 @@
 //! of that ТЦК (пп. 34, 46 Порядку № 1487). Like the other form commands, it works on the unsaved
 //! draft and writes nothing.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::hr::documents::military_reconciliation::{FILL, MILITARY_RECONCILIATION, fill};
 
@@ -56,7 +56,7 @@ impl Query for MilitaryReconciliationFill {
             }
             fill(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }

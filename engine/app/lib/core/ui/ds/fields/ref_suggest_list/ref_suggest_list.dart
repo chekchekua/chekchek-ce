@@ -39,6 +39,10 @@ class RefSuggestion {
   final bool selectable;
 }
 
+/// What the typed text finds outside the typical filter of the field: how many
+/// items and the name of the first.
+typedef RefsOutside = ({int total, String first});
+
 /// The list shown under a reference field while the user types («набір тексту
 /// одразу показує підказки»): up to [maxRows] matches from the server's search,
 /// each with its code and `summary` fields on the right, and two permanent
@@ -67,8 +71,11 @@ class RefSuggestList extends StatelessWidget {
     required this.onOpenList,
     this.onCreate,
     this.createRefused,
+    this.createsGroup = false,
     this.total,
     this.error,
+    this.filter,
+    this.outside,
     this.maxHeight,
   });
 
@@ -112,9 +119,21 @@ class RefSuggestList extends StatelessWidget {
   /// and its hint gives the reason. `null` if it is available.
   final String? createRefused;
 
+  /// The create row makes a group, not an item: the field takes nothing else.
+  final bool createsGroup;
+
   /// How many items match on the server (more than [rows] shows).
   final int? total;
   final String? error;
+
+  /// The typical condition of the field that the list applied («Вид = Основний»):
+  /// named when nothing is found, as the item sought may be left out by it. The
+  /// full list («Відкрити список») shows it and lifts it. `null` if none.
+  final String? filter;
+
+  /// The items [filter] hides, when nothing else is found: the list says who
+  /// they are, and «Відкрити список» shows them. `null` if there are none.
+  final RefsOutside? outside;
   final ValueChanged<int> onRow;
   final VoidCallback? onCreate;
   final VoidCallback onOpenList;
@@ -134,12 +153,16 @@ class RefSuggestList extends StatelessWidget {
   /// The label of the create row.
   String get createLabel {
     final q = query.trim();
-    return q.isEmpty ? 'Створити' : 'Створити «$q»';
+    final create = createsGroup ? 'Створити групу' : 'Створити';
+    return q.isEmpty ? create : '$create «$q»';
   }
 
   /// The label of «Відкрити список», with the number of matches when not
   /// all of them fit.
   String get openListLabel {
+    if (outside case final outside? when rows.isEmpty) {
+      return 'Показати поза відбором · ${outside.total}';
+    }
     final total = this.total;
     return total != null && total > rows.length
         ? 'Відкрити список · $total'
@@ -150,7 +173,15 @@ class RefSuggestList extends StatelessWidget {
   String? get status {
     if (rows.isNotEmpty) return null;
     if (error != null) return error;
-    return loading ? 'Пошук…' : 'Нічого не знайдено';
+    if (loading) return 'Пошук…';
+    final filter = this.filter;
+    if (filter == null) return 'Нічого не знайдено';
+    return switch (outside) {
+      null => 'Нічого за відбором: $filter',
+      (:final first, total: 1) => '$first — поза відбором: $filter',
+      (:final first, :final total) =>
+        '$first та ще ${total - 1} — поза відбором: $filter',
+    };
   }
 
   @override

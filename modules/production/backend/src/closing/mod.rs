@@ -15,9 +15,11 @@ mod production_checks;
 mod production_defects;
 mod production_final_check;
 pub mod production_level;
+mod repair_costs;
+mod unvalued_orders;
 
-use engine::acc;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{App, acc};
 use serde::Serialize;
 
 use crate::domain::calc::Sub;
@@ -64,6 +66,16 @@ pub fn level_codes_from(level: u8) -> Vec<&'static str> {
     v
 }
 
+/// The step codes from the final check on. The later steps take costs off 23, such as the
+/// capitalization of a development: the work in progress of the levels is the balance before them.
+pub fn codes_from_final_check(app: &App) -> Vec<&str> {
+    let steps = app.closing_steps().iter();
+    steps
+        .filter(|s| s.order() >= FinalCheck.order())
+        .map(|s| s.code())
+        .collect()
+}
+
 /// Ids of the articles the steps post to.
 pub struct Articles {
     pub overhead_variable: Id,
@@ -94,7 +106,12 @@ pub(crate) struct CardParams<'a> {
 }
 
 /// The card of an account of the month, for a division (`sub2`) or the whole account.
-pub(crate) fn link_card(org: &Id, period: Period, account: &str, division: Option<&Sub>) -> Link {
+pub(crate) fn link_card(
+    org: &Id,
+    period: Period,
+    account: &str,
+    division: Option<&Sub>,
+) -> Result<Link> {
     let params = CardParams {
         org,
         from: period.first_day(),
@@ -102,20 +119,19 @@ pub(crate) fn link_card(org: &Id, period: Period, account: &str, division: Optio
         account,
         sub2: division,
     };
-    Link::Report {
+    Ok(Link::Report {
         code: "account_card".into(),
-        // saturate: a structure of ids, dates and texts always serializes
-        params: serde_json::to_value(params).unwrap_or(Value::Null),
-    }
+        params: serde_json::to_value(params)?,
+    })
 }
 
 /// The month's card of account 23 for a division.
-pub fn link_card_23(org: &Id, period: Period, division: &Sub) -> Link {
+pub fn link_card_23(org: &Id, period: Period, division: &Sub) -> Result<Link> {
     link_card(org, period, acc::PRODUCTION.code(), Some(division))
 }
 
 /// «1 250,00 грн» (the core's format of messages).
-pub use engine::format::money;
+pub use module_sdk_ledger::format::money;
 
 #[cfg(test)]
 mod tests {

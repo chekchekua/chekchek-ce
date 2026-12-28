@@ -3,7 +3,7 @@
 //! apart, so the share of a form in a row is computed once, for the entries and for
 //! `retail.sales` alike.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::retail_sales_report::lines::{
     LineKind, Payments, ZLine, day_payments, is_split,

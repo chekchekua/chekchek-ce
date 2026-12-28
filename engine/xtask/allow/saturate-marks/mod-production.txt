@@ -1,0 +1,46 @@
+# The zone `mod-production` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/production/backend/src/closing/production_checks.rs 1
+modules/production/backend/src/closing/production_defects.rs 4
+modules/production/backend/src/closing/production_final_check.rs 1
+modules/production/backend/src/closing/production_level/actual_cost.rs 1
+modules/production/backend/src/closing/production_level/defects.rs 8
+modules/production/backend/src/closing/production_level/division.rs 1
+modules/production/backend/src/closing/production_level/mod.rs 1
+modules/production/backend/src/closing/production_level/overhead.rs 2
+modules/production/backend/src/closing/production_level/wip.rs 2
+modules/production/backend/src/documents/allocation_base_input/mod.rs 1
+modules/production/backend/src/documents/aux_service_report/mod.rs 5
+modules/production/backend/src/documents/defect_act/mod.rs 10
+modules/production/backend/src/documents/defect_act/valuation.rs 3
+modules/production/backend/src/documents/derived.rs 2
+modules/production/backend/src/documents/material_issue/fill.rs 1
+modules/production/backend/src/documents/material_issue/mod.rs 4
+modules/production/backend/src/documents/material_issue/print/material_requisition.rs 4
+modules/production/backend/src/documents/planned_cost_setting/from_bom.rs 1
+modules/production/backend/src/documents/planned_cost_setting/mod.rs 1
+modules/production/backend/src/documents/production_order/mod.rs 1
+modules/production/backend/src/documents/production_output/fill.rs 1
+modules/production/backend/src/documents/production_output/mod.rs 8
+modules/production/backend/src/documents/production_output/posting.rs 2
+modules/production/backend/src/documents/production_output/print/production_report_form.rs 2
+modules/production/backend/src/documents/wip_count/differences.rs 1
+modules/production/backend/src/documents/wip_count/mod.rs 8
+modules/production/backend/src/domain/calc.rs 4
+modules/production/backend/src/model/catalogs/prod_bom.rs 5
+modules/production/backend/src/model/divisions.rs 2
+modules/production/backend/src/model/policy.rs 1
+modules/production/backend/src/print/common.rs 5
+modules/production/backend/src/queries/month_data.rs 5
+modules/production/backend/src/reports/defects_report.rs 1
+modules/production/backend/src/reports/orders_progress.rs 2
+modules/production/backend/src/reports/overhead_allocation_sheet/mod.rs 3
+modules/production/backend/src/reports/production_cost_sheet/mod.rs 1
+modules/production/backend/src/reports/production_output_report.rs 1
+modules/production/backend/src/review/signals.rs 1
+modules/production/backend/src/rules/issues.rs 4
+modules/production/backend/src/rules/output.rs 6
+modules/production/backend/src/rules/overhead.rs 1
+modules/production/backend/src/rules/wip.rs 2
+modules/production/backend/src/setup/demo.rs 8

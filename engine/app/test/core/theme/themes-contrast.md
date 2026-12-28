@@ -100,9 +100,9 @@
 | accent службові / navBackground | 3,00 | 4,51 | 6,23 | 7,88 | 4,99 |
 | pageAccent службові / topBar | 3,00 | 5,02 | 5,91 | 7,07 | 5,05 |
 | chartSeries загальне / surface | 3,00 | 5,14 | 8,31 | 9,01 | 9,18 |
-| chartSeries гроші / surface | 3,00 | 4,97 | 5,47 | 8,89 | 6,89 |
-| chartSeries закупівля / surface | 3,00 | 4,76 | 5,18 | 6,81 | 5,97 |
-| chartSeries люди / surface | 3,00 | 7,47 | 7,10 | 5,23 | 7,66 |
+| chartSeries гроші / surface | 3,00 | 4,97 | 4,05 | 8,89 | 3,52 |
+| chartSeries закупівля / surface | 3,00 | 9,62 | 5,18 | 5,18 | 5,97 |
+| chartSeries люди / surface | 3,00 | 7,47 | 7,10 | 5,23 | 9,50 |
 | chartSeries податки / surface | 3,00 | 5,21 | 6,29 | 5,18 | 7,98 |
 | chartSeries запаси / surface | 3,00 | 4,97 | 4,92 | 10,44 | 6,02 |
 | aiMark / topBar (кнопка ШІ) | 3,00 | 6,99 | 8,24 | 8,45 | 7,24 |

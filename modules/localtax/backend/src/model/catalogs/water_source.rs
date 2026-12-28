@@ -1,22 +1,25 @@
 //! «Водний об'єкт (спецводокористування)» `localtax.water_source`: a permit for special water use
 //! with its annual limits (ст. 255 ПКУ). The return J0800108 has an annex for each of them.
 
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum};
-use kernel::{Katottg, Year};
+use module_sdk_ledger::kernel::{Katottg, Year};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum, Ref,
+};
 
 use super::common::{CardTable, KATOTTG_PATTERN, katottg_error};
+use super::territorial_community::TerritorialCommunity;
 use crate::domain::units::CubicMeters;
 use crate::domain::water_code::{CodeKind, WaterBodyCode, WaterUse};
 
 pub const WATER_SOURCE: &str = "localtax.water_source";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Водний об'єкт (спецводокористування)».
     pub WaterSource = WATER_SOURCE
 );
-engine::typed_catalog!(WaterSource => WaterSourceData);
+module_sdk_ledger::typed_catalog!(WaterSource => WaterSourceData);
 
 /// The kind of water of a permit.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -243,8 +246,13 @@ pub struct WaterSourceData {
     )]
     pub water_body_code: Option<String>,
     #[field(
+        label = "Територіальна громада",
+        hint = "Громада, на території якої розташований водний об'єкт: її код — рядок 3 додатка 5 до декларації з рентної плати. Порожньо, якщо об'єкт там, де зареєстровано платника"
+    )]
+    pub community: Option<Ref<TerritorialCommunity>>,
+    #[field(
         label = "Код АТО за КАТОТТГ",
-        hint = "UA і 17 цифр за Кодифікатором КАТОТТГ",
+        hint = "UA і 17 цифр за Кодифікатором КАТОТТГ: місце водного об'єкта, рядок 5 додатка 5 до декларації з рентної плати",
         semantic(FieldSemantic::Code),
         pattern(KATOTTG_PATTERN)
     )]
@@ -325,9 +333,10 @@ impl CatalogType for WaterSourceCatalog {
 }
 
 /// Invariants of the «Водний об'єкт» card, checked on its structure
-/// (`engine::typed::CatalogInvariants`): the region of underground water, the water body code of
-/// додаток 16 and its agreement with the kind of water, a single coefficient of р. 10.1–10.3
-/// додатка 5 and the КАТОТТГ code. `catalog.save` runs them with the generic checks (1001,
+/// (`module_sdk_ledger::typed::CatalogInvariants`): the region of underground water, the water body
+/// code of додаток 16 and its agreement with the kind of water, a single coefficient of р.
+/// 10.1–10.3 додатка 5 and the КАТОТТГ code. `catalog.save` runs them with the generic checks
+/// (1001,
 /// `data.<поле>`).
 impl CatalogInvariants for WaterSource {
     type Reading = CardDraft<WaterSource>;

@@ -7,9 +7,10 @@
 //! report marked «Відсутнє явище, яке спостерігається» (Роз'яснення розд. ІІ п. 1), because it is
 //! filed every month.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams};
 
 use crate::domain::text::fmt_date;
 use crate::hr::Calendar;
@@ -156,7 +157,7 @@ fn notices(ctx: &ReadCtx<'_>, r: &mut ReportResult, a: &Arrears, period: Period)
     let due = crate::payroll::queries::pay_terms::month_due(ctx, &Calendar::load(ctx)?, period)?;
     let upcoming: Amount = a.not_yet_due().map(|l| l.debt).sum();
     if upcoming.is_positive() {
-        r.notice(engine::notice::Notice::new(crate::payroll::rules::notices::PayrollStatNotice::StatBorgNotYetDue, format!(
+        r.notice(Notice::new(crate::payroll::rules::notices::PayrollStatNotice::StatBorgNotYetDue, format!(
             "Не виплачено нарахованого за {} — {} грн: у цей звіт не входить; строк остаточного розрахунку — не пізніше {} (ч. 1, 2 ст. 115 КЗпП; колективний договір може встановити раніший день); не виплачене до кінця {} потрапить у звіт на {}",
             period.label_ua(),
             crate::domain::text::fmt_amount(upcoming),
@@ -173,7 +174,7 @@ fn notices(ctx: &ReadCtx<'_>, r: &mut ReportResult, a: &Arrears, period: Period)
         .collect();
     if let Some((month, date)) = opening.first().and_then(|l| l.month.zip(l.doc_date)) {
         let total: Amount = opening.iter().map(|l| l.debt).sum();
-        r.notice(engine::notice::Notice::new(crate::payroll::rules::notices::PayrollStatNotice::StatBorgOpeningMonth, format!(
+        r.notice(Notice::new(crate::payroll::rules::notices::PayrollStatNotice::StatBorgOpeningMonth, format!(
             "Вступний залишок рах. 661 на {} ({} грн) програма вважає нарахованим за {} — останній місяць перед початком обліку: місяць нарахування у вступних залишках не вказують. Невиплачене з нього стає боргом у звіті на {} (Роз'яснення Держстату до № 3-борг, розд. II п. 2, 3). Якщо в залишку є зарплата за давніші місяці, не виплачена вчасно, вона вже є заборгованістю — додайте її до рядків 2010–2030 самостійно",
             fmt_date(date),
             crate::domain::text::fmt_amount(total),
@@ -185,12 +186,12 @@ fn notices(ctx: &ReadCtx<'_>, r: &mut ReportResult, a: &Arrears, period: Period)
         .iter()
         .any(|l| (l.month.is_none() || l.opening) && l.category == Category::Outside)
     {
-        r.notice(engine::notice::Notice::new(
+        r.notice(Notice::new(
             crate::payroll::rules::notices::PayrollStatNotice::StatBorgOutsideUnknown,
             "Залишок на рахунку 663 без документа нарахування (введення залишків, ручна операція) в звіт не включено: вид виплати невідомий — перевірте, чи немає в ньому заборгованості з оплати праці",
         ));
     }
-    r.notice(engine::notice::Notice::new(
+    r.notice(Notice::new(
         crate::payroll::rules::notices::PayrollReportNotice::ReportMethodNote,
         "Подають респонденти, включені Держстатом до сукупності (перевірте на stat.gov.ua, «Моя звітність»); без заборгованості звіт подається щомісяця з позначкою «Відсутнє явище, яке спостерігається». Депонування програма не веде: неотримана з вини працівника зарплата теж показується боргом",
     ));
@@ -205,7 +206,7 @@ pub(crate) fn placements() -> [Placement; 1] {
     [Placement::new("reporting", "regulatory", 62)
         .label("3-борг: заборгованість з оплати праці")
         .visible(Visibility::all([
-            Visibility::flag(engine::ProfileFlag::HasEmployees),
+            Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
             Visibility::legal_entity(),
         ]))]
 }

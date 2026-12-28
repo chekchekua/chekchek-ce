@@ -1,9 +1,8 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../core/models/org_profile.dart';
-import '../../core/modules/active_modules.dart';
-import '../../core/modules/slot.dart';
+import 'regforms_calendar.dart';
 import 'regforms_models.dart';
 
 /// What a module's panel on a regulated form package receives: the
@@ -45,23 +44,40 @@ final class RegformPanel {
 const regformPanel = Slot<RegformPanel>('regforms.panel');
 
 /// The panels of [modules] for the forms of [module], in the order of the
-/// modules (`lib/modules.dart`).
+/// modules (`edition/client/lib/modules.dart`).
 List<RegformPanel> regformPanelsOf(ActiveModules modules, String module) =>
     modules.of(regformPanel, module);
 
-/// The tax calendar of a module for the organizations whose deadlines the
-/// server keeps out of «Календар звітності»: which organizations it is for
-/// ([applies]), what the screen tells them in place of its empty table
-/// ([message]), and the page with the calendar ([location]).
+/// Where a remark of a package leads: a page of the module that gave the remark
+/// (the comparatives of the balance sheet).
+final class RegformRemedy {
+  const RegformRemedy({required this.label, required this.location});
+
+  final String label;
+  final String Function(RegformContext ctx) location;
+}
+
+/// The page that corrects a remark of a package:
+/// `regformRemedy.on(<code of the remark>, …)`. «Перевірка» shows it as a
+/// button beside the remark.
+const regformRemedy = Slot<RegformRemedy>('regforms.remedy');
+
+/// The page for the remark of [code]; `null` if no module of [modules] has one.
+RegformRemedy? regformRemedyOf(ActiveModules modules, String? code) =>
+    code == null ? null : modules.of(regformRemedy, code).firstOrNull;
+
+/// The tax calendar of a module whose taxes are lines of «Календар звітності»
+/// ([RegCalendarLine.own]): the organizations it is for ([applies]), its name
+/// ([label]) and its page ([location]), which Enter opens on such a line.
 final class OwnTaxCalendar {
   const OwnTaxCalendar({
     required this.applies,
-    required this.message,
+    required this.label,
     required this.location,
   });
 
   final bool Function(OrgProfile profile) applies;
-  final String Function(OrgProfile profile) message;
+  final String label;
   final String location;
 }
 
@@ -69,7 +85,7 @@ final class OwnTaxCalendar {
 /// [ownTaxCalendarOf] and imports no module.
 const ownTaxCalendar = Slot<OwnTaxCalendar>('regforms.ownTaxCalendar');
 
-/// The tax calendar of the organization with [profile]; `null` if its deadlines
-/// are in «Календар звітності».
+/// The tax calendar of the organization with [profile]; `null` if no module
+/// has one for it.
 OwnTaxCalendar? ownTaxCalendarOf(ActiveModules modules, OrgProfile profile) =>
     modules.of(ownTaxCalendar).where((c) => c.applies(profile)).firstOrNull;

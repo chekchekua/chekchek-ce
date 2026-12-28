@@ -1,12 +1,12 @@
 //! `template.terms.get {date?}`: the module's legal norms in force on a day, one of each form
 //! (`model::norms`). A thin use case over `queries::terms`.
 
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::queries::{Terms, terms};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TermsGetInput {
         date: ["date"],
@@ -23,15 +23,19 @@ impl Query for TermsGet {
     /// needs no separate permission.
     const ACCESS: Access = Access::Public;
     const LABELS: &'static [(&'static str, &'static str)] = &[("date", "Дата")];
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = TermsGetInput;
     type Output = Terms;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: TermsGetInput, ctx: &dyn engine::InteractiveReads) -> Result<Terms> {
+    fn execute(
+        &self,
+        input: TermsGetInput,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+    ) -> Result<Terms> {
         let date = match input.date {
             Some(d) => d.into_inner(),
             None => ctx.today(),

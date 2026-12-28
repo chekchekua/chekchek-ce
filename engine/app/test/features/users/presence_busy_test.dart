@@ -6,7 +6,7 @@ import 'package:oblik/core/json.dart';
 import 'package:oblik/core/providers.dart';
 import 'package:oblik/core/rpc/change_poller.dart';
 import 'package:oblik/core/rpc/page_exit.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../harness_core/harness.dart';
 import '../../support/fake_rpc.dart';

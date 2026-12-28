@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::vat::VatRate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::documents::rows::{row_amount, row_rate_code, row_vat};
 
@@ -142,7 +142,7 @@ mod tests {
     }
 
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
 
     fn row(v: Value) -> Row {
         v.as_object().cloned().unwrap()

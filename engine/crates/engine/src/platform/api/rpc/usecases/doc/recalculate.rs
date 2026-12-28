@@ -61,8 +61,9 @@ impl Query for DocRecalculate {
         crate::usecase::Target::Body("doc"),
     )
     .rule(crate::usecase::Rule::New("doc"));
-    const DESCRIPTION: &'static str =
-        "Перерахунок сум документа без збереження (зі зв'язками змінених полів)";
+    const DESCRIPTION: &'static str = "Перерахунок сум документа без збереження";
+    const DETAILS: &'static str =
+        "За переліком changed спершу оновлює поля, пов'язані зі зміненими.";
     const WORKFLOW: crate::usecase::Workflow = crate::usecase::Workflow {
         next: &["doc.save"],
         ..crate::usecase::Workflow::NONE

@@ -1,4 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show ProviderListenable;
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -7,8 +8,8 @@ import '../../core/models/report_variant.dart';
 import '../../core/modules/active_modules.dart';
 import '../../core/modules/slot.dart';
 import '../../core/ui/actions/app_action.dart';
-import '../../shell/routes.dart';
-import 'report_table.dart' show ReportCellRef;
+import '../../core/routes.dart';
+import '../../core/ui/report/report_table/report_table.dart' show ReportCellRef;
 
 // The reports (the «Звіти» list, the report viewer and the addresses under
 // `/reports`) take whatever only a module knows from the slot [reportViewer].
@@ -24,7 +25,9 @@ import 'report_table.dart' show ReportCellRef;
 // | `list.trailing` | rows after the ready reports                                |
 // | `buttons`       | the viewer's bar, before «CSV» / «XLSX»                     |
 // | `cellOptions`   | the cell menu, after «Розшифрувати»                         |
+// | `resultView`    | instead of the table of a formed report (a chart)           |
 // | `hiddenParams`  | hidden parameters never shown as filter chips               |
+// | `searchable`    | Ctrl+K, as commands «Звіт: …»                               |
 
 /// What the report viewer passes to an extension.
 final class ReportViewContext {
@@ -48,6 +51,25 @@ final class ReportViewContext {
 
   /// The first frame is shown: no drill-down is open.
   final bool atRoot;
+}
+
+/// What the viewer passes to an extension that shows a formed report its own
+/// way.
+final class ReportResultContext {
+  const ReportResultContext({
+    required this.view,
+    required this.result,
+    required this.focusNode,
+    required this.onDrill,
+  });
+
+  final ReportViewContext view;
+  final ReportResult result;
+
+  /// The keyboard focus of the result: the viewer moves it here after forming,
+  /// a drill-down and going back.
+  final FocusNode focusNode;
+  final ValueChanged<DrillTarget> onDrill;
 }
 
 /// A button a module adds to the bar of the viewer.
@@ -199,7 +221,9 @@ final class ReportExtension {
     this.list,
     this.buttons,
     this.cellOptions,
+    this.resultView,
     this.hiddenParams = const {},
+    this.searchable,
   });
 
   /// Pages under `/reports` (paths relative to it), matched before
@@ -219,9 +243,17 @@ final class ReportExtension {
   final List<ReportViewerButton> Function(ReportViewContext ctx)? buttons;
   final List<ReportCellOption> Function(ReportCellContext ctx)? cellOptions;
 
+  /// The view of a formed report instead of its table; `null` leaves the table.
+  /// Called while the viewer builds.
+  final Widget? Function(ReportResultContext ctx)? resultView;
+
   /// Hidden parameters of a report that are not filters (a spec, the key
   /// of a cell): never shown as filter chips or in a crumb.
   final Set<String> hiddenParams;
+
+  /// The rows the module adds to the list of reports, whatever the search
+  /// there: Ctrl+K finds them by their names. Empty until they are loaded.
+  final ProviderListenable<List<ReportEntry>>? searchable;
 }
 
 /// Module extensions of the reports.
@@ -234,7 +266,7 @@ ReportExtensions reportExtensionsOf(ActiveModules modules, [String? report]) =>
       if (report != null) ...modules.of(reportViewer, report),
     ]);
 
-/// The merged report extensions, all in module order (`lib/modules.dart`), with
+/// The merged report extensions, all in module order (`edition/client/lib/modules.dart`), with
 /// the additions for every report first.
 final class ReportExtensions {
   ReportExtensions.merge(Iterable<ReportExtension> all)
@@ -256,6 +288,11 @@ final class ReportExtensions {
 
   Set<String> get hiddenParams => {for (final e in _all) ...e.hiddenParams};
 
+  /// The rows of the modules for Ctrl+K ([ReportExtension.searchable]).
+  List<ProviderListenable<List<ReportEntry>>> get searchable => [
+    for (final e in _all) ?e.searchable,
+  ];
+
   List<AppAction> listActions(ReportListContext ctx) => [
     for (final e in _all) ...?e.list?.actions?.call(ctx),
   ];
@@ -275,4 +312,12 @@ final class ReportExtensions {
   List<ReportCellOption> cellOptions(ReportCellContext ctx) => [
     for (final e in _all) ...?e.cellOptions?.call(ctx),
   ];
+
+  /// The first view that replaces the table.
+  Widget? resultView(ReportResultContext ctx) {
+    for (final e in _all) {
+      if (e.resultView?.call(ctx) case final view?) return view;
+    }
+    return null;
+  }
 }

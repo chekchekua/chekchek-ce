@@ -5,12 +5,17 @@
 
 use crate::model::settings::RATE_MAX_PERCENT;
 use chrono::{Datelike, Months, NaiveDate};
-use engine::analytics::CostAddress;
-use engine::assets::FixedAsset;
-use engine::kinds::{BankAccount, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::{Currencies, FieldSet, Ref};
-use kernel::{CurAmount, Currency, Exact, Percent, Rounding};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Currency, Exact, Percent, Rounding};
+use module_sdk_ledger::kinds::{BankAccount, ExpenseItem};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::typed::{Currencies, FieldSet, Ref};
 
 use super::accounts::{LOAN_ACCOUNTS_FX, LOAN_ACCOUNTS_UAH};
 use super::contract::currency_code;
@@ -71,6 +76,21 @@ fn p(prefix: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{prefix}.{name}")
+    }
+}
+
+/// The errors of the terms under the path `prefix`; a field reports only its first error.
+struct Findings<'a> {
+    prefix: &'a str,
+    errors: &'a mut Vec<FieldError>,
+}
+
+impl Findings<'_> {
+    fn add(&mut self, name: &str, text: impl Into<String>) {
+        let path = p(self.prefix, name);
+        if !self.errors.iter().any(|e| e.field == path) {
+            self.errors.push(FieldError::new(path, text));
+        }
     }
 }
 
@@ -165,15 +185,14 @@ impl Terms {
         for e in &problems {
             // A value that is not text keeps the type's problem text: its error, which names the
             // label, is the problem itself.
-            let raw =
-                match engine::fields::value::text(&e.field, &e.field, row.get(e.field.as_str())) {
-                    Ok(Some(raw)) => raw,
-                    Ok(None) => String::new(),
-                    Err(_) => {
-                        errors.push(FieldError::new(p(prefix, &e.field), e.message.clone()));
-                        continue;
-                    }
-                };
+            let raw = match value::text(&e.field, &e.field, row.get(e.field.as_str())) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => String::new(),
+                Err(_) => {
+                    errors.push(FieldError::new(p(prefix, &e.field), e.message.clone()));
+                    continue;
+                }
+            };
             if let Some(text) = malformed(&e.field, &raw) {
                 errors.push(FieldError::new(p(prefix, &e.field), text));
             }
@@ -198,7 +217,7 @@ impl Terms {
             }
             None => None,
         };
-        let text = |a: Option<engine::typed::Account>| {
+        let text = |a: Option<module_sdk_ledger::typed::Account>| {
             // saturate: a blank part of the text is left out
             a.map(|a| a.as_ref().trim().to_string()).unwrap_or_default()
         };
@@ -270,14 +289,18 @@ impl Terms {
     /// `current_receivable_months` for a loan issued or a deposit (НП(С)БО 10 п. 4). Cash
     /// equivalent is decided by `org`'s policy option `finance.cashEquivalentMonths`. Terms without
     /// a start are neither.
-    pub fn class(&self, ctx: &dyn engine::BoundedReads, org: Option<&Id>) -> Result<TermClass> {
+    pub fn class(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: Option<&Id>,
+    ) -> Result<TermClass> {
         let Some(start) = self.start else {
             return Ok(TermClass::default());
         };
         let current = if self.kind.is_some_and(FinKind::is_liability) {
-            engine::norms::keys::CURRENT_LIABILITY_MONTHS
+            keys::CURRENT_LIABILITY_MONTHS
         } else {
-            engine::norms::keys::CURRENT_RECEIVABLE_MONTHS
+            keys::CURRENT_RECEIVABLE_MONTHS
         };
         let cash_equivalent = match org {
             Some(org) => super::policy::cash_equivalent_months(&ctx.policy(org, start)?)?,
@@ -301,7 +324,7 @@ impl Terms {
         }
         match self.kind {
             Some(FinKind::Deposit) if class.short_deposit => {
-                engine::acc::OTHER_BANK_UAH.code().into()
+                module_sdk_ledger::acc::OTHER_BANK_UAH.code().into()
             }
             Some(k) => k.default_account(self.is_foreign(), class.term).to_string(),
             None => String::new(),
@@ -344,8 +367,7 @@ impl Terms {
         match (self.kind, self.method) {
             (Some(FinKind::LeaseInFinance), _)
             | (_, Some(ScheduleMethod::Annuity | ScheduleMethod::Differentiated)) => {
-                // saturate: a blank payment count gives no dates; the contract check rejects it
-                dates::monthly_dates(first, day, self.payments_count.unwrap_or(0))
+                dates::monthly_dates(first, day, self.number_of_payments())
             }
             (_, Some(ScheduleMethod::Bullet)) => match self.maturity {
                 Some(m) if m >= first => dates::dates_until(first, day, m),
@@ -362,6 +384,18 @@ impl Terms {
             .or_else(|| self.payment_dates().last().copied())
     }
 
+    /// The payment of a lease (`paymentAmount`).
+    pub fn lease_payment(&self) -> Amount {
+        // saturate: a blank lease payment counts as none; the contract check rejects it
+        self.payment_amount.unwrap_or(Amount::ZERO)
+    }
+
+    /// The number of the payments (`paymentsCount`).
+    pub fn number_of_payments(&self) -> u32 {
+        // saturate: a blank payment count gives no payments; the contract check rejects it
+        self.payments_count.unwrap_or(0)
+    }
+
     /// Rate on the overdue principal.
     pub fn overdue_rate(&self) -> Percent {
         // saturate: a blank overdue rate means the contract rate
@@ -370,23 +404,13 @@ impl Terms {
 
     /// Minimum lease payments of a finance lease (`paymentsCount × paymentAmount`).
     pub fn minimum_payments(&self) -> Amount {
-        let count = Exact::from(Amount::from_int(i64::from(
-            // saturate: a blank payment count gives no payments; the contract check rejects it
-            self.payments_count.unwrap_or(0),
-        )));
-        // saturate: a blank lease payment counts as none; the contract check rejects it
-        (Exact::from(self.payment_amount.unwrap_or(Amount::ZERO)) * count).round(Rounding::Kopeck)
+        let count = Exact::from(Amount::from_int(i64::from(self.number_of_payments())));
+        (Exact::from(self.lease_payment()) * count).round(Rounding::Kopeck)
     }
 
     /// Present value of the minimum lease payments.
     pub fn present_value(&self) -> Amount {
-        present_value(
-            // saturate: a blank lease payment counts as none; the contract check rejects it
-            self.payment_amount.unwrap_or(Amount::ZERO),
-            self.rate,
-            // saturate: a blank payment count gives no payments; the contract check rejects it
-            self.payments_count.unwrap_or(0),
-        )
+        present_value(self.lease_payment(), self.rate, self.number_of_payments())
     }
 
     /// Amount recognized for a finance lease: the lesser of the fair value and the present
@@ -429,10 +453,7 @@ impl Terms {
         }
         let n = dates::count(&dates);
         let rule = match (self.kind, self.method) {
-            (Some(FinKind::LeaseInFinance), _) => {
-                // saturate: a blank lease payment counts as none; the contract check rejects it
-                PrincipalRule::Lease(self.payment_amount.unwrap_or(Amount::ZERO))
-            }
+            (Some(FinKind::LeaseInFinance), _) => PrincipalRule::Lease(self.lease_payment()),
             (_, Some(ScheduleMethod::Annuity)) => {
                 PrincipalRule::Annuity(annuity_payment(principal, self.rate, n))
             }
@@ -460,42 +481,38 @@ impl Terms {
     /// account is checked), otherwise from a schedule preview. `max_rate`: the maximum annual rate
     /// (the setting `finance.rate_max_percent`, a plausibility bound on the input).
     pub fn check(&self, prefix: &str, card: bool, max_rate: Percent, errors: &mut Vec<FieldError>) {
-        let has = |errors: &Vec<FieldError>, name: &str| {
-            let path = p(prefix, name);
-            errors.iter().any(|e| e.field == path)
+        let mut found = Findings { prefix, errors };
+        self.check_money(max_rate, &mut found);
+        let Some(start) = self.start else {
+            found.add("startDate", "Вкажіть дату видачі (початку договору)");
+            return;
         };
-        let push = |errors: &mut Vec<FieldError>, name: &str, text: String| {
-            if !has(errors, name) {
-                errors.push(FieldError::new(p(prefix, name), text));
-            }
-        };
-        let kind = self.kind;
-        let principal_needed = match kind {
+        self.check_term(start, &mut found);
+        self.check_method(card, &mut found);
+        self.check_lease(&mut found);
+        if card {
+            self.check_account(prefix, errors);
+        }
+    }
+
+    /// The amount of the contract and its rates.
+    fn check_money(&self, max_rate: Percent, found: &mut Findings<'_>) {
+        let principal_needed = match self.kind {
             Some(k) => k.has_principal() && k != FinKind::LeaseInFinance,
             None => true,
         };
         if principal_needed && !self.principal.is_positive() {
-            push(
-                errors,
-                "principal",
-                "Сума договору має бути більшою за нуль".into(),
-            );
+            found.add("principal", "Сума договору має бути більшою за нуль");
         }
         if self.rate.is_negative() {
-            push(
-                errors,
+            found.add("rate", "Процентна ставка не може бути від'ємною");
+        } else if self.kind.is_some_and(FinKind::is_aid) && !self.rate.is_zero() {
+            found.add(
                 "rate",
-                "Процентна ставка не може бути від'ємною".into(),
-            );
-        } else if kind.is_some_and(FinKind::is_aid) && !self.rate.is_zero() {
-            push(
-                errors,
-                "rate",
-                "Поворотна фінансова допомога надається без нарахування процентів (пп. 14.1.257 ПКУ); для процентної позики оберіть вид «Кредит (позика) отримана»".into(),
+                "Поворотна фінансова допомога надається без нарахування процентів (пп. 14.1.257 ПКУ); для процентної позики оберіть вид «Кредит (позика) отримана»",
             );
         } else if self.rate > max_rate {
-            push(
-                errors,
+            found.add(
                 "rate",
                 format!(
                     "Ставка — відсотки річних, не більше {}",
@@ -503,134 +520,115 @@ impl Terms {
                 ),
             );
         }
-        if let Some(r) = self.overdue_rate
-            && r.is_negative()
-        {
-            push(
-                errors,
-                "overdueRate",
-                "Ставка прострочення не може бути від'ємною".into(),
-            );
+        if self.overdue_rate.is_some_and(|r| r.is_negative()) {
+            found.add("overdueRate", "Ставка прострочення не може бути від'ємною");
         }
-        let Some(start) = self.start else {
-            push(
-                errors,
-                "startDate",
-                "Вкажіть дату видачі (початку договору)".into(),
-            );
-            return;
-        };
-        if let Some(m) = self.maturity
-            && m < start
+    }
+
+    /// The dates of the contract against its start.
+    fn check_term(&self, start: NaiveDate, found: &mut Findings<'_>) {
+        if let Some(maturity) = self.maturity
+            && maturity < start
         {
-            push(
-                errors,
+            found.add(
                 "maturityDate",
                 format!(
                     "Дата погашення {} раніша за дату видачі {}",
-                    date_ua(m),
+                    date_ua(maturity),
                     date_ua(start)
                 ),
             );
         }
-        if let Some(f) = self.first_payment {
-            if f < start {
-                push(
-                    errors,
-                    "firstPaymentDate",
-                    format!(
-                        "Дата першого платежу {} раніша за дату видачі {}",
-                        date_ua(f),
-                        date_ua(start)
-                    ),
-                );
-            } else if f == start {
-                push(
-                    errors,
-                    "firstPaymentDate",
-                    format!(
-                        "Дата першого платежу {} збігається з датою видачі: перший платіж — пізніше",
-                        date_ua(f)
-                    ),
-                );
-            }
+        match self.first_payment {
+            Some(first) if first < start => found.add(
+                "firstPaymentDate",
+                format!(
+                    "Дата першого платежу {} раніша за дату видачі {}",
+                    date_ua(first),
+                    date_ua(start)
+                ),
+            ),
+            Some(first) if first == start => found.add(
+                "firstPaymentDate",
+                format!(
+                    "Дата першого платежу {} збігається з датою видачі: перший платіж — пізніше",
+                    date_ua(first)
+                ),
+            ),
+            Some(_) | None => {}
         }
-        let lease = kind == Some(FinKind::LeaseInFinance);
+    }
+
+    /// The method of the repayment and what it needs; a schedule preview (not a `card`) calculates
+    /// only by a method.
+    fn check_method(&self, card: bool, found: &mut Findings<'_>) {
         match self.method {
-            Some(ScheduleMethod::Annuity | ScheduleMethod::Differentiated)
-                if self.payments_count.is_none() =>
-            {
-                push(
-                    errors,
-                    "paymentsCount",
-                    "Для ануїтетного або диференційованого графіка вкажіть кількість платежів"
-                        .into(),
-                );
+            Some(ScheduleMethod::Annuity | ScheduleMethod::Differentiated) => {
+                if self.payments_count.is_none() {
+                    found.add(
+                        "paymentsCount",
+                        "Для ануїтетного або диференційованого графіка вкажіть кількість платежів",
+                    );
+                }
             }
-            Some(ScheduleMethod::Bullet) if self.maturity.is_none() => {
-                push(
-                    errors,
-                    "maturityDate",
-                    "Для погашення тіла в кінці строку вкажіть дату погашення".into(),
-                );
+            Some(ScheduleMethod::Bullet) => {
+                if self.maturity.is_none() {
+                    found.add(
+                        "maturityDate",
+                        "Для погашення тіла в кінці строку вкажіть дату погашення",
+                    );
+                }
             }
-            None if card && kind.is_some_and(|k| k.has_principal() && !lease) => {
-                push(
-                    errors,
-                    "scheduleMethod",
-                    "Оберіть спосіб погашення: ануїтетний, диференційований, тіло в кінці або довільний графік".into(),
-                );
+            Some(ScheduleMethod::Custom) => {
+                if !card {
+                    found.add(
+                        "scheduleMethod",
+                        "Довільний графік задається рядками документа «Графік платежів», а не розраховується",
+                    );
+                }
             }
-            None if !card => {
-                push(
-                    errors,
-                    "scheduleMethod",
-                    "Оберіть спосіб погашення: ануїтетний, диференційований або тіло в кінці"
-                        .into(),
-                );
+            None => {
+                let repaid = self
+                    .kind
+                    .is_some_and(|k| k.has_principal() && k != FinKind::LeaseInFinance);
+                // The payments of a finance lease are equal by its terms: it has no method to choose.
+                if !card && self.kind != Some(FinKind::LeaseInFinance) {
+                    found.add(
+                        "scheduleMethod",
+                        "Оберіть спосіб погашення: ануїтетний, диференційований або тіло в кінці",
+                    );
+                } else if card && repaid {
+                    found.add(
+                        "scheduleMethod",
+                        "Оберіть спосіб погашення: ануїтетний, диференційований, тіло в кінці або довільний графік",
+                    );
+                }
             }
-            Some(ScheduleMethod::Custom) if !card => {
-                push(
-                    errors,
-                    "scheduleMethod",
-                    "Довільний графік задається рядками документа «Графік платежів», а не розраховується".into(),
-                );
-            }
-            _ => {}
         }
-        if lease {
+    }
+
+    /// What a lease needs: the payments and the asset of a finance lease, the term of an operating
+    /// one.
+    fn check_lease(&self, found: &mut Findings<'_>) {
+        if self.kind == Some(FinKind::LeaseInFinance) {
             if self.payments_count.is_none() {
-                push(
-                    errors,
-                    "paymentsCount",
-                    "Вкажіть кількість орендних платежів".into(),
-                );
+                found.add("paymentsCount", "Вкажіть кількість орендних платежів");
             }
             if !self.payment_amount.is_some_and(Amount::is_positive) {
-                push(
-                    errors,
+                found.add(
                     "paymentAmount",
-                    "Вкажіть суму орендного платежу (більшу за нуль)".into(),
+                    "Вкажіть суму орендного платежу (більшу за нуль)",
                 );
             }
             if self.asset.is_none() {
-                push(
-                    errors,
+                found.add(
                     "asset",
-                    "Для фінансової оренди вкажіть об'єкт (основний засіб), отриманий в оренду"
-                        .into(),
+                    "Для фінансової оренди вкажіть об'єкт (основний засіб), отриманий в оренду",
                 );
             }
         }
-        if kind.is_some_and(FinKind::is_operating_lease) && self.maturity.is_none() {
-            push(
-                errors,
-                "maturityDate",
-                "Вкажіть дату закінчення строку оренди".into(),
-            );
-        }
-        if card {
-            self.check_account(prefix, errors);
+        if self.kind.is_some_and(FinKind::is_operating_lease) && self.maturity.is_none() {
+            found.add("maturityDate", "Вкажіть дату закінчення строку оренди");
         }
     }
 
@@ -661,8 +659,8 @@ impl Terms {
             }
             FinKind::AidReceived => {
                 if !acc.is_empty()
-                    && acc != engine::acc::OTHER_CREDITORS.code()
-                    && acc != engine::acc::OTHER_LONG_TERM_LIABILITIES.code()
+                    && acc != module_sdk_ledger::acc::OTHER_CREDITORS.code()
+                    && acc != module_sdk_ledger::acc::OTHER_LONG_TERM_LIABILITIES.code()
                 {
                     err(format!(
                         "Поворотна фінансова допомога отримана обліковується на 685 (до 12 місяців) або 55 (понад 12 місяців), а не {acc}"
@@ -671,8 +669,8 @@ impl Terms {
             }
             FinKind::LoanIssued | FinKind::AidIssued => {
                 if !acc.is_empty()
-                    && acc != engine::acc::OTHER_DEBTORS.code()
-                    && acc != engine::acc::OTHER_LONG_TERM_RECEIVABLES.code()
+                    && acc != module_sdk_ledger::acc::OTHER_DEBTORS.code()
+                    && acc != module_sdk_ledger::acc::OTHER_LONG_TERM_RECEIVABLES.code()
                 {
                     err(format!(
                         "Позика видана обліковується на 377 (поточна) або 183 (довгострокова), а не {acc}"
@@ -682,10 +680,10 @@ impl Terms {
             FinKind::Deposit => {
                 if !acc.is_empty()
                     && ![
-                        engine::acc::OTHER_BANK_UAH.code(),
-                        engine::acc::OTHER_BANK_FOREIGN.code(),
-                        engine::acc::OTHER_CURRENT_INVESTMENTS.code(),
-                        engine::acc::UNRELATED_INVESTMENTS.code(),
+                        module_sdk_ledger::acc::OTHER_BANK_UAH.code(),
+                        module_sdk_ledger::acc::OTHER_BANK_FOREIGN.code(),
+                        module_sdk_ledger::acc::OTHER_CURRENT_INVESTMENTS.code(),
+                        module_sdk_ledger::acc::UNRELATED_INVESTMENTS.code(),
                     ]
                     .contains(&acc)
                 {
@@ -695,7 +693,9 @@ impl Terms {
                 }
             }
             FinKind::LeaseInFinance => {
-                if !acc.is_empty() && acc != engine::acc::FINANCE_LEASE_LIABILITIES.code() {
+                if !acc.is_empty()
+                    && acc != module_sdk_ledger::acc::FINANCE_LEASE_LIABILITIES.code()
+                {
                     err(format!(
                         "Зобов'язання з фінансової оренди обліковується на 531, а не {acc}"
                     ));
@@ -703,8 +703,8 @@ impl Terms {
             }
             FinKind::LeaseInOperating => {
                 if !acc.is_empty()
-                    && !acc.starts_with(engine::acc::OTHER_SETTLEMENTS.code())
-                    && !acc.starts_with(engine::acc::SUPPLIERS_GROUP.code())
+                    && !acc.starts_with(module_sdk_ledger::acc::OTHER_SETTLEMENTS.code())
+                    && !acc.starts_with(module_sdk_ledger::acc::SUPPLIERS_GROUP.code())
                 {
                     err(format!(
                         "Розрахунки з орендодавцем ведуться на 685 або 631, а не {acc}"
@@ -713,8 +713,8 @@ impl Terms {
             }
             FinKind::LeaseOutOperating => {
                 if !acc.is_empty()
-                    && acc != engine::acc::OTHER_DEBTORS.code()
-                    && !acc.starts_with(engine::acc::CUSTOMERS.code())
+                    && acc != module_sdk_ledger::acc::OTHER_DEBTORS.code()
+                    && !acc.starts_with(module_sdk_ledger::acc::CUSTOMERS.code())
                 {
                     err(format!(
                         "Розрахунки з орендарем ведуться на 377 або 361, а не {acc}"
@@ -727,12 +727,9 @@ impl Terms {
 
 /// Parses and checks the terms passed to a method, reporting all errors together under
 /// `terms.<field>` paths.
-pub fn from_params(ctx: &engine::ReadCtx<'_>, row: &Row) -> Result<Terms> {
+pub fn from_params(ctx: &module_sdk_ledger::ReadCtx<'_>, row: &Row) -> Result<Terms> {
     let mut errors = Vec::new();
-    let currency = currency_code(
-        ctx,
-        engine::typed::TypedRow::read(row, engine::core_catalogs::ContractData::F.currency)?,
-    )?;
+    let currency = currency_code(ctx, TypedRow::read(row, ContractData::F.currency)?)?;
     let t = Terms::parse(&Currencies::of(ctx), row, currency, "terms", &mut errors);
     t.check("terms", false, RATE_MAX_PERCENT.get(ctx)?, &mut errors);
     Error::check(errors)?;
@@ -743,7 +740,7 @@ pub fn from_params(ctx: &engine::ReadCtx<'_>, row: &Row) -> Result<Terms> {
 /// [`from_params`] reads them.
 pub struct TermsSchema;
 
-impl engine::usecase::SchemaByMetadata for TermsSchema {
+impl module_sdk_ledger::usecase::SchemaByMetadata for TermsSchema {
     const WHY: &'static str =
         "поля картки договору за метаданими довідника contract (схема тіла — catalog:contract)";
 }
@@ -758,7 +755,7 @@ impl schemars::JsonSchema for TermsSchema {
             "type": "object",
             "title": "Умови договору",
             "description": "Поля фінансових умов картки договору (вид, сума, ставка, дата початку, день платежу, спосіб графіка, кількість платежів, валюта) — як у data договору; схема — api.schema {ref: \"catalog:contract\"}",
-            (engine::platform::api::openrpc::extensions::Ext::BodyRef.key()): "catalog:contract",
+            (module_sdk_ledger::schema::BODY_REF): "catalog:contract",
         })
     }
 }

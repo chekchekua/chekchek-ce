@@ -13,29 +13,29 @@
 //!    migrations and seeders, the database identity). Which databases wait is known before the
 //!    server answers its first request (a look at the migrations and seeders of each file,
 //!    milliseconds per database). A call to a database that waits or is being upgraded does not
-//!    open it on the call's thread: it immediately gets 1009 `UPGRADING` «База оновлюється після
-//!    оновлення програми…» (`rpc`, [`Upgrades::refuses`]), the client repeats it and says why, and
-//!    that database is upgraded next. The server journal records each upgraded database
+//!    open it on the call's thread. A call of a session waits a few seconds without a thread
+//!    ([`PATIENCE`]), so the upgrade of a small database after a restart goes unnoticed; otherwise
+//!    it gets 1009 `UPGRADING` «База оновлюється після оновлення програми…» ([`Upgrades::refuses`]),
+//!    the client repeats it and says why. That database is upgraded next. The server journal records each upgraded database
 //!    (`BASE_UPGRADED`).
-//! 2. **Months closed again after the upgrade** (`reclose`: the flag `--reclose-after-update`,
-//!    `OBLIK_RECLOSE_AFTER_UPDATE`; on in `ledgerd app`, off in `ledgerd serve` unless the stand
-//!    turns it on). For every database of the catalog and every organization in it, the server runs
-//!    the chain of `closing.afterUpdate.step` (`engine::closing::after_update`): the months are
-//!    reopened from the last closed one back to the first whose built-in norm changed, then closed
-//!    again one by one. Each step is a separate call on the database's write connection, so
-//!    requests to the database wait for at most one closing, not for the whole chain. **Only when
-//!    the norms changed**: a database keeps the key of the norms it was last re-closed for
+//! 2. **The check of the closed months after the upgrade** (`reclose`: the flag
+//!    `--reclose-after-update`, `OBLIK_RECLOSE_AFTER_UPDATE`; on in `ledgerd app`, off in
+//!    `ledgerd serve` unless the stand turns it on). For every database of the catalog and every
+//!    organization in it, the server calls `closing.afterUpdate.step`
+//!    (`engine::closing::after_update`) until it has tried every closed month that the upgrade
+//!    changed: a month whose closing comes out the same is current again, any other stays as it was
+//!    closed, with the reason and the difference. No month is opened; only a chain that an earlier
+//!    release began goes on to its end. Each step is a separate call on the database's write
+//!    connection, so requests to the database wait for at most one closing. **Only when
+//!    the norms or the steps changed**: a database keeps the key of the norms it was last re-closed for
 //!    (`sys_core_base_meta.reclosed_for`, [`reclose_key`]: the revision of the built-in norm
 //!    versions and the versions of the closing steps), so a server restart, or an upgrade that
 //!    changed neither, closes nothing again. A few databases are processed in parallel, each
 //!    holding a permit for heavy work (`crate::jobs::HeavyPermits`: every core but one, as far as
-//!    memory allows). A month the accountant changed after the closing, or whose changed norm has
-//!    the accountant's own version, is left to the accountant with the reason, together with the
-//!    later months; the months before it are closed again. The journal records this as done with
-//!    the month, the reason and `did` (`LEFT`, `STOPPED`; only `FAILED`, a month that did not
-//!    close, is `REFUSED`), and the database state shows it in the database list of the login
-//!    screen. The database stays usable meanwhile. A demo database with volume whose months are
-//!    closed again is «дозаповнено» again in that list.
+//!    memory allows). The journal records the months left as done, with the first of them, its
+//!    reason and `did` (`LEFT`; `STOPPED` and `FAILED` end a chain of an earlier release, and only
+//!    `FAILED`, a month that did not close, is `REFUSED`), and the database state shows them in the
+//!    database list of the login screen. The database stays usable meanwhile.
 //!
 //! **A database of another build** (the program build is part of a database's revision,
 //! `engine::App::revision`) waits too, even with no new migration or seeder: opening it rebuilds
@@ -164,10 +164,16 @@ const REASON_ELSEWHERE: &str =
 /// The message for a database that waits or is being upgraded (the 1009 rejection of its calls).
 pub const UPGRADING_TEXT: &str = "База оновлюється після оновлення програми. Зачекайте кілька хвилин: програма відкриє її сама, щойно оновлення закінчиться";
 
+/// How long a call of a session waits for its database to be upgraded before it gets 1009
+/// `UPGRADING`: as long as the client would wait before it repeats the call.
+pub const PATIENCE: Duration = Duration::from_secs(3);
+
 /// The states of this process's databases ([`start`]).
 #[derive(Default)]
 pub struct Upgrades {
     inner: Mutex<Inner>,
+    /// Wakes the calls that wait for their database ([`Upgrades::ready`]).
+    changed: tokio::sync::Notify,
     /// Set while some database waits or is being upgraded; only then does [`Upgrades::refuses`]
     /// look into the map.
     pending: AtomicBool,
@@ -218,6 +224,24 @@ impl Upgrades {
         }
     }
 
+    /// Whether a call to database `id` may run: at once, or as soon as the database is upgraded
+    /// within `patience`. A waiting call takes no thread.
+    pub async fn ready(&self, id: &str, patience: Duration) -> bool {
+        let upgraded = async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                // Before the check, so a change between the check and the wait is not missed.
+                changed.as_mut().enable();
+                if !self.refuses(id) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(patience, upgraded).await.is_ok()
+    }
+
     /// The rejection of a call to a database that is being upgraded.
     pub fn refusal() -> Error {
         Error::Busy {
@@ -247,6 +271,7 @@ impl Upgrades {
             .values()
             .any(|b| matches!(b.state, UpgradeState::Waiting | UpgradeState::Upgrading));
         self.pending.store(pending, Ordering::Relaxed);
+        self.changed.notify_waiters();
     }
 
     /// The next database to upgrade: one a call asked for, otherwise the first one waiting.
@@ -740,8 +765,10 @@ pub struct OrgReclose {
     pub org_name: String,
     /// The months closed again, in order.
     pub months: Vec<Period>,
-    /// The stale months were left, or the chain ended early: the month and why.
+    /// A month was left as it was closed, or the chain ended early: the first such month and why.
     pub left: Option<(Period, String)>,
+    /// The other months left as they were closed.
+    pub also_left: Vec<Period>,
     /// How the chain ended if [`OrgReclose::left`] is set: `LEFT` (months left to the accountant)
     /// and `STOPPED` (the accountant reopened a month) are normal, while `FAILED` (a month did not
     /// close) is a rejection in the journal.
@@ -871,10 +898,14 @@ impl RecloseRun {
                 Some(p),
                 reason,
             ) => {
-                done.left = Some((
-                    p,
-                    reason.unwrap_or_else(|| "причину не названо".to_string()),
-                ));
+                if done.left.is_some() {
+                    done.also_left.push(p);
+                } else {
+                    done.left = Some((
+                        p,
+                        reason.unwrap_or_else(|| "причину не названо".to_string()),
+                    ));
+                }
                 done.ended = Some(step.did);
             }
             _ => {}
@@ -920,10 +951,16 @@ pub fn reclose_base(
 /// The message to the user about an unfinished chain: «ТОВ «Альфа»: березень 2025 — …».
 fn left_text(o: &OrgReclose) -> Option<String> {
     o.left.as_ref().map(|(p, reason)| {
-        if o.org_name.is_empty() {
-            format!("{}: {reason}", p.label_ua())
+        let also: Vec<String> = o.also_left.iter().map(|p| p.label_ua()).collect();
+        let also = if also.is_empty() {
+            String::new()
         } else {
-            format!("{}, {}: {reason}", o.org_name, p.label_ua())
+            format!(". Так само лишено: {}", also.join(", "))
+        };
+        if o.org_name.is_empty() {
+            format!("{}: {reason}{also}", p.label_ua())
+        } else {
+            format!("{}, {}: {reason}{also}", o.org_name, p.label_ua())
         }
     })
 }
@@ -953,6 +990,10 @@ pub fn record_reclose(
         if let Some((p, reason)) = &o.left {
             details["period"] = json!(p.to_string());
             details["reason"] = json!(reason);
+            if !o.also_left.is_empty() {
+                let also: Vec<String> = o.also_left.iter().map(Period::to_string).collect();
+                details["alsoLeft"] = json!(also);
+            }
             if let Some(did) = o.ended {
                 details["did"] = json!(did);
             }
@@ -1042,7 +1083,7 @@ fn finish_reclose(
             }
             let message = match (reclosed, left.is_empty()) {
                 (0, _) => {
-                    "Програма лишила місяці бухгалтерові: перезакрити їх автоматично не можна"
+                    "Після оновлення закриття дало б інші проводки: місяці лишилися закритими, причини показує «Закриття місяця і року»"
                         .to_string()
                 }
                 (n, true) => format!("Програма перезакрила місяці після оновлення: {n}"),
@@ -1193,6 +1234,7 @@ mod tests {
             org_name: "ТОВ «Альфа»".into(),
             months: months.iter().map(|m| m.parse().expect("period")).collect(),
             left: left.map(|(p, _)| (p.parse().expect("period"), "причина".to_string())),
+            also_left: Vec::new(),
             ended: left.map(|(_, d)| d),
             took: Duration::ZERO,
         }

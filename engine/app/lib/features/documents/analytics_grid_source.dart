@@ -106,7 +106,7 @@ class AnalyticsGridSource implements TableGridSource {
 
   /// A choice in a column of a type names the block of the column
   /// (`drAnalytics`), because the server knows the block, not the columns of
-  /// its types.
+  /// its types. A part an address declares keeps its own path.
   @override
   ChoiceRequest choiceFor(String t, int row, String field) => editor.choiceFor(
     t,

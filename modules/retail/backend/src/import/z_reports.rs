@@ -12,6 +12,9 @@
 //!  "returnsGoods":[], "serviceIn":"0.00", "serviceOut":"0.00"}
 //! ```
 //!
+//! The retail excise of beer and alcohol (ПКУ пп. 213.1.9) is a group of `taxes` of its own:
+//! `{"type":"EXCISE","salesTax":"246.67","returnsTax":"0.00"}`.
+//!
 //! The rounding of the cash in the checks — `"rounding"` of `payments` and of `returns`, signed (the
 //! field `RNDSUM` of the Z-report of a ПРРО: received less due); `cash` is the sum after it, the
 //! rows and the tax groups — before it.
@@ -24,25 +27,29 @@
 //! (`"days":[{"date":"2026-10-31","payments":{…},"returns":{…}}, …]`) and the receipt day of each
 //! row (`checkDate` of `goods` / `returnsGoods`; if blank, the date of the report).
 
-use engine::notice::{Notice, Notices};
-use engine::prelude::*;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::catalogs::RetailStore;
 use crate::rules::notices::RetailNotice;
-use engine::kinds::Item;
-use engine::typed::{Kind, Ref, TypedRow};
-use kernel::GrossAmount;
+use module_sdk_ledger::kernel::GrossAmount;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
 
 use crate::documents::codes::RETAIL_SALES_REPORT;
+use crate::documents::common::store_field_name;
 use crate::documents::fields::StoreField;
 use crate::documents::retail_sales_report::{
-    DayLine, Payments, ReturnLine, TaxLine, ZLineBase, ZReportHeader, ZReportTables, duplicates,
-    lines_total, reserve_cash_order,
+    DayLine, Pay, Payments, ReturnLine, TaxLine, ZLineBase, ZReportHeader, ZReportTables,
+    duplicates, lines_total, numbering_available, reserve_cash_order,
 };
 use crate::model::catalogs::Store;
 use crate::model::nonpayer::ensure_contract;
+
+/// The type of the tax group with the retail excise.
+const EXCISE_GROUP: &str = "EXCISE";
 
 /// The figures of a Z-report as its document holds them. The preview of a file before the import is
 /// a dry run of the import (`dryRun: true`), so the client parses and sums nothing itself.
@@ -171,16 +178,16 @@ pub struct ImportResult {
     pub totals: FileTotals,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// A report saved by the import: the document and why it stayed a draft (a notice per
     /// problem; the posting errors are computed inside the call).
     pub struct CreatedZReport {
         pub id: Id,
-        pub problems: engine::usecase::Notices,
+        pub problems: module_sdk_ledger::usecase::Notices,
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// A report not imported: its index in the array and the document that already has it.
     pub struct SkippedZReport {
         pub index: usize,
@@ -188,7 +195,7 @@ engine::receipt! {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// The receipt of `retail.zReport.import`; the answer ([`ZReportsImported::result`])
     /// reads the documents.
     pub struct ZReportsImported {
@@ -285,7 +292,7 @@ fn text(v: &Value, key: &str) -> String {
 }
 
 /// A number field: absent → zero; malformed → an error with the path.
-fn number<T: std::str::FromStr<Err = kernel::KernelError> + Default>(
+fn number<T: std::str::FromStr<Err = module_sdk_ledger::kernel::KernelError> + Default>(
     v: &Value,
     key: &str,
     path: &str,
@@ -377,8 +384,7 @@ fn rows(
         // The receipt date of a row, for a shift that crosses midnight.
         let check = text(g, "checkDate");
         if !check.is_empty() {
-            // saturate: a value that does not parse counts as blank
-            match check.get(..10).and_then(|s| s.parse::<Date>().ok()) {
+            match date_in(&check) {
                 Some(date) => row.write(f.check_date, date),
                 None => errors.push(FieldError::new(
                     format!("{p}.checkDate"),
@@ -387,10 +393,7 @@ fn rows(
             }
         }
         if returns {
-            let d = text(g, "saleDate");
-            // saturate: text that is not a date leaves the sale date blank; the row check asks for
-            // it
-            match d.get(..10).and_then(|s| s.parse::<Date>().ok()) {
+            match date_in(&text(g, "saleDate")) {
                 Some(date) => row.write(rf.sale_date, date),
                 None => errors.push(FieldError::new(
                     format!("{p}.saleDate"),
@@ -403,9 +406,7 @@ fn rows(
                 &mut row,
                 rf.payment_form.name(),
                 if form.is_empty() {
-                    crate::documents::retail_sales_report::Pay::Cash
-                        .code()
-                        .into()
+                    Pay::Cash.code().into()
                 } else {
                     form.to_uppercase()
                 },
@@ -416,6 +417,23 @@ fn rows(
     Ok(out)
 }
 
+/// A report of the file read into the rows of the document.
+struct ZReport {
+    /// The position in the file, from 0.
+    index: usize,
+    prro: String,
+    z_number: String,
+    date: Date,
+    header: Row,
+    taxes: Vec<Row>,
+    goods: Vec<Row>,
+    returns: Vec<Row>,
+    /// The totals of a shift that crosses midnight, by the days of the receipts.
+    days: Vec<Row>,
+    /// The goods that the catalog does not have.
+    unknown: Vec<String>,
+}
+
 /// Imports the reports of `text` (a JSON array) into a store.
 pub fn import_z_reports(
     ctx: &mut WriteCtx<'_>,
@@ -424,267 +442,328 @@ pub fn import_z_reports(
     text_json: &str,
     post: bool,
 ) -> Result<ZReportsImported> {
-    let store = Store::load(
-        &ctx.read(),
-        org,
-        store_id,
-        crate::documents::common::store_field_name(),
-    )?;
-    let parsed: Value = serde_json::from_str(text_json)
-        .map_err(|e| Error::field("json", format!("Дані Z-звітів не є коректним JSON: {e}")))?;
-    let reports: Vec<Value> = match parsed {
-        Value::Array(a) => a,
-        Value::Object(_) => vec![parsed],
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            return Err(Error::field("json", "Очікується масив Z-звітів"));
-        }
-    };
+    let store = Store::load(&ctx.read(), org, store_id, store_field_name())?;
+    let file = parse_file(text_json)?;
     ensure_contract(ctx, org)?;
+
+    let mut errors = Vec::new();
+    let mut reports = Vec::new();
+    for (index, report) in file.iter().enumerate() {
+        reports.extend(read_report(
+            &ctx.read(),
+            &store,
+            index,
+            report,
+            &mut errors,
+        )?);
+    }
+    Error::check(errors)?;
+
     let mut result = ZReportsImported {
         created: Vec::new(),
         skipped: Vec::new(),
     };
-    let mut errors = Vec::new();
-    let mut prepared = Vec::new();
-    for (i, r) in reports.iter().enumerate() {
-        let p = format!("json[{i}]");
-        let prro = {
-            let v = text(r, "prroFiscalNumber");
-            if v.is_empty() { store.prro.clone() } else { v }
-        };
-        let z = text(r, "zFiscalNumber");
-        if z.is_empty() {
-            errors.push(FieldError::new(
-                format!("{p}.zFiscalNumber"),
-                "Не заповнено фіскальний номер Z-звіту",
-            ));
-        }
-        let closed = text(r, "closedAt");
-        let date = closed
-            .get(..10)
-            // saturate: a text that is not a date: the date of the record is tried right below
-            .and_then(|s| s.parse::<Date>().ok())
-            .or_else(|| {
-                text(r, "date")
-                    .get(..10)
-                    // saturate: a text that is not a date: the Z-report is dated by the import (the caller)
-                    .and_then(|s| s.parse::<Date>().ok())
-            });
-        if date.is_none() {
-            errors.push(FieldError::new(
-                format!("{p}.closedAt"),
-                "Не заповнено дату закриття зміни (closedAt, РРРР-ММ-ДДTгг:хх:сс)",
-            ));
-        }
-        // The keys of the service (`payments`, `returns`, …) are its model, read here only.
-        let empty = Value::Object(Default::default());
-        // saturate: if the service gives no payments, there are none (see the comment above)
-        let pay = r.get("payments").unwrap_or(&empty);
-        // saturate: if the service gives no returns, there are none
-        let ret = r.get("returns").unwrap_or(&empty);
-        let h = ZReportHeader::F;
-        let mut header = Row::new();
-        header.write(StoreField::F.store, store.id);
-        header.write(h.prro_fiscal_number, prro.clone());
-        header.write(h.z_fiscal_number, z.clone());
-        if let Some(n) = r.get("shiftNumber").and_then(|v| {
-            v.as_i64()
-                // saturate: a shift number that is neither a number nor a numeric text is left blank, to fill in by hand
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        }) {
-            header.write(h.shift_number, n);
-        }
-        header.write(h.shift_opened_at, text(r, "openedAt"));
-        header.write(h.shift_closed_at, closed.clone());
-        for (key, src, field, parent) in [
-            (h.sales_cash, pay, "cash", "payments"),
-            (h.sales_card, pay, "card", "payments"),
-            (h.sales_other, pay, "other", "payments"),
-            (h.returns_cash, ret, "cash", "returns"),
-            (h.returns_card, ret, "card", "returns"),
-            (h.returns_other, ret, "other", "returns"),
-        ] {
-            header.write(
-                key,
-                number::<Amount>(src, field, &format!("{p}.{parent}"), &mut errors),
-            );
-        }
-        for (key, src, parent) in [
-            (h.sales_rounding, pay, "payments"),
-            (h.returns_rounding, ret, "returns"),
-        ] {
-            let rounding = number::<Amount>(src, "rounding", &format!("{p}.{parent}"), &mut errors);
-            if !rounding.is_zero() {
-                header.write(key, rounding);
-            }
-        }
-        header.write(
-            h.service_in,
-            number::<Amount>(r, "serviceIn", &p, &mut errors),
-        );
-        header.write(
-            h.service_out,
-            number::<Amount>(r, "serviceOut", &p, &mut errors),
-        );
-        if let Some(n) = r.get("offlineReceipts").and_then(Value::as_i64) {
-            header.write(h.offline_receipts, n);
-        }
-        let mut taxes = Vec::new();
-        for (k, t) in r
-            .get("taxes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let tp = format!("{p}.taxes[{k}]");
-            let tf = TaxLine::F;
-            let mut row = Row::new();
-            put_code(&mut row, tf.rate.name(), text(t, "rate"));
-            let mut amount = |key: &str| number::<Amount>(t, key, &tp, &mut errors);
-            let (sg, sv, rg, rv) = (
-                amount("salesGross"),
-                amount("salesVat"),
-                amount("returnsGross"),
-                amount("returnsVat"),
-            );
-            row.write(tf.sales_gross, GrossAmount::from_amount(sg));
-            row.write(tf.sales_vat, sv);
-            row.write(tf.returns_gross, GrossAmount::from_amount(rg));
-            row.write(tf.returns_vat, rv);
-            taxes.push(row);
-        }
-        // Reads the totals of a shift that crosses midnight, broken down by receipt date.
-        let mut days = Vec::new();
-        for (k, d) in r
-            .get("days")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let dp = format!("{p}.days[{k}]");
-            let df = DayLine::F;
-            let mut row = Row::new();
-            match text(d, "date")
-                .get(..10)
-                // saturate: a value that does not parse counts as blank
-                .and_then(|s| s.parse::<Date>().ok())
-            {
-                Some(date) => row.write(df.date, date),
-                None => errors.push(FieldError::new(
-                    format!("{dp}.date"),
-                    "День чеків не заповнено або він некоректний (РРРР-ММ-ДД)",
-                )),
-            }
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            let dpay = d.get("payments").unwrap_or(&empty);
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            let dret = d.get("returns").unwrap_or(&empty);
-            for (key, src, field, parent) in [
-                (df.sales_cash, dpay, "cash", "payments"),
-                (df.sales_card, dpay, "card", "payments"),
-                (df.sales_other, dpay, "other", "payments"),
-                (df.returns_cash, dret, "cash", "returns"),
-                (df.returns_card, dret, "card", "returns"),
-                (df.returns_other, dret, "other", "returns"),
-            ] {
-                row.write(
-                    key,
-                    number::<Amount>(src, field, &format!("{dp}.{parent}"), &mut errors),
-                );
-            }
-            for (key, src, parent) in [
-                (df.sales_rounding, dpay, "payments"),
-                (df.returns_rounding, dret, "returns"),
-            ] {
-                let rounding =
-                    number::<Amount>(src, "rounding", &format!("{dp}.{parent}"), &mut errors);
-                if !rounding.is_zero() {
-                    row.write(key, rounding);
-                }
-            }
-            days.push(row);
-        }
-        let mut unknown = Vec::new();
-        let read = ctx.read();
-        let goods = rows(
-            &read,
-            r.get("goods"),
-            &format!("{p}.goods"),
-            false,
-            &mut errors,
-            &mut unknown,
-        )?;
-        let returns = rows(
-            &read,
-            r.get("returnsGoods"),
-            &format!("{p}.returnsGoods"),
-            true,
-            &mut errors,
-            &mut unknown,
-        )?;
-        // A report without a date has its error above, and `Error::check` stops the import.
-        if let Some(date) = date {
-            prepared.push((
-                i, prro, z, date, header, taxes, goods, returns, days, unknown,
-            ));
-        }
-    }
-    Error::check(errors)?;
-
-    for (i, prro, z, date, header, taxes, goods, returns, days, unknown) in prepared {
-        let mut doc = ctx.new_document_on(RETAIL_SALES_REPORT, org, None, Some(date))?;
-        if let Some(existing) = duplicates(&ctx.read(), &doc, &prro, &z)?.first() {
+    for report in reports {
+        let doc = ctx.new_document_on(RETAIL_SALES_REPORT, org, None, Some(report.date))?;
+        let entered = duplicates(&ctx.read(), &doc, &report.prro, &report.z_number)?;
+        if let Some(existing) = entered.first() {
             result.skipped.push(SkippedZReport {
-                index: i,
+                index: report.index,
                 doc: existing.id,
             });
             continue;
         }
-        for (k, v) in header {
-            doc.header.insert(k, v);
-        }
-        let t = ZReportTables::F;
-        doc.tables.insert(t.taxes.name().into(), taxes);
-        doc.tables.insert(t.sales.name().into(), goods);
-        doc.tables.insert(t.returns.name().into(), returns);
-        if !days.is_empty() {
-            doc.tables.insert(t.check_days.name().into(), days);
-        }
-        let field = format!("json[{i}]");
-        let mut problems = Vec::new();
-        if !unknown.is_empty() && store.item_accounting {
-            problems.push(Notice::new(
-                RetailNotice::ZReportGoodsUnrecognized,
-                format!("Не розпізнано товари: {}", unknown.join(", ")),
-            ));
-            doc.comment = format!("На розгляд: не розпізнано товари — {}", unknown.join(", "));
-        }
-        // The number of the cash order of the proceeds (the continuous numbering of the cash book).
-        if crate::documents::retail_sales_report::numbering_available(&ctx.read()) {
-            reserve_cash_order(ctx, &mut doc)?;
-        }
-        let try_post = post && problems.is_empty();
-        let saved = if try_post {
-            match ctx.savepoint(|c| c.save_document(doc.clone(), true)) {
-                Ok(d) => d,
-                Err(e) if matches!(e.code(), 1001 | 1003 | 1006) => {
-                    problems.push(Notice::new(RetailNotice::ZReportNotPosted, e.to_string()));
-                    doc.comment = format!("На розгляд: {e}");
-                    ctx.save_document(doc, false)?
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            ctx.save_document(doc, false)?
-        };
-        result.created.push(CreatedZReport {
-            id: saved.id,
-            problems: problems.into_iter().map(|n| n.at(field.clone())).collect(),
-        });
+        result.created.push(create(ctx, &store, doc, report, post)?);
     }
     Ok(result)
+}
+
+/// The reports of the file: an array, or one report.
+fn parse_file(text_json: &str) -> Result<Vec<Value>> {
+    let parsed: Value = serde_json::from_str(text_json)
+        .map_err(|e| Error::field("json", format!("Дані Z-звітів не є коректним JSON: {e}")))?;
+    match parsed {
+        Value::Array(reports) => Ok(reports),
+        Value::Object(_) => Ok(vec![parsed]),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Err(Error::field("json", "Очікується масив Z-звітів"))
+        }
+    }
+}
+
+/// The date at the start of a text (`РРРР-ММ-ДД` of a date or of a moment).
+fn date_in(text: &str) -> Option<Date> {
+    // saturate: a text that does not start with a date gives none; every caller reports it
+    text.get(..10).and_then(|s| s.parse::<Date>().ok())
+}
+
+/// The objects of the array `key` of a report, with the path of each.
+fn objects<'v>(
+    report: &'v Value,
+    key: &'v str,
+    path: &'v str,
+) -> impl Iterator<Item = (String, &'v Value)> {
+    report
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(move |(i, value)| (format!("{path}.{key}[{i}]"), value))
+}
+
+/// Reads one report. `None` for a report without a date, which `errors` names.
+///
+/// The keys of the service (`payments`, `returns`, …) are its model, read in this file only.
+fn read_report(
+    ctx: &ReadCtx<'_>,
+    store: &Store,
+    index: usize,
+    report: &Value,
+    errors: &mut Vec<FieldError>,
+) -> Result<Option<ZReport>> {
+    let path = format!("json[{index}]");
+    let prro = {
+        let given = text(report, "prroFiscalNumber");
+        if given.is_empty() {
+            store.prro.clone()
+        } else {
+            given
+        }
+    };
+    if let Some(problem) = store.prro_problem(ctx, &prro)? {
+        errors.push(FieldError::new(format!("{path}.prroFiscalNumber"), problem));
+    }
+    let z_number = text(report, "zFiscalNumber");
+    if z_number.is_empty() {
+        errors.push(FieldError::new(
+            format!("{path}.zFiscalNumber"),
+            "Не заповнено фіскальний номер Z-звіту",
+        ));
+    }
+    let date = date_in(&text(report, "closedAt")).or_else(|| date_in(&text(report, "date")));
+    if date.is_none() {
+        errors.push(FieldError::new(
+            format!("{path}.closedAt"),
+            "Не заповнено дату закриття зміни (closedAt, РРРР-ММ-ДДTгг:хх:сс)",
+        ));
+    }
+
+    let mut header = Row::new();
+    header.write(StoreField::F.store, store.id);
+    header.write(ZReportHeader::F.prro_fiscal_number, prro.clone());
+    header.write(ZReportHeader::F.z_fiscal_number, z_number.clone());
+    read_shift(report, &path, &mut header, errors);
+    let mut taxes = Vec::new();
+    for (path, tax) in objects(report, "taxes", &path) {
+        if text(tax, "type").to_uppercase() == EXCISE_GROUP {
+            read_excise(tax, &path, &mut header, errors);
+        } else {
+            taxes.push(read_tax_group(tax, &path, errors));
+        }
+    }
+    let days = objects(report, "days", &path)
+        .map(|(path, day)| read_day(day, &path, errors))
+        .collect();
+    let mut unknown = Vec::new();
+    let goods = rows(
+        ctx,
+        report.get("goods"),
+        &format!("{path}.goods"),
+        false,
+        errors,
+        &mut unknown,
+    )?;
+    let returns = rows(
+        ctx,
+        report.get("returnsGoods"),
+        &format!("{path}.returnsGoods"),
+        true,
+        errors,
+        &mut unknown,
+    )?;
+
+    Ok(date.map(|date| ZReport {
+        index,
+        prro,
+        z_number,
+        date,
+        header,
+        taxes,
+        goods,
+        returns,
+        days,
+        unknown,
+    }))
+}
+
+/// The shift and the totals of a report in the header of its document.
+fn read_shift(report: &Value, path: &str, header: &mut Row, errors: &mut Vec<FieldError>) {
+    let h = ZReportHeader::F;
+    let shift_number = report.get("shiftNumber").and_then(|v| {
+        v.as_i64()
+            // saturate: a shift number that is neither a number nor a numeric text is left blank, to fill in by hand
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    });
+    if let Some(number) = shift_number {
+        header.write(h.shift_number, number);
+    }
+    header.write(h.shift_opened_at, text(report, "openedAt"));
+    header.write(h.shift_closed_at, text(report, "closedAt"));
+
+    let sums = payments(report, path, errors);
+    header.write(h.sales_cash, sums.sales_cash);
+    header.write(h.sales_card, sums.sales_card);
+    header.write(h.sales_other, sums.sales_other);
+    header.write(h.returns_cash, sums.returns_cash);
+    header.write(h.returns_card, sums.returns_card);
+    header.write(h.returns_other, sums.returns_other);
+    if !sums.sales_rounding.is_zero() {
+        header.write(h.sales_rounding, sums.sales_rounding);
+    }
+    if !sums.returns_rounding.is_zero() {
+        header.write(h.returns_rounding, sums.returns_rounding);
+    }
+
+    header.write(
+        h.service_in,
+        number::<Amount>(report, "serviceIn", path, errors),
+    );
+    header.write(
+        h.service_out,
+        number::<Amount>(report, "serviceOut", path, errors),
+    );
+    if let Some(n) = report.get("offlineReceipts").and_then(Value::as_i64) {
+        header.write(h.offline_receipts, n);
+    }
+}
+
+/// The totals `payments` and `returns` of a report or of one of its days; the ones that the service
+/// does not give are zero.
+fn payments(source: &Value, path: &str, errors: &mut Vec<FieldError>) -> Payments {
+    let mut sum = |parent: &str, form: &str| -> Amount {
+        match source.get(parent) {
+            Some(sums) => number(sums, form, &format!("{path}.{parent}"), errors),
+            None => Amount::ZERO,
+        }
+    };
+    Payments {
+        sales_cash: sum("payments", "cash"),
+        sales_card: sum("payments", "card"),
+        sales_other: sum("payments", "other"),
+        returns_cash: sum("returns", "cash"),
+        returns_card: sum("returns", "card"),
+        returns_other: sum("returns", "other"),
+        sales_rounding: sum("payments", "rounding"),
+        returns_rounding: sum("returns", "rounding"),
+    }
+}
+
+/// The retail excise of the report: its sums go to the header, it is no rate of VAT.
+fn read_excise(tax: &Value, path: &str, header: &mut Row, errors: &mut Vec<FieldError>) {
+    let f = ZReportHeader::F;
+    for (key, field) in [
+        ("salesTax", f.sales_excise),
+        ("returnsTax", f.returns_excise),
+    ] {
+        let sum: Amount = number(tax, key, path, errors);
+        if !sum.is_zero() {
+            header.write(field, sum);
+        }
+    }
+}
+
+fn read_tax_group(tax: &Value, path: &str, errors: &mut Vec<FieldError>) -> Row {
+    let f = TaxLine::F;
+    let mut row = Row::new();
+    put_code(&mut row, f.rate.name(), text(tax, "rate"));
+    let mut amount = |key: &str| number::<Amount>(tax, key, path, errors);
+    row.write(
+        f.sales_gross,
+        GrossAmount::from_amount(amount("salesGross")),
+    );
+    row.write(f.sales_vat, amount("salesVat"));
+    row.write(
+        f.returns_gross,
+        GrossAmount::from_amount(amount("returnsGross")),
+    );
+    row.write(f.returns_vat, amount("returnsVat"));
+    row
+}
+
+/// The totals of one day of a shift that crosses midnight.
+fn read_day(day: &Value, path: &str, errors: &mut Vec<FieldError>) -> Row {
+    let f = DayLine::F;
+    let mut row = Row::new();
+    match date_in(&text(day, "date")) {
+        Some(date) => row.write(f.date, date),
+        None => errors.push(FieldError::new(
+            format!("{path}.date"),
+            "День чеків не заповнено або він некоректний (РРРР-ММ-ДД)",
+        )),
+    }
+    let sums = payments(day, path, errors);
+    row.write(f.sales_cash, sums.sales_cash);
+    row.write(f.sales_card, sums.sales_card);
+    row.write(f.sales_other, sums.sales_other);
+    row.write(f.returns_cash, sums.returns_cash);
+    row.write(f.returns_card, sums.returns_card);
+    row.write(f.returns_other, sums.returns_other);
+    if !sums.sales_rounding.is_zero() {
+        row.write(f.sales_rounding, sums.sales_rounding);
+    }
+    if !sums.returns_rounding.is_zero() {
+        row.write(f.returns_rounding, sums.returns_rounding);
+    }
+    row
+}
+
+/// Saves a report as a document: posted, or a draft with the problems that the accountant solves.
+fn create(
+    ctx: &mut WriteCtx<'_>,
+    store: &Store,
+    mut doc: Document,
+    report: ZReport,
+    post: bool,
+) -> Result<CreatedZReport> {
+    let t = ZReportTables::F;
+    doc.header.extend(report.header);
+    doc.tables.insert(t.taxes.name().into(), report.taxes);
+    doc.tables.insert(t.sales.name().into(), report.goods);
+    doc.tables.insert(t.returns.name().into(), report.returns);
+    if !report.days.is_empty() {
+        doc.tables.insert(t.check_days.name().into(), report.days);
+    }
+    let mut problems = Vec::new();
+    if !report.unknown.is_empty() && store.item_accounting {
+        let unknown = report.unknown.join(", ");
+        problems.push(Notice::new(
+            RetailNotice::ZReportGoodsUnrecognized,
+            format!("Не розпізнано товари: {unknown}"),
+        ));
+        doc.comment = format!("На розгляд: не розпізнано товари — {unknown}");
+    }
+    // The number of the cash order of the proceeds (the continuous numbering of the cash book).
+    if numbering_available(&ctx.read()) {
+        reserve_cash_order(ctx, &mut doc)?;
+    }
+
+    let saved = if post && problems.is_empty() {
+        match ctx.savepoint(|c| c.save_document(doc.clone(), true)) {
+            Ok(saved) => saved,
+            Err(e) if matches!(e.code(), 1001 | 1003 | 1006) => {
+                problems.push(Notice::new(RetailNotice::ZReportNotPosted, e.to_string()));
+                doc.comment = format!("На розгляд: {e}");
+                ctx.save_document(doc, false)?
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        ctx.save_document(doc, false)?
+    };
+    let field = format!("json[{}]", report.index);
+    Ok(CreatedZReport {
+        id: saved.id,
+        problems: problems.into_iter().map(|n| n.at(field.clone())).collect(),
+    })
 }

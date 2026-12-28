@@ -1,19 +1,23 @@
 //! The analysis of a statement. The file is decoded and parsed ([`crate::statement::parser`]), and
-//! the lines of the chosen account get their direction, booking date and import key. Lines imported
-//! before are found (by the key, or as an own transfer recorded on the other account), each line is
+//! the lines of the chosen account get their direction, booking date and import key. Lines that look
+//! alike are told apart ([`super::repeated`]), lines imported before are found (by the key, or as
+//! an own transfer recorded on the other account), each line is
 //! recognized ([`super::matcher`]) and lines already entered by hand are matched with their
 //! documents ([`super::entered`]). The totals and balances of the file are checked for internal
 //! consistency and against the ledger.
 
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::kernel;
 use std::collections::HashSet;
 
 use base64::Engine as _;
-use engine::cash::{Holder, HolderKind, normalize_iban};
-use engine::format;
-use engine::prelude::*;
+use module_sdk_ledger::cash::{Holder, HolderKind, normalize_iban};
+use module_sdk_ledger::format;
+use module_sdk_ledger::prelude::*;
 use serde::Deserialize;
 
 use super::matcher::{LineMatch, Lookup};
+use super::repeated::{Repeated, settle_keys};
 use crate::documents::bank_payment::model::BankPaymentHeader;
 use crate::documents::currency_purchase::model::CurrencyPurchase;
 use crate::documents::money_common::model::BankRequisites;
@@ -22,11 +26,11 @@ use crate::documents::{BANK_PAYMENT, BANK_RECEIPT};
 use crate::model::ops::{Direction, Op};
 use crate::rules::notices::CashNotice;
 use crate::statement::output::{ParsedStatement, StatementCheck, line, summary};
-use crate::statement::parser::{self, FileRemark, Statement, StatementDoc};
-use engine::cash::CashRecord;
-use engine::kinds::BankAccount;
-use engine::notice::Notice;
-use engine::typed::{Currencies, FieldSet, Kind, Ref};
+use crate::statement::parser::{self, AccountSection, FileRemark, Statement, StatementDoc};
+use module_sdk_ledger::cash::CashRecord;
+use module_sdk_ledger::kinds::BankAccount;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{Currencies, FieldSet, Kind, Ref};
 
 /// Params of `cash.bankStatement.preview` and `cash.bankStatement.import`.
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +68,8 @@ pub struct AnalyzedLine {
     pub direction: Option<Direction>,
     /// Booking date (`ДатаПоступило` / `ДатаСписано`, otherwise `Дата`).
     pub date: Date,
+    /// What tells the line from the others; the document it becomes keeps it
+    /// (`BankRequisites::import_key`, [`super::repeated`]).
     pub key: String,
     pub duplicate_of: Option<Id>,
     pub skip_reason: Option<String>,
@@ -103,7 +109,7 @@ fn decode_content(content: &str) -> Result<Vec<u8>> {
 }
 
 /// Existing document with the import key.
-fn find_imported(ctx: &ReadCtx<'_>, org: &Id, key: &str) -> Result<Option<Id>> {
+pub(super) fn find_imported(ctx: &ReadCtx<'_>, org: &Id, key: &str) -> Result<Option<Document>> {
     let mut filter = DocFilter {
         org: Some(*org),
         types: Some(vec![
@@ -118,10 +124,11 @@ fn find_imported(ctx: &ReadCtx<'_>, org: &Id, key: &str) -> Result<Option<Id>> {
     filter
         .where_
         .push(BankRequisites::K.import_key.eq(&key.to_string()));
-    Ok(ctx.first_document(&filter)?.map(|d| d.id))
+    ctx.first_document(&filter)
 }
 
-/// Finds an existing own transfer of an amount from `source` to `target` on a date.
+/// Finds an existing own transfer of an amount from `source` to `target` on a date that no line of
+/// the statement has `taken`: of two equal transfers of a day each has its document.
 fn find_transfer(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -129,6 +136,7 @@ fn find_transfer(
     target: Ref<BankAccount>,
     date: Date,
     amount: Amount,
+    taken: &HashSet<Id>,
 ) -> Result<Option<Id>> {
     let mut filter = DocFilter {
         org: Some(*org),
@@ -146,6 +154,9 @@ fn find_transfer(
         .where_
         .push(MoneyShared::K.target_bank_account.is(target.id()));
     for d in ctx.all_documents(&filter)? {
+        if taken.contains(&d.id) {
+            continue;
+        }
         if matches!(
             BANK_PAYMENT.op_of(&d)?,
             Some(Op::OwnTransfer | Op::VatAccountTopup)
@@ -193,7 +204,7 @@ pub fn analyze(ctx: &ReadCtx<'_>, p: &StatementParams) -> Result<Analysis> {
         ctx,
         HolderKind::Bank,
         &p.org,
-        engine::cash::HolderRef::new(p.bank_account),
+        HolderRef::new(p.bank_account),
     )
     .map_err(|e| {
         if matches!(e, Error::NotFound { .. }) {
@@ -205,83 +216,27 @@ pub fn analyze(ctx: &ReadCtx<'_>, p: &StatementParams) -> Result<Analysis> {
     let bytes = decode_content(&p.content)?;
     let statement = parser::parse(&bytes)?;
     let iban = normalize_iban(&holder.iban);
-    let mut listed: Vec<String> = statement.accounts.clone();
-    listed.extend(statement.sections.iter().map(|s| s.iban.clone()));
-    listed.retain(|s| !s.is_empty());
-    if !listed.is_empty() && !listed.contains(&iban) {
-        return Err(Error::field(
-            "bankAccount",
-            format!(
-                "Виписку сформовано для рахунку {}, а вибрано рахунок «{}» ({iban})",
-                listed.join(", "),
-                holder.name
-            ),
-        ));
-    }
+    check_account(&statement, &holder, &iban)?;
+
     let lookup = Lookup::load(ctx, p.org, holder.clone())?;
-    let mut lines = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for doc in &statement.documents {
-        let dir = direction(doc, &iban);
-        let date = match dir {
-            // saturate: a line without the date of the credit is dated by the statement
-            Some(Direction::In) => doc.credited.unwrap_or(doc.date),
-            // saturate: a line without the date of the debit is dated by the statement
-            Some(Direction::Out) => doc.debited.unwrap_or(doc.date),
-            None => doc.date,
-        };
-        let mut line = AnalyzedLine {
-            doc: doc.clone(),
-            direction: dir,
-            date,
-            key: String::new(),
-            duplicate_of: None,
-            skip_reason: None,
-            matched: None,
-        };
-        let Some(dir) = dir else {
-            line.skip_reason = Some(format!(
-                "Документ не стосується рахунку {iban}: його немає ні серед платників, ні серед отримувачів"
-            ));
-            lines.push(line);
-            continue;
-        };
-        line.key = format!(
-            "{iban}|{}|{date}|{}|{}|{}",
-            dir.code(),
-            doc.number,
-            doc.amount,
-            normalize_iban(&line.other().iban)
-        );
-        if !seen.insert(line.key.clone()) {
-            line.skip_reason = Some("Рядок повторюється у файлі виписки".into());
-            lines.push(line);
-            continue;
-        }
-        line.duplicate_of = find_imported(ctx, &p.org, &line.key)?;
-        let m = lookup.recognize(ctx, doc, dir)?;
-        if line.duplicate_of.is_none() && matches!(m.kind, "ownAccount" | "vatTopup") {
-            let (source, target) = match dir {
-                Direction::Out => (holder.id, m.target),
-                // saturate: a line without its own account belongs to the account of the statement
-                Direction::In => (m.holder.unwrap_or(holder.id), Some(holder.id)),
-            };
-            if let Some(target) = target {
-                line.duplicate_of = find_transfer(
-                    ctx,
-                    &p.org,
-                    Ref::new(source),
-                    Ref::new(target),
-                    date,
-                    doc.amount,
-                )?;
-            }
-        }
-        line.matched = Some(m);
-        lines.push(line);
+    let mut lines: Vec<AnalyzedLine> = statement
+        .documents
+        .iter()
+        .map(|doc| AnalyzedLine::of(doc, &iban))
+        .collect();
+    let repeated = Repeated::find(statement.account(&iban).as_ref(), &mut lines);
+    settle_keys(ctx, &p.org, &mut lines)?;
+
+    let mut taken: HashSet<Id> = lines.iter().filter_map(|l| l.duplicate_of).collect();
+    for line in lines.iter_mut().filter(|l| l.skip_reason.is_none()) {
+        recognize(ctx, &lookup, &holder, &p.org, line, &taken)?;
+        taken.extend(line.duplicate_of);
     }
     super::entered::match_entered(ctx, &p.org, &holder, &mut lines)?;
-    let checks = balance_checks(ctx, &statement, &holder, &lines)?;
+
+    let mut checks = balance_checks(ctx, &statement, &holder, &lines)?;
+    let repeated = repeated.iter().filter_map(|r| r.notice(&lines));
+    checks.extend(repeated.map(StatementCheck::from));
     Ok(Analysis {
         statement,
         holder,
@@ -291,13 +246,113 @@ pub fn analyze(ctx: &ReadCtx<'_>, p: &StatementParams) -> Result<Analysis> {
     })
 }
 
+/// The statement is of the account chosen, if the file names its accounts.
+fn check_account(statement: &Statement, holder: &Holder, iban: &str) -> Result<()> {
+    let mut listed: Vec<String> = statement.accounts.clone();
+    listed.extend(statement.sections.iter().map(|s| s.iban.clone()));
+    listed.retain(|s| !s.is_empty());
+    if listed.is_empty() || listed.iter().any(|s| s == iban) {
+        return Ok(());
+    }
+    Err(Error::field(
+        "bankAccount",
+        format!(
+            "Виписку сформовано для рахунку {}, а вибрано рахунок «{}» ({iban})",
+            listed.join(", "),
+            holder.name
+        ),
+    ))
+}
+
+impl AnalyzedLine {
+    /// The line of the account `iban` with its direction, booking date and import key; a document
+    /// that names the account on neither side is skipped.
+    fn of(doc: &StatementDoc, iban: &str) -> AnalyzedLine {
+        let direction = direction(doc, iban);
+        let booked = match direction {
+            Some(Direction::In) => doc.credited,
+            Some(Direction::Out) => doc.debited,
+            None => None,
+        };
+        let mut line = AnalyzedLine {
+            doc: doc.clone(),
+            direction,
+            // A line without the date of the booking is dated by the document.
+            date: match booked {
+                Some(date) => date,
+                None => doc.date,
+            },
+            key: String::new(),
+            duplicate_of: None,
+            skip_reason: None,
+            matched: None,
+        };
+        match direction {
+            Some(direction) => {
+                line.key = format!(
+                    "{iban}|{}|{}|{}|{}|{}",
+                    direction.code(),
+                    line.date,
+                    doc.number,
+                    doc.amount,
+                    normalize_iban(&line.other().iban)
+                );
+            }
+            None => {
+                line.skip_reason = Some(format!(
+                    "Документ не стосується рахунку {iban}: його немає ні серед платників, ні серед отримувачів"
+                ));
+            }
+        }
+        line
+    }
+}
+
+/// Recognizes the line. An own transfer may be in the books from the statement of the other account,
+/// in a document that no other line has `taken`.
+fn recognize(
+    ctx: &ReadCtx<'_>,
+    lookup: &Lookup,
+    holder: &Holder,
+    org: &Id,
+    line: &mut AnalyzedLine,
+    taken: &HashSet<Id>,
+) -> Result<()> {
+    let Some(direction) = line.direction else {
+        return Ok(());
+    };
+    let matched = lookup.recognize(ctx, &line.doc, direction)?;
+    if line.duplicate_of.is_none() && matches!(matched.kind, "ownAccount" | "vatTopup") {
+        // The own account on the other side of the line, if it is known.
+        let transfer = match direction {
+            Direction::Out => matched.target.map(|target| (holder.id, target)),
+            Direction::In => matched.holder.map(|source| (source, holder.id)),
+        };
+        if let Some((source, target)) = transfer {
+            line.duplicate_of = find_transfer(
+                ctx,
+                org,
+                Ref::new(source),
+                Ref::new(target),
+                line.date,
+                line.doc.amount,
+                taken,
+            )?;
+        }
+    }
+    line.matched = Some(matched);
+    Ok(())
+}
+
+/// The remarks on the file, then the totals and the balances of the file against its lines and the
+/// books.
 fn balance_checks(
     ctx: &ReadCtx<'_>,
     st: &Statement,
     holder: &Holder,
     lines: &[AnalyzedLine],
 ) -> Result<Vec<StatementCheck>> {
-    let mut out: Vec<StatementCheck> = st
+    let mut found: Vec<Notice> = st
         .warnings
         .iter()
         .map(|w| {
@@ -305,113 +360,125 @@ fn balance_checks(
                 FileRemark::Unfinished => CashNotice::StatementFileUnfinished,
                 FileRemark::AfterEnd { .. } => CashNotice::StatementDataAfterEnd,
             };
-            Notice::new(code, w.message()).into()
+            Notice::new(code, w.message())
         })
         .collect();
     let iban = normalize_iban(&holder.iban);
-    let total_in: Amount = lines
-        .iter()
-        .filter(|l| l.direction == Some(Direction::In) && l.skip_reason.is_none())
-        .map(|l| l.doc.amount)
-        .sum();
-    let total_out: Amount = lines
-        .iter()
-        .filter(|l| l.direction == Some(Direction::Out) && l.skip_reason.is_none())
-        .map(|l| l.doc.amount)
-        .sum();
-    let Some(section) = st.sections.iter().find(|s| s.iban == iban) else {
-        return Ok(out);
-    };
-    if let (Some(open), Some(inn), Some(outt), Some(close)) = (
-        section.opening,
-        section.total_in,
-        section.total_out,
-        section.closing,
-    ) {
-        if open + inn - outt != close {
-            out.push(StatementCheck::from(Notice::new(
-                CashNotice::StatementBalanceMismatch,
-                format!(
-                    "У виписці залишки не сходяться: {} + {} − {} ≠ {}",
-                    format::amount(open),
-                    format::amount(inn),
-                    format::amount(outt),
-                    format::amount(close)
-                ),
-            )));
-        } else {
-            out.push(StatementCheck::from(Notice::new(
-                CashNotice::StatementBalanceOk,
-                format!(
-                    "Залишки у виписці сходяться: {} + {} − {} = {}",
-                    format::amount(open),
-                    format::amount(inn),
-                    format::amount(outt),
-                    format::amount(close)
-                ),
-            )));
+    if let Some(section) = st.account(&iban) {
+        found.extend(own_balance(&section));
+        found.extend(totals_of_lines(&section, lines));
+        let start = section
+            .from
+            .or(st.from)
+            .or_else(|| lines.iter().map(|l| l.date).min());
+        if let (Some(start), Some(opening)) = (start, section.opening) {
+            found.push(opening_against_ledger(ctx, holder, start, opening)?);
         }
     }
-    if let Some(inn) = section.total_in
-        && inn != total_in
+    Ok(found.into_iter().map(StatementCheck::from).collect())
+}
+
+/// Whether the balances of the file agree: opening + received − paid = closing.
+fn own_balance(section: &AccountSection) -> Option<Notice> {
+    let (opening, total_in, total_out, closing) = (
+        section.opening?,
+        section.total_in?,
+        section.total_out?,
+        section.closing?,
+    );
+    let sum = format!(
+        "{} + {} − {}",
+        format::amount(opening),
+        format::amount(total_in),
+        format::amount(total_out)
+    );
+    let closing_text = format::amount(closing);
+    Some(if opening + total_in - total_out == closing {
+        Notice::new(
+            CashNotice::StatementBalanceOk,
+            format!("Залишки у виписці сходяться: {sum} = {closing_text}"),
+        )
+    } else {
+        Notice::new(
+            CashNotice::StatementBalanceMismatch,
+            format!("У виписці залишки не сходяться: {sum} ≠ {closing_text}"),
+        )
+    })
+}
+
+/// The totals of the file that differ from the sums of its lines.
+fn totals_of_lines(section: &AccountSection, lines: &[AnalyzedLine]) -> Vec<Notice> {
+    let sum = |direction: Direction| -> Amount {
+        lines
+            .iter()
+            .filter(|l| l.direction == Some(direction) && l.skip_reason.is_none())
+            .map(|l| l.doc.amount)
+            .sum()
+    };
+    let mut found = Vec::new();
+    let (received, paid) = (sum(Direction::In), sum(Direction::Out));
+    if let Some(total) = section.total_in
+        && total != received
     {
-        out.push(StatementCheck::from(Notice::new(
+        found.push(Notice::new(
             CashNotice::StatementTotalInMismatch,
             format!(
                 "Сума надходжень у документах виписки {} не дорівнює підсумку «ВсегоПоступило» {}",
-                format::amount(total_in),
-                format::amount(inn)
+                format::amount(received),
+                format::amount(total)
             ),
-        )));
+        ));
     }
-    if let Some(outt) = section.total_out
-        && outt != total_out
+    if let Some(total) = section.total_out
+        && total != paid
     {
-        out.push(StatementCheck::from(Notice::new(
+        found.push(Notice::new(
             CashNotice::StatementTotalOutMismatch,
             format!(
                 "Сума списань у документах виписки {} не дорівнює підсумку «ВсегоСписано» {}",
-                format::amount(total_out),
-                format::amount(outt)
+                format::amount(paid),
+                format::amount(total)
             ),
-        )));
+        ));
     }
-    let start = section
-        .from
-        .or(st.from)
-        .or_else(|| lines.iter().map(|l| l.date).min());
-    if let (Some(start), Some(open)) = (start, section.opening) {
-        let ledger = ctx
-            .balance_total(
-                engine::cash::REGISTER,
-                &holder_org(ctx, holder)?,
-                MomentBound::start_of_day(start),
-                &holder.cash_filter(),
-            )?
-            .amount(CashRecord::F.cur_amount.name())?;
-        if ledger == open {
-            out.push(StatementCheck::from(Notice::new(
-                CashNotice::StatementOpeningMatchesLedger,
-                format!(
-                    "Залишок на початок {} за обліком ({}) збігається з випискою",
-                    kernel::format_date_ua(start),
-                    format::amount(ledger)
-                ),
-            )));
-        } else {
-            out.push(StatementCheck::from(Notice::new(
-                CashNotice::StatementOpeningDiffersFromLedger,
-                format!(
-                    "Залишок на початок {} за обліком {}, а за випискою {} (різниця {}); перевірте, чи всі попередні виписки завантажено",
-                    kernel::format_date_ua(start),
-                    format::amount(ledger),
-                    format::amount(open),
-                    format::amount(open - ledger)
-                ),
-            )));
-        }
-    }
-    Ok(out)
+    found
+}
+
+/// The opening balance of the file against the books at the start of the day `start`.
+fn opening_against_ledger(
+    ctx: &ReadCtx<'_>,
+    holder: &Holder,
+    start: Date,
+    opening: Amount,
+) -> Result<Notice> {
+    let ledger = ctx
+        .balance_total(
+            module_sdk_ledger::cash::REGISTER,
+            &holder_org(ctx, holder)?,
+            MomentBound::start_of_day(start),
+            &holder.cash_filter(),
+        )?
+        .amount(CashRecord::F.cur_amount.name())?;
+    let day = kernel::format_date_ua(start);
+    Ok(if ledger == opening {
+        Notice::new(
+            CashNotice::StatementOpeningMatchesLedger,
+            format!(
+                "Залишок на початок {day} за обліком ({}) збігається з випискою",
+                format::amount(ledger)
+            ),
+        )
+    } else {
+        Notice::new(
+            CashNotice::StatementOpeningDiffersFromLedger,
+            format!(
+                "Залишок на початок {day} за обліком {}, а за випискою {} (різниця {}); перевірте, чи всі попередні виписки завантажено",
+                format::amount(ledger),
+                format::amount(opening),
+                format::amount(opening - ledger)
+            ),
+        )
+    })
 }
 
 fn holder_org(ctx: &ReadCtx<'_>, holder: &Holder) -> Result<Id> {

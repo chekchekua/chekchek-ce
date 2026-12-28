@@ -4,9 +4,11 @@
 //! the print form «Інвентарна картка обліку основних засобів» (ОЗ-6).
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Operation};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::{FieldSet, Operation};
 
 use crate::documents::asset_disposal::{DisposalHeader, DisposalOp, DisposalOpKind};
 use crate::documents::asset_improvement::ImprovementHeader;
@@ -54,6 +56,13 @@ pub struct HistoryTotals {
 }
 
 impl HistoryTotals {
+    fn add(&mut self, line: &HistoryLine) {
+        self.cost += line.cost;
+        self.depreciation += line.depreciation;
+        self.held += line.held;
+        self.tax += line.tax;
+    }
+
     pub fn book_value(&self) -> Amount {
         self.cost - self.depreciation + self.held
     }
@@ -68,7 +77,7 @@ fn operation_label(ctx: &ReadCtx<'_>, recorder: &Id, accrual: bool, date: Date) 
     let doc = ctx.document_opt(recorder)?;
     // saturate: a movement without a recorder document has no type
     let ty = doc.as_ref().map(|d| d.doc_type.as_str()).unwrap_or("");
-    let month = print::format::period(Period::of(date));
+    let month = format::period(Period::of(date));
     Ok(match (ty, accrual) {
         (COMMISSIONING, true) => "Амортизація при введенні в експлуатацію".to_string(),
         (IMPROVEMENT, true) => "Амортизація суми поліпшення".to_string(),
@@ -120,7 +129,41 @@ pub fn history(
     card: &AssetCard,
     through: Date,
 ) -> Result<Vec<HistoryLine>> {
-    let asset = card.id.to_string();
+    let mut history = Lines {
+        ctx,
+        list: Vec::new(),
+        index: BTreeMap::new(),
+    };
+    for e in entries_of(ctx, org, card, through)? {
+        history.add_entry(card, &e)?;
+    }
+    let moves = ctx.movements(
+        &MovementQuery::new(TaxRecord::CODE, *org)
+            .filter(TaxRecord::filter(Some(card.id), None))
+            .through(MomentBound::end_of_day(through)),
+    )?;
+    for m in moves {
+        history.add_tax(&m)?;
+    }
+
+    // Timeline order; within a document, the line created first goes first (a stable sort).
+    let mut lines = history.list;
+    lines.sort_by_key(|l| l.moment);
+    let mut running = HistoryTotals::default();
+    for l in &mut lines {
+        running.add(l);
+        l.book_value = running.book_value();
+    }
+    Ok(lines)
+}
+
+/// The entries of the asset on its accounts and on 286, each once, in the order of the ledger.
+fn entries_of(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    card: &AssetCard,
+    through: Date,
+) -> Result<Vec<StoredGlEntry>> {
     let mut entries: BTreeMap<i64, StoredGlEntry> = BTreeMap::new();
     for account in [
         card.account.code(),
@@ -131,7 +174,7 @@ pub fn history(
             org: Some(*org),
             to: Some(through),
             account: Some(account.to_string()),
-            sub_filter: [Some(asset.clone()), None, None],
+            sub_filter: [Some(card.id.to_string()), None, None],
             ..Default::default()
         };
         for e in ctx.gl_entries(&q)? {
@@ -140,140 +183,106 @@ pub fn history(
     }
     let mut list: Vec<StoredGlEntry> = entries.into_values().collect();
     list.sort_by_key(|e| (e.moment, e.line_no));
+    Ok(list)
+}
 
-    // (recorder, accrual) → index of the line
-    let mut lines: Vec<HistoryLine> = Vec::new();
-    let mut index: BTreeMap<(Id, bool), usize> = BTreeMap::new();
-    let dep = card.class.depreciation_account.code();
-    let (account, held) = (card.account.code(), HELD_ACCOUNT.code());
-    for e in &list {
+/// The lines of a history: one for the accruals of a document and one for its other changes.
+struct Lines<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    list: Vec<HistoryLine>,
+    /// The line of `(recorder, accrual)`.
+    index: BTreeMap<(Id, bool), usize>,
+}
+
+impl Lines<'_, '_> {
+    fn add_entry(&mut self, card: &AssetCard, e: &StoredGlEntry) -> Result<()> {
         let g = &e.entry;
-        let dr_asset = g.dr.starts_with(account) && sub_is(&g.dr_sub, &asset);
-        let cr_asset = g.cr.starts_with(account) && sub_is(&g.cr_sub, &asset);
-        let dr_dep = g.dr.starts_with(dep) && sub_is(&g.dr_sub, &asset);
-        let cr_dep = g.cr.starts_with(dep) && sub_is(&g.cr_sub, &asset);
-        let dr_held = g.dr.starts_with(held) && sub_is(&g.dr_sub, &asset);
-        let cr_held = g.cr.starts_with(held) && sub_is(&g.cr_sub, &asset);
+        let asset = card.id.to_string();
+        let change = |account: &str| {
+            let mut change = Amount::ZERO;
+            if g.dr.starts_with(account) && sub_is(&g.dr_sub, &asset) {
+                change += g.amount;
+            }
+            if g.cr.starts_with(account) && sub_is(&g.cr_sub, &asset) {
+                change -= g.amount;
+            }
+            change
+        };
+        let wear = card.class.depreciation_account.code();
         // An accrual: expense account (class 2 or 9) against accumulated depreciation; opening
         // balances (Dt 00) are not.
-        let accrual = cr_dep && !g.dr.starts_with('0') && !g.dr.starts_with('1');
-        let key = (e.recorder_id, accrual);
-        let i = match index.get(&key) {
-            Some(i) => *i,
-            None => {
-                let number = ctx
-                    .document_opt(&e.recorder_id)?
-                    .map(|d| d.number)
-                    // saturate: a document without a number (deleted) shows blank
-                    .unwrap_or_default();
-                lines.push(HistoryLine {
-                    date: e.moment.date,
-                    moment: e.moment,
-                    recorder: e.recorder_id,
-                    number,
-                    // saturate: a document without a title (deleted) shows blank
-                    title: ctx.document_title(&e.recorder_id)?.unwrap_or_default(),
-                    operation: operation_label(ctx, &e.recorder_id, accrual, e.moment.date)?,
-                    cost: Amount::ZERO,
-                    depreciation: Amount::ZERO,
-                    held: Amount::ZERO,
-                    tax: Amount::ZERO,
-                    book_value: Amount::ZERO,
-                    accrual,
-                });
-                index.insert(key, lines.len() - 1);
-                lines.len() - 1
-            }
-        };
-        let l = &mut lines[i];
-        if dr_asset {
-            l.cost += g.amount;
-        }
-        if cr_asset {
-            l.cost -= g.amount;
-        }
-        if cr_dep {
-            l.depreciation += g.amount;
-        }
-        if dr_dep {
-            l.depreciation -= g.amount;
-        }
-        if dr_held {
-            l.held += g.amount;
-        }
-        if cr_held {
-            l.held -= g.amount;
-        }
+        let accrual = g.cr.starts_with(wear)
+            && sub_is(&g.cr_sub, &asset)
+            && !g.dr.starts_with('0')
+            && !g.dr.starts_with('1');
+
+        let line = self.line(e.recorder_id, e.moment, accrual)?;
+        line.cost += change(card.account.code());
+        line.depreciation -= change(wear);
+        line.held += change(HELD_ACCOUNT.code());
+        Ok(())
     }
 
-    let moves = ctx.movements(
-        &MovementQuery::new(TaxRecord::CODE, *org)
-            .filter(TaxRecord::filter(Some(card.id), None))
-            .through(MomentBound::end_of_day(through)),
-    )?;
-    for m in moves {
-        let v = m.row.amount(TaxRecord::F.amount.name())?;
-        if v.is_zero() {
-            continue;
+    /// Adds a movement of the tax register to the line of its document: of the same kind if there
+    /// is one, else of the other kind.
+    fn add_tax(&mut self, m: &StoredMovement) -> Result<()> {
+        let amount = m.row.amount(TaxRecord::F.amount.name())?;
+        if amount.is_zero() {
+            return Ok(());
         }
-        let v = if m.sign < 0 { -v } else { v };
-        let accrual = TaxRecord::of(&m)?.operation == TaxOp::Accrual;
-        let i = match index
-            .get(&(m.recorder_id, accrual))
-            .or_else(|| index.get(&(m.recorder_id, !accrual)))
-        {
-            Some(i) => *i,
-            None => {
-                let number = ctx
-                    .document_opt(&m.recorder_id)?
-                    .map(|d| d.number)
-                    // saturate: a document without a number (deleted) shows blank
-                    .unwrap_or_default();
-                lines.push(HistoryLine {
-                    date: m.moment.date,
-                    moment: m.moment,
-                    recorder: m.recorder_id,
-                    number,
-                    // saturate: a document without a title (deleted) shows blank
-                    title: ctx.document_title(&m.recorder_id)?.unwrap_or_default(),
-                    operation: operation_label(ctx, &m.recorder_id, accrual, m.moment.date)?,
-                    cost: Amount::ZERO,
-                    depreciation: Amount::ZERO,
-                    held: Amount::ZERO,
-                    tax: Amount::ZERO,
-                    book_value: Amount::ZERO,
-                    accrual,
-                });
-                index.insert((m.recorder_id, accrual), lines.len() - 1);
-                lines.len() - 1
-            }
-        };
-        lines[i].tax += v;
+        let accrual = TaxRecord::of(m)?.operation == TaxOp::Accrual;
+        let other_kind_only = !self.index.contains_key(&(m.recorder_id, accrual))
+            && self.index.contains_key(&(m.recorder_id, !accrual));
+        let line = self.line(m.recorder_id, m.moment, accrual != other_kind_only)?;
+        line.tax += if m.sign < 0 { -amount } else { amount };
+        Ok(())
     }
 
-    // Timeline order; within a document, the line created first goes first.
-    let mut order: Vec<usize> = (0..lines.len()).collect();
-    order.sort_by_key(|i| (lines[*i].moment, *i));
-    let mut sorted: Vec<HistoryLine> = order.into_iter().map(|i| lines[i].clone()).collect();
-    let mut t = HistoryTotals::default();
-    for l in &mut sorted {
-        t.cost += l.cost;
-        t.depreciation += l.depreciation;
-        t.held += l.held;
-        t.tax += l.tax;
-        l.book_value = t.book_value();
+    /// The line of the document, a new one if it has none yet.
+    fn line(&mut self, recorder: Id, moment: Moment, accrual: bool) -> Result<&mut HistoryLine> {
+        let i = match self.index.entry((recorder, accrual)) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                self.list
+                    .push(empty_line(self.ctx, recorder, moment, accrual)?);
+                *new.insert(self.list.len() - 1)
+            }
+        };
+        Ok(&mut self.list[i])
     }
-    Ok(sorted)
+}
+
+/// The line of a document before its figures.
+fn empty_line(
+    ctx: &ReadCtx<'_>,
+    recorder: Id,
+    moment: Moment,
+    accrual: bool,
+) -> Result<HistoryLine> {
+    let number = ctx.document_opt(&recorder)?.map(|d| d.number);
+    Ok(HistoryLine {
+        date: moment.date,
+        moment,
+        recorder,
+        // saturate: a movement whose document is gone shows a blank number
+        number: number.unwrap_or_default(),
+        // saturate: a movement whose document is gone shows a blank title
+        title: ctx.document_title(&recorder)?.unwrap_or_default(),
+        operation: operation_label(ctx, &recorder, accrual, moment.date)?,
+        cost: Amount::ZERO,
+        depreciation: Amount::ZERO,
+        held: Amount::ZERO,
+        tax: Amount::ZERO,
+        book_value: Amount::ZERO,
+        accrual,
+    })
 }
 
 /// Totals of a history.
 pub fn totals(lines: &[HistoryLine]) -> HistoryTotals {
     let mut t = HistoryTotals::default();
     for l in lines {
-        t.cost += l.cost;
-        t.depreciation += l.depreciation;
-        t.held += l.held;
-        t.tax += l.tax;
+        t.add(l);
     }
     t
 }

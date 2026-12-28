@@ -11,10 +11,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::Hours;
-use kernel::trace::{Source, Unit};
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::trace::{Source, Unit};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::domain::text::fmt_amount;
 use crate::hr::{Employee, Timeline};
@@ -56,33 +56,7 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
         }
         let emp = Employee::load(env.ctx, employee)?;
         let tl = Timeline::load(env.ctx, &env.org, &emp)?;
-        // salary, norm → hours
-        let mut groups: BTreeMap<(Amount, Option<Hours>), Group> = BTreeMap::new();
-        for (date, hours) in &sheet.evening {
-            let salary = terms_on(&tl, &emp, *date).salary;
-            // The salary of an hourly employee is the tariff of an hour. The salary of a month is
-            // the one increased for a week above 40 hours, as for the night hours.
-            let (salary, norm) = if tl.dims_on(&emp, *date).into_value().pay_basis.is_hourly() {
-                (salary, None)
-            } else {
-                let norm = env
-                    .schedules(employee)?
-                    .month_hours(&env.cal, &emp, &tl, p, *date)?;
-                (
-                    month_salary(env, &emp, &tl, *date, salary)?.amount,
-                    Some(Hours::new(norm)),
-                )
-            };
-            groups
-                .entry((salary, norm))
-                .or_insert_with(|| Group {
-                    hours: Hours::ZERO,
-                    first: *date,
-                    sheet: sheet.doc,
-                    number: sheet.number.clone(),
-                })
-                .hours += *hours;
-        }
+        let groups = groups_of(env, p, &emp, &tl, sheet)?;
         for ((salary, norm), g) in groups {
             let mut c = calc_of(on);
             let order = tl.source_on(g.first);
@@ -94,7 +68,9 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
                 salary,
                 || match order {
                     Some(id) => doc_source(env.ctx, &id),
-                    None => Source::catalog(engine::people::EMPLOYEE, *employee, "salary"),
+                    None => {
+                        Source::catalog(module_sdk_ledger::people::EMPLOYEE, *employee, "salary")
+                    }
                 },
             );
             let hourly_v = match norm {
@@ -152,4 +128,42 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
         }
     }
     Ok(out)
+}
+
+/// The evening hours of an employee by the salary and the norm of hours of their days.
+fn groups_of(
+    env: &Env<'_>,
+    p: Period,
+    emp: &Employee,
+    tl: &Timeline,
+    sheet: &crate::hr::SheetHours,
+) -> Result<BTreeMap<(Amount, Option<Hours>), Group>> {
+    // salary, norm → hours
+    let mut groups: BTreeMap<(Amount, Option<Hours>), Group> = BTreeMap::new();
+    for (date, hours) in &sheet.evening {
+        let salary = terms_on(tl, emp, *date).salary;
+        // The salary of an hourly employee is the tariff of an hour. The salary of a month is
+        // the one increased for a week above 40 hours, as for the night hours.
+        let (salary, norm) = if tl.dims_on(emp, *date).into_value().pay_basis.is_hourly() {
+            (salary, None)
+        } else {
+            let norm = env
+                .schedules(&emp.id)?
+                .month_hours(&env.cal, emp, tl, p, *date)?;
+            (
+                month_salary(env, emp, tl, *date, salary)?.amount,
+                Some(Hours::new(norm)),
+            )
+        };
+        groups
+            .entry((salary, norm))
+            .or_insert_with(|| Group {
+                hours: Hours::ZERO,
+                first: *date,
+                sheet: sheet.doc,
+                number: sheet.number.clone(),
+            })
+            .hours += *hours;
+    }
+    Ok(groups)
 }

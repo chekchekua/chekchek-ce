@@ -26,36 +26,15 @@
                 "code": "catalogs",
                 "label": "Довідники",
                 "items": [
-                  {
-                    "kind": "CATALOG",
-                    "code": "organization",
-                    "label": "Організації",
-                    "order": 10,
-                    "module": "engine"
-                  }
+                  "…"
                 ]
               },
               {
                 "code": "processors",
                 "label": "Обробки",
                 "items": [
-                  {
-                    "kind": "PROCESSOR",
-                    "code": "main.dashboard",
-                    "label": "Робочий стіл",
-                    "order": 10,
-                    "module": "engine",
-                    "route": "/"
-                  },
-                  {
-                    "kind": "PROCESSOR",
-                    "code": "main.journal",
-                    "label": "Журнал операцій",
-                    "order": 20,
-                    "module": "engine",
-                    "route": "/documents",
-                    "hint": "Усі документи організації"
-                  }
+                  "…",
+                  "…"
                 ]
               }
             ],
@@ -64,6 +43,14 @@
               "summary": "Початок роботи: робочий стіл, журнал операцій, ручні операції, введення залишків, облікова політика",
               "actions": [],
               "signals": [
+                {
+                  "code": "engine.modules_absent",
+                  "label": "Модуль не підключено",
+                  "order": 89,
+                  "cost": "LIGHT",
+                  "scope": "TODAY",
+                  "explain": "База містить дані модулів, яких немає в цій збірці програми. Документи й довідники такого модуля лише для читання, проводки й рухи лишаються в обліку, а місяці з його рухами не закрити й не відкрити. Відкрийте базу збіркою з цим модулем: усі дані збережено"
+                },
                 {
                   "code": "engine.reference_data_missing",
                   "label": "Довідкові дані не завантажено",
@@ -88,45 +75,16 @@
                 "code": "reports",
                 "label": "Звіти",
                 "items": [
-                  {
-                    "kind": "REPORT",
-                    "code": "audit_journal",
-                    "label": "Журнал змін",
-                    "order": 90,
-                    "module": "engine"
-                  }
+                  "…"
                 ]
               },
               {
                 "code": "processors",
                 "label": "Обробки",
                 "items": [
-                  {
-                    "kind": "PROCESSOR",
-                    "code": "admin.bases",
-                    "label": "Ця база",
-                    "order": 10,
-                    "module": "engine",
-                    "route": "/admin/base",
-                    "hint": "Перейменувати, копія, резервні копії, скидання відкритої бази"
-                  },
-                  {
-                    "kind": "PROCESSOR",
-                    "code": "admin.interface",
-                    "label": "Налаштування інтерфейсу",
-                    "order": 20,
-                    "module": "engine",
-                    "route": "/settings?tab=interface"
-                  },
-                  {
-                    "kind": "PROCESSOR",
-                    "code": "admin.programSettings",
-                    "label": "Налаштування програми",
-                    "order": 25,
-                    "module": "engine",
-                    "route": "/settings?tab=program",
-                    "hint": "Вікна пошуку, пороги попереджень і нагадувань: типові значення, межі"
-                  }
+                  "…",
+                  "…",
+                  "…"
                 ]
               }
             ],
@@ -139,7 +97,14 @@
           }
         ],
         "x-truncated": {
-          "/1/groups/1/items": 10
+          "/1/groups/1/items": 11,
+          "/0/groups/0/items/0": 5,
+          "/0/groups/1/items/0": 6,
+          "/0/groups/1/items/1": 7,
+          "/1/groups/0/items/0": 5,
+          "/1/groups/1/items/0": 7,
+          "/1/groups/1/items/1": 6,
+          "/1/groups/1/items/2": 7
         }
       },
       "x-source": {

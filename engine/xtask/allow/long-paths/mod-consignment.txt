@@ -1,0 +1,16 @@
+# The zone `mod-consignment` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/consignment/backend/src/documents/agent_stock_writeoff/mod.rs 3
+modules/consignment/backend/src/documents/common.rs 3
+modules/consignment/backend/src/documents/consignment_report/mod.rs 8
+modules/consignment/backend/src/documents/consignment_return/mod.rs 7
+modules/consignment/backend/src/documents/consignment_transfer/mod.rs 9
+modules/consignment/backend/src/documents/derived.rs 4
+modules/consignment/backend/src/documents/min_base.rs 1
+modules/consignment/backend/src/documents/processing_receipt/mod.rs 8
+modules/consignment/backend/src/ports/vat_liability.rs 1
+modules/consignment/backend/src/print/common.rs 1
+modules/consignment/backend/src/queries/agent_stock.rs 1
+modules/consignment/backend/src/queries/transfers.rs 1
+modules/consignment/backend/src/setup/samples.rs 1

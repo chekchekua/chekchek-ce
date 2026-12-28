@@ -8,6 +8,8 @@
 //! values over the header's and puts each where it belongs: a subconto slot of the account, the
 //! cost object, a pair of the dimension set, or nowhere.
 
+use super::resolve::OrgAnalytics;
+use crate::platform::meta::fields::value::get_id;
 use std::collections::BTreeMap;
 
 use kernel::Id;
@@ -81,6 +83,11 @@ impl Analytics {
     /// Removes the value of a type (the type's field is empty).
     pub fn remove(&mut self, code: &AnalyticTypeCode) {
         self.0.remove(code);
+    }
+
+    /// Keeps only the values that `keep` accepts.
+    fn retain(&mut self, keep: impl Fn(&AnalyticTypeCode, Id) -> bool) {
+        self.0.retain(|ty, value| keep(ty, *value));
     }
 
     /// The pairs in the order of the codes.
@@ -409,7 +416,7 @@ pub(crate) fn address_errors(
     // address account, so the record rejects it itself, naming the date it applies from.
     let mut beyond = Vec::new();
     if let Some(port) = super::resolve::port_of(ctx.app()) {
-        let rules = super::resolve::OrgAnalytics::read(ctx, port, org, date)?;
+        let rules = OrgAnalytics::read(ctx, port, org, date)?;
         let chart = ctx.chart()?;
         for (path, address, values) in &found {
             let Some((_, account)) = address else {
@@ -459,7 +466,7 @@ fn judge(
         return Ok(Vec::new());
     };
     let rules = match org {
-        Some(org) => Some(super::resolve::OrgAnalytics::read(ctx, port, org, date)?),
+        Some(org) => Some(OrgAnalytics::read(ctx, port, org, date)?),
         None => None,
     };
     let chart = ctx.chart()?;
@@ -629,11 +636,54 @@ fn defaults_of(
     ctx: &dyn crate::posting::BoundedReads,
     doc: &crate::document::Document,
 ) -> Result<Vec<TakenDefault>> {
-    use crate::meta::FieldMeta;
     let app = ctx.app();
     let Some(meta) = app.document_meta(&doc.doc_type) else {
         return Ok(Vec::new());
     };
+    let targets = targets_of(meta, doc);
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(port) = super::resolve::port_of(app) else {
+        return Ok(Vec::new());
+    };
+    let org = OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
+    let rules: Vec<(AnalyticTypeCode, super::org_rules::DefaultSource)> = org
+        .defaults()
+        .map(|(t, d)| (t.clone(), d.clone()))
+        .collect();
+    let derived: Vec<AnalyticTypeCode> = org.derived_from_cost_object().cloned().collect();
+    if rules.is_empty() && derived.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chart = if targets.iter().any(|t| t.field.analytics_of.is_some()) {
+        Some(ctx.chart()?)
+    } else {
+        None
+    };
+
+    let mut run = DefaultsRun {
+        ctx,
+        doc,
+        meta,
+        org,
+        rules,
+        derived,
+        chart,
+        out: Vec::new(),
+    };
+    for target in &targets {
+        run.take_for(target)?;
+    }
+    Ok(run.out)
+}
+
+/// The «Аналітика» blocks of the header and of the rows of `doc`.
+fn targets_of<'m>(
+    meta: &'m crate::meta::DocumentTypeMeta,
+    doc: &crate::document::Document,
+) -> Vec<Target<'m>> {
+    use crate::meta::FieldMeta;
     fn blocks(fields: &[FieldMeta]) -> Vec<&FieldMeta> {
         fields
             .iter()
@@ -667,44 +717,139 @@ fn defaults_of(
             }
         }
     }
-    if targets.is_empty() {
-        return Ok(Vec::new());
+    targets
+}
+
+/// One run of [`defaults_of`].
+struct DefaultsRun<'a> {
+    ctx: &'a dyn crate::posting::BoundedReads,
+    doc: &'a crate::document::Document,
+    meta: &'a crate::meta::DocumentTypeMeta,
+    org: super::resolve::OrgAnalytics,
+    /// The rules of the organization that give a default.
+    rules: Vec<(AnalyticTypeCode, super::org_rules::DefaultSource)>,
+    /// The types derived from the cost object.
+    derived: Vec<AnalyticTypeCode>,
+    chart: Option<crate::platform::ledger::accounts::Chart>,
+    out: Vec<TakenDefault>,
+}
+
+impl DefaultsRun<'_> {
+    fn take_for(&mut self, target: &Target<'_>) -> Result<()> {
+        let doc = self.doc;
+        let row = match &target.row {
+            None => Some(&doc.header),
+            Some((table, i)) => doc.tables.get(table).and_then(|rows| rows.get(*i)),
+        };
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let account = match &target.field.analytics_of {
+            Some(field) => {
+                let code = row
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|c| !c.is_empty());
+                match code {
+                    Some(code) => Some(code),
+                    // No account yet: the block takes nothing.
+                    None => return Ok(()),
+                }
+            }
+            None => None,
+        };
+
+        let key = target.field.name.as_str();
+        let own = Analytics::read_block(key, row.get(key))?;
+        if let Some(object) = self.org.cost_object_of(&own) {
+            self.take_derived(target, &own, object, account)?;
+        }
+        if !target.defaults {
+            return Ok(());
+        }
+        for (ty, d) in self.rules.clone() {
+            if !self.allows(account, &ty) {
+                continue;
+            }
+            if let Some((value, source)) = self.default_value(row, target.fields, &ty, &d)? {
+                self.take(target, &ty, Some(value), source);
+            }
+        }
+        Ok(())
     }
-    let Some(port) = super::resolve::port_of(app) else {
-        return Ok(Vec::new());
-    };
-    let org = super::resolve::OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
-    let rules: Vec<(AnalyticTypeCode, super::org_rules::DefaultSource)> = org
-        .defaults()
-        .map(|(t, d)| (t.clone(), d.clone()))
-        .collect();
-    let derived: Vec<AnalyticTypeCode> = org.derived_from_cost_object().cloned().collect();
-    if rules.is_empty() && derived.is_empty() {
-        return Ok(Vec::new());
+
+    /// Whether a type goes into a block on the side of `account` (its rules allow it there); a
+    /// block of no side takes every type.
+    fn allows(&self, account: Option<&str>, ty: &AnalyticTypeCode) -> bool {
+        match (account, &self.chart) {
+            (Some(code), Some(chart)) => self.org.allows(ty, chart, code),
+            _ => true,
+        }
     }
-    let chart = if targets.iter().any(|t| t.field.analytics_of.is_some()) {
-        Some(ctx.chart()?)
-    } else {
-        None
-    };
-    let row_of = |row: &Option<(String, usize)>| match row {
-        None => Some(&doc.header),
-        Some((table, i)) => doc.tables.get(table).and_then(|rows| rows.get(*i)),
-    };
-    // The label of a document field for the hint («з поля «Договір»»).
-    let label_of = |fields: &[FieldMeta], name: &str| {
-        fields
-            .iter()
-            .chain(&meta.fields)
-            .find(|f| f.name == name)
-            .map_or_else(|| name.to_string(), |f| f.label.clone())
-    };
-    // The rule or the field default of the type `ty` for a row (or the header) `row`.
-    let value_of = |row: &crate::fields::Row,
-                    fields: &[FieldMeta],
-                    ty: &AnalyticTypeCode,
-                    d: &super::org_rules::DefaultSource|
-     -> Result<Option<(Id, DefaultValue)>> {
+
+    fn take(
+        &mut self,
+        target: &Target<'_>,
+        ty: &AnalyticTypeCode,
+        value: Option<Id>,
+        source: DefaultValue,
+    ) {
+        self.out.push(TakenDefault {
+            row: target.row.clone(),
+            key: target.field.name.clone(),
+            ty: ty.clone(),
+            value,
+            source,
+        });
+    }
+
+    /// The values derived from the cost object `object` of the block `own`.
+    fn take_derived(
+        &mut self,
+        target: &Target<'_>,
+        own: &Analytics,
+        object: Id,
+        account: Option<&str>,
+    ) -> Result<()> {
+        for ty in self.derived.clone() {
+            if own.get(ty.as_str()) == Some(object) || !self.allows(account, &ty) {
+                continue;
+            }
+            // The object is a value of its block (`cost_object_of` read it there).
+            let Some(card) = self.ctx.catalog_item_opt(&object)? else {
+                return Err(Error::internal(format!(
+                    "об'єкта витрат {object} блоку «{}» немає в довіднику",
+                    target.field.name
+                )));
+            };
+            // The object has no record at the date: the field stays empty, not the value derived
+            // from the block's previous object and not a rule or field default (the type follows the
+            // object). A required type is rejected at posting (`resolve_side`, whose message names
+            // the object).
+            let value = super::derived::value_at(
+                self.ctx,
+                &self.doc.org,
+                crate::typed::AnyItemRef(object),
+                &ty,
+                self.doc.date,
+            )?;
+            let source = DefaultValue {
+                source: DefaultSource::CostObject,
+                label: format!("з об'єкта витрат «{}»", card.name),
+            };
+            self.take(target, &ty, value, source);
+        }
+        Ok(())
+    }
+
+    /// The rule or the field default of the type `ty` for a row (or the header) `row`.
+    fn default_value(
+        &self,
+        row: &crate::fields::Row,
+        fields: &[crate::meta::FieldMeta],
+        ty: &AnalyticTypeCode,
+        d: &super::org_rules::DefaultSource,
+    ) -> Result<Option<(Id, DefaultValue)>> {
         match d {
             super::org_rules::DefaultSource::None => Ok(None),
             super::org_rules::DefaultSource::Value { value } => Ok(Some((
@@ -715,11 +860,11 @@ fn defaults_of(
                 },
             ))),
             super::org_rules::DefaultSource::Field { field } => {
-                let raw = row.get(field).or_else(|| doc.header.get(field));
-                let Some(id) = crate::platform::meta::fields::value::get_id(field, raw)? else {
+                let raw = row.get(field).or_else(|| self.doc.header.get(field));
+                let Some(id) = get_id(field, raw)? else {
                     return Ok(None);
                 };
-                let Some(card) = ctx.catalog_item_opt(&id)? else {
+                let Some(card) = self.ctx.catalog_item_opt(&id)? else {
                     return Ok(None);
                 };
                 // The card's block (a card declares `analytics: Analytics`).
@@ -730,90 +875,22 @@ fn defaults_of(
                         v,
                         DefaultValue {
                             source: DefaultSource::Field,
-                            label: format!("з поля «{}»", label_of(fields, field)),
+                            label: format!("з поля «{}»", self.label_of(fields, field)),
                         },
                     )
                 }))
             }
         }
-    };
-    let mut out = Vec::new();
-    for target in &targets {
-        let Some(row) = row_of(&target.row) else {
-            continue;
-        };
-        let key = target.field.name.as_str();
-        // The side account of a bound block: a type goes only where its rules allow it.
-        let account = match (&target.field.analytics_of, &chart) {
-            (Some(field), Some(chart)) => {
-                let code = row
-                    .get(field)
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|c| !c.is_empty());
-                match code {
-                    Some(code) => Some((chart, code)),
-                    // No account yet: the block takes nothing.
-                    None => continue,
-                }
-            }
-            _ => None,
-        };
-        let allowed =
-            |ty: &AnalyticTypeCode| account.is_none_or(|(chart, code)| org.allows(ty, chart, code));
-        let mut take = |ty: &AnalyticTypeCode, value: Option<Id>, source: DefaultValue| {
-            out.push(TakenDefault {
-                row: target.row.clone(),
-                key: key.to_string(),
-                ty: ty.clone(),
-                value,
-                source,
-            });
-        };
-        let own = Analytics::read_block(key, row.get(key))?;
-        if let Some(object) = org.cost_object_of(&own) {
-            for ty in &derived {
-                if own.get(ty.as_str()) == Some(object) || !allowed(ty) {
-                    continue;
-                }
-                // The object is a value of its block (`cost_object_of` read it there).
-                let Some(card) = ctx.catalog_item_opt(&object)? else {
-                    return Err(Error::internal(format!(
-                        "об'єкта витрат {object} блоку «{key}» немає в довіднику"
-                    )));
-                };
-                // The object has no record at the date: the field stays empty, not the value
-                // derived from the block's previous object and not a rule or field default (the
-                // type follows the object). A required type is rejected at posting (`resolve_side`,
-                // whose message names the object).
-                take(
-                    ty,
-                    super::derived::value_at(
-                        ctx,
-                        &doc.org,
-                        crate::typed::AnyItemRef(object),
-                        ty,
-                        doc.date,
-                    )?,
-                    DefaultValue {
-                        source: DefaultSource::CostObject,
-                        label: format!("з об'єкта витрат «{}»", card.name),
-                    },
-                );
-            }
-        }
-        if !target.defaults {
-            continue;
-        }
-        for (ty, d) in &rules {
-            if !allowed(ty) {
-                continue;
-            }
-            if let Some((value, source)) = value_of(row, target.fields, ty, d)? {
-                take(ty, Some(value), source);
-            }
-        }
     }
-    Ok(out)
+
+    /// The label of a document field for the hint («з поля «Договір»»).
+    fn label_of(&self, fields: &[crate::meta::FieldMeta], name: &str) -> String {
+        fields
+            .iter()
+            .chain(&self.meta.fields)
+            .find(|f| f.name == name)
+            .map_or_else(|| name.to_string(), |f| f.label.clone())
+    }
 }
 
 /// Fills the default values of the «Аналітика» blocks of `doc` at input (`doc.new`,
@@ -850,6 +927,65 @@ pub(crate) fn fill_defaults(
             None => block.remove(&d.ty),
         }
         row.insert(d.key.clone(), block.write_value());
+    }
+    Ok(())
+}
+
+/// The header field with the contract of a document, whose project the «Аналітика» block follows.
+const CONTRACT: &str = "contract";
+
+/// The «Аналітика» block of the header follows the contract just chosen: a block without a cost
+/// object takes the only working object tied to the contract, and an object of another contract
+/// gives way to it. Asked only when the contract changes, so an object the accountant removed does
+/// not come back.
+pub(crate) fn follow_contract(
+    ctx: &dyn crate::posting::BoundedReads,
+    doc: &mut crate::document::Document,
+) -> Result<()> {
+    let app = ctx.app();
+    let Some(key) = app
+        .document_meta(&doc.doc_type)
+        .and_then(|m| {
+            m.fields
+                .iter()
+                .find(|f| f.kind == FieldKind::Analytics && f.analytics_of.is_none())
+        })
+        .map(|f| f.name.clone())
+    else {
+        return Ok(());
+    };
+    let (Some(port), Some(contract)) = (
+        super::resolve::port_of(app),
+        get_id(CONTRACT, doc.header.get(CONTRACT))?,
+    ) else {
+        return Ok(());
+    };
+    let org = OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
+    if org.is_off() {
+        return Ok(());
+    }
+
+    let stored = Analytics::read_block(&key, doc.header.get(&key))?;
+    let mut block = stored.clone();
+    if has_cost_object_values(&org, &block) {
+        let Some(object) = org.cost_object_of(&block) else {
+            return Ok(());
+        };
+        if (port.contract_of)(ctx, &object)?.is_none_or(|of| of == contract) {
+            return Ok(());
+        }
+        // What was derived from the object goes with it.
+        block.retain(|ty, value| {
+            value != object && !org.derived_from_cost_object().any(|d| d == ty)
+        });
+    }
+    let mut objects = (port.contract_objects)(ctx, doc, &contract)?;
+    objects.retain(|(ty, _)| org.is_cost_object_type(ty.as_str()));
+    if let [(ty, object)] = objects.as_slice() {
+        block.set(ty.clone(), *object);
+    }
+    if block != stored {
+        doc.header.insert(key, block.write_value());
     }
     Ok(())
 }
@@ -905,7 +1041,7 @@ pub(crate) fn clear_left_derived(
     let Some(port) = super::resolve::port_of(app) else {
         return Ok(());
     };
-    let org = super::resolve::OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
+    let org = OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
     let derived: Vec<AnalyticTypeCode> = org.derived_from_cost_object().cloned().collect();
     if derived.is_empty() {
         return Ok(());
@@ -1011,7 +1147,7 @@ pub(crate) fn clear_dropped_derived(
     let Some(port) = super::resolve::port_of(app) else {
         return Ok(());
     };
-    let org = super::resolve::OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
+    let org = OrgAnalytics::read(ctx, port, &doc.org, doc.date)?;
     let derived: Vec<AnalyticTypeCode> = org.derived_from_cost_object().cloned().collect();
     if derived.is_empty() {
         return Ok(());

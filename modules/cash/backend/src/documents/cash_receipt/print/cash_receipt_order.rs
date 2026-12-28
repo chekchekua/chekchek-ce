@@ -3,9 +3,9 @@
 //! касових операцій у національній валюті в Україні (постанова Правління НБУ від 29.12.2017 № 148;
 //! пункт 25 розділу III); the parts it shares with КО-2 are in [`crate::print::cash_order`].
 
-use ::print::{data, format};
-use engine::kernel::{PrescribedBlank, SignatoryName};
-use engine::prelude::*;
+use module_sdk_ledger::kernel::{PrescribedBlank, SignatoryName};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
 use serde::Serialize;
 
 use crate::print::cash_order::order;

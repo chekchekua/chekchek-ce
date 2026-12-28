@@ -1,0 +1,38 @@
+{
+  "method": "events.since",
+  "examples": [
+    {
+      "name": "Новому споживачеві — RESYNC: перечитати все",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 54 «Новому споживачеві — RESYNC: перечитати все»",
+      "params": [
+        {
+          "name": "consumer",
+          "value": "crm"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "events": [
+            {
+              "cursor": "$id7:1",
+              "at": "2026-11-02T10:00:00Z",
+              "event": {
+                "kind": "RESYNC"
+              }
+            }
+          ],
+          "cursor": "$id7:1",
+          "more": false
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 54,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

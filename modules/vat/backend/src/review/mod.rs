@@ -6,17 +6,16 @@
 //! registers it, п. 192.1 абз. 2 ПКУ). After that day the document cannot be registered, and the
 //! rules of the registration in time keep the remark on the screen «Перевірка обліку».
 
-use engine::access::{Perm, ProcAction};
-use engine::prelude::*;
-use engine::review::{
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
     Deadline, DeadlineAction, DeadlineMeta, DeadlineSource, RemarkObject, ReviewCtx,
 };
 use serde_json::json;
 
 use crate::invoices::registers::erpn::penalty::scale_note;
-use crate::invoices::registers::erpn::simulator::{
-    StatusLine, final_registration_day, status_line,
-};
+use crate::invoices::registers::erpn::simulator::final_registration_day;
+use crate::invoices::registers::erpn::status_lines::{StatusLine, status_line};
 use crate::invoices::registers::erpn::{self, ErpnStatus};
 use crate::model::norms::MAX_DAYS;
 
@@ -31,10 +30,50 @@ const SUBJECTS: &[Perm] = &[Perm::processor("vat.deadline.list", ProcAction::Vie
 /// The deadline of an unregistered line; `None` if it is registered. `ends` is the last day of the
 /// registration by the norm.
 pub fn deadline_of(l: &StatusLine, ends: Option<Date>) -> Option<Deadline> {
+    if l.status == ErpnStatus::Registered {
+        return None;
+    }
+
+    let title = format!(
+        "{} № {} від {}",
+        l.type_label,
+        l.number,
+        l.date.format("%d.%m.%Y")
+    );
+    let mut deadline = Deadline::new(
+        &l.doc_type,
+        DeadlineAction::Register,
+        format!("Зареєструвати в ЄРПН: {title} — {}", l.status_label),
+        l.deadline,
+    )
+    .key(json!({"document": l.doc_id}))
+    .object(RemarkObject::document(l.doc_id, title))
+    .link(Link::Document { id: l.doc_id })
+    .amount(l.vat)
+    .details(details_of(l));
+
+    let why = why_of(l);
+    if !why.is_empty() {
+        deadline = deadline.why(why.join(". "));
+    }
+    let fix = fix_of(l);
+    if !fix.is_empty() {
+        deadline = deadline.fix(fix.join(". "));
+    }
+    if let Some(ends) = ends {
+        deadline = deadline.ends(ends);
+    }
+    Some(deadline)
+}
+
+/// The details of a deadline: every field of the line, except those that the pattern leaves out.
+fn details_of(l: &StatusLine) -> serde_json::Value {
     let StatusLine {
-        doc_id,
+        // The object and the due date of the deadline itself.
+        doc_id: _,
+        type_label: _,
+        deadline: _,
         doc_type,
-        type_label,
         kind,
         number,
         date,
@@ -48,8 +87,6 @@ pub fn deadline_of(l: &StatusLine, ends: Option<Date>) -> Option<Deadline> {
         signed_vat: _,
         status,
         status_label,
-        reason,
-        deadline,
         buyer_registers,
         days_left,
         days_late,
@@ -58,26 +95,13 @@ pub fn deadline_of(l: &StatusLine, ends: Option<Date>) -> Option<Deadline> {
         reg_number,
         registered_at,
         external,
-        deadline_basis,
-        penalty_basis,
-        // Named in the reason below ([`scale_note`]).
+        // Named in the reason ([`why_of`]).
+        reason: _,
+        deadline_basis: _,
+        penalty_basis: _,
         scale_basis: _,
     } = l;
-    if *status == ErpnStatus::Registered {
-        return None;
-    }
-    let title = format!("{type_label} № {number} від {}", date.format("%d.%m.%Y"));
-    let mut d = Deadline::new(
-        doc_type,
-        DeadlineAction::Register,
-        format!("Зареєструвати в ЄРПН: {title} — {status_label}"),
-        *deadline,
-    )
-    .key(json!({"document": doc_id}))
-    .object(RemarkObject::document(*doc_id, title))
-    .link(Link::Document { id: *doc_id })
-    .amount(*vat)
-    .details(json!({
+    json!({
         "type": doc_type,
         "kind": kind,
         "number": number,
@@ -97,55 +121,52 @@ pub fn deadline_of(l: &StatusLine, ends: Option<Date>) -> Option<Deadline> {
         "regNumber": reg_number,
         "registeredAt": registered_at,
         "external": external,
-    }));
+    })
+}
+
+/// The reason of the state in ЄРПН, the norm of the deadline and the penalty as of today. The norm
+/// of the deadline and the paragraph of the penalty are the articles of the versions the deadline
+/// and the rate are read from (under martial law the penalty is from п. 90 підрозд. 2 розд. XX ПКУ,
+/// not from п. 120-1.1).
+fn why_of(l: &StatusLine) -> Vec<String> {
     let mut why = Vec::new();
-    if let Some(r) = reason {
-        why.push(r.clone());
-    }
-    // The norm of the deadline and the paragraph of the penalty are the articles of the versions
-    // the deadline and the rate are read from (under martial law the penalty is from п. 90 підрозд.
-    // 2 розд. XX ПКУ, not from п. 120-1.1).
-    if let Some(b) = deadline_basis {
-        let who = if *buyer_registers {
+    why.extend(l.reason.clone());
+    if let Some(basis) = &l.deadline_basis {
+        let who = if l.buyer_registers {
             " покупцем"
         } else {
             ""
         };
-        why.push(format!("Строк реєстрації{who} — {b}"));
+        why.push(format!("Строк реєстрації{who} — {basis}"));
     }
-    if !penalty.is_zero() {
+    if !l.penalty.is_zero() {
         // This is the paragraph of the rate record; a scale without one names none.
-        let basis = match penalty_basis.as_deref() {
-            Some(b) => format!(" ({b})"),
+        let basis = match &l.penalty_basis {
+            Some(basis) => format!(" ({basis})"),
             None => String::new(),
         };
         why.push(format!(
             "Штраф за реєстрацію з порушенням строку на сьогодні — {} грн{basis}{}",
-            engine::format::amount(*penalty),
+            module_sdk_ledger::format::amount(l.penalty),
             scale_note(l)
         ));
     }
-    if !why.is_empty() {
-        d = d.why(why.join(". "));
-    }
+    why
+}
+
+fn fix_of(l: &StatusLine) -> Vec<&'static str> {
     let mut fix = Vec::new();
-    if !posted {
+    if !l.posted {
         fix.push("Проведіть документ і зареєструйте його в ЄРПН");
     }
-    if *buyer_registers {
+    if l.buyer_registers {
         fix.push("Коригування, що зменшує зобов'язання, реєструє покупець: нагадайте йому");
     }
-    if !fix.is_empty() {
-        d = d.fix(fix.join(". "));
-    }
-    if let Some(e) = ends {
-        d = d.ends(e);
-    }
-    Some(d)
+    fix
 }
 
 /// The norms the source reads.
-const NORMS: &[engine::norms::NormDef] = &[MAX_DAYS.def()];
+const NORMS: &[module_sdk_ledger::norms::NormDef] = &[MAX_DAYS.def()];
 
 /// The source `vat.registration_deadlines`.
 pub struct RegistrationDeadlines;
@@ -200,7 +221,7 @@ pub(crate) fn open_lines(
     // same last day.
     let since = match MAX_DAYS.on(&read, today)? {
         Some(n) => match today.checked_sub_signed(chrono::Duration::days(n.get())) {
-            Some(d) => kernel::Period::of(d).prev().first_day(),
+            Some(d) => module_sdk_ledger::kernel::Period::of(d).prev().first_day(),
             None => Date::MIN,
         },
         None => Date::MIN,
@@ -225,7 +246,7 @@ pub(crate) fn open_lines(
         if last < today {
             continue;
         }
-        let ends = (last != kernel::dates::OPEN_END).then_some(last);
+        let ends = (last != module_sdk_ledger::kernel::dates::OPEN_END).then_some(last);
         out.push((status_line(&read, &doc, today)?, ends));
     }
     Ok(out)

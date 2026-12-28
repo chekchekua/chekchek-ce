@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::error::FieldError;
 use crate::platform::api::rpc::usecases::engine::{
-    ReconcileRow, RepostCheckOutput, RepostDifference, RepostRefusal,
+    ReconcileRow, RepostChange, RepostCheckOutput, RepostDifference, RepostRefusal,
 };
 use crate::platform::closing::{Link, Severity};
 use crate::platform::integrity::{Finding, Gate, InvariantKind, Outcome, RuleMeta};
@@ -247,12 +247,29 @@ fn every_field_of_a_check_of_the_repost_is_in_the_remarks() {
                 document_title: "Реалізація № 1".into(),
                 date: Some(day(2026, 1, 5)),
                 sources: vec!["primary".into()],
+                source_labels: vec!["Документ".into()],
+                changes: vec![RepostChange {
+                    dr: Some("92".into()),
+                    cr: Some("631".into()),
+                    register: None,
+                    register_title: None,
+                    analytics: "Дт Оренда".into(),
+                    measure: "Сума".into(),
+                    kind: crate::platform::ledger::registers::ResourceKind::Amount,
+                    before: "100.00".into(),
+                    after: "150.00".into(),
+                    delta: "50.00".into(),
+                }],
+                changes_total: 21,
             },
             RepostDifference {
                 document: Id::from_u128(2),
                 document_title: "Реалізація № 2".into(),
                 date: Some(day(2026, 1, 6)),
                 sources: vec!["costing".into()],
+                source_labels: vec!["Собівартість списання".into()],
+                changes: vec![],
+                changes_total: 0,
             },
         ],
         errors: vec![RepostRefusal {
@@ -270,6 +287,9 @@ fn every_field_of_a_check_of_the_repost_is_in_the_remarks() {
             "Реалізація № 1",
             "2026-01-05",
             "primary",
+            "Дт Оренда",
+            "150.00",
+            "\"changesTotal\":21",
             "\"reposted\":12",
             "\"recorders\":11",
             "\"ok\":false",

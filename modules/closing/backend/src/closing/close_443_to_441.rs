@@ -18,23 +18,26 @@
 //! within the column «Нерозподілений прибуток» of form № 4 and net to zero there.
 
 use crate::rules::notices::ClosingNotice;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
 
 use crate::domain::format::money;
-use engine::closing::gl::{acc, end_of, net_by_side, net_or_zero, subs};
-use engine::closing::steps::NET_PROFIT_MOVEMENT;
-use engine::platform::closing::StepKind;
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::closing::gl::{acc, end_of, net_by_side, net_or_zero, subs};
+use module_sdk_ledger::closing::steps::NET_PROFIT_MOVEMENT;
+use module_sdk_ledger::gl::CarriedSide;
+use std::collections::BTreeMap;
 
 /// Profit used in the reporting period.
-pub const USED_PROFIT: &str = engine::acc::PROFIT_USED.code();
+pub const USED_PROFIT: &str = module_sdk_ledger::acc::PROFIT_USED.code();
 
 /// Subconto kind of the equity movements.
 const EQUITY_MOVEMENT: &str = "equity_movement";
 
 pub struct Close443;
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// The step `closing.close_443_to_441` (95).
     pub Close443Step = "closing.close_443_to_441"
 );
@@ -66,19 +69,19 @@ impl ClosingStep for Close443 {
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         let read = cx.read();
         let at = end_of(period);
-        let balances = if read.account(USED_PROFIT)?.is_some() {
-            net_by_side(&read, org, USED_PROFIT, at)?
-        } else {
-            Default::default()
-        };
-        let total: Amount = balances.values().copied().sum();
         // The netting of 441 and 442 is a part of the closing of 443 («з виведенням сальдо на
         // одному з цих субрахунків»): a year without used profit stays unchanged, because the norm
         // of 443 does not cover it (Реалізація; unverified).
-        if balances.is_empty() {
+        if read.account(USED_PROFIT)?.is_none() {
             return Ok(StepOutcome::skipped());
         }
+        let used = net_by_side(&read, org, USED_PROFIT, at)?;
+        if used.is_empty() {
+            return Ok(StepOutcome::skipped());
+        }
+
         let mut out = StepOutcome::default();
+        let total: Amount = used.values().copied().sum();
         if total.is_negative() {
             out.diagnostics.push(
                 Diagnostic::from(Notice::new(ClosingNotice::UsedProfitCredit,
@@ -91,94 +94,136 @@ impl ClosingStep for Close443 {
             return Ok(out);
         }
         // Credit balance of 441 and debit balance of 442 after the result of the year (90).
-        let mut retained = -net_or_zero(&read, org, acc::RETAINED_PROFIT, at)?;
-        let mut loss = net_or_zero(&read, org, acc::RETAINED_LOSS, at)?;
-        let chart = read.chart()?;
-        let content = |target: &str| {
-            format!(
-                "Списання прибутку, використаного у {} році, {}",
-                period.year(),
-                if target == acc::RETAINED_LOSS {
-                    "на непокриті збитки"
-                } else {
-                    "на нерозподілений прибуток"
-                }
-            )
+        let mut covering = Covering {
+            read: &read,
+            year: period.year(),
+            retained: -net_or_zero(&read, org, acc::RETAINED_PROFIT, at)?,
+            loss: net_or_zero(&read, org, acc::RETAINED_LOSS, at)?,
+            to_441: Amount::ZERO,
+            to_442: Amount::ZERO,
         };
+        covering.close_used(&used, &mut out)?;
+        out.diagnostics.push(covering.closed(total));
+        covering.net_44(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// The closing of 443 to 441 and 442, and their netting.
+struct Covering<'a, 'c> {
+    read: &'a ReadCtx<'c>,
+    year: i32,
+    /// The credit balance of 441, less the parts closed to it.
+    retained: Amount,
+    /// The debit balance of 442, with the parts closed to it.
+    loss: Amount,
+    to_441: Amount,
+    to_442: Amount,
+}
+
+impl Covering<'_, '_> {
+    /// Closes every part of 443 to 441 within its credit balance, and the rest to 442.
+    fn close_used(
+        &mut self,
+        used: &BTreeMap<(String, CarriedSide), Amount>,
+        out: &mut StepOutcome,
+    ) -> Result<()> {
+        let chart = self.read.chart()?;
         // A credit part of 443 (a storno) returns to 441 first and widens its credit balance.
         let (negative, positive): (Vec<_>, Vec<_>) =
-            balances.iter().partition(|(_, net)| net.is_negative());
-        let (mut to_441, mut to_442) = (Amount::ZERO, Amount::ZERO);
+            used.iter().partition(|(_, net)| net.is_negative());
         for ((account, sub), net) in negative.into_iter().chain(positive) {
             let net = *net;
             let on_441 = if net.is_negative() {
                 net
             } else {
-                net.min(retained.max(Amount::ZERO))
+                net.min(self.retained.max(Amount::ZERO))
             };
             let on_442 = net - on_441;
-            for (target, amount) in [
-                (engine::acc::RETAINED_PROFIT.any(), on_441),
-                (engine::acc::UNCOVERED_LOSSES.any(), on_442),
+            for (target, amount, to) in [
+                (
+                    module_sdk_ledger::acc::RETAINED_PROFIT.any(),
+                    on_441,
+                    "на нерозподілений прибуток",
+                ),
+                (
+                    module_sdk_ledger::acc::UNCOVERED_LOSSES.any(),
+                    on_442,
+                    "на непокриті збитки",
+                ),
             ] {
                 if amount.is_zero() {
                     continue;
                 }
                 out.movements.entry(
-                    GlEntry::between(
-                        target.account(),
-                        engine::typed::Account::parse(account, &chart)?,
-                        amount,
-                    )
-                    .dr_subs(subs(&sub.sub))
-                    .cr_carried(sub)
-                    .content(content(target.code())),
+                    GlEntry::between(target.account(), Account::parse(account, &chart)?, amount)
+                        .dr_subs(subs(&sub.sub))
+                        .cr_carried(sub)
+                        .content(format!(
+                            "Списання прибутку, використаного у {} році, {to}",
+                            self.year
+                        )),
                 );
             }
-            retained -= on_441;
-            loss += on_442;
-            to_441 += on_441;
-            to_442 += on_442;
+            self.retained -= on_441;
+            self.loss += on_442;
+            self.to_441 += on_441;
+            self.to_442 += on_442;
         }
-        out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::UsedProfitClosed,
-            if to_442.is_zero() {
+        Ok(())
+    }
+
+    fn closed(&self, total: Amount) -> Diagnostic {
+        Diagnostic::from(Notice::new(
+            ClosingNotice::UsedProfitClosed,
+            if self.to_442.is_zero() {
                 format!(
                     "Прибуток, використаний у {} році, {} списано на рахунок 441",
-                    period.year(),
+                    self.year,
                     money(total)
                 )
             } else {
                 format!(
                     "Прибуток, використаний у {} році, {} списано: {} на рахунок 441 у межах нерозподіленого прибутку, {} на рахунок 442",
-                    period.year(),
+                    self.year,
                     money(total),
-                    money(to_441),
-                    money(to_442)
+                    money(self.to_441),
+                    money(self.to_442)
                 )
-            })));
-        let netting = retained.min(loss);
-        if netting.is_positive() {
-            let chart = read.chart()?;
-            let mut e = GlEntry::between(
-                engine::acc::RETAINED_PROFIT.account(),
-                engine::acc::UNCOVERED_LOSSES.account(),
-                netting,
-            )
-            .content(format!(
-                "Покриття непокритих збитків нерозподіленим прибутком на кінець {} року",
-                period.year()
-            ));
-            if let Some(m) = read.catalog_by_code(EQUITY_MOVEMENT, NET_PROFIT_MOVEMENT)? {
-                let kinds = [(EQUITY_MOVEMENT, m.id)];
-                e = e.dr_by_kind(&chart, kinds).cr_by_kind(&chart, kinds);
-            }
-            out.movements.entry(e);
-            out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::RetainedNetted,
-                format!(
-                    "Сальдо рахунку 44 виведено на один субрахунок: {} непокритих збитків покрито нерозподіленим прибутком (Дт 441 Кт 442)",
-                    money(netting)
-                ))));
+            },
+        ))
+    }
+
+    /// Nets the credit balance of 441 and the debit balance of 442, so 44 keeps its balance on one
+    /// sub-account.
+    fn net_44(&self, out: &mut StepOutcome) -> Result<()> {
+        let netting = self.retained.min(self.loss);
+        if !netting.is_positive() {
+            return Ok(());
         }
-        Ok(out)
+        let mut e = GlEntry::between(
+            module_sdk_ledger::acc::RETAINED_PROFIT.account(),
+            module_sdk_ledger::acc::UNCOVERED_LOSSES.account(),
+            netting,
+        )
+        .content(format!(
+            "Покриття непокритих збитків нерозподіленим прибутком на кінець {} року",
+            self.year
+        ));
+        if let Some(m) = self
+            .read
+            .catalog_by_code(EQUITY_MOVEMENT, NET_PROFIT_MOVEMENT)?
+        {
+            let chart = self.read.chart()?;
+            let kinds = [(EQUITY_MOVEMENT, m.id)];
+            e = e.dr_by_kind(&chart, kinds).cr_by_kind(&chart, kinds);
+        }
+        out.movements.entry(e);
+        out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::RetainedNetted,
+            format!(
+                "Сальдо рахунку 44 виведено на один субрахунок: {} непокритих збитків покрито нерозподіленим прибутком (Дт 441 Кт 442)",
+                money(netting)
+            ))));
+        Ok(())
     }
 }

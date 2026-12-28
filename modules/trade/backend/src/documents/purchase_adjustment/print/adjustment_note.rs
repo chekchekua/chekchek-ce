@@ -9,16 +9,20 @@
 //! VAT and total); the amount in words; the positions and names of the responsible persons with
 //! places to sign.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::codes::PURCHASE_ADJUSTMENT;
 use crate::documents::purchase_adjustment::{
     PriceChange, PurchaseAdjustmentHeader, PurchaseAdjustmentTables, PurchaseAdjustmentTotals,
 };
+use crate::print::common::shows_vat;
 
 /// Code of the form.
 pub const PURCHASE_ADJUSTMENT_NOTE: &str = "trade.purchase_adjustment_note";
@@ -100,39 +104,16 @@ impl PrintForm for PurchaseAdjustmentNote {
             _ => "—".to_string(),
         };
         let subtitle = match h.kind {
+            _ if h.equivalent_difference == Some(true) => {
+                "Різниця курсу еквівалента ціни на дату оплати"
+            }
             Some(PriceChange::Increase) => "Збільшення ціни",
             Some(PriceChange::Decrease) | None => "Зменшення ціни (знижка постачальника)",
         };
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Товар", 3),
-            Col::number("Кількість"),
-            Col::number("Ціна до"),
-            Col::number("Ціна після"),
-            Col::number("Зміна без ПДВ"),
-            Col::number("ПДВ"),
-            Col::number("Зміна з ПДВ"),
-        ]);
-        let rows = doc
-            .table_draft(PurchaseAdjustmentTables::F.goods)
-            .strict()?;
-        for (i, r) in rows.iter().enumerate() {
-            let (name, _) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
-            table.row(vec![
-                (i + 1).to_string(),
-                name,
-                match r.qty {
-                    Some(q) => format::qty(q),
-                    None => String::new(),
-                },
-                price_text(r.old_price),
-                price_text(r.new_price),
-                amount_text(r.amount),
-                amount_text(r.vat),
-                amount_text(r.total),
-            ]);
-        }
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        // The document of an organization that is not a VAT payer has no VAT to show: the change of
+        // the price is the change of the cost of the goods (НП(С)БО 9 п. 9).
+        let with_vat = shows_vat(&org);
+        let table = goods_table(ctx, doc, with_vat)?;
         let t = PurchaseAdjustmentTotals::read_draft(&doc.totals).strict()?;
         let total = match t.total {
             Some(a) => a,
@@ -151,30 +132,81 @@ impl PrintForm for PurchaseAdjustmentNote {
                 ["Документ постачальника (підстава)".to_string(), basis],
                 [
                     "Норма".to_string(),
-                    "НП(С)БО 9 «Запаси», п. 9; ПКУ п. 192.1".to_string(),
+                    if with_vat {
+                        "НП(С)БО 9 «Запаси», п. 9; ПКУ п. 192.1"
+                    } else {
+                        "НП(С)БО 9 «Запаси», п. 9"
+                    }
+                    .to_string(),
                 ],
             ],
             lines: table,
-            totals: vec![
-                ["Зміна без ПДВ".to_string(), amount_text(t.amount)],
-                ["ПДВ".to_string(), amount_text(t.vat)],
-                ["Зміна з ПДВ".to_string(), format::amount(total)],
-            ],
+            totals: if with_vat {
+                vec![
+                    ["Зміна без ПДВ".to_string(), amount_text(t.amount)],
+                    ["ПДВ".to_string(), amount_text(t.vat)],
+                    ["Зміна з ПДВ".to_string(), format::amount(total)],
+                ]
+            } else {
+                vec![["Зміна вартості".to_string(), format::amount(total)]]
+            },
             words: words::words_uah(total),
             signatures: vec![
-                data::signature(
-                    "Головний бухгалтер",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
+                data::accountant_signature("", &org),
                 data::signature(
                     "Відповідальна особа",
                     "",
-                    &engine::kernel::SignatoryName::BLANK,
+                    &module_sdk_ledger::kernel::SignatoryName::BLANK,
                 ),
             ],
             comment: &doc.comment,
         };
         data::source(TEMPLATE, &data, data::document_file_name(title, doc))
     }
+}
+
+/// The goods of the document; the columns of VAT only `with_vat`.
+fn goods_table(ctx: &PrintCtx<'_>, doc: &Document, with_vat: bool) -> Result<Table> {
+    let mut cols = vec![
+        Col::center("№"),
+        Col::text("Товар", 3),
+        Col::number("Кількість"),
+        Col::number("Ціна до"),
+        Col::number("Ціна після"),
+    ];
+    if with_vat {
+        cols.push(Col::number("Зміна без ПДВ"));
+        cols.push(Col::number("ПДВ"));
+        cols.push(Col::number("Зміна з ПДВ"));
+    } else {
+        cols.push(Col::number("Зміна вартості"));
+    }
+
+    let mut table = Table::new(cols);
+    let rows = doc
+        .table_draft(PurchaseAdjustmentTables::F.goods)
+        .strict()?;
+    for (i, r) in rows.iter().enumerate() {
+        let (name, _) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
+        let mut row = vec![
+            (i + 1).to_string(),
+            name,
+            match r.qty {
+                Some(q) => format::qty(q),
+                None => String::new(),
+            },
+            price_text(r.old_price),
+            price_text(r.new_price),
+        ];
+
+        if with_vat {
+            row.push(amount_text(r.amount));
+            row.push(amount_text(r.vat));
+        }
+        row.push(amount_text(r.total));
+        table.row(row);
+    }
+
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(table)
 }

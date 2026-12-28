@@ -9,19 +9,19 @@
 //! `gross`) = the revenue it credits to 70x from the money (Дт 30x / 333 / … Кт 70x, including a
 //! red storno of a return of the same day) less the refunds of the returns of earlier days (Дт 704
 //! Кт 30x / 333); Σ (sign × `vat`) = Дт 70x Кт 641 (Кт 643 in the earlier scheme) less Дт 643 Кт
-//! 704. A store that is not a VAT payer has no VAT entries, and its register has no VAT.
+//! 704. The retail excise (Дт 70x Кт 641 with the place of trade) is neither. A store that is not a VAT payer has no VAT entries, and its register has no VAT.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
-use engine::acc;
-use engine::kinds::Item;
-use engine::typed::{Kind, RegisterRecord};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::typed::{Kind, RegisterRecord};
 
 use crate::documents::codes::RETAIL_SALES_REPORT;
 use crate::registers::{RETAIL_SALES, RetailSalesRecord};
@@ -31,7 +31,7 @@ pub const CODE: &str = "retail.sales_match_ledger";
 
 /// The account for the VAT of a return awaiting its adjustment (Інструкція № 291, субрах. 643).
 const VAT: &str = acc::TAX_LIABILITIES.code();
-/// The account of the VAT liabilities of a sale (641, `engine::vat::liability`).
+/// The account of the VAT liabilities of a sale (641, `module_sdk_ledger::vat::liability`).
 const TAXES: &str = acc::TAXES.code();
 /// Deductions from revenue: returns (Інструкція № 291, субрах. 704).
 const DEDUCTIONS: &str = acc::REVENUE_DEDUCTIONS.code();
@@ -117,6 +117,12 @@ impl Invariant for SalesMatchLedger {
         let mut ledger: BTreeMap<String, (Amount, Amount)> = BTreeMap::new();
         for e in doc.entries.iter().filter(|e| e.source == "primary") {
             let g = &e.entry;
+            // The retail excise of the shop is not VAT: its side of 641 names the place of trade.
+            if is_retail_excise(chart, &g.cr, &g.cr_sub)
+                || is_retail_excise(chart, &g.dr, &g.dr_sub)
+            {
+                continue;
+            }
             let liability = chart.is_under(&g.cr, VAT) || chart.is_under(&g.cr, TAXES);
             if revenue(&g.cr) && !chart.is_under(&g.dr, VAT) {
                 // Adds the revenue (a red storno of a return of the same day is negative).
@@ -143,10 +149,10 @@ impl Invariant for SalesMatchLedger {
                 Finding::new(format!(
                     "«{}»: у регістрі «Роздрібні продажі» виручка {} і ПДВ {}, у проводках — {} і {}",
                     if k.is_empty() { "без номенклатури".to_string() } else { ctx.name(&k) },
-                    kernel::format_amount_ua(rg),
-                    kernel::format_amount_ua(rv),
-                    kernel::format_amount_ua(lg),
-                    kernel::format_amount_ua(lv),
+                    module_sdk_ledger::kernel::format_amount_ua(rg),
+                    module_sdk_ledger::kernel::format_amount_ua(rv),
+                    module_sdk_ledger::kernel::format_amount_ua(lg),
+                    module_sdk_ledger::kernel::format_amount_ua(lv),
                 ))
                 .key(json!({"item": k}))
                 .magnitude((rg - lg).decimal().abs() + (rv - lv).decimal().abs())
@@ -161,4 +167,14 @@ impl Invariant for SalesMatchLedger {
         }
         Ok(())
     }
+}
+
+/// Whether a side of an entry is the retail excise of a shop: 641 with the place of trade
+/// (`crate::model::excise::side`); the VAT has none.
+fn is_retail_excise(chart: &Chart, account: &str, sub: &[Option<String>; 3]) -> bool {
+    chart.is_under(account, TAXES)
+        && chart
+            .get(account)
+            .and_then(|a| a.subconto_index(Warehouse::CODE))
+            .is_some_and(|i| sub[i].is_some())
 }

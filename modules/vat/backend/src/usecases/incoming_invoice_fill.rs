@@ -5,11 +5,11 @@
 //! the part of the purchase's first event that no other registration of it has taken is filled; if
 //! nothing is left, error 1001 is reported on the field.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::DocInput;
-use engine::usecase::{Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Rule, Target};
 
 use super::{FilledDocument, INCOMING_INVOICE_FILL};
 use crate::invoices::documents::INCOMING;
@@ -55,8 +55,11 @@ impl Query for IncomingInvoiceFill {
                 return Err(Error::field(format!("doc.header.{PURCHASE_FIELD}"), text));
             }
             // What the posted registrations of the purchase took, this one aside.
-            let taken =
-                engine::typed::Taken::of(ctx, engine::typed::AnyDocRef(purchase.id), &doc.id)?;
+            let taken = module_sdk_ledger::typed::Taken::of(
+                ctx,
+                module_sdk_ledger::typed::AnyDocRef(purchase.id),
+                &doc.id,
+            )?;
             fill_from_source(
                 ctx,
                 &purchase_source(ctx, &purchase)?,
@@ -64,7 +67,7 @@ impl Query for IncomingInvoiceFill {
                 &registered(taken.docs()?),
             )?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

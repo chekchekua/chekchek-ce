@@ -9,10 +9,10 @@
 //! `template.large_custody_amount` (in the template it is just an example of a threshold,
 //! `basis: INTERIM`).
 
-use engine::access::Perm;
-use engine::invariants::Basis;
-use engine::prelude::*;
-use engine::review::{
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::invariants::Basis;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
     Identity, MarkRule, Remark, RemarkObject, Review, ReviewCtx, ReviewMeta, ReviewScope, Source,
     Threshold, ThresholdDef,
 };
@@ -73,12 +73,12 @@ impl Review for LargeCustody {
                         "На зберіганні від {} — «{}» на {} грн",
                         row.counterparty_name,
                         row.item_name,
-                        engine::format::amount(row.amount)
+                        module_sdk_ledger::format::amount(row.amount)
                     ),
                 )
                 .why(format!(
                     "Сума більша за поріг перевірки {} грн: перевірте акт і договір зберігання",
-                    engine::format::amount(limit)
+                    module_sdk_ledger::format::amount(limit)
                 ))
                 .fix("Звірте залишок з поклажодавцем; поверніть цінності, строк зберігання яких минув")
                 .object(RemarkObject::catalog_item(
@@ -99,5 +99,5 @@ impl Review for LargeCustody {
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.review(LargeCustody)
-        .thresholds(engine::threshold_data!("review/template.yaml"));
+        .thresholds(module_sdk_ledger::threshold_data!("review/template.yaml"));
 }

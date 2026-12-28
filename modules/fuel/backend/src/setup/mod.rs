@@ -4,7 +4,7 @@
 pub mod samples;
 pub mod seed;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     samples::register(m);

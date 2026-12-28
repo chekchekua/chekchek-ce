@@ -2,7 +2,7 @@
 //! «на підставі» and `inventory.count.fill`.
 
 use crate::common::{Fx, a, fx, fx_with, id_of, q};
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 fn meta(f: &mut Fx, code: &str) -> Value {
@@ -93,7 +93,7 @@ fn metadata_of_the_documents() {
     assert_eq!(c["postable"], false);
     assert_eq!(c["numberPrefix"], "ІН-");
     // The form offers «Заповнити за обліковими залишками» once a warehouse is chosen.
-    assert_eq!(c["commands"].as_array().unwrap().len(), 1);
+    assert_eq!(c["commands"].as_array().unwrap().len(), 2);
     assert_eq!(c["commands"][0]["method"], "inventory.count.fill");
     assert_eq!(
         c["commands"][0]["label"],
@@ -696,7 +696,7 @@ fn surplus_posts_281_719_and_opens_a_batch() {
     assert_eq!(err.data["messages"][0]["field"], "goods[0].price");
     assert_eq!(
         err.data["messages"][0]["message"],
-        "Товари, рядок 1: ціна має бути більшою за нуль"
+        "Товари, рядок 1: ціна має бути більшою за нуль: оцініть лишок за чистою вартістю реалізації або в оцінці можливого використання (МР № 2, п. 2.14)"
     );
 }
 

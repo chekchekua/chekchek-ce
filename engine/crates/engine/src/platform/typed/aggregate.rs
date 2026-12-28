@@ -57,6 +57,7 @@ use crate::fields::Fields;
 use crate::meta::FieldMeta;
 use crate::meta::capabilities::Capability;
 use crate::platform::api::interactive::InteractiveReads;
+use crate::platform::meta::derived::basis::propose;
 use crate::posting::PostingReads;
 
 use super::currency::Currencies;
@@ -1003,7 +1004,20 @@ fn fill_from_field(
     if !(f.matches)(r.app(), &base.doc_type) {
         return Ok(());
     }
-    (f.fill)(r, base, doc).map(|_| ())
+    let header = doc.header.clone();
+    (f.fill)(r, base, doc)?;
+
+    // What the factory wrote is of the base, not of the accountant (`derived::basis`). It replaces
+    // the rows, so every row is new.
+    if let Some(meta) = r.app().document_meta(&doc.doc_type) {
+        propose(&meta.fields, &mut doc.header, Some(&header));
+        for t in &meta.tables {
+            for row in doc.tables.get_mut(&t.name).into_iter().flatten() {
+                propose(&t.fields, row, None);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `doc.recalculate {changed}` hook, run before the type's `fields_changed`: a base the user

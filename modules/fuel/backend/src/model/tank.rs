@@ -1,10 +1,10 @@
 //! The tank of a vehicle (a place of fuel, `warehouse`, of the kind «Бак ТЗ», linked to the vehicle
 //! card): its owner and the command «Створити бак» (`fuel.tank.create`).
 
-use engine::core_catalogs::{WarehouseData, WarehouseKind};
-use engine::kinds::{Organization, Warehouse};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::{WarehouseData, WarehouseKind};
+use module_sdk_ledger::kinds::{Organization, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, TypedRow};
 use schemars::JsonSchema;
 use serde::Serialize;
 

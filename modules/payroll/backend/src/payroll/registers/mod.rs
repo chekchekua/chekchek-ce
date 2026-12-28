@@ -1,7 +1,8 @@
 //! The payroll registers: the turnovers of accruals, taxes and deductions, the balance of
 //! settlements with employees on 661 / 663 (with its ledger mirror), and the information registers
 //! of a Дія Сіті resident's requirements and surcharges. Each register has its own file with its
-//! code, definition and typed reads of its movements.
+//! code, definition and typed reads of its movements. [`register`] also provides the port
+//! [`WithheldIncomeTax`], which answers from the register of the taxes.
 
 pub mod diia_city_compliance;
 pub mod diia_city_surcharge;
@@ -12,13 +13,17 @@ pub mod payroll_deductions;
 pub mod payroll_settlements;
 pub mod payroll_taxes;
 
-use engine::ModuleBuilder;
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::ports::WithheldIncomeTax;
+use module_sdk_ledger::prelude::*;
+
+use crate::payroll::queries::withheld_tax::WithheldByPayroll;
 
 /// Reads a flag (`avgPayOk`, `manual`, `taxDebt`…) of a record of the information register `def`
-/// strictly ([`engine::fields::value::boolean`]): `None` if blank; a value that is not a flag is an
-/// error that names it by its label in the register, not «ні».
+/// strictly ([`module_sdk_ledger::fields::value::boolean`]): `None` if blank; a value that is not a
+/// flag is an error that names it by its label in the register, not «ні».
 pub fn info_mark(def: &InfoRegisterDef, value: &Value, key: &str) -> Result<Option<bool>> {
     let Some(meta) = def.values.iter().find(|f| f.name == key) else {
         return Err(Error::internal(format!(
@@ -26,7 +31,7 @@ pub fn info_mark(def: &InfoRegisterDef, value: &Value, key: &str) -> Result<Opti
             def.label
         )));
     };
-    engine::fields::value::boolean(key, &meta.label, value.get(key))
+    value::boolean(key, &meta.label, value.get(key))
 }
 
 /// Registers the information registers, then the accumulation registers and the mirror of the
@@ -45,8 +50,8 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         .register(payroll_settlements::def())
         .mirror(payroll_settlements::mirror());
     {
-        use engine::caps::Cap;
-        use engine::cash::HolderKind;
+        use module_sdk_ledger::caps::Cap;
+        use module_sdk_ledger::cash::HolderKind;
         settlements
             .legal_path_of(
                 payroll_settlements::AMOUNT_RULE.code,
@@ -71,4 +76,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     m.rule(payroll_deductions::DeductionsMatchLedger);
     m.rule(payroll_deductions::DeductionLimits);
     m.rule(payroll_settlements::NoOverpayment);
+
+    // The ПДФО of a document by the budget account, read from the register of the taxes.
+    m.contribute::<dyn WithheldIncomeTax>(WithheldByPayroll);
 }

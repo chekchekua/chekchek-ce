@@ -1,0 +1,16 @@
+# The zone `engine.accounting.vat` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/crates/engine/src/accounting/vat/compensated.rs 8
+engine/crates/engine/src/accounting/vat/conditional/calculator.rs 1
+engine/crates/engine/src/accounting/vat/cover.rs 4
+engine/crates/engine/src/accounting/vat/daily_invoice.rs 1
+engine/crates/engine/src/accounting/vat/liability.rs 2
+engine/crates/engine/src/accounting/vat/lines.rs 1
+engine/crates/engine/src/accounting/vat/locked_pending.rs 2
+engine/crates/engine/src/accounting/vat/min_base.rs 3
+engine/crates/engine/src/accounting/vat/non_credit.rs 1
+engine/crates/engine/src/accounting/vat/payment.rs 3
+engine/crates/engine/src/accounting/vat/rates.rs 2
+engine/crates/engine/src/accounting/vat/supply.rs 1
+engine/crates/engine/src/accounting/vat/treatment.rs 1

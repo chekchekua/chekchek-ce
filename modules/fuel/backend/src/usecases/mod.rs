@@ -17,7 +17,7 @@ pub use waybill_fill::WaybillFill;
 pub use waybill_repost::{RecalcWaybillsInput, WaybillRepost};
 pub use writeoff_act_fill::WriteoffActFill;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -35,8 +35,9 @@ pub const ACT_FILL: &str = "fuel.writeoffAct.fill";
 
 /// The result of a form command (`fuel.waybill.fill`, `fuel.writeoffAct.fill`): the document
 /// recalculated and not saved, exactly as `doc.get` returns it
-/// (`engine::actions::document_response`). The body of a document is described by the metadata of
-/// its type (the OpenRPC result of a form command is `Document`), so the type keeps the JSON as is.
+/// (`module_sdk_ledger::actions::document_response`). The body of a document is described by the
+/// metadata of its type (the OpenRPC result of a form command is `Document`), so the type keeps the
+/// JSON as is.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct FilledDocument(pub Value);
@@ -57,7 +58,8 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order; ids, quantities, amounts and decimals are strings.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::kernel;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::FilledDocument;
@@ -146,7 +148,7 @@ mod tests {
             rows: vec![row],
             norm_qty: q("11.04"),
             order_id: Some(Id::new()),
-            warnings: engine::notice::Notices::default(),
+            warnings: module_sdk_ledger::notice::Notices::default(),
         };
         assert_eq!(keys(&calc), property_names::<NormCalcResult>());
         let created = CreatedTank {

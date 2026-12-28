@@ -432,10 +432,17 @@ pub fn table_row(k: &ExtensionKey) -> String {
 }
 
 /// The folders of `docs/` that hold records of a particular date (`history`, `qa` reports, package
-/// `reports`, `adr`, `engine-requests`) or generated files (`api`, `accounting`): a retired name
-/// stays in them. Everything else under `docs/`, and every `README.md` and `AGENTS.md` in the
+/// `reports`, `adr`, `engine-requests`, `design`) or generated files (`api`,
+/// `accounting`): a retired name stays in them. Everything else under `docs/`, and every `README.md` and `AGENTS.md` in the
 /// repository, describes the current state.
-const NOT_LIVING: &[&str] = &["history", "qa", "reports", "adr", "engine-requests"];
+const NOT_LIVING: &[&str] = &[
+    "history",
+    "qa",
+    "reports",
+    "adr",
+    "engine-requests",
+    "design",
+];
 const GENERATED: &[&str] = &["api", "accounting"];
 const NOT_SOURCES: &[&str] = &[
     "node_modules",
@@ -578,6 +585,7 @@ mod tests {
             "`x-confirm`\n",
         );
         file(&["docs", "dev", "batch-2026-11-22.md"], "`x-confirm`\n");
+        file(&["docs", "dev", "design", "plan.md"], "`x-confirm`\n");
         file(&["docs", "api", "methods.md"], "`x-confirm`\n");
         file(&readme, "`x-confirm`\n");
         file(&["app", "notes.md"], "`x-confirm`\n");

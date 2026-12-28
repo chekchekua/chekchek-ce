@@ -8,7 +8,7 @@ use print::templates;
 use print::testing::{render_document, render_report};
 use typst::syntax::{SyntaxKind, SyntaxNode};
 
-use crate::{generic_forms, policy_order, registers};
+use crate::{generic_forms, policy_order, registers, sheet};
 
 #[test]
 fn every_template_of_the_crate_renders_and_finds_its_keys() {
@@ -47,6 +47,8 @@ fn every_template_of_the_crate_renders_and_finds_its_keys() {
         policy_order::params(org, "2026-01-31"),
         None,
     );
+    // sheet.typ: a document without an approved blank
+    sheet::rendered();
     let recorded = templates::finish();
 
     let ce = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -54,7 +56,7 @@ fn every_template_of_the_crate_renders_and_finds_its_keys() {
         .into_iter()
         .filter(|f| f.path.starts_with("engine/crates/print/"))
         .collect();
-    assert_eq!(files.len(), 7, "the templates of the crate: {files:?}");
+    assert_eq!(files.len(), 8, "the templates of the crate: {files:?}");
     let audit = recorded.audit(&files);
     assert!(audit.is_clean(), "{audit}");
     assert!(audit.reads > 100, "{audit}");

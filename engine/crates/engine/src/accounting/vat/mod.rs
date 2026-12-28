@@ -21,6 +21,8 @@
 //!   untaxed use they cover does not charge the liabilities again ([`compensated::Compensated`]);
 //! * [`goods_vat`]: what a purchase says about the input VAT of the goods of one item, by the rows
 //!   of that item: one source for the liabilities of п. 198.5 ПКУ and column 8 of table 2 of Д4;
+//! * [`contractor`]: the services of a natural person under a civil-law contract
+//!   (`Cap::ContractorAct`), the basis of a tax invoice of type 14 for a nonresident performer.
 //! * [`input`]: the input VAT of a document that is not a purchase of its rows (`Cap::VatInput`:
 //!   the fee of a commission agent, the services of a processor);
 //! * [`daily_invoice`]: which Z-reports of a day share a tax invoice of type 11
@@ -37,6 +39,8 @@
 //!   decrease waiting for its adjustment, of the goods at a commission agent;
 //! * [`invariants`]: the rules of the books over `vat_events`: the events = the document totals,
 //!   the rate in force on the date, the VAT = the amount × the rate;
+//! * [`retired_unit_codes`]: the codes of the retired column «VIN / IMEI» in the databases of the
+//!   versions that had it;
 //! * [`treatment`]: the VAT treatment of an operation, from the status of the seller on the date
 //!   (`NON_PAYER` for a non-payer) and the regime of the operation (exempt, export, not an object),
 //!   [`vat_treatment`], and the single VAT clause of print forms and payment purposes,
@@ -55,6 +59,7 @@ pub mod balance_kind;
 pub mod benefits;
 pub mod compensated;
 pub mod conditional;
+pub mod contractor;
 pub mod cover;
 pub mod customs;
 pub mod daily_invoice;
@@ -69,11 +74,12 @@ pub mod math;
 pub mod min_base;
 pub mod non_credit;
 pub mod payment;
+pub mod prior_invoice;
 pub mod rates;
+pub mod retired_unit_codes;
 pub mod role;
 pub mod supply;
 pub mod treatment;
-pub mod unit_codes;
 
 pub use balance_kind::{Kind643, VatBalanceKind};
 pub use customs::{CUSTOMS_NUMBER_FORMAT, customs_number_ok};
@@ -86,10 +92,11 @@ pub use rates::{
     ITEM_VAT_RATES, LINE_VAT_RATES, PAYMENT_VAT_RATES, PaymentVatRate, VatRate, VatRateKind,
 };
 pub use rates::{
-    ReducedService, SUPPLY_PLACE_ABROAD, VAT_EVENT_NOT_OBJECT, VAT_NOT_OBJECT, VAT_RATES,
-    VAT_ZERO_DOMESTIC, VAT_ZERO_EXPORT, VatRateHistory, VatRateRow, VatRates,
-    disputed_reduced_rate_warning, has_percent, is_known_rate, is_zero_vat_rate, recipient_rate,
-    recipient_rate_disputed, recipient_reduced, services_supplied_abroad,
+    ReducedService, SUPPLY_PLACE_ABROAD, ServiceHeader, VAT_EVENT_NOT_OBJECT, VAT_NOT_OBJECT,
+    VAT_RATES, VAT_ZERO_DOMESTIC, VAT_ZERO_EXPORT, VatRateHistory, VatRateRow, VatRates,
+    contract_services_abroad, disputed_reduced_rate_warning, has_percent, is_known_rate,
+    is_zero_vat_rate, recipient_rate, recipient_rate_disputed, recipient_reduced,
+    services_supplied_abroad,
 };
 pub use supply::{item_rate, item_rate_of};
 pub use treatment::{

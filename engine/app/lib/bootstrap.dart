@@ -24,18 +24,23 @@ import 'core/rpc/local_token.dart';
 import 'core/rpc/user_input.dart';
 import 'core/storage/artifact_store.dart';
 import 'core/storage/key_value_store.dart';
+import 'core/signed_in_user.dart';
 import 'core/ui/catalog_card.dart';
 import 'core/ui/focus_action_guard.dart';
+import 'core/ui/help_topic/help_topic.dart';
 import 'core/ui/semantics_focus_keeper.dart';
+import 'features/auth/auth_controller.dart';
 import 'core/ui/typed_ahead.dart';
 import 'features/catalogs/catalog_item_dialog/catalog_item_dialog.dart';
 import 'features/documents/documents_routes.dart';
+import 'features/help/help_link.dart';
+import 'features/history/catalog_history_dialog/catalog_history_dialog.dart';
 import 'shell/app_shell/shell_slots.dart';
 import 'shell/local_backend_error/local_backend_error.dart';
 import 'shell/place_actions/place_slots.dart';
 
 /// Starts the client with the client [modules]: `main.dart` passes
-/// `clientModules` of `lib/modules.dart`; the entry point of another
+/// `clientModules` of `edition/client/lib/modules.dart`; the entry point of another
 /// edition passes its own list.
 Future<void> runOblik({required List<ClientModule> modules}) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -186,8 +191,9 @@ Widget clientApp({
 
 /// The provider overrides of every start, whatever it runs on: the features
 /// plugged into `core` (the pickers open catalog cards of `features/catalogs`
-/// for «Створити» and Ctrl+Shift+F4, a reference opens its document) and the
-/// client [modules] of the entry point.
+/// for «Створити» and Ctrl+Shift+F4, a reference opens its document, a page
+/// opens its help and the history of an item, the menu follows the signed-in
+/// user) and the client [modules] of the entry point.
 ///
 /// The modules' additions to the shell are checked here, before the first
 /// frame. A dock or a top bar action with a key that the program already uses,
@@ -201,6 +207,9 @@ List<Override> startOverrides(List<ClientModule> modules) {
   return [
     catalogCardOpenerProvider.overrideWithValue(openCatalogCard),
     documentOpenerProvider.overrideWithValue(openDocumentForm),
+    catalogHistoryOpenerProvider.overrideWithValue(openCatalogHistory),
+    currentUserProvider.overrideWith((ref) => ref.watch(authProvider).user),
+    helpLocatorProvider.overrideWith(helpLocatorOf),
     clientModulesProvider.overrideWithValue(modules),
   ];
 }

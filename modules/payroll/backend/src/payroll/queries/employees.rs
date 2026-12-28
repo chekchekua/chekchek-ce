@@ -2,9 +2,10 @@
 //! `payroll.employee.list`.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::Kind as _;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind as _;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -34,7 +35,7 @@ pub struct EmployeeState {
 /// The employees of an organization with their employment status on a date
 /// (`payroll.employee.list`), built from HR orders, or from the card when there are no orders.
 pub fn employees(read: &ReadCtx<'_>, org: &Id, date: Option<Date>) -> Result<Vec<EmployeeState>> {
-    read.catalog_item_of(engine::kinds::Organization::CODE, org)
+    read.catalog_item_of(Organization::CODE, org)
         .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
     let on = date.unwrap_or_else(|| read.today());
     let mut out = Vec::new();

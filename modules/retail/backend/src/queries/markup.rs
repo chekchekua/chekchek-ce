@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::acc;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::closing::MARKUP_STEP;
 use crate::domain::markup::{MarkupRate, average_rate, own_effect, realized_markup};
@@ -24,14 +24,14 @@ use crate::registers::RetailSalesRecord;
 /// ([`BoundedReads::account_entries`]). They come in entry order. The golden test
 /// `retail_month_rates::` compares them with reading by the source.
 pub fn own_entries(
-    read: &dyn engine::BoundedReads,
+    read: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     period: Period,
 ) -> Result<Vec<StoredGlEntry>> {
     let mut out: Vec<StoredGlEntry> = Vec::new();
     for account in [
-        engine::acc::GOODS_IN_RETAIL.code(),
-        engine::acc::TRADE_MARKUP.code(),
+        module_sdk_ledger::acc::GOODS_IN_RETAIL.code(),
+        module_sdk_ledger::acc::TRADE_MARKUP.code(),
     ] {
         out.extend(read.account_entries(
             org,
@@ -50,7 +50,7 @@ pub fn own_entries(
 
 /// Credit balance of 285 of a scope at a bound.
 pub fn markup_balance(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     at: MomentBound,
@@ -60,7 +60,7 @@ pub fn markup_balance(
 
 /// Debit balance of 282 of a scope at a bound.
 pub fn stock_value(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     at: MomentBound,
@@ -80,7 +80,7 @@ pub fn stock_value(
 
 /// Sale value realized (sales − returns) of a scope from the start of `from` to the bound.
 pub fn realized_sale(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     from: Date,
@@ -94,7 +94,7 @@ pub fn realized_sale(
 
 /// [`realized_sale`] by item (`None`: rows of a store without item accounting).
 pub fn realized_by_item(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     from: Date,
@@ -141,7 +141,7 @@ pub struct RateAt {
 
 /// K(t) of a scope at a bound inside the month of `date`.
 pub fn rate_at(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     date: Date,
@@ -155,7 +155,7 @@ pub fn rate_at(
 /// [`rate_at`] taking the step's own entries for the month of `date`, already read
 /// ([`own_entries`]), so that a check of many documents of one month reads them once.
 pub fn rate_at_with(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     scope: &Scope,
     date: Date,

@@ -22,13 +22,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::{FieldSet, ReportRow, ReportRowValues};
-use serde::Serialize;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::gl::CorrQuery;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, ReportRow, ReportRowValues};
 
-use super::{PeriodParams, read_params};
+use super::{DrillPeriod, PeriodParams, read_params};
 use crate::model::groups::asset_class;
 use crate::model::{AssetCard, CATALOG};
 
@@ -61,12 +60,6 @@ pub struct MovementRow {
     pub close_cost: Amount,
     #[column(label = "Залишок на кінець: знос (гр. 15)", state)]
     pub close_depreciation: Amount,
-}
-
-/// The parameter of the drill to «Картка рахунку»: the account.
-#[derive(Serialize)]
-struct AccountCardDrill<'a> {
-    account: &'a str,
 }
 
 /// Report code.
@@ -202,7 +195,7 @@ pub fn asset_movement(
     let mut out: BTreeMap<&'static str, MovementLine> = BTreeMap::new();
     let revaluations = revaluation_recorders(ctx, org, from, to)?;
     // Opening balances (00) and revaluations are «other changes» (графи 12, 13).
-    let other_change = |r: &engine::gl::CorrDetailRow| {
+    let other_change = |r: &module_sdk_ledger::gl::CorrDetailRow| {
         acc::OPENING_BALANCES.is(&r.corr) || r.recorder.is_some_and(|d| revaluations.contains(&d))
     };
     for (line, _, account, _) in LINES {
@@ -212,10 +205,9 @@ pub fn asset_movement(
         let l = out.entry(line).or_default();
         l.open_cost = ctx.account_net(org, &AccountQuery::new(account), start)?;
         l.close_cost = ctx.account_net(org, &AccountQuery::new(account), end)?;
-        for r in ctx.corr_turnovers_by_subconto(
-            org,
-            &engine::gl::CorrQuery::new(account, from, to).by_recorder(),
-        )? {
+        for r in
+            ctx.corr_turnovers_by_subconto(org, &CorrQuery::new(account, from, to).by_recorder())?
+        {
             if other_change(&r) {
                 l.other_cost += r.dr - r.cr;
             } else {
@@ -255,9 +247,7 @@ pub fn asset_movement(
         }
         for r in ctx.corr_turnovers_by_subconto(
             org,
-            &engine::gl::CorrQuery::new(depr, from, to)
-                .by_subconto(1)
-                .by_recorder(),
+            &CorrQuery::new(depr, from, to).by_subconto(1).by_recorder(),
         )? {
             let l = out.entry(line(&r.sub[0])).or_default();
             if other_change(&r) {
@@ -274,11 +264,14 @@ pub fn asset_movement(
 
 /// Accounts on the other side of an entry that make a document a revaluation of non-current assets
 /// (П(С)БО 7 п. 16–19; Наказ № 291): дооцінка or уцінка against equity (41x), уцінка to expenses
-/// (975), дооцінка within an earlier уцінка (746).
+/// (975), дооцінка within an earlier уцінка (746). An impairment loss (972) and its reversal (742)
+/// are not accrued depreciation or a disposal either.
 const REVALUATION_ACCOUNTS: &[&str] = &[
     acc::REVALUATION_CAPITAL.code(),
     acc::NONCURRENT_ASSET_MARKDOWN.code(),
     acc::OTHER_INCOME_ITEMS.code(),
+    acc::IMPAIRMENT_LOSSES.code(),
+    acc::IMPAIRMENT_REVERSAL_INCOME.code(),
 ];
 
 /// The documents of `from..=to` that revalue non-current assets: those with an entry against
@@ -329,14 +322,15 @@ impl Report for AssetMovementReport {
         let org = p.org.id();
         let (from, to) = p.range()?;
         let data = asset_movement(ctx, &org, from, to)?;
+        let period = DrillPeriod { org, from, to };
         let columns = MovementRow::columns();
         let c = MovementRow::F;
         let mut result = ReportResult::new(
             "Рух необоротних активів",
             format!(
                 "з {} по {} (форма № 5, розділи I–II)",
-                kernel::format_date_ua(from),
-                kernel::format_date_ua(to)
+                module_sdk_ledger::kernel::format_date_ua(from),
+                module_sdk_ledger::kernel::format_date_ua(to)
             ),
             columns,
         );
@@ -358,19 +352,6 @@ impl Report for AssetMovementReport {
                 for (k, a) in v.values() {
                     row = put_value(row, k, a);
                 }
-                let card = |acc: &str| {
-                    Drill::report(
-                        "account_card",
-                        std_params(
-                            &org,
-                            from,
-                            to,
-                            serde_json::to_value(AccountCardDrill { account: acc })
-                                // saturate: a structure of ids, dates and texts always serializes
-                                .unwrap_or_default(),
-                        ),
-                    )
-                };
                 row = row.drill_cells(
                     &[
                         c.open_cost.name(),
@@ -379,7 +360,7 @@ impl Report for AssetMovementReport {
                         c.other_cost.name(),
                         c.close_cost.name(),
                     ],
-                    &card(account),
+                    &period.account_card(account, None)?,
                 );
                 let depr = if section == 1 {
                     acc::INTANGIBLE_ASSET_AMORTIZATION.code()
@@ -396,7 +377,7 @@ impl Report for AssetMovementReport {
                         c.other_depreciation.name(),
                         c.close_depreciation.name(),
                     ],
-                    &card(depr),
+                    &period.account_card(depr, None)?,
                 );
                 children.push(row);
             }

@@ -7,9 +7,9 @@
 //! counterparty or a date, or errors ([`crate::invoices::import`]).
 
 use crate::invoices::documents::IncomingTaxInvoice;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 
 use super::incoming_invoice_import::{IncomingImportInput, LABELS};
 use crate::invoices::import::{self, CheckResult};
@@ -24,9 +24,9 @@ impl Query for IncomingInvoiceCheck {
     const LABELS: &'static [(&'static str, &'static str)] = LABELS;
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["vat.incomingInvoice.import"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     /// The registered documents of the seller, its purchases of a window and the registrations
     /// that took them: a computation.
@@ -35,7 +35,7 @@ impl Query for IncomingInvoiceCheck {
     type Output = CheckResult;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(&self, input: IncomingImportInput, ctx: &ReadCtx<'_>) -> Result<CheckResult> {

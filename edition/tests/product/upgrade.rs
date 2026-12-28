@@ -31,9 +31,16 @@
 //!
 //! Two more tests run a demo database with volume of the previous release, closed up to its cutoff
 //! like the testers' databases: this build closes its months that became «потребує перезакриття»
-//! again with «Дозаповнити демо-дані» (with the server's re-closing off) and, on the stand
-//! ([`a_volume_base_is_closed_again_by_the_server_after_its_start`]), does so by itself after its
-//! start, without a client call.
+//! again with «Дозаповнити демо-дані» (with the server's check of them off) and, on the stand
+//! ([`a_volume_base_is_checked_by_the_server_after_its_start`]), checks them by itself after its
+//! start, without a client call: a month whose closing would come out other stays as it was closed.
+//!
+//! The files of the filed returns have a test of their own, without `upgrade.allow`
+//! ([`the_files_of_the_filed_returns_stay_byte_for_byte_after_the_upgrade`]): the demo databases
+//! only mark their returns as filed, so the main test sees no file.
+//!
+//! The codes typed in the column «VIN / IMEI» of 0.24 have a test of their own
+//! ([`the_codes_of_units_typed_in_024_stay_in_the_description_and_the_comment`]).
 //!
 //! A deliberate difference in the new release (a fixed report, a table rewritten by a data
 //! migration) is named in `upgrade.allow` next to this file, with its reason. The dumps of both
@@ -132,8 +139,8 @@ struct Server {
 
 /// The variables of this build that keep the closed months as they are after the start: the main
 /// test compares every row of the previous release, and the volume test closes them again with
-/// «Дозаповнити демо-дані» (for the server's own re-closing see
-/// [`a_volume_base_is_closed_again_by_the_server_after_its_start`]).
+/// «Дозаповнити демо-дані» (for the server's own check of them see
+/// [`a_volume_base_is_checked_by_the_server_after_its_start`]).
 const NO_RECLOSE: &[(&str, &str)] = &[("OBLIK_RECLOSE_AFTER_UPDATE", "0")];
 
 impl Server {
@@ -1383,13 +1390,17 @@ fn derived(table: &str) -> bool {
     table.starts_with("drv_") || matches!(table, "sys_core_change_seq" | "sqlite_sequence")
 }
 
-/// Whether a row records the program the database is current for.
+/// Whether a row records the program the database is current for: its revision, and the version of
+/// the chart of accounts in the caches, which every applied migration raises (`App::init`). The
+/// accounts themselves are compared with their table.
 fn of_the_program(table: &str, cols: &[String], row: &[String]) -> bool {
     table == "sys_core_base_meta"
-        && cols
-            .iter()
-            .position(|c| c == "key")
-            .is_some_and(|i| matches!(row[i].as_str(), "'revision'" | "'release'"))
+        && cols.iter().position(|c| c == "key").is_some_and(|i| {
+            matches!(
+                row[i].as_str(),
+                "'revision'" | "'chart_version'" | "'release'"
+            )
+        })
 }
 
 /// The tables whose changed rows are named by a column (`table <table> <value>`): the built-in norm
@@ -1611,13 +1622,15 @@ fn stale_as_before(
     let months_was = months_by_period(was);
     let mut now = now.clone();
     let mut restored = 0;
+    let mut checking = 0;
     for m in now["result"]["months"].as_array_mut().into_iter().flatten() {
         let period = str_of(&m["period"]);
         if became.contains(&format!("{org} {period}"))
             && let Some(w) = months_was.get(&period)
         {
             restored += 1;
-            for field in ["status", "note", "availableActions"] {
+            checking += i64::from(m["checking"] == true);
+            for field in ["status", "checking", "note", "availableActions"] {
                 restore(m, w, field);
             }
         }
@@ -1626,10 +1639,18 @@ fn stale_as_before(
         .pointer_mut("/result/counts")
         .and_then(Value::as_object_mut)
     {
-        for (field, by) in [("closed", restored), ("needsReclose", -restored)] {
+        for (field, by) in [
+            ("closed", restored),
+            ("needsReclose", checking - restored),
+            ("checking", -checking),
+        ] {
             if let Some(n) = counts.get(field).and_then(Value::as_i64) {
                 counts.insert(field.to_string(), json!(n + by));
             }
+        }
+        // The answer leaves this count out when it is zero.
+        if counts.get("checking") == Some(&json!(0)) {
+            counts.remove("checking");
         }
     }
     if became.iter().any(|b| org_of(&format!("- {b}")) == org) {
@@ -1739,8 +1760,8 @@ fn without_stale(key: &str, now: &Value, became: &BTreeSet<String>) -> Value {
 /// `stale norm <code> <period>`, which a line of `upgrade.allow` allows for a deliberate correction
 /// of a past value (the text of the reason is what the accountant sees: the norm, the day, both
 /// values, the source). A closing step this build added, corrected or removed is `stale step <code>
-/// <period>`, allowed the same way: the step is the change of the program, and the other tests hold
-/// that such months are current again. Other inputs give `stale inputs <period>`. A norm reason with
+/// <period>`, allowed the same way; the trial closing has run to its end by then
+/// ([`finish_trials`]), so the step changes what the month is closed with. Other inputs give `stale inputs <period>`. A norm reason with
 /// the same value before and after is a defect of the comparison, not a correction: it fails
 /// whatever `upgrade.allow` says.
 fn closed_months(s: &Server, b: &Base, before: &Answers, report: &mut Report) {
@@ -1748,6 +1769,9 @@ fn closed_months(s: &Server, b: &Base, before: &Answers, report: &mut Report) {
     let was_stale = stale_months(before);
     for (n, org) in b.orgs.iter().enumerate() {
         let o = format!("org{}", n + 1);
+        if let Err(why) = finish_trials(s, org) {
+            report.fail(t, &format!("closing.trial.step {o}"), why);
+        }
         // A task in parts: its result.
         let r = s.call_to_end("closing.impact.start", None, &json!({"org": org}));
         if r.get("error").is_some() {
@@ -1764,6 +1788,38 @@ fn closed_months(s: &Server, b: &Base, before: &Answers, report: &mut Report) {
                 continue;
             }
             stale_month(t, &period, &m["reasons"], report);
+        }
+    }
+}
+
+/// How long the trial closings of one organization may take ([`finish_trials`]).
+const TRIALS: Duration = Duration::from_secs(600);
+
+/// Runs the trial closing of the stale months of `org` to its end (`closing.trial.step` while it
+/// answers `more`): a month whose closing comes out the same is current again, so only a month that
+/// the release really changes is still stale. The server tries the same months in the background
+/// while the base is free; without this call the findings would depend on how far it has got.
+fn finish_trials(s: &Server, org: &str) -> Result<(), String> {
+    let until = Instant::now() + TRIALS;
+    loop {
+        let r = s.call("closing.trial.step", &json!({"org": org}));
+        // 1009 `GAVE_WAY`: a write waited for the base, nothing is written — the same month again.
+        let gave_way = r["error"]["code"] == 1009;
+        if !gave_way {
+            if r.get("error").is_some() {
+                return Err(r.to_string());
+            }
+            if r["result"]["more"] != true {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "the trial closings run longer than {TRIALS:?}: {r}"
+            ));
+        }
+        if gave_way {
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 }
@@ -2201,6 +2257,182 @@ fn a_base_of_the_previous_release_opens_with_its_data_unchanged() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The returns the accountant has filed
+
+/// The journal of submissions with the files of the exported returns.
+const FILED: &str = "pri_regforms_tax_submissions";
+
+/// The exported packages of a database: the main form, the period and the id of its submission.
+fn filed_packages(file: &Path) -> Vec<(String, String)> {
+    strings(
+        &read_only(file),
+        &format!(
+            "SELECT form || ' ' || period || ' ' || id FROM {FILED} WHERE origin = 'EXPORT' AND \
+             id = package_id ORDER BY seq"
+        ),
+    )
+    .into_iter()
+    .map(|row| {
+        let (name, id) = row.rsplit_once(' ').expect("a row of the journal");
+        (name.to_string(), id.to_string())
+    })
+    .collect()
+}
+
+/// Files the returns a demo database only marks as filed: the mark is taken off, the return is
+/// exported as the original one and accepted on the day of the mark, so the journal keeps its
+/// file. Returns the marked returns the organization does not file under that form (their preview
+/// is refused) and those exported already as annexes of another package.
+fn file_marked_returns(s: &Server, file: &Path) -> Vec<String> {
+    let marks = strings(
+        &read_only(file),
+        &format!(
+            "SELECT org || '|' || form || '|' || period || '|' || filed_on FROM {FILED} \
+             WHERE origin = 'MARK' ORDER BY seq"
+        ),
+    );
+    let mut without_file = Vec::new();
+    for mark in marks {
+        let [org, form, period, filed_on] = mark.split('|').collect::<Vec<_>>()[..] else {
+            panic!("{mark}");
+        };
+        s.ok(
+            "regforms.filing.set",
+            json!({"org": org, "form": form, "period": period, "filed": false}),
+        );
+        let package = json!({"org": org, "form": form, "period": period});
+        let look = s.call("regforms.preview", &package);
+        if look.get("error").is_some() {
+            assert_eq!(look["error"]["code"], 1001, "{mark}: {look:#}");
+            without_file.push(format!("{form} {period}"));
+            continue;
+        }
+        let mut export = package.clone();
+        export["confirmed"] = look["result"]["confirm"].clone();
+        if export["confirmed"].is_null() {
+            export["confirmed"] = json!([]);
+        }
+        let exported = s.call("regforms.export", &export);
+        if exported.get("error").is_some() {
+            assert_eq!(exported["error"]["code"], 1006, "{mark}: {exported:#}");
+            without_file.push(format!("{form} {period}"));
+            continue;
+        }
+        s.ok(
+            "regforms.submission.setStatus",
+            json!({"id": exported["result"]["packageId"], "status": "ACCEPTED",
+                   "filedOn": filed_on, "receipt": "9000000001"}),
+        );
+    }
+    without_file
+}
+
+/// The previous release files every return its demo databases mark as filed. After the upgrade,
+/// with the closed months checked by this build, the journal keeps every one byte for byte: the
+/// XML with its sums, its SHA-256, the status, the day and the receipt; and the accountant
+/// downloads the same file. No line of `upgrade.allow` applies here: what was filed never changes,
+/// while what the program would build now is the matter of the main test.
+#[test]
+#[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
+fn the_files_of_the_filed_returns_stay_byte_for_byte_after_the_upgrade() {
+    let work = tempfile::Builder::new()
+        .prefix("oblik-upgrade-filed-")
+        .tempdir()
+        .unwrap();
+    let home = work.path().join("home");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let download = |s: &Server, id: &str| s.ok("regforms.submission.download", json!({"id": id}));
+
+    let s = Server::start(&previous(), &data, &home, "previous-filed", &[]);
+    s.set_server_password();
+    let mut bases = Vec::new();
+    for template in TEMPLATES {
+        let created = s.ok(
+            "infobase.create",
+            s.as_server_admin(json!({"name": format!("Подані звіти {template}"),
+                   "template": template,
+                   "firstUser": {"name": ADMIN.0, "password": ADMIN.1}})),
+        );
+        let id = str_of(&created["id"]);
+        s.set_token(created["token"].as_str());
+        let file = data.join("bases").join(&id).join("oblik.db");
+        let without_file = file_marked_returns(&s, &file);
+        let given: Vec<(String, String, Value)> = filed_packages(&file)
+            .into_iter()
+            .map(|(name, id)| {
+                let answer = download(&s, &id);
+                (name, id, answer)
+            })
+            .collect();
+        assert!(!given.is_empty(), "{template}: no return is filed");
+        eprintln!(
+            "upgrade: {template}: {} filed packages; without a file of their own: {without_file:?}",
+            given.len()
+        );
+        bases.push((*template, id, file, given));
+    }
+    s.stop();
+    let journal = |file: &Path| -> Tables {
+        tables(file)
+            .into_iter()
+            .filter(|(name, _)| name == FILED)
+            .collect()
+    };
+    let before: Vec<Tables> = bases.iter().map(|(_, _, file, _)| journal(file)).collect();
+
+    // The closed months are tried by this build too: nothing it writes reaches a filed return.
+    let s = Server::start(&this_build(), &data, &home, "upgraded-filed", &[]);
+    let mut changed = Vec::new();
+    for (template, id, _, given) in &bases {
+        s.login_admin(id);
+        for org in s.ok("catalog.list", json!({"type": "organization"}))["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            finish_trials(&s, &str_of(&org["id"])).unwrap_or_else(|e| panic!("{template}: {e}"));
+        }
+        for (name, id, was) in given {
+            let now = download(&s, id);
+            for field in ["fileName", "base64"] {
+                if now[field] != was[field] {
+                    changed.push(format!("{template}: {name}: the downloaded {field}"));
+                }
+            }
+        }
+    }
+    s.stop();
+    for ((template, _, file, _), was) in bases.iter().zip(&before) {
+        let now = journal(file);
+        for (_, what) in kept(was, &now) {
+            changed.push(format!("{template}: {FILED}: {what:.300}"));
+        }
+        let of = |column: &str| {
+            now[FILED]
+                .cols
+                .iter()
+                .position(|c| c == column)
+                .unwrap_or_else(|| panic!("{FILED}.{column}"))
+        };
+        let (xml, sha256) = (of("xml"), of("sha256"));
+        let mut files = 0;
+        for row in now[FILED].rows.iter().filter(|r| r[xml] != "NULL") {
+            let bytes = hex::decode(row[xml].trim_start_matches("x'").trim_end_matches('\''));
+            let sum = hex::encode(Sha256::digest(bytes.expect("the bytes of the file")));
+            assert_eq!(row[sha256], format!("'{sum}'"), "{template}: the SHA-256");
+            files += 1;
+        }
+        eprintln!("upgrade: {template}: {files} files of the filed returns compared");
+    }
+    assert!(
+        changed.is_empty(),
+        "the upgrade changed the filed returns:\n{}",
+        changed.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // A demo database with volume: months closed up to the last whole one, and the seeding after the
 // upgrade
 
@@ -2215,15 +2447,26 @@ const VOLUME: (&str, &str, &str) = ("demo_trade", "2026-09-30", "2026-10-31");
 
 /// `period → status` for the months of `org` in the years of `years` (`closing.month.list`).
 fn month_statuses(s: &Server, org: &str, years: &[i32]) -> BTreeMap<String, String> {
+    // A month that the upgrade leaves as it was closed is told from one to be closed again.
+    let status = |m: &Value| {
+        if m["left"] == true {
+            LEFT.to_string()
+        } else {
+            str_of(&m["status"])
+        }
+    };
     let mut out = BTreeMap::new();
     for y in years {
         let r = s.ok("closing.month.list", json!({"org": org, "year": y}));
         for m in r["months"].as_array().into_iter().flatten() {
-            out.insert(str_of(&m["period"]), str_of(&m["status"]));
+            out.insert(str_of(&m["period"]), status(m));
         }
     }
     out
 }
+
+/// The status of a month that the upgrade leaves as it was closed ([`month_statuses`]).
+const LEFT: &str = "LEFT";
 
 /// The months up to `through` (`YYYY-MM`) that are not closed and current: a calendar month of a
 /// demo database is closed (or precedes the start of accounting) once it is whole.
@@ -2505,6 +2748,225 @@ fn vat_line(s: &Server, org: &str, period: &str, code: &str) -> f64 {
     }
 }
 
+/// The entries of a month as the ledger stores them: source, accounts, amount in kopecks; `steps`
+/// leaves only those of these closing steps.
+fn ledger_of_month(file: &Path, period: &str, steps: Option<&[&str]>) -> Vec<String> {
+    strings(
+        &read_only(file),
+        &format!(
+            "SELECT source || ' ' || COALESCE(dr_account, '-') || ' ' || \
+             COALESCE(cr_account, '-') || ' ' || amount FROM led_core_gl_entries \
+             WHERE date BETWEEN '{period}-01' AND '{}' ORDER BY 1",
+            last_day(period)
+        ),
+    )
+    .into_iter()
+    .filter(|e| steps.is_none_or(|s| s.iter().any(|s| e.starts_with(&format!("{s} ")))))
+    .collect()
+}
+
+/// The new closing steps and the changed reserve in a database of the previous release (НП(С)БО 10
+/// п. 8, 9; НП(С)БО 11 п. 13; НП(С)БО 16 п. 7, 8; НП(С)БО 6 п. 4): December closed by it stays as
+/// it was, the months after it are closed by the new rules, the amounts of the past year are named
+/// by a warning, and closing every month again makes no other entry.
+///
+/// A bill of 50 000,00 without a debtor of 01.12.2025; the policy: over 20 days — 40 %, each
+/// quarter. On 31.12.2025, 30 days: the previous release makes no reserve. On 31.03.2026:
+/// 50 000 × 40 % = 20 000,00, all of it belongs to 2025.
+/// A licence of 12 000,00 for 12 months from 01.12.2025, 1 000,00 a month: January writes off
+/// December and January, 2 000,00, of which 1 000,00 belongs to 2025; then 1 000,00 a month.
+/// A provision of 500,00 a month from 01.02.2026.
+#[test]
+#[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
+fn the_new_closing_steps_act_from_the_open_month_and_name_the_amounts_of_the_past_year() {
+    const STEPS: &[&str] = &[
+        "closing.deferrals",
+        "closing.doubtful_debts_reserve",
+        "closing.provisions",
+    ];
+    const PAST_YEAR: &str = "closing.past_year_amount";
+    const MONTHS: [&str; 4] = ["2025-12", "2026-01", "2026-02", "2026-03"];
+
+    let old = previous();
+    let work = tempfile::Builder::new()
+        .prefix("oblik-upgrade-closing-")
+        .tempdir()
+        .unwrap();
+    let home = work.path().join("home");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let s = Server::start(&old, &data, &home, "previous-closing", &[]);
+    let server_password = s.set_server_password();
+    let created = s.ok(
+        "infobase.create",
+        s.as_server_admin(json!({"name": "Нові кроки закриття", "template": "empty",
+               "firstUser": {"name": ADMIN.0, "password": ADMIN.1}})),
+    );
+    let id = str_of(&created["id"]);
+    let file = data.join("bases").join(&id).join("oblik.db");
+    s.set_token(created["token"].as_str());
+
+    let org = catalog_item(
+        &s,
+        "organization",
+        "ТОВ «Оновлення»",
+        json!({"kind": "LEGAL", "edrpou": "12345678", "vatPayer": false, "taxSystem": "GENERAL",
+               "reportingFramework": "FULL", "accountingStartDate": "2025-12-01"}),
+    );
+    let bank = catalog_item(
+        &s,
+        "bank_account",
+        "Поточний рахунок",
+        json!({"org": org, "iban": "UA933000010000026001000000001", "kind": "CURRENT"}),
+    );
+    let licence = catalog_item(&s, "deferral", "Ліцензія на рік", json!({"org": org}));
+    let expense = first_item(&s, "expense_item", |i| i["data"]["account"] == "92");
+    let set_policy = |s: &Server, from: &str, change: &dyn Fn(&mut Value)| {
+        let mut policy = s.ok("policy.get", json!({"org": org, "date": from}));
+        if let Some(p) = policy.as_object_mut() {
+            for k in ["validFrom", "org", "warnings"] {
+                p.remove(k);
+            }
+        }
+        change(&mut policy);
+        s.ok(
+            "policy.set",
+            json!({"org": org, "validFrom": from, "policy": policy}),
+        );
+    };
+    set_policy(&s, "2025-12-01", &|p| {
+        p["closing"]["doubtfulDebts"] = json!({"method": "AGING", "period": "QUARTER",
+            "accounts": ["34"], "agingBuckets": [{"overDays": 20, "rate": "0.4"}]});
+    });
+
+    let mut d = s.ok(
+        "doc.new",
+        json!({"type": "manual_operation", "org": org, "date": "2025-12-01"}),
+    );
+    d["comment"] = json!("Внесок, вексель і ліцензія");
+    d["tables"]["entries"] = json!([
+        {"dr": "311", "drSub1": bank, "cr": "401", "amount": "20000"},
+        {"dr": "341", "cr": "719", "amount": "50000"},
+        {"dr": "39", "drSub1": expense, "drSub2": licence, "cr": "311", "crSub1": bank,
+         "amount": "12000"},
+    ]);
+    let saved = s.ok("doc.save", json!({"doc": d, "post": true}));
+    assert_eq!(saved["status"], "POSTED", "previous: {saved:#}");
+
+    let close = |s: &Server, period: &str| {
+        let r = s.ok(
+            "closing.month.close",
+            json!({"org": org, "period": period, "lock": true}),
+        );
+        assert_eq!(r["closed"], true, "{}: {period}: {r:#}", s.name);
+        s.ok("closing.month.get", json!({"org": org, "period": period}))
+    };
+    close(&s, MONTHS[0]);
+    let december = ledger_of_month(&file, MONTHS[0], None);
+    assert_eq!(
+        ledger_of_month(&file, MONTHS[0], Some(STEPS)),
+        Vec::<String>::new(),
+        "the previous release has neither the steps nor the reserve"
+    );
+    s.stop();
+
+    let s = Server::start(&this_build(), &data, &home, "upgraded-closing", &[]);
+    if server_password {
+        s.use_server_password();
+    }
+    s.login_admin(&id);
+    let status = |s: &Server| {
+        month_statuses(s, &org, &[2025])
+            .remove(MONTHS[0])
+            .unwrap_or_default()
+    };
+    assert_eq!(status(&s), "CLOSED", "December after the upgrade");
+    assert_eq!(ledger_of_month(&file, MONTHS[0], None), december);
+
+    // The accountant fills the schedule and the account of the licence and names a provision: keys
+    // the previous release does not have.
+    let mut card = s.ok("catalog.get", json!({"type": "deferral", "id": licence}));
+    card["data"]["writeOffStart"] = json!("2025-12-01");
+    card["data"]["writeOffMonths"] = json!(12);
+    card["data"]["recognition"] = json!({"account": "92", "analytics": {"expense_item": expense}});
+    s.ok("catalog.save", json!({"type": "deferral", "item": card}));
+    set_policy(&s, "2026-02-01", &|p| {
+        p["closing"]["provisions"] = json!({"rules": [{"name": "Судові витрати", "provisionAccount": "474",
+            "expenseAccount": "949", "base": "FIXED", "amount": "500"}]});
+    });
+    assert_eq!(
+        status(&s),
+        "CLOSED",
+        "December after the card and the policy"
+    );
+
+    let past_year = |r: &Value, step: &str| {
+        r["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|x| x["code"] == step)
+            .flat_map(|x| x["diagnostics"].as_array().into_iter().flatten())
+            .find(|x| x["code"] == PAST_YEAR)
+            .map(|x| str_of(&x["message"]))
+            .unwrap_or_default()
+    };
+    let january = close(&s, MONTHS[1]);
+    let named = past_year(&january, "closing.deferrals");
+    assert!(
+        named.contains("1 000,00 грн належить до 2025 року"),
+        "January does not name the share of December: {january:#}"
+    );
+    close(&s, MONTHS[2]);
+    let march = close(&s, MONTHS[3]);
+    let named = past_year(&march, "closing.doubtful_debts_reserve");
+    assert!(
+        named.contains("20 000,00 грн належить до 2025 року"),
+        "March does not name the reserve of 2025: {march:#}"
+    );
+
+    let expected: [&[&str]; 3] = [
+        &["closing.deferrals 92 39 200000"],
+        &[
+            "closing.deferrals 92 39 100000",
+            "closing.provisions 949 474 50000",
+        ],
+        &[
+            "closing.deferrals 92 39 100000",
+            "closing.doubtful_debts_reserve 944 38 2000000",
+            "closing.provisions 949 474 50000",
+        ],
+    ];
+    let by_the_new_rules = |when: &str| {
+        for (period, entries) in MONTHS[1..].iter().zip(expected) {
+            assert_eq!(
+                ledger_of_month(&file, period, Some(STEPS)),
+                entries,
+                "{period} {when}"
+            );
+        }
+        assert_eq!(
+            ledger_of_month(&file, MONTHS[0], None),
+            december,
+            "December {when}"
+        );
+    };
+    by_the_new_rules("closed by this build");
+
+    // Every month again, that of the previous release too: it keeps the rule it was closed by.
+    for period in MONTHS.iter().rev() {
+        s.ok(
+            "closing.month.reopen",
+            json!({"org": org, "period": period, "reason": "Перевірка оновлення"}),
+        );
+    }
+    for period in MONTHS {
+        close(&s, period);
+    }
+    by_the_new_rules("closed again");
+    s.stop();
+}
+
 /// A closed month keeps the rule it was closed by (`engine::rule_start`): the supplier lowered the
 /// price, the adjustment is not registered, and the previous release closes the month, with line 15
 /// for such a decrease or without it (its version tells). This build leaves the month as it was
@@ -2653,19 +3115,644 @@ fn a_month_closed_by_the_previous_release_keeps_its_rule_and_does_not_stop_the_n
     s.stop();
 }
 
+/// The entries of a month as they are stored, without the technical ids: date, source, accounts,
+/// amount in kopecks and the amounts in currency.
+fn stored_entries(file: &Path, period: &str) -> Vec<String> {
+    strings(
+        &read_only(file),
+        &format!(
+            "SELECT date || ' ' || source || ' ' || COALESCE(dr_account, '-') || ' ' || \
+             COALESCE(cr_account, '-') || ' ' || amount || ' ' || COALESCE(dr_cur_amount, '-') || \
+             ' ' || COALESCE(cr_cur_amount, '-') FROM led_core_gl_entries \
+             WHERE date BETWEEN '{period}-01' AND '{}' ORDER BY 1",
+            last_day(period)
+        ),
+    )
+}
+
+/// `source dr cr amount` of the entries of a month a closing step made.
+fn closing_entries(file: &Path, period: &str, sources: &[&str]) -> Vec<String> {
+    stored_entries(file, period)
+        .iter()
+        .map(|e| e.split(' ').skip(1).take(4).collect::<Vec<_>>().join(" "))
+        .filter(|e| sources.iter().any(|s| e.starts_with(&format!("{s} "))))
+        .collect()
+}
+
+/// An open advance in euro and a loan of an individual in a database of the previous release
+/// (НП(С)БО 21 п. 6–8; ПКУ пп. 170.4.1, 170.4.3; п. 16-1 підрозд. 10 розд. XX): September closed by
+/// it stays as it was, October is closed by the new rules, and closing both again makes no other
+/// entry.
+///
+/// September, the previous release: 400,00 EUR × 45,00 = 18 000,00 issued, revalued whole at 45,80
+/// (+320,00); interest 500 000 × 12 % × 30 / 365 = 4 931,51 without taxes.
+/// October, this build: the report of 390,00 EUR — 390 × 45,00 = 17 550,00, the revaluation of the
+/// spent part reversed 390 × 0,80 = 312,00; 10,00 EUR left to return at 46,00: 460,00 − 458,00 =
+/// 2,00; interest 500 000 × 12 % × 31 / 365 = 5 095,89, ПДФО 18 % 917,26, military levy 5 % 254,79.
+#[test]
+#[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
+fn an_open_currency_advance_and_a_loan_of_an_individual_take_the_new_rules_from_the_open_month() {
+    const STEPS: &[&str] = &["fx_revaluation", "finance.interest"];
+    let old = previous();
+    let work = tempfile::Builder::new()
+        .prefix("oblik-upgrade-advance-loan-")
+        .tempdir()
+        .unwrap();
+    let home = work.path().join("home");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let s = Server::start(&old, &data, &home, "previous-advance-loan", &[]);
+    let server_password = s.set_server_password();
+    let created = s.ok(
+        "infobase.create",
+        s.as_server_admin(json!({"name": "Аванс і позика", "template": "empty",
+               "firstUser": {"name": ADMIN.0, "password": ADMIN.1}})),
+    );
+    let id = str_of(&created["id"]);
+    let file = data.join("bases").join(&id).join("oblik.db");
+    s.set_token(created["token"].as_str());
+    let org = catalog_item(
+        &s,
+        "organization",
+        "ТОВ «Оновлення»",
+        json!({"kind": "LEGAL", "edrpou": "12345678", "vatPayer": false,
+               "taxSystem": "GENERAL", "accountingStartDate": "2026-09-01"}),
+    );
+    let bank = catalog_item(
+        &s,
+        "bank_account",
+        "Поточний рахунок",
+        json!({"org": org, "iban": "UA933000010000026001000000001", "kind": "CURRENT"}),
+    );
+    let euro = first_item(&s, "currency", |i| i["code"] == "EUR");
+    let desk = catalog_item(
+        &s,
+        "cash_desk",
+        "Валютна каса",
+        json!({"org": org, "currency": euro}),
+    );
+    let person = catalog_item(
+        &s,
+        "employee",
+        "Петренко Петро Петрович",
+        json!({"org": org, "rnokpp": "3000000207"}),
+    );
+    let founder = catalog_item(
+        &s,
+        "counterparty",
+        "Коваленко Ірина Василівна",
+        json!({"kind": "PERSON", "edrpou": "3033344450"}),
+    );
+    let loan = catalog_item(
+        &s,
+        "contract",
+        "Договір позики № П-3",
+        json!({"org": org, "counterparty": founder, "kind": "OTHER", "activity": "FINANCING",
+               "finKind": "LOAN_RECEIVED", "account": "505", "principal": "500000", "rate": "12",
+               "dayCount": "ACT_365", "startDate": "2026-09-01", "maturityDate": "2028-09-01",
+               "scheduleMethod": "BULLET", "paymentDay": 1, "firstPaymentDate": "2026-10-01"}),
+    );
+    for (date, rate) in [
+        ("2026-09-01", "45.00"),
+        ("2026-09-30", "45.80"),
+        ("2026-10-31", "46.00"),
+    ] {
+        s.ok(
+            "rates.set",
+            json!({"currency": "EUR", "date": date, "rate": rate}),
+        );
+    }
+    post_doc(
+        &s,
+        &org,
+        ("cash.bank_receipt", "2026-09-01"),
+        None,
+        &json!({"bankAccount": bank, "operation": "LOAN", "counterparty": founder,
+                "contract": loan, "amount": "500000"}),
+        json!({}),
+    );
+    post_doc(
+        &s,
+        &org,
+        ("cash.receipt", "2026-09-01"),
+        None,
+        &json!({"cashDesk": desk, "operation": "OTHER", "corrAccount": "719", "amount": "400"}),
+        json!({}),
+    );
+    post_doc(
+        &s,
+        &org,
+        ("cash.expense", "2026-09-02"),
+        None,
+        &json!({"cashDesk": desk, "operation": "ACCOUNTABLE_ISSUE", "employee": person,
+                "amount": "400"}),
+        json!({}),
+    );
+    let close = |s: &Server, period: &str| {
+        let r = s.ok(
+            "closing.month.close",
+            json!({"org": org, "period": period, "lock": true}),
+        );
+        assert_eq!(r["closed"], true, "{}: {period}: {r:#}", s.name);
+    };
+    let reopen = |s: &Server, period: &str| {
+        s.ok(
+            "closing.month.reopen",
+            json!({"org": org, "period": period, "reason": "Перевірка оновлення"}),
+        );
+    };
+    close(&s, "2026-09");
+    let september = stored_entries(&file, "2026-09");
+    assert_eq!(
+        closing_entries(&file, "2026-09", STEPS),
+        [
+            "finance.interest 952 684 493151",
+            "fx_revaluation 372 714 32000"
+        ],
+        "the previous release closed September by the earlier rules"
+    );
+    s.stop();
+
+    let s = Server::start(&this_build(), &data, &home, "upgraded-advance-loan", &[]);
+    if server_password {
+        s.use_server_password();
+    }
+    s.login_admin(&id);
+    let status = |s: &Server, period: &str| {
+        month_statuses(s, &org, &[2026])
+            .remove(period)
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        status(&s, "2026-09"),
+        "CLOSED",
+        "September after the upgrade"
+    );
+    assert_eq!(stored_entries(&file, "2026-09"), september);
+
+    let report = post_doc(
+        &s,
+        &org,
+        ("cash.advance_report", "2026-10-06"),
+        None,
+        &json!({"employee": person, "currency": euro, "purpose": "Виставка"}),
+        json!({"expenses": [{"description": "Готель", "expense": {"account": "92"},
+                             "amountCur": "390"}]}),
+    );
+    let of_report = strings(
+        &read_only(&file),
+        "SELECT dr_account || ' ' || cr_account || ' ' || amount FROM led_core_gl_entries \
+         WHERE date = '2026-10-06' AND amount <> 0 ORDER BY 1",
+    );
+    assert_eq!(
+        of_report,
+        ["372 714 -31200", "92 372 1755000"],
+        "the entries of the report {report}"
+    );
+    close(&s, "2026-10");
+    let october = stored_entries(&file, "2026-10");
+    assert_eq!(
+        closing_entries(&file, "2026-10", STEPS),
+        [
+            "finance.interest 684 641 91726",
+            "finance.interest 684 642 25479",
+            "finance.interest 952 684 509589",
+            "fx_revaluation 372 714 200"
+        ],
+        "October is closed by the new rules"
+    );
+    assert_eq!(stored_entries(&file, "2026-09"), september);
+
+    // Closing again: the open month alone, then the month of the previous release too.
+    reopen(&s, "2026-10");
+    close(&s, "2026-10");
+    assert_eq!(stored_entries(&file, "2026-10"), october, "October again");
+    reopen(&s, "2026-10");
+    reopen(&s, "2026-09");
+    close(&s, "2026-09");
+    close(&s, "2026-10");
+    assert_eq!(
+        stored_entries(&file, "2026-09"),
+        september,
+        "September closed again by this build"
+    );
+    assert_eq!(stored_entries(&file, "2026-10"), october);
+    s.stop();
+}
+
+/// The codes typed in the column «VIN / IMEI» of 0.24, which this build does not have: the tax
+/// invoice keeps them in the description of its row, so its file for ЄРПН is the same; the sale, in
+/// its comment. The documents open, are posted again (a registered tax invoice too) and are copied,
+/// and the control finds nothing in them.
+///
+/// The file of a registered adjustment stays too: the description typed in its row reaches the new
+/// row only in an adjustment saved by this build.
+///
+/// Two phones of 12 000,00 with VAT on 15.01.2027: 20 000,00 and the VAT 4 000,00.
+#[test]
+#[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
+fn the_codes_of_units_typed_in_024_stay_in_the_description_and_the_comment() {
+    const CODES: &str = "490154203237518, 352099001761481";
+    const RULE: &str = "vat_imei_per_unit_rule";
+    let old = previous();
+    if !matches!(release_of(&old), (0, 24, _)) {
+        eprintln!("only 0.24 has the column");
+        return;
+    }
+    let work = tempfile::Builder::new()
+        .prefix("oblik-upgrade-codes-")
+        .tempdir()
+        .unwrap();
+    let home = work.path().join("home");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let s = Server::start(&old, &data, &home, "previous-codes", &[]);
+    let server_password = s.set_server_password();
+    let created = s.ok(
+        "infobase.create",
+        s.as_server_admin(json!({"name": "Коди одиниць", "template": "empty",
+               "firstUser": {"name": ADMIN.0, "password": ADMIN.1}})),
+    );
+    let id = str_of(&created["id"]);
+    let file = data.join("bases").join(&id).join("oblik.db");
+    s.set_token(created["token"].as_str());
+
+    let office = first_item(&s, "tax_office", |_| true);
+    let pieces = first_item(&s, "unit", |i| i["name"] == "шт");
+    let org = catalog_item(
+        &s,
+        "organization",
+        "ТОВ «Оновлення»",
+        json!({"kind": "LEGAL", "edrpou": "12345678", "ipn": "123456780001", "vatPayer": true,
+               "taxSystem": "GENERAL", "accountingStartDate": "2027-01-01", "taxOffice": office,
+               "address": "м. Київ, вул. Прикладна, буд. 1", "directorName": "Іван ПЕТРЕНКО",
+               "directorRnokpp": "1234567890"}),
+    );
+    // The registration is entered as M.E.Doc shows it, so no limit of the VAT account is needed.
+    let mut policy = s.ok("policy.get", json!({"org": org}));
+    policy["vat"]["erpnExternal"] = json!(true);
+    s.ok(
+        "policy.set",
+        json!({"org": org, "validFrom": "2027-01-01", "policy": policy}),
+    );
+    let register = |id: &str, date: &str, number: &str| {
+        let done = s.ok(
+            "vat.erpn.record",
+            json!({"id": id, "date": date, "regNumber": number}),
+        );
+        assert_eq!(done["status"], "REGISTERED", "{done:#}");
+    };
+    let buyer = catalog_item(
+        &s,
+        "counterparty",
+        "ТОВ «Покупець»",
+        json!({"kind": "LEGAL", "edrpou": "41000013", "ipn": "410000130001", "vatPayer": true}),
+    );
+    let contract = catalog_item(
+        &s,
+        "contract",
+        "Договір поставки",
+        json!({"org": org, "counterparty": buyer, "kind": "SALE"}),
+    );
+    let warehouse = catalog_item(
+        &s,
+        "warehouse",
+        "Основний склад",
+        json!({"kind": "WHOLESALE"}),
+    );
+    let phone = catalog_item(
+        &s,
+        "item",
+        "Смартфон «Альфа»",
+        json!({"kind": "GOODS", "unit": pieces, "vatRate": "20", "uktzed": "8517130000",
+               "imeiPerUnit": 1}),
+    );
+    let mut stock = s.ok(
+        "doc.new",
+        json!({"type": "manual_operation", "org": org, "date": "2027-01-04"}),
+    );
+    stock["comment"] = json!("Залишок телефонів");
+    stock["tables"]["entries"] = json!([{"dr": "281", "drSub1": phone, "drSub2": warehouse,
+                                         "qty": "2", "cr": "401", "amount": "16000"}]);
+    let stock = s.ok("doc.save", json!({"doc": stock, "post": true}));
+    assert_eq!(stock["status"], "POSTED", "{stock:#}");
+    let sale = post_doc(
+        &s,
+        &org,
+        ("trade.sales_invoice", "2027-01-15"),
+        None,
+        &json!({"counterparty": buyer, "contract": contract, "warehouse": warehouse}),
+        json!({"goods": [{"item": phone, "qty": "2", "price": "12000", "unitCodes": CODES}]}),
+    );
+    let generated = s.ok(
+        "vat.taxInvoice.generate",
+        json!({"org": org, "period": "2027-01", "post": true}),
+    );
+    let invoice = str_of(&generated["created"][0]["id"]);
+    let xml = |s: &Server| {
+        let r = s.ok(
+            "regforms.preview",
+            json!({"org": org, "form": "J1201016", "period": "2027-01", "document": invoice}),
+        );
+        without_program_version(&str_of(&r["files"][0]["xml"]))
+    };
+    let sent = xml(&s);
+    assert!(
+        sent.contains(&format!("Смартфон «Альфа»; IMEI: {CODES}")),
+        "{sent}"
+    );
+    register(&invoice, "2027-01-16", "9000000001");
+    // One phone is returned; the description typed in the adjustment did not reach the file of 0.24.
+    let new_return = s.ok(
+        "doc.new",
+        json!({"type": "trade.customer_return", "org": org, "date": "2027-02-02", "basedOn": sale}),
+    );
+    let mut new_return = new_return.get("doc").cloned().unwrap_or(new_return);
+    new_return["tables"]["goods"][0]["qty"] = json!("1");
+    let posted = s.ok("doc.save", json!({"doc": new_return, "post": true}));
+    assert_eq!(posted["status"], "POSTED", "{posted:#}");
+    let generated = s.ok(
+        "vat.taxInvoice.generate",
+        json!({"org": org, "period": "2027-02", "post": true}),
+    );
+    let adjustment = str_of(&generated["created"][0]["id"]);
+    let mut typed = s.ok("doc.get", json!({"id": adjustment}));
+    typed["tables"]["goods"][0]["description"] = json!("Смартфон «Альфа», повернення");
+    typed["tables"]["goods"][0]["manualFields"] = json!(["description"]);
+    let typed = s.ok("doc.save", json!({"doc": typed, "post": true}));
+    assert_eq!(typed["status"], "POSTED", "{typed:#}");
+    let adjustment_xml = |s: &Server| {
+        let r = s.ok(
+            "regforms.preview",
+            json!({"org": org, "form": "J1201216", "period": "2027-02", "document": adjustment}),
+        );
+        without_program_version(&str_of(&r["files"][0]["xml"]))
+    };
+    let adjustment_sent = adjustment_xml(&s);
+    assert!(!adjustment_sent.contains("повернення"), "{adjustment_sent}");
+    register(&adjustment, "2027-02-03", "9000000002");
+    // The accountant's own version of the rule about the codes, which this build does not have.
+    s.ok(
+        "norms.versions.set",
+        json!({"code": RULE, "validFrom": "2027-03-01", "value": "ALL_EXPECTED",
+               "note": "Перевірка оновлення"}),
+    );
+    let entries = stored_entries(&file, "2027-01");
+    s.stop();
+
+    let s = Server::start(&this_build(), &data, &home, "upgraded-codes", &[]);
+    if server_password {
+        s.use_server_password();
+    }
+    s.login_admin(&id);
+    let get = |id: &str| s.ok("doc.get", json!({"id": id}));
+    let of_sale = get(&sale);
+    assert_eq!(
+        of_sale["comment"],
+        format!("Товари, рядок 1: IMEI: {CODES}"),
+        "{of_sale:#}"
+    );
+    let of_invoice = get(&invoice);
+    let row = &of_invoice["tables"]["goods"][0];
+    assert_eq!(
+        row["description"],
+        format!("Смартфон «Альфа»; IMEI: {CODES}"),
+        "{of_invoice:#}"
+    );
+    assert_eq!(xml(&s), sent, "the file for ЄРПН is the same");
+    assert_eq!(adjustment_xml(&s), adjustment_sent, "and of the adjustment");
+    let of_adjustment = get(&adjustment);
+    let again = s.ok("doc.save", json!({"doc": of_adjustment, "post": true}));
+    assert_eq!(again["status"], "POSTED", "the adjustment again: {again:#}");
+    assert_eq!(adjustment_xml(&s), adjustment_sent, "posted again");
+    for (what, doc) in [("the sale", &of_sale), ("the tax invoice", &of_invoice)] {
+        assert!(!doc.to_string().contains("unitCodes"), "{what}: {doc:#}");
+        let again = s.ok("doc.save", json!({"doc": doc, "post": true}));
+        assert_eq!(again["status"], "POSTED", "{what} again: {again:#}");
+    }
+    assert_eq!(get(&sale)["comment"], of_sale["comment"]);
+    assert_eq!(
+        get(&invoice)["tables"]["goods"][0]["description"],
+        row["description"]
+    );
+    assert_eq!(stored_entries(&file, "2027-01"), entries);
+
+    assert_eq!(
+        strings(
+            &read_only(&file),
+            &format!(
+                "SELECT valid_from || ' ' || value FROM pri_core_norm_versions \
+                 WHERE code = '{RULE}'"
+            ),
+        ),
+        ["2027-03-01 ALL_EXPECTED"],
+        "what the accountant entered stays, the built-in version is gone"
+    );
+    let norms = s.ok("norms.list", json!({}));
+    assert!(!norms.to_string().contains(RULE), "{norms:#}");
+
+    let copy = s.ok("doc.copy", json!({"id": sale}));
+    let copy = copy.get("doc").cloned().unwrap_or(copy);
+    let saved = s.ok("doc.save", json!({"doc": copy, "post": false}));
+    assert_eq!(saved["status"], "DRAFT", "the copy: {saved:#}");
+
+    let mut card = s.ok("catalog.get", json!({"type": "item", "id": phone}));
+    assert!(card["data"].get("imeiPerUnit").is_none(), "{card:#}");
+    card["name"] = json!("Смартфон «Альфа» 128 ГБ");
+    s.ok("catalog.save", json!({"type": "item", "item": card}));
+
+    // The versions written by 0.24 restored: their codes go the same way, nothing typed is lost.
+    let restore = |id: &str| {
+        let now = get(id);
+        s.ok(
+            "doc.version.restore",
+            json!({"id": id, "version": 1, "expectedVersion": now["version"]}),
+        );
+        get(id)
+    };
+    assert_eq!(restore(&sale)["comment"], of_sale["comment"], "restored");
+    assert_eq!(
+        restore(&invoice)["tables"]["goods"][0]["description"],
+        row["description"],
+        "restored"
+    );
+    assert_eq!(xml(&s), sent, "the file of the restored tax invoice");
+    let now = s.ok("catalog.get", json!({"type": "item", "id": phone}));
+    s.ok(
+        "catalog.version.restore",
+        json!({"id": phone, "version": 1, "expectedVersion": now["version"]}),
+    );
+    let card = s.ok("catalog.get", json!({"type": "item", "id": phone}));
+    assert_eq!(card["name"], "Смартфон «Альфа»", "{card:#}");
+    assert!(card["data"].get("imeiPerUnit").is_none(), "{card:#}");
+
+    let control = s.call_to_end("integrity.start", None, &json!({"org": org}));
+    let found = findings("integrity.start", &control["result"]);
+    assert!(
+        found.iter().all(|f| !f.contains("body_matches_structure")),
+        "{found:#?}"
+    );
+    s.stop();
+}
+
+/// «Додаткові витрати на придбання» written by the previous release have neither the currency nor
+/// the place of supply of the service: this build opens them and posts them again with the same
+/// entries (a delivery with VAT, a service of a nonresident by a contract in hryvnias, a correction
+/// sheet of the customs).
+#[test]
+#[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
+fn additional_costs_of_an_earlier_release_are_posted_again_with_the_same_entries() {
+    let old = previous();
+    let work = tempfile::Builder::new()
+        .prefix("oblik-upgrade-costs-")
+        .tempdir()
+        .unwrap();
+    let home = work.path().join("home");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    let s = Server::start(&old, &data, &home, "previous-costs", &[]);
+    let server_password = s.set_server_password();
+    let created = s.ok(
+        "infobase.create",
+        s.as_server_admin(json!({"name": "Витрати на придбання", "template": "empty",
+               "firstUser": {"name": ADMIN.0, "password": ADMIN.1}})),
+    );
+    let id = str_of(&created["id"]);
+    let file = data.join("bases").join(&id).join("oblik.db");
+    s.set_token(created["token"].as_str());
+
+    let pieces = first_item(&s, "unit", |i| i["name"] == "шт");
+    let org = catalog_item(
+        &s,
+        "organization",
+        "ТОВ «Оновлення»",
+        json!({"kind": "LEGAL", "edrpou": "12345678", "ipn": "123456780001", "vatPayer": true,
+               "taxSystem": "GENERAL", "accountingStartDate": "2027-01-01"}),
+    );
+    let party = |name: &str, data: Value| {
+        let party = catalog_item(&s, "counterparty", name, data);
+        let contract = catalog_item(
+            &s,
+            "contract",
+            "Договір",
+            json!({"org": org, "counterparty": party, "kind": "PURCHASE"}),
+        );
+        json!({"counterparty": party, "contract": contract})
+    };
+    let resident = |code: &str| json!({"kind": "LEGAL", "edrpou": code, "ipn": format!("{code}0001"), "vatPayer": true});
+    let seller = party("ТОВ «Постачальник»", resident("41000013"));
+    let carrier = party("ТОВ «Перевізник»", resident("42000008"));
+    let customs = party("Митниця", resident("43000003"));
+    let foreign = party("Example Freight Ltd", json!({"kind": "NONRESIDENT"}));
+    let warehouse = catalog_item(
+        &s,
+        "warehouse",
+        "Основний склад",
+        json!({"kind": "WHOLESALE"}),
+    );
+    let vase = catalog_item(
+        &s,
+        "item",
+        "Ваза",
+        json!({"kind": "GOODS", "unit": pieces, "vatRate": "20"}),
+    );
+    let mut header = seller.clone();
+    header["warehouse"] = json!(warehouse);
+    let receipt = post_doc(
+        &s,
+        &org,
+        ("trade.purchase_receipt", "2027-01-11"),
+        None,
+        &header,
+        json!({"goods": [{"item": vase, "qty": "100", "price": "300"}]}),
+    );
+    let costs = |of: &Value, more: &Value| {
+        let mut header = of.clone();
+        for (k, v) in more.as_object().into_iter().flatten() {
+            header[k] = v.clone();
+        }
+        post_doc(
+            &s,
+            &org,
+            ("trade.additional_costs", "2027-01-15"),
+            Some(&receipt),
+            &header,
+            json!({}),
+        )
+    };
+    let documents = [
+        costs(&carrier, &json!({"amount": "1000", "vatRate": "20"})),
+        costs(&foreign, &json!({"amount": "700"})),
+        costs(
+            &customs,
+            &json!({"kind": "CUSTOMS", "amount": "50", "vatRate": "20", "vatBase": "1050",
+                    "declarationNumber": "27UA1001500004151A"}),
+        ),
+    ];
+    let entries = stored_entries(&file, "2027-01");
+    let printed = |s: &Server| documents.each_ref().map(|id| printed_forms(s, id));
+    let forms = printed(&s);
+    s.stop();
+
+    let s = Server::start(&this_build(), &data, &home, "upgraded-costs", &[]);
+    if server_password {
+        s.use_server_password();
+    }
+    s.login_admin(&id);
+    assert_eq!(printed(&s), forms, "printed by this build");
+    for id in &documents {
+        let doc = s.ok("doc.get", json!({"id": id}));
+        for new in [
+            "currency",
+            "serviceKind",
+            "supplyPlaceAbroad",
+            "serviceItem",
+        ] {
+            assert!(doc["header"].get(new).is_none(), "{new}: {doc:#}");
+        }
+        s.ok("doc.unpost", json!({"id": id}));
+        let again = s.ok("doc.post", json!({"id": id}));
+        assert_eq!(again["status"], "POSTED", "{again:#}");
+    }
+    assert_eq!(stored_entries(&file, "2027-01"), entries, "posted again");
+
+    // Saved from the form: the fields of this build are filled, the entries are the same.
+    for id in &documents {
+        let doc = s.ok("doc.get", json!({"id": id}));
+        let again = s.ok("doc.save", json!({"doc": doc, "post": true}));
+        assert_eq!(again["status"], "POSTED", "{again:#}");
+    }
+    assert_eq!(stored_entries(&file, "2027-01"), entries, "saved again");
+    s.stop();
+}
+
+/// The text of every print form of a document, by the code of the form.
+fn printed_forms(s: &Server, document: &str) -> BTreeMap<String, String> {
+    let forms = s.ok("print.form.list", json!({"document": document}));
+    let mut out = BTreeMap::new();
+    for form in forms.as_array().into_iter().flatten() {
+        let code = str_of(&form["code"]);
+        let printed = s.ok("print.document", json!({"id": document, "form": code}));
+        out.insert(code, text_of(Kind::Print, &printed));
+    }
+    assert!(!out.is_empty(), "{document} has no print form");
+    out
+}
+
 /// The test stand after an upgrade (accountants do not notice that the databases are upgraded):
 /// this build's `ledgerd serve --data-dir`, with `OBLIK_RECLOSE_AFTER_UPDATE=1`, starts on the
 /// previous release's data directory. **Without any client call** (only `GET /health` is polled
-/// until `upgrade.running` is `false`), the database is upgraded and its closed months that became
-/// «потребує перезакриття» are closed again: every whole month up to the cutoff is «Закритий», the
-/// database list does not offer «Дозаповнити демо-дані», the server journal records both, and the
-/// next calendar month (October 2026) closes. If the previous release's database is already current
+/// until `upgrade.running` is `false`), the database is upgraded and its closed months are checked:
+/// every whole month up to the cutoff is closed and current or stays as it was closed, no month is
+/// closed again, the server journal records the upgrade and the months left, and the next calendar
+/// month (October 2026) closes; the database list offers «Дозаповнити демо-дані» only when a month
+/// is left. If the previous release's database is already current
 /// for this build ([`current_for_this_build`]: it stores the revision of this build), the server
 /// must leave it as it is (no upgrade, no re-closing, nothing in the journal), and
 /// everything else still holds.
 #[test]
 #[ignore = "needs the binary of the previous release: OBLIK_UPGRADE_FROM_BIN"]
-fn a_volume_base_is_closed_again_by_the_server_after_its_start() {
+fn a_volume_base_is_checked_by_the_server_after_its_start() {
     let VolumeBase {
         _work,
         home,
@@ -2729,25 +3816,28 @@ fn a_volume_base_is_closed_again_by_the_server_after_its_start() {
         .as_array()
         .map(Vec::len)
         .unwrap_or_default();
-    if base["upgrade"]["left"]
+    let left = base["upgrade"]["left"]
         .as_array()
-        .is_some_and(|l| !l.is_empty())
-    {
+        .is_some_and(|l| !l.is_empty());
+    if reclosed > 0 {
         failures.push(format!(
-            "{template}: the server left months that need a re-closing: {}",
+            "{template}: the server closed months again by itself: {}",
             base["upgrade"]
         ));
     }
-    if base["seeding"]["complete"] != true {
+    if (base["seeding"]["complete"] == true) == left {
         failures.push(format!(
-            "{template}: the list of the bases offers «Дозаповнити демо-дані» after the server \
-             closed the months again: {}",
-            base["seeding"]
+            "{template}: the list of the bases offers «Дозаповнити демо-дані» if and only if a \
+             month is left: {} {}",
+            base["seeding"], base["upgrade"]
         ));
     }
-    // Every whole month is closed and current.
+    // Every whole month is closed and current, or stays as it was closed.
     s.login_admin(&id);
-    let after = month_statuses(&s, &org, &VOLUME_YEARS);
+    let after: BTreeMap<String, String> = month_statuses(&s, &org, &VOLUME_YEARS)
+        .into_iter()
+        .map(|(p, st)| (p, if st == LEFT { "CLOSED".into() } else { st }))
+        .collect();
     for m in not_closed(&after, &cutoff[..7]) {
         failures.push(format!(
             "{template}: after the start of the server the month is not closed and current: {m}"
@@ -2774,11 +3864,11 @@ fn a_volume_base_is_closed_again_by_the_server_after_its_start() {
             .filter(|r| r["baseId"] == json!(id))
             .map(|r| str_of(&r["action"]))
             .collect();
-        // The upgrade is recorded if the database was not current, and the re-closing if the server
-        // closed months again: a release whose new migration changes no value that a closed month
-        // read (engine_e8_006 removes a key nobody reads) upgrades the database and leaves every
-        // month closed and current, with nothing to close again.
-        for (a, wanted) in [("BASE_UPGRADED", !current), ("BASE_RECLOSED", reclosed > 0)] {
+        // The upgrade is recorded if the database was not current, and the check of the months if
+        // it left some: a release whose new migration changes no value that a closed month read
+        // (engine_e8_006 removes a key nobody reads) upgrades the database and leaves every month
+        // current, with nothing to say.
+        for (a, wanted) in [("BASE_UPGRADED", !current), ("BASE_RECLOSED", left)] {
             let has = actions.iter().any(|x| x == a);
             if current && has {
                 failures.push(format!(
@@ -2791,8 +3881,7 @@ fn a_volume_base_is_closed_again_by_the_server_after_its_start() {
                 ));
             } else if !wanted && has {
                 failures.push(format!(
-                    "{template}: the server closed no month again, yet its journal has {a}: \
-                     {journal:.600}"
+                    "{template}: the server left no month, yet its journal has {a}: {journal:.600}"
                 ));
             }
         }
@@ -2822,8 +3911,9 @@ fn a_volume_base_is_closed_again_by_the_server_after_its_start() {
         );
     } else {
         eprintln!(
-            "upgrade: ok — {template} with volume: the server closed {reclosed} months again \
-             after its start without a call of a client ({waited:.0?}), October closed ({:.0?})",
+            "upgrade: ok — {template} with volume: the server checked the months after its start \
+             without a call of a client ({waited:.0?}; months left: {left}), October closed \
+             ({:.0?})",
             started.elapsed()
         );
     }

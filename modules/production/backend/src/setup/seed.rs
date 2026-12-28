@@ -7,11 +7,11 @@
 //! (`ArticleAttrsOfExpenseItem::fill`), whichever seeder creates it first, so the database does not
 //! depend on the order of the modules (D12).
 
-use engine::acc::{self, ChartAccount};
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind};
-use engine::kinds::{Division, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind};
+use module_sdk_ledger::kinds::{Division, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
+use module_sdk_ledger::{acc, acc::ChartAccount};
 
 use crate::model::articles::{code, default_attrs, write};
 
@@ -19,7 +19,7 @@ use crate::model::articles::{code, default_attrs, write};
 /// 80–84, the accounts with the subconto «стаття витрат», «підрозділ»). Every item the module seeds
 /// names one: if it were blank, an expense posted with the item that bypasses the stocks (energy
 /// from a supplier, Кт 631) would go to 84 under the scheme «Класи 8 і 9»
-/// (`engine::costs::cost_element`), regardless of the article's element.
+/// (`module_sdk_ledger::costs::cost_element`), regardless of the article's element.
 type ElementAccount = ChartAccount<(Option<ExpenseItem>, Option<Division>)>;
 
 /// Expense items that the module seeds: `(code, name, element)`, all on 23, kind direct. The
@@ -89,7 +89,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
             data.write(f.kind, ExpenseKind::Direct);
             data.write(f.cost_element, element.account());
             write(&mut data, default_attrs(c));
-            engine::seeding::ensure_catalog_item(
+            module_sdk_ledger::seeding::ensure_catalog_item(
                 ctx,
                 ExpenseItem::CODE,
                 c,
@@ -126,7 +126,8 @@ mod tests {
     /// its costing article: one element, declared on the core's card.
     #[test]
     fn seeded_elements_match_the_articles() {
-        let chart = engine::Chart::from_accounts(engine::accounts::chart_291());
+        let chart =
+            module_sdk_ledger::Chart::from_accounts(module_sdk_ledger::accounts::chart_291());
         for (c, name, element) in SEEDED {
             let e = element.code();
             assert!(chart.is_leaf(e), "{name}: {e} is not a leaf");

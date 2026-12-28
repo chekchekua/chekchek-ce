@@ -7,16 +7,17 @@
 //! * `held`: held for sale (П(С)БО 27): out of use, still on the balance sheet;
 //! * `disposed`: disposed of.
 //!
-//! The argument is the list of states, or `{"states": [..], "on": "YYYY-MM-DD"}`. The state is
-//! taken at the start of the day (`on`, else the date of the form), so a document reposted later
-//! still sees the state before its own movements. Without a date the current state is used.
+//! The argument is the list of states, or `{"states": [..], "on": "YYYY-MM-DD"}`. An asset fits if
+//! it is in one of the states at the start or at the end of the day (`on`, else the date of the
+//! form): a document reposted later still sees the state before its own movements, and an asset
+//! commissioned today can be transferred today. Without a date the current state is used.
 
 use std::collections::HashSet;
 
-use engine::app::{ChoicePredicateLabels, ChoicePredicates, PredicateLabels};
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref};
+use module_sdk_ledger::app::{ChoicePredicateLabels, ChoicePredicates, PredicateLabels};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref};
 
 use crate::model::catalogs::fixed_asset::CATALOG;
 use crate::queries::state::{self, Usage};
@@ -78,7 +79,7 @@ fn parse_arg(arg: &Value) -> (Vec<String>, Option<Date>) {
             o.get("on")
                 .and_then(Value::as_str)
                 // saturate: a choice without a date (or with a malformed one) is not limited by a date
-                .and_then(|s| kernel::parse_date(s).ok()),
+                .and_then(|s| module_sdk_ledger::kernel::parse_date(s).ok()),
         ),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
             (list(arg), None)
@@ -86,22 +87,41 @@ fn parse_arg(arg: &Value) -> (Vec<String>, Option<Date>) {
     }
 }
 
-/// The assets of `org` whose state at the start of `on` (now, if there is no date) is one of
-/// `states`.
+/// Whether the asset is in one of `states` on the day `on`: at its start or at its end (now, if
+/// there is no date).
+fn in_states_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    asset: Ref<FixedAsset>,
+    states: &[String],
+    on: Option<Date>,
+) -> Result<bool> {
+    let moments = match on {
+        Some(d) => vec![MomentBound::start_of_day(d), MomentBound::end_of_day(d)],
+        None => vec![state::far_future()],
+    };
+    for at in moments {
+        let code = state_of(&state::usage(ctx, org, asset, at)?).code();
+        if states.iter().any(|s| s == code) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The assets of `org` that are in one of `states` on the day `on` (now, if there is no date).
 pub fn assets_in_states(
     ctx: &ReadCtx<'_>,
     org: &Id,
     states: &[String],
     on: Option<Date>,
 ) -> Result<HashSet<Id>> {
-    let at = on.map_or_else(state::far_future, MomentBound::start_of_day);
     let mut out = HashSet::new();
     for card in ctx.catalog_items(CATALOG, Some(org))? {
         if card.is_group {
             continue;
         }
-        let u = state::usage(ctx, org, Ref::<FixedAsset>::new(card.id), at)?;
-        if states.iter().any(|s| s == state_of(&u).code()) {
+        if in_states_on(ctx, org, Ref::new(card.id), states, on)? {
             out.insert(card.id);
         }
     }
@@ -110,8 +130,11 @@ pub fn assets_in_states(
 
 /// [`ASSET_STATE`] of one card: the usage of that asset at the moment (its movements read by its
 /// key, a bounded read), not the state of every card of the catalog.
-fn asset_in_state(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) -> Result<bool> {
-    let engine::ChoiceHolds { org, arg, on, id } = *q;
+fn asset_in_state(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds { org, arg, on, id } = *q;
     let (states, at) = parse_arg(arg);
     let Some(card) = ctx.catalog_item_opt(id)? else {
         return Ok(false);
@@ -122,11 +145,7 @@ fn asset_in_state(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_
     {
         return Ok(false);
     }
-    let at = at
-        .or(on)
-        .map_or_else(state::far_future, MomentBound::start_of_day);
-    let u = state::usage(ctx, org, Ref::<FixedAsset>::new(card.id), at)?;
-    Ok(states.iter().any(|s| s == state_of(&u).code()))
+    in_states_on(ctx, org, Ref::new(card.id), &states, at.or(on))
 }
 
 fn assets_in_state(
@@ -181,7 +200,7 @@ mod tests {
 
     #[test]
     fn the_state_follows_the_usage() {
-        let d = kernel::parse_date("2026-01-31").unwrap();
+        let d = module_sdk_ledger::kernel::parse_date("2026-01-31").unwrap();
         let id = Id::new();
         assert_eq!(state_of(&Usage::default()), AssetState::New);
         let in_use = Usage {
@@ -213,7 +232,7 @@ mod tests {
             parse_arg(&json!({"states": ["new"], "on": "2026-03-01"})),
             (
                 vec!["new".to_string()],
-                kernel::parse_date("2026-03-01").ok()
+                module_sdk_ledger::kernel::parse_date("2026-03-01").ok()
             )
         );
     }

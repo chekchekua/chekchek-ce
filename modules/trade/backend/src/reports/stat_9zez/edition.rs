@@ -4,8 +4,8 @@
 //! report for the IV quarter of 2026, so that report is still on № 132.
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use kernel::{Period, period};
+use module_sdk_ledger::kernel::{Period, period};
+use module_sdk_ledger::prelude::*;
 
 use crate::model::norms::STAT_9ZEZ_DUE_DAY;
 
@@ -94,7 +94,7 @@ pub fn deadline<C: PostingReads + ?Sized>(
         return Ok(None);
     };
     Ok(due_on(
-        &engine::calendar::NormCalendar::load(ctx)?,
+        &module_sdk_ledger::calendar::NormCalendar::load(ctx)?,
         year,
         quarter,
         day,
@@ -105,9 +105,9 @@ pub fn deadline<C: PostingReads + ?Sized>(
 /// core calendar `cal`. Under martial law a Saturday or a Sunday moves to Monday, as the Держстат
 /// calendars do it (2026: 12.01, 10.04, 10.07, 12.10; the draft for 2027: 11.01, 12.04, 12.07,
 /// 11.10). This is the core rule for Держстат forms, also used in the submission journal
-/// ([`engine::calendar::NormCalendar::stat_form_due`]).
+/// ([`module_sdk_ledger::calendar::NormCalendar::stat_form_due`]).
 pub fn due_on(
-    cal: &engine::calendar::NormCalendar,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
     year: i32,
     quarter: u32,
     day: u32,
@@ -142,35 +142,75 @@ mod tests {
     #[test]
     fn the_deadlines_match_the_calendars() {
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2025, 4, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2025,
+                4,
+                10
+            ),
             Some(d(2026, 1, 12))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2026, 1, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2026,
+                1,
+                10
+            ),
             Some(d(2026, 4, 10))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2026, 2, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2026,
+                2,
+                10
+            ),
             Some(d(2026, 7, 10))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2026, 3, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2026,
+                3,
+                10
+            ),
             Some(d(2026, 10, 12))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2026, 4, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2026,
+                4,
+                10
+            ),
             Some(d(2027, 1, 11))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2027, 1, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2027,
+                1,
+                10
+            ),
             Some(d(2027, 4, 12))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2027, 2, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2027,
+                2,
+                10
+            ),
             Some(d(2027, 7, 12))
         );
         assert_eq!(
-            due_on(&engine::calendar::NormCalendar::builtin(), 2027, 3, 10),
+            due_on(
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
+                2027,
+                3,
+                10
+            ),
             Some(d(2027, 10, 11))
         );
     }

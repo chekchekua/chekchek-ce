@@ -13,12 +13,12 @@
 //! loan for non-current assets has no separate value (the capitalized interest is 3260, МР № 433
 //! п. 4.19; the rest is operating by the definition of the standard, unverified).
 
-use engine::core_catalogs::{CONTRACT_KIND_OTHER, CONTRACT_KIND_PURCHASE, ContractData};
-use engine::extension::{Extension, Of};
-use engine::kinds::Contract;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::core_catalogs::{CONTRACT_KIND_OTHER, CONTRACT_KIND_PURCHASE, ContractData};
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 use serde_json::json;
 
 use crate::model::policy::InterestActivity;

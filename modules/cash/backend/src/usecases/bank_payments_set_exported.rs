@@ -3,17 +3,17 @@
 //! client calls it once the file has been handed over, and the next export warns «вже вивантажено»
 //! ([`crate::queries::client_bank::mark_exported`]).
 
-use engine::access::DocAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 
 use crate::documents::bank_payment::model::BankPayment;
 use crate::queries::client_bank::mark_exported;
 use crate::registers::bank_payment_export::ExportFormat;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct BankPaymentsSetExportedInput {
         org: ["required", "uuid"],
@@ -39,13 +39,14 @@ impl Command for BankPaymentsSetExported {
     /// Writes a record to the register of exports to the bank.
     const EFFECT: WriteEffect = WriteEffect::Reporting;
     /// The audit journal group of an export to the bank: «Звітність».
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     /// The receipt is the answer: the documents marked.
     type Input = BankPaymentsSetExportedInput;
     type Output = Vec<Id>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(

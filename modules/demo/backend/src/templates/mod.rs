@@ -46,15 +46,22 @@ pub mod trade;
 pub mod volume;
 
 use chrono::{Datelike, NaiveDate};
-use engine::demo::{Cutoff, StoryMonths, Volume};
-use engine::{ModuleBuilder, WriteCtx};
-use kernel::{Id, Month, Period};
+use module_sdk_ledger::demo::{Cutoff, StoryMonths, Volume};
+use module_sdk_ledger::kernel::FxRate;
+use module_sdk_ledger::kernel::Rate;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::kernel::{Id, Month, Period};
+use module_sdk_ledger::meta::FieldCheck;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::typed::Body;
+use module_sdk_ledger::{ModuleBuilder, WriteCtx};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// The template codes belong to the core (`engine::demo::DemoTemplate`): the server creates a
-/// database from them without naming any module.
-pub use engine::demo::{
+/// The template codes belong to the core (`module_sdk_ledger::demo::DemoTemplate`): the server
+/// creates a database from them without naming any module.
+pub use module_sdk_ledger::demo::{
     DEMO_FOP3, DEMO_IT_DIIA, DEMO_PRODUCTION, DEMO_TRADE, DEMO_TRADE_RETAIL, DemoTemplate,
 };
 
@@ -214,7 +221,7 @@ pub fn volume_offer(template: &Template, today: NaiveDate) -> Option<VolumeOffer
             "З {} {} року: {}{open}; близько {documents} документів",
             MONTHS_GENITIVE[usize::from(start.month_of().index0())],
             start.year(),
-            kernel::words::counted(
+            words::counted(
                 u64::from(closed),
                 ["закритий місяць", "закриті місяці", "закритих місяців"]
             )
@@ -247,10 +254,11 @@ pub struct Template {
     pub span: Option<u32>,
     /// Creates the organization of the template (rejecting a second seeding), in a volume mode with
     /// the size of the profile (`volume`); the rest of the template is the parts that the modules
-    /// register (`engine::demo`). `start` is the first day of accounting on the card
+    /// register (`module_sdk_ledger::demo`). `start` is the first day of accounting on the card
     /// (`accountingStartDate`) of a database that does not start on 1 January ([`Start::MidYear`]);
     /// with `None` the card has none.
-    pub organization: fn(&mut WriteCtx<'_>, Volume, Option<NaiveDate>) -> engine::Result<Id>,
+    pub organization:
+        fn(&mut WriteCtx<'_>, Volume, Option<NaiveDate>) -> module_sdk_ledger::Result<Id>,
     /// Documents per month of a full volume database, for the estimate of `demo.template.list` (the
     /// profiles of the templates refine it).
     pub volume_per_month: u32,
@@ -266,7 +274,7 @@ pub struct Template {
 /// the books from the earliest date.
 ///
 /// The codes of the parameter are the ones the dictionary uses to name the values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, module_sdk_ledger::CodeEnum)]
 pub enum Start {
     #[default]
     #[value(code = "YEAR_START")]
@@ -308,9 +316,9 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 /// The accounting policy with the sections the parts of the modules left in `policy.sections`
 /// (`[{section, value}]`, e.g. `{section: "costs", value: {scheme: …}}`), in their order.
 pub(crate) fn with_sections(
-    demo: &engine::demo::Demo<'_, '_>,
-    mut policy: engine::AccountingPolicy,
-) -> engine::AccountingPolicy {
+    demo: &module_sdk_ledger::demo::Demo<'_, '_>,
+    mut policy: module_sdk_ledger::AccountingPolicy,
+) -> module_sdk_ledger::AccountingPolicy {
     for s in demo.list("policy.sections") {
         let Some(section) = s["section"].as_str() else {
             continue;
@@ -329,10 +337,10 @@ pub(crate) fn with_sections(
 /// sets the rate every working day). The values are those of the template, so no exchange
 /// difference changes. A weekend keeps the rate of the preceding Friday.
 pub(crate) fn seed_rates(
-    demo: &mut engine::demo::Demo<'_, '_>,
+    demo: &mut module_sdk_ledger::demo::Demo<'_, '_>,
     currency: &str,
     points: &[(NaiveDate, String)],
-) -> engine::Result<()> {
+) -> module_sdk_ledger::Result<()> {
     let mut points: Vec<(NaiveDate, String)> = points.to_vec();
     points.sort_by_key(|(d, _)| *d);
     let Some(first) = points.first().map(|(d, _)| *d) else {
@@ -344,7 +352,7 @@ pub(crate) fn seed_rates(
     for day in first.iter_days().take_while(|d| *d <= until) {
         let at = points.iter().rfind(|(d, _)| *d <= day);
         if let Some((point, rate)) = at
-            && (*point == day || kernel::dates::is_weekday(day))
+            && (*point == day || dates::is_weekday(day))
         {
             daily.push((day, rate.clone()));
         }
@@ -553,7 +561,7 @@ pub fn seeded_months(template: &Template, year: i32, today: NaiveDate) -> Result
             } else {
                 format!(
                     "завершаться перші {}",
-                    kernel::words::counted(u64::from(span), ["місяць", "місяці", "місяців"])
+                    words::counted(u64::from(span), ["місяць", "місяці", "місяців"])
                 )
             }
         )),
@@ -639,7 +647,7 @@ pub fn story_limit(
             format!(
                 "Шаблон «{}» охоплює {}: межа — не раніше {y:04}-{span:02}",
                 template.label,
-                kernel::words::counted(u64::from(span), ["місяць", "місяці", "місяців"])
+                words::counted(u64::from(span), ["місяць", "місяці", "місяців"])
             ),
         ));
     }
@@ -723,11 +731,11 @@ pub fn working_period(template: &Template, year: i32) -> String {
 }
 
 /// The modules that `template` needs, in the order of the application: those that write a part of
-/// it (`engine::demo`) or take part in it without one (`engine::demo::DemoMembers`). This crate
-/// keeps no list of modules: a module joins a template by registering a part of it. The parts of
-/// this crate (the organization, the master data of the core, the openings) do not count as a
-/// module the template needs.
-pub fn modules_of(app: &engine::App, template: &Template) -> Vec<String> {
+/// it (`module_sdk_ledger::demo`) or take part in it without one
+/// (`module_sdk_ledger::demo::DemoMembers`). This crate keeps no list of modules: a module joins a
+/// template by registering a part of it. The parts of this crate (the organization, the master data
+/// of the core, the openings) do not count as a module the template needs.
+pub fn modules_of(app: &module_sdk_ledger::App, template: &Template) -> Vec<String> {
     app.demo_modules(template.code, crate::MODULE)
 }
 
@@ -779,40 +787,51 @@ pub fn list(today: NaiveDate, modules_of: impl Fn(&Template) -> Vec<String>) -> 
 }
 
 /// Rows another part left in the session as JSON (`opening.accounts`) as bodies of a table.
-pub(crate) fn rows(values: Vec<serde_json::Value>) -> Vec<engine::typed::Body> {
+pub(crate) fn rows(values: Vec<serde_json::Value>) -> Vec<module_sdk_ledger::typed::Body> {
     values
         .into_iter()
         .map(|v| {
             if let serde_json::Value::Object(row) = v {
-                engine::typed::Body::from_row(row)
+                Body::from_row(row)
             } else {
-                engine::typed::Body::new()
+                Body::new()
             }
         })
         .collect()
 }
 
 /// A rate for the demo data, made through the checked constructor of the kernel
-/// ([`kernel::FxRate::of_decimal`]: within the range of a rate, positive), not `Rate::new`.
-pub fn rate(currency: kernel::Currency, value: kernel::Rate) -> engine::Result<kernel::Rate> {
-    kernel::FxRate::of_decimal(currency, value.decimal(), None)
-        .map(kernel::FxRate::rate)
-        .map_err(|e| engine::Error::internal(format!("демо: курс {currency} «{value}»: {e}")))
+/// ([`module_sdk_ledger::kernel::FxRate::of_decimal`]: within the range of a rate, positive), not
+/// `Rate::new`.
+pub fn rate(
+    currency: module_sdk_ledger::kernel::Currency,
+    value: module_sdk_ledger::kernel::Rate,
+) -> module_sdk_ledger::Result<module_sdk_ledger::kernel::Rate> {
+    FxRate::of_decimal(currency, value.decimal(), None)
+        .map(FxRate::rate)
+        .map_err(|e| {
+            module_sdk_ledger::Error::internal(format!("демо: курс {currency} «{value}»: {e}"))
+        })
 }
 
 /// A generator rate in hundredths of a hryvnia: `kopecks(4150)` is 41.50.
-pub fn kopecks(hundredths: i64) -> kernel::Rate {
+pub fn kopecks(hundredths: i64) -> module_sdk_ledger::kernel::Rate {
     // A rate has 8 decimals, so a hundredth is 10^6 of its units.
-    kernel::Rate::from_scaled(hundredths * 1_000_000)
+    Rate::from_scaled(hundredths * 1_000_000)
 }
 
 /// A code of a demo object, read as strictly as the input of the accountant: the same check of the
-/// field (`engine::requisites::check_warning`: the check digits of ЄДРПОУ, РНОКПП, ІПН) that only
-/// warns the accountant fails the seeding of a template, because a template must not give its
-/// director a РНОКПП the program itself refuses. An empty code has nothing to check.
-pub(crate) fn requisite(check: engine::meta::FieldCheck, code: &str) -> engine::Result<String> {
-    match engine::requisites::check_warning(check, code) {
-        Some(warning) => Err(engine::Error::internal(format!("демо-шаблон: {warning}"))),
+/// field (`module_sdk_ledger::requisites::check_warning`: the check digits of ЄДРПОУ, РНОКПП, ІПН)
+/// that only warns the accountant fails the seeding of a template, because a template must not give
+/// its director a РНОКПП the program itself refuses. An empty code has nothing to check.
+pub(crate) fn requisite(
+    check: module_sdk_ledger::meta::FieldCheck,
+    code: &str,
+) -> module_sdk_ledger::Result<String> {
+    match module_sdk_ledger::requisites::check_warning(check, code) {
+        Some(warning) => Err(module_sdk_ledger::Error::internal(format!(
+            "демо-шаблон: {warning}"
+        ))),
         None => Ok(code.to_string()),
     }
 }
@@ -821,12 +840,12 @@ pub(crate) fn requisite(check: engine::meta::FieldCheck, code: &str) -> engine::
 /// (…івна / …ївна — жіноча). J0500110 рядки 106 / 107 and Д1 графа 06 take the sex from the card,
 /// so the demo databases file them without a warning.
 pub(crate) fn person_card(
-    demo: &mut engine::demo::Demo<'_, '_>,
+    demo: &mut module_sdk_ledger::demo::Demo<'_, '_>,
     name: &str,
     rnokpp: &str,
-) -> engine::Result<Id> {
-    use engine::accounting::people::person::{PersonData, Sex};
-    use engine::typed::{Body, Kind};
+) -> module_sdk_ledger::Result<Id> {
+    use module_sdk_ledger::people::person::{PersonData, Sex};
+    use module_sdk_ledger::typed::{Body, Kind};
     let mut parts = name.split_whitespace();
     let (last, first, middle) = (parts.next(), parts.next(), parts.next());
     let female = middle.is_some_and(|m| m.ends_with("івна") || m.ends_with("ївна"));
@@ -836,16 +855,9 @@ pub(crate) fn person_card(
         .set_or_null(f.last_name, text(last))
         .set_or_null(f.first_name, text(first))
         .set_or_null(f.middle_name, text(middle))
-        .set(
-            f.rnokpp,
-            requisite(engine::meta::FieldCheck::Rnokpp, rnokpp)?,
-        )
+        .set(f.rnokpp, requisite(FieldCheck::Rnokpp, rnokpp)?)
         .set(f.sex, if female { Sex::Female } else { Sex::Male });
-    demo.catalog(
-        engine::accounting::people::person::Person::CODE,
-        name,
-        data.into(),
-    )
+    demo.catalog(Person::CODE, name, data.into())
 }
 
 #[cfg(test)]
@@ -1081,7 +1093,10 @@ mod tests {
     #[test]
     fn the_list_of_the_api_is_every_template_in_its_order() {
         let codes: Vec<&str> = TEMPLATES.iter().map(|t| t.code).collect();
-        assert_eq!(codes, <DemoTemplate as engine::codes::CodeEnum>::CODES);
+        assert_eq!(
+            codes,
+            <DemoTemplate as module_sdk_ledger::codes::CodeEnum>::CODES
+        );
     }
 
     #[test]
@@ -1190,7 +1205,7 @@ mod tests {
             "{}",
             on_first.label
         );
-        // The number agrees with «закритий місяць» (kernel::words): 1, 10, 21.
+        // The number agrees with «закритий місяць» (module_sdk_ledger::kernel::words): 1, 10, 21.
         for (today, closed) in [
             ("2026-02-01", "1 закритий місяць;"),
             ("2026-11-17", "10 закритих місяців,"),

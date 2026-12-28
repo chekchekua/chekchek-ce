@@ -1,11 +1,11 @@
 //! `demo_production`: the payments of the bakery (the timeline is in
 //! `mod-demo/src/templates/production.rs`).
 
-use engine::demo::{Demo, DemoPart, amount_of};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::demo::{Demo, DemoPart, amount_of};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::{bank_payment, bank_receipt, customer_purpose, header_of, pay_dues, pay_payable, uah};
 use crate::documents::bank_payment::model::{BankPaymentHeader as Bp, BankPaymentOpKind as BpKind};
@@ -82,7 +82,10 @@ fn hlib_pays(demo: &mut Demo<'_, '_>) -> Result<()> {
         return Ok(());
     };
     let (date, bank) = (demo.day(25)?, demo.r("bank.current")?);
-    let mut pay = demo.based_on(BankReceipt::CODE, engine::demo::id_in(&due["doc"])?)?;
+    let mut pay = demo.based_on(
+        BankReceipt::CODE,
+        module_sdk_ledger::demo::id_in(&due["doc"])?,
+    )?;
     pay["date"] = json!(date);
     let h = header_of(&mut pay)
         .set(Br::F.bank_account, Ref::new(bank))

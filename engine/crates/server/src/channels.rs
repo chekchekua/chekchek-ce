@@ -406,109 +406,53 @@ async fn answer(
     log: Option<crate::logging::RequestLog>,
     called: Called,
 ) -> (channel::Response, Option<crate::logging::RequestLog>) {
-    if let Some(message) = state.origins.refusal_message(&headers) {
-        let refused = refusal(
-            StatusCode::FORBIDDEN,
-            json!({"code": -32600, "message": message}),
-        );
+    if let Some(refused) = refused_before_body(mounted, &state, &caller, &headers) {
         return (refused, log);
     }
-    if !crate::is_json(&headers) {
-        let refused = refusal(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            json!({"code": -32600,
-                   "message": "Запит має бути JSON: потрібен заголовок Content-Type: application/json"}),
-        );
-        return (refused, log);
-    }
-    if let Some(refused) = credentials_refused(
-        mounted,
-        &crate::rpc::Presented::of(&state.services, &caller),
-    ) {
-        return (refused, log);
-    }
-    // The head of the body, before any turn: a long one is decided by its token below.
-    let declared = crate::body::declared(&headers, &body);
-    if declared.is_some_and(|n| n > MAX_CHANNEL_BODY_BYTES) {
-        return (too_big(mounted.mount.name), log);
-    }
-    let mut buf = Vec::new();
-    let long = if declared.is_some_and(|n| n > crate::PARSE_INLINE_BYTES) {
-        true
-    } else {
-        match crate::body::fill(&mut body, &mut buf, crate::PARSE_INLINE_BYTES).await {
-            Ok(crate::body::Filled::End) => false,
-            Ok(crate::body::Filled::Past) => true,
-            Err(why) => return (cut_off(why), log),
-        }
+    let head = match read_head(mounted, &headers, &mut body).await {
+        Ok(head) => head,
+        Err(refused) => return (refused, log),
     };
-    let wait = state.services.pool.limits().write_wait;
-    let turn = state.channel_jobs.clone().acquire_owned();
-    let turn = match tokio::time::timeout(wait, turn).await {
-        Ok(Ok(turn)) => turn,
-        Ok(Err(_)) | Err(_) => {
-            tracing::info!(via = %mounted.path, "сервер зайнятий: запит каналу відхилено");
-            let busy = engine::Error::busy(engine::error::BusyKind::Busy);
-            let refused = refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"code": busy.code(), "message": busy.to_string(), "data": busy.data()}),
-            );
-            return (refused, log);
-        }
+    let turn = match channel_turn(mounted, &state).await {
+        Ok(turn) => turn,
+        Err(refused) => return (refused, log),
     };
-    let runtime = tokio::runtime::Handle::current();
-    let job_of = mounted.clone();
+
     let opened = Arc::new(AtomicBool::new(false));
     let mut gate = ServerGate {
         state,
         caller,
-        runtime,
-        name: job_of.mount.name,
-        via: job_of.path.clone(),
+        runtime: tokio::runtime::Handle::current(),
+        name: mounted.mount.name,
+        via: mounted.path.clone(),
         next_id: 0,
         opened: opened.clone(),
         checked: None,
         called,
     };
-    // A long body: check the token before reading the rest. A token that names no agent is rejected
-    // with the rest unread (401 with `id: null`, since the request was not read).
-    if long {
-        let checked = tokio::task::spawn_blocking(move || {
-            let checked = channel::host::Gate::open(&mut gate);
-            (gate, checked)
-        })
-        .await;
-        match checked {
-            // One check per request: the channel gets this principal, so one use of the token is
-            // recorded.
-            Ok((g, Ok(principal))) => {
-                gate = g;
-                gate.checked = Some(principal);
-            }
-            Ok((_, Err(denied))) => return (refused_by(denied), log),
-            Err(e) => {
-                let failed = format!("Внутрішня помилка: {e}");
-                return (
-                    unreadable(StatusCode::INTERNAL_SERVER_ERROR, -32603, &failed),
-                    None,
-                );
-            }
+    let body = if head.long {
+        // The token is checked before the rest is read. One that names no agent is rejected with
+        // the rest unread (401 with `id: null`, since the request was not read).
+        gate = match checked_gate(gate).await {
+            Ok(gate) => gate,
+            Err(Unchecked::Denied(refused)) => return (refused, log),
+            Err(Unchecked::Failed(refused)) => return (refused, None),
+        };
+        match read_rest(mounted, head, &mut body).await {
+            Ok(read) => read,
+            Err(refused) => return (refused, log),
         }
-        if let Some(n) = declared {
-            buf.reserve(n.saturating_sub(buf.len()));
-        }
-        match crate::body::fill(&mut body, &mut buf, MAX_CHANNEL_BODY_BYTES).await {
-            Ok(crate::body::Filled::End) => {}
-            Ok(crate::body::Filled::Past) => return (too_big(mounted.mount.name), log),
-            Err(why) => return (cut_off(why), log),
-        }
-    }
-    let Ok(body) = String::from_utf8(buf) else {
+    } else {
+        head.read
+    };
+    let Ok(body) = String::from_utf8(body) else {
         return (
             unreadable(StatusCode::BAD_REQUEST, -32700, "Помилка розбору JSON"),
             log,
         );
     };
+
+    let job_of = mounted.clone();
     let job = tokio::task::spawn_blocking(move || {
         // Held to the end of the job, also when the client stops waiting for it.
         let _turn = turn;
@@ -534,6 +478,130 @@ async fn answer(
             ),
             None,
         ),
+    }
+}
+
+/// What is refused by the headers and the kind of the token alone: a foreign origin, a body that is
+/// not JSON, a token the channel does not take.
+fn refused_before_body(
+    mounted: &Mounting,
+    state: &AppState,
+    caller: &Caller,
+    headers: &HeaderMap,
+) -> Option<channel::Response> {
+    if let Some(message) = state.origins.refusal_message(headers) {
+        return Some(refusal(
+            StatusCode::FORBIDDEN,
+            json!({"code": -32600, "message": message}),
+        ));
+    }
+    if !crate::is_json(headers) {
+        return Some(refusal(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({"code": -32600,
+                   "message": "Запит має бути JSON: потрібен заголовок Content-Type: application/json"}),
+        ));
+    }
+    credentials_refused(mounted, &crate::rpc::Presented::of(&state.services, caller))
+}
+
+/// The start of a body, read before any turn.
+struct Head {
+    read: Vec<u8>,
+    /// More than [`crate::PARSE_INLINE_BYTES`]: the rest waits for the check of the token.
+    long: bool,
+    declared: Option<usize>,
+}
+
+async fn read_head(
+    mounted: &Mounting,
+    headers: &HeaderMap,
+    body: &mut axum::body::Body,
+) -> Result<Head, channel::Response> {
+    let declared = crate::body::declared(headers, body);
+    if declared.is_some_and(|n| n > MAX_CHANNEL_BODY_BYTES) {
+        return Err(too_big(mounted.mount.name));
+    }
+    let mut read = Vec::new();
+    let long = if declared.is_some_and(|n| n > crate::PARSE_INLINE_BYTES) {
+        true
+    } else {
+        match crate::body::fill(body, &mut read, crate::PARSE_INLINE_BYTES).await {
+            Ok(crate::body::Filled::End) => false,
+            Ok(crate::body::Filled::Past) => true,
+            Err(why) => return Err(cut_off(why)),
+        }
+    };
+    Ok(Head {
+        read,
+        long,
+        declared,
+    })
+}
+
+async fn read_rest(
+    mounted: &Mounting,
+    head: Head,
+    body: &mut axum::body::Body,
+) -> Result<Vec<u8>, channel::Response> {
+    let mut read = head.read;
+    if let Some(n) = head.declared {
+        read.reserve(n.saturating_sub(read.len()));
+    }
+    match crate::body::fill(body, &mut read, MAX_CHANNEL_BODY_BYTES).await {
+        Ok(crate::body::Filled::End) => Ok(read),
+        Ok(crate::body::Filled::Past) => Err(too_big(mounted.mount.name)),
+        Err(why) => Err(cut_off(why)),
+    }
+}
+
+/// The turn of a channel request ([`jobs`]), or 503 with 1009 `BUSY`.
+async fn channel_turn(
+    mounted: &Mounting,
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, channel::Response> {
+    let wait = state.services.pool.limits().write_wait;
+    let turn = state.channel_jobs.clone().acquire_owned();
+    match tokio::time::timeout(wait, turn).await {
+        Ok(Ok(turn)) => Ok(turn),
+        Ok(Err(_)) | Err(_) => {
+            tracing::info!(via = %mounted.path, "сервер зайнятий: запит каналу відхилено");
+            let busy = engine::Error::busy(engine::error::BusyKind::Busy);
+            Err(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code": busy.code(), "message": busy.to_string(), "data": busy.data()}),
+            ))
+        }
+    }
+}
+
+/// Why the token was not checked.
+enum Unchecked {
+    /// It names no agent.
+    Denied(channel::Response),
+    /// The thread of the check failed.
+    Failed(channel::Response),
+}
+
+/// `gate` with its token checked. One check per request: the channel gets this principal, so one use
+/// of the token is recorded.
+async fn checked_gate(mut gate: ServerGate) -> Result<ServerGate, Unchecked> {
+    let checked = tokio::task::spawn_blocking(move || {
+        let checked = channel::host::Gate::open(&mut gate);
+        (gate, checked)
+    })
+    .await;
+    match checked {
+        Ok((mut gate, Ok(principal))) => {
+            gate.checked = Some(principal);
+            Ok(gate)
+        }
+        Ok((_, Err(denied))) => Err(Unchecked::Denied(refused_by(denied))),
+        Err(e) => Err(Unchecked::Failed(unreadable(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            -32603,
+            &format!("Внутрішня помилка: {e}"),
+        ))),
     }
 }
 

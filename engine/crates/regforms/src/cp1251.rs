@@ -5,6 +5,10 @@
 //! apostrophe `ʼ` U+02BC → `'`, the minus sign U+2212 → `-`, thin spaces → space); for anything
 //! else the caller gets an error that names the field and the character, so the accountant can fix
 //! the source text.
+//!
+//! The square and the cube of a unit of measure («м²», «м³») are written as the digit after its
+//! letters: «м2», «м3», the designations of the classifier of units (unverified). After a digit the
+//! same character would change a number («10²»), so there it is an error.
 
 /// Replacement of characters outside CP1251 that have a safe counterpart. `None` = no
 /// counterpart (error); `Some("")` = drop the character (zero-width characters).
@@ -30,6 +34,15 @@ pub fn substitute(c: char) -> Option<&'static str> {
         // CP1251 anyway; ґ/Ґ are in CP1251 as well.
         _ => return None,
     })
+}
+
+/// The digit of a square or a cube, the powers of the units of area and volume.
+fn unit_power(c: char) -> Option<char> {
+    match c {
+        '\u{00B2}' => Some('2'),
+        '\u{00B3}' => Some('3'),
+        _ => None,
+    }
 }
 
 /// A character that cannot be written in windows-1251.
@@ -68,9 +81,14 @@ fn encodable(c: char) -> bool {
 pub fn prepare(text: &str) -> Result<String, Vec<Unencodable>> {
     let mut out = String::with_capacity(text.len());
     let mut bad = Vec::new();
+    let mut after_letter = false;
     for (index, c) in text.chars().enumerate() {
+        let of_unit = unit_power(c).filter(|_| after_letter);
+        after_letter = c.is_alphabetic();
         if encodable(c) {
             out.push(c);
+        } else if let Some(power) = of_unit {
+            out.push(power);
         } else if let Some(s) = substitute(c) {
             out.push_str(s);
         } else {
@@ -106,6 +124,15 @@ mod tests {
         // No XML document holds a control character.
         assert_eq!(prepare("a\u{1}\u{1F}b\u{0}").unwrap(), "ab");
         assert_eq!(prepare("a\tb\r\nc").unwrap(), "a\tb\r\nc");
+    }
+
+    #[test]
+    fn the_power_of_a_unit_is_the_digit_after_its_letters() {
+        assert_eq!(prepare("м²").unwrap(), "м2");
+        assert_eq!(prepare("Бетон, м³; дм²").unwrap(), "Бетон, м3; дм2");
+        // After a digit it is a power of a number, which «102» would change.
+        assert_eq!(prepare("10²").unwrap_err()[0].ch, '²');
+        assert_eq!(prepare("²").unwrap_err()[0].index, 0);
     }
 
     #[test]

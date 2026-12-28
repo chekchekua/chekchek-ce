@@ -1,0 +1,30 @@
+# The zone `mod-inventory` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/inventory/backend/src/calculators/costing/run.rs 4
+modules/inventory/backend/src/calculators/costing/run/restart.rs 1
+modules/inventory/backend/src/calculators/inventory_off_balance.rs 1
+modules/inventory/backend/src/calculators/inventory_regrading.rs 1
+modules/inventory/backend/src/closing/costing_check.rs 1
+modules/inventory/backend/src/documents/derived.rs 1
+modules/inventory/backend/src/documents/free_transfer/mod.rs 3
+modules/inventory/backend/src/documents/inventory_count/mod.rs 2
+modules/inventory/backend/src/documents/inventory_count/print/count_comparison.rs 1
+modules/inventory/backend/src/documents/inventory_writedown/estimate.rs 1
+modules/inventory/backend/src/documents/inventory_writedown/mod.rs 3
+modules/inventory/backend/src/documents/regrading_offset/mod.rs 2
+modules/inventory/backend/src/documents/regrading_offset/print/regrading_act.rs 1
+modules/inventory/backend/src/documents/stock_surplus/mod.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/mod.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss_kinds.rs 3
+modules/inventory/backend/src/documents/stock_writeoff/validate.rs 2
+modules/inventory/backend/src/domain/costing/rows.rs 1
+modules/inventory/backend/src/domain/costing/state.rs 1
+modules/inventory/backend/src/model/catalogs/natural_loss_norm.rs 1
+modules/inventory/backend/src/reports/inventory_writedowns.rs 1
+modules/inventory/backend/src/review/mod.rs 1
+modules/inventory/backend/src/rules/nrv_restoration.rs 1
+modules/inventory/backend/src/rules/return_within_sale.rs 1
+modules/inventory/backend/src/setup/demo.rs 3
+modules/inventory/backend/src/setup/samples.rs 2

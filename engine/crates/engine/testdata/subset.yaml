@@ -10,7 +10,7 @@ engine.countries:
   of: 251
   absent: ["XX"]
 engine.kzep:
-  rows: 32
+  rows: 34
   of: 271
   absent: ["99", "99.99", "99.99.99"]
 engine.tax_offices:
@@ -34,6 +34,10 @@ statements.kved_nace:
   of: 975
   absent: []
 cash.kyiv_payees:
-  rows: 7
-  of: 7
+  rows: 10
+  of: 10
+  absent: []
+payroll.professions:
+  rows: 11
+  of: 9152
   absent: []

@@ -24,7 +24,7 @@ pub mod store_stock;
 pub mod z_complete;
 pub mod zero_qty;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the rules of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

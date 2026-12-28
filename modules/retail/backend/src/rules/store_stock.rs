@@ -18,8 +18,8 @@
 //! the closing earlier, at the retail checks, and also compares the quantity.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -32,7 +32,7 @@ use crate::registers::RETAIL_STOCK;
 pub const CODE: &str = "retail.store_stock_matches_ledger";
 
 /// The account of the goods of a store at sale prices.
-const GOODS: &str = engine::acc::GOODS_IN_RETAIL.code();
+const GOODS: &str = module_sdk_ledger::acc::GOODS_IN_RETAIL.code();
 
 /// The documents of the module that move 282 and the register (the legal operations).
 const LEGAL_PATHS: &[&str] = crate::documents::codes::ALL;
@@ -114,88 +114,124 @@ impl Invariant for StoreStockMatchesLedger {
         }
         // The end of the area: the month the closing checks, or the end of all data.
         let end = area.to.unwrap_or_else(|| {
-            // saturate: the end of all data is the last day of the last year the program supports
-            kernel::dates::year_last_day(kernel::MAX_YEAR).unwrap_or(NaiveDate::MAX)
+            module_sdk_ledger::kernel::dates::year_last_day(module_sdk_ledger::kernel::MAX_YEAR)
+                // saturate: the end of all data is the last day of the last year supported
+                .unwrap_or(NaiveDate::MAX)
         });
-        let at = MomentBound::end_of_day(end);
-        let period = Period::of(area.to.unwrap_or_else(|| read.today()));
-        let card = |extra: Value| {
-            let mut params = json!({"org": org, "from": period.first_day(), "to": period.last_day(),
-                                    "account": GOODS});
-            if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {
-                p.extend(e.clone());
-            }
-            Link::Report {
-                code: "account_card".into(),
-                params,
-            }
+        let state = StateAt {
+            read,
+            org,
+            end,
+            period: Period::of(area.to.unwrap_or_else(|| read.today())),
         };
         for store in stores.iter().filter(|s| s.at_sale_prices) {
-            let reg = stock_total(read, org, store.warehouse, at)?;
-            let gl = read.account_balance(org, &Scope::store(store.warehouse).stock_query(), at)?;
-            let gl_sale: Amount = gl.iter().map(AccBalanceRow::net).sum();
-            let gl_qty: Qty = gl.iter().map(|r| r.qty).sum();
-            if reg.sale == gl_sale && (!store.item_accounting || reg.qty == gl_qty) {
-                continue;
-            }
-            out.push(
-                Finding::new(format!(
-                    "Магазин «{}»: товари в цінах продажу за регістром {} (к-сть {}), за рахунком 282 — {} (к-сть {}); різниця {}",
-                    store.name,
-                    kernel::format_amount_ua(reg.sale),
-                    reg.qty,
-                    kernel::format_amount_ua(gl_sale),
-                    gl_qty,
-                    kernel::format_amount_ua(reg.sale - gl_sale)
-                ))
-                .org(*org)
-                .at(end)
-                .cause("Рахунок 282 змінено ручною операцією або документом іншого модуля без руху регістру «Товари в магазинах (у цінах продажу)»")
-                .fix("Знайдіть проводку з рахунком 282 без документа модуля «Роздріб» і замініть її документом модуля")
-                .link(card(json!({"sub2": store.warehouse})))
-                .key(json!({"warehouse": store.warehouse}))
-                .magnitude((reg.sale - gl_sale).abs().decimal())
-                .details(json!({
-                    "register": RETAIL_STOCK,
-                    "key": {"warehouse": store.warehouse},
-                    "registerSale": reg.sale,
-                    "registerQty": reg.qty,
-                    "ledger": gl_sale,
-                    "ledgerQty": gl_qty,
-                    "difference": reg.sale - gl_sale,
-                    "date": end,
-                })),
-            );
+            out.extend(state.store(store)?);
         }
-        // 282 without the warehouse of a store cannot be reconciled with any store
-        let unplaced: Amount = read
-            .account_balance(org, &AccountQuery::new(GOODS).by_subconto(2), at)?
+        out.extend(state.without_store()?);
+        Ok(())
+    }
+}
+
+/// The state of an organization's 282 and register at the end of a day.
+struct StateAt<'a, 'c> {
+    read: &'a ReadCtx<'c>,
+    org: &'a Id,
+    end: Date,
+    /// The month that the card of the account opens on.
+    period: Period,
+}
+
+impl StateAt<'_, '_> {
+    /// The goods of a store by the register against 282 of its warehouse.
+    fn store(&self, store: &Store) -> Result<Option<Finding>> {
+        let at = MomentBound::end_of_day(self.end);
+        let reg = stock_total(self.read, self.org, store.warehouse, at)?;
+        let query = Scope::store(store.warehouse).stock_query();
+        let gl = self.read.account_balance(self.org, &query, at)?;
+        let gl_sale: Amount = gl.iter().map(AccBalanceRow::net).sum();
+        let gl_qty: Qty = gl.iter().map(|r| r.qty).sum();
+        if reg.sale == gl_sale && (!store.item_accounting || reg.qty == gl_qty) {
+            return Ok(None);
+        }
+
+        let finding = Finding::new(format!(
+            "Магазин «{}»: товари в цінах продажу за регістром {} (к-сть {}), за рахунком 282 — {} (к-сть {}); різниця {}",
+            store.name,
+            module_sdk_ledger::kernel::format_amount_ua(reg.sale),
+            reg.qty,
+            module_sdk_ledger::kernel::format_amount_ua(gl_sale),
+            gl_qty,
+            module_sdk_ledger::kernel::format_amount_ua(reg.sale - gl_sale)
+        ))
+        .org(*self.org)
+        .at(self.end)
+        .cause("Рахунок 282 змінено ручною операцією або документом іншого модуля без руху регістру «Товари в магазинах (у цінах продажу)»")
+        .fix("Знайдіть проводку з рахунком 282 без документа модуля «Роздріб» і замініть її документом модуля")
+        .link(self.account_card(json!({"sub2": store.warehouse})))
+        .key(json!({"warehouse": store.warehouse}))
+        .magnitude((reg.sale - gl_sale).abs().decimal())
+        .details(json!({
+            "register": RETAIL_STOCK,
+            "key": {"warehouse": store.warehouse},
+            "registerSale": reg.sale,
+            "registerQty": reg.qty,
+            "ledger": gl_sale,
+            "ledgerQty": gl_qty,
+            "difference": reg.sale - gl_sale,
+            "date": self.end,
+        }));
+        Ok(Some(finding))
+    }
+
+    /// 282 without the warehouse of a store cannot be reconciled with any store.
+    fn without_store(&self) -> Result<Option<Finding>> {
+        let at = MomentBound::end_of_day(self.end);
+        let unplaced: Amount = self
+            .read
+            .account_balance(self.org, &AccountQuery::new(GOODS).by_subconto(2), at)?
             .iter()
             .filter(|r| r.sub[1].is_none())
             .map(AccBalanceRow::net)
             .sum();
-        if !unplaced.is_zero() {
-            out.push(
-                Finding::new(format!(
-                    "На рахунку 282 є сальдо {} без складу магазину: його не можна звірити з товарами магазинів",
-                    kernel::format_amount_ua(unplaced)
-                ))
-                .org(*org)
-                .at(end)
-                .cause("Проводку на 282 зроблено ручною операцією без аналітики «Склад»")
-                .fix("Виправте ручну операцію: вкажіть склад магазину або оформіть рух документом модуля «Роздріб»")
-                .link(card(json!({})))
-                .key(json!({"warehouse": Value::Null}))
-                .magnitude(unplaced.abs().decimal())
-                .details(json!({
-                    "register": RETAIL_STOCK,
-                    "key": {"warehouse": Value::Null},
-                    "ledger": unplaced,
-                    "difference": -unplaced,
-                    "date": end,
-                })),
-            );
+        if unplaced.is_zero() {
+            return Ok(None);
         }
-        Ok(())
+
+        let finding = Finding::new(format!(
+            "На рахунку 282 є сальдо {} без складу магазину: його не можна звірити з товарами магазинів",
+            module_sdk_ledger::kernel::format_amount_ua(unplaced)
+        ))
+        .org(*self.org)
+        .at(self.end)
+        .cause("Проводку на 282 зроблено ручною операцією без аналітики «Склад»")
+        .fix("Виправте ручну операцію: вкажіть склад магазину або оформіть рух документом модуля «Роздріб»")
+        .link(self.account_card(json!({})))
+        .key(json!({"warehouse": Value::Null}))
+        .magnitude(unplaced.abs().decimal())
+        .details(json!({
+            "register": RETAIL_STOCK,
+            "key": {"warehouse": Value::Null},
+            "ledger": unplaced,
+            "difference": -unplaced,
+            "date": self.end,
+        }));
+        Ok(Some(finding))
+    }
+
+    /// The card of 282 for the month, narrowed by the `extra` parameters.
+    fn account_card(&self, extra: Value) -> Link {
+        let mut params = json!({
+            "org": self.org,
+            "from": self.period.first_day(),
+            "to": self.period.last_day(),
+            "account": GOODS,
+        });
+        if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            params.extend(extra.clone());
+        }
+        Link::Report {
+            code: "account_card".into(),
+            params,
+        }
     }
 }

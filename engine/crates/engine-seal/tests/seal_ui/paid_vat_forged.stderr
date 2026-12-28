@@ -1,17 +1,19 @@
-error[E0451]: fields `source`, `lines`, `debt`, `unseen`, `rate` and `rates` of struct `PaidVat` are private
-  --> tests/seal_ui/paid_vat_forged.rs:9:9
+error: cannot construct `PaidVat` with struct literal syntax due to private fields
+  --> tests/seal_ui/paid_vat_forged.rs:8:5
    |
  8 |     PaidVat {
-   |     ------- in this type
+   |     ^^^^^^^
  9 |         source: PaidSource::Debt,
-   |         ^^^^^^ private field
+   |         ------------------------ private field
 10 |         lines: Vec::new(),
-   |         ^^^^^ private field
+   |         ----------------- private field
 11 |         debt: (engine::prelude::Amount::ZERO, engine::prelude::Amount::ZERO),
-   |         ^^^^ private field
+   |         -------------------------------------------------------------------- private field
 12 |         unseen: engine::prelude::Amount::ZERO,
-   |         ^^^^^^ private field
+   |         ------------------------------------- private field
 13 |         rate: "20".to_string(),
-   |         ^^^^ private field
+   |         ---------------------- private field
 14 |         rates,
-   |         ^^^^^ private field
+   |         ----- private field
+   |
+   = note: ...and other private field `supply` that was not provided

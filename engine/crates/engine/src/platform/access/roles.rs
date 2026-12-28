@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use super::catalog::{AccessCatalog, PermInfo};
 use super::perm::{PermCode, Special};
-use super::store::{self, RoleWrite, StoredRole};
+use super::store::{self, Assignment, RoleWrite, StoredRole};
 use super::view::AccessView;
 use crate::audit::AuditEntry;
 use crate::codes::CodeEnum;
@@ -340,7 +340,7 @@ fn code_problem(code: &str) -> Option<String> {
 fn admins(
     catalog: &Arc<AccessCatalog>,
     roles: &[StoredRole],
-    assignments: &[(Id, Id)],
+    assignments: &[Assignment],
     people: &[Id],
 ) -> BTreeSet<Id> {
     let perm = PermCode::from(super::perm::Perm::special(&ADMIN_USERS));
@@ -352,8 +352,8 @@ fn admins(
     for user in people {
         let assigned: Vec<String> = assignments
             .iter()
-            .filter(|(u, _)| u == user)
-            .map(|(_, r)| r.to_string())
+            .filter(|a| a.user == *user)
+            .map(|a| a.role.to_string())
             .collect();
         if AccessView::of_rows(Arc::clone(catalog), &rows, &assigned).can_code(&perm) {
             out.insert(*user);
@@ -490,13 +490,11 @@ impl ReadCtx<'_> {
         let rows = store::rows(&roles);
         let own = AccessView::of_rows(Arc::clone(&catalog), &rows, &[role.id.to_string()]);
         let mut assigned = Vec::new();
-        for (user, r) in &assignments {
-            if *r == role.id {
-                assigned.push(RoleUser {
-                    id: *user,
-                    name: self.user_name(Some(user))?,
-                });
-            }
+        for a in assignments.iter().filter(|a| a.role == role.id) {
+            assigned.push(RoleUser {
+                id: a.user,
+                name: self.user_name(Some(&a.user))?,
+            });
         }
         let mut source_adds = Vec::new();
         if !role.system
@@ -718,7 +716,7 @@ impl ReadCtx<'_> {
     }
 }
 
-fn summary(r: &StoredRole, assignments: &[(Id, Id)]) -> RoleSummary {
+fn summary(r: &StoredRole, assignments: &[Assignment]) -> RoleSummary {
     RoleSummary {
         id: r.id,
         code: r.code.clone(),
@@ -729,7 +727,7 @@ fn summary(r: &StoredRole, assignments: &[(Id, Id)]) -> RoleSummary {
         start_section: r.start_section.clone(),
         deleted: r.deleted,
         version: r.version,
-        users: assignments.iter().filter(|(_, role)| *role == r.id).count(),
+        users: assignments.iter().filter(|a| a.role == r.id).count(),
     }
 }
 
@@ -774,54 +772,68 @@ fn reasons(
             code: role.code.clone(),
             label: role.name.clone(),
         });
-        for g in &role.grants {
-            if g == "*" {
-                let mut via = path.clone();
-                via.push(Step {
-                    kind: StepKind::All,
-                    code: "*".to_string(),
-                    label: "Усі права".to_string(),
-                });
-                for i in 0..catalog.len() {
-                    out.entry(i).or_insert_with(|| via.clone());
-                }
-            } else if let Some(i) = index_of(catalog, g) {
-                out.entry(i).or_insert_with(|| path.clone());
-            }
-        }
+        add_grants(catalog, role, &path, &mut out);
         for inc in &role.includes {
             match catalog.brick(inc) {
-                Some(b) => {
-                    let mut via = path.clone();
-                    via.push(Step {
-                        kind: StepKind::Brick,
-                        code: b.code.clone(),
-                        label: b.label.clone(),
-                    });
-                    for p in catalog.brick_perms(b) {
-                        if let Some(i) = catalog.index(&p.code) {
-                            out.entry(i).or_insert_with(|| via.clone());
-                        }
-                    }
-                }
+                Some(b) => add_brick(catalog, b, &path, &mut out),
                 None => queue.push_back((inc.clone(), path.clone())),
             }
         }
     }
     // The brick every user has, regardless of their roles (`view::EVERYONE`).
     if let Some(b) = catalog.brick(super::view::EVERYONE) {
-        let via = vec![Step {
-            kind: StepKind::Brick,
-            code: b.code.clone(),
-            label: b.label.clone(),
-        }];
-        for p in catalog.brick_perms(b) {
-            if let Some(i) = catalog.index(&p.code) {
+        add_brick(catalog, b, &[], &mut out);
+    }
+    add_implied(catalog, &mut out);
+    out
+}
+
+/// The permissions a role names itself, reached by `path`.
+fn add_grants(
+    catalog: &AccessCatalog,
+    role: &StoredRole,
+    path: &[Step],
+    out: &mut HashMap<usize, Vec<Step>>,
+) {
+    for g in &role.grants {
+        if g == "*" {
+            let mut via = path.to_vec();
+            via.push(Step {
+                kind: StepKind::All,
+                code: "*".to_string(),
+                label: "Усі права".to_string(),
+            });
+            for i in 0..catalog.len() {
                 out.entry(i).or_insert_with(|| via.clone());
             }
+        } else if let Some(i) = index_of(catalog, g) {
+            out.entry(i).or_insert_with(|| path.to_vec());
         }
     }
-    // The closure: what the permissions found imply.
+}
+
+/// The permissions of a brick that is reached by `path`.
+fn add_brick(
+    catalog: &AccessCatalog,
+    b: &super::catalog::BrickInfo,
+    path: &[Step],
+    out: &mut HashMap<usize, Vec<Step>>,
+) {
+    let mut via = path.to_vec();
+    via.push(Step {
+        kind: StepKind::Brick,
+        code: b.code.clone(),
+        label: b.label.clone(),
+    });
+    for p in catalog.brick_perms(b) {
+        if let Some(i) = catalog.index(&p.code) {
+            out.entry(i).or_insert_with(|| via.clone());
+        }
+    }
+}
+
+/// The closure: what the permissions found imply.
+fn add_implied(catalog: &AccessCatalog, out: &mut HashMap<usize, Vec<Step>>) {
     let mut stack: Vec<usize> = out.keys().copied().collect();
     stack.sort_unstable();
     while let Some(i) = stack.pop() {
@@ -844,7 +856,6 @@ fn reasons(
             stack.push(j);
         }
     }
-    out
 }
 
 /// The text of a reason: «через роль «Казначей» → «Банк і каса: робота»», «… → тягне
@@ -862,79 +873,85 @@ fn reason_text(via: &[Step]) -> String {
     parts.join(" → ")
 }
 
-impl WriteCtx<'_> {
-    /// Saves a database role (`access.role.save`): a new one (no `id`) or a change to an existing
-    /// one (its `id` and the `version` from the form). Reports all field errors together.
-    pub fn save_access_role(&mut self, input: RoleInput) -> Result<RoleView> {
-        let catalog = self.app().access_catalog();
-        let roles = store::roles(self.conn())?;
-        let before = match &input.id {
-            Some(id) => Some(
-                roles
-                    .iter()
-                    .find(|r| r.id == *id)
-                    .cloned()
-                    .ok_or_else(|| Error::not_found("role", id, "Роль не знайдено"))?,
+/// The stored role `id` that the form changes: not a system one, and still of the version the
+/// form has read.
+fn role_to_change(roles: &[StoredRole], id: &Id, version: Option<i64>) -> Result<StoredRole> {
+    let b = roles
+        .iter()
+        .find(|r| r.id == *id)
+        .cloned()
+        .ok_or_else(|| Error::not_found("role", id, "Роль не знайдено"))?;
+    if b.system {
+        return Err(system_role(&b.name));
+    }
+    if let Some(v) = version
+        && v != b.version
+    {
+        return Err(Error::conflict_with(
+            format!(
+                "Поки ви редагували роль «{}», її змінено (версія {}, у вашій формі — {v}). Оновіть дані й повторіть зміни",
+                b.name, b.version
             ),
-            None => None,
-        };
-        if let Some(b) = &before {
-            if b.system {
-                return Err(system_role(&b.name));
-            }
-            if let Some(v) = input.version
-                && v != b.version
-            {
-                return Err(Error::conflict_with(
-                    format!(
-                        "Поки ви редагували роль «{}», її змінено (версія {}, у вашій формі — {v}). Оновіть дані й повторіть зміни",
-                        b.name, b.version
-                    ),
-                    json!({"kind": "CONFLICT", "entity": "role", "id": b.id,
-                           "currentVersion": b.version, "yourVersion": v}),
-                ));
-            }
-        }
-        let code = input.code.trim().to_string();
-        let name = crate::users::clean_name(&input.name);
-        let mut errors: Vec<FieldError> = Vec::new();
-        if let Some(p) = code_problem(&code) {
+            json!({"kind": "CONFLICT", "entity": "role", "id": b.id,
+                   "currentVersion": b.version, "yourVersion": v}),
+        ));
+    }
+    Ok(b)
+}
+
+/// What the fields of a role form are checked against.
+struct RoleForm<'a> {
+    catalog: &'a AccessCatalog,
+    roles: &'a [StoredRole],
+    /// `None` for a new role.
+    id: Option<Id>,
+    before: Option<&'a StoredRole>,
+}
+
+impl RoleForm<'_> {
+    fn check_code(&self, code: &str, errors: &mut Vec<FieldError>) {
+        if let Some(p) = code_problem(code) {
             errors.push(FieldError::new("role.code", p));
-        } else if catalog.brick(&code).is_some() {
+        } else if self.catalog.brick(code).is_some() {
             errors.push(FieldError::new(
                 "role.code",
                 format!("«{code}» — код цеглинки, а не ролі"),
             ));
-        } else if roles
+        } else if self
+            .roles
             .iter()
-            .any(|r| r.code == code && Some(r.id) != input.id)
-            || (before.as_ref().is_none_or(|b| b.code != code)
-                && catalog.declared_seeds().any(|s| s.code == code))
+            .any(|r| r.code == code && Some(r.id) != self.id)
+            || (self.before.is_none_or(|b| b.code != code)
+                && self.catalog.declared_seeds().any(|s| s.code == code))
         {
             errors.push(FieldError::new(
                 "role.code",
                 format!("Роль з кодом «{code}» уже є"),
             ));
         }
+    }
+
+    fn check_name(&self, name: &str, errors: &mut Vec<FieldError>) {
         if name.is_empty() {
             errors.push(FieldError::new("role.name", "Не заповнено назву ролі"));
-        } else if roles.iter().any(|r| {
-            Some(r.id) != input.id
-                && crate::users::name_key(&r.name) == crate::users::name_key(&name)
+        } else if self.roles.iter().any(|r| {
+            Some(r.id) != self.id && crate::users::name_key(&r.name) == crate::users::name_key(name)
         }) {
             errors.push(FieldError::new(
                 "role.name",
                 format!("Роль з назвою «{name}» уже є"),
             ));
         }
-        // The includes: bricks by code, roles by code → id.
-        let self_id = input.id.unwrap_or_else(Id::new);
+    }
+
+    /// The included bricks (by code) and roles (by code → id).
+    fn includes(&self, names: &[String], self_id: Id, errors: &mut Vec<FieldError>) -> Vec<String> {
         let mut includes: Vec<String> = Vec::new();
-        for inc in &input.includes {
+        for inc in names {
             let inc = inc.trim();
-            if catalog.brick(inc).is_some() {
+            if self.catalog.brick(inc).is_some() {
                 includes.push(inc.to_string());
-            } else if let Some(r) = roles.iter().find(|r| r.code == inc && !r.deleted) {
+            } else if let Some(r) = self.roles.iter().find(|r| r.code == inc && !r.deleted) {
                 if r.id == self_id {
                     errors.push(FieldError::new(
                         "role.includes",
@@ -943,8 +960,8 @@ impl WriteCtx<'_> {
                 } else {
                     includes.push(r.id.to_string());
                 }
-            } else if before
-                .as_ref()
+            } else if self
+                .before
                 .is_some_and(|b| b.includes.iter().any(|old| old == inc))
             {
                 // An unknown brick the role already had: kept, gives nothing.
@@ -956,20 +973,17 @@ impl WriteCtx<'_> {
                 ));
             }
         }
-        includes.sort();
-        includes.dedup();
-        if let Some(cycle) = cycle_through(&roles, self_id, &includes) {
-            errors.push(FieldError::new(
-                "role.includes",
-                format!("Цикл у складі ролей: {}", cycle.join(" → ")),
-            ));
-        }
+        includes
+    }
+
+    /// The permissions of the catalog, and those the role already had.
+    fn grants(&self, codes: &[String], errors: &mut Vec<FieldError>) -> Vec<String> {
         let mut grants: Vec<String> = Vec::new();
-        for g in &input.grants {
+        for g in codes {
             let g = g.trim();
-            let known = g == "*" || index_of(&catalog, g).is_some();
-            let kept = before
-                .as_ref()
+            let known = g == "*" || index_of(self.catalog, g).is_some();
+            let kept = self
+                .before
                 .is_some_and(|b| b.grants.iter().any(|old| old == g));
             if known || kept {
                 grants.push(g.to_string());
@@ -980,6 +994,43 @@ impl WriteCtx<'_> {
                 ));
             }
         }
+        grants
+    }
+}
+
+impl WriteCtx<'_> {
+    /// Saves a database role (`access.role.save`): a new one (no `id`) or a change to an existing
+    /// one (its `id` and the `version` from the form). Reports all field errors together.
+    pub fn save_access_role(&mut self, input: RoleInput) -> Result<RoleView> {
+        let catalog = self.app().access_catalog();
+        let roles = store::roles(self.conn())?;
+        let before = match &input.id {
+            Some(id) => Some(role_to_change(&roles, id, input.version)?),
+            None => None,
+        };
+        let code = input.code.trim().to_string();
+        let name = crate::users::clean_name(&input.name);
+        let mut errors: Vec<FieldError> = Vec::new();
+        let form = RoleForm {
+            catalog: &catalog,
+            roles: &roles,
+            id: input.id,
+            before: before.as_ref(),
+        };
+        form.check_code(&code, &mut errors);
+        form.check_name(&name, &mut errors);
+        // The includes: bricks by code, roles by code → id.
+        let self_id = input.id.unwrap_or_else(Id::new);
+        let mut includes = form.includes(&input.includes, self_id, &mut errors);
+        includes.sort();
+        includes.dedup();
+        if let Some(cycle) = cycle_through(&roles, self_id, &includes) {
+            errors.push(FieldError::new(
+                "role.includes",
+                format!("Цикл у складі ролей: {}", cycle.join(" → ")),
+            ));
+        }
+        let mut grants = form.grants(&input.grants, &mut errors);
         grants.sort();
         grants.dedup();
         let start = input
@@ -1154,9 +1205,15 @@ impl WriteCtx<'_> {
     /// get no other.
     pub fn set_access_user_roles(&mut self, user: &Id, codes: &[String]) -> Result<Effective> {
         let who = self.user(user)?;
-        if !who.is_person() {
+        if who.is_system() {
             return Err(Error::business(
-                "Ролі надають лише людям: службовий користувач має всі права",
+                "Службовому користувачу ролей не надають: він має всі права",
+            ));
+        }
+        if codes.is_empty() && !who.is_person() {
+            return Err(Error::field(
+                "roles",
+                "Виберіть права сервісу: без жодної ролі він нічого не прочитає",
             ));
         }
         let roles = store::roles(self.conn())?;
@@ -1175,7 +1232,7 @@ impl WriteCtx<'_> {
                 Some(r) if !given(r) => errors.push(FieldError::new(
                     "roles",
                     format!(
-                        "Роль «{}» не можна призначити: у цій редакції програми людям дають лише ролі {}; інші ролі — у редакції Enterprise",
+                        "Роль «{}» не можна призначити: у цій редакції програми дають лише ролі {}; інші ролі — у редакції Enterprise",
                         r.name,
                         catalog
                             .seeds()
@@ -1229,7 +1286,7 @@ impl WriteCtx<'_> {
     fn guard_lockout(
         &self,
         roles_before: &[StoredRole],
-        assignments_before: &[(Id, Id)],
+        assignments_before: &[Assignment],
     ) -> Result<()> {
         if self.actor().is_system() {
             return Ok(());

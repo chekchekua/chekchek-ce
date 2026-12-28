@@ -27,6 +27,7 @@ Future<ClosingImpactViewHarness> _pump(
   JsonMap json, {
   Size window = const Size(1600, 1000),
   Future<RepostCheck> Function(JobControl control)? onRepostCheck,
+  void Function(String id)? onOpenDocument,
 }) async {
   final report = ClosingImpact.fromJson(json);
   await pumpHost(
@@ -35,6 +36,7 @@ Future<ClosingImpactViewHarness> _pump(
       impact: report.month(_october)!,
       later: report.laterChanged(_october),
       onRepostCheck: onRepostCheck,
+      onOpenDocument: onOpenDocument,
     ),
     window: window,
   );
@@ -255,13 +257,14 @@ void main() {
   });
 
   testWidgets('the documents that would give other entries '
-      'after a repost — on demand, with what changes; a refused one; none', (
-    tester,
-  ) async {
+      'after a repost — on demand, with what is and what becomes; a refused '
+      'one; none', (tester) async {
     var calls = 0;
+    final opened = <String>[];
     final view = await _pump(
       tester,
       impactJson(),
+      onOpenDocument: opened.add,
       onRepostCheck: (_) async {
         calls++;
         return RepostCheck.fromJson({
@@ -273,7 +276,45 @@ void main() {
               'document': 'd1',
               r'document$': 'Коригування надходження КН-000003 від 14.10.2026',
               'date': '2026-10-14',
-              'sources': ['primary', 'vat.registers'],
+              'sources': ['primary', 'fop.goods_cost'],
+              'sourceLabels': ['Документ', 'Витрати на товар підприємця'],
+              'changes': [
+                {
+                  'dr': '92',
+                  'cr': '631',
+                  'analytics': 'Дт Оренда; Кт ТОВ «Постач»',
+                  'measure': 'Сума',
+                  'kind': 'AMOUNT',
+                  'before': '1000.00',
+                  'after': '1200.50',
+                  'delta': '200.50',
+                },
+                {
+                  'register': 'stock',
+                  r'register$': 'Товари на складах',
+                  'analytics': 'Цукор, Основний склад',
+                  'measure': 'Кількість',
+                  'kind': 'QTY',
+                  'before': '5.000',
+                  'after': '0.000',
+                  'delta': '-5.000',
+                },
+              ],
+              'changesTotal': 7,
+            },
+            {
+              'document': 'd3',
+              r'document$': 'Z-звіт ЗРП-000002 від 15.10.2026',
+              'date': '2026-10-15',
+              'sources': ['primary', 'fop.goods_cost'],
+              'sourceLabels': ['Документ', 'Витрати на товар підприємця'],
+            },
+            // An older server names no source: the code is never shown.
+            {
+              'document': 'd4',
+              r'document$': 'Списання з рахунку СР-000004 від 13.11.2026',
+              'date': '2026-11-13',
+              'sources': ['fop.goods_cost'],
             },
           ],
           'errors': [
@@ -291,16 +332,37 @@ void main() {
     await view.repostRun.tap();
     expect(calls, 1);
     final t = view.repost;
-    expect(t.rowCount, 1);
+    expect(t.rowCount, 5);
     expect(
       t.cell(0, 'Документ'),
       'Коригування надходження КН-000003 від 14.10.2026',
     );
     expect(t.cell(0, 'Дата'), '14.10.2026');
+    expect(t.cell(0, 'Проводка чи регістр'), 'Дт 92 Кт 631');
+    expect(t.cell(0, 'Аналітика'), 'Дт Оренда; Кт ТОВ «Постач»');
+    expect(t.cell(0, 'Показник'), 'Сума');
+    expect(_n(t.cell(0, 'Було')), '1 000,00');
+    expect(_n(t.cell(0, 'Стане')), '1 200,50');
+    expect(_n(t.cell(0, 'Різниця')), '+200,50');
+    // The second figure of the same document: its name is not repeated.
+    expect(t.cell(1, 'Документ'), '');
+    expect(t.cell(1, 'Проводка чи регістр'), 'Товари на складах');
+    expect(t.cell(1, 'Різниця'), startsWith('−5'));
+    expect(t.cell(2, 'Проводка чи регістр'), 'Ще змін: 5');
+    // Only a text or a mark of the rows differs: no figure to show.
     expect(
-      t.cell(0, 'Що зміниться'),
-      'проводки й рухи документа, розрахунок «vat.registers»',
+      t.cell(3, 'Проводка чи регістр'),
+      'Суми й рахунки ті самі, зміниться опис або ознаки: проводки й рухи '
+      'документа, розрахунок «Витрати на товар підприємця»',
     );
+    expect(
+      t.cell(4, 'Проводка чи регістр'),
+      'Суми й рахунки ті самі, зміниться опис або ознаки: розрахунки за '
+      'документом',
+    );
+    expect(view, hidesTextContaining('fop.goods_cost'));
+    await view.repostDocument('d3').tap();
+    expect(opened, ['d3']);
     expect(view.repostRefused.text, contains('недостатньо товару'));
     expect(view.repostNone.exists, isFalse);
   });

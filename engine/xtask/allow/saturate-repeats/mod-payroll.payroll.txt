@@ -1,0 +1,15 @@
+# The zone `mod-payroll.payroll` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats
+mod-payroll.payroll: a calculation explanation shows a missing operand as 0 / blank; no number in the books changes 23
+mod-payroll.payroll: a document that names no period of its own applies to the month of the form or of the document (the register's rule) 7
+mod-payroll.payroll: a field of the document or its row: a blank or malformed value reads as not entered; the typed check of the document reports a malformed one 6
+mod-payroll.payroll: a missing key or an empty list adds nothing, so the total is zero 6
+mod-payroll.payroll: a report or a read method shows a missing value as empty (0 / blank); it writes nothing to the books 14
+mod-payroll.payroll: an optional value not entered: none (0 / empty) is its meaning, as the form shows it 6
+mod-payroll.payroll: an optional value that was not entered means none (0 / empty), as the form shows it 26
+mod-payroll.payroll: calendar arithmetic on a date the program accepts (module_sdk_ledger::kernel::min_year…max_year) cannot fail; the fallback is never taken 8
+mod-payroll.payroll: print: a missing or unreadable value prints as a blank cell (the document was checked when posted) 104
+mod-payroll.payroll: text for the user: a missing value shows as empty text 8
+mod-payroll.payroll: the books have nothing for this key, so its cell in the form is 0 6
+mod-payroll.payroll: the source of a trace (an explanation, not a value): what cannot be read names no source 6

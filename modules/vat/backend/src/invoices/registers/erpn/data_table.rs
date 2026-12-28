@@ -2,15 +2,15 @@
 //! services the payer supplies and КВЕД codes of its activities. Codes in the table lift the
 //! volume-based risk criterion of the ERPN simulator.
 
-use engine::prelude::*;
-use rusqlite::{OptionalExtension, params};
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::rows::code_is_well_formed;
 
 /// The kind of a code of the table (`pri_vat_data_table_codes.kind`, [`DataCode::kind`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum DataCodeKind {
     /// УКТЗЕД / ДКПП of goods and services.
     #[value(code = "UKTZED")]
@@ -25,7 +25,7 @@ pub enum DataCodeKind {
 #[schemars(rename = "VatDataCode")]
 pub struct DataCode {
     /// `uktzed` (УКТЗЕД / ДКПП of goods and services) or `kved`.
-    #[schemars(extend("enum" = <DataCodeKind as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <DataCodeKind as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub kind: String,
     pub code: String,
 }
@@ -66,23 +66,23 @@ fn kved_is_well_formed(code: &str) -> bool {
 }
 
 /// Loads the table of an organization: the rows of one organization by its key (a bounded read).
-pub fn load(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<DataTable> {
+pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<DataTable> {
     let tables = ctx.own_tables();
-    let codes = tables
-        .prepare_cached(
-            "SELECT kind, code FROM pri_vat_data_table_codes WHERE org_id = ?1 ORDER BY kind DESC, code",
-        )?
-        .query_map([org], |r| {
+    let codes = tables.rows(
+        "SELECT kind, code FROM pri_vat_data_table_codes WHERE org_id = ?1 ORDER BY kind DESC, code",
+        own::params![org],
+        |r| {
             Ok(DataCode {
                 kind: r.get(0)?,
                 code: r.get(1)?,
             })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let updated_at: Option<String> = tables
-        .prepare_cached("SELECT updated_at FROM pri_vat_data_tables WHERE org_id = ?1")?
-        .query_row([org], |r| r.get(0))
-        .optional()?;
+        },
+    )?;
+    let updated_at: Option<String> = tables.first(
+        "SELECT updated_at FROM pri_vat_data_tables WHERE org_id = ?1",
+        own::params![org],
+        |r| r.get(0),
+    )?;
     Ok(DataTable {
         org: *org,
         codes,
@@ -134,34 +134,34 @@ pub fn save(ctx: &mut WriteCtx<'_>, org: &Id, codes: &[DataCode]) -> Result<()> 
     clean.sort();
     clean.dedup();
     // The codes of an organization hold for all its periods: a change from the beginning.
-    ctx.write_own(
+    ctx.write_rows(
         crate::model::schema::DATA_TABLE_CODES,
         Some(org),
         ChangeFrom::Start,
-        |own| {
-            own.execute(
+        |table| {
+            table.execute(
                 "DELETE FROM pri_vat_data_table_codes WHERE org_id = ?1",
-                [org],
+                own::params![org],
             )?;
             for c in &clean {
-                own.execute(
+                table.execute(
                     "INSERT INTO pri_vat_data_table_codes(org_id, kind, code) VALUES (?1, ?2, ?3)",
-                    params![org, c.kind, c.code],
+                    own::params![org, c.kind, c.code],
                 )?;
             }
             Ok(())
         },
     )?;
     let now = ctx.app().now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    ctx.write_own(
+    ctx.write_rows(
         crate::model::schema::DATA_TABLES,
         Some(org),
         ChangeFrom::Start,
-        |own| {
-            own.execute(
+        |table| {
+            table.execute(
                 "INSERT INTO pri_vat_data_tables(org_id, updated_at) VALUES (?1, ?2)
                  ON CONFLICT(org_id) DO UPDATE SET updated_at = excluded.updated_at",
-                params![org, now],
+                own::params![org, now],
             )
         },
     )?;

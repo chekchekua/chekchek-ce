@@ -657,7 +657,22 @@ fn project_row(
         key.push((name, Some(CanonValue::Json(json))));
     }
     let key_line = canonical_line(plan.tag, &key)?;
-    match acc.groups.get_mut(&key_line) {
+    add_to_group(&mut acc.groups, key_line, &key, sums, date);
+    if let Some(chart) = chart {
+        add_card_references(plan, chart, date, &values, acc)?;
+    }
+    Ok(())
+}
+
+/// Adds a row to the group of its key: the sums are added, an absent sum adds nothing.
+fn add_to_group(
+    groups: &mut BTreeMap<Vec<u8>, Group>,
+    key_line: Vec<u8>,
+    key: &[(&'static str, Option<CanonValue<'_>>)],
+    sums: Vec<(&'static str, Option<i128>)>,
+    date: NaiveDate,
+) {
+    match groups.get_mut(&key_line) {
         Some(g) => {
             for ((_, total), (_, v)) in g.sums.iter_mut().zip(&sums) {
                 if let Some(v) = v {
@@ -674,37 +689,44 @@ fn project_row(
                 .iter()
                 .filter_map(|(n, v)| v.as_ref().map(|v| (*n, Owned::of(v))))
                 .collect();
-            acc.groups.insert(key_line, Group { key, sums, date });
+            groups.insert(key_line, Group { key, sums, date });
         }
     }
-    // The references of the cards (the GL entries only).
-    if let Some(chart) = chart {
-        let get = |at: usize| -> Option<&str> {
-            match values.get(at) {
-                Some((_, Some(CanonValue::Text(t)))) => Some(*t),
-                _ => None,
-            }
-        };
-        for &at in &plan.carriers {
-            if let Some(id) = get(at) {
-                acc.refs
-                    .push((date, CARDS_OF_CARRIERS.to_string(), parse_id(id)?));
-            }
+}
+
+/// The references of the cards (the GL entries only).
+fn add_card_references(
+    plan: &Plan,
+    chart: &super::accounts::Chart,
+    date: NaiveDate,
+    values: &[(&'static str, Option<CanonValue<'_>>)],
+    acc: &mut RecorderRows,
+) -> Result<()> {
+    let get = |at: usize| -> Option<&str> {
+        match values.get(at) {
+            Some((_, Some(CanonValue::Text(t)))) => Some(*t),
+            _ => None,
         }
-        for (account_at, subs_at) in &plan.sides {
-            let Some(account) = get(*account_at) else {
-                continue;
-            };
-            let Some(acc_def) = chart.get(account) else {
-                continue;
-            };
-            for (i, kind) in acc_def.subconto.iter().enumerate().take(3) {
-                if kind == CARDS_OF_CONTRACTS
-                    && let Some(id) = get(subs_at[i])
-                    && let Ok(id) = Id::parse(id)
-                {
-                    acc.refs.push((date, CARDS_OF_CONTRACTS.to_string(), id));
-                }
+    };
+    for &at in &plan.carriers {
+        if let Some(id) = get(at) {
+            acc.refs
+                .push((date, CARDS_OF_CARRIERS.to_string(), parse_id(id)?));
+        }
+    }
+    for (account_at, subs_at) in &plan.sides {
+        let Some(account) = get(*account_at) else {
+            continue;
+        };
+        let Some(acc_def) = chart.get(account) else {
+            continue;
+        };
+        for (i, kind) in acc_def.subconto.iter().enumerate().take(3) {
+            if kind == CARDS_OF_CONTRACTS
+                && let Some(id) = get(subs_at[i])
+                && let Ok(id) = Id::parse(id)
+            {
+                acc.refs.push((date, CARDS_OF_CONTRACTS.to_string(), id));
             }
         }
     }

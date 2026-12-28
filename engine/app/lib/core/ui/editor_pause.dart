@@ -7,6 +7,8 @@
 // on another field).
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 /// An editor that stepped aside.
@@ -76,6 +78,90 @@ abstract final class EditorPause {
   /// Removes [stepAside] if it is still the one registered for [node].
   static void unregister(FocusNode node, EditorStepAside stepAside) {
     if (identical(_editors[node], stepAside)) _editors.remove(node);
+  }
+
+  /// What an editor does when a command is about to read the form, by its focus
+  /// node ([commitTyping]).
+  static final _commits = <FocusNode, bool Function()>{};
+
+  /// The editor of [node] (which it or a node under it holds) passes what is
+  /// typed on to the form with [commit], which is `false` if the text cannot be
+  /// a value: then the editor has said why. [PausableEditor] registers itself.
+  static void registerCommit(FocusNode node, bool Function() commit) =>
+      _commits[node] = commit;
+
+  /// Removes [commit] if it is still the one registered for [node].
+  static void unregisterCommit(FocusNode node, bool Function() commit) {
+    // A tear-off of the same editor is equal, not identical.
+    if (_commits[node] == commit) _commits.remove(node);
+  }
+
+  /// Called before a command of a form reads its values (save, post, print, the
+  /// main button of a dialog), from a key and from a button: the editor with
+  /// the keyboard passes on what is typed into it and keeps the keyboard.
+  /// `false` means the typed text cannot be a value and the editor has said
+  /// why: the command does not run, so nothing typed is lost unnoticed.
+  ///
+  /// The one place for it is what runs the commands (`ActionHostState.run`, the
+  /// main action of `AppDialog`), not each form or field.
+  static bool commitTyping() {
+    // A click on the button of the command left the field first, and the field
+    // could not keep what was typed ([dropped]).
+    if (_dropped case final tell?) {
+      final sameClick = _droppedAt.elapsed < _click;
+      _forgetDropped();
+      if (sameClick) {
+        tell();
+        return false;
+      }
+    }
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null) return true;
+    for (final node in [focus, ...focus.ancestors]) {
+      final commit = _commits[node];
+      if (commit != null) return commit();
+    }
+    return true;
+  }
+
+  /// What to tell about the text an editor has just dropped ([dropped]).
+  static VoidCallback? _dropped;
+
+  /// Since the text was dropped. A press of a screen reader has no pointer
+  /// event to end the click with, so the time ends it.
+  static final _droppedAt = Stopwatch();
+  static const _click = Duration(seconds: 1);
+
+  /// Called by an editor that was left with typed text that is not a value (a
+  /// day the month does not have, a search with nothing chosen) and shows its
+  /// value again. If the same click presses a command, the command does not run
+  /// ([commitTyping]) and [tell] says what was dropped; the next key or click is
+  /// a new intention.
+  static void dropped(VoidCallback tell) {
+    if (_dropped == null) {
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_onPointer);
+      HardwareKeyboard.instance.addHandler(_onKeyPressed);
+    }
+    _dropped = tell;
+    _droppedAt
+      ..reset()
+      ..start();
+  }
+
+  static void _onPointer(PointerEvent event) {
+    if (event is PointerDownEvent) _forgetDropped();
+  }
+
+  static bool _onKeyPressed(KeyEvent event) {
+    if (event is KeyDownEvent) _forgetDropped();
+    return false;
+  }
+
+  static void _forgetDropped() {
+    if (_dropped == null) return;
+    _dropped = null;
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_onPointer);
+    HardwareKeyboard.instance.removeHandler(_onKeyPressed);
   }
 
   /// Called as the keyboard leaves [focus]: the nearest registered editor (the
@@ -157,6 +243,7 @@ mixin PausableEditor<T extends StatefulWidget> on State<T> {
     _watched = node;
     EditorPause.register(node, _stepAside);
     EditorPause._typing[node] = _holdsTypingNow;
+    EditorPause.registerCommit(node, _commitTypingNow);
   }
 
   void unwatchPause() {
@@ -167,6 +254,7 @@ mixin PausableEditor<T extends StatefulWidget> on State<T> {
       if (EditorPause._typing[node] == _holdsTypingNow) {
         EditorPause._typing.remove(node);
       }
+      EditorPause.unregisterCommit(node, _commitTypingNow);
     }
     _watched = null;
   }
@@ -179,6 +267,13 @@ mixin PausableEditor<T extends StatefulWidget> on State<T> {
   bool get holdsTyping => false;
 
   bool _holdsTypingNow() => mounted && holdsTyping;
+
+  /// Passes what is typed on to the form while the field keeps the keyboard
+  /// ([EditorPause.commitTyping]). `false` if the text cannot be a value; the
+  /// editor has said why.
+  bool commitTyped();
+
+  bool _commitTypingNow() => !mounted || commitTyped();
 
   /// What the loss of the focus does to this editor.
   void onLeave();

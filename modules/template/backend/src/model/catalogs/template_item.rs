@@ -15,16 +15,16 @@
 //! the field states. All of them, and the invariants, read through `&dyn PostingReads` and cannot
 //! write.
 
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{Card, CatalogFields, CatalogInvariants, Kind, Ref, TypedRow};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Card, CatalogFields, CatalogInvariants, Kind, Ref, TypedRow};
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Місце зберігання»: the marker of the catalog type, used as `Ref<TemplateItem>` in a field
     /// of the module and as `TemplateItem::CODE` wherever the code is needed.
     pub TemplateItem = "template.item"
 );
-engine::typed_catalog!(TemplateItem => TemplateItemData);
+module_sdk_ledger::typed_catalog!(TemplateItem => TemplateItemData);
 
 /// Code of the catalog type.
 pub const TEMPLATE_ITEM: &str = TemplateItem::CODE;
@@ -41,12 +41,12 @@ pub struct TemplateItemData {
         hint = "Де фізично зберігаються цінності: склад, приміщення, майданчик"
     )]
     pub address: String,
-    /// The core's base card (`engine::kinds::Employee`): a module refers to a core card by its
-    /// marker, never by a catalog code of another module.
+    /// The core's base card (`module_sdk_ledger::kinds::Employee`): a module refers to a core card
+    /// by its marker, never by a catalog code of another module.
     #[field(
         label = "Матеріально відповідальна особа",
         hint = "Підписує акти приймання-передачі від імені зберігача",
-        meta = engine::people::mvo_of_card
+        meta = module_sdk_ledger::people::mvo_of_card
     )]
     pub responsible: Option<Ref<Employee>>,
     /// The bound of the rule `template.place_within_capacity` (template Т4).

@@ -10,8 +10,10 @@
 //! Інструкція № 291 рах. 64, 65, 66 (the settlement analytics by employee and by kinds of payments
 //! and deductions, the taxes by kind).
 
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RecorderData, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RecorderData, RuleMeta,
+};
 use serde_json::json;
 
 use crate::hr::doc_types;
@@ -32,15 +34,15 @@ pub(crate) const ACCRUING: &[&str] = &[
 
 /// The settlement accounts of the accruals.
 pub(crate) const SETTLEMENT: &[&str] = &[
-    engine::acc::WAGES.code(),
-    engine::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
+    module_sdk_ledger::acc::WAGES.code(),
+    module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
 ];
 
 /// The account of a civil-law fee by the policy (`gphSettlementAccount`) when it is not 663.
-pub(crate) const GPH_OTHER: &str = engine::acc::OTHER_CREDITORS.code();
+pub(crate) const GPH_OTHER: &str = module_sdk_ledger::acc::OTHER_CREDITORS.code();
 
 /// The date of the redaction of Інструкція № 291 that the rules cite.
-pub(crate) const I291: kernel::trace::Redaction = (2025, 12, 23);
+pub(crate) const I291: module_sdk_ledger::kernel::trace::Redaction = (2025, 12, 23);
 
 pub(crate) fn signed_value(m: &StoredMovement, resource: &str) -> Result<Decimal> {
     let v = m.row.amount(resource)?.decimal();
@@ -82,9 +84,9 @@ pub(crate) fn mismatch(
     let _ = ctx;
     Finding::new(format!(
         "Рухи регістру «{register_label}» не відповідають проводкам документа ({shown_key}): регістр {}, {what} {}, різниця {}",
-        kernel::format_amount_ua(Amount::new(register)),
-        kernel::format_amount_ua(Amount::new(ledger)),
-        kernel::format_amount_ua(Amount::new(difference)),
+        module_sdk_ledger::kernel::format_amount_ua(Amount::new(register)),
+        module_sdk_ledger::kernel::format_amount_ua(Amount::new(ledger)),
+        module_sdk_ledger::kernel::format_amount_ua(Amount::new(difference)),
     ))
     .document(doc.id)
     .key(key.clone())

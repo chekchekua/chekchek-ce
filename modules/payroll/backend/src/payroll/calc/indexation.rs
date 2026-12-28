@@ -27,23 +27,22 @@
 //!   months: the difference is accrued with the period of action in the past
 //!   ([`retro_indexation_rows_t`]).
 //!
-//! The calculation builder computes the amount ([`kernel::trace::Calc`], rule `payroll.indexation`,
-//! [`crate::payroll::explain::indexation`]). The same arithmetic gives the row's number and, while
-//! a save records, its trace: the base month and why it is that one, the CPI of the months with the
-//! thresholds exceeded (table `cpi`), the subsistence minimum, the fixed amount and the proportion
-//! of a part-time job.
+//! The calculation builder computes the amount ([`module_sdk_ledger::kernel::trace::Calc`], rule
+//! `payroll.indexation`, [`crate::payroll::explain::indexation`]). The same arithmetic gives the
+//! row's number and, while a save records, its trace: the base month and why it is that one, the
+//! CPI of the months with the thresholds exceeded (table `cpi`), the subsistence minimum, the fixed
+//! amount and the proportion of a part-time job.
 
 use crate::hr::WorkRate;
-use kernel::Exact;
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::explain::{Explain, Subject};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use kernel::OnDate;
-use kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val, Value};
+use module_sdk_ledger::explain::{Explain, Subject};
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val, Value};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use rust_decimal_macros::dec;
 
 use crate::hr::HrTermsRecord;
@@ -51,26 +50,29 @@ use crate::hr::Timeline;
 use crate::hr::{Employee, EmploymentType};
 use crate::hr::{HR_REGISTER, TermsEvent};
 use crate::model::policy::IndexationPartialMonth;
-use crate::payroll::calc::salary::salary_calc;
+use crate::payroll::calc::salary::offset_piece_work;
 use crate::payroll::calc::{AccrualRow, Env, PayrollDocs, T_ACCRUALS, fill};
 use crate::payroll::documents::indexation_base::{self as base_doc, INDEXATION_DOC};
 use crate::payroll::documents::payroll_accrual::model::AccrualLine;
+use crate::payroll::documents::piece_work;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::indexation::index_reasons as r;
 use crate::payroll::domain::rules::taxes::non_negative_t;
 use crate::payroll::explain::indexation as rule;
 use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
 use crate::payroll::model::norms as payroll_norms;
-use crate::payroll::registers::payroll_accruals::{ACCRUALS, AccrualFact};
-use engine::norms::keys as norms;
+use crate::payroll::registers::payroll_accruals::AccrualFact;
+use module_sdk_ledger::norms::keys as norms;
 
 mod diia;
 mod law;
 mod new_hire;
+mod retro;
 mod suspension;
 use diia::indexation_status;
 pub use diia::{DIIA_INDEXATION_NORM, diia_city_indexed};
 use law::{lag_months, reset_month};
+pub(crate) use retro::retro_indexation_rows_t;
 use suspension::carried_steps;
 pub use suspension::suspended;
 
@@ -122,7 +124,11 @@ impl Reset {
     }
 }
 
-fn resets(ctx: &dyn engine::BoundedReads, org: &Id, emp: &Employee) -> Result<Vec<Reset>> {
+fn resets(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    emp: &Employee,
+) -> Result<Vec<Reset>> {
     let mut out = Vec::new();
     if let Some(m) = emp.indexation_base_month {
         out.push(Reset::Set {
@@ -359,8 +365,8 @@ impl BaseFrom {
 /// The source of a parameter on a date, for a trace; [`Source::Input`] if it cannot be read (the
 /// number itself comes from the same reading of the calculation).
 fn norm_source<T>(
-    ctx: &dyn engine::BoundedReads,
-    key: engine::norms::Norm<T>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: module_sdk_ledger::norms::Norm<T>,
     date: NaiveDate,
 ) -> Source {
     payroll_norms::source(ctx, key, date)
@@ -368,7 +374,7 @@ fn norm_source<T>(
 
 /// The CPI count from base month `base` for month `m`, and the threshold in force on that month.
 fn cpi_count(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     base: Period,
     m: Period,
 ) -> Result<(rules::CpiCount, Decimal)> {
@@ -433,7 +439,7 @@ fn growth_t(
 /// (п. 7).
 fn subsistence_t(
     c: &mut Calc,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     m: Period,
     main_income: &Val,
 ) -> Result<Val> {
@@ -515,14 +521,15 @@ pub fn work_rate_of<'a>(rows: impl IntoIterator<Item = &'a AccrualRow>) -> Decim
     let (mut share, mut days) = (Decimal::ZERO, Decimal::ZERO);
     for r in rows {
         if let Some(n) = r.norm_days.filter(|n| *n > 0) {
-            let (worked, n) = (r.days.max(0), i64::from(n));
-            share += rules::time_share(
+            let (worked, n) = (r.time(), i64::from(n));
+            share += rules::time_share_of(
                 // saturate: a row or a record without its own work rate is at the full rate (1)
-                r.work_rate.unwrap_or(WorkRate::FULL).value(),
+                r.work_rate.unwrap_or(WorkRate::FULL),
                 worked,
                 n,
-            );
-            days += rules::time_share(Decimal::ONE, worked, n);
+            )
+            .decimal();
+            days += rules::time_share_of(WorkRate::FULL, worked, n).decimal();
         }
     }
     if days.is_zero() || share.is_zero() {
@@ -571,7 +578,7 @@ pub fn due_at_rate(
 )]
 pub(crate) fn due_at_rate_t(
     c: &mut Calc,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     m: Period,
@@ -668,7 +675,7 @@ pub(crate) fn due_at_rate_t(
     reason = "the separate inputs of one step, grouping them is a separate refactor"
 )]
 pub fn due(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     m: Period,
@@ -691,7 +698,7 @@ pub fn due(
 )]
 pub(crate) fn due_t(
     c: &mut Calc,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     m: Period,
@@ -726,6 +733,74 @@ pub(crate) fn due_t(
         main_income
     };
     let list = resets(ctx, org, emp)?;
+    let law = reset_month(ctx, m.first_day())?;
+    let Some((implicit, start, base_from)) = first_base(ctx, org, emp, m, &list, law)? else {
+        return Ok(None);
+    };
+    // Walk the resets up to the month.
+    let mut state = BaseState {
+        base: start,
+        base_from,
+        fixed: Fixed::zero(),
+        missing: None,
+    };
+    // Raises before the implicit base month are superseded by it.
+    for reset in list
+        .iter()
+        .filter(|r| r.month() <= m && (!implicit || r.month() > start))
+    {
+        state.apply(c, ctx, m, reset, main_income)?;
+    }
+
+    let carried = state.supersede(ctx, org, law, m)?;
+    let BaseState {
+        base,
+        base_from,
+        fixed,
+        missing,
+    } = state;
+    c.note(|| base_from.reason(base));
+    suspension::note_carried(c, &carried);
+    let (count, threshold) = cpi_count(ctx, base, m)?;
+    let missing = missing.or(count.missing);
+    if let Some(x) = missing {
+        c.note(|| Reason::new(r::INDEX_CPI_MISSING).param("month", x));
+    }
+    let growth = growth_t(c, &count, m, threshold, &carried);
+    // Without a growth the indexed income is not a part of the amount: its branches (the minimum of
+    // a combined job, the cap) are computed without being recorded.
+    let mut quiet = Calc::off();
+    let cc = if growth.is_zero() {
+        &mut quiet
+    } else {
+        &mut *c
+    };
+    let pm = subsistence_t(cc, ctx, m, main_income)?;
+    let indexed = indexed_t(cc, income, time_share, &pm, partial);
+    let (variable, variable_exact) = variable_t(c, &indexed, &growth);
+    let amount = amount_t(c, &fixed, &variable);
+    Ok(Some(DueT {
+        amount,
+        variable,
+        variable_exact,
+        indexed,
+        increments: Percent::new(growth.decimal()),
+        fixed,
+        base_month: base,
+        missing_cpi: missing,
+    }))
+}
+
+/// The base month before the resets are walked: whether the budget law or the hire set it, the month
+/// and what set it. `None` — nothing is indexed.
+fn first_base(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    emp: &Employee,
+    m: Period,
+    list: &[Reset],
+    law: Option<Period>,
+) -> Result<Option<(bool, Period, BaseFrom)>> {
     // If the employee has no own base month (card, document `payroll.indexation_base`), it is the
     // one set by the budget law in force on the month (Закон про Держбюджет-2026: січень 2026; ч. 1
     // ст. 4 Закону № 1282-XII, п. 1-1 Порядку № 1078; ст. 41 Закону № 4695-IX). A newly hired
@@ -733,7 +808,6 @@ pub(crate) fn due_t(
     // the CPI of a new employee from the month after the raise of the position's salary, not from
     // the hire ([`position_month`]; the hire month only for a position created in it).
     let explicit = list.iter().any(|r| matches!(r, Reset::Set { .. }));
-    let law = reset_month(ctx, m.first_day())?;
     let implicit = match (explicit, law) {
         (false, Some(law)) => Some(match hire_date(ctx, org, emp, m)? {
             Some(h) if Period::of(h) > law => new_hire_base(ctx, org, emp, h, law)?,
@@ -741,30 +815,43 @@ pub(crate) fn due_t(
         }),
         _ => None,
     };
-    let (mut base, mut base_from) = match (&implicit, list.first()) {
+    let (base, base_from) = match (&implicit, list.first()) {
         (Some((b, from)), _) => (*b, from.clone()),
         (None, Some(Reset::Set { month, by, .. })) => (*month, BaseFrom::of_set(by)),
         (None, Some(Reset::Raise { month, raise, .. })) => (*month, BaseFrom::Raise(*raise)),
         (None, None) => return Ok(None),
     };
-    // Walk the resets up to the month.
-    let mut fixed = Fixed::zero();
-    let mut missing = None;
-    // Raises before the implicit base month are superseded by it.
-    let start = base;
-    for reset in list
-        .iter()
-        .filter(|r| r.month() <= m && (implicit.is_none() || r.month() > start))
-    {
+    Ok(Some((implicit.is_some(), base, base_from)))
+}
+
+/// The base month as the resets change it, with the fixed amount of the raises.
+struct BaseState {
+    base: Period,
+    base_from: BaseFrom,
+    fixed: Fixed,
+    /// The first month whose CPI is not known.
+    missing: Option<Period>,
+}
+
+impl BaseState {
+    /// Applies a reset of the base month: a set one, or a raise of the salary.
+    fn apply(
+        &mut self,
+        c: &mut Calc,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        m: Period,
+        reset: &Reset,
+        main_income: &Val,
+    ) -> Result<()> {
         match reset {
             Reset::Set {
                 month,
                 fixed: f,
                 by,
             } => {
-                base = *month;
-                base_from = BaseFrom::of_set(by);
-                fixed = Fixed {
+                self.base = *month;
+                self.base_from = BaseFrom::of_set(by);
+                self.fixed = Fixed {
                     amount: *f,
                     from: match by {
                         SetBy::Document { doc, row } if !f.is_zero() => FixedFrom::Document {
@@ -786,89 +873,82 @@ pub(crate) fn due_t(
                 // of the year). The resets set by the laws are applied in order with the raises,
                 // not only the one for month `m` after them.
                 if let Some(law_then) = reset_month(ctx, month.first_day())?
-                    && law_then > base
+                    && law_then > self.base
                     && law_then <= *month
                 {
-                    base = law_then;
-                    fixed = Fixed::zero();
-                    missing = None;
+                    self.base = law_then;
+                    self.fixed = Fixed::zero();
+                    self.missing = None;
                 }
-                let (count, threshold) = cpi_count(ctx, base, *month)?;
-                missing = missing.or(count.missing);
-                fixed = raise_fixed(
+                let (count, threshold) = cpi_count(ctx, self.base, *month)?;
+                self.missing = self.missing.or(count.missing);
+                self.fixed = raise_fixed(
                     c,
                     ctx,
                     m,
                     &count,
                     threshold,
                     *month,
-                    &fixed,
+                    &self.fixed,
                     *raise,
                     *new_income,
                     main_income,
                 )?;
-                base = *month;
-                base_from = BaseFrom::Raise(*raise);
+                self.base = *month;
+                self.base_from = BaseFrom::Raise(*raise);
             }
         }
+        Ok(())
     }
-    let mut carried = Vec::new();
-    if let Some(reset) = law
-        && reset > base
-        && reset <= m
-    {
-        // The policy may continue the sum formed before a suspension (2024).
-        carried = carried_steps(ctx, org, base, reset, m)?;
-        base = reset;
-        base_from = BaseFrom::LawSupersedes;
-        if carried.is_empty() {
-            fixed = Fixed::zero();
+
+    /// The base month `law` of the budget law in force on the month `m` supersedes an earlier one.
+    /// Returns the steps of the growth carried over a suspension.
+    fn supersede(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        law: Option<Period>,
+        m: Period,
+    ) -> Result<Vec<rules::IndexationStep>> {
+        let mut carried = Vec::new();
+        if let Some(reset) = law
+            && reset > self.base
+            && reset <= m
+        {
+            // The policy may continue the sum formed before a suspension (2024).
+            carried = carried_steps(ctx, org, self.base, reset, m)?;
+            self.base = reset;
+            self.base_from = BaseFrom::LawSupersedes;
+            if carried.is_empty() {
+                self.fixed = Fixed::zero();
+            }
+            // The base month of the budget law supersedes the earlier raises, and with them the CPI
+            // they needed: the indexation of February 2026 does not stop at «немає ІСЦ за березень
+            // 2025», because ст. 41 Закону № 4695-IX counts the CPI from January 2026.
+            self.missing = None;
         }
-        // The base month of the budget law supersedes the earlier raises, and with them the CPI
-        // they needed: the indexation of February 2026 does not stop at «немає ІСЦ за березень
-        // 2025», because ст. 41 Закону № 4695-IX counts the CPI from January 2026.
-        missing = None;
+        Ok(carried)
     }
-    c.note(|| base_from.reason(base));
-    suspension::note_carried(c, &carried);
-    let (count, threshold) = cpi_count(ctx, base, m)?;
-    let missing = missing.or(count.missing);
-    if let Some(x) = missing {
-        c.note(|| Reason::new(r::INDEX_CPI_MISSING).param("month", x));
-    }
-    let growth = growth_t(c, &count, m, threshold, &carried);
-    // Without a growth the indexed income is not a part of the amount: its branches (the minimum of
-    // a combined job, the cap) are computed without being recorded.
-    let mut quiet = Calc::off();
-    let cc = if growth.is_zero() {
-        &mut quiet
-    } else {
-        &mut *c
-    };
-    let pm = subsistence_t(cc, ctx, m, main_income)?;
-    let indexed = indexed_t(cc, income, time_share, &pm, partial);
-    let (variable, variable_exact) = if growth.is_zero() {
+}
+
+/// The indexation of the income: to the kopeck and unrounded.
+fn variable_t(c: &mut Calc, indexed: &Val, growth: &Val) -> (Val, Val) {
+    if growth.is_zero() {
         let z = c.amount("zero", Amount::ZERO, Source::Constant);
         (z.clone(), z)
     } else {
-        let exact = rules::indexation_amount_exact_t(c, &indexed, &growth);
+        let exact = rules::indexation_amount_exact_t(c, indexed, growth);
         (c.money(&exact), exact)
-    };
-    let amount = if variable.is_zero() && !fixed.amount.is_zero() {
+    }
+}
+
+/// The fixed amount of the raises with the indexation of the income.
+fn amount_t(c: &mut Calc, fixed: &Fixed, variable: &Val) -> Val {
+    if variable.is_zero() && !fixed.amount.is_zero() {
         fixed.val(c)
     } else {
-        fixed.plus(c, &variable)
-    };
-    Ok(Some(DueT {
-        amount,
-        variable,
-        variable_exact,
-        indexed,
-        increments: Percent::new(growth.decimal()),
-        fixed,
-        base_month: base,
-        missing_cpi: missing,
-    }))
+        fixed.plus(c, variable)
+    }
 }
 
 /// The fixed amount after a salary raise in `month` (п. 5 Порядку № 1078): that month's indexation
@@ -881,7 +961,7 @@ pub(crate) fn due_t(
 )]
 fn raise_fixed(
     c: &mut Calc,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     m: Period,
     count: &rules::CpiCount,
     threshold: Decimal,
@@ -985,9 +1065,8 @@ impl Indexed {
 /// to be put in place once the table is final ([`Indexed::put`]).
 pub fn rebuild(env: &Env<'_>, doc: &mut Document, p: Period) -> Result<Indexed> {
     let kind = env.kinds.by_code(kind_codes::INDEXATION)?.id;
-    let policy = env.policy(p)?;
+    let partial = env.policy(p)?.indexation_partial_month;
     let kinds = &env.kinds;
-    let ex = env.ctx.explain();
     let rows = doc.rows_mut(T_ACCRUALS);
     // The indexation rows of the month made by the previous recalculation are updated in place
     // below, so the table rows keep their places. Otherwise a row typed after them would take the
@@ -1001,59 +1080,7 @@ pub fn rebuild(env: &Env<'_>, doc: &mut Document, p: Period) -> Result<Indexed> 
             typed.push((i, a));
         }
     }
-    let mut employees: Vec<Id> = Vec::new();
-    for (_, r) in &typed {
-        if !employees.contains(&r.employee) {
-            employees.push(r.employee);
-        }
-    }
-    let trip_kind = kinds
-        .by_code(kind_codes::BUSINESS_TRIP_CONTRACT)
-        // saturate: the accrual kind «Відрядження» may be missing from the catalog of the database;
-        // then no row is a business trip
-        .ok()
-        .map(|k| k.id);
-    let mut months = Vec::new();
-    for emp_id in employees {
-        let mut month = EmployeeMonth::of(emp_id);
-        let mut salary_rows = Vec::new();
-        let mut trip_rows = Vec::new();
-        for (_, r) in typed.iter().filter(|(_, r)| r.employee == emp_id) {
-            let Some(k) = kinds.get(&r.kind) else {
-                continue;
-            };
-            if r.action != p {
-                continue;
-            }
-            if in_indexed_income(k) {
-                month.income += r.amount;
-                month.income_rows += 1;
-            }
-            // Idle time does not count as worked: only the salary rows and the business trip days
-            // paid under the contract do ([`trip_contract_share`]).
-            if k.method == Method::Salary
-                && let Some(n) = r.norm_days.filter(|n| *n > 0)
-            {
-                month.share +=
-                    // saturate: a row or a record without its own work rate is at the full rate (1)
-                    rules::time_share(r.work_rate.unwrap_or(WorkRate::FULL).value(), r.days.max(0), i64::from(n));
-                salary_rows.push(r);
-            } else if Some(k.id) == trip_kind {
-                trip_rows.push(r);
-            }
-        }
-        if !trip_rows.is_empty() {
-            let emp = Employee::load(env.ctx, &emp_id)?;
-            let tl = Timeline::load(env.ctx, &env.org, &emp)?;
-            let (share, days) = trip_contract_share(env, &emp, &tl, p, trip_rows.iter().copied())?;
-            month.share += share;
-            month.trip_days = days;
-            month.trip_rows = trip_rows.len();
-        }
-        month.salary_rows = salary_rows.len();
-        month.rate = work_rate_of(salary_rows.iter().copied());
-        months.push(month);
-    }
+    let months = months_of(env, &typed, p)?;
     // п. 7 Порядку № 1078: the income of the main place of work of an internal combined job
     let income_of: BTreeMap<Id, (Amount, usize)> = months
         .iter()
@@ -1069,74 +1096,137 @@ pub fn rebuild(env: &Env<'_>, doc: &mut Document, p: Period) -> Result<Indexed> 
         return Ok(out);
     }
     let mut inserts = Vec::new();
-    for month in months {
-        if !month.income.is_positive() {
-            continue;
-        }
-        let emp_id = month.employee;
-        let emp = Employee::load(env.ctx, &emp_id)?;
-        let (main_id, (main_income, main_rows)) = match (emp.employment, emp.main_record) {
-            (EmploymentType::InternalCombo, Some(main)) => (
-                Some(main),
-                // saturate: a main record without income rows in the month has an income of 0 in 0 rows
-                income_of.get(&main).copied().unwrap_or((Amount::ZERO, 0)),
-            ),
-            _ => (None, (Amount::ZERO, 0)),
-        };
-        let rows_of = |who: Id, count: usize| {
-            move || {
-                Source::rows(T_ACCRUALS, count)
-                    .filter("employee", who)
-                    .filter("actionPeriod", p)
-            }
-        };
-        let mut c = ex.calc();
-        let income = c.amount("income", month.income, rows_of(emp_id, month.income_rows));
-        let share = c.coef(
-            "timeShare",
-            month.share,
-            rows_of(emp_id, month.salary_rows + month.trip_rows),
-        );
-        let share = trip_worked_t(&mut c, share, month.trip_days);
-        let rate = c.coef("workRate", month.rate, rows_of(emp_id, month.salary_rows));
-        let main = c.amount(
-            "mainIncome",
-            main_income,
-            // saturate: in the trace source of the main income, without a main record the rows are
-            // the employee's own
-            rows_of(main_id.unwrap_or(emp_id), main_rows),
-        );
-        let Some(d) = due_at_rate_t(
-            &mut c,
-            env.ctx,
-            &env.org,
-            &emp,
-            p,
-            &income,
-            &share,
-            &rate,
-            policy.indexation_partial_month,
-            &main,
-        )?
-        else {
+    for month in &months {
+        let Some((row, trace)) = month_row(env, p, kind, partial, month, &income_of)? else {
             continue;
         };
-        if !d.amount.is_positive() {
-            continue;
+        if let Some(t) = trace {
+            out.traces.push((month.employee, t));
         }
-        let mut row = AccrualRow::new(Ref::new(emp_id), Ref::new(kind), p, d.amount.amount());
-        // The base shown on the row is the indexed income to the kopeck (the calculation uses it
-        // unrounded).
-        row.base = Some(Amount::new(d.indexed.decimal()));
-        row.percent = Some(d.increments);
-        row.note = rule::row_note(&d.plain(), main_income);
-        if let Some(t) = c.finish(rule::INDEXATION, &d.amount) {
-            out.traces.push((emp_id, t));
-        }
-        inserts.push((emp_id, row));
+        inserts.push((month.employee, row));
     }
     fill::place_derived(rows, &is_indexation, inserts, INDEXATION_RULE)?;
     Ok(out)
+}
+
+/// The indexed income, the time worked and the work rate of every employee of the rows.
+fn months_of(
+    env: &Env<'_>,
+    typed: &[(usize, AccrualRow)],
+    p: Period,
+) -> Result<Vec<EmployeeMonth>> {
+    let kinds = &env.kinds;
+    let mut employees: Vec<Id> = Vec::new();
+    for (_, r) in typed {
+        if !employees.contains(&r.employee) {
+            employees.push(r.employee);
+        }
+    }
+    let trip_kind = kinds.by_code(kind_codes::BUSINESS_TRIP_CONTRACT)?.id;
+    let mut months = Vec::new();
+    for emp_id in employees {
+        let mut month = EmployeeMonth::of(emp_id);
+        let mut salary_rows = Vec::new();
+        let mut trip_rows = Vec::new();
+        for (_, r) in typed.iter().filter(|(_, r)| r.employee == emp_id) {
+            let k = kinds.require(&r.kind)?;
+            if r.action != p {
+                continue;
+            }
+            if in_indexed_income(k) {
+                month.income += r.amount;
+                month.income_rows += 1;
+            }
+            // Idle time does not count as worked: only the salary rows and the business trip days
+            // paid under the contract do ([`trip_contract_share`]).
+            if piece_work::carries_time(k.method)
+                && let Some(n) = r.norm_days.filter(|n| *n > 0)
+            {
+                month.share +=
+                    // saturate: a row or a record without its own work rate is at the full rate (1)
+                    rules::time_share_of(r.work_rate.unwrap_or(WorkRate::FULL), r.time(), i64::from(n)).decimal();
+                salary_rows.push(r);
+            } else if k.id == trip_kind {
+                trip_rows.push(r);
+            }
+        }
+        if !trip_rows.is_empty() {
+            let emp = Employee::load(env.ctx, &emp_id)?;
+            let tl = Timeline::load(env.ctx, &env.org, &emp)?;
+            let (share, days) = trip_contract_share(env, &emp, &tl, p, trip_rows.iter().copied())?;
+            month.share += share;
+            month.trip_days = days;
+            month.trip_rows = trip_rows.len();
+        }
+        month.salary_rows = salary_rows.len();
+        month.rate = work_rate_of(salary_rows.iter().copied());
+        months.push(month);
+    }
+    Ok(months)
+}
+
+/// The indexation row of an employee for month `p` with its trace, if the indexation is due.
+/// `income_of` is the indexed income of every employee and the number of its rows.
+fn month_row(
+    env: &Env<'_>,
+    p: Period,
+    kind: Id,
+    partial: IndexationPartialMonth,
+    month: &EmployeeMonth,
+    income_of: &BTreeMap<Id, (Amount, usize)>,
+) -> Result<Option<(AccrualRow, Option<Trace>)>> {
+    if !month.income.is_positive() {
+        return Ok(None);
+    }
+    let emp_id = month.employee;
+    let emp = Employee::load(env.ctx, &emp_id)?;
+    let (main_id, (main_income, main_rows)) = match (emp.employment, emp.main_record) {
+        (EmploymentType::InternalCombo, Some(main)) => (
+            Some(main),
+            // saturate: a main record without income rows in the month has an income of 0 in 0 rows
+            income_of.get(&main).copied().unwrap_or((Amount::ZERO, 0)),
+        ),
+        _ => (None, (Amount::ZERO, 0)),
+    };
+    let rows_of = |who: Id, count: usize| {
+        move || {
+            Source::rows(T_ACCRUALS, count)
+                .filter("employee", who)
+                .filter("actionPeriod", p)
+        }
+    };
+    let mut c = env.ctx.explain().calc();
+    let income = c.amount("income", month.income, rows_of(emp_id, month.income_rows));
+    let share = c.coef(
+        "timeShare",
+        month.share,
+        rows_of(emp_id, month.salary_rows + month.trip_rows),
+    );
+    let share = trip_worked_t(&mut c, share, month.trip_days);
+    let rate = c.coef("workRate", month.rate, rows_of(emp_id, month.salary_rows));
+    let main = c.amount(
+        "mainIncome",
+        main_income,
+        // saturate: in the trace source of the main income, without a main record the rows are
+        // the employee's own
+        rows_of(main_id.unwrap_or(emp_id), main_rows),
+    );
+    let Some(d) = due_at_rate_t(
+        &mut c, env.ctx, &env.org, &emp, p, &income, &share, &rate, partial, &main,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !d.amount.is_positive() {
+        return Ok(None);
+    }
+    let mut row = AccrualRow::new(Ref::new(emp_id), Ref::new(kind), p, d.amount.amount());
+    // The base shown on the row is the indexed income to the kopeck (the calculation uses it
+    // unrounded).
+    row.base = Some(Amount::new(d.indexed.decimal()));
+    row.percent = Some(d.increments);
+    row.note = rule::row_note(&d.plain(), main_income);
+    Ok(Some((row, c.finish(rule::INDEXATION, &d.amount))))
 }
 
 /// The rule of the indexation rows (their origin: derived by the recalculation).
@@ -1244,7 +1334,11 @@ impl EmployeeMonth {
 /// a missing CPI and the closing (a base month not set) share this answer: a Дія Сіті resident
 /// indexes only as the parameter says ([`diia_city_indexed`]), and a law on the State Budget may
 /// suspend the month's indexation (2023, [`suspended`]).
-pub fn indexation_applies(ctx: &dyn engine::BoundedReads, org: &Id, m: Period) -> Result<bool> {
+pub fn indexation_applies(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    m: Period,
+) -> Result<bool> {
     Ok(diia_city_indexed(ctx, org, m)? && !suspended(ctx, m)?)
 }
 
@@ -1282,191 +1376,6 @@ pub fn missing_cpi(env: &Env<'_>, p: Period) -> Result<Vec<(Employee, Period)>> 
     Ok(out)
 }
 
-/// A row of the indexation recalculation with the traces of its fields.
-pub(crate) type FilledRow = (AccrualRow, Vec<(&'static str, Trace)>);
-
-/// Recalculates the indexation of past months. A back-dated order can change the base month of a
-/// month already paid: a salary raise makes its month the base month (п. 5 Порядку № 1078), so the
-/// indexation accrued for that month and the next ones is no longer due. For every month within the
-/// retro depth that has a posted payroll, the indexation due under the current personnel data (that
-/// month's salary under the current terms plus its other indexed accruals) is compared with the
-/// indexation accrued for it. The difference is accrued now with the period of action in the past.
-///
-/// When `on`, the rows also get traces (the explanation of the filled values, origin `FILL`). Each
-/// row's field `amount`, under rule `payroll.indexation`, is `due − accrued`: the indexation due
-/// for the past month is the nested trace `due` (its base month, the CPI, the subsistence minimum),
-/// and the accrued amount comes from the register `payroll.accruals`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the separate inputs of one step, grouping them is a separate refactor"
-)]
-pub(crate) fn retro_indexation_rows_t(
-    env: &Env<'_>,
-    emp: &Employee,
-    tl: &Timeline,
-    p: Period,
-    facts: &crate::payroll::calc::History,
-    docs: &PayrollDocs,
-    bound: MomentBound,
-    exclude: Option<engine::typed::AnyDocRef>,
-    on: bool,
-) -> Result<Vec<FilledRow>> {
-    let kind = env.kinds.by_code(kind_codes::INDEXATION)?;
-    let salary_kind = env.kinds.by_code(kind_codes::SALARY)?;
-    let trip_kind = env
-        .kinds
-        .by_code(kind_codes::BUSINESS_TRIP_CONTRACT)
-        // saturate: the accrual kind «Відрядження» may be missing from the catalog of the database;
-        // then no row is a business trip
-        .ok()
-        .map(|k| k.id);
-    let depth = env.policy(p)?.retro_months()?;
-    // п. 7 Порядку № 1078: an internal combined job is indexed within the subsistence minimum left
-    // after the wages of the main place of work. The rule is the same as for the month itself
-    // ([`crate::payroll::calc::indexation::rebuild`]), recalculated with the current personnel
-    // data.
-    let main = match (emp.employment, emp.main_record) {
-        (crate::hr::EmploymentType::InternalCombo, Some(id)) => {
-            let m = Employee::load(env.ctx, &id)?;
-            let mtl = Timeline::load(env.ctx, &env.org, &m)?;
-            // Only the months of the recalculation, which `indexed_facts` reads.
-            let months: Vec<Period> = p.add_months(-depth).through(p.prev()).collect();
-            let all_kinds = env.kinds.ids_where(|_| true);
-            let mfacts = crate::payroll::registers::payroll_accruals::employee_months_facts(
-                env.ctx,
-                &env.org,
-                Ref::new(id),
-                &months,
-                &all_kinds,
-                bound,
-                exclude,
-            )?;
-            Some((m, mtl, mfacts))
-        }
-        _ => None,
-    };
-    let mut out = Vec::new();
-    for a in p.add_months(-depth).through(p.prev()) {
-        // A month in which indexation is suspended has nothing to recalculate.
-        if !docs.by_period.contains_key(&a) || suspended(env.ctx, a)? {
-            continue;
-        }
-        let (accrued, other_income) = indexed_facts(env, facts.moves(), docs, a);
-        let calc = salary_calc(env, salary_kind.id, emp, tl, a)?;
-        // The days of a business trip of month `a` paid by the contract are worked, as in the month
-        // itself.
-        let trips: Vec<AccrualRow> =
-            crate::payroll::documents::average_payment::payroll_rows(env, emp, tl, a, facts)?
-                .into_iter()
-                .filter(|r| Some(r.kind) == trip_kind)
-                .collect();
-        let (trip_share, trip_days) = trip_contract_share(env, emp, tl, a, &trips)?;
-        let salary = if salary_kind.indexation_base {
-            calc.total
-        } else {
-            Amount::ZERO
-        };
-        let main_income = match &main {
-            Some((m, mtl, mfacts)) => {
-                let (_, other) = indexed_facts(env, mfacts, docs, a);
-                other
-                    + if salary_kind.indexation_base {
-                        salary_calc(env, salary_kind.id, m, mtl, a)?.total
-                    } else {
-                        Amount::ZERO
-                    }
-            }
-            None => Amount::ZERO,
-        };
-        let mut c = if on { Calc::on() } else { Calc::off() };
-        let registered = |who: Id| {
-            move || {
-                Source::register(ACCRUALS)
-                    .filter("employee", who)
-                    .filter("actionPeriod", a)
-            }
-        };
-        // The indexation due for month `a` under the current data is a separate calculation.
-        let mut n = c.nested();
-        let salary_v = n.amount("salary", salary, Source::Input);
-        let other_v = n.amount("otherIncome", other_income, registered(emp.id));
-        let income = if other_income.is_zero() {
-            salary_v
-        } else if salary.is_zero() {
-            other_v
-        } else {
-            n.add(&other_v, &salary_v)
-        };
-        let due = if income.is_positive() {
-            // The idle time of the month is not worked, as in the month itself.
-            let share = n.coef(
-                "timeShare",
-                (calc.share + Exact::new(trip_share)).decimal(),
-                Source::Input,
-            );
-            let share = trip_worked_t(&mut n, share, trip_days);
-            let rate = n.coef("workRate", work_rate_of(&calc.rows), Source::Input);
-            let main_v = n.amount(
-                "mainIncome",
-                main_income,
-                // saturate: in the trace source of the main income, without a main record the rows
-                // are the employee's own
-                registered(main.as_ref().map_or(emp.id, |(m, _, _)| m.id)),
-            );
-            due_at_rate_t(
-                &mut n,
-                env.ctx,
-                &env.org,
-                emp,
-                a,
-                &income,
-                &share,
-                &rate,
-                env.policy(a)?.indexation_partial_month,
-                &main_v,
-            )?
-            .map(|d| (non_negative_t(&mut n, &d.amount), d.base_month))
-        } else {
-            None
-        };
-        let (due_v, base) = match due {
-            Some((v, base)) => {
-                let trace = n.finish(rule::INDEXATION, &v);
-                let amount = v.amount();
-                (c.child("due", trace, amount), base)
-            }
-            None => (c.amount("due", Amount::ZERO, Source::Constant), a),
-        };
-        let accrued_v = c.amount("accrued", accrued, || {
-            registered(emp.id)().filter("kind", kind_codes::INDEXATION)
-        });
-        let diff_v = c.sub(&due_v, &accrued_v);
-        let diff = diff_v.amount();
-        if diff.is_zero() {
-            continue;
-        }
-        let due_amount = due_v.amount();
-        c.note(|| {
-            Reason::new(r::INDEX_RECALC_PAST_MONTH)
-                .param("month", a)
-                .param("baseMonth", base)
-                .param("due", due_amount)
-                .param("accrued", accrued)
-        });
-        let mut row = AccrualRow::new(emp.reference(), kind.reference(), a, diff);
-        row.from = Some(a.first_day());
-        row.to = Some(a.last_day());
-        row.note = rule::recalc_note(a, due_amount, base, accrued);
-        let traces = c
-            .finish(rule::INDEXATION, &diff_v)
-            .map(|t| vec![("amount", t)])
-            // saturate: with its explanation off, the calculation gives the row no traces
-            .unwrap_or_default();
-        out.push((row, traces));
-    }
-    Ok(out)
-}
-
 /// Indexation accrued for month `a` by the payroll documents and the other indexed income of
 /// the month (not the salary, which is recalculated): `(accrued indexation, other income)`.
 fn indexed_facts(
@@ -1488,6 +1397,12 @@ fn indexed_facts(
         } else if in_indexed_income(k) && k.method != Method::Salary {
             other_income += f.amount;
         }
+    }
+    // The piece-rate pay of the first half stands in the payroll of the month too.
+    if let Some((kind, piece)) = offset_piece_work(env, a, (facts, docs))
+        && in_indexed_income(kind)
+    {
+        other_income += -piece;
     }
     (accrued, other_income)
 }

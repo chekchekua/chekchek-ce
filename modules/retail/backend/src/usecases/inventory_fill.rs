@@ -1,10 +1,10 @@
 //! `retail.inventory.fill {doc}` is a command of the store count form. It fills the count with
 //! every item of the store's book balance and returns it recalculated (not saved).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, ErrorCode};
 
 use super::FilledDocument;
 use crate::documents::codes::RETAIL_INVENTORY;
@@ -39,7 +39,7 @@ impl Query for InventoryFill {
             }
             fill_inventory(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

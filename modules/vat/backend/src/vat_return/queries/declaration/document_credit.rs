@@ -8,10 +8,10 @@
 //! and Порядок № 21 gives the п. 201.11 documents no separate rule).
 
 use chrono::NaiveDate;
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::vat::VatRate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::vat::VatRate;
 
 /// One credit by a document of п. 201.11 ПКУ.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +19,8 @@ pub struct DocumentCredit {
     /// The document that recognized the credit (the advance report): the source of the line in
     /// «Розшифровка декларації з ПДВ».
     pub recorder: Id,
+    /// When it was recognized.
+    pub moment: Moment,
     /// The seller.
     pub counterparty: Option<Id>,
     pub rate: VatRate,
@@ -38,7 +40,7 @@ pub fn document_credits(
     let f = VatEventRecord::F;
     let mut out = Vec::new();
     for m in ctx.movements(
-        &MovementQuery::new(engine::vat::VAT_EVENTS, *org)
+        &MovementQuery::new(module_sdk_ledger::vat::VAT_EVENTS, *org)
             .filter(
                 DimFilter::new()
                     .dim(f.direction, &VatDirection::In)
@@ -48,7 +50,7 @@ pub fn document_credits(
             .through(MomentBound::end_of_day(period.last_day())),
     )? {
         let e = VatEventRecord::from_movement(&m)?;
-        let attrs = m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?;
+        let attrs = m.attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?;
         let Some(rate) = attrs.vat_rate else {
             continue;
         };
@@ -63,6 +65,7 @@ pub fn document_credits(
         let drawn_on: NaiveDate = attrs.doc_date.unwrap_or(m.moment.date);
         out.push(DocumentCredit {
             recorder: m.recorder_id,
+            moment: m.moment,
             counterparty: e.counterparty.map(|r| r.id()),
             rate,
             base: if sign < 0 { -base } else { base },

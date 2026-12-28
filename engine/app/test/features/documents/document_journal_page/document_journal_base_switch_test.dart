@@ -15,7 +15,22 @@ import '../../../support/test_app.dart';
 FakeRpc _rpc(JsonMap Function() prefs) => standardRpc()
   ..on('ui.prefs.get', (_) => {'values': prefs()})
   ..onValue('ui.prefs.set', {'ok': true})
-  ..onValue('doc.list', {'items': <Object?>[], 'total': 0});
+  ..onValue('doc.list', {
+    'items': [
+      {
+        'id': invoiceId,
+        'type': 'trade.sales_invoice',
+        'typeLabel': 'Реалізація товарів і послуг',
+        'number': 'РН-000012',
+        'date': '2026-03-15',
+        'status': 'POSTED',
+        'deletionMark': false,
+        'total': '1440.00',
+        'comment': '',
+      },
+    ],
+    'total': 1,
+  });
 
 void main() {
   testWidgets('a sort of one base does not sort the journal of a new base', (

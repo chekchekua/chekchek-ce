@@ -1,10 +1,10 @@
 //! Register `hr.worked_time` (turnovers): the worked time from the day and code cells of posted
 //! timesheets, one movement per cell, on its day.
 
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::registers::DimDef;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::DimDef;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::hr::model::catalogs::time_code;
 

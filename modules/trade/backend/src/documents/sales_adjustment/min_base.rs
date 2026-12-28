@@ -9,30 +9,27 @@
 //! would lower the liabilities below the minimum base.
 //!
 //! The growth of the excess is booked the way the sale's own minimum base is (the core service
-//! `engine::vat::min_base::book`: Дт 949 Кт 641 and the `vat_events` event `MIN_BASE`, from which
-//! «Сформувати ПН» draws up the tax invoice of type 15 on the date of the adjustment): the
-//! liability of the line at the new price less the one at the old price, both against the purchase
-//! price written off by the sale (with the write-down to NRV it carried) or the ordinary price of a
-//! self-made product. Only the goods rows are covered; the exemptions of п. 188.1 абз. 2 claimed in
-//! the sale's row stay.
+//! `module_sdk_ledger::vat::min_base::book`: Дт 949 Кт 641 and the `vat_events` event `MIN_BASE`,
+//! from which «Сформувати ПН» draws up the tax invoice of type 15 on the date of the adjustment):
+//! the liability of the line at the new price less the one at the old price, both against the
+//! purchase price written off by the sale (with the write-down to NRV it carried) or the ordinary
+//! price of a self-made product. Only the goods rows are covered; the exemptions of п. 188.1 абз. 2
+//! claimed in the sale's row stay.
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::stock::COSTING;
-use engine::stock::register::{STOCK, StockRecord};
-use engine::vat::min_base::{
-    ByRate, MinBaseLine, add, carried_writedown, comparison_base, line_liability,
-    line_of as sale_line,
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::min_base::{
+    ByRate, MinBaseLine, add, comparison_base, line_liability, line_of as sale_line, row_prices,
 };
 
 use super::lines::{doc_changes, item_at, qty_at};
 use super::model::AdjustmentGoodsRow;
-use kernel::{CurAmount, FxRate};
+use module_sdk_ledger::kernel::{CurAmount, FxRate};
 
 use crate::documents::common::{GOODS, VatMode, effective_rate};
 
-pub(super) use engine::vat::min_base::book;
+pub(super) use module_sdk_ledger::vat::min_base::book;
 
 /// The purchase price (or the ordinary price) of the goods of a sale by item: `(qty, price,
 /// exemption of the line)`.
@@ -41,31 +38,26 @@ fn sale_prices(ctx: &dyn PostingReads, sale: &Id) -> Result<BTreeMap<Id, (Qty, A
     let Some(sale_doc) = ctx.document_opt(sale)? else {
         return Ok(out);
     };
-    let mut cost_by_line: BTreeMap<i64, Amount> = BTreeMap::new();
-    for m in ctx.recorder_movements(sale)? {
-        if m.register == STOCK && m.sign < 0 && m.source == COSTING {
-            *cost_by_line.entry(m.line_no).or_insert(Amount::ZERO) +=
-                m.row.amount(StockRecord::F.amount.name())? + carried_writedown(m.attrs.as_ref())?;
-        }
-    }
-    for r in ctx.recorder_costing_requests(sale)? {
+    let requests = ctx.recorder_costing_requests(sale)?;
+    let prices = row_prices(ctx, sale, &requests)?;
+    for r in requests {
         let Some(line) = sale_line(&r.request)? else {
             continue;
         };
-        let Some(cost) = cost_by_line.get(&r.request.line_no) else {
+        let goods = r.request.row_goods()?;
+        let Some(cost) = prices.get(&goods.line) else {
             continue;
         };
-        let item = r.request.item;
-        let Some(card) = ctx.catalog_item_opt(&item)? else {
+        let Some(card) = ctx.catalog_item_opt(&goods.item)? else {
             continue;
         };
-        let Some(price) = comparison_base(&card, r.request.qty, *cost, sale_doc.date)? else {
+        let Some(price) = comparison_base(&card, goods.qty, *cost, sale_doc.date)? else {
             continue;
         };
         let e = out
-            .entry(item)
+            .entry(goods.item)
             .or_insert((Qty::ZERO, Amount::ZERO, line.exempt.clone()));
-        e.0 += r.request.qty;
+        e.0 += goods.qty;
         e.1 += price;
     }
     Ok(out)
@@ -85,7 +77,7 @@ pub(super) fn added_min_base(
         return Ok(by_rate);
     }
     let prices = sale_prices(ctx, sale)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let changes = doc_changes(&rates, doc, mode)?;
     for (i, row) in doc.rows(GOODS).iter().enumerate() {
         let Some(item) = item_at(row)? else {
@@ -103,7 +95,7 @@ pub(super) fn added_min_base(
         let rate = effective_rate(row, mode)?;
         // The effective rate is a code of the law; another text bears no liabilities on the
         // difference.
-        let Some(vat_rate) = engine::vat::VatRate::parse(&rate) else {
+        let Some(vat_rate) = module_sdk_ledger::vat::VatRate::parse(&rate) else {
             continue;
         };
         // The net amounts of the row are in the contract currency.

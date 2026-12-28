@@ -12,8 +12,8 @@ import 'package:oblik/core/format/period.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
-import 'package:oblik/features/catalogs/catalog_item_page/object_entries_panel.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/ui/catalog_panels/object_entries_panel.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/choice_fixtures.dart';

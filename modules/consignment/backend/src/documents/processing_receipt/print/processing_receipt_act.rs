@@ -5,10 +5,10 @@
 //! with VAT, «Передав (переробник)» / «Прийняв (замовник)» (ЦКУ ст. 840 ч. 1; ст. 9 Закону
 //! № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::data::{Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{Col, Table};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::codes::ProcessingReceipt;
 use crate::documents::processing_receipt::{

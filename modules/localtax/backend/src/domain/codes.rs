@@ -1,7 +1,8 @@
 //! Formats of the codes in the declarations of local taxes (the XSD types of the forms) and of the
 //! classifiers that the checks of the catalogs rely on: the cadastral number, КВЦПЗ and the section
-//! of КВЕД. The КАТОТТГ code is `kernel::Katottg` (тип DGKATOTTG: `UA` + 17 digits), and a share of
-//! the ownership is parsed by `kernel::Share::parse_ratio` (`a/b` with `0 < a ≤ b`).
+//! of КВЕД. The КАТОТТГ code is `module_sdk_ledger::kernel::Katottg` (тип DGKATOTTG: `UA` + 17
+//! digits), and a share of the ownership is parsed by
+//! `module_sdk_ledger::kernel::Share::parse_ratio` (`a/b` with `0 < a ≤ b`).
 
 /// A non-empty string of ASCII digits.
 pub fn digits(s: &str) -> bool {
@@ -70,8 +71,8 @@ pub fn kved_section(kved: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::core_catalogs::vin_ok;
-    use kernel::{Katottg, Share};
+    use module_sdk_ledger::core_catalogs::vin_ok;
+    use module_sdk_ledger::kernel::{Katottg, Share};
 
     #[test]
     fn formats_of_the_codes() {

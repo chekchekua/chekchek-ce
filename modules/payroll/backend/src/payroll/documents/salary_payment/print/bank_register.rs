@@ -8,10 +8,14 @@
 //! with a blank cell to fill in by hand and is named in a note under the table (the file rejects
 //! such an employee, [`super::super::register::BankRegister::require_accounts`]).
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Align, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::payroll::documents::salary_payment::register::bank_register;
@@ -148,18 +152,10 @@ impl PrintForm for BankRegisterForm {
             words: words::words_uah(r.total),
             missing,
             signatures: vec![
-                data::signature("Керівник", data::head_position(org), &org.director_name),
-                data::signature("Перевірив", "Головний бухгалтер", &org.accountant_name),
-                data::signature(
-                    "Реєстр склав",
-                    "Бухгалтер",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-                data::signature(
-                    "Реєстр прийняв",
-                    "Працівник банку",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
+                data::head_signature("Керівник", org),
+                data::accountant_signature("Перевірив", org),
+                data::signature("Реєстр склав", "Бухгалтер", &SignatoryName::BLANK),
+                data::signature("Реєстр прийняв", "Працівник банку", &SignatoryName::BLANK),
             ],
             comment: doc.comment.trim(),
         };

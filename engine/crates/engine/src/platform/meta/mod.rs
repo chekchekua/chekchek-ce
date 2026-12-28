@@ -128,17 +128,18 @@ pub struct EnumValue {
         skip_serializing_if = "Option::is_none"
     )]
     pub hidden_hint: Option<String>,
-    /// Fields of the same form that this value fills when it is chosen (`{kind: "PURCHASE"}` of
-    /// «Операційна оренда — орендар»): applied by the field links (`choice.links.calculate`,
-    /// `doc.recalculate {changed}`) and to a new item from a picker (`catalog.new`). The accountant
-    /// may change the filled field afterwards.
+    /// Fields of the same form that this value fills when it is chosen; they stay editable.
+    // For example, `{kind: "PURCHASE"}` of «Операційна оренда — орендар». Applied by the field links
+    // (`choice.links.calculate`, `doc.recalculate {changed}`) and to a new item from a picker
+    // (`catalog.new`). A plain comment, to stay within `MODULE_FULL_BUDGET`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sets: std::collections::BTreeMap<String, Value>,
-    /// The value is offered and accepted only while the [`Condition`] over the other fields of the
-    /// same form holds (for the tax group of an intangible asset, only the groups of intangible
-    /// assets for an account 12x). This is one rule for the options of the instance
-    /// (`fieldStates.<field>.options`) and for the save check, so the list offers only what the
-    /// server accepts. [`EnumValue::hidden_hint`] is the reason for the rejection.
+    /// The value is offered and accepted only while the condition over the other fields of the form
+    /// holds.
+    // For the tax group of an intangible asset, only the groups of intangible assets for an account
+    // 12x. This is one rule for the options of the instance (`fieldStates.<field>.options`) and for
+    // the save check, so the list offers only what the server accepts. [`EnumValue::hidden_hint`]
+    // is the reason for the rejection. A plain comment, to stay within `MODULE_FULL_BUDGET`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Condition>,
     /// The permission needed to choose the value ([`Self::requires`]). Not serialized: the metadata
@@ -632,9 +633,10 @@ pub struct FieldMeta {
     /// that holds it); the client shows the mark and derives nothing itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derive: Option<derived::Derive>,
-    /// The value of the field decides the postings of the documents that name the object («Платник
-    /// ПДВ» of a counterparty decides the VAT of its rows), so the quick card of a new item always
-    /// holds it ([`CatalogTypeMeta::complete_quick`]).
+    /// The value decides the postings of the documents that name the object, so the quick card of a
+    /// new item holds it.
+    // «Платник ПДВ» of a counterparty decides the VAT of its rows
+    // ([`CatalogTypeMeta::complete_quick`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub affects_posting: bool,
     /// A blank field is filled in if exactly one value satisfies the strict conditions.
@@ -647,6 +649,19 @@ pub struct FieldMeta {
     /// applies it, and the form shows the hint of the field.
     #[serde(skip)]
     pub fill_on_save: Option<&'static str>,
+    /// The codes that say nothing where the field does not apply ([`FieldMeta::applies`]): «Без ПДВ»
+    /// of a payer of no VAT does not keep the column in sight. Not serialized: the server gives
+    /// the states.
+    #[serde(skip)]
+    pub nothing: Vec<String>,
+    /// The search of the journals looks into the field too ([`FieldMeta::searched`]). Not serialized:
+    /// the server searches.
+    #[serde(skip)]
+    pub searched: bool,
+    /// The field holds what the documents saved before it existed say in «Коментар»: such a
+    /// document is shown and printed with its comment here (`crate::platform::document::was_comment`).
+    #[serde(skip)]
+    pub was_comment: bool,
     /// The error of the required field left blank, instead of «Не заповнено поле «…»».
     // [`FieldMeta::when_blank`]; the client that checks the form itself writes the same text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,8 +740,7 @@ pub struct FieldMeta {
     // (`settles`) or an additional one (`extra`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub party: Option<party::PartyMeta>,
-    /// The field characterizes a catalog item in lists and pickers (ЄДРПОУ of a counterparty,
-    /// unit of an item), next to its code and name.
+    /// Shown in lists and pickers next to the code and name of the item (ЄДРПОУ, the unit).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub summary: bool,
     /// A search key: `doc.list {where}` filters by it; filtering by any other field is 1001.
@@ -734,7 +748,7 @@ pub struct FieldMeta {
     // `api.module meta`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub key: bool,
-    /// A yes/no column set in one row at most, as a radio button: setting it clears the others.
+    /// A yes/no column set in one row at most: setting it clears the others.
     // For «Основний» in the kinds of activity of an organization: one main КВЕД. The client
     // enforces this as the value is set; the server checks of the type still reject two rows. A
     // plain comment, to stay within the budget of `api.module meta` (`MODULE_FULL_BUDGET`).
@@ -771,7 +785,7 @@ pub struct FieldMeta {
     /// ([`FieldMeta::derived_from`]).
     #[serde(skip)]
     pub computed_from: Vec<String>,
-    /// The parts of a `COMPOSITE` field (its dialog) or of a `COST_ADDRESS`: `account` and
+    /// The parts of a `COMPOSITE` field or of a `COST_ADDRESS`: `account` and
     /// `analytics.<код виду>`.
     // See `engine::typed::composite`. For a cost address: the values of analytics by their kind
     // (the item of expenses, the division, the product) with their labels, hints and choice. These
@@ -792,11 +806,14 @@ pub struct FieldMeta {
     /// error of its part. Server-side, not serialized.
     #[serde(skip)]
     pub account_by_rule: bool,
-    /// A cost address of wages (the card of an employee, its transfer, a civil contract): a value
-    /// of a type that may be the cost object, on an account that carries one (23, 24), is an error
-    /// of its part, because wages reach the cost objects only through the allocation step
-    /// ([`FieldMeta::no_cost_object`]). Server-side, not serialized.
-    #[serde(skip)]
+    /// The address takes no cost object.
+    // A form shows no field for it.
+    // The wages (the card of an employee, its transfer, a civil contract): a value of a type that
+    // may be the cost object, on an account that carries one (23, 24), is an error of its part,
+    // because wages reach the cost objects only through the allocation step
+    // ([`FieldMeta::no_cost_object`]). A plain comment, to stay within the budget of
+    // `api.module meta`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_cost_object: bool,
 }
 
@@ -1472,6 +1489,9 @@ impl FieldMeta {
             affects_posting: false,
             auto_fill: false,
             fill_on_save: None,
+            nothing: Vec::new(),
+            searched: false,
+            was_comment: false,
             blank_text: None,
             skip_on_tab: false,
             plain: false,
@@ -1887,6 +1907,19 @@ impl FieldMeta {
         }
     }
 
+    /// A header text the document is known by besides its number: the number of the supplier's
+    /// paper. The search of the journals (`doc.list {search}`) finds the document by it.
+    pub fn searched(mut self) -> Self {
+        self.searched = true;
+        self
+    }
+
+    /// See [`Self::nothing`].
+    pub fn says_nothing(mut self, codes: &[&str]) -> Self {
+        self.nothing = codes.iter().map(|c| (*c).to_string()).collect();
+        self
+    }
+
     /// Shows the field only while `condition` over the fields of the same form holds:
     /// `.visible_when(Condition::field_in("operation", &["ACQUIRING_SETTLEMENT"]))`.
     pub fn visible_when(mut self, condition: Condition) -> Self {
@@ -2053,6 +2086,12 @@ impl FieldMeta {
     /// ([`FieldMeta::fill_on_save`], [`crate::app::AppBuilder::save_fill`]).
     pub fn fill_on_save(mut self, rule: &'static str) -> Self {
         self.fill_on_save = Some(rule);
+        self
+    }
+
+    /// The field took over what «Коментар» of the document used to say ([`FieldMeta::was_comment`]).
+    pub fn was_comment(mut self) -> Self {
+        self.was_comment = true;
         self
     }
 
@@ -2791,6 +2830,11 @@ pub struct DocumentTypeMeta {
     pub tables: Vec<TableMeta>,
     /// Source document types for «ввести на підставі».
     pub based_on: Vec<String>,
+    /// Whether another document type can be entered «на підставі» of this one. Which types can be
+    /// entered on a stored document, `doc.basedOnOption.list` says.
+    // Computed by `AppBuilder::build` from the `based_on` of the other types (`resolve_bases`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_basis: bool,
     // [`Capability`], looked up with `App::documents_with`. Where this field and the ones below
     // come from is noted in plain comments, because a field's doc is its description in
     // `rpc.discover`, which counts against the budget of `api.module`.
@@ -2886,13 +2930,21 @@ pub struct DocumentTypeMeta {
     /// input, [`unknown_keys`]). Not serialized: the API knows only the fields.
     #[serde(skip)]
     pub service_keys: Vec<String>,
+    /// The header fields that a low window shows first, in this order; the form names the others.
+    // [`DocumentTypeMeta::head`]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub head: Vec<String>,
     /// The amounts of the document are always in hryvnias, regardless of the contract currency.
     /// This is for tax documents, whose source may be in a foreign currency (a tax invoice is made
     /// in hryvnias, п. 201.1 ПКУ; Порядок № 1307).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hryvnia_only: bool,
+    /// The header field of the contract whose currency the amounts of the document are in, for a
+    /// document without a field `contract` (an offset names two).
+    #[serde(skip)]
+    pub amounts_in_currency_of: Option<&'static str>,
     /// A document entered «на підставі» takes the date of its base when `doc.new {basedOn}` has no
-    /// `date`; the client proposes that date.
+    /// `date`.
     // A customs declaration is filed for the goods of its receipt, and its customs value is taken
     // at the NBU rate on the day of the declaration (Митний кодекс ст. 3¹ ч. 1; ПКУ п. 39¹.1,
     // 190.1). A plain comment, to stay within the budget of `api.module meta`.
@@ -2917,6 +2969,10 @@ pub struct DocumentTypeMeta {
     // estimate in a draft «орієнтовно».
     #[serde(default, rename = "costColumns", skip_serializing_if = "Vec::is_empty")]
     pub cost_columns: Vec<CostColumn>,
+    /// The totals that show the cost of a costing request of the header
+    /// ([`DocumentTypeMeta::header_cost`]). Not serialized.
+    #[serde(skip)]
+    pub header_cost: Option<HeaderCost>,
     /// The documents keep attached files.
     // Declared by the module ([`DocumentTypeMeta::attachments`]), or added by `App::build` to types
     // whose header references a catalog that shows its files in documents (a contract).
@@ -2956,6 +3012,14 @@ pub struct LineTotal {
     pub key: String,
     pub table: String,
     pub column: String,
+}
+
+/// The totals of a document that show the cost of its header ([`DocumentTypeMeta::header_cost`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderCost {
+    pub totals: Vec<String>,
+    /// The source of the entries (the code of the calculator).
+    pub source: crate::MovementSource,
 }
 
 /// A cost column: `<table>[i].<column>` is the cost booked for the row, and `totals.<total>` is its
@@ -3243,6 +3307,7 @@ impl DocumentTypeMeta {
             fields: Vec::new(),
             tables: Vec::new(),
             based_on: Vec::new(),
+            is_basis: false,
             capabilities: Vec::new(),
             postable: true,
             movements: TypeMovements::Records,
@@ -3262,11 +3327,14 @@ impl DocumentTypeMeta {
             actions: Vec::new(),
             totals: Vec::new(),
             total_labels: Vec::new(),
+            head: Vec::new(),
             hryvnia_only: false,
+            amounts_in_currency_of: None,
             dated_by_base: false,
             one_per_base: None,
             line_totals: Vec::new(),
             cost_columns: Vec::new(),
+            header_cost: None,
             attachments: None,
             keywords: Vec::new(),
             base_sides: Vec::new(),
@@ -3283,6 +3351,13 @@ impl DocumentTypeMeta {
         let mut meta = Self::of(code, label, label_plural);
         meta.module = module.to_string();
         meta
+    }
+    /// The main header fields (`date` among them), in the order a low window shows them when the
+    /// whole header does not fit above the table part: who the document is with, by which contract,
+    /// where the goods are. Naming a field that is not in the header is an `App::build` error.
+    pub fn head(mut self, fields: &[&str]) -> Self {
+        self.head = fields.iter().map(|f| (*f).to_string()).collect();
+        self
     }
     /// Words an accountant searches with that are missing from the label, for `api.search` (the
     /// `keywords` field).
@@ -3315,6 +3390,16 @@ impl DocumentTypeMeta {
     /// type has one cost table (`App::build`).
     pub fn cost_column(self, table: &str, column: &str, total: &str, source: &str) -> Self {
         self.push_cost_column(table, column, Some(total), None, source)
+    }
+    /// Declares that the posting may ask the calculator `source` for the cost of the header (a request
+    /// without a line: one item in the header, no table of goods). A posted document that asked is read
+    /// with this cost in each of `totals`; one that did not keeps what its fill wrote.
+    pub fn header_cost(mut self, totals: &[&str], source: &str) -> Self {
+        self.header_cost = Some(HeaderCost {
+            totals: totals.iter().map(|t| (*t).to_string()).collect(),
+            source: crate::MovementSource::from(source),
+        });
+        self
     }
     /// A cost column ([`DocumentTypeMeta::cost_column`]) with no document total, because the total
     /// of the type is a different amount (the output of a production report).
@@ -3367,6 +3452,12 @@ impl DocumentTypeMeta {
     /// [`DocumentTypeMeta::hryvnia_only`]).
     pub fn hryvnia_only(mut self) -> Self {
         self.hryvnia_only = true;
+        self
+    }
+    /// The amounts of the document are in the currency of the contract in the header field `field`
+    /// (see [`DocumentTypeMeta::amounts_in_currency_of`]).
+    pub fn amounts_in_currency_of(mut self, field: &'static str) -> Self {
+        self.amounts_in_currency_of = Some(field);
         self
     }
     /// A document «на підставі» takes the date of its base (see

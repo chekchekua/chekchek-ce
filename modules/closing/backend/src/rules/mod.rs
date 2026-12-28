@@ -19,12 +19,12 @@ pub mod doubtful_reserve;
 pub mod notices;
 pub mod tax_differences;
 
-use engine::closing::StepRecompute;
-use engine::platform::closing::StepKind;
-use engine::prelude::*;
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::prelude::*;
 
 use crate::closing::steps::{DeferredTaxStep, ProfitTaxStep};
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 pub use dividend_advance_paid::DividendAdvancePaid;
 pub use dividends_capital_tax::DividendsPaidCapitalTax;
@@ -34,7 +34,7 @@ pub use tax_differences::TAX_DIFFERENCES_WHEN_REQUIRED;
 /// The program version that introduced the rules.
 pub(crate) const SINCE: &str = "0.5.0";
 /// The edition of the Tax Code against which the references were checked.
-pub(crate) const RPKU: kernel::trace::Redaction = (2026, 11, 1);
+pub(crate) const RPKU: module_sdk_ledger::kernel::trace::Redaction = (2026, 11, 1);
 
 /// `closing.profit_tax_equals_rate_times_object` (Т10 + Т5).
 pub const PROFIT_TAX_RECOMPUTE: StepRecompute = StepRecompute {
@@ -57,8 +57,8 @@ pub const PROFIT_TAX_RECOMPUTE: StepRecompute = StepRecompute {
         .outcome(Outcome::Bug)
         .since(SINCE)
         .cost(Cost::PerOrgPeriod)
-        .legal_paths(&[engine::closing::MONTH_CLOSING])
-        .violation_test(engine::closing::recompute::VIOLATION_TEST)
+        .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+        .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 
@@ -84,7 +84,7 @@ pub const DEFERRED_TAX_RECOMPUTE: StepRecompute = StepRecompute {
             .outcome(Outcome::Warn)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
     },
 };
 

@@ -5,7 +5,7 @@ mod goods_fill;
 
 pub use goods_fill::GoodsFill;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -28,7 +28,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::FilledDocument;

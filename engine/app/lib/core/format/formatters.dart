@@ -25,6 +25,9 @@ abstract final class Fmt {
     return text.isEmpty ? text : '$text $currency';
   }
 
+  /// [value] with exactly [scale] decimals.
+  static String fixed(Object? value, int scale) => _decimal(value, scale);
+
   static String qty(Object? value) => _decimal(value, 3);
 
   static String price(Object? value) => _decimal(value, 4);
@@ -249,8 +252,11 @@ abstract final class Fmt {
   static String dateTime(String? iso) {
     if (iso == null || iso.isEmpty) return '';
     final d = DateTime.tryParse(iso);
-    return d == null ? iso : _displayDateTime.format(d.toLocal());
+    return d == null ? iso : moment(d);
   }
+
+  /// A moment of an answer in local time: `15.03.2026 10:20`.
+  static String moment(DateTime at) => _displayDateTime.format(at.toLocal());
 
   static DateTime? parseIso(String? iso) {
     if (iso == null) return null;
@@ -264,6 +270,12 @@ abstract final class Fmt {
   }
 
   static String iso(DateTime d) => _isoDate.format(d);
+
+  /// The date `YYYY-MM-DD` shifted by [days].
+  static String shiftIso(String date, int days) {
+    final d = parseIso(date)!;
+    return iso(DateTime(d.year, d.month, d.day + days));
+  }
 
   static DateTime? _validDate(int y, int m, int d) {
     if (m < 1 || m > 12 || d < 1 || d > 31) return null;

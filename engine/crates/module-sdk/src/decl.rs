@@ -41,10 +41,12 @@ pub struct AnalyticTypeDecl {
     pub label: String,
     pub values: AnalyticValues,
     /// «Може бути об'єктом витрат»: objects of this type may act as cost objects. The regulated
-    /// group on the card and the closing remain the core's responsibility.
+    /// group on the card and the closing remain the core's responsibility. Only for
+    /// [`AnalyticValues::OwnList`]: with values from a catalog the build refuses the flag.
     #[serde(default)]
     pub cost_object: bool,
-    /// Its objects form a hierarchy.
+    /// Its objects form a hierarchy. Only for [`AnalyticValues::OwnList`]: a catalog declares its
+    /// own hierarchy ([`CatalogDecl::hierarchical`]), and the build refuses the flag.
     #[serde(default)]
     pub hierarchy: bool,
     /// The shortcut to its values in the menu.
@@ -72,6 +74,8 @@ pub enum FieldKind {
     Amount,
     /// A quantity (`kernel::Qty`).
     Qty,
+    /// A price of a unit in the currency the record names (`kernel::Price`, 4 decimals).
+    Price,
     Int,
     Bool,
     /// A reference to a catalog item: a catalog of the module (`<module>.<snake>`) or a core
@@ -83,6 +87,11 @@ pub enum FieldKind {
     /// One of the listed values.
     Enum {
         values: Vec<EnumValue>,
+    },
+    /// Rows, each with these fields: only a parameter of a method. The host refuses it in a
+    /// catalog, in a register, in the parameters of a report and inside another table.
+    Table {
+        fields: Vec<FieldDecl>,
     },
 }
 

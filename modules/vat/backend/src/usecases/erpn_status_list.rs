@@ -1,14 +1,14 @@
 //! `vat.erpnStatus.list {org, period}`: the ЄРПН state of a month's tax invoices and adjustments.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use engine::usecase::OutputSchema;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::usecase::OutputSchema;
 
-use crate::invoices::registers::erpn::simulator::{StatusLine, issued_documents, status_line};
+use crate::invoices::registers::erpn::status_lines::{StatusLine, issued_documents, status_line};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ErpnStatusInput {
         org: ["required", "uuid"],
@@ -23,15 +23,16 @@ impl Query for ErpnStatusList {
     /// A method of the processor «Реєстр ПН і ЄРПН»: `VIEW`.
     const ACCESS: Access = Access::processor("vat.registry", ProcAction::View);
     const DESCRIPTION: &'static str = "Стани ПН / РК у ЄРПН за період";
-    const STABILITY: engine::usecase::Stability = engine::usecase::Stability::Beta;
+    const STABILITY: module_sdk_ledger::usecase::Stability =
+        module_sdk_ledger::usecase::Stability::Beta;
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ErpnStatusInput;
     type Output = Vec<StatusLine>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn output() -> Option<OutputSchema> {
@@ -45,7 +46,7 @@ impl Query for ErpnStatusList {
     fn execute(
         &self,
         input: ErpnStatusInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<Vec<StatusLine>> {
         super::require_org(ctx, &input.org)?;
         let today = ctx.today();

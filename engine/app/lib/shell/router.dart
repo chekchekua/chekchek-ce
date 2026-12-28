@@ -24,12 +24,13 @@ import '../features/reports/reports_routes.dart';
 import '../features/sections/sections_provider.dart';
 import '../features/sections/sections_routes.dart';
 import '../features/settings/settings_routes.dart';
+import '../features/services/services_routes.dart';
 import '../features/users/users_routes.dart';
 import '../features/setup/setup_routes.dart';
 import 'app_shell/app_shell.dart';
 import 'month_of_address.dart';
 import 'open_target_page/open_target_page.dart';
-import 'routes.dart';
+import '../core/routes.dart';
 import '../core/ui/page_transition/page_transition.dart';
 import '../core/ui/unload_guard.dart';
 
@@ -55,6 +56,7 @@ List<RouteBase> shellRoutesOf(ActiveModules modules) => [
   // Regforms is the platform, not a module (module_zones.dart).
   ...regformsRoutes,
   ...usersRoutes,
+  ...servicesRoutes,
   ...historyRoutes,
   ...apiDocsRoutes,
   // A screen named as data by a link (`/open?t=…`).

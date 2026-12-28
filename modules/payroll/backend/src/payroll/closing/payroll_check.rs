@@ -1,15 +1,16 @@
 //! Closing step `payroll.check` (order 60): checks that the month's payroll is complete and
 //! consistent. The step writes no movements, only diagnostics.
 
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::{FieldId, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldId, TypedRow};
 
 use crate::payroll::documents::payroll_accrual::model::{PayrollAccrualTotals, TaxLine};
 use crate::payroll::reports::common::{account_param, no_params};
-use engine::notice::Notice;
-use engine::report::std_params;
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::{Gate, RuleScope};
 
 use crate::payroll::rules::notices::{PayrollClosingNotice, PayrollNotice};
 
@@ -17,13 +18,17 @@ use crate::domain::text::fmt_amount;
 use crate::hr::Employee;
 use crate::hr::TIMESHEET_DOC;
 use crate::hr::{Timeline, doc_types};
-use crate::payroll::calc::salary::month_due;
+use crate::payroll::calc::retro::is_piece_month;
+use crate::payroll::calc::salary::{month_due, typed_amount};
 use crate::payroll::calc::{ACCRUAL_DOC, Env, PayrollDocs, T_TAXES};
 use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::documents::payroll_accrual::PFU_CODE;
 use crate::payroll::documents::salary_payment::PAYMENT_DOC;
 use crate::payroll::registers::payroll_settlements::NO_OVERPAYMENT;
-use crate::payroll::rules::{coverage, esv_bounds, min_wage, psp, recompute};
+use crate::payroll::rules::{
+    advance_over_debt, benefit_month, coverage, disabled_share, esv_bounds, fee_of_disabled,
+    former_rules, late_documents, min_wage, premiums, psp, recompute, uncompared_allowances,
+};
 
 /// The rules of the registry the step reports for its month.
 const STEP_RULES: &[&str] = &[
@@ -34,6 +39,7 @@ const STEP_RULES: &[&str] = &[
     esv_bounds::ESV_MINIMUM_CODE,
     psp::PSP_CONDITIONS_CODE,
     min_wage::MIN_WAGE_FLOOR_CODE,
+    fee_of_disabled::FEE_OF_DISABLED,
     crate::hr::HIRE_NOTICE_SUBMITTED,
     crate::payroll::rules::taxes_paid::PAYOUT_TAXES_PAID_CODE,
 ];
@@ -41,7 +47,36 @@ const STEP_RULES: &[&str] = &[
 pub struct PayrollCheck;
 
 fn far_future() -> MomentBound {
-    MomentBound::end_of_day(kernel::dates::OPEN_END)
+    MomentBound::end_of_day(dates::OPEN_END)
+}
+
+/// Why the pay of a month differs from the pay due for it: a sum of the salary typed by hand when
+/// what it has `above` the calculated one (negative: below) explains the whole difference, else the
+/// documents that changed after the calculation.
+fn outdated_cause(above: Amount, due: Amount, accrued: Amount) -> String {
+    const CHANGED: &str =
+        "Після розрахунку зарплати змінилися накази, звільнення, табель, відпустки або лікарняні";
+    let over = accrued - due;
+    let typed = if over.is_positive() {
+        over <= above
+    } else {
+        above <= over
+    };
+    if !typed {
+        return if above.is_positive() && over.is_positive() {
+            format!(
+                "{CHANGED}. Крім того, суму окладу введено вручну, на {} більшу за розрахункову: її зарплата наступного місяця не зменшує, решту різниці — перерахує",
+                fmt_amount(above)
+            )
+        } else {
+            CHANGED.to_string()
+        };
+    }
+    if over.is_positive() {
+        "Суму окладу в «Нарахуванні зарплати» введено вручну, більшу за розрахункову. Зарплату наступного місяця програма на різницю не зменшує".to_string()
+    } else {
+        "Суму окладу в «Нарахуванні зарплати» введено вручну, меншу за розрахункову. Різницю донарахує зарплата наступного місяця".to_string()
+    }
 }
 
 impl PayrollCheck {
@@ -110,8 +145,14 @@ impl PayrollCheck {
             None,
         )?;
         let m = month_due(env, emp, tl, p, &facts, docs)?;
+        // The pay of a piece worker follows the orders, so his top-up is not compared with the
+        // salary, the same as in the recalculation of the past months.
+        if !m.has_salary && is_piece_month(env, &facts, p) {
+            return Ok(());
+        }
         let (due, accrued) = (m.due(), m.accrued);
         if due != accrued {
+            let above = typed_amount::above_calculated(env, docs, &emp.id, p)?;
             out.diagnostics.push(
                 Notice::new(
                     PayrollClosingNotice::PayrollOutdated,
@@ -123,7 +164,7 @@ impl PayrollCheck {
                         fmt_amount(accrued)
                     ),
                 )
-                .cause("Після розрахунку зарплати змінилися накази, відпустки або лікарняні")
+                .cause(outdated_cause(above, due, accrued))
                 .link(Link::Catalog {
                     catalog_type: "employee".into(),
                     id: emp.id,
@@ -185,6 +226,7 @@ impl PayrollCheck {
             }
         }
         let docs = PayrollDocs::load(&ctx, org, None)?;
+        env.keep_whole_days(&docs);
         // saturate: a month without posted payroll documents has none
         let posted = docs.by_period.get(&period).cloned().unwrap_or_default();
         Self::drafts(&ctx, org, period, &mut out)?;
@@ -203,6 +245,32 @@ impl PayrollCheck {
                 )
             },
         )?);
+        out.diagnostics
+            .extend(fee_of_disabled::notice_of_earlier(&ctx, org, period)?.map(Into::into));
+        out.diagnostics
+            .extend(advance_over_debt::notice_of_earlier(&ctx, org, period)?.map(Into::into));
+        out.diagnostics.extend(
+            former_rules::notices(&env, &docs, period)?
+                .into_iter()
+                .map(Into::into),
+        );
+        out.diagnostics
+            .extend(uncompared_allowances::notice(&env, &docs, period)?.map(Into::into));
+        out.diagnostics.extend(
+            benefit_month::closing_notices(&ctx, org, period)?
+                .into_iter()
+                .map(Into::into),
+        );
+        out.diagnostics.extend(
+            late_documents::contractor_bonus_notices(&env, period)?
+                .into_iter()
+                .map(Into::into),
+        );
+        out.diagnostics.extend(
+            premiums::untaxed(&ctx, org, period)?
+                .into_iter()
+                .map(Into::into),
+        );
         if employed.is_empty() && posted.is_empty() {
             if out.diagnostics.is_empty() {
                 out.skipped = true;
@@ -218,17 +286,29 @@ impl PayrollCheck {
         // month are accrued: `payroll.absences_accrued`. The salary of every employee under the
         // current personnel data: the idle time and the dismissals entered after the payroll of
         // their month say why the pay differs and what to decide.
-        let (late, idle) = crate::payroll::rules::late_documents::closing_notices(&env, period)?;
+        let (late, idle) = late_documents::closing_notices(&env, period)?;
         for (emp, tl) in &employed {
             if !idle.contains(&emp.id) {
                 Self::check_salary(&env, emp, tl, period, &docs, &mut out)?;
             }
         }
         out.diagnostics.extend(late.into_iter().map(Into::into));
-        // The CPI needed by the indexation (published by Держстат in the next month) must be
-        // entered.
-        for (emp, missing) in crate::payroll::calc::indexation::missing_cpi(&env, period)? {
-            out.diagnostics.push(
+        out.diagnostics
+            .extend(disabled_share::notice(&ctx, org, period)?.map(Into::into));
+        cpi_missing(&env, period, &mut out)?;
+        summary(org, period, &doc, &mut out)?;
+        pfu_receivable(&ctx, org, period, &mut out)?;
+        without_base(&ctx, org, period, &employed, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// The CPI the indexation of the month needs and does not have.
+fn cpi_missing(env: &Env<'_>, period: Period, out: &mut StepOutcome) -> Result<()> {
+    // The CPI needed by the indexation (published by Держстат in the next month) must be
+    // entered.
+    for (emp, missing) in crate::payroll::calc::indexation::missing_cpi(env, period)? {
+        out.diagnostics.push(
                 Notice::new(
                     PayrollClosingNotice::IndexationCpiMissing,
                     format!(
@@ -245,51 +325,66 @@ impl PayrollCheck {
                 })
                 .into(),
             );
-        }
-        // summary: the monthly payroll and the separate accrual documents of the month
-        let (tot, tf) = (PayrollAccrualTotals::F, TaxLine::F);
-        let amount = |r: &Row, f: FieldId<Amount>| -> Result<Amount> {
-            // saturate: an amount field that is not entered is 0.
-            Ok(r.read(f)?.unwrap_or(Amount::ZERO))
-        };
-        let accrued = amount(&doc.totals, tot.accrued.any())?
-            + doc
-                .rows(T_TAXES)
-                .iter()
-                .map(|t| amount(t, tf.other_accrued.any()))
-                .sum::<Result<Amount>>()?;
-        let mut pdfo = amount(&doc.totals, tot.pdfo.any())?;
-        let mut ml = amount(&doc.totals, tot.military_levy.any())?;
-        for t in doc.rows(T_TAXES) {
-            pdfo += amount(t, tf.other_pdfo.any())?;
-            ml += amount(t, tf.other_military_levy.any())?;
-        }
-        let esv = amount(&doc.totals, tot.esv.any())?;
-        out.diagnostics.push(
-            Notice::new(
-                PayrollClosingNotice::PayrollSummary,
-                format!(
-                    "Нараховано {} грн; ПДФО {} грн, військовий збір {} грн, ЄСВ {} грн",
-                    fmt_amount(accrued),
-                    fmt_amount(pdfo),
-                    fmt_amount(ml),
-                    fmt_amount(esv)
-                ),
-            )
-            .link(Link::Report {
-                code: "payroll.sheet".into(),
-                params: std_params(org, period.first_day(), period.last_day(), no_params()),
-            })
-            .into(),
-        );
-        if let Some(pfu) = ctx.catalog_by_code("counterparty", PFU_CODE)? {
-            let claim = ctx.account_net(
-                org,
-                &AccountQuery::new(acc::STATE_FUNDS_RECEIVABLE.code()).sub(0, pfu.id),
-                MomentBound::end_of_day(period.last_day()),
-            )?;
-            if claim.is_positive() {
-                out.diagnostics.push(
+    }
+    Ok(())
+}
+
+/// The sums of the month: the monthly payroll and the separate accrual documents.
+fn summary(org: &Id, period: Period, doc: &Document, out: &mut StepOutcome) -> Result<()> {
+    // summary: the monthly payroll and the separate accrual documents of the month
+    let (tot, tf) = (PayrollAccrualTotals::F, TaxLine::F);
+    let amount = |r: &Row, f: FieldId<Amount>| -> Result<Amount> {
+        // saturate: an amount field that is not entered is 0.
+        Ok(r.read(f)?.unwrap_or(Amount::ZERO))
+    };
+    let accrued = amount(&doc.totals, tot.accrued.any())?
+        + doc
+            .rows(T_TAXES)
+            .iter()
+            .map(|t| amount(t, tf.other_accrued.any()))
+            .sum::<Result<Amount>>()?;
+    let mut pdfo = amount(&doc.totals, tot.pdfo.any())?;
+    let mut ml = amount(&doc.totals, tot.military_levy.any())?;
+    for t in doc.rows(T_TAXES) {
+        pdfo += amount(t, tf.other_pdfo.any())?;
+        ml += amount(t, tf.other_military_levy.any())?;
+    }
+    let esv = amount(&doc.totals, tot.esv.any())?;
+    out.diagnostics.push(
+        Notice::new(
+            PayrollClosingNotice::PayrollSummary,
+            format!(
+                "Нараховано {} грн; ПДФО {} грн, військовий збір {} грн, ЄСВ {} грн",
+                fmt_amount(accrued),
+                fmt_amount(pdfo),
+                fmt_amount(ml),
+                fmt_amount(esv)
+            ),
+        )
+        .link(Link::Report {
+            code: "payroll.sheet".into(),
+            params: std_params(org, period.first_day(), period.last_day(), no_params()),
+        })
+        .into(),
+    );
+    Ok(())
+}
+
+/// What the Fund still owes (378).
+fn pfu_receivable(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: Period,
+    out: &mut StepOutcome,
+) -> Result<()> {
+    if let Some(pfu) = ctx.catalog_by_code("counterparty", PFU_CODE)? {
+        let claim = ctx.account_net(
+            org,
+            &AccountQuery::new(acc::STATE_FUNDS_RECEIVABLE.code()).sub(0, pfu.id),
+            MomentBound::end_of_day(period.last_day()),
+        )?;
+        if claim.is_positive() {
+            out.diagnostics.push(
                     Notice::new(
                         PayrollClosingNotice::PfuReceivable,
                         format!(
@@ -312,32 +407,43 @@ impl PayrollCheck {
                     })
                     .into(),
                 );
-            }
         }
-        // Without a base month (the card, the document `payroll.indexation_base` or the month of
-        // the budget law) the indexation cannot be calculated (ч. 1 ст. 4 Закону № 1282-XII). The
-        // message appears only for a month whose wages are indexed at all, by the same answer the
-        // calculation takes (`indexation_applies`: not a Дія Сіті resident that does not index, and
-        // not a month of a suspension).
-        let without_base: Vec<String> =
-            if crate::payroll::calc::indexation::indexation_applies(&ctx, org, period)? {
-                employed
-                    .iter()
-                    .filter(|(e, _)| !e.employment.is_contractor())
-                    .map(|(e, _)| {
-                        crate::payroll::calc::indexation::base_month(&ctx, org, e, period)
-                            .map(|b| (e, b))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .filter(|(_, b)| b.is_none())
-                    .map(|(e, _)| e.name.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        if !without_base.is_empty() {
-            out.diagnostics.push(
+    }
+    Ok(())
+}
+
+/// The employees whose indexation has no base month.
+fn without_base(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: Period,
+    employed: &[(Employee, Timeline)],
+    out: &mut StepOutcome,
+) -> Result<()> {
+    // Without a base month (the card, the document `payroll.indexation_base` or the month of
+    // the budget law) the indexation cannot be calculated (ч. 1 ст. 4 Закону № 1282-XII). The
+    // message appears only for a month whose wages are indexed at all, by the same answer the
+    // calculation takes (`indexation_applies`: not a Дія Сіті resident that does not index, and
+    // not a month of a suspension).
+    let without_base: Vec<String> =
+        if crate::payroll::calc::indexation::indexation_applies(ctx, org, period)? {
+            employed
+                .iter()
+                .filter(|(e, _)| !e.employment.is_contractor())
+                .map(|(e, _)| {
+                    crate::payroll::calc::indexation::base_month(ctx, org, e, period)
+                        .map(|b| (e, b))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|(_, b)| b.is_none())
+                .map(|(e, _)| e.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    if !without_base.is_empty() {
+        out.diagnostics.push(
                 Notice::new(
                     PayrollNotice::IndexationBaseMissing,
                     format!(
@@ -349,7 +455,6 @@ impl PayrollCheck {
                 .cause("Немає базового місяця в картці працівника, документа «Встановлення базового місяця індексації» і базового місяця, установленого законом про бюджет (норма «Базовий місяць індексації (обнулення)»)")
                 .into(),
             );
-        }
-        Ok(out)
     }
+    Ok(())
 }

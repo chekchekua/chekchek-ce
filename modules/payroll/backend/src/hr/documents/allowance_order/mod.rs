@@ -18,10 +18,11 @@ pub use model::{AllowanceLine, AllowanceOperation, AllowanceOrderHeader, Allowan
 
 use std::collections::BTreeSet;
 
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::employee::Employee;
@@ -35,7 +36,7 @@ pub const ALLOWANCE_ORDER: &str = "hr.allowance_order";
 /// The table part of the employees ([`AllowanceTables::F`]`.rows`).
 pub const T_ROWS: &str = AllowanceTables::F.rows.name();
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Призначення / припинення доплати».
     pub AllowanceOrder = ALLOWANCE_ORDER
 );
@@ -117,15 +118,15 @@ impl DocumentType for AllowanceOrder {
     }
 }
 
-/// The invariants of the order (`engine::typed::DocInvariants`): every employee works on the first
-/// day; an allowance has either a percent or a sum, more than zero, and its days in order; what is
-/// stopped is in force; one employee and kind — one row from a date.
+/// The invariants of the order (`module_sdk_ledger::typed::DocInvariants`): every employee works on
+/// the first day; an allowance has either a percent or a sum, more than zero, and its days in
+/// order; what is stopped is in force; one employee and kind — one row from a date.
 impl DocInvariants for AllowanceOrder {
     type Reading = DocDraft<AllowanceOrder>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -163,7 +164,7 @@ impl DocInvariants for AllowanceOrder {
             }
             match r.operation {
                 Some(AllowanceOperation::Stop) => {
-                    let before = kernel::dates::prev_day(from);
+                    let before = dates::prev_day(from);
                     let in_force =
                         allowances_excluding(ctx, &org, &emp, &tl, Some(AnyDocRef(doc.doc.id)))?
                             .into_iter()
@@ -209,6 +210,7 @@ impl DocInvariants for AllowanceOrder {
                 }
             }
         }
+
         Ok(())
     }
 }

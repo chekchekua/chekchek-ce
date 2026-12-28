@@ -1,7 +1,7 @@
 //! Reports, closing step, catalogs, metadata and module RPC methods.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -170,7 +170,12 @@ fn closing_step_reports_limits_accountable_and_excess_per_diem() {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "cash.control").unwrap();
         assert_eq!(step.order(), 5);
-        engine::testing::run_closing_step(ctx, step.as_ref(), &f.org, "2026-03".parse().unwrap())
+        module_sdk_ledger::testing::run_closing_step(
+            ctx,
+            step.as_ref(),
+            &f.org,
+            "2026-03".parse().unwrap(),
+        )
     });
     assert!(!out.skipped);
     assert!(out.movements.is_empty());
@@ -204,7 +209,12 @@ fn closing_step_reports_limits_accountable_and_excess_per_diem() {
     let quiet = f.t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "cash.control").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &f.org, "2026-05".parse().unwrap())
+        module_sdk_ledger::testing::run_closing_step(
+            ctx,
+            step.as_ref(),
+            &f.org,
+            "2026-05".parse().unwrap(),
+        )
     });
     // The overspend is still open at the end of May.
     assert!(
@@ -218,7 +228,12 @@ fn closing_step_reports_limits_accountable_and_excess_per_diem() {
     let empty = t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "cash.control").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, "2026-03".parse().unwrap())
+        module_sdk_ledger::testing::run_closing_step(
+            ctx,
+            step.as_ref(),
+            &org,
+            "2026-03".parse().unwrap(),
+        )
     });
     assert!(empty.skipped);
 }

@@ -5,19 +5,20 @@
 //! Mandatory details (Art. 9 of Law 996-XIV): the title, number and date; the receiving
 //! organization and the supplier with codes, tax status, addresses and bank accounts; the contract;
 //! the supplier's own document (number and date); the receiving warehouse; the goods and services
-//! with units, quantities, prices and amounts without VAT, VAT and the total; the total in words;
+//! with units, quantities, prices and amounts without VAT, VAT and the total, for an import with the
+//! NBU rate and the hryvnias it is recorded at; the total in words;
 //! the persons who delivered and received the goods (the materially responsible person of the
 //! warehouse) and the director responsible for the operation, with places to sign.
 
-use engine::prelude::*;
-use print::data;
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::PURCHASE_RECEIPT;
 use crate::documents::common::{GOODS, SERVICES, VatMode, doc_vat_mode};
 use crate::print::common::{
-    RESPONSIBLE_NOTE, Sums, contract_currency, contract_text, director_signature, due_date,
-    incoming_document, lines_table, party_of, read_tables, storekeeper_signature, totals,
+    RESPONSIBLE_NOTE, Sums, contract_currency, contract_text, director_signature, document_totals,
+    due_date, incoming_document, lines_table, party_of, read_tables, storekeeper_signature,
     vat_words, warehouse_of,
 };
 
@@ -48,7 +49,8 @@ impl PrintForm for GoodsReceipt {
         let supplier = party_of(ctx, doc, "counterparty")?;
         let mode = doc_vat_mode(ctx, doc)?;
         let with_vat = mode != VatMode::None;
-        let no_vat = crate::print::common::no_vat_phrase(ctx, doc)?;
+        let no_vat =
+            crate::print::common::purchase_no_vat_phrase(ctx, doc, &receiver, supplier.as_ref())?;
         let lines = read_tables(ctx, doc, &[GOODS, SERVICES], mode)?;
         let sums = Sums::of(&lines, currency);
         let table = lines_table(&lines, "Товар (робота, послуга)", with_vat, currency);
@@ -72,11 +74,11 @@ impl PrintForm for GoodsReceipt {
             "currency": currency,
             "lines": table.to_json(),
             "count": lines.len(),
-            "totals": totals(&lines, sums, with_vat),
+            "totals": document_totals(ctx, PrintLanguage::Uk, doc, &lines, sums, with_vat)?,
             "words": words::words(sums.total_cur()),
             "vatWords": vat_words(&lines, sums, with_vat, &no_vat),
             "signatures": [
-                data::signature("Здав(ла) (від постачальника)", "", &engine::kernel::SignatoryName::BLANK),
+                data::signature("Здав(ла) (від постачальника)", "", &module_sdk_ledger::kernel::SignatoryName::BLANK),
                 storekeeper_signature("Прийняв(ла)", responsible.as_ref()),
                 director_signature("Відповідальний за господарську операцію*", &receiver),
             ],

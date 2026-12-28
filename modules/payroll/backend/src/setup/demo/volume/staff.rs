@@ -5,19 +5,22 @@
 //! contractors.
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::accounting::catalogs::{DivisionData, DivisionKind};
-use engine::accounting::docs::{CashKind, CashLine, OpeningBalance, OpeningBalanceTables};
-use engine::accounting::people::EmployeeData;
-use engine::accounting::people::person::Person;
-use engine::demo::Demo;
-use engine::demo::generators::people::{self, Sex};
-use engine::demo::vol::{StaffKind, VolStaff};
-use engine::kinds::{Division, Employee, Tax};
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::{Account, Body, Kind, Ref};
-use kernel::{Percent, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind};
+use module_sdk_ledger::core_docs::{CashKind, CashLine, OpeningBalance, OpeningBalanceTables};
+use module_sdk_ledger::demo::Demo;
+use module_sdk_ledger::demo::generators::{people, people::Sex};
+use module_sdk_ledger::demo::vol::{StaffKind, VolStaff};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::{Division, Employee, Tax};
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::people::position::{Position, PositionData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Body, Kind, Ref};
 use serde::{Deserialize, Serialize};
 
 use super::{Profile, Spec, Taxes, per_mille, profile};
@@ -32,7 +35,9 @@ use crate::payroll::documents::payroll_history::{
 };
 use crate::payroll::model::catalogs::accrual_kind::{AccrualKindItem, kind_codes};
 use crate::payroll::model::catalogs::gph_contract::{GphContract, GphContractKind};
-use crate::setup::demo::{opening_cr, opening_row, opening_tax, row_of, save_card_of};
+use crate::setup::demo::{
+    file_gig_notice, opening_cr, opening_row, opening_tax, row_of, save_card_of,
+};
 
 /// The counter of the people generator (the convention of the master data, `mod-demo`): every
 /// module that creates people takes the next number, so names and codes stay unique.
@@ -123,7 +128,7 @@ fn people_of(
                 Amount::from_int(spec.pay.1),
                 Amount::from_int(500),
             );
-            let (employee, person) = card(
+            let NewPerson { employee, person } = card(
                 demo,
                 Card {
                     n,
@@ -149,6 +154,7 @@ fn people_of(
             });
         }
     }
+
     Ok(out)
 }
 
@@ -191,8 +197,14 @@ pub(super) struct Card {
     pub hired_before: bool,
 }
 
-/// Creates the `person` and `employee` cards of a new person; returns (employee, person).
-pub(super) fn card(demo: &mut Demo<'_, '_>, c: Card) -> Result<(Id, Id)> {
+/// The cards of a new person.
+pub(super) struct NewPerson {
+    pub employee: Id,
+    pub person: Id,
+}
+
+/// Creates the `person` and `employee` cards of a new person.
+pub(super) fn card(demo: &mut Demo<'_, '_>, c: Card) -> Result<NewPerson> {
     let Card {
         n,
         sex,
@@ -212,10 +224,7 @@ pub(super) fn card(demo: &mut Demo<'_, '_>, c: Card) -> Result<(Id, Id)> {
         .set(core.rnokpp, p.rnokpp.clone())
         .set(core.person, Ref::new(person))
         .set(core.division, Ref::new(division))
-        .set(
-            terms.expense,
-            engine::analytics::CostAddress::new(account, engine::analytics::Analytics::new()),
-        );
+        .set(terms.expense, CostAddress::new(account, Analytics::new()));
     match kind {
         StaffKind::Staff => {
             data = data
@@ -239,7 +248,7 @@ pub(super) fn card(demo: &mut Demo<'_, '_>, c: Card) -> Result<(Id, Id)> {
         data = data.set(core.hire_date, on);
     }
     let employee = demo.catalog(Employee::CODE, &p.full_name(), data.into())?;
-    Ok((employee, person))
+    Ok(NewPerson { employee, person })
 }
 
 /// The next number of a generator counter (and the counter moved on).
@@ -247,11 +256,9 @@ pub(super) fn next(demo: &mut Demo<'_, '_>, key: &str) -> Result<u32> {
     let n = demo
         .get(key)
         .and_then(Value::as_u64)
-        // saturate: demo data: the generator of a fictional company fills in what its own data
-        // leave empty
+        // saturate: the counter is written below as `u32`
         .and_then(|n| u32::try_from(n).ok())
-        // saturate: demo data: the generator of a fictional company fills in what its own data
-        // leave empty
+        // saturate: the counter starts at zero
         .unwrap_or(0);
     demo.put(key, n + 1)?;
     Ok(n)
@@ -394,7 +401,7 @@ fn vacation_opening(demo: &mut Demo<'_, '_>, staff: &[VolStaff], opening: NaiveD
         let used = rng.range(0, USED_THIS_YEAR);
         // The running working year: the last anniversary of the hire by the opening date.
         let mut year = s.hired;
-        while let Some(next) = kernel::dates::checked_add_years(year, 1).filter(|d| *d <= opening) {
+        while let Some(next) = dates::checked_add_years(year, 1).filter(|d| *d <= opening) {
             year = next;
         }
         let half = (opening - year).num_days() >= 183;
@@ -495,18 +502,50 @@ pub(super) fn contracts(
         let name = format!("Договір № {number} ({name})");
         let contract =
             crate::setup::demo::save_card::<GphContract>(demo, None, None, &name, &data)?;
+        if kind == GphContractKind::Gig {
+            file_gig_notice(demo, contract, from)?;
+        }
         demo.set_ref(&format!("contract.vol.{}", s.employee), contract);
     }
+
     Ok(())
 }
 
-/// Returns the staffing-table units of the volume people on the staff at the start of the calendar
-/// (division, position, salary), plus one vacant unit for every four people in a table row, for
-/// future hires; nothing with the volume off.
-pub(crate) fn schedule_units(demo: &Demo<'_, '_>) -> Result<Vec<(Id, Id, StaffUnits, Amount)>> {
+/// A row of the staffing table of the demo.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DemoUnit {
+    pub division: Ref<Division>,
+    pub position: Ref<Position>,
+    pub units: StaffUnits,
+    pub salary: Amount,
+}
+
+impl DemoUnit {
+    /// The row of `rows` for a position of a division.
+    pub(crate) fn find(
+        rows: &mut [DemoUnit],
+        division: Ref<Division>,
+        position: Ref<Position>,
+    ) -> Option<&mut DemoUnit> {
+        rows.iter_mut()
+            .find(|r| r.division == division && r.position == position)
+    }
+}
+
+/// The people of one position of a division, with their highest salary.
+struct Colleagues {
+    division: Id,
+    position: Id,
+    people: u32,
+    salary: Amount,
+}
+
+/// Returns the staffing-table units of the volume people on the staff at the start of the
+/// calendar, plus one vacant unit for every four people in a table row, for future hires; nothing
+/// with the volume off.
+pub(crate) fn schedule_units(demo: &Demo<'_, '_>) -> Result<Vec<DemoUnit>> {
     let start = demo.plan().start.first_day();
-    // (division, position, the number of the people, the salary)
-    let mut rows: Vec<(Id, Id, u32, Amount)> = Vec::new();
+    let mut rows: Vec<Colleagues> = Vec::new();
     for s in demo
         .vol::<VolStaff>()?
         .into_iter()
@@ -514,25 +553,27 @@ pub(crate) fn schedule_units(demo: &Demo<'_, '_>) -> Result<Vec<(Id, Id, StaffUn
     {
         match rows
             .iter_mut()
-            .find(|(d, p, _, _)| *d == s.division && *p == s.position)
+            .find(|c| c.division == s.division && c.position == s.position)
         {
             Some(row) => {
-                row.2 += 1;
-                row.3 = row.3.max_of(s.salary);
+                row.people += 1;
+                row.salary = row.salary.max_of(s.salary);
             }
-            None => rows.push((s.division, s.position, 1, s.salary)),
+            None => rows.push(Colleagues {
+                division: s.division,
+                position: s.position,
+                people: 1,
+                salary: s.salary,
+            }),
         }
     }
     Ok(rows
         .into_iter()
-        .map(|(division, position, people, salary)| {
-            let units = people + people.div_ceil(4);
-            (
-                division,
-                position,
-                StaffUnits::new(Decimal::from(units)),
-                salary,
-            )
+        .map(|c| DemoUnit {
+            division: Ref::new(c.division),
+            position: Ref::new(c.position),
+            units: StaffUnits::new(Decimal::from(c.people + c.people.div_ceil(4))),
+            salary: c.salary,
         })
         .collect())
 }

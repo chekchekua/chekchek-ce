@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-use engine::explain::{Lookup, Origin, SetState};
-use engine::prelude::*;
+use module_sdk_ledger::explain::{Lookup, Origin, SetState};
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -20,7 +20,11 @@ fn lookup(t: &TestApp, doc: &Value, subject: &str) -> Lookup {
 }
 
 /// The trace of an explained subject.
-fn trace(t: &TestApp, doc: &Value, subject: &str) -> (Origin, kernel::trace::Trace) {
+fn trace(
+    t: &TestApp,
+    doc: &Value,
+    subject: &str,
+) -> (Origin, module_sdk_ledger::kernel::trace::Trace) {
     match lookup(t, doc, subject) {
         Lookup::Explained { item, trace, .. } => (item.origin, *trace),
         other => panic!("{subject}: no explanation: {other:?}"),
@@ -84,7 +88,7 @@ fn the_salary_by_days_and_the_filled_days_are_explained() {
     let rule = t.read(|ctx| Ok(ctx.app().calc_rule("payroll.worked_days").cloned()));
     println!(
         "Worked days in one line: {}",
-        engine::explain::text::line(&days, rule.as_ref())
+        module_sdk_ledger::explain::text::line(&days, rule.as_ref())
     );
 }
 

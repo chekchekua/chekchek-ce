@@ -1,8 +1,8 @@
 //! The notice catalog of the core's VAT helpers that modules show on their documents (the framework
 //! is [`crate::notice`]): the compensating liabilities of п. 198.5 ПКУ for goods used untaxed
-//! ([`crate::accounting::vat::compensated`], [`crate::accounting::vat::locked_pending`]), goods
-//! sold where they lie abroad ([`crate::accounting::vat::conditional`]) and the codes of the units
-//! of goods ([`crate::accounting::vat::unit_codes`]). The codes are `engine.<name>`.
+//! ([`crate::accounting::vat::compensated`], [`crate::accounting::vat::locked_pending`]) and
+//! goods sold where they lie abroad ([`crate::accounting::vat::conditional`]). The codes are
+//! `engine.<name>`.
 
 use crate::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
@@ -78,45 +78,6 @@ crate::notices! {
             fix: Fix::method(
                 "period.lock.set",
                 "Відкрийте закритий місяць і перепроведіть документи або покажіть ПЗ уточнюючим розрахунком за місяць реєстрації податкової накладної",
-            ),
-        },
-        /// A row's code of УКТ ЗЕД is shorter than a code in the list of goods whose units the tax
-        /// invoice identifies (VIN, IMEI) and is the start of it, so the code does not tell which
-        /// goods they are ([`crate::accounting::vat::unit_codes::Requirement::Ambiguous`]).
-        UnitCodeGoodsAmbiguous = "engine.unit_code_goods_ambiguous" => NoticeSpec {
-            label: "Код УКТ ЗЕД не показує, чи потрібен код одиниці товару",
-            kind: NoticeKind::Warning,
-            condition: "Код УКТ ЗЕД товару коротший за код переліку товарів, для яких податкова \
-                        накладна містить VIN-код чи IMEI кожної одиниці, і є його початком",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1"),
-            fix: Fix::catalog(
-                "item",
-                "Зазначте в картці товару повний код УКТ ЗЕД",
-            ),
-        },
-        /// A phone of a row has fewer IMEI than its item card says
-        /// ([`crate::accounting::vat::unit_codes::imei_findings`]).
-        ImeiFewerThanExpected = "engine.imei_fewer_than_expected" => NoticeSpec {
-            label: "Для телефона зазначено не всі IMEI",
-            kind: NoticeKind::Warning,
-            condition: "Для одиниці товару, податкова накладна на який містить IMEI, зазначено менше \
-                        IMEI, ніж «IMEI на одиницю» в картці товару",
-            norm: NoticeNorm::Reading,
-            fix: Fix::catalog(
-                "item",
-                "Додайте інші IMEI телефона через «/» або виправте «IMEI на одиницю» в картці товару",
-            ),
-        },
-        /// A phone of a row has more IMEI than its item card says.
-        ImeiMoreThanExpected = "engine.imei_more_than_expected" => NoticeSpec {
-            label: "Для телефона зазначено більше IMEI, ніж у картці товару",
-            kind: NoticeKind::Warning,
-            condition: "Для одиниці товару, податкова накладна на який містить IMEI, зазначено більше \
-                        IMEI, ніж «IMEI на одиницю» в картці товару",
-            norm: NoticeNorm::Reading,
-            fix: Fix::catalog(
-                "item",
-                "Перевірте IMEI в рядку або виправте «IMEI на одиницю» в картці товару",
             ),
         },
         /// A document charges the recipient's 7 % on services of a nonresident whose kind the

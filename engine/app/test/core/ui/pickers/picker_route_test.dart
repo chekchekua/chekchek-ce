@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/ui/pickers/pickers.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/choice_fixtures.dart';

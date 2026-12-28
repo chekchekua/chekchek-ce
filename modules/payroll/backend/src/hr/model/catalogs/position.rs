@@ -1,13 +1,15 @@
-//! The core card `position` (`engine::people`) extended with the profession of the classifier
-//! ДК 003:2010, the salary range and the norms of the staffing table; the seeded positions.
+//! The core card `position` (`module_sdk_ledger::people`) extended with the profession of the
+//! classifier ДК 003:2010, the salary range and the norms of the staffing table; the seeded
+//! positions.
 
 /// The code of the core card and its field on the card of an employee.
-pub use engine::people::{POSITION, POSITION_FIELD};
+pub use module_sdk_ledger::people::{POSITION, POSITION_FIELD};
 
-use engine::extension::Checks;
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, Ref, TypedRow};
+use module_sdk_ledger::extension::Checks;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::people::position::PositionData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, Ref, TypedRow};
 
 use crate::hr::model::catalogs::profession::{Profession, ProfessionData};
 
@@ -111,8 +113,8 @@ pub const KP_CODE_RULE: &str = "payroll.positionKpCode";
 /// typed over the derived one stays manual, and the card check rejects one that differs from the
 /// profession ([`position_errors`]).
 pub(crate) fn derive_kp_code(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     let Some(pid) = s.id(PositionProfession::F.profession.name()) else {
         return Ok(None);
@@ -128,7 +130,7 @@ pub(crate) fn derive_kp_code(
 
 /// The classifier code of a position with a profession is the code of the profession.
 pub(crate) fn position_errors(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
     out: &mut Checks<PositionProfession>,
 ) -> Result<()> {
@@ -160,7 +162,7 @@ pub(crate) fn position_warnings(
 ) -> Result<()> {
     let no_profession = profession_of(item)?.is_none();
     if no_profession && item.name.chars().any(|c| c.is_ascii_alphabetic()) {
-        out.notice(engine::notice::Notice::on(
+        out.notice(Notice::on(
             crate::hr::rules::notices::HrCardNotice::PositionProfessionMissing,
             FieldError::new(
             PositionProfession::F.profession.name(),

@@ -40,6 +40,6 @@ steps:
   - title: Календар місцевих податків на рік
     call: localtax.calendar.get
     params: {org: $org, year: $year}
-  - title: Податковий календар платника єдиного податку
+  - title: Податковий календар
     call: fop.calendar.get
     params: {org: $org, year: $year}

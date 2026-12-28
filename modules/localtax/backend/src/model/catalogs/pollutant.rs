@@ -5,9 +5,9 @@
 //! pollutants (`setup::seed`).
 
 use chrono::NaiveDate;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, CatalogInvariants, FieldEnum};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CardDraft, CatalogFields, CatalogInvariants, FieldEnum};
 
 use crate::domain::units::PerTonne;
 use crate::model::eco_rates::{
@@ -18,11 +18,11 @@ use crate::model::norms::{self, Rated};
 
 pub const POLLUTANT: &str = "localtax.pollutant";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Забруднююча речовина».
     pub Pollutant = POLLUTANT
 );
-engine::typed_catalog!(Pollutant => PollutantData);
+module_sdk_ledger::typed_catalog!(Pollutant => PollutantData);
 
 /// Where the substance goes: into the air (викиди, ст. 243) or into a water body (скиди, ст. 245).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,12 +180,12 @@ fn listed<'a>(rows: &'a [CodeRateRow], item: &CatalogItem) -> Option<&'a CodeRat
 /// A pollutant's rate on a date, грн за 1 т (п. 243.1–243.5, 245.1–245.3 ПКУ). `Missing` holds a
 /// text that says what the card lacks or what the norm does not have.
 pub fn pollutant_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
     date: NaiveDate,
 ) -> Result<Rated<PerTonne>> {
     let card = item.data_draft::<PollutantData>().strict()?;
-    let when = kernel::format_date_ua(date);
+    let when = module_sdk_ledger::kernel::format_date_ua(date);
     let name = item.name.trim();
     if card.co2 == Some(true) {
         // п. 243.4 ПКУ: the norm is the only source of the CO₂ rate. Before 01.01.2014 the rate is

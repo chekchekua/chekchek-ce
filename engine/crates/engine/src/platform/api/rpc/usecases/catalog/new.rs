@@ -87,8 +87,7 @@ impl Query for CatalogNew {
         crate::platform::access::CatAction::Create,
         crate::usecase::Target::Param("type"),
     );
-    const DESCRIPTION: &'static str =
-        "Шаблон нового елемента довідника для створення з поля вибору";
+    const DESCRIPTION: &'static str = "Шаблон нового елемента довідника";
     /// An unknown catalog type or parent.
     const ERRORS: &'static [crate::usecase::ErrorCode] = &[crate::usecase::ErrorCode::NotFound];
     const DETAILS: &'static str = "Шаблон нового елемента довідника для створення з поля вибору (типові значення, організація, строгі умови вибору: одне значення заповнює поле, кілька значень переліку звужують його варіанти й заповнюють перше; похідні поля за обраним значенням; fieldStates — варіанти полів для організації); нічого не записує.";

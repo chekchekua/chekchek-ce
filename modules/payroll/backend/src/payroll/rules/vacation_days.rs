@@ -13,9 +13,11 @@
 //! posting (a later hire date, a working year shifted by an excluded period, a cancelled opening
 //! balance).
 
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 use serde_json::json;
 
 use crate::hr::VACATION_DAYS;

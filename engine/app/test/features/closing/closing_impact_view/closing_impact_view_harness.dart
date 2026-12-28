@@ -61,10 +61,14 @@ class ClosingImpactViewHarness extends Harness {
   BusyButtonHarness get repostRun =>
       byKey(BusyButtonHarness.kind, const Key('closing-impact-repost-run'));
 
-  /// The documents that would change after a repost: «Документ», «Дата»,
-  /// «Що зміниться».
+  /// The figures that a repost would change: «Документ», «Дата», «Проводка чи
+  /// регістр», «Аналітика», «Показник», «Було», «Стане», «Різниця».
   SimpleTableHarness get repost =>
       byKey(SimpleTableHarness.kind, const Key('closing-impact-repost'));
+
+  /// The name of the document [id] in [repost]: a button that opens it.
+  ButtonHarness repostDocument(String id) =>
+      byKey(ButtonHarness.kind, Key('closing-impact-repost-open-$id'));
 
   /// «Перепроведення нічого не змінить…».
   WidgetHarness get repostNone =>

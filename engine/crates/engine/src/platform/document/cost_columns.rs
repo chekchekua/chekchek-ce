@@ -249,6 +249,7 @@ impl ReadCtx<'_> {
                 by_source.entry(s.to_string()).or_default().insert(d.id);
             }
         }
+        self.lay_header_costs(docs)?;
         if by_source.is_empty() {
             return Ok(());
         }
@@ -265,6 +266,41 @@ impl ReadCtx<'_> {
             let lines = sums.get(&d.id).unwrap_or(&empty);
             let posted = PostedTotals::of(meta, d, lines, matches!(read, Read::Whole))?;
             posted.lay_over(d);
+        }
+        Ok(())
+    }
+
+    /// Writes the cost of the header into the totals of the posted documents that asked for it
+    /// ([`DocumentTypeMeta::header_cost`]).
+    fn lay_header_costs(&self, docs: &mut [Document]) -> Result<()> {
+        let app = self.app();
+        let cost_of = |doc: &Document| {
+            (doc.status == DocStatus::Posted)
+                .then(|| app.document_meta(&doc.doc_type)?.header_cost.as_ref())
+                .flatten()
+        };
+        let mut by_source: BTreeMap<&str, HashSet<Id>> = BTreeMap::new();
+        for doc in docs.iter() {
+            if let Some(cost) = cost_of(doc) {
+                by_source
+                    .entry(cost.source.as_str())
+                    .or_default()
+                    .insert(doc.id);
+            }
+        }
+
+        let mut sums: LineSums = HashMap::new();
+        for (source, ids) in &by_source {
+            sums.extend(self.cost_line_sums(source, ids)?);
+        }
+        for doc in docs.iter_mut() {
+            // The document has no rows with a cost: every entry of the source is of its header.
+            if let (Some(cost), Some(lines)) = (cost_of(doc), sums.get(&doc.id)) {
+                let amount = lines.values().copied().sum();
+                for total in &cost.totals {
+                    put(&mut doc.totals, total, amount);
+                }
+            }
         }
         Ok(())
     }
@@ -323,6 +359,8 @@ pub(super) fn order_total_sql(app: &crate::App, p: &mut SqlParams) -> Option<Sql
              AND g.source = {source} AND g.line_no >= 1)"
         ));
     }
+    arms.extend(header_total_arms(app, p));
+
     if arms.is_empty() {
         return None;
     }
@@ -331,6 +369,31 @@ pub(super) fn order_total_sql(app: &crate::App, p: &mut SqlParams) -> Option<Sql
         "(CASE {} ELSE CAST(COALESCE({TOTAL}, {AMOUNT}) AS REAL) END)",
         arms.sql_text()
     ))
+}
+
+/// The same amount for the types whose header has a cost ([`DocumentTypeMeta::header_cost`]): the
+/// entries of the calculator, or the stored `total` when the posting asked for no cost.
+fn header_total_arms(app: &crate::App, p: &mut SqlParams) -> Vec<Sql> {
+    const TOTAL: &str = store::totals_value!("total");
+
+    let mut arms: Vec<Sql> = Vec::new();
+    for m in app.document_metas() {
+        let Some(cost) = &m.header_cost else {
+            continue;
+        };
+        if !cost.totals.iter().any(|t| t == "total") {
+            continue;
+        }
+
+        let (ty, source) = (p.push(m.code.clone()), p.push(cost.source.clone()));
+        let posted = p.push(DocStatus::Posted.code().to_string());
+        arms.push(crate::sql!(
+            "WHEN type = {ty} AND status = {posted} THEN COALESCE((SELECT SUM(g.amount) / 100.0 \
+             FROM led_core_gl_entries g WHERE g.recorder_id = pri_core_documents.id \
+             AND g.source = {source}), CAST({TOTAL} AS REAL))"
+        ));
+    }
+    arms
 }
 
 /// Problems in a type's cost column declarations (`App::build`). It checks that the table and

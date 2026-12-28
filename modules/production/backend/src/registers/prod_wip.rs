@@ -1,8 +1,8 @@
 //! Register `production.wip` «Незавершене виробництво за описами».
 
-use engine::kinds::{Division, Item};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::{Division, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// Work in progress of the counts.
 pub const WIP: &str = WipRecord::CODE;

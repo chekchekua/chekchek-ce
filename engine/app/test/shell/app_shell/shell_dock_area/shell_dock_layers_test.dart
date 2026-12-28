@@ -17,7 +17,7 @@ import 'package:oblik/core/ui/app_dialog/app_dialog.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/shell/app_shell/shell_dock_area/shell_dock_area.dart';
 import 'package:oblik/shell/app_shell/shell_slots.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/browser_history.dart';

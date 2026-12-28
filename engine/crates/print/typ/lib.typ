@@ -28,6 +28,14 @@
   if present(v) { v } else { default }
 }
 
+/// A field the data of a form must have: an absent key stops the print with the name of the field
+/// (`val` would leave a blank place on the paper). A blank value is allowed: the card has none.
+#let must(d, key) = {
+  assert(key in d, message: "у даних бланка немає поля «" + key + "»")
+  let v = d.at(key)
+  if v == none { "" } else { v }
+}
+
 /// A formatted number with spaces between thousands («1 234 567,89»), with the currency after it
 /// («40 600,00 грн»): `form` keeps it on one line. The match takes the whole words around the
 /// number («-3 000,00», «(1 234)», «грн.,»): a show rule makes its match a separate text run,
@@ -165,18 +173,14 @@
   }))
 }
 
-/// Lines of requisites of a party (Rust `engine::Party` serialized): full name, codes and tax
-/// status, address, bank account, phone — in the language of the form (`print-lang`): the
-/// English name, address, tax status and bank of the party (`nameEn`, `addressEn`,
-/// `taxStatusEn`, `bankEn`, SWIFT and the intermediary bank).
-/// The caption of the code of a party: «код за ЄДРПОУ » of a legal entity, the label of the code
-/// otherwise (`РНОКПП` of an individual), with a space before the code.
-#let code-caption(p) = if val(p, "codeLabel") == "ЄДРПОУ" { "код за ЄДРПОУ " } else { val(p, "codeLabel") + " " }
-
 /// Footnote 5 of the blanks of the tax invoice and of the adjustment (наказ Мінфіну № 1307): the
 /// sources of the tax number of a party by the register it belongs to (Порядок № 1588).
 #let tax-number-sources = [Зазначається код ознаки джерела податкового номера відповідно до реєстру, якому належить податковий номер особи: 1 — Єдиний державний реєстр підприємств та організацій України (ЄДРПОУ); 2 — Державний реєстр фізичних осіб — платників податків (ДРФО); 3 — реєстраційний (обліковий) номер платника податків, який присвоюється контролюючими органами (для платників податків, які не включені до ЄДРПОУ); 4 — серія (за наявності) та номер паспорта (для громадян України, до паспортів яких внесена відмітка, що свідчить про наявність права здійснювати будь-які платежі за серією та номером паспорта).]
 
+/// Lines of requisites of a party (Rust `engine::Party` serialized): full name, codes and tax
+/// status, address, bank account, phone — in the language of the form (`print-lang`): the
+/// English name, address, tax status and bank of the party (`nameEn`, `addressEn`,
+/// `taxStatusEn`, `bankEn`, SWIFT and the intermediary bank).
 #let party-lines(p) = context {
   let l = print-lang.get()
   let uk = l != "EN"
@@ -189,13 +193,7 @@
   if en and (not uk or name-en != name) { lines.push(text(weight: if uk { "regular" } else { "bold" }, name-en)) }
   let codes = ()
   if present(val(p, "code")) {
-    let label = if val(p, "codeLabel") == "Реєстраційний номер" {
-      tr("реєстраційний номер", "registration No.")
-    } else if val(p, "codeLabel") == "ЄДРПОУ" {
-      tr("код за ЄДРПОУ", "EDRPOU code")
-    } else if val(p, "codeLabel") == "РНОКПП" {
-      tr("РНОКПП", "taxpayer ID (RNOKPP)")
-    } else { val(p, "codeLabel") }
+    let label = tr(must(p, "codeCaption"), must(p, "codeCaptionEn"))
     codes.push(label + " " + val(p, "code"))
   }
   if present(val(p, "ipn")) { codes.push(tr("ІПН", "VAT ID") + " " + val(p, "ipn")) }
@@ -225,16 +223,19 @@
   } else if present(country) {
     lines.push("Країна: " + country)
   }
-  if present(val(p, "iban")) {
+  // a nonresident at a bank of a country without IBAN has the number of its account
+  let number = val(p, "accountNumber")
+  let account = if present(val(p, "iban")) { "IBAN " + val(p, "iban") } else if present(number) { tr("Рахунок", "Account") + " " + number } else { none }
+  if account != none {
     if uk {
-      let bank = "IBAN " + val(p, "iban")
+      let bank = account
       if present(val(p, "bank")) { bank += " у " + val(p, "bank") }
       if present(val(p, "mfo")) { bank += ", МФО " + val(p, "mfo") }
       if not en and present(val(p, "swift")) { bank += ", SWIFT " + val(p, "swift") }
       lines.push(bank)
     }
     if en {
-      let bank = if uk { "" } else { "IBAN " + val(p, "iban") }
+      let bank = if uk { "" } else { account }
       let bank-name = val(p, "bankEn", default: val(p, "bank"))
       let parts = ()
       if present(bank-name) { parts.push("Bank: " + bank-name) }
@@ -324,7 +325,12 @@
   else { c }
 }
 
-/// A table of lines with a header repeated on every page.
+/// The length of a cell text (in bytes) from which `line-table` measures the row before keeping it
+/// whole: a shorter one fits a page even in a column of 8 mm.
+#let long-cell = 200
+
+/// A table of lines with a header repeated on every page. A row that does not fit the rest of a
+/// page goes to the next one whole; a row higher than a page is broken and printed in full.
 ///   widths:  column widths, e.g. (8mm, 1fr, 12mm, 18mm) or ("8mm", "1fr", …)
 ///   header:  column titles (strings)
 ///   aligns:  alignment per column (left/center/right or "left"/…), default left
@@ -382,30 +388,50 @@
   let indent-col = al.position(a => a == left)
   set text(size: size)
   set par(leading: 0.35em)
-  table(
+  let head = table.header(
+    repeat: true,
+    ..head-cells,
+    ..number-labels.map(i => text(size: small-size, i)),
+  )
+  let cells(ri, r) = range(n).map(ci => {
+    let c = cell-text(r.at(ci, default: ""), al.at(ci, default: left), wrap: wrap)
+    let level = levels.at(ri, default: 0)
+    if ci == indent-col and level > 0 { c = pad(left: level * 3mm, c) }
+    if styles.len() > 0 {
+      let st = styles.find(s => s.at(0) == ri and s.at(1) == ci)
+      if st != none { c = styled-cell(c, st.at(2)) }
+    }
+    if ri in bold-rows { strong(c) } else { c }
+  })
+  let print-table(..body) = table(
     columns: ws,
     inset: (x: 3pt, y: 2.6pt),
     align: (x, y) => if y < head-rows { center + horizon } else { al.at(x, default: left) + top },
     fill: (x, y) => if y < head-rows { header-fill } else { none },
-    table.header(
-      repeat: true,
-      ..head-cells,
-      ..number-labels.map(i => text(size: small-size, i)),
-    ),
+    head,
+    ..body,
+  )
+  // `whole(row, cells)`: whether the row goes to the next page whole.
+  let of-rows(whole) = print-table(
     ..rows
       .enumerate()
-      .map(((ri, r)) => range(n).map(ci => {
-        let c = cell-text(r.at(ci, default: ""), al.at(ci, default: left), wrap: wrap)
-        let level = levels.at(ri, default: 0)
-        if ci == indent-col and level > 0 { c = pad(left: level * 3mm, c) }
-        if styles.len() > 0 {
-          let st = styles.find(s => s.at(0) == ri and s.at(1) == ci)
-          if st != none { c = styled-cell(c, st.at(2)) }
-        }
-        if ri in bold-rows { strong(c) } else { c }
-      }))
+      .map(((ri, r)) => {
+        let row = cells(ri, r)
+        let w = whole(r, row)
+        row.map(c => table.cell(breakable: not w, c))
+      })
       .flatten(),
   )
+  let long(r) = r.any(v => type(v) == str and v.len() > long-cell)
+  if not rows.any(long) { of-rows((r, _) => true) }
+  else if auto in ws { of-rows((r, _) => not long(r)) }
+  else {
+    // Only a row that fits a page under the header is kept whole: Typst lets a higher one run off
+    // the page, so that one breaks over as many pages as it takes.
+    layout(page => of-rows((r, row) => {
+      not long(r) or measure(print-table(..row), width: page.width).height <= page.height
+    }))
+  }
 }
 
 /// A table from data built in Rust (`print::data::Table::to_json`):
@@ -473,6 +499,45 @@
 /// A caption under a signature line ("посада", "підпис", "власне ім'я, прізвище").
 #let sig-caption(t) = text(size: small-size, fill: caption-fill, t)
 
+/// The first letter in upper case: a caption of a party at the start of a line.
+#let capitalized(s) = {
+  let c = s.clusters()
+  if c.len() == 0 { s } else { upper(c.first()) + c.slice(1).join() }
+}
+
+/// The caption of the code of a party with a space before the code (`Party::code_caption`): «код за
+/// ЄДРПОУ » of a legal entity, «РНОКПП » of a natural person, «реєстраційний номер » of a
+/// nonresident. The block of the party must have the field ([`must`]).
+#let code-caption(p) = must(p, "codeCaption") + " "
+
+/// The details of a party at the head of a form: the name with its caption under it, the code and
+/// the address. A ФОП has no ЄДРПОУ (Положення про ЄДРПОУ п. 2, ПКУ п. 70.12) and is not an
+/// enterprise, so both captions come with the party (`Party::identify`). The wording for a legal
+/// entity is that of the forms of наказ Мінстату № 352. Every field is a must ([`must`]): a form
+/// that gives a block of its own instead of the party fails to print and does not lose a caption.
+///   #org-identity(d.org)
+#let org-identity(p) = {
+  let legal = must(p, "person") == "legal"
+  let name = must(p, "name")
+  let full-name = must(p, "fullName")
+  let name-caption = must(p, "nameCaption")
+  let code = must(p, "code")
+  let caption = must(p, "codeCaption")
+  let address = must(p, "address")
+  text(weight: "bold", if present(full-name) { full-name } else { name })
+  linebreak()
+  sig-caption("(" + if legal { "найменування підприємства, установи, організації" } else { name-caption } + ")")
+  if present(code) {
+    linebreak()
+    if legal [Ідентифікаційний #caption: ] else [#capitalized(caption): ]
+    text(weight: "bold", code)
+  }
+  if present(address) {
+    linebreak()
+    [Адреса: #address]
+  }
+}
+
 /// A value over a line with a small caption under it («прізвище, ім'я, по батькові»,
 /// «(словами)»): the one block of the filled-in lines of every form. A long value wraps and
 /// moves what is under it down; a blank one leaves the line to fill in by hand.
@@ -537,10 +602,12 @@
 /// signatures, names). `items` — array of `(role, position, name, note?)` dictionaries
 /// (`print::signature` in Rust); `columns` — 1 or 2 signatures per row.
 ///   #signatures(d.signatures, columns: 2)
+/// A `none` item is left out: an entrepreneur without an accountant (`print::data::accountant_signature`).
 ///
 /// The signatures of one row share their lines: a role or a name taking two lines does not push
 /// its signature line below the others (roles and lines are aligned to the bottom).
 #let signatures(items, columns: 2) = {
+  let items = if items == none { () } else { items.filter(s => s != none) }
   if present(items) {
     let cells = ()
     let gutters = ()
@@ -567,6 +634,16 @@
       ..cells,
     ))
   }
+}
+
+/// The receipts of the materially responsible person after a count, each on one page with its
+/// signature. `items` — array of `(text, signatures)` (`print::count_receipt::after_count` in Rust).
+///   #count-receipts(d.receiptsAfter)
+#let count-receipts(items) = for r in items {
+  block(breakable: false, width: 100%, {
+    block(above: 6pt, below: 6pt, par(justify: true, r.text))
+    signatures(r.signatures, columns: 2)
+  })
 }
 
 /// Keeps a block on one page (totals with signatures are not separated when possible).
@@ -616,24 +693,12 @@
   [«#box(width: 7mm, line(length: 100%, stroke: 0.5pt))» #box(width: 26mm, line(length: 100%, stroke: 0.5pt)) 20#box(width: 7mm, line(length: 100%, stroke: 0.5pt)) р.]
 })
 
-/// The head of an official act: the enterprise with its ЄДРПОУ code and address on the left,
+/// The head of an official act: the details of the organization ([`org-identity`]) on the left,
 /// «ЗАТВЕРДЖУЮ» on the right (`approve` may be none). `org` — a party (`engine::Party`).
 ///   #act-header(d.org, d.approve)
 #let act-header(org, approve) = grid(
   columns: (1fr, 62mm),
   column-gutter: 10mm,
-  {
-    text(weight: "bold", val(org, "fullName", default: val(org, "name")))
-    linebreak()
-    sig-caption("(найменування підприємства, установи, організації)")
-    if present(val(org, "code")) {
-      linebreak()
-      [Ідентифікаційний код за ЄДРПОУ: #text(weight: "bold", val(org, "code"))]
-    }
-    if present(val(org, "address")) {
-      linebreak()
-      [Адреса: #val(org, "address")]
-    }
-  },
+  org-identity(org),
   if present(approve) { approve-block(approve) },
 )

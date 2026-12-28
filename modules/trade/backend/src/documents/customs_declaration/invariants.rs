@@ -1,16 +1,20 @@
-//! The invariants of «Митна декларація (імпорт)» on its structure (`engine::typed::DocInvariants`):
-//! the settlement account with the customs, the receipts of the rows (of one foreign contract; each
-//! an import, posted, of the organization, not in a shop at sale prices, not later, its batch not
-//! issued before the declaration), the NBU rate, the rows and the uniqueness of the number. The
-//! pipeline runs them on posting with the generic checks, every error at once (1001).
+//! The invariants of «Митна декларація (імпорт)» on its structure
+//! (`module_sdk_ledger::typed::DocInvariants`): the settlement account with the customs, the
+//! receipts of the rows (of one foreign contract; each an import, posted, of the organization, not
+//! in a shop at sale prices, not later, its batch not issued before the declaration), the NBU rate,
+//! the rows and the uniqueness of the number. The pipeline runs them on posting with the generic
+//! checks, every error at once (1001).
 
 use std::collections::BTreeMap;
 
-use engine::core_catalogs::ItemKind;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldId, Kind, Ref, TableId, TypedRow, draft_in};
-use kernel::Percent;
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::ItemMethods;
+use module_sdk_ledger::typed::{
+    DocDraft, DocInvariants, FieldId, Kind, Ref, TableId, TypedRow, draft_in,
+};
 
 use super::{
     CUSTOMS_ACCOUNTS, CustomsDeclaration, CustomsDeclarationHeader, CustomsDeclarationTables,
@@ -30,7 +34,7 @@ impl DocInvariants for CustomsDeclaration {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, t) = (CustomsDeclarationHeader::F, CustomsDeclarationTables::F);
@@ -45,9 +49,9 @@ impl DocInvariants for CustomsDeclaration {
             // The same 18-character number as for export (наказ Мінфіну № 651, розд. II гл. 4,
             // графа A): the number of the declaration is a mandatory detail of the document that
             // gives the tax credit of the import (п. 198.6 ПКУ).
-            Some(n) if !engine::vat::customs_number_ok(n.trim()) => errors.push(
+            Some(n) if !module_sdk_ledger::vat::customs_number_ok(n.trim()) => errors.push(
                 h.declaration_number
-                    .error(engine::vat::CUSTOMS_NUMBER_FORMAT),
+                    .error(module_sdk_ledger::vat::CUSTOMS_NUMBER_FORMAT),
             ),
             Some(_) => {}
         }
@@ -111,7 +115,7 @@ fn named_receipts(doc: &Draft) -> Vec<(usize, Id)> {
 /// (контракту)» (Положення про митні декларації, постанова КМУ № 450, п. 17; Порядок № 651,
 /// п. 6.1).
 fn check_one_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     first: &Document,
     other: &Document,
     row: usize,
@@ -126,7 +130,7 @@ fn check_one_contract(
     if one == two {
         return Ok(());
     }
-    let name = |c: Option<Ref<engine::kinds::Contract>>| match c {
+    let name = |c: Option<Ref<module_sdk_ledger::kinds::Contract>>| match c {
         Some(c) => Ok::<_, Error>(format!("«{}»", ctx.repr(&c.to_string())?)),
         None => Ok("без договору".to_string()),
     };
@@ -144,7 +148,7 @@ fn check_one_contract(
 
 /// The error message for a rejected customs settlement account.
 fn customs_account_text(account: &str) -> String {
-    if account == engine::acc::ADVANCES_ISSUED.code() {
+    if account == module_sdk_ledger::acc::ADVANCES_ISSUED.code() {
         "Рахунок 371 — аванси, видані іншим підприємствам під поставку за договором; митні платежі (мито, ПДВ при ввезенні) — це розрахунки з бюджетом через митницю, їх обліковують на 377 «Розрахунки з іншими дебіторами» (Інструкція № 291, субрах. 371, 377). Оберіть 377 і проведіть передоплату митниці «Іншою операцією» Дт 377".to_string()
     } else {
         format!(
@@ -155,7 +159,7 @@ fn customs_account_text(account: &str) -> String {
 
 fn check_customs_account(
     doc: &Draft,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
     let field = CustomsDeclarationHeader::F.customs_account;
@@ -171,7 +175,7 @@ fn check_customs_account(
 }
 
 fn check_receipt(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Draft,
     receipt: &Document,
     field: &str,
@@ -194,7 +198,10 @@ fn check_receipt(
         ));
         return Ok(());
     }
-    let base = draft_in::<PurchaseReceipt>(receipt.clone(), &engine::typed::Currencies::of(ctx));
+    let base = draft_in::<PurchaseReceipt>(
+        receipt.clone(),
+        &module_sdk_ledger::typed::Currencies::of(ctx),
+    );
     let warehouse = base.header.warehouse;
     if let Some(wh) = warehouse
         && let Some(store) = sale_store(ctx, &doc.doc.org, &wh)?
@@ -238,7 +245,7 @@ fn check_receipt(
 /// declaration are unknown. It is checked whatever else is wrong with the receipt (even an unposted
 /// one), so the accountant sees every error at once.
 fn check_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Draft,
     receipt: &Document,
     errors: &mut Vec<FieldError>,
@@ -265,7 +272,7 @@ fn check_rate(
 /// there the goods count as issued when the warehouse issued more than it had without the receipt
 /// ([`first_issue_beyond_other_stock`]).
 fn check_batch_not_issued(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     draft: &Draft,
     receipt: &Document,
     warehouse: &Ref<Warehouse>,
@@ -285,14 +292,13 @@ fn check_batch_not_issued(
             items.push(item);
         }
     }
-    let average =
-        ctx.policy(&doc.org, receipt.date)?.inventory_method == engine::InventoryMethod::Average;
+    let methods = ItemMethods::on(ctx, &doc.org, receipt.date)?;
     for item in items {
-        if average {
+        if methods.of_item(ctx, item)? == module_sdk_ledger::InventoryMethod::Average {
             if let Some(first) =
                 first_issue_beyond_other_stock(ctx, doc, receipt, warehouse, &item)?
             {
-                let on = kernel::format_date_ua(first);
+                let on = module_sdk_ledger::kernel::format_date_ua(first);
                 errors.push(FieldError::new(
                     DATE_FIELD,
                     format!(
@@ -326,7 +332,7 @@ fn check_batch_not_issued(
             .map(|m| m.moment.date)
             .min();
         if let Some(first) = first {
-            let on = kernel::format_date_ua(first);
+            let on = module_sdk_ledger::kernel::format_date_ua(first);
             errors.push(FieldError::new(
                 DATE_FIELD,
                 format!(
@@ -343,7 +349,7 @@ fn check_batch_not_issued(
 /// which the warehouse had issued more of `item` than it held without the receipt, i.e. the
 /// imported goods themselves had left before their customs clearance.
 fn first_issue_beyond_other_stock(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     receipt: &Document,
     warehouse: &Ref<Warehouse>,
@@ -357,7 +363,11 @@ fn first_issue_beyond_other_stock(
             MomentBound::Before(receipt.moment()),
             &filter,
         )?
-        .qty(engine::stock::register::StockRecord::F.qty.name())?;
+        .qty(
+            module_sdk_ledger::stock::register::StockRecord::F
+                .qty
+                .name(),
+        )?;
     let mut moves = ctx.movements(
         &MovementQuery::new("stock", doc.org)
             .filter(filter)
@@ -376,9 +386,11 @@ fn first_issue_beyond_other_stock(
     });
     moves.sort_by_key(|m| m.moment);
     for m in moves {
-        let q = m
-            .row
-            .qty(engine::stock::register::StockRecord::F.qty.name())?;
+        let q = m.row.qty(
+            module_sdk_ledger::stock::register::StockRecord::F
+                .qty
+                .name(),
+        )?;
         if m.sign < 0 {
             running -= q;
             if running.is_negative() {
@@ -392,7 +404,7 @@ fn first_issue_beyond_other_stock(
 }
 
 fn check_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Draft,
     receipts: &BTreeMap<Id, Document>,
     errors: &mut Vec<FieldError>,
@@ -441,7 +453,10 @@ fn check_rows(
         }
         // The quantity this declaration clears (the declarations of a receipt together clear at
         // most what it brought, the rule `trade.customs_declarations_cover_receipt`).
-        if !row.qty.is_some_and(|q| q.is_positive()) {
+        // Without the receipt a blank quantity is not an error of its own: it is the rest of the
+        // receipt, which the row does not name yet.
+        let awaits_receipt = row.receipt.is_none() && row.qty.is_none();
+        if !awaits_receipt && !row.qty.is_some_and(|q| q.is_positive()) {
             errors.push(goods.row_error(
                 i,
                 g.qty,
@@ -499,7 +514,7 @@ fn not_negative<T, V: ?Sized>(
 }
 
 fn check_unique_number(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Draft,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {

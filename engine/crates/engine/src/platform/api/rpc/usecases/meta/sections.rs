@@ -1,5 +1,7 @@
-//! `meta.sections {org?, all?}` — the client's sections with their content for an organization
-//! (visibility depends on its profile); `all` shows hidden items. Saved report variants (of the
+//! `meta.sections {org?, all?, on?}` — the client's sections with their content for an organization
+//! (visibility depends on its profile: today's, or of a later day `on` — the end of the working
+//! period, so a section of a status that starts in that period is there to prepare the period in);
+//! `all` shows hidden items. Saved report variants (of the
 //! report builder) that have a section count as reports of that section. The menu is the caller's:
 //! it contains nothing the caller may not see.
 //!
@@ -18,6 +20,7 @@ crate::input! {
     pub struct MetaSectionsInput {
         org: "uuid",
         all: [{"default": false}, "boolean"],
+        on: "date",
     }
 }
 
@@ -27,7 +30,10 @@ impl Artifact for MetaSections {
     const NAME: &'static str = "meta.sections";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
     const DESCRIPTION: &'static str = "Розділи інтерфейсу з вмістом для організації";
-    const LABELS: &'static [(&'static str, &'static str)] = &[("all", "Показати приховане")];
+    const LABELS: &'static [(&'static str, &'static str)] = &[
+        ("all", "Показати приховане"),
+        ("on", "Кінець робочого періоду"),
+    ];
     const CLASSES: &'static [ChangeClass] = &[
         ChangeClass::Organizations,
         ChangeClass::ReportVariants,
@@ -60,8 +66,13 @@ impl Artifact for MetaSections {
             Some(org) => {
                 ctx.catalog_item_of("organization", &org)
                     .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
-                // Today's menu: the organization's profile as of today.
-                ctx.profile_facts(&org, ctx.today())?.map(|p| (org, p))
+                // The menu never goes back: a section of a past status has its journals by the
+                // documents they hold (`past_data`), not by the working period.
+                let day = match input.on {
+                    Some(on) => (*on).max(ctx.today()),
+                    None => ctx.today(),
+                };
+                ctx.profile_facts(&org, day)?.map(|p| (org, p))
             }
             None => None,
         };

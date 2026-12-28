@@ -1,11 +1,12 @@
-//! The notice catalogue of the module `template` (the framework is `engine::notice`), registered by
+//! The notice catalogue of the module `template` (the framework is `module_sdk_ledger::notice`),
+//! registered by
 //! [`super::register`]: the act's warning about a term that ends on a day off, month closing's
 //! warning about a closed place that still holds values, and the policy's warning when it requires
 //! a place from an organization that has none.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `template`.
     pub enum TemplateNotice {
         /// The term of an acceptance act falls on a day off, so it ends on the first working day

@@ -22,7 +22,8 @@ use module_sdk::decl::{
     RegisterDecl, ReportDecl, SectionDecl,
 };
 use module_sdk::host::{
-    CommandCall, DraftDocument, Host, ReadCall, ReadHost, ReadHostExt, RegisterRead, RegisterWrite,
+    CatalogList, CommandCall, DraftDocument, Host, ReadCall, ReadHost, ReadHostExt, RegisterRead,
+    RegisterWrite,
 };
 use module_sdk::query::{Filter, Group, LedgerQuery, Measure, Op, Relation, Target};
 use module_sdk::registrar::{
@@ -92,6 +93,31 @@ impl QueryMethod for FactGet {
         let p: Period = params(&p)?;
         Ok(serde_json::to_value(fact(host, &p)?)?)
     }
+}
+
+/// Returns the parameters as the host cleaned them, and the names of the objects of the module's
+/// analytic type.
+struct LinesGet;
+
+impl QueryMethod for LinesGet {
+    fn call(&self, host: &mut dyn ReadHost, p: Value) -> Result<Value, SdkError> {
+        let objects = host.read(ReadCall::CatalogList(CatalogList {
+            catalog: "analytic_object".to_string(),
+            subtype: Some("probe.direction".to_string()),
+            org: None,
+            search: None,
+            limit: None,
+        }))?;
+        Ok(json!({"params": p, "objects": objects["items"]}))
+    }
+}
+
+fn lines() -> FieldDecl {
+    let fields = vec![
+        field("item", "Послуга", reference("item"), true),
+        field("price", "Ціна", FieldKind::Price, true),
+    ];
+    field("lines", "Рядки", FieldKind::Table { fields }, true)
 }
 
 /// A report: the fact and the plan of each cost object.
@@ -229,7 +255,7 @@ struct Probe {
 }
 
 static PROBE: Probe = Probe {
-    sdk: "1.x",
+    sdk: "2.x",
     broken: false,
 };
 
@@ -296,6 +322,14 @@ impl ExtensionModule for Probe {
             },
             FactGet,
         );
+        r.query(
+            MethodDecl {
+                name: "probe.lines.get".parse().unwrap(),
+                label: "Рядки".to_string(),
+                params: vec![lines()],
+            },
+            LinesGet,
+        );
         r.command(
             MethodDecl {
                 name: "probe.plan.set".parse().unwrap(),
@@ -352,7 +386,7 @@ impl ExtensionModule for Probe {
                 ReportDecl {
                     code: "probe.lost".parse().unwrap(),
                     label: "Загублений".to_string(),
-                    params: Vec::new(),
+                    params: vec![lines()],
                     place: Some(Place {
                         section: "nowhere".to_string(),
                         order: 1,
@@ -369,26 +403,10 @@ impl ExtensionModule for Probe {
     }
 }
 
-/// The engine module that the bridge produced, wrapped so the test builder can take it by value.
-struct Bridged(&'static dyn engine::Module);
-
-impl engine::Module for Bridged {
-    fn manifest(&self) -> engine::Manifest {
-        self.0.manifest()
-    }
-    fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
-        self.0.register(m);
-    }
-    fn type_path(&self) -> &'static str {
-        self.0.type_path()
-    }
-}
-
 fn with_probe(probe: &'static Probe) -> TestAppBuilder {
-    TestApp::builder()
+    module_host::testing::builder(&[probe])
         // A narrow database role, like one that comes with a database of another edition.
         .module(engine::testing::RoleFixture)
-        .module(Bridged(module_host::bridge(probe)))
 }
 
 fn app() -> TestApp {
@@ -470,6 +488,52 @@ fn the_params_of_a_method_are_checked_every_field_at_once() {
     for f in ["org", "costObject", "amount"] {
         assert!(fields.contains(&f), "{f} in {:#}", e.data);
     }
+}
+
+#[test]
+fn a_method_takes_rows_and_names_the_row_of_an_error() {
+    let mut t = app();
+    let (_, alpha) = books(&mut t);
+    let r = t.ok(
+        "probe.lines.get",
+        json!({"lines": [{"item": alpha, "price": "12,5"}]}),
+    );
+    // A row is checked like the parameters: the canonical number.
+    assert_eq!(
+        r["params"]["lines"],
+        json!([{"item": alpha, "price": "12.5000"}]),
+        "{r:#}"
+    );
+    // The list of one type of a subtyped catalog.
+    assert_eq!(r["objects"].as_array().unwrap().len(), 1, "{r:#}");
+    let e = t.err(
+        "probe.lines.get",
+        json!({"lines": [{"item": alpha, "price": "1"}, {"price": "багато"}]}),
+    );
+    assert_eq!(e.code, 1001, "{}", e.message);
+    let fields: Vec<&str> = e.data["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["field"].as_str())
+        .collect();
+    assert_eq!(fields, ["lines[1].item", "lines[1].price"], "{:#}", e.data);
+    // A field the row does not declare is refused by its name.
+    let e = t.err(
+        "probe.lines.get",
+        json!({"lines": [{"item": alpha, "price": "1", "unknown": 1}]}),
+    );
+    assert_eq!(e.code, 1001, "{}", e.message);
+    assert_eq!(
+        e.data["messages"][0]["field"], "lines[0].unknown",
+        "{:#}",
+        e.data
+    );
+    assert_eq!(
+        e.data["messages"][0]["code"], "UNKNOWN_FIELD",
+        "{:#}",
+        e.data
+    );
 }
 
 #[test]
@@ -607,11 +671,17 @@ fn a_draft_never_rewrites_a_posted_document() {
 #[test]
 fn the_build_refuses_what_does_not_resolve_every_finding_at_once() {
     static BROKEN: Probe = Probe {
-        sdk: "1.9",
+        sdk: "2.9",
         broken: true,
     };
     let e = with_probe(&BROKEN).build_error();
-    for part in ["module-sdk 1.9", "probe.vehicle", "«nowhere»", "other.main"] {
+    for part in [
+        "module-sdk 2.9",
+        "probe.vehicle",
+        "«nowhere»",
+        "other.main",
+        "звіт «probe.lost», поле «lines» — таблиця рядків",
+    ] {
         assert!(e.contains(part), "{part} in {e}");
     }
 }

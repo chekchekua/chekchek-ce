@@ -31,7 +31,8 @@ pub struct ApiSchema;
 impl Artifact for ApiSchema {
     const NAME: &'static str = "api.schema";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
-    const DESCRIPTION: &'static str = "Схема: тіло документа, елемент довідника, параметри звіту, форма ДПС, спільна схема або дані помилки";
+    const DESCRIPTION: &'static str =
+        "Схема документа, елемента довідника, параметрів звіту, форми ДПС, помилки";
     const DETAILS: &'static str = "Схема на вимогу: тіло документа doc:<type>, елемент довідника catalog:<type>, параметри звіту report:<code>, форма ДПС regform:<form>, рух регістра register:<code>, спільна схема schema:<Name>, дані помилки error:<KEY>, правило розрахунку calcRule:<code> (схема пояснення й правило в x-calcRule; які правила пояснюють документ — x-calcRules у doc:<type>); livr — правила LIVR параметрів.";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("ref", "Посилання на схему"), ("purpose", "Призначення")];
@@ -65,7 +66,7 @@ impl Artifact for ApiSchema {
                 "ref": {"type": "string"},
                 "title": {},
                 "module": {},
-                "schema": {"type": "object", "description": "JSON Schema draft-07"},
+                "schema": {"type": "object", "description": "JSON Schema draft-07; у формі ДПС (regform:<form>) назва рядка — лише біля його першої графи, решта граф названого рядка — тільки місце («Рядок 1000, гр. 4»)"},
                 "components": {"type": "object"},
                 "related": {"type": "array"},
                 "livr": {"type": "object", "description": "ref: livr — версія LIVR, назви правил і власні правила сервера (customRules)"},

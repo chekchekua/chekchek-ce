@@ -205,6 +205,12 @@ impl Chart {
         })
     }
 
+    /// The kind of an account of the books. The books refer to the chart by a foreign key, so an
+    /// account without a card is a damaged base and an error, not some default kind.
+    pub fn kind_of(&self, code: &str) -> Result<AccountKind> {
+        self.require(code).map(|a| a.kind)
+    }
+
     /// All accounts sorted by code.
     pub fn all(&self) -> impl Iterator<Item = &Account> {
         self.inner.accounts.values()
@@ -216,6 +222,7 @@ impl Chart {
             .children
             .get(code)
             .map(Vec::as_slice)
+            // saturate: `children` keeps only the accounts that have sub-accounts
             .unwrap_or(&[])
     }
 

@@ -1,0 +1,88 @@
+{
+  "method": "closing.month.keep",
+  "examples": [
+    {
+      "name": "Бухгалтер лишає місяць як є",
+      "description": "Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 9 «Бухгалтер лишає місяць як є»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2027-03"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "period": "2027-03"
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/closing-month-left-kept-as-is",
+        "step": 9,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Невідома організація",
+      "description": "Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 27 «Невідома організація»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$id1"
+        },
+        {
+          "name": "period",
+          "value": "2027-03"
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Організацію не знайдено",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "organization",
+          "id": "$id1"
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/closing-month-left-kept-as-is",
+        "step": 27,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Лютий актуальний — лишати нічого",
+      "description": "Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 17 «Лютий актуальний — лишати нічого»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2027-02"
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Лютий 2027 не закрито за попереднім розрахунком: лишати як є нічого",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/closing-month-left-kept-as-is",
+        "step": 17,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

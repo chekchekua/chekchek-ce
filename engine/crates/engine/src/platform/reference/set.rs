@@ -99,6 +99,10 @@ pub struct ReferenceSetDef {
     pub target: SetTarget,
     pub rows: RowType,
     pub check: Option<CheckFn>,
+    /// Whether the demo companies need the set: without it they are refused
+    /// ([`crate::App::demo_data_refusal`]). A set they do not use is `false`, so a pack made before
+    /// the set existed still makes them.
+    pub for_demo: bool,
 }
 
 impl std::fmt::Debug for ReferenceSetDef {

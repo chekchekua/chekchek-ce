@@ -6,27 +6,34 @@
 //! dismissal the employer makes the settlement. It has no standard form and is marked
 //! «(перевірити)».
 //!
-//! The sums: the accruals of the dismissal order (compensation for unused vacation, severance pay)
+//! The sums: the accruals of the dismissal order (the pay of its month when the order accrues it,
+//! compensation for unused vacation, severance pay)
 //! and, if the monthly payroll of the month of dismissal is posted, the employee's accruals from it
 //! (salary for the days worked), each kind with its period, days and amount; then the withholdings
 //! (PDFO, military levy, other deductions) and the amount to pay.
 
+use std::collections::BTreeMap;
+
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::dismissal::DismissalHeader;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::print::common::{executor, position_on, unverified};
 use crate::hr::queries::employment::doc_types;
-use crate::payroll::Kinds;
 use crate::payroll::traced;
 use crate::payroll::{ACCRUAL_DOC, T_ACCRUALS, doc_period};
+use crate::payroll::{Kinds, deduction_label};
 use crate::print::common::{
-    Category, date_quoted, expect_document, gather, head_signature, hryvnias, org_block, source,
+    Category, EmployeeSums, date_quoted, expect_document, gather, head_signature, hryvnias,
+    org_block, source,
 };
 
 pub const DISMISSAL_AMOUNTS_NOTICE: &str = "hr.dismissal_amounts_notice";
@@ -88,6 +95,60 @@ struct NoticeEmployee {
     position: String,
 }
 
+/// The accrued sums by kind and period, and the calculation of each in one line.
+fn accrued_table(
+    ctx: &PrintCtx<'_>,
+    sums: &EmployeeSums,
+    by_id: &BTreeMap<Id, &Document>,
+) -> Result<(Value, Vec<String>)> {
+    let mut t = Table::new(vec![
+        Col::fixed("№ з/п", 9, Align::Center),
+        Col::text("Вид виплати", 4),
+        Col::text("Період", 2),
+        Col::fixed("Днів", 12, Align::Right),
+        Col::fixed("Сума, грн", 26, Align::Right),
+    ])
+    .size(80);
+    let mut accrued = Amount::ZERO;
+    let mut formulas = Vec::new();
+    let lines = sums
+        .lines
+        .iter()
+        .filter(|l| l.category != Category::Benefit);
+    for (n, l) in (1..).zip(lines) {
+        accrued += l.amount;
+        let formula = traced::rows_formula(ctx, by_id, &l.rows, T_ACCRUALS, "amount")?;
+        if !formula.is_empty() {
+            formulas.push(format!("{n}. {}: {formula}", l.kind_name));
+        }
+        let period = match (l.from, l.to) {
+            (Some(from), Some(to)) => format::date_range(from, to),
+            _ => format::period(l.action),
+        };
+        let days = if l.days == 0 {
+            String::new()
+        } else {
+            l.days.to_string()
+        };
+        t.row(vec![
+            n.to_string(),
+            l.kind_name.clone(),
+            period,
+            days,
+            format::amount(l.amount),
+        ]);
+    }
+    t.bold_row(vec![
+        String::new(),
+        "Усього нараховано".into(),
+        String::new(),
+        String::new(),
+        format::amount(accrued),
+    ]);
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok((t.to_json(), formulas))
+}
+
 impl PrintForm for DismissalAmountsNotice {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(
@@ -109,68 +170,27 @@ impl PrintForm for DismissalAmountsNotice {
         let mut docs = vec![doc.clone()];
         docs.extend(payrolls.iter().cloned());
         let kinds = Kinds::load(ctx)?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let sums = gather(&kinds, &docs)?.remove(&emp.id).unwrap_or_default();
-        let mut t = Table::new(vec![
-            Col::fixed("№ з/п", 9, Align::Center),
-            Col::text("Вид виплати", 4),
-            Col::text("Період", 2),
-            Col::fixed("Днів", 12, Align::Right),
-            Col::fixed("Сума, грн", 26, Align::Right),
-        ])
-        .size(80);
-        let mut n = 0;
-        let mut accrued = Amount::ZERO;
-        // The calculation of each sum in one line, from the stored explanations of the documents.
-        let by_id: std::collections::BTreeMap<Id, &Document> =
-            docs.iter().map(|d| (d.id, d)).collect();
-        let mut formulas = Vec::new();
-        for l in sums
-            .lines
-            .iter()
-            .filter(|l| l.category != Category::Benefit)
-        {
-            n += 1;
-            accrued += l.amount;
-            let f = traced::rows_formula(ctx, &by_id, &l.rows, T_ACCRUALS, "amount")?;
-            if !f.is_empty() {
-                formulas.push(format!("{n}. {}: {f}", l.kind_name));
-            }
-            let period = match (l.from, l.to) {
-                (Some(a), Some(b)) => format::date_range(a, b),
-                _ => format::period(l.action),
-            };
-            t.row(vec![
-                n.to_string(),
-                l.kind_name.clone(),
-                period,
-                if l.days == 0 {
-                    String::new()
-                } else {
-                    l.days.to_string()
-                },
-                format::amount(l.amount),
-            ]);
-        }
-        t.bold_row(vec![
-            String::new(),
-            "Усього нараховано".into(),
-            String::new(),
-            String::new(),
-            format::amount(accrued),
-        ]);
-        t.fit_width(data::PORTRAIT_WIDTH_MM);
+        let sums = gather(&kinds, &docs)?
+            .remove(&emp.id)
+            // saturate: an employee without accruals of the month has no sums
+            .unwrap_or_default();
+
+        // The calculation of each sum in one line comes from the stored explanations of the
+        // documents.
+        let by_id: BTreeMap<Id, &Document> = docs.iter().map(|d| (d.id, d)).collect();
+        let (table, formulas) = accrued_table(ctx, &sums, &by_id)?;
         let mut withheld = vec![
             json!(["Податок на доходи фізичних осіб", hryvnias(sums.pdfo)]),
             json!(["Військовий збір", hryvnias(sums.military_levy)]),
         ];
+
         // ст. 110 КЗпП: every deduction is shown with its basis.
         for (k, (_, amount)) in sums.deductions.iter().enumerate() {
-            let label = crate::payroll::deduction_label(ctx, &by_id, &sums, k)?;
+            let label = deduction_label(ctx, &by_id, &sums, k)?;
             withheld.push(json!([label, hryvnias(*amount)]));
         }
-        let payroll_note = if payrolls.is_empty() {
+        let has_month_pay = doc.header.read(f.month_pay)?.is_some();
+        let payroll_note = if payrolls.is_empty() && !has_month_pay {
             format!(
                 "Заробітну плату за відпрацьований час {} буде нараховано відомістю за місяць; про її суму працівника буде повідомлено додатково.",
                 format::period(month)
@@ -195,7 +215,7 @@ impl PrintForm for DismissalAmountsNotice {
                 doc.number,
                 format::date(doc.date)
             ),
-            table: t.to_json(),
+            table,
             formulas,
             withheld,
             to_pay: json!([["До виплати", hryvnias(sums.to_pay())]]),
@@ -206,11 +226,7 @@ impl PrintForm for DismissalAmountsNotice {
             ),
             head: head_signature(&org),
             signatures: [
-                data::signature(
-                    "Головний бухгалтер",
-                    "Головний бухгалтер",
-                    &org.accountant_name,
-                ),
+                data::accountant_signature("", &org),
                 executor(ctx, "Виконавець"),
             ],
         });

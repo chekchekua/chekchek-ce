@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{World, amt, id, vat_payer};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -209,6 +209,8 @@ fn registration_is_impossible_after_1095_days() {
     let mut w = World::on("2026-03-01");
     let ti = w.invoice("2023-03-01", &[(w.sugar, "1", "100")]);
     // 01.03.2023 + 1095 days = 28.02.2026 (2024 is a leap year)
+    // The limit covers the VAT of 20, so the expired term is the only reason.
+    w.fund_sea("2023-03-01", "20");
     let r = w.submit(&ti, "2026-03-01");
     assert_eq!(r["status"], "REJECTED");
     assert_eq!(
@@ -619,10 +621,10 @@ fn data_table_get_and_set() {
 /// Breaks an amount in the stored body of a document, as a damaged database or a third-party
 /// edit of the file would.
 fn break_stored_amount(w: &mut World, doc: &Value, path: &str) {
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute(
             "UPDATE pri_core_documents SET body = json_set(body, ?2, 'зламано') WHERE id = ?1",
-            rusqlite::params![doc["id"].as_str().unwrap(), path],
+            module_sdk_ledger::testing::sql::params![doc["id"].as_str().unwrap(), path],
         )
     })
     .unwrap();
@@ -707,13 +709,13 @@ fn sea_limit_rule_finds_a_registration_beyond_the_limit() {
     let more = w.invoice("2026-03-11", &[(w.sugar, "1", "100")]);
     let more_id = id(&more["id"]);
     let org = w.org;
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         // The posting wrote «не подано»: the state is moved past the simulator.
         w.t.conn.execute(
             "UPDATE pri_vat_erpn_statuses SET status = 'REGISTERED', submitted_at = '2026-03-13',
                     registered_at = '2026-03-13', reg_number = '9000000999', snapshot = '{}'
               WHERE doc_id = ?1 AND org_id = ?2 AND status = 'NOT_SUBMITTED'",
-            rusqlite::params![more_id, org],
+            module_sdk_ledger::testing::sql::params![more_id, org],
         )
     })
     .unwrap();
@@ -747,7 +749,7 @@ fn a_tax_invoice_moved_to_another_organization_marks_both() {
     let first = w.org;
     let second = w.t.org("ТОВ «Друга»");
     let sale =
-        w.t.contract(second, engine::typed::Ref::new(w.buyer), "SALE");
+        w.t.contract(second, module_sdk_ledger::typed::Ref::new(w.buyer), "SALE");
     let mark = |w: &World, org: Id| -> Option<i64> {
         w.t.conn
             .query_row(
@@ -794,8 +796,11 @@ fn a_tax_invoice_moved_to_another_organization_marks_both() {
 }
 
 /// The stored ЄРПН state of a document (`None`: no row).
-fn stored_status(conn: &rusqlite::Connection, doc: &Value) -> Option<String> {
-    use rusqlite::OptionalExtension;
+fn stored_status(
+    conn: &module_sdk_ledger::testing::sql::Connection,
+    doc: &Value,
+) -> Option<String> {
+    use module_sdk_ledger::testing::sql::OptionalExtension;
     conn.query_row(
         "SELECT status FROM pri_vat_erpn_statuses WHERE doc_id = ?1",
         [doc["id"].as_str().expect("an id")],
@@ -853,7 +858,7 @@ fn a_lost_or_stale_state_of_erpn_is_a_defect() {
     // A posted document whose state was lost by bypassing the write API.
     let other = w.invoice("2026-03-11", &[(w.sugar, "1", "100")]);
     let lost = other["id"].as_str().unwrap().to_string();
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute(
             "DELETE FROM pri_vat_erpn_statuses WHERE doc_id = ?1",
             [&lost],
@@ -873,11 +878,11 @@ fn a_lost_or_stale_state_of_erpn_is_a_defect() {
     // «не подано» left on an unposted document
     w.t.ok("doc.unpost", json!({"id": other["id"]}));
     let org = w.org;
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute(
             "INSERT INTO pri_vat_erpn_statuses(doc_id, org_id, status, updated_at)
              VALUES (?1, ?2, 'NOT_SUBMITTED', '')",
-            rusqlite::params![lost, org],
+            module_sdk_ledger::testing::sql::params![lost, org],
         )
     })
     .unwrap();
@@ -889,14 +894,14 @@ fn a_lost_or_stale_state_of_erpn_is_a_defect() {
     );
     // A state of a submission is no «не подано»: the schema keeps the date of a submission from it,
     // and «не подано» from the data of a receipt.
-    let bad = engine::testing::unguarded(|| {
+    let bad = module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute(
             "UPDATE pri_vat_erpn_statuses SET submitted_at = '2026-03-13' WHERE doc_id = ?1",
             [&lost],
         )
     });
     assert!(bad.is_err(), "{bad:?}");
-    let bad = engine::testing::unguarded(|| {
+    let bad = module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute(
             "UPDATE pri_vat_erpn_statuses SET status = 'SUSPENDED' WHERE doc_id = ?1",
             [&lost],
@@ -930,30 +935,31 @@ fn two_connections_lose_no_state_of_erpn() {
     let second = draft(&mut w, "4");
     let dir = tempfile::tempdir().expect("a temp dir in $TMPDIR");
     let path = dir.path().join("base.db");
-    engine::testing::copy_base(&w.t.conn, &path);
+    module_sdk_ledger::testing::copy_base(&w.t.conn, &path);
     let app = w.t.app.clone();
     let mut a = app.open(&path).expect("the first connection");
     let mut b = app.open(&path).expect("the second connection");
-    let call = |conn: &mut rusqlite::Connection, method: &str, params: Value| {
-        app.call(conn, method, params).map(|(v, _)| v)
-    };
+    let call = |conn: &mut module_sdk_ledger::testing::sql::Connection,
+                method: &str,
+                params: Value| { app.call(conn, method, params).map(|(v, _)| v) };
     let barrier = std::sync::Barrier::new(2);
-    let both = |a: &mut rusqlite::Connection,
-                b: &mut rusqlite::Connection,
-                fa: &(dyn Fn(&mut rusqlite::Connection) -> bool + Sync),
-                fb: &(dyn Fn(&mut rusqlite::Connection) -> bool + Sync)| {
-        std::thread::scope(|s| {
-            let ta = s.spawn(|| {
-                barrier.wait();
-                fa(a)
-            });
-            let tb = s.spawn(|| {
-                barrier.wait();
-                fb(b)
-            });
-            (ta.join().unwrap(), tb.join().unwrap())
-        })
-    };
+    let both =
+        |a: &mut module_sdk_ledger::testing::sql::Connection,
+         b: &mut module_sdk_ledger::testing::sql::Connection,
+         fa: &(dyn Fn(&mut module_sdk_ledger::testing::sql::Connection) -> bool + Sync),
+         fb: &(dyn Fn(&mut module_sdk_ledger::testing::sql::Connection) -> bool + Sync)| {
+            std::thread::scope(|s| {
+                let ta = s.spawn(|| {
+                    barrier.wait();
+                    fa(a)
+                });
+                let tb = s.spawn(|| {
+                    barrier.wait();
+                    fb(b)
+                });
+                (ta.join().unwrap(), tb.join().unwrap())
+            })
+        };
     // Two postings at once: both documents «не подано».
     let (pa, pb) = both(
         &mut a,
@@ -995,7 +1001,7 @@ fn two_connections_lose_no_state_of_erpn() {
         unposted_ok != submitted_ok,
         "unposted {unposted_ok}, submitted {submitted_ok}"
     );
-    let raw = rusqlite::Connection::open(&path).expect("a raw connection");
+    let raw = module_sdk_ledger::testing::sql::Connection::open(&path).expect("a raw connection");
     assert_eq!(
         stored_status(&raw, &first).as_deref(),
         Some("NOT_SUBMITTED")
@@ -1033,7 +1039,8 @@ fn verdict_and_limit_of_a(with_other: bool) -> (Value, Value, Value) {
     if with_other {
         let (a, a_sale) = (w.org, w.sale);
         let b = w.t.org("ТОВ «Інший платник»");
-        w.sale = w.t.contract(b, engine::typed::Ref::new(w.buyer), "SALE");
+        w.sale =
+            w.t.contract(b, module_sdk_ledger::typed::Ref::new(w.buyer), "SALE");
         w.org = b;
         w.fund_sea("2026-01-05", "100000");
         for on in ["2026-01-12", "2026-02-12", "2026-03-02"] {

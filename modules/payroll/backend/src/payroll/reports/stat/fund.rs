@@ -25,15 +25,15 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use crate::hr::{Employee, EmploymentType};
 use crate::payroll::calc::taxes::{PartRates, row_term};
 use crate::payroll::calc::{ACCRUAL_DOC, AccrualRow, T_TAXES, accrual_rows, doc_period};
 use crate::payroll::domain::rules::split_by_weights;
 use crate::payroll::model::catalogs::accrual_kind::{Kinds, Method, WageFund};
-use crate::payroll::model::rates::Rates;
+use crate::payroll::model::rates::{Rates, StaffRates};
 use crate::payroll::reports::common::posted_payrolls;
 use crate::payroll::reports::stat::staff::StatList;
 
@@ -139,7 +139,7 @@ pub fn lines(
         MonthBy::Registered => registered,
     };
     let mut employees: BTreeMap<Id, Employee> = BTreeMap::new();
-    let mut rates: BTreeMap<Period, Rates> = BTreeMap::new();
+    let mut rates: BTreeMap<Period, StaffRates<'_>> = BTreeMap::new();
     let mut out = Vec::new();
     for d in &docs {
         let registered = if d.doc_type == ACCRUAL_DOC {
@@ -156,23 +156,13 @@ pub fn lines(
             continue;
         }
         if let std::collections::btree_map::Entry::Vacant(e) = rates.entry(registered) {
-            e.insert(Rates::of_month(ctx, org, registered)?);
+            e.insert(StaffRates::of_month(ctx, org, registered)?);
         }
-        let rates_m = &rates[&registered];
         // The tax parts that the document posted, by income feature.
         let posted =
             crate::payroll::registers::payroll_taxes::posted_parts(ctx, org, AnyDocRef(d.id))?;
         // The document's withholdings by employee.
-        let mut taxes: BTreeMap<Id, (Amount, Amount)> = BTreeMap::new();
-        for t in d.rows(T_TAXES) {
-            if let Some(e) = t.get_id("employee")? {
-                let x = taxes.entry(e).or_insert((Amount::ZERO, Amount::ZERO));
-                // Reads the taxes of a stored payroll document (blank is zero). A damaged amount is
-                // an error that names it, so a tax never drops out of the report.
-                x.0 += t.get_amount("pdfo")?;
-                x.1 += t.get_amount("militaryLevy")?;
-            }
-        }
+        let taxes = document_taxes(d)?;
         let mut by_emp: BTreeMap<Id, Vec<&AccrualRow>> = BTreeMap::new();
         for r in &rows {
             by_emp.entry(r.employee).or_default().push(r);
@@ -182,43 +172,13 @@ pub fn lines(
                 e.insert(Employee::load(ctx, &emp_id)?);
             }
             let emp = &employees[&emp_id];
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
-            let (pdfo, ml) = taxes.get(&emp_id).copied().unwrap_or_default();
-            // The person's taxes by the income features that the document posted (not a
-            // recalculation from today's cards and norms). The PDFO of the per diem above the norm
-            // is not in the wage fund. Within a feature the rows share its part by their tax (the
-            // one term of a row, `row_term`).
-            let part_rates = PartRates::of(rates_m, emp);
-            let parts = posted
-                .get(&emp_id)
-                .cloned()
-                .unwrap_or_else(|| crate::payroll::domain::rules::pdfo_by_code(&[], pdfo, ml));
-            let mut pdfo_parts = vec![Amount::ZERO; emp_rows.len()];
-            let mut ml_parts = vec![Amount::ZERO; emp_rows.len()];
-            for (f, part) in parts.iter() {
-                let mut idx = Vec::new();
-                let mut pdfo_w = Vec::new();
-                let mut ml_w = Vec::new();
-                for (i, r) in emp_rows.iter().enumerate() {
-                    let k = kinds.require(&r.kind)?;
-                    if k.income_feature != f {
-                        continue;
-                    }
-                    let term = row_term(k, r, &part_rates);
-                    idx.push(i);
-                    pdfo_w.push(term.pdfo_base.mul_dec(term.pdfo_rate.fraction()));
-                    ml_w.push(term.ml_base);
-                }
-                for (j, v) in split_or_zero(part.pdfo, &pdfo_w).into_iter().enumerate() {
-                    pdfo_parts[idx[j]] = v;
-                }
-                for (j, v) in split_or_zero(part.military_levy, &ml_w)
-                    .into_iter()
-                    .enumerate()
-                {
-                    ml_parts[idx[j]] = v;
-                }
-            }
+            let (pdfo_parts, ml_parts) = row_taxes(
+                &kinds,
+                &emp_rows,
+                taxes.get(&emp_id),
+                posted.get(&emp_id),
+                (&*rates[&registered].of(emp)?, emp),
+            )?;
             let record = list.records.iter().find(|x| x.emp.id == emp_id);
             let person = emp.person_key();
             let staff = list.person_in_average_in(&person, registered);
@@ -257,6 +217,68 @@ pub fn lines(
         }
     }
     Ok(out)
+}
+
+/// The PDFO and the military levy the document withheld, by employee.
+fn document_taxes(d: &Document) -> Result<BTreeMap<Id, (Amount, Amount)>> {
+    let mut taxes: BTreeMap<Id, (Amount, Amount)> = BTreeMap::new();
+    for t in d.rows(T_TAXES) {
+        if let Some(e) = t.get_id("employee")? {
+            let x = taxes.entry(e).or_insert((Amount::ZERO, Amount::ZERO));
+            // Reads the taxes of a stored payroll document (blank is zero). A damaged amount is
+            // an error that names it, so a tax never drops out of the report.
+            x.0 += t.get_amount("pdfo")?;
+            x.1 += t.get_amount("militaryLevy")?;
+        }
+    }
+    Ok(taxes)
+}
+
+/// The PDFO and the military levy of every row of an employee.
+fn row_taxes(
+    kinds: &Kinds,
+    emp_rows: &[&AccrualRow],
+    taxes: Option<&(Amount, Amount)>,
+    posted: Option<&crate::payroll::domain::rules::PdfoByFeature>,
+    (rates, emp): (&Rates, &Employee),
+) -> Result<(Vec<Amount>, Vec<Amount>)> {
+    // saturate: a missing key or an empty list adds nothing, so the total is zero
+    let (pdfo, ml) = taxes.copied().unwrap_or_default();
+    // The person's taxes by the income features that the document posted (not a
+    // recalculation from today's cards and norms). The PDFO of the per diem above the norm
+    // is not in the wage fund. Within a feature the rows share its part by their tax (the
+    // one term of a row, `row_term`).
+    let part_rates = PartRates::of(rates, emp);
+    let parts = posted
+        .cloned()
+        .unwrap_or_else(|| crate::payroll::domain::rules::pdfo_by_code(&[], pdfo, ml));
+    let mut pdfo_parts = vec![Amount::ZERO; emp_rows.len()];
+    let mut ml_parts = vec![Amount::ZERO; emp_rows.len()];
+    for (f, part) in parts.iter() {
+        let mut idx = Vec::new();
+        let mut pdfo_w = Vec::new();
+        let mut ml_w = Vec::new();
+        for (i, r) in emp_rows.iter().enumerate() {
+            let k = kinds.require(&r.kind)?;
+            if k.income_feature != f {
+                continue;
+            }
+            let term = row_term(k, r, &part_rates);
+            idx.push(i);
+            pdfo_w.push(term.pdfo_base.mul_dec(term.pdfo_rate.fraction()));
+            ml_w.push(term.ml_base);
+        }
+        for (j, v) in split_or_zero(part.pdfo, &pdfo_w).into_iter().enumerate() {
+            pdfo_parts[idx[j]] = v;
+        }
+        for (j, v) in split_or_zero(part.military_levy, &ml_w)
+            .into_iter()
+            .enumerate()
+        {
+            ml_parts[idx[j]] = v;
+        }
+    }
+    Ok((pdfo_parts, ml_parts))
 }
 
 /// Each weight's share of `total`; nothing if all the weights are zero.

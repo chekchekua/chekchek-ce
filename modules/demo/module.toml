@@ -2,4 +2,5 @@ code = "demo"
 name = "Демо-дані"
 tier = "ledger"
 type = "DemoModule"
+sdk = "2.x"
 order = 250

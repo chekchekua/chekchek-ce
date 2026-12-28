@@ -2,8 +2,8 @@
 //! `inventory.costing_check`.
 
 use crate::common::{Fx, a, fx, fx_with, id_of};
-use engine::prelude::*;
-use engine::testing::date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::date;
 use pretty_assertions::assert_eq;
 
 /// Sugar 10 × 10 + 10 × 12 and salt 20 × 3 at W1; 12 sugar moved to W2 on 10.01 (124.00);
@@ -203,7 +203,9 @@ fn report_parameter_errors() {
         vec![
             "inventory.stock_balance",
             "inventory.stock_card",
-            "inventory.writedowns"
+            "inventory.writedowns",
+            "inventory.low_value_statement",
+            "inventory.low_value_card",
         ]
     );
 }
@@ -217,7 +219,7 @@ fn run_step(f: &mut Fx, period: &str) -> StepOutcome {
             .iter()
             .find(|s| s.code() == "inventory.costing_check")
             .unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, period)
+        module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, period)
     })
 }
 
@@ -229,7 +231,8 @@ fn codes(o: &StepOutcome) -> Vec<&str> {
 fn closing_step_is_registered_and_reports_a_clean_month() {
     let (mut f, _, _, _) = scenario();
     let steps = f.t.ok("meta.closingSteps", json!({}));
-    // The steps of the module (the core adds the revaluation of monetary items, `engine::fx`).
+    // The steps of the module (the core adds the revaluation of monetary items,
+    // `module_sdk_ledger::fx`).
     let steps: Vec<Value> = steps
         .as_array()
         .unwrap()
@@ -242,7 +245,7 @@ fn closing_step_is_registered_and_reports_a_clean_month() {
         json!([{"code": "inventory.costing_check", "label": "Собівартість і перевірка залишків", "order": 30, "scope": "EVERY_MONTH",
                 "module": "inventory", "postsTo": [], "yearProcessors": ["inventory.costing.check"]},
                {"code": "inventory.nrv_writedown", "label": "Уцінка запасів до чистої вартості реалізації",
-                "order": 43, "scope": "EVERY_MONTH", "module": "inventory", "postsTo": []}])
+                "order": 49, "scope": "EVERY_MONTH", "module": "inventory", "postsTo": []}])
     );
     let out = run_step(&mut f, "2026-01");
     assert_eq!(codes(&out), vec!["inventory.costing_ok"]);
@@ -261,10 +264,10 @@ fn closing_step_finalizes_a_stale_cost() {
     f.t.write(|ctx| {
         let mut policy = AccountingPolicy::default();
         policy.inventory_method = InventoryMethod::Average;
-        engine::testing::raw(ctx).set_core_info(
-            engine::info::ACCOUNTING_POLICY,
+        module_sdk_ledger::testing::raw(ctx).set_core_info(
+            module_sdk_ledger::info::ACCOUNTING_POLICY,
             Some(&org),
-            engine::testing::date("2026-01-01"),
+            module_sdk_ledger::testing::date("2026-01-01"),
             &[],
             serde_json::to_value(&policy)?,
         )
@@ -295,10 +298,10 @@ fn closing_run_refines_a_stale_cost_under_the_scope_of_the_calculator() {
     f.t.write(|ctx| {
         let mut policy = AccountingPolicy::default();
         policy.inventory_method = InventoryMethod::Average;
-        engine::testing::raw(ctx).set_core_info(
-            engine::info::ACCOUNTING_POLICY,
+        module_sdk_ledger::testing::raw(ctx).set_core_info(
+            module_sdk_ledger::info::ACCOUNTING_POLICY,
             Some(&org),
-            engine::testing::date("2026-01-01"),
+            module_sdk_ledger::testing::date("2026-01-01"),
             &[],
             serde_json::to_value(&policy)?,
         )

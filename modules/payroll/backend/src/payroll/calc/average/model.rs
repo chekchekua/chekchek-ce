@@ -4,11 +4,14 @@
 
 use crate::hr::WorkRate;
 use chrono::NaiveDate;
-use engine::norms::Multiple;
-use engine::prelude::*;
-use kernel::FractionalDays;
-use kernel::trace::{Calc, Reason, Source, Trace, TraceTable, Unit, Val, Value};
-use kernel::{Days, Exact, Percent, WorkingDays};
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::trace;
+use module_sdk_ledger::kernel::trace::Cell;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Trace, TraceTable, Unit, Val, Value};
+use module_sdk_ledger::kernel::{Days, Exact, Percent, WorkingDays};
+use module_sdk_ledger::norms::Multiple;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::AbsenceKind;
 use crate::payroll::domain::rules;
@@ -16,7 +19,7 @@ use crate::payroll::domain::rules::average::avg_reasons as r;
 use crate::payroll::domain::rules::average::benefit_params;
 use crate::payroll::explain::average as rule;
 use crate::payroll::rules::notices::PayrollNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Method of an average.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +152,9 @@ pub struct AverageParts {
     pub bonuses: Vec<BonusShare>,
     /// The average is computed from the salary (no earnings in the base period).
     pub salary: Option<SalaryBase>,
+    /// The daily average of a primary sick leave outside the program, entered in its continuation,
+    /// with its source: nothing else is computed ([`Average::entered`]).
+    pub entered: Option<(Exact, Source)>,
     /// The cap (or the floor) of the daily average of Порядок № 1266 that was applied.
     pub cap: Option<Cap>,
     /// Порядок № 100, 2 months: the employee did not work in the two months before the event, so
@@ -230,6 +236,29 @@ pub enum AverageResult {
     Incomplete { partial: Average, missing: Missing },
 }
 
+/// The average a document computes its payment with: complete, or preliminary from what is known.
+/// The document warns about the gaps itself ([`Missing::unknown_warning`],
+/// [`Missing::not_accrued_warning`], [`AverageResult::gap_warnings`]). It is a type of its own, so
+/// that a calculation that needs the whole base period (the vacation reserve) does not take it for
+/// a complete [`Average`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaidAverage(Average);
+
+impl PaidAverage {
+    /// The daily average the payment is computed from: unrounded ([`Average::daily_exact`]).
+    pub fn day_rate(&self) -> Exact {
+        Exact::new(self.0.daily_exact())
+    }
+}
+
+impl std::ops::Deref for PaidAverage {
+    type Target = Average;
+
+    fn deref(&self) -> &Average {
+        &self.0
+    }
+}
+
 impl AverageResult {
     /// The result of `avg` with the months not accrued yet `not_accrued` (besides those taken out
     /// of the average, [`AverageParts::unaccrued`]).
@@ -262,12 +291,12 @@ impl AverageResult {
         }
     }
 
-    /// The average a document computes its payment with: complete, or preliminary from what is
-    /// known. The document warns about the gaps itself ([`Missing::unknown_warning`],
-    /// [`Missing::not_accrued_warning`], [`AverageResult::gap_warnings`]).
-    pub fn preliminary(self) -> Average {
+    /// The average a document computes its payment with ([`PaidAverage`]).
+    pub fn preliminary(self) -> PaidAverage {
         match self {
-            AverageResult::Complete(a) | AverageResult::Incomplete { partial: a, .. } => a,
+            AverageResult::Complete(a) | AverageResult::Incomplete { partial: a, .. } => {
+                PaidAverage(a)
+            }
         }
     }
 
@@ -335,12 +364,26 @@ pub struct SalaryBase {
     pub salary_src: Source,
     pub rate: WorkRate,
     pub rate_src: Source,
-    /// The minimum wage taken instead of a lower salary (Порядок № 100, п. 4).
+    /// The employee is paid by the hour: `salary` is the hourly tariff, and the monthly pay is the
+    /// tariff by these norm hours.
+    pub tariff: Option<TariffHours>,
+    /// The minimum wage taken instead of a lower salary (Порядок № 100, п. 4) or of a salary not
+    /// set (Порядок № 1266, п. 28).
     pub min_wage: Option<(Amount, Source)>,
     /// Порядок № 100: the number of salary months (12 or 2) and the days they are divided by (the
     /// calendar days of the year without holidays, or the working days of two months), with the
     /// calendar interval; Порядок № 1266: the average month length (30,44).
     pub divisor: SalaryDivisor,
+}
+
+/// The norm hours by which an hourly tariff becomes a monthly pay: `tariff × hours / months` over
+/// the months of a base period, `tariff × hours` over one month.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TariffHours {
+    pub hours: Hours,
+    pub months: i64,
+    pub first: Period,
+    pub last: Period,
 }
 
 /// What the salary of an average is divided by.
@@ -444,6 +487,18 @@ fn limit_reason(code: &'static str, before: Amount) -> Reason {
 /// Adds the month of the limit's parameters to the reason (`{month}`).
 fn with_month(reason: Reason, month: Value) -> Reason {
     reason.param("month", month)
+}
+
+/// Adds the first and the last day of a period to the reason (`{from}`, `{to}`).
+fn of_dates(reason: Reason, (from, to): (NaiveDate, NaiveDate)) -> Reason {
+    reason.param("from", from).param("to", to)
+}
+
+/// The reason of a table of the months whose columns do not add up to the totals.
+fn not_additive(earnings: Amount, days: u32) -> Reason {
+    Reason::new(r::AVG_MONTHS_NOT_ADDITIVE)
+        .param("earnings", earnings)
+        .param("days", Value::days(i64::from(days)))
 }
 
 /// The reason of the calendar-month benefit cap ([`r::BENEFIT_MONTH_CAP`]).
@@ -565,23 +620,63 @@ fn avg_month_days_t(c: &mut Calc, v: Decimal, src: &Source) -> Val {
 }
 
 impl SalaryBase {
-    /// The salary of the average, not below the minimum wage (Порядок № 100, п. 4):
-    /// `max(salary, minWage)` appears only when the salary was raised.
-    fn salary_t(&self, c: &mut Calc) -> Val {
+    /// The unrounded monthly salary at the full rate, before the minimum wage: the salary, or the
+    /// hourly tariff by the norm hours.
+    pub(super) fn monthly_full(&self) -> Decimal {
+        self.month_salary_t(&mut Calc::off()).decimal()
+    }
+
+    /// [`Self::monthly_full`] with its trace: for an hourly tariff
+    /// `salary × normHours / normMonths` (one month is not divided).
+    fn month_salary_t(&self, c: &mut Calc) -> Val {
         let s = c.amount("salary", self.salary, || self.salary_src.clone());
-        match &self.min_wage {
-            Some((mw, src)) => {
-                let m = c.amount("minWage", *mw, || src.clone());
-                let raised = c.max(&s, &m);
-                let (salary, mw) = (self.salary, *mw);
-                c.because(raised, move || {
-                    Reason::new(r::AVG_SALARY_BELOW_MIN_WAGE)
-                        .param("salary", salary)
-                        .param("minWage", mw)
-                })
+        let Some(t) = &self.tariff else {
+            return s;
+        };
+        let (from, to) = (t.first.first_day(), t.last.last_day());
+        let hours = c.operand("normHours", t.hours.value(), Unit::Hours, move || {
+            Source::calendar(from, to)
+        });
+        let all = c.mul(&s, &hours);
+        let by_months = if t.months > 1 {
+            let months = c.count("normMonths", t.months, Source::Constant);
+            c.div(&all, &months)
+        } else {
+            None
+        };
+        let monthly = match by_months {
+            Some(monthly) => monthly,
+            // The norm of one month gives the pay of the month itself.
+            None => all,
+        };
+        let shown = Amount::new(monthly.decimal());
+        c.because(monthly, move || {
+            of_dates(
+                Reason::new(r::AVG_HOURLY_TARIFF).param("monthly", shown),
+                (from, to),
+            )
+        })
+    }
+
+    /// The salary of the average, not below the minimum wage (Порядок № 100, п. 4; Порядок
+    /// № 1266, п. 28: a salary not set): `max(salary, minWage)` appears only when the salary was
+    /// raised.
+    fn salary_t(&self, c: &mut Calc) -> Val {
+        let s = self.month_salary_t(c);
+        let Some((mw, src)) = &self.min_wage else {
+            return s;
+        };
+        let m = c.amount("minWage", *mw, || src.clone());
+        let raised = c.max(&s, &m);
+        let (salary, mw) = (Amount::new(s.decimal()), *mw);
+        c.because(raised, move || {
+            if salary.is_zero() {
+                return Reason::new(r::AVG_SALARY_NOT_SET).param("minWage", mw);
             }
-            None => s,
-        }
+            Reason::new(r::AVG_SALARY_BELOW_MIN_WAGE)
+                .param("salary", salary)
+                .param("minWage", mw)
+        })
     }
 
     fn rate_t(&self, c: &mut Calc) -> Val {
@@ -657,6 +752,29 @@ pub struct BonusShare {
 }
 
 impl Average {
+    /// The daily average `daily` of a primary sick leave outside the program, taken by its
+    /// continuation that begins on `from` (Порядок № 1266, п. 25: one case has one base period).
+    /// The caps of the average were applied to the primary leave.
+    pub(crate) fn entered(daily: Exact, source: Source, from: NaiveDate) -> Self {
+        Average {
+            order: Order::O1266,
+            from: None,
+            to: from,
+            earnings: Amount::ZERO,
+            days: AverageDays::of(Order::O1266, 0),
+            daily: Amount::new(daily.decimal()),
+            exact: Some(daily),
+            by_salary: false,
+            capped_from: None,
+            cap_reason: String::new(),
+            parts: AverageParts {
+                entered: Some((daily, source)),
+                ..AverageParts::default()
+            },
+            diia_cap: None,
+        }
+    }
+
     /// The daily average a payment is computed from: unrounded.
     pub fn daily_exact(&self) -> Decimal {
         // saturate: an average without the exact daily value uses the rounded one (both are set by the same calculation)
@@ -679,21 +797,22 @@ impl Average {
             return v;
         };
         // `round2(share × n)` without a trace: the cap and the amounts of the warnings
-        fn limit_of(share: &Val, n: Decimal) -> Amount {
+        fn limit_of(share: &Val, n: FractionalDays) -> Amount {
             let mut off = Calc::off();
-            let n = off.operand("days", n, Unit::Days, Source::Input);
+            let n = off.operand("days", n.decimal(), Unit::Days, Source::Input);
             let l = off.mul(share, &n);
             off.money(&l).amount()
         }
         let mut off = Calc::off();
         let share = cap.value_t(&mut off);
-        let limit = limit_of(&share, days.decimal());
+        let pfu_number = FractionalDays::new(days.decimal());
+        let limit = limit_of(&share, pfu_number);
         if limit.decimal() >= v.decimal() {
             return v;
         }
         let before = v.amount();
         let share_rounded = off.money(&share);
-        let limit_rounded = limit_of(&share_rounded, days.decimal());
+        let limit_rounded = limit_of(&share_rounded, pfu_number);
         let share_rounded = share_rounded.amount();
 
         let daily = cap.value_t(c);
@@ -750,9 +869,18 @@ impl Average {
     /// average are this value ([`Self::settle`]).
     pub fn daily_t(&self, c: &mut Calc) -> Val {
         let p = &self.parts;
-        let mut v = match &p.salary {
-            Some(s) => s.daily_t(c),
-            None => self.by_earnings_t(c),
+        let mut v = match (&p.entered, &p.salary) {
+            (Some((daily, source)), _) => {
+                let v = c.operand(
+                    "primaryAverage",
+                    daily.decimal(),
+                    Unit::MoneyExact,
+                    source.clone(),
+                );
+                c.because(v, r::AVG_FROM_PRIMARY)
+            }
+            (None, Some(s)) => s.daily_t(c),
+            (None, None) => self.by_earnings_t(c),
         };
         if let Some(cap) = &p.cap {
             v = cap.apply_t(c, &v);
@@ -770,11 +898,7 @@ impl Average {
         if p.earlier
             && let (Some(from), to) = (self.from, self.to)
         {
-            c.note(|| {
-                Reason::new(r::AVG_EARLIER_MONTHS)
-                    .param("from", from)
-                    .param("to", to)
-            });
+            c.note(|| of_dates(Reason::new(r::AVG_EARLIER_MONTHS), (from, to)));
         }
         if !p.unaccrued.is_empty() {
             let months = months_span(&p.unaccrued);
@@ -817,22 +941,14 @@ impl Average {
         let e = match c.column_sum(&t, "counted", Value::money(earnings)) {
             Some(v) => v,
             None => {
-                c.note(|| {
-                    Reason::new(r::AVG_MONTHS_NOT_ADDITIVE)
-                        .param("earnings", earnings)
-                        .param("days", Value::days(i64::from(days)))
-                });
+                c.note(|| not_additive(earnings, days));
                 c.amount("earnings", earnings, || Source::table("months", "counted"))
             }
         };
         let d = match c.column_sum(&t, "days", Value::days(i64::from(days))) {
             Some(v) => v,
             None => {
-                c.note(|| {
-                    Reason::new(r::AVG_MONTHS_NOT_ADDITIVE)
-                        .param("earnings", earnings)
-                        .param("days", Value::days(i64::from(days)))
-                });
+                c.note(|| not_additive(earnings, days));
                 c.days("days", i64::from(days), || Source::table("months", "days"))
             }
         };
@@ -1086,11 +1202,11 @@ fn months_table(order: Order, months: &[AverageMonth]) -> TraceTable {
     t = t.column("counted", Unit::Money);
     for m in months {
         let why = if m.why.is_empty() {
-            kernel::trace::Cell::EMPTY
+            Cell::EMPTY
         } else {
             m.why.join(",").into()
         };
-        let mut cells: Vec<kernel::trace::Cell> = vec![m.period.into(), m.from.into(), m.to.into()];
+        let mut cells: Vec<trace::Cell> = vec![m.period.into(), m.from.into(), m.to.into()];
         match order {
             // saturate: in the trace cell of a month of Порядок № 100 for other cases, a month
             // without a norm of days shows 0

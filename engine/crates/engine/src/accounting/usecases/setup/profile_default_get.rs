@@ -79,7 +79,8 @@ impl Query for ProfileDefaultGet {
     const NAME: &'static str = "setup.profileDefault.get";
     const ACCESS: crate::usecase::Access =
         crate::usecase::Access::processor("main.setup", crate::platform::access::ProcAction::View);
-    const DESCRIPTION: &'static str = "Типові опції облікової політики й ознаки профілю нової організації за профілем; ознаки, які для профілю щось вмикають";
+    const DESCRIPTION: &'static str =
+        "Типові опції облікової політики й ознаки профілю нової організації";
     const AUDIENCE: crate::usecase::Audience = crate::usecase::Audience::Client;
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("kind", "Вид суб'єкта"),

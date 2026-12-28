@@ -55,6 +55,12 @@ impl Secret {
     fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Whether the token can be sent at all: a header takes only the visible characters of ASCII,
+    /// and a token copied with a letter of another alphabet has others.
+    fn is_sendable(&self) -> bool {
+        self.0.chars().all(|c| c.is_ascii_graphic())
+    }
 }
 
 impl std::fmt::Debug for Secret {
@@ -125,6 +131,18 @@ impl GithubConfig {
     /// Both tokens are known: a report can be sent.
     pub fn ready(&self) -> bool {
         self.issues_token.is_some() && self.files_token.is_some()
+    }
+
+    /// The first token that cannot be sent to GitHub ([`Secret::is_sendable`]).
+    pub fn unsendable_token(&self) -> Option<TokenKind> {
+        let bad = |token: &Option<Secret>| token.as_ref().is_some_and(|t| !t.is_sendable());
+        if bad(&self.issues_token) {
+            Some(TokenKind::Issues)
+        } else if bad(&self.files_token) {
+            Some(TokenKind::Files)
+        } else {
+            None
+        }
     }
 }
 
@@ -330,7 +348,18 @@ impl TokenKind {
             TokenKind::Files => "Токен для файлів",
         }
     }
+
+    /// The environment variable of the program's token.
+    pub fn variable(self) -> &'static str {
+        match self {
+            TokenKind::Issues => ISSUES_TOKEN_ENV,
+            TokenKind::Files => FILES_TOKEN_ENV,
+        }
+    }
 }
+
+/// What is wrong with a token that cannot be sent; it never quotes the token.
+pub const UNSENDABLE: &str = "має символи, яких у токенах GitHub не буває (пробіл, українську літеру чи інший знак поза латиницею)";
 
 /// Why a token failed [`Github::check_token`]: a code, a Ukrainian message that says what to fix,
 /// and the step of the «Як створити токен» hint that fixes it. Never holds the token.
@@ -392,41 +421,38 @@ impl Github<'_> {
     /// The right to write cannot be checked without writing: the first report shows it. Returns the
     /// login.
     pub fn check_token(&self, token: &Secret, kind: TokenKind) -> Result<String, CheckFailure> {
+        if !token.is_sendable() {
+            return Err(CheckFailure {
+                code: "INVALID",
+                message: format!(
+                    "Токен {UNSENDABLE}. Скопіюйте його з GitHub ще раз і вставте цілком ({})",
+                    step(5)
+                ),
+                step: Some(5),
+            });
+        }
         let fine = token.expose().starts_with("github_pat_");
         let repo = match kind {
             TokenKind::Issues => self.cfg.repo.as_str(),
             TokenKind::Files => self.cfg.files_repo.as_str(),
         };
-        let network = |e: ApiError| CheckFailure {
-            code: "NETWORK",
-            message: format!(
-                "Не вдалося перевірити: {}. Перевірте з'єднання з інтернетом і спробуйте ще раз",
-                e.message
-            ),
-            step: None,
-        };
-        let github = |status: u16, v: &Value| CheckFailure {
-            code: "GITHUB",
-            message: format!(
-                "GitHub відповів {status}: {}. Спробуйте ще раз пізніше",
-                // saturate: a GitHub answer without a message is reported as an unknown error
-                v["message"].as_str().unwrap_or("невідома помилка")
-            ),
-            step: None,
-        };
-        // Reads a flag of the answer the way the engine's strict reader does: a missing or `null`
-        // value means none; a value that is no boolean is an answer the check does not understand
-        // (an error of GitHub), not «the right is granted».
-        let mark = |v: &Value, key: &str, label: &str| {
-            engine::fields::value::boolean(key, label, Some(v)).map_err(|e| CheckFailure {
-                code: "GITHUB",
-                message: format!("GitHub відповів незрозуміло: {e}. Спробуйте ще раз пізніше"),
-                step: None,
-            })
-        };
+
+        let (login, scopes) = self.owner_of(token)?;
+        if let Some(scopes) = scopes.filter(|_| !fine) {
+            check_scope(&scopes)?;
+        }
+        self.check_repo(token, kind, repo, &login)?;
+        if fine {
+            self.check_permission(token, kind, repo)?;
+        }
+        Ok(login)
+    }
+
+    /// Step 1: the login of the owner of `token`, and the scopes of a classic one.
+    fn owner_of(&self, token: &Secret) -> Result<(String, Option<String>), CheckFailure> {
         let (status, scopes, user) = self
             .probe(&format!("{}/user", self.cfg.api_url), token)
-            .map_err(network)?;
+            .map_err(CheckFailure::network)?;
         match status {
             200..=299 => {}
             401 => {
@@ -441,30 +467,25 @@ impl Github<'_> {
                     step: Some(2),
                 });
             }
-            s => return Err(github(s, &user)),
+            s => return Err(CheckFailure::github(s, &user)),
         }
         // saturate: an answer without a login has an empty name of the account
         let login = user["login"].as_str().unwrap_or_default().to_string();
-        if let Some(scopes) = scopes.filter(|_| !fine)
-            && !scopes.split(',').any(|s| s.trim() == "repo")
-        {
-            let have = if scopes.trim().is_empty() {
-                "жодного".to_string()
-            } else {
-                format!("лише «{}»", scopes.trim())
-            };
-            return Err(CheckFailure {
-                code: "NO_SCOPE",
-                message: format!(
-                    "У токена немає права «repo» (позначено {have}): без нього токен classic не бачить приватних репозиторіїв. Створіть новий токен з позначкою «repo» ({})",
-                    step(4)
-                ),
-                step: Some(4),
-            });
-        }
+        Ok((login, scopes))
+    }
+
+    /// Step 3: the token sees `repo` and its owner `login` may write there.
+    fn check_repo(
+        &self,
+        token: &Secret,
+        kind: TokenKind,
+        repo: &str,
+        login: &str,
+    ) -> Result<(), CheckFailure> {
+        let fine = token.expose().starts_with("github_pat_");
         let (status, _, r) = self
             .probe(self.url(repo, "").trim_end_matches('/'), token)
-            .map_err(network)?;
+            .map_err(CheckFailure::network)?;
         match status {
             200..=299 => {}
             403 | 404 if fine => {
@@ -487,7 +508,7 @@ impl Github<'_> {
                     step: Some(1),
                 });
             }
-            s => return Err(github(s, &r)),
+            s => return Err(CheckFailure::github(s, &r)),
         }
         if mark(
             &r["permissions"]["push"],
@@ -515,33 +536,99 @@ impl Github<'_> {
                 step: None,
             });
         }
-        if fine {
-            let (url, permission) = match kind {
-                TokenKind::Issues => (self.url(repo, "issues?per_page=1"), "Issues"),
-                TokenKind::Files => (
-                    self.url(
-                        repo,
-                        &format!("commits?per_page=1&sha={}", self.cfg.files_branch),
-                    ),
-                    "Contents",
+        Ok(())
+    }
+
+    /// Step 4: a fine-grained token has the permission its kind needs.
+    fn check_permission(
+        &self,
+        token: &Secret,
+        kind: TokenKind,
+        repo: &str,
+    ) -> Result<(), CheckFailure> {
+        let (url, permission) = match kind {
+            TokenKind::Issues => (self.url(repo, "issues?per_page=1"), "Issues"),
+            TokenKind::Files => (
+                self.url(
+                    repo,
+                    &format!("commits?per_page=1&sha={}", self.cfg.files_branch),
                 ),
-            };
-            let (status, _, v) = self.probe(&url, token).map_err(network)?;
-            if status == 403 {
-                return Err(CheckFailure {
-                    code: "NO_PERMISSION",
-                    message: format!(
-                        "Токену бракує права «{permission}: Read and write» на {repo} (GitHub: {}). Найпростіше — токен classic з правом «repo» ({})",
-                        // saturate: a GitHub answer without a message reads as «Forbidden», the
-                        // status GitHub answered with
-                        v["message"].as_str().unwrap_or("Forbidden"),
-                        step(2)
-                    ),
-                    step: Some(2),
-                });
-            }
+                "Contents",
+            ),
+        };
+        let (status, _, v) = self.probe(&url, token).map_err(CheckFailure::network)?;
+        if status == 403 {
+            return Err(CheckFailure {
+                code: "NO_PERMISSION",
+                message: format!(
+                    "Токену бракує права «{permission}: Read and write» на {repo} (GitHub: {}). Найпростіше — токен classic з правом «repo» ({})",
+                    // saturate: a GitHub answer without a message reads as «Forbidden», the
+                    // status GitHub answered with
+                    v["message"].as_str().unwrap_or("Forbidden"),
+                    step(2)
+                ),
+                step: Some(2),
+            });
         }
-        Ok(login)
+        Ok(())
+    }
+}
+
+/// Step 2: a classic token has the scope `repo` among `scopes`.
+fn check_scope(scopes: &str) -> Result<(), CheckFailure> {
+    if !scopes.split(',').any(|s| s.trim() == "repo") {
+        let have = if scopes.trim().is_empty() {
+            "жодного".to_string()
+        } else {
+            format!("лише «{}»", scopes.trim())
+        };
+        return Err(CheckFailure {
+            code: "NO_SCOPE",
+            message: format!(
+                "У токена немає права «repo» (позначено {have}): без нього токен classic не бачить приватних репозиторіїв. Створіть новий токен з позначкою «repo» ({})",
+                step(4)
+            ),
+            step: Some(4),
+        });
+    }
+    Ok(())
+}
+
+/// Reads a flag of the answer the way the engine's strict reader does: a missing or `null` value
+/// means none; a value that is no boolean is an answer the check does not understand (an error of
+/// GitHub), not «the right is granted».
+fn mark(v: &Value, key: &str, label: &str) -> Result<Option<bool>, CheckFailure> {
+    engine::fields::value::boolean(key, label, Some(v)).map_err(|e| CheckFailure {
+        code: "GITHUB",
+        message: format!("GitHub відповів незрозуміло: {e}. Спробуйте ще раз пізніше"),
+        step: None,
+    })
+}
+
+impl CheckFailure {
+    /// GitHub did not answer.
+    fn network(e: ApiError) -> CheckFailure {
+        CheckFailure {
+            code: "NETWORK",
+            message: format!(
+                "Не вдалося перевірити: {}. Перевірте з'єднання з інтернетом і спробуйте ще раз",
+                e.message
+            ),
+            step: None,
+        }
+    }
+
+    /// GitHub answered with an error the check has no word for.
+    fn github(status: u16, v: &Value) -> CheckFailure {
+        CheckFailure {
+            code: "GITHUB",
+            message: format!(
+                "GitHub відповів {status}: {}. Спробуйте ще раз пізніше",
+                // saturate: a GitHub answer without a message is reported as an unknown error
+                v["message"].as_str().unwrap_or("невідома помилка")
+            ),
+            step: None,
+        }
     }
 }
 

@@ -1,11 +1,11 @@
 //! Field metadata of the fuel module: «Адреса витрат» of the waybill — the expense account of the
 //! fuel and its analytics (П(С)БО 16, пп. 11–20); the vehicle card declares its own address in the
-//! core (`engine::core_catalogs::VehicleData::expense`), and the fuel extension fills its expense
-//! item.
+//! core (`module_sdk_ledger::core_catalogs::VehicleData::expense`), and the fuel extension fills
+//! its expense item.
 
-use engine::core_catalogs::{Division, ItemData, ItemKind};
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{Division, ItemData, ItemKind};
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
 
 use crate::model::accounts::EXPENSE_ACCOUNTS;
 
@@ -19,7 +19,7 @@ pub(crate) fn not_group(text: &str) -> ChoiceParam {
 pub fn expense_address(f: FieldMeta) -> FieldMeta {
     f.address_account(|a| {
         a.hint("За призначенням ТЗ (НП(С)БО 16): 23 — виробництво, 91 — загальновиробничі, 92 — адміністративні, 93 — збут")
-            .choice(ChoiceParam::value(engine::meta::LEAF_PARAM, json!(true)))
+            .choice(ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, json!(true)))
             .choice(
                 ChoiceParam::values("$account", EXPENSE_ACCOUNTS)
                     .message("Рахунок витрат «{value}» не підходить: оберіть 23, 91, 92 або 93"),

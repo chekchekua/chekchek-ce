@@ -26,6 +26,8 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
 
+use crate::described::described;
+
 /// The Derzhstat forms that have a sample in `engine/crates/regforms/xsd`.
 const STAT_SAMPLES: [&str; 5] = ["S0220104", "S0301016", "S0301121", "S0400124", "S0500913"];
 
@@ -130,6 +132,7 @@ fn taxpayer(katottg: &str) -> Taxpayer {
         name: "ТОВАРИСТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ \"КОД-ПРИКЛАД\"".into(),
         ipn: String::new(),
         address: String::new(),
+        stat_address: Default::default(),
         zip: "04070".into(),
         phone: "+380441234567".into(),
         email: "buh@example.com".into(),
@@ -169,6 +172,7 @@ fn request(t: Taxpayer, state: DocState) -> FillRequest {
         sequence: 1,
         submission_key: None,
         previous: None,
+        corrected_receipt: None,
         linked_to: None,
     }
 }
@@ -338,9 +342,10 @@ impl Module for StatForms {
             file: "regforms/tests/stat_samples",
             text: "statforms.stat_due_day:\n  - from: 2025-01-01\n    value: \"7\"\n    act: \"Наказ Держстату від 15.04.2024 № 117\"\n    actDate: 2024-04-15\n    article: \"бланк\"\n    redaction: 2024-04-15\n    verifiedOn: 2026-11-23\n",
         });
-        m.contribute::<regforms::RegForms>(regforms::registry::form(pv_package(), |_ctx, _req| {
-            Ok(Filled::new(pv_values()))
-        }));
+        m.contribute::<regforms::RegForms>(regforms::registry::form(
+            described(pv_package()),
+            |_ctx, _req| Ok(Filled::new(pv_values())),
+        ));
     }
 }
 

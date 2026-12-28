@@ -197,6 +197,72 @@ pub(crate) fn inputs_fingerprints(
     Ok(out)
 }
 
+/// The digests of the parts of the inputs of each period of `periods`
+/// ([`super::fingerprint::section_digests`]). A month whose stored verdict holds takes the digests
+/// of its ledger rows from there; the ledger is read once for the others.
+pub(super) fn section_digests(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    periods: &[Period],
+) -> Result<Vec<BTreeMap<String, String>>> {
+    if periods.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let conn = ctx.capture_key();
+    let stamp = Stamp::now(ctx.app(), conn, org)?;
+    let mut stored = stored_of(ctx, org, periods)?;
+
+    let (mut held, mut ledgers, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut full = Vec::new();
+    for period in periods {
+        let ledger_holds = match stored.get(period) {
+            None => false,
+            Some(s) => match verdict::check_at(
+                conn,
+                org,
+                s.stamp,
+                &s.inputs,
+                Bound::UpTo(&period.to_string()),
+                stamp,
+            )? {
+                Validity::Current | Validity::Restamp(_) => true,
+                Validity::Changed(changed) => !changed.iter().any(Input::is_ledger),
+            },
+        };
+        match stored.remove(period).filter(|_| ledger_holds) {
+            Some(s) => {
+                held.push(*period);
+                ledgers.push(s.ledger);
+                refs.push(s.card_refs);
+            }
+            None => full.push(*period),
+        }
+    }
+
+    let mut out: BTreeMap<Period, BTreeMap<String, String>> = held
+        .iter()
+        .copied()
+        .zip(super::fingerprint::rest_only_sections(
+            ctx, org, &held, ledgers, refs,
+        )?)
+        .collect();
+    let read = super::fingerprint::full_inputs_with_sections(ctx, org, &full)?;
+    out.extend(
+        full.into_iter()
+            .zip(read)
+            .map(|(p, (_, sections))| (p, sections)),
+    );
+
+    periods
+        .iter()
+        .map(|p| {
+            out.remove(p)
+                .ok_or_else(|| Error::internal("a month without the parts of its inputs"))
+        })
+        .collect()
+}
+
 /// Fails if the full computation of the inputs of `period` differs from `taken`.
 fn verify_against_full(
     ctx: &ReadCtx<'_>,

@@ -1,0 +1,137 @@
+{
+  "method": "closing.countProtocol.fill",
+  "examples": [
+    {
+      "name": "Затверджено раніше, ніж завершено",
+      "description": "Сценарій «Протокол інвентаризаційної комісії: заповнення інвентаризаціями за три місяці, нестача 100,00 і лишок 20,00, затвердження пізніше за п'ятий робочий день — попередження», крок 5 «Затверджено раніше, ніж завершено»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$id5",
+            "type": "closing.count_protocol",
+            "org": "$org",
+            "number": "",
+            "date": "2026-12-11",
+            "seq": 0,
+            "status": "DRAFT",
+            "deletionMark": false,
+            "version": 0,
+            "basedOn": null,
+            "comment": "",
+            "header": {
+              "countCompletedOn": "2026-12-11",
+              "approvedOn": "2026-12-10"
+            },
+            "tables": {
+              "countResults": [],
+              "commission": []
+            },
+            "totals": {
+              "shortageAmount": "0.00",
+              "surplusAmount": "0.00"
+            },
+            "parties": [],
+            "typeLabel": "Протокол інвентаризаційної комісії",
+            "org$": "ТОВ «Тестова організація»",
+            "availableActions": [
+              {
+                "id": "create",
+                "enabled": true
+              },
+              {
+                "id": "copy",
+                "enabled": false,
+                "reason": "Документ ще не записано"
+              },
+              {
+                "id": "edit",
+                "enabled": true
+              }
+            ],
+            "fieldStates": {
+              "number": {
+                "readOnly": true
+              }
+            }
+          },
+          "x-truncated": {
+            "/availableActions": 5
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$id5",
+          "type": "closing.count_protocol",
+          "org": "$org",
+          "number": "",
+          "date": "2026-12-11",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "countCompletedOn": "2026-12-11",
+            "approvedOn": "2026-12-10"
+          },
+          "tables": {
+            "countResults": [
+              {
+                "countAct": "Інвентаризація каси ІК-000001 від 01.12.2026",
+                "shortageAmount": "0.00",
+                "surplusAmount": "20.00"
+              },
+              {
+                "countAct": "Інвентаризація товарів ІН-000002 від 02.12.2026",
+                "shortageAmount": "100.00",
+                "surplusAmount": "0.00"
+              }
+            ],
+            "commission": []
+          },
+          "totals": {
+            "shortageAmount": "100.00",
+            "surplusAmount": "20.00"
+          },
+          "parties": [],
+          "typeLabel": "Протокол інвентаризаційної комісії",
+          "org$": "ТОВ «Тестова організація»",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "closing/count-protocol-of-the-commission",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

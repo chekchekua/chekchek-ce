@@ -21,6 +21,7 @@ use super::plan::Lock;
 use super::seal::Sealed;
 use crate::ctx::Change;
 use crate::error::{Error, Result};
+use crate::platform::ext::outbound;
 use crate::platform::writers::Rank;
 
 /// What a committed call answers: its result and the changes it made.
@@ -120,6 +121,8 @@ impl CallTx<'_> {
         lock: Lock,
         body: impl for<'id> FnOnce(&CallTx<'id>) -> Result<Ending<'id, R>>,
     ) -> Result<R> {
+        // No call to an external service while the transaction is open (`platform::ext::outbound`).
+        let _in_transaction = outbound::enter();
         // The transaction lives in this block: the connection is free again for the flush after it.
         let (out, remembered) = {
             let tx = CallTx {

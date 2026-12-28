@@ -20,8 +20,9 @@
 //! * `vat.registration_in_term` — an issued tax invoice or adjustment not registered in ЄРПН by its
 //!   deadline (п. 201.10 ПКУ; the regime is the dated norm `vat.reg_deadline_regime`, and the
 //!   deadline does not move off a day off), a warning with the penalty forecast;
-//! * `vat.reverse_charge_nonresident` — services of a nonresident supplied in Ukraine have the
-//!   recipient's tax invoice of type 14 (п. 208.2 ПКУ), a warning;
+//! * `vat.reverse_charge_nonresident` — services of a nonresident supplied in Ukraine, received or
+//!   paid for in advance, have the recipient's tax invoice of type 14 (п. 187.8, 208.2 ПКУ), a
+//!   warning;
 //! * `vat.retail_daily_invoice` — a Z-report is included in the tax invoice of type 11 of its day
 //!   (п. 201.4 ПКУ), a warning;
 //! * the coverage part of `vat.min_base_respected` and `vat.compensating_liabilities` — the special
@@ -35,28 +36,30 @@
 //! figures of the finding. The coverage deadline of a document is the day of the event itself (the
 //! tax invoice is drawn up on the date of the event, п. 201.1 ПКУ).
 
-use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
+use crate::invoices::documents::tax_invoice::{TaxInvoiceHeader, TaxInvoiceHeaderDraft};
 use crate::model::codes::FirstEvent;
 use chrono::NaiveDate;
-use engine::core_catalogs::{ItemData, ItemKind};
-use engine::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
-use engine::norms::{NormOn, NormSource};
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::{AnyDocRef, FieldSet, TypedRow};
-use engine::{Area, Basis, CheckCtx, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::norms::{NormOn, NormSource};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::typed::{AnyDocRef, FieldSet, TypedRow};
+use module_sdk_ledger::vat::contractor::nonresident_services;
+use module_sdk_ledger::{Area, Basis, CheckCtx, Finding, Gate, Level, Outcome, RuleMeta};
 
 use super::months;
-use crate::control::queries::ratios::{compute, key_label};
+use crate::control::queries::ratios::{compute, decreasing_documents, key_label};
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::TAX_INVOICE;
-use crate::invoices::documents::generator::{Rhythm, rhythm_of};
+use crate::invoices::documents::generator::{self, Rhythm, rhythm_of};
 use crate::invoices::queries::first_event::{self, ContractKey, Direction, EventKind};
+use crate::invoices::queries::{nonresident_prepayment, not_object};
 use crate::invoices::registers::erpn::ErpnStatus;
 use crate::invoices::registers::erpn::penalty::penalty_forecast;
-use crate::invoices::registers::erpn::simulator::{
-    final_registration_day, issued_documents, status_line,
-};
+use crate::invoices::registers::erpn::simulator::final_registration_day;
+use crate::invoices::registers::erpn::status_lines::{issued_documents, status_line};
 use crate::model::rates::{money, ua_date};
 use crate::model::sources::{PURCHASE, posted_with};
 
@@ -67,6 +70,9 @@ pub const ADJUSTMENTS_COVER_DECREASES: &str = "vat.adjustments_cover_decreases";
 pub const REGISTRATION_IN_TERM: &str = "vat.registration_in_term";
 pub const REVERSE_CHARGE_NONRESIDENT: &str = "vat.reverse_charge_nonresident";
 pub const RETAIL_DAILY_INVOICE: &str = "vat.retail_daily_invoice";
+
+/// The side of a finding about returns that lowered no first event ([`misplaced_event`]).
+const MISPLACED: &str = "MISPLACED_RETURN";
 
 /// The message of an event is composed together with the event (its wording needs the database).
 fn message(u: &Uncovered<'_>) -> String {
@@ -132,8 +138,8 @@ impl DocKey<'_> {
 
 /// What has to be covered for a document as a whole ([`Event::amount`]: 1 stands for the event as a
 /// whole).
-fn whole() -> kernel::Exact {
-    kernel::Exact::new(Decimal::ONE)
+fn whole() -> Exact {
+    Exact::new(Decimal::ONE)
 }
 
 fn key_json(key: ContractKey, month: NaiveDate, side: &str) -> Value {
@@ -175,13 +181,15 @@ pub(crate) fn first_uncovered<S: NormSource + ?Sized>(
     .remove(&key)
     // saturate: a contract with no events: none
     .unwrap_or_default();
-    let steps = first_event::walk(events);
+
+    let steps = first_event::steps(ctx, events)?;
     let continuous = matches!(rhythm_of(ctx, key, &steps, period)?, Rhythm::Continuous(_));
     let last = period.last_day();
     let mut rises = Amount::ZERO;
     // The earliest deadline so far, as read with the rules in force on its day.
-    let mut deadline: Option<kernel::OnDate<NaiveDate>> = None;
+    let mut deadline: Option<module_sdk_ledger::kernel::OnDate<NaiveDate>> = None;
     let mut vat = Amount::ZERO;
+
     for step in &steps {
         let date = step.group.moment.date;
         let delta = step.delta();
@@ -283,7 +291,7 @@ fn first_event_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<E
                 ),
                 date: period.last_day(),
                 document: None,
-                amount: kernel::Exact::new(diff.abs().decimal()),
+                amount: Exact::new(diff.abs().decimal()),
                 label: text,
                 deadline: Some(deadline),
             });
@@ -299,7 +307,7 @@ fn first_event_finish(mut f: Finding, u: &Uncovered<'_>) -> Finding {
     if u.event.key["side"] == "EXCESS" {
         return f
             .cause("Податкові накладні складено на суму, більшу за першу подію")
-            .fix("Складіть розрахунок коригування до зайвої податкової накладної або перевірте документи першої події");
+            .fix("Перевірте, чи всі відвантаження й оплати за договором внесено і чи немає двох податкових накладних на одну операцію. Розрахунок коригування складають лише до накладної, операції за якою не було");
     }
     f.cause(format!(
         "Не складено податкові накладні на першу подію: їх реєструють у ЄРПН до граничного строку п. 201.10 ПКУ ({})",
@@ -334,7 +342,7 @@ fn first_event_meta(m: RuleMeta) -> RuleMeta {
         .gate(Gate::Close)
         .outcome(Outcome::Warn)
         .since("0.8.0")
-        .cost(engine::Cost::PerOrgPeriod)
+        .cost(module_sdk_ledger::Cost::PerOrgPeriod)
         .registers(&[
             first_event::EVENTS,
             crate::registers::vat_invoices::REGISTER,
@@ -362,7 +370,8 @@ fn decrease_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Even
         let label = period.label_ua();
         for c in compute(&ctx.read, org, period)? {
             let open = c.open_decrease();
-            let month_excess = (-c.decrease_difference()).min_of(c.excess_decreased);
+            let month_excess = (-c.decrease_difference()).min_of(c.undue_decreased());
+            out.extend(misplaced_event(ctx, &c, period)?);
             if !open.is_positive() && !month_excess.is_positive() {
                 continue;
             }
@@ -405,9 +414,10 @@ fn decrease_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Even
                     "EXCESS",
                     month_excess,
                     format!(
-                        "ПДВ, {label}: за {name} перша подія зменшилася на {}, розрахунки коригування на зменшення — {}: розрахунки коригування перевищують зменшення першої події на {}",
+                        "ПДВ, {label}: за {name} перша подія зменшилася на {}, розрахунки коригування на зменшення — {} ({}): розрахунки коригування перевищують зменшення першої події на {}",
                         money(c.required_decrease),
                         money(c.decreased),
+                        adjustments_of(ctx, org, c.key, period)?,
                         money(month_excess)
                     ),
                 )
@@ -416,7 +426,7 @@ fn decrease_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Even
                 key: key_json(c.key, period.last_day(), side),
                 date: period.last_day(),
                 document: None,
-                amount: kernel::Exact::new(amount.decimal()),
+                amount: Exact::new(amount.decimal()),
                 label: text,
                 deadline: Some(period.last_day()),
             });
@@ -425,14 +435,83 @@ fn decrease_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Even
     Ok(out)
 }
 
+/// The decreasing adjustments of a contract in the month, for the text of a finding: up to three by
+/// name.
+fn adjustments_of(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    key: ContractKey,
+    period: Period,
+) -> Result<String> {
+    let documents = decreasing_documents(&ctx.read, org, key, period)?;
+    let mut names = documents
+        .iter()
+        .take(3)
+        .map(|id| ctx.read.repr(&id.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    if documents.len() > names.len() {
+        names.push(format!("ще {}", documents.len() - names.len()));
+    }
+    Ok(names.join(", "))
+}
+
+/// The returns recorded on a deal that shipped nothing ([`first_event::misplaced_returns`]): the
+/// first event did not fall, so the generator draws up no adjustment to them. `None` when there are
+/// none, their adjustments are drawn up by hand, or no adjustment to them can be registered any more
+/// (1095 days from the tax invoice, which is not later than the return).
+fn misplaced_event(
+    ctx: &CheckCtx<'_>,
+    c: &crate::control::queries::ratios::ContractControl,
+    period: Period,
+) -> Result<Option<Event>> {
+    let missing = c.misplaced_decrease();
+    let (true, Some(misplaced)) = (missing.is_positive(), &c.misplaced_returns) else {
+        return Ok(None);
+    };
+    let mut documents = Vec::new();
+    let mut in_term = false;
+    for id in &misplaced.documents {
+        let doc = ctx.read.document(id)?;
+        let rules = DeadlineRules::load(&ctx.read, doc.date)?;
+        in_term |= rules.final_registration_day(doc.date) >= period.last_day();
+        documents.push(ctx.read.repr(&id.to_string())?);
+    }
+    if !in_term {
+        return Ok(None);
+    }
+
+    Ok(Some(Event {
+        key: key_json(c.key, period.last_day(), MISPLACED),
+        date: period.last_day(),
+        document: match misplaced.documents.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        },
+        amount: Exact::new(missing.decimal()),
+        label: format!(
+            "ПДВ, {}: за {} першу подію не зменшено: {}. Бракує розрахунку коригування на {}",
+            period.label_ua(),
+            key_label(&ctx.read, c.key)?,
+            documents.join(", "),
+            money(missing)
+        ),
+        deadline: Some(period.last_day()),
+    }))
+}
+
 /// The cause and the fix of an adjustment above the decreases (a warning, see the module
 /// documentation).
 fn decrease_finish(mut f: Finding, u: &Uncovered<'_>) -> Finding {
     f.deadline = None;
+    if u.event.key["side"] == MISPLACED {
+        return f
+            .cause("Оплата й відвантаження посилаються на різні рахунки, а повернення провела попередня версія програми: вона не віднесла його до авансу, яким оплачено товар")
+            .fix("Перепроведіть названий документ і наступні документи за договором, потім складіть РК (ПДВ → «Сформувати ПН»). Закритий місяць програма сама не змінює: відкрийте його або складіть РК вручну");
+    }
     if u.event.key["side"] == "EXCESS" {
         return f
             .cause("Розрахунки коригування на зменшення складено на суму, більшу за зменшення першої події")
-            .fix("Перевірте розрахунки коригування на зменшення і документи повернення: зайвий РК позначте на вилучення або виправте");
+            .fix("Перевірте розрахунки коригування за документами повернення: чи немає двох РК на одне повернення, чи збігаються кількість і товар. Якщо було зниження ціни, повернення товару чи оплати, а документа немає, проведіть його («Коригування реалізації», «Повернення від покупця», повернення оплати): без нього дохід і борг покупця завищено. Якщо нічого з цього не було, РК зайвий: не поданий до ЄРПН скасуйте. За валютним договором РК складають за ціною податкової накладної, тож різниця через зміну курсу — не помилка");
     }
     f
 }
@@ -451,7 +530,7 @@ fn decrease_meta(m: RuleMeta) -> RuleMeta {
         .gate(Gate::Close)
         .outcome(Outcome::Warn)
         .since("0.8.0")
-        .cost(engine::Cost::PerOrgPeriod)
+        .cost(module_sdk_ledger::Cost::PerOrgPeriod)
         .registers(&[
             first_event::EVENTS,
             crate::registers::vat_invoices::REGISTER,
@@ -487,7 +566,7 @@ fn registration_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<
         }
         // A damaged document gets its own finding, and the deadline of every other document is
         // still checked.
-        match engine::document::damage::split(registration_event(ctx, &d, today))? {
+        match module_sdk_ledger::document::damage::split(registration_event(ctx, &d, today))? {
             Ok(Some(e)) => out.push(e),
             Ok(None) => {}
             Err(damage) => out.push(damaged_event(&d, &damage)),
@@ -593,7 +672,7 @@ fn registration_meta(m: RuleMeta) -> RuleMeta {
     .gate(Gate::Close)
     .outcome(Outcome::Warn)
     .since("0.8.0")
-    .cost(engine::Cost::PerOrgPeriod)
+    .cost(module_sdk_ledger::Cost::PerOrgPeriod)
     .legal_paths(&[TAX_INVOICE, crate::invoices::documents::TAX_ADJUSTMENT])
 }
 
@@ -614,6 +693,89 @@ pub const REGISTRATION_IN_TERM_RULE: CoverageByDeadline = CoverageByDeadline::ne
 
 // --- vat.reverse_charge_nonresident --------------------------------------------------------------
 
+/// The header of a tax invoice of the period.
+fn header_of(invoice: &Document) -> TaxInvoiceHeaderDraft {
+    // saturate(body_rule): the rule reads every tax invoice of the period; a damaged one is
+    // reported by `engine.body_matches_structure`, which names its field
+    TaxInvoiceHeader::read_draft(&invoice.header).value
+}
+
+/// The acts of natural persons — nonresidents under civil-law contracts ([`nonresident_services`])
+/// without the tax invoices of type 14: the one «на підставі» the act, and for what was paid
+/// earlier the one of the date of the payment, entered by hand (п. 187.8, 208.2 ПКУ).
+fn contractor_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> {
+    let read = &ctx.read;
+    let posted = |types: Vec<String>, from: Option<NaiveDate>| {
+        read.all_documents(&DocFilter {
+            org: Some(*org),
+            types: Some(types),
+            from,
+            to: area.to,
+            status: Some(DocStatus::Posted),
+            include_deleted: Some(false),
+            ..Default::default()
+        })
+    };
+
+    let types = read.app().documents_with(Cap::ContractorAct);
+    if types.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Not the months with VAT data ([`months`]): an act without its tax invoice leaves none.
+    let mut acts = Vec::new();
+    for act in posted(types, area.from)? {
+        if let Some(services) = nonresident_services(read, &act)?
+            && !services.abroad
+            && read.is_vat_payer(org, act.date)?
+        {
+            acts.push((act, services));
+        }
+    }
+    if acts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut invoices = posted(vec![TAX_INVOICE.into()], None)?;
+    invoices = generator::kept(invoices, crate::invoices::documents::is_reverse_charge)?;
+    let mut out = Vec::new();
+    for (act, services) in acts {
+        let (mut on_act, mut by_hand) = (false, false);
+        for ti in &invoices {
+            let h = header_of(ti);
+            match h.source_document.map(|s| s.id()) {
+                Some(source) => on_act |= source == act.id,
+                None => {
+                    by_hand |= ti.date <= act.date
+                        && services.counterparty.is_some()
+                        && h.counterparty == services.counterparty;
+                }
+            }
+        }
+        let prepaid = services.prepaid.is_positive();
+        let covered = if prepaid {
+            by_hand && (on_act || !services.raised().is_positive())
+        } else {
+            on_act || by_hand
+        };
+        if covered {
+            continue;
+        }
+        out.push(Event {
+            key: DocKey::of(act.id).value(),
+            date: act.date,
+            document: Some(act.id),
+            amount: whole(),
+            label: format!(
+                "Послуги нерезидента {} за документом «{}» без податкової накладної отримувача (тип 14)",
+                services.performer,
+                read.repr(&act.id.to_string())?
+            ),
+            deadline: Some(act.date),
+        });
+    }
+    Ok(out)
+}
+
 fn reverse_charge_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> {
     let read = &ctx.read;
     let mut out = Vec::new();
@@ -630,16 +792,19 @@ fn reverse_charge_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Ve
                 reverse.push(d);
             }
         }
+
         for receipt in posted_with(read, org, period, PURCHASE)? {
             // The supplier of another module's purchase is its deal party, found by the role of the
             // field, not by the literal field `counterparty`.
-            let Some(cp) = engine::document::party::deal_party_id(read.app(), &receipt)? else {
+            let Some(cp) = module_sdk_ledger::document::party::deal_party_id(read.app(), &receipt)?
+            else {
                 continue;
             };
-            if !engine::settlements::is_nonresident(read, &cp)? {
+            if !module_sdk_ledger::settlements::is_nonresident(read, &cp)? {
                 continue;
             }
-            let mut services = false;
+            let mut services =
+                crate::model::sources::is_service_on_goods(read.app(), &receipt.doc_type);
             for r in receipt.tables.values().flatten() {
                 let Some(i) = r.get_id("item")? else {
                     continue;
@@ -652,14 +817,12 @@ fn reverse_charge_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Ve
                 }
             }
             // Services supplied outside Ukraine are not an object of VAT: no type 14 (п. 186.3).
-            if !services || crate::invoices::queries::not_object::supplied_abroad(read, &receipt)? {
+            if !services || not_object::supplied_abroad(read, &receipt)? {
                 continue;
             }
             let contract = receipt.header.get_id("contract")?;
             let covered = reverse.iter().any(|ti| {
-                // saturate(body_rule): the rule reads every tax invoice of the period; a damaged
-                // one is reported by `engine.body_matches_structure`, which names its field
-                let h = TaxInvoiceHeader::read_draft(&ti.header).value;
+                let h = header_of(ti);
                 h.source_document.map(|s| s.id()) == Some(receipt.id)
                     || (contract.is_some()
                         && h.contract.map(|c| c.id()) == contract
@@ -682,19 +845,54 @@ fn reverse_charge_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Ve
             });
         }
     }
+    out.extend(contractor_events(ctx, org, area)?);
+    out.extend(prepayment_events(ctx, org, area)?);
+    Ok(out)
+}
+
+/// The payments to nonresidents whose first event no tax invoice of type 14 takes in
+/// ([`nonresident_prepayment`]): the liability arises on the date of the payment (п. 187.8 ПКУ).
+fn prepayment_events(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> {
+    let read = &ctx.read;
+    let mut out = Vec::new();
+    for p in nonresident_prepayment::uncharged(read, org, area.from, area.to)? {
+        let document = read.repr(&p.payment.id.to_string())?;
+        let label = if p.services {
+            format!(
+                "Оплата нерезиденту «{document}» на {} — перша подія за послугами, а податкової накладної отримувача (тип 14) немає: не нараховано ПДВ {}",
+                money(p.base),
+                money(p.vat)
+            )
+        } else {
+            format!(
+                "Оплата нерезиденту «{document}» на {}: за договором ще нічого не надходило, перевірте, за що оплата. Якщо за послуги з місцем постачання в Україні — складіть податкову накладну отримувача (тип 14), ПДВ {}; якщо за товари — ПДВ сплачують під час ввезення",
+                money(p.base),
+                money(p.vat)
+            )
+        };
+        out.push(Event {
+            key: DocKey::of(p.payment.id).value(),
+            date: p.payment.date,
+            document: Some(p.payment.id),
+            amount: whole(),
+            label,
+            deadline: Some(p.payment.date),
+        });
+    }
     Ok(out)
 }
 
 fn reverse_charge_meta(m: RuleMeta) -> RuleMeta {
     m.norm(Basis::verified(PKU, "п. 208.2", 2026, 11, 1))
         .also(Basis::verified(PKU, "п. 186.3", 2026, 11, 1))
+        .also(Basis::new(PKU, "п. 187.8"))
         .also(Basis::new(PKU, "п. 198.2 (абзац про послуги нерезидента)"))
         .area("vat")
         .level(Level::L3)
         .gate(Gate::Close)
         .outcome(Outcome::Warn)
         .since("0.8.0")
-        .cost(engine::Cost::PerOrgPeriod)
+        .cost(module_sdk_ledger::Cost::PerOrgPeriod)
         .legal_paths(&[TAX_INVOICE])
 }
 
@@ -766,7 +964,7 @@ fn retail_meta(m: RuleMeta) -> RuleMeta {
     .gate(Gate::Close)
     .outcome(Outcome::Warn)
     .since("0.8.0")
-    .cost(engine::Cost::PerOrgPeriod)
+    .cost(module_sdk_ledger::Cost::PerOrgPeriod)
     .legal_paths(&[TAX_INVOICE])
 }
 
@@ -837,10 +1035,8 @@ pub(super) mod special {
         /// are not counted; neither are the decreasing ones (a document of its own, not a sum
         /// changed in the tax invoice).
         fn stated(&self, read: &dyn PostingReads) -> Result<Amount> {
-            let vat_of = |d: &Document| -> Result<Amount> {
-                // saturate: a blank document total is zero, as the form shows it
-                Ok(d.totals.read(InvoiceTotals::F.vat)?.unwrap_or(Amount::ZERO))
-            };
+            let vat_of =
+                |d: &Document| -> Result<Amount> { d.totals.read_or_default(InvoiceTotals::F.vat) };
             let h = TaxAdjustmentHeader::F;
             let mut out = Amount::ZERO;
             for invoice in self.invoices.values() {
@@ -894,7 +1090,7 @@ pub(super) mod special {
                 .value(),
                 date: first.date,
                 document: Some(first.id),
-                amount: kernel::Exact::new(short.decimal()),
+                amount: Exact::new(short.decimal()),
                 label: format!(
                     "Податкову накладну {} складено на меншу суму, ніж нараховано зобов'язань ({}): ПДВ {} замість {}, бракує {}",
                     what(kind),
@@ -979,7 +1175,7 @@ pub(super) mod special {
                     .value(),
                     date: first.moment.date,
                     document: Some(recorder),
-                    amount: kernel::Exact::new(missing.decimal()),
+                    amount: Exact::new(missing.decimal()),
                     label: format!(
                         "За документом «{}» не складено податкову накладну {} за {}: ПДВ {}",
                         read.repr(&recorder.to_string())?,

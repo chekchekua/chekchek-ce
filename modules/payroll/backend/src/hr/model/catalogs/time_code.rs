@@ -4,17 +4,18 @@
 //! database (`payroll.time_codes_489`), and the code of every absence and vacation kind (checked
 //! against the codes of the form).
 
+use crate::domain::text::OrBlank;
 use CodeGroup::{Absence as A, Vacation as V, Work as W};
 use TimeBucket::{Absence as Ab, Away, Extra, Vacation as Va, Weekend, Worked};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum, FieldSet, TypedRow,
 };
 
 use crate::hr::queries::employment::{Absence, AbsenceKind};
 
 pub const TIME_CODE: &str = "hr.time_code";
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Вид робочого часу».
     pub TimeCode = TIME_CODE
 );
@@ -92,7 +93,7 @@ impl TimeBucket {
     }
 }
 
-engine::typed_catalog!(TimeCode => TimeCodeData);
+module_sdk_ledger::typed_catalog!(TimeCode => TimeCodeData);
 
 /// The card of a code of the timesheet (`time_code.data`; the letter code is the item code).
 #[derive(CatalogFields, Debug, Clone, PartialEq)]
@@ -500,19 +501,20 @@ pub fn code_of_absence(
 }
 
 /// The П-5 code of an absence of a posted document, reading the document.
-pub fn code_of_absence_doc(ctx: &dyn engine::BoundedReads, a: &Absence) -> Result<&'static str> {
+pub fn code_of_absence_doc(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    a: &Absence,
+) -> Result<&'static str> {
     let d = ctx.document(&a.doc)?;
     let f = AbsenceCodeFields::F;
-    // saturate: a blank text means not entered (empty), as the form shows it.
-    let text = |v: Result<Option<String>>| -> Result<String> { Ok(v?.unwrap_or_default()) };
     let reason = if d.doc_type == crate::hr::documents::business_trip::BUSINESS_TRIP {
         "BUSINESS_TRIP".to_string()
     } else {
-        text(d.header.read(f.reason))?
+        d.header.read_or_default(f.reason)?
     };
     Ok(code_of_absence(
         a,
-        &text(d.header.read(f.vacation_kind))?,
+        &d.header.read_or_default(f.vacation_kind)?,
         &reason,
         d.header.read(f.unpaid)?.is_some_and(|b| b),
     ))
@@ -538,7 +540,7 @@ impl CatalogType for TimeCodeCatalog {
 /// Seeder `payroll.time_codes_489`: the 30 codes of П-5 (`system: true`), when missing.
 pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
     for c in CODES {
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             TIME_CODE,
             c.letter,
@@ -569,7 +571,7 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// The invariants of a code of the timesheet (`engine::typed::CatalogInvariants`): the
+/// The invariants of a code of the timesheet (`module_sdk_ledger::typed::CatalogInvariants`): the
 /// numeric code is two digits; a code of the standard form keeps its numeric code and group.
 impl CatalogInvariants for TimeCode {
     type Reading = CardDraft<TimeCode>;
@@ -583,9 +585,7 @@ impl CatalogInvariants for TimeCode {
         let f = TimeCodeData::F;
         let digit_key = format!("data.{}", f.digit_code.name());
         // A malformed value counts as blank.
-        // saturate: an optional value that is not entered means none (0 / empty), as the form shows
-        // it.
-        let digit = d.digit_code.clone().unwrap_or_default();
+        let digit = d.digit_code.as_deref().or_blank();
         if !(digit.len() == 2 && digit.chars().all(|c| c.is_ascii_digit())) {
             errors.push(FieldError::new(
                 digit_key.clone(),

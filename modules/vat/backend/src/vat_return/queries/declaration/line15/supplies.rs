@@ -11,12 +11,12 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::rule_start::{RULE_START, fixed_through};
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::{RULE_START, fixed_through};
+use module_sdk_ledger::typed::TypedRow;
 
 use super::Registered;
-use super::{is_decrease, moves_of};
+use super::months::{excess_credit, is_decrease, moves_of};
 use crate::invoices::documents::INCOMING_ADJUSTMENT;
 use crate::invoices::documents::incoming_tax_adjustment::{
     IncomingTaxAdjustmentHeader, returned_purchases,
@@ -411,20 +411,6 @@ fn made(steps: &[Step]) -> Vec<(Id, Date, Amount)> {
             (supply, e.moment.date, e.gross)
         })
         .collect()
-}
-
-/// The registered credit above the first event of the contract through `day`.
-pub(super) fn excess_credit(steps: &[Step], registered: &[Registered], day: Date) -> Amount {
-    let cover = match steps.iter().rev().find(|s| s.group.moment.date <= day) {
-        Some(step) => step.after,
-        None => Amount::ZERO,
-    };
-    let credit: Amount = registered
-        .iter()
-        .filter(|r| r.date <= day)
-        .map(|r| r.gross)
-        .sum();
-    (credit - cover).max_of(Amount::ZERO)
 }
 
 /// Whether a supply or a prepayment without a tax invoice may hide a return through `day`: the

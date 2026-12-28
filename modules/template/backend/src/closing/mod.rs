@@ -7,7 +7,7 @@ pub mod template_closed_places;
 
 pub use template_closed_places::{ClosedPlaces, ClosedPlacesStep};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the steps.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

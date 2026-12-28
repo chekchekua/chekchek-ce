@@ -4,17 +4,18 @@
 //! the asset account, the accumulated depreciation, capital investments, 286 and the register
 //! `assets.tax_depreciation`) and its output (`assets.output`).
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use kernel::BookCost;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kernel::BookCost;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::domain::accrual::Balances;
 use crate::model::AssetCard;
 use crate::model::accounts::HELD_ACCOUNT;
-use crate::registers::assets_in_use::InUseAttrs;
 use crate::registers::{
-    HeldRecord, InUseRecord, OutputRecord, SuspendedAttrs, SuspendedRecord, TaxRecord,
+    CommissionedOn, HeldRecord, InUseRecord, OutputRecord, SuspendedRecord, SuspensionKind,
+    TaxRecord,
 };
 
 /// Usage status of an asset at a bound.
@@ -70,7 +71,7 @@ pub fn standing(usage: &Usage, b: &Balances) -> Standing {
 
 /// Usage of an asset at a bound.
 pub fn usage(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     at: MomentBound,
@@ -79,10 +80,18 @@ pub fn usage(
     // read of one key).
     let query =
         |register: &str| ctx.key_movements(register, org, &RegKey::of(asset.id()), None, Some(at));
-    let mut moves: Vec<(bool, StoredMovement)> = query(InUseRecord::CODE)?
+    usage_of(&query(InUseRecord::CODE)?, &query(HeldRecord::CODE)?)
+}
+
+/// The usage of an asset by its movements of `assets.in_use` and `assets.held_for_sale`.
+pub(super) fn usage_of<'m>(
+    in_use: impl IntoIterator<Item = &'m StoredMovement>,
+    held: impl IntoIterator<Item = &'m StoredMovement>,
+) -> Result<Usage> {
+    let mut moves: Vec<(bool, &StoredMovement)> = in_use
         .into_iter()
         .map(|m| (false, m))
-        .chain(query(HeldRecord::CODE)?.into_iter().map(|m| (true, m)))
+        .chain(held.into_iter().map(|m| (true, m)))
         .collect();
     // A reclassification writes `assets.in_use −1` and then `assets.held_for_sale +1`: the
     // timeline order (moment, then line) keeps them in that order.
@@ -105,9 +114,7 @@ pub fn usage(
         }
         count += delta;
         if m.sign > 0 {
-            // saturate: the attributes of a movement of an older format carry no date: the date of the movement
-            let on = InUseAttrs::date_of(m.attrs.as_ref()).unwrap_or(m.moment.date);
-            u.commissioned_on = Some(on);
+            u.commissioned_on = Some(CommissionedOn::of(m, m.moment.date)?);
             u.commissioned_by = Some(m.recorder_id);
             u.held_for_sale = None;
             u.disposed = None;
@@ -124,7 +131,7 @@ pub fn usage(
 
 /// A bound after every movement (the current state of an asset regardless of dates).
 pub fn far_future() -> MomentBound {
-    MomentBound::end_of_day(kernel::dates::OPEN_END)
+    MomentBound::end_of_day(dates::OPEN_END)
 }
 
 /// Assets held for sale at a bound.
@@ -153,7 +160,7 @@ pub fn assets_held_for_sale(
 
 /// Whether an asset has ever been put into use (any movement of `assets.in_use`).
 pub fn ever_in_use(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
 ) -> Result<bool> {
@@ -188,7 +195,7 @@ pub fn assets_in_use(
 
 /// Balances of an asset at a bound.
 pub fn balances(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     card: &AssetCard,
     at: MomentBound,
@@ -211,21 +218,25 @@ pub fn balances(
 
 /// Cumulative output of an asset through a bound.
 pub fn cumulative_output(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     at: MomentBound,
 ) -> Result<Qty> {
     // The asset is the first dimension of the register: a bounded read of one key.
-    let moves = ctx.key_movements(
+    output_of(&ctx.key_movements(
         OutputRecord::CODE,
         org,
         &RegKey::of(asset.id()),
         None,
         Some(at),
-    )?;
+    )?)
+}
+
+/// The output by the movements of `assets.output`.
+pub(super) fn output_of<'m>(moves: impl IntoIterator<Item = &'m StoredMovement>) -> Result<Qty> {
     moves
-        .iter()
+        .into_iter()
         .map(|m| {
             let q = m.row.qty(OutputRecord::F.qty.name())?;
             Ok(if m.sign < 0 { -q } else { q })
@@ -235,7 +246,7 @@ pub fn cumulative_output(
 
 /// Output of an asset within a period.
 pub fn period_output(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     period: Period,
@@ -263,29 +274,35 @@ pub struct Suspension {
 
 /// The suspensions of an asset through a bound, oldest first.
 pub fn suspensions(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     at: MomentBound,
 ) -> Result<Vec<Suspension>> {
     // The asset is the first dimension of the register: a bounded read of one key.
-    let mut moves = ctx.key_movements(
+    suspensions_of(&ctx.key_movements(
         SuspendedRecord::CODE,
         org,
         &RegKey::of(asset.id()),
         None,
         Some(at),
-    )?;
+    )?)
+}
+
+/// The suspensions by the movements of `assets.suspended`, oldest first.
+pub(super) fn suspensions_of<'m>(
+    moves: impl IntoIterator<Item = &'m StoredMovement>,
+) -> Result<Vec<Suspension>> {
+    let mut moves: Vec<&StoredMovement> = moves.into_iter().collect();
     moves.sort_by_key(|m| (m.moment, m.line_no));
     let mut out: Vec<Suspension> = Vec::new();
-    for m in &moves {
+    for m in moves {
         if m.sign > 0 {
             out.push(Suspension {
                 from: m.moment.date,
                 to: None,
                 document: m.recorder_id,
-                // saturate: a suspension without its kind (malformed attributes) is still one
-                kind: SuspendedAttrs::kind_of(m.attrs.as_ref()).unwrap_or_default(),
+                kind: SuspensionKind::of(m)?,
             });
         } else if let Some(open) = out.iter_mut().rev().find(|s| s.to.is_none()) {
             open.to = Some(m.moment.date);
@@ -296,7 +313,7 @@ pub fn suspensions(
 
 /// The suspension of an asset in force at a bound (`None` if the asset is not suspended).
 pub fn suspension(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     at: MomentBound,
@@ -307,21 +324,18 @@ pub fn suspension(
         .find(|s| s.to.is_none()))
 }
 
-/// The months through `through` (seen at `at`) in which the depreciation of an asset is paused,
+/// The months through `through` in which the depreciation of an asset with `suspensions` is paused,
 /// that is, the months the asset enters already suspended. Under НП(С)БО 7 п. 29 абз. 4,
 /// depreciation stops «починаючи з місяця, наступного за місяцем … переведення його на
 /// реконструкцію, модернізацію, добудову, дообладнання, консервацію»; under абз. 3, it starts again
 /// from the month after the one in which the asset became fit for use. Tax depreciation follows
 /// (ПКУ пп. 138.3.1 абз. 1, 3).
-pub fn paused_months(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    asset: Ref<FixedAsset>,
+pub(super) fn paused_months(
+    suspensions: Vec<Suspension>,
     through: Period,
-    at: MomentBound,
-) -> Result<std::collections::BTreeSet<Period>> {
+) -> std::collections::BTreeSet<Period> {
     let mut out = std::collections::BTreeSet::new();
-    for s in suspensions(ctx, org, asset, at)? {
+    for s in suspensions {
         // A month counts if the asset is suspended at its start: sent before the first day and back
         // on that day or later (a return on the first day of a month takes effect after the start).
         let mut p = Period::of(s.from).next();
@@ -330,5 +344,10 @@ pub fn paused_months(
             p = p.next();
         }
     }
-    Ok(out)
+    out
+}
+
+/// How many of the `paused` months are before `period`.
+pub fn paused_before(paused: &std::collections::BTreeSet<Period>, period: Period) -> u32 {
+    paused.range(..period).map(|_| 1).sum()
 }

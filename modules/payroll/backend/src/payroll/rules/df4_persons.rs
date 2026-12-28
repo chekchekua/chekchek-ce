@@ -38,14 +38,17 @@ use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
 
-use engine::acc::{self, AnyAccount};
-use engine::core_catalogs::CounterpartyData;
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::TypedRow;
-use engine::{
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::kernel::TaxPeriod;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::requisites;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
+use module_sdk_ledger::{acc, acc::AnyAccount};
 use serde_json::json;
 
 use crate::domain::text::fmt_amount;
@@ -109,7 +112,7 @@ impl Persons {
         let p = match ctx.catalog_item_opt(id)? {
             Some(c) => {
                 let code = c.data.text_at(CounterpartyData::F.edrpou)?;
-                let rnokpp = if kernel::requisites::check_rnokpp(&code).is_ok() {
+                let rnokpp = if requisites::check_rnokpp(&code).is_ok() {
                     code
                 } else {
                     String::new()
@@ -170,17 +173,7 @@ fn ledger(
     persons: &mut Persons,
 ) -> Result<Ledger> {
     let chart = ctx.chart()?;
-    // Takes the taxes and their settlement accounts from their cards; a database without the item
-    // has no entries for the tax.
-    let tax_query =
-        |code: &str, measure: Measure| -> Result<Option<(String, Measure, Option<String>)>> {
-            Ok(engine::core_catalogs::tax_settlement(ctx, code)?
-                .map(|s| (s.account().to_string(), measure, Some(s.id().to_string()))))
-        };
-    let taxes = [
-        tax_query(tax::PDFO_ITEM, Measure::Pdfo)?,
-        tax_query(tax::MILITARY_LEVY_ITEM, Measure::Ml)?,
-    ];
+    let taxes = tax_queries(ctx)?;
     let mut types: BTreeMap<Id, String> = BTreeMap::new();
     let mut out = Ledger {
         sums: BTreeMap::new(),
@@ -188,7 +181,7 @@ fn ledger(
         last: None,
     };
     let under = |acc: &str, list: &[AnyAccount]| list.iter().any(|a| chart.is_under(acc, a.code()));
-    let queries: Vec<(String, Measure, Option<String>)> = taxes
+    let queries: Vec<Query> = taxes
         .into_iter()
         .flatten()
         .chain(
@@ -206,18 +199,7 @@ fn ledger(
             account: Some(account.into()),
             ..Default::default()
         })? {
-            let t = match types.get(&e.recorder_id) {
-                Some(t) => t.clone(),
-                None => {
-                    let t = ctx
-                        .document_opt(&e.recorder_id)?
-                        .map(|d| d.doc_type)
-                        // saturate: an entry whose document is gone (deleted from the books) has no document type
-                        .unwrap_or_default();
-                    types.insert(e.recorder_id, t.clone());
-                    t
-                }
-            };
+            let t = doc_type_of(ctx, &mut types, e.recorder_id)?;
             // The opening balances: the settlements of the previous program.
             if t.starts_with("opening") {
                 continue;
@@ -254,49 +236,7 @@ fn ledger(
                         (acc, subs, Decimal::ONE)
                     }
                 };
-                let person = if under(settlement, BY_EMPLOYEE) {
-                    chart
-                        .get(settlement)
-                        .and_then(|a| a.subconto_index("employee"))
-                        .and_then(|i| settlement_subs[i].clone())
-                        // A subconto that is not an id means a damaged database, and the error
-                        // names the analytics; a person is never left undetermined.
-                        .map(|s| {
-                            engine::stored_subconto(
-                                ctx.app(),
-                                "employee",
-                                Some(settlement),
-                                Some(&s),
-                            )
-                        })
-                        .transpose()?
-                        .flatten()
-                        .map(|id| persons.employee(ctx, &id))
-                        .transpose()?
-                } else if chart.is_under(settlement, GPH_OTHER.code())
-                    && (t == PAYMENT_DOC || t == GPH_ACT)
-                {
-                    chart
-                        .get(settlement)
-                        .and_then(|a| a.subconto_index("counterparty"))
-                        .and_then(|i| settlement_subs[i].clone())
-                        // A subconto that is not an id means a damaged database, and the error
-                        // names the analytics; a person is never left undetermined.
-                        .map(|s| {
-                            engine::stored_subconto(
-                                ctx.app(),
-                                "counterparty",
-                                Some(settlement),
-                                Some(&s),
-                            )
-                        })
-                        .transpose()?
-                        .flatten()
-                        .map(|id| persons.counterparty(ctx, &id))
-                        .transpose()?
-                } else {
-                    None
-                };
+                let person = person_of(ctx, &chart, persons, &t, settlement, settlement_subs)?;
                 let Some(person) = person else {
                     continue;
                 };
@@ -318,11 +258,102 @@ fn ledger(
     Ok(out)
 }
 
-/// «I квартал 2026» ([`kernel::TaxPeriod::label_ua`]).
+fn tax_queries(ctx: &ReadCtx<'_>) -> Result<[Option<Query>; 2]> {
+    // Takes the taxes and their settlement accounts from their cards; a database without the item
+    // has no entries for the tax.
+    let tax_query = |code: &str, measure: Measure| -> Result<Option<Query>> {
+        Ok(module_sdk_ledger::core_catalogs::tax_settlement(ctx, code)?
+            .map(|s| (s.account().to_string(), measure, Some(s.id().to_string()))))
+    };
+    Ok([
+        tax_query(tax::PDFO_ITEM, Measure::Pdfo)?,
+        tax_query(tax::MILITARY_LEVY_ITEM, Measure::Ml)?,
+    ])
+}
+
+/// An account to read, the measure of its entries and the item of the tax in its analytics.
+type Query = (String, Measure, Option<String>);
+
+/// The person of the settlement side of an entry: by the employee, or by the counterparty of a fee.
+fn person_of(
+    ctx: &ReadCtx<'_>,
+    chart: &Chart,
+    persons: &mut Persons,
+    doc_type: &str,
+    settlement: &str,
+    settlement_subs: &[Option<String>],
+) -> Result<Option<Person>> {
+    Ok(
+        if BY_EMPLOYEE
+            .iter()
+            .any(|a| chart.is_under(settlement, a.code()))
+        {
+            chart
+                .get(settlement)
+                .and_then(|a| a.subconto_index("employee"))
+                .and_then(|i| settlement_subs[i].clone())
+                // A subconto that is not an id means a damaged database, and the error
+                // names the analytics; a person is never left undetermined.
+                .map(|s| {
+                    module_sdk_ledger::stored_subconto(
+                        ctx.app(),
+                        "employee",
+                        Some(settlement),
+                        Some(&s),
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|id| persons.employee(ctx, &id))
+                .transpose()?
+        } else if chart.is_under(settlement, GPH_OTHER.code())
+            && (doc_type == PAYMENT_DOC || doc_type == GPH_ACT)
+        {
+            chart
+                .get(settlement)
+                .and_then(|a| a.subconto_index("counterparty"))
+                .and_then(|i| settlement_subs[i].clone())
+                // A subconto that is not an id means a damaged database, and the error
+                // names the analytics; a person is never left undetermined.
+                .map(|s| {
+                    module_sdk_ledger::stored_subconto(
+                        ctx.app(),
+                        "counterparty",
+                        Some(settlement),
+                        Some(&s),
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|id| persons.counterparty(ctx, &id))
+                .transpose()?
+        } else {
+            None
+        },
+    )
+}
+
+/// The type of the document of an entry, read once.
+fn doc_type_of(ctx: &ReadCtx<'_>, types: &mut BTreeMap<Id, String>, id: Id) -> Result<String> {
+    Ok(match types.get(&id) {
+        Some(t) => t.clone(),
+        None => {
+            let t = ctx
+                .document_opt(&id)?
+                .map(|d| d.doc_type)
+                // saturate: an entry whose document is gone (deleted from the books) has no document type
+                .unwrap_or_default();
+            types.insert(id, t.clone());
+            t
+        }
+    })
+}
+
+/// «I квартал 2026» ([`module_sdk_ledger::kernel::TaxPeriod::label_ua`]).
 fn quarter_label(q: Period) -> Result<String> {
-    let year = kernel::Year::new(q.year()).map_err(|e| Error::internal(e.to_string()))?;
-    let quarter = kernel::TaxPeriod::quarter(year, q.quarter())
-        .map_err(|e| Error::internal(e.to_string()))?;
+    let year = Year::new(q.year()).map_err(|e| Error::internal(e.to_string()))?;
+    let quarter =
+        TaxPeriod::quarter(year, q.quarter()).map_err(|e| Error::internal(e.to_string()))?;
     Ok(quarter.label_ua())
 }
 
@@ -362,7 +393,7 @@ impl Invariant for Df4PersonsMatchLedger {
             .since("0.13.1")
             .cost(Cost::PerOrgPeriod)
             .registers(&[TAXES])
-            .accounts(&engine::core_catalogs::tax_account_scope(&[
+            .accounts(&module_sdk_ledger::core_catalogs::tax_account_scope(&[
                 acc::WAGES.code(),
                 acc::OTHER_EMPLOYEE_PAYMENTS.code(),
                 acc::OTHER_CREDITORS.code(),
@@ -428,12 +459,10 @@ impl Invariant for Df4PersonsMatchLedger {
             e.net += s.net;
         }
         for ((q, key), (l, f)) in quarters {
-            let end = q.quarter_end().last_day();
             if !q.through(q.quarter_end()).any(|m| in_area(area, m)) {
                 continue;
             }
             let name = names.get(&key).cloned().unwrap_or_else(|| key.clone());
-            let quarter = quarter_label(q)?;
             for (what, column, ledger, report) in [
                 ("ПДФО", "Кт 641 «ПДФО»", l.pdfo, f.pdfo),
                 ("військовий збір", "Кт 642 «Військовий збір»", l.ml, f.ml),
@@ -450,25 +479,50 @@ impl Invariant for Df4PersonsMatchLedger {
                 if diff.abs() <= Amount::new(Decimal::new(1, 2)) {
                     continue;
                 }
-                let tax = what != "виплачено";
-                let message = if tax {
-                    format!(
-                        "{name}: {} — {what}, утриманий за обліком ({column} з розрахунків з цією особою), {} грн, а в даних 4ДФ цієї особи — {} грн (різниця {})",
-                        quarter,
-                        fmt_amount(ledger),
-                        fmt_amount(report),
-                        fmt_amount(diff)
-                    )
-                } else {
-                    format!(
-                        "{name}: {} — виплачено за обліком ({column}) {} грн, а в даних 4ДФ цієї особи — {} грн (різниця {})",
-                        quarter,
-                        fmt_amount(ledger),
-                        fmt_amount(report),
-                        fmt_amount(diff)
-                    )
-                };
-                out.push(
+                out.push(mismatch(
+                    org,
+                    (q, &key),
+                    &name,
+                    (what, column),
+                    (ledger, report),
+                )?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The finding on a person whose taxes or payments of the quarter differ from 4ДФ.
+fn mismatch(
+    org: &Id,
+    (q, key): (Period, &str),
+    name: &str,
+    (what, column): (&str, &str),
+    (ledger, report): (Amount, Amount),
+) -> Result<Finding> {
+    let end = q.quarter_end().last_day();
+    let quarter = quarter_label(q)?;
+    let diff = ledger - report;
+    let tax = what != "виплачено";
+
+    let message = if tax {
+        format!(
+            "{name}: {} — {what}, утриманий за обліком ({column} з розрахунків з цією особою), {} грн, а в даних 4ДФ цієї особи — {} грн (різниця {})",
+            quarter,
+            fmt_amount(ledger),
+            fmt_amount(report),
+            fmt_amount(diff)
+        )
+    } else {
+        format!(
+            "{name}: {} — виплачено за обліком ({column}) {} грн, а в даних 4ДФ цієї особи — {} грн (різниця {})",
+            quarter,
+            fmt_amount(ledger),
+            fmt_amount(report),
+            fmt_amount(diff)
+        )
+    };
+    Ok(
                     Finding::new(message)
                         .key(json!({"quarter": q, "person": key, "part": what}))
                         .at(end)
@@ -490,10 +544,6 @@ impl Invariant for Df4PersonsMatchLedger {
                             "ledger": ledger,
                             "report": report,
                             "difference": diff,
-                        })),
-                );
-            }
-        }
-        Ok(())
-    }
+                        }))
+    )
 }

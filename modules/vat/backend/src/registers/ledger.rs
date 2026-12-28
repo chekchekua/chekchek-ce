@@ -7,8 +7,8 @@
 //!   (for a decreasing adjustment only once the buyer registered it: until then the liabilities are
 //!   not decreased, пп. 192.1.1 ПКУ (the last paragraph), and the document books nothing). A tax
 //!   invoice or an increasing adjustment of a first event that the program recorded books nothing
-//!   (the document of the event booked the liability on 641, `engine::vat::liability`) and is not
-//!   judged here;
+//!   (the document of the event booked the liability on 641, `module_sdk_ledger::vat::liability`)
+//!   and is not judged here;
 //! * `vat.input_ledger_matches_invoices`: the tax credit, Дт 641 (ПДВ) Кт 644 − Дт 644 Кт 641 (ПДВ)
 //!   of a registered incoming tax invoice or adjustment (and the credit of a tax invoice of type
 //!   14, п. 208.2 ПКУ), equals the VAT of its movements `IN`.
@@ -24,9 +24,11 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::{
@@ -34,8 +36,8 @@ use crate::invoices::documents::{
 };
 use crate::model::rates::money;
 use crate::registers::vat_invoices::{InvoiceDirection, REGISTER, VatInvoiceRecord};
-use engine::kinds::{Contract, Counterparty, Tax};
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Tax};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 /// The code of the tax liability rule.
 pub const OUTPUT_LEDGER: &str = "vat.output_ledger_matches_invoices";
@@ -44,15 +46,15 @@ pub const INPUT_LEDGER: &str = "vat.input_ledger_matches_invoices";
 
 const PKU: &str = "Податковий кодекс України";
 /// The redaction of the ПКУ the norms were checked against.
-const PKU_REDACTION: kernel::trace::Redaction = (2026, 11, 1);
+const PKU_REDACTION: module_sdk_ledger::kernel::trace::Redaction = (2026, 11, 1);
 /// The redaction of Закон № 996-XIV.
-const LAW_996_REDACTION: kernel::trace::Redaction = (2026, 4, 1);
+const LAW_996_REDACTION: module_sdk_ledger::kernel::trace::Redaction = (2026, 4, 1);
 
 /// The settlement side of the VAT entries of a direction: 643 «Податкові зобов'язання» for the
 /// liabilities, 644 «Податковий кредит» for the credit (Інструкція № 291, субрах. 643, 644).
-const LIABILITIES: &str = engine::acc::TAX_LIABILITIES.code();
-const CREDIT: &str = engine::acc::TAX_CREDIT.code();
-const TAXES: &str = engine::acc::TAXES.code();
+const LIABILITIES: &str = module_sdk_ledger::acc::TAX_LIABILITIES.code();
+const CREDIT: &str = module_sdk_ledger::acc::TAX_CREDIT.code();
+const TAXES: &str = module_sdk_ledger::acc::TAXES.code();
 
 /// Which entries of a direction [`ledger_by_key`] takes: both directions netted, or only the
 /// entries of that direction (a tax invoice of type 14 books both on 644).
@@ -186,7 +188,8 @@ fn register_by_key(
 /// its liability and its credit between 641 and 644: only its kind tells its entries apart, so the
 /// document rules leave it to `vat.declaration_matches_ledger`.
 fn type14_adjustment(ctx: &CheckCtx<'_>, doc: &RecorderData) -> Result<bool> {
-    if doc.doc_type != TAX_ADJUSTMENT || !engine::vat::liability::reverse_charge_on_644() {
+    if doc.doc_type != TAX_ADJUSTMENT || !module_sdk_ledger::vat::liability::reverse_charge_on_644()
+    {
         return Ok(false);
     }
     let Some(d) = ctx.read.document_opt(&doc.id)? else {
@@ -355,7 +358,7 @@ impl Invariant for OutputLedgerMatchesInvoices {
             .map(crate::invoices::documents::is_reverse_charge)
             .transpose()?
             == Some(true)
-            && engine::vat::liability::reverse_charge_on_644();
+            && module_sdk_ledger::vat::liability::reverse_charge_on_644();
         let ledger = if reverse_charge {
             ledger_by_key(
                 ctx,
@@ -453,12 +456,12 @@ impl Invariant for InputLedgerMatchesInvoices {
         // of an assignment of the right to the goods of its advance in the locked period (Дт 644 Кт
         // 641): its events `NOT_OBJECT_USE` name the assignment.
         let one_way = (doc.doc_type == TAX_INVOICE
-            && engine::vat::liability::reverse_charge_on_644())
+            && module_sdk_ledger::vat::liability::reverse_charge_on_644())
             || (doc.doc_type == INCOMING
                 && doc.movements.iter().any(|m| {
                     m.attrs
                         .as_ref()
-                        .is_some_and(|a| a.get(engine::ports::ASSIGNMENT_ATTR).is_some())
+                        .is_some_and(|a| a.get(module_sdk_ledger::ports::ASSIGNMENT_ATTR).is_some())
                 }));
         let ways = if one_way { Ways::OneWay } else { Ways::Both };
         compare(

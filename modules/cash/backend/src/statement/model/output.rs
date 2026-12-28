@@ -3,16 +3,16 @@
 //! what each was recognized as, and for the import the documents created, posted and skipped. As
 //! everywhere in the API, a reference comes with its display value in `<field>$`.
 
-use engine::closing::Severity;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::closing::Severity;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::ops::Direction;
 use crate::statement::analysis::{Analysis, AnalyzedLine};
 use crate::statement::matcher::confidence_label;
-use engine::cash::normalize_iban;
+use module_sdk_ledger::cash::normalize_iban;
 
 /// A check of the statement file for internal consistency and against the ledger: a notice of the
 /// `cash` catalogue (`crate::rules::notices`) shaped as a diagnostic, with its severity (set by the
@@ -150,7 +150,7 @@ pub struct StatementLine {
     pub contract: Option<Id>,
     #[serde(rename = "contract$", skip_serializing_if = "Option::is_none")]
     pub contract_repr: Option<String>,
-    /// The paid invoice of the customer.
+    /// The paid invoice: ours to the customer, or the supplier's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invoice: Option<Id>,
     #[serde(rename = "invoice$", skip_serializing_if = "Option::is_none")]
@@ -214,7 +214,7 @@ pub struct ImportedStatement {
     pub errors: Vec<ImportError>,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// The receipt of `cash.bankStatement.import`: the documents it created and posted, and a
     /// message for each skipped or failed line (`field` is the line `lines[i]`, `params` hold its
     /// `index` in the file and the document `docId`; the text is computed inside the call).
@@ -222,8 +222,8 @@ engine::receipt! {
         pub created: Vec<Id>,
         pub posted: Vec<Id>,
         pub counterparties: Vec<Id>,
-        pub skipped: engine::usecase::Messages,
-        pub errors: engine::usecase::Messages,
+        pub skipped: module_sdk_ledger::usecase::Messages,
+        pub errors: module_sdk_ledger::usecase::Messages,
     }
 }
 
@@ -369,7 +369,8 @@ pub(in crate::statement) fn line(ctx: &ReadCtx<'_>, line: &AnalyzedLine) -> Resu
 /// The summary of an analysis.
 pub(in crate::statement) fn summary(a: &Analysis) -> StatementSummary {
     let iban = normalize_iban(&a.holder.iban);
-    let section = a.statement.sections.iter().find(|s| s.iban == iban);
+    let section = a.statement.account(&iban);
+    let section = section.as_ref();
     let total = |dir: Direction| -> Amount {
         a.lines
             .iter()

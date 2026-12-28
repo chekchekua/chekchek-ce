@@ -47,6 +47,20 @@ Future<DialogAnswer<String>> _open(
   ),
 );
 
+/// The parameters of a command: a form that writes nothing.
+Future<DialogAnswer<String>> _openParams(WidgetTester tester) =>
+    openDialog<String>(
+      tester,
+      (c) => showFormDialog<String>(
+        c,
+        id: 'variant',
+        title: 'Заповнити за місяць',
+        fields: _fields,
+        asksUnsaved: false,
+        save: (v) async => 'ok',
+      ),
+    );
+
 FormDialogHarness _dialog(WidgetTester tester) =>
     ScreenHarness(tester).first(FormDialogHarness.kind);
 
@@ -105,6 +119,19 @@ void main() {
     await dialog.submit();
     expect(sent, {'name': 'Квартал'});
     expect(answer.value, 'ok');
+  });
+
+  testWidgets('Esc closes the parameters of a command without a question', (
+    tester,
+  ) async {
+    final answer = await _openParams(tester);
+    final dialog = _dialog(tester);
+    await dialog.field('name').enterText('Квартал');
+    final question = dialog.unsavedQuestion;
+    await dialog.keys.escape();
+    expect(question.exists, isFalse);
+    expect(dialog.exists, isFalse);
+    expect(answer.value, isNull);
   });
 
   testWidgets('Enter in the last field goes to the main button', (

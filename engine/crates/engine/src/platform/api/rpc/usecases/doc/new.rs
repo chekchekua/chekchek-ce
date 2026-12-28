@@ -1,8 +1,13 @@
-//! `doc.new {type, org, basedOn?, date?}` — a new unsaved draft, filled with defaults or from the
+//! `doc.new {type, org, basedOn?, date?, workDate?}` — a new unsaved draft, filled with defaults or from the
 //! source document («ввести на підставі»). Without `date` the draft is dated today, or the first
 //! open day if today is in the closed period; on a source it is not earlier than the source's date.
 //! A given `date` is kept on a source too: if the date rule «на підставі» rejects it, the bound
 //! comes back in `fieldStates.date.hint`, and saving rejects it.
+//!
+//! `workDate` is a day of the period the person works in, for a caller that has no date of its own
+//! to insist on: the draft gets that day, but not earlier than the source, not in the closed period
+//! (then the first open day), and a type dated by its source takes the source's date. `date` wins
+//! over it.
 //!
 //! With a source, the type's `based_on_check` runs first: if the type cannot currently be entered
 //! on it, the call fails with the reason (1006). The field links of the choice parameters then run
@@ -11,6 +16,8 @@
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
+use crate::posting::DraftDay;
 use crate::usecase::{Fast, Query};
 
 crate::input! {
@@ -20,6 +27,7 @@ crate::input! {
         org: ["required", "uuid"],
         basedOn: "uuid",
         date: "date",
+        workDate: "date",
     }
 }
 
@@ -64,16 +72,16 @@ impl Query for DocNew {
         let based_on = input
             .based_on
             .map(|v| crate::platform::typed::AnyDocRef(v.into_inner()));
-        let draft = ctx.draft_new(
-            &input.r#type,
-            &input.org,
-            based_on,
-            input.date.map(|v| v.into_inner()),
-        )?;
+        let day = match (input.date, input.work_date) {
+            (Some(date), _) => DraftDay::Given(date.into_inner()),
+            (None, Some(work_date)) => DraftDay::Working(work_date.into_inner()),
+            (None, None) => DraftDay::Default,
+        };
+        let draft = ctx.draft_new(&input.r#type, &input.org, based_on, day)?;
         let mut v = ctx.draft_response(&draft.doc, &draft.notices)?;
         // What the document took from its base document: the remainder or the whole of it.
         if let Some(take) = draft.take {
-            v["basedOnTake"] = serde_json::to_value(take)?;
+            DocumentKey::BasedOnTake.set(&mut v, serde_json::to_value(take)?);
         }
         Ok(v)
     }

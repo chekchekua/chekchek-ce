@@ -1,0 +1,22 @@
+# The zone `mod-fuel` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/fuel/backend/src/calculators/fuel_conditional.rs 1
+modules/fuel/backend/src/documents/fuel_norm_order/posting.rs 1
+modules/fuel/backend/src/documents/fuel_norm_order/validate.rs 3
+modules/fuel/backend/src/documents/fuel_writeoff_act/mod.rs 4
+modules/fuel/backend/src/documents/fuel_writeoff_act/print/fuel_writeoff_act.rs 1
+modules/fuel/backend/src/documents/waybill/calc.rs 4
+modules/fuel/backend/src/documents/waybill/fill.rs 3
+modules/fuel/backend/src/documents/waybill/mod.rs 1
+modules/fuel/backend/src/documents/waybill/posting.rs 2
+modules/fuel/backend/src/extensions/vehicle.rs 9
+modules/fuel/backend/src/model/norms_in_force.rs 1
+modules/fuel/backend/src/queries/norm_calc.rs 4
+modules/fuel/backend/src/registers/fuel_norms.rs 2
+modules/fuel/backend/src/reports/fuel_norm_fact.rs 3
+modules/fuel/backend/src/reports/fuel_waybill_journal.rs 3
+modules/fuel/backend/src/reports/mod.rs 1
+modules/fuel/backend/src/rules/consumption.rs 5
+modules/fuel/backend/src/setup/samples.rs 1
+modules/fuel/backend/src/usecases/norm_calculate.rs 1

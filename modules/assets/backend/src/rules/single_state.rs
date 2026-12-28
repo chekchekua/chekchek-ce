@@ -7,14 +7,16 @@
 
 use std::collections::BTreeSet;
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 use serde::Serialize;
 
-use super::{SINCE, np7};
+use super::{SINCE, json_of, np7};
 use crate::documents::{COMMISSIONING, DISPOSAL, HELD_FOR_SALE, OPENING};
 use crate::registers::{HeldRecord, InUseRecord, REG_HELD, REG_IN_USE};
 
@@ -102,18 +104,15 @@ impl Invariant for SingleState {
                 Finding::new(format!(
                     "«{name}» має неможливий стан: в експлуатації {in_use}, утримується для продажу {held} (допустимо 0 або 1, разом не більше 1)"
                 ))
-                // saturate: a key of a breakdown of a check: a structure of ids always serializes
-                .key(serde_json::to_value(AssetKey { asset }).unwrap_or_default())
+                .key(json_of(AssetKey { asset })?)
                 .magnitude(Decimal::from((in_use - 1).max(0) + (held - 1).max(0) + (in_use + held - 1).max(0)))
                 .field("assets")
                 .details(
-                    serde_json::to_value(StateDetails {
+                    json_of(StateDetails {
                         asset,
                         in_use,
                         held,
-                    })
-                    // saturate: a key of a breakdown of a check: a structure of ids always serializes
-                    .unwrap_or_default(),
+                    })?,
                 ),
             );
         }

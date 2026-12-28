@@ -28,6 +28,8 @@ use kernel::Id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::accounting::setup::defaults::put_absent;
+use crate::accounting::stock::method;
 use crate::app::CoreBuilder;
 use crate::catalog::CatalogItem;
 use crate::codes::CodeEnum;
@@ -39,8 +41,10 @@ use crate::notice::{EnginePolicyNotice, Notice};
 use crate::platform::document::posting::{PostingCtx, PostingReads};
 use crate::platform::integrity::Basis;
 use crate::platform::ledger::info::ACCOUNTING_POLICY;
+use crate::platform::modules_seen;
 use crate::platform::policy::{
     OptionClass, Policy, PolicyIssues, PolicyOrderSection, normalize_flat_keys, read_section,
+    unknown_keys,
 };
 use crate::policy::PolicySection;
 use crate::typed::{DocFields, FieldEnum};
@@ -171,6 +175,15 @@ impl PolicyWriteExt for WriteCtx<'_> {
         }
         Error::check(errors)?;
         let in_force = self.read().policy_record(org, valid_from)?;
+        // The sections of a module the build lacks pass from the edition in force to the new one.
+        let with_absent;
+        let policy = if modules_seen::any_absent(self.conn(), self.app())? {
+            let stored = AccountingPolicy::from_record(&in_force)?;
+            with_absent = policy.with_unknown_of(&stored, self.app());
+            &with_absent
+        } else {
+            policy
+        };
         let same_accounting = keeps_accounting(self.app(), &in_force, policy)?;
         // The policy drives the cost of goods, negative stock control and the closing steps, so a
         // change inside a closed period would silently rewrite its figures: reopen the period
@@ -405,10 +418,9 @@ pub(crate) fn check_policy(
     let app = ctx.app();
     let mut issues = PolicyIssues::default();
     let mut known = req.policy.clone();
-    issues.errors.extend(crate::platform::policy::unknown_keys(
-        &app.policy_known_keys(),
-        &mut known.extra,
-    ));
+    issues
+        .errors
+        .extend(unknown_keys(&app.policy_known_keys(), &mut known.extra));
     // Paths of values whose kind the metadata rejected (hidden from the module checks).
     let mut unreadable: Vec<String> = Vec::new();
     // The editions already written that the record replaces or follows: their values are not
@@ -422,11 +434,45 @@ pub(crate) fn check_policy(
         &mut issues,
         &mut unreadable,
     )?;
-    // The module checks see the policy without the values whose kind the metadata rejected:
-    // otherwise a module that reads its whole section (`ClosingPolicy`) would reject the section
-    // again for the same value. A number outside its limits or an account outside its conditions
-    // still has the right kind, so the module reads the section and checks its other options (for a
-    // share of VAT given without its year, both errors are reported together).
+    hide_unreadable(app, &mut known, &unreadable);
+    check_sections(app, &known, &unreadable, &mut issues)?;
+    let req = &PolicyCheckRequest {
+        policy: &known,
+        ..*req
+    };
+    // Module checks: a field that the metadata rejected above gets no further error, and a check
+    // reports only the first error of each of its fields. Errors on one field from two different
+    // checks are all kept (D12), so what a policy shows does not depend on the order of the
+    // modules. An identical error is kept once.
+    let by_metadata: Vec<String> = issues.errors.iter().map(|e| e.field.clone()).collect();
+    for check in app.contributions::<PolicyChecks>() {
+        let mut own = PolicyIssues::default();
+        (check.item())(ctx, req, &mut own)?;
+        let mut fields: Vec<String> = Vec::new();
+        for e in own.errors {
+            if by_metadata.contains(&e.field) || fields.contains(&e.field) {
+                continue;
+            }
+            fields.push(e.field.clone());
+            if !issues
+                .errors
+                .iter()
+                .any(|x| x.field == e.field && x.message == e.message)
+            {
+                issues.errors.push(e);
+            }
+        }
+        issues.warnings.append(own.warnings);
+    }
+    Ok(issues)
+}
+
+/// The module checks see the policy without the values whose kind the metadata rejected:
+/// otherwise a module that reads its whole section (`ClosingPolicy`) would reject the section
+/// again for the same value. A number outside its limits or an account outside its conditions
+/// still has the right kind, so the module reads the section and checks its other options (for a
+/// share of VAT given without its year, both errors are reported together).
+fn hide_unreadable(app: &crate::app::App, known: &mut AccountingPolicy, unreadable: &[String]) {
     for o in app.policy_options() {
         let path = o.path();
         let dotted = format!("{path}.");
@@ -453,9 +499,17 @@ pub(crate) fn check_policy(
             }
         }
     }
-    // Reads the typed sections as their owners will, with the metadata defaults and the rules
-    // between the options of a section. Their errors are rejected here, so a stored policy can
-    // always be read.
+}
+
+/// Reads the typed sections as their owners will, with the metadata defaults and the rules
+/// between the options of a section. Their errors are rejected here, so a stored policy can
+/// always be read.
+fn check_sections(
+    app: &crate::app::App,
+    known: &AccountingPolicy,
+    unreadable: &[String],
+    issues: &mut PolicyIssues,
+) -> Result<()> {
     let by_metadata: Vec<String> = issues.errors.iter().map(|e| e.field.clone()).collect();
     for reader in app.policy_readers() {
         let stored = if reader.flat {
@@ -488,35 +542,7 @@ pub(crate) fn check_policy(
             Err(e) => return Err(e),
         }
     }
-    let req = &PolicyCheckRequest {
-        policy: &known,
-        ..*req
-    };
-    // Module checks: a field that the metadata rejected above gets no further error, and a check
-    // reports only the first error of each of its fields. Errors on one field from two different
-    // checks are all kept (D12), so what a policy shows does not depend on the order of the
-    // modules. An identical error is kept once.
-    let by_metadata: Vec<String> = issues.errors.iter().map(|e| e.field.clone()).collect();
-    for check in app.contributions::<PolicyChecks>() {
-        let mut own = PolicyIssues::default();
-        (check.item())(ctx, req, &mut own)?;
-        let mut fields: Vec<String> = Vec::new();
-        for e in own.errors {
-            if by_metadata.contains(&e.field) || fields.contains(&e.field) {
-                continue;
-            }
-            fields.push(e.field.clone());
-            if !issues
-                .errors
-                .iter()
-                .any(|x| x.field == e.field && x.message == e.message)
-            {
-                issues.errors.push(e);
-            }
-        }
-        issues.warnings.append(own.warnings);
-    }
-    Ok(issues)
+    Ok(())
 }
 
 /// Replaces the values in `extra` (the module sections and the flat keys of a policy) that the
@@ -1042,10 +1068,14 @@ fn changed_keys(before: &Value, after: &Value) -> (Value, Value) {
 
 /// Inventory valuation method. The type has no default: a new organization gets the default from
 /// the option's metadata ([`AccountingPolicy::default`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum InventoryMethod {
+    #[value(code = "FIFO", label = "ФІФО")]
     Fifo,
+    #[value(code = "AVERAGE", label = "Середньозважена собівартість")]
     Average,
 }
 
@@ -1180,6 +1210,53 @@ impl AccountingPolicy {
             .chain(app.policy_keys().filter_map(|k| k.section.clone()))
             .collect();
         normalize_flat_keys(&mut out.extra, &|s| sections.iter().any(|x| x == s));
+        out
+    }
+
+    /// Removes the sections and keys that no option or key of the build declares.
+    pub(crate) fn drop_unknown(&mut self, app: &crate::app::App) {
+        unknown_keys(&app.policy_known_keys(), &mut self.extra);
+    }
+
+    /// This policy with the sections and the keys of `stored` that the build does not declare: the
+    /// options of a module it lacks, kept until a build with the module reads them again.
+    pub(crate) fn with_unknown_of(
+        &self,
+        stored: &AccountingPolicy,
+        app: &crate::app::App,
+    ) -> AccountingPolicy {
+        let mut known = stored.clone();
+        known.drop_unknown(app);
+        let mut out = self.clone();
+        for (section, value) in &stored.extra {
+            match (known.extra.get(section), value) {
+                (None, _) => {
+                    out.extra
+                        .entry(section.clone())
+                        .or_insert_with(|| value.clone());
+                }
+                (Some(Value::Object(known)), Value::Object(all)) => {
+                    let unknown: Map<String, Value> = all
+                        .iter()
+                        .filter(|(k, _)| !known.contains_key(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    if unknown.is_empty() {
+                        continue;
+                    }
+                    let own = out
+                        .extra
+                        .entry(section.clone())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Value::Object(own) = own {
+                        for (k, v) in unknown {
+                            own.entry(k).or_insert(v);
+                        }
+                    }
+                }
+                (Some(_), _) => {}
+            }
+        }
         out
     }
 
@@ -1435,6 +1512,8 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     }
     // 1.6: the non-operating monetary items of the exchange differences (a top-level key)
     crate::accounting::fx::revaluation::register_policy(app);
+    // 1.8: the groups of stock with their own method of valuing issues (a top-level key)
+    method::register_policy(app);
     app.policy(crate::app::Policy::statement(
         CORE_SECTION,
         4,
@@ -1585,12 +1664,19 @@ fn record_typical_policy(ctx: &mut WriteCtx<'_>, org: &Id, from: NaiveDate) -> R
     if recorded {
         return Ok(());
     }
+    let mut policy = Map::new();
+    for o in ctx.app().policy_options() {
+        if let Some(value) = &o.value_of_new {
+            put_absent(&mut policy, &o.key(), value.clone());
+        }
+    }
+    let policy: AccountingPolicy = serde_json::from_value(Value::Object(policy))?;
     ctx.set_core_info(
         ACCOUNTING_POLICY,
         Some(org),
         from,
         &[],
-        serde_json::to_value(AccountingPolicy::default())?,
+        serde_json::to_value(policy)?,
     )
 }
 

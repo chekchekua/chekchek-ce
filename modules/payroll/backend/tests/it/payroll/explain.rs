@@ -4,14 +4,14 @@
 
 use std::time::{Duration, Instant};
 
-use engine::explain::Lookup;
-use engine::prelude::*;
+use module_sdk_ledger::explain::Lookup;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
 
 /// The trace stored at `subject` of the current version of a document.
-fn trace(t: &TestApp, doc: &Value, subject: &str) -> kernel::trace::Trace {
+fn trace(t: &TestApp, doc: &Value, subject: &str) -> module_sdk_ledger::kernel::trace::Trace {
     let id = doc_id(doc);
     let version = doc["version"].as_i64().expect("version");
     match t.read(|ctx| ctx.explanation(&id, version, subject)) {
@@ -86,7 +86,7 @@ fn the_taxes_of_a_payroll_are_explained_by_their_traces() {
     let rule = t.read(|ctx| Ok(ctx.app().calc_rule("payroll.esv").cloned()));
     println!(
         "ESV in one line: {}",
-        engine::explain::text::line(&esv, rule.as_ref())
+        module_sdk_ledger::explain::text::line(&esv, rule.as_ref())
     );
 }
 

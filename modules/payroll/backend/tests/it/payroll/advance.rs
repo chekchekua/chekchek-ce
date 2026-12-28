@@ -2,7 +2,7 @@
 //! (`payroll.salary_advance`), vacation pay paid before the vacation, and how the monthly payroll takes
 //! them into the month's PSP, PDFO, military levy and ESV.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 use proptest::prelude::*;
 
@@ -13,7 +13,7 @@ fn run_check(t: &mut TestApp, org: Id, period: &str) -> StepOutcome {
     t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "payroll.check").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, p)
+        module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, p)
     })
 }
 
@@ -145,8 +145,8 @@ fn first_half_is_accrued_taxed_and_offset_at_the_month_end() {
             ctx.account_turnovers(
                 &org,
                 &AccountQuery::new("92"),
-                engine::testing::date("2026-03-01"),
-                engine::testing::date("2026-03-31"),
+                module_sdk_ledger::testing::date("2026-03-01"),
+                module_sdk_ledger::testing::date("2026-03-31"),
             )
         })
         .iter()

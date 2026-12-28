@@ -3,10 +3,10 @@
 //! 02.04.1987 № 88, п. 5–9 Інструкції), splits the shortage rows into natural loss and the rest,
 //! and returns the recalculated document (not saved).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, ErrorCode};
 
 use super::FilledDocument;
 use crate::documents::codes::RETAIL_WRITEOFF;
@@ -43,7 +43,7 @@ impl Query for WriteoffFillNaturalLoss {
             let mut doc = ctx.draft_recalc(doc, &[])?.0;
             apply_natural_loss(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

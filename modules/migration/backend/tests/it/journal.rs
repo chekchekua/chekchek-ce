@@ -1,7 +1,7 @@
 //! The change journal of the module's methods (the audit constants of the use cases).
 
 use base64::Engine as _;
-use engine::testing::TestApp;
+use module_sdk_ledger::testing::TestApp;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -55,14 +55,18 @@ fn the_journal_keeps_the_names_sizes_and_hashes_of_the_files() {
 fn the_journal_groups_of_the_methods() {
     let t = TestApp::builder().module(MigrationModule).build();
     for (method, kind) in [
-        ("migration.import", Some(engine::audit::AuditKind::Import)),
+        (
+            "migration.import",
+            Some(module_sdk_ledger::audit::AuditKind::Import),
+        ),
         ("migration.preview", None),
         ("migration.analyze", None),
         ("migration.batch.list", None),
         ("migration.template.get", None),
     ] {
-        let info = engine::usecase::info(&t.app, method).unwrap();
-        let journaled = !info.ext.read_only && info.ext.audit != engine::usecase::AuditPolicy::Skip;
+        let info = module_sdk_ledger::usecase::info(&t.app, method).unwrap();
+        let journaled =
+            !info.ext.read_only && info.ext.audit != module_sdk_ledger::usecase::AuditPolicy::Skip;
         assert_eq!(
             journaled.then(|| info.ext.kind(&t.app, method)),
             kind,
@@ -87,7 +91,7 @@ fn a_link_that_does_not_read_stops_the_import() {
         "expectedHash": "",
     });
     t.ok("migration.import", params.clone());
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         t.conn
             .execute("UPDATE pri_migration_links SET object_id = 'x'", [])
     })

@@ -8,11 +8,15 @@
 //! words; the correspondence of the entries the document books (Дт 201 / 22 / 25 / 26 / 281 … Кт
 //! 718); and the signatures «Передав» (the donor) and «Прийняв» (the responsible person).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Signature, Table},
+};
+use module_sdk_ledger::print::{format, signers, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::free_receipt::{FreeReceipt, FreeReceiptHeader, FreeReceiptTables};
@@ -100,11 +104,11 @@ impl PrintForm for FreeReceiptAct {
         table.fit_width(data::PORTRAIT_WIDTH_MM);
 
         let accounts = Correspondence::document(ctx, doc)?;
-        let responsible = warehouse.responsible.clone();
+        let responsible = signers::responsible(&org, warehouse.responsible.clone());
         let signatures = vec![
             match &donor {
                 Some(p) => Signature::head("Передав", p).to_json(),
-                None => data::signature("Передав", "", &kernel::SignatoryName::BLANK),
+                None => data::signature("Передав", "", &SignatoryName::BLANK),
             },
             data::signatory_signature("Прийняв", responsible.as_ref()),
         ];

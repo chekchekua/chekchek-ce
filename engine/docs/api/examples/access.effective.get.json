@@ -19,7 +19,7 @@
           },
           "roles": [],
           "all": false,
-          "count": 20,
+          "count": 21,
           "permissions": [
             {
               "code": "catalog:organization:CHOOSE",
@@ -57,7 +57,7 @@
           },
           "roles": [],
           "all": false,
-          "count": 20,
+          "count": 21,
           "permissions": [
             {
               "code": "catalog:kved:CHOOSE",
@@ -102,7 +102,7 @@
           "givenBy": []
         },
         "x-truncated": {
-          "/permissions": 17
+          "/permissions": 18
         }
       },
       "x-source": {

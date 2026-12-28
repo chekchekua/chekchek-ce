@@ -381,14 +381,14 @@ fn dim_def(m: &Member, ctor: &Option<Expr>) -> TokenStream {
     };
     let inner = &m.inner;
     match ctor {
-        None => quote! { <#inner as ::engine::typed::DimValue>::dim_def(#key, #label) },
+        None => quote! { <#inner as __engine::typed::DimValue>::dim_def(#key, #label) },
         Some(Expr::Call(c)) => {
             let func = &c.func;
             let args = &c.args;
             match &**func {
                 Expr::Path(p) if p.path.get_ident().is_some() => {
                     let i = p.path.get_ident();
-                    quote! { ::engine::registers::DimDef::#i(#key, #label, #args) }
+                    quote! { __engine::registers::DimDef::#i(#key, #label, #args) }
                 }
                 _ => quote! { #func(#key, #label, #args) },
             }
@@ -512,10 +512,10 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     let id_fields = members.iter().map(|m| {
         let (i, t) = (&m.ident, &m.inner);
         match m.role {
-            Role::Flatten => quote! { pub #i: <#t as ::engine::typed::FieldSet>::Ids },
-            Role::Rows { .. } => quote! { pub #i: ::engine::typed::TableId<#t> },
+            Role::Flatten => quote! { pub #i: <#t as __engine::typed::FieldSet>::Ids },
+            Role::Rows { .. } => quote! { pub #i: __engine::typed::TableId<#t> },
             Role::Dim { .. } | Role::Resource { .. } | Role::Value { .. } | Role::Attr { .. } => {
-                quote! { pub #i: ::engine::typed::FieldId<#t> }
+                quote! { pub #i: __engine::typed::FieldId<#t> }
             }
         }
     });
@@ -526,9 +526,9 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             None => quote! { #k },
         };
         match m.role {
-            Role::Flatten => quote! { #i: <#t as ::engine::typed::FieldSet>::F },
+            Role::Flatten => quote! { #i: <#t as __engine::typed::FieldSet>::F },
             Role::Rows { .. } => quote! {
-                #i: ::engine::typed::TableId::<#t>::new(#k, || -> &'static str { #label })
+                #i: __engine::typed::TableId::<#t>::new(#k, || -> &'static str { #label })
             },
             Role::Dim { .. } | Role::Resource { .. } | Role::Value { .. } | Role::Attr { .. } => {
                 let id = crate::fields::field_id(k, &label, t);
@@ -557,34 +557,34 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                 if m.optional {
                     moves.push(quote! {
                         let mv = match &self.#ident {
-                            ::core::option::Option::Some(v) => mv.dim(#key, ::engine::typed::DimValue::dim_text(v)),
+                            ::core::option::Option::Some(v) => mv.dim(#key, __engine::typed::DimValue::dim_text(v)),
                             ::core::option::Option::None => mv,
                         };
                     });
                     reads.push(quote! {
-                        #ident: <#inner as ::engine::typed::DimValue>::from_dim(#key, row.dim(#key))?,
+                        #ident: <#inner as __engine::typed::DimValue>::from_dim(#key, row.dim(#key))?,
                     });
                 } else {
-                    moves.push(quote! { let mv = mv.dim(#key, ::engine::typed::DimValue::dim_text(&self.#ident)); });
+                    moves.push(quote! { let mv = mv.dim(#key, __engine::typed::DimValue::dim_text(&self.#ident)); });
                     reads.push(quote! {
-                        #ident: ::engine::typed::__private::dim_req::<#inner>(#key, row.dim(#key))?,
+                        #ident: __engine::typed::__private::dim_req::<#inner>(#key, row.dim(#key))?,
                     });
                 }
                 let i = idx;
                 idx += 1;
                 if m.optional {
                     dim_values.push(quote! {
-                        out[#i] = self.#ident.as_ref().map(::engine::typed::DimValue::dim_text);
+                        out[#i] = self.#ident.as_ref().map(__engine::typed::DimValue::dim_text);
                     });
                     dim_reads.push(quote! {
-                        let #ident = <#inner as ::engine::typed::DimValue>::from_dim(#key, r.dims[#i].as_deref())?;
+                        let #ident = <#inner as __engine::typed::DimValue>::from_dim(#key, r.dims[#i].as_deref())?;
                     });
                 } else {
                     dim_values.push(quote! {
-                        out[#i] = ::core::option::Option::Some(::engine::typed::DimValue::dim_text(&self.#ident));
+                        out[#i] = ::core::option::Option::Some(__engine::typed::DimValue::dim_text(&self.#ident));
                     });
                     dim_reads.push(quote! {
-                        let #ident = ::engine::typed::__private::dim_req::<#inner>(#key, r.dims[#i].as_deref())?;
+                        let #ident = __engine::typed::__private::dim_req::<#inner>(#key, r.dims[#i].as_deref())?;
                     });
                 }
             }
@@ -594,15 +594,15 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             } => {
                 let label = &m.label;
                 let rc = builders.iter().map(Item::builder_call);
-                let src = quote! { ::engine::typed::__private::currency_source(#c) };
+                let src = quote! { __engine::typed::__private::currency_source(#c) };
                 def_parts.push(quote! {
-                    def = def.resource(#key, #label, ::engine::registers::ResourceKind::Amount) #(#rc)*
+                    def = def.resource(#key, #label, __engine::registers::ResourceKind::Amount) #(#rc)*
                         .currency_of(#src.key);
                 });
                 // The number only: the currency is the dimension.
                 moves.push(quote! { let mv = mv.amount(#key, self.#ident.amount()); });
                 reads.push(quote! {
-                    #ident: ::engine::typed::__private::res_cur(row, #key, #src, currencies)?,
+                    #ident: __engine::typed::__private::res_cur(row, #key, #src, currencies)?,
                 });
             }
             Role::Resource {
@@ -612,11 +612,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                 let label = &m.label;
                 let rc = builders.iter().map(Item::builder_call);
                 def_parts.push(quote! {
-                    def = def.resource(#key, #label, <#inner as ::engine::typed::ResourceValue>::KIND) #(#rc)*;
+                    def = def.resource(#key, #label, <#inner as __engine::typed::ResourceValue>::KIND) #(#rc)*;
                 });
-                moves.push(quote! { let mv = ::engine::typed::ResourceValue::put(&self.#ident, mv, #key); });
+                moves.push(quote! { let mv = __engine::typed::ResourceValue::put(&self.#ident, mv, #key); });
                 reads.push(quote! {
-                    #ident: <#inner as ::engine::typed::ResourceValue>::get(row, #key)?,
+                    #ident: <#inner as __engine::typed::ResourceValue>::get(row, #key)?,
                 });
             }
             Role::Attr { opts, presence } => {
@@ -639,23 +639,23 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
             Role::Flatten => {
                 def_parts.push(quote! {
-                    for f in <#inner as ::engine::typed::FieldSet>::field_metas() {
+                    for f in <#inner as __engine::typed::FieldSet>::field_metas() {
                         def = def.value(f);
                     }
                 });
                 value_writes.push(quote! {
-                    ::engine::typed::FieldSet::write(&self.#ident, &mut row);
+                    __engine::typed::FieldSet::write(&self.#ident, &mut row);
                 });
                 value_reads.push(quote! {
-                    let #ident = <#inner as ::engine::typed::FieldSet>::read_from(&row, &mut errors);
+                    let #ident = <#inner as __engine::typed::FieldSet>::read_from(&row, &mut errors);
                 });
             }
             Role::Rows { label } => {
                 value_writes.push(quote! {
-                    ::engine::typed::__private::write_value_rows::<#inner>(&mut row, #key, &self.#ident);
+                    __engine::typed::__private::write_value_rows::<#inner>(&mut row, #key, &self.#ident);
                 });
                 value_reads.push(quote! {
-                    let #ident = ::engine::typed::__private::read_value_rows::<#inner>(&row, #key, #label, &mut errors);
+                    let #ident = __engine::typed::__private::read_value_rows::<#inner>(&row, #key, #label, &mut errors);
                 });
             }
             Role::Value { opts, presence } => {
@@ -722,11 +722,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         return Ok(quote! {
             #common
 
-            impl ::engine::typed::InfoRecordValue for #name {
+            impl __engine::typed::InfoRecordValue for #name {
                 const CODE: &'static str = #code;
 
-                fn info_def() -> ::engine::info_meta::InfoRegisterDef {
-                    let mut def = ::engine::info_meta::InfoRegisterDef::new(#code, #label, #overlap, #class) #(#calls)*;
+                fn info_def() -> __engine::info_meta::InfoRegisterDef {
+                    let mut def = __engine::info_meta::InfoRegisterDef::new(#code, #label, #overlap, #class) #(#calls)*;
                     #(#def_parts)*
                     def
                 }
@@ -737,25 +737,25 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                     out
                 }
 
-                fn value(&self) -> ::engine::typed::__private::serde_json::Value {
-                    let mut row = ::engine::fields::Row::new();
+                fn value(&self) -> __engine::typed::__private::serde_json::Value {
+                    let mut row = __engine::fields::Row::new();
                     #(#value_writes)*
-                    ::engine::typed::__private::serde_json::Value::Object(row)
+                    __engine::typed::__private::serde_json::Value::Object(row)
                 }
 
                 #[allow(unused_mut)]
                 fn from_parts(
-                    r: &::engine::typed::InfoParts<'_>,
-                ) -> ::engine::error::Result<Self> {
+                    r: &__engine::typed::InfoParts<'_>,
+                ) -> __engine::error::Result<Self> {
                     #(#dim_reads)*
-                    let row = ::engine::typed::__private::value_row(r.value);
-                    let currencies = &::engine::typed::Currencies::none();
+                    let row = __engine::typed::__private::value_row(r.value);
+                    let currencies = &__engine::typed::Currencies::none();
                     let mut errors = ::std::vec::Vec::new();
                     #(#value_reads)*
                     let built = (|| ::core::option::Option::Some(#name {
                         #(#value_builds,)*
                     }))();
-                    ::engine::typed::__private::finish(built, errors)
+                    __engine::typed::__private::finish(built, errors)
                 }
             }
         });
@@ -766,12 +766,12 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         quote! {}
     } else {
         quote! {
-            let mut attrs = ::engine::fields::Row::new();
+            let mut attrs = __engine::fields::Row::new();
             #(#attr_writes)*
             let mv = if attrs.is_empty() {
                 mv
             } else {
-                mv.attrs(::engine::typed::__private::serde_json::Value::Object(attrs))
+                mv.attrs(__engine::typed::__private::serde_json::Value::Object(attrs))
             };
         }
     };
@@ -780,19 +780,19 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     } else {
         quote! {
             fn from_movement_in(
-                m: &::engine::registers::StoredMovement,
-                currencies: &::engine::typed::Currencies<'_>,
-            ) -> ::engine::error::Result<Self> {
-                let mut rec = <Self as ::engine::typed::RegisterRecord>::from_reg_row_in(&m.row, currencies)?;
-                let attrs = ::engine::typed::__private::value_row(
-                    m.attrs.as_ref().unwrap_or(&::engine::typed::__private::serde_json::Value::Null),
+                m: &__engine::registers::StoredMovement,
+                currencies: &__engine::typed::Currencies<'_>,
+            ) -> __engine::error::Result<Self> {
+                let mut rec = <Self as __engine::typed::RegisterRecord>::from_reg_row_in(&m.row, currencies)?;
+                let attrs = __engine::typed::__private::value_row(
+                    m.attrs.as_ref().unwrap_or(&__engine::typed::__private::serde_json::Value::Null),
                 );
                 let mut errors = ::std::vec::Vec::new();
                 {
                     let errors = &mut errors;
                     #(#attr_reads)*
                 }
-                ::engine::typed::__private::finish(::core::option::Option::Some(rec), errors)
+                __engine::typed::__private::finish(::core::option::Option::Some(rec), errors)
             }
         }
     };
@@ -803,32 +803,32 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         #common
 
-        impl ::engine::typed::RegisterRecord for #name {
+        impl __engine::typed::RegisterRecord for #name {
             const CODE: &'static str = #code;
 
             #[allow(unused_mut)]
-            fn register_def() -> ::engine::registers::RegisterDef {
-                let mut def = ::engine::registers::RegisterDef::#def_ctor(#code, #label);
+            fn register_def() -> __engine::registers::RegisterDef {
+                let mut def = __engine::registers::RegisterDef::#def_ctor(#code, #label);
                 #(#def_parts)*
                 def #(#calls)*
             }
 
-            fn movement(&self, sign: i8) -> ::engine::registers::RegMovement {
-                let mv = ::engine::registers::RegMovement::new(#code, sign);
+            fn movement(&self, sign: i8) -> __engine::registers::RegMovement {
+                let mv = __engine::registers::RegMovement::new(#code, sign);
                 #(#moves)*
                 #attrs_move
                 mv
             }
 
-            fn from_reg_row(row: &::engine::registers::RegRow) -> ::engine::error::Result<Self> {
-                <Self as ::engine::typed::RegisterRecord>::from_reg_row_in(row, &::engine::typed::Currencies::none())
+            fn from_reg_row(row: &__engine::registers::RegRow) -> __engine::error::Result<Self> {
+                <Self as __engine::typed::RegisterRecord>::from_reg_row_in(row, &__engine::typed::Currencies::none())
             }
 
             #[allow(unused_variables)]
             fn from_reg_row_in(
-                row: &::engine::registers::RegRow,
-                currencies: &::engine::typed::Currencies<'_>,
-            ) -> ::engine::error::Result<Self> {
+                row: &__engine::registers::RegRow,
+                currencies: &__engine::typed::Currencies<'_>,
+            ) -> __engine::error::Result<Self> {
                 ::core::result::Result::Ok(#name { #(#reads)* })
             }
 
@@ -846,8 +846,8 @@ fn info_class_of(e: &syn::Expr) -> syn::Result<TokenStream> {
         ));
     };
     match p.path.get_ident().map(ToString::to_string).as_deref() {
-        Some("closing_input") => Ok(quote! { ::engine::typed::DataClass::ClosingInput }),
-        Some("analytic") => Ok(quote! { ::engine::typed::DataClass::Analytic }),
+        Some("closing_input") => Ok(quote! { __engine::typed::DataClass::ClosingInput }),
+        Some("analytic") => Ok(quote! { __engine::typed::DataClass::Analytic }),
         _ => Err(syn::Error::new_spanned(
             e,
             "`class = closing_input` or `class = analytic`",
@@ -864,9 +864,9 @@ fn overlap_of(e: &syn::Expr) -> syn::Result<TokenStream> {
         ));
     };
     match p.path.get_ident().map(ToString::to_string).as_deref() {
-        Some("exclusive") => Ok(quote! { ::engine::info_meta::Overlap::Exclusive }),
+        Some("exclusive") => Ok(quote! { __engine::info_meta::Overlap::Exclusive }),
         Some("superseded_by_later") => {
-            Ok(quote! { ::engine::info_meta::Overlap::SupersededByLater })
+            Ok(quote! { __engine::info_meta::Overlap::SupersededByLater })
         }
         _ => Err(syn::Error::new_spanned(
             e,

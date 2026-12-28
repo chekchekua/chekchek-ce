@@ -2,17 +2,18 @@
 //! quarters [`OpeningQuarterLine`] and ЄСВ за себе by months [`OpeningEsvLine`]. The metadata of
 //! the form is generated from them.
 
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum};
+use module_sdk_ledger::kernel::Month;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum};
 
 use crate::model::status::EsvExemption;
 use crate::model::visibility::{for_fop, for_fop_groups_1_2, for_group_3};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Вступні дані єдиного податку».
     pub Opening = "fop.opening"
 );
-engine::typed_document!(Opening => header = OpeningHeader, tables = OpeningTables, totals = OpeningTotals);
+module_sdk_ledger::typed_document!(Opening => header = OpeningHeader, tables = OpeningTables, totals = OpeningTotals);
 
 /// A quarter of the year before the start of accounting.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,12 +30,12 @@ pub enum Quarter {
 
 impl Quarter {
     /// The last month of the quarter.
-    pub fn last_month(self) -> kernel::Month {
+    pub fn last_month(self) -> module_sdk_ledger::kernel::Month {
         match self {
-            Quarter::Q1 => kernel::Month::MARCH,
-            Quarter::Q2 => kernel::Month::JUNE,
-            Quarter::Q3 => kernel::Month::SEPTEMBER,
-            Quarter::Q4 => kernel::Month::DECEMBER,
+            Quarter::Q1 => Month::MARCH,
+            Quarter::Q2 => Month::JUNE,
+            Quarter::Q3 => Month::SEPTEMBER,
+            Quarter::Q4 => Month::DECEMBER,
         }
     }
 
@@ -58,7 +59,7 @@ pub struct OpeningHeader {
         computed,
         hint = "Визначається за датою документа — першим днем обліку в програмі",
         facet = "Податки",
-        meta = |f: engine::meta::FieldMeta| f.applies(for_group_3())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(for_group_3())
     )]
     pub prev_period: Option<String>,
     #[field(
@@ -90,7 +91,7 @@ pub struct OpeningHeader {
         hint = "Єдиний податок з доходу місяців кварталу початку обліку до старту, уже нарахований попередньою програмою (його внесено у вступний залишок 641 «Єдиний податок»). Закриття кварталу нарахує лише різницю, щоб податок не було нараховано вдруге (НП(С)БО 16 — витрати періоду, якому належать)",
         facet = "Податки",
         default,
-        meta = |f: engine::meta::FieldMeta| f.applies(for_group_3())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(for_group_3())
     )]
     pub start_quarter_single_tax: Amount,
     #[field(
@@ -98,27 +99,28 @@ pub struct OpeningHeader {
         hint = "Військовий збір з доходу місяців кварталу початку обліку до старту, уже внесений у вступний залишок 642",
         facet = "Податки",
         default,
-        meta = |f: engine::meta::FieldMeta| f.applies(for_group_3())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(for_group_3())
     )]
     pub start_quarter_military_levy: Amount,
     #[field(
         label = "Платник ЄСВ за себе з",
         hint = "Дата державної реєстрації ФОП, якщо вона в цьому році до початку обліку; інакше 1 січня. Місяць реєстрації — повний мінімальний внесок (п. 5 ч. 1 ст. 1, п. 3 ч. 1 ст. 7 Закону № 2464-VI). Порожньо — програма визначить за податковим статусом",
         facet = "ЄСВ за себе",
-        meta = |f: engine::meta::FieldMeta| f.applies(for_fop())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(for_fop())
     )]
     pub esv_from: Option<Date>,
     #[field(
         label = "Бази ЄСВ до початку обліку звірено",
         hint = "Позначте, коли бази й звільнення місяців звірено з поданою звітністю чи карткою платника: доти програма попереджає, що ЄСВ за ці місяці взято типовим — мінімальним",
         facet = "ЄСВ за себе",
-        meta = |f: engine::meta::FieldMeta| f.applies(for_fop())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(for_fop())
     )]
     pub esv_checked: bool,
 }
 
-/// Income of a quarter before the start of accounting. The labels are short: a column of amounts is
-/// 120 px wide, and both full names would be cut to the same «Дохід за ставк…»; the column hint
+/// Income of a quarter before the start of accounting. Both labels name the income (a bare
+/// «Ставка групи» invites the rate itself), and the first is one word: a column of amounts is
+/// 120 px wide, where two full names would be cut to the same «Дохід за ставк…». The column hint
 /// gives the full name.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct OpeningQuarterLine {
@@ -126,7 +128,7 @@ pub struct OpeningQuarterLine {
     pub quarter: Quarter,
     /// Texts by payer: [`super::texts::income`].
     #[field(
-        label = "Ставка групи",
+        label = "Дохід",
         hint = "Дохід кварталу за ставкою групи, грн",
         default,
         meta = super::texts::income
@@ -134,7 +136,7 @@ pub struct OpeningQuarterLine {
     pub income: Amount,
     /// Texts by payer: [`super::texts::income_excess`].
     #[field(
-        label = "Підвищена ставка",
+        label = "Дохід за підвищеною ставкою",
         hint = "Дохід кварталу за підвищеною ставкою, грн",
         default,
         meta = super::texts::income_excess

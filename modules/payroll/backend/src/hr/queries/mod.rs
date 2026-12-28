@@ -13,5 +13,6 @@ pub mod probation;
 mod sick_percent_check;
 pub mod staff_days;
 pub mod staffing;
+pub mod vacation_balances;
 pub mod vacation_rights;
 pub mod workers;

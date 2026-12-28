@@ -65,7 +65,7 @@ ClosingExtensions closingExtensionsOf(ActiveModules modules) =>
 /// The modules' additions to «Закриття періоду», merged. Reports of the page
 /// and of the modules are ordered by [ClosingReport.order] (stable: for the
 /// same order value, the page comes first, then the modules in
-/// `lib/modules.dart` order); a month's buttons follow module order.
+/// `edition/client/lib/modules.dart` order); a month's buttons follow module order.
 final class ClosingExtensions {
   ClosingExtensions(Iterable<ClosingExtension> extensions)
     : _extensions = List.unmodifiable(extensions);

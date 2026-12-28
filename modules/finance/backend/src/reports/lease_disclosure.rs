@@ -4,13 +4,14 @@
 
 use crate::model::norms::{LEASE_BAND_LONG_MONTHS, LEASE_BAND_SHORT_MONTHS};
 use chrono::Months;
-use engine::kinds::Organization;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Exact, FxRate, Rounding};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     FieldEnum, FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, ReportTotals,
 };
-use kernel::{Exact, Rounding};
 
 use super::read_params;
 use crate::domain::interest::monthly_rate;
@@ -91,12 +92,7 @@ impl Report for LeaseDisclosure {
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: DisclosureParams = read_params(params)?;
         let (org, date) = (p.org.id(), p.date);
-        // The bounds of the bands «до одного року» and «від одного до п'яти років» (НП(С)БО 14
-        // розд. V п. 1 пп. 2) are norms taken on the balance date.
-        // saturate: the last representable date has no months after it
-        let after = |months: u32| date.checked_add_months(Months::new(months)).unwrap_or(date);
-        let y1 = after(LEASE_BAND_SHORT_MONTHS.on(ctx, date)?);
-        let y5 = after(LEASE_BAND_LONG_MONTHS.on(ctx, date)?);
+        let bounds = BandBounds::on(ctx, date)?;
         let mut r = ReportResult::new(
             "Розкриття інформації про оренду",
             format!(
@@ -106,56 +102,14 @@ impl Report for LeaseDisclosure {
             DisclosureRow::columns(),
         );
         let f = DisclosureRow::F;
-        let (mut tp, mut tv) = (Amount::ZERO, Amount::ZERO);
+        let (mut payments, mut present_value) = (Amount::ZERO, Amount::ZERO);
         let mut foreign: Vec<String> = Vec::new();
         for c in contract::of_org(ctx, &org)? {
             if c.kind != FinKind::LeaseInFinance {
                 continue;
             }
-            let at = At::end_of(date);
-            let tl = Timeline::load(ctx, &c, at)?;
-            // НП(С)БО 14 розд. V п. 1 пп. 2: the payments and their present value «на дату
-            // балансу», by term. The k-th payment after the date is discounted by (1 + i)^k at the
-            // implicit monthly rate to the start of the interest period the date falls in, then
-            // grown to the date by (1 + i × e/D), where e/D is the share of the period passed, as
-            // interest for part of a period is accrued (`Timeline::period_target`); on a payment
-            // day nothing is grown. The present value of the last band takes the rest of the
-            // liability at the date (the principal with the interest accrued up to it, including
-            // interest that the month closing has not posted yet), so the bands add up to the
-            // balance sheet (531, 611 and 684) to the kopeck (absorbing the rounding of the
-            // schedule and of the accrual).
-            let i = monthly_rate(c.terms.rate);
-            let principal = debt(ctx, &c, DebtPart::Principal, at)?.owed();
-            let interest = debt(ctx, &c, DebtPart::Interest, at)?.owed();
-            let unaccrued: Amount = accrual::pending(ctx, &c, &tl, date, at)?
-                .iter()
-                .map(|p| p.amount)
-                .sum();
-            let carrying = principal
-                .checked_add(interest)?
-                .checked_add(c.cur(unaccrued))?;
-            let mut bands: Vec<(Band, Amount, Exact)> = Vec::new();
-            let one = Exact::from(Amount::from_int(1));
-            let mut factor = one + i * elapsed_share(&tl, date)?;
-            for row in tl.rows.iter().filter(|row| row.date > date) {
-                // saturate: the divisor 1 + i is positive
-                factor = factor.checked_div(one + i).unwrap_or(Exact::ZERO);
-                let band = if row.date <= y1 {
-                    Band::UpToOneYear
-                } else if row.date <= y5 {
-                    Band::OneToFiveYears
-                } else {
-                    Band::OverFiveYears
-                };
-                let value = Exact::from(row.total) * factor;
-                match bands.last_mut() {
-                    Some(b) if b.0 == band => {
-                        b.1 += row.total;
-                        b.2 += value;
-                    }
-                    _ => bands.push((band, row.total, value)),
-                }
-            }
+            let lease = Lease::load(ctx, &c, date)?;
+            let bands = lease.bands(&bounds)?;
             // The notes are in hryvnias (Закон № 996-XIV ст. 5; НП(С)БО 1 розд. II п. 1). A lease
             // liability in a foreign currency is a monetary item, so its payments and present value
             // are shown at the NBU rate of the balance date (НП(С)БО 21 п. 7 пп. «а»), never added
@@ -175,28 +129,17 @@ impl Report for LeaseDisclosure {
                         .replace('.', ",")
                 ));
             }
-            let carrying = fx.convert(carrying)?;
-            let n = bands.len();
-            let mut so_far = Amount::ZERO;
-            for (k, (band, pay, raw)) in bands.into_iter().enumerate() {
-                let pay = fx.convert(c.cur(pay))?;
-                let pv = if k + 1 == n && carrying.is_positive() {
-                    carrying - so_far
-                } else {
-                    // Rounded once, after the conversion.
-                    (raw * Exact::from(fx.rate())).round(Rounding::Kopeck)
-                };
-                so_far += pv;
-                tp += pay;
-                tv += pv;
+            for shown in lease.in_hryvnias(bands, fx)? {
+                payments += shown.payments;
+                present_value += shown.present_value;
                 r.rows.push(
                     ReportRow::new(0)
                         .cell(f.contract.name(), &c.name)
-                        .cell(f.band.name(), band.code())
-                        .cell(f.band_label.name(), band.label())
-                        .amount(f.payments.name(), pay)
-                        .amount(f.present_value.name(), pv)
-                        .amount(f.finance_cost.name(), pay - pv),
+                        .cell(f.band.name(), shown.band.code())
+                        .cell(f.band_label.name(), shown.band.label())
+                        .amount(f.payments.name(), shown.payments)
+                        .amount(f.present_value.name(), shown.present_value)
+                        .amount(f.finance_cost.name(), shown.payments - shown.present_value),
                 );
             }
         }
@@ -211,11 +154,142 @@ impl Report for LeaseDisclosure {
             ));
         }
         r.set_totals(&DisclosureTotals {
-            payments: tp,
-            present_value: tv,
-            finance_cost: tp - tv,
+            payments,
+            present_value,
+            finance_cost: payments - present_value,
         });
         Ok(r)
+    }
+}
+
+/// The last days of the bands «до одного року» and «від одного до п'яти років» (НП(С)БО 14 розд. V
+/// п. 1 пп. 2), norms taken on the balance date.
+struct BandBounds {
+    short: Date,
+    long: Date,
+}
+
+impl BandBounds {
+    fn on(ctx: &ReadCtx<'_>, date: Date) -> Result<BandBounds> {
+        // saturate: the last representable date has no months after it
+        let after = |months: u32| date.checked_add_months(Months::new(months)).unwrap_or(date);
+        Ok(BandBounds {
+            short: after(LEASE_BAND_SHORT_MONTHS.on(ctx, date)?),
+            long: after(LEASE_BAND_LONG_MONTHS.on(ctx, date)?),
+        })
+    }
+
+    fn of(&self, payment: Date) -> Band {
+        if payment <= self.short {
+            Band::UpToOneYear
+        } else if payment <= self.long {
+            Band::OneToFiveYears
+        } else {
+            Band::OverFiveYears
+        }
+    }
+}
+
+/// The payments of a lease in a band and their present value, in the currency of the contract; the
+/// present value is not rounded.
+struct BandValue {
+    band: Band,
+    payments: Amount,
+    present_value: Exact,
+}
+
+/// The same in hryvnias, as the row shows it.
+struct ShownBand {
+    band: Band,
+    payments: Amount,
+    present_value: Amount,
+}
+
+/// A finance lease on the balance date.
+struct Lease<'a> {
+    contract: &'a contract::FinContract,
+    date: Date,
+    timeline: Timeline,
+    /// The liability on the date: the principal with the interest accrued up to it, including the
+    /// interest that the month closing has not posted yet.
+    carrying: CurAmount,
+}
+
+impl<'a> Lease<'a> {
+    fn load(ctx: &ReadCtx<'_>, c: &'a contract::FinContract, date: Date) -> Result<Lease<'a>> {
+        let at = At::end_of(date);
+        let timeline = Timeline::load(ctx, c, at)?;
+        let principal = debt(ctx, c, DebtPart::Principal, at)?.owed();
+        let interest = debt(ctx, c, DebtPart::Interest, at)?.owed();
+        let unaccrued: Amount = accrual::pending(ctx, c, &timeline, date, at)?
+            .iter()
+            .map(|p| p.amount)
+            .sum();
+        let carrying = principal
+            .checked_add(interest)?
+            .checked_add(c.cur(unaccrued))?;
+        Ok(Lease {
+            contract: c,
+            date,
+            timeline,
+            carrying,
+        })
+    }
+
+    /// НП(С)БО 14 розд. V п. 1 пп. 2: the payments and their present value «на дату балансу», by
+    /// term. The k-th payment after the date is discounted by (1 + i)^k at the implicit monthly rate
+    /// to the start of the interest period the date falls in, then grown to the date by
+    /// (1 + i × e/D), where e/D is the share of the period passed, as interest for part of a period
+    /// is accrued (`Timeline::period_target`); on a payment day nothing is grown.
+    fn bands(&self, bounds: &BandBounds) -> Result<Vec<BandValue>> {
+        let monthly = monthly_rate(self.contract.terms.rate);
+        let one = Exact::from(Amount::from_int(1));
+        let mut factor = one + monthly * elapsed_share(&self.timeline, self.date)?;
+        let mut bands: Vec<BandValue> = Vec::new();
+        for row in self.timeline.rows.iter().filter(|r| r.date > self.date) {
+            factor = factor.checked_div(one + monthly).ok_or_else(|| {
+                Error::internal("розкриття оренди: коефіцієнт дисконтування платежу")
+            })?;
+            let band = bounds.of(row.date);
+            let value = Exact::from(row.total) * factor;
+            match bands.last_mut() {
+                Some(last) if last.band == band => {
+                    last.payments += row.total;
+                    last.present_value += value;
+                }
+                _ => bands.push(BandValue {
+                    band,
+                    payments: row.total,
+                    present_value: value,
+                }),
+            }
+        }
+        Ok(bands)
+    }
+
+    /// The bands at the rate of the balance date. The present value of the last band takes the rest
+    /// of the liability at the date, so the bands add up to the balance sheet (531, 611 and 684) to
+    /// the kopeck (absorbing the rounding of the schedule and of the accrual).
+    fn in_hryvnias(&self, bands: Vec<BandValue>, fx: FxRate) -> Result<Vec<ShownBand>> {
+        let carrying = fx.convert(self.carrying)?;
+        let count = bands.len();
+        let mut shown = Vec::with_capacity(count);
+        let mut before = Amount::ZERO;
+        for (k, value) in bands.into_iter().enumerate() {
+            let present_value = if k + 1 == count && carrying.is_positive() {
+                carrying - before
+            } else {
+                // Rounded once, after the conversion.
+                (value.present_value * Exact::from(fx.rate())).round(Rounding::Kopeck)
+            };
+            before += present_value;
+            shown.push(ShownBand {
+                band: value.band,
+                payments: fx.convert(self.contract.cur(value.payments))?,
+                present_value,
+            });
+        }
+        Ok(shown)
     }
 }
 

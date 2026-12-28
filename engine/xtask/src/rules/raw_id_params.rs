@@ -5,7 +5,7 @@
 //! `Option<AnyDocRef>`). Every such signature in `engine` and `mod-*` is a violation (the target is
 //! zero in all the code).
 
-use super::{Gate, Pending, Rule, Violation, Z2, signatures, type_is};
+use super::{Gate, Pending, Rule, Violation, signatures, type_is};
 use crate::workspace::Input;
 
 pub const RULE: Rule = Rule {
@@ -17,10 +17,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[Pending::zone(
-    "engine/crates/engine/src/platform/ledger/",
-    Z2,
-)];
+const PENDING: &[Pending] = &[];
 
 pub fn run(input: &Input) -> Vec<Violation> {
     let mut out = Vec::new();

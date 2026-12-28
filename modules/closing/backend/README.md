@@ -2,11 +2,11 @@
 
 Обліковий модуль. Кроки закриття, які не є спільними для всіх ділянок: податок на прибуток (квартал або рік, декларація J0100130), податок на виведений капітал резидента Дія Сіті, резерв сумнівних боргів, відстрочені податки, річні перекласифікації й розподіл загальновиробничих витрат, коли модуля виробництва немає.
 
-Сам механізм закриття — документ `month_closing`, порядок кроків, звіт про вплив змін і загальні кроки — належить рушію (`engine::closing`). Фінансова звітність — модуль `mod-statements`.
+Сам механізм закриття — документ `month_closing`, порядок кроків, звіт про вплив змін і загальні кроки — належить рушію (`module_sdk_ledger::closing`). Фінансова звітність — модуль `mod-statements`.
 
-- **Залежить від:** `engine`, `kernel`, `print`, `regforms`; від інших модулів — ні.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
 - **Точки розширення:** потребує `IncomeStatementTotals` (надає `mod-statements`); використовує, якщо є, `AssetTaxes`, `VatReturn`, `DebtSettlement`, `DividendPayments`, `OverheadDistributor`; надає `ProfitTaxReturn`.
-- **Довідка:** `engine/docs/help/13-profit-tax.md`, `14-closing.md`, `26-diia-city.md`.
+- **Довідка:** `modules/closing/docs/help/13-profit-tax.md`, `14-closing.md`, `26-diia-city.md`.
 
 ## Що реєструє
 
@@ -18,7 +18,7 @@
 | Форми ДПС | `J0100130` з додатками |
 | Регістр | `closing.capital_withdrawal_tax` і правило його відповідності книзі |
 | Розділ облікової політики | `closing` |
-| Методи RPC | `profitTax.taxLoss.get` / `.set`, `profitTax.declaration.get`, `profitTax.regime.get`, `profitTax.priorYearIncome.set`, `profitTax.capitalWithdrawalTax.get` |
+| Методи RPC | `profitTax.taxLoss.get` / `.set`, `profitTax.otherDifferences.get` / `.set`, `profitTax.declaration.get`, `profitTax.regime.get`, `profitTax.priorYearIncome.set`, `profitTax.capitalWithdrawalTax.get` |
 
 Ще модуль дає друковану форму документа рушія `month_closing` і екран форм ДПС розділу «Закриття».
 

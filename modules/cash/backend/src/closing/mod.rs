@@ -5,7 +5,7 @@ pub mod cash_control;
 
 pub use cash_control::{CashControl, MONEY_DOC_TYPES};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the closing step.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

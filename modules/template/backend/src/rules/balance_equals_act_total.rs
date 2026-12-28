@@ -6,8 +6,8 @@
 //! of the program (1008). Only the module's documents are judged (the total of the opening balances
 //! is not a sum of an act).
 
-use engine::invariants::{CheckCtx, Compare, DocTotalsMirror, Total, TotalsBreach};
-use engine::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
+use module_sdk_ledger::invariants::{CheckCtx, Compare, DocTotalsMirror, Total, TotalsBreach};
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
 
 use super::SINCE;
 use crate::documents::template_operation::{OperationTotals, TEMPLATE_OPERATION};
@@ -23,7 +23,7 @@ pub const VIOLATION_TEST: &str = "modules/template/backend/tests/it/rules.rs::mo
 
 /// The acts of the module: the total of another document (the opening balances) is not a sum
 /// of an act.
-fn an_act(ctx: &CheckCtx<'_>, doc: &RecorderData) -> engine::Result<bool> {
+fn an_act(ctx: &CheckCtx<'_>, doc: &RecorderData) -> module_sdk_ledger::Result<bool> {
     Ok(ctx
         .read
         .app()

@@ -3,15 +3,15 @@
 //! present value and the fair value; НП(С)БО 14 розд. II п. 1).
 
 use crate::documents::lease_recognition::RecognitionDoc;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::model::{contract, terms};
 use crate::queries::lease_measure::{LeaseMeasure, lease_measure};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct LeaseMeasureInput {
         contract: ["uuid"],
@@ -33,15 +33,19 @@ impl Query for LeaseCalculate {
         &[("contract", "Договір"), ("terms", "Умови договору")];
     /// No such contract (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = LeaseMeasureInput;
     type Output = LeaseMeasure;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: LeaseMeasureInput, ctx: &engine::ReadCtx<'_>) -> Result<LeaseMeasure> {
+    fn execute(
+        &self,
+        input: LeaseMeasureInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<LeaseMeasure> {
         let terms = match (input.contract.as_deref(), input.terms.as_ref()) {
             (Some(id), _) => contract::required(ctx, id)?.terms,
             (None, Some(row)) => terms::from_params(ctx, row)?,

@@ -3,24 +3,27 @@
 //! ([`portions`]), and the 4ДФ rows of individual participants ([`person_income_rows`], the port
 //! «Доходи фізичних осіб»).
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::typed::TypedRow;
 use std::collections::BTreeMap;
 
 use chrono::Datelike;
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::norms::Norm;
-use engine::notice::Notice;
-use engine::ports::{DividendPayment, DividendProfit, PersonIncomeRow, ProfitPeriod};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use kernel::{Percent, Year};
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kernel::{Percent, Year};
+use module_sdk_ledger::norms::Norm;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{DividendPayment, DividendProfit, PersonIncomeRow, ProfitPeriod};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 use crate::documents::dividends_accrual::{
     DividendsAccrual, DividendsHeader, DividendsHeaderDraft, DividendsTables,
 };
-use crate::domain::dividends::{
-    FULL_YEARS_IN_SPECIAL_STATUS, Line, Pay, Portion, allocate, exemption_years,
-};
+use crate::domain::dividends::{FULL_YEARS_IN_SPECIAL_STATUS, exemption_years};
+use crate::domain::payouts::{Line, Pay, Portion, allocate};
+use crate::print::common::or_blank;
 use crate::rules::notices::FinanceNotice;
 
 /// Code of the document «Нарахування дивідендів».
@@ -31,9 +34,9 @@ pub const PDFO_RATE_NORM: &str = "finance.dividends_pdfo_rate";
 /// Norm of the legislation: ПДФО from the dividends of a non-payer of the profit tax (пп. 167.5.4).
 pub const PDFO_RATE_NON_PAYER_NORM: &str = "finance.dividends_pdfo_rate_non_payer";
 /// The account of the dividends accrued (Інструкція № 291 субрах. 671).
-pub const DIVIDENDS_ACCOUNT: &str = engine::acc::DIVIDENDS_PAYABLE.code();
+pub const DIVIDENDS_ACCOUNT: &str = module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code();
 /// The money accounts (a payment of dividends Дт 671 Кт 30 / 31 / 33).
-const MONEY: &[&str] = &[
+pub(crate) const MONEY: &[&str] = &[
     acc::CASH.code(),
     acc::BANK_ACCOUNTS.code(),
     acc::OTHER_FUNDS.code(),
@@ -50,7 +53,7 @@ pub fn is_individual(kind: CounterpartyKind) -> bool {
 /// is an error naming the card, not a default of legal entity, because the tax on dividends depends
 /// on it (пп. 170.5.2 ПКУ).
 pub fn kind_of_card(item: &CatalogItem) -> Result<CounterpartyKind> {
-    engine::typed::TypedRow::read(&item.data, CounterpartyData::F.kind)?.ok_or_else(|| {
+    TypedRow::read(&item.data, CounterpartyData::F.kind)?.ok_or_else(|| {
         Error::field(
             CounterpartyData::F.kind.name(),
             format!(
@@ -77,11 +80,14 @@ impl Rates {
 }
 
 /// The norm kind for a rate stored as a fraction (`0.05` is 5 %), the same as the core rates use.
-const RATE_KIND: engine::norms::NormKind = engine::norms::keys::MILITARY_LEVY_RATE.def().kind;
+const RATE_KIND: module_sdk_ledger::norms::NormKind =
+    module_sdk_ledger::norms::keys::MILITARY_LEVY_RATE
+        .def()
+        .kind;
 
 /// The ПДФО rate on dividends from a payer of the profit tax, stored as a fraction (`0.05` is 5 %;
 /// пп. 167.5.2 ПКУ). A norm of this module, with versions in `norms/finance.yaml`.
-const PDFO_RATE: Norm<Percent> = Norm::rate(engine::norms::keys::def(
+const PDFO_RATE: Norm<Percent> = Norm::rate(module_sdk_ledger::norms::keys::def(
     PDFO_RATE_NORM,
     "Ставка ПДФО з дивідендів платника податку на прибуток",
     RATE_KIND,
@@ -89,7 +95,7 @@ const PDFO_RATE: Norm<Percent> = Norm::rate(engine::norms::keys::def(
 ));
 
 /// The rate of ПДФО from the dividends of a non-payer of the profit tax (пп. 167.5.4 ПКУ).
-const PDFO_RATE_NON_PAYER: Norm<Percent> = Norm::rate(engine::norms::keys::def(
+const PDFO_RATE_NON_PAYER: Norm<Percent> = Norm::rate(module_sdk_ledger::norms::keys::def(
     PDFO_RATE_NON_PAYER_NORM,
     "Ставка ПДФО з дивідендів неплатника податку на прибуток",
     RATE_KIND,
@@ -103,7 +109,12 @@ const PDFO_RATE_NON_PAYER: Norm<Percent> = Norm::rate(engine::norms::keys::def(
 /// підрозд. 10 розд. XX). The rates are dated norms (`norms/finance.yaml`: for a non-payer 20 % in
 /// 2015, 18 % in 2016, 9 % from 01.01.2017). A date without a version is the error «Норму «…» на …
 /// не задано», never a zero rate that withholds nothing.
-pub fn rates(ctx: &dyn engine::BoundedReads, org: &Id, date: Date, exempt: bool) -> Result<Rates> {
+pub fn rates(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    date: Date,
+    exempt: bool,
+) -> Result<Rates> {
     if exempt {
         return Ok(Rates::NONE);
     }
@@ -115,7 +126,7 @@ pub fn rates(ctx: &dyn engine::BoundedReads, org: &Id, date: Date, exempt: bool)
     };
     // The military levy exists from 03.08.2014 (п. 16¹ підрозд. 10 розд. XX ПКУ, Закон № 1621-VII);
     // before that date the norm is not in force, so there is no levy.
-    let military_levy = match engine::norms::keys::MILITARY_LEVY_RATE.on(ctx, date)? {
+    let military_levy = match keys::MILITARY_LEVY_RATE.on(ctx, date)? {
         Some(rate) => rate,
         None => Percent::ZERO,
     };
@@ -129,14 +140,18 @@ pub fn rates(ctx: &dyn engine::BoundedReads, org: &Id, date: Date, exempt: bool)
 /// withdrawn capital) on `date` (`TaxRegime::special_resident`). It is not in the quarter after the
 /// loss of the status is recorded: the emitter «є резидентом» no longer (пп. 170.5.5 ПКУ, ч. 3
 /// ст. 4 Закону № 1667-IX).
-pub fn special_on(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<bool> {
+pub fn special_on(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, date: Date) -> Result<bool> {
     Ok(ctx.tax_regime(org, date)?.special_resident())
 }
 
 /// The first day of the uninterrupted period of special conditions in force on `date` (the date of
 /// the record that turned them on); `None` if the organization is not on the special conditions on
 /// `date`.
-pub fn special_since(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Option<Date>> {
+pub fn special_since(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    date: Date,
+) -> Result<Option<Date>> {
     let mut history: Vec<Date> = ctx
         .diia_city_history(org)?
         .into_iter()
@@ -168,7 +183,7 @@ fn calendar_year(y: i32) -> Result<Year> {
 /// conditions: «не була» if the period in force on `date` starts after the year, «не повний рік» if
 /// it starts within the year. Includes the start date.
 fn not_special_year_text(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     y: i32,
     date: Date,
@@ -191,7 +206,11 @@ fn not_special_year_text(
 
 /// Whether the organization is a payer on the special conditions for the whole calendar year `y`:
 /// on 1 January and at every status record dated within the year.
-pub fn special_all_year(ctx: &dyn engine::BoundedReads, org: &Id, y: i32) -> Result<bool> {
+pub fn special_all_year(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    y: i32,
+) -> Result<bool> {
     let year = calendar_year(y)?;
     let (first, last) = (year.first_day(), year.last_day());
     if !special_on(ctx, org, first)? {
@@ -224,7 +243,7 @@ pub struct Exemption {
 /// / 31 / 33 in the books) disqualifies the exemption. Payments made before the program kept the
 /// books are unknown, so the document has the option «застосувати / не застосовувати».
 pub fn exemption_170_5_5(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<Exemption> {
@@ -243,7 +262,7 @@ pub enum StatusCheck {
 
 /// [`exemption_170_5_5`] up to the payments of the two years.
 pub fn exemption_by_status(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<StatusCheck> {
@@ -275,7 +294,7 @@ pub fn exemption_by_status(
 
 /// The part of [`exemption_170_5_5`] the payments of the years `y1`, `y2` decide.
 fn exemption_by_payments(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     y1: i32,
     y2: i32,
@@ -301,7 +320,7 @@ fn exemption_by_payments(
 
 /// The date of the first payment of dividends (Дт 671 Кт 30 / 31 / 33) dated `from..=to`.
 fn paid_between(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -325,8 +344,8 @@ fn is_payment(chart: &Chart, g: &GlEntry) -> bool {
 /// Whether the document `payment` of `org` pays dividends, judged by its own entries (read by its
 /// key).
 pub fn pays(
-    ctx: &dyn engine::BoundedReads,
-    org: engine::typed::Ref<engine::kinds::Organization>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Organization>,
     payment: &Id,
 ) -> Result<bool> {
     let org = org.id();
@@ -339,7 +358,7 @@ pub fn pays(
 
 /// The payments of dividends of `org` dated up to `to` (from `from`, when given), in date order.
 fn payments(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     from: Option<Date>,
     to: Date,
@@ -360,8 +379,9 @@ fn payments(
         out.push(Pay {
             payment: e.recorder_id,
             date: e.moment.date,
-            counterparty: g.dr_sub[0].clone().filter(|s| !s.is_empty()),
+            key: g.dr_sub[0].clone().filter(|s| !s.is_empty()),
             net: g.amount,
+            uah: g.amount,
         });
     }
     out.sort_by_key(|p| p.date);
@@ -388,15 +408,18 @@ fn lines(ctx: &dyn PostingReads, org: &Id, to: Date) -> Result<Vec<Line>> {
             let Some(amount) = r.amount.filter(|a| a.is_positive()) else {
                 continue;
             };
+            // saturate: a blank PDFO in a posted row means none was withheld
+            let pdfo = r.pdfo.unwrap_or_default();
+            // saturate: a blank military levy in a posted row means none was withheld
+            let military_levy = r.military_levy.unwrap_or_default();
             out.push(Line {
                 doc: d.id,
                 date: d.date,
-                counterparty: cp.id().to_string(),
-                amount,
-                // saturate: a blank PDFO in a posted row means none was withheld
-                pdfo: r.pdfo.unwrap_or_default(),
-                // saturate: a blank military levy in a posted row means none was withheld
-                military_levy: r.military_levy.unwrap_or_default(),
+                key: cp.id().to_string(),
+                net: amount - pdfo - military_levy,
+                gross: amount,
+                pdfo,
+                military_levy,
             });
         }
     }
@@ -411,17 +434,17 @@ pub fn decision_rows(
     ctx: &dyn PostingReads,
     org: &Id,
     to: Date,
-) -> Result<Vec<engine::ports::DividendDecisionRow>> {
+) -> Result<Vec<module_sdk_ledger::ports::DividendDecisionRow>> {
     let mut out = Vec::new();
     for l in lines(ctx, org, to)? {
-        let Some(counterparty) = engine::stored_id(Some(&l.counterparty), PARTICIPANT)? else {
+        let Some(counterparty) = module_sdk_ledger::stored_id(Some(&l.key), PARTICIPANT)? else {
             continue;
         };
-        out.push(engine::ports::DividendDecisionRow {
+        out.push(module_sdk_ledger::ports::DividendDecisionRow {
             decision: l.doc,
             date: l.date,
             counterparty,
-            amount: l.amount,
+            amount: l.gross,
         });
     }
     Ok(out)
@@ -453,7 +476,7 @@ pub fn dividend_payments(
             continue;
         }
         let what = "аналітика «Учасник» проводки";
-        let counterparty = engine::stored_id(p.counterparty.as_deref(), what)?;
+        let counterparty = module_sdk_ledger::stored_id(p.key.as_deref(), what)?;
         let at = out.iter().position(|e| {
             (e.date, e.payment, e.counterparty, e.decision)
                 == (p.date, p.payment, counterparty, p.doc)
@@ -479,6 +502,13 @@ pub fn dividend_payments(
     Ok(out)
 }
 
+/// The РНОКПП of an individual for annex 4ДФ; a card without one gives a blank, and the 4ДФ names the
+/// person in its notice.
+pub fn rnokpp_of(card: &CatalogItem) -> Result<String> {
+    let code = card.data_draft::<CounterpartyData>().strict()?.edrpou;
+    Ok(or_blank(code))
+}
+
 /// The annex 4ДФ rows of individual participants for a month: dividends accrued by the month's
 /// documents (графи 3а, 4а, 5а) and paid in the month (графи 3, 4, 5), under ознака доходу 109
 /// (дод. 2 Порядку № 4, «Дохід у вигляді дивідендів …», ПКУ пп. 164.2.8). By ДПС practice this also
@@ -494,18 +524,9 @@ pub fn person_income_rows(
         if let Some(v) = kinds.get(cp) {
             return Ok(v.clone());
         }
-        let v = match engine::stored_id(Some(cp), PARTICIPANT)? {
+        let v = match module_sdk_ledger::stored_id(Some(cp), PARTICIPANT)? {
             Some(id) => match ctx.catalog_item_opt(&id)? {
-                Some(c) => Some((
-                    is_individual(kind_of_card(&c)?),
-                    c.data_draft::<CounterpartyData>()
-                        .strict()?
-                        .edrpou
-                        // saturate: an individual without a РНОКПП gets a blank one; the document
-                        // check reports it
-                        .unwrap_or_default(),
-                    id,
-                )),
+                Some(c) => Some((is_individual(kind_of_card(&c)?), rnokpp_of(&c)?, id)),
                 None => None,
             },
             None => None,
@@ -517,11 +538,11 @@ pub fn person_income_rows(
         if !period.contains(l.date) {
             continue;
         }
-        let Some((true, rnokpp, id)) = person(&l.counterparty)? else {
+        let Some((true, rnokpp, id)) = person(&l.key)? else {
             continue;
         };
-        let r = income_row(&mut rows, &l.counterparty, id, rnokpp);
-        r.accrued += l.amount;
+        let r = income_row(&mut rows, &l.key, id, rnokpp);
+        r.accrued += l.gross;
         r.pdfo_accrued += l.pdfo;
         r.ml_accrued += l.military_levy;
         r.document.get_or_insert(l.doc);
@@ -530,7 +551,7 @@ pub fn person_income_rows(
         if !period.contains(p.date) || p.doc.is_none() {
             continue;
         }
-        let Some(cp) = &p.counterparty else { continue };
+        let Some(cp) = &p.key else { continue };
         let Some((true, rnokpp, id)) = person(cp)? else {
             continue;
         };
@@ -574,7 +595,7 @@ fn paid_outside(h: &DividendsHeaderDraft) -> Amount {
 }
 
 /// The posted decisions «Нарахування дивідендів» of `org`, in date order.
-fn decisions(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<Document>> {
+fn decisions(ctx: &dyn module_sdk_ledger::PostingReads, org: &Id) -> Result<Vec<Document>> {
     ctx.all_documents(&DocFilter {
         org: Some(*org),
         types: Some(vec![DividendsAccrual::CODE.to_string()]),
@@ -585,7 +606,7 @@ fn decisions(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<Document>> 
 }
 
 /// What the posted decisions say of the profit they distribute (the port `DividendPayments`).
-pub fn profits(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<DividendProfit>> {
+pub fn profits(ctx: &dyn module_sdk_ledger::PostingReads, org: &Id) -> Result<Vec<DividendProfit>> {
     let mut out = Vec::new();
     for d in decisions(ctx, org)? {
         let h = DividendsHeader::read_draft(&d.header).strict()?;
@@ -610,7 +631,7 @@ pub fn profits(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<DividendP
 
 /// The other posted decisions on the profit of `period` (not the decision `this`).
 fn same_period(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     this: &Document,
     period: ProfitPeriod,
 ) -> Result<Vec<(Document, DividendsHeaderDraft)>> {
@@ -640,7 +661,7 @@ fn same_period(
 /// decisions on the profit of `period` (from the first that has the object), for a decision that
 /// leaves them blank.
 pub fn same_profit_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     this: &Document,
     period: ProfitPeriod,
 ) -> Result<Option<(Amount, Amount)>> {
@@ -700,7 +721,11 @@ pub fn profit_facts_conflicts(
 
 /// Some part of the calendar year `y` on the special conditions (a record of the status dated in
 /// the year that turns them on, or the special conditions on 31 December).
-fn special_some_of_year(ctx: &dyn engine::BoundedReads, org: &Id, y: i32) -> Result<bool> {
+fn special_some_of_year(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    y: i32,
+) -> Result<bool> {
     let year = calendar_year(y)?;
     if special_on(ctx, org, year.last_day())? {
         return Ok(true);
@@ -725,7 +750,7 @@ fn special_some_of_year(ctx: &dyn engine::BoundedReads, org: &Id, y: i32) -> Res
 /// dividends from the profit of the part on the general conditions are reduced, and the decision
 /// states how much (a provisional decision).
 pub fn profit_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     h: &DividendsHeaderDraft,
@@ -768,7 +793,6 @@ pub fn profit_warnings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::TypedRow as _;
 
     fn card(kind: Option<CounterpartyKind>) -> CatalogItem {
         let mut data = Row::new();
@@ -777,7 +801,10 @@ mod tests {
         }
         CatalogItem {
             data,
-            ..CatalogItem::new(engine::kinds::Counterparty::CODE, "ТОВ «Учасник»")
+            ..CatalogItem::new(
+                module_sdk_ledger::kinds::Counterparty::CODE,
+                "ТОВ «Учасник»",
+            )
         }
     }
 

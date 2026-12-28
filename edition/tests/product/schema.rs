@@ -13,7 +13,8 @@
 //! * Every generated migration has its text: `SCHEMA_UPDATE=1` writes a missing one.
 //! * The keys of the stored JSON and the values of its lists (`engine/schema/e9.keys.txt`) follow
 //!   the declarations until the freeze. After it, they are **only added to**: a body written by an
-//!   earlier release is read by its keys.
+//!   earlier release is read by its keys. A key may leave the declarations only by the list
+//!   `engine/schema/e9.retired-keys.txt`, which names the seeder that moves what it held.
 //!
 //! ```text
 //! cargo test -p edition-community --test product -- schema::
@@ -130,6 +131,11 @@ fn every_generated_migration_has_its_text() {
 /// a list of values is a line too (`… kind=BANK`).
 const KEYS: &str = "engine/crates/engine/schema/e9.keys.txt";
 
+/// The keys taken out of the declarations after the freeze, one line each: the key of [`KEYS`], the
+/// seeder that moves what the stored bodies hold under it to a field that stays, and the version
+/// that has no such key, separated by tabs.
+const RETIRED: &str = "engine/crates/engine/schema/e9.retired-keys.txt";
+
 fn field_lines(out: &mut BTreeSet<String>, place: &str, fields: &[FieldMeta]) {
     for f in fields {
         out.insert(format!("{place}{}", f.name));
@@ -193,13 +199,64 @@ fn stored_keys(app: &engine::App) -> BTreeSet<String> {
     out
 }
 
-/// A key or a value, once stored, stays: after the freeze no line of the list is ever lost. A
-/// renamed key is a new key (the old one is still read), unless a migration rewrites the bodies and
-/// takes the line out of the list. `SCHEMA_UPDATE=1` writes the list before the freeze and adds the
-/// new lines after it.
+/// The keys the list [`RETIRED`] lets go and what is wrong with it: a key that no release has
+/// stored or that is declared, a seeder the build does not have, a version that is not one.
+fn retired_keys(
+    list: &str,
+    held: &BTreeSet<String>,
+    now: &BTreeSet<String>,
+    seeders: &BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let (mut keys, mut problems) = (BTreeSet::new(), Vec::new());
+    for line in list.lines() {
+        let [key, seeder, version] = line.split('\t').collect::<Vec<_>>()[..] else {
+            problems.push(format!("{line}: очікується ключ, засівальник і версія"));
+            continue;
+        };
+        if !held.contains(key) {
+            problems.push(format!("{key}: такого ключа немає в {KEYS}"));
+        }
+        if now.contains(key) {
+            problems.push(format!("{key}: ключ оголошено, його не вилучено"));
+        }
+        if !seeders.contains(seeder) {
+            problems.push(format!("{key}: засівальника «{seeder}» немає"));
+        }
+        let parts: Vec<&str> = version.split('.').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.parse::<u32>().is_err()) {
+            problems.push(format!("{key}: «{version}» — не версія"));
+        }
+        keys.insert(key.to_string());
+    }
+    (keys, problems)
+}
+
+#[test]
+fn only_a_listed_key_with_its_seeder_may_leave() {
+    let set = |keys: &[&str]| -> BTreeSet<String> { keys.iter().map(|k| k.to_string()).collect() };
+    let (held, now) = (set(&["a", "b", "c"]), set(&["a"]));
+    let seeders = set(&["engine.moves_b"]);
+    let (keys, problems) = retired_keys("b\tengine.moves_b\t0.25.0\n", &held, &now, &seeders);
+    assert_eq!((keys, problems), (set(&["b"]), Vec::new()));
+    for wrong in [
+        "b\tengine.unknown\t0.25.0",
+        "b\tengine.moves_b",
+        "b\tengine.moves_b\tsoon",
+        "a\tengine.moves_b\t0.25.0",
+        "d\tengine.moves_b\t0.25.0",
+    ] {
+        let (_, problems) = retired_keys(wrong, &held, &now, &seeders);
+        assert_eq!(problems.len(), 1, "{wrong}: {problems:#?}");
+    }
+}
+
+/// A key or a value, once stored, stays within this epoch of the format: after the freeze no line of the list is ever lost, except
+/// the keys of the list [`RETIRED`]. A renamed key is a new key (the old one is still read).
+/// `SCHEMA_UPDATE=1` writes the list before the freeze and adds the new lines after it.
 #[test]
 fn the_keys_of_the_stored_json_are_only_added() {
-    let now = stored_keys(&app());
+    let app = app();
+    let now = stored_keys(&app);
     let file = ce().join(KEYS);
     // saturate: the first run writes the list
     let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -213,16 +270,37 @@ fn the_keys_of_the_stored_json_are_only_added() {
     let frozen = engine::platform::schema::freeze()
         .expect("e9.freeze")
         .is_some();
-    let lost: Vec<&String> = held.difference(&now).collect();
+    // A database without the table of the seeders: every seeder of the build.
+    let blank = rusqlite::Connection::open_in_memory().unwrap();
+    let seeders: BTreeSet<String> = app
+        .pending_seeders(&blank)
+        .unwrap()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let list = std::fs::read_to_string(ce().join(RETIRED)).expect(RETIRED);
+    let (retired, problems) = retired_keys(&list, &held, &now, &seeders);
+    assert!(problems.is_empty(), "{RETIRED}: {problems:#?}");
+    let lost: Vec<&String> = held
+        .difference(&now)
+        .filter(|k| !retired.contains(*k))
+        .collect();
     if frozen {
         assert!(
             lost.is_empty(),
             "ключі збереженого JSON після заморожування лише додаються, а цих в оголошеннях уже \
-             немає (тіла попередніх релізів їх мають):\n{lost:#?}"
+             немає (тіла попередніх релізів їх мають):\n{lost:#?}\nКлюч вилучають лише рядком у \
+             {RETIRED} із засівальником, що переносить набране"
         );
     }
     if std::env::var_os("SCHEMA_UPDATE").is_some() {
-        let lines: Vec<String> = now.into_iter().map(|l| l + "\n").collect();
+        let lines: Vec<String> = now
+            .into_iter()
+            .chain(retired)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|l| l + "\n")
+            .collect();
         std::fs::write(&file, lines.concat()).unwrap();
         return;
     }

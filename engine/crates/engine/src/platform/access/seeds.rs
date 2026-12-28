@@ -51,52 +51,8 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            if let Some(start) = seed.start()
-                && !self.b.sections.contains_key(start)
-            {
-                self.out.push(declare::access::unresolved(
-                    module,
-                    &format!("роль «{}»", seed.code()),
-                    &format!("section:{start}"),
-                    "стартового розділу немає в збірці",
-                    declare::d05_refs::OWN,
-                ));
-            }
-            let mut includes: BTreeSet<String> = BTreeSet::new();
-            let mut granted: BTreeSet<String> = BTreeSet::new();
-            let owner = Owner {
-                module,
-                what: format!("роль «{}»", seed.code()),
-                own_only: false,
-            };
-            for part in seed.parts() {
-                self.seed_part(catalog, &owner, *part, &mut includes, &mut granted);
-            }
-            if let Some(level) = seed.sections() {
-                for s in self.b.sections.keys() {
-                    if let Some(b) = catalog.brick(&format!("{s}_{}", level.suffix())) {
-                        includes.insert(b.code.clone());
-                    }
-                }
-            }
-            for g in &grants {
-                if !matches!(g.item().target(), GrantTarget::Role(r) if r.code() == seed.code()) {
-                    continue;
-                }
-                let gm = g.module().as_str();
-                let owner = Owner {
-                    module: gm,
-                    what: format!("внесок у роль «{}»", seed.code()),
-                    own_only: true,
-                };
-                for part in g.item().parts() {
-                    self.seed_part(catalog, &owner, *part, &mut includes, &mut granted);
-                }
-            }
-            if seed.is_everything() {
-                granted = BTreeSet::from(["*".to_string()]);
-                includes.clear();
-            }
+            self.check_start(module, seed);
+            let (includes, granted) = self.parts_of(catalog, module, seed, &grants);
             let owner = if seed.is_open() {
                 module.to_string()
             } else {
@@ -118,24 +74,79 @@ impl Builder<'_> {
                 open: seed.is_open(),
             });
         }
-        let reading = reading(catalog);
-        for (i, source) in readers {
-            let Some(source) = out.iter().find(|s| s.code == source) else {
-                continue;
-            };
-            let reads: Vec<String> = permissions_of(catalog, source)
-                .into_iter()
-                .filter(|p| reading.contains(p.as_str()))
-                .collect();
-            let own = permissions_of(catalog, &out[i]);
-            let mut granted: BTreeSet<String> = out[i].grants.iter().cloned().collect();
-            granted.extend(reads.into_iter().filter(|p| !own.contains(p)));
-            out[i].grants = granted.into_iter().collect();
+        add_reads(catalog, &readers, &mut out);
+        self.check_brick_targets(catalog, &grants);
+        out.sort_by(|a, b| a.code.cmp(&b.code));
+        out
+    }
+
+    /// The start section of a seed role is a section of the build.
+    fn check_start(&mut self, module: &str, seed: &RoleSeed) {
+        if let Some(start) = seed.start()
+            && !self.b.sections.contains_key(start)
+        {
+            self.out.push(declare::access::unresolved(
+                module,
+                &format!("роль «{}»", seed.code()),
+                &format!("section:{start}"),
+                "стартового розділу немає в збірці",
+                declare::d05_refs::OWN,
+            ));
         }
-        // A contribution to a core role that the build does not declare is not a finding: the role
-        // belongs to a module of another edition that the build lacks (the open version), and the
-        // target is a core constant (`engine::access::roles`), so it is never a typo.
-        for g in &grants {
+    }
+
+    /// What a seed role includes and grants: its own parts, the bricks of its level of the
+    /// sections and the contributions of the modules to it.
+    fn parts_of(
+        &mut self,
+        catalog: &AccessCatalog,
+        module: &str,
+        seed: &RoleSeed,
+        grants: &[Contribution<Grant>],
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut includes: BTreeSet<String> = BTreeSet::new();
+        let mut granted: BTreeSet<String> = BTreeSet::new();
+        let owner = Owner {
+            module,
+            what: format!("роль «{}»", seed.code()),
+            own_only: false,
+        };
+        for part in seed.parts() {
+            self.seed_part(catalog, &owner, *part, &mut includes, &mut granted);
+        }
+        if let Some(level) = seed.sections() {
+            for s in self.b.sections.keys() {
+                if let Some(b) = catalog.brick(&format!("{s}_{}", level.suffix())) {
+                    includes.insert(b.code.clone());
+                }
+            }
+        }
+        for g in grants {
+            if !matches!(g.item().target(), GrantTarget::Role(r) if r.code() == seed.code()) {
+                continue;
+            }
+            let gm = g.module().as_str();
+            let owner = Owner {
+                module: gm,
+                what: format!("внесок у роль «{}»", seed.code()),
+                own_only: true,
+            };
+            for part in g.item().parts() {
+                self.seed_part(catalog, &owner, *part, &mut includes, &mut granted);
+            }
+        }
+        if seed.is_everything() {
+            granted = BTreeSet::from(["*".to_string()]);
+            includes.clear();
+        }
+        (includes, granted)
+    }
+
+    /// A contribution to a core role that the build does not declare is not a finding: the role
+    /// belongs to a module of another edition that the build lacks (the open version), and the
+    /// target is a core constant (`engine::access::roles`), so it is never a typo.
+    fn check_brick_targets(&mut self, catalog: &AccessCatalog, grants: &[Contribution<Grant>]) {
+        for g in grants {
             if let GrantTarget::Brick(t) = g.item().target()
                 && catalog.brick(t.code()).is_none()
                 && !self
@@ -153,8 +164,6 @@ impl Builder<'_> {
                 ));
             }
         }
-        out.sort_by(|a, b| a.code.cmp(&b.code));
-        out
     }
 
     /// A part of a seed role: a brick's code goes among the included ones, a permission's code
@@ -243,6 +252,25 @@ impl Builder<'_> {
             "такої цеглинки немає (внесок у access::Bricks)",
             declare::d05_refs::OWN,
         ));
+    }
+}
+
+/// The roles that read every object of another role ([`RoleSeed::reads_of`]) get the reading
+/// permissions of the source that they lack. `readers` — the index in `out` and the source.
+fn add_reads(catalog: &AccessCatalog, readers: &[(usize, &'static str)], out: &mut [SeedInfo]) {
+    let reading = reading(catalog);
+    for &(i, source) in readers {
+        let Some(source) = out.iter().find(|s| s.code == source) else {
+            continue;
+        };
+        let reads: Vec<String> = permissions_of(catalog, source)
+            .into_iter()
+            .filter(|p| reading.contains(p.as_str()))
+            .collect();
+        let own = permissions_of(catalog, &out[i]);
+        let mut granted: BTreeSet<String> = out[i].grants.iter().cloned().collect();
+        granted.extend(reads.into_iter().filter(|p| !own.contains(p)));
+        out[i].grants = granted.into_iter().collect();
     }
 }
 

@@ -100,9 +100,14 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
             // `sys_core_module_versions`: the authorship of a write), written by the code that
             // opens the database.
             "engine/crates/engine/src/platform/modules_seen.rs",
+            // The external services and what they declared (`sys_core_services`,
+            // `sys_core_ext_defs`).
+            "engine/crates/engine/src/platform/ext/",
             // The framework of migrations and seeders: its ledger of seeders.
             "engine/crates/engine/src/platform/app/",
             "engine/crates/engine/src/platform/change_feed.rs",
+            // The event log and its consumers.
+            "engine/crates/engine/src/platform/events/",
             // The rows of the long operations: their start, step and end.
             "engine/crates/engine/src/platform/steps/",
             "engine/crates/engine/src/platform/api/rpc/replay.rs",

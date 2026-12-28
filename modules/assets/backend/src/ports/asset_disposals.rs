@@ -1,11 +1,11 @@
-//! `engine::ports::AssetDisposals`: the disposal of an asset in use by a document of another
-//! module, namely the return of a finance lease object to the lessor (`finance.lease_return`). It
-//! takes the same steps as a liquidation in «Вибуття необоротних активів»
-//! ([`crate::documents::asset_disposal`]): the depreciation of the month of the disposal (П(С)БО 7
-//! п. 29) and the rest of a low-value asset, Дт 13x Кт 10x for the accumulated depreciation, Дт 976
-//! Кт 10x for the residual value, the end of a suspension, and the registers of usage and of tax
-//! accounting (the residual value and the tax residual value of the disposed asset make the
-//! differences of пп. 138.1, 138.2 ПКУ, through the port `AssetTaxes`).
+//! `module_sdk_ledger::ports::AssetDisposals`: the disposal of an asset in use by a document of
+//! another module, namely the return of a finance lease object to the lessor
+//! (`finance.lease_return`). It takes the same steps as a liquidation in «Вибуття необоротних
+//! активів» ([`crate::documents::asset_disposal`]): the depreciation of the month of the disposal
+//! (П(С)БО 7 п. 29) and the rest of a low-value asset, Дт 13x Кт 10x for the accumulated
+//! depreciation, Дт 976 Кт 10x for the residual value, the end of a suspension, and the registers
+//! of usage and of tax accounting (the residual value and the tax residual value of the disposed
+//! asset make the differences of пп. 138.1, 138.2 ПКУ, through the port `AssetTaxes`).
 //!
 //! The VAT of the return (ПКУ пп. «а» пп. 14.1.191: a supply of goods, норма пряма): the caller
 //! books the VAT on the price of the supply (`price`). The base is not lower than the residual
@@ -14,10 +14,12 @@
 //! `vat_events` (the tax invoice of type 15 of `mod-vat`), for an organization that is a VAT payer
 //! on the date.
 
-use engine::kinds::ExpenseItem;
-use engine::ports::{AssetDisposalRequest, DisposedAsset};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::ports::{AssetDisposalRequest, DisposedAsset};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::vat::VatRates;
 
 use crate::documents::asset_disposal::min_base::{
     Floor, min_base_applies, post_min_base, vat_floor,
@@ -25,18 +27,19 @@ use crate::documents::asset_disposal::min_base::{
 use crate::documents::asset_disposal::posting::depreciate_last_month;
 use crate::documents::common::end_suspension;
 use crate::model::AssetCard;
+use crate::queries::pending::balances_due;
 use crate::queries::state;
 use crate::registers::{InUseRecord, TaxRecord};
 
-/// The provider of the port [`engine::ports::AssetDisposals`].
+/// The provider of the port [`module_sdk_ledger::ports::AssetDisposals`].
 pub struct DisposalsPort;
 
-impl engine::ports::AssetDisposals for DisposalsPort {
+impl module_sdk_ledger::ports::AssetDisposals for DisposalsPort {
     fn in_use(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
-        asset: Ref<engine::assets::FixedAsset>,
+        asset: Ref<module_sdk_ledger::assets::FixedAsset>,
         at: MomentBound,
     ) -> Result<bool> {
         Ok(state::usage(ctx, org, asset, at)?.in_use)
@@ -71,15 +74,16 @@ impl engine::ports::AssetDisposals for DisposalsPort {
             }
             Some(_) | None => None,
         };
-        let mut b = state::balances(ctx, &org, &card, ctx.at())?;
+        let period = Period::of(doc.date);
+        let (mut b, pending) = balances_due(ctx, &org, &card, (period, ctx.at()))?;
         depreciate_last_month(
             ctx,
             set,
             &card,
             commissioned_on,
-            Period::of(doc.date),
+            period,
             true,
-            &mut b,
+            (&mut b, &pending),
         )?;
         let what = &req.what;
         set.entry(
@@ -95,7 +99,7 @@ impl engine::ports::AssetDisposals for DisposalsPort {
         let item = ExpenseItem::ASSET_DISPOSAL.find(ctx)?;
         set.entry(
             GlEntry::between(
-                engine::typed::Account::parse(&req.residual_account, &ctx.chart()?)?,
+                Account::parse(&req.residual_account, &ctx.chart()?)?,
                 card.account.clone(),
                 b.book_value(),
             )
@@ -111,13 +115,14 @@ impl engine::ports::AssetDisposals for DisposalsPort {
         set.movement(TaxRecord::written_off(card.id, b.tax_cost, b.tax_accumulated).expense());
         let vat = match (req.supply_to, floor) {
             (Some(parties), Some(floor)) => {
-                let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+                let rates = VatRates::on(ctx, doc.date)?;
                 post_min_base(
                     ctx,
                     &rates,
                     set,
                     (parties, &doc.doc_type),
                     vec![Floor {
+                        asset: card.id,
                         // The basic rate of the date (п. 193.1).
                         rate: Some(rates.standard()?),
                         floor,

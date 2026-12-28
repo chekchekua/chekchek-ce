@@ -51,6 +51,9 @@ abstract final class _Ids {
   /// The key-only actions ([stayKey], [stayMainKey]).
   static const keysOnly = {stayKey, stayMainKey};
 
+  /// The actions that save or post the document ([_printWhenSaved]).
+  static final saving = {edit, post, postStay, saveAndClose, ...keysOnly};
+
   /// Alt+B: the menu «Ввести на підставі».
   static const basedOn = 'basedOn';
 }
@@ -153,15 +156,6 @@ extension _DocumentActions on _DocumentFormPageState {
     final mark = std(_Ids.markDeletion);
     final copy = std(_Ids.copy);
     final print = std(_Ids.print);
-    // Checks whether the form has «Ввести на підставі» at all, by the static
-    // kinds of its type, not by the server's options for this document. The
-    // page does not watch those (the button and «⋮» do, each in its
-    // `Consumer`).
-    final basedOn = _DocumentMoreMenu._basedOnStatic(
-      ref,
-      meta,
-      listen: false,
-    ).isNotEmpty;
     return [
       for (final (i, c) in module.indexed)
         AppAction(
@@ -181,6 +175,16 @@ extension _DocumentActions on _DocumentFormPageState {
           run: () => _runCommand(c),
         ),
       ...extension.actions(form),
+      for (final a in _serviceActions)
+        AppAction(
+          id: 'service-${a.service}-${a.code}',
+          label: a.label,
+          icon: Icons.extension_outlined,
+          hint: 'Дія сервісу «${a.serviceName}»',
+          enabled: !form.readOnly,
+          disabledReason: form.readOnly ? whole.hint : null,
+          run: () => _runServiceAction(a),
+        ),
       // Goes into the menu of «Провести ▾» / «Записати і закрити ▾».
       if (edit != null)
         AppAction.fromCommand(
@@ -212,7 +216,13 @@ extension _DocumentActions on _DocumentFormPageState {
               ),
       if (copy != null) command(copy, run: _copy),
       if (print != null)
-        command(print, shortcut: AppCommands.print, run: () => _print()),
+        AppAction.fromCommand(
+          print,
+          available: available,
+          shortcut: AppCommands.print,
+          run: () => _print(),
+          whileRunning: _printWhenSaved,
+        ),
       // On the web, the same print saved as a file under its name is a key only
       // (the menu «Друк ▾» has the entry).
       if (print != null && offerPdfSave)
@@ -226,7 +236,7 @@ extension _DocumentActions on _DocumentFormPageState {
         ),
       // «Ввести на підставі»: the button «На підставі ▾» and Alt+B open the
       // menu of the kinds; the host is not busy while it is open
-      if (basedOn)
+      if (form.meta.isBasis)
         AppAction(
           id: _Ids.basedOn,
           label: 'Ввести на підставі',
@@ -449,13 +459,18 @@ extension _DocumentActions on _DocumentFormPageState {
   /// phone has no such button, so there the menu opens under «⋮», where its
   /// entry is.
   Future<void> _openBasedOn(DocumentFormContext form) async {
+    if (!await _basedOnLoaded(form) || !mounted) return;
+    return _showBasedOn(form);
+  }
+
+  Future<void> _showBasedOn(DocumentFormContext form) async {
     final button = _basedOnButton.currentState;
     if (button != null) return button.open();
     final anchor = _moreAnchor.currentContext;
     final box = anchor?.findRenderObject() as RenderBox?;
     if (anchor == null || box == null || !box.hasSize) return;
-    // Takes the kinds as «⋮» shows them now (its `Consumer` keeps them). With
-    // none there is nothing to open, as «⋮» says «(немає видів)».
+    // Takes the kinds as «⋮» shows them now. With none there is nothing to open,
+    // as «⋮» says «(немає видів)».
     final entries = _basedOnMenuEntries(ref, form, listen: false);
     if (entries.isEmpty) return;
     await showEntryMenu(
@@ -477,8 +492,10 @@ extension _DocumentActions on _DocumentFormPageState {
       // no button, and «⋮» says «(немає видів)».
       child: Consumer(
         builder: (context, ref, _) {
-          final entries = _basedOnMenuEntries(ref, form.withRef(ref));
-          if (entries.isEmpty) return const SizedBox.shrink();
+          final kinds = _basedOnKinds(ref, form);
+          if (kinds is _BasedOnKnown && kinds.options.isEmpty) {
+            return const SizedBox.shrink();
+          }
           return Padding(
             padding: const EdgeInsetsDirectional.only(end: DsSpace.md),
             child: EntryMenuButton(
@@ -486,9 +503,9 @@ extension _DocumentActions on _DocumentFormPageState {
               id: 'doc-based-on-button',
               label: 'На підставі',
               icon: Icons.call_split,
-              entries: entries,
+              entries: _basedOnMenuEntries(ref, form),
               tooltip: tooltip,
-              disabledReason: action.enabled ? null : action.disabledReason,
+              disabledReason: kinds is _BasedOnUnknown ? kinds.reason : null,
             ),
           );
         },
@@ -599,14 +616,21 @@ extension _DocumentActions on _DocumentFormPageState {
       return showDocumentConflict(context, ref, _editor!);
     }
     if (saved == null || !mounted) return;
+    _wasSaved(saved);
+    // Something typed during the save is a change of the saved document, and a
+    // new page would lose it: the next save gives the document its address.
+    final edited = _editor!.dirty;
     if (posted) {
       showPostedSnack(context, saved);
     } else {
-      showInfoSnack(context, message);
+      showInfoSnack(
+        context,
+        edited ? '$message. Введене під час запису ще не записано' : message,
+      );
     }
     // A new document gets its own address: the form there is a new page,
     // and the keyboard goes back to where it was.
-    if (widget.id == null && saved.id != null) {
+    if (widget.id == null && saved.id != null && !edited) {
       // If the form started from an initial body, the page of the saved
       // document carries on the reporting.
       _handedOver = _prepared != null;
@@ -679,7 +703,12 @@ extension _DocumentActions on _DocumentFormPageState {
         for (final m in errors.all)
           if (unshown.contains(m)) m,
       ],
-      stops: ErrorStops.of(errors, order, unshown: matrix),
+      stops: ErrorStops.of(
+        errors,
+        order,
+        unshown: matrix,
+        tablesFirst: !DsBreakpoint.isPhone(MediaQuery.sizeOf(context).width),
+      ),
     );
   }
 
@@ -751,6 +780,7 @@ extension _DocumentActions on _DocumentFormPageState {
   /// use this too.
   Future<void> _post() async {
     if (!_commitPendingEdits()) return;
+    _savingStarts();
     final saved = await _editor!.post();
     await _afterSave(saved, '', posted: true);
   }
@@ -788,6 +818,7 @@ extension _DocumentActions on _DocumentFormPageState {
 
   Future<String?> _save() async {
     if (!_commitPendingEdits()) return null;
+    _savingStarts();
     final saved = await _editor!.save();
     await _afterSave(saved, 'Документ записано');
     return null;
@@ -796,11 +827,13 @@ extension _DocumentActions on _DocumentFormPageState {
   /// «Провести і закрити» (Ctrl+Enter): posts and closes the form.
   Future<String?> _postAndClose() async {
     if (!_commitPendingEdits()) return null;
+    _savingStarts();
     final saved = await _editor!.post();
     if (saved == null) {
       await _afterSave(null, '');
       return null;
     }
+    _wasSaved(saved);
     // The form closes, so the snack bar carries the warnings of the posted
     // document.
     if (mounted) showPostedSnack(context, saved);
@@ -811,11 +844,13 @@ extension _DocumentActions on _DocumentFormPageState {
   /// Ctrl+Enter of a type that is not posted: saves and closes the form.
   Future<String?> _saveAndClose() async {
     if (!_commitPendingEdits()) return null;
+    _savingStarts();
     final saved = await _editor!.save();
     if (saved == null) {
       await _afterSave(null, '');
       return null;
     }
+    _wasSaved(saved);
     if (mounted) showInfoSnack(context, 'Документ записано');
     await _close();
     return null;
@@ -831,13 +866,19 @@ extension _DocumentActions on _DocumentFormPageState {
   Future<String?> _runCommand(CommandMeta command) async {
     if (!_commitPendingEdits()) return null;
     final editor = _editor!;
-    final done = '«${command.label}»: виконано, документ не записано';
+    String? report(CommandOutcome? outcome) => outcome == null
+        ? null
+        : _withKept(
+            '«${command.label}»: виконано, документ не записано',
+            outcome.kept,
+            meanwhile: 'Поки програма заповнювала документ',
+            dropped: 'значень програми',
+          );
     if (command.params.isEmpty) {
-      final d = await editor.runCommand(command.method);
-      return d == null ? null : done;
+      return report(await editor.runCommand(command.method));
     }
     final doc = editor.doc!;
-    final d = await showFormDialog<Document?>(
+    final outcome = await showFormDialog<CommandOutcome?>(
       context,
       id: 'command-params',
       title: command.label,
@@ -849,13 +890,60 @@ extension _DocumentActions on _DocumentFormPageState {
       },
       saveLabel: command.label,
       org: doc.org,
+      asksUnsaved: false,
       save: (values) => editor.runCommand(
         command.method,
         params: _commandParamsOf(command.params, values),
         rethrowErrors: true,
       ),
     );
-    return d == null ? null : done;
+    return report(outcome);
+  }
+
+  /// [done] and which values stayed because the user typed them while the form
+  /// waited.
+  String _withKept(
+    String done,
+    List<String> kept, {
+    required String meanwhile,
+    required String dropped,
+  }) {
+    if (kept.isEmpty) return done;
+    final names = [for (final name in kept) '«$name»'].join(', ');
+    final stop = done.endsWith('.') ? '' : '.';
+    return '$done$stop $meanwhile, ви змінили: $names. Ваші значення '
+        'залишено, $dropped для них не підставлено';
+  }
+
+  /// A button of an external service: the service receives the document as it
+  /// is on the form, and its answer comes back as values for the form (not
+  /// saved), a message or the draft of another document, which opens as a new
+  /// form.
+  Future<String?> _runServiceAction(ExtActionMeta action) async {
+    if (!_commitPendingEdits()) return null;
+    final editor = _editor!;
+    final outcome = await editor.runServiceAction(action);
+    if (outcome == null || !mounted) return null;
+    final ServiceOutcome(:answer, :kept) = outcome;
+    if (answer.draft case {'type': final String type} && final draft) {
+      final key = ref.read(preparedFormsProvider).put(
+        PreparedFormKind.document,
+        type,
+        {'org': editor.doc?.org, ...draft},
+      );
+      unawaited(context.push(AppRoutes.newDocument(type, draft: key)));
+    }
+    final done =
+        answer.message ??
+        (answer.changesForm
+            ? '«${action.label}»: значення підставлено, документ не записано'
+            : '«${action.label}»: виконано');
+    return _withKept(
+      done,
+      kept,
+      meanwhile: 'Поки сервіс відповідав',
+      dropped: 'значень сервісу',
+    );
   }
 
   Future<String?> _unpost() async {
@@ -872,9 +960,12 @@ extension _DocumentActions on _DocumentFormPageState {
   Future<bool> _ensureSaved() async {
     final e = _editor!;
     if (!_commitPendingEdits()) return false;
-    if (!e.dirty && !(e.doc?.isNew ?? true)) return true;
-    final saved = await e.save();
-    return saved != null && !saved.isNew;
+    // Once more if the user typed during the save.
+    while (e.dirty || (e.doc?.isNew ?? true)) {
+      final saved = await e.save();
+      if (saved == null || saved.isNew || !mounted) return false;
+    }
+    return true;
   }
 
   /// «Скопіювати»: the copy gets the working date of a new document,
@@ -892,6 +983,28 @@ extension _DocumentActions on _DocumentFormPageState {
       unawaited(context.push(AppRoutes.newDocument(copy.type), extra: copy));
     }
     return null;
+  }
+
+  /// «⋮ → Реквізити сторін»: the names, the codes and the signatories the
+  /// document prints with, and «Оновити реквізити з карток». A closed period
+  /// does not forbid it, because neither the document nor its entries change.
+  Future<void> _openRequisites() async {
+    if (!await _ensureSaved() || !mounted) return;
+    final e = _editor!;
+    final doc = e.doc;
+    final id = doc?.id;
+    if (doc == null || id == null) return;
+    final saved = await showRequisitesDialog(
+      context,
+      id: id,
+      canRefresh: doc.fieldStates.stateOf('').cause != ReadOnlyCause.access,
+    );
+    if (saved == null || !mounted) return;
+    e.open(saved);
+    showInfoSnack(
+      context,
+      'Документ друкується з реквізитами з карток на зараз',
+    );
   }
 
   /// «⋮ → Змінити номер». The form shows «Внутрішній №» read-only; this
@@ -956,6 +1069,35 @@ extension _DocumentActions on _DocumentFormPageState {
     return forms == null || forms.isEmpty ? meta.printForms : forms;
   }
 
+  /// Ctrl+P pressed while the document is being saved or posted: prints it as
+  /// soon as the server has saved it, before the page of a new document is
+  /// replaced or a posted one closes. A failed save prints nothing: the form
+  /// shows its error. While another action runs, the key does nothing.
+  void _printWhenSaved(String running) {
+    if (!_Ids.saving.contains(running)) return;
+    if (_savedNow case final id?) {
+      unawaited(printTarget(DocumentPrint(id)));
+    } else {
+      _printsSaved = true;
+    }
+  }
+
+  /// A save or a post begins: nothing is saved in it yet ([_wasSaved]), and no
+  /// «Друк» waits for it.
+  void _savingStarts() {
+    _printsSaved = false;
+    _savedNow = null;
+  }
+
+  /// The server has saved the document as [saved].
+  void _wasSaved(Document saved) {
+    _savedNow = saved.id;
+    if (_printsSaved && _savedNow != null && mounted) {
+      _printsSaved = false;
+      unawaited(printTarget(DocumentPrint(_savedNow!)));
+    }
+  }
+
   /// Prints [form] (`null`: the default form of the type). The server
   /// prints the saved document, so a new or changed one is offered to be
   /// saved first.
@@ -973,6 +1115,7 @@ extension _DocumentActions on _DocumentFormPageState {
       );
       if (choice == null || !mounted) return null;
       if (choice == PrintSaveChoice.save) {
+        _savingStarts();
         final saved = await e.save();
         if (saved == null || saved.isNew || !mounted) return null;
         // Start printing before a new document's page is replaced by the

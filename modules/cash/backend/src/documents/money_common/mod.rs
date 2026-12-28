@@ -47,23 +47,30 @@ pub mod model;
 pub(crate) mod paid_vat;
 pub mod posting;
 mod recalc;
+mod returned;
 pub(crate) use recalc::{INVOICE_CONTRACT_RULE, derive_invoice_contract};
 pub(crate) mod shared;
 mod validate;
 
-pub(crate) use draft::based_on_other_modules;
-pub(crate) use meta::{contract_choices, corr_account_choices};
+pub(crate) use draft::{
+    based_on_other_modules, payment_of_other_modules, receipt_of_other_modules,
+};
+pub(crate) use meta::{contract_choices, corr_account_choices, supplier_invoice_choices};
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::TypedRow;
 pub use posting::ACQUIRING_FEE_ITEM;
 pub(crate) use recalc::{
     ISSUED_TO_RULE, PAYMENT_VAT_RATE_RULE, derive_issued_to, derive_payment_vat_rate,
     payment_vat_treatment, vat_in_amount, vat_parts_in_amount,
 };
 
-use engine::cash::{Holder, HolderKind};
-use engine::document::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
 
-use crate::documents::common::clear_statement_line_fields;
+use crate::documents::common::{clear_statement_line_fields, show_currency};
 use crate::model::ops::{Direction, Op};
 
 /// Static description of a money document type.
@@ -101,13 +108,16 @@ pub struct MoneyDocSpec {
 }
 
 /// [`MoneyDocSpec::state`].
-pub type StateStep = fn(&dyn engine::BoundedReads, &Document) -> Result<Option<BusinessState>>;
+pub type StateStep =
+    fn(&dyn module_sdk_ledger::BoundedReads, &Document) -> Result<Option<BusinessState>>;
 
 /// The kind of operation in the header structure of a money document (`<Op>Kind`): its header field
 /// and the shared operation [`Op`] of each value.
-pub trait MoneyOpKind: engine::typed::FieldEnum + engine::typed::FieldValue + 'static {
+pub trait MoneyOpKind:
+    module_sdk_ledger::typed::FieldEnum + module_sdk_ledger::typed::FieldValue + 'static
+{
     /// The operation field of the header.
-    const FIELD: engine::typed::FieldId<Self>;
+    const FIELD: module_sdk_ledger::typed::FieldId<Self>;
     /// The shared operation (the posting of the four types is by [`Op`]).
     fn op(self) -> Op;
 }
@@ -137,17 +147,17 @@ impl OpAccess {
 }
 
 fn op_read<K: MoneyOpKind>(row: &Row) -> Result<Option<Op>> {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     Ok(row.read(K::FIELD)?.map(K::op))
 }
 
 fn op_text<K: MoneyOpKind>(row: &Row) -> Result<String> {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     row.text_at(K::FIELD)
 }
 
 fn op_write<K: MoneyOpKind>(row: &mut Row, op: Op) -> bool {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     match K::ALL.iter().copied().find(|k| k.op() == op) {
         Some(k) => {
             row.write(K::FIELD, k);
@@ -158,7 +168,7 @@ fn op_write<K: MoneyOpKind>(row: &mut Row, op: Op) -> bool {
 }
 
 fn op_blank<K: MoneyOpKind>(row: &Row) -> bool {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     row.blank_at(K::FIELD)
 }
 
@@ -168,11 +178,13 @@ fn op_blank<K: MoneyOpKind>(row: &Row) -> bool {
 /// payer (`view` of [`MoneyDocument`]); if blank, the main activity of the tax status applies. A
 /// field of the receipts of `mod-cash` (`kved` of their operations), read by `mod-fop` (the book of
 /// income).
-pub const KVED_FIELD: engine::typed::FieldId<engine::typed::Ref<engine::kinds::Kved>> =
-    crate::documents::bank_receipt::model::BankReceiptOp::F.kved;
+pub const KVED_FIELD: module_sdk_ledger::typed::FieldId<
+    module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Kved>,
+> = crate::documents::bank_receipt::model::BankReceiptOp::F.kved;
 
 /// A step of `fill` of a money document type: the document and its operation.
-pub type RecalcStep = fn(&dyn engine::BoundedReads, &mut Document, Option<Op>) -> Result<()>;
+pub type RecalcStep =
+    fn(&dyn module_sdk_ledger::BoundedReads, &mut Document, Option<Op>) -> Result<()>;
 
 /// A check of `check(Phase::Commit)` of a money document type: the errors go to the list.
 pub type CheckStep = fn(&Document, &mut Vec<FieldError>);
@@ -223,20 +235,24 @@ impl MoneyDocSpec {
 
     /// The side whose documents the type pays: a receipt pays a customer's (an invoice for payment,
     /// a sale), a payment a supplier's (a purchase).
-    pub fn pays(&self) -> engine::settlements::Side {
+    pub fn pays(&self) -> module_sdk_ledger::settlements::Side {
         match self.direction() {
-            Direction::In => engine::settlements::Side::Customer,
-            Direction::Out => engine::settlements::Side::Supplier,
+            Direction::In => Side::Customer,
+            Direction::Out => Side::Supplier,
         }
     }
 
-    /// The type names the invoice it pays ([`INVOICE_FIELD`]): a receipt from a customer.
-    fn has_invoice(&self) -> bool {
-        self.pays() == engine::settlements::Side::Customer
+    /// The header field with the invoice for payment the type pays: ours to a customer in a
+    /// receipt, the supplier's in a payment.
+    fn invoice_field(&self) -> &'static str {
+        match self.pays() {
+            Side::Customer => INVOICE_FIELD,
+            Side::Supplier => SUPPLIER_INVOICE_FIELD,
+        }
     }
 
-    /// The capabilities of the type (`engine::caps`): a money receipt or payment of its holder,
-    /// the first event of VAT of its side (п. 187.1, 198.2 ПКУ).
+    /// The capabilities of the type (`module_sdk_ledger::caps`): a money receipt or payment of its
+    /// holder, the first event of VAT of its side (п. 187.1, 198.2 ПКУ).
     pub fn capabilities(&self) -> [Cap; 2] {
         let money = match self.direction() {
             Direction::In => Cap::MoneyReceipt(self.holder),
@@ -256,12 +272,16 @@ pub(crate) const OP_KEY: &str = crate::documents::bank_payment::model::BankPayme
 /// [`shared::MoneyShared`]): the register sides read all three by it.
 pub(crate) const CORR_SUB_PREFIX: &str = "corrSub";
 
-/// The code of the predefined tax «ПДВ» (`engine::core_catalogs` seed).
+/// The code of the predefined tax «ПДВ» (`module_sdk_ledger::core_catalogs` seed).
 pub(crate) const VAT_TAX: &str = "vat";
 
 /// The header field of a receipt with the paid invoice of the customer (a document with
 /// `Cap::InvoiceForPayment`).
 pub const INVOICE_FIELD: &str = "invoice";
+
+/// The header field of a payment with the paid invoice of the supplier (a document with
+/// `Cap::SupplierInvoiceForPayment`).
+pub(crate) use module_sdk_ledger::settlements::SUPPLIER_INVOICE_FIELD;
 
 /// The registers a money document moves itself (`MoneyDocSpec::moves` of the four types): the
 /// registers of the core services. The modules that write on behalf of the money documents
@@ -289,7 +309,7 @@ pub struct MoneyDocument(pub &'static MoneyDocSpec);
 /// The percent and the code of the money document's single rate, if that rate has a percent (a rate
 /// that bears VAT or a zero rate).
 pub(crate) fn vat_fields(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     doc: &Document,
 ) -> Result<Option<(kernel::Percent, &'static str)>> {
     let Some(code) = shared::PaymentRate::of_doc(doc)?
@@ -302,7 +322,7 @@ pub(crate) fn vat_fields(
 }
 
 fn holder_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     holder: &Holder,
     date: Date,
 ) -> Result<Option<Rate>> {
@@ -310,8 +330,8 @@ fn holder_rate(
 }
 
 /// The subconto of the corresponding account as the register sides read them.
-pub(crate) fn row_subs_of(doc: &Document) -> engine::Result<[Option<String>; 3]> {
-    engine::register_side::row_subs(&doc.header, CORR_SUB_PREFIX)
+pub(crate) fn row_subs_of(doc: &Document) -> module_sdk_ledger::Result<[Option<String>; 3]> {
+    module_sdk_ledger::register_side::row_subs(&doc.header, CORR_SUB_PREFIX)
 }
 
 /// The subconto of the corresponding account as entered.
@@ -320,7 +340,7 @@ pub(crate) fn corr_subs(doc: &Document) -> Result<Vec<String>> {
     [f.corr_sub1, f.corr_sub2, f.corr_sub3]
         .into_iter()
         .map(|k| {
-            Ok(engine::typed::TypedRow::read(&doc.header, k)?
+            Ok(TypedRow::read(&doc.header, k)?
                 .map(|v| v.text())
                 // saturate: a blank subconto is an empty string in its position
                 .unwrap_or_default())
@@ -335,26 +355,35 @@ impl DocumentType for MoneyDocument {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         based_on: Option<&Document>,
     ) -> Result<()> {
         draft::new_draft(ctx, self.0, doc, based_on)
     }
 
+    fn based_on_check(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        src: &Document,
+    ) -> Result<module_sdk_ledger::document::BasedOnCheck> {
+        draft::check(ctx, self.0, src)
+    }
+
     /// The cash-flow item follows the chosen operation.
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
+        draft::follow_counterparty(ctx, self.0, doc, changed)?;
         recalc::follow_operation_item(ctx, self.0, doc, changed)
     }
 
     fn on_copy(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _source: &Document,
     ) -> Result<()> {
@@ -362,7 +391,11 @@ impl DocumentType for MoneyDocument {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         recalc::recalc(ctx, self.0, doc)
     }
 
@@ -395,35 +428,38 @@ impl DocumentType for MoneyDocument {
     }
 
     /// The VAT rate is read-only while the seller or the contract leaves no choice
-    /// (`engine::vat::vat_treatment`).
+    /// (`module_sdk_ledger::vat::vat_treatment`).
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
         out.states(recalc::vat_rate_states(ctx, self.0, doc)?);
         // Tells which items the posting takes when the cash-flow item is blank.
         out.states(recalc::cash_flow_states(ctx, self.0, doc)?);
+        let holder = self.0.holder;
+        let field = match holder {
+            HolderKind::Bank => shared::BankAmount::F.bank_account.name(),
+            HolderKind::Cash => shared::CashAmount::F.cash_desk.name(),
+        };
+        show_currency(ctx, field, holder, self.0.holder_of(doc)?, out)?;
         // The activity of income applies only to a single tax payer, so the field is hidden for
         // others.
         if self.0.kved
             && !matches!(
                 ctx.tax_profile(&doc.org, doc.date).map(|p| p.tax_system),
-                Ok(engine::TaxSystem::SingleTax { .. })
+                Ok(module_sdk_ledger::TaxSystem::SingleTax { .. })
             )
         {
-            out.state(
-                KVED_FIELD.name(),
-                engine::field_states::FieldState::hidden(),
-            );
+            out.state(KVED_FIELD.name(), FieldState::hidden());
         }
         Ok(())
     }
 
     fn business_state(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
     ) -> Result<Option<BusinessState>> {
         match self.0.state {

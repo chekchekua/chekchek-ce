@@ -1,8 +1,8 @@
 //! The volume layer of trade («Sales», «Purchases»): two Day parts in every template that buy and
 //! sell for the volume master data of the template — the lists `vol.customers`, `vol.suppliers`,
-//! `vol.items`, `vol.services` of `engine::demo::vol` (written by the volume setup of `mod-demo`).
-//! With none of them the parts do nothing, so the story and the other modules' volume parts run
-//! without this one.
+//! `vol.items`, `vol.services` of `module_sdk_ledger::demo::vol` (written by the volume setup of
+//! `mod-demo`). With none of them the parts do nothing, so the story and the other modules' volume
+//! parts run without this one.
 //!
 //! **Purchases of the day** (order [`PURCHASES`]):
 //! * goods receipts on working days, `profile.goods_receipts` a month (but every group at least
@@ -48,18 +48,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate, Weekday};
-use engine::accounting::catalogs::ExpenseItemData;
-use engine::demo::generators::calendar;
-use engine::demo::vol::{
+use module_sdk_ledger::core_catalogs::ExpenseItemData;
+use module_sdk_ledger::demo::generators::calendar;
+use module_sdk_ledger::demo::vol::{
     CustomerKind, MaterialDemand, PayProfile, Payable, Receivable, SupplierKind, VolCustomer,
     VolItem, VolService, VolSupplier,
 };
-use engine::demo::{Demo, DemoPart, DemoRng, amount_of, id_of};
-use engine::fields::Row;
-use engine::kinds::{ExpenseItem, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Account, Body, Kind, Ref, TypedRow};
-use engine::{acc, analytics::CostAddress};
+use module_sdk_ledger::demo::{Demo, DemoPart, DemoRng, amount_of, id_of};
+use module_sdk_ledger::fields::Row;
+use module_sdk_ledger::kinds::{ExpenseItem, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Body, Kind, Ref, TypedRow};
+use module_sdk_ledger::{acc, analytics::CostAddress};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -444,14 +444,15 @@ fn per_mille(rng: &mut DemoRng, lo: u32, hi: u32) -> Decimal {
     Decimal::from(rng.range_u32(lo, hi)) / Decimal::from(1000)
 }
 
-/// The price of a line: to the kopeck, half away from zero (`kernel::ROUNDING`; 12,345 → 12,35).
+/// The price of a line: to the kopeck, half away from zero (`module_sdk_ledger::kernel::ROUNDING`;
+/// 12,345 → 12,35).
 fn price_at(v: Decimal) -> Price {
-    Price::new(v.round_dp_with_strategy(2, kernel::ROUNDING))
+    Price::new(v.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING))
 }
 
 /// A line quantity, rounded to thousandths, half away from zero.
 fn qty_at(v: Decimal) -> Qty {
-    Qty::new(v.round_dp_with_strategy(3, kernel::ROUNDING))
+    Qty::new(v.round_dp_with_strategy(3, module_sdk_ledger::kernel::ROUNDING))
 }
 
 /// The quantity of a document row in a response (blank → zero; not a number is an error).
@@ -465,8 +466,8 @@ fn qty_in(row: &Row) -> Result<Decimal> {
 /// currency without a rate, so there is no document for it today).
 fn rate_of(demo: &Demo<'_, '_>, contract: Id) -> Result<Option<Decimal>> {
     let ctx: &WriteCtx<'_> = &*demo.ctx;
-    let currency = engine::fx::contract_currency(ctx, &contract)?;
-    if !engine::fx::is_foreign(&currency) {
+    let currency = module_sdk_ledger::fx::contract_currency(ctx, &contract)?;
+    if !module_sdk_ledger::fx::is_foreign(&currency) {
         return Ok(Some(Decimal::ONE));
     }
     Ok(ctx
@@ -727,7 +728,8 @@ fn goods_receipt(
 }
 
 /// What the organization owes for a receipt (`vol.payables`) and the supplier's tax invoice to
-/// enter ([`engine::demo::IncomingInvoice`], when the receipt has VAT); the receipt's id.
+/// enter ([`module_sdk_ledger::demo::IncomingInvoice`], when the receipt has VAT); the receipt's
+/// id.
 fn leave_payable(demo: &mut Demo<'_, '_>, supplier: &VolSupplier, receipt: &Value) -> Result<Id> {
     let doc = id_of(receipt)?;
     let date = demo.today_of_run();
@@ -1044,7 +1046,7 @@ fn lines(
     let discount = Decimal::from(1000u32.saturating_sub(c.discount)) / Decimal::from(1000);
     let price_of = |base: Amount, noise: Decimal| -> Decimal {
         (base.decimal() * s.index * discount * noise / rate)
-            .round_dp_with_strategy(2, kernel::ROUNDING)
+            .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
     };
     let (mut goods, mut services) = (Vec::new(), Vec::new());
     let mut total = Decimal::ZERO;
@@ -1155,7 +1157,9 @@ fn income_fits(demo: &mut Demo<'_, '_>, p: &Profile, uah: Decimal) -> Result<boo
     let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or(demo.today_of_run());
     let min_wage = {
         let ctx: &WriteCtx<'_> = &*demo.ctx;
-        engine::norms::keys::MIN_WAGE.on(ctx, jan1)?.decimal()
+        module_sdk_ledger::norms::keys::MIN_WAGE
+            .on(ctx, jan1)?
+            .decimal()
     };
     let key = format!("trade.vol.income.{year}");
     let so_far: Decimal = load(demo, &key)?;

@@ -1,0 +1,183 @@
+{
+  "method": "closing.settlementCount.fill",
+  "examples": [
+    {
+      "name": "Заповнити за даними обліку — три борги, давність минула за двома",
+      "description": "Сценарій «Інвентаризація розрахунків: борги з обліку, строк позовної давності минув за 9 600,00, неузгоджено 6 200,00 — акт, довідка, окремий акт і списання на підставі», крок 5 «Заповнити за даними обліку — три борги, давність минула за двома»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$closing.settlement_count:ІР-000001:2028-11-15",
+            "type": "closing.settlement_count",
+            "org": "$org",
+            "number": "",
+            "date": "2028-11-15",
+            "seq": 0,
+            "status": "DRAFT",
+            "deletionMark": false,
+            "version": 0,
+            "basedOn": null,
+            "comment": "",
+            "header": {},
+            "tables": {
+              "countedDebts": [],
+              "commission": []
+            },
+            "totals": {
+              "receivableAmount": "0.00",
+              "payableAmount": "0.00",
+              "disagreedAmount": "0.00",
+              "expiredAmount": "0.00",
+              "hopelessAmount": "0.00"
+            },
+            "parties": [],
+            "typeLabel": "Інвентаризація розрахунків з контрагентами",
+            "org$": "ТОВ «Тестова організація»",
+            "availableActions": [
+              {
+                "id": "create",
+                "enabled": true
+              },
+              {
+                "id": "copy",
+                "enabled": false,
+                "reason": "Документ ще не записано"
+              },
+              {
+                "id": "edit",
+                "enabled": true
+              }
+            ],
+            "fieldStates": {
+              "number": {
+                "readOnly": true
+              }
+            }
+          },
+          "x-truncated": {
+            "/availableActions": 5
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$closing.settlement_count:ІР-000001:2028-11-15",
+          "type": "closing.settlement_count",
+          "org": "$org",
+          "number": "",
+          "date": "2028-11-15",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {},
+          "tables": {
+            "countedDebts": [
+              "…",
+              "…",
+              "…"
+            ],
+            "commission": []
+          },
+          "totals": {
+            "receivableAmount": "10000.00",
+            "payableAmount": "4600.00",
+            "disagreedAmount": "14600.00",
+            "expiredAmount": "9600.00",
+            "hopelessAmount": "0.00"
+          },
+          "parties": [
+            {
+              "field": "counterparty",
+              "table": "countedDebts",
+              "row": 0,
+              "role": null,
+              "role$": null,
+              "side": null,
+              "settles": true,
+              "id": "$alpha",
+              "name": "ТОВ «Альфа»"
+            },
+            {
+              "field": "counterparty",
+              "table": "countedDebts",
+              "row": 1,
+              "role": null,
+              "role$": null,
+              "side": null,
+              "settles": true,
+              "id": "$office",
+              "name": "ТОВ «Канцлер»"
+            },
+            {
+              "field": "counterparty",
+              "table": "countedDebts",
+              "row": 2,
+              "role": null,
+              "role$": null,
+              "side": null,
+              "settles": true,
+              "id": "$builder",
+              "name": "ТОВ «Майстер»"
+            }
+          ],
+          "typeLabel": "Інвентаризація розрахунків з контрагентами",
+          "org$": "ТОВ «Тестова організація»",
+          "warnings": [
+            {
+              "field": "countedDebts[0].expiredAmount",
+              "message": "Розрахунки, рядок 1: строк позовної давності минув за 6 000,00 грн: спишіть її документом «Списання безнадійної дебіторської заборгованості» на підставі цього акта (Положення № 879, розд. III п. 7.5)",
+              "code": "closing.settlement_count_expired",
+              "fix": "…"
+            },
+            {
+              "field": "countedDebts[2].expiredAmount",
+              "message": "Розрахунки, рядок 3: строк позовної давності минув за 3 600,00 грн: спишіть її на дохід документом «Списання кредиторської заборгованості» за окремим актом (друк «Акт про кредиторську заборгованість, строк позовної давності якої минув») (Положення № 879, розд. III п. 7.5)",
+              "code": "closing.settlement_count_expired",
+              "fix": "…"
+            }
+          ],
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5,
+          "/tables/countedDebts/0": 13,
+          "/tables/countedDebts/1": 11,
+          "/tables/countedDebts/2": 13,
+          "/warnings/0/fix": 4,
+          "/warnings/1/fix": 4
+        }
+      },
+      "x-source": {
+        "case": "closing/settlement-count-expired-debts",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

@@ -6,19 +6,22 @@
 
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::Months;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
-use engine::typed::{DocDraft, TypedRow};
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, TypedRow};
 
 use super::{HrTransfer, HrTransferHeader, TransferKind};
 use crate::domain::text::fmt_date;
+use crate::hr::documents::common::TermsFields;
 use crate::hr::model::calendar::Calendar;
+use crate::hr::model::catalogs::employee::{Employee, vacation_right_rows};
 use crate::hr::model::norms::keys;
+use crate::hr::queries::employment::{Terms, Timeline};
 
 /// Errors of a transfer order (a part of its invariants, `impl DocInvariants for HrTransfer`).
 pub fn validate_transfer(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &DocDraft<HrTransfer>,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
@@ -46,8 +49,61 @@ pub fn validate_transfer(
     Ok(())
 }
 
+/// A change of the expense account alone takes no personnel order, so it names the account and
+/// leaves the terms of work as they are: a changed one needs an order of another kind.
+pub fn validate_expense_only(
+    doc: &DocDraft<HrTransfer>,
+    in_force: &Terms,
+    errors: &mut Vec<FieldError>,
+) {
+    let (f, h, terms) = (HrTransferHeader::F, &doc.header, TermsFields::F);
+    if TransferKind::or_default(h.kind) != TransferKind::ExpenseAccount {
+        return;
+    }
+    if h.expense.is_none() {
+        errors.push(
+            f.expense
+                .error("Вкажіть рахунок, на який іде зарплата з дати «Діє з»"),
+        );
+    }
+
+    let t = &h.terms;
+    let differs = |new: Option<Id>, old: Option<Id>| new.is_some() && new != old;
+    let changed = [
+        (
+            terms.division.name(),
+            differs(t.division.map(|r| r.id()), in_force.division),
+        ),
+        (
+            terms.position.name(),
+            differs(t.position.map(|r| r.id()), in_force.position),
+        ),
+        (
+            f.work_schedule.name(),
+            differs(h.work_schedule.map(|r| r.id()), in_force.schedule),
+        ),
+        (
+            terms.salary.name(),
+            t.salary.is_some_and(|s| s != in_force.salary),
+        ),
+        (
+            terms.work_rate.name(),
+            t.work_rate.is_some_and(|r| r != in_force.rate),
+        ),
+    ];
+    for (field, _) in changed.into_iter().filter(|(_, changed)| *changed) {
+        errors.push(FieldError::new(
+            field,
+            "Умови праці змінює кадровий наказ: поверніть чинне значення або оберіть інший вид переведення",
+        ));
+    }
+}
+
 /// Warnings of a transfer order.
-pub fn transfer_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub fn transfer_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let f = HrTransferHeader::F;
     let mut out = Vec::new();
     let Some(from) = doc.header.read(f.effective_date)? else {
@@ -55,9 +111,11 @@ pub fn transfer_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resu
     };
     let cal = Calendar::load(ctx)?;
     let martial = cal.is_martial(from);
+
     // From the day the Law came into force, while martial law lasts, ч. 1, 2 ст. 3 Закону № 2136-IX
     // switch off the one-month limit of ч. 2 ст. 33 and the notice of ч. 3 ст. 32 КЗпП.
     let transfer_unlimited = martial && keys::TEMP_TRANSFER_LIMIT_SUSPENDED.in_force(ctx, from)?;
+
     // The notice follows ч. 3 ст. 32 КЗпП and the redactions of ч. 2 ст. 3 Закону № 2136-IX (the
     // norm `hr.working_conditions_notice`): it is not applied 24.03–18.07.2022, and from 19.07.2022
     // it is given «не пізніш як до запровадження», while martial law lasts.
@@ -128,9 +186,63 @@ pub fn transfer_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resu
         | TransferKind::Transfer
         | TransferKind::Temp
         | TransferKind::Move
-        | TransferKind::SalaryChange => {}
+        | TransferKind::SalaryChange
+        | TransferKind::ExpenseAccount => {}
     }
+
     Ok(out)
+}
+
+/// The additional vacations of ст. 7, 8 Закону «Про відпустки» depend on the work: their length is
+/// set by the time the employee is busy in those conditions (ч. 2 ст. 7, ч. 2 ст. 8), and only that
+/// work counts towards them (ч. 2 ст. 9). A transfer to another position does not end the right of
+/// the card, so a right in force without its last day goes on being accrued. The program does not
+/// know whether the new position gives it too: the accountant decides.
+pub fn additional_leave_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Notice>> {
+    let f = HrTransferHeader::F;
+    let (Some(from), Some(employee)) = (
+        doc.header.read(f.effective_date)?,
+        doc.header.read(f.employee)?,
+    ) else {
+        return Ok(None);
+    };
+    if !TransferKind::or_default(doc.header.read(f.kind)?).changes_work() {
+        return Ok(None);
+    }
+    let Some(card) = ctx.catalog_item_opt(&employee.id())? else {
+        return Ok(None);
+    };
+    let rights: Vec<String> = vacation_right_rows(&card)?
+        .into_iter()
+        .filter(|r| r.to.is_none() && r.from.is_none_or(|d| d < from))
+        .filter_map(|r| r.kind.filter(|k| k.is_alternative_ground()))
+        .map(|k| format!("«{}»", k.label()))
+        .collect();
+    if rights.is_empty() {
+        return Ok(None);
+    }
+
+    let emp = Employee::from_item(&card)?;
+    let before = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
+    let old = before.terms_on(from).and_then(|t| t.into_value().position);
+    let new = doc.header.read(TermsFields::F.position)?.map(|p| p.id());
+    if old == new {
+        return Ok(None);
+    }
+    Ok(Some(Notice::on(
+        N::TransferAdditionalLeave,
+        FieldError::new(
+            TermsFields::F.position.name(),
+            format!(
+                "У картці працівника є право на додаткову відпустку без дати «По»: {}. Воно залежить від роботи на посаді (ч. 2 ст. 7, ч. 2 ст. 8, ч. 2 ст. 9 Закону «Про відпустки»), а переведення його не припиняє. Якщо нова посада такого права не дає, вкажіть у картці «По» — {}: інакше дні й далі нараховуватимуться",
+                rights.join(", "),
+                fmt_date(from - chrono::Days::new(1)),
+            ),
+        ),
+    )))
 }
 
 /// Staff schedule warnings for a transfer that changes the work. The occupancy of the position

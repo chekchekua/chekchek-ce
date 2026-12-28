@@ -66,18 +66,24 @@ pub use model::{
     WriteoffAccount, WriteoffLine, WriteoffReason,
 };
 
+use std::sync::Arc;
+
 use crate::rules::notices::InventoryNotice;
-use engine::analytics::{DraftAddress, LineRef};
-use engine::core_catalogs::{IncomeItem, Predefined};
-use engine::document::Phase;
-use engine::kinds::ExpenseItem;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{DocDraft, FromBasis, Kind, Remainder, Taken, TypedRow};
+use module_sdk_ledger::analytics::{DraftAddress, LineRef};
+use module_sdk_ledger::app::ByDocType;
+use module_sdk_ledger::core_catalogs::{IncomeItem, Predefined};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Kind, Remainder, Taken, TypedRow};
+use module_sdk_ledger::vat::compensated::{LossRow, REDUCED_RATE_RISK, loss_rows};
+use module_sdk_ledger::vat::conditional::{ConditionalSupplyRows, SupplyRows};
 
 use super::common::estimate_issue_amounts;
-use super::inventory_count::{CountLine, InventoryCount, count_lines};
+use super::inventory_count::{self, CountLine, InventoryCount, InventoryCountTables, count_lines};
 use crate::model::items;
 
 /// Accounts a write-off may debit (the values of [`WriteoffAccount`], the options of the field).
@@ -86,8 +92,17 @@ pub const WRITEOFF_ACCOUNTS: &[(&str, &str)] = WriteoffAccount::OPTIONS;
 impl WriteoffReason {
     /// The account and expense item that a reason suggests; an unknown code (`None`) gets those of
     /// a shortage.
-    fn defaults(reason: Option<WriteoffReason>) -> (WriteoffAccount, Predefined<ExpenseItem>) {
-        match reason {
+    ///
+    /// A warranty repair is paid by the provision (473); without one it is a selling expense
+    /// ([`WriteoffReason::repair_without_provision`]).
+    fn defaults(
+        reason: Option<WriteoffReason>,
+    ) -> (WriteoffAccount, Option<Predefined<ExpenseItem>>) {
+        let (account, item) = match reason {
+            Some(WriteoffReason::WarrantyRepair) => {
+                return (WriteoffAccount::WarrantyProvision, None);
+            }
+            Some(WriteoffReason::Capital) => return (WriteoffAccount::CapitalConstruction, None),
             Some(WriteoffReason::Admin) => (
                 WriteoffAccount::AdministrativeExpenses,
                 ExpenseItem::MATERIALS,
@@ -115,7 +130,17 @@ impl WriteoffReason {
                 WriteoffAccount::OtherOperatingExpenses,
                 items::DEFENSE_TRANSFER,
             ),
-        }
+        };
+        (account, Some(item))
+    }
+
+    /// The account and the expense item of a warranty repair that no provision covers (НП(С)БО 16
+    /// п. 19).
+    fn repair_without_provision() -> (WriteoffAccount, Option<Predefined<ExpenseItem>>) {
+        (
+            WriteoffAccount::SellingExpenses,
+            Some(items::WARRANTY_REPAIR),
+        )
     }
 
     /// Shortages and spoilage of goods whose input VAT was credited can be a conditional supply. So
@@ -133,6 +158,8 @@ impl WriteoffReason {
                 | WriteoffReason::Selling
                 | WriteoffReason::Production
                 | WriteoffReason::Overhead
+                | WriteoffReason::WarrantyRepair
+                | WriteoffReason::Capital
                 | WriteoffReason::MartialDestruction
                 | WriteoffReason::DefenseTransfer,
             )
@@ -163,6 +190,8 @@ impl WriteoffReason {
                 | WriteoffReason::Selling
                 | WriteoffReason::Production
                 | WriteoffReason::Overhead
+                | WriteoffReason::WarrantyRepair
+                | WriteoffReason::Capital
                 | WriteoffReason::MartialDestruction
                 | WriteoffReason::DefenseTransfer,
             )
@@ -185,6 +214,8 @@ impl WriteoffReason {
                 | WriteoffReason::Selling
                 | WriteoffReason::Production
                 | WriteoffReason::Overhead
+                | WriteoffReason::WarrantyRepair
+                | WriteoffReason::Capital
                 | WriteoffReason::DefenseTransfer,
             )
             | None => false,
@@ -210,7 +241,11 @@ impl DocumentType for StockWriteoffType {
         meta::meta()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = StockWriteoffHeader::F;
         // The reason is «Нестача» by `default_value`; an unknown code is the error of the field.
         let reason = doc.header.read(f.reason)?;
@@ -235,7 +270,7 @@ impl DocumentType for StockWriteoffType {
     /// follow the new reason by their rule ([`ROW_ADDRESS`]).
     fn fields_changed(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -244,14 +279,14 @@ impl DocumentType for StockWriteoffType {
             // Derives the mark of the new reason again, even after a change by hand.
             doc.header
                 .insert(f.conditional_supply.name().to_string(), Value::Null);
-            engine::meta::derived::set_manual(&mut doc.header, f.conditional_supply.name(), false);
+            derived::release(&mut doc.header, f.conditional_supply.name());
         }
         Ok(())
     }
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -277,10 +312,12 @@ impl DocumentType for StockWriteoffType {
         if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
         }
+        out.notices(inventory_count::results_warning(ctx, doc)?);
         // The reason of a posted document was checked before posting.
         if doc.header.read(StockWriteoffHeader::F.reason)? == Some(WriteoffReason::NaturalLoss) {
             out.notices(natural_loss_warnings(ctx, doc)?);
         }
+        out.notices(reduced_rate_warnings(ctx, doc)?);
         Ok(())
     }
 
@@ -290,7 +327,7 @@ impl DocumentType for StockWriteoffType {
 }
 
 /// The warnings of the document ([`Phase::Edit`]).
-fn edit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn edit_warnings(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = martial_warnings(doc)?;
     out.extend(free_transfer_warnings(doc)?);
     out.extend(vat_warnings(ctx, doc)?);
@@ -315,7 +352,9 @@ fn martial_warnings(doc: &Document) -> Result<Vec<Notice>> {
             | WriteoffReason::Admin
             | WriteoffReason::Selling
             | WriteoffReason::Production
-            | WriteoffReason::Overhead,
+            | WriteoffReason::Overhead
+            | WriteoffReason::WarrantyRepair
+            | WriteoffReason::Capital,
         )
         | None => return Ok(Vec::new()),
     };
@@ -355,7 +394,7 @@ fn free_transfer_warnings(doc: &Document) -> Result<Vec<Notice>> {
             .at(LineRef::new(goods.name(), i).path(&format!(
                 "{}.{}",
                 l.expense.name(),
-                engine::meta::ADDRESS_ACCOUNT
+                module_sdk_ledger::meta::ADDRESS_ACCOUNT
             )))
         })
         .collect())
@@ -363,7 +402,7 @@ fn free_transfer_warnings(doc: &Document) -> Result<Vec<Notice>> {
 
 /// Returns the VAT warnings of a shortage or spoilage without the mark. Those of a natural loss
 /// come with the posting (`check_books`).
-fn vat_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn vat_warnings(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let f = StockWriteoffHeader::F;
     let reason = doc.header.read(f.reason)?;
     if reason == Some(WriteoffReason::NaturalLoss) {
@@ -404,6 +443,35 @@ fn natural_loss_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<N
     Ok(out)
 }
 
+/// The rows of the posted document charged on goods bought at a reduced rate: the tax service names
+/// the basic one for written-off stock.
+fn reduced_rate_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
+    let mut out = Vec::new();
+    for row in loss_rows(ctx, doc)?.into_iter().flatten() {
+        if !row.has_reduced_rate() {
+            continue;
+        }
+        let name = ctx.repr(&row.item.to_string())?;
+        out.push(
+            Notice::new(
+                InventoryNotice::LossReducedRate,
+                format!("«{name}» куплено за зниженою ставкою ПДВ — {REDUCED_RATE_RISK}"),
+            )
+            .at(StockWriteoffHeader::F.conditional_supply.name()),
+        );
+    }
+    Ok(out)
+}
+
+/// The goods of the consolidated tax invoice of type 13: what was bought with VAT, a row for each
+/// rate. A document of the former rule gives all its rows.
+fn supply_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Row>> {
+    Ok(match loss_rows(ctx, doc)? {
+        Some(rows) => rows.iter().flat_map(LossRow::supply_rows).collect(),
+        None => doc.rows(StockWriteoffTables::F.goods.name()).to_vec(),
+    })
+}
+
 /// The warning text for a shortage or spoilage without the mark of the conditional supply. For a
 /// shortage, it says that the accountant took the mark off; for spoilage, it states the position of
 /// the tax service (ЗІР, категорія 101.04, № 31344: the liabilities apply to spoiled stock too).
@@ -434,6 +502,25 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<StockWriteoff>()
         .invariants()
         .based_on::<InventoryCount>();
+    let rows: SupplyRows = supply_rows;
+    m.contribute::<ConditionalSupplyRows>(ByDocType::of::<StockWriteoff>(rows));
+}
+
+/// What the posted offsets of a regrading and the write-offs among `docs` took from the shortages of
+/// their count, by item.
+pub(crate) fn recorded_in(
+    docs: &[Document],
+) -> Result<crate::documents::regrading_offset::Offsets> {
+    let (mut done, _) = crate::documents::regrading_offset::offsets_in(docs)?;
+    let l = WriteoffLine::F;
+    for d in docs.iter().filter(|d| d.doc_type == StockWriteoff::CODE) {
+        for r in d.rows(StockWriteoffTables::F.goods.name()) {
+            if let (Some(item), Some(q)) = (r.read(l.item)?, r.read(l.qty)?) {
+                *done.entry(item).or_insert(Qty::ZERO) += q;
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// «Списання товарів» на підставі «Інвентаризація товарів»: takes the shortages of the count: its
@@ -442,11 +529,12 @@ impl FromBasis<InventoryCount> for StockWriteoff {
     fn from_basis(
         count: &DocDraft<InventoryCount>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // The lines read the count strictly (a count without a warehouse is an error).
         let lines = count_lines(ctx, &count.doc)?;
+        inventory_count::refuse_changed(ctx, &count.doc)?;
         let shortages: Vec<&CountLine> = lines.iter().filter(|l| l.diff.is_negative()).collect();
         if shortages.is_empty() {
             return Err(Error::business(format!(
@@ -459,20 +547,16 @@ impl FromBasis<InventoryCount> for StockWriteoff {
         doc.header.write_opt(f.warehouse, count.header.warehouse);
         doc.header.write(f.reason, WriteoffReason::Shortage);
         doc.comment = format!("Нестачі за інвентаризацією {}", count.doc.number);
+        // The commission of the count draws up the act of its shortages.
+        let commission = count.doc.table(InventoryCountTables::F.commission)?;
+        doc.set_table(StockWriteoffTables::F.commission, &commission);
         // What the documents of the count took is no longer a shortage: the offsets of a regrading
         // (Положення № 879, розд. IV п. 5) and the write-offs already posted on it, of any date
         // (otherwise a second «на підставі» would offer the same shortages).
         let l = WriteoffLine::F;
         let left = taken.rest(|docs| {
             // What the offsets of the regrading and the other posted write-offs took, by item.
-            let (mut done, _) = crate::documents::regrading_offset::offsets_in(docs)?;
-            for d in docs.iter().filter(|d| d.doc_type == StockWriteoff::CODE) {
-                for r in d.rows(StockWriteoffTables::F.goods.name()) {
-                    if let (Some(item), Some(q)) = (r.read(l.item)?, r.read(l.qty)?) {
-                        *done.entry(item).or_insert(Qty::ZERO) += q;
-                    }
-                }
-            }
+            let done = recorded_in(docs)?;
             Ok(shortages
                 .iter()
                 .map(|c| {
@@ -507,20 +591,61 @@ impl FromBasis<InventoryCount> for StockWriteoff {
 /// убуток у межах норм»; a row the accountant set otherwise stays.
 pub const ROW_ADDRESS: &str = "inventory.writeoffRowAddress";
 
-/// [`ROW_ADDRESS`] for the row of `scope`.
-pub(crate) fn derive_row_address(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
-) -> Result<Option<Value>> {
-    let reason = scope
+/// The rule [`ROW_ADDRESS`]. The account of a warranty repair depends on what is left of the
+/// provision today, so it is offered to a new row only: the document that spends the provision keeps
+/// it.
+pub(crate) fn row_address_rule() -> derived::DeriveFn {
+    Arc::new(
+        |ctx: &module_sdk_ledger::ReadCtx<'_>, scope: &derived::DeriveScope<'_>| {
+            let Some(address) = derive_row_address(ctx, scope)? else {
+                return Ok(derived::Derived::Gone);
+            };
+            Ok(match reason_of(scope) {
+                Some(WriteoffReason::WarrantyRepair) => derived::Derived::Offer(address),
+                _ => derived::Derived::Value(address),
+            })
+        },
+    )
+}
+
+/// The reason of the write-off whose row is derived.
+fn reason_of(scope: &derived::DeriveScope<'_>) -> Option<WriteoffReason> {
+    scope
         .value(StockWriteoffHeader::F.reason)
         .and_then(Value::as_str)
-        .and_then(WriteoffReason::parse);
-    let (account, item) = WriteoffReason::defaults(reason);
+        .and_then(WriteoffReason::parse)
+}
+
+/// Whether anything is left of the provision for warranty obligations (473) at the end of `date`.
+fn has_warranty_provision(
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    org: &Id,
+    date: chrono::NaiveDate,
+) -> Result<bool> {
+    let provision = AccountQuery::new(module_sdk_ledger::acc::WARRANTY_PROVISION.code());
+    let at = MomentBound::end_of_day(date);
+    Ok(ctx.account_net(org, &provision, at)?.is_negative())
+}
+
+/// The address of a new row by the reason of the write-off.
+pub(crate) fn derive_row_address(
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
+) -> Result<Option<Value>> {
+    let reason = reason_of(scope);
+    let (account, item) = match (reason, scope.org, scope.date) {
+        (Some(WriteoffReason::WarrantyRepair), Some(org), Some(date))
+            if !has_warranty_provision(ctx, &org, date)? =>
+        {
+            WriteoffReason::repair_without_provision()
+        }
+        _ => WriteoffReason::defaults(reason),
+    };
     let l = WriteoffLine::F;
     let mut r = Row::new();
     r.set_address_account(l.expense, Some(account.code()));
     if account.needs_expense_item()
+        && let Some(item) = item
         && let Some(it) = item.find(ctx)?
     {
         r.set_address_value(l.expense, ExpenseItem::CODE, Some(it.id()));
@@ -528,7 +653,7 @@ pub(crate) fn derive_row_address(
     // The analytics the accountant added (a division of 23) are kept with the address of the
     // reason.
     Ok(r.into_iter().next().map(|(_, v)| {
-        engine::meta::derived::with_added_analytics(v, scope.value(l.expense), &[ExpenseItem::CODE])
+        derived::with_added_analytics(v, scope.value(l.expense), &[ExpenseItem::CODE])
     }))
 }
 
@@ -544,13 +669,13 @@ mod tests {
                 WRITEOFF_ACCOUNTS.iter().any(|(a, _)| *a == account.code()),
                 "{reason:?} → {account:?}"
             );
-            assert!(!item.code().is_empty());
+            assert_eq!(item.is_some(), account.needs_expense_item(), "{reason:?}");
             assert_eq!(reason_label(Some(*reason)), reason.label());
         }
         let shortage = Some(WriteoffReason::Shortage);
         let code = |r: Option<WriteoffReason>| {
             let (a, i) = WriteoffReason::defaults(r);
-            (a.code(), i.code())
+            (a.code(), i.map_or("", |i| i.code()))
         };
         assert_eq!(code(shortage), ("947", "shortage"));
         assert_eq!(
@@ -558,6 +683,8 @@ mod tests {
             ("23", "production_materials")
         );
         assert_eq!(code(None), ("947", "shortage"));
+        assert_eq!(code(Some(WriteoffReason::WarrantyRepair)), ("473", ""));
+        assert_eq!(code(Some(WriteoffReason::Capital)), ("151", ""));
         assert_eq!(reason_label(None), "Списання");
         let natural = Some(WriteoffReason::NaturalLoss);
         assert!(WriteoffReason::conditional_supply(shortage));

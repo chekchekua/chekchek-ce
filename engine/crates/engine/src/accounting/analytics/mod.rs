@@ -5,6 +5,7 @@
 //! format of the books, the sets of dimensions and the rule codes belong to the platform
 //! ([`crate::platform::analytics`]).
 
+pub mod address_history;
 pub mod ceiling;
 pub(crate) mod entry;
 pub mod object;
@@ -33,6 +34,8 @@ pub(crate) fn register(app: &mut crate::app::CoreBuilder<'_>) {
         ceiling: ceiling::ceiling,
         type_facts: org::type_facts,
         object_catalog: object::ANALYTIC_OBJECT,
+        contract_objects: object::contract_objects,
+        contract_of: object::contract_of,
         closing_allocates: org::closing_allocates,
     });
     app.seed(crate::app::Seed::revised(

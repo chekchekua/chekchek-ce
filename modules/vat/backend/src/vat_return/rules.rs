@@ -5,8 +5,8 @@
 //! * the tax liabilities of the return before rounding (the leaf lines summed into line 9: 1.1–1.3,
 //!   4.x, 6.x, 7.1) = the entries of 641 (ПДВ) whose role is «податкові зобов'язання» or
 //!   «коригування зобов'язань поточного періоду», declared in the month (stage 2:
-//!   `engine::vat::role`): Кт 641 of the documents of the first events, Дт 641 Кт 643 of the
-//!   registered decreasing adjustments (in the month they are declared), the liability of a tax
+//!   `module_sdk_ledger::vat::role`): Кт 641 of the documents of the first events, Дт 641 Кт 643 of
+//!   the registered decreasing adjustments (in the month they are declared), the liability of a tax
 //!   invoice of type 14 Дт 644 Кт 641;
 //! * the tax credit of the return before rounding (the leaf lines of line 17 without the carry of
 //!   line 16: 10.1–10.3, 11.x, 13.x, 14, 15) = the entries of 641 (ПДВ) whose role is «податковий
@@ -19,19 +19,20 @@
 //! The payment and the refund of VAT, a fine, an offset between taxes, a technical transfer between
 //! 643 / 644 and 641, a correction of a past period (it goes into the clarifying calculation of
 //! that period) and the opening balances are roles that are not lines of the return (`match` over
-//! [`engine::vat::role::VatPostingRole`]): the rule does not guess them by the account on the other
-//! side of the entry. A manual operation names the role in its row (the field «Роль ПДВ»). A row
-//! that leaves it blank, although by the shape of its entry it belongs to a line of the return,
-//! counts in neither sum: the rule reports its amount apart. The leaf lines are compared before
-//! they are rounded to whole hryvnias (Порядок № 21 розд. III п. 4), so the equality is exact. The
-//! return is the sum payable of ПКУ п. 200.1, and the balance of 641 shows the same debt in the
-//! books (Закон № 996-XIV ст. 11 ч. 1: the reporting is made on the data of the books). Порядок
-//! № 21: **(unverified)** the redaction.
+//! [`module_sdk_ledger::vat::role::VatPostingRole`]): the rule does not guess them by the account
+//! on the other side of the entry. A manual operation names the role in its row (the field «Роль
+//! ПДВ»). A row that leaves it blank, although by the shape of its entry it belongs to a line of
+//! the return, counts in neither sum: the rule reports its amount apart. The leaf lines are
+//! compared before they are rounded to whole hryvnias (Порядок № 21 розд. III п. 4), so the
+//! equality is exact. The return is the sum payable of ПКУ п. 200.1, and the balance of 641 shows
+//! the same debt in the books (Закон № 996-XIV ст. 11 ч. 1: the reporting is made on the data of
+//! the books). Порядок № 21: **(unverified)** the redaction.
 //!
-//! The rule is declared with the template Т9 `FormLine` (`engine::invariants::FormLine`): the
-//! return and the turnovers of 641 are two forms of the owner, each computed once per month and
-//! check. It is checked at the filing (gate `APPROVE`): the fill of J0200126 / F0200126 runs the
-//! filing gate of the template for the period of the return (one check, one rule), and
+//! The rule is declared with the template Т9 `FormLine`
+//! (`module_sdk_ledger::invariants::FormLine`): the return and the turnovers of 641 are two forms
+//! of the owner, each computed once per month and check. It is checked at the filing (gate
+//! `APPROVE`): the fill of J0200126 / F0200126 runs the filing gate of the template for the period
+//! of the return (one check, one rule), and
 //! `integrity.start` reports it for every month with VAT data.
 //!
 //! Its outcome is `WARN`: a mismatch does not forbid the filing, because the return is right by the
@@ -45,17 +46,18 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::invariants::{FormLine, FormSource, LineBreach, LineCheck, Span, Term};
-use engine::prelude::*;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome};
-use engine::{RuleMeta, report::std_params};
+use module_sdk_ledger::invariants::{FormLine, FormSource, LineBreach, LineCheck, Span, Term};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::{ReturnOfMonth, VatPeriodKind};
+use module_sdk_ledger::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome};
+use module_sdk_ledger::{RuleMeta, report::std_params};
 
 use crate::model::rates::money;
 use crate::vat_return::domain::lines::{
     CREDIT, LIABILITIES, SECTION_I_LINE_CODES, SECTION_II_LINE_CODES,
 };
-use crate::vat_return::queries::declaration::first_period;
-use engine::accounting::vat::role::{DeclarationPart, RoleReader, RoleSource, VatPostingRole};
+use crate::vat_return::queries::declaration::{first_period, span_of};
+use module_sdk_ledger::vat::role::{DeclarationPart, RoleReader, RoleSource, VatPostingRole};
 
 /// Code of the rule.
 pub const DECLARATION_MATCHES_LEDGER: &str = "vat.declaration_matches_ledger";
@@ -63,11 +65,11 @@ pub const DECLARATION_MATCHES_LEDGER: &str = "vat.declaration_matches_ledger";
 const PKU: &str = "Податковий кодекс України";
 
 /// Returns the turnovers of 641 (ПДВ) for a period by the roles of the entries
-/// (`engine::vat::role`), as `(liabilities, credit)`: the entries declared in the period whose role
-/// is a line of the return (the liabilities and their adjustments, the credit and its adjustments),
-/// signed by the side of 641 «ПДВ» ([`engine::vat::role::effect`]). The payment, the refund, a
-/// fine, an offset between taxes, a technical transfer, a correction of a past period and an
-/// opening balance are not lines of the return: `match` names every role.
+/// (`module_sdk_ledger::vat::role`), as `(liabilities, credit)`: the entries declared in the period
+/// whose role is a line of the return (the liabilities and their adjustments, the credit and its
+/// adjustments), signed by the side of 641 «ПДВ» (`engine::vat::role::effect`). The payment, the
+/// refund, a fine, an offset between taxes, a technical transfer, a correction of a past period and
+/// an opening balance are not lines of the return: `match` names every role.
 ///
 /// It reads the entries of the period and the later ones: an entry belongs to the period of the
 /// return that declares it (a tax invoice of type 14 registered in time after its month belongs to
@@ -80,12 +82,12 @@ const PKU: &str = "Податковий кодекс України";
 fn ledger(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    period: &engine::tax_profile::VatReturnPeriod,
+    period: &module_sdk_ledger::tax_profile::VatReturnPeriod,
 ) -> Result<(Amount, Amount, Amount)> {
     let entries = ctx.gl_entries(&EntryQuery {
         org: Some(*org),
         from: Some(period.from()),
-        account: Some(engine::acc::TAXES.code().into()),
+        account: Some(module_sdk_ledger::acc::TAXES.code().into()),
         ..Default::default()
     })?;
     let mut roles = RoleReader::new(ctx)?;
@@ -127,19 +129,19 @@ fn period_of_span(
     ctx: &ReadCtx<'_>,
     org: &Id,
     span: &Span,
-) -> Result<engine::tax_profile::VatReturnPeriod> {
-    crate::vat_return::queries::declaration::span_of(ctx, org, Period::of(span.to))
+) -> Result<module_sdk_ledger::tax_profile::VatReturnPeriod> {
+    span_of(ctx, org, Period::of(span.to))
 }
 
 /// The span of the rule for a return period (a month, or a quarter for a ФОП, п. 202.3 ПКУ, by the
 /// period of the return): from its first day to the day its deadlines count from (the end of its
 /// month or quarter), named by the period.
-pub fn span_of_return(period: &engine::tax_profile::VatReturnPeriod) -> Span {
-    // A month is labelled as the texts of the rule word it («жовтень 2026»); a quarter gets its
-    // name.
+pub fn span_of_return(period: &module_sdk_ledger::tax_profile::VatReturnPeriod) -> Span {
+    // A month is labelled as the texts of the rule word it («жовтень 2026»); a quarter and the
+    // first period of a payer get their names.
     let label = match period.kind() {
-        engine::tax_profile::VatPeriodKind::Month => period.key_month().label_ua(),
-        engine::tax_profile::VatPeriodKind::Quarter => period.label(),
+        VatPeriodKind::Month if period.is_whole() => period.key_month().label_ua(),
+        VatPeriodKind::Month | VatPeriodKind::Quarter => period.label(),
     };
     Span {
         from: period.from(),
@@ -152,14 +154,14 @@ pub fn span_of_return(period: &engine::tax_profile::VatReturnPeriod) -> Span {
 /// ФОП, the quarter so far).
 pub fn span_holding(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Span> {
     Ok(span_of_return(
-        &engine::tax_profile::vat_return_period_holding(ctx, org, date)?,
+        &module_sdk_ledger::tax_profile::vat_return_period_holding(ctx, org, date)?,
     ))
 }
 
 /// The unrounded lines of the return that the rule compares (the form of the template): the figures
 /// of the return period, as exact sums of its months.
 fn declaration_lines(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<BTreeMap<String, Amount>> {
-    let f = crate::vat_return::queries::declaration::span_figures(
+    let f = crate::vat_return::queries::declaration::span_figures_but_10_4(
         ctx,
         org,
         &period_of_span(ctx, org, span)?,
@@ -302,7 +304,7 @@ fn finish(f: Finding, b: &LineBreach<'_>) -> Finding {
 
 /// The last day of the month of `date`.
 fn month_end(date: NaiveDate) -> NaiveDate {
-    kernel::dates::last_day_of_month(date)
+    module_sdk_ledger::kernel::dates::last_day_of_month(date)
 }
 
 /// The return periods in the area of a check, each a month or a quarter of a ФОП (from the core
@@ -315,7 +317,7 @@ fn spans(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Span>> {
     let entries = ctx.read.gl_entries(&EntryQuery {
         org: Some(*org),
         to: area.to,
-        account: Some(engine::acc::TAXES.code().into()),
+        account: Some(module_sdk_ledger::acc::TAXES.code().into()),
         ..Default::default()
     })?;
     let last = entries
@@ -330,14 +332,14 @@ fn spans(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Span>> {
         .max(first.last_day());
     // The period holding the last entry is checked in full: a quarter of a ФОП is looked up by its
     // last month, which comes after the month of the entry.
-    let until = engine::tax_profile::vat_return_period_holding(&ctx.read, org, last)?
+    let until = module_sdk_ledger::tax_profile::vat_return_period_holding(&ctx.read, org, last)?
         .deadline_base()
         .max(month_end(last));
     let mut out: Vec<Span> = Vec::new();
     let mut month = first;
     while month.first_day() <= until {
-        match engine::tax_profile::vat_return_of_month(&ctx.read, org, month)? {
-            engine::tax_profile::ReturnOfMonth::Return(period) => {
+        match module_sdk_ledger::tax_profile::vat_return_of_month(&ctx.read, org, month)? {
+            ReturnOfMonth::Return(period) => {
                 let end = period.deadline_base();
                 let in_area =
                     area.from.is_none_or(|f| end >= f) && area.to.is_none_or(|t| end <= t);
@@ -345,8 +347,8 @@ fn spans(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Span>> {
                     out.push(span_of_return(&period));
                 }
             }
-            // A month inside the quarter of a ФОП: checked with its quarter.
-            engine::tax_profile::ReturnOfMonth::InsideOf(_) => {}
+            // A month inside the quarter of a ФОП or the first period: checked with that period.
+            ReturnOfMonth::InsideOf(_) | ReturnOfMonth::TakenIn { .. } => {}
         }
         month = month.next();
     }
@@ -381,7 +383,7 @@ fn meta(m: RuleMeta) -> RuleMeta {
         .since("0.5.0")
         .cost(Cost::PerOrgPeriod)
         .registers(&[crate::registers::vat_invoices::REGISTER])
-        .accounts(&[engine::acc::TAXES.code()])
+        .accounts(&[module_sdk_ledger::acc::TAXES.code()])
 }
 
 /// `vat.declaration_matches_ledger`, declared with the template Т9 `FormLine` (see the module
@@ -405,8 +407,8 @@ pub const DECLARATION_MATCHES_LEDGER_RULE: FormLine = FormLine::new(
 #[derive(Debug, Default)]
 pub struct Filing {
     /// The findings that refuse the export (`BUSINESS` / `BUG`) or are remarks of the package
-    /// (`INFO`), with the code of the rule (`regforms::Filled::filing`).
-    pub findings: engine::invariants::Filing,
+    /// (`INFO`), with the code of the rule (`module_sdk_ledger::xml::Filled::filing`).
+    pub findings: module_sdk_ledger::invariants::Filing,
     /// `WARN`: the package is exported only on the accountant's confirmation
     /// (`VatNotice::DeclarationLedgerMismatch`).
     pub confirm: Vec<String>,
@@ -415,9 +417,7 @@ pub struct Filing {
 /// Returns the findings of the rule for the period of a return being filed, as filling the form
 /// reports them ([`Filing`]).
 pub fn filing_problems(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Filing> {
-    let span = span_of_return(&crate::vat_return::queries::declaration::span_of(
-        ctx, org, period,
-    )?);
+    let span = span_of_return(&span_of(ctx, org, period)?);
     let mut filing = DECLARATION_MATCHES_LEDGER_RULE.filing(ctx, org, &span)?;
     let registry = ctx.app().rule_registry();
     let outcome = registry

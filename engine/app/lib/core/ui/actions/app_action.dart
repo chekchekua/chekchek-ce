@@ -24,6 +24,7 @@ class AppAction {
     this.keyInLabel = true,
     this.menu = const [],
     this.buttonLabel,
+    this.whileRunning,
   });
 
   /// Built from the model: the label (`meta.label`), whether the command is
@@ -41,6 +42,7 @@ class AppAction {
     IconData? icon,
     bool primary = false,
     bool keyInLabel = true,
+    void Function(String running)? whileRunning,
     required Future<String?> Function() run,
   }) => AppAction(
     id: meta.id,
@@ -55,6 +57,7 @@ class AppAction {
     destructive: meta.destructive,
     confirm: confirm ?? meta.confirm,
     keyInLabel: keyInLabel,
+    whileRunning: whileRunning,
   );
 
   /// Stable id: the button's key `action-<id>`, its semantics
@@ -114,6 +117,13 @@ class AppAction {
   /// chosen by the setting «Після проведення лишатися в документі», and its
   /// menu names both; the tooltip says [label] with the key.
   final String? buttonLabel;
+
+  /// What the key of this action does while another action of the host runs
+  /// (`running` is its [id]); `null` (the default) is nothing. «Друк» pressed
+  /// during «Провести» waits for the saved document this way. The screen
+  /// decides alone: [enabled] says what could be done before the running
+  /// action.
+  final void Function(String running)? whileRunning;
 
   /// The question asked before the action runs (it names the object: «Вимкнути
   /// користувача «…»?»); if set, the action asks it.

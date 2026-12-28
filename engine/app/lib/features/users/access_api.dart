@@ -1,12 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/signed_in_user.dart';
 import '../../core/json.dart';
 import '../../core/models/notification.dart';
 import '../../core/models/server_enums.g.dart';
 import '../../core/providers.dart';
 import '../../core/reload_on_changes.dart';
 import '../../core/rpc/rpc_client.dart';
-import '../auth/auth_controller.dart';
 
 /// A database role as `access.role.list` shows it: a system role from the seed
 /// (read-only, updated by a release) or a role of the database. [seed] is the

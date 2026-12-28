@@ -29,15 +29,18 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{
     Absent, Aggregate, Bound, BoundBreach, Bounded, Demand, Demands, Factor, NormPresent, Presence,
 };
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 
 use super::commissioned::commissioned;
+use super::{key_name, key_part};
 use crate::documents::{COMMISSIONING, OPENING};
 use crate::domain::term::Months;
 use crate::model::catalogs::fixed_asset::{lawful_tax_life, min_term_exempt, min_term_version};
@@ -158,17 +161,15 @@ fn lawful(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<Values> {
 
 /// The parts of the key: the asset, the group, the date of commissioning.
 fn parts<'a>(b: &'a BoundBreach<'_>) -> (&'a str, &'a str, Date) {
-    // saturate: a part of the key that the breakdown does not have is blank
-    let value = |i: usize| b.key.get(i).map_or("", |p| p.value.as_str());
-    // saturate: a key without a date is the date of the check
-    let on = kernel::parse_date(value(2)).unwrap_or(b.scope.date());
+    let value = |i: usize| key_part(b, i);
+    // saturate: `of_terms` always writes the date as the third part, so the fallback is unreachable
+    let on = module_sdk_ledger::kernel::parse_date(value(2)).unwrap_or(b.scope.date());
     (value(0), value(1), on)
 }
 
 fn breach_message(b: &BoundBreach<'_>) -> String {
     let (_, group, on) = parts(b);
-    // saturate: a part of the key that the breakdown does not have is blank
-    let name = b.key.first().map_or("", |p| p.name.as_str());
+    let name = key_name(b);
     // saturate: an unknown group shows as its code
     let label = tax_group(group).map_or(group, |g| g.label);
     // saturate: an unknown group cites the general norm of the minimum terms
@@ -176,14 +177,14 @@ fn breach_message(b: &BoundBreach<'_>) -> String {
     if b.index > 0 {
         return format!(
             "«{name}»: податковий строк для групи «{label}» на дату введення в експлуатацію {} — {} міс., а не {} міс.: бухгалтерський строк, якщо він не менший за мінімальний строк групи, інакше — мінімальний ({norm})",
-            kernel::format_date_ua(on),
+            module_sdk_ledger::kernel::format_date_ua(on),
             b.limit.decimal().normalize(),
             b.subject.decimal().normalize()
         );
     }
     format!(
         "«{name}»: мінімальний строк амортизації для групи «{label}» на дату введення в експлуатацію {} — {} р. ({} міс.); податковий строк {} міс. менший ({norm})",
-        kernel::format_date_ua(on),
+        module_sdk_ledger::kernel::format_date_ua(on),
         b.base.decimal().normalize(),
         b.limit.decimal().normalize(),
         b.subject.decimal().normalize()
@@ -259,7 +260,7 @@ fn defined(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
         Some(_) => None,
         None => Some(format!(
             "на дату введення в експлуатацію {} не задано мінімальний строк амортизації групи «{}» (норма законодавства «{}»): податковий строк не перевірено",
-            kernel::format_date_ua(d.at),
+            module_sdk_ledger::kernel::format_date_ua(d.at),
             g.label,
             d.what
         )),

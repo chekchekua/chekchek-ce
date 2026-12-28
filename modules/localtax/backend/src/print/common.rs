@@ -2,9 +2,12 @@
 //! calculation, the document's entries and the signatures.
 
 use chrono::Datelike;
-use engine::prelude::*;
-use print::data::{self, Col, Frame, Signature, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
 use serde::Serialize;
 
 /// The template of «Розрахунок екологічного податку» and «Розрахунок рентної плати за воду».
@@ -31,17 +34,17 @@ pub(crate) fn entries(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
 
 pub(crate) fn signatures(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<Signature>> {
     let org = ctx.organization(&doc.org, doc.date)?;
-    Ok(vec![
-        Signature::new("Склав", "Головний бухгалтер", &org.accountant_name),
-        Signature::new("Перевірив", "Керівник", &org.director_name),
-    ])
+    Ok(Signature::accountant("Склав", &org)
+        .into_iter()
+        .chain([Signature::head("Перевірив", &org)])
+        .collect())
 }
 
 /// The data for [`TEMPLATE`]: one of the module's quarterly calculations.
 #[derive(Serialize)]
 pub(crate) struct CalcFormData {
     pub frame: Frame,
-    pub org: engine::Party,
+    pub org: module_sdk_ledger::Party,
     pub title: &'static str,
     pub number: String,
     pub date: String,

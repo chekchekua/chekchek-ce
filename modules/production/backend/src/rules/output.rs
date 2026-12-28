@@ -17,15 +17,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
-use engine::acc;
-use engine::kinds::{Item, Warehouse};
-use engine::typed::{Kind, RegisterRecord};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::typed::{Kind, RegisterRecord};
 use serde::Serialize;
 
 use super::json_of;
@@ -97,109 +97,135 @@ impl Invariant for OutputMatchesLedger {
         doc: &RecorderData,
         out: &mut Vec<Finding>,
     ) -> Result<()> {
-        // (product, warehouse) → (qty, planned amount)
-        let mut register: BTreeMap<(String, String), (Qty, Amount)> = BTreeMap::new();
-        for m in doc
-            .movements
-            .iter()
-            .filter(|m| m.register == registers::OUTPUT)
-        {
-            let o = OutputRecord::from_reg_row(&m.row)?;
-            // The kinds that go to a warehouse: products, semis, by-products.
-            let to_stock = match o.kind {
-                Some(ReleaseKind::Product | ReleaseKind::Semi | ReleaseKind::ByProduct) => true,
-                Some(ReleaseKind::Service) | None => false,
-            };
-            if !to_stock {
-                continue;
-            }
-            let k = (
-                // saturate: a row without an item forms its own key
-                o.item.map(|x| x.to_string()).unwrap_or_default(),
-                // saturate: a row without a warehouse forms its own key
-                o.warehouse.map(|x| x.to_string()).unwrap_or_default(),
-            );
-            let e = register.entry(k).or_insert((Qty::ZERO, Amount::ZERO));
-            let negative = m.sign < 0;
-            e.0 += if negative { -o.qty } else { o.qty };
-            e.1 += if negative {
-                -o.planned_amount
-            } else {
-                o.planned_amount
-            };
-        }
-        let produced: BTreeSet<&str> = register.keys().map(|(i, _)| i.as_str()).collect();
-        let chart = &ctx.chart;
-        let at = |account: &str, kind: &str, sub: &[Option<String>; 3]| -> Option<String> {
-            chart
-                .get(account)
-                .and_then(|a| a.subconto_index(kind))
-                .and_then(|i| sub[i].clone())
-                .filter(|v| !v.is_empty())
-        };
-        let mut ledger: BTreeMap<(String, String), (Qty, Amount)> = BTreeMap::new();
-        for e in doc.entries.iter().filter(|e| e.source == "primary") {
-            let g = &e.entry;
-            if !chart.is_under(&g.cr, acc::PRODUCTION.code())
-                || !engine::invariants::is_stock_account(chart, &g.dr)
-            {
-                continue;
-            }
-            let Some(item) = at(&g.dr, Item::CODE, &g.dr_sub) else {
-                continue;
-            };
-            let credited = at(&g.cr, Item::CODE, &g.cr_sub);
-            if credited.as_deref() != Some(item.as_str()) && !produced.contains(item.as_str()) {
-                // The returnable waste of the product.
-                continue;
-            }
-            // saturate: an entry without a warehouse subconto forms its own key
-            let wh = at(&g.dr, Warehouse::CODE, &g.dr_sub).unwrap_or_default();
-            let v = ledger
-                .entry((item, wh))
-                .or_insert((Qty::ZERO, Amount::ZERO));
-            // saturate: an entry without a quantity moves none
-            v.0 += g.dr_qty.unwrap_or(Qty::ZERO);
-            v.1 += g.amount;
-        }
-        let keys: BTreeSet<(String, String)> =
-            register.keys().chain(ledger.keys()).cloned().collect();
-        for k in keys {
-            let (rq, ra) = register
-                .get(&k)
-                .copied()
-                // saturate: a key without movements has a zero balance
-                .unwrap_or((Qty::ZERO, Amount::ZERO));
+        let register = by_register(doc)?;
+        let ledger = by_ledger(ctx, doc, &register);
+        let keys: BTreeSet<&Stocked> = register.keys().chain(ledger.keys()).collect();
+        for key in keys {
             // saturate: a key without movements has a zero balance
-            let (lq, la) = ledger.get(&k).copied().unwrap_or((Qty::ZERO, Amount::ZERO));
-            if rq == lq && ra == la {
-                continue;
+            let registered = register.get(key).copied().unwrap_or_default();
+            // saturate: a key without movements has a zero balance
+            let booked = ledger.get(key).copied().unwrap_or_default();
+            if registered != booked {
+                out.push(mismatch(ctx, key, registered, booked)?);
             }
-            out.push(
-                Finding::new(format!(
-                    "Випуск «{}» на склад «{}»: у регістрі «Випуск продукції» {} на {}, у проводках Дт 20 / 25 / 26 Кт 23 — {} на {}",
-                    ctx.name(&k.0),
-                    ctx.name(&k.1),
-                    kernel::format_qty_ua(rq),
-                    kernel::format_amount_ua(ra),
-                    kernel::format_qty_ua(lq),
-                    kernel::format_amount_ua(la),
-                ))
-                .key(json_of(&OutputKey {
-                    item: &k.0,
-                    warehouse: &k.1,
-                }))
-                .magnitude((ra - la).decimal().abs() + (rq - lq).decimal().abs())
-                .details(json_of(&OutputDetails {
-                    item: &k.0,
-                    warehouse: &k.1,
-                    register_qty: rq,
-                    register_amount: ra,
-                    ledger_qty: lq,
-                    ledger_amount: la,
-                })),
-            );
         }
         Ok(())
     }
+}
+
+/// A product put to a warehouse; a movement without one of them forms its own key (blank).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Stocked {
+    item: String,
+    warehouse: String,
+}
+
+/// The output of a [`Stocked`] key: the quantity and the planned amount.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Put {
+    qty: Qty,
+    amount: Amount,
+}
+
+/// The output to stock by the movements of the register: products, semis and by-products.
+fn by_register(doc: &RecorderData) -> Result<BTreeMap<Stocked, Put>> {
+    let mut register: BTreeMap<Stocked, Put> = BTreeMap::new();
+    for movement in doc
+        .movements
+        .iter()
+        .filter(|movement| movement.register == registers::OUTPUT)
+    {
+        let output = OutputRecord::from_reg_row(&movement.row)?;
+        let to_stock = match output.kind {
+            Some(ReleaseKind::Product | ReleaseKind::Semi | ReleaseKind::ByProduct) => true,
+            Some(ReleaseKind::Service) | None => false,
+        };
+        if !to_stock {
+            continue;
+        }
+        let key = Stocked {
+            // saturate: a row without an item forms its own key
+            item: output.item.map(|x| x.to_string()).unwrap_or_default(),
+            // saturate: a row without a warehouse forms its own key
+            warehouse: output.warehouse.map(|x| x.to_string()).unwrap_or_default(),
+        };
+        let put = register.entry(key).or_default();
+        if movement.sign < 0 {
+            put.qty -= output.qty;
+            put.amount -= output.planned_amount;
+        } else {
+            put.qty += output.qty;
+            put.amount += output.planned_amount;
+        }
+    }
+    Ok(register)
+}
+
+/// The output to stock by the entries Дт 20 / 25 / 26 Кт 23. The returnable waste of a product is
+/// not output: the entry credits 23 of another product, and the register does not have the item.
+fn by_ledger(
+    ctx: &CheckCtx<'_>,
+    doc: &RecorderData,
+    register: &BTreeMap<Stocked, Put>,
+) -> BTreeMap<Stocked, Put> {
+    let produced: BTreeSet<&str> = register.keys().map(|key| key.item.as_str()).collect();
+    let chart = &ctx.chart;
+    let at = |account: &str, kind: &str, sub: &[Option<String>; 3]| -> Option<String> {
+        chart
+            .get(account)
+            .and_then(|account| account.subconto_index(kind))
+            .and_then(|i| sub[i].clone())
+            .filter(|value| !value.is_empty())
+    };
+    let mut ledger: BTreeMap<Stocked, Put> = BTreeMap::new();
+    for entry in doc.entries.iter().filter(|entry| entry.source == "primary") {
+        let g = &entry.entry;
+        if !chart.is_under(&g.cr, acc::PRODUCTION.code())
+            || !module_sdk_ledger::invariants::is_stock_account(chart, &g.dr)
+        {
+            continue;
+        }
+        let Some(item) = at(&g.dr, Item::CODE, &g.dr_sub) else {
+            continue;
+        };
+        let credited = at(&g.cr, Item::CODE, &g.cr_sub);
+        if credited.as_deref() != Some(item.as_str()) && !produced.contains(item.as_str()) {
+            continue;
+        }
+        // saturate: an entry without a warehouse subconto forms its own key
+        let warehouse = at(&g.dr, Warehouse::CODE, &g.dr_sub).unwrap_or_default();
+        let put = ledger.entry(Stocked { item, warehouse }).or_default();
+        // saturate: an entry without a quantity moves none
+        put.qty += g.dr_qty.unwrap_or(Qty::ZERO);
+        put.amount += g.amount;
+    }
+    ledger
+}
+
+fn mismatch(ctx: &CheckCtx<'_>, key: &Stocked, registered: Put, booked: Put) -> Result<Finding> {
+    Ok(Finding::new(format!(
+        "Випуск «{}» на склад «{}»: у регістрі «Випуск продукції» {} на {}, у проводках Дт 20 / 25 / 26 Кт 23 — {} на {}",
+        ctx.name(&key.item),
+        ctx.name(&key.warehouse),
+        module_sdk_ledger::kernel::format_qty_ua(registered.qty),
+        module_sdk_ledger::kernel::format_amount_ua(registered.amount),
+        module_sdk_ledger::kernel::format_qty_ua(booked.qty),
+        module_sdk_ledger::kernel::format_amount_ua(booked.amount),
+    ))
+    .key(json_of(&OutputKey {
+        item: &key.item,
+        warehouse: &key.warehouse,
+    })?)
+    .magnitude(
+        (registered.amount - booked.amount).decimal().abs()
+            + (registered.qty - booked.qty).decimal().abs(),
+    )
+    .details(json_of(&OutputDetails {
+        item: &key.item,
+        warehouse: &key.warehouse,
+        register_qty: registered.qty,
+        register_amount: registered.amount,
+        ledger_qty: booked.qty,
+        ledger_amount: booked.amount,
+    })?))
 }

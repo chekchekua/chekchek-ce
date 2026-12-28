@@ -5,16 +5,19 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::accounting::reports::PeriodParams;
-use engine::prelude::*;
-use engine::report::{period_subtitle, std_params};
-use engine::typed::{FieldSet, Ref, ReportRow, ReportRowValues, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::params;
+use module_sdk_ledger::report::{period_subtitle, std_params};
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportRow, ReportRowValues, TypedRow};
 
 use crate::hr::Employee;
 use crate::payroll::calc::accrual_rows;
+use crate::payroll::calc::taxes::PartRates;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
 use crate::payroll::model::income_feature::IncomeFeature;
 use crate::payroll::model::rates::Rates;
+use crate::payroll::regforms::tax_calc::{DfRow, OtherIncome, df_accrued};
 use crate::payroll::registers::payroll_taxes::{TAXES, TaxMove, tax};
 use crate::payroll::reports::common::{
     card_params, employee_param, payslip_drill, posted_payrolls,
@@ -57,9 +60,6 @@ struct OtherLine {
 struct IncomeLine {
     /// PDFO base (grossed up for non-cash income).
     income: Amount,
-    /// Wage-type income (the PSP applies to it).
-    wages: Amount,
-    military_levy_base: Amount,
     psp: Amount,
     pdfo: Amount,
     military_levy: Amount,
@@ -79,6 +79,9 @@ struct EsvLine {
 
 /// Key of a Д1 row within a person and month of action: (category, accrual type).
 type EsvKey = (String, String);
+
+/// The lines of Д1 by person and month of action.
+type EsvLines = BTreeMap<(Id, Period), BTreeMap<EsvKey, EsvLine>>;
 
 /// The columns of the report (`TaxReportRow::columns()`); the cells are written by the builders of a row
 /// with the keys `C.<column>`.
@@ -136,7 +139,7 @@ impl Report for PayrollTaxReport {
     }
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
-        let p: PeriodParams = engine::accounting::reports::params::read(params)?;
+        let p: PeriodParams = params::read(params)?;
         let org = p.org();
         let (from, to) = p.range()?;
         let kinds = Kinds::load(ctx)?;
@@ -149,78 +152,8 @@ impl Report for PayrollTaxReport {
             TaxReportRow::columns(),
         );
         let mut employees: BTreeMap<Id, Employee> = BTreeMap::new();
-        let mut income: BTreeMap<(Id, IncomeFeature), IncomeLine> = BTreeMap::new();
-        let mut esv: BTreeMap<(Id, Period), BTreeMap<EsvKey, EsvLine>> = BTreeMap::new();
-        let mut rates: BTreeMap<Period, Rates> = BTreeMap::new();
-        // income: rows of the posted accrual documents of the range (initial data documents
-        // also write accruals, but they are not income of the reported period)
-        for doc in posted_payrolls(ctx, &org, from, to)? {
-            let month =
-                crate::payroll::calc::doc_period(&doc)?.unwrap_or_else(|| Period::of(doc.date));
-            if let std::collections::btree_map::Entry::Vacant(e) = rates.entry(month) {
-                e.insert(Rates::on(ctx, month.first_day())?);
-            }
-            let r = &rates[&month];
-            for row in accrual_rows(&doc, month)? {
-                let Some(k) = kinds.get(&row.kind) else {
-                    continue;
-                };
-                if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(row.employee)
-                {
-                    e.insert(Employee::load(ctx, &row.employee)?);
-                }
-                let mut sums = crate::payroll::calc::taxes::IncomeSums::default();
-                sums.add(k, &row, r);
-                if k.pdfo || k.military_levy {
-                    let line = income.entry((row.employee, k.income_feature)).or_default();
-                    line.income += sums.pdfo_base;
-                    line.wages += sums.psp_income;
-                    line.military_levy_base += sums.military_levy_base;
-                }
-            }
-        }
-        // The range's taxes by person and income feature: the parts the documents posted
-        // (`rules::pdfo_by_code`), not a split of the person's total by sums of income. The social
-        // benefit reduces the wages.
-        let mut person_taxes: BTreeMap<(Id, IncomeFeature), (Amount, Amount, Amount)> =
-            BTreeMap::new();
-        for t in ctx.turnovers(
-            TAXES,
-            &org,
-            from,
-            to,
-            &DimFilter::new(),
-            &["employee", "tax", "incomeFeature"],
-            Periodicity::None,
-        )? {
-            let (Some(emp), Some(code)) = (
-                engine::stored_id(
-                    t.dim(TaxMove::F.employee.name()),
-                    "вимір «Працівник» регістра",
-                )?,
-                t.dim(TaxMove::F.tax.name()),
-            ) else {
-                continue;
-            };
-            let feature = t
-                .dim(TaxMove::F.income_feature.name())
-                .and_then(IncomeFeature::parse)
-                // saturate: a report or a read method shows a missing value as empty (0 / blank);
-                // it writes nothing to the books
-                .unwrap_or(IncomeFeature::WAGES);
-            let amount = t.net_amount("amount")?;
-            let e = person_taxes.entry((emp, feature)).or_insert((
-                Amount::ZERO,
-                Amount::ZERO,
-                Amount::ZERO,
-            ));
-            match code {
-                tax::PSP => e.0 += amount,
-                tax::PDFO => e.1 += amount,
-                tax::MILITARY_LEVY => e.2 += amount,
-                _ => {}
-            }
-        }
+        let mut income = accrued_income(ctx, &org, (from, to), &kinds, &mut employees)?;
+        let person_taxes = person_taxes(ctx, &org, (from, to))?;
         for (key, (psp, pdfo, ml)) in &person_taxes {
             if psp.is_zero() && pdfo.is_zero() && ml.is_zero() {
                 continue;
@@ -231,85 +164,9 @@ impl Report for PayrollTaxReport {
             l.pdfo += *pdfo;
             l.military_levy += *ml;
         }
-        // Д1 and the paid columns of 4ДФ take the file's rows for every month of the range
-        // (`TaxCalc`) instead of computing them again. So vacation pay, the days of the accrual
-        // month included, is a row of its own with КТН 10, as in the file.
-        let mut month = Period::of(from);
-        while month.first_day() <= to {
-            let calc = crate::payroll::regforms::tax_calc::tax_calc(ctx, &org, month)?;
-            for r in calc.d1.iter().filter(|r| !r.days_only) {
-                if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(r.employee) {
-                    e.insert(Employee::load(ctx, &r.employee)?);
-                }
-                let Some(action) = r.action else {
-                    continue;
-                };
-                let l = esv
-                    .entry((r.employee, action))
-                    .or_default()
-                    .entry((r.category.clone(), r.accrual_type.clone()))
-                    .or_default();
-                l.accrued += r.accrued;
-                l.base += r.within_max + r.min_add;
-                l.esv += r.esv;
-            }
-            for r in &calc.df {
-                if r.paid.is_zero() && r.pdfo_paid.is_zero() && r.ml_paid.is_zero() {
-                    continue;
-                }
-                // The rows outside the payroll (ознаки 157, 109) are of counterparties: below.
-                let is_employee = employees.contains_key(&r.employee)
-                    || ctx
-                        .catalog_item_opt(&r.employee)?
-                        .is_some_and(|c| c.catalog_type == crate::hr::EMPLOYEE);
-                if !is_employee {
-                    continue;
-                }
-                if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(r.employee) {
-                    e.insert(Employee::load(ctx, &r.employee)?);
-                }
-                let l = income.entry((r.employee, r.income_code)).or_default();
-                l.paid += r.paid;
-                l.pdfo_paid += r.pdfo_paid;
-                l.military_levy_paid += r.ml_paid;
-            }
-            month = month.next();
-        }
-        // ознаки 157 і 109: the rows of 4ДФ outside the payroll, by month of the range
-        let mut other: BTreeMap<(Id, IncomeFeature), OtherLine> = BTreeMap::new();
+        let (esv, outside) = file_lines(ctx, &org, (from, to), &mut employees, &mut income)?;
         let mut result = result;
-        let mut month = Period::of(from);
-        while month.first_day() <= to {
-            let o = crate::payroll::regforms::tax_calc::other_income_rows(ctx, &org, month)?;
-            for r in o.rows {
-                let e = other
-                    .entry((r.employee, r.income_code))
-                    .or_insert_with(|| OtherLine {
-                        rnokpp: r.rnokpp.clone(),
-                        name: String::new(),
-                        line: IncomeLine::default(),
-                    });
-                e.line.income += r.accrued;
-                e.line.pdfo += r.pdfo_accrued;
-                e.line.military_levy += r.ml_accrued;
-                e.line.paid += r.paid;
-                e.line.pdfo_paid += r.pdfo_paid;
-                e.line.military_levy_paid += r.ml_paid;
-            }
-            for n in o.notices {
-                if !result.notices.contains(n.message()) {
-                    result.notice(n);
-                }
-            }
-            month = month.next();
-        }
-        for ((cp, _), l) in other.iter_mut() {
-            l.name = ctx
-                .catalog_item_opt(cp)?
-                .map(|c| c.name)
-                // saturate: text for the user: a missing value shows as empty text
-                .unwrap_or_default();
-        }
+        let other = other_lines(ctx, outside, &mut result)?;
         finish(
             ctx,
             result,
@@ -322,6 +179,201 @@ impl Report for PayrollTaxReport {
     }
 }
 
+/// The income of the range by person and income feature, as графа 3а of 4ДФ has it ([`df_accrued`]):
+/// the untaxed part of a gift or an aid under its own code too.
+fn accrued_income(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    (from, to): (NaiveDate, NaiveDate),
+    kinds: &Kinds,
+    employees: &mut BTreeMap<Id, Employee>,
+) -> Result<BTreeMap<(Id, IncomeFeature), IncomeLine>> {
+    let mut income: BTreeMap<(Id, IncomeFeature), IncomeLine> = BTreeMap::new();
+    let mut rates: BTreeMap<Period, Rates> = BTreeMap::new();
+    // income: rows of the posted accrual documents of the range (initial data documents
+    // also write accruals, but they are not income of the reported period)
+    for doc in posted_payrolls(ctx, org, from, to)? {
+        let month = crate::payroll::calc::doc_period(&doc)?.unwrap_or_else(|| Period::of(doc.date));
+        if let std::collections::btree_map::Entry::Vacant(e) = rates.entry(month) {
+            e.insert(Rates::on(ctx, month.first_day())?);
+        }
+        let r = &rates[&month];
+        for row in accrual_rows(&doc, month)? {
+            let k = kinds.require(&row.kind)?;
+            if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(row.employee) {
+                e.insert(Employee::load(ctx, &row.employee)?);
+            }
+            let r = r.of_person(ctx, &employees[&row.employee], month)?;
+            for (code, accrued) in df_accrued(k, &row, &PartRates::general(&r)) {
+                income.entry((row.employee, code)).or_default().income += accrued;
+            }
+        }
+    }
+    Ok(income)
+}
+
+/// (person, income feature) → the social benefit, the PDFO, the military levy.
+type PersonTaxes = BTreeMap<(Id, IncomeFeature), (Amount, Amount, Amount)>;
+
+/// The social benefit, the PDFO and the military levy by person and income feature.
+fn person_taxes(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<PersonTaxes> {
+    // The range's taxes by person and income feature: the parts the documents posted
+    // (`rules::pdfo_by_code`), not a split of the person's total by sums of income. The social
+    // benefit reduces the wages.
+    let mut person_taxes = PersonTaxes::new();
+    for t in ctx.turnovers(
+        TAXES,
+        org,
+        from,
+        to,
+        &DimFilter::new(),
+        &["employee", "tax", "incomeFeature"],
+        Periodicity::None,
+    )? {
+        let (Some(emp), Some(code)) = (
+            module_sdk_ledger::stored_id(
+                t.dim(TaxMove::F.employee.name()),
+                "вимір «Працівник» регістра",
+            )?,
+            t.dim(TaxMove::F.tax.name()),
+        ) else {
+            continue;
+        };
+        let feature = t
+            .dim(TaxMove::F.income_feature.name())
+            .and_then(IncomeFeature::parse)
+            // saturate: a report or a read method shows a missing value as empty (0 / blank);
+            // it writes nothing to the books
+            .unwrap_or(IncomeFeature::WAGES);
+        let amount = t.net_amount("amount")?;
+        let e = person_taxes.entry((emp, feature)).or_insert((
+            Amount::ZERO,
+            Amount::ZERO,
+            Amount::ZERO,
+        ));
+        match code {
+            tax::PSP => e.0 += amount,
+            tax::PDFO => e.1 += amount,
+            tax::MILITARY_LEVY => e.2 += amount,
+            _ => {}
+        }
+    }
+    Ok(person_taxes)
+}
+
+/// The lines of Д1, the paid columns of 4ДФ and its rows outside the payroll by month, as the file
+/// has them.
+fn file_lines(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    (from, to): (NaiveDate, NaiveDate),
+    employees: &mut BTreeMap<Id, Employee>,
+    income: &mut BTreeMap<(Id, IncomeFeature), IncomeLine>,
+) -> Result<(EsvLines, Vec<OtherIncome>)> {
+    let mut esv = EsvLines::new();
+    let mut outside = Vec::new();
+    // Д1 and the paid columns of 4ДФ take the file's rows for every month of the range
+    // (`TaxCalc`) instead of computing them again. So vacation pay, the days of the accrual
+    // month included, is a row of its own with КТН 10, as in the file.
+    let mut month = Period::of(from);
+    while month.first_day() <= to {
+        let calc = crate::payroll::regforms::tax_calc::tax_calc(ctx, org, month)?;
+        for r in calc.d1.iter().filter(|r| !r.days_only) {
+            if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(r.employee) {
+                e.insert(Employee::load(ctx, &r.employee)?);
+            }
+            let Some(action) = r.action else {
+                continue;
+            };
+            let l = esv
+                .entry((r.employee, action))
+                .or_default()
+                .entry((r.category.clone(), r.accrual_type.clone()))
+                .or_default();
+            l.accrued += r.accrued;
+            l.base += r.within_max + r.min_add;
+            l.esv += r.esv;
+        }
+        paid_columns(ctx, &calc.df, employees, income)?;
+        outside.push(calc.other);
+        month = month.next();
+    }
+    Ok((esv, outside))
+}
+
+/// The paid columns of the rows of 4ДФ of the employees.
+fn paid_columns(
+    ctx: &ReadCtx<'_>,
+    rows: &[DfRow],
+    employees: &mut BTreeMap<Id, Employee>,
+    income: &mut BTreeMap<(Id, IncomeFeature), IncomeLine>,
+) -> Result<()> {
+    for r in rows {
+        if r.paid.is_zero() && r.pdfo_paid.is_zero() && r.ml_paid.is_zero() {
+            continue;
+        }
+        // The rows outside the payroll (ознаки 157, 109) are of counterparties: below.
+        let is_employee = employees.contains_key(&r.employee)
+            || ctx
+                .catalog_item_opt(&r.employee)?
+                .is_some_and(|c| c.catalog_type == crate::hr::EMPLOYEE);
+        if !is_employee {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(r.employee) {
+            e.insert(Employee::load(ctx, &r.employee)?);
+        }
+        let l = income.entry((r.employee, r.income_code)).or_default();
+        l.paid += r.paid;
+        l.pdfo_paid += r.pdfo_paid;
+        l.military_levy_paid += r.ml_paid;
+    }
+    Ok(())
+}
+
+/// The lines of the rows of 4ДФ outside the payroll (`months`: of every month of the range).
+fn other_lines(
+    ctx: &ReadCtx<'_>,
+    months: Vec<OtherIncome>,
+    result: &mut ReportResult,
+) -> Result<BTreeMap<(Id, IncomeFeature), OtherLine>> {
+    let mut other: BTreeMap<(Id, IncomeFeature), OtherLine> = BTreeMap::new();
+    for o in months {
+        for r in o.rows {
+            let e = other
+                .entry((r.employee, r.income_code))
+                .or_insert_with(|| OtherLine {
+                    rnokpp: r.rnokpp.clone(),
+                    name: String::new(),
+                    line: IncomeLine::default(),
+                });
+            e.line.income += r.accrued;
+            e.line.pdfo += r.pdfo_accrued;
+            e.line.military_levy += r.ml_accrued;
+            e.line.paid += r.paid;
+            e.line.pdfo_paid += r.pdfo_paid;
+            e.line.military_levy_paid += r.ml_paid;
+        }
+        for n in o.notices {
+            if !result.notices.contains(n.message()) {
+                result.notice(n);
+            }
+        }
+    }
+    for ((cp, _), l) in other.iter_mut() {
+        l.name = ctx
+            .catalog_item_opt(cp)?
+            .map(|c| c.name)
+            // saturate: text for the user: a missing value shows as empty text
+            .unwrap_or_default();
+    }
+    Ok(other)
+}
+
 /// Rows and totals of the tax report.
 fn finish(
     ctx: &ReadCtx<'_>,
@@ -330,38 +382,55 @@ fn finish(
     (from, to): (NaiveDate, NaiveDate),
     mut employees: BTreeMap<Id, Employee>,
     (income, other): DfLines,
-    esv: BTreeMap<(Id, Period), BTreeMap<EsvKey, EsvLine>>,
+    esv: EsvLines,
 ) -> Result<ReportResult> {
     for (emp, _) in income.keys() {
         if let std::collections::btree_map::Entry::Vacant(e) = employees.entry(*emp) {
             e.insert(Employee::load(ctx, emp)?);
         }
     }
-    let order = |id: &Id| {
-        let e = &employees[id];
-        (engine::catalog::uk_sort_key(&e.name), e.id)
-    };
     let first_period = Period::of(from);
-    let person = |row: ReportRow, emp: &Employee| {
-        let emp_s = emp.id.to_string();
-        row.cell(C.rnokpp.name(), &emp.rnokpp)
-            .cell(C.name.name(), &emp.name)
-            .drill(C.name.name(), payslip_drill(org, first_period, &emp_s))
-    };
+    let (group, df) = df_group(org, (from, to), &employees, &(income, other));
+    result.rows.push(group);
+    let (group, tb, te) = d1_group(org, first_period, &employees, &esv);
+    result.rows.push(group);
+    result.rows.extend(d5_groups(ctx, org, from, to)?);
+    result.totals.write(C.income, df.income);
+    result.totals.write(C.psp, df.psp);
+    result.totals.write(C.pdfo, df.pdfo);
+    result.totals.write(C.military_levy, df.military_levy);
+    result.totals.write(C.paid, df.paid);
+    result.totals.write(C.pdfo_paid, df.pdfo_paid);
+    result
+        .totals
+        .write(C.military_levy_paid, df.military_levy_paid);
+    result.totals.write(C.esv_base, tb);
+    result.totals.write(C.esv, te);
+    Ok(result)
+}
+
+/// Додаток 4ДФ: the group of the rows and its totals.
+fn df_group(
+    org: &Id,
+    (from, to): (NaiveDate, NaiveDate),
+    employees: &BTreeMap<Id, Employee>,
+    (income, other): &DfLines,
+) -> (ReportRow, IncomeLine) {
+    let first_period = Period::of(from);
     // додаток 4ДФ: the payroll rows and the rows outside the payroll (157, 109) in one list by name
     let mut df: Vec<((String, Id), IncomeFeature, ReportRow, &IncomeLine)> = Vec::new();
-    for ((emp, code), l) in &income {
+    for ((emp, code), l) in income {
         let e = &employees[emp];
-        let row = person(ReportRow::new(1), e).drill(
+        let row = person_row(e, org, first_period).drill(
             C.income.name(),
             Drill::report(
                 "payroll.sheet",
                 std_params(org, from, to, employee_param(&emp.to_string())),
             ),
         );
-        df.push((order(emp), *code, row, l));
+        df.push((order(e), *code, row, l));
     }
-    for ((cp, code), o) in &other {
+    for ((cp, code), o) in other {
         let row = ReportRow::new(1)
             .cell(C.rnokpp.name(), &o.rnokpp)
             .cell(C.name.name(), &o.name);
@@ -372,27 +441,25 @@ fn finish(
             None => row,
         };
         df.push((
-            (engine::catalog::uk_sort_key(&o.name), *cp),
+            (module_sdk_ledger::catalog::uk_sort_key(&o.name), *cp),
             *code,
             row,
             &o.line,
         ));
     }
     df.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let (mut ti, mut tpsp, mut tp, mut tm) =
-        (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
-    let (mut tpaid, mut tpp, mut tmp) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
+    let mut total = IncomeLine::default();
     let mut group = ReportRow::new(0)
         .style(RowStyle::Group)
         .cell(C.name.name(), "Додаток 4ДФ: доходи, ПДФО і військовий збір");
     for (_, code, row, l) in df {
-        ti += l.income;
-        tpsp += l.psp;
-        tp += l.pdfo;
-        tm += l.military_levy;
-        tpaid += l.paid;
-        tpp += l.pdfo_paid;
-        tmp += l.military_levy_paid;
+        total.income += l.income;
+        total.psp += l.psp;
+        total.pdfo += l.pdfo;
+        total.military_levy += l.military_levy;
+        total.paid += l.paid;
+        total.pdfo_paid += l.pdfo_paid;
+        total.military_levy_paid += l.military_levy_paid;
         group.children.push(
             row.cell(C.income_code.name(), code.code())
                 .amount(C.income.name(), l.income)
@@ -405,17 +472,26 @@ fn finish(
         );
     }
     group = group
-        .amount(C.income.name(), ti)
-        .amount(C.psp.name(), tpsp)
-        .amount(C.pdfo.name(), tp)
-        .amount(C.military_levy.name(), tm)
-        .amount(C.paid.name(), tpaid)
-        .amount(C.pdfo_paid.name(), tpp)
-        .amount(C.military_levy_paid.name(), tmp);
-    result.rows.push(group);
+        .amount(C.income.name(), total.income)
+        .amount(C.psp.name(), total.psp)
+        .amount(C.pdfo.name(), total.pdfo)
+        .amount(C.military_levy.name(), total.military_levy)
+        .amount(C.paid.name(), total.paid)
+        .amount(C.pdfo_paid.name(), total.pdfo_paid)
+        .amount(C.military_levy_paid.name(), total.military_levy_paid);
+    (group, total)
+}
+
+/// Додаток Д1, таблиця 6: the group of the rows and the totals of the base and of the contribution.
+fn d1_group(
+    org: &Id,
+    first_period: Period,
+    employees: &BTreeMap<Id, Employee>,
+    esv: &EsvLines,
+) -> (ReportRow, Amount, Amount) {
     // додаток Д1, таблиця 6
     let mut d1: Vec<(Id, Period, &EsvKey, &EsvLine)> = Vec::new();
-    for ((emp, action), lines) in &esv {
+    for ((emp, action), lines) in esv {
         for (key, l) in lines {
             if l.base.is_zero() && l.esv.is_zero() {
                 continue;
@@ -423,7 +499,7 @@ fn finish(
             d1.push((*emp, *action, key, l));
         }
     }
-    d1.sort_by_key(|(e, a, k, _)| (order(e), *a, (*k).clone()));
+    d1.sort_by_key(|(e, a, k, _)| (order(&employees[e]), *a, (*k).clone()));
     let (mut tb, mut te) = (Amount::ZERO, Amount::ZERO);
     let mut group = ReportRow::new(0)
         .style(RowStyle::Group)
@@ -439,7 +515,7 @@ fn finish(
             te += l.esv;
         }
         let e = &employees[&emp];
-        let mut row = person(ReportRow::new(1), e)
+        let mut row = person_row(e, org, first_period)
             .cell(C.category.name(), category)
             .cell(C.action_period.name(), action.to_string())
             .amount(C.esv_base.name(), l.base)
@@ -450,18 +526,21 @@ fn finish(
         group.children.push(row);
     }
     group = group.amount(C.esv_base.name(), tb).amount(C.esv.name(), te);
-    result.rows.push(group);
-    result.rows.extend(d5_groups(ctx, org, from, to)?);
-    result.totals.write(C.income, ti);
-    result.totals.write(C.psp, tpsp);
-    result.totals.write(C.pdfo, tp);
-    result.totals.write(C.military_levy, tm);
-    result.totals.write(C.paid, tpaid);
-    result.totals.write(C.pdfo_paid, tpp);
-    result.totals.write(C.military_levy_paid, tmp);
-    result.totals.write(C.esv_base, tb);
-    result.totals.write(C.esv, te);
-    Ok(result)
+    (group, tb, te)
+}
+
+/// The persons go by name.
+fn order(e: &Employee) -> (String, Id) {
+    (module_sdk_ledger::catalog::uk_sort_key(&e.name), e.id)
+}
+
+/// The beginning of a row of a person: the name opens the payslip.
+fn person_row(emp: &Employee, org: &Id, first_period: Period) -> ReportRow {
+    let emp_s = emp.id.to_string();
+    ReportRow::new(1)
+        .cell(C.rnokpp.name(), &emp.rnokpp)
+        .cell(C.name.name(), &emp.name)
+        .drill(C.name.name(), payslip_drill(org, first_period, &emp_s))
 }
 
 /// A 4ДФ row outside the payroll opens the settlements with the person, as a payroll row opens the
@@ -472,12 +551,12 @@ fn finish(
 fn other_income_drill(
     org: &Id,
     (from, to): (NaiveDate, NaiveDate),
-    cp: Ref<engine::kinds::Counterparty>,
+    cp: Ref<module_sdk_ledger::kinds::Counterparty>,
     code: &IncomeFeature,
 ) -> Option<Drill> {
     let account = match *code {
-        IncomeFeature::SELF_EMPLOYED => engine::acc::SUPPLIERS.code(),
-        IncomeFeature::DIVIDENDS => engine::acc::DIVIDENDS_PAYABLE.code(),
+        IncomeFeature::SELF_EMPLOYED => module_sdk_ledger::acc::SUPPLIERS.code(),
+        IncomeFeature::DIVIDENDS => module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code(),
         _ => return None,
     };
     Some(Drill::report(
@@ -503,10 +582,16 @@ fn d5_category_label(c: u8) -> &'static str {
 fn d5_event(r: &crate::payroll::regforms::d5::D5Row) -> String {
     let mut parts = vec![d5_category_label(r.category).to_string()];
     if let Some(d) = r.start {
-        parts.push(format!("початок {}", kernel::format_date_ua(d)));
+        parts.push(format!(
+            "початок {}",
+            module_sdk_ledger::kernel::format_date_ua(d)
+        ));
     }
     if let Some(d) = r.end {
-        parts.push(format!("закінчення {}", kernel::format_date_ua(d)));
+        parts.push(format!(
+            "закінчення {}",
+            module_sdk_ledger::kernel::format_date_ua(d)
+        ));
     }
     if r.transfer {
         parts.push("переведення".into());

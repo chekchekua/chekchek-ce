@@ -21,7 +21,7 @@
 //! операційної діяльності», 945 «Втрати від операційної курсової різниці», 949 «Інші витрати
 //! операційної діяльності».
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// The price differences of a return, by sign: income (719) and expense (949) are booked by
 /// separate entries.
@@ -52,7 +52,7 @@ pub fn return_differences(rows: impl IntoIterator<Item = (Amount, Amount)>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
 
     #[test]
     fn the_difference_of_a_return_price_and_the_cost() {

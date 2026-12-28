@@ -5,9 +5,9 @@
 //! (`ACCRUED`), both counted from the start of the register. The finding is a warning: paying the
 //! tax late means a fine and a penalty (ст. 126, 129 ПКУ), not an error in the books.
 
-use engine::prelude::*;
-use engine::typed::RegisterRecord as _;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord as _;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -80,8 +80,11 @@ impl Invariant for DividendAdvancePaid {
                 .map(|(_, _, a, _)| *a)
                 .sum()
         };
-        for (date, op, _, payment) in &rows {
-            if *op != AdvanceOp::Accrued || area.from.is_some_and(|f| *date < f) {
+        for (date, op, amount, payment) in &rows {
+            if *op != AdvanceOp::Accrued
+                || !amount.is_positive()
+                || area.from.is_some_and(|f| *date < f)
+            {
                 continue;
             }
             let accrued = through(*date, AdvanceOp::Accrued);
@@ -97,7 +100,7 @@ impl Invariant for DividendAdvancePaid {
             out.push(
                 Finding::new(format!(
                     "Авансовий внесок при виплаті дивідендів {} сплачено не повністю: нараховано {}, сплачено {} (пп. 57.1-1.2 ПКУ) — {title}",
-                    kernel::format_date_ua(*date),
+                    module_sdk_ledger::kernel::format_date_ua(*date),
                     money(accrued),
                     money(paid)
                 ))

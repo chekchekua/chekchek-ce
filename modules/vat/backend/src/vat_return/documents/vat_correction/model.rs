@@ -4,19 +4,19 @@
 //! [`VatCorrectionTables`]: the lines of the return (columns 4, 5, 6) and the storno rows of Д2.
 //! The metadata of the form is generated from them.
 
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldEnum};
-use kernel::{FormLine, Month, Share, Year};
+use module_sdk_ledger::kernel::{FormLine, Month, Share, Year};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum};
 
 use crate::vat_return::domain::lines::VatReturn;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Уточнюючий розрахунок з ПДВ» (`vat.correction`). Posting books the fine Dt 948 Ct 641 «ПДВ»
     /// on the date of the calculation. The fill command computes the lines, saving does not; once
     /// the calculation is exported, only the registration number of the DPS may be entered.
     pub VatCorrection = "vat.correction"
 );
-engine::typed_document!(VatCorrection => header = VatCorrectionHeader, tables = VatCorrectionTables);
+module_sdk_ledger::typed_document!(VatCorrection => header = VatCorrectionHeader, tables = VatCorrectionTables);
 
 /// What happens to the change of line 21 (розд. VI п. 5–6 Порядку № 21).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

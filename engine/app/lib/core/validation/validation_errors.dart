@@ -16,6 +16,7 @@ library;
 import '../json.dart';
 import '../models/analytics_block.dart';
 import '../models/meta.dart';
+import '../row_shift.dart';
 import '../rpc/rpc_exception.dart';
 
 /// What the paths of the messages address.
@@ -106,6 +107,22 @@ class ValidationError {
   /// an error in a table part or about the whole object.
   String? get headerField => path.isEmpty || _inRow ? null : key;
 
+  /// The same message about the row [to]: its place in every notation and its
+  /// words.
+  ValidationError _inRowOf(int to) {
+    final from = row;
+    if (from == null || from == to) return this;
+    return ValidationError(
+      message: RowShift.renumbered(message, from: from, to: to),
+      field: field?.replaceFirst('$table[$from]', '$table[$to]'),
+      code: code,
+      rule: rule,
+      params: params,
+      pointer: pointer?.replaceFirst('/$table/$from', '/$table/$to'),
+      path: [path.first, to, ...path.skip(2)],
+    );
+  }
+
   @override
   String toString() => key.isEmpty ? message : '$key: $message';
 
@@ -161,9 +178,25 @@ class FormOrder {
   );
 
   /// The code, the name, the data fields and the table parts of a catalog
-  /// type, in the order of the metadata.
-  factory FormOrder.ofCatalog(CatalogTypeMeta meta) => FormOrder(
-    fields: ['code', 'name', 'parent', for (final f in meta.fields) f.name],
+  /// type, in the order of the metadata; a block of analytics appears as the
+  /// fields of its types over the [data] of the card, as in [FormOrder.ofDocument].
+  factory FormOrder.ofCatalog(
+    CatalogTypeMeta meta, {
+    AnalyticsBlocks blocks = AnalyticsBlocks.none,
+    JsonMap data = const {},
+    Map<String, AccountMeta> accounts = const {},
+  }) => FormOrder(
+    fields: [
+      'code',
+      'name',
+      'parent',
+      for (final f in blocks.expand(
+        meta.fields,
+        values: data,
+        accounts: accounts,
+      ))
+        f.name,
+    ],
     tables: {
       for (final t in meta.tables) t.name: [for (final f in t.fields) f.name],
     },
@@ -238,6 +271,16 @@ class ValidationErrors {
 
   /// Every message, in server order.
   final List<ValidationError> all;
+
+  /// The messages after the rows of a table part shifted: an error of a cell
+  /// follows its row, and it is gone with a removed one.
+  ValidationErrors following(RowShift shift) => ValidationErrors([
+    for (final e in all)
+      if (e.row case final row? when e.table == shift.table)
+        for (final to in shift.placesOf(row)) e._inRowOf(to)
+      else
+        e,
+  ]);
 
   bool get isEmpty => all.isEmpty;
   bool get isNotEmpty => all.isNotEmpty;
@@ -427,7 +470,15 @@ class ValidationErrors {
       }
     }
     flush();
-    return out;
+    return _serviceFieldWhole(out);
+  }
+
+  /// The key of a field of an external service has dots
+  /// (`goods[1].ext.crm.stage`): its three parts are one name.
+  static List<Object> _serviceFieldWhole(List<Object> segments) {
+    final at = segments.length - 3;
+    if (at < 0 || segments[at] != 'ext') return segments;
+    return [...segments.take(at), segments.skip(at).join('.')];
   }
 
   /// `/tables/goods/2/qty` → `[tables, goods, 2, qty]` (RFC 6901: `~1` is

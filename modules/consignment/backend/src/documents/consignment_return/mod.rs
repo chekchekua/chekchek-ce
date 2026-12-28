@@ -20,18 +20,18 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventRecord};
-use engine::document::BasedOnCheck;
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventRecord};
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind, Ref,
     Remainder, TableSet, Taken, TypedRow,
 };
-use engine::vat::min_base::{self, ByRate};
+use module_sdk_ledger::vat::{min_base, min_base::ByRate};
 
 use super::codes::{ConsignmentReturn, ConsignmentTransfer};
 use super::common::{
@@ -43,7 +43,7 @@ use crate::model::AgentKind;
 use crate::queries::transfers::{open_layers, take};
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ConsignmentReturn => header = ConsignmentReturnHeader, tables = ConsignmentReturnTables, totals = ConsignmentReturnTotals
 );
 
@@ -53,7 +53,7 @@ pub struct ConsignmentReturnHeader {
     /// The commission agent, the deal party; filled from the contract while blank.
     #[field(
         label = "Комісіонер",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::COMMISSION_AGENT, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -126,7 +126,7 @@ impl DocumentType for ConsignmentReturnType {
         .base_side_none("the transfer only fills the commission agent, the contract and the goods; the stock at the agent is booked by the counterparty and the contract of the return")
         // The transfer only fills the agent and the goods: the return is booked by the contract of
         // commission.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .header_of::<ConsignmentReturnHeader>()
         .command(
             DocumentCommand::new(
@@ -142,7 +142,7 @@ impl DocumentType for ConsignmentReturnType {
 
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         Ok(if src.is_posted() {
@@ -156,12 +156,16 @@ impl DocumentType for ConsignmentReturnType {
 
     /// A row without a price gets the price of the contract's transfers still at the agent (FIFO),
     /// so that the VAT adjustment is at the price of the supply.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ConsignmentReturnHeader::F;
         let goods = ConsignmentReturnTables::F.goods;
         let price = ReturnLine::F.price;
         let prices = prices_of_doc(ctx, doc, f.contract)?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         if let Some(contract) = doc.header.read(f.contract)? {
             let mut rows = std::mem::take(doc.rows_mut(goods.name()));
             for row in rows.iter_mut() {
@@ -209,7 +213,7 @@ impl DocumentType for ConsignmentReturnType {
         let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
         let mut min_base: BTreeMap<Ref<ConsignmentTransfer>, ByRate> = BTreeMap::new();
         let prices = prices(ctx, &doc.org, doc.date, Some(h.contract))?;
-        let vat_rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let vat_rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         let (mut gross_total, mut vat_total) = (Amount::ZERO, Amount::ZERO);
         for l in priced_lines(ctx, &vat_rates, prices, &goods)? {
             gross_total += l.gross;
@@ -247,20 +251,22 @@ impl DocumentType for ConsignmentReturnType {
             // the transfer price of the returned goods leaves «товари в комісіонера». The part that
             // decreases the first event waits for the adjustment (пп. 192.1.1 ПКУ, останній абзац);
             // the part that a payment of the agent still covers is the VAT of an advance again.
-            use engine::vat::{Kind643, balance_kind};
-            let decrease = engine::vat::liability::return_decrease(
+            use module_sdk_ledger::vat::{Kind643, balance_kind};
+            let decrease = module_sdk_ledger::vat::liability::return_decrease(
                 ctx,
                 &doc.org,
                 (
                     &agent.counterparty.id(),
                     &agent.contract.id(),
-                    engine::settlements::invoice_key(ctx, doc, agent.counterparty)?,
+                    module_sdk_ledger::settlements::invoice_key(ctx, doc, agent.counterparty)?,
                 ),
+                None,
                 MomentBound::Before(doc.moment()),
                 gross_total,
                 doc.date,
             )?;
-            let decrease_vat = engine::vat::liability::share(vat_total, decrease, gross_total);
+            let decrease_vat =
+                module_sdk_ledger::vat::liability::share(vat_total, decrease, gross_total);
             let parties = || {
                 [
                     Some(agent.counterparty.id().to_string()),
@@ -325,7 +331,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ConsignmentReturnType)
         .print(print::consignment_return_waybill::ConsignmentReturnWaybill)
         .typed::<ConsignmentReturn>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         .based_on::<ConsignmentTransfer>()
         // The stock of the core leaves for the agent (or returns from it), so this is a legal
@@ -333,15 +339,15 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .moves_stock();
 }
 
-/// Invariants of a return on its structure (`engine::typed::DocInvariants`): the agent's commission
-/// contract and goods of the kind that a commission agent keeps. The document is read as a draft,
-/// so these errors come together with the generic ones.
+/// Invariants of a return on its structure (`module_sdk_ledger::typed::DocInvariants`): the agent's
+/// commission contract and goods of the kind that a commission agent keeps. The document is read as
+/// a draft, so these errors come together with the generic ones.
 impl DocInvariants for ConsignmentReturn {
     type Reading = DocDraft<ConsignmentReturn>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ConsignmentReturnHeader::F;
@@ -369,7 +375,7 @@ impl FromBasis<ConsignmentTransfer> for ConsignmentReturn {
     fn from_basis(
         basis: &DocDraft<ConsignmentTransfer>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = ConsignmentReturnHeader::F;
@@ -390,13 +396,13 @@ impl FromBasis<ConsignmentTransfer> for ConsignmentReturn {
     }
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): the goods the agent
-/// returned.
-impl engine::vat::supply::SupplyLines for ConsignmentReturn {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): the goods
+/// the agent returned.
+impl module_sdk_ledger::vat::supply::SupplyLines for ConsignmentReturn {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
 }

@@ -1,6 +1,6 @@
-//! The notice catalog of the module `vat` (built on `engine::notice`): notices of the documents,
-//! the closing, the policy and the files ([`VatNotice`]); of the runs («Сформувати ПН», ЄРПН, the
-//! import; [`runs`]); and of the return and the clarifying calculation ([`returns`]).
+//! The notice catalog of the module `vat` (built on `module_sdk_ledger::notice`): notices of the
+//! documents, the closing, the policy and the files ([`VatNotice`]); of the runs («Сформувати ПН»,
+//! ЄРПН, the import; [`runs`]); and of the return and the clarifying calculation ([`returns`]).
 
 pub mod returns;
 pub mod runs;
@@ -8,7 +8,7 @@ pub mod runs;
 pub use returns::VatReturnNotice;
 pub use runs::VatRunNotice;
 
-use engine::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// Register the document in ЄРПН.
 const SUBMIT: Fix = Fix::method(
@@ -16,7 +16,7 @@ const SUBMIT: Fix = Fix::method(
     "Виправте документ і подайте його на реєстрацію в ЄРПН повторно до граничного строку",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `vat`.
     pub enum VatNotice {
         /// The VAT return does not match the books (the rule `vat.declaration_matches_ledger` at
@@ -134,6 +134,20 @@ engine::notices! {
                 "«Сформувати ПН» за місяць: зведена ПН «на себе» з типом причини 13 останнім днем місяця, зареєструйте її в ЄРПН",
             ),
         },
+        /// The tax invoice «на себе» of a payable written off holds more than the credit written off
+        /// with it.
+        SelfInvoiceExceedsWriteOff = "vat.self_invoice_exceeds_write_off" => NoticeSpec {
+            label: "ПН «на себе» за списаним боргом більша за належні зобов'язання",
+            kind: NoticeKind::Warning,
+            condition: "Проведена за місяць ПН з типом причини 13 називає документ, яким списано борг \
+                        постачальникові, а її сума з ПДВ після коригувань більша за суму списаних \
+                        поставок, ПДВ з яких був у кредиті",
+            norm: NoticeNorm::law("ПКУ", "п. 192.1, п. 198.5"),
+            fix: Fix::document(
+                "vat.tax_adjustment",
+                "Незареєстровану ПН позначте на вилучення й натисніть «Сформувати ПН». За зареєстрованою внесіть різницю ПДВ ручною операцією Дт 949 Кт 641 у цьому місяці й складіть розрахунок коригування на зменшення",
+            ),
+        },
         /// A payable whose VAT was in the credit written off under the option without
         /// liabilities.
         PayableWriteOffWithoutLiability = "vat.payable_write_off_without_liability" => NoticeSpec {
@@ -190,7 +204,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Рядок податкової накладної чи розрахунку коригування, які реєструє в ЄРПН \
                         їх складач, не має коду УКТ ЗЕД / ДКПП ні в рядку, ні в картці \
-                        номенклатури (крім зведеної ПН за п. 11 Порядку № 1307)",
+                        номенклатури (крім зведеної ПН за п. 11 Порядку № 1307 і ПН типу 15)",
             norm: NoticeNorm::law("ПКУ", "пп. «і» п. 201.1"),
             fix: Fix::field(
                 "vat.tax_invoice",
@@ -203,8 +217,8 @@ engine::notices! {
             label: "Не зазначено одиницю виміру",
             kind: NoticeKind::Warning,
             condition: "Рядок товару чи послуги (або рядок без номенклатури з кількістю) податкової \
-                        накладної чи розрахунку коригування не має одиниці виміру ні в рядку, ні \
-                        в картці номенклатури",
+                        накладної чи розрахунку коригування (крім ПН типу 15) не має одиниці \
+                        виміру ні в рядку, ні в картці номенклатури",
             norm: NoticeNorm::law("Порядок № 1307", "п. 16 пп. 3"),
             fix: Fix::field(
                 "vat.tax_invoice",
@@ -212,38 +226,21 @@ engine::notices! {
                 "Заповніть одиницю виміру в рядку або в картці номенклатури",
             ),
         },
-        /// A row of goods the list of the core names without the codes of its units.
-        UnitCodesMissing = "vat.unit_codes_missing" => NoticeSpec {
-            label: "Не зазначено VIN-код чи IMEI",
+        /// The card of a party changed after the document was posted and before it was submitted:
+        /// the file has the new value, right for a corrected mistake and wrong for a later renaming.
+        PartyRequisitesChanged = "vat.party_requisites_changed" => NoticeSpec {
+            label: "Реквізит сторони змінився після проведення податкового документа",
             kind: NoticeKind::Warning,
-            condition: "Рядок товару, для якого перелік товарів з кодами одиниць вимагає VIN-код \
-                        чи IMEI кожної одиниці, не має жодного коду",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1"),
-            fix: Fix::field(
-                "vat.tax_invoice",
-                "goods.unitCodes",
-                "Зазначте коди одиниць у рядку або в рядку реалізації, з якої складено документ",
+            condition: "Податкову накладну чи розрахунок коригування ще не подано до ЄРПН, а назву, \
+                        код, ІПН, номер філії чи підписанта в картці сторони змінено після \
+                        проведення документа; у файлі — нове значення. Коди й номер філії \
+                        розрахунок коригування повторює за накладною, тож їх зміна його файла не \
+                        стосується",
+            norm: NoticeNorm::verified("Порядок № 1307", "п. 5"),
+            fix: Fix::catalog(
+                "counterparty",
+                "Перевірте, який реквізит діяв на дату документа: виправлену помилку залиште, а пізнішу зміну в цей файл не вносьте",
             ),
-        },
-        /// The codes of the units of a row are not VIN codes or IMEI, and the accountant
-        /// confirmed them.
-        UnitCodesConfirmedNonStandard = "vat.unit_codes_confirmed_non_standard" => NoticeSpec {
-            label: "Нестандартні коди одиниць підтверджено",
-            kind: NoticeKind::Info,
-            condition: "Коди одиниць рядка не мають формату VIN-коду чи IMEI, і бухгалтер \
-                        позначив «Нестандартні коди підтверджено»",
-            norm: NoticeNorm::Reading,
-            fix: Fix::Informational,
-        },
-        /// The adjustment that names the units of an advance in its tax invoice (code 104, no
-        /// change of the sums): the mechanism the ДПС has not confirmed.
-        UnitCodesAdjustmentUnconfirmed = "vat.unit_codes_adjustment_unconfirmed" => NoticeSpec {
-            label: "Порядок дописування VIN-коду чи IMEI до ПН на аванс не підтверджено ДПС",
-            kind: NoticeKind::Info,
-            condition: "Розрахунок коригування з кодом причини 104 дописує VIN-код чи IMEI до \
-                        податкової накладної на аванс без зміни сум",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1, п. 192.1"),
-            fix: Fix::Informational,
         },
         /// A nonresident counterparty without «Країна» in its card.
         NonresidentCountryMissing = "vat.nonresident_country_missing" => NoticeSpec {
@@ -285,6 +282,19 @@ engine::notices! {
                 "Вкажіть код пільги з Довідника податкових пільг ДПС у рядку, договорі чи картці номенклатури; пільга, якої в довідниках ще немає, — умовний код 99999999",
             ),
         },
+        /// The conditional code of a benefit on a tax invoice without the norm of the exemption.
+        BenefitNormMissing = "vat.benefit_norm_missing" => NoticeSpec {
+            label: "Не зазначено норму звільнення від ПДВ",
+            kind: NoticeKind::Warning,
+            condition: "Рядок податкової накладної має умовний код пільги 99999999, а норму, за \
+                        якою операцію звільнено, не зазначено",
+            norm: NoticeNorm::law("Порядок № 1307", "п. 16 пп. 7"),
+            fix: Fix::field(
+                "vat.tax_invoice",
+                "benefitNorm",
+                "Зазначте пункт, статтю, підрозділ і розділ ПКУ або міжнародний договір, за якими операцію звільнено",
+            ),
+        },
         /// The benefit code of an exempt row is not in the handbooks of the ДПС on the date, or its
         /// benefit does not apply then.
         BenefitCodeNotInHandbook = "vat.benefit_code_not_in_handbook" => NoticeSpec {
@@ -300,17 +310,73 @@ engine::notices! {
                 "Перевірте код; якщо пільги в довідниках ще немає — умовний код 99999999",
             ),
         },
+        /// Grain, oilseeds, oils, honey or walnuts in a tax invoice not in kilograms.
+        KilogramsExpected = "vat.kilograms_expected" => NoticeSpec {
+            label: "Товар, на який податкову накладну складають у кілограмах",
+            kind: NoticeKind::Warning,
+            condition: "Рядок податкової накладної від 01.12.2024 — зерно, насіння олійних, олія, \
+                        макуха, мед чи волоський горіх (код УКТ ЗЕД переліку постанови КМУ № 1261), \
+                        а одиниця виміру — не кілограм",
+            norm: NoticeNorm::law("ПКУ", "підрозд. 2 розд. XX, пп. 97.2"),
+            fix: Fix::field(
+                "vat.tax_invoice",
+                "goods.unit",
+                "Змініть у рядку одиницю на кілограм, а кількість і ціну перерахуйте: обсяг той самий",
+            ),
+        },
+        /// Several rows in the tax invoice on the export of the goods of the regime.
+        ExportSpecialOneItem = "vat.export_special_one_item" => NoticeSpec {
+            label: "Кілька товарів у податковій накладній на експорт окремих видів товарів",
+            kind: NoticeKind::Warning,
+            condition: "Податкова накладна з типом причини 22 має більш як один рядок",
+            norm: NoticeNorm::law("ПКУ", "підрозд. 2 розд. XX, пп. 97.2"),
+            fix: Fix::field(
+                "vat.tax_invoice",
+                "goods.item",
+                "Складіть на кожен товар окрему податкову накладну",
+            ),
+        },
         /// A tax invoice of a document of the first event with the tax invoices of the contract
         /// above the first event on its date.
         TaxInvoiceAboveFirstEvent = "vat.tax_invoice_above_first_event" => NoticeSpec {
             label: "Податкова накладна перевищує першу подію",
             kind: NoticeKind::Warning,
-            condition: "Проведена ПН, складена програмою з документа першої події, разом з ПН \
-                        договору до своєї дати більша за першу подію договору на цю дату",
+            condition: "ПН, складена програмою з документа першої події, більша за першу подію, яку \
+                        цей документ дає на дату ПН, або разом з ПН договору до своєї дати більша \
+                        за першу подію договору на цю дату",
             norm: NoticeNorm::law("ПКУ", "п. 187.1, 201.1"),
             fix: Fix::method(
                 "vat.taxInvoice.generate",
                 "Перевірте, чи не погасило аванс відвантаження, введене заднім числом, і сформуйте ПН за місяць знову",
+            ),
+        },
+        /// A consolidated tax invoice of п. 198.5, 199.1 typed in by hand above the liabilities that
+        /// the books charged.
+        ConsolidatedInvoiceWithoutLiability = "vat.consolidated_invoice_without_liability" => NoticeSpec {
+            label: "Зведена податкова накладна без нарахованих зобов'язань",
+            kind: NoticeKind::Warning,
+            condition: "Зведена ПН типу 08, 09 чи 13, складена вручну, має більше ПДВ, ніж нараховано \
+                        зобов'язань за п. 198.5, 199.1 ПКУ за її місяць документами й ручними \
+                        операціями (Дт 949 Кт 641) понад інші такі ПН",
+            norm: NoticeNorm::law("ПКУ", "п. 198.5, 199.1"),
+            fix: Fix::field(
+                "vat.incoming_tax_invoice",
+                "creditUsage",
+                "Виберіть «Використання придбання» у вхідній ПН і сформуйте ПН за місяць або проведіть Дт 949 Кт 641 ручною операцією",
+            ),
+        },
+        /// The tax invoices on an advance and on the shipments it paid for name other quantities
+        /// than were supplied, while their sums agree.
+        InvoicedGoodsDiffer = "vat.invoiced_goods_differ" => NoticeSpec {
+            label: "Податкові накладні називають не ті кількості, що поставлено",
+            kind: NoticeKind::Warning,
+            condition: "Аванс відвантажено повністю, суми податкових накладних на аванс і на ці \
+                        відвантаження дорівнюють сумам поставок, а кількість хоча б однієї позиції \
+                        в накладних (з розрахунками коригування) інша, ніж у документах постачання",
+            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1, п. 201.7"),
+            fix: Fix::document(
+                "vat.tax_invoice",
+                "Звірте кількість кожної позиції в накладних на аванс і на відвантаження з рахунком на оплату й документами постачання, перш ніж реєструвати накладні",
             ),
         },
         /// A document of the tax credit without «Використання придбання» of an organization with
@@ -326,6 +392,21 @@ engine::notices! {
                 "vat.incoming_tax_invoice",
                 "creditUsage",
                 "Оберіть, як використовується придбання: частково чи лише в операціях, що не є об'єктом оподаткування",
+            ),
+        },
+        /// Goods sold without VAT by their card, bought with VAT, in an invoice without
+        /// «Використання придбання».
+        ExemptGoodsCreditKept = "vat.exempt_goods_credit_kept" => NoticeSpec {
+            label: "Товар, який продають без ПДВ, куплено з ПДВ",
+            kind: NoticeKind::Warning,
+            condition: "Рядок вхідної ПН має ПДВ, у картці номенклатури ставка «Звільнено» чи «Не є \
+                        об'єктом», а поле «Використання придбання» порожнє. Товари з пільгою, до \
+                        якої п. 198.5 ПКУ не застосовують, не враховано",
+            norm: NoticeNorm::law("ПКУ", "пп. «а», «б» п. 198.5"),
+            fix: Fix::field(
+                "vat.incoming_tax_invoice",
+                "creditUsage",
+                "Виберіть, як використають придбання, або нарахуйте зобов'язання окремо",
             ),
         },
         /// The liabilities of ст. 199 ПКУ of an advance for a non-current asset on Дт 949: the
@@ -366,8 +447,33 @@ engine::notices! {
                         яких ще немає розрахунку коригування",
             norm: NoticeNorm::law("ПКУ", "п. 192.1"),
             fix: Fix::document_with(
-                engine::caps::Cap::SupplyPriceChange(engine::settlements::Side::Customer).code(),
+                module_sdk_ledger::caps::Cap::SupplyPriceChange(module_sdk_ledger::settlements::Side::Customer).code(),
                 "Проведіть «Коригування реалізації» чи «Повернення від покупця» і створіть РК на підставі ПН",
+            ),
+        },
+        /// A posted decrease of other goods than the row of the tax invoice has.
+        AdjustmentOtherGoods = "vat.adjustment_other_goods" => NoticeSpec {
+            label: "Розрахунок коригування — на товар, якого в накладній немає",
+            kind: NoticeKind::Warning,
+            condition: "Рядок проведеного раніше й не зареєстрованого РК на зменшення має інший товар \
+                        або іншу ставку, ніж рядок податкової накладної, який він коригує",
+            norm: NoticeNorm::law("ПКУ", "п. 192.1"),
+            fix: Fix::field(
+                "vat.tax_adjustment",
+                "goods.invoiceLine",
+                "Складіть розрахунок коригування до накладної, у якій є цей товар",
+            ),
+        },
+        /// An adjustment dated by another day than the change of the consideration.
+        AdjustmentDate = "vat.adjustment_date" => NoticeSpec {
+            label: "Дата розрахунку коригування — не дата зміни",
+            kind: NoticeKind::Warning,
+            condition: "Проведений розрахунок коригування має іншу дату, ніж повернення, повернення \
+                        коштів чи зміна ціни, за якою його складено",
+            norm: NoticeNorm::law("ПКУ", "п. 192.1"),
+            fix: Fix::method(
+                "doc.save",
+                "Поставте дату документа, що змінив суму компенсації; дату вже зареєстрованого в ЄРПН розрахунку залиште",
             ),
         },
         /// The reason «Повернення товарів» of an adjustment of services only.
@@ -383,17 +489,17 @@ engine::notices! {
                 "Оберіть «Зміна ціни» (код 101) чи «Зміна кількості» (код 102)",
             ),
         },
-        /// A decrease for «Зміна номенклатури»: the date of the VAT regime change is disputed (a
-        /// provisional decision).
-        RegimeChangeDateDisputed = "vat.regime_change_date_disputed" => NoticeSpec {
-            label: "Дата зміни режиму ПДВ спірна",
+        /// A decrease for «Зміна номенклатури»: what the date of the change of the VAT regime rests
+        /// on.
+        RegimeChangeDate = "vat.regime_change_date" => NoticeSpec {
+            label: "Дата зміни режиму ПДВ",
             kind: NoticeKind::Warning,
             condition: "Розрахунок коригування на зменшення з причиною «Зміна номенклатури» \
                         (аванс зараховано постачанням іншого режиму ПДВ)",
             norm: NoticeNorm::Reading,
             fix: Fix::method(
                 "doc.save",
-                "Перевірте дату перед реєстрацією: якщо предмет поставки змінено раніше, податкові зобов'язання виникають у місяці цієї події",
+                "Якщо предмет постачання змінено документом до відвантаження, перенесіть аванс на договір додаткової угоди ручною операцією датою цього документа",
             ),
         },
         /// A row of a decrease that cannot be shown by п. 23 against the current row of the
@@ -435,7 +541,7 @@ engine::notices! {
             norm: NoticeNorm::law("ПКУ", "п. 198.6"),
             fix: Fix::document(
                 "vat.incoming_tax_invoice",
-                "Якщо накладну все ж зареєстровано в строк, вкажіть дату реєстрації. Якщо ні — спишіть ПДВ з рахунку 644 на витрати бухгалтерською довідкою і скасуйте проведення документа",
+                "Якщо накладну все ж зареєстровано в строк, вкажіть дату реєстрації. Якщо ні — спишіть ПДВ з рахунку 644 на витрати бухгалтерською довідкою (Дт 949 Кт 644) і скасуйте проведення документа. Якщо придбаний товар ще на складі, оцініть, чи не включити цей ПДВ до його первісної вартості (Дт 281 Кт 644)",
             ),
         },
         // ── the incoming tax invoice and adjustment ──────────────────────────────────────────
@@ -448,6 +554,19 @@ engine::notices! {
             fix: Fix::document(
                 "vat.incoming_tax_invoice",
                 "Після реєстрації накладної в ЄРПН вкажіть у документі «Дату реєстрації в ЄРПН»",
+            ),
+        },
+        /// The credit is taken by the longer term of п. 198.6 ПКУ for a document whose own term had run
+        /// out before it came into force.
+        CreditTermLengthened = "vat.credit_term_lengthened" => NoticeSpec {
+            label: "Кредит за накладною, 365 днів якої минули до зміни закону",
+            kind: NoticeKind::Warning,
+            condition: "Вхідну ПН чи РК на збільшення складено до 03.12.2016, а податковий кредит — \
+                        з 03.12.2017, у межах 1095 днів з дати складання",
+            norm: NoticeNorm::law("ПКУ", "п. 198.6"),
+            fix: Fix::document(
+                "vat.incoming_tax_invoice",
+                "Перевірте дату складання; якщо вона правильна, вирішіть, чи включати цей ПДВ до кредиту",
             ),
         },
         /// The credit of an incoming tax invoice exceeds the first event on its date.
@@ -470,6 +589,18 @@ engine::notices! {
             fix: Fix::document(
                 "vat.incoming_tax_invoice",
                 "Щоб узяти кредит у місяці складення ПН, поставте дату документа цього місяця",
+            ),
+        },
+        /// The credit of a late tax invoice is dated after the month of its registration.
+        CreditMonthAfterLateRegistration = "vat.credit_month_after_late_registration" => NoticeSpec {
+            label: "Кредит за запізнілою накладною — пізніше за місяць її реєстрації",
+            kind: NoticeKind::Warning,
+            condition: "ПН постачальника зареєстровано з порушенням строку, а дата проведеної вхідної \
+                        ПН — у місяці, пізнішому за місяць реєстрації (для зупиненої — рішення)",
+            norm: NoticeNorm::law("ПКУ", "п. 198.6"),
+            fix: Fix::document(
+                "vat.incoming_tax_invoice",
+                "Поставте дату документа в місяці реєстрації ПН; якщо декларацію за нього подано, складіть уточнюючий розрахунок",
             ),
         },
         /// The registrations of one purchase together exceed its first event.
@@ -648,7 +779,7 @@ engine::notices! {
                         зобов'язання разом з недоплатою і штрафом розрахунку",
             norm: NoticeNorm::law("ПКУ", "п. 50.1"),
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(),
+                module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(),
                 "Сплатіть суму недоплати і штраф до подання уточнюючого розрахунку",
             ),
         },
@@ -748,6 +879,18 @@ engine::notices! {
                 "Якщо ДПС уже затвердила новіший довідник з цим кодом, додайте його версією норми «Коди пільг з ПДВ за Довідниками податкових пільг ДПС»",
             ),
         },
+        /// Table 3 of Д4 is blank for an enterprise of an association of persons with disabilities.
+        D4DisabilitySharesMissing = "vat.d4_disability_shares_missing" => NoticeSpec {
+            label: "Д4: не вказано показників підприємства осіб з інвалідністю",
+            kind: NoticeKind::Warning,
+            condition: "Підприємство громадської організації осіб з інвалідністю постачає зі \
+                        звільненням від ПДВ, а таблиця 3 додатка 4 порожня",
+            norm: NoticeNorm::law("Порядок № 21", "розд. III п. 14"),
+            fix: Fix::method(
+                "vat.declarationSettings.set",
+                "Вкажіть відсотки чисельності, фонду оплати праці та витрат з переробки в налаштуваннях декларації за період",
+            ),
+        },
         /// An exempt row in the file of a tax invoice has no benefit code.
         FileBenefitCodeMissing = "vat.file_benefit_code_missing" => NoticeSpec {
             label: "У файлі ПН не вказано код пільги",
@@ -759,6 +902,34 @@ engine::notices! {
                 "vat.tax_invoice",
                 "goods.benefitCode",
                 "Вкажіть код пільги за Довідником податкових пільг у рядку, договорі чи картці номенклатури",
+            ),
+        },
+        /// The code of УКТ ЗЕД / ДКПП of an item is one a tax invoice does not take.
+        ItemCodeRefusedByInvoice = "vat.item_code_refused_by_invoice" => NoticeSpec {
+            label: "З кодом картки податкова накладна не проведеться",
+            kind: NoticeKind::Warning,
+            condition: "Код УКТ ЗЕД ввезеного чи підакцизного товару в картці — не всі 10 знаків, \
+                        код іншого товару — не 4, 6, 8 або 10 знаків, код послуги за ДКПП — \
+                        менше чотирьох цифр",
+            norm: NoticeNorm::law("ПКУ", "пп. «і» п. 201.1"),
+            fix: Fix::field(
+                "item",
+                "uktzed",
+                "Впишіть у картку повний код за УКТ ЗЕД (для послуги — за ДКПП)",
+            ),
+        },
+        /// Tobacco goods with a maximum retail price stand at a taxed rate.
+        ItemTobaccoTaxed = "vat.item_tobacco_taxed" => NoticeSpec {
+            label: "Тютюновий товар за ставкою ПДВ, а не «Звільнено»",
+            kind: NoticeKind::Info,
+            condition: "Товар для перепродажу, не позначений як імпортований, має код УКТ ЗЕД \
+                        тютюнового виробу, замінника тютюну чи рідини для електронних сигарет, а \
+                        ставка ПДВ у картці — 20, 14 чи 7 %",
+            norm: NoticeNorm::law("ПКУ", "п. 197.27"),
+            fix: Fix::field(
+                "item",
+                "vatRate",
+                "Якщо перепродаєте товар із максимальною роздрібною ціною, виберіть «Звільнено від ПДВ» і впишіть код пільги",
             ),
         },
         /// The services of a nonresident with the place of supply in Ukraine bought by a payer of
@@ -795,30 +966,30 @@ engine::notices! {
 }
 
 /// A notice of a document (a [`VatNotice`] or one of the core's VAT helpers,
-/// [`engine::notice::EngineVatNotice`]) repeated with another message, so that a run can name the
-/// document it is about ([`crate::invoices::documents::generator`], the VAT control of the month):
-/// the same code, the same action.
+/// [`module_sdk_ledger::notice::EngineVatNotice`]) repeated with another message, so that a run can
+/// name the document it is about ([`crate::invoices::documents::generator`], the VAT control of the
+/// month): the same code, the same action.
 pub(crate) fn retold(
-    n: &engine::notice::Notice,
+    n: &module_sdk_ledger::notice::Notice,
     message: String,
-) -> engine::error::Result<engine::notice::Notice> {
-    use engine::notice::{EngineVatNotice, NoticeCatalog};
+) -> module_sdk_ledger::error::Result<module_sdk_ledger::notice::Notice> {
+    use module_sdk_ledger::notice::{EngineVatNotice, NoticeCatalog};
     if let Some(code) = EngineVatNotice::ALL
         .iter()
         .copied()
         .find(|c| c.code() == n.code())
     {
-        return Ok(engine::notice::Notice::new(code, message));
+        return Ok(module_sdk_ledger::notice::Notice::new(code, message));
     }
     let code = VatNotice::ALL
         .iter()
         .copied()
         .find(|c| c.code() == n.code())
         .ok_or_else(|| {
-            engine::error::Error::internal(format!(
+            module_sdk_ledger::error::Error::internal(format!(
                 "попередження {} не з каталогу модуля ПДВ",
                 n.code()
             ))
         })?;
-    Ok(engine::notice::Notice::new(code, message))
+    Ok(module_sdk_ledger::notice::Notice::new(code, message))
 }

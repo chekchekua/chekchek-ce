@@ -8,18 +8,24 @@
 //! surplus at the accounting price and the difference); the correspondence of the entries the
 //! document books; and the signatures of the commission and of the responsible person.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Table},
+};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::regrading_offset::{
     RegradingOffset, RegradingOffsetHeader, RegradingOffsetTables, base_count, count_figures,
 };
 use crate::print::common::{
-    Approval, act_responsible, approval, count_basis, document, item_text, source, warehouse_text,
+    Approval, act_approval, act_responsible, count_basis, document, item_text, source,
+    warehouse_text,
 };
 
 /// Code of the form.
@@ -40,7 +46,7 @@ struct RegradingActData<'a> {
     number: &'a str,
     date: String,
     org: &'a Party,
-    approval: Approval,
+    approval: Option<Approval>,
     warehouse: String,
     responsible: PersonLine,
     basis: String,
@@ -65,7 +71,8 @@ impl PrintForm for RegradingAct {
         let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
         let basis = count_basis(ctx, doc)?;
         let responsible = act_responsible(ctx, &basis, &warehouse, doc.date)?;
-        let members = print::commission::members_of(ctx, &basis.commission, doc.date)?;
+        let members = commission::members_of(ctx, &basis.commission, doc.date)?;
+        let signers = ActSigners::of(&org, members, responsible).appointed_by(basis.order.clone());
         let figures = match base_count(ctx, doc)? {
             Some(count) => count_figures(ctx, &count)?,
             None => Default::default(),
@@ -82,11 +89,12 @@ impl PrintForm for RegradingAct {
         for (i, p) in rows.iter().enumerate() {
             let short = item_text(ctx, p.shortage_item)?;
             let over = item_text(ctx, p.surplus_item)?;
-            let price = |item: Option<engine::typed::Ref<engine::kinds::Item>>| {
-                item.and_then(|it| figures.get(&it))
-                    // saturate: an item missing from the count prints no price
-                    .map_or(String::new(), |f| format::price(f.price))
-            };
+            let price =
+                |item: Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Item>>| {
+                    item.and_then(|it| figures.get(&it))
+                        // saturate: an item missing from the count prints no price
+                        .map_or(String::new(), |f| format::price(f.price))
+                };
             table.row(vec![
                 (i + 1).to_string(),
                 short.name,
@@ -99,29 +107,25 @@ impl PrintForm for RegradingAct {
         }
         table.fit_width(data::PORTRAIT_WIDTH_MM);
         let accounts = Correspondence::document(ctx, doc)?;
-        let mut signatures = print::commission::signatures(&members);
-        signatures.push(data::signatory_signature(
-            "Матеріально відповідальна особа",
-            responsible.as_ref(),
-        ));
         let data = RegradingActData {
             frame: Frame::document(ctx, doc, TITLE),
             title: TITLE,
             number: &doc.number,
             date: format::date_long(doc.date),
             org: &org,
-            approval: approval(&org),
+            approval: act_approval(&org, &signers),
             warehouse: warehouse.with_address(),
-            opening: format!(
-                "{} склала цей акт про те, що лишки й нестачі наведених нижче запасів однакового найменування, які виникли внаслідок пересортиці в однієї матеріально відповідальної особи за один період, зараховано в тотожній кількості (Положення № 879, розд. IV п. 5).",
-                print::commission::opening(&members, responsible.as_ref(), "")
-            ),
-            responsible: PersonLine::of(responsible.as_ref()),
+            opening: signers.statement(if signers.has_commission() {
+                "лишки й нестачі наведених нижче запасів однакового найменування, які виникли внаслідок пересортиці в однієї матеріально відповідальної особи за один період, зараховано в тотожній кількості (Положення № 879, розд. IV п. 5)."
+            } else {
+                "лишки й нестачі наведених нижче запасів однакового найменування, які виникли внаслідок пересортиці за один період, зараховано в тотожній кількості."
+            }),
+            responsible: PersonLine::of(signers.responsible()),
             basis: basis.text,
             lines: table,
             accounts,
             comment: &doc.comment,
-            signatures,
+            signatures: signers.signatures("Матеріально відповідальна особа"),
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))
     }

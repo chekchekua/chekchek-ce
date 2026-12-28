@@ -13,8 +13,11 @@
 //!   the VAT of the core) find the deal party of a document by its role `settles` ([`deal_field`],
 //!   [`deal_party`]), not by the literal `"counterparty"`.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use store::keys::DocHeaderKey;
 
 use crate::App;
 use crate::ctx::ReadCtx;
@@ -23,6 +26,7 @@ use crate::error::Result;
 use crate::fields::{Fields, Row};
 use crate::meta::party::EMPLOYEE_CATALOG;
 use crate::meta::{DocumentTypeMeta, FieldMeta, PartyMeta, PartyRole};
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 use crate::platform::sql::{self, Sql, SqlParams};
 
 /// Suffix of the role code of a party field in the API representation.
@@ -203,6 +207,7 @@ fn parties_named(
     let Some(meta) = app.document_meta(&doc.doc_type) else {
         return Ok(Vec::new());
     };
+
     let mut out = Vec::new();
     let mut push = |table: Option<&str>,
                     row: Option<usize>,
@@ -231,6 +236,7 @@ fn parties_named(
         });
         Ok(())
     };
+
     for f in &meta.fields {
         if let Some(p) = &f.party {
             push(None, None, f, p, &doc.header)?;
@@ -316,7 +322,10 @@ pub fn decorate(ctx: &ReadCtx<'_>, doc: &Document, json: &mut Value) -> Result<(
         }
     }
     if let Some(obj) = json.as_object_mut() {
-        obj.insert("parties".into(), serde_json::to_value(list)?);
+        obj.insert(
+            DocumentKey::Parties.key().into(),
+            serde_json::to_value(list)?,
+        );
     }
     Ok(())
 }
@@ -490,6 +499,47 @@ pub(crate) fn deal_named_sql(
         org.sql_text(),
         pairs.sql_text()
     ))
+}
+
+/// The condition «a header text the document is known by ([`crate::meta::FieldMeta::searched`]: the
+/// number of the supplier's paper) contains `search`» (the search of the journal), only for the
+/// documents of the `types` that have such a field (all types without the filter), so a body is
+/// read for them alone. `None` if none of the types has one.
+pub(crate) fn searched_sql(
+    app: &App,
+    types: Option<&[String]>,
+    search: &str,
+    p: &mut SqlParams,
+) -> Option<Sql> {
+    let mut by_field: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for m in app.document_metas() {
+        if types.is_some_and(|t| !t.is_empty() && !t.contains(&m.code)) {
+            continue;
+        }
+        for f in m.fields.iter().filter(|f| f.searched) {
+            by_field.entry(&f.name).or_default().push(&m.code);
+        }
+    }
+    let keys: Vec<(DocHeaderKey, Vec<&str>)> = by_field
+        .into_iter()
+        .filter_map(|(field, types)| Some((DocHeaderKey::typed(field, &types)?, types)))
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let like = p.push(kernel::search::like_contains(search));
+    let conds: Vec<Sql> = keys
+        .iter()
+        .map(|(key, types)| {
+            let of: Vec<String> = types.iter().map(|t| p.push(t.to_string())).collect();
+            crate::sql!(
+                "(type IN ({}) AND usearch({}) LIKE {like} ESCAPE '\\')",
+                of.join(","),
+                sql::key_expr(key).sql_text()
+            )
+        })
+        .collect();
+    Some(crate::sql!("({})", Sql::join(conds, " OR ").sql_text()))
 }
 
 /// The condition «the document has the party `party` (any party field of the header or of the rows)

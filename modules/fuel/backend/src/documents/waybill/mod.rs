@@ -46,11 +46,16 @@ pub use meta::{
 };
 pub use validate::check;
 
-use engine::document::Phase;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{DocFields, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::app::ByDocType;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::meta::RelatedMeta;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{DocFields, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::conditional;
 
 /// Code of the document type.
 pub const DOC_TYPE: &str = Waybill::CODE;
@@ -66,7 +71,7 @@ impl DocumentType for WaybillType {
         meta::meta()
     }
 
-    fn fill(&self, r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         fill_defaults(r, doc)?;
         let c = compute(r, doc)?;
         apply(doc, &c);
@@ -100,38 +105,38 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The derived fields of the waybill (`fill::rules`).
     m.derive_rule(
         fill::rules::RETURN_DATE,
-        engine::meta::derived::or_gone(fill::derive_return_date),
+        derived::or_gone(fill::derive_return_date),
     )
     .derive_rule(
         fill::rules::DRIVER,
-        engine::meta::derived::or_undecided(fill::derive_driver),
+        derived::or_undecided(fill::derive_driver),
     )
     .derive_rule(
         fill::rules::REFUEL_FUEL,
-        engine::meta::derived::or_undecided(fill::derive_refuel_fuel),
+        derived::or_undecided(fill::derive_refuel_fuel),
     )
     .derive_rule(
         fill::rules::CONDITIONAL_SUPPLY,
-        engine::meta::derived::or_gone(fill::derive_conditional_supply),
+        derived::or_gone(fill::derive_conditional_supply),
     )
     .derive_rule(
         fill::rules::RECOVERY_INCOME_ITEM,
-        engine::meta::derived::or_gone(fill::derive_recovery_income_item),
+        derived::or_gone(fill::derive_recovery_income_item),
     )
     .derive_rule(
         fill::rules::ODOMETER_OUT,
-        engine::meta::derived::or_gone(fill::derive_odometer_out),
+        derived::or_gone(fill::derive_odometer_out),
     )
     .derive_rule(
         fill::rules::EXPENSE,
-        engine::meta::derived::or_undecided(fill::derive_expense),
+        derived::or_undecided(fill::derive_expense),
     )
     // An address given without its account (a division alone) is completed from the vehicle.
     .derive_force(
         fill::rules::EXPENSE,
-        engine::meta::derived::complete_address(
-            engine::meta::derived::or_undecided(fill::derive_expense),
-            &[engine::kinds::ExpenseItem::CODE],
+        derived::complete_address(
+            derived::or_undecided(fill::derive_expense),
+            &[ExpenseItem::CODE],
         ),
     );
     m.document(WaybillType)
@@ -145,19 +150,17 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .moves_stock();
     // The consolidated tax invoice of type 13 takes the fuel above the norm, not the refuels
     // (п. 198.5 ПКУ).
-    let rows: engine::vat::conditional::SupplyRows = over_norm_rows;
-    m.contribute::<engine::vat::conditional::ConditionalSupplyRows>(engine::app::ByDocType::of::<
-        Waybill,
-    >(rows));
+    let rows: conditional::SupplyRows = over_norm_rows;
+    m.contribute::<conditional::ConditionalSupplyRows>(ByDocType::of::<Waybill>(rows));
 }
 
 /// The waybills of a vehicle in the related objects of its card.
-pub(crate) fn related() -> engine::meta::RelatedMeta {
-    engine::meta::RelatedMeta::document(DOC_TYPE, WaybillHeader::F.vehicle.name(), "")
+pub(crate) fn related() -> module_sdk_ledger::meta::RelatedMeta {
+    RelatedMeta::document(DOC_TYPE, WaybillHeader::F.vehicle.name(), "")
 }
 
-/// A row of the goods of a conditional supply (`engine::vat::conditional::SupplyRows`: `item`
-/// and `qty`).
+/// A row of the goods of a conditional supply (`module_sdk_ledger::vat::conditional::SupplyRows`:
+/// `item` and `qty`).
 #[derive(DocFields, Debug, Clone, PartialEq)]
 struct SupplyRow {
     #[field(no_meta)]
@@ -167,7 +170,7 @@ struct SupplyRow {
 }
 
 /// The goods of the conditional supply of a waybill: its fuel in the quantity above the norm.
-fn over_norm_rows(doc: &Document) -> Result<Vec<Row>> {
+fn over_norm_rows(_ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Row>> {
     let h = WaybillHeader::F;
     let mut row = Row::new();
     SupplyRow {

@@ -3,14 +3,14 @@
 //! that its manifest `uses` (`Optional`: without a contribution there is no such calendar, and the
 //! module's behaviour is still defined).
 
-use engine::prelude::*;
-use engine::testing::TestApp;
 use mod_template::TemplateModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::TestApp;
 use pretty_assertions::assert_eq;
 
 use super::support::{World, operation, world, world_on};
-use engine::notice::NoticeCatalog;
 use mod_template::rules::notices::TemplateNotice;
+use module_sdk_ledger::notice::NoticeCatalog;
 
 #[test]
 fn the_check_of_the_policy_warns_of_an_organization_without_places() {
@@ -78,33 +78,33 @@ fn without_a_calendar_a_term_on_a_saturday_ends_on_monday() {
 /// A production calendar of a test: 30.03.2026 is a day off as well.
 struct Holiday;
 
-impl engine::WorkCalendar for Holiday {
-    fn is_working_day(&self, _r: &dyn engine::BoundedReads, day: Date) -> Result<bool> {
+impl module_sdk_ledger::WorkCalendar for Holiday {
+    fn is_working_day(&self, _r: &dyn module_sdk_ledger::BoundedReads, day: Date) -> Result<bool> {
         let holiday: Date = "2026-03-30"
             .parse()
             .map_err(|_| Error::internal("a date"))?;
-        Ok(day != holiday && kernel::dates::is_weekday(day))
+        Ok(day != holiday && module_sdk_ledger::kernel::dates::is_weekday(day))
     }
 }
 
 /// A test module that contributes the calendar.
 struct CalendarModule;
 
-impl engine::Module for CalendarModule {
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new("test_calendar", "Календар тесту")
+impl module_sdk_ledger::Module for CalendarModule {
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new("test_calendar", "Календар тесту")
             .applies_to_all("тестова реєстрація")
             .version("0.1.0")
     }
-    fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
-        m.contribute::<dyn engine::WorkCalendar>(Holiday);
+    fn register(&self, m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
+        m.contribute::<dyn module_sdk_ledger::WorkCalendar>(Holiday);
     }
 }
 
 #[test]
 fn with_a_calendar_the_term_moves_past_its_days_off() {
     let t = TestApp::builder()
-        .platform(print::PrintModule)
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(TemplateModule)
         .module(CalendarModule)
         .build();

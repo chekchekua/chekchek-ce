@@ -2,23 +2,25 @@
 //! templates name no module, the module contributes):
 //!
 //! * the group of its forms in the catalogue of the print samples («Закриття періоду і звітність»,
-//!   `print::samples::SampleGroups`);
+//!   `module_sdk_ledger::print::samples::SampleGroups`);
 //! * the sample documents of the operation equated to the withdrawal of capital and of the return
-//!   under it, made on demand on top of the demo year (`print::samples::on_demand`); the demo
-//!   company is not a Дія Сіті resident on the special conditions, so both are drafts;
+//!   under it, made on demand on top of the demo year
+//!   (`module_sdk_ledger::print::samples::on_demand`); the demo company is not a Дія Сіті resident
+//!   on the special conditions, so both are drafts;
 //! * a part of the volume databases of the trading and production companies that writes the
 //!   decision not to apply the tax differences into the module's section of the policy, which the
 //!   demo application crate puts into the template's policy;
 //! * a part of the production company that writes its quarterly profit tax period into the same
 //!   section (`closing.profitTaxPeriod`);
-//! * its membership in the sole proprietor template (`engine::demo::DemoMembers`), for which it
-//!   writes no part.
+//! * its membership in the sole proprietor template (`module_sdk_ledger::demo::DemoMembers`), for
+//!   which it writes no part.
 
 use std::collections::BTreeMap;
 
-use engine::demo::DemoPart;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::demo::DemoPart;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::typed::Kind;
 
 use super::demo_policy::{no_differences_decision, quarterly_profit_tax};
 use super::samples_capital_tax::{capital_withdrawal, capital_withdrawal_return};
@@ -34,10 +36,8 @@ const PRODUCTION: &str = "demo_production";
 const FOP3: &str = "demo_fop3";
 
 pub(crate) fn contribute(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::SampleGroups>(print::samples::group(
-        "Закриття періоду і звітність",
-    ));
-    m.contribute::<print::samples::Samples>(print::samples::on_demand(
+    m.contribute::<samples::SampleGroups>(samples::group("Закриття періоду і звітність"));
+    m.contribute::<samples::Samples>(samples::on_demand(
         &[CapitalWithdrawal::CODE],
         |ctx, org, year| {
             Ok(BTreeMap::from([(
@@ -46,7 +46,7 @@ pub(crate) fn contribute(m: &mut ModuleBuilder<'_>) {
             )]))
         },
     ));
-    m.contribute::<print::samples::Samples>(print::samples::on_demand(
+    m.contribute::<samples::Samples>(samples::on_demand(
         &[CapitalWithdrawalReturn::CODE],
         |ctx, org, year| {
             Ok(BTreeMap::from([(
@@ -57,7 +57,7 @@ pub(crate) fn contribute(m: &mut ModuleBuilder<'_>) {
     ));
     // The sole proprietor template has no part from this module, but every month it closes includes
     // the module's inputs in its fingerprint (`closing/inputs.rs`).
-    m.contribute::<engine::demo::DemoMembers>(engine::demo::member(
+    m.contribute::<module_sdk_ledger::demo::DemoMembers>(module_sdk_ledger::demo::member(
         FOP3,
         "входи відбитку закритого місяця",
     ));

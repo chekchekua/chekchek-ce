@@ -3,12 +3,12 @@
 //! less what its payables in that currency still need, is sold in whole hundreds at the bank's
 //! commercial rate below the NBU rate, with the bank's commission.
 
-use engine::demo::Demo;
-use engine::demo::generators::calendar;
-use engine::demo::vol::{Payable, VolSupplier};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::demo::Demo;
+use module_sdk_ledger::demo::generators::calendar;
+use module_sdk_ledger::demo::vol::{Payable, VolSupplier};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 
 use crate::documents::currency_sale::model::{CurrencySale, CurrencySaleHeader};
 

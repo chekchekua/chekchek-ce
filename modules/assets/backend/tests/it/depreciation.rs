@@ -2,7 +2,7 @@
 //! depreciation, accounting vs tax depreciation, repeated closing, opening balances, diagnostics.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -663,7 +663,7 @@ fn invalid_card_gives_an_error_diagnostic_and_other_assets_are_depreciated() {
     let good = f.acquire("Сервер", json!({}), "36000", "2026-01-05", "2026-01-05");
     let bad = f.acquire("Верстат", json!({}), "30000", "2026-01-05", "2026-01-05");
     // Damage the stored card bypassing validation (e.g. data imported by a script).
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_remove(data, '$.usefulLife', '$.taxUsefulLife') WHERE id = ?1",
             [bad.to_string()],
@@ -693,7 +693,7 @@ fn an_entry_of_the_step_without_its_asset_fails_the_repeated_closing() {
     let asset = f.acquire("Сервер", json!({}), "36000", "2026-01-05", "2026-01-05");
     let _ = f.close("2026-02");
     assert_eq!(f.closing_amount("2026-02", asset), a("1000.00"));
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE led_core_gl_entries SET cr_sub1 = 'зіпсовано' WHERE source = 'assets.depreciation'",
             [],
@@ -757,10 +757,10 @@ fn old_card_is_fixed_by_saving_it_and_earlier_months_still_reclose(
     // (120 000 − 12 000) / 60
     assert_eq!(f.closing_tax("2026-03", press), a("1800.00"));
     let path = format!("$.{field}");
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_set(data, ?2, json(?3)) WHERE id = ?1",
-            rusqlite::params![press.to_string(), path, old],
+            module_sdk_ledger::testing::sql::params![press.to_string(), path, old],
         )
     })
     .unwrap();
@@ -835,24 +835,24 @@ fn old_card_corrected_takes_the_monthly_amount_of_the_plan_without_catching_up()
         .iter()
         .map(|p| f.closing_id(p).unwrap().to_string())
         .collect();
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_set(data, '$.taxResidualValue', '0.00') WHERE id = ?1",
-            rusqlite::params![press.to_string()],
+            module_sdk_ledger::testing::sql::params![press.to_string()],
         )?;
         for c in &closings {
             f.t.conn.execute(
                 "UPDATE led_core_reg_movements SET r2 = ?3
                   WHERE register = 'assets.tax_depreciation' AND recorder_id = ?1 AND d1 = ?2 AND r2 > 0",
-                rusqlite::params![c, press.to_string(), scaled],
+                module_sdk_ledger::testing::sql::params![c, press.to_string(), scaled],
             )?;
         }
-        Ok::<_, rusqlite::Error>(())
+        Ok::<_, module_sdk_ledger::testing::sql::Error>(())
     })
     .unwrap();
     // A database of an earlier version keeps its derived totals in step with its movements (an
     // upgrade rebuilds them), so the monthly totals of the tax register follow the edit.
-    engine::storage::tiers::rebuild_all(&f.t.app, &mut f.t.conn).unwrap();
+    module_sdk_ledger::testing::derived::rebuild_all(&f.t.app, &mut f.t.conn).unwrap();
     // 2 × 2 000 accrued by the old card
     assert_eq!(f.tax_balance(press, "2026-03-31").1, a("4000.00"));
     // The accountant clears the tax residual value, as the rejection message of the card says (a
@@ -900,24 +900,24 @@ fn old_card_corrected_then_a_month_reopened_the_correction_moves_to_it() {
         .iter()
         .map(|p| f.closing_id(p).unwrap().to_string())
         .collect();
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_set(data, '$.taxResidualValue', '0.00') WHERE id = ?1",
-            rusqlite::params![press.to_string()],
+            module_sdk_ledger::testing::sql::params![press.to_string()],
         )?;
         for c in &closings {
             f.t.conn.execute(
                 "UPDATE led_core_reg_movements SET r2 = ?3
                   WHERE register = 'assets.tax_depreciation' AND recorder_id = ?1 AND d1 = ?2 AND r2 > 0",
-                rusqlite::params![c, press.to_string(), scaled],
+                module_sdk_ledger::testing::sql::params![c, press.to_string(), scaled],
             )?;
         }
-        Ok::<_, rusqlite::Error>(())
+        Ok::<_, module_sdk_ledger::testing::sql::Error>(())
     })
     .unwrap();
     // A database of an earlier version keeps its derived totals in step with its movements (an
     // upgrade rebuilds them), so the monthly totals of the tax register follow the edit.
-    engine::storage::tiers::rebuild_all(&f.t.app, &mut f.t.conn).unwrap();
+    module_sdk_ledger::testing::derived::rebuild_all(&f.t.app, &mut f.t.conn).unwrap();
     // The accountant clears the tax residual value, as the rejection message of the card says (a
     // value stored by an earlier version counts as typed by hand).
     let save = |f: &mut Fx| {
@@ -975,7 +975,7 @@ fn a_damaged_card_is_the_error_of_the_reports_not_a_missing_row() {
     for (code, params) in &reports {
         assert!(run(&mut f, code, params.clone()).is_ok(), "{code}");
     }
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_remove(data, '$.usefulLife', '$.taxUsefulLife') WHERE id = ?1",
             [bad.to_string()],

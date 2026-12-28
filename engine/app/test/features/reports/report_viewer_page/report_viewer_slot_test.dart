@@ -1,6 +1,6 @@
 // Checks that the report viewer takes module-specific buttons, keys and cell
 // menu entries from the `reportViewer` slot. With the modules of
-// `lib/modules.dart` (none of them adds to the viewer) it is the viewer of the
+// `edition/client/lib/modules.dart` (none of them adds to the viewer) it is the viewer of the
 // ready reports with parameter variants, and module additions go where the
 // viewer puts them, in module order. The report builder in the viewer is tested
 // in the package of the Enterprise edition.
@@ -182,5 +182,53 @@ void main() {
     expect(report.moduleButton('gamma'), isNotShown);
     await report.keys.press(LogicalKeyboardKey.f8);
     expect(app.location, '/reports/gamma-ran');
+  });
+
+  testWidgets('a module shows a formed report its own way: instead of the '
+      'table, with the keyboard focus and the drill-down of the viewer', (
+    tester,
+  ) async {
+    const code = 'trial_balance';
+    const drill = ReportDrill(code: 'account_card', params: {'account': '361'});
+    final rpc = _rpc()..on('report.run', (_) => _result());
+    final app = await pumpApp(
+      tester,
+      rpc,
+      location: '/reports/$code',
+      modules: [
+        ClientModule(
+          'alpha',
+          label: 'alpha',
+          contributes: [
+            reportViewer.add(
+              ReportExtension(
+                resultView: (ctx) => ctx.view.report != code
+                    ? null
+                    : TextButton(
+                        key: const Key('own-view'),
+                        focusNode: ctx.focusNode,
+                        autofocus: true,
+                        onPressed: () => ctx.onDrill(drill),
+                        child: Text('Рядків: ${ctx.result.rows.length}'),
+                      ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+    final report = app.report;
+    await report.generate();
+    expect(report, showsText('Рядків: 1'));
+    expect(report.hasResult, isFalse);
+    expect(
+      report.byKey(ButtonHarness.kind, const Key('own-view')).hasFocus,
+      isTrue,
+    );
+
+    // the drill-down is another report: the module leaves it its table
+    await report.keys.enter();
+    expect(rpc.lastParams('report.run')['code'], 'account_card');
+    expect(report.hasResult, isTrue);
   });
 }

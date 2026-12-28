@@ -1,10 +1,10 @@
 //! The responsible person of a division (the core catalog `division`): the personnel records add
 //! the soft condition «працює зараз», so a dismissed employee stays selectable with a notice.
 
-use engine::ChoiceContextKey;
-use engine::core_catalogs::{Division, DivisionData};
-use engine::extension::{ExtDecl, Extension, Of};
-use engine::typed::{NoFields, NoTables};
+use module_sdk_ledger::ChoiceContextKey;
+use module_sdk_ledger::core_catalogs::{Division, DivisionData};
+use module_sdk_ledger::extension::{ExtDecl, Extension, Of};
+use module_sdk_ledger::typed::{NoFields, NoTables};
 
 use crate::hr::model::choice::{EMPLOYED_NOW, EMPLOYED_ON, by_context};
 

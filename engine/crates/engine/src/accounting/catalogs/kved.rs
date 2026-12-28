@@ -53,6 +53,7 @@ pub const KVED_SET: ReferenceSetDef = ReferenceSetDef {
     },
     rows: RowType::of::<KvedRow>(),
     check: None,
+    for_demo: true,
 };
 
 /// The dates of a row of a classifier as the fields of its card (`validFrom`, `validTo`).

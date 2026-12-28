@@ -24,14 +24,17 @@ pub mod print {
 pub use model::{CompensationBasis, ReplacedKind, VacationCompensationHeader};
 
 use chrono::{Days, NaiveDate};
-use engine::document::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, RegisterRecord, TypedRow};
-use kernel::Days as DayCount;
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::Days as DayCount;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, RegisterRecord, TypedRow,
+};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::common::{average_gap_warning, header_employee, put_withholdings};
@@ -45,7 +48,7 @@ use crate::hr::registers::hr_vacation_days::{VACATION_DAYS, VacationDaysMove};
 use crate::payroll::interim;
 use crate::payroll::{Kinds, kind_codes};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Компенсація відпустки» (ч. 2, 5 ст. 24 Закону «Про відпустки»).
     pub VacationCompensation = doc_types::VACATION_COMPENSATION
 );
@@ -58,7 +61,11 @@ impl DocumentType for VacationCompensation {
         true
     }
 
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         crate::hr::documents::average_check::judge(ctx, doc)
     }
 
@@ -70,7 +77,7 @@ impl DocumentType for VacationCompensation {
                 "Компенсації відпусток",
             )
             .total_labels(&[
-                engine::meta::total_labels::TOTAL,
+                total_labels::TOTAL,
                 ("accrued", "Нараховано"),
                 ("pdfo", "ПДФО"),
                 ("militaryLevy", "Військовий збір"),
@@ -91,7 +98,7 @@ impl DocumentType for VacationCompensation {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -101,7 +108,11 @@ impl DocumentType for VacationCompensation {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         compute(ctx, doc)
     }
 
@@ -114,7 +125,7 @@ impl DocumentType for VacationCompensation {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -155,9 +166,11 @@ impl DocumentType for VacationCompensation {
         if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
         }
+
         // The stamp of the fill still holds, so its warnings stand and the averages are neither
         // computed nor stale.
         let stamped = crate::hr::documents::common::stamped(ctx, doc)?;
+
         // Covers a document posted with a preliminary average whose base month has since been
         // accrued.
         if stamped.is_none()
@@ -192,13 +205,14 @@ impl DocumentType for VacationCompensation {
                 f.compensation.name(),
             )?);
         }
+
         Ok(())
     }
 }
 
 /// The fill of the form ([`DocumentType::fill`]) and the computation the check of a posted
 /// document repeats (`average_check`): one body over the bounded reads.
-pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub(crate) fn compute(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     // A decided overpayment keeps the sums.
     if crate::hr::documents::average_check::fill_decided(ctx, doc, |c| compute(ctx, c))?.is_some() {
         return Ok(());
@@ -211,6 +225,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
         doc.header
             .write(f.unused_vacation_days_proposed, exact.normalized());
     }
+
     // The days follow the balance while the accountant has not typed another number (as the
     // dismissal).
     if let Some(now) = proposed_days(ctx, doc)? {
@@ -235,6 +250,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
         doc.header.remove(k);
     }
     interim::clear(doc);
+
     // A fill that computes no average leaves no calculation stamp.
     crate::domain::average_stamp::clear(doc);
     let days = days_of(doc)?;
@@ -248,6 +264,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     let kinds = Kinds::load(ctx)?;
     let kind = kinds.by_code(kind_codes::VACATION_COMPENSATION)?;
     let rounding = HrPolicy::for_org(ctx, &doc.org, date)?.vacation_days_rounding;
+
     // The replaced part belongs to one working year, so its days earned by 31.12.2023 are those of
     // that year.
     let scoped = match rights_of(ctx, doc)? {
@@ -257,14 +274,22 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     let c = calc::compensate(
         ctx,
         doc,
-        &emp,
-        scoped.as_ref(),
-        date,
-        days,
-        rounding,
-        (f.days.name(), f.compensation.name(), f.avg_daily.name()),
-        0,
-        kind.id,
+        &calc::UnusedDays {
+            employee: &emp,
+            rights: scoped.as_ref(),
+            date,
+            days,
+            rounding,
+        },
+        &calc::FormFields {
+            days: f.days.name(),
+            compensation: f.compensation.name(),
+            average: f.avg_daily.name(),
+        },
+        &calc::RowsPlace {
+            first_row: 0,
+            kind: kind.id,
+        },
     )?;
     doc.header.write(f.avg_daily, c.avg_daily);
     doc.header.write(f.compensation, c.amount);
@@ -275,6 +300,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     for (subject, trace) in c.traces {
         ex.put(subject, trace);
     }
+
     // This is the last write, so the stamp describes the filled document. It is written when the
     // fill computed the average that the open document warns by (the 12 months).
     match c.gaps {
@@ -299,7 +325,7 @@ fn days_of(doc: &Document) -> Result<i64> {
 }
 
 /// The document's call-up order, if it is a posted call-up of the employee.
-fn call_up(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+fn call_up(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<Document>> {
     let f = VacationCompensationHeader::F;
     let Some(base) = doc.header.read(f.base_document)? else {
         return Ok(None);
@@ -317,7 +343,10 @@ fn call_up(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Docu
 }
 
 /// The first day of the release from work under the document's call-up.
-fn released_on(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<NaiveDate>> {
+fn released_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<NaiveDate>> {
     match call_up(ctx, doc)? {
         Some(d) => d.header.read(MilitaryCallUpHeader::F.start_date),
         None => Ok(None),
@@ -326,7 +355,7 @@ fn released_on(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<
 
 /// The balance date: for a call-up, the last day before the release from work (the days are earned
 /// up to it); for a replacement, the date of the document.
-fn balance_day(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<NaiveDate> {
+fn balance_day(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<NaiveDate> {
     let f = VacationCompensationHeader::F;
     Ok(match doc.header.read(f.basis)? {
         Some(CompensationBasis::Conscription) => {
@@ -341,7 +370,10 @@ fn balance_day(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<NaiveDa
 }
 
 /// The employee's rights on the balance date, without this document.
-fn rights_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<(Employee, Rights)>> {
+fn rights_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<(Employee, Rights)>> {
     let Some(emp) = crate::hr::documents::common::load_employee_opt(ctx, doc)? else {
         return Ok(None);
     };
@@ -397,7 +429,7 @@ fn scoped_rights(doc: &Document, r: &Rights) -> Result<Rights> {
 }
 
 /// The proposed whole days: the balance rounded by the policy `hr.vacationDaysRounding`.
-fn proposed_days(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<i64>> {
+fn proposed_days(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<i64>> {
     let Some(exact) = doc
         .header
         .read(VacationCompensationHeader::F.unused_vacation_days_proposed)?
@@ -480,6 +512,7 @@ fn post_days(ctx: &dyn PostingReads, doc: &Document, set: &mut MovementSet) -> R
             }
         }
     }
+
     Ok(())
 }
 
@@ -488,7 +521,7 @@ fn month_end(d: NaiveDate) -> NaiveDate {
     Period::of(d).last_day()
 }
 
-/// The invariants of the compensation (`engine::typed::DocInvariants`).
+/// The invariants of the compensation (`module_sdk_ledger::typed::DocInvariants`).
 impl DocInvariants for VacationCompensation {
     type Reading = DocDraft<VacationCompensation>;
 
@@ -558,6 +591,7 @@ impl DocInvariants for VacationCompensation {
                 check_replacement(ctx, doc, &emp, applied, days, errors)?;
             }
         }
+
         Ok(())
     }
 }
@@ -622,6 +656,7 @@ fn check_replacement(
         )));
         return Ok(());
     }
+
     // The full right of the year: the annual main and additional kinds (ст. 19 is not a part of the
     // annual vacation).
     let annual: Vec<_> = year
@@ -644,6 +679,7 @@ fn check_replacement(
             stays.normalized()
         )));
     }
+
     Ok(())
 }
 

@@ -1,11 +1,14 @@
 //! The checks of `cargo xtask check-deps`. Each is a pure function of the [`Input`] that returns
-//! its findings; the ratchet compares them with `allow/<name>.txt`.
+//! its findings; the ratchet compares them with `allow/<name>.txt`, or with `allow/<name>/<zone>.txt`
+//! for a check whose list is cut by zone.
 
 pub mod analytics_decomposition;
 pub mod area_refs;
 pub mod blank_fills;
 pub mod cached_writes;
+pub mod code_shape;
 pub mod connection_state;
+pub mod contract;
 pub mod coupling;
 pub mod db_opens;
 pub mod deps;
@@ -32,7 +35,9 @@ pub mod no_replace;
 pub mod norm_fallback;
 pub mod norm_readers;
 pub mod ports;
+pub mod raw_id_tuples;
 pub mod raw_sql;
+pub mod saturate_marks;
 pub mod settings_scope;
 pub mod silent_fallbacks;
 pub mod sql_format;
@@ -52,6 +57,24 @@ pub struct Check {
     /// `--write-allowlists` raise a count or add a key (its value says why and is written after
     /// `# growth:`). `None` means the rewrite takes the tree as it is.
     pub growth_env: Option<&'static str>,
+}
+
+/// The checks whose list is cut by zone: `allow/<check>/<zone>.txt` ([`crate::zones`]). Their
+/// violations are in most of the files, so no crate is converted in full yet
+/// ([`crate::ratchet::ZERO_TOLERANCE`] does not apply), and many branches shorten them at once.
+const ZONED: &[&str] = &[
+    "dense-functions",
+    "long-functions",
+    "long-paths",
+    "raw-id-tuples",
+    "saturate-marks",
+    "saturate-repeats",
+];
+
+impl Check {
+    pub fn zoned(&self) -> bool {
+        ZONED.contains(&self.name)
+    }
 }
 
 pub const CHECKS: &[Check] = &[
@@ -260,6 +283,45 @@ pub const CHECKS: &[Check] = &[
         growth_env: Some(silent_fallbacks::GROWTH_ENV),
     },
     Check {
+        name: "saturate-marks",
+        about: "The explanations `// saturate: <why>` of silent fallbacks, by file \
+                (checks/saturate_marks.rs).",
+        run: saturate_marks::marks,
+        growth_env: Some("SATURATE_MARKS_ALLOW_GROWTH"),
+    },
+    Check {
+        name: "saturate-repeats",
+        about: "One text of `// saturate:` over 5 times in a zone (checks/saturate_marks.rs).",
+        run: saturate_marks::repeats,
+        growth_env: Some("SATURATE_REPEATS_ALLOW_GROWTH"),
+    },
+    Check {
+        name: "raw-id-tuples",
+        about: "Two or more raw identifiers (Id, &Id, Option<Id>) in one tuple of engine or mod-* \
+                (checks/raw_id_tuples.rs).",
+        run: raw_id_tuples::run,
+        growth_env: Some("RAW_ID_TUPLES_ALLOW_GROWTH"),
+    },
+    Check {
+        name: "long-functions",
+        about: "Functions of over 100, 200 and 400 lines of code (checks/code_shape.rs).",
+        run: code_shape::long_functions,
+        growth_env: Some("LONG_FUNCTIONS_ALLOW_GROWTH"),
+    },
+    Check {
+        name: "dense-functions",
+        about: "Functions of 40 lines and 5 steps or more without a blank line \
+                (checks/code_shape.rs).",
+        run: code_shape::dense_functions,
+        growth_env: Some("DENSE_FUNCTIONS_ALLOW_GROWTH"),
+    },
+    Check {
+        name: "long-paths",
+        about: "Paths of 4 parts or more in the body of a function (checks/code_shape.rs).",
+        run: code_shape::long_paths,
+        growth_env: Some("LONG_PATHS_ALLOW_GROWTH"),
+    },
+    Check {
         name: "law-literals",
         about: "Norms of Ukrainian law written in the code (replaces \
                 law-constants): in the production code of \
@@ -341,7 +403,7 @@ pub const CHECKS: &[Check] = &[
         about: "The platform never caches a write statement (write_guard.rs): in \
                 the production code of engine and server, a call prepare_cached( whose first \
                 string literal is INSERT, UPDATE, DELETE or REPLACE, or that names a constant \
-                of such a text — a statement allowed for \
+                or a variable of the function with such a text — a statement allowed for \
                 the platform would be handed from the cache of the connection to any caller \
                 with the same text. A write is Connection::execute or a prepare dropped inside \
                 platform_write; the one exception is the insert of a row of the books \
@@ -496,18 +558,10 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         name: "edition",
-        about: "The program and its release do not know the assistant service, a Cargo \
-                workspace of its own in the folder `assistant` of the repository. \
-                By text: a line of ce/ that names that \
-                folder (with a slash, or as a segment of a path) outside the exceptions of \
-                checks/edition.rs (a line each by its fingerprint, with the reason); a symbolic \
-                link out of ce/. By substance: a path dependency out of ce/; an \
-                include, #[path], #[folder] or a literal of a build script that leaves its crate \
-                outside the listed ones; a crate of the service in ce/Cargo.lock. The \
-                release of Community: what `make -n` prints for release-ce, release-ce-plan and \
-                the make calls of release/build-ce.sh, and that script and the scripts it sources \
-                or runs (but the shared release/build.sh), say `assistant` or `ee`. Fails \
-                outright — no allowlist accepts it.",
+        about: "The program stands alone: a path dependency out of ce/, a symbolic link out of \
+                ce/, an include, #[path], #[folder] or a literal of a build script that leaves its \
+                crate outside the rows of checks/edition.rs (each with its target and reason). \
+                Fails outright — no allowlist accepts it.",
         run: edition::run,
         growth_env: None,
     },
@@ -523,6 +577,21 @@ pub const CHECKS: &[Check] = &[
                 crate ([package.metadata.oblik.edition]) lists what `cargo xtask modules sync` \
                 writes. Key: `<file>: <problem>`. Fails outright — no allowlist accepts it.",
         run: modules::run,
+        growth_env: None,
+    },
+    Check {
+        name: contract::NAME,
+        about: "A ledger module reaches the program only through its contract, module-sdk and \
+                module-sdk-ledger. Keys: `dep <crate> <dependency>` a dependency \
+                of any kind on engine, kernel, print, regforms, rusqlite, store; `path <file>` the \
+                paths of these crates in a file of the module, its tests included, count; `face \
+                <name>` a name of module-sdk-ledger without `// surface: <why>`. The list only \
+                shrinks and nothing raises it: a new module has none of them. Fail outright: \
+                `version <name>` — the surface changed without its version, SURFACE.txt (cargo \
+                xtask contract --write) or its line of module-sdk/CHANGELOG.md; `sdk <module>` — a \
+                module.toml without the version of the contract the module is written on, or with \
+                one the contract does not meet.",
+        run: contract::run,
         growth_env: None,
     },
 ];

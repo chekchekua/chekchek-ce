@@ -35,16 +35,16 @@ pub mod print {
     pub mod agent_writeoff_act;
 }
 
-use engine::acc;
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::core_catalogs::{ExpenseItemData, IncomeItem};
-use engine::document::Phase;
-use engine::kinds::{Contract, Counterparty, ExpenseItem};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::valuation::requests;
-use engine::stock::{GlSide, Valuation};
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, IncomeItem};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Contract, Counterparty, ExpenseItem};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::stock::valuation::requests;
+use module_sdk_ledger::stock::{GlSide, Valuation};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldSet, Kind, NoFields, Ref, TableSet,
     TypedRow,
 };
@@ -57,7 +57,7 @@ use crate::model::AgentKind;
 use crate::registers::AgentStockRecord;
 use crate::rules::notices::ConsignmentNotice;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AgentStockWriteoff => header = AgentStockWriteoffHeader, tables = AgentStockWriteoffTables, totals = NoFields
 );
 
@@ -79,7 +79,7 @@ pub struct AgentStockWriteoffHeader {
     /// The commission agent or the processor, the deal party; filled from the contract while blank.
     #[field(
         label = "Контрагент",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::AGENT_OR_PROCESSOR, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -173,7 +173,7 @@ impl DocumentType for AgentStockWriteoffType {
     /// its own liabilities.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -233,7 +233,7 @@ impl DocumentType for AgentStockWriteoffType {
         .unwrap_or_else(|| acc::SHORTAGES_AND_SPOILAGE.code().to_string());
         let charge_vat = h.conditional_supply;
         // The basic rate of an item without one on the date of the write-off.
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         // Without a recognised claim, the cost written off goes to 072 until the counterparty
         // agrees or the court decides (МР № 2 п. 5.10; the calculator `consignment.off_balance`).
         let off_balance = !h.claim_amount.is_positive();
@@ -270,7 +270,7 @@ impl DocumentType for AgentStockWriteoffType {
             ) {
                 if let Some(rate) = rate {
                     // Merged into the attributes of the issue.
-                    r = r.with(&engine::vat::conditional::attrs(rate, None));
+                    r = r.with(&module_sdk_ledger::vat::conditional::attrs(rate, None));
                 }
                 if off_balance {
                     r = crate::calculators::off_balance::mark(r);
@@ -299,7 +299,10 @@ impl DocumentType for AgentStockWriteoffType {
 
 /// Returns the agent kind of a document's contract (`None` if there is no contract or it is not an
 /// agent contract).
-fn agent_kind(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<AgentKind>> {
+fn agent_kind(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<AgentKind>> {
     let Some(contract) = doc.header.read(AgentStockWriteoffHeader::F.contract)? else {
         return Ok(None);
     };
@@ -326,16 +329,16 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .invariants();
 }
 
-/// Invariants of a write-off on its structure (`engine::typed::DocInvariants`): a commission or
-/// processing contract, goods of the kind that its agent keeps, the claim, and a conditional supply
-/// only for a VAT payer. The document is read as a draft, so these errors come together with the
-/// generic ones.
+/// Invariants of a write-off on its structure (`module_sdk_ledger::typed::DocInvariants`): a
+/// commission or processing contract, goods of the kind that its agent keeps, the claim, and a
+/// conditional supply only for a VAT payer. The document is read as a draft, so these errors come
+/// together with the generic ones.
 impl DocInvariants for AgentStockWriteoff {
     type Reading = DocDraft<AgentStockWriteoff>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (f, h) = (AgentStockWriteoffHeader::F, &doc.header);

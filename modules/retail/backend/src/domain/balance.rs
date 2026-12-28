@@ -1,7 +1,7 @@
 //! The balance of goods in a store at sale prices and the issue at the accounting price:
 //! pure arithmetic, no kopeck left on 282 and none taken twice.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Quantity and sale value of goods in a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -39,17 +39,21 @@ pub mod print {
     pub mod template_custody_act;
 }
 
-use engine::caps::refs::SupplyReturnSupplierDeal;
-use engine::core_catalogs::{ItemData, STOCK_ITEM_KINDS};
-use engine::document::{BasedOnCheck, Phase};
-use engine::kinds::{Counterparty, Item};
-use engine::meta::ChoiceParam;
-use engine::meta::base_date::BaseDate;
-use engine::meta::base_side::BaseSide;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{
+use std::collections::BTreeMap;
+
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::caps::refs::SupplyReturnSupplierDeal;
+use module_sdk_ledger::core_catalogs::{ItemData, STOCK_ITEM_KINDS};
+use module_sdk_ledger::document::{BasedOnCheck, Phase};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::{Counterparty, Item};
+use module_sdk_ledger::meta::ChoiceParam;
+use module_sdk_ledger::meta::base_date::BaseDate;
+use module_sdk_ledger::meta::base_side::BaseSide;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{
     ByCap, CapSource, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet,
     FromBasis, Kind, Ref, Remainder, Taken, TypedRow,
 };
@@ -61,13 +65,13 @@ use crate::model::policy::TemplatePolicy;
 use crate::registers::{TEMPLATE_BALANCE, TemplatePlaceRecord, movement};
 use crate::rules::notices::TemplateNotice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Операція відповідального зберігання»: the marker of the document type
     /// (`Ref<TemplateOperation>`, `TemplateOperation::CODE`) and the type itself
     /// (`impl DocumentType`).
     pub TemplateOperation = "template.operation"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     TemplateOperation => header = OperationHeader, tables = OperationTables,
     totals = OperationTotals
 );
@@ -218,9 +222,9 @@ impl DocInvariants for TemplateOperation {
 /// A factory reads through `&dyn InteractiveReads`.
 impl FromBasis<ByCap<SupplyReturnSupplierDeal>> for TemplateOperation {
     fn from_basis(
-        basis: &CapSource<engine::cash::DealView>,
+        basis: &CapSource<module_sdk_ledger::cash::DealView>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = OperationHeader::F;
@@ -233,15 +237,16 @@ impl FromBasis<ByCap<SupplyReturnSupplierDeal>> for TemplateOperation {
 }
 
 /// «Повернення поклажодавцю» на підставі «Прийняття на зберігання» (ЦКУ ст. 949 ч. 1, 953: the
-/// custodian returns the same things): takes the owner and the place from the acceptance, and its
-/// values at the prices of the act; the accountant keeps only the rows being returned now. The base
-/// document must be a posted acceptance ([`DocumentType::based_on_check`]); the return has the same
-/// owner and is not dated before it (the metadata declarations `base_side`, `base_date`).
+/// custodian returns the same things): takes the owner and the place from the acceptance, and what
+/// the earlier returns «на підставі» it left of its values ([`goods_left`]), at the prices of the
+/// act; the accountant keeps only the rows being returned now. The base document must be a posted
+/// acceptance ([`DocumentType::based_on_check`]); the return has the same owner and is not dated
+/// before it (the metadata declarations `base_side`, `base_date`).
 impl FromBasis<TemplateOperation> for TemplateOperation {
     fn from_basis(
         basis: &DocDraft<TemplateOperation>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = OperationHeader::F;
@@ -265,9 +270,38 @@ impl FromBasis<TemplateOperation> for TemplateOperation {
                 })
             })
             .collect();
-        doc.set_table(OperationTables::F.goods, &rows);
-        Ok(taken.whole())
+        let left = taken.rest(|returns| goods_left(rows, returns))?;
+        doc.set_table(OperationTables::F.goods, left.get());
+        Ok(left.map(|_| ()))
     }
+}
+
+/// What the posted `returns` left of the rows of an acceptance: the quantity of an item given back
+/// is deducted from its rows, starting with the first; a row given back in full is not offered.
+fn goods_left(accepted: Vec<GoodsLine>, returns: &[Document]) -> Result<Vec<GoodsLine>> {
+    let mut given_back: BTreeMap<Ref<Item>, Qty> = BTreeMap::new();
+    for act in returns
+        .iter()
+        .filter(|d| d.doc_type == TemplateOperation::CODE)
+    {
+        for row in act.table_draft(OperationTables::F.goods).strict()? {
+            if let (Some(item), Some(qty)) = (row.item, row.qty) {
+                *given_back.entry(item).or_insert(Qty::ZERO) += qty;
+            }
+        }
+    }
+    Ok(accepted
+        .into_iter()
+        .filter_map(|mut row| {
+            if let Some(back) = given_back.get_mut(&row.item) {
+                let taken = row.qty.min_of(*back);
+                *back -= taken;
+                row.qty -= taken;
+                row.amount = Some(line_amount(row.qty, row.price));
+            }
+            row.qty.is_positive().then_some(row)
+        })
+        .collect())
 }
 
 impl DocumentType for TemplateOperation {
@@ -303,7 +337,7 @@ impl DocumentType for TemplateOperation {
     /// document once posted: by then the goods have left the organization's balance sheet.
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         if src.doc_type != TemplateOperation::CODE {
@@ -333,7 +367,7 @@ impl DocumentType for TemplateOperation {
     /// posting does (the calendar comes from the port `WorkCalendar`).
     fn check(
         &self,
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -354,8 +388,8 @@ impl DocumentType for TemplateOperation {
                 TemplateNotice::TermOnDayOff,
                 OperationHeader::F.term.error(format!(
                     "Строк зберігання {} припадає на неробочий день: днем його закінчення буде перший за ним робочий день — {} (ЦКУ ст. 254 ч. 5)",
-                    kernel::format_date_ua(term),
-                    kernel::format_date_ua(end)
+                    module_sdk_ledger::kernel::format_date_ua(term),
+                    module_sdk_ledger::kernel::format_date_ua(end)
                 )),
             ));
         }
@@ -364,7 +398,7 @@ impl DocumentType for TemplateOperation {
 
     /// Computes the amount of every row and the total of a draft: a blank quantity or price counts
     /// as zero, as the form shows it; a malformed one is reported on its field.
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let table = OperationTables::F.goods;
         let lines = doc.table_draft(table).strict()?;
         let line = GoodsLine::F;
@@ -420,11 +454,11 @@ const MAX_DAYS_OFF: usize = 31;
 
 /// The first working day on or after `day`. The extension point `WorkCalendar` is `Optional` (the
 /// manifest `uses` it): if a module contributes the application's work calendar, that one is used;
-/// otherwise the core's calendar of norms is (`engine::calendar::NormCalendar`: holidays per ст. 73
-/// КЗпП, not applied under martial law).
-fn first_working_day(ctx: &dyn engine::BoundedReads, mut day: Date) -> Result<Date> {
-    let calendar = ctx.port::<dyn engine::WorkCalendar>();
-    let core = engine::calendar::NormCalendar::load(ctx)?;
+/// otherwise the core's calendar of norms is (`module_sdk_ledger::calendar::NormCalendar`: holidays
+/// per ст. 73 КЗпП, not applied under martial law).
+fn first_working_day(ctx: &dyn module_sdk_ledger::BoundedReads, mut day: Date) -> Result<Date> {
+    let calendar = ctx.port::<dyn module_sdk_ledger::WorkCalendar>();
+    let core = NormCalendar::load(ctx)?;
     for _ in 0..MAX_DAYS_OFF {
         let working = match calendar {
             Some(calendar) => calendar.is_working_day(ctx, day)?,
@@ -433,10 +467,10 @@ fn first_working_day(ctx: &dyn engine::BoundedReads, mut day: Date) -> Result<Da
         if working {
             return Ok(day);
         }
-        day = kernel::dates::next_day(day);
+        day = dates::next_day(day);
     }
     Err(Error::internal(format!(
         "календар робочих днів не має робочого дня протягом {MAX_DAYS_OFF} днів після {}",
-        kernel::format_date_ua(day)
+        module_sdk_ledger::kernel::format_date_ua(day)
     )))
 }

@@ -1,5 +1,5 @@
-//! The provider of [`engine::year_frame::PriorYear`]: a figure of the previous year with its
-//! source. It is the only place where «the previous year» is looked up for the category of the
+//! The provider of [`module_sdk_ledger::year_frame::PriorYear`]: a figure of the previous year with
+//! its source. It is the only place where «the previous year» is looked up for the category of the
 //! enterprise, the limits of the profit tax and the reports of Дія Сіті.
 //!
 //! The order:
@@ -7,7 +7,8 @@
 //!    import of a filed XML; column «На початок звітного року» for the state at the beginning of
 //!    the year, «За аналогічний період попереднього року» for the turnovers), in any form of the
 //!    statement (№ 1 / 1-м / 1-мс, № 2 / 2-м / 2-мс), with the totals computed by the formulas of
-//!    the edition they were entered by. While the program has the books of that period they
+//!    the edition they were entered by; a total entered by hand is taken as entered, and a line of
+//!    which neither itself nor its parts are entered is not known. While the program has the books of that period they
 //!    override the ledger as they do in the statements: source [`PriorYearSource::Entered`];
 //!    otherwise [`PriorYearSource::Comparatives`];
 //! 2. the ledger, when the program has the books of the period ([`YearFrame`]): the state at the
@@ -18,13 +19,15 @@
 //!    nothing in that period is «unknown», not a silent zero;
 //! 3. otherwise `None`: the program does not know the figure, and the consumer says so.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::year_frame::{PriorColumn, PriorYear, YearFrame};
-use kernel::Sourced;
+use module_sdk_ledger::kernel::Sourced;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::year_frame::{PriorColumn, PriorYear, YearFrame};
 
 use crate::model::edition::{self, Edition, FormKind};
-use crate::queries::store::{self, Comparative};
+use crate::queries::store::{self, Comparative, ComparativeSource};
 
 /// The provider of the statements.
 struct StatementsPriorYear;
@@ -80,11 +83,7 @@ const FULL_INCOME_TOTALS: &[(&str, &[&str])] = &[
 
 /// The value of `line` in a column of `ed` whose value lines are `values` (with the formulas
 /// applied). A total of the small forms that the full form № 2 lacks is the sum of its lines.
-fn line_value(
-    ed: &Edition,
-    values: &std::collections::BTreeMap<String, Amount>,
-    line: &str,
-) -> Option<Amount> {
+fn line_value(ed: &Edition, values: &BTreeMap<String, Amount>, line: &str) -> Option<Amount> {
     if ed.line(line).is_some() {
         return values.get(line).copied();
     }
@@ -94,7 +93,29 @@ fn line_value(
         .map(|(_, parts)| parts.iter().filter_map(|p| values.get(*p).copied()).sum())
 }
 
-/// The figure of `line` from the stored comparatives of one form (`None` if that form has none).
+/// Whether the entered lines `given` of `ed` say anything about `line` (for a total that the full
+/// form № 2 lacks, about any of its lines).
+fn line_known(ed: &Edition, line: &str, given: &BTreeSet<String>) -> bool {
+    let known = |code: &str| crate::domain::formulas::is_known(&ed.lines, code, given);
+    if ed.line(line).is_some() {
+        return known(line);
+    }
+    FULL_INCOME_TOTALS
+        .iter()
+        .filter(|(code, _)| *code == line)
+        .any(|(_, parts)| parts.iter().any(|p| known(p)))
+}
+
+/// The values of the stored comparatives `lines` of a form, by line.
+fn entered_values(lines: &[&Comparative]) -> Result<BTreeMap<String, Amount>> {
+    lines
+        .iter()
+        .map(|c| Ok((c.line.clone(), c.amount()?)))
+        .collect()
+}
+
+/// The figure of `line` from the stored comparatives of one form (`None` if that form has none or
+/// says nothing about the line).
 fn from_comparatives(
     stored: &[Comparative],
     form: &str,
@@ -115,31 +136,23 @@ fn from_comparatives(
             first.edition
         ))
     })?;
-    let mut values = std::collections::BTreeMap::new();
-    for c in &lines {
-        let v = c
-            .exact
-            .or_else(|| {
-                c.presented
-                    .map(|p| p.hryvnias().round(kernel::Rounding::Kopeck))
-            })
-            // A stored comparative has the exact or the presented value (`comparatives_set` refuses
-            // a line with neither): without both the row is damaged.
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "порівняльний показник рядка {} форми № {form} без значення",
-                    c.line
-                ))
-            })?;
-        values.insert(c.line.clone(), v);
-    }
+    let mut values = entered_values(&lines)?;
+    let given: BTreeSet<String> = values.keys().cloned().collect();
+
     for l in ed.value_lines() {
         values.entry(l.code.clone()).or_default();
     }
-    crate::domain::formulas::apply_formulas(&ed.lines, &mut values);
-    let manual = lines
-        .iter()
-        .any(|c| c.source == crate::queries::store::ComparativeSource::Manual);
+    crate::domain::formulas::apply_formulas_around(&ed.lines, &mut values, &given);
+
+    let manual = lines.iter().any(|c| c.source == ComparativeSource::Manual);
+    let filed = lines.iter().any(|c| c.source == ComparativeSource::Import);
+
+    // A filed statement has every line, so a line an import lacks is zero, also after the accountant
+    // corrects another line of it. By hand the accountant may enter some lines only: then the rest is
+    // not entered, and that is not a zero.
+    if !filed && !line_known(ed, line, &given) {
+        return Ok(None);
+    }
     Ok(line_value(ed, &values, line).map(|v| (v, manual)))
 }
 

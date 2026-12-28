@@ -1,8 +1,8 @@
 //! Register `assets.held_for_sale` «Необоротні активи, утримувані для продажу» (П(С)БО 27).
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// Register of assets held for sale (П(С)БО 27): +1 at the reclassification, −1 at the sale
 /// (or liquidation) of the asset.

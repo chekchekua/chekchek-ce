@@ -7,8 +7,8 @@
 //! files or a ZIP of them.
 //!
 //! For every file: the encoding and the XSD of its form (`regforms`), the buyer is the organization
-//! (its ІПН), the seller is found by its ІПН among the counterparties (or proposed from the data of
-//! the file, created on request), the document — `vat.incoming_tax_invoice` or
+//! (its ІПН), the seller is found among the counterparties by its ІПН, else by its ЄДРПОУ / РНОКПП
+//! (or proposed from the data of the file, created on request), the document — `vat.incoming_tax_invoice` or
 //! `vat.incoming_tax_adjustment` — is created with the number, the date of drawing up, the rows and the
 //! sums of the file. The file of a tax invoice holds no registration number or date in ЄРПН (the
 //! schema has no such element), so the date of the registration comes with the request (from the
@@ -26,15 +26,18 @@
 use crate::model::settings::IMPORT_MATCH_WINDOW_DAYS;
 use crate::registers::vat_invoices::InvoiceKind;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use regforms::PreviousForm;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PreviousForm;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::access::{CatAction, DocAction, Perm};
-use engine::core_catalogs::{ContractData, CounterpartyData, CounterpartyKind, OrganizationData};
-use engine::kinds::{Contract, Counterparty, Organization};
-use engine::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::access::{CatAction, DocAction, Perm};
+use module_sdk_ledger::core_catalogs::{
+    ContractData, CounterpartyData, CounterpartyKind, OrganizationData, PartyOfFile,
+    counterparty_of_file, counterparty_with_code,
+};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Organization};
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
 
 use crate::domain::invoice_number::{InvoiceNumber, SameNumber};
 use crate::invoices::documents::common::Registered;
@@ -50,7 +53,7 @@ use crate::model::codes::AdjustmentKind;
 use crate::model::rates::{money, ua_date};
 use crate::model::sources::{GOODS_RECEIPT, PURCHASE};
 use crate::rules::VatRunNotice;
-use engine::notice::{Notice, Notices};
+use module_sdk_ledger::notice::{Notice, Notices};
 
 mod form;
 use form::*;
@@ -182,7 +185,7 @@ pub struct ImportRow {
     pub proposal: Option<CounterpartyProposal>,
     /// The credit state of the created tax invoice («Не підтверджена обліковими даними»).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<engine::BusinessState>,
+    pub state: Option<module_sdk_ledger::BusinessState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// Differences between the file and the document, the warnings of the document.
@@ -244,7 +247,7 @@ pub struct CheckResult {
     pub message: String,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What the import created: the documents (in the order of the files), the counterparties made
     /// from the data of the files and counters of the files it skipped. It also holds what the
     /// import found under the writer: the warnings of each created document, in the order of
@@ -256,8 +259,8 @@ engine::receipt! {
         pub existing: usize,
         pub pending: usize,
         pub errors: usize,
-        pub document_notices: Vec<engine::usecase::Notices>,
-        pub file_notices: engine::usecase::Notices,
+        pub document_notices: Vec<module_sdk_ledger::usecase::Notices>,
+        pub file_notices: module_sdk_ledger::usecase::Notices,
     }
 }
 
@@ -291,7 +294,7 @@ pub struct ImportedDocument {
     pub vat: Amount,
     /// The credit state of the tax invoice («Не підтверджена обліковими даними»).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<engine::BusinessState>,
+    pub state: Option<module_sdk_ledger::BusinessState>,
     /// What the import found: the document not posted, its sums against the file, and the warnings
     /// of the document (with their own codes).
     #[serde(skip_serializing_if = "Notices::is_empty")]
@@ -333,8 +336,17 @@ const INVOICE_FORMS: &[&str] = &["J1201016", "F1201016"];
 pub(super) const ADJUSTMENT_FORMS: &[&str] = &["J1201216", "F1201216"];
 
 /// The counterparties with the seller's ІПН (not marked for deletion), the one with the same ЄДРПОУ
-/// / РНОКПП first.
+/// / РНОКПП first. Without one, the counterparty with this ЄДРПОУ / РНОКПП: a supplier may be in the
+/// catalog without its ІПН, and a second card with its code is refused.
 fn sellers(ctx: &ReadCtx<'_>, ipn: &str, tin: &str) -> Result<Vec<CatalogItem>> {
+    let by_ipn = sellers_with_ipn(ctx, ipn, tin)?;
+    if !by_ipn.is_empty() {
+        return Ok(by_ipn);
+    }
+    Ok(counterparty_with_code(ctx, tin)?.into_iter().collect())
+}
+
+fn sellers_with_ipn(ctx: &ReadCtx<'_>, ipn: &str, tin: &str) -> Result<Vec<CatalogItem>> {
     if ipn.is_empty() {
         return Ok(Vec::new());
     }
@@ -391,9 +403,7 @@ fn similar_warning(
         }
         let number = d
             .header
-            .read(IncomingTaxInvoiceHeader::F.supplier_number)?
-            // saturate: a draft without the number of the supplier names none
-            .unwrap_or_default();
+            .read_or_default(IncomingTaxInvoiceHeader::F.supplier_number)?;
         return Ok(Some(Notice::new(
             VatRunNotice::ImportSimilarDocument,
             format!(
@@ -433,7 +443,7 @@ fn purchases(
         types: Some(types),
         status: Some(DocStatus::Posted),
         include_deleted: Some(false),
-        from: Some(kernel::dates::add_days(
+        from: Some(module_sdk_ledger::kernel::dates::add_days(
             date,
             -IMPORT_MATCH_WINDOW_DAYS.get(ctx)?.get(),
         )),
@@ -488,10 +498,8 @@ fn only_contract(
             let f = ContractData::F;
             Ok(!c.deletion_mark
                 && c.data.read(f.counterparty)? == Some(*counterparty)
-                && engine::settlements::PURCHASE_CONTRACTS.contains(
-                    // saturate: a contract card without a kind is no purchase contract
-                    &c.data.read(f.kind)?.unwrap_or_default().as_str(),
-                ))
+                && module_sdk_ledger::settlements::PURCHASE_CONTRACTS
+                    .contains(&c.data.read_or_default(f.kind)?.as_str()))
         },
     )?;
     Ok(match contracts.as_slice() {
@@ -515,6 +523,28 @@ fn adjusted_invoice(
         .find(|d| d.is_posted()))
 }
 
+/// The notice that the card of the seller does not have the ІПН of the file: it is found by its
+/// ЄДРПОУ / РНОКПП ([`sellers`]). The import does not write the ІПН into the card, which may be an
+/// outdated one of the register of VAT payers.
+fn other_ipn_notice(card: &CatalogItem, p: &Parsed) -> Result<Option<Notice>> {
+    let own = text_of(&card.data, CounterpartyData::F.ipn)?;
+    if own == p.seller_ipn {
+        return Ok(None);
+    }
+    let differs = if own.is_empty() {
+        "у ній не заповнено ІПН".to_string()
+    } else {
+        format!("у ній інший ІПН — {own}")
+    };
+    Ok(Some(Notice::new(
+        VatRunNotice::ImportSellerOtherIpn,
+        format!(
+            "Продавця знайдено за ЄДРПОУ / РНОКПП {}: картка «{}», {differs}, а в файлі — {}. Картку не змінено: звірте ІПН і виправте його в картці",
+            p.seller_tin, card.name, p.seller_ipn
+        ),
+    )))
+}
+
 /// A counterparty the import creates from the data of a file (`createCounterparties`).
 struct NewSeller {
     proposal: CounterpartyProposal,
@@ -533,6 +563,8 @@ struct Plan {
     reg: NaiveDate,
     /// The counterparty; `None` if it is the one [`Analysed::seller`] creates.
     counterparty: Option<Id>,
+    /// The remark on the ІПН of its card ([`other_ipn_notice`]), given with the document too.
+    other_ipn: Option<Notice>,
     /// The purchase of the same sum linked as the basis of a tax invoice.
     purchase: Option<Document>,
     /// The supplier's only purchase contract, when no purchase is linked.
@@ -547,6 +579,14 @@ struct BatchInvoice {
     seller_ipn: String,
     number: String,
     date: NaiveDate,
+}
+
+impl BatchInvoice {
+    fn is(&self, seller_ipn: &str, number: &str, date: NaiveDate) -> bool {
+        self.seller_ipn == seller_ipn
+            && InvoiceNumber::compare(&self.number, number).is_some()
+            && self.date == date
+    }
 }
 
 /// What the import does with one file ([`analyse_one`]): the row of the check, the counterparty to
@@ -583,32 +623,110 @@ fn analyse_one(
     batch: &[BatchInvoice],
 ) -> Result<Analysed> {
     let mut row = ImportRow::new(&file.name);
-    let check = regforms::usecases::validate::check_bytes(&file.bytes, None, None);
+    let parsed = match read_document(file, &mut row) {
+        Ok(parsed) => parsed,
+        Err(message) => return Ok(Analysed::done(row, ImportOutcome::Error, Some(message))),
+    };
+    if parsed.buyer_ipn != org_ipn {
+        let message = foreign_buyer_message(&parsed, org_ipn);
+        return Ok(Analysed::done(row, ImportOutcome::Error, Some(message)));
+    }
+
+    let found = sellers(ctx, &parsed.seller_ipn, &parsed.seller_tin)?;
+    let registered = registered_on(ctx, org, parsed.doc_type(), &found, parsed.date)?;
+    let similar = similar_warning(&registered, parsed.what(), parsed.total, parsed.date)?;
+    let same = Registered::of_number(registered, &parsed.number, Some(parsed.total.abs()))?
+        .into_iter()
+        .next();
+    if let Some(existing) = same {
+        let message = put_existing(ctx, &mut row, &parsed, &existing)?;
+        return Ok(Analysed::done(row, ImportOutcome::Exists, Some(message)));
+    }
+    if let Some(warning) = similar {
+        row.warnings.put(warning);
+    }
+
+    let other_ipn = match found.first() {
+        Some(card) => other_ipn_notice(card, &parsed)?,
+        None => None,
+    };
+    if let Some(notice) = &other_ipn {
+        row.warnings.put(notice.clone());
+    }
+    let (counterparty, seller) = match choose_seller(&mut row, &parsed, &found, opts) {
+        Ok(chosen) => chosen,
+        Err(message) => {
+            let outcome = ImportOutcome::NeedsCounterparty;
+            return Ok(Analysed::done(row, outcome, Some(message)));
+        }
+    };
+    let reg = match registration_date(&parsed, file.registration_date.or(opts.registration_date)) {
+        Ok(reg) => reg,
+        Err((outcome, message)) => {
+            return Ok(Analysed {
+                row: row.done(outcome, Some(message)),
+                seller,
+                plan: None,
+            });
+        }
+    };
+
+    let mut plan = Plan {
+        doc_type: parsed.doc_type(),
+        parsed,
+        file: file.name.clone(),
+        reg,
+        counterparty,
+        other_ipn,
+        purchase: None,
+        contract: None,
+        adjusted: None,
+    };
+    if plan.parsed.adjustment {
+        let (number, date) = plan.parsed.adjusted_invoice()?;
+        plan.adjusted = adjusted_invoice(ctx, org, &found, number, date)?;
+        if plan.adjusted.is_none() {
+            // The tax invoice may come from an earlier file of the request: the import creates (and
+            // posts) it first, and the adjustment then finds it.
+            let of_batch = opts.post
+                && batch
+                    .iter()
+                    .any(|b| b.is(&plan.parsed.seller_ipn, number, date));
+            return Ok(Analysed {
+                row: without_adjusted_invoice(row, number, date, of_batch),
+                seller,
+                plan: None,
+            });
+        }
+    } else if let Some(counterparty) = counterparty {
+        plan_purchase(ctx, org, Ref::new(counterparty), &mut plan, &mut row)?;
+    }
+    Ok(Analysed {
+        row: row.done(ImportOutcome::Ready, None),
+        seller,
+        plan: Some(Box::new(plan)),
+    })
+}
+
+/// Reads the document of a file and fills the row of the check with it. The error says why the file
+/// is not a tax invoice or an adjustment that can be imported.
+fn read_document(file: &ImportFile, row: &mut ImportRow) -> std::result::Result<Parsed, String> {
+    let check = module_sdk_ledger::xml::usecases::validate::check_bytes(&file.bytes, None, None);
     let Some(code) = check.form.clone() else {
         let why: Vec<String> = check.format.iter().map(|p| p.message.clone()).collect();
-        return Ok(Analysed::done(
-            row,
-            ImportOutcome::Error,
-            Some(format!(
-                "Файл не є документом ДПС у форматі XML: {}",
-                why.join("; ")
-            )),
+        return Err(format!(
+            "Файл не є документом ДПС у форматі XML: {}",
+            why.join("; ")
         ));
     };
     row.form = Some(code.clone());
     if !INVOICE_FORMS.contains(&code.as_str()) && !ADJUSTMENT_FORMS.contains(&code.as_str()) {
-        return Ok(Analysed::done(
-            row,
-            ImportOutcome::Error,
-            Some(format!(
-                "Файл містить форму {code}{}: імпортуються лише податкові накладні (J1201016, F1201016) і розрахунки коригування (J1201216, F1201216)",
-                check
-                    .title
-                    .as_deref()
-                    .map(|t| format!(" «{t}»"))
-                    // saturate: no title: the text names none
-                    .unwrap_or_default()
-            )),
+        let title = match &check.title {
+            Some(title) => format!(" «{title}»"),
+            None => String::new(),
+        };
+        return Err(format!(
+            "Файл містить форму {code}{title}: імпортуються лише податкові накладні (J1201016, F1201016) і розрахунки коригування (J1201216, F1201216)"
         ));
     }
     if !check.violations.is_empty() {
@@ -618,14 +736,10 @@ fn analyse_one(
             .take(3)
             .map(|v| format!("{}: {}", v.path, v.message))
             .collect();
-        return Ok(Analysed::done(
-            row,
-            ImportOutcome::Error,
-            Some(format!(
-                "Файл не відповідає схемі {code} (порушень: {}): {}",
-                check.violations.len(),
-                first.join("; ")
-            )),
+        return Err(format!(
+            "Файл не відповідає схемі {code} (порушень: {}): {}",
+            check.violations.len(),
+            first.join("; ")
         ));
     }
     // The format of наказ № 729 (encoding, whitespace) does not stop the import of a document that
@@ -636,262 +750,224 @@ fn analyse_one(
             .iter()
             .map(|p| Notice::new(VatRunNotice::ImportFileFormat, p.message.clone())),
     );
-    let Some(values) = PreviousForm::read(&code, &file.bytes) else {
-        return Ok(Analysed::done(
-            row,
-            ImportOutcome::Error,
-            Some("Файл не прочитано".to_string()),
-        ));
-    };
-    let p = match parse(&code, &values) {
-        Ok(p) => p,
-        Err(m) => return Ok(Analysed::done(row, ImportOutcome::Error, Some(m))),
-    };
-    row.kind = Some(if p.adjustment {
+
+    let values =
+        PreviousForm::read(&code, &file.bytes).ok_or_else(|| "Файл не прочитано".to_string())?;
+    let parsed = parse(&code, &values)?;
+    row.kind = Some(if parsed.adjustment {
         InvoiceKind::Adjustment
     } else {
         InvoiceKind::Invoice
     });
-    row.number = Some(p.number.clone());
-    row.date = Some(p.date);
-    row.seller = Some(p.seller.clone());
-    row.seller_ipn = Some(p.seller_ipn.clone());
-    row.total = Some(p.total);
-    row.vat = Some(p.vat);
-    let what = if p.adjustment { "РК" } else { "ПН" };
-    // The document of the buyer: its ІПН (графа «Покупець», п. 7 Порядку № 1307).
-    if p.buyer_ipn != org_ipn {
-        return Ok(Analysed::done(
-            row,
-            ImportOutcome::Error,
-            Some(format!(
-                "{what} № {} від {} складено на покупця «{}» з ІПН {}, а ІПН організації — {}: це не вхідний документ організації",
-                p.number,
-                ua_date(p.date),
-                p.buyer,
-                p.buyer_ipn,
-                if org_ipn.is_empty() {
-                    "не заповнено"
-                } else {
-                    org_ipn
-                }
-            )),
+    row.number = Some(parsed.number.clone());
+    row.date = Some(parsed.date);
+    row.seller = Some(parsed.seller.clone());
+    row.seller_ipn = Some(parsed.seller_ipn.clone());
+    row.total = Some(parsed.total);
+    row.vat = Some(parsed.vat);
+    Ok(parsed)
+}
+
+/// The file is not a document of the buyer: its ІПН (графа «Покупець», п. 7 Порядку № 1307).
+fn foreign_buyer_message(p: &Parsed, org_ipn: &str) -> String {
+    format!(
+        "{} № {} від {} складено на покупця «{}» з ІПН {}, а ІПН організації — {}: це не вхідний документ організації",
+        p.what(),
+        p.number,
+        ua_date(p.date),
+        p.buyer,
+        p.buyer_ipn,
+        if org_ipn.is_empty() {
+            "не заповнено"
+        } else {
+            org_ipn
+        }
+    )
+}
+
+/// Names in the row the document that already registers the file, and says what to do with it.
+fn put_existing(
+    ctx: &ReadCtx<'_>,
+    row: &mut ImportRow,
+    p: &Parsed,
+    existing: &Registered,
+) -> Result<String> {
+    let d = &existing.doc;
+    row.doc_id = Some(d.id);
+    row.doc_number = Some(d.number.clone());
+    // The supplier of a registration and of its adjustment (one name in both headers).
+    row.counterparty = d
+        .header
+        .read(IncomingTaxInvoiceHeader::F.counterparty)?
+        .map(|r| r.id());
+    row.counterparty_repr = match row.counterparty {
+        Some(c) => Some(ctx.repr(&c.to_string())?),
+        None => None,
+    };
+
+    let file = format!("{} № {} від {}", p.what(), p.number, ua_date(p.date));
+    let document = format!("{} від {}", d.number, ua_date(d.date));
+    let mut message = if awaits(d)? {
+        format!(
+            "{file} цього постачальника вже внесено документом {document}, він чекає реєстрації в ЄРПН: відкрийте його і вкажіть «Дату реєстрації в ЄРПН»"
+        )
+    } else {
+        format!(
+            "{file} цього постачальника вже зареєстровано документом {document}: повторно не створюється"
+        )
+    };
+    // The number typed by hand is not the one of the register: what tells they are one.
+    if existing.same == SameNumber::Alike {
+        message.push_str(&format!(
+            ". Номер у документі — «{}»: виправте його на {}",
+            existing.number, p.number
         ));
     }
-    let found = sellers(ctx, &p.seller_ipn, &p.seller_tin)?;
-    let doc_type = if p.adjustment {
-        INCOMING_ADJUSTMENT
-    } else {
-        INCOMING
-    };
-    let registered = registered_on(ctx, org, doc_type, &found, p.date)?;
-    let similar = similar_warning(&registered, what, p.total, p.date)?;
-    if let Some(r) = Registered::of_number(registered, &p.number, Some(p.total.abs()))?
-        .into_iter()
-        .next()
-    {
-        let d = r.doc;
-        row.doc_id = Some(d.id);
-        row.doc_number = Some(d.number.clone());
-        // The supplier of a registration and of its adjustment (one name in both headers).
-        let cp = d
-            .header
-            .read(IncomingTaxInvoiceHeader::F.counterparty)?
-            .map(|r| r.id());
-        row.counterparty = cp;
-        row.counterparty_repr = match cp {
-            Some(c) => Some(ctx.repr(&c.to_string())?),
-            None => None,
-        };
-        let mut message = if awaits(&d)? {
-            format!(
-                "{what} № {} від {} цього постачальника вже внесено документом {} від {}, він чекає реєстрації в ЄРПН: відкрийте його і вкажіть «Дату реєстрації в ЄРПН»",
-                p.number,
-                ua_date(p.date),
-                d.number,
-                ua_date(d.date)
-            )
-        } else {
-            format!(
-                "{what} № {} від {} цього постачальника вже зареєстровано документом {} від {}: повторно не створюється",
-                p.number,
-                ua_date(p.date),
-                d.number,
-                ua_date(d.date)
-            )
-        };
-        // The number typed by hand is not the one of the register: what tells they are one.
-        if r.same == SameNumber::Alike {
-            message.push_str(&format!(
-                ". Номер у документі — «{}»: виправте його на {}",
-                r.number, p.number
-            ));
-        }
-        // saturate: a draft without a total has none: it differs from the sum of the file
-        let own = d.totals.read(InvoiceTotals::F.total)?.unwrap_or_default();
-        if own != p.total.abs() {
-            message.push_str(&format!(
-                ". Сума документа {}, а файлу {}: звірте їх",
-                money(own),
-                money(p.total)
-            ));
-        }
-        return Ok(Analysed::done(row, ImportOutcome::Exists, Some(message)));
+    let own = d.totals.read_or_default(InvoiceTotals::F.total)?;
+    if own != p.total.abs() {
+        message.push_str(&format!(
+            ". Сума документа {}, а файлу {}: звірте їх",
+            money(own),
+            money(p.total)
+        ));
     }
-    if let Some(w) = similar {
-        row.warnings.put(w);
-    }
-    let proposal = CounterpartyProposal {
-        name: p.seller.clone(),
-        full_name: p.seller.clone(),
-        ipn: p.seller_ipn.clone(),
-        edrpou: p.seller_tin.clone(),
-        kind: p.seller_kind.code().to_string(),
-    };
-    let mut seller = None;
-    let counterparty = match found.first() {
-        None if !opts.create_counterparties => {
-            row.proposal = Some(proposal);
-            return Ok(Analysed::done(
-                row,
-                ImportOutcome::NeedsCounterparty,
-                Some(format!(
-                    "Контрагента з ІПН {} не знайдено: створіть його з даних {what} («{}», ЄДРПОУ / РНОКПП {}) і імпортуйте файл ще раз",
-                    p.seller_ipn,
-                    p.seller,
-                    if p.seller_tin.is_empty() {
-                        "—"
-                    } else {
-                        p.seller_tin.as_str()
-                    }
-                )),
-            ));
-        }
-        None => {
-            // Created by the import first (the check shows it in `proposal`).
-            row.proposal = Some(proposal.clone());
-            seller = Some(NewSeller {
+    Ok(message)
+}
+
+/// The counterparty of the seller, or the one the import creates first. The error asks for a
+/// counterparty when there is none and `createCounterparties` is off; `proposal` of the row shows
+/// its data in both cases.
+fn choose_seller(
+    row: &mut ImportRow,
+    p: &Parsed,
+    found: &[CatalogItem],
+    opts: &ImportOptions,
+) -> std::result::Result<(Option<Id>, Option<NewSeller>), String> {
+    let Some(counterparty) = found.first() else {
+        let proposal = CounterpartyProposal {
+            name: p.seller.clone(),
+            full_name: p.seller.clone(),
+            ipn: p.seller_ipn.clone(),
+            edrpou: p.seller_tin.clone(),
+            kind: p.seller_kind.code().to_string(),
+        };
+        row.proposal = Some(proposal.clone());
+        if opts.create_counterparties {
+            let seller = NewSeller {
                 proposal,
                 kind: p.seller_kind,
-                what,
-            });
-            None
+                what: p.what(),
+            };
+            return Ok((None, Some(seller)));
         }
-        Some(cp) => {
-            if found.len() > 1 {
-                row.warnings.put(Notice::new(
-                    VatRunNotice::ImportSellerAmbiguous,
-                    format!(
-                        "З ІПН {} у довіднику {} контрагенти: обрано «{}»",
-                        p.seller_ipn,
-                        found.len(),
-                        cp.name
-                    ),
-                ));
+        return Err(format!(
+            "Контрагента з ІПН {} не знайдено: створіть його з даних {} («{}», ЄДРПОУ / РНОКПП {}) і імпортуйте файл ще раз",
+            p.seller_ipn,
+            p.what(),
+            p.seller,
+            if p.seller_tin.is_empty() {
+                "—"
+            } else {
+                p.seller_tin.as_str()
             }
-            row.counterparty = Some(cp.id);
-            row.counterparty_repr = Some(cp.name.clone());
-            Some(cp.id)
-        }
+        ));
     };
-    let rest = |row: ImportRow, seller: Option<NewSeller>, outcome, message| Analysed {
-        row: row.done(outcome, Some(message)),
-        seller,
-        plan: None,
-    };
-    let Some(reg) = file.registration_date.or(opts.registration_date) else {
-        return Ok(rest(
-            row,
-            seller,
+
+    if found.len() > 1 {
+        row.warnings.put(Notice::new(
+            VatRunNotice::ImportSellerAmbiguous,
+            format!(
+                "З ІПН {} у довіднику {} контрагенти: обрано «{}»",
+                p.seller_ipn,
+                found.len(),
+                counterparty.name
+            ),
+        ));
+    }
+    row.counterparty = Some(counterparty.id);
+    row.counterparty_repr = Some(counterparty.name.clone());
+    Ok((Some(counterparty.id), None))
+}
+
+/// The date of the registration given with the file or with the request, not before the date of the
+/// document; the error is the outcome of the row and its message.
+fn registration_date(
+    p: &Parsed,
+    given: Option<NaiveDate>,
+) -> std::result::Result<NaiveDate, (ImportOutcome, String)> {
+    let Some(reg) = given else {
+        return Err((
             ImportOutcome::NeedsDate,
             format!(
-                "У файлі {what} немає дати реєстрації в ЄРПН (схема її не містить): введіть дату з квитанції M.E.Doc і імпортуйте файл ще раз"
+                "У файлі {} немає дати реєстрації в ЄРПН (схема її не містить): введіть дату з квитанції M.E.Doc і імпортуйте файл ще раз",
+                p.what()
             ),
         ));
     };
     if reg < p.date {
-        return Ok(rest(
-            row,
-            seller,
+        return Err((
             ImportOutcome::Error,
             format!(
-                "Дата реєстрації в ЄРПН {} раніша за дату складання {what} {}",
+                "Дата реєстрації в ЄРПН {} раніша за дату складання {} {}",
                 ua_date(reg),
+                p.what(),
                 ua_date(p.date)
             ),
         ));
     }
-    let mut plan = Plan {
-        parsed: p,
-        doc_type,
-        file: file.name.clone(),
-        reg,
-        counterparty,
-        purchase: None,
-        contract: None,
-        adjusted: None,
-    };
-    let gross = plan.parsed.total;
-    if plan.parsed.adjustment {
-        // saturate: the parse refuses an adjustment without the number and date of its invoice (HPODNUM, HPODFILL)
-        let (n, d) = plan.parsed.adjusted.clone().unwrap_or_default();
-        let Some(invoice) = adjusted_invoice(ctx, org, &found, &n, d)? else {
-            // The tax invoice may come from an earlier file of the request: the import creates (and
-            // posts) it first, and the adjustment then finds it.
-            let of_batch = opts.post
-                && batch.iter().any(|b| {
-                    b.seller_ipn == plan.parsed.seller_ipn
-                        && InvoiceNumber::compare(&b.number, &n).is_some()
-                        && b.date == d
-                });
-            if of_batch {
-                row.warnings.put(Notice::new(
-                    VatRunNotice::ImportAdjustmentOfBatch,
-                    format!(
-                        "До ПН № {n} від {}, яку створить цей самий імпорт",
-                        ua_date(d)
-                    ),
-                ));
-                return Ok(Analysed {
-                    row: row.done(ImportOutcome::Ready, None),
-                    seller,
-                    plan: None,
-                });
-            }
-            return Ok(rest(
-                row,
-                seller,
-                ImportOutcome::Error,
-                format!(
-                    "ПН № {n} від {}, до якої складено РК, не зареєстровано (немає проведеної реєстрації вхідної ПН цього постачальника): спершу імпортуйте чи внесіть її",
-                    ua_date(d)
-                ),
-            ));
-        };
-        plan.adjusted = Some(invoice);
-    } else if let Some(cp) = counterparty {
-        let candidates = purchases(ctx, org, &Ref::new(cp), gross, plan.parsed.date, reg)?;
-        let exact: Vec<&PurchaseCandidate> =
-            candidates.iter().filter(|c| c.total == gross).collect();
-        if let [one] = exact.as_slice() {
-            row.purchase = Some(one.id);
-            row.purchase_repr = Some(one.repr.clone());
-            plan.purchase = Some(ctx.document(&one.id)?);
-        } else {
-            plan.contract = only_contract(ctx, org, &Ref::new(cp))?;
-            row.purchase_candidates = candidates;
-        }
+    Ok(reg)
+}
+
+/// The row of an adjustment whose tax invoice (`number` of `date`) is not registered: ready when
+/// the same import creates the invoice (`of_batch`), refused otherwise.
+fn without_adjusted_invoice(
+    mut row: ImportRow,
+    number: &str,
+    date: NaiveDate,
+    of_batch: bool,
+) -> ImportRow {
+    let date = ua_date(date);
+    if of_batch {
+        row.warnings.put(Notice::new(
+            VatRunNotice::ImportAdjustmentOfBatch,
+            format!("До ПН № {number} від {date}, яку створить цей самий імпорт"),
+        ));
+        return row.done(ImportOutcome::Ready, None);
     }
-    Ok(Analysed {
-        row: row.done(ImportOutcome::Ready, None),
-        seller,
-        plan: Some(Box::new(plan)),
-    })
+    row.done(
+        ImportOutcome::Error,
+        Some(format!(
+            "ПН № {number} від {date}, до якої складено РК, не зареєстровано (немає проведеної реєстрації вхідної ПН цього постачальника): спершу імпортуйте чи внесіть її"
+        )),
+    )
+}
+
+/// Links a tax invoice to the only purchase of the same sum; without one, takes the supplier's only
+/// purchase contract and offers the purchases in the row.
+fn plan_purchase(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    counterparty: Ref<Counterparty>,
+    plan: &mut Plan,
+    row: &mut ImportRow,
+) -> Result<()> {
+    let gross = plan.parsed.total;
+    let candidates = purchases(ctx, org, &counterparty, gross, plan.parsed.date, plan.reg)?;
+    let exact: Vec<&PurchaseCandidate> = candidates.iter().filter(|c| c.total == gross).collect();
+    if let [one] = exact.as_slice() {
+        row.purchase = Some(one.id);
+        row.purchase_repr = Some(one.repr.clone());
+        plan.purchase = Some(ctx.document(&one.id)?);
+    } else {
+        plan.contract = only_contract(ctx, org, &counterparty)?;
+        row.purchase_candidates = candidates;
+    }
+    Ok(())
 }
 
 /// The files of the request ([`expand_all`]) within the bounds of one archive of tax invoices.
 fn files_of(files: &[ImportFile]) -> Result<Vec<std::result::Result<ImportFile, Box<ImportRow>>>> {
-    expand_all(files, engine::platform::zip::Limits::TAX_INVOICES)
+    expand_all(files, module_sdk_ledger::files::Limits::TAX_INVOICES)
 }
 
 /// Checks the rights to what the import creates by `plan`, in addition to the method's own right
@@ -984,8 +1060,9 @@ pub fn check(
     })
 }
 
-/// Creates the counterparty of a seller from the data of its file.
-fn create_seller(ctx: &mut WriteCtx<'_>, s: &NewSeller) -> Result<CatalogItem> {
+/// The counterparty of a seller from the data of its file; [`PartyOfFile::Refused`] is the error of
+/// this file only.
+fn create_seller(ctx: &mut WriteCtx<'_>, s: &NewSeller) -> Result<PartyOfFile> {
     let c = CounterpartyData::F;
     let mut data = Row::new();
     doc_rows::set(&mut data, c.kind, s.kind);
@@ -995,20 +1072,13 @@ fn create_seller(ctx: &mut WriteCtx<'_>, s: &NewSeller) -> Result<CatalogItem> {
     }
     doc_rows::set(&mut data, c.ipn, s.proposal.ipn.clone());
     doc_rows::set(&mut data, c.vat_payer, true);
-    ctx.save_catalog_item(
-        Counterparty::CODE,
-        CatalogItemInput {
-            name: Some(s.proposal.name.clone()),
-            data: Some(data),
-            ..Default::default()
-        },
-    )
+    counterparty_of_file(ctx, &s.proposal.name, data)
 }
 
 /// What the import of one planned document gave: the saved document and its warnings, or the
 /// error of its save.
 enum Made {
-    Saved(Box<Document>, engine::notice::Notices),
+    Saved(Box<Document>, module_sdk_ledger::notice::Notices),
     Failed(String),
 }
 
@@ -1034,8 +1104,8 @@ fn create(
     post: bool,
 ) -> Result<Made> {
     let p = &plan.parsed;
-    let what = if p.adjustment { "РК" } else { "ПН" };
-    let mut warnings = engine::notice::Notices::default();
+    let mut warnings = module_sdk_ledger::notice::Notices::default();
+    warnings.extend(plan.other_ipn.clone());
     let date = document_date(ctx, org, plan)?;
     let mut doc = ctx.new_document_on(plan.doc_type, org, None, Some(date))?;
     // The supplier, its number and dates: one name in both headers.
@@ -1049,7 +1119,7 @@ fn create(
         doc_rows::set(
             &mut doc.header,
             a.tax_invoice,
-            engine::typed::Link::new(invoice.id),
+            module_sdk_ledger::typed::Link::new(invoice.id),
         );
         if let Some(c) = invoice.header.read(h.contract)? {
             doc_rows::set(&mut doc.header, a.contract, c);
@@ -1073,7 +1143,7 @@ fn create(
         doc_rows::set(
             &mut doc.header,
             h.purchase,
-            engine::typed::Link::new(purchase.id),
+            module_sdk_ledger::typed::Link::new(purchase.id),
         );
         if !ctx.app().document_has(&purchase.doc_type, GOODS_RECEIPT) {
             doc.based_on = Some(purchase.id);
@@ -1087,9 +1157,10 @@ fn create(
     }
     *doc.rows_mut(ROWS) = p.rows.clone();
     doc.comment = format!(
-        "Імпорт з файлу {} ({what} № {} від {})",
+        "Імпорт з файлу {} ({} № {} від {})",
         // saturate: rsplit yields at least one part
         plan.file.rsplit('/').next().unwrap_or(&plan.file),
+        p.what(),
         p.number,
         ua_date(p.date)
     );
@@ -1116,10 +1187,8 @@ fn create(
     };
     // Compares the sums of the document with the file (розділ А).
     let t = InvoiceTotals::F;
-    // saturate: a blank total of the saved document is zero, as the form shows it
-    let doc_vat = saved.totals.read(t.vat)?.unwrap_or(Amount::ZERO);
-    // saturate: a blank total of the saved document is zero, as the form shows it
-    let doc_total = saved.totals.read(t.total)?.unwrap_or(Amount::ZERO);
+    let doc_vat = saved.totals.read_or_default(t.vat)?;
+    let doc_total = saved.totals.read_or_default(t.total)?;
     let (file_vat, file_total) = (p.vat.abs(), p.total.abs());
     if doc_vat != file_vat || doc_total != file_total {
         warnings.put(Notice::new(
@@ -1168,7 +1237,7 @@ pub fn import(
         pending: 0,
         errors: 0,
         document_notices: Vec::new(),
-        file_notices: engine::usecase::Notices::default(),
+        file_notices: module_sdk_ledger::usecase::Notices::default(),
     };
     let mut file_notices = Notices::default();
     for one in files_of(files)? {
@@ -1182,9 +1251,24 @@ pub fn import(
         };
         let mut cp = a.plan.as_ref().and_then(|p| p.counterparty);
         if let Some(s) = &a.seller {
-            let item = create_seller(ctx, s)?;
-            done.counterparties.push(item.id);
-            cp = Some(item.id);
+            cp = Some(match create_seller(ctx, s)? {
+                PartyOfFile::Found(card) => card.id,
+                PartyOfFile::Created(card) => {
+                    done.counterparties.push(card.id);
+                    card.id
+                }
+                PartyOfFile::Refused(e) => {
+                    done.errors += 1;
+                    file_notices.put(Notice::new(
+                        VatRunNotice::ImportFileFailed,
+                        format!(
+                            "{}: контрагента «{}» не створено: {e}",
+                            a.row.file, s.proposal.name
+                        ),
+                    ));
+                    continue;
+                }
+            });
         }
         let Some(plan) = a.plan else {
             match a.row.outcome {
@@ -1229,7 +1313,10 @@ fn sum_or_zero(total: Option<Amount>) -> Amount {
 
 /// Builds the response of `vat.incomingInvoice.import` from its receipt: the created documents and
 /// counterparties as the database holds them, the counters and the messages of the import.
-pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Imported) -> Result<ImportAnswer> {
+pub fn answer(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    done: &Imported,
+) -> Result<ImportAnswer> {
     let mut documents = Vec::new();
     for (k, id) in done.documents.iter().enumerate() {
         let doc = ctx.document(id)?;
@@ -1307,7 +1394,7 @@ pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Imported) -> Result<Imp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::vat::VatRate;
+    use module_sdk_ledger::vat::VatRate;
 
     #[test]
     fn dates_and_rates_of_the_dps_files() {

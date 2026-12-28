@@ -9,7 +9,7 @@
 //!   «нам» …), as are numbers and month names: they are the data of the question (`361`,
 //!   «жовтень»), not words of the API;
 //! * an accountant's abbreviations become words of the labels ([`ABBREVIATIONS`]: «ПН» is
-//!   «податкова накладна»); other words shorter than 3 letters are dropped;
+//!   «податкова накладна»), in a query and in a name ([`spelt_out`]); other words shorter than 3 letters are dropped;
 //! * a query word matches a description word ([`word_match`]) when it is the same word
 //!   ([`Match::Same`]) or another form of it ([`Match::Form`]): the beginning of the word typed in
 //!   part (≥ 3 letters); a common beginning at least as long as the shorter word minus 2 letters
@@ -195,6 +195,17 @@ pub fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The abbreviations of a name spelt out, as [`query_words`] spells those of a query. «ПН» of a
+/// query is «податкова накладна», so «Дата РК на знижку» typed as it is written finds the option of
+/// that very name.
+pub fn spelt_out(name: &str) -> Vec<String> {
+    words(name)
+        .iter()
+        .filter_map(|w| ABBREVIATIONS.iter().find(|(a, _)| a == w))
+        .flat_map(|(_, full)| words(full))
+        .collect()
+}
+
 /// The words of a query that the search looks for: without [`STOP_WORDS`], numbers and months,
 /// abbreviations spelt out, each word once.
 pub fn query_words(query: &str) -> Vec<String> {
@@ -371,6 +382,10 @@ mod tests {
         );
         assert_eq!(query_words("ПН"), ["податкова", "накладна"]);
         assert_eq!(query_words("Компʼютерне"), ["комп'ютерне"]);
+        assert_eq!(
+            spelt_out("Дата РК на знижку"),
+            ["розрахунок", "коригування"]
+        );
         assert_eq!(
             words("fop.incomeLimit.get"),
             ["fop", "income", "limit", "get"]

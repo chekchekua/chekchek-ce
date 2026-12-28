@@ -11,23 +11,25 @@
 //!
 //! The deadline is that of the form the organization files the statements in (by its set — micro,
 //! small, full — and its tax system: the forms of Держстат «S…» of a single tax payer), taken from
-//! the package of the form ([`regforms::FormPackage::deadline_for`]), the same date that the screen
-//! of the forms and the journal of submissions show. Filed on their own, the interim statements go
-//! to the body of statistics by the day of the month after the quarter (Порядок № 419 п. 5 абз. 5),
-//! and the annual ones by the day of п. 5 абз. 1, moved off a day off (п. 10); a micro enterprise
-//! files no interim statements (п. 2 абз. 16: no deadline, no signal). With a quarterly or annual
-//! profit tax return the statements follow the deadline of the return (п. 46.2 ПКУ), which is not
-//! earlier, so the tone stays a warning even after the date.
+//! the package of the form ([`module_sdk_ledger::xml::FormPackage::deadline_for`]), the same date
+//! that the screen of the forms and the journal of submissions show. Filed on their own, the
+//! interim statements go to the body of statistics by the day of the month after the quarter
+//! (Порядок № 419 п. 5 абз. 5), and the annual ones by the day of п. 5 абз. 1, moved off a day off
+//! (п. 10); a micro enterprise files no interim statements (п. 2 абз. 16: no deadline, no signal).
+//! With a quarterly or annual profit tax return the statements follow the deadline of the return
+//! (п. 46.2 ПКУ), which is not earlier, so the tone stays a warning even after the date.
 
 use chrono::Datelike;
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use kernel::TaxPeriod;
-use regforms::ReportPeriod;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::TaxPeriod;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::registry;
 
 use crate::model::edition::Framework;
 use crate::queries::package::{RunState, effective_status};
@@ -146,8 +148,8 @@ impl SignalSource for NotApproved {
 
     fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
         let read = ctx.read();
-        let start = engine::closing::accounting_start(&read, &scope.org)?;
-        let cal = engine::calendar::NormCalendar::load(&read)?;
+        let start = module_sdk_ledger::closing::accounting_start(&read, &scope.org)?;
+        let cal = NormCalendar::load(&read)?;
         let horizon = scope.today + chrono::Duration::days(scope.horizon_days);
         let mut waiting: Vec<Waiting> = Vec::new();
         for to in period_ends(scope.today) {
@@ -162,7 +164,7 @@ impl SignalSource for NotApproved {
             ) else {
                 continue;
             };
-            let form = regforms::registry::require(&read, form_of(&read, &scope.org, to)?)?;
+            let form = registry::require(&read, form_of(&read, &scope.org, to)?)?;
             let Some(deadline) = form.package.deadline_for(&read, &cal, &report)? else {
                 continue;
             };
@@ -185,11 +187,12 @@ impl SignalSource for NotApproved {
             .collect::<Vec<_>>()
             .join("; ");
         let text = upper_first(&text);
-        let target = Target::Processor {
-            code: PACKAGE_SCREEN.to_string(),
-            period: None,
-        };
-        let mut v = SignalValue::new(count, text, Severity::Warning, target);
+        let mut v = SignalValue::new(
+            count,
+            text,
+            Severity::Warning,
+            target::processor(PACKAGE_SCREEN),
+        );
         if let Some(w) = waiting.first() {
             v = v.date(w.deadline);
         }

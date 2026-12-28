@@ -2,10 +2,10 @@
 //! for a year — the rows of the annexes of J0302108 with the quarterly advance payments
 //! (ПКУ ст. 266).
 
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams};
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 use super::{
     CommunityYearParams, Figure, MONTHS, NAME, OBJECT, months_of, place, quarter_cols, quarter_key,

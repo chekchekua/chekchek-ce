@@ -5,16 +5,16 @@
 
 use crate::payroll::model::norms as keys;
 use chrono::{Datelike, NaiveDate};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
 
 use crate::domain::text::fmt_amount;
 use crate::payroll::queries::diia::group;
 use crate::payroll::queries::diia::limit::{OWN_INCOME_ONLY, before_start_notice, limit_control};
 use crate::payroll::reports::common::read_params;
 use crate::payroll::rules::notices::PayrollReportNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Code of the report «Річний ліміт доходу спеціалістів для ПДФО 5 %».
 pub const LIMIT_REPORT: &str = "payroll.diia_city_limit";
@@ -64,7 +64,8 @@ impl Report for LimitReport {
             .on(
                 ctx,
                 // saturate: calendar arithmetic on a date the program accepts
-                // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
+                // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never
+                // taken
                 NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap_or(date),
             )?
             .ok_or_else(|| Error::business(keys::DIIA_BEFORE_2022))?;
@@ -73,7 +74,7 @@ impl Report for LimitReport {
             format!(
                 "дохід спеціалістів за {} рік на {} (ПКУ пп. 170.14¹.3; ЄСВ ліміт не обмежує — мінімальний внесок, ч. 14¹ ст. 8 Закону № 2464-VI)",
                 date.year(),
-                kernel::format_date_ua(date)
+                module_sdk_ledger::kernel::format_date_ua(date)
             ),
             LimitRow::columns(),
         );
@@ -114,7 +115,7 @@ impl Report for LimitReport {
                     PayrollReportNotice::DiiaLimitOpeningUsed,
                     format!(
                         "Дохід до {} — з документа «Дохід спеціалістів Дія Сіті до початку обліку» {number} (графа «З них до початку обліку»).",
-                        kernel::format_date_ua(b.start)
+                        module_sdk_ledger::kernel::format_date_ua(b.start)
                     ),
                 ));
             }
@@ -128,7 +129,7 @@ impl Report for LimitReport {
             format!(
                 "Ліміт {} € × курс НБУ {} на 01.01.{} = {} грн. Агент утримує ПДФО 5 % і з доходу понад ліміт — перевищення особа декларує й сплачує сама (пп. 170.14¹.3 ПКУ).",
                 group(c.limit_eur),
-                engine::format::rate(c.rate.rate()),
+                module_sdk_ledger::format::rate(c.rate.rate()),
                 date.year(),
                 fmt_amount(c.limit)
             ),

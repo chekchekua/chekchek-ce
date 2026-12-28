@@ -1,10 +1,10 @@
 //! Invariants of «Повернення товарів постачальнику» over its structure
-//! (`engine::typed::DocInvariants`): the rows, a shop at sale prices, the supplier's contract and
-//! the receipt the goods are returned from. The pipeline runs them on posting with the generic
-//! checks, reporting all errors together (1001).
+//! (`module_sdk_ledger::typed::DocInvariants`): the rows, a shop at sale prices, the supplier's
+//! contract and the receipt the goods are returned from. The pipeline runs them on posting with the
+//! generic checks, reporting all errors together (1001).
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::model::{
     SupplierReturn, SupplierReturnGoodsRowDraft, SupplierReturnHeader, SupplierReturnTables,
@@ -18,7 +18,7 @@ use crate::ports::retail_pricing::refuse_sale_store;
 line_draft!(SupplierReturnGoodsRowDraft);
 
 /// The hint for a supplier return's goods row with the price 0,00.
-pub const FREE_RETURN_HINT: &str = "повернення без ціни не проводиться: вкажіть ціну, за якою товар отримано (з документа надходження). Якщо повертаєте товар, отриманий безоплатно (бонус постачальника, оприбуткований документом «Безоплатне отримання запасів»), цим документом його не оформлюють: розрахунків з постачальником і податкового кредиту з ПДВ за ним не було. Передайте його документом «Безоплатна передача запасів» з отримувачем — постачальником: він спише товар за собівартістю на субрахунок 949 і нарахує податкові зобов'язання з ПДВ (п. 188.1 ПКУ)";
+pub const FREE_RETURN_HINT: &str = "повернення без ціни не проводиться: вкажіть ціну, за якою товар отримано (з документа надходження). Якщо повертаєте товар, отриманий безоплатно (бонус постачальника, оприбуткований документом «Безоплатне отримання запасів»), цим документом його не оформлюють: розрахунків з постачальником і податкового кредиту з ПДВ за ним не було. Оформіть документ «Повернення безоплатно отриманих запасів» на підставі того отримання: він зменшить дохід на субрахунку 718, а податкових зобов'язань з ПДВ не нарахує";
 
 /// Read as a draft: its errors are reported together with the generic ones.
 impl DocInvariants for SupplierReturn {
@@ -27,7 +27,7 @@ impl DocInvariants for SupplierReturn {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, goods) = (SupplierReturnHeader::F, SupplierReturnTables::F.goods);
@@ -36,8 +36,8 @@ impl DocInvariants for SupplierReturn {
         }
         check_lines(ctx, doc.doc.date, goods, &doc.tables.goods, errors)?;
         // A receipt at 0,00 is not posted, so a return at 0,00 is a missed price or the return of
-        // bonus goods received free, with no payable and no tax credit (НП(С)БО 9 п. 9;
-        // provisionally, such a return takes the form of the mirror free document).
+        // bonus goods received free, with no payable and no tax credit (НП(С)БО 9 п. 9):
+        // those have a return document of their own.
         refuse_free_rows(goods, &doc.tables.goods, FREE_RETURN_HINT, errors);
         refuse_sale_store(
             ctx,

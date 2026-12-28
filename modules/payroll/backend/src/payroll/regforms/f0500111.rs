@@ -26,16 +26,27 @@
 
 use std::collections::BTreeSet;
 
-use engine::prelude::*;
-use kernel::{Rounding, TaxPeriod};
-use regforms::forms::{
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::invariants::Filing;
+use module_sdk_ledger::kernel::{Rounding, TaxPeriod};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::InYear;
+use module_sdk_ledger::xml::PayTerm;
+use module_sdk_ledger::xml::forms::{
     Dec2, F0500111, F0500111Required, F0510111, F0510111Required, F0510411, F0510411Required,
     F0510511, F0510511Required, Int,
 };
-use regforms::{Check, DocState, FieldSpec, FillRequest, Filled, FormData, FormPackage};
+use module_sdk_ledger::xml::{
+    Check, DocState, FieldSpec, FillRequest, Filled, FormData, FormPackage,
+};
 
+use crate::payroll::model::rates::EsvTariff;
 use crate::payroll::regforms::d5::{self, D5, D5Row};
 use crate::payroll::regforms::tax_calc::{D1Row, DfRow, TaxCalc};
+use crate::payroll::rules::taxes_paid::payout_taxes;
 
 pub const FORM: &str = "F0500111";
 pub const D1: &str = "F0510111";
@@ -80,6 +91,24 @@ pub struct Section1 {
     /// periods); 6.1.1 is the part of it at 8,41 %.
     pub r61: Amount,
     pub r611: Amount,
+    /// The lines of a legal entity only, for the enterprises of organizations of persons with
+    /// disabilities: рядки 2.3, 3.3, 6.1.2 of J0500111 (5,3 %).
+    pub society: ReliefLines,
+    /// Рядки 2.4, 3.4, 6.1.3 of J0500111 (5,5 %).
+    pub ngo: ReliefLines,
+}
+
+/// The lines of розділ I at a rate of ч. 14 ст. 8 Закону № 2464-VI.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReliefLines {
+    /// Рядок 2.3 / 2.4: the income.
+    pub base: Amount,
+    /// Рядок 3.3 / 3.4: the ЄСВ of Д1.
+    pub esv: Amount,
+    /// Рядок 3.3.1 / 3.4.1 (інформаційно): the income × 22 %.
+    pub at_general: Amount,
+    /// Рядок 6.1.2 / 6.1.3: the decreases of earlier periods.
+    pub decrease: Amount,
 }
 
 impl Section1 {
@@ -88,14 +117,15 @@ impl Section1 {
         self.r1.iter().copied().sum()
     }
 
-    /// Рядок 2 = 2.1 + 2.2 + 2.3.
+    /// Рядок 2 = 2.1 + 2.2 + 2.3 (of a legal entity: 2.1 + 2.2 + 2.3 + 2.4 + 2.5).
     pub fn r2_total(&self) -> Amount {
-        self.r21 + self.r22 + self.r23
+        self.r21 + self.r22 + self.society.base + self.ngo.base + self.r23
     }
 
-    /// Рядок 3 = 3.1 + 3.2 + 3.3: the column 20 total of the month's ФІЗ-Д1.
+    /// Рядок 3 = 3.1 + 3.2 + 3.3 (of a legal entity: 3.1 + 3.2 + 3.3 + 3.4 + 3.5): the column 20
+    /// total of the month's Д1.
     pub fn r3_total(&self) -> Amount {
-        self.r31 + self.r32 + self.r33
+        self.r31 + self.r32 + self.society.esv + self.ngo.esv + self.r33
     }
 
     /// Рядок 7 = 3 + 4 − 6 (Порядок № 4: «додавання даних, зазначених у рядках 3, 4, та
@@ -107,9 +137,8 @@ impl Section1 {
     /// A month's section, built from its tax calculation with the same split as section I of
     /// J0500111 (rows 2.5 / 3.5 of the legal entity's form are rows 2.3 / 3.3 of the individual's).
     pub fn of(calc: &TaxCalc) -> Self {
-        // Marks the rows charged at the rate for persons with a disability (ч. 13 ст. 8 Закону
-        // № 2464-VI).
-        let disabled = |r: &D1Row| r.disabled;
+        // The rows charged at the rate for persons with a disability (ч. 13 ст. 8 Закону № 2464-VI).
+        let disabled = |r: &D1Row| r.tariff == EsvTariff::Disabled;
         // The rows of the period go to рядки 2, 3, and КТН 3 to рядок 6.1.
         let sum = |f: &dyn Fn(&D1Row) -> bool, g: &dyn Fn(&D1Row) -> Amount| -> Amount {
             calc.d1
@@ -130,7 +159,7 @@ impl Section1 {
             // saturate: the books have nothing for this key, so its cell in the form is 0
             r1[i] = calc.section1.get(*code).copied().unwrap_or(Amount::ZERO);
         }
-        let r21 = sum(&|r| !disabled(r), &|r| r.within_max);
+        let r21 = sum(&|r| r.tariff == EsvTariff::General, &|r| r.within_max);
         let r22 = sum(&disabled, &|r| r.within_max);
         let r23 = sum(&|_| true, &|r| r.min_add);
         let esv_total = sum(&|_| true, &|r| r.esv);
@@ -140,12 +169,23 @@ impl Section1 {
         let at_rate = |r: &D1Row| r.min_add.percent(r.rate, Rounding::Kopeck);
         let r33: Amount = sum(&|_| true, &at_rate);
         let r32 = sum(&disabled, &|r| r.esv) - sum(&disabled, &at_rate);
+        let relief = |tariff: EsvTariff| {
+            let of = |r: &D1Row| r.tariff == tariff;
+            let base = sum(&of, &|r| r.within_max);
+            ReliefLines {
+                base,
+                esv: sum(&of, &|r| r.esv) - sum(&of, &at_rate),
+                at_general: base.percent(calc.esv_rate, Rounding::Kopeck),
+                decrease: decrease(&of),
+            }
+        };
+        let (society, ngo) = (relief(EsvTariff::Society), relief(EsvTariff::Ngo));
         Section1 {
             r1,
             r21,
             r22,
             r23,
-            r31: esv_total - r32 - r33,
+            r31: esv_total - r32 - society.esv - ngo.esv - r33,
             r32,
             // The ПФУ shortfall caused by the reduced rate (п. 9-7 розд. VIII Закону № 2464-VI):
             // 2.2 × the month's rate of ч. 5 ст. 8 (22 %).
@@ -153,6 +193,8 @@ impl Section1 {
             r33,
             r61: decrease(&|_| true),
             r611: decrease(&disabled),
+            society,
+            ngo,
         }
     }
 }
@@ -203,9 +245,9 @@ fn d5_form(rows: &[D5Row]) -> FormData {
 /// The headcount lines of the main part by month of the quarter (rows 091, 091.1, 092), which only
 /// a «Звітний новий» corrects (Порядок № 4, розд. III, підрозд. 3, п. 6 абз. 6).
 const QUANTITIES: [&[&[&str]]; 3] = [
-    &[&["R091G3"], &["R0911G3"], &["R092G3"]],
-    &[&["R091G4"], &["R0911G4"], &["R092G4"]],
-    &[&["R091G5"], &["R0911G5"], &["R092G5"]],
+    &[&["R091G3"], &["R0911G3"], &["R092G3"], &["R101G3"]],
+    &[&["R091G4"], &["R0911G4"], &["R092G4"], &["R101G4"]],
+    &[&["R091G5"], &["R0911G5"], &["R092G5"], &["R101G5"]],
 ];
 
 /// The months of the quarter for [`super::corrective::correct_for_state`]: the column of the main
@@ -243,7 +285,7 @@ fn corrective_codes(req: &FillRequest) -> super::corrective::Codes<'static> {
 pub fn fill_f0500111(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
     let quarter_end = Period::of(req.period.last_day());
     let org = ctx.catalog_item(&req.org)?;
-    if engine::core_catalogs::OrgKind::of(&org)? != engine::core_catalogs::OrgKind::Fop {
+    if OrgKind::of(&org)? != OrgKind::Fop {
         return Err(Error::business(
             "Форма F0500111 — податковий розрахунок податкового агента — фізичної особи — підприємця (щокварталу). Юридична особа подає J0500111 щомісяця (пп. «б» п. 176.2 ПКУ)",
         ));
@@ -261,7 +303,7 @@ pub fn fill_f0500111(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
     let (mut n_d1, mut n_df) = (0u32, 0u32);
     // Collects the findings of the rule `payroll.reports_match_ledger` for every month (under the
     // rule's code, not as a catalogue notice; a warning appears once per text).
-    let mut filing = engine::invariants::Filing::default();
+    let mut filing = Filing::default();
     let mut sex_unset: Vec<super::tax_calc::SexUnset> = Vec::new();
     let mut days_only_missing: Vec<String> = Vec::new();
     let mut empty = true;
@@ -269,39 +311,9 @@ pub fn fill_f0500111(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
         // saturate: a document that names no period of its own applies to the month of the form or
         // of the document (the register's rule)
         let m = u32::try_from(i + 1).unwrap_or(1);
-        let int = |v: i64| Some(Int::from(v));
-        let d = |a: Amount| Some(Dec2::from(a));
-        // Fills рядок 09: 091 is the average number of staff employees, 091.1 those among them with
-        // a disability, 092 the number of employees who were accrued a salary.
-        *of_month!(m, main.R091G3, main.R091G4, main.R091G5) = int(calc.average_staff);
-        if calc.average_staff_disabled > 0 {
-            *of_month!(m, main.R0911G3, main.R0911G4, main.R0911G5) =
-                int(calc.average_staff_disabled);
-        }
-        *of_month!(m, main.R092G3, main.R092G4, main.R092G5) = int(calc.wage_persons);
-        let s = Section1::of(calc);
-        *of_month!(m, main.R0101G3, main.R0101G4, main.R0101G5) = d(s.r1_total());
-        *of_month!(m, main.R01011G3, main.R01011G4, main.R01011G5) = d(s.r1[0]);
-        *of_month!(m, main.R01012G3, main.R01012G4, main.R01012G5) = d(s.r1[1]);
-        *of_month!(m, main.R01013G3, main.R01013G4, main.R01013G5) = d(s.r1[2]);
-        *of_month!(m, main.R01014G3, main.R01014G4, main.R01014G5) = d(s.r1[3]);
-        *of_month!(m, main.R01015G3, main.R01015G4, main.R01015G5) = d(s.r1[4]);
-        *of_month!(m, main.R0102G3, main.R0102G4, main.R0102G5) = d(s.r2_total());
-        *of_month!(m, main.R01021G3, main.R01021G4, main.R01021G5) = d(s.r21);
-        *of_month!(m, main.R01022G3, main.R01022G4, main.R01022G5) = d(s.r22);
-        *of_month!(m, main.R01023G3, main.R01023G4, main.R01023G5) = d(s.r23);
-        *of_month!(m, main.R0103G3, main.R0103G4, main.R0103G5) = d(s.r3_total());
-        *of_month!(m, main.R01031G3, main.R01031G4, main.R01031G5) = d(s.r31);
-        *of_month!(m, main.R01032G3, main.R01032G4, main.R01032G5) = d(s.r32);
-        *of_month!(m, main.R010321G3, main.R010321G4, main.R010321G5) = d(s.r321);
-        *of_month!(m, main.R01033G3, main.R01033G4, main.R01033G5) = d(s.r33);
-        *of_month!(m, main.R0107G3, main.R0107G4, main.R0107G5) = d(s.r7());
-        if !s.r61.is_zero() {
-            *of_month!(m, main.R0106G3, main.R0106G4, main.R0106G5) = d(s.r61);
-            *of_month!(m, main.R01061G3, main.R01061G4, main.R01061G5) = d(s.r61);
-            if !s.r611.is_zero() {
-                *of_month!(m, main.R010611G3, main.R010611G4, main.R010611G5) = d(s.r611);
-            }
+        month_lines(&mut main, m, calc);
+        if let Some(n) = d5::workplaces_created(ctx, &req.org, *p)? {
+            *of_month!(m, main.R101G3, main.R101G4, main.R101G5) = Some(Int::from(n));
         }
         if !calc.d1.is_empty() {
             n_d1 += 1;
@@ -358,40 +370,104 @@ pub fn fill_f0500111(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
     // correct the filed ones, and the accruals section carries the difference (Порядок № 4,
     // розд. III, підрозд. 3, п. 6, 8–10; the same mechanism as in J0500111).
     super::corrective::correct_for_state(ctx, req, corrective_codes(req), &mut filled)?;
-    // Each month checks its own Д5 rows, so a remark is added only once per text.
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for n in &labour.warnings {
-        if seen.insert(n.message()) {
-            filled = filled.notice(n.clone());
-        }
-    }
+    let columns: Vec<(Period, &str)> = months
+        .iter()
+        .map(|(p, _)| *p)
+        .zip(["G3", "G4", "G5"])
+        .collect();
+    filled = super::esv_penalty::fill(ctx, req, &columns, filled)?;
     filing.sort_warnings();
-    // Warns about the level of the code in р. 032 and ФІЗ-4ДФ (ЗІР № 44733).
-    if let Some(w) = super::katottg::level_warning(&req.taxpayer.katottg) {
-        filled = filled.notice(engine::notice::Notice::new(
-            crate::payroll::rules::notices::PayrollFormNotice::KatottgLevel,
-            w,
-        ));
-    }
-    sex_unset.sort_by_cached_key(|p| (engine::catalog::uk_sort_key(&p.name), p.person));
-    for n in super::tax_calc::sex_notices(&sex_unset, "У ФІЗ-Д1 (графа 06)") {
-        filled = filled.notice(n);
-    }
-    filled = filled.filing(filing);
-    if !days_only_missing.is_empty() {
-        filled = filled.notice(engine::notice::Notice::new(crate::payroll::rules::notices::PayrollFormNotice::TaxReturnPayrollMissing, format!(
-            "Не проведено нарахування зарплати за місяць: у ФІЗ-Д1 рядки без сум (лише дні у трудових відносинах) — {}. Якщо нарахування пропущено, проведіть його й сформуйте розрахунок знову",
-            days_only_missing.join(", ")
-        )));
-    }
+    // The payments and the taxes of each month that its ФІЗ-4ДФ does not show, as J0500111 says of
+    // its own.
+    let mut warnings = labour.warnings.clone();
+    warnings.extend(
+        months
+            .iter()
+            .flat_map(|(_, c)| c.df_notices.iter().cloned()),
+    );
+    filled =
+        with_month_notices(filled, req, &warnings, sex_unset, &days_only_missing).filing(filing);
     if empty {
         // Порядок № 4 розд. I п. 7: розрахунок подається лише в разі нарахування доходів
-        filled = filled.notice(engine::notice::Notice::new(crate::payroll::rules::notices::PayrollFormNotice::TaxReturnNoAccruals, format!(
+        filled = filled.notice(Notice::new(crate::payroll::rules::notices::PayrollFormNotice::TaxReturnNoAccruals, format!(
             "За {} немає проведених нарахувань: розрахунок подається лише в разі нарахування доходів фізичним особам (Порядок № 4, розд. I п. 7)",
             req.period.label()
         )));
     }
     Ok(filled)
+}
+
+/// The lines of the main part for the month `m` of the quarter.
+fn month_lines(main: &mut F0500111, m: u32, calc: &TaxCalc) {
+    let int = |v: i64| Some(Int::from(v));
+    let d = |a: Amount| Some(Dec2::from(a));
+    // Fills рядок 09: 091 is the average number of staff employees, 091.1 those among them with
+    // a disability, 092 the number of employees who were accrued a salary.
+    *of_month!(m, main.R091G3, main.R091G4, main.R091G5) = int(calc.average_staff);
+    if calc.average_staff_disabled > 0 {
+        *of_month!(m, main.R0911G3, main.R0911G4, main.R0911G5) = int(calc.average_staff_disabled);
+    }
+    *of_month!(m, main.R092G3, main.R092G4, main.R092G5) = int(calc.wage_persons);
+    let s = Section1::of(calc);
+    *of_month!(m, main.R0101G3, main.R0101G4, main.R0101G5) = d(s.r1_total());
+    *of_month!(m, main.R01011G3, main.R01011G4, main.R01011G5) = d(s.r1[0]);
+    *of_month!(m, main.R01012G3, main.R01012G4, main.R01012G5) = d(s.r1[1]);
+    *of_month!(m, main.R01013G3, main.R01013G4, main.R01013G5) = d(s.r1[2]);
+    *of_month!(m, main.R01014G3, main.R01014G4, main.R01014G5) = d(s.r1[3]);
+    *of_month!(m, main.R01015G3, main.R01015G4, main.R01015G5) = d(s.r1[4]);
+    *of_month!(m, main.R0102G3, main.R0102G4, main.R0102G5) = d(s.r2_total());
+    *of_month!(m, main.R01021G3, main.R01021G4, main.R01021G5) = d(s.r21);
+    *of_month!(m, main.R01022G3, main.R01022G4, main.R01022G5) = d(s.r22);
+    *of_month!(m, main.R01023G3, main.R01023G4, main.R01023G5) = d(s.r23);
+    *of_month!(m, main.R0103G3, main.R0103G4, main.R0103G5) = d(s.r3_total());
+    *of_month!(m, main.R01031G3, main.R01031G4, main.R01031G5) = d(s.r31);
+    *of_month!(m, main.R01032G3, main.R01032G4, main.R01032G5) = d(s.r32);
+    *of_month!(m, main.R010321G3, main.R010321G4, main.R010321G5) = d(s.r321);
+    *of_month!(m, main.R01033G3, main.R01033G4, main.R01033G5) = d(s.r33);
+    *of_month!(m, main.R0107G3, main.R0107G4, main.R0107G5) = d(s.r7());
+    if !s.r61.is_zero() {
+        *of_month!(m, main.R0106G3, main.R0106G4, main.R0106G5) = d(s.r61);
+        *of_month!(m, main.R01061G3, main.R01061G4, main.R01061G5) = d(s.r61);
+        if !s.r611.is_zero() {
+            *of_month!(m, main.R010611G3, main.R010611G4, main.R010611G5) = d(s.r611);
+        }
+    }
+}
+
+/// The notices of the months (`own`: on Д5 and on ФІЗ-4ДФ), on the code of the place, on the sex not set in a card, on the days
+/// without a payroll.
+fn with_month_notices(
+    mut filled: Filled,
+    req: &FillRequest,
+    own: &[Notice],
+    mut sex_unset: Vec<super::tax_calc::SexUnset>,
+    days_only_missing: &[String],
+) -> Filled {
+    // Each month checks its own Д5 rows, so a remark is added only once per text.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for n in own {
+        if seen.insert(n.message()) {
+            filled = filled.notice(n.clone());
+        }
+    }
+    // Warns about the level of the code in р. 032 and ФІЗ-4ДФ (ЗІР № 44733).
+    if let Some(w) = super::katottg::level_warning(&req.taxpayer.katottg) {
+        filled = filled.notice(Notice::new(
+            crate::payroll::rules::notices::PayrollFormNotice::KatottgLevel,
+            w,
+        ));
+    }
+    sex_unset.sort_by_cached_key(|p| (module_sdk_ledger::catalog::uk_sort_key(&p.name), p.person));
+    for n in super::tax_calc::sex_notices(&sex_unset, "У ФІЗ-Д1 (графа 06)") {
+        filled = filled.notice(n);
+    }
+    if !days_only_missing.is_empty() {
+        filled = filled.notice(Notice::new(crate::payroll::rules::notices::PayrollFormNotice::TaxReturnPayrollMissing, format!(
+            "Не проведено нарахування зарплати за місяць: у ФІЗ-Д1 рядки без сум (лише дні у трудових відносинах) — {}. Якщо нарахування пропущено, проведіть його й сформуйте розрахунок знову",
+            days_only_missing.join(", ")
+        )));
+    }
+    filled
 }
 
 /// Package of F0500111 with the annexes ФІЗ-Д1, ФІЗ-4ДФ and ФІЗ-Д5. Filed quarterly from the first
@@ -401,8 +477,16 @@ pub fn f0500111_package() -> FormPackage {
     let mut p = FormPackage::new(FORM)
         .title("Податковий розрахунок сум доходу, нарахованого (сплаченого) на користь фізичних осіб, і сум утриманого з них податку, а також сум нарахованого єдиного внеску (ФОП, щокварталу)")
         .norm("наказ Мінфіну від 13.01.2015 № 4 у ред. наказу від 07.05.2026 № 243 (зі змінами наказу № 284): для податкових агентів — фізичних осіб — підприємців; щокварталу з розбивкою за місяцями, 40 днів після кварталу; перший раз — за І квартал 2026 року")
-        .periods(&[regforms::InYear::Quarter])
-        .valid_from(kernel::period!(2026, 3))
+        .periods(&[InYear::Quarter])
+        .param(super::esv_penalty::paid_on_param())
+        // The report is quarterly, the taxes of every month are paid in the terms of the month: ПДФО
+        // and ВЗ by пп. 168.1.5 ПКУ (those of the income paid out with the payout, пп. 168.1.2,
+        // 168.1.4), ЄСВ by the 20th (ч. 8 ст. 9 Закону № 2464-VI).
+        .pays_by_months(Tax::PDFO, PayTerm::AfterFiling)
+        .pays_by_months(Tax::MILITARY_LEVY, PayTerm::AfterFiling)
+        .pays_by_months(Tax::ESV, PayTerm::DayOfNextMonth(keys::ESV_PAYMENT_DAY))
+        .due_with_payouts(payout_taxes)
+        .valid_from(module_sdk_ledger::kernel::period!(2026, 3))
         .annex(D1)
         .annex(DF)
         .annex(D5_FORM)
@@ -416,12 +500,14 @@ pub fn f0500111_package() -> FormPackage {
                 ("5", "3-й місяць кварталу"),
             ],
         );
+
     for g in ["3", "4", "5"] {
         p = p
             .field(FieldSpec::new(&format!("R0101G{g}"), "1", "Сума нарахованого доходу").graph(g))
             .field(FieldSpec::new(&format!("R0103G{g}"), "3", "Нарахований єдиний внесок").graph(g))
             .field(FieldSpec::new(&format!("R0107G{g}"), "7", "Єдиний внесок до сплати").graph(g));
     }
+
     for (g, n) in [("G3", "1"), ("G4", "2"), ("G5", "3")] {
         for (expr, text) in [
             (
@@ -448,7 +534,9 @@ pub fn f0500111_package() -> FormPackage {
             p = p.check(Check::new(&expr, &text));
         }
     }
-    crate::payroll::regforms::j0500111::annex_columns(p, D1, DF, D5_FORM)
+
+    let p = super::j0500111::annex_columns(p, D1, DF, D5_FORM);
+    super::cells::f0500111(super::j0500111::df_total_fields(p, DF))
 }
 
 #[cfg(test)]
@@ -472,7 +560,9 @@ mod tests {
         for (tag, v) in [("R092G3", 10u32), ("R092G4", 20), ("R092G5", 30)] {
             assert_eq!(
                 data.get(tag),
-                Some(&regforms::values::FieldValue::Number(Decimal::from(v)))
+                Some(&module_sdk_ledger::xml::values::FieldValue::Number(
+                    Decimal::from(v)
+                ))
             );
         }
     }

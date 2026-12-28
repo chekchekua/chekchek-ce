@@ -225,7 +225,10 @@ String? targetOf(String from, String uri) {
   if (u.startsWith('package:')) {
     final rest = u.substring('package:'.length);
     final slash = rest.indexOf('/');
-    if (slash < 0 || rest.substring(0, slash) != 'oblik') return null;
+    if (slash < 0 ||
+        !RegExp(r'^oblik(_\w+)?$').hasMatch(rest.substring(0, slash))) {
+      return null;
+    }
     segments = ['lib', ...rest.substring(slash + 1).split('/')];
   } else if (RegExp(r'^[A-Za-z][\w+.-]*:').hasMatch(u)) {
     segments = (Uri.tryParse(u)?.path ?? u).split('/');

@@ -4,17 +4,23 @@
 //! `crate::payroll::documents::maternity_leave::payroll_rows`.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::trace::{DocRef, Source, Unit};
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Source, Unit, Val};
+use module_sdk_ledger::kernel::{Exact, Percent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use crate::domain::count::Tally;
 use crate::domain::text::fmt_amount;
 use crate::hr::Employee;
-use crate::hr::Timeline;
-use crate::payroll::calc::salary::{RowTraces, calc_of, doc_source, month_salary, policy_source};
-use crate::payroll::calc::{AccrualRow, Env};
+use crate::hr::{Timeline, WageDims};
+use crate::payroll::calc::salary::{
+    MonthSalary, RowTraces, calc_of, doc_source, month_salary, policy_source,
+};
+use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS};
 use crate::payroll::documents::interim::InterimDoc;
+use crate::payroll::documents::payroll_accrual::model::{AccrualLine, PayrollAccrualTotals};
+use crate::payroll::documents::piece_work;
+use crate::payroll::documents::salary_advance::first_half_end;
 use crate::payroll::domain::rules::pay_reasons as why;
 use crate::payroll::explain::salary as rule;
 use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
@@ -23,62 +29,119 @@ use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
 /// monthly payroll accrues the salary of the whole month, so a negative row of the kind «Зараховано
 /// нарахування за першу половину місяця» cancels the salary rows of the first-half accrual.
 ///
+/// When a transfer of the month changes where the wages are charged, the offset has a row per place
+/// with the days of the first half worked there, so it takes the sum from the division that the
+/// first half charged ([`crate::payroll::documents::posting::WageAccounts`]). In a month of one
+/// place the row has no days.
+///
 /// When `on`, each row has the trace of its amount (`payroll.advance_offset`: `−firstHalf`).
 pub(crate) fn advance_offsets(
     env: &Env<'_>,
-    emp: &Employee,
+    (emp, tl): (&Employee, &Timeline),
     p: Period,
     advances: &[InterimDoc],
     on: bool,
 ) -> Result<Vec<(AccrualRow, RowTraces)>> {
     let offset = env.kinds.by_code(kind_codes::ADVANCE_OFFSET)?;
+    let moved = tl.wage_days(emp, p.first_day(), p.last_day()).len() > 1;
     let mut out = Vec::new();
     for adv in advances {
-        let (mut amount, mut days) = (Amount::ZERO, 0i64);
-        for r in adv
-            .rows
-            .iter()
-            .filter(|r| r.employee == emp.id && r.action == p)
-        {
-            if env
-                .kinds
-                .get(&r.kind)
-                .is_some_and(|k| k.method == Method::Salary)
-            {
-                amount += r.amount;
-                days += r.days;
+        for half in first_halves(env, (emp, tl), p, (adv, moved)) {
+            if half.amount.is_zero() {
+                continue;
             }
+            let mut c = calc_of(on);
+            let first_half = c.amount("firstHalf", half.amount, || {
+                Source::document(DocRef::new(
+                    adv.id,
+                    adv.doc_type.clone(),
+                    adv.number.clone(),
+                    adv.date,
+                ))
+            });
+            let offset_v = c.neg(&first_half);
+
+            let mut row =
+                AccrualRow::new(emp.reference(), offset.reference(), p, offset_v.amount());
+            (row.from, row.to) = half.days_of_place.unzip();
+            row.days = half.days.max(0);
+            row.source = Some(adv.id);
+            let what = if half.piece {
+                "Оплату праці"
+            } else {
+                "Оклад"
+            };
+            row.note = format!(
+                "{what} за першу половину місяця нараховано документом {} від {} ({}); за місяць {} нараховано повністю",
+                adv.number,
+                module_sdk_ledger::kernel::format_date_ua(adv.date),
+                fmt_amount(half.amount),
+                what.to_lowercase(),
+            );
+
+            let traces = c
+                .finish(rule::ADVANCE_OFFSET, &offset_v)
+                .map(|t| vec![("amount", t)])
+                // saturate: with its explanation off, the calculation gives the row no traces
+                .unwrap_or_default();
+            out.push((row, traces));
         }
-        if amount.is_zero() {
-            continue;
-        }
-        let mut c = calc_of(on);
-        let first_half = c.amount("firstHalf", amount, || {
-            Source::document(DocRef::new(
-                adv.id,
-                adv.doc_type.clone(),
-                adv.number.clone(),
-                adv.date,
-            ))
-        });
-        let offset_v = c.neg(&first_half);
-        let mut row = AccrualRow::new(emp.reference(), offset.reference(), p, offset_v.amount());
-        row.days = days.max(0);
-        row.source = Some(adv.id);
-        row.note = format!(
-            "Оклад за першу половину місяця нараховано документом {} від {} ({}); за місяць оклад нараховано повністю",
-            adv.number,
-            kernel::format_date_ua(adv.date),
-            fmt_amount(amount)
-        );
-        let traces = c
-            .finish(rule::ADVANCE_OFFSET, &offset_v)
-            .map(|t| vec![("amount", t)])
-            // saturate: with its explanation off, the calculation gives the row no traces
-            .unwrap_or_default();
-        out.push((row, traces));
     }
     Ok(out)
+}
+
+/// What the first half accrued for the time at one place.
+#[derive(Default)]
+struct FirstHalf {
+    amount: Amount,
+    days: i64,
+    piece: bool,
+    /// The first and the last day at the place, in a month with a transfer.
+    days_of_place: Option<(NaiveDate, NaiveDate)>,
+}
+
+/// The first half of `emp` in the document `adv` by place; one part when nothing `moved`.
+fn first_halves(
+    env: &Env<'_>,
+    (emp, tl): (&Employee, &Timeline),
+    p: Period,
+    (adv, moved): (&InterimDoc, bool),
+) -> Vec<FirstHalf> {
+    let mut parts: Vec<(Option<WageDims>, FirstHalf)> = Vec::new();
+    for r in adv
+        .rows
+        .iter()
+        .filter(|r| r.employee == emp.id && r.action == p)
+    {
+        let Some(k) = env
+            .kinds
+            .get(&r.kind)
+            .filter(|k| piece_work::carries_time(k.method))
+        else {
+            continue;
+        };
+        // A row without days (the piece-rate pay) is of the whole first half.
+        let from = r.from.or(r.to).unwrap_or_else(|| p.first_day());
+        let to = r.to.or(r.from).unwrap_or_else(|| first_half_end(p));
+        let place = moved.then(|| tl.dims_on(emp, to).into_value().wage());
+        let at = match parts.iter().position(|(known, _)| *known == place) {
+            Some(at) => at,
+            None => {
+                parts.push((place, FirstHalf::default()));
+                parts.len() - 1
+            }
+        };
+
+        let half = &mut parts[at].1;
+        half.amount += r.amount;
+        half.days += r.days;
+        half.piece |= k.method == Method::PieceWork;
+        half.days_of_place = moved.then(|| match half.days_of_place {
+            Some((first, last)) => (first.min(from), last.max(to)),
+            None => (from, to),
+        });
+    }
+    parts.into_iter().map(|(_, half)| half).collect()
 }
 
 /// Additional benefit rows from the posted advance reports of the month, when the application
@@ -128,7 +191,7 @@ pub(crate) fn benefit_rows_t(
         row.note = format!(
             "Добові понад норму за авансовим звітом {} від {}: надміру витрачені кошти на відрядження (пп. 164.2.11 ПКУ); ПДФО — з коефіцієнтом п. 164.5 ПКУ, військовий збір — без коефіцієнта",
             d.number,
-            kernel::format_date_ua(d.date)
+            module_sdk_ledger::kernel::format_date_ua(d.date)
         );
         let traces = c
             .finish(crate::payroll::explain::taxes::PER_DIEM_EXCESS, &v)
@@ -143,7 +206,7 @@ pub(crate) fn benefit_rows_t(
 /// The minimum share of pay for idle time (ч. 1 ст. 113 КЗпП; the norm
 /// `payroll.idle_pay_min_share`, a fraction) in force on `date`, with its source for a trace.
 fn idle_min_share(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: NaiveDate,
 ) -> Result<(crate::payroll::model::norms::Fraction, Source)> {
     use crate::payroll::model::norms::IDLE_PAY_MIN_SHARE;
@@ -159,7 +222,7 @@ fn idle_min_share(
         return Err(Error::business(format!(
             "Норма «{}» на {} має бути одним рядком — дробом",
             IDLE_PAY_MIN_SHARE.code(),
-            kernel::format_date_ua(date)
+            module_sdk_ledger::kernel::format_date_ua(date)
         )));
     };
     if f.denominator == 0 {
@@ -196,23 +259,7 @@ pub(crate) fn idle_rows(
         return Ok(Vec::new());
     }
     let kind = env.kinds.by_code(kind_codes::IDLE)?;
-    // ч. 1 ст. 113 КЗпП: «не нижче від двох третин». Takes the fraction of the norm on the last
-    // day.
-    let (law, law_src) = idle_min_share(env.ctx, p.last_day())?;
-    let law_share = Decimal::from(law.numerator) / Decimal::from(law.denominator);
-    // A blank option is 0 %. Blank, 0 or a value below 2/3 gives the share set by law (ч. 1 ст. 113
-    // КЗпП); the explanation shows 0 % for a blank one.
-    let percent = match env.policy(p)?.idle_pay_percent {
-        Some(set) => set,
-        None => kernel::Percent::ZERO,
-    }
-    .value();
-    let share = (percent / Decimal::from(100)).max(law_share);
-    let share_label = if share == law_share {
-        format!("{}/{}", law.numerator, law.denominator)
-    } else {
-        format!("{} %", percent.normalize().to_string().replace('.', ","))
-    };
+    let idle = IdleShare::of(env, p)?;
     // Idle working days grouped by the terms in force (segments of the timeline).
     let sch = env.schedules(&emp.id)?;
     let mut out = Vec::new();
@@ -240,87 +287,37 @@ pub(crate) fn idle_rows(
                 // saturate: the source of a trace (an explanation, not a value): what cannot be read names no source
                 .map_or(Source::calendar(from, to), |id| doc_source(env.ctx, &id))
         };
-        // The share: the policy, not below 2/3 (ч. 1 ст. 113 КЗпП).
-        let pct = c.percent("idlePercent", percent, || {
-            policy_source(
-                env.ctx,
-                &env.org,
-                p.last_day(),
-                crate::model::policy::PayrollPolicy::F
-                    .idle_pay_percent
-                    .name(),
-            )
-        });
-        let hundred = c.constant("hundred", Decimal::from(100), Unit::Coef);
-        // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
-        let by_policy = c.div(&pct, &hundred).unwrap_or(pct);
-        let by_policy = c.as_unit(by_policy, Unit::Rate);
-        let numerator = c.operand(
-            "lawNumerator",
-            Decimal::from(law.numerator),
-            Unit::Coef,
-            law_src.clone(),
-        );
-        let denominator = c.operand(
-            "lawDenominator",
-            Decimal::from(law.denominator),
-            Unit::Coef,
-            law_src.clone(),
-        );
-        // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
-        let law = c.div(&numerator, &denominator).unwrap_or(numerator);
-        let law = c.as_unit(law, Unit::Rate);
-        let share_v = if law.decimal() > by_policy.decimal() {
-            let m = c.max(&by_policy, &law);
-            c.because(m, why::IDLE_TWO_THIRDS)
-        } else {
-            by_policy
-        };
-        debug_assert_eq!(share_v.decimal(), share);
+        let share_v = idle.share_t(&mut c, env, p);
+        debug_assert_eq!(share_v.decimal(), idle.share.decimal());
+        let share_label = idle.label.as_str();
         // The pay system in the terms of the idle days.
         let hourly = days
             .first()
             .is_some_and(|d| tl.dims_on(emp, *d).into_value().pay_basis.is_hourly());
         let month = month_salary(env, emp, tl, from, terms.salary)?;
         let (amount_v, note) = if hourly {
-            let hours: Decimal = days
-                .iter()
-                .map(|d| sch.day(&env.cal, emp, tl, *d).hours.value() * terms.rate.value())
-                .sum();
-            let tariff = c.amount("tariff", terms.salary, || terms_src("salary"));
-            let h = c.operand("idleHours", hours, Unit::Hours, sheet);
-            let a = c.mul(&tariff, &h);
-            let a = c.mul(&a, &share_v);
-            (
-                c.money(&a),
-                format!(
-                    "Простій не з вини працівника (ст. 113 КЗпП): тариф {} × {} год × {share_label}",
-                    fmt_amount(terms.salary),
-                    hours.normalize()
-                ),
+            let hours = days.iter().fold(Exact::ZERO, |sum, d| {
+                sum + Exact::new(sch.day(&env.cal, emp, tl, *d).hours.value() * terms.rate.value())
+            });
+            idle_hours_t(
+                &mut c,
+                (terms.salary, hours.decimal()),
+                || terms_src("salary"),
+                sheet,
+                (&share_v, share_label),
             )
         } else {
             if norm == 0 {
                 continue;
             }
-            let salary = month.operand(&mut c, || terms_src("salary"));
-            let rate = c.coef("workRate", terms.rate.value(), || terms_src("workRate"));
-            let idle = c.days("idleDays", i64::from(n), sheet);
-            let nd = c.days("normDays", i64::from(norm), || {
-                Source::calendar(p.first_day(), p.last_day())
-            });
-            let a = c.mul(&salary, &rate);
-            let a = c.mul(&a, &idle);
-            // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
-            let a = c.div(&a, &nd).unwrap_or(a);
-            let a = c.mul(&a, &share_v);
-            (
-                c.money(&a),
-                format!(
-                    "Простій не з вини працівника (ст. 113 КЗпП): оклад {} × ставка {} × {n} / {norm} роб. дн. × {share_label}",
-                    month.text(),
-                    terms.rate.value().normalize()
-                ),
+            idle_days_t(
+                &mut c,
+                month,
+                terms.rate,
+                (n, norm, p),
+                terms_src,
+                sheet,
+                (&share_v, share_label),
             )
         };
         let amount = amount_v.amount();
@@ -346,4 +343,157 @@ pub(crate) fn idle_rows(
         out.push((row, traces));
     }
     Ok(out)
+}
+
+/// The share of the salary paid for the idle time.
+struct IdleShare {
+    /// The least share of the law and its source.
+    law: crate::payroll::model::norms::Fraction,
+    law_src: Source,
+    /// The option of the policy.
+    percent: Percent,
+    share: Exact,
+    label: String,
+}
+
+impl IdleShare {
+    fn of(env: &Env<'_>, p: Period) -> Result<Self> {
+        // ч. 1 ст. 113 КЗпП: «не нижче від двох третин». Takes the fraction of the norm on the last
+        // day.
+        let (law, law_src) = idle_min_share(env.ctx, p.last_day())?;
+        let law_share = Decimal::from(law.numerator) / Decimal::from(law.denominator);
+        // A blank option is 0 %. Blank, 0 or a value below 2/3 gives the share set by law (ч. 1 ст. 113
+        // КЗпП); the explanation shows 0 % for a blank one.
+        let percent = match env.policy(p)?.idle_pay_percent {
+            Some(set) => set,
+            None => Percent::ZERO,
+        };
+        let share = (percent.value() / Decimal::from(100)).max(law_share);
+        let label = if share == law_share {
+            format!("{}/{}", law.numerator, law.denominator)
+        } else {
+            format!(
+                "{} %",
+                percent.value().normalize().to_string().replace('.', ",")
+            )
+        };
+        Ok(IdleShare {
+            law,
+            law_src,
+            percent,
+            share: Exact::new(share),
+            label,
+        })
+    }
+
+    /// The share in the trace: the policy, not below 2/3 (ч. 1 ст. 113 КЗпП).
+    fn share_t(&self, c: &mut Calc, env: &Env<'_>, p: Period) -> Val {
+        let law = self.law;
+        let pct = c.percent("idlePercent", self.percent.value(), || {
+            policy_source(
+                env.ctx,
+                &env.org,
+                p.last_day(),
+                crate::model::policy::PayrollPolicy::F
+                    .idle_pay_percent
+                    .name(),
+            )
+        });
+        let hundred = c.constant("hundred", Decimal::from(100), Unit::Coef);
+        // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
+        let by_policy = c.div(&pct, &hundred).unwrap_or(pct);
+        let by_policy = c.as_unit(by_policy, Unit::Rate);
+        let numerator = c.operand(
+            "lawNumerator",
+            Decimal::from(law.numerator),
+            Unit::Coef,
+            self.law_src.clone(),
+        );
+        let denominator = c.operand(
+            "lawDenominator",
+            Decimal::from(law.denominator),
+            Unit::Coef,
+            self.law_src.clone(),
+        );
+        // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
+        let law = c.div(&numerator, &denominator).unwrap_or(numerator);
+        let law = c.as_unit(law, Unit::Rate);
+        if law.decimal() > by_policy.decimal() {
+            let m = c.max(&by_policy, &law);
+            c.because(m, why::IDLE_TWO_THIRDS)
+        } else {
+            by_policy
+        }
+    }
+}
+
+/// The idle time of a salary: the salary × the rate × the idle days / the norm × the share.
+fn idle_days_t(
+    c: &mut Calc,
+    month: MonthSalary,
+    rate: crate::hr::WorkRate,
+    (n, norm, p): (u32, u32, Period),
+    terms_src: impl Fn(&str) -> Source,
+    sheet: impl FnOnce() -> Source,
+    (share_v, share_label): (&Val, &str),
+) -> (Val, String) {
+    let salary = month.operand(c, || terms_src("salary"));
+    let rate_v = c.coef("workRate", rate.value(), || terms_src("workRate"));
+    let idle = c.days("idleDays", i64::from(n), sheet);
+    let nd = c.days("normDays", i64::from(norm), || {
+        Source::calendar(p.first_day(), p.last_day())
+    });
+    let a = c.mul(&salary, &rate_v);
+    let a = c.mul(&a, &idle);
+    // saturate: a step of the trace divides by a positive norm (days, 100); with a zero divisor it keeps the value before the division
+    let a = c.div(&a, &nd).unwrap_or(a);
+    let a = c.mul(&a, share_v);
+    (
+        c.money(&a),
+        format!(
+            "Простій не з вини працівника (ст. 113 КЗпП): оклад {} × ставка {} × {n} / {norm} роб. дн. × {share_label}",
+            month.text(),
+            rate.value().normalize()
+        ),
+    )
+}
+
+/// The idle time of an hourly tariff: the tariff × the scheduled hours of the days × the share.
+fn idle_hours_t(
+    c: &mut Calc,
+    (salary, hours): (Amount, Decimal),
+    salary_src: impl FnOnce() -> Source,
+    sheet: impl FnOnce() -> Source,
+    (share_v, share_label): (&Val, &str),
+) -> (Val, String) {
+    let tariff = c.amount("tariff", salary, salary_src);
+    let h = c.operand("idleHours", hours, Unit::Hours, sheet);
+    let a = c.mul(&tariff, &h);
+    let a = c.mul(&a, share_v);
+    (
+        c.money(&a),
+        format!(
+            "Простій не з вини працівника (ст. 113 КЗпП): тариф {} × {} год × {share_label}",
+            fmt_amount(salary),
+            hours.normalize()
+        ),
+    )
+}
+
+/// Writes what the rows of the first half of the month took off the total «Нараховано».
+pub(super) fn write_first_half(env: &Env<'_>, doc: &mut Document) -> Result<()> {
+    let mut taken = Amount::ZERO;
+    for row in doc.rows(T_ACCRUALS) {
+        let offset = env
+            .kinds
+            .of_row(row)?
+            .is_some_and(|k| k.method == Method::AdvanceOffset);
+        if offset && let Some(amount) = row.read(AccrualLine::F.amount)? {
+            taken -= amount;
+        }
+    }
+    if !taken.is_zero() {
+        doc.totals.write(PayrollAccrualTotals::F.first_half, taken);
+    }
+    Ok(())
 }

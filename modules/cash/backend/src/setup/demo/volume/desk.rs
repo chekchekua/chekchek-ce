@@ -16,17 +16,20 @@
 //! dates, always find their cash.
 
 use chrono::{Duration, NaiveDate};
-use engine::cash::CashDeskData;
-use engine::demo::Demo;
-use engine::demo::generators::calendar;
-use engine::prelude::*;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::cash::CashDeskData;
+use module_sdk_ledger::core_catalogs::ExpenseItemData;
+use module_sdk_ledger::demo::Demo;
+use module_sdk_ledger::demo::generators::calendar;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use engine::acc;
-use engine::kinds::{CashDesk, Employee, ExpenseItem};
-use engine::typed::{Body, Kind, Ref, SubcontoValue, TypedRow};
-use engine::vat::PaymentVatRate;
-use kernel::{CurAmount, Days};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::{CurAmount, Days};
+use module_sdk_ledger::kinds::{CashDesk, Employee, ExpenseItem};
+use module_sdk_ledger::typed::{Body, Kind, Ref, SubcontoValue, TypedRow};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::{
     bank_payment, bank_receipt, cash_expense, cash_receipt, desk_add, desk_free, free_money,
@@ -128,7 +131,7 @@ fn reports(demo: &mut Demo<'_, '_>, desk: Id) -> Result<()> {
                     .set(line.doc_date, a.from)
                     .set(
                         line.expense,
-                        engine::analytics::CostAddress::by_kind(
+                        CostAddress::by_kind(
                             acc::ADMINISTRATIVE_EXPENSES.account(),
                             [(ExpenseItem::CODE, trip)],
                         )?,
@@ -150,7 +153,7 @@ fn reports(demo: &mut Demo<'_, '_>, desk: Id) -> Result<()> {
                         .set(line.doc_date, a.to)
                         .set(
                             line.expense,
-                            engine::analytics::CostAddress::by_kind(
+                            CostAddress::by_kind(
                                 acc::ADMINISTRATIVE_EXPENSES.account(),
                                 [(ExpenseItem::CODE, trip)],
                             )?,
@@ -173,7 +176,7 @@ fn reports(demo: &mut Demo<'_, '_>, desk: Id) -> Result<()> {
             .text(f.per_diem_rate, Amount::from_int(PER_DIEM))
             .set(
                 f.per_diem_expense,
-                engine::analytics::CostAddress::by_kind(
+                CostAddress::by_kind(
                     acc::ADMINISTRATIVE_EXPENSES.account(),
                     [(ExpenseItem::CODE, trip)],
                 )?,
@@ -299,7 +302,7 @@ fn purchases(demo: &mut Demo<'_, '_>, desk: Id) -> Result<()> {
         };
         let account = item
             .data
-            .read(engine::accounting::catalogs::ExpenseItemData::F.account)?
+            .read(ExpenseItemData::F.account)?
             .unwrap_or_else(|| acc::ADMINISTRATIVE_EXPENSES.account());
         if !ensure_cash(demo, desk, amount)? {
             break;
@@ -365,7 +368,7 @@ fn ensure_cash(demo: &mut Demo<'_, '_>, desk: Id, need: Amount) -> Result<bool> 
     let cashier = {
         let read = demo.ctx.read();
         let card = read.catalog_item_of(CashDesk::CODE, &desk)?;
-        engine::cash::desk_cashier(&read, &card, on)?
+        module_sdk_ledger::cash::desk_cashier(&read, &card, on)?
             .map(|s| s.full())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "Касир".into())

@@ -68,6 +68,8 @@ final class ScreenObject {
     this.params,
     this.body,
     this.unsaved = false,
+    this.editable = false,
+    this.notEditable,
   });
 
   final ScreenObjectKind kind;
@@ -95,6 +97,14 @@ final class ScreenObject {
   /// The form has changes that are not saved.
   final bool unsaved;
 
+  /// The page accepts changes now ([ScreenContextReader.applyEdits]): a form
+  /// exactly when the user can change it by hand, a report builder always.
+  final bool editable;
+
+  /// Why it accepts none, in the words the user sees; `null` if it does, and
+  /// for a report.
+  final String? notEditable;
+
   /// Whether this is a posted document (`status` in [body] is `POSTED`);
   /// `false` for a draft or for anything but a document.
   bool get posted =>
@@ -116,10 +126,15 @@ final class ScreenObject {
   /// The stamp of the form in its current state ([screenStamp]). It is opaque:
   /// a module passes it back in [ScreenEdits.stamp], and
   /// [ScreenContextReader.applyEdits] applies the changes only while the form
-  /// still has it. `null` for a report.
-  String? get stamp => kind == ScreenObjectKind.report
-      ? null
-      : screenStamp(body, unsaved: unsaved);
+  /// still has it. A report has one only if its settings can be changed
+  /// ([editable], a report builder), and then the stamp is of [params]; for any
+  /// other report it is `null`.
+  String? get stamp => switch (kind) {
+    ScreenObjectKind.document ||
+    ScreenObjectKind.catalogItem => screenStamp(body, unsaved: unsaved),
+    ScreenObjectKind.report =>
+      editable ? screenStamp({'params': params}, unsaved: true) : null,
+  };
 
   JsonMap toJson() => {
     'kind': kind.name,
@@ -129,6 +144,8 @@ final class ScreenObject {
     'params': ?params,
     'body': ?body,
     if (unsaved) 'unsaved': true,
+    if (editable) 'editable': true,
+    'notEditable': ?notEditable,
     'stamp': ?stamp,
   };
 
@@ -158,6 +175,8 @@ final class ScreenObject {
           title: page.title,
           body: body,
           unsaved: map['unsavedChanges'] == true,
+          editable: page.applyEdits != null && page.notEditable == null,
+          notEditable: page.notEditable,
         );
       case 'report':
         final code = map['code'];
@@ -170,6 +189,8 @@ final class ScreenObject {
             final Map<Object?, Object?> p => asJsonMap(p),
             _ => null,
           },
+          unsaved: map['unsavedChanges'] == true,
+          editable: page.applyEdits != null,
         );
     }
     return null;
@@ -327,7 +348,9 @@ final class ScreenContextReader {
     if (object.stamp != edits.stamp) {
       return ScreenEditResult.whole(
         ScreenEditCode.changed,
-        'Документ змінився — запитайте ще раз',
+        object.kind == ScreenObjectKind.report
+            ? 'Звіт змінився — запитайте ще раз'
+            : 'Документ змінився — запитайте ще раз',
       );
     }
     return apply(edits);

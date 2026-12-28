@@ -2,22 +2,35 @@
 //! typed `Serialize` struct with `schemars::JsonSchema` (the read models of [`crate::queries`]).
 
 mod card_get;
+mod count_fill;
 mod depreciation_preview;
 mod depreciation_schedule_get;
 mod tax_base_list;
 mod tax_differences_get;
 
 pub use card_get::{AssetDateInput, CardGet};
+pub use count_fill::CountFill;
 pub use depreciation_preview::{DepreciationPreview, DepreciationPreviewInput};
 pub use depreciation_schedule_get::DepreciationScheduleGet;
 pub use tax_base_list::{TaxBaseList, TaxBasesInput};
 pub use tax_differences_get::{TaxDifferencesGet, TaxDifferencesInput};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::prelude::*;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+/// The result of a command of a document form (`assets.count.fill`): the document recalculated but
+/// not saved, as `doc.get` returns it. The metadata of its type describe the body, so this type
+/// keeps the JSON as is.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub struct FilledDocument(pub Value);
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(DepreciationPreview)
         .usecase(CardGet)
+        .usecase(CountFill)
         .usecase(DepreciationScheduleGet)
         .usecase(TaxDifferencesGet)
         .usecase(TaxBaseList);
@@ -29,7 +42,7 @@ mod tests {
     //! order, the codes of the enumerations are those of the module, the schema names are
     //! prefixed with the module.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use crate::domain::method::{METHODS, TAX_METHODS};
@@ -85,7 +98,7 @@ mod tests {
     }
 
     fn d(s: &str) -> Date {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     fn card_state() -> CardState {
@@ -217,8 +230,8 @@ mod tests {
             period: "2026-05".parse().unwrap(),
             rows: vec![preview_row],
             totals,
-            diagnostics: vec![engine::testing::diagnostic(
-                engine::Severity::Info,
+            diagnostics: vec![module_sdk_ledger::testing::diagnostic(
+                module_sdk_ledger::Severity::Info,
                 "depreciation_accrued",
                 "Нараховано",
             )],
@@ -235,6 +248,11 @@ mod tests {
             tax_depreciation: a("600"),
             disposed_book_value: a("33000"),
             disposed_tax_book_value: a("34200"),
+            non_production_book_value: a("0"),
+            non_production_sold_cost: a("0"),
+            returned_accelerated: a("0"),
+            returned_regular: a("0"),
+            accelerated_depreciation: a("0"),
             name: "Сервер".into(),
         };
         assert_eq!(keys(&td_row), property_names::<TaxDifferenceRow>());

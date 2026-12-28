@@ -1,7 +1,8 @@
 //! `integrity.reconciliation.get {org, date, differencesOnly?}` — «Звірка регістрів з рахунками»:
 //! compares, by key, the balance of every register that declares a ledger mirror (settlements,
 //! money, stock, accountable persons and the registers of the modules) with the balances of its
-//! accounts at the end of a day and reports the differences (Закон № 996-XIV ст. 9 ч. 3 абз. 2: the
+//! accounts at the end of a day, and the objects kept by cards (the non-current assets,
+//! [`CardReconciliations`]) with theirs, and reports the differences (Закон № 996-XIV ст. 9 ч. 3 абз. 2: the
 //! data of the analytical accounts match the synthetic ones; наказ № 356 п. 7). Read-only; the
 //! report `register_reconciliation` shows the same rows.
 
@@ -12,7 +13,7 @@ use serde_json::Value;
 
 use crate::ctx::ReadCtx;
 use crate::error::Result;
-use crate::platform::integrity::{Measure, mirror};
+use crate::platform::integrity::{CardReconciliations, CardRow, Measure, mirror};
 use crate::usecase::Query;
 
 crate::input! {
@@ -114,7 +115,7 @@ impl Query for IntegrityReconciliationGet {
         ctx: &crate::ctx::ReadCtx<'_>,
     ) -> Result<ReconcileOutput> {
         ctx.catalog_item_of("organization", &input.org)?;
-        reconcile(
+        reconcile_all(
             ctx,
             &input.org,
             *input.date,
@@ -129,6 +130,53 @@ fn measure_code(m: Measure) -> &'static str {
         Measure::Amount => "AMOUNT",
         Measure::Qty => "QTY",
         Measure::Currency => "CURRENCY",
+    }
+}
+
+/// Reconciles the mirrors ([`reconcile`]) and the objects kept by cards
+/// ([`CardReconciliations`]): the rows of the method and of the report.
+pub fn reconcile_all(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    on: NaiveDate,
+    differences_only: bool,
+) -> Result<ReconcileOutput> {
+    let mut out = reconcile(ctx, org, on, differences_only)?;
+    for source in ctx.app().contributions::<CardReconciliations>() {
+        for row in (source.item().rows)(ctx, org, on)? {
+            let row = card_row(row);
+            if !out.registers.contains(&row.register) {
+                out.registers.push(row.register.clone());
+            }
+            out.ok &= !row.differs();
+            if row.differs() || !differences_only {
+                out.rows.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The row of an object kept by a card, in the shape of a register's key.
+fn card_row(r: CardRow) -> ReconcileRow {
+    let difference = r.card_value - r.ledger_value;
+    ReconcileRow {
+        register: r.register.to_string(),
+        register_label: r.register_label.to_string(),
+        resource: r.resource.to_string(),
+        resource_label: r.resource_label.to_string(),
+        measure: measure_code(Measure::Amount).to_string(),
+        accounts: r.accounts,
+        key: r.key,
+        key_values: r.key_values,
+        register_value: r.card_value.to_string(),
+        ledger_value: r.ledger_value.to_string(),
+        difference: difference.to_string(),
+        values: [
+            r.card_value.decimal(),
+            r.ledger_value.decimal(),
+            difference.decimal(),
+        ],
     }
 }
 

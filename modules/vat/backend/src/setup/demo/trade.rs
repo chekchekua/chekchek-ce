@@ -4,13 +4,13 @@
 //! of `mod-trade`; the timeline is in `mod-demo/src/templates/trade.rs`).
 
 use crate::invoices::documents::rows::InvoicePrice;
-use engine::core_catalogs::Unit;
-use engine::demo::{Demo, DemoPart, TaxDue, id_in, id_of};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TypedRow};
-use engine::vat::VatRate;
-use kernel::NetAmount;
+use module_sdk_ledger::core_catalogs::Unit;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue, id_in, id_of};
+use module_sdk_ledger::kernel::NetAmount;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Body, Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::VatRate;
 
 use super::{Late, kved, uktzed};
 use crate::invoices::documents::incoming_tax_adjustment::{
@@ -166,8 +166,9 @@ fn assets_invoice(demo: &mut Demo<'_, '_>, on: chrono::NaiveDate) -> Result<()> 
 /// The 28th: tax invoices by the first event (drafts reviewed: the car gets its УКТЗЕД), the
 /// incoming tax invoices of the receipts of the month (`vat.incoming`; a number of digits only,
 /// п. 6 Порядку № 1307: the goods `{m}05`, the goods of the shop of the same supplier `{m}04`,
-/// the rent `{m}`) and of the fixed assets, the VAT payable left for the top-up of СЕА. The corrections of the story (the car, the tea of March and September)
-/// are of the story year; the receipts of the volume suppliers are left to the volume part.
+/// the rent `{m}`) and of the fixed assets, the VAT payable left for the top-up of СЕА. The
+/// corrections of the story (the car, the tea of March and September) are of the story year; the
+/// receipts of the volume suppliers are left to the volume part.
 fn invoices(demo: &mut Demo<'_, '_>) -> Result<()> {
     let month = demo.month;
     let story_year = demo.year == demo.story_year();
@@ -175,32 +176,10 @@ fn invoices(demo: &mut Demo<'_, '_>) -> Result<()> {
     let tea = demo.r("item.tea")?;
     let generated = super::generated(demo)?;
     let pcs = demo.by_code(Unit::CODE, Unit::PCS.code())?;
-    let r = InvoiceRow::F;
     let mut posted = Vec::new();
     for mut draft in generated {
         if story_year {
-            edit_rows(&mut draft, |row| {
-                let code = row.read(r.uktzed)?;
-                if !code.is_none_or(|s| s.trim().is_empty()) {
-                    return Ok(row);
-                }
-                // The only shipment without an item is the sale of the car; its price is the amount
-                // of the row (one car).
-                let price = row
-                    .read(r.amount)?
-                    .and_then(|a| a.amount().unit_price(Qty::from_int(1)))
-                    .map(InvoicePrice::of_price);
-                Ok(Body::from_row(row)
-                    .set(
-                        r.description,
-                        "Автомобіль легковий Skoda Octavia, 2023 р. в., б/в".into(),
-                    )
-                    .set(r.uktzed, "8703239013".into())
-                    .set(r.unit, Ref::new(pcs))
-                    .set(r.qty, InvoiceQty::ONE)
-                    .set_or_null(r.price, price)
-                    .into_row())
-            })?;
+            edit_rows(&mut draft, |row| describe_car(row, pcs))?;
         }
         posted.push(demo.post_json(draft)?);
     }
@@ -209,18 +188,17 @@ fn invoices(demo: &mut Demo<'_, '_>) -> Result<()> {
         returned_tea(demo)?;
     }
     for receipt in &incoming {
-        let number = match Some(receipt.kind.as_str()) {
-            Some("rent") => month.to_string(),
-            Some("shop") => format!("{month}04"),
+        let number = match receipt.kind.as_str() {
+            "rent" => month.to_string(),
+            "shop" => format!("{month}04"),
             _ => format!("{month}05"),
         };
         let mut inv = super::incoming_invoice(demo, receipt.doc, d28, number, None, false)?;
-        let is_tea =
-            |row: &Row| -> Result<bool> { Ok(row.read(r.item)?.map(|i| i.id()) == Some(tea)) };
         if demo.once(3) {
             // The supplier's tax invoice has tea at 150.00 + VAT (the receipt was mistyped).
+            let r = InvoiceRow::F;
             edit_rows(&mut inv, |row| {
-                if !is_tea(&row)? {
+                if !is_item(&row, tea)? {
                     return Ok(row);
                 }
                 Ok(Body::from_row(row)
@@ -230,47 +208,7 @@ fn invoices(demo: &mut Demo<'_, '_>) -> Result<()> {
             })?;
         }
         if demo.once(9) && receipt.kind == "goods" {
-            // The 1 800.00 paid for the tea returned on 3 September is an advance with its own tax
-            // invoice (`returned_tea`), so the supplier's tax invoice of the supply is for the part
-            // above it, 241 800.00 (tea 250 kg × 150.00 net; п. 187.1 ПКУ).
-            inv["comment"] = json!(
-                "ПН постачальника — на перевищення поставки над авансом 1 800,00 з ПДВ (оплату повернутого 03.09 чаю зараховано в аванс, ПН № 903)"
-            );
-            // The «на підставі» fill gives every row its share of the part of the supply above the
-            // advance; the supplier's invoice of this story names the whole sugar and coffee and
-            // the rest of the tea (the advance was the returned tea).
-            let src = demo.call("doc.get", json!({"id": receipt.doc}))?;
-            // The quantity of an item received by the receipt (a document of trade, read as its
-            // JSON: the module does not see the structure).
-            let received = |item: Id| -> Option<Qty> {
-                src["tables"]["goods"]
-                    .as_array()?
-                    .iter()
-                    .find(|g| g["item"] == json!(item))
-                    .and_then(|g| g["qty"].as_str())
-                    // saturate: the demo database: a value the template itself wrote
-                    .and_then(|q| q.parse::<Qty>().ok())
-            };
-            edit_rows(&mut inv, |row| {
-                if is_tea(&row)? {
-                    return Ok(Body::from_row(row)
-                        .set(r.qty, InvoiceQty::of_qty(Qty::from_int(250)))
-                        .set(r.amount, net(37_500))
-                        .into_row());
-                }
-                let item = row.read(r.item)?;
-                let qty = item.and_then(|i| received(i.id()));
-                match (qty, row.read(r.price)?) {
-                    (Some(qty), Some(price)) => Ok(Body::from_row(row)
-                        .set(r.qty, InvoiceQty::of_qty(qty))
-                        .set(
-                            r.amount,
-                            NetAmount::from_amount(InvoiceQty::of_qty(qty).times(price)),
-                        )
-                        .into_row()),
-                    _ => Ok(row),
-                }
-            })?;
+            invoice_above_advance(demo, &mut inv, AnyDocRef(receipt.doc), tea)?;
         }
         let saved = demo.post_json(inv)?;
         if receipt.kind == "goods" {
@@ -280,6 +218,80 @@ fn invoices(demo: &mut Demo<'_, '_>) -> Result<()> {
     assets_invoice(demo, d28)?;
     super::leave_topup(demo)?;
     demo.put("vat.posted", posted)
+}
+
+fn is_item(row: &Row, item: Id) -> Result<bool> {
+    Ok(row.read(InvoiceRow::F.item)?.map(|i| i.id()) == Some(item))
+}
+
+/// Names the car in a row without a code: the only shipment without an item is the sale of the car;
+/// its price is the amount of the row (one car).
+fn describe_car(row: Row, pcs: Id) -> Result<Row> {
+    let r = InvoiceRow::F;
+    let code = row.read(r.uktzed)?;
+    if !code.is_none_or(|s| s.trim().is_empty()) {
+        return Ok(row);
+    }
+    let price = row
+        .read(r.amount)?
+        .and_then(|a| a.amount().unit_price(Qty::from_int(1)))
+        .map(InvoicePrice::of_price);
+    let car = "Автомобіль легковий Skoda Octavia, 2023 р. в., б/в".to_string();
+    Ok(Body::from_row(row)
+        .set(r.description, car)
+        .set(r.uktzed, "8703239013".into())
+        .set(r.unit, Ref::new(pcs))
+        .set(r.qty, InvoiceQty::ONE)
+        .set_or_null(r.price, price)
+        .into_row())
+}
+
+/// The 1 800.00 paid for the tea returned on 3 September is an advance with its own tax invoice
+/// (`returned_tea`), so the supplier's tax invoice of the supply is for the part above it,
+/// 241 800.00 (tea 250 kg × 150.00 net; п. 187.1 ПКУ).
+fn invoice_above_advance(
+    demo: &mut Demo<'_, '_>,
+    inv: &mut Value,
+    receipt: AnyDocRef,
+    tea: Id,
+) -> Result<()> {
+    inv["comment"] = json!(
+        "ПН постачальника — на перевищення поставки над авансом 1 800,00 з ПДВ (оплату повернутого 03.09 чаю зараховано в аванс, ПН № 903)"
+    );
+    // The «на підставі» fill gives every row its share of the part of the supply above the advance;
+    // the supplier's invoice of this story names the whole sugar and coffee and the rest of the tea
+    // (the advance was the returned tea).
+    let src = demo.call("doc.get", json!({"id": receipt.0}))?;
+    // The quantity of an item received by the receipt (a document of trade, read as its JSON: the
+    // module does not see the structure).
+    let received = |item: Id| -> Option<Qty> {
+        src["tables"]["goods"]
+            .as_array()?
+            .iter()
+            .find(|g| g["item"] == json!(item))
+            .and_then(|g| g["qty"].as_str())
+            // saturate: the demo database: a value the template itself wrote
+            .and_then(|q| q.parse::<Qty>().ok())
+    };
+    let r = InvoiceRow::F;
+    edit_rows(inv, |row| {
+        if is_item(&row, tea)? {
+            return Ok(Body::from_row(row)
+                .set(r.qty, InvoiceQty::of_qty(Qty::from_int(250)))
+                .set(r.amount, net(37_500))
+                .into_row());
+        }
+        let qty = row.read(r.item)?.and_then(|i| received(i.id()));
+        let (Some(qty), Some(price)) = (qty, row.read(r.price)?) else {
+            return Ok(row);
+        };
+        let qty = InvoiceQty::of_qty(qty);
+        let amount = NetAmount::from_amount(qty.times(price));
+        Ok(Body::from_row(row)
+            .set(r.qty, qty)
+            .set(r.amount, amount)
+            .into_row())
+    })
 }
 
 /// September: tea is returned to «Солодкий світ» on the 3rd (10 kg × 150.00 + VAT, paid in August;
@@ -311,7 +323,10 @@ fn returned_tea(demo: &mut Demo<'_, '_>) -> Result<()> {
     );
     let a = IncomingTaxAdjustmentHeader::F;
     let adjustment = Body::new()
-        .set(a.tax_invoice, engine::typed::Link::new(id_in(&august)?))
+        .set(
+            a.tax_invoice,
+            module_sdk_ledger::typed::Link::new(id_in(&august)?),
+        )
         .set(a.counterparty, Ref::new(cp))
         .set(a.contract, Ref::new(contract))
         .set(a.kind, AdjustmentKind::Decrease)

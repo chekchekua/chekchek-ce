@@ -24,7 +24,7 @@ import '../../../../core/ui/app_dialog/app_dialog.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/error_view/error_view.dart';
 import '../../../../core/ui/url_opener.dart';
-import '../../../routes.dart';
+import '../../../../core/routes.dart';
 
 /// The build of this client (`--dart-define=OBLIK_BUILD=…`, empty in
 /// development); tests override it.

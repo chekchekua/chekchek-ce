@@ -5,12 +5,12 @@
 //! the month end as with the volume off: the sales after the bakery's output (the parts of
 //! `mod-production`), the purchases before the payments of the cash part.
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::demo::{Demo, DemoPart, id_of};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::demo::{Demo, DemoPart, id_of};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 
 use super::{goods_row, one, service_row};
 use crate::documents::purchase_receipt::model::{
@@ -106,7 +106,7 @@ fn energy(demo: &mut Demo<'_, '_>) -> Result<()> {
             acc::OVERHEADS.account(),
             [
                 (ExpenseItem::CODE, utilities),
-                (engine::kinds::Division::CODE, shop),
+                (module_sdk_ledger::kinds::Division::CODE, shop),
             ],
         )?,
     );
@@ -122,7 +122,7 @@ fn energy(demo: &mut Demo<'_, '_>) -> Result<()> {
 }
 
 /// A receipt to pay in full (`payable.<role>`) and to get the supplier's tax invoice for
-/// ([`engine::demo::IncomingInvoice`]).
+/// ([`module_sdk_ledger::demo::IncomingInvoice`]).
 fn leave_payable(demo: &mut Demo<'_, '_>, role: &str, receipt: &Value) -> Result<()> {
     let id = id_of(receipt)?;
     demo.put(

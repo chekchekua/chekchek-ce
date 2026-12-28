@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/format/period.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
-import 'package:oblik/features/reports/report_logic.dart';
+import 'package:oblik/core/ui/report/report_logic.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';

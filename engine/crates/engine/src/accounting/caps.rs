@@ -50,6 +50,9 @@ pub enum Cap {
     /// An invoice for payment issued to a customer (рахунок на оплату): an offer to pay, not a
     /// primary document of a supply; a money receipt names the invoice it pays.
     InvoiceForPayment,
+    /// An invoice for payment received from a supplier (рахунок постачальника): no operation and no
+    /// entries; a money payment names the invoice it pays, a purchase is entered on its basis.
+    SupplierInvoiceForPayment,
     /// A money receipt with a settlement operation (from a customer, a loan, a refund …):
     /// `HolderKind::Bank` is a credit of a bank account by a payment instruction (Інструкція про
     /// безготівкові розрахунки, постанова НБУ від 29.07.2022 № 163 (unverified));
@@ -68,6 +71,12 @@ pub enum Cap {
     /// An offset of mutual claims (ст. 601 ЦКУ): a settlement in a non-money form, which a
     /// single tax payer may not use for goods, works and services (п. 291.6 ПКУ).
     DebtOffset,
+    /// A debt or an advance that passes between two contracts of one counterparty by an agreement
+    /// (ЦКУ ст. 604, 651): neither a payment nor a replacement of a party. Its `settlements`
+    /// movements count for the VAT first event only when marked
+    /// ([`crate::settlements::moved_with_first_event`]): a debt keeps the first event it had, while
+    /// a moved advance of a buyer is a refund and a new payment, events of their own.
+    BalanceMove,
     /// A report of a commission agent about the goods of the organization it sold (ЦКУ ст. 1022): its
     /// posting books the proceeds as a debt of the agent (`settlements`, the side of a customer) and
     /// takes the withheld fee off it. The whole proceeds are the income of the principal on the
@@ -101,6 +110,9 @@ pub enum Cap {
     /// declares the type's supply lines (`TypedDocDecl::<K: SupplyLines>::supply_lines`), so a
     /// disposal type without them does not compile.
     AssetDisposal(Seller),
+    /// A disposal of non-current assets to a buyer who pays for them. A disposal without a buyer
+    /// (a leased asset returned to the lessor) does not have it.
+    AssetSale,
     /// The opening balances of fixed and intangible assets (введення залишків: the card data, the
     /// cost, the depreciation and the tax base at the start of accounting), the target of a fixed
     /// asset migration from another program.
@@ -126,6 +138,12 @@ pub enum Cap {
     /// 198.6 ПКУ). The module of the type provides the input VAT rows (`engine::vat::input`); the
     /// header names the `counterparty` and the `contract`.
     VatInput,
+    /// An act of the services of a natural person under a civil-law contract (ЦКУ ст. 901). For a
+    /// nonresident performer and the place of supply in Ukraine it is the first event of the
+    /// recipient of the services (п. 180.2, 187.8, 208.2 ПКУ), the basis of a tax invoice of type
+    /// 14. Not [`Cap::VatFirstEvent`]: the party is a person, not a counterparty, so the module of
+    /// the type tells the services (`engine::vat::contractor`).
+    ContractorAct,
     /// Who sells the lines of the document. `Side::Customer`: the organization sells (a sale, a
     /// customer return, an adjustment of a sale, an invoice for payment: the base of a supply to a
     /// customer, п. 187.1, 192.1 ПКУ, so an export of goods bears the zero rate, пп. 195.1.1 ПКУ; a
@@ -170,6 +188,13 @@ pub enum Cap {
     /// (`FieldMeta::document_ref_with`, `CapRef<C>`: two types with it are error D05 of `build`),
     /// so only one type of the application declares it.
     GoodsReceipt,
+    /// A purchase of a service for goods received earlier (НП(С)БО 9 п. 9, «транспортно-заготівельні
+    /// витрати»: carriage, forwarding, insurance): its rows name the goods whose cost the service
+    /// joins, not what is bought. The service is the document itself: `totals.amount` is its price
+    /// without VAT in the currency of the contract, and its header names the kind of the service and
+    /// its place of supply ([`crate::vat::ServiceHeader`]). The recipient of such
+    /// a service of a nonresident draws up the tax invoice of type 14 on it (п. 208.2 ПКУ).
+    ServicesOnGoods,
     /// A sale of goods by the seller's primary document (видаткова накладна; ст. 9 Закону
     /// № 996-XIV): the sale that a free transfer of bonus goods to the buyer names, so that its
     /// bonus row joins the tax invoice of that sale (Порядок № 1307 п. 15; п. 201.7 ПКУ). Narrower
@@ -190,6 +215,18 @@ pub enum Cap {
     /// [`crate::movable_sale::entries`]; the core reads these purchases for the 4ДФ (ознака 105)
     /// and the rule `engine.person_sale_tax_withheld`.
     PersonPropertyPurchase,
+    /// The count of a cash desk (Положення НБУ № 148 розд. IV п. 46: the surplus found is received
+    /// into the desk, the shortage is written off): a cash order is entered «на підставі» it. Its
+    /// header holds [`crate::cash::CashCountView`].
+    CashCount,
+    /// The hours of the employees by cost object: the ground on which the closing shares the labour
+    /// costs (НП(С)БО 16 п. 11, 13), read through the port
+    /// [`LaborHours`](crate::ports::LaborHours). The closing refers the accountant to it.
+    LaborHours,
+    /// A hire of an employee (наказ про прийняття на роботу, ст. 24 КЗпП): from its start date the
+    /// person is in labour relations, whose number limits the group of a single tax payer (п. 291.4
+    /// ПКУ).
+    Hire,
     /// A tax invoice (податкова накладна, п. 201.1 ПКУ; Порядок заповнення № 1307):
     /// `Side::Customer` is one the organization draws up and registers in ЄРПН itself, as the
     /// seller (п. 201.1, 201.10 ПКУ), on a supply below the minimum base (тип причини 15, п. 188.1)
@@ -321,32 +358,40 @@ impl Cap {
             Cap::VatAdjustment(Side::Customer) => "VAT_ADJUSTMENT_CUSTOMER",
             Cap::VatAdjustment(Side::Supplier) => "VAT_ADJUSTMENT_SUPPLIER",
             Cap::InvoiceForPayment => "INVOICE_FOR_PAYMENT",
+            Cap::SupplierInvoiceForPayment => "SUPPLIER_INVOICE_FOR_PAYMENT",
             Cap::MoneyReceipt(HolderKind::Bank) => "MONEY_RECEIPT_BANK",
             Cap::MoneyReceipt(HolderKind::Cash) => "MONEY_RECEIPT_CASH",
             Cap::MoneyPayment(HolderKind::Bank) => "MONEY_PAYMENT_BANK",
             Cap::MoneyPayment(HolderKind::Cash) => "MONEY_PAYMENT_CASH",
             Cap::CurrencyExchange => "CURRENCY_EXCHANGE",
             Cap::DebtOffset => "DEBT_OFFSET",
+            Cap::BalanceMove => "BALANCE_MOVE",
             Cap::AgentSale => "AGENT_SALE",
             Cap::PartyChange(ChangeBasis::Agreement) => "PARTY_CHANGE_AGREEMENT",
             Cap::PartyChange(ChangeBasis::Succession) => "PARTY_CHANGE_SUCCESSION",
             Cap::CustomsImport => "CUSTOMS_IMPORT",
             Cap::RetailDailyReport => "RETAIL_DAILY_REPORT",
             Cap::AssetDisposal(_) => "ASSET_DISPOSAL",
+            Cap::AssetSale => "ASSET_SALE",
             Cap::AssetOpening => "ASSET_OPENING",
             Cap::AssetAcquisition => "ASSET_ACQUISITION",
             Cap::AdvanceReport => "ADVANCE_REPORT",
             Cap::SalaryPayout => "SALARY_PAYOUT",
             Cap::VatInput => "VAT_INPUT",
+            Cap::ContractorAct => "CONTRACTOR_ACT",
             Cap::VatSide(VatSide(Side::Customer)) => "VAT_SIDE_CUSTOMER",
             Cap::VatSide(VatSide(Side::Supplier)) => "VAT_SIDE_SUPPLIER",
             Cap::ContinuousNumbering => "CONTINUOUS_NUMBERING",
             Cap::DividendsAccrual => "DIVIDENDS_ACCRUAL",
             Cap::StoreReceipt => "STORE_RECEIPT",
             Cap::GoodsReceipt => "GOODS_RECEIPT",
+            Cap::ServicesOnGoods => "SERVICES_ON_GOODS",
             Cap::GoodsSale => "GOODS_SALE",
             Cap::NaturalLossNorms => "NATURAL_LOSS_NORMS",
             Cap::PersonPropertyPurchase => "PERSON_PROPERTY_PURCHASE",
+            Cap::CashCount => "CASH_COUNT",
+            Cap::LaborHours => "LABOR_HOURS",
+            Cap::Hire => "HIRE",
             Cap::TaxInvoice(Side::Customer) => "TAX_INVOICE_CUSTOMER",
             Cap::TaxInvoice(Side::Supplier) => "TAX_INVOICE_SUPPLIER",
             Cap::SingleTaxOpening => "SINGLE_TAX_OPENING",
@@ -400,8 +445,14 @@ pub fn is_money_payment(app: &App, doc_type: &str) -> bool {
 pub mod refs {
     use super::{Cap, HolderKind, Side};
     use crate::accounting::cash::{
-        BankHolderView, CashHolderView, DealView, MoneyDocView, PaidDealView,
+        BankHolderView, CashCountView, CashHolderView, DealView, MoneyDocView, PaidDealView,
     };
+    use crate::accounting::people::HireView;
+
+    crate::cap_kind!(
+        /// A document with [`Cap::Hire`](super::Cap): who is hired and from when.
+        pub HireDoc = Cap::Hire, view = HireView
+    );
 
     crate::cap_kind!(
         /// A document with [`Cap::VatFirstEvent(Side::Customer)`](super::Cap).
@@ -426,6 +477,10 @@ pub mod refs {
     crate::cap_kind!(
         /// A document with [`Cap::SupplyReturn(Side::Supplier)`](super::Cap).
         pub SupplyReturnSupplier = Cap::SupplyReturn(Side::Supplier)
+    );
+    crate::cap_kind!(
+        /// A document with [`Cap::SupplyPriceChange(Side::Customer)`](super::Cap).
+        pub SupplyPriceChangeCustomer = Cap::SupplyPriceChange(Side::Customer)
     );
     crate::cap_kind!(
         /// A document with [`Cap::VatAdjustment(Side::Customer)`](super::Cap).
@@ -458,6 +513,10 @@ pub mod refs {
     crate::cap_kind!(
         /// A document with [`Cap::DebtOffset`](super::Cap).
         pub DebtOffset = Cap::DebtOffset
+    );
+    crate::cap_kind!(
+        /// A document with [`Cap::BalanceMove`](super::Cap).
+        pub BalanceMove = Cap::BalanceMove
     );
     crate::cap_kind!(
         /// A document with [`Cap::AgentSale`](super::Cap).
@@ -502,6 +561,10 @@ pub mod refs {
     crate::cap_kind!(
         /// A document with [`Cap::VatInput`](super::Cap).
         pub VatInput = Cap::VatInput
+    );
+    crate::cap_kind!(
+        /// A document with [`Cap::ContractorAct`](super::Cap).
+        pub ContractorAct = Cap::ContractorAct
     );
     crate::cap_kind!(
         /// A document with [`Cap::VatSide(Side::Customer)`](super::Cap).
@@ -596,7 +659,34 @@ pub mod refs {
         optional = [bank_account]
     );
 
+    crate::cap_kind!(
+        /// A return of a customer, whose money is given back «на підставі» it, through
+        /// [`PaidDealView`].
+        pub SupplyReturnCustomerPaid = Cap::SupplyReturn(Side::Customer), view = PaidDealView,
+        optional = [bank_account]
+    );
+    crate::cap_kind!(
+        /// A return to the supplier, who gives the money back «на підставі» it, through
+        /// [`PaidDealView`].
+        pub SupplyReturnSupplierPaid = Cap::SupplyReturn(Side::Supplier), view = PaidDealView,
+        optional = [bank_account]
+    );
+    crate::cap_kind!(
+        /// A sale of non-current assets, paid by the buyer «на підставі» it, through
+        /// [`PaidDealView`].
+        pub AssetSalePaid = Cap::AssetSale, view = PaidDealView,
+        optional = [bank_account]
+    );
+
     // The deal party and the contract ([`DealView`]).
+    crate::cap_kind!(
+        /// A bank payment through [`DealView`] (the incoming tax invoice «на підставі» an advance).
+        pub MoneyPaymentBankDeal = Cap::MoneyPayment(HolderKind::Bank), view = DealView
+    );
+    crate::cap_kind!(
+        /// A cash payment through [`DealView`] (the incoming tax invoice «на підставі» an advance).
+        pub MoneyPaymentCashDeal = Cap::MoneyPayment(HolderKind::Cash), view = DealView
+    );
     crate::cap_kind!(
         /// A purchase through [`DealView`] (the incoming tax invoice «на підставі» it).
         pub SupplySupplierDeal = Cap::Supply(Side::Supplier), view = DealView
@@ -629,6 +719,11 @@ pub mod refs {
         /// «на підставі» it).
         pub VatInputDeal = Cap::VatInput, view = DealView
     );
+    crate::cap_kind!(
+        /// The count of a cash desk through [`CashCountView`]: the desk, the surplus and the
+        /// shortage (a cash order is entered «на підставі» it).
+        pub CashCount = Cap::CashCount, view = CashCountView
+    );
 }
 
 /// Registers the core markers that have a view: `App::build` checks that every document type with a
@@ -636,7 +731,7 @@ pub mod refs {
 /// that of a type's errors: the money documents (each with its holder), the deal a payment settles,
 /// the deal of the VAT.
 pub(crate) fn register_views(app: &mut CoreBuilder<'_>) {
-    use crate::kinds::InvoiceForPaymentPaid;
+    use crate::kinds::{InvoiceForPaymentPaid, SupplierInvoicePaid};
     use refs::*;
     app.cap_view::<MoneyReceiptBankDoc>()
         .cap_view::<MoneyReceiptBankHolder>()
@@ -647,15 +742,22 @@ pub(crate) fn register_views(app: &mut CoreBuilder<'_>) {
         .cap_view::<MoneyPaymentCashDoc>()
         .cap_view::<MoneyPaymentCashHolder>()
         .cap_view::<InvoiceForPaymentPaid>()
+        .cap_view::<SupplierInvoicePaid>()
         .cap_view::<SupplyCustomerPaid>()
         .cap_view::<SupplySupplierPaid>()
+        .cap_view::<SupplyReturnCustomerPaid>()
+        .cap_view::<SupplyReturnSupplierPaid>()
+        .cap_view::<AssetSalePaid>()
+        .cap_view::<MoneyPaymentBankDeal>()
+        .cap_view::<MoneyPaymentCashDeal>()
         .cap_view::<SupplySupplierDeal>()
         .cap_view::<SupplyReturnCustomerDeal>()
         .cap_view::<SupplyReturnSupplierDeal>()
         .cap_view::<SupplyPriceChangeSupplierDeal>()
         .cap_view::<VatFirstEventCustomerDeal>()
         .cap_view::<VatFirstEventSupplierDeal>()
-        .cap_view::<VatInputDeal>();
+        .cap_view::<VatInputDeal>()
+        .cap_view::<CashCount>();
 }
 
 #[cfg(test)]
@@ -676,32 +778,39 @@ mod tests {
             Cap::VatAdjustment(Side::Customer),
             Cap::VatAdjustment(Side::Supplier),
             Cap::InvoiceForPayment,
+            Cap::SupplierInvoiceForPayment,
             Cap::MoneyReceipt(HolderKind::Bank),
             Cap::MoneyReceipt(HolderKind::Cash),
             Cap::MoneyPayment(HolderKind::Bank),
             Cap::MoneyPayment(HolderKind::Cash),
             Cap::CurrencyExchange,
             Cap::DebtOffset,
+            Cap::BalanceMove,
             Cap::AgentSale,
             Cap::PartyChange(ChangeBasis::Agreement),
             Cap::PartyChange(ChangeBasis::Succession),
             Cap::CustomsImport,
             Cap::RetailDailyReport,
             Cap::AssetDisposal(Seller(())),
+            Cap::AssetSale,
             Cap::AssetOpening,
             Cap::AssetAcquisition,
             Cap::AdvanceReport,
             Cap::SalaryPayout,
             Cap::VatInput,
+            Cap::ContractorAct,
             Cap::VatSide(VatSide::CUSTOMER),
             Cap::VatSide(VatSide::SUPPLIER),
             Cap::ContinuousNumbering,
             Cap::DividendsAccrual,
             Cap::StoreReceipt,
             Cap::GoodsReceipt,
+            Cap::ServicesOnGoods,
             Cap::GoodsSale,
             Cap::NaturalLossNorms,
             Cap::PersonPropertyPurchase,
+            Cap::CashCount,
+            Cap::LaborHours,
             Cap::TaxInvoice(Side::Customer),
             Cap::TaxInvoice(Side::Supplier),
             Cap::SingleTaxOpening,

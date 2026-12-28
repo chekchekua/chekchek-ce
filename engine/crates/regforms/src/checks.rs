@@ -203,104 +203,113 @@ impl Parser {
             Some(Tok::Ident(name)) => {
                 self.pos += 1;
                 if self.eat(&Tok::LParen) {
-                    let f = name.to_ascii_lowercase();
-                    if f == "sum" {
-                        let Some(Tok::Ident(first)) = self.peek().cloned() else {
-                            return Err("sum() приймає поле-колонку".into());
-                        };
-                        self.pos += 1;
-                        let (code, tag) = self.reference(first)?;
-                        if !self.eat(&Tok::RParen) {
-                            return Err("бракує «)» після sum(…)".into());
-                        }
-                        return Ok(Expr::Sum(code, tag));
-                    }
-                    if f == "sumexcept" {
-                        let Some(Tok::Ident(first)) = self.peek().cloned() else {
-                            return Err("sumexcept() приймає поле-колонку".into());
-                        };
-                        self.pos += 1;
-                        let (code, tag) = self.reference(first)?;
-                        let key = match (self.eat(&Tok::Comma), self.peek().cloned()) {
-                            (true, Some(Tok::Ident(k))) => {
-                                self.pos += 1;
-                                k
-                            }
-                            _ => return Err("sumexcept(…): другим має бути колонка-ключ".into()),
-                        };
-                        let mut values = Vec::new();
-                        while self.eat(&Tok::Comma) {
-                            match self.peek().cloned() {
-                                Some(Tok::Num(n)) => {
-                                    self.pos += 1;
-                                    values.push(n);
-                                }
-                                _ => return Err("sumexcept(…): значення ключа — числа".into()),
-                            }
-                        }
-                        if values.is_empty() || !self.eat(&Tok::RParen) {
-                            return Err(
-                                "sumexcept(колонка, ключ, значення…) — бракує значень або «)»"
-                                    .into(),
-                            );
-                        }
-                        return Ok(Expr::SumExcept(code, tag, key, values));
-                    }
-                    if f == "sumsigned" {
-                        let Some(Tok::Ident(first)) = self.peek().cloned() else {
-                            return Err("sumsigned() приймає поле-колонку".into());
-                        };
-                        self.pos += 1;
-                        let (code, tag) = self.reference(first)?;
-                        let mark = self.column_after_comma()?;
-                        if self.eat(&Tok::RParen) {
-                            return Ok(Expr::SumSigned(code, tag, mark, None));
-                        }
-                        let key = self.column_after_comma()?;
-                        let mut values = Vec::new();
-                        while self.eat(&Tok::Comma) {
-                            match self.peek().cloned() {
-                                Some(Tok::Num(n)) => {
-                                    self.pos += 1;
-                                    values.push(n);
-                                }
-                                _ => return Err("sumsigned(…): значення ключа — числа".into()),
-                            }
-                        }
-                        if values.is_empty() || !self.eat(&Tok::RParen) {
-                            return Err(
-                                "sumsigned(колонка, ознака, ключ, значення…) — бракує значень або «)»"
-                                    .into(),
-                            );
-                        }
-                        return Ok(Expr::SumSigned(code, tag, mark, Some((key, values))));
-                    }
-                    if !matches!(f.as_str(), "abs" | "max" | "min" | "round") {
-                        return Err(format!("невідома функція «{name}»"));
-                    }
-                    let mut args = vec![self.expr()?];
-                    while self.eat(&Tok::Comma) {
-                        args.push(self.expr()?);
-                    }
-                    if !self.eat(&Tok::RParen) {
-                        return Err(format!("бракує «)» після {name}(…)"));
-                    }
-                    let ok = match f.as_str() {
-                        "abs" => args.len() == 1,
-                        "round" => (1..=2).contains(&args.len()),
-                        _ => !args.is_empty(),
-                    };
-                    if !ok {
-                        return Err(format!("неправильна кількість аргументів {name}(…)"));
-                    }
-                    Ok(Expr::Call(f, args))
-                } else {
-                    let (code, tag) = self.reference(name)?;
-                    Ok(Expr::Field(code, tag))
+                    return self.call(&name);
                 }
+                let (code, tag) = self.reference(name)?;
+                Ok(Expr::Field(code, tag))
             }
             other => Err(format!("неочікуваний елемент виразу: {other:?}")),
         }
+    }
+
+    /// A function after its name and `(`.
+    fn call(&mut self, name: &str) -> Result<Expr, String> {
+        let f = name.to_ascii_lowercase();
+        match f.as_str() {
+            "sum" => {
+                let (code, tag) = self.summed_column("sum")?;
+                if !self.eat(&Tok::RParen) {
+                    return Err("бракує «)» після sum(…)".into());
+                }
+                Ok(Expr::Sum(code, tag))
+            }
+            "sumexcept" => self.sum_except(),
+            "sumsigned" => self.sum_signed(),
+            "abs" | "max" | "min" | "round" => {
+                let args = self.arguments(name)?;
+                let ok = match f.as_str() {
+                    "abs" => args.len() == 1,
+                    "round" => (1..=2).contains(&args.len()),
+                    _ => !args.is_empty(),
+                };
+                if !ok {
+                    return Err(format!("неправильна кількість аргументів {name}(…)"));
+                }
+                Ok(Expr::Call(f, args))
+            }
+            _ => Err(format!("невідома функція «{name}»")),
+        }
+    }
+
+    /// The rest of `sumexcept(code.tag, key, v…)`.
+    fn sum_except(&mut self) -> Result<Expr, String> {
+        let (code, tag) = self.summed_column("sumexcept")?;
+        let key = match (self.eat(&Tok::Comma), self.peek().cloned()) {
+            (true, Some(Tok::Ident(k))) => {
+                self.pos += 1;
+                k
+            }
+            _ => return Err("sumexcept(…): другим має бути колонка-ключ".into()),
+        };
+        let values = self.key_values("sumexcept")?;
+        if values.is_empty() || !self.eat(&Tok::RParen) {
+            return Err("sumexcept(колонка, ключ, значення…) — бракує значень або «)»".into());
+        }
+        Ok(Expr::SumExcept(code, tag, key, values))
+    }
+
+    /// The rest of `sumsigned(code.tag, mark[, key, v…])`.
+    fn sum_signed(&mut self) -> Result<Expr, String> {
+        let (code, tag) = self.summed_column("sumsigned")?;
+        let mark = self.column_after_comma()?;
+        if self.eat(&Tok::RParen) {
+            return Ok(Expr::SumSigned(code, tag, mark, None));
+        }
+
+        let key = self.column_after_comma()?;
+        let values = self.key_values("sumsigned")?;
+        if values.is_empty() || !self.eat(&Tok::RParen) {
+            return Err(
+                "sumsigned(колонка, ознака, ключ, значення…) — бракує значень або «)»".into(),
+            );
+        }
+        Ok(Expr::SumSigned(code, tag, mark, Some((key, values))))
+    }
+
+    /// The column that the function `f` totals.
+    fn summed_column(&mut self, f: &str) -> Result<(Option<String>, String), String> {
+        let Some(Tok::Ident(first)) = self.peek().cloned() else {
+            return Err(format!("{f}() приймає поле-колонку"));
+        };
+        self.pos += 1;
+        self.reference(first)
+    }
+
+    /// `, v, v…` — the values of the key column of the function `f`.
+    fn key_values(&mut self, f: &str) -> Result<Keys, String> {
+        let mut values = Vec::new();
+        while self.eat(&Tok::Comma) {
+            match self.peek().cloned() {
+                Some(Tok::Num(n)) => {
+                    self.pos += 1;
+                    values.push(n);
+                }
+                _ => return Err(format!("{f}(…): значення ключа — числа")),
+            }
+        }
+        Ok(values)
+    }
+
+    /// The expressions up to the closing `)` of the function `name`.
+    fn arguments(&mut self, name: &str) -> Result<Vec<Expr>, String> {
+        let mut args = vec![self.expr()?];
+        while self.eat(&Tok::Comma) {
+            args.push(self.expr()?);
+        }
+        if !self.eat(&Tok::RParen) {
+            return Err(format!("бракує «)» після {name}(…)"));
+        }
+        Ok(args)
     }
 }
 

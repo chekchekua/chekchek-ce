@@ -5,11 +5,11 @@
 //! not declared here.
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldEnum, Ref};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum, Ref};
 
 use super::Vacation;
 use super::rights::VacationPartRow;
@@ -17,7 +17,7 @@ use crate::hr::model::catalogs::employee::VacationRightKind;
 use crate::hr::model::choice::works_on;
 use crate::hr::queries::employment::{AbsenceKind, vacation_absence_kind};
 
-engine::typed_document!(Vacation => header = VacationHeader, tables = VacationTables);
+module_sdk_ledger::typed_document!(Vacation => header = VacationHeader, tables = VacationTables);
 
 /// The kind of a vacation (Закон «Про відпустки»): the values of
 /// [`super::VACATION_KINDS`], in its order.
@@ -452,7 +452,8 @@ pub struct VacationHeader {
     pub work_year_to: Option<NaiveDate>,
     #[field(
         label = "Документ-підстава",
-        hint = "Заява, довідка-виклик",
+        was_comment,
+        hint = "Заява, довідка-виклик. Друкується в наказі; коментар документа в наказ не потрапляє",
         facet = "Підстава"
     )]
     pub basis_doc: Option<String>,
@@ -480,7 +481,7 @@ pub struct VacationTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {

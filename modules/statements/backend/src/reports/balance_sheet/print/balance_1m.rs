@@ -11,7 +11,7 @@
 //! грн for form 1), rounded by algorithm R, so every printed total equals the sum of its printed
 //! lines and the assets equal the equity and liabilities.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::edition::Framework;
 use crate::print::common::statement_header;

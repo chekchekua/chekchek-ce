@@ -1,11 +1,11 @@
-//! `engine::ports::WagePayments`: the months of an organization's posted «Виплата зарплати» on a
-//! date. A month is the document's «За місяць» (the wages of the month, its first half, or the debt
-//! of an earlier month); otherwise it is the month of the payment (vacation pay, a fee paid without
-//! a month). The tax payment of the same day names this period (наказ Мінфіну № 148, розд. II п. 2,
-//! приклад 4).
+//! `module_sdk_ledger::ports::WagePayments`: the months of an organization's posted «Виплата
+//! зарплати» on a date. A month is the document's «За місяць» (the wages of the month, its first
+//! half, or the debt of an earlier month); otherwise it is the month of the payment (vacation pay,
+//! a fee paid without a month). The tax payment of the same day names this period (наказ Мінфіну №
+//! 148, розд. II п. 2, приклад 4).
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::payroll::PAYMENT_DOC;
 use crate::payroll::SalaryPaymentHeader;
@@ -13,10 +13,10 @@ use crate::payroll::SalaryPaymentHeader;
 /// The provider of the port.
 pub struct WagePaymentsPort;
 
-impl engine::ports::WagePayments for WagePaymentsPort {
+impl module_sdk_ledger::ports::WagePayments for WagePaymentsPort {
     fn months_paid_on(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         date: Date,
     ) -> Result<Vec<Period>> {

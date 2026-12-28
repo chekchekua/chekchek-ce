@@ -14,26 +14,30 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use kernel::Exact;
-use regforms::FormData;
-use regforms::journal::Submission;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::journal::{self, Submission};
+use module_sdk_ledger::xml::{self, FormData};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 
+use crate::model::rates::ua_date;
 use crate::vat_return::documents::vat_correction::{CarryMode, CorrectionFigures};
-use crate::vat_return::domain::lines::{L20_2, LINES, Line, LineRef};
+use crate::vat_return::domain::lines::{L9, L17, L20_2, LINES, Line, LineRef};
 
 /// Main forms of the VAT return (legal entity, individual).
-pub const DECLARATION_FORMS: &[&str] = &["J0200126", "F0200126"];
+pub const DECLARATION_FORMS: &[&str] = module_sdk_ledger::xml::filing::VAT_RETURNS;
 /// Main forms of the clarifying calculation.
 pub const CORRECTION_FORMS: &[&str] = &["J0217026", "F0217026"];
 /// Д1, Д2, Д3 of both kinds of payers.
 pub const D1_FORMS: &[&str] = &["J0200526", "F0200426"];
 pub const D2_FORMS: &[&str] = &["J0215226", "F0215226"];
 pub const D3_FORMS: &[&str] = &["J0299826", "F0299826"];
+/// Д4 and Д5 of both kinds of payers.
+pub const D4_FORMS: &[&str] = &["J0299326", "F0299326"];
+pub const D5_FORMS: &[&str] = &["J0215726", "F0215726"];
 
 /// What a revision comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -84,7 +88,7 @@ fn lines_of_main(
             Source::Declaration => Cow::Borrowed(tag),
             Source::Correction => clarified_tag(tag),
         };
-        Ok(match regforms::filed::number(main, &tag)? {
+        Ok(match xml::filed::number(main, &tag)? {
             Some(d) => Amount::new(d.decimal()),
             None => Amount::ZERO,
         })
@@ -121,30 +125,100 @@ impl Revision {
     /// «Декларація за вересень 2026, подана 20.10.2026» / «уточнюючий розрахунок УР-000001 від
     /// 05.11.2026»: the accountant knows a return by its period and date, not by its file name
     /// (which the «Подання» journal has).
-    pub fn describe(&self, ctx: &dyn engine::BoundedReads) -> Result<String> {
-        let filed = |what: &str| {
-            format!(
-                "{what} {}",
-                crate::model::rates::ua_date(self.submission.d_fill)
-            )
-        };
+    pub fn describe(&self, ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<String> {
+        let filed = |what: &str| format!("{what} {}", ua_date(self.submission.d_fill));
         let document = match (self.source, self.document) {
             (Source::Correction, Some(id)) => ctx.document_opt(&id)?,
             _ => None,
         };
         let period = self.period.label_ua();
         Ok(match (self.source, document) {
-            (_, Some(d)) => format!(
-                "уточнюючий розрахунок {} від {}",
-                d.number,
-                crate::model::rates::ua_date(d.date)
-            ),
+            (_, Some(d)) => format!("уточнюючий розрахунок {} від {}", d.number, ua_date(d.date)),
             (Source::Correction, None) => {
                 filed(&format!("уточнюючий розрахунок за {period}, поданий"))
             }
             (Source::Declaration, None) => filed(&format!("декларація за {period}, подана")),
         })
     }
+}
+
+/// The exported main files of `org` with one of the `forms`, not rejected, newest first.
+fn main_files(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    forms: &[&str],
+) -> Result<Vec<Submission>> {
+    let filter = journal::Filter {
+        org: Some(*org),
+        main_only: true,
+        is_filed: true,
+        ..Default::default()
+    };
+    let mut files = journal::list(ctx, &filter)?;
+    files.retain(|s| forms.contains(&s.form.as_str()));
+    Ok(files)
+}
+
+/// The main file of a package read back alone, without its annexes.
+fn main_of_package(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    main: Submission,
+    source: Source,
+) -> Result<Option<Revision>> {
+    let Some(bytes) = journal::file_bytes(ctx, &main)? else {
+        return Ok(None);
+    };
+    let damaged =
+        |e: String| Error::internal(format!("файл журналу подань {}: {e}", main.file_name));
+    let data = xml::filed::read_form(&main.form, &bytes).map_err(damaged)?;
+    let period = period_of_main(&main, &data, source).map_err(damaged)?;
+    let lines = lines_of_main(&data, source).map_err(damaged)?;
+    Ok(Some(Revision {
+        source,
+        period,
+        document: main.doc_id,
+        submission: main,
+        carry_mode: None,
+        lines,
+        annexes: Vec::new(),
+    }))
+}
+
+/// The latest return filed for the month `period`, as it was before any clarifying calculation. It reads one
+/// file, not the whole journal as [`Filed::load`] does.
+pub fn return_alone(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    period: Period,
+) -> Result<Option<Revision>> {
+    let latest = main_files(ctx, org, DECLARATION_FORMS)?
+        .into_iter()
+        .find(|s| s.period == xml::ReportPeriod::month(period));
+    match latest {
+        Some(main) => main_of_package(ctx, main, Source::Declaration),
+        None => Ok(None),
+    }
+}
+
+/// Whether the latest clarifying calculation of the return of `period` leaves nothing in it: neither
+/// liabilities (line 9) nor credit (line 17).
+pub fn corrected_to_zero(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    period: Period,
+) -> Result<bool> {
+    for main in main_files(ctx, org, CORRECTION_FORMS)? {
+        // A calculation covers a month earlier than the one it is filed in.
+        if main.period.end() <= period {
+            continue;
+        }
+        if let Some(calculation) = main_of_package(ctx, main, Source::Correction)?
+            && calculation.period == period
+        {
+            return Ok(calculation.vat(&L9).is_zero() && calculation.vat(&L17).is_zero());
+        }
+    }
+    Ok(false)
 }
 
 /// Every filed package of an organization, in export order.
@@ -164,7 +238,7 @@ fn period_of_main(
         Source::Declaration => Ok(s.period.end()),
         Source::Correction => {
             let part = |tag: &str| -> std::result::Result<Exact, String> {
-                regforms::filed::number(data, tag)?.ok_or_else(|| {
+                xml::filed::number(data, tag)?.ok_or_else(|| {
                     format!(
                         "у файлі {} немає періоду, що уточнюється ({tag})",
                         data.code
@@ -192,18 +266,18 @@ impl Filed {
     /// Reads the journal. `before_document`: only the packages exported before the first
     /// package of that clarifying calculation (what it clarifies, without itself and later ones).
     pub fn load(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         before_document: Option<AnyDocRef>,
     ) -> Result<Filed> {
         // An application without the journal of submissions (the `regforms` module) has filed
         // nothing.
-        if !regforms::in_app(ctx.app()) {
+        if !module_sdk_ledger::xml::in_app(ctx.app()) {
             return Ok(Filed::default());
         }
         let mut forms: Vec<&str> = DECLARATION_FORMS.to_vec();
         forms.extend_from_slice(CORRECTION_FORMS);
-        let packages = regforms::journal::filed_packages(ctx, org, &forms)?;
+        let packages = journal::filed_packages(ctx, org, &forms)?;
         let mut revisions = Vec::new();
         for files in packages {
             let Some((main_sub, main_bytes)) = files.first() else {
@@ -220,14 +294,14 @@ impl Filed {
             let damaged = |e: String| {
                 Error::internal(format!("файл журналу подань {}: {e}", main_sub.file_name))
             };
-            let main = regforms::filed::read_form(&main_sub.form, main_bytes).map_err(damaged)?;
+            let main = xml::filed::read_form(&main_sub.form, main_bytes).map_err(damaged)?;
             let period = period_of_main(main_sub, &main, source).map_err(damaged)?;
             let lines = lines_of_main(&main, source).map_err(damaged)?;
             let mut annexes = Vec::new();
             for (s, b) in files.iter().skip(1) {
-                if s.role == regforms::Role::Annex {
+                if s.role == xml::Role::Annex {
                     annexes.push(
-                        regforms::filed::read_form(&s.form, b)
+                        xml::filed::read_form(&s.form, b)
                             .map_err(|e| Error::internal(format!("файл журналу подань: {e}")))?,
                     );
                 }
@@ -314,8 +388,8 @@ impl Filed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vat_return::domain::lines::{L15, L17};
-    use regforms::FieldValue;
+    use crate::vat_return::domain::lines::L15;
+    use module_sdk_ledger::xml::FieldValue;
 
     fn form(code: &str, values: &[(&str, &str)]) -> FormData {
         let mut d = FormData::new(code);

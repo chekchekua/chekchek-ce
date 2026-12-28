@@ -1,0 +1,47 @@
+# The zone `mod-statements` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/statements/backend/src/domain/eps.rs 6
+modules/statements/backend/src/domain/formulas.rs 1
+modules/statements/backend/src/domain/table.rs 2
+modules/statements/backend/src/extensions/loan_use.rs 1
+modules/statements/backend/src/extensions/organization.rs 1
+modules/statements/backend/src/model/edition.rs 2
+modules/statements/backend/src/model/policy.rs 1
+modules/statements/backend/src/print/common.rs 4
+modules/statements/backend/src/queries/cash_flow.rs 5
+modules/statements/backend/src/queries/cash_flow/direct.rs 1
+modules/statements/backend/src/queries/cash_flow/indirect.rs 2
+modules/statements/backend/src/queries/category.rs 1
+modules/statements/backend/src/queries/compute.rs 3
+modules/statements/backend/src/queries/notes.rs 1
+modules/statements/backend/src/queries/package.rs 1
+modules/statements/backend/src/queries/run.rs 5
+modules/statements/backend/src/queries/run/comparatives.rs 2
+modules/statements/backend/src/queries/run/helpers.rs 1
+modules/statements/backend/src/queries/store.rs 1
+modules/statements/backend/src/queries/survey/attrs.rs 8
+modules/statements/backend/src/queries/survey/compute.rs 3
+modules/statements/backend/src/queries/survey/compute/social.rs 3
+modules/statements/backend/src/queries/survey/edition.rs 3
+modules/statements/backend/src/queries/survey/form.rs 2
+modules/statements/backend/src/queries/survey/form/activities.rs 2
+modules/statements/backend/src/queries/survey/form/assets.rs 5
+modules/statements/backend/src/queries/survey/form/figures.rs 2
+modules/statements/backend/src/queries/survey/nace.rs 2
+modules/statements/backend/src/queries/survey/rounding.rs 5
+modules/statements/backend/src/queries/survey/workers.rs 5
+modules/statements/backend/src/queries/view.rs 1
+modules/statements/backend/src/regforms/import.rs 1
+modules/statements/backend/src/regforms/s0400124.rs 2
+modules/statements/backend/src/reports/balance_sheet/mod.rs 1
+modules/statements/backend/src/reports/common.rs 3
+modules/statements/backend/src/reports/enterprise_survey/mod.rs 7
+modules/statements/backend/src/reports/statement_notes/mod.rs 1
+modules/statements/backend/src/rules/invariants/package_rules.rs 1
+modules/statements/backend/src/usecases/approve.rs 1
+modules/statements/backend/src/usecases/category_set.rs 2
+modules/statements/backend/src/usecases/comparatives_set.rs 1
+modules/statements/backend/src/usecases/manual_line_set.rs 1
+modules/statements/backend/src/usecases/rounding_adjustment_set.rs 1
+modules/statements/backend/src/usecases/share_events_set.rs 3

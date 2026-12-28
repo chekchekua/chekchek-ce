@@ -31,15 +31,16 @@
 //! operations split a payment into interest and principal by the schedule.
 
 use chrono::NaiveDate;
-use engine::invariants::mirror::From;
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Kind, Ref, RegisterRecord};
-use engine::{
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Kind, Ref, RegisterRecord};
+use module_sdk_ledger::{
     Allow, Basis, CheckCtx, Cost, EntryPolicy, Finding, Gate, Invariant, InvariantKind, Level,
     Measure, Mirror, Outcome, RecorderData, ResValue, RuleDecl, RuleMeta, Side, SideRules,
 };
-use kernel::CurAmount;
 use serde::Serialize;
 
 use crate::domain::book_value::Carried;
@@ -140,31 +141,31 @@ pub const LENDER_AMOUNT_RULE: RuleDecl = RuleDecl {
 /// revaluation of aid received in a currency moves the hryvnias of its principal here, so that its
 /// repayment settles the book value the ledger has (НП(С)БО 21 п. 7–8).
 const PRINCIPAL_ACCOUNTS: &[&str] = &[
-    engine::acc::LONG_TERM_LOANS.code(),
-    engine::acc::LONG_TERM_LEASE_LIABILITIES.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::CURRENT_PORTION_OF_LONG_TERM_DEBT.code(),
-    engine::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::acc::LONG_TERM_LOANS.code(),
+    module_sdk_ledger::acc::LONG_TERM_LEASE_LIABILITIES.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::CURRENT_PORTION_OF_LONG_TERM_DEBT.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
 ];
 
 /// The accounts the principal of a contract of the lender may be kept on (the loans and the aid
 /// issued, the deposits as financial investments).
 const LENDER_PRINCIPAL_ACCOUNTS: &[&str] = &[
-    engine::acc::OTHER_LONG_TERM_RECEIVABLES.code(),
-    engine::acc::OTHER_DEBTORS.code(),
-    engine::acc::UNRELATED_INVESTMENTS.code(),
-    engine::acc::OTHER_CURRENT_INVESTMENTS.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_RECEIVABLES.code(),
+    module_sdk_ledger::acc::OTHER_DEBTORS.code(),
+    module_sdk_ledger::acc::UNRELATED_INVESTMENTS.code(),
+    module_sdk_ledger::acc::OTHER_CURRENT_INVESTMENTS.code(),
 ];
 
 /// The accounts of the lender to which the module adds the subconto «Договори» (377 has it).
 pub const LENDER_CONTRACT_ACCOUNTS: &[&str] = &[
-    engine::acc::OTHER_LONG_TERM_RECEIVABLES.code(),
-    engine::acc::ACCRUED_INCOME.code(),
-    engine::acc::UNRELATED_INVESTMENTS.code(),
-    engine::acc::OTHER_CURRENT_INVESTMENTS.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_RECEIVABLES.code(),
+    module_sdk_ledger::acc::ACCRUED_INCOME.code(),
+    module_sdk_ledger::acc::UNRELATED_INVESTMENTS.code(),
+    module_sdk_ledger::acc::OTHER_CURRENT_INVESTMENTS.code(),
 ];
 
 /// Whether the contract in the subconto is a financial contract with a principal on the given side:
@@ -172,7 +173,7 @@ pub const LENDER_CONTRACT_ACCOUNTS: &[&str] = &[
 /// asset (a loan, aid issued, or a deposit as an investment on the lender's accounts). A blank
 /// value or any other contract is not mirrored.
 fn principal_on(ctx: &ReadCtx<'_>, value: Option<&str>, lender: bool) -> Result<bool> {
-    let Some(id) = engine::stored_id(value, "аналітика «Договір» проводки")?
+    let Some(id) = module_sdk_ledger::stored_id(value, "аналітика «Договір» проводки")?
     else {
         return Ok(false);
     };
@@ -209,7 +210,7 @@ pub fn lender_mirror() -> Mirror {
         .when(part, DebtPart::Principal.code())
         .when(side, DebtSide::Lender.code())
         .dim(f.contract.name(), contract)
-        .or_on(&[engine::acc::ACCRUED_INCOME.code()])
+        .or_on(&[module_sdk_ledger::acc::ACCRUED_INCOME.code()])
         .when(part, DebtPart::Interest.code())
         .when(side, DebtSide::Lender.code())
         .dim(f.contract.name(), contract)
@@ -238,14 +239,14 @@ pub fn mirror() -> Mirror {
         .sign(-1)
         .dim(f.contract.name(), contract)
         .or_on(&[
-            engine::acc::OVERDUE_LOANS_UAH.code(),
-            engine::acc::OVERDUE_LOANS_FOREIGN.code(),
+            module_sdk_ledger::acc::OVERDUE_LOANS_UAH.code(),
+            module_sdk_ledger::acc::OVERDUE_LOANS_FOREIGN.code(),
         ])
         .when(part, DebtPart::Overdue.code())
         .when(side, borrower)
         .sign(-1)
         .dim(f.contract.name(), contract)
-        .or_on(&[engine::acc::ACCRUED_INTEREST.code()])
+        .or_on(&[module_sdk_ledger::acc::ACCRUED_INTEREST.code()])
         .when(part, DebtPart::Interest.code())
         .when(side, borrower)
         .sign(-1)
@@ -278,7 +279,7 @@ impl SideRules for LoanSide {
         let contract = account
             .subconto_index(Contract::CODE)
             .and_then(|i| side.subs[i].as_deref());
-        let contract = engine::stored_id(contract, "аналітика «Договір» проводки")?;
+        let contract = module_sdk_ledger::stored_id(contract, "аналітика «Договір» проводки")?;
         let foreign = match contract {
             Some(id) => crate::model::contract::load(ctx, &id)?.is_some_and(|c| c.is_foreign()),
             None => false,

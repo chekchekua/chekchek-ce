@@ -20,6 +20,17 @@
 //!   allocated to the obligations in the order of their last days, as the tax calendar of a payer
 //!   of the single tax does. Its state: «сплачено», «очікується», «прострочено».
 //!
+//!   A tax withheld from an income paid out is due with the payout (пп. 168.1.2, 168.1.4 ПКУ), so it
+//!   has a line of its own for each such day ([`FormPackage::due_with_payouts`]); the last day of the
+//!   return is for the tax of the income accrued and not paid (пп. 168.1.5).
+//!
+//!   A tax of a form filed for a quarter with its months (F0500111 of a ФОП-роботодавець) has a line
+//!   for each month ([`FormPackage::pays_by_months`]).
+//!
+//! The deadlines of a module's own tax calendar ([`FormPackage::own_calendar`]: the single tax, the
+//! levy and the ЄСВ of a ФОП) join the screen by the point [`crate::own_calendar::OwnCalendars`]
+//! ([`all_lines`]); the panel takes them from the module itself, so [`lines`] is without them.
+//!
 //! **The horizon**: the last days of the current and the next month; a payment not made stays
 //! overdue from 1 January of the previous year on (the tax calendar of a ФОП keeps the debt of the
 //! previous year too). A report whose last day passed in one of the months before stays while it
@@ -39,7 +50,7 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::calendar::{NormCalendar, PaymentCount};
+use engine::calendar::{FilingPeriod, NormCalendar, PaymentCount};
 use engine::kinds::Tax;
 use engine::prelude::*;
 use engine::review::{Deadline, DeadlineAction};
@@ -48,9 +59,11 @@ use kernel::Year;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::declared::{DeclaredAmount, TaxReturn};
 use crate::filing::{FilingBook, FilingKind, FilingState};
 use crate::journal;
-use crate::package::{FormPackage, PayTerm, TaxPayment};
+use crate::own_calendar::{OwnDue, OwnLine};
+use crate::package::{FormPackage, PayTerm, PayoutTax, TaxPayment};
 use crate::period::ReportPeriod;
 use crate::registry::{self, RegisteredForm};
 
@@ -133,6 +146,9 @@ pub enum LineState {
     Expected,
     /// After the last day: a report not exported and not filed, or a payment not made.
     Overdue,
+    /// A payment: the return of the ended period declares a negative value, so there is nothing to
+    /// pay (п. 200.1, 200.4 ПКУ).
+    NothingToPay,
     /// A report of Держстат the organization does not file: not a respondent of its survey, the
     /// accountant switched the form off ([`crate::journal::set_form_filed`]).
     NotFiled,
@@ -148,6 +164,7 @@ impl LineState {
             LineState::Paid => "сплачено",
             LineState::Expected => "очікується",
             LineState::Overdue => "прострочено",
+            LineState::NothingToPay => "платити нічого",
             LineState::NotFiled => "не подаємо",
         }
     }
@@ -156,7 +173,7 @@ impl LineState {
     pub fn done(self) -> bool {
         matches!(
             self,
-            LineState::Filed | LineState::Paid | LineState::NotFiled
+            LineState::Filed | LineState::Paid | LineState::NothingToPay | LineState::NotFiled
         )
     }
 }
@@ -167,11 +184,16 @@ impl LineState {
 #[schemars(rename = "RegformCalendarLine")]
 pub struct CalendarLine {
     pub kind: LineKind,
-    /// The form: the report to file, or the one that declares the tax.
+    /// The form: the report to file, or the one that declares the tax; empty when the program has
+    /// no such form.
     pub form: String,
+    /// The line is of a module's own tax calendar (the taxes of a ФОП): its page has the details.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
     /// «Податкова декларація з податку на додану вартість», «ПДВ».
     pub title: String,
-    /// The reporting period of the form.
+    /// The reporting period of the form; of a payment, the period the tax is owed for (a month of the
+    /// quarter of F0500111).
     pub period: ReportPeriod,
     pub period_label: String,
     /// The last day to file or to pay.
@@ -200,6 +222,10 @@ pub struct CalendarLine {
     pub paid: Option<Amount>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance: Option<Amount>,
+    /// VAT: the negative value that the return of the ended period declares.
+    // (the credit above the liabilities, with that of the earlier periods, п. 200.1, 200.4 ПКУ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative_value: Option<Amount>,
 }
 
 /// The calendar window (horizon) on `today`: from the first day of its month to the last day of the
@@ -207,6 +233,21 @@ pub struct CalendarLine {
 pub fn horizon(today: NaiveDate) -> (NaiveDate, NaiveDate) {
     let month = Period::of(today);
     (month.first_day(), month.next().last_day())
+}
+
+/// Who has lines of the forms in the calendar: a legal entity always, a ФОП as an employer or a VAT
+/// payer (its own taxes are on the panel by the source of its module). The condition of the group on
+/// the panel; the screen is for every organization.
+pub fn applies() -> engine::Visibility {
+    use engine::{ProfileFlag, Visibility};
+    Visibility::any([
+        Visibility::legal_entity(),
+        Visibility::flag(ProfileFlag::VatPayer),
+        Visibility::all([
+            Visibility::flag(ProfileFlag::HasEmployees),
+            Visibility::flag(ProfileFlag::SingleTax1).not(),
+        ]),
+    ])
 }
 
 /// A form the organization files for a period, with its last day of filing.
@@ -309,7 +350,8 @@ impl<'c> Books<'c> {
     /// The calendar forms that the organization files, with their periods ending in `years`.
     ///
     /// Only what the calendar may show: reports whose last day falls in `from..=to` and taxes whose
-    /// last payment day is `debts_from` or later; periods not ended by `to` are not due yet.
+    /// last payment day is `debts_from` or later; periods not ended by `to` are not due yet, except
+    /// one whose taxes are paid by its months.
     fn filings(
         &self,
         years: std::ops::RangeInclusive<i32>,
@@ -324,7 +366,9 @@ impl<'c> Books<'c> {
                 continue;
             }
             for period in periods_of(p, years.clone()) {
-                if period.last_day() > to || p.applies_to(&period).is_err() {
+                let by_months = p.payments.iter().any(|pay| pay.by_months);
+                let begun = by_months && period.first_day() <= to;
+                if (period.last_day() > to && !begun) || p.applies_to(&period).is_err() {
                     continue;
                 }
                 let Some(d) = p.deadlines_for(self.ctx, &self.cal, &period)? else {
@@ -338,7 +382,9 @@ impl<'c> Books<'c> {
                 };
                 let mut wanted = (from..=to).contains(&filing.submit);
                 for pay in &p.payments {
-                    wanted = wanted || self.pay_due(&filing, pay)? >= debts_from;
+                    for part in pay.periods_of(&period) {
+                        wanted = wanted || self.pay_due(&filing, pay, &part)? >= debts_from;
+                    }
                 }
                 if wanted && self.files(&f, &period)? {
                     out.push(filing);
@@ -348,12 +394,28 @@ impl<'c> Books<'c> {
         Ok(out)
     }
 
-    /// The last day of payment of `payment` declared by the form for `filing`'s period.
-    fn pay_due(&self, filing: &Filing, payment: &TaxPayment) -> Result<NaiveDate> {
+    /// The last day of payment of `payment` declared by the form for `filing`'s period, for the
+    /// part `part` of it ([`TaxPayment::periods_of`]).
+    fn pay_due(
+        &self,
+        filing: &Filing,
+        payment: &TaxPayment,
+        part: &ReportPeriod,
+    ) -> Result<NaiveDate> {
+        let end = part.last_day();
         match payment.term {
-            PayTerm::AfterFiling => Ok(self.cal.filing_deadlines(filing.nominal, self.count)?.pay),
+            PayTerm::AfterFiling => {
+                // A month of a quarterly form is paid in the terms of a monthly period (пп. 168.1.5
+                // ПКУ): counted from the last day of filing for a month (пп. 49.18.1).
+                let nominal = if payment.by_months {
+                    let days = self.cal.filing_days(FilingPeriod::Month, end)?.get();
+                    kernel::dates::add_days(end, days)
+                } else {
+                    filing.nominal
+                };
+                Ok(self.cal.filing_deadlines(nominal, self.count)?.pay)
+            }
             PayTerm::DayOfNextMonth(norm) => {
-                let end = filing.period.last_day();
                 let month = Period::of(end).next();
                 let day = norm.on(self.ctx, end)?;
                 let last = month.last_day();
@@ -378,19 +440,6 @@ fn is_money(corr: &str) -> bool {
         || corr.starts_with(engine::accounts::acc::BANK_ACCOUNTS.code())
 }
 
-/// The period's accrual `books` as the form declares it ([`TaxPayment::whole_hryvnias`]): rounded
-/// to whole hryvnias, half away from zero (`crate::round_uah`; Порядок № 21 розд. III п. 4 for
-/// VAT), or unchanged. The payer pays the amount on the return (п. 57.1 ПКУ), so the kopecks that
-/// the return rounds off are neither a debt of the period nor, once payments are allocated in
-/// last-day order, a payment toward the next one (which would otherwise show «сплачено 0,08»).
-fn declared(pay: &TaxPayment, books: Amount) -> Amount {
-    if pay.whole_hryvnias {
-        Amount::new(crate::round_uah(books.decimal()))
-    } else {
-        books
-    }
-}
-
 /// Accruals (by the first day of the month) and payments of a tax of `org` from `from` to `to`,
 /// from one aggregated query of the turnovers of its account by subconto `tax`.
 fn tax_turnovers(
@@ -409,9 +458,12 @@ fn tax_turnovers(
     for r in ctx.corr_turnovers_by_subconto(org, &q)? {
         if is_money(&r.corr) {
             paid += r.dr - r.cr;
-        } else if let Some(month) = r.period {
-            *accrued.entry(month).or_default() += r.cr - r.dr;
+            continue;
         }
+        let month = r
+            .period
+            .ok_or_else(|| Error::internal("календар звітності: обороти за місяцями без місяця"))?;
+        *accrued.entry(month).or_default() += r.cr - r.dr;
     }
     Ok((accrued, paid))
 }
@@ -466,15 +518,8 @@ pub fn lines(
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Vec<CalendarLine>> {
-    // A ФОП has its own tax calendar (`fop.calendar`), which holds its taxes and reports.
-    if ctx.org_profile(org)?.is_some_and(|p| p.is_fop()) {
-        return Ok(Vec::new());
-    }
     let today = ctx.today();
-    let debts_from = Year::of(from)
-        .prev()
-        .map(Year::first_day)
-        .ok_or_else(|| Error::internal("календар звітності: рік поза календарем"))?;
+    let debts_from = debts_from(from)?;
     // Periods whose deadlines may fall in the window: a year's period ends before its last day (60
     // days, 28 February), so take the years of the window and the year before.
     let years = (Year::of(debts_from).get() - 1)..=Year::of(to).get();
@@ -512,6 +557,7 @@ pub fn lines(
         }
         out.push(CalendarLine {
             kind: LineKind::File,
+            own: false,
             form: p.code.clone(),
             title: p.title.clone(),
             period: f.period,
@@ -526,10 +572,22 @@ pub fn lines(
             accrued: None,
             paid: None,
             balance: None,
+            negative_value: None,
         });
     }
-    out.extend(payments(&books, &filings, debts_from, from, to, today)?);
-    out.sort_by(|a, b| {
+    let window = Window {
+        from,
+        to,
+        debts_from,
+        today,
+    };
+    out.extend(payments(&books, &filings, window)?);
+    sort(&mut out);
+    Ok(out)
+}
+
+fn sort(lines: &mut [CalendarLine]) {
+    lines.sort_by(|a, b| {
         a.due
             .cmp(&b.due)
             .then((a.kind == LineKind::Pay).cmp(&(b.kind == LineKind::Pay)))
@@ -537,160 +595,439 @@ pub fn lines(
             .then(a.form.cmp(&b.form))
             .then(a.title.cmp(&b.title))
     });
+}
+
+/// [`lines`] with the lines of the modules' own calendars, by the same window and states: every
+/// deadline of the organization on one screen, with one count of the overdue.
+pub fn all_lines(
+    ctx: &engine::ReadCtx<'_>,
+    org: &Id,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<CalendarLine>> {
+    let mut out = lines(ctx, org, from, to)?;
+    let window = Window {
+        from,
+        to,
+        debts_from: debts_from(from)?,
+        today: ctx.today(),
+    };
+    let reports_from = overdue_from(ctx, from, window.debts_from)?;
+    let book = crate::filing::book(ctx, org)?;
+    for own in crate::own_calendar::lines(ctx, org, window.debts_from, to)? {
+        out.extend(match own.what {
+            OwnDue::Report => own_report(own, &book, window, reports_from),
+            OwnDue::Tax { .. } => own_payment(own, window),
+        });
+    }
+    sort(&mut out);
     Ok(out)
 }
 
-/// A tax obligation: the filing of the form for its period and its last payment day.
+/// Unpaid taxes stay in the calendar from 1 January of the year before `from`.
+fn debts_from(from: NaiveDate) -> Result<NaiveDate> {
+    Year::of(from)
+        .prev()
+        .map(Year::first_day)
+        .ok_or_else(|| Error::internal("календар звітності: рік поза календарем"))
+}
+
+/// The line of a report of a module's own calendar. Without a form in the program nothing tells that
+/// it is filed: the line is a reminder until its last day.
+fn own_report(
+    own: OwnLine,
+    book: &FilingBook,
+    window: Window,
+    reports_from: NaiveDate,
+) -> Option<CalendarLine> {
+    if !(reports_from..=window.to).contains(&own.due) {
+        return None;
+    }
+    let (state, filing) = match own.form {
+        Some(form) => {
+            let filing = book.state(form, &own.period, None);
+            (report_state(&filing, own.due, window.today), Some(filing))
+        }
+        None if own.due < window.today => return None,
+        None => (LineState::Expected, None),
+    };
+    let filed_in_window = state == LineState::Filed
+        && filing
+            .as_ref()
+            .and_then(FilingState::filed_on)
+            .is_some_and(|d| (window.from..=window.to).contains(&d));
+    let waits = matches!(state, LineState::Overdue | LineState::Exported);
+    if own.due < window.from && !waits && !filed_in_window {
+        return None;
+    }
+    Some(CalendarLine {
+        filing,
+        ..own.line(LineKind::File, state)
+    })
+}
+
+/// The note of a tax whose amount may still change.
+const ESTIMATED: &str = "попередньо: не всі місяці періоду закрито";
+
+/// The line of a tax of a module's own calendar.
+fn own_payment(own: OwnLine, window: Window) -> Option<CalendarLine> {
+    let OwnDue::Tax {
+        code,
+        accrued,
+        paid,
+        estimated,
+    } = own.what
+    else {
+        return None;
+    };
+    let balance = accrued - paid;
+    let state = payment_state(accrued, balance, own.due, window, false)?;
+    Some(CalendarLine {
+        tax: Some(code.to_string()),
+        accrued: Some(accrued),
+        paid: Some(paid),
+        balance: Some(balance),
+        note: (estimated && balance.is_positive()).then(|| ESTIMATED.to_string()),
+        ..own.line(LineKind::Pay, state)
+    })
+}
+
+/// The days the calendar looks at.
+#[derive(Clone, Copy)]
+struct Window {
+    from: NaiveDate,
+    to: NaiveDate,
+    /// Unpaid payments are shown from this day on.
+    debts_from: NaiveDate,
+    today: NaiveDate,
+}
+
+/// The note of a tax due with the payout of its income.
+const DUE_WITH_PAYOUT: &str =
+    "податок з виплаченого доходу — строк дня виплати (пп. 168.1.2, 168.1.4 ПКУ)";
+
+/// A tax obligation: the filing of the form that declares it, the period it is owed for and its last
+/// payment day.
+#[derive(Clone, Copy)]
 struct Obligation<'f> {
     filing: &'f Filing,
+    period: ReportPeriod,
     due: NaiveDate,
-    accrued: Amount,
+    /// The part of the declared tax due by that day.
+    to_pay: Amount,
+    /// The tax of an income paid out, due with the payout.
+    with_payout: bool,
+    declared: DeclaredAmount,
+    /// The period has ended, so its return can be made.
+    ended: bool,
+}
+
+/// The taxes due with the payouts of the income ([`FormPackage::due_with_payouts`]).
+fn taxes_of_payouts(books: &Books<'_>, filings: &[Filing]) -> Result<Vec<PayoutTax>> {
+    // Two versions of one report have one rule, and it gives the whole history.
+    match filings
+        .iter()
+        .find(|f| f.form.package.payout_taxes.is_some())
+    {
+        Some(f) => f.form.package.taxes_of_payouts(books.ctx, &books.org),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The tax of one series: what the payouts of each month have to transfer, by the last day.
+type OfPayouts = BTreeMap<Period, BTreeMap<NaiveDate, Amount>>;
+
+fn payouts_of_tax(of: &[PayoutTax], tax: &str) -> OfPayouts {
+    let mut out = OfPayouts::new();
+    for p in of.iter().filter(|p| p.tax.code() == tax) {
+        *out.entry(p.month).or_default().entry(p.due).or_default() += p.amount;
+    }
+    out
 }
 
 /// The payment lines of the taxes the forms of `filings` declare.
-fn payments(
-    books: &Books<'_>,
-    filings: &[Filing],
-    debts_from: NaiveDate,
-    from: NaiveDate,
-    to: NaiveDate,
-    today: NaiveDate,
-) -> Result<Vec<CalendarLine>> {
-    let ctx = books.ctx;
+fn payments(books: &Books<'_>, filings: &[Filing], window: Window) -> Result<Vec<CalendarLine>> {
     // The taxes, each with the forms that declare it (two versions of one report, J0500110 and
     // J0500111, declare the same taxes for their periods).
     let mut taxes: Vec<engine::accounting::catalogs::Predefined<Tax>> = Vec::new();
-    for f in filings {
-        for pay in &f.form.package.payments {
-            if !taxes.iter().any(|t| t.code() == pay.tax.code()) {
-                taxes.push(pay.tax);
-            }
+    for pay in filings.iter().flat_map(|f| &f.form.package.payments) {
+        if !taxes.iter().any(|t| t.code() == pay.tax.code()) {
+            taxes.push(pay.tax);
         }
     }
+
+    let of_payouts = taxes_of_payouts(books, filings)?;
     let mut out = Vec::new();
     for tax in taxes {
-        let Some(item) = tax_item(ctx, tax)? else {
+        let Some(item) = tax_item(books.ctx, tax)? else {
             continue;
         };
         let mut series: Vec<(&Filing, &TaxPayment)> = filings
             .iter()
             .filter_map(|f| {
-                f.form
+                let pay = f
+                    .form
                     .package
                     .payments
                     .iter()
-                    .find(|p| p.tax.code() == tax.code())
-                    .map(|p| (f, p))
+                    .find(|p| p.tax.code() == tax.code())?;
+                Some((f, pay))
             })
             .collect();
         series.sort_by_key(|(f, _)| f.period.last_day());
-        let (Some((first, first_pay)), Some((last, _))) = (series.first(), series.last()) else {
-            continue;
-        };
-        let first_start = first.period.first_day();
-        let last = last.period.last_day();
-        // Turnovers are read from the start of the books (the opening balances are dated the day
-        // before it); for a database without an accounting start, they are read from the first
-        // period of the series.
-        let since = match engine::closing::accounting_start(ctx, &books.org)? {
-            Some(start) => kernel::dates::add_days(start, -1).min(first_start),
-            None => first_start,
-        };
-        let (accrued_by_month, mut paid) = tax_turnovers(
-            ctx,
-            &books.org,
-            &item.account,
-            &item.id,
-            since,
-            to.max(last),
-        )?;
-        // What was accrued before the first period of the series (the opening balance, the periods
-        // of a form not registered) is owed first: the payments cover it before any line.
-        let mut carry = Amount::ZERO;
-        let before: Amount = accrued_by_month.range(..first_start).map(|(_, a)| *a).sum();
-        let mut owed_before = declared(first_pay, before);
-        if owed_before.is_negative() {
-            carry = owed_before;
-            owed_before = Amount::ZERO;
+        let with_payouts = payouts_of_tax(&of_payouts, tax.code());
+        out.extend(payments_of_tax(
+            books,
+            &item,
+            (&series, &with_payouts),
+            window,
+        )?);
+    }
+    Ok(out)
+}
+
+/// The payment lines of one tax, for the filings of `series` in the order of their periods. The
+/// payments cover the oldest debt first.
+fn payments_of_tax(
+    books: &Books<'_>,
+    tax: &TaxItem,
+    (series, with_payouts): (&[(&Filing, &TaxPayment)], &OfPayouts),
+    window: Window,
+) -> Result<Vec<CalendarLine>> {
+    let (Some((first, first_pay)), Some((last, _))) = (series.first(), series.last()) else {
+        return Ok(Vec::new());
+    };
+    // The accruals are kept by the month, so the period of a payer registered within a month starts
+    // with that month here: before the registration there is nothing to accrue.
+    let first_day = first
+        .form
+        .package
+        .first_day_of(books.ctx, &books.org, &first.period)?;
+    let first_start = Period::of(first_day).first_day();
+    // Turnovers are read from the start of the books (the opening balances are dated the day before
+    // it); for a database without an accounting start, they are read from the first period of the
+    // series.
+    let since = match books.start {
+        Some(start) => kernel::dates::add_days(start, -1).min(first_start),
+        None => first_start,
+    };
+    let until = window.to.max(last.period.last_day());
+    let (mut accrued_by_month, mut paid) =
+        tax_turnovers(books.ctx, &books.org, &tax.account, &tax.id, since, until)?;
+    declare_moved(books, series, &mut accrued_by_month, (since, until))?;
+
+    // What was accrued before the first period of the series is owed first: the payments cover it
+    // before any line.
+    let accrued_before: Amount = accrued_by_month.range(..first_start).map(|(_, a)| *a).sum();
+    let before = DeclaredAmount::before_the_first(first_pay, accrued_before);
+    paid -= covered(paid, before.to_pay());
+
+    let mut obligations = obligations(
+        books,
+        (series, with_payouts),
+        &accrued_by_month,
+        (first_start, before),
+        window.today,
+    )?;
+    obligations.sort_by_key(|o| o.due);
+    Ok(obligations
+        .iter()
+        .filter_map(|o| {
+            let covered = covered(paid, o.to_pay);
+            paid -= covered;
+            payment_line(tax, o, covered, window)
+        })
+        .collect())
+}
+
+/// Moves the accruals that the return declares in another month than their entries
+/// ([`crate::package::MovedAccruals`]) to the month of the return: the payer pays the sum of the
+/// return (п. 57.1 ПКУ). The forms of a series give one rule, asked once for the whole time.
+fn declare_moved(
+    books: &Books<'_>,
+    series: &[(&Filing, &TaxPayment)],
+    accrued_by_month: &mut BTreeMap<NaiveDate, Amount>,
+    span: (NaiveDate, NaiveDate),
+) -> Result<()> {
+    let Some((filing, pay)) = series.iter().find(|(_, pay)| pay.moved.is_some()) else {
+        return Ok(());
+    };
+    let package = &filing.form.package;
+    for moved in package.moved_accruals(books.ctx, &books.org, pay, span)? {
+        for (day, net) in [(moved.booked, -moved.net), (moved.declared, moved.net)] {
+            let month = Period::of(day).first_day();
+            *accrued_by_month.entry(month).or_default() += net;
         }
-        let take = paid.min_of(owed_before).max_of(Amount::ZERO);
-        paid -= take;
-        // Obligations of the series: each period runs from the end of the previous one (a
-        // cumulative return pays for the quarter, a monthly one for the month); a negative net (a
-        // tax credit above the liabilities) carries into the next period.
-        let mut obligations: Vec<Obligation<'_>> = Vec::new();
-        let mut span_from = first_start;
-        for (f, pay) in &series {
-            let end = f.period.last_day();
-            let books_net: Amount = accrued_by_month
-                .range(span_from..=end)
-                .map(|(_, a)| *a)
-                .sum::<Amount>();
-            // The sum the return declares and the payer pays: made of its rounded lines when the
-            // form tells it (VAT, [`TaxPayment::declared`]; a period not ended yet has no return),
-            // else the accrual in whole hryvnias (the profit tax, [`declared`]); the carried
-            // negative is of the return already.
-            let by_return = if end < today && !books_net.is_zero() {
-                f.form
-                    .package
-                    .declared_net(ctx, &books.org, &f.period, pay, books_net)?
-            } else {
-                None
-            };
-            let net = by_return.unwrap_or_else(|| declared(pay, books_net)) + carry;
-            let accrued = net.max_of(Amount::ZERO);
-            carry = net.min_of(Amount::ZERO);
-            span_from = kernel::dates::next_day(end);
-            obligations.push(Obligation {
-                filing: f,
-                due: books.pay_due(f, pay)?,
-                accrued,
+    }
+    Ok(())
+}
+
+/// What of `owed` the payments `paid` cover.
+fn covered(paid: Amount, owed: Amount) -> Amount {
+    paid.min_of(owed).max_of(Amount::ZERO)
+}
+
+/// Of the tax `to_pay` of `period`, the parts due with the payouts of its income, by the last day.
+fn due_with_payouts(
+    of: &OfPayouts,
+    period: &ReportPeriod,
+    to_pay: Amount,
+) -> Vec<(NaiveDate, Amount)> {
+    let months = Period::of(period.first_day())..=Period::of(period.last_day());
+    let mut left = to_pay;
+    let mut out = Vec::new();
+    for (due, amount) in of.range(months).flat_map(|(_, by_day)| by_day) {
+        let part = covered(left, *amount);
+        if !part.is_zero() {
+            left -= part;
+            out.push((*due, part));
+        }
+    }
+    out
+}
+
+impl<'f> Obligation<'f> {
+    /// The obligations of the period of the return: the tax is due with the payouts of its income,
+    /// the rest by the term of the return.
+    fn by_payouts(self, with_payouts: &OfPayouts) -> Vec<Obligation<'f>> {
+        let payouts = due_with_payouts(with_payouts, &self.period, self.to_pay);
+        let left = self.to_pay - payouts.iter().map(|(_, part)| *part).sum::<Amount>();
+        let mut out: Vec<Obligation<'f>> = payouts
+            .into_iter()
+            .map(|(due, to_pay)| Obligation {
+                due,
+                to_pay,
+                with_payout: true,
+                ..self
+            })
+            .collect();
+        // Otherwise everything of the period is due with the payouts.
+        if !left.is_zero() || self.to_pay.is_zero() {
+            out.push(Obligation {
+                to_pay: left,
+                ..self
             });
         }
-        obligations.sort_by_key(|o| o.due);
-        for o in &obligations {
-            let take = paid.min_of(o.accrued).max_of(Amount::ZERO);
-            paid -= take;
-            let balance = o.accrued - take;
-            let state = if o.accrued.is_zero() {
-                if o.due < today {
-                    // Nothing accrued, nothing to be late with.
-                    continue;
-                }
-                LineState::Expected
-            } else if !balance.is_positive() {
-                LineState::Paid
-            } else if o.due < today {
-                LineState::Overdue
-            } else {
-                LineState::Expected
+        out
+    }
+}
+
+/// The obligations of the series: the first period runs from the day it starts, with what was owed
+/// before it, and each other one from the end of the previous one (a cumulative
+/// return pays for the quarter, a monthly one for the month); a negative net (a tax credit above
+/// the liabilities) carries into the next period.
+fn obligations<'f>(
+    books: &Books<'_>,
+    (series, with_payouts): (&[(&'f Filing, &TaxPayment)], &OfPayouts),
+    accrued_by_month: &BTreeMap<NaiveDate, Amount>,
+    (first_start, before): (NaiveDate, DeclaredAmount),
+    today: NaiveDate,
+) -> Result<Vec<Obligation<'f>>> {
+    let mut out = Vec::with_capacity(series.len());
+    let mut carried = before.carried();
+    let mut from = first_start;
+    for (filing, pay) in series {
+        for period in pay.periods_of(&filing.period) {
+            let end = period.last_day();
+            let accrued: Amount = accrued_by_month.range(from..=end).map(|(_, a)| *a).sum();
+            let of = TaxReturn {
+                org: &books.org,
+                package: &filing.form.package,
+                period: &period,
+                pay,
+                ended: end < today,
             };
-            let in_window = (from..=to).contains(&o.due);
-            let old_debt = state == LineState::Overdue && o.due >= debts_from && o.due < from;
-            if !in_window && !old_debt {
-                continue;
-            }
-            let f = o.filing;
-            out.push(CalendarLine {
-                kind: LineKind::Pay,
-                form: f.form.package.code.clone(),
-                title: item.name.clone(),
-                period: f.period,
-                period_label: f.period.label(),
-                due: o.due,
-                state,
-                state_label: state.label().to_string(),
-                note: None,
-                filing: None,
-                switchable: false,
-                tax: Some(item.code.to_string()),
-                accrued: Some(o.accrued),
-                paid: Some(take),
-                balance: Some(balance),
-            });
+            let declared = DeclaredAmount::of_return(books.ctx, &of, accrued, carried)?;
+            carried = declared.carried();
+            from = kernel::dates::next_day(end);
+            let whole = Obligation {
+                filing,
+                period,
+                due: books.pay_due(filing, pay, &period)?,
+                to_pay: declared.to_pay(),
+                with_payout: false,
+                declared,
+                ended: end < today,
+            };
+            out.extend(whole.by_payouts(with_payouts));
         }
     }
     Ok(out)
+}
+
+/// The state of a tax due on `due`; `None` if the window does not show it: outside its days (an
+/// overdue debt is shown for longer) and a past tax with nothing accrued. `nothing_to_pay`: the
+/// return of the period has a negative value.
+fn payment_state(
+    accrued: Amount,
+    balance: Amount,
+    due: NaiveDate,
+    window: Window,
+    nothing_to_pay: bool,
+) -> Option<LineState> {
+    let past = due < window.today;
+    let state = if accrued.is_zero() {
+        if past {
+            // Nothing accrued, nothing to be late with.
+            return None;
+        }
+        if nothing_to_pay {
+            LineState::NothingToPay
+        } else {
+            LineState::Expected
+        }
+    } else if !balance.is_positive() {
+        LineState::Paid
+    } else if past {
+        LineState::Overdue
+    } else {
+        LineState::Expected
+    };
+
+    let in_window = (window.from..=window.to).contains(&due);
+    let old_debt = state == LineState::Overdue && (window.debts_from..window.from).contains(&due);
+    (in_window || old_debt).then_some(state)
+}
+
+/// The line of an obligation of which `covered` is paid; none outside the window (an overdue debt
+/// is shown for longer) and for a past period with nothing accrued.
+fn payment_line(
+    tax: &TaxItem,
+    o: &Obligation<'_>,
+    covered: Amount,
+    window: Window,
+) -> Option<CalendarLine> {
+    let accrued = o.to_pay;
+    let balance = accrued - covered;
+    // Only the VAT return has a negative value; the debit of another tax is an overpayment.
+    let negative_value = Some(-o.declared.carried())
+        .filter(|v| o.ended && v.is_positive() && tax.code == Tax::VAT.code());
+    let state = payment_state(accrued, balance, o.due, window, negative_value.is_some())?;
+    Some(CalendarLine {
+        kind: LineKind::Pay,
+        own: false,
+        form: o.filing.form.package.code.clone(),
+        title: tax.name.clone(),
+        period: o.period,
+        period_label: o.period.label(),
+        due: o.due,
+        state,
+        state_label: state.label().to_string(),
+        note: if o.with_payout {
+            Some(DUE_WITH_PAYOUT.to_string())
+        } else {
+            negative_value.map(|v| {
+                format!("Декларація за період дає від'ємне значення {}: платити нічого (п. 200.1, 200.4 ПКУ)", kernel::format_amount_ua(v))
+            })
+        },
+        filing: None,
+        switchable: false,
+        tax: Some(tax.code.to_string()),
+        accrued: Some(accrued),
+        paid: Some(covered),
+        balance: Some(balance),
+        negative_value,
+    })
 }
 
 /// What identifies a deadline among the calendar lines (`Deadline::key`): the report or the tax of
@@ -700,6 +1037,9 @@ struct DeadlineKey<'a> {
     form: &'a str,
     period: String,
     tax: Option<&'a str>,
+    /// The last day of a tax due with a payout: a period may have several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due: Option<NaiveDate>,
 }
 
 /// The facts about a line that the panel shows next to it (`Deadline::details`).
@@ -745,6 +1085,7 @@ pub fn deadline_of(l: &CalendarLine) -> Result<Option<Deadline>> {
             form: &l.form,
             period: l.period.to_string(),
             tax: l.tax.as_deref(),
+            due: (l.note.as_deref() == Some(DUE_WITH_PAYOUT)).then_some(l.due),
         })?)
         .details(to_value(&DeadlineDetails {
             form: &l.form,
@@ -786,6 +1127,7 @@ mod tests {
     fn line(kind: LineKind, state: LineState) -> CalendarLine {
         CalendarLine {
             kind,
+            own: false,
             form: "S0301016".into(),
             title: "№ 1-ПВ (місячна) «Звіт із праці»".into(),
             period: ReportPeriod::parse("2026-11").unwrap(),
@@ -800,6 +1142,7 @@ mod tests {
             accrued: None,
             paid: None,
             balance: None,
+            negative_value: None,
         }
     }
 
@@ -859,27 +1202,5 @@ mod tests {
         assert!(!is_money("644"));
         assert!(!is_money("661"));
         assert!(!is_money("00"));
-    }
-
-    /// The VAT of the demo «Приклад Софт» (dg-fix1): 23 422,40 → 23 422, 23 443,52 → 23 444, half
-    /// away from zero both ways; the payroll return keeps the kopecks.
-    #[test]
-    fn a_return_in_whole_hryvnias_declares_the_rounded_accrual() {
-        let a = |s: &str| Amount::new(s.parse().unwrap());
-        let whole = TaxPayment {
-            tax: Tax::VAT,
-            term: PayTerm::AfterFiling,
-            whole_hryvnias: true,
-            declared: None,
-        };
-        let kopecks = TaxPayment {
-            whole_hryvnias: false,
-            ..whole
-        };
-        assert_eq!(declared(&whole, a("23422.40")), a("23422"));
-        assert_eq!(declared(&whole, a("23443.52")), a("23444"));
-        assert_eq!(declared(&whole, a("0.50")), a("1"));
-        assert_eq!(declared(&whole, a("-0.50")), a("-1"));
-        assert_eq!(declared(&kopecks, a("180.45")), a("180.45"));
     }
 }

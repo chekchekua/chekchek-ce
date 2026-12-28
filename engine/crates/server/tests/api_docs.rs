@@ -45,11 +45,13 @@ use serde_json::{Value, json};
 
 /// Methods of `rpc.discover` without a successful example from the accounting scenarios or the
 /// server-level script (`engine/docs/api/examples/MISSING.txt`). The number may only go down: add a
-/// case step that calls the method, regenerate the examples and lower it. The one left is
-/// `print.catalogItem`: no catalog of the build has a print form yet (its example is the 1004).
+/// case step that calls the method, regenerate the examples and lower it. The two left are
+/// `print.catalogItem`: no catalog of the build has a print form yet (its example is the 1004), and
+/// `webhook.action.run`: it succeeds only with an outside service that answers, which the script
+/// does not have (its example is the 1006; the success is in `it/external_services.rs`).
 /// `settings.set` and `settings.reset` have their examples, because the cases of the first settings
 /// of `ledgerd` set and reset them.
-const MAX_MISSING: usize = 1;
+const MAX_MISSING: usize = 2;
 
 fn app() -> engine::App {
     app_of(&server::Composition::of(&edition_community::EDITION))
@@ -1137,16 +1139,22 @@ fn fits_the_budgets(app: &engine::App) {
         size(&overview)
     );
     // The full document has the schema of every result, the bodies by type, the regulated reports
-    // and the examples. 4 МБ is only a ceiling against runaway growth: agents read the document by
+    // and the examples. 5 МБ is only a ceiling against runaway growth: agents read the document by
     // levels (api.overview, api.module, api.method; the budgets below are the contract). The
     // calculation rules are not in the published form (`openrpc::UNPUBLISHED_SCHEMAS`):
     // `api.schema` serves each one, and `x-model.calcRules` lists them.
-    assert!(total <= 4096 * 1024, "rpc.discover ≤ 4 МБ: {total}");
+    // What grew it past 4 МБ, measured at 4 288 427 Б (it was 3 630 932 Б): the descriptions of the
+    // fields of the regulated forms (+404 КБ, 890 → 5 633 described fields), the bodies of the new
+    // document types (+94 КБ), the field schemas (+59 КБ), the other schemas (+50 КБ), 18 new
+    // methods (+37 КБ). What repeats in it is under 50 КБ.
+    assert!(total <= 5120 * 1024, "rpc.discover ≤ 5 МБ: {total}");
     // The overview: the modules and namespaces with their short names, the conventions, the errors,
     // the counts of the methods and the recipes that only read first.
     assert!(
-        size(&overview) <= 16 * 1024 + 832,
-        "api.overview ≤ 16,8125 КБ: {}",
+        // measured 17 478 Б with the module of the template: the namespaces `events`, `ext` and
+        // `webhook` came.
+        size(&overview) <= 17 * 1024 + 128,
+        "api.overview ≤ 17,125 КБ: {}",
         size(&overview)
     );
     // Every module and every namespace answers within its budgets for SUMMARY and FULL (FULL ≤ 96
@@ -1261,14 +1269,18 @@ fn fits_the_budgets(app: &engine::App) {
         let v = discovery::schema(&doc, &reference, Some("POST")).unwrap();
         texts.push((channel_text(&v), format!("api.schema {reference}")));
         // The draft of a new organization and the policy include every option of the accounting
-        // policy with its labels and hints; the profit tax declaration includes the «у тому числі»
-        // rows of the appendix ДІЯ, with the services of non-residents and the interest to other
-        // persons (пп. 135.2.1.4 and 135.2.1.9.4 ПКУ; measured 42 927 bytes); the calculation rule
-        // of the indexation includes the schema of a trace with every kind of source.
+        // policy with its labels and hints; the calculation rule of the indexation includes the
+        // schema of a trace with every kind of source. A regulated report is the lines of its main
+        // form; each annex has a schema of its own (`regform:<form>.<annex>`). Two of them are over
+        // the common budget by the form itself, whose every line is named once: the annex ДІЯ of
+        // the profit tax return (measured 41 903 bytes) and the report № 1-підприємництво (448
+        // cells, 160 of them with an official name of their own, up to 390 bytes long; 46 010 bytes).
         let budget = match reference.as_str() {
             "schema:OrgSetupDraft" => 37,
+            "schema:OrgSetupDraftPart" => 34,
             "schema:Policy" => 40,
-            "regform:J0100130" => 42,
+            "regform:J0100130.J0115030" => 41,
+            "regform:S0400124" => 46,
             "calcRule:payroll.indexation" => 33,
             _ => 32,
         };
@@ -1916,6 +1928,7 @@ const RECIPE_DAY: &[&str] = &[
     "fixed_asset",
     "payroll_month",
     "vat_declaration",
+    "excise_turnover_report",
     // Sets up the accountant's own slice of the books (a type of the user, its value and the rule
     // of the organization from the working day) before the closing locks the month.
     "enable_analytics",
@@ -2279,6 +2292,67 @@ fn every_role_sees_the_recipes_it_can_run() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// `api.schema {ref: "regform:<code>"}` names a line of the form once, at its first graph. An agent
+/// takes the name of a bare place from the same line of the same document, so every described tag
+/// of every form gives back exactly the name its module wrote.
+#[test]
+fn the_name_of_every_line_of_a_form_is_recovered_from_its_schema() {
+    let app = app();
+    let doc = openrpc::document(&app);
+    let conn = app.open_in_memory().unwrap();
+    let ctx = engine::ReadCtx::new(&app, &conn);
+
+    let mut bare = 0;
+    let mut problems = Vec::new();
+    for form in regforms::registry::all(&ctx) {
+        let p = &form.package;
+        let reference = format!("regform:{}", p.code);
+        let schema = &doc.openrpc["components"]["schemas"][&reference]["properties"];
+        let annexes = p.annexes.iter().map(|a| {
+            (
+                a,
+                &doc.openrpc["components"]["schemas"][format!("{reference}.{a}")],
+            )
+        });
+
+        for (code, values) in std::iter::once((&p.code, &schema["values"])).chain(annexes) {
+            let titles = values["properties"].as_object().unwrap();
+            let mut names: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for title in titles.values() {
+                if let Some((place, name)) = title["title"].as_str().unwrap().split_once(" — ") {
+                    names.entry(line_of_place(place)).or_default().insert(name);
+                }
+            }
+
+            for f in p.specs(code) {
+                let title = titles[&f.tag]["title"].as_str().unwrap();
+                let recovered: Vec<&str> = match title.split_once(" — ") {
+                    Some((_, name)) => vec![name],
+                    None => {
+                        bare += 1;
+                        names
+                            .get(line_of_place(title))
+                            .map(|n| n.iter().copied().collect())
+                            .unwrap_or_default()
+                    }
+                };
+                if recovered != [f.label.as_str()] {
+                    problems.push(format!("{reference} {code} {}: {recovered:?}", f.tag));
+                }
+            }
+        }
+    }
+
+    assert!(bare > 0, "no form has a line of several graphs");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// «Рядок 1000, графа 3» and «Рядок 1000, гр. 4» → «Рядок 1000»: the line a place is on.
+fn line_of_place(place: &str) -> &str {
+    let graph = place.split_once(", графа ").or(place.split_once(", гр. "));
+    graph.map_or(place, |(line, _)| line)
+}
+
 /// The largest response of one step of a read-only recipe on the demo database: the budget of a
 /// recipe (16 КБ of compact JSON).
 const READ_STEP_BUDGET: usize = 16 * 1024;
@@ -2440,6 +2514,7 @@ const DROPPED_KEYS: &[&str] = &[
     "digest",
     "token",
     "tokenHint",
+    "secret",
     "durationMs",
     "elapsedMs",
     "tookMs",

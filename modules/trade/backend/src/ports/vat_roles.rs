@@ -1,5 +1,5 @@
-//! The module's `engine::ports::VatPostingRoles`: the role of a trade document's VAT entry whose
-//! shape alone tells another role (`engine::vat::role`).
+//! The module's `module_sdk_ledger::ports::VatPostingRoles`: the role of a trade document's VAT
+//! entry whose shape alone tells another role (`module_sdk_ledger::vat::role`).
 //!
 //! * «Відступлення права вимоги» in the role of the original buyer of an advance
 //!   ([`crate::documents::claim_assignment::AssignmentRole::AdvanceAssignor`]): its compensating
@@ -8,11 +8,11 @@
 //!   return by the consolidated tax invoice of type 08); the tax credit of the supplier's tax
 //!   invoice on the advance stays.
 
-use engine::accounting::vat::role::{SideKind, VatPosting, VatPostingRole};
-use engine::platform::ledger::gl::StoredGlEntry;
-use engine::ports::VatPostingRoles;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::gl::StoredGlEntry;
+use module_sdk_ledger::ports::VatPostingRoles;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::role::{SideKind, VatPosting, VatPostingRole};
 
 use crate::documents::claim_assignment::{AssignmentRole, ClaimAssignmentHeader};
 use crate::documents::codes::CLAIM_ASSIGNMENT;
@@ -36,7 +36,7 @@ impl VatPostingRoles for TradeVatRoles {
         {
             return Ok(None);
         }
-        let tax = engine::vat::liability::vat_tax_id(ctx)?;
+        let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
         let g = &e.entry;
         let dr = SideKind::of(&g.dr, g.dr_sub[0].as_deref(), tax.as_deref());
         let cr = SideKind::of(&g.cr, g.cr_sub[0].as_deref(), tax.as_deref());

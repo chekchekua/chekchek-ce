@@ -3,11 +3,11 @@
 //! service row, the contract bound to the counterparty, the base document of a return and its
 //! items, and the warehouse and bank account of a sale.
 
-use engine::core_catalogs::{
+use module_sdk_ledger::core_catalogs::{
     CUSTOMER_SIDE, PURCHASE_CONTRACTS, SALE_CONTRACTS, STOCK_ITEM_KINDS, SUPPLIER_SIDE, VAT_RATES,
     contract_ref,
 };
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::common::Side;
 
@@ -41,6 +41,21 @@ pub(crate) fn service_item(item: FieldMeta) -> FieldMeta {
 pub(crate) fn supply_rates(mut f: FieldMeta) -> FieldMeta {
     f.enum_values = FieldMeta::enumeration(&f.name, &f.label, VAT_RATES).enum_values;
     f
+}
+
+/// «Зарахувати за рахунком» of a return of goods: an invoice of the party of the return, softly of
+/// its contract.
+pub(crate) fn credit_invoice(f: FieldMeta, cp_field: &str, contract_field: &str) -> FieldMeta {
+    use module_sdk_ledger::cash::PaidDealView;
+    f.choice(
+        ChoiceParam::field(PaidDealView::F.counterparty.name(), cp_field)
+            .message("Рахунок {value} — іншого контрагента"),
+    )
+    .choice(
+        ChoiceParam::field(PaidDealView::F.contract.name(), contract_field)
+            .soft()
+            .message("Рахунок {value} виставлено за іншим договором"),
+    )
 }
 
 /// Contract kinds of a trade side.
@@ -77,11 +92,14 @@ pub(crate) fn deal_contract(name: &str, label: &str, cp_field: &str, side: Side)
 }
 
 /// The contract of one side of an offset: [`deal_contract`] with every kind that serves the side of
-/// settlements, the kinds of the modules too (`engine::settlements::load_deal` checks the same). A
-/// commission agent owes the proceeds under its own kind of contract, and an offset settles them.
+/// settlements, the kinds of the modules too (`module_sdk_ledger::settlements::load_deal` checks
+/// the same). A commission agent owes the proceeds under its own kind of contract, and an offset
+/// settles them.
 pub(crate) fn settled_contract(name: &str, label: &str, cp_field: &str, side: Side) -> FieldMeta {
     let mut f = deal_contract(name, label, cp_field, side);
-    let kind = <engine::core_catalogs::ContractData as engine::typed::FieldSet>::F.kind;
+    let kind =
+        <module_sdk_ledger::core_catalogs::ContractData as module_sdk_ledger::typed::FieldSet>::F
+            .kind;
     f.choice.retain(|c| c.param != kind.name());
     f.choice(ChoiceParam::values(
         kind.name(),
@@ -98,7 +116,7 @@ pub(crate) fn settled_contract(name: &str, label: &str, cp_field: &str, side: Si
 /// serves the side of settlements that the field `by` names (`by_kind` maps a value of `by` to
 /// contract kinds; `build` completes the side markers `CUSTOMER_SIDE` / `SUPPLIER_SIDE`). A value
 /// of `by` without kinds (other settlements, 377 / 685) allows any kind. Posting checks the same
-/// (`engine::settlements::load_deal`).
+/// (`module_sdk_ledger::settlements::load_deal`).
 pub(crate) fn party_contract(
     name: &str,
     label: &str,
@@ -107,7 +125,9 @@ pub(crate) fn party_contract(
     by_kind: &[(&str, &[&str])],
 ) -> FieldMeta {
     let mut f = deal_contract(name, label, cp_field, Side::Customer);
-    let kind = <engine::core_catalogs::ContractData as engine::typed::FieldSet>::F.kind;
+    let kind =
+        <module_sdk_ledger::core_catalogs::ContractData as module_sdk_ledger::typed::FieldSet>::F
+            .kind;
     // The kinds by the side of the document, not those of a sale.
     f.choice.retain(|c| c.param != kind.name());
     f.required = false;
@@ -119,22 +139,23 @@ pub(crate) fn party_contract(
 /// «Банківський рахунок організації» of a sale document: the account the buyer pays to, printed in
 /// the payment details. It is a current account of the organization in the currency of `contract`,
 /// open on the date, and it is derived from the contract (the core rule,
-/// `engine::cash::receiving`).
+/// `module_sdk_ledger::cash::receiving`).
 pub(crate) fn org_bank_account_field() -> FieldMeta {
-    engine::cash::receiving::receiving_account_field(
-        engine::cash::receiving::RECEIVING_ACCOUNT_RULE,
+    module_sdk_ledger::cash::receiving::receiving_account_field(
+        module_sdk_ledger::cash::receiving::RECEIVING_ACCOUNT_RULE,
     )
 }
 
 /// «Банківський рахунок організації» of an adjustment of a sale: that of the sale, else the
 /// default of the core rule ([`ADJUSTMENT_RECEIVING_ACCOUNT`]).
 pub(crate) fn adjustment_bank_account_field() -> FieldMeta {
-    engine::cash::receiving::receiving_account_field(ADJUSTMENT_RECEIVING_ACCOUNT)
+    module_sdk_ledger::cash::receiving::receiving_account_field(ADJUSTMENT_RECEIVING_ACCOUNT)
         .derived(ADJUSTMENT_RECEIVING_ACCOUNT, &["sale", "contract", "date"])
 }
 
 /// The rule of the bank account of an adjustment of a sale: the account of the sale it
-/// adjusts, else the default of the contract (`engine::cash::receiving::RECEIVING_ACCOUNT_RULE`).
+/// adjusts, else the default of the contract
+/// (`module_sdk_ledger::cash::receiving::RECEIVING_ACCOUNT_RULE`).
 pub(crate) const ADJUSTMENT_RECEIVING_ACCOUNT: &str = "trade.adjustmentReceivingAccount";
 
 /// The base document of a return (`customer_return.sale`, `supplier_return.receipt`): a posted
@@ -186,6 +207,18 @@ fn base_document(
     .choice(
         ChoiceParam::context("$dateBefore", ChoiceContextKey::Date)
             .message(&base_later_message(what, base_label)),
+    )
+}
+
+/// The receipt of a resold service: a posted one, not later than the sale.
+pub(crate) fn act_of_resold_service(f: FieldMeta) -> FieldMeta {
+    f.choice(
+        ChoiceParam::status_in(&[DocStatus::Posted])
+            .message("{value} не проведено. Проведіть надходження послуги, а потім реалізацію."),
+    )
+    .choice(
+        ChoiceParam::dated_before(ChoiceContextKey::Date)
+            .message(&base_later_message("реалізації", "надходження")),
     )
 }
 

@@ -1,12 +1,13 @@
-//! The catalogue of the `statements` module's notices (the framework is `engine::notice`),
-//! registered by `crate::register`: diagnostics of the forms and of the financial statement
-//! package, checks of the statements at year closing, the warning on the organization card and the
-//! remarks on DPS form packages; the statistical survey № 1-підприємництво is in [`survey`].
+//! The catalogue of the `statements` module's notices (the framework is
+//! `module_sdk_ledger::notice`), registered by `crate::register`: diagnostics of the forms and of
+//! the financial statement package, checks of the statements at year closing, the warning on the
+//! organization card and the remarks on DPS form packages; the statistical survey №
+//! 1-підприємництво is in [`survey`].
 
 pub mod category;
 pub mod survey;
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// The program's reason for the arithmetic checks of a form: a form whose figures do not add up is
 /// not filed.
@@ -22,6 +23,11 @@ const NPSBO1_CASH_FLOW: NoticeNorm = NoticeNorm::law("НП(С)БО 1", "розд
 const MIG_Q5: NoticeNorm = NoticeNorm::Reading;
 /// The first year of the books: the column «на початок» is the opening balances.
 const FS_Q33: NoticeNorm = NoticeNorm::Reading;
+/// Section III of form № 2 has every operating expense once, without the internal turnover.
+const ELEMENTS_ONCE: NoticeNorm = NoticeNorm::law(
+    "НП(С)БО 16 «Витрати»; МР № 433",
+    "НП(С)БО 16 п. 21; МР № 433 п. 3.37",
+);
 /// The «other» line absorbs the rounding difference of a total.
 const FS_Q6: NoticeNorm = NoticeNorm::Reading;
 
@@ -38,12 +44,12 @@ const CONTRACT_ACTIVITY: Fix = Fix::field(
 );
 /// The cash flow item of a payment.
 const CASH_FLOW_ITEM: Fix = Fix::field_with(
-    engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(),
+    module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(),
     "cashFlowItem",
     "Вкажіть статтю руху грошових коштів у документі банку чи каси",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `statements`.
     pub enum StatementsNotice {
         /// Social charges in section III of form № 2 (line 2510, by the elements of the expense
@@ -90,8 +96,10 @@ engine::notices! {
         Line2350Ok = "statements.line2350_ok" => NoticeSpec {
             label: "Рядок 2350 дорівнює зміні рахунку 44",
             kind: NoticeKind::Info,
-            condition: "Фінансовий результат закрито на рахунок 44 на початок і кінець періоду, і \
-                        рядок 2350 дорівнює зміні рахунку 44 разом з розподілом прибутку",
+            condition: "Фінансовий результат закрито на рахунок 44 на кінець періоду, і рядок \
+                        2350 дорівнює зміні рахунку 44 (без введених вступних залишків) разом з \
+                        розподілом прибутку, результатом, що на початок періоду був на рахунку \
+                        79, і результатом місяців до початку обліку",
             norm: NoticeNorm::law("НП(С)БО 1", "додаток 1, форма № 2 (р. 2350), форма № 1 (р. 1420)"),
             fix: Fix::Informational,
         },
@@ -99,9 +107,10 @@ engine::notices! {
         Line2350Mismatch = "statements.line2350_mismatch" => NoticeSpec {
             label: "Рядок 2350 не дорівнює зміні рахунку 44",
             kind: NoticeKind::Warning,
-            condition: "Фінансовий результат закрито на рахунок 44 на початок і кінець періоду, а \
-                        рядок 2350 не дорівнює ні зміні рахунку 44, ні цій зміні разом з \
-                        розподілом прибутку",
+            condition: "Фінансовий результат закрито на рахунок 44 на кінець періоду, а рядок \
+                        2350 не дорівнює зміні рахунку 44 (без введених вступних залишків) разом \
+                        з розподілом прибутку, результатом, що на початок періоду був на рахунку \
+                        79, і результатом місяців до початку обліку",
             norm: NoticeNorm::law("НП(С)БО 1", "додаток 1, форма № 2 (р. 2350), форма № 1 (р. 1420)"),
             fix: Fix::report("account_card", "Перевірте картку рахунку 44 за період"),
         },
@@ -109,8 +118,8 @@ engine::notices! {
         Line2350NotApplicable = "statements.line2350_not_applicable" => NoticeSpec {
             label: "Контроль рядка 2350 не застосовується",
             kind: NoticeKind::Info,
-            condition: "Фінансовий результат на початок або кінець періоду ще не закрито на \
-                        рахунок 44 (рахунки класів 7, 9 мають сальдо)",
+            condition: "Фінансовий результат на кінець періоду ще не закрито на рахунок 44 \
+                        (рахунки класів 7, 9 мають сальдо)",
             norm: NoticeNorm::law("НП(С)БО 1", "додаток 1, форма № 2 (р. 2350), форма № 1 (р. 1420)"),
             fix: Fix::Informational,
         },
@@ -152,6 +161,67 @@ engine::notices! {
                         чи рух коштів з документа «Обороти до початку обліку»",
             norm: MIG_Q5,
             fix: Fix::Informational,
+        },
+        /// The elements of the months before the start are class 8, not 91–94 a second time.
+        PreStartElementsClass8 = "statements.pre_start_elements_class_8" => NoticeSpec {
+            label: "Елементи витрат до початку обліку — з класу 8",
+            kind: NoticeKind::Info,
+            condition: "У документі «Обороти до початку обліку» є обороти і класу 8, і рахунків \
+                        91–94: розділ III форми № 2 бере клас 8, бо на рахунки 91–94 списано ті \
+                        самі витрати",
+            norm: ELEMENTS_ONCE,
+            fix: Fix::Informational,
+        },
+        /// Section III of the months before the start lacks expenses.
+        PreStartElementsIncomplete = "statements.pre_start_elements_incomplete" => NoticeSpec {
+            label: "Елементи витрат до початку обліку неповні",
+            kind: NoticeKind::Warning,
+            condition: "У документі «Обороти до початку обліку» обороти класу 8 менші за витрати \
+                        на рахунках 91–94 або класу 8 немає, а є собівартість на рахунках 901, \
+                        903",
+            norm: ELEMENTS_ONCE,
+            fix: Fix::document(
+                "pre_start_turnovers",
+                "Внесіть на вкладці «Доходи й витрати» обороти Дт рахунків 80–84 за всіма операційними витратами з 1 січня",
+            ),
+        },
+        /// Form № 5 of a year whose books started later has only the movements of the books.
+        NotesBeforeStartMissing = "statements.notes_before_start_missing" => NoticeSpec {
+            label: "Рух за формою № 5 до початку обліку не внесено",
+            kind: NoticeKind::Warning,
+            condition: "Облік у програмі почато після 1 січня року приміток, а вкладка «Примітки \
+                        (форма № 5)» документа «Обороти до початку обліку» порожня",
+            norm: NoticeNorm::law("Закон № 996-XIV; наказ Мінфіну № 302", "ч. 1 ст. 13; форма № 5"),
+            fix: Fix::document(
+                "pre_start_turnovers",
+                "Внесіть на вкладці «Примітки (форма № 5)» рух з 1 січня до початку обліку й залишки на 1 січня",
+            ),
+        },
+        /// A cell of form № 5 entered for the months before the start that the program fills itself.
+        NotesBeforeStartNotTaken = "statements.notes_before_start_not_taken" => NoticeSpec {
+            label: "Клітинку форми № 5 до початку обліку не враховано",
+            kind: NoticeKind::Warning,
+            condition: "На вкладці «Примітки (форма № 5)» є рядок чи графа, яких у формі немає, \
+                        підсумок, залишок на кінець року або показник, який програма бере з \
+                        вкладки «Доходи й витрати»",
+            norm: NoticeNorm::law("Наказ Мінфіну № 302", "форма № 5"),
+            fix: Fix::document(
+                "pre_start_turnovers",
+                "Виправте код рядка чи графу на вкладці «Примітки (форма № 5)» або приберіть цей рядок",
+            ),
+        },
+        /// The state on 1 January with the movements of the year is not the state at its end.
+        NotesRowNotBalanced = "statements.notes_row_not_balanced" => NoticeSpec {
+            label: "Рядок форми № 5: залишок на початок і рух не дають залишку на кінець",
+            kind: NoticeKind::Warning,
+            condition: "За рядком розділу I, II чи VII, для якого внесено показники до початку \
+                        обліку, залишок на початок року з рухом за рік не дорівнює залишку на \
+                        кінець року",
+            norm: NoticeNorm::law("Наказ Мінфіну № 302", "форма № 5, розділи I, II, VII"),
+            fix: Fix::document(
+                "pre_start_turnovers",
+                "Перевірте залишки на 1 січня і рух цього рядка на вкладці «Примітки (форма № 5)»",
+            ),
         },
         /// A line of the form filled by hand.
         ManualLine = "statements.manual_line" => NoticeSpec {
@@ -224,6 +294,17 @@ engine::notices! {
                         дає облік у програмі",
             norm: NoticeNorm::Program {
                 reason: "Введені показники мають пріоритет над обліком, і бухгалтер бачить, де вони розходяться",
+            },
+            fix: COMPARATIVES_SET,
+        },
+        /// An entered total of the comparatives is not the sum of its lines.
+        ComparativesTotalMismatch = "statements.comparatives_total_mismatch" => NoticeSpec {
+            label: "Внесений підсумок порівняльних показників не дорівнює сумі рядків",
+            kind: NoticeKind::Warning,
+            condition: "Бухгалтер вніс у порівняльні показники підсумковий рядок, а рядки, з яких \
+                        він складається, не внесено або вони дають іншу суму понад похибку округлення",
+            norm: NoticeNorm::Program {
+                reason: "Програма бере підсумок, як його внесено, а у формі рядки мають давати підсумок",
             },
             fix: COMPARATIVES_SET,
         },
@@ -345,7 +426,38 @@ engine::notices! {
             norm: FS_Q33,
             fix: Fix::method(
                 "statements.comparatives.import",
-                "Внесіть порівняльні показники балансу на 1 січня або імпортуйте їх з XML поданої звітності",
+                "Внесіть порівняльні показники балансу на 1 січня або імпортуйте їх з XML поданої звітності. Якщо підприємство створено цього року, внесіть 0 хоча б в один рядок графи",
+            ),
+        },
+        /// The same in the file for the ДПС or the statistics body: the accountant confirms it before
+        /// the export.
+        PackageYearStartFromOpening = "statements.package_year_start_from_opening" => NoticeSpec {
+            label: "У файлі графа на початок року — вступні залишки",
+            kind: NoticeKind::Confirm {
+                confirmation: Confirmation::Param { method: "regforms.export", param: "confirmed" },
+            },
+            condition: "Облік у програмі почато після 1 січня року, і графа «На початок звітного \
+                        року» балансу у файлі звітності містить вступні залишки, бо порівняльних \
+                        показників на 1 січня не внесено",
+            norm: FS_Q33,
+            fix: Fix::method(
+                "statements.comparatives.set",
+                "Внесіть стан на 1 січня: «Фінансова звітність» → «Порівняльні показники», або імпортуйте його з XML поданої звітності. Якщо підприємство створено цього року, внесіть 0 хоча б в один рядок графи. Якщо воно існувало, але не діяло і залишки ті самі, підтвердьте вивантаження",
+            ),
+        },
+        /// The column of the previous year has no figures, though the enterprise worked then.
+        PreviousYearMissing = "statements.previous_year_missing" => NoticeSpec {
+            label: "Немає показників попереднього року",
+            kind: NoticeKind::Warning,
+            condition: "Графу «За аналогічний період попереднього року» форми № 2 або № 3 нема з \
+                        чого заповнити або заповнено не за весь період: облік у програмі почато \
+                        пізніше, а порівняльних показників не внесено. Підприємство тоді вже \
+                        працювало: облік почато зі вступних залишків, а дата державної реєстрації \
+                        в картці, якщо її вказано, не пізніша за цей період",
+            norm: NoticeNorm::law("НП(С)БО 1", "розд. III п. 5; додаток 1, форми № 2 і № 3, графа 4"),
+            fix: Fix::method(
+                "statements.comparatives.set",
+                "Внесіть показники попереднього року: «Фінансова звітність» → «Порівняльні показники», або імпортуйте їх з XML поданої звітності",
             ),
         },
         /// Ст. 12-1 Закону № 996-XIV: a large enterprise draws up the IFRS statements.
@@ -550,7 +662,7 @@ engine::notices! {
 
 #[cfg(test)]
 mod tests {
-    use engine::notice::NoticeCatalog;
+    use module_sdk_ledger::notice::NoticeCatalog;
 
     use super::StatementsNotice;
 

@@ -12,16 +12,16 @@
 
 use std::collections::BTreeMap;
 
-use engine::cash::OrderKind;
-use engine::core_catalogs::{
+use module_sdk_ledger::cash::OrderKind;
+use module_sdk_ledger::core_catalogs::{
     ContractData, CounterpartyData, CounterpartyKind, ItemData, ItemKind, WarehouseData,
     WarehouseKind,
 };
-use engine::kinds::{BankAccount, CashDesk, Contract, Counterparty, Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{Body, Kind, NumForm, Ref, RegisterRecord, TypedRow};
-use kernel::{Exact, GrossAmount, Rounding};
+use module_sdk_ledger::kernel::{Exact, GrossAmount, Rounding};
+use module_sdk_ledger::kinds::{BankAccount, CashDesk, Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Body, Kind, NumForm, Ref, RegisterRecord, TypedRow};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
@@ -76,7 +76,9 @@ const PRRO: &str = "4000123456";
 
 /// Registers the builder of the samples.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(TYPES, build));
+    m.contribute::<module_sdk_ledger::print::samples::Samples>(
+        module_sdk_ledger::print::samples::sample(TYPES, build),
+    );
 }
 
 /// The params of `catalog.list`.
@@ -262,12 +264,12 @@ fn item_card(ctx: &WriteCtx<'_>, item: Ref<Item>) -> Result<(bool, Option<Price>
 }
 
 /// The commission of a sample act or count: up to three employee records of `org` working on `on`,
-/// the first one being the chair (`engine::people::working_commission`); none if there are no
-/// records.
+/// the first one being the chair (`module_sdk_ledger::people::working_commission`); none if there
+/// are no records.
 fn commission(ctx: &WriteCtx<'_>, org: Id, on: Date) -> Result<Vec<Body>> {
-    let f = engine::people::CommissionMember::F;
+    let f = module_sdk_ledger::people::CommissionMember::F;
     Ok(
-        engine::people::working_commission(&ctx.read(), &org, &[], None, on, 3)?
+        module_sdk_ledger::people::working_commission(&ctx.read(), &org, &[], None, on, 3)?
             .into_iter()
             .map(|m| {
                 Body::new()
@@ -283,33 +285,28 @@ fn kopecks(value: Exact) -> Price {
     Price::new(value.round(Rounding::Kopeck).decimal())
 }
 
-/// A shop of the demo company at sale prices: the opening balance, a transfer from the main
-/// warehouse, a price change, a Z-report, a return to the warehouse and the year-end count
-/// with a shortage written off and a surplus taken in.
-fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'static str, Id>> {
-    let d = |day: u32| -> Result<Date> {
-        Date::from_ymd_opt(year, 12, day).ok_or_else(|| Error::internal("зразок: некоректна дата"))
-    };
-    let mut goods = Vec::new();
-    for row in goods_in_stock(ctx, org, d(1)?)? {
-        if row.2 >= Qty::from_int(10) && item_card(ctx, row.1)?.0 {
-            goods.push(row);
-        }
-    }
-    let Some((warehouse, item, qty, amount)) = goods.first().cloned() else {
-        return Err(Error::business(
-            "у демо-даних на 01.12 немає товару на складі (потрібно щонайменше 10 одиниць)",
-        ));
-    };
-    let unit_cost = amount
-        .unit_price(qty)
-        .ok_or_else(|| Error::internal("зразок: товар без кількості"))?;
-    // The prices keep every digit of the cost and are rounded to kopecks only once.
-    let base = match item_card(ctx, item)?.1 {
-        Some(p) if p.is_positive() => p.decimal(),
-        Some(_) | None => unit_cost.decimal() * dec!(1.5),
-    };
-    let price = kopecks(Exact::new(base * dec!(1.3)));
+/// The goods and the store that the samples share.
+struct Samples {
+    org: Id,
+    year: i32,
+    warehouse: Ref<Warehouse>,
+    item: Ref<Item>,
+    /// Another item in stock, for the surplus and the regrading.
+    other: Option<Ref<Item>>,
+    unit_cost: Price,
+    price: Price,
+    /// The price after the revaluation.
+    new_price: Price,
+    store: Ref<RetailStore>,
+}
+
+/// A day of December.
+fn december(year: i32, day: u32) -> Result<Date> {
+    Date::from_ymd_opt(year, 12, day).ok_or_else(|| Error::internal("зразок: некоректна дата"))
+}
+
+/// Creates the shop of the demo company and its warehouse.
+fn create_store(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Ref<RetailStore>> {
     let desk = first_of(ctx, CashDesk::CODE, org)?
         .ok_or_else(|| Error::business("у демо-даних немає каси"))?;
     let shop = card::<Warehouse>(
@@ -329,139 +326,259 @@ fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'static
             .set(s.prro_fiscal_number, PRRO.to_string())
             .set(s.address, "м. Київ, вул. Прикладна, 1".to_string()),
     )?;
-    let store: Ref<RetailStore> = Ref::new(store);
-    let at_store = || Body::new().set(StoreField::F.store, store);
-    let mut out = BTreeMap::new();
+    Ok(Ref::new(store))
+}
 
-    let o = OpeningLine::F;
-    let opening = Body::new()
-        .set(o.item, item)
-        .text(o.qty, Qty::from_int(50))
-        .form(o.price, price, NumForm::Fixed(2))
-        .set(o.cost, unit_cost * Qty::from_int(50));
-    let tables = Body::new().table(RetailOpeningTables::F.goods, [opening]);
-    let id = post(ctx, RETAIL_OPENING, (org, d(1)?), at_store(), tables)?;
-    out.insert(RETAIL_OPENING, id);
-
-    let header = Body::new()
-        .set(TransferInHeader::F.warehouse_from, warehouse)
-        .set(StoreField::F.store, store);
-    let t = TransferInLine::F;
-    let line = Body::new()
-        .set(t.item, item)
-        .text(t.qty, Qty::from_int(5))
-        .form(t.price, price, NumForm::Fixed(2));
-    let tables = Body::new().table(TransferInTables::F.goods, [line]);
-    let id = post(ctx, RETAIL_TRANSFER_IN, (org, d(2)?), header, tables)?;
-    out.insert(RETAIL_TRANSFER_IN, id);
-
-    let new_price = kopecks(Exact::new(price.decimal() * dec!(1.1)));
-    let header = at_store();
-    let p = PriceSettingLine::F;
-    let line = Body::new()
-        .set(p.item, item)
-        .form(p.new_price, new_price, NumForm::Fixed(2));
-    let tables = Body::new()
-        .table(PriceSettingTables::F.goods, [line])
-        .table(
-            PriceSettingTables::F.commission,
-            commission(ctx, org, d(3)?)?,
-        );
-    let id = post(ctx, RETAIL_PRICE_SETTING, (org, d(3)?), header, tables)?;
-    out.insert(RETAIL_PRICE_SETTING, id);
-
-    let order = engine::cash::require_order_number(ctx, &org, OrderKind::Receipt, d(10)?)?;
-    let sales = new_price * Qty::from_int(10);
-    let z = ZReportHeader::F;
-    let header = at_store()
-        .set(z.prro_fiscal_number, PRRO.to_string())
-        .set(z.z_fiscal_number, "1".to_string())
-        .set(z.shift_number, 1)
-        .set(z.sales_cash, sales)
-        .set(z.cash_order_number, order);
-    let l = ZLineBase::F;
-    let line = Body::new()
-        .set(l.item, item)
-        .text(l.qty, Qty::from_int(10))
-        .set(l.amount, GrossAmount::from_amount(sales));
-    let tables = Body::new().table(ZReportTables::F.sales, [line]);
-    let id = post(ctx, RETAIL_SALES_REPORT, (org, d(10)?), header, tables)?;
-    out.insert(RETAIL_SALES_REPORT, id);
-
-    let r = TransferOutHeader::F;
-    let header = at_store()
-        .set(r.target, Target::Warehouse)
-        .set(r.warehouse_to, warehouse);
-    let back = Body::new()
-        .set(TransferOutLine::F.item, item)
-        .text(TransferOutLine::F.qty, Qty::from_int(2));
-    let tables = Body::new().table(TransferOutTables::F.goods, [back]);
-    let id = post(ctx, RETAIL_TRANSFER_OUT, (org, d(11)?), header, tables)?;
-    out.insert(RETAIL_TRANSFER_OUT, id);
-
-    // The year-end count: one unit short of the book; one unit of another item found.
-    let mut count = new_doc(ctx, RETAIL_INVENTORY, (org, d(31)?), None)?;
-    let header = object(&mut count["header"])?;
-    header.write_explicit(StoreField::F.store, store);
-    let fill = DocParams {
-        doc: &count,
-        post: None,
-    };
-    let mut count = ctx.call_method(FILL_INVENTORY, serde_json::to_value(fill)?)?;
-    let table = InventoryTables::F.goods.name();
-    let i = InventoryLine::F;
-    let mut rows = Vec::new();
-    for row in count["tables"][table].as_array().into_iter().flatten() {
-        let mut row = row
-            .as_object()
-            .cloned()
-            .ok_or_else(|| Error::internal("зразок: некоректний рядок інвентаризації"))?;
-        let book = row
-            .read(i.qty_book)?
-            .ok_or_else(|| Error::internal("зразок: рядок інвентаризації без залишку"))?;
-        let actual = if row.read(i.item)? == Some(item) {
-            book - Qty::from_int(1)
-        } else {
-            book
+impl Samples {
+    /// The goods of the demo company with the largest stock, their prices, and a new shop.
+    fn create(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Samples> {
+        let mut goods = Vec::new();
+        for row in goods_in_stock(ctx, org, december(year, 1)?)? {
+            if row.2 >= Qty::from_int(10) && item_card(ctx, row.1)?.0 {
+                goods.push(row);
+            }
+        }
+        let Some((warehouse, item, qty, amount)) = goods.first().cloned() else {
+            return Err(Error::business(
+                "у демо-даних на 01.12 немає товару на складі (потрібно щонайменше 10 одиниць)",
+            ));
         };
-        row.write_explicit(i.qty_actual, actual);
-        rows.push(Value::Object(row));
+        let unit_cost = amount
+            .unit_price(qty)
+            .ok_or_else(|| Error::internal("зразок: товар без кількості"))?;
+        // The prices keep every digit of the cost and are rounded to kopecks only once.
+        let base = match item_card(ctx, item)?.1 {
+            Some(p) if p.is_positive() => p.decimal(),
+            Some(_) | None => unit_cost.decimal() * dec!(1.5),
+        };
+        let price = kopecks(Exact::new(base * dec!(1.3)));
+        let new_price = kopecks(Exact::new(price.decimal() * dec!(1.1)));
+        let other = goods.iter().find(|g| g.1 != item).map(|g| g.1);
+        Ok(Samples {
+            org,
+            year,
+            warehouse,
+            item,
+            other,
+            unit_cost,
+            price,
+            new_price,
+            store: create_store(ctx, org)?,
+        })
     }
-    let other = goods.iter().find(|g| g.1 != item).map(|g| g.1);
-    if let Some(other) = other {
-        let found = Body::new()
-            .set(i.item, other)
-            .text(i.qty_actual, Qty::from_int(1));
-        rows.push(found.into());
+
+    fn day(&self, day: u32) -> Result<Date> {
+        december(self.year, day)
     }
-    count["tables"][table] = Value::Array(rows);
-    count["tables"][InventoryTables::F.commission.name()] = Value::Array(
-        commission(ctx, org, d(31)?)?
-            .into_iter()
-            .map(Value::from)
-            .collect(),
-    );
-    let count = save(ctx, &count, false)?;
-    out.insert(RETAIL_INVENTORY, count);
-    // The count's regrading offset is saved as a draft: the goods of the demo year have no offset
-    // group, and a posted offset would take the shortage and the surplus that the write-off and the
-    // surplus below print.
-    if let Some(other) = other {
-        let mut offset = new_doc(ctx, RETAIL_REGRADING_OFFSET, (org, d(31)?), Some(count))?;
+
+    fn at_store(&self) -> Body {
+        Body::new().set(StoreField::F.store, self.store)
+    }
+
+    /// The opening balance of the shop.
+    fn opening(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let o = OpeningLine::F;
+        let opening = Body::new()
+            .set(o.item, self.item)
+            .text(o.qty, Qty::from_int(50))
+            .form(o.price, self.price, NumForm::Fixed(2))
+            .set(o.cost, self.unit_cost * Qty::from_int(50));
+        let tables = Body::new().table(RetailOpeningTables::F.goods, [opening]);
+        post(
+            ctx,
+            RETAIL_OPENING,
+            (self.org, self.day(1)?),
+            self.at_store(),
+            tables,
+        )
+    }
+
+    /// A transfer from the main warehouse.
+    fn transfer_in(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let header = Body::new()
+            .set(TransferInHeader::F.warehouse_from, self.warehouse)
+            .set(StoreField::F.store, self.store);
+        let t = TransferInLine::F;
+        let line = Body::new()
+            .set(t.item, self.item)
+            .text(t.qty, Qty::from_int(5))
+            .form(t.price, self.price, NumForm::Fixed(2));
+        let tables = Body::new().table(TransferInTables::F.goods, [line]);
+        post(
+            ctx,
+            RETAIL_TRANSFER_IN,
+            (self.org, self.day(2)?),
+            header,
+            tables,
+        )
+    }
+
+    /// The new price of the goods.
+    fn price_change(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let header = self.at_store();
+        let p = PriceSettingLine::F;
+        let line =
+            Body::new()
+                .set(p.item, self.item)
+                .form(p.new_price, self.new_price, NumForm::Fixed(2));
+        let tables = Body::new()
+            .table(PriceSettingTables::F.goods, [line])
+            .table(
+                PriceSettingTables::F.commission,
+                commission(ctx, self.org, self.day(3)?)?,
+            );
+        post(
+            ctx,
+            RETAIL_PRICE_SETTING,
+            (self.org, self.day(3)?),
+            header,
+            tables,
+        )
+    }
+
+    /// The sales of a day by a Z-report.
+    fn sales_report(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let order = module_sdk_ledger::cash::require_order_number(
+            ctx,
+            &self.org,
+            OrderKind::Receipt,
+            self.day(10)?,
+        )?;
+        let sales = self.new_price * Qty::from_int(10);
+        let z = ZReportHeader::F;
+        let header = self
+            .at_store()
+            .set(z.prro_fiscal_number, PRRO.to_string())
+            .set(z.z_fiscal_number, "1".to_string())
+            .set(z.shift_number, 1)
+            .set(z.sales_cash, sales)
+            .set(z.cash_order_number, order);
+        let l = ZLineBase::F;
+        let line = Body::new()
+            .set(l.item, self.item)
+            .text(l.qty, Qty::from_int(10))
+            .set(l.amount, GrossAmount::from_amount(sales));
+        let tables = Body::new().table(ZReportTables::F.sales, [line]);
+        post(
+            ctx,
+            RETAIL_SALES_REPORT,
+            (self.org, self.day(10)?),
+            header,
+            tables,
+        )
+    }
+
+    /// A return to the warehouse.
+    fn transfer_out(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let r = TransferOutHeader::F;
+        let header = self
+            .at_store()
+            .set(r.target, Target::Warehouse)
+            .set(r.warehouse_to, self.warehouse);
+        let back = Body::new()
+            .set(TransferOutLine::F.item, self.item)
+            .text(TransferOutLine::F.qty, Qty::from_int(2));
+        let tables = Body::new().table(TransferOutTables::F.goods, [back]);
+        post(
+            ctx,
+            RETAIL_TRANSFER_OUT,
+            (self.org, self.day(11)?),
+            header,
+            tables,
+        )
+    }
+
+    /// The year-end count: one unit short of the book; one unit of another item found.
+    fn count(&self, ctx: &mut WriteCtx<'_>) -> Result<Id> {
+        let mut count = new_doc(ctx, RETAIL_INVENTORY, (self.org, self.day(31)?), None)?;
+        let header = object(&mut count["header"])?;
+        header.write_explicit(StoreField::F.store, self.store);
+        let fill = DocParams {
+            doc: &count,
+            post: None,
+        };
+        let mut count = ctx.call_method(FILL_INVENTORY, serde_json::to_value(fill)?)?;
+        let table = InventoryTables::F.goods.name();
+        let i = InventoryLine::F;
+        let mut rows = Vec::new();
+        for row in count["tables"][table].as_array().into_iter().flatten() {
+            let mut row = row
+                .as_object()
+                .cloned()
+                .ok_or_else(|| Error::internal("зразок: некоректний рядок інвентаризації"))?;
+            let book = row
+                .read(i.qty_book)?
+                .ok_or_else(|| Error::internal("зразок: рядок інвентаризації без залишку"))?;
+            let actual = if row.read(i.item)? == Some(self.item) {
+                book - Qty::from_int(1)
+            } else {
+                book
+            };
+            row.write_explicit(i.qty_actual, actual);
+            rows.push(Value::Object(row));
+        }
+        if let Some(other) = self.other {
+            let found = Body::new()
+                .set(i.item, other)
+                .text(i.qty_actual, Qty::from_int(1));
+            rows.push(found.into());
+        }
+        count["tables"][table] = Value::Array(rows);
+        count["tables"][InventoryTables::F.commission.name()] = Value::Array(
+            commission(ctx, self.org, self.day(31)?)?
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        );
+        save(ctx, &count, false)
+    }
+
+    /// The count's regrading offset is saved as a draft: the goods of the demo year have no offset
+    /// group, and a posted offset would take the shortage and the surplus that the write-off and the
+    /// surplus below print.
+    fn regrading(&self, ctx: &mut WriteCtx<'_>, count: Id, other: Ref<Item>) -> Result<Id> {
+        let mut offset = new_doc(
+            ctx,
+            RETAIL_REGRADING_OFFSET,
+            (self.org, self.day(31)?),
+            Some(count),
+        )?;
         let p = OffsetPair::F;
         let pair = Body::new()
-            .set(p.shortage_item, item)
+            .set(p.shortage_item, self.item)
             .set(p.surplus_item, other)
             .text(p.qty, Qty::from_int(1));
         offset["tables"][OffsetTables::F.pairs.name()] = Value::Array(vec![pair.into()]);
-        out.insert(RETAIL_REGRADING_OFFSET, save(ctx, &offset, false)?);
+        save(ctx, &offset, false)
+    }
+}
+
+/// A shop of the demo company at sale prices: the opening balance, a transfer from the main
+/// warehouse, a price change, a Z-report, a return to the warehouse and the year-end count
+/// with a shortage written off and a surplus taken in.
+fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'static str, Id>> {
+    let samples = Samples::create(ctx, org, year)?;
+    let mut out = BTreeMap::from([
+        (RETAIL_OPENING, samples.opening(ctx)?),
+        (RETAIL_TRANSFER_IN, samples.transfer_in(ctx)?),
+        (RETAIL_PRICE_SETTING, samples.price_change(ctx)?),
+        (RETAIL_SALES_REPORT, samples.sales_report(ctx)?),
+        (RETAIL_TRANSFER_OUT, samples.transfer_out(ctx)?),
+    ]);
+    let count = samples.count(ctx)?;
+    out.insert(RETAIL_INVENTORY, count);
+    if let Some(other) = samples.other {
+        out.insert(
+            RETAIL_REGRADING_OFFSET,
+            samples.regrading(ctx, count, other)?,
+        );
     }
     let by_count = [
         (RETAIL_WRITEOFF, WriteoffTables::F.goods.name()),
         (RETAIL_SURPLUS, SurplusTables::F.goods.name()),
     ];
     for (ty, goods) in by_count {
-        let doc = new_doc(ctx, ty, (org, d(31)?), Some(count))?;
+        let doc = new_doc(ctx, ty, (org, samples.day(31)?), Some(count))?;
         if doc["tables"][goods]
             .as_array()
             .is_some_and(|g| !g.is_empty())
@@ -469,20 +586,18 @@ fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'static
             out.insert(ty, save(ctx, &doc, true)?);
         }
     }
-    online(ctx, org, d, (warehouse, item, price), &mut out)?;
+    online(ctx, &samples, &mut out)?;
     Ok(out)
 }
 
-/// The documents of the online sales: a buyer's payment through a payment agent and its crediting
-/// by the agent; a parcel handed to a delivery service, then handed to the buyer and reported, and
-/// another one returned.
-fn online(
-    ctx: &mut WriteCtx<'_>,
-    org: Id,
-    d: impl Fn(u32) -> Result<Date>,
-    (warehouse, item, price): (Ref<Warehouse>, Ref<Item>, Price),
-    out: &mut BTreeMap<&'static str, Id>,
-) -> Result<()> {
+/// A counterparty with its contract.
+struct Party {
+    counterparty: Ref<Counterparty>,
+    contract: Ref<Contract>,
+}
+
+/// The buyer without a name, «Неплатник».
+fn unnamed_buyer(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Party> {
     let buyer = crate::model::nonpayer::nonpayer_id(&ctx.read())?
         .ok_or_else(|| Error::business("у демо-даних немає контрагента «Неплатник»"))?;
     // The demo company of the samples has no shop, so the builder ensures the contract «Роздрібна
@@ -491,84 +606,141 @@ fn online(
     crate::model::nonpayer::ensure_contract(ctx, &org)?;
     let buyer_contract = crate::model::nonpayer::retail_contract(&ctx.read(), &org)?
         .ok_or_else(|| Error::business("у демо-даних немає договору «Роздрібна торгівля»"))?;
-    let (buyer, buyer_contract): (Ref<Counterparty>, Ref<Contract>) =
-        (Ref::new(buyer), Ref::new(buyer_contract));
-    // A hryvnia account of the demo company: the agent credits hryvnias.
+    Ok(Party {
+        counterparty: Ref::new(buyer),
+        contract: Ref::new(buyer_contract),
+    })
+}
+
+/// A hryvnia account of the demo company: the agent credits hryvnias.
+fn hryvnia_account(ctx: &WriteCtx<'_>, org: Id) -> Result<Id> {
     let mut bank = None;
     for b in ctx.read().catalog_items(BankAccount::CODE, Some(&org))? {
-        let holder = engine::cash::Holder::load(
+        let holder = module_sdk_ledger::cash::Holder::load(
             &ctx.read(),
-            engine::cash::HolderKind::Bank,
+            module_sdk_ledger::cash::HolderKind::Bank,
             &org,
-            engine::cash::HolderRef::new(b.id),
+            module_sdk_ledger::cash::HolderRef::new(b.id),
         )?;
-        if holder.currency == kernel::Currency::UAH.as_str() && !b.deletion_mark {
+        if holder.currency == module_sdk_ledger::kernel::Currency::UAH.as_str() && !b.deletion_mark
+        {
             bank = Some(b.id);
             break;
         }
     }
-    let bank =
-        bank.ok_or_else(|| Error::business("у демо-даних немає гривневого банківського рахунку"))?;
+    bank.ok_or_else(|| Error::business("у демо-даних немає гривневого банківського рахунку"))
+}
+
+/// Creates a company with its contract.
+fn party(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    name: &str,
+    contract: &str,
+    edrpou: &str,
+) -> Result<Party> {
     let c = CounterpartyData::F;
     let k = ContractData::F;
-    let party = |ctx: &mut WriteCtx<'_>,
-                 name: &str,
-                 contract: &str,
-                 edrpou: &str|
-     -> Result<(Ref<Counterparty>, Ref<Contract>)> {
-        let cp = card::<Counterparty>(
-            ctx,
-            name,
-            Body::new()
-                .set(c.kind, CounterpartyKind::Legal)
-                .set(c.edrpou, edrpou.to_string()),
-        )?;
-        let ct = card::<Contract>(
-            ctx,
-            contract,
-            Body::new()
-                .org(org)
-                .set(k.counterparty, Ref::<Counterparty>::new(cp))
-                .set(
-                    k.kind,
-                    engine::core_catalogs::CONTRACT_KIND_OTHER.to_string(),
-                ),
-        )?;
-        Ok((Ref::new(cp), Ref::new(ct)))
-    };
-    // The agent: the payment of an order and its crediting less the fee.
-    let (agent, agent_contract) = party(
+    let cp = card::<Counterparty>(
         ctx,
+        name,
+        Body::new()
+            .set(c.kind, CounterpartyKind::Legal)
+            .set(c.edrpou, edrpou.to_string()),
+    )?;
+    let ct = card::<Contract>(
+        ctx,
+        contract,
+        Body::new()
+            .org(org)
+            .set(k.counterparty, Ref::<Counterparty>::new(cp))
+            .set(
+                k.kind,
+                module_sdk_ledger::core_catalogs::CONTRACT_KIND_OTHER.to_string(),
+            ),
+    )?;
+    Ok(Party {
+        counterparty: Ref::new(cp),
+        contract: Ref::new(ct),
+    })
+}
+
+/// The documents of the online sales: a buyer's payment through a payment agent and its crediting
+/// by the agent; a parcel handed to a delivery service, then handed to the buyer and reported, and
+/// another one returned.
+fn online(
+    ctx: &mut WriteCtx<'_>,
+    samples: &Samples,
+    out: &mut BTreeMap<&'static str, Id>,
+) -> Result<()> {
+    let buyer = unnamed_buyer(ctx, samples.org)?;
+    agent_documents(ctx, samples, &buyer, out)?;
+    delivery_documents(ctx, samples, &buyer, out)
+}
+
+/// The agent: the payment of an order and its crediting less the fee.
+fn agent_documents(
+    ctx: &mut WriteCtx<'_>,
+    samples: &Samples,
+    buyer: &Party,
+    out: &mut BTreeMap<&'static str, Id>,
+) -> Result<()> {
+    let agent = party(
+        ctx,
+        samples.org,
         "ТОВ «ПейСервіс» (зразок)",
         "Договір про прийом платежів (зразок)",
         "42000084",
     )?;
     let ah = AgentPaymentHeader::F;
     let header = Body::new()
-        .set(ah.agent, agent)
-        .set(ah.agent_contract, agent_contract);
+        .set(ah.agent, agent.counterparty)
+        .set(ah.agent_contract, agent.contract);
     let al = AgentPaymentLine::F;
     let row = Body::new()
-        .set(al.counterparty, buyer)
-        .set(al.contract, buyer_contract)
+        .set(al.counterparty, buyer.counterparty)
+        .set(al.contract, buyer.contract)
         .set(al.order, "1001".to_string())
-        .set(al.amount, price * Qty::from_int(2));
+        .set(al.amount, samples.price * Qty::from_int(2));
     let tables = Body::new().table(AgentPaymentTables::F.buyer_payments, [row]);
-    let payment = post(ctx, RETAIL_AGENT_PAYMENT, (org, d(12)?), header, tables)?;
+    let payment = post(
+        ctx,
+        RETAIL_AGENT_PAYMENT,
+        (samples.org, samples.day(12)?),
+        header,
+        tables,
+    )?;
     out.insert(RETAIL_AGENT_PAYMENT, payment);
-    let mut settlement = new_doc(ctx, RETAIL_AGENT_SETTLEMENT, (org, d(13)?), Some(payment))?;
+    let mut settlement = new_doc(
+        ctx,
+        RETAIL_AGENT_SETTLEMENT,
+        (samples.org, samples.day(13)?),
+        Some(payment),
+    )?;
     let sh = AgentSettlementHeader::F;
     let header = object(&mut settlement["header"])?;
-    header.write_explicit(sh.bank_account, Ref::<BankAccount>::new(bank));
+    header.write_explicit(
+        sh.bank_account,
+        Ref::<BankAccount>::new(hryvnia_account(ctx, samples.org)?),
+    );
     header.write_explicit(
         sh.withheld_fee,
-        kopecks(Exact::new(price.decimal() * dec!(0.05))) * Qty::from_int(1),
+        kopecks(Exact::new(samples.price.decimal() * dec!(0.05))) * Qty::from_int(1),
     );
     out.insert(RETAIL_AGENT_SETTLEMENT, save(ctx, &settlement, true)?);
+    Ok(())
+}
 
-    // The delivery service: two parcels handed over, one handed to the buyer, one returned.
-    let (carrier, delivery_service_contract) = party(
+/// The delivery service: two parcels handed over, one handed to the buyer, one returned.
+fn delivery_documents(
+    ctx: &mut WriteCtx<'_>,
+    samples: &Samples,
+    buyer: &Party,
+    out: &mut BTreeMap<&'static str, Id>,
+) -> Result<()> {
+    let carrier = party(
         ctx,
+        samples.org,
         "ТОВ «Швидка Доставка» (зразок)",
         "Договір про доставку і накладений платіж (зразок)",
         "42000090",
@@ -583,22 +755,22 @@ fn online(
     let mut handovers = Vec::new();
     for tracking_number in ["20450000000001", "20450000000002"] {
         let header = Body::new()
-            .set(hh.counterparty, buyer)
-            .set(hh.contract, buyer_contract)
-            .set(hh.delivery_service, carrier)
-            .set(hh.delivery_service_contract, delivery_service_contract)
-            .set(hh.warehouse, warehouse)
+            .set(hh.counterparty, buyer.counterparty)
+            .set(hh.contract, buyer.contract)
+            .set(hh.delivery_service, carrier.counterparty)
+            .set(hh.delivery_service_contract, carrier.contract)
+            .set(hh.warehouse, samples.warehouse)
             .set(hh.delivery_warehouse, Ref::<Warehouse>::new(transit))
             .set(hh.tracking_number, tracking_number.to_string());
         let line = Body::new()
-            .set(hl.item, item)
+            .set(hl.item, samples.item)
             .text(hl.qty, Qty::from_int(1))
-            .form(hl.price, price, NumForm::Fixed(2));
+            .form(hl.price, samples.price, NumForm::Fixed(2));
         let tables = Body::new().table(HandoverTables::F.goods, [line]);
         handovers.push(post(
             ctx,
             RETAIL_DELIVERY_HANDOVER,
-            (org, d(14)?),
+            (samples.org, samples.day(14)?),
             header,
             tables,
         )?);
@@ -606,24 +778,30 @@ fn online(
     out.insert(RETAIL_DELIVERY_HANDOVER, handovers[0]);
     let rh = DeliveryReportHeader::F;
     let header = Body::new()
-        .set(rh.delivery_service, carrier)
-        .set(rh.delivery_service_contract, delivery_service_contract);
+        .set(rh.delivery_service, carrier.counterparty)
+        .set(rh.delivery_service_contract, carrier.contract);
     let parcel = Body::new().set(
         DeliveredParcel::F.handover,
-        engine::typed::Link::<
-            engine::links::Executes,
+        module_sdk_ledger::typed::Link::<
+            module_sdk_ledger::links::Executes,
             crate::documents::retail_delivery_handover::RetailDeliveryHandover,
         >::new(handovers[0]),
     );
     let tables = Body::new().table(DeliveryReportTables::F.parcels, [parcel]);
     out.insert(
         RETAIL_DELIVERY_REPORT,
-        post(ctx, RETAIL_DELIVERY_REPORT, (org, d(16)?), header, tables)?,
+        post(
+            ctx,
+            RETAIL_DELIVERY_REPORT,
+            (samples.org, samples.day(16)?),
+            header,
+            tables,
+        )?,
     );
     let ret = new_doc(
         ctx,
         RETAIL_DELIVERY_RETURN,
-        (org, d(17)?),
+        (samples.org, samples.day(17)?),
         Some(handovers[1]),
     )?;
     out.insert(RETAIL_DELIVERY_RETURN, save(ctx, &ret, true)?);

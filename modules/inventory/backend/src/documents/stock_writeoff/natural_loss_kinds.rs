@@ -1,5 +1,5 @@
 //! Natural loss norms for grain and petroleum products: the formulas of their acts applied to the
-//! daily flows of the group's goods at the warehouse between the counts.
+//! daily flows of the item at the warehouse between its counts.
 //!
 //! **Grain** (наказ Мінагрополітики від 12.06.2019 № 316, Порядок розрахунку норм природних втрат
 //! зерна, z0743-19, розд. II п. 3–4): for a term of storage up to three months the norm is X = (б −
@@ -28,12 +28,14 @@
 use std::collections::BTreeMap;
 
 use chrono::Datelike;
-use engine::ports::{LossBase, LossNorm};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{Kind, Ref, RegisterRecord};
-use kernel::Exact;
-use kernel::Percent;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::ports::LossBase;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
 use rust_decimal::prelude::ToPrimitive;
 
 use super::NormCalc;
@@ -66,7 +68,11 @@ pub struct Figures {
 /// Whether the act with the norms of a base is in force on `date`. For the shop and warehouse bases
 /// it always is, since наказ № 88 is in force. The program does not compute the acts of the USSR,
 /// and between them and the new acts there were no norms.
-pub fn act_in_force(ctx: &dyn engine::BoundedReads, base: LossBase, date: Date) -> Result<bool> {
+pub fn act_in_force(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    base: LossBase,
+    date: Date,
+) -> Result<bool> {
     Ok(match base {
         LossBase::RetailTurnover | LossBase::WarehouseIssued => true,
         LossBase::Grain316 => match norms::GRAIN_ACT.on(ctx, date)? {
@@ -80,7 +86,7 @@ pub fn act_in_force(ctx: &dyn engine::BoundedReads, base: LossBase, date: Date) 
     })
 }
 
-/// Flows of one norm's goods at the warehouse.
+/// Flows of an item at the warehouse.
 #[derive(Debug, Default)]
 struct Flow {
     /// The balance before the period.
@@ -95,54 +101,45 @@ struct Flow {
 
 /// Computes the grain and petroleum product norms in `calcs`: their figures and the allowed loss.
 pub fn apply(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     count: &Document,
-    warehouse: Ref<engine::kinds::Warehouse>,
-    previous: Option<Date>,
-    norms_in_effect: &[LossNorm],
+    warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
     calcs: &mut [NormCalc],
 ) -> Result<()> {
-    let wanted: Vec<usize> = calcs
+    let wanted: BTreeMap<Ref<Item>, usize> = calcs
         .iter()
         .enumerate()
         .filter(|(_, c)| matches!(c.norm.base, LossBase::Grain316 | LossBase::Petroleum686))
-        .map(|(i, _)| i)
+        .map(|(i, c)| (c.item, i))
         .collect();
     if wanted.is_empty() {
         return Ok(());
     }
-    // Collects the flows of every item of these norms, from the first movement through the day of
+    // Collects the flows of the items of these norms, from the first movement through the day of
     // the count (the warehouse is the first dimension of `stock`, so these are the movements of its
     // key).
     let moves = ctx.movements_of_period(
         StockRecord::CODE,
         &doc.org,
-        kernel::dates::OPEN_START,
+        dates::OPEN_START,
         count.date,
         &DimFilter::new().dim(StockRecord::F.warehouse, &warehouse),
     )?;
-    let period_start = previous.and_then(|p| p.succ_opt());
     let mut flows: BTreeMap<usize, Flow> = BTreeMap::new();
-    let mut item_pos: BTreeMap<Ref<engine::kinds::Item>, Option<usize>> = BTreeMap::new();
     let mut operation: BTreeMap<Id, bool> = BTreeMap::new();
     for m in moves {
         if m.recorder_id == doc.id {
             continue;
         }
         let rec = StockRecord::from_reg_row(&m.row)?;
-        let Some(item) = rec.item else { continue };
-        let pos = match item_pos.get(&item) {
-            Some(p) => *p,
-            None => {
-                let p = super::item_norm(ctx, norms_in_effect, &item.id())?;
-                item_pos.insert(item, p);
-                p
-            }
-        };
-        let Some(p) = pos.filter(|p| wanted.contains(p)) else {
+        let Some(&p) = rec.item.as_ref().and_then(|i| wanted.get(i)) else {
             continue;
         };
+        let period_start = calcs
+            .get(p)
+            .and_then(|c| c.previous)
+            .and_then(|d| d.succ_opt());
         let qty = rec.qty.abs();
         let signed = if m.sign < 0 { -qty } else { qty };
         let day = m.moment.date;
@@ -177,11 +174,12 @@ pub fn apply(
             }
         }
     }
-    let actual = actual_balances(ctx, count, norms_in_effect)?;
-    for p in wanted {
+    let actual = actual_balances(count)?;
+    for p in wanted.into_values() {
         let Some(c) = calcs.get_mut(p) else { continue };
         // saturate: a norm without movements of its goods has an empty flow
         let flow = flows.remove(&p).unwrap_or_default();
+        let period_start = c.previous.and_then(|d| d.succ_opt());
         // saturate: without an earlier count and movements the period is the day of the count
         let start = period_start.or(flow.first).unwrap_or(count.date);
         let card = ctx
@@ -190,8 +188,8 @@ pub fn apply(
             .strict()?;
         match c.norm.base {
             LossBase::Grain316 => {
-                // saturate: a group without goods in the count has no actual balance
-                let base = c.issued + actual.get(&p).copied().unwrap_or(Qty::ZERO);
+                // saturate: an item missing from the count has no actual balance
+                let base = c.issued + actual.get(&c.item).copied().unwrap_or(Qty::ZERO);
                 grain(ctx, count.date, &card, &flow, start, base, c)?;
             }
             LossBase::Petroleum686 => petroleum(ctx, count.date, &card, &flow, start, c)?,
@@ -201,19 +199,12 @@ pub fn apply(
     Ok(())
 }
 
-/// The actual balance of the count per norm (the goods of its group).
-fn actual_balances(
-    ctx: &dyn engine::BoundedReads,
-    count: &Document,
-    norms_in_effect: &[LossNorm],
-) -> Result<BTreeMap<usize, Qty>> {
+/// The actual balances of the items of the count.
+fn actual_balances(count: &Document) -> Result<BTreeMap<Ref<Item>, Qty>> {
     let mut out = BTreeMap::new();
     for row in count.table_draft(InventoryCountTables::F.goods).strict()? {
-        let (Some(item), Some(actual)) = (row.item, row.actual_qty) else {
-            continue;
-        };
-        if let Some(p) = super::item_norm(ctx, norms_in_effect, &item.id())? {
-            *out.entry(p).or_insert(Qty::ZERO) += actual;
+        if let (Some(item), Some(actual)) = (row.item, row.actual_qty) {
+            *out.entry(item).or_insert(Qty::ZERO) += actual;
         }
     }
     Ok(out)
@@ -243,7 +234,7 @@ fn pct(p: Option<Percent>) -> Percent {
 
 /// The norm of grain (Порядок № 316, розд. II п. 3–4).
 fn grain(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     on: Date,
     card: &NaturalLossNormDataDraft,
     flow: &Flow,
@@ -268,7 +259,7 @@ fn grain(
         // saturate: nothing received and no balance — no days of storage
         .unwrap_or(Exact::ZERO)
         .decimal()
-        .round_dp_with_strategy(0, kernel::ROUNDING);
+        .round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING);
     let days_i = days
         .to_i64()
         .ok_or_else(|| Error::internal("термін зберігання партії не вміщується в число діб"))?;
@@ -296,7 +287,9 @@ fn grain(
     let m = pct(card.mechanical_percent).value();
     let k = k.exact().decimal();
     // X = (б − m) × 0,011 × в + m, to 0,001 %
-    let x = Percent::new(((b - m) * k * days + m).round_dp_with_strategy(3, kernel::ROUNDING));
+    let x = Percent::new(
+        ((b - m) * k * days + m).round_dp_with_strategy(3, module_sdk_ledger::kernel::ROUNDING),
+    );
     c.figures.percent = Some(x);
     // Base × X / 100, to 0,001 of the unit.
     c.allowed = (Exact::from(base) * x).to_qty().max_of(Qty::ZERO);
@@ -305,7 +298,7 @@ fn grain(
 
 /// The norm of petroleum products (постанова КМУ № 686).
 fn petroleum(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     on: Date,
     card: &NaturalLossNormDataDraft,
     flow: &Flow,

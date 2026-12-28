@@ -4,12 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/signed_in_user.dart';
 import '../../core/ui/app_dialog/app_dialog.dart';
 import '../../core/ui/ds/ds.dart';
 import '../../shell/app_shell/shell_slots.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'auth_controller.dart';
-import 'auth_models.dart';
 import 'password_dialog/password_dialog.dart';
 
 /// «Олег Петренко ▾» in the top bar, with «Змінити пароль…», «Хто працює»,

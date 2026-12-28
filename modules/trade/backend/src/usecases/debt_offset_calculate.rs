@@ -1,16 +1,16 @@
-//! `trade.debtOffset.calculate {org, counterparty, date?}` — mutual debts with a counterparty in UAH
-//! contracts and the largest possible offset.
+//! `trade.debtOffset.calculate {org, counterparty, date?}` — mutual debts with a counterparty in
+//! the currencies of their contracts and the largest possible offset.
 
 use crate::documents::debt_offset::DebtOffset;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::queries::debt_offset_suggest::{SuggestResult, debt_offset_suggest};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DebtOffsetSuggestInput {
         org: ["required", "uuid"],
@@ -30,18 +30,18 @@ impl Query for DebtOffsetCalculate {
         "Взаємні борги з контрагентом і найбільша можлива сума заліку";
     /// An unknown counterparty or contract.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = DebtOffsetSuggestInput;
     type Output = SuggestResult;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: DebtOffsetSuggestInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<SuggestResult> {
         debt_offset_suggest(
             ctx,

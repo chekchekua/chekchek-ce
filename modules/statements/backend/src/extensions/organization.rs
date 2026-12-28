@@ -3,12 +3,12 @@
 //! category of the enterprise (X12).
 
 use chrono::Datelike;
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::Organization;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{NoFields, NoTables};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{NoFields, NoTables};
 
 use crate::model::edition::Framework;
 use crate::queries::store;
@@ -23,7 +23,7 @@ impl Extension for StatementsOfOrganization {
     type Tables = NoTables;
 
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,
@@ -47,8 +47,8 @@ impl Extension for StatementsOfOrganization {
 /// `enterpriseCategory` on the card is checked by the card's own rules (an error). The card is
 /// saved anyway.
 pub fn organization_warnings(
-    ctx: &dyn engine::BoundedReads,
-    item: &engine::catalog::CatalogItem,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &module_sdk_ledger::catalog::CatalogItem,
 ) -> Result<Vec<Notice>> {
     // saturate(input): `organization_warnings` reads the input of a form, a card or a draft before
     // it is saved; the generic check of the save names a malformed field

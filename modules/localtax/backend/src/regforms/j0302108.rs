@@ -7,21 +7,26 @@
 use crate::model::norms::PROPERTY_TRANSPORT_DECLARATION_DEADLINE;
 use crate::rules::notices::LocaltaxNotice;
 use chrono::{Datelike, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
-use regforms::Term;
-use regforms::forms::{
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PayerKind;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::Term;
+use module_sdk_ledger::xml::forms::{
     Dec2, Int, J0302108, J0302108Required, J0312108, J0312108Required, J0312208, J0312208Required,
 };
-use regforms::{
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::{
     Check, DocState, FillRequest, Filled, FormData, FormPackage, PreviousForm, TaxPeriodKind,
 };
 
+use super::cells;
 use super::common::{
-    self, ClarifyColumn, ClarifyYears, ObjectPart, SelfCorrectionFine, clarify, community_of,
-    date_param, day_of, fixed, month_text_of, nonzero, put_amount, to_office_of, whole_uah,
+    self, ClarifyColumn, ClarifyYears, CommunityRequest, ObjectPart, SelfCorrectionFine, clarify,
+    day_of, fixed, month_text_of, nonzero, put, put_amount, put_text, to_office_of, whole_uah,
 };
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::domain::property::EstateYear;
 use crate::domain::units::SquareMeters;
@@ -36,12 +41,13 @@ pub const RESIDENTIAL: &str = "J0312108";
 pub const NON_RESIDENTIAL: &str = "J0312208";
 
 pub fn package() -> FormPackage {
-    FormPackage::new(FORM).own_calendar()
+    let package = FormPackage::new(FORM).own_calendar()
+        .for_payer(PayerKind::of_code(FORM))
         .norm("наказ Мінфіну від 10.04.2015 № 408 у ред. наказу від 10.11.2022 № 371, зі змінами наказів від 26.09.2023 № 519 і від 09.09.2024 № 431; ПКУ ст. 266")
-        .from_year_start(&[TaxPeriodKind::Year], regforms::PreStart::Include /* the tax is of the objects (land, cars, real estate) for the whole year, not of the turnovers of the books */)
+        .from_year_start(&[TaxPeriodKind::Year], PreStart::Include /* the tax is of the objects (land, cars, real estate) for the whole year, not of the turnovers of the books */)
         // The amendments of № 431 of 09.09.2024 apply from the returns for 2025 (`valid_from`
         // unverified).
-        .valid_from(kernel::period!(2025, 12))
+        .valid_from(module_sdk_ledger::kernel::period!(2025, 12))
         // Due «щороку до 20 лютого» (пп. 266.7.5 ПКУ): the norm
         // `localtax.property_transport_declaration_deadline`.
         .deadline(
@@ -63,11 +69,16 @@ pub fn package() -> FormPackage {
         .check(Check::new(
             "R051G3 = sum(J0312108.R03G23)",
             "Рядок 5.1 = сума графи 23 рядка 3 розділу I додатків 1",
-        ))
+        ));
+    cells::j0302108::describe(package)
 }
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package(), fill));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
+        // Filed by legal entities: the property tax of a natural person is computed by the tax authority (пп. 266.7.1, 266.7.5 ПКУ).
+        package().for_payer(PayerKind::Legal),
+        fill,
+    ));
 }
 
 /// The communities served by the tax office of `community` (the same reference or code).
@@ -78,7 +89,7 @@ fn same_office(all: &[Community], community: &Community) -> Vec<Community> {
         .filter(|c| c.id == community.id || (key(c).is_some() && key(c) == key(community)))
         .cloned()
         .collect();
-    out.sort_by_cached_key(|c| (c.katottg, engine::catalog::uk_sort_key(&c.name)));
+    out.sort_by_cached_key(|c| (c.katottg, module_sdk_ledger::catalog::uk_sort_key(&c.name)));
     out
 }
 
@@ -87,6 +98,8 @@ fn same_office(all: &[Community], community: &Community) -> Vec<Community> {
 /// (7).
 #[derive(Debug, Clone, Copy, Default)]
 struct AnnexTotals {
+    /// How many annexes of the kind the return has.
+    annexes: u32,
     due: Amount,
     increase: Amount,
     decrease: Amount,
@@ -107,8 +120,8 @@ impl AnnexTotals {
 }
 
 /// The marks of an annex clarification (the community from the previous return).
-struct AnnexClarification<'a> {
-    prev: &'a PreviousForm,
+struct AnnexClarification {
+    prev: PreviousForm,
     /// The self-correction fine (п. 50.1 ПКУ): a share of the increase that corrects an error
     /// (рядок 5.2) in the quarters whose payment deadline has passed.
     fine: SelfCorrectionFine,
@@ -164,6 +177,7 @@ macro_rules! estate_annex {
         f.HKATOTTG = Some(community.katottg.as_str().to_string());
         if req.state == DocState::Clarifying {
             f.HZYP = Some(year.into());
+            f.HNUM_U = req.corrected_number();
         }
         let mut area = SquareMeters::ZERO;
         let (mut annual, mut relief, mut due) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
@@ -180,19 +194,11 @@ macro_rules! estate_annex {
                 ))
             })?;
             f.T1RXXXXG2.set(r, class);
-            if let Some(k) = &e.katottg {
-                f.T1RXXXXG3S.set(r, k.as_str());
-            }
-            if !e.address.is_empty() {
-                f.T1RXXXXG4S.set(r, e.address.as_str());
-            }
-            if !e.registry_number.is_empty() {
-                f.T1RXXXXG5S.set(r, e.registry_number.as_str());
-            }
+            put(&mut f.T1RXXXXG3S, r, e.katottg.as_ref().map(|k| k.as_str()));
+            put_text(&mut f.T1RXXXXG4S, r, &e.address);
+            put_text(&mut f.T1RXXXXG5S, r, &e.registry_number);
             f.T1RXXXXG6D.set(r, e.owned_from);
-            if let Some(t) = e.owned_to.filter(|t| t.year() == year) {
-                f.T1RXXXXG7D.set(r, t);
-            }
+            put(&mut f.T1RXXXXG7D, r, e.owned_to.filter(|t| t.year() == year));
             f.T1RXXXXG8S.set(r, e.share_text.as_str());
             f.T1RXXXXG9
                 .set(r, fixed::<4>(y.area.value().decimal(), "Площа об'єкта, м²")?);
@@ -263,7 +269,7 @@ macro_rules! estate_annex {
             *total = nonzero(v);
             *in_year = nonzero(v);
         }
-        let clarification: Option<AnnexClarification<'_>> = $clarification;
+        let clarification: Option<AnnexClarification> = $clarification;
         let mut base = super::common::FineBase::default();
         if let Some(c) = clarification {
             let columns = vec![$(
@@ -285,7 +291,7 @@ macro_rules! estate_annex {
                 increase_other: Some(&mut f.R052G2),
                 decrease: Some(&mut f.R06G2),
             };
-            base = clarify(columns, years, c.prev, &c.fine, year)?;
+            base = clarify(columns, years, &c.prev, &c.fine, year)?;
         }
         let totals = [f.$due_year, f.R05G3, f.R06G3, f.R07G3];
         Ok::<_, Error>((f, totals, base))
@@ -293,43 +299,125 @@ macro_rules! estate_annex {
 }
 
 fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
-    let mut errors = Vec::new();
-    let community = community_of(ctx, req, &mut errors)?;
-    let from = date_param(req, "from", &mut errors);
-    let changes = date_param(req, "changesFrom", &mut errors);
-    Error::check(errors)?;
-    let Some(community) = community else {
-        return Err(Error::internal("громаду не прочитано"));
-    };
-    let year = req.period.year_of().get();
+    let asked = CommunityRequest::read(ctx, req)?;
+    let year = req.period.year_of();
+    let served = served_with(ctx, &asked.community)?;
+    let served_ids: Vec<Ref<TerritorialCommunity>> = served.iter().map(|c| c.id).collect();
+    let (estates, problems) =
+        estate_rows(ctx, &req.org, year, |e| served_ids.contains(&e.community))?;
+    let clarification = Clarification::load(ctx, req, &served_ids)?;
+    let filed = clarification.as_ref().and(req.previous.as_ref());
+    let filed_annexes: Vec<&PreviousForm> = filed.map_or_else(Vec::new, |previous| {
+        [EstateKind::Residential, EstateKind::NonResidential]
+            .into_iter()
+            .flat_map(|kind| previous.forms_of(kind.annex_code()))
+            .collect()
+    });
+    if estates.is_empty() && problems.is_empty() && filed_annexes.is_empty() {
+        return Err(Error::business(format!(
+            "У громаді «{}» немає об'єктів нерухомості організації, що оподатковуються у {} році: декларацію не подають",
+            asked.community.name,
+            year.get()
+        )));
+    }
+
+    let mut main = J0302108::new(J0302108Required {
+        HNY: req.sequence.into(),
+    });
+    fill_dates(&mut main, req, &asked, &estates);
+    let served = with_filed(ctx, served, &filed_annexes)?;
+    let mut annexes = Annexes::default();
+    for community in &served {
+        for kind in [EstateKind::Residential, EstateKind::NonResidential] {
+            annexes.add(req, community, kind, &estates, clarification.as_ref())?;
+        }
+    }
+    annexes.fill_main(&mut main);
+
+    let mut filled = Filled::new(main);
+    for form in annexes.forms {
+        filled = filled.annex(form);
+    }
+    let mut filled = to_office_of(ctx, &asked.community, filled);
+    for problem in problems {
+        filled = filled.error("community.propertyRates", problem.message());
+    }
+    if let Some(notice) = common::no_number_notice(req) {
+        filled = filled.notice(notice);
+    }
+    if let Some(left_out) = annexes
+        .fine
+        .notice(annexes.residential.fine + annexes.other.fine)
+    {
+        filled = filled.notice(left_out);
+    }
+    if let Some(late) =
+        common::new_after_deadline_warning(ctx, req, &package(), "категорія 106.07, № 31297")?
+    {
+        filled = filled.notice(late);
+    }
+    Ok(filled)
+}
+
+/// The communities served by the tax office of `community`, itself included: one return covers
+/// them all.
+fn served_with(ctx: &ReadCtx<'_>, community: &Community) -> Result<Vec<Community>> {
     let all: Vec<Community> = ctx
         .catalog_items(TerritorialCommunity::CODE, None)?
         .iter()
         .map(Community::from_item)
         .collect::<Result<_>>()?;
-    let served = same_office(&all, &community);
-    let ids: Vec<Ref<TerritorialCommunity>> = served.iter().map(|c| c.id).collect();
-    let (estates, problems) = estate_rows(ctx, &req.org, req.period.year_of(), |e| {
-        ids.contains(&e.community)
-    })?;
-    if estates.is_empty() && problems.is_empty() {
-        return Err(Error::business(format!(
-            "У громаді «{}» немає об'єктів нерухомості організації, що оподатковуються у {year} році: декларацію не подають",
-            community.name
-        )));
+    Ok(same_office(&all, community))
+}
+
+/// The communities of the return and those of the annexes of the filed one, which may have moved to
+/// another tax office since: their annexes go down to zero.
+fn with_filed(
+    ctx: &ReadCtx<'_>,
+    mut served: Vec<Community>,
+    filed: &[&PreviousForm],
+) -> Result<Vec<Community>> {
+    let codes = filed.iter().filter_map(|f| community_of_annex(f));
+    let missing: Vec<&str> = codes
+        .filter(|code| !served.iter().any(|c| c.katottg.as_str() == *code))
+        .collect();
+    if missing.is_empty() {
+        return Ok(served);
     }
-    let mut main = J0302108::new(J0302108Required {
-        HNY: req.sequence.into(),
-    });
-    let from = from.or_else(|| {
-        let dates: Vec<NaiveDate> = estates.iter().map(|y| y.estate.owned_from).collect();
-        (!dates.iter().any(|d| d.year() < year))
-            .then(|| dates.into_iter().min())
-            .flatten()
-    });
+    for item in ctx.catalog_items(TerritorialCommunity::CODE, None)? {
+        let community = Community::from_item(&item)?;
+        if missing.contains(&community.katottg.as_str())
+            && !served.iter().any(|c| c.katottg == community.katottg)
+        {
+            served.push(community);
+        }
+    }
+    Ok(served)
+}
+
+/// The КАТОТТГ code of the community of a filed annex.
+fn community_of_annex(form: &PreviousForm) -> Option<&str> {
+    form.text(J0312108::HKATOTTG.name())
+}
+
+/// The dates «починаючи з» and «з урахуванням уточнень з» and the year a clarifying return
+/// corrects.
+fn fill_dates(
+    main: &mut J0302108,
+    req: &FillRequest,
+    asked: &CommunityRequest,
+    estates: &[EstateYear],
+) {
+    let year = req.period.year_of().get();
+    let from = asked
+        .from
+        .or_else(|| common::all_new_since(estates.iter().map(|y| y.estate.owned_from), year));
+    main.HDAY2 = day_of(from);
+    main.HMONTH2 = month_text_of(from);
+
     // «з урахуванням уточнень з» of a clarifying declaration left empty: the day an object arose
     // or ended after the filed declaration (ЗІР 106.07 № 31297)
-    let changes = changes.or_else(|| {
+    let changes = asked.changes.or_else(|| {
         common::changes_after_filed(
             req,
             estates
@@ -337,203 +425,302 @@ fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
                 .flat_map(|y| std::iter::once(y.estate.owned_from).chain(y.estate.owned_to)),
         )
     });
-    main.HDAY2 = day_of(from);
-    main.HMONTH2 = month_text_of(from);
     main.HDAY1 = day_of(changes);
     main.HMONTH1 = month_text_of(changes);
+
     if req.state == DocState::Clarifying {
         main.HZYP = Some(year.into());
+        main.HNUM_U = req.corrected_number();
     }
-    // The objects as they stood when the declaration was filed (рядок 5.1 / 5.2).
-    let filed_estates = match (&req.previous, req.state) {
-        (Some(p), DocState::Clarifying) => estates_as_filed(
-            ctx,
-            &req.org,
-            req.period.year_of(),
-            |e| ids.contains(&e.community),
-            p.d_fill,
-        )?,
-        _ => Vec::new(),
-    };
-    // The self-correction fine and the payment deadlines of the quarterly advances (пп. 266.10.1
-    // «б» ПКУ): the fine of п. 50.1 applies only to the quarters whose advance was due before the
-    // clarification.
-    let clarifying = if req.state == DocState::Clarifying {
-        let cal = engine::calendar::NormCalendar::load(ctx)?;
-        Some((
-            SelfCorrectionFine::of(ctx, req.state, req.today)?,
-            quarter_advance_dues(ctx, &cal, req.period.year_of())?,
-        ))
-    } else {
-        None
-    };
-    // The rest (рядок 5.2) of the quarters not due yet, and the fine in the annexes' рядок 7 by the
-    // formula of ЗІР 106.07 № 41148, over all the quarters.
-    let (mut not_due, mut all_quarters_fine) = (Amount::ZERO, Amount::ZERO);
-    let mut annexes: Vec<FormData> = Vec::new();
-    let (mut n_res, mut n_non) = (0u32, 0u32);
-    let (mut res, mut non) = (AnnexTotals::default(), AnnexTotals::default());
-    for c in &served {
-        for residential in [true, false] {
-            let rows: Vec<&EstateYear> = estates
-                .iter()
-                .filter(|y| y.estate.community == c.id && y.estate.residential == residential)
-                .collect();
-            if rows.is_empty() {
-                continue;
-            }
-            let code = if residential {
-                RESIDENTIAL
-            } else {
-                NON_RESIDENTIAL
-            };
-            // The clarification of the community's annex against the previous return.
-            let clarification = if let Some((fine, [d1, d2, d3, d4])) = clarifying {
-                let mut as_filed = [Amount::ZERO; 4];
-                for y in filed_estates
-                    .iter()
-                    .filter(|y| y.estate.community == c.id && y.estate.residential == residential)
-                {
-                    for (q, v) in as_filed.iter_mut().zip(y.quarters) {
-                        *q += v;
-                    }
-                }
-                let [q1, q2, q3, q4] = as_filed;
-                req.previous.as_ref().and_then(|p| {
-                    p.forms_of(code)
-                        .find(|f| f.text(J0312108::HKATOTTG.name()) == Some(c.katottg.as_str()))
-                        .map(|prev| AnnexClarification {
-                            prev,
-                            fine,
-                            columns: AnnexColumns {
-                                year: AnnexColumn {
-                                    object: ObjectPart::SumOfColumns,
-                                    due: None,
-                                },
-                                q1: AnnexColumn {
-                                    object: ObjectPart::AsFiled(q1),
-                                    due: d1,
-                                },
-                                q2: AnnexColumn {
-                                    object: ObjectPart::AsFiled(q2),
-                                    due: d2,
-                                },
-                                q3: AnnexColumn {
-                                    object: ObjectPart::AsFiled(q3),
-                                    due: d3,
-                                },
-                                q4: AnnexColumn {
-                                    object: ObjectPart::AsFiled(q4),
-                                    due: d4,
-                                },
-                            },
-                        })
-                })
-            } else {
-                None
-            };
-            let annex = if residential {
-                n_res += 1;
-                let (f, totals, rest) = estate_annex!(
-                    J0312108, J0312108Required, n_res, req, c, &rows, clarification,
-                    surcharge: (T1RXXXXG16, R02G16),
-                    annual: (T1RXXXXG17, R02G17),
-                    relief: (T1RXXXXG18, T1RXXXXG19, T1RXXXXG20D, T1RXXXXG21D, T1RXXXXG22, R02G22),
-                    due: (T1RXXXXG23, R02G23, R03G23),
-                    quarters: [
-                        (T1RXXXXG24, R02G24, R03G24),
-                        (T1RXXXXG25, R02G25, R03G25),
-                        (T1RXXXXG26, R02G26, R03G26),
-                        (T1RXXXXG27, R02G27, R03G27)
-                    ],
-                    clarify: [
-                        (R03G23, R04G3, R05G3, R051G3, R052G3, R06G3, R07G3, year),
-                        (R03G24, R04G4, R05G4, R051G4, R052G4, R06G4, R07G4, q1),
-                        (R03G25, R04G5, R05G5, R051G5, R052G5, R06G5, R07G5, q2),
-                        (R03G26, R04G6, R05G6, R051G6, R052G6, R06G6, R07G6, q3),
-                        (R03G27, R04G7, R05G7, R051G7, R052G7, R06G7, R07G7, q4)
-                    ]
-                )?;
-                res.add(totals);
-                if let Some((fine, _)) = clarifying {
-                    not_due += rest.not_due;
-                    all_quarters_fine += fine.amount_of(rest.fined + rest.not_due);
-                }
-                FormData::from(f).with_doc_count(n_res)
-            } else {
-                n_non += 1;
-                let (f, totals, rest) = estate_annex!(
-                    J0312208, J0312208Required, n_non, req, c, &rows, clarification,
-                    annual: (T1RXXXXG16, R02G16),
-                    relief: (T1RXXXXG17, T1RXXXXG18, T1RXXXXG19D, T1RXXXXG20D, T1RXXXXG21, R02G21),
-                    due: (T1RXXXXG22, R02G22, R03G22),
-                    quarters: [
-                        (T1RXXXXG23, R02G23, R03G23),
-                        (T1RXXXXG24, R02G24, R03G24),
-                        (T1RXXXXG25, R02G25, R03G25),
-                        (T1RXXXXG26, R02G26, R03G26)
-                    ],
-                    clarify: [
-                        (R03G22, R04G3, R05G3, R051G3, R052G3, R06G3, R07G3, year),
-                        (R03G23, R04G4, R05G4, R051G4, R052G4, R06G4, R07G4, q1),
-                        (R03G24, R04G5, R05G5, R051G5, R052G5, R06G5, R07G5, q2),
-                        (R03G25, R04G6, R05G6, R051G6, R052G6, R06G6, R07G6, q3),
-                        (R03G26, R04G7, R05G7, R051G7, R052G7, R06G7, R07G7, q4)
-                    ]
-                )?;
-                non.add(totals);
-                if let Some((fine, _)) = clarifying {
-                    not_due += rest.not_due;
-                    all_quarters_fine += fine.amount_of(rest.fined + rest.not_due);
-                }
-                FormData::from(f).with_doc_count(n_non)
-            };
-            annexes.push(annex);
+}
+
+/// The two kinds of real estate, each with its own annex and its own lines of the main form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstateKind {
+    /// Житлова нерухомість: J0312108.
+    Residential,
+    /// Нежитлова нерухомість: J0312208.
+    NonResidential,
+}
+
+impl EstateKind {
+    fn annex_code(self) -> &'static str {
+        match self {
+            EstateKind::Residential => RESIDENTIAL,
+            EstateKind::NonResidential => NON_RESIDENTIAL,
         }
     }
-    // The main form: the annex totals by kind (рядки 5.1–5.4, 6.1–6.4, 7).
-    main.R051G3 = nonzero(res.due);
-    main.R052G3 = nonzero(res.increase);
-    main.R053G3 = nonzero(res.decrease);
-    main.R054G3 = nonzero(res.fine);
-    main.R061G3 = nonzero(non.due);
-    main.R062G3 = nonzero(non.increase);
-    main.R063G3 = nonzero(non.decrease);
-    main.R064G3 = nonzero(non.fine);
-    if n_res > 0 {
-        main.R07G1 = Some(n_res.into());
+
+    /// Whether the object goes to the annex of this kind for `community`.
+    fn takes(self, community: &Community, object: &EstateYear) -> bool {
+        object.estate.community == community.id
+            && object.estate.residential == (self == EstateKind::Residential)
     }
-    if n_non > 0 {
-        main.R07G2 = Some(n_non.into());
+}
+
+/// What a clarifying return compares and how it fines the difference (рядки 4–7 of the annexes).
+struct Clarification {
+    /// The objects as they stood when the declaration was filed (рядок 5.1 / 5.2).
+    filed: Vec<EstateYear>,
+    fine: SelfCorrectionFine,
+    /// The payment deadlines of the quarterly advances (пп. 266.10.1 «б» ПКУ): the fine of п. 50.1
+    /// applies only to the quarters whose advance was due before the clarification.
+    dues: [Option<NaiveDate>; 4],
+}
+
+impl Clarification {
+    /// `None` for a return that is not a clarifying one.
+    fn load(
+        ctx: &ReadCtx<'_>,
+        req: &FillRequest,
+        communities: &[Ref<TerritorialCommunity>],
+    ) -> Result<Option<Self>> {
+        if req.state != DocState::Clarifying {
+            return Ok(None);
+        }
+        let year = req.period.year_of();
+        let filed = match &req.previous {
+            Some(previous) => estates_as_filed(
+                ctx,
+                &req.org,
+                year,
+                |e| communities.contains(&e.community),
+                previous.d_fill,
+            )?,
+            None => Vec::new(),
+        };
+        let cal = NormCalendar::load(ctx)?;
+        Ok(Some(Clarification {
+            filed,
+            fine: SelfCorrectionFine::of(ctx, req.state, req.today)?,
+            dues: quarter_advance_dues(ctx, &cal, year)?,
+        }))
     }
-    let mut filled = Filled::new(main);
-    for a in annexes {
-        filled = filled.annex(a);
+
+    /// The comparison of the community's annex with the same annex of the previous return, with
+    /// zero if that return had none; `None` without a previous return.
+    fn of_annex(
+        &self,
+        req: &FillRequest,
+        community: &Community,
+        kind: EstateKind,
+    ) -> Option<AnnexClarification> {
+        req.previous.as_ref()?;
+        // An annex the filed return did not have: every sum of it is an increase from zero.
+        let prev = match filed_annex(req, community, kind) {
+            Some(annex) => annex.clone(),
+            None => PreviousForm::default(),
+        };
+
+        let mut as_filed = [Amount::ZERO; 4];
+        for object in self.filed.iter().filter(|y| kind.takes(community, y)) {
+            for (total, sum) in as_filed.iter_mut().zip(object.quarters) {
+                *total += sum;
+            }
+        }
+        let [q1, q2, q3, q4] = as_filed.map(ObjectPart::AsFiled);
+        let [d1, d2, d3, d4] = self.dues;
+        let column = |object, due| AnnexColumn { object, due };
+        Some(AnnexClarification {
+            prev,
+            fine: self.fine,
+            columns: AnnexColumns {
+                year: column(ObjectPart::SumOfColumns, None),
+                q1: column(q1, d1),
+                q2: column(q2, d2),
+                q3: column(q3, d3),
+                q4: column(q4, d4),
+            },
+        })
     }
-    let mut filled = to_office_of(ctx, &community, filled);
-    for p in problems {
-        filled = filled.error("community.propertyRates", p.message());
+}
+
+/// The annex of the community and the kind in the previous return.
+fn filed_annex<'a>(
+    req: &'a FillRequest,
+    community: &Community,
+    kind: EstateKind,
+) -> Option<&'a PreviousForm> {
+    req.previous
+        .as_ref()?
+        .forms_of(kind.annex_code())
+        .find(|f| community_of_annex(f) == Some(community.katottg.as_str()))
+}
+
+/// The filled annexes and what the main form takes from them.
+#[derive(Default)]
+struct Annexes {
+    forms: Vec<FormData>,
+    residential: AnnexTotals,
+    other: AnnexTotals,
+    fine: FineLeftOut,
+}
+
+/// The filled annex of one community: the form, the figures of the main form and the base of the
+/// fine.
+struct Annex {
+    form: FormData,
+    figures: [Option<Dec2>; 4],
+    fine_base: common::FineBase,
+}
+
+impl Annexes {
+    /// Adds the annex of the community for the objects of one kind. Without objects there is one
+    /// only if the return being clarified had it: it goes down to zero.
+    fn add(
+        &mut self,
+        req: &FillRequest,
+        community: &Community,
+        kind: EstateKind,
+        estates: &[EstateYear],
+        clarification: Option<&Clarification>,
+    ) -> Result<()> {
+        let rows: Vec<&EstateYear> = estates
+            .iter()
+            .filter(|y| kind.takes(community, y))
+            .collect();
+        let filed = clarification.and_then(|_| filed_annex(req, community, kind));
+        if rows.is_empty() && filed.is_none() {
+            return Ok(());
+        }
+
+        let compared = clarification.and_then(|c| c.of_annex(req, community, kind));
+        let (totals, fill): (_, FillAnnex) = match kind {
+            EstateKind::Residential => (&mut self.residential, residential_annex),
+            EstateKind::NonResidential => (&mut self.other, non_residential_annex),
+        };
+        let number = totals.annexes + 1;
+        let annex = fill(req, community, number, &rows, compared)?;
+        totals.add(annex.figures);
+        totals.annexes = number;
+        if let Some(c) = clarification {
+            self.fine.add(c.fine, annex.fine_base);
+        }
+        self.forms.push(annex.form.with_doc_count(number));
+        Ok(())
     }
-    // ЗІР 106.07 № 41148 counts the fine of рядок 7 over all the quarters (графи 4–7 of рядок 5.2)
-    // and says nothing about the payment deadline: the accountant sees what the program left out
-    // and why.
-    if let Some((fine, _)) = clarifying
-        && fine.amount_of(not_due).is_positive()
-    {
-        filled = filled.notice(Notice::new(
+
+    /// The main form: the annex totals by kind (рядки 5.1–5.4, 6.1–6.4, 7).
+    fn fill_main(&self, main: &mut J0302108) {
+        main.R051G3 = nonzero(self.residential.due);
+        main.R052G3 = nonzero(self.residential.increase);
+        main.R053G3 = nonzero(self.residential.decrease);
+        main.R054G3 = nonzero(self.residential.fine);
+        main.R061G3 = nonzero(self.other.due);
+        main.R062G3 = nonzero(self.other.increase);
+        main.R063G3 = nonzero(self.other.decrease);
+        main.R064G3 = nonzero(self.other.fine);
+
+        let count = |annexes: u32| (annexes > 0).then(|| annexes.into());
+        main.R07G1 = count(self.residential.annexes);
+        main.R07G2 = count(self.other.annexes);
+    }
+}
+
+type FillAnnex =
+    fn(&FillRequest, &Community, u32, &[&EstateYear], Option<AnnexClarification>) -> Result<Annex>;
+
+/// J0312108 of a community, number `number`.
+fn residential_annex(
+    req: &FillRequest,
+    community: &Community,
+    number: u32,
+    rows: &[&EstateYear],
+    clarification: Option<AnnexClarification>,
+) -> Result<Annex> {
+    let (form, figures, fine_base) = estate_annex!(
+        J0312108, J0312108Required, number, req, community, rows, clarification,
+        surcharge: (T1RXXXXG16, R02G16),
+        annual: (T1RXXXXG17, R02G17),
+        relief: (T1RXXXXG18, T1RXXXXG19, T1RXXXXG20D, T1RXXXXG21D, T1RXXXXG22, R02G22),
+        due: (T1RXXXXG23, R02G23, R03G23),
+        quarters: [
+            (T1RXXXXG24, R02G24, R03G24),
+            (T1RXXXXG25, R02G25, R03G25),
+            (T1RXXXXG26, R02G26, R03G26),
+            (T1RXXXXG27, R02G27, R03G27)
+        ],
+        clarify: [
+            (R03G23, R04G3, R05G3, R051G3, R052G3, R06G3, R07G3, year),
+            (R03G24, R04G4, R05G4, R051G4, R052G4, R06G4, R07G4, q1),
+            (R03G25, R04G5, R05G5, R051G5, R052G5, R06G5, R07G5, q2),
+            (R03G26, R04G6, R05G6, R051G6, R052G6, R06G6, R07G6, q3),
+            (R03G27, R04G7, R05G7, R051G7, R052G7, R06G7, R07G7, q4)
+        ]
+    )?;
+    Ok(Annex {
+        form: form.into(),
+        figures,
+        fine_base,
+    })
+}
+
+/// J0312208 of a community, number `number`.
+fn non_residential_annex(
+    req: &FillRequest,
+    community: &Community,
+    number: u32,
+    rows: &[&EstateYear],
+    clarification: Option<AnnexClarification>,
+) -> Result<Annex> {
+    let (form, figures, fine_base) = estate_annex!(
+        J0312208, J0312208Required, number, req, community, rows, clarification,
+        annual: (T1RXXXXG16, R02G16),
+        relief: (T1RXXXXG17, T1RXXXXG18, T1RXXXXG19D, T1RXXXXG20D, T1RXXXXG21, R02G21),
+        due: (T1RXXXXG22, R02G22, R03G22),
+        quarters: [
+            (T1RXXXXG23, R02G23, R03G23),
+            (T1RXXXXG24, R02G24, R03G24),
+            (T1RXXXXG25, R02G25, R03G25),
+            (T1RXXXXG26, R02G26, R03G26)
+        ],
+        clarify: [
+            (R03G22, R04G3, R05G3, R051G3, R052G3, R06G3, R07G3, year),
+            (R03G23, R04G4, R05G4, R051G4, R052G4, R06G4, R07G4, q1),
+            (R03G24, R04G5, R05G5, R051G5, R052G5, R06G5, R07G5, q2),
+            (R03G25, R04G6, R05G6, R051G6, R052G6, R06G6, R07G6, q3),
+            (R03G26, R04G7, R05G7, R051G7, R052G7, R06G7, R07G7, q4)
+        ]
+    )?;
+    Ok(Annex {
+        form: form.into(),
+        figures,
+        fine_base,
+    })
+}
+
+/// The part of рядок 5.2 the fine of рядок 7 leaves out: the quarters whose advance is not due yet.
+#[derive(Default)]
+struct FineLeftOut {
+    not_due: Amount,
+    /// The fine by the formula of ЗІР 106.07 № 41148, over all the quarters.
+    of_all_quarters: Amount,
+    /// The fine of what is left out.
+    skipped: Amount,
+}
+
+impl FineLeftOut {
+    fn add(&mut self, fine: SelfCorrectionFine, base: common::FineBase) {
+        self.not_due += base.not_due;
+        self.of_all_quarters += fine.amount_of(base.fined + base.not_due);
+        self.skipped = fine.amount_of(self.not_due);
+    }
+
+    /// ЗІР 106.07 № 41148 counts the fine of рядок 7 over all the quarters (графи 4–7 of рядок 5.2)
+    /// and says nothing about the payment deadline: the accountant sees what the program left out
+    /// and why. `fined` is the fine the annexes hold.
+    fn notice(&self, fined: Amount) -> Option<Notice> {
+        if !self.skipped.is_positive() {
+            return None;
+        }
+        Some(Notice::new(
             LocaltaxNotice::SelfCorrectionFineDueQuarters,
             format!(
                 "Штраф самостійного виправлення (рядок 7 додатків) — {}: лише за квартали, строк сплати авансового внеску яких на день подання минув. За квартали, строк сплати яких ще не настав, недоплати немає (п. 50.1 ПКУ: штраф — «від такої суми» недоплати), тому {} з рядка 5.2 без штрафу. ЗІР 106.07 № 41148 рахує штраф з граф 4–7 рядка 5.2 усіх кварталів — за цією відповіддю було б {}",
-                kernel::format_amount_ua(res.fine + non.fine),
-                kernel::format_amount_ua(not_due),
-                kernel::format_amount_ua(all_quarters_fine)
+                module_sdk_ledger::kernel::format_amount_ua(fined),
+                module_sdk_ledger::kernel::format_amount_ua(self.not_due),
+                module_sdk_ledger::kernel::format_amount_ua(self.of_all_quarters)
             ),
-        ));
+        ))
     }
-    if let Some(n) =
-        common::new_after_deadline_warning(ctx, req, &package(), "категорія 106.07, № 31297")?
-    {
-        filled = filled.notice(n);
-    }
-    Ok(filled)
 }

@@ -1,14 +1,14 @@
 //! `vat.dataTable.set {org, codes: [{kind: "UKTZED" | "KVED", code}]}`: replaces a VAT payer's data
 //! table; the module checks the codes.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::invoices::registers::erpn::data_table::{self, DataCode, DataTable};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DataTableSetInput {
         org: ["required", "uuid"],
@@ -31,7 +31,8 @@ impl Command for DataTableSet {
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
     /// The journal group: the table of data of the VAT return.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Settings);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Settings);
     /// It replaces the table of the organization.
     const EFFECT: WriteEffect = WriteEffect::Data;
     const DRY_RUN: DryRun = DryRun::Person;
@@ -40,7 +41,7 @@ impl Command for DataTableSet {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<DataTable>()
+        module_sdk_ledger::usecase::result_schema_of::<DataTable>()
     }
 
     fn respond(&self, org: &Id, ctx: &dyn InteractiveReads) -> Result<Value> {

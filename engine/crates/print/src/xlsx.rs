@@ -22,6 +22,8 @@ use rust_xlsxwriter::{
 };
 use serde_json::Value;
 
+use crate::data::Signature;
+
 /// MIME type of the workbook.
 pub const CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -45,7 +47,9 @@ pub struct Requisites {
     pub generated_at: String,
     /// `(position, name)` of the person who drew up the register: the user who made the request.
     pub prepared_by: Option<(String, kernel::SignatoryName)>,
-    /// Name of the chief accountant from the card of the organization.
+    /// Name of the chief accountant from the card of the organization (blank if the card has none);
+    /// `None` leaves the line out: an entrepreneur without an accountant
+    /// ([`crate::data::Signature::accountant`]).
     pub chief_accountant: Option<kernel::SignatoryName>,
     /// Print the signatures «Склав» and «Головний бухгалтер».
     pub signatures: bool,
@@ -93,10 +97,10 @@ pub fn requisites(ctx: &engine::PrintCtx<'_>, code: &str, params: &Value) -> Res
         },
         None => None,
     };
-    let chief = party
-        .as_ref()
-        .map(|p| p.accountant_name.clone())
-        .filter(|s| !s.is_empty());
+    let chief = match &party {
+        Some(p) => Signature::accountant("", p).map(|s| s.name),
+        None => Some(kernel::SignatoryName::BLANK),
+    };
     Ok(Requisites {
         org_name: party
             .as_ref()
@@ -221,6 +225,20 @@ struct Sheet<'a> {
 }
 
 impl Sheet<'_> {
+    /// The line of the totals, «Разом».
+    fn totals(&mut self, totals: &engine::Row) -> Result<()> {
+        for (i, c) in self.columns.iter().enumerate() {
+            let total = totals.get(&c.key).cloned();
+            let shown = match total {
+                None if i == 0 => Some(Value::String("Разом".into())),
+                _ => total,
+            };
+            self.cell(i, shown.as_ref(), true, 0, None, true)?;
+        }
+        self.row += 1;
+        Ok(())
+    }
+
     fn note_width(&mut self, col: usize, text: &str, indent: u8) {
         let w = text.chars().count() + usize::from(indent) * 2;
         if let Some(cur) = self.widths.get_mut(col) {
@@ -261,7 +279,7 @@ impl Sheet<'_> {
         }
         let f = styled(f, style);
         let r = self.row;
-        let col16 = u16::try_from(col).map_err(|_| Error::business("Забагато колонок для XLSX"))?;
+        let col16 = column(col)?;
         let Some(v) = value.filter(|v| !v.is_null()) else {
             if bold || top_border || style.is_some() {
                 self.ws.write_blank(r, col16, &f).map_err(xlsx_err)?;
@@ -438,34 +456,76 @@ pub fn report_to_xlsx(result: &ReportResult, req: &Requisites) -> Result<Vec<u8>
     let ws = wb.add_worksheet();
     ws.set_name(sheet_name(&result.title)).map_err(xlsx_err)?;
     let columns = &result.columns;
-    let ncols = columns.len().max(1);
-    let last_col =
-        u16::try_from(ncols - 1).map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-    let mut row: u32 = 0;
-    let title_format = Format::new().set_bold().set_font_size(14);
-    ws.write_string_with_format(row, 0, &result.title, &title_format)
+
+    let header_top = heading(ws, result, req)? + 1;
+    let row = columns_header(ws, header_top, columns)?;
+    ws.set_repeat_rows(header_top, row - 1).map_err(xlsx_err)?;
+    ws.set_freeze_panes(row, if columns.len() > 1 { 1 } else { 0 })
         .map_err(xlsx_err)?;
-    row += 1;
+    ws.group_symbols_above(true);
+
+    let mut sheet = Sheet {
+        ws,
+        columns,
+        row,
+        widths: columns
+            .iter()
+            .map(|c| c.label.chars().count().clamp(8, 30))
+            .collect(),
+        rows_written: 0,
+    };
+    sheet.tree(&result.rows)?;
+    if !result.totals.is_empty() && !columns.is_empty() {
+        sheet.totals(&result.totals)?;
+    }
+    let Sheet {
+        ws, row, widths, ..
+    } = sheet;
+
+    if req.signatures {
+        signatures(ws, row + 1, req)?;
+    }
+    for (i, w) in widths.iter().enumerate() {
+        // saturate: a width beyond u32 (unreachable, as a width is capped at 60) gets the largest
+        // column width, 62 with the padding
+        let width = u32::try_from(*w + 2).unwrap_or(62);
+        ws.set_column_width(column(i)?, width).map_err(xlsx_err)?;
+    }
+    if columns.len() > 6 {
+        ws.set_landscape();
+    }
+    ws.set_print_fit_to_pages(1, 0);
+    wb.save_to_buffer().map_err(xlsx_err)
+}
+
+/// The column `i` of a sheet.
+fn column(i: usize) -> Result<u16> {
+    u16::try_from(i).map_err(|_| Error::business("Забагато колонок для XLSX"))
+}
+
+/// The lines above the table: the title, the requisites and the notices. Returns the next row.
+fn heading(ws: &mut Worksheet, result: &ReportResult, req: &Requisites) -> Result<u32> {
+    let title_format = Format::new().set_bold().set_font_size(14);
+    ws.write_string_with_format(0, 0, &result.title, &title_format)
+        .map_err(xlsx_err)?;
+
+    let mut lines = Vec::new();
     if !result.subtitle.is_empty() {
-        ws.write_string(row, 0, &result.subtitle)
-            .map_err(xlsx_err)?;
-        row += 1;
+        lines.push(result.subtitle.clone());
     }
     if !req.org_name.is_empty() {
-        let line = if req.code.is_empty() {
+        lines.push(if req.code.is_empty() {
             format!("Підприємство: {}", req.org_name)
         } else {
             format!(
                 "Підприємство: {}, {} {}",
                 req.org_name, req.code_caption, req.code
             )
-        };
-        ws.write_string(row, 0, &line).map_err(xlsx_err)?;
-        row += 1;
+        });
     }
     if !req.generated_at.is_empty() {
         // A register (with signatures) names its unit of measure (наказ МФУ № 356, п. 3).
-        let line = if req.signatures {
+        lines.push(if req.signatures {
             format!(
                 "Сформовано: {}. {}",
                 req.generated_at,
@@ -473,7 +533,11 @@ pub fn report_to_xlsx(result: &ReportResult, req: &Requisites) -> Result<Vec<u8>
             )
         } else {
             format!("Сформовано: {}", req.generated_at)
-        };
+        });
+    }
+
+    let mut row: u32 = 1;
+    for line in lines {
         ws.write_string(row, 0, line).map_err(xlsx_err)?;
         row += 1;
     }
@@ -482,8 +546,12 @@ pub fn report_to_xlsx(result: &ReportResult, req: &Requisites) -> Result<Vec<u8>
             .map_err(xlsx_err)?;
         row += 1;
     }
-    row += 1;
-    // the header
+    Ok(row)
+}
+
+/// The labels of the columns from the row `top`; in two rows if some columns are in groups. Returns
+/// the row after them.
+fn columns_header(ws: &mut Worksheet, top: u32, columns: &[Column]) -> Result<u32> {
     let head = Format::new()
         .set_bold()
         .set_text_wrap()
@@ -491,126 +559,80 @@ pub fn report_to_xlsx(result: &ReportResult, req: &Requisites) -> Result<Vec<u8>
         .set_align(FormatAlign::VerticalCenter)
         .set_border(FormatBorder::Thin)
         .set_background_color("#F2F2F2");
-    let two_tier = columns.iter().any(|c| c.group.is_some());
-    let header_top = row;
-    let mut widths: Vec<usize> = columns
-        .iter()
-        .map(|c| c.label.chars().count().clamp(8, 30))
-        .collect();
-    if two_tier {
-        let mut i = 0;
-        while i < columns.len() {
-            let col = u16::try_from(i).map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-            match &columns[i].group {
-                None => {
-                    ws.merge_range(row, col, row + 1, col, &columns[i].label, &head)
-                        .map_err(xlsx_err)?;
-                    i += 1;
-                }
-                Some(g) => {
-                    let mut j = i;
-                    while j + 1 < columns.len() && columns[j + 1].group.as_deref() == Some(g) {
-                        j += 1;
-                    }
-                    let last = u16::try_from(j)
-                        .map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-                    if j > i {
-                        ws.merge_range(row, col, row, last, g, &head)
-                            .map_err(xlsx_err)?;
-                    } else {
-                        ws.write_string_with_format(row, col, g, &head)
-                            .map_err(xlsx_err)?;
-                    }
-                    for (k, c) in columns.iter().enumerate().take(j + 1).skip(i) {
-                        let kc = u16::try_from(k)
-                            .map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-                        ws.write_string_with_format(row + 1, kc, &c.label, &head)
-                            .map_err(xlsx_err)?;
-                    }
-                    i = j + 1;
-                }
-            }
-        }
-        row += 2;
-    } else {
+    if columns.iter().all(|c| c.group.is_none()) {
         for (i, c) in columns.iter().enumerate() {
-            let col = u16::try_from(i).map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-            ws.write_string_with_format(row, col, &c.label, &head)
+            ws.write_string_with_format(top, column(i)?, &c.label, &head)
                 .map_err(xlsx_err)?;
         }
-        row += 1;
+        return Ok(top + 1);
     }
-    let header_bottom = row - 1;
-    ws.set_repeat_rows(header_top, header_bottom)
-        .map_err(xlsx_err)?;
-    ws.set_freeze_panes(row, if columns.len() > 1 { 1 } else { 0 })
-        .map_err(xlsx_err)?;
-    ws.group_symbols_above(true);
-    // the rows
-    let mut sheet = Sheet {
-        ws,
-        columns,
-        row,
-        widths: std::mem::take(&mut widths),
-        rows_written: 0,
-    };
-    sheet.tree(&result.rows)?;
-    // the totals
-    if !result.totals.is_empty() && !columns.is_empty() {
-        for (i, c) in columns.iter().enumerate() {
-            let v = result.totals.get(&c.key).cloned();
-            let v = match (i, v) {
-                (0, None) => Some(Value::String("Разом".into())),
-                (_, v) => v,
-            };
-            sheet.cell(i, v.as_ref(), true, 0, None, true)?;
+
+    let mut at = 0;
+    for run in columns.chunk_by(|a, b| a.group.is_some() && a.group == b.group) {
+        let first = column(at)?;
+        match run {
+            [c] if c.group.is_none() => {
+                ws.merge_range(top, first, top + 1, first, &c.label, &head)
+                    .map_err(xlsx_err)?;
+            }
+            _ => group_header(ws, top, at, run, &head)?,
         }
-        sheet.row += 1;
+        at += run.len();
     }
-    let mut row = sheet.row;
-    let widths = std::mem::take(&mut sheet.widths);
-    let ws = sheet.ws;
-    if req.signatures {
-        row += 1;
-        // saturate: a register without a named preparer prints an empty position and name on the signature line
-        let (position, name) = req.prepared_by.clone().unwrap_or_default();
-        let prepared = format!(
-            "Склав: {} ____________ {}",
-            if position.is_empty() {
-                "____________"
-            } else {
-                &position
-            },
-            name
-        );
-        ws.write_string(row, 0, prepared.trim_end())
-            .map_err(xlsx_err)?;
-        row += 2;
-        ws.write_string(
-            row,
-            0,
-            format!(
-                "Головний бухгалтер ____________ {}",
-                // saturate: a register without a named chief accountant prints an empty name on the signature line
-                req.chief_accountant.clone().unwrap_or_default()
+    Ok(top + 2)
+}
+
+/// The label of a group over the labels of its columns `run`, the first of which is the column `at`.
+fn group_header(
+    ws: &mut Worksheet,
+    top: u32,
+    at: usize,
+    run: &[Column],
+    head: &Format,
+) -> Result<()> {
+    let group = run.iter().find_map(|c| c.group.as_deref());
+    if let Some(group) = group {
+        if run.len() > 1 {
+            ws.merge_range(
+                top,
+                column(at)?,
+                top,
+                column(at + run.len() - 1)?,
+                group,
+                head,
             )
-            .trim_end(),
-        )
+        } else {
+            ws.write_string_with_format(top, column(at)?, group, head)
+        }
         .map_err(xlsx_err)?;
     }
-    for (i, w) in widths.iter().enumerate() {
-        let col = u16::try_from(i).map_err(|_| Error::business("Забагато колонок для XLSX"))?;
-        // saturate: a width beyond u32 (unreachable, as a width is capped at 60) gets the largest
-        // column width, 62 with the padding
-        let width = u32::try_from(*w + 2).unwrap_or(62);
-        ws.set_column_width(col, width).map_err(xlsx_err)?;
+    for (k, c) in run.iter().enumerate() {
+        ws.write_string_with_format(top + 1, column(at + k)?, &c.label, head)
+            .map_err(xlsx_err)?;
     }
-    if columns.len() > 6 {
-        ws.set_landscape();
+    Ok(())
+}
+
+/// The lines for the signatures of a register, from the row `row`.
+fn signatures(ws: &mut Worksheet, row: u32, req: &Requisites) -> Result<()> {
+    const BLANK: &str = "____________";
+    // An unknown name stays blank, to be written in by hand.
+    let unnamed = kernel::SignatoryName::BLANK;
+    let (position, name) = match &req.prepared_by {
+        Some((position, name)) if !position.is_empty() => (position.as_str(), name),
+        Some((_, name)) => (BLANK, name),
+        None => (BLANK, &unnamed),
+    };
+    let prepared = format!("Склав: {position} {BLANK} {name}");
+    ws.write_string(row, 0, prepared.trim_end())
+        .map_err(xlsx_err)?;
+
+    if let Some(name) = &req.chief_accountant {
+        let accountant = format!("Головний бухгалтер {BLANK} {name}");
+        ws.write_string(row + 2, 0, accountant.trim_end())
+            .map_err(xlsx_err)?;
     }
-    ws.set_print_fit_to_pages(1, 0);
-    let _ = last_col;
-    wb.save_to_buffer().map_err(xlsx_err)
+    Ok(())
 }
 
 #[cfg(test)]

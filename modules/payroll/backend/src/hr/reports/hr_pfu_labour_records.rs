@@ -2,13 +2,15 @@
 //! (ст. 48 КЗпП).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{FieldSet, ReportRowValues, TypedRow};
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, ReportRowValues, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::dismissal::DismissalHeader;
 use crate::hr::documents::incentive_order;
+use crate::hr::documents::suspension_renewal::renewals;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::catalogs::person::person_hr;
 use crate::hr::model::catalogs::position::classifier_code;
@@ -18,7 +20,7 @@ use crate::hr::registers::payroll_hr::TermsEvent;
 use crate::hr::reports::common::{RangeParams, order_text, read_params};
 
 /// A row of the report: a record of the work activity (ст. 48 КЗпП).
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct LabourRecordRow {
     #[column(label = "Дата")]
     pub date: NaiveDate,
@@ -70,185 +72,229 @@ impl Report for PfuLabourRecords {
             ),
             LabourRecordRow::columns(),
         );
-        let mut rows: Vec<(NaiveDate, String, ReportRow)> = Vec::new();
-        let paper = |emp: &Employee| -> Result<String> {
-            let paper = person_hr(&emp.person_card(ctx)?)?
-                .labor_book_paper
-                .is_some_and(|b| b);
-            Ok(if paper { "так" } else { "ні" }.to_string())
+        let mut records = Records {
+            ctx,
+            org: &org,
+            from,
+            to,
+            rows: Vec::new(),
         };
-        let position_text = |id: Option<Id>| -> Result<String> {
-            let Some(id) = id else {
-                return Ok(String::new());
-            };
-            let Ok(Some(item)) = ctx.catalog_item_opt(&id) else {
-                return Ok(String::new());
-            };
-            let code = classifier_code(&item.data)?;
-            Ok(if code.is_empty() {
-                format!("«{}»", item.name)
-            } else {
-                format!("«{}» (код КП {code})", item.name)
-            })
+        records.add_orders()?;
+        records.add_suspensions()?;
+        records.add_incentives()?;
+        result.rows = records.sorted();
+        Ok(result)
+    }
+}
+
+/// The records of the period being collected, each with its date and the number of its order.
+struct Records<'a> {
+    ctx: &'a ReadCtx<'a>,
+    org: &'a Id,
+    from: NaiveDate,
+    to: NaiveDate,
+    rows: Vec<(NaiveDate, String, ReportRow)>,
+}
+
+impl Records<'_> {
+    fn add(
+        &mut self,
+        emp: &Employee,
+        order: &Document,
+        date: NaiveDate,
+        event: &str,
+        wording: String,
+    ) -> Result<()> {
+        let paper = person_hr(&emp.person_card(self.ctx)?)?.labor_book_paper == Some(true);
+        let row = LabourRecordRow {
+            date,
+            event: event.to_string(),
+            name: emp.name.clone(),
+            rnokpp: emp.rnokpp.clone(),
+            order: order_text(order),
+            wording,
+            paper_book: if paper { "так" } else { "ні" }.to_string(),
         };
-        for e in events::events(ctx, &org, from, to, None, &[])? {
-            let Some(kind) = e.event.and_then(HrEventKind::terms) else {
+        self.rows
+            .push((date, order.number.clone(), row.report_row(order.id)));
+        Ok(())
+    }
+
+    /// The hires, the transfers and the dismissals.
+    fn add_orders(&mut self) -> Result<()> {
+        let ctx = self.ctx;
+        for e in events::events(ctx, self.org, self.from, self.to, None, &[])? {
+            let (Some(kind), Some(employee)) = (e.event.and_then(HrEventKind::terms), e.employee)
+            else {
                 continue;
             };
-            let Some(Ok(emp)) = e.employee.map(|id| Employee::load(ctx, &id)) else {
+            let Some(emp) = Employee::load_opt(ctx, &employee)? else {
                 continue;
             };
             if emp.employment.is_contractor() {
                 continue;
             }
-            let Ok(doc) = ctx.document(&e.doc) else {
+            let Some(order) = ctx.document_opt(&e.doc)? else {
                 continue;
             };
-            let tl = Timeline::load(ctx, &org, &emp)?;
-            let (date, event, wording) = match kind {
+            let tl = Timeline::load(ctx, self.org, &emp)?;
+            let position = || {
+                tl.terms_on(e.effective_date)
+                    .map(OnDate::into_value)
+                    .and_then(|t| t.position)
+            };
+            match kind {
                 TermsEvent::Hire => {
-                    let t = tl.terms_on(e.effective_date).map(OnDate::into_value);
-                    (
+                    let position = position_text(ctx, position().or(emp.position))?;
+                    self.add(
+                        &emp,
+                        &order,
                         e.effective_date,
                         "Прийняття на роботу",
-                        format!(
-                            "Прийнято на посаду {}",
-                            position_text(t.and_then(|t| t.position).or(emp.position))?
-                        ),
-                    )
+                        format!("Прийнято на посаду {position}"),
+                    )?;
                 }
                 TermsEvent::Transfer => {
                     // A change of salary or rate alone is not a record of work activity.
-                    if !e
+                    let moved = e
                         .changes
                         .iter()
-                        .any(|c| c.field == "position" || c.field == "division")
-                    {
-                        continue;
+                        .any(|c| c.field == "position" || c.field == "division");
+                    if moved {
+                        let position = position_text(ctx, position())?;
+                        self.add(
+                            &emp,
+                            &order,
+                            e.effective_date,
+                            "Переведення",
+                            format!("Переведено на посаду {position}"),
+                        )?;
                     }
-                    let t = tl.terms_on(e.effective_date).map(OnDate::into_value);
-                    (
-                        e.effective_date,
-                        "Переведення",
-                        format!(
-                            "Переведено на посаду {}",
-                            position_text(t.and_then(|t| t.position))?
-                        ),
-                    )
                 }
                 TermsEvent::Dismissal => {
-                    // saturate: calendar arithmetic on a date the program accepts
-                    // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-                    let last = e.effective_date.pred_opt().unwrap_or(e.effective_date);
-                    let f = DismissalHeader::F;
-                    let basis = doc.header.read(f.basis_code)?;
-                    // saturate: a blank reason is not entered (empty), as the form shows it
-                    let reason = doc.header.read(f.reason)?.unwrap_or_default();
-                    let text = match basis.and_then(crate::payroll::termination_text) {
-                        Some(t) => t.to_string(),
-                        None => reason.trim().to_string(),
-                    };
-                    (last, "Звільнення", format!("Звільнено: {text}"))
+                    // The event is on the day after the last working day.
+                    let last = dates::prev_day(e.effective_date);
+                    let wording = format!("Звільнено: {}", dismissal_text(&order)?);
+                    self.add(&emp, &order, last, "Звільнення", wording)?;
                 }
-            };
-            let row = LabourRecordRow {
-                date,
-                event: event.to_string(),
-                name: emp.name.clone(),
-                rnokpp: emp.rnokpp.clone(),
-                order: order_text(&doc),
-                wording,
-                paper_book: paper(&emp)?,
-            };
-            rows.push((date, doc.number.clone(), row.report_row(doc.id)));
+            }
         }
-        // ч. 2 ст. 20 Закону № 2464-VI: the insurer reports both the suspension and the resumption
-        // of an employment contract. These are the start of the suspension and the day after its
-        // last day by the law (`effectiveEnd`, абз. 2 ч. 2 ст. 13 Закону № 2136-IX), with the
-        // number and date of the same order. An early resumption («Відновлення дії трудового
-        // договору», абз. 5 ч. 1 ст. 13) is reported as its first day of work, with the order of
-        // the renewal.
-        let renewals = crate::hr::documents::suspension_renewal::renewals(ctx, &org, None)?;
-        for a in Absences::load(ctx, &org, None)?
+
+        Ok(())
+    }
+
+    /// ч. 2 ст. 20 Закону № 2464-VI: the insurer reports both the suspension and the resumption of
+    /// an employment contract. These are the start of the suspension and the day after its last day
+    /// by the law (`effectiveEnd`, абз. 2 ч. 2 ст. 13 Закону № 2136-IX), with the number and date
+    /// of the same order. An early resumption («Відновлення дії трудового договору», абз. 5 ч. 1
+    /// ст. 13) is reported as its first day of work, with the order of the renewal.
+    fn add_suspensions(&mut self) -> Result<()> {
+        let ctx = self.ctx;
+        let renewals = renewals(ctx, self.org, None)?;
+        let absences = Absences::load(ctx, self.org, None)?;
+        for a in absences
             .list
             .iter()
             .filter(|a| a.kind == AbsenceKind::Suspension)
         {
-            let Ok(emp) = Employee::load(ctx, &a.employee) else {
+            let Some(emp) = Employee::load_opt(ctx, &a.employee)? else {
                 continue;
             };
-            let doc = ctx.document(&a.doc)?;
-            let resumed = kernel::dates::next_day(a.to);
-            let renewal = match renewals
+            let order = ctx.document(&a.doc)?;
+            let resumed = dates::next_day(a.to);
+            let renewal = renewals
                 .iter()
                 .find(|r| r.suspension == a.doc && r.resume == resumed)
-            {
-                Some(r) => Some(ctx.document(&r.doc)?),
-                None => None,
-            };
-            for (date, event, wording) in [
-                (
+                .map(|r| ctx.document(&r.doc))
+                .transpose()?;
+            if self.in_period(a.from) {
+                self.add(
+                    &emp,
+                    &order,
                     a.from,
                     "Призупинення дії трудового договору",
-                    "Призупинено дію трудового договору (ст. 13 Закону № 2136-IX)",
-                ),
-                (
+                    "Призупинено дію трудового договору (ст. 13 Закону № 2136-IX)".to_string(),
+                )?;
+            }
+            if self.in_period(resumed) {
+                let by = match &renewal {
+                    Some(renewal) => renewal,
+                    None => &order,
+                };
+                self.add(
+                    &emp,
+                    by,
                     resumed,
                     "Поновлення дії трудового договору",
-                    "Поновлено дію трудового договору (ст. 13 Закону № 2136-IX)",
-                ),
-            ] {
-                if date < from || to < date {
-                    continue;
-                }
-                let by = match &renewal {
-                    Some(r) if date == resumed => r,
-                    Some(_) | None => &doc,
-                };
-                let row = LabourRecordRow {
-                    date,
-                    event: event.to_string(),
-                    name: emp.name.clone(),
-                    rnokpp: emp.rnokpp.clone(),
-                    order: order_text(by),
-                    wording: wording.to_string(),
-                    paper_book: paper(&emp)?,
-                };
-                rows.push((date, by.number.clone(), row.report_row(by.id)));
+                    "Поновлено дію трудового договору (ст. 13 Закону № 2136-IX)".to_string(),
+                )?;
             }
         }
-        // ч. 3 ст. 48, ст. 144 КЗпП: incentives are entered in the paper labour book on request.
-        let line = incentive_order::IncentiveLine::F;
-        for (d, r) in incentive_order::incentives(ctx, &org, from, to)? {
-            let Some(e) = r.read(line.employee)?.map(|e| e.id()) else {
-                continue;
-            };
-            let Ok(emp) = Employee::load(ctx, &e) else {
-                continue;
-            };
-            // saturate: a blank reason is not entered (empty), as the form shows it
-            let reason = r.read(line.reason)?.unwrap_or_default();
-            let row = LabourRecordRow {
-                date: d.date,
-                event: "Заохочення".into(),
-                name: emp.name.clone(),
-                rnokpp: emp.rnokpp.clone(),
-                order: order_text(&d),
-                wording: format!(
-                    "{}{}",
-                    incentive_order::row_kind_label(&r)?,
-                    if reason.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {}", reason.trim())
-                    }
-                ),
-                paper_book: paper(&emp)?,
-            };
-            rows.push((d.date, d.number.clone(), row.report_row(d.id)));
-        }
-        rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        result.rows = rows.into_iter().map(|r| r.2).collect();
-        Ok(result)
+
+        Ok(())
     }
+
+    /// ч. 3 ст. 48, ст. 144 КЗпП: incentives are entered in the paper labour book on request.
+    fn add_incentives(&mut self) -> Result<()> {
+        let ctx = self.ctx;
+        let line = incentive_order::IncentiveLine::F;
+        for (order, r) in incentive_order::incentives(ctx, self.org, self.from, self.to)? {
+            let Some(employee) = r.read(line.employee)? else {
+                continue;
+            };
+            let Some(emp) = Employee::load_opt(ctx, &employee.id())? else {
+                continue;
+            };
+            let reason = r.read_or_default(line.reason)?;
+            let wording = format!("{} {}", incentive_order::row_kind_label(&r)?, reason.trim());
+            self.add(
+                &emp,
+                &order,
+                order.date,
+                "Заохочення",
+                wording.trim_end().to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn in_period(&self, date: NaiveDate) -> bool {
+        self.from <= date && date <= self.to
+    }
+
+    /// The rows by the date and the number of the order.
+    fn sorted(mut self) -> Vec<ReportRow> {
+        self.rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.rows.into_iter().map(|(_, _, row)| row).collect()
+    }
+}
+
+/// A position as a record names it, with its code of the classifier; empty without the card.
+fn position_text(ctx: &ReadCtx<'_>, position: Option<Id>) -> Result<String> {
+    let item = match position {
+        Some(id) => ctx.catalog_item_opt(&id)?,
+        None => None,
+    };
+    let Some(item) = item else {
+        return Ok(String::new());
+    };
+    let code = classifier_code(&item.data)?;
+    Ok(if code.is_empty() {
+        format!("«{}»", item.name)
+    } else {
+        format!("«{}» (код КП {code})", item.name)
+    })
+}
+
+/// The ground of a dismissal: the wording of the law, or the free text of the order.
+fn dismissal_text(order: &Document) -> Result<String> {
+    let f = DismissalHeader::F;
+    let ground = order
+        .header
+        .read(f.basis_code)?
+        .and_then(crate::payroll::termination_text);
+    Ok(match ground {
+        Some(text) => text.to_string(),
+        None => order.header.read_or_default(f.reason)?.trim().to_string(),
+    })
 }

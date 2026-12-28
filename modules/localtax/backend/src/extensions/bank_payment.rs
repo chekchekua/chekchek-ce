@@ -6,12 +6,18 @@
 //! Treasury account) comes from the module's service `crate::ports::budget_payee`. Without the
 //! module a payment has no such field.
 
-use engine::extension::{Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey};
-use engine::kinds::Tax;
-use engine::meta::Condition;
-use engine::ports::{TaxPaymentBank, TaxPaymentOp, TaxPaymentView};
-use engine::prelude::*;
-use engine::typed::{ByCap, CapSource, DocFields, Kind, NoTables, Ref, RegisterRecord};
+use module_sdk_ledger::cash::Holder;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::extension::{
+    Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey,
+};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kernel::FxRate;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::ports::{TaxPaymentBank, TaxPaymentOp, TaxPaymentView};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{ByCap, CapSource, DocFields, Kind, NoTables, Ref, RegisterRecord};
 
 use super::tax::is_local;
 use crate::model::catalogs::TerritorialCommunity;
@@ -38,7 +44,7 @@ pub(crate) fn community(doc: &Document) -> Result<Option<Ref<TerritorialCommunit
 
 /// The local tax that a payment pays; `None` for another operation, another tax or no tax.
 fn local_tax(
-    r: &dyn engine::BoundedReads,
+    r: &dyn module_sdk_ledger::BoundedReads,
     on: &CapSource<TaxPaymentView>,
 ) -> Result<Option<CatalogItem>> {
     if on.view.operation != Some(TaxPaymentOp::TaxPayment) {
@@ -64,7 +70,7 @@ impl Extension for LocalTaxOnBankPayment {
 
     /// Posting: the community of a local tax is required and is a territorial community.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         ext: &Draft<Self>,
         phase: Phase,
@@ -120,15 +126,14 @@ impl Extension for LocalTaxOnBankPayment {
         let Some(amount) = on.view.amount else {
             return Ok(());
         };
-        let holder =
-            engine::cash::Holder::of_doc(r.reads(), engine::cash::HolderKind::Bank, &on.doc)?;
+        let holder = Holder::of_doc(r.reads(), HolderKind::Bank, &on.doc)?;
         // The payment plan's amount in hryvnias: the amount in the account's currency at the rate
         // of the date (the same conversion as in the payment's posting).
         let currency = holder.iso_currency()?;
         let amount = if holder.is_foreign() {
-            kernel::FxRate::entered(currency, r.rate(&holder.currency)?)
+            FxRate::entered(currency, r.rate(&holder.currency)?)
                 .map_err(|e| Error::validation(e.to_string()))?
-                .convert(kernel::CurAmount::new(amount, currency))?
+                .convert(CurAmount::new(amount, currency))?
         } else {
             amount
         };

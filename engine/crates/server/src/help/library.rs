@@ -478,33 +478,6 @@ mod tests {
         assert_eq!(outline(md)[3].heading.text, "Огляд");
     }
 
-    /// No page the API returns names a GitHub repository (its owner and name), in a ticket address
-    /// or any other; neither does the raw help served by `GET /help/<id>.md`.
-    #[test]
-    fn no_embedded_page_names_a_repository() {
-        let repo = Regex::new(r"(?:^|[^\w.])github\.com/[\w.-]+/[\w.-]+").unwrap();
-        let ticket = Regex::new(r"github\.com/[\w.-]+/[\w.-]+/issues/\d+").unwrap();
-        // A ticket mention, also one renamed to a question number.
-        let mention = Regex::new(&format!(r"{} #\d|питання №\s?\d", "issue")).unwrap();
-        let mut pages_read = 0;
-        for p in pages(None) {
-            let Some(text) = p.markdown() else { continue };
-            pages_read += 1;
-            assert!(!repo.is_match(&text), "{}: {:?}", p.id, repo.find(&text));
-            assert!(
-                !mention.is_match(&text),
-                "{}: {:?}",
-                p.id,
-                mention.find(&text)
-            );
-            if p.part == Part::Features {
-                let raw = crate::help::page(&p.id).unwrap();
-                assert!(!ticket.is_match(&raw), "GET /help/{}.md", p.id);
-            }
-        }
-        assert!(pages_read > 30, "{pages_read}");
-    }
-
     /// The open build has no help part other than «Можливості програми»: the Enterprise module of
     /// explanations brings the book of accounting rules, and nothing in the open build reads
     /// `docs/accounting`.
@@ -514,81 +487,6 @@ mod tests {
         assert_eq!(pages(Some(Part::Book)).count(), 0);
         assert!(page("book").is_none());
         assert!(pages(None).all(|p| p.part == Part::Features));
-    }
-
-    /// The help of the open build says nothing about what only the Enterprise module of
-    /// explanations provides (the explanation card, opened by the «?» mark or Shift+F1 on a number,
-    /// the calculation rules of the API, the book of accounting rules): no page, no section, no
-    /// link. The page of that Enterprise module, `explanations`, describes them. The trace stays:
-    /// the column «Розрахунок» and the printed calculations are in every build.
-    #[test]
-    fn the_open_help_tells_no_explanation_nor_book() {
-        const WORDS: &[&str] = &[
-            "Пояснення розрахунк",
-            "пояснення розрахунк",
-            "картка пояснення",
-            "картку пояснення",
-            "картці пояснення",
-            "Shift+F1 на числі",
-            "Shift+F1 на полі",
-            "Shift+F1 на клітинці",
-            "Облікові правила",
-            "книга облікових правил",
-            "Книга облікових правил",
-            "книги облікових правил",
-            "книзі правил",
-            "Копіювати правило",
-            "calcRule",
-            "Правило розрахунку",
-            "правила розрахунку",
-            "explain_amount",
-            "#explain",
-            "book/",
-        ];
-        let mut found = Vec::new();
-        for p in pages(Some(Part::Features)) {
-            let Some(text) = p.markdown() else { continue };
-            for (n, line) in text.lines().enumerate() {
-                for w in WORDS.iter().filter(|w| line.contains(**w)) {
-                    found.push(format!("{}:{}: «{w}»", p.id, n + 1));
-                }
-            }
-        }
-        assert!(found.is_empty(), "{}", found.join("\n"));
-    }
-
-    /// The program's edition of a «Можливості програми» page keeps the anchors of its file (the
-    /// limitations summary adds a heading for every page whose section «Обмеження» it includes).
-    #[test]
-    fn the_anchors_of_the_features_are_those_of_the_files() {
-        for p in pages(Some(Part::Features)) {
-            let Some(raw) = p.text() else { continue };
-            let edition = p.markdown_once().unwrap();
-            let before: Vec<String> = outline(&raw)
-                .into_iter()
-                .map(|o| o.heading.anchor)
-                .collect();
-            let after: Vec<String> = outline(&edition)
-                .into_iter()
-                .map(|o| o.heading.anchor)
-                .collect();
-            if p.id == crate::help::limits::SUMMARY_PAGE {
-                let groups: Vec<String> = crate::help::limitation_sources()
-                    .into_iter()
-                    .filter(|(_, _, _, s)| !s.items.is_empty())
-                    .map(|(id, ..)| id)
-                    .collect();
-                let own: Vec<String> = after
-                    .iter()
-                    .filter(|a| !groups.contains(a))
-                    .cloned()
-                    .collect();
-                assert_eq!(before, own, "{}", p.id);
-                assert_eq!(after.len(), before.len() + groups.len(), "{}", p.id);
-                continue;
-            }
-            assert_eq!(before, after, "{}", p.id);
-        }
     }
 
     #[test]

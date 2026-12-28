@@ -1,10 +1,11 @@
 // Tests the `catalogCard` slot: the generic card shows what the core and the
 // client modules add to the type, the core's first, then the modules in their
-// order (`lib/modules.dart`). The modules here are made up for the test; what
+// order (`edition/client/lib/modules.dart`). The modules here are made up for the test; what
 // the real ones add is pinned by
-// test/features/catalogs/catalog_slots_test.dart.
+// edition/client/test/features/catalogs/catalog_slots_test.dart.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/core/models/catalog_codes.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/modules/client_module.dart';
 import 'package:oblik/core/ui/actions/app_action.dart';

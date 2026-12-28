@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{World, amt, id};
-use engine::prelude::*;
-use engine::testing::{TestFields, amount};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{TestFields, amount};
 use pretty_assertions::assert_eq;
 
 fn run_step(w: &mut World, period: &str) -> StepOutcome {
@@ -16,7 +16,7 @@ fn run_step(w: &mut World, period: &str) -> StepOutcome {
         let step = steps.iter().find(|s| s.code() == "vat.control").unwrap();
         assert_eq!(step.order(), 50);
         assert_eq!(step.scope(), StepScope::EveryMonth);
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, period)
+        module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, period)
     })
 }
 
@@ -360,7 +360,7 @@ fn document_state_diagnostics() {
     assert_eq!(err.code, 1006);
     // … but a database may still hold one unposted before the rule existed
     let unposted_id = id(&unposted["id"]);
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         w.t.conn.execute_batch(&format!(
             "DELETE FROM led_core_gl_entries WHERE recorder_id = '{unposted_id}';
              DELETE FROM led_core_reg_movements WHERE recorder_id = '{unposted_id}';

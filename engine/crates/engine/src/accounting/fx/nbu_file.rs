@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use chrono::NaiveDate;
-use kernel::Rate;
+use kernel::{Rate, dates};
 use serde::Deserialize;
 use serde::de::{
     DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
@@ -277,11 +277,9 @@ fn rate_of(row: &Record, units_required: bool) -> Result<NbuRate, String> {
 
 /// `04.12.2026`, `2026-12-04` or `20261204`; the error names the text.
 fn parse_date(s: &str) -> Result<NaiveDate, String> {
-    let t = s.trim();
-    NaiveDate::parse_from_str(t, "%d.%m.%Y")
-        .or_else(|_| NaiveDate::parse_from_str(t, "%Y-%m-%d"))
-        .or_else(|_| NaiveDate::parse_from_str(t, "%Y%m%d"))
-        .map_err(|_| format!("дата {} не читається", quoted(s)))
+    dates::parse_written(s)
+        .or_else(|| dates::parse_year_first(s))
+        .ok_or_else(|| format!("дата {} не читається", quoted(s)))
 }
 
 /// A rate with a point or a comma (or in the exponent form), up to the bound of [`Rate`]; the
@@ -626,6 +624,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A table saved by a spreadsheet may have the year of two digits.
+    #[test]
+    fn the_dates_of_a_file() {
+        for (text, date) in [
+            ("04.12.2026", Some("2026-12-04")),
+            ("04.12.26", Some("2026-12-04")),
+            ("2026-12-04", Some("2026-12-04")),
+            ("20261204", Some("2026-12-04")),
+            ("04.12.026", None),
+            ("0261204", None),
+        ] {
+            let file = format!(r#"[{{"cc":"USD","rate":41.4,"units":1,"exchangedate":"{text}"}}]"#);
+            let read = parse(file.as_bytes()).ok().map(|rates| rates[0].date);
+            assert_eq!(read, date.map(d), "{text}");
+        }
     }
 
     /// `exchange_site?…&json`: a period of one currency; `rate_per_unit` wins over `rate` /

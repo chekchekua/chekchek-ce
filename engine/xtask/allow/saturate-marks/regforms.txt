@@ -1,0 +1,28 @@
+# The zone `regforms` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/regforms/src/api.rs 1
+engine/crates/regforms/src/assemble.rs 1
+engine/crates/regforms/src/batch.rs 1
+engine/crates/regforms/src/blank.rs 1
+engine/crates/regforms/src/checks.rs 5
+engine/crates/regforms/src/derzhstat.rs 2
+engine/crates/regforms/src/document.rs 7
+engine/crates/regforms/src/filename.rs 1
+engine/crates/regforms/src/package.rs 2
+engine/crates/regforms/src/previous.rs 1
+engine/crates/regforms/src/schemas.rs 2
+engine/crates/regforms/src/service.rs 4
+engine/crates/regforms/src/taxpayer.rs 3
+engine/crates/regforms/src/usecases/documents_export.rs 2
+engine/crates/regforms/src/usecases/form_list.rs 3
+engine/crates/regforms/src/usecases/mod.rs 1
+engine/crates/regforms/src/usecases/preview.rs 1
+engine/crates/regforms/src/usecases/submission_list.rs 2
+engine/crates/regforms/src/usecases/validate.rs 3
+engine/crates/regforms/src/usecases/values_get.rs 1
+engine/crates/regforms/src/values.rs 2
+engine/crates/regforms/src/xml.rs 2
+engine/crates/regforms/src/xsd/load.rs 7
+engine/crates/regforms/src/xsd/validate.rs 5
+engine/crates/regforms/src/xsd/value.rs 2

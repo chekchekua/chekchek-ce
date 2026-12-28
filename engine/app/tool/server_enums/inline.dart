@@ -59,6 +59,11 @@ const inlineEnums = <String, InlineEnum>{
     at: 'catalog:bank_account data.kind',
     also: [],
   ),
+  'BankPaymentOperation': (
+    what: 'Operation of a payment from a bank account.',
+    at: 'doc:cash.bank_payment header.operation',
+    also: [],
+  ),
   'BankPaymentsExportFormat': (
     what: 'Format of the file of payments for the bank.',
     at: 'param cash.bankPayments.export format',
@@ -279,6 +284,13 @@ const inlineEnums = <String, InlineEnum>{
     what: 'Status of a filed return in the register.',
     at: 'VatFiledReturn status',
     also: ['param regforms.submission.list status'],
+  ),
+  'VatFirstPeriodChoice': (
+    what:
+        'The way of the first period of a payer registered not on the first day '
+        'of a month, as the accountant chooses it.',
+    at: 'param vat.declarationSettings.set firstPeriod',
+    also: [],
   ),
   'WaybillNormPart': (
     what: 'Part of the norm of a waybill.',

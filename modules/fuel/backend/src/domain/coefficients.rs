@@ -13,8 +13,8 @@
 //! ([`crate::model::norms::COEFFICIENT_BOUNDS`]), not a code change; a new coefficient is a new
 //! code and therefore a release.
 
-use engine::meta::FieldMeta;
-use engine::typed::FieldEnum;
+use module_sdk_ledger::meta::FieldMeta;
+use module_sdk_ledger::typed::FieldEnum;
 
 /// Where a coefficient acts (`fuel_coefficient_kind.scope`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

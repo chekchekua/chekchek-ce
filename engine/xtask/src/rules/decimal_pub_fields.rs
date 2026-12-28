@@ -4,7 +4,7 @@
 //! `Exact`, `Hours`…) carry the meaning and the range. A `pub` field of the type `Decimal` or
 //! `Option<Decimal>` of a struct in `engine` or `mod-*` is a violation.
 
-use super::{Gate, Pending, Rule, Violation, Z2, structs, type_is};
+use super::{Gate, Pending, Rule, Violation, structs, type_is};
 use crate::workspace::Input;
 
 pub const RULE: Rule = Rule {
@@ -16,10 +16,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[Pending::zone(
-    "engine/crates/engine/src/platform/ledger/",
-    Z2,
-)];
+const PENDING: &[Pending] = &[];
 
 pub fn run(input: &Input) -> Vec<Violation> {
     let mut out = Vec::new();

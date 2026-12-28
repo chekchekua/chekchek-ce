@@ -32,7 +32,7 @@ impl Artifact for ApiPrompt {
     const NAME: &'static str = "api.prompt";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
     const DESCRIPTION: &'static str =
-        "Інструкція для ШІ-агента: знайомство з API, домовленості, безпека, спосіб виклику";
+        "Інструкція для ШІ-агента: API, домовленості, безпека, спосіб виклику";
     const DETAILS: &'static str = "Текст українською, згенерований з опису API цієї збірки: система (як в api.overview), сходинки знайомства (api.overview → api.guide або api.search → api.method → api.schema, без повного rpc.discover), рецепти, що лише читають, домовленості та правила безпеки (агент діє від імені людини, токен «лише читання», x-irreversible, помилка 1007). `HTTP` — текст з підстановками `{{url}}` і `{{token}}`, які заповнює клієнт; інші значення `transport` (якщо вони є в цій збірці) — способи каналів агентів, без підстановок.";
     const LABELS: &'static [(&'static str, &'static str)] = &[(prompt::PARAM, LABEL)];
     const SINCE: &'static str = crate::usecase::API_NEXT;

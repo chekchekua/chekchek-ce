@@ -1,16 +1,18 @@
 //! Seeders of the module: the norms of the legislation with their built-in versions (the data
 //! file `norms/vat.yaml`) and the expense item of the compensating liabilities
-//! (`vat.compensating`).
+//! (`vat.compensating`); the content of the submitted documents in the databases of 0.24
+//! (`vat.retired_unit_codes`).
 
-use engine::ModuleBuilder;
-use engine::acc;
-use engine::accounting::catalogs::{ExpenseItemData, ExpenseKind};
-use engine::app::Seed;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{Body, Kind};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind};
 
 use crate::invoices::queries::compensating::EXPENSE_ITEM;
+use crate::invoices::registers::erpn;
 
 /// Registers the seeders in the order of their run.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -18,11 +20,16 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.norms(crate::model::norms::NORM_DEFS);
     m.norms(crate::vat_return::documents::vat_correction::CORRECTION_NORM_DEFS);
     // Their built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/vat.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/vat.yaml"));
     // пп. «а» п. 198.5, ст. 199 ПКУ: the expense item of the compensating liabilities
     m.predefined(ExpenseItem::CODE, [EXPENSE_ITEM]);
     m.seed(Seed::run("vat.compensating", seed_compensating));
     crate::model::changed_rules::register(m);
+    m.seed(Seed::changing_rows(
+        "vat.retired_unit_codes",
+        9,
+        erpn::move_unit_codes,
+    ));
 }
 
 /// Seeder `vat.compensating`: the expense item of the compensating liabilities (Dt 949, пп. «а»
@@ -32,7 +39,7 @@ pub fn seed_compensating(ctx: &mut WriteCtx<'_>) -> Result<()> {
         return Ok(());
     }
     let f = ExpenseItemData::F;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         EXPENSE_ITEM,

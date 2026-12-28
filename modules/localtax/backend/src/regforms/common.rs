@@ -3,12 +3,16 @@
 //! ПКУ) and the posted calculations of a quarter.
 
 use chrono::{Datelike, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
-use regforms::forms::{Column, Dec0, Dec2, Fixed, Int, Tag};
-use regforms::{DocState, FillRequest, Filled, FormPackage, PreviousForm};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::filing;
+use module_sdk_ledger::xml::forms::{Column, Dec0, Dec2, Fixed, Int, Tag};
+use module_sdk_ledger::xml::taxpayer;
+use module_sdk_ledger::xml::{DocState, FillRequest, Filled, FormPackage, PreviousForm};
 
-use engine::typed::Kind;
+use module_sdk_ledger::typed::Kind;
 
 use crate::model::catalogs::TerritorialCommunity;
 use crate::model::objects::Community;
@@ -90,13 +94,43 @@ pub fn community_of(
     }
 }
 
+/// The parameters of a return that is keyed by the community alone: the community and the two dates
+/// of the heading.
+pub struct CommunityRequest {
+    pub community: Community,
+    /// «Починаючи з».
+    pub from: Option<NaiveDate>,
+    /// «З урахуванням уточнень з».
+    pub changes: Option<NaiveDate>,
+}
+
+impl CommunityRequest {
+    /// Reads the parameters; their errors are returned together.
+    pub fn read(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Self> {
+        let mut errors = Vec::new();
+        let community = community_of(ctx, req, &mut errors)?;
+        let from = date_param(req, "from", &mut errors);
+        let changes = date_param(req, "changesFrom", &mut errors);
+        Error::check(errors)?;
+
+        let Some(community) = community else {
+            return Err(Error::internal("громаду не прочитано"));
+        };
+        Ok(CommunityRequest {
+            community,
+            from,
+            changes,
+        })
+    }
+}
+
 /// Files the package to the tax office of the community, or reports that the card of the
 /// community has none (the package is still built for preview).
 pub fn to_office_of(ctx: &ReadCtx<'_>, community: &Community, filled: Filled) -> Filled {
     let office = community
         .tax_office
         .map(|r| Value::String(r.id().to_string()));
-    match regforms::taxpayer::tax_office_of(Some(ctx), office.as_ref()) {
+    match taxpayer::tax_office_of(Some(ctx), office.as_ref()) {
         Ok(office) => filled.recipient(office),
         Err(problem) => filled.error(
             "community.taxOffice",
@@ -150,6 +184,17 @@ pub fn changes_after_filed(
         .min()
 }
 
+/// The «починаючи з» date the accountant left empty: the earliest of `dates` (when the objects of
+/// the return arose), if all of them arose in `year` or later. `None` if some are older, that is,
+/// the return is not about new objects only.
+pub fn all_new_since(dates: impl Iterator<Item = NaiveDate>, year: i32) -> Option<NaiveDate> {
+    let dates: Vec<NaiveDate> = dates.collect();
+    if dates.iter().any(|d| d.year() < year) {
+        return None;
+    }
+    dates.into_iter().min()
+}
+
 /// The warning for a «звітна нова» built after the last day for filing the annual return
 /// (`package`, 20 February) when a return of the same community is already filed: the tax authority
 /// expects a clarifying return with «з урахуванням уточнень з» set to the day the object arose
@@ -164,20 +209,30 @@ pub fn new_after_deadline_warning(
     if req.state != DocState::New || req.previous.is_none() {
         return Ok(None);
     }
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
+    let cal = NormCalendar::load(ctx)?;
     let Some(deadline) = package.deadline_for(ctx, &cal, &req.period)? else {
         return Ok(None);
     };
-    if regforms::filing::correction(deadline, req.today) != DocState::Clarifying {
+    if filing::correction(deadline, req.today) != DocState::Clarifying {
         return Ok(None);
     }
     Ok(Some(Notice::new(
         LocaltaxNotice::NewAfterDeadline,
         format!(
             "Річну декларацію за цією громадою вже подано, а граничний строк її подання ({}) минув: за позицією ДПС (ЗІР, {authority}) про новий об'єкт подають «уточнюючу» декларацію, у якій «з урахуванням уточнень з» — дата виникнення права, а не «звітну нову». Збільшення через зміну об'єкта — у рядку 5.1, без штрафу (п. 50.4 ПКУ)",
-            kernel::format_date_ua(deadline)
+            module_sdk_ledger::kernel::format_date_ua(deadline)
         ),
     )))
+}
+
+/// The reminder about a clarifying return whose journal has no registration number of the filed one.
+pub fn no_number_notice(req: &FillRequest) -> Option<Notice> {
+    (req.state == DocState::Clarifying && req.corrected_number().is_none()).then(|| {
+        Notice::new(
+            LocaltaxNotice::CorrectedNumberMissing,
+            "Не заповнено реєстраційний номер декларації, що уточнюється: у журналі подань немає номера з квитанції про її прийняття. Внесіть номер у журнал подань і сформуйте уточнюючу знову",
+        )
+    })
 }
 
 /// The day of a date for «починаючи з» (`HDAY2`) or «з урахуванням уточнень з» (`HDAY1`).
@@ -205,6 +260,18 @@ pub fn put_amount(column: &mut Column<Dec2>, row: u32, a: Amount) {
     if !a.is_zero() {
         column.set(row, a);
     }
+}
+
+/// A cell the row may lack: `None` is not written.
+pub fn put<T>(column: &mut Column<T>, row: u32, value: Option<impl Into<T>>) {
+    if let Some(value) = value {
+        column.set(row, value);
+    }
+}
+
+/// A text cell; a blank text is not written.
+pub fn put_text(column: &mut Column<String>, row: u32, text: &str) {
+    put(column, row, (!text.is_empty()).then_some(text));
 }
 
 /// The value of a numeric column with `N` decimals (`DGdecimal4`: areas, rates): more decimals
@@ -252,6 +319,32 @@ pub struct ClarifyColumn<'a> {
     pub object: ObjectPart,
 }
 
+/// A [`ClarifyColumn`] by the tags of the form: the current total, the lines «за даними раніше
+/// поданої декларації» and «до збільшення», `[change of the object, the rest]`, the line «до
+/// зменшення» and `[the fine]`. Empty brackets mean that the form has no such cells.
+macro_rules! clarify_column {
+    (
+        $f:ident: $form:ident, $current:ident, $previous:ident, $increase:ident,
+        [$($object_line:ident, $other_line:ident)?], $decrease:ident, [$($fine:ident)?],
+        $object:expr, $due:expr
+    ) => {
+        $crate::regforms::common::ClarifyColumn {
+            current: $f.$current,
+            filed: $form::$current,
+            previous: &mut $f.$previous,
+            increase: &mut $f.$increase,
+            split: clarify_column!(@cells $([&mut $f.$object_line, &mut $f.$other_line])?),
+            decrease: &mut $f.$decrease,
+            fine: clarify_column!(@cells $(&mut $f.$fine)?),
+            object: $object,
+            due: $due,
+        }
+    };
+    (@cells) => { None };
+    (@cells $cells:expr) => { Some($cells) };
+}
+pub(crate) use clarify_column;
+
 /// The part of a column's increase that comes from the change of the objects (рядок 5.1, п. 50.4
 /// ПКУ: no fine). The rest corrects an error (рядок 5.2 «рядок 5 − рядок 5.1», with the fine of
 /// п. 50.1). The date «з урахуванням уточнень з» does not tell them apart: under примітка 4 to
@@ -284,7 +377,7 @@ pub struct ClarifyYears<'a> {
 /// `tax_next_return_correction_penalty_rate`).
 #[derive(Debug, Clone, Copy)]
 pub struct SelfCorrectionFine {
-    share: kernel::Share,
+    share: module_sdk_ledger::kernel::Share,
     /// The day the clarification is filed: a month (quarter) whose payment deadline is not before
     /// this day has no understatement yet.
     on: NaiveDate,
@@ -292,14 +385,14 @@ pub struct SelfCorrectionFine {
 
 impl SelfCorrectionFine {
     pub fn of(ctx: &dyn PostingReads, state: DocState, on: NaiveDate) -> Result<Self> {
-        use engine::norms::keys::{
+        use module_sdk_ledger::norms::keys::{
             TAX_NEXT_RETURN_CORRECTION_PENALTY_RATE, TAX_SELF_CORRECTION_PENALTY_RATE,
             TAX_SELF_CORRECTION_RELIEF,
         };
         // Under пп. 69.38 підрозд. 10 розд. XX ПКУ, from 01.08.2023 until martial law ends,
         // self-correction carries no fine of п. 50.1 (the dated norm `tax_self_correction_relief`).
         let share = if TAX_SELF_CORRECTION_RELIEF.in_force(ctx, on)? {
-            kernel::Share::ZERO
+            Share::ZERO
         } else if state == DocState::Clarifying {
             TAX_SELF_CORRECTION_PENALTY_RATE.on(ctx, on)?
         } else {
@@ -308,12 +401,20 @@ impl SelfCorrectionFine {
         Ok(Self { share, on })
     }
 
+    /// The share of the fine (рядок «розмір штрафу») of an understatement whose payment deadline is
+    /// `due`; `None` if there is no fine.
+    pub fn share_for(&self, due: Option<NaiveDate>) -> Option<Dec2> {
+        (self.falls_on(due) && self.share != Share::ZERO)
+            .then(|| Dec2::exact(self.share.value()))
+            .flatten()
+    }
+
     /// Whether a month (quarter) whose payment deadline is `due` is fined. п. 50.1 абз. 4 «а» ПКУ
     /// fines the understatement «минулих податкових періодів», a «штраф у розмірі трьох відсотків
     /// від такої суми» of the underpayment, and there is no underpayment before the payment
     /// deadline passes (примітка 27 до J0602008; ЗІР 111.05 № 39864 and 110.01 № 41437 say the
     /// same).
-    fn falls_on(&self, due: Option<NaiveDate>) -> bool {
+    pub fn falls_on(&self, due: Option<NaiveDate>) -> bool {
         due.is_some_and(|d| d < self.on)
     }
 

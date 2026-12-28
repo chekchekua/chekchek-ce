@@ -51,8 +51,10 @@ use crate::error::{Error, Result};
 use crate::gl::GlEntry;
 use crate::platform::integrity::{Finding, LockedRow};
 use crate::platform::ledger::accounts::Chart;
+use crate::platform::ledger::calc_reads;
 use crate::platform::ledger::registers::{Recorder, RegMovement};
 use crate::platform::ledger::source::MovementSource;
+use crate::typed::AnyDocRef;
 
 /// `engine.derived_write_scope`: a calculator writes only its source, its registers and
 /// accounts, after the lock date.
@@ -180,6 +182,7 @@ fn valued_registers(app: &crate::App, values_costing: bool) -> Vec<&'static str>
     }
     app.slot::<crate::platform::ledger::calc::CostingRegisters>()
         .map(|v| v.0.clone())
+        // saturate: without a provider of the valuation no register is valued
         .unwrap_or_default()
 }
 
@@ -360,6 +363,13 @@ impl<'t, 'a> DerivedTx<'t, 'a> {
         books.insert_gl_entry(recorder, &self.source, e, chart, author)
     }
 
+    /// What the calculator kept of its rows of the documents posted again in this call
+    /// ([`Calculator::before_repost`]).
+    pub fn kept_before_repost<T: 'static>(&self) -> impl Iterator<Item = &T> {
+        let kept = self.tx.cutoff.kept(self.source.as_str());
+        kept.filter_map(|rows| rows.downcast_ref::<T>())
+    }
+
     /// [`WriteCtx::delete_movements`] for the calculator's source (one line or all of them).
     pub fn delete_movements(&mut self, recorder_id: &Id, line_no: Option<i64>) -> Result<usize> {
         self.tx.ledger(&DerivedCap::new()).delete_movements(
@@ -508,14 +518,32 @@ impl<'a> WriteCtx<'a> {
                 crate::platform::verdict::capture::capturing_calculator(key, org, || {
                     crate::platform::acting::as_system(|| f(&mut DerivedTx::new(self, calc.code)))
                 });
-            (
-                result,
-                crate::platform::ledger::calc_reads::undeclared(calc.reads, &inputs, &tables),
-                crate::platform::ledger::calc_reads::unnamed(calc.reads, &cards, &|k, f| {
+            // A failed run reports its own error first, then a failed read of the listing cards.
+            let listed = std::cell::RefCell::new(None);
+            let unnamed = calc_reads::unnamed(
+                calc.reads,
+                &cards,
+                &|k, f| {
                     self.app()
                         .catalog_meta(k)
                         .is_some_and(|m| m.found_by.iter().any(|x| x == f))
-                }),
+                },
+                &|k, id| match self.cards_listing(k, id) {
+                    Ok(cards) => cards,
+                    Err(e) => {
+                        *listed.borrow_mut() = Some(e);
+                        Vec::new()
+                    }
+                },
+            );
+            let result = match listed.into_inner() {
+                Some(e) => result.and(Err(e)),
+                None => result,
+            };
+            (
+                result,
+                calc_reads::undeclared(calc.reads, &inputs, &tables),
+                unnamed,
             )
         } else {
             let result =
@@ -810,18 +838,11 @@ impl<'a> WriteCtx<'a> {
                 if allowed {
                     return Ok(());
                 }
-                let shown = source.unwrap_or("*");
-                self.scope_violation(
-                    recorder,
-                    &code,
-                    &label,
-                    "deleteSource",
-                    shown,
-                    match source {
-                        Some(s) => format!("вилучив рядки чужого джерела «{s}»"),
-                        None => "вилучив рядки всіх джерел документа".to_string(),
-                    },
-                )
+                let (shown, what) = match source {
+                    Some(s) => (s, format!("вилучив рядки чужого джерела «{s}»")),
+                    None => ("*", "вилучив рядки всіх джерел документа".to_string()),
+                };
+                self.scope_violation(recorder, &code, &label, "deleteSource", shown, what)
             }
         }
     }
@@ -938,7 +959,7 @@ impl<'a> WriteCtx<'a> {
         dims: &[Option<String>],
         values: &[i64],
         moment: Moment,
-        recorder: &Id,
+        recorder: AnyDocRef,
         source: &str,
     ) -> Result<()> {
         // The names of the control are checked when the application is built (`AppBuilder::build`):
@@ -971,7 +992,7 @@ impl<'a> WriteCtx<'a> {
                 resource: idx,
                 moment,
                 delta,
-                recorder: *recorder,
+                recorder: recorder.id(),
                 derived,
             });
         }
@@ -1010,13 +1031,23 @@ impl<'a> WriteCtx<'a> {
             let cache = cache
                 .entry((org, register.clone()))
                 .or_insert_with(HashMap::new);
-            let Some(shortage) = self
-                .read()
-                .first_shortage(&def, &org, &key, &res_name, &recorder, &delta, true, cache)?
+            let Some(shortage) = self.read().first_shortage(
+                &def,
+                &org,
+                &key,
+                &res_name,
+                AnyDocRef(recorder),
+                &delta,
+                true,
+                cache,
+            )?
             else {
                 continue;
             };
-            let document = shortage.document.as_ref().map(|d| d.id).unwrap_or(recorder);
+            let document = match &shortage.document {
+                Some(document) => document.id,
+                None => recorder,
+            };
             let finding = Finding::new(format!(
                 "Перерахунок похідних рухів залишив від'ємний залишок регістру «{}»: {}, {} {}",
                 def.label, shortage.key, shortage.resource, shortage.balance_text

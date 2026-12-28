@@ -22,17 +22,22 @@
 //!    `pri_closing_prior_incomes`): for the first year in the program or when the books of the
 //!    previous year are incomplete;
 //! 2. from the single provider of the figures of the previous year
-//!    ([`engine::year_frame::prior_year`]), with the source: the ledger when the program has the
-//!    previous year, otherwise the comparatives of the statements (form № 2);
+//!    ([`module_sdk_ledger::year_frame::prior_year`]), with the source: the ledger when the program
+//!    has the previous year, otherwise the comparatives of the statements (form № 2);
 //! 3. otherwise it is unknown (a new organization, or no comparatives): the policy applies as
 //!    chosen.
 
 use crate::rules::notices::ClosingNotice;
-use engine::kinds::Organization;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Kind;
-use rusqlite::OptionalExtension;
+use module_sdk_ledger::audit::AuditEntity;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::PriorYearSource;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::year_frame::YearFrame;
 use serde::Serialize;
 
 use crate::domain::format::money;
@@ -76,13 +81,13 @@ pub struct ProfitTaxRegime {
     /// The income exceeds the limit.
     pub over_limit: bool,
     /// Period chosen by the policy (`closing.profitTaxPeriod`).
-    #[schemars(with = "String", extend("enum" = <ProfitTaxPeriod as engine::codes::CodeEnum>::CODES))]
+    #[schemars(with = "String", extend("enum" = <ProfitTaxPeriod as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub policy_period: ProfitTaxPeriod,
     /// Differences chosen by the policy (`closing.applyTaxDifferences`).
     pub policy_differences: bool,
     /// Period in force: by the known income (a quarter above the limit, a year up to it), the
     /// policy when the income is unknown.
-    #[schemars(with = "String", extend("enum" = <ProfitTaxPeriod as engine::codes::CodeEnum>::CODES))]
+    #[schemars(with = "String", extend("enum" = <ProfitTaxPeriod as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub period: ProfitTaxPeriod,
     /// Differences in force: the policy, or mandatory above the limit.
     pub apply_differences: bool,
@@ -103,14 +108,11 @@ pub fn entered_prior_income(
     income_year: i32,
 ) -> Result<Option<Amount>> {
     // The rows of the organization (`own_tables_of`): a remembered read is of its organization.
-    Ok(ctx
-        .own_tables_of(org)
-        .prepare_cached(
-            "SELECT amount FROM pri_closing_prior_incomes WHERE org_id = :org AND year = :year",
-        )?
-        .query_row(&[(":year", &income_year)], |r| r.get::<_, i64>(0))
-        .optional()?
-        .map(Amount::from_scaled))
+    ctx.own_tables_of(org).first(
+        "SELECT amount FROM pri_closing_prior_incomes WHERE org_id = :org AND year = :year",
+        &[(":year", &income_year)],
+        |r| r.get(0),
+    )
 }
 
 /// The income of the year before `year` (line 2280 of form 2-м), with its source, from the provider
@@ -120,8 +122,8 @@ fn prior_income(
     org: &Id,
     year: i32,
 ) -> Result<Option<(Amount, IncomeSource)>> {
-    use engine::year_frame::{PriorColumn, YearFrame, prior_year};
-    let y = kernel::Year::new(year).map_err(|e| Error::field("year", e.to_string()))?;
+    use module_sdk_ledger::year_frame::{PriorColumn, prior_year};
+    let y = Year::new(year).map_err(|e| Error::field("year", e.to_string()))?;
     let frame = YearFrame::of(ctx, org, y)?;
     Ok(prior_year::figure(
         ctx,
@@ -133,9 +135,9 @@ fn prior_income(
     )?
     .map(|f| {
         let source = match f.source() {
-            kernel::PriorYearSource::Ledger => IncomeSource::Ledger,
-            kernel::PriorYearSource::Comparatives => IncomeSource::Comparatives,
-            kernel::PriorYearSource::Entered => IncomeSource::Entered,
+            PriorYearSource::Ledger => IncomeSource::Ledger,
+            PriorYearSource::Comparatives => IncomeSource::Comparatives,
+            PriorYearSource::Entered => IncomeSource::Entered,
         };
         (f.amount(), source)
     }))
@@ -255,12 +257,12 @@ fn differences_override(year: i32, income: Amount, limit: Amount) -> String {
 /// nothing.
 pub fn policy_warnings(
     ctx: &dyn PostingReads,
-    req: &engine::PolicyCheckRequest<'_>,
-    issues: &mut engine::PolicyIssues,
+    req: &module_sdk_ledger::PolicyCheckRequest<'_>,
+    issues: &mut module_sdk_ledger::PolicyIssues,
 ) -> Result<()> {
     use chrono::Datelike;
     let organization = ctx.catalog_item_of(Organization::CODE, &req.org)?;
-    if engine::core_catalogs::OrgKind::of(&organization)? == engine::core_catalogs::OrgKind::Fop {
+    if OrgKind::of(&organization)? == OrgKind::Fop {
         return Ok(());
     }
     // Reads the tax system on the date the policy takes effect (the dated tax profile).
@@ -325,6 +327,18 @@ pub fn policy_warnings(
     Ok(())
 }
 
+/// The first day whose closing a figure of the past years entered for `year` can change: 1 January,
+/// or the start of the books if it is later. `write_rows` applies the period lock of the core on
+/// it: a lock date before the books protects no month of theirs.
+pub(crate) fn first_changed_day(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    year: i32,
+) -> Result<chrono::NaiveDate> {
+    let year = Year::new(year).map_err(|e| Error::field("year", e.to_string()))?;
+    Ok(YearFrame::of(ctx, org, year)?.books_from())
+}
+
 /// Enters (or, with `None`, removes) the income of `income_year` that sets the regime of the next
 /// year. Entering it changes the inputs of the next year's closing (fingerprint).
 pub fn set_prior_income(
@@ -339,30 +353,26 @@ pub fn set_prior_income(
             "Дохід за рік не може бути від'ємним",
         ));
     }
-    let first_day = Period::new(income_year + 1, 1)
-        .map_err(|e| Error::field("year", e.to_string()))?
-        .first_day();
-    // `write_own` applies the period lock of the core on 1 January of the next year, whose regime
-    // the income sets.
+    let first_day = first_changed_day(&ctx.read(), org, income_year + 1)?;
     let updated_at = ctx.stamp().to_string();
-    ctx.write_own(
+    ctx.write_rows(
         crate::model::schema::PRIOR_INCOMES,
         Some(org),
         ChangeFrom::Date(first_day),
-        |conn| match amount {
-            None => conn.execute(
+        |table| match amount {
+            None => table.execute(
                 "DELETE FROM pri_closing_prior_incomes WHERE org_id = ?1 AND year = ?2",
-                rusqlite::params![org, income_year],
+                own::params![org, income_year],
             ),
-            Some(a) => conn.execute(
+            Some(a) => table.execute(
                 "INSERT INTO pri_closing_prior_incomes(org_id, year, amount, updated_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(org_id, year) DO UPDATE SET amount = excluded.amount,
                    updated_at = excluded.updated_at",
-                rusqlite::params![org, income_year, a.to_scaled(), updated_at],
+                own::params![org, income_year, a, updated_at],
             ),
         },
     )?;
-    ctx.notify(engine::audit::AuditEntity::Closing, org, "CHANGED");
+    ctx.notify(AuditEntity::Closing, org, "CHANGED");
     Ok(PriorIncomeEntered {
         org: *org,
         year: i64::from(income_year) + 1,
@@ -370,7 +380,7 @@ pub fn set_prior_income(
     })
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `profitTax.priorYearIncome.set` wrote: the income of the year before `year`, entered
     /// for the regime of `year` (`None` if the entered value was removed). The regime itself is
     /// computed from the books: the client reads it again with `profitTax.regime.get`.

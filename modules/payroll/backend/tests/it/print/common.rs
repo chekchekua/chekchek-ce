@@ -1,10 +1,10 @@
 //! Fixtures of the print tests: an organization with full details, employees with personnel numbers
 //! and positions, initial earnings for averages.
 
-use engine::prelude::*;
-pub use engine::testing::{TestApp, date};
 use mod_payroll::PayrollModule;
-use print::PrintModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::PrintModule;
+pub use module_sdk_ledger::testing::{TestApp, date};
 
 pub const EDRPOU: &str = "34554322";
 pub const ORG_FULL: &str = "Товариство з обмеженою відповідальністю «Приклад Кадри»";

@@ -18,7 +18,7 @@ import 'package:oblik/bootstrap.dart';
 import 'package:oblik/core/modules/client_module.dart';
 import 'package:oblik/core/ui/ds/semantics_id.dart';
 import 'package:oblik/core/ui/typed_ahead.dart' show keepTypedKey;
-import 'package:oblik/modules.dart';
+import 'package:oblik_community/modules.dart';
 import 'package:oblik/shell/app_shell/shell_slots.dart';
 import 'package:web/web.dart' as web;
 

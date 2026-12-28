@@ -1,0 +1,121 @@
+{
+  "method": "assets.count.fill",
+  "examples": [
+    {
+      "name": "Заповнити за даними обліку — лише активи Коваль",
+      "description": "Сценарій «Річна інвентаризація необоротних активів: опис за відповідальною особою, нестача ноутбука списана «на підставі» з ПЗ 6 000,00, лишок у звіряльній відомості», крок 10 «Заповнити за даними обліку — лише активи Коваль»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "assets.count",
+            "org": "$org",
+            "date": "2026-12-01",
+            "header": {
+              "responsible": "$koval"
+            },
+            "tables": {
+              "assets": []
+            }
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$id4",
+          "type": "assets.count",
+          "org": "$org",
+          "number": "",
+          "date": "2026-12-01",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "responsible": "$koval",
+            "responsible$": "Коваль Ірина Петрівна",
+            "responsible$role": "MATERIALLY_RESPONSIBLE",
+            "responsible$role$": "Матеріально відповідальна особа"
+          },
+          "tables": {
+            "assets": [
+              {
+                "asset": "$monitor",
+                "checkResult": "PRESENT",
+                "cost": "24000.00",
+                "accumulated": "2000.00",
+                "residual": "22000.00",
+                "asset$": "Монітор",
+                "checkResult$": "Є в наявності"
+              },
+              {
+                "asset": "$laptop",
+                "checkResult": "PRESENT",
+                "cost": "32000.00",
+                "accumulated": "2000.00",
+                "residual": "30000.00",
+                "asset$": "Ноутбук",
+                "checkResult$": "Є в наявності"
+              }
+            ],
+            "surpluses": [],
+            "commission": []
+          },
+          "totals": {
+            "residual": "52000.00",
+            "shortage": "0.00",
+            "surplus": "0.00"
+          },
+          "parties": [
+            {
+              "field": "responsible",
+              "table": null,
+              "row": null,
+              "role": "MATERIALLY_RESPONSIBLE",
+              "role$": "Матеріально відповідальна особа",
+              "side": null,
+              "settles": false,
+              "id": "$koval",
+              "name": "Коваль Ірина Петрівна"
+            }
+          ],
+          "typeLabel": "Інвентаризація необоротних активів",
+          "org$": "ТОВ «Тестова організація»",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 3
+        }
+      },
+      "x-source": {
+        "case": "assets/annual-count-shortage-ppe",
+        "step": 10,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

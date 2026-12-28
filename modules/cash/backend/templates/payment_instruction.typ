@@ -68,6 +68,7 @@
   ..row("Отримувач", value(d.payee.name)),
   ..row("Код отримувача", code-box(d.payee.code)),
   ..when(f != none, row("Код країни отримувача", or-by-hand(if f != none { f.payeeCountry }))),
+  ..when(f != none and present(f.at("payeeAddress", default: none)), row("Адреса отримувача", value(if f != none { f.at("payeeAddress", default: none) }))),
   ..row("Рахунок отримувача", text(weight: "bold", tracking: 0.5pt, d.payee.iban)),
   ..row("Надавач платіжних послуг отримувача", value(d.payee.bank)),
   ..when(f != none, row("SWIFT/BIC надавача платіжних послуг отримувача", or-by-hand(if f != none { f.at("payeeSwift", default: none) }))),

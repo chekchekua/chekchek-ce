@@ -37,6 +37,7 @@ pub const TAX_OFFICES_SET: ReferenceSetDef = ReferenceSetDef {
     },
     rows: RowType::of::<TaxOfficeRow>(),
     check: Some(check_tax_offices),
+    for_demo: true,
 };
 
 /// The codes of a row: `(C_REG, C_RAJ)`.

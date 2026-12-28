@@ -12,9 +12,9 @@
 //! and `queries::property` reads them.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
-use kernel::{Month, Year};
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::kernel::{Month, Year};
+use module_sdk_ledger::prelude::*;
 
 use super::land::relief_months;
 use super::quarterly::{months_of, owned_months, period, quarter_months, quarters_of};
@@ -47,7 +47,7 @@ impl Problem {
                 } else {
                     "нежитлової нерухомості"
                 },
-                kernel::format_date_ua(*date)
+                module_sdk_ledger::kernel::format_date_ua(*date)
             ),
         }
     }
@@ -253,8 +253,8 @@ mod tests {
     }
     use crate::model::expense::Expense;
     use crate::model::objects::PropertyRate;
-    use engine::typed::Ref;
-    use kernel::Share;
+    use module_sdk_ledger::kernel::Share;
+    use module_sdk_ledger::typed::Ref;
     use rust_decimal_macros::dec;
 
     fn d(s: &str) -> NaiveDate {
@@ -283,8 +283,8 @@ mod tests {
             share: Share::WHOLE,
             exempt: false,
             expense: Expense {
-                account: engine::acc::ADMINISTRATIVE_EXPENSES.account(),
-                analytics: engine::analytics::Analytics::default(),
+                account: module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.account(),
+                analytics: module_sdk_ledger::analytics::Analytics::default(),
             },
             reliefs,
             asset: None,

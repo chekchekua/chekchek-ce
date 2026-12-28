@@ -1,0 +1,4 @@
+# The zone `uk-words` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/uk-words/src/lib.rs 1

@@ -4,12 +4,15 @@
 //! There is no standard form, so it carries the mandatory details of a primary document (ст. 9
 //! Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::payroll::documents::maternity_leave::{MaternityLeaveHeader, PARTS};
-use print::data::{self, Align, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::hr::doc_types;
 use crate::payroll::domain::rules::average::avg_reasons::AVG_BY_SALARY;
@@ -64,50 +67,14 @@ impl PrintForm for MaternityCalc {
                 // saturate: print: a missing or unreadable value prints as a blank cell (the document was
                 // checked when posted)
                 h.end_date.map(format::date).unwrap_or_default(),
-                kernel::words::counted(
+                module_sdk_ledger::kernel::words::counted(
                     days.unsigned_abs(),
                     ["календарний день", "календарні дні", "календарних днів"]
                 )
             ),
             Some("70 + 56 (126), 70 + 70 (140) або 90 + 90 (180) днів; продовження — окремим документом"),
         );
-        let mut t = Table::new(vec![
-            Col::text("Місяць", 1),
-            Col::fixed("З", 22, Align::Center),
-            Col::fixed("По", 22, Align::Center),
-            Col::fixed("Днів", 14, Align::Right),
-            Col::fixed("Сума, грн", 26, Align::Right),
-        ]);
-        let mut total = Amount::ZERO;
-        for r in doc.table_draft(PARTS).strict()? {
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            let amount = r.amount.unwrap_or_default();
-            total += amount;
-            t.row(vec![
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                r.action_period.map(format::period).unwrap_or_default(),
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                r.date_from.map(format::date).unwrap_or_default(),
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                r.date_to.map(format::date).unwrap_or_default(),
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                r.days.map_or(0, |d| d.get()).to_string(),
-                format::amount(amount),
-            ]);
-        }
-        t.bold_row(vec![
-            "Разом".into(),
-            String::new(),
-            String::new(),
-            days.to_string(),
-            format::amount(total),
-        ]);
-        t.fit_width(data::PORTRAIT_WIDTH_MM);
+        let (t, total) = parts_table(doc, days)?;
         // The average and the benefit of the stored explanation of the printed version; a version
         // without it prints the values and the note the document stored.
         let app = ctx.app();
@@ -127,19 +94,13 @@ impl PrintForm for MaternityCalc {
                 "note": traced::reasons_note(app, a),
             }));
         }
-        let note = match &benefit {
-            Some(b) => {
-                let mut norms = vec![b];
-                norms.extend(avg.as_ref());
-                let mut parts = vec![format!("Розрахунок: {}.", traced::line(app, b))];
-                parts.push(traced::norms_text(app, &norms, doc.date));
-                parts.retain(|p| !p.is_empty());
-                parts.join(" ")
-            }
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            None => h.calculation.clone().unwrap_or_default(),
-        };
+        let note = benefit_note(
+            ctx,
+            doc,
+            avg.as_ref(),
+            benefit.as_ref(),
+            h.calculation.as_ref(),
+        );
         d.sections.push(json!({
             "title": "Розрахунок",
             "lines": [
@@ -171,5 +132,71 @@ impl PrintForm for MaternityCalc {
         d.words = words::words_uah(total);
         d.words_label = "Сума допомоги";
         d.build(ctx, doc)
+    }
+}
+
+/// The benefit by month and its total.
+fn parts_table(doc: &Document, days: i64) -> Result<(Table, Amount)> {
+    let mut t = Table::new(vec![
+        Col::text("Місяць", 1),
+        Col::fixed("З", 22, Align::Center),
+        Col::fixed("По", 22, Align::Center),
+        Col::fixed("Днів", 14, Align::Right),
+        Col::fixed("Сума, грн", 26, Align::Right),
+    ]);
+    let mut total = Amount::ZERO;
+    for r in doc.table_draft(PARTS).strict()? {
+        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+        // checked when posted)
+        let amount = r.amount.unwrap_or_default();
+        total += amount;
+        t.row(vec![
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+            // checked when posted)
+            r.action_period.map(format::period).unwrap_or_default(),
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+            // checked when posted)
+            r.date_from.map(format::date).unwrap_or_default(),
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+            // checked when posted)
+            r.date_to.map(format::date).unwrap_or_default(),
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+            // checked when posted)
+            r.days.map_or(0, |d| d.get()).to_string(),
+            format::amount(amount),
+        ]);
+    }
+    t.bold_row(vec![
+        "Разом".into(),
+        String::new(),
+        String::new(),
+        days.to_string(),
+        format::amount(total),
+    ]);
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok((t, total))
+}
+
+/// The formula of the benefit with its norms, or the note the document stored.
+fn benefit_note(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    avg: Option<&module_sdk_ledger::kernel::trace::Trace>,
+    benefit: Option<&module_sdk_ledger::kernel::trace::Trace>,
+    calculation: Option<&String>,
+) -> String {
+    let app = ctx.app();
+    match benefit {
+        Some(b) => {
+            let mut norms = vec![b];
+            norms.extend(avg);
+            let mut parts = vec![format!("Розрахунок: {}.", traced::line(app, b))];
+            parts.push(traced::norms_text(app, &norms, doc.date));
+            parts.retain(|p| !p.is_empty());
+            parts.join(" ")
+        }
+        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+        // checked when posted)
+        None => calculation.cloned().unwrap_or_default(),
     }
 }

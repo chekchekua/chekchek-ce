@@ -2,8 +2,10 @@
 //! day, and the base and the contribution for a month. `queries::esv` supplies the days, the chosen
 //! base and the net income.
 
-use engine::prelude::*;
-use kernel::{Days, Rounding, Share};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::{Days, Rounding, Share};
+use module_sdk_ledger::prelude::*;
 
 use crate::model::rates::EsvRates;
 use crate::model::status::{EsvExemption, FopStatus};
@@ -68,10 +70,8 @@ pub fn own_month_esv(b0: Amount, money: Amount, rates: &EsvRates) -> Option<(Amo
         return Some((base, contribution));
     }
     // The divisor 1 + 22 % is never zero, and an amount cannot overflow it.
-    let one = kernel::Exact::from(kernel::Percent::HUNDRED);
-    let own = b0
-        .exact()
-        .checked_div(one + kernel::Exact::from(rates.rate))?;
+    let one = Exact::from(Percent::HUNDRED);
+    let own = b0.exact().checked_div(one + Exact::from(rates.rate))?;
     let base = bounded(Rounding::Kopeck.round(own));
     Some((base, rates.of(base)))
 }
@@ -192,12 +192,12 @@ pub fn single_esv(chosen: Option<Amount>, share: Share, rates: &EsvRates) -> (Am
 
 #[cfg(test)]
 mod tests {
-    use kernel::Percent;
+    use module_sdk_ledger::kernel::Percent;
 
     use super::*;
     use crate::documents::fop_tax_status::TaxStatusHeader;
     use crate::model::status::{EsvExemption, Group, System, ThirdGroupRate};
-    use engine::typed::{FieldSet, TypedRow};
+    use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
     const F: <TaxStatusHeader as FieldSet>::Ids = TaxStatusHeader::F;
 

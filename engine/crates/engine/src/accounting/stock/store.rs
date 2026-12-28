@@ -295,6 +295,55 @@ pub fn cover_recorders_shared(
     })
 }
 
+/// The corrections that the receipts of the moment `at` made on the keys that had received the
+/// goods ([`COVER_TO`](super::COVER_TO)): the covering document and the key. One read of the
+/// registers at that moment (`led_core_reg_movements__ix_date`).
+pub fn correction_receivers(
+    ctx: &dyn crate::posting::BoundedReads,
+    layouts: &Layouts,
+    org: &Id,
+    at: Moment,
+) -> Result<BTreeSet<(Id, StockKey)>> {
+    let ctx = crate::posting::bounded_read_ctx(ctx);
+    let mut out = BTreeSet::new();
+    for layout in layouts.all() {
+        // A correction has no quantity.
+        let sql = format!(
+            "SELECT {} FROM {}
+             WHERE register = ?1 AND org_id = ?2 AND date = ?3 AND seq = ?4 AND +source = ?5
+               AND {} = 0 AND attrs IS NOT NULL",
+            RegMovementRow::SELECT,
+            RegMovementRow::TABLE,
+            sql::res(layout.qty),
+        );
+        let mut stmt = ctx.conn().prepare_cached(&sql)?;
+        let rows = stmt.query_map(
+            params![layout.register, org, at.date, at.seq, COSTING],
+            |r| Ok((mov_row(layouts, r)?, r.get::<_, String>(MV_ATTRS)?)),
+        )?;
+        for row in rows {
+            let (movement, attrs) = row?;
+            let attrs: Value = serde_json::from_str(&attrs)
+                .map_err(|e| Error::internal(format!("реквізити коригування запасів: {e}")))?;
+            let Some(by) = attrs.get(super::COVER_TO) else {
+                continue;
+            };
+            let by = by.as_str().ok_or_else(|| {
+                Error::internal(format!(
+                    "«{}» коригування — не документ: {by}",
+                    super::COVER_TO
+                ))
+            })?;
+            if let Some(m) = movement
+                && let Some(key) = m.key(layout)?
+            {
+                out.insert((parse_id(by, "документа")?, key));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The stored movements of a key with `lower <= moment < upper` (both optional), excluding the
 /// movements of `exclude` (a document being edited), in the order of the moments and the rows.
 pub fn key_movements(
@@ -562,6 +611,38 @@ pub fn issued_cost(
     Ok((Qty::from_scaled(qty), Amount::from_scaled(amount)))
 }
 
+/// The quantity and amount of `item` that the document `recorder` brought to `stock` before `before`:
+/// the receipt of a kit by its assembly, with the corrections of its cost from their own dates.
+pub fn received_cost(
+    ctx: &dyn crate::posting::BoundedReads,
+    layouts: &Layouts,
+    recorder: crate::typed::AnyDocRef,
+    item: crate::typed::Ref<crate::kinds::Item>,
+    before: Moment,
+) -> Result<(Qty, Amount)> {
+    let ctx = crate::posting::bounded_read_ctx(ctx);
+    let layout = layouts.get(STOCK)?;
+    let sql = format!(
+        "SELECT COALESCE(SUM(sign * {q}), 0), COALESCE(SUM(sign * {a}), 0)
+         FROM led_core_reg_movements
+         WHERE recorder_id = ?1 AND register = ?2 AND {i} = ?3 AND (date, seq) < (?4, ?5)",
+        q = sql::res(layout.qty),
+        a = sql::res(layout.amount),
+        i = sql::dim(layout.item),
+    );
+    let (qty, amount): (i64, i64) = ctx.conn().prepare_cached(&sql)?.query_row(
+        params![
+            recorder.id(),
+            STOCK,
+            item.id().to_string(),
+            before.date,
+            before.seq
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((Qty::from_scaled(qty), Amount::from_scaled(amount)))
+}
+
 /// Customer-return requests ([`super::costing::RETURN_OF`], the column `return_of`) of an organization by the document they return
 /// goods of: the key and the moment of each.
 pub fn returns_by_issue(
@@ -652,6 +733,29 @@ pub fn all_derived_movements(
         let (rec, line, m) = row?;
         if let Some(m) = m {
             out.push(((parse_id(&rec, "документа")?, line), m));
+        }
+    }
+    Ok(out)
+}
+
+/// The derived movements of a document (of every valued register) by its lines, in insertion order.
+pub fn document_derived_movements(
+    ctx: &ReadCtx<'_>,
+    layouts: &Layouts,
+    recorder: &Id,
+) -> Result<Vec<(i64, MovRow)>> {
+    let mut stmt = ctx.conn().prepare_cached(&format!(
+        "SELECT {} FROM {} WHERE recorder_id = ?1 AND source = ?2 ORDER BY line_no, id",
+        RegMovementRow::SELECT,
+        RegMovementRow::TABLE
+    ))?;
+    let rows = stmt.query_map(params![recorder, COSTING], |r| {
+        Ok((r.get::<_, i64>(MV_LINE)?, mov_row(layouts, r)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let (line, Some(m)) = row? {
+            out.push((line, m));
         }
     }
     Ok(out)

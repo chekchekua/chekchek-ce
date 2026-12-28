@@ -13,14 +13,15 @@
 //!   applies only to services supplied on the customs territory.
 //!
 //! These supplies are marked by data (a provisional method): the row rate `NOT_OBJECT`
-//! (`engine::core_catalogs::VAT_NOT_OBJECT`) and the contract flag `supplyPlaceAbroad`
+//! (`module_sdk_ledger::core_catalogs::VAT_NOT_OBJECT`) and the contract flag `supplyPlaceAbroad`
 //! (`engine::core_catalogs::SUPPLY_PLACE_ABROAD`), which gives the service rows that rate
 //! (`mod-trade`).
 
-use engine::core_catalogs::ContractVatMode;
-use engine::core_catalogs::{VAT_NOT_OBJECT, services_supplied_abroad};
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::core_catalogs::ContractVatMode;
+use module_sdk_ledger::core_catalogs::{VAT_NOT_OBJECT, services_supplied_abroad};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::ServiceHeader;
 
 /// The refusal of a tax invoice on a supply that is not an object of VAT (code 1006).
 pub const NO_TAX_INVOICE: &str =
@@ -52,11 +53,18 @@ pub fn all_rows_not_object(doc: &Document) -> Result<bool> {
 /// Whether the services of a document are supplied outside Ukraine: its contract has
 /// `supplyPlaceAbroad` and its counterparty is a nonresident (п. 186.3 ПКУ: the place of
 /// registration of the recipient). The rule itself is
-/// [`engine::core_catalogs::services_supplied_abroad`], shared with `mod-trade` (the row rate), so
-/// neither module depends on the other. It concerns services only: callers ask it for documents
-/// with service rows (or payments under a contract with services).
-pub fn supplied_abroad(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+/// [`module_sdk_ledger::core_catalogs::services_supplied_abroad`], shared with `mod-trade` (the row
+/// rate), so neither module depends on the other. It concerns services only: callers ask it for
+/// documents with service rows (or payments under a contract with services).
+pub fn supplied_abroad(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     services_supplied_abroad(ctx, doc, "contract")
+}
+
+/// Whether the document itself, not its contract, names the place of supply of its service outside
+/// Ukraine ([`ServiceHeader`]): the service is not an object of VAT whatever the contract says of
+/// the others.
+pub fn names_place_abroad(doc: &Document) -> Result<bool> {
+    Ok(doc.header.read(ServiceHeader::F.supply_place_abroad)? == Some(true))
 }
 
 /// The norm of графа 3 of part 1 of table 1 of the annex Д4 for goods supplied where they lie,
@@ -74,7 +82,7 @@ pub const GOODS_ABROAD_OPERATION: &str = "Постачання товарів (�
 /// non-current assets, for every document that disposes of them (`Cap::AssetDisposal`), or items of
 /// any kind but a service. For the other documents it is `false` without such rows.
 pub fn goods_supplied_abroad(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool> {
-    if engine::vat::supply::disposes_of_assets(ctx.app(), &doc.doc_type) {
+    if module_sdk_ledger::vat::supply::disposes_of_assets(ctx.app(), &doc.doc_type) {
         return Ok(true);
     }
     let mut any = false;
@@ -88,10 +96,12 @@ pub fn goods_supplied_abroad(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool> 
         };
         // Every kind but a service is a good (goods, materials, products …).
         let kind = match ctx.catalog_item_opt(&item.id())? {
-            Some(i) => i.data.read(engine::core_catalogs::ItemData::F.kind)?,
+            Some(i) => i
+                .data
+                .read(module_sdk_ledger::core_catalogs::ItemData::F.kind)?,
             None => None,
         };
-        let goods = kind.is_some_and(|k| k != engine::core_catalogs::ItemKind::Service);
+        let goods = kind.is_some_and(|k| k != module_sdk_ledger::core_catalogs::ItemKind::Service);
         if !goods {
             return Ok(false);
         }
@@ -102,7 +112,16 @@ pub fn goods_supplied_abroad(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool> 
 
 /// The message that rejects a tax invoice of type 14 on services of a nonresident supplied outside
 /// Ukraine.
-pub fn no_reverse_charge_text(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<String> {
+pub fn no_reverse_charge_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<String> {
+    if names_place_abroad(doc)? {
+        return Ok(format!(
+            "{NO_TAX_INVOICE}: місце постачання послуги за документом «{}» — за межами України (п. 186.2–186.4 ПКУ), тож операція не є об'єктом оподаткування (пп. «б» п. 185.1 ПКУ) і ПН типу 14 отримувач не складає (п. 208.2 ПКУ — лише для послуг з місцем постачання в Україні)",
+            ctx.repr(&doc.id.to_string())?
+        ));
+    }
     let contract = match doc.header.get_id("contract")? {
         Some(c) => format!(" за договором «{}»", ctx.repr(&c.to_string())?),
         None => String::new(),
@@ -113,7 +132,10 @@ pub fn no_reverse_charge_text(ctx: &dyn engine::BoundedReads, doc: &Document) ->
 }
 
 /// The message that rejects a tax invoice on a sale (or a payment) that is not an object of VAT.
-pub fn no_invoice_text(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<String> {
+pub fn no_invoice_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<String> {
     Ok(format!(
         "{NO_TAX_INVOICE}: у документі «{}» постачання не є об'єктом оподаткування — місце постачання послуг за межами митної території України (ст. 196, пп. «б» п. 185.1, п. 186.2–186.3 ПКУ). Обсяг потрапляє до рядка 5 декларації з ПДВ",
         ctx.repr(&doc.id.to_string())?
@@ -126,14 +148,18 @@ pub fn no_invoice_text(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
 /// an object at 0 %, but an advance for exported goods is no event of tax liabilities: these arise
 /// on the date of the customs declaration (п. 187.1 «б» ПКУ). Line 5 of the return takes the
 /// supplies (acts), not the payment.
-pub fn no_payment_invoice_text(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<String> {
+pub fn no_payment_invoice_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<String> {
     let name = ctx.repr(&doc.id.to_string())?;
     let contract = match doc.header.get_id("contract")? {
         Some(c) => ctx.catalog_item_opt(&c)?,
         None => None,
     };
     let export = match &contract {
-        Some(c) => engine::core_catalogs::vat_mode_of(c)?.is_some_and(ContractVatMode::is_export),
+        Some(c) => module_sdk_ledger::core_catalogs::vat_mode_of(c)?
+            .is_some_and(ContractVatMode::is_export),
         None => false,
     };
     let contract_name = contract

@@ -1,10 +1,11 @@
 //! Register `assets.suspended` «Необоротні активи, амортизацію яких призупинено» (НП(С)БО 7 п. 29
 //! абз. 4; ПКУ пп. 138.3.1 абз. 1, 3).
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use serde::Serialize;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::attrs::Attr;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use serde::{Deserialize, Serialize};
 
 /// Register of the assets in use whose depreciation is suspended. It records +1 when an asset is
 /// sent to reconstruction, modernization, completion, additional equipment or conservation («Зміна
@@ -35,29 +36,35 @@ impl SuspendedRecord {
     }
 }
 
-/// The attributes of the suspension: why the asset is not used, as the kind code of «Зміна стану
+/// Why the asset is not used, an attribute of its suspension: the kind code of «Зміна стану
 /// необоротного активу».
-#[derive(Serialize, Debug, Clone, Copy, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SuspendedAttrs {
-    pub kind: &'static str,
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct SuspensionKind(pub String);
+
+impl Attr for SuspensionKind {
+    const KEY: &'static str = "kind";
 }
 
-impl SuspendedAttrs {
+impl SuspensionKind {
     /// The suspension of `asset` for the reason `kind` (a document kind code).
-    pub fn receipt(asset: Ref<FixedAsset>, kind: &'static str) -> RegMovement {
-        SuspendedRecord::one(asset).receipt().attrs(
-            // saturate: a struct of a string always serializes
-            serde_json::to_value(SuspendedAttrs { kind }).unwrap_or_default(),
-        )
+    pub fn receipt(asset: Ref<FixedAsset>, kind: &str) -> RegMovement {
+        SuspendedRecord::one(asset)
+            .receipt()
+            .with(&SuspensionKind(kind.to_string()))
     }
 
-    /// The kind from the attributes of a stored suspension (`None` if it is missing or malformed).
-    pub fn kind_of(attrs: Option<&Value>) -> Option<String> {
-        attrs
-            .and_then(|a| a.get("kind"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
+    /// The kind of the stored suspension `m`. Every suspension is written with its kind, so one
+    /// without it is an error.
+    pub fn of(m: &StoredMovement) -> Result<String> {
+        match m.attr::<SuspensionKind>()? {
+            Some(SuspensionKind(kind)) => Ok(kind),
+            None => Err(Error::internal(format!(
+                "призупинення амортизації записано без позначки «{}»",
+                Self::KEY
+            ))),
+        }
     }
 }
 

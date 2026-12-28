@@ -11,15 +11,15 @@
 //! Prints in Ukrainian, English (Delivery Note, an additional copy, Положення № 88 п. 1.4) or both;
 //! by default in the «Мова документів» of the contract or the counterparty.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format, lang};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format, lang};
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::common::{GOODS, SERVICES, doc_vat_mode};
 use crate::print::common::{
     POWER_OF_ATTORNEY, POWER_OF_ATTORNEY_EN, RESPONSIBLE_NOTE, RESPONSIBLE_NOTE_EN, Sums,
-    contract_currency, contract_text_in, document_language, document_reference, due_date,
-    lines_table_in, party_of, prints_vat, read_tables, totals_in, vat_words_in, warehouse_of,
+    contract_currency, contract_text_in, document_language, document_reference_in, document_totals,
+    due_date, lines_table_in, party_of, prints_vat, read_tables, vat_words_in, warehouse_of,
 };
 
 /// Code of the form.
@@ -100,7 +100,7 @@ impl PrintForm for SalesWaybill {
         // export: the customs declaration that confirms the zero rate (пп. 195.1.1 ПКУ)
         let customs = customs_declaration_text(doc)?;
         let based_on = match doc.based_on {
-            Some(b) => document_reference(ctx, &b)?,
+            Some(b) => document_reference_in(l, ctx, &b)?,
             None => String::new(),
         };
         let contract = contract_text_in(l, ctx, doc, "contract")?;
@@ -134,7 +134,7 @@ impl PrintForm for SalesWaybill {
             "lines": table.to_json(),
             "count": lines.len(),
             "countLabel": lang::t(l, "Усього найменувань", "Total items"),
-            "totals": totals_in(l, &lines, sums, with_vat),
+            "totals": document_totals(ctx, l, doc, &lines, sums, with_vat)?,
             "words": lang::text_value(lang::words(l, sums.total_cur())),
             "wordsLabel": lang::t(l, "Усього на суму", "Total amount"),
             "vatWords": lang::text_value(vat_words_in(l, &lines, sums, with_vat, (&no_vat, &no_vat_en))),
@@ -143,7 +143,7 @@ impl PrintForm for SalesWaybill {
                 data::signature_with_note(
                     &lang::t(l, "Отримав(ла)", "Received by"),
                     "",
-                    &engine::kernel::SignatoryName::BLANK,
+                    &module_sdk_ledger::kernel::SignatoryName::BLANK,
                     &lang::t(l, POWER_OF_ATTORNEY, POWER_OF_ATTORNEY_EN),
                 ),
             ],

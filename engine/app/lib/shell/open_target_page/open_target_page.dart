@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import '../../core/menu.dart';
 import '../../core/format/period.dart';
 import '../../core/modules/active_modules.dart';
 import '../../core/providers.dart';
@@ -14,9 +15,8 @@ import '../../core/ui/ds/ds.dart';
 import '../../core/ui/error_view/error_view.dart';
 import '../../core/ui/page_frame/page_frame.dart';
 import '../../features/sections/section_slots.dart';
-import '../../features/sections/sections_provider.dart';
 import '../client_screens.dart';
-import '../routes.dart';
+import '../../core/routes.dart';
 import '../target_opener.dart';
 import '../target_place.dart';
 import '../../core/ui/page_transition/page_transition.dart';

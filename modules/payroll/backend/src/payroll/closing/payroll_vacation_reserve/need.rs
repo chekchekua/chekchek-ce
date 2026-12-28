@@ -2,9 +2,13 @@
 //! average of Порядок № 100 × (1 + ESV), and the estimate by the months the program has.
 
 use super::*;
+use crate::payroll::calc::average::Average;
 use crate::payroll::rules::notices::PayrollNotice;
-use engine::notice::Notice;
-use kernel::Exact;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::notice::Notice;
 
 /// The provision needed on a date: by the employees' places of wages ([`ReserveKey`]) and in total,
 /// plus the number of the Дія Сіті resident specialists counted without ESV and the employees whose
@@ -14,6 +18,8 @@ pub(super) struct Need {
     pub(super) total: Amount,
     pub(super) without_esv: usize,
     pub(super) estimated: Vec<Estimated>,
+    /// The employees whose days before the start of the accounting nobody confirmed.
+    pub(super) before_start: Vec<BeforeStart>,
 }
 
 /// An employee whose need is an estimate by the months the program has.
@@ -118,7 +124,7 @@ pub(super) fn need_on(
     mut table: Option<&mut InventoryTable>,
 ) -> Result<Need> {
     let month = Period::of(on);
-    let rates = Rates::on(ctx, month.first_day())?;
+    let rates = Rates::on(ctx, month.first_day())?.with_relief(ctx, org, month)?;
     // Дія Сіті (a provisional decision, `diia_decisions::RESERVE_WITHOUT_ESV`): the monthly minimum
     // contribution covers the vacation pay of a specialist of a resident in a month that complies
     // (ч. 14¹ ст. 8 Закону № 2464-VI), so the provision needed for it has no ESV (НП(С)БО 11,
@@ -130,6 +136,7 @@ pub(super) fn need_on(
         total: Amount::ZERO,
         without_esv: 0,
         estimated: Vec::new(),
+        before_start: Vec::new(),
     };
     for emp in Employee::list(ctx, org)? {
         if emp.employment.is_contractor() {
@@ -146,6 +153,7 @@ pub(super) fn need_on(
         }
         let facts = env.accrual_facts(emp.reference(), history_bound_end(on), None)?;
         let absences = env.absences(&emp.id)?;
+        let norm_hours = env.norm_hours(&emp, &tl);
         let inputs = AverageInputs {
             cal: &env.cal,
             kinds: &env.kinds,
@@ -157,19 +165,22 @@ pub(super) fn need_on(
             history_from: env.history_from,
             schedule_day: None,
             payroll_months: None,
+            norm_hours: &norm_hours,
         };
         // The unrounded daily average of Порядок № 100, with the need of a person rounded once
         // (only the money result is rounded). An incomplete base goes by the months the program
         // has.
-        let r = ReserveDaily::of(inputs.order_100(ctx, kernel::dates::add_days(on, 1))?);
+        let r = ReserveDaily::of(inputs.order_100(ctx, dates::add_days(on, 1))?);
         let esv_rate = if diia_covered && crate::payroll::queries::diia::is_specialist(&emp) {
             out.without_esv += 1;
-            kernel::Percent::ZERO
+            Percent::ZERO
         } else {
-            rates.esv_percent_for(emp.disabled)
+            rates.esv_percent_for(&emp, emp.disabled)
         };
+        let before_start = BeforeStart::of(ctx, org, (&emp, &tl), &rights, unused)?
+            .map(|b| b.valued(r.daily, esv_rate));
         // The unrounded vacation pay of the days. The need adds the ESV on it.
-        let pay_exact = kernel::Exact::new(r.daily.decimal() * Decimal::from(unused));
+        let pay_exact = Exact::new(r.daily.decimal() * Decimal::from(unused));
         let need = Amount::new((pay_exact + pay_exact * esv_rate).decimal());
         // The vacation pay of the days to the kopeck; the ESV is the rest of the need.
         let pay = Amount::new(pay_exact.decimal());
@@ -191,8 +202,10 @@ pub(super) fn need_on(
                 days: unused,
                 esv_rate,
                 sum,
+                before_start: before_start.as_ref(),
             });
         }
+        out.before_start.extend(before_start);
         if let Some((missing, known)) = r.estimate {
             out.estimated.push(Estimated {
                 employee: emp.name.clone(),
@@ -221,8 +234,8 @@ pub(super) fn estimate_diagnostics(need: &Need, on: NaiveDate, out: &mut StepOut
         PayrollNotice::VacationReserveEstimate,
         format!(
             "Забезпечення виплат відпусток на {} розраховано за неповними даними: для {} заробіток частини розрахункового періоду невідомий, середньоденна — за наявними місяцями (оцінка). Після введення початкових даних заробітку залишок забезпечення буде переглянуто на наступну дату балансу (НП(С)БО 11 п. 17)",
-            kernel::format_date_ua(on),
-            kernel::words::counted(
+            module_sdk_ledger::kernel::format_date_ua(on),
+            words::counted(
                 need.estimated.iter().map(|_| 1_u64).sum::<u64>(),
                 ["працівника", "працівників", "працівників"]
             )
@@ -234,7 +247,7 @@ pub(super) fn estimate_diagnostics(need: &Need, on: NaiveDate, out: &mut StepOut
 /// sum of the exact balances of the kinds, rounded once by the policy (these are the days of
 /// [`reserve_days`]; the columns of the act show the exact balances of the kinds).
 pub(super) fn days_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     on: NaiveDate,
     r: &VacationRights,

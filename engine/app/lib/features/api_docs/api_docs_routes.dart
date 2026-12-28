@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/api_docs.dart';
 import '../../core/wire_enum.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'api_docs_api.dart';
 import 'api_guide_page/api_guide_page.dart';
 import 'api_guides_page/api_guides_page.dart';

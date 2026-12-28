@@ -7,20 +7,23 @@ use engine::app::Menu;
 use engine::catalog::CatalogType;
 use engine::error::Result;
 use engine::meta::{CatalogTypeMeta, FieldMeta, ReportMeta};
+use engine::notice::{Notice, PlatformNotice};
 use engine::platform::access::ProcAction;
 use engine::platform::analytics::AnalyticTypeDecl;
 use engine::platform::extension_module::{HostMethod, HostRead, HostWrite, validate};
 use engine::platform::meta::sections::{AccountingArea, ProcessorMeta, SectionMeta};
 use engine::usecase::Access;
-use engine::{Column, InfoRegisterDef, ModuleBuilder, Overlap, ReportResult, ReportRow, RowStyle};
+use engine::{
+    Column, InfoRegisterDef, ModuleBuilder, Overlap, ReadCtx, ReportResult, ReportRow, RowStyle,
+};
 use module_sdk::decl::{AnalyticValues, FieldDecl, FieldKind, Place};
 use module_sdk::host::{Host, ReadHost};
 use module_sdk::registrar::Declarations;
 use module_sdk::report::{ColumnKind, ReportTable};
 use module_sdk::{SDK_VERSION, SdkError};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use crate::host::{Bridge, Owned};
+use crate::host::{Bridge, OwnRegister, Owned};
 use crate::intern;
 
 /// At most this many dimensions in a register of information of the core (`d1..d3`).
@@ -83,9 +86,26 @@ pub fn findings(d: &Declarations, m: &ModuleBuilder<'_>) -> Vec<String> {
         .iter()
         .map(|q| &q.decl)
         .chain(d.commands.iter().map(|c| &c.decl));
+    // Everything collected so far holds plain fields: only a method takes rows.
+    let mut tables: Vec<(String, &FieldDecl)> = fields.clone();
     for decl in methods {
         let at = format!("метод «{}»", decl.name);
-        fields.extend(decl.params.iter().map(|f| (at.clone(), f)));
+        for f in &decl.params {
+            fields.push((at.clone(), f));
+            if let FieldKind::Table { fields: inner } = &f.kind {
+                let at = format!("{at}, таблиця «{}»", f.code);
+                fields.extend(inner.iter().map(|i| (at.clone(), i)));
+                tables.extend(inner.iter().map(|i| (at.clone(), i)));
+            }
+        }
+    }
+    for (at, f) in tables {
+        if matches!(f.kind, FieldKind::Table { .. }) {
+            out.push(format!(
+                "модуль «{module}»: {at}, поле «{}» — таблиця рядків, а її приймає лише параметр методу",
+                f.code
+            ));
+        }
     }
     for (at, f) in fields {
         if let FieldKind::Ref { catalog } = &f.kind
@@ -98,13 +118,23 @@ pub fn findings(d: &Declarations, m: &ModuleBuilder<'_>) -> Vec<String> {
         }
     }
     for t in &d.analytic_types {
-        if let AnalyticValues::Catalog { catalog } = &t.values
-            && !catalog_known(catalog.as_str())
-        {
+        let AnalyticValues::Catalog { catalog } = &t.values else {
+            continue;
+        };
+        if !catalog_known(catalog.as_str()) {
             out.push(format!(
                 "модуль «{module}»: вид аналітики «{}» бере значення з довідника «{catalog}», якого немає у збірці",
                 t.code
             ));
+        }
+        // The core keeps both marks only for a type with an own list of values.
+        for (given, mark) in [(t.cost_object, "cost_object"), (t.hierarchy, "hierarchy")] {
+            if given {
+                out.push(format!(
+                    "модуль «{module}»: вид аналітики «{}» має ознаку «{mark}», а вона діє лише для виду з власним переліком значень (OwnList), не з довідника «{catalog}»",
+                    t.code
+                ));
+            }
         }
     }
     let places = d
@@ -149,6 +179,7 @@ fn rules(f: &FieldDecl) -> Value {
         FieldKind::Date => json!("date"),
         FieldKind::Amount => json!("amount"),
         FieldKind::Qty => json!("qty"),
+        FieldKind::Price => json!("price"),
         FieldKind::Int => json!("integer"),
         FieldKind::Bool => json!("boolean"),
         FieldKind::Ref { .. } => json!("uuid"),
@@ -156,6 +187,7 @@ fn rules(f: &FieldDecl) -> Value {
             let codes: Vec<&str> = values.iter().map(|v| v.code.as_str()).collect();
             json!({"one_of": codes})
         }
+        FieldKind::Table { fields } => json!({"list_of_objects": input_rules(fields)}),
     };
     if f.required {
         json!(["required", rule])
@@ -164,15 +196,41 @@ fn rules(f: &FieldDecl) -> Value {
     }
 }
 
-/// The LIVR schema of the fields as an input and their labels.
-fn input(fields: &[FieldDecl]) -> (Value, &'static [(&'static str, &'static str)]) {
-    let mut schema = Map::new();
-    let mut labels: Vec<(String, String)> = Vec::new();
-    for f in fields {
-        schema.insert(f.code.to_string(), rules(f));
-        labels.push((f.code.to_string(), f.label.clone()));
+/// The LIVR schema of the fields.
+fn input_rules<'f>(fields: impl IntoIterator<Item = &'f FieldDecl>) -> Value {
+    let rules = fields.into_iter().map(|f| (f.code.to_string(), rules(f)));
+    Value::Object(rules.collect())
+}
+
+/// Fields as an input: the LIVR schema and the labels. The parameters of a method or a report and
+/// the values of a register go through the same check.
+pub struct Input {
+    schema: Value,
+    labels: &'static [(&'static str, &'static str)],
+}
+
+impl Input {
+    /// The input of these fields; a field of a table is labelled by its path (`lines.hours`).
+    pub fn of<'f>(fields: impl IntoIterator<Item = &'f FieldDecl> + Clone) -> Self {
+        let mut labels: Vec<(String, String)> = Vec::new();
+        for f in fields.clone() {
+            labels.push((f.code.to_string(), f.label.clone()));
+            if let FieldKind::Table { fields } = &f.kind {
+                let inner = fields.iter();
+                labels.extend(inner.map(|i| (format!("{}.{}", f.code, i.code), i.label.clone())));
+            }
+        }
+
+        Input {
+            schema: input_rules(fields),
+            labels: intern::labels(&labels),
+        }
     }
-    (Value::Object(schema), intern::labels(&labels))
+
+    /// The values cleaned by the rules of their fields, or every field error at once.
+    pub fn check(&self, ctx: &ReadCtx<'_>, values: Value) -> Result<Value> {
+        validate(ctx.app(), &self.schema, self.labels, values)
+    }
 }
 
 /// Converts a field declaration to core field metadata.
@@ -184,6 +242,7 @@ fn field_meta(f: &FieldDecl) -> FieldMeta {
         FieldKind::Date => FieldMeta::date(code, label),
         FieldKind::Amount => FieldMeta::amount(code, label),
         FieldKind::Qty => FieldMeta::qty(code, label),
+        FieldKind::Price => FieldMeta::price(code, label),
         FieldKind::Int => FieldMeta::int(code, label),
         FieldKind::Bool => FieldMeta::boolean(code, label),
         FieldKind::Ref { catalog } => FieldMeta::reference(code, label, catalog),
@@ -194,6 +253,9 @@ fn field_meta(f: &FieldDecl) -> FieldMeta {
                 .collect();
             FieldMeta::enumeration(code, label, &pairs)
         }
+        // [`findings`] has refused a table outside the parameters of a method, and those are never
+        // described as field metadata
+        FieldKind::Table { .. } => FieldMeta::text(code, label),
     };
     if f.required { meta.required() } else { meta }
 }
@@ -207,18 +269,10 @@ impl CatalogType for HostCatalog {
     }
 }
 
-/// Converts a module's report table to a core report result. A core report may show only notices
-/// from a notice catalogue, while the contract carries texts without a code. A module that returns
-/// such a text is therefore rejected, rather than shown without a code or silently dropped.
-/// Over-ledger modules cannot declare notice codes yet.
-fn report_result(t: ReportTable, module: &str) -> Result<ReportResult> {
-    if let Some(text) = t.notices.first() {
-        return Err(engine::error::Error::internal(format!(
-            "модуль «{module}»: звіт «{}» дав повідомлення без коду каталогу («{text}»): \
-             контракт модуля поки не передає повідомлень звіту",
-            t.title
-        )));
-    }
+/// Converts a module's report table to a core report result. A core report shows only notices of a
+/// catalogue, while the contract carries texts without a code, so each text becomes the general
+/// notice [`PlatformNotice::ModuleReportNote`] that names the module.
+fn report_result(t: ReportTable, module: &str) -> ReportResult {
     let columns = t
         .columns
         .iter()
@@ -252,7 +306,13 @@ fn report_result(t: ReportTable, module: &str) -> Result<ReportResult> {
         })
         .collect();
     result.totals = t.totals;
-    Ok(result)
+    result.notices(t.notices.into_iter().map(|text| {
+        Notice::new(
+            PlatformNotice::ModuleReportNote,
+            format!("Модуль «{module}»: {text}"),
+        )
+    }));
+    result
 }
 
 /// Registers the module's declarations in the core (after [`findings`]).
@@ -260,7 +320,8 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
     let module = d.manifest.code.to_string();
     let owned = Arc::new(Owned {
         module: module.clone(),
-        registers: d.registers.clone(),
+        label: d.manifest.label.clone(),
+        registers: d.registers.iter().cloned().map(OwnRegister::of).collect(),
         catalogs: d.catalogs.iter().map(|c| c.code.to_string()).collect(),
     });
     for s in &d.sections {
@@ -335,9 +396,11 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
                 | FieldKind::Date
                 | FieldKind::Amount
                 | FieldKind::Qty
+                | FieldKind::Price
                 | FieldKind::Int
                 | FieldKind::Bool
-                | FieldKind::Enum { .. } => None,
+                | FieldKind::Enum { .. }
+                | FieldKind::Table { .. } => None,
             };
             def = def.dim(dim.code.as_str(), &dim.label, ref_type);
         }
@@ -366,7 +429,7 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
     }
     let screen = intern::text(&workspace(&module));
     for r in &d.reports {
-        let (schema, labels) = input(&r.decl.params);
+        let input = Input::of(&r.decl.params);
         let meta = ReportMeta::of(r.decl.code.as_str(), &r.decl.label)
             .params(r.decl.params.iter().map(field_meta).collect());
         let handler = r.handler.clone();
@@ -375,11 +438,11 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
             meta,
             Arc::new(
                 move |host: &HostRead<'_, '_>, params: &Value| -> Result<ReportResult> {
-                    let params = validate(host.ctx().app(), &schema, labels, params.clone())?;
+                    let params = input.check(host.ctx(), params.clone())?;
                     let mut bridge = Bridge::of_report(host, owned.clone());
                     let calls: &mut dyn ReadHost = &mut bridge;
                     match handler.run(calls, &params) {
-                        Ok(table) => report_result(table, &owned.module),
+                        Ok(table) => Ok(report_result(table, &owned.label)),
                         Err(e) => Err(bridge.origins.back(e, &owned.module)),
                     }
                 },
@@ -390,7 +453,7 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
         }
     }
     for q in &d.queries {
-        let (schema, labels) = input(&q.decl.params);
+        let input = Input::of(&q.decl.params);
         let handler = q.handler.clone();
         let owned = owned.clone();
         m.extension_method(HostMethod {
@@ -398,8 +461,8 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
             description: q.decl.label.clone(),
             reads: true,
             access: Access::processor(screen, ProcAction::View),
-            input: schema,
-            labels,
+            input: input.schema,
+            labels: input.labels,
             run: Arc::new(
                 move |w: &mut HostWrite<'_, '_>, params: Value| -> Result<Value> {
                     let mut bridge = Bridge::of_method(w, owned.clone());
@@ -411,7 +474,7 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
         });
     }
     for c in &d.commands {
-        let (schema, labels) = input(&c.decl.params);
+        let input = Input::of(&c.decl.params);
         let handler = c.handler.clone();
         let owned = owned.clone();
         m.extension_method(HostMethod {
@@ -419,8 +482,8 @@ pub fn register(d: &Declarations, m: &mut ModuleBuilder<'_>) {
             description: c.decl.label.clone(),
             reads: false,
             access: Access::processor(screen, ProcAction::Run),
-            input: schema,
-            labels,
+            input: input.schema,
+            labels: input.labels,
             run: Arc::new(
                 move |w: &mut HostWrite<'_, '_>, params: Value| -> Result<Value> {
                     let mut bridge = Bridge::of_method(w, owned.clone());

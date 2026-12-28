@@ -3,10 +3,10 @@
 //! field identifiers. The kind of the transfer is [`TransferKind`].
 
 use chrono::NaiveDate;
-use engine::analytics::CostAddress;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Ref};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Ref};
 
 use super::HrTransfer;
 use crate::hr::documents::common::{SCHEDULE_HINT, TermsFields};
@@ -14,7 +14,7 @@ use crate::hr::model::catalogs::employee::wage_address;
 use crate::hr::model::catalogs::work_schedule::WorkSchedule;
 use crate::hr::model::choice::works_on;
 
-engine::typed_document!(HrTransfer => header = HrTransferHeader);
+module_sdk_ledger::typed_document!(HrTransfer => header = HrTransferHeader);
 
 /// The transfer kind: the values of [`super::TRANSFER_KINDS`], in the same order. A blank kind is a
 /// transfer ([`TransferKind::or_default`]).
@@ -39,12 +39,19 @@ pub enum TransferKind {
     Conditions,
     #[value(code = "SALARY_CHANGE", label = "Зміна окладу або ставки")]
     SalaryChange,
+    /// The accounting department sets where the wages go from a date. It is not a term of work, so
+    /// it takes no order: the terms stay as they are and the print is an accounting note.
+    #[value(
+        code = "EXPENSE_ACCOUNT",
+        label = "Рахунок витрат зарплати (без кадрового наказу)"
+    )]
+    ExpenseAccount,
 }
 
 impl TransferKind {
     /// The kind of a stored transfer: a blank one is a transfer to another position.
     pub fn or_default(kind: Option<TransferKind>) -> TransferKind {
-        // saturate: the default choice of the field when it is not set (the default of its declaration)
+        // saturate: the default kind of the field is a transfer to another position
         kind.unwrap_or(TransferKind::Transfer)
     }
 
@@ -53,7 +60,10 @@ impl TransferKind {
     pub fn changes_work(self) -> bool {
         match self {
             TransferKind::Transfer | TransferKind::Temp => true,
-            TransferKind::Move | TransferKind::Conditions | TransferKind::SalaryChange => false,
+            TransferKind::Move
+            | TransferKind::Conditions
+            | TransferKind::SalaryChange
+            | TransferKind::ExpenseAccount => false,
         }
     }
 }
@@ -133,12 +143,19 @@ pub struct HrTransferHeader {
         facet = "Оплата праці"
     )]
     pub expense: Option<CostAddress>,
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ-підстава: заява працівника, службова записка, подання керівника підрозділу. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
+    pub basis: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_kinds_their_codes() {
@@ -158,6 +175,7 @@ mod tests {
                 "consent",
                 "workSchedule",
                 "expense",
+                "basis",
             ]
         );
         assert_eq!(

@@ -10,7 +10,7 @@ pub mod template_statement;
 
 pub use template_statement::{TEMPLATE_STATEMENT, TemplateStatement};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the reports. The statement is closed: its placement in the module's section only shows
 /// it there, and access comes from a brick that names it, that is, «Звіти ГК» and the module's

@@ -13,7 +13,7 @@ import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/data_display.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/error_view/error_view.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../compare_dialog/compare_dialog.dart';
 import '../diff_view.dart';
 import '../history_api.dart';
@@ -25,11 +25,23 @@ final catalogVersionsProvider = FutureProvider.autoDispose
       (ref, id) => ref.watch(historyApiProvider).catalogVersions(id),
     );
 
+/// [CatalogHistoryDialog] as the `CatalogHistoryOpener` of
+/// `catalogHistoryOpenerProvider`: over the latest version, with no unsaved
+/// changes.
+Future<CatalogItem?> openCatalogHistory(
+  BuildContext context, {
+  required String type,
+  required String id,
+  required String title,
+}) => showAppDialog<CatalogItem>(
+  context,
+  builder: (_) => CatalogHistoryDialog(type: type, id: id, title: title),
+);
+
 /// A catalog item's «Історія змін» (Ctrl+H in the card): versions as in a
 /// document form, «Порівняти», «Відновити». Pops the restored item (which the
-/// card shows) or `null`.
-///
-/// The widget is public because the HR screens open it from «Особова справа».
+/// card shows) or `null`. A screen of a module opens it through
+/// `catalogHistoryOpenerProvider` ([openCatalogHistory]).
 class CatalogHistoryDialog extends ConsumerWidget {
   const CatalogHistoryDialog({
     super.key,

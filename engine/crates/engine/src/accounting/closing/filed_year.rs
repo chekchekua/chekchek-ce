@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use kernel::Id;
+use kernel::{Id, Period};
 
 use super::hooks::FiledStatements;
 use crate::ctx::ReadCtx;
@@ -43,11 +43,20 @@ impl PeriodOpenGuard for FiledYearGuard {
 }
 
 /// The years of `org` whose annual statements are filed (empty without a provider).
-fn filed_years(ctx: &ReadCtx<'_>, org: &Id) -> Result<BTreeSet<i32>> {
+pub(super) fn filed_years(ctx: &ReadCtx<'_>, org: &Id) -> Result<BTreeSet<i32>> {
     match ctx.port::<dyn FiledStatements>() {
         Some(port) => port.filed_years(ctx, org),
         None => Ok(BTreeSet::new()),
     }
+}
+
+/// The last day of the last year whose annual statements `org` has filed. `None` if there is none.
+pub(crate) fn last_filed_year_day(ctx: &ReadCtx<'_>, org: &Id) -> Result<Option<NaiveDate>> {
+    Ok(filed_years(ctx, org)?
+        .last()
+        .map(|year| Period::new(*year, 12))
+        .transpose()?
+        .map(Period::last_day))
 }
 
 /// The text of the field `reason` when a filed year `year` would change without a reason.

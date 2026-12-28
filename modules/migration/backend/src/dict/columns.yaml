@@ -13,10 +13,11 @@
 #   required: fields one of which (`a|b`) must be found for the kind to be chosen
 #   export: where the accountant gets the table in BAS / 1С (the help page)
 #   example: a row of the table for the help page, field → value as in the file
-#   fields: field → {label, headers, format, note}; the first header is the one of the template
-#     (`migration.template.get`); `format` and `note` are for the help page (src/help.rs).
+#   fields: field → {label, headers, format, note, template}; the first header is the one of the
+#     template (`migration.template.get`; `template: false` leaves the column out of it); `format`
+#     and `note` are for the help page (src/help.rs).
 #
-# The section «Структура файлів» of engine/docs/help/25-migration.md is generated from this file:
+# The section «Структура файлів» of modules/migration/docs/help/25-migration.md is generated from this file:
 # after a change run `MIGRATION_DOC_UPDATE=1 cargo test -p mod-migration help::`.
 kinds:
   counterparties:
@@ -59,11 +60,11 @@ kinds:
     export: "Довідники → Номенклатура → «Ще → Вивести список…»"
     example: {name: "Цукор білий", sku: "CU-001", unit: "кг", kind: "Товар", vatRate: "20%", uktzed: "1701991000", price: "50,00"}
     fields:
-      name: {label: Найменування, headers: [Найменування, Наименование, Номенклатура], format: text}
+      name: {label: Найменування, headers: [Найменування, Наименование, Номенклатура, Назва], format: text}
       fullName: {label: Повне найменування (не переноситься), headers: [Повне найменування, Полное наименование], format: text, note: "не переноситься"}
       sku: {label: Артикул, headers: [Артикул], format: text, note: "за артикулом номенклатура зіставляється з наявною"}
       code: {label: Код елемента BAS (не переноситься), headers: [Код], format: text, note: "не переноситься: код елемента BAS"}
-      unit: {label: Одиниця виміру, headers: [Од. виміру, Одиниця виміру, Одиниця вимірювання, Базова одиниця вимірювання, Базова одиниця виміру, Ед изм, Единица измерения, Базовая единица измерения], format: unit, note: "порожньо — «шт»"}
+      unit: {label: Одиниця виміру, headers: [Од. виміру, Одиниця виміру, Одиниця, Одиниця вимірювання, Базова одиниця вимірювання, Базова одиниця виміру, Ед изм, Единица измерения, Базовая единица измерения], format: unit, note: "порожньо — «шт»"}
       kind: {label: Вид номенклатури, headers: [Вид номенклатури, Тип номенклатури, Вид номенклатуры, Тип номенклатуры], format: values:item_kinds}
       service: {label: Послуга, headers: [Послуга, Услуга], format: bool}
       vatRate: {label: Ставка ПДВ, headers: [Ставка ПДВ, Ставка НДС], format: values:vat_rates, note: "порожньо — 20 %"}
@@ -164,20 +165,22 @@ kinds:
 
   balances:
     label: Залишки (плоска таблиця)
-    required: [account, dr|cr]
+    required: [account, dr|cr|amount]
     export: "Будь-яка таблиця залишків, скопійована в Excel: наприклад, «Оборотно-сальдова відомість» з деталізацією за субконто, перенесена в плоску таблицю, або «Шаблон XLSX» цього майстра"
     example: {account: "361", accountName: "Розрахунки з вітчизняними покупцями", sub1: "ТОВ «Альфа-Сервіс»", sub2: "Договір поставки № 15/24", subKind1: "Контрагенти", subKind2: "Договори", dr: "30 000,00"}
     fields:
       account: {label: Рахунок, headers: [Рахунок, Счет, Субрахунок, Субсчет, Код рахунку], format: account, note: "рахунок або субрахунок BAS: 3771 → 377, 6411 → 641 (крок «Рахунки»)"}
       accountName: {label: Назва рахунку, headers: [Назва рахунку, Найменування рахунку, Наименование счета], format: text}
-      sub1: {label: Субконто 1, headers: [Субконто 1, Субконто1, Аналітика 1, Аналитика 1], format: text, note: "значення субконто в порядку субконто нашого рахунку: контрагент, договір; номенклатура, склад; працівник; податок"}
+      sub1: {label: Субконто 1, headers: [Субконто 1, Субконто1, Аналітика 1, Аналитика 1, Аналітика, Аналитика, Субконто], format: text, note: "значення субконто в порядку субконто нашого рахунку: контрагент, договір; номенклатура, склад; працівник; податок"}
       sub2: {label: Субконто 2, headers: [Субконто 2, Субконто2, Аналітика 2, Аналитика 2], format: text}
       sub3: {label: Субконто 3, headers: [Субконто 3, Субконто3, Аналітика 3, Аналитика 3], format: text}
       subKind1: {label: Вид субконто 1, headers: [Вид субконто 1, Вид субконто1], format: values:subconto_kinds, note: "вид субконто; з ним субконто ставиться на своє місце незалежно від порядку колонок"}
       subKind2: {label: Вид субконто 2, headers: [Вид субконто 2, Вид субконто2], format: values:subconto_kinds}
       subKind3: {label: Вид субконто 3, headers: [Вид субконто 3, Вид субконто3], format: values:subconto_kinds}
-      dr: {label: Сальдо Дт, headers: [Сальдо Дт, Дебет, Сальдо на кінець Дт, Сальдо на кінець періоду Дт, Кінцеве сальдо Дт, Конечное сальдо Дт, Сальдо на конец Дт, Сальдо дебет], format: amount, note: "одна з колонок «Сальдо Дт» / «Сальдо Кт» обов'язкова"}
+      dr: {label: Сальдо Дт, headers: [Сальдо Дт, Дебет, Сальдо на кінець Дт, Сальдо на кінець періоду Дт, Кінцеве сальдо Дт, Конечное сальдо Дт, Сальдо на конец Дт, Сальдо дебет], format: amount, note: "обов'язкова одна з колонок «Сальдо Дт», «Сальдо Кт» або «Сума»"}
       cr: {label: Сальдо Кт, headers: [Сальдо Кт, Кредит, Сальдо на кінець Кт, Сальдо на кінець періоду Кт, Кінцеве сальдо Кт, Конечное сальдо Кт, Сальдо на конец Кт, Сальдо кредит], format: amount}
+      amount: {label: Сума сальдо, headers: [Сума, Сумма, Сальдо, Залишок, Остаток, Сума залишку], format: amount, template: false, note: "одна колонка замість «Сальдо Дт» і «Сальдо Кт»: сальдо активного рахунку стає дебетовим, пасивного — кредитовим; для рахунків, що мають сальдо з обох боків (36, 37, 44, 63, 64, 65, 68), потрібна колонка «Сторона»"}
+      side: {label: Сторона сальдо, headers: [Сторона, Дт/Кт, Дт / Кт, Д/К, Сторона сальдо], format: values:balance_sides, template: false, note: "разом із колонкою «Сума»"}
       qty: {label: Кількість, headers: [Кількість, Кол-во, Кіл, Кол, Количество], format: qty, note: "обов'язкова для кількісних рахунків (20х, 22, 25, 26, 28х)"}
       currency: {label: Валюта, headers: [Валюта], format: currency, note: "обов'язкова для валютних рахунків (302, 312, 314, 362, 632); порожньо — гривня"}
       curAmount: {label: Сума у валюті, headers: [Сума у валюті, Валютна сума, Сумма в валюте, Валютная сумма], format: amount, note: "обов'язкова для валютних рахунків"}
@@ -189,7 +192,7 @@ kinds:
     fields:
       account: {label: Рахунок, headers: [Рахунок, Счет, Субрахунок, Субсчет, Код рахунку], format: account, note: "рахунок доходів чи витрат (класи 7–9, крім 79); субрахунок BAS згортається так само, як у залишках (крок «Рахунки»)"}
       accountName: {label: Назва рахунку, headers: [Назва рахунку, Найменування рахунку, Наименование счета], format: text}
-      sub1: {label: Аналітика 1, headers: [Аналітика 1, Аналитика 1, Аналітика1], format: text, note: "значення аналітики в порядку аналітики нашого рахунку: стаття витрат, підрозділ, номенклатура"}
+      sub1: {label: Аналітика 1, headers: [Аналітика 1, Аналитика 1, Аналітика1, Аналітика, Аналитика], format: text, note: "значення аналітики в порядку аналітики нашого рахунку: стаття витрат, підрозділ, номенклатура"}
       sub2: {label: Аналітика 2, headers: [Аналітика 2, Аналитика 2, Аналітика2], format: text}
       sub3: {label: Аналітика 3, headers: [Аналітика 3, Аналитика 3, Аналітика3], format: text}
       subKind1: {label: Вид аналітики 1, headers: [Вид аналітики 1, Вид аналитики 1], format: values:subconto_kinds, note: "вид аналітики; з ним значення ставиться на своє місце незалежно від порядку колонок"}

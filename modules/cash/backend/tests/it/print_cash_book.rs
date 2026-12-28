@@ -5,9 +5,9 @@
 //! by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{assert_text, count, render_report, report_source};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, count, render_report, report_source};
 
 /// Opening balance 5 000,00 on 28.02; 02.03: +10 000,00 from the bank, −1 800,00 supplies;
 /// 05.03: −2 000,00 issued to the employee; 10.03: +350,50 returned.

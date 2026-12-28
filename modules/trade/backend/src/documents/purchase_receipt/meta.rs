@@ -1,13 +1,16 @@
 //! Metadata of «Надходження товарів і послуг»: the header, the goods (with the sale prices of a
 //! shop at sale prices) and the services with their expense account, item, division and product.
 
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::meta::ADDRESS_ACCOUNT;
-use engine::prelude::*;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::deferrals::Deferral;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item};
+use module_sdk_ledger::meta::ADDRESS_ACCOUNT;
+use module_sdk_ledger::prelude::*;
 
 use super::SERVICE_ACCOUNTS;
 use super::model::{PurchaseReceiptHeader, PurchaseReceiptTables};
-use crate::documents::codes::PURCHASE_RECEIPT;
+use crate::documents::codes::{PURCHASE_RECEIPT, SUPPLIER_INVOICE};
 use crate::documents::model::TradeTotals;
 
 pub(super) fn meta() -> DocumentTypeMeta {
@@ -20,9 +23,11 @@ pub(super) fn meta() -> DocumentTypeMeta {
     // A shop at sale prices moves its own register through the `RetailPricing` port; the retail
     // module declares that register (`MOVES` of its extension).
     .moves(&["stock", "settlements", "vat_events", "trade.services"])
-    .capability(Cap::Supply(engine::settlements::Side::Supplier))
-    .capability(Cap::VatFirstEvent(engine::settlements::Side::Supplier))
-    .capability(Cap::VatSide(engine::caps::VatSide::SUPPLIER))
+    .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Supplier))
+    .capability(Cap::VatFirstEvent(
+        module_sdk_ledger::settlements::Side::Supplier,
+    ))
+    .capability(Cap::VatSide(module_sdk_ledger::caps::VatSide::SUPPLIER))
     // Its warehouse may be a shop at sale prices (`shop_receipt`, the port `RetailPricing`).
     .capability(Cap::StoreReceipt)
     // The purchase of the field «Документ надходження» of the incoming tax invoice (vat).
@@ -32,6 +37,17 @@ pub(super) fn meta() -> DocumentTypeMeta {
     // ознака 105).
     .capability(Cap::PersonPropertyPurchase)
     .number_prefix("НТ-")
+    .based_on(&[SUPPLIER_INVOICE])
+    // A receipt on the basis of a supplier's invoice is the supply of that invoice.
+    .capability(Cap::Basis(BasisDeal::Sets))
+    .base_date(BaseDate::may_precede("a supplier's invoice accrues nothing the receipt spends: the debt arises on the date of the receipt, whatever the date of the invoice"))
+    // The supplier is read-only while the invoice is the base: goods of another supplier are
+    // received by a separate document.
+    .base_side(
+        BaseSide::header("counterparty")
+            .fixed()
+            .message("Надходження введено на підставі «{base}» постачальника «{expected}»: воно оприбутковує товари й послуги за цим рахунком, а не від «{value}»"),
+    )
     .header_of::<PurchaseReceiptHeader>()
     // Semantic groups; the supplier, the contract and the warehouse are the receipt itself.
     // Taxes of the document: the prices with or without VAT, and the taxes of a natural-person
@@ -51,28 +67,33 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .facet("Підстава", &["supplierNumber", "supplierDate"])
     .facet(
         "Продавець — фізична особа",
-        engine::movable_sale::STATEMENT_FACET,
+        module_sdk_ledger::movable_sale::STATEMENT_FACET,
+    )
+    .facet(
+        "Міжнародний договір",
+        module_sdk_ledger::movable_sale::TREATY_FACET,
     )
     .facet(
         "Продавець сплатив податки",
-        engine::movable_sale::PAID_HIMSELF_FACET,
+        module_sdk_ledger::movable_sale::PAID_HIMSELF_FACET,
     )
     .tables_of::<PurchaseReceiptTables>()
     .totals_of::<TradeTotals>()
 }
 
-/// «Адреса витрат» of a service row: the expense account is 23, 91, 92, 93 or a sub-account of 94,
-/// and a leaf; if blank, the rule sets it. Then the expense item of the account (a soft check: the
+/// «Адреса витрат» of a service row: the expense account is 23, 39, 91, 92, 93 or a sub-account of
+/// 94, and a leaf; if blank, the rule sets it. Then the expense item of the account (a soft check: the
 /// items of the account and the general ones on 92, «субконто за рахунком»; an item of another
-/// account is a warning), the division (23 and 91) and the product (23: not a service).
+/// account is a warning), the division (23 and 91), the product (23: not a service) and the object of
+/// the distribution in time (39).
 pub(super) fn service_address(f: FieldMeta) -> FieldMeta {
     // The item of expenses and the division give the account while the accountant keeps it: the
     // division of a row on 92 is the input of the rule.
     f.account_by_rule().address_account(|a| {
-        a.hint("23, 91, 92, 93 або 94x; порожнє — за правилом: відповідність витрат (стаття + підрозділ), рахунок підрозділу, рахунок статті")
+        a.hint("23, 91, 92, 93 або 94x; 39 — послуга, оплачена за майбутні місяці (ліцензія, підписка); порожнє — за правилом: відповідність витрат (стаття + підрозділ), рахунок підрозділу, рахунок статті")
             .choice(
                 ChoiceParam::values("$account", SERVICE_ACCOUNTS)
-                    .message("Рахунок витрат має бути 23, 91, 92, 93 або субрахунком 94"),
+                    .message("Рахунок витрат має бути 23, 39, 91, 92, 93 або субрахунком 94"),
             )
             .choice(
                 ChoiceParam::value("$leaf", json!(true))
@@ -84,18 +105,23 @@ pub(super) fn service_address(f: FieldMeta) -> FieldMeta {
             ChoiceParam::map("account", ADDRESS_ACCOUNT, ITEMS_OF_ACCOUNT)
                 .soft()
                 .message(
-                    "Стаття витрат «{value}» належить до рахунку {actual}, а в рядку — рахунок витрат, для якого вона не призначена (допустимі статті рахунків {expected})",
+                    "Рахунок у картці статті витрат «{value}» — {actual}, а рахунку витрат рядка відповідають статті рахунків {expected}. Оберіть іншу статтю або вкажіть рахунок у її картці",
                 ),
         )
     })
     .address_part::<Division>("Підрозділ", |p| {
         p.hint("Підрозділ, на який віднесено витрати (аналітика рахунків 23 і 91)")
     })
+    .address_part::<Deferral>("Об'єкт розподілу в часі", |p| {
+        p.hint("Для рахунка 39: картка з місяцем початку, строком і рахунком списання. За нею закриття місяця списує витрати")
+    })
     .address_part::<Item>("Продукція", |p| {
         p.hint("Продукція, на собівартість якої віднесено послуги (аналітика рахунку 23)")
-            .choice(ChoiceParam::values("kind", &["SERVICE"]).negate().message(
-                "«{value}» — послуга; оберіть продукцію, на собівартість якої віднесено послугу",
-            ))
+            .choice(
+                ChoiceParam::values(ItemData::F.kind.name(), &[ItemKind::Service.code()])
+                    .negate()
+                    .message("«{value}» — послуга; оберіть продукцію, на собівартість якої віднесено послугу"),
+            )
     })
 }
 

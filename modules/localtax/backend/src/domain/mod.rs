@@ -5,6 +5,7 @@
 pub mod codes;
 pub mod eco;
 pub mod land;
+pub mod minimum_tax;
 pub mod property;
 pub mod quarterly;
 pub mod transport;

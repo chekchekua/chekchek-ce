@@ -1,7 +1,7 @@
-//! The parts of the demo templates written by the module (`engine::demo`): the VAT payer's data
-//! table, the tax invoices of every month by the first event and their registration in ЄРПН, the
-//! suppliers' tax invoices of the receipts the trade part leaves in `vat.incoming`, and the VAT
-//! payable left due (`TaxDue`) or for the top-up of СЕА (`vat.topup`).
+//! The parts of the demo templates written by the module (`module_sdk_ledger::demo`): the VAT
+//! payer's data table, the tax invoices of every month by the first event and their registration in
+//! ЄРПН, the suppliers' tax invoices of the receipts the trade part leaves in `vat.incoming`, and
+//! the VAT payable left due (`TaxDue`) or for the top-up of СЕА (`vat.topup`).
 //!
 //! The story parts handle the years after the story year themselves (`.multi_year()`): the one-off
 //! events of the story happen in its year only (`demo.once`), while the routine (the tax invoices
@@ -22,13 +22,13 @@ mod volume;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::model::reasons::ReasonType;
 use chrono::NaiveDate;
-use engine::acc;
-use engine::accounting::docs::AccountLine;
-use engine::demo::vol::VolSupplier;
-use engine::demo::{Demo, DemoPart, IncomingInvoice, amount_of, id_of};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, SubcontoValue, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_docs::AccountLine;
+use module_sdk_ledger::demo::vol::VolSupplier;
+use module_sdk_ledger::demo::{Demo, DemoPart, IncomingInvoice, amount_of, id_of};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, SubcontoValue, TypedRow};
 use serde::{Deserialize, Serialize};
 
 use crate::invoices::documents::TAX_INVOICE;
@@ -53,13 +53,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     volume::register(m);
     // This is the key under which the VAT part left the top-up of СЕА before the hand-over was
     // typed: a session saved back then still passes it to the cash part.
-    m.demo_former_key::<engine::demo::VatTopup>("vat.topup");
+    m.demo_former_key::<module_sdk_ledger::demo::VatTopup>("vat.topup");
     // These are the keys by which the VAT part took its hand-overs before they were typed: a
     // session saved back then still gives the receipts left and not yet taken to the part that
     // takes them.
     m.demo_former_key::<IncomingInvoice>("vat.incoming")
-        .demo_former_key::<engine::demo::ReverseChargeReceipt>("vat.reverse_charge")
-        .demo_former_key::<engine::demo::InvoiceOfAct>("vat.invoice_of");
+        .demo_former_key::<module_sdk_ledger::demo::ReverseChargeReceipt>("vat.reverse_charge")
+        .demo_former_key::<module_sdk_ledger::demo::InvoiceOfAct>("vat.invoice_of");
 }
 
 /// The header of a draft (`doc.new`, «на підставі») for setting fields: the keys already set keep
@@ -132,9 +132,9 @@ pub(crate) fn payable(demo: &mut Demo<'_, '_>, period: Period) -> Result<Amount>
     amount_of(&decl, "payable")
 }
 
-/// Leaves `amount` for the cash part ([`engine::demo::VatTopup`]) to top up СЕА with.
+/// Leaves `amount` for the cash part ([`module_sdk_ledger::demo::VatTopup`]) to top up СЕА with.
 pub(crate) fn put_topup(demo: &mut Demo<'_, '_>, amount: Amount) -> Result<()> {
-    demo.leave(&engine::demo::VatTopup { amount })
+    demo.leave(&module_sdk_ledger::demo::VatTopup { amount })
 }
 
 /// Leaves the VAT payable of the running month for the cash part to top up СЕА with.
@@ -184,10 +184,7 @@ pub(crate) fn cover_registrations(demo: &mut Demo<'_, '_>, payable: Amount) -> R
         if increase && own && !registered && !held.contains(&d.id) {
             pending += d
                 .totals
-                .read(crate::invoices::documents::rows::InvoiceTotals::F.vat)?
-                // saturate: the demo database holds a value the template itself wrote; a blank VAT
-                // is zero
-                .unwrap_or(Amount::ZERO);
+                .read_or_default(crate::invoices::documents::rows::InvoiceTotals::F.vat)?;
         }
     }
     let short = Amount::new((pending - limit).decimal().ceil());
@@ -197,7 +194,7 @@ pub(crate) fn cover_registrations(demo: &mut Demo<'_, '_>, payable: Amount) -> R
 /// The posted tax invoices and adjustments of `period`, in order.
 pub(crate) fn month_documents(ctx: &ReadCtx<'_>, org: Id, period: Period) -> Result<Vec<Document>> {
     Ok(
-        crate::invoices::registers::erpn::simulator::issued_documents(
+        crate::invoices::registers::erpn::status_lines::issued_documents(
             ctx,
             &org,
             period.first_day(),
@@ -302,7 +299,7 @@ pub(crate) fn submit_on(
 pub(crate) fn waits_for_topup(demo: &Demo<'_, '_>, rejected_for_sea_shortage: bool) -> bool {
     demo.volume().is_on()
         && rejected_for_sea_shortage
-        && demo.has_handover::<engine::demo::VatTopup>()
+        && demo.has_handover::<module_sdk_ledger::demo::VatTopup>()
 }
 
 /// Submits an adjustment to ЄРПН on `date`; a decreasing one is registered by the buyer the same

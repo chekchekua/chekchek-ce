@@ -967,7 +967,7 @@ fn esv_max_base_history() {
 
 /// The values of 2027 come from Закон № 5119-IX (Держбюджет-2027: ст. 7 — мінімальна заробітна
 /// плата 9 546 грн, ст. 6 — прожитковий мінімум для працездатних осіб 3 691 грн) and the
-/// calculations of 2027 read them. A version from a draft act is still never applied (C-30): the
+/// calculations of 2027 read them. A version from a draft act is still never applied: the
 /// accountant's draft of 2028 (an invented value) changes nothing.
 #[test]
 fn values_of_2027_are_enacted_and_a_draft_is_never_applied_c30() {
@@ -1075,7 +1075,10 @@ fn monthly_series_cpi() {
         None
     );
     let series = t.read(|ctx| engine::testing::norm_series(ctx, SERIES_CODE, feb, aug, false));
-    let values: Vec<String> = series.iter().map(|p| p.value.to_string()).collect();
+    let values: Vec<String> = series
+        .iter()
+        .map(|p| p.value().decimal().to_string())
+        .collect();
     assert_eq!(
         values,
         vec!["101.0", "101.7", "101.4", "100.9", "99.9", "100.3", "100.1"]

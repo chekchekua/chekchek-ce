@@ -18,6 +18,10 @@
 //! | `trade.debt_transfer_act` — Акт переведення боргу | `trade.debt_transfer` | yes |
 //! | `trade.claim_assignment_act` — Акт приймання-передачі права вимоги | `trade.claim_assignment` | yes |
 //! | `trade.succession_note` — Бухгалтерська довідка про перенесення розрахунків до правонаступника | `trade.succession` | yes |
+//! | `trade.debt_adjustment_act` — Акт коригування боргу | `trade.debt_adjustment` | yes |
+//! | `trade.supplier_invoice_payment_request` — Заявка на оплату рахунку постачальника | `trade.supplier_invoice` | yes |
+//! | `trade.debt_acknowledgement_note` — Довідка про визнання боргу | `trade.debt_acknowledgement` | yes |
+//! | `trade.payable_write_off_act` — Акт списання кредиторської заборгованості | `trade.payable_write_off` | yes |
 //! | `trade.reconciliation_act` — Акт звірки взаєморозрахунків | report `trade.reconciliation_act` | yes |
 //! | `trade.customs_summary` — Довідка до митної декларації | `trade.customs_declaration` | yes |
 //! | `trade.transport_note_1tn` — Товарно-транспортна накладна (форма № 1-ТН) | `trade.transport_note` | yes |
@@ -28,8 +32,12 @@
 pub(crate) mod common;
 pub(crate) mod party_change;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
+use crate::documents::debt_acknowledgement::print::debt_acknowledgement_note::DebtAcknowledgementNote;
+use crate::documents::debt_adjustment::print::debt_adjustment_act::DebtAdjustmentAct;
+use crate::documents::payable_write_off::print::payable_write_off_act::PayableWriteOffAct;
+use crate::documents::supplier_invoice::print::payment_request::PaymentRequest;
 use crate::documents::{
     additional_costs, claim_assignment, customer_invoice, customer_return, customs_declaration,
     debt_offset, debt_transfer, purchase_adjustment, purchase_receipt, refund_demand,
@@ -44,6 +52,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.print_form(sales_invoice::print::sales_waybill::SalesWaybill);
     m.print_form(customer_invoice::print::invoice::Invoice);
     m.print_form(sales_invoice::print::services_act::ServicesAct);
+    m.print_form(PaymentRequest);
     m.print_form(purchase_receipt::print::goods_receipt::GoodsReceipt);
     m.print_form(purchase_adjustment::print::adjustment_note::PurchaseAdjustmentNote);
     m.print_form(additional_costs::print::allocation_note::AllocationNote);
@@ -55,6 +64,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.print_form(debt_transfer::print::debt_transfer_act::DebtTransferAct);
     m.print_form(claim_assignment::print::claim_assignment_act::ClaimAssignmentAct);
     m.print_form(succession::print::succession_note::SuccessionNote);
+    m.print_form(DebtAdjustmentAct);
+    m.print_form(DebtAcknowledgementNote);
+    m.print_form(PayableWriteOffAct);
     m.print_form(reconciliation_act::print::reconciliation_act::ReconciliationActForm);
     m.print_form(customs_declaration::print::customs_summary::CustomsSummary);
     m.print_form(transport_note::print::transport_note_1tn::TransportNote1Tn);

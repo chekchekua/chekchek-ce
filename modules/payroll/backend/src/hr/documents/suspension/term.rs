@@ -17,10 +17,11 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::kinds::Employee as EmployeeKind;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use super::model::SuspensionHeader;
 use super::norms::{COUNT_BEFORE_LIMIT, CountBeforeLimit, ONE_SIDE_MAX_DAYS};
@@ -49,7 +50,7 @@ impl Order {
     /// the day before an early resumption.
     pub fn last(&self) -> NaiveDate {
         match self.resumed {
-            Some(r) => self.end.min(kernel::dates::prev_day(r)),
+            Some(r) => self.end.min(dates::prev_day(r)),
             None => self.end,
         }
     }
@@ -122,9 +123,9 @@ pub fn term(order: &Order, earlier: &[(Order, Term)], limit: Option<Limit>) -> T
     }
     let from = count_from(order.start, &limit);
     let remaining = limit.days - used;
-    let last = kernel::dates::add_days(from, remaining - 1);
+    let last = dates::add_days(from, remaining - 1);
     // The day before the limit: an order that started earlier was lawful until then.
-    let before_limit = kernel::dates::prev_day(limit.from);
+    let before_limit = dates::prev_day(limit.from);
     let spent = order.start >= limit.from && remaining <= 0;
     Term {
         limit: Some(limit),
@@ -136,7 +137,10 @@ pub fn term(order: &Order, earlier: &[(Order, Term)], limit: Option<Limit>) -> T
 }
 
 /// Returns the limit in force on `date` with its counting mode, or `None` if there is none.
-pub fn limit_on(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Option<Limit>> {
+pub fn limit_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    date: NaiveDate,
+) -> Result<Option<Limit>> {
     let Some((days, version)) = ONE_SIDE_MAX_DAYS.version(ctx, date)? else {
         return Ok(None);
     };
@@ -147,7 +151,7 @@ pub fn limit_on(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Optio
         Error::business(format!(
             "Норма «{}» не діє на {} — перший день межі днів призупинення (норма «{}»)",
             COUNT_BEFORE_LIMIT.code(),
-            kernel::format_date_ua(from),
+            module_sdk_ledger::kernel::format_date_ua(from),
             ONE_SIDE_MAX_DAYS.code()
         ))
     })?;
@@ -160,7 +164,7 @@ pub fn limit_on(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Optio
 
 /// Computes the terms of one employee's orders, taken in start order (then by number). `orders` may
 /// be in any order; the result follows the order of `orders`.
-pub fn terms(ctx: &dyn engine::BoundedReads, orders: &[Order]) -> Result<Vec<Term>> {
+pub fn terms(ctx: &dyn module_sdk_ledger::BoundedReads, orders: &[Order]) -> Result<Vec<Term>> {
     let mut sorted: Vec<(usize, &Order)> = orders.iter().enumerate().collect();
     sorted.sort_by(|(_, a), (_, b)| (a.start, &a.number).cmp(&(b.start, &b.number)));
     let mut done: Vec<(Order, Term)> = Vec::new();
@@ -199,7 +203,7 @@ pub fn order_of(d: &Document) -> Result<Option<Order>> {
 /// The posted orders of an employee of the organization, without the document `exclude`, with
 /// their early resumptions (`resumed`).
 pub fn posted_orders(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<EmployeeKind>,
     exclude: Option<AnyDocRef>,
@@ -211,7 +215,7 @@ pub fn posted_orders(
 /// Finds the employee's orders through the index of parties and their resumptions through the index
 /// of links, so the read is bounded by the employee.
 fn posted_orders_except(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<EmployeeKind>,
     exclude: Option<AnyDocRef>,
@@ -248,7 +252,7 @@ fn posted_orders_except(
 /// договору» documents, except `exclude`. Maps each order to the first working day (if two resume
 /// one order, the earlier day). Reads through the index of links, bounded by the orders.
 pub fn resumptions(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     orders: &[Id],
     exclude: Option<Ref<SuspensionRenewal>>,
 ) -> Result<BTreeMap<Id, NaiveDate>> {
@@ -267,14 +271,17 @@ pub fn resumptions(
 /// Computes the term of `doc` among the posted orders of its employee, for the fields «Використано
 /// днів» and «Діє по (за законом)» and for the checks. `None` for a draft without the employee or
 /// the dates.
-pub fn term_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<(Order, Term)>> {
+pub fn term_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<(Order, Term)>> {
     term_of_except(ctx, doc, None)
 }
 
 /// [`term_of`] without the early resumption `renewal`: the term the order has before the
 /// renewal being checked cuts it short.
 pub fn term_of_except(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     renewal: Option<Ref<SuspensionRenewal>>,
 ) -> Result<Option<(Order, Term)>> {

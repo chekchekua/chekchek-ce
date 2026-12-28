@@ -4,15 +4,15 @@
 //! is declared as one, because the seal of the call rejects rows kept by a method declared without
 //! changes (`x-effect: NONE`).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::DryRun;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::DryRun;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::invoices::registers::erpn::simulator::{self, Registration};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ErpnExplainInput {
         id: ["required", "uuid"],
@@ -29,12 +29,14 @@ impl Command for ErpnExplain {
     /// `vat.erpn.submit`: `RUN`.
     const ACCESS: Access = Access::processor("vat.registry", ProcAction::Run);
     const DESCRIPTION: &'static str = "Пояснення до зупиненої ПН / РК";
-    const STABILITY: engine::usecase::Stability = engine::usecase::Stability::Beta;
+    const STABILITY: module_sdk_ledger::usecase::Stability =
+        module_sdk_ledger::usecase::Stability::Beta;
     const LABELS: &'static [(&'static str, &'static str)] = super::ERPN_LABELS;
     /// No such document (1004); the document is not suspended (1006).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
     /// The journal group: the registration of a tax invoice in the ЄРПН.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     /// The registration books the entries dated with it, as `vat.erpn.submit`.
     const EFFECT: WriteEffect = WriteEffect::Ledger;
     const DRY_RUN: DryRun = DryRun::Person;
@@ -43,7 +45,7 @@ impl Command for ErpnExplain {
     type Output = Registration;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<simulator::SubmitResult>()
+        module_sdk_ledger::usecase::result_schema_of::<simulator::SubmitResult>()
     }
 
     fn respond(&self, done: &Registration, ctx: &dyn InteractiveReads) -> Result<Value> {

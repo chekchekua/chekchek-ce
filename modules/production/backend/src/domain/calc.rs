@@ -7,10 +7,10 @@
 use std::collections::BTreeMap;
 use std::iter::Sum;
 
-use engine::meta::FieldKind;
-use engine::prelude::*;
-use engine::typed::FieldValue;
-use kernel::{Exact, Rounding, Share};
+use module_sdk_ledger::kernel::{Exact, Rounding, Share};
+use module_sdk_ledger::meta::FieldKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldValue;
 use serde::Serialize;
 
 use crate::model::articles::Behavior;
@@ -36,11 +36,11 @@ pub fn sub_ids<'a>(values: &[(&'a str, String)]) -> Result<Vec<(&'a str, Id)>> {
 }
 
 /// The reference for a stored subconto value (`None` if it is empty). Text that is not an id means
-/// a damaged database and gives an error that names the text ([`engine::stored_id`]).
-pub fn sub_ref<T>(s: &Sub) -> engine::Result<Option<engine::typed::Ref<T>>> {
+/// a damaged database and gives an error that names the text ([`module_sdk_ledger::stored_id`]).
+pub fn sub_ref<T>(s: &Sub) -> module_sdk_ledger::Result<Option<module_sdk_ledger::typed::Ref<T>>> {
     Ok(
-        engine::stored_id(s.as_deref(), "аналітика рахунку виробництва проводки")?
-            .map(engine::typed::Ref::new),
+        module_sdk_ledger::stored_id(s.as_deref(), "аналітика рахунку виробництва проводки")?
+            .map(module_sdk_ledger::typed::Ref::new),
     )
 }
 
@@ -289,6 +289,70 @@ pub fn allocate_overhead(input: &OverheadInput<'_>) -> Result<OverheadResult> {
     Ok(out)
 }
 
+/// The weight of a workshop when the overhead of a division that serves several workshops is split
+/// between them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkshopBase {
+    /// The base of the month: the variable overhead follows it.
+    pub actual: Exact,
+    /// The base at the normal capacity: the fixed overhead follows it.
+    pub normal: Exact,
+}
+
+impl WorkshopBase {
+    /// The base at the normal capacity is the one entered, or the actual base divided by the load
+    /// of the workshop (`C_a / C_n`). Without a normal capacity or a load the actual base stands.
+    pub fn new(
+        actual: Exact,
+        entered: Option<Exact>,
+        load: Capacity,
+        normal_capacity: Option<Capacity>,
+    ) -> Self {
+        let by_load = || {
+            normal_capacity
+                .filter(|_| load.is_positive())
+                .and_then(|normal| (actual * normal.exact()).checked_div(load.exact()))
+        };
+        let normal = match entered.or_else(by_load) {
+            Some(normal) => normal,
+            None => actual,
+        };
+        WorkshopBase { actual, normal }
+    }
+}
+
+/// Splits the overhead of a division between the workshops it serves (НП(С)БО 16 п. 16): variable
+/// by the actual base, fixed by the base at the normal capacity, so that an idle workshop does not
+/// make the products of another dearer. Returns the lines of each workshop, in the order of
+/// `workshops`; `None` when a line has no base at all.
+pub fn split_between_workshops(
+    lines: &[OverheadLine],
+    workshops: &[WorkshopBase],
+) -> Result<Option<Vec<Vec<OverheadLine>>>> {
+    let mut split: Vec<Vec<OverheadLine>> = vec![Vec::new(); workshops.len()];
+    for line in lines {
+        let weights: Vec<Exact> = workshops
+            .iter()
+            .map(|w| match line.behavior {
+                Behavior::Variable => w.actual,
+                Behavior::Fixed => w.normal,
+            })
+            .collect();
+        let Some(parts) = shares(line.amount, &weights)? else {
+            return Ok(None);
+        };
+        for (workshop, amount) in split.iter_mut().zip(parts) {
+            if !amount.is_zero() {
+                workshop.push(OverheadLine {
+                    amount,
+                    ..line.clone()
+                });
+            }
+        }
+    }
+    Ok(Some(split))
+}
+
 /// An output document of a product to stock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StockOutput {
@@ -311,9 +375,26 @@ impl StockOutput {
 pub struct StockCorrection {
     /// Дт 26 (25) [product, warehouse] Кт 23 [article, division, product], possibly negative
     /// (red storno).
-    pub entries: Vec<(Id, Sub, Amount)>,
-    /// Corrections of the batches in `stock`: (document, warehouse, moment, δ).
-    pub batches: Vec<(Id, Id, Moment, Amount)>,
+    pub entries: Vec<ArticleCorrection>,
+    /// Corrections of the batches in `stock`.
+    pub batches: Vec<BatchCorrection>,
+}
+
+/// The correction of the output to a warehouse by an article.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArticleCorrection {
+    pub warehouse: Id,
+    pub article: Sub,
+    pub amount: Amount,
+}
+
+/// The correction of the batch that a document received.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchCorrection {
+    pub doc: Id,
+    pub warehouse: Id,
+    pub moment: Moment,
+    pub amount: Amount,
 }
 
 /// Distributes the actual cost `A_e` of a product between the warehouses and the batches of its
@@ -356,7 +437,11 @@ pub fn correct_stock_output(
             a_w[i] += parts[i];
             let correction = parts[i] - planned;
             if !correction.is_zero() {
-                out.entries.push((*w, article.clone(), correction));
+                out.entries.push(ArticleCorrection {
+                    warehouse: *w,
+                    article: article.clone(),
+                    amount: correction,
+                });
             }
         }
     }
@@ -373,7 +458,11 @@ pub fn correct_stock_output(
         }
         for (article, p) in extra {
             if !p.is_zero() {
-                out.entries.push((*w, article, -p));
+                out.entries.push(ArticleCorrection {
+                    warehouse: *w,
+                    article,
+                    amount: -p,
+                });
             }
         }
         let docs: Vec<&StockOutput> = outputs.iter().filter(|o| o.warehouse == *w).collect();
@@ -388,7 +477,12 @@ pub fn correct_stock_output(
         for (o, actual_j) in docs.iter().zip(parts) {
             let delta = actual_j - o.planned_total();
             if !delta.is_zero() {
-                out.batches.push((o.doc, o.warehouse, o.moment, delta));
+                out.batches.push(BatchCorrection {
+                    doc: o.doc,
+                    warehouse: o.warehouse,
+                    moment: o.moment,
+                    amount: delta,
+                });
             }
         }
     }
@@ -435,11 +529,11 @@ pub fn distribute_services<K: Clone>(
     Ok(out)
 }
 
-/// Limits an article's WIP by its pool: `Pool ≤ 0` → 0; `W > Pool` → `Pool` (and `true`, the
-/// warning `wip_exceeds_costs`).
+/// Limits an article's WIP by its pool: `Pool ≤ 0` → 0; `W > Pool` → `Pool`. The flag tells that
+/// the valuation was cut (the warning `wip_exceeds_costs`).
 pub fn limit_wip(wip: Amount, pool: Amount) -> (Amount, bool) {
     if !pool.is_positive() {
-        return (Amount::ZERO, false);
+        return (Amount::ZERO, wip.is_positive());
     }
     if wip > pool {
         return (pool, true);
@@ -450,7 +544,7 @@ pub fn limit_wip(wip: Amount, pool: Amount) -> (Amount, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
 
     /// A base or capacity for a test.
     fn d(s: &str) -> Exact {
@@ -467,6 +561,48 @@ mod tests {
             behavior,
             amount: amount(a),
         }
+    }
+
+    /// Two workshops on 60 % and 100 % of their load: the fixed overhead goes by the base at the
+    /// normal capacity (250 000 each), the variable by the actual base (НП(С)БО 16 п. 16).
+    #[test]
+    fn overhead_of_a_serving_division_between_workshops() {
+        let workshops = [
+            WorkshopBase::new(d("150000"), None, c("1200"), Some(c("2000"))),
+            WorkshopBase::new(d("250000"), None, c("1000"), Some(c("1000"))),
+        ];
+        let lines = [
+            line("util", Behavior::Variable, "17620"),
+            line("rent", Behavior::Fixed, "80000"),
+        ];
+        let split = split_between_workshops(&lines, &workshops)
+            .unwrap()
+            .unwrap();
+        let amounts = |w: usize| split[w].iter().map(|l| l.amount).collect::<Vec<_>>();
+        assert_eq!(amounts(0), [amount("6607.50"), amount("40000")]);
+        assert_eq!(amounts(1), [amount("11012.50"), amount("40000")]);
+    }
+
+    /// The parts add up to the amount to the kopeck: 97 620 × 3/7 = 41 837.142…, the rest
+    /// 55 782.86. An idle workshop takes part by the base entered for it.
+    #[test]
+    fn workshops_share_the_kopecks_and_an_idle_one_has_an_entered_base() {
+        let by = |actual: &str, entered: Option<Exact>| {
+            WorkshopBase::new(d(actual), entered, Capacity::ZERO, None)
+        };
+        let fixed = |a: &str| [line("rent", Behavior::Fixed, a)];
+        let split = split_between_workshops(&fixed("97620"), &[by("3000", None), by("4000", None)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(split[0][0].amount, amount("41837.14"));
+        assert_eq!(split[1][0].amount, amount("55782.86"));
+        let idle = [by("0", Some(d("250000"))), by("250000", None)];
+        let split = split_between_workshops(&fixed("80000"), &idle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(split[0][0].amount, amount("40000"));
+        let nobody = [by("0", None), by("0", None)];
+        assert_eq!(split_between_workshops(&fixed("1"), &nobody).unwrap(), None);
     }
 
     fn sum_of(r: &OverheadResult, article: &str, product: &str) -> Amount {
@@ -674,8 +810,8 @@ mod tests {
         let by = |a: &str| {
             c.entries
                 .iter()
-                .find(|(_, x, _)| x.as_deref() == Some(a))
-                .map(|(_, _, v)| *v)
+                .find(|entry| entry.article.as_deref() == Some(a))
+                .map(|entry| entry.amount)
                 .unwrap()
         };
         assert_eq!(by("m"), amount("7200"));
@@ -683,12 +819,15 @@ mod tests {
         assert_eq!(by("e"), amount("220"));
         assert_eq!(by("v"), amount("300"));
         assert_eq!(by("f"), amount("-240"), "red storno");
+        let batch = |doc: Id, moment: Moment, delta: &str| BatchCorrection {
+            doc,
+            warehouse: wh,
+            moment,
+            amount: amount(delta),
+        };
         assert_eq!(
             c.batches,
-            vec![
-                (doc1, wh, m(1), amount("3392")),
-                (doc2, wh, m(2), amount("5088"))
-            ]
+            vec![batch(doc1, m(1), "3392"), batch(doc2, m(2), "5088")]
         );
     }
 
@@ -727,18 +866,18 @@ mod tests {
             let gl: Amount = c
                 .entries
                 .iter()
-                .filter(|(x, _, _)| *x == w)
-                .map(|(_, _, a)| *a)
+                .filter(|entry| entry.warehouse == w)
+                .map(|entry| entry.amount)
                 .sum();
             let st: Amount = c
                 .batches
                 .iter()
-                .filter(|(_, x, _, _)| *x == w)
-                .map(|(_, _, _, a)| *a)
+                .filter(|batch| batch.warehouse == w)
+                .map(|batch| batch.amount)
                 .sum();
             assert_eq!(gl, st);
         }
-        let all: Amount = c.batches.iter().map(|(_, _, _, a)| *a).sum();
+        let all: Amount = c.batches.iter().map(|batch| batch.amount).sum();
         assert_eq!(all, amount("150.01"));
     }
 
@@ -768,7 +907,8 @@ mod tests {
 
     #[test]
     fn wip_is_limited_by_the_pool() {
-        assert_eq!(limit_wip(amount("10"), amount("-5")), (Amount::ZERO, false));
+        assert_eq!(limit_wip(amount("10"), amount("-5")), (Amount::ZERO, true));
+        assert_eq!(limit_wip(Amount::ZERO, amount("-5")), (Amount::ZERO, false));
         assert_eq!(limit_wip(amount("10"), amount("6")), (amount("6"), true));
         assert_eq!(limit_wip(amount("4"), amount("6")), (amount("4"), false));
     }

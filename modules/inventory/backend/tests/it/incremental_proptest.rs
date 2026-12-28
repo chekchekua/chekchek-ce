@@ -7,11 +7,13 @@
 //!    covers the open shortages at its price and the issuing lines take the difference).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common::{Fx, fx_with, id_of};
+use crate::former_rows::assert_same_rows;
 use chrono::{Days, NaiveDate};
-use engine::prelude::*;
-use engine::testing::RpcError;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::RpcError;
 use proptest::prelude::*;
 
 // ---- reference model (written independently of the crate) ------------------------------------
@@ -902,6 +904,25 @@ enum Op {
     },
 }
 
+/// Operations on one item that send its units back and forth between the warehouses, on few days:
+/// the provisional units of a transfer cover the shortages of another one, and the corrections go
+/// round the keys.
+fn ring_strategy() -> impl Strategy<Value = Op> {
+    let day = prop::sample::select(vec![0u64, 10, 20, 40]);
+    prop_oneof![
+        3 => (day.clone(), 0usize..3, qty_strategy(), 0i64..60_000)
+            .prop_map(|(day, wh, qty, cents)| Op::Receipt { day, wh, item: 0, qty, cents }),
+        1 => (day.clone(), 0usize..3, qty_strategy())
+            .prop_map(|(day, wh, qty)| Op::Sale { day, wh, item: 0, qty }),
+        4 => (day.clone(), 0usize..3, 1usize..3, qty_strategy())
+            .prop_map(|(day, from, shift, qty)| Op::Transfer { day, from, shift, item: 0, qty }),
+        3 => (day.clone(), 0usize..3, 1usize..3, qty_strategy(), qty_strategy())
+            .prop_map(|(day, a, shift, qty1, qty2)| Op::Swap { day, a, shift, item: 0, qty1, qty2 }),
+        1 => any::<usize>().prop_map(|idx| Op::Unpost { idx }),
+        1 => (any::<usize>(), day).prop_map(|(idx, day)| Op::Redate { idx, day }),
+    ]
+}
+
 /// Quantities in thousandths: whole units, sometimes with a half.
 fn qty_strategy() -> impl Strategy<Value = i64> {
     (1i64..=12, any::<bool>()).prop_map(|(u, half)| u * 1000 + if half { 500 } else { 0 })
@@ -925,7 +946,40 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// Whether the call was refused because the way of a correction is too long to follow.
+fn is_long_way(e: &RpcError) -> bool {
+    e.code == 1006 && e.data["steps"].is_u64()
+}
+
+/// Counts the random rings and fails when more than one in five hundred meets the refusal for the
+/// length of a way. A model of the calculator refused 6 of 101 631 such sequences.
+#[derive(Default)]
+struct RingCount {
+    counted: bool,
+    refused: bool,
+}
+
+impl RingCount {
+    fn note(&mut self, refused: bool) {
+        static RINGS: AtomicUsize = AtomicUsize::new(0);
+        static REFUSED: AtomicUsize = AtomicUsize::new(0);
+        let count = |all: &AtomicUsize, seen: &mut bool, now: bool| {
+            let new = now && !*seen;
+            *seen |= now;
+            all.fetch_add(usize::from(new), Ordering::Relaxed) + usize::from(new)
+        };
+        let rings = count(&RINGS, &mut self.counted, true);
+        let refused = count(&REFUSED, &mut self.refused, refused);
+        assert!(
+            refused <= 1 + rings / 500,
+            "{refused} of {rings} sequences are refused for the length of a way"
+        );
+    }
+}
+
 struct World {
+    /// The units of one item go round the warehouses ([`ring_strategy`]): how such worlds end.
+    ring: Option<RingCount>,
     f: Fx,
     whs: [Id; 3],
     items: [Id; 2],
@@ -951,6 +1005,7 @@ impl World {
         let whs = [f.wh1, f.wh2, f.wh3];
         let items = [f.sugar, f.salt];
         World {
+            ring: None,
             f,
             whs,
             items,
@@ -958,11 +1013,18 @@ impl World {
         }
     }
 
-    /// Accepts the result of a call: a shortage rejection (1003) leaves the world unchanged.
-    fn accept(r: Result<Value, RpcError>) -> Option<Value> {
+    /// Accepts the result of a call: a shortage rejection (1003) leaves the world unchanged, and so
+    /// does, in a world of a `ring`, the refusal of a correction whose way over the warehouses is
+    /// longer than the program follows ([`RingCount`]). The refusal by the laps of a key is a
+    /// failure.
+    fn accept(&mut self, r: Result<Value, RpcError>) -> Option<Value> {
+        if let Some(ring) = &mut self.ring {
+            ring.note(r.as_ref().is_err_and(is_long_way));
+        }
         match r {
             Ok(v) => Some(v),
             Err(e) if e.code == 1003 => None,
+            Err(e) if self.ring.is_some() && is_long_way(&e) => None,
             Err(e) => panic!("unexpected error [{}] {} {}", e.code, e.message, e.data),
         }
     }
@@ -982,8 +1044,8 @@ impl World {
             header,
             json!({"goods": rows}),
         );
-        if let Some(v) = Self::accept(self.f.t.call("doc.save", json!({"doc": doc, "post": true})))
-        {
+        let saved = self.f.t.call("doc.save", json!({"doc": doc, "post": true}));
+        if let Some(v) = self.accept(saved) {
             self.docs.push(Doc {
                 id: id_of(&v),
                 date: on,
@@ -1081,20 +1143,16 @@ impl World {
             Op::Unpost { idx } => {
                 let Some(i) = self.pick(idx) else { return };
                 // Unposting is rejected (1003) when its receipts covered a later issue.
-                if self.docs[i].posted
-                    && Self::accept(self.f.t.call("doc.unpost", json!({"id": self.docs[i].id})))
-                        .is_some()
-                {
-                    self.docs[i].posted = false;
+                if self.docs[i].posted {
+                    let r = self.f.t.call("doc.unpost", json!({"id": self.docs[i].id}));
+                    self.docs[i].posted = self.accept(r).is_none();
                 }
             }
             Op::Post { idx } => {
                 let Some(i) = self.pick(idx) else { return };
-                if !self.docs[i].posted
-                    && Self::accept(self.f.t.call("doc.post", json!({"id": self.docs[i].id})))
-                        .is_some()
-                {
-                    self.docs[i].posted = true;
+                if !self.docs[i].posted {
+                    let r = self.f.t.call("doc.post", json!({"id": self.docs[i].id}));
+                    self.docs[i].posted = self.accept(r).is_some();
                 }
             }
             Op::Redate { idx, day: d } => {
@@ -1126,7 +1184,8 @@ impl World {
     fn save_edit(&mut self, i: usize, f: impl FnOnce(&mut Value)) -> bool {
         let mut v = self.f.t.ok("doc.get", json!({"id": self.docs[i].id}));
         f(&mut v);
-        let saved = Self::accept(self.f.t.call("doc.save", json!({"doc": v})));
+        let r = self.f.t.call("doc.save", json!({"doc": v}));
+        let saved = self.accept(r);
         if let Some(s) = &saved {
             assert_eq!(s["seq"].as_i64().unwrap(), self.docs[i].seq, "seq is kept");
         }
@@ -1211,10 +1270,47 @@ impl World {
     }
 }
 
+/// How many random cases a property takes: `PROPTEST_CASES`, or `default`.
+fn cases(default: u32) -> u32 {
+    let asked = std::env::var("PROPTEST_CASES").ok();
+    asked.and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+proptest! {
+    // 12 cases by default: a case takes a second or two, but one in some hundreds is a ring of hundreds
+    // of steps and takes minutes, since every document is saved again and posted on trial. For a
+    // longer run, `PROPTEST_CASES=400 cargo test … goods_going_round`
+    #![proptest_config(ProptestConfig { cases: cases(12), ..ProptestConfig::default() })]
+
+    /// The property of [`incremental_costing_equals_full_recalculation`] where the units of one item
+    /// go round the warehouses ([`ring_strategy`]), on the rows that an earlier version would have left after every document. The documents saved
+    /// again without changes leave the rows as they are, and a trial repost finds no difference.
+    #[test]
+    fn goods_going_round_the_warehouses_settle(
+        average in any::<bool>(),
+        ops in prop::collection::vec(ring_strategy(), 3..16),
+    ) {
+        let mut w = World::new(average, true);
+        w.ring = Some(RingCount::default());
+        for op in &ops {
+            w.apply(op);
+            w.f.as_former_version();
+        }
+        let before = w.f.stored("2026-12-31");
+        let posted: Vec<Id> = w.docs.iter().filter(|d| d.posted).map(|d| d.id).collect();
+        w.f.repost(&posted);
+        w.check(average);
+        assert_same_rows(&w.f.stored("2026-12-31"), &before);
+        let reposted = w.f.repost_check();
+        prop_assert_eq!(&reposted["ok"], &json!(true), "{}", reposted);
+        assert_same_rows(&w.f.stored("2026-12-31"), &before);
+    }
+}
+
 proptest! {
     // 64 cases by default; `PROPTEST_CASES=1000 cargo test …` for a longer run
     #![proptest_config(ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64),
+        cases: cases(64),
         ..ProptestConfig::default()
     })]
 
@@ -1841,4 +1937,80 @@ fn swaps_beyond_the_stock_under_the_average_method() {
         f.stock(f.wh3, f.salt, "2026-12-31"),
         (qty(-2000), Amount::ZERO)
     );
+}
+
+/// Found by a search over the rings of one day (the average): the units of each transfer cover the
+/// shortage of another. The last document changes a correction, and the former one goes on round the
+/// three warehouses with its cancellation one step behind, more than three hundred times for each
+/// warehouse. The calculation is finite and is not refused as a cost that depends on itself.
+#[test]
+fn a_correction_going_round_three_warehouses_for_long_settles() {
+    let mut w = World::new(true, true);
+    let ops = vec![
+        Op::Receipt {
+            day: 0,
+            wh: 0,
+            item: 0,
+            qty: 2000,
+            cents: 10000,
+        },
+        Op::Transfer {
+            day: 0,
+            from: 2,
+            shift: 2,
+            item: 0,
+            qty: 1000,
+        },
+        Op::Swap {
+            day: 0,
+            a: 2,
+            shift: 1,
+            item: 0,
+            qty1: 3000,
+            qty2: 12000,
+        },
+        Op::Swap {
+            day: 0,
+            a: 1,
+            shift: 2,
+            item: 0,
+            qty1: 7500,
+            qty2: 1000,
+        },
+    ];
+    for op in &ops {
+        w.apply(op);
+    }
+    w.check(true);
+}
+
+/// The same with ordinary transfers, a receipt and a new date of the first transfer.
+#[test]
+fn a_transfer_of_a_ring_moved_to_the_next_day_settles() {
+    let mut w = World::new(true, true);
+    let transfer = |day, from, shift, qty| Op::Transfer {
+        day,
+        from,
+        shift,
+        item: 0,
+        qty,
+    };
+    let ops = vec![
+        transfer(2, 0, 2, 3000),
+        transfer(1, 1, 2, 2000),
+        transfer(0, 2, 2, 2000),
+        transfer(0, 2, 1, 1000),
+        Op::Receipt {
+            day: 1,
+            wh: 2,
+            item: 0,
+            qty: 1000,
+            cents: 1000,
+        },
+        Op::Redate { idx: 0, day: 1 },
+    ];
+    for op in &ops {
+        w.apply(op);
+    }
+    w.check(true);
 }

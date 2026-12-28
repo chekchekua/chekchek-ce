@@ -3,9 +3,9 @@
 //! the contract, the warehouse, the materials with units, quantities, unit cost and amount,
 //! «Передав (замовник)» / «Прийняв (переробник)» (ЦКУ ст. 840; ст. 9 Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::codes::ProcessingTransfer;
 use crate::documents::lines::cost_table;

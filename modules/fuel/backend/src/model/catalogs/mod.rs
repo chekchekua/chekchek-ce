@@ -21,7 +21,7 @@ pub use vehicle::{
 };
 pub use warehouse::{FUEL_PLACE, FuelPlace, REFUEL_PLACES, WarehouseFuelData, fuel_place};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the section of the vehicle card, «Паливна картка», the coefficient kinds and the
 /// extension of «Склад» (in this order).

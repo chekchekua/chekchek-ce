@@ -14,24 +14,33 @@
 //!   realisable value and their reversal;
 //! * IX «Дебіторська заборгованість»: receivables by the age of the unpaid amounts (the payments
 //!   cover the oldest debts first) and the bad debts written off;
-//! * X «Нестачі і втрати від псування цінностей»: 947, 375 and the off-balance account 072;
+//! * X «Нестачі і втрати від псування цінностей»: 947 without the VAT on it, 375 and the off-balance
+//!   account 072;
 //! * XII «Податок на прибуток»: current tax, deferred tax assets and liabilities;
 //! * XIII «Використання амортизаційних відрахувань»: depreciation accrued.
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::Month;
+use module_sdk_ledger::typed::Account;
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
-use engine::assets::card::FixedAssetData;
-use engine::prelude::*;
-use engine::year_frame::is_opening_entry;
+use module_sdk_ledger::assets::card::FixedAssetData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::year_frame::is_opening_entry;
+
+mod before_start;
+
+use before_start::BeforeStart;
 
 use crate::domain::table::TableValues;
 use crate::model::edition::Edition;
 use crate::model::forms::notes::Section;
 use crate::queries::compute::StatementColumn;
-use engine::format::money;
-use engine::notice::Notice;
+use crate::queries::run::StatementPeriod;
+use crate::queries::survey::attrs::ExpenseItemStat;
+use module_sdk_ledger::format::money;
+use module_sdk_ledger::notice::Notice;
 
 use crate::rules::notices::StatementsNotice as N;
 
@@ -81,7 +90,7 @@ fn under(account: &str, prefixes: &[&str]) -> bool {
 /// Inputs of form 5.
 pub struct NotesInputs<'a> {
     pub entries: &'a [StoredGlEntry],
-    pub period: (NaiveDate, NaiveDate),
+    pub period: StatementPeriod,
     pub end: &'a StatementColumn,
     /// The edition of form 1 whose mapping classifies the balances (and so the turnovers of
     /// section VIII).
@@ -174,7 +183,7 @@ impl Cards {
     }
 }
 
-/// Sections I and II: the row of a cost or a wear entry side.
+/// Sections I and II: the accounts of the cost and of the wear, and their rows.
 struct Assets<'a> {
     rows: &'a [(&'a str, &'static str)],
     cost: &'a [&'a str],
@@ -183,39 +192,92 @@ struct Assets<'a> {
     wear_default: &'static str,
 }
 
-fn asset_row(
-    ctx: &ReadCtx<'_>,
-    chart: &Chart,
-    cards: &mut Cards,
-    spec: &Assets<'_>,
-    account: &str,
-    sub: &[Option<String>; 3],
-) -> Result<Option<(&'static str, bool)>> {
-    if under(account, spec.cost) {
-        return Ok(row_of(spec.rows, account).map(|r| (r, true)));
-    }
-    if under(account, spec.wear) {
-        if account.starts_with(engine::acc::INVESTMENT_PROPERTY_DEPRECIATION.code()) {
-            return Ok(Some(("105", false)));
+/// What an account of a section of the assets holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Cost,
+    Wear,
+}
+
+impl Assets<'_> {
+    /// The column of the debit turnover against `other`, and whether it adds to the column.
+    fn debit_column(&self, holds: Holds, other: &str) -> (&'static str, bool) {
+        let revaluation = other.starts_with(module_sdk_ledger::acc::REVALUATION_CAPITAL.code());
+        match holds {
+            Holds::Cost if revaluation => ("6", true),
+            Holds::Cost if under(other, self.cost) => ("12", true),
+            Holds::Cost => ("5", true),
+            Holds::Wear if revaluation => ("7", false),
+            Holds::Wear if under(other, self.cost) => ("9", true),
+            // Against the wear or anything else (a red storno of depreciation is a negative
+            // credit): other changes.
+            Holds::Wear => ("13", false),
         }
-        let card = match chart
+    }
+
+    /// The column of the credit turnover against `other`, and whether it adds to the column; `None`
+    /// for the wear against the cost, which only its debit shows.
+    fn credit_column(&self, holds: Holds, other: &str) -> Option<(&'static str, bool)> {
+        let revaluation = other.starts_with(module_sdk_ledger::acc::REVALUATION_CAPITAL.code());
+        Some(match holds {
+            Holds::Cost if revaluation => ("6", false),
+            Holds::Cost if under(other, self.cost) => ("12", false),
+            Holds::Cost => ("8", true),
+            Holds::Wear if revaluation => ("7", true),
+            Holds::Wear if under(other, self.wear) => ("13", true),
+            Holds::Wear if other.starts_with(module_sdk_ledger::acc::IMPAIRMENT_LOSSES.code()) => {
+                ("11", true)
+            }
+            Holds::Wear if under(other, self.cost) => return None,
+            Holds::Wear => ("10", true),
+        })
+    }
+}
+
+/// The rows of the accounts of a section of the assets, by the asset cards.
+struct AssetRows<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    chart: Chart,
+    cards: Cards,
+    spec: &'a Assets<'a>,
+}
+
+impl AssetRows<'_, '_> {
+    /// The row of an account with its subconto and what the account holds; `None` for an account
+    /// outside the section.
+    fn of(
+        &mut self,
+        account: &str,
+        sub: &[Option<String>; 3],
+    ) -> Result<Option<(&'static str, Holds)>> {
+        if under(account, self.spec.cost) {
+            return Ok(row_of(self.spec.rows, account).map(|r| (r, Holds::Cost)));
+        }
+        if !under(account, self.spec.wear) {
+            return Ok(None);
+        }
+        if account.starts_with(module_sdk_ledger::acc::INVESTMENT_PROPERTY_DEPRECIATION.code()) {
+            return Ok(Some(("105", Holds::Wear)));
+        }
+        let card = match self
+            .chart
             .get(account)
-            .and_then(|a| a.subconto_index(engine::assets::FIXED_ASSET))
+            .and_then(|a| a.subconto_index(module_sdk_ledger::assets::FIXED_ASSET))
             .and_then(|i| sub.get(i).cloned().flatten())
         {
-            Some(id) => cards.account(ctx, &id)?,
+            Some(id) => self.cards.account(self.ctx, &id)?,
             None => None,
         };
         let row = card
-            .and_then(|a| row_of(spec.rows, &a))
+            .and_then(|a| row_of(self.spec.rows, &a))
             // saturate: the accumulated depreciation of an asset without its card (or of an account
             // with no row) goes to the default depreciation row of the section
-            .unwrap_or(spec.wear_default);
-        return Ok(Some((row, false)));
+            .unwrap_or(self.spec.wear_default);
+        Ok(Some((row, Holds::Wear)))
     }
-    Ok(None)
 }
 
+/// Section I or II: the balances at the beginning and at the end, and the turnovers of the year.
 fn asset_section(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -223,90 +285,15 @@ fn asset_section(
     spec: &Assets<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<TableValues> {
-    let chart = ctx.chart()?;
-    let mut cards = Cards::default();
+    let mut rows = AssetRows {
+        ctx,
+        chart: ctx.chart()?,
+        cards: Cards::default(),
+        spec,
+    };
     let mut t = TableValues::default();
-    let to = inp.period.1;
-    let before = inp.begin;
-    let mut unassigned = Amount::ZERO;
-    for (date, cost_col, wear_col) in [(before, "3", "4"), (to, "14", "15")] {
-        let at = MomentBound::end_of_day(date);
-        for prefix in spec.cost.iter().chain(spec.wear) {
-            if ctx.account(prefix)?.is_none() {
-                continue;
-            }
-            for r in ctx.account_balance(org, &AccountQuery::new(prefix).by_subconto(1), at)? {
-                let Some((row, is_cost)) =
-                    asset_row(ctx, &chart, &mut cards, spec, &r.account, &r.sub)?
-                else {
-                    continue;
-                };
-                if is_cost {
-                    t.add(row, cost_col, r.dr - r.cr);
-                } else {
-                    t.add(row, wear_col, r.cr - r.dr);
-                    if date == to && row == spec.wear_default && r.sub[0].is_none() {
-                        unassigned += r.cr - r.dr;
-                    }
-                }
-            }
-        }
-    }
-    for e in inp.entries {
-        let g = &e.entry;
-        if g.dr.starts_with(engine::acc::FINANCIAL_RESULTS.code())
-            || g.cr.starts_with(engine::acc::FINANCIAL_RESULTS.code())
-            || is_opening_entry(g)
-        {
-            continue;
-        }
-        let dr = asset_row(ctx, &chart, &mut cards, spec, &g.dr, &g.dr_sub)?;
-        let cr = asset_row(ctx, &chart, &mut cards, spec, &g.cr, &g.cr_sub)?;
-        let revaluation_dr = g.cr.starts_with(engine::acc::REVALUATION_CAPITAL.code());
-        let revaluation_cr = g.dr.starts_with(engine::acc::REVALUATION_CAPITAL.code());
-        // debit side
-        if let Some((row, is_cost)) = dr {
-            if is_cost {
-                if revaluation_dr {
-                    t.add(row, "6", g.amount);
-                } else if under(&g.cr, spec.cost) {
-                    t.add(row, "12", g.amount);
-                } else {
-                    t.add(row, "5", g.amount);
-                }
-            } else if revaluation_dr {
-                t.add(row, "7", -g.amount);
-            } else if under(&g.cr, spec.cost) {
-                t.add(row, "9", g.amount);
-            } else if under(&g.cr, spec.wear) {
-                t.add(row, "13", -g.amount);
-            } else {
-                // A debit of the wear against anything else (red storno of depreciation is a
-                // negative credit): other changes.
-                t.add(row, "13", -g.amount);
-            }
-        }
-        // credit side
-        if let Some((row, is_cost)) = cr {
-            if is_cost {
-                if revaluation_cr {
-                    t.add(row, "6", -g.amount);
-                } else if under(&g.dr, spec.cost) {
-                    t.add(row, "12", -g.amount);
-                } else {
-                    t.add(row, "8", g.amount);
-                }
-            } else if revaluation_cr {
-                t.add(row, "7", g.amount);
-            } else if under(&g.dr, spec.wear) {
-                t.add(row, "13", g.amount);
-            } else if g.dr.starts_with(engine::acc::IMPAIRMENT_LOSSES.code()) {
-                t.add(row, "11", g.amount);
-            } else if !under(&g.dr, spec.cost) {
-                t.add(row, "10", g.amount);
-            }
-        }
-    }
+    let unassigned = asset_balances(org, inp, &mut rows, &mut t)?;
+    asset_turnovers(inp.entries, &mut rows, &mut t)?;
     if !unassigned.is_zero() {
         diagnostics.push(
             Notice::new(
@@ -323,9 +310,71 @@ fn asset_section(
     Ok(t)
 }
 
+/// The columns of the beginning and of the end of the year. Returns the wear at the end without an
+/// asset card.
+fn asset_balances(
+    org: &Id,
+    inp: &NotesInputs<'_>,
+    rows: &mut AssetRows<'_, '_>,
+    t: &mut TableValues,
+) -> Result<Amount> {
+    let (ctx, spec) = (rows.ctx, rows.spec);
+    let to = inp.period.to;
+    let mut unassigned = Amount::ZERO;
+    for (date, cost_col, wear_col) in [(inp.begin, "3", "4"), (to, "14", "15")] {
+        let at = MomentBound::end_of_day(date);
+        for prefix in spec.cost.iter().chain(spec.wear) {
+            if ctx.account(prefix)?.is_none() {
+                continue;
+            }
+            for r in ctx.account_balance(org, &AccountQuery::new(prefix).by_subconto(1), at)? {
+                match rows.of(&r.account, &r.sub)? {
+                    None => {}
+                    Some((row, Holds::Cost)) => t.add(row, cost_col, r.dr - r.cr),
+                    Some((row, Holds::Wear)) => {
+                        t.add(row, wear_col, r.cr - r.dr);
+                        if date == to && row == spec.wear_default && r.sub[0].is_none() {
+                            unassigned += r.cr - r.dr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(unassigned)
+}
+
+/// The columns of the changes in the year.
+fn asset_turnovers(
+    entries: &[StoredGlEntry],
+    rows: &mut AssetRows<'_, '_>,
+    t: &mut TableValues,
+) -> Result<()> {
+    let spec = rows.spec;
+    for e in entries {
+        let g = &e.entry;
+        if under(&g.dr, &[acc::FINANCIAL_RESULTS.code()])
+            || under(&g.cr, &[acc::FINANCIAL_RESULTS.code()])
+            || is_opening_entry(g)
+        {
+            continue;
+        }
+        let debit = rows
+            .of(&g.dr, &g.dr_sub)?
+            .map(|(row, holds)| (row, spec.debit_column(holds, &g.cr)));
+        let credit = rows
+            .of(&g.cr, &g.cr_sub)?
+            .and_then(|(row, holds)| Some((row, spec.credit_column(holds, &g.dr)?)));
+        for (row, (col, adds)) in debit.into_iter().chain(credit) {
+            t.add(row, col, if adds { g.amount } else { -g.amount });
+        }
+    }
+    Ok(())
+}
+
 /// Months between the date of a debt and the date of the balance sheet (full months).
 fn age_months(debt: NaiveDate, at: NaiveDate) -> i32 {
-    let month = |d: NaiveDate| i32::from(kernel::Month::of(d).index0());
+    let month = |d: NaiveDate| i32::from(Month::of(d).index0());
     let m = (at.year() - debt.year()) * 12 + month(at) - month(debt);
     if at.day() < debt.day() { m - 1 } else { m }
 }
@@ -352,36 +401,47 @@ fn receivables(ctx: &ReadCtx<'_>, org: &Id, to: NaiveDate, t: &mut TableValues) 
             ..Default::default()
         })?;
         for b in balances.iter().filter(|b| b.dr > b.cr) {
-            let mut left = b.dr - b.cr;
-            t.add(row, "3", left);
-            let mut own: Vec<&StoredGlEntry> = debits
+            t.add(row, "3", b.dr - b.cr);
+            let formed = debits
                 .iter()
                 .filter(|e| e.entry.dr == b.account && e.entry.dr_sub == b.sub)
                 .collect();
-            own.sort_by_key(|a| std::cmp::Reverse(a.moment));
-            for e in own {
-                if !left.is_positive() {
-                    break;
-                }
-                if !e.entry.amount.is_positive() {
-                    continue;
-                }
-                let part = e.entry.amount.min_of(left);
-                left -= part;
-                let col = match age_months(e.moment.date, to) {
-                    m if m < 12 => "4",
-                    m if m < 18 => "5",
-                    _ => "6",
-                };
+            for (col, part) in by_age(b.dr - b.cr, formed, to) {
                 t.add(row, col, part);
-            }
-            if left.is_positive() {
-                // Formed before the history kept in the program.
-                t.add(row, "6", left);
             }
         }
     }
     Ok(())
+}
+
+/// The parts of a debt by the columns of its age, from the turnovers that formed it, the newest
+/// first.
+fn by_age(
+    debt: Amount,
+    mut formed: Vec<&StoredGlEntry>,
+    to: NaiveDate,
+) -> Vec<(&'static str, Amount)> {
+    formed.sort_by_key(|e| std::cmp::Reverse(e.moment));
+    let mut left = debt;
+    let mut parts = Vec::new();
+    for e in formed.iter().filter(|e| e.entry.amount.is_positive()) {
+        if !left.is_positive() {
+            break;
+        }
+        let part = e.entry.amount.min_of(left);
+        left -= part;
+        let col = match age_months(e.moment.date, to) {
+            m if m < 12 => "4",
+            m if m < 18 => "5",
+            _ => "6",
+        };
+        parts.push((col, part));
+    }
+    if left.is_positive() {
+        // Formed before the history kept in the program.
+        parts.push(("6", left));
+    }
+    parts
 }
 
 /// Section V, column «Доходи»: the row of an income sub-account (Інструкція 291, рахунки 71–74,
@@ -495,47 +555,52 @@ fn inventory_turnover_row(
 fn income_expenses(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    (from, to): (NaiveDate, NaiveDate),
+    period: StatementPeriod,
     t: &mut TableValues,
 ) -> Result<()> {
     let chart = ctx.chart()?;
-    for (prefixes, rows, col) in [
-        (&["71", "72", "73", "74", "76"][..], INCOME_ROWS, "3"),
-        (&["94", "95", "96", "97"][..], EXPENSE_ROWS, "4"),
-    ] {
+    let movements = |prefixes: &[&str]| -> Result<Vec<_>> {
+        let mut out = Vec::new();
         for prefix in prefixes {
             if ctx.account(prefix)?.is_none() {
                 continue;
             }
-            let account = engine::typed::Account::parse(prefix, &chart)?;
-            for r in ctx.movement_turnovers(org, &account, from, to)? {
-                if r.corr().starts_with(engine::acc::FINANCIAL_RESULTS.code()) {
-                    continue;
-                }
-                let amount = if col == "3" {
-                    r.cr() - r.dr()
-                } else {
-                    r.dr() - r.cr()
-                };
-                let Some(row) = row_of(rows, r.account()) else {
-                    continue;
-                };
-                t.add(row, col, amount);
-                if col == "4" {
-                    if r.account().starts_with(engine::acc::BAD_DEBTS.code()) {
-                        t.add("491", col, amount);
-                    } else if r
-                        .account()
-                        .starts_with(engine::acc::SHORTAGES_AND_SPOILAGE.code())
-                    {
-                        t.add("492", col, amount);
-                    }
-                }
-            }
+            let account = Account::parse(prefix, &chart)?;
+            out.extend(
+                ctx.movement_turnovers(org, &account, period.from, period.to)?
+                    .into_iter()
+                    .filter(|r| {
+                        !r.corr()
+                            .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code())
+                    }),
+            );
+        }
+        Ok(out)
+    };
+    for r in movements(&["71", "72", "73", "74", "76"])? {
+        if let Some(row) = row_of(INCOME_ROWS, r.account()) {
+            t.add(row, "3", r.cr() - r.dr());
+        }
+    }
+    for r in movements(&["94", "95", "96", "97"])? {
+        let Some(row) = row_of(EXPENSE_ROWS, r.account()) else {
+            continue;
+        };
+        let amount = r.dr() - r.cr();
+        t.add(row, "4", amount);
+        if r.account()
+            .starts_with(module_sdk_ledger::acc::BAD_DEBTS.code())
+        {
+            t.add("491", "4", amount);
+        } else if r
+            .account()
+            .starts_with(module_sdk_ledger::acc::SHORTAGES_AND_SPOILAGE.code())
+        {
+            t.add("492", "4", amount);
         }
     }
     for account in LEASE_INTEREST_ACCOUNTS {
-        let lease = finance_lease_interest(ctx, org, account, (from, to))?;
+        let lease = finance_lease_interest(ctx, org, account, period)?;
         if lease.is_zero() {
             continue;
         }
@@ -545,7 +610,48 @@ fn income_expenses(
         }
         t.add("550", "4", lease);
     }
+    let let_out = operating_lease_costs(ctx, org, period)?;
+    if !let_out.is_zero() {
+        t.add("490", "4", -let_out);
+        t.add("440", "4", let_out);
+    }
     Ok(())
+}
+
+/// Section V, line 440 «Операційна оренда активів», column «Витрати»: the costs of the property
+/// given on an operating lease. Інструкція № 291 keeps them on 949 with the other operating
+/// expenses, so the expense item tells them apart (`operatingLease` on its card).
+fn operating_lease_costs(ctx: &ReadCtx<'_>, org: &Id, period: StatementPeriod) -> Result<Amount> {
+    let account = acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
+    if ctx.account(account)?.is_none() {
+        return Ok(Amount::ZERO);
+    }
+    let q = CorrQuery::new(account, period.from, period.to).by_subconto(1);
+    let mut total = Amount::ZERO;
+    for row in ctx.corr_turnovers_by_subconto(org, &q)? {
+        if row
+            .corr
+            .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code())
+        {
+            continue;
+        }
+        let Some(item) = row.sub[0].as_deref() else {
+            continue;
+        };
+        let marked = match ctx.catalog_item_opt(&Id::parse(item)?)? {
+            Some(card) => {
+                card.data_draft::<ExpenseItemStat>()
+                    .strict()?
+                    .operating_lease
+                    == Some(true)
+            }
+            None => false,
+        };
+        if marked {
+            total += row.dr - row.cr;
+        }
+    }
+    Ok(total)
 }
 
 /// The sub-accounts that the lessee's interest of a finance lease is posted to: 952 by Інструкція
@@ -564,7 +670,7 @@ fn finance_lease_interest(
     ctx: &ReadCtx<'_>,
     org: &Id,
     account: &str,
-    (from, to): (NaiveDate, NaiveDate),
+    period: StatementPeriod,
 ) -> Result<Amount> {
     let Some(item) = ctx.catalog_by_code("expense_item", LEASE_INTEREST_ITEM)? else {
         return Ok(Amount::ZERO);
@@ -577,14 +683,16 @@ fn finance_lease_interest(
     // The movements of the period: an opening entry against 00 is no interest of the year.
     for e in ctx.movement_entries(&EntryQuery {
         org: Some(*org),
-        from: Some(from),
-        to: Some(to),
+        from: Some(period.from),
+        to: Some(period.to),
         account: Some(account.into()),
         ..Default::default()
     })? {
         let e = &e.entry;
-        if e.cr.starts_with(engine::acc::FINANCIAL_RESULTS.code())
-            || e.dr.starts_with(engine::acc::FINANCIAL_RESULTS.code())
+        if e.cr
+            .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code())
+            || e.dr
+                .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code())
         {
             continue;
         }
@@ -600,7 +708,7 @@ fn finance_lease_interest(
 
 /// The source of the restoration entries: the calculator `inventory.costing` of the inventory
 /// module.
-const RESTORATION_SOURCE: &str = engine::stock::COSTING;
+const RESTORATION_SOURCE: &str = module_sdk_ledger::stock::COSTING;
 
 /// Section VIII: the carrying amounts of the inventory lines of the balance sheet by account, the
 /// write-downs to net realisable value (Dt 946 Ct the stock account) and their restoration within
@@ -614,60 +722,50 @@ fn inventories(
     inp: &NotesInputs<'_>,
     t: &mut TableValues,
 ) -> Result<()> {
-    let (from, to) = inp.period;
+    let StatementPeriod { from, to } = inp.period;
     let chart = ctx.chart()?;
     let mut codes = crate::queries::compute::SubCodes::default();
-    for line in INVENTORY_LINES {
-        for c in inp.end.accounts_of(line) {
-            if let Some(row) = inventory_row(line, &c.account) {
-                t.add(row, "3", c.amount);
-            }
-            if c.account
-                .starts_with(engine::acc::MATERIALS_IN_PROCESSING.code())
-            {
-                t.add("922", "3", c.amount);
-            } else if c
-                .account
-                .starts_with(engine::acc::GOODS_ON_COMMISSION.code())
-            {
-                t.add("924", "3", c.amount);
-            }
-        }
-    }
+    carrying_amounts(inp.end, t);
     for prefix in ["20", "21", "22", "23", "24", "25", "26", "27", "28"] {
         if ctx.account(prefix)?.is_none() {
             continue;
         }
-        let q = CorrQuery::new(prefix, from, to)
-            .corr(engine::acc::INVENTORY_IMPAIRMENT.code())
-            .by_subconto(3);
-        for r in ctx.movement_turnovers_by_subconto(org, &q)? {
-            if let Some(row) =
-                inventory_turnover_row(ctx, inp.balance, &chart, &mut codes, r.account(), r.sub())?
-            {
-                t.add(row, "5", r.cr() - r.dr());
-            }
-        }
-        let q = CorrQuery::new(prefix, from, to)
-            .corr(engine::acc::OTHER_OPERATING_INCOME.code())
-            .only_source(RESTORATION_SOURCE)
-            .by_subconto(3);
-        for r in ctx.movement_turnovers_by_subconto(org, &q)? {
-            if let Some(row) =
-                inventory_turnover_row(ctx, inp.balance, &chart, &mut codes, r.account(), r.sub())?
-            {
-                t.add(row, "4", r.dr() - r.cr());
+        let turnovers = CorrQuery::new(prefix, from, to).by_subconto(3);
+        let written_down = turnovers
+            .clone()
+            .corr(module_sdk_ledger::acc::INVENTORY_IMPAIRMENT.code());
+        let restored = turnovers
+            .corr(module_sdk_ledger::acc::OTHER_OPERATING_INCOME.code())
+            .only_source(RESTORATION_SOURCE);
+        for (q, col) in [(written_down, "5"), (restored, "4")] {
+            for r in ctx.movement_turnovers_by_subconto(org, &q)? {
+                let row = inventory_turnover_row(
+                    ctx,
+                    inp.balance,
+                    &chart,
+                    &mut codes,
+                    r.account(),
+                    r.sub(),
+                )?;
+                let amount = if col == "5" {
+                    r.cr() - r.dr()
+                } else {
+                    r.dr() - r.cr()
+                };
+                if let Some(row) = row {
+                    t.add(row, col, amount);
+                }
             }
         }
     }
     // Off-balance account 02 «Активи на відповідальному зберіганні».
     if ctx
-        .account(engine::acc::ASSETS_IN_CUSTODY.code())?
+        .account(module_sdk_ledger::acc::ASSETS_IN_CUSTODY.code())?
         .is_some()
     {
         for r in ctx.account_balance(
             org,
-            &AccountQuery::new(engine::acc::ASSETS_IN_CUSTODY.code()),
+            &AccountQuery::new(module_sdk_ledger::acc::ASSETS_IN_CUSTODY.code()),
             MomentBound::end_of_day(to),
         )? {
             t.add("925", "3", r.dr - r.cr);
@@ -676,47 +774,76 @@ fn inventories(
     Ok(())
 }
 
-/// Section X: shortages and losses written off (Dt 947), recognised as debts of the persons at
+/// The carrying amounts of section VIII: the inventory lines of the balance sheet at the end of the
+/// year by account.
+fn carrying_amounts(end: &StatementColumn, t: &mut TableValues) {
+    for line in INVENTORY_LINES {
+        for c in end.accounts_of(line) {
+            if let Some(row) = inventory_row(line, &c.account) {
+                t.add(row, "3", c.amount);
+            }
+            if c.account
+                .starts_with(module_sdk_ledger::acc::MATERIALS_IN_PROCESSING.code())
+            {
+                t.add("922", "3", c.amount);
+            } else if c
+                .account
+                .starts_with(module_sdk_ledger::acc::GOODS_ON_COMMISSION.code())
+            {
+                t.add("924", "3", c.amount);
+            }
+        }
+    }
+}
+
+/// Section X: shortages and losses written off (Dt 947 at the value of the goods, as 072 keeps them:
+/// the liabilities on a shortage, Dt 947 Ct 64, are no goods), recognised as debts of the persons at
 /// fault (Dt 375) and not yet decided at the end of the year (off-balance account 072).
 fn shortages(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    (from, to): (NaiveDate, NaiveDate),
+    period: StatementPeriod,
     t: &mut TableValues,
 ) -> Result<()> {
     if ctx
-        .account(engine::acc::SHORTAGES_AND_SPOILAGE.code())?
+        .account(module_sdk_ledger::acc::SHORTAGES_AND_SPOILAGE.code())?
         .is_some()
     {
         for r in ctx.movement_turnovers(
             org,
-            &engine::acc::SHORTAGES_AND_SPOILAGE.account(),
-            from,
-            to,
+            &module_sdk_ledger::acc::SHORTAGES_AND_SPOILAGE.account(),
+            period.from,
+            period.to,
         )? {
-            if !r.corr().starts_with(engine::acc::FINANCIAL_RESULTS.code()) {
+            let is_goods = [acc::FINANCIAL_RESULTS.code(), acc::TAX_SETTLEMENTS.code()]
+                .iter()
+                .all(|account| !r.corr().starts_with(account));
+            if is_goods {
                 t.add("960", "3", r.dr() - r.cr());
             }
         }
     }
     if ctx
-        .account(engine::acc::DAMAGES_RECEIVABLE.code())?
+        .account(module_sdk_ledger::acc::DAMAGES_RECEIVABLE.code())?
         .is_some()
     {
-        for r in
-            ctx.movement_turnovers(org, &engine::acc::DAMAGES_RECEIVABLE.account(), from, to)?
-        {
+        for r in ctx.movement_turnovers(
+            org,
+            &module_sdk_ledger::acc::DAMAGES_RECEIVABLE.account(),
+            period.from,
+            period.to,
+        )? {
             t.add("970", "3", r.dr());
         }
     }
     if ctx
-        .account(engine::acc::UNCOMPENSATED_SHORTAGES.code())?
+        .account(module_sdk_ledger::acc::UNCOMPENSATED_SHORTAGES.code())?
         .is_some()
     {
         for r in ctx.account_balance(
             org,
-            &AccountQuery::new(engine::acc::UNCOMPENSATED_SHORTAGES.code()),
-            MomentBound::end_of_day(to),
+            &AccountQuery::new(module_sdk_ledger::acc::UNCOMPENSATED_SHORTAGES.code()),
+            MomentBound::end_of_day(period.to),
         )? {
             t.add("980", "3", r.dr - r.cr);
         }
@@ -729,7 +856,7 @@ fn shortages(
 fn bad_debts_written_off(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    (from, to): (NaiveDate, NaiveDate),
+    period: StatementPeriod,
     t: &mut TableValues,
 ) -> Result<()> {
     let chart = ctx.chart()?;
@@ -737,11 +864,12 @@ fn bad_debts_written_off(
         if ctx.account(prefix)?.is_none() {
             continue;
         }
-        let account = engine::typed::Account::parse(prefix, &chart)?;
-        for r in ctx.movement_turnovers(org, &account, from, to)? {
+        let account = Account::parse(prefix, &chart)?;
+        for r in ctx.movement_turnovers(org, &account, period.from, period.to)? {
             if r.corr()
-                .starts_with(engine::acc::DOUBTFUL_DEBTS_PROVISION.code())
-                || r.corr().starts_with(engine::acc::BAD_DEBTS.code())
+                .starts_with(module_sdk_ledger::acc::DOUBTFUL_DEBTS_PROVISION.code())
+                || r.corr()
+                    .starts_with(module_sdk_ledger::acc::BAD_DEBTS.code())
             {
                 t.add("951", "3", r.cr() - r.dr());
             }
@@ -750,77 +878,47 @@ fn bad_debts_written_off(
     Ok(())
 }
 
-/// Exact values of the sections of form 5 (by table code) and the diagnostics.
-pub fn notes(
+/// Section III: the row of an account of the capital investments.
+const CAPITAL_INVESTMENT_ROWS: &[(&str, &str)] = &[
+    ("15", "330"),
+    ("151", "280"),
+    ("152", "290"),
+    ("153", "300"),
+    ("154", "310"),
+    ("155", "320"),
+];
+
+/// Section III: the debit turnover of 15 and its balance.
+fn capital_investments(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    inp: &NotesInputs<'_>,
-    ed: &Edition,
-) -> Result<(BTreeMap<String, TableValues>, Vec<Diagnostic>)> {
-    let (from, to) = inp.period;
-    let before = inp.begin;
-    let mut diagnostics = Vec::new();
-    let mut out: BTreeMap<String, TableValues> = BTreeMap::new();
-    let mut i = asset_section(
-        ctx,
-        org,
-        inp,
-        &Assets {
-            rows: INTANGIBLE_ROWS,
-            cost: &["12"],
-            wear: &["133"],
-            wear_default: "070",
-        },
-        &mut diagnostics,
-    )?;
-    let mut ii = asset_section(
-        ctx,
-        org,
-        inp,
-        &Assets {
-            rows: FIXED_ASSET_ROWS,
-            cost: &["10", "11"],
-            wear: &["131", "132", "135"],
-            wear_default: "180",
-        },
-        &mut diagnostics,
-    )?;
-    // III. Capital investments
-    let mut iii = TableValues::default();
-    // saturate: a two-digit account is its own prefix
-    let cap_row = |a: &str| match a.get(..3).unwrap_or(a) {
-        "151" => "280",
-        "152" => "290",
-        "153" => "300",
-        "154" => "310",
-        "155" => "320",
-        _ => "330",
-    };
-    if ctx
-        .account(engine::acc::CAPITAL_INVESTMENTS.code())?
-        .is_some()
-    {
-        for r in
-            ctx.movement_turnovers(org, &engine::acc::CAPITAL_INVESTMENTS.account(), from, to)?
+    period: StatementPeriod,
+    t: &mut TableValues,
+) -> Result<()> {
+    let account = module_sdk_ledger::acc::CAPITAL_INVESTMENTS;
+    if ctx.account(account.code())?.is_none() {
+        return Ok(());
+    }
+    for r in ctx.movement_turnovers(org, &account.account(), period.from, period.to)? {
+        if !r.corr().starts_with(account.code())
+            && let Some(row) = row_of(CAPITAL_INVESTMENT_ROWS, r.account())
         {
-            if r.corr()
-                .starts_with(engine::acc::CAPITAL_INVESTMENTS.code())
-            {
-                continue;
-            }
-            iii.add(cap_row(r.account()), "3", r.dr());
-        }
-        for r in ctx.account_balance(
-            org,
-            &AccountQuery::new(engine::acc::CAPITAL_INVESTMENTS.code()),
-            MomentBound::end_of_day(to),
-        )? {
-            iii.add(cap_row(&r.account), "4", r.dr - r.cr);
+            t.add(row, "3", r.dr());
         }
     }
-    // VI. Cash (the accounts of line 1165 at the end of the year)
-    let mut vi = TableValues::default();
-    for c in inp.end.accounts_of(crate::queries::compute::CASH_LINE) {
+    let at = MomentBound::end_of_day(period.to);
+    for r in ctx.account_balance(org, &AccountQuery::new(account.code()), at)? {
+        if let Some(row) = row_of(CAPITAL_INVESTMENT_ROWS, &r.account) {
+            t.add(row, "4", r.dr - r.cr);
+        }
+    }
+    Ok(())
+}
+
+/// Section VI: the accounts of line 1165 at the end of the year.
+fn cash(end: &StatementColumn) -> TableValues {
+    let mut t = TableValues::default();
+    for c in end.accounts_of(crate::queries::compute::CASH_LINE) {
         let row = match c.account.as_str() {
             a if a.starts_with("30") => "640",
             a if a.starts_with("311") || a.starts_with("312") || a.starts_with("335") => "650",
@@ -828,110 +926,136 @@ pub fn notes(
             a if a.starts_with("333") || a.starts_with("334") => "670",
             _ => "680",
         };
-        vi.add(row, "3", c.amount);
+        t.add(row, "3", c.amount);
     }
-    // VII. Provisions and the bad debt allowance
-    let mut vii = TableValues::default();
-    // saturate: a two-digit account is its own prefix
-    let prov_row = |a: &str| match a.get(..3).unwrap_or(a) {
-        "471" => "710",
-        "472" => "720",
-        "473" => "730",
-        _ if a.starts_with("38") => "775",
-        _ => "760",
-    };
-    for prefix in ["47", "38"] {
-        if ctx.account(prefix)?.is_none() {
-            continue;
-        }
-        for (date, col) in [(before, "3"), (to, "9")] {
-            for r in ctx.account_balance(
-                org,
-                &AccountQuery::new(prefix),
-                MomentBound::end_of_day(date),
-            )? {
-                vii.add(prov_row(&r.account), col, r.cr - r.dr);
+    t
+}
+
+/// Section VII: the row of an account of the provisions and of the bad debt allowance.
+const PROVISION_ROWS: &[(&str, &str)] = &[
+    ("38", "775"),
+    ("47", "760"),
+    ("471", "710"),
+    ("472", "720"),
+    ("473", "730"),
+];
+
+/// Section VII: the balances of the provisions, their accrual, use and the unused amounts reversed.
+fn provisions(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    inp: &NotesInputs<'_>,
+    t: &mut TableValues,
+) -> Result<()> {
+    let to = inp.period.to;
+    for (date, col) in [(inp.begin, "3"), (to, "9")] {
+        let at = MomentBound::end_of_day(date);
+        for prefix in ["47", "38"] {
+            if ctx.account(prefix)?.is_none() {
+                continue;
+            }
+            for r in ctx.account_balance(org, &AccountQuery::new(prefix), at)? {
+                if let Some(row) = row_of(PROVISION_ROWS, &r.account) {
+                    t.add(row, col, r.cr - r.dr);
+                }
             }
         }
     }
+    provision_turnovers(inp, t);
+    Ok(())
+}
+
+/// The accrual, the use and the reversal of section VII.
+fn provision_turnovers(inp: &NotesInputs<'_>, t: &mut TableValues) {
     for e in inp.entries {
         let g = &e.entry;
         // An opening entry dated on the day of the beginning (Дт 00 Кт 471) belongs to column 3.
-        if is_opening_entry(g) && e.moment.date <= before {
+        if is_opening_entry(g) && e.moment.date <= inp.begin {
             continue;
         }
-        if under(
-            &g.cr,
-            &[acc::PROVISIONS.code(), acc::DOUBTFUL_DEBTS_PROVISION.code()],
-        ) {
-            let row = prov_row(&g.cr);
+        if let Some(row) = row_of(PROVISION_ROWS, &g.cr) {
             if g.amount.is_negative() {
                 // Red storno of the accrual: the unused amount reversed.
-                vii.add(row, "7", -g.amount);
+                t.add(row, "7", -g.amount);
             } else {
-                vii.add(row, "4", g.amount);
+                t.add(row, "4", g.amount);
             }
         }
-        if under(
-            &g.dr,
-            &[acc::PROVISIONS.code(), acc::DOUBTFUL_DEBTS_PROVISION.code()],
-        ) {
-            let row = prov_row(&g.dr);
-            if g.cr.starts_with('7') {
-                vii.add(row, "7", g.amount);
-            } else {
-                vii.add(row, "6", g.amount);
-            }
+        if let Some(row) = row_of(PROVISION_ROWS, &g.dr) {
+            let col = if g.cr.starts_with('7') { "7" } else { "6" };
+            t.add(row, col, g.amount);
         }
     }
-    // IX. Receivables by age
-    let mut ix = TableValues::default();
-    receivables(ctx, org, to, &mut ix)?;
-    bad_debts_written_off(ctx, org, inp.period, &mut ix)?;
-    // V. Income and expenses
-    let mut v = TableValues::default();
-    income_expenses(ctx, org, inp.period, &mut v)?;
-    // VIII. Inventories
-    let mut viii = TableValues::default();
-    inventories(ctx, org, inp, &mut viii)?;
-    // X. Shortages and losses
-    let mut x = TableValues::default();
-    shortages(ctx, org, inp.period, &mut x)?;
-    // XII. Profit tax
-    let mut xii = TableValues::default();
-    if ctx.account(engine::acc::INCOME_TAX.code())?.is_some() {
-        for r in ctx.movement_turnovers(org, &engine::acc::INCOME_TAX.account(), from, to)? {
+}
+
+/// Section XII of the form (наказ № 302): the balances of the deferred tax assets (1220, 1225) and
+/// liabilities (1230, 1235) at the beginning and at the end of the year, the current tax and the
+/// change of the deferred tax through 98 (1241–1243) and through equity (1251–1253). The totals
+/// 1210, 1240, 1250 are formulas of the edition.
+fn profit_tax(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    inp: &NotesInputs<'_>,
+    t: &mut TableValues,
+) -> Result<()> {
+    let balance = |account: &str, date: NaiveDate| -> Result<Amount> {
+        if ctx.account(account)?.is_none() {
+            return Ok(Amount::ZERO);
+        }
+        ctx.account_net(
+            org,
+            &AccountQuery::new(account),
+            MomentBound::end_of_day(date),
+        )
+    };
+    let assets = acc::DEFERRED_TAX_ASSETS.code();
+    let liabilities = acc::DEFERRED_TAX_LIABILITIES.code();
+    t.add("1220", "3", balance(assets, inp.begin)?);
+    t.add("1225", "3", balance(assets, inp.period.to)?);
+    t.add("1230", "3", -balance(liabilities, inp.begin)?);
+    t.add("1235", "3", -balance(liabilities, inp.period.to)?);
+
+    // Where the tax is recognised: the rows of the current tax, the assets and the liabilities.
+    let recognised = [
+        (acc::INCOME_TAX.account(), ["1241", "1242", "1243"]),
+        (acc::REVALUATION_CAPITAL.account(), ["1251", "1252", "1253"]),
+    ];
+    for (account, rows) in recognised {
+        if ctx.account(account.code())?.is_none() {
+            continue;
+        }
+        for r in ctx.movement_turnovers(org, &account, inp.period.from, inp.period.to)? {
             let row = match r.corr() {
-                c if c.starts_with(engine::acc::TAXES.code()) => "1210",
-                c if c.starts_with("17") => "1220",
-                c if c.starts_with("54") => "1225",
+                c if c.starts_with(acc::TAXES.code()) => rows[0],
+                c if c.starts_with(assets) => rows[1],
+                c if c.starts_with(liabilities) => rows[2],
                 _ => continue,
             };
-            xii.add(row, "3", r.dr() - r.cr());
+            t.add(row, "3", r.dr() - r.cr());
         }
     }
+    Ok(())
+}
+
+/// Section XIII: the depreciation accrued, the credit of 13 without the revaluation of accumulated
+/// depreciation (41), the disposals and the impairment losses (972, П(С)БО 28), because impairment
+/// belongs to column 11 of sections I–II, not to the depreciation of column 10.
+fn depreciation_accrued(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: StatementPeriod,
+    t: &mut TableValues,
+) -> Result<()> {
     if ctx
-        .account(engine::acc::REVALUATION_CAPITAL.code())?
+        .account(module_sdk_ledger::acc::DEPRECIATION.code())?
         .is_some()
     {
-        for r in
-            ctx.movement_turnovers(org, &engine::acc::REVALUATION_CAPITAL.account(), from, to)?
-        {
-            if r.corr()
-                .starts_with(engine::acc::DEFERRED_TAX_LIABILITIES.code())
-                || r.corr()
-                    .starts_with(engine::acc::DEFERRED_TAX_ASSETS.code())
-            {
-                xii.add("1230", "3", r.dr() - r.cr());
-            }
-        }
-    }
-    // XIII. Depreciation accrued: the credit of 13 without the revaluation of accumulated
-    // depreciation (41), the disposals and the impairment losses (972, П(С)БО 28), because
-    // impairment belongs to column 11 of sections I–II, not to the depreciation of column 10.
-    let mut xiii = TableValues::default();
-    if ctx.account(engine::acc::DEPRECIATION.code())?.is_some() {
-        for r in ctx.movement_turnovers(org, &engine::acc::DEPRECIATION.account(), from, to)? {
+        for r in ctx.movement_turnovers(
+            org,
+            &module_sdk_ledger::acc::DEPRECIATION.account(),
+            period.from,
+            period.to,
+        )? {
             if [
                 acc::FIXED_ASSETS.code(),
                 acc::OTHER_TANGIBLE_ASSETS.code(),
@@ -946,26 +1070,98 @@ pub fn notes(
             {
                 continue;
             }
-            xiii.add("1300", "3", r.cr());
+            t.add("1300", "3", r.cr());
         }
     }
-    for (code, t) in [
-        (Section::Intangible.code(), &mut i),
-        (Section::FixedAssets.code(), &mut ii),
-        (Section::CapitalInvestments.code(), &mut iii),
-        (Section::IncomeAndExpenses.code(), &mut v),
-        (Section::Cash.code(), &mut vi),
-        (Section::Provisions.code(), &mut vii),
-        (Section::Inventories.code(), &mut viii),
-        (Section::Receivables.code(), &mut ix),
-        (Section::Shortages.code(), &mut x),
-        (Section::ProfitTax.code(), &mut xii),
-        (Section::DepreciationUse.code(), &mut xiii),
-    ] {
-        if let Some(def) = ed.table(code) {
-            t.apply(def);
+    Ok(())
+}
+
+/// Exact values of the sections of form 5 (by table code) and the diagnostics.
+pub fn notes(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    inp: &NotesInputs<'_>,
+    ed: &Edition,
+) -> Result<(BTreeMap<String, TableValues>, Vec<Diagnostic>)> {
+    let mut diagnostics = Vec::new();
+    let intangible = Assets {
+        rows: INTANGIBLE_ROWS,
+        cost: &["12"],
+        wear: &["133"],
+        wear_default: "070",
+    };
+    let fixed = Assets {
+        rows: FIXED_ASSET_ROWS,
+        cost: &["10", "11"],
+        wear: &["131", "132", "135"],
+        wear_default: "180",
+    };
+    let of_ledger = |section: &dyn Fn(&mut TableValues) -> Result<()>| -> Result<TableValues> {
+        let mut t = TableValues::default();
+        section(&mut t)?;
+        Ok(t)
+    };
+    let sections = [
+        (
+            Section::Intangible,
+            asset_section(ctx, org, inp, &intangible, &mut diagnostics)?,
+        ),
+        (
+            Section::FixedAssets,
+            asset_section(ctx, org, inp, &fixed, &mut diagnostics)?,
+        ),
+        (
+            Section::CapitalInvestments,
+            of_ledger(&|t| capital_investments(ctx, org, inp.period, t))?,
+        ),
+        (
+            Section::IncomeAndExpenses,
+            of_ledger(&|t| income_expenses(ctx, org, inp.period, t))?,
+        ),
+        (Section::Cash, cash(inp.end)),
+        (
+            Section::Provisions,
+            of_ledger(&|t| provisions(ctx, org, inp, t))?,
+        ),
+        (
+            Section::Inventories,
+            of_ledger(&|t| inventories(ctx, org, inp, t))?,
+        ),
+        (
+            Section::Receivables,
+            of_ledger(&|t| {
+                receivables(ctx, org, inp.period.to, t)?;
+                bad_debts_written_off(ctx, org, inp.period, t)
+            })?,
+        ),
+        (
+            Section::Shortages,
+            of_ledger(&|t| shortages(ctx, org, inp.period, t))?,
+        ),
+        (
+            Section::ProfitTax,
+            of_ledger(&|t| profit_tax(ctx, org, inp, t))?,
+        ),
+        (
+            Section::DepreciationUse,
+            of_ledger(&|t| depreciation_accrued(ctx, org, inp.period, t))?,
+        ),
+    ];
+    let before = BeforeStart::of(ctx, org, inp.period)?;
+    let mut out = BTreeMap::new();
+    for (section, mut values) in sections {
+        if let Some(def) = ed.table(section.code()) {
+            if let Some(before) = &before {
+                before.add_to(section, ed, def, &mut values);
+                diagnostics.extend(before.unbalanced_rows(section, &values));
+            }
+            values.apply(def);
         }
-        out.insert(code.to_string(), std::mem::take(t));
+        out.insert(section.code().to_string(), values);
+    }
+    if let Some(before) = &before {
+        diagnostics.extend(before.missing());
+        diagnostics.extend(before.not_taken(ed));
     }
     Ok((out, diagnostics))
 }
@@ -985,7 +1181,7 @@ mod tests {
 
     #[test]
     fn ages_in_full_months() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         assert_eq!(age_months(d("2026-12-31"), d("2026-12-31")), 0);
         assert_eq!(age_months(d("2026-01-01"), d("2026-12-31")), 11);
         assert_eq!(age_months(d("2025-12-31"), d("2026-12-31")), 12);

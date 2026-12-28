@@ -29,11 +29,12 @@ use serde_json::Value;
 use super::event::VatEvent;
 use super::rates::VatRate;
 use crate::accounting::chart::acc;
-use crate::accounting::stock::{COSTING, COVER_OF, STOCK};
+use crate::accounting::stock::register::StockRecord;
+use crate::accounting::stock::{COSTING, COVER_OF, STOCK, StockKey};
 use crate::accounting::tax_profile::TaxProfileReadExt;
 use crate::catalog::CatalogItem;
 use crate::fields::Fields;
-use crate::platform::document::{CostingRequest, Document, MovementSet};
+use crate::platform::document::{CostingRequest, Document, MovementSet, StoredCostingRequest};
 use crate::platform::error::Result;
 use crate::platform::ledger::calc::{Calculator, DimKey, Writes};
 use crate::platform::ledger::derived::DerivedTx;
@@ -241,18 +242,46 @@ pub fn add(by_rate: &mut ByRate, rate: VatRate, base: Amount, vat: Amount) {
 /// which the goods were bought.
 pub fn goods_liabilities(ctx: &dyn PostingReads, recorder: &Id, date: Date) -> Result<ByRate> {
     let mut by_rate = ByRate::new();
+    for line in goods_excess(ctx, recorder, date)? {
+        add(&mut by_rate, line.rate, line.base, line.vat);
+    }
+    Ok(by_rate)
+}
+
+/// The excess of the minimum base over the price of one row of goods: a row of the tax invoice of
+/// type 15, with the quantity of the supply (Порядок № 1307 п. 15, п. 16 пп. 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExcessLine {
+    pub item: Id,
+    pub qty: Qty,
+    pub rate: VatRate,
+    pub base: Amount,
+    pub vat: Amount,
+}
+
+/// The rows of goods of a document supplied below their minimum base, in the order of the document:
+/// what [`goods_liabilities`] adds up by rate.
+pub fn goods_excess(ctx: &dyn PostingReads, recorder: &Id, date: Date) -> Result<Vec<ExcessLine>> {
     let Some(lines) = LineCosts::of(ctx, recorder, date)? else {
-        return Ok(by_rate);
+        return Ok(Vec::new());
     };
+    let mut out = Vec::new();
     for (line, l) in &lines.lines {
-        let Some(cost) = lines.own.get(line) else {
+        // Every marked line has its costing request, so its goods too.
+        let (Some(cost), Some((item, qty))) = (lines.own.get(line), lines.items.get(line)) else {
             continue;
         };
         if let Some((base, vat)) = lines.liability(ctx, *line, l, *cost)? {
-            add(&mut by_rate, l.rate, base, vat);
+            out.push(ExcessLine {
+                item: *item,
+                qty: *qty,
+                rate: l.rate,
+                base,
+                vat,
+            });
         }
     }
-    Ok(by_rate)
+    Ok(out)
 }
 
 /// The change of the liabilities of a document on the date of a correction of the cost of its
@@ -341,30 +370,32 @@ impl LineCosts {
         }
         let mut own: BTreeMap<i64, Amount> = BTreeMap::new();
         let mut corrections: BTreeMap<i64, Vec<(Moment, Amount)>> = BTreeMap::new();
+        // The parts of a set are the cost of its row (`SetRow`).
+        let rows = row_lines(&requests)?;
         for m in ctx.recorder_movements(recorder)? {
             if m.register != STOCK || m.source != COSTING {
                 continue;
             }
-            let amount = m.row.amount(
-                crate::accounting::stock::register::StockRecord::F
-                    .amount
-                    .name(),
-            )?;
+            // A movement of no costing request issues no row of goods.
+            let Some(&line) = rows.get(&m.line_no) else {
+                continue;
+            };
+            let amount = m.row.amount(StockRecord::F.amount.name())?;
             if m.attrs.as_ref().is_some_and(|a| a.get(COVER_OF).is_some()) {
                 let delta = if m.sign < 0 { amount } else { -amount };
-                corrections
-                    .entry(m.line_no)
-                    .or_default()
-                    .push((m.moment, delta));
+                corrections.entry(line).or_default().push((m.moment, delta));
             } else if m.sign < 0 {
-                *own.entry(m.line_no).or_insert(Amount::ZERO) +=
+                *own.entry(line).or_insert(Amount::ZERO) +=
                     amount + carried_writedown(m.attrs.as_ref())?;
             }
         }
         let items = requests
             .iter()
-            .map(|r| (r.request.line_no, (r.request.item, r.request.qty)))
-            .collect();
+            .map(|r| {
+                let goods = r.request.row_goods()?;
+                Ok((goods.line, (goods.item, goods.qty)))
+            })
+            .collect::<Result<_>>()?;
         Ok(Some(LineCosts {
             lines,
             own,
@@ -394,6 +425,40 @@ impl LineCosts {
     }
 }
 
+/// The row of the document that each costing request belongs to, by the line of the request: its own
+/// line, or for a part of a set the line of the row of the set
+/// ([`crate::document::SetRow`]).
+fn row_lines(requests: &[StoredCostingRequest]) -> Result<BTreeMap<i64, i64>> {
+    requests
+        .iter()
+        .map(|r| Ok((r.request.line_no, r.request.row_goods()?.line)))
+        .collect()
+}
+
+/// The purchase price of the goods each row of a posted document issued (п. 188.1 ПКУ), by the line
+/// of the row: the cost written off plus the write-down to net realisable value it carried; for a
+/// set, of all its parts together (the set is one supply for one price).
+pub fn row_prices(
+    ctx: &dyn PostingReads,
+    recorder: &Id,
+    requests: &[StoredCostingRequest],
+) -> Result<BTreeMap<i64, Amount>> {
+    let rows = row_lines(requests)?;
+    let mut prices: BTreeMap<i64, Amount> = BTreeMap::new();
+    for m in ctx.recorder_movements(recorder)? {
+        if m.register != STOCK || m.sign >= 0 || m.source != COSTING {
+            continue;
+        }
+        // A movement of no costing request issues no row of goods.
+        let Some(&line) = rows.get(&m.line_no) else {
+            continue;
+        };
+        *prices.entry(line).or_insert(Amount::ZERO) +=
+            m.row.amount(StockRecord::F.amount.name())? + carried_writedown(m.attrs.as_ref())?;
+    }
+    Ok(prices)
+}
+
 /// Returns the write-down to net realisable value that an expense movement of `stock` carried away
 /// ([`crate::accounting::stock::WRITEDOWN`], written by the provider of the costing protocol), or
 /// zero if there is none. A mark that does not parse is the error 1008, not a movement without a
@@ -418,17 +483,18 @@ pub fn recorders_of_keys(
     from: Moment,
 ) -> Result<BTreeSet<Id>> {
     let mut out = BTreeSet::new();
-    let mut seen: BTreeSet<(Id, Id)> = BTreeSet::new();
+    let mut seen: BTreeSet<StockKey> = BTreeSet::new();
     let ctx = tx.read();
     let layouts = crate::accounting::stock::store::Layouts::of(ctx.app())?;
     for key in keys.iter().filter(|k| k.register == STOCK) {
-        let (Some(wh), Some(item)) = (key.dim(0), key.dim(1)) else {
+        let (Some(wh), Some(item)) = (
+            crate::stored_id(key.dim(0), "вимір «Склад»")?,
+            crate::stored_id(key.dim(1), "вимір «Номенклатура»")?,
+        ) else {
             continue;
         };
-        let (Ok(wh), Ok(item)) = (Id::parse(wh), Id::parse(item)) else {
-            continue;
-        };
-        if !seen.insert((wh, item)) {
+        let key = StockKey::new(crate::typed::Ref::new(wh), crate::typed::Ref::new(item));
+        if !seen.insert(key.clone()) {
             continue;
         }
         for r in ctx.costing_requests(
@@ -445,14 +511,7 @@ pub fn recorders_of_keys(
         // its liabilities on the date of the correction (read once for the calculators of the
         // call).
         out.extend(crate::accounting::stock::store::cover_recorders_shared(
-            tx,
-            &layouts,
-            org,
-            &crate::accounting::stock::StockKey::new(
-                crate::typed::Ref::new(wh),
-                crate::typed::Ref::new(item),
-            ),
-            from,
+            tx, &layouts, org, &key, from,
         )?);
     }
     Ok(out)

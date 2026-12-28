@@ -10,10 +10,12 @@
 //! enterprise, so it is a **medium** enterprise (`MEDIUM`) with the full statements (`FULL`,
 //! НП(С)БО 1).
 
-use engine::core_catalogs::{DivisionKind, ItemKind};
-use engine::demo::vol::{CustomerKind, StaffKind, SupplierKind};
-use engine::demo::{Demo, DemoPart, Volume};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::EnterpriseCategory;
+use module_sdk_ledger::core_catalogs::ReportingFramework;
+use module_sdk_ledger::core_catalogs::{DivisionKind, ItemKind};
+use module_sdk_ledger::demo::vol::{CustomerKind, StaffKind, SupplierKind};
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume};
+use module_sdk_ledger::prelude::*;
 
 use super::{DivisionSpec, Group, Org, PositionSpec, Profile, ServiceSpec, Size, Variant, p};
 use crate::templates::DEMO_IT_DIIA;
@@ -371,14 +373,14 @@ pub const PROFILE: Profile = Profile {
     creditors: 300,
     debt: (20_000, 600_000),
     stock_packs: (0, 0),
-    vat_rate: engine::vat::VatRate::Twenty,
+    vat_rate: module_sdk_ledger::vat::VatRate::Twenty,
 };
 
 /// The size of the IT company in a volume mode (see the module documentation).
 pub fn size(volume: Volume, story_employees: u32) -> Size {
     Size {
-        category: engine::core_catalogs::EnterpriseCategory::Medium,
-        framework: engine::core_catalogs::ReportingFramework::Full,
+        category: EnterpriseCategory::Medium,
+        framework: ReportingFramework::Full,
         employees: story_employees + PROFILE.employees(volume),
     }
 }

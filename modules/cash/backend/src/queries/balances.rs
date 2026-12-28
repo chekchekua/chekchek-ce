@@ -1,11 +1,12 @@
 //! Balances of the bank accounts and cash desks of an organization: the read model of
 //! `cash.balance.list`.
 
-use engine::cash::{CashRecord, Holder, HolderKind};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use kernel::CurAmount;
+use module_sdk_ledger::cash::{CashRecord, Holder, HolderKind};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -65,7 +66,7 @@ pub fn balances(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Vec<Balance>>
                 Error::internal(format!("валюта «{}» картки «{}»: {e}", h.currency, h.name))
             })?;
             let b = ctx.balance_total(
-                engine::cash::REGISTER,
+                module_sdk_ledger::cash::REGISTER,
                 org,
                 MomentBound::end_of_day(date),
                 &h.cash_filter(),

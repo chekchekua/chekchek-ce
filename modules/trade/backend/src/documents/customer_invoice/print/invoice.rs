@@ -14,8 +14,8 @@
 //! parties' English details, the SWIFT and the intermediary bank of the account, and amounts in
 //! words in English.
 
-use engine::prelude::*;
-use print::{format, lang};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, lang};
 
 use crate::documents::codes::{CUSTOMER_INVOICE, SALES_INVOICE};
 use crate::documents::common::{GOODS, SERVICES, doc_vat_mode};
@@ -34,21 +34,25 @@ pub struct Invoice;
 
 /// The purpose of payment for the buyer's payment order: «Оплата за рахунком № РП-000001 від
 /// 10.03.2026, у т. ч. ПДВ 20 % — 70,00 грн», with the core's single VAT clause
-/// (`engine::vat::vat_clause`): «без ПДВ» for a seller who is not a VAT payer, «без ПДВ (звільнено
-/// від оподаткування ПДВ, <basis>)» under a contract without VAT. `rate` is the rate of the lines
-/// with VAT (`""` for several rates).
+/// (`module_sdk_ledger::vat::vat_clause`): «без ПДВ» for a seller who is not a VAT payer, «без ПДВ
+/// (звільнено від оподаткування ПДВ, <basis>)» under a contract without VAT. `rate` is the rate of
+/// the lines with VAT (`""` for several rates).
 pub(crate) fn payment_purpose(
     doc: &Document,
-    treatment: &engine::vat::Treatment,
+    treatment: &module_sdk_ledger::vat::Treatment,
     rate: &str,
     sums: Sums,
     with_vat: bool,
     currency: &str,
 ) -> String {
     let vat_part = if with_vat {
-        engine::vat::vat_clause(&engine::vat::Treatment::rate(rate), sums.vat, currency)
+        module_sdk_ledger::vat::vat_clause(
+            &module_sdk_ledger::vat::Treatment::rate(rate),
+            sums.vat,
+            currency,
+        )
     } else {
-        engine::vat::no_vat_text(treatment).unwrap_or_else(|| "без ПДВ".into())
+        module_sdk_ledger::vat::no_vat_text(treatment).unwrap_or_else(|| "без ПДВ".into())
     };
     format!(
         "Оплата за рахунком № {} від {}, {vat_part}",
@@ -61,16 +65,20 @@ pub(crate) fn payment_purpose(
 /// including VAT 20 % — 70.00 UAH» / «…, without VAT (…)».
 pub(crate) fn payment_purpose_en(
     doc: &Document,
-    treatment: &engine::vat::Treatment,
+    treatment: &module_sdk_ledger::vat::Treatment,
     rate: &str,
     sums: Sums,
     with_vat: bool,
     currency: &str,
 ) -> String {
     let vat_part = if with_vat {
-        engine::vat::vat_clause_en(&engine::vat::Treatment::rate(rate), sums.vat, currency)
+        module_sdk_ledger::vat::vat_clause_en(
+            &module_sdk_ledger::vat::Treatment::rate(rate),
+            sums.vat,
+            currency,
+        )
     } else {
-        engine::vat::no_vat_text_en(treatment).unwrap_or_else(|| "without VAT".into())
+        module_sdk_ledger::vat::no_vat_text_en(treatment).unwrap_or_else(|| "without VAT".into())
     };
     format!(
         "Payment under invoice No. {} dated {}, {vat_part}",
@@ -201,24 +209,7 @@ impl PrintForm for Invoice {
             warehouse_of(ctx, doc)?.0
         };
         let due = due_date(ctx, doc)?;
-        let terms_uk = if due.is_empty() {
-            "Оплата цього рахунку означає згоду з умовами поставки товарів (надання послуг)."
-                .to_string()
-        } else {
-            format!(
-                "Рахунок підлягає оплаті до {due}. Оплата цього рахунку означає згоду з умовами \
-                 поставки товарів (надання послуг)."
-            )
-        };
-        let terms_en = if due.is_empty() {
-            "Payment of this invoice means acceptance of the terms of supply of the goods (services)."
-                .to_string()
-        } else {
-            format!(
-                "This invoice is payable by {due}. Payment of this invoice means acceptance of the \
-                 terms of supply of the goods (services)."
-            )
-        };
+        let (terms_uk, terms_en) = terms(&due);
         let treatment = crate::print::common::vat_treatment_of(ctx, doc)?;
         let rate = single_rate(&lines);
         let purpose = lang::lines(
@@ -284,6 +275,20 @@ impl PrintForm for Invoice {
     }
 }
 
+/// The terms under the table; `due` is the day to pay by, blank without one. (Ukrainian, English).
+fn terms(due: &str) -> (String, String) {
+    let (mut uk, mut en) = (String::new(), String::new());
+    if !due.is_empty() {
+        uk = format!("Рахунок підлягає оплаті до {due}. ");
+        en = format!("This invoice is payable by {due}. ");
+    }
+    uk.push_str("Оплата цього рахунку означає згоду з умовами поставки товарів (надання послуг).");
+    en.push_str(
+        "Payment of this invoice means acceptance of the terms of supply of the goods (services).",
+    );
+    (uk, en)
+}
+
 /// The text with its first letter capitalized (a row caption in the payment details).
 fn upper_first(text: &str) -> String {
     let mut chars = text.chars();
@@ -298,7 +303,7 @@ mod tests {
     use super::*;
 
     /// The payee in the «Реквізити для оплати» block, with the code of `label`.
-    fn payee(label: engine::print::PartyCode, code: &str) -> Party {
+    fn payee(label: module_sdk_ledger::print::PartyCode, code: &str) -> Party {
         Party {
             full_name: "Отримувач".into(),
             code: code.into(),
@@ -322,14 +327,14 @@ mod tests {
     /// the РНОКПП, while a legal entity keeps «Код за ЄДРПОУ».
     #[test]
     fn the_code_of_the_payee_is_captioned_by_its_register() {
-        let fop = payee(engine::print::PartyCode::Rnokpp, "1234567890");
+        let fop = payee(module_sdk_ledger::print::PartyCode::Rnokpp, "1234567890");
         assert_eq!(code_row(PrintLanguage::Uk, &fop), "РНОКПП");
         assert_eq!(code_row(PrintLanguage::En, &fop), "taxpayer ID (RNOKPP)");
         assert_eq!(
             code_row(PrintLanguage::UkEn, &fop),
             "РНОКПП / taxpayer ID (RNOKPP)"
         );
-        let legal = payee(engine::print::PartyCode::Edrpou, "12345678");
+        let legal = payee(module_sdk_ledger::print::PartyCode::Edrpou, "12345678");
         assert_eq!(code_row(PrintLanguage::Uk, &legal), "Код за ЄДРПОУ");
         assert_eq!(code_row(PrintLanguage::En, &legal), "EDRPOU code");
         assert_eq!(

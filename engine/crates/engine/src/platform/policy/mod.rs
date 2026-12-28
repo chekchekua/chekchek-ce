@@ -52,7 +52,7 @@ pub use section::{
 };
 
 use chrono::NaiveDate;
-use kernel::Id;
+use kernel::{Date, Id};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -234,6 +234,11 @@ pub struct PolicyOption {
     #[serde(skip)]
     #[schemars(skip)]
     pub profile_default: Option<ProfileDefault>,
+    /// The value the first policy of a new organization names
+    /// ([`NumberedOption::value_of_new`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub value_of_new: Option<Value>,
     /// A setting of the organization changes the amounts (`#[option(org_setting, amounts)]`):
     /// its finite values are justified like those of an element.
     #[serde(skip)]
@@ -279,6 +284,7 @@ impl PolicyOption {
     pub fn default_for(&self, facts: &dyn ProfileFacts) -> Option<Value> {
         self.profile_default
             .and_then(|d| (d.0)(facts))
+            .or_else(|| self.value_of_new.clone())
             .or_else(|| self.field.default.clone())
     }
 
@@ -445,7 +451,8 @@ pub struct PolicyClause {
     pub order_text: Option<String>,
     /// The organizations the clause applies to, by their profile ([`NumberedOption::applies`]); for
     /// the others the order prints it as «не застосовується», like a clause hidden by its
-    /// condition. Not a field of the form: the policy form shows the option to every organization.
+    /// condition. Not in the metadata, which are the same for every organization: `policy.get` names
+    /// the options that do not concern the one it is asked about, and the form leaves them out.
     #[serde(skip)]
     #[schemars(skip)]
     pub applies: Option<Visibility>,
@@ -461,6 +468,11 @@ pub struct PolicyClause {
     #[serde(skip)]
     #[schemars(skip)]
     pub describe: Option<DescribeValue>,
+    /// The method the program applies to an organization instead of the option
+    /// ([`NumberedOption::applied`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub applied: Option<AppliedMethod>,
 }
 
 impl PolicyClause {
@@ -523,6 +535,8 @@ pub struct NumberedOption {
     pub applies: Option<Visibility>,
     /// The value of the clause in words ([`NumberedOption::describe`]).
     pub describe: Option<DescribeValue>,
+    /// The method applied instead of the option ([`NumberedOption::applied`]).
+    pub applied: Option<AppliedMethod>,
     /// The wizard of a new organization asks for the option ([`NumberedOption::setup`]).
     pub setup: bool,
     /// A setting of the organization the reference appendix prints
@@ -530,6 +544,9 @@ pub struct NumberedOption {
     pub printed_in_appendix: bool,
     /// The typical value by the profile of a new organization ([`NumberedOption::default_by`]).
     pub profile_default: Option<ProfileDefault>,
+    /// The value the first policy of a new organization names
+    /// ([`NumberedOption::value_of_new`]).
+    pub value_of_new: Option<Value>,
     /// Whether an organization setting in an untyped section changes the amounts
     /// ([`NumberedOption::amounts`]; for a typed section, `OptionUse::Form::amounts`).
     pub amounts: Option<bool>,
@@ -569,6 +586,14 @@ impl NumberedOption {
         self
     }
 
+    /// The value the first policy of a new legal entity names, whoever creates the organization
+    /// (the wizard, the card), when it is not the default of the metadata: a record of an earlier
+    /// release without the option keeps reading that default, so its entries do not change.
+    pub fn value_of_new(mut self, value: Value) -> Self {
+        self.value_of_new = Some(value);
+        self
+    }
+
     /// A setting of the organization (not an element of the policy) that the reference appendix of
     /// the order prints: a condition of pay adopted by the enterprise (13.1–13.3) or a rule of the
     /// HR calculation (10.3–10.6). Without this, a setting is numbered but not printed, even in an
@@ -592,6 +617,14 @@ impl NumberedOption {
     /// (12.4).
     pub fn describe(mut self, describe: DescribeValue) -> Self {
         self.describe = Some(describe);
+        self
+    }
+
+    /// Makes the order state the method the program really applies to the organization, where another
+    /// module decides it instead of the option: the overheads of an enterprise with its own
+    /// production are allocated by the settings of its divisions (12.13).
+    pub fn applied(mut self, applied: AppliedMethod) -> Self {
+        self.applied = Some(applied);
         self
     }
 
@@ -663,9 +696,11 @@ impl FieldMeta {
             order_text: None,
             applies: None,
             describe: None,
+            applied: None,
             setup: false,
             printed_in_appendix: false,
             profile_default: None,
+            value_of_new: None,
             amounts: None,
         }
     }
@@ -695,6 +730,25 @@ impl std::fmt::Debug for DescribeValue {
         f.write_str("DescribeValue")
     }
 }
+
+/// The method the program applies to an organization on a date instead of the option of the clause
+/// ([`NumberedOption::applied`]), in words; `None` if the option decides.
+#[derive(Clone, Copy)]
+pub struct AppliedMethod(pub fn(&ReadCtx<'_>, &Id, Date) -> Result<Option<String>>);
+
+impl std::fmt::Debug for AppliedMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppliedMethod")
+    }
+}
+
+impl PartialEq for AppliedMethod {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for AppliedMethod {}
 
 impl PartialEq for DescribeValue {
     fn eq(&self, other: &Self) -> bool {
@@ -1147,6 +1201,7 @@ mod tests {
             group: None,
             group_label: None,
             profile_default: None,
+            value_of_new: None,
             amounts: None,
         };
         let options = [

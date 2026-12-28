@@ -112,7 +112,8 @@ mod tests {
     /// (non-fallback) rule in every balance sheet edition.
     #[test]
     fn every_balance_leaf_is_mapped_explicitly() {
-        let chart = engine::Chart::from_accounts(engine::accounts::chart_291());
+        let chart =
+            module_sdk_ledger::Chart::from_accounts(module_sdk_ledger::accounts::chart_291());
         for ed in crate::model::edition::all()
             .iter()
             .filter(|e| e.kind == crate::model::edition::FormKind::Balance)
@@ -139,7 +140,8 @@ mod tests {
     #[test]
     fn income_statement_covers_every_result_account_once() {
         use crate::model::edition::{LineKind, Rule};
-        let chart = engine::Chart::from_accounts(engine::accounts::chart_291());
+        let chart =
+            module_sdk_ledger::Chart::from_accounts(module_sdk_ledger::accounts::chart_291());
         for ed in crate::model::edition::all()
             .iter()
             .filter(|e| e.kind == crate::model::edition::FormKind::Income)

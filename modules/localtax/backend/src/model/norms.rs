@@ -7,22 +7,24 @@
 //! [`crate::model::water_rates`]): a norm that no module declares is not written (D11).
 
 use chrono::NaiveDate;
-use engine::norms::NUMBER as KD;
-use engine::norms::NormDef;
-use engine::norms::NormKind::{Amount as KA, Integer as KI};
-use engine::norms::keys::{Norm, NotInForce, Unset, def};
-use engine::norms::{NormChoice, NormVariant, NormVariants};
-use engine::prelude::*;
-use kernel::Year;
-use kernel::{Days, Exact, Percent};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::{Days, Exact, Percent};
+use module_sdk_ledger::norms::NUMBER as KD;
+use module_sdk_ledger::norms::NormDef;
+use module_sdk_ledger::norms::NormKind::{Amount as KA, Integer as KI};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::norms::keys::{Norm, NotInForce, Unset, def};
+use module_sdk_ledger::norms::{NormChoice, NormVariant, NormVariants};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::units::{PerTonne, SquareMeters, Tonnes};
 use crate::model::{eco_rates, water_rates};
-use kernel::Rounding;
+use module_sdk_ledger::kernel::Rounding;
 
 /// A norm of the module with its value type: the typed norm key (a number, read as the exact number
 /// of its version) and how that number reads into the module's type. `A` is what a date without a
-/// version means: with `engine::norms::keys::Unset` («не задано») reading is an error; with
+/// version means: with `module_sdk_ledger::norms::keys::Unset` («не задано») reading is an error;
+/// with
 /// `NotInForce` («норма не діє») reading returns `Option` and the code handles both branches.
 pub struct Key<T, A = Unset> {
     norm: Norm<Exact, A>,
@@ -118,7 +120,7 @@ impl<T> Rated<T> {
 fn missing(code: &str, date: NaiveDate) -> Error {
     Error::business(format!(
         "Норму «{code}» на {} не задано: додайте її версію в «Нормах законодавства»",
-        kernel::format_date_ua(date)
+        module_sdk_ledger::kernel::format_date_ua(date)
     ))
 }
 
@@ -392,6 +394,31 @@ pub const MPZ_MIN_PER_HA_ARABLE: Key<Exact, NotInForce> = Key::new(
     exact,
 )
 .or_not_in_force();
+/// The share of agricultural production, in percent, from which the paid taxes reduce the МПЗ in
+/// full (пп. 141.9.2, п. 297-1.3 ПКУ: «дорівнює або перевищує 75 відсотків»); below it, in
+/// proportion to the share.
+pub const MPZ_FULL_SHARE: Key<Percent, NotInForce> = Key::new(
+    def(
+        "localtax.mpz_full_share",
+        "Мінімальне податкове зобов'язання: частка сільськогосподарського товаровиробництва, від якої сплачені податки враховують повністю, % (пп. 141.9.2 ПКУ)",
+        KD,
+        None,
+    ),
+    percent,
+)
+.or_not_in_force();
+/// The part of the rent paid for agricultural land to legal entities, the state and communities
+/// that reduces the МПЗ, in percent (пп. 141.9.2, 141.9.3, ст. 297-1 ПКУ).
+pub const MPZ_LAND_RENT_PART: Key<Percent, NotInForce> = Key::new(
+    def(
+        "localtax.mpz_land_rent_part",
+        "Мінімальне податкове зобов'язання: частина орендної плати за землю юридичним особам, державі й громадам, яку враховують, % (пп. 141.9.2 ПКУ)",
+        KD,
+        None,
+    ),
+    percent,
+)
+.or_not_in_force();
 /// The environmental tax on CO₂, грн за 1 т (п. 243.4 ПКУ). «Не діє» before 01.01.2014 — as
 /// the lists of [`crate::model::eco_rates`] ([`crate::model::eco_rates::RATES_BEFORE_2014`]).
 pub const ECO_CO2_RATE: Key<PerTonne, NotInForce> = Key::new(
@@ -445,7 +472,7 @@ pub const TRANSPORT_CAR_AGE_YEARS: Norm<u32, NotInForce> = Norm::whole(def(
 pub const ANNUAL_DECLARATION_DEADLINE: Norm<String> = Norm::code_value(def(
     "localtax.annual_declaration_deadline",
     "Річна декларація юридичної особи з плати за землю — не пізніше цього дня року, ММ-ДД (п. 286.2 ПКУ)",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ));
 /// The last day (ММ-ДД) of the year for filing the annual returns of the property tax and the
@@ -458,7 +485,7 @@ pub const ANNUAL_DECLARATION_DEADLINE: Norm<String> = Norm::code_value(def(
 pub const PROPERTY_TRANSPORT_DECLARATION_DEADLINE: Norm<String, NotInForce> = Norm::code_value(def(
     "localtax.property_transport_declaration_deadline",
     "Річна декларація юридичної особи з податку на нерухоме майно, транспортного податку — останній день подання, ММ-ДД (пп. 266.7.5, 267.6.4 ПКУ)",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ))
 .or_not_in_force();
@@ -537,7 +564,7 @@ pub const TRANSPORT_OBJECT_RULE: NormChoice<TransportObjectRule, NotInForce> =
     NormChoice::new(def(
         "localtax.transport_object_rule",
         "Транспортний податок: як визначається об'єкт оподаткування (пп. 267.2.1 ПКУ)",
-        engine::norms::NormKind::Code,
+        module_sdk_ledger::norms::NormKind::Code,
         None,
     ))
     .or_not_in_force();
@@ -557,8 +584,8 @@ pub const TRANSPORT_ENGINE_CC_MIN: Norm<u32, NotInForce> = Norm::whole(def(
 
 /// The descriptions of the parameters of [`Key`] and [`Limit`] (`m.norms`: `norms.list`, the
 /// check of `norms.versions.set` — a non-negative number; the amounts in hryvnias to the kopeck).
-pub const NORM_DEFS: &[NormDef] = &engine::norms::in_group(
-    engine::norms::NormGroup::LocalTaxes,
+pub const NORM_DEFS: &[NormDef] = &module_sdk_ledger::norms::in_group(
+    module_sdk_ledger::norms::NormGroup::LocalTaxes,
     [
         NGO_INDEX.def(),
         TRANSPORT_RATE.def(),
@@ -579,6 +606,8 @@ pub const NORM_DEFS: &[NormDef] = &engine::norms::in_group(
         MPZ_MIN_PER_HA.def(),
         MPZ_MIN_PER_HA_ARABLE.def(),
         MPZ_ARABLE_SHARE.def(),
+        MPZ_FULL_SHARE.def(),
+        MPZ_LAND_RENT_PART.def(),
         ECO_CO2_RATE.def(),
         ECO_CO2_THRESHOLD.def(),
         WATER_OVERLIMIT_MULT.def(),
@@ -642,7 +671,7 @@ pub fn percent_text(v: Percent) -> String {
 /// calculated from it: an exact value with the digits of the parameter (the return prints it, к. 15
 /// J0312208).
 pub fn min_wage_jan1(ctx: &dyn PostingReads, year: Year) -> Result<Exact> {
-    let min_wage = engine::norms::keys::MIN_WAGE;
+    let min_wage = keys::MIN_WAGE;
     let date = jan1(year);
     min_wage
         .version(ctx, date)?

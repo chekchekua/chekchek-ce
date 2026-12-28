@@ -2,10 +2,10 @@
 //! modules. They write `vat_events` and GL entries the way the spec prescribes:
 //!
 //! * `test_sale` — goods at prices including VAT: Dt 361 Ct 702 (gross) and VAT by the first-event
-//!   scheme (`engine::vat::liability`): the part of the VAT covered by the advance open before the
-//!   sale Dt 702 Ct 643, the rest Dt 702 Ct 641 (ПДВ); `vat_events` out/shipment per row. The open
-//!   advance is the cover of the contract in `vat_events` (payments − shipments + returns) just
-//!   before the document — the doubles post no `settlements`;
+//!   scheme (`module_sdk_ledger::vat::liability`): the part of the VAT covered by the advance open
+//!   before the sale Dt 702 Ct 643, the rest Dt 702 Ct 641 (ПДВ); `vat_events` out/shipment per
+//!   row. The open advance is the cover of the contract in `vat_events` (payments − shipments +
+//!   returns) just before the document — the doubles post no `settlements`;
 //! * `test_return` — Dt 704 Ct 361 (gross), Dt 643 Ct 704 (VAT), `vat_events` out/return;
 //! * `test_receipt` — customer payment Dt 311 Ct 681 (or a refund Dt 681 Ct 311 with
 //!   `refund = true`), `vat_events` out/payment (expense for a refund); the part of a payment that
@@ -17,7 +17,7 @@
 //! * catalog `bank_account` with `kind` = `current` / `vat` (СЕА ПДВ);
 //! * register `trade.customs_vat` and `test_customs` — a customs declaration (VAT base and VAT by
 //!   rate, and Dt 641 (ПДВ) Ct 377, as `mod-trade` writes them), read through a test provider of
-//!   the port `engine::ports::ImportVat` ([`TestCustoms`]);
+//!   the port `module_sdk_ledger::ports::ImportVat` ([`TestCustoms`]);
 //! * `test_special` — an event `min_base` (п. 188.1) or `conditional` (п. 198.5) with its entry Dt
 //!   949 / 947 Ct 641 (ПДВ), as `mod-trade` / `mod-inventory` write them;
 //! * `test_export_sale` — an export sale in a foreign currency: rows in the currency, the hryvnia
@@ -35,13 +35,19 @@
     reason = "shared by the files of this test binary; each uses a part of it"
 )]
 
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, TestFields, amount, date};
 use mod_vat::VatModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, TestFields, amount, date};
 
 /// The `test` section of the retail module double: the grouping of type 11 daily tax invoices
 /// (`retail.taxInvoiceGrouping` of the real module), not shown on the policy form.
-#[derive(engine::typed::DocFields, engine::policy::PolicySection, Debug, Clone, PartialEq)]
+#[derive(
+    module_sdk_ledger::typed::DocFields,
+    module_sdk_ledger::policy::PolicySection,
+    Debug,
+    Clone,
+    PartialEq,
+)]
 #[policy(section = "test")]
 struct TestRetailPolicy {
     #[field(label = "Зведені податкові накладні роздрібної торгівлі (тип 11)")]
@@ -53,7 +59,7 @@ struct TestRetailPolicy {
 }
 
 /// Grouping values of the double.
-#[derive(engine::typed::FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(module_sdk_ledger::typed::FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
 enum TestGrouping {
     #[value(code = "DAY_ORG", label = "Одна на день по підприємству")]
     DayOrg,
@@ -64,8 +70,8 @@ enum TestGrouping {
 }
 
 /// The VAT rates of the fixtures (the core's built-in list on a test date).
-fn vr() -> engine::vat::VatRates {
-    engine::testing::vat_rates_on(kernel::date!(2026, 1, 1))
+fn vr() -> module_sdk_ledger::vat::VatRates {
+    module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1))
 }
 
 /// The basis points of a rate code by the built-in list of the rates.
@@ -90,7 +96,7 @@ fn goods_table() -> TableMeta {
 
 /// Recalc of test goods: amount (gross) = price × qty, VAT = gross × r / (1 + r); totals
 /// `total` and `vat`.
-fn recalc_goods(_ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+fn recalc_goods(_ctx: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
     let mut total = Amount::ZERO;
     let mut total_vat = Amount::ZERO;
     for row in doc.rows_mut("goods") {
@@ -112,46 +118,44 @@ fn recalc_goods(_ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Resu
 }
 
 /// The supply lines of the test Z-report, as the retail module gives them
-/// (`RetailSalesReport::supply_lines`, `engine::vat::daily_invoice`): for every rate, the goods at
-/// the receipt price less the same-day returns, with the VAT the posting booked (the VAT of the
-/// sales rows less that of the same-day returns); a return of an earlier day is a quantity-change
-/// line dated with the day of the sale.
+/// (`RetailSalesReport::supply_lines`, `module_sdk_ledger::vat::daily_invoice`): for every rate,
+/// the goods at the receipt price less the same-day returns, with the VAT the posting booked (the
+/// VAT of the sales rows less that of the same-day returns); a return of an earlier day is a
+/// quantity-change line dated with the day of the sale.
 fn z_supply_lines(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-) -> Result<Vec<engine::vat::supply::SupplyLine>> {
-    use engine::typed::TypedRow as _;
-    use engine::vat::daily_invoice::{DayCheck, day_invoice_lines};
-    use engine::vat::supply::{LineChange, SupplyLine};
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+) -> Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+    use module_sdk_ledger::typed::TypedRow as _;
+    use module_sdk_ledger::vat::daily_invoice::{DayCheck, day_invoice_lines};
+    use module_sdk_ledger::vat::supply::{LineChange, SupplyLine};
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let line = |item: Id,
-                qty: kernel::Qty,
-                net_price: Option<kernel::Price>,
+                qty: module_sdk_ledger::kernel::Qty,
+                net_price: Option<module_sdk_ledger::kernel::Price>,
                 gross: Amount,
                 vat: Amount,
                 rate: &str,
                 change: LineChange,
-                date: Option<kernel::Date>|
+                date: Option<module_sdk_ledger::kernel::Date>|
      -> Result<SupplyLine> {
         let card = ctx
             .catalog_item_opt(&item)?
             .ok_or_else(|| Error::business("Немає номенклатури рядка Z-звіту"))?;
-        let f = engine::core_catalogs::ItemData::F;
+        let f = module_sdk_ledger::core_catalogs::ItemData::F;
         Ok(SupplyLine {
             table: String::new(),
             row: 0,
             item: Some(item),
             description: card.name.clone(),
-            code: engine::vat::supply::item_code(&card)?,
-            service: card.data.read(f.kind)? == Some(engine::core_catalogs::ItemKind::Service),
+            code: module_sdk_ledger::vat::supply::item_code(&card)?,
+            service: card.data.read(f.kind)?
+                == Some(module_sdk_ledger::core_catalogs::ItemKind::Service),
             unit: card.data.read(f.unit)?.map(|u| u.id()),
             qty,
             net_price,
-            weight: kernel::Exact::from(gross),
+            weight: module_sdk_ledger::kernel::Exact::from(gross),
             rate: rate.to_string(),
-            unit_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-            returned_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-            unit_codes_confirmed: false,
             change,
             free: false,
             date,
@@ -227,7 +231,7 @@ fn z_supply_lines(
     }
     let mut day = Vec::new();
     for (code, checks, vat) in by_rate {
-        let rate = engine::vat::VatRate::parse(&code)
+        let rate = module_sdk_ledger::vat::VatRate::parse(&code)
             .ok_or_else(|| Error::business(format!("Невідома ставка {code}")))?;
         for d in day_invoice_lines(&rates, rate, &checks, vat) {
             day.push(line(
@@ -265,13 +269,17 @@ fn subs643(
     ctx: &dyn PostingReads,
     cp: Id,
     contract: Option<Id>,
-    kind: engine::vat::Kind643,
+    kind: module_sdk_ledger::vat::Kind643,
 ) -> Result<[String; 3]> {
     let [a, b] = subs(cp, contract);
-    Ok([a, b, engine::vat::balance_kind::kind_id(ctx, kind)?])
+    Ok([
+        a,
+        b,
+        module_sdk_ledger::vat::balance_kind::kind_id(ctx, kind)?,
+    ])
 }
 
-/// The first-event cover of the contract before the document (`engine::vat::cover`): its
+/// The first-event cover of the contract before the document (`module_sdk_ledger::vat::cover`): its
 /// advance is the one whose VAT is on 643 (a return of paid goods leaves the seller's debt, not
 /// an advance).
 fn open_cover(
@@ -280,9 +288,9 @@ fn open_cover(
     cp: Id,
     contract: Option<Id>,
     before: MomentBound,
-) -> Result<engine::vat::cover::Cover> {
+) -> Result<module_sdk_ledger::vat::cover::Cover> {
     // The documents of the test name no invoice for payment: the contract key.
-    engine::vat::cover::walk(
+    module_sdk_ledger::vat::cover::walk(
         ctx,
         org,
         "OUT",
@@ -307,7 +315,7 @@ fn event(direction: &str, kind: &str, cp: Id, contract: Option<Id>, receipt: boo
 fn header_fields(meta: DocumentTypeMeta) -> DocumentTypeMeta {
     meta.field(
         FieldMeta::reference("counterparty", "Контрагент", "counterparty")
-            .party(engine::meta::PartyMeta::default().settles())
+            .party(module_sdk_ledger::meta::PartyMeta::default().settles())
             .required(),
     )
     .field(FieldMeta::reference("contract", "Договір", "contract"))
@@ -325,7 +333,7 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
             ))
             // A sale to a customer, as `mod-trade` declares it: the generator takes advance invoice
             // rows from a payment's base document only if it is such a document.
-            .capability(Cap::Supply(engine::settlements::Side::Customer))
+            .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Customer))
             .table(goods_table()),
             |ctx, doc| {
                 let (cp, contract) = header_ids(doc)?;
@@ -351,13 +359,13 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                 }
                 let lines: Vec<(&str, Amount, Amount)> =
                     lines.iter().map(|(r, g, v)| (r.as_str(), *g, *v)).collect();
-                let covered = engine::vat::liability::covered_by_advance_lines(
+                let covered = module_sdk_ledger::vat::liability::covered_by_advance_lines(
                     &vr(),
                     &lines,
-                    kernel::CurAmount::uah(advance.min_of(total)),
-                    kernel::CurAmount::uah(total),
+                    module_sdk_ledger::kernel::CurAmount::uah(advance.min_of(total)),
+                    module_sdk_ledger::kernel::CurAmount::uah(total),
                 )?;
-                let tax = engine::vat::liability::vat_tax_id(ctx)?;
+                let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
                 for (i, row) in doc.rows("goods").iter().enumerate() {
                     let item = row.req_id("item", "Номенклатура")?;
                     let gross = row.get_amount("amount")?;
@@ -367,10 +375,15 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                             .dr_subs(subs(cp, contract))
                             .cr_subs([item]),
                     );
-                    for e in engine::vat::liability::supply(
+                    for e in module_sdk_ledger::vat::liability::supply(
                         GlEntry::new("702", "643", vat)
                             .dr_subs([item])
-                            .cr_subs(subs643(ctx, cp, contract, engine::vat::Kind643::Advance)?),
+                            .cr_subs(subs643(
+                                ctx,
+                                cp,
+                                contract,
+                                module_sdk_ledger::vat::Kind643::Advance,
+                            )?),
                         covered[i],
                         tax.as_deref(),
                     ) {
@@ -418,7 +431,7 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                                 ctx,
                                 cp,
                                 contract,
-                                engine::vat::Kind643::PendingAdjustment,
+                                module_sdk_ledger::vat::Kind643::PendingAdjustment,
                             )?)
                             .cr_subs([item]),
                     );
@@ -471,10 +484,10 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                     let before = cover.advance();
                     cover.pay(gross);
                     let after = cover.advance();
-                    let tax = engine::vat::liability::vat_tax_id(ctx)?;
-                    if let Some(e) = engine::vat::liability::advance(
-                        subs643(ctx, cp, contract, engine::vat::Kind643::Advance)?,
-                        engine::vat::liability::advance_part_vat(
+                    let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
+                    if let Some(e) = module_sdk_ledger::vat::liability::advance(
+                        subs643(ctx, cp, contract, module_sdk_ledger::vat::Kind643::Advance)?,
+                        module_sdk_ledger::vat::liability::advance_part_vat(
                             &vr(),
                             vat,
                             after - before,
@@ -489,7 +502,7 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                 } else if let Some(contract_id) = contract {
                     // The VAT of the refunded advance waits for the adjustment as «зменшення», as
                     // `mod-cash` books it (`liability::refund_decrease`).
-                    use engine::vat::{Kind643, balance_kind};
+                    use module_sdk_ledger::vat::{Kind643, balance_kind};
                     let before = MomentBound::Before(doc.moment());
                     let held = balance_kind::kind_balance(
                         ctx,
@@ -499,10 +512,14 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
                         Kind643::Advance,
                         before,
                     )?;
-                    let (decrease, whole) = engine::vat::liability::refund_decrease(
+                    let (decrease, whole) = module_sdk_ledger::vat::liability::refund_decrease(
                         ctx,
                         &doc.org,
-                        (&cp, &contract_id, engine::settlements::DealKey::Contract),
+                        (
+                            &cp,
+                            &contract_id,
+                            module_sdk_ledger::settlements::DealKey::Contract,
+                        ),
                         before,
                         gross,
                     )?;
@@ -586,7 +603,7 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
             ))
             .field(
                 FieldMeta::document_ref("receipt", "Надходження", "test_purchase")
-                    .link(engine::links::LinkKind::TaxDocument),
+                    .link(module_sdk_ledger::links::LinkKind::TaxDocument),
             )
             .table(goods_table()),
             |ctx, doc| {
@@ -653,17 +670,18 @@ fn register_test_types(m: &mut ModuleBuilder<'_>) {
     );
 }
 
-/// The provider of `engine::ports::ImportVat` over the test register `trade.customs_vat`.
+/// The provider of `module_sdk_ledger::ports::ImportVat` over the test register
+/// `trade.customs_vat`.
 pub struct TestCustoms;
 
-impl engine::ports::ImportVat for TestCustoms {
+impl module_sdk_ledger::ports::ImportVat for TestCustoms {
     fn movements(
         &self,
         ctx: &dyn PostingReads,
         org: &Id,
         from: Option<Date>,
         to: Date,
-    ) -> Result<Vec<engine::ports::ImportVatMove>> {
+    ) -> Result<Vec<module_sdk_ledger::ports::ImportVatMove>> {
         let mut q =
             MovementQuery::new("trade.customs_vat", *org).through(MomentBound::end_of_day(to));
         if let Some(from) = from {
@@ -678,7 +696,7 @@ impl engine::ports::ImportVat for TestCustoms {
                 } else {
                     Decimal::ONE
                 };
-                engine::ports::ImportVatMove {
+                module_sdk_ledger::ports::ImportVatMove {
                     recorder: m.recorder_id,
                     date: m.moment.date,
                     rate: m.row.dim("rate").unwrap_or_default().to_string(),
@@ -689,13 +707,17 @@ impl engine::ports::ImportVat for TestCustoms {
             .collect())
     }
 
-    fn first_date(&self, ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Option<Date>> {
+    fn first_date(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+    ) -> Result<Option<Date>> {
         ctx.first_movement_date("trade.customs_vat", org)
     }
 }
 
 fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<dyn engine::ports::ImportVat>(TestCustoms);
+    m.contribute::<dyn module_sdk_ledger::ports::ImportVat>(TestCustoms);
     m.register(
         RegisterDef::turnover("trade.customs_vat", "ПДВ за митними деклараціями (тест)")
             .dim("rate", "Ставка", None)
@@ -728,7 +750,7 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
         DocumentTypeMeta::new("test_special", "Подія ПДВ (тест)", "Події", "test")
             .field(
                 FieldMeta::reference("counterparty", "Контрагент", "counterparty")
-                    .party(engine::meta::PartyMeta::default().settles()),
+                    .party(module_sdk_ledger::meta::PartyMeta::default().settles()),
             )
             .field(FieldMeta::reference("contract", "Договір", "contract"))
             .field(FieldMeta::string("event", "Подія"))
@@ -739,7 +761,7 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
             let cp = doc.header.get_id("counterparty")?;
             let contract = doc.header.get_id("contract")?;
             let event = doc.header.get_str("event").unwrap();
-            let tax = engine::vat::liability::vat_tax_id(ctx)?;
+            let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
             let rate = match doc.header.get_str("rate").unwrap() {
                 r if r.is_empty() => "20".to_string(),
                 r => r,
@@ -749,7 +771,7 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
             let account = if event == "MIN_BASE" { "949" } else { "947" };
             let mut set = MovementSet::new();
             // This VAT is never offset against an advance: it goes straight to 641 (ПДВ).
-            set.entry(engine::vat::liability::direct(
+            set.entry(module_sdk_ledger::vat::liability::direct(
                 GlEntry::new(account, "643", vat)
                     .cr_subs([cp, contract].map(|v| v.map(|i| i.to_string()).unwrap_or_default())),
                 tax.as_deref(),
@@ -836,9 +858,9 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
                     set.entry(GlEntry::new("301", "702", gross));
                     if !vat.is_zero() {
                         // A retail sale is never offset against an advance: Кт 641.
-                        set.entry(engine::vat::liability::direct(
+                        set.entry(module_sdk_ledger::vat::liability::direct(
                             GlEntry::new("702", "643", vat).cr_subs(subs(cp, contract)),
-                            engine::vat::liability::vat_tax_id(ctx)?.as_deref(),
+                            module_sdk_ledger::vat::liability::vat_tax_id(ctx)?.as_deref(),
                         ));
                     }
                     for kind in ["SHIPMENT", "PAYMENT"] {
@@ -865,7 +887,7 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
                         ctx,
                         cp,
                         contract,
-                        engine::vat::Kind643::PendingAdjustment,
+                        module_sdk_ledger::vat::Kind643::PendingAdjustment,
                     )?));
                     set.movement(
                         event("OUT", "RETURN", cp, contract, true)
@@ -888,9 +910,9 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
         .with_recalc(recalc_goods),
     );
     // The grouping of a Z-report's daily tax invoice, which the retail module takes from its option
-    // `retail.taxInvoiceGrouping` (`engine::vat::daily_invoice`); the double keeps the option in
-    // the section of the test registration module, `test` (D03).
-    let group: engine::vat::DailyGroup = |policy, z| {
+    // `retail.taxInvoiceGrouping` (`module_sdk_ledger::vat::daily_invoice`); the double keeps the
+    // option in the section of the test registration module, `test` (D03).
+    let group: module_sdk_ledger::vat::DailyGroup = |policy, z| {
         let grouping = policy.section::<TestRetailPolicy>()?.tax_invoice_grouping;
         Ok(match grouping {
             Some(TestGrouping::DayStore) => z.header.get_str("store").unwrap(),
@@ -899,19 +921,19 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
         })
     };
     // And declares the key, as the retail module does (PK1: an undeclared key is refused).
-    m.policy(engine::app::Policy::typed::<TestRetailPolicy>(|_, f| {
-        f.into()
-    }));
-    engine::document_kind!(RetailSalesReport = "retail.sales_report");
-    m.contribute::<engine::vat::DailyInvoiceGroups>(
-        engine::app::ByDocType::of::<RetailSalesReport>(group),
+    m.policy(module_sdk_ledger::app::Policy::typed::<TestRetailPolicy>(
+        |_, f| f.into(),
+    ));
+    module_sdk_ledger::document_kind!(RetailSalesReport = "retail.sales_report");
+    m.contribute::<module_sdk_ledger::vat::DailyInvoiceGroups>(
+        module_sdk_ledger::app::ByDocType::of::<RetailSalesReport>(group),
     );
     // Also gives the supply lines, as the retail module does (the type 11 tax invoice takes its
     // rows from them).
-    let lines: engine::vat::supply::SupplyLinesFn = z_supply_lines;
-    m.contribute::<engine::vat::supply::SupplyLinesOf>(engine::app::ByDocType::of::<
-        RetailSalesReport,
-    >(lines));
+    let lines: module_sdk_ledger::vat::supply::SupplyLinesFn = z_supply_lines;
+    m.contribute::<module_sdk_ledger::vat::supply::SupplyLinesOf>(
+        module_sdk_ledger::app::ByDocType::of::<RetailSalesReport>(lines),
+    );
     m.document(
         FnDocument::new(
             header_fields(DocumentTypeMeta::new(
@@ -920,8 +942,10 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
                 "Надходження",
                 "test",
             ))
-            .capability(Cap::Supply(engine::settlements::Side::Supplier))
-            .capability(Cap::VatFirstEvent(engine::settlements::Side::Supplier))
+            .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Supplier))
+            .capability(Cap::VatFirstEvent(
+                module_sdk_ledger::settlements::Side::Supplier,
+            ))
             .capability(Cap::GoodsReceipt)
             .table(TableMeta::new(
                 "services",
@@ -936,11 +960,13 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
             |ctx, doc| {
                 let (cp, contract) = header_ids(doc)?;
                 let currency = mod_vat::invoices::documents::contract_currency(ctx, contract)?;
-                let code = kernel::Currency::parse(&currency).expect("a currency of ISO 4217");
-                let rate = kernel::FxRate::entered(code, ctx.rate(&currency)?).expect("a rate");
+                let code = module_sdk_ledger::kernel::Currency::parse(&currency)
+                    .expect("a currency of ISO 4217");
+                let rate = module_sdk_ledger::kernel::FxRate::entered(code, ctx.rate(&currency)?)
+                    .expect("a rate");
                 let mut set = MovementSet::new();
                 for row in doc.rows("services") {
-                    let uah = rate.convert(kernel::CurAmount::new(
+                    let uah = rate.convert(module_sdk_ledger::kernel::CurAmount::new(
                         row.get_price("price")? * row.get_qty("qty")?,
                         code,
                     ))?;
@@ -966,7 +992,7 @@ fn register_behaviour_doubles(m: &mut ModuleBuilder<'_>) {
 /// A test application with the regulated reports module (journal of submissions).
 pub fn regforms_app_on(today: &str) -> TestApp {
     TestApp::builder()
-        .platform(regforms::RegformsModule)
+        .platform(module_sdk_ledger::xml::RegformsModule)
         .module(VatModule)
         .configure(register_test_types)
         .today(date(today))
@@ -1011,8 +1037,8 @@ pub fn app_with(today: &str, extra: impl Fn(&mut ModuleBuilder<'_>)) -> TestApp 
 pub fn print_app_on(today: &str) -> TestApp {
     // Includes `regforms`: the printed tax invoice form is compared with its ЄРПН file.
     TestApp::builder()
-        .platform(print::PrintModule)
-        .platform(regforms::RegformsModule)
+        .platform(module_sdk_ledger::print::PrintModule)
+        .platform(module_sdk_ledger::xml::RegformsModule)
         .module(VatModule)
         .configure(register_test_types)
         .today(date(today))
@@ -1036,9 +1062,13 @@ impl World {
     pub fn with_app(mut t: TestApp) -> World {
         let org = t.org("ТОВ «Приклад»");
         let buyer = vat_payer(&mut t, "ТОВ «Покупець»", "40000101", "400001010001");
-        let sale = t.contract(org, engine::typed::Ref::new(buyer), "SALE");
+        let sale = t.contract(org, module_sdk_ledger::typed::Ref::new(buyer), "SALE");
         let supplier = vat_payer(&mut t, "ТОВ «Постачальник»", "40000202", "400002020002");
-        let purchase = t.contract(org, engine::typed::Ref::new(supplier), "PURCHASE");
+        let purchase = t.contract(
+            org,
+            module_sdk_ledger::typed::Ref::new(supplier),
+            "PURCHASE",
+        );
         let sugar = t.goods("Цукор");
         let unit = t.unit("pcs");
         let coffee = t.catalog(

@@ -98,14 +98,17 @@ final class ScreenEditTarget {
     },
   );
 
-  /// `document` or `catalogItem` (`ScreenObject.kind`).
+  /// `document`, `catalogItem` or `report` (`ScreenObject.kind`). A report
+  /// takes changes only in a builder, where the paths are its settings
+  /// (`spec`, `from`, `to`), each replaced as a whole.
   final String kind;
 
-  /// The document type, the code of the catalog (`ScreenObject.type`).
+  /// The document type, the code of the catalog or of the report
+  /// (`ScreenObject.type`).
   final String type;
 
   /// `ScreenObject.id`: a new document has the id of its draft. A new catalog
-  /// element has none, and then the kind, the type and the stamp identify the
+  /// element and a report have none, and then the kind, the type and the stamp identify the
   /// form.
   final String? id;
 
@@ -121,8 +124,7 @@ enum ScreenEditOp {
   /// Add a row at the end of a table part.
   addRow,
 
-  /// Remove a row: not in the first version, always refused
-  /// ([ScreenEditCode.rowDeleteUnsupported]).
+  /// Removes a row of a table part, as Del does.
   removeRow;
 
   static ScreenEditOp? of(Object? wire) =>
@@ -135,7 +137,9 @@ final class ScreenEdit {
 
   /// Puts [value] at [path]: a header field (`counterparty`, also
   /// `header.counterparty`), a detail (`date`, `number`, `comment`) or a cell
-  /// (`goods[1].qty`, the index counted from 0). The value is as the form body
+  /// (`goods[1].qty`, the index counted from 0); in the card of a catalog item
+  /// a field (`edrpou`, also `data.edrpou`), `code`, `name` or a cell
+  /// (`data.bankAccounts[0].iban`). The value is as the form body
   /// keeps it: an item id as text, a number as text or number, a date
   /// `YYYY-MM-DD`, `null` for empty. Never an item name: the client asks the
   /// server for it.
@@ -148,7 +152,8 @@ final class ScreenEdit {
   ScreenEdit.addRow(String table, JsonMap values)
     : this._(ScreenEditOp.addRow, table, values);
 
-  /// Removes the row [row] of [table]: refused in the first version.
+  /// Removes the row [row] of [table]. The rows below it move up, and later
+  /// changes address them by their new index.
   ScreenEdit.removeRow(String table, int row)
     : this._(ScreenEditOp.removeRow, '$table[$row]', null);
 
@@ -218,7 +223,8 @@ final class ScreenEdits {
   /// `ScreenObject.stamp` of the moment the form was read.
   final String stamp;
 
-  /// In order: an added row is reached by the changes after it.
+  /// In order: an added row is reached by the changes after it, and a removed
+  /// row shifts those below it for them.
   final List<ScreenEdit> edits;
 
   /// Who fills the form, as the module names it for the strip over the form
@@ -243,7 +249,7 @@ final class ScreenEdits {
 typedef ScreenEditPath = ({String? table, int? row, String? field});
 
 final _pathPattern = RegExp(
-  r'^(?:header\.)?([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\](?:\.([A-Za-z_][A-Za-z0-9_]*))?)?$',
+  r'^(?:header\.|data\.)?([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\](?:\.([A-Za-z_][A-Za-z0-9_]*))?)?$',
 );
 
 /// The [ScreenEditPath] of [path]; `null` if it is not a form path.
@@ -269,7 +275,8 @@ enum ScreenEditCode {
   /// saved right now.
   changed,
 
-  /// The document is posted, marked for deletion or open for viewing only
+  /// The document is posted, the document or the item is marked for deletion or
+  /// open for viewing only
   /// (no right to change it, a closed period, a service document).
   notEditable,
 
@@ -282,9 +289,6 @@ enum ScreenEditCode {
   /// A value of the wrong shape, or one the server did not take in the
   /// recalculation.
   invalidValue,
-
-  /// Removing rows: not in the first version.
-  rowDeleteUnsupported,
 
   /// The reference does not pass the choice filter of its field (a contract
   /// of another counterparty, a subconto of another kind).

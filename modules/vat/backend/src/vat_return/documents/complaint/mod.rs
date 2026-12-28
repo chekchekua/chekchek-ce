@@ -47,17 +47,23 @@ pub use model::{Complaint, ComplaintHeader, ComplaintKind, ComplaintRow, Complai
 use std::collections::BTreeMap;
 
 use chrono::Duration;
-use engine::ModuleBuilder;
-use engine::core_catalogs::CounterpartyData;
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocInvariants, FieldSet, Kind, Ref, TableId, TypedRow,
+};
 
+use crate::domain::rows::sums_by_rate;
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::incoming_tax_invoice::{
     self, IncomingTaxInvoiceHeader, RegistrationState,
 };
+use crate::invoices::documents::numbering::serial_of;
+use crate::invoices::documents::rows::ROWS;
+use crate::invoices::documents::tax_adjustment::{TaxAdjustmentHeader, is_increase};
 use crate::invoices::documents::{INCOMING, TAX_ADJUSTMENT};
 use crate::invoices::queries::first_event::{self, Direction};
 use crate::invoices::registers::erpn::{self, Submitted};
@@ -92,7 +98,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// `None` means the right has no term: before 01.01.2014 (Закон № 657-VII), п. 201.10 gave the
 /// buyer the right to attach the application to the return with no term in days.
 pub fn last_day_of_right(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     deadline: Date,
 ) -> Result<Option<Date>> {
@@ -101,12 +107,16 @@ pub fn last_day_of_right(
 
 /// Returns the date 365 days (the norm on `date`) after the filing deadline of `org`'s return for
 /// the reporting period that holds `date`.
-fn right_from(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Option<Date>> {
+fn right_from(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    date: Date,
+) -> Result<Option<Date>> {
     let Some(days) = crate::model::norms::COMPLAINT_DAYS.on(ctx, date)? else {
         return Ok(None);
     };
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    let period = engine::tax_profile::vat_return_period_holding(ctx, org, date)?;
+    let cal = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
+    let period = module_sdk_ledger::tax_profile::vat_return_period_holding(ctx, org, date)?;
     Ok(Some(
         period.filing_deadline(&cal)? + Duration::days(days.get()),
     ))
@@ -116,7 +126,7 @@ fn right_from(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Op
 /// reading). An application dated after it but by [`last_day_of_right`] is accepted with a warning.
 /// `None` if there is no term on the date (before 01.01.2014).
 pub fn last_day_by_document_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<Option<Date>> {
@@ -128,7 +138,7 @@ pub fn last_day_by_document_month(
 /// п. 201.10, п. 89 підрозд. 2 розд. XX ПКУ), that is, from the date it was sent to the buyer. For
 /// a tax invoice or any other adjustment, it is the п. 201.10 deadline for its date.
 pub fn registration_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     kind: Option<ComplaintKind>,
     date: Date,
     source: Option<Id>,
@@ -138,7 +148,7 @@ pub fn registration_deadline(
         && let Some(id) = source
         && let Some(d) = ctx.document_opt(&id)?
         && d.doc_type == TAX_ADJUSTMENT
-        && !is_increase(&d)
+        && !is_increase(&d)?
         && let Some(rec) = erpn::submission(ctx, &id)?
         && crate::invoices::registers::erpn::simulator::buyer_registers(ctx, &d)?
     {
@@ -160,13 +170,6 @@ pub struct Candidate {
     pub source: Id,
 }
 
-/// Whether an issued adjustment increases the liabilities ([`crate::invoices::documents::tax_adjustment::effect`]).
-fn is_increase(adj: &Document) -> bool {
-    // saturate: an adjustment whose effect cannot be determined (a draft without a kind) is not an
-    // increase
-    crate::invoices::documents::tax_adjustment::is_increase(adj).unwrap_or(false)
-}
-
 fn row_of(c: &Candidate, ipn: String) -> Row {
     let f = ComplaintRow::F;
     let mut r = Row::new();
@@ -185,21 +188,21 @@ fn row_of(c: &Candidate, ipn: String) -> Row {
     set(
         &mut r,
         f.source_document,
-        engine::typed::Link::new(c.source),
+        module_sdk_ledger::typed::Link::new(c.source),
     );
     r
 }
 
 /// Sets a field of a row to the stored form of `value`.
-fn set<T: engine::typed::FieldValue>(
+fn set<T: module_sdk_ledger::typed::FieldValue>(
     row: &mut Row,
-    field: engine::typed::FieldId<T, impl Sized>,
+    field: module_sdk_ledger::typed::FieldId<T, impl Sized>,
     value: T,
 ) {
     crate::invoices::documents::rows::set(row, field, value);
 }
 
-fn ipn_of(ctx: &dyn engine::BoundedReads, cp: Option<Id>) -> Result<String> {
+fn ipn_of(ctx: &dyn module_sdk_ledger::BoundedReads, cp: Option<Id>) -> Result<String> {
     Ok(match cp {
         Some(id) => match ctx.catalog_item_opt(&id)? {
             Some(i) => i
@@ -339,23 +342,55 @@ pub fn candidates(
     except: &AnyDocRef,
 ) -> Result<Vec<Candidate>> {
     let claimed = already_claimed(ctx, org, except)?;
-    let in_right = |deadline: Date| -> Result<bool> {
-        Ok(last_day_of_right(ctx, org, deadline)?.is_none_or(|last| on <= last))
-    };
-    let mut out: Vec<Candidate> = Vec::new();
+    let mut out = purchases_without_invoice(ctx, org, on, except)?;
+    for d in posted_through(ctx, org, INCOMING, on)? {
+        if !claimed.contains(&d.id) {
+            out.extend(registered_late(ctx, org, on, &d)?);
+        }
+    }
+    for d in posted_through(ctx, org, TAX_ADJUSTMENT, on)? {
+        if !claimed.contains(&d.id) {
+            out.extend(unregistered_by_buyer(ctx, org, on, &d)?);
+        }
+    }
+    out.sort_by_key(|c| c.date);
+    Ok(out)
+}
+
+fn posted_through(ctx: &ReadCtx<'_>, org: &Id, doc_type: &str, to: Date) -> Result<Vec<Document>> {
+    ctx.all_documents(&DocFilter {
+        org: Some(*org),
+        types: Some(vec![doc_type.into()]),
+        to: Some(to),
+        status: Some(DocStatus::Posted),
+        include_deleted: Some(false),
+        ascending: true,
+        ..Default::default()
+    })
+}
+
+/// Whether the right to complain about a registration due on `deadline` still stands on `on`.
+fn right_stands(ctx: &ReadCtx<'_>, org: &Id, deadline: Date, on: Date) -> Result<bool> {
+    Ok(last_day_of_right(ctx, org, deadline)?.is_none_or(|last| on <= last))
+}
+
+/// Purchases without a registered incoming tax invoice after the supplier's deadline.
+fn purchases_without_invoice(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    on: Date,
+    except: &AnyDocRef,
+) -> Result<Vec<Candidate>> {
     // The numbers of the tax invoices that the supplier gave but did not register.
     let mut numbers = BTreeMap::new();
     for w in incoming_tax_invoice::waiting(ctx, org, on, on)? {
-        if let (Some(source), Some(number)) = (
-            incoming_tax_invoice::waiting_source(ctx, &w)?,
-            w.doc
-                .header
-                .read(IncomingTaxInvoiceHeader::F.supplier_number)?,
-        ) {
+        let source = incoming_tax_invoice::waiting_source(ctx, &w)?;
+        let number = IncomingTaxInvoiceHeader::F.supplier_number;
+        if let (Some(source), Some(number)) = (source, w.doc.header.read(number)?) {
             numbers.insert(source, number);
         }
     }
-    // Purchases without a registered incoming tax invoice after the supplier's deadline.
+    let mut out = Vec::new();
     for u in uncovered_purchases(ctx, org, on, except)? {
         out.push(Candidate {
             kind: ComplaintKind::TaxInvoice,
@@ -374,95 +409,85 @@ pub fn candidates(
             source: u.recorder,
         });
     }
-    // Incoming tax invoices registered late.
-    let incoming = ctx.all_documents(&DocFilter {
-        org: Some(*org),
-        types: Some(vec![INCOMING.into()]),
-        to: Some(on),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    })?;
-    for d in incoming {
-        let h = <IncomingTaxInvoiceHeader as FieldSet>::read_draft(&d.header).strict()?;
-        // saturate: an invoice without the supplier's date counts as drawn up on its own date
-        let drawn = h.supplier_date.unwrap_or(d.date);
-        let Some(registered) = h.registration_date else {
-            continue;
-        };
-        let deadline = DeadlineRules::load(ctx, drawn)?.deadline(drawn);
-        if registered <= deadline || claimed.contains(&d.id) || !in_right(deadline)? {
-            continue;
-        }
-        let sums =
-            crate::domain::rows::sums_by_rate(d.rows(crate::invoices::documents::rows::ROWS))?;
-        out.push(Candidate {
-            kind: ComplaintKind::TaxInvoice,
-            counterparty: h.counterparty.map(|c| c.id()),
-            date: drawn,
-            // saturate: an invoice without the supplier's number lists none
-            number: h.supplier_number.clone().unwrap_or_default(),
-            base: sums.values().map(|s| s.base).sum(),
-            vat: sums.values().map(|s| s.vat).sum(),
-            description: format!(
-                "Продавець зареєстрував податкову накладну в ЄРПН {} — після граничного строку {} (п. 201.10 ПКУ)",
-                ua_date(registered),
-                ua_date(deadline)
-            ),
-            source: d.id,
-        });
-    }
-    // Issued decreasing adjustments the buyer has not registered in its term.
-    let adjustments = ctx.all_documents(&DocFilter {
-        org: Some(*org),
-        types: Some(vec![TAX_ADJUSTMENT.into()]),
-        to: Some(on),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    })?;
-    for d in adjustments {
-        if is_increase(&d) || claimed.contains(&d.id) {
-            continue;
-        }
-        let Some(rec) = erpn::submission(ctx, &d.id)? else {
-            continue;
-        };
-        if rec.status != Submitted::AwaitingBuyer {
-            continue;
-        }
-        let deadline = DeadlineRules::load(ctx, d.date)?.buyer_deadline(rec.submitted_at);
-        if deadline >= on || !in_right(deadline)? {
-            continue;
-        }
-        let sums =
-            crate::domain::rows::sums_by_rate(d.rows(crate::invoices::documents::rows::ROWS))?;
-        let base: Amount = sums.values().map(|s| s.base).sum();
-        let vat: Amount = sums.values().map(|s| s.vat).sum();
-        out.push(Candidate {
-            kind: ComplaintKind::Adjustment,
-            counterparty: d
-                .header
-                .read(crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader::F.counterparty)?
-                .map(|c| c.id()),
-            date: d.date,
-            number: crate::invoices::documents::numbering::serial_of(&d)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| d.number.clone()),
-            base: -base,
-            vat: -vat,
-            description: format!(
-                "Покупець не зареєстрував у ЄРПН розрахунок коригування на зменшення, отриманий {}: граничний строк — {} (п. 192.1 абз. 5, п. 201.10 ПКУ)",
-                ua_date(rec.submitted_at),
-                ua_date(deadline)
-            ),
-            source: d.id,
-        });
-    }
-    out.sort_by_key(|c| c.date);
     Ok(out)
+}
+
+/// The row of an incoming tax invoice registered late; `None` when it was not, or the right to
+/// complain has ended.
+fn registered_late(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    on: Date,
+    d: &Document,
+) -> Result<Option<Candidate>> {
+    let h = <IncomingTaxInvoiceHeader as FieldSet>::read_draft(&d.header).strict()?;
+    // saturate: an invoice without the supplier's date counts as drawn up on its own date
+    let drawn = h.supplier_date.unwrap_or(d.date);
+    let Some(registered) = h.registration_date else {
+        return Ok(None);
+    };
+    let deadline = DeadlineRules::load(ctx, drawn)?.deadline(drawn);
+    if registered <= deadline || !right_stands(ctx, org, deadline, on)? {
+        return Ok(None);
+    }
+    let sums = sums_by_rate(d.rows(ROWS))?;
+    Ok(Some(Candidate {
+        kind: ComplaintKind::TaxInvoice,
+        counterparty: h.counterparty.map(|c| c.id()),
+        date: drawn,
+        // saturate: an invoice without the supplier's number lists none
+        number: h.supplier_number.unwrap_or_default(),
+        base: sums.values().map(|s| s.base).sum(),
+        vat: sums.values().map(|s| s.vat).sum(),
+        description: format!(
+            "Продавець зареєстрував податкову накладну в ЄРПН {} — після граничного строку {} (п. 201.10 ПКУ)",
+            ua_date(registered),
+            ua_date(deadline)
+        ),
+        source: d.id,
+    }))
+}
+
+/// The row of an issued decreasing adjustment the buyer has not registered in its term; `None` for
+/// any other adjustment.
+fn unregistered_by_buyer(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    on: Date,
+    d: &Document,
+) -> Result<Option<Candidate>> {
+    if is_increase(d)? {
+        return Ok(None);
+    }
+    let submission = erpn::submission(ctx, &d.id)?;
+    let Some(rec) = submission.filter(|r| r.status == Submitted::AwaitingBuyer) else {
+        return Ok(None);
+    };
+    let deadline = DeadlineRules::load(ctx, d.date)?.buyer_deadline(rec.submitted_at);
+    if deadline >= on || !right_stands(ctx, org, deadline, on)? {
+        return Ok(None);
+    }
+    let sums = sums_by_rate(d.rows(ROWS))?;
+    let base: Amount = sums.values().map(|s| s.base).sum();
+    let vat: Amount = sums.values().map(|s| s.vat).sum();
+    let buyer = d.header.read(TaxAdjustmentHeader::F.counterparty)?;
+    Ok(Some(Candidate {
+        kind: ComplaintKind::Adjustment,
+        counterparty: buyer.map(|c| c.id()),
+        date: d.date,
+        number: match serial_of(d) {
+            Some(serial) => serial.to_string(),
+            None => d.number.clone(),
+        },
+        base: -base,
+        vat: -vat,
+        description: format!(
+            "Покупець не зареєстрував у ЄРПН розрахунок коригування на зменшення, отриманий {}: граничний строк — {} (п. 192.1 абз. 5, п. 201.10 ПКУ)",
+            ua_date(rec.submitted_at),
+            ua_date(deadline)
+        ),
+        source: d.id,
+    }))
 }
 
 /// Fills the rows of an application with the [`candidates`] (the command `vat.complaint.fill`).
@@ -514,7 +539,11 @@ impl DocumentType for Complaint {
         Some(crate::usecases::COMPLAINT_FILL)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ComplaintRow::F;
         for r in doc.rows_mut(ROWS_TABLE.name()) {
             if r.read(f.ipn)?.is_none_or(|v| v.trim().is_empty()) {
@@ -532,7 +561,7 @@ impl DocumentType for Complaint {
     /// the ДПС may count the 365 days from the return for the month of the document.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -574,16 +603,16 @@ impl DocumentType for Complaint {
     }
 }
 
-/// The application's invariants on its structure (`engine::typed::DocInvariants`): its rows, that
-/// the organization is a VAT payer, the 365 days of the right for every document, and the
-/// counterparty's ІПН. The document is read as a draft, so a malformed row value is an error of
+/// The application's invariants on its structure (`module_sdk_ledger::typed::DocInvariants`): its
+/// rows, that the organization is a VAT payer, the 365 days of the right for every document, and
+/// the counterparty's ІПН. The document is read as a draft, so a malformed row value is an error of
 /// that row only.
 impl DocInvariants for Complaint {
     type Reading = DocDraft<Complaint>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let table = ROWS_TABLE.name();

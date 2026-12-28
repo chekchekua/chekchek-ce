@@ -199,6 +199,131 @@ fn doc_new_on_a_base_keeps_the_date_it_is_given() {
     assert_eq!(undated["date"], json!("2099-01-15"), "{undated}");
 }
 
+/// An organization on 24.12.2026 with a base document (`t_act`), a type entered on it (`t_pay`) and
+/// a type that takes the date of its base (`t_customs`).
+struct WorkDay {
+    t: TestApp,
+    org: Id,
+}
+
+impl WorkDay {
+    fn new() -> WorkDay {
+        let mut t = TestApp::builder()
+            .today(date("2026-12-24"))
+            .configure(|m| {
+                m.document(FnDocument::new(
+                    DocumentTypeMeta::new("t_act", "Акт", "Акти", "test").number_prefix("АК-"),
+                    |_, _| Ok(MovementSet::new()),
+                ));
+                m.document(FnDocument::new(
+                    DocumentTypeMeta::new("t_pay", "Виплата", "Виплати", "test")
+                        .number_prefix("ВП-")
+                        .based_on(&["t_act"])
+                        .base_side_none("the act only fills the payment")
+                        .base_date(BaseDate::consumes("виплачують нараховане актом")),
+                    |_, _| Ok(MovementSet::new()),
+                ));
+                m.document(FnDocument::new(
+                    DocumentTypeMeta::new("t_customs", "Декларація", "Декларації", "test")
+                        .number_prefix("МД-")
+                        .based_on(&["t_act"])
+                        .base_side_none("the act only fills the declaration")
+                        .base_date(BaseDate::consumes("оформлюють товар з акта"))
+                        .dated_by_base(),
+                    |_, _| Ok(MovementSet::new()),
+                ));
+            })
+            .build();
+        let org = t.org("ТОВ «Тест»");
+        WorkDay { t, org }
+    }
+
+    /// The id of a new act dated `day`.
+    fn act(&mut self, day: &str) -> Value {
+        let act = self
+            .t
+            .doc_json("t_act", self.org, day, json!({}), json!({}));
+        self.t.save_doc(act, false)["id"].clone()
+    }
+
+    /// The date of the draft that `doc.new` gives with `params`.
+    fn draft_date(&mut self, mut params: Value) -> String {
+        params["org"] = json!(self.org);
+        let draft = self.t.ok("doc.new", params);
+        draft["date"].as_str().unwrap().to_string()
+    }
+}
+
+#[test]
+fn the_work_date_keeps_the_draft_in_the_working_period() {
+    let mut w = WorkDay::new();
+    let july = w.act("2026-07-12");
+    let august = w.act("2026-08-05");
+
+    // The person works in July 2026: the draft stays there, not on today, unless its base is later.
+    for (base, expected) in [(&july, "2026-07-31"), (&august, "2026-08-05")] {
+        let got = w.draft_date(json!({"type": "t_pay", "basedOn": base, "workDate": "2026-07-31"}));
+        assert_eq!(got, expected);
+    }
+
+    // A type dated by its base takes the date of the base in any working period.
+    assert_eq!(
+        w.draft_date(json!({"type": "t_customs", "basedOn": july, "workDate": "2026-07-31"})),
+        "2026-07-12"
+    );
+
+    // Without a base the working day dates the draft.
+    assert_eq!(
+        w.draft_date(json!({"type": "t_act", "workDate": "2026-07-31"})),
+        "2026-07-31"
+    );
+}
+
+#[test]
+fn without_a_work_date_and_with_a_given_one_the_draft_is_dated_as_before() {
+    let mut w = WorkDay::new();
+    let july = w.act("2026-07-12");
+
+    assert_eq!(
+        w.draft_date(json!({"type": "t_pay", "basedOn": july})),
+        "2026-12-24"
+    );
+
+    // A given date is kept even before the base: saving rejects it, not the draft.
+    assert_eq!(
+        w.draft_date(json!({
+            "type": "t_pay", "basedOn": july, "date": "2026-07-01", "workDate": "2026-07-31",
+        })),
+        "2026-07-01"
+    );
+}
+
+#[test]
+fn the_work_date_is_never_in_the_closed_period() {
+    let mut w = WorkDay::new();
+    let july = w.act("2026-07-12");
+    let august = w.act("2026-08-05");
+    w.t.ok(
+        "period.lock.set",
+        json!({"org": w.org, "date": "2026-07-31"}),
+    );
+
+    // The first open day, for a type dated by its base too; a base after the lock date is open.
+    for (ty, base, expected) in [
+        ("t_pay", &july, "2026-08-01"),
+        ("t_customs", &july, "2026-08-01"),
+        ("t_pay", &august, "2026-08-05"),
+        ("t_customs", &august, "2026-08-05"),
+    ] {
+        let got = w.draft_date(json!({"type": ty, "basedOn": base, "workDate": "2026-07-31"}));
+        assert_eq!(got, expected, "{ty}");
+    }
+    assert_eq!(
+        w.draft_date(json!({"type": "t_act", "workDate": "2026-07-31"})),
+        "2026-08-01"
+    );
+}
+
 /// A production calendar of a module (`WorkCalendar`): Friday 30.10.2026 is a holiday.
 struct HolidayCalendar(&'static str);
 

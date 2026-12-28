@@ -1,0 +1,6 @@
+# The zone `rpc-kit` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/rpc-kit/src/field.rs 1
+engine/crates/rpc-kit/src/input.rs 1
+engine/crates/rpc-kit/src/shape.rs 3

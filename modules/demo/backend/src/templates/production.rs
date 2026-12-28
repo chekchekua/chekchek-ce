@@ -88,9 +88,13 @@
 //! | day | 646 | inventory | volume: the stock counts of May and November |
 
 use chrono::NaiveDate;
-use engine::demo::{Demo, DemoPart, Volume, id_of};
-use engine::prelude::*;
-use engine::vat::VatRate;
+use module_sdk_ledger::assets::card::FixedAsset;
+use module_sdk_ledger::core_catalogs::Division;
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume, id_of};
+use module_sdk_ledger::kernel::Katottg;
+use module_sdk_ledger::meta::FieldCheck;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
 
 use super::DEMO_PRODUCTION;
 use super::cards::{self, *};
@@ -217,12 +221,9 @@ pub(super) fn organization(
         )
         .set(
             f.edrpou,
-            super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
+            super::requisite(FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
         )
-        .set(
-            f.ipn,
-            super::requisite(engine::meta::FieldCheck::Ipn, "384123426557")?,
-        )
+        .set(f.ipn, super::requisite(FieldCheck::Ipn, "384123426557")?)
         .set(f.vat_payer, true)
         .set(f.tax_system, OrgTaxSystem::General)
         .opt(f.tax_office, office.map(Ref::new))
@@ -236,19 +237,18 @@ pub(super) fn organization(
         .set(f.director, STAFF[0].0.into())
         .set(
             f.director_rnokpp,
-            super::requisite(engine::meta::FieldCheck::Rnokpp, STAFF[0].6)?,
+            super::requisite(FieldCheck::Rnokpp, STAFF[0].6)?,
         )
         .set(f.accountant, STAFF[1].0.into())
         .set(
             f.accountant_rnokpp,
-            super::requisite(engine::meta::FieldCheck::Rnokpp, STAFF[1].6)?,
+            super::requisite(FieldCheck::Rnokpp, STAFF[1].6)?,
         )
         // The КАТОТТГ of the Печерський district of Kyiv: the district of the address and of the
         // accounts for the taxes paid to the district budget (`mod-cash` demo payees).
         .set(
             f.katottg,
-            kernel::Katottg::parse("UA80000000000624772")
-                .map_err(|e| Error::internal(e.message()))?,
+            Katottg::parse("UA80000000000624772").map_err(|e| Error::internal(e.message()))?,
         )
         .set(f.koatuu, "8036600000".into())
         .set(f.territory, "м. Київ".into())
@@ -291,7 +291,6 @@ pub(super) fn organization(
 /// `bank.current`, `bank.sea`.
 fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
     let org = demo.org;
-    let y = demo.year;
     let policy = {
         let mut p = AccountingPolicy::default();
         p.inventory_method = InventoryMethod::Average;
@@ -302,16 +301,19 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
         "policy.set",
         crate::rpc::policy_set(org, demo.policy_from()?, &policy)?,
     )?;
-    let kg = demo.by_code(Unit::CODE, "kg")?;
-    let pcs = demo.by_code(Unit::CODE, "pcs")?;
-    let service = demo.by_code(Unit::CODE, "service")?;
+    shop_and_warehouses(demo)?;
+    items(demo)?;
+    counterparties(demo)?;
+    bank_accounts(demo)
+}
 
+fn shop_and_warehouses(demo: &mut Demo<'_, '_>) -> Result<()> {
     let d = DivisionData::F;
     let shop = demo.catalog(
-        engine::core_catalogs::Division::CODE,
+        Division::CODE,
         "Цех хлібобулочних виробів",
         Body::new()
-            .set(d.org, Ref::new(org))
+            .set(d.org, Ref::new(demo.org))
             .set(d.kind, DivisionKind::Main)
             .into(),
     )?;
@@ -327,6 +329,14 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
     demo.set_ref("wh.raw", raw);
     let fg = demo.catalog(Warehouse::CODE, "Склад готової продукції", warehouse())?;
     demo.set_ref("wh.fg", fg);
+    Ok(())
+}
+
+fn items(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let kg = demo.by_code(Unit::CODE, "kg")?;
+    let pcs = demo.by_code(Unit::CODE, "pcs")?;
+    let service = demo.by_code(Unit::CODE, "service")?;
+
     let i = ItemData::F;
     let flour = demo.catalog(
         Item::CODE,
@@ -365,6 +375,13 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("item.energy", energy);
+    Ok(())
+}
+
+/// The suppliers and the buyers with their contracts.
+fn counterparties(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let org = demo.org;
+    let y = demo.year;
     for (role, name, edrpou, ipn, iban, kind, number) in [
         (
             "mill",
@@ -411,9 +428,9 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
                 .set(f.kind, CounterpartyKind::Legal)
                 .set(
                     f.edrpou,
-                    super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, edrpou)?,
+                    super::requisite(FieldCheck::EdrpouOrRnokpp, edrpou)?,
                 )
-                .set(f.ipn, super::requisite(engine::meta::FieldCheck::Ipn, ipn)?)
+                .set(f.ipn, super::requisite(FieldCheck::Ipn, ipn)?)
                 .set(f.vat_payer, true)
                 .set(f.iban, iban.into())
                 .set(f.address, Address::from_text("м. Київ"))
@@ -435,6 +452,11 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
         demo.set_ref(&format!("cp.{role}"), cp);
         demo.set_ref(&format!("contract.{role}"), contract);
     }
+    Ok(())
+}
+
+fn bank_accounts(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let org = demo.org;
     let bank = demo.catalog(
         BankAccount::CODE,
         "Поточний рахунок",
@@ -488,7 +510,7 @@ fn staff(demo: &mut Demo<'_, '_>) -> Result<()> {
     // matches a unit by division and position).
     let d = DivisionData::F;
     let admin = demo.catalog(
-        engine::core_catalogs::Division::CODE,
+        Division::CODE,
         "Адміністрація",
         Body::new()
             .set(d.org, Ref::new(org))
@@ -503,12 +525,15 @@ fn staff(demo: &mut Demo<'_, '_>) -> Result<()> {
         // Uses `json!` for the position and the employee, not structures: the salary, the rate and
         // the terms are fields that mod-payroll adds to the core cards, which the demo module does
         // not see.
-        let position = match demo.ctx.catalog_by_code(engine::people::POSITION, code)? {
+        let position = match demo
+            .ctx
+            .catalog_by_code(module_sdk_ledger::people::POSITION, code)?
+        {
             Some(p) => p.id,
             None => id_of(&demo.call(
                 "catalog.save",
                 crate::rpc::catalog_save(
-                    engine::people::POSITION,
+                    module_sdk_ledger::people::POSITION,
                     Some(code),
                     position_name,
                     json!({"baseSalary": salary, "classifierCode": classifier_code(code)}),
@@ -521,7 +546,7 @@ fn staff(demo: &mut Demo<'_, '_>) -> Result<()> {
                               "hireDate": format!("{}-03-01", y - 3), "salary": salary,
                               "workRate": "1", "expense": {"account": account}});
         data["division"] = json!(if in_shop { shop } else { admin });
-        let employee = demo.catalog(engine::people::EMPLOYEE, name, data)?;
+        let employee = demo.catalog(module_sdk_ledger::people::EMPLOYEE, name, data)?;
         demo.set_ref(&format!("employee.{n}"), employee);
         match code {
             "shop_master" => demo.set_ref("employee.master", employee),
@@ -603,7 +628,7 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
     // 576 000 / 72 = 8 000.00 a month.
     let shop = demo.r("division.shop")?;
     let building = demo.catalog(
-        engine::accounting::assets::card::FixedAsset::CODE,
+        FixedAsset::CODE,
         "Будівля пекарні",
         json!({"org": demo.org, "inventoryNumber": "0101", "account": "103",
                "expense": {"account": "91", "analytics": {"division": shop}},
@@ -611,7 +636,7 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
     )?;
     demo.set_ref("asset.building", building);
     let oven = demo.catalog(
-        engine::accounting::assets::card::FixedAsset::CODE,
+        FixedAsset::CODE,
         "Піч хлібопекарська тунельна",
         json!({"org": demo.org, "inventoryNumber": "0102", "account": "104",
                "expense": {"account": "91", "analytics": {"division": shop}},

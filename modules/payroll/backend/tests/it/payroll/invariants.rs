@@ -1,7 +1,7 @@
 //! Property tests of the payroll invariants.
 
-use engine::prelude::*;
 use mod_payroll::payroll::domain::rules;
+use module_sdk_ledger::prelude::*;
 use proptest::prelude::*;
 use rust_decimal_macros::dec;
 

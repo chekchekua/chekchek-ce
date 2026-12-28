@@ -1,6 +1,6 @@
 //! The party roles in the module's documents (each has an entry in the glossary of the program).
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 /// Платіжний агент: a payment aggregator (LiqPay, Portmone, a marketplace, a delivery service
 /// collecting cash on delivery) that receives the buyers' money on the seller's behalf and

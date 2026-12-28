@@ -4,8 +4,8 @@
 //! customs value (or an entered amount for specific rates); the VAT base is customs value +
 //! duty + excise (ПКУ п. 190.1).
 
-use engine::prelude::*;
-use kernel::{CurAmount, FxRate, KernelError, Percent, Rounding, vat_on_net};
+use module_sdk_ledger::kernel::{CurAmount, FxRate, KernelError, Percent, Rounding, vat_on_net};
+use module_sdk_ledger::prelude::*;
 
 /// Amounts of one row of a customs declaration (UAH).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,6 +17,16 @@ pub struct CustomsAmounts {
     /// VAT base: customs value + duty + excise (ПКУ п. 190.1).
     pub base: Amount,
     pub vat: Amount,
+}
+
+impl std::ops::AddAssign for CustomsAmounts {
+    fn add_assign(&mut self, other: Self) {
+        self.customs_value += other.customs_value;
+        self.duty += other.duty;
+        self.excise += other.excise;
+        self.base += other.base;
+        self.vat += other.vat;
+    }
 }
 
 /// Input of [`compute_customs`].
@@ -35,7 +45,7 @@ pub struct CustomsInput<'a> {
     pub duty: Amount,
     pub excise: Amount,
     /// The percent of the row's VAT rate on the date of the declaration (the core's list of rates,
-    /// `engine::vat::VatRates::percent_of`); `None` for a rate without VAT (`exempt`).
+    /// `module_sdk_ledger::vat::VatRates::percent_of`); `None` for a rate without VAT (`exempt`).
     pub vat_percent: Option<Percent>,
     /// The lifetime of the input (the declaration it is read from).
     pub of: std::marker::PhantomData<&'a ()>,
@@ -81,15 +91,16 @@ mod tests {
     }
 
     fn usd(s: &str) -> CurAmount {
-        CurAmount::new(a(s), kernel::Currency::USD)
+        CurAmount::new(a(s), module_sdk_ledger::kernel::Currency::USD)
     }
 
     fn pct(code: &str) -> Option<Percent> {
-        engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)).percent_of(code)
+        module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1))
+            .percent_of(code)
     }
 
     fn rate(s: &str) -> Option<FxRate> {
-        Some(FxRate::entered(kernel::Currency::USD, s.parse().unwrap()).unwrap())
+        Some(FxRate::entered(module_sdk_ledger::kernel::Currency::USD, s.parse().unwrap()).unwrap())
     }
 
     fn input(invoice: &str, r: &str) -> CustomsInput<'static> {
@@ -184,8 +195,8 @@ mod tests {
             excise in 0i64..10_000_000,
         ) {
             let r = compute_customs(CustomsInput {
-                invoice_value: CurAmount::from_scaled(invoice, kernel::Currency::USD),
-                rate: FxRate::entered(kernel::Currency::USD, Rate::new(Decimal::new(rate, 4))).ok(),
+                invoice_value: CurAmount::from_scaled(invoice, module_sdk_ledger::kernel::Currency::USD),
+                rate: FxRate::entered(module_sdk_ledger::kernel::Currency::USD, Rate::new(Decimal::new(rate, 4))).ok(),
                 additions: Amount::ZERO,
                 duty_rate: Some(Percent::new(Decimal::new(duty_bp, 2))),
                 duty: Amount::ZERO,

@@ -2,14 +2,14 @@
 //! period (НП(С)БО 1: the balance sheet balances, the result in form 2 matches the equity
 //! movement…).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::closing::statement_checks::statement_checks;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CheckInput {
         org: ["required", "uuid"],
@@ -23,7 +23,6 @@ engine::input! {
 #[schemars(rename = "StatementsChecks")]
 pub struct CheckOutput {
     /// Diagnostics of the closing (`code`, `severity`, `message`, `cause`, `fix`, `link`).
-    #[schemars(with = "Vec<Value>")]
     pub checks: Vec<Diagnostic>,
 }
 
@@ -35,20 +34,24 @@ impl Query for Check {
     /// it needs `VIEW` on the processor.
     const ACCESS: Access = Access::processor("statements.packageScreen", ProcAction::View);
     const DESCRIPTION: &'static str = "Контрольні співвідношення фінзвітності за період";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["statements.package.get"],
         next: &["statements.approve"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CheckInput;
     type Output = CheckOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: CheckInput, ctx: &engine::ReadCtx<'_>) -> Result<CheckOutput> {
+    fn execute(
+        &self,
+        input: CheckInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<CheckOutput> {
         if input.from > input.to {
             return Err(Error::field("from", "Початок періоду пізніший за кінець"));
         }

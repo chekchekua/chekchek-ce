@@ -10,10 +10,11 @@
 //! carry no VAT (not a VAT payer: `EXEMPT` as in the story).
 
 use chrono::NaiveDate;
-use engine::core_catalogs::DivisionKind;
-use engine::demo::vol::{CustomerKind, StaffKind, SupplierKind, VolCustomer};
-use engine::demo::{Demo, DemoPart, Volume};
-use engine::prelude::*;
+use module_sdk_ledger::cash::BankAccountData;
+use module_sdk_ledger::core_catalogs::DivisionKind;
+use module_sdk_ledger::demo::vol::{CustomerKind, StaffKind, SupplierKind, VolCustomer};
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume};
+use module_sdk_ledger::prelude::*;
 
 use super::{DivisionSpec, Org, PositionSpec, Profile, ServiceSpec};
 use crate::templates::DEMO_FOP3;
@@ -21,7 +22,7 @@ use crate::templates::cards::{
     BankAccount, BankAccountKind, Body, Code, Contract, ContractData, ContractVatMode,
     Counterparty, CounterpartyData, CounterpartyKind, Currency, Kind, Ref, bank_account,
 };
-use kernel::Address;
+use module_sdk_ledger::kernel::Address;
 
 /// The account in euros (fictional, the check digits are right; the bank of the story's
 /// accounts).
@@ -195,7 +196,7 @@ pub const PROFILE: Profile = Profile {
     creditors: 200,
     debt: (5_000, 60_000),
     stock_packs: (0, 0),
-    vat_rate: engine::vat::VatRate::Exempt,
+    vat_rate: module_sdk_ledger::vat::VatRate::Exempt,
 };
 
 /// The employees of the sole proprietor in a volume mode (the card has no category: the
@@ -251,7 +252,10 @@ pub fn eur_contract_number(story_year: i32) -> String {
 fn eur_client(demo: &mut Demo<'_, '_>) -> Result<()> {
     let org = demo.org;
     let year = demo.story_year() + 1;
-    let eur = demo.by_code(Currency::CODE, kernel::Currency::EUR.as_str())?;
+    let eur = demo.by_code(
+        Currency::CODE,
+        module_sdk_ledger::kernel::Currency::EUR.as_str(),
+    )?;
     let account = bank_account(
         org,
         EUR_IBAN,
@@ -259,7 +263,7 @@ fn eur_client(demo: &mut Demo<'_, '_>) -> Result<()> {
         Some("305299"),
         BankAccountKind::Current,
     )
-    .set(engine::cash::BankAccountData::F.currency, Ref::new(eur));
+    .set(BankAccountData::F.currency, Ref::new(eur));
     let account = demo.catalog(BankAccount::CODE, "Рахунок у євро", account.into())?;
     demo.set_ref("bank.eur", account);
     let cp = match profile_customer(demo, EUR_CLIENT)? {

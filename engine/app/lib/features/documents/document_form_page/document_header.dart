@@ -23,34 +23,13 @@ const _commentField = FieldMeta(
 
 /// The body of the form is the header ([FormBuilder]) with the table parts, the
 /// comment and the totals under it ([FormBody]). Returns whether a field of
-/// [meta] is a subconto of an account; if so, the form needs the chart of
+/// [meta] is a subconto of an account or a cost address; if so, the form needs the chart of
 /// accounts and the kinds of subconto.
 bool _needsAccounts(DocumentTypeMeta meta) =>
-    meta.fields.any((f) => f.subcontoOf != null) ||
-    meta.tables.any((t) => t.fields.any((f) => f.subcontoOf != null));
+    meta.fields.any((f) => f.readsChart) ||
+    meta.tables.any((t) => t.fields.any((f) => f.readsChart));
 
 extension _DocumentHeader on _DocumentFormPageState {
-  /// Loads the chart of accounts and the kinds of subconto before the form is
-  /// built for the first time. If the chart cannot be loaded, the page shows
-  /// the error with «Повторити», as when the document kinds cannot be loaded:
-  /// without the chart the form's subconto would have no kind, no list and no
-  /// explanation why. The kinds of subconto stay optional, as on every screen
-  /// that shows subconto (the kind's code then names its catalog). «Повторити»
-  /// asks the server again, since a provider keeps its error (the app does not
-  /// retry).
-  Future<void> _accountsLoaded() async {
-    if (ref.read(accountsProvider).hasError) ref.invalidate(accountsProvider);
-    if (ref.read(subcontoKindsProvider).hasError) {
-      ref.invalidate(subcontoKindsProvider);
-    }
-    await Future.wait<Object?>([
-      ref.read(accountsProvider.future),
-      ref
-          .read(subcontoKindsProvider.future)
-          .then<Object?>((kinds) => kinds, onError: (Object _) => null),
-    ]);
-  }
-
   /// On a phone ([FormBody.flowsIn]) the body is one scroll: the [notes] above
   /// the header, the header, the table parts, «Коментар» with the totals and
   /// the [postings] panel ([_flowPostings]). So a tall strip («поза робочим
@@ -65,7 +44,7 @@ extension _DocumentHeader on _DocumentFormPageState {
   }) {
     final meta = e.meta;
     final needsAccounts = _needsAccounts(meta);
-    // Loaded before the first build ([_accountsLoaded]): the watch only
+    // Loaded before the first build ([loadChart]): the watch only
     // follows a change of the chart.
     final accounts = needsAccounts
         ? (ref.watch(accountsProvider).value ?? const <String, AccountMeta>{})
@@ -99,7 +78,7 @@ extension _DocumentHeader on _DocumentFormPageState {
       child: _header(e, readOnly: readOnly, accounts, subcontoKinds),
     );
     return TableAreaKeys(
-      onInsert: _insertRow(e, readOnly: readOnly),
+      onInsert: () => _insertRow(e, readOnly: readOnly),
       child: FormBody(
         fields: notes.isEmpty
             ? header
@@ -254,6 +233,7 @@ extension _DocumentHeader on _DocumentFormPageState {
       errors: e.validationErrors,
       readOnly: readOnly,
       org: doc.org,
+      head: meta.head,
       // A field of a block's type chooses in the context of its block.
       choice: (f) =>
           _headerChoice(AnalyticsBlocks.fieldOfChoice(meta.fields, f.name)),

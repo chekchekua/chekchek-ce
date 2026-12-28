@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/menu.dart';
 import '../../../core/format/search_text.dart';
 import '../../../core/models/models.dart';
 import '../../../core/models/sections.dart';
@@ -13,8 +14,7 @@ import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/list_builder/list_builder.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../core/ui_prefs.dart';
-import '../../../shell/routes.dart';
-import '../../sections/sections_provider.dart';
+import '../../../core/routes.dart';
 
 /// «Довідники»: the catalog types that apply to the active organization, that
 /// is, those in the «Довідники» section of its menu (`meta.sections`: the

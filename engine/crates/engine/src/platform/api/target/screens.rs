@@ -31,7 +31,7 @@ pub enum Seen {
 pub struct ScreenEntry {
     /// A kind that is a screen ([`SearchKind::is_screen`]).
     pub kind: SearchKind,
-    /// `section:<code>`, `processor:<code>`, `setting:<code>`, `policy:<section>.<option>`,
+    /// `section:<code>`, `processor:<code>`, `setting:<code>`, `policy:<path of the option>`,
     /// `norm:<code>`, `help:<page>`.
     pub reference: String,
     pub label: String,
@@ -169,7 +169,9 @@ impl ScreenIndex {
             });
         }
         for o in app.policy_options() {
-            let id = format!("{}.{}", o.module, o.field.name);
+            // The path of the option in the policy: with its group and, for a flat section, without
+            // the section, the way the settings and the refusals name it.
+            let id = o.key();
             let module = if app.manifest(&o.module).is_some() {
                 o.module.clone()
             } else {

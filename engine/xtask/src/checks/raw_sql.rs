@@ -52,6 +52,10 @@ pub const CORE_TABLES: &[&str] = &[
     "led_core_doc_explanation_sets",
     "led_core_doc_explanations",
     "sys_core_change_feed",
+    "sys_core_events",
+    "sys_core_event_consumers",
+    "sys_core_services",
+    "sys_core_ext_defs",
     "sys_core_presence",
     "sys_core_base_meta",
     // The modules a database has seen (`engine::platform::modules_seen`).
@@ -404,11 +408,13 @@ mod tests {
         let root = crate::workspace::backend_root();
         let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
         let tables = "engine/crates/engine/src/platform/storage/tables.rs";
+        let services = "engine/crates/engine/src/platform/ext/tables.rs";
         let input = input(
             vec![krate("engine")],
             &[
                 ("engine", "platform/write_guard.rs", &read(WRITE_GUARD)),
                 ("engine", "platform/storage/tables.rs", &read(tables)),
+                ("engine", "platform/ext/tables.rs", &read(services)),
             ],
         );
         check_guard(&input).unwrap();

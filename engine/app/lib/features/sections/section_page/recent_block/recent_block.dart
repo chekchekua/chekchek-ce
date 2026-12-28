@@ -6,7 +6,7 @@ import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/page_frame/compact_window.dart';
 import '../../../auth/auth_controller.dart';
 import '../../../bases/bases_api.dart';
-import '../../recent_documents.dart';
+import '../../../../core/ui/recent_documents/recent_documents.dart';
 import 'recent_visits.dart';
 
 export 'recent_visits.dart';

@@ -1,0 +1,40 @@
+# The zone `mod-payroll` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/payroll/backend/src/hr/documents/allowance_order/print/allowance_order_print.rs 1
+modules/payroll/backend/src/hr/documents/average_check.rs 1
+modules/payroll/backend/src/hr/documents/business_trip/print/business_trip_order.rs 2
+modules/payroll/backend/src/hr/documents/disciplinary_removal/print/disciplinary_removal_order.rs 1
+modules/payroll/backend/src/hr/documents/dismissal/print/dismissal_amounts_notice.rs 1
+modules/payroll/backend/src/hr/documents/dismissal/print/dismissal_order.rs 1
+modules/payroll/backend/src/hr/documents/hire/mod.rs 1
+modules/payroll/backend/src/hr/documents/incentive_order/print/incentive_order_print.rs 1
+modules/payroll/backend/src/hr/documents/shift_roster/mod.rs 2
+modules/payroll/backend/src/hr/documents/shift_roster/print/shift_roster_print.rs 1
+modules/payroll/backend/src/hr/documents/staff_schedule/mod.rs 1
+modules/payroll/backend/src/hr/documents/staff_schedule/print/staff_schedule_print.rs 2
+modules/payroll/backend/src/hr/documents/time_sheet/cells.rs 2
+modules/payroll/backend/src/hr/documents/time_sheet/mod.rs 1
+modules/payroll/backend/src/hr/documents/time_sheet/print/timesheet.rs 2
+modules/payroll/backend/src/hr/documents/vacation/print/vacation_order.rs 1
+modules/payroll/backend/src/hr/documents/vacation/rights.rs 1
+modules/payroll/backend/src/hr/documents/vacation_schedule/mod.rs 1
+modules/payroll/backend/src/hr/documents/vacation_schedule/print/vacation_notices.rs 1
+modules/payroll/backend/src/hr/documents/vacation_schedule/print/vacation_schedule_print.rs 1
+modules/payroll/backend/src/hr/model/catalogs/employee/checks.rs 1
+modules/payroll/backend/src/hr/queries/card.rs 1
+modules/payroll/backend/src/hr/queries/pfu_claims.rs 1
+modules/payroll/backend/src/hr/queries/vacation_rights.rs 1
+modules/payroll/backend/src/hr/reports/hr_personal_card/print/personal_card.rs 3
+modules/payroll/backend/src/hr/reports/hr_pfu_claim.rs 1
+modules/payroll/backend/src/hr/reports/hr_vacation_schedule_progress.rs 1
+modules/payroll/backend/src/hr/reports/hr_work_time_usage.rs 1
+modules/payroll/backend/src/hr/usecases/staffing_get.rs 1
+modules/payroll/backend/src/lib.rs 1
+modules/payroll/backend/src/setup/demo/trade.rs 1
+modules/payroll/backend/src/setup/demo/volume/hr/advance.rs 2
+modules/payroll/backend/src/setup/demo/volume/hr/mod.rs 1
+modules/payroll/backend/src/setup/demo/volume/staff.rs 2
+modules/payroll/backend/src/setup/samples.rs 1
+modules/payroll/backend/src/setup/samples_on_demand.rs 1
+modules/payroll/backend/src/setup/samples_orders.rs 1

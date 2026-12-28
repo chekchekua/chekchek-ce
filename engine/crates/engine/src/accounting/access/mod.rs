@@ -224,6 +224,7 @@ const ADMIN_USERS_BRICK: Brick = Brick::new(
     &[
         Part::Perm(Perm::special(&ADMIN_USERS)),
         screen("admin.usersScreen"),
+        screen("admin.servicesScreen"),
     ],
 );
 

@@ -24,6 +24,7 @@
               "…"
             ],
             "tables": [
+              "…",
               "…"
             ],
             "creatable": false,
@@ -97,50 +98,37 @@
             }
           },
           {
-            "code": "contract",
-            "label": "Договір",
-            "labelPlural": "Договори",
+            "code": "counterparty_branch",
+            "label": "Філія контрагента",
+            "labelPlural": "Філії контрагентів",
             "hierarchical": false,
-            "orgScoped": true,
+            "orgScoped": false,
             "fields": [
               "…",
               "…",
               "…"
             ],
             "module": "engine",
-            "placements": [
-              "…",
-              "…"
-            ],
             "creatable": true,
             "searchBy": [
-              "code",
               "name",
               "number"
             ],
             "quick": [
               "code",
               "name",
-              "org"
+              "counterparty"
             ],
             "presentation": "{name}",
             "owner": {
               "field": "counterparty",
               "types": "…"
             },
-            "related": [
-              "…",
-              "…",
-              "…"
-            ],
             "actions": [
               "…",
               "…",
               "…"
             ],
-            "attachments": {
-              "inDocuments": "з договору"
-            },
             "livr": {
               "item": "…",
               "group": "…"
@@ -148,19 +136,19 @@
           }
         ],
         "x-truncated": {
-          "": 47,
-          "/0/fields": 40,
+          "": 49,
+          "/0/fields": 42,
           "/0/quick": 4,
           "/0/related": 1,
           "/0/searchBy": 2,
-          "/1/fields": 22,
-          "/1/quick": 6,
-          "/1/related": 11,
-          "/1/searchBy": 3,
-          "/2/fields": 49,
-          "/2/quick": 6,
-          "/2/related": 4,
-          "…": 40
+          "/1/fields": 24,
+          "/1/quick": 7,
+          "/1/related": 12,
+          "/1/searchBy": 4,
+          "/2/quick": 1,
+          "/0/actions/0": 9,
+          "/0/actions/1": 9,
+          "…": 34
         }
       },
       "x-source": {

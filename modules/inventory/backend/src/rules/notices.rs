@@ -1,12 +1,15 @@
-//! The catalogue of the `inventory` module's notices (the framework is `engine::notice`),
-//! registered by [`super::register`]: the diagnostics of the closing steps
+//! The catalogue of the `inventory` module's notices (the framework is
+//! `module_sdk_ledger::notice`), registered by [`super::register`]: the diagnostics of the closing
+//! steps
 //! `inventory.costing_check` and `inventory.nrv_writedown`, and the warnings of stock documents.
 //!
 //! The core's step `period_checks` also reports a negative stock balance at the end of the month
 //! (`engine.negative_stock`): one question under two codes until the core lends its code to the
 //! module, which takes a change to the core.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::settlements::Side;
 
 /// НП(С)БО 9: what is written off is what was received.
 const NPSBO9: NoticeNorm = NoticeNorm::law("НП(С)БО 9 «Запаси»", "п. 16");
@@ -34,7 +37,7 @@ const MARK_FIX: Fix = Fix::field(
     "Позначте «Нараховувати ПЗ з ПДВ» або підтвердьте причину нестачі документами",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `inventory`.
     pub enum InventoryNotice {
         /// A document that moves stock in the month is a draft.
@@ -57,6 +60,39 @@ engine::notices! {
                 "inventory.count",
                 "goods.actualQty",
                 "Відкрийте інвентаризацію і виправте рядки",
+            ),
+        },
+        /// A count whose comparison sheet no longer matches the books.
+        CountBookChanged = "inventory.inventory_count_book_changed" => NoticeSpec {
+            label: "Облікова кількість змінилася після звіряльної відомості",
+            kind: NoticeKind::Warning,
+            condition: "Документ заднім числом змінив облікову кількість товару на дату \
+                        інвентаризації після її запису: розбіжності звіряльної відомості й \
+                        протоколу вже не відповідають обліку",
+            norm: NoticeNorm::law(
+                "Положення про інвентаризацію, наказ Мінфіну від 02.09.2014 № 879",
+                "розд. II п. 20, розд. IV п. 1, 3",
+            ),
+            fix: Fix::method(
+                "inventory.count.refresh",
+                "В інвентаризації натисніть «Оновити облікову кількість», запишіть її і переоформіть звіряльну відомість і протокол",
+            ),
+        },
+        /// The posted results of a count record more than its sheet has after it was refreshed.
+        ResultsExceedCount = "inventory.inventory_results_exceed_count" => NoticeSpec {
+            label: "На підставі інвентаризації проведено більше, ніж вона знайшла",
+            kind: NoticeKind::Warning,
+            condition: "Після документа заднім числом облікову кількість в інвентаризації \
+                        оновлено, і проведені на її підставі «Списання товарів», «Оприбуткування \
+                        лишків» чи «Залік пересортиці» записали більше, ніж нестача чи лишок у \
+                        звіряльній відомості",
+            norm: NoticeNorm::law(
+                "Положення про інвентаризацію, наказ Мінфіну від 02.09.2014 № 879",
+                "розд. IV п. 1, 3",
+            ),
+            fix: Fix::document(
+                "inventory.stock_writeoff",
+                "Відкрийте документи на підставі інвентаризації: зменште кількість або скасуйте проведення",
             ),
         },
         /// A count with a shortage not written off.
@@ -162,6 +198,43 @@ engine::notices! {
                 "Врахуйте вартість безоплатно отриманих товарів у доході декларації платника єдиного податку",
             ),
         },
+        /// Goods given free of charge come back from a recipient who is not a VAT payer.
+        FreeReturnByNonPayer = "inventory.free_return_by_non_payer" => NoticeSpec {
+            label: "Безоплатно передане повернув неплатник ПДВ",
+            kind: NoticeKind::Warning,
+            condition: "Платник ПДВ оформлює повернення безоплатно переданих запасів, а отримувач \
+                        на дату передачі не був платником ПДВ",
+            norm: NoticeNorm::Reading,
+            fix: Fix::document_with(
+                Cap::TaxInvoice(Side::Customer).code(),
+                "Складіть розрахунки коригування до податкових накладних передачі або не зменшуйте зобов'язання, якщо так вирішило підприємство",
+            ),
+        },
+        /// Goods given to a charity come back: the liabilities of п. 198.5 ПКУ stay.
+        FreeReturnOfCharity = "inventory.free_return_of_charity" => NoticeSpec {
+            label: "Повернення від благодійної організації не зменшує ПЗ за п. 198.5",
+            kind: NoticeKind::Warning,
+            condition: "Платник ПДВ оформлює повернення запасів, безоплатно переданих благодійній \
+                        організації",
+            norm: NoticeNorm::law("ПКУ", "пп. «б» п. 198.5"),
+            fix: Fix::document_with(
+                Cap::TaxInvoice(Side::Customer).code(),
+                "Складіть розрахунок коригування до зведеної податкової накладної",
+            ),
+        },
+        /// A kit whose components are sold under another VAT than the kit.
+        KitOfOtherVat = "inventory.kit_of_other_vat" => NoticeSpec {
+            label: "Комплектуючі набору мають іншу ставку ПДВ",
+            kind: NoticeKind::Warning,
+            condition: "Платник ПДВ збирає набір, а ставка ПДВ чи код пільги в картці \
+                        комплектуючої інші, ніж у картці набору",
+            norm: NoticeNorm::law("ПКУ", "п. 30.4, 194.1"),
+            fix: Fix::field(
+                "item",
+                "vatRate",
+                "Перевірте код УКТ ЗЕД і ставку ПДВ у картці набору",
+            ),
+        },
         /// A write-off of п. 32-1 підрозд. 2 розд. XX ПКУ without the supporting document.
         WriteoffNoDocument = "inventory.writeoff_no_supporting_document" => NoticeSpec {
             label: "Списання внаслідок бойових дій чи передачі Силам оборони без підтвердного документа",
@@ -205,6 +278,19 @@ engine::notices! {
                         ПЗ з ПДВ»",
             norm: NoticeNorm::Reading,
             fix: MARK_FIX,
+        },
+        /// Goods bought at a reduced rate written off with the conditional supply of VAT.
+        LossReducedRate = "inventory.loss_reduced_rate" => NoticeSpec {
+            label: "ПЗ на списані запаси за зниженою ставкою",
+            kind: NoticeKind::Warning,
+            condition: "«Списання товарів» з позначкою «Нараховувати ПЗ з ПДВ» проведено, а серед \
+                        списаного є куплене за ставкою 7 або 14 %",
+            norm: NoticeNorm::Reading,
+            fix: Fix::field(
+                "inventory.stock_writeoff",
+                "conditionalSupply",
+                "Якщо керуєтеся роз'ясненням ДПС, зніміть позначку «Нараховувати ПЗ з ПДВ» і нарахуйте ПЗ за основною ставкою самі",
+            ),
         },
         /// A natural loss row with no norm on the date of the count.
         NaturalLossNoNorm = "inventory.natural_loss_no_norm" => NoticeSpec {

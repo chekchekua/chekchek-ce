@@ -3,16 +3,16 @@
 //! the absences.
 
 use chrono::NaiveDate;
-use engine::access::ProcAction;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocFields, FieldSet, Ref};
-use engine::usecase::Access;
-use engine::usecase::OutputSchema;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocFields, FieldSet, Ref};
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::OutputSchema;
 
 use crate::hr::queries::events::{HrEvent, events};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct EventsInput {
         org: ["required", "uuid"],
@@ -56,12 +56,12 @@ impl Query for EventList {
         "Кадрові події за період: документ, тип, дата дії, працівник, зміст «було → стало».";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("employee", "Працівник"), ("kinds", "Види документів")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = EventsInput;
     type Output = Vec<HrEvent>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn output() -> Option<OutputSchema> {
@@ -72,19 +72,15 @@ impl Query for EventList {
         ))
     }
 
-    fn execute(&self, input: EventsInput, ctx: &engine::ReadCtx<'_>) -> Result<Vec<HrEvent>> {
+    fn execute(
+        &self,
+        input: EventsInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Vec<HrEvent>> {
         if *input.to < *input.from {
             return Err(Error::field("to", "Кінець періоду раніший за початок"));
         }
-        let kinds: Vec<String> = input
-            .kinds
-            .clone()
-            // saturate: a report or a read method shows a missing value as empty (0 / blank); it
-            // writes nothing to the books
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .collect();
+        let kinds: Vec<String> = input.kinds.iter().flatten().flatten().cloned().collect();
         events(
             ctx,
             &input.org,

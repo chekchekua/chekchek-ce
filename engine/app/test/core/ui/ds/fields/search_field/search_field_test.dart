@@ -127,4 +127,66 @@ void main() {
       expect(searched, 'обор');
     },
   );
+
+  group('the search of a screen (DsSearchHost)', () {
+    Future<(DsSearchHostHarness, DsSearchFieldHarness)> pumpHost(
+      WidgetTester tester, {
+      FocusNode? own,
+    }) async {
+      final list = FocusNode();
+      final controller = TextEditingController(text: 'каса');
+      addTearDown(list.dispose);
+      addTearDown(controller.dispose);
+      final screen = await pumpComponent(
+        tester,
+        DsSearchHost(
+          child: SizedBox(
+            width: 300,
+            child: Column(
+              children: [
+                DsSearchField(
+                  key: const Key('search'),
+                  controller: controller,
+                  focusNode: own,
+                  list: list,
+                ),
+                Focus(focusNode: list, autofocus: true, child: const Text('x')),
+              ],
+            ),
+          ),
+        ),
+      );
+      return (
+        screen.first(DsSearchHostHarness.kind),
+        screen.byKey(DsSearchFieldHarness.kind, const Key('search')),
+      );
+    }
+
+    testWidgets('Ctrl+F in the list selects the text of the search', (
+      tester,
+    ) async {
+      final (host, field) = await pumpHost(tester);
+      expect(field.hasFocus, isFalse);
+      await host.find();
+      expect(field.hasFocus, isTrue);
+      expect(field.allSelected, isTrue);
+    });
+
+    testWidgets('a letter in the list goes on in the search', (tester) async {
+      final (host, field) = await pumpHost(tester);
+      await host.keys.typeKeys(' л');
+      expect(field.hasFocus, isTrue);
+      expect(field.text, 'касал', reason: 'the space belongs to the list');
+    });
+
+    testWidgets('a field led by its screen is left alone', (tester) async {
+      final own = FocusNode();
+      addTearDown(own.dispose);
+      final (host, field) = await pumpHost(tester, own: own);
+      await host.find();
+      await host.keys.typeKeys('л');
+      expect(field.hasFocus, isFalse);
+      expect(field.text, 'каса');
+    });
+  });
 }

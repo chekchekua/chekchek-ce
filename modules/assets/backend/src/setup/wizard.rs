@@ -19,10 +19,12 @@
 //! assets into account. Errors point at `draft.modules.assets[i].…`.
 
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use engine::{SetupDraft, SetupState, SetupStep};
+use module_sdk_ledger::notice::EngineRecordNotice;
+use module_sdk_ledger::notice::{Notice, NoticeCatalog};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::setup::{OpeningDifference, SetupPart};
+use module_sdk_ledger::typed::{Ref, TypedRow};
+use module_sdk_ledger::{SetupDraft, SetupState, SetupStep};
 
 use crate::documents::OPENING;
 use crate::documents::asset_opening::{OpeningLine, OpeningTables, OpeningTotals};
@@ -63,7 +65,7 @@ pub struct AssetsOpeningStep;
 struct AssetsPart(Vec<AssetsPartRow>);
 
 /// The texts of the accountant under the fields of a row (the client shows them as they are).
-impl engine::usecase::ParsedObject for AssetsPart {
+impl module_sdk_ledger::usecase::ParsedObject for AssetsPart {
     const TEXTS: &'static [(&'static str, &'static str)] = &[
         (
             "[].asset",
@@ -89,7 +91,7 @@ impl engine::usecase::ParsedObject for AssetsPart {
 struct AssetsPartRow {
     asset: AssetsPartCard,
     #[serde(default)]
-    #[schemars(with = "Option<engine::usecase::refs::Date>")]
+    #[schemars(with = "Option<module_sdk_ledger::usecase::refs::Date>")]
     commissioned_on: Option<Date>,
     #[serde(default)]
     cost: Option<Amount>,
@@ -131,8 +133,8 @@ impl SetupStep for AssetsOpeningStep {
     }
 
     /// `draft.modules.assets`: a row per asset (the header of this file).
-    fn part(&self) -> Option<engine::setup::SetupPart> {
-        Some(engine::setup::SetupPart::of::<AssetsPart>(MODULE))
+    fn part(&self) -> Option<module_sdk_ledger::setup::SetupPart> {
+        Some(SetupPart::of::<AssetsPart>(MODULE))
     }
 
     fn order(&self) -> u32 {
@@ -162,7 +164,7 @@ impl SetupStep for AssetsOpeningStep {
                     data.insert("org".into(), json!(org));
                     match ctx.create_catalog_item(CATALOG, "", &card.name, Value::Object(data)) {
                         Ok(item) => {
-                            state.created.push(engine::setup::SetupCreated {
+                            state.created.push(module_sdk_ledger::setup::SetupCreated {
                                 kind: "catalog".to_string(),
                                 object_type: CATALOG.to_string(),
                                 id: item.id.to_string(),
@@ -234,7 +236,7 @@ impl SetupStep for AssetsOpeningStep {
             // recalculation
             .unwrap_or(Amount::ZERO);
         state.documents.push(saved.id);
-        state.created.push(engine::setup::SetupCreated {
+        state.created.push(module_sdk_ledger::setup::SetupCreated {
             kind: "document".to_string(),
             object_type: OPENING.to_string(),
             id: saved.id.to_string(),
@@ -249,19 +251,19 @@ impl SetupStep for AssetsOpeningStep {
 /// засоби», `hasFixedAssets`), and the credit balances exceed the debit ones: the difference may be
 /// the residual value of those assets, which the capital already counts. A warning that only sends
 /// the accountant to «Перевірте капітал (40, 44)» would miss this, and the wizard of the client has
-/// no table of the assets. This warning says by what document, and on what date, the assets are
-/// entered; nothing is posted or changed.
+/// no table of the assets. This warning takes the place of the general one of the core and says by
+/// what document, and on what date, the assets are entered; nothing is posted or changed.
 fn hint_missing_assets(
     ctx: &mut WriteCtx<'_>,
     draft: &SetupDraft,
     state: &mut SetupState,
 ) -> Result<()> {
-    let Some((_, _, diff)) = state.balance else {
+    let Some((_, _, diff)) = state.balance.filter(|(_, _, diff)| diff.is_negative()) else {
         return Ok(());
     };
-    if !diff.is_negative() {
+    let Some(words) = OpeningDifference::of(diff) else {
         return Ok(());
-    }
+    };
     let org = state.org()?;
     let has_assets = ctx
         .read()
@@ -270,16 +272,20 @@ fn hint_missing_assets(
     if !has_assets {
         return Ok(());
     }
-    state.notice(
-        Notice::new(
-            AssetsNotice::OpeningAssetsHint,
-            format!(
-                "Якщо різниця — залишкова вартість основних засобів і НМА, введіть їх документом «Введення залишків необоротних активів» (розділ «ОЗ і НМА») датою {}",
-                kernel::format_date_ua(draft.opening)
-            ),
-        )
-        .at("draft.balances"),
-    );
+    let hint = Notice::new(
+        AssetsNotice::OpeningAssetsHint,
+        format!(
+            "{}. Можливо, не внесено основні засоби й НМА: їх вводять документом «Введення залишків необоротних активів» (розділ «ОЗ і НМА») датою {}. Інакше перевірте капітал (40, 44)",
+            words.excess,
+            module_sdk_ledger::kernel::format_date_ua(draft.opening)
+        ),
+    )
+    .at("draft.balances");
+    // One warning about one difference: this one stands in the place of the general one.
+    state
+        .warnings
+        .replace(EngineRecordNotice::OpeningUnbalanced.code(), hint);
+
     Ok(())
 }
 
@@ -296,38 +302,22 @@ fn rebalance(state: &mut SetupState, cost: Amount, accumulated: Amount) {
     let diff = dr - cr;
     state.balance = Some((dr, cr, diff));
     // The notices of the core about the balance are made again below, with the assets.
-    use engine::notice::NoticeCatalog;
     let of_balance = [
-        engine::notice::EngineRecordNotice::OpeningUnbalanced.code(),
-        engine::notice::EngineRecordNotice::Opening00Balance.code(),
+        EngineRecordNotice::OpeningUnbalanced.code(),
+        EngineRecordNotice::Opening00Balance.code(),
     ];
     state
         .warnings
         .retain(|w| !w.code.as_deref().is_some_and(|c| of_balance.contains(&c)));
-    if !diff.is_zero() {
-        let (side, saldo) = if diff.is_positive() {
-            ("дебет", "Кт")
-        } else {
-            ("кредит", "Дт")
-        };
-        let a = kernel::format_amount_ua(diff.abs());
-        state.notice(
-            Notice::new(
-                AssetsNotice::OpeningUnbalanced,
-                format!(
-                    "Залишки не збалансовані: {side} більше на {a}. Перевірте капітал (40, 44)"
-                ),
-            )
-            .at("draft.balances"),
-        );
-        state.notice(
-            Notice::new(
-                AssetsNotice::Opening00Balance,
-                format!("Сальдо рахунку 00 — {a} ({saldo})"),
-            )
-            .at("draft.balances"),
-        );
-    }
+    let Some(words) = OpeningDifference::of(diff) else {
+        return;
+    };
+
+    state.notice(
+        Notice::new(AssetsNotice::OpeningUnbalanced, words.check_capital()).at("draft.balances"),
+    );
+    state
+        .notice(Notice::new(AssetsNotice::Opening00Balance, words.left_on_00).at("draft.balances"));
 }
 
 #[cfg(test)]
@@ -338,7 +328,7 @@ mod tests {
     /// things in the words of the document (one source of the names).
     #[test]
     fn the_row_of_the_part_names_the_fields_of_the_line() {
-        let schema = engine::usecase::inline_schema_of::<AssetsPartRow>();
+        let schema = module_sdk_ledger::usecase::inline_schema_of::<AssetsPartRow>();
         let mut keys: Vec<String> = schema["properties"]
             .as_object()
             .map(|p| p.keys().cloned().collect())
@@ -374,17 +364,20 @@ mod tests {
             balance: Some((a("100000"), a("1000000"), a("-900000"))),
             ..SetupState::default()
         };
-        use engine::notice::EngineRecordNotice as R;
+        use module_sdk_ledger::notice::EngineRecordNotice as R;
         state.notice(
             Notice::new(
                 R::OpeningUnbalanced,
-                "Залишки не збалансовані: кредит більше на 900 000,00. Перевірте капітал (40, 44)",
+                "Пасивів уведено на 900 000,00 більше, ніж активів. Перевірте капітал (40, 44)",
             )
             .at("draft.balances"),
         );
         state.notice(
-            Notice::new(R::Opening00Balance, "Сальдо рахунку 00 — 900 000,00 (Дт)")
-                .at("draft.balances"),
+            Notice::new(
+                R::Opening00Balance,
+                "Різниця лишиться на рахунку 00: дебетове сальдо 900 000,00",
+            )
+            .at("draft.balances"),
         );
         state.notice(
             Notice::new(R::OpeningRegisterMismatch, "Інше попередження").at("draft.balances"),

@@ -7,16 +7,20 @@
 //! to that office. The annual returns are due on 20 February of the reporting year itself; a
 //! clarifying return repeats the lines of the filed one.
 //!
-//! There is one file per return, named by its code; [`common`] holds what several of them share.
+//! There is one file per return, named by its code; [`common`] holds what several of them share,
+//! `quarter_correction` the clarification of the quarterly ones by their annexes,
+//! [`cells`] the names of the cells of the forms and the reasons of the empty ones.
 
+mod cells;
 pub mod common;
 pub mod j0302006;
 pub mod j0302108;
 pub mod j0303604;
 pub mod j0602008;
 pub mod j0800108;
+mod quarter_correction;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
     j0602008::register(m);

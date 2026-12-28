@@ -25,12 +25,13 @@
 //! 100 km, per 100 t·km and per hour are each a type, so multiplying a norm per 100 t·km by
 //! kilometres, or adding an odometer reading to a distance, does not compile. The coefficients and
 //! the power of the heater are [`Percent`] (a decrease is negative: −15 % outside a city — not a
-//! [`kernel::Share`]), the litres of a row and of the total are [`Exact`] until the total is
-//! rounded to the policy decimals ([`NormPrecision::round`]); [`Qty`] is the litres shown.
+//! [`module_sdk_ledger::kernel::Share`]), the litres of a row and of the total are [`Exact`] until
+//! the total is rounded to the policy decimals ([`NormPrecision::round`]); [`Qty`] is the litres
+//! shown.
 
 use chrono::NaiveDate;
-use engine::typed::FieldEnum;
-use kernel::{Exact, Hours, Percent, Qty};
+use module_sdk_ledger::kernel::{Exact, Hours, Percent, Qty};
+use module_sdk_ledger::typed::FieldEnum;
 use rust_decimal::{Decimal, RoundingStrategy};
 
 use crate::domain::coefficients::{CoefficientCode, Scope};
@@ -47,10 +48,10 @@ pub mod units {
     use std::iter::Sum;
     use std::ops::{Add, AddAssign, Sub};
 
-    use engine::error::Result;
-    use engine::meta::{FieldKind, FieldMeta};
-    use engine::typed::{ColumnValue, FieldValue};
-    use kernel::{Exact, Hours, Percent, Qty};
+    use module_sdk_ledger::error::Result;
+    use module_sdk_ledger::kernel::{Exact, Hours, Percent, Qty};
+    use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+    use module_sdk_ledger::typed::{ColumnValue, FieldValue};
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use serde_json::Value;
@@ -330,8 +331,8 @@ pub enum Formula {
 
 impl Formula {
     /// The formula of a type of vehicle (`vehicle.vehicleType`; a card without it is a car).
-    pub fn of_vehicle_type(t: Option<engine::core_catalogs::VehicleType>) -> Self {
-        use engine::core_catalogs::VehicleType;
+    pub fn of_vehicle_type(t: Option<module_sdk_ledger::core_catalogs::VehicleType>) -> Self {
+        use module_sdk_ledger::core_catalogs::VehicleType;
         match t {
             Some(VehicleType::Truck | VehicleType::DumpTruck) => Self::Transport,
             Some(VehicleType::Special) => Self::Special,
@@ -537,109 +538,114 @@ pub fn equipment_percent(coefficients: &[Coefficient], segments: &[Segment]) -> 
 
 /// Computes the norm of a trip; the total is rounded to `precision`.
 pub fn compute(input: &NormInput, precision: NormPrecision) -> NormResult {
-    let mut rows = Vec::new();
-    let n = &input.norm;
-    let trailer = n.trailer();
-    for s in &input.segments {
-        let k = segment_percent(&input.coefficients, s);
-        let factor = units::factor(k);
-        let hw = match s.kind {
-            SegmentKind::Outside => n.transport_outside.or(n.transport),
-            SegmentKind::City | SegmentKind::Offroad => n.transport,
-        };
-        let (exact, text) = match hw {
-            Some(hw) if input.formula == Formula::Transport && !s.tkm.is_zero() => {
-                // saturate: a vehicle without a trailer adds no norm of it
-                let hsap = n.base + trailer.unwrap_or_default();
-                let exact = (hsap.litres(s.km) + hw.litres(s.tkm)) * factor;
-                let text = format!(
-                    "0,01 × ({} × {} + {} × {}) × {} = {}",
-                    norm_text(hsap),
-                    plain(s.km),
-                    norm_text(hw),
-                    plain(s.tkm),
-                    factor_text(k),
-                    exact_litres(exact)
-                );
-                (exact, text)
-            }
-            _ => {
-                let hs = match input.formula {
-                    // saturate: a vehicle without a trailer adds no norm of it
-                    Formula::Transport => n.base + trailer.unwrap_or_default(),
-                    Formula::Mileage | Formula::Special => n.base,
-                };
-                let exact = hs.litres(s.km) * factor;
-                let text = format!(
-                    "0,01 × {} × {} × {} = {}",
-                    norm_text(hs),
-                    plain(s.km),
-                    factor_text(k),
-                    exact_litres(exact)
-                );
-                (exact, text)
-            }
-        };
-        rows.push(CalcRow {
-            part: Part::Route,
-            kind: Some(s.kind),
-            km: s.km,
-            tkm: s.tkm,
-            percent: Some(k),
-            formula: text,
-            exact,
-            qty: exact.to_qty(),
-        });
-    }
-    if let Some(hob) = n.equipment
-        && input.equipment_hours.is_positive()
-    {
-        let k = equipment_percent(&input.coefficients, &input.segments);
-        let exact = hob.litres(input.equipment_hours) * units::factor(k);
-        rows.push(CalcRow {
-            part: Part::Equipment,
-            kind: None,
-            km: Km::ZERO,
-            tkm: Tkm::ZERO,
-            percent: Some(k),
-            formula: format!(
-                "{} × {} × {} = {}",
-                norm_text(hob),
-                plain(input.equipment_hours),
-                factor_text(k),
-                exact_litres(exact)
-            ),
-            exact,
-            qty: exact.to_qty(),
-        });
-    }
-    if let Some(hon) = n.heater
-        && input.heater_hours.is_positive()
-    {
-        // Qон = Hон × 0,01 × KТ × τон (п. 4.2)
-        let exact = hon.litres(input.heater_hours) * input.heater_percent;
-        rows.push(CalcRow {
-            part: Part::Heater,
-            kind: None,
-            km: Km::ZERO,
-            tkm: Tkm::ZERO,
-            percent: None,
-            formula: format!(
-                "{} × 0,01 × {} × {} = {}",
-                norm_text(hon),
-                plain(input.heater_percent),
-                plain(input.heater_hours),
-                exact_litres(exact)
-            ),
-            exact,
-            qty: exact.to_qty(),
-        });
-    }
+    let mut rows: Vec<CalcRow> = input.segments.iter().map(|s| input.route(s)).collect();
+    rows.extend(input.equipment());
+    rows.extend(input.heater());
     let raw = rows.iter().fold(Exact::ZERO, |sum, r| sum + r.exact);
     NormResult {
         total: precision.round(raw),
         raw,
         rows,
+    }
+}
+
+impl NormInput {
+    /// The norm of a segment of the route by the formula of the vehicle (МР п. 4.1–4.4).
+    fn route(&self, segment: &Segment) -> CalcRow {
+        let norm = &self.norm;
+        let k = segment_percent(&self.coefficients, segment);
+        let factor = units::factor(k);
+        let base = match (self.formula, norm.trailer()) {
+            // Hsап = Hs + Hg × Gпр: the norm of the road train.
+            (Formula::Transport, Some(trailer)) => norm.base + trailer,
+            (Formula::Transport, None) | (Formula::Mileage | Formula::Special, _) => norm.base,
+        };
+        let per_work = match segment.kind {
+            SegmentKind::Outside => norm.transport_outside.or(norm.transport),
+            SegmentKind::City | SegmentKind::Offroad => norm.transport,
+        };
+        let (exact, litres) = match per_work {
+            Some(hw) if self.formula == Formula::Transport && !segment.tkm.is_zero() => (
+                (base.litres(segment.km) + hw.litres(segment.tkm)) * factor,
+                format!(
+                    "({} × {} + {} × {})",
+                    norm_text(base),
+                    plain(segment.km),
+                    norm_text(hw),
+                    plain(segment.tkm)
+                ),
+            ),
+            _ => (
+                base.litres(segment.km) * factor,
+                format!("{} × {}", norm_text(base), plain(segment.km)),
+            ),
+        };
+        CalcRow {
+            part: Part::Route,
+            kind: Some(segment.kind),
+            km: segment.km,
+            tkm: segment.tkm,
+            percent: Some(k),
+            formula: format!(
+                "0,01 × {litres} × {} = {}",
+                factor_text(k),
+                exact_litres(exact)
+            ),
+            exact,
+            qty: exact.to_qty(),
+        }
+    }
+
+    /// The norm of the hours of the special equipment (п. 3.5.1); `None` without them.
+    fn equipment(&self) -> Option<CalcRow> {
+        let norm = self.norm.equipment?;
+        if !self.equipment_hours.is_positive() {
+            return None;
+        }
+        let k = equipment_percent(&self.coefficients, &self.segments);
+        let exact = norm.litres(self.equipment_hours) * units::factor(k);
+        let formula = format!(
+            "{} × {} × {} = {}",
+            norm_text(norm),
+            plain(self.equipment_hours),
+            factor_text(k),
+            exact_litres(exact)
+        );
+        Some(CalcRow::of_hours(Part::Equipment, Some(k), formula, exact))
+    }
+
+    /// The norm of the hours of the heater: Qон = Hон × 0,01 × KТ × τон (п. 4.2); `None` without
+    /// them.
+    fn heater(&self) -> Option<CalcRow> {
+        let norm = self.norm.heater?;
+        if !self.heater_hours.is_positive() {
+            return None;
+        }
+        let exact = norm.litres(self.heater_hours) * self.heater_percent;
+        let formula = format!(
+            "{} × 0,01 × {} × {} = {}",
+            norm_text(norm),
+            plain(self.heater_percent),
+            plain(self.heater_hours),
+            exact_litres(exact)
+        );
+        Some(CalcRow::of_hours(Part::Heater, None, formula, exact))
+    }
+}
+
+impl CalcRow {
+    /// A row of hours worked: no segment, no mileage.
+    fn of_hours(part: Part, percent: Option<Percent>, formula: String, exact: Exact) -> CalcRow {
+        CalcRow {
+            part,
+            kind: None,
+            km: Km::ZERO,
+            tkm: Tkm::ZERO,
+            percent,
+            formula,
+            exact,
+            qty: exact.to_qty(),
+        }
     }
 }
 

@@ -4,17 +4,15 @@
 //! is a property of its schema, and every required property is present), enumeration strings are
 //! among the enumeration's values, and the schema names are those of the module (`Vat…`).
 
-use engine::prelude::*;
-use engine::usecase::{Command, Query};
 use mod_vat::usecases::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Command, Query};
 
 /// The shared schemas of the OpenRPC document (`FieldWarning` for a result's notices, …), which a
 /// result schema references without containing them.
 fn shared() -> &'static Value {
     static SHARED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    SHARED.get_or_init(
-        || json!({"components": {"schemas": engine::platform::api::openrpc::components::shared()}}),
-    )
+    SHARED.get_or_init(|| json!({"components": {"schemas": module_sdk_ledger::schema::shared()}}))
 }
 
 /// The schema `s` with its `$ref` (`#/components/schemas/…` of `root`, else of the shared

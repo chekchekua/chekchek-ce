@@ -4,8 +4,8 @@ import 'package:oblik/core/theme/app_theme.dart';
 import 'package:oblik/core/ui/dense_table/dense_table.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/matrix_grid/matrix_grid.dart';
-import 'package:oblik/features/documents/table_section_grid.dart';
-import 'package:oblik/features/reports/report_table.dart';
+import 'package:oblik/features/documents/table_section_grid/table_section_grid.dart';
+import 'package:oblik/core/ui/report/report_table/report_table.dart';
 
 import '../../../../harness_core/harness.dart';
 

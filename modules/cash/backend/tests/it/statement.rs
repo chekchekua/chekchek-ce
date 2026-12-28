@@ -3,7 +3,7 @@
 
 use crate::common::*;
 use base64::Engine as _;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 const MARCH_CP1251: &[u8] = include_bytes!("../fixtures/statement_march_cp1251.txt");
@@ -177,7 +177,7 @@ fn import_creates_drafts_and_skips_duplicates() {
     assert_eq!(r["posted"], json!([]));
     assert_eq!(r["errors"], json!([]));
     // documents by type
-    let count = |t: &mut engine::testing::TestApp, ty: &str| {
+    let count = |t: &mut module_sdk_ledger::testing::TestApp, ty: &str| {
         t.ok("doc.list", json!({"types": [ty], "status": "DRAFT"}))["total"].clone()
     };
     assert_eq!(count(&mut sx.f.t, "cash.bank_receipt"), 3);
@@ -270,7 +270,12 @@ fn import_with_posting_reports_lines_that_need_attention() {
     let out = sx.f.t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "cash.control").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &sx.f.org, "2026-03".parse().unwrap())
+        module_sdk_ledger::testing::run_closing_step(
+            ctx,
+            step.as_ref(),
+            &sx.f.org,
+            "2026-03".parse().unwrap(),
+        )
     });
     let drafts: Vec<&Diagnostic> = out
         .diagnostics
@@ -540,7 +545,7 @@ fn recognition_reports_a_broken_stored_payment() {
         json!({"types": ["cash.bank_receipt"], "counterparty": sx.f.customer}),
     );
     let receipt = rec["items"][0]["id"].as_str().unwrap().to_string();
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         sx.f.t.conn.execute(
             "UPDATE pri_core_documents SET status = 'POSTED',
                     body = json_set(body, '$.header.amount', 'зламано') WHERE id = ?1",

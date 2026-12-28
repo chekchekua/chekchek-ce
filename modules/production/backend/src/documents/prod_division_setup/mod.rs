@@ -7,27 +7,32 @@
 //! the fixed overhead within it is allocated to the products, and the rest goes to the cost of
 //! sales.
 
-use engine::document::Phase;
-use engine::kinds::{Division, Warehouse};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocFields, DocInvariants, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Division, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    DocDraft, DocFields, DocInvariants, DocTables, FieldSet, Kind, Ref, TypedRow,
+};
 
-use super::common::check_division;
+use super::common::{check_division, path};
 use crate::domain::calc::Capacity;
 use crate::model::SECTION;
 use crate::model::divisions::{
-    CapacityMeasure, DirectBase, OutputKind, OverheadBase, SettingsValue, WipMethod,
+    CapacityMeasure, DirectBase, OutputKind, OverheadBase, ServedWorkshop, SettingsValue, WipMethod,
 };
 use crate::model::fields;
+use crate::model::policy::FixedOverheadMethod;
 use crate::registers::DIVISION_SETTINGS;
 use crate::rules::notices::ProductionNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Налаштування виробничого підрозділу».
     pub DivisionSetup = "production.division_setup"
 );
-engine::typed_document!(DivisionSetup => header = DivisionSetupHeader);
+module_sdk_ledger::typed_document!(
+    DivisionSetup => header = DivisionSetupHeader, tables = DivisionSetupTables
+);
 
 /// Code of the document type.
 pub const DIVISION_SETUP: &str = DivisionSetup::CODE;
@@ -82,7 +87,29 @@ pub struct DivisionSetupHeader {
     pub output_kind: OutputKind,
 }
 
+/// A row of «Обслуговує цехи»: a workshop whose products bear the overhead of the division.
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct ServedWorkshopRow {
+    #[field(label = "Підрозділ", meta = fields::division_choices)]
+    pub division: Ref<Division>,
+    #[field(
+        label = "База при нормальній потужності",
+        hint = "Порожньо — програма ділить фактичну базу цеху на його завантаження; вкажіть для цеху, який місяць простояв"
+    )]
+    pub normal_base: Option<Amount>,
+}
+
+/// The table parts of «Налаштування виробничого підрозділу».
+#[derive(DocTables, Debug, Clone, PartialEq)]
+pub struct DivisionSetupTables {
+    /// Filled for a division that makes no products itself (a design office, a quality
+    /// laboratory): its overhead goes to the products of these workshops (НП(С)БО 16 п. 16).
+    #[table(label = "Обслуговує цехи")]
+    pub serves: Vec<ServedWorkshopRow>,
+}
+
 const F: <DivisionSetupHeader as FieldSet>::Ids = DivisionSetupHeader::F;
+const S: <ServedWorkshopRow as FieldSet>::Ids = ServedWorkshopRow::F;
 
 /// «Налаштування виробничого підрозділу».
 pub struct DivisionSetupType;
@@ -97,6 +124,7 @@ impl DocumentType for DivisionSetupType {
         .number_prefix("НВП-")
         // Semantic groups: the division and what it outputs have no group
         .header_of::<DivisionSetupHeader>()
+        .tables_of::<DivisionSetupTables>()
     }
 
     // The typical settings of the division are derived fields (`documents::derived`), so the type
@@ -104,7 +132,7 @@ impl DocumentType for DivisionSetupType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -115,7 +143,9 @@ impl DocumentType for DivisionSetupType {
         }
         let policy = crate::model::policy::production_policy(ctx, &doc.org, doc.date)?;
         let capacity = doc.header.read(F.normal_capacity)?.filter(|c| !c.is_zero());
-        if capacity.is_none() {
+        // A division that serves workshops makes no products: the capacity of the workshops counts.
+        let serves = !doc.rows(DivisionSetupTables::F.serves.name()).is_empty();
+        if capacity.is_none() && !serves {
             out.notice(Notice::on(
                 ProductionNotice::SetupCapacityMissing,
                 FieldError::new(
@@ -123,7 +153,7 @@ impl DocumentType for DivisionSetupType {
                 "Нормальну потужність не задано: постійні ЗВВ розподілятимуться повністю, без віднесення на собівартість реалізації (НП(С)БО 16 п. 16)",
             )));
         }
-        if policy.fixed_overhead_method == crate::model::policy::FixedOverheadMethod::NormativeRate
+        if policy.fixed_overhead_method == FixedOverheadMethod::NormativeRate
             && doc
                 .header
                 .read(F.fixed_overhead_norm)?
@@ -154,6 +184,14 @@ impl DocumentType for DivisionSetupType {
             normal_capacity: h.normal_capacity.map(SettingsValue::capacity_text),
             fixed_overhead_norm: h.fixed_overhead_norm,
             output_kind: h.output_kind,
+            serves: doc
+                .table(DivisionSetupTables::F.serves)?
+                .into_iter()
+                .map(|row| ServedWorkshop {
+                    division: row.division,
+                    normal_base: row.normal_base,
+                })
+                .collect(),
         };
         let mut set = MovementSet::new();
         set.info(InfoWrite {
@@ -161,21 +199,21 @@ impl DocumentType for DivisionSetupType {
             org: Some(doc.org),
             period: doc.date,
             dims: vec![h.division.to_string()],
-            value: value.to_value(),
+            value: value.to_value()?,
         });
         Ok(set)
     }
 }
 
-/// The invariants of «Налаштування виробничого підрозділу» (`engine::typed::DocInvariants`):
-/// the division, the closing level within the policy, the codes of the enumerations,
-/// no negative capacity or fixed overhead norm.
+/// The invariants of «Налаштування виробничого підрозділу»
+/// (`module_sdk_ledger::typed::DocInvariants`): the division, the closing level within the policy,
+/// the codes of the enumerations, no negative capacity or fixed overhead norm.
 impl DocInvariants for DivisionSetup {
     type Reading = DocDraft<DivisionSetup>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         // A code that is not in an enumeration's list is an error of the field; a malformed number
@@ -219,8 +257,72 @@ impl DocInvariants for DivisionSetup {
                 "Нормативні постійні ЗВВ не можуть бути від'ємними",
             ));
         }
+        check_served(doc, ctx, errors)?;
         Ok(())
     }
+}
+
+/// The workshops the division serves: each once, not the division itself, closed on a higher level
+/// (the overhead must reach their products before they are closed), no negative base.
+fn check_served(
+    doc: &DocDraft<DivisionSetup>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let table = DivisionSetupTables::F.serves.name();
+    let mut seen: Vec<Ref<Division>> = Vec::new();
+    for (i, row) in doc.tables.serves.iter().enumerate() {
+        let at = |field: &str| path(table, i, field);
+        if row.normal_base.is_some_and(|a| a.is_negative()) {
+            errors.push(FieldError::new(
+                at(S.normal_base.name()),
+                "База при нормальній потужності не може бути від'ємною",
+            ));
+        }
+        let Some(workshop) = row.division else {
+            errors.push(FieldError::new(
+                at(S.division.name()),
+                "Оберіть цех, який обслуговує підрозділ",
+            ));
+            continue;
+        };
+        if doc.header.division == Some(workshop) {
+            errors.push(FieldError::new(
+                at(S.division.name()),
+                "Підрозділ не може обслуговувати сам себе: оберіть інший цех",
+            ));
+            continue;
+        }
+        if seen.contains(&workshop) {
+            errors.push(FieldError::new(
+                at(S.division.name()),
+                "Цех уже є в списку: залиште один рядок",
+            ));
+            continue;
+        }
+        seen.push(workshop);
+        check_division(
+            ctx,
+            &doc.doc,
+            &at(S.division.name()),
+            Some(workshop),
+            errors,
+        )?;
+        let served =
+            crate::model::divisions::settings(ctx, &doc.doc.org, Some(workshop), doc.doc.date)?;
+        if let Some(level) = doc.header.closing_level
+            && level >= i64::from(served.closing_level)
+        {
+            errors.push(FieldError::new(
+                F.closing_level.name(),
+                format!(
+                    "Рівень закриття має бути нижчим за рівень цеху «{}» ({}): спершу закривається підрозділ, що обслуговує цех",
+                    served.name, served.closing_level
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Registers the document type with its invariants.

@@ -3,9 +3,9 @@
 
 pub mod local_taxes;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::closing::{ClosingInput, ClosingInputs};
+use module_sdk_ledger::closing::{ClosingInput, ClosingInputs};
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
     m.closing_step(local_taxes::LocalTaxStep);

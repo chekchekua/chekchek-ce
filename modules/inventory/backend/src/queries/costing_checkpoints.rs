@@ -1,13 +1,12 @@
 //! Checkpoints of the calculator `inventory.costing` (the state of a key just before a moment),
 //! kept in the module's own table `drv_inventory_cost_checkpoints` (`model/schema.rs`). Also the
-//! keys the calculator values: those in the core's valuation storage (`engine::stock::store`) and
-//! those that have checkpoints.
+//! keys the calculator values: those in the core's valuation storage
+//! (`module_sdk_ledger::stock::store`) and those that have checkpoints.
 
-use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::stock::Loc;
-use engine::stock::store::{self, Layouts};
-use rusqlite::{OptionalExtension, params};
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::Loc;
+use module_sdk_ledger::stock::{store, store::Layouts};
 
 use crate::domain::costing::state::CostState;
 use crate::domain::costing::{STOCK, StockKey};
@@ -43,14 +42,14 @@ fn parse_state(s: &str) -> Result<CostState> {
 /// requests or checkpoints, in key order.
 pub fn all_keys(ctx: &ReadCtx<'_>, layouts: &Layouts, org: &Id) -> Result<Vec<StockKey>> {
     let mut out = store::keys(ctx, layouts, org)?;
-    let mut stmt = ctx.own_tables().prepare_cached(
+    let stored = ctx.own_tables().rows(
         "SELECT DISTINCT warehouse, item FROM drv_inventory_cost_checkpoints WHERE org_id = ?1",
+        own::params![org],
+        |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
     )?;
-    let rows = stmt.query_map(params![org], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (place, item) = row?;
+    for (place, item) in stored {
+        // A place or an item that does not read names no key of the calculator: the recalculation
+        // rebuilds the checkpoints of the keys it knows, and the derived row stays unused.
         if let (Some(key), Ok(item)) = (place_of(layouts, &place), Id::parse(&item)) {
             out.insert(StockKey::at(key.0, key.1, item));
         }
@@ -60,27 +59,23 @@ pub fn all_keys(ctx: &ReadCtx<'_>, layouts: &Layouts, org: &Id) -> Result<Vec<St
 
 /// The latest checkpoint of a key at or before `at`: the state just before its moment.
 pub fn checkpoint_at_or_before(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     key: &StockKey,
     at: Moment,
 ) -> Result<Option<(Moment, CostState)>> {
-    let row: Option<(NaiveDate, i64, String)> = ctx
-        .own_tables()
-        .prepare_cached(
-            "SELECT date, seq, state FROM drv_inventory_cost_checkpoints
-             WHERE org_id = ?1 AND warehouse = ?2 AND item = ?3 AND (date, seq) <= (?4, ?5)
-             ORDER BY date DESC, seq DESC LIMIT 1",
-        )?
-        .query_row(
-            params![org, place_key(key), key.item, at.date, at.seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    match row {
-        Some((d, seq, s)) => Ok(Some((Moment::new(d, seq), parse_state(&s)?))),
-        None => Ok(None),
-    }
+    ctx.own_tables().first(
+        "SELECT date, seq, state FROM drv_inventory_cost_checkpoints
+         WHERE org_id = ?1 AND warehouse = ?2 AND item = ?3 AND (date, seq) <= (?4, ?5)
+         ORDER BY date DESC, seq DESC LIMIT 1",
+        own::params![org, place_key(key), key.item, at.date, at.seq],
+        |r| {
+            Ok((
+                Moment::new(r.get(0)?, r.get(1)?),
+                parse_state(&r.get::<String>(2)?)?,
+            ))
+        },
+    )
 }
 
 /// Deletes checkpoints of a key after `after` (all of them for `None`). A checkpoint exactly at
@@ -92,16 +87,16 @@ pub fn delete_checkpoints_after(
     after: Option<Moment>,
 ) -> Result<()> {
     let place = place_key(key);
-    tx.write_own_derived(crate::model::schema::COST_CHECKPOINTS, |own| match after {
+    tx.write_derived_rows(crate::model::schema::COST_CHECKPOINTS, |own| match after {
         Some(m) => own.execute(
             "DELETE FROM drv_inventory_cost_checkpoints
              WHERE org_id = ?1 AND warehouse = ?2 AND item = ?3 AND (date, seq) > (?4, ?5)",
-            params![org, place, key.item, m.date, m.seq],
+            own::params![org, place, key.item, m.date, m.seq],
         ),
         None => own.execute(
             "DELETE FROM drv_inventory_cost_checkpoints
              WHERE org_id = ?1 AND warehouse = ?2 AND item = ?3",
-            params![org, place, key.item],
+            own::params![org, place, key.item],
         ),
     })?;
     Ok(())
@@ -115,12 +110,12 @@ pub fn save_checkpoint(
     state: &CostState,
 ) -> Result<()> {
     let state = serde_json::to_string(state)?;
-    tx.write_own_derived(crate::model::schema::COST_CHECKPOINTS, |own| {
+    tx.write_derived_rows(crate::model::schema::COST_CHECKPOINTS, |own| {
         own.execute(
             "INSERT INTO drv_inventory_cost_checkpoints(org_id, warehouse, item, date, seq, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (org_id, warehouse, item, date, seq) DO UPDATE SET state = excluded.state",
-            params![org, place_key(key), key.item, at.date, at.seq, state],
+            own::params![org, place_key(key), key.item, at.date, at.seq, state],
         )
     })?;
     Ok(())
@@ -132,23 +127,25 @@ pub fn all_checkpoints(
     layouts: &Layouts,
     org: &Id,
 ) -> Result<Vec<(StockKey, Moment, CostState)>> {
-    let mut stmt = ctx.own_tables().prepare_cached(
+    let stored = ctx.own_tables().rows(
         "SELECT warehouse, item, date, seq, state FROM drv_inventory_cost_checkpoints
          WHERE org_id = ?1 ORDER BY warehouse, item, date, seq",
+        own::params![org],
+        |r| {
+            Ok((
+                r.get::<String>(0)?,
+                r.get::<Id>(1)?,
+                Moment::new(r.get(2)?, r.get(3)?),
+                r.get::<String>(4)?,
+            ))
+        },
     )?;
-    let rows = stmt.query_map([org], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Id>(1)?,
-            Moment::new(r.get(2)?, r.get(3)?),
-            r.get::<_, String>(4)?,
-        ))
-    })?;
+
     let mut out = Vec::new();
-    for row in rows {
-        let (place, i, m, s) = row?;
+    for (place, item, moment, state) in stored {
         if let Some((register, location)) = place_of(layouts, &place) {
-            out.push((StockKey::at(register, location, i), m, parse_state(&s)?));
+            let key = StockKey::at(register, location, item);
+            out.push((key, moment, parse_state(&state)?));
         }
     }
     Ok(out)

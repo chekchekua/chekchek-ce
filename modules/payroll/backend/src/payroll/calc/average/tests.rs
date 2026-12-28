@@ -1,8 +1,8 @@
 //! Tests of the averages and their traces.
 
 use crate::hr::WorkRate;
-use kernel::trace::{Calc, Unit};
-use kernel::{Exact, FractionalDays};
+use module_sdk_ledger::kernel::trace::{Calc, Unit};
+use module_sdk_ledger::kernel::{Exact, FractionalDays};
 use rust_decimal_macros::dec;
 
 use super::*;
@@ -89,7 +89,10 @@ fn src() -> Source {
 fn the_average_of_order_1266_is_traced_with_its_months_example_7() {
     // Example 7: 12 × 20 000 = 240 000 over 365 days = 657,5342…, unrounded.
     let avg = twelve(Order::O1266, "2025-02");
-    assert_eq!(avg.days, AverageDays::Calendar(kernel::Days::new(365)));
+    assert_eq!(
+        avg.days,
+        AverageDays::Calendar(module_sdk_ledger::kernel::Days::new(365))
+    );
     assert_eq!(avg.daily, a("657.53"));
     assert_eq!(
         avg.exact,
@@ -249,7 +252,7 @@ fn an_average_by_the_salary_not_below_the_minimum_wage() {
         from: None,
         to: d("2026-05-31"),
         earnings: Amount::ZERO,
-        days: AverageDays::Calendar(kernel::Days::new(365)),
+        days: AverageDays::Calendar(module_sdk_ledger::kernel::Days::new(365)),
         daily: Amount::ZERO,
         exact: None,
         by_salary: true,
@@ -262,10 +265,11 @@ fn an_average_by_the_salary_not_below_the_minimum_wage() {
                 salary_src: Source::Input,
                 rate: WorkRate::new(dec!(1)),
                 rate_src: Source::Input,
+                tariff: None,
                 min_wage: Some((a("8647"), src())),
                 divisor: SalaryDivisor::Days {
                     months: 12,
-                    days: AverageDays::Calendar(kernel::Days::new(365)),
+                    days: AverageDays::Calendar(module_sdk_ledger::kernel::Days::new(365)),
                     from: d("2025-06-01"),
                     to: d("2026-05-31"),
                 },

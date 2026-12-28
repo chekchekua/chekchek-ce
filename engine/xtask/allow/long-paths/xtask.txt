@@ -1,0 +1,22 @@
+# The zone `xtask` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/xtask/src/checks/coupling.rs 1
+engine/xtask/src/checks/db_opens.rs 1
+engine/xtask/src/checks/deps.rs 1
+engine/xtask/src/checks/fold_reads.rs 1
+engine/xtask/src/checks/foreign_sql.rs 2
+engine/xtask/src/checks/law_literals.rs 2
+engine/xtask/src/checks/module_surface.rs 2
+engine/xtask/src/checks/name_order.rs 1
+engine/xtask/src/checks/raw_sql.rs 1
+engine/xtask/src/checks/sql_format.rs 1
+engine/xtask/src/checks/sqlite_dialect.rs 1
+engine/xtask/src/modules/mod.rs 2
+engine/xtask/src/modules/scaffold.rs 1
+engine/xtask/src/rules/json_sql.rs 2
+engine/xtask/src/rules/literal_codes.rs 4
+engine/xtask/src/rules/print_literals.rs 2
+engine/xtask/src/rules/string_ref_fields.rs 1
+engine/xtask/src/rules/today_reads.rs 1
+engine/xtask/src/workspace.rs 1

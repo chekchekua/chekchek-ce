@@ -9,7 +9,7 @@ import '../../../core/providers.dart';
 import '../../../core/session.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/data_display.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 
 // --- organization ------------------------------------------------------------
 

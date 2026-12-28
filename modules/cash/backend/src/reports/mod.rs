@@ -20,7 +20,7 @@ pub use book::{BankStatementParams, CashBookParams};
 pub use cash_book::CashBook;
 pub use cash_settlements_limit::{CASH_SETTLEMENTS_REPORT, CashSettlementsReport};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the reports (their print forms: [`crate::print::register`]).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

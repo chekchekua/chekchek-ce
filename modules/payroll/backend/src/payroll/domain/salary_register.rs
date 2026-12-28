@@ -5,7 +5,7 @@
 //! a template on the bank account card ([`parse_template`]); a blank template is the general format
 //! ([`RegisterColumn::GENERAL`]). Pure functions with unit tests.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// A line of the register: one employee.
 #[derive(Debug, Clone, PartialEq)]

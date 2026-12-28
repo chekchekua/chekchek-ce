@@ -5,10 +5,11 @@
 // value as an object of the parts.
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' show Size;
 import 'package:oblik/core/json.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../../../harness_core/harness.dart';
 import '../../../../../support/fake_rpc.dart';
@@ -82,6 +83,26 @@ void main() {
     await app.screen.keys.escape();
     expect(composite.partsDialog.exists, isFalse);
   });
+
+  for (final (way, give) in <(String, Future<void> Function(TestApp))>[
+    ('Ctrl+S', (app) => app.catalogItem.save()),
+    ('Ctrl+Enter', (app) => app.catalogItem.saveAndClose()),
+    ('кнопка', (app) => app.catalogItem.saveAndCloseButton.tap()),
+  ]) {
+    testWidgets('$way right after typing the address: the server gets what the '
+        'field shows', (tester) async {
+      final rpc = compositeRpc(address: oldAddressLine);
+      final app = await _open(tester, rpc);
+      await app.catalogItem
+          .field('address')
+          .first(DsCompositeFieldHarness.kind)
+          .typeLine('Via Torino 15, Milano');
+      await give(app);
+      expect(rpc.count('catalog.save'), 1);
+      final saved = asJsonMap(rpc.lastParams('catalog.save')['item']);
+      expect(asJsonMap(saved['data'])['address'], 'Via Torino 15, Milano');
+    }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+  }
 
   testWidgets('no address: an empty field', (tester) async {
     final app = await _open(tester, compositeRpc());

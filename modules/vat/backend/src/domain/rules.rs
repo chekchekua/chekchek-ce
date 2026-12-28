@@ -7,8 +7,8 @@
 //! `crate::invoices::registers::erpn::demo_model::simulator_model`.
 
 use chrono::{Datelike, Duration, NaiveDate};
-use engine::prelude::*;
-use kernel::{Days, Percent};
+use module_sdk_ledger::kernel::{Days, Percent};
+use module_sdk_ledger::prelude::*;
 
 /// What the penalty for late registration of a document is computed on (п. 120-1.1 ПКУ): the scale
 /// applied to its VAT, or its volume (2 % of the supply without VAT, at most the cap, абз. 7–12).
@@ -47,7 +47,7 @@ impl MinBasePenalty {
 
 /// Regime of the registration deadlines: the variants of the norm `vat.reg_deadline_regime`
 /// (`crate::model::norms::REGIME`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 pub enum Regime {
     /// Martial law (п. 89, 90 підрозд. 2 розд. XX ПКУ, Закон № 2876-IX, for documents drawn up
@@ -483,7 +483,7 @@ impl DeadlineRules {
     pub fn final_registration_day(&self, date: NaiveDate) -> NaiveDate {
         match self.max_days {
             Some(days) => date + Duration::days(days.get()),
-            None => kernel::dates::OPEN_END,
+            None => module_sdk_ledger::kernel::dates::OPEN_END,
         }
     }
 
@@ -497,9 +497,18 @@ impl DeadlineRules {
                 .is_some_and(|scale| scale.beyond_end(days))
     }
 
+    /// The last day by a longer term, in force `later`, for a document drawn up on `date` whose own
+    /// term had run out before it (п. 198.6 ПКУ in the redaction of 03.12.2017, 1095 days; whether it
+    /// brings a lapsed right back the law does not say, unverified). `None`: `later` has no such term.
+    pub fn lengthened_credit_day(&self, later: &Self, date: NaiveDate) -> Option<NaiveDate> {
+        // The longer term is that of the documents the last day of п. 80 підрозд. 2 розд. XX is for.
+        (self.credit_last_day.is_none() && later.credit_last_day.is_some())
+            .then(|| date + Duration::days(later.credit_days.get()))
+    }
+
     /// The last day of the right to the tax credit by a supplier's tax invoice / adjustment drawn
     /// up on `date` (п. 198.6 абз. 4, 5 ПКУ: 365 calendar days from that date, or 1095 for the
-    /// documents of 03.12.2017–31.12.2021, capped by п. 80 підрозд. 2 розд. XX).
+    /// documents of 03.12.2016–31.12.2021, capped by п. 80 підрозд. 2 розд. XX).
     pub fn final_credit_day(&self, date: NaiveDate) -> NaiveDate {
         let last = date + Duration::days(self.credit_days.get());
         match self.credit_last_day {
@@ -526,7 +535,7 @@ pub struct SimulatorRules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::{amount, date};
+    use module_sdk_ledger::testing::{amount, date};
     use rust_decimal_macros::dec;
 
     fn scale(rows: &[(u32, Decimal)]) -> PenaltySchedule {
@@ -883,7 +892,7 @@ mod tests {
 
     #[test]
     fn regime_codes() {
-        use engine::norms::keys::NormVariants;
+        use module_sdk_ledger::norms::keys::NormVariants;
         assert_eq!(Regime::of_code("GENERAL"), Some(Regime::General));
         assert_eq!(Regime::of_code("MARTIAL"), Some(Regime::Martial));
         assert_eq!(

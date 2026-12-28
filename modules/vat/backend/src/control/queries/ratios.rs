@@ -2,27 +2,34 @@
 //! event, the balance of 643 against the VAT of advances and of documents awaiting registration,
 //! the tax credit at risk and the expected supplier adjustments.
 
-use std::collections::{BTreeMap, HashMap};
+mod build;
+mod currency;
+
+pub use build::compute;
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use crate::domain::rules::DeadlineRules;
+use crate::domain::dates::DATA_START;
 use crate::domain::text::contract_label;
 use crate::invoices::documents::rows::InvoiceTotals;
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::invoices::documents::{
-    TAX_ADJUSTMENT, TAX_INVOICE, decrease_registered_on, invoice_basis, registered_incoming,
+    TAX_ADJUSTMENT, TAX_INVOICE, adjusts_reverse_charge, decrease_registered_on,
+    decreases_by_registration, invoice_basis, registered_incoming, registered_without_vat,
 };
-use crate::invoices::queries::first_event::{self, ContractKey, Direction, EventKind, Step};
+use crate::invoices::queries::first_event::{
+    self, ContractKey, Direction, EventKind, MisplacedReturns,
+};
 use crate::invoices::registers::erpn::{self, Submitted};
 use crate::model::reasons::ReasonType;
 use crate::registers::vat_invoices::{InvoiceBasis, InvoiceDirection, REGISTER, VatInvoiceRecord};
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::typed::TypedRow;
-use engine::vat::Kind643;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::{Kind643, liability};
 
 /// A decrease of the first event of a contract (a return of goods, a refund of a payment, a lower
 /// price), dated through the end of a period, that the decreasing adjustments drawn up through that
@@ -36,6 +43,10 @@ pub struct OpenDecrease {
     /// The decrease of the cover (gross) and its VAT.
     pub gross: Amount,
     pub vat: Amount,
+    /// The adjustment that a return under a contract in a foreign currency calls for, at the rate of
+    /// the tax invoice, and the kopecks of its rounding (`ratios::currency`). `None` for a decrease
+    /// in hryvnias, whose adjustment is for `gross`.
+    pub at_invoice_rate: Option<(Amount, Amount)>,
     /// The part of `gross` and of `vat` that no decreasing adjustment covers.
     pub open: Amount,
     pub open_vat: Amount,
@@ -64,7 +75,7 @@ pub struct ContractControl {
     /// Balance of 643 (Dt − Ct) at the end of the period.
     pub vat643: Amount,
     /// VAT of decreasing adjustments drawn up through the end of the period and not registered
-    /// by the buyer by then: it stays on Dt 643 until the registration.
+    /// in ЄРПН by then: it stays on Dt 643 until the registration.
     pub awaiting_buyer: Amount,
     /// VAT of unregistered decreasing adjustments whose term has passed (1095 days from the tax
     /// invoice, п. 192.1 ПКУ). They can no longer decrease the liabilities, and the balance of 643
@@ -78,9 +89,21 @@ pub struct ContractControl {
     /// абзац). Included in `expected643`; the VAT of those past the term of registration goes to
     /// `expired_decrease`.
     pub uncovered_decrease: Amount,
+    /// VAT of the decreases of the price that wait for the settlement at the new price: their
+    /// adjustment is dated with the last payment (the policy `vat.priceDecreaseAdjustmentDate`),
+    /// and until then the decrease waits on the debit of 643 like any other. The first event keeps
+    /// the old price, so `expected643` includes it already.
+    pub awaiting_settlement: Amount,
     /// Decreasing adjustments drawn up through the end of the period in excess of all the decreases
     /// of the first event through that day (gross): adjustments that no decrease calls for.
     pub excess_decreased: Amount,
+    /// The first event through the end of the period: what the tax invoices less the decreasing
+    /// adjustments should come to (gross).
+    pub first_event: Amount,
+    /// The returns through the end of the period recorded on a deal that shipped nothing: they
+    /// lowered no first event, so [`Self::required_decrease`] and [`Self::open_decreases`] do not
+    /// have them ([`first_event::misplaced_returns`]).
+    pub misplaced_returns: Option<MisplacedReturns>,
     /// VAT of tax invoices of type 14 dated through the end of the period and not registered in
     /// ЄРПН by then: Dt 643 waits for the credit entry Dt 644 Ct 643 of the registration
     /// (п. 208.2, 198.2, 198.6 ПКУ).
@@ -90,12 +113,12 @@ pub struct ContractControl {
     /// report; they have been on 641 since the event (Dt 949 Ct 641) and do not touch 643.
     pub compensating: Amount,
     /// VAT that a module accounts for on the debit of 643 at the end of the period
-    /// (`engine::ports::VatLiabilityExplainer`): the liabilities of the first event of a supply
-    /// whose revenue is not recognized yet, such as goods still at a commission agent.
+    /// (`module_sdk_ledger::ports::VatLiabilityExplainer`): the liabilities of the first event of a
+    /// supply whose revenue is not recognized yet, such as goods still at a commission agent.
     pub explained: Amount,
     /// Expected balance of 643: VAT of unclosed advances + `uncovered_decrease` +
     /// `awaiting_buyer` + `awaiting_registration` + `explained` (− `compensating` only under the
-    /// scheme «через податкову накладну», `engine::vat::liability::pending_on_643`).
+    /// scheme «через податкову накладну», `module_sdk_ledger::vat::liability::pending_on_643`).
     pub expected643: Amount,
     /// The balance of 643 at the end of the period by «Вид залишку ПДВ», indexed
     /// by `Kind643::index`: «ПДВ авансу», «зменшення, що чекає реєстрації РК», «товари в
@@ -123,29 +146,48 @@ impl ContractControl {
             .sum()
     }
 
+    /// The decreases that the misplaced returns would make and no adjustment covers: an adjustment
+    /// drawn up by hand is not in excess of them (gross).
+    pub fn misplaced_decrease(&self) -> Amount {
+        match &self.misplaced_returns {
+            Some(m) => (m.decrease - self.excess_decreased).max_of(Amount::ZERO),
+            None => Amount::ZERO,
+        }
+    }
+
+    /// The adjustments above the decreases of the first event, those of the misplaced returns
+    /// included (gross).
+    pub fn undue_decreased(&self) -> Amount {
+        match &self.misplaced_returns {
+            Some(m) => (self.excess_decreased - m.decrease).max_of(Amount::ZERO),
+            None => self.excess_decreased,
+        }
+    }
+
     pub fn balance_difference(&self) -> Amount {
         self.vat643 - self.expected643
     }
 
     /// The expected balance of every kind of 643. «ПДВ авансу»: the VAT of the advances not closed
     /// (the rest of [`Self::expected643`]). «зменшення»: the decreases no adjustment is drawn up
-    /// for (`uncovered_decrease`) and the adjustments waiting for the buyer (`awaiting_buyer`).
+    /// for (`uncovered_decrease`), those waiting for the settlement (`awaiting_settlement`) and the
+    /// adjustments waiting for their registration (`awaiting_buyer`).
     /// «товари в комісіонера»: what a module explains (`explained`). «не визначено»: only what the
     /// switched-off scheme «через податкову накладну» keeps on 643 (the tax invoices of type 14
     /// awaiting registration, less the compensating liabilities waiting for the consolidated tax
     /// invoice). The sum is [`Self::expected643`].
     pub fn expected_kinds(&self) -> [Amount; 4] {
-        let type14 = if engine::vat::liability::reverse_charge_on_644() {
+        let type14 = if module_sdk_ledger::vat::liability::reverse_charge_on_644() {
             Amount::ZERO
         } else {
             self.awaiting_registration
         };
-        let compensating = if engine::vat::liability::pending_on_643() {
+        let compensating = if module_sdk_ledger::vat::liability::pending_on_643() {
             self.compensating
         } else {
             Amount::ZERO
         };
-        let pending = self.uncovered_decrease + self.awaiting_buyer;
+        let pending = self.uncovered_decrease + self.awaiting_settlement + self.awaiting_buyer;
         let undefined = type14 - compensating;
         let advance = self.expected643 - pending - self.explained - undefined;
         [advance, pending, self.explained, undefined]
@@ -168,6 +210,7 @@ impl ContractControl {
     pub fn is_ok(&self) -> bool {
         self.issue_difference().is_zero()
             && self.decrease_difference().is_zero()
+            && self.misplaced_decrease().is_zero()
             && self.balance_difference().is_zero()
             && self.kind_differences().is_empty()
     }
@@ -185,8 +228,7 @@ fn deal_key(d: &Document) -> Result<ContractKey> {
 
 /// The VAT total of a tax invoice or an adjustment.
 fn vat_of(d: &Document) -> Result<Amount> {
-    // saturate: a blank total is zero, as the form shows it
-    Ok(d.totals.read(InvoiceTotals::F.vat)?.unwrap_or(Amount::ZERO))
+    d.totals.read_or_default(InvoiceTotals::F.vat)
 }
 
 /// The reason type of a tax invoice (`None` if blank; a stored code that is not in the list is an
@@ -202,366 +244,16 @@ fn is_increase(d: &Document) -> Result<bool> {
     crate::invoices::documents::tax_adjustment::is_increase(d)
 }
 
-/// The words of a decrease of the first event for a message: the event of the step that lowered
-/// the cover the most.
-fn decrease_what(step: &Step) -> &'static str {
-    let Some(e) = step
-        .group
-        .events
-        .iter()
-        .filter(|e| e.gross.is_negative())
-        .max_by_key(|e| e.gross.abs())
-    else {
-        return "зменшення першої події";
-    };
-    match e.kind {
-        EventKind::Return => "повернення товарів",
-        EventKind::Payment => "повернення оплати",
-        EventKind::Shipment => match e.adjustment_reason {
-            Some("PRICE") => "зменшення ціни",
-            Some("QTY") => "зменшення обсягу послуг",
-            _ => "зменшення відвантаження",
-        },
-        EventKind::Offset
-        | EventKind::Netting
-        | EventKind::NettingAdvance
-        | EventKind::Transfer
-        | EventKind::Held
-        | EventKind::Credit => "зменшення першої події",
-    }
-}
-
-/// Control figures of all contracts with VAT activity (sales side) for a period.
-pub fn compute(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<ContractControl>> {
-    let end = MomentBound::end_of_day(period.last_day());
-    let mut out: BTreeMap<ContractKey, ContractControl> = BTreeMap::new();
-    // Every decrease of the first event through the end of the period, by contract.
-    let mut decreases: BTreeMap<ContractKey, Vec<OpenDecrease>> = BTreeMap::new();
-    for (key, events) in first_event::load(ctx, org, Direction::Out, end, None)? {
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        let mut required_vat = Amount::ZERO;
-        let mut shipment_vat = Amount::ZERO;
-        for step in first_event::walk(events) {
-            let delta = step.delta();
-            let delta_vat = step.delta_vat();
-            if delta.is_negative() {
-                decreases.entry(key).or_default().push(OpenDecrease {
-                    date: step.group.moment.date,
-                    what: decrease_what(&step),
-                    gross: -delta,
-                    vat: delta_vat,
-                    open: -delta,
-                    open_vat: delta_vat,
-                    expired: false,
-                });
-            }
-            required_vat += if delta.is_negative() {
-                -delta_vat
-            } else {
-                delta_vat
-            };
-            // A step that releases held decreases repeats the events of the step they came from, so
-            // they are counted there.
-            if !step.released {
-                for e in &step.group.events {
-                    if matches!(e.kind, EventKind::Shipment | EventKind::Return) {
-                        shipment_vat += e.vat;
-                    }
-                }
-            }
-            // A balance moved by a replacement of a party carries its VAT, so 643 of the contract
-            // holds the VAT of its advance. An advance taken over brings the VAT of the cover it
-            // brought (`shift`) onto 643 of this contract, and an advance given away takes its VAT
-            // off as a shipment would. A debt taken over brings its cover and its shipment alike,
-            // while a debt given away changes neither, so it adds nothing.
-            let (moved, moved_vat) = step
-                .group
-                .events
-                .iter()
-                .filter(|e| e.kind == EventKind::Transfer)
-                .fold((Amount::ZERO, Amount::ZERO), |(g, v), e| {
-                    (g + e.gross, v + e.vat)
-                });
-            if moved.is_positive() {
-                shipment_vat +=
-                    moved_vat - engine::vat::liability::share(moved_vat, step.shift, moved);
-            } else if moved.is_negative() {
-                required_vat += engine::vat::liability::share(-moved_vat, step.shift, -moved);
-            }
-            if period.contains(step.group.moment.date) && !step.released {
-                for e in &step.group.events {
-                    match e.kind {
-                        // The money a payment agent credited is money received.
-                        EventKind::Payment | EventKind::Credit => c.payments += e.gross,
-                        // The money of returned goods credited as an advance moves no money, and
-                        // neither does a netting or the money a payment agent holds.
-                        EventKind::Offset
-                        | EventKind::Netting
-                        | EventKind::NettingAdvance
-                        | EventKind::Transfer
-                        | EventKind::Held => {}
-                        EventKind::Shipment | EventKind::Return => c.shipments += e.gross,
-                    }
-                }
-                if delta.is_positive() {
-                    c.required += delta;
-                } else {
-                    c.required_decrease -= delta;
-                }
-            }
-        }
-        c.expected643 = required_vat - shipment_vat;
-    }
-    // Decreasing adjustments waiting for the buyer's registration at the end of the period.
-    for (key, vat) in expired_decreases(ctx, org, period.last_day())? {
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.expired_decrease = vat;
-    }
-    for (key, vat) in awaiting_buyer(ctx, org, period.last_day())? {
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.awaiting_buyer = vat;
-        c.expected643 += vat;
-    }
-    // Tax invoices of type 14 waiting for the registration at the end of the period.
-    for (key, vat) in awaiting_registration(ctx, org, period.last_day())? {
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.awaiting_registration = vat;
-        // That VAT now waits on the debit of 644 (`engine::vat::liability::reverse_charge_on_644`).
-        if !engine::vat::liability::reverse_charge_on_644() {
-            c.expected643 += vat;
-        }
-    }
-    // The compensating liabilities waiting for the consolidated tax invoice are those of the
-    // compensating events not yet covered by a consolidated tax invoice of type 08 (п. 198.5,
-    // ст. 199 ПКУ; Порядок № 1307 п. 11). Once it is drawn up, nothing waits. They stand on the
-    // credit of 643 only under the scheme where the tax invoice books the liability: there the
-    // event books Dt 949 Ct 643, and the consolidated tax invoice (Dt 643 Ct 641) closes that
-    // credit balance. Under the scheme in force the event books Dt 949 Ct 641 at once
-    // (`engine::vat::liability::direct`).
-    //
-    // Reads every VAT event from the earliest date chekchek accepts.
-    // saturate: the start of all data: 1 January of the earliest year chekchek accepts
-    let since = NaiveDate::from_ymd_opt(kernel::MIN_YEAR, 1, 1).unwrap_or(NaiveDate::MIN);
-    let mut compensating: BTreeMap<ContractKey, Amount> = BTreeMap::new();
-    for r in ctx.turnovers(
-        first_event::EVENTS,
-        org,
-        since,
-        period.last_day(),
-        &DimFilter::new()
-            .dim(VatEventRecord::F.direction, &VatDirection::Out)
-            .is_in(
-                VatEventRecord::F.event.name(),
-                [
-                    VatEventKind::NotObjectUse.code(),
-                    VatEventKind::PartialUse.code(),
-                    VatEventKind::ExemptUse.code(),
-                ],
-            ),
-        &[
-            VatEventRecord::F.counterparty.name(),
-            VatEventRecord::F.contract.name(),
-        ],
-        Periodicity::None,
-    )? {
-        let e = VatEventRecord::F;
-        let vat = r.net_amount(e.vat_amount.name())?;
-        *compensating
-            .entry(ContractKey::stored(
-                r.dim(e.counterparty.name()),
-                r.dim(e.contract.name()),
-            )?)
-            .or_default() += vat;
-    }
-    for (key, issued) in consolidated_issued(ctx, org, period.last_day())? {
-        *compensating.entry(key).or_default() -= issued;
-    }
-    for (key, waiting) in compensating {
-        let waiting = waiting.max_of(Amount::ZERO);
-        if waiting.is_zero() {
-            continue;
-        }
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.compensating += waiting;
-        // The compensating liabilities are on 641 since the event; only the scheme «через податкову
-        // накладну» keeps them on the credit of 643 until the consolidated invoice.
-        if engine::vat::liability::pending_on_643() {
-            c.expected643 -= waiting;
-        }
-    }
-    // The VAT that a module accounts for on the debit of 643: for goods at a commission agent, the
-    // tax invoice of the transfer charged it, and the agent's report will take it to the revenue
-    // (пп. «е» пп. 14.1.191, п. 187.1 ПКУ, НП(С)БО 15 п. 8).
-    // Asks every module that explains it (`Many`; with none, nothing is explained).
-    for port in ctx
-        .app()
-        .contributions::<dyn engine::ports::VatLiabilityExplainer>()
-    {
-        for e in port.item().explained_643(ctx, org, period.last_day())? {
-            let key = ContractKey {
-                counterparty: Some(e.counterparty),
-                contract: Some(e.contract),
-            };
-            let c = out.entry(key).or_insert_with(|| ContractControl {
-                key,
-                ..Default::default()
-            });
-            c.explained += e.vat;
-            c.expected643 += e.vat;
-        }
-    }
-    // Issued documents of the period.
-    for r in ctx.turnovers(
-        REGISTER,
-        org,
-        period.first_day(),
-        period.last_day(),
-        &DimFilter::new()
-            .dim(VatInvoiceRecord::F.direction, &InvoiceDirection::Out)
-            .is_in(
-                VatInvoiceRecord::F.basis.name(),
-                [InvoiceBasis::Shipment.code(), InvoiceBasis::Payment.code()],
-            ),
-        &[
-            VatInvoiceRecord::F.counterparty.name(),
-            VatInvoiceRecord::F.contract.name(),
-            VatInvoiceRecord::F.kind.name(),
-        ],
-        Periodicity::None,
-    )? {
-        let v = VatInvoiceRecord::F;
-        let key = ContractKey::stored(r.dim(v.counterparty.name()), r.dim(v.contract.name()))?;
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.issued += r.receipt.amount(v.base.name())? + r.receipt.amount(v.vat.name())?;
-        c.decreased += r.expense.amount(v.base.name())? + r.expense.amount(v.vat.name())?;
-    }
-    // Finds the decreases of the first event that no decreasing adjustment drawn up through the end
-    // of the period covers. The adjustments are taken against the decreases in their order, and
-    // what is left waits for its adjustment on the debit of 643 (the state before the adjustment).
-    let adjusted = decreasing_adjustments(ctx, org, since, period.last_day())?;
-    let mut invoices: Option<BTreeMap<ContractKey, Vec<NaiveDate>>> = None;
-    for (key, mut list) in decreases {
-        // A contract without decreasing adjustments covers nothing.
-        let mut left = match adjusted.get(&key) {
-            Some(a) => *a,
-            None => Amount::ZERO,
-        };
-        for d in &mut list {
-            let take = left.min_of(d.gross).max_of(Amount::ZERO);
-            left -= take;
-            d.open = d.gross - take;
-            d.open_vat = if d.open == d.gross {
-                d.vat
-            } else if d.open.is_zero() {
-                Amount::ZERO
-            } else {
-                Amount::allocate(d.vat, &[d.open.decimal(), take.decimal()])?[0]
-            };
-        }
-        list.retain(|d| d.open.is_positive());
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.excess_decreased = left.max_of(Amount::ZERO);
-        if list.is_empty() {
-            continue;
-        }
-        let invoices = match &mut invoices {
-            Some(i) => i,
-            None => invoices.insert(first_event_invoice_dates(ctx, org, period.last_day())?),
-        };
-        for d in &mut list {
-            // The latest tax invoice of the contract dated through the decrease.
-            let latest = invoices
-                .get(&key)
-                .and_then(|dates| dates.iter().filter(|t| **t <= d.date).max().copied());
-            d.expired = match latest {
-                Some(t) => {
-                    DeadlineRules::load(ctx, t)?.final_registration_day(t) < period.last_day()
-                }
-                None => false,
-            };
-            if d.expired {
-                c.expired_decrease += d.open_vat;
-            } else {
-                c.uncovered_decrease += d.open_vat;
-                c.expected643 += d.open_vat;
-            }
-        }
-        c.open_decreases = list;
-    }
-    // Reads the balances of 643 by «Вид залишку ПДВ»; an id that no kind names counts as «не
-    // визначено».
-    let balances = ctx.account_balance(
-        org,
-        &AccountQuery::new(acc::TAX_LIABILITIES.code()).by_subconto(3),
-        end,
-    )?;
-    let mut ids: HashMap<String, Kind643> = HashMap::new();
-    for k in Kind643::ALL {
-        if let Some(r) = k.item().find(ctx)? {
-            ids.insert(r.id().to_string(), k);
-        }
-    }
-    let mut by_key: HashMap<ContractKey, (Amount, [Amount; 4])> = HashMap::new();
-    for b in &balances {
-        // A side without a kind (or with an id no kind names) counts as «не визначено».
-        let kind = match b.sub[2].as_deref().and_then(|s| ids.get(s).copied()) {
-            Some(k) => k,
-            None => Kind643::Undefined,
-        };
-        let e = by_key
-            .entry(ContractKey::stored(
-                b.sub[0].as_deref(),
-                b.sub[1].as_deref(),
-            )?)
-            .or_default();
-        e.0 += b.net();
-        e.1[kind.index()] += b.net();
-    }
-    for (key, (net, kinds)) in by_key {
-        let c = out.entry(key).or_insert_with(|| ContractControl {
-            key,
-            ..Default::default()
-        });
-        c.vat643 = net;
-        c.vat643_kinds = kinds;
-    }
-    for c in out.values_mut() {
-        c.expected643_kinds = c.expected_kinds();
-    }
-    Ok(out.into_values().collect())
-}
-
 /// The posted tax invoices and adjustments of one organization, read once for a pass that queries
 /// the functions below for many months ([`PostedHeads::enter`]).
 struct Posted {
     org: Id,
     through: NaiveDate,
-    docs: Vec<std::rc::Rc<Document>>,
+    docs: Vec<Rc<Document>>,
 }
 
 thread_local! {
-    static POSTED: std::cell::RefCell<Option<std::rc::Rc<Posted>>> =
+    static POSTED: std::cell::RefCell<Option<Rc<Posted>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -583,14 +275,14 @@ impl PostedHeads {
         }
         let docs = read_posted(ctx, org, &[TAX_INVOICE, TAX_ADJUSTMENT], through)?
             .into_iter()
-            .map(std::rc::Rc::new)
+            .map(Rc::new)
             .collect();
         let posted = Posted {
             org: *org,
             through,
             docs,
         };
-        POSTED.with(|p| *p.borrow_mut() = Some(std::rc::Rc::new(posted)));
+        POSTED.with(|p| *p.borrow_mut() = Some(Rc::new(posted)));
         Ok(PostedHeads { owner: true })
     }
 }
@@ -612,7 +304,7 @@ fn posted(
     org: &Id,
     types: &[&str],
     end: NaiveDate,
-) -> Result<Vec<std::rc::Rc<Document>>> {
+) -> Result<Vec<Rc<Document>>> {
     let held = POSTED.with(|p| p.borrow().clone());
     if let Some(held) = held.filter(|h| h.org == *org && end <= h.through) {
         return Ok(held
@@ -624,7 +316,7 @@ fn posted(
     }
     Ok(read_posted(ctx, org, types, end)?
         .into_iter()
-        .map(std::rc::Rc::new)
+        .map(Rc::new)
         .collect())
 }
 
@@ -693,21 +385,65 @@ pub fn consolidated_issued(
     Ok(out)
 }
 
-/// Decreasing adjustments of the first event dated `since` through `end`, registered or not, gross,
-/// by contract: the expense side of the `OUT` movements of `vat.invoices` with the bases shipment
-/// and payment. They are what covers the decreases of the first event through that day.
-fn decreasing_adjustments(
+/// What is drawn up for the first event of a contract, registered or not (gross).
+#[derive(Debug, Clone, Copy, Default)]
+struct Invoiced {
+    /// The tax invoices and the increasing adjustments.
+    issued: Amount,
+    /// The decreasing adjustments: they cover the decreases of the first event.
+    decreased: Amount,
+}
+
+impl Invoiced {
+    /// The part of the adjustments that no decrease calls for, when the first event never fell. An
+    /// adjustment to an invoice drawn up twice or for too much brings the invoices down to the
+    /// first event, so it is not in excess. While the invoices are short of the first event, one
+    /// of them is not drawn up yet, and what an adjustment answers cannot be told: nothing.
+    fn undue(self, first_event: Amount) -> Amount {
+        let surplus = self.issued - first_event;
+        // A kopeck is the rounding of the net and the VAT of the rows.
+        let tolerance = crate::domain::rows::tolerance();
+        if surplus < -tolerance {
+            return Amount::ZERO;
+        }
+        let undue = self.decreased - surplus.max_of(Amount::ZERO);
+        if undue > tolerance {
+            undue
+        } else {
+            Amount::ZERO
+        }
+    }
+}
+
+/// The posted decreasing adjustments of the first event of a contract dated in `period`, by date.
+pub fn decreasing_documents(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    since: NaiveDate,
+    key: ContractKey,
+    period: Period,
+) -> Result<Vec<Id>> {
+    let mut out = Vec::new();
+    for d in posted(ctx, org, &[TAX_ADJUSTMENT], period.last_day())? {
+        if period.contains(d.date) && deal_key(&d)? == key && !is_increase(&d)? {
+            out.push(d.id);
+        }
+    }
+    Ok(out)
+}
+
+/// What is drawn up for the first event through `end`, by contract: the `OUT` movements of
+/// `vat.invoices` with the bases shipment and payment.
+fn invoiced_through(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
     end: NaiveDate,
-) -> Result<BTreeMap<ContractKey, Amount>> {
+) -> Result<BTreeMap<ContractKey, Invoiced>> {
     let v = VatInvoiceRecord::F;
-    let mut out: BTreeMap<ContractKey, Amount> = BTreeMap::new();
+    let mut out: BTreeMap<ContractKey, Invoiced> = BTreeMap::new();
     for r in ctx.turnovers(
         REGISTER,
         org,
-        since,
+        DATA_START,
         end,
         &DimFilter::new()
             .dim(v.direction, &InvoiceDirection::Out)
@@ -718,11 +454,10 @@ fn decreasing_adjustments(
         &[v.counterparty.name(), v.contract.name()],
         Periodicity::None,
     )? {
-        *out.entry(ContractKey::stored(
-            r.dim(v.counterparty.name()),
-            r.dim(v.contract.name()),
-        )?)
-        .or_default() += r.expense.amount(v.base.name())? + r.expense.amount(v.vat.name())?;
+        let key = ContractKey::stored(r.dim(v.counterparty.name()), r.dim(v.contract.name()))?;
+        let sums = out.entry(key).or_default();
+        sums.issued += r.receipt.amount(v.base.name())? + r.receipt.amount(v.vat.name())?;
+        sums.decreased += r.expense.amount(v.base.name())? + r.expense.amount(v.vat.name())?;
     }
     Ok(out)
 }
@@ -778,15 +513,12 @@ pub fn expired_decreases(
 }
 
 /// VAT of posted decreasing adjustments dated through `end` and not registered in ЄРПН by the end
-/// of that day, by contract. Only those **the buyer registers** count
-/// ([`crate::invoices::registers::erpn::simulator::buyer_registers`], п. 192.1 абз. 3, 5 ПКУ):
-/// their decrease waits on the debit of 643 until the buyer registers them (пп. 192.1.1, останній
-/// абзац). An adjustment that the supplier registers itself never waits on 643. These are
-/// adjustments to a consolidated tax invoice (the annual recalculation of the share, п. 199.4), to
-/// a tax invoice with a reason type, or to a non-payer. The document that decreased the liabilities
-/// has already booked the decrease on 641 (the recalculation of the share as a red storno Дт 949 Кт
-/// 641), so it is no part of the expected balance (e.g. 523,02 expected on 643 after the
-/// recalculation of the share).
+/// of that day, by contract: the decrease waits on the debit of 643 until the registration, which
+/// books Дт 641 Кт 643 ([`decreases_by_registration`], пп. 192.1.1 ПКУ, останній абзац). Whoever
+/// registers it: the buyer, or the supplier for a buyer that is not a VAT payer (a return to a
+/// shop). The document that decreased the liabilities by itself (the annual recalculation of the
+/// share, a red storno Дт 949 Кт 641) leaves nothing on 643. The decrease of an adjustment to a tax
+/// invoice of type 14 waits on 644.
 pub fn awaiting_buyer(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -795,8 +527,8 @@ pub fn awaiting_buyer(
     let docs = posted(ctx, org, &[TAX_ADJUSTMENT], end)?;
     let mut out: BTreeMap<ContractKey, Amount> = BTreeMap::new();
     for d in docs {
-        if is_increase(&d)?
-            || !crate::invoices::registers::erpn::simulator::buyer_registers(ctx, &d)?
+        if !decreases_by_registration(ctx, &d)?
+            || (liability::reverse_charge_on_644() && adjusts_reverse_charge(ctx, &d)?)
         {
             continue;
         }
@@ -815,8 +547,9 @@ pub fn awaiting_buyer(
 /// VAT of posted tax invoices of type 14 (services of a nonresident) dated through `end` and not
 /// registered in ЄРПН by the end of that day, by contract. Their liability is booked from the date
 /// of the invoice (п. 208.2 ПКУ) and the tax credit only on registration (п. 198.2, 198.6 ПКУ).
-/// Until then the VAT waits on the debit of 644 (`engine::vat::liability::reverse_charge_on_644`;
-/// on 643 in the scheme «через податкову накладну»), which is a legal balance, not a mismatch.
+/// Until then the VAT waits on the debit of 644
+/// (`module_sdk_ledger::vat::liability::reverse_charge_on_644`; on 643 in the scheme «через
+/// податкову накладну»), which is a legal balance, not a mismatch.
 pub fn awaiting_registration(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -828,9 +561,10 @@ pub fn awaiting_registration(
         if reason_of(&d)? != Some(ReasonType::NonresidentServices) {
             continue;
         }
-        let registered = erpn::submission_in(ctx, &d.org, engine::typed::AnyDocRef(d.id))?
-            .filter(|r| r.status == Submitted::Registered)
-            .and_then(|r| r.registered_at);
+        let registered =
+            erpn::submission_in(ctx, &d.org, module_sdk_ledger::typed::AnyDocRef(d.id))?
+                .filter(|r| r.status == Submitted::Registered)
+                .and_then(|r| r.registered_at);
         if registered.is_some_and(|on| on <= end) {
             continue;
         }
@@ -857,22 +591,53 @@ fn issues_tax_invoices(
     // A VAT payer in the period (dated card data): registered or annulled within it still issues
     // the tax invoices of its days as a payer.
     Ok(
-        engine::vat::counterparty_vat_payer_on(&item.data, period.first_day())?
-            || engine::vat::counterparty_vat_payer_on(&item.data, period.last_day())?,
+        module_sdk_ledger::vat::counterparty_vat_payer_on(&item.data, period.first_day())?
+            || module_sdk_ledger::vat::counterparty_vat_payer_on(&item.data, period.last_day())?,
     )
 }
 
-/// Purchase contracts that should have tax invoices, as `(key, cover, registered)` at the end of a
-/// period: `cover` is the first event of purchases, and `registered` is the net registered incoming
-/// tax invoices and adjustments (gross). Contracts with suppliers that issue no ПН and contracts
-/// without VAT in their events are skipped. `opening` is the part of `cover` that the opening
-/// balances entered (their tax invoices were registered before the books of the program, ПКУ
-/// п. 198.2, 198.6; [`first_event::is_opening`]).
-fn purchase_balances(
+/// The purchases of a contract against the tax invoices of its supplier at the end of a period, with
+/// VAT.
+struct PurchaseBalance {
+    key: ContractKey,
+    /// The first event of the purchases.
+    cover: Amount,
+    /// The part of `cover` that the opening balances entered: its tax invoices were registered
+    /// before the books of the program (ПКУ п. 198.2, 198.6; [`first_event::is_opening`]).
+    opening: Amount,
+    /// The purchases without VAT that no tax invoice covers: they bear no tax credit.
+    untaxed: Amount,
+    /// The net registered incoming tax invoices and adjustments.
+    registered: Amount,
+}
+
+/// The purchases of a contract at the rates without VAT, less their returns, that the supplier's
+/// tax invoices at those rates do not cover. The opening balances are left out.
+fn untaxed_without_invoice(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    period: Period,
-) -> Result<Vec<(ContractKey, Amount, Amount, Amount)>> {
+    key: ContractKey,
+    events: &[first_event::Event],
+    end: MomentBound,
+) -> Result<Amount> {
+    let mut bought = Amount::ZERO;
+    for e in events {
+        let supply = matches!(e.kind, EventKind::Shipment | EventKind::Return);
+        let untaxed = e.vat.is_zero() && e.percent.is_none_or(|p| p.is_zero());
+        if supply && untaxed && !first_event::is_opening_recorder(ctx, &e.recorder)? {
+            bought += e.gross;
+        }
+    }
+    if !bought.is_positive() {
+        return Ok(Amount::ZERO);
+    }
+    let invoiced = registered_without_vat(ctx, org, key, end)?;
+    Ok((bought - invoiced).max_of(Amount::ZERO))
+}
+
+/// Purchase contracts that should have tax invoices, at the end of a period. Contracts with suppliers that issue no ПН and contracts
+/// without VAT in their events are skipped.
+fn purchase_balances(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<PurchaseBalance>> {
     let end = MomentBound::end_of_day(period.last_day());
     let mut out = Vec::new();
     for (key, events) in first_event::load(ctx, org, Direction::In, end, None)? {
@@ -881,18 +646,23 @@ fn purchase_balances(
         {
             continue;
         }
+        let untaxed = untaxed_without_invoice(ctx, org, key, &events, end)?;
         let steps = first_event::walk(events);
-        let cover = first_event::final_cover(&steps);
-        let opening = first_event::opening_rises(ctx, &steps, None)?;
-        let registered = registered_incoming(ctx, org, key, end, None)?;
-        out.push((key, cover, opening, registered));
+        out.push(PurchaseBalance {
+            key,
+            cover: first_event::final_cover(&steps),
+            opening: first_event::opening_rises(ctx, &steps, None)?,
+            untaxed,
+            registered: registered_incoming(ctx, org, key, end, None)?,
+        });
     }
     Ok(out)
 }
 
 /// Purchases: a first event without registered incoming tax invoices at the end of a period, as
 /// `(contract, cover, registered)`. The first event of the opening balances needs no tax invoice in
-/// the program and is left out of `cover`, as on the sales side (`vat.invoices_cover_first_event`).
+/// the program and is left out of `cover`, as on the sales side (`vat.invoices_cover_first_event`);
+/// so are the purchases without VAT, which bear no credit.
 pub fn credit_at_risk(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -900,8 +670,9 @@ pub fn credit_at_risk(
 ) -> Result<Vec<(ContractKey, Amount, Amount)>> {
     Ok(purchase_balances(ctx, org, period)?
         .into_iter()
-        .map(|(key, cover, opening, registered)| {
-            (key, (cover - opening).max_of(Amount::ZERO), registered)
+        .map(|b| {
+            let cover = (b.cover - b.opening - b.untaxed).max_of(Amount::ZERO);
+            (b.key, cover, b.registered)
         })
         .filter(|(_, cover, registered)| cover > registered)
         .collect())
@@ -920,7 +691,7 @@ pub fn adjustment_expected(
     // same way).
     Ok(purchase_balances(ctx, org, period)?
         .into_iter()
-        .map(|(key, cover, _, registered)| (key, cover, registered))
+        .map(|b| (b.key, b.cover, b.registered))
         .filter(|(_, cover, registered)| registered > cover)
         .collect())
 }
@@ -938,4 +709,31 @@ pub fn key_label(ctx: &dyn PostingReads, key: ContractKey) -> Result<String> {
         Some(c) => format!("{cp}, {}", contract_label(&ctx.repr(&c.to_string())?)),
         None => format!("{cp} (без договору)"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(n: i64) -> Amount {
+        Amount::from_int(n)
+    }
+
+    #[test]
+    fn undue_is_what_takes_the_invoices_below_the_first_event() {
+        let undue = |issued: i64, decreased: i64, first_event: i64| {
+            Invoiced {
+                issued: a(issued),
+                decreased: a(decreased),
+            }
+            .undue(a(first_event))
+        };
+        assert_eq!(undue(1200, 240, 1200), a(240));
+        // An invoice drawn up twice, its adjustment brings the invoices to the first event.
+        assert_eq!(undue(1200, 600, 600), Amount::ZERO);
+        // Half of the adjustment answers the invoice drawn up for too much.
+        assert_eq!(undue(1300, 200, 1200), a(100));
+        // An invoice is not drawn up yet: the adjustment may answer one drawn up twice.
+        assert_eq!(undue(1200, 600, 1800), Amount::ZERO);
+    }
 }

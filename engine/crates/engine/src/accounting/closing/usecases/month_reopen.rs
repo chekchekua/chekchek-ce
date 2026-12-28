@@ -39,8 +39,7 @@ impl Command for ClosingMonthReopen {
     const API_ONLY: Option<&'static str> = Some(
         "Інтерфейс відкриває місяць планом закриття сервера (closing.plan.get, closing.plan.step); метод — для агентів та інтеграцій",
     );
-    const DESCRIPTION: &'static str =
-        "Відкриття місяця: скасовує закриття цього і всіх пізніших місяців";
+    const DESCRIPTION: &'static str = "Скасовує закриття місяця і всіх пізніших";
     /// An unknown organization; a later month is closed by the year or locked.
     const ERRORS: &'static [crate::usecase::ErrorCode] = &[
         crate::usecase::ErrorCode::NotFound,

@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'workspace_sources.dart';
+
 /// Every dialog opens through the seam
 /// `lib/core/ui/app_dialog/app_dialog.dart`: only there is the presentation of
 /// dialogs decided (an overlay today, a native window later). A direct call of
@@ -92,16 +94,11 @@ List<String> _violations(String path, String source) {
 
 void main() {
   test('dialogs open only through the seam (core/ui/app_dialog.dart)', () {
-    final files = Directory('lib')
-        .listSync(recursive: true)
-        .whereType<File>()
-        .where((f) => f.path.endsWith('.dart'))
-        .toList();
+    final files = workspaceDartSources('lib').toList();
     expect(files, isNotEmpty);
     final violations = [
-      for (final f in files)
-        if (f.path.replaceAll(r'\', '/') != _seam)
-          ..._violations(f.path, f.readAsStringSync()),
+      for (final (path, src) in files)
+        if (path != _seam) ..._violations(path, src),
     ];
     expect(
       violations,
@@ -126,12 +123,10 @@ void main() {
     const own = 'lib/core/ui/actions/back_menu_anchor/back_menu_anchor.dart';
     final anchor = RegExp(r'(?<![A-Za-z_])MenuAnchor\s*\(');
     final violations = [
-      for (final f in Directory('lib').listSync(recursive: true))
-        if (f is File &&
-            f.path.endsWith('.dart') &&
-            f.path.replaceAll(r'\', '/') != own)
-          for (final m in anchor.allMatches(_code(f.readAsStringSync())))
-            '${f.path}: MenuAnchor at ${m.start}',
+      for (final (path, src) in workspaceDartSources('lib'))
+        if (path != own)
+          for (final m in anchor.allMatches(_code(src)))
+            '$path: MenuAnchor at ${m.start}',
     ];
     expect(violations, isEmpty, reason: 'Use BackMenuAnchor ($own)');
     expect(_code(File(own).readAsStringSync()), contains('MenuAnchor('));
@@ -143,14 +138,10 @@ void main() {
   test('a submenu beside a menu — only in ActionMoreButton', () {
     const own = 'lib/core/ui/actions/action_menu/action_menu.dart';
     final violations = [
-      for (final f in Directory('lib').listSync(recursive: true))
-        if (f is File &&
-            f.path.endsWith('.dart') &&
-            f.path.replaceAll(r'\', '/') != own)
-          for (final m in 'SubmenuButton('.allMatches(
-            _code(f.readAsStringSync()),
-          ))
-            '${f.path}: SubmenuButton at ${m.start}',
+      for (final (path, source) in workspaceDartSources('lib'))
+        if (path != own)
+          for (final m in 'SubmenuButton('.allMatches(_code(source)))
+            '$path: SubmenuButton at ${m.start}',
     ];
     expect(violations, isEmpty, reason: 'Use ActionMoreButton ($own)');
     expect(_code(File(own).readAsStringSync()), contains('SubmenuButton('));

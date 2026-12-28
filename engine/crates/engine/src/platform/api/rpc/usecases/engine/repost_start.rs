@@ -3,7 +3,8 @@
 //! calculators, and the canonical digests of the rows (`platform::ledger::digest`) of every
 //! recorder the repost wrote are compared with those before it. A document whose posting depends on
 //! anything but its data and the state before it (the day of the call, a counter, a stale derived
-//! row) produces other rows and is listed with the sources that differ. Nothing is kept; a locked
+//! row) produces other rows and is listed with the sources that differ and the figures that change
+//! ([`super::repost_changes`]). Nothing is kept; a locked
 //! period is opened for the dry run only (`PeriodOperation::Verification`). Закон № 996-XIV ст. 9
 //! ч. 7.
 //!
@@ -12,6 +13,9 @@
 //! the purity of posting is about. The parts collect the differences, the rejections, the count and
 //! the recorders. Differences are kept by document, so a recorder whose derived rows were
 //! recalculated by the repost of an earlier month is listed once, with every source that differed.
+//!
+//! The rows after the repost are read inside a probe, and the stored rows of the few recorders that
+//! differ after its rollback, so the check never holds the books of a month in memory.
 
 use chrono::NaiveDate;
 use kernel::Id;
@@ -21,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kernel::Period;
 use serde::{Deserialize, Serialize};
 
+use super::repost_changes::{BookLines, RepostChange};
 use crate::ctx::ReadCtx;
 use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
@@ -48,6 +53,33 @@ pub struct RepostDifference {
     pub date: Option<NaiveDate>,
     /// The sources of the rows that differ (`primary`, a calculator, a closing step).
     pub sources: Vec<String>,
+    /// The same sources in the words of the accountant, in the order of `sources`: «Документ», the
+    /// name of a calculator, the name of a closing step.
+    pub source_labels: Vec<String>,
+    /// The first figures the repost changes; none if only the texts or the marks of the rows differ.
+    #[serde(default)]
+    pub changes: Vec<RepostChange>,
+    /// How many figures change in all.
+    #[serde(default)]
+    pub changes_total: usize,
+}
+
+impl RepostDifference {
+    /// The same document found by the repost of another month: its other sources and figures.
+    fn join(&mut self, other: RepostDifference) {
+        self.sources.extend(other.sources);
+        self.sources.sort();
+        self.sources.dedup();
+        for change in other.changes {
+            if !self.changes.contains(&change) {
+                self.changes.push(change);
+            }
+        }
+        self.changes_total = self
+            .changes_total
+            .max(other.changes_total)
+            .max(self.changes.len());
+    }
 }
 
 /// A document the repost refused (a closed period, a shortage, a validation error).
@@ -167,9 +199,8 @@ impl Computation for IntegrityRepostStart {
         for d in found.differences {
             match at.differences.get_mut(&d.document) {
                 Some(seen) => {
-                    seen.sources.extend(d.sources);
-                    seen.sources.sort();
-                    seen.sources.dedup();
+                    seen.join(d);
+                    seen.source_labels = labels_of(ctx.app(), &seen.sources);
                 }
                 None => {
                     at.differences.insert(d.document, d);
@@ -198,6 +229,14 @@ impl Computation for IntegrityRepostStart {
     }
 }
 
+/// The names of `sources` ([`crate::App::document_source_label`]).
+fn labels_of(app: &crate::App, sources: &[String]) -> Vec<String> {
+    sources
+        .iter()
+        .map(|s| app.document_source_label(s))
+        .collect()
+}
+
 /// What the repost of a range found: the parts of [`RepostCheckOutput`] with the recorders it
 /// wrote by id.
 struct Found {
@@ -210,36 +249,57 @@ struct Found {
 /// Reposts the documents of `org` dated `from..=to` in the dry run `tx` and returns what differs
 /// (see the module docs).
 fn check_in(tx: &mut WriteCtx<'_>, org: Id, from: NaiveDate, to: NaiveDate) -> Result<Found> {
+    let (mut found, reposted) = tx.probe(|tx| repost_in(tx, org, from, to))?;
+
+    // The repost is rolled back, so the books hold the stored rows again.
+    for d in &mut found.differences {
+        let Some(after) = reposted.get(&d.document) else {
+            continue;
+        };
+        let before = BookLines::of(&tx.read(), &d.document)?;
+        (d.changes, d.changes_total) = before.changes(after);
+    }
+
+    found.differences.sort_by_key(|d| (d.date, d.document));
+    Ok(found)
+}
+
+/// The repost of [`check_in`]: what differs by the digests, and the books of each differing recorder
+/// after it.
+fn repost_in(
+    tx: &mut WriteCtx<'_>,
+    org: Id,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(Found, BTreeMap<Id, BookLines>)> {
     let (result, before) = tx.with_period_key(PeriodKey::verification(org, from), |tx| {
         tx.capturing(|tx| tx.repost_range(&org, from, to))
     })?;
+
     let mut differences = Vec::new();
+    let mut reposted = BTreeMap::new();
     for (recorder, was) in &before {
         let now = tx.recorder_digests(recorder)?;
-        let mut sources: Vec<String> = was
-            .keys()
-            .chain(now.keys())
-            .filter(|s| was.get(*s) != now.get(*s))
-            .cloned()
-            .collect();
-        sources.sort();
-        sources.dedup();
+        let sources = differing(was, &now);
         if sources.is_empty() {
             continue;
         }
-        let date: Option<NaiveDate> = tx.read().document_opt(recorder)?.map(|d| d.date);
+        let read = tx.read();
+        reposted.insert(*recorder, BookLines::of(&read, recorder)?);
         differences.push(RepostDifference {
             document: *recorder,
-            document_title: tx
-                .read()
+            document_title: read
                 .document_title(recorder)?
                 .unwrap_or_else(|| recorder.to_string()),
-            date,
+            date: read.document_opt(recorder)?.map(|d| d.date),
+            source_labels: labels_of(tx.app(), &sources),
             sources,
+            changes: Vec::new(),
+            changes_total: 0,
         });
     }
-    differences.sort_by_key(|d| (d.date, d.document));
-    Ok(Found {
+
+    let found = Found {
         reposted: result.reposted,
         recorders: before.keys().copied().collect(),
         differences,
@@ -251,7 +311,21 @@ fn check_in(tx: &mut WriteCtx<'_>, org: Id, from: NaiveDate, to: NaiveDate) -> R
                 message: e.message,
             })
             .collect(),
-    })
+    };
+    Ok((found, reposted))
+}
+
+/// The sources whose digests differ.
+fn differing(was: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let mut sources: Vec<String> = was
+        .keys()
+        .chain(now.keys())
+        .filter(|s| was.get(*s) != now.get(*s))
+        .cloned()
+        .collect();
+    sources.sort();
+    sources.dedup();
+    sources
 }
 
 /// Checks posting purity for the documents of `org` dated `from..=to` in one dry run. It serves the

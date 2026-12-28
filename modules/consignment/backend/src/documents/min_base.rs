@@ -1,7 +1,7 @@
 //! The minimum base of a transfer on commission after the transfer (п. 188.1, 189.4, 192.1 ПКУ):
 //! how a return of unsold goods and a report of a sale at another price change the liabilities on
 //! the difference that the transfer booked (`consignment.min_base`, the core service
-//! `engine::vat::min_base`).
+//! `module_sdk_ledger::vat::min_base`).
 //!
 //! * **A return**: the supply of the returned units is cancelled, so no base is left for them,
 //!   neither the price of the transfer nor the excess of the purchase price over it. The return
@@ -19,13 +19,13 @@
 
 use std::collections::BTreeMap;
 
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::stock::COSTING;
-use engine::stock::register::StockRecord;
-use engine::typed::Ref;
-use engine::vat::VatRate;
-use engine::vat::min_base::{
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::COSTING;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::min_base::{
     ByRate, MinBaseLine, add, carried_writedown, comparison_base, line_liability, line_of,
 };
 
@@ -55,9 +55,10 @@ pub struct TransferBase {
 }
 
 /// The minimum base of `item` on the transfer `transfer`: every costing request that the transfer
-/// marked with its base (`engine::vat::min_base::mark`) is compared against the purchase price of
-/// the units it moved to the agent (the cost written off from `stock` together with the write-down
-/// they carried), or against the ordinary price of a product (`comparison_base`), as the calculator
+/// marked with its base (`module_sdk_ledger::vat::min_base::mark`) is compared against the purchase
+/// price of the units it moved to the agent (the cost written off from `stock` together with the
+/// write-down they carried), or against the ordinary price of a product (`comparison_base`), as the
+/// calculator
 /// `consignment.min_base` booked it. `None` if there is no marked line of the item (a transfer of
 /// an organization that was not a VAT payer, a product without an ordinary price).
 pub fn transfer_base(
@@ -71,7 +72,7 @@ pub fn transfer_base(
     let Some(card) = ctx.catalog_item_opt(&item.id())? else {
         return Ok(None);
     };
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let mut cost_by_line: BTreeMap<i64, Amount> = BTreeMap::new();
     for m in ctx.recorder_movements(&transfer.id())? {
         if m.register == StockRecord::CODE && m.sign < 0 && m.source == COSTING {
@@ -149,7 +150,7 @@ pub fn returned(
 /// transfer leaves the liabilities of the transfer as they are.
 pub fn sold_below(
     ctx: &dyn PostingReads,
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     item: Ref<Item>,
     rate: Option<VatRate>,
     taken: &[Part],
@@ -197,7 +198,9 @@ mod tests {
         };
         assert_eq!(
             line_liability(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &line,
                 a("3000")
             ),
@@ -211,7 +214,9 @@ mod tests {
         };
         assert_eq!(
             line_liability(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &line,
                 a("3000")
             ),
@@ -226,7 +231,9 @@ mod tests {
         };
         assert_eq!(
             line_liability(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &line,
                 a("3000")
             ),

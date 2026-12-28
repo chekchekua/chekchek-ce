@@ -2,7 +2,7 @@
 //! corrects (п. 192.1 абз. 2 ПКУ), for the notes of the return, the closing control and the warnings
 //! of a refund and a return.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::{Decrease, ReturnCredit, Share, outstanding, return_credit, shares, supplier_label};
 use crate::invoices::queries::first_event::ContractKey;
@@ -33,7 +33,7 @@ pub struct InvoiceTerm {
     /// The last day an adjustment to it can be registered.
     pub last_day: Date,
     /// The term (1095 days); `None`: no limit on the date of the tax invoice (before 2017).
-    pub max_days: Option<kernel::Days>,
+    pub max_days: Option<module_sdk_ledger::kernel::Days>,
     /// The day of the (latest) return or refund that corrects it.
     pub returned_on: Date,
     /// The ordinary deadline of registration of an adjustment drawn up on the day of the return
@@ -172,7 +172,7 @@ pub fn invoice_terms(
 fn terms_of(ctx: &dyn PostingReads, shares: &[Share]) -> Result<Vec<InvoiceTerm>> {
     use crate::domain::rules::DeadlineRules;
     use crate::invoices::documents::incoming_tax_invoice::{IncomingTaxInvoiceHeader, drawn_on};
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     let mut out: Vec<InvoiceTerm> = Vec::new();
     for s in shares {
         let Some(id) = s.invoice else {
@@ -202,9 +202,7 @@ fn terms_of(ctx: &dyn PostingReads, shares: &[Share]) -> Result<Vec<InvoiceTerm>
             // of a draft read here is only a text.
             number: doc
                 .header
-                .read(IncomingTaxInvoiceHeader::F.supplier_number)?
-                // saturate: an invoice without the supplier's number shows blank
-                .unwrap_or_default(),
+                .read_or_default(IncomingTaxInvoiceHeader::F.supplier_number)?,
             drawn,
             last_day: rules.final_registration_day(drawn),
             max_days: rules.max_days,
@@ -223,13 +221,14 @@ pub fn late_invoice_notes(
     ctx: &dyn PostingReads,
     org: &Id,
     period: Period,
-) -> Result<Vec<engine::notice::Notice>> {
+    credits: &[ReturnCredit],
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let mut out = Vec::new();
-    for r in return_credit(ctx, org, period)? {
+    for r in credits {
         if !r.full_gross().is_positive() {
             continue;
         }
-        let late: Vec<InvoiceTerm> = invoice_terms(ctx, org, &r, period.last_day())?
+        let late: Vec<InvoiceTerm> = invoice_terms(ctx, org, r, period.last_day())?
             .into_iter()
             .filter(InvoiceTerm::late)
             .collect();
@@ -240,7 +239,7 @@ pub fn late_invoice_notes(
         // The late term of the adjustment of a supplier's tax invoice: the notice of the return and
         // of the purchase return are one (`crate::ports::tax_invoices`).
         out.extend(late.iter().map(|t| {
-            engine::notice::Notice::new(
+            module_sdk_ledger::notice::Notice::new(
                 crate::rules::VatNotice::SupplierInvoiceAdjustmentTerm,
                 t.note(&supplier),
             )

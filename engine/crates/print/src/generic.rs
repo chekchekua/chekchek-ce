@@ -7,15 +7,19 @@
 //! * [`AccountingNote`] (`accounting_note`): «Бухгалтерська довідка» for the core documents «Ручна
 //!   операція» and «Введення залишків».
 
+use engine::accounting::analytics::types::type_name;
+use engine::field_states::{FieldStates, document_states};
 use engine::fx;
 use engine::kinds::Counterparty;
 use engine::meta::{FieldKind, FieldMeta};
 use engine::prelude::*;
+use engine::report::CellStyle;
 use engine::typed::{FieldValue, Ref};
 use engine::{PrintEntry, ReportMeta};
 
 use serde::Serialize;
 
+use crate::correspondence;
 use crate::data::{self, Col, Frame, Signature, Table};
 use crate::{format, words};
 use kernel::SignatoryName;
@@ -75,17 +79,23 @@ pub fn document_currency(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
 
 /// Signatures of the persons responsible for the operation and for its correct recording (Art. 9 of
 /// Law 996-XIV): the director (for a ФОП, the entrepreneur; [`data::head_position`]) and the chief
-/// accountant of the organization.
+/// accountant of the organization (an entrepreneur without an accountant signs alone).
 pub fn responsible_signatures(org: &Party) -> Vec<Value> {
     responsible(org).iter().map(Signature::to_json).collect()
 }
 
 /// [`responsible_signatures`] as structures.
 pub fn responsible(org: &Party) -> Vec<Signature> {
-    vec![
-        Signature::head("Відповідальний за здійснення господарської операції", org),
-        Signature::accountant("Відповідальний за правильність її оформлення", org),
-    ]
+    [Signature::head(
+        "Відповідальний за здійснення господарської операції",
+        org,
+    )]
+    .into_iter()
+    .chain(Signature::accountant(
+        "Відповідальний за правильність її оформлення",
+        org,
+    ))
+    .collect()
 }
 
 /// Display text of a field of an enriched row, numbers formatted.
@@ -169,18 +179,50 @@ impl GenericDocument {
         Ok(t)
     }
 
-    /// Whether the tables of a document need a landscape page: more than
+    /// The table parts of `doc` that have rows, fitted to the page, and whether it is a landscape
+    /// one.
+    fn tables(
+        ctx: &PrintCtx<'_>,
+        meta: &DocumentTypeMeta,
+        doc: &Document,
+    ) -> Result<(Vec<LabeledTable>, bool)> {
+        let mut parts = Vec::new();
+        for t in &meta.tables {
+            let rows = doc.rows(&t.name);
+            if !rows.is_empty() {
+                parts.push(LabeledTable {
+                    label: t.label.clone(),
+                    table: Self::table(ctx, &t.fields, rows)?,
+                });
+            }
+        }
+
+        let landscape = parts.iter().any(|p| Self::needs_landscape(&p.table));
+        for p in &mut parts {
+            p.table.fit_width(page_width(landscape));
+        }
+        Ok((parts, landscape))
+    }
+
+    /// Whether a table of a document needs a landscape page: more than
     /// [`DOCUMENT_PORTRAIT_MAX_COLUMNS`] printed columns, or a font below 6.5 pt (or a split)
     /// to fit a portrait page.
-    fn needs_landscape(tables: &[Table]) -> bool {
-        tables.iter().any(|t| {
-            let mut portrait = t.clone();
-            portrait.fit_width(data::PORTRAIT_WIDTH_MM);
-            // The first column is the row number.
-            t.cols.len().saturating_sub(1) > DOCUMENT_PORTRAIT_MAX_COLUMNS
-                || portrait.size_tenths < DOCUMENT_PORTRAIT_MIN_SIZE
-                || !portrait.parts.is_empty()
-        })
+    fn needs_landscape(table: &Table) -> bool {
+        let mut portrait = table.clone();
+        portrait.fit_width(data::PORTRAIT_WIDTH_MM);
+        // The first column is the row number.
+        table.cols.len().saturating_sub(1) > DOCUMENT_PORTRAIT_MAX_COLUMNS
+            || portrait.size_tenths < DOCUMENT_PORTRAIT_MIN_SIZE
+            || !portrait.parts.is_empty()
+    }
+}
+
+/// The width for the tables of an A4 page.
+fn page_width(landscape: bool) -> u32 {
+    if landscape {
+        data::LANDSCAPE_WIDTH_MM
+    } else {
+        data::PORTRAIT_WIDTH_MM
     }
 }
 
@@ -219,8 +261,7 @@ pub fn entries_table_of(entries: &[PrintEntry], available_mm: u32) -> (Table, Am
             entry_side(&e.cr, &e.cr_name, &e.cr_subs),
         ];
         if with_qty {
-            // saturate: an entry without a quantity prints an empty cell
-            cells.push(e.qty.map(format::qty_or_blank).unwrap_or_default());
+            cells.push(correspondence::quantities(e));
         }
         if with_cur {
             cells.push(match (e.cur_amount, &e.currency) {
@@ -311,73 +352,100 @@ struct GenericDocumentData<'a> {
     signatures: Vec<Signature>,
 }
 
-impl PrintForm for GenericDocument {
-    fn meta(&self) -> PrintFormMeta {
-        PrintFormMeta::new(GENERIC_DOCUMENT, "Документ (загальна форма)")
-            .any_document()
-            .default_form()
+/// The metadata of `doc` as its form on the screen shows them: with the labels for its organization
+/// («Подвійна ставка» of a legal entity) and without the fields hidden from it (ЄСВ of an
+/// entrepreneur). A column is left out if it is hidden in every row.
+fn as_on_screen(
+    mut meta: DocumentTypeMeta,
+    states: &FieldStates,
+    doc: &Document,
+) -> DocumentTypeMeta {
+    let hidden = |path: &str| states.get(path).is_some_and(|s| s.visible == Some(false));
+    let label = |path: &str| states.get(path).and_then(|s| s.label.clone());
+    for f in &mut meta.fields {
+        f.hidden = f.hidden || hidden(&f.name);
+        if let Some(text) = label(&f.name) {
+            f.label = text;
+        }
     }
+    meta.tables.retain(|t| !hidden(&t.name));
+    for t in &mut meta.tables {
+        let rows = doc.rows(&t.name).len();
+        for f in &mut t.fields {
+            let of_row = |i: usize| format!("{}/{i}/{}", t.name, f.name);
+            let of_column = format!("{}/*/{}", t.name, f.name);
+            f.hidden = f.hidden
+                || hidden(&of_column)
+                || (rows > 0 && (0..rows).all(|i| hidden(&of_row(i))));
+            if let Some(text) = label(&of_column) {
+                f.label = text;
+            }
+        }
+    }
+    meta
+}
 
-    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
-        let doc = expect_document(input, GENERIC_DOCUMENT)?;
-        let meta = ctx
-            .app()
-            .document_meta(&doc.doc_type)
-            .cloned()
-            .ok_or_else(|| Error::internal(format!("невідомий тип документа {}", doc.doc_type)))?;
-        let org = ctx.organization(&doc.org, doc.date)?;
-        let header = ctx.display_row(&meta.fields, &doc.header)?;
-        let mut parties = vec![("Організація", org.clone())];
-        let mut fields = Vec::new();
-        for f in meta.fields.iter().filter(|f| !f.hidden) {
-            let text = field_value(ctx, f, &header);
-            if text.is_empty() {
-                continue;
-            }
-            // Counterparties are printed with their details; a field that holds no id is an error
-            // on that field, named by its label.
-            let party = if f.kind == FieldKind::Ref && f.ref_type.as_deref() == Some("counterparty")
-            {
-                <Ref<Counterparty> as FieldValue>::read_labeled(
-                    &f.name,
-                    &f.label,
-                    doc.header.get(&f.name),
-                )?
-                .map(|r| r.id())
-            } else {
-                None
-            };
-            match party {
-                Some(id) => parties.push((f.label.as_str(), ctx.party(&id, doc.date)?)),
-                None => fields.push((f.label.clone(), text)),
-            }
+/// The filled header fields of a document: the parties with their requisites (the organization
+/// first) and the other fields as `[label, text]`.
+#[expect(
+    clippy::type_complexity,
+    reason = "the two lists of the header go straight into the fields of `GenericDocumentData` that name them"
+)]
+fn header_lines<'a>(
+    ctx: &PrintCtx<'_>,
+    meta: &'a DocumentTypeMeta,
+    doc: &Document,
+    org: &Party,
+) -> Result<(Vec<(&'a str, Party)>, Vec<(String, String)>)> {
+    let header = ctx.display_row(&meta.fields, &doc.header)?;
+    let mut parties = vec![("Організація", org.clone())];
+    let mut fields = Vec::new();
+    for f in meta.fields.iter().filter(|f| !f.hidden) {
+        let text = field_value(ctx, f, &header);
+        if text.is_empty() {
+            continue;
         }
-        if let Some(b) = doc.based_on {
-            fields.push(("Підстава".to_string(), ctx.repr(&b.to_string())?));
-        }
-        let mut parts = Vec::new();
-        for t in &meta.tables {
-            let rows = doc.rows(&t.name);
-            if rows.is_empty() {
-                continue;
-            }
-            parts.push((t.label.clone(), Self::table(ctx, &t.fields, rows)?));
-        }
-        let landscape =
-            Self::needs_landscape(&parts.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
-        let width = if landscape {
-            data::LANDSCAPE_WIDTH_MM
+        // Counterparties are printed with their details; a field that holds no id is an error
+        // on that field, named by its label.
+        let party = if f.kind == FieldKind::Ref && f.ref_type.as_deref() == Some("counterparty") {
+            <Ref<Counterparty> as FieldValue>::read_labeled(
+                &f.name,
+                &f.label,
+                doc.header.get(&f.name),
+            )?
+            .map(|r| r.id())
         } else {
-            data::PORTRAIT_WIDTH_MM
+            None
         };
-        let tables: Vec<LabeledTable> = parts
-            .into_iter()
-            .map(|(label, mut table)| {
-                table.fit_width(width);
-                LabeledTable { label, table }
-            })
-            .collect();
+        match party {
+            Some(id) => parties.push((f.label.as_str(), ctx.party(&id, doc.date)?)),
+            None => fields.push((f.label.clone(), text)),
+        }
+    }
+    if let Some(b) = doc.based_on {
+        fields.push(("Підстава".to_string(), ctx.repr(&b.to_string())?));
+    }
+    Ok((parties, fields))
+}
+
+/// The totals of a document as the general form prints them. They are in the document currency.
+#[derive(Default)]
+struct Totals {
+    /// `[label, amount]`.
+    lines: Vec<(String, String)>,
+    words: Option<String>,
+    words_label: Option<String>,
+    vat_words: Option<String>,
+}
+
+impl Totals {
+    fn of(ctx: &PrintCtx<'_>, meta: &DocumentTypeMeta, doc: &Document) -> Result<Self> {
         let currency = document_currency(ctx, doc)?;
+        let suffix = if currency == "UAH" {
+            String::new()
+        } else {
+            format!(", {currency}")
+        };
         // The totals the engine stored: a missing one is zero; an unreadable one means the document
         // is damaged, which is an error rather than a form printed without its total or VAT.
         let amount = stored_total(doc, "amount", "Сума")?;
@@ -388,48 +456,30 @@ impl PrintForm for GenericDocument {
         } else {
             ("total", total)
         };
+
         // The type labels its totals (`DocumentTypeMeta::total`): the total of a customs
         // declaration is its customs payments (duty + excise + VAT, Митний кодекс ст. 4 ч. 1
         // п. 27), not the amount of a supply, so it prints as «Митні платежі» rather than «Усього»
         // / «Усього на суму».
-        let total_label = meta
-            .totals
-            .iter()
-            .find(|t| t.key == total_key)
-            .map(|t| t.label.clone());
-        // Totals are in the document currency, the `…Uah` ones in hryvnias. The VAT included in the
-        // total is shown in the document currency with the hryvnia tax next to it («у т. ч. ПДВ:
-        // 200,00 USD (8 250,00 грн)»), never the hryvnia amount in words as dollars. A zero VAT
-        // prints no VAT line.
-        let vat = stored_total(doc, "vat", "ПДВ")?;
-        let foreign = currency != "UAH";
-        // The VAT in hryvnias of a document in a currency, next to the VAT (a zero one is not
-        // printed).
-        let vat_uah =
-            Some(stored_total(doc, "vatUah", "ПДВ у гривнях")?).filter(|a| foreign && !a.is_zero());
-        let suffix = if foreign {
-            format!(", {currency}")
-        } else {
-            String::new()
+        let mut out = Totals {
+            words_label: meta
+                .totals
+                .iter()
+                .find(|t| t.key == total_key)
+                .map(|t| t.label.clone()),
+            ..Totals::default()
         };
-        let mut totals = Vec::new();
-        let mut words_line = None;
-        let mut vat_line = None;
+        let vat = stored_total(doc, "vat", "ПДВ")?;
+        let vat_uah = stored_total(doc, "vatUah", "ПДВ у гривнях")?;
         if !total.is_zero() {
-            let t = total;
             // saturate: a type of document without a label of its total calls it «Усього»
-            let label = total_label.as_deref().unwrap_or("Усього");
-            totals.push((format!("{label}{suffix}"), format::amount(t)));
-            if !vat.is_zero() {
-                let text = match vat_uah {
-                    Some(uah) => format!("{} ({} грн)", format::amount(vat), format::amount(uah)),
-                    None => format::amount(vat),
-                };
-                totals.push(("у т. ч. ПДВ".to_string(), text));
-                vat_line = Some(words::vat_words_of_code(vat, &currency));
-            }
-            words_line = Some(words::words_of_code(t, &currency));
+            let label = out.words_label.as_deref().unwrap_or("Усього");
+            out.lines
+                .push((format!("{label}{suffix}"), format::amount(total)));
+            out.vat(vat, vat_uah, &currency);
+            out.words = Some(words::words_of_code(total, &currency));
         }
+
         // After the total come the other money totals the type labels: sums of its amount columns
         // in the document currency (the customs value, duty, excise and VAT base of a customs
         // declaration; the personal income tax of dividends). Zero ones are left out, like blank
@@ -451,11 +501,52 @@ impl PrintForm for GenericDocument {
                 <Amount as FieldValue>::read_labeled(&t.key, &t.label, doc.totals.get(&t.key))?
                     .filter(|a| !a.is_zero())
             {
-                totals.push((format!("{}{suffix}", t.label), format::amount(a)));
+                out.lines
+                    .push((format!("{}{suffix}", t.label), format::amount(a)));
             }
         }
+        Ok(out)
+    }
+
+    /// The VAT included in the total, in the document currency with the hryvnia tax next to it
+    /// («у т. ч. ПДВ: 200,00 USD (8 250,00 грн)»), never the hryvnia amount in words as dollars. A
+    /// zero VAT prints no line.
+    fn vat(&mut self, vat: Amount, vat_uah: Amount, currency: &str) {
+        if vat.is_zero() {
+            return;
+        }
+        let text = if currency == "UAH" || vat_uah.is_zero() {
+            format::amount(vat)
+        } else {
+            format!("{} ({} грн)", format::amount(vat), format::amount(vat_uah))
+        };
+        self.lines.push(("у т. ч. ПДВ".to_string(), text));
+        self.vat_words = Some(words::vat_words_of_code(vat, currency));
+    }
+}
+
+impl PrintForm for GenericDocument {
+    fn meta(&self) -> PrintFormMeta {
+        PrintFormMeta::new(GENERIC_DOCUMENT, "Документ (загальна форма)")
+            .any_document()
+            .default_form()
+    }
+
+    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
+        let doc = expect_document(input, GENERIC_DOCUMENT)?;
+        let meta = ctx
+            .app()
+            .document_meta(&doc.doc_type)
+            .cloned()
+            .ok_or_else(|| Error::internal(format!("невідомий тип документа {}", doc.doc_type)))?;
+        let meta = as_on_screen(meta, &document_states(&ctx.read(), doc)?, doc);
+        let org = ctx.organization(&doc.org, doc.date)?;
+        let (parties, fields) = header_lines(ctx, &meta, doc, &org)?;
+        let (tables, landscape) = Self::tables(ctx, &meta, doc)?;
+        let totals = Totals::of(ctx, &meta, doc)?;
         let entries = ctx.document_entries(doc)?;
-        let entries = (!entries.is_empty()).then(|| entries_table_of(&entries, width).0);
+        let entries =
+            (!entries.is_empty()).then(|| entries_table_of(&entries, page_width(landscape)).0);
         let data = GenericDocumentData {
             frame: Frame::document(ctx, doc, &meta.label).landscape(landscape),
             title: &meta.label,
@@ -465,10 +556,10 @@ impl PrintForm for GenericDocument {
             parties,
             fields,
             tables,
-            totals,
-            words: words_line,
-            words_label: total_label,
-            vat_words: vat_line,
+            totals: totals.lines,
+            words: totals.words,
+            words_label: totals.words_label,
+            vat_words: totals.vat_words,
             entries,
             entries_title: if doc.status == DocStatus::Posted {
                 "Бухгалтерські проводки"
@@ -539,6 +630,10 @@ pub fn report_params(
                 .map(|v| data::value_text(f.kind, v))
                 // saturate: a field absent in the row prints an empty cell
                 .unwrap_or_default()
+        } else if f.analytic_types {
+            // the types of a base («Проєкт») are not among the values of the metadata, which would
+            // print their code
+            type_name(&**ctx, &ctx.field_text(f, &shown))?
         } else {
             ctx.field_text(f, &shown)
         };
@@ -566,10 +661,10 @@ pub fn report_table(result: &ReportResult) -> ReportTable {
 /// [`report_table`] that, with `landscape`, uses a landscape page even when the columns would fit a
 /// portrait one: for forms whose official form is landscape, such as the journals of наказ № 356.
 pub fn report_table_on(result: &ReportResult, landscape: bool) -> ReportTable {
-    let grouped = result.columns.iter().any(|c| c.group.is_some());
-    let a3 = grouped && result.columns.len() >= A3_MIN_COLUMNS;
-    let landscape = landscape || result.columns.len() > PORTRAIT_MAX_COLUMNS;
-    let size = match result.columns.len() {
+    let count = result.columns.len();
+    let a3 = result.columns.iter().any(|c| c.group.is_some()) && count >= A3_MIN_COLUMNS;
+    let landscape = landscape || count > PORTRAIT_MAX_COLUMNS;
+    let size = match count {
         // not-a-norm: technical: the font size by the number of columns, part of the print layout
         0..=6 => 80,
         7..=9 => 75,
@@ -577,127 +672,125 @@ pub fn report_table_on(result: &ReportResult, landscape: bool) -> ReportTable {
         _ if a3 => 60,
         _ => 65,
     };
+
     // Rows first: short text columns are fitted to their content.
-    let mut lines: Vec<(u32, bool, Vec<String>)> = Vec::new();
-    // Conditional formatting of the cells of every line: (column, style).
-    let mut line_styles: Vec<Vec<(usize, String)>> = Vec::new();
-    fn walk(
-        rows: &[ReportRow],
-        columns: &[Column],
-        out: &mut Vec<(u32, bool, Vec<String>)>,
-        styles: &mut Vec<Vec<(usize, String)>>,
-    ) {
-        for r in rows {
-            let cells: Vec<String> = columns
-                .iter()
-                .map(|c| {
-                    r.cells
-                        .get(&c.key)
-                        .map(|v| report_cell(&c.col_type, v))
-                        // saturate: a report row without the cell of a column prints an empty cell
-                        .unwrap_or_default()
-                })
-                .collect();
-            let own: Vec<(usize, String)> = columns
+    let mut lines = Vec::new();
+    report_lines(&result.rows, &result.columns, &mut lines);
+    let mut table = Table::new(report_cols(&result.columns, &lines))
+        .size(size)
+        .header_groups(result.columns.iter().map(|c| c.group.clone()).collect());
+    for line in lines {
+        table.level_row(line.level, line.bold, line.cells);
+        for (col, style) in line.styles {
+            table.style_cell(col, style);
+        }
+    }
+
+    let mut totals = cells_of(&result.columns, &result.totals);
+    if totals.iter().any(|t| !t.is_empty()) {
+        if let Some(first) = totals.first_mut()
+            && first.is_empty()
+        {
+            *first = "Разом".to_string();
+        }
+        table.bold_row(totals);
+    }
+    table.fit_width(if a3 {
+        data::A3_LANDSCAPE_WIDTH_MM
+    } else {
+        page_width(landscape)
+    });
+    ReportTable {
+        table,
+        landscape,
+        a3,
+    }
+}
+
+/// A row of a report as a line of the printed table.
+struct ReportLine {
+    level: u32,
+    bold: bool,
+    cells: Vec<String>,
+    /// Conditional formatting: (column, style).
+    styles: Vec<(usize, CellStyle)>,
+}
+
+/// The rows of a report and all their children, in the order of printing.
+fn report_lines(rows: &[ReportRow], columns: &[Column], out: &mut Vec<ReportLine>) {
+    for r in rows {
+        out.push(ReportLine {
+            level: r.level,
+            bold: r.style != RowStyle::Normal,
+            cells: cells_of(columns, &r.cells),
+            styles: columns
                 .iter()
                 .enumerate()
                 .filter_map(|(i, c)| {
-                    let st = r.cell_formats.get(&c.key).copied().or(r.format)?;
-                    let name = serde_json::to_value(st).ok()?.as_str()?.to_string();
-                    Some((i, name))
+                    let style = r.cell_formats.get(&c.key).copied().or(r.format)?;
+                    Some((i, style))
                 })
-                .collect();
-            out.push((r.level, r.style != RowStyle::Normal, cells));
-            styles.push(own);
-            walk(&r.children, columns, out, styles);
-        }
+                .collect(),
+        });
+        report_lines(&r.children, columns, out);
     }
-    walk(&result.rows, &result.columns, &mut lines, &mut line_styles);
+}
+
+fn cells_of(columns: &[Column], row: &Row) -> Vec<String> {
+    columns
+        .iter()
+        .map(|c| {
+            row.get(&c.key)
+                .map(|v| report_cell(&c.col_type, v))
+                // saturate: a row or a totals line without the value of a column prints an empty cell
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The columns of the printed table: numbers to the right, dates and codes centered, texts by the
+/// length of their values.
+fn report_cols(columns: &[Column], lines: &[ReportLine]) -> Vec<Col> {
     let is_number = |t: &str| matches!(t, "amount" | "qty" | "price" | "rate" | "int");
     // «Код рядка» of the statements: short codes printed centered, as on the official forms
     let is_code = |i: usize| {
-        let c = &result.columns[i];
+        let c = &columns[i];
         c.label.starts_with("Код")
             && !is_number(&c.col_type)
             && lines
                 .iter()
-                .all(|(_, _, cells)| cells[i].chars().count() <= SHORT_TEXT)
+                .all(|l| l.cells[i].chars().count() <= SHORT_TEXT)
     };
     // The levels indent the first text column (Table::indent_col): the name of a line, not its
     // code.
-    let indent_col = (0..result.columns.len()).find(|&i| {
-        let t = result.columns[i].col_type.as_str();
+    let indent_col = (0..columns.len()).find(|&i| {
+        let t = columns[i].col_type.as_str();
         !is_number(t) && !matches!(t, "date" | "period") && !is_code(i)
     });
-    let totals: Vec<String> = result
-        .columns
-        .iter()
-        .map(|c| {
-            result
-                .totals
-                .get(&c.key)
-                .map(|v| report_cell(&c.col_type, v))
-                // saturate: a report without the total of a column prints an empty cell
-                .unwrap_or_default()
+    let is_short = |i: usize| {
+        lines.iter().all(|l| {
+            // 3 mm of indent per level ≈ 2 characters (a level beyond `usize` is not short either)
+            let indent = if Some(i) == indent_col {
+                // saturate: a level beyond usize is huge too, so it gets the largest indent
+                usize::try_from(l.level).map_or(usize::MAX, |l| l.saturating_mul(2))
+            } else {
+                0
+            };
+            l.cells[i].chars().count().saturating_add(indent) <= SHORT_TEXT
         })
-        .collect();
-    let cols: Vec<Col> = result
-        .columns
+    };
+    columns
         .iter()
         .enumerate()
         .map(|(i, c)| match c.col_type.as_str() {
             t if is_number(t) => Col::number(&c.label),
             "date" | "period" => Col::center(&c.label),
             _ if is_code(i) => Col::center(&c.label),
-            _ if lines.iter().all(|(level, _, cells)| {
-                // 3 mm of indent per level ≈ 2 characters (a level beyond `usize` is not short
-                // either)
-                let indent = if Some(i) == indent_col {
-                    // saturate: a level beyond usize is huge too, so it gets the largest indent
-                    usize::try_from(*level).map_or(usize::MAX, |l| l.saturating_mul(2))
-                } else {
-                    0
-                };
-                cells[i].chars().count().saturating_add(indent) <= SHORT_TEXT
-            }) =>
-            {
-                Col::short(&c.label)
-            }
+            _ if is_short(i) => Col::short(&c.label),
             _ if i == 0 => Col::text(&c.label, 3),
             _ => Col::text(&c.label, 2),
         })
-        .collect();
-    let mut table = Table::new(cols)
-        .size(size)
-        .header_groups(result.columns.iter().map(|c| c.group.clone()).collect());
-    for ((level, bold, cells), styles) in lines.into_iter().zip(line_styles) {
-        table.level_row(level, bold, cells);
-        for (col, st) in styles {
-            table.style_cell(col, &st);
-        }
-    }
-    let fit_to = if a3 {
-        data::A3_LANDSCAPE_WIDTH_MM
-    } else if landscape {
-        data::LANDSCAPE_WIDTH_MM
-    } else {
-        data::PORTRAIT_WIDTH_MM
-    };
-    if totals.iter().any(|t| !t.is_empty()) {
-        let mut cells = totals;
-        if let Some(first) = cells.first_mut()
-            && first.is_empty()
-        {
-            *first = "Разом".to_string();
-        }
-        table.bold_row(cells);
-    }
-    table.fit_width(fit_to);
-    ReportTable {
-        table,
-        landscape,
-        a3,
-    }
+        .collect()
 }
 
 impl PrintForm for GenericReport {
@@ -773,15 +866,14 @@ impl PrintForm for GenericReport {
                     req.generated_at,
                     crate::registers::UNIT_LINE
                 ),
-                signatures: vec![
-                    Signature::new("Склав", &position, &name),
-                    Signature::new(
-                        "",
-                        "Головний бухгалтер",
-                        // saturate: a register without a named chief accountant prints an empty name on the signature line
-                        &req.chief_accountant.clone().unwrap_or_default(),
-                    ),
-                ],
+                signatures: [Signature::new("Склав", &position, &name)]
+                    .into_iter()
+                    .chain(
+                        req.chief_accountant
+                            .as_ref()
+                            .map(|name| Signature::new("", "Головний бухгалтер", name)),
+                    )
+                    .collect(),
             })
         } else {
             None
@@ -864,8 +956,7 @@ impl PrintForm for AccountingNote {
             .app()
             .document_meta(&doc.doc_type)
             .map(|m| m.label.clone())
-            // saturate: a document type without metadata has an empty label
-            .unwrap_or_default();
+            .ok_or_else(|| Error::internal(format!("невідомий тип документа {}", doc.doc_type)))?;
         let org = ctx.organization(&doc.org, doc.date)?;
         let entries = ctx.document_entries(doc)?;
         let (table, total) = entries_table_of(&entries, data::PORTRAIT_WIDTH_MM);
@@ -887,10 +978,10 @@ impl PrintForm for AccountingNote {
             total: format::amount(total),
             // The postings are in hryvnias.
             words: words::words_uah(total),
-            signatures: vec![
-                Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK),
-                Signature::accountant("Перевірив", &org),
-            ],
+            signatures: [Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK)]
+                .into_iter()
+                .chain(Signature::accountant("Перевірив", &org))
+                .collect(),
         };
         data::source(
             ACCOUNTING_NOTE_TYP,

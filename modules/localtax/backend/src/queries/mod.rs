@@ -5,5 +5,6 @@
 pub mod calendar;
 pub mod communities;
 pub mod land;
+pub mod minimum_tax;
 pub mod property;
 pub mod transport;

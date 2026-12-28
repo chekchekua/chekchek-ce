@@ -3,9 +3,9 @@
 //! (п. 49.18, 49.20, 57.1 ПКУ).
 
 use chrono::NaiveDate;
-use engine::calendar::{FilingPeriod, NormCalendar};
-use engine::prelude::Result;
-use kernel::{Amount, Percent, Rounding};
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar};
+use module_sdk_ledger::kernel::{Amount, Percent, Rounding};
+use module_sdk_ledger::prelude::Result;
 use serde::Serialize;
 
 /// The base of the tax on withdrawn capital for an operation: the «позитивне значення» of the
@@ -76,16 +76,16 @@ pub enum CapitalTaxPeriod {
 /// останнім днем строку вважається операційний (банківський) день, що настає за вихідним або
 /// святковим днем») by the core's production calendar `cal`, as `regforms::package` and the
 /// calendars of `mod-fop` and `mod-localtax` do. The days of payment follow the shared rule of the
-/// core ([`engine::calendar::NormCalendar::declaration_deadlines`]): they count from the unmoved
-/// 40th (60th) day by default, as the official calendar of the DPS does (I кв. 2026: 10.05 →
-/// 20.05.2026), and from the moved one with the policy option `tax.paymentDueFromMovedDeadline`
+/// core ([`module_sdk_ledger::calendar::NormCalendar::declaration_deadlines`]): they count from the
+/// unmoved 40th (60th) day by default, as the official calendar of the DPS does (I кв. 2026: 10.05
+/// → 20.05.2026), and from the moved one with the policy option `tax.paymentDueFromMovedDeadline`
 /// (`count`). While абз. 13 п. 57.1 is in force, a last payment day that falls on a day off moves
 /// to the next operational day.
 pub fn deadlines(
     cal: &NormCalendar,
     end: NaiveDate,
     period: CapitalTaxPeriod,
-    count: engine::calendar::PaymentCount,
+    count: module_sdk_ledger::calendar::PaymentCount,
 ) -> Result<(NaiveDate, NaiveDate)> {
     let filing = match period {
         CapitalTaxPeriod::Year => FilingPeriod::Year,
@@ -105,7 +105,7 @@ pub fn deadlines(
 pub fn loss_of_status_deadlines(
     cal: &NormCalendar,
     end: NaiveDate,
-    count: engine::calendar::PaymentCount,
+    count: module_sdk_ledger::calendar::PaymentCount,
 ) -> Result<(NaiveDate, NaiveDate)> {
     deadlines(cal, end, CapitalTaxPeriod::Year, count)
 }
@@ -113,13 +113,13 @@ pub fn loss_of_status_deadlines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
     fn nine() -> Percent {
         Percent::from_int(9)
     }
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     #[test]
@@ -155,7 +155,8 @@ mod tests {
         );
     }
 
-    const A: engine::calendar::PaymentCount = engine::calendar::PaymentCount::FromUnmoved;
+    const A: module_sdk_ledger::calendar::PaymentCount =
+        module_sdk_ledger::calendar::PaymentCount::FromUnmoved;
 
     #[test]
     fn deadlines_of_the_annual_declaration() {
@@ -201,7 +202,7 @@ mod tests {
             (d("2031-03-03"), d("2031-03-11"))
         );
         // The option: 11.05 + 10 = 21.05.2026; 03.03.2031 + 10 = 13.03.2031.
-        let b = engine::calendar::PaymentCount::FromMoved;
+        let b = module_sdk_ledger::calendar::PaymentCount::FromMoved;
         assert_eq!(
             deadlines(d("2026-03-31"), CapitalTaxPeriod::Quarter, b),
             (d("2026-05-11"), d("2026-05-21"))

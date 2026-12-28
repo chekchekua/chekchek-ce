@@ -2,15 +2,16 @@
 //! (п. 291.4 ПКУ): limit, income, remaining, share, date of the excess and of the
 //! mandatory transition.
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::model::rates::YearRates;
 use crate::model::status::Timeline;
 use crate::queries::limit::{self, LimitState};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct LimitInput {
         org: ["required", "uuid"],
@@ -29,22 +30,26 @@ impl Query for IncomeLimitGet {
         "Ліміт доходу платника єдиного податку: дохід з початку року, залишок, дата перевищення";
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = LimitInput;
     type Output = LimitState;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: LimitInput, ctx: &engine::ReadCtx<'_>) -> Result<LimitState> {
+    fn execute(
+        &self,
+        input: LimitInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<LimitState> {
         super::require_org(ctx, &input.org)?;
         let date = input
             .date
             .map(Valid::into_inner)
             .unwrap_or_else(|| ctx.today());
         let t = Timeline::load(ctx, &input.org)?;
-        let rates = YearRates::load(ctx, kernel::Year::of(date))?;
-        limit::limit_state(ctx, &input.org, &t, &rates, kernel::Year::of(date), date)
+        let rates = YearRates::load(ctx, Year::of(date))?;
+        limit::limit_state(ctx, &input.org, &t, &rates, Year::of(date), date)
     }
 }

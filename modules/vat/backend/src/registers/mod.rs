@@ -6,7 +6,7 @@ pub mod vat_invoices;
 
 pub use vat_invoices::REGISTER;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.register(vat_invoices::register_def());

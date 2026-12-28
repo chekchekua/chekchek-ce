@@ -16,11 +16,14 @@
 //! order, the position and name of the head with a place to sign, the employee's acknowledgement;
 //! for the calculations, the positions and names of the accountants.
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::words;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::common::TermsFields;
@@ -29,8 +32,8 @@ use crate::hr::model::catalogs::employee::ContractKind;
 use crate::hr::model::work_rate::WorkRate;
 use crate::hr::queries::employment::doc_types;
 use crate::print::common::{
-    date_quoted, employee_of, expect_document, form_ref_489, head_signature, hryvnias, org_block,
-    person, rate_text, source,
+    date_quoted, employee_of, expect_document, form_ref_489, head_signature, org_block, person,
+    rate_text, salary_text, source,
 };
 
 pub const HIRE_ORDER: &str = "hr.hire_order";
@@ -67,9 +70,7 @@ fn hire_conditions(
     );
     let till = contract_end
         .map(|d| format!(" до {}", format::date(d)))
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .unwrap_or_default();
+        .or_blank();
     parts.push(match contract_kind {
         Some(ContractKind::Fixed) => format!("строковий трудовий договір{till}"),
         Some(ContractKind::Seasonal) => format!("сезонна робота{till}"),
@@ -126,19 +127,19 @@ impl PrintForm for HireOrder {
         let title = "Наказ про прийняття на роботу";
         let org = ctx.organization(&doc.org, doc.date)?;
         let emp = employee_of(ctx, doc)?;
+
         // A draft prints too: the fields are read one by one, only the start date is required.
         let (f, t) = (HireHeader::F, TermsFields::F);
         let start = doc.header.read_req(f.start_date)?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
+
+        // saturate: an order that names no rate is for the full one
         let rate = doc.header.read(t.work_rate)?.unwrap_or(WorkRate::FULL);
+
         // The order's terms; whatever the order leaves blank comes from the card (its first
         // version).
         let card = crate::hr::queries::employment::Terms::of_card(&emp);
         let terms = crate::hr::queries::employment::Terms {
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            salary: doc.header.read(t.salary)?.unwrap_or_default(),
+            salary: doc.header.read_or_default(t.salary)?,
             rate: WorkRate::new(rate.value()),
             position: doc
                 .header
@@ -161,12 +162,7 @@ impl PrintForm for HireOrder {
         let contract_kind = doc.header.read(f.contract_kind)?;
         let contract_end = doc.header.read(f.contract_end)?;
         let replaces = match doc.header.read(f.replaces_employee)? {
-            Some(r) => ctx
-                .catalog_item_opt(&r.id())?
-                .map(|i| i.name)
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default(),
+            Some(r) => ctx.catalog_item_opt(&r.id())?.map(|i| i.name).or_blank(),
             None => String::new(),
         };
         let probation = match (
@@ -176,7 +172,7 @@ impl PrintForm for HireOrder {
             (Some(m), end) => {
                 let months = format!(
                     "{m} {}",
-                    print::words::plural(m.unsigned_abs(), ["місяць", "місяці", "місяців"])
+                    words::plural(m.unsigned_abs(), ["місяць", "місяці", "місяців"])
                 );
                 match end {
                     Some(e) => format!("{months}, до {}", format::date(e)),
@@ -197,20 +193,18 @@ impl PrintForm for HireOrder {
             end_date: contract_end
                 .filter(|_| contract_kind.is_some_and(ContractKind::has_end))
                 .map(date_quoted)
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default(),
+                .or_blank(),
             conditions: hire_conditions(emp.employment, contract_kind, contract_end, &replaces),
             employment: employment_text(rate),
             schedule: crate::hr::print::common::schedule_name(
                 ctx,
                 &doc.org,
-                terms.schedule.map(engine::typed::Ref::new),
+                terms.schedule.map(Ref::new),
             )?,
             division: crate::hr::print::common::item_name(ctx, terms.division)?,
             probation,
-            salary: hryvnias(terms.salary),
-            basis: (doc.comment.trim()).to_string(),
+            salary: salary_text(terms.salary, terms.hourly),
+            basis: doc.header.read_or_default(HireHeader::F.basis)?,
             head: head_signature(&org),
         });
         Ok(source(HIRE_TYP, data, data::document_file_name(title, doc)))

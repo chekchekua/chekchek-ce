@@ -7,10 +7,16 @@
 //! |---|---|---|
 //! | [`DebtSettlement`] | mod-finance | mod-cash (money documents), mod-closing (current portions) |
 //! | [`BudgetPayee`] | mod-localtax (the payee of a local tax; the field, check and movement belong to its extension of [`TaxPaymentBank`]) | mod-cash (`cash.bank_payment` «Сплата податків і зборів») |
+//! | [`OwnTaxDebt`] | mod-fop (ЄСВ за себе: the quarter still owed) | mod-cash (the period and the payment type code in the purpose of «Сплата податків і зборів») |
 //! | [`CostingProvider`] (the stock service, [`crate::accounting::stock`]) | mod-inventory | mod-production, mod-retail, mod-inventory (the cost estimate of document rows) |
 //! | [`RetailPricing`] (the stock service) | mod-retail | mod-trade (a receipt into a shop at sale prices), mod-inventory (shops are rejected) |
 //! | [`AssetUsage`] | mod-assets | mod-localtax (the closing step: disposed assets of the tax objects), mod-fop (the depreciation of a leased object of an entrepreneur) |
+//! | [`AidPayments`] | mod-finance | mod-closing (the reminders of the returnable financial aid that may be an object of the tax on withdrawn capital) |
+//! | [`StatusActivities`] | mod-fop (the activities of the document «Податковий статус») | the core (the card of an organization, its files and forms, [`crate::accounting::tax_profile::activities`]) |
 //! | [`LeasedAssets`] | mod-finance | mod-fop (the same: which objects are held under a finance lease) |
+//! | [`CommittentProceeds`] | mod-consignment (we are the commission agent) | mod-fop (the income of an agent on the single tax is its fee alone, п. 292.4 ПКУ) |
+//! | [`GoodsPapers`] | mod-trade (receipts, sales and returns of goods), mod-retail (the shops at sale prices) | mod-fop («Облік товарних запасів» of an entrepreneur, Порядок № 496) |
+//! | [`GoodsFlows`] | mod-inventory, mod-retail, mod-consignment (their own documents) | mod-excise (the columns of the report № 1-ОП of a wholesaler of excisable goods) |
 //! | [`ImportVat`] | mod-trade | mod-vat (line 11 of the VAT return, ΣМитн of the limit of the VAT account) |
 //! | [`AssignedAdvances`] | mod-trade (the assignments of the right to the goods of an advance) | mod-vat (an incoming tax invoice registered after an assignment in the locked period charges its liabilities of п. 198.5 ПКУ and warns) |
 //! | [`AccountableDeadlines`] | mod-cash | mod-closing (the days an accountable sum is overdue, for the reserve for doubtful debts) |
@@ -22,16 +28,27 @@
 //! | [`IssuedTaxInvoices`] | mod-vat | mod-retail (the tax invoices of type 11 in the journal of the Z-reports) |
 //! | [`PurchaseTaxInvoices`] | mod-vat | mod-trade (`trade.supplier_return`: the warnings on an adjustment to an old tax invoice, п. 192.1 абз. 2 ПКУ), mod-cash (the same on a refund of a prepayment, `SUPPLIER_REFUND`); mod-trade and mod-inventory through [`crate::accounting::vat::compensated`] (the goods whose input VAT was compensated at the purchase: an exempt sale, a transfer to a charity charge no liabilities of п. 198.5 ПКУ again) |
 //! | [`WagePayments`] | mod-payroll | mod-cash (the period of the PDFO, the military levy and the ESV in the purpose of a tax payment) |
+//! | [`WithheldIncomeTax`] | mod-payroll | mod-cash (the budget account of a payment of the PDFO) |
 //! | [`PersonIncome`] | mod-finance (the document «Нарахування дивідендів»); the core (purchases of movable property from natural persons, [`crate::movable_sale::income`], ознака 105) | mod-payroll (annex 4ДФ, ознаки 109, 105; the rule `payroll.reports_match_ledger`) |
+//! | [`PaidMeasures`] | mod-payroll (the rates of the employee's card) | mod-fuel (whether a waybill needs the number of trips) |
 //! | [`DividendPayments`] | mod-finance | mod-closing (the tax on withdrawn capital «на підставі» a payment of dividends, its base before the taxes withheld; the rule `closing.dividends_paid_capital_tax`) |
 //! | [`Staffing`] | mod-payroll | mod-fop (single tax employees), mod-statements (the average headcount, the category; the workers of a month for № 1-підприємництво) |
 //! | [`BalanceSheetTotals`] (the closing, [`crate::accounting::closing::hooks`]) | mod-statements | the core step `final_checks` |
 //! | [`IncomeStatementTotals`] | mod-statements | mod-closing (the profit tax: the result before tax, the income of the year) |
 //! | [`CashFlowMethod`] | mod-statements | mod-closing (whether the statements filed with the profit tax return use form 3 or 3-н) |
 //! | [`ProfitTaxReturn`] | mod-closing | mod-statements (a check of the statements package) |
+//! | [`MinimumTaxLiability`] | mod-localtax (the plots of agricultural land, ст. 38-1 ПКУ) | mod-closing (рядок 06.2 of the profit tax return with its annexes), mod-fop (the annex of the return of the single tax) |
+//! | [`FirstMonthReturn`] ([`crate::accounting::tax_profile`]) | mod-vat (the filed return of the month of the registration, the setting of the return) | the core (`tax_profile::vat_period`: the first return period of a VAT payer) |
 //! | [`ProductMaterials`] | mod-production (the material articles of the planned cost) | mod-vat (columns 6–9 of table 2 of Д4: materials bought for exempt supplies, or bought with the credit and issued into an exempt product, used in the month their products are supplied exempt) |
+//! | [`ExemptGoods`] | mod-retail (the stores at sale prices), mod-consignment (the transfers on commission) | mod-vat (columns 6–9 of table 2 of Д4: the goods whose exempt supply leaves no marked costing request of `stock`) |
 //! | [`OverheadDistributor`] | mod-production | mod-closing (the step `closing.overhead_allocation` does nothing when the production module distributes 91 itself) |
+//! | [`UnassignedCosts`] | mod-closing (the option of the accounting policy) | mod-production (the level steps: the costs of 23 without a cost object) |
+//! | [`WageStructure`] | mod-payroll (the kinds of the accruals) | mod-production (the level steps: the basic wage as the base of the overhead) |
+//! | [`LaborHours`] | mod-payroll («Облік часу за об'єктами витрат», the timesheet П-5) | mod-closing (the step that allocates the direct labour costs of 23 between cost objects) |
 //! | [`WipCount`] | mod-closing («Інвентаризація незавершених послуг»), mod-production («Інвентаризація незавершеного виробництва») | mod-closing (the step `closing.services_cost`: what a count keeps on 23 takes priority) |
+//! | [`ServiceIncome`] | mod-trade (the service rows of the sales and of the changes of their price) | mod-closing (the reminder of the works in progress without revenue) |
+//! | [`InventoryCounts`] | mod-assets, mod-inventory, mod-retail, mod-production, mod-closing (the money, the settlements, the unfinished services) | mod-closing (the reminder of the counts before the annual statements, the protocol of the commission) |
+//! | [`DebtLimitation`] | mod-trade | mod-closing (the count of the settlements: the debts past the limitation period) |
 //! | [`VatLiabilityExplainer`] | mod-consignment; mod-vat (only the kind that a registered adjustment closes in a database from 0.15.0) | mod-vat (the rule of the balance of 643: the VAT on goods held by a commission agent), the core (`vat::balance_kind`: the typical kind of a contract, the kinds of the entries in a database from 0.15.0) |
 //! | [`ReverseChargeStatus`] | mod-vat (the «На підставі» menu of the type 14 tax invoice) | mod-trade (the warning on a purchase of services from a nonresident: whether to draw up a type 14 tax invoice on it) |
 //! | [`VatPostingRoles`] | mod-vat (type 14 tax invoices, decreasing adjustments, line 15) | the core (`vat::role::RoleReader`: the VAT return reconciliation and the 643 / 644 controls in mod-vat) |
@@ -39,8 +56,12 @@
 //! | [`PriorYear`] (the frame of a year) | mod-statements | the core `year_frame::prior_year::figure` (the enterprise category, the profit tax, the Дія Сіті reports) |
 //! | [`CategoryOfYear`] (the frame of a year) | mod-statements | the core `year_frame::category::of_year` (the vacation reserve, the deferred tax, a micro enterprise's depreciation, the statements) |
 //! | [`NaturalLossNorms`] | mod-inventory (the catalog «Норма природного убутку») | mod-retail (the natural loss of a shop write-off, the turnover between two counts) |
+//! | [`MeasuredWorks`] | mod-fuel (the waybills), mod-retail (the Z-reports) | mod-payroll (the piece-rate pay by kilometres, trips and revenue) |
+//! | [`ItemSets`] | mod-inventory (the table «Склад набору» of an item card) | mod-trade (a sale of a set writes off its parts, a return brings them back) |
 
 pub mod accountable_deadlines;
+pub mod activities;
+pub mod aid_payments;
 pub mod asset_disposals;
 pub mod asset_tax_cost;
 pub mod asset_taxes;
@@ -48,48 +69,84 @@ pub mod asset_usage;
 pub mod assigned_advances;
 pub mod budget_payments;
 pub mod cash_flow_method;
+pub mod committent_proceeds;
+pub mod debt_limitation;
 pub mod debt_settlement;
+pub mod exempt_goods;
+pub mod goods_flows;
+pub mod goods_papers;
 pub mod import_vat;
 pub mod income_statement;
+pub mod inventory_counts;
 pub mod invoice_payments;
+pub mod item_sets;
+pub mod labor_hours;
 pub mod leased_assets;
+pub mod measured_work;
+pub mod minimum_tax_liability;
 pub mod natural_loss;
 pub mod overhead;
 pub mod person_income;
 pub mod product_materials;
 pub mod profit_tax_return;
 pub mod reverse_charge;
+pub mod service_income;
 pub mod staffing;
+pub mod supplier_payments;
 pub mod tax_invoices;
+pub mod unassigned_costs;
 pub mod vat_liability;
 pub mod vat_return;
 pub mod vat_roles;
 pub mod wage_payments;
+pub mod wage_structure;
 pub mod wip_count;
+pub mod withheld_income_tax;
 
-pub use accountable_deadlines::{AccountableDeadlines, AdvanceDeadline};
+pub use accountable_deadlines::{AccountableDeadlines, AdvanceDeadline, TripAbroad};
+pub use activities::StatusActivities;
+pub use aid_payments::{AidGiven, AidPayments};
 pub use asset_disposals::{AssetDisposalRequest, AssetDisposals, DisposedAsset};
 pub use asset_tax_cost::{AcquiredAsset, AssetTaxCost, CapitalizedTax, TaxPart};
 pub use asset_taxes::{
-    AssetTaxBase, AssetTaxes, DepreciationDifferences, RevaluationDifferences, ReversalExcess,
-    TaxGroupFigures,
+    AcceleratedFigures, AssetTaxBase, AssetTaxes, DepreciationDifferences, RevaluationDifferences,
+    ReversalExcess, TaxGroupFigures,
 };
-pub use asset_usage::{AssetState, AssetUsage, EntrepreneurAsset, EntrepreneurGroup};
+pub use asset_usage::{AssetState, AssetUsage, EntrepreneurAsset, EntrepreneurGroup, PurchaseCost};
 pub use assigned_advances::{
     ASSIGNMENT_ATTR, AdvanceCredit, AssignedAdvanceCharge, AssignedAdvances,
 };
 pub use budget_payments::{
-    BudgetPayee, COMMUNITY_FIELD, TaxPayee, TaxPaymentBank, TaxPaymentOp, TaxPaymentView,
+    BudgetPayee, COMMUNITY_FIELD, OwnTaxDebt, TaxDebtPeriod, TaxPayee, TaxPaymentBank,
+    TaxPaymentOp, TaxPaymentView,
 };
 pub use cash_flow_method::CashFlowMethod;
-pub use debt_settlement::{
-    CurrentPortion, DebtSettlement, FinanceOperation, PartNatures, Settlement, SettlementLeg,
-    SettlementRequest,
+pub use committent_proceeds::{
+    AdvanceInvoice, AdvanceUse, BuyerAdvance, BuyerPayment, BuyersMoney, CommissionDeal,
+    CommittentMoney, CommittentProceeds, CommittentReportFee, ProceedsPart,
 };
+pub use debt_limitation::{DebtLimitation, DebtQuery, ExpiredDebt};
+pub use debt_settlement::{
+    ContractMoney, CurrentPortion, DebtSettlement, FinanceOperation, PartNatures, Settlement,
+    SettlementLeg, SettlementRequest,
+};
+pub use exempt_goods::{ExemptGoods, ExemptGoodsUse};
+pub use goods_flows::{GoodsFlow, GoodsFlows};
+pub use goods_papers::{GoodsPaper, GoodsPaperLine, GoodsPapers, ShopMove};
 pub use import_vat::{ImportVat, ImportVatMove};
 pub use income_statement::{IncomeStatementTotals, IncomeTotals};
+pub use inventory_counts::{CountKey, CountObject, CountRecord, CountSubject, InventoryCounts};
 pub use invoice_payments::InvoicePayments;
+pub use item_sets::{ItemSets, SetPart};
+pub use labor_hours::{
+    LaborCost, LaborDirection, LaborHours, LaborHoursRow, LaborTarget, PieceWork, PieceWorkPay,
+};
 pub use leased_assets::LeasedAssets;
+pub use measured_work::{MeasuredWork, MeasuredWorks, PaidMeasures, WorkMeasure, WorkOf};
+pub use minimum_tax_liability::{
+    MinimumTaxFloor, MinimumTaxLiability, MinimumTaxPlot, MinimumTaxYear, PaidTax, PaidTaxLine,
+    PlotTenure, PlotValuation,
+};
 pub use natural_loss::{LossBase, LossNorm, NaturalLossNorms};
 pub use overhead::OverheadDistributor;
 pub use person_income::{
@@ -100,27 +157,39 @@ pub use person_income::{
 pub use product_materials::ProductMaterials;
 pub use profit_tax_return::{ProfitTaxReturn, ProfitTaxReturnLines, year_to_date};
 pub use reverse_charge::ReverseChargeStatus;
+pub use service_income::{ServiceIncome, ServiceIncomeRow};
 pub use staffing::{
     AbsenceKind, EmployerContribution, HrEvent, LongAbsence, MonthHeadcount, Staffing, WorkerKind,
     WorkerMonth,
 };
+pub use supplier_payments::{
+    SupplierPaymentBank, SupplierPaymentCash, SupplierPaymentOp, SupplierPaymentView,
+};
 pub use tax_invoices::{
     CompensatingTiming, IssuedTaxInvoice, IssuedTaxInvoices, PurchaseCredit, PurchaseTaxInvoices,
 };
+pub use unassigned_costs::UnassignedCosts;
 pub use vat_liability::{Explained643, VatLiabilityExplainer};
 pub use vat_return::{VatReturn, VatReturnFigures, VatReturnLine};
 pub use vat_roles::VatPostingRoles;
 pub use wage_payments::WagePayments;
+pub use wage_structure::WageStructure;
 pub use wip_count::{
     CostObjectKey, CountedWip, KeyRef, WipCount, WipWriteOff, cost_object_key, counted_object_key,
     revenue_object_key,
 };
+pub use withheld_income_tax::WithheldIncomeTax;
 // The ports of the stock service and of the closing live with them; here for the table above.
 pub use crate::accounting::closing::hooks::{BalanceSheetTotals, BalanceTotals};
 pub use crate::accounting::stock::{CostingProvider, RetailPricing};
 pub use crate::accounting::tax_profile::DatedTaxStatus;
+use crate::accounting::vat::contractor::ContractorServices;
 pub use crate::accounting::year_frame::{CategoryOfYear, PreStartSource, PriorYear};
 
+use crate::accounting::closing::hooks::{FiledReports, FiledStatements};
+use crate::accounting::rule_start::ChangedRules;
+use crate::accounting::stock::default_warehouse::SpecialPlaces;
+use crate::accounting::tax_profile::FirstMonthReturn;
 use crate::app::{CoreBuilder, Many, One, Optional, Point};
 use crate::platform::manifest::PointRef;
 
@@ -161,6 +230,8 @@ port!(dyn DebtSettlement, Optional, "debt_settlement");
 // surface: extension point BudgetPayee: the payee of a payment of a tax the module settles itself
 // (`tax` is the item of the payment's `tax` catalog)
 port!(dyn BudgetPayee, Optional, "budget_payee");
+// surface: extension point OwnTaxDebt: the period a payment of a payer's own tax settles
+port!(dyn OwnTaxDebt, Optional, "own_tax_debt");
 // surface: extension point CostingProvider: the provider of the costing protocol
 // (`app.provide::<dyn CostingProvider>(…)`, one module of the application)
 port!(dyn CostingProvider, One, "costing_provider");
@@ -168,9 +239,28 @@ port!(dyn CostingProvider, One, "costing_provider");
 port!(dyn RetailPricing, Optional, "retail_pricing");
 // surface: extension point AssetUsage: the usage of an organization's fixed assets
 port!(dyn AssetUsage, Optional, "asset_usage");
+// surface: extension point AidPayments: the returnable financial aid given (mod-finance provides,
+// mod-closing reads for the tax on withdrawn capital); module-to-module edges are forbidden
+port!(dyn AidPayments, Optional, "aid_payments");
+// surface: extension point ServiceIncome: the income of the service rows (mod-trade provides,
+// mod-closing reads for the works in progress); module-to-module edges are forbidden
+port!(dyn ServiceIncome, Optional, "service_income");
+// surface: extension point StatusActivities: the activities named in the dated tax status (the
+// module of the single tax owns their table, the card and the files of the core show them)
+port!(dyn StatusActivities, Optional, "status_activities");
 // surface: extension point LeasedAssets: the objects under a finance lease (mod-finance provides,
 // mod-fop reads for the depreciation of an entrepreneur); module-to-module edges are forbidden
 port!(dyn LeasedAssets, Optional, "leased_assets");
+// surface: extension point CommittentProceeds: the money of the goods of committents (mod-consignment
+// provides, mod-fop reads for the income of a commission agent); module-to-module edges are forbidden
+port!(dyn CommittentProceeds, Optional, "committent_proceeds");
+// surface: extension point GoodsPapers: the primary documents of goods (mod-trade and mod-retail
+// provide, mod-fop reads for the form of Порядок № 496); module-to-module edges are forbidden
+port!(dyn GoodsPapers, Many, "goods_papers");
+// surface: extension point GoodsFlows: what a document did with the goods it moved (mod-inventory,
+// mod-retail and mod-consignment provide, mod-excise reads for the report № 1-ОП); module-to-module
+// edges are forbidden
+port!(dyn GoodsFlows, Many, "goods_flows");
 // surface: extension point ImportVat: the VAT an organization paid at customs
 port!(dyn ImportVat, Many, "import_vat");
 // surface: the assignments of the right to the goods of an advance belong to mod-trade, and the
@@ -205,8 +295,17 @@ port!(dyn IssuedTaxInvoices, Optional, "issued_tax_invoices");
 port!(dyn PurchaseTaxInvoices, Optional, "purchase_tax_invoices");
 // surface: extension point WagePayments: the payroll's wage payments
 port!(dyn WagePayments, Optional, "wage_payments");
+// surface: extension point WithheldIncomeTax: the PDFO of a payroll document by budget account
+port!(dyn WithheldIncomeTax, Optional, "withheld_income_tax");
 // surface: extension point PersonIncome: «Доходи фізичних осіб» outside the payroll
 port!(dyn PersonIncome, Many, "person_income");
+// surface: extension point MeasuredWorks: the kilometres and the trips of the waybills (mod-fuel) and
+// the revenue of the shops (mod-retail), read by mod-payroll for the piece-rate pay;
+// module-to-module edges are forbidden
+port!(dyn MeasuredWorks, Many, "measured_works");
+// surface: extension point PaidMeasures: the payroll's rates of the measures of work, read by
+// mod-fuel for the trips of a waybill; module-to-module edges are forbidden
+port!(dyn PaidMeasures, Optional, "paid_measures");
 // surface: extension point DividendPayments: dividend payments
 port!(dyn DividendPayments, Optional, "dividend_payments");
 // surface: extension point Staffing: an organization's personnel records
@@ -215,26 +314,53 @@ port!(dyn Staffing, Optional, "staffing");
 // `final_checks` uses
 port!(dyn BalanceSheetTotals, Optional, "balance_sheet_totals");
 // surface: extension point FiledStatements: the port of the filed financial statements
-port!(
-    dyn crate::accounting::closing::hooks::FiledStatements,
-    Optional,
-    "filed_statements"
-);
+port!(dyn FiledStatements, Optional, "filed_statements");
+// surface: extension point FiledReports: the port of the filed regulated reports
+port!(dyn FiledReports, Optional, "filed_reports");
+// surface: extension point FirstMonthReturn: the return of the month of a VAT registration filed
+// apart from the first period (mod-vat reads the file and its setting, the core keeps the periods)
+port!(dyn FirstMonthReturn, Optional, "first_month_return");
 // surface: extension point IncomeStatementTotals: an organization's income statement
 port!(dyn IncomeStatementTotals, One, "income_statement_totals");
 // surface: extension point ProfitTaxReturn: an organization's profit tax return
 port!(dyn ProfitTaxReturn, Optional, "profit_tax_return");
+// surface: extension point MinimumTaxLiability: the minimum tax liability of agricultural land
+// belongs to mod-localtax, and the returns that carry its difference to mod-closing (the profit
+// tax) and mod-fop (the single tax); module-to-module edges are forbidden
+port!(dyn MinimumTaxLiability, Optional, "minimum_tax_liability");
 // surface: extension point OverheadDistributor: distributes the overhead of 91 through its own
 // closing steps
 port!(dyn OverheadDistributor, Optional, "overhead_distributor");
+// surface: port UnassignedCosts: the option of the accounting policy for the costs of 23 without a
+// cost object (mod-closing keeps it), read by the closing steps of mod-production; module-to-module
+// edges are forbidden
+port!(dyn UnassignedCosts, Optional, "unassigned_costs");
+// surface: port WageStructure: the part of the wages on 23 that is not the basic wage (mod-payroll
+// keeps the kinds of the accruals), read by the closing steps of mod-production, which distribute the
+// overhead by the basic wage; module-to-module edges are forbidden
+port!(dyn WageStructure, Optional, "wage_structure");
+// surface: port LaborHours: the hours of employees by cost object (mod-payroll keeps the documents
+// and the timesheet), read by the closing step that allocates the direct labour costs of 23;
+// module-to-module edges are forbidden
+port!(dyn LaborHours, Optional, "labor_hours");
 // The work-in-progress counts, which the closing step `closing.services_cost` sums.
 // surface: port WipCount: the work-in-progress counts of services (mod-closing) and of production
 // (mod-production), summed by the step closing.services_cost; module-to-module edges are forbidden
 port!(dyn WipCount, Many, "wip_count");
+// surface: port InventoryCounts: the objects each module counts and its counts, gathered by
+// mod-closing before the annual statements; module-to-module edges are forbidden
+port!(dyn InventoryCounts, Many, "inventory_counts");
+// surface: port DebtLimitation: the debts past the limitation period (mod-trade keeps the terms of
+// payment and the acknowledgements), read by the count of the settlements of mod-closing;
+// module-to-module edges are forbidden
+port!(dyn DebtLimitation, Optional, "debt_limitation");
 // surface: port ProductMaterials of mod-production: the material articles of the planned cost of
 // products supplied exempt, read by mod-vat for columns 6-9 of Д4 (temporary); module-to-module
 // edges are forbidden
 port!(dyn ProductMaterials, Optional, "product_materials");
+// surface: port ExemptGoods: the goods supplied exempt with no marked costing request (mod-retail and
+// mod-consignment provide, mod-vat reads for Д4)
+port!(dyn ExemptGoods, Many, "exempt_goods");
 // surface: extension point VatLiabilityExplainer: the debit balance of 643 that a module explains
 port!(dyn VatLiabilityExplainer, Many, "vat_liability_explainer");
 // surface: the roles of the VAT entries that the tax documents of mod-vat declare (type 14,
@@ -250,6 +376,9 @@ port!(dyn CashFlowMethod, Optional, "cash_flow_method");
 // The norms of natural loss: mod-retail `requires` them (its write-off reads the norms of a count).
 // surface: extension point NaturalLossNorms: the enterprise's norms of natural loss
 port!(dyn NaturalLossNorms, One, "natural_loss_norms");
+// surface: extension point ItemSets: the goods sets a sale writes off by their parts, which the
+// stock module keeps on the item card
+port!(dyn ItemSets, Optional, "item_sets");
 // The frame of a year: the modules' data «до початку обліку» (with none, only the core document)
 // and the figures of the previous year (with no provider they are unknown, never a zero).
 // surface: port for the data «до початку обліку» of a year whose books started after 1 January:
@@ -290,6 +419,8 @@ pub fn read_by_core() -> Vec<PointRef> {
         PointRef::of::<DemoMethods>(),
         // The modules of a demo template (`App::demo_modules`).
         PointRef::of::<crate::platform::demo::DemoMembers>(),
+        // The activities of an organization on a date: its card and the files of its forms.
+        PointRef::of::<dyn StatusActivities>(),
         // The working days of a base date (`BaseDate`).
         PointRef::of::<dyn crate::WorkCalendar>(),
         // The estimate and the batch of the shared code of the stock (`service_if_any`).
@@ -297,11 +428,19 @@ pub fn read_by_core() -> Vec<PointRef> {
         // the closing step `final_checks`
         PointRef::of::<dyn BalanceSheetTotals>(),
         // The year closed by its filed statements.
-        PointRef::of::<dyn crate::accounting::closing::hooks::FiledStatements>(),
+        PointRef::of::<dyn FiledStatements>(),
+        // The filed reports the plan of a re-closing names.
+        PointRef::of::<dyn FiledReports>(),
+        // The months an exported report keeps on the calculation of the former release.
+        PointRef::of::<ChangedRules>(),
+        // The first period of a VAT payer whose month of the registration was filed apart.
+        PointRef::of::<dyn FirstMonthReturn>(),
         // The posting pipeline: the costing requests of every valued register.
         PointRef::of::<crate::accounting::stock::valued::ValuedRegisters>(),
         // The calculator «Частка ТЗВ вибулих запасів»: the documents that type costs to batches.
         PointRef::of::<crate::accounting::stock::batch_split::BatchCosts>(),
+        // The warehouse a new document of goods proposes: the places that keep no goods.
+        PointRef::of::<SpecialPlaces>(),
         // The tabs of «Введення залишків».
         PointRef::of::<crate::accounting::docs::opening_contributor::OpeningContributors>(),
         // the values of `contract.kind`
@@ -327,10 +466,16 @@ pub(crate) fn declare(app: &mut CoreBuilder<'_>) {
     let mut c = app.app().core();
     c.point::<dyn DebtSettlement>()
         .point::<dyn BudgetPayee>()
+        .point::<dyn OwnTaxDebt>()
         .point::<dyn CostingProvider>()
         .point::<dyn RetailPricing>()
         .point::<dyn AssetUsage>()
+        .point::<dyn AidPayments>()
+        .point::<dyn ServiceIncome>()
+        .point::<dyn StatusActivities>()
         .point::<dyn LeasedAssets>()
+        .point::<dyn CommittentProceeds>()
+        .point::<dyn GoodsPapers>()
         .point::<dyn ImportVat>()
         .point::<dyn AssignedAdvances>()
         .point::<dyn AssetTaxCost>()
@@ -342,31 +487,48 @@ pub(crate) fn declare(app: &mut CoreBuilder<'_>) {
         .point::<dyn IssuedTaxInvoices>()
         .point::<dyn PurchaseTaxInvoices>()
         .point::<dyn WagePayments>()
+        .point::<dyn WithheldIncomeTax>()
         .point::<dyn PersonIncome>()
+        .point::<dyn MeasuredWorks>()
+        .point::<dyn PaidMeasures>()
         .point::<dyn DividendPayments>()
         .point::<dyn Staffing>()
         .point::<dyn BalanceSheetTotals>()
-        .point::<dyn crate::accounting::closing::hooks::FiledStatements>()
+        .point::<dyn FiledStatements>()
+        .point::<dyn FiledReports>()
+        .point::<ChangedRules>()
+        .point::<dyn FirstMonthReturn>()
         .point::<dyn IncomeStatementTotals>()
         .point::<dyn ProfitTaxReturn>()
+        .point::<dyn MinimumTaxLiability>()
         .point::<dyn OverheadDistributor>()
+        .point::<dyn UnassignedCosts>()
+        .point::<dyn LaborHours>()
+        .point::<dyn WageStructure>()
         .point::<dyn WipCount>()
+        .point::<dyn InventoryCounts>()
+        .point::<dyn DebtLimitation>()
+        .point::<dyn GoodsFlows>()
         .point::<dyn ProductMaterials>()
+        .point::<dyn ExemptGoods>()
         .point::<dyn VatLiabilityExplainer>()
         .point::<dyn VatPostingRoles>()
         .point::<dyn ReverseChargeStatus>()
         .point::<dyn CashFlowMethod>()
         .point::<dyn NaturalLossNorms>()
+        .point::<dyn ItemSets>()
         .point::<dyn PreStartSource>()
         .point::<dyn PriorYear>()
         .point::<dyn CategoryOfYear>()
         .point::<crate::accounting::stock::valued::ValuedRegisters>()
         .point::<crate::accounting::stock::batch_split::BatchCosts>()
         .point::<crate::accounting::stock::card::StockCard>()
+        .point::<SpecialPlaces>()
         .point::<crate::accounting::vat::daily_invoice::DailyInvoiceGroups>()
         .point::<crate::accounting::vat::supply::SupplyLinesOf>()
         .point::<crate::accounting::vat::input::VatInputRows>()
         .point::<crate::accounting::vat::conditional::ConditionalSupplyRows>()
+        .point::<ContractorServices>()
         .point::<crate::accounting::docs::opening_contributor::OpeningContributors>()
         .point::<crate::accounting::settlements::kinds::ContractKinds>()
         .point::<crate::accounting::catalogs::ContractTermSources>()

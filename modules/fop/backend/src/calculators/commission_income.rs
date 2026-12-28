@@ -3,15 +3,16 @@
 //! an offset ([`crate::domain::commission_income`]). It follows the settlements of the contract of
 //! commission and writes the primary register of the income book `fop.income_src` on the documents
 //! that settle the debt; `fop.income` books them with the rate and the limit of the year.
-//! The rule follows the answer of an accounting expert.
 
 use std::collections::HashSet;
 
-use engine::kinds::{Contract, Counterparty};
-use engine::platform::ledger::attrs::Attr;
-use engine::prelude::*;
-use engine::settlements::{SettlementRecord, Side};
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::cash::NatureRecord;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::attrs::Attr;
+use module_sdk_ledger::settlements::{SettlementRecord, Side};
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::domain::commission_income::{By, Event, Part, commission_income};
 use crate::model::policy::{CommissionWithheldIncomeDate, FopPolicy};
@@ -49,14 +50,17 @@ impl Calculator for CommissionIncomeCalculator {
         &[SettlementRecord::CODE]
     }
 
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
-            info: &["accounting_policy", engine::rule_start::RULE_START],
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &[
+                "accounting_policy",
+                module_sdk_ledger::rule_start::RULE_START,
+            ],
             // The contract is a dimension of `settlements`: its currency reads the amounts. The
             // organization kind: a legal entity has no such records.
             cards: &["contract", "organization"],
             posted_cards: &["currency"],
-            ..engine::Reads::NOTHING
+            ..module_sdk_ledger::Reads::NOTHING
         }
     }
 
@@ -102,8 +106,8 @@ impl Calculator for CommissionIncomeCalculator {
 /// The counterparty and the contract of a key of `settlements` of the side of a customer.
 fn customer_deal(key: &DimKey) -> Result<Option<(Ref<Counterparty>, Ref<Contract>)>> {
     let (Some(agent), Some(contract), Some(Side::Customer)) = (
-        engine::stored_id(key.dim(0), "вимір «Контрагент» регістра")?,
-        engine::stored_id(key.dim(1), "вимір «Договір» регістра")?,
+        module_sdk_ledger::stored_id(key.dim(0), "вимір «Контрагент» регістра")?,
+        module_sdk_ledger::stored_id(key.dim(1), "вимір «Договір» регістра")?,
         key.dim(2).and_then(Side::parse),
     ) else {
         return Ok(None);
@@ -181,7 +185,11 @@ fn rebuild(
 /// earlier release, its periods closed or declared before the update
 /// ([`crate::model::changed_rules::COMMISSION_INCOME`]).
 pub fn former_rule_through(ctx: &ReadCtx<'_>, org: &Id) -> Result<Option<Date>> {
-    engine::rule_start::fixed_through(ctx, org, &crate::model::changed_rules::COMMISSION_INCOME)
+    module_sdk_ledger::rule_start::fixed_through(
+        ctx,
+        org,
+        &crate::model::changed_rules::COMMISSION_INCOME,
+    )
 }
 
 /// An income of a contract of commission that no movement of money shows.
@@ -206,7 +214,7 @@ pub fn deal_income(
     contract: Ref<Contract>,
 ) -> Result<Vec<DealIncome>> {
     // The answer is about an entrepreneur; the others are not read any further.
-    if crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal {
+    if crate::model::status::org_kind(ctx, org)? == OrgKind::Legal {
         return Ok(Vec::new());
     }
     let reports = documents(ctx, org, agent, Cap::AgentSale)?;
@@ -330,7 +338,7 @@ fn moves_money(ctx: &ReadCtx<'_>, recorder: &Id) -> Result<bool> {
     Ok(ctx
         .recorder_movements(recorder)?
         .iter()
-        .any(|m| m.register == engine::cash::NatureRecord::CODE))
+        .any(|m| m.register == NatureRecord::CODE))
 }
 
 /// The settlements of the contract by document, in time order.

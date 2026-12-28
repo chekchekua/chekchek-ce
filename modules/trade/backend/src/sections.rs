@@ -3,18 +3,20 @@
 //! group (`meta.sections` sorts by them), so they keep the standard layout wherever it is
 //! registered.
 
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Placement};
 use serde_json::json;
 
 use crate::documents::{
     AdditionalCosts, ClaimAssignment, CustomerInvoice, CustomerReturn, CustomsDeclaration,
-    DebtOffset, DebtTransfer, PurchaseAdjustment, PurchaseReceipt, RefundDemand, SalesAdjustment,
-    SalesInvoice, Succession, SupplierReturn, TransportNote,
+    DebtAcknowledgement, DebtAdjustment, DebtOffset, DebtTransfer, PayableWriteOff,
+    PurchaseAdjustment, PurchaseReceipt, RefundDemand, SalesAdjustment, SalesInvoice, Succession,
+    SupplierInvoice, SupplierReturn, TransportNote,
 };
 use crate::reports::{
-    CUSTOMS_DECLARATIONS, FX_SETTLEMENT_TERMS, RECONCILIATION_ACT, SETTLEMENTS, UNPAID_INVOICES,
+    CUSTOMS_DECLARATIONS, FX_SETTLEMENT_TERMS, RECONCILIATION_ACT, SETTLEMENTS,
+    SUPPLIER_INVOICES_TO_PAY, UNPAID_INVOICES,
 };
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -34,6 +36,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         (ItemRef::of::<DebtTransfer>(), doc("sales", 60)),
         (ItemRef::of::<ClaimAssignment>(), doc("sales", 70)),
         (ItemRef::of::<Succession>(), doc("sales", 80)),
+        // The same party, another contract; and a debt the debtor acknowledged.
+        (ItemRef::of::<DebtAdjustment>(), doc("sales", 90)),
+        (ItemRef::of::<DebtAcknowledgement>(), doc("sales", 100)),
         (
             ItemRef::report(SETTLEMENTS),
             rep("sales", 10)
@@ -48,23 +53,39 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // The limit terms of an export (the proceeds) and an import (the advance).
         (ItemRef::report(FX_SETTLEMENT_TERMS), rep("sales", 35)),
         // 3 Закупівля
+        (ItemRef::of::<SupplierInvoice>(), doc("purchases", 5)),
         (ItemRef::of::<PurchaseReceipt>(), doc("purchases", 10)),
         (ItemRef::of::<SupplierReturn>(), doc("purchases", 20)),
         (ItemRef::of::<PurchaseAdjustment>(), doc("purchases", 25)),
         // The costs of a purchase that come after the goods: delivery, insurance, an adjusted
         // customs payment.
         (ItemRef::of::<AdditionalCosts>(), doc("purchases", 27)),
-        (ItemRef::of::<CustomsDeclaration>(), doc("purchases", 30)),
+        (
+            ItemRef::of::<CustomsDeclaration>(),
+            // An import is an operation in a foreign currency.
+            doc("purchases", 30).visible(module_sdk_ledger::Visibility::flag(
+                module_sdk_ledger::ProfileFlag::HasForeignCurrency,
+            )),
+        ),
         // Our debts to the suppliers change their party too (we are the debtor of an assignment,
         // the original debtor of a transfer, the successor's supplier).
         (ItemRef::of::<DebtTransfer>(), doc("purchases", 40)),
         (ItemRef::of::<ClaimAssignment>(), doc("purchases", 50)),
         (ItemRef::of::<Succession>(), doc("purchases", 60)),
+        (ItemRef::of::<DebtAdjustment>(), doc("purchases", 70)),
+        (ItemRef::of::<DebtAcknowledgement>(), doc("purchases", 80)),
+        (ItemRef::of::<PayableWriteOff>(), doc("purchases", 90)),
         (
             ItemRef::report(SETTLEMENTS),
             rep("purchases", 10)
                 .label("Стан розрахунків з постачальниками")
                 .params_preset(json!({"side": "SUPPLIER"})),
+        ),
+        // The invoices of the suppliers with an amount left to pay: the target of the signal of the
+        // same name.
+        (
+            ItemRef::report(SUPPLIER_INVOICES_TO_PAY),
+            rep("purchases", 12),
         ),
         // The act is drawn up with a supplier as with a buyer (the help of the section «Закупівля»
         // names it). This placement gives the bricks of «Закупівля» no permission, so the roles
@@ -81,7 +102,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // Adds the module's program settings to both sections: the debt aging intervals of the
     // settlements report, with buyers and with suppliers.
     for section in ["sales", "purchases"] {
-        m.menu(Menu::processor(engine::settings::screen(
+        m.menu(Menu::processor(module_sdk_ledger::settings::screen(
             m.id(),
             section,
             900,
@@ -119,7 +140,7 @@ const GROSS_PROFIT: &str = "trade.sales_gross_profit";
 #[cfg(test)]
 mod tests {
     use crate::TradeModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module on its own builds and places all of its types (without the core's default
     /// layout).

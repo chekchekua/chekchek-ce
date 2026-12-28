@@ -1,11 +1,11 @@
 //! «Розрахунково-платіжна відомість», «Розрахункові листки», «Платіжна відомість».
 
-use engine::prelude::*;
-use engine::testing::TestFields;
-use pretty_assertions::assert_eq;
-use print::testing::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{
     assert_text, count, document_source, render_document, render_report, report_source,
 };
+use module_sdk_ledger::testing::TestFields;
+use pretty_assertions::assert_eq;
 
 use super::common::*;
 

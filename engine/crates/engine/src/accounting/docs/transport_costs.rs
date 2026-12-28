@@ -25,12 +25,14 @@ use kernel::{Amount, Id, Moment};
 
 use crate::document::DocFilter;
 use crate::error::Result;
+use crate::platform::ledger::attrs::attr_in;
 use crate::platform::ledger::calc::{Calculator, DimKey, Writes};
 use crate::platform::ledger::derived::DerivedTx;
 use crate::posting::PostingReads;
-use crate::registers::{Recorder, RegMovement, StoredMovement};
+use crate::registers::{Recorder, RegMovement, ResValue, StoredMovement};
 use crate::stock::STOCK;
 use crate::stock::batch_split::{BatchCostRows, BatchCosts};
+use crate::stock::late_costs::SoldShare;
 use crate::stock::register::StockRecord;
 
 use super::manual_operation::{ManualOperation, batch_cost_rows};
@@ -46,13 +48,15 @@ pub(crate) fn register(app: &mut crate::app::CoreBuilder<'_>) {
     app.calculator(TransportCosts);
 }
 
-/// A movement of `stock` compared by what the costing reads: the key, the sign and the amount.
+/// A movement of `stock` compared by what the costing reads: the key, the sign, the amount and the
+/// parts of the sales.
 type MoveKey = (
     i8,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<Amount>,
+    Option<SoldShare>,
 );
 
 fn stored_key(m: &StoredMovement) -> Result<MoveKey> {
@@ -63,10 +67,11 @@ fn stored_key(m: &StoredMovement) -> Result<MoveKey> {
         m.row.dim(f.item.name()).map(str::to_string),
         m.row.dim(f.batch.name()).map(str::to_string),
         Some(m.row.amount(f.amount.name())?),
+        m.attr()?,
     ))
 }
 
-fn new_key(m: &RegMovement) -> MoveKey {
+fn new_key(m: &RegMovement) -> Result<MoveKey> {
     let f = StockRecord::F;
     let dim = |name: &str| {
         m.dims
@@ -76,18 +81,17 @@ fn new_key(m: &RegMovement) -> MoveKey {
     };
     // A movement of the calculator always has its amount, so one without it counts as different.
     let amount = m.values.iter().find_map(|(n, v)| match v {
-        crate::registers::ResValue::Amount(a) if n == f.amount.name() => Some(*a),
-        crate::registers::ResValue::Amount(_)
-        | crate::registers::ResValue::Qty(_)
-        | crate::registers::ResValue::Int(_) => None,
+        ResValue::Amount(a) if n == f.amount.name() => Some(*a),
+        ResValue::Amount(_) | ResValue::Qty(_) | ResValue::Int(_) => None,
     });
-    (
+    Ok((
         m.sign,
         dim(f.warehouse.name()),
         dim(f.item.name()),
         dim(f.batch.name()),
         amount,
-    )
+        attr_in(m.attrs.as_ref())?,
+    ))
 }
 
 /// The share-row builder of a document type that enters costs of batches: «Ручна операція» of the
@@ -103,7 +107,7 @@ fn rows_of(app: &crate::app::App, doc_type: &str) -> Option<BatchCostRows> {
 }
 
 /// The document types whose costs the calculator follows.
-fn source_types(app: &crate::app::App) -> Vec<String> {
+pub(crate) fn source_types(app: &crate::app::App) -> Vec<String> {
     let mut out = vec![<ManualOperation as crate::typed::Kind>::CODE.to_string()];
     out.extend(
         app.contributions::<BatchCosts>()
@@ -150,7 +154,7 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
         .filter(|m| m.source == CODE && m.register != STOCK)
         .map(|m| m.line_no)
         .collect();
-    let mut wanted: Vec<MoveKey> = stock_moves.iter().map(new_key).collect();
+    let mut wanted: Vec<MoveKey> = stock_moves.iter().map(new_key).collect::<Result<_>>()?;
     stored.sort();
     wanted.sort();
     if stored != wanted {
@@ -183,9 +187,22 @@ impl Calculator for TransportCosts {
     /// run is checked against them.
     fn reads(&self) -> crate::calc::Reads {
         crate::calc::Reads {
-            info: &["accounting_policy", "tax_status"],
-            cards: &["item", "organization"],
-            posted_cards: &["counterparty", "expense_item", "income_item", "tax"],
+            // The start of the rule of the customer returns: after an update the open days are
+            // computed again, so their movements name the sales (`stock::late_costs`).
+            info: &[
+                "accounting_policy",
+                crate::rule_start::RULE_START,
+                "tax_status",
+            ],
+            // The currency of the contract values the costs of a purchase.
+            cards: &["contract", "item", "organization"],
+            posted_cards: &[
+                "counterparty",
+                "currency",
+                "expense_item",
+                "income_item",
+                "tax",
+            ],
             tables: &[],
             document_tables: &[],
         }

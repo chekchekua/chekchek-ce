@@ -1,9 +1,10 @@
-//! The notice catalogue of the `cash` module (the frame is in `engine::notice`), registered by
+//! The notice catalogue of the `cash` module (the frame is in `module_sdk_ledger::notice`),
+//! registered by
 //! [`super::register`]: the controls of money documents, the warnings of the advance report and of
 //! a tax payment, the diagnostics of the closing step `cash.control` and the warnings of the
 //! client-bank export.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// Положення НБУ № 148: the cash settlement limit per day.
 const NBU_148_LIMIT: NoticeNorm = NoticeNorm::law("Положення НБУ № 148", "розд. II п. 6");
@@ -64,7 +65,7 @@ const REPORT_FIRST: Fix = Fix::document(
     "Оформіть авансовий звіт або повернення залишку за попереднім авансом",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `cash`.
     pub enum CashNotice {
         /// Cash is advanced to an accountable person who still owes the previous advance, and the
@@ -160,6 +161,48 @@ engine::notices! {
             norm: NoticeNorm::Reading,
             fix: Fix::Informational,
         },
+        /// A payment to a supplier of more than was left to pay on the invoice it settles.
+        PaymentAboveSupplierInvoice = "cash.payment_above_supplier_invoice" => NoticeSpec {
+            label: "Оплата більша, ніж лишалося сплатити за рахунком постачальника",
+            kind: NoticeKind::Info,
+            condition: "Списання з банківського рахунку чи видатковий касовий ордер з операцією \
+                        «Оплата постачальнику» на суму, більшу за рахунок постачальника без уже \
+                        проведених за ним оплат",
+            norm: NoticeNorm::Program {
+                reason: "Рахунок не обмежує суму оплати: різниця — аванс постачальнику. Але вона \
+                         може бути й помилкою в сумі",
+            },
+            fix: Fix::field(
+                "cash.bank_payment",
+                "amount",
+                "Перевірте суму оплати; якщо вона правильна, нічого не робіть",
+            ),
+        },
+        /// A reimbursement of card payments that are not on 333.
+        CardSalesMissing = "cash.card_sales_missing" => NoticeSpec {
+            label: "Відшкодування за еквайрингом більше за оплати картками на 333",
+            kind: NoticeKind::Warning,
+            condition: "«Надходження на банківський рахунок» з операцією «Відшкодування за еквайрингом»: \
+                        «Сума операцій за картками» більша за сальдо рахунку 333 на кінець дня",
+            norm: NoticeNorm::law("Інструкція № 291", "рах. 33"),
+            fix: Fix::document_with(
+                module_sdk_ledger::caps::Cap::RetailDailyReport.code(),
+                "Введіть продажі за картками документом «Звіт про роздрібні продажі (Z-звіт)» датою чека: він приймає і товари, і послуги, дає дохід і ПДВ. Якщо покупець платив за договором (борг чи аванс), а Z-звіту немає, — «Ручною операцією» Дт 333 Кт 361 (681)",
+            ),
+        },
+        /// Money booked straight to the income of a supply accrues no VAT.
+        IncomeWithoutVat = "cash.income_without_vat" => NoticeSpec {
+            label: "Інше надходження з ПДВ без податкових зобов'язань",
+            kind: NoticeKind::Warning,
+            condition: "«Інше надходження» не за договором має ставку з ПДВ, а податкових \
+                        зобов'язань цей документ не нараховує",
+            norm: NoticeNorm::law("ПКУ", "п. 187.1 «а», п. 188.1"),
+            fix: Fix::field(
+                "cash.bank_receipt",
+                "vatRate",
+                "Складіть податкову накладну або проведіть оплату операцією «Оплата від покупця»; якщо це не оплата за постачання, змініть «Ставку ПДВ»",
+            ),
+        },
         /// A tax payment to the budget account of another tax.
         TaxAccountOfAnotherTax = "cash.tax_account_of_another_tax" => NoticeSpec {
             label: "Рахунок отримувача — рахунок бюджету іншого податку",
@@ -171,6 +214,19 @@ engine::notices! {
                 "cash.bank_payment",
                 "counterpartyIban",
                 "Вкажіть рахунок бюджету цього податку тут або в картці податку",
+            ),
+        },
+        /// A payment of the ПДФО takes in the tax withheld from another kind of income.
+        PdfoOfOtherIncome = "cash.pdfo_of_other_income" => NoticeSpec {
+            label: "ПДФО з іншого виду доходу сплачують на інший рахунок бюджету",
+            kind: NoticeKind::Warning,
+            condition: "Сума платежу ПДФО більша за утриманий і не сплачений ПДФО з виду доходу \
+                        вибраного податку, а ПДФО з іншого виду доходу не сплачено",
+            norm: TAX_PAYMENT,
+            fix: Fix::field(
+                "cash.bank_payment",
+                "tax",
+                "Виберіть податок за видом доходу: ПДФО (із зарплати), ПДФО з інших доходів, ПДФО з процентів, ПДФО спеціалістів Дія Сіті",
             ),
         },
         /// The purpose of a tax payment entered by hand names another tax.
@@ -200,6 +256,34 @@ engine::notices! {
                 "Вкажіть дати відрядження — норму буде пораховано за курсом кожного дня",
             ),
         },
+        /// A report in hryvnias of an employee who has currency issued under report.
+        CurrencyAdvanceInHryvnias = "cash.currency_advance_in_hryvnias" => NoticeSpec {
+            label: "Звіт у гривні, а підзвітна сума — у валюті",
+            kind: NoticeKind::Warning,
+            condition: "За працівником лишається видана під звіт іноземна валюта, а в авансовому \
+                        звіті не вказано валюти авансу",
+            norm: NoticeNorm::law("НП(С)БО 21", "п. 6"),
+            fix: Fix::field(
+                "cash.advance_report",
+                "currency",
+                "Вкажіть валюту авансу й суми витрат у цій валюті",
+            ),
+        },
+        /// The spent part of an advance was revalued in an earlier year under the former rule.
+        CurrencyAdvanceRevaluedEarlier = "cash.currency_advance_revalued_earlier" => NoticeSpec {
+            label: "Аванс у валюті переоцінено минулого року",
+            kind: NoticeKind::Warning,
+            condition: "Авансовий звіт у валюті витрачає аванс, який закриття місяця минулого року \
+                        переоцінило за попереднім правилом: курсова різниця витраченої частини \
+                        лишилася на рахунку 372",
+            norm: NoticeNorm::law("НП(С)БО 6", "п. 4"),
+            fix: Fix::field(
+                "cash.advance_report",
+                "currency",
+                "Внесіть «Ручну операцію» з видом «Виправлення помилки минулих років» на суму з \
+                 попередження",
+            ),
+        },
         /// A trip with days and no per diem.
         PerDiemNotSet = "cash.per_diem_not_set" => NoticeSpec {
             label: "Добові не нараховано",
@@ -225,6 +309,21 @@ engine::notices! {
                 "counterparty",
                 "vatPayer",
                 "Якщо продавець зареєстрований платником ПДВ, позначте це в картці контрагента",
+            ),
+        },
+        /// A row of an advance report that pays a supplier (631 / 632 / 371) with VAT entered: the
+        /// credit comes from the receipt of the goods or services.
+        SupplierPaymentVat = "cash.vat_of_supplier_payment" => NoticeSpec {
+            label: "Оплата постачальнику в авансовому звіті податкового кредиту не дає",
+            kind: NoticeKind::Warning,
+            condition: "Рядок авансового звіту платника ПДВ з рахунком розрахунків з \
+                        постачальником (631, 632, 371) має суму ПДВ",
+            norm: NoticeNorm::law("ПКУ", "п. 198.2"),
+            fix: Fix::field(
+                "cash.advance_report",
+                "expenses.vatAmount",
+                "Очистьте ПДВ у рядку; якщо товари чи послуги не оприбутковано окремим \
+                 документом, вкажіть рахунок витрат або запасів",
             ),
         },
         /// A row of an advance report with the tax credit without a tax invoice from a seller
@@ -402,6 +501,21 @@ engine::notices! {
                         дорівнює підсумку «ВсегоСписано» секції рахунку",
             norm: STATEMENT,
             fix: STATEMENT_AGAIN,
+        },
+        /// A line of the statement repeats another in everything, and the turnovers of the file do
+        /// not say whether it is a second operation.
+        StatementLineRepeated = "cash.statement_line_repeated" => NoticeSpec {
+            label: "Рядок виписки повторюється",
+            kind: NoticeKind::Warning,
+            condition: "Рядок файлу виписки однаковий з іншим в усьому, разом із призначенням, а \
+                        підсумки файлу не показують, одна це операція чи дві: з номером документа \
+                        рядок пропущено, без номера він отримує свій документ",
+            norm: STATEMENT,
+            fix: Fix::method(
+                "cash.bankStatement.import",
+                "Звірте кількість операцій з клієнт-банком: зайвий документ вилучіть, а пропущену \
+                 операцію введіть вручну",
+            ),
         },
         /// The statement's opening balance equals the account's balance in the ledger.
         StatementOpeningMatchesLedger = "cash.statement_opening_matches_ledger" => NoticeSpec {

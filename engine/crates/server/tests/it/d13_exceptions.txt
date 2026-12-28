@@ -1,32 +1,27 @@
-# The exceptions of D13 (server/tests/it/declarations.rs): the document types without a print form of their own (`Manifest::unprinted`) and the modules without a recipe of api.guide (`Manifest::without_guide`). They only shrink.
-assets unprinted assets.held_for_sale
-assets unprinted assets.opening
-assets unprinted assets.output
-assets unprinted assets.receipt
-cash unprinted cash.bank_receipt
+# The exceptions of D13 (server/tests/it/declarations.rs): the document types without a print form of their own with the reason (`Manifest::unprinted`, `NoPrintForm`) and the modules without a recipe of api.guide (`Manifest::without_guide`). They only shrink.
+cash unprinted cash.bank_receipt CounterpartyDocument
 closing without_guide
 consignment without_guide
 demo without_guide
-engine unprinted tax_status
-finance unprinted finance.lease_return
-finance unprinted finance.opening
+engine unprinted tax_status Setup
+finance unprinted finance.opening Setup
 finance without_guide
-fop unprinted fop.esv_base
-fop unprinted fop.income_entry
-fop unprinted fop.opening
-fop unprinted fop.tax_holiday
+fop unprinted fop.esv_base Setup
+fop unprinted fop.income_entry NotPrimary
+fop unprinted fop.opening Setup
+fop unprinted fop.tax_holiday NotPrimary
 fuel without_guide
 inventory without_guide
 localtax without_guide
 migration without_guide
-payroll unprinted hr.reservation
-payroll unprinted hr.vacation_opening
-payroll unprinted payroll.history
-production unprinted production.allocation_base_input
-production unprinted production.division_setup
-production unprinted production.order
-production unprinted production.planned_cost_setting
+payroll unprinted hr.reservation NotPrimary
+payroll unprinted hr.vacation_opening Setup
+payroll unprinted payroll.history Setup
+production unprinted production.allocation_base_input NotPrimary
+production unprinted production.division_setup Setup
+production unprinted production.order NotPrimary
+production unprinted production.planned_cost_setting Setup
 production without_guide
 retail without_guide
-vat unprinted vat.incoming_tax_adjustment
-vat unprinted vat.incoming_tax_invoice
+vat unprinted vat.incoming_tax_adjustment CounterpartyDocument
+vat unprinted vat.incoming_tax_invoice CounterpartyDocument

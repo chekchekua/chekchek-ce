@@ -1,0 +1,33 @@
+# The zone `mod-closing` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/closing/backend/src/closing/doubtful_debts_reserve.rs 3
+modules/closing/backend/src/closing/liabilities_reclassification.rs 2
+modules/closing/backend/src/closing/links.rs 1
+modules/closing/backend/src/closing/print/closing_certificate.rs 4
+modules/closing/backend/src/closing/profit_tax.rs 1
+modules/closing/backend/src/closing/services_cost.rs 1
+modules/closing/backend/src/documents/bad_debt_writeoff/mod.rs 1
+modules/closing/backend/src/documents/bad_debt_writeoff/print/bad_debt_writeoff_act.rs 1
+modules/closing/backend/src/documents/capital_withdrawal/mod.rs 9
+modules/closing/backend/src/documents/capital_withdrawal/print/capital_withdrawal_certificate.rs 7
+modules/closing/backend/src/documents/capital_withdrawal_return/mod.rs 9
+modules/closing/backend/src/documents/capital_withdrawal_return/print/capital_withdrawal_return_certificate.rs 3
+modules/closing/backend/src/documents/common.rs 4
+modules/closing/backend/src/documents/doubtful_debt_assessment/mod.rs 3
+modules/closing/backend/src/documents/doubtful_debt_assessment/print/doubtful_debt_assessment_act.rs 6
+modules/closing/backend/src/documents/loan_schedule/mod.rs 1
+modules/closing/backend/src/documents/loan_schedule/print/loan_schedule_print.rs 2
+modules/closing/backend/src/documents/service_wip_count/print/service_wip_list.rs 1
+modules/closing/backend/src/domain/format.rs 1
+modules/closing/backend/src/domain/receivables.rs 2
+modules/closing/backend/src/extensions/dividend_payment.rs 1
+modules/closing/backend/src/model/policy.rs 4
+modules/closing/backend/src/ports/profit_tax_return.rs 1
+modules/closing/backend/src/queries/capital_tax.rs 5
+modules/closing/backend/src/queries/capital_tax/dia.rs 1
+modules/closing/backend/src/reports/profit_tax_declaration/mod.rs 1
+modules/closing/backend/src/reports/vat_declaration/mod.rs 1
+modules/closing/backend/src/rules/dividends_capital_tax.rs 5
+modules/closing/backend/src/setup/demo.rs 2
+modules/closing/backend/src/usecases/declaration_get.rs 1

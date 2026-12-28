@@ -1,13 +1,13 @@
 //! The payer's tax payments to the budget (payment: Дт 641 / 642 / 651 Кт 311 by the subconto
 //! `tax`), read by the tax calendar and by the marks of row 22 of the declaration.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::taxes::FopTax;
 
 /// Paid amounts of a tax: debit of its account by the subconto `tax` (payments).
 pub fn tax_paid(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     tax: FopTax,
     from: Date,
@@ -17,7 +17,7 @@ pub fn tax_paid(
     let Some(tax) = tax.find(ctx)? else {
         return Ok(Amount::ZERO);
     };
-    let account = engine::core_catalogs::tax_account(&tax)?;
+    let account = module_sdk_ledger::core_catalogs::tax_account(&tax)?;
     // The entries of the tax account filtered by the tax, its first subconto.
     let chart = ctx.chart()?;
     let id = tax.id.to_string();

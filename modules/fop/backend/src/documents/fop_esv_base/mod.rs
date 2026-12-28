@@ -1,9 +1,9 @@
 //! «База ЄСВ за себе» (ЄБ-): the base that the entrepreneur chooses for each month (ч. 1 ст. 7
 //! Закону № 2464-VI: from the minimum wage to 20 minimum wages).
 
-use engine::app::{ItemRef, Menu};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, Kind, TypedRow,
 };
 
@@ -11,11 +11,11 @@ use crate::model::rates::EsvRates;
 use crate::model::visibility::for_fop;
 use crate::registers::fop_esv_base::EsvBaseRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «База ЄСВ за себе».
     pub EsvBase = "fop.esv_base"
 );
-engine::typed_document!(EsvBase => header = engine::typed::NoFields, tables = EsvBaseTables, totals = EsvBaseTotals);
+module_sdk_ledger::typed_document!(EsvBase => header = module_sdk_ledger::typed::NoFields, tables = EsvBaseTables, totals = EsvBaseTotals);
 
 /// A month of the chosen base.
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -52,7 +52,11 @@ impl DocumentType for EsvBaseDoc {
             .totals_of::<EsvBaseTotals>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let mut total = Amount::ZERO;
         let line = EsvBaseLine::F;
         let months = EsvBaseTables::F.months.name();
@@ -65,7 +69,7 @@ impl DocumentType for EsvBaseDoc {
             // (the same text, with the other row errors). A damaged month is the error of its
             // field.
             let esv = match row.read(line.period)? {
-                Some(p) => engine::unless_refused(EsvRates::load(ctx, p))?
+                Some(p) => module_sdk_ledger::unless_refused(EsvRates::load(ctx, p))?
                     .map(|r| r.of(base))
                     // saturate: a month without the parameters of its year shows 0; the invariants refuse it with the error of the parameter (the comment above)
                     .unwrap_or_default(),
@@ -101,15 +105,15 @@ impl DocumentType for EsvBaseDoc {
     }
 }
 
-/// The structural invariants of «База ЄСВ за себе» (`engine::typed::DocInvariants`): the months,
-/// and a base for each month between the minimum wage and 20 minimum wages. The pipeline runs them
-/// on posting with the generic checks, all errors at once (1001).
+/// The structural invariants of «База ЄСВ за себе» (`module_sdk_ledger::typed::DocInvariants`): the
+/// months, and a base for each month between the minimum wage and 20 minimum wages. The pipeline
+/// runs them on posting with the generic checks, all errors at once (1001).
 impl DocInvariants for EsvBase {
     type Reading = DocDraft<EsvBase>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         e: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -133,8 +137,8 @@ impl DocInvariants for EsvBase {
                     format!(
                         "база за {} має бути від {} до {} грн — від мінімальної заробітної плати до 20 її розмірів (ч. 1 ст. 7 Закону № 2464-VI)",
                         p.label_ua(),
-                        kernel::format_amount_ua(r.min_wage),
-                        kernel::format_amount_ua(r.max_base)
+                        module_sdk_ledger::kernel::format_amount_ua(r.min_wage),
+                        module_sdk_ledger::kernel::format_amount_ua(r.max_base)
                     ),
                 ));
             }

@@ -25,11 +25,11 @@
 //! ([`super::cover_registrations`]).
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_catalogs::{Item, ItemData};
-use engine::demo::vol::{VolItem, VolService, VolSupplier};
-use engine::demo::{Demo, DemoDay, DemoPart, IncomingInvoice, id_of};
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{Item, ItemData};
+use module_sdk_ledger::demo::vol::{VolItem, VolService, VolSupplier};
+use module_sdk_ledger::demo::{Demo, DemoDay, DemoPart, IncomingInvoice, id_of};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 use serde::{Deserialize, Serialize};
 
 use super::{header_of, month_documents, split_incoming};
@@ -160,7 +160,7 @@ struct Pending {
 
 /// Days from the supplier's tax invoice to its registration: most within three days, some at
 /// the deadline, a few late (the supplier's fine, ст. 120-1 ПКУ; the buyer's credit waits).
-fn registration_delay(rng: &mut engine::demo::DemoRng) -> i64 {
+fn registration_delay(rng: &mut module_sdk_ledger::demo::DemoRng) -> i64 {
     // saturate: the demo database: the weights are not empty
     match rng.weighted(&[700, 220, 60, 20]).unwrap_or(0) {
         0 => rng.range(0, 3),
@@ -174,7 +174,7 @@ fn registration_delay(rng: &mut engine::demo::DemoRng) -> i64 {
 /// start of the year across all its buyers, so ours form a rising sequence with gaps.
 fn next_number(
     demo: &mut Demo<'_, '_>,
-    rng: &mut engine::demo::DemoRng,
+    rng: &mut module_sdk_ledger::demo::DemoRng,
     cp: Id,
     year: i32,
 ) -> Result<String> {
@@ -271,8 +271,7 @@ const EXPLANATION: &str = "Пояснення щодо реєстрації ПН
 pub(super) fn explain(demo: &mut Demo<'_, '_>, doc: Id, date: NaiveDate) -> Result<Value> {
     let mut codes: Vec<String> = Vec::new();
     for r in demo.ctx.read().document(&doc)?.rows(ROWS) {
-        // saturate: the demo database: a row without УКТ ЗЕД has none
-        let code = heading(&r.read(InvoiceRow::F.uktzed)?.unwrap_or_default());
+        let code = heading(&r.read_or_default(InvoiceRow::F.uktzed)?);
         if !code.is_empty() {
             codes.push(code);
         }
@@ -388,7 +387,7 @@ mod tests {
 
     #[test]
     fn delays_stay_within_two_months() {
-        let mut rng = engine::demo::DemoRng::from_key(&["test", "vat.incoming"]);
+        let mut rng = module_sdk_ledger::demo::DemoRng::from_key(&["test", "vat.incoming"]);
         let delays: Vec<i64> = (0..2000).map(|_| registration_delay(&mut rng)).collect();
         assert!(delays.iter().all(|d| (0..=60).contains(d)));
         let quick = delays.iter().filter(|d| **d <= 3).count();

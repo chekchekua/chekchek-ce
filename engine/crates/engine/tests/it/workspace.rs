@@ -413,7 +413,11 @@ fn a_group_of_deadlines_counts_the_lines_of_the_panel() {
         text.starts_with("Прострочено — 1, найдавніший строк — "),
         "{text}"
     );
-    assert!(text.ends_with("на суму 150,00 грн"), "{text}");
+    // The amount beside the number is that of the overdue lines; the total stands apart.
+    assert!(
+        text.ends_with("на суму 50,00 грн, а разом із наступними строками — 150,00 грн"),
+        "{text}"
+    );
 }
 
 #[test]

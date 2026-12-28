@@ -4,9 +4,12 @@
 //! not deadlines). The previous year is included too, because its debt stays overdue until it is
 //! paid. No separate check of the payments of a ФОП is needed.
 
-use engine::access::Perm;
-use engine::prelude::*;
-use engine::review::{Deadline, DeadlineAction, DeadlineMeta, DeadlineSource, ReviewCtx};
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
+    Deadline, DeadlineAction, DeadlineMeta, DeadlineSource, ReviewCtx,
+};
 use serde_json::json;
 
 use crate::queries::obligations::{Obligation, ObligationKind, ObligationStatus, calendar};
@@ -14,7 +17,7 @@ use crate::queries::obligations::{Obligation, ObligationKind, ObligationStatus, 
 /// The code of the source.
 pub const CODE: &str = "fop.calendar";
 
-/// Who sees it: the report «Податковий календар ФОП».
+/// Who sees it: the report «Податковий календар».
 const SUBJECTS: &[Perm] = &[Perm::report("fop.tax_calendar")];
 
 /// The deadline of an unmet obligation; `None` if it is met or there is nothing to do.
@@ -28,8 +31,11 @@ pub fn deadline_of(o: &Obligation) -> Option<Deadline> {
         accrued,
         paid,
         balance,
+        estimated,
         status,
+        owed_for: _,
         report: _,
+        tax_item: _,
     } = o;
     let overdue = match status {
         ObligationStatus::Overdue => true,
@@ -55,6 +61,7 @@ pub fn deadline_of(o: &Obligation) -> Option<Deadline> {
             "accrued": accrued,
             "paid": paid,
             "balance": balance,
+            "estimated": estimated,
             "status": status,
         }));
     // A payment with nothing accrued is a note until its date and no deadline after it. The core
@@ -73,7 +80,7 @@ pub struct FopCalendar;
 
 impl DeadlineSource for FopCalendar {
     fn meta(&self) -> DeadlineMeta {
-        DeadlineMeta::new(CODE, "Податковий календар ФОП", SUBJECTS)
+        DeadlineMeta::new(CODE, "Податковий календар", SUBJECTS)
     }
 
     fn list(
@@ -85,7 +92,7 @@ impl DeadlineSource for FopCalendar {
         out: &mut Vec<Deadline>,
     ) -> Result<()> {
         let read = ctx.read();
-        let year = kernel::Year::of(to);
+        let year = Year::of(to);
         // The year of `to` comes first (it carries the previous year's obligations still due), then
         // the previous year, whose debt stays overdue until it is paid (the core keeps the first of
         // identical deadlines).
@@ -112,12 +119,17 @@ mod tests {
             kind,
             label: "ЄСВ за I квартал".into(),
             period: period.into(),
+            owed_for: module_sdk_ledger::xml::ReportPeriod::quarter_of(Period::of(
+                Date::from_ymd_opt(2026, 3, 31).unwrap(),
+            )),
             tax: Some(FopTax::EsvSelf),
             accrued: "5707.02".parse::<Amount>().unwrap(),
             paid: Amount::from_int(1_000),
             balance: "4707.02".parse::<Amount>().unwrap(),
+            estimated: true,
             status,
             report: None,
+            tax_item: None,
         }
     }
 

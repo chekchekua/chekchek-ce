@@ -1,6 +1,6 @@
 //! Cash module «Банк і каса»: bank accounts and cash desks on top of the core service «Гроші»
-//! ([`engine::cash`]: the catalogs `bank_account` and `cash_desk`, the register `cash`, the
-//! numbering of cash orders), together with the core's settlements, currency and accountable
+//! ([`module_sdk_ledger::cash`]: the catalogs `bank_account` and `cash_desk`, the register `cash`,
+//! the numbering of cash orders), together with the core's settlements, currency and accountable
 //! persons (`engine::{settlements, fx, accountable}`).
 //!
 //! Standard module layout (`README.md` of the crate): `lib.rs` only registers; every folder
@@ -54,6 +54,7 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 mod print;
@@ -67,40 +68,47 @@ pub mod setup;
 pub mod statement;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 pub use model::ops::{Direction, Op};
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `cash` module.
 pub struct CashModule;
 
 /// The kinds of bank and cash objects in the change journal and the change feed: the manifest
-/// declares them (`engine::Manifest::audit_entities`), the writer takes them (`WriteCtx::notify`),
-/// and the journal filter and `audit.kind.list` list them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+/// declares them (`module_sdk_ledger::Manifest::audit_entities`), the writer takes them
+/// (`WriteCtx::notify`), and the journal filter and `audit.kind.list` list them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum CashEntity {
     /// A bank statement imported into an account.
     #[value(code = "CASH_BANK_STATEMENT", label = "Банківська виписка")]
     BankStatement,
 }
-engine::audit_entities!(CashEntity);
+module_sdk_ledger::audit_entities!(CashEntity);
 
 impl Module for CashModule {
     /// Uses these ports when another module provides them: financial contracts, the payee of a
     /// local tax, incoming tax invoices (the control of the supplier's invoice) and wages paid (the
     /// purpose of a payment). See README «Порти».
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(model::MODULE, "Банк і каса")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(model::MODULE, "Банк і каса")
             .audit_entities::<CashEntity>()
             .applies_to_all("банк і каса є в кожної організації")
             .version(env!("CARGO_PKG_VERSION"))
-            .unprinted("cash.bank_receipt", model::UNPRINTED)
+            .unprinted(
+                "cash.bank_receipt",
+                module_sdk_ledger::NoPrintForm::CounterpartyDocument,
+            )
             .summary("Банк, каса, виписки, підзвітні особи")
             .report_group("Грошові кошти")
-            .uses::<dyn engine::ports::DebtSettlement>()
-            .uses::<dyn engine::ports::BudgetPayee>()
-            .uses::<dyn engine::ports::PurchaseTaxInvoices>()
-            .uses::<dyn engine::ports::WagePayments>()
+            .uses::<dyn module_sdk_ledger::ports::DebtSettlement>()
+            .uses::<dyn module_sdk_ledger::ports::BudgetPayee>()
+            .uses::<dyn module_sdk_ledger::ports::OwnTaxDebt>()
+            .uses::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>()
+            .uses::<dyn module_sdk_ledger::ports::WagePayments>()
+            .uses::<dyn module_sdk_ledger::ports::WithheldIncomeTax>()
             .guide(include_str!("../guides/receive_payment.yaml"))
             .guide(include_str!("../guides/import_bank_statement.yaml"))
             .guide(include_str!("../guides/cash_position.yaml"))
@@ -108,9 +116,12 @@ impl Module for CashModule {
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group("Банк і каса"));
-        m.contribute::<::print::samples::Samples>(setup::samples::sample());
+        m.contribute::<::module_sdk_ledger::print::samples::SampleGroups>(
+            ::module_sdk_ledger::print::samples::group("Банк і каса"),
+        );
+        m.contribute::<::module_sdk_ledger::print::samples::Samples>(setup::samples::sample());
         model::register(m);
         documents::register(m);
         registers::register(m);

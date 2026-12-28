@@ -3,9 +3,9 @@
 //! data file `norms/hr.yaml`.
 
 use chrono::NaiveDate;
-use engine::norms::keys::def;
-use engine::norms::{NormChoice, NormKind, NormVariant, NormVariants};
-use engine::prelude::*;
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{NormChoice, NormKind, NormVariant, NormVariants};
+use module_sdk_ledger::prelude::*;
 
 /// Whether the average earnings of an employee called up for military service are kept, and at
 /// whose expense (ч. 3 ст. 119 КЗпП in its redactions).
@@ -69,7 +69,7 @@ pub const KEEPS_AVERAGE: NormChoice<KeepsAverage> = NormChoice::new(def(
 /// The days of `from..=to` split by [`KEEPS_AVERAGE`]: consecutive spans `(from, to, kept)` at
 /// the starts of its versions, in date order.
 pub fn spans(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Vec<(NaiveDate, NaiveDate, bool)>> {
@@ -104,7 +104,7 @@ pub fn spans(
 /// The last day of `from..=to` with the average earnings kept, if they are kept on the first day
 /// (`averageKeptUntil` of the order); `None` if they are not kept on the first day.
 pub fn kept_until(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<Option<NaiveDate>> {
@@ -115,5 +115,7 @@ pub fn kept_until(
 }
 
 /// The description of the norm (`m.norms`), in the group of the payroll.
-pub const DEFS: &[engine::norms::NormDef] =
-    &engine::norms::in_group(engine::norms::NormGroup::Payroll, [KEEPS_AVERAGE.def()]);
+pub const DEFS: &[module_sdk_ledger::norms::NormDef] = &module_sdk_ledger::norms::in_group(
+    module_sdk_ledger::norms::NormGroup::Payroll,
+    [KEEPS_AVERAGE.def()],
+);

@@ -1,21 +1,26 @@
-//! Special events: the tax invoices of type 15 of the minimum base (п. 188.1 ПКУ) and their
-//! returns, the consolidated tax invoices of type 13 (п. 198.5 ПКУ), of type 08 (пп. «а» п. 198.5,
+//! Special events: the returns of the supplies below the minimum base ([`super::excess`] draws up
+//! their tax invoices of type 15, п. 188.1 ПКУ), the consolidated tax invoices of type 13 (п. 198.5 ПКУ), of type 08 (пп. «а» п. 198.5,
 //! ст. 199 ПКУ) and of type 09 (пп. «б» п. 198.5, ст. 199 ПКУ).
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use std::collections::BTreeMap;
+
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, LineRef, Link, Ref, TypedRow};
+use module_sdk_ledger::vat::VatRates;
 
 use super::lookup::{
     existing_for, special_consolidated, special_invoices_for, special_invoices_of_month,
     special_reason, total_of,
 };
 use super::rows::{build_rows, set_sums};
-use super::templates::{Template, conditional_templates, invoice_templates, templates_of};
-use super::{Generator, Skipped, partial};
+use super::templates::{Template, conditional_templates, templates_of};
+use super::{Generator, Skipped, partial, used_purchases};
 
-use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader;
-use crate::invoices::documents::rows::{self as doc_rows, AdjustmentRow, InvoiceRow, ROWS};
+use crate::invoices::documents::incoming_tax_invoice::{IncomingTaxInvoiceHeader, drawn_on};
+use crate::invoices::documents::rows::{
+    self as doc_rows, AdjustmentRow, InvoiceQty, InvoiceRow, ROWS,
+};
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::invoices::documents::{TAX_ADJUSTMENT, TAX_INVOICE};
@@ -25,30 +30,31 @@ use crate::model::codes::{AdjustmentKind, AdjustmentReason, FirstEvent, RowReaso
 use crate::model::rates::{money, ua_date};
 use crate::model::reasons::{self, ReasonType};
 use crate::rules::VatRunNotice;
+use module_sdk_ledger::kernel::Exact;
 
 /// A document the liabilities come from and its events.
 type Source = (Document, Vec<SpecialEvent>);
+
+/// The sources of the consolidated tax invoices of a month by kind and type of reason.
+type Consolidated = BTreeMap<(SpecialKind, ReasonType), Vec<Source>>;
 
 impl Generator<'_, '_> {
     /// Draws up the tax invoices of type 15 for the minimum base of п. 188.1 ПКУ (one per source
     /// document) and the consolidated tax invoice of type 13 for the period's conditional supplies
     /// under п. 198.5 ПКУ (dated its last day).
     pub(super) fn special(&mut self, period: Period) -> Result<()> {
-        let rates = engine::vat::VatRates::on(self.ctx, period.last_day())?;
-        let events =
-            first_event::load_special(self.ctx, &self.org, period.first_day(), period.last_day())?;
-        let mut by_doc: std::collections::BTreeMap<(SpecialKind, Id), Vec<SpecialEvent>> =
-            Default::default();
-        for e in events {
+        let rates = VatRates::on(self.ctx, period.last_day())?;
+        let (from, to) = (period.first_day(), period.last_day());
+        let mut by_doc: BTreeMap<(SpecialKind, Id), Vec<SpecialEvent>> = BTreeMap::new();
+        for e in first_event::load_special(self.ctx, &self.org, from, to)? {
             by_doc.entry((e.kind, e.recorder)).or_default().push(e);
         }
-        let mut consolidated: std::collections::BTreeMap<(SpecialKind, ReasonType), Vec<Source>> =
-            Default::default();
+
+        let mut consolidated = Consolidated::new();
         // The volumes by kind the liabilities of ст. 199 were divided by in this run.
-        let mut kinds = None;
+        let mut kinds: Option<UntaxedKinds> = None;
         for ((kind, recorder), list) in by_doc {
             let gross: Amount = list.iter().map(|e| e.gross).sum();
-            let vat: Amount = list.iter().map(|e| e.vat).sum();
             if gross.is_negative() && kind == SpecialKind::MinBase {
                 self.min_base_returns(recorder, &list)?;
                 continue;
@@ -57,31 +63,10 @@ impl Generator<'_, '_> {
                 continue;
             }
             if kind == SpecialKind::PartialUse {
-                let (parts, existing) = partial::missing_parts(
-                    self.ctx,
-                    &self.org,
-                    AnyDocRef(recorder),
-                    period,
-                    &list,
-                )?;
-                if parts.is_empty() {
-                    self.already_drawn(recorder, &existing)?;
-                    continue;
-                }
-                if kinds.is_none() {
-                    kinds = Some(partial::kinds_for(
-                        self.ctx,
-                        &self.org,
-                        AnyDocRef(recorder),
-                        period,
-                    )?);
-                }
-                let source = self.ctx.document(&recorder)?;
-                for (reason, events) in parts {
-                    consolidated
-                        .entry((kind, reason))
-                        .or_default()
-                        .push((source.clone(), events));
+                let drawn = self.partial_use(recorder, period, &list, &mut consolidated)?;
+                if drawn && kinds.is_none() {
+                    let recorder = AnyDocRef(recorder);
+                    kinds = Some(partial::kinds_for(self.ctx, &self.org, recorder, period)?);
                 }
                 continue;
             }
@@ -95,80 +80,7 @@ impl Generator<'_, '_> {
             }
             let source = self.ctx.document(&recorder)?;
             match kind {
-                SpecialKind::MinBase => {
-                    let key = list[0].key;
-                    let rate = list[0].rate;
-                    // For a free supply, the recipient's tax invoice at the zero price goes with
-                    // the tax invoice of type 15 (Порядок № 1307 п. 15). A free supply is a free
-                    // transfer of goods, or a sale whose lines its module marks free (a service
-                    // «Безоплатно»).
-                    let free_lines = free_templates(self.ctx, &source)?;
-                    if list[0].free || !free_lines.is_empty() {
-                        self.free_supply_invoice(&source, &list[0], free_lines)?;
-                    }
-                    let mut templates = templates_of(self.ctx, &source, rate)?;
-                    for t in templates.iter_mut() {
-                        t.rate = rate.to_string();
-                    }
-                    // п. 188.1 ПКУ: for non-current assets the base is not below the carrying
-                    // (residual) value at the start of the month; for other items, not below the
-                    // purchase price.
-                    let (description, excess) = if engine::vat::supply::disposes_of_assets(
-                        self.ctx.app(),
-                        &source.doc_type,
-                    ) {
-                        (
-                            "Перевищення балансової (залишкової) вартості необоротного активу над \
-                             ціною постачання (п. 188.1 ПКУ)",
-                            "перевищення балансової (залишкової) вартості необоротного активу над \
-                             ціною постачання",
-                        )
-                    } else if list[0].free {
-                        (
-                            "Безоплатне постачання: ціна придбання (п. 188.1 ПКУ)",
-                            "ціни придбання безоплатно переданих товарів",
-                        )
-                    } else {
-                        (
-                            "Перевищення ціни придбання над ціною постачання (п. 188.1 ПКУ)",
-                            "перевищення ціни придбання над ціною постачання",
-                        )
-                    };
-                    let rows = if templates.is_empty() {
-                        let mut row = Row::new();
-                        doc_rows::set_taken(
-                            &mut row,
-                            InvoiceRow::F.description,
-                            description.to_string(),
-                        );
-                        set_sums(&mut row, rate, gross - vat, vat);
-                        vec![row]
-                    } else {
-                        build_rows(&rates, templates, gross, vat, false)?
-                    };
-                    let h = TaxInvoiceHeader::F;
-                    let mut doc = Document::new(TAX_INVOICE, self.org, list[0].moment.date);
-                    if let Some(cp) = key.counterparty {
-                        doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
-                    }
-                    if let Some(c) = key.contract {
-                        doc_rows::set(&mut doc.header, h.contract, Ref::new(c));
-                    }
-                    doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Other);
-                    doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::MinBase);
-                    doc_rows::set(
-                        &mut doc.header,
-                        h.source_document,
-                        engine::typed::Link::new(recorder),
-                    );
-                    doc.based_on = Some(recorder);
-                    doc.comment = format!(
-                        "Складено на суму {excess} (п. 188.1 ПКУ): {}",
-                        self.ctx.repr(&recorder.to_string())?
-                    );
-                    *doc.rows_mut(ROWS) = rows;
-                    self.save(doc)?;
-                }
+                SpecialKind::MinBase => self.min_base_invoice(&source, &list, &rates)?,
                 SpecialKind::AssetLiquidation => self.liquidation_invoice(&source, &list)?,
                 SpecialKind::Conditional
                 | SpecialKind::ExemptUse
@@ -179,6 +91,7 @@ impl Generator<'_, '_> {
                     .push((source, list)),
             }
         }
+
         for ((kind, reason), sources) in consolidated {
             self.consolidated_special(period, kind, reason, &sources)?;
         }
@@ -186,6 +99,31 @@ impl Generator<'_, '_> {
             self.partial_kinds_note(period, &kinds);
         }
         Ok(())
+    }
+
+    /// Adds the liabilities of ст. 199 ПКУ of a source to the consolidated tax invoices of their
+    /// types. Returns `false` when they already have their tax invoices.
+    fn partial_use(
+        &mut self,
+        recorder: Id,
+        period: Period,
+        list: &[SpecialEvent],
+        consolidated: &mut Consolidated,
+    ) -> Result<bool> {
+        let source = AnyDocRef(recorder);
+        let (parts, existing) = partial::missing_parts(self.ctx, &self.org, source, period, list)?;
+        if parts.is_empty() {
+            self.already_drawn(recorder, &existing)?;
+            return Ok(false);
+        }
+        let source = self.ctx.document(&recorder)?;
+        for (reason, events) in parts {
+            consolidated
+                .entry((SpecialKind::PartialUse, reason))
+                .or_default()
+                .push((source.clone(), events));
+        }
+        Ok(true)
     }
 
     /// «Податкову накладну … уже складено»: the source `recorder` has its tax invoices.
@@ -236,8 +174,10 @@ impl Generator<'_, '_> {
         // The asset the event names (`attrs.asset` of «Вибуття необоротних активів»).
         let mut asset = None;
         for m in self.ctx.recorder_movements(&source.id)? {
-            if m.register == engine::vat::VAT_EVENTS
-                && let Some(id) = m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?.asset
+            if m.register == module_sdk_ledger::vat::VAT_EVENTS
+                && let Some(id) = m
+                    .attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?
+                    .asset
             {
                 asset = Some(id.to_string());
                 break;
@@ -261,11 +201,7 @@ impl Generator<'_, '_> {
         let mut doc = Document::new(TAX_INVOICE, self.org, list[0].moment.date);
         doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Other);
         doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::AssetLiquidation);
-        doc_rows::set(
-            &mut doc.header,
-            h.source_document,
-            engine::typed::Link::new(source.id),
-        );
+        doc_rows::set(&mut doc.header, h.source_document, Link::new(source.id));
         doc.based_on = Some(source.id);
         doc.comment = format!(
             "Ліквідація основних засобів за рішенням платника (п. 189.9 ПКУ): {}",
@@ -280,7 +216,7 @@ impl Generator<'_, '_> {
     /// the base of п. 188.1 ПКУ; ЗІР 101.16 № 40195). It has the goods of the source with their
     /// quantities, with zero price, volume and VAT, and type 02 if the recipient is not a VAT payer
     /// on the date (Порядок № 1307 п. 8). It is not drawn up twice for one source.
-    fn free_supply_invoice(
+    pub(super) fn free_supply_invoice(
         &mut self,
         source: &Document,
         event: &SpecialEvent,
@@ -325,82 +261,32 @@ impl Generator<'_, '_> {
         period: Period,
         kind: SpecialKind,
         reason: ReasonType,
-        conditional: &[(Document, Vec<SpecialEvent>)],
+        conditional: &[Source],
     ) -> Result<()> {
         if conditional.is_empty() {
             return Ok(());
         }
-        let rates = engine::vat::VatRates::on(self.ctx, period.last_day())?;
-        // For types 08 (codes 1, 2), графа 2 of every row is the date and number of the invoice
-        // that the liabilities are charged on (Порядок № 1307 п. 16 пп. 1); type 13 keeps the
-        // description of the goods (the same п. 16, «тип причини 13»).
+        let rates = VatRates::on(self.ctx, period.last_day())?;
+        // Графа 2 of every row is the date and number of the invoices that the liabilities are
+        // charged on; type 13 also keeps the description of the goods (Порядок № 1307 п. 16 пп. 1).
         let by_invoices = reasons::by_invoices(Some(special_consolidated(kind)), Some(reason));
         let mut rows = Vec::new();
+        let mut unknown: Vec<Id> = Vec::new();
         for (source, events) in conditional {
             // For non-current assets (the documents of «Необоротні активи»), there is a row per
             // asset, and графа 2 lists the tax invoices of its purchase.
             if events.iter().all(|e| e.asset.is_some()) {
                 for e in events.iter().filter(|e| e.gross.is_positive()) {
-                    let row = self.asset_row(period, kind, by_invoices, source, e)?;
-                    rows.push(row);
+                    rows.push(self.asset_row(period, kind, by_invoices, source, e)?);
                 }
                 continue;
             }
-            let reference = if by_invoices {
-                match invoice_reference(source)? {
-                    Some(r) => Some(r),
-                    None => advance_credit_reference(&self.ctx.read(), source)?,
-                }
-            } else {
-                None
-            };
-            let first_row = rows.len();
-            // The events are written by VAT rate, so every rate gets the rows of its items with
-            // exactly its own base and VAT, and the VAT of the invoice equals the liabilities of
-            // the source (п. 198.5, 201.1 ПКУ).
-            let templates = conditional_templates(self.ctx, source)?;
-            let mut codes: Vec<&str> = Vec::new();
-            for rate in templates
-                .iter()
-                .map(|t| t.rate.as_str())
-                .chain(events.iter().map(|e| e.rate))
-            {
-                if !codes.contains(&rate) {
-                    codes.push(rate);
-                }
-            }
-            for rate in codes {
-                let of_rate = events.iter().filter(|e| e.rate == rate);
-                let gross: Amount = of_rate.clone().map(|e| e.gross).sum();
-                let vat: Amount = of_rate.map(|e| e.vat).sum();
-                if !gross.is_positive() {
-                    continue;
-                }
-                let own: Vec<Template> = templates
-                    .iter()
-                    .filter(|t| t.rate == rate)
-                    .cloned()
-                    .collect();
-                if own.is_empty() {
-                    let mut row = Row::new();
-                    let what = special_what(kind);
-                    doc_rows::set_taken(
-                        &mut row,
-                        InvoiceRow::F.description,
-                        format!("{what}: {}", self.ctx.repr(&source.id.to_string())?),
-                    );
-                    set_sums(&mut row, rate, gross - vat, vat);
-                    rows.push(row);
-                } else {
-                    rows.extend(build_rows(&rates, own, gross, vat, true)?);
-                }
-            }
-            if let Some(reference) = &reference {
-                for row in &mut rows[first_row..] {
-                    doc_rows::set_taken(row, InvoiceRow::F.description, reference.clone());
-                }
-            }
+            let mut of_source = self.source_rows(&rates, kind, source, events)?;
+            self.name_invoices(period, by_invoices, source, &mut of_source, &mut unknown)?;
+            rows.extend(of_source);
         }
+        self.unknown_invoices_note(period, &unknown)?;
+
         let h = TaxInvoiceHeader::F;
         let mut doc = Document::new(TAX_INVOICE, self.org, period.last_day());
         doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Other);
@@ -409,15 +295,12 @@ impl Generator<'_, '_> {
         doc_rows::set(
             &mut doc.header,
             h.source_document,
-            engine::typed::Link::new(conditional[0].0.id),
+            Link::new(conditional[0].0.id),
         );
         doc_rows::set(
             &mut doc.header,
             h.source_documents,
-            conditional
-                .iter()
-                .map(|(d, _)| engine::typed::Link::new(d.id))
-                .collect(),
+            conditional.iter().map(|(d, _)| Link::new(d.id)).collect(),
         );
         let names: Vec<String> = conditional.iter().map(|(d, _)| d.number.clone()).collect();
         let norm = match kind {
@@ -437,6 +320,145 @@ impl Generator<'_, '_> {
         );
         *doc.rows_mut(ROWS) = rows;
         self.save(doc)
+    }
+
+    /// Writes the invoices the liabilities are charged on to графа 2 of the rows of a source: those
+    /// of the units its goods came with ([`used_purchases`]), or the one the source itself names.
+    /// The goods without any go to `unknown` (the source itself when its goods are not known).
+    fn name_invoices(
+        &self,
+        period: Period,
+        by_invoices: bool,
+        source: &Document,
+        rows: &mut [Row],
+        unknown: &mut Vec<Id>,
+    ) -> Result<()> {
+        let goods = used_purchases::goods_of(self.ctx, source)?;
+        let own = self.charged_invoice(source)?;
+        let f = InvoiceRow::F;
+        for row in rows {
+            // A row for the whole source (a rate that none of its rows has) is of all its goods; one
+            // of goods that did not come from the stock (a shop at sale prices) names what it can.
+            let items: Vec<Id> = match row.read(f.item)? {
+                Some(item) => vec![item.id()],
+                None if goods.is_empty() => vec![source.id],
+                None => goods.iter().copied().collect(),
+            };
+            let mut refs: Vec<String> = own.iter().cloned().collect();
+            for item in &items {
+                let of_item = used_purchases::references(self.ctx, source, item, period)?;
+                if of_item.is_empty() && own.is_none() && !unknown.contains(item) {
+                    unknown.push(*item);
+                }
+                for r in of_item {
+                    if !refs.contains(&r) {
+                        refs.push(r);
+                    }
+                }
+            }
+            if refs.is_empty() {
+                continue;
+            }
+            let mut words = refs.join(", ");
+            if !by_invoices {
+                words = format!("{words}; {}", row.read_or_default(f.description)?);
+            }
+            doc_rows::set_taken(row, f.description, words);
+        }
+        Ok(())
+    }
+
+    /// The warning about the goods whose purchase invoices the program does not know
+    /// ([`Self::name_invoices`]).
+    fn unknown_invoices_note(&mut self, period: Period, items: &[Id]) -> Result<()> {
+        let (mut bought, mut made) = (Vec::new(), Vec::new());
+        for item in items {
+            let name = format!("«{}»", self.ctx.repr(&item.to_string())?);
+            if used_purchases::is_product(self.ctx, item)? {
+                made.push(name);
+            } else {
+                bought.push(name);
+            }
+        }
+        let mut what = Vec::new();
+        if !bought.is_empty() {
+            what.push(format!(
+                "вхідної ПН на {} у програмі немає — допишіть її дату й номер; якщо товар куплено без ПДВ або до реєстрації платником ПДВ, зобов'язань за п. 198.5 ПКУ за ним немає: виправте документ, що їх нарахував, і приберіть рядок",
+                bought.join(", ")
+            ));
+        }
+        if !made.is_empty() {
+            what.push(format!(
+                "для власної продукції {} допишіть дати й номери ПН на матеріали й послуги, куплені з ПДВ, що ввійшли в неї (роз'яснення ДПС: ЗІР 101.16 № 42361)",
+                made.join(", ")
+            ));
+        }
+        if what.is_empty() {
+            return Ok(());
+        }
+        self.result.warnings.put(Notice::new(
+            VatRunNotice::SpecialAcquisitionUnknown,
+            format!(
+                "Зведена ПН за {}: у графі 2 — опис товару без дати й номера податкової накладної, за якою його придбано (п. 16 Порядку № 1307): {}",
+                period.label_ua(),
+                what.join("; ")
+            ),
+        ));
+        Ok(())
+    }
+
+    /// The date and the number of the invoice the liabilities of a source are charged on.
+    fn charged_invoice(&self, source: &Document) -> Result<Option<String>> {
+        match invoice_reference(source)? {
+            Some(reference) => Ok(Some(reference)),
+            None => advance_credit_reference(&self.ctx.read(), source),
+        }
+    }
+
+    /// The rows of a source of conditional supplies. The events are written by VAT rate, so every
+    /// rate gets the rows of its items with exactly its own base and VAT, and the VAT of the
+    /// invoice equals the liabilities of the source (п. 198.5, 201.1 ПКУ).
+    fn source_rows(
+        &self,
+        rates: &VatRates,
+        kind: SpecialKind,
+        source: &Document,
+        events: &[SpecialEvent],
+    ) -> Result<Vec<Row>> {
+        let templates = conditional_templates(self.ctx, source)?;
+        let mut codes: Vec<&str> = Vec::new();
+        let used = templates.iter().map(|t| t.rate.as_str());
+        for rate in used.chain(events.iter().map(|e| e.rate)) {
+            if !codes.contains(&rate) {
+                codes.push(rate);
+            }
+        }
+
+        let mut rows = Vec::new();
+        for rate in codes {
+            let of_rate = events.iter().filter(|e| e.rate == rate);
+            let gross: Amount = of_rate.clone().map(|e| e.gross).sum();
+            let vat: Amount = of_rate.map(|e| e.vat).sum();
+            if !gross.is_positive() {
+                continue;
+            }
+            let own: Vec<Template> = templates
+                .iter()
+                .filter(|t| t.rate == rate)
+                .cloned()
+                .collect();
+            if own.is_empty() {
+                let name = self.ctx.repr(&source.id.to_string())?;
+                let words = format!("{}: {name}", special_what(kind));
+                let mut row = Row::new();
+                doc_rows::set_taken(&mut row, InvoiceRow::F.description, words);
+                set_sums(&mut row, rate, gross - vat, vat);
+                rows.push(row);
+            } else {
+                rows.extend(build_rows(rates, own, gross, vat, true)?);
+            }
+        }
+        Ok(rows)
     }
 
     /// The row of the consolidated tax invoice of the п. 198.5 ПКУ liabilities for one non-current
@@ -524,15 +546,136 @@ impl Generator<'_, '_> {
             let gross: Amount = events.iter().map(|e| e.gross).sum();
             let vat: Amount = events.iter().map(|e| e.vat).sum();
             if gross.is_negative() {
+                if events.iter().any(|e| e.free) {
+                    self.free_supply_return(recorder, AnyDocRef(sale), &events)?;
+                }
                 self.min_base_return(recorder, AnyDocRef(sale), &events, -gross, -vat)?;
             }
         }
         Ok(())
     }
 
+    /// A return of goods that `sale` supplied free of charge: an adjustment of the recipient's tax
+    /// invoice at the zero price. It takes the returned quantity out of the rows of the invoice,
+    /// their sums stay zero (reason 204). It does not change the compensation, so the supplier
+    /// registers it (п. 192.1 ПКУ; Порядок № 1307 п. 26).
+    fn free_supply_return(
+        &mut self,
+        recorder: Id,
+        sale: AnyDocRef,
+        list: &[SpecialEvent],
+    ) -> Result<()> {
+        let invoices = super::lookup::kept(
+            existing_for(self.ctx, &self.org, TAX_INVOICE, &sale)?,
+            |d| Ok(super::lookup::reason_of(d)? != Some(ReasonType::MinBase)),
+        )?;
+        let Some(invoice) = invoices.into_iter().next() else {
+            self.result.skipped.push(Skipped {
+                reason: "Повернено безоплатно передані товари, але податкової накладної з нульовою ціною за передачею немає: сформуйте спершу ПН за період передачі".into(),
+                source_document: recorder,
+                doc_id: None,
+            });
+            return Ok(());
+        };
+        if self.adjusts(AnyDocRef(recorder), invoice.id)?.is_some() {
+            return Ok(());
+        }
+        let rows = self.returned_free_rows(recorder, &invoice)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut doc = self.return_draft(recorder, &invoice, list, AdjustmentKind::NoChange);
+        doc.comment = format!(
+            "Сформовано за документом {} (повернення безоплатно переданих товарів, ПН {} від {}; сума компенсації не змінюється, реєструє постачальник, п. 192.1 ПКУ)",
+            self.ctx.repr(&recorder.to_string())?,
+            invoice.number,
+            ua_date(invoice.date)
+        );
+        *doc.rows_mut(ROWS) = rows;
+        self.save(doc)
+    }
+
+    /// The rows of the adjustment of a zero-price invoice: the goods of `recorder` against the
+    /// current rows of the invoice, in their order.
+    fn returned_free_rows(&self, recorder: Id, invoice: &Document) -> Result<Vec<Row>> {
+        use crate::invoices::documents::tax_adjustment::groups;
+        let f = InvoiceRow::F;
+        let source = self.ctx.document(&recorder)?;
+        let mut back = templates_of(self.ctx, &source, "20")?;
+        let (lines, _) = groups::current_lines(self.ctx, invoice, None)?;
+        let mut rows = Vec::new();
+        for line in lines {
+            let Some(item) = line.read(f.item)? else {
+                continue;
+            };
+            let held = line.read_or_default(f.qty)?.value();
+            let Some(t) = back
+                .iter_mut()
+                .find(|t| t.item == Some(item.id()) && !t.qty.is_zero())
+            else {
+                continue;
+            };
+            let take = t.qty.decimal().min(held);
+            t.qty = Exact::new(t.qty.decimal() - take);
+            let mut row = line.clone();
+            let number = row.get_i64(groups::LINE)?;
+            row.shift_remove(groups::LINE);
+            doc_rows::set(&mut row, f.qty, InvoiceQty::of(take));
+            doc_rows::set(
+                &mut row,
+                AdjustmentRow::F.reason_code,
+                RowReason::FreeSupply,
+            );
+            if let Some(number) = LineRef::new(number) {
+                doc_rows::set(&mut row, AdjustmentRow::F.invoice_line, number);
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// The adjustment of `invoice` that the run has already drawn up for `recorder`.
+    fn adjusts(&self, recorder: AnyDocRef, invoice: Id) -> Result<Option<Document>> {
+        let done = super::lookup::kept(
+            existing_for(self.ctx, &self.org, TAX_ADJUSTMENT, &recorder)?,
+            |d| {
+                Ok(d.header
+                    .read(TaxAdjustmentHeader::F.tax_invoice)?
+                    .map(|r| r.id())
+                    == Some(invoice))
+            },
+        )?;
+        Ok(done.into_iter().next())
+    }
+
+    /// An adjustment of `invoice` for the return `recorder`, without its rows.
+    fn return_draft(
+        &self,
+        recorder: Id,
+        invoice: &Document,
+        list: &[SpecialEvent],
+        kind: AdjustmentKind,
+    ) -> Document {
+        let key = list[0].key;
+        let h = TaxAdjustmentHeader::F;
+        let mut doc = Document::new(TAX_ADJUSTMENT, self.org, list[0].moment.date);
+        doc_rows::set(&mut doc.header, h.tax_invoice, Link::new(invoice.id));
+        doc_rows::set(&mut doc.header, h.kind, kind);
+        doc_rows::set(&mut doc.header, h.reason, AdjustmentReason::Return);
+        if let Some(cp) = key.counterparty {
+            doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
+        }
+        if let Some(c) = key.contract {
+            doc_rows::set(&mut doc.header, h.contract, Ref::new(c));
+        }
+        doc_rows::set(&mut doc.header, h.source_document, Link::new(recorder));
+        doc.based_on = Some(invoice.id);
+        doc
+    }
+
     /// A return of goods sold below the minimum base by the sale `sale` (a reversed `min_base`
     /// event): an adjustment that decreases the type 15 tax invoice of the sale by the returned
-    /// share, reason 103. The payer is the recipient of that invoice, so the supplier registers it
+    /// share, reason 103 ([`return_reason`]). The payer is the recipient of that invoice, so the supplier registers it
     /// (п. 26 Порядку № 1307, «(перевірити)»).
     fn min_base_return(
         &mut self,
@@ -553,16 +696,7 @@ impl Generator<'_, '_> {
             });
             return Ok(());
         };
-        let done: Vec<Document> = super::lookup::kept(
-            existing_for(self.ctx, &self.org, TAX_ADJUSTMENT, &AnyDocRef(recorder))?,
-            |d| {
-                Ok(d.header
-                    .read(TaxAdjustmentHeader::F.tax_invoice)?
-                    .map(|r| r.id())
-                    == Some(invoice.id))
-            },
-        )?;
-        if let Some(first) = done.first() {
+        if let Some(first) = self.adjusts(AnyDocRef(recorder), invoice.id)? {
             self.result.skipped.push(Skipped {
                 reason: format!(
                     "Розрахунок коригування {} до ПН типу 15 уже складено",
@@ -573,33 +707,15 @@ impl Generator<'_, '_> {
             });
             return Ok(());
         }
-        let rates = engine::vat::VatRates::on(self.ctx, invoice.date)?;
-        let mut rows = build_rows(&rates, invoice_templates(&invoice)?, gross, vat, false)?;
+        let mut rows = self.returned_excess_rows(recorder, &invoice, (gross, vat))?;
         for r in rows.iter_mut() {
-            doc_rows::set(r, AdjustmentRow::F.reason_code, RowReason::Return);
+            doc_rows::set(
+                r,
+                AdjustmentRow::F.reason_code,
+                return_reason(&invoice, list)?,
+            );
         }
-        let key = list[0].key;
-        let h = TaxAdjustmentHeader::F;
-        let mut doc = Document::new(TAX_ADJUSTMENT, self.org, list[0].moment.date);
-        doc_rows::set(
-            &mut doc.header,
-            h.tax_invoice,
-            engine::typed::Link::new(invoice.id),
-        );
-        doc_rows::set(&mut doc.header, h.kind, AdjustmentKind::Decrease);
-        doc_rows::set(&mut doc.header, h.reason, AdjustmentReason::Return);
-        if let Some(cp) = key.counterparty {
-            doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
-        }
-        if let Some(c) = key.contract {
-            doc_rows::set(&mut doc.header, h.contract, Ref::new(c));
-        }
-        doc_rows::set(
-            &mut doc.header,
-            h.source_document,
-            engine::typed::Link::new(recorder),
-        );
-        doc.based_on = Some(invoice.id);
+        let mut doc = self.return_draft(recorder, &invoice, list, AdjustmentKind::Decrease);
         doc.comment = format!(
             "Сформовано за документом {} (повернення: зменшення мінімальної бази ПН {} від {}, п. 188.1, 192.1 ПКУ)",
             self.ctx.repr(&recorder.to_string())?,
@@ -609,6 +725,20 @@ impl Generator<'_, '_> {
         *doc.rows_mut(ROWS) = rows;
         self.save(doc)
     }
+}
+
+/// The reason code of the adjustment of a type 15 tax invoice for a return: 204 for goods supplied
+/// free of charge (203 if that invoice is consolidated), 103 for goods that were sold. The position
+/// of the ДПС, not a norm: ЗІР 101.15 № 37807, № 37249.
+fn return_reason(invoice: &Document, list: &[SpecialEvent]) -> Result<RowReason> {
+    if !list.iter().any(|e| e.free) {
+        return Ok(RowReason::Return);
+    }
+    let consolidated = invoice.header.read(TaxInvoiceHeader::F.consolidated)?;
+    Ok(match consolidated {
+        Some(_) => RowReason::Consolidated2014,
+        None => RowReason::FreeSupply,
+    })
 }
 
 /// The words of a row of a consolidated tax invoice without its goods (the description of the
@@ -636,15 +766,10 @@ pub(super) fn invoice_reference(source: &Document) -> Result<Option<String>> {
         let h = IncomingTaxInvoiceHeader::F;
         let number = source
             .header
-            .read(h.supplier_number)?
-            // saturate: an invoice without the supplier's number names none
-            .unwrap_or_default()
+            .read_or_default(h.supplier_number)?
             .trim()
             .to_string();
-        // saturate: an invoice without the supplier's date counts as drawn up on the document's own
-        // date
-        let date = source.header.read(h.supplier_date)?.unwrap_or(source.date);
-        (date, number)
+        (drawn_on(source)?, number)
     } else if source.doc_type == TAX_INVOICE {
         let number = crate::invoices::documents::numbering::serial_of(source)
             .map(|n| n.to_string())
@@ -667,11 +792,11 @@ pub(super) fn invoice_reference(source: &Document) -> Result<Option<String>> {
 /// 641), in the form «05.11.2026 № 41». `None` if the source booked no such entry or the program
 /// has no such invoice (the row keeps its description).
 fn advance_credit_reference(ctx: &ReadCtx<'_>, source: &Document) -> Result<Option<String>> {
-    let entries = ctx.gl_entries(&engine::gl::EntryQuery {
+    let entries = ctx.gl_entries(&module_sdk_ledger::gl::EntryQuery {
         org: Some(source.org),
         recorder: Some(source.id),
-        dr: Some(engine::acc::TAX_CREDIT.code().to_string()),
-        cr: Some(engine::acc::TAXES.code().to_string()),
+        dr: Some(module_sdk_ledger::acc::TAX_CREDIT.code().to_string()),
+        cr: Some(module_sdk_ledger::acc::TAXES.code().to_string()),
         ..Default::default()
     })?;
     let Some(e) = entries.first() else {
@@ -682,7 +807,7 @@ fn advance_credit_reference(ctx: &ReadCtx<'_>, source: &Document) -> Result<Opti
     };
     let h = IncomingTaxInvoiceHeader::F;
     // The subconto of the entry are the ids as stored: the keys compare them as stored.
-    use engine::typed::{KeyCond, KeyFilter};
+    use module_sdk_ledger::typed::{KeyCond, KeyFilter};
     let mut keys = vec![KeyFilter::named(
         h.counterparty.name(),
         KeyCond::Eq(json!(counterparty)),
@@ -721,7 +846,10 @@ fn advance_credit_reference(ctx: &ReadCtx<'_>, source: &Document) -> Result<Opti
 
 /// The lines of `source` that its module reports as supplied free of charge (`SupplyLine::free`, a
 /// service of a sale marked «Безоплатно»).
-fn free_templates(ctx: &dyn engine::BoundedReads, source: &Document) -> Result<Vec<Template>> {
+pub(super) fn free_templates(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    source: &Document,
+) -> Result<Vec<Template>> {
     Ok(
         match super::templates::supply_templates(ctx, ctx.app(), source)? {
             Some(lines) => lines.into_iter().filter(|t| t.free).collect(),
@@ -736,16 +864,16 @@ fn free_templates(ctx: &dyn engine::BoundedReads, source: &Document) -> Result<V
 /// `templates` with their quantities, with zero price, volume and VAT, and type 02 if the recipient
 /// is not a VAT payer on the date (Порядок № 1307 п. 8). `None` if there are no rows.
 pub(crate) fn free_supply_draft(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: &Document,
     (recipient, contract): (Id, Option<Id>),
     date: chrono::NaiveDate,
     templates: Vec<Template>,
 ) -> Result<Option<Document>> {
     let h = TaxInvoiceHeader::F;
-    let payer = engine::vat::counterparty_vat_payer_on(
+    let payer = module_sdk_ledger::vat::counterparty_vat_payer_on(
         &ctx.catalog_item_of(
-            <engine::kinds::Counterparty as engine::typed::Kind>::CODE,
+            <module_sdk_ledger::kinds::Counterparty as module_sdk_ledger::typed::Kind>::CODE,
             &recipient,
         )?
         .data,
@@ -764,11 +892,7 @@ pub(crate) fn free_supply_draft(
     if !payer {
         doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::NonPayer);
     }
-    doc_rows::set(
-        &mut doc.header,
-        h.source_document,
-        engine::typed::Link::new(source.id),
-    );
+    doc_rows::set(&mut doc.header, h.source_document, Link::new(source.id));
     doc.based_on = Some(source.id);
     doc.comment = format!(
         "Безоплатне постачання за нульовою ціною (Порядок № 1307 п. 15): {}",
@@ -780,7 +904,7 @@ pub(crate) fn free_supply_draft(
 
 /// [`free_templates`] for «на підставі»: the lines of `source` supplied free of charge.
 pub(crate) fn free_lines_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: &Document,
 ) -> Result<Vec<Template>> {
     free_templates(ctx, source)

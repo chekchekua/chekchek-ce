@@ -6,10 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, RegisterRecord};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
 
 use super::markup::{markup_balance, realized_by_item, stock_value};
 use crate::closing::MARKUP_STEP;
@@ -64,9 +64,10 @@ pub fn store_scopes(
         &Scope::store(store.warehouse).markup_query().by_subconto(2),
         end,
     )? {
-        if let Some(i) =
-            engine::stored_id(r.sub[1].as_deref(), "аналітика «Номенклатура» рахунку 285")?
-        {
+        if let Some(i) = module_sdk_ledger::stored_id(
+            r.sub[1].as_deref(),
+            "аналітика «Номенклатура» рахунку 285",
+        )? {
             items.insert(Ref::new(i));
         }
     }

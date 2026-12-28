@@ -11,20 +11,33 @@
 //!   quarter of the adjustment);
 //! * import: the service rows of «Надходження товарів і послуг» from a nonresident (a legal entity
 //!   or an individual: Роз'яснення, розд. ІІ п. 1). A resident sole proprietor is not a
-//!   nonresident, so his acts are not import (розд. ІІ п. 9).
+//!   nonresident, so his acts are not import (розд. ІІ п. 9);
+//! * import too: the services of «Додаткові витрати на придбання» from a nonresident (a freight, an
+//!   insurance, forwarding), one line for a document, with the КЗЕП of its «Послуга».
 
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::prelude::*;
 
-use crate::documents::codes::{PURCHASE_RECEIPT, SALES_ADJUSTMENT, SALES_INVOICE};
-use engine::typed::{Currencies, TypedRow};
-use kernel::Currency;
+use crate::documents::additional_costs::{AdditionalCostsHeader, CostKind};
+use crate::documents::codes::{
+    ADDITIONAL_COSTS, PURCHASE_RECEIPT, SALES_ADJUSTMENT, SALES_INVOICE,
+};
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::typed::{Currencies, TypedRow};
 
 use crate::documents::common::{doc_vat_mode, read_doc_lines};
 use crate::documents::customer_invoice::CustomerInvoiceTables;
 use crate::documents::sales_adjustment::{SalesAdjustmentTables, is_increase};
 use crate::documents::sales_invoice::SalesInvoiceHeader;
 use crate::extensions::contract::{ContractStats, supply_mode_code};
+
+/// The document types the rows of the form are built from.
+pub const SOURCES: [&str; 4] = [
+    SALES_INVOICE,
+    SALES_ADJUSTMENT,
+    PURCHASE_RECEIPT,
+    ADDITIONAL_COSTS,
+];
 
 /// Export (a sale) or import (a purchase) of a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,7 +55,8 @@ pub struct Entry {
     pub counterparty_name: String,
     /// The alpha-2 country code of the nonresident; `None` if it is not filled in on the card.
     pub country: Option<String>,
-    pub item_name: String,
+    /// The name of the service; `None` when the document names no service.
+    pub item_name: Option<String>,
     /// The КЗЕП code of the item; `None` if it is not filled in on the card.
     pub kzep: Option<String>,
     /// The letter code of the contract currency (`USD`).
@@ -93,20 +107,20 @@ fn deal(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Option<Deal>> {
     };
     let (currency, permit, resolution, mode) = match &contract {
         Some(c) => (
-            engine::fx::currency_of(ctx, c)?,
+            module_sdk_ledger::fx::currency_of(ctx, c)?,
             c.data.text_at(ContractStats::F.export_permit_number)?,
             c.data.text_at(ContractStats::F.export_permit_resolution)?,
             supply_mode_code(c.data.read(ContractStats::F.service_supply_mode)?),
         ),
         None => (
-            engine::fx::UAH.to_string(),
+            module_sdk_ledger::fx::UAH.to_string(),
             String::new(),
             String::new(),
             "1",
         ),
     };
     Ok(Some(Deal {
-        country: engine::core_catalogs::counterparty_country(&card.data)?,
+        country: module_sdk_ledger::core_catalogs::counterparty_country(&card.data)?,
         counterparty_name: card.name,
         currency,
         permit: zero_if_blank(permit),
@@ -115,15 +129,22 @@ fn deal(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Option<Deal>> {
     }))
 }
 
+/// The line of «Додаткові витрати на придбання»: the services without VAT in the currency of the
+/// contract. The customs payments are no service.
+fn additional_costs(doc: &Document) -> Result<Option<(Option<Id>, Amount)>> {
+    let h = AdditionalCostsHeader::F;
+    if doc.header.read(h.kind)? == Some(CostKind::Customs) {
+        return Ok(None);
+    }
+    let item = doc.header.read(h.service_item)?.map(|i| i.id());
+    Ok(doc.header.read_number(h.amount)?.map(|a| (item, a)))
+}
+
 /// The service lines of the posted documents of `org` dated `from`..=`to` with nonresidents.
 pub fn entries(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Vec<Entry>> {
     let docs = ctx.all_documents(&DocFilter {
         org: Some(org),
-        types: Some(vec![
-            SALES_INVOICE.into(),
-            SALES_ADJUSTMENT.into(),
-            PURCHASE_RECEIPT.into(),
-        ]),
+        types: Some(SOURCES.map(String::from).to_vec()),
         from: Some(from),
         to: Some(to),
         status: Some(DocStatus::Posted),
@@ -135,13 +156,15 @@ pub fn entries(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Vec<E
         let Some(deal) = deal(ctx, &doc)? else {
             continue;
         };
-        let flow = if doc.doc_type == PURCHASE_RECEIPT {
-            Flow::Import
-        } else {
+        let flow = if doc.doc_type == SALES_INVOICE || doc.doc_type == SALES_ADJUSTMENT {
             Flow::Export
+        } else {
+            Flow::Import
         };
-        let mut lines: Vec<(Id, Amount)> = Vec::new();
-        if doc.doc_type == SALES_ADJUSTMENT {
+        let mut lines: Vec<(Option<Id>, Amount)> = Vec::new();
+        if doc.doc_type == ADDITIONAL_COSTS {
+            lines.extend(additional_costs(&doc)?);
+        } else if doc.doc_type == SALES_ADJUSTMENT {
             // The row amounts of an adjustment are the change (before − after or after − before).
             let sign = if is_increase(&doc)? {
                 Amount::from_int(1)
@@ -152,7 +175,8 @@ pub fn entries(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Vec<E
             let rows = doc.table_in(SalesAdjustmentTables::F.services, &Currencies::of(ctx))?;
             for r in rows {
                 let net = r.change.total.amount() - r.change.vat.amount();
-                lines.push((r.item.id(), if sign.is_negative() { -net } else { net }));
+                let change = if sign.is_negative() { -net } else { net };
+                lines.push((Some(r.item.id()), change));
             }
         } else {
             let mode = doc_vat_mode(ctx, &doc)?;
@@ -161,10 +185,10 @@ pub fn entries(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Vec<E
             // goods and the services together.
             let goods = doc.table_in(CustomerInvoiceTables::F.goods, &Currencies::of(ctx))?;
             let rows = doc.table_in(CustomerInvoiceTables::F.services, &Currencies::of(ctx))?;
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+            let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
             let (_, services) = read_doc_lines(&rates, &goods, &rows, mode, Currency::UAH);
             for l in services {
-                lines.push((l.item, l.cur.net()));
+                lines.push((Some(l.item), l.cur.net()));
             }
         }
         if lines.is_empty() {
@@ -177,14 +201,16 @@ pub fn entries(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Vec<E
             if amount.is_zero() {
                 continue;
             }
-            let card = ctx.catalog_item_opt(&item)?;
-            let (item_name, kzep) = match card {
+            let card = item.map(|id| ctx.catalog_item_opt(&id)).transpose()?;
+            let (item_name, kzep) = match card.flatten() {
                 Some(c) => {
-                    let code = c.data.text_at(engine::core_catalogs::ItemData::F.kzep)?;
+                    let code = c
+                        .data
+                        .text_at(module_sdk_ledger::core_catalogs::ItemData::F.kzep)?;
                     let code = code.trim().to_string();
-                    (c.name, (!code.is_empty()).then_some(code))
+                    (Some(c.name), (!code.is_empty()).then_some(code))
                 }
-                None => (String::new(), None),
+                None => (None, None),
             };
             out.push(Entry {
                 flow,

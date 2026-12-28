@@ -6,12 +6,16 @@
 use crate::hr::model::catalogs::critical_decision::CriticalDecision;
 use crate::hr::rules::notices::HrClosingNotice;
 use chrono::{Datelike, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{Ref, ReportRowValues, TypedRow};
-use kernel::dates;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::PrescribedBlank;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, ReportRowValues, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::military_reconciliation::{
     DiscrepancyRow, MILITARY_RECONCILIATION, MilitaryReconciliationHeader, ReconciliationKind,
     T_DISCREPANCIES,
@@ -22,6 +26,7 @@ use crate::hr::model::catalogs::person::{MilitaryCategory, MilitaryRow, military
 use crate::hr::model::norms::keys as norms_keys;
 use crate::hr::queries::employment::Timeline;
 use crate::hr::registers::hr_reservations::ReservationRecord;
+use crate::hr::registers::record_value;
 use crate::hr::reports::hr_military_control::{
     MilitaryControlRow, STATE_LABEL, tone_of, with_tone,
 };
@@ -37,7 +42,10 @@ pub(crate) fn label(values: &[(&str, &str)], code: &str) -> String {
         .map_or_else(|| code.to_string(), |v| v.1.to_string())
 }
 
-pub(crate) fn person_item(ctx: &dyn engine::BoundedReads, emp: &Employee) -> Result<CatalogItem> {
+pub(crate) fn person_item(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    emp: &Employee,
+) -> Result<CatalogItem> {
     emp.person_card(ctx)
 }
 
@@ -107,8 +115,11 @@ pub fn reconciliation_deadline(ctx: &ReadCtx<'_>, date: NaiveDate) -> Result<Opt
 /// The state of the reconciliations in the year of `date`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReconciliationDue {
-    /// No reconciliation with the ТЦК (or electronic) in the year and the date is from 01.11.
+    /// A reconciliation with a ТЦК (or electronic) of the year is missing and the date is from
+    /// 01.11: there is none, or some of the ТЦК where the employees are registered are left.
     pub tck_missing: bool,
+    /// The names of the ТЦК left, after a colon, for the text; blank when no card names one.
+    pub tck_left: String,
     pub deadline: NaiveDate,
     /// No internal check in the year and the date is from the deadline.
     pub internal_missing: bool,
@@ -119,7 +130,8 @@ pub fn reconciliation_due(
     org: &Id,
     date: NaiveDate,
 ) -> Result<Option<ReconciliationDue>> {
-    if registered_on(ctx, org, date)?.is_empty() {
+    let registered = registered_on(ctx, org, date)?;
+    if registered.is_empty() {
         return Ok(None);
     }
     let year_start = dates::first_day_of_year(date);
@@ -128,11 +140,7 @@ pub fn reconciliation_due(
     let Some(deadline) = reconciliation_deadline(ctx, date)? else {
         return Ok(None);
     };
-    let warn_from = deadline
-        .checked_sub_months(chrono::Months::new(1))
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
-        .unwrap_or(deadline);
+    let warn_from = dates::add_months(deadline, -1);
     // A blank kind counts as none; a damaged one is an error of the field.
     let has = |pred: fn(ReconciliationKind) -> bool| -> Result<bool> {
         for d in &done {
@@ -146,11 +154,55 @@ pub fn reconciliation_due(
         }
         Ok(false)
     };
+    let left = centres_left(ctx, &registered, &done, date)?;
     Ok(Some(ReconciliationDue {
-        tck_missing: date >= warn_from && !has(ReconciliationKind::with_tck)?,
+        tck_missing: date >= warn_from && (!left.is_empty() || !has(ReconciliationKind::with_tck)?),
+        tck_left: if left.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", left.join("; "))
+        },
         deadline,
         internal_missing: date >= deadline && !has(|k| k == ReconciliationKind::Internal)?,
     }))
+}
+
+/// The names of the ТЦК of the `registered` employees that none of the reconciliations `done` by
+/// `date` is with: the lists are reconciled with each of them (п. 34, 46 Порядку № 1487). An
+/// employee whose card names no ТЦК adds nothing: the card is asked for it apart.
+fn centres_left(
+    ctx: &ReadCtx<'_>,
+    registered: &[(Employee, Row)],
+    done: &[Document],
+    date: NaiveDate,
+) -> Result<Vec<String>> {
+    let f = MilitaryReconciliationHeader::F;
+    let mut reconciled = Vec::new();
+    for d in done.iter().filter(|d| d.date <= date) {
+        if d.header
+            .read(f.kind)?
+            .is_some_and(ReconciliationKind::with_tck)
+        {
+            reconciled.extend(d.header.read(f.tck)?);
+        }
+    }
+
+    let mut left = Vec::new();
+    for (_, row) in registered {
+        if let Some(tck) = row.read(MilitaryRow::F.tck)?
+            && !reconciled.contains(&tck)
+            && !left.contains(&tck)
+        {
+            left.push(tck);
+        }
+    }
+
+    let mut names = Vec::new();
+    for tck in left {
+        names.push(ctx.repr(&tck.to_string())?);
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// The reservation record of an employee in force on a date.
@@ -163,9 +215,9 @@ pub struct ReservationState {
 }
 
 pub fn reservation_on(
-    ctx: &ReadCtx<'_>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     date: NaiveDate,
 ) -> Result<Option<ReservationState>> {
     let Some(r) = ctx.slice_last(
@@ -179,10 +231,7 @@ pub fn reservation_on(
     };
     // The values of the record: a blank one counts as none; a damaged one is an error of its field.
     let f = ReservationRecord::F;
-    let empty = Row::new();
-    // saturate: the program wrote this value itself (an id, a date, a code in its own JSON); an
-    // unreadable one is treated as missing
-    let v = r.value.as_object().unwrap_or(&empty);
+    let v = record_value(&r)?;
     Ok(Some(ReservationState {
         status: v.read_or_default(f.status)?,
         valid_to: v.read(f.valid_to)?,
@@ -206,7 +255,7 @@ pub fn month_salary(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<Vec<(Id, A
         org,
         p.first_day(),
         // The accruals for the month of action recorded any time later (retro included).
-        kernel::dates::open_end(),
+        dates::open_end(),
         &DimFilter::new().dim(f.action_period, &p),
         &[f.employee.name(), f.kind.name()],
         Periodicity::None,
@@ -214,8 +263,8 @@ pub fn month_salary(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<Vec<(Id, A
     let mut out: Vec<(Id, Amount)> = Vec::new();
     for r in rows {
         let (Some(e), Some(k)) = (
-            engine::stored_id(r.dim(f.employee.name()), "вимір «Працівник» регістра")?,
-            engine::stored_id(r.dim(f.kind.name()), "вимір «Вид нарахування» регістра")?,
+            module_sdk_ledger::stored_id(r.dim(f.employee.name()), "вимір «Працівник» регістра")?,
+            module_sdk_ledger::stored_id(r.dim(f.kind.name()), "вимір «Вид нарахування» регістра")?,
         ) else {
             continue;
         };
@@ -326,6 +375,25 @@ pub fn exemption_of(
     }))
 }
 
+/// The share of the reserved among the employees liable for military service, %; `None` without
+/// the liable.
+pub(crate) fn reserved_share(reserved: i64, liable: i64) -> Option<Percent> {
+    let share = Exact::new((reserved * 100).into()).checked_div(Exact::new(liable.into()))?;
+    Some(Percent::new(share.decimal()))
+}
+
+/// A share as written in Ukrainian text, to one decimal: `66,7 %`.
+pub(crate) fn share_text(share: Percent) -> String {
+    format!(
+        "{} %",
+        comma(
+            share
+                .value()
+                .round_dp_with_strategy(1, module_sdk_ledger::kernel::ROUNDING)
+        )
+    )
+}
+
 /// A decimal as written in Ukrainian text: `2,5`.
 pub fn comma(d: Decimal) -> String {
     d.normalize().to_string().replace('.', ",")
@@ -333,7 +401,7 @@ pub fn comma(d: Decimal) -> String {
 
 /// A line of the journal of military registration checks (додаток 21 Порядку № 1487): one
 /// reconciliation document.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct JournalRow {
     #[column(label = "Дата перевірки (звіряння)")]
     pub date: NaiveDate,
@@ -361,18 +429,19 @@ pub fn journal_columns() -> Vec<Column> {
 /// whether the edition of the form puts «ініціал власного імені» before the surname is
 /// **(unverified)**. The result is the position on the date of the check («Фізична особа —
 /// підприємець» for the entrepreneur himself) and «О. Коваль» from the person card
-/// ([`kernel::PrescribedBlank::MilitaryJournal`]). It is blank if there is no person (a draft) or
-/// the record is gone.
+/// ([`module_sdk_ledger::kernel::PrescribedBlank::MilitaryJournal`]). It is blank if there is no
+/// person (a draft) or the record is gone.
 fn checker(ctx: &ReadCtx<'_>, d: &Document) -> Result<String> {
     let f = MilitaryReconciliationHeader::F;
     // A draft without the person prints a blank cell to be filled in by hand.
     let Some(person) = d.header.read(f.checked_by)? else {
         return Ok(String::new());
     };
-    let Some(s) = engine::people::person_signatory(ctx, &d.org, Some(person), d.date)? else {
+    let Some(s) = module_sdk_ledger::people::person_signatory(ctx, &d.org, Some(person), d.date)?
+    else {
         return Ok(String::new());
     };
-    let name = kernel::SignatoryName::on_blank(&s.full(), kernel::PrescribedBlank::MilitaryJournal);
+    let name = SignatoryName::on_blank(&s.full(), PrescribedBlank::MilitaryJournal);
     Ok([s.position.trim(), name.as_str()]
         .into_iter()
         .filter(|p| !p.is_empty())
@@ -383,22 +452,18 @@ fn checker(ctx: &ReadCtx<'_>, d: &Document) -> Result<String> {
 /// One line of the journal for a reconciliation document.
 pub fn journal_row(ctx: &ReadCtx<'_>, d: &Document) -> Result<ReportRow> {
     let f = MilitaryReconciliationHeader::F;
-    let text =
-        |id: engine::typed::FieldId<String, _>| -> Result<String> { d.header.read_or_default(id) };
+    let text = |id: module_sdk_ledger::typed::FieldId<String, _>| -> Result<String> {
+        d.header.read_or_default(id)
+    };
     let kind = d
         .header
         .read(f.kind)?
         .map(|k| k.label().to_string())
-        // saturate: text for the user: a missing value shows as empty text
-        .unwrap_or_default();
-    let tck = d
-        .header
-        .read(f.tck)?
-        .map(|t| ctx.repr(&t.id().to_string()))
-        .transpose()?
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        .unwrap_or_default();
+        .or_blank();
+    let tck = match d.header.read(f.tck)? {
+        Some(t) => ctx.repr(&t.id().to_string())?,
+        None => String::new(),
+    };
     let mut open = 0;
     for r in d.rows(T_DISCREPANCIES) {
         if !r.read(DiscrepancyRow::F.fixed)?.is_some_and(|b| b) {
@@ -424,8 +489,7 @@ pub fn journal_row(ctx: &ReadCtx<'_>, d: &Document) -> Result<ReportRow> {
         .header
         .read(f.stamped_on)?
         .map(|s| format!("; витяг «звірено» від {}", fmt_date(s)))
-        // saturate: text for the user: a missing value shows as empty text
-        .unwrap_or_default();
+        .or_blank();
     let row = JournalRow {
         date: d.date,
         checked_by: checker(ctx, d)?,
@@ -442,6 +506,7 @@ pub fn journal_row(ctx: &ReadCtx<'_>, d: &Document) -> Result<ReportRow> {
         ),
         document: format!("{} від {}", d.number, fmt_date(d.date)),
     };
+
     Ok(ReportRow::of(0, &row).drill(JournalRow::F.document, Drill::document(d.id)))
 }
 
@@ -465,8 +530,9 @@ pub fn control_rows(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Vec<
                 )
                 .put(&STATE_LABEL, &
                         format!(
-                            "за {} рік звіряння не проведено: для ТЦК іншої території — не пізніше {} (п. 46 Порядку № 1487); для свого ТЦК — за графіком звіряння, не рідше одного разу на рік (абз. 13 п. 34)",
+                            "за {} рік звіряння не проведено{}. Для ТЦК іншої території — не пізніше {} (п. 46 Порядку № 1487); для свого ТЦК — за графіком звіряння, не рідше одного разу на рік (абз. 13 п. 34)",
                             date.year(),
+                            due.tck_left,
                             fmt_date(due.deadline)
                         ),
                     ),
@@ -487,7 +553,7 @@ pub fn control_rows(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Vec<
             );
         }
     }
-    let soon = kernel::dates::add_days(date, EXPIRING_SOON_DAYS.get(ctx)?.get());
+    let soon = dates::add_days(date, EXPIRING_SOON_DAYS.get(ctx)?.get());
     for (emp, m) in registered_on(ctx, org, date)? {
         if let Some(to) = m.read(MilitaryRow::F.deferral_to)?
             && to <= soon
@@ -539,31 +605,48 @@ pub fn control_rows(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Vec<
             out.push(row);
         }
     }
+
     Ok(out)
+}
+
+/// The warning of the closing about the yearly reconciliation with the ТЦК, by the names of the
+/// ones it is not done with. It never stops the closing: the reconciliation is a duty of the
+/// military registration (п. 34, 46 Порядку № 1487), and no norm makes the books of a month depend
+/// on it.
+fn reconciliation_missing(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    end: NaiveDate,
+) -> Result<Option<Diagnostic>> {
+    let Some(due) = reconciliation_due(ctx, org, end)?.filter(|due| due.tck_missing) else {
+        return Ok(None);
+    };
+    let deadline = fmt_date(due.deadline);
+    let passed = if ctx.today() > due.deadline {
+        format!("Строк звіряння з ТЦК іншої території ({deadline}) минув. ")
+    } else {
+        String::new()
+    };
+
+    Ok(Some(
+        Notice::new(
+            HrClosingNotice::TckReconciliationMissing,
+            format!(
+                "{passed}Звіряння списків військового обліку з ТЦК за {} рік не проведено{}. Зі своїм ТЦК звіряються за графіком або в погоджений строк, не рідше разу на рік; з ТЦК іншої території — не пізніше {deadline} (Порядок № 1487, п. 34, 46). Закриття місяця це не зупиняє.",
+                end.year(),
+                due.tck_left
+            ),
+        )
+        .into(),
+    ))
 }
 
 /// Closing diagnostics: `tck_reconciliation_missing`, `reservation_salary_low`.
 pub fn diagnostics(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<Diagnostic>> {
     let mut out = Vec::new();
     let end = period.last_day();
-    if let Some(due) = reconciliation_due(ctx, org, end)?
-        && due.tck_missing
-    {
-        out.push(
-            Diagnostic::from(
-                Notice::new(
-                    HrClosingNotice::TckReconciliationMissing,
-                format!(
-                    "За {} рік не проведено звіряння військового обліку з ТЦК: для ТЦК іншої території — не пізніше {} (п. 46), для свого ТЦК — за графіком",
-                    end.year(),
-                    fmt_date(due.deadline)
-                ),
-            )
-                .cause("абз. 13 п. 34, пп. 45, 46 Порядку № 1487: звіряння зі своїм ТЦК — за графіком, не рідше одного разу на рік; для ТЦК іншої території — не пізніше 1 грудня"),
-            )
-            .until(due.deadline),
-        );
-    }
+    out.extend(reconciliation_missing(ctx, org, end)?);
+
     // абз. 3 п. 8 Порядку № 76: exempt enterprises (a resident of Дія Сіті, or the kinds of the
     // norm `hr.reservation_salary_exemptions` marked in the decision) have no threshold.
     if ctx.app().document_meta(RESERVATION).is_some() {
@@ -595,8 +678,7 @@ pub fn diagnostics(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<Di
                 let salary = salaries
                     .iter()
                     .find(|x| x.0 == emp.id)
-                    // saturate: an optional value that was not entered means none (0 / empty), as the form
-                    // shows it
+                    // saturate: an employee without accruals of the month has no salary in it
                     .map_or(Amount::ZERO, |x| x.1);
                 if salary < threshold {
                     out.push(
@@ -617,6 +699,7 @@ pub fn diagnostics(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<Di
             }
         }
     }
+
     Ok(out)
 }
 
@@ -629,7 +712,7 @@ pub fn diagnostics(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<Di
 /// worded before), so it is not in force: the program excludes nobody by age, and the accountant
 /// marks it by hand ([`crate::hr::model::norms::keys::MILITARY_AGE_LIMIT_BEFORE_2014`]).
 pub fn of_military_age(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     birth: NaiveDate,
     on: NaiveDate,
 ) -> Result<bool> {
@@ -648,7 +731,7 @@ pub struct MilitaryAges {
 impl MilitaryAges {
     /// The bounds in force on `on` (the norms `hr.military_registration_age_from`,
     /// `hr.military_reserve_age_limit`).
-    pub fn on(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Result<Self> {
+    pub fn on(ctx: &dyn module_sdk_ledger::BoundedReads, on: NaiveDate) -> Result<Self> {
         use crate::hr::model::norms;
         Ok(Self {
             from: norms::keys::MILITARY_AGE_FROM.on(ctx, on)?,
@@ -700,7 +783,7 @@ impl MilitaryDuty {
 
 /// [`MilitaryDuty`] of `emp` on `on`.
 pub fn military_duty(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     emp: &Employee,
     on: NaiveDate,
 ) -> Result<MilitaryDuty> {
@@ -730,12 +813,12 @@ pub fn military_duty(
 /// employment; the demo data reads it for a card before its first save (`setup::demo::military`).
 pub fn person_duty(
     citizen_ua: bool,
-    sex: Option<engine::accounting::people::person::Sex>,
+    sex: Option<module_sdk_ledger::people::person::Sex>,
     birth: Option<NaiveDate>,
     ages: impl FnOnce() -> Result<MilitaryAges>,
     on: NaiveDate,
 ) -> Result<MilitaryDuty> {
-    use engine::accounting::people::person::Sex;
+    use module_sdk_ledger::people::person::Sex;
     if !citizen_ua || sex == Some(Sex::Female) {
         return Ok(MilitaryDuty::NotSubject);
     }
@@ -761,7 +844,7 @@ pub fn person_duty(
 /// «подання у семиденний строк з дня видання наказу про прийняття на роботу … повідомлень про зміну
 /// облікових даних»).
 pub fn military_data_missing(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     emp: &Employee,
     on: NaiveDate,
 ) -> Result<Option<Notice>> {

@@ -3,6 +3,8 @@
 //! period lock. Every change of movements goes through the stages of the posting pipeline
 //! ([`super::pipeline`]).
 
+use std::collections::{BTreeSet, HashSet};
+
 use chrono::{Datelike, NaiveDate};
 use indexmap::IndexMap;
 use kernel::Id;
@@ -10,12 +12,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ctx::{ReadCtx, WriteCtx};
+use crate::document::next_steps;
 use crate::document::{DocStatus, DocVersionAction, Document};
 use crate::error::{Error, FieldError, Result};
 use crate::fields::Row;
+use crate::meta::derived::basis;
+use crate::platform::analytics::doc::follow_contract;
+use crate::platform::document::was_comment;
+use crate::platform::events::DocState;
 use crate::platform::explain::store::SetWrite;
 use crate::platform::explain::{ExplainSink, Origin};
+use crate::platform::ext::values;
 use crate::platform::ledger::norm_usage::NormUsage;
+use crate::platform::meta::{base_side, unknown_keys};
+use crate::platform::modules_seen;
 use crate::platform::typed::AnyDocRef;
 
 use super::pipeline::{
@@ -78,8 +88,9 @@ pub struct BasedOnOption {
 impl ReadCtx<'_> {
     /// The «Ввести на підставі» menu of a document: every non-system type whose `meta.based_on`
     /// lists the source's type, checked by its
-    /// [`DocumentType::based_on_check`](crate::document::DocumentType::based_on_check). Available
-    /// items come first, and each group is in the order of the registered types.
+    /// [`DocumentType::based_on_check`](crate::document::DocumentType::based_on_check). The next steps
+    /// of the document come first ([`next_steps::NextSteps`]), then the other available items, then
+    /// the unavailable ones, each group in the order of the registered types.
     ///
     /// The permissions of the caller apply: a type the user may not read is not offered; a type
     /// they may read but not create is offered disabled, with the rejection text of `doc.new` as
@@ -93,16 +104,23 @@ impl ReadCtx<'_> {
         let src = self.document(id)?;
         let app = self.app();
         let view = self.access();
+        let steps = app
+            .contributions::<next_steps::NextSteps>()
+            .iter()
+            .map(|c| c.item());
         let mut available = Vec::new();
         let mut unavailable = Vec::new();
+
         // The profile of the source's organization on the source date: a type that does not apply
         // to it is not offered (a non-payer is offered no tax invoice).
         let profile = self.profile_facts(&src.org, src.date)?;
+
         // A damaged source: every item is unavailable with the text `doc.new {basedOn}` rejects
         // with, which names the fields of the source.
         let damaged = crate::document::damage::ensure_intact(self, &src)
             .err()
             .map(|e| e.to_string());
+
         for meta in app.document_metas() {
             if meta.system || !meta.based_on.contains(&src.doc_type) {
                 continue;
@@ -127,87 +145,113 @@ impl ReadCtx<'_> {
                 .err()
                 // The text of the 1007 rejection (its `Display` is the message).
                 .map(|e| e.to_string());
-            let ty = app.document_type(&meta.code)?;
-            let mut check = match &damaged {
-                Some(reason) => crate::document::BasedOnCheck {
-                    available: false,
-                    reason: Some(reason.clone()),
-                    ..Default::default()
-                },
-                None => ty.based_on_check(self, &src)?,
-            };
-            // A type unrelated to the operation of the source is not offered at all.
-            if check.hidden {
+            let Some(option) = self.option_on(&src, meta, damaged.as_deref(), denied)? else {
                 continue;
-            }
-            if damaged.is_some() {
-                // The reason is the damage of the source, whoever asks.
-            } else if let Some(reason) = denied {
-                check.available = false;
-                check.needs_post = false;
-                check.reason = Some(reason);
-            } else {
-                // Shares one judgement with `doc.new {basedOn}`: the item is whatever drafting the
-                // type on this source answers ([`ReadCtx::draft_on_source`]), not a copy of its
-                // conditions. A «на підставі» factory that rejects its source (a tax invoice on a
-                // receipt that is not a payment of a buyer) makes the item unavailable with its
-                // text, and an available item is the draft `doc.new` gives
-                match self.draft_on_source(ty, meta, &src.org, Some((&src, &check)), None) {
-                    Ok(_) => {}
-                    Err(e) if e.is_refusal() => {
-                        // The «Провести і створити» item stays available: the rejection is the text
-                        // about the posting it waits for.
-                        if !(check.available && check.needs_post && !src.is_posted()) {
-                            check.available = false;
-                            check.needs_post = false;
-                        }
-                        check.reason = Some(e.to_string());
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            // Keep the type to enter instead only if the caller may create it.
-            if check
-                .alternative
-                .as_deref()
-                .is_some_and(|a| !view.can_code(&PermCode::document(a, DocAction::Create)))
-            {
-                check.alternative = None;
-            }
-            let needs_post = check.needs_post && !src.is_posted();
-            let alternative_meta = check
-                .alternative
-                .as_deref()
-                .and_then(|a| app.document_meta(a));
-            let alternative_label = alternative_meta.map(|m| m.label.clone());
-            let alternative_unique = alternative_meta.is_some_and(|m| m.one_per_base.is_some());
-            let option = BasedOnOption {
-                doc_type: meta.code.clone(),
-                label: check.label.clone().unwrap_or_else(|| meta.label.clone()),
-                available: check.available,
-                reason: if check.available && !needs_post {
-                    None
-                } else {
-                    check.reason.clone()
-                },
-                needs_post,
-                alternative: check
-                    .alternative
-                    .clone()
-                    .filter(|_| alternative_label.is_some()),
-                alternative_label,
-                unique: meta.one_per_base.is_some(),
-                hint: meta.one_per_base.clone(),
-                alternative_unique,
             };
             if option.available {
-                available.push(option);
+                let place = app
+                    .document_meta(&src.doc_type)
+                    .and_then(|after| next_steps::place(steps.clone(), after, meta));
+                available.push((place, option));
             } else {
                 unavailable.push(option);
             }
         }
-        available.extend(unavailable);
-        Ok(available)
+
+        // The next steps of the document first, in the order of their table, then the other types
+        // that can be entered now, then those that cannot, each with its reason.
+        available.sort_by_key(|(place, _)| (place.is_none(), *place));
+        let mut out: Vec<BasedOnOption> = available.into_iter().map(|(_, o)| o).collect();
+        out.extend(unavailable);
+        Ok(out)
+    }
+
+    /// The item of the type `meta` in the menu of `src` ([`ReadCtx::based_on_options`]); `None`
+    /// when the type has nothing to do with the operation of the source. `denied` is why the
+    /// caller may not create the type, `damaged` why nothing is entered on the source.
+    fn option_on(
+        &self,
+        src: &Document,
+        meta: &crate::meta::DocumentTypeMeta,
+        damaged: Option<&str>,
+        denied: Option<String>,
+    ) -> Result<Option<BasedOnOption>> {
+        use crate::platform::access::{DocAction, PermCode};
+        let app = self.app();
+        let view = self.access();
+        let ty = app.document_type(&meta.code)?;
+        let mut check = match damaged {
+            Some(reason) => crate::document::BasedOnCheck {
+                available: false,
+                reason: Some(reason.to_string()),
+                ..Default::default()
+            },
+            None => ty.based_on_check(self, src)?,
+        };
+        // A type unrelated to the operation of the source is not offered at all.
+        if check.hidden {
+            return Ok(None);
+        }
+        if damaged.is_some() {
+            // The reason is the damage of the source, whoever asks.
+        } else if let Some(reason) = denied {
+            check.available = false;
+            check.needs_post = false;
+            check.reason = Some(reason);
+        } else {
+            // Shares one judgement with `doc.new {basedOn}`: the item is whatever drafting the
+            // type on this source answers ([`ReadCtx::draft_on_source`]), not a copy of its
+            // conditions. A «на підставі» factory that rejects its source (a tax invoice on a
+            // receipt that is not a payment of a buyer) makes the item unavailable with its
+            // text, and an available item is the draft `doc.new` gives
+            match self.draft_on_source(ty, meta, &src.org, Some((src, &check)), DraftDay::Default) {
+                Ok(_) => {}
+                Err(e) if e.is_refusal() => {
+                    // The «Провести і створити» item stays available: the rejection is the text
+                    // about the posting it waits for.
+                    if !(check.available && check.needs_post && !src.is_posted()) {
+                        check.available = false;
+                        check.needs_post = false;
+                    }
+                    check.reason = Some(e.to_string());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Keep the type to enter instead only if the caller may create it.
+        if check
+            .alternative
+            .as_deref()
+            .is_some_and(|a| !view.can_code(&PermCode::document(a, DocAction::Create)))
+        {
+            check.alternative = None;
+        }
+        let needs_post = check.needs_post && !src.is_posted();
+        let alternative_meta = check
+            .alternative
+            .as_deref()
+            .and_then(|a| app.document_meta(a));
+        let alternative_label = alternative_meta.map(|m| m.label.clone());
+        let alternative_unique = alternative_meta.is_some_and(|m| m.one_per_base.is_some());
+        Ok(Some(BasedOnOption {
+            doc_type: meta.code.clone(),
+            label: check.label.clone().unwrap_or_else(|| meta.label.clone()),
+            available: check.available,
+            reason: if check.available && !needs_post {
+                None
+            } else {
+                check.reason.clone()
+            },
+            needs_post,
+            alternative: check
+                .alternative
+                .clone()
+                .filter(|_| alternative_label.is_some()),
+            alternative_label,
+            unique: meta.one_per_base.is_some(),
+            hint: meta.one_per_base.clone(),
+            alternative_unique,
+        }))
     }
 }
 
@@ -232,7 +276,7 @@ impl ReadCtx<'_> {
         doc_type: &str,
         org: &Id,
         based_on: Option<AnyDocRef>,
-        date: Option<NaiveDate>,
+        day: DraftDay,
     ) -> Result<NewDraft> {
         let app = self.app();
         let (ty, meta) = super::registered(app, doc_type)?;
@@ -265,7 +309,7 @@ impl ReadCtx<'_> {
             }
             None => None,
         };
-        self.draft_on_source(ty, &meta, org, source.as_ref().map(|(s, c)| (s, c)), date)
+        self.draft_on_source(ty, &meta, org, source.as_ref().map(|(s, c)| (s, c)), day)
     }
 
     /// Builds the draft of a type, on a source together with the type's check of it
@@ -281,7 +325,7 @@ impl ReadCtx<'_> {
         meta: &crate::meta::DocumentTypeMeta,
         org: &Id,
         source: Option<(&Document, &crate::document::BasedOnCheck)>,
-        date: Option<NaiveDate>,
+        day: DraftDay,
     ) -> Result<NewDraft> {
         let app = self.app();
         if let Some((src, check)) = source
@@ -300,11 +344,9 @@ impl ReadCtx<'_> {
             });
             return Err(Error::business(reason));
         }
-        let explicit_date = date.is_some();
-        let date = match date {
-            Some(d) => d,
-            None => self.default_document_date(org)?,
-        };
+
+        let source = source.map(|(src, _)| src);
+        let date = self.draft_date(meta, org, source, day)?;
         let mut doc = Document::new(&meta.code, *org, date);
         for f in &meta.fields {
             if let Some(d) = &f.default {
@@ -314,22 +356,11 @@ impl ReadCtx<'_> {
         for t in &meta.tables {
             doc.tables.insert(t.name.clone(), Vec::new());
         }
-        let source = source.map(|(src, _)| src);
-        if let Some(src) = source {
-            doc.based_on = Some(src.id);
-            // The date the caller gives is the date of the draft, «на підставі» just as without a
-            // base: the base fills the document but does not move the requested date. A date before
-            // a base that the document consumes is rejected on saving and posting (1001 under
-            // «Дата», `base_date::errors`), as in the form. Without a date the draft gets the
-            // default date, but not earlier than the base (a return is not earlier than its sale),
-            // and a type dated by its base (`dated_by_base`, a customs declaration) takes the date
-            // of the base. The type's `new_draft` may still set the date the law names for it, with
-            // or without a base (a tax invoice takes the date of the first event, a write-off of a
-            // count the date of the count, a monthly accrual the last day of its month).
-            if !explicit_date && (meta.dated_by_base || doc.date < src.date) {
-                doc.date = src.date;
-            }
-        }
+        doc.based_on = source.map(|src| src.id);
+
+        // The type may still set the date the law names for it, with or without a base (a tax
+        // invoice takes the date of the first event, a write-off of a count the date of the count, a
+        // monthly accrual the last day of its month).
         ty.new_draft(self, &mut doc, source)?;
         // The type's typed «на підставі» factory (`typed::aggregate::FromBasis`) and what it took
         // from the base.
@@ -337,6 +368,7 @@ impl ReadCtx<'_> {
             Some(src) => crate::typed::aggregate::fill_from_basis(self, &mut doc, src)?,
             None => None,
         };
+
         normalize(meta, &mut doc);
         // Field links on everything the draft already has (a counterparty taken from the
         // source → its only contract)
@@ -351,11 +383,42 @@ impl ReadCtx<'_> {
         } else {
             crate::choice::apply_links_document(self, &mut doc, &filled)?
         };
+        crate::choice::fill_only_candidates(self, &mut doc)?;
+        follow_contract(self, &mut doc)?;
         crate::document::recalc_with_rules(self, ty, &mut doc)?;
+        basis::each_map(meta, &mut doc, |fields, map| {
+            basis::take_all(fields, map);
+        });
         // Strict input: a draft, a «на підставі» one included, is filled only with the fields of
         // the type; a key that is not a field is a defect of the filling, reported immediately.
-        Error::check(crate::meta::unknown_keys::document_errors(app, meta, &doc))?;
+        Error::check(unknown_keys::document_errors(app, meta, &doc))?;
         Ok(NewDraft { doc, notices, take })
+    }
+
+    /// The date of a new draft of the type `meta` for the asked `day`, on `source` or without one.
+    ///
+    /// A given date is kept on a base too: the base fills the document but does not move the
+    /// requested date, and saving rejects a date before a base that the document consumes (1001
+    /// under «Дата», `base_date::errors`). Otherwise the draft is no earlier than its base (a return
+    /// is not earlier than its sale), and a type dated by its base (`dated_by_base`, a customs
+    /// declaration) takes the date of the base.
+    fn draft_date(
+        &self,
+        meta: &crate::meta::DocumentTypeMeta,
+        org: &Id,
+        source: Option<&Document>,
+        day: DraftDay,
+    ) -> Result<NaiveDate> {
+        let on_base = |date: NaiveDate| match source {
+            Some(src) if meta.dated_by_base || date < src.date => src.date,
+            _ => date,
+        };
+
+        match day {
+            DraftDay::Given(date) => Ok(date),
+            DraftDay::Default => Ok(on_base(self.default_document_date(org)?)),
+            DraftDay::Working(date) => self.first_open_day(org, on_base(date)),
+        }
     }
 
     /// A document recomputed without saving after the field links of the paths the user
@@ -374,6 +437,7 @@ impl ReadCtx<'_> {
         let new_header = doc.based_on.is_none() && self.document_opt(&doc.id)?.is_none();
         apply_missing_defaults(&meta, &mut doc, new_header);
         validate_document(self, &meta, &doc, false)?;
+        let contract = doc.header.get("contract").cloned();
         let notices = if changed.is_empty() {
             Vec::new()
         } else {
@@ -386,6 +450,11 @@ impl ReadCtx<'_> {
             // A value typed in a row of a table with «Змінено вручну» sets the flag
             crate::document::fill::mark_changed(ty.filled_tables(), &mut doc, changed);
             ty.fields_changed(self, &mut doc, changed)?;
+            if changed.iter().any(|c| c == "contract")
+                || doc.header.get("contract") != contract.as_ref()
+            {
+                follow_contract(self, &mut doc)?;
+            }
             // A value derived from a cost object that was removed from a block has lost its source:
             // this uses the types the form names as changed (also for a draft not yet saved) and
             // the stored version of a saved document.
@@ -402,9 +471,13 @@ impl ReadCtx<'_> {
     /// A new unsaved draft copied from the document `id` (`doc.copy`,
     /// [`WriteCtx::copy_document_on`]).
     pub fn draft_copy(&self, id: &Id, date: Option<NaiveDate>) -> Result<Document> {
-        let src = self.document(id)?;
+        let mut src = self.document(id)?;
         let app = self.app();
         let ty = app.document_type(&src.doc_type)?;
+        // The copy says what the form of the source shows: a field without a key says its comment
+        if let Some(meta) = app.document_meta(&src.doc_type) {
+            was_comment::show(meta, &mut src);
+        }
         let date = match date {
             Some(d) => d,
             None => self.default_document_date(&src.org)?,
@@ -418,6 +491,7 @@ impl ReadCtx<'_> {
         if let Some(meta) = app.document_meta(&src.doc_type) {
             crate::meta::unknown_keys::drop_document_keys(app, meta, &mut doc, None);
         }
+        values::drop_values(&mut doc);
         ty.on_copy(self, &mut doc, &src)?;
         crate::document::recalc_with_rules(self, ty, &mut doc)?;
         Ok(doc)
@@ -464,7 +538,8 @@ impl WriteCtx<'_> {
         based_on: Option<AnyDocRef>,
         date: Option<NaiveDate>,
     ) -> Result<NewDraft> {
-        self.read().draft_new(doc_type, org, based_on, date)
+        self.read()
+            .draft_new(doc_type, org, based_on, DraftDay::from(date))
     }
 
     /// Recomputes a document without saving (`doc.recalculate`).
@@ -576,7 +651,16 @@ impl WriteCtx<'_> {
         if existing.is_some() || restored_from.is_some() {
             crate::meta::unknown_keys::drop_document_keys(app, &meta, &mut doc, stored);
         }
-        let unknown = crate::meta::unknown_keys::document_errors(app, &meta, &doc);
+        let mut unknown = unknown_keys::document_errors(app, &meta, &doc);
+        // The values of the external services. A restored version keeps those it was saved with.
+        if restored_from.is_none() {
+            unknown.extend(values::check_document(
+                &self.read(),
+                &meta,
+                &mut doc,
+                stored,
+            )?);
+        }
         // Every field rejection below returns all the field errors together (code 1001):
         // [`WriteCtx::all_field_errors`] runs every check of the save once more on a probe without
         // the values the generic validation rejected, for drafts and postings alike.
@@ -630,7 +714,7 @@ impl WriteCtx<'_> {
             .and_then(Error::check)
             .map_err(|e| self.all_field_errors(&refusal, &doc, e))?;
         // A «на підставі» document is on the same side as its base.
-        crate::platform::meta::base_side::errors(&self.read(), &meta, &doc)
+        base_side::errors(&self.read(), &meta, &doc)
             .and_then(Error::check)
             .map_err(|e| self.all_field_errors(&refusal, &doc, e))?;
         // A document that consumes its base is not dated before it. This checks drafts; a posting
@@ -691,14 +775,14 @@ impl WriteCtx<'_> {
         // A side the recalculation derives from another field (a read-only field with `fill_from`,
         // `base_side::edited_through`) is known only now.
         if meta.base_sides.iter().any(|s| s.derived(&meta)) {
-            crate::platform::meta::base_side::errors(&self.read(), &meta, &doc)
+            base_side::errors(&self.read(), &meta, &doc)
                 .and_then(Error::check)
                 .map_err(|e| self.all_field_errors(&refusal, &doc, e))?;
         }
         // The mirror rule: a base keeps its side while posted documents entered on it rely on it
         // (checked on the recalculated document, since a side may be computed from another field).
         if let Some(old) = &existing {
-            crate::platform::meta::base_side::reverse_errors(&self.read(), &meta, old, &doc)
+            base_side::reverse_errors(&self.read(), &meta, old, &doc)
                 .and_then(Error::check)
                 .map_err(|e| self.all_field_errors(&refusal, &doc, e))?;
             // The mirror rule: a base is not moved past the posted documents that consume it.
@@ -719,7 +803,14 @@ impl WriteCtx<'_> {
         }
 
         // The row must exist before movements reference it.
-        if existing.is_some() {
+        if let Some(old) = &existing {
+            // The fields that a module the build lacks added to the type stay as they are stored.
+            // The modules are read only for a body that has such fields: a save is a hot path.
+            if !crate::meta::unknown_keys::document_errors(app, &meta, old).is_empty()
+                && modules_seen::any_absent(self.conn(), app)?
+            {
+                unknown_keys::keep_document_keys(app, &meta, &mut doc, old);
+            }
             self.update_document_row(&doc)?;
         } else {
             self.insert_document_row(&doc)?;
@@ -755,6 +846,7 @@ impl WriteCtx<'_> {
                 restored_from,
                 entry,
                 old: existing.as_ref(),
+                was: DocState::from(existing.as_ref()),
                 details,
                 notify: if posted { "POSTED" } else { "SAVED" },
                 explain,
@@ -846,7 +938,7 @@ impl WriteCtx<'_> {
         )?;
         probe_messages(
             &mut out,
-            crate::platform::meta::base_side::errors(&read, meta, &probe).and_then(Error::check),
+            base_side::errors(&read, meta, &probe).and_then(Error::check),
         )?;
         if !s.post {
             probe_messages(
@@ -870,15 +962,13 @@ impl WriteCtx<'_> {
             if meta.base_sides.iter().any(|b| b.derived(meta)) {
                 probe_messages(
                     &mut out,
-                    crate::platform::meta::base_side::errors(&read, meta, &probe)
-                        .and_then(Error::check),
+                    base_side::errors(&read, meta, &probe).and_then(Error::check),
                 )?;
             }
             if let Some(old) = s.existing {
                 probe_messages(
                     &mut out,
-                    crate::platform::meta::base_side::reverse_errors(&read, meta, old, &probe)
-                        .and_then(Error::check),
+                    base_side::reverse_errors(&read, meta, old, &probe).and_then(Error::check),
                 )?;
                 probe_messages(
                     &mut out,
@@ -1056,6 +1146,12 @@ impl WriteCtx<'_> {
         doc.tables = old.tables;
         doc.comment = old.comment;
         doc.based_on = old.based_on;
+        for retired in &self.app().retired_fields {
+            retired(self.app(), &mut doc);
+        }
+        if let Some(meta) = self.app().document_meta(&doc.doc_type) {
+            was_comment::show(meta, &mut doc);
+        }
         self.save_document_from(doc, false, Some(version))
             .map(|(doc, _)| doc)
             .map_err(|e| {
@@ -1119,11 +1215,7 @@ impl WriteCtx<'_> {
         crate::document::damage::ensure_intact(&self.read(), &doc)?;
         // Likewise, a draft saved before its base changed side is not posted silently.
         if let Some(meta) = self.app().document_meta(&doc.doc_type) {
-            Error::check(crate::platform::meta::base_side::errors(
-                &self.read(),
-                meta,
-                &doc,
-            )?)?;
+            Error::check(base_side::errors(&self.read(), meta, &doc)?)?;
             // A value the caller may not choose (`EnumValue::requires`): posting a draft that
             // another user saved does not get past the permission either.
             crate::platform::meta::value_access::check_write(
@@ -1131,6 +1223,18 @@ impl WriteCtx<'_> {
                 &meta.fields,
                 &doc.header,
             )?;
+        }
+        // A draft computed from data that has changed since (written before the registration as a VAT
+        // payer) is posted as its form would post it.
+        if !doc.is_posted()
+            && !crate::document::stale_documents(
+                &self.read(),
+                &doc.org,
+                crate::document::StaleScope::Document(*id),
+            )?
+            .is_empty()
+        {
+            return self.save_document_noticed(doc, true);
         }
         let before = doc.clone();
         // Fill the blank fields a save would fill (the «Основний договір» has no prices or currency
@@ -1153,6 +1257,7 @@ impl WriteCtx<'_> {
                 restored_from: None,
                 entry: action,
                 old: Some(&before),
+                was: DocState::from(&before),
                 details: json!({}),
                 notify: "POSTED",
                 explain: SetWrite::Carry,
@@ -1161,9 +1266,19 @@ impl WriteCtx<'_> {
         Ok((doc, notices))
     }
 
+    /// Saves a stored document again and posts it, as its form does: its derived fields and its
+    /// amounts are computed anew. A document whose body was computed from data that has changed
+    /// since needs it ([`crate::document::StaleDocuments`]); a repost keeps the body.
+    pub(crate) fn rewrite_document(&mut self, id: &Id) -> Result<Document> {
+        let doc = self.stored_document(id)?;
+        crate::document::damage::ensure_intact(&self.read(), &doc)?;
+        self.save_document(doc, true)
+    }
+
     /// Unposts a document (`doc.unpost`): removes all its movements.
     pub fn unpost_document(&mut self, id: &Id) -> Result<Document> {
         let mut doc = self.stored_document(id)?;
+        let was = DocState::from(&doc);
         if !self.transition(&mut doc, Transition::Unpost)? {
             return Ok(doc);
         }
@@ -1174,6 +1289,7 @@ impl WriteCtx<'_> {
                 restored_from: None,
                 entry: "UNPOST",
                 old: None,
+                was,
                 details: json!({}),
                 notify: "UNPOSTED",
                 explain: SetWrite::Carry,
@@ -1185,7 +1301,7 @@ impl WriteCtx<'_> {
     /// Sets or clears the deletion mark (`doc.markDeleted`); a posted document is unposted first.
     pub fn mark_document_deleted(&mut self, id: &Id, mark: bool) -> Result<Document> {
         let mut doc = self.stored_document(id)?;
-        let was_posted = doc.is_posted();
+        let was = DocState::from(&doc);
         if !self.transition(&mut doc, Transition::MarkDeleted(mark))? {
             return Ok(doc);
         }
@@ -1204,7 +1320,8 @@ impl WriteCtx<'_> {
                     "UNMARK_DELETED"
                 },
                 old: None,
-                details: json!({"wasPosted": was_posted}),
+                was,
+                details: json!({"wasPosted": was.posted}),
                 notify: if mark { "DELETED" } else { "UNDELETED" },
                 explain: SetWrite::Carry,
             },
@@ -1260,6 +1377,7 @@ impl WriteCtx<'_> {
                 restored_from: None,
                 entry: "SYSTEM_UPDATE",
                 old: Some(&before),
+                was: DocState::from(&before),
                 details: json!({}),
                 notify: "CHANGED",
                 // The body changed without a recalculation: the version has no set.
@@ -1284,8 +1402,12 @@ impl WriteCtx<'_> {
         self.read().repost_count(org, from, to)?;
         let mut result = RepostResult::default();
         let mut after = None;
+        let as_stored = Repost {
+            stale: &HashSet::new(),
+            enough: &|_| false,
+        };
         loop {
-            match self.repost_part(org, from, to, after, &mut result, &|_| false)? {
+            match self.repost_part(org, from, to, after, &mut result, &as_stored)? {
                 Some(next) => after = Some(next),
                 None => return Ok(result),
             }
@@ -1293,8 +1415,8 @@ impl WriteCtx<'_> {
     }
 
     /// Reposts one part of the posted documents of `org` from `from` to `to` in timeline order
-    /// (`doc.repost`, a step of its task): the documents after `after`, until `enough` returns true
-    /// for the count reposted in this part (asked before each but the first). The errors of
+    /// (`doc.repost`, a step of its task): the documents after `after`, until `how.enough` returns
+    /// true for the count reposted in this part (asked before each but the first). The errors of
     /// documents go to `result`; a lost transaction or a busy lock ends the part (`?`). `Some` is
     /// where the next part begins, `None` means the range is done. System documents (the closing)
     /// are not reposted: their modules rebuild them. The documents are read one page of moments at
@@ -1307,7 +1429,7 @@ impl WriteCtx<'_> {
         to: NaiveDate,
         mut after: Option<RepostAfter>,
         result: &mut RepostResult,
-        enough: &dyn Fn(usize) -> bool,
+        how: &Repost<'_>,
     ) -> Result<Option<RepostAfter>> {
         let app = self.app();
         let mut here = 0;
@@ -1315,7 +1437,7 @@ impl WriteCtx<'_> {
             let page = self.read().repost_page(org, from, to, after)?;
             let full = page.len() >= REPOST_PAGE;
             for (id, doc_type, moment) in page {
-                if here > 0 && enough(here) {
+                if here > 0 && (how.enough)(here) {
                     return Ok(after);
                 }
                 after = Some(moment);
@@ -1324,7 +1446,13 @@ impl WriteCtx<'_> {
                 }
                 here += 1;
                 let began = std::time::Instant::now();
-                let posted = self.try_savepoint(|ctx| ctx.post_document(&id));
+                let posted = self.try_savepoint(|ctx| {
+                    if how.stale.contains(&id) {
+                        ctx.rewrite_document(&id)
+                    } else {
+                        ctx.post_document(&id)
+                    }
+                });
                 // A step covers at least one document, and the most expensive one is named if the
                 // step held too long. A document is data of the database, so it is named in the
                 // server log, not in `/health` (it is no part of a demo template).
@@ -1356,7 +1484,8 @@ impl WriteCtx<'_> {
 impl ReadCtx<'_> {
     /// The documents a repost of `org` from `from` to `to` reposts; refused (1006
     /// `UNREGISTERED_DOCUMENT_TYPES`) when a posted document of the range has a type the build
-    /// does not register.
+    /// does not register, and (1006) when a regulated module the build lacks wrote rows of the
+    /// books in one of its months.
     pub(crate) fn repost_count(&self, org: &Id, from: NaiveDate, to: NaiveDate) -> Result<u64> {
         let docs = self.all_documents(&crate::document::DocFilter {
             org: Some(*org),
@@ -1372,7 +1501,18 @@ impl ReadCtx<'_> {
             .filter(|d| app.document_meta(&d.doc_type).is_none())
             .collect();
         if !unregistered.is_empty() {
-            return Err(unregistered_types_refusal(&unregistered));
+            let absent = modules_seen::absent(self.conn(), app)?;
+            return Err(unregistered_types_refusal(&unregistered, &absent));
+        }
+        for period in kernel::Period::of(from).through(kernel::Period::of(to)) {
+            if let Some(m) = self.absent_author_of_month(org, period)? {
+                return Err(Error::business(format!(
+                    "Перепроведення неможливе: частину проводок і рухів за {} записав модуль «{}» версії {}, якого немає в цій збірці програми. Відкрийте базу збіркою з цим модулем",
+                    period.label_ua(),
+                    m.label,
+                    m.version
+                )));
+            }
         }
         let reposted = docs
             .iter()
@@ -1381,6 +1521,14 @@ impl ReadCtx<'_> {
         // saturate: a count of documents never reaches u64::MAX
         Ok(u64::try_from(reposted).unwrap_or(u64::MAX))
     }
+}
+
+/// How a part of a repost goes ([`WriteCtx::repost_part`]).
+pub(crate) struct Repost<'f> {
+    /// The documents saved again with their derived fields ([`WriteCtx::rewrite_document`]).
+    pub(crate) stale: &'f HashSet<Id>,
+    /// Whether the part ends after the count of documents reposted in it.
+    pub(crate) enough: &'f dyn Fn(usize) -> bool,
 }
 
 /// The number of documents a part of a repost reads at once.
@@ -1447,8 +1595,9 @@ const UNREGISTERED_SHOWN: usize = 5;
 /// The rejection of a repost that covers documents whose type the build does not register (1006,
 /// `data.kind` = `UNREGISTERED_DOCUMENT_TYPES`): each stored type code with the count of its
 /// documents and the first of them by number and date (a title needs the type's label, which no
-/// module gives); `data.documents` lists every one with its id.
-fn unregistered_types_refusal(docs: &[&Document]) -> Error {
+/// module gives); `data.documents` lists every one with its id. When all of them are documents of
+/// the `absent` modules, the text names the modules.
+fn unregistered_types_refusal(docs: &[&Document], absent: &[modules_seen::AbsentModule]) -> Error {
     let mut by_type: IndexMap<&str, Vec<&Document>> = IndexMap::new();
     for d in docs {
         by_type.entry(d.doc_type.as_str()).or_default().push(d);
@@ -1475,15 +1624,50 @@ fn unregistered_types_refusal(docs: &[&Document]) -> Error {
         .iter()
         .map(|d| json!({"id": d.id, "type": d.doc_type, "number": d.number, "date": d.date}))
         .collect();
-    Error::refused(
-        format!(
+
+    let owners: Option<BTreeSet<String>> = by_type
+        .keys()
+        .map(|code| absent.iter().find(|m| m.owns(code)).map(|m| m.named()))
+        .collect();
+    let text = match owners {
+        Some(modules) => format!(
+            "Перепроведення неможливе: у періоді є документи модуля {}, якого немає в цій збірці \
+             програми: {}. Відкрийте базу збіркою з цим модулем і повторіть перепроведення",
+            modules.into_iter().collect::<Vec<_>>().join(", "),
+            types.join("; ")
+        ),
+        None => format!(
             "Перепроведення неможливе: у періоді є документи типів, яких немає в програмі (тип \
              перейменовано або модуль не входить до програми): {}. Поверніть тип або модуль до \
              програми і повторіть перепроведення",
             types.join("; ")
         ),
+    };
+
+    Error::refused(
+        text,
         json!({"kind": "UNREGISTERED_DOCUMENT_TYPES", "documents": documents}),
     )
+}
+
+/// The day a new draft is asked for (`doc.new {date?, workDate?}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftDay {
+    /// No day: today, or the first open day when today is in the closed period.
+    Default,
+    /// The date of the document itself; nothing moves it.
+    Given(NaiveDate),
+    /// A day of the period the person works in: the base and the closed period may move it later.
+    Working(NaiveDate),
+}
+
+impl From<Option<NaiveDate>> for DraftDay {
+    fn from(date: Option<NaiveDate>) -> DraftDay {
+        match date {
+            Some(date) => DraftDay::Given(date),
+            None => DraftDay::Default,
+        }
+    }
 }
 
 /// A new unsaved draft ([`WriteCtx::new_document_linked`]).
@@ -1608,7 +1792,9 @@ fn form_misfits(
 
 #[cfg(test)]
 mod repost_tests {
-    use super::RepostResult;
+    use std::collections::HashSet;
+
+    use super::{Repost, RepostResult};
     use crate::testing::TestApp;
 
     /// A repost in parts (the steps of `doc.repost`) reposts every document of the range once: 600
@@ -1635,8 +1821,19 @@ mod repost_tests {
         let mut parts = 0;
         loop {
             parts += 1;
-            let next =
-                t.write(|ctx| ctx.repost_part(&org, from, to, after, &mut result, &|n| n >= 100));
+            let next = t.write(|ctx| {
+                ctx.repost_part(
+                    &org,
+                    from,
+                    to,
+                    after,
+                    &mut result,
+                    &Repost {
+                        stale: &HashSet::new(),
+                        enough: &|n| n >= 100,
+                    },
+                )
+            });
             match next {
                 Some(a) => {
                     assert!(after.is_none_or(|b| (b.date, b.seq) < (a.date, a.seq)));

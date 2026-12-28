@@ -6,7 +6,7 @@
 //! exactly that and reports everything else as a document error, so a malformed file never
 //! reaches schema validation.
 
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::reader::Reader;
 
 /// Namespace of `xsi:nil`, `xsi:noNamespaceSchemaLocation`.
@@ -229,134 +229,132 @@ pub fn parse(text: &str) -> Result<Document, XmlError> {
     // Keep text verbatim: whitespace matters for `xs:string` values and for the format check.
     reader.config_mut().trim_text(false);
     reader.config_mut().check_end_names = true;
-    let mut stack: Vec<Node> = Vec::new();
-    let mut scopes = Scopes::default();
-    let mut nodes = 0usize;
-    let mut root: Option<Node> = None;
-    let mut encoding = None;
-    let mut has_declaration = false;
-    let err = |reader: &Reader<&[u8]>, message: String| XmlError {
-        position: reader.buffer_position(),
-        message,
-    };
+
+    let mut tree = Tree::default();
     loop {
         let event = reader.read_event().map_err(|e| XmlError {
             position: reader.error_position(),
             message: format!("Файл не є коректним XML: {e}"),
         })?;
-        match event {
-            Event::Decl(d) => {
-                has_declaration = true;
-                if let Some(Ok(enc)) = d.encoding() {
-                    encoding = Some(enc.into_owned());
-                }
-            }
-            Event::Start(e) => {
-                if root.is_some() {
-                    return Err(err(
-                        &reader,
-                        "Після кореневого елемента є ще елементи".into(),
-                    ));
-                }
-                let node = open_node(&e, &mut scopes, &mut nodes).map_err(|m| err(&reader, m))?;
-                stack.push(node);
-            }
-            Event::Empty(e) => {
-                if root.is_some() {
-                    return Err(err(
-                        &reader,
-                        "Після кореневого елемента є ще елементи".into(),
-                    ));
-                }
-                let node = open_node(&e, &mut scopes, &mut nodes).map_err(|m| err(&reader, m))?;
-                scopes.close();
-                close_node(node, &mut stack, &mut root);
-            }
-            Event::End(_) => {
-                let node = stack
-                    .pop()
-                    .ok_or_else(|| err(&reader, "Зайвий закривальний тег".into()))?;
-                scopes.close();
-                close_node(node, &mut stack, &mut root);
-            }
-            Event::Text(t) => {
-                push_text(&mut stack, &t, &reader)?;
-            }
-            Event::CData(c) => {
-                if stack.is_empty() {
-                    return Err(err(&reader, "Текст поза кореневим елементом".into()));
-                }
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&c);
-                }
-            }
-            Event::GeneralRef(r) => {
-                let ch = if r.is_char_ref() {
-                    match r.resolve_char_ref() {
-                        Ok(Some(c)) => c.to_string(),
-                        _ => return Err(err(&reader, "Некоректне посилання на символ".into())),
-                    }
-                } else {
-                    match &*r {
-                        "amp" => "&".into(),
-                        "lt" => "<".into(),
-                        "gt" => ">".into(),
-                        "quot" => "\"".into(),
-                        "apos" => "'".into(),
-                        other => {
-                            return Err(err(
-                                &reader,
-                                format!(
-                                    "Невідома сутність «&{other};»: дозволено лише &amp; &lt; &gt; &quot; &apos;"
-                                ),
-                            ));
-                        }
-                    }
-                };
-                match stack.last_mut() {
-                    Some(top) => top.text.push_str(&ch),
-                    None => return Err(err(&reader, "Текст поза кореневим елементом".into())),
-                }
-            }
-            Event::Comment(_) | Event::PI(_) => {}
-            Event::DocType(_) => {
-                return Err(err(
-                    &reader,
-                    "Файл містить DOCTYPE: для документів ДПС він не допускається".into(),
-                ));
-            }
-            Event::Eof => break,
+        if matches!(event, Event::Eof) {
+            break;
         }
+        tree.take(event).map_err(|message| XmlError {
+            position: reader.buffer_position(),
+            message,
+        })?;
     }
-    if !stack.is_empty() {
+
+    if !tree.open.is_empty() {
         return Err(XmlError {
             position: reader.buffer_position(),
             message: "Файл обірвано: не закрито елемент".into(),
         });
     }
-    let root = root.ok_or(XmlError {
+    let root = tree.root.ok_or(XmlError {
         position: 0,
         message: "Файл не містить жодного елемента".into(),
     })?;
     Ok(Document {
-        encoding,
-        has_declaration,
+        encoding: tree.encoding,
+        has_declaration: tree.has_declaration,
         root,
     })
 }
 
-fn push_text(stack: &mut [Node], s: &str, reader: &Reader<&[u8]>) -> Result<(), XmlError> {
-    match stack.last_mut() {
-        Some(top) => {
-            top.text.push_str(s);
-            Ok(())
+/// The tree while its document is read.
+#[derive(Default)]
+struct Tree {
+    encoding: Option<String>,
+    has_declaration: bool,
+    /// The elements not closed yet, the innermost last.
+    open: Vec<Node>,
+    scopes: Scopes,
+    /// The elements and attributes read so far.
+    nodes: usize,
+    root: Option<Node>,
+}
+
+impl Tree {
+    fn take(&mut self, event: Event<'_>) -> Result<(), String> {
+        match event {
+            Event::Decl(d) => {
+                self.has_declaration = true;
+                if let Some(Ok(enc)) = d.encoding() {
+                    self.encoding = Some(enc.into_owned());
+                }
+                Ok(())
+            }
+            Event::Start(e) => {
+                let node = self.element(&e)?;
+                self.open.push(node);
+                Ok(())
+            }
+            Event::Empty(e) => {
+                let node = self.element(&e)?;
+                self.scopes.close();
+                close_node(node, &mut self.open, &mut self.root);
+                Ok(())
+            }
+            Event::End(_) => {
+                let node = self.open.pop().ok_or("Зайвий закривальний тег")?;
+                self.scopes.close();
+                close_node(node, &mut self.open, &mut self.root);
+                Ok(())
+            }
+            // Only whitespace may stand outside the root element.
+            Event::Text(t) if self.open.is_empty() && t.trim().is_empty() => Ok(()),
+            Event::Text(t) => self.text(&t),
+            Event::CData(c) => self.text(&c),
+            Event::GeneralRef(r) => {
+                let ch = referenced(&r)?;
+                self.text(&ch)
+            }
+            Event::DocType(_) => {
+                Err("Файл містить DOCTYPE: для документів ДПС він не допускається".into())
+            }
+            Event::Comment(_) | Event::PI(_) | Event::Eof => Ok(()),
         }
-        None if s.trim().is_empty() => Ok(()),
-        None => Err(XmlError {
-            position: reader.buffer_position(),
-            message: "Текст поза кореневим елементом".into(),
-        }),
     }
+
+    fn element(&mut self, e: &BytesStart<'_>) -> Result<Node, String> {
+        if self.root.is_some() {
+            return Err("Після кореневого елемента є ще елементи".into());
+        }
+        open_node(e, &mut self.scopes, &mut self.nodes)
+    }
+
+    fn text(&mut self, s: &str) -> Result<(), String> {
+        let top = self
+            .open
+            .last_mut()
+            .ok_or("Текст поза кореневим елементом")?;
+        top.text.push_str(s);
+        Ok(())
+    }
+}
+
+/// The text of a character reference or of one of the five entities of XML.
+fn referenced(r: &BytesRef<'_>) -> Result<String, String> {
+    if r.is_char_ref() {
+        return match r.resolve_char_ref() {
+            Ok(Some(c)) => Ok(c.to_string()),
+            Ok(None) | Err(_) => Err("Некоректне посилання на символ".into()),
+        };
+    }
+    let ch = match &**r {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        other => {
+            return Err(format!(
+                "Невідома сутність «&{other};»: дозволено лише &amp; &lt; &gt; &quot; &apos;"
+            ));
+        }
+    };
+    Ok(ch.to_string())
 }
 
 fn close_node(mut node: Node, stack: &mut [Node], root: &mut Option<Node>) {

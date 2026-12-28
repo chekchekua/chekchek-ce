@@ -8,11 +8,11 @@
 //! is a receipt order (ПКО) for net cash proceeds, or an expense order (ВКО) when the cash refunds
 //! exceed the cash sales. A number already given is kept.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, DocNumber, DryRun, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, DocNumber, DryRun, ErrorCode};
 
 use crate::documents::codes::RETAIL_SALES_REPORT;
 use crate::documents::retail_sales_report::{
@@ -44,7 +44,7 @@ impl Command for SalesReportReserveCashOrderNumber {
     type Output = Option<DocNumber>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<CashOrderNumberAnswer>()
+        module_sdk_ledger::usecase::result_schema_of::<CashOrderNumberAnswer>()
     }
 
     fn execute(&self, input: DocInput, ctx: &mut WriteCtx<'_>) -> Result<Option<DocNumber>> {

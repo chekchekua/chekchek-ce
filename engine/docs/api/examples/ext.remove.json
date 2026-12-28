@@ -1,0 +1,34 @@
+{
+  "method": "ext.remove",
+  "examples": [
+    {
+      "name": "Вилучити поля й кнопки сервісу",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 76 «Вилучити поля й кнопки сервісу»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        },
+        {
+          "name": "targetKind",
+          "value": "DOCUMENT"
+        },
+        {
+          "name": "target",
+          "value": "trade.sales_invoice"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": null
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 76,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": true
+}

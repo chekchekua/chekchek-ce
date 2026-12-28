@@ -26,8 +26,5 @@
   signatures(d.signatures, columns: 2)
 })
 
-#keep({
-  v(6pt)
-  block(above: 6pt, below: 6pt, d.receiptAfter)
-  signatures(d.responsibleSignature, columns: 2)
-})
+#v(6pt)
+#count-receipts(d.receiptsAfter)

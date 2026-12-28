@@ -9,14 +9,16 @@
 //! (ст. 2 ч. 2 Закону № 996-XIV): `SMALL`, with the statements of a small one. The vacation reserve
 //! is mandatory (НП(С)БО 25 розд. I п. 7).
 
-use engine::core_catalogs::{DivisionKind, ItemKind};
-use engine::demo::vol::{
+use module_sdk_ledger::core_catalogs::EnterpriseCategory;
+use module_sdk_ledger::core_catalogs::ReportingFramework;
+use module_sdk_ledger::core_catalogs::{DivisionKind, ItemKind};
+use module_sdk_ledger::demo::vol::{
     CustomerKind, MaterialDemand, StaffKind, SupplierKind, VolItem, VolRecipe,
 };
-use engine::demo::{Demo, DemoPart, Volume};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 use super::{DivisionSpec, Group, Org, PositionSpec, Profile, ServiceSpec, Size, Variant, p};
 use crate::templates::DEMO_PRODUCTION;
@@ -184,8 +186,8 @@ const fn recipe(product: &'static str, materials: &'static [(&'static str, i64)]
 
 /// The recipes of the bakery (100 kg of the flour give 135–145 kg of the bread, the yeast 1–2 %
 /// and the salt 1.2–1.8 % of the flour): the specifications the production part makes of them
-/// ([`engine::demo::vol::VolRecipe`]) are what a baker expects — no raisins in a rye loaf and no
-/// bran in a croissant. The materials are 26–51 % of the cost of a product.
+/// ([`module_sdk_ledger::demo::vol::VolRecipe`]) are what a baker expects — no raisins in a rye
+/// loaf and no bran in a croissant. The materials are 26–51 % of the cost of a product.
 const RECIPES: &[Recipe] = &[
     recipe(
         "Хліб пшеничний подовий 0,6 кг",
@@ -733,14 +735,14 @@ pub const PROFILE: Profile = Profile {
     creditors: 300,
     debt: (3_000, 90_000),
     stock_packs: (10, 40),
-    vat_rate: engine::vat::VatRate::Twenty,
+    vat_rate: module_sdk_ledger::vat::VatRate::Twenty,
 };
 
 /// The size of the bakery in a volume mode (see the module documentation).
 pub fn size(volume: Volume, story_employees: u32) -> Size {
     Size {
-        category: engine::core_catalogs::EnterpriseCategory::Small,
-        framework: engine::core_catalogs::ReportingFramework::Small,
+        category: EnterpriseCategory::Small,
+        framework: ReportingFramework::Small,
         employees: story_employees + PROFILE.employees(volume),
     }
 }

@@ -16,7 +16,7 @@
 
 #keep({
   totals(..d.totals.map(t => (t.at(0), t.at(1))))
-  [Кількість об'єктів: #d.count]
+  object-count(d.count)
   note(d.monthNote)
   amount-words(d.words, label: "Залишкова вартість, що списується")
   para(d.conclusion)
@@ -24,11 +24,13 @@
   if present(d.comment) { info(("Примітка", d.comment)) }
 })
 
-#keep({
+#if d.hasResults {
+  keep({
   section(d.resultsTitle)
   blank-table(d.resultsHeader, ("1fr", "16mm", "18mm", "22mm", "24mm", "24mm"), 3)
   para(d.resultsNote)
-})
+  })
+}
 
 #keep({
   signatures(d.commission, columns: 2)

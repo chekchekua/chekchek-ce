@@ -1,6 +1,7 @@
 //! [`EngineModule`]: the engine itself as a module of the application (re-exported as `engine::EngineModule`; the root `lib.rs` holds only declarations, `cargo xtask check-deps engine-root`).
 
 use crate::platform::app::Module;
+use crate::platform::manifest::NoPrintForm;
 
 /// The engine itself as a module: core schema, shared registers, core catalogs and seeders, chart
 /// of accounts, statutory norms, core documents, base reports and the generic RPC methods. Always
@@ -15,11 +16,9 @@ impl Module for EngineModule {
         crate::platform::manifest::Manifest::new("engine", "Ядро")
             .applies_to_all("ядро обліку веде кожна організація")
             .version(env!("CARGO_PKG_VERSION"))
-            // «Податковий статус» records no business operation (ст. 9 Закону № 996-XIV): no print
-            // form, as `fop.tax_status` of the module before
             .unprinted(
                 super::tax_profile::status_doc::TAX_STATUS_CODE,
-                "records no business operation",
+                NoPrintForm::Setup,
             )
             // The sections of the policy of the core besides its code (D03): «Основні положення»,
             // the tax accounting, the scheme of the costs, the accounts of goods and services and

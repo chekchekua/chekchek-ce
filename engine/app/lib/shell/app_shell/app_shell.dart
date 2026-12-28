@@ -5,10 +5,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/menu.dart';
 import '../../core/client_update.dart';
 import '../../core/diagnostics/ui_events.dart';
 import '../../core/format/period.dart';
 import '../../core/json.dart';
+import '../../core/models/notification.dart';
 import '../../core/models/sections.dart';
 import '../../core/modules/active_modules.dart';
 import '../../core/providers.dart';
@@ -24,13 +26,14 @@ import '../../core/ui_prefs.dart';
 import '../../features/bases/base_session.dart';
 import '../../features/bases/bases_api.dart';
 import '../../features/help/help_link.dart';
+import '../../core/ui/help_topic/help_topic.dart';
 import '../../features/help/help_source.dart';
 import '../../features/sections/sections_provider.dart';
 import 'client_update_banner/client_update_banner.dart';
 import 'demo_fill_banner/demo_fill_banner.dart';
 import 'command_palette/command_palette.dart';
 import 'no_roles_banner/no_roles_banner.dart';
-import '../routes.dart';
+import '../../core/routes.dart';
 import 'alt_hold.dart';
 import 'shell_dock_area/shell_dock_area.dart';
 import 'shell_drawer/shell_drawer.dart';
@@ -330,93 +333,7 @@ class _AppShellState extends ConsumerState<AppShell> {
     // A new day re-reads the organizations, because a card shows the tax status
     // as of today.
     ref.watch(newDayProvider);
-    // Keep cached data in sync with server pushes.
-    ref.listen(changesProvider, (_, next) {
-      final change = next.value;
-      if (change == null) return;
-      if (change.entity == '*') {
-        // Drop every cache. If the database was reset or restored (another
-        // generation), start from «Головне». If this window's cursor is merely
-        // older than the cleanup of the feed (the poller's `action: RESET`,
-        // after the window slept), the database is the same, so the accountant
-        // stays where they are.
-        reloadClientState(ref);
-        if (change.action == 'RESET') return;
-        ref.read(sectionTrailProvider).clear();
-        // «Ця база» goes to Головна by itself after a restore or reset
-        if (_uri.path != AppRoutes.baseAdmin) {
-          context.go(AppRoutes.dashboard);
-        }
-        return;
-      }
-      if (change.isOrganization || change.isCatalog) {
-        ref.invalidate(organizationsProvider);
-      }
-      // The menu and every list reload themselves (reloadOnChanges).
-      if (change.isAccess) _accessChanged = true;
-    });
-    // Another `metaHash` (another build, other rights of this session): the
-    // metadata is read again with `ifNoneMatch`.
-    ref.listen(metaHashProvider, (_, next) => followMetaHash(ref, next.value));
-    ref.listen(serverChangesProvider, (_, next) {
-      // «Сервер міг змінитися»: a different build answers, or the server
-      // answers again after being unreachable; it may have been restarted,
-      // reset or updated in between. The metadata is reloaded only if its
-      // `metaHash` changed.
-      if (next.value == null) return;
-      followMetaHash(ref, ref.read(changePollerProvider).metaHash);
-      ref
-        ..invalidate(organizationsProvider)
-        ..invalidate(sectionsProvider)
-        ..invalidate(menuAccessProvider)
-        ..invalidate(serverPrefsProvider);
-      // Repeats the requests that failed meanwhile.
-      FailedRequests.instance.reload(
-        ProviderScope.containerOf(context, listen: false),
-      );
-      // A new version of ledgerd serves a new client.
-      unawaited(ref.read(clientUpdateProvider.notifier).check());
-    });
-    ref.listen(organizationsProvider, (_, next) {
-      // No open database: the login screen shows the databases or «Перший
-      // запуск».
-      final first = _uri.pathSegments.firstOrNull;
-      if (isNoBaseError(next.error) && first != 'help') {
-        context.go(AppRoutes.login);
-      }
-    });
-    ref.listen(sectionsProvider, (previous, next) {
-      final sections = next.value;
-      // The menu that placed the open page: the one before this response
-      // (another organization, or «Показати всі розділи» turned off).
-      final before = previous?.value;
-      if (sections == null || before == null) return;
-      final access = _accessChanged;
-      _accessChanged = false;
-      final code = sectionOfLocation(_uri, before);
-      if (code == null || sections.any((s) => s.code == code)) return;
-      final hidden = before.where((s) => s.code == code).firstOrNull;
-      if (hidden != null && access) {
-        // A role change removed the section («Зміна прав під час роботи»). Only
-        // the section's own page is closed: an open form keeps what was typed
-        // and shows «Немає доступу» itself, and a journal or a report shows it
-        // when it reloads.
-        showInfoSnack(
-          context,
-          'У вас більше немає доступу до розділу «${hidden.label}»',
-        );
-        if (_uri.pathSegments.firstOrNull == 'section') {
-          context.go(AppRoutes.dashboard);
-        }
-      } else if (hidden != null) {
-        // The organization does not use the section of the open page.
-        context.go(AppRoutes.dashboard);
-        showInfoSnack(
-          context,
-          'Розділ «${hidden.label}» не використовується вибраною організацією',
-        );
-      }
-    });
+    _listen();
 
     final sections = ref.watch(navSectionsProvider);
     final visible = ref.watch(visibleSectionsProvider);
@@ -452,36 +369,11 @@ class _AppShellState extends ConsumerState<AppShell> {
       onRetry: () => ref.invalidate(sectionsProvider),
     );
     final modules = ShellContributions.of(ref.watch(activeModulesProvider));
-    final page = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const ClientUpdateBanner(),
-        const NoRolesBanner(),
-        const DemoFillBanner(),
-        // The modules' banners (`shell.banner`), with what each says now.
-        for (final b in modules.banners)
-          KeyedSubtree(
-            key: ValueKey('shell-banner-${b.id}'),
-            child: Builder(builder: b.build),
-          ),
-        TopBar(
-          onOpenPalette: () => unawaited(_openPalette()),
-          onHelp: _openHelp,
-          onOpenMenu: drawer ? () => _drawer.currentState?.open() : null,
-        ),
-        // The accent of the page's section (`PageFrame` draws it under the
-        // title) in «chek chek»: the area of the menu section; none for a
-        // section missing from the menu (not loaded yet, or hidden).
-        Expanded(
-          child: Theme(
-            data: DsColors.withPageAccent(
-              Theme.of(context),
-              bare ? null : sections.where((s) => s.code == code).firstOrNull,
-            ),
-            child: widget.child,
-          ),
-        ),
-      ],
+    final page = _page(
+      context,
+      modules,
+      accent: bare ? null : sections.where((s) => s.code == code).firstOrNull,
+      drawer: drawer,
     );
     final body = Row(
       children: [
@@ -537,6 +429,139 @@ class _AppShellState extends ConsumerState<AppShell> {
       ),
     );
   }
+
+  /// What the shell does on the news of the server.
+  void _listen() {
+    // Keep cached data in sync with server pushes.
+    ref.listen(changesProvider, (_, next) => _onChange(next.value));
+    // Another `metaHash` (another build, other rights of this session): the
+    // metadata is read again with `ifNoneMatch`.
+    ref.listen(metaHashProvider, (_, next) => followMetaHash(ref, next.value));
+    ref.listen(serverChangesProvider, (_, next) => _onServerChange(next.value));
+    ref.listen(organizationsProvider, (_, next) {
+      // No open database: the login screen shows the databases or «Перший
+      // запуск».
+      final first = _uri.pathSegments.firstOrNull;
+      if (isNoBaseError(next.error) && first != 'help') {
+        context.go(AppRoutes.login);
+      }
+    });
+    ref.listen(
+      sectionsProvider,
+      (previous, next) => _onSections(previous?.value, next.value),
+    );
+  }
+
+  void _onChange(ChangeNotification? change) {
+    if (change == null) return;
+    if (change.entity == '*') {
+      // Drop every cache. If the database was reset or restored (another
+      // generation), start from «Головне». If this window's cursor is merely
+      // older than the cleanup of the feed (the poller's `action: RESET`,
+      // after the window slept), the database is the same, so the accountant
+      // stays where they are.
+      reloadClientState(ref);
+      if (change.action == 'RESET') return;
+      ref.read(sectionTrailProvider).clear();
+      // «Ця база» goes to Головна by itself after a restore or reset
+      if (_uri.path != AppRoutes.baseAdmin) {
+        context.go(AppRoutes.dashboard);
+      }
+      return;
+    }
+    if (change.isOrganization || change.isCatalog) {
+      ref.invalidate(organizationsProvider);
+    }
+    // The menu and every list reload themselves (reloadOnChanges).
+    if (change.isAccess) _accessChanged = true;
+  }
+
+  void _onServerChange(Object? change) {
+    // «Сервер міг змінитися»: a different build answers, or the server
+    // answers again after being unreachable; it may have been restarted,
+    // reset or updated in between. The metadata is reloaded only if its
+    // `metaHash` changed.
+    if (change == null) return;
+    followMetaHash(ref, ref.read(changePollerProvider).metaHash);
+    ref
+      ..invalidate(organizationsProvider)
+      ..invalidate(sectionsProvider)
+      ..invalidate(menuAccessProvider)
+      ..invalidate(serverPrefsProvider);
+    // Repeats the requests that failed meanwhile.
+    FailedRequests.instance.reload(
+      ProviderScope.containerOf(context, listen: false),
+    );
+    // A new version of ledgerd serves a new client.
+    unawaited(ref.read(clientUpdateProvider.notifier).check());
+  }
+
+  void _onSections(List<SectionInfo>? before, List<SectionInfo>? sections) {
+    // The menu that placed the open page: the one before this response
+    // (another organization, or «Показати всі розділи» turned off).
+    if (sections == null || before == null) return;
+    final access = _accessChanged;
+    _accessChanged = false;
+    final code = sectionOfLocation(_uri, before);
+    if (code == null || sections.any((s) => s.code == code)) return;
+    final hidden = before.where((s) => s.code == code).firstOrNull;
+    if (hidden != null && access) {
+      // A role change removed the section («Зміна прав під час роботи»). Only
+      // the section's own page is closed: an open form keeps what was typed
+      // and shows «Немає доступу» itself, and a journal or a report shows it
+      // when it reloads.
+      showInfoSnack(
+        context,
+        'У вас більше немає доступу до розділу «${hidden.label}»',
+      );
+      if (_uri.pathSegments.firstOrNull == 'section') {
+        context.go(AppRoutes.dashboard);
+      }
+    } else if (hidden != null) {
+      // The organization does not use the section of the open page.
+      context.go(AppRoutes.dashboard);
+      showInfoSnack(
+        context,
+        'Розділ «${hidden.label}» не використовується вибраною організацією',
+      );
+    }
+  }
+
+  /// The banners, the top bar and the page itself, with the accent of the
+  /// section [accent] of the menu.
+  Widget _page(
+    BuildContext context,
+    ShellContributions modules, {
+    required SectionInfo? accent,
+    required bool drawer,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      const ClientUpdateBanner(),
+      const NoRolesBanner(),
+      const DemoFillBanner(),
+      // The modules' banners (`shell.banner`), with what each says now.
+      for (final b in modules.banners)
+        KeyedSubtree(
+          key: ValueKey('shell-banner-${b.id}'),
+          child: Builder(builder: b.build),
+        ),
+      TopBar(
+        onOpenPalette: () => unawaited(_openPalette()),
+        onHelp: _openHelp,
+        onOpenMenu: drawer ? () => _drawer.currentState?.open() : null,
+      ),
+      // The accent of the page's section (`PageFrame` draws it under the
+      // title) in «chek chek»: the area of the menu section; none for a
+      // section missing from the menu (not loaded yet, or hidden).
+      Expanded(
+        child: Theme(
+          data: DsColors.withPageAccent(Theme.of(context), accent),
+          child: widget.child,
+        ),
+      ),
+    ],
+  );
 }
 
 /// The panel of business sections; collapses to icons below 1100 px unless

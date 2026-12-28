@@ -1,5 +1,7 @@
 // Module form commands (`DocumentTypeMeta.commands`): «Заповнити за
 // обліковими залишками» of an inventory count.
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
@@ -222,6 +224,37 @@ FakeRpc _rpc({bool withWarehouse = true}) => standardRpc()
   ..on('inventory.count.fill', (p) => _filled(asJsonMap(p['doc'])));
 
 void main() {
+  testWidgets('a row typed while the command fills the document stays, and '
+      'the message says so', (tester) async {
+    final answer = Completer<Object?>();
+    final rpc = standardRpc()
+      ..onValue('meta.documentTypes', [...documentTypes, _countMeta])
+      ..onValue('doc.get', _count())
+      ..on('doc.recalculate', (p) => asJsonMap(p['doc']))
+      ..on(_fill, (_) => answer.future);
+    final app = await pumpApp(tester, rpc, location: '/documents/$_countId');
+    final form = app.documentForm;
+
+    // The button turns while it waits, so the screen does not settle.
+    HarnessSettle.framesOnly();
+    await form.command(_fill).tap();
+    await form.addRowButton.tap();
+    await form.table('goods').typeInto(0, 'actualQty', '5');
+    await form.table('goods').enter();
+    answer.complete(_filled(_count()));
+    HarnessSettle.reset();
+    await tester.pumpAndSettle();
+
+    expect(form.table('goods').rowCount, 1);
+    final now = asJsonMap(rpc.lastParams('doc.recalculate')['doc']);
+    final goods = asJsonList(asJsonMap(now['tables'])['goods']);
+    expect(asJsonMap(goods.single)['actualQty'], startsWith('5'));
+    expect(
+      app.screen,
+      showsTextContaining('ви змінили: «Товари». Ваші значення залишено'),
+    );
+  });
+
   test('command metadata is parsed from meta.documentTypes', () {
     final meta = DocumentTypeMeta.fromJson(_countMeta);
     expect(meta.commands, hasLength(1));

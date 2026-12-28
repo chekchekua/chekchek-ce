@@ -2,154 +2,199 @@
 //! cost, 285 for the markup, 072 / 375 by row kind, the VAT of a conditional supply (п. 198.5 ПКУ)
 //! on flagged rows, `retail.stock`.
 
-use std::collections::BTreeMap;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, RegisterRecord};
 
-use engine::acc;
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref};
-use kernel::Rounding;
-
-use super::{LossKind, WriteoffHeader, off_lines};
+use super::excise::{self, LossExcise};
+use super::{LossKind, OffLine, WriteoffHeader, off_lines};
 use crate::documents::common::{s282, s285, store_field_name, store_of, with_qty_282};
+use crate::documents::shortage_vat::{ConditionalVat, ShortageGoods};
+use crate::model::catalogs::Store;
+use crate::model::excise::{ExciseGroup, LOSS_ITEM, TAX, side};
 use crate::model::items::{NATURAL_LOSS_ITEM, RECOVERY_ITEM, SHORTAGE_ITEM};
 use crate::model::policy::RetailPolicy;
-use crate::registers::stock_movement;
+use crate::registers::{RetailExciseRecord, stock_movement};
 
 /// The movements of a write-off.
 pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-    let h = WriteoffHeader::read(&doc.header)?;
-    let store = store_of(ctx, doc, h.store.store)?;
+    let header = WriteoffHeader::read(&doc.header)?;
+    let store = store_of(ctx, doc, header.store.store)?;
     store.require_sale_prices(store_field_name())?;
     let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
-    let natural = ctx.require_catalog_by_code(ExpenseItem::CODE, NATURAL_LOSS_ITEM)?;
-    let shortage = ctx.require_catalog_by_code(ExpenseItem::CODE, SHORTAGE_ITEM)?;
-    let recovery_item = ctx.require_catalog_by_code(IncomeItem::CODE, RECOVERY_ITEM)?;
-    // The flag of each row is set by its kind (`fill_marks`) or by the accountant.
-    let conditional_vat = ctx.is_vat_payer(&doc.org, doc.date)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-    // VAT rate → (base, VAT) of the conditional supply, for the `vat_events` of the consolidated
-    // tax invoice of type 13 (п. 198.5 ПКУ); keyed by rate code, in its order.
-    let mut conditional: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+    let writeoff = Writeoff {
+        items: LossItems::find(ctx)?,
+        doc,
+        store,
+        policy,
+    };
+    // The flag of each row is derived from its kind (`loss_kind::vat_mark`) or by the accountant.
+    let vat_payer = ctx.is_vat_payer(&doc.org, doc.date)?;
+    let mut vat = ConditionalVat::new(ctx, doc, writeoff.items.shortage)?;
+    let mut missing = ShortageGoods::new(ctx, doc, &writeoff.store)?;
+
     let mut set = MovementSet::new();
-    for l in off_lines(ctx, doc, &store, &policy)? {
+    let lines = off_lines(ctx, doc, &writeoff.store, &writeoff.policy)?;
+    for line in &lines {
+        writeoff.goods(line, &mut set);
+        writeoff.compensation(line, &mut set);
+        if !vat_payer {
+            continue;
+        }
+        // Every row leaves the shelf, in the order of the document, also without the flag.
+        let bought = missing.take(line.item, line.qty, line.cost)?;
+        if line.conditional && line.kind != LossKind::NaturalLoss {
+            let content = "ПДВ на нестачу (п. 198.5 ПКУ)";
+            vat.accrue(&missing.by_rate(line.item, bought)?, content, &mut set)?;
+        }
+    }
+    vat.events(&mut set);
+    writeoff.excise(ctx, &excise::of_lines(ctx, doc, &lines)?, &mut set)?;
+    Ok(set)
+}
+
+/// The items of expenses and income of a write-off.
+struct LossItems {
+    natural_loss: Ref<ExpenseItem>,
+    shortage: Ref<ExpenseItem>,
+    recovery: Ref<IncomeItem>,
+}
+
+impl LossItems {
+    fn find(ctx: &PostingCtx<'_>) -> Result<LossItems> {
+        let expense = |code| -> Result<Ref<ExpenseItem>> {
+            Ok(Ref::new(
+                ctx.require_catalog_by_code(ExpenseItem::CODE, code)?.id,
+            ))
+        };
+        let recovery = ctx.require_catalog_by_code(IncomeItem::CODE, RECOVERY_ITEM)?;
+        Ok(LossItems {
+            natural_loss: expense(NATURAL_LOSS_ITEM)?,
+            shortage: expense(SHORTAGE_ITEM)?,
+            recovery: Ref::new(recovery.id),
+        })
+    }
+}
+
+/// A write-off being posted.
+struct Writeoff<'a> {
+    doc: &'a Document,
+    store: Store,
+    policy: RetailPolicy,
+    items: LossItems,
+}
+
+impl Writeoff<'_> {
+    /// The goods leave 282: their cost to 947, their markup against 285.
+    fn goods(&self, line: &OffLine, set: &mut MovementSet) {
+        let (store, number) = (&self.store, &self.doc.number);
         let qty = if store.item_accounting {
-            l.qty
+            line.qty
         } else {
             Qty::ZERO
         };
-        let expense: Ref<ExpenseItem> = Ref::new(if l.kind == LossKind::NaturalLoss {
-            natural.id
-        } else {
-            shortage.id
-        });
-        let what = l.kind.label();
+        let expense = match line.kind {
+            LossKind::NaturalLoss => self.items.natural_loss,
+            LossKind::Unknown | LossKind::Culpable | LossKind::Spoilage => self.items.shortage,
+        };
         set.entry(with_qty_282(
             acc::entry(
                 acc::SHORTAGES_AND_SPOILAGE.with(Some(expense)),
-                s282(&store, l.item),
-                l.cost,
+                s282(store, line.item),
+                line.cost,
             )
-            .content(format!("{what}, {}", doc.number)),
-            &store,
+            .content(format!("{}, {number}", line.kind.label())),
+            store,
             qty,
             false,
         ));
         set.entry(
             acc::entry(
-                s285(&store, &policy, l.item),
-                s282(&store, l.item),
-                l.markup,
+                s285(store, &self.policy, line.item),
+                s282(store, line.item),
+                line.markup,
             )
-            .content(format!(
-                "Списання торгової націнки на нестачу, {}",
-                doc.number
-            )),
+            .content(format!("Списання торгової націнки на нестачу, {number}")),
         );
-        match (l.kind, l.person) {
+        set.movement(stock_movement(
+            store.warehouse,
+            line.item,
+            -1,
+            qty,
+            line.sale,
+        ));
+    }
+
+    /// The retail excise of beer and alcohol that count as sold (ПКУ пп. 14.1.212).
+    fn excise(
+        &self,
+        ctx: &PostingCtx<'_>,
+        lost: &[LossExcise],
+        set: &mut MovementSet,
+    ) -> Result<()> {
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let tax = ctx.require_catalog_by_code(Tax::CODE, TAX.code())?;
+        let budget = side(&ctx.chart()?, Ref::new(tax.id), self.store.warehouse);
+        let item = ctx.require_catalog_by_code(ExpenseItem::CODE, LOSS_ITEM)?;
+        let expense = acc::OTHER_OPERATING_EXPENSE_ITEMS.with(Some(Ref::new(item.id)));
+        for line in lost {
+            set.entry(
+                acc::entry(expense.clone(), budget.clone(), line.excise).content(format!(
+                    "Акцизний податок із зіпсованих і відсутніх товарів (пп. 14.1.212 ПКУ), {}",
+                    self.doc.number
+                )),
+            );
+            set.movement(
+                RetailExciseRecord {
+                    warehouse: Some(self.store.warehouse),
+                    group: Some(ExciseGroup::Lost),
+                    item: Some(line.item),
+                    base: line.base,
+                    excise: line.excise,
+                }
+                .movement(1),
+            );
+        }
+        Ok(())
+    }
+
+    /// Who compensates the loss: the culprit, or nobody yet.
+    fn compensation(&self, line: &OffLine, set: &mut MovementSet) {
+        let number = &self.doc.number;
+        match (line.kind, line.person) {
+            // П(С)БО 9 п. 27: «Суми нестач і втрат від псування цінностей до прийняття рішення про
+            // конкретних винуватців відображаються на позабалансових рахунках»; Положення № 879,
+            // розд. IV п. 4 абз. 5; МР № 2 п. 5.7. So the off-balance account 072 is used, for
+            // spoilage too.
             (LossKind::Unknown, _) | (LossKind::Spoilage, None) => {
-                // П(С)БО 9 п. 27: «Суми нестач і втрат від псування цінностей до прийняття рішення
-                // про конкретних винуватців відображаються на позабалансових рахунках»; Положення
-                // № 879, розд. IV п. 4 абз. 5; МР № 2 п. 5.7. So the off-balance account 072 is
-                // used, for spoilage too.
-                let what = if l.kind == LossKind::Spoilage {
+                let what = if line.kind == LossKind::Spoilage {
                     "Втрати від псування до встановлення винних"
                 } else {
                     "Нестача до встановлення винних"
                 };
                 set.entry(
-                    GlEntry::debit_only(acc::UNCOMPENSATED_SHORTAGES.code(), l.cost)
-                        .content(format!("{what}, {}", doc.number)),
+                    GlEntry::debit_only(acc::UNCOMPENSATED_SHORTAGES.code(), line.cost)
+                        .content(format!("{what}, {number}")),
                 );
             }
+            // The culprit is known: the amount to recover (КМУ № 116), no 072.
             (LossKind::Culpable | LossKind::Spoilage, Some(person)) => {
-                // The culprit is known: the amount to recover (КМУ № 116), no 072.
-                if l.recovery.is_positive() {
+                if line.recovery.is_positive() {
                     set.entry(
                         acc::entry(
                             acc::DAMAGES_RECEIVABLE.with(person),
-                            acc::WRITTEN_OFF_ASSETS_RECOVERED
-                                .with(Some(Ref::<IncomeItem>::new(recovery_item.id))),
-                            l.recovery,
+                            acc::WRITTEN_OFF_ASSETS_RECOVERED.with(Some(self.items.recovery)),
+                            line.recovery,
                         )
-                        .content(format!(
-                            "Збиток, що відшкодовує винна особа, {}",
-                            doc.number
-                        )),
+                        .content(format!("Збиток, що відшкодовує винна особа, {number}")),
                     );
                 }
             }
             (LossKind::Culpable, None) | (LossKind::NaturalLoss, _) => {}
         }
-        if conditional_vat && l.conditional && l.kind != LossKind::NaturalLoss {
-            let rate = match l.item {
-                Some(i) => engine::vat::item_rate_of(ctx, i, &rates)?,
-                // A row without an item: the basic rate on the date (the list `vat_rates`).
-                None => rates.standard()?,
-            };
-            if let Some(percent) = rates.percent(rate)
-                && !percent.is_zero()
-            {
-                // The row is marked as a conditional supply (п. 198.5 ПКУ): the liabilities of the
-                // event go to 641 (`engine::vat::liability`), and the consolidated tax invoice of
-                // type 13 books nothing, like a stock write-off. The VAT is calculated on the cost,
-                // to the kopeck (п. 4 абз. 2 Порядку № 1307).
-                let vat = l.cost.percent(percent, Rounding::Kopeck);
-                set.entry(engine::vat::liability::direct(
-                    acc::entry(
-                        acc::OTHER_OPERATING_EXPENSE_ITEMS
-                            .with(Some(Ref::<ExpenseItem>::new(shortage.id))),
-                        acc::TAX_LIABILITIES.with((
-                            None,
-                            None,
-                            engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
-                        )),
-                        vat,
-                    )
-                    .content(format!("ПДВ на нестачу (п. 198.5 ПКУ), {}", doc.number)),
-                    engine::vat::liability::vat_tax_id(ctx)?.as_deref(),
-                ));
-                let e = conditional
-                    .entry(rate)
-                    .or_insert((Amount::ZERO, Amount::ZERO));
-                e.0 += l.cost;
-                e.1 += vat;
-            }
-        }
-        set.movement(stock_movement(store.warehouse, l.item, -1, qty, l.sale));
     }
-    for (rate, (base, vat)) in conditional {
-        if vat.is_zero() {
-            continue;
-        }
-        set.movement(engine::vat::conditional::event(
-            &rates,
-            rate,
-            base,
-            vat,
-            &doc.doc_type,
-        ));
-    }
-    Ok(set)
 }

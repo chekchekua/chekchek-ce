@@ -1,0 +1,32 @@
+# The zone `engine.platform` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+engine/crates/engine/src/platform/analytics/doc.rs >100 1
+engine/crates/engine/src/platform/analytics/resolve.rs >100 1
+engine/crates/engine/src/platform/api/openrpc/generate.rs >100 1
+engine/crates/engine/src/platform/api/openrpc/prompt.rs >100 1
+engine/crates/engine/src/platform/api/rpc/usecases/catalog/new.rs >100 1
+engine/crates/engine/src/platform/api/target/mod.rs >100 2
+engine/crates/engine/src/platform/api/target/resolve.rs >100 1
+engine/crates/engine/src/platform/api/target/resolve.rs >200 1
+engine/crates/engine/src/platform/api/target/screens.rs >100 1
+engine/crates/engine/src/platform/app/builder.rs >100 1
+engine/crates/engine/src/platform/app/point.rs >100 1
+engine/crates/engine/src/platform/attachments.rs >100 1
+engine/crates/engine/src/platform/audit/export.rs >100 1
+engine/crates/engine/src/platform/document/mod.rs >100 1
+engine/crates/engine/src/platform/document/posting/lifecycle.rs >100 2
+engine/crates/engine/src/platform/document/posting/lifecycle.rs >200 1
+engine/crates/engine/src/platform/explain/reconcile.rs >100 1
+engine/crates/engine/src/platform/integrity/guarantees.rs >100 1
+engine/crates/engine/src/platform/integrity/ledger_match.rs >100 1
+engine/crates/engine/src/platform/ledger/analytics_read.rs >100 1
+engine/crates/engine/src/platform/ledger/journal.rs >100 2
+engine/crates/engine/src/platform/ledger/negative.rs >100 2
+engine/crates/engine/src/platform/ledger/norms.rs >100 1
+engine/crates/engine/src/platform/ledger/query/sql.rs >100 1
+engine/crates/engine/src/platform/ledger/registers.rs >100 3
+engine/crates/engine/src/platform/meta/choice/conditions.rs >100 1
+engine/crates/engine/src/platform/report/audit_journal.rs >100 1
+engine/crates/engine/src/platform/steps/mod.rs >100 1
+engine/crates/engine/src/platform/write_guard.rs >100 1

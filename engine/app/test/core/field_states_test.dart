@@ -125,6 +125,28 @@ void main() {
     });
   });
 
+  test('offeredWithin keeps only the values the card opened with, and the rest '
+      'of each state', () {
+    const opened = FieldStates({
+      'kind': FieldState(options: ['SALE', 'OTHER']),
+      'finKind': FieldState(options: ['LOAN_RECEIVED']),
+    });
+    const links = FieldStates({
+      'kind': FieldState(options: ['SALE', 'PURCHASE'], hint: 'Змінено'),
+      'finKind': FieldState.none,
+      'activity': FieldState.none,
+    });
+    final states = links.offeredWithin(opened);
+    expect(states.stateOf('kind').options, ['SALE']);
+    expect(states.stateOf('kind').hint, 'Змінено');
+    expect(states.stateOf('finKind').options, ['LOAN_RECEIVED']);
+    expect(states.stateOf('activity').options, isNull);
+    expect(links.offeredWithin(FieldStates.empty).stateOf('kind').options, [
+      'SALE',
+      'PURCHASE',
+    ]);
+  });
+
   group('FieldStates.viewOf (header / card)', () {
     test('the server hides, requires and locks a field', () {
       final states = FieldStates.fromJson({
@@ -214,6 +236,66 @@ void main() {
       final filing = stale.viewOf(_f('filing'), values);
       expect((filing.readOnly, filing.hint), (true, 'Декларацію подано'));
       expect(stale.viewOf(_f('kind'), values).options, ['SALE']);
+    });
+
+    test('the options with a condition follow it after an edit', () {
+      final group = _f('taxGroup', {
+        'kind': 'ENUM',
+        'enumValues': [
+          {
+            'value': 'MACHINES',
+            'label': 'Машини',
+            'when': {
+              'field': 'account',
+              'in': ['104'],
+            },
+          },
+          {
+            'value': 'COPYRIGHT',
+            'label': 'Авторське право',
+            'when': {
+              'field': 'account',
+              'in': ['125'],
+            },
+          },
+          {'value': 'OTHER', 'label': 'Інше'},
+          {'value': 'OFF', 'label': 'Не для цієї організації'},
+        ],
+      });
+      // The answer for account = 104; the profile of the organization leaves
+      // OFF out.
+      final fresh = FieldStates.fromJson({
+        'taxGroup': {
+          'options': ['MACHINES', 'OTHER'],
+        },
+      });
+      const edited = {'account': '125'};
+      expect(fresh.viewOf(group, edited).options, ['MACHINES', 'OTHER']);
+      // A value without a condition stays as the server said.
+      expect(fresh.outdated.viewOf(group, edited).options, [
+        'COPYRIGHT',
+        'OTHER',
+      ]);
+      expect(fresh.outdated.viewOf(group, const {}).options, ['OTHER']);
+      // No answer of the server (a form of a dialog): the conditions alone.
+      expect(FieldStates.unknown.viewOf(group, edited).options, [
+        'COPYRIGHT',
+        'OTHER',
+        'OFF',
+      ]);
+
+      // A column reads its condition from the row, then from the header.
+      final table = TableMeta(
+        name: 'assets',
+        label: 'Активи',
+        fields: [_f('account'), group],
+      );
+      expect(
+        fresh.outdated.viewOfCell(table, 0, group, const {
+          'account': '104',
+        }, edited).options,
+        ['COPYRIGHT', 'OTHER', 'OFF'],
+      );
     });
 
     test('without an answer of the server the conditions decide', () {

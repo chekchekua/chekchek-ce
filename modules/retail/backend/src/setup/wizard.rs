@@ -1,7 +1,7 @@
 //! The step `retail.defaults` of the wizard «Нове підприємство» (`org.create`).
 
-use engine::core_catalogs::OrganizationData;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::nonpayer::ensure_contract;
 

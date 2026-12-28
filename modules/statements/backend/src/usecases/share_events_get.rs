@@ -2,14 +2,14 @@
 //! (register `share_capital_events`) and the inputs of section IV of form 2 for `year`
 //! (П(С)БО 24 «Прибуток на акцію»).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::queries::store::{self, ShareEventRow, ShareSettings};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ShareEventsInput {
         org: ["required", "uuid"],
@@ -36,18 +36,18 @@ impl Query for ShareEventsGet {
     const DESCRIPTION: &'static str =
         "Події акціонерного капіталу і дані розділу IV форми № 2 (НП(С)БО 24)";
     const LABELS: &'static [(&'static str, &'static str)] = &[("year", "Рік")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ShareEventsInput;
     type Output = ShareEventsOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: ShareEventsInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<ShareEventsOutput> {
         super::require_legal_org(ctx, &input.org)?;
         let events = store::share_events(ctx, &input.org)?;

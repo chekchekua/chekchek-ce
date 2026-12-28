@@ -2,10 +2,11 @@
 //! ТЦК due and overdue (п. 34 Порядку № 1487), the reconciliations and the reservations.
 
 use chrono::NaiveDate;
-use engine::Severity;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportRowValues};
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::tck_notice::*;
@@ -17,7 +18,7 @@ use crate::hr::reports::common::{OnDateParams, read_params};
 /// A row of «Контроль військового обліку»: a check and its state. The rows of the
 /// reconciliations and the reservations come from [`crate::hr::queries::military::control_rows`]
 /// with the same keys.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq, Default)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq, Default)]
 pub struct MilitaryControlRow {
     #[column(label = "Перевірка")]
     pub check: String,
@@ -79,13 +80,14 @@ impl Report for MilitaryControl {
                 columns
             },
         );
+
         // Before 01.04.2014 the age limit of the reserve is not in force (it depended on the rank),
         // so the report says that instead of excluding anybody by age.
         if crate::hr::model::norms::keys::MILITARY_AGE_LIMIT
             .on(ctx, date)?
             .is_none()
         {
-            result.notice(engine::notice::Notice::new(
+            result.notice(Notice::new(
                 crate::hr::rules::notices::HrReportNotice::MilitaryAgeLimitUnknown,
                 crate::hr::model::norms::keys::MILITARY_AGE_LIMIT_BEFORE_2014,
             ));
@@ -153,6 +155,7 @@ impl Report for MilitaryControl {
                     .put(&STATE_LABEL, &label.to_string()),
             );
         }
+
         // reconciliations, deferrals and reservations
         result
             .rows

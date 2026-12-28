@@ -9,9 +9,12 @@
 //!   gone (НП(С)БО 9 п. 9: «Коригування надходження», ТЗВ ручною операцією);
 //! * [`card`] — the drill to «Картка складського обліку» that its module gives
 //!   ([`inventory.stock_card`]);
+//! * [`default_warehouse`]: the warehouse a new document of goods takes, and the places it never
+//!   takes ([`SpecialPlaces`]);
 //! * [`inventory.costing`] — the costing protocol: [`CostingRequest`] and its attributes, the
 //!   calculator code [`COSTING`], the port [`CostingProvider`] and the shared cost estimate of
 //!   document rows [`estimate_issues`];
+//! * [`late_costs`] — the purchase costs of goods entered after their sale, for a customer return;
 //! * [`retail`] — shops at sale prices (282/285) and their port [`RetailPricing`];
 //! * [`valued`] — the valued registers ([`ValuedRegister`]): `stock` and the registers of modules
 //!   whose issues the same provider values ([`ValuedLayout`]);
@@ -36,8 +39,12 @@
 pub mod accounts;
 pub mod batch_split;
 pub mod card;
+pub mod cost_steps;
 pub mod costing;
+pub mod default_warehouse;
 pub mod key;
+pub mod late_costs;
+pub mod method;
 pub mod movement;
 pub mod register;
 pub mod retail;
@@ -62,7 +69,11 @@ pub use costing::{
     negative_cover_row_warnings, negative_cover_warnings, open_shortages, stock_moment,
     with_off_balance,
 };
+pub use default_warehouse::{
+    SpecialPlace, SpecialPlaces, WarehouseSide, default_warehouse, default_warehouse_of,
+};
 pub use key::StockKey;
+pub use method::{ItemMethods, method_of};
 pub use movement::StockMove;
 pub use register::{MovesStock, STOCK};
 pub use retail::{
@@ -72,9 +83,11 @@ pub use retail::{
 pub use store::{EntryRow, Layouts, MovRow, lot_attrs, stock_subs};
 pub use target::{
     CostTarget, FIXED, FixedAttr, FixedSpec, LessAttr, LessSpec, PlaceAttr, ReceiveAttr,
-    ReceiveSpec, cost_target, place_key,
+    ReceiveSpec, SplitAttr, SplitPart, SplitSpec, cost_target, place_key,
 };
-pub use valuation::{GlSide, Input, LESS, Less, RECEIVE_AS, StockPlace, Valuation, ValueExt};
+pub use valuation::{
+    GlSide, Input, LESS, Less, Part, RECEIVE_AS, SPLIT_INTO, StockPlace, Valuation, ValueExt,
+};
 pub use valued::{
     STOCK_VALUED, ValuedLayout, ValuedRegister, ValuedRegisters, valued_register, valued_registers,
 };

@@ -10,17 +10,18 @@
 //! ```
 //!
 //! The accounts of goods and services (281, 902, 702, 703) do not belong to trade: they are in the
-//! core section `item_accounts` (`engine::stock::goods_accounts`), shared by every goods document
-//! (trade, inventory, production, fuel). The settlement accounts (361/362, 631/632, 681, 371) are
-//! in the `settlement_accounts` section of the core settlements service
-//! (`engine::settlements::SettlementAccounts`), shared by trade, cash, assets and the calculator
+//! core section `item_accounts` (`module_sdk_ledger::stock::goods_accounts`), shared by every goods
+//! document (trade, inventory, production, fuel). The settlement accounts (361/362, 631/632, 681,
+//! 371) are in the `settlement_accounts` section of the core settlements service
+//! (`module_sdk_ledger::settlements::SettlementAccounts`), shared by trade, cash, assets and the
+//! calculator
 //! `settlement_split`; [`TradeAccounts::settlements`] carries them.
 
-use engine::app::Policy;
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::settlements::{SettlementAccounts, Side};
-use engine::typed::{Account, DocFields, FieldSet, PostingAccount};
+use module_sdk_ledger::app::Policy;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{SettlementAccounts, Side};
+use module_sdk_ledger::typed::{Account, DocFields, FieldSet, PostingAccount};
 
 /// Policy section holding account overrides.
 pub const POLICY_KEY: &str = TradeAccountsOptions::KEY;
@@ -33,15 +34,15 @@ pub const SECTION_NO: u16 = 19;
 pub const SECTION_LABEL: &str = "Рахунки торгівлі";
 
 /// Deductions from revenue: customer returns (704, the default of the chart).
-const SALES_RETURNS: &str = engine::acc::REVENUE_DEDUCTIONS.code();
+const SALES_RETURNS: &str = module_sdk_ledger::acc::REVENUE_DEDUCTIONS.code();
 /// Unconfirmed tax liabilities (643).
-const VAT_LIABILITY: &str = engine::acc::TAX_LIABILITIES.code();
+const VAT_LIABILITY: &str = module_sdk_ledger::acc::TAX_LIABILITIES.code();
 /// Unconfirmed tax credit (644).
-const VAT_CREDIT: &str = engine::acc::TAX_CREDIT.code();
+const VAT_CREDIT: &str = module_sdk_ledger::acc::TAX_CREDIT.code();
 /// Other operating income (719).
-const OTHER_INCOME: &str = engine::acc::OTHER_OPERATING_INCOME_ITEMS.code();
+const OTHER_INCOME: &str = module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code();
 /// Other operating expenses (949).
-const OTHER_EXPENSE: &str = engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
+const OTHER_EXPENSE: &str = module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
 
 /// Accounts of trade postings (all leaf accounts of the chart): the options of
 /// [`TradeAccountsOptions`] with the defaults of the chart, the settlement accounts and the stock
@@ -125,7 +126,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 }
 
 /// The account that an option names; if blank, the chart account that the option defaults to.
-fn account_or(account: Option<PostingAccount>, default: engine::acc::AnyAccount) -> Account {
+fn account_or(
+    account: Option<PostingAccount>,
+    default: module_sdk_ledger::acc::AnyAccount,
+) -> Account {
     account.map_or_else(|| default.account(), |a| a.0)
 }
 
@@ -133,13 +137,13 @@ impl Default for TradeAccounts {
     /// The chart's accounts (for a policy that names none).
     fn default() -> Self {
         TradeAccounts {
-            sales_returns: engine::acc::REVENUE_DEDUCTIONS.account(),
-            vat_liability: engine::acc::TAX_LIABILITIES.account(),
-            vat_credit: engine::acc::TAX_CREDIT.account(),
-            other_income: engine::acc::OTHER_OPERATING_INCOME_ITEMS.account(),
-            other_expense: engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+            sales_returns: module_sdk_ledger::acc::REVENUE_DEDUCTIONS.account(),
+            vat_liability: module_sdk_ledger::acc::TAX_LIABILITIES.account(),
+            vat_credit: module_sdk_ledger::acc::TAX_CREDIT.account(),
+            other_income: module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.account(),
+            other_expense: module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
             settlements: SettlementAccounts::default(),
-            goods_stock: engine::acc::GOODS_IN_WAREHOUSE.account(),
+            goods_stock: module_sdk_ledger::acc::GOODS_IN_WAREHOUSE.account(),
         }
     }
 }
@@ -151,22 +155,30 @@ impl TradeAccounts {
     pub fn from_policy(policy: &AccountingPolicy) -> Result<Self> {
         let o = policy.section::<TradeAccountsOptions>()?;
         Ok(TradeAccounts {
-            sales_returns: account_or(o.sales_returns, engine::acc::REVENUE_DEDUCTIONS.any()),
-            vat_liability: account_or(o.vat_liability, engine::acc::TAX_LIABILITIES.any()),
-            vat_credit: account_or(o.vat_credit, engine::acc::TAX_CREDIT.any()),
+            sales_returns: account_or(
+                o.sales_returns,
+                module_sdk_ledger::acc::REVENUE_DEDUCTIONS.any(),
+            ),
+            vat_liability: account_or(
+                o.vat_liability,
+                module_sdk_ledger::acc::TAX_LIABILITIES.any(),
+            ),
+            vat_credit: account_or(o.vat_credit, module_sdk_ledger::acc::TAX_CREDIT.any()),
             other_income: account_or(
                 o.other_income,
-                engine::acc::OTHER_OPERATING_INCOME_ITEMS.any(),
+                module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.any(),
             ),
             other_expense: account_or(
                 o.other_expense,
-                engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.any(),
+                module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.any(),
             ),
             settlements: SettlementAccounts::from_policy(policy)?,
-            goods_stock: engine::stock::goods_accounts(policy)?.stock.map_or_else(
-                || engine::acc::GOODS_IN_WAREHOUSE.account(),
-                engine::stock::StockAccount::into_account,
-            ),
+            goods_stock: module_sdk_ledger::stock::goods_accounts(policy)?
+                .stock
+                .map_or_else(
+                    || module_sdk_ledger::acc::GOODS_IN_WAREHOUSE.account(),
+                    module_sdk_ledger::stock::StockAccount::into_account,
+                ),
         })
     }
 
@@ -282,7 +294,7 @@ mod tests {
             "361"
         );
         let policy = policy_with(
-            engine::settlements::accounts::POLICY_KEY,
+            module_sdk_ledger::settlements::accounts::POLICY_KEY,
             accounts(&[("customers", "3611")]),
         );
         assert_eq!(

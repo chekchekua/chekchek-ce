@@ -6,12 +6,12 @@
 
 use std::marker::PhantomData;
 
-use engine::extension::{Checks, Draft, Extension, Phase, Read};
-use engine::prelude::*;
-use engine::typed::{ByCap, CapKind, NoFields, NoTables};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Phase, Read};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{ByCap, CapKind, NoFields, NoTables};
 
 /// Adds the notices of `rows` to `out` (their paths are those of the header of the receipt).
-fn warn<E: Extension>(out: &mut Checks<E>, rows: Vec<engine::notice::Notice>) {
+fn warn<E: Extension>(out: &mut Checks<E>, rows: Vec<module_sdk_ledger::notice::Notice>) {
     for n in rows {
         out.notice(n);
     }
@@ -55,7 +55,7 @@ impl<C: CapKind> Extension for OutsideRegisterWarning<C> {
     type Tables = NoTables;
 
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

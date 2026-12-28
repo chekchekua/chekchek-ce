@@ -22,15 +22,16 @@
 //! is split because its parts (the tax invoices, the ЄРПН, the payroll) and its closing take
 //! seconds each. A call does at least one part: a part is not divided further.
 //!
-//! Which parts run where is `engine::demo::DemoPart::runs`: a story Month part that is not
-//! multi-year runs only in the months of the story. With the volume off this driver is not used:
-//! the story runs month by month by itself.
+//! Which parts run where is `module_sdk_ledger::demo::DemoPart::runs`: a story Month part that is
+//! not multi-year runs only in the months of the story. With the volume off this driver is not
+//! used: the story runs month by month by itself.
 
 use std::time::{Duration, Instant};
 
 use chrono::Datelike;
-use engine::demo::{Cursor, Demo, Slot};
-use engine::prelude::*;
+use module_sdk_ledger::closing::after_update;
+use module_sdk_ledger::demo::{Cursor, Demo, Slot};
+use module_sdk_ledger::prelude::*;
 
 /// How much of the calendar one call seeds (`demo.seed` / `demo.extend`). Every bound that is set
 /// applies; with none, it seeds up to the cutoff.
@@ -199,22 +200,21 @@ fn run_counted(demo: &mut Demo<'_, '_>, limit: Limit, ran: &mut Ran) -> Result<b
 /// indexation of the payroll) or changes the steps of the closing makes them «потребує
 /// перезакриття», and closing the next month is rejected: «спершу перезакрийте …». The seeding does
 /// what the accountant would, with the same chain that the server runs after an upgrade
-/// (`closing.afterUpdate.step`, `engine::closing::after_update`): a month whose closing comes out
-/// the same is kept, otherwise it reopens the months from the last closed one back to the first
-/// such month and closes them again in order, a month per step (a closing takes seconds on a full
-/// database, so the budget of a call holds: the next call continues). `all: true` takes every
+/// (`closing.afterUpdate.step`, `module_sdk_ledger::closing::after_update`): a month whose closing
+/// comes out the same is kept, otherwise it reopens the months from the last closed one back to the
+/// first such month and closes them again in order, a month per step (a closing takes seconds on a
+/// full database, so the budget of a call holds: the next call continues). `all: true` takes every
 /// closed month from the first whose norm changed, whatever else changed, because «Дозаповнити
 /// демо-дані» is the accountant's own request. A chain that the server began is continued the same
-/// way. While a chain runs, the session keeps [`engine::demo::RECLOSING`] (the seeding is not
-/// complete). Returns `false` if the budget is spent before the months are closed again.
+/// way. While a chain runs, the session keeps [`module_sdk_ledger::demo::RECLOSING`] (the seeding
+/// is not complete). Returns `false` if the budget is spent before the months are closed again.
 fn reclose(demo: &mut Demo<'_, '_>, ran: &mut Ran, gate: &Gate) -> Result<bool> {
     let org = demo.org;
     // If there is nothing to close again and no chain, this is not a step of the call (a later step
     // of a task looks for nothing new, `Limit::continued`).
-    if demo.get(engine::demo::RECLOSING).is_none()
-        && !engine::closing::after_update::running(&demo.ctx.read(), &org)?
-        && (gate.limit.continued
-            || !engine::closing::after_update::pending(&demo.ctx.read(), &org)?)
+    if demo.get(module_sdk_ledger::demo::RECLOSING).is_none()
+        && !after_update::running(&demo.ctx.read(), &org)?
+        && (gate.limit.continued || !after_update::pending(&demo.ctx.read(), &org)?)
     {
         return Ok(true);
     }
@@ -228,10 +228,10 @@ fn reclose(demo: &mut Demo<'_, '_>, ran: &mut Ran, gate: &Gate) -> Result<bool> 
         match r["did"].as_str() {
             // KEPT: the closing of the month came out the same, the next stale month may follow
             Some("REOPENED" | "CLOSED" | "KEPT") if r["more"] == json!(true) => {
-                demo.put(engine::demo::RECLOSING, &r["period"])?;
+                demo.put(module_sdk_ledger::demo::RECLOSING, &r["period"])?;
             }
             Some("NOTHING" | "REOPENED" | "CLOSED") => {
-                demo.take(engine::demo::RECLOSING);
+                demo.take(module_sdk_ledger::demo::RECLOSING);
                 return Ok(true);
             }
             _ => {
@@ -250,7 +250,7 @@ pub(crate) fn close_year(demo: &mut Demo<'_, '_>, year: i32) -> Result<()> {
     let org = demo.org;
     let closing = demo.call("closing.year.close", crate::rpc::org_year(org, year)?)?;
     if closing["closed"] != json!(true) {
-        let reason = engine::demo::failure_text(demo.ctx.app(), &closing)?;
+        let reason = module_sdk_ledger::demo::failure_text(demo.ctx.app(), &closing)?;
         return Err(Error::business(format!("Демо-дані не створено: {reason}")));
     }
     Ok(())

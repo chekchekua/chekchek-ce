@@ -5,7 +5,7 @@
 //! (`help.rs`).
 
 use base64::Engine as _;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use rust_xlsxwriter::{Format, Note, Workbook};
 
 use crate::dict::dict;
@@ -20,7 +20,7 @@ pub const CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.sp
 pub struct TemplateFile {
     pub file_name: String,
     pub content_type: String,
-    #[schemars(with = "engine::usecase::refs::File")]
+    #[schemars(with = "module_sdk_ledger::usecase::refs::File")]
     pub base64: String,
 }
 
@@ -38,7 +38,8 @@ pub fn workbook(kinds: &[String]) -> Result<TemplateFile> {
         let ws = wb.add_worksheet();
         ws.set_name(def.label.chars().take(31).collect::<String>())
             .map_err(err)?;
-        for (col, (field_code, field)) in def.fields.iter().enumerate() {
+        let fields = def.fields.iter().filter(|(_, field)| field.template);
+        for (col, (field_code, field)) in fields.enumerate() {
             let col = u16::try_from(col).map_err(|e| Error::internal(e.to_string()))?;
             let header = field
                 .headers
@@ -97,7 +98,8 @@ mod tests {
             .decode(&v.base64)
             .unwrap();
         let mut zip =
-            engine::platform::zip::read_zip(&bytes, engine::platform::zip::Limits::XLSX).unwrap();
+            module_sdk_ledger::files::read_zip(&bytes, module_sdk_ledger::files::Limits::XLSX)
+                .unwrap();
         let xml = String::from_utf8(zip.part("xl/comments1.xml").unwrap().unwrap()).unwrap();
         assert!(
             xml.contains("Обов&apos;язкова") || xml.contains("Обов'язкова"),

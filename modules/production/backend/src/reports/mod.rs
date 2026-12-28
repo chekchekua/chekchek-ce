@@ -30,14 +30,19 @@ pub use production_cost_sheet::{COST_SHEET, CostSheet};
 pub use production_output_report::OutputReport;
 pub use wip_statement::WipStatement;
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
-use engine::kinds::{Division, Item, Organization};
-use engine::prelude::*;
-use engine::typed::{Ref, ReportParams};
+use module_sdk_ledger::closing::recorded_closed_months;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Division, Item, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, ReportParams};
 use serde::Serialize;
 
 use crate::domain::calc::Sub;
 use crate::model::fields;
+use crate::registers::CalcRecord;
 
 /// Registers the reports with their print forms.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -61,7 +66,7 @@ pub(crate) struct MonthParams {
     pub period: Period,
 }
 
-/// The `{org, from, to}` parameters of period reports (`engine::report::period_params`).
+/// The `{org, from, to}` parameters of period reports (`module_sdk_ledger::report::period_params`).
 #[derive(ReportParams, Debug, Clone, PartialEq)]
 pub(crate) struct RangeParams {
     #[field(label = "Організація")]
@@ -73,7 +78,8 @@ pub(crate) struct RangeParams {
 }
 
 impl RangeParams {
-    /// `from`–`to`: an error when the period starts after it ends (`engine::report::Params::range`).
+    /// `from`–`to`: an error when the period starts after it ends
+    /// (`module_sdk_ledger::report::Params::range`).
     pub fn range(&self) -> Result<(NaiveDate, NaiveDate)> {
         if self.from > self.to {
             return Err(Error::field(
@@ -120,6 +126,26 @@ pub(crate) fn matches<T>(filter: &Option<Ref<T>>, value: &Sub) -> bool {
     }
 }
 
+/// The closed months of the range: those with the calculation that the level steps write, and those
+/// closed without one (an output without costs and without a planned cost has nothing to calculate).
+pub(crate) fn closed_months(
+    ctx: &ReadCtx<'_>,
+    org: Id,
+    from: Date,
+    to: Date,
+) -> Result<BTreeSet<Period>> {
+    let calculated = ctx.movements(
+        &MovementQuery::new(CalcRecord::CODE, org)
+            .after(MomentBound::start_of_day(Period::of(from).first_day()))
+            .through(MomentBound::end_of_day(Period::of(to).last_day())),
+    )?;
+    let calculated = calculated.iter().map(|m| Period::of(m.moment.date));
+    let range = Period::of(from)..=Period::of(to);
+    let closed = recorded_closed_months(ctx, &org)?;
+    let closed = closed.into_iter().filter(|month| range.contains(month));
+    Ok(calculated.chain(closed).collect())
+}
+
 /// The parameters of the account card (`account_card`) that a drill-down opens: the range and the
 /// subconto filters `sub1…3`.
 #[derive(Serialize)]
@@ -137,7 +163,7 @@ struct CardParams<'a> {
 }
 
 /// Drill to the card of an account with subconto filters for a range.
-pub(crate) fn card(org: &Id, from: Date, to: Date, account: &str, subs: &[&Sub]) -> Drill {
+pub(crate) fn card(org: &Id, from: Date, to: Date, account: &str, subs: &[&Sub]) -> Result<Drill> {
     let sub = |i: usize| subs.get(i).and_then(|s| s.as_deref());
     let params = CardParams {
         org,
@@ -148,15 +174,30 @@ pub(crate) fn card(org: &Id, from: Date, to: Date, account: &str, subs: &[&Sub])
         sub2: sub(1),
         sub3: sub(2),
     };
-    Drill::report(
-        "account_card",
-        // saturate: a structure of ids, dates and texts always serializes
-        serde_json::to_value(params).unwrap_or(Value::Null),
+    Ok(Drill::report("account_card", serde_json::to_value(params)?))
+}
+
+/// «12,50 %»: the `part` against the `whole`, blank against a zero whole.
+pub(crate) fn percent(part: impl Into<Exact>, whole: impl Into<Exact>) -> String {
+    let hundredfold = part.into() * Exact::from(Qty::from_int(100));
+    // A zero plan or norm has no percent of deviation.
+    let Some(percent) = hundredfold.checked_div(whole.into()) else {
+        return String::new();
+    };
+    format!(
+        "{} %",
+        ::module_sdk_ledger::print::format::decimal(
+            percent
+                .decimal()
+                .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING),
+            2,
+            2
+        )
     )
 }
 
 /// The name of a subconto value, or the given placeholder if the value is empty.
-pub(crate) fn name_of(names: &engine::Names<'_>, v: &Sub, empty: &str) -> String {
+pub(crate) fn name_of(names: &module_sdk_ledger::Names<'_>, v: &Sub, empty: &str) -> String {
     match v {
         Some(s) => names.get(s),
         None => empty.to_string(),

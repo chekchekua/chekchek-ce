@@ -43,61 +43,71 @@ mod dates;
 mod due;
 mod invariants;
 mod model;
+mod moved_benefit;
 pub(crate) mod pay;
 mod refusal;
 pub mod register;
+mod settlements;
 
-use engine::meta::Condition;
-use std::collections::{BTreeMap, HashMap};
+use module_sdk_ledger::explain::Subject;
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kernel::Valued;
+use module_sdk_ledger::kernel::trace::{Cell, Source, TraceTable, Unit, Value};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::xml::{ReportPeriod, journal, registry};
+use std::collections::BTreeMap;
 
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::rules::notices::PayrollDocNotice as N;
 
 use crate::domain::text::fmt_amount;
-use crate::hr::Dismissal;
-use crate::hr::Employee;
-use crate::hr::Vacation;
-use crate::payroll::calc::{ACCRUAL_DOC, T_TAXES, accrual_rows, doc_period};
-use crate::payroll::documents::gph_act::GPH_ACT;
-use crate::payroll::documents::gph_act::GphAct;
-use crate::payroll::documents::gph_act::GphActHeader;
-use crate::payroll::documents::gph_act::advance as gph_advance;
+use crate::hr::{Dismissal, Employee, Vacation};
+use crate::payroll::calc::{ACCRUAL_DOC, T_TAXES, accrual_rows, doc_period, vacation_storno};
+use crate::payroll::documents::gph_act::{GPH_ACT, GphAct, GphActHeader};
 use crate::payroll::documents::payroll_accrual::PayrollAccrual;
 use crate::payroll::documents::payroll_accrual::model::TaxLine;
 use crate::payroll::documents::posting::{SubValues, entry, seeded};
 use crate::payroll::documents::salary_advance::SalaryAdvance;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
 use crate::payroll::model::catalogs::gph_contract::{GphContract, GphContractData};
-use crate::payroll::registers::payroll_settlements::{EmployeeSettlementMove, push};
+use crate::payroll::registers::payroll_settlements::push;
 use crate::payroll::registers::payroll_taxes::tax::{MILITARY_LEVY_ITEM, PDFO_ITEM};
-use acts::acts_of;
 pub(crate) use acts::{Paid, Settled, paid_by_acts};
 use due::{Filled, Net, Opening, Owed, PaidBy};
-use engine::acc;
-use engine::cash::{BankAccountData, CashDeskData, CashMove, HolderKind, HolderRef, MoneyNature};
-use engine::document::Phase;
-use engine::document::fill::{self, FilledTable, Generated, RowKey};
-use engine::explain::Explain;
-use engine::kinds::{self, BankAccount, CashDesk, CashFlowItem};
-use engine::links::Pays;
-use engine::typed::{
+pub use model::{PaymentAccount, PaymentMethod, SETTLEMENT_ACCOUNTS, SalaryPaymentTotals};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::cash::{
+    BankAccountData, CashDeskData, CashMove, HolderKind, HolderRef, MoneyNature,
+};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::document::{
+    fill,
+    fill::{FilledTable, Generated, RowKey},
+};
+use module_sdk_ledger::explain::Explain;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocFields, DocTables, FieldSet, Kind, Link, Ref, TableId, TypedRow,
 };
-use kernel::CurAmount;
-pub use model::{PaymentAccount, PaymentMethod, SETTLEMENT_ACCOUNTS, SalaryPaymentTotals};
+use module_sdk_ledger::{
+    kinds,
+    kinds::{BankAccount, CashDesk, CashFlowItem},
+};
 use refusal::{NOTHING_TO_PAY, before_accrual, fill_check, month_of, nothing_to_pay, start_after};
+use settlements::{accruals_of, month_accruals, overpayment_warnings, settlements_of_month};
 
 /// The wage settlement accounts (661, 663) whose net a payment pays.
 const WAGE_ACCOUNTS: &[&str] = &[acc::WAGES.code(), acc::OTHER_EMPLOYEE_PAYMENTS.code()];
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Виплата зарплати».
     pub SalaryPayment = "payroll.salary_payment"
 );
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     SalaryPayment => header = SalaryPaymentHeader, tables = SalaryPaymentTables, totals = SalaryPaymentTotals
 );
 
@@ -215,13 +225,28 @@ impl DocumentType for SalaryPaymentType {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
-        if let Ok(item) = ctx.require_catalog_by_code(engine::kinds::CashFlowItem::CODE, "salary") {
+        if let Ok(item) =
+            ctx.require_catalog_by_code(module_sdk_ledger::kinds::CashFlowItem::CODE, "salary")
+        {
             doc.header
                 .write(SalaryPaymentHeader::F.cash_flow_item, Ref::new(item.id));
+        }
+        // The wages leave the same account as any other payment, until the accountant chooses another
+        // (the account of the sickness fund). «Каса» is filled when it is the only one.
+        let main = module_sdk_ledger::cash::main_holder(
+            ctx,
+            HolderKind::Bank,
+            &doc.org,
+            doc.date,
+            Some(Currency::UAH),
+        )?;
+        if let Some(account) = main {
+            doc.header
+                .write(SalaryPaymentHeader::F.bank_account, Ref::new(account));
         }
         // Filling «на підставі» an accrual document or an act is done by the typed factories
         // `impl FromBasis<…> for SalaryPayment` ([`fill_based_on`]), which the platform runs after
@@ -243,7 +268,11 @@ impl DocumentType for SalaryPaymentType {
         Some(FILL)
     }
 
-    fn fill_check(&self, ctx: &dyn engine::InteractiveReads, doc: &Document) -> Result<()> {
+    fn fill_check(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &Document,
+    ) -> Result<()> {
         fill_check(ctx, doc)
     }
 
@@ -255,14 +284,18 @@ impl DocumentType for SalaryPaymentType {
     /// ([`advance_row::follow_changes`]).
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
         advance_row::follow_changes(ctx, doc, changed)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // Fills the taxes of an advance entered without them (a new document; a posted one keeps
         // what it withheld, and the form recomputes them on a change, `advance_row`).
         if !doc.is_posted() {
@@ -287,22 +320,19 @@ impl DocumentType for SalaryPaymentType {
             let ex = ctx.explain();
             let mut c = ex.calc();
             let table = c.table(|| {
-                let mut t = kernel::trace::TraceTable::new(T_PAYMENTS)
-                    .column("row", kernel::trace::Unit::Count)
-                    .column("amount", kernel::trace::Unit::Money);
+                let mut t = TraceTable::new(T_PAYMENTS)
+                    .column("row", Unit::Count)
+                    .column("amount", Unit::Money);
                 for (row, amount) in &amounts {
-                    t.push_row([
-                        kernel::trace::Cell::from(*row),
-                        kernel::trace::Cell::from(*amount),
-                    ]);
+                    t.push_row([Cell::from(*row), Cell::from(*amount)]);
                 }
                 t
             });
             let sum = c
-                .column_sum(&table, "amount", kernel::trace::Value::money(total))
-                .unwrap_or_else(|| c.amount("total", total, kernel::trace::Source::Input));
+                .column_sum(&table, "amount", Value::money(total))
+                .unwrap_or_else(|| c.amount("total", total, Source::Input));
             ex.put(
-                || engine::explain::Subject::total("total"),
+                || Subject::total("total"),
                 c.finish(crate::payroll::explain::payments::PAYMENT_TOTAL, &sum),
             );
         }
@@ -311,7 +341,7 @@ impl DocumentType for SalaryPaymentType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -357,7 +387,7 @@ impl DocumentType for SalaryPaymentType {
 /// The settlements of a month read every accrual document of it, so they load the kinds once, not
 /// the whole payroll environment of the organization (`Env::load`) per document.
 fn accrual_nets(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     kinds: &Kinds,
     src: &Document,
     p: Period,
@@ -365,7 +395,7 @@ fn accrual_nets(
 ) -> Result<Vec<Net>> {
     {
         let rows = accrual_rows(src, p)?;
-        let month_rates = crate::payroll::model::rates::Rates::of_month(ctx, &src.org, p)?;
+        let month_rates = crate::payroll::model::rates::StaffRates::of_month(ctx, &src.org, p)?;
         let mut payments = Vec::new();
         for (k, t) in src.rows(T_TAXES).iter().enumerate() {
             let employee = t.read_req(TaxLine::F.employee)?.id();
@@ -381,19 +411,21 @@ fn accrual_nets(
             // saturate: a field of the document or of its row: a blank or malformed value reads as
             // not entered; the typed check of the document reports a malformed one
             let mut deductions = t.read(TaxLine::F.deductions)?.unwrap_or_default();
-            let diia = crate::payroll::calc::taxes::diia_split_rates(
-                &month_rates,
-                &Employee::load(ctx, &employee)?,
-            );
+            let emp = Employee::load(ctx, &employee)?;
+            let diia = crate::payroll::calc::taxes::diia_split_rates(&*month_rates.of(&emp)?, &emp);
             for (account, gross, pdfo, ml) in crate::payroll::calc::taxes::settlement_split(
                 kinds, &rows, &employee, pdfo, ml, diia,
-            ) {
-                let withheld = if account == engine::acc::WAGES.code() {
+            )? {
+                let withheld = if account == module_sdk_ledger::acc::WAGES.code() {
                     std::mem::replace(&mut deductions, Amount::ZERO)
                 } else {
                     Amount::ZERO
                 };
-                let net = Net::new(src, k, t, employee, account, gross, pdfo, ml, withheld)?;
+                let wages = account == module_sdk_ledger::acc::WAGES.code();
+                let mut net = Net::new(src, k, t, employee, account, gross, pdfo, ml, withheld)?;
+                if wages {
+                    net = net.with_storno_unwithheld(storno_unwithheld(&rows, &employee, t)?);
+                }
                 if net.net.is_positive() || (signed && !net.net.is_zero()) {
                     payments.push(net);
                 }
@@ -401,6 +433,28 @@ fn accrual_nets(
         }
         Ok(payments)
     }
+}
+
+/// The part of the storno of a vacation granted in advance that the payroll row `t` pays to the
+/// employee all the same: «До виплати» above the net of the row (the limit of the deductions, ч. 1
+/// ст. 128 КЗпП).
+fn storno_unwithheld(
+    rows: &[crate::payroll::calc::AccrualRow],
+    employee: &Id,
+    t: &Row,
+) -> Result<Amount> {
+    if !rows
+        .iter()
+        .any(|r| r.employee == *employee && vacation_storno::is_storno(r))
+    {
+        return Ok(Amount::ZERO);
+    }
+    let f = TaxLine::F;
+    let net = t.read_or_default(f.accrued)?
+        - t.read_or_default(f.pdfo)?
+        - t.read_or_default(f.military_levy)?
+        - t.read_or_default(f.deductions)?;
+    Ok((t.read_or_default(f.to_pay)? - net).max_of(Amount::ZERO))
 }
 
 /// The filled values of a payment (`DocumentType::explain_filled`): the rows of the source it was
@@ -435,156 +489,180 @@ fn explain_filled(ctx: &ReadCtx<'_>, doc: &Document) -> Result<()> {
 }
 
 fn post_payment(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-    {
-        let chart = ctx.chart()?;
-        let h = SalaryPaymentHeader::F;
-        // A blank method means the bank (the field has its default).
-        // saturate: a field of the document or of its row: a blank or malformed value reads as not
-        // entered; the typed check of the document reports a malformed one
-        let method = doc.header.read(h.method)?.unwrap_or(PaymentMethod::Bank);
-        let cash = method == PaymentMethod::Cash;
-        let (kind, holder, credit) = match method {
-            PaymentMethod::Cash => (
-                HolderKind::Cash,
-                doc.header.read_req(h.cash_desk)?.id(),
-                acc::CASH_UAH.code(),
-            ),
-            PaymentMethod::Bank => (
-                HolderKind::Bank,
-                doc.header.read_req(h.bank_account)?.id(),
-                acc::BANK_UAH.code(),
-            ),
+    let chart = ctx.chart()?;
+    let h = SalaryPaymentHeader::F;
+    // A blank method means the bank (the field has its default).
+    // saturate: a field of the document or of its row: a blank or malformed value reads as not
+    // entered; the typed check of the document reports a malformed one
+    let method = doc.header.read(h.method)?.unwrap_or(PaymentMethod::Bank);
+    let cash = method == PaymentMethod::Cash;
+    let (kind, holder, credit) = paid_from(ctx, doc, method)?;
+    let cfi = match doc.header.read(h.cash_flow_item)? {
+        Some(r) => r.id(),
+        None => seeded(ctx, module_sdk_ledger::kinds::CashFlowItem::CODE, "salary")?,
+    };
+    let cr = SubValues {
+        bank_account: (!cash).then_some(holder),
+        cash_desk: cash.then_some(holder),
+        cash_flow_item: Some(cfi),
+        ..Default::default()
+    };
+    let mut set = MovementSet::new();
+    let mut total = Amount::ZERO;
+    // The wages of each employee: the payee recorded with the nature of the money (the expense
+    // book of a single tax payer names whom the wages were paid to).
+    let mut by_employee: Vec<(Id, Amount)> = Vec::new();
+    for (i, row) in doc.rows(T_PAYMENTS).iter().enumerate() {
+        let emp = Employee::load(ctx, &pay::employee_req(row)?)?;
+        // saturate: a payment row without its own account pays the wages (661, the typical
+        // account of the field)
+        let account =
+            pay::account_opt(row)?.unwrap_or_else(|| module_sdk_ledger::acc::WAGES.code().into());
+        let amount = pay::amount(row, PaymentLine::F.amount)?;
+        total += amount;
+        match by_employee.iter_mut().find(|(e, _)| *e == emp.id) {
+            Some((_, a)) => *a += amount,
+            None => by_employee.push((emp.id, amount)),
+        }
+        // The counterparty of the contract (685 is kept by it): of the act the row pays, or of
+        // the contract of an advance. The act that takes the advance books the offset with the
+        // same counterparty.
+        let counterparty = match row_act(ctx, doc, row)? {
+            Some(act) => gph_counterparty(ctx, Some(act))?,
+            None => contract_counterparty(ctx, pay::contract(row)?)?,
         };
-        // The holder's own GL account (e.g. a sub-account of 311) is used when set.
-        let holder_item = ctx.catalog_item(&holder)?;
-        let own = if cash {
-            holder_item.data.opt_text_at(CashDeskData::F.account)?
-        } else {
-            holder_item.data.opt_text_at(BankAccountData::F.account)?
-        };
-        let credit = own.unwrap_or_else(|| credit.to_string());
-        let cfi = match doc.header.read(h.cash_flow_item)? {
-            Some(r) => r.id(),
-            None => seeded(ctx, engine::kinds::CashFlowItem::CODE, "salary")?,
-        };
-        let cr = SubValues {
-            bank_account: (!cash).then_some(holder),
-            cash_desk: cash.then_some(holder),
-            cash_flow_item: Some(cfi),
+        let dr = SubValues {
+            employee: Some(emp.id),
+            counterparty,
             ..Default::default()
         };
-        let mut set = MovementSet::new();
-        let mut total = Amount::ZERO;
-        // The wages of each employee: the payee recorded with the nature of the money (the expense
-        // book of a single tax payer names whom the wages were paid to).
-        let mut by_employee: Vec<(Id, Amount)> = Vec::new();
-        // Each entry names the cell of its row that it took the amount from (`explains`).
-        let cell = |i: usize, field: &str, amount: Amount| {
-            crate::payroll::documents::posting::cell_of(doc, T_PAYMENTS, i, field, amount)
-        };
-        for (i, row) in doc.rows(T_PAYMENTS).iter().enumerate() {
-            let emp = Employee::load(ctx, &pay::employee_req(row)?)?;
-            // saturate: a payment row without its own account pays the wages (661, the typical
-            // account of the field)
-            let account =
-                pay::account_opt(row)?.unwrap_or_else(|| engine::acc::WAGES.code().into());
-            let amount = pay::amount(row, PaymentLine::F.amount)?;
-            total += amount;
-            match by_employee.iter_mut().find(|(e, _)| *e == emp.id) {
-                Some((_, a)) => *a += amount,
-                None => by_employee.push((emp.id, amount)),
-            }
-            // The counterparty of the contract (685 is kept by it): of the act the row pays, or of
-            // the contract of an advance. The act that takes the advance books the offset with the
-            // same counterparty.
-            let counterparty = match row_act(ctx, doc, row)? {
-                Some(act) => gph_counterparty(ctx, Some(act))?,
-                None => contract_counterparty(ctx, pay::contract(row)?)?,
-            };
-            let dr = SubValues {
-                employee: Some(emp.id),
-                counterparty,
-                ..Default::default()
-            };
-            // The advance of a civil-law or gig fee paid before the act: the payment withholds its
-            // ПДФО and military levy itself (пп. 168.1.2 ПКУ: paid before accrued). A row of an act
-            // carries none, because the act withheld them.
-            for (field, tax_code, label) in [
-                ("pdfo", PDFO_ITEM, "ПДФО"),
-                ("militaryLevy", MILITARY_LEVY_ITEM, "Військовий збір"),
-            ] {
-                let withheld = row.get_amount(field)?;
-                if withheld.is_zero() {
-                    continue;
-                }
-                // The settlement account comes from the card of the tax.
-                let settlement = engine::core_catalogs::require_tax_settlement(ctx, tax_code)?;
-                push(
-                    &mut set,
+        push_advance_taxes(ctx, &mut set, doc, (i, row), (&account, &dr), &emp)?;
+        // Дт 661 / 663 lowers the debt to the employee in `payroll.settlements` too
+        push(
+            &mut set,
+            &chart,
+            crate::payroll::documents::posting::explained(
+                entry(
                     &chart,
-                    crate::payroll::documents::posting::explained(
-                        entry(
-                            &chart,
-                            &account,
-                            &dr,
-                            settlement.account(),
-                            &SubValues {
-                                tax: Some(settlement.id()),
-                                ..Default::default()
-                            },
-                            withheld,
-                            format!(
-                                "{label} з авансу винагороди за ЦПХ при виплаті {}: {}",
-                                doc.number, emp.name
-                            ),
-                        )?,
-                        cell(i, field, withheld)?.as_ref(),
-                    ),
-                );
-            }
-            // Дт 661 / 663 lowers the debt to the employee in `payroll.settlements` too
-            push(
-                &mut set,
-                &chart,
-                crate::payroll::documents::posting::explained(
-                    entry(
-                        &chart,
-                        &account,
-                        &dr,
-                        &credit,
-                        &cr,
-                        amount,
-                        format!("Виплата зарплати {}: {}", doc.number, emp.name),
-                    )?,
-                    cell(i, "amount", amount)?.as_ref(),
-                ),
-            );
-        }
-        // Wages are paid in hryvnias (Закон «Про оплату праці», ст. 23 ч. 1; a holder in another
-        // currency is rejected by the checks), so the amount in the currency of the holder is the
-        // hryvnia amount itself.
-        let paid = CurAmount::uah(total);
-        // The money paid out is wages (the nature of the money), by the employee paid.
-        let parts = by_employee
-            .into_iter()
-            .map(|(e, a)| (MoneyNature::Salary.facts().employee(Some(Ref::new(e))), a))
-            .collect();
-        set.regs.extend(
-            CashMove::of(
-                kind,
-                Some(HolderRef::new(holder)),
-                paid.currency(),
-                MoneyNature::Salary,
-            )
-            .sign(-1)
-            .valued(
-                kernel::Valued::new(paid, total)
-                    .ok_or_else(|| Error::internal("виплата в гривнях: дві різні суми"))?,
-            )?
-            .movements_parts(parts)?,
+                    &account,
+                    &dr,
+                    &credit,
+                    &cr,
+                    amount,
+                    format!("Виплата зарплати {}: {}", doc.number, emp.name),
+                )?,
+                cell_of(doc, i, "amount", amount)?.as_ref(),
+            ),
         );
-        Ok(set)
     }
+    // Wages are paid in hryvnias (Закон «Про оплату праці», ст. 23 ч. 1; a holder in another
+    // currency is rejected by the checks), so the amount in the currency of the holder is the
+    // hryvnia amount itself.
+    let paid = CurAmount::uah(total);
+    // The money paid out is wages (the nature of the money), by the employee paid.
+    let parts = by_employee
+        .into_iter()
+        .map(|(e, a)| (MoneyNature::Salary.facts().employee(Some(Ref::new(e))), a))
+        .collect();
+    set.regs.extend(
+        CashMove::of(
+            kind,
+            Some(HolderRef::new(holder)),
+            paid.currency(),
+            MoneyNature::Salary,
+        )
+        .sign(-1)
+        .valued(
+            Valued::new(paid, total)
+                .ok_or_else(|| Error::internal("виплата в гривнях: дві різні суми"))?,
+        )?
+        .movements_parts(parts)?,
+    );
+    Ok(set)
+}
+
+/// The bank account or the cash desk of the payment and its GL account.
+fn paid_from(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    method: PaymentMethod,
+) -> Result<(HolderKind, Id, String)> {
+    let h = SalaryPaymentHeader::F;
+    let cash = method == PaymentMethod::Cash;
+    let (kind, holder, credit) = match method {
+        PaymentMethod::Cash => (
+            HolderKind::Cash,
+            doc.header.read_req(h.cash_desk)?.id(),
+            acc::CASH_UAH.code(),
+        ),
+        PaymentMethod::Bank => (
+            HolderKind::Bank,
+            doc.header.read_req(h.bank_account)?.id(),
+            acc::BANK_UAH.code(),
+        ),
+    };
+    // The holder's own GL account (e.g. a sub-account of 311) is used when set.
+    let holder_item = ctx.catalog_item(&holder)?;
+    let own = if cash {
+        holder_item.data.opt_text_at(CashDeskData::F.account)?
+    } else {
+        holder_item.data.opt_text_at(BankAccountData::F.account)?
+    };
+    let credit = own.unwrap_or_else(|| credit.to_string());
+    Ok((kind, holder, credit))
+}
+
+fn push_advance_taxes(
+    ctx: &PostingCtx<'_>,
+    set: &mut MovementSet,
+    doc: &Document,
+    (i, row): (usize, &Row),
+    (account, dr): (&str, &SubValues),
+    emp: &Employee,
+) -> Result<()> {
+    let chart = ctx.chart()?;
+    // The advance of a civil-law or gig fee paid before the act: the payment withholds its
+    // ПДФО and military levy itself (пп. 168.1.2 ПКУ: paid before accrued). A row of an act
+    // carries none, because the act withheld them.
+    for (field, tax_code, label) in [
+        ("pdfo", PDFO_ITEM, "ПДФО"),
+        ("militaryLevy", MILITARY_LEVY_ITEM, "Військовий збір"),
+    ] {
+        let withheld = row.get_amount(field)?;
+        if withheld.is_zero() {
+            continue;
+        }
+        // The settlement account comes from the card of the tax.
+        let settlement = module_sdk_ledger::core_catalogs::require_tax_settlement(ctx, tax_code)?;
+        push(
+            set,
+            &chart,
+            crate::payroll::documents::posting::explained(
+                entry(
+                    &chart,
+                    account,
+                    dr,
+                    settlement.account(),
+                    &SubValues {
+                        tax: Some(settlement.id()),
+                        ..Default::default()
+                    },
+                    withheld,
+                    format!(
+                        "{label} з авансу винагороди за ЦПХ при виплаті {}: {}",
+                        doc.number, emp.name
+                    ),
+                )?,
+                cell_of(doc, i, field, withheld)?.as_ref(),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The cell of the row of the payments that an entry took its amount from (`explains`).
+fn cell_of(doc: &Document, i: usize, field: &str, amount: Amount) -> Result<Option<String>> {
+    crate::payroll::documents::posting::cell_of(doc, T_PAYMENTS, i, field, amount)
 }
 
 /// The counterparty of the civil-law contract of an act (for 685).
@@ -626,7 +704,7 @@ fn contract_counterparty(ctx: &dyn PostingReads, contract: Option<Id>) -> Result
 /// count as paid while the debt to its performer on 663 remained (Закон № 996-XIV ст. 9 ч. 3: the
 /// analytics equal the synthetics).
 pub(crate) fn row_act(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     row: &Row,
 ) -> Result<Option<Id>> {
@@ -638,7 +716,7 @@ pub(crate) fn row_act(
 /// [`row_act`] for a row already read: it takes the row's own `act`, the number of rows of the
 /// payment and its employee (read only when the act of the base document is considered).
 fn act_of_row(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     rows: usize,
     act: Option<Id>,
@@ -669,7 +747,7 @@ fn act_of_row(
 /// місяць» does not take) gets a warning at the employee's first row. It is not rejected: the
 /// accountant may pay the rest by another payment on the same day.
 fn dismissed_unpaid_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
@@ -708,7 +786,7 @@ fn dismissed_unpaid_warnings(
                 format!(
                     "«{}» звільнено {}: після цієї виплати працівникові лишається невиплаченим {} грн на рахунках 661, 663 (зокрема за попередні місяці). При звільненні всі належні суми виплачуються в день звільнення (ст. 116 КЗпП) — додайте їх до виплати або оформіть виплату за ті місяці",
                     person_name(ctx, Some(emp))?,
-                    kernel::format_date_ua(dismissed),
+                    module_sdk_ledger::kernel::format_date_ua(dismissed),
                     fmt_amount(left)
                 ),
             )));
@@ -720,7 +798,7 @@ fn dismissed_unpaid_warnings(
 /// The dismissal date of an employee in the organization: the last working day from the posted
 /// dismissal, or else from the card. `None` means not dismissed.
 pub(crate) fn dismissal_date(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: Ref<kinds::Employee>,
 ) -> Result<Option<chrono::NaiveDate>> {
@@ -731,7 +809,7 @@ pub(crate) fn dismissal_date(
 
 /// The balance bound just before the payment: a saved payment sees everything before its moment
 /// (not its own movements); a new draft sees everything up to the end of its day.
-fn before(doc: &Document) -> MomentBound {
+pub(crate) fn before(doc: &Document) -> MomentBound {
     if doc.seq > 0 {
         MomentBound::Before(doc.moment())
     } else {
@@ -739,430 +817,7 @@ fn before(doc: &Document) -> MomentBound {
     }
 }
 
-/// Warns about paying an employee more than the credit balance of 661 / 663 (what the organization
-/// owes) before the payment. It is a warning because an advance of wages is legal, but usually it
-/// is a mistake.
-fn overpayment_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
-    // An act paid beyond its rest is not a warning: the posting rejects it (`acts::act_errors`),
-    // and the judgement of the saved version warns of that rejection before «Провести» (one notice
-    // from one function).
-    let mut out: Vec<Notice> = Vec::new();
-    let acts = acts_of(ctx, doc)?;
-    let act_rows: Vec<usize> = acts.iter().map(|(i, _)| *i).collect();
-    // What is paid by employee and account (the net and the taxes withheld on payment).
-    let mut by: BTreeMap<(String, String), (usize, Id, Amount)> = BTreeMap::new();
-    for (i, row) in doc.rows(T_PAYMENTS).iter().enumerate() {
-        let account = pay::account(row)?;
-        let Some(emp) = pay::employee(row)? else {
-            continue;
-        };
-        if !WAGE_ACCOUNTS.contains(&account.as_str()) || act_rows.contains(&i) {
-            continue;
-        }
-        let mut debit = pay::amount(row, PaymentLine::F.amount)?
-            + pay::amount(row, PaymentLine::F.pdfo)?
-            + pay::amount(row, PaymentLine::F.military_levy)?;
-        // An advance of a civil-law or gig fee paid before the act is not an overpayment: the part
-        // that the posted acts take of it, and the rest too while a contract of the performer is in
-        // force (the next act of the contract takes it). Without such a contract, only what no act
-        // takes is compared with what is owed.
-        if gph_advance::is_advance_row(ctx, doc, row)? {
-            if gph_advance::contract_in_force(
-                ctx,
-                &doc.org,
-                Ref::new(emp),
-                pay::contract(row)?.map(Ref::new),
-                doc.date,
-            )? {
-                continue;
-            }
-            debit -= gph_advance::taken_of_row(ctx, doc, i, Ref::new(emp))?;
-            if !debit.is_positive() {
-                continue;
-            }
-        }
-        let e = by
-            .entry((emp.to_string(), account))
-            .or_insert((i, emp, Amount::ZERO));
-        e.2 += debit;
-    }
-    let month = month_settlements(ctx, doc)?;
-    for ((_, account), (i, emp, debit)) in by {
-        // The credit balance is what is owed to the employee.
-        let due = -ctx.account_net(
-            &doc.org,
-            &AccountQuery::new(&account).sub(0, emp),
-            before(doc),
-        )?;
-        let month_w = match &month {
-            Some((p, m)) => month_overpayment(ctx, m, *p, i, emp, &account, debit)?,
-            None => None,
-        };
-        let over_month = month_w.is_some();
-        if debit <= due
-            && let Some(w) = month_w
-        {
-            out.push(Notice::on(N::PaymentOverMonthAccrued, w));
-            continue;
-        }
-        // A row within what is due for the month but above the balance means a payment without a
-        // month or a debt of the employee for other months; it is not an overpayment.
-        if debit > due
-            && !over_month
-            && let Some((p, m)) = &month
-            && m.accrued
-        {
-            out.push(Notice::on(
-                N::PaymentBalanceShort,
-                balance_short_warning(ctx, doc, m, *p, i, emp, &account, debit, due)?,
-            ));
-            continue;
-        }
-        if debit > due {
-            let name = person_name(ctx, Some(emp))?;
-            out.push(Notice::on(N::PaymentOverBalance, FieldError::new(
-                format!("{T_PAYMENTS}[{i}].amount"),
-                format!(
-                    "Виплати, рядок {}: «{name}» на рахунку {account} до виплати {} грн, а виплачується {} грн — переплата {} грн. Перевірте, чи не виплачено це раніше",
-                    i + 1,
-                    fmt_amount(due.max(Amount::ZERO)),
-                    fmt_amount(debit),
-                    fmt_amount(debit - due.max(Amount::ZERO))
-                ),
-            )));
-        }
-    }
-    Ok(out)
-}
-
-/// КЗпП ст. 127 ч. 1, ч. 2 п. 1, ст. 128 ч. 1: a row within what is due for its month pays more
-/// than the organization owes the employee on the account. The balance does not know the months,
-/// but the documents do: payments without a month (a bank or cash operation, a manual one, a
-/// payment without «За місяць») posted after the payroll of the month may have paid this month, and
-/// the accountant decides. The rest of the difference is a debt of the employee for other months,
-/// withheld only by an order of the employer, within a month and 20 % of each payment. The amount
-/// is never cut silently: a warning names both parts.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the separate inputs of one step, kept from before X1; grouping them is a separate refactor"
-)]
-fn balance_short_warning(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    m: &MonthSettlements,
-    p: Period,
-    i: usize,
-    emp: Id,
-    account: &str,
-    debit: Amount,
-    balance: Amount,
-) -> Result<FieldError> {
-    let name = person_name(ctx, Some(emp))?;
-    let short = debit - balance.max(Amount::ZERO);
-    let rest = (m.due(emp, account) - m.paid(emp, account).0).max(Amount::ZERO);
-    let owed = if balance.is_positive() {
-        format!(
-            "організація винна працівникові лише {} грн",
-            fmt_amount(balance)
-        )
-    } else {
-        "організація працівникові нічого не винна".to_string()
-    };
-    let rest_text = if rest == debit {
-        String::new()
-    } else {
-        format!(" (до виплати за місяць {} грн)", fmt_amount(rest))
-    };
-    let mut text = format!(
-        "Виплати, рядок {}: «{name}» за {} виплачується {} грн{rest_text}, а на рахунку {account} {owed} (на {} грн менше).",
-        i + 1,
-        p.label_ua(),
-        fmt_amount(debit),
-        fmt_amount(short),
-    );
-    let (unbound, numbers) = unbound_payments(ctx, doc, m, emp, account)?;
-    let by_unbound = unbound.min_of(short);
-    if by_unbound.is_positive() {
-        text.push_str(&format!(
-            " Після нарахування за {} виплачено без зазначення місяця {} грн ({}): якщо це виплата за {}, зменште суму рядка.",
-            p.label_ua(),
-            fmt_amount(unbound),
-            numbers.join(", "),
-            p.label_ua(),
-        ));
-    }
-    let debt = short - by_unbound;
-    if debt.is_positive() {
-        text.push_str(&format!(
-            " Працівник винен {} грн за інші місяці (переплата): суму за місяць не зменшено — борг утримують лише за наказом роботодавця, виданим не пізніше місяця від дня виплати зайвої суми, і не більше 20 % кожної виплати (ст. 127, 128 КЗпП); якщо наказу ще немає — оформіть «Утримання з працівника», вид «зайво виплачена зарплата».",
-            fmt_amount(debt)
-        ));
-    }
-    Ok(FieldError::new(format!("{T_PAYMENTS}[{i}].amount"), text))
-}
-
-/// An employee's payments without a month on a settlement account, posted after the first payroll
-/// of the month and before `doc`: the debits of the account by documents other than an accrual of
-/// the module or a payment «За місяць». Returns `(the amount, «number від date»)`.
-fn unbound_payments(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    m: &MonthSettlements,
-    emp: Id,
-    account: &str,
-) -> Result<(Amount, Vec<String>)> {
-    let Some(after) = m.accrued_at else {
-        return Ok((Amount::ZERO, Vec::new()));
-    };
-    let list = ctx.movements(
-        &MovementQuery::new(
-            crate::payroll::registers::payroll_settlements::SETTLEMENTS,
-            doc.org,
-        )
-        .filter(
-            DimFilter::new()
-                .eq("employee", emp.to_string())
-                .eq("account", account),
-        )
-        .after(MomentBound::Through(after))
-        .through(before(doc))
-        .exclude_recorder(doc.id),
-    )?;
-    let mut amount = Amount::ZERO;
-    let mut numbers: Vec<String> = Vec::new();
-    let mut seen: HashMap<Id, bool> = HashMap::new();
-    for mv in list.iter().filter(|mv| mv.sign < 0) {
-        let unbound = match seen.get(&mv.recorder_id) {
-            Some(u) => *u,
-            None => {
-                let u = match ctx.document_opt(&mv.recorder_id)? {
-                    Some(d) => {
-                        let accrual = d.doc_type == ACCRUAL_DOC
-                            || d.doc_type == GPH_ACT
-                            || crate::payroll::documents::interim::INTERIM_TYPES
-                                .contains(&d.doc_type.as_str());
-                        let for_month = d.doc_type == PAYMENT_DOC && doc_period(&d)?.is_some();
-                        if !accrual && !for_month {
-                            numbers.push(format!(
-                                "{} від {}",
-                                d.number,
-                                kernel::format_date_ua(d.date)
-                            ));
-                        }
-                        !accrual && !for_month
-                    }
-                    None => false,
-                };
-                seen.insert(mv.recorder_id, u);
-                u
-            }
-        };
-        if unbound {
-            amount += mv.row.amount(EmployeeSettlementMove::F.amount.name())?;
-        }
-    }
-    Ok((amount, numbers))
-}
-
-/// What is due and what is paid for one month by employee and settlement account:
-/// the documents of the month are the settlements by month.
-#[derive(Default)]
-struct MonthSettlements {
-    /// A monthly payroll of the month is posted: the month is accrued.
-    accrued: bool,
-    /// The moment of the first posted monthly payroll of the month: the payments without a
-    /// month after it may pay this month ([`unbound_payments`]).
-    accrued_at: Option<Moment>,
-    /// The net to pay of the monthly payroll and the separate accruals of the month, by
-    /// document.
-    due: BTreeMap<(Id, String), Vec<Net>>,
-    /// What the other posted payments for the month paid, with their numbers.
-    paid: BTreeMap<(Id, String), PaidFor>,
-}
-
-/// What the other posted payments for a month paid to an employee on a settlement account.
-#[derive(Default)]
-struct PaidFor {
-    amount: Amount,
-    numbers: Vec<String>,
-    by: Vec<PaidBy>,
-}
-
-impl MonthSettlements {
-    fn due(&self, emp: Id, account: &str) -> Amount {
-        self.due
-            .get(&(emp, account.to_string()))
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
-            .map_or(Amount::ZERO, |nets| nets.iter().map(|n| n.net).sum())
-    }
-
-    fn paid(&self, emp: Id, account: &str) -> (Amount, &[String]) {
-        self.paid
-            .get(&(emp, account.to_string()))
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
-            .map_or((Amount::ZERO, &[][..]), |p| {
-                (p.amount, p.numbers.as_slice())
-            })
-    }
-
-    /// What the other posted payments for the month paid, by payment.
-    fn paid_by(&self, emp: Id, account: &str) -> &[PaidBy] {
-        self.paid
-            .get(&(emp, account.to_string()))
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
-            .map_or(&[][..], |p| p.by.as_slice())
-    }
-}
-
-/// The posted monthly payrolls of `p` (`header.period`).
-fn month_accruals(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Vec<Document>> {
-    ctx.all_documents(&accruals_of(org, p))
-}
-
-/// The filter of the posted monthly payrolls of `p`.
-pub(super) fn accruals_of(org: &Id, p: Period) -> DocFilter {
-    let mut filter = DocFilter {
-        org: Some(*org),
-        types: Some(vec![ACCRUAL_DOC.into()]),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    };
-    filter.where_.push(
-        crate::payroll::documents::payroll_accrual::model::PayrollAccrualHeader::K
-            .period
-            .eq(&p),
-    );
-    filter
-}
-
-/// The settlements of month `p` for a payment `doc` (its own rows are not counted as paid).
-fn settlements_of_month(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    p: Period,
-    accruals: &[Document],
-) -> Result<MonthSettlements> {
-    let mut out = MonthSettlements {
-        accrued: !accruals.is_empty(),
-        accrued_at: accruals.iter().map(|a| a.moment()).min(),
-        ..Default::default()
-    };
-    // The separate accruals of the month belong to the month of their date (`interim::month_of`),
-    // as the payment entered on their basis.
-    let interim_types: Vec<String> = crate::payroll::documents::interim::INTERIM_TYPES
-        .iter()
-        .filter(|t| ctx.app().document_meta(t).is_some())
-        .map(|t| t.to_string())
-        .collect();
-    let interim = ctx.all_documents(&DocFilter {
-        org: Some(doc.org),
-        types: Some(interim_types),
-        status: Some(DocStatus::Posted),
-        from: Some(p.first_day()),
-        to: Some(p.last_day()),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    })?;
-    let kinds = Kinds::load(ctx)?;
-    for src in accruals.iter().chain(interim.iter()) {
-        for n in accrual_nets(ctx, &kinds, src, p, true)? {
-            let key = (n.employee, n.account.clone());
-            out.due.entry(key).or_default().push(n);
-        }
-    }
-    let mut filter = DocFilter {
-        org: Some(doc.org),
-        types: Some(vec![PAYMENT_DOC.into()]),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    };
-    filter.where_.push(SalaryPaymentHeader::K.period.eq(&p));
-    let payments = ctx.all_documents(&filter)?;
-    for pay in payments.iter().filter(|x| x.id != doc.id) {
-        for (i, row) in pay.rows(T_PAYMENTS).iter().enumerate() {
-            // The acts are settled by the act (`paid_by_acts`).
-            if row_act(ctx, pay, row)?.is_some() {
-                continue;
-            }
-            let Some(emp) = pay::employee(row)? else {
-                continue;
-            };
-            let e = out.paid.entry((emp, pay::account(row)?)).or_default();
-            e.amount += pay::amount(row, PaymentLine::F.amount)?;
-            if !e.numbers.contains(&pay.number) {
-                e.numbers.push(pay.number.clone());
-            }
-            due::add_paid(&mut e.by, pay, i, row)?;
-        }
-    }
-    Ok(out)
-}
-
-/// The settlements of the month of a payment whose payroll is posted. `None` means there is no
-/// month, or the month is not accrued yet (a payment before the accrual is an advance).
-fn month_settlements(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-) -> Result<Option<(Period, MonthSettlements)>> {
-    let Some(p) = doc_period(doc)? else {
-        return Ok(None);
-    };
-    let accruals = month_accruals(ctx, &doc.org, p)?;
-    if accruals.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some((p, settlements_of_month(ctx, doc, p, &accruals)?)))
-}
-
-/// A row paying beyond what is due for the month: the payroll of the month is posted, the other
-/// payments for the month and this one exceed its net to pay.
-fn month_overpayment(
-    ctx: &dyn engine::BoundedReads,
-    m: &MonthSettlements,
-    p: Period,
-    i: usize,
-    emp: Id,
-    account: &str,
-    this: Amount,
-) -> Result<Option<FieldError>> {
-    if !m.accrued {
-        return Ok(None);
-    }
-    let due = m.due(emp, account);
-    let (paid, numbers) = m.paid(emp, account);
-    let rest = (due - paid).max(Amount::ZERO);
-    if this <= rest {
-        return Ok(None);
-    }
-    let name = person_name(ctx, Some(emp))?;
-    let already = if paid.is_positive() {
-        format!(
-            ", уже виплачено {} грн (документ {})",
-            fmt_amount(paid),
-            numbers.join(", ")
-        )
-    } else {
-        String::new()
-    };
-    Ok(Some(FieldError::new(
-        format!("{T_PAYMENTS}[{i}].amount"),
-        format!(
-            "Виплати, рядок {}: «{name}» за {} на рахунку {account} нараховано до виплати {} грн{already}, а виплачується {} грн — понад нараховане за місяць на {} грн. Перевірте, чи не виплачено цей місяць раніше",
-            i + 1,
-            p.label_ua(),
-            fmt_amount(due),
-            fmt_amount(this),
-            fmt_amount(this - rest)
-        ),
-    )))
-}
-
-fn person_name(ctx: &dyn engine::BoundedReads, id: Option<Id>) -> Result<String> {
+fn person_name(ctx: &dyn module_sdk_ledger::BoundedReads, id: Option<Id>) -> Result<String> {
     Ok(match id {
         Some(id) => ctx
             .catalog_item_opt(&id)?
@@ -1174,24 +829,24 @@ fn person_name(ctx: &dyn engine::BoundedReads, id: Option<Id>) -> Result<String>
 }
 
 /// The salary from the opening balance still to pay for month `p` before the start of accounting
-/// ([`engine::closing::accounting_start`]): the credit balance of 661 by employee on the eve of the
-/// start, less the 661 rows of the other posted salary payments for the months before the start
-/// ([`Opening`]; the rest may be zero). Empty if `p` is not before the start.
+/// ([`module_sdk_ledger::closing::accounting_start`]): the credit balance of 661 by employee on the
+/// eve of the start, less the 661 rows of the other posted salary payments for the months before
+/// the start ([`Opening`]; the rest may be zero). Empty if `p` is not before the start.
 fn opening_due(ctx: &dyn PostingReads, doc: &Document, p: Period) -> Result<Vec<Opening>> {
     let Some(start) = start_after(ctx, &doc.org, p)? else {
         return Ok(Vec::new());
     };
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
+    // saturate: calendar arithmetic on a date the program accepts
+    // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
     let eve = start.pred_opt().unwrap_or(start);
     let mut due: BTreeMap<Id, Amount> = BTreeMap::new();
     for r in ctx.account_balance(
         &doc.org,
-        &AccountQuery::new(engine::acc::WAGES.code()).by_subconto(1),
+        &AccountQuery::new(module_sdk_ledger::acc::WAGES.code()).by_subconto(1),
         MomentBound::end_of_day(eve),
     )? {
         let what = "аналітика «Працівник» рахунку 661";
-        let Some(emp) = engine::stored_id(r.sub[0].as_deref(), what)? else {
+        let Some(emp) = module_sdk_ledger::stored_id(r.sub[0].as_deref(), what)? else {
             continue;
         };
         let credit = r.cr - r.dr;
@@ -1215,7 +870,7 @@ fn opening_due(ctx: &dyn PostingReads, doc: &Document, p: Period) -> Result<Vec<
             continue;
         }
         for (i, r) in pay.rows(T_PAYMENTS).iter().enumerate() {
-            if pay::account(r)? != engine::acc::WAGES.code() {
+            if pay::account(r)? != module_sdk_ledger::acc::WAGES.code() {
                 continue;
             }
             if let Some(emp) = pay::employee(r)?
@@ -1292,7 +947,7 @@ fn due_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Filled>> {
         .filter(|r| r.due)
         .collect();
     if rows.is_empty() {
-        return Err(nothing_to_pay(doc, p)?);
+        return Err(nothing_to_pay(doc, p, &month_accruals(ctx, &doc.org, p)?)?);
     }
     Ok(rows)
 }
@@ -1335,7 +990,8 @@ fn generated(f: &Filled) -> Generated {
 /// The rows of «Заповнити» for month `p`, including those with nothing to pay (`due: false`): the
 /// wages (sorted by employee), then the acts (sorted by contractor), with the traces of their
 /// numbers ([`due`]; recorded only on saving). A payment dated before every payroll of its month
-/// takes no wages of it ([`before_accrual`]: its «Заповнити» rejects it, [`fill_check`]). `owed`:
+/// ([`before_accrual`]) takes the separate accruals made by its date and nothing of the payroll.
+/// `owed`:
 /// what is still owed per employee and account, consumed by the rows below.
 fn month_rows(
     ctx: &dyn PostingReads,
@@ -1366,35 +1022,33 @@ fn month_rows(
         let advance = advances.act(ctx, act)?;
         let row = due::act_row(ex, act, employee, account.clone(), done, &advance)?;
         if row.due
-            && account != engine::acc::OTHER_CREDITORS.code()
+            && account != module_sdk_ledger::acc::OTHER_CREDITORS.code()
             && let Some(left) = owed.left(ctx, doc, employee, &account)?
         {
             owed.set(employee, &account, left - row.amount);
         }
         gph_rows.push((person_name(ctx, Some(employee))?, row));
     }
-    gph_rows.sort_by_cached_key(|(name, _)| engine::catalog::uk_sort_key(name));
+    gph_rows.sort_by_cached_key(|(name, _)| module_sdk_ledger::catalog::uk_sort_key(name));
     let gph_rows = gph_rows.into_iter().map(|(_, r)| r);
     // the monthly payroll
-    let accruals = month_accruals(ctx, &doc.org, p)?;
+    let mut accruals = month_accruals(ctx, &doc.org, p)?;
     // A payment dated before the payroll of its month sees on its date only the debts of earlier
     // months; rows capped by them would silently lose the employees hired in the month and the sick
     // pay on 663. The wages of the month are due after the month is accrued (ст. 115 КЗпП: twice a
-    // month, not later than seven days after the period paid for); a payment before that is an
-    // advance entered by hand or the accrual «за першу половину місяця».
+    // month, not later than seven days after the period paid for); a payment before that pays the
+    // accrual «за першу половину місяця» and the other separate accruals of the month.
     if before_accrual(doc, p, &accruals).is_some() {
-        return Ok(gph_rows.collect());
+        accruals.clear();
     }
     // The rest of the month is what is accrued for it less what the other posted payments paid for
     // it. If less is owed on 661 / 663, that is a warning, not a cut.
     let mut salary_rows = Vec::new();
-    if !accruals.is_empty() {
-        let month = settlements_of_month(ctx, doc, p, &accruals)?;
-        for ((employee, account), nets) in &month.due {
-            let paid_by = month.paid_by(*employee, account);
-            let row = due::month_row(ex, ctx, doc, nets, paid_by, &mut owed)?;
-            salary_rows.push((person_name(ctx, Some(*employee))?, row));
-        }
+    let month = settlements_of_month(ctx, doc, p, &accruals)?;
+    for ((employee, account), nets) in &month.due {
+        let paid_by = month.paid_by(*employee, account);
+        let row = due::month_row(ex, ctx, doc, nets, paid_by, &mut owed)?;
+        salary_rows.push((person_name(ctx, Some(*employee))?, row));
     }
     // A month before the start of accounting has no payroll in the database, so its salary is the
     // opening balance of 661 by employee («Введення залишків», the wizard), less what the other
@@ -1406,7 +1060,7 @@ fn month_rows(
             salary_rows.push((person_name(ctx, Some(o.employee))?, row));
         }
     }
-    salary_rows.sort_by_cached_key(|(name, _)| engine::catalog::uk_sort_key(name));
+    salary_rows.sort_by_cached_key(|(name, _)| module_sdk_ledger::catalog::uk_sort_key(name));
     Ok(salary_rows
         .into_iter()
         .map(|(_, r)| r)
@@ -1422,21 +1076,24 @@ const PAYROLL_RETURNS: &[&str] = &["J0500111", "J0500110"];
 /// exported 4ДФ no longer shows what was paid and withheld (п. 50.1 ПКУ: a new return or a
 /// correction is needed). There is no warning for a payment that the exported return already
 /// includes.
-fn exported_return_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn exported_return_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let month = Period::of(doc.date);
-    let period = regforms::ReportPeriod::month(month);
+    let period = ReportPeriod::month(month);
     // The journal of submissions belongs to `regforms`. A build without it has neither the forms of
-    // the return (its point `regforms::RegForms` is not declared, and the contributions of the area
-    // are dropped) nor the journal, so nothing is exported.
+    // the return (its point `module_sdk_ledger::xml::RegForms` is not declared, and the
+    // contributions of the area are dropped) nor the journal, so nothing is exported.
     if PAYROLL_RETURNS
         .iter()
-        .all(|form| regforms::registry::find(ctx, form).is_none())
+        .all(|form| registry::find(ctx, form).is_none())
     {
         return Ok(Vec::new());
     }
     let updated_at = ctx.document_saved_at(&doc.id)?;
     for form in PAYROLL_RETURNS {
-        let prior = regforms::journal::prior(ctx, &doc.org, form, &period, 1)?;
+        let prior = journal::prior(ctx, &doc.org, form, &period, 1)?;
         let Some(last) = prior.last else {
             continue;
         };
@@ -1475,6 +1132,6 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         .based_on::<GphAct>()
         // Paying wages out of a cash desk or a bank account moves `cash`, a legal operation of the
         // mirror of the money.
-        .legal_paths(engine::cash::register::RULES);
+        .legal_paths(module_sdk_ledger::cash::register::RULES);
     dates::register_calendar(m);
 }

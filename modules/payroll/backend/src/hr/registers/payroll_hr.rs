@@ -2,11 +2,11 @@
 //! personnel orders (hire, transfer, dismissal), by employee, from the date the order takes effect.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::{Division, Employee};
-use engine::people::position::Position;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::people::position::Position;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, InfoRecordValue, Ref, RegisterRecord};
 
 use super::DocId;
 use crate::hr::documents::hr_transfer::TRANSFER_KINDS;
@@ -76,16 +76,6 @@ pub struct HrTermsRecord {
     pub return_of_temp: bool,
     #[value(label = "Номер наказу")]
     pub number: Option<String>,
-}
-
-impl HrTermsRecord {
-    /// The event of a stored record. `None` means there is none, or the record does not read as the
-    /// structure; readers skip such a record, like one with an unknown event.
-    pub fn event_of(r: &engine::info::InfoRecord) -> Option<TermsEvent> {
-        // saturate: the program wrote this value itself (a card, an id, a period in its own JSON);
-        // an unreadable one is treated as missing
-        HrTermsRecord::from_record(r).ok().and_then(|x| x.event)
-    }
 }
 
 /// The definition of the register ([`HrTermsRecord`]).

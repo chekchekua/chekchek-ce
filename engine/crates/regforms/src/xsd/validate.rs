@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::model::*;
 use super::value::{self, Failure};
-use crate::xml::{Node, XSI_NS};
+use crate::xml::{Attr, Node, XSI_NS};
 
 /// Kind of a violation (machine code for clients and tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
@@ -119,123 +119,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn element(&mut self, decl: &'a ElementDecl, node: &Node, path: &str) {
-        let schema = self.schema;
-        let resolved = schema.resolve(&decl.ty);
+        let resolved = self.schema.resolve(&decl.ty);
+        let any = matches!(resolved, Some(Resolved::Builtin(Builtin::AnyType)));
         let (attrs, content): (&[AttrDecl], Option<&Content>) = match resolved {
             Some(Resolved::Complex(c)) => (&c.attributes, Some(&c.content)),
             _ => (&[], None),
         };
-        // attributes
-        let mut nil = false;
-        for a in &node.attrs {
-            if a.prefix == "xmlns" || (a.prefix.is_empty() && a.name == "xmlns") {
-                continue;
-            }
-            if a.ns == XSI_NS {
-                match a.name.as_str() {
-                    "nil" => nil = matches!(a.value.trim(), "true" | "1"),
-                    "noNamespaceSchemaLocation" | "schemaLocation" => {}
-                    other => self.push(
-                        ViolationKind::Attribute,
-                        path,
-                        node,
-                        format!(
-                            "{}: атрибут xsi:{other} не підтримується",
-                            field_label(node)
-                        ),
-                    ),
-                }
-                continue;
-            }
-            if matches!(resolved, Some(Resolved::Builtin(Builtin::AnyType))) {
-                continue;
-            }
-            match attrs
-                .iter()
-                .find(|d| a.prefix.is_empty() && d.name == a.name)
-            {
-                None => self.push(
-                    ViolationKind::Attribute,
-                    path,
-                    node,
-                    format!(
-                        "{}: атрибут {} не передбачений схемою",
-                        field_label(node),
-                        if a.prefix.is_empty() {
-                            a.name.clone()
-                        } else {
-                            format!("{}:{}", a.prefix, a.name)
-                        }
-                    ),
-                ),
-                Some(d) => {
-                    if value::check(schema, &d.ty, &a.value).is_err() {
-                        self.push(
-                            ViolationKind::Attribute,
-                            path,
-                            node,
-                            format!(
-                                "{}: атрибут {}=«{}» — має бути {}",
-                                field_label(node),
-                                d.name,
-                                a.value,
-                                value::describe(schema, &d.ty)
-                            ),
-                        );
-                    } else if let Some(f) = &d.fixed
-                        && f != &a.value
-                    {
-                        self.push(
-                            ViolationKind::Attribute,
-                            path,
-                            node,
-                            format!(
-                                "{}: атрибут {} має дорівнювати «{f}»",
-                                field_label(node),
-                                d.name
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        for d in attrs.iter().filter(|d| d.required) {
-            if node.attr(&d.name).is_none() {
-                self.push(
-                    ViolationKind::Attribute,
-                    path,
-                    node,
-                    format!(
-                        "Поле {}: бракує обов'язкового атрибута {}",
-                        node.name, d.name
-                    ),
-                );
-            }
-        }
-        if nil {
-            if !decl.nillable {
-                self.push(
-                    ViolationKind::Nil,
-                    path,
-                    node,
-                    format!(
-                        "{}: поле обов'язкове, позначка «порожньо» (xsi:nil) не допускається",
-                        field_label(node)
-                    ),
-                );
-            } else if !node.children.is_empty() || !node.text.is_empty() {
-                self.push(
-                    ViolationKind::Nil,
-                    path,
-                    node,
-                    format!(
-                        "{}: поле з позначкою «порожньо» (xsi:nil) має бути без значення",
-                        field_label(node)
-                    ),
-                );
-            }
+
+        if self.attributes(attrs, any, node, path) {
+            self.nil(decl, node, path);
             return;
         }
+
         match (resolved, content) {
             (Some(Resolved::Builtin(Builtin::AnyType)), _) => {}
             (Some(Resolved::Complex(_)), Some(Content::Elements(particle))) => {
@@ -275,6 +170,105 @@ impl<'a> Ctx<'a> {
                 node,
                 format!("{}: тип поля не визначено у схемі", field_label(node)),
             ),
+        }
+    }
+
+    /// Checks the attributes of `node` against `declared` (an element of `xs:anyType` takes any);
+    /// `true` when the element is marked empty by `xsi:nil`.
+    fn attributes(&mut self, declared: &[AttrDecl], any: bool, node: &Node, path: &str) -> bool {
+        let mut nil = false;
+        for a in &node.attrs {
+            if a.prefix == "xmlns" || (a.prefix.is_empty() && a.name == "xmlns") {
+                continue;
+            }
+            if a.ns == XSI_NS {
+                match a.name.as_str() {
+                    "nil" => nil = matches!(a.value.trim(), "true" | "1"),
+                    "noNamespaceSchemaLocation" | "schemaLocation" => {}
+                    other => self.attribute(
+                        node,
+                        path,
+                        format!(
+                            "{}: атрибут xsi:{other} не підтримується",
+                            field_label(node)
+                        ),
+                    ),
+                }
+                continue;
+            }
+            if any {
+                continue;
+            }
+            let of_schema = declared
+                .iter()
+                .find(|d| a.prefix.is_empty() && d.name == a.name);
+            if let Some(m) = self.attribute_problem(of_schema, a, node) {
+                self.attribute(node, path, m);
+            }
+        }
+
+        for d in declared.iter().filter(|d| d.required) {
+            if node.attr(&d.name).is_none() {
+                self.attribute(
+                    node,
+                    path,
+                    format!(
+                        "Поле {}: бракує обов'язкового атрибута {}",
+                        node.name, d.name
+                    ),
+                );
+            }
+        }
+        nil
+    }
+
+    fn attribute(&mut self, node: &Node, path: &str, message: String) {
+        self.push(ViolationKind::Attribute, path, node, message);
+    }
+
+    /// What is wrong with the attribute `a`, declared in the schema as `d`.
+    fn attribute_problem(&self, d: Option<&AttrDecl>, a: &Attr, node: &Node) -> Option<String> {
+        let label = field_label(node);
+        let Some(d) = d else {
+            let name = if a.prefix.is_empty() {
+                a.name.clone()
+            } else {
+                format!("{}:{}", a.prefix, a.name)
+            };
+            return Some(format!("{label}: атрибут {name} не передбачений схемою"));
+        };
+
+        if value::check(self.schema, &d.ty, &a.value).is_err() {
+            return Some(format!(
+                "{label}: атрибут {}=«{}» — має бути {}",
+                d.name,
+                a.value,
+                value::describe(self.schema, &d.ty)
+            ));
+        }
+        d.fixed
+            .as_ref()
+            .filter(|f| *f != &a.value)
+            .map(|f| format!("{label}: атрибут {} має дорівнювати «{f}»", d.name))
+    }
+
+    /// An element marked empty by `xsi:nil`: the schema must allow it, and it holds nothing.
+    fn nil(&mut self, decl: &ElementDecl, node: &Node, path: &str) {
+        let label = field_label(node);
+        if !decl.nillable {
+            self.push(
+                ViolationKind::Nil,
+                path,
+                node,
+                format!("{label}: поле обов'язкове, позначка «порожньо» (xsi:nil) не допускається"),
+            );
+        } else if !node.children.is_empty() || !node.text.is_empty() {
+            self.push(
+                ViolationKind::Nil,
+                path,
+                node,
+                format!("{label}: поле з позначкою «порожньо» (xsi:nil) має бути без значення"),
+            );
         }
     }
 
@@ -364,7 +358,13 @@ impl<'a> Ctx<'a> {
             }
         }
         // structure
-        if let Some(v) = structure(particle, node, &decls, path, &schema.code) {
+        let structure = Structure {
+            node,
+            decls: &decls,
+            path,
+            code: &schema.code,
+        };
+        if let Some(v) = structure.violation(particle) {
             self.out.push(v);
         }
         // children by value
@@ -506,105 +506,104 @@ fn in_conflict(p: &Particle, a: &str, b: &str) -> bool {
     }
 }
 
-fn structure(
-    particle: Option<&Particle>,
-    node: &Node,
-    decls: &HashMap<&str, &ElementDecl>,
-    path: &str,
-    code: &str,
-) -> Option<Violation> {
-    let names: Vec<&str> = node.children.iter().map(|c| c.name.as_str()).collect();
-    let mk = |kind, child: Option<&Node>, message: String| {
-        let (p, field, row) = match child {
-            Some(c) => (
-                format!("{path}/{}", c.name),
-                c.name.clone(),
-                c.attr("ROWNUM").map(str::to_string),
-            ),
-            None => (path.to_string(), node.name.clone(), None),
+/// The children of one element, checked against the content model of its type.
+struct Structure<'n> {
+    node: &'n Node,
+    decls: &'n HashMap<&'n str, &'n ElementDecl>,
+    path: &'n str,
+    /// The code of the form, for the messages.
+    code: &'n str,
+}
+
+/// Where the children stop following the content model.
+struct Mismatch<'n> {
+    at: usize,
+    child: &'n Node,
+    /// The model is complete, and this child is left over.
+    complete: bool,
+    /// The elements the model allows here.
+    expected: Vec<String>,
+}
+
+impl<'n> Structure<'n> {
+    /// The first violation of the content model `particle` (none: the element holds no children).
+    fn violation(&self, particle: Option<&Particle>) -> Option<Violation> {
+        let node = self.node;
+        let Some(particle) = particle else {
+            return node.children.first().map(|c| {
+                self.at_child(
+                    ViolationKind::Unexpected,
+                    c,
+                    format!("Елемент {} не може містити вкладених елементів", node.name),
+                )
+            });
         };
-        Violation {
-            kind,
-            path: p,
-            field,
-            row,
-            message,
-            expected: Vec::new(),
-        }
-    };
-    let Some(particle) = particle else {
-        return node.children.first().map(|c| {
-            mk(
+        let foreign = node
+            .children
+            .iter()
+            .find(|c| !c.prefix.is_empty() || !c.ns.is_empty());
+        if let Some(c) = foreign {
+            return Some(self.at_child(
                 ViolationKind::Unexpected,
-                Some(c),
-                format!("Елемент {} не може містити вкладених елементів", node.name),
-            )
-        });
-    };
-    if let Some(c) = node
-        .children
-        .iter()
-        .find(|c| !c.prefix.is_empty() || !c.ns.is_empty())
-    {
-        return Some(mk(
-            ViolationKind::Unexpected,
-            Some(c),
-            format!(
-                "Елемент {}:{} з простором імен не передбачений схемою {code}",
-                c.prefix, c.name
-            ),
-        ));
-    }
-    let mut m = Matcher {
-        names: names.clone(),
-        pos: 0,
-        fail: None,
-    };
-    let ok = m.particle(particle);
-    let ord = order(particle);
-    let at = if ok {
-        if m.pos == names.len() {
-            return None;
+                c,
+                format!(
+                    "Елемент {}:{} з простором імен не передбачений схемою {}",
+                    c.prefix, c.name, self.code
+                ),
+            ));
         }
-        m.pos
-    } else {
-        // saturate: a match that did not fail stopped at its position
-        m.fail.as_ref().map(|f| f.0).unwrap_or(m.pos)
-    };
-    let expected = if ok {
-        Vec::new()
-    } else {
-        // saturate: a match that did not fail expects nothing more
-        m.fail.map(|f| f.1).unwrap_or_default()
-    };
-    let Some(child) = node.children.get(at) else {
-        let mut v = mk(
-            ViolationKind::Missing,
-            None,
-            format!(
-                "У {} бракує обов'язкового елемента {}",
-                node.name,
-                list(&expected)
-            ),
-        );
-        v.expected = expected;
-        return Some(v);
-    };
-    let name = child.name.as_str();
-    if !decls.contains_key(name) {
-        return Some(mk(
-            ViolationKind::Unexpected,
-            Some(child),
-            format!(
-                "Елемент {name} не передбачений схемою {code} у {}",
-                node.name
-            ),
-        ));
+
+        let mut m = Matcher {
+            names: node.children.iter().map(|c| c.name.as_str()).collect(),
+            pos: 0,
+            fail: None,
+        };
+        let complete = m.particle(particle);
+        let (at, expected) = match m.fail.filter(|_| !complete) {
+            Some(fail) => fail,
+            None => (m.pos, Vec::new()),
+        };
+        let Some(child) = node.children.get(at) else {
+            // The model is complete and so are the children, or a required element is absent.
+            return (!complete).then(|| self.missing(expected, None));
+        };
+        let found = Mismatch {
+            at,
+            child,
+            complete,
+            expected,
+        };
+
+        self.unknown(&found)
+            .or_else(|| self.repeated_or_exclusive(particle, &found))
+            .or_else(|| self.misplaced(particle, &found))
+            .or_else(|| Some(self.missing(found.expected, Some(found.child))))
     }
-    let prev = at.checked_sub(1).and_then(|i| node.children.get(i));
-    if let Some(prev) = prev {
+
+    /// An element the schema does not have.
+    fn unknown(&self, m: &Mismatch<'_>) -> Option<Violation> {
+        let name = m.child.name.as_str();
+        (!self.decls.contains_key(name)).then(|| {
+            self.at_child(
+                ViolationKind::Unexpected,
+                m.child,
+                format!(
+                    "Елемент {name} не передбачений схемою {} у {}",
+                    self.code, self.node.name
+                ),
+            )
+        })
+    }
+
+    /// One element too many, or an alternative of an `xs:choice` already made.
+    fn repeated_or_exclusive(&self, particle: &Particle, m: &Mismatch<'_>) -> Option<Violation> {
+        let name = m.child.name.as_str();
+        let prev =
+            m.at.checked_sub(1)
+                .and_then(|i| self.node.children.get(i))?;
         if prev.name == name {
-            let max = decls
+            let max = self
+                .decls
                 .get(name)
                 .map(|d| match d.max {
                     Max::Bounded(m) => m.to_string(),
@@ -612,16 +611,16 @@ fn structure(
                 })
                 // saturate: a particle without a maximum shows no bound
                 .unwrap_or_default();
-            return Some(mk(
+            return Some(self.at_child(
                 ViolationKind::TooMany,
-                Some(child),
+                m.child,
                 format!("Поле {name} повторюється більше дозволеного (максимум {max})"),
             ));
         }
         if in_conflict(particle, &prev.name, name) {
-            return Some(mk(
+            return Some(self.at_child(
                 ViolationKind::Choice,
-                Some(child),
+                m.child,
                 format!(
                     "Поля {} і {name} взаємовиключні: заповніть лише одне з них",
                     prev.name
@@ -629,69 +628,105 @@ fn structure(
             ));
         }
         // A field from an earlier group after a later one (e.g. HZ after HZN filled elsewhere).
-        let earlier = node.children[..at]
-            .iter()
-            .any(|c| c.name != name && in_conflict(particle, &c.name, name));
-        if earlier {
-            return Some(mk(
-                ViolationKind::Choice,
-                Some(child),
-                format!("Поле {name} взаємовиключне з уже заповненим полем цієї групи"),
-            ));
+        self.before(m.at)
+            .any(|c| c.name != name && in_conflict(particle, &c.name, name))
+            .then(|| {
+                self.at_child(
+                    ViolationKind::Choice,
+                    m.child,
+                    format!("Поле {name} взаємовиключне з уже заповненим полем цієї групи"),
+                )
+            })
+    }
+
+    /// An element out of the order of the schema.
+    fn misplaced(&self, particle: &Particle, m: &Mismatch<'_>) -> Option<Violation> {
+        let order = order(particle);
+        let name = m.child.name.as_str();
+        // saturate: an element outside the sequence sorts first (its own error is reported)
+        let position = order.get(name).copied().unwrap_or(0);
+
+        // The expected element appears later and the current one belongs after it: the current one
+        // was placed too early.
+        let too_early = m.expected.iter().find(|e| {
+            order.get(*e).is_some_and(|&i| i < position)
+                && self
+                    .node
+                    .children
+                    .iter()
+                    .skip(m.at + 1)
+                    .any(|c| &c.name == *e)
+        });
+        if let Some(e) = too_early {
+            return Some(
+                self.out_of_order(m.child, &format!(": за схемою {e} має стояти перед {name}")),
+            );
         }
-    }
-    // The expected element appears later and the current one belongs after it: the current one was
-    // placed too early
-    // saturate: an element outside the sequence sorts first (its own error is reported).
-    let ord_name = ord.get(name).copied().unwrap_or(0);
-    if let Some(e) = expected.iter().find(|e| {
-        ord.get(*e).is_some_and(|&i| i < ord_name)
-            && node.children[at + 1..].iter().any(|c| &c.name == *e)
-    }) {
-        return Some(mk(
-            ViolationKind::Order,
-            Some(child),
-            format!(
-                "Порушено порядок полів у {}: за схемою {e} має стояти перед {name} (порядок задає XSD форми {code})",
-                node.name
-            ),
-        ));
-    }
-    // saturate: an element outside the sequence sorts first (its own error is reported)
-    let pos_child = ord.get(name).copied().unwrap_or(0);
-    let expected_pos = expected.iter().filter_map(|e| ord.get(e)).min().copied();
-    let after_later = node.children[..at]
-        .iter()
-        .filter_map(|c| ord.get(&c.name))
-        .any(|&i| i > pos_child);
-    if after_later || expected_pos.is_some_and(|e| pos_child < e) || ok {
-        let before = node.children[..at]
-            .iter()
-            .filter(|c| ord.get(&c.name).is_some_and(|&i| i > pos_child))
-            .map(|c| c.name.clone())
-            .next();
-        let hint = match before {
-            Some(b) => format!(": за схемою {name} має стояти перед {b}"),
+
+        // An element of a later place already stands before the current one.
+        let after = self
+            .before(m.at)
+            .find(|c| order.get(&c.name).is_some_and(|&i| i > position));
+        let expected = m.expected.iter().filter_map(|e| order.get(e)).min();
+        if after.is_none() && !m.complete && expected.is_none_or(|e| position >= *e) {
+            return None;
+        }
+        let hint = match after {
+            Some(b) => format!(": за схемою {name} має стояти перед {}", b.name),
             None => String::new(),
         };
-        return Some(mk(
-            ViolationKind::Order,
-            Some(child),
-            format!(
-                "Порушено порядок полів у {}{hint} (порядок задає XSD форми {code})",
-                node.name
-            ),
-        ));
+        Some(self.out_of_order(m.child, &hint))
     }
-    let mut v = mk(
-        ViolationKind::Missing,
-        Some(child),
-        format!(
-            "У {} бракує обов'язкового елемента {} (перед {name})",
-            node.name,
+
+    fn out_of_order(&self, child: &Node, hint: &str) -> Violation {
+        self.at_child(
+            ViolationKind::Order,
+            child,
+            format!(
+                "Порушено порядок полів у {}{hint} (порядок задає XSD форми {})",
+                self.node.name, self.code
+            ),
+        )
+    }
+
+    /// A required element is absent: before `next`, or at the end.
+    fn missing(&self, expected: Vec<String>, next: Option<&Node>) -> Violation {
+        let absent = format!(
+            "У {} бракує обов'язкового елемента {}",
+            self.node.name,
             list(&expected)
-        ),
-    );
-    v.expected = expected;
-    Some(v)
+        );
+        let mut v = match next {
+            Some(c) => self.at_child(
+                ViolationKind::Missing,
+                c,
+                format!("{absent} (перед {})", c.name),
+            ),
+            None => Violation {
+                kind: ViolationKind::Missing,
+                path: self.path.to_string(),
+                field: self.node.name.clone(),
+                row: None,
+                message: absent,
+                expected: Vec::new(),
+            },
+        };
+        v.expected = expected;
+        v
+    }
+
+    fn before(&self, at: usize) -> impl Iterator<Item = &'n Node> + use<'n> {
+        self.node.children.iter().take(at)
+    }
+
+    fn at_child(&self, kind: ViolationKind, child: &Node, message: String) -> Violation {
+        Violation {
+            kind,
+            path: format!("{}/{}", self.path, child.name),
+            field: child.name.clone(),
+            row: child.attr("ROWNUM").map(str::to_string),
+            message,
+            expected: Vec::new(),
+        }
+    }
 }

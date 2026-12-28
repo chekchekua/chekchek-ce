@@ -6,9 +6,9 @@
 #let org-block(p) = {
   if present(p) {
     text(weight: "bold", val(p, "fullName", default: val(p, "name")))
-    if present(val(p, "code")) {
+    if present(must(p, "code")) {
       linebreak()
-      text(code-caption(p) + val(p, "code"))
+      text(code-caption(p) + must(p, "code"))
     }
   }
 }

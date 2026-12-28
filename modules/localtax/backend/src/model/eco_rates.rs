@@ -5,10 +5,10 @@
 //! law, not the card. The data is in `norms/localtax.yaml`. The lists are «не діє» before
 //! 01.01.2014 ([`RATES_BEFORE_2014`]).
 
-use engine::norms::NUMBER as KD;
-use engine::norms::keys::{NotInForce, def};
-use engine::norms::{NormColumn, NormKind, NormList, NormRow, NormUnit};
-use kernel::{Amount, Exact, Percent};
+use module_sdk_ledger::kernel::{Amount, Exact, Percent};
+use module_sdk_ledger::norms::NUMBER as KD;
+use module_sdk_ledger::norms::keys::{NotInForce, def};
+use module_sdk_ledger::norms::{NormColumn, NormKind, NormList, NormRow, NormUnit};
 
 use crate::model::norms::Key;
 

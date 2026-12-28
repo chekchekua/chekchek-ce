@@ -6,7 +6,7 @@
 pub mod trade_min_base;
 pub mod trade_return_diff;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the calculators in the order they run.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

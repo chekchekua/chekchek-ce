@@ -6,6 +6,7 @@ import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/ui/data_display.dart';
 
 import '../support/fixtures.dart';
+import '../support/unknown_fields.dart';
 
 void main() {
   group('FieldMeta', () {
@@ -171,7 +172,7 @@ void main() {
   });
 
   group('Document', () {
-    test('JSON round-trip preserves known and unknown fields', () {
+    test('JSON round-trip keeps the fields of the document', () {
       final json = invoiceJson(status: 'POSTED')
         ..['org\$'] = 'ТОВ «Приклад Трейд»';
       final d = Document.fromJson(asJsonMap(jsonDecode(jsonEncode(json))));
@@ -185,8 +186,31 @@ void main() {
         'total': '1440.00',
       });
       final back = d.toJson();
-      expect(back[r'org$'], 'ТОВ «Приклад Трейд»');
+      // The names the server adds beside the fields are not sent back.
+      json
+        ..remove(r'org$')
+        ..remove('typeLabel');
       expect(jsonDecode(jsonEncode(back)), jsonDecode(jsonEncode(json)));
+    });
+
+    test('sends the server only the fields of its DocumentInput', () {
+      final fields = documentInputFields();
+      // An answer of a method that adds its own readings to the document: the
+      // window that got it hands the document to the form as it is.
+      final d = Document.fromJson({
+        ...invoiceJson(),
+        'basedOn': invoiceId,
+        'signedTotal': '-1440.00',
+        'signedVat': '-240.00',
+        'readingOfTomorrow': {'a': 1},
+      });
+      for (final sent in [
+        d.toJson(),
+        d.withCell('goods', 0, 'qty', '3.000').toJson(),
+      ]) {
+        expect(sent.keys.toSet().difference(fields), isEmpty);
+        expect(fields.difference(sent.keys.toSet()), isEmpty);
+      }
     });
 
     test('draft from doc.new: id assigned, version 0, empty number', () {
@@ -197,7 +221,7 @@ void main() {
       expect(json['id'], draftId);
       expect(json['number'], '');
       expect(json['version'], 0);
-      expect(json['seq'], 0); // unknown keys are sent back unchanged
+      expect(json['seq'], 0); // a field of the document the form does not show
       final noId = Document.fromJson({
         'type': 'x',
         'org': orgId,

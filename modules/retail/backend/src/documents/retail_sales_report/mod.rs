@@ -19,7 +19,8 @@
 //!
 //! | Dt | Ct | amount |
 //! |---|---|---|
-//! | 301 [cash desk, customer_receipts] | 702 [item] (703 — services) | cash_n |
+//! | 308 [cash desk, customer_receipts] | 702 [item] (703 — services) | cash_n |
+//! | 301 [cash desk] | 308 [cash desk] | the cash of the day handed to the desk (308 / 301 — issued for refunds) |
 //! | 333 [customer_receipts] | 702 [item] | card_n |
 //! | `otherPaymentAccount` | 702 [item] | other_n |
 //! | 702 [item] | 643 [Неплатник, Роздрібна торгівля] | VAT_n (п. 187.1 ПКУ: the first event) |
@@ -27,13 +28,13 @@
 //!
 //! The cash of the checks is rounded (Постанова НБУ № 25 п. 4, 4-1); the revenue and the VAT are
 //! not. The rounding is no discount, so the rows and the base of ПКУ п. 188.1 are the sums before
-//! it. Received less than due is Dt 949 Ct 702, more is Dt 301 Ct 719; for the returns, paid out
-//! less is Dt 704 (702) Ct 719, more is Dt 949 Ct 301. The Z-report gives one signed sum of the
+//! it. Received less than due is Dt 949 Ct 702, more is Dt 308 Ct 719; for the returns, paid out
+//! less is Dt 704 (702) Ct 719, more is Dt 949 Ct 308. The Z-report gives one signed sum of the
 //! shift for the sales and one for the returns; the cash in the register is the sum after the
 //! rounding.
 //!
 //! A same-day return is a red storno of the same entries (the daily tax invoice is made on the net
-//! amount). A return of goods sold on an earlier day is Dt 704 Ct 301/333 (the refund), Dt 643 Ct
+//! amount). A return of goods sold on an earlier day is Dt 704 Ct 308/333 (the refund), Dt 643 Ct
 //! 704 (VAT, reduced by an adjustment to the sale day's tax invoice, п. 192.1 ПКУ; past the 1 095
 //! days for registering that adjustment, п. 192.1 абз. 2, there is no adjustment: the VAT is
 //! written off Dt 949 Ct 643 and posting warns) and Dt 282 Ct 902 at the accounting value at which
@@ -59,14 +60,21 @@ pub mod print {
     pub mod retail_sales_report_form;
 }
 
+mod agent;
 mod cash_order;
+mod excise;
 mod lines;
 mod meta;
 mod posting;
-mod unit_codes;
+mod supply;
+mod untaxed_goods;
 mod validate;
 
-pub use cash_order::{numbering_available, reserve_cash_order};
+pub use cash_order::{
+    Handover, LeftInPrro, handover_of, left_in_prro, numbering_available, reserve_cash_order,
+    without_cash_order,
+};
+pub use excise::lacks_excise;
 pub use lines::{
     LineKind, Payments, TaxGroup, ZLine, compute, compute_at, day_payments, is_split, lines_total,
     tax_groups, vat_of,
@@ -77,10 +85,10 @@ pub use meta::{
 };
 pub use validate::duplicates;
 
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, TypedRow};
-use kernel::values::unit_codes::UnitCodes;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, TypedRow};
 
 use super::common::store_for_recalc;
 use super::fields::StoreField;
@@ -96,18 +104,25 @@ pub const RESERVE_CASH_ORDER: &str = "retail.salesReport.reserveCashOrderNumber"
 /// Whether the adjustment to the tax invoice of the sale day `sale` for a return on `on` can no
 /// longer be registered: «не може бути зареєстрований … пізніше 1095 календарних днів з дати
 /// складання податкової накладної» (ПКУ п. 192.1 абз. 2). The term is the VAT module's dated norm,
-/// read through the port `engine::ports::IssuedTaxInvoices` (the retail module does not see it). A
-/// return of goods sold earlier is still accepted, because it is a real operation, but no return
-/// event goes to the VAT module and its VAT is written off Dt 949 Ct 643. Without the VAT module
-/// there is no tax invoice to adjust, so nothing expires.
-pub fn adjustment_expired(ctx: &dyn engine::BoundedReads, sale: Date, on: Date) -> Result<bool> {
+/// read through the port `module_sdk_ledger::ports::IssuedTaxInvoices` (the retail module does not
+/// see it). A return of goods sold earlier is still accepted, because it is a real operation, but
+/// no return event goes to the VAT module and its VAT is written off Dt 949 Ct 643. Without the VAT
+/// module there is no tax invoice to adjust, so nothing expires.
+pub fn adjustment_expired(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    sale: Date,
+    on: Date,
+) -> Result<bool> {
     Ok(adjustment_last_day(ctx, sale)?.is_some_and(|last| on > last))
 }
 
 /// The last day an adjustment to the tax invoice of the sale day `sale` can be registered (the
 /// VAT module through the port; `None` without it).
-pub fn adjustment_last_day(ctx: &dyn engine::BoundedReads, sale: Date) -> Result<Option<Date>> {
-    ctx.port::<dyn engine::ports::IssuedTaxInvoices>()
+pub fn adjustment_last_day(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    sale: Date,
+) -> Result<Option<Date>> {
+    ctx.port::<dyn module_sdk_ledger::ports::IssuedTaxInvoices>()
         .map(|vat| vat.adjustment_last_day(ctx, sale))
         .transpose()
 }
@@ -116,14 +131,27 @@ pub fn adjustment_last_day(ctx: &dyn engine::BoundedReads, sale: Date) -> Result
 pub const EXPIRED_RETURN_VAT_ITEM: &str = "expired_return_vat";
 
 /// Header field with the number of the cash order of the Z-report (mod-cash).
-pub const CASH_ORDER_FIELD: engine::typed::FieldId<String, ZReportHeader> =
+pub const CASH_ORDER_FIELD: module_sdk_ledger::typed::FieldId<String, ZReportHeader> =
     ZReportHeader::F.cash_order_number;
 
 /// The kind of the cash order of the Z-report, written with the number (`engine::cash::ORDER_KIND_FIELD`).
-pub const CASH_ORDER_KIND_FIELD: engine::typed::FieldId<String, ZReportHeader> =
+pub const CASH_ORDER_KIND_FIELD: module_sdk_ledger::typed::FieldId<String, ZReportHeader> =
     ZReportHeader::F.cash_order_kind;
 
 pub struct RetailSalesReportType;
+
+/// Drops the tax groups without a rate from the report of a shop that is not a payer of VAT: they
+/// mean nothing ([`tax_groups`]), the form does not show them ([`ZReportTables::taxes`]), and the
+/// blank rate would stop the posting. A group with its rate stays as it was entered.
+fn drop_groups_without_rate(doc: &mut Document) {
+    let rate = meta::TaxLine::F.rate.name();
+    if let Some(groups) = doc.tables.get_mut(ZReportTables::F.taxes.name()) {
+        groups.retain(|group| {
+            let rate = group.get(rate);
+            rate.is_some_and(|rate| !derived::blank(rate))
+        });
+    }
+}
 
 impl DocumentType for RetailSalesReportType {
     fn meta(&self) -> DocumentTypeMeta {
@@ -132,13 +160,14 @@ impl DocumentType for RetailSalesReportType {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
         let h = ZReportHeader::F;
         if let Some(c) = retail_contract(ctx, &doc.org)? {
-            doc.header.write(h.contract, engine::typed::Ref::new(c));
+            doc.header
+                .write(h.contract, module_sdk_ledger::typed::Ref::new(c));
         }
         let stores = Store::of_org(ctx, &doc.org)?;
         if let [only] = stores.as_slice() {
@@ -148,24 +177,42 @@ impl DocumentType for RetailSalesReportType {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         cash_order::write_kind(doc)?;
-        unit_codes::fill(ctx, doc)?;
+        excise::write_mark(ctx, doc)?;
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = ZReportHeader::read_draft(&doc.header).value;
         let store = store_for_recalc(ctx, doc, h.store.store)?;
+        agent::fill(ctx, doc, store.as_ref())?;
         let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
+        if !payer {
+            drop_groups_without_rate(doc);
+        }
         let lines = compute(ctx, doc, store.as_ref(), payer)?;
         let (mut sales, mut returns, mut vat, mut sale) =
             (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
+        let mut excise = None;
         let (t, sl, rl) = (ZReportTables::F, SaleLine::F, ReturnLine::F);
         for l in &lines {
+            if let Some(of_line) = &l.excise {
+                let total = excise.get_or_insert(Amount::ZERO);
+                *total += match l.kind {
+                    LineKind::Sale => of_line.amount,
+                    LineKind::SameDayReturn | LineKind::EarlierReturn => -of_line.amount,
+                };
+            }
+            let of_row = l.excise.as_ref().map(|excise| excise.amount);
             match l.kind {
                 LineKind::Sale => {
                     if let Some(row) = doc.rows_mut(t.sales.name()).get_mut(l.row) {
                         row.write(sl.sale, l.sale);
                         row.write(sl.vat, l.vat);
+                        row.write_opt(sl.excise, of_row);
                     }
                     sales += l.amount.amount();
                     vat += l.vat;
@@ -175,6 +222,7 @@ impl DocumentType for RetailSalesReportType {
                     if let Some(row) = doc.rows_mut(t.returns.name()).get_mut(l.row) {
                         row.write(rl.sale, l.sale);
                         row.write(rl.vat, l.vat);
+                        row.write_opt(rl.excise, of_row);
                         row.write(rl.revaluation, l.revaluation);
                     }
                     returns += l.amount.amount();
@@ -196,6 +244,7 @@ impl DocumentType for RetailSalesReportType {
         doc.totals.write(tt.sales, sales);
         doc.totals.write(tt.returns, returns);
         doc.totals.write(tt.vat, vat);
+        doc.totals.write_opt(tt.excise, excise);
         doc.totals.write(tt.sale, sale);
         doc.totals.write(tt.total, sales - returns);
         Ok(())
@@ -204,7 +253,7 @@ impl DocumentType for RetailSalesReportType {
     /// The warnings of the Z-report about itself ([`validate::warnings`]): in the form.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -214,7 +263,6 @@ impl DocumentType for RetailSalesReportType {
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
         out.notices(validate::warnings(ctx, doc)?);
-        out.notices(unit_codes::warnings(ctx, doc)?);
         Ok(())
     }
 
@@ -231,12 +279,13 @@ impl DocumentType for RetailSalesReportType {
             return Ok(());
         }
         out.notices(validate::service_cash_warnings(ctx, doc)?);
+        out.notices(validate::untaxed_sales_warnings(ctx, doc)?);
         Ok(())
     }
 
     fn on_copy(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _source: &Document,
     ) -> Result<()> {
@@ -260,14 +309,14 @@ impl DocumentType for RetailSalesReportType {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailSalesReportType)
         .place(crate::model::MODULE, 20)
         .moves_stock()
         // Moves the cash of its cash desk (the revenue in cash, Положення НБУ № 148).
-        .legal_paths(engine::cash::register::RULES)
+        .legal_paths(module_sdk_ledger::cash::register::RULES)
         .typed::<RetailSalesReport>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants();
 }
 
@@ -275,164 +324,4 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
 pub(super) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
     m.print_form(print::retail_sales_report_form::SalesReportForm)
         .print_form(print::retail_cash_receipt_order::ZCashOrder);
-}
-
-/// A Z-report's supply lines for the type 11 tax invoices. For every day of its checks and every
-/// rate: the goods at the check price, the sales less the same-day returns of the same goods, with
-/// the quantity and the price of supply without VAT, and the VAT that posting books for the day
-/// (`engine::vat::daily_invoice::day_invoice_lines` over the lines of [`lines::compute`], the lines
-/// that posting books). The returns of goods sold on an earlier day are quantity change lines dated
-/// with the sale day they adjust.
-impl engine::vat::supply::SupplyLines for RetailSalesReport {
-    fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &Document,
-    ) -> Result<Vec<engine::vat::supply::SupplyLine>> {
-        use engine::vat::daily_invoice::{DayCheck, day_invoice_lines};
-        use engine::vat::supply::{LineChange, SupplyLine};
-        let h = ZReportHeader::read(&doc.header)?;
-        let store = crate::documents::common::store_of(ctx, doc, h.store.store)?;
-        let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-        let lines = lines::compute(ctx, doc, Some(&store), payer)?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-        let unit_of =
-            |item: Option<engine::typed::Ref<engine::kinds::Item>>| -> Result<Option<Id>> {
-                let Some(item) = item else { return Ok(None) };
-                let Some(card) = ctx.catalog_item_opt(&item.id())? else {
-                    return Ok(None);
-                };
-                Ok(card
-                    .data
-                    .read(engine::core_catalogs::ItemData::F.unit)?
-                    .map(|u| u.id()))
-            };
-        // Identifies the goods of a line: the item, its name and code, and whether it is a service.
-        type Key = (Option<Id>, String, String, bool);
-        let key = |l: &lines::ZLine| -> Key {
-            (
-                l.item.map(|i| i.id()),
-                l.name.clone(),
-                l.uktzed.clone(),
-                l.service,
-            )
-        };
-        let line = |k: &Key,
-                    qty: kernel::Qty,
-                    net_price: Option<kernel::Price>,
-                    gross: Amount,
-                    vat: Amount,
-                    rate: engine::vat::VatRate,
-                    change,
-                    date,
-                    codes: (UnitCodes, UnitCodes, bool)|
-         -> Result<SupplyLine> {
-            Ok(SupplyLine {
-                table: String::new(),
-                row: 0,
-                item: k.0,
-                description: k.1.clone(),
-                code: k.2.clone(),
-                service: k.3,
-                unit: unit_of(k.0.map(engine::typed::Ref::new))?,
-                qty,
-                net_price,
-                weight: kernel::Exact::from(gross),
-                rate: rate.code().to_string(),
-                unit_codes: codes.0,
-                returned_codes: codes.1,
-                unit_codes_confirmed: codes.2,
-                change,
-                free: false,
-                date,
-                vat: Some(vat),
-            })
-        };
-        let mut groups: Vec<(Date, engine::vat::VatRate)> = lines
-            .iter()
-            .filter(|l| l.kind != lines::LineKind::EarlierReturn)
-            .map(|l| (l.day, l.rate))
-            .collect();
-        groups.sort_by_key(|(d, r)| (*d, r.code()));
-        groups.dedup();
-        let mut out = Vec::new();
-        for (day, rate) in groups {
-            let mut checks = Vec::new();
-            let mut vat = Amount::ZERO;
-            let of_day: Vec<&lines::ZLine> = lines
-                .iter()
-                .filter(|l| {
-                    l.day == day && l.rate == rate && l.kind != lines::LineKind::EarlierReturn
-                })
-                .collect();
-            for l in &of_day {
-                let sign = if l.kind == lines::LineKind::Sale {
-                    1
-                } else {
-                    -1
-                };
-                let gross = l.amount.amount();
-                let price = if l.qty.is_positive() {
-                    kernel::Price::new(gross.decimal() / l.qty.decimal())
-                } else {
-                    kernel::Price::ZERO
-                };
-                vat += if sign > 0 { l.vat } else { -l.vat };
-                checks.push(DayCheck {
-                    key: key(l),
-                    price,
-                    qty: if sign > 0 { l.qty } else { -l.qty },
-                    gross: if sign > 0 { gross } else { -gross },
-                });
-            }
-            for d in day_invoice_lines(&rates, rate, &checks, vat) {
-                // The units that stayed sold: the codes of the sales of the line without those of
-                // its same-day returns (пп. «е» п. 201.1 ПКУ).
-                let rows = |kind: lines::LineKind| {
-                    let of_day = &of_day;
-                    d.checks
-                        .iter()
-                        .filter_map(move |&n| of_day.get(n))
-                        .filter(move |l| l.kind == kind)
-                };
-                let (codes, returned) = unit_codes::sold(
-                    rows(lines::LineKind::Sale).map(|l| &l.unit_codes),
-                    rows(lines::LineKind::SameDayReturn).map(|l| &l.unit_codes),
-                );
-                let confirmed = rows(lines::LineKind::Sale).any(|l| l.unit_codes_confirmed);
-                out.push(line(
-                    &d.key,
-                    d.qty,
-                    Some(d.net_price),
-                    d.gross,
-                    d.vat,
-                    rate,
-                    LineChange::Supply,
-                    (day != doc.date).then_some(day),
-                    (codes, returned, confirmed),
-                )?);
-            }
-        }
-        for l in lines
-            .iter()
-            .filter(|l| l.kind == lines::LineKind::EarlierReturn)
-        {
-            let gross = l.amount.amount();
-            out.push(line(
-                &key(l),
-                l.qty,
-                None,
-                gross,
-                l.vat,
-                l.rate,
-                LineChange::Quantity,
-                l.sale_date,
-                (
-                    l.unit_codes.clone(),
-                    UnitCodes::EMPTY,
-                    l.unit_codes_confirmed,
-                ),
-            )?);
-        }
-        Ok(out)
-    }
 }

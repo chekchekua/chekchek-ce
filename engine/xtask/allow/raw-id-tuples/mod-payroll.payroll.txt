@@ -1,0 +1,10 @@
+# The zone `mod-payroll.payroll` of the check `raw-id-tuples` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places raw-id-tuples <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists raw-id-tuples
+modules/payroll/backend/src/payroll/calc/late.rs 1
+modules/payroll/backend/src/payroll/calc/mod.rs 2
+modules/payroll/backend/src/payroll/calc/sick.rs 3
+modules/payroll/backend/src/payroll/documents/extra_work/mod.rs 1
+modules/payroll/backend/src/payroll/explain/salary.rs 1
+modules/payroll/backend/src/payroll/regforms/paid.rs 1
+modules/payroll/backend/src/payroll/rules/sick_days.rs 1

@@ -16,24 +16,27 @@
 //! supplier's contract (Дт 641 Кт 644 of its registered tax invoice on the advance, п. 198.6 ПКУ).
 //! Without a registered tax invoice there is nothing to compensate. A tax invoice registered after
 //! the assignment gives the credit in its own period, and the liabilities follow it there (as with
-//! the goods of a conditional supply, `engine::vat::conditional`): once reposted after the
-//! registration, the document reads the credits of the contract dated after it and books their
+//! the goods of a conditional supply, `module_sdk_ledger::vat::conditional`): once reposted after
+//! the registration, the document reads the credits of the contract dated after it and books their
 //! share at the end of their day ([`waiting_warning`] says so). An assigned part of the advance
 //! takes the same part of its purchase price as the base, with the VAT it bears ([`assigned`]; if
 //! the credit is for only a part of the advance, that credit × `amount / advance`).
 //!
 //! **Base** (п. 189.1 ПКУ: the purchase price): the VAT of the advance at its rate, with the rates
-//! of the advance as its first event knows them (`engine::vat::payment::advance_lines`). For a part
-//! fully in the credit the base is its gross less its VAT (5 000,00 of 6 000,00), otherwise its VAT
-//! over the rate.
+//! of the advance as its first event knows them (`module_sdk_ledger::vat::payment::advance_lines`).
+//! For a part fully in the credit the base is its gross less its VAT (5 000,00 of 6 000,00),
+//! otherwise its VAT over the rate.
 
-use engine::acc;
-use engine::gl::EntryQuery;
-use engine::prelude::*;
-use engine::settlements::{Deal, Side};
-use engine::vat::conditional::Use;
-use engine::vat::payment::{PaymentQuery, RatePart, advance_lines, vat_by_rates};
-use engine::vat::{self, VatEvent, VatRates};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::gl::EntryQuery;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{Deal, Side};
+use module_sdk_ledger::vat::conditional::Use;
+use module_sdk_ledger::vat::payment::{PaymentQuery, RatePart, advance_lines, vat_by_rates};
+use module_sdk_ledger::{
+    vat,
+    vat::{VatEvent, VatRates},
+};
 
 use crate::documents::codes::CLAIM_ASSIGNMENT;
 
@@ -69,13 +72,15 @@ pub(super) fn credit_later(
         ],
         ..Default::default()
     })?;
-    let after = |e: &engine::gl::StoredGlEntry| e.moment > doc.moment() && e.recorder_id != doc.id;
+    let after = |e: &module_sdk_ledger::gl::StoredGlEntry| {
+        e.moment > doc.moment() && e.recorder_id != doc.id
+    };
     let credit = acc::TAX_CREDIT.code();
     let taxes = acc::TAXES.code();
     // Takes only the tax invoices on the advance itself, drawn up by the supplier no later than the
     // assignment (its first event, п. 201.10 ПКУ), not those of a later purchase or a new advance
     // of the same contract.
-    let port = ctx.port::<dyn engine::ports::PurchaseTaxInvoices>();
+    let port = ctx.port::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>();
     // A registration that charged the liabilities of this assignment itself (the assignment was in
     // the locked period then) has already compensated its credit.
     let charged: Vec<Id> = charged_by_registrations(ctx, doc)?
@@ -123,7 +128,7 @@ pub(super) fn credit_later(
 
 /// The registrations (incoming tax invoices) that charged the liabilities of the assignment `doc`
 /// themselves, with the VAT each charged: the events `NOT_OBJECT_USE` naming it
-/// ([`engine::ports::ASSIGNMENT_ATTR`]).
+/// ([`module_sdk_ledger::ports::ASSIGNMENT_ATTR`]).
 pub(super) fn charged_by_registrations(
     ctx: &dyn PostingReads,
     doc: &Document,
@@ -139,14 +144,14 @@ pub(super) fn charged_by_registrations(
             .after(MomentBound::start_of_day(doc.date)),
     )? {
         let names = m
-            .attrs_as::<engine::vat::attrs::VatEventAttrs>()?
+            .attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?
             .assignment
             == Some(doc.id);
         if !names || m.recorder_id == doc.id {
             continue;
         }
         let vat = m.row.amount(
-            engine::accounting::registers::vat_events::VatEventRecord::F
+            module_sdk_ledger::registers::vat_events::VatEventRecord::F
                 .vat_amount
                 .name(),
         )?;
@@ -160,19 +165,19 @@ pub(super) fn charged_by_registrations(
 }
 
 /// What the posted assignment `doc` of the advance to `supplier` owes on `credit`, the later credit
-/// of a registration ([`engine::ports::AssignedAdvances`]). It is the assignment's share of that
-/// credit (`credit × amount / advance`, as on a repost), but no more than the VAT of the part
-/// assigned less what the assignment and the other registrations charged. The result is split by
-/// rate, using the rates on the registration date. It is nothing if the assignment itself already
-/// charged the credit of that date (it was reposted after the registration).
+/// of a registration ([`module_sdk_ledger::ports::AssignedAdvances`]). It is the assignment's share
+/// of that credit (`credit × amount / advance`, as on a repost), but no more than the VAT of the
+/// part assigned less what the assignment and the other registrations charged. The result is split
+/// by rate, using the rates on the registration date. It is nothing if the assignment itself
+/// already charged the credit of that date (it was reposted after the registration).
 pub(super) fn owed(
     ctx: &dyn PostingReads,
     doc: &Document,
     supplier: &Deal,
     amount: Amount,
-    credit: &engine::ports::AdvanceCredit,
+    credit: &module_sdk_ledger::ports::AdvanceCredit,
 ) -> Result<Vec<(String, Amount, Amount)>> {
-    let own: Vec<engine::gl::StoredGlEntry> = ctx.gl_entries(&EntryQuery {
+    let own: Vec<module_sdk_ledger::gl::StoredGlEntry> = ctx.gl_entries(&EntryQuery {
         org: Some(doc.org),
         recorder: Some(doc.id),
         dr: Some(acc::TAX_CREDIT.code().to_string()),
@@ -193,20 +198,20 @@ pub(super) fn owed(
     let charged: Amount = own.iter().map(|e| e.entry.amount).sum::<Amount>() + by_others;
     let left = (part_vat(ctx, doc, supplier, amount)? - charged).max_of(Amount::ZERO);
     let balance = ctx.balance_total_excluding(
-        engine::settlements::REGISTER,
+        module_sdk_ledger::settlements::REGISTER,
         &doc.org,
         MomentBound::Before(doc.moment()),
-        &engine::settlements::filter(
+        &module_sdk_ledger::settlements::filter(
             supplier.counterparty,
             supplier.contract,
-            engine::settlements::Side::Supplier,
+            module_sdk_ledger::settlements::Side::Supplier,
         ),
         &Exclude::recorder(doc.id),
     )?;
-    let r = engine::settlements::SettlementRecord::F;
+    let r = module_sdk_ledger::settlements::SettlementRecord::F;
     // The advance in hryvnias (a negative balance of the register).
     let advance = (-balance.amount(r.amount.name())?).max_of(Amount::ZERO);
-    let vat = share(credit.credit, amount, advance).min_of(left);
+    let vat = share(credit.credit, amount, advance)?.min_of(left);
     if !vat.is_positive() {
         return Ok(Vec::new());
     }
@@ -232,14 +237,14 @@ fn grown(changes: &[(Date, Amount)]) -> Vec<(Date, Amount)> {
 
 /// The share of the credit `credit` on the advance `advance` that the assigned part `amount` takes:
 /// `credit × amount / advance`, or all of it for the whole advance.
-pub(super) fn share(credit: Amount, amount: Amount, advance: Amount) -> Amount {
+pub(super) fn share(credit: Amount, amount: Amount, advance: Amount) -> Result<Amount> {
     if !advance.is_positive() || amount >= advance {
-        return credit;
+        return Ok(credit);
     }
-    (credit.mul_dec(amount.decimal()))
+    credit
+        .mul_dec(amount.decimal())
         .div_dec(advance.decimal())
-        // saturate: the advance is positive (checked above), so the division is always defined
-        .unwrap_or(Amount::ZERO)
+        .ok_or_else(|| Error::internal(format!("the share of the credit in the advance {advance}")))
 }
 
 /// Splits `amount` of the advance to `supplier` before `doc` by rate, using the rates of the
@@ -307,7 +312,7 @@ pub(super) fn assigned(
             .map(|p| p.vat)
             .sum());
     }
-    Ok(share(credit, amount, advance))
+    share(credit, amount, advance)
 }
 
 /// The VAT that the part `amount` of the advance to `supplier` bears at its rates: the upper limit
@@ -333,9 +338,9 @@ fn by_rate(
     parts: &[RatePart],
     vat: Amount,
 ) -> Result<Vec<(String, Amount, Amount)>> {
-    let weights: Vec<kernel::CurAmount> = parts
+    let weights: Vec<module_sdk_ledger::kernel::CurAmount> = parts
         .iter()
-        .map(|p| kernel::CurAmount::uah(p.vat))
+        .map(|p| module_sdk_ledger::kernel::CurAmount::uah(p.vat))
         .collect();
     let shares = Amount::allocate_by(vat, &weights)?;
     parts
@@ -391,7 +396,7 @@ pub(super) fn post(
         Some(d) => format!(
             "Податкові зобов'язання з ПДВ за {norm}: право на товар за авансом відступлено, {} — у періоді податкового кредиту за ПН постачальника {}",
             doc.number,
-            kernel::format_date_ua(d)
+            module_sdk_ledger::kernel::format_date_ua(d)
         ),
         None => format!(
             "Податкові зобов'язання з ПДВ за {norm}: право на товар за авансом відступлено, {}",
@@ -411,8 +416,8 @@ pub(super) fn post(
     };
     set.entry(vat::liability::direct(entry, tax.as_deref()));
     for (rate, base, v) in by_rate(&rates, &parts, vat)? {
-        let attrs = engine::vat::attrs::VatEventAttrs {
-            vat_rate: engine::vat::attrs::VatEventAttrs::rate_of(&rate)?,
+        let attrs = module_sdk_ledger::vat::attrs::VatEventAttrs {
+            vat_rate: module_sdk_ledger::vat::attrs::VatEventAttrs::rate_of(&rate)?,
             doc_type: Some(CLAIM_ASSIGNMENT.to_string()),
             base: Some(base),
             ..Default::default()
@@ -439,10 +444,12 @@ pub(super) fn waiting(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<S
     }
     let mut vat = Amount::ZERO;
     for m in ctx.recorder_movements(&doc.id)? {
-        if m.register == engine::settlements::REGISTER {
-            vat += m
-                .row
-                .amount(engine::settlements::SettlementRecord::F.vat_amount.name())?;
+        if m.register == module_sdk_ledger::settlements::REGISTER {
+            vat += m.row.amount(
+                module_sdk_ledger::settlements::SettlementRecord::F
+                    .vat_amount
+                    .name(),
+            )?;
         }
     }
     let charged: Amount = ctx
@@ -471,13 +478,13 @@ pub(super) fn waiting_warning(vat: Amount, charged: Amount) -> Option<String> {
     let lead = if charged.is_zero() {
         format!(
             "Зареєстрованої ПН постачальника на цей аванс немає: податкового кредиту з його ПДВ ({}) немає, тож ПЗ за пп. «а» п. 198.5 ПКУ не нараховано — компенсувати нічого",
-            kernel::format_amount_ua(vat)
+            module_sdk_ledger::kernel::format_amount_ua(vat)
         )
     } else {
         format!(
             "ПН постачальника на цей аванс зареєстровано не на всю суму: ПЗ за пп. «а» п. 198.5 ПКУ нараховано лише з ПДВ, що є в податковому кредиті, — {} з {}",
-            kernel::format_amount_ua(charged),
-            kernel::format_amount_ua(vat)
+            module_sdk_ledger::kernel::format_amount_ua(charged),
+            module_sdk_ledger::kernel::format_amount_ua(vat)
         )
     };
     Some(format!(
@@ -499,16 +506,16 @@ mod tests {
 
     #[test]
     fn the_part_assigned_takes_its_share_of_the_credit() {
-        assert_eq!(share(a("1000"), a("6000"), a("6000")), a("1000"));
+        assert_eq!(share(a("1000"), a("6000"), a("6000")).unwrap(), a("1000"));
         // 600 × 1 800 / 3 600 = 300,00
-        assert_eq!(share(a("600"), a("1800"), a("3600")), a("300"));
+        assert_eq!(share(a("600"), a("1800"), a("3600")).unwrap(), a("300"));
         // 1 000 × 1 000 / 3 000 = 333,33
-        assert_eq!(share(a("1000"), a("1000"), a("3000")), a("333.33"));
+        assert_eq!(share(a("1000"), a("1000"), a("3000")).unwrap(), a("333.33"));
     }
 
     #[test]
     fn a_part_whose_base_is_unknown_is_an_error_not_a_missing_event() {
-        let rates = engine::testing::vat_rates_on(d("2026-11-15"));
+        let rates = module_sdk_ledger::testing::vat_rates_on(d("2026-11-15"));
         let parts = [RatePart {
             rate: "невідома".into(),
             gross: a("6000"),
@@ -535,7 +542,7 @@ mod tests {
 
     #[test]
     fn the_base_of_a_part_in_the_credit_is_its_gross_less_its_vat() {
-        let rates = engine::testing::vat_rates_on(d("2026-11-15"));
+        let rates = module_sdk_ledger::testing::vat_rates_on(d("2026-11-15"));
         let parts = [RatePart {
             rate: "20".into(),
             gross: a("6000"),

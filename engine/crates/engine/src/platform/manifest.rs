@@ -94,6 +94,23 @@ pub struct Declared;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Undeclared;
 
+/// Why a document type has no print form of its own. Ст. 9 Закону № 996-XIV asks for the mandatory
+/// details in a primary document: one that records a business operation of the organization. The
+/// list is closed: «the form is not written yet» is not a reason.
+// surface: Why a document type has no print form of its own ([`Manifest::unprinted`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoPrintForm {
+    /// The operation is confirmed by a document that another party draws up (a tax invoice of the
+    /// supplier registered in ЄРПН, a statement of the bank): the type records its details.
+    CounterpartyDocument,
+    /// The type records no business operation: a plan, a figure of a calculation, a row of a tax
+    /// register, a fact that a decision or an extract of an authority confirms.
+    NotPrimary,
+    /// The type sets how the program counts: a setting valid from a date, or the figures from
+    /// before the start of the accounting in the program.
+    Setup,
+}
+
 /// What a module declares about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest<S = Declared> {
@@ -152,9 +169,9 @@ pub struct Manifest<S = Declared> {
     /// `x-valuesFrom` for params whose values the module lists ([`Manifest::values_from`]):
     /// `(method or prefix with a dot, param, source method, what)`.
     pub values_from: Vec<(String, String, String, String)>,
-    /// The module's document types without their own print form, each with the finding that records
-    /// the gap ([`Manifest::unprinted`]).
-    pub unprinted: Vec<(&'static str, &'static str)>,
+    /// The module's document types without their own print form, each with the reason
+    /// ([`Manifest::unprinted`]).
+    pub unprinted: Vec<(&'static str, NoPrintForm)>,
     /// What kind of personal data of natural persons its documents, reports, catalogs and print
     /// forms carry ([`Manifest::personal_data`]): every export of one of them to a file is an
     /// operation in the journal of changes ([`crate::audit::export`]).
@@ -377,14 +394,13 @@ impl<S> Manifest<S> {
         self
     }
 
-    /// Marks a document type of the module that has no separate print form (ст. 9 Закону 996-XIV;
-    /// the check D13 of `platform::declare`): an explicit exception naming the finding that records
-    /// the gap (`finding`: the report and its section). It is a product gap, not a choice: the
-    /// exception is removed once the type prints, and an exception for a type that prints, or that
-    /// the module does not register, fails `build`.
+    /// Marks a document type of the module that has no print form of its own and names why no norm
+    /// asks for one ([`NoPrintForm`]; the check D13 of `platform::declare`). A type that records a
+    /// business operation of the organization has no such reason: it prints. An exception for a
+    /// type that prints, or that the module does not register, fails `build`.
     // surface: A document type of the module without its own print form
-    pub fn unprinted(mut self, document: &'static str, finding: &'static str) -> Self {
-        self.unprinted.push((document, finding));
+    pub fn unprinted(mut self, document: &'static str, reason: NoPrintForm) -> Self {
+        self.unprinted.push((document, reason));
         self
     }
 
@@ -805,7 +821,7 @@ impl Applicability {
     pub fn and(self, when: Option<&Visibility>, p: &dyn ProfileFacts) -> Self {
         match (self, when) {
             (Applicability::Applies, Some(w)) if !w.holds(p) => {
-                Applicability::NotApplicable(NotApplicable::of(&w.describe(), w, p))
+                Applicability::NotApplicable(NotApplicable::of(&w.describe_failing(p), w, p))
             }
             (a, _) => a,
         }
@@ -886,6 +902,12 @@ impl App {
                 &Visibility::legal_entity(),
                 p,
             ));
+        }
+        if let Applied::ClosingStep(code) = item
+            && let Some((when, reason)) = self.closing_step_concerns(code)
+            && !when.holds(p)
+        {
+            return Applicability::NotApplicable(NotApplicable::of(reason, &when, p));
         }
         Applicability::Applies
             .and(self.own_condition(item).as_ref(), p)
@@ -1415,6 +1437,10 @@ mod tests {
         let vat = Visibility::flag(VatPayer);
         assert!(NotApplicable::of("ПДВ", &vat, &fop1).switch_on.is_empty());
         assert_eq!(legal.describe(), "юридична особа, є наймані працівники");
+        // The reason names only what the organization is not.
+        assert_eq!(legal.describe_failing(&fop1), legal.describe());
+        let company = TestProfile::of(&[]);
+        assert_eq!(legal.describe_failing(&company), "є наймані працівники");
         // The fixed assets: the flag switches them on for a ФОП too.
         let assets = Visibility::flag(HasFixedAssets);
         let n = NotApplicable::of("основні засоби", &assets, &fop1);

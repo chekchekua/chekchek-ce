@@ -6,8 +6,8 @@
 //! accountant sets 100 %, the notice of a percent by the tenure says so.
 
 use chrono::NaiveDate;
-use engine::people::person::PspKind;
-use engine::prelude::*;
+use module_sdk_ledger::people::person::PspKind;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::{Employee, PersonInfo, VacationRightKind, vacation_right_rows};
 
@@ -16,7 +16,7 @@ use crate::hr::{Employee, PersonInfo, VacationRightKind, vacation_right_rows};
 /// contributions were paid from, regardless of the tenure. The point is in the law since
 /// 14.08.2021 (Закон № 1667-IX), before the first resident, so the status needs no date of its own.
 pub(crate) fn is_resident_specialist(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     emp: &Employee,
     start: NaiveDate,
 ) -> Result<bool> {
@@ -36,7 +36,7 @@ pub(crate) fn is_resident_specialist(
 /// * the 1st or the 2nd category of the Chornobyl catastrophe: the right to the additional leave
 ///   or the tax benefit (пп. «в» пп. 169.1.3 ПКУ).
 pub(crate) fn full_pay(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     emp: &Employee,
     start: NaiveDate,
 ) -> Result<bool> {

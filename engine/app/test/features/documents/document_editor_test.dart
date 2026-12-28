@@ -5,6 +5,7 @@ import 'package:oblik/core/api/ledger_api.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/rpc/rpc_client.dart';
+import 'package:oblik/core/rpc/rpc_exception.dart';
 import 'package:oblik/features/documents/document_editor.dart';
 
 import '../../support/fake_rpc.dart';
@@ -28,16 +29,231 @@ void main() {
     expect(rpc.lastParams('doc.get'), {'id': invoiceId});
   });
 
-  test('new document starts dirty and passes basedOn', () async {
-    rpc.onValue('doc.new', invoiceJson(id: null));
-    await editor.loadNew(org: orgId, basedOn: paymentId);
-    expect(rpc.lastParams('doc.new'), {
-      'type': 'trade.sales_invoice',
-      'org': orgId,
-      'basedOn': paymentId,
+  test(
+    'a draft entered «на підставі» passes basedOn and starts unchanged',
+    () async {
+      rpc.onValue('doc.new', invoiceJson(id: null));
+      await editor.loadNew(org: orgId, basedOn: paymentId);
+      expect(rpc.lastParams('doc.new'), {
+        'type': 'trade.sales_invoice',
+        'org': orgId,
+        'basedOn': paymentId,
+      });
+      expect(editor.doc!.isNew, isTrue);
+      expect(editor.dirty, isFalse);
+    },
+  );
+
+  group('the button of a service', () {
+    const refresh = ExtActionMeta(
+      service: 'crm',
+      serviceName: 'CRM',
+      code: 'refresh',
+      label: 'Оновити з CRM',
+    );
+    late Completer<Object?> answer;
+    late Future<ServiceOutcome?> running;
+
+    /// The button is pressed; the service has not answered yet.
+    Future<void> press() async {
+      answer = Completer<Object?>();
+      rpc
+        ..on('doc.recalculate', (p) => recalcInvoice(asJsonMap(p['doc'])))
+        ..on('webhook.action.run', (_) => answer.future);
+      await editor.loadExisting(invoiceId);
+      running = editor.runServiceAction(refresh);
+      await pumpEventQueue();
+    }
+
+    test('takes everything it answers when nothing was typed', () async {
+      await press();
+      answer.complete({
+        'patch': {
+          'header': {'warehouse': null},
+          'tables': {'goods': <Object?>[]},
+        },
+      });
+      expect((await running)!.kept, isEmpty);
+      expect(editor.doc!.header['warehouse'], isNull);
+      expect(editor.doc!.rows('goods'), isEmpty);
     });
-    expect(editor.doc!.isNew, isTrue);
-    expect(editor.dirty, isTrue);
+
+    test('keeps the header field typed meanwhile', () async {
+      await press();
+      editor.setHeader('vatMode', 'INCLUDED', commit: true);
+      answer.complete({
+        'patch': {
+          'header': {'vatMode': 'ON_TOP', 'warehouse': null},
+        },
+      });
+      expect((await running)!.kept, ['ПДВ']);
+      expect(editor.doc!.header['vatMode'], 'INCLUDED');
+      expect(editor.doc!.header['warehouse'], isNull);
+    });
+
+    test('the totals follow an edit made meanwhile, also when the service '
+        'gives no values or does not answer', () async {
+      // 2 × 600 = 1 200, VAT 240 → 1 440; 3 × 600 = 1 800, VAT 360 → 2 160.
+      for (final end in [
+        () => answer.complete({'message': 'Нових даних немає'}),
+        () => answer.completeError(
+          const RpcException(code: 1006, message: 'Сервіс не відповів'),
+        ),
+      ]) {
+        await press();
+        editor.setCell('goods', 0, 'qty', '3.000');
+        await pumpEventQueue();
+        expect(editor.doc!.totals['total'], '1440.00');
+        end();
+        await running;
+        expect(editor.doc!.totals['total'], '2160.00');
+      }
+      expect(editor.actionError.toString(), contains('Сервіс не відповів'));
+    });
+  });
+
+  group('what is typed while the server answers stays', () {
+    const fill = 'trade.salesInvoice.fill';
+    late Completer<Object?> answer;
+
+    setUp(() {
+      answer = Completer<Object?>();
+      rpc
+        ..on('doc.recalculate', (p) => recalcInvoice(asJsonMap(p['doc'])))
+        ..on(fill, (_) => answer.future)
+        ..on('doc.save', (_) => answer.future);
+    });
+
+    /// The document the command filled: 7 pieces, the VAT mode of its own.
+    JsonMap filled() {
+      final doc = invoiceJson(qty: '7.000');
+      return {
+        ...doc,
+        'header': {...asJsonMap(doc['header']), 'vatMode': 'ON_TOP'},
+        'comment': 'Заповнено',
+      };
+    }
+
+    test('a command: the field typed meanwhile, and the filled rows', () async {
+      await editor.loadExisting(invoiceId);
+      final running = editor.runCommand(fill);
+      await pumpEventQueue();
+      editor.setHeader('vatMode', 'INCLUDED', commit: true);
+      answer.complete(filled());
+      await running;
+      expect(editor.doc!.header['vatMode'], 'INCLUDED');
+      expect(editor.doc!.rows('goods').single['qty'], '7.000');
+      expect(editor.doc!.comment, 'Заповнено');
+      // The server recalculates what is on the form now.
+      final sent = asJsonMap(rpc.lastParams('doc.recalculate')['doc']);
+      expect(asJsonMap(sent['header'])['vatMode'], 'INCLUDED');
+      expect(asJsonList(asJsonMap(sent['tables'])['goods']), hasLength(1));
+    });
+
+    test('a command: the rows, the date and the comment typed meanwhile, with '
+        'the totals of these rows', () async {
+      await editor.loadExisting(invoiceId);
+      final running = editor.runCommand(fill);
+      await pumpEventQueue();
+      editor
+        ..setCell('goods', 0, 'qty', '3.000')
+        ..setDate('2026-03-16', commit: false)
+        ..setComment('Мій коментар');
+      answer.complete(filled());
+      await running;
+      expect(editor.doc!.rows('goods').single['qty'], '3.000');
+      expect(editor.doc!.date, '2026-03-16');
+      expect(editor.doc!.comment, 'Мій коментар');
+      // 3 × 600 = 1 800, VAT 360 → 2 160.
+      expect(editor.doc!.totals['total'], '2160.00');
+    });
+
+    test('a command that gives values: the field typed meanwhile', () async {
+      await editor.loadExisting(invoiceId);
+      final running = editor.runCommand(fill);
+      await pumpEventQueue();
+      editor.setHeader('vatMode', 'INCLUDED', commit: true);
+      answer.complete({'vatMode': 'ON_TOP'});
+      await running;
+      expect(editor.doc!.header['vatMode'], 'INCLUDED');
+    });
+
+    test(
+      'a command of a new draft (onNew): the draft is changed then',
+      () async {
+        rpc.onValue('doc.new', {
+          ...invoiceJson(id: null),
+          'availableActions': [
+            {'id': fill, 'enabled': true, 'reason': null},
+          ],
+        });
+        final e = DocumentEditor(
+          api: LedgerApi(rpc),
+          meta: DocumentTypeMeta.fromJson({
+            ...salesInvoiceMeta,
+            'commands': [
+              {'method': fill, 'label': 'Заповнити', 'onNew': true},
+            ],
+          }),
+        );
+        addTearDown(e.dispose);
+        final running = e.loadNew(org: orgId);
+        await pumpEventQueue();
+        e.setHeader('vatMode', 'INCLUDED', commit: true);
+        answer.complete(invoiceJson(id: null, qty: '5.000'));
+        await running;
+        expect(e.doc!.header['vatMode'], 'INCLUDED');
+        expect(e.doc!.rows('goods').single['qty'], '5.000');
+        expect(e.dirty, isTrue);
+      },
+    );
+
+    test('a save: the document is saved, what was typed meanwhile is a change '
+        'of it', () async {
+      await editor.loadExisting(invoiceId);
+      editor.setHeader('vatMode', 'INCLUDED', commit: false);
+      final running = editor.save();
+      await pumpEventQueue();
+      final sent = asJsonMap(rpc.lastParams('doc.save')['doc']);
+      editor.setCell('goods', 0, 'qty', '3.000');
+      answer.complete({...sent, 'version': 4});
+      expect((await running)!.version, 4);
+      expect(editor.doc!.version, 4);
+      expect(editor.doc!.rows('goods').single['qty'], '3.000');
+      expect(editor.doc!.totals['total'], '2160.00');
+      expect(editor.dirty, isTrue);
+    });
+
+    test('a save with nothing typed leaves the form without changes', () async {
+      await editor.loadExisting(invoiceId);
+      editor.setHeader('vatMode', 'INCLUDED', commit: false);
+      final running = editor.save();
+      await pumpEventQueue();
+      answer.complete({
+        ...asJsonMap(rpc.lastParams('doc.save')['doc']),
+        'version': 4,
+      });
+      await running;
+      expect(editor.dirty, isFalse);
+    });
+
+    test(
+      'a refused save: the totals follow what was typed meanwhile',
+      () async {
+        await editor.loadExisting(invoiceId);
+        editor.setHeader('vatMode', 'INCLUDED', commit: false);
+        final running = editor.save();
+        await pumpEventQueue();
+        editor.setCell('goods', 0, 'qty', '3.000');
+        answer.completeError(
+          const RpcException(code: 1006, message: 'Період закрито'),
+        );
+        expect(await running, isNull);
+        expect(editor.doc!.rows('goods').single['qty'], '3.000');
+        expect(editor.doc!.totals['total'], '2160.00');
+        expect(editor.actionError.toString(), contains('Період закрито'));
+      },
+    );
   });
 
   group('a command run on a new draft (onNew)', () {

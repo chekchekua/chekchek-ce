@@ -1,8 +1,9 @@
 //! The rules that split an amount into parts that add up to it: the withholdings by settlement
 //! accounts, a payment by an average by months and a civil-law fee by months.
 
-use engine::prelude::*;
-use kernel::trace::{Calc, Source, Val};
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::kernel::trace::{Calc, Source, Val};
+use module_sdk_ledger::prelude::*;
 
 /// Splits withholdings between settlement accounts proportionally to the taxable income on each
 /// account. Returns shares in the order of `weights`; all goes to the first account when the
@@ -27,12 +28,7 @@ pub fn split_by_weights(total: Amount, weights: &[Amount]) -> Vec<Amount> {
 pub fn split_by_days(total: Amount, daily: Decimal, days: &[u32]) -> Vec<Amount> {
     let mut c = Calc::off();
     let total = c.amount("total", total, Source::Input);
-    let daily = c.operand(
-        "average",
-        daily,
-        kernel::trace::Unit::MoneyExact,
-        Source::Input,
-    );
+    let daily = c.operand("average", daily, Unit::MoneyExact, Source::Input);
     let days: Vec<Val> = days
         .iter()
         .map(|d| c.days("days", i64::from(*d), Source::Input))
@@ -114,7 +110,13 @@ mod tests {
         let mut c = Calc::on();
         let fee = c.amount("fee", a("10000"), Source::Input);
         let w: Vec<Val> = (0..3)
-            .map(|_| c.constant("monthShare", Decimal::ONE, kernel::trace::Unit::Count))
+            .map(|_| {
+                c.constant(
+                    "monthShare",
+                    Decimal::ONE,
+                    module_sdk_ledger::kernel::trace::Unit::Count,
+                )
+            })
             .collect();
         let all = c.count("months", 3, Source::Input);
         let parts = split_proportionally_t(&mut c, &fee, &w, &all);

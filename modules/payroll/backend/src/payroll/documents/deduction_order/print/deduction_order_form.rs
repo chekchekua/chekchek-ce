@@ -4,15 +4,15 @@
 //! There is no standard form, so it carries the mandatory details of a primary document (ст. 9
 //! Закону № 996-XIV).
 
-use engine::prelude::*;
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
 
 use crate::payroll::documents::deduction_order::{
     DeductionKind, DeductionMethod, DeductionOrderHeader,
 };
 use crate::payroll::print::common::{OrderData, employee_block};
 use crate::print::common::{expect_document, hryvnias};
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 /// Form `payroll.deduction_order_form`.
 pub struct DeductionOrderForm;
@@ -51,29 +51,8 @@ impl PrintForm for DeductionOrderForm {
         );
         // saturate: print: a missing or unreadable value prints as a blank cell (the document
         // was checked when posted)
-        let amount = h.amount.unwrap_or_default();
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-        // was checked when posted)
         let debt_total = h.debt_total.unwrap_or_default();
-        let size = match h.method {
-            Some(DeductionMethod::Share) => format!(
-                "{} заробітку",
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                // was checked when posted)
-                h.share.map(|s| s.format_ua()).unwrap_or_default()
-            ),
-            Some(DeductionMethod::Percent) => format!(
-                "{} %",
-                h.percent
-                    .map(|s| s.decimal().normalize().to_string())
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                    // was checked when posted)
-                    .unwrap_or_default()
-            ),
-            Some(DeductionMethod::Total) => format!("{} загалом", hryvnias(debt_total)),
-            // A fixed sum; a blank method is printed the same way.
-            Some(DeductionMethod::Fixed) | None => format!("{} на місяць", hryvnias(amount)),
-        };
+        let size = size_text(&h, debt_total);
         d.line("Розмір", size, None);
         if h.min_guaranteed.is_some_and(|b| b) {
             d.line(
@@ -85,40 +64,7 @@ impl PrintForm for DeductionOrderForm {
         if debt_total.is_positive() && h.method != Some(DeductionMethod::Total) {
             d.line("Загальна сума боргу", hryvnias(debt_total), None);
         }
-        // A damage recovery order (ст. 136 КЗпП) shows the day the damage was found (it sets the
-        // order term and the day of the average monthly earnings), the notice, the liability and
-        // the limit of the order.
-        if h.kind == Some(DeductionKind::Damage136) {
-            d.line(
-                f.damage_found_on.label(),
-                date_text(h.damage_found_on),
-                Some("розпорядження — не пізніше двох тижнів від цієї дати (ч. 2 ст. 136 КЗпП)"),
-            );
-            d.line(
-                "Дата повідомлення працівника",
-                date_text(h.notified_on),
-                Some("до виконання — не раніше семи днів від цієї дати (ч. 2 ст. 136 КЗпП)"),
-            );
-            let liability = match h.liability {
-                Some(l) => l.label().to_string(),
-                None => String::new(),
-            };
-            d.line(f.liability.label(), liability, None);
-            if let (Some(found), Some(emp)) = (h.damage_found_on, h.employee) {
-                // Uses the same amount that the order check compares the damage with.
-                let monthly = crate::payroll::documents::average_payment::average_monthly_on(
-                    ctx,
-                    doc,
-                    &emp.id(),
-                    found,
-                )?;
-                d.line(
-                    "Середній місячний заробіток на дату виявлення",
-                    hryvnias(monthly),
-                    Some("межа покриття шкоди за розпорядженням (ч. 1 ст. 136 КЗпП; Порядок № 100, п. 8)"),
-                );
-            }
-        }
+        damage_lines(ctx, doc, &h, &mut d)?;
         let recipient = match h.recipient {
             Some(r) => ctx
                 .catalog_item_opt(&r.id())?
@@ -172,6 +118,76 @@ impl PrintForm for DeductionOrderForm {
         d.sections.push(json!({ "note": note }));
         d.build(ctx, doc)
     }
+}
+
+/// The size of the deduction in the words of its method.
+fn size_text(h: &<DeductionOrderHeader as FieldSet>::Draft, debt_total: Amount) -> String {
+    // saturate: print: a missing or unreadable value prints as a blank cell (the document
+    // was checked when posted)
+    let amount = h.amount.unwrap_or_default();
+    match h.method {
+        Some(DeductionMethod::Share) => format!(
+            "{} заробітку",
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document
+            // was checked when posted)
+            h.share.map(|s| s.format_ua()).unwrap_or_default()
+        ),
+        Some(DeductionMethod::Percent) => format!(
+            "{} %",
+            h.percent
+                .map(|s| s.decimal().normalize().to_string())
+                // saturate: print: a missing or unreadable value prints as a blank cell (the document
+                // was checked when posted)
+                .unwrap_or_default()
+        ),
+        Some(DeductionMethod::Total) => format!("{} загалом", hryvnias(debt_total)),
+        // A fixed sum; a blank method is printed the same way.
+        Some(DeductionMethod::Fixed) | None => format!("{} на місяць", hryvnias(amount)),
+    }
+}
+
+fn damage_lines(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    h: &<DeductionOrderHeader as FieldSet>::Draft,
+    d: &mut OrderData,
+) -> Result<()> {
+    let f = DeductionOrderHeader::F;
+    // A damage recovery order (ст. 136 КЗпП) shows the day the damage was found (it sets the
+    // order term and the day of the average monthly earnings), the notice, the liability and
+    // the limit of the order.
+    if h.kind == Some(DeductionKind::Damage136) {
+        d.line(
+            f.damage_found_on.label(),
+            date_text(h.damage_found_on),
+            Some("розпорядження — не пізніше двох тижнів від цієї дати (ч. 2 ст. 136 КЗпП)"),
+        );
+        d.line(
+            "Дата повідомлення працівника",
+            date_text(h.notified_on),
+            Some("до виконання — не раніше семи днів від цієї дати (ч. 2 ст. 136 КЗпП)"),
+        );
+        let liability = match h.liability {
+            Some(l) => l.label().to_string(),
+            None => String::new(),
+        };
+        d.line(f.liability.label(), liability, None);
+        if let (Some(found), Some(emp)) = (h.damage_found_on, h.employee) {
+            // Uses the same amount that the order check compares the damage with.
+            let monthly = crate::payroll::documents::average_payment::average_monthly_on(
+                ctx,
+                doc,
+                &emp.id(),
+                found,
+            )?;
+            d.line(
+                    "Середній місячний заробіток на дату виявлення",
+                    hryvnias(monthly),
+                    Some("межа покриття шкоди за розпорядженням (ч. 1 ст. 136 КЗпП; Порядок № 100, п. 8)"),
+                );
+        }
+    }
+    Ok(())
 }
 
 /// A date on the form; an empty line if there is none.

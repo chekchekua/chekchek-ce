@@ -69,6 +69,13 @@ pub static TURN_CUR_DR: Sum = ColumnKey::flow("turnCurDr");
 pub static TURN_CUR_CR: Sum = ColumnKey::flow("turnCurCr");
 pub static CLOSE_CUR_DR: Sum = ColumnKey::state("closeCurDr");
 pub static CLOSE_CUR_CR: Sum = ColumnKey::state("closeCurCr");
+/// The unit of the quantities of a row of the ОСВ with «Кількість».
+pub static UNIT: Text = ColumnKey::flow("unit");
+/// The quantities of the ОСВ with «Кількість»: the net opening one, the turnovers, the closing one.
+pub static OPEN_QTY: ColumnKey<Qty> = ColumnKey::state("openQty");
+pub static TURN_QTY_DR: ColumnKey<Qty> = ColumnKey::flow("turnQtyDr");
+pub static TURN_QTY_CR: ColumnKey<Qty> = ColumnKey::flow("turnQtyCr");
+pub static CLOSE_QTY: ColumnKey<Qty> = ColumnKey::state("closeQty");
 
 /// A column of a turnover made from the data (`dr_<рахунок>`, `cr_<рахунок>`, `in_<рахунок>`,
 /// the totals of a side): an amount, a flow.

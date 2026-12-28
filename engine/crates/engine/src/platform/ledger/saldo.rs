@@ -19,6 +19,7 @@ use kernel::{Amount, Id, Period};
 use crate::ctx::ReadCtx;
 use crate::error::Result;
 use crate::platform::ledger::accounts::{AccountKind, Chart};
+use crate::platform::ledger::folds::Folds;
 use crate::platform::ledger::gl::split_scaled;
 use crate::platform::ledger::registers::SqlParams;
 
@@ -62,13 +63,6 @@ fn collapsed(chart: &Chart, account: &str) -> bool {
     chart.get(account).is_some_and(|a| {
         a.kind != AccountKind::ActivePassive || (a.subconto.is_empty() && !a.currency)
     })
-}
-
-fn kind_of(chart: &Chart, account: &str) -> AccountKind {
-    chart
-        .get(account)
-        .map(|a| a.kind)
-        .unwrap_or(AccountKind::ActivePassive)
 }
 
 /// The codes in the subtree of `account` (every account if it is empty).
@@ -131,6 +125,57 @@ impl Drop for ReadSnapshot<'_> {
     }
 }
 
+/// Adds the whole months: those before the period give the opening balance, those inside it
+/// the turnovers.
+fn add_whole_months(
+    folds: &Folds<'_>,
+    org: &Id,
+    codes: Option<&[String]>,
+    (from, to): (NaiveDate, NaiveDate),
+    chart: &Chart,
+    nets: &mut BTreeMap<String, Net>,
+) -> Result<()> {
+    let (first, last) = (Period::of(from), Period::of(to));
+    let whole = |p: Period| p.first_day() >= from && p.last_day() <= to;
+    let mut p = SqlParams::new();
+    let o = p.push(*org);
+    let up_to = p.push(last.to_string());
+    let mut sql = format!(
+        "SELECT period, account, dr_amount, cr_amount FROM drv_core_gl_totals
+          WHERE org_id = {o} AND period <= {up_to}"
+    );
+    if let Some(codes) = codes {
+        sql.push_str(&format!(
+            " AND account IN {}",
+            p.push_list(codes.iter().cloned())
+        ));
+    }
+    let mut stmt = folds.conn().prepare_cached(&sql)?;
+    let refs = p.refs();
+    let mut rows = stmt.query(refs.as_slice())?;
+    let (first_s, last_s) = (first.to_string(), last.to_string());
+    while let Some(r) = rows.next()? {
+        let period: String = r.get(0)?;
+        let account: String = r.get(1)?;
+        if !collapsed(chart, &account) {
+            continue;
+        }
+        let (dr, cr): (i64, i64) = (r.get(2)?, r.get(3)?);
+        let cut = (period == first_s && !whole(first)) || (period == last_s && !whole(last));
+        if cut {
+            continue;
+        }
+        let n = nets.entry(account).or_default();
+        if period < first_s {
+            n.open += dr - cr;
+        } else {
+            n.turn_dr += dr;
+            n.turn_cr += cr;
+        }
+    }
+    Ok(())
+}
+
 impl ReadCtx<'_> {
     /// [`ReadCtx::account_saldo`] computed from the entries: the balance at the start of `from`,
     /// the turnovers and the balance at the end of `to` (the queries of the account balance and
@@ -184,105 +229,16 @@ impl ReadCtx<'_> {
         // the posting context does (the engine or a module calls the method directly;
         // `platform::verdict::capture::of_method`).
         let _read = crate::platform::verdict::capture::method(self.capture_key(), "account_saldo");
-        let folds = self.folds()?;
         let codes = codes(chart, account)?;
-        let (first, last) = (Period::of(from), Period::of(to));
-        let whole = |p: Period| p.first_day() >= from && p.last_day() <= to;
         let mut nets: BTreeMap<String, Net> = BTreeMap::new();
-        // Whole months: those before the period give the opening balance, those inside it the
-        // turnovers.
-        {
-            let mut p = SqlParams::new();
-            let o = p.push(*org);
-            let up_to = p.push(last.to_string());
-            let mut sql = format!(
-                "SELECT period, account, dr_amount, cr_amount FROM drv_core_gl_totals
-                  WHERE org_id = {o} AND period <= {up_to}"
-            );
-            if let Some(codes) = &codes {
-                sql.push_str(&format!(
-                    " AND account IN {}",
-                    p.push_list(codes.iter().cloned())
-                ));
-            }
-            let mut stmt = folds.conn().prepare_cached(&sql)?;
-            let refs = p.refs();
-            let mut rows = stmt.query(refs.as_slice())?;
-            let (first_s, last_s) = (first.to_string(), last.to_string());
-            while let Some(r) = rows.next()? {
-                let period: String = r.get(0)?;
-                let account: String = r.get(1)?;
-                if !collapsed(chart, &account) {
-                    continue;
-                }
-                let (dr, cr): (i64, i64) = (r.get(2)?, r.get(3)?);
-                let cut =
-                    (period == first_s && !whole(first)) || (period == last_s && !whole(last));
-                if cut {
-                    continue;
-                }
-                let n = nets.entry(account).or_default();
-                if period < first_s {
-                    n.open += dr - cr;
-                } else {
-                    n.turn_dr += dr;
-                    n.turn_cr += cr;
-                }
-            }
-        }
-        // The months the period cuts: their entries.
-        let mut cut: Vec<Period> = Vec::new();
-        for p in [first, last] {
-            if !whole(p) && !cut.contains(&p) {
-                cut.push(p);
-            }
-        }
-        for p in cut {
-            for side in ["dr", "cr"] {
-                let mut q = SqlParams::new();
-                let o = q.push(*org);
-                let start = q.push(p.first_day());
-                let end = q.push(p.last_day());
-                let f = q.push(from);
-                let t = q.push(to);
-                let mut sql = format!(
-                    "SELECT {side}_account,
-                            SUM(CASE WHEN date < {f} THEN amount ELSE 0 END),
-                            SUM(CASE WHEN date >= {f} AND date <= {t} THEN amount ELSE 0 END)
-                       FROM led_core_gl_entries
-                      WHERE org_id = {o} AND date >= {start} AND date <= {end}"
-                );
-                match &codes {
-                    Some(codes) => sql.push_str(&format!(
-                        " AND {side}_account IN {}",
-                        q.push_list(codes.iter().cloned())
-                    )),
-                    None => sql.push_str(&format!(" AND {side}_account IS NOT NULL")),
-                }
-                sql.push_str(&format!(" GROUP BY {side}_account"));
-                let mut stmt = self.conn().prepare_cached(&sql)?;
-                let refs = q.refs();
-                let mut rows = stmt.query(refs.as_slice())?;
-                while let Some(r) = rows.next()? {
-                    let account: String = r.get(0)?;
-                    if !collapsed(chart, &account) {
-                        continue;
-                    }
-                    let (before, inside): (i64, i64) = (r.get(1)?, r.get(2)?);
-                    let n = nets.entry(account).or_default();
-                    if side == "dr" {
-                        n.open += before;
-                        n.turn_dr += inside;
-                    } else {
-                        n.open -= before;
-                        n.turn_cr += inside;
-                    }
-                }
-            }
-        }
+        // One transaction for the totals and the entries.
+        let folds = self.folds()?;
+        add_whole_months(&folds, org, codes.as_deref(), (from, to), chart, &mut nets)?;
+        self.add_cut_months(org, codes.as_deref(), (from, to), chart, &mut nets)?;
+
         let mut out: BTreeMap<String, AccountSaldo> = BTreeMap::new();
         for (account, n) in nets {
-            let kind = kind_of(chart, &account);
+            let kind = chart.kind_of(&account)?;
             let (open_dr, open_cr) = split_scaled(kind, n.open);
             let (close_dr, close_cr) = split_scaled(kind, n.close());
             out.insert(
@@ -311,6 +267,69 @@ impl ReadCtx<'_> {
         }
         out.retain(|_, s| !s.is_zero());
         Ok(out)
+    }
+
+    /// Adds the entries of the months the period cuts.
+    fn add_cut_months(
+        &self,
+        org: &Id,
+        codes: Option<&[String]>,
+        (from, to): (NaiveDate, NaiveDate),
+        chart: &Chart,
+        nets: &mut BTreeMap<String, Net>,
+    ) -> Result<()> {
+        let (first, last) = (Period::of(from), Period::of(to));
+        let whole = |p: Period| p.first_day() >= from && p.last_day() <= to;
+        let mut cut: Vec<Period> = Vec::new();
+        for p in [first, last] {
+            if !whole(p) && !cut.contains(&p) {
+                cut.push(p);
+            }
+        }
+        for p in cut {
+            for side in ["dr", "cr"] {
+                let mut q = SqlParams::new();
+                let o = q.push(*org);
+                let start = q.push(p.first_day());
+                let end = q.push(p.last_day());
+                let f = q.push(from);
+                let t = q.push(to);
+                let mut sql = format!(
+                    "SELECT {side}_account,
+                            SUM(CASE WHEN date < {f} THEN amount ELSE 0 END),
+                            SUM(CASE WHEN date >= {f} AND date <= {t} THEN amount ELSE 0 END)
+                       FROM led_core_gl_entries
+                      WHERE org_id = {o} AND date >= {start} AND date <= {end}"
+                );
+                match codes {
+                    Some(codes) => sql.push_str(&format!(
+                        " AND {side}_account IN {}",
+                        q.push_list(codes.iter().cloned())
+                    )),
+                    None => sql.push_str(&format!(" AND {side}_account IS NOT NULL")),
+                }
+                sql.push_str(&format!(" GROUP BY {side}_account"));
+                let mut stmt = self.conn().prepare_cached(&sql)?;
+                let refs = q.refs();
+                let mut rows = stmt.query(refs.as_slice())?;
+                while let Some(r) = rows.next()? {
+                    let account: String = r.get(0)?;
+                    if !collapsed(chart, &account) {
+                        continue;
+                    }
+                    let (before, inside): (i64, i64) = (r.get(1)?, r.get(2)?);
+                    let n = nets.entry(account).or_default();
+                    if side == "dr" {
+                        n.open += before;
+                        n.turn_dr += inside;
+                    } else {
+                        n.open -= before;
+                        n.turn_cr += inside;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The figures of the active-passive `accounts` expanded by the full detail (account, subconto,
@@ -494,6 +513,7 @@ pub(crate) mod tests {
     use crate::gl::GlEntry;
     use crate::platform::ledger::registers::Recorder;
     use crate::testing::{FnDocument, TestApp};
+    use crate::typed::AnyDocRef;
     use crate::{DocumentTypeMeta, MovementSet};
 
     /// The accounts in the property test: active (301; 312 in currency; 92 by expense item),
@@ -982,8 +1002,8 @@ pub(crate) mod tests {
                 for r in &recorders {
                     for q in queries(account, sub) {
                         out.push((
-                            ctx.account_balance_with(&org, &q, bound, Some(r), &chart)?,
-                            ctx.account_balance_scan(&org, &q, bound, Some(r), &chart)?,
+                            ctx.account_balance_with(&org, &q, bound, Some(AnyDocRef(*r)), &chart)?,
+                            ctx.account_balance_scan(&org, &q, bound, Some(AnyDocRef(*r)), &chart)?,
                         ));
                     }
                 }

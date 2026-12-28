@@ -5,10 +5,10 @@
 //! code: a remark that repeats a notice of a document or of the closing takes its code
 //! (`crate::rules::VatNotice`).
 
-use engine::caps::Cap;
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the VAT return and of the clarifying calculation.
     pub enum VatReturnNotice {
         // ── the return ───────────────────────────────────────────────────────────────────────
@@ -69,6 +69,17 @@ engine::notices! {
             norm: NoticeNorm::law("Порядок № 21", "розд. V п. 4 пп. 3"),
             fix: Fix::Informational,
         },
+        /// Line 14 or 15: the day of the filing is not given, and the line depends on it.
+        FilingDayNotGiven = "vat.filing_day_not_given" => NoticeSpec {
+            label: "День подання декларації не вказано: рядок 14 чи 15 може змінитися",
+            kind: NoticeKind::Info,
+            condition: "Кредит періоду зменшено поверненням, зниженням ціни чи поверненням \
+                        передоплати, РК постачальника зареєстровано після кінця періоду або ще \
+                        можуть зареєструвати до граничного строку подання, а квитанції чи відмітки \
+                        «подано» з днем подання декларації немає",
+            norm: NoticeNorm::law("Порядок № 21", "розд. V п. 4 пп. 3, 4"),
+            fix: Fix::Informational,
+        },
         /// Line 15 of a base of an earlier release, whose rule let a supply without a tax invoice make
         /// up for the returned goods.
         Line15FormerRule = "vat.line15_former_rule" => NoticeSpec {
@@ -83,15 +94,80 @@ engine::notices! {
                 "Звірте рядок 15; якщо декларацію вже подано, перевірте, чи потрібен уточнюючий розрахунок",
             ),
         },
-        /// Line 15: a change of the nomenclature after an advance without the supplier's adjustment
-        /// (a provisional decision).
+        /// Line 15: a change of the nomenclature after an advance without the supplier's adjustment.
+        /// The duty to reduce the credit is settled, the way to show it in the return is not, so the
+        /// accountant checks the line.
         Line15Nomenclature = "vat.line15_nomenclature" => NoticeSpec {
             label: "Рядок 15: зміна номенклатури після авансу",
-            kind: NoticeKind::Info,
+            kind: NoticeKind::Warning,
             condition: "Товар надійшов за іншою ставкою, ніж ПН на аванс, а розрахунку \
                         коригування постачальника не зареєстровано: кредит зменшено рядком 15 \
                         лише в колонці Б",
             norm: NoticeNorm::Reading,
+            fix: Fix::document(
+                "vat.incoming_tax_adjustment",
+                "Перевірте рядок 15 перед поданням; коли постачальник зареєструє розрахунок коригування, внесіть його",
+            ),
+        },
+        /// A file of the return of the partial month of the registration, not marked as filed: the
+        /// return of the first period takes the month in.
+        FirstPeriodFileNotMarked = "vat.first_period_file_not_marked" => NoticeSpec {
+            label: "Окремий файл декларації за неповний місяць реєстрації не позначено поданим",
+            kind: NoticeKind::Warning,
+            condition: "Платника зареєстровано не з 1 числа, за місяць реєстрації є окремий файл \
+                        декларації без відмітки про подання, а декларація першого періоду \
+                        охоплює й цей місяць",
+            norm: NoticeNorm::law("ПКУ", "пп. «а» п. 202.1"),
+            fix: Fix::method(
+                "regforms.submission.setStatus",
+                "Якщо файл за місяць реєстрації подано, позначте його прийнятим; якщо ні — подавайте лише декларацію першого періоду",
+            ),
+        },
+        /// The return of the partial month of the registration is filed and gave tax to pay: the
+        /// return of the first period takes the month in, and the filed one is corrected to zero.
+        FirstPeriodTakesMonthIn = "vat.first_period_takes_month_in" => NoticeSpec {
+            label: "Подану окремо декларацію за неповний місяць реєстрації треба звести до нуля",
+            kind: NoticeKind::Warning,
+            condition: "Платника зареєстровано не з 1 числа, декларацію за місяць реєстрації \
+                        подано з податком до сплати, а декларація першого періоду охоплює й цей \
+                        місяць; уточнюючого розрахунку, що зводить подану до нуля, ще немає",
+            norm: NoticeNorm::law("ПКУ", "пп. «а» п. 202.1, п. 50.1"),
+            fix: Fix::document(
+                "vat.correction",
+                "До подання декларації складіть уточнюючий розрахунок до поданої за місяць реєстрації, що зводить її до нуля",
+            ),
+        },
+        /// The return of the partial month of the registration was filed apart: the month is not
+        /// declared again.
+        FirstPeriodFiledApart = "vat.first_period_filed_apart" => NoticeSpec {
+            label: "Декларацію за неповний місяць реєстрації подано окремо",
+            kind: NoticeKind::Warning,
+            condition: "Платника зареєстровано не з 1 числа, декларацію за місяць реєстрації \
+                        позначено поданою, вона від'ємна або так обрано в налаштуваннях, а \
+                        декларацію за наступний місяць ще не подано",
+            norm: NoticeNorm::law("ПКУ", "пп. «а» п. 202.1"),
+            fix: Fix::method(
+                "vat.declarationSettings.set",
+                "Звірте рядок 16.1. Якщо подана за місяць реєстрації дала податок до сплати, спосіб змінюють у налаштуваннях декларації",
+            ),
+        },
+        /// Both returns of the first period were filed apart.
+        FirstPeriodBothFiled = "vat.first_period_both_filed" => NoticeSpec {
+            label: "Перший звітний період подано двома деклараціями",
+            kind: NoticeKind::Info,
+            condition: "Платника зареєстровано не з 1 числа, декларації за місяць реєстрації й за \
+                        наступний місяць позначено поданими",
+            norm: NoticeNorm::law("ПКУ", "пп. «а» п. 202.1"),
+            fix: Fix::Informational,
+        },
+        /// The balance of line 21 of an annulled registration: the first return of a new one does
+        /// not take it in.
+        PreviousRegistrationBalance = "vat.previous_registration_balance" => NoticeSpec {
+            label: "Від'ємне значення попередньої реєстрації не перенесено",
+            kind: NoticeKind::Info,
+            condition: "Перша декларація після повторної реєстрації, а в останній декларації \
+                        попередньої реєстрації є рядок 21",
+            norm: NoticeNorm::law("ПКУ", "п. 184.6, 184.9"),
             fix: Fix::Informational,
         },
         /// The return of December of a year with the purchases of ст. 199 ПКУ without the
@@ -107,13 +183,15 @@ engine::notices! {
                 "Проведіть «Річний перерахунок частки ПДВ (п. 199.4)» датою 31 грудня і сформуйте ПН за грудень",
             ),
         },
-        /// The tax invoices of the period not registered on the day of the filing: table 1.1 of Д1.
+        /// The tax invoices and the increasing adjustments of the period not registered on the day
+        /// of the filing: tables 1.1 and 1.2 of Д1.
         InvoiceUnregisteredAtFiling = "vat.invoice_unregistered_at_filing" => NoticeSpec {
-            label: "ПН не зареєстровано на дату подання декларації",
+            label: "ПН або РК на збільшення не зареєстровано на дату подання декларації",
             kind: NoticeKind::Info,
-            condition: "Проведену ПН періоду не зареєстровано в ЄРПН на дату подання декларації: \
-                        зобов'язання включено, ПН наводиться в таблиці 1.1 Д1",
-            norm: NoticeNorm::law("Порядок № 21", "розд. V п. 3 пп. 2"),
+            condition: "Проведену ПН або РК на збільшення періоду не зареєстровано в ЄРПН на дату \
+                        подання декларації: зобов'язання включено, ПН наводиться в таблиці 1.1 \
+                        Д1, РК — у таблиці 1.2",
+            norm: NoticeNorm::law("Порядок № 21", "розд. V п. 3 пп. 2, 8"),
             fix: Fix::Informational,
         },
         /// The VAT paid at the customs by a manual entry, without a customs declaration.
@@ -135,6 +213,31 @@ engine::notices! {
             condition: "Рядок 21 декларації не нульовий",
             norm: NoticeNorm::law("ПКУ", "п. 200.4"),
             fix: Fix::Informational,
+        },
+        /// The amount of п. 200¹.3 ПКУ is estimated by the books: the one of the electronic cabinet
+        /// is not entered.
+        SeaAmountByBooks = "vat.sea_amount_by_books" => NoticeSpec {
+            label: "Рядок 19.1: суму за п. 200¹.3 ПКУ взято з даних програми",
+            kind: NoticeKind::Warning,
+            condition: "У декларації є від'ємне значення, а суму за п. 200¹.3 ПКУ на момент подання \
+                        не введено: програма взяла її за своїми даними",
+            norm: NoticeNorm::law("Порядок № 21", "розд. V п. 5 пп. 2, 3"),
+            fix: Fix::method(
+                "vat.declarationSettings.set",
+                "Внесіть у «Налаштування декларації» суму з Електронного кабінету на день подання",
+            ),
+        },
+        /// The same of a clarifying calculation.
+        CorrectionSeaAmountByBooks = "vat.correction_sea_amount_by_books" => NoticeSpec {
+            label: "Уточнюючий розрахунок: суму за п. 200¹.3 ПКУ взято з даних програми",
+            kind: NoticeKind::Warning,
+            condition: "В уточненій декларації є від'ємне значення, а суму за п. 200¹.3 ПКУ в \
+                        уточнюючому розрахунку не введено: програма взяла її за своїми даними",
+            norm: NoticeNorm::law("Порядок № 21", "розд. V п. 5 пп. 2, 3"),
+            fix: Fix::document(
+                "vat.correction",
+                "Внесіть в уточнюючий розрахунок суму з Електронного кабінету на день подання",
+            ),
         },
         /// The requested budget refund exceeds the negative value within the amount of п. 200¹.3
         /// ПКУ.

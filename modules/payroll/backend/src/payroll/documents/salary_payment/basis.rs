@@ -1,8 +1,8 @@
 //! «Виплата зарплати» на підставі an accrual document or an act: the typed factories
-//! (`engine::typed::FromBasis`), registered in [`super::register`].
+//! (`module_sdk_ledger::typed::FromBasis`), registered in [`super::register`].
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, FromBasis, Kind, Remainder, Taken, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Kind, Remainder, Taken, TypedRow};
 
 use super::acts::Paid;
 use super::due::{self, Filled, Net, Owed, PaidBy};
@@ -18,8 +18,8 @@ use crate::payroll::documents::gph_act::{GphAct, GphActHeader};
 use crate::payroll::documents::payroll_accrual::PayrollAccrual;
 use crate::payroll::documents::salary_advance::SalaryAdvance;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
-use engine::document::fill::{self, Generated};
-use engine::explain::Explain;
+use module_sdk_ledger::document::{fill, fill::Generated};
+use module_sdk_ledger::explain::Explain;
 
 /// A payment «на підставі» a civil-law or gig act: the unpaid remainder of the act for its
 /// performer (a payment for the month of the act).
@@ -27,7 +27,7 @@ impl FromBasis<GphAct> for SalaryPayment {
     fn from_basis(
         basis: &DocDraft<GphAct>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = GphActHeader::F.employee;
@@ -45,7 +45,7 @@ impl FromBasis<PayrollAccrual> for SalaryPayment {
     fn from_basis(
         basis: &DocDraft<PayrollAccrual>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let p = basis
@@ -71,7 +71,7 @@ impl FromBasis<SalaryAdvance> for SalaryPayment {
     fn from_basis(
         basis: &DocDraft<SalaryAdvance>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let p = basis
@@ -97,7 +97,7 @@ impl FromBasis<Vacation> for SalaryPayment {
     fn from_basis(
         basis: &DocDraft<Vacation>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let p = Period::of(basis.doc.date);
@@ -121,7 +121,7 @@ impl FromBasis<Dismissal> for SalaryPayment {
     fn from_basis(
         basis: &DocDraft<Dismissal>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let p = Period::of(basis.doc.date);
@@ -150,7 +150,7 @@ pub(super) fn based_on_rows(
 ) -> Result<Vec<Filled>> {
     // The same remainder that the factory filled: what the posted payments referring to the source
     // took of it.
-    let taken = Taken::of(ctx, engine::typed::AnyDocRef(src.id), &doc.id)?;
+    let taken = Taken::of(ctx, module_sdk_ledger::typed::AnyDocRef(src.id), &doc.id)?;
     if src.doc_type == GPH_ACT {
         let employee = src
             .header
@@ -169,7 +169,7 @@ pub(super) fn based_on_rows(
 /// taxes itself).
 fn act_rows(
     ex: Explain<'_>,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
     employee: Id,
     taken: &Taken,
@@ -195,7 +195,7 @@ fn act_rows(
 /// paid (of any date), by the same function as «Заповнити» ([`due::month_row`]). A net paid in full
 /// gives no row.
 fn accrual_based_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     src: &Document,
     p: Period,

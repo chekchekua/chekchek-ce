@@ -35,9 +35,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Kind, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Kind, Ref, TypedRow};
 
 use crate::invoices::documents::common::vat_tax_ref;
 use crate::invoices::documents::incoming_tax_adjustment::IncomingTaxAdjustmentHeader;
@@ -105,11 +105,11 @@ impl Calculator for Line15Calculator {
     /// checked on each run. These are the supplier (a payer of VAT, a nonresident) and the contract
     /// of the key, the policy option on a refund past the term, and whatever the documents of the
     /// key name.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &[
                 "accounting_policy",
-                engine::rule_start::RULE_START,
+                module_sdk_ledger::rule_start::RULE_START,
                 // The credit left of a purchase whose payable is written off.
                 crate::registers::actual_share::ACTUAL_SHARE,
             ],
@@ -247,13 +247,11 @@ fn wanted(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Want> {
 
 /// The documents that write a payable of the contract off.
 fn write_offs(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<BTreeSet<Id>> {
-    use engine::accounting::registers::vat_events::VatEventKind;
+    use module_sdk_ledger::registers::vat_events::VatEventKind;
     Ok(ctx
         .movements(
             &MovementQuery::new(EVENTS, *org).filter(
-                DimFilter::new()
-                    .eq_opt("counterparty", key.counterparty)
-                    .eq_opt("contract", key.contract)
+                key.rows()
                     .eq("direction", InvoiceDirection::In.code())
                     .eq("event", VatEventKind::PayableWriteOff.code()),
             ),
@@ -320,7 +318,7 @@ fn sync_write_off(tx: &mut DerivedTx<'_, '_>, org: &Id, write_off: AnyDocRef) ->
     };
     let tax = Some(vat_tax_ref(&tx.read())?);
     let item = tx.read().catalog_by_code(
-        engine::kinds::ExpenseItem::CODE,
+        module_sdk_ledger::kinds::ExpenseItem::CODE,
         crate::invoices::queries::compensating::EXPENSE_ITEM,
     )?;
     let mut set = MovementSet::new();
@@ -344,16 +342,14 @@ fn sync_write_off(tx: &mut DerivedTx<'_, '_>, org: &Id, write_off: AnyDocRef) ->
 /// more than one rate. Only then may a receipt take the advance at another rate and change the
 /// nomenclature of its tax invoice (a lot has the rate of the payment, and a receipt takes lots at
 /// its own rate; both rates come from `attrs.vatRate`, else from the basis points,
-/// `engine::vat::advance_lots`). This cheap test runs before the walk for every contract whose
-/// events change, so a contract paid in advance at one rate is not walked.
+/// `module_sdk_ledger::vat::advance_lots`). This cheap test runs before the walk for every contract
+/// whose events change, so a contract paid in advance at one rate is not walked.
 fn has_decrease(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<bool> {
-    use engine::accounting::registers::vat_events::VatEventKind;
+    use module_sdk_ledger::registers::vat_events::VatEventKind;
     let of = |event: &str| -> Result<Vec<StoredMovement>> {
         ctx.movements(
             &MovementQuery::new(EVENTS, *org).filter(
-                DimFilter::new()
-                    .eq_opt("counterparty", key.counterparty)
-                    .eq_opt("contract", key.contract)
+                key.rows()
                     .eq("direction", InvoiceDirection::In.code())
                     .eq("event", event),
             ),
@@ -418,6 +414,11 @@ fn sync(tx: &mut DerivedTx<'_, '_>, org: &Id, key: ContractKey) -> Result<()> {
         source: Some(CODE.into()),
         ..Default::default()
     })? {
+        // `sub_filter` without a contract takes the entries of every contract of the supplier.
+        let [counterparty, contract, _] = &e.entry.dr_sub;
+        if ContractKey::stored(counterparty.as_deref(), contract.as_deref())? != key {
+            continue;
+        }
         have.insert(
             (e.recorder_id, e.line_no),
             (e.moment, e.entry.amount, e.entry.content.clone()),

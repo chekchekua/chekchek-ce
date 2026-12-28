@@ -2,14 +2,18 @@
 //! exact values (hryvnias with kopecks), presented values (thousands of hryvnias in the step of
 //! the form), the profit / loss pairs, the brackets.
 
-use chrono::NaiveDate;
-use engine::Diagnostic;
-use rust_decimal::Decimal;
-use serde::Serialize;
-use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
+use module_sdk_ledger::Diagnostic;
+use module_sdk_ledger::kernel::{Amount, Thousands};
+use serde::Serialize;
+
+use crate::domain::eps::EpsValue;
 use crate::model::edition::{FormKind, Framework, LineDef, LineFill, LineKind};
-use crate::queries::run::{ColumnSource, ControlResult, FormRun, StatementPeriod, units_decimal};
+use crate::queries::run::{
+    ColumnSource, ControlResult, FormRun, RunTable, StatementPeriod, units_decimal,
+};
 
 /// A printable line of a line form: a result line is split into the profit and the loss lines.
 #[derive(Debug, Clone)]
@@ -51,19 +55,15 @@ pub fn view_lines(run: &FormRun) -> Vec<ViewLine<'_>> {
 
 impl ViewLine<'_> {
     /// Exact value shown on the line (a result line: the profit or the loss, positive).
-    pub fn exact(&self, run: &FormRun, column: &str) -> kernel::Amount {
+    pub fn exact(&self, run: &FormRun, column: &str) -> module_sdk_ledger::kernel::Amount {
         let v = run.exact(column, &self.def.code);
         if self.def.kind == LineKind::Result {
             if self.loss {
-                if v.is_negative() {
-                    -v
-                } else {
-                    kernel::Amount::ZERO
-                }
+                if v.is_negative() { -v } else { Amount::ZERO }
             } else if v.is_positive() {
                 v
             } else {
-                kernel::Amount::ZERO
+                Amount::ZERO
             }
         } else {
             v
@@ -116,7 +116,7 @@ pub fn presented_text(units: i64, step: u32, brackets: bool) -> String {
 }
 
 /// `1234.5` → `1 234,5` with the given number of decimals.
-pub fn number_text(v: Decimal, decimals: u32) -> String {
+pub fn number_text(v: rust_decimal::Decimal, decimals: u32) -> String {
     let mut v = v.round_dp_with_strategy(
         decimals,
         rust_decimal::RoundingStrategy::MidpointAwayFromZero,
@@ -146,7 +146,7 @@ pub fn number_text(v: Decimal, decimals: u32) -> String {
 }
 
 /// Text of an exact value: `1 234,56`, blank for zero, parentheses as for presented values.
-pub fn exact_text(a: kernel::Amount, brackets: bool) -> String {
+pub fn exact_text(a: module_sdk_ledger::kernel::Amount, brackets: bool) -> String {
     if a.is_zero() {
         return String::new();
     }
@@ -164,8 +164,8 @@ pub fn exact_text(a: kernel::Amount, brackets: bool) -> String {
 /// edition of the form, the period, the columns, the lines and the tables with their exact values
 /// (hryvnias with kopecks) and presented values (thousands of hryvnias in the step of the form, by
 /// column key), the diagnostics and the control relations. The data of a form's edition
-/// (`statements.edition.list`) define which lines and columns it has, so a line, a column and a row
-/// of a table are objects keyed by the codes of the edition.
+/// (`statements.edition.list`) define which lines and columns it has, so the values of a line and
+/// of a row are objects keyed by the codes of the columns.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "StatementsFormView")]
@@ -187,171 +187,103 @@ pub struct FormView {
     pub verified: bool,
     pub notes: &'static [String],
     pub period: StatementPeriod,
-    /// `{key, label, from, to, source}` of every column.
-    pub columns: Vec<Value>,
-    /// `{code, label, kind, level, bracket, exact?, presented?, values?, note?}`: `exact` and
-    /// `presented` map a column key to the value.
-    pub lines: Vec<Value>,
-    /// The tables of a table form: `{code, title, columns, rows}`.
-    pub tables: Vec<Value>,
-    #[schemars(with = "Vec<Value>")]
+    pub columns: Vec<ViewColumn>,
+    pub lines: Vec<LineView>,
+    /// The tables of a table form (forms 4 and 5).
+    pub tables: Vec<ViewTable>,
     pub diagnostics: Vec<Diagnostic>,
     pub controls: Vec<ControlResult>,
 }
 
 /// A column of a form view.
-#[derive(Serialize)]
-struct ViewColumn<'a> {
-    key: &'a str,
-    label: &'a str,
-    from: NaiveDate,
-    to: NaiveDate,
-    source: ColumnSource,
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsFormColumn")]
+pub struct ViewColumn {
+    /// `begin` / `end` of the balance sheet, `current` / `previous` of the other forms.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Where the values come from.
+    pub source: ColumnSource,
 }
 
-/// A line of a form view: `exact` and `presented` map a column key to the value, and `values` holds
-/// the values of section IV (earnings per share) by column.
-#[derive(Serialize)]
-struct LineJson<'a> {
-    code: &'a str,
-    label: &'a str,
-    kind: LineKind,
-    level: u8,
-    bracket: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exact: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    presented: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    values: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'a str>,
+/// A presented value of a cell of the view: the units of the step of the form, read as thousands of
+/// hryvnias (`42.5`, `204`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentedValue {
+    pub units: i64,
+    pub step: u32,
 }
 
-/// A table row in a form view.
-#[derive(Serialize)]
-struct ViewRow<'a> {
-    code: &'a str,
-    label: &'a str,
-    level: u8,
-    exact: Map<String, Value>,
-    presented: Map<String, Value>,
+impl Serialize for PresentedValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Serialize::serialize(&units_decimal(self.units, self.step), serializer)
+    }
 }
 
-/// A table column in a form view.
-#[derive(Serialize)]
-struct ViewTableColumn<'a> {
-    key: &'a str,
-    label: &'a str,
+/// A line of a form view.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsFormLine")]
+pub struct LineView {
+    /// Code of the line; empty for a header.
+    pub code: String,
+    pub label: String,
+    pub kind: LineKind,
+    pub level: u8,
+    /// The value is shown in parentheses (a deduction or a loss).
+    pub bracket: bool,
+    /// The exact values by column key; absent for a line without a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<BTreeMap<&'static str, Amount>>,
+    /// The presented values by column key; absent for a line without a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<BTreeMap<String, Thousands>>")]
+    pub presented: Option<BTreeMap<&'static str, PresentedValue>>,
+    /// The values of section IV (earnings per share) by column key; only for its lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<BTreeMap<String, rust_decimal::Decimal>>")]
+    pub values: Option<BTreeMap<String, EpsValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A table in the view of a table form.
-#[derive(Serialize)]
-struct ViewTable<'a> {
-    code: &'a str,
-    title: &'a str,
-    columns: Vec<ViewTableColumn<'a>>,
-    rows: Vec<ViewRow<'a>>,
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsFormTable")]
+pub struct ViewTable {
+    /// Code of the table (form 5: the section `I`, `II`, …).
+    pub code: String,
+    pub title: &'static str,
+    pub columns: Vec<ViewTableColumn>,
+    pub rows: Vec<ViewRow>,
 }
 
-/// The JSON of a part of the view.
-fn json_of<T: Serialize>(t: &T) -> Value {
-    // saturate: a part of the view made of plain fields always serializes
-    serde_json::to_value(t).unwrap_or_default()
+/// A table column in a form view.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsFormTableColumn")]
+pub struct ViewTableColumn {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// A table row in a form view.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsFormRow")]
+pub struct ViewRow {
+    pub code: &'static str,
+    pub label: &'static str,
+    pub level: u8,
+    /// The exact values by column key.
+    pub exact: BTreeMap<&'static str, Amount>,
+    /// The presented values by column key.
+    #[schemars(with = "BTreeMap<String, Thousands>")]
+    pub presented: BTreeMap<&'static str, PresentedValue>,
 }
 
 /// The JSON view of a form (use cases `statements.form.get` and `statements.package.get`).
 pub fn form_json(run: &FormRun) -> FormView {
     let ed = run.edition;
-    let columns: Vec<Value> = run
-        .columns
-        .iter()
-        .map(|c| {
-            json_of(&ViewColumn {
-                key: c.key,
-                label: c.label,
-                from: c.from,
-                to: c.to,
-                source: c.source,
-            })
-        })
-        .collect();
-    let mut lines = Vec::new();
-    for v in view_lines(run) {
-        let mut exact = Map::new();
-        let mut presented = Map::new();
-        for c in &run.columns {
-            if v.def.section == "eps" {
-                continue;
-            }
-            exact.insert(c.key.into(), json!(v.exact(run, c.key)));
-            presented.insert(
-                c.key.into(),
-                json!(thousands(v.units(run, c.key), ed.step).to_string()),
-            );
-        }
-        let values = (v.def.section == "eps").then(|| {
-            run.eps
-                .iter()
-                .map(|(col, e)| (col.clone(), json!(e.value_of(&v.code).to_string())))
-                .collect::<Map<String, Value>>()
-        });
-        let has_value = v.def.has_value();
-        lines.push(json_of(&LineJson {
-            code: &v.code,
-            label: &v.label,
-            kind: if v.loss { LineKind::Result } else { v.def.kind },
-            level: v.def.level,
-            bracket: v.def.bracket || v.loss,
-            exact: has_value.then_some(exact),
-            presented: has_value.then_some(presented),
-            values,
-            note: v.def.note.as_deref(),
-        }));
-    }
-    let tables: Vec<Value> = run
-        .tables
-        .iter()
-        .filter_map(|t| {
-            let def = ed.table(&t.code)?;
-            let rows: Vec<ViewRow<'_>> = def
-                .rows
-                .iter()
-                .filter(|r| r.has_value())
-                .map(|r| {
-                    let mut exact = Map::new();
-                    let mut presented = Map::new();
-                    for c in &def.columns {
-                        exact.insert(c.key.clone(), json!(t.exact.get(&r.code, &c.key)));
-                        presented.insert(
-                            c.key.clone(),
-                            json!(thousands(t.units(&r.code, &c.key), ed.step).to_string()),
-                        );
-                    }
-                    ViewRow {
-                        code: &r.code,
-                        label: &r.label,
-                        level: r.level,
-                        exact,
-                        presented,
-                    }
-                })
-                .collect();
-            Some(json_of(&ViewTable {
-                code: &t.code,
-                title: &def.title,
-                columns: def
-                    .columns
-                    .iter()
-                    .map(|c| ViewTableColumn {
-                        key: &c.key,
-                        label: &c.label,
-                    })
-                    .collect(),
-                rows,
-            }))
-        })
-        .collect();
     FormView {
         form: &ed.form,
         edition: &ed.edition,
@@ -365,12 +297,98 @@ pub fn form_json(run: &FormRun) -> FormView {
         verified: ed.verified,
         notes: &ed.notes,
         period: run.period,
-        columns,
-        lines,
-        tables,
+        columns: run
+            .columns
+            .iter()
+            .map(|c| ViewColumn {
+                key: c.key,
+                label: c.label,
+                from: c.from,
+                to: c.to,
+                source: c.source,
+            })
+            .collect(),
+        lines: view_lines(run).iter().map(|v| line_view(run, v)).collect(),
+        tables: run
+            .tables
+            .iter()
+            .filter_map(|t| table_view(run, t))
+            .collect(),
         diagnostics: run.diagnostics.clone(),
         controls: run.controls.clone(),
     }
+}
+
+fn line_view(run: &FormRun, v: &ViewLine<'_>) -> LineView {
+    let of_shares = v.def.section == "eps";
+    let mut exact = BTreeMap::new();
+    let mut presented = BTreeMap::new();
+    for c in run.columns.iter().filter(|_| !of_shares) {
+        exact.insert(c.key, v.exact(run, c.key));
+        presented.insert(
+            c.key,
+            PresentedValue {
+                units: v.units(run, c.key),
+                step: run.edition.step,
+            },
+        );
+    }
+    let values = of_shares.then(|| {
+        run.eps
+            .iter()
+            .map(|(col, e)| (col.clone(), e.value_of(&v.code)))
+            .collect()
+    });
+    let has_value = v.def.has_value();
+    LineView {
+        code: v.code.clone(),
+        label: v.label.clone(),
+        kind: if v.loss { LineKind::Result } else { v.def.kind },
+        level: v.def.level,
+        bracket: v.def.bracket || v.loss,
+        exact: has_value.then_some(exact),
+        presented: has_value.then_some(presented),
+        values,
+        note: v.def.note.clone(),
+    }
+}
+
+fn table_view(run: &FormRun, t: &RunTable) -> Option<ViewTable> {
+    let def = run.edition.table(&t.code)?;
+    let row = |r: &'static LineDef| {
+        let mut exact = BTreeMap::new();
+        let mut presented = BTreeMap::new();
+        for c in &def.columns {
+            exact.insert(c.key.as_str(), t.exact.get(&r.code, &c.key));
+            presented.insert(
+                c.key.as_str(),
+                PresentedValue {
+                    units: t.units(&r.code, &c.key),
+                    step: run.edition.step,
+                },
+            );
+        }
+        ViewRow {
+            code: &r.code,
+            label: &r.label,
+            level: r.level,
+            exact,
+            presented,
+        }
+    };
+    Some(ViewTable {
+        code: t.code.clone(),
+        title: &def.title,
+        columns: def
+            .columns
+            .iter()
+            .map(|c| ViewTableColumn {
+                key: &c.key,
+                label: &c.label,
+            })
+            .collect(),
+        rows: def.rows.iter().filter(|r| r.has_value()).map(row).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -388,11 +406,14 @@ mod tests {
         assert_eq!(number_text(dec!(1234567.5), 1), "1 234 567,5");
         assert_eq!(number_text(dec!(0.05), 2), "0,05");
         assert_eq!(
-            exact_text(kernel::Amount::new(dec!(36250.55)), false),
+            exact_text(
+                module_sdk_ledger::kernel::Amount::new(dec!(36250.55)),
+                false
+            ),
             "36 250,55"
         );
         assert_eq!(
-            exact_text(kernel::Amount::new(dec!(42000)), true),
+            exact_text(module_sdk_ledger::kernel::Amount::new(dec!(42000)), true),
             "(42 000,00)"
         );
     }

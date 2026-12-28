@@ -18,13 +18,13 @@ pub mod print {
 use std::collections::{BTreeMap, HashMap};
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, Ref, TypedRow};
-use kernel::Hours;
-use kernel::OnDate;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Ref, TypedRow};
 use rust_decimal_macros::dec;
 
 pub use model::{
@@ -36,6 +36,7 @@ use crate::hr::model::calendar::{Calendar, days};
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::catalogs::work_schedule::{Schedule, ScheduleKind};
 use crate::hr::model::norms::keys as norms;
+use crate::hr::model::person::{PersonInfo, younger_than};
 use crate::hr::model::policy::HrPolicy;
 use crate::hr::queries::employment::Timeline;
 
@@ -54,8 +55,7 @@ pub struct Shift {
 }
 
 fn parse_time(s: &str) -> Option<NaiveTime> {
-    // saturate: the program wrote this value itself (an id, a date, a code in its own JSON); an
-    // unreadable one is treated as missing
+    // saturate: the check of the document names a time that is not «ГГ:ХХ»
     NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
 }
 
@@ -65,20 +65,25 @@ fn start_of(r: &Row) -> Result<Option<NaiveTime>> {
     Ok(r.read(ShiftCell::F.start)?.and_then(|s| parse_time(&s)))
 }
 
+/// The whole minutes of a duration.
+fn whole_minutes(hours: Hours) -> i64 {
+    use rust_decimal::prelude::ToPrimitive;
+
+    // not-a-norm: technical: 60 minutes in an hour
+    (hours.value() * dec!(60))
+        .round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING)
+        .to_i64()
+        // saturate: the hours of a shift are within a day, so their minutes fit in `i64`
+        .unwrap_or(0)
+}
+
 /// Minutes of `[start, start + hours)` inside the daily window `[from, to)` (a window that
 /// wraps midnight, like 22:00–06:00, too).
 fn overlap_hours(start: NaiveTime, hours: Decimal, from: NaiveTime, to: NaiveTime) -> Decimal {
-    // not-a-norm: technical: 60 minutes in an hour
-    let minutes = (hours * dec!(60))
-        .round_dp_with_strategy(0, kernel::ROUNDING)
-        .to_string()
-        .parse::<i64>()
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        .unwrap_or(0);
+    let minutes = whole_minutes(Hours::new(hours));
     // not-a-norm: technical: an arbitrary reference date for time-of-day arithmetic (a shift
     // against the night window); the result does not depend on it
-    let base = kernel::date!(2000, 1, 1);
+    let base = module_sdk_ledger::kernel::date!(2000, 1, 1);
     let s = NaiveDateTime::new(base, start);
     let e = s + chrono::Duration::minutes(minutes);
     let mut total = 0i64;
@@ -96,13 +101,13 @@ fn overlap_hours(start: NaiveTime, hours: Decimal, from: NaiveTime, to: NaiveTim
         }
     }
     // not-a-norm: technical: 60 minutes in an hour
-    (Decimal::from(total) / dec!(60)).round_dp_with_strategy(2, kernel::ROUNDING)
+    (Decimal::from(total) / dec!(60)).round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
 }
 
 /// The night window of ч. 3 ст. 54 КЗпП on `date`: from the hour `hr.night_from_hour` (22:00) to
 /// the hour `hr.night_to_hour` (06:00).
 pub fn night_window(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: NaiveDate,
 ) -> Result<(NaiveTime, NaiveTime)> {
     let hour = |h: u32| {
@@ -119,7 +124,7 @@ pub fn night_window(
 /// `day_hours` counted from midnight: the most night hours a day can have (ст. 54 КЗпП:
 /// 22:00–06:00, 8 hours).
 pub fn night_of_day(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: NaiveDate,
     day_hours: Hours,
 ) -> Result<((NaiveTime, NaiveTime), Hours)> {
@@ -149,7 +154,7 @@ pub fn evening_hours(start: NaiveTime, hours: Decimal, policy: &HrPolicy) -> Dec
 /// Shifts of the posted rosters of an organization by (employee, date): the whole organization,
 /// for the reports.
 pub fn posted_shifts(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
 ) -> Result<HashMap<(Id, NaiveDate), Shift>> {
     if ctx.app().document_meta(SHIFT_ROSTER).is_none() {
@@ -169,7 +174,7 @@ pub fn posted_shifts(
 /// [`posted_shifts`] of the employees `employees` only. It reads the rosters that plan them through
 /// the index of the parties, so the read is bounded by the employees.
 pub fn posted_shifts_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employees: &[Id],
 ) -> Result<HashMap<(Id, NaiveDate), Shift>> {
@@ -183,9 +188,8 @@ pub fn posted_shifts_of(
 fn shifts_of(docs: &[Document], only: Option<&[Id]>) -> Result<HashMap<(Id, NaiveDate), Shift>> {
     let mut out = HashMap::new();
     let c = ShiftCell::F;
-    // saturate: an optional value that was not entered means none (0 / empty), as the form
-    // shows it
-    let value = |h: Option<Hours>| h.map(Hours::value).unwrap_or_default();
+    // saturate: a shift without night or evening hours has none
+    let value = |h: Option<Hours>| h.unwrap_or(Hours::ZERO).value();
     for d in docs {
         for r in d.rows(T_CELLS) {
             let (Some(e), Some(date)) = (r.read(c.employee)?, r.read(c.date)?) else {
@@ -208,7 +212,7 @@ fn shifts_of(docs: &[Document], only: Option<&[Id]>) -> Result<HashMap<(Id, Naiv
     Ok(out)
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub ShiftRoster = SHIFT_ROSTER
 );
 
@@ -228,7 +232,7 @@ impl DocumentType for ShiftRoster {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _b: Option<&Document>,
     ) -> Result<()> {
@@ -239,7 +243,11 @@ impl DocumentType for ShiftRoster {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let policy = HrPolicy::for_org(ctx, &doc.org, doc.date)?;
         let night = night_window(ctx, doc.date)?;
         let c = ShiftCell::F;
@@ -269,10 +277,10 @@ impl DocumentType for ShiftRoster {
     /// The figures of the shift matrix: the hours of an employee and of a day.
     fn matrix_info(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         table: &str,
-    ) -> Result<Option<engine::meta::MatrixInfo>> {
+    ) -> Result<Option<module_sdk_ledger::meta::MatrixInfo>> {
         if table != T_CELLS {
             return Ok(None);
         }
@@ -282,7 +290,7 @@ impl DocumentType for ShiftRoster {
     /// Rest between shifts (ч. 1 ст. 59 КЗпП), the employee's schedule, the date of the roster.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -325,7 +333,7 @@ impl DocumentType for ShiftRoster {
                         format!(
                             "Зміни, рядок {}: відпочинок між змінами {} год — менше подвійної тривалості попередньої зміни ({} год, ч. 1 ст. 59 КЗпП)",
                             i1 + 1,
-                            rest.round_dp_with_strategy(2, kernel::ROUNDING).normalize(),
+                            rest.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING).normalize(),
                             need.normalize()
                         ),
                     )));
@@ -344,12 +352,16 @@ impl DocumentType for ShiftRoster {
                 ),
             )));
         }
+
         Ok(())
     }
 }
 
-/// The shifts of a roster by employee: (row, start, hours).
-type Shifts = BTreeMap<Id, Vec<(usize, NaiveDateTime, Decimal)>>;
+/// A shift of a roster: its row, start and hours.
+type RosterShift = (usize, NaiveDateTime, Decimal);
+
+/// The shifts of a roster by employee.
+type Shifts = BTreeMap<Id, Vec<RosterShift>>;
 
 /// An employee's shift hours in the month: total, at night and in the evening.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -403,9 +415,9 @@ fn shift_sums(doc: &Document) -> Result<ShiftSums> {
 /// in the month (night and evening hours are blank if there are none), and every day of the month
 /// with the hours of its shifts (blank on a day without one). `None` if there is no month yet.
 fn matrix_info(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-) -> Result<Option<engine::meta::MatrixInfo>> {
+) -> Result<Option<module_sdk_ledger::meta::MatrixInfo>> {
     let Some(p) = doc.header.read(ShiftRosterHeader::F.period)? else {
         return Ok(None);
     };
@@ -426,7 +438,7 @@ fn matrix_info(
         let mut r = Row::new();
         r.write(c.employee, Ref::new(*id));
         // The presentation of the employee, as in `employee$` of the document rows.
-        if let Some(emp) = crate::hr::documents::time_sheet::cells::employee_opt(ctx, id)? {
+        if let Some(emp) = Employee::load_opt(ctx, id)? {
             r.insert(format!("{}$", c.employee.name()), emp.name.into());
         }
         r.write(t.total_hours, hours(*all));
@@ -449,24 +461,43 @@ fn matrix_info(
             r
         })
         .collect();
-    Ok(Some(engine::meta::MatrixInfo { row_info, col_info }))
+    Ok(Some(module_sdk_ledger::meta::MatrixInfo {
+        row_info,
+        col_info,
+    }))
 }
 
 /// The end of a shift that starts at `start` and lasts `hours`.
 fn shift_end(start: NaiveDateTime, hours: Hours) -> NaiveDateTime {
-    // not-a-norm: technical: 60 minutes in an hour
-    let minutes = (hours.value() * dec!(60))
-        .round_dp_with_strategy(0, kernel::ROUNDING)
-        .to_string()
-        .parse::<i64>()
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        .unwrap_or(0);
+    let minutes = whole_minutes(hours);
     start + chrono::Duration::minutes(minutes)
 }
 
-/// A week of an employee: the first shift that starts in it (its row) and its rests (start, hours).
-type WeekRests = (Option<usize>, Vec<(NaiveDateTime, Hours)>);
+/// An uninterrupted rest between two shifts of an employee.
+#[derive(Clone, Copy)]
+struct Rest {
+    start: NaiveDateTime,
+    hours: Hours,
+}
+
+/// A week of an employee: the row of the first shift that starts in it and its rests.
+#[derive(Default)]
+struct WeekRests {
+    first_row: Option<usize>,
+    rests: Vec<Rest>,
+}
+
+/// A rest with the minimum of the day it starts and the norm of that minimum.
+struct JudgedRest {
+    hours: Hours,
+    min: Hours,
+    norm: &'static str,
+}
+
+/// The Monday of the week of `d`.
+fn monday(d: NaiveDate) -> NaiveDate {
+    d - chrono::Days::new(u64::from(d.weekday().num_days_from_monday()))
+}
 
 /// The hours from `from` to `to`.
 fn rest_hours(from: NaiveDateTime, to: NaiveDateTime) -> Hours {
@@ -484,109 +515,120 @@ fn rest_hours(from: NaiveDateTime, to: NaiveDateTime) -> Hours {
 /// the roster ends (its rest runs past the roster), is not judged, so there is no false warning on
 /// the border of two rosters. It is a warning, as for ст. 59.
 fn weekly_rest_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     by_emp: &Shifts,
     out: &mut DocChecks,
 ) -> Result<()> {
-    use chrono::Datelike;
-    let monday =
-        |d: NaiveDate| d - chrono::Days::new(u64::from(d.weekday().num_days_from_monday()));
     let cal = Calendar::load(ctx)?;
-    let c = ShiftCell::F;
     for (emp_id, shifts) in by_emp {
         let Some(last) = shifts.last() else {
             continue;
         };
         let open_week = monday(shift_end(last.1, Hours::new(last.2)).date());
-        // The week → the first shift that starts in it, and its rests (start, hours).
-        let mut weeks: BTreeMap<NaiveDate, WeekRests> = BTreeMap::new();
-        for (i, s, _) in shifts {
-            let e = weeks.entry(monday(s.date())).or_default();
-            if e.0.is_none() {
-                e.0 = Some(*i);
-            }
-        }
-        for w in shifts.windows(2) {
-            let end0 = shift_end(w[0].1, Hours::new(w[0].2));
-            let rest = rest_hours(end0, w[1].1);
-            let e = weeks.entry(monday(end0.date())).or_default();
-            if e.0.is_none() {
-                e.0 = Some(w[1].0);
-            }
-            e.1.push((end0, rest));
-        }
+        // The card is read once, and only for an employee who has a week to judge.
         let mut person: Option<(String, Option<NaiveDate>)> = None;
-        for (week, (first, rests)) in weeks {
+        for (week, WeekRests { first_row, rests }) in rests_by_week(shifts) {
             if week == open_week || rests.is_empty() {
                 continue;
             }
-            let person = match &mut person {
+            let (name, birth) = match &mut person {
                 Some(p) => &*p,
                 None => {
                     let e = Employee::load(ctx, emp_id)?;
-                    let birth = crate::hr::model::person::PersonInfo::of(ctx, &e)?.birth_date;
+                    let birth = PersonInfo::of(ctx, &e)?.birth_date;
                     &*person.insert((e.name.clone(), birth))
                 }
             };
-            // The minimum of each rest is taken on the day it starts.
-            let mut judged = Vec::new();
-            for (start, hours) in rests {
-                let d = start.date();
-                let minor = match person.1 {
-                    Some(birth) => crate::hr::model::person::younger_than(
-                        birth,
-                        d,
-                        norms::MINOR_AGE.on(ctx, d)?,
-                    ),
-                    None => false,
-                };
-                let reduced = if cal.is_martial(d) {
-                    norms::WEEKLY_REST_MIN_HOURS_MARTIAL.on(ctx, d)?
-                } else {
-                    None
-                };
-                let reduced = match reduced {
-                    Some(h) if !minor || norms::WEEKLY_REST_MARTIAL_MINORS.in_force(ctx, d)? => {
-                        Some(h)
-                    }
-                    Some(_) | None => None,
-                };
-                let (min, norm) = match reduced {
-                    Some(h) => (h, "ч. 5 ст. 6 Закону № 2136-IX"),
-                    None => (norms::WEEKLY_REST_MIN_HOURS.on(ctx, d)?, "ст. 70 КЗпП"),
-                };
-                judged.push((hours, min, norm));
-            }
-            if judged.iter().any(|(h, min, _)| h >= min) {
+
+            let judged = rests
+                .iter()
+                .map(|r| judge(ctx, &cal, *birth, r))
+                .collect::<Result<Vec<_>>>()?;
+            if judged.iter().any(|r| r.hours >= r.min) {
                 continue;
             }
-            let Some((hours, min, norm)) = judged.iter().copied().max_by_key(|j| j.0) else {
-                continue;
-            };
-            let Some(i) = first else {
-                continue;
-            };
-            let name = &person.0;
-            out.notice(Notice::on(N::ShiftWeeklyRest, FieldError::new(
-                format!("{T_CELLS}[{i}].{}", c.start.name()),
-                format!(
-                    "Тиждень {}–{}, {name}: найдовший безперервний відпочинок {} год — менше {} год ({norm})",
-                    week.format("%d.%m"),
-                    fmt_date(
-                        week + chrono::Days::new(u64::from(
-                            chrono::Weekday::Sun.num_days_from_monday()
-                        ))
-                    ),
-                    hours
-                        .value()
-                        .round_dp_with_strategy(2, kernel::ROUNDING)
-                        .normalize(),
-                    min.value().normalize()
-                ),
-            )));
+            if let Some(longest) = judged.iter().max_by_key(|r| r.hours)
+                && let Some(row) = first_row
+            {
+                out.notice(short_week_notice(row, week, name, longest));
+            }
         }
     }
+
     Ok(())
+}
+
+/// The rests of an employee by the week they start in, with the first shift of each week.
+fn rests_by_week(shifts: &[RosterShift]) -> BTreeMap<NaiveDate, WeekRests> {
+    let mut weeks: BTreeMap<NaiveDate, WeekRests> = BTreeMap::new();
+    for (row, start, _) in shifts {
+        let week = weeks.entry(monday(start.date())).or_default();
+        week.first_row.get_or_insert(*row);
+    }
+    for pair in shifts.windows(2) {
+        let (before, next) = (pair[0], pair[1]);
+        let start = shift_end(before.1, Hours::new(before.2));
+        let week = weeks.entry(monday(start.date())).or_default();
+        week.first_row.get_or_insert(next.0);
+        week.rests.push(Rest {
+            start,
+            hours: rest_hours(start, next.1),
+        });
+    }
+    weeks
+}
+
+/// The rest with its minimum: under martial law the shorter one, unless the employee is a minor
+/// whom it does not cover.
+fn judge(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    cal: &Calendar,
+    birth: Option<NaiveDate>,
+    rest: &Rest,
+) -> Result<JudgedRest> {
+    let d = rest.start.date();
+    let minor = match birth {
+        Some(birth) => younger_than(birth, d, norms::MINOR_AGE.on(ctx, d)?),
+        None => false,
+    };
+    let reduced = if cal.is_martial(d) {
+        norms::WEEKLY_REST_MIN_HOURS_MARTIAL.on(ctx, d)?
+    } else {
+        None
+    };
+    let (min, norm) = match reduced {
+        Some(h) if !minor || norms::WEEKLY_REST_MARTIAL_MINORS.in_force(ctx, d)? => {
+            (h, "ч. 5 ст. 6 Закону № 2136-IX")
+        }
+        Some(_) | None => (norms::WEEKLY_REST_MIN_HOURS.on(ctx, d)?, "ст. 70 КЗпП"),
+    };
+    Ok(JudgedRest {
+        hours: rest.hours,
+        min,
+        norm,
+    })
+}
+
+/// The warning about the week that starts on `week`, on its first shift, by its longest rest.
+fn short_week_notice(row: usize, week: NaiveDate, name: &str, longest: &JudgedRest) -> Notice {
+    let sunday = week + chrono::Days::new(u64::from(chrono::Weekday::Sun.num_days_from_monday()));
+    let hours = longest
+        .hours
+        .value()
+        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
+        .normalize();
+    let (min, norm) = (longest.min.value().normalize(), longest.norm);
+    Notice::on(
+        N::ShiftWeeklyRest,
+        FieldError::new(
+            format!("{T_CELLS}[{row}].{}", ShiftCell::F.start.name()),
+            format!(
+                "Тиждень {}–{}, {name}: найдовший безперервний відпочинок {hours} год — менше {min} год ({norm})",
+                week.format("%d.%m"),
+                fmt_date(sunday),
+            ),
+        ),
+    )
 }
 
 /// `hr.shiftRoster.fill`: shifts by the cycle of the header's schedule for the employees of the
@@ -655,7 +697,7 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, only: &[Id]) -> Result<()> {
                 c.hours,
                 Hours::new(
                     (plan.hours.value() * terms.rate.value())
-                        .round_dp_with_strategy(2, kernel::ROUNDING)
+                        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
                         .normalize(),
                 ),
             );
@@ -666,16 +708,16 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, only: &[Id]) -> Result<()> {
     Ok(())
 }
 
-/// The invariants of the shift roster (`engine::typed::DocInvariants`): the date of a shift is in
-/// the month, the start is a time, a shift lasts more than 0 and not more than 24 hours, and an
-/// employee has one shift a day. The roster is read as a draft; a malformed value is an error of
-/// its field and stops the document's own checks.
+/// The invariants of the shift roster (`module_sdk_ledger::typed::DocInvariants`): the date of a
+/// shift is in the month, the start is a time, a shift lasts more than 0 and not more than 24
+/// hours, and an employee has one shift a day. The roster is read as a draft; a malformed value is
+/// an error of its field and stops the document's own checks.
 impl DocInvariants for ShiftRoster {
     type Reading = DocDraft<ShiftRoster>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -720,6 +762,7 @@ impl DocInvariants for ShiftRoster {
                 ));
             }
         }
+
         Ok(())
     }
 }

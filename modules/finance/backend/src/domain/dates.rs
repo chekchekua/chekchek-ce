@@ -3,10 +3,11 @@
 //! maturity.
 
 use chrono::{Datelike, NaiveDate};
-use engine::fields::value as json_value;
-use engine::meta::{FieldKind, FieldMeta};
-use engine::typed::FieldValue;
-use kernel::Period;
+use module_sdk_ledger::fields::value as json_value;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::typed::FieldValue;
 use serde_json::Value;
 
 /// Payment day of the month (`paymentDay`): 1–31 or the last day.
@@ -50,7 +51,7 @@ impl PayDay {
 }
 
 /// The values of `paymentDay` besides the days 1–31.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 pub enum PayDayMark {
     #[value(code = "LAST", label = "Останній день місяця")]
@@ -79,12 +80,12 @@ impl FieldValue for PayDay {
         FieldMeta::enumeration(name, label, &values)
     }
 
-    fn read_value(key: &str, v: Option<&Value>) -> engine::Result<Option<Self>> {
+    fn read_value(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Self>> {
         match json_value::text(key, key, v)? {
             None => Ok(None),
             Some(s) if s.trim().is_empty() => Ok(None),
             Some(s) => PayDay::parse(&s).map(Some).ok_or_else(|| {
-                engine::Error::field(
+                module_sdk_ledger::Error::field(
                     key,
                     "День платежу — число від 1 до 31 або «останній день місяця»",
                 )

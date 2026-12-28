@@ -8,10 +8,10 @@
 //! (`allowNegativeStock`); otherwise the register rejects the document. The rule only reads and
 //! writes nothing.
 
-use engine::core_catalogs::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::Ref;
+use module_sdk_ledger::core_catalogs::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::Ref;
 
 /// An item in a warehouse with a negative balance.
 #[derive(Debug, Clone, PartialEq)]

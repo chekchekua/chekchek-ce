@@ -4,9 +4,9 @@
 use std::collections::HashSet;
 
 use crate::documents::common::TradeHeader;
-use engine::app::ChoicePredicates;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::app::ChoicePredicates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::codes::PURCHASE_RECEIPT;
 use crate::documents::common::{GOODS, SERVICES, UAH, contract_currency};
@@ -33,11 +33,13 @@ pub const FOREIGN_CONTRACT: ChoicePredicate = ChoicePredicate {
 /// Whether the argument asks for imports (`@foreignContract = true`, the default when blank) or
 /// not; an argument that is not a flag is an error of the predicate.
 fn wants_foreign(arg: &Value) -> Result<bool> {
-    Ok(
-        engine::fields::value::boolean(FOREIGN_CONTRACT.code, FOREIGN_CONTRACT.label, Some(arg))?
-            // saturate: a blank argument is the default (imports, the doc above)
-            .unwrap_or(true),
-    )
+    Ok(module_sdk_ledger::fields::value::boolean(
+        FOREIGN_CONTRACT.code,
+        FOREIGN_CONTRACT.label,
+        Some(arg),
+    )?
+    // saturate: a blank argument is the default (imports, the doc above)
+    .unwrap_or(true))
 }
 
 fn arg_id(arg: &Value) -> Option<Id> {
@@ -46,7 +48,7 @@ fn arg_id(arg: &Value) -> Option<Id> {
 }
 
 /// The items on the rows of the document `arg` (reads only that document, by its key).
-fn items_of(ctx: &dyn engine::BoundedReads, arg: &Value) -> Result<HashSet<Id>> {
+fn items_of(ctx: &dyn module_sdk_ledger::BoundedReads, arg: &Value) -> Result<HashSet<Id>> {
     let mut out = HashSet::new();
     let Some(id) = arg_id(arg) else {
         return Ok(out);
@@ -65,8 +67,11 @@ fn items_of(ctx: &dyn engine::BoundedReads, arg: &Value) -> Result<HashSet<Id>> 
 }
 
 /// Whether [`ITEMS_OF_DOC`] holds for one item: checks the rows of the base document.
-fn item_of_doc(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) -> Result<bool> {
-    let engine::ChoiceHolds {
+fn item_of_doc(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds {
         org: _org,
         arg,
         on: _on,
@@ -78,10 +83,10 @@ fn item_of_doc(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) 
 /// Whether [`FOREIGN_CONTRACT`] holds for one receipt: reads only that document, its counterparty
 /// and contract (by their keys), not every receipt of the organization.
 fn foreign_receipt(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -108,13 +113,16 @@ fn items_of_doc(
 
 /// Whether a receipt is an import: the contract is in a foreign currency or the supplier is a
 /// nonresident.
-pub fn is_foreign_receipt(ctx: &dyn engine::BoundedReads, receipt: &Document) -> Result<bool> {
+pub fn is_foreign_receipt(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    receipt: &Document,
+) -> Result<bool> {
     if let Some(cp) = receipt.header.read(TradeHeader::F.counterparty)?
         && let Some(item) = ctx.catalog_item_opt(&cp.id())?
         && item
             .data
-            .read(engine::core_catalogs::CounterpartyData::F.kind)?
-            == Some(engine::core_catalogs::CounterpartyKind::Nonresident)
+            .read(module_sdk_ledger::core_catalogs::CounterpartyData::F.kind)?
+            == Some(module_sdk_ledger::core_catalogs::CounterpartyKind::Nonresident)
     {
         return Ok(true);
     }
@@ -157,7 +165,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 mod tests {
     use super::*;
     use crate::documents::codes::PURCHASE_RECEIPT;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     fn receipt(
         t: &mut TestApp,
@@ -172,7 +180,7 @@ mod tests {
                 json!({"type": "counterparty", "item": {"id": cp, "name": "Supplier Ltd", "data": {"kind": "NONRESIDENT"}}}),
             );
         }
-        let contract = t.contract(org, engine::typed::Ref::new(cp), "PURCHASE");
+        let contract = t.contract(org, module_sdk_ledger::typed::Ref::new(cp), "PURCHASE");
         if let Some(code) = contract_currency {
             let currency = t.currency(code);
             t.ok(

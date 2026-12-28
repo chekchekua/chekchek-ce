@@ -1,15 +1,19 @@
-//! The dashboard cards of a single tax payer are memoized reads (`engine::verdict::memo`):
-//! «Податковий календар» (`fop.calendar.get`) and «Статус і ліміт» (`fop.status.get`) read ready
-//! answers. While no class of their input (the documents and the entries of the organization, the
-//! records of the tax status, the card, the norms of the rates) has changed, a read is a comparison
-//! of the counters and the answer as stored. The state of an obligation («прострочено», «до
-//! сплати») depends on the business date, so the date is an argument of the unit: the first read of
-//! a day computes it once. The answer is kept as the JSON that the method returns (a module that
-//! needs the panel deadlines from the calendar reads them through `review.deadlines`).
+//! The dashboard cards of a single tax payer are memoized reads
+//! (`module_sdk_ledger::verdict::memo`): «Податковий календар» (`fop.calendar.get`) and «Статус і
+//! ліміт» (`fop.status.get`) read ready answers. While no class of their input (the documents and
+//! the entries of the organization, the records of the tax status and of the closings, the card,
+//! the norms of the rates) has changed, a read is a comparison of the counters and the answer as
+//! stored. The state of an obligation («прострочено», «до сплати») depends on the business date, so
+//! the date is an argument of the unit: the first read of a day computes it once. The answer is
+//! kept as the JSON that the method returns (a module that needs the panel deadlines from the
+//! calendar reads them through `review.deadlines`).
 
-use engine::prelude::*;
-use engine::verdict::memo::{self, MemoKind, Miss, OfDay, Unit};
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::verdict::{
+    memo,
+    memo::{MemoKind, Miss, OfDay, Unit},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::queries::obligations;

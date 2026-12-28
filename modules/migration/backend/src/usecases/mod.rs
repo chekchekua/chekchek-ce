@@ -12,7 +12,8 @@ pub use import::Import;
 pub use preview::Preview;
 pub use template_get::{TemplateGet, TemplateInput};
 
-use engine::prelude::*;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::{Level, LevelCode};
 use crate::request::{AccountMapping, Options, Policy, Request, decode_files};
@@ -22,7 +23,7 @@ use crate::sheet::fields::SheetKind;
 /// The table kinds the accountant can choose for a sheet (`sheets[].kind` of `migration.analyze`,
 /// `.preview`, `.import`): the kinds of [`SheetKind`] except the turnovers, the cash flows and the
 /// equity, which the program recognizes on its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum SheetChoice {
     #[value(code = SheetKind::Counterparties.code())]
     Counterparties,
@@ -69,7 +70,7 @@ impl SheetChoice {
 
 /// The levels of an ОСВ that the accountant can specify (`sheets[].levels`): the codes of
 /// [`LevelCode`] except `drop_warn`, which only the dictionary assigns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum LevelChoice {
     #[value(code = LevelCode::Counterparty.code())]
     Counterparty,
@@ -129,7 +130,7 @@ impl LevelChoice {
 
 /// The ОСВ levels of a sheet as the accountant specified them (a blank position means none).
 pub(crate) fn levels(
-    levels: Vec<Option<engine::usecase::OneOf<LevelChoice>>>,
+    levels: Vec<Option<module_sdk_ledger::usecase::OneOf<LevelChoice>>>,
 ) -> Vec<Option<Level>> {
     levels
         .into_iter()
@@ -138,7 +139,7 @@ pub(crate) fn levels(
         .collect()
 }
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct MigrationInput {
         org: ["required", "uuid"],
@@ -157,6 +158,7 @@ engine::input! {
         }},
         accounts: {"list_of_objects": {
             from: ["required", "trim", "string", {"max_length": 10}],
+            value: ["trim", "string", {"max_length": 1000}],
             to: "account",
             skip: "boolean",
             sub: "object",
@@ -165,6 +167,7 @@ engine::input! {
             update: [{"default": "FILL_EMPTY"}, {"one_of": Policy}],
             createMissing: [{"default": true}, "boolean"],
             replaceBalances: [{"default": false}, "boolean"],
+            simplifiedChart: [{"default": false}, "boolean"],
         }},
         expectedHash: "string",
     }
@@ -184,7 +187,9 @@ pub const LABELS: &[(&str, &str)] = &[
     ("accounts", "Відповідність рахунків"),
     ("accounts.from", "Рахунок BAS"),
     ("accounts.to", "Рахунок"),
+    ("accounts.value", "Аналітика"),
     ("options.update", "Оновлення наявних"),
+    ("options.simplifiedChart", "Спрощений план рахунків"),
     ("expectedHash", "Відбиток перегляду"),
 ];
 
@@ -229,7 +234,7 @@ pub(crate) fn request(ctx: &ReadCtx<'_>, input: MigrationInput, preview: bool) -
             }
             // The analytics as its type reads it (the input was checked by it).
             let sub = match a.sub.map(|m| {
-                engine::usecase::read_object::<crate::request::SubcontoMapping>(
+                module_sdk_ledger::usecase::read_object::<crate::request::SubcontoMapping>(
                     &Value::Object(m),
                     &format!("accounts[{i}].sub"),
                 )
@@ -248,6 +253,7 @@ pub(crate) fn request(ctx: &ReadCtx<'_>, input: MigrationInput, preview: bool) -
             AccountMapping {
                 // saturate: a mapping without a source gets a blank one
                 from: a.from.unwrap_or_default(),
+                value: a.value.filter(|v| !v.is_empty()),
                 to: a.to,
                 skip: a.skip == Some(true),
                 sub,
@@ -277,6 +283,7 @@ pub(crate) fn request(ctx: &ReadCtx<'_>, input: MigrationInput, preview: bool) -
             update: o.update.get(),
             create_missing: o.create_missing,
             replace_balances: o.replace_balances,
+            simplified_chart: o.simplified_chart,
         },
         None => Options::default(),
     };
@@ -294,11 +301,11 @@ pub(crate) fn request(ctx: &ReadCtx<'_>, input: MigrationInput, preview: bool) -
 /// The title of the operation: «Перенесення з BAS: N файлів, залишки на ДД.ММ.РРРР».
 pub(crate) fn title(input: &MigrationInput) -> String {
     let n = input.files.len();
-    let files = kernel::words::plural(n, ["файл", "файли", "файлів"]);
+    let files = words::plural(n, ["файл", "файли", "файлів"]);
     match &input.date {
         Some(d) => format!(
             "Перенесення з BAS: {n} {files}, залишки на {}",
-            kernel::format_date_ua(**d)
+            module_sdk_ledger::kernel::format_date_ua(**d)
         ),
         None => format!("Перенесення з BAS: {n} {files}, довідники"),
     }

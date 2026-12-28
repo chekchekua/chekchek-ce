@@ -19,8 +19,8 @@
 //! The Rust test of the template covers the violation case (the public API cannot make a posting
 //! read outside its document).
 
-use engine::invariants::DocRecompute;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::DocRecompute;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::np7;
 use crate::documents::COMMISSIONING;

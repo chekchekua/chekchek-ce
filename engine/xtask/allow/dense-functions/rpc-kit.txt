@@ -1,0 +1,5 @@
+# The zone `rpc-kit` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/crates/rpc-kit/src/envelope.rs 1
+engine/crates/rpc-kit/src/shape.rs 5

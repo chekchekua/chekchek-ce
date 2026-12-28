@@ -11,7 +11,7 @@ use crate::platform::access::points::{Brick, Bricks, Grant, GrantTarget, Grants,
 use crate::platform::access::specials::REPORT_VARIANTS;
 use crate::platform::app::{BuildView, Contribution};
 use crate::platform::declare;
-use crate::platform::meta::sections::{ItemKind, ProcessorGrant, Section};
+use crate::platform::meta::sections::{ItemKind, ProcessorGrant, Section, SectionMeta};
 
 impl Builder<'_> {
     /// The section bricks, then the declared bricks, ordered by code.
@@ -35,99 +35,12 @@ impl Builder<'_> {
         grants: &[Contribution<Grant>],
     ) -> Vec<BrickInfo> {
         let b = self.b;
-        let marks = self.marks();
-        let unlisted = |code: &str| marks.is_some_and(|m| m.unlisted.contains(code));
         let mut out = Vec::new();
         let mut sections: Vec<_> = b.sections.values().collect();
         sections.sort_by(|a, b| a.code.cmp(&b.code));
         for s in sections {
-            let mut levels: [Bits; 2] =
-                [Bits::with_len(catalog.len()), Bits::with_len(catalog.len())];
-            let add = |levels: &mut [Bits; 2], kind: &str, code: &str, only_view: bool| {
-                let Some(o) = self.objects.get(&(kind.to_string(), code.to_string())) else {
-                    return;
-                };
-                for (action, _, level) in &o.actions {
-                    let Some(i) = catalog.index(&code_of(kind, code, action)) else {
-                        continue;
-                    };
-                    if *level == Level::View {
-                        levels[0].insert(i);
-                    }
-                    if *level == Level::View || !only_view {
-                        levels[1].insert(i);
-                    }
-                }
-            };
-            for e in b.documents.values() {
-                if !self.restricted(ItemKind::Document, &e.meta.code)
-                    && e.meta
-                        .placements
-                        .iter()
-                        .any(|p| p.section == s.code && !p.without_grant)
-                {
-                    add(&mut levels, "document", &e.meta.code, false);
-                }
-            }
-            for e in b.catalogs.values() {
-                let code = &e.meta.code;
-                let placed = e.meta.placements.iter().any(|p| p.section == s.code && !p.without_grant)
-                    // «Довідники» lists every catalog type
-                    || (s.code == Section::Catalogs.code() && !unlisted(code));
-                if placed && !self.restricted(ItemKind::Catalog, code) {
-                    add(&mut levels, "catalog", code, false);
-                }
-            }
-            for e in b.reports.values() {
-                if !self.restricted(ItemKind::Report, &e.meta.code)
-                    && e.meta
-                        .placements
-                        .iter()
-                        .any(|p| p.section == s.code && !p.without_grant)
-                {
-                    add(&mut levels, "report", &e.meta.code, false);
-                }
-            }
-            for p in b.processors.values().filter(|p| p.section == s.code) {
-                match p.grant {
-                    ProcessorGrant::Open => add(&mut levels, "processor", &p.code, false),
-                    ProcessorGrant::RestrictedRun => add(&mut levels, "processor", &p.code, true),
-                    ProcessorGrant::Restricted => {}
-                }
-            }
-            if let Some(kinds) = b.slot_ref::<AccessKinds>() {
-                let view = BuildView::new(b);
-                for (k, _) in &kinds.0 {
-                    for o in k.objects(&view) {
-                        if o.sections.contains(&s.code) {
-                            add(&mut levels, k.code(), &o.code, false);
-                        }
-                    }
-                }
-            }
-            for g in grants {
-                let GrantTarget::Section(section, level) = g.item().target() else {
-                    continue;
-                };
-                if section.code() != s.code {
-                    continue;
-                }
-                let owner = Owner {
-                    module: g.module().as_str(),
-                    what: format!("внесок у цеглинку «{}_{}»", s.code, level.suffix()),
-                    own_only: true,
-                };
-                let mut set = Bits::with_len(catalog.len());
-                for part in g.item().parts() {
-                    self.part_into(catalog, &owner, *part, &[], &mut set);
-                }
-                for i in set.ones() {
-                    levels[1].insert(i);
-                    if level == Level::View {
-                        levels[0].insert(i);
-                    }
-                }
-            }
+            let mut levels = self.object_levels(catalog, s);
+            self.add_grants(catalog, s, grants, &mut levels);
             // A shared variant of a report counts as work, never as reading: it goes into every
             // work brick that gives some work (a section without any keeps no brick).
             if levels[1].ones().next().is_some()
@@ -163,6 +76,121 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// What the objects placed in the section give to its reading and to its work.
+    fn object_levels(&self, catalog: &AccessCatalog, s: &SectionMeta) -> [Bits; 2] {
+        let b = self.b;
+        let marks = self.marks();
+        let unlisted = |code: &str| marks.is_some_and(|m| m.unlisted.contains(code));
+        let mut levels = [Bits::with_len(catalog.len()), Bits::with_len(catalog.len())];
+        let mut add = |kind: &str, code: &str, only_view: bool| {
+            self.add_object(catalog, &mut levels, kind, code, only_view);
+        };
+        for e in b.documents.values() {
+            if !self.restricted(ItemKind::Document, &e.meta.code)
+                && e.meta
+                    .placements
+                    .iter()
+                    .any(|p| p.section == s.code && !p.without_grant)
+            {
+                add("document", &e.meta.code, false);
+            }
+        }
+        for e in b.catalogs.values() {
+            let code = &e.meta.code;
+            let placed = e.meta.placements.iter().any(|p| p.section == s.code && !p.without_grant)
+                // «Довідники» lists every catalog type
+                || (s.code == Section::Catalogs.code() && !unlisted(code));
+            if placed && !self.restricted(ItemKind::Catalog, code) {
+                add("catalog", code, false);
+            }
+        }
+        for e in b.reports.values() {
+            if !self.restricted(ItemKind::Report, &e.meta.code)
+                && e.meta
+                    .placements
+                    .iter()
+                    .any(|p| p.section == s.code && !p.without_grant)
+            {
+                add("report", &e.meta.code, false);
+            }
+        }
+        for p in b.processors.values().filter(|p| p.section == s.code) {
+            match p.grant {
+                ProcessorGrant::Open => add("processor", &p.code, false),
+                ProcessorGrant::RestrictedRun => add("processor", &p.code, true),
+                ProcessorGrant::Restricted => {}
+            }
+        }
+        if let Some(kinds) = b.slot_ref::<AccessKinds>() {
+            let view = BuildView::new(b);
+            for (k, _) in &kinds.0 {
+                for o in k.objects(&view) {
+                    if o.sections.contains(&s.code) {
+                        add(k.code(), &o.code, false);
+                    }
+                }
+            }
+        }
+        levels
+    }
+
+    fn add_object(
+        &self,
+        catalog: &AccessCatalog,
+        levels: &mut [Bits; 2],
+        kind: &str,
+        code: &str,
+        only_view: bool,
+    ) {
+        let Some(o) = self.objects.get(&(kind.to_string(), code.to_string())) else {
+            return;
+        };
+        for (action, _, level) in &o.actions {
+            let Some(i) = catalog.index(&code_of(kind, code, action)) else {
+                continue;
+            };
+            if *level == Level::View {
+                levels[0].insert(i);
+            }
+            if *level == Level::View || !only_view {
+                levels[1].insert(i);
+            }
+        }
+    }
+
+    /// Adds what the modules give to the bricks of the section.
+    fn add_grants(
+        &mut self,
+        catalog: &AccessCatalog,
+        s: &SectionMeta,
+        grants: &[Contribution<Grant>],
+        levels: &mut [Bits; 2],
+    ) {
+        for g in grants {
+            let GrantTarget::Section(section, level) = g.item().target() else {
+                continue;
+            };
+            if section.code() != s.code {
+                continue;
+            }
+            let owner = Owner {
+                module: g.module().as_str(),
+                what: format!("внесок у цеглинку «{}_{}»", s.code, level.suffix()),
+                own_only: true,
+            };
+            let mut set = Bits::with_len(catalog.len());
+            for part in g.item().parts() {
+                self.part_into(catalog, &owner, *part, &[], &mut set);
+            }
+            for i in set.ones() {
+                levels[1].insert(i);
+                if level == Level::View {
+                    levels[0].insert(i);
+                }
+            }
+        }
     }
 
     /// The bricks contributed to [`Bricks`] with the parts of [`Grant::into_brick`].

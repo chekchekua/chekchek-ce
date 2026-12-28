@@ -15,7 +15,7 @@ pub mod status;
 pub mod taxes;
 pub mod visibility;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Code of the module (`ModuleInfo.code`, the RPC prefix `fop.*`, the policy section `fop`).
 pub const MODULE: &str = "fop";
@@ -30,8 +30,3 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     choice::register(m);
     settings::register(m);
 }
-
-/// Records the module's document types that have no print form of their own (`Manifest::unprinted`,
-/// D13 of `App::build`). These are gaps in the product, and the list may only shrink
-/// (`server/tests/it/d13_exceptions.txt`).
-pub(crate) const UNPRINTED: &str = "the document type has no print form of its own yet";

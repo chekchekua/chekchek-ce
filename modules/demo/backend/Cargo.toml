@@ -9,19 +9,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-engine = { workspace = true }
-kernel = { workspace = true }
+module-sdk-ledger = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Typed use case inputs (`engine::input!`)
+# Typed use case inputs (`module_sdk_ledger::input!`)
 livr = { workspace = true }
 # JSON Schema of the `demo.template.list` result (OpenRPC)
 schemars = { workspace = true }
 
 [dev-dependencies]
-# The test harness (`engine::testing::TestApp`): only in the builds of the tests
-engine = { workspace = true, features = ["test-stubs"] }
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
 proptest = { workspace = true }
 
 [lints]

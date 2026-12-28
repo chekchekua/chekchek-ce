@@ -1,8 +1,12 @@
 //! The contract version and the version a module requires.
 //!
-//! Stability: a change to the contract is either an addition (the minor version grows, and every
-//! module of the same major version still compiles and works) or a new major version (a module that
-//! requires the old one does not compile until its author updates it).
+//! Stability: the API of the modules is not stable yet, it may change between the releases of the
+//! program without a period of compatibility. The number says what changed: the minor version grows
+//! when names are only added, the major one when names are removed or changed (a module that
+//! requires the old one does not compile until its author updates it). The version is one for both
+//! crates of the contract, this one and `module-sdk-ledger` (the ledger modules);
+//! `cargo xtask check-deps contract` says which version a change of their names needs, and
+//! `CHANGELOG.md` tells the authors.
 //!
 //! A module states its requirement with [`sdk_requirement!`](crate::sdk_requirement), a constant
 //! evaluated by the compiler: if this version of the crate does not meet it, the module's build
@@ -32,7 +36,7 @@ pub struct SdkVersion {
 }
 
 /// The version of the contract this crate implements.
-pub const SDK_VERSION: SdkVersion = SdkVersion { major: 1, minor: 0 };
+pub const SDK_VERSION: SdkVersion = SdkVersion { major: 2, minor: 0 };
 
 impl std::fmt::Display for SdkVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -40,8 +44,8 @@ impl std::fmt::Display for SdkVersion {
     }
 }
 
-/// The contract version a module needs: a major version and the lowest minor version (`"1.x"` is
-/// any minor version of 1, `"1.2"` is 1.2 or newer within 1). It can only be obtained through
+/// The contract version a module needs: a major version and the lowest minor version (`"2.x"` is
+/// any minor version of 2, `"2.1"` is 2.1 or newer within 2). It can only be obtained through
 /// [`SdkRequirement::parse`] or the macro [`sdk_requirement!`](crate::sdk_requirement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "String", into = "String")]
@@ -64,7 +68,7 @@ impl std::fmt::Display for RequirementError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             RequirementError::Malformed => {
-                "версія module-sdk має вигляд «1.x» або «1.2» (мажорна й мінорна версії)"
+                "версія module-sdk має вигляд «2.x» або «2.1» (мажорна й мінорна версії)"
             }
             RequirementError::TooLarge => "номер версії module-sdk завеликий",
         })
@@ -100,8 +104,12 @@ impl SdkRequirement {
     }
 
     /// The requirement a module states, checked by the compiler: a malformed text or a
-    /// requirement [`SDK_VERSION`] does not meet stops the build with the reason. Used through
+    /// requirement [`SDK_VERSION`] does not meet stops the build with the reason. Replaced by
     /// [`sdk_requirement!`](crate::sdk_requirement).
+    #[deprecated(
+        since = "2.0.0",
+        note = "the macro checks the version itself; use `sdk_requirement!` instead"
+    )]
     #[expect(
         clippy::panic,
         reason = "evaluated only in a constant (sdk_requirement!): the panic is the error of \
@@ -111,9 +119,9 @@ impl SdkRequirement {
         match Self::parse(text) {
             Ok(r) if r.is_met_by(SDK_VERSION) => r,
             Ok(_) => {
-                panic!("module-sdk: модуль потребує іншої версії контракту, ніж 1.0 цієї збірки")
+                panic!("module-sdk: модуль потребує іншої версії контракту, ніж 2.0 цієї збірки")
             }
-            Err(_) => panic!("module-sdk: версія контракту має вигляд «1.x» або «1.2»"),
+            Err(_) => panic!("module-sdk: версія контракту має вигляд «2.x» або «2.1»"),
         }
     }
 
@@ -182,14 +190,14 @@ impl std::fmt::Display for SdkRequirement {
 /// Declares a module's requirement as a constant checked by the compiler:
 ///
 /// ```
-/// module_sdk::sdk_requirement!(pub SDK = "1.x");
-/// assert_eq!(SDK.major(), 1);
+/// module_sdk::sdk_requirement!(pub SDK = "2.x");
+/// assert_eq!(SDK.major(), 2);
 /// ```
 ///
 /// A requirement that this version of the contract does not meet is a compile error:
 ///
 /// ```compile_fail
-/// module_sdk::sdk_requirement!(pub SDK = "2.x");
+/// module_sdk::sdk_requirement!(pub SDK = "1.x");
 /// ```
 #[macro_export]
 macro_rules! sdk_requirement {
@@ -201,10 +209,10 @@ macro_rules! sdk_requirement {
             match $crate::version::SdkRequirement::parse($req) {
                 ::core::result::Result::Ok(r) if r.is_met_by($crate::version::SDK_VERSION) => r,
                 ::core::result::Result::Ok(_) => ::core::panic!(
-                    "module-sdk: модуль потребує іншої версії контракту, ніж 1.0 цієї збірки"
+                    "module-sdk: модуль потребує іншої версії контракту, ніж 2.0 цієї збірки"
                 ),
                 ::core::result::Result::Err(_) => {
-                    ::core::panic!("module-sdk: версія контракту має вигляд «1.x» або «1.2»")
+                    ::core::panic!("module-sdk: версія контракту має вигляд «2.x» або «2.1»")
                 }
             };
         // An unnamed constant is always evaluated, so the check runs even if nothing uses `$name`.
@@ -227,6 +235,16 @@ mod tests {
         assert!(newer.is_met_by(SdkVersion { major: 1, minor: 2 }));
         assert_eq!(newer.to_string(), "1.2");
         assert_eq!(any.to_string(), "1.x");
+    }
+
+    /// The messages are constants (the compiler evaluates them), so the version in them is text.
+    #[test]
+    fn the_messages_name_the_version_of_the_contract() {
+        let source = include_str!("version.rs");
+        let named = format!("ніж {SDK_VERSION} цієї збірки");
+        let said = source.matches("цієї збірки").count();
+        assert_eq!(source.matches(&named).count(), 2, "{named}");
+        assert_eq!(said, 4, "two messages and this test");
     }
 
     #[test]

@@ -23,6 +23,11 @@
 //! operation moves it, its book value is known from the document alone (the rate of the day it left
 //! the account, or of the balance sheet date passed since) and no calculator replays it — the
 //! document that completes the exchange books the difference (a sale of currency of two bank days).
+//!
+//! The reversal of a difference on 372 is not one either: a report on currency issued to an
+//! accountable person takes back what the closing recognised on the advance before it was treated as
+//! a non-monetary item ([`crate::accountable::FormerDifference`]). It is the closing entry with a
+//! minus, written by a document that credits 372 in the currency.
 
 use kernel::Amount;
 use serde::Serialize;
@@ -95,6 +100,18 @@ fn monetary_side<'e>(chart: &crate::Chart, e: &'e GlEntry) -> Option<&'e str> {
         return Some(e.cr.as_str());
     }
     None
+}
+
+/// Whether `e` reverses a difference recognised on an advance of an accountable person, in a
+/// document that reports the currency spent.
+fn reverses_an_advance(chart: &crate::Chart, doc: &RecorderData, e: &GlEntry, item: &str) -> bool {
+    let account = acc::ACCOUNTABLE_PERSONS.code();
+    e.amount.is_negative()
+        && chart.is_under(item, account)
+        && doc.entries.iter().any(|s| {
+            chart.is_under(&s.entry.cr, account)
+                && s.entry.cr_cur.is_some_and(|c| c.amount().is_positive())
+        })
 }
 
 /// Whether the document itself has sent currency to 334: its transit is its own.
@@ -172,6 +189,9 @@ impl Invariant for FxDifferenceByCalculator {
                 .is_under(item, acc::CASH_IN_TRANSIT_FOREIGN.code())
                 && sends_in_transit(&ctx.chart, doc)
             {
+                continue;
+            }
+            if reverses_an_advance(&ctx.chart, doc, &s.entry, item) {
                 continue;
             }
             let e = &s.entry;

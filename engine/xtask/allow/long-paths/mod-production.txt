@@ -1,0 +1,40 @@
+# The zone `mod-production` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/production/backend/src/closing/production_defects.rs 4
+modules/production/backend/src/closing/production_final_check.rs 1
+modules/production/backend/src/closing/production_level/defects.rs 1
+modules/production/backend/src/closing/production_level/division.rs 3
+modules/production/backend/src/closing/production_level/mod.rs 4
+modules/production/backend/src/documents/aux_service_report/mod.rs 3
+modules/production/backend/src/documents/aux_service_report/print/aux_service_report_print.rs 1
+modules/production/backend/src/documents/common.rs 10
+modules/production/backend/src/documents/conditional.rs 4
+modules/production/backend/src/documents/defect_act/mod.rs 6
+modules/production/backend/src/documents/defect_act/print/defect_act_form.rs 2
+modules/production/backend/src/documents/derived.rs 3
+modules/production/backend/src/documents/material_issue/mod.rs 3
+modules/production/backend/src/documents/planned_cost_setting/mod.rs 1
+modules/production/backend/src/documents/prod_division_setup/mod.rs 3
+modules/production/backend/src/documents/production_order/mod.rs 1
+modules/production/backend/src/documents/production_output/meta.rs 2
+modules/production/backend/src/documents/production_output/mod.rs 2
+modules/production/backend/src/documents/wip_count/differences.rs 4
+modules/production/backend/src/documents/wip_count/mod.rs 6
+modules/production/backend/src/documents/wip_count/print/wip_inventory_list.rs 1
+modules/production/backend/src/domain/calc.rs 1
+modules/production/backend/src/extensions/mod.rs 1
+modules/production/backend/src/lib.rs 3
+modules/production/backend/src/model/catalogs/prod_bom.rs 1
+modules/production/backend/src/ports/materials.rs 2
+modules/production/backend/src/ports/overhead.rs 1
+modules/production/backend/src/print/common.rs 3
+modules/production/backend/src/queries/month_data.rs 1
+modules/production/backend/src/registers/prod_division_settings.rs 1
+modules/production/backend/src/registers/prod_planned_cost.rs 1
+modules/production/backend/src/reports/mod.rs 1
+modules/production/backend/src/reports/production_output_report.rs 1
+modules/production/backend/src/rules/months.rs 1
+modules/production/backend/src/setup/demo.rs 8
+modules/production/backend/src/setup/mod.rs 2
+modules/production/backend/src/setup/samples.rs 1

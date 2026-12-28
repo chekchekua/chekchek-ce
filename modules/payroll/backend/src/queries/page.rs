@@ -4,14 +4,14 @@
 //! [`PAGE_MAX`] stands for the whole set; a larger set is rejected, never truncated, because a
 //! calculation over only some of the kinds or documents would be wrong without any warning.
 
-use engine::platform::api::interactive::PAGE_MAX;
-use engine::prelude::*;
+use module_sdk_ledger::catalog::PAGE_MAX;
+use module_sdk_ledger::prelude::*;
 
 /// All items matching `filter` (its `limit` is set here) in one bounded page; an internal error if
 /// the catalog has more items than a page holds.
 pub fn catalog_whole(
-    ctx: &dyn engine::BoundedReads,
-    mut filter: engine::CatalogFilter,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    mut filter: module_sdk_ledger::CatalogFilter,
 ) -> Result<Vec<CatalogItem>> {
     filter.limit = Some(PAGE_MAX);
     filter.offset = None;
@@ -31,10 +31,10 @@ pub fn catalog_whole(
 
 /// The headers (header and totals) of every document of `filter` (its `limit` is set here), that
 /// is, one organization's documents for one month, which a draft hook or the cheap check of
-/// «Заповнити» reads ([`engine::InteractiveReads`]): one bounded page by the journal indexes; an
-/// internal error when the page is full, never a truncated result.
+/// «Заповнити» reads ([`module_sdk_ledger::InteractiveReads`]): one bounded page by the journal
+/// indexes; an internal error when the page is full, never a truncated result.
 pub fn document_heads_whole(
-    ctx: &dyn engine::InteractiveReads,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
     mut filter: DocFilter,
 ) -> Result<Vec<Document>> {
     filter.limit = Some(PAGE_MAX);
@@ -55,10 +55,10 @@ pub fn document_heads_whole(
 /// The posted documents of `org` of the types `types` that name one of `parties` in a party field,
 /// dated `from..=to` (`None` leaves that end open), each once, in the order of the books (date,
 /// sequence, id). Uses the core's party index
-/// ([`engine::BoundedReads::posted_documents_of_party`]): bounded by the parties × the window,
-/// regardless of the database size. Types the application does not know are left out.
+/// ([`module_sdk_ledger::BoundedReads::posted_documents_of_party`]): bounded by the parties × the
+/// window, regardless of the database size. Types the application does not know are left out.
 pub fn posted_of_parties(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     types: &[&str],
     parties: &[Id],
@@ -73,9 +73,13 @@ pub fn posted_of_parties(
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for p in parties {
-        for d in
-            ctx.posted_documents_of_party(org, &types, engine::typed::AnyItemRef(*p), from, to)?
-        {
+        for d in ctx.posted_documents_of_party(
+            org,
+            &types,
+            module_sdk_ledger::typed::AnyItemRef(*p),
+            from,
+            to,
+        )? {
             if seen.insert(d.id) {
                 out.push(d);
             }
@@ -87,10 +91,10 @@ pub fn posted_of_parties(
 
 /// The posted documents of `org` of the types `types` for the accounting months `from..=to` (the
 /// header field `period`), in the order of the books. Uses the core's month index
-/// ([`engine::BoundedReads::posted_documents_of_period`]): bounded by the organization × the
-/// months. Types the application does not know are left out.
+/// ([`module_sdk_ledger::BoundedReads::posted_documents_of_period`]): bounded by the organization ×
+/// the months. Types the application does not know are left out.
 pub fn posted_of_months(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     types: &[&str],
     from: Period,

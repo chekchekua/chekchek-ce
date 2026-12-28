@@ -7,10 +7,10 @@
 //! use) and the book residual value moved to 286 ([`TaxRecord::book`]). Its disposal writes off
 //! both: in the differences of ст. 138 ПКУ, row 1.1.2 is the second and row 1.2.2 the first.
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
-use kernel::BookCost;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kernel::BookCost;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
 
 /// Tax depreciation register: tax cost and accumulated tax depreciation.
 pub const REG_TAX: &str = TaxRecord::CODE;
@@ -47,6 +47,14 @@ pub enum TaxOp {
         label = "ПЗ за ст. 199 ПКУ у первісній вартості"
     )]
     AcquisitionTax,
+    /// The breach of the conditions of the accelerated depreciation before the end of its term
+    /// (п. 43-1 підрозд. 4 розд. XX ПКУ): the depreciation accrued by п. 43-1 goes out (line
+    /// 4.1.17.1 of the appendix РІ) and that of the same months by п. 138.3 comes in (4.2.16.1).
+    #[value(
+        code = "ACCELERATION_BREACH",
+        label = "Порушення умов прискореної амортизації (п. 43-1 підрозд. 4 розд. XX ПКУ)"
+    )]
+    AccelerationBreach,
 }
 
 /// A record of `assets.tax_depreciation`: the tax cost and the accumulated tax depreciation of an asset

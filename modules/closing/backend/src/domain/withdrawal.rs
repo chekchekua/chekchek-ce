@@ -13,10 +13,11 @@ use crate::model::norms::{
     DIIA_CAPITAL_TAX_RATE, DIIA_CAPITAL_TAX_RATE_HIGH, IMPROPER_ADVANTAGE_CRIME,
     IMPROPER_ADVANTAGE_OFFICIAL,
 };
-use engine::norms::keys::NormSwitch;
-use engine::norms::{Norm, NotInForce};
-use engine::typed::FieldEnum;
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::norms::keys::NormSwitch;
+use module_sdk_ledger::norms::{Norm, NotInForce};
+use module_sdk_ledger::prelude::Error;
+use module_sdk_ledger::typed::FieldEnum;
 
 /// A kind of operation equated to the withdrawal of capital (п. 135.2, пп. 141.9¹.2 ПКУ).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,7 +50,7 @@ pub enum WithdrawalKind {
     InvestmentAbroad,
     #[value(
         code = "NONRESIDENT_OVERDUE_365",
-        label = "Прострочена понад 365 днів заборгованість нерезидента"
+        label = "Майно (роботи, послуги), надані особі, яка не є резидентом Дія Сіті на особливих умовах (крім платників податку на прибуток і неприбуткових організацій), без оплати 365 днів (пп. 141.9¹.2.8 ПКУ)"
     )]
     NonresidentOverdue365,
     #[value(code = "ROYALTY_EXCESS", label = "Роялті понад встановлену межу")]
@@ -146,7 +147,7 @@ pub enum WithdrawalKind {
     // within 365 days, the resale abroad, the electronic services by subscription)
     #[value(
         code = "SERVICES_NONRESIDENT",
-        label = "Придбання робіт (послуг) у нерезидента, результат яких не отримано за 365 днів, — без виключень пп. 135.2.1.9.4 «а»–«в» (пп. 141.9¹.2.7 «г» ПКУ)"
+        label = "Придбання робіт (послуг) у нерезидента: база — без винятків пп. 135.2.1.9.4 «а»–«в» (пп. 141.9¹.2.7 «г» ПКУ)"
     )]
     ServicesNonresident,
     #[value(
@@ -164,9 +165,9 @@ pub enum WithdrawalKind {
 impl WithdrawalKind {
     /// The kind of a stored code. A new database keeps only the codes of the list (the typed field
     /// of the document writes them), so an unknown code is a read error, not «Інша операція».
-    pub fn of(code: &str) -> engine::prelude::Result<WithdrawalKind> {
+    pub fn of(code: &str) -> module_sdk_ledger::prelude::Result<WithdrawalKind> {
         WithdrawalKind::parse(code).ok_or_else(|| {
-            engine::prelude::Error::internal(format!(
+            Error::internal(format!(
                 "Невідомий код виду операції, прирівняної до виведення капіталу: «{code}»"
             ))
         })
@@ -323,11 +324,17 @@ pub enum Deduction {
     Sales,
     /// deductionSecurities: «Кошти нерезидента за цінні папери» (Рядок 26.4 додатка ДІЯ).
     Securities,
+    /// deductionReceivedWithin365: «Результат отримано до оплати або за 365 днів» (Рядок 22.4.1 додатка ДІЯ).
+    ReceivedWithin365,
+    /// deductionResaleAbroad: «Для перепродажу за межами України» (Рядок 22.4.2 додатка ДІЯ).
+    ResaleAbroad,
+    /// deductionElectronicServices: «Електронні послуги за підпискою» (Рядок 22.4.3 додатка ДІЯ).
+    ElectronicServices,
 }
 
 impl Deduction {
     /// All deductions, in the order of the document's fields.
-    pub const ALL: [Deduction; 24] = [
+    pub const ALL: [Deduction; 27] = [
         Deduction::Resident,
         Deduction::Person,
         Deduction::DividendShares,
@@ -352,6 +359,9 @@ impl Deduction {
         Deduction::Purchases,
         Deduction::Sales,
         Deduction::Securities,
+        Deduction::ReceivedWithin365,
+        Deduction::ResaleAbroad,
+        Deduction::ElectronicServices,
     ];
 
     /// The field label.
@@ -381,6 +391,9 @@ impl Deduction {
             Deduction::Purchases => "Закуплено за дорученням нерезидента",
             Deduction::Sales => "Виручка від продажу майна нерезидента",
             Deduction::Securities => "Кошти нерезидента за цінні папери",
+            Deduction::ReceivedWithin365 => "Результат отримано до оплати або за 365 днів",
+            Deduction::ResaleAbroad => "Для перепродажу за межами України",
+            Deduction::ElectronicServices => "Електронні послуги за підпискою",
         }
     }
 
@@ -415,6 +428,13 @@ impl Deduction {
             Deduction::Purchases => "Рядок 26.2 додатка ДІЯ",
             Deduction::Sales => "Рядок 26.3 додатка ДІЯ",
             Deduction::Securities => "Рядок 26.4 додатка ДІЯ",
+            Deduction::ReceivedWithin365 => "Рядок 22.4.1 додатка ДІЯ",
+            Deduction::ResaleAbroad => {
+                "Рядок 22.4.2 додатка ДІЯ: кошти від перепродажу зараховано протягом 365 днів"
+            }
+            Deduction::ElectronicServices => {
+                "Рядок 22.4.3 додатка ДІЯ: фіксований платіж на умовах передплати"
+            }
         }
     }
 }
@@ -487,14 +507,14 @@ impl WithdrawalKind {
 /// The error for a withdrawal of capital dated before 01.01.2022: the tax on withdrawn capital did
 /// not exist yet (Закон № 1946-IX, п. 136.8, пп. 137.10 ПКУ), so the rates are «не діє» before that
 /// date.
-pub fn before_capital_tax(date: chrono::NaiveDate) -> engine::Error {
-    engine::Error::business(before_capital_tax_text(date))
+pub fn before_capital_tax(date: chrono::NaiveDate) -> module_sdk_ledger::Error {
+    module_sdk_ledger::Error::business(before_capital_tax_text(date))
 }
 
 /// The text of [`before_capital_tax`], also used as the error on the document's date field.
 pub fn before_capital_tax_text(date: chrono::NaiveDate) -> String {
     format!(
         "Податку на виведений капітал на {} не було: його запроваджено з 01.01.2022 для резидентів Дія Сіті (Закон № 1946-IX, п. 136.8 ПКУ)",
-        kernel::format_date_ua(date)
+        module_sdk_ledger::kernel::format_date_ua(date)
     )
 }

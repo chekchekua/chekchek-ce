@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::costing::{CostingRequest, TRANSFER_TO};
 use super::key::StockKey;
-use super::valuation::{LESS, RECEIVE_AS, StockPlace};
+use super::valuation::{LESS, RECEIVE_AS, SPLIT_INTO, StockPlace};
 use super::valued::valued_register;
 use crate::App;
 use crate::error::{Error, Result};
@@ -88,6 +88,34 @@ impl LessAttr<'_> {
     }
 }
 
+/// One part of the attribute [`SPLIT_INTO`]: `{"register", "location", "item", "qty", "weight",
+/// "account"}`, that is its place, item, quantity, the weight of its share and the account it is
+/// received on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SplitAttr<'a> {
+    #[serde(flatten)]
+    pub place: PlaceAttr<'a>,
+    pub item: Id,
+    pub qty: Qty,
+    pub weight: Amount,
+    pub account: &'a str,
+}
+
+/// The attribute [`SPLIT_INTO`]: the parts and, for a kit whose assembly is known, that assembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitIntoAttr<'a> {
+    pub parts: Vec<SplitAttr<'a>>,
+    pub as_in: Option<Id>,
+}
+
+impl SplitIntoAttr<'_> {
+    /// `{"parts": [..], "asIn"}`.
+    pub fn value(self) -> Value {
+        json!(self)
+    }
+}
+
 /// Where the cost of an issue goes besides the expense of its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CostTarget {
@@ -98,15 +126,83 @@ pub enum CostTarget {
     /// The same document receives the cost as another item (`attrs.receiveAs`, the products of
     /// processing), as a new batch of the document.
     Receive(ReceiveSpec),
+    /// The same document receives the cost as several items (`attrs.splitInto`, the parts of a kit
+    /// taken apart), each as a new batch of the document.
+    Split(SplitSpec),
 }
 
 impl CostTarget {
-    /// The key the goods are received on.
-    pub fn key(&self) -> &StockKey {
+    /// The keys the goods are received on.
+    pub fn keys(&self) -> Vec<&StockKey> {
         match self {
-            CostTarget::Transfer(k) => k,
-            CostTarget::Receive(r) => &r.key,
+            CostTarget::Transfer(k) => vec![k],
+            CostTarget::Receive(r) => std::iter::once(&r.key)
+                .chain(r.less.iter().map(|w| &w.key))
+                .collect(),
+            CostTarget::Split(s) => s.parts.iter().map(|p| &p.key).collect(),
         }
+    }
+}
+
+/// An issue received as several items (`attrs.splitInto`, [`super::Valuation::Split`]). The amounts
+/// of the parts and of the rest add up to its cost exactly ([`SplitSpec::shares`]); the rest is the
+/// expense of the request (its debit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitSpec {
+    pub parts: Vec<SplitPart>,
+    /// The document that put the parts together: each part returns in the proportion in which its
+    /// cost entered the product of that document, corrections included. `None` divides the cost by
+    /// the weights.
+    pub as_in: Option<Id>,
+}
+
+/// A part of a [`SplitSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitPart {
+    pub key: StockKey,
+    pub qty: Qty,
+    pub weight: Amount,
+    pub account: String,
+}
+
+impl SplitSpec {
+    /// The amounts of the parts, in their order, and of the rest for an issue that cost `total`.
+    ///
+    /// With the `costs` of the parts and the `whole` cost of the product they entered, the parts and
+    /// what they leave of the whole share the total in that proportion: an issue of that very batch
+    /// gives each part its own cost, and the difference of an average cost is not taken for a loss.
+    /// Without them, or when they leave nothing, the parts share the whole total by weights (the
+    /// costs, else the weights of the document) and nothing is left. A difference of at most a
+    /// kopeck per part is the rounding of the costs, not a rest, so it is shared too. The rounding
+    /// rule is the largest remainder ([`Amount::allocate`]): every part gets its exact share cut to
+    /// the kopeck, and the kopecks left go to the parts with the largest cut-off remainders (the
+    /// first of equal ones). Without any weight the whole total is the rest.
+    pub fn shares(
+        &self,
+        total: Amount,
+        costs: Option<(&[Amount], Amount)>,
+    ) -> Result<(Vec<Amount>, Amount)> {
+        let mut weights: Vec<_> = match costs {
+            Some((costs, _)) => costs.iter().map(|c| c.decimal()).collect(),
+            None => self.parts.iter().map(|p| p.weight.decimal()).collect(),
+        };
+        if let Some((costs, whole)) = costs {
+            let rest = whole - costs.iter().copied().sum::<Amount>();
+            let rounding: Amount = costs.iter().map(|_| Amount::from_scaled(1)).sum();
+            if rest > rounding {
+                weights.push(rest.decimal());
+            }
+        }
+        if weights.iter().all(|w| w.is_zero()) {
+            return Ok((vec![Amount::ZERO; self.parts.len()], total));
+        }
+        let mut shares = Amount::allocate(total, &weights).map_err(|e| {
+            Error::internal(format!(
+                "запит собівартості: вартість не поділено на частини: {e}"
+            ))
+        })?;
+        let rest = shares.split_off(self.parts.len()).into_iter().sum();
+        Ok((shares, rest))
     }
 }
 
@@ -252,11 +348,52 @@ fn bad_number(key: &str) -> Error {
     ))
 }
 
+/// The [`SplitSpec`] of `attrs.splitInto`.
+fn split_of(app: &App, v: &Value, item: Id) -> Result<SplitSpec> {
+    // The core writes the parts with their accounts ([`SplitAttr`]), so an attribute without them
+    // is a defect.
+    let damaged = || Error::internal("запит собівартості: частини набору не читаються");
+    let parts = v
+        .get("parts")
+        .and_then(Value::as_array)
+        .ok_or_else(damaged)?;
+    Ok(SplitSpec {
+        parts: parts
+            .iter()
+            .map(|p| {
+                Ok(SplitPart {
+                    key: place_key(app, p, item)?,
+                    qty: number_of(p, "qty")?,
+                    weight: number_of(p, "weight")?,
+                    account: p
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(damaged)?,
+                })
+            })
+            .collect::<Result<_>>()?,
+        as_in: match v.get("asIn").filter(|d| !d.is_null()) {
+            None => None,
+            Some(d) => {
+                let text = d.as_str().ok_or_else(damaged)?;
+                Some(Id::parse(text).map_err(|_| damaged())?)
+            }
+        },
+    })
+}
+
 /// The target of a request: a transfer (`attrs.transferTo`: a warehouse of the same register, or
 /// `{"register", "location"}`) or a receipt valued by the issue (`attrs.receiveAs`, `attrs.less`);
-/// `None` for a plain issue.
+/// or a receipt of several items that share the cost (`attrs.splitInto`); `None` for a plain issue.
 pub fn cost_target(app: &App, r: &CostingRequest) -> Result<Option<CostTarget>> {
     let attrs = r.attrs.as_ref();
+    if let Some(v) = attrs
+        .and_then(|a| a.get(SPLIT_INTO))
+        .filter(|v| !v.is_null())
+    {
+        return split_of(app, v, r.item).map(|s| Some(CostTarget::Split(s)));
+    }
     if let Some(v) = attrs
         .and_then(|a| a.get(RECEIVE_AS))
         .filter(|v| !v.is_null())

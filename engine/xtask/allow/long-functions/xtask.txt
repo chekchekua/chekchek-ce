@@ -1,0 +1,13 @@
+# The zone `xtask` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+engine/xtask/src/checks/area_refs.rs >100 1
+engine/xtask/src/checks/law_literals.rs >100 1
+engine/xtask/src/checks/law_literals.rs >200 1
+engine/xtask/src/checks/law_literals.rs >400 1
+engine/xtask/src/checks/sql_format.rs >100 1
+engine/xtask/src/lexer.rs >100 1
+engine/xtask/src/modules/manifest.rs >100 1
+engine/xtask/src/rules/print_literals.rs >100 1
+engine/xtask/src/rules/table_names.rs >100 1
+engine/xtask/src/workspace.rs >100 1

@@ -4,6 +4,8 @@
 //! * accrued (`ACCRUED`) by the dividend payment that gives rise to it (the extension
 //!   [`crate::extensions::dividend_payment`]: the advance, the excess of the dividends over the
 //!   year's object of taxation, line 4 of the appendix АВ, and the base of the advance, line 5);
+//!   the closing step of the last period of the year lowers it when a parent company received
+//!   dividends after the payment (пп. 57.1-1.3 абз. 2: the appendix of the year counts them);
 //! * paid (`PAID`) by «Сплата податків і зборів» of the kind «Авансовий внесок при виплаті
 //!   дивідендів» ([`crate::extensions::tax_payment`]); the rule
 //!   [`crate::rules::dividend_advance_paid`] requires «до/або одночасно з виплатою дивідендів»
@@ -17,8 +19,8 @@
 //! 311), its accrual is the tax of the return (Дт 981 Кт 641), and the credit is a line of the
 //! return, not an entry.
 
-use engine::prelude::*;
-use engine::typed::{FieldEnum, RegisterRecord};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, RegisterRecord};
 
 /// The operation of an advance movement.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,6 +84,34 @@ pub fn turnovers(
         e.0 += r.amount;
         e.1 += r.excess;
         e.2 += r.base;
+    }
+    Ok(out)
+}
+
+/// What the payments of dividends of `org` dated `from..=to` accrued, without the document `except`:
+/// (amount, excess, base). The correction of the year end ([`crate::closing::profit_tax`]) has no
+/// excess and is not a payment.
+pub fn accrued_by_payments(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    from: Date,
+    to: Date,
+    except: Option<AnyDocRef>,
+) -> Result<(Amount, Amount, Amount)> {
+    let q = MovementQuery::new(DIVIDEND_ADVANCE, *org)
+        .after(MomentBound::start_of_day(from))
+        .through(MomentBound::end_of_day(to));
+    let mut out = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
+    for m in ctx.movements(&q)? {
+        let r = DividendAdvanceRecord::from_reg_row(&m.row)?;
+        if r.operation == AdvanceOp::Accrued
+            && r.excess.is_positive()
+            && except != Some(AnyDocRef(m.recorder_id))
+        {
+            out.0 += r.amount;
+            out.1 += r.excess;
+            out.2 += r.base;
+        }
     }
     Ok(out)
 }

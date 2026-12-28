@@ -13,6 +13,9 @@ mod start_set;
 pub use list::{NumberingList, NumberingListInput, NumberingListOutput};
 pub use start_set::{NumberingStartSet, NumberingStartSetInput};
 
+use crate::accounting::invariants::numbering;
+use crate::platform::api::rpc::usecases::doc;
+use crate::usecase::Code;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -121,9 +124,9 @@ pub(crate) fn numbers(
     // number below the start that a document holds (given before the start was set) is the
     // program's.
     let given = numbering.last.filter(|&last| last > below);
-    let held = crate::accounting::invariants::numbering::largest_held(ctx, org, &meta.code, year)?;
+    let held = numbering::largest_held(ctx, org, &meta.code, year)?;
     Ok(NumberingNumbers {
-        doc_type: crate::usecase::Code::new(meta.code.as_str())?,
+        doc_type: Code::new(meta.code.as_str())?,
         last: given.max(held),
         start: numbering.start,
         next: n,
@@ -135,5 +138,8 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
         .usecase(NumberingStartSet)
         // «Змінити номер» of a document, the other half of «Внутрішній №», is registered after
         // every older method because the order of `rpc.discover` is part of the contract.
-        .usecase(crate::platform::api::rpc::usecases::doc::DocNumberSet);
+        .usecase(doc::DocNumberSet)
+        // The requisites a document prints with, later than the freeze of the order too.
+        .usecase(doc::DocRequisitesGet)
+        .usecase(doc::DocRequisitesRefresh);
 }

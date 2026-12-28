@@ -3,20 +3,21 @@
 //! by the Дія Сіті requirements check (the timeline is in `mod-demo/src/templates/it_diia.rs`).
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::core_catalogs::ItemData;
-use engine::demo::vol::{StaffKind, VolService};
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::{Item, Tax};
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Body, Kind, Ref, TypedRow};
-use kernel::Exact;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::demo::vol::{StaffKind, VolService};
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Item, Tax};
+use module_sdk_ledger::meta::base_date;
+use module_sdk_ledger::people::position::PositionData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Body, Kind, Ref, TypedRow};
 use serde::{Deserialize, Serialize};
 
 use super::{opening_cr, push_opening, tax};
 use crate::hr::model::catalogs::position::{POSITION, PositionProfession};
-use crate::hr::model::catalogs::profession::{Profession, ProfessionData};
+use crate::hr::model::catalogs::profession::{self, Profession, ProfessionData};
 use crate::payroll::documents::diia_limit_opening::{
     DiiaLimitOpening, DiiaLimitOpeningLine, DiiaLimitOpeningTables,
 };
@@ -129,7 +130,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
 /// The 20th: the previous month's ЄСВ that the payouts left unpaid (абз. 1 ч. 8 ст. 9 Закону
 /// № 2464-VI) and the ПДФО added by the Дія Сіті requirements check (ПКУ пп. 170.14¹.5) are due.
 /// With the volume on, the parts run on that day (`.on_day`, like [`super::WAGES_DAY`]).
-const TAX_DAY: engine::demo::DemoDay = engine::demo::DemoDay::Of(20);
+const TAX_DAY: module_sdk_ledger::demo::DemoDay = module_sdk_ledger::demo::DemoDay::Of(20);
 
 /// The activity kinds of the company's services (ч. 4 ст. 5 Закону № 1667-IX; the field of
 /// [`crate::payroll::queries::diia::qualified`]): development to order and the subcontractor's
@@ -196,8 +197,7 @@ struct Person {
 impl Person {
     /// The pay for month `i` of the story.
     fn pay(&self, i: usize) -> Result<Amount> {
-        // saturate: demo data: the generator of a fictional company fills in what its own data
-        // leave empty
+        // saturate: a month without a pay in the template is an error of the amount below
         let text = self.pay.get(i).map(String::as_str).unwrap_or_default();
         text.parse()
             .map_err(|_| Error::internal(format!("некоректна сума «{text}» у шаблоні")))
@@ -234,10 +234,15 @@ fn professions(demo: &mut Demo<'_, '_>) -> Result<()> {
             continue;
         };
         let f = ProfessionData::F;
-        let card = Body::new()
-            .set(f.kp_code, kp.to_string())
-            .set(f.edition, "Зміна № 17".to_string());
-        let profession = super::save_card::<Profession>(demo, None, None, title, &card.into_row())?;
+        // The classifier of the reference data pack has the title; a pack without it does not.
+        let profession = if let Some(card) = profession::find(demo.ctx, kp, title)? {
+            card.id
+        } else {
+            let card = Body::new()
+                .set(f.kp_code, kp.to_string())
+                .set(f.edition, "Зміна № 17".to_string());
+            super::save_card::<Profession>(demo, None, None, title, &card.into_row())?
+        };
         let data = Body::from_row(pos.data.clone())
             .set(PositionProfession::F.profession, Ref::new(profession))
             .set(PositionData::F.classifier_code, kp.to_string());
@@ -289,6 +294,7 @@ fn gig_contracts_from(demo: &mut Demo<'_, '_>, date: NaiveDate, suffix: &str) ->
         );
         let name = format!("Гіг-контракт № {number}");
         let contract = super::save_card::<GphContract>(demo, None, None, &name, &data)?;
+        super::file_gig_notice(demo, contract, date)?;
         demo.set_ref(&format!("contract.gig.{n}"), contract);
     }
     Ok(())
@@ -405,8 +411,7 @@ fn surcharge(demo: &mut Demo<'_, '_>) -> Result<()> {
         "payroll.diiaCityCompliance.get",
         serde_json::to_value(OrgPeriod { org, period })?,
     )?)?;
-    // saturate: demo data: the generator of a fictional company fills in what its own data
-    // leave empty
+    // saturate: a month that meets the requirements has no surcharge
     let surcharge = compliance.surcharge.unwrap_or(Amount::ZERO);
     if surcharge.is_positive() {
         let (date, bank) = (demo.day(20)?, demo.r("bank.current")?);
@@ -443,8 +448,7 @@ fn civil_contract(demo: &mut Demo<'_, '_>) -> Result<()> {
     // Paid on the 22nd, or on the working day before it, not before the act.
     let (d1, d20) = (demo.day(1)?, demo.day(20)?);
     let d22 = working_by(demo, demo.day(22)?)?.max(d20);
-    // saturate: demo data: the generator of a fictional company fills in what its own data
-    // leave empty
+    // saturate: a person without a pay in the template has a contract without a price
     let price = p.pay.get(1).map(String::as_str).unwrap_or_default();
     let data = super::contract_data(
         demo.org,
@@ -503,12 +507,10 @@ fn gig_act(demo: &mut Demo<'_, '_>, n: usize) -> Result<()> {
 }
 
 /// `d`, or the nearest working day before it by the calendar of the build (the rule of the pay
-/// days, `engine::meta::base_date::working_on_or_before`).
+/// days, `module_sdk_ledger::meta::base_date::working_on_or_before`).
 fn working_by(demo: &Demo<'_, '_>, d: NaiveDate) -> Result<NaiveDate> {
     let read = demo.ctx.read();
-    engine::meta::base_date::working_on_or_before(d, &mut |day| {
-        engine::meta::base_date::is_working_day(&read, day)
-    })
+    base_date::working_on_or_before(d, &mut |day| base_date::is_working_day(&read, day))
 }
 
 /// A price of the template (`"20000"`): the price of a work with the digits as written and its
@@ -524,12 +526,8 @@ fn pay_act(demo: &mut Demo<'_, '_>, act: &Document, date: NaiveDate) -> Result<(
     let bank = demo.r("bank.current")?;
     super::pay_based_on(demo, AnyDocRef(act.id), date, Ref::new(bank))?;
     let f = GphActHeader::F;
-    // saturate: demo data: the generator of a fictional company fills in what its own data
-    // leave empty
-    let pdfo = act.header.read(f.pdfo)?.unwrap_or(Amount::ZERO);
-    // saturate: demo data: the generator of a fictional company fills in what its own data
-    // leave empty
-    let levy = act.header.read(f.military_levy)?.unwrap_or(Amount::ZERO);
+    let pdfo = act.header.read_or_default(f.pdfo)?;
+    let levy = act.header.read_or_default(f.military_levy)?;
     super::owe_withheld(demo, date, bank, pdfo, levy)?;
     // The ЄСВ the act charged is paid with its payout (абз. 2 ч. 8 ст. 9 Закону № 2464-VI).
     super::owe_esv(demo, date, bank, None, Amount::ZERO)

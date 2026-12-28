@@ -7,7 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/diagnostics/client_diagnostics.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/rpc/rpc_exception.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
+import 'package:oblik/core/screen_edits.dart';
 import 'package:oblik/shell/screen_context.dart';
 
 import 'package:oblik/features/auth/auth_controller.dart';
@@ -77,6 +78,9 @@ void main() {
     expect(object.body!['version'], 0);
     expect(object.unsaved, isTrue);
     expect(object.body!['comment'], 'Доставка завтра');
+    // The person can change it now, so a module may offer to.
+    expect(object.editable, isTrue);
+    expect(object.notEditable, isNull);
     expect(object.body!.containsKey('unsavedChanges'), isFalse);
     expect(object.title, contains('(новий)'));
     expect(screen.toJson()['object'], containsPair('kind', 'document'));
@@ -191,6 +195,33 @@ void main() {
     expect(object.type, 'trial_balance');
     expect(object.params, {'from': '2026-03-01', 'to': '2026-03-31'});
     expect(object.body, isNull);
+  });
+
+  test('a report has a stamp only where its settings can be changed (a '
+      'builder), and it changes with them', () {
+    ScreenObject report(Object? spec, {bool editable = true}) =>
+        ScreenObject.ofPage(
+          PageContext(
+            kind: 'report',
+            title: 'Конструктор звітів',
+            data: {
+              'code': 'custom_report',
+              'params': {'spec': spec},
+              'unsavedChanges': true,
+            },
+            applyEdits: editable
+                ? (edits) async =>
+                      ScreenEditResult.applied(const <String>[], message: '')
+                : null,
+          ),
+        )!;
+    final builder = report({'source': 'gl'});
+    expect(builder.editable, isTrue);
+    expect(builder.unsaved, isTrue);
+    expect(builder.stamp, isNotNull);
+    expect(report({'source': 'gl'}).stamp, builder.stamp);
+    expect(report({'source': 'stock'}).stamp, isNot(builder.stamp));
+    expect(report({'source': 'gl'}, editable: false).stamp, isNull);
   });
 
   test('a catalog element: its catalog, id and card as typed', () {

@@ -170,7 +170,7 @@ pub enum SideSel {
 
 /// The columns of a side: the account, the three subconto (`None` if the relation does not keep
 /// them, [`Relation::AnalyticTotals`]), the cost object and the key of the set of dimensions (not a
-/// column of the model: only [`Expr::Analytic`] reads it, inside the core).
+/// column of the model: only [`Expr::Analytic`] and [`Expr::CostObject`] read it, inside the core).
 pub(super) struct SideCols {
     pub acc: Col,
     pub subs: Option<[Col; 3]>,
@@ -239,6 +239,10 @@ pub enum Expr {
         side: SideSel,
         code: AnalyticTypeCode,
     },
+    /// The cost object of a side on any account: the side's own cost object, otherwise the value in
+    /// its set of dimensions of a type that may be a cost object. On 92 or 93 a project is a
+    /// dimension of the entry, so the column of the cost object alone does not have it.
+    CostObject(SideSel),
     /// `1` when the column is one of the values, else `0`.
     InFlag { col: Col, list: Vec<String> },
     /// A key of a JSON column of the row. With `flag`, a missing key is `0` («Ні»).
@@ -259,7 +263,11 @@ impl Expr {
     pub(super) fn attr_depth(&self) -> usize {
         match self {
             Expr::Attr { of, .. } => 1 + of.attr_depth(),
-            Expr::Col(_) | Expr::Analytic { .. } | Expr::InFlag { .. } | Expr::Json { .. } => 0,
+            Expr::Col(_)
+            | Expr::Analytic { .. }
+            | Expr::CostObject(_)
+            | Expr::InFlag { .. }
+            | Expr::Json { .. } => 0,
         }
     }
 
@@ -268,7 +276,7 @@ impl Expr {
         match self {
             Expr::Analytic { code, .. } => out.push(code),
             Expr::Attr { of, .. } => of.analytic_codes(out),
-            Expr::Col(_) | Expr::InFlag { .. } | Expr::Json { .. } => {}
+            Expr::Col(_) | Expr::CostObject(_) | Expr::InFlag { .. } | Expr::Json { .. } => {}
         }
     }
 }
@@ -686,6 +694,12 @@ fn check_expr(e: &Expr, cols: &[&str], relation: Option<&Relation>) -> Result<()
             }
             None => Err(Error::internal(format!(
                 "аналітика «{code}» сторони {side:?} поза моделлю читання"
+            ))),
+        },
+        Expr::CostObject(side) => match relation.and_then(|r| side.cols(r)) {
+            Some(sc) => check_col(sc.carrier, cols),
+            None => Err(Error::internal(format!(
+                "об'єкт витрат сторони {side:?} поза моделлю читання"
             ))),
         },
         Expr::Json { col, path, .. } => {

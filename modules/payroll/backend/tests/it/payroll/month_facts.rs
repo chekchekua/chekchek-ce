@@ -4,10 +4,10 @@
 //! document»).
 
 use super::common::*;
-use engine::posting::memo::CallMemo;
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
 use mod_payroll::payroll::registers::payroll_accruals::month_facts;
+use module_sdk_ledger::posting::memo::CallMemo;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 #[test]
 fn the_memo_keeps_every_movement_apart_from_all_but_a_document() {

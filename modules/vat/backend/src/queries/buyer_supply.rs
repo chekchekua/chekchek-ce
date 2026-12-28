@@ -23,7 +23,7 @@
 //! supply (п. 187.1 «а»): the calculator [`crate::calculators::vat_buyer_supply`] moves it to the
 //! day of the money. A refund of a prepayment is not a supply and stays in line 15.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::incoming_tax_adjustment::returned_purchases;
@@ -38,14 +38,14 @@ use crate::model::policy::{ReturnPastTerm, VatPolicy};
 pub const ATTR: &str = "buyerSupply";
 
 /// Whether the organization's option on `date` makes a return past the term the buyer's supply.
-pub fn is_supply(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<bool> {
+pub fn is_supply(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, date: Date) -> Result<bool> {
     Ok(VatPolicy::load(ctx, org, date)?.return_past_term == ReturnPastTerm::Supply)
 }
 
 /// The last day an adjustment to the supplier's tax invoice of a registration can be registered
 /// (п. 192.1 абз. 2 ПКУ; the parameter on the date of the invoice).
 pub fn last_adjustment_day(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     registration: &Document,
 ) -> Result<Date> {
     let drawn = drawn_on(registration)?;

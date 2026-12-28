@@ -85,11 +85,28 @@ void main() {
   });
 
   test('a rule of a whole table part («Додайте хоча б один товар»): the '
-      'banner says it first, the next step is the table itself', () {
+      'table itself, where Ins adds a row, then the banner that says it; on a '
+      'phone the banner is first', () {
     final errors = _errors([_m('goods', 'Додайте хоча б один товар')]);
     expect(ErrorStops.of(errors, _order).stops, const [
+      CellStop('goods'),
+      BannerStop(),
+    ]);
+    expect(ErrorStops.of(errors, _order, tablesFirst: false).stops, const [
       BannerStop(),
       CellStop('goods'),
+    ]);
+  });
+
+  test('a field with a message is before the whole table part', () {
+    final errors = _errors([
+      _m('goods', 'Додайте хоча б один товар'),
+      _m('date', 'Дата поза періодом'),
+    ]);
+    expect(ErrorStops.of(errors, _order).stops, const [
+      FieldStop('date'),
+      CellStop('goods'),
+      BannerStop(),
     ]);
   });
 

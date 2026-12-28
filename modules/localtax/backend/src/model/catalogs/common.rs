@@ -3,10 +3,10 @@
 
 use std::marker::PhantomData;
 
-use engine::acc::ChartAccount;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldId, FieldSet, TypedRow};
-use kernel::{Katottg, Percent};
+use module_sdk_ledger::acc::ChartAccount;
+use module_sdk_ledger::kernel::{Katottg, Percent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldId, FieldSet, TypedRow};
 
 use crate::domain::codes::digits;
 use crate::model::accounts::EXPENSE_ACCOUNTS;
@@ -104,24 +104,29 @@ pub struct ReliefRow {
 pub const RELIEFS: CardTable<ReliefRow> = CardTable::new("reliefs", "Пільги");
 
 /// Кодифікатор адміністративно-територіальних одиниць (наказ Мінрегіону № 290 від 26.11.2020
-/// (unverified)): «UA» and 17 digits (`kernel::Katottg`).
+/// (unverified)): «UA» and 17 digits (`module_sdk_ledger::kernel::Katottg`).
 pub(super) const KATOTTG_PATTERN: &str = r"^UA\d{17}$";
 
 /// The choice of an object's expense account (П(С)БО 16): a leaf account, 23, 91, 92, 93 or 94; any
 /// other account is a warning. «Адреса витрат» of an object's tax consists of the account (a leaf;
 /// limiting it to the expense accounts is a soft rule), the item of expenses (`item_hint`: the item
-/// of the tax when blank) and the division.
+/// of the tax when blank), the division and the product.
 pub(crate) fn expense_address(f: FieldMeta, item_hint: &str) -> FieldMeta {
     f.address_account(|a| {
         a.hint("Порожньо — 92 «Адміністративні витрати»")
             .choice(ChoiceParam::value(
-                engine::meta::LEAF_PARAM,
+                module_sdk_ledger::meta::LEAF_PARAM,
                 Value::Bool(true),
             ))
             .choice(ChoiceParam::values("$account", EXPENSE_ACCOUNTS).soft())
     })
-    .address_part::<engine::kinds::ExpenseItem>("Стаття витрат", |p| p.hint(item_hint))
-    .address_part::<engine::kinds::Division>("Підрозділ", |p| p)
+    .address_part::<module_sdk_ledger::kinds::ExpenseItem>("Стаття витрат", |p| {
+        p.hint(item_hint)
+    })
+    .address_part::<module_sdk_ledger::kinds::Division>("Підрозділ", |p| p)
+    .address_part::<module_sdk_ledger::kinds::Item>("Продукція", |p| {
+        p.hint("Лише для рахунку 23")
+    })
 }
 
 /// The hint of the field «Основний засіб» for an object kept on `account`.

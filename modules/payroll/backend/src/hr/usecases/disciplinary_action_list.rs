@@ -3,15 +3,16 @@
 //! ст. 151 КЗпП), for the choice in «Звільнення» and «Зняття стягнення» and for the personal file.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::hr::documents::disciplinary_action::ACTIVE;
 use crate::hr::queries::discipline::{active, kind_label};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DisciplinaryActiveInput {
         org: ["required", "uuid"],
@@ -55,22 +56,22 @@ impl Query for DisciplinaryActionList {
         "Чинні на дату дисциплінарні стягнення працівника (не зняті, строк дії не минув)";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("employee", "Працівник"), ("date", "На дату")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = DisciplinaryActiveInput;
     type Output = ActiveActions;
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: DisciplinaryActiveInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<ActiveActions> {
         let actions = active(
             ctx,
             &input.org,
-            engine::typed::Ref::new(*input.employee),
+            Ref::new(*input.employee),
             *input.date,
             None,
         )?

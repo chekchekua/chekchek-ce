@@ -839,6 +839,17 @@ class ApiModel {
       settings.isEmpty;
 }
 
+/// The whole reason of a refusal of `api.module`: the answer writes an
+/// ending that names the roles once, in `rolesTexts`, and the refusal has its
+/// key.
+String _refusalText(JsonReader refusal, JsonReader module) {
+  final reason = refusal.stringOr('reason', '');
+  final key = refusal.optString('rolesText');
+  if (key == null) return reason;
+  final roles = JsonReader(module.mapOr('rolesTexts')).optString(key);
+  return roles == null ? reason : '$reason $roles';
+}
+
 /// `api.module {code, detail}`: a module, an area of a module or a
 /// namespace with its methods, model and recipes.
 class ApiModule {
@@ -903,7 +914,7 @@ class ApiModule {
             for (final name in JsonReader(refusal).stringList('methods'))
               ApiMethodBrief(
                 name: name,
-                unavailable: JsonReader(refusal).stringOr('reason', ''),
+                unavailable: _refusalText(JsonReader(refusal), r),
               ),
       ],
     );
@@ -941,7 +952,8 @@ class ApiModule {
   final String? unavailable;
 
   /// The methods the caller sees but may not call, each with the reason
-  /// (`refusals: {key: {reason, need, methods}}`): named, not described.
+  /// (`refusals: {key: {reason, need, methods}}`, [_refusalText]): named, not
+  /// described.
   final List<ApiMethodBrief> refused;
 }
 

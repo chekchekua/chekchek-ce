@@ -7,7 +7,7 @@
 # adds the module to the client modules of its entry point (`lib/main.dart`). A web build is engine/app/
 # with that entry point: `flutter build web -t ../../modules/sample/client/lib/main.dart` from engine/app/, so
 # the web folder, the fonts and `pubspec.lock` are those of engine/app/. The tests first take
-# engine/app/pubspec.lock (`cp ../../../engine/app/pubspec.lock .`), so they run on the versions the build compiles.
+# pubspec.lock (`cp ../../../pubspec.lock .`), so they run on the versions the build compiles.
 name: oblik_sample
 description: "Облік: клієнт програми з прикладом модуля над обліком."
 publish_to: 'none'
@@ -18,6 +18,8 @@ environment:
   flutter: ">=3.47.0"
 
 dependencies:
+  oblik_community:
+    path: ../../../edition/client
   flutter:
     sdk: flutter
   oblik:

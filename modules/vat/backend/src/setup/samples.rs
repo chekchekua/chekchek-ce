@@ -16,14 +16,14 @@
 
 use std::collections::BTreeMap;
 
-use engine::core_catalogs::{
+use module_sdk_ledger::core_catalogs::{
     CONTRACT_KIND_SALE, ContractData, CounterpartyData, CounterpartyKind, ItemData, ItemKind, Unit,
 };
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use engine::vat::VatRate;
-use kernel::NetAmount;
+use module_sdk_ledger::kernel::NetAmount;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::documents::rows::{InvoiceRow, InvoiceTables};
 use crate::invoices::documents::tax_invoice::{TaxInvoice, TaxInvoiceHeader};
@@ -36,7 +36,9 @@ use crate::vat_return::documents::vat_correction::{
 pub const TYPES: &[&str] = &[VAT_CORRECTION];
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(TYPES, build));
+    m.contribute::<module_sdk_ledger::print::samples::Samples>(
+        module_sdk_ledger::print::samples::sample(TYPES, build),
+    );
 }
 
 fn id_of(v: &Value) -> Result<Id> {
@@ -73,7 +75,11 @@ pub(super) fn post_doc(
         doc["tables"] = tables.into();
     }
     // Computes the lines from the books with «Заповнити», as the form runs it.
-    let doc = engine::demo::run_form_commands(ctx, doc, engine::demo::FormRun::Typed)?;
+    let doc = module_sdk_ledger::demo::run_form_commands(
+        ctx,
+        doc,
+        module_sdk_ledger::demo::FormRun::Typed,
+    )?;
     ctx.call_method("doc.save", json!({"doc": doc, "post": true}))
 }
 
@@ -87,7 +93,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         return_filing_deadline(
             &read,
             &org,
-            &engine::calendar::NormCalendar::load(&read)?,
+            &module_sdk_ledger::calendar::NormCalendar::load(&read)?,
             period,
         )?
     };
@@ -95,9 +101,9 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     let org_s = org.to_string();
 
     // The demo accountant marked the November return filed on its deadline. A mark counts as a
-    // filing, so a second «звітна» would be rejected (п. 50.1 ПКУ, `regforms::service`). Instead,
-    // the same filing becomes the program's file, which supplies column 4 of the clarifying
-    // calculation.
+    // filing, so a second «звітна» would be rejected (п. 50.1 ПКУ,
+    // `module_sdk_ledger::xml::service`). Instead, the same filing becomes the program's file,
+    // which supplies column 4 of the clarifying calculation.
     let report = json!({"org": org_s, "form": "J0200126", "period": period.to_string()});
     let mut unmark = report.clone();
     unmark["filed"] = Value::Bool(false);
@@ -115,7 +121,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     })?;
     // The return is filed on its deadline (the journal of the DPS forms is the table of `regforms`:
     // written through its API).
-    regforms::journal::set_filled_on(ctx, &org, &package, filed_on)
+    module_sdk_ledger::xml::journal::set_filled_on(ctx, &org, &package, filed_on)
         .map_err(|e| Error::internal(format!("зразок уточнюючого розрахунку: {e}")))?;
 
     let cp = CounterpartyData::F;

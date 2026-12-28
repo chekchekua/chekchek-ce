@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use crate::payroll::documents::gph_act::GphActHeader;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 
 use super::due::{self, PaidBy};
 use super::{GPH_ACT, PAYMENT_DOC, PaymentLine, T_PAYMENTS, pay, person_name, row_act};
@@ -47,9 +47,9 @@ pub(crate) fn paid_by_acts(
 /// What the posted payments `payments` paid of each act (their rows that pay an act, by its field
 /// or by the base document of a one-row payment). This is the one count used by «Заповнити» for the
 /// month ([`paid_by_acts`]) and by a payment «на підставі» an act (the payments that took from it,
-/// `engine::typed::Taken`).
+/// `module_sdk_ledger::typed::Taken`).
 pub(crate) fn paid_by_acts_in(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     payments: &[Document],
 ) -> Result<HashMap<Id, Paid>> {
     let mut out: HashMap<Id, Paid> = HashMap::new();
@@ -71,7 +71,7 @@ pub(crate) fn paid_by_acts_in(
 
 /// The acts paid by the rows of `doc` (row index → act).
 pub(super) fn acts_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<(usize, Document)>> {
     let mut out = Vec::new();
@@ -90,7 +90,7 @@ pub(super) fn act_title(act: &Document) -> String {
     format!(
         "акт {} від {}",
         act.number,
-        kernel::format_date_ua(act.date)
+        module_sdk_ledger::kernel::format_date_ua(act.date)
     )
 }
 
@@ -108,7 +108,7 @@ pub(crate) struct Settled {
 impl Settled {
     /// The act `act` with what the posted payments paid by it, according to `paid`.
     pub(crate) fn of(
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         act: &Document,
         paid: Option<&Paid>,
         advances: &mut crate::payroll::documents::gph_act::advance::Allocations,
@@ -181,7 +181,7 @@ impl Overpaid {
 
     /// The text under «Сума» of the row: what is left to pay by the act and what to do with the
     /// rest of the money («сума виплат за актом не більша за акт»).
-    fn message(&self, ctx: &dyn engine::BoundedReads) -> Result<String> {
+    fn message(&self, ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<String> {
         let rest = self.settled.rest().max(Amount::ZERO);
         let fix = if rest.is_positive() {
             format!("зменште суму до {} грн", fmt_amount(rest))
@@ -255,7 +255,7 @@ pub(super) fn act_overpaid(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec
 /// have paid the act in full (a second payment), and under «Сума» otherwise. The rule
 /// `payroll.act_paid_within_act` guards the same sum in the books.
 pub(super) fn act_errors(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
 ) -> Result<Vec<FieldError>> {
     let mut errors = Vec::new();

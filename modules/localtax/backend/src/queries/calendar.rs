@@ -19,9 +19,10 @@
 //! * the environmental tax and the water rent: the return within 40 days after the quarter
 //!   (пп. 49.18.2, п. 250.2, 257.5), moved off a day off; the payment within 10 days after the
 //!   filing deadline (п. 250.2, 257.5, п. 57.1), by the core's single rule
-//!   [`engine::calendar::NormCalendar::declaration_deadlines`], the same as in `fop.calendar.get`
-//!   and the tax on withdrawn capital. By default the 10 days count from the unmoved 40th day, as
-//!   in the official calendar of the DPS (I кв. 2026: 10.05 → 20.05.2026); with the policy option
+//!   [`module_sdk_ledger::calendar::NormCalendar::declaration_deadlines`], the same as in
+//!   `fop.calendar.get` and the tax on withdrawn capital. By default the 10 days count from the
+//!   unmoved 40th day, as in the official calendar of the DPS (I кв. 2026: 10.05 → 20.05.2026);
+//!   with the policy option
 //!   `tax.paymentDueFromMovedDeadline` they count from the moved day (21.05.2026).
 //!
 //! While абз. 13 п. 57.1 ПКУ is in force (from 23.05.2020; the core switch
@@ -33,19 +34,22 @@
 //! Paid amounts go to the obligations of the same tax (and community) in the order of their
 //! deadlines: the oldest debt is paid first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::calendar::{FilingPeriod, NormCalendar};
-use engine::closing::accounting_start;
-use engine::prelude::*;
-use kernel::{Year, dates};
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar, PaymentCount};
+use module_sdk_ledger::closing::accounting_start;
+use module_sdk_ledger::kernel::{Year, dates};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::filing;
+use module_sdk_ledger::xml::filing::FilingKind;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::acc;
-use engine::kinds::Tax;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use super::communities::Communities;
 use super::{land, property, transport};
@@ -77,7 +81,7 @@ fn day_of(period: Period, day: u32, code: &str) -> Result<NaiveDate> {
 /// 1 January of `year` (`ММ-ДД` → the day of `year`).
 fn annual_deadline(
     ctx: &ReadCtx<'_>,
-    key: engine::norms::Norm<String>,
+    key: module_sdk_ledger::norms::Norm<String>,
     year: Year,
 ) -> Result<NaiveDate> {
     month_day_of(key.code(), &key.on(ctx, year.first_day())?, year)
@@ -350,439 +354,593 @@ pub fn calendar(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligatio
 
 /// The obligations of the organization for `year`, whatever the year of their deadline.
 fn obligations_of(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
-    let today = ctx.today();
-    let mut rows: Vec<Obligation> = Vec::new();
-    // The declarations of new objects: the key of the row and the day the right arose.
-    let mut events: HashMap<String, NaiveDate> = HashMap::new();
-    let mut pays: Vec<Pay> = Vec::new();
+    let mut plan = Plan::new(ctx, org, year)?;
     let mut communities = Communities::default();
-    let cal = NormCalendar::load(ctx)?;
-    let land_day = annual_deadline(ctx, ANNUAL_DECLARATION_DEADLINE, year)?;
-    // The returns of the property and transport taxes are «не діє» before 01.01.2015: the program
-    // computes neither tax then, so there is no return.
-    let pt_day = match PROPERTY_TRANSPORT_DECLARATION_DEADLINE.on(ctx, year.first_day())? {
-        Some(text) => Some(month_day_of(
-            PROPERTY_TRANSPORT_DECLARATION_DEADLINE.code(),
-            &text,
-            year,
-        )?),
-        None => None,
-    };
-    let day_text = |d: NaiveDate| kernel::format_date_ua(d);
-    let declaration =
-        |form: &str, tax: LocalTax, label: &str, period: String, nominal: NaiveDate, note: &str| {
-            let due = cal.next_working_day(nominal);
-            Obligation {
-                key: format!("declaration:{form}:{period}"),
-                kind: ObligationKind::Declaration,
-                tax: tax.code().to_string(),
-                tax_label: tax.label().to_string(),
-                form: Some(form.to_string()),
-                period,
-                label: label.to_string(),
-                due,
-                due_nominal: nominal,
-                weekend: due != nominal,
-                due_note: note.to_string(),
-                accrued: Amount::ZERO,
-                paid: Amount::ZERO,
-                balance: Amount::ZERO,
-                status: Status::Due,
-                communities: Vec::new(),
-            }
-        };
-    // --- land payment
-    let plots = objects::plots(ctx, org)?;
-    let mut land_kinds: Vec<LandKind> = Vec::new();
-    for p in &plots {
-        let c = communities.get(ctx, p.community)?.clone();
-        let Ok(Some(y)) = land::plot_year(ctx, p, &c, year)? else {
-            continue;
-        };
-        if !land_kinds.contains(&y.kind) {
-            land_kinds.push(y.kind);
-        }
-        if year.contains(p.right_date) && p.right_date > year.first_day() {
-            let next = Period::of(p.right_date).next();
-            let days = NEW_OBJECT_DECLARATION_DAYS.on(ctx, p.right_date)?;
-            let nominal = day_of(next, days, NEW_OBJECT_DECLARATION_DAYS.code())?;
-            let mut o = declaration(
-                j0602008::FORM,
-                y.kind.tax(),
-                &format!("Декларація з плати за землю: нова ділянка «{}»", p.name),
-                year.to_string(),
-                nominal,
-                "п. 286.4 ПКУ: протягом 20 календарних днів місяця, що настає за місяцем, у якому виникло право",
-            );
-            o.key = format!("declaration:{}:{year}:{}", j0602008::FORM, p.right_date);
-            events.insert(o.key.clone(), p.right_date);
-            rows.push(o);
-        }
-    }
-    if !land_kinds.is_empty() {
-        rows.push(declaration(
-            j0602008::FORM,
-            land_kinds[0].tax(),
-            "Декларація з плати за землю на рік",
-            year.to_string(),
-            land_day,
-            &format!(
-                "п. 286.2 ПКУ: щороку не пізніше {}; п. 49.20 — перенесення з вихідного",
-                day_text(land_day)
-            ),
-        ));
-        for kind in &land_kinds {
-            for p in year.first_period().through(year.last_period()) {
-                let m = p.month();
-                let nominal = land_payment_nominal(ctx, p)?;
-                pays.push(Pay {
-                    tax: kind.tax(),
-                    period: format!("{year}-{m:02}"),
-                    label: format!("{} за {}", kind.tax().label(), p.label_ua()),
-                    from: p.first_day(),
-                    to: p.last_day(),
-                    nominal,
-                    note: "п. 287.3 ПКУ: протягом 30 календарних днів, що настають за останнім днем місяця",
-                });
-            }
-        }
-    }
-    // --- property tax and transport tax: quarterly advance payments
-    let mut quarterly: Vec<LocalTax> = Vec::new();
-    let estates = objects::estates(ctx, org)?;
-    let mut any_estate = false;
-    for e in &estates {
-        let c = communities.get(ctx, e.community)?.clone();
-        if let Ok(Some(_)) = property::estate_year(ctx, e, &c, year)? {
-            any_estate = true;
-            if !quarterly.contains(&e.tax()) {
-                quarterly.push(e.tax());
-            }
-            if year.contains(e.owned_from)
-                && e.owned_from > year.first_day()
-                // «не діє» before 01.01.2015: no event of an object of those years
-                && let Some(days) = NEW_PROPERTY_DECLARATION_DAYS.on(ctx, e.owned_from)?
-            {
-                let mut o = declaration(
-                    j0302108::FORM,
-                    e.tax(),
-                    &format!(
-                        "Декларація з податку на нерухоме майно: новий об'єкт «{}»",
-                        e.name
-                    ),
-                    year.to_string(),
-                    dates::add_days(e.owned_from, days.get()),
-                    "пп. 266.7.5 ПКУ: протягом 30 календарних днів з дня виникнення права власності",
-                );
-                o.key = format!("declaration:{}:{year}:{}", j0302108::FORM, e.owned_from);
-                events.insert(o.key.clone(), e.owned_from);
-                rows.push(o);
-            }
-        }
-    }
-    if any_estate && let Some(pt_day) = pt_day {
-        rows.push(declaration(
-            j0302108::FORM,
-            LocalTax::PropertyNonResidential,
-            "Декларація з податку на нерухоме майно на рік",
-            year.to_string(),
-            pt_day,
-            &format!(
-                "пп. 266.7.5 ПКУ: останній день подання — {}; п. 49.20 — перенесення з вихідного",
-                day_text(pt_day)
-            ),
-        ));
-    }
-    let mut any_car = false;
-    for car in objects::cars(ctx, org)? {
-        if transport::car_year(ctx, &car, year)?.is_none() {
-            continue;
-        }
-        any_car = true;
-        if year.contains(car.registered_on) && car.registered_on > year.first_day() {
-            let mut o = declaration(
-                j0303604::FORM,
-                LocalTax::Transport,
-                &format!(
-                    "Декларація з транспортного податку: автомобіль «{}»",
-                    car.name
-                ),
-                year.to_string(),
-                next_month_same_day(car.registered_on),
-                "пп. 267.6.4 ПКУ: протягом місяця з дня виникнення права власності (тлумачення ще звіряємо)",
-            );
-            o.key = format!(
-                "declaration:{}:{year}:{}",
-                j0303604::FORM,
-                car.registered_on
-            );
-            events.insert(o.key.clone(), car.registered_on);
-            rows.push(o);
-        }
-    }
-    if any_car {
-        quarterly.push(LocalTax::Transport);
-    }
-    if any_car && let Some(pt_day) = pt_day {
-        rows.push(declaration(
-            j0303604::FORM,
-            LocalTax::Transport,
-            "Декларація з транспортного податку на рік",
-            year.to_string(),
-            pt_day,
-            &format!(
-                "пп. 267.6.4 ПКУ: останній день подання — {}; п. 49.20 — перенесення з вихідного",
-                day_text(pt_day)
-            ),
-        ));
-    }
-    for tax in &quarterly {
-        for (q, start, end) in quarters(year) {
-            // «не діє» before 01.01.2015: no advance of a quarter of those years
-            let Some(nominal) = quarter_advance_nominal(ctx, end)? else {
-                continue;
-            };
-            pays.push(Pay {
-                tax: *tax,
-                period: quarter_key(year, q),
-                label: format!("{} за {q} квартал {year} р.", tax.label()),
-                from: start.first_day(),
-                to: end.last_day(),
-                nominal,
-                note: "пп. 266.10.1 «б», 267.8.1 «б» ПКУ: до 30 числа місяця, що настає за кварталом — останній день 29-те (ЗІР 106.08 № 35784)",
-            });
-        }
-    }
-    // --- the environmental tax and the water rent: quarterly declarations
-    let quarter_forms = [
-        (
-            EmissionSource::CODE,
-            j0302006::FORM,
-            LocalTax::Eco,
-            "Декларація екологічного податку",
-            "п. 250.2 ПКУ",
-        ),
-        (
-            WaterSource::CODE,
-            j0800108::FORM,
-            LocalTax::WaterRent,
-            "Декларація з рентної плати",
-            "п. 257.5 ПКУ",
-        ),
-    ];
-    let count = engine::calendar::PaymentCount::of_policy(&ctx.policy(org, year.last_day())?)?;
-    for (catalog, form, tax, title, norm) in quarter_forms {
-        if ctx.catalog_items(catalog, Some(org))?.is_empty() {
-            continue;
-        }
-        for (q, start, end) in quarters(year) {
-            let nominal = cal.filing_deadline(FilingPeriod::Quarter, end.last_day())?;
-            let mut d = declaration(
-                form,
-                tax,
-                &format!("{title} за {q} квартал {year} р."),
-                quarter_key(year, q),
-                nominal,
-                &format!(
-                    "пп. 49.18.2, {norm}: протягом 40 календарних днів після кварталу; п. 49.20 — перенесення з вихідного"
-                ),
-            );
-            let deadlines = cal.filing_deadlines(nominal, count)?;
-            d.status = Status::Due;
-            rows.push(d);
-            pays.push(Pay {
-                tax,
-                period: quarter_key(year, q),
-                label: format!("{} за {q} квартал {year} р.", tax.label()),
-                from: start.first_day(),
-                to: end.last_day(),
-                nominal: deadlines.pay_nominal,
-                note: match (tax == LocalTax::Eco, count) {
-                    (true, engine::calendar::PaymentCount::FromUnmoved) => {
-                        "п. 250.2, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від 40-го дня, як у податковому календарі ДПС"
-                    }
-                    (true, engine::calendar::PaymentCount::FromMoved) => {
-                        "п. 250.2, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від перенесеного з вихідного дня (п. 49.20; облікова політика)"
-                    }
-                    (false, engine::calendar::PaymentCount::FromUnmoved) => {
-                        "п. 257.5, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від 40-го дня, як у податковому календарі ДПС"
-                    }
-                    (false, engine::calendar::PaymentCount::FromMoved) => {
-                        "п. 257.5, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від перенесеного з вихідного дня (п. 49.20; облікова політика)"
-                    }
-                },
-            });
-        }
-    }
-    // --- amounts: accruals of the period, payments allocated by deadlines
-    let money = flows(ctx, org)?;
-    let mut names: BTreeMap<Id, String> = BTreeMap::new();
-    let mut by_tax: BTreeMap<LocalTax, Vec<usize>> = BTreeMap::new();
-    for (i, p) in pays.iter().enumerate() {
-        by_tax.entry(p.tax).or_default().push(i);
-    }
-    let mut payment_rows: Vec<Obligation> = pays
-        .iter()
-        .map(|p| {
-            let due = cal.payment_due(p.nominal);
-            Obligation {
-                key: format!("payment:{}:{}", p.tax.code(), p.period),
-                kind: ObligationKind::Payment,
-                tax: p.tax.code().to_string(),
-                tax_label: p.tax.label().to_string(),
-                form: None,
-                period: p.period.clone(),
-                label: p.label.clone(),
-                due,
-                due_nominal: p.nominal,
-                weekend: due != p.nominal,
-                due_note: format!(
-                    "{}; п. 57.1 ПКУ — строк сплати, що припадає на вихідний, переноситься на наступний операційний день",
-                    p.note
-                ),
-                accrued: Amount::ZERO,
-                paid: Amount::ZERO,
-                balance: Amount::ZERO,
-                status: Status::Due,
-                communities: Vec::new(),
-            }
-        })
-        .collect();
-    // The environmental tax on CO₂, the discharges, the waste and the radioactive waste go with the
-    // environmental tax of the quarter (one declaration J0302006).
-    for ((tax, community), flow) in &money {
-        let code = match tax {
-            LocalTax::EcoCo2
-            | LocalTax::EcoDischarge
-            | LocalTax::EcoWaste
-            | LocalTax::EcoRadioactive => LocalTax::Eco,
-            LocalTax::LandTax
-            | LocalTax::LandRent
-            | LocalTax::PropertyResidential
-            | LocalTax::PropertyNonResidential
-            | LocalTax::Transport
-            | LocalTax::Eco
-            | LocalTax::WaterRent => *tax,
-        };
-        let Some(idx) = by_tax.get(&code) else {
-            continue;
-        };
-        let mut parts: Vec<(usize, Amount, Amount)> = idx
-            .iter()
-            .map(|i| {
-                let p = &pays[*i];
-                let accrued = flow
-                    .accruals
-                    .iter()
-                    .filter(|(d, _)| *d >= p.from && *d <= p.to)
-                    .fold(Amount::ZERO, |a, (_, v)| a + *v);
-                (*i, accrued, Amount::ZERO)
-            })
-            .collect();
-        // The oldest debt first: payments fill the accrued obligations in the order of deadlines.
-        let jan1 = year.first_day();
-        let sum = |v: &[(NaiveDate, Amount)], before: bool| {
-            v.iter()
-                .filter(|(d, _)| (*d < jan1) == before)
-                .fold(Amount::ZERO, |a, (_, x)| a + *x)
-        };
-        // The year's payments first cover the debt left from previous years.
-        let opening = (sum(&flow.accruals, true) - sum(&flow.payments, true)).max_of(Amount::ZERO);
-        let mut pool = (sum(&flow.payments, false) - opening).max_of(Amount::ZERO);
-        for part in parts.iter_mut() {
-            let take = part.1.min_of(pool);
-            if take.is_positive() {
-                part.2 = take;
-                pool -= take;
-            }
-        }
-        for (i, accrued, paid) in parts {
-            let row = &mut payment_rows[i];
-            row.accrued += accrued;
-            row.paid += paid;
-            if let Some(c) = community.as_ref().map(|c| c.id()) {
-                if accrued.is_zero() && paid.is_zero() {
-                    continue;
-                }
-                let name = match names.get(&c) {
-                    Some(n) => n.clone(),
-                    None => {
-                        let n = ctx
-                            .catalog_item_opt(&c)?
-                            .map(|i| i.name)
-                            // saturate: a tax without a name is shown blank
-                            .unwrap_or_default();
-                        names.insert(c, n.clone());
-                        n
-                    }
-                };
-                row.communities.push(CommunityPart {
-                    community: c,
-                    name,
-                    accrued,
-                    paid,
-                    balance: accrued - paid,
-                });
-            }
-        }
-    }
-    for r in &mut payment_rows {
-        r.balance = r.accrued - r.paid;
-        r.status = if r.accrued.is_positive() && !r.balance.is_positive() {
-            Status::Done
-        } else if today > r.due && r.balance.is_positive() {
-            Status::Overdue
-        } else {
-            Status::Due
-        };
-    }
-    // Returns are given to the DPS once the submission journal has the report exported or filed, by
-    // its filing state (`regforms::filing`: a receipt, or the accountant's mark in the reporting
-    // calendar or the grid, counts too).
-    let book = regforms::filing::book(ctx, org)?;
-    for r in &mut rows {
-        // The row periods are the module's own keys (`quarter_key`, the year).
-        let period = if r.period.contains('Q') {
-            regforms::ReportPeriod::parse(&r.period).map_err(|e| {
-                Error::internal(format!(
-                    "календар місцевих податків: період «{}»: {e}",
-                    r.period
-                ))
-            })?
-        } else {
-            regforms::ReportPeriod::year(year)
-        };
-        let done = match r.form.as_deref() {
-            Some(form) => {
-                let filing = book.state(form, &period, None);
-                // A declaration of an object of the middle of the year is another filing than the
-                // annual one: only a file or a mark since the day of the right can hold it.
-                let since = |day: Option<NaiveDate>| {
-                    events
-                        .get(&r.key)
-                        .is_none_or(|event| day.is_some_and(|d| d >= *event))
-                };
-                match filing.state() {
-                    regforms::filing::FilingKind::Filed => {
-                        since(filing.filed_on().max(filing.exported_on()))
-                    }
-                    regforms::filing::FilingKind::Exported => since(filing.exported_on()),
-                    regforms::filing::FilingKind::NotFiled
-                    | regforms::filing::FilingKind::BeforeStart
-                    | regforms::filing::FilingKind::Rejected => false,
-                }
-            }
-            None => false,
-        };
-        r.status = if done {
-            Status::Done
-        } else if today > r.due {
-            Status::Overdue
-        } else {
-            Status::Due
-        };
-    }
-    rows.extend(payment_rows);
+    plan.land(&mut communities)?;
+    let property = plan.property(&mut communities)?;
+    let transport = plan.transport()?;
+    plan.quarter_advances(property.into_iter().chain(transport))?;
+    plan.quarter_returns()?;
+
+    let payments = plan.payment_rows()?;
+    let mut rows = plan.filed_returns()?;
+    rows.extend(payments);
     rows.sort_by(|a, b| a.due.cmp(&b.due).then(a.key.cmp(&b.key)));
     Ok(rows)
+}
+
+/// The obligations of the year as they are collected tax by tax.
+struct Plan<'a, 'r> {
+    ctx: &'a ReadCtx<'r>,
+    org: &'a Id,
+    year: Year,
+    cal: NormCalendar,
+    /// The last day of the annual land return.
+    land_day: NaiveDate,
+    /// The last day of the annual returns of the property and transport taxes. They are «не діє»
+    /// before 01.01.2015: the program computes neither tax then, so there is no return.
+    property_transport_day: Option<NaiveDate>,
+    returns: Vec<Return>,
+    pays: Vec<Pay>,
+}
+
+/// A return to file.
+struct Return {
+    row: Obligation,
+    /// The form and the period in the submission journal.
+    form: &'static str,
+    period: module_sdk_ledger::xml::ReportPeriod,
+    /// The day the right to a new object arose: such a return is another filing than the annual
+    /// one.
+    event: Option<NaiveDate>,
+}
+
+/// What a return row says besides its form and period.
+struct ReturnText<'t> {
+    tax: LocalTax,
+    label: &'t str,
+    nominal: NaiveDate,
+    note: &'t str,
+}
+
+impl<'a, 'r> Plan<'a, 'r> {
+    fn new(ctx: &'a ReadCtx<'r>, org: &'a Id, year: Year) -> Result<Self> {
+        let cal = NormCalendar::load(ctx)?;
+        let land_day = annual_deadline(ctx, ANNUAL_DECLARATION_DEADLINE, year)?;
+        let property_transport_day =
+            match PROPERTY_TRANSPORT_DECLARATION_DEADLINE.on(ctx, year.first_day())? {
+                Some(text) => Some(month_day_of(
+                    PROPERTY_TRANSPORT_DECLARATION_DEADLINE.code(),
+                    &text,
+                    year,
+                )?),
+                None => None,
+            };
+        Ok(Plan {
+            ctx,
+            org,
+            year,
+            cal,
+            land_day,
+            property_transport_day,
+            returns: Vec::new(),
+            pays: Vec::new(),
+        })
+    }
+
+    /// The land payment: the return of every new plot, the annual return and the twelve payments of
+    /// each kind.
+    fn land(&mut self, communities: &mut Communities) -> Result<()> {
+        let single = land::single_tax_months(self.ctx, self.org, self.year)?;
+        let mut kinds: Vec<LandKind> = Vec::new();
+        for plot in &objects::plots(self.ctx, self.org)? {
+            let community = communities.get(self.ctx, plot.community)?.clone();
+            let held = land::plot_year(self.ctx, &single, plot, &community, self.year)?;
+            let Ok(Some(held)) = held else {
+                continue;
+            };
+            if !kinds.contains(&held.kind) {
+                kinds.push(held.kind);
+            }
+            if self.arose_in_year(plot.right_date) {
+                let next = Period::of(plot.right_date).next();
+                let days = NEW_OBJECT_DECLARATION_DAYS.on(self.ctx, plot.right_date)?;
+                let nominal = day_of(next, days, NEW_OBJECT_DECLARATION_DAYS.code())?;
+                self.new_object_return(
+                    j0602008::FORM,
+                    plot.right_date,
+                    ReturnText {
+                        tax: held.kind.tax(),
+                        label: &format!("Декларація з плати за землю: нова ділянка «{}»", plot.name),
+                        nominal,
+                        note: "п. 286.4 ПКУ: протягом 20 календарних днів місяця, що настає за місяцем, у якому виникло право",
+                    },
+                );
+            }
+        }
+
+        let Some(first) = kinds.first() else {
+            return Ok(());
+        };
+        let nominal = self.land_day;
+        self.annual_return(
+            j0602008::FORM,
+            ReturnText {
+                tax: first.tax(),
+                label: "Декларація з плати за землю на рік",
+                nominal,
+                note: &format!(
+                    "п. 286.2 ПКУ: щороку не пізніше {}; п. 49.20 — перенесення з вихідного",
+                    module_sdk_ledger::kernel::format_date_ua(nominal)
+                ),
+            },
+        );
+        for kind in kinds {
+            self.land_payments(kind.tax())?;
+        }
+        Ok(())
+    }
+
+    fn land_payments(&mut self, tax: LocalTax) -> Result<()> {
+        let year = self.year;
+        for month in year.first_period().through(year.last_period()) {
+            let nominal = land_payment_nominal(self.ctx, month)?;
+            self.pays.push(Pay {
+                tax,
+                period: format!("{year}-{:02}", month.month()),
+                label: format!("{} за {}", tax.label(), month.label_ua()),
+                from: month.first_day(),
+                to: month.last_day(),
+                nominal,
+                note: "п. 287.3 ПКУ: протягом 30 календарних днів, що настають за останнім днем місяця",
+            });
+        }
+        Ok(())
+    }
+
+    /// The returns of the property tax. Returns its taxes that have quarterly advances.
+    fn property(&mut self, communities: &mut Communities) -> Result<Vec<LocalTax>> {
+        let mut taxes: Vec<LocalTax> = Vec::new();
+        for estate in &objects::estates(self.ctx, self.org)? {
+            let community = communities.get(self.ctx, estate.community)?.clone();
+            let Ok(Some(_)) = property::estate_year(self.ctx, estate, &community, self.year)?
+            else {
+                continue;
+            };
+            if !taxes.contains(&estate.tax()) {
+                taxes.push(estate.tax());
+            }
+            if self.arose_in_year(estate.owned_from)
+                // «не діє» before 01.01.2015: no event of an object of those years
+                && let Some(days) = NEW_PROPERTY_DECLARATION_DAYS.on(self.ctx, estate.owned_from)?
+            {
+                self.new_object_return(
+                    j0302108::FORM,
+                    estate.owned_from,
+                    ReturnText {
+                        tax: estate.tax(),
+                        label: &format!(
+                            "Декларація з податку на нерухоме майно: новий об'єкт «{}»",
+                            estate.name
+                        ),
+                        nominal: dates::add_days(estate.owned_from, days.get()),
+                        note: "пп. 266.7.5 ПКУ: протягом 30 календарних днів з дня виникнення права власності",
+                    },
+                );
+            }
+        }
+
+        if !taxes.is_empty()
+            && let Some(nominal) = self.property_transport_day
+        {
+            self.annual_return(
+                j0302108::FORM,
+                ReturnText {
+                    tax: LocalTax::PropertyNonResidential,
+                    label: "Декларація з податку на нерухоме майно на рік",
+                    nominal,
+                    note: &format!(
+                        "пп. 266.7.5 ПКУ: останній день подання — {}; п. 49.20 — перенесення з вихідного",
+                        module_sdk_ledger::kernel::format_date_ua(nominal)
+                    ),
+                },
+            );
+        }
+        Ok(taxes)
+    }
+
+    /// The returns of the transport tax. Returns the tax if some car is taxed in the year.
+    fn transport(&mut self) -> Result<Option<LocalTax>> {
+        let mut taxed = None;
+        for car in objects::cars(self.ctx, self.org)? {
+            if transport::car_year(self.ctx, &car, self.year)?.is_none() {
+                continue;
+            }
+            taxed = Some(LocalTax::Transport);
+            if self.arose_in_year(car.registered_on) {
+                self.new_object_return(
+                    j0303604::FORM,
+                    car.registered_on,
+                    ReturnText {
+                        tax: LocalTax::Transport,
+                        label: &format!(
+                            "Декларація з транспортного податку: автомобіль «{}»",
+                            car.name
+                        ),
+                        nominal: next_month_same_day(car.registered_on),
+                        note: "пп. 267.6.4 ПКУ: протягом місяця з дня виникнення права власності (тлумачення ще звіряємо)",
+                    },
+                );
+            }
+        }
+
+        if taxed.is_some()
+            && let Some(nominal) = self.property_transport_day
+        {
+            self.annual_return(
+                j0303604::FORM,
+                ReturnText {
+                    tax: LocalTax::Transport,
+                    label: "Декларація з транспортного податку на рік",
+                    nominal,
+                    note: &format!(
+                        "пп. 267.6.4 ПКУ: останній день подання — {}; п. 49.20 — перенесення з вихідного",
+                        module_sdk_ledger::kernel::format_date_ua(nominal)
+                    ),
+                },
+            );
+        }
+        Ok(taxed)
+    }
+
+    /// The quarterly advance payments of the property and transport taxes.
+    fn quarter_advances(&mut self, taxes: impl Iterator<Item = LocalTax>) -> Result<()> {
+        let year = self.year;
+        for tax in taxes {
+            for (q, start, end) in quarters(year) {
+                // «не діє» before 01.01.2015: no advance of a quarter of those years
+                let Some(nominal) = quarter_advance_nominal(self.ctx, end)? else {
+                    continue;
+                };
+                self.pays.push(Pay {
+                    tax,
+                    period: quarter_key(year, q),
+                    label: format!("{} за {q} квартал {year} р.", tax.label()),
+                    from: start.first_day(),
+                    to: end.last_day(),
+                    nominal,
+                    note: "пп. 266.10.1 «б», 267.8.1 «б» ПКУ: до 30 числа місяця, що настає за кварталом — останній день 29-те (ЗІР 106.08 № 35784)",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The environmental tax and the water rent: a return and a payment for every quarter, if the
+    /// organization has a source of emissions or of water.
+    fn quarter_returns(&mut self) -> Result<()> {
+        let policy = self.ctx.policy(self.org, self.year.last_day())?;
+        let count = PaymentCount::of_policy(&policy)?;
+        for source in [QuarterForm::ECO, QuarterForm::WATER] {
+            if self
+                .ctx
+                .catalog_items(source.catalog, Some(self.org))?
+                .is_empty()
+            {
+                continue;
+            }
+            for quarter in quarters(self.year) {
+                self.quarter_return(&source, quarter, count)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn quarter_return(
+        &mut self,
+        form: &QuarterForm,
+        (q, start, end): (u32, Period, Period),
+        count: PaymentCount,
+    ) -> Result<()> {
+        let year = self.year;
+        let nominal = self
+            .cal
+            .filing_deadline(FilingPeriod::Quarter, end.last_day())?;
+        let deadlines = self.cal.filing_deadlines(nominal, count)?;
+        let period = quarter_key(year, q);
+        let row = self.return_row(
+            form.form,
+            &period,
+            &ReturnText {
+                tax: form.tax,
+                label: &format!("{} за {q} квартал {year} р.", form.title),
+                nominal,
+                note: &format!(
+                    "пп. 49.18.2, {}: протягом 40 календарних днів після кварталу; п. 49.20 — перенесення з вихідного",
+                    form.filing_norm
+                ),
+            },
+        );
+        self.returns.push(Return {
+            row,
+            form: form.form,
+            // The key of the period is the module's own (`quarter_key`).
+            period: ReportPeriod::parse(&period).map_err(|e| {
+                Error::internal(format!(
+                    "календар місцевих податків: період «{period}»: {e}"
+                ))
+            })?,
+            event: None,
+        });
+        self.pays.push(Pay {
+            tax: form.tax,
+            period,
+            label: format!("{} за {q} квартал {year} р.", form.tax.label()),
+            from: start.first_day(),
+            to: end.last_day(),
+            nominal: deadlines.pay_nominal,
+            note: match count {
+                PaymentCount::FromUnmoved => form.pay_note_unmoved,
+                PaymentCount::FromMoved => form.pay_note_moved,
+            },
+        });
+        Ok(())
+    }
+
+    /// The right to the object arose in the year, after its first day.
+    fn arose_in_year(&self, on: NaiveDate) -> bool {
+        self.year.contains(on) && on > self.year.first_day()
+    }
+
+    fn annual_return(&mut self, form: &'static str, text: ReturnText<'_>) {
+        let row = self.return_row(form, &self.year.to_string(), &text);
+        self.returns.push(Return {
+            row,
+            form,
+            period: ReportPeriod::year(self.year),
+            event: None,
+        });
+    }
+
+    fn new_object_return(&mut self, form: &'static str, arose: NaiveDate, text: ReturnText<'_>) {
+        let year = self.year;
+        let mut row = self.return_row(form, &year.to_string(), &text);
+        row.key = format!("declaration:{form}:{year}:{arose}");
+        self.returns.push(Return {
+            row,
+            form,
+            period: ReportPeriod::year(year),
+            event: Some(arose),
+        });
+    }
+
+    fn return_row(&self, form: &str, period: &str, text: &ReturnText<'_>) -> Obligation {
+        let due = self.cal.next_working_day(text.nominal);
+        Obligation {
+            key: format!("declaration:{form}:{period}"),
+            kind: ObligationKind::Declaration,
+            tax: text.tax.code().to_string(),
+            tax_label: text.tax.label().to_string(),
+            form: Some(form.to_string()),
+            period: period.to_string(),
+            label: text.label.to_string(),
+            due,
+            due_nominal: text.nominal,
+            weekend: due != text.nominal,
+            due_note: text.note.to_string(),
+            accrued: Amount::ZERO,
+            paid: Amount::ZERO,
+            balance: Amount::ZERO,
+            status: Status::Due,
+            communities: Vec::new(),
+        }
+    }
+
+    /// The payments of the year with what was accrued and paid.
+    fn payment_rows(&self) -> Result<Vec<Obligation>> {
+        let mut rows: Vec<Obligation> = self.pays.iter().map(|p| self.payment_row(p)).collect();
+        let mut names: BTreeMap<Id, String> = BTreeMap::new();
+        for ((tax, community), flow) in &flows(self.ctx, self.org)? {
+            for share in self.shares(payment_tax(*tax), flow) {
+                let Some(row) = rows.get_mut(share.pay) else {
+                    continue;
+                };
+                row.accrued += share.accrued;
+                row.paid += share.paid;
+                let Some(community) = community else {
+                    continue;
+                };
+                if share.accrued.is_zero() && share.paid.is_zero() {
+                    continue;
+                }
+                row.communities.push(CommunityPart {
+                    community: community.id(),
+                    name: self.name_of(community.id(), &mut names)?,
+                    accrued: share.accrued,
+                    paid: share.paid,
+                    balance: share.accrued - share.paid,
+                });
+            }
+        }
+
+        let today = self.ctx.today();
+        for row in &mut rows {
+            row.balance = row.accrued - row.paid;
+            row.status = if row.accrued.is_positive() && !row.balance.is_positive() {
+                Status::Done
+            } else if today > row.due && row.balance.is_positive() {
+                Status::Overdue
+            } else {
+                Status::Due
+            };
+        }
+        Ok(rows)
+    }
+
+    fn payment_row(&self, pay: &Pay) -> Obligation {
+        let due = self.cal.payment_due(pay.nominal);
+        Obligation {
+            key: format!("payment:{}:{}", pay.tax.code(), pay.period),
+            kind: ObligationKind::Payment,
+            tax: pay.tax.code().to_string(),
+            tax_label: pay.tax.label().to_string(),
+            form: None,
+            period: pay.period.clone(),
+            label: pay.label.clone(),
+            due,
+            due_nominal: pay.nominal,
+            weekend: due != pay.nominal,
+            due_note: format!(
+                "{}; п. 57.1 ПКУ — строк сплати, що припадає на вихідний, переноситься на наступний операційний день",
+                pay.note
+            ),
+            accrued: Amount::ZERO,
+            paid: Amount::ZERO,
+            balance: Amount::ZERO,
+            status: Status::Due,
+            communities: Vec::new(),
+        }
+    }
+
+    /// What `flow` accrued for each payment of `tax` and what its payments cover. The oldest debt
+    /// goes first: the year's payments cover the debt of previous years, then fill the obligations
+    /// in the order of deadlines.
+    fn shares(&self, tax: LocalTax, flow: &Flow) -> Vec<Share> {
+        let jan1 = self.year.first_day();
+        let sum = |moves: &[(NaiveDate, Amount)], takes: &dyn Fn(NaiveDate) -> bool| {
+            moves
+                .iter()
+                .filter(|(day, _)| takes(*day))
+                .fold(Amount::ZERO, |total, (_, amount)| total + *amount)
+        };
+        let before = |day: NaiveDate| day < jan1;
+        let since = |day: NaiveDate| day >= jan1;
+        let opening =
+            (sum(&flow.accruals, &before) - sum(&flow.payments, &before)).max_of(Amount::ZERO);
+        let mut pool = (sum(&flow.payments, &since) - opening).max_of(Amount::ZERO);
+
+        let mut shares = Vec::new();
+        for (index, pay) in self.pays.iter().enumerate() {
+            if pay.tax != tax {
+                continue;
+            }
+            let accrued = sum(&flow.accruals, &|day| day >= pay.from && day <= pay.to);
+            let paid = accrued.min_of(pool).max_of(Amount::ZERO);
+            pool -= paid;
+            shares.push(Share {
+                pay: index,
+                accrued,
+                paid,
+            });
+        }
+        shares
+    }
+
+    fn name_of(&self, community: Id, names: &mut BTreeMap<Id, String>) -> Result<String> {
+        if let Some(name) = names.get(&community) {
+            return Ok(name.clone());
+        }
+        let name = match self.ctx.catalog_item_opt(&community)? {
+            Some(card) => card.name,
+            // The amounts count in the row even when the community has no card to name it.
+            None => String::new(),
+        };
+        names.insert(community, name.clone());
+        Ok(name)
+    }
+
+    /// The returns with their state. A return is given to the DPS once the submission journal has
+    /// it exported or filed, by its filing state (`module_sdk_ledger::xml::filing`: a receipt, or
+    /// the accountant's mark in the reporting calendar or the grid, counts too).
+    fn filed_returns(self) -> Result<Vec<Obligation>> {
+        let book = filing::book(self.ctx, self.org)?;
+        let today = self.ctx.today();
+        let mut rows = Vec::with_capacity(self.returns.len());
+        for mut item in self.returns {
+            let filing = book.state(item.form, &item.period, None);
+            // A declaration of an object of the middle of the year is another filing than the
+            // annual one: only a file or a mark since the day of the right can hold it.
+            let since_event = |day: Option<NaiveDate>| {
+                item.event
+                    .is_none_or(|event| day.is_some_and(|d| d >= event))
+            };
+            let done = match filing.state() {
+                FilingKind::Filed => since_event(filing.filed_on().max(filing.exported_on())),
+                FilingKind::Exported => since_event(filing.exported_on()),
+                FilingKind::NotFiled | FilingKind::BeforeStart | FilingKind::Rejected => false,
+            };
+            item.row.status = if done {
+                Status::Done
+            } else if today > item.row.due {
+                Status::Overdue
+            } else {
+                Status::Due
+            };
+            rows.push(item.row);
+        }
+        Ok(rows)
+    }
+}
+
+/// The part of a money flow that belongs to one payment.
+struct Share {
+    /// The index of the payment in [`Plan::pays`].
+    pay: usize,
+    accrued: Amount,
+    paid: Amount,
+}
+
+/// The tax whose payments hold the accruals of `tax`: the environmental tax on CO₂, the
+/// discharges, the waste and the radioactive waste go with the environmental tax of the quarter
+/// (one declaration J0302006).
+fn payment_tax(tax: LocalTax) -> LocalTax {
+    match tax {
+        LocalTax::EcoCo2
+        | LocalTax::EcoDischarge
+        | LocalTax::EcoWaste
+        | LocalTax::EcoRadioactive => LocalTax::Eco,
+        LocalTax::LandTax
+        | LocalTax::LandRent
+        | LocalTax::PropertyResidential
+        | LocalTax::PropertyNonResidential
+        | LocalTax::Transport
+        | LocalTax::Eco
+        | LocalTax::WaterRent => tax,
+    }
+}
+
+/// A quarterly return with its payment: what the calendar says of it.
+struct QuarterForm {
+    /// The catalog of the sources; without a card there is no return.
+    catalog: &'static str,
+    form: &'static str,
+    tax: LocalTax,
+    title: &'static str,
+    filing_norm: &'static str,
+    /// The note of the payment deadline counted from the unmoved 40th day.
+    pay_note_unmoved: &'static str,
+    /// The note of the payment deadline counted from the day moved off a day off.
+    pay_note_moved: &'static str,
+}
+
+impl QuarterForm {
+    const ECO: QuarterForm = QuarterForm {
+        catalog: EmissionSource::CODE,
+        form: j0302006::FORM,
+        tax: LocalTax::Eco,
+        title: "Декларація екологічного податку",
+        filing_norm: "п. 250.2 ПКУ",
+        pay_note_unmoved: "п. 250.2, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від 40-го дня, як у податковому календарі ДПС",
+        pay_note_moved: "п. 250.2, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від перенесеного з вихідного дня (п. 49.20; облікова політика)",
+    };
+
+    const WATER: QuarterForm = QuarterForm {
+        catalog: WaterSource::CODE,
+        form: j0800108::FORM,
+        tax: LocalTax::WaterRent,
+        title: "Декларація з рентної плати",
+        filing_norm: "п. 257.5 ПКУ",
+        pay_note_unmoved: "п. 257.5, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від 40-го дня, як у податковому календарі ДПС",
+        pay_note_moved: "п. 257.5, п. 57.1 ПКУ: протягом 10 календарних днів після граничного строку подання декларації — від перенесеного з вихідного дня (п. 49.20; облікова політика)",
+    };
 }

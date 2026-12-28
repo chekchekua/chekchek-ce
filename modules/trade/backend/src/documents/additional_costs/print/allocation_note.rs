@@ -10,16 +10,21 @@
 //! share of the costs); the totals and the amount in words; the positions and names of the
 //! responsible persons with places to sign.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::{CurAmount, Currency, SignatoryName};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Currencies, FieldSet};
 use serde::Serialize;
 
 use crate::documents::additional_costs::{
-    AdditionalCostsHeader, AdditionalCostsTables, AdditionalCostsTotals, Allocation, CostKind,
+    AdditionalCostsHeader, AdditionalCostsTables, Allocation, CostKind,
 };
 use crate::documents::codes::ADDITIONAL_COSTS;
+use crate::documents::model::TradeTotals;
 
 /// Code of the form.
 pub const ADDITIONAL_COSTS_ALLOCATION: &str = "trade.additional_costs_allocation";
@@ -82,7 +87,8 @@ impl PrintForm for AllocationNote {
             ));
         };
         let f = AdditionalCostsHeader::F;
-        let h = AdditionalCostsHeader::read_draft(&doc.header).strict()?;
+        let currencies = Currencies::of(ctx);
+        let h = AdditionalCostsHeader::read_draft_in(&doc.header, &currencies).strict()?;
         let title = "Довідка-розрахунок розподілу додаткових витрат на придбання";
         let org = ctx.organization(&doc.org, doc.date)?;
         let Some(cp_ref) = h.counterparty else {
@@ -117,39 +123,18 @@ impl PrintForm for AllocationNote {
             Some(Allocation::ByQty) => "пропорційно кількості товарів",
             Some(Allocation::ByWeight) => "пропорційно вазі товарів",
         };
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Надходження", 2),
-            Col::text("Товар", 3),
-            Col::center("Од. вим."),
-            Col::number("Кількість"),
-            Col::number("Вартість, грн"),
-            Col::number("Вага, кг"),
-            Col::number("Витрати, грн"),
-        ]);
-        let rows = doc.table_draft(AdditionalCostsTables::F.goods).strict()?;
-        for (i, r) in rows.iter().enumerate() {
-            let (name, unit) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
-            let receipt = match r.receipt {
-                Some(rc) => crate::print::common::document_reference(ctx, &rc.id())?,
-                None => String::new(),
-            };
-            table.row(vec![
-                (i + 1).to_string(),
-                receipt,
-                name,
-                unit,
-                qty_text(r.qty),
-                amount_text(r.received),
-                qty_text(r.weight),
-                amount_text(r.cost_share),
-            ]);
-        }
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
-        let t = AdditionalCostsTotals::read_draft(&doc.totals).strict()?;
+        let table = goods_table(ctx, doc)?;
+        let t = TradeTotals::read_draft_in(&doc.totals, &currencies).strict()?;
+        // The totals alone do not name the contract, so their numbers take the currency of the
+        // amounts of the header.
+        let currency = match h.amount.or(h.vat) {
+            Some(a) => a.currency(),
+            None => Currency::UAH,
+        };
+        let in_currency = |a: CurAmount| CurAmount::new(a.amount(), currency);
         let total = match t.total {
-            Some(a) => a,
-            None => Amount::ZERO,
+            Some(a) => in_currency(a),
+            None => CurAmount::zero(currency),
         };
         let data = NoteData {
             frame: Frame::document(ctx, doc, title),
@@ -168,26 +153,82 @@ impl PrintForm for AllocationNote {
                 ],
             ],
             lines: table,
-            totals: vec![
-                ["Витрати без ПДВ".to_string(), amount_text(t.amount)],
-                ["ПДВ".to_string(), amount_text(h.vat)],
-                ["Разом з ПДВ".to_string(), format::amount(total)],
-            ],
-            words: words::words_uah(total),
+            totals: totals(
+                [t.amount.map(in_currency), h.vat, Some(total)],
+                h.contract_currency.currency_rate,
+                t.total_uah,
+            ),
+            words: words::words(total),
             signatures: vec![
-                data::signature(
-                    "Головний бухгалтер",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
-                data::signature(
-                    "Відповідальна особа",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK,
-                ),
+                data::accountant_signature("", &org),
+                data::signature("Відповідальна особа", "", &SignatoryName::BLANK),
             ],
             comment: &doc.comment,
         };
         data::source(TEMPLATE, &data, data::document_file_name(title, doc))
     }
+}
+
+/// The totals: the costs without VAT, the VAT and the sum with VAT; for a contract in a currency
+/// each in that currency, then the rate and the hryvnias that the rows share.
+fn totals(
+    amounts: [Option<CurAmount>; 3],
+    rate: Option<Rate>,
+    uah: Option<Amount>,
+) -> Vec<[String; 2]> {
+    let text = |a: Option<CurAmount>| match a {
+        Some(a) if a.currency().is_uah() => format::amount(a.amount()),
+        Some(a) => format::cur_amount(a),
+        None => format::amount(Amount::ZERO),
+    };
+    let [net, vat, total] = amounts;
+    let mut out = vec![
+        ["Витрати без ПДВ".to_string(), text(net)],
+        ["ПДВ".to_string(), text(vat)],
+        ["Разом з ПДВ".to_string(), text(total)],
+    ];
+    if let Some(rate) = rate {
+        out.push(["Курс НБУ на дату документа".to_string(), format::rate(rate)]);
+    }
+    if let Some(uah) = uah {
+        out.push([
+            "Разом, грн (оплачене авансом — за курсом авансу)".to_string(),
+            format::amount(uah),
+        ]);
+    }
+    out
+}
+
+/// The goods of the document.
+fn goods_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Table> {
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text("Надходження", 2),
+        Col::text("Товар", 3),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number("Вартість, грн"),
+        Col::number("Вага, кг"),
+        Col::number("Витрати, грн"),
+    ]);
+    let rows = doc.table_draft(AdditionalCostsTables::F.goods).strict()?;
+    for (i, r) in rows.iter().enumerate() {
+        let (name, unit) = crate::print::common::item_name_unit(ctx, r.item.map(|it| it.id()))?;
+        let receipt = match r.receipt {
+            Some(rc) => crate::print::common::document_reference(ctx, &rc.id())?,
+            None => String::new(),
+        };
+        table.row(vec![
+            (i + 1).to_string(),
+            receipt,
+            name,
+            unit,
+            qty_text(r.qty),
+            amount_text(r.received),
+            qty_text(r.weight),
+            amount_text(r.cost_share),
+        ]);
+    }
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(table)
 }

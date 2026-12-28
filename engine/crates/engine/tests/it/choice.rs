@@ -170,6 +170,33 @@ fn app() -> TestApp {
                 |_, _| Ok(MovementSet::new()),
             ));
             m.catalog(
+                CatalogTypeMeta::new("test_asset", "Актив", "Активи")
+                    .field(FieldMeta::string("class", "Клас"))
+                    .field(
+                        FieldMeta::enumeration(
+                            "group",
+                            "Група",
+                            &[
+                                ("MACHINE", "Машини"),
+                                ("LICENCE", "Ліцензії"),
+                                ("OTHER", "Інше"),
+                            ],
+                        )
+                        .with_value("MACHINE", |v| {
+                            v.offered_when(
+                                Condition::field_in("class", &["10", "11"]),
+                                "вона для класів 10, 11",
+                            )
+                        })
+                        .with_value("LICENCE", |v| {
+                            v.offered_when(
+                                Condition::field_in("class", &["12"]),
+                                "вона для класу 12",
+                            )
+                        }),
+                    ),
+            );
+            m.catalog(
                 CatalogTypeMeta::new("test_card", "Картка", "Картки")
                     .org_scoped()
                     .fields(vec![
@@ -756,6 +783,36 @@ fn catalog_forms_take_the_organization_of_the_item() {
         json!({"form": "document:test_purchase", "values": {}, "changed": ["counterparty"]}),
     );
     assert_eq!(e.code, 1001);
+}
+
+/// A value of an `enum` field that the changed field no longer admits (`EnumValue::when`) is cleared
+/// like a value that breaks a strict condition, with the reason of the save error.
+#[test]
+fn an_option_that_no_longer_fits_the_form_is_cleared() {
+    let mut t = app();
+    let mut links = |values: Value| {
+        t.ok(
+            "choice.links.calculate",
+            json!({"form": "catalog:test_asset", "values": values, "changed": ["class"]}),
+        )
+    };
+    let v = links(json!({"class": "12", "group": "MACHINE"}));
+    assert_eq!(v["changes"], json!([{"path": "group", "value": null}]));
+    assert_eq!(v["notices"][0]["field"], "group");
+    assert_eq!(
+        v["notices"][0]["message"],
+        "Поле «Група» очищено: значення «Машини» не підходить — вона для класів 10, 11"
+    );
+    for fits in [
+        json!({"class": "11", "group": "MACHINE"}),
+        json!({"class": "12", "group": "OTHER"}),
+        // The class is not chosen yet: nothing to compare with.
+        json!({"group": "MACHINE"}),
+    ] {
+        let v = links(fits.clone());
+        assert_eq!(v["changes"], json!([]), "{fits}: {v}");
+        assert_eq!(v["notices"], json!([]), "{fits}: {v}");
+    }
 }
 
 #[test]

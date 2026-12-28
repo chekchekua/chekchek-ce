@@ -6,11 +6,11 @@
 //! The scenario (FIFO): «Основний склад» receives 100 kg of sugar at 40.00 (4 000.00) on 01.03,
 //! 50 kg at 45.00 (2 250.00) on 05.03 and 20 kg of tea at 150.00 (3 000.00) on 01.03.
 
-use engine::prelude::*;
-use engine::testing::TestApp;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::PrintModule;
+use module_sdk_ledger::print::testing::{assert_text, count, document_source, render_document};
+use module_sdk_ledger::testing::TestApp;
 use pretty_assertions::assert_eq;
-use print::PrintModule;
-use print::testing::{assert_text, count, document_source, render_document};
 
 const IBAN_ORG: &str = "UA213223130000026007233566001";
 
@@ -178,7 +178,7 @@ impl Fx {
 
 /// Every page with item lines of the long documents (item numbers `Т-0…`) repeats the table header
 /// once; every page has the footer «Сторінка X з Y».
-fn assert_pages(form: &print::testing::RenderedForm, header: &str) {
+fn assert_pages(form: &module_sdk_ledger::print::testing::RenderedForm, header: &str) {
     let mut with_lines = 0;
     for (i, page) in form.page_texts.iter().enumerate() {
         if page.contains(LONG_CODE) {
@@ -424,7 +424,9 @@ fn inventory_list_has_book_and_counted_values_and_totals_in_words() {
             "Олег БОНДАРЕНКО",
             "Член комісії",
             "Товарознавець",
-            "з № 1 до № 2",
+            // Положення № 879, розд. II п. 18
+            "претензій до членів комісії не маю",
+            "приймаю на відповідальне зберігання",
             "Матеріально відповідальна особа",
             "Ольга МЕЛЬНИК",
             "Зазначені в цьому описі дані та підрахунки перевірив:",
@@ -665,7 +667,7 @@ fn writeoff_act_on_the_basis_of_a_count() {
         "Комісія у складі: голова комісії — директор Олег БОНДАРЕНКО; члени комісії: \
          головний бухгалтер Марія ШЕВЧЕНКО, товарознавець Андрій ТКАЧЕНКО, призначена наказом \
          (розпорядженням) № ______ від «____» ____________ 20____ р., у присутності матеріально \
-         відповідальної особи Ольга МЕЛЬНИК склала цей акт про те, що наведені нижче запаси \
+         відповідальної особи (Ольга МЕЛЬНИК) склала цей акт про те, що наведені нижче запаси \
          підлягають списанню."
     );
     // The 3 kg short of sugar at the cost of the 45.00 batch: 135.00 to 947.
@@ -756,6 +758,75 @@ fn writeoff_draft_by_hand_has_a_watermark_and_blank_commission() {
     );
 }
 
+// ------------------------------------------------- the order of the count in the acts on its basis
+
+impl Fx {
+    /// [`Fx::count`] by the order № 15-І of 30.03.2026.
+    fn count_by_order(&mut self) -> Id {
+        let count = self.count();
+        let mut doc = self.t.ok("doc.get", json!({ "id": count }));
+        doc["header"]["orderNumber"] = json!("15-І");
+        doc["header"]["orderDate"] = json!("2026-03-30");
+        crate::common::id_of(&self.t.save_doc(doc, false))
+    }
+
+    /// The first sentence of the act `doc_type` «на підставі» the count: a draft as it is filled
+    /// and edited.
+    fn opening(&mut self, doc_type: &str, count: Id, edit: impl FnOnce(&mut Value)) -> String {
+        let mut doc = self.t.ok(
+            "doc.new",
+            json!({"type": doc_type, "org": self.org, "basedOn": count}),
+        );
+        edit(&mut doc);
+        let id = crate::common::id_of(&self.t.save_doc(doc, false));
+        let src = document_source(&self.t, id, None);
+        src.data["opening"].as_str().unwrap().to_string()
+    }
+}
+
+#[test]
+fn acts_of_a_count_name_the_order_that_appointed_its_commission() {
+    let mut f = fx();
+    let count = f.count_by_order();
+    for act in [
+        "inventory.stock_writeoff",
+        "inventory.stock_surplus",
+        "inventory.regrading_offset",
+    ] {
+        let opening = f.opening(act, count, |_| {});
+        assert!(
+            opening.starts_with(
+                "Комісія у складі: голова комісії — директор Олег БОНДАРЕНКО; члени комісії: \
+                 головний бухгалтер Марія ШЕВЧЕНКО, товарознавець Андрій ТКАЧЕНКО, призначена \
+                 наказом № 15-І від 30.03.2026, у присутності"
+            ),
+            "{act}: {opening}"
+        );
+    }
+}
+
+/// The order № 15-І appointed the commission of the count, not the one entered in the act instead.
+#[test]
+fn another_commission_of_a_writeoff_is_not_appointed_by_the_order_of_the_count() {
+    let mut f = fx();
+    let count = f.count_by_order();
+    let [_, accountant, merchandiser] = f.commission;
+    let opening = f.opening("inventory.stock_writeoff", count, |doc| {
+        doc["tables"]["commission"] = json!([
+            {"employee": merchandiser, "chairman": true},
+            {"employee": accountant},
+        ]);
+    });
+    assert!(
+        opening.starts_with(
+            "Комісія у складі: голова комісії — товарознавець Андрій ТКАЧЕНКО; члени комісії: \
+             головний бухгалтер Марія ШЕВЧЕНКО, призначена наказом (розпорядженням) № ______ від \
+             «____» ____________ 20____ р., у присутності"
+        ),
+        "{opening}"
+    );
+}
+
 // ---------------------------------------------------------------- surplus_act
 
 #[test]
@@ -781,7 +852,8 @@ fn surplus_act_on_the_basis_of_a_count() {
     );
     assert_eq!(d["totals"], json!([["Усього", "150,00"]]));
     assert_eq!(d["words"], "Сто п'ятдесят гривень 00 копійок");
-    // The correspondence from the entries (`print::correspondence`), the income item apart.
+    // The correspondence from the entries (`module_sdk_ledger::print::correspondence`), the income
+    // item apart.
     assert_eq!(
         d["accounts"],
         "Дт 281 «Товари на складі» — Кт 719 «Інші доходи від операційної діяльності» — 150,00 грн"
@@ -976,7 +1048,7 @@ fn long_inventory_list_and_comparison_span_pages() {
         &[
             "65 (шістдесят п'ять)",
             "649 (шістсот сорок дев'ять)",
-            "з № 1 до № 65",
+            "приймаю на відповідальне зберігання",
         ],
     );
     let last = list.page_texts.last().unwrap();
@@ -1074,7 +1146,7 @@ fn rpc_prints_the_comparison_and_rejects_foreign_forms() {
 
 #[test]
 fn employee_cards_give_positions_of_the_commission() {
-    // The employee cards of the core (`engine::people`) with their positions.
+    // The employee cards of the core (`module_sdk_ledger::people`) with their positions.
     let mut t = crate::common::builder_with(|b| b.platform(PrintModule), |_app| {}).build();
     let org = t.org("ТОВ «Склад»");
     let storekeeper = t.catalog("position", "Комірник", json!({}));

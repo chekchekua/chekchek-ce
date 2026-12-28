@@ -6,11 +6,11 @@
 //! not norms of the law.
 //!
 //! ```
-//! # fn f(ctx: &engine::ReadCtx<'_>, date: kernel::Date) -> engine::Result<()> {
+//! # fn f(ctx: &module_sdk_ledger::ReadCtx<'_>, date: module_sdk_ledger::kernel::Date) -> module_sdk_ledger::Result<()> {
 //! use mod_template::model::norms::{self, ReturnOrder};
-//! let days: kernel::Days = norms::NOTICE_DAYS.on(ctx, date)?;
+//! let days: module_sdk_ledger::kernel::Days = norms::NOTICE_DAYS.on(ctx, date)?;
 //! // the norm did not exist before its law: both branches are the code's
-//! let cap: Option<kernel::Amount> = norms::FEE_CAP.on(ctx, date)?;
+//! let cap: Option<module_sdk_ledger::kernel::Amount> = norms::FEE_CAP.on(ctx, date)?;
 //! let moves: bool = norms::TERM_MOVES.in_force(ctx, date)?;
 //! let order = match norms::RETURN_ORDER.on(ctx, date)? {
 //!     ReturnOrder::OnDemand => "на першу вимогу",
@@ -20,12 +20,12 @@
 //! # let _ = (days, cap, moves, order, classes); Ok(()) }
 //! ```
 
-use engine::norms::keys::def;
-use engine::norms::{Norm, NormChoice, NormList, NormRow, NormSwitch, NotInForce};
-use engine::norms::{
+use module_sdk_ledger::kernel::{Amount, Days};
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{Norm, NormChoice, NormList, NormRow, NormSwitch, NotInForce};
+use module_sdk_ledger::norms::{
     NormColumn, NormDef, NormGroup, NormKind, NormUnit, NormVariant, NormVariants, in_group,
 };
-use kernel::{Amount, Days};
 
 /// How many days the custodian has to notify the owner of damage to the thing (an example of a
 /// value: on a date without a version it is «не задано», and reading it is an error).
@@ -140,7 +140,7 @@ pub const DEFS: &[NormDef] = &in_group(
 
 /// Declares the module's norms and supplies their built-in versions from the data file
 /// `norms/template.yaml`, compiled into the binary.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.norms(DEFS);
-    m.norm_data(engine::norm_data!("norms/template.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/template.yaml"));
 }

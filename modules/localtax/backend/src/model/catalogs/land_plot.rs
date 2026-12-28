@@ -2,17 +2,19 @@
 //! the land tax of an owner (permanent user, owner of a share) or the rent for state and communal
 //! land (ст. 269–289 ПКУ; the lines of J0602008).
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::assets::FixedAsset;
-use engine::catalog::Phase;
-use engine::core_catalogs::PURCHASE_CONTRACTS;
-use engine::kinds::{Contract, Counterparty};
-use engine::meta::Condition;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum, Ref};
-use kernel::{Address, Amount, Katottg, Percent, Year};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::catalog::Phase;
+use module_sdk_ledger::core_catalogs::PURCHASE_CONTRACTS;
+use module_sdk_ledger::kernel::{Address, Amount, Katottg, Percent, Year};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum, FieldId, Ref,
+};
 
 use super::common::{
     CardTable, KATOTTG_PATTERN, RELIEFS, asset_hint, expense_address, katottg_error, relief_errors,
@@ -26,11 +28,11 @@ use crate::rules::notices::LocaltaxNotice;
 
 pub const LAND_PLOT: &str = "localtax.land_plot";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Земельна ділянка».
     pub LandPlot = LAND_PLOT
 );
-engine::typed_catalog!(LandPlot => LandPlotData);
+module_sdk_ledger::typed_catalog!(LandPlot => LandPlotData);
 
 /// Kind of the right to a land plot, codes 1–4 of column 3 of section I of J0602008
 /// (примітка 11 до форми).
@@ -47,22 +49,49 @@ pub enum RightKind {
     Lease,
     #[value(code = "SHARE", label = "Право на земельну частку (пай)")]
     Share,
+    /// The owner pays the land tax (ст. 269 ПКУ); the lessee answers for the minimum tax liability
+    /// (п. 38-1.2 ПКУ).
+    #[value(
+        code = "PRIVATE_LEASE",
+        label = "Оренда землі у фізичної або юридичної особи"
+    )]
+    PrivateLease,
 }
 
 impl RightKind {
     /// Code of column 3 of section I of J0602008 (примітка 11).
-    pub fn form_code(self) -> u32 {
+    /// `None`: the holder does not declare the plot.
+    pub fn form_code(self) -> Option<u32> {
         match self {
-            RightKind::Ownership => 1,
-            RightKind::PermanentUse => 2,
-            RightKind::Lease => 3,
-            RightKind::Share => 4,
+            RightKind::Ownership => Some(1),
+            RightKind::PermanentUse => Some(2),
+            RightKind::Lease => Some(3),
+            RightKind::Share => Some(4),
+            RightKind::PrivateLease => None,
+        }
+    }
+
+    /// The plot is leased: the right lasts as long as the contract.
+    pub fn is_lease(self) -> bool {
+        match self {
+            RightKind::Lease | RightKind::PrivateLease => true,
+            RightKind::Ownership | RightKind::PermanentUse | RightKind::Share => false,
         }
     }
 }
 
 /// Kinds of the right to a land plot: the values of [`RightKind`].
 pub const RIGHT_KINDS: &[(&str, &str)] = RightKind::OPTIONS;
+
+/// The kinds of the right that rest on a lease contract.
+const LEASES: &[&str] = &[RightKind::Lease.code(), RightKind::PrivateLease.code()];
+
+/// The kinds of the right whose holder pays the land tax.
+const OWN_RIGHTS: &[&str] = &[
+    RightKind::Ownership.code(),
+    RightKind::PermanentUse.code(),
+    RightKind::Share.code(),
+];
 
 /// The unit of area the НГО of the extract is given for.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +104,27 @@ pub enum NgoUnit {
 
 pub const NGO_UNITS: &[(&str, &str)] = NgoUnit::OPTIONS;
 
+/// The kind of the land of a plot. The purpose names a category of land, and the agricultural land
+/// (section 01 of КВЦПЗ, пп. 14.1.76 ПКУ) is wider than «сільськогосподарські угіддя»
+/// (пп. 14.1.233): it includes the land under farm buildings and yards, the farm roads, the shelter
+/// belts and the land of temporary conservation (пп. 14.1.123).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LandUse {
+    #[value(
+        code = "AGRICULTURAL",
+        label = "Сільськогосподарські угіддя: рілля, багаторічні насадження, сіножаті, пасовища, перелоги"
+    )]
+    Agricultural,
+    #[value(
+        code = "NOT_AGRICULTURAL",
+        label = "Інші землі: під господарськими будівлями й дворами, шляхи, лісосмуги, консервація"
+    )]
+    NotAgricultural,
+}
+
+/// The section of КВЦПЗ of the agricultural land.
+pub const AGRICULTURAL_SECTION: &str = "01";
+
 /// Plots that are not taxed.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LandExemption {
@@ -82,6 +132,13 @@ pub enum LandExemption {
     St282,
     #[value(code = "ST283", label = "Не підлягає оподаткуванню (ст. 283 ПКУ)")]
     St283,
+    /// The grounds that take the plot out of the minimum tax liability too (абз. 5, 7, 8
+    /// п. 38-1.2, пп. 69.14, 69.15 підрозд. 10 розд. XX ПКУ).
+    #[value(
+        code = "ST283_WITHOUT_MPZ",
+        label = "Консервація, вибухонебезпечні предмети, потенційна загроза, бойові дії, зона відчуження (ст. 283, 283-1 ПКУ)"
+    )]
+    St283WithoutMpz,
 }
 
 pub const LAND_EXEMPTIONS: &[(&str, &str)] = LandExemption::OPTIONS;
@@ -113,9 +170,14 @@ pub struct LandPlotData {
     pub cadastral_number: Option<String>,
     #[field(
         label = "Цільове призначення (КВЦПЗ)",
-        hint = "хх.хх, постанова КМУ № 821; 01.xx — сільськогосподарські угіддя"
+        hint = "хх.хх, постанова КМУ № 821; 01.xx — землі сільськогосподарського призначення"
     )]
     pub purpose: String,
+    #[field(
+        label = "Вид угідь",
+        hint = "Для призначення 01.xx; порожньо — сільськогосподарські угіддя. За інші землі мінімального податкового зобов'язання немає, а ставка ради може перевищувати 1 % (пп. 14.1.233, 14.1.123, п. 274.1 ПКУ)"
+    )]
+    pub land_use: Option<LandUse>,
     #[field(label = "Вид права")]
     pub right_kind: RightKind,
     #[field(label = "Документ на право")]
@@ -169,24 +231,24 @@ pub struct LandPlotData {
     // ст. 626).
     #[field(
         label = "Орендодавець",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.lease_contract.name()),
-        visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.lease_contract.name()),
+        visible_when(Condition::field_in(Self::F.right_kind, LEASES))
     )]
     pub lessor: Option<Ref<Counterparty>>,
     #[field(
         label = "Договір оренди",
-        ctor = engine::core_catalogs::contract_ref(Self::F.lessor.name(), PURCHASE_CONTRACTS),
-        visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.lessor.name(), PURCHASE_CONTRACTS),
+        visible_when(Condition::field_in(Self::F.right_kind, LEASES))
     )]
     pub lease_contract: Option<Ref<Contract>>,
     #[field(
         label = "Дата договору оренди",
-        visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
+        visible_when(Condition::field_in(Self::F.right_kind, LEASES))
     )]
     pub lease_contract_date: Option<Date>,
     #[field(
         label = "Номер договору оренди",
-        visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
+        visible_when(Condition::field_in(Self::F.right_kind, LEASES))
     )]
     pub lease_contract_number: Option<String>,
     #[field(
@@ -202,7 +264,7 @@ pub struct LandPlotData {
     pub lease_annual: Option<Amount>,
     #[field(
         label = "Договір оренди діє по",
-        visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
+        visible_when(Condition::field_in(Self::F.right_kind, LEASES))
     )]
     pub lease_end_date: Option<Date>,
     #[field(
@@ -211,15 +273,24 @@ pub struct LandPlotData {
         visible_when(Condition::field_in(Self::F.right_kind, &[RightKind::Lease.code()]))
     )]
     pub competitive: bool,
-    #[field(label = "Не оподатковується")]
+    #[field(
+        label = "Не оподатковується",
+        hint = "Земельний податок не нараховується. Мінімального податкового зобов'язання немає лише за ділянку на консервації, забруднену вибухонебезпечними предметами, з рішенням ради про потенційну загрозу, на території бойових дій або в зоні відчуження чи обов'язкового відселення (п. 38-1.2 ПКУ)"
+    )]
     pub exemption: Option<LandExemption>,
+    #[field(
+        label = "Не у власній діяльності",
+        hint = "Здано в оренду чи позичку або не використовується. Платник єдиного податку платить земельний податок лише за такі ділянки (пп. 4 п. 297.1 ПКУ)",
+        visible_when(Condition::field_in(Self::F.right_kind, OWN_RIGHTS))
+    )]
+    pub outside_business: bool,
     #[field(label = "Основний засіб", meta = |f| asset_hint(f, acc::LAND))]
     pub asset: Option<Ref<FixedAsset>>,
     /// «Адреса витрат» of the tax: the account (92 by default), the item of
     /// expenses (the item of the tax by default), the division and the types of the organization.
     #[field(
         label = "Рахунок витрат",
-        default_value(engine::meta::address_default("92")),
+        default_value(module_sdk_ledger::meta::address_default("92")),
         meta = |f| expense_address(f, "Порожньо — стаття «Земельний податок»")
     )]
     pub expense: Option<CostAddress>,
@@ -265,6 +336,7 @@ impl CatalogType for LandPlotCatalog {
             .facet(
                 "Характеристики",
                 &[
+                    f.land_use.name(),
                     f.inside_settlement.name(),
                     f.area_ha.name(),
                     f.area_sqm.name(),
@@ -291,6 +363,7 @@ impl CatalogType for LandPlotCatalog {
                 "Податки",
                 &[
                     f.exemption.name(),
+                    f.outside_business.name(),
                     f.arable_area_ha.name(),
                     f.possible_hostilities.name(),
                 ],
@@ -302,7 +375,7 @@ impl CatalogType for LandPlotCatalog {
 
     fn check(
         &self,
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         item: &CatalogItem,
         phase: Phase,
         out: &mut CardChecks,
@@ -316,6 +389,7 @@ impl CatalogType for LandPlotCatalog {
         if d.right_kind == Some(RightKind::Lease)
             && let Some(rate) = d.lease_rate
             && let Ok(plot) = Plot::from_item(item)
+            // now: a hint while the card is edited; the return compares the rates of its own year
             && let Some(tax) = land_tax_rate_for(r, &plot, r.app().today())?
             && rate < tax
         {
@@ -336,9 +410,10 @@ impl CatalogType for LandPlotCatalog {
 }
 
 /// Invariants of the «Земельна ділянка» card, checked on its structure
-/// (`engine::typed::CatalogInvariants`): the cadastral number, the purpose, the КАТОТТГ code, the
-/// area and its unit, the year of the valuation, the lease rent and its limit, the dates of the
-/// right and the reliefs. `catalog.save` runs them with the generic checks (1001, `data.<поле>`).
+/// (`module_sdk_ledger::typed::CatalogInvariants`): the cadastral number, the purpose, the КАТОТТГ
+/// code, the area and its unit, the year of the valuation, the lease rent and its limit, the dates
+/// of the right and the reliefs. `catalog.save` runs them with the generic checks (1001,
+/// `data.<поле>`).
 impl CatalogInvariants for LandPlot {
     type Reading = CardDraft<LandPlot>;
 
@@ -348,128 +423,155 @@ impl CatalogInvariants for LandPlot {
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         card.strict_problems()?;
-        let f = LandPlotData::F;
         let raw = &card.item.data;
-        let d = &card.data;
-        // saturate: the field's own check reports a blank cadastral number on a draft card
-        let cadastral = d.cadastral_number.clone().unwrap_or_default();
-        if !cadastral.trim().is_empty() && !cadastral_ok(cadastral.trim()) {
-            errors.push(FieldError::new(
-                format!("data.{}", f.cadastral_number.name()),
-                format!(
-                    "Кадастровий номер — у форматі хххххххххх:хх:ххх:хххх (10, 2, 3 і 4 цифри), а не «{cadastral}»"
-                ),
+        let data = &card.data;
+        identity_errors(data, errors);
+        katottg_error(raw, LandPlotData::F.katottg, errors);
+        area_errors(data, errors);
+        if data.ngo_per_unit.is_some() && data.ngo_year.is_none() {
+            errors.push(field_error(
+                LandPlotData::F.ngo_year,
+                "Вкажіть рік проведення НГО: від нього рахується коефіцієнт індексації (ст. 289 ПКУ)",
             ));
         }
-        // saturate: the field's own check reports a blank purpose on a draft card
-        let purpose = d.purpose.clone().unwrap_or_default();
-        if !purpose_ok(purpose.trim(), false) {
-            errors.push(FieldError::new(
-                format!("data.{}", f.purpose.name()),
-                format!(
-                    "Цільове призначення — код КВЦПЗ у форматі хх.хх (постанова КМУ № 821), наприклад 03.07, а не «{purpose}»"
-                ),
+        if data.right_kind == Some(RightKind::Lease) {
+            lease_errors(ctx, data, errors)?;
+        } else {
+            no_lease_errors(data, errors);
+        }
+        if let (Some(from), Some(to)) = (data.right_date, data.right_end_date)
+            && to < from
+        {
+            errors.push(field_error(
+                LandPlotData::F.right_end_date,
+                "Дата припинення права раніша за дату його реєстрації",
             ));
         }
-        katottg_error(raw, f.katottg, errors);
-        let (ha, sqm) = (d.area_ha, d.area_sqm);
-        let positive = ha
-            .map(Hectares::is_positive)
-            .or(sqm.map(SquareMeters::is_positive));
-        let ha_path = format!("data.{}", f.area_ha.name());
-        let sqm_path = format!("data.{}", f.area_sqm.name());
-        match (ha, sqm) {
-            (Some(_), Some(_)) => errors.push(FieldError::new(
-                sqm_path.clone(),
-                "Площу ділянки вказують або в га, або в кв. м, а не обидві (примітка 15 до форми J0602008)",
-            )),
-            (None, None) => errors.push(FieldError::new(
-                sqm_path.clone(),
-                "Вкажіть площу ділянки: у га — за межами населеного пункту, у кв. м — у його межах",
-            )),
-            (Some(_), None) | (None, Some(_)) if positive == Some(false) => errors
-                .push(FieldError::new(
-                    if ha.is_some() {
-                        ha_path.clone()
-                    } else {
-                        sqm_path.clone()
-                    },
-                    "Площа ділянки має бути більшою за нуль",
-                )),
-            (Some(_), None) | (None, Some(_)) => {}
-        }
-        if let Some(inside) = d.inside_settlement {
-            if inside && ha.is_some() && sqm.is_none() {
-                errors.push(FieldError::new(
-                    ha_path,
+        relief_errors(raw, errors)
+    }
+}
+
+/// An error of a field of the card.
+fn field_error<T, S>(field: FieldId<T, S>, message: impl Into<String>) -> FieldError {
+    FieldError::new(format!("data.{}", field.name()), message)
+}
+
+/// The cadastral number and the purpose are in the format of their registers.
+fn identity_errors(data: &LandPlotDataDraft, errors: &mut Vec<FieldError>) {
+    let f = LandPlotData::F;
+    if let Some(cadastral) = &data.cadastral_number
+        && !cadastral.trim().is_empty()
+        && !cadastral_ok(cadastral.trim())
+    {
+        errors.push(field_error(
+            f.cadastral_number,
+            format!(
+                "Кадастровий номер — у форматі хххххххххх:хх:ххх:хххх (10, 2, 3 і 4 цифри), а не «{cadastral}»"
+            ),
+        ));
+    }
+    // saturate: the generic check reports a blank purpose too; here it is a wrong code
+    let purpose = data.purpose.as_deref().unwrap_or_default();
+    if !purpose_ok(purpose.trim(), false) {
+        errors.push(field_error(
+            f.purpose,
+            format!(
+                "Цільове призначення — код КВЦПЗ у форматі хх.хх (постанова КМУ № 821), наприклад 03.07, а не «{purpose}»"
+            ),
+        ));
+    }
+}
+
+/// The area is in one unit: hectares outside a settlement, square metres inside (примітка 15 до
+/// форми J0602008).
+fn area_errors(data: &LandPlotDataDraft, errors: &mut Vec<FieldError>) {
+    let f = LandPlotData::F;
+    match (data.area_ha, data.area_sqm) {
+        (Some(_), Some(_)) => errors.push(field_error(
+            f.area_sqm,
+            "Площу ділянки вказують або в га, або в кв. м, а не обидві (примітка 15 до форми J0602008)",
+        )),
+        (None, None) => errors.push(field_error(
+            f.area_sqm,
+            "Вкажіть площу ділянки: у га — за межами населеного пункту, у кв. м — у його межах",
+        )),
+        (Some(ha), None) => {
+            if !ha.is_positive() {
+                errors.push(field_error(f.area_ha, AREA_NOT_POSITIVE));
+            }
+            if data.inside_settlement == Some(true) {
+                errors.push(field_error(
+                    f.area_ha,
                     "Ділянку в межах населеного пункту декларують у кв. м (примітка 15 до форми J0602008)",
                 ));
-            } else if !inside && sqm.is_some() && ha.is_none() {
-                errors.push(FieldError::new(
-                    sqm_path,
+            }
+        }
+        (None, Some(sqm)) => {
+            if !sqm.is_positive() {
+                errors.push(field_error(f.area_sqm, AREA_NOT_POSITIVE));
+            }
+            if data.inside_settlement == Some(false) {
+                errors.push(field_error(
+                    f.area_sqm,
                     "Ділянку за межами населеного пункту декларують у га (примітка 15 до форми J0602008)",
                 ));
             }
         }
-        if d.ngo_per_unit.is_some() && d.ngo_year.is_none() {
-            errors.push(FieldError::new(
-                format!("data.{}", f.ngo_year.name()),
-                "Вкажіть рік проведення НГО: від нього рахується коефіцієнт індексації (ст. 289 ПКУ)",
-            ));
-        }
-        let lease = d.right_kind == Some(RightKind::Lease);
-        let rate = d.lease_rate;
-        let annual = d.lease_annual;
-        let rate_path = format!("data.{}", f.lease_rate.name());
-        let annual_path = format!("data.{}", f.lease_annual.name());
-        if !lease {
-            if rate.is_some() {
-                errors.push(FieldError::new(
-                    rate_path,
-                    "Відсоток орендної плати заповнюють лише для оренди землі державної чи комунальної власності",
-                ));
-            }
-            if annual.is_some() {
-                errors.push(FieldError::new(
-                    annual_path,
-                    "Річну орендну плату заповнюють лише для оренди землі державної чи комунальної власності",
-                ));
-            }
-        } else {
-            match (rate, annual) {
-                (None, None) => errors.push(FieldError::new(
-                    rate_path.clone(),
-                    "Для оренди вкажіть орендну плату за договором: % НГО або суму за рік",
-                )),
-                (Some(_), Some(_)) => errors.push(FieldError::new(
-                    annual_path,
-                    "Орендну плату вказують або у % НГО, або сумою за рік",
-                )),
-                (Some(_), None) | (None, Some(_)) => {}
-            }
-            if let Some(r) = rate {
-                let date = d.right_date.unwrap_or_else(|| ctx.app().today());
-                let max = norms::LAND_RENT_MAX.get(ctx, date)?;
-                if r > max && d.competitive != Some(true) {
-                    errors.push(FieldError::new(
-                        rate_path,
-                        format!(
-                            "Орендна плата не може перевищувати {} НГО (пп. 288.5.2 ПКУ), крім договорів, укладених на конкурентних засадах (пп. 288.5.3)",
-                            norms::percent_text(max)
-                        ),
-                    ));
-                }
-            }
-        }
-        if let (Some(from), Some(to)) = (d.right_date, d.right_end_date)
-            && to < from
-        {
-            errors.push(FieldError::new(
-                format!("data.{}", f.right_end_date.name()),
-                "Дата припинення права раніша за дату його реєстрації",
-            ));
-        }
-        relief_errors(raw, errors)?;
-        Ok(())
     }
+}
+
+const AREA_NOT_POSITIVE: &str = "Площа ділянки має бути більшою за нуль";
+
+/// The rent of a plot that is not leased from the state or a community.
+fn no_lease_errors(data: &LandPlotDataDraft, errors: &mut Vec<FieldError>) {
+    let f = LandPlotData::F;
+    if data.lease_rate.is_some() {
+        errors.push(field_error(
+            f.lease_rate,
+            "Відсоток орендної плати заповнюють лише для оренди землі державної чи комунальної власності",
+        ));
+    }
+    if data.lease_annual.is_some() {
+        errors.push(field_error(
+            f.lease_annual,
+            "Річну орендну плату заповнюють лише для оренди землі державної чи комунальної власності",
+        ));
+    }
+}
+
+/// The rent of a lease: a rate or an annual sum, the rate within the limit of the day the right
+/// arose.
+fn lease_errors(
+    ctx: &dyn PostingReads,
+    data: &LandPlotDataDraft,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = LandPlotData::F;
+    match (data.lease_rate, data.lease_annual) {
+        (None, None) => errors.push(field_error(
+            f.lease_rate,
+            "Для оренди вкажіть орендну плату за договором: % НГО або суму за рік",
+        )),
+        (Some(_), Some(_)) => errors.push(field_error(
+            f.lease_annual,
+            "Орендну плату вказують або у % НГО, або сумою за рік",
+        )),
+        (Some(_), None) | (None, Some(_)) => {}
+    }
+
+    // Without the date the limit is unknown; the generic check reports the blank date.
+    let (Some(rate), Some(arose)) = (data.lease_rate, data.right_date) else {
+        return Ok(());
+    };
+    let max = norms::LAND_RENT_MAX.get(ctx, arose)?;
+    if rate > max && data.competitive != Some(true) {
+        errors.push(field_error(
+            f.lease_rate,
+            format!(
+                "Орендна плата не може перевищувати {} НГО (пп. 288.5.2 ПКУ), крім договорів, укладених на конкурентних засадах (пп. 288.5.3)",
+                norms::percent_text(max)
+            ),
+        ));
+    }
+    Ok(())
 }

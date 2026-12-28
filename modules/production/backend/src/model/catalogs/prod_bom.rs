@@ -10,21 +10,21 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
-use engine::core_catalogs::ItemKind;
-use engine::kinds::{Division, ExpenseItem, Item, Organization};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind, Unit};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldSet, Kind, Ref, TypedRow,
 };
-use kernel::Exact;
 
 use crate::model::fields;
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Специфікація (норми витрат)».
     pub Bom = "production.bom"
 );
-engine::typed_catalog!(Bom => BomData);
+module_sdk_ledger::typed_catalog!(Bom => BomData);
 
 /// Code of the catalog.
 pub const BOM: &str = Bom::CODE;
@@ -72,7 +72,7 @@ pub struct BomData {
 fn product_choices(f: FieldMeta) -> FieldMeta {
     f.choice(fields::not_group_item()).choice(
         ChoiceParam::values(
-            engine::core_catalogs::ItemData::F.kind.name(),
+            module_sdk_ledger::core_catalogs::ItemData::F.kind.name(),
             &fields::OUTPUT_KINDS.iter().map(|k| k.code()).collect::<Vec<_>>(),
         )
         .message(
@@ -88,12 +88,35 @@ pub struct BomMaterialRow {
     pub item: Ref<Item>,
     #[field(label = "Норма")]
     pub qty: Qty,
+    /// Shown beside the norm; the card of the material keeps it.
+    #[field(label = "Од. вим.", read_only, computed, hint = UNIT_HINT, fill_from(Self::F.item, ItemData::F.unit))]
+    pub unit: Option<Ref<Unit>>,
     #[field(
         label = "Стаття калькуляції",
         hint = "Порожньо — «Матеріали, передані у виробництво», для напівфабрикатів — «Напівфабрикати власного виробництва»",
         meta = fields::article_choices
     )]
     pub expense_item: Option<Ref<ExpenseItem>>,
+}
+
+const UNIT_HINT: &str = "Одиниця виміру з картки номенклатури: у ній задають норму";
+
+/// Puts the unit of measure of the item's card into the rows of a table of the specification.
+fn fill_units(ctx: &dyn PostingReads, item: &mut CatalogItem, table: &str) -> Result<()> {
+    let r = BomMaterialRow::F;
+    let rows = item.data.get_mut(table).and_then(Value::as_array_mut);
+    for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+        let card = match row.read(r.item) {
+            Ok(Some(material)) => ctx.catalog_item_opt(&material.id())?,
+            _ => None,
+        };
+        let unit = match card {
+            Some(card) => card.data.read(ItemData::F.unit)?,
+            None => None,
+        };
+        row.write_opt(r.unit, unit);
+    }
+    Ok(())
 }
 
 /// A material of a specification: not a group, not a service.
@@ -112,6 +135,9 @@ pub struct BomWasteRow {
     pub item: Ref<Item>,
     #[field(label = "Кількість")]
     pub qty: Qty,
+    /// Shown beside the quantity; the card of the waste keeps it.
+    #[field(label = "Од. вим.", read_only, computed, hint = UNIT_HINT, fill_from(Self::F.item, ItemData::F.unit))]
+    pub unit: Option<Ref<Unit>>,
     #[field(label = "Ціна можливого використання")]
     pub price: Price,
 }
@@ -174,8 +200,7 @@ impl Spec {
             if let Some(i) = r.item {
                 materials.push(BomMaterial {
                     item: i,
-                    // saturate: a blank field of a draft counts as zero, as in the form and in the
-                    // recalculation
+                    // saturate: the check of the card refuses a row without a quantity
                     qty: r.qty.unwrap_or(Qty::ZERO),
                     expense_item: r.expense_item,
                 });
@@ -186,11 +211,9 @@ impl Spec {
             if let Some(i) = r.item {
                 waste.push(BomWaste {
                     item: i,
-                    // saturate: a blank field of a draft counts as zero, as in the form and in the
-                    // recalculation
+                    // saturate: the check of the card refuses a row without a quantity
                     qty: r.qty.unwrap_or(Qty::ZERO),
-                    // saturate: a blank field of a draft counts as zero, as in the form and in the
-                    // recalculation
+                    // saturate: waste without a price has a zero price, as in the card
                     price: r.price.unwrap_or(Price::ZERO),
                 });
             }
@@ -209,6 +232,19 @@ impl Spec {
         })
     }
 
+    /// The quantity `qty` of a row for one unit of the product.
+    pub fn per_unit(&self, qty: Qty) -> Exact {
+        per_base(Exact::from(qty), self.qty_base)
+    }
+
+    /// The returnable waste of one unit of the product at the price of its possible use.
+    pub fn waste_per_unit(&self) -> Exact {
+        let values = self.waste.iter();
+        values
+            .map(|w| self.per_unit(w.qty) * Exact::from(w.price))
+            .fold(Exact::ZERO, |sum, value| sum + value)
+    }
+
     /// Norm of every material for an output quantity: `norm × qty / qtyBase`, rounded to the
     /// precision of a quantity (0,001).
     pub fn norms_for(&self, qty: Qty) -> Vec<(BomMaterial, Qty)> {
@@ -221,15 +257,20 @@ impl Spec {
 
 /// `norm × qty / base` at quantity precision.
 pub fn scale(norm: Qty, qty: Qty, base: Qty) -> Qty {
-    (Exact::from(norm) * Exact::from(qty))
+    per_base(Exact::from(norm) * Exact::from(qty), base).to_qty()
+}
+
+/// `value / base` for the base quantity of a specification.
+fn per_base(value: Exact, base: Qty) -> Exact {
+    value
         .checked_div(Exact::from(base))
         // saturate: the base quantity is positive (the card check rejects any other), so the
         // division does not fail
-        .map_or(Qty::ZERO, Exact::to_qty)
+        .unwrap_or(Exact::ZERO)
 }
 
 /// Every specification of an organization (not marked for deletion).
-pub fn all_specs(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<Spec>> {
+pub fn all_specs(ctx: &dyn module_sdk_ledger::PostingReads, org: &Id) -> Result<Vec<Spec>> {
     let mut out = Vec::new();
     for item in ctx.catalog_items(BOM, Some(org))? {
         if item.is_group || item.deletion_mark {
@@ -248,11 +289,21 @@ pub fn all_specs(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Vec<Spec>> 
 /// Reads the organization's specifications of the product through the owner index (the product owns
 /// its specifications).
 pub fn spec_for(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     product: Ref<Item>,
     date: Date,
 ) -> Result<Option<Spec>> {
+    let specs = specs_of(ctx, org, product)?;
+    Ok(in_force(&specs, product, date).cloned())
+}
+
+/// Every specification of a product in an organization, whatever its dates.
+pub fn specs_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    product: Ref<Item>,
+) -> Result<Vec<Spec>> {
     let mut specs = Vec::new();
     for item in ctx.catalog_items_of_owner(BOM, &product.id())? {
         if item.org != Some(*org) {
@@ -262,12 +313,13 @@ pub fn spec_for(
         // product would silently be taken in its place.
         specs.push(Spec::of(&item)?);
     }
-    Ok(pick(specs, product, date))
+    Ok(specs)
 }
 
-fn pick(specs: Vec<Spec>, product: Ref<Item>, date: Date) -> Option<Spec> {
+/// The specification of a product in force on a date among `specs` (the rule of [`spec_for`]).
+pub fn in_force(specs: &[Spec], product: Ref<Item>, date: Date) -> Option<&Spec> {
     specs
-        .into_iter()
+        .iter()
         .filter(|s| s.product == product && s.valid_from.is_none_or(|d| d <= date))
         .max_by_key(|s| (s.is_default, s.valid_from, s.id))
 }
@@ -307,19 +359,23 @@ impl CatalogType for BomCatalog {
             ))
     }
 
-    fn fill(&self, _r: &dyn PostingReads, item: &mut CatalogItem) -> Result<()> {
+    fn fill(&self, r: &dyn PostingReads, item: &mut CatalogItem) -> Result<()> {
+        if item.is_group {
+            return Ok(());
+        }
         let f = BomData::F;
-        if !item.is_group && !item.data.contains_key(f.is_default.name()) {
+        if !item.data.contains_key(f.is_default.name()) {
             item.data.write(f.is_default, true);
         }
-        Ok(())
+        fill_units(r, item, MATERIALS)?;
+        fill_units(r, item, WASTE)
     }
 }
 
-/// The invariants of «Специфікація» (`engine::typed::CatalogInvariants`): a production product, a
-/// positive base quantity, the materials (stock items, each listed once, never the product itself)
-/// and the waste, one default specification per product and date, no cycle through semi-finished
-/// products.
+/// The invariants of «Специфікація» (`module_sdk_ledger::typed::CatalogInvariants`): a production
+/// product, a positive base quantity, the materials (stock items, each listed once, never the
+/// product itself) and the waste, one default specification per product and date, no cycle through
+/// semi-finished products.
 impl CatalogInvariants for Bom {
     type Reading = CardDraft<Bom>;
 
@@ -333,130 +389,173 @@ impl CatalogInvariants for Bom {
             return Ok(());
         }
         card.strict_problems()?;
-        let d = &item.data;
-        let f = BomData::F;
-        let card = &card.data;
-        let product = card.product;
-        if let Some(p) = product
-            && let Some(it) = ctx.catalog_item_opt(&p.id())?
-        {
-            let kind = ItemKind::of(&it)?;
-            if it.catalog_type != Item::CODE || it.is_group {
-                errors.push(FieldError::new(
-                    data_path(f.product.name()),
-                    "Оберіть продукт з довідника «Номенклатура»",
-                ));
-            } else if !fields::OUTPUT_KINDS.contains(&kind) {
-                errors.push(FieldError::new(
-                    data_path(f.product.name()),
-                    format!(
-                        "«{}» — не продукція: специфікацію складають для готової продукції, напівфабрикату або послуги (вид номенклатури)",
-                        it.name
-                    ),
-                ));
-            }
-        }
-        if card.qty_base.is_some_and(|q| !q.is_positive()) {
+        let product = card.data.product;
+        check_output(product, ctx, errors)?;
+        if card.data.qty_base.is_some_and(|qty| !qty.is_positive()) {
             errors.push(FieldError::new(
-                data_path(f.qty_base.name()),
+                data_path(BomData::F.qty_base.name()),
                 "Кількість продукту, на яку задано норми, має бути більшою за нуль",
             ));
         }
-        let m = BomMaterialRow::F;
-        let mut seen: HashSet<Ref<Item>> = HashSet::new();
-        for (i, r) in draft_rows::<BomMaterialRow>(d, MATERIALS)?
-            .iter()
-            .enumerate()
-        {
-            let label = MATERIALS_LABEL;
-            if let Some(material) = r.item {
-                if Some(material) == product {
-                    errors.push(FieldError::new(
-                        path(MATERIALS, i, m.item.name()),
-                        row_msg(
-                            label,
-                            i,
-                            "матеріал не може бути самим продуктом специфікації",
-                        ),
-                    ));
-                } else if !seen.insert(material) {
-                    errors.push(FieldError::new(
-                        path(MATERIALS, i, m.item.name()),
-                        row_msg(label, i, "матеріал уже є в специфікації — об'єднайте рядки"),
-                    ));
-                } else if let Some(it) = ctx.catalog_item_opt(&material.id())?
-                    && it.catalog_type == Item::CODE
-                    && !ItemKind::of(&it)?.is_stock()
-                {
-                    errors.push(FieldError::new(
-                        path(MATERIALS, i, m.item.name()),
-                        row_msg(
-                            label,
-                            i,
-                            &format!("«{}» — послуга, її не відпускають зі складу", it.name),
-                        ),
-                    ));
-                }
-            }
-            if !r.qty.is_some_and(|v| v.is_positive()) {
-                errors.push(FieldError::new(
-                    path(MATERIALS, i, m.qty.name()),
-                    row_msg(label, i, "норма має бути більшою за нуль"),
-                ));
-            }
-        }
-        let w = BomWasteRow::F;
-        for (i, r) in draft_rows::<BomWasteRow>(d, WASTE)?.iter().enumerate() {
-            if !r.qty.is_some_and(|v| v.is_positive()) {
-                errors.push(FieldError::new(
-                    path(WASTE, i, w.qty.name()),
-                    row_msg(WASTE_LABEL, i, "кількість має бути більшою за нуль"),
-                ));
-            }
-            if r.price.is_some_and(|p| p.is_negative()) {
-                errors.push(FieldError::new(
-                    path(WASTE, i, w.price.name()),
-                    row_msg(WASTE_LABEL, i, "ціна не може бути від'ємною"),
-                ));
-            }
-        }
-        if let (Some(p), Some(org)) = (product, item.org) {
+        check_material_rows(item, product, ctx, errors)?;
+        check_waste_rows(item, errors)?;
+        if let (Some(product), Some(org)) = (product, item.org) {
             let others: Vec<Spec> = all_specs(ctx, &org)?
                 .into_iter()
-                .filter(|s| s.id != item.id)
+                .filter(|spec| spec.id != item.id)
                 .collect();
-            if card.is_default == Some(true) {
-                let from = card.valid_from;
-                if let Some(dup) = others
-                    .iter()
-                    .find(|s| s.product == p && s.is_default && s.valid_from == from)
-                {
-                    errors.push(FieldError::new(
-                        data_path(f.is_default.name()),
-                        format!(
-                            "Продукт уже має основну специфікацію «{}» з тією самою датою початку дії. Зніміть позначку «Основна» або вкажіть іншу дату «Діє з»",
-                            dup.name
-                        ),
-                    ));
-                }
-            }
-            if errors.is_empty()
-                && let Ok(this) = Spec::of(item)
-                && let Some(chain) = cycle(&others, &this)
-            {
-                let names = ctx.names();
-                let text: Vec<String> = chain.iter().map(|id| names.get(&id.to_string())).collect();
-                errors.push(FieldError::new(
-                    data_path(MATERIALS),
-                    format!(
-                        "Специфікація утворює цикл: {}. Продукт не може входити до власної специфікації через напівфабрикати",
-                        text.join(" → ")
-                    ),
-                ));
-            }
+            check_one_default(&card.data, product, &others, errors);
+            check_no_cycle(item, &others, ctx, errors)?;
         }
         Ok(())
     }
+}
+
+/// The product of a specification is a product, a semi-finished product or a service.
+fn check_output(
+    product: Option<Ref<Item>>,
+    ctx: &dyn PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let Some(product) = product else {
+        return Ok(());
+    };
+    let Some(card) = ctx.catalog_item_opt(&product.id())? else {
+        return Ok(());
+    };
+    let kind = ItemKind::of(&card)?;
+    let field = data_path(BomData::F.product.name());
+    if card.catalog_type != Item::CODE || card.is_group {
+        errors.push(FieldError::new(
+            field,
+            "Оберіть продукт з довідника «Номенклатура»",
+        ));
+    } else if !fields::OUTPUT_KINDS.contains(&kind) {
+        errors.push(FieldError::new(
+            field,
+            format!(
+                "«{}» — не продукція: специфікацію складають для готової продукції, напівфабрикату або послуги (вид номенклатури)",
+                card.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The materials: stock items, each listed once, never the product itself, with a norm.
+fn check_material_rows(
+    item: &CatalogItem,
+    product: Option<Ref<Item>>,
+    ctx: &dyn PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = BomMaterialRow::F;
+    let error = |row: usize, field: &str, message: &str| {
+        FieldError::new(
+            path(MATERIALS, row, field),
+            row_msg(MATERIALS_LABEL, row, message),
+        )
+    };
+    let mut seen: HashSet<Ref<Item>> = HashSet::new();
+    let rows = draft_rows::<BomMaterialRow>(&item.data, MATERIALS)?;
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(material) = row.item {
+            if Some(material) == product {
+                errors.push(error(
+                    i,
+                    f.item.name(),
+                    "матеріал не може бути самим продуктом специфікації",
+                ));
+            } else if !seen.insert(material) {
+                errors.push(error(
+                    i,
+                    f.item.name(),
+                    "матеріал уже є в специфікації — об'єднайте рядки",
+                ));
+            } else if let Some(card) = ctx.catalog_item_opt(&material.id())?
+                && card.catalog_type == Item::CODE
+                && !ItemKind::of(&card)?.is_stock()
+            {
+                errors.push(error(
+                    i,
+                    f.item.name(),
+                    &format!("«{}» — послуга, її не відпускають зі складу", card.name),
+                ));
+            }
+        }
+        if !row.qty.is_some_and(|qty| qty.is_positive()) {
+            errors.push(error(i, f.qty.name(), "норма має бути більшою за нуль"));
+        }
+    }
+    Ok(())
+}
+
+fn check_waste_rows(item: &CatalogItem, errors: &mut Vec<FieldError>) -> Result<()> {
+    let f = BomWasteRow::F;
+    let rows = draft_rows::<BomWasteRow>(&item.data, WASTE)?;
+    for (i, row) in rows.iter().enumerate() {
+        if !row.qty.is_some_and(|qty| qty.is_positive()) {
+            errors.push(FieldError::new(
+                path(WASTE, i, f.qty.name()),
+                row_msg(WASTE_LABEL, i, "кількість має бути більшою за нуль"),
+            ));
+        }
+        if row.price.is_some_and(|price| price.is_negative()) {
+            errors.push(FieldError::new(
+                path(WASTE, i, f.price.name()),
+                row_msg(WASTE_LABEL, i, "ціна не може бути від'ємною"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A product has one default specification from a date.
+fn check_one_default(
+    data: &<BomData as FieldSet>::Draft,
+    product: Ref<Item>,
+    others: &[Spec],
+    errors: &mut Vec<FieldError>,
+) {
+    if data.is_default != Some(true) {
+        return;
+    }
+    let same = others.iter().find(|spec| {
+        spec.product == product && spec.is_default && spec.valid_from == data.valid_from
+    });
+    if let Some(same) = same {
+        errors.push(FieldError::new(
+            data_path(BomData::F.is_default.name()),
+            format!(
+                "Продукт уже має основну специфікацію «{}» з тією самою датою початку дії. Зніміть позначку «Основна» або вкажіть іншу дату «Діє з»",
+                same.name
+            ),
+        ));
+    }
+}
+
+/// A specification without errors makes no cycle through semi-finished products.
+fn check_no_cycle(
+    item: &CatalogItem,
+    others: &[Spec],
+    ctx: &dyn PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    if !errors.is_empty() {
+        return Ok(());
+    }
+    if let Some(chain) = cycle(others, &Spec::of(item)?) {
+        let names = ctx.names();
+        let text: Vec<String> = chain.iter().map(|id| names.get(&id.to_string())).collect();
+        errors.push(FieldError::new(
+            data_path(MATERIALS),
+            format!(
+                "Специфікація утворює цикл: {}. Продукт не може входити до власної специфікації через напівфабрикати",
+                text.join(" → ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A cycle «product → … → product» through the default specifications (the edited one replaces
@@ -576,15 +675,12 @@ mod tests {
         alt.is_default = false;
         alt.valid_from = Some("2026-12-01".parse().unwrap());
         let date = "2026-11-15".parse().unwrap();
-        let got = pick(vec![old.clone(), new.clone(), alt.clone()], p, date).unwrap();
+        let all = [old.clone(), new.clone(), alt.clone()];
+        let got = in_force(&all, p, date).unwrap();
         assert_eq!(got.id, new.id);
-        let got = pick(
-            vec![old.clone(), alt.clone()],
-            p,
-            "2026-12-15".parse().unwrap(),
-        )
-        .unwrap();
+        let without_new = [old.clone(), alt.clone()];
+        let got = in_force(&without_new, p, "2026-12-15".parse().unwrap()).unwrap();
         assert_eq!(got.id, old.id);
-        assert!(pick(vec![new], p, "2026-10-01".parse().unwrap()).is_none());
+        assert!(in_force(&[new], p, "2026-10-01".parse().unwrap()).is_none());
     }
 }

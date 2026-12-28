@@ -1,7 +1,8 @@
 //! The sample module against `module-sdk` alone: the registrar rejects none of its declarations,
 //! and its handlers, run over a test host (which serves the same calls as the core's host), write a
-//! month's plan and compare it with the actuals of account 23. Assembly into the core and user
-//! rights are tested by the bridge tests (`engine/crates/module-host/tests/bridge.rs`).
+//! month's plan and compare it with the actuals of account 23. The module on the
+//! real engine is `on_engine.rs`; the rights of the user are tested by the bridge tests
+//! (`engine/crates/module-host/tests/bridge.rs`).
 
 #![allow(
     clippy::unwrap_used,
@@ -63,7 +64,10 @@ impl ReadHost for Books {
                 assert_eq!(by.id.to_string(), BETA);
                 Ok(json!({"id": BETA, "name": "Бета"}))
             }
-            ReadCall::CatalogList(_) | ReadCall::DocumentGet(_) | ReadCall::Rate(_) => {
+            ReadCall::CatalogList(_)
+            | ReadCall::DocumentGet(_)
+            | ReadCall::Rate(_)
+            | ReadCall::CostObjectHours(_) => {
                 panic!("the module does not read it")
             }
         }
@@ -96,7 +100,7 @@ fn the_declarations_carry_no_refusal() {
     let d = Declarations::of(&SampleModule);
     assert!(d.findings.is_empty(), "{:?}", d.findings);
     assert!(d.manifest.sdk.is_met_by(SDK_VERSION));
-    assert_eq!(SDK.major(), 1);
+    assert_eq!(SDK.major(), SDK_VERSION.major);
     assert_eq!(d.manifest.code.as_str(), "sample");
     let m = d.metadata();
     assert_eq!(m.analytic_types[0].code.as_str(), DIRECTION);

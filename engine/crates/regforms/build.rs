@@ -84,6 +84,25 @@ const STANDARD: &[&str] = &[
     "FIRM_NAME",
     "FIRM_KVED",
     "FIRM_ZIP",
+    "FIRM_OBL",
+    "FIRM_RAYON",
+    "FIRM_TERGROM",
+    "FIRM_CITY",
+    "FIRM_RAYGOR",
+    "FIRM_STREET",
+    "FIRM_DOM1",
+    "FIRM_KORPUS",
+    "FIRM_KVART",
+    "ZIP_FACT",
+    "OBL_FACT",
+    "RAYON_FACT",
+    "TERGROM_FACT",
+    "CITY_FACT",
+    "RAYGOR_FACT",
+    "STREET_FACT",
+    "DOM1_FACT",
+    "KORPUS_FACT",
+    "KVART_FACT",
     "OBL",
     "RAY",
     "KATOTTG_FACT",
@@ -421,12 +440,21 @@ fn doc_lines(out: &mut String, indent: &str, text: &str) {
 }
 
 fn gen_group(out: &mut String, g: &Group<'_>) {
-    let name = &g.name;
-    let fields = &g.fields;
-    let codes: Vec<&str> = g.forms.iter().map(|f| f.code.as_str()).collect();
-    let required: Vec<&Field> = fields.iter().filter(|f| f.in_required()).collect();
+    gen_struct(out, g);
+    gen_new(out, g);
+    gen_tags(out, g);
+    gen_codes(out, g);
+    gen_form(out, g);
+}
 
-    // the structure
+/// The fields a form cannot be made without.
+fn required_of<'a>(g: &'a Group<'_>) -> Vec<&'a Field> {
+    g.fields.iter().filter(|f| f.in_required()).collect()
+}
+
+/// The structure of the body.
+fn gen_struct(out: &mut String, g: &Group<'_>) {
+    let (name, fields) = (&g.name, &g.fields);
     let mut doc = String::new();
     for f in &g.forms {
         let _ = writeln!(
@@ -443,7 +471,7 @@ fn gen_group(out: &mut String, g: &Group<'_>) {
         fields.len()
     );
     doc_lines(out, "", &doc);
-    let derive = if required.is_empty() {
+    let derive = if required_of(g).is_empty() {
         "Debug, Clone, PartialEq, Default"
     } else {
         "Debug, Clone, PartialEq"
@@ -454,38 +482,46 @@ fn gen_group(out: &mut String, g: &Group<'_>) {
         let _ = writeln!(out, "    pub {}: {},", f.tag, f.rust_type());
     }
     out.push_str("}\n\n");
+}
 
-    // the required fields
-    if !required.is_empty() {
-        let _ = writeln!(
-            out,
-            "/// The required fields of [`{name}`] (`minOccurs ≥ 1` in the XSD), for [`{name}::new`].\n#[derive(Debug, Clone, PartialEq)]\npub struct {name}Required {{"
-        );
-        for f in &required {
-            doc_lines(out, "    ", &f.doc());
-            let _ = writeln!(out, "    pub {}: {},", f.tag, f.rust_type());
-        }
-        out.push_str("}\n\n");
-        let _ = writeln!(
-            out,
-            "impl {name} {{\n    /// The form with its required fields; the rest is empty.\n    pub fn new(required: {name}Required) -> Self {{\n        {name} {{"
-        );
-        for f in fields {
-            if f.in_required() {
-                let _ = writeln!(out, "            {0}: required.{0},", f.tag);
-            } else {
-                let _ = writeln!(out, "            {}: Default::default(),", f.tag);
-            }
-        }
-        out.push_str("        }\n    }\n}\n\n");
-    } else {
+/// `new`, and the structure of the required fields it takes.
+fn gen_new(out: &mut String, g: &Group<'_>) {
+    let (name, fields) = (&g.name, &g.fields);
+    let required = required_of(g);
+    if required.is_empty() {
         let _ = writeln!(
             out,
             "impl {name} {{\n    /// The empty form (the XSD requires no field of the body that a module fills).\n    pub fn new() -> Self {{\n        Self::default()\n    }}\n}}\n"
         );
+        return;
     }
 
-    // The typed tags of the fields (for `FieldSpec::of`, reading `FormData` by tag).
+    let _ = writeln!(
+        out,
+        "/// The required fields of [`{name}`] (`minOccurs ≥ 1` in the XSD), for [`{name}::new`].\n#[derive(Debug, Clone, PartialEq)]\npub struct {name}Required {{"
+    );
+    for f in &required {
+        doc_lines(out, "    ", &f.doc());
+        let _ = writeln!(out, "    pub {}: {},", f.tag, f.rust_type());
+    }
+    out.push_str("}\n\n");
+    let _ = writeln!(
+        out,
+        "impl {name} {{\n    /// The form with its required fields; the rest is empty.\n    pub fn new(required: {name}Required) -> Self {{\n        {name} {{"
+    );
+    for f in fields {
+        if f.in_required() {
+            let _ = writeln!(out, "            {0}: required.{0},", f.tag);
+        } else {
+            let _ = writeln!(out, "            {}: Default::default(),", f.tag);
+        }
+    }
+    out.push_str("        }\n    }\n}\n\n");
+}
+
+/// The typed tags of the fields (for `FieldSpec::of`, reading `FormData` by tag).
+fn gen_tags(out: &mut String, g: &Group<'_>) {
+    let (name, fields) = (&g.name, &g.fields);
     let _ = writeln!(
         out,
         "/// The XSD tags of the fields of [`{name}`], typed by their values.\nimpl {name} {{"
@@ -505,8 +541,12 @@ fn gen_group(out: &mut String, g: &Group<'_>) {
         out,
         "impl {name} {{\n    /// The data of the form `code` ([`Form::into_data`]).\n    pub fn into_data(self, code: {name}Code) -> FormData {{\n        Form::into_data(self, code)\n    }}\n}}\n"
     );
+}
 
-    // the codes
+/// The codes of the forms with this body.
+fn gen_codes(out: &mut String, g: &Group<'_>) {
+    let name = &g.name;
+    let codes = codes_of(g);
     let _ = writeln!(
         out,
         "/// The codes of the forms with the body of [`{name}`].\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name}Code {{"
@@ -536,8 +576,15 @@ fn gen_group(out: &mut String, g: &Group<'_>) {
             "/// The form {c}: the same body as [`{name}`] (write it with `into_data({name}Code::{c})`).\npub type {c} = {name};\n"
         );
     }
+}
 
-    // Form
+fn codes_of<'a>(g: &'a Group<'_>) -> Vec<&'a str> {
+    g.forms.iter().map(|f| f.code.as_str()).collect()
+}
+
+/// `Form`: the descriptions of the fields, writing and reading.
+fn gen_form(out: &mut String, g: &Group<'_>) {
+    let (name, fields) = (&g.name, &g.fields);
     let _ = writeln!(
         out,
         "impl Form for {name} {{\n    type Code = {name}Code;\n    const FIELDS: &'static [FieldDesc] = &["
@@ -565,7 +612,7 @@ fn gen_group(out: &mut String, g: &Group<'_>) {
     }
     out.push_str("        };\n        r.finish(form)\n    }\n}\n\n");
 
-    if codes.len() == 1 {
+    if g.forms.len() == 1 {
         let _ = writeln!(
             out,
             "impl From<{name}> for FormData {{\n    fn from(form: {name}) -> Self {{\n        form.into_data({name}Code::{name})\n    }}\n}}\n"

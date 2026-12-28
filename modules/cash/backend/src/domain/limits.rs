@@ -27,10 +27,11 @@
 //! and in the closing step `cash.control`. [`crate::queries::limits`] reads the documents; this
 //! file holds the rules.
 
+use module_sdk_ledger::kernel;
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::advance_report::model::{
     AdvanceReportHeader, AdvanceReportTables, ExpenseLine,
@@ -158,7 +159,7 @@ pub fn advance_report_payments(doc: &Document) -> Result<Vec<Payment>> {
 /// dividends: a card without its kind (only data stored before the field was required) or with a
 /// value outside the list is an error that names the card, never a business by default.
 pub fn is_individual(counterparty: &CatalogItem) -> Result<bool> {
-    use engine::accounting::catalogs::{CounterpartyData, CounterpartyKind, NonresidentKind};
+    use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind, NonresidentKind};
     let f = CounterpartyData::F;
     let named = |e| crate::documents::common::in_card("контрагента", &counterparty.name, e);
     let kind = counterparty
@@ -238,12 +239,17 @@ mod tests {
     /// the card, not a business with the limit of 10 000 (as in `mod-finance` `kind_of_card`).
     #[test]
     fn the_kind_of_the_card_is_read_strictly() {
-        use engine::accounting::catalogs::{CounterpartyData, CounterpartyKind, NonresidentKind};
-        use engine::typed::Kind as _;
+        use module_sdk_ledger::core_catalogs::{
+            CounterpartyData, CounterpartyKind, NonresidentKind,
+        };
+        use module_sdk_ledger::typed::Kind as _;
         let f = CounterpartyData::F;
         let card = |data: Row| CatalogItem {
             data,
-            ..CatalogItem::new(engine::kinds::Counterparty::CODE, "Петренко П. П.")
+            ..CatalogItem::new(
+                module_sdk_ledger::kinds::Counterparty::CODE,
+                "Петренко П. П.",
+            )
         };
         let of = |kind: CounterpartyKind, nr: Option<NonresidentKind>| {
             let mut data = Row::new();

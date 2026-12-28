@@ -13,22 +13,26 @@
 //! and in tax accounting (groups of ПКУ п. 138.3.4), the total in words, the conclusion and the
 //! signatures of the commission, of the person who accepted the object and of the chief accountant.
 
-use engine::prelude::*;
-use print::data::{self, Align, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
-use engine::assets::FixedAssetData;
-use engine::typed::FieldSet;
-use print::data::{PersonLine, Signature};
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::print::data::{PersonLine, Signature};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::COMMISSIONING;
 use crate::documents::asset_commissioning::{CommissioningHeader, CommissioningTables};
+use crate::domain::method::MnmaMethod;
 use crate::model::catalogs::fixed_asset::DepreciationFields;
 use crate::model::groups::{self, GroupKind};
 use crate::print::common::{
-    ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, account_of, approve,
-    commission_signatures, expect_document, method_text, na_form_ref, number_or_blank,
+    ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, account_of, approve, basis_title,
+    commission_signatures, expect_document, method_text, na_form_ref, number_or_blank, printed,
     tax_method_text,
 };
 
@@ -38,7 +42,7 @@ use crate::print::common::{
 struct Na1Data {
     frame: Value,
     form_ref: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     date: String,
     what: &'static str,
@@ -84,6 +88,80 @@ pub(crate) fn is_intangible(account: &str) -> bool {
 /// нематеріальних активів» (НА-1).
 pub struct Na1;
 
+/// An object of a row with the cost of the row and the data of its card.
+struct Line {
+    index: usize,
+    obj: Obj,
+    cost: Amount,
+    card_data: Row,
+}
+
+/// The act of one object: its table, its description and the terms of the depreciation.
+fn act(line: &Line, number: String, mnma: MnmaMethod) -> Result<Na1Act> {
+    let mut t = Table::new(vec![
+        Col::fixed("№ з/п", 10, Align::Center),
+        Col::text("Найменування об'єкта права інтелектуальної власності", 1),
+        Col::fixed("Інвентарний номер", 22, Align::Center),
+        Col::fixed("Рахунок, субрахунок", 20, Align::Center),
+        Col::fixed("Первісна вартість, грн", 26, Align::Right),
+    ])
+    .size(75)
+    .numbers();
+    t.row(vec![
+        (line.index + 1).to_string(),
+        line.obj.name.clone(),
+        line.obj.inventory.clone(),
+        line.obj.account.clone(),
+        format::amount(line.cost),
+    ]);
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    let core = FixedAssetData::read_draft(&line.card_data).strict()?;
+    let legal = DepreciationFields::read_draft(&line.card_data)
+        .strict()?
+        .legal_term_months;
+    let legal = legal
+        .map(|m| format!("{m} міс."))
+        .unwrap_or_else(|| "не встановлено".to_string());
+    let mut terms = vec![
+        // saturate: a blank text field of a draft prints blank, to be filled in by hand
+        term("Опис об'єкта", core.description.unwrap_or_default().trim()),
+        term("Строк дії права за правовстановлюючим документом", legal),
+    ];
+    if let Some(card) = &line.obj.card {
+        terms.push(term(
+            "Метод амортизації (НП(С)БО 8)",
+            method_text(card, mnma),
+        ));
+        terms.push(term(
+            "Строк корисного використання, міс.",
+            card.life.to_string(),
+        ));
+        terms.push(term(
+            "Ліквідаційна вартість, грн",
+            format::amount(card.residual),
+        ));
+        terms.push(term(
+            "Група (п. 138.3.4 Податкового кодексу України)",
+            card.tax_group.label,
+        ));
+        terms.push(term(
+            "Метод амортизації (податковий облік)",
+            tax_method_text(card, mnma),
+        ));
+        terms.push(term(
+            "Строк корисного використання (податковий облік), міс.",
+            card.tax_life.to_string(),
+        ));
+    }
+    Ok(Na1Act {
+        number,
+        objects: t,
+        terms,
+        totals: [["Первісна вартість".into(), format::amount(line.cost)]],
+        words: words::words_uah(line.cost),
+    })
+}
+
 impl PrintForm for Na1 {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(NA1, LABEL).document(COMMISSIONING)
@@ -113,15 +191,11 @@ impl PrintForm for Na1 {
             None => String::new(),
         };
         // Reads the name from the person card and the position on the date of commissioning.
-        let responsible = engine::people::signatory_of(ctx, h.responsible, doc.date)?;
-        let based_on = match doc.based_on {
-            // saturate: a document without a title (deleted) shows blank
-            Some(b) => ctx.document_title(&b)?.unwrap_or_default(),
-            None => String::new(),
-        };
+        let responsible = module_sdk_ledger::people::signatory_of(ctx, h.responsible, doc.date)?;
+        let based_on = basis_title(ctx, doc)?;
         let date = format::date(doc.date);
         let number = number_or_blank(doc);
-        let mut objects: Vec<(usize, Obj, Amount, Row)> = Vec::new();
+        let mut objects: Vec<Line> = Vec::new();
         let rows = doc.table_draft(CommissioningTables::F.assets).strict()?;
         for (index, row) in rows.into_iter().enumerate() {
             let Some(asset) = row.asset else {
@@ -132,78 +206,22 @@ impl PrintForm for Na1 {
             if !is_intangible(&obj.account) {
                 continue;
             }
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            objects.push((index, obj, row.cost.unwrap_or(Amount::ZERO), item.data));
+            objects.push(Line {
+                index,
+                obj,
+                cost: printed(row.cost),
+                card_data: item.data,
+            });
         }
         let several = objects.len() > 1;
         let mut acts = Vec::with_capacity(objects.len());
-        for (n, (index, obj, cost, card_data)) in objects.iter().enumerate() {
-            let mut t = Table::new(vec![
-                Col::fixed("№ з/п", 10, Align::Center),
-                Col::text("Найменування об'єкта права інтелектуальної власності", 1),
-                Col::fixed("Інвентарний номер", 22, Align::Center),
-                Col::fixed("Рахунок, субрахунок", 20, Align::Center),
-                Col::fixed("Первісна вартість, грн", 26, Align::Right),
-            ])
-            .size(75)
-            .numbers();
-            t.row(vec![
-                (index + 1).to_string(),
-                obj.name.clone(),
-                obj.inventory.clone(),
-                obj.account.clone(),
-                format::amount(*cost),
-            ]);
-            t.fit_width(data::PORTRAIT_WIDTH_MM);
-            let core = FixedAssetData::read_draft(card_data).strict()?;
-            let legal = DepreciationFields::read_draft(card_data)
-                .strict()?
-                .legal_term_months;
-            let legal = legal
-                .map(|m| format!("{m} міс."))
-                .unwrap_or_else(|| "не встановлено".to_string());
-            let mut terms = vec![
-                // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                term("Опис об'єкта", core.description.unwrap_or_default().trim()),
-                term("Строк дії права за правовстановлюючим документом", legal),
-            ];
-            if let Some(card) = &obj.card {
-                terms.push(term(
-                    "Метод амортизації (НП(С)БО 8)",
-                    method_text(card, mnma),
-                ));
-                terms.push(term(
-                    "Строк корисного використання, міс.",
-                    card.life.to_string(),
-                ));
-                terms.push(term(
-                    "Ліквідаційна вартість, грн",
-                    format::amount(card.residual),
-                ));
-                terms.push(term(
-                    "Група (п. 138.3.4 Податкового кодексу України)",
-                    card.tax_group.label,
-                ));
-                terms.push(term(
-                    "Метод амортизації (податковий облік)",
-                    tax_method_text(card, mnma),
-                ));
-                terms.push(term(
-                    "Строк корисного використання (податковий облік), міс.",
-                    card.tax_life.to_string(),
-                ));
-            }
-            acts.push(Na1Act {
-                number: if several && !number.is_empty() {
-                    format!("{number}/{}", n + 1)
-                } else {
-                    number.clone()
-                },
-                objects: t,
-                terms,
-                totals: [["Первісна вартість".into(), format::amount(*cost)]],
-                words: words::words_uah(*cost),
-            });
+        for (n, line) in objects.iter().enumerate() {
+            let act_number = if several && !number.is_empty() {
+                format!("{number}/{}", n + 1)
+            } else {
+                number.clone()
+            };
+            acts.push(act(line, act_number, mnma)?);
         }
         let data = Na1Data {
             frame: data::document_frame(ctx, doc, TITLE),
@@ -232,12 +250,7 @@ impl PrintForm for Na1 {
                 .with_note("(матеріально відповідальна особа)")
                 .to_json()],
             accounting_note: "Відмітка бухгалтерії: інвентарну картку обліку об'єкта (форма № НА-2) відкрито.",
-            chief_accountant: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            chief_accountant: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

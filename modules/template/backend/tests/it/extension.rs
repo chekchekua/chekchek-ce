@@ -2,13 +2,13 @@
 //! counterparty card at its anchor, fills them before the checks, blocks only on its own fields and
 //! gives their states to the form, and the application registry records who extends what.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{fields, world};
 
 /// The fields of the counterparty card, in order.
-fn card_fields(t: &engine::testing::TestApp) -> Vec<String> {
+fn card_fields(t: &module_sdk_ledger::testing::TestApp) -> Vec<String> {
     t.app
         .catalog_meta("counterparty")
         .expect("the counterparty")

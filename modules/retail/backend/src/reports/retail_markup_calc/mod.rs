@@ -7,17 +7,18 @@ pub mod print {
     pub mod retail_markup_note;
 }
 
-use engine::acc;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{DocFields, FieldSet, ReportParams};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{DocFields, FieldSet, ReportParams};
 
 use super::{
     GOODS_REPORT, SALES_ANALYSIS, StoreMonthParams, account_card, store_params, stores_of, sub,
 };
 use crate::domain::markup::MarkupRate;
-use crate::model::policy::PercentRounding;
-use crate::model::policy::RetailPolicy;
+use crate::model::catalogs::Store;
+use crate::model::policy::{PercentRounding, RetailPolicy};
+use crate::model::scope::Scope;
 use crate::queries::markup::own_entries;
 use crate::queries::month_markup::{MarkupRow, markup_row, store_scopes};
 
@@ -110,6 +111,118 @@ fn markup_report_row(
     row
 }
 
+impl MarkupTotals {
+    fn of(total: &MarkupRow) -> MarkupTotals {
+        MarkupTotals {
+            stock_start: Some(total.stock_start),
+            markup_start: Some(total.markup_start),
+            stock_in: Some(total.stock_in),
+            markup_in: Some(total.markup_in),
+            stock_other: Some(total.stock_other),
+            markup_other: Some(total.markup_other),
+            realized: Some(total.realized),
+            stock_end: Some(total.stock_end),
+            written_off: Some(total.written_off),
+            cost: Some(total.realized - total.written_off),
+            markup_end: Some(total.markup - total.written_off),
+        }
+    }
+}
+
+/// What the cells of a store open: a column and its drill.
+type Drills = [(&'static ColumnKey<Amount>, Drill); 8];
+
+fn drills_of(org: &Id, period: Period, store: &Store) -> Drills {
+    let (from, to) = (period.first_day(), period.last_day());
+    let card282 = account_card(
+        org,
+        from,
+        to,
+        acc::GOODS_IN_RETAIL.code(),
+        sub(2, &store.warehouse),
+    );
+    let card285 = account_card(
+        org,
+        from,
+        to,
+        acc::TRADE_MARKUP.code(),
+        sub(1, &store.warehouse),
+    );
+    let sales = Drill::report(SALES_ANALYSIS, store_params(org, from, to, store));
+    [
+        (&STOCK_START, card282.clone()),
+        (&STOCK_END, card282.clone()),
+        (
+            &STOCK_IN,
+            Drill::report(GOODS_REPORT, store_params(org, from, to, store)),
+        ),
+        (&MARKUP_START, card285.clone()),
+        (&MARKUP_IN, card285.clone()),
+        (&MARKUP_OTHER, card285.clone()),
+        (&WRITTEN_OFF, card285.clone()),
+        (&REALIZED, sales),
+    ]
+}
+
+/// The calculation of one store.
+struct Calculation<'a> {
+    ctx: &'a ReadCtx<'a>,
+    org: &'a Id,
+    policy: &'a RetailPolicy,
+    period: Period,
+    own: &'a [StoredGlEntry],
+    store: &'a Store,
+    drills: &'a Drills,
+}
+
+impl Calculation<'_> {
+    fn of_scope(&self, scope: &Scope) -> Result<MarkupRow> {
+        markup_row(
+            self.ctx,
+            self.org,
+            scope,
+            self.policy,
+            self.period,
+            self.own,
+        )
+    }
+
+    /// The row of the store, with its items if the markup is kept by items, and its sums.
+    fn store_row(&self) -> Result<(ReportRow, MarkupRow)> {
+        let name = self.store.name.clone();
+        let scopes = store_scopes(self.ctx, self.org, self.store, self.policy, self.period)?;
+        if let [scope] = scopes.as_slice()
+            && scope.item.is_none()
+        {
+            let sum = self.of_scope(scope)?;
+            return Ok((markup_report_row(0, name, &sum, self.drills), sum));
+        }
+
+        let mut sum = MarkupRow::default();
+        let mut items = Vec::new();
+        for scope in &scopes {
+            let row = self.of_scope(scope)?;
+            sum.add(&row);
+            // saturate: a scope of the store (not of an item) gets a blank name
+            let item = scope.item.map(|i| i.to_string()).unwrap_or_default();
+            items.push(markup_report_row(
+                1,
+                self.ctx.repr(&item)?,
+                &row,
+                self.drills,
+            ));
+        }
+        // The percentage of the store is unrounded (the rows of its items carry their own).
+        sum.rate = MarkupRate::of(
+            sum.markup,
+            sum.realized + sum.stock_end,
+            PercentRounding::None,
+        );
+        let group = markup_report_row(0, name, &sum, self.drills).style(RowStyle::Group);
+        Ok((items.into_iter().fold(group, ReportRow::child), sum))
+    }
+}
+
 impl Report for MarkupCalc {
     fn meta(&self) -> ReportMeta {
         ReportMeta::of(
@@ -129,7 +242,7 @@ impl Report for MarkupCalc {
             "Розрахунок середнього відсотка торгової націнки",
             format!(
                 "за {} (НП(С)БО 9 «Запаси», п. 22)",
-                ::print::format::period(period)
+                ::module_sdk_ledger::print::format::period(period)
             ),
             vec![
                 NAME.column("Магазин (товар)"),
@@ -148,85 +261,25 @@ impl Report for MarkupCalc {
                 STATUS.column("Стан"),
             ],
         );
-        let (from, to) = (period.first_day(), period.last_day());
         let mut total = MarkupRow::default();
         for store in stores_of(ctx, &org, p.store)?
             .into_iter()
             .filter(|s| s.at_sale_prices)
         {
-            let card282 = account_card(
-                &org,
-                from,
-                to,
-                acc::GOODS_IN_RETAIL.code(),
-                sub(2, &store.warehouse),
-            );
-            let card285 = account_card(
-                &org,
-                from,
-                to,
-                acc::TRADE_MARKUP.code(),
-                sub(1, &store.warehouse),
-            );
-            let sales = Drill::report(SALES_ANALYSIS, store_params(&org, from, to, &store));
-            let drills = [
-                (&STOCK_START, card282.clone()),
-                (&STOCK_END, card282.clone()),
-                (
-                    &STOCK_IN,
-                    Drill::report(GOODS_REPORT, store_params(&org, from, to, &store)),
-                ),
-                (&MARKUP_START, card285.clone()),
-                (&MARKUP_IN, card285.clone()),
-                (&MARKUP_OTHER, card285.clone()),
-                (&WRITTEN_OFF, card285.clone()),
-                (&REALIZED, sales),
-            ];
-            let scopes = store_scopes(ctx, &org, &store, &policy, period)?;
-            if scopes.len() == 1 && scopes[0].item.is_none() {
-                let row = markup_row(ctx, &org, &scopes[0], &policy, period, &own)?;
-                total.add(&row);
-                r.rows
-                    .push(markup_report_row(0, store.name.clone(), &row, &drills));
-            } else {
-                let mut store_total = MarkupRow::default();
-                let mut children = Vec::new();
-                for scope in scopes {
-                    let row = markup_row(ctx, &org, &scope, &policy, period, &own)?;
-                    store_total.add(&row);
-                    // saturate: a scope of the store (not of an item) gets a blank name
-                    let name = ctx.repr(&scope.item.map(|i| i.to_string()).unwrap_or_default())?;
-                    children.push(markup_report_row(1, name, &row, &drills));
-                }
-                // The percentage of the store is unrounded (the rows of its items carry their own).
-                store_total.rate = MarkupRate::of(
-                    store_total.markup,
-                    store_total.realized + store_total.stock_end,
-                    PercentRounding::None,
-                );
-                total.add(&store_total);
-                let mut group = markup_report_row(0, store.name.clone(), &store_total, &drills)
-                    .style(RowStyle::Group);
-                for c in children {
-                    group = group.child(c);
-                }
-                r.rows.push(group);
-            }
+            let calculation = Calculation {
+                ctx,
+                org: &org,
+                policy: &policy,
+                period,
+                own: &own,
+                store: &store,
+                drills: &drills_of(&org, period, &store),
+            };
+            let (row, sum) = calculation.store_row()?;
+            total.add(&sum);
+            r.rows.push(row);
         }
-        MarkupTotals {
-            stock_start: Some(total.stock_start),
-            markup_start: Some(total.markup_start),
-            stock_in: Some(total.stock_in),
-            markup_in: Some(total.markup_in),
-            stock_other: Some(total.stock_other),
-            markup_other: Some(total.markup_other),
-            realized: Some(total.realized),
-            stock_end: Some(total.stock_end),
-            written_off: Some(total.written_off),
-            cost: Some(total.realized - total.written_off),
-            markup_end: Some(total.markup - total.written_off),
-        }
-        .write(&mut r.totals);
+        MarkupTotals::of(&total).write(&mut r.totals);
         Ok(r)
     }
 }

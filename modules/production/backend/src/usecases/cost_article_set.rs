@@ -3,14 +3,14 @@
 //! module's extension; written through the catalog API, so every change is a version of the card).
 //! It reports all errors together and writes nothing if there is any.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::{Access, DryRun};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, DryRun};
 
 use super::ARTICLES_SET;
 use crate::model::articles::{ArticleChange, Behavior, CostArticle, Element, set};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ArticlesSetInput {
         items: ["required", {"list_of_objects": {
@@ -45,7 +45,7 @@ impl Command for CostArticleSet {
     type Output = Vec<Id>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(&self, input: ArticlesSetInput, ctx: &mut WriteCtx<'_>) -> Result<Vec<Id>> {

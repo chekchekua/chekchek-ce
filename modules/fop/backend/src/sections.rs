@@ -3,15 +3,15 @@
 //! the declarations) and the module's part of the core role «Податковий бухгалтер»: that panel and
 //! its reports.
 
-use engine::access::{Grant, Grants, Level, Part, Perm, ProcAction, roles};
-use engine::accounting::sections::Section;
-use engine::app::Menu;
-use engine::sections::Action;
-use engine::{ModuleBuilder, ProcessorMeta, Visibility};
+use module_sdk_ledger::access::{Grant, Grants, Level, Part, Perm, ProcAction, roles};
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::Action;
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::{ModuleBuilder, ProcessorMeta, Visibility};
 
 use crate::documents::fop_declaration::model::{FopDeclaration, LegalDeclaration};
 use crate::documents::fop_income_entry::IncomeEntry;
-use crate::model::visibility::{for_fop, for_legal_single, for_single_tax};
+use crate::model::visibility::{for_fop_single_tax, for_legal_single, for_payers};
 
 /// The panel of a ФОП («Панель ФОП»).
 pub(crate) const FOP_PANEL: &str = "fop.panelScreen";
@@ -44,7 +44,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // Shows the program settings of the module (the thresholds of the income limit warnings) to
     // whoever sees the panel.
     m.menu(Menu::processor(
-        engine::settings::screen(m.id(), main, 900)
+        module_sdk_ledger::settings::screen(m.id(), main, 900)
             .visible(Visibility::any([Visibility::fop(), single_tax_entity()])),
     ));
     m.contribute::<Grants>(TAX_ACCOUNTANT_PART);
@@ -60,13 +60,13 @@ fn actions() -> Vec<Action> {
     vec![
         Action::create::<FopDeclaration>(Section::Reporting, 4)
             .hint("заповнюється з даних обліку")
-            .visible(for_fop()),
+            .visible(for_fop_single_tax()),
         Action::create::<LegalDeclaration>(Section::Reporting, 5)
             .hint("заповнюється з даних обліку")
             .visible(for_legal_single()),
         Action::create::<IncomeEntry>(Section::Reporting, 6)
             .hint("дохід, що не пройшов через банк чи касу")
-            .visible(for_single_tax()),
+            .visible(for_payers()),
     ]
 }
 

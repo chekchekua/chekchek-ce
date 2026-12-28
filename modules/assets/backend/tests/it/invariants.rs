@@ -4,7 +4,7 @@
 //! disposal clears every balance of the asset.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use proptest::prelude::*;
 
 fn method_strategy() -> impl Strategy<Value = (&'static str, u32)> {

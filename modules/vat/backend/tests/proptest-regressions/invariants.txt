@@ -9,3 +9,4 @@ cc c27b2c3efaf47de397125008c787a52eb558bff50806ed71aec7b3bb37f1a77a # shrinks to
 cc 2c964571408db3ed5130eedebd8904bbb2158c8b2e1c6938c1d1dd83aa816638 # shrinks to ops = [Pay(82561), Sale(1, 8871, None), Sale(4, 35324, None), Pay(192709)]
 cc c462881807d9ce696d90337c44841ed893b22cdde9f5862ec700d3fc1b670ee3 # shrinks to ops = [Sale(1, 100, None), Return(25)]
 cc 43eeb5776633b8b9626befd13e7393ee0a7dd0217f45e919832a99b852e781eb # shrinks to ops = [Pay(100), Refund(5)]
+cc 7f4050fd109790a73b0ab51624782a16a96a0af0669db72ef016925617d14c5d # shrinks to ops = [Pay(8746), Sale(1, 100, Some((1, 201))), Refund(899), Return(976)]

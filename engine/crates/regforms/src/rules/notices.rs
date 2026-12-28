@@ -80,21 +80,21 @@ engine::notices! {
             fix: Fix::Informational,
         },
         /// The card of a legal entity names the chief accountant but not their РНОКПП. `HKBUH` is
-        /// optional in the XSD, so the form is built without it, although the chief accountant
-        /// signs the return with the РНОКПП (`autofill.rs`).
+        /// optional in the XSD, because a director may keep the books, so only the program sees that
+        /// a mandatory detail of the return is missing (`autofill.rs`).
         AccountantRnokppMissing = "regforms.accountant_rnokpp_missing" => NoticeSpec {
             label: "Не заповнено РНОКПП головного бухгалтера",
-            kind: NoticeKind::Warning,
+            kind: NoticeKind::Error,
             condition: "У картці юридичної особи вказано головного бухгалтера, а його РНОКПП не \
                         заповнено, і форма має поле РНОКПП головного бухгалтера",
             norm: NoticeNorm::law(
-                "Наказ Мінфіну від 28.01.2016 № 21",
-                "форма декларації з ПДВ: підписи керівника й головного бухгалтера з РНОКПП",
+                "Податковий кодекс України",
+                "п. 48.3 (реєстраційні номери облікових карток посадових осіб), 48.5.1, 48.7",
             ),
             fix: Fix::field(
                 "organization",
                 "accountantRnokpp",
-                "Заповніть РНОКПП головного бухгалтера в картці організації",
+                "Заповніть РНОКПП головного бухгалтера в картці організації. Якщо облік веде керівник чи стороння фірма, приберіть бухгалтера з картки",
             ),
         },
         /// The official form was changed but its XSD is not published yet: the file is built with

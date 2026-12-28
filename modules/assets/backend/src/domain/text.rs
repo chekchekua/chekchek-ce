@@ -1,6 +1,6 @@
 //! Amounts in the messages of the module (diagnostics, errors, warnings).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Formats an amount for messages: `36 000,00 грн`.
 pub fn fmt_uah(a: Amount) -> String {

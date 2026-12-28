@@ -2,8 +2,8 @@
 //! file `norms/finance.yaml`. The ПДФО rates on dividends are declared next to the code that reads
 //! them (`crate::queries::dividends`).
 
-use engine::norms::keys::{Norm, NormSwitch, def};
-use engine::norms::{NormDef, NormGroup, NormKind::Integer as KI, in_group};
+use module_sdk_ledger::norms::keys::{Norm, NormSwitch, def};
+use module_sdk_ledger::norms::{NormDef, NormGroup, NormKind::Integer as KI, in_group};
 
 /// The upper bound, in months, of the «до одного року» band in the finance lease disclosure
 /// (НП(С)БО 14 розд. V п. 1 пп. 2).

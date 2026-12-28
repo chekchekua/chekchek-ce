@@ -25,10 +25,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::calendar::NormCalendar;
-use engine::fx::{fresh_rate_since, rate_on};
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::fx::{fresh_rate_since, rate_on};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 use crate::documents::currency_purchase::model::{CurrencyPurchase, CurrencyPurchaseHeader};
 use crate::documents::currency_sale::model::{CurrencySale, CurrencySaleHeader};
@@ -56,7 +56,7 @@ pub fn rates_not_entered(read: &ReadCtx<'_>, org: &Id, today: Date) -> Result<Ve
     // The foreign holders of the organization, by id, with their balances at the end of today.
     let mut foreign: BTreeMap<Id, String> = BTreeMap::new();
     for b in super::balances(read, org, today)? {
-        if !engine::fx::is_foreign(&b.currency) {
+        if !module_sdk_ledger::fx::is_foreign(&b.currency) {
             continue;
         }
         if !b.cur_amount.is_zero() {

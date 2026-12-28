@@ -5,7 +5,7 @@ import 'slot.dart';
 
 /// The client part of one backend module: its screens and what it adds to the
 /// slots of the generic screens. It is declared in its feature folder
-/// (`features/<x>/<x>_module.dart`); only `lib/modules.dart` names it, and
+/// (`features/<x>/<x>_module.dart`); only `edition/client/lib/modules.dart` names it, and
 /// `runOblik` (`bootstrap.dart`) passes the list from its entry point to
 /// [clientModulesProvider] (`core/modules/active_modules.dart`).
 ///

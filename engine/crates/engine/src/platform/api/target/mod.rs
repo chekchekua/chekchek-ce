@@ -151,6 +151,8 @@ pub enum Target {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entity_id: Option<String>,
     },
+    /// The card of a connected external service («Під'єднані сервіси»).
+    Service { code: String },
 }
 
 /// The state of the documents a journal shows (`doc.list {status}`): the codes of
@@ -243,6 +245,7 @@ pub enum Kind {
     Settings,
     HelpPage,
     AuditJournal,
+    Service,
 }
 
 /// The rule for the value of a target field.
@@ -387,7 +390,7 @@ const fn of_tab(name: &'static str, rule: Rule, tab: &'static str, d: &'static s
 
 impl Kind {
     /// All kinds, in schema order.
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Dashboard,
         Kind::DocumentJournal,
         Kind::Document,
@@ -404,6 +407,7 @@ impl Kind {
         Kind::Settings,
         Kind::HelpPage,
         Kind::AuditJournal,
+        Kind::Service,
     ];
 
     /// The value of `kind`.
@@ -425,6 +429,7 @@ impl Kind {
             Kind::Settings => "SETTINGS",
             Kind::HelpPage => "HELP_PAGE",
             Kind::AuditJournal => "AUDIT_JOURNAL",
+            Kind::Service => "SERVICE",
         }
     }
 
@@ -454,6 +459,7 @@ impl Kind {
             Kind::Settings => "Вкладка налаштувань: опція політики, норма, налаштування програми",
             Kind::HelpPage => "Сторінка довідки «Можливості програми» з якорем",
             Kind::AuditJournal => "Журнал змін з фільтром",
+            Kind::Service => "Картка під'єднаного сервісу",
         }
     }
 
@@ -631,6 +637,9 @@ impl Kind {
                         opt("anchor", Rule::Anchor, "Якір заголовка на сторінці"),
                     ]
                 }
+            }
+            Kind::Service => {
+                const { &[req("code", Rule::Code, "Код сервісу (ext.service.list)")] }
             }
             Kind::AuditJournal => {
                 const {
@@ -843,6 +852,7 @@ impl Target {
             Target::Settings(_) => Kind::Settings,
             Target::HelpPage { .. } => Kind::HelpPage,
             Target::AuditJournal { .. } => Kind::AuditJournal,
+            Target::Service { .. } => Kind::Service,
         }
     }
 
@@ -1269,6 +1279,7 @@ pub(crate) mod tests {
                 entity: Some("DOCUMENT".into()),
                 entity_id: Some(ID.into()),
             }],
+            Kind::Service => vec![Target::Service { code: "crm".into() }],
         }
     }
 

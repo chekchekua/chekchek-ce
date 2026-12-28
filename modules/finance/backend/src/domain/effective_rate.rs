@@ -7,7 +7,7 @@
 //! `(1 + i)^n` for `n` days. A monthly schedule under 30/360 has the monthly rate `(1 + i)^30 − 1`
 //! (1,550216 % for the principal at the end of the term, 1,591358 % for equal parts).
 
-use kernel::{Amount, Exact};
+use module_sdk_ledger::kernel::{Amount, Exact};
 
 /// A whole number as an exact value.
 fn whole(n: i64) -> Exact {
@@ -82,7 +82,8 @@ pub fn daily_rate(flows: &[Flow], target: Amount) -> Option<Exact> {
 mod tests {
     use super::*;
     use crate::domain::test_util::a;
-    use kernel::Rounding;
+    use module_sdk_ledger::kernel;
+    use module_sdk_ledger::kernel::Rounding;
 
     /// 240 000,00 for 24 months at 18 % (30/360, 3 600,00 a month) with a fee of 2 400,00: the
     /// liability starts at 237 600,00.

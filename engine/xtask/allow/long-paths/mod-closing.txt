@@ -1,0 +1,27 @@
+# The zone `mod-closing` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/closing/backend/src/closing/doubtful_debts_reserve.rs 3
+modules/closing/backend/src/closing/profit_tax.rs 11
+modules/closing/backend/src/documents/capital_withdrawal/mod.rs 7
+modules/closing/backend/src/documents/capital_withdrawal/print/capital_withdrawal_certificate.rs 3
+modules/closing/backend/src/documents/capital_withdrawal_return/mod.rs 1
+modules/closing/backend/src/documents/doubtful_debt_assessment/mod.rs 4
+modules/closing/backend/src/model/policy.rs 2
+modules/closing/backend/src/queries/capital_tax.rs 4
+modules/closing/backend/src/queries/capital_tax/dia.rs 1
+modules/closing/backend/src/queries/profit_tax_regime.rs 1
+modules/closing/backend/src/queries/tax_losses.rs 1
+modules/closing/backend/src/regforms/j0100130.rs 25
+modules/closing/backend/src/regforms/j0100130_dia.rs 3
+modules/closing/backend/src/regforms/j0100130_periods.rs 3
+modules/closing/backend/src/regforms/j0110630.rs 1
+modules/closing/backend/src/regforms/j0111630.rs 3
+modules/closing/backend/src/reports/closing_journal.rs 2
+modules/closing/backend/src/reports/profit_tax_declaration/mod.rs 10
+modules/closing/backend/src/reports/profit_tax_declaration/print/profit_tax_print.rs 2
+modules/closing/backend/src/reports/vat_declaration/print/vat_declaration_print.rs 1
+modules/closing/backend/src/rules/dividends_capital_tax.rs 1
+modules/closing/backend/src/rules/doubtful_reserve.rs 1
+modules/closing/backend/src/setup/demo.rs 2
+modules/closing/backend/src/setup/mod.rs 1

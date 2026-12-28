@@ -8,6 +8,17 @@ pub mod catalogs {
     pub mod tck;
     pub mod time_code;
     pub mod work_schedule;
+
+    use module_sdk_ledger::prelude::*;
+
+    /// The rows of a table of a card; a card without the table has none.
+    pub(crate) fn table_rows<'a>(card: &'a Row, table: &str) -> impl Iterator<Item = &'a Row> {
+        card.get(table)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+    }
 }
 pub mod choice;
 pub mod norms;
@@ -16,7 +27,7 @@ pub mod policy;
 pub mod roles;
 pub mod work_rate;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 use serde_json::{Map, Value};
 
 /// A stored body (the `data` of a card or the value of a record) with its keys written one by one
@@ -39,7 +50,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     // value.
     m.norms(norms::keys::DEFS);
     // Their built-in versions: the data file of the area, compiled in.
-    m.norm_data(engine::norm_data!("norms/hr.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/hr.yaml"));
     policy::register(m);
     crate::hr::extensions::register_cards(m);
     catalogs::tck::register(m);

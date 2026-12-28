@@ -2,9 +2,12 @@
 //! deadlines are in п. 296.3): І квартал, півріччя, три квартали, рік, with their codes, ends,
 //! labels and previous period.
 
-use engine::prelude::*;
-use engine::typed::FieldEnum;
-use kernel::{Month, TaxPeriod, Year};
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::kernel::TaxPeriodKind;
+use module_sdk_ledger::kernel::{Month, TaxPeriod, Year};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldEnum;
+use module_sdk_ledger::xml::ReportPeriod;
 
 /// Cumulative reporting period of the declaration (п. 294.1, п. 296.3 ПКУ): the field
 /// `periodType` of the declaration.
@@ -39,11 +42,11 @@ impl DeclPeriod {
     /// month, or a quarter other than the first).
     pub fn of_tax_period(p: TaxPeriod) -> Option<Self> {
         match p.kind() {
-            kernel::TaxPeriodKind::Quarter if p.quarter_number() == Some(1) => Some(DeclPeriod::Q1),
-            kernel::TaxPeriodKind::HalfYear => Some(DeclPeriod::H1),
-            kernel::TaxPeriodKind::NineMonths => Some(DeclPeriod::M9),
-            kernel::TaxPeriodKind::Year => Some(DeclPeriod::Year),
-            kernel::TaxPeriodKind::Month | kernel::TaxPeriodKind::Quarter => None,
+            TaxPeriodKind::Quarter if p.quarter_number() == Some(1) => Some(DeclPeriod::Q1),
+            TaxPeriodKind::HalfYear => Some(DeclPeriod::H1),
+            TaxPeriodKind::NineMonths => Some(DeclPeriod::M9),
+            TaxPeriodKind::Year => Some(DeclPeriod::Year),
+            TaxPeriodKind::Month | TaxPeriodKind::Quarter => None,
         }
     }
 
@@ -115,14 +118,12 @@ impl DeclPeriod {
         }
     }
 
-    pub fn report_period(self, year: Year) -> regforms::ReportPeriod {
+    pub fn report_period(self, year: Year) -> module_sdk_ledger::xml::ReportPeriod {
         match self {
-            DeclPeriod::Q1 => {
-                regforms::ReportPeriod::quarter_of(kernel::Period::from_parts(year, Month::MARCH))
-            }
-            DeclPeriod::H1 => regforms::ReportPeriod::half_year(year),
-            DeclPeriod::M9 => regforms::ReportPeriod::nine_months(year),
-            DeclPeriod::Year => regforms::ReportPeriod::year(year),
+            DeclPeriod::Q1 => ReportPeriod::quarter_of(Period::from_parts(year, Month::MARCH)),
+            DeclPeriod::H1 => ReportPeriod::half_year(year),
+            DeclPeriod::M9 => ReportPeriod::nine_months(year),
+            DeclPeriod::Year => ReportPeriod::year(year),
         }
     }
 }

@@ -29,10 +29,11 @@
           "basedOn": null,
           "comment": "",
           "header": {
+            "derivedValues": {
+              "period": "2026-03"
+            },
             "period": "2026-03",
-            "manualFields": [
-              "period"
-            ]
+            "partDays": true
           },
           "tables": {
             "accruals": [
@@ -51,7 +52,7 @@
                 "rowOrigin": {
                   "key": "$novak|$payroll.accrual_kind:salary|2026-03|2026-03-01|2026-03-31|",
                   "rule": "payroll.accrual_fill",
-                  "stamp": "9622878f40d84263"
+                  "stamp": "0123456789abcdef"
                 },
                 "employee$": "Новак Наталія Олегівна",
                 "kind$": "Оплата за окладом",
@@ -180,7 +181,7 @@
     },
     {
       "name": "Розрахунок зарплати відмовляє й називає лікарняний і працівника",
-      "description": "Сценарій «Зарплата відмовляє, коли відсотка лікарняного немає ні в документі, ні в картці», крок 3 «Розрахунок зарплати відмовляє й називає лікарняний і працівника»",
+      "description": "Сценарій «Зарплата відмовляє, коли відсотка лікарняного немає ні в документі, ні в картці», крок 5 «Розрахунок зарплати відмовляє й називає лікарняний і працівника»",
       "params": [
         {
           "name": "org",
@@ -200,7 +201,7 @@
       },
       "x-source": {
         "case": "payroll/absences/payroll-refuses-sick-without-percent",
-        "step": 3,
+        "step": 5,
         "implicit": false
       }
     },

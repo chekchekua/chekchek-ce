@@ -3,7 +3,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
 import '../../core/ui/async_view/async_view.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import '../bases/bases_api.dart';
 import '../../core/modules/active_modules.dart';
 import 'auth_controller.dart';

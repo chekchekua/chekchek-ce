@@ -55,10 +55,15 @@ class AnalyticsBlocks {
   /// (`analytics.projects.project` → `analytics`), otherwise [name]. The server
   /// knows the block, not the fields of its types: the context of a choice
   /// (`choice.field`) names the block, and the type of the values is the
-  /// `subtype` of the list.
+  /// `subtype` of the list. A part an address declares (its account, the item of
+  /// expenses, the product) is known to the server by its own path and has
+  /// conditions of its own, so it keeps its name: under the name of the address
+  /// the list would offer everything, and the document would refuse it.
   static String fieldOfChoice(Iterable<FieldMeta> metaFields, String name) {
     for (final f in metaFields) {
-      if (isBlock(f) && name.startsWith('${f.name}.')) return f.name;
+      if (!isBlock(f) || !name.startsWith('${f.name}.')) continue;
+      final part = name.substring(f.name.length + 1);
+      return f.parts.any((p) => p.name == part) ? name : f.name;
     }
     return name;
   }
@@ -316,6 +321,7 @@ class AnalyticsBlocks {
           .valueField('${block.name}.${t.type}')
           .copyWith(
             readOnly: block.readOnly ? true : null,
+            visibleWhen: block.visibleWhen,
             label: named ? '${block.label}: ${t.label}' : null,
           ),
   ];
@@ -441,6 +447,9 @@ class AnalyticsBlocks {
       // the account: the server takes its value from elsewhere («Підрозділ» of
       // the wages comes from the personnel record).
       if (codes.contains(t.type) || hidden.contains(t.type)) continue;
+      // Wages reach the cost objects only through the allocation by hours: the
+      // server rejects a cost object in their address.
+      if (address.noCostObject && t.isCostObjectOn(account)) continue;
       final presence = t.presenceOn(account);
       if (presence == null || presence == Presence.forbidden) continue;
       out.add(

@@ -3,14 +3,14 @@
 //! line, the underpayment, the fine and its relief, the chain of periods or line 16.2, the interest
 //! forecast), a «звітна нова» return before the deadline, or nothing.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::vat_return::documents::vat_correction::{self as correction, Plan};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CorrectionPlanInput {
         org: ["required", "uuid"],
@@ -35,15 +35,19 @@ impl Query for CorrectionPlanGet {
     const LABELS: &'static [(&'static str, &'static str)] = LABELS;
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CorrectionPlanInput;
     type Output = Plan;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: CorrectionPlanInput, ctx: &engine::ReadCtx<'_>) -> Result<Plan> {
+    fn execute(
+        &self,
+        input: CorrectionPlanInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Plan> {
         super::require_org(ctx, &input.org)?;
         let date = input.date.map(|d| *d).unwrap_or_else(|| ctx.today());
         correction::plan(ctx, &input.org, *input.period, date, None)

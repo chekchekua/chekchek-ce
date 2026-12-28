@@ -6,16 +6,18 @@ pub mod print {
     pub mod indexation_order;
 }
 
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, Kind, Ref, TableId};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, Kind, Ref, TableId,
+};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Встановлення базового місяця індексації».
     pub IndexationBase = "payroll.indexation_base"
 );
 
-engine::typed_document!(IndexationBase => header = IndexationBaseHeader, tables = IndexationBaseTables);
+module_sdk_ledger::typed_document!(IndexationBase => header = IndexationBaseHeader, tables = IndexationBaseTables);
 
 pub const INDEXATION_DOC: &str = IndexationBase::CODE;
 
@@ -92,8 +94,8 @@ impl DocumentType for IndexationBaseType {
     }
 }
 
-/// Invariants of the base month of indexation (`engine::typed::DocInvariants`): at least one
-/// employee, a non-negative fixed amount, and every employee belongs to the organization. The
+/// Invariants of the base month of indexation (`module_sdk_ledger::typed::DocInvariants`): at least
+/// one employee, a non-negative fixed amount, and every employee belongs to the organization. The
 /// document is read as a draft: a malformed fixed amount or employee is reported as that field's
 /// error and stops the document's own checks.
 impl DocInvariants for IndexationBase {
@@ -101,7 +103,7 @@ impl DocInvariants for IndexationBase {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = IndexationBaseLine::F;

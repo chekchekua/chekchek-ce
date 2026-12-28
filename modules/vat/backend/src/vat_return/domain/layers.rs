@@ -24,7 +24,7 @@
 //!   row.
 
 use chrono::Datelike;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -33,6 +33,10 @@ use crate::vat_return::domain::tables::{TableRow, TableSpec};
 /// A conditional ІПН for the supplier of a nonresident's services (tax invoice of type 14): Порядок
 /// заповнення Д2 (unverified).
 pub const IPN_NONRESIDENT: &str = "500000000000";
+
+/// The conditional ІПН of the negative value from the adjustment of the liabilities by пп. «в»
+/// пп. 97.4 п. 97 підрозд. 2 розд. XX ПКУ (the footnote ** of table 1 of Д2, наказ № 400).
+pub const IPN_SPECIAL_EXPORT: &str = "300000000000";
 
 /// One row of table 1 of Д2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -69,6 +73,19 @@ pub const D2_TABLE: TableSpec = TableSpec {
 };
 
 impl Layer {
+    /// A layer of `amount` that nothing is taken from yet.
+    fn whole(origin: Period, ipn: String, drawn: Period, amount: Amount) -> Self {
+        Layer {
+            origin,
+            ipn,
+            drawn,
+            amount,
+            debt_offset: Amount::ZERO,
+            refund: Amount::ZERO,
+            carry: Amount::ZERO,
+        }
+    }
+
     pub fn row(&self) -> TableRow {
         TableRow {
             key: vec![
@@ -136,6 +153,42 @@ fn take_from_supplier(layers: &mut [Layer], ipn: &str, mut amount: Amount) -> Am
     amount
 }
 
+/// Adds the rows of line 16.2; returns what the decreases among them do not find in the layers of
+/// their supplier.
+fn add_routed(layers: &mut Vec<Layer>, routed: Vec<Layer>) -> Amount {
+    let mut not_found = Amount::ZERO;
+    for r in routed {
+        let a = if r.carry.is_zero() { r.amount } else { r.carry };
+        if a.is_negative() {
+            let rest = match layers.iter_mut().find(|x| x.key() == r.key()) {
+                Some(x) => {
+                    let t = (-a).min_of(x.amount.max_of(Amount::ZERO));
+                    x.amount -= t;
+                    -a - t
+                }
+                None => -a,
+            };
+            not_found += take_from_supplier(layers, &r.ipn, rest);
+        } else if a.is_positive() {
+            add_to(layers, Layer::whole(r.origin, r.ipn, r.drawn, a));
+        }
+    }
+    not_found
+}
+
+/// Fits the layers to line 19: the rows add up to it in whole hryvnias.
+fn fit_to(layers: &mut Vec<Layer>, negative: Amount, period: Period) {
+    let total: Amount = layers.iter().map(|l| l.amount).sum();
+    if super::lines::round(total) == negative {
+        return;
+    }
+    let diff = negative - total;
+    match layers.last_mut() {
+        Some(l) if (l.amount + diff).is_positive() => l.amount += diff,
+        Some(_) | None => layers.push(Layer::whole(period, String::new(), period, diff)),
+    }
+}
+
 /// The layers left after the liabilities (see the module documentation). `carried`: the layers of
 /// line 16.1 (their column 10); `routed`: the rows of line 16.2 (signed); `liabilities`: line 9
 /// with its kopecks (the exact sums of its lines, as the credit items are exact); `negative`: line
@@ -152,59 +205,15 @@ pub fn compute(
     let mut carried = carried;
     carried.sort_by_key(|l| l.origin);
     for l in carried {
-        add_to(
-            &mut layers,
-            Layer {
-                amount: l.carry,
-                debt_offset: Amount::ZERO,
-                refund: Amount::ZERO,
-                carry: Amount::ZERO,
-                ..l
-            },
-        );
+        add_to(&mut layers, Layer::whole(l.origin, l.ipn, l.drawn, l.carry));
     }
-    let mut absorb = liabilities;
-    for r in routed {
-        let a = if r.carry.is_zero() { r.amount } else { r.carry };
-        if a.is_negative() {
-            let rest = match layers.iter_mut().find(|x| x.key() == r.key()) {
-                Some(x) => {
-                    let t = (-a).min_of(x.amount.max_of(Amount::ZERO));
-                    x.amount -= t;
-                    -a - t
-                }
-                None => -a,
-            };
-            absorb += take_from_supplier(&mut layers, &r.ipn, rest);
-        } else if a.is_positive() {
-            add_to(
-                &mut layers,
-                Layer {
-                    amount: a,
-                    debt_offset: Amount::ZERO,
-                    refund: Amount::ZERO,
-                    carry: Amount::ZERO,
-                    ..r
-                },
-            );
-        }
-    }
+    let mut absorb = liabilities + add_routed(&mut layers, routed);
     for i in items {
         if i.vat.is_negative() {
             absorb += take_from_supplier(&mut layers, &i.ipn, -i.vat);
         } else {
-            add_to(
-                &mut layers,
-                Layer {
-                    origin: period,
-                    ipn: i.ipn.clone(),
-                    drawn: i.drawn,
-                    amount: i.vat,
-                    debt_offset: Amount::ZERO,
-                    refund: Amount::ZERO,
-                    carry: Amount::ZERO,
-                },
-            );
+            let layer = Layer::whole(period, i.ipn.clone(), i.drawn, i.vat);
+            add_to(&mut layers, layer);
         }
     }
     for l in layers.iter_mut() {
@@ -220,39 +229,13 @@ pub fn compute(
         // The liabilities are below zero: the rest is the period's negative value from the decrease
         // of the company's own liabilities. Column 4 is the payer's own ІПН (empty, see
         // [`file_ipn`]), column 5 the period of the adjustment (unverified).
-        add_to(
-            &mut layers,
-            Layer {
-                origin: period,
-                ipn: String::new(),
-                drawn: period,
-                amount: -absorb,
-                debt_offset: Amount::ZERO,
-                refund: Amount::ZERO,
-                carry: Amount::ZERO,
-            },
-        );
+        let own = Layer::whole(period, String::new(), period, -absorb);
+        add_to(&mut layers, own);
     }
     if !negative.is_positive() {
         return Vec::new();
     }
-    // The rows add up to line 19 in whole hryvnias.
-    let total: Amount = layers.iter().map(|l| l.amount).sum();
-    if super::lines::round(total) != negative {
-        let diff = negative - total;
-        match layers.last_mut() {
-            Some(l) if (l.amount + diff).is_positive() => l.amount += diff,
-            _ => layers.push(Layer {
-                origin: period,
-                ipn: String::new(),
-                drawn: period,
-                amount: diff,
-                debt_offset: Amount::ZERO,
-                refund: Amount::ZERO,
-                carry: Amount::ZERO,
-            }),
-        }
-    }
+    fit_to(&mut layers, negative, period);
     layers
 }
 
@@ -270,7 +253,7 @@ pub fn distribute(layers: &mut [Layer], debt_offset: Amount, refund: Amount) {
 
 /// Layers from the rows of filed Д2 files (summed by key).
 pub fn from_forms<'a>(
-    forms: impl IntoIterator<Item = &'a regforms::FormData>,
+    forms: impl IntoIterator<Item = &'a module_sdk_ledger::xml::FormData>,
 ) -> Result<Vec<Layer>> {
     let rows = crate::vat_return::domain::tables::merged_rows(forms, D2_TABLE)?;
     Ok(rows.iter().filter_map(Layer::from_row).collect())

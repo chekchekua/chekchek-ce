@@ -5,11 +5,12 @@
 //! schedule read their own inputs and call these functions (there is no ctx here).
 
 use crate::domain::method::MnmaMethod;
-use engine::prelude::*;
-use kernel::{BookCost, Exact, Percent, Rounding, TaxCost};
+use module_sdk_ledger::kernel::{BookCost, Exact, Percent, Rounding, TaxCost};
+use module_sdk_ledger::prelude::*;
 
-use crate::domain::estimates::{Base, PlanBases};
-use crate::domain::method::{Method, Plan, YearBasis};
+use crate::domain::accelerated::Acceleration;
+use crate::domain::estimates::{Base, PlanBases, ValueChange, YearStart};
+use crate::domain::method::{Method, Plan, RateObject, YearBasis};
 use crate::domain::term::Months;
 use crate::model::AssetCard;
 
@@ -69,6 +70,15 @@ impl Balances {
         self.book_value() + self.held_for_sale
     }
 
+    /// The balances as if the change `c` were not made.
+    fn without(&self, c: &ValueChange) -> Balances {
+        Balances {
+            cost: self.cost - c.cost,
+            accumulated: self.accumulated - c.accumulated,
+            ..*self
+        }
+    }
+
     /// Tax book value.
     pub fn tax_book_value(&self) -> Amount {
         self.tax_cost - self.tax_accumulated
@@ -89,9 +99,23 @@ impl Balances {
 /// commissioning instead (the second sentence): [`monthly_amounts`] depreciates the month of the
 /// commissioning by its output, with zero months of use.
 pub fn months_used(commissioned_on: Date, period: Period) -> u32 {
-    let start = Period::of(commissioned_on).next();
-    // saturate: a count before the start of the use is no months of use
-    u32::try_from(start.months_until(period) + 1).unwrap_or(0)
+    months_between(Period::of(commissioned_on).next(), period.next())
+}
+
+/// The card with the estimates of `period`: those of its history, and the tax ones of п. 43-1 while
+/// they apply.
+fn estimates_in(card: &AssetCard, period: Period, acceleration: Option<Acceleration>) -> AssetCard {
+    let card = card.for_period(period);
+    match acceleration {
+        Some(a) if a.applies(period) => a.of(card),
+        Some(_) | None => card,
+    }
+}
+
+/// Number of months from `start` to `end`, the latter not included; zero when `end` is earlier.
+pub fn months_between(start: Period, end: Period) -> u32 {
+    // saturate: a negative count means that `end` is before `start`, so there are no months
+    u32::try_from(start.months_until(end)).unwrap_or(0)
 }
 
 /// The accounting and tax depreciation of a month: zero before the first month of use and for the
@@ -108,7 +132,9 @@ pub fn months_used(commissioned_on: Date, period: Period) -> u32 {
 /// the rest of the useful life ([`after_opening`]). After a change of the estimates or an
 /// improvement ([`PlanBases`]) the plan continues from the carrying amount at the start of the base
 /// month over the rest of the useful life, so the change applies prospectively and the depreciation
-/// of earlier months is not recalculated (НП(С)БО 6 п. 6–8; П(С)БО 7 п. 14, 24, 26).
+/// of earlier months is not recalculated (НП(С)БО 6 п. 6–8; П(С)БО 7 п. 14, 24, 26). `before` holds
+/// the entries of the month itself; a revaluation or an impairment among them
+/// ([`PlanBases::changed`]) acts from the next month.
 pub fn monthly_amounts(
     card: &AssetCard,
     commissioned_on: Date,
@@ -118,7 +144,7 @@ pub fn monthly_amounts(
     basis: YearBasis,
     bases: &PlanBases,
 ) -> (u32, Amount, Amount) {
-    let card = card.for_period(period);
+    let card = estimates_in(card, period, bases.acceleration);
     // НП(С)БО 7 п. 29 абз. 4: a paused month is not depreciated, and the paused months before it
     // are not months of use (п. 4)
     if bases.paused {
@@ -133,124 +159,199 @@ pub fn monthly_amounts(
     if !started || card.fully_one_off() {
         return (months, Amount::ZERO, Amount::ZERO);
     }
-    let first = Period::of(commissioned_on).next();
-    let accounting = if card.accounting_one_off() {
+    let before = &before.without(&bases.changed);
+    let month = DepreciatedMonth {
+        card: &card,
+        period,
+        first: Period::of(commissioned_on).next(),
+        months,
+        output: cumulative_output,
+        before,
+        basis,
+        bases,
+    };
+    let accounting = month.accounting();
+    let tax = if card.no_tax_depreciation(commissioned_on, period) {
         Amount::ZERO
     } else {
-        match bases.accounting {
-            None => {
-                let plan = accounting_plan_of(&card, first, before, basis, bases);
-                match bases.opening {
-                    // The accumulated depreciation of the opening balances is not brought to the
-                    // plan by the first month.
-                    Some(o) => bases
-                        .year_start
-                        .and_then(|y| {
-                            from_year_start(
-                                &plan,
-                                months,
-                                (y.months_before, y.accumulated),
-                                before.accumulated,
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            after_opening(
-                                &plan,
-                                (o.months, o.output),
-                                (months, cumulative_output),
-                                before.accumulated - o.accumulated - o.corrections,
-                                before.accumulated,
-                            )
-                        }),
-                    None => plan.monthly(months, cumulative_output, before.accumulated),
-                }
-            }
-            Some(b) => continued(card.accounting_plan(b.book_value), &b, basis).monthly(
-                months.saturating_sub(b.months_before),
-                cumulative_output - b.output,
-                before.accumulated - b.accumulated,
-            ),
-        }
+        month.tax(accounting)
     };
-    // The output of the production method counts on the tax side only when the tax method is the
-    // production one too (ПКУ пп. 138.3.1 абз. 1, from 23.05.2020).
-    let tax_output = |output: Qty| {
-        if card.tax_method == Method::Production {
+    (months, accounting, tax)
+}
+
+/// A month of use that is depreciated, after `months` months of it.
+struct DepreciatedMonth<'a> {
+    /// The estimates in effect for the month.
+    card: &'a AssetCard,
+    period: Period,
+    /// The first month of use.
+    first: Period,
+    months: u32,
+    /// The output from the start of the use through the month.
+    output: Qty,
+    before: &'a Balances,
+    basis: YearBasis,
+    bases: &'a PlanBases,
+}
+
+impl DepreciatedMonth<'_> {
+    fn accounting(&self) -> Amount {
+        let (before, bases) = (self.before, self.bases);
+        if self.card.accounting_one_off() {
+            return Amount::ZERO;
+        }
+        if let Some(b) = &bases.accounting {
+            let plan = continued(
+                self.card.accounting_plan(b.book_value),
+                b,
+                before.cost - bases.improvements.0,
+                self.basis,
+            );
+            return self.month_after_base(
+                &plan,
+                b,
+                self.output - b.output,
+                (|y| y.accumulated, before.accumulated),
+            );
+        }
+        let plan = accounting_plan_of(self.card, self.first, before, self.basis, bases);
+        // The accumulated depreciation of the opening balances is not brought to the plan by the
+        // first month.
+        let Some(o) = bases.opening else {
+            return plan.monthly(self.months, self.output, before.accumulated);
+        };
+        self.month_of_later_year(&plan, |y| y.accumulated, before.accumulated)
+            .unwrap_or_else(|| {
+                after_opening(
+                    &plan,
+                    (o.months, o.output),
+                    (self.months, self.output),
+                    before.accumulated - o.accumulated - o.corrections,
+                    before.accumulated,
+                )
+            })
+    }
+
+    fn tax(&self, accounting: Amount) -> Amount {
+        let (before, bases) = (self.before, self.bases);
+        if self.card.tax_one_off() || !before.tax_cost.is_positive() {
+            return Amount::ZERO;
+        }
+        // A provisional decision: on the special conditions of Дія Сіті no tax depreciation is
+        // computed (пп. 137.10.1 ПКУ). The tax carrying amount of an asset put into use on them
+        // follows the accounting one, within what is left of the tax carrying amount over the tax
+        // residual value.
+        if bases.tax_follows_accounting {
+            let room = (before.tax_book_value() - self.card.tax_residual).max_of(Amount::ZERO);
+            return accounting.max_of(Amount::ZERO).min_of(room);
+        }
+        if let Some(b) = &bases.tax {
+            let plan = continued(
+                self.card.tax_plan(b.book_value),
+                b,
+                before.tax_cost - bases.improvements.1,
+                self.basis,
+            );
+            return self.month_after_base(
+                &plan,
+                b,
+                self.tax_output(self.output - b.output),
+                (|y| y.tax_accumulated, before.tax_accumulated),
+            );
+        }
+
+        let plan = tax_plan_of(self.card, self.first, before, self.basis, bases);
+        let through = (self.months, self.tax_output(self.output));
+        // Provisional: for a corrected card of an old database, the plan's monthly amount follows
+        // the lawful estimates from the month of the correction, with no catch-up.
+        if let Some(c) = bases.tax_correction {
+            return after_opening(
+                &plan,
+                (c.months, self.tax_output(c.output)),
+                through,
+                before.tax_accumulated - c.accumulated,
+                before.tax_accumulated,
+            );
+        }
+        // The opening balances are the starting point of the tax side. The next month does not
+        // catch up what they entered above or below the plan: each month gets its own amount, within
+        // the tax carrying amount left. The tax register has no corrections of its own; a past error
+        // is corrected by the taxpayer's return (ПКУ п. 50.1).
+        let Some((covered, entered)) = bases.tax_opening else {
+            return plan.monthly(through.0, through.1, before.tax_accumulated);
+        };
+        self.month_of_later_year(&plan, |y| y.tax_accumulated, before.tax_accumulated)
+            .unwrap_or_else(|| {
+                // saturate: without an accounting opening, no output was entered with it
+                let opening_output = bases.opening.map_or(Qty::ZERO, |o| o.output);
+                after_opening(
+                    &plan,
+                    (covered, self.tax_output(opening_output)),
+                    through,
+                    before.tax_accumulated - entered,
+                    before.tax_accumulated,
+                )
+            })
+    }
+
+    /// The amount of the month by a plan continued from the base `b`. A reducing-balance method in
+    /// a reporting year that began after the base takes the carrying amount actually on the books
+    /// on 1 January («залишкова вартість об'єкта на початок звітного року», НП(С)БО 7 п. 26 пп. 2,
+    /// 3): the years closed by another rate are not recalculated through this one.
+    fn month_after_base(
+        &self,
+        plan: &Plan,
+        b: &Base,
+        output: Qty,
+        (january, accumulated): (fn(&YearStart) -> Amount, Amount),
+    ) -> Amount {
+        let months = self.months.saturating_sub(b.months_before);
+        let since = accumulated - b.accumulated;
+        let later_year = b.period.year() < self.period.year();
+        self.bases
+            .year_start
+            .as_ref()
+            .filter(|_| later_year)
+            .and_then(|year| {
+                from_year_start(
+                    plan,
+                    months,
+                    (
+                        year.months_before.saturating_sub(b.months_before),
+                        january(year) - b.accumulated,
+                    ),
+                    since,
+                )
+            })
+            .unwrap_or_else(|| plan.monthly(months, output, since))
+    }
+
+    /// The month of a reducing-balance method in a reporting year that began after the opening
+    /// balances ([`from_year_start`]); `january` picks the side of the accumulated depreciation.
+    fn month_of_later_year(
+        &self,
+        plan: &Plan,
+        january: impl Fn(&YearStart) -> Amount,
+        accumulated: Amount,
+    ) -> Option<Amount> {
+        let year = self.bases.year_start.as_ref()?;
+        from_year_start(
+            plan,
+            self.months,
+            (year.months_before, january(year)),
+            accumulated,
+        )
+    }
+
+    /// The output of the production method counts on the tax side only when the tax method is the
+    /// production one too (ПКУ пп. 138.3.1 абз. 1, from 23.05.2020).
+    fn tax_output(&self, output: Qty) -> Qty {
+        if self.card.tax_method == Method::Production {
             output
         } else {
             Qty::ZERO
         }
-    };
-    let tax = if !card.tax_one_off() && before.tax_cost.is_positive() {
-        match bases.tax {
-            None => {
-                // The opening balances are the starting point of the tax side. The next month does
-                // not catch up what they entered above or below the plan: each month gets its own
-                // amount, within the tax carrying amount left. The tax register has no corrections
-                // of its own; a past error is corrected by the taxpayer's return (ПКУ п. 50.1).
-                let plan = tax_plan_of(&card, first, before, basis, bases);
-                // Provisional: for a corrected card of an old database, the plan's monthly amount
-                // follows the lawful estimates from the month of the correction, with no catch-up.
-                if let Some(c) = bases.tax_correction {
-                    after_opening(
-                        &plan,
-                        (c.months, tax_output(c.output)),
-                        (months, tax_output(cumulative_output)),
-                        before.tax_accumulated - c.accumulated,
-                        before.tax_accumulated,
-                    )
-                } else {
-                    match bases.tax_opening {
-                        Some((covered, entered)) => bases
-                            .year_start
-                            .and_then(|y| {
-                                from_year_start(
-                                    &plan,
-                                    months,
-                                    (y.months_before, y.tax_accumulated),
-                                    before.tax_accumulated,
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                // saturate: without an accounting opening, no output was entered
-                                // with it
-                                let opening_output = bases.opening.map_or(Qty::ZERO, |o| o.output);
-                                after_opening(
-                                    &plan,
-                                    (covered, tax_output(opening_output)),
-                                    (months, tax_output(cumulative_output)),
-                                    before.tax_accumulated - entered,
-                                    before.tax_accumulated,
-                                )
-                            }),
-                        None => plan.monthly(
-                            months,
-                            tax_output(cumulative_output),
-                            before.tax_accumulated,
-                        ),
-                    }
-                }
-            }
-            Some(b) => continued(card.tax_plan(b.book_value), &b, basis).monthly(
-                months.saturating_sub(b.months_before),
-                tax_output(cumulative_output - b.output),
-                before.tax_accumulated - b.accumulated,
-            ),
-        }
-    } else {
-        Amount::ZERO
-    };
-    // A provisional decision: on the special conditions of Дія Сіті no tax depreciation is computed
-    // (пп. 137.10.1 ПКУ). The tax carrying amount of an asset put into use on them follows the
-    // accounting one, within what is left of the tax carrying amount over the tax residual value.
-    let tax =
-        if bases.tax_follows_accounting && !card.tax_one_off() && before.tax_cost.is_positive() {
-            let room = (before.tax_book_value() - card.tax_residual).max_of(Amount::ZERO);
-            accounting.max_of(Amount::ZERO).min_of(room)
-        } else {
-            tax
-        };
-    (months, accounting, tax)
+    }
 }
 
 /// A month's accounting plan when there is no base point: from the first month of use, on the
@@ -305,8 +406,9 @@ fn after_opening(
 }
 
 /// A month's depreciation by a reducing-balance method (by reporting years) for an asset of the
-/// opening balances in a reporting year that began after them (`year_start`: the months before 1
-/// January and the accumulated depreciation actually on the books then). НП(С)БО 7 п. 26 пп. 2:
+/// opening balances, or of a plan continued from a base point, in a reporting year that began after
+/// them (`year_start`: the months before 1 January and the accumulated depreciation actually on the
+/// books then). НП(С)БО 7 п. 26 пп. 2:
 /// «річна сума амортизації визначається як добуток залишкової вартості об'єкта на початок звітного
 /// року або первісної вартості на дату початку нарахування амортизації та річної норми
 /// амортизації»; пп. 3 says the same for the accelerated method. The base is the actual carrying
@@ -375,6 +477,7 @@ pub fn opening_gap_of(
         return Amount::ZERO;
     }
     let first = Period::of(commissioned_on).next();
+    let before = &before.without(&bases.changed);
     accounting_plan_of(&card, first, before, basis, bases).planned(o.months, o.output)
         - o.accumulated
         - o.corrections
@@ -442,7 +545,7 @@ pub fn tax_opening_gap_of(
     if bases.tax.is_some() || bases.tax_opening.is_none() {
         return Amount::ZERO;
     }
-    let card = card.for_period(period);
+    let card = estimates_in(card, period, bases.acceleration);
     if card.tax_one_off() {
         return Amount::ZERO;
     }
@@ -454,9 +557,24 @@ pub fn tax_opening_gap_of(
 /// month of `date` if it is the last day of a month, otherwise through the month before, since the
 /// depreciation of a month is accrued on its last day.
 pub fn opening_months(commissioned_on: Date, date: Date) -> u32 {
+    months_used(commissioned_on, opening_covers(date))
+}
+
+/// The last month whose depreciation the opening balances on `date` contain.
+fn opening_covers(date: Date) -> Period {
     let p = Period::of(date);
-    let covered = if date == p.last_day() { p } else { p.prev() };
-    months_used(commissioned_on, covered)
+    if date == p.last_day() { p } else { p.prev() }
+}
+
+/// The card with the tax estimates the opening balances on `date` were accumulated by: those of
+/// п. 43-1, unless its conditions were breached in a month the balances contain. The return of the
+/// breach is then in the balances, and they hold the depreciation by п. 138.3.
+fn opening_tax_card(card: &AssetCard, date: Date, acceleration: Option<Acceleration>) -> AssetCard {
+    let card = card.for_period(Period::of(date));
+    match acceleration {
+        Some(a) if a.applies(opening_covers(date).next()) => a.of(card),
+        Some(_) | None => card,
+    }
 }
 
 /// The accumulated tax depreciation that the tax estimates of the card plan on the date of the
@@ -467,9 +585,9 @@ pub fn planned_tax_accumulated(
     commissioned_on: Date,
     date: Date,
     tax_cost: Amount,
-    basis: YearBasis,
+    (basis, acceleration): (YearBasis, Option<Acceleration>),
 ) -> Option<Amount> {
-    let card = card.for_period(Period::of(date));
+    let card = opening_tax_card(card, date, acceleration);
     if card.tax_one_off() {
         return None;
     }
@@ -492,14 +610,15 @@ pub fn default_tax_accumulated(
     date: Date,
     (cost, accumulated): (Amount, Amount),
     tax_cost: Amount,
-    basis: YearBasis,
+    (basis, acceleration): (YearBasis, Option<Acceleration>),
 ) -> Amount {
-    let card = card.for_period(Period::of(date));
+    let taxed = opening_tax_card(card, date, acceleration);
     let same = tax_cost == cost
-        && card.tax_method == card.method
-        && card.tax_life == card.life
-        && card.tax_residual == card.residual;
-    match planned_tax_accumulated(&card, commissioned_on, date, tax_cost, basis) {
+        && taxed.tax_method == taxed.method
+        && taxed.tax_life == taxed.life
+        && taxed.tax_residual == taxed.residual;
+    let terms = (basis, acceleration);
+    match planned_tax_accumulated(card, commissioned_on, date, tax_cost, terms) {
         Some(planned) if !same => planned,
         _ => accumulated.min_of(tax_cost).max_of(Amount::ZERO),
     }
@@ -507,9 +626,14 @@ pub fn default_tax_accumulated(
 
 /// The plan continued from a base point: the carrying amount spread over the rest of the useful
 /// life (and of the expected output, for the production method), with years counted from the base
-/// month.
-fn continued(plan: Plan, base: &Base, basis: YearBasis) -> Plan {
+/// month. The annual rate of the reducing-balance methods stays that of the object, whose cost is
+/// `cost` ([`RateObject`]).
+fn continued(plan: Plan, base: &Base, cost: Amount, basis: YearBasis) -> Plan {
     Plan {
+        object: Some(RateObject {
+            cost,
+            life: plan.life,
+        }),
         life: plan.life.saturating_sub(Months::new(base.months_before)),
         expected_output: (plan.expected_output - base.output).max_of(Qty::ZERO),
         ..plan
@@ -556,7 +680,7 @@ mod tests {
              "residualValue": "0", "taxMethod": "STRAIGHT_LINE", "taxUsefulLife": 60,
              "taxResidualValue": "0"},
         ]));
-        let on = kernel::parse_date("2026-01-20").unwrap();
+        let on = module_sdk_ledger::kernel::parse_date("2026-01-20").unwrap();
         let before = Balances {
             cost: a("360000"),
             accumulated: a("18000"),
@@ -615,7 +739,7 @@ mod tests {
         card.residual = a("20000");
         card.tax_method = Method::StraightLine;
         card.tax_life = Months::new(60);
-        let on = kernel::parse_date("2026-01-15").unwrap();
+        let on = module_sdk_ledger::kernel::parse_date("2026-01-15").unwrap();
         let before = Balances {
             cost: a("500000"),
             tax_cost: a("500000"),
@@ -657,7 +781,7 @@ mod tests {
             "method": "STRAIGHT_LINE", "usefulLife": 120, "taxGroup": "4", "taxUsefulLife": 120,
         }));
         let card = AssetCard::parse(&item).unwrap();
-        let on = kernel::parse_date("2026-01-15").unwrap();
+        let on = module_sdk_ledger::kernel::parse_date("2026-01-15").unwrap();
         let before = Balances {
             cost: a("144000"),
             accumulated: a("1000"),
@@ -682,12 +806,102 @@ mod tests {
         assert_eq!((acc, tax), (a("1000.00"), a("1000.00")));
     }
 
+    /// The monthly amounts of 2027–2030 of a lathe of 120 000.00 (60 months from January 2026,
+    /// accelerated reducing, 48 000.00 for 2026) improved by 12 000.00 in December 2026, when the
+    /// months before `open` were closed with the rate of the rest of the life, 2 / 4 = 50 %
+    /// (84 000 × 50 % / 12 = 3 500.00).
+    fn months_after_an_improvement(open: Period) -> Vec<(Period, Amount)> {
+        let mut card = lathe(Value::Null);
+        card.method = Method::AcceleratedReducing;
+        card.life = Months::new(60);
+        let on = module_sdk_ledger::kernel::parse_date("2025-12-15").unwrap();
+        let base: Period = "2027-01".parse().unwrap();
+        let mut accumulated = a("48000");
+        let mut january = accumulated;
+        let mut period = base;
+        let mut out = Vec::new();
+        for month in 0..48 {
+            if period.month() == 1 {
+                january = accumulated;
+            }
+            let bases = PlanBases {
+                accounting: Some(Base {
+                    period: base,
+                    months_before: 12,
+                    book_value: a("84000"),
+                    accumulated: a("48000"),
+                    output: Qty::ZERO,
+                }),
+                year_start: (period.year() > base.year()).then(|| YearStart {
+                    months_before: 12 + month / 12 * 12,
+                    accumulated: january,
+                    tax_accumulated: Amount::ZERO,
+                }),
+                ..PlanBases::default()
+            };
+            let before = Balances {
+                cost: a("132000"),
+                accumulated,
+                ..Balances::default()
+            };
+            let amount = if period < open {
+                a("3500")
+            } else {
+                monthly_amounts(
+                    &card,
+                    on,
+                    period,
+                    &before,
+                    Qty::ZERO,
+                    YearBasis::Reporting,
+                    &bases,
+                )
+                .1
+            };
+            accumulated += amount;
+            out.push((period, amount));
+            period = period.next();
+        }
+        out
+    }
+
+    #[test]
+    fn the_years_closed_by_the_rate_of_the_rest_of_the_life_are_not_recalculated() {
+        // 2027 closed at 50 %: 42 000.00. НП(С)БО 7 п. 26 пп. 3 from the open month: 2028 is
+        // 42 000 × 40 % / 12 = 1 400.00, 2029 is 25 200 × 40 % / 12 = 840.00, and 2030, the last
+        // year, the rest, 15 120 / 12 = 1 260.00: nothing is left and nothing is negative.
+        let months = months_after_an_improvement("2028-01".parse().unwrap());
+        let year = |y: usize| &months[y * 12..(y + 1) * 12];
+        assert!(year(1).iter().all(|(_, m)| *m == a("1400.00")));
+        assert!(year(2).iter().all(|(_, m)| *m == a("840.00")));
+        assert!(year(3).iter().all(|(_, m)| *m == a("1260.00")));
+        let total: Amount = months.iter().map(|(_, m)| *m).sum();
+        assert_eq!(total, a("84000.00"));
+    }
+
+    #[test]
+    fn a_year_partly_closed_by_the_rate_of_the_rest_of_the_life_ends_at_its_annual_amount() {
+        // January–June 2027 closed at 3 500.00 = 21 000.00; the annual amount is 84 000 × 40 % =
+        // 33 600.00, so July is 19 600 − 21 000 < 0 → 0.00, August 22 400 − 21 000 = 1 400.00, then
+        // 2 800.00; 2028 is 50 400 × 40 % / 12 = 1 680.00.
+        let months = months_after_an_improvement("2027-07".parse().unwrap());
+        let amounts: Vec<String> = months[6..13].iter().map(|(_, m)| m.to_string()).collect();
+        assert_eq!(
+            amounts,
+            [
+                "0.00", "1400.00", "2800.00", "2800.00", "2800.00", "2800.00", "1680.00"
+            ]
+        );
+        let total: Amount = months.iter().map(|(_, m)| *m).sum();
+        assert_eq!(total, a("84000.00"));
+    }
+
     #[test]
     fn on_the_special_conditions_the_tax_side_follows_the_accounting_one() {
         // верстат 360 000, бух. 48 міс., податковий 60 міс., введено 20.01.2026; лютий на
         // особливих умовах Дія Сіті: податкова = бухгалтерська 7 500,00, а не 6 000,00
         let card = lathe(serde_json::Value::Null);
-        let on = kernel::parse_date("2026-01-20").unwrap();
+        let on = module_sdk_ledger::kernel::parse_date("2026-01-20").unwrap();
         let before = Balances {
             cost: a("360000"),
             tax_cost: a("360000"),
@@ -746,7 +960,7 @@ mod tests {
 
     #[test]
     fn months_of_use_start_next_month() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         let p = |s: &str| -> Period { s.parse().unwrap() };
         assert_eq!(months_used(d("2026-01-20"), p("2026-01")), 0);
         assert_eq!(months_used(d("2026-01-20"), p("2026-02")), 1);

@@ -15,7 +15,7 @@ import 'package:oblik/core/rpc/page_exit.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui_prefs.dart';
 import 'package:oblik/features/auth/auth_controller.dart';
-import 'package:oblik/features/sections/recent_documents.dart';
+import 'package:oblik/core/ui/recent_documents/recent_documents.dart';
 import 'package:oblik/features/sections/section_page/recent_block/recent_block.dart';
 
 import '../../../../harness_core/harness.dart';

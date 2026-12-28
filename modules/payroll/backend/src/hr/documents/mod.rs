@@ -17,6 +17,7 @@ pub mod staff_schedule;
 pub mod suspension;
 pub mod suspension_renewal;
 pub mod tck_notice;
+pub mod time_allocation;
 pub mod time_sheet;
 pub mod vacation;
 pub mod vacation_compensation;

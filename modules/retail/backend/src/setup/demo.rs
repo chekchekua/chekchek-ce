@@ -1,5 +1,6 @@
-//! The module's part of the demo template `demo_trade_retail` (`engine::demo`): the wholesale year
-//! of «Приклад Трейд» plus a store «Кава і чай» kept at sale prices. The timeline is in
+//! The module's part of the demo template `demo_trade_retail` (`module_sdk_ledger::demo`): the
+//! wholesale year of «Приклад Трейд» plus a store «Кава і чай» kept at sale prices. The timeline is
+//! in
 //! `mod-demo/src/templates/trade.rs`.
 //!
 //! The goods of the shop are bought for it (by the trade part), so the FIFO layers of the wholesale
@@ -38,28 +39,27 @@
 //!   revalues the goods on hand, `autoRevalueOnReceipt`); a Z-report per shop from Monday to
 //!   Saturday (about 26 a month at the full scale) selling what the shop has at its accounting
 //!   price rounded to ten kopecks, 30–70 % of it by card in steps of ten (so the payment shares of
-//!   every line are whole kopecks: the posting allocates the cash and the card parts to the lines
-//!   separately, and a kopeck of rounding between them breaks `retail.sales_match_ledger`), and the
-//!   shift numbers of a ПРРО without gaps (`retail.z_complete`).
+//!   every line are whole kopecks), and the shift numbers of a ПРРО without gaps
+//!   (`retail.z_complete`).
 //!
 //! Every Z-report is published for the cash part in the session list `vol.retail_sales` (rows
-//! [`ZReport`] of `engine::demo::vol`): the card part goes to 333 and waits for the acquiring, and
-//! the cash part stays in the shop's desk until it is collected. Without the cash part the money
-//! stays there (`retail.transit_check`, `cash.desk_limit` warn about it).
+//! [`ZReport`] of `module_sdk_ledger::demo::vol`): the card part goes to 333 and waits for the
+//! acquiring, and the cash part stays in the shop's desk until it is collected. Without the cash
+//! part the money stays there (`retail.transit_check`, `cash.desk_limit` warn about it).
 
 use chrono::{Datelike, Weekday};
-use engine::cash::CashDeskData;
-use engine::core_catalogs::{
+use module_sdk_ledger::cash::CashDeskData;
+use module_sdk_ledger::core_catalogs::{
     ItemData, ItemKind, OrganizationData, Unit, WarehouseData, WarehouseKind,
 };
-use engine::demo::generators::{addresses, calendar};
-use engine::demo::vol::{VolItem, ZReport};
-use engine::demo::{Demo, DemoPart, id_of};
-use engine::kinds::{CashDesk, Employee, Item, Organization, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use engine::vat::VatRate;
-use kernel::{Address, GrossAmount};
+use module_sdk_ledger::demo::generators::{addresses, calendar};
+use module_sdk_ledger::demo::vol::{VolItem, ZReport};
+use module_sdk_ledger::demo::{Demo, DemoPart, id_of};
+use module_sdk_ledger::kernel::{Address, GrossAmount};
+use module_sdk_ledger::kinds::{CashDesk, Employee, Item, Organization, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
+use module_sdk_ledger::vat::VatRate;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
@@ -114,11 +114,12 @@ fn params(p: impl Serialize) -> Result<Value> {
 /// The demo person for the module's own role «Бухгалтер роздробу» (`engine::demo::people`): the
 /// people for the roles of the core come from `mod-demo`, and the person for a module's role comes
 /// from the module that owns it, so `mod-demo` names no code of a module's role. Password `demo`.
-pub const PEOPLE: &[engine::demo::DemoPerson] = &[engine::demo::DemoPerson::own(
-    "Вікторія Шевчук",
-    "Бухгалтер роздробу",
-    &crate::sections::ACCOUNTANT,
-)];
+pub const PEOPLE: &[module_sdk_ledger::demo::DemoPerson] =
+    &[module_sdk_ledger::demo::DemoPerson::own(
+        "Вікторія Шевчук",
+        "Бухгалтер роздробу",
+        &crate::sections::ACCOUNTANT,
+    )];
 
 fn people(demo: &mut Demo<'_, '_>) -> Result<()> {
     demo.people(PEOPLE)
@@ -210,7 +211,7 @@ fn shop(demo: &mut Demo<'_, '_>) -> Result<()> {
     // The cashier is the person of the employee record of the shop manager (a reference, not a
     // text).
     let manager: Ref<Employee> = Ref::new(demo.r("employee.manager")?);
-    let cashier = engine::people::person_of_record(&demo.ctx.read(), manager)?
+    let cashier = module_sdk_ledger::people::person_of_record(&demo.ctx.read(), manager)?
         .ok_or_else(|| Error::business("демо: картка керівника магазину без фізичної особи"))?;
     // The limit as the template writes it: `catalog.save` keeps the text of a card's amount.
     let desk_card = Body::new()
@@ -379,7 +380,8 @@ fn per_mille(value: Decimal, per_mille: u32) -> Decimal {
 /// A price rounded to ten kopecks.
 fn to_tens(value: Decimal) -> Price {
     Price::new(
-        (value * Decimal::from(10)).round_dp_with_strategy(0, kernel::ROUNDING) / Decimal::from(10),
+        (value * Decimal::from(10)).round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING)
+            / Decimal::from(10),
     )
 }
 
@@ -391,7 +393,7 @@ fn volume_shops(demo: &mut Demo<'_, '_>) -> Result<()> {
         return Ok(());
     }
     let org = demo.org;
-    let rates = engine::vat::VatRates::on(&demo.ctx.read(), demo.today_of_run())?;
+    let rates = module_sdk_ledger::vat::VatRates::on(&demo.ctx.read(), demo.today_of_run())?;
     let mut items = Vec::new();
     for g in &goods {
         let card = demo.ctx.catalog_item_of(Item::CODE, &g.item)?;
@@ -399,9 +401,13 @@ fn volume_shops(demo: &mut Demo<'_, '_>) -> Result<()> {
         if data.kind != Some(ItemKind::Goods) || !g.price.is_positive() {
             continue;
         }
-        // The rate of the card, the basic one for a card without it (`engine::vat::item_rate`).
-        let rate = engine::vat::item_rate(&card, &rates)?.code().to_string();
-        let gross = g.price.decimal() + engine::vat::on_net(&rates, g.price, &rate).decimal();
+        // The rate of the card, the basic one for a card without it
+        // (`module_sdk_ledger::vat::item_rate`).
+        let rate = module_sdk_ledger::vat::item_rate(&card, &rates)?
+            .code()
+            .to_string();
+        let gross =
+            g.price.decimal() + module_sdk_ledger::vat::on_net(&rates, g.price, &rate).decimal();
         items.push(ShopItem {
             item: g.item,
             price: to_tens(per_mille(gross, 1000 + RETAIL_MARKUP)),
@@ -532,13 +538,13 @@ fn transfer_to_shop(demo: &mut Demo<'_, '_>, shop: &Shop, n: usize, today: Date)
     let balances = stock_balances(
         &demo.ctx.read(),
         &demo.org,
-        engine::typed::Ref::new(shop.warehouse),
+        module_sdk_ledger::typed::Ref::new(shop.warehouse),
         MomentBound::end_of_day(today),
     )?;
     let mut rows = Vec::new();
     for item in &shop.items {
         let have = balances
-            .get(&Some(engine::typed::Ref::new(item.item)))
+            .get(&Some(module_sdk_ledger::typed::Ref::new(item.item)))
             // saturate: demo database: an item with no stock has zero
             .map_or(Decimal::ZERO, |b| b.qty.decimal());
         let target = item.pack.decimal() * Decimal::from(rng.range_u32(2, 4));
@@ -548,8 +554,8 @@ fn transfer_to_shop(demo: &mut Demo<'_, '_>, shop: &Shop, n: usize, today: Date)
         }
         let spare = per_mille(
             demo.stock_on_hand(
-                engine::typed::Ref::new(main),
-                engine::typed::Ref::new(item.item),
+                module_sdk_ledger::typed::Ref::new(main),
+                module_sdk_ledger::typed::Ref::new(item.item),
             )?
             .decimal(),
             TRANSFER_SHARE,
@@ -586,14 +592,14 @@ fn z_report(demo: &mut Demo<'_, '_>, shop: &mut Shop, n: usize, today: Date) -> 
     let balances = stock_balances(
         &demo.ctx.read(),
         &demo.org,
-        engine::typed::Ref::new(shop.warehouse),
+        module_sdk_ledger::typed::Ref::new(shop.warehouse),
         MomentBound::end_of_day(today),
     )?;
     let mut on_hand: Vec<(&ShopItem, Decimal, Price)> = shop
         .items
         .iter()
         .filter_map(|i| {
-            let b = balances.get(&Some(engine::typed::Ref::new(i.item)))?;
+            let b = balances.get(&Some(module_sdk_ledger::typed::Ref::new(i.item)))?;
             let price = b.price()?;
             let units = b.qty.decimal().floor();
             (units >= Decimal::ONE).then_some((i, units, price))
@@ -619,9 +625,9 @@ fn z_report(demo: &mut Demo<'_, '_>, shop: &mut Shop, n: usize, today: Date) -> 
             None => taxes.push((item.rate.clone(), amount, Amount::ZERO)),
         }
     }
-    let rates = engine::vat::VatRates::on(&demo.ctx.read(), today)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(&demo.ctx.read(), today)?;
     for t in &mut taxes {
-        t.2 = engine::vat::in_gross(&rates, t.1, &t.0);
+        t.2 = module_sdk_ledger::vat::in_gross(&rates, t.1, &t.0);
     }
     let card = Amount::new(per_mille(gross.decimal(), rng.range_u32(3, 7) * 100));
     let cash = gross - card;

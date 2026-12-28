@@ -1,59 +1,12 @@
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
-import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/models.dart';
 import '../../core/providers.dart';
-import '../../core/ui/actions/app_commands.dart';
-import '../../core/ui/ds/ds.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
+import '../../core/ui/help_topic/help_topic.dart';
 import 'help_markdown.dart';
 import 'help_models.dart';
 import 'help_source.dart';
-
-/// What a screen is about, for «?» / F1 and the help buttons of forms
-/// («Довідка про документ» opens the module page at the
-/// anchor `#doc-<code>`).
-sealed class HelpTopic {
-  const HelpTopic();
-}
-
-/// A document type: the page that has the heading `{#doc-<type>}`.
-final class DocumentHelpTopic extends HelpTopic {
-  const DocumentHelpTopic(this.type, {this.module});
-
-  final String type;
-  final String? module;
-}
-
-/// A report: the page of its module, at the heading named like the report
-/// or at «Звіти».
-final class ReportHelpTopic extends HelpTopic {
-  const ReportHelpTopic(this.code, {this.module, this.label});
-
-  final String code;
-  final String? module;
-  final String? label;
-}
-
-/// A catalog: the page of its module, at the heading named like the
-/// catalog or at «Довідники».
-final class CatalogHelpTopic extends HelpTopic {
-  const CatalogHelpTopic(this.type, {this.module, this.label});
-
-  final String type;
-  final String? module;
-  final String? label;
-}
-
-/// A fixed page (a special screen: Z-report import, costing, FOP panel).
-final class PageHelpTopic extends HelpTopic {
-  const PageHelpTopic(this.page, {this.anchor});
-
-  final String page;
-  final String? anchor;
-}
 
 /// Page id and heading anchor of the help.
 typedef HelpTarget = ({String page, String? anchor});
@@ -201,156 +154,15 @@ String helpLocationFor(
       return AppRoutes.help(t.page, anchor: t.anchor, section: section);
     }
   }
-  return switch (topic) {
-    DocumentHelpTopic(:final type) => AppRoutes.helpFor(
-      anchor: 'doc-$type',
+  return helpLocationUnresolved(topic, section: section);
+}
+
+/// [HelpLocator] of [helpLocatorProvider]: resolves a topic in the help index
+/// and with the modules of the server, as they are when the help is opened.
+HelpLocator helpLocatorOf(Ref ref) =>
+    (topic, {section}) => helpLocationFor(
+      ref.read(helpIndexProvider).value,
+      topic,
       section: section,
-    ),
-    PageHelpTopic(:final page, :final anchor) => AppRoutes.help(
-      page,
-      anchor: anchor,
-      section: section,
-    ),
-    _ => AppRoutes.helpFor(section: section),
-  };
-}
-
-/// The help topic of the screen that is currently open (set by
-/// [HelpTopicScope]).
-class ContextHelpNotifier extends Notifier<HelpTopic?> {
-  Object? _owner;
-
-  @override
-  HelpTopic? build() => null;
-
-  void set(Object owner, HelpTopic? topic) {
-    // Callbacks run after a frame: the container may be gone already.
-    if (!ref.mounted) return;
-    _owner = owner;
-    state = topic;
-  }
-
-  /// Clears the topic only when [owner] set it (a newer screen may have
-  /// replaced it already).
-  void clear(Object owner) {
-    if (!ref.mounted || !identical(_owner, owner)) return;
-    _owner = null;
-    state = null;
-  }
-}
-
-final contextHelpProvider = NotifierProvider<ContextHelpNotifier, HelpTopic?>(
-  ContextHelpNotifier.new,
-);
-
-/// Declares the help topic of the screen below it for «?» / F1.
-class HelpTopicScope extends ConsumerStatefulWidget {
-  const HelpTopicScope({super.key, required this.topic, required this.child});
-
-  final HelpTopic? topic;
-  final Widget child;
-
-  @override
-  ConsumerState<HelpTopicScope> createState() => _HelpTopicScopeState();
-}
-
-class _HelpTopicScopeState extends ConsumerState<HelpTopicScope> {
-  late final ContextHelpNotifier _notifier;
-
-  void _publish() {
-    final topic = widget.topic;
-    // Providers may not change during build: publish after the frame.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _notifier.set(this, topic);
-    });
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _notifier = ref.read(contextHelpProvider.notifier);
-    _publish();
-  }
-
-  @override
-  void didUpdateWidget(HelpTopicScope old) {
-    super.didUpdateWidget(old);
-    if (!_sameTopic(old.topic, widget.topic)) _publish();
-  }
-
-  @override
-  void dispose() {
-    final notifier = _notifier;
-    final owner = this;
-    // Removing the topic during the unmount of the tree is a provider
-    // change during build of the next screen; do it after the frame.
-    WidgetsBinding.instance.addPostFrameCallback((_) => notifier.clear(owner));
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
-}
-
-bool _sameTopic(HelpTopic? a, HelpTopic? b) => switch ((a, b)) {
-  (final DocumentHelpTopic a, final DocumentHelpTopic b) => a.type == b.type,
-  (final ReportHelpTopic a, final ReportHelpTopic b) => a.code == b.code,
-  (final CatalogHelpTopic a, final CatalogHelpTopic b) => a.type == b.type,
-  (final PageHelpTopic a, final PageHelpTopic b) =>
-    a.page == b.page && a.anchor == b.anchor,
-  (null, null) => true,
-  _ => false,
-};
-
-/// «Можливості» button of a form or a special screen: opens the capability
-/// page at the anchor of [topic].
-class HelpTopicButton extends ConsumerWidget {
-  const HelpTopicButton({
-    super.key,
-    required this.topic,
-    this.section,
-    this.label = 'Можливості',
-    this.compact = false,
-  });
-
-  final HelpTopic topic;
-  final String? section;
-  final String label;
-
-  /// Icon only (forms with many buttons).
-  final bool compact;
-
-  /// F1 opens the help (the shell binds it).
-  static const helpKey = SingleActivator(LogicalKeyboardKey.f1);
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    void open() {
-      final index = ref.read(helpIndexProvider).value;
-      final modules = ref.read(systemInfoProvider).value?.modules;
-      context.go(
-        helpLocationFor(
-          index,
-          topic,
-          section: section,
-          modules: modules ?? const [],
-        ),
-      );
-    }
-
-    if (compact) {
-      return ToolbarIconButton(
-        key: const Key('help-topic'),
-        tooltip: AppCommands.withKey(context, label, helpKey),
-        icon: Icons.help_outline,
-        onPressed: open,
-      );
-    }
-    return OutlinedButton.icon(
-      key: const Key('help-topic'),
-      onPressed: open,
-      icon: const Icon(Icons.help_outline),
-      label: Text(label),
+      modules: ref.read(systemInfoProvider).value?.modules ?? const [],
     );
-  }
-}

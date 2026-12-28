@@ -7,6 +7,7 @@ version: 0.1.0+1
 environment:
   sdk: ^3.13.5
   flutter: ">=3.47.0"
+resolution: workspace
 
 dependencies:
   flutter:
@@ -30,6 +31,8 @@ dependencies:
   ffi: ^2.2.0
 
 dev_dependencies:
+  oblik_community:
+    path: ../../edition/client
   fake_async: ^1.3.3
   flutter_test:
     sdk: flutter

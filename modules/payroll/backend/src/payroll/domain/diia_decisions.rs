@@ -11,7 +11,8 @@
 /// specialists (пп. 170.14¹.5 ПКУ: «самостійно нарахувати … та сплатити»): Дт
 /// [`SURCHARGE_EXPENSE_ACCOUNT`] Кт 641. Option (б), withholding from the next payment (Дт 661 Кт
 /// 641), is not implemented.
-pub const SURCHARGE_EXPENSE_ACCOUNT: &str = engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
+pub const SURCHARGE_EXPENSE_ACCOUNT: &str =
+    module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
 /// Expense item of the surcharge on [`SURCHARGE_EXPENSE_ACCOUNT`] (seeded by the module).
 pub const SURCHARGE_EXPENSE_ITEM: &str = "diia_pdfo_surcharge";
 /// Option (а): above the annual limit of 240 000 € the tax agent still withholds 5 %; the program

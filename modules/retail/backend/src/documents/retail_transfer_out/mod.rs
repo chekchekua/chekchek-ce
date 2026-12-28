@@ -16,12 +16,14 @@ pub mod print {
     pub mod retail_return_waybill;
 }
 
-use engine::acc;
-use engine::kinds::{ExpenseItem, Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::{StockAccounts, StockMove};
-use engine::typed::{DocDraft, DocInvariants};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{ExpenseItem, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{StockAccounts, StockMove};
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::typed::{
+    DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref, TypedRow,
+};
 
 use super::common::{
     GOODS_LABEL, check_store_item, path, rate_before, row_msg, s282, s285, scope_of,
@@ -36,11 +38,11 @@ use crate::queries::prices::{current_price, fallback_price};
 use crate::queries::stock::{doc_moment, stock_balances};
 use crate::registers::{RetailStockRecord, price_write, stock_movement};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Повернення товарів з магазину».
     pub RetailTransferOut = "retail.transfer_out"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailTransferOut => header = TransferOutHeader, tables = TransferOutTables, totals = TransferOutTotals
 );
 
@@ -132,7 +134,7 @@ pub struct OutLine {
 
 /// The rows with their sale value, markup and cost at the document's moment.
 pub fn out_lines(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
     policy: &RetailPolicy,
@@ -209,7 +211,10 @@ pub fn out_lines(
 
 /// The receiving store of a transfer to another store; `None` for a transfer to a warehouse, or
 /// while the warehouse does not belong to any of the organization's stores at sale prices.
-fn target_store(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Store>> {
+fn target_store(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Store>> {
     let h = TransferOutHeader::read_draft(&doc.header).strict()?;
     if h.target != Some(Target::Store) {
         return Ok(None);
@@ -233,15 +238,19 @@ impl DocumentType for RetailTransferOutType {
             ("sale", "У цінах продажу"),
             ("markup", "Торгова націнка"),
             ("cost", "Собівартість"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[engine::stock::STOCK, RetailStockRecord::CODE])
+        .moves(&[module_sdk_ledger::stock::STOCK, RetailStockRecord::CODE])
         .number_prefix("ПВМ-")
         .header_of::<TransferOutHeader>()
         .tables_of::<TransferOutTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = TransferOutHeader::read_draft(&doc.header).value;
@@ -289,7 +298,11 @@ impl DocumentType for RetailTransferOutType {
 
     /// The refusal of the rows (the average markup of the store without its sale value): the
     /// form of the stored document warns with it by the verdict of the document.
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         let h = TransferOutHeader::read_draft(&doc.header).strict()?;
         let refusal = match store_for_recalc(ctx, doc, h.store.store)? {
             Some(store) if store.at_sale_prices => {
@@ -299,138 +312,202 @@ impl DocumentType for RetailTransferOutType {
             }
             _ => None,
         };
-        Ok(engine::DocJudgement {
+        Ok(module_sdk_ledger::DocJudgement {
             posting_refusal: refusal,
             ..Default::default()
         })
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let h = TransferOutHeader::read(&doc.header)?;
-        let store = store_of(ctx, doc, h.store.store)?;
+        let header = TransferOutHeader::read(&doc.header)?;
+        let store = store_of(ctx, doc, header.store.store)?;
         store.require_sale_prices(store_field_name())?;
         let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
-        let to_wh = h.warehouse_to;
-        let to_store = target_store(ctx, doc)?;
-        let to_store_wanted = match h.target {
-            Target::Store => true,
-            Target::Warehouse => false,
-        };
-        if to_store_wanted && to_store.is_none() {
+        let receiver = target_store(ctx, doc)?;
+        if header.target == Target::Store && receiver.is_none() {
             return Err(Error::field(
                 TransferOutHeader::F.warehouse_to.name(),
                 "Склад-отримувач не є складом магазину організації в цінах продажу",
             ));
         }
-        let to_policy = match &to_store {
-            Some(_) => Some(RetailPolicy::for_org(ctx, &doc.org, doc.date)?),
-            None => None,
+        let transfer = Transfer {
+            ctx,
+            doc,
+            content: format!(
+                "Повернення з магазину {}: {} → {}",
+                doc.number,
+                store.name,
+                ctx.repr(&header.warehouse_to.to_string())?
+            ),
+            store,
+            policy,
         };
+
         let stock = StockAccounts::for_posting(ctx)?;
         let mut set = MovementSet::new();
-        let content = format!(
-            "Повернення з магазину {}: {} → {}",
-            doc.number,
-            store.name,
-            ctx.repr(&to_wh.to_string())?
-        );
-        for l in out_lines(ctx, doc, &store, &policy, to_store.as_ref())? {
-            let item = Some(l.item);
-            let qty_from = if store.item_accounting {
-                l.qty
-            } else {
-                Qty::ZERO
-            };
-            match &to_store {
-                None => {
-                    // The account the item is kept on in the warehouse: 281 goods, 26 own products.
-                    // The return is an operation of its day, not the correction of an error
-                    // (Положення № 88 п. 4), so it is no storno of the transfer.
-                    let mut e = acc::entry(
-                        acc::GOODS_IN_WAREHOUSE.with((l.item, to_wh)),
-                        s282(&store, item),
-                        l.cost,
-                    )
-                    .dr_qty(l.qty)
-                    .content(content.clone());
-                    e.dr = stock.of(ctx, &l.item.id())?.into_account();
-                    set.entry(with_qty_282(e, &store, qty_from, false));
-                    set.movement(
-                        StockMove::receipt(to_wh.id(), l.item.id())
-                            .batch(doc.id)
-                            .qty(l.qty)
-                            .amount(l.cost)
-                            .movement(),
-                    );
-                }
-                Some(t) => {
-                    let mut e = acc::entry(s282(t, item), s282(&store, item), l.cost)
-                        .content(content.clone());
-                    if t.item_accounting {
-                        e = e.dr_qty(l.qty);
-                    }
-                    set.entry(with_qty_282(e, &store, qty_from, false));
-                    // saturate: a transfer within one policy (no policy of another organization): the policy of the document
-                    let to_policy = to_policy.as_ref().unwrap_or(&policy);
-                    let markup_to = l.sale_to - l.cost;
-                    if markup_to.is_negative() {
-                        let expense =
-                            ctx.require_catalog_by_code(ExpenseItem::CODE, WRITEDOWN_ITEM)?;
-                        set.entry(
-                            acc::entry(
-                                acc::INVENTORY_IMPAIRMENT.with(Some(Ref::new(expense.id))),
-                                s282(t, item),
-                                -markup_to,
-                            )
-                                .content(format!(
-                                    "Ціна в магазині-отримувачі нижча за собівартість (НП(С)БО 9 п. 25), {}",
-                                    doc.number
-                                )),
-                        );
-                    } else {
-                        set.entry(
-                            acc::entry(s282(t, item), s285(t, to_policy, item), markup_to).content(
-                                format!("Торгова націнка магазину-отримувача, {}", doc.number),
-                            ),
-                        );
-                    }
-                    let qty_to = if t.item_accounting { l.qty } else { Qty::ZERO };
-                    set.movement(stock_movement(
-                        t.warehouse,
-                        item.filter(|_| t.item_accounting),
-                        1,
-                        qty_to,
-                        l.sale_to,
-                    ));
-                    if t.item_accounting {
-                        set.info(price_write(doc, t.warehouse, l.item, l.price_to, doc.seq));
-                    }
-                }
+        for line in out_lines(
+            ctx,
+            doc,
+            &transfer.store,
+            &transfer.policy,
+            receiver.as_ref(),
+        )? {
+            match &receiver {
+                None => transfer.to_warehouse(&line, header.warehouse_to, &stock, &mut set)?,
+                Some(receiver) => transfer.to_store(&line, receiver, &mut set)?,
             }
-            set.entry(
-                acc::entry(s285(&store, &policy, item), s282(&store, item), l.markup)
-                    .content(format!("Списання торгової націнки, {}", doc.number)),
-            );
-            set.movement(stock_movement(
-                store.warehouse,
-                item.filter(|_| store.item_accounting),
-                -1,
-                qty_from,
-                l.sale,
-            ));
+            transfer.leave_store(&line, &mut set);
         }
         Ok(set)
     }
 }
 
-/// The invariants of «Повернення товарів з магазину» (`engine::typed::DocInvariants`):
+/// A return or a transfer from a store being posted.
+struct Transfer<'a, 'c> {
+    ctx: &'a PostingCtx<'c>,
+    doc: &'a Document,
+    store: Store,
+    policy: RetailPolicy,
+    content: String,
+}
+
+impl Transfer<'_, '_> {
+    /// The quantity of a line as 282 of `store` keeps it: none in a store by the sum.
+    fn qty_in(&self, store: &Store, line: &OutLine) -> Qty {
+        if store.item_accounting {
+            line.qty
+        } else {
+            Qty::ZERO
+        }
+    }
+
+    /// The goods come back to the warehouse at their cost. The account is the one the item is kept
+    /// on there: 281 goods, 26 own products. The return is an operation of its day, not the
+    /// correction of an error (Положення № 88 п. 4), so it is no storno of the transfer.
+    fn to_warehouse(
+        &self,
+        line: &OutLine,
+        warehouse: Ref<Warehouse>,
+        stock: &StockAccounts,
+        set: &mut MovementSet,
+    ) -> Result<()> {
+        let mut entry = acc::entry(
+            acc::GOODS_IN_WAREHOUSE.with((line.item, warehouse)),
+            s282(&self.store, Some(line.item)),
+            line.cost,
+        )
+        .dr_qty(line.qty)
+        .content(self.content.clone());
+        entry.dr = stock.of(self.ctx, &line.item.id())?.into_account();
+        set.entry(with_qty_282(
+            entry,
+            &self.store,
+            self.qty_in(&self.store, line),
+            false,
+        ));
+        set.movement(
+            StockMove::receipt(warehouse.id(), line.item.id())
+                .batch(self.doc.id)
+                .qty(line.qty)
+                .amount(line.cost)
+                .movement(),
+        );
+        Ok(())
+    }
+
+    /// The goods go to another store at sale prices: their cost and the markup of its own prices.
+    fn to_store(&self, line: &OutLine, receiver: &Store, set: &mut MovementSet) -> Result<()> {
+        let item = Some(line.item);
+        let mut entry = acc::entry(s282(receiver, item), s282(&self.store, item), line.cost)
+            .content(self.content.clone());
+        if receiver.item_accounting {
+            entry = entry.dr_qty(line.qty);
+        }
+        set.entry(with_qty_282(
+            entry,
+            &self.store,
+            self.qty_in(&self.store, line),
+            false,
+        ));
+
+        let markup = line.sale_to - line.cost;
+        if markup.is_negative() {
+            let expense = self
+                .ctx
+                .require_catalog_by_code(ExpenseItem::CODE, WRITEDOWN_ITEM)?;
+            set.entry(
+                acc::entry(
+                    acc::INVENTORY_IMPAIRMENT.with(Some(Ref::new(expense.id))),
+                    s282(receiver, item),
+                    -markup,
+                )
+                .content(format!(
+                    "Ціна в магазині-отримувачі нижча за собівартість (НП(С)БО 9 п. 25), {}",
+                    self.doc.number
+                )),
+            );
+        } else {
+            set.entry(
+                acc::entry(
+                    s282(receiver, item),
+                    s285(receiver, &self.policy, item),
+                    markup,
+                )
+                .content(format!(
+                    "Торгова націнка магазину-отримувача, {}",
+                    self.doc.number
+                )),
+            );
+        }
+
+        set.movement(stock_movement(
+            receiver.warehouse,
+            item.filter(|_| receiver.item_accounting),
+            1,
+            self.qty_in(receiver, line),
+            line.sale_to,
+        ));
+        if receiver.item_accounting {
+            set.info(price_write(
+                self.doc,
+                receiver.warehouse,
+                line.item,
+                line.price_to,
+                self.doc.seq,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The markup of the goods that left the store, and its stock.
+    fn leave_store(&self, line: &OutLine, set: &mut MovementSet) {
+        let item = Some(line.item);
+        set.entry(
+            acc::entry(
+                s285(&self.store, &self.policy, item),
+                s282(&self.store, item),
+                line.markup,
+            )
+            .content(format!("Списання торгової націнки, {}", self.doc.number)),
+        );
+        set.movement(stock_movement(
+            self.store.warehouse,
+            item.filter(|_| self.store.item_accounting),
+            -1,
+            self.qty_in(&self.store, line),
+            line.sale,
+        ));
+    }
+}
+
+/// The invariants of «Повернення товарів з магазину» (`module_sdk_ledger::typed::DocInvariants`):
 /// the store at sale prices, the receiver by the target, the rows.
 impl DocInvariants for RetailTransferOut {
     type Reading = DocDraft<RetailTransferOut>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -489,15 +566,13 @@ impl DocInvariants for RetailTransferOut {
             if let Some(item) = row.item {
                 check_store_item(ctx, item, path(goods, i, f.item), msg, errors)?;
             }
-            // saturate: a blank quantity is zero here and rejected right here as not positive
-            if !row.qty.unwrap_or_default().is_positive() {
+            if !row.qty.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(goods, i, f.qty),
                     msg("кількість має бути більшою за нуль"),
                 ));
             }
-            // saturate: a blank sales value is zero here and rejected right here as not positive
-            if !itemised && !row.sale.unwrap_or_default().is_positive() {
+            if !itemised && !row.sale.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(goods, i, f.sale),
                     msg("вкажіть суму товару в цінах продажу"),
@@ -510,7 +585,7 @@ impl DocInvariants for RetailTransferOut {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailTransferOutType)
         .place(crate::model::MODULE, 40)
         .moves_stock()

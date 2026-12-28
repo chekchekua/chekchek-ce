@@ -8,11 +8,15 @@
 //! пп. 14.1.11 ПКУ with the document that confirms it, the total and the total in words) and the
 //! positions and names of the persons who drew it up (the commission) and approved it.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::bad_debt_writeoff::{
@@ -115,18 +119,10 @@ pub fn writeoff_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<WriteoffData>
     ]);
     t.fit_width(data::PORTRAIT_WIDTH_MM);
     let commission = doc.table(WriteoffTables::F.commission)?;
-    let members = print::commission::members_of(ctx, &commission, doc.date)?;
-    let mut signatures = print::commission::signatures(&members);
-    signatures.push(data::signature(
-        "Затверджую",
-        "Керівник",
-        &org.director_name,
-    ));
-    signatures.push(data::signature(
-        "Головний бухгалтер",
-        "",
-        &org.accountant_name,
-    ));
+    let members = commission::members_of(ctx, &commission, doc.date)?;
+    let mut signatures = commission::signatures(&members);
+    signatures.push(data::head_signature("Затверджую", &org));
+    signatures.push(data::accountant_signature("", &org));
     let mut info = vec![["Дата списання".to_string(), format::date(doc.date)]];
     if let Some(basis) = h.basis.filter(|b| !b.is_empty()) {
         info.push(["Підстава".to_string(), basis]);

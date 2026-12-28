@@ -8,10 +8,14 @@
 //! (the employee is informed of the new terms of pay, ст. 103 КЗпП).
 
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use chrono::NaiveDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::salary_change::{
@@ -45,9 +49,27 @@ struct SalaryChangeOrderData {
     rows: Value,
     indexation: String,
     basis: String,
-    comment: String,
     head: Value,
     signatures: [Value; 2],
+}
+
+/// «Підстава» with the day the employees were told of the change (ст. 103 КЗпП).
+fn basis_text(basis: &str, notice: Option<NaiveDate>) -> String {
+    match notice.map(format::date) {
+        None => basis.to_string(),
+        Some(day) if basis.is_empty() => format!("Працівників повідомлено {day} (ст. 103 КЗпП)"),
+        Some(day) => format!("{basis}; працівників повідомлено {day} (ст. 103 КЗпП)"),
+    }
+}
+
+/// The salary of a cell; an hourly tariff says that it is for an hour.
+fn salary_cell(amount: Amount, hourly: bool) -> String {
+    let amount = format::amount(amount);
+    if hourly {
+        format!("{amount} за годину")
+    } else {
+        amount
+    }
 }
 
 impl PrintForm for SalaryChangeOrder {
@@ -61,6 +83,7 @@ impl PrintForm for SalaryChangeOrder {
         let doc = expect_document(input, "Наказ про зміну посадових окладів")?;
         let title = "Наказ про зміну посадових окладів";
         let org = ctx.organization(&doc.org, doc.date)?;
+
         // A draft prints too: the fields are read one by one.
         let (h, f) = (SalaryChangeHeader::F, SalaryChangeRow::F);
         let effective = doc.header.read_req(h.effective_date)?;
@@ -97,12 +120,8 @@ impl PrintForm for SalaryChangeOrder {
                 emp.name.clone(),
                 emp.code.clone(),
                 position_on(ctx, &doc.org, &emp, effective)?,
-                // saturate: print: a missing or unreadable value prints as a blank cell (the
-                // document was checked when posted)
-                format::amount(r.read(f.old_salary)?.unwrap_or_default()),
-                // saturate: print: a missing or unreadable value prints as a blank cell (the
-                // document was checked when posted)
-                format::amount(r.read(f.new_salary)?.unwrap_or_default()),
+                salary_cell(r.read_or_default(f.old_salary)?, emp.is_hourly()),
+                salary_cell(r.read_or_default(f.new_salary)?, emp.is_hourly()),
                 rate,
                 format::date(effective),
                 String::new(),
@@ -123,19 +142,10 @@ impl PrintForm for SalaryChangeOrder {
             } else {
                 ""
             }).to_string(),
-            // ст. 103 КЗпП: the day the employees were told of the change
-            basis: match (doc.header.read(h.basis)?, doc.header.read(h.notice_date)?) {
-                (Some(b), Some(n)) => format!(
-                    "{b}; працівників повідомлено {} (ст. 103 КЗпП)",
-                    format::date(n)
-                ),
-                (None, Some(n)) => {
-                    format!("Працівників повідомлено {} (ст. 103 КЗпП)", format::date(n))
-                }
-                (Some(b), None) => b,
-                (None, None) => String::new(),
-            },
-            comment: (doc.comment.trim()).to_string(),
+            basis: basis_text(
+                doc.header.read_or_default(h.basis)?.trim(),
+                doc.header.read(h.notice_date)?,
+            ),
             head: head_signature(&org),
             signatures: [
                 executor(ctx, "Виконавець"),

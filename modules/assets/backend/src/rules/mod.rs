@@ -34,16 +34,18 @@ pub mod tax_cost_threshold;
 pub mod tax_min_useful_life;
 pub mod tax_residual_value;
 
-use engine::closing::StepRecompute;
-use engine::prelude::*;
-use engine::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::invariants::BoundBreach;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use serde::Serialize;
 
 pub use ledger_state::{CAPITAL_INVESTMENT_CLEARED, CARD_REGISTER_LEDGER_AGREE};
 
 /// The edition of НП(С)БО 7 that the references were checked against.
-pub(crate) const RNP7: kernel::trace::Redaction = (2022, 7, 29);
+pub(crate) const RNP7: module_sdk_ledger::kernel::trace::Redaction = (2022, 7, 29);
 /// The edition of Інструкція № 291.
-pub(crate) const R291: kernel::trace::Redaction = (2025, 12, 23);
+pub(crate) const R291: module_sdk_ledger::kernel::trace::Redaction = (2025, 12, 23);
 /// The program version that introduced the rules.
 pub(crate) const SINCE: &str = "0.5.0";
 
@@ -53,6 +55,23 @@ pub(crate) fn np7(article: &str) -> Basis {
 
 pub(crate) fn i291(article: &str) -> Basis {
     Basis::verified("Інструкція № 291", article, R291.0, R291.1, R291.2)
+}
+
+/// The value of the part `i` of the key of a breach, in the order its rule writes them.
+pub(crate) fn key_part<'a>(b: &'a BoundBreach<'_>, i: usize) -> &'a str {
+    // saturate: the rule writes every part it reads, so the fallback is unreachable
+    b.key.get(i).map_or("", |p| p.value.as_str())
+}
+
+/// The name of the object a breach is about: the first part of its key.
+pub(crate) fn key_name<'a>(b: &'a BoundBreach<'_>) -> &'a str {
+    // saturate: the rule writes every part it reads, so the fallback is unreachable
+    b.key.first().map_or("", |p| p.name.as_str())
+}
+
+/// The JSON of the key or of the details of a finding.
+pub(crate) fn json_of(value: impl Serialize) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
 }
 
 /// The moment a state rule judges: the end of the area (the month a closing step checks), or
@@ -80,8 +99,8 @@ pub const DEPRECIATION_ACCRUED_MONTHLY: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 

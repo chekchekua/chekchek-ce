@@ -6,12 +6,12 @@
 //! [`DismissalBasis`] and a version that names it.
 
 use chrono::NaiveDate;
-use engine::norms::keys::def;
-use engine::norms::{
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{
     BasisKind, NormColumn, NormDef, NormGroup, NormKind, NormList, NormRow, NormSwitch, NormUnit,
     in_group,
 };
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::DismissalBasis;
 
@@ -115,7 +115,7 @@ pub const MILITARY_SERVICE_KEEPS_JOB: NormSwitch = NormSwitch::new(def(
 /// The severance that the law gives for `basis` on `date`: the row of [`SEVERANCE_MINIMUMS`], or
 /// `None` if there is no severance.
 pub fn severance_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     basis: DismissalBasis,
     date: NaiveDate,
 ) -> Result<Option<SeveranceRow>> {
@@ -129,10 +129,10 @@ pub fn severance_of(
 /// with the first later version of [`DISMISSAL_BASES`] that has it (`None` if there is no such
 /// version).
 pub fn basis_not_in_force(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     basis: DismissalBasis,
     date: NaiveDate,
-) -> Result<Option<Option<engine::norms::NormVersion>>> {
+) -> Result<Option<Option<module_sdk_ledger::norms::NormVersion>>> {
     if DISMISSAL_BASES
         .on(ctx, date)?
         .iter()

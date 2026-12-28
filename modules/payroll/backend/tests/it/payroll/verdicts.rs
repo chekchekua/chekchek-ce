@@ -2,8 +2,8 @@
 //! is judged once per saved version and state of the data it reads, then taken without a trial
 //! posting while nothing it read has changed.
 
-use engine::prelude::*;
-use engine::verdict::{reset_stats, stats};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::verdict::{reset_stats, stats};
 
 use super::common::*;
 
@@ -187,7 +187,7 @@ fn a_verdict_of_another_build_is_judged_again() {
     let id = payroll["id"].clone();
     let (_, judged, hits) = get_counted(&mut t, id.clone());
     assert_eq!((judged, hits), (0, 1), "{}", inputs(&t, &id));
-    let old = engine::verdict::kept(&t.conn).expect("the kept verdicts");
+    let old = module_sdk_ledger::verdict::kept(&t.conn).expect("the kept verdicts");
 
     // The next program build over the same database: not current, so opening it rebuilds.
     let next = builder_on("2026-03-15")
@@ -207,8 +207,8 @@ fn a_verdict_of_another_build_is_judged_again() {
     assert_eq!(kept(&t), 0, "no verdict of the old code is left");
 
     // Puts back the verdict of the old build, stamped with the current counters.
-    engine::verdict::restore_kept(&t.conn, &old).expect("restore");
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::verdict::restore_kept(&t.conn, &old).expect("restore");
+    module_sdk_ledger::testing::unguarded(|| {
         t.conn.execute_batch(
             "UPDATE drv_core_document_verdicts SET
                seq_org = coalesce((SELECT seq FROM sys_core_change_seq s

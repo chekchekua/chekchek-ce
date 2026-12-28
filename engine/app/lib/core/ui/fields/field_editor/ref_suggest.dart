@@ -61,8 +61,9 @@ class RefSuggestController extends ChangeNotifier {
   /// «Створити „текст“»: the host opens the quick card ([createItem]).
   final ValueChanged<String> onCreate;
 
-  /// «Відкрити список» (F4): the full picker with the typed text.
-  final ValueChanged<String> onOpenPicker;
+  /// «Відкрити список» (F4): the full picker with the typed text; with
+  /// `showAll`, on the items the typical filter hides ([_outside]).
+  final void Function(String typed, {required bool showAll}) onOpenPicker;
   final VoidCallback? onClosed;
 
   /// Enter in a list with nothing under the cursor (opened without typing, the
@@ -82,6 +83,13 @@ class RefSuggestController extends ChangeNotifier {
   List<RefSuggestion> _rows = const [];
   int? _total;
   String? _error;
+
+  /// The typical conditions behind the rows ([RefSuggestList.filter]).
+  String? _filter;
+
+  /// The items the typed text finds outside that filter
+  /// ([RefSuggestList.outside]).
+  RefsOutside? _outside;
 
   /// The text the rows on screen were found for.
   String? _loadedQuery;
@@ -161,6 +169,8 @@ class RefSuggestController extends ChangeNotifier {
     _rows = const [];
     _total = null;
     _error = null;
+    _filter = null;
+    _outside = null;
     _loadedQuery = null;
     _moved = false;
     _cursor = query.trim().isEmpty ? _noCursor : 0;
@@ -208,19 +218,26 @@ class RefSuggestController extends ChangeNotifier {
       if (_disposed || seq != _seq || !isOpen) return;
       _rows = found.rows;
       _total = found.total;
+      _filter = found.filter;
+      _outside = found.outside;
       _canCreate = found.canCreate;
       _error = null;
       _loadedQuery = q;
       _loading = false;
       // The most exact match comes first (the server ranks them); with no match
-      // the cursor is on «Створити» (or «Відкрити список»). Without typed text
-      // nothing is under the cursor until ↑ ↓, and Enter moves on ([onPass]).
+      // the cursor is on «Створити» (or «Відкрити список»: also when the item
+      // exists outside the filter, so Enter does not make a second card of
+      // it). Without typed text nothing is under the cursor until ↑ ↓, and
+      // Enter moves on ([onPass]).
       final first = found.rows.indexWhere((r) => r.selectable);
       _cursor = q.isEmpty && !_moved
           ? _currentIn(found.rows)
           : found.exact >= 0
           ? found.exact
-          : (first >= 0 ? first : found.rows.length);
+          : first >= 0
+          ? first
+          : found.rows.length +
+                (found.canCreate && found.outside != null ? 1 : 0);
       notifyListeners();
       if (_createPending && !_pending) {
         _createPending = false;
@@ -239,6 +256,8 @@ class RefSuggestController extends ChangeNotifier {
       if (_disposed || seq != _seq || !isOpen) return;
       _rows = const [];
       _total = null;
+      _filter = null;
+      _outside = null;
       _error = describeError(err);
       _loadedQuery = q;
       _loading = false;
@@ -262,7 +281,16 @@ class RefSuggestController extends ChangeNotifier {
 
   /// Up to [RefSuggestList.maxRows] values for [query], by the same server
   /// search and choice conditions the picker uses.
-  Future<({List<RefSuggestion> rows, int? total, bool canCreate, int exact})>
+  Future<
+    ({
+      List<RefSuggestion> rows,
+      int? total,
+      bool canCreate,
+      int exact,
+      String? filter,
+      RefsOutside? outside,
+    })
+  >
   _suggest(String query) async {
     const max = RefSuggestList.maxRows;
     final target = _target!;
@@ -291,6 +319,8 @@ class RefSuggestController extends ChangeNotifier {
         total: all.length,
         canCreate: false,
         exact: at < 0 ? -1 : shown.indexWhere((a) => a.code == query),
+        filter: null,
+        outside: null,
       );
     }
     // A catalog item code (`codeOf`): the rows come from the catalog and the
@@ -324,6 +354,8 @@ class RefSuggestController extends ChangeNotifier {
         total: page.items.length >= page.total ? items.length : page.total,
         canCreate: false,
         exact: at < 0 ? -1 : shown.indexWhere((i) => i.code == items[at].code),
+        filter: null,
+        outside: null,
       );
     }
     final type = meta.refType;
@@ -333,6 +365,8 @@ class RefSuggestController extends ChangeNotifier {
         total: null,
         canCreate: false,
         exact: -1,
+        filter: null,
+        outside: null,
       );
     }
     List<DocumentTypeMeta> docTypes;
@@ -368,6 +402,8 @@ class RefSuggestController extends ChangeNotifier {
         total: page.total,
         canCreate: false,
         exact: -1,
+        filter: _typicalFilter(page.applied),
+        outside: null,
       );
     }
     final catalog = await container.read(catalogTypeProvider(type).future);
@@ -410,7 +446,51 @@ class RefSuggestController extends ChangeNotifier {
           catalog.creatable &&
           container.read(catalogCardOpenerProvider) != null,
       exact: -1,
+      filter: _typicalFilter(page.applied),
+      outside: items.isEmpty && page.hasSoft && query.isNotEmpty
+          ? await _outsideOf(api, target, request, query, catalog)
+          : null,
     );
+  }
+
+  /// The items the typed text finds once the typical filter is lifted: the
+  /// card exists, and the list must not send the user to make it again. `null`
+  /// if there are none.
+  static Future<RefsOutside?> _outsideOf(
+    LedgerApi api,
+    RefSuggestTarget target,
+    ChoiceRequest? request,
+    String query,
+    CatalogTypeMeta? catalog,
+  ) async {
+    final page = await api.catalogList(
+      type: target.meta.refType!,
+      org: (catalog?.orgScoped ?? false) ? target.org : null,
+      search: query,
+      limit: RefSuggestList.maxRows,
+      choice: request,
+      choiceAll: true,
+      dataIn: target.dataIn,
+      subtype: target.meta.subtype,
+    );
+    final items = [
+      for (final i in page.items)
+        if (!i.deletionMark && (target.meta.choosesGroups || !i.isGroup)) i,
+    ];
+    if (items.isEmpty) return null;
+    return (
+      total: page.items.length >= page.total ? items.length : page.total,
+      first: items.first.presentedBy(catalog?.presentation),
+    );
+  }
+
+  /// The conditions of the field that the full list lifts («Показати всі»).
+  static String? _typicalFilter(List<ChoiceApplied> applied) {
+    final soft = [
+      for (final a in applied)
+        if (!a.strict) a.display,
+    ];
+    return soft.isEmpty ? null : soft.join(' · ');
   }
 
   /// The quick card of a new item of the target's catalog, named [name], over
@@ -428,7 +508,7 @@ class RefSuggestController extends ChangeNotifier {
       org: request?.org ?? target.org,
       choice: request,
       initialName: name,
-      isGroup: false,
+      isGroup: target.meta.choosesOnlyGroups,
       subtype: target.meta.subtype,
     ));
     final id = saved?.id;
@@ -462,8 +542,9 @@ class RefSuggestController extends ChangeNotifier {
 
   void _openPicker() {
     final q = query;
+    final showAll = !_pending && _outside != null;
     close();
-    onOpenPicker(q);
+    onOpenPicker(q, showAll: showAll);
   }
 
   /// Enter, or a click, at cursor position [index]: a match, «Створити» or
@@ -646,8 +727,11 @@ class RefSuggestController extends ChangeNotifier {
               loading: _loading,
               canCreate: _canCreate,
               createRefused: _createRefused,
+              createsGroup: target.meta.choosesOnlyGroups,
               total: _total,
               error: _error,
+              filter: _filter,
+              outside: _outside,
               maxHeight: geometry.maxHeight,
               onRow: _choose,
               onCreate: _create,

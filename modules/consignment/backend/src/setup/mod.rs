@@ -1,19 +1,25 @@
 //! The module's seeder: the expense item «Комісійна винагорода» (рах. 93), the income item
 //! «Відшкодування раніше списаних активів» (716) for claims on a shortage and the expense item of
-//! the minimum VAT base (949, the core's `engine::vat::min_base::EXPENSE_ITEM`), each «create if
-//! missing» (`engine::seeding`). The builder of the print samples is in [`samples`].
+//! the minimum VAT base (949, the core's `module_sdk_ledger::vat::min_base::EXPENSE_ITEM`), each
+//! «create if missing» (`module_sdk_ledger::seeding`). The builder of the print samples is in
+//! [`samples`].
 
 pub mod samples;
 
-use engine::acc;
-use engine::app::Seed;
-use engine::core_catalogs::IncomeItem;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItemData};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::seeding::ensure_catalog_item;
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItemData};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples::{Samples, sample};
+use module_sdk_ledger::rule_start::changed;
+use module_sdk_ledger::seeding::ensure_catalog_item;
+use module_sdk_ledger::typed::{FieldSet, Kind};
+use module_sdk_ledger::vat::min_base;
 
+use crate::calculators::off_balance::AGENT_SHORTAGE_BY_COVER_DATE;
+use crate::documents::codes;
 use crate::model::COMMISSION_FEE;
 
 /// Builds a card's data: the structure written over an empty row.
@@ -52,8 +58,8 @@ fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
     ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
-        engine::vat::min_base::EXPENSE_ITEM,
-        engine::vat::min_base::EXPENSE_ITEM_NAME,
+        min_base::EXPENSE_ITEM,
+        min_base::EXPENSE_ITEM_NAME,
         data(ExpenseItemData {
             account: Some(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
             kind: Some(ExpenseKind::Other),
@@ -65,14 +71,12 @@ fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
 
 /// Registers the seeder and the builder of the print samples.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        crate::documents::codes::TYPES,
-        samples::build,
-    ));
+    m.contribute::<Samples>(sample(codes::TYPES, samples::build));
     m.predefined(
         ExpenseItem::CODE,
-        [COMMISSION_FEE.code(), engine::vat::min_base::EXPENSE_ITEM],
+        [COMMISSION_FEE.code(), min_base::EXPENSE_ITEM],
     );
     m.predefined(IncomeItem::CODE, [IncomeItem::LOSS_RECOVERY.code()]);
     m.seed(Seed::run("consignment.items", seed));
+    changed(m, &AGENT_SHORTAGE_BY_COVER_DATE);
 }

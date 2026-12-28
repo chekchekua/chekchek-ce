@@ -3,11 +3,11 @@
 //! `localtax.eco_co2_rate`, not the cards). The structures of the catalogs write the cards (the
 //! core `TaxData`, `ExpenseItemData`; the module `PollutantData`).
 
-use engine::acc;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, TaxData};
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::{Body, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, TaxData};
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind};
 
 use crate::extensions::tax::LocalOfTax;
 use crate::model::catalogs::{Pollutant, PollutantData};
@@ -90,7 +90,7 @@ pub fn predefined() -> Vec<(&'static str, &'static str)> {
 /// Seeder `localtax.catalogs`: adds the items that the database does not have yet.
 pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
     for tax in TAXES {
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             Tax::CODE,
             tax.code(),
@@ -99,7 +99,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
         )?;
     }
     for item in EXPENSE_ITEMS {
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             ExpenseItem::CODE,
             item.code(),
@@ -108,7 +108,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
         )?;
     }
     for (code, name, co2) in POLLUTANTS {
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             Pollutant::CODE,
             code,

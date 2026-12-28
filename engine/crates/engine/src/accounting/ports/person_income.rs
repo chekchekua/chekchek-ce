@@ -42,10 +42,14 @@ pub struct PersonIncomeRow {
     pub accrued: Amount,
     /// Графа 3: paid in the month (before the taxes withheld).
     pub paid: Amount,
-    /// Графа 4а / 4: ПДФО accrued (withheld) / transferred with the payment.
+    /// Графа 4а: ПДФО accrued (withheld).
     pub pdfo_accrued: Amount,
+    /// ПДФО due to the budget with the income paid (пп. 168.1.2 ПКУ). Графа 4 is not this sum but
+    /// the actual transfer (Порядок № 4, розд. II, підрозд. 2, п. 4: «фактична сума перерахованого
+    /// податку … до бюджету у звітному періоді»): the module that files the calculation divides the
+    /// transfers of the month between the persons.
     pub pdfo_paid: Amount,
-    /// Графа 5а / 5: the military levy.
+    /// Графа 5а: the military levy, and what of it was due with the income paid.
     pub ml_accrued: Amount,
     pub ml_paid: Amount,
     /// The accrual document (to link a finding to it).

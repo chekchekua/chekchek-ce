@@ -1,8 +1,11 @@
 //! Register `production.output` «Випуск продукції».
 
-use engine::kinds::{Division, Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
+use module_sdk_ledger::analytics::object::AnalyticObject;
+use module_sdk_ledger::kinds::{Division, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::attrs::Attr;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
+use serde::{Deserialize, Serialize};
 
 use super::prod_issues::ORDER_DIM;
 use crate::documents::production_order::ProductionOrder;
@@ -53,6 +56,17 @@ pub struct OutputRecord {
     pub qty: Qty,
     #[resource(label = "Сума за плановою собівартістю")]
     pub planned_amount: Amount,
+}
+
+/// The attribute of a work or a service handed over: the cost object whose costs it closes (a
+/// contract, an order). An output to stock has none.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct DeliveredObject(pub Ref<AnalyticObject>);
+
+impl Attr for DeliveredObject {
+    const KEY: &'static str = "costObject";
 }
 
 pub fn def() -> RegisterDef {

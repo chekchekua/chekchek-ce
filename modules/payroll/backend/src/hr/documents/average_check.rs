@@ -26,15 +26,15 @@
 //! payroll of the month of the consent.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, TypedRow};
 
 use crate::domain::text::fmt_amount;
 use crate::hr::documents::dismissal::DismissalHeader;
 use crate::hr::documents::vacation::VacationHeader;
 use crate::hr::queries::employment::doc_types;
 use crate::payroll::PayrollNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// What the employer did about the overpayment of a posted document paid by an average, once its
 /// base period is accrued. A document with a decision is up to date for
@@ -182,9 +182,9 @@ fn pays_of(kind: &Kind, doc: &Document) -> Result<Amount> {
 ///
 /// The traces of a trial that is not kept are dropped; the kept sums keep the explanation of the
 /// version that computed them (the engine carries over the explanation of a value that a save left
-/// as it was, `engine::explain`, `prepare_explanations`).
+/// as it was, `module_sdk_ledger::explain`, `prepare_explanations`).
 pub(crate) fn fill_decided(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     fill: impl FnOnce(&mut Document) -> Result<()>,
 ) -> Result<Option<()>> {
@@ -225,7 +225,7 @@ fn event_of(doc: &Document) -> Result<Option<NaiveDate>> {
 /// A copy of the document, filled again: what saving it would compute now, without a decision about
 /// an overpayment. It runs the fill computation of the document's type over the bounded reads (for
 /// the documents of both areas, [`kind_of`]).
-fn refilled(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Document> {
+fn refilled(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Document> {
     let mut copy = doc.clone();
     copy.header.remove(OVERPAYMENT_FIELD);
     match doc.doc_type.as_str() {
@@ -369,6 +369,7 @@ pub(crate) fn stale(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Sta
         return Ok(None);
     }
     let draft = doc.status != DocStatus::Posted;
+
     // A draft that was never computed has nothing that could be stale.
     let mut computed = false;
     for (field, _) in kind.averages {
@@ -407,19 +408,24 @@ pub(crate) fn stale(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Sta
         draft,
         dismissal: doc.doc_type == doc_types::DISMISSAL,
     };
+
     // An overpayment the accountant decided about is not stale.
     if !draft && !stale.underpaid() && decision_of(doc)?.is_some() {
         return Ok(None);
     }
+
     Ok(Some(stale))
 }
 
 /// Judges a saved document paid by the average: its stale average becomes the warning on its field.
 /// There is one trial fill per saved version and state of the accruals it reads, kept as the
 /// verdict of the document; the form, the posting and the closing read that verdict.
-pub(crate) fn judge(ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+pub(crate) fn judge(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+) -> Result<module_sdk_ledger::DocJudgement> {
     let stale = stale(ctx, doc)?;
-    Ok(engine::DocJudgement {
+    Ok(module_sdk_ledger::DocJudgement {
         detail: stale
             .as_ref()
             .map(|s| {
@@ -500,6 +506,11 @@ pub(crate) fn closing(
         if Period::of(event) != p.next() {
             continue;
         }
+        if doc.doc_type == doc_types::DISMISSAL {
+            let field = DismissalHeader::F.month_pay.name();
+            let notice = crate::payroll::revenue_kept(ctx, &doc, event, field)?;
+            out.extend(notice.map(|n| Diagnostic::from(n.link(Link::Document { id: d.id }))));
+        }
         // The document's verdict gives the same text that its form and its posting warn with,
         // without a second trial fill.
         let Some((stale, underpaid)) = kept(ctx, &doc)? else {
@@ -535,5 +546,6 @@ pub(crate) fn closing(
             notice.cause(cause).link(Link::Document { id: d.id }),
         ));
     }
+
     Ok(out)
 }

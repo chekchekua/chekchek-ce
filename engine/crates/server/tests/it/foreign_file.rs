@@ -407,6 +407,41 @@ fn a_refused_restore_leaves_the_file_of_the_database_in_place() {
     assert_eq!(left, Vec::<String>::new());
 }
 
+/// The backup chosen may be past its thirty days, and the restore begins with a copy of the current
+/// state, which removes such copies of its kind. The chosen one stays: after a restore, and after a
+/// refused one, so it can be tried again.
+#[test]
+fn an_expired_copy_is_restored_from_and_stays() {
+    let (first, id, copy) = copy_of_a_base();
+    let layout = Layout::new(first.path());
+    std::fs::write(
+        layout.backups_root().join(".rule-since"),
+        "2020-01-01T00:00:00",
+    )
+    .expect("rule");
+    let backup = |name: &str| copy.with_file_name(name);
+    let (expired, spoilt) = (
+        "2020-02-01_10-00-00_before-restore.db",
+        "2020-02-02_10-00-00_before-restore.db",
+    );
+    std::fs::copy(&copy, backup(spoilt)).expect("copy");
+    Connection::open(backup(spoilt))
+        .expect("copy")
+        .execute_batch("ALTER TABLE pri_core_users ADD COLUMN zz TEXT")
+        .expect("alter");
+
+    let s = start(first.path());
+    let token = enter(&s, &id);
+    let answer = restore(&s, &id, &token, spoilt);
+    assert_eq!(answer["error"]["code"], 1006, "{answer}");
+    assert!(backup(spoilt).is_file());
+
+    std::fs::copy(&copy, backup(expired)).expect("copy");
+    let answer = restore(&s, &id, &token, expired);
+    assert_eq!(answer["result"]["restored"], expired, "{answer}");
+    assert!(backup(expired).is_file());
+}
+
 /// What a file changed outside the program may look like while its catalog is in order.
 const ALTERATIONS: [(&str, &str); 7] = [
     (

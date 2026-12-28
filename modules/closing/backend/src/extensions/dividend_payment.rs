@@ -11,6 +11,9 @@
 //!   (абз. 2) — within the dividends to the participants the advance is levied from (додаток АВ,
 //!   рядки 4, 5). The rate — the base rate of ст. 136 (`closing.profit_tax_rate`; Закон № 3474-IX
 //!   from 08.12.2023 changed only the words, 18 % for a non-financial company).
+//! * A parent company does not pay the advance from the dividends within those it received
+//!   (пп. 57.1-1.3 абз. 2): the base of the year is counted as the form does (рядок 5 = 1 − 1.1 − 2
+//!   − 3, not above line 4), and the payment accrues what the earlier payments of the year have not.
 //! * TEMPORARY: the excess is computed by the decision, and the whole advance of the decision falls
 //!   on the first payment to a participant it is levied from — never later than the form.
 //! * The dividends accrued before the start of the accounting have no decision in the base: the
@@ -27,23 +30,27 @@
 //!   dividends records the advance accrued in the register `closing.dividend_advance` (the
 //!   appendices АВ and ЗП of the return, the rule of the payment on time).
 
-use engine::meta::Condition;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::ports::DividendDecisionRow;
 use std::marker::PhantomData;
 
 use crate::rules::notices::ClosingDocNotice;
-use engine::extension::{Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey};
-use engine::kinds::Tax;
-use engine::notice::Notice;
-use engine::ports::{DividendPaymentOp, DividendPaymentView};
-use engine::prelude::*;
-use engine::typed::{
-    ByCap, CapKind, CapSource, DocFields, Kind, NoTables, RegisterRecord, TypedRow,
+use module_sdk_ledger::extension::{
+    Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey,
 };
-use kernel::{Percent, Rounding};
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{DividendPaymentOp, DividendPaymentView};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    AnyDocRef, ByCap, CapKind, CapSource, DocFields, Kind, NoTables, RegisterRecord, TypedRow,
+};
 
 use crate::domain::format::money;
 use crate::model::norms::PROFIT_TAX_RATE;
-use crate::registers::dividend_advance::{AdvanceOp, DividendAdvanceRecord};
+use crate::queries::dividends_received::dividend_offset;
+use crate::registers::dividend_advance::{AdvanceOp, DividendAdvanceRecord, accrued_by_payments};
 
 /// The extension on the payments of dividends of the capability `C` (a bank account, the cash
 /// desk): its fields are [`DividendAdvanceFields`].
@@ -78,6 +85,8 @@ struct Advance {
     /// The excess of the decision's dividends over the object (all the dividends when the year's
     /// tax is not paid; line 4 АВ).
     excess: Amount,
+    /// The dividends received by the parent company that lower the base (lines 2 and 3 АВ).
+    received: Amount,
     /// The dividends the advance is levied from (line 5 АВ).
     base: Amount,
     /// The advance of the decision: the whole of it falls on this payment, the first one.
@@ -86,14 +95,16 @@ struct Advance {
 
 /// Whether a counterparty is a natural person (a ФОП or an individual: пп. 57.1-1.3 «фізичним
 /// особам»).
-pub(crate) fn natural_person(r: &dyn engine::BoundedReads, cp: &Id) -> Result<bool> {
+pub(crate) fn natural_person(r: &dyn module_sdk_ledger::BoundedReads, cp: &Id) -> Result<bool> {
     let Some(c) = r.catalog_item_opt(cp)? else {
         return Ok(false);
     };
-    Ok(c.data_draft::<engine::core_catalogs::CounterpartyData>()
-        .strict()?
-        .kind
-        .is_some_and(|k| k.is_natural_person()))
+    Ok(
+        c.data_draft::<module_sdk_ledger::core_catalogs::CounterpartyData>()
+            .strict()?
+            .kind
+            .is_some_and(|k| k.is_natural_person()),
+    )
 }
 
 /// What the advance of a payment of dividends is.
@@ -161,7 +172,7 @@ pub(crate) struct Payment {
 /// the sequence of the documents (a payment posted again reads the later ones of its day too).
 fn paid_before(
     r: &dyn PostingReads,
-    p: &engine::ports::DividendPayment,
+    p: &module_sdk_ledger::ports::DividendPayment,
     id: &Id,
     date: Date,
 ) -> Result<bool> {
@@ -179,9 +190,9 @@ fn paid_before(
 /// The first of the payments in the order of the books ([`paid_before`]).
 fn first_of<'a>(
     r: &dyn PostingReads,
-    payments: impl IntoIterator<Item = &'a engine::ports::DividendPayment>,
+    payments: impl IntoIterator<Item = &'a module_sdk_ledger::ports::DividendPayment>,
 ) -> Result<Option<Id>> {
-    let mut first: Option<&engine::ports::DividendPayment> = None;
+    let mut first: Option<&module_sdk_ledger::ports::DividendPayment> = None;
     for p in payments {
         let sooner = match first {
             Some(f) => paid_before(r, p, &f.payment, f.date)?,
@@ -215,7 +226,7 @@ fn without_object(r: &dyn PostingReads, id: &Id) -> Result<Option<String>> {
 /// not hold them. `named` — the participants of the posted decisions.
 fn debt_of(
     r: &dyn PostingReads,
-    port: &dyn engine::ports::DividendPayments,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
     named: &[Id],
     p: &Payment,
 ) -> Result<std::result::Result<Debt, Unknown>> {
@@ -231,11 +242,12 @@ fn debt_of(
             .collect();
         for b in r.account_balance(
             &p.org,
-            &AccountQuery::new(engine::acc::DIVIDENDS_PAYABLE.code()).by_subconto(1),
+            &AccountQuery::new(module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code()).by_subconto(1),
             MomentBound::end_of_day(date),
         )? {
             let debt = -b.net();
-            if let Some(cp) = engine::stored_id(b.sub[0].as_deref(), "учасник на рахунку 671")?
+            if let Some(cp) =
+                module_sdk_ledger::stored_id(b.sub[0].as_deref(), "учасник на рахунку 671")?
                 && debt.is_positive()
                 && !named.contains(&cp)
             {
@@ -281,7 +293,7 @@ fn debt_of(
 /// entered: no posted decision names the participant and the books do not hold the dividends;
 /// `None`: it is computed.
 pub(crate) fn not_computed(r: &dyn PostingReads, p: &Payment) -> Result<Option<Unknown>> {
-    let Some(port) = r.port::<dyn engine::ports::DividendPayments>() else {
+    let Some(port) = r.port::<dyn module_sdk_ledger::ports::DividendPayments>() else {
         return Ok(None);
     };
     let named = named(port, r, &p.org, p.date)?;
@@ -293,7 +305,7 @@ pub(crate) fn not_computed(r: &dyn PostingReads, p: &Payment) -> Result<Option<U
 
 /// The participants of the posted decisions dated up to `date`.
 fn named(
-    port: &dyn engine::ports::DividendPayments,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
     r: &dyn PostingReads,
     org: &Id,
     date: Date,
@@ -303,6 +315,160 @@ fn named(
         .into_iter()
         .map(|d| d.counterparty)
         .collect())
+}
+
+/// The dividends that the advance of a payment is counted from.
+struct Dividends {
+    all: Amount,
+    /// The part of the participants the advance is levied from (пп. 57.1-1.3: not from the
+    /// dividends to individuals).
+    levied: Amount,
+    /// The first of the earlier payments of the same dividends.
+    first: Option<Id>,
+    /// The dividends are the debt on 671: no posted decision names the participant.
+    from_debt: bool,
+}
+
+/// The dividends of a decision with the rows `shares`; `None` when the advance is not levied from
+/// those of the participant paid.
+fn of_decision(
+    r: &dyn PostingReads,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
+    shares: &[&DividendDecisionRow],
+    decided: Date,
+    p: &Payment,
+) -> Result<Option<Dividends>> {
+    let mut all = Amount::ZERO;
+    let mut levied = Amount::ZERO;
+    let mut legal: Vec<Id> = Vec::new();
+    for d in shares {
+        all += d.amount;
+        if !natural_person(r, &d.counterparty)? {
+            levied += d.amount;
+            legal.push(d.counterparty);
+        }
+    }
+    if !legal.contains(&p.counterparty) {
+        return Ok(None);
+    }
+
+    let mut earlier = Vec::new();
+    for e in port.payments(r, &p.org, decided, p.date)? {
+        if e.counterparty.is_some_and(|c| legal.contains(&c)) && paid_before(r, &e, &p.id, p.date)?
+        {
+            earlier.push(e);
+        }
+    }
+    Ok(Some(Dividends {
+        all,
+        levied,
+        first: first_of(r, &earlier)?,
+        from_debt: false,
+    }))
+}
+
+/// The dividends of a payment: of the latest posted decision that names the participant, or, without
+/// one, the debt on 671. `Err` is the answer when they give no advance; `object` is the object of
+/// the year as it is entered.
+fn dividends_of(
+    r: &dyn PostingReads,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
+    p: &Payment,
+    object: Option<Amount>,
+) -> Result<std::result::Result<Dividends, Option<Unknown>>> {
+    let rows = port.decisions(r, &p.org, p.date)?;
+    let decision = rows
+        .iter()
+        .filter(|d| d.counterparty == p.counterparty)
+        .max_by_key(|d| d.date);
+    if let Some(decision) = decision {
+        let shares: Vec<_> = rows
+            .iter()
+            .filter(|d| d.decision == decision.decision)
+            .collect();
+        return Ok(of_decision(r, port, &shares, decision.date, p)?.ok_or(None));
+    }
+
+    if natural_person(r, &p.counterparty)? {
+        return Ok(Err(None));
+    }
+    let named: Vec<Id> = rows.iter().map(|d| d.counterparty).collect();
+    Ok(match debt_of(r, port, &named, p)? {
+        Ok(debt) if debt.first.is_none() && object.is_none() => Err(Some(Unknown::NoObject)),
+        Ok(debt) => Ok(Dividends {
+            all: debt.dividends,
+            levied: debt.dividends,
+            first: debt.first,
+            from_debt: true,
+        }),
+        Err(why) => Err(Some(why)),
+    })
+}
+
+/// Whether the profit tax owed on 641 at the start of the day is paid.
+fn tax_paid(r: &dyn PostingReads, org: &Id, date: Date) -> Result<bool> {
+    let tax = r.require_catalog_by_code(Tax::CODE, Tax::PROFIT_TAX.code())?;
+    let owed = -r.account_net(
+        org,
+        &AccountQuery::new(module_sdk_ledger::acc::TAXES.code()).sub(0, tax.id),
+        MomentBound::start_of_day(date),
+    )?;
+    Ok(!owed.is_positive())
+}
+
+/// The dividends of the year `year` that the payment `earlier` of `gross` to a legal person counted:
+/// the first payment of a decision counts all of them, the next ones of the same year nothing more.
+fn levied_by(
+    r: &dyn PostingReads,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
+    earlier: &Payment,
+    gross: Amount,
+    year: Date,
+) -> Result<Amount> {
+    // Without a decision in the books the payment itself is all that is known.
+    let Ok(of) = dividends_of(r, port, earlier, None)? else {
+        return Ok(gross);
+    };
+    let Some(first) = of.first else {
+        return Ok(of.levied);
+    };
+    let of_year = r.document_opt(&first)?.is_some_and(|d| d.date >= year);
+    Ok(if of_year { Amount::ZERO } else { gross })
+}
+
+/// The base of the advance of a payment of a parent company: line 5 АВ of the year with this
+/// payment (the dividends paid to the participants the advance is levied from, above the received
+/// ones, not above the excess) less the base of the earlier payments of the year.
+fn base_above_received(
+    r: &dyn PostingReads,
+    port: &dyn module_sdk_ledger::ports::DividendPayments,
+    p: &Payment,
+    dividends: &Dividends,
+    excess: Amount,
+    received: Amount,
+) -> Result<Amount> {
+    let year = Period::of(p.date).year_start().first_day();
+    let mut levied = dividends.levied;
+    for e in port.payments(r, &p.org, year, p.date)? {
+        if let Some(cp) = e.counterparty
+            && paid_before(r, &e, &p.id, p.date)?
+            && !natural_person(r, &cp)?
+        {
+            let earlier = Payment {
+                id: e.payment,
+                org: p.org,
+                date: e.date,
+                counterparty: cp,
+            };
+            levied += levied_by(r, port, &earlier, e.gross, year)?;
+        }
+    }
+    let (_, earlier_excess, earlier_base) =
+        accrued_by_payments(r, &p.org, year, p.date, Some(AnyDocRef(p.id)))?;
+    let of_year = (levied - received)
+        .max_of(Amount::ZERO)
+        .min_of(earlier_excess + excess);
+    Ok((of_year - earlier_base).max_of(Amount::ZERO))
 }
 
 /// The advance of the payment.
@@ -324,68 +490,22 @@ fn advance(
     if !profile.tax_system.is_general() || profile.regime.special_resident() {
         return Ok(Answer::NotAsked);
     }
-    let Some(port) = r.port::<dyn engine::ports::DividendPayments>() else {
+    let Some(port) = r.port::<dyn module_sdk_ledger::ports::DividendPayments>() else {
         return Ok(Answer::NotAsked);
     };
-    let rows = port.decisions(r, &org, date)?;
-    // The decision: the latest posted one that names the participant.
-    let decision = rows
-        .iter()
-        .filter(|d| d.counterparty == cp.id())
-        .max_by_key(|d| d.date)
-        .map(|d| (d.decision, d.date));
-    let mut dividends = Amount::ZERO;
-    let mut levied = Amount::ZERO;
-    // TEMPORARY: the whole advance on the first payment to a participant it is levied from
-    let first = match decision {
-        Some((decision, decided)) => {
-            let mut legal: Vec<Id> = Vec::new();
-            for d in rows.iter().filter(|d| d.decision == decision) {
-                dividends += d.amount;
-                if !natural_person(r, &d.counterparty)? {
-                    levied += d.amount;
-                    legal.push(d.counterparty);
-                }
-            }
-            // пп. 57.1-1.3: not from the dividends to individuals
-            if !legal.contains(&cp.id()) {
-                return Ok(Answer::NotAsked);
-            }
-            let mut earlier = Vec::new();
-            for p in port.payments(r, &org, decided, date)? {
-                if p.counterparty.is_some_and(|c| legal.contains(&c))
-                    && paid_before(r, &p, &on.doc.id, date)?
-                {
-                    earlier.push(p);
-                }
-            }
-            first_of(r, &earlier)?
-        }
-        None => {
-            if natural_person(r, &cp.id())? {
-                return Ok(Answer::NotAsked);
-            }
-            let named: Vec<Id> = rows.iter().map(|d| d.counterparty).collect();
-            let payment = Payment {
-                id: on.doc.id,
-                org,
-                date,
-                counterparty: cp.id(),
-            };
-            match debt_of(r, port, &named, &payment)? {
-                Ok(debt) => {
-                    if debt.first.is_none() && object.is_none() {
-                        return Ok(Answer::Unknown(Unknown::NoObject, amount));
-                    }
-                    dividends = debt.dividends;
-                    levied = debt.dividends;
-                    debt.first
-                }
-                Err(why) => return Ok(Answer::Unknown(why, amount)),
-            }
-        }
+    let payment = Payment {
+        id: on.doc.id,
+        org,
+        date,
+        counterparty: cp.id(),
     };
-    if let Some(first) = first {
+    let dividends = match dividends_of(r, port, &payment, object)? {
+        Ok(dividends) => dividends,
+        Err(None) => return Ok(Answer::NotAsked),
+        Err(Some(why)) => return Ok(Answer::Unknown(why, amount)),
+    };
+    // TEMPORARY: the whole advance on the first payment to a participant it is levied from
+    if let Some(first) = dividends.first {
         // Accrued by the first payment; until it is, every later payment says so.
         return Ok(match without_object(r, &first)? {
             Some(title) => Answer::Unknown(Unknown::FirstWithoutObject(title), amount),
@@ -395,29 +515,29 @@ fn advance(
     let Some(object) = object else {
         return Ok(Answer::NotAsked);
     };
-    // Reads the profit tax owed on 641 at the start of the payment day.
-    let tax = r.require_catalog_by_code(Tax::CODE, Tax::PROFIT_TAX.code())?;
-    let owed = -r.account_net(
-        &org,
-        &AccountQuery::new(engine::acc::TAXES.code()).sub(0, tax.id),
-        MomentBound::start_of_day(date),
-    )?;
-    let paid = !owed.is_positive();
+
+    let paid = tax_paid(r, &org, date)?;
     let excess = if paid {
-        (dividends - object).max_of(Amount::ZERO)
+        (dividends.all - object).max_of(Amount::ZERO)
     } else {
-        dividends
+        dividends.all
     };
     let rate = PROFIT_TAX_RATE.on(r, date)?;
-    let base = excess.min_of(levied);
+    let received = dividend_offset(r, &org, date)?.total();
+    let base = if received.is_positive() {
+        base_above_received(r, port, &payment, &dividends, excess, received)?
+    } else {
+        excess.min_of(dividends.levied)
+    };
     Ok(Answer::Computed(Advance {
-        from_debt: decision.is_none(),
-        dividends,
-        levied,
+        from_debt: dividends.from_debt,
+        dividends: dividends.all,
+        levied: dividends.levied,
         object,
         paid,
         rate,
         excess,
+        received,
         base,
         amount: base.percent(rate, Rounding::Kopeck),
     }))
@@ -433,7 +553,7 @@ impl<C: CapKind<View = DividendPaymentView>> Extension for DividendAdvanceOnPaym
     /// The warning of the object not entered (the payment and the card of its counterparty
     /// alone): it reads no decision and no balance.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         ext: &Draft<Self>,
         phase: Phase,
@@ -478,7 +598,10 @@ impl<C: CapKind<View = DividendPaymentView>> Extension for DividendAdvanceOnPaym
                 let title = match r.document_title(&on.doc.id)? {
                     Some(t) => format!("«{t}»"),
                     // The document is not stored yet.
-                    None => format!("Виплата від {}", kernel::format_date_ua(on.doc.date)),
+                    None => format!(
+                        "Виплата від {}",
+                        module_sdk_ledger::kernel::format_date_ua(on.doc.date)
+                    ),
                 };
                 out.notice(Notice::new(
                     ClosingDocNotice::DividendAdvanceNotComputed,
@@ -509,10 +632,19 @@ impl<C: CapKind<View = DividendPaymentView>> Extension for DividendAdvanceOnPaym
             } else {
                 ""
             };
+            let received = if a.received.is_positive() {
+                format!(
+                    " за вирахуванням дивідендів, отриманих підприємством, {} — внесок з {} (пп. 57.1-1.3 ПКУ)",
+                    money(a.received),
+                    money(a.base)
+                )
+            } else {
+                String::new()
+            };
             out.notice(Notice::new(
                 ClosingDocNotice::DividendAdvanceDue,
                 format!(
-                    "Авансовий внесок з податку на прибуток при виплаті дивідендів — {}: {base} × {}, у межах дивідендів юридичним особам {}. Сплатіть до або одночасно з виплатою (пп. 57.1-1.2 ПКУ).{debt}",
+                    "Авансовий внесок з податку на прибуток при виплаті дивідендів — {}: {base} × {}, у межах дивідендів юридичним особам {}{received}. Сплатіть до або одночасно з виплатою (пп. 57.1-1.2 ПКУ).{debt}",
                     money(a.amount),
                     a.rate.format_ua(),
                     money(a.levied)
@@ -531,7 +663,8 @@ impl<C: CapKind<View = DividendPaymentView>> Extension for DividendAdvanceOnPaym
         out: &mut Moves<Self>,
     ) -> Result<()> {
         if let Answer::Computed(a) = advance(r, on, ext.profit_tax_object)?
-            && a.amount.is_positive()
+            // the excess is line 4 АВ also when the received dividends leave no advance
+            && (a.amount.is_positive() || (a.received.is_positive() && a.excess.is_positive()))
         {
             out.movement(
                 DividendAdvanceRecord {

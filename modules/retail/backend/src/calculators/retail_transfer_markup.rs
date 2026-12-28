@@ -26,10 +26,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::documents::common::{s282, s285};
 use crate::documents::retail_transfer_in::{TRANSFER_ATTR, TransferAttrs};
@@ -37,23 +37,43 @@ use crate::model::catalogs::Store;
 use crate::model::items::WRITEDOWN_ITEM;
 use crate::model::policy::RetailPolicy;
 
-engine::calculator_kind!(
+module_sdk_ledger::calculator_kind!(
     /// `retail.transfer_markup`: the markup of the goods transferred into a store.
     pub RetailTransferMarkup = "retail.transfer_markup"
 );
 
 /// Code (and `source`) of the calculator.
 pub const TRANSFER_MARKUP: &str =
-    <RetailTransferMarkup as engine::platform::ledger::calc::CalculatorKind>::CODE;
+    <RetailTransferMarkup as module_sdk_ledger::calc::CalculatorKind>::CODE;
 
 /// The correction of the cost by a receipt that covers the shortage of the transfer changes the
 /// markup at the date of the receipt. Formerly the markup of the transfer itself was rewritten.
-pub const MARKUP_BY_COVER_DATE: engine::rule_start::ChangedRule = engine::rule_start::ChangedRule {
-    code: "retail.markup_by_cover_date",
-};
+pub const MARKUP_BY_COVER_DATE: module_sdk_ledger::rule_start::ChangedRule =
+    module_sdk_ledger::rule_start::ChangedRule {
+        code: "retail.markup_by_cover_date",
+        change: "торгову націнку переміщеного товару виправляє дата надходження, яке закрило нестачу залишку",
+        given_in: &[module_sdk_ledger::rule_start::GivenIn::Result],
+    };
 
 /// See the module documentation.
 pub struct TransferMarkup;
+
+/// (warehouse, item) → the earliest changed moment. A key without either is not of goods in a
+/// warehouse; one whose id cannot be read is an error, or its markup would silently stay old.
+fn changed_goods(keys: &[(DimKey, Moment)]) -> Result<BTreeMap<(Id, Id), Moment>> {
+    let id = |dim: &str| Id::parse(dim).map_err(|e| Error::internal(e.to_string()));
+    let mut changed: BTreeMap<(Id, Id), Moment> = BTreeMap::new();
+    for (key, moment) in keys {
+        let (Some(warehouse), Some(item)) = (key.dim(0), key.dim(1)) else {
+            continue;
+        };
+        let earliest = changed
+            .entry((id(warehouse)?, id(item)?))
+            .or_insert(*moment);
+        *earliest = (*earliest).min(*moment);
+    }
+    Ok(changed)
+}
 
 impl Calculator for TransferMarkup {
     fn code(&self) -> &str {
@@ -62,9 +82,12 @@ impl Calculator for TransferMarkup {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
-            info: &["accounting_policy", engine::rule_start::RULE_START],
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &[
+                "accounting_policy",
+                module_sdk_ledger::rule_start::RULE_START,
+            ],
             cards: &[],
             posted_cards: &["expense_item", "retail.store"],
             tables: &[],
@@ -76,12 +99,12 @@ impl Calculator for TransferMarkup {
     }
 
     fn watches(&self) -> &[&str] {
-        &[engine::stock::STOCK]
+        &[module_sdk_ledger::stock::STOCK]
     }
 
     /// It reads the entries `inventory.costing` has just written for the transfer in the same round.
     fn after(&self) -> &[&'static str] {
-        &[engine::stock::COSTING]
+        &[module_sdk_ledger::stock::COSTING]
     }
 
     /// Dt 282 Ct 285 (the markup) or Dt 946 Ct 282 (the write-down to the sale price).
@@ -114,20 +137,7 @@ impl Calculator for TransferMarkup {
         org: &Id,
         keys: &[(DimKey, Moment)],
     ) -> Result<()> {
-        // (warehouse, item) → the earliest changed moment
-        let mut dirty: BTreeMap<(Id, Id), Moment> = BTreeMap::new();
-        for (key, moment) in keys {
-            let (Some(wh), Some(item)) = (key.dim(0), key.dim(1)) else {
-                continue;
-            };
-            let (Ok(wh), Ok(item)) = (Id::parse(wh), Id::parse(item)) else {
-                continue;
-            };
-            let slot = dirty.entry((wh, item)).or_insert(*moment);
-            if *moment < *slot {
-                *slot = *moment;
-            }
-        }
+        let dirty = changed_goods(keys)?;
         if dirty.is_empty() {
             return Ok(());
         }
@@ -137,8 +147,8 @@ impl Calculator for TransferMarkup {
         for ((wh, item), from) in dirty {
             let requests = tx.read().costing_requests(
                 org,
-                Some(&engine::document::Loc::one(wh)),
-                Some(engine::typed::AnyItemRef(item)),
+                Some(&module_sdk_ledger::document::Loc::one(wh)),
+                Some(module_sdk_ledger::typed::AnyItemRef(item)),
                 Some(MomentBound::Before(from)),
             )?;
             for req in requests {
@@ -147,7 +157,7 @@ impl Calculator for TransferMarkup {
                 {
                     let former = match former {
                         Some(last) => last,
-                        None => *former.insert(engine::rule_start::fixed_through(
+                        None => *former.insert(module_sdk_ledger::rule_start::fixed_through(
                             &tx.read(),
                             org,
                             &MARKUP_BY_COVER_DATE,
@@ -221,7 +231,7 @@ fn write_markup(
         .gl_entries(&EntryQuery {
             org: Some(*org),
             recorder: Some(req.recorder_id),
-            source: Some(engine::stock::COSTING.into()),
+            source: Some(module_sdk_ledger::stock::COSTING.into()),
             ..Default::default()
         })?
         .into_iter()
@@ -281,4 +291,31 @@ fn write_markup(
         tx.insert_gl_entry(&rec, entry, &chart)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(warehouse: &str, item: &str) -> DimKey {
+        DimKey {
+            register: module_sdk_ledger::stock::STOCK.into(),
+            dims: vec![Some(warehouse.into()), Some(item.into())],
+        }
+    }
+
+    #[test]
+    fn the_earliest_change_of_the_goods_counts() {
+        let (warehouse, item) = (Id::new(), Id::new());
+        let at = |seq| Moment::new("2026-11-10".parse().unwrap(), seq);
+        let key = key(&warehouse.to_string(), &item.to_string());
+        let changed = changed_goods(&[(key.clone(), at(5)), (key, at(2))]).unwrap();
+        assert_eq!(changed, BTreeMap::from([((warehouse, item), at(2))]));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_is_an_error() {
+        let at = Moment::new("2026-11-10".parse().unwrap(), 1);
+        assert!(changed_goods(&[(key("not an id", &Id::new().to_string()), at)]).is_err());
+    }
 }

@@ -1,13 +1,13 @@
-//! Invariants of «Надходження з переробки» on its structure (`engine::typed::DocInvariants`): every
-//! product has its materials, the lines that the materials, the services and the waste name exist,
-//! the products and the waste are inventories, the services are services, the materials are
-//! production stock. The pipeline runs them on posting together with the generic checks and reports
-//! every error at once (1001).
+//! Invariants of «Надходження з переробки» on its structure
+//! (`module_sdk_ledger::typed::DocInvariants`): every product has its materials, the lines that the
+//! materials, the services and the waste name exist, the products and the waste are inventories,
+//! the services are services, the materials are production stock. The pipeline runs them on posting
+//! together with the generic checks and reports every error at once (1001).
 
-use engine::acc;
-use engine::prelude::*;
-use engine::stock::StockAccounts;
-use engine::typed::{DocDraft, DocInvariants, FieldId, TableId};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::StockAccounts;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldId, TableId};
 
 use super::{
     MaterialLine, ProcessingReceipt, ProcessingReceiptHeader, ProcessingReceiptTables, ProductLine,
@@ -46,7 +46,7 @@ impl DocInvariants for ProcessingReceipt {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let h = ProcessingReceiptHeader::F;

@@ -3,6 +3,7 @@
 //! file and arithmetic controls. It is pure (no database), so every step is unit-tested.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -11,6 +12,7 @@ use crate::document::{
     self, DocState, FieldSpec, FormData, Head, Issue, IssueSource, LinkedDoc, Severity, field_title,
 };
 use crate::package::{FillRequest, Filled, FormPackage};
+use crate::xsd::Schema;
 use crate::{autofill, cp1251, schemas, xml, xsd};
 
 /// Role of a file in the package.
@@ -46,14 +48,15 @@ pub struct BuiltFile {
     pub bytes: Vec<u8>,
     /// Values of the fields after the standard ones were added.
     pub data: FormData,
-    /// The type of every field of [`Self::data`] from the XSD (and the module's overrides). It
-    /// tells the client how to show a value: a code typed as text (`TEXT`, `INTEGER`) as is, a sum
-    /// (`KOP`, `INT_UAH`…) with thousands separators.
+    /// The type of every field of `data`: a code (`TEXT`, `INTEGER`) is shown as is, a sum (`KOP`,
+    /// `INT_UAH`…) with thousands separators.
+    // From the XSD and the module's overrides.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub field_types: BTreeMap<String, crate::values::FieldType>,
-    /// The fields of [`BuiltFile::data`] that are header details the program fills from the card
-    /// and the request ([`crate::blank::is_header_requisite`]), each with its name: «Показники»
-    /// shows them apart from the lines of the official form.
+    /// The fields of `data` that are header details, each with its name.
+    // The program fills them from the card and the request
+    // ([`crate::blank::is_header_requisite`]); «Показники» shows them apart from the lines of the
+    // official form.
     pub requisites: Vec<crate::blank::Requisite>,
 }
 
@@ -129,33 +132,62 @@ fn xsd_issues_except(
         .collect()
 }
 
+/// A document of the package: its data and the package that describes it.
 struct Doc<'a> {
     data: FormData,
     role: Role,
     package: &'a FormPackage,
     /// Index of the main document this one belongs to (for annexes of linked forms).
     parent: usize,
-    file_name: String,
-    head: Option<Head>,
 }
 
-fn push_group<'a>(docs: &mut Vec<Doc<'a>>, p: &'a FormPackage, f: Filled, role: Role) {
-    let parent = docs.len();
-    let mut main = f.main;
-    if main.code.is_empty() {
-        main.code = p.code.clone();
+/// A document that has a schema: its standard fields are filled and its file can be named.
+struct Typed<'a> {
+    doc: Doc<'a>,
+    schema: Arc<Schema>,
+    /// The title of the form of the schema.
+    title: &'static str,
+    /// The tags the problems of the card already explain ([`xsd_issues_except`]).
+    explained: Vec<&'static str>,
+}
+
+/// A document with its head and its file name.
+struct Headed<'a> {
+    typed: Typed<'a>,
+    head: Head,
+    file_name: String,
+}
+
+/// The problems of a package while it is assembled.
+#[derive(Default)]
+struct Problems {
+    /// Reported in the order they are found; an error among them stops the building of the files.
+    issues: Vec<Issue>,
+    /// The errors of the data: they block the export, but the files are still built for preview
+    /// («Стать невідома» of an individual in Д1).
+    data_errors: Vec<Issue>,
+}
+
+impl Problems {
+    /// A remark about the data: an error is a data error, anything else a warning.
+    fn about_data(&mut self, issue: Issue) {
+        if issue.is_error() {
+            self.data_errors.push(issue);
+        } else {
+            self.issues.push(issue);
+        }
     }
-    let doc = |data, role| Doc {
-        data,
-        role,
-        package: p,
-        parent,
-        file_name: String::new(),
-        head: None,
-    };
-    docs.push(doc(main, role));
-    for a in f.annexes {
-        docs.push(doc(a, Role::Annex));
+
+    fn stop(&self) -> bool {
+        self.issues.iter().any(Issue::is_error)
+    }
+
+    /// The result when the files cannot be built.
+    fn without_files(self) -> Assembled {
+        Assembled {
+            files: Vec::new(),
+            issues: self.issues,
+        }
     }
 }
 
@@ -169,75 +201,136 @@ pub fn assemble(
     filled: Filled,
     linked: Vec<(&FormPackage, Filled)>,
 ) -> Assembled {
-    let mut issues: Vec<Issue> = Vec::new();
-    // A notice is about the data: an error notice blocks the export like a data error, but the
-    // files are still built for preview («Стать невідома» of an individual in Д1).
-    let mut data_errors: Vec<Issue> = Vec::new();
-    for n in &filled.notices {
-        let issue = Issue::notice(&pkg.code, n.clone());
-        if issue.is_error() {
-            data_errors.push(issue);
-        } else {
-            issues.push(issue);
-        }
-    }
-    // A finding of a rule of integrity at the gate of the filing, with the rule code.
-    for f in &filled.findings {
-        let issue = Issue {
-            code: Some(f.code.to_string()),
-            ..if f.blocks {
-                Issue::error(IssueSource::Data, &pkg.code, f.message.clone())
-            } else {
-                Issue::of(
-                    Severity::Warning,
-                    IssueSource::Check,
-                    &pkg.code,
-                    f.message.clone(),
-                )
-            }
-        };
-        if f.blocks {
-            data_errors.push(issue);
-        } else {
-            issues.push(issue);
-        }
-    }
-    data_errors.extend(filled.errors.iter().map(|(field, message)| {
-        let issue = Issue::error(IssueSource::Data, &pkg.code, message.clone());
-        if field.is_empty() {
-            issue
-        } else {
-            issue.at(field)
-        }
-    }));
+    let mut problems = Problems::default();
+    remarks_of_the_fill(pkg, &filled, &mut problems);
     for p in pkg.problems() {
-        issues.push(Issue::error(
+        problems.issues.push(Issue::error(
             IssueSource::Data,
             &pkg.code,
             format!("Опис форми {} у модулі некоректний: {p}", pkg.code),
         ));
     }
-    // Documents in file order: main, its annexes, then each linked form and its annexes.
-    let mut docs: Vec<Doc<'_>> = Vec::new();
-    push_group(&mut docs, pkg, filled, Role::Main);
-    for (lp, lf) in linked {
-        for n in &lf.notices {
-            let issue = Issue::notice(&lp.code, n.clone());
-            if issue.is_error() {
-                data_errors.push(issue);
-            } else {
-                issues.push(issue);
+
+    let docs = documents(pkg, filled, linked, &mut problems);
+    unforeseen_forms(&docs, &mut problems.issues);
+    if problems.stop() {
+        return problems.without_files();
+    }
+
+    let mut card_issues = Vec::new();
+    let mut typed = Vec::with_capacity(docs.len());
+    for d in docs {
+        let code = d.data.code.clone();
+        match with_standard_fields(d, req, &mut problems.issues, &mut card_issues) {
+            Ok(t) => typed.push(t),
+            Err(e) => {
+                problems
+                    .issues
+                    .push(Issue::error(IssueSource::Data, &code, e));
+                return problems.without_files();
             }
         }
-        push_group(&mut docs, lp, lf, Role::Linked);
     }
-    // Code checks: main code, annex codes.
-    for d in &docs {
-        let expected_ok = match d.role {
+
+    let heading = Heading {
+        req,
+        numbering,
+        software,
+    };
+    let mut headed = heading.of_package(typed, &mut problems.issues);
+    if problems.stop() {
+        return problems.without_files();
+    }
+    link_documents(&mut headed);
+
+    let files = headed
+        .iter()
+        .filter_map(|d| built_file(d, &mut problems.issues))
+        .collect();
+    let mut issues = problems.issues;
+    issues.extend(card_issues);
+    issues.extend(problems.data_errors);
+    issues.extend(control_issues(&headed));
+
+    // Stable order: errors first, by form as in the package.
+    issues.sort_by_key(|i| i.severity == Severity::Warning);
+    Assembled { files, issues }
+}
+
+/// The notices, the findings of the rules of integrity (with the rule code) and the errors that the
+/// fill function of the main form returned.
+fn remarks_of_the_fill(pkg: &FormPackage, filled: &Filled, problems: &mut Problems) {
+    for n in &filled.notices {
+        problems.about_data(Issue::notice(&pkg.code, n.clone()));
+    }
+
+    for f in &filled.findings {
+        let (severity, source) = if f.blocks {
+            (Severity::Error, IssueSource::Data)
+        } else {
+            (Severity::Warning, IssueSource::Check)
+        };
+        problems.about_data(Issue {
+            code: Some(f.code.to_string()),
+            ..Issue::of(severity, source, &pkg.code, f.message.clone())
+        });
+    }
+
+    for (field, message) in &filled.errors {
+        let issue = Issue::error(IssueSource::Data, &pkg.code, message.clone());
+        problems.data_errors.push(if field.is_empty() {
+            issue
+        } else {
+            issue.at(field)
+        });
+    }
+}
+
+/// The documents in file order: main, its annexes, then each linked form and its annexes.
+fn documents<'a>(
+    pkg: &'a FormPackage,
+    filled: Filled,
+    linked: Vec<(&'a FormPackage, Filled)>,
+    problems: &mut Problems,
+) -> Vec<Doc<'a>> {
+    let mut docs = Vec::new();
+    push_group(&mut docs, pkg, filled, Role::Main);
+    for (package, form) in linked {
+        for n in &form.notices {
+            problems.about_data(Issue::notice(&package.code, n.clone()));
+        }
+        push_group(&mut docs, package, form, Role::Linked);
+    }
+    docs
+}
+
+fn push_group<'a>(docs: &mut Vec<Doc<'a>>, package: &'a FormPackage, f: Filled, role: Role) {
+    let parent = docs.len();
+    let mut main = f.main;
+    if main.code.is_empty() {
+        main.code = package.code.clone();
+    }
+
+    let doc = |data, role| Doc {
+        data,
+        role,
+        package,
+        parent,
+    };
+    docs.push(doc(main, role));
+    for a in f.annexes {
+        docs.push(doc(a, Role::Annex));
+    }
+}
+
+/// The documents whose form the package does not describe: neither its main form nor an annex.
+fn unforeseen_forms(docs: &[Doc<'_>], issues: &mut Vec<Issue>) {
+    for d in docs {
+        let foreseen = match d.role {
             Role::Main | Role::Linked => d.data.code == d.package.code,
             Role::Annex => d.package.annexes.iter().any(|a| a == &d.data.code),
         };
-        if !expected_ok {
+        if !foreseen {
             issues.push(Issue::error(
                 IssueSource::Data,
                 &d.data.code,
@@ -248,259 +341,309 @@ pub fn assemble(
             ));
         }
     }
-    if issues.iter().any(Issue::is_error) {
-        return Assembled {
-            files: Vec::new(),
-            issues,
-        };
+}
+
+/// The document with its schema, the state mark checked and the standard fields filled from the
+/// card. The problems of the signature details of the card go to `card_issues`: they are reported
+/// with the XSD results, and the files are still built for preview.
+/// An error is a form without a schema.
+fn with_standard_fields<'a>(
+    mut doc: Doc<'a>,
+    req: &FillRequest,
+    issues: &mut Vec<Issue>,
+    card_issues: &mut Vec<Issue>,
+) -> std::result::Result<Typed<'a>, String> {
+    let schema = schemas::schema(&doc.data.code).map_err(|e| e.to_string())?;
+    let title = schemas::embedded(&doc.data.code)
+        .map(|e| e.title)
+        .ok_or_else(|| format!("немає вбудованої XSD-схеми форми {}", doc.data.code))?;
+
+    // An annex or a linked form without state marks follows the main document (J0312208 of the
+    // clarifying J0302108, the financial statements J0901107 filed with a new or clarifying return:
+    // the state is in the main form only).
+    let marks = DocState::MARKS
+        .iter()
+        .any(|t| document::has_body_tag(&schema, t.name()));
+    if (doc.role == Role::Main || marks)
+        && let Some(p) = autofill::state_problem(&schema, req.state)
+    {
+        issues.push(Issue::error(IssueSource::Data, &doc.data.code, p));
     }
-    // Schemas, standard fields, state; problems with the signature details of the card are reported
-    // with the XSD results (the files are still built for preview).
-    let mut schemas_of = Vec::new();
-    let mut card_issues: Vec<Issue> = Vec::new();
-    let mut explained: Vec<Vec<&'static str>> = Vec::new();
-    for d in &mut docs {
-        match schemas::schema(&d.data.code) {
-            Ok(s) => {
-                // An annex without state marks follows its main document (J0312208 of the
-                // clarifying J0302108: the state is in the main form only).
-                let marks = DocState::MARKS
-                    .iter()
-                    .any(|t| document::has_body_tag(&s, t.name()));
-                if (d.role != Role::Annex || marks)
-                    && let Some(p) = autofill::state_problem(&s, req.state)
-                {
-                    issues.push(Issue::error(IssueSource::Data, &d.data.code, p));
-                }
-                let mut covered = Vec::new();
-                if d.package.auto_fill {
-                    let preset = autofill::preset_requisites(&d.data);
-                    autofill::apply(&s, &mut d.data, req, d.package.per_document.is_some());
-                    let (found, tags) = autofill::card_issues(&s, &preset, &req.taxpayer);
-                    // One problem of the card per package, not per form.
-                    for i in found {
-                        let seen = card_issues
-                            .iter()
-                            .any(|c| c.field == i.field && c.severity == i.severity);
-                        if !seen {
-                            card_issues.push(i);
-                        }
-                    }
-                    covered = tags;
-                }
-                explained.push(covered);
-                schemas_of.push(s);
-            }
-            Err(e) => {
-                issues.push(Issue::error(IssueSource::Data, &d.data.code, e.to_string()));
-                return Assembled {
-                    files: Vec::new(),
-                    issues,
-                };
+
+    let mut explained = Vec::new();
+    if doc.package.auto_fill {
+        let preset = autofill::preset_requisites(&doc.data);
+        let per_document = doc.package.per_document.is_some();
+        autofill::apply(&schema, &mut doc.data, req, per_document);
+        let (found, tags) = autofill::card_issues(&schema, &preset, &req.taxpayer);
+        // One problem of the card per package, not per form.
+        for i in found {
+            let seen = card_issues
+                .iter()
+                .any(|c| c.field == i.field && c.severity == i.severity);
+            if !seen {
+                card_issues.push(i);
             }
         }
+        explained = tags;
     }
-    // C_DOC_CNT: as given, or the ordinal among documents of the same form
-    let mut counts: Vec<u32> = Vec::with_capacity(docs.len());
-    for (i, d) in docs.iter().enumerate() {
-        let n = match d.data.doc_count {
+
+    Ok(Typed {
+        doc,
+        schema,
+        title,
+        explained,
+    })
+}
+
+/// `C_DOC_CNT` of every document: as given, or its ordinal among the documents of the same form.
+fn document_counts(docs: &[Typed<'_>]) -> Vec<u32> {
+    docs.iter()
+        .enumerate()
+        .map(|(i, d)| match d.doc.data.doc_count {
             Some(n) => n,
-            // 1 + the number of documents of the same form before it, counted as `u32` (a package
-            // has few documents, so it never saturates)
+            // Counted as `u32` (a package has few documents, so it never saturates).
             None => docs
                 .iter()
                 .take(i)
-                .filter(|o| o.data.code == d.data.code)
+                .filter(|o| o.doc.data.code == d.doc.data.code)
                 .fold(1u32, |n, _| n.saturating_add(1)),
-        };
-        counts.push(n);
-    }
-    // Heads and file names; a DPS document takes `C_REG` and `C_RAJ` from the tax office, a
-    // Derzhstat report from the organization's territory by КАТОТТГ.
-    let t = &req.taxpayer;
-    let stat_territory = crate::derzhstat::territory(&t.katottg);
-    for (i, d) in docs.iter_mut().enumerate() {
-        let (c_reg, c_raj) = match crate::schemas::format_of(&d.data.code) {
-            crate::XmlFormat::Dps => (t.tax_office.c_reg, t.tax_office.c_raj),
-            crate::XmlFormat::Derzhstat => match &stat_territory {
-                Ok(ter) => (ter.c_reg, ter.c_raj),
-                Err(m) => {
-                    issues.push(
-                        Issue::error(IssueSource::Data, &d.data.code, m.clone())
-                            .at("organization.katottg"),
-                    );
-                    continue;
+        })
+        .collect()
+}
+
+/// What the heads of all the documents of a package share.
+struct Heading<'a> {
+    req: &'a FillRequest,
+    numbering: Numbering,
+    software: Option<String>,
+}
+
+impl Heading<'_> {
+    /// The documents with their heads and file names. A document whose head cannot be made is left
+    /// out with an error, which stops the package.
+    fn of_package<'d>(&self, docs: Vec<Typed<'d>>, issues: &mut Vec<Issue>) -> Vec<Headed<'d>> {
+        let counts = document_counts(&docs);
+        let stat_territory = crate::derzhstat::territory(&self.req.taxpayer.katottg);
+
+        let mut headed = Vec::with_capacity(docs.len());
+        for (typed, c_doc_cnt) in docs.into_iter().zip(counts) {
+            let code = &typed.doc.data.code;
+            // A DPS document takes `C_REG` and `C_RAJ` from the tax office, a Derzhstat report from
+            // the organization's territory by КАТОТТГ.
+            let region = match crate::schemas::format_of(code) {
+                crate::XmlFormat::Dps => {
+                    let office = &self.req.taxpayer.tax_office;
+                    (office.c_reg, office.c_raj)
                 }
-            },
-        };
-        let head = Head {
+                crate::XmlFormat::Derzhstat => match &stat_territory {
+                    Ok(ter) => (ter.c_reg, ter.c_raj),
+                    Err(m) => {
+                        issues.push(
+                            Issue::error(IssueSource::Data, code, m.clone())
+                                .at("organization.katottg"),
+                        );
+                        continue;
+                    }
+                },
+            };
+
+            let head = self.head(typed.doc.package, c_doc_cnt, region);
+            match head.file_name_text(&typed.schema) {
+                Ok(file_name) => headed.push(Headed {
+                    typed,
+                    head,
+                    file_name,
+                }),
+                Err(e) => issues.push(Issue::error(IssueSource::Data, code, e)),
+            }
+        }
+        headed
+    }
+
+    fn head(&self, package: &FormPackage, c_doc_cnt: u32, (c_reg, c_raj): (u32, u32)) -> Head {
+        let t = &self.req.taxpayer;
+        Head {
             tin: t.tin.clone(),
-            c_doc_type: numbering.c_doc_type,
-            c_doc_cnt: counts[i],
+            c_doc_type: self.numbering.c_doc_type,
+            c_doc_cnt,
             c_reg,
             c_raj,
-            period: req.period,
+            period: self.req.period,
             c_sti_orig: t.tax_office.c_sti,
             // saturate: a package without its own head state takes the state the request asks for
-            state: d.package.head_state.unwrap_or(req.state),
+            state: package.head_state.unwrap_or(self.req.state),
             linked: Vec::new(),
-            d_fill: req.today,
-            software: software.clone(),
-        };
-        match head.file_name_text(&schemas_of[i]) {
-            Ok(name) => d.file_name = name,
-            Err(e) => issues.push(Issue::error(IssueSource::Data, &d.data.code, e)),
+            d_fill: self.req.today,
+            software: self.software.clone(),
         }
-        d.head = Some(head);
     }
-    if issues.iter().any(Issue::is_error) {
-        return Assembled {
-            files: Vec::new(),
-            issues,
-        };
-    }
-    // LINKED_DOCS: a main document → each of its annexes and (for the package main) each linked
-    // main (TYPE 1); an annex or a linked main → its main (TYPE 2)
-    let snapshot: Vec<(String, u32, String, Role, usize, u32)> = docs
+}
+
+/// Fills `LINKED_DOCS`: a main document names each of its annexes and (the package main) each
+/// linked main (TYPE 1); an annex or a linked main names its main (TYPE 2).
+fn link_documents(docs: &mut [Headed<'_>]) {
+    const CHILD: u32 = 1;
+    const PARENT: u32 = 2;
+    let links: Vec<Vec<LinkedDoc>> = docs
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            (
-                d.data.code.clone(),
-                counts[i],
-                d.file_name.clone(),
-                d.role,
-                d.parent,
-                // saturate: a package without its own head state takes the state the request asks
-                // for
-                d.package.head_state.unwrap_or(req.state).code(),
-            )
+            let targets: Vec<(&Headed<'_>, u32)> = match d.typed.doc.role {
+                Role::Annex => docs
+                    .get(d.typed.doc.parent)
+                    .map(|main| (main, PARENT))
+                    .into_iter()
+                    .collect(),
+                // A linked form refers to the package main first.
+                Role::Linked => docs
+                    .first()
+                    .map(|main| (main, PARENT))
+                    .into_iter()
+                    .chain(children(docs, i).map(|c| (c, CHILD)))
+                    .collect(),
+                Role::Main => children(docs, i).map(|c| (c, CHILD)).collect(),
+            };
+            (1..)
+                .zip(targets)
+                .map(|(num, (target, link_type))| link_to(target, link_type, num))
+                .collect()
         })
         .collect();
-    let link = |j: usize, link_type: u32, num: u32| LinkedDoc {
+
+    for (d, linked) in docs.iter_mut().zip(links) {
+        d.head.linked = linked;
+    }
+}
+
+/// The documents that the main document at `main` names: its annexes, and for the main of the
+/// package the linked forms too.
+fn children<'d, 'a>(
+    docs: &'d [Headed<'a>],
+    main: usize,
+) -> impl Iterator<Item = &'d Headed<'a>> + use<'d, 'a> {
+    let of_package = docs
+        .get(main)
+        .is_some_and(|d| d.typed.doc.role == Role::Main);
+    docs.iter()
+        .enumerate()
+        .filter(move |(j, d)| {
+            let child = match d.typed.doc.role {
+                Role::Annex => d.typed.doc.parent == main,
+                Role::Linked => of_package,
+                Role::Main => false,
+            };
+            *j != main && child
+        })
+        .map(|(_, d)| d)
+}
+
+fn link_to(target: &Headed<'_>, link_type: u32, num: u32) -> LinkedDoc {
+    LinkedDoc {
         num,
         link_type,
-        code: snapshot[j].0.clone(),
-        c_doc_type: numbering.c_doc_type,
-        c_doc_cnt: snapshot[j].1,
-        c_doc_stan: snapshot[j].5,
-        file_name: snapshot[j].2.clone(),
+        code: target.typed.doc.data.code.clone(),
+        c_doc_type: target.head.c_doc_type,
+        c_doc_cnt: target.head.c_doc_cnt,
+        c_doc_stan: target.head.state.code(),
+        file_name: target.file_name.clone(),
+    }
+}
+
+/// The file of a document, checked by the requirements of the official form and by the schema
+/// (`None` when the values cannot be written).
+fn built_file(d: &Headed<'_>, issues: &mut Vec<Issue>) -> Option<BuiltFile> {
+    let Typed {
+        doc,
+        schema,
+        title,
+        explained,
+    } = &d.typed;
+    let code = &doc.data.code;
+    let specs = doc.package.specs(code);
+
+    // Requirements of the official form that the XSD lacks.
+    issues.extend(crate::blank::required_issues(doc.package, &doc.data));
+    issues.extend(crate::blank::filled_though_left_empty(
+        doc.package,
+        &doc.data,
+    ));
+    let text = match document::render(schema, &d.head, &doc.data, specs) {
+        Ok(text) => text,
+        Err(e) => {
+            issues.extend(e);
+            return None;
+        }
     };
-    for (i, d) in docs.iter_mut().enumerate() {
-        let mut links = Vec::new();
-        let (_, _, _, role, parent, _) = snapshot[i];
-        match role {
-            Role::Main | Role::Linked => {
-                // Link numbers: 1, 2, … in link order.
-                let mut num: u32 = 0;
-                // A linked form refers to the package main first.
-                if role == Role::Linked {
-                    num += 1;
-                    links.push(link(0, 2, num));
-                }
-                for (j, s) in snapshot.iter().enumerate() {
-                    let child = (s.3 == Role::Annex && s.4 == i)
-                        || (role == Role::Main && s.3 == Role::Linked);
-                    if j != i && child {
-                        num += 1;
-                        links.push(link(j, 1, num));
-                    }
-                }
-            }
-            Role::Annex => links.push(link(parent, 2, 1)),
+    issues.extend(xsd_issues_except(code, &text, specs, explained));
+
+    Some(BuiltFile {
+        form: code.clone(),
+        title: match doc.role {
+            Role::Annex => (*title).to_string(),
+            Role::Main | Role::Linked => doc.package.title.clone(),
+        },
+        role: doc.role,
+        file_name: d.file_name.clone(),
+        c_doc_type: d.head.c_doc_type,
+        c_doc_cnt: d.head.c_doc_cnt,
+        state: d.head.state,
+        bytes: cp1251::encode(&text),
+        xml: text,
+        field_types: document::field_types(schema, &doc.data, specs),
+        requisites: doc
+            .data
+            .values
+            .keys()
+            .filter(|t| crate::blank::is_header_requisite(t))
+            .map(|t| crate::blank::Requisite::of(t))
+            .collect(),
+        data: doc.data.clone(),
+    })
+}
+
+/// The failed controls of every package in the build, each over its own documents; the controls of
+/// the main package also see the linked forms.
+fn control_issues(docs: &[Headed<'_>]) -> Vec<Issue> {
+    let docs: Vec<&Doc<'_>> = docs.iter().map(|d| &d.typed.doc).collect();
+    let mut out = Vec::new();
+    for (g, main) in docs.iter().enumerate() {
+        if main.role == Role::Annex {
+            continue;
         }
-        if let Some(h) = &mut d.head {
-            h.linked = links;
-        }
-    }
-    // render and validate
-    let mut files = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
-        let schema = &schemas_of[i];
-        let specs = d.package.specs(&d.data.code);
-        // Requirements of the official form that the XSD lacks.
-        issues.extend(crate::blank::required_issues(d.package, &d.data));
-        let Some(head) = &d.head else { continue };
-        match document::render(schema, head, &d.data, specs) {
-            Ok(text) => {
-                issues.extend(xsd_issues_except(&d.data.code, &text, specs, &explained[i]));
-                let title = schemas::embedded(&d.data.code)
-                    .map(|e| {
-                        if d.role == Role::Annex {
-                            e.title.to_string()
-                        } else {
-                            d.package.title.clone()
-                        }
-                    })
-                    // saturate: a package without linked forms links none
-                    .unwrap_or_default();
-                files.push(BuiltFile {
-                    form: d.data.code.clone(),
-                    title,
-                    role: d.role,
-                    file_name: d.file_name.clone(),
-                    c_doc_type: head.c_doc_type,
-                    c_doc_cnt: head.c_doc_cnt,
-                    state: head.state,
-                    bytes: cp1251::encode(&text),
-                    xml: text,
-                    field_types: document::field_types(schema, &d.data, specs),
-                    requisites: d
-                        .data
-                        .values
-                        .keys()
-                        .filter(|t| crate::blank::is_header_requisite(t))
-                        .map(|t| crate::blank::Requisite::of(t))
-                        .collect(),
-                    data: d.data.clone(),
-                });
-            }
-            Err(e) => issues.extend(e),
-        }
-    }
-    issues.extend(card_issues);
-    issues.extend(data_errors);
-    // Controls of every package in the build, each over its own documents.
-    let groups: Vec<usize> = docs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.role != Role::Annex)
-        .map(|(i, _)| i)
-        .collect();
-    for g in groups {
-        let p = docs[g].package;
-        let mut scope = Scope::new(&docs[g].data);
-        for d in docs
+
+        let annexes = docs
             .iter()
-            .filter(|d| d.role == Role::Annex && d.parent == g)
-        {
-            scope = scope.with(&d.data);
-        }
-        if g == 0 {
-            for d in docs.iter().filter(|d| d.role == Role::Linked) {
-                scope = scope.with(&d.data);
-            }
-        }
-        for c in &p.checks {
+            .filter(|d| d.role == Role::Annex && d.parent == g);
+        let linked = docs
+            .iter()
+            .filter(|d| main.role == Role::Main && d.role == Role::Linked);
+        let scope = annexes
+            .chain(linked)
+            .fold(Scope::new(&main.data), |scope, d| scope.with(&d.data));
+
+        for c in &main.package.checks {
             match c.run(&scope) {
                 Ok(None) => {}
-                Ok(Some(f)) => {
-                    let form = f.form.clone().unwrap_or_else(|| p.code.clone());
-                    let spec = f
-                        .field
-                        .as_deref()
-                        .and_then(|t| p.specs(&form).iter().find(|s| s.tag == t));
-                    let mut issue = Issue::error(IssueSource::Check, &form, f.message);
-                    issue.severity = f.severity;
-                    issue.field = f.field.clone();
-                    issue.line = spec.map(FieldSpec::issue_line);
-                    issues.push(issue);
-                }
-                Err(e) => issues.push(Issue::error(IssueSource::Check, &p.code, e)),
+                Ok(Some(failed)) => out.push(control_issue(main.package, failed)),
+                Err(e) => out.push(Issue::error(IssueSource::Check, &main.package.code, e)),
             }
         }
     }
-    // Stable order: errors first, by form as in the package.
-    issues.sort_by_key(|i| i.severity == Severity::Warning);
-    Assembled { files, issues }
+    out
+}
+
+/// A failed control as an issue at the line of its field.
+fn control_issue(package: &FormPackage, failed: crate::checks::CheckFailure) -> Issue {
+    let form = failed.form.unwrap_or_else(|| package.code.clone());
+    let spec = failed
+        .field
+        .as_deref()
+        .and_then(|t| package.specs(&form).iter().find(|s| s.tag == t));
+
+    let mut issue = Issue::error(IssueSource::Check, &form, failed.message);
+    issue.severity = failed.severity;
+    issue.line = spec.map(FieldSpec::issue_line);
+    issue.field = failed.field;
+    issue
 }

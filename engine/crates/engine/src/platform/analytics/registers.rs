@@ -12,16 +12,17 @@
 //! | `analytics_derived` | `analytic` | `d1`: an item of any source catalog, `d2`: the type code | the derived value from that date («проєкт Альфа → Напрям = Мобільні з 01.09.2026») |
 //! | `cost_object_estimates` | `closing_input` | `d1`: the cost object | «Очікувані загальні витрати»: an accounting estimate, revised prospectively (НП(С)БО 15 п. 11 абз. 4; НП(С)БО 6 п. 6–8) |
 //! | `cost_object_prices` | `closing_input` | `d1`: the cost object | «Ціна об'єкта витрат» without VAT (a string), or none: the closing's only source of the price |
-//! | `cost_object_revenue_methods` | `closing_input` | `d1`: the cost object | the revenue recognition method: `BY_ACTS`, `STAGE_OF_COMPLETION`, `RECOVERABLE_COSTS` (НП(С)БО 15 п. 10–11) |
+//! | `cost_object_revenue_methods` | `closing_input` | `d1`: the cost object | the revenue recognition method: `BY_ACTS`, `STAGE_OF_COMPLETION`, `RECOVERABLE_COSTS`, `HOURLY` with the price of an hour (НП(С)БО 15 п. 10–14) |
 
 use crate::platform::ledger::registers::{ANY_CATALOG, DimFormat};
 
 /// The catalog of analytic objects (`crate::accounting::analytics::object`): the dimension «Об'єкт
 /// витрат» of the cost object registers.
 const ANALYTIC_OBJECT: &str = "analytic_object";
+use super::revenue_methods::RevenueMethod;
 use crate::platform::meta::info_meta::{InfoRegisterDef, Overlap};
 use crate::platform::meta::{FieldKind, FieldMeta};
-use crate::typed::DataClass;
+use crate::typed::{DataClass, FieldEnum};
 
 /// An organization's rules for the analytic types.
 pub const ANALYTICS_RULES: &str = "analytics_rules";
@@ -114,10 +115,20 @@ pub fn registers() -> Vec<InfoRegisterDef> {
         )
         .org_scoped()
         .dim("costObject", "Об'єкт витрат", Some(ANALYTIC_OBJECT))
-        .value(FieldMeta::new(
+        .value(FieldMeta::enumeration(
             "revenueMethod",
             "Спосіб визнання доходу",
-            FieldKind::String,
+            &RevenueMethod::options(),
+        ))
+        .value(FieldMeta::new(
+            "hourPrice",
+            "Ціна години без ПДВ",
+            FieldKind::Amount,
+        ))
+        .value(FieldMeta::new(
+            "unbilledBefore",
+            "Надано й не виставлено до дати, без ПДВ",
+            FieldKind::Amount,
         )),
     ]
 }

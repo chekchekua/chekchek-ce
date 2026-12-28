@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 
-use engine::core_catalogs::ExpenseItemData;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::ExpenseItemData;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Kind, TypedRow};
 
 use crate::extensions::expense_item::ArticleAttrsOfExpenseItem;
 use schemars::JsonSchema;
@@ -109,7 +109,18 @@ impl CostArticle {
 // is the word of the texts (the doc comment below is the description of the JSON schema).
 /// Behaviour of an overhead item (НП(С)БО 16 п. 16).
 #[derive(
-    FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
+    FieldEnum,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Behavior {
@@ -153,11 +164,23 @@ impl Element {
     /// операційні витрати; anything else has none.
     pub fn of_class8(account: &str) -> Option<Element> {
         [
-            (engine::acc::MATERIAL_COSTS.any(), Element::Material),
-            (engine::acc::LABOR_COSTS.any(), Element::Labor),
-            (engine::acc::SOCIAL_CONTRIBUTIONS.any(), Element::Social),
-            (engine::acc::AMORTIZATION.any(), Element::Depreciation),
-            (engine::acc::OTHER_OPERATING_COSTS.any(), Element::Other),
+            (
+                module_sdk_ledger::acc::MATERIAL_COSTS.any(),
+                Element::Material,
+            ),
+            (module_sdk_ledger::acc::LABOR_COSTS.any(), Element::Labor),
+            (
+                module_sdk_ledger::acc::SOCIAL_CONTRIBUTIONS.any(),
+                Element::Social,
+            ),
+            (
+                module_sdk_ledger::acc::AMORTIZATION.any(),
+                Element::Depreciation,
+            ),
+            (
+                module_sdk_ledger::acc::OTHER_OPERATING_COSTS.any(),
+                Element::Other,
+            ),
         ]
         .into_iter()
         .find(|(class, _)| account.starts_with(class.code()))
@@ -297,7 +320,10 @@ fn of_item(item: &CatalogItem) -> Result<(ArticleAttrs, bool)> {
 
 /// The attributes of an expense item: the fields of its card, otherwise the typical ones for its
 /// code (for an unknown item, those of «інші прямі витрати»).
-pub fn attrs_of(ctx: &dyn engine::BoundedReads, expense_item: &Id) -> Result<ArticleAttrs> {
+pub fn attrs_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    expense_item: &Id,
+) -> Result<ArticleAttrs> {
     Ok(match ctx.catalog_item_opt(expense_item)? {
         Some(item) => of_item(&item)?.0,
         None => default_attrs(""),
@@ -306,12 +332,12 @@ pub fn attrs_of(ctx: &dyn engine::BoundedReads, expense_item: &Id) -> Result<Art
 
 /// A cache of attributes for one calculation (the closing steps and reports read many).
 pub struct Attrs<'c, 'a> {
-    ctx: &'c (dyn engine::BoundedReads + 'a),
+    ctx: &'c (dyn module_sdk_ledger::BoundedReads + 'a),
     cache: HashMap<Option<String>, ArticleAttrs>,
 }
 
 impl<'c, 'a> Attrs<'c, 'a> {
-    pub fn new(ctx: &'c (dyn engine::BoundedReads + 'a)) -> Self {
+    pub fn new(ctx: &'c (dyn module_sdk_ledger::BoundedReads + 'a)) -> Self {
         Attrs {
             ctx,
             cache: HashMap::new(),
@@ -326,7 +352,7 @@ impl<'c, 'a> Attrs<'c, 'a> {
             return Ok(*a);
         }
         let what = "аналітика «Стаття витрат» проводки";
-        let a = match engine::stored_id(article, what)? {
+        let a = match module_sdk_ledger::stored_id(article, what)? {
             Some(id) => attrs_of(self.ctx, &id)?,
             None => default_attrs(""),
         };
@@ -360,7 +386,7 @@ pub struct ArticleRow {
 }
 
 /// Every expense item (not groups) with its attributes, ordered by code.
-pub fn list(ctx: &engine::ReadCtx<'_>) -> Result<Vec<ArticleRow>> {
+pub fn list(ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<Vec<ArticleRow>> {
     let mut items = ctx.catalog_items(ExpenseItem::CODE, None)?;
     items.retain(|i| !i.is_group);
     items.sort_by(|a, b| a.code.cmp(&b.code));

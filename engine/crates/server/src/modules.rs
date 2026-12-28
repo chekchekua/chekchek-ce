@@ -575,7 +575,11 @@ mod tests {
             .expect("assembles")
             .build()
             .expect("builds");
-        assert!(open.module_help_pages().is_empty());
+        assert!(
+            open.module_help_pages()
+                .iter()
+                .all(|p| p.module.as_str() != SERVER_LEVEL)
+        );
     }
 
     /// Another edition's platform crate goes after the last platform crate, and its regulated

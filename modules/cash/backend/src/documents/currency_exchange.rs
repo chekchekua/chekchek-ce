@@ -7,33 +7,35 @@
 //! left the first account waits on 333 / 334 ([`Settlement`]), and the commission is an expense
 //! of the day the bank withheld it ([`Entered::commission_day`]).
 
-use engine::cash::{BankAccountData, BankAccountKind};
-use engine::cash::{Holder, HolderKind};
-use engine::kinds::BankAccount;
-use engine::prelude::*;
-use engine::typed::{Currencies, CurrencyOf, FieldSet, Kind, Ref};
-use kernel::{CurAmount, Exact, FxRate, Rounding};
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind};
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Exact, FxRate, Rounding};
+use module_sdk_ledger::kinds::BankAccount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Currencies, CurrencyOf, FieldSet, Kind, Ref};
 
 use super::currency_purchase::model::CurrencyPurchaseHeader;
 use super::currency_sale::model::CurrencySaleHeader;
 
-/// Sets a side of an entry from a chart account with its analytics (`engine::acc`): the account
-/// code and the subconto in the order of the chart come from the account constant and typed
+/// Sets a side of an entry from a chart account with its analytics (`module_sdk_ledger::acc`): the
+/// account code and the subconto in the order of the chart come from the account constant and typed
 /// references, not from a code and the names of subconto kinds.
 pub(crate) trait ChartSides: Sized {
     /// The debit side.
-    fn dr_side(self, side: &engine::acc::Side) -> Self;
+    fn dr_side(self, side: &module_sdk_ledger::acc::Side) -> Self;
     /// The credit side.
-    fn cr_side(self, side: &engine::acc::Side) -> Self;
+    fn cr_side(self, side: &module_sdk_ledger::acc::Side) -> Self;
 }
 
 impl ChartSides for GlEntry {
-    fn dr_side(mut self, side: &engine::acc::Side) -> Self {
+    fn dr_side(mut self, side: &module_sdk_ledger::acc::Side) -> Self {
         self.dr = side.account().clone();
         self.dr_sub = side.subs().clone();
         self
     }
-    fn cr_side(mut self, side: &engine::acc::Side) -> Self {
+    fn cr_side(mut self, side: &module_sdk_ledger::acc::Side) -> Self {
         self.cr = side.account().clone();
         self.cr_sub = side.subs().clone();
         self
@@ -58,7 +60,7 @@ impl Settlement {
     /// and the mark «ще не зараховано».
     ///
     /// ```
-    /// use kernel::Date;
+    /// use module_sdk_ledger::kernel::Date;
     /// use mod_cash::documents::currency_exchange::Settlement;
     /// let d = |day| Date::from_ymd_opt(2026, 3, day).unwrap();
     /// assert_eq!(Settlement::of(d(10), Some(d(11)), false), Settlement::On(d(11)));
@@ -83,11 +85,20 @@ impl Settlement {
             Settlement::InTransit => None,
         }
     }
+
+    /// The day whose НБУ rate values the currency of a document of `date`: the day the exchange is
+    /// completed, and until then the day of the debit (a sale leaves the account at its rate).
+    pub(crate) fn valued_on(self, date: Date) -> Date {
+        match self.completed_on(date) {
+            Some(day) => day,
+            None => date,
+        }
+    }
 }
 
 /// The moment of what an exchange of `doc` books on `day`: the moment of the document on its own
 /// date, the same sequence on a later day.
-pub(crate) fn day_moment(doc: &Document, day: Date) -> kernel::Moment {
+pub(crate) fn day_moment(doc: &Document, day: Date) -> module_sdk_ledger::kernel::Moment {
     kernel::Moment::new(day, doc.seq)
 }
 
@@ -146,7 +157,7 @@ impl ExchangeResult {
     /// when it receives more than the book value of what it gives.
     ///
     /// ```
-    /// use kernel::Amount;
+    /// use module_sdk_ledger::kernel::Amount;
     /// use mod_cash::documents::currency_exchange::{Exchange, ExchangeResult};
     /// let a = |s: &str| s.parse::<Amount>().unwrap();
     /// // 5 000 USD sold at 41,80 (209 000,00), book value at the НБУ 41,75 — 208 750,00
@@ -184,22 +195,24 @@ impl ExchangeResult {
     /// revaluation finds nothing on it.
     pub(crate) fn entry(
         self,
-        transit: &engine::acc::Side,
+        transit: &module_sdk_ledger::acc::Side,
         currency: Option<kernel::Currency>,
-        gain: (engine::acc::Side, &str),
-        loss: (engine::acc::Side, &str),
+        gain: (module_sdk_ledger::acc::Side, &str),
+        loss: (module_sdk_ledger::acc::Side, &str),
     ) -> Option<GlEntry> {
         let zero = currency.map(CurAmount::zero);
         match self {
             ExchangeResult::Gain(amount) => {
-                let mut e = engine::acc::entry(transit.clone(), gain.0, amount).content(gain.1);
+                let mut e =
+                    module_sdk_ledger::acc::entry(transit.clone(), gain.0, amount).content(gain.1);
                 if let Some(z) = zero {
                     e = e.dr_cur(z);
                 }
                 Some(e)
             }
             ExchangeResult::Loss(amount) => {
-                let mut e = engine::acc::entry(loss.0, transit.clone(), amount).content(loss.1);
+                let mut e =
+                    module_sdk_ledger::acc::entry(loss.0, transit.clone(), amount).content(loss.1);
                 if let Some(z) = zero {
                     e = e.cr_cur(z);
                 }
@@ -246,7 +259,7 @@ pub(crate) struct DateWords {
 
 impl Entered {
     /// The amounts of the exchange document `doc` (a purchase or a sale).
-    pub(crate) fn of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Entered> {
+    pub(crate) fn of(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Entered> {
         let currencies = Currencies::of(ctx);
         let (bank_account, currency_account, cur, rate, uah, commission, dates): (
             _,
@@ -472,16 +485,19 @@ impl CommissionDay {
 }
 
 /// The calculated amounts of an exchange; `None` if the target currency or its НБУ rate is unknown.
-pub fn figures(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<PurchaseFigures>> {
+pub fn figures(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<PurchaseFigures>> {
     let e = Entered::of(ctx, doc)?;
     let Some(account) = e.currency_account else {
         return Ok(None);
     };
-    let Some(target) = engine::unless_refused(Holder::load(
+    let Some(target) = module_sdk_ledger::unless_refused(Holder::load(
         ctx,
         HolderKind::Bank,
         &doc.org,
-        engine::cash::HolderRef::new(account.id()),
+        HolderRef::new(account.id()),
     ))?
     else {
         return Ok(None);
@@ -489,8 +505,7 @@ pub fn figures(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<
     if !target.is_foreign() {
         return Ok(None);
     }
-    // saturate: an exchange not completed is valued at the rate of the debit (a sale leaves the account at it)
-    let day = e.settlement().completed_on(doc.date).unwrap_or(doc.date);
+    let day = e.settlement().valued_on(doc.date);
     let Some(nbu) = ctx.rate_opt(&target.currency, day)? else {
         return Ok(None);
     };
@@ -509,6 +524,31 @@ pub fn figures(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<
         difference: uah_amount - nbu_amount,
         commission: e.commission,
     }))
+}
+
+/// The [`figures`] a posting needs; without the НБУ rate of `currency` the exchange is refused.
+pub(crate) fn posting_figures(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    entered: &Entered,
+    currency: &str,
+) -> Result<PurchaseFigures> {
+    figures(ctx, doc)?.ok_or_else(|| {
+        Error::business(format!(
+            "Курс НБУ {currency} на {} не встановлено",
+            kernel::format_date_ua(entered.settlement().valued_on(doc.date))
+        ))
+    })
+}
+
+/// A bank account of the exchange `doc`.
+pub(crate) fn exchange_account(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    account: Ref<BankAccount>,
+) -> Result<Holder> {
+    let account = HolderRef::new(account.id());
+    Holder::load(ctx, HolderKind::Bank, &doc.org, account)
 }
 
 /// The choice links of the hryvnia current account of a currency exchange: not a currency

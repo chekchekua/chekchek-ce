@@ -4,46 +4,58 @@
 //! the fill returns when pressed); and the month before the start of accounting, whose salary is
 //! the opening balance of 661.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
+use super::settlements::{first_halves_of, separate_accruals};
 use super::{accruals_of, month_acts_filter, unchanged_rows};
 use crate::payroll::calc::doc_period;
 
-/// The organization's accounting start ([`engine::closing::accounting_start`]) if month `p` is
-/// before it. The salary of such a month is the opening balance ([`opening_due`]).
+/// The organization's accounting start ([`module_sdk_ledger::closing::accounting_start`]) if month
+/// `p` is before it. The salary of such a month is the opening balance ([`opening_due`]).
 pub(super) fn start_after(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Option<chrono::NaiveDate>> {
-    Ok(engine::closing::accounting_start(ctx, org)?.filter(|start| p.last_day() < *start))
+    Ok(module_sdk_ledger::closing::accounting_start(ctx, org)?
+        .filter(|start| p.last_day() < *start))
 }
 
 /// Whether month `p` is before the start of accounting of the organization ([`start_after`]).
-fn before_start(ctx: &dyn engine::BoundedReads, org: &Id, p: Period) -> Result<bool> {
+fn before_start(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, p: Period) -> Result<bool> {
     Ok(start_after(ctx, org, p)?.is_some())
 }
 
 /// Whether «Заповнити» on a payment can run (its declared cheap check, `DocumentType::fill_check`):
-/// the month is given; the payment is not dated earlier than all the payrolls of its month; and
-/// either the month has a posted payroll or an act drawn up by the date of the payment, or it is
-/// before the start of accounting (the salary is then the opening balance, [`opening_due`]). Reads
-/// only the headers of the month's documents. For a month with accruals, the command reports
-/// «Nothing left to pay» (from the settlements) only when pressed ([`NOTHING_TO_PAY`]).
-pub(super) fn fill_check(ctx: &dyn engine::InteractiveReads, doc: &Document) -> Result<()> {
+/// the month is given, and by the date of the payment the month has a posted payroll, a separate
+/// accrual (the first half of the month, a vacation, a dismissal) or an act, or it is before the
+/// start of accounting (the salary is then the opening balance, [`opening_due`]). A payment dated
+/// earlier than the accrual of its month is told so. Reads only the headers of the month's
+/// documents. For a month with accruals, the command reports «Nothing left to pay» (from the
+/// settlements) only when pressed ([`NOTHING_TO_PAY`]).
+pub(super) fn fill_check(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    doc: &Document,
+) -> Result<()> {
     let p = month_of(doc)?;
     let heads = |f| crate::queries::page::document_heads_whole(ctx, f);
     let accruals = heads(accruals_of(&doc.org, p))?;
+    let accrued = accruals.iter().any(|a| a.date <= doc.date);
+    if accrued || !heads(separate_accruals(ctx, doc, p, true))?.is_empty() {
+        return Ok(());
+    }
     if let Some(text) = before_accrual(doc, p, &accruals) {
         return Err(Error::business(text));
     }
-    if accruals.is_empty()
-        && heads(month_acts_filter(doc, p))?.is_empty()
-        && !before_start(ctx, &doc.org, p)?
-    {
-        return Err(nothing_to_pay(doc, p)?);
+    if !heads(month_acts_filter(doc, p))?.is_empty() || before_start(ctx, &doc.org, p)? {
+        return Ok(());
     }
-    Ok(())
+
+    let first_halves = heads(first_halves_of(&doc.org, p))?;
+    match before_accrual(doc, p, &first_halves) {
+        Some(text) => Err(Error::business(text)),
+        None => Err(nothing_to_pay(doc, p, &accruals)?),
+    }
 }
 
 /// The month of a payment. If it is blank, «Заповнити» is rejected.
@@ -55,14 +67,17 @@ pub(super) fn month_of(doc: &Document) -> Result<Period> {
 /// (`DocumentType::fill_press_refusals`).
 pub const NOTHING_TO_PAY: &str = "NOTHING_TO_PAY";
 
-/// The error that rejects «Заповнити» for a month `p` with nothing to pay.
-pub(super) fn nothing_to_pay(doc: &Document, p: Period) -> Result<Error> {
+/// The error that rejects «Заповнити» for a month `p` with nothing to pay on the date of the
+/// payment; `accruals` are the payrolls of the month: when they are all later, the rest of the
+/// month is due only after them.
+pub(super) fn nothing_to_pay(doc: &Document, p: Period, accruals: &[Document]) -> Result<Error> {
+    let later = before_accrual(doc, p, accruals);
     crate::domain::refusal::refused(
-        format!(
+        later.unwrap_or_else(|| format!(
             "За {} нічого виплачувати: немає проведеного нарахування зарплати з невиплаченими сумами (нараховане за місяць уже виплачено проведеними виплатами) і невиплачених актів за договорами ЦПХ{}",
             p.label_ua(),
             unchanged_rows(doc),
-        ),
+        )),
         NOTHING_TO_PAY,
     )
 }

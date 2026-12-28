@@ -1,11 +1,11 @@
 //! Choice parameters of the inventory module: the predicate `@lossNormOfItem` for the norms of
 //! natural loss. The shop write-off names it by
-//! [`engine::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM`].
+//! [`module_sdk_ledger::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM`].
 
 use std::collections::HashSet;
 
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 use crate::model::catalogs::{NATURAL_LOSS_NORM, NaturalLossNorm, NaturalLossNormData};
 
@@ -13,7 +13,7 @@ use crate::model::catalogs::{NATURAL_LOSS_NORM, NaturalLossNorm, NaturalLossNorm
 /// ancestors (Наказ Мінторгу СРСР № 88: a norm is set for a group of goods).
 pub const LOSS_NORM_OF_ITEM: ChoicePredicate = ChoicePredicate {
     // The name belongs to the port of the core: the write-off of a shop chooses by it.
-    code: engine::ports::natural_loss::LOSS_NORM_OF_ITEM,
+    code: module_sdk_ledger::ports::natural_loss::LOSS_NORM_OF_ITEM,
     target: NATURAL_LOSS_NORM,
     label: "Норма для групи товару",
     eval: loss_norms_of_item,
@@ -21,7 +21,7 @@ pub const LOSS_NORM_OF_ITEM: ChoicePredicate = ChoicePredicate {
 };
 
 /// Ids of the item and its ancestor groups.
-fn ancestors(ctx: &dyn engine::BoundedReads, item: Id) -> Result<HashSet<Id>> {
+fn ancestors(ctx: &dyn module_sdk_ledger::BoundedReads, item: Id) -> Result<HashSet<Id>> {
     let mut out = HashSet::new();
     let mut next = Some(item);
     while let Some(id) = next {
@@ -35,10 +35,10 @@ fn ancestors(ctx: &dyn engine::BoundedReads, item: Id) -> Result<HashSet<Id>> {
 
 /// [`LOSS_NORM_OF_ITEM`] of one norm: its card and the groups of the item (by their keys).
 fn loss_norm_of_item(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org: _org,
         arg,
         on: _on,
@@ -94,18 +94,18 @@ fn loss_norms_of_item(
 
 /// Registers the predicates of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<engine::app::ChoicePredicates>(LOSS_NORM_OF_ITEM);
+    m.contribute::<module_sdk_ledger::app::ChoicePredicates>(LOSS_NORM_OF_ITEM);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     #[test]
     fn the_parameter_of_the_port_names_this_predicate() {
         assert_eq!(
-            engine::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM,
+            module_sdk_ledger::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM,
             format!("@{}", LOSS_NORM_OF_ITEM.code)
         );
     }

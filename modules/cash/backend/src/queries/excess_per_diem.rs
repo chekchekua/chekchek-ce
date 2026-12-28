@@ -3,8 +3,8 @@
 //! additional benefit taxed with ПДФО and military levy (пп. 164.2.11, 170.9.1 ПКУ).
 
 use crate::documents::advance_report::model::{AdvanceReportHeader, AdvanceReportKind};
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 use schemars::JsonSchema;
 use serde::Serialize;
 

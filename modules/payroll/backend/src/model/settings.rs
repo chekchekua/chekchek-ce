@@ -2,9 +2,9 @@
 //! horizons of the HR reminders, the tolerance of a report, the plausibility bounds of an input),
 //! each with its default.
 
-use engine::norms::NormGroup;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::{Days, Months, Percent};
+use module_sdk_ledger::kernel::{Days, Months, Percent};
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 /// How many days in advance the HR diagnostics (the closing step `payroll.check`) remind about the
 /// end of a probation.
@@ -98,6 +98,6 @@ pub const DEFS: &[SettingDef] = &[
 ];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

@@ -3,9 +3,9 @@
 //! goods at the prices of the transfer with VAT, the total in words, «Повернув (комісіонер)» /
 //! «Прийняв» (ст. 9 Закону № 996-XIV; МР № 2 п. 3.6).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::codes::ConsignmentReturn;
 use crate::documents::consignment_return::{

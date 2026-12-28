@@ -69,8 +69,7 @@ impl Computation for ClosingImpactStart {
         "closing.impact.start",
         crate::platform::access::ProcAction::View,
     );
-    const DESCRIPTION: &'static str =
-        "Звіт впливу перезакриття: зміни проводок закриття, ОСВ і декларації ПДВ";
+    const DESCRIPTION: &'static str = "Вплив перезакриття: зміни проводок, ОСВ і декларації ПДВ";
     const DETAILS: &'static str = "Звіт рахується у фоні місяць за місяцем: кожен закритий місяць пробно перезакривається з урахуванням пробно перезакритих попередніх і нічого не зберігає. Хід і результат — job.get, скасувати — job.cancel. Поки триває місяць, записи колег мають перевагу: місяць повторюється, коли база вільна; якщо між місяцями дані закритих місяців змінилися, звіт зупиняється з причиною.";
     const TITLE: Option<&'static str> = Some("Звіт впливу перезакриття[ з {from}]");
     const LABELS: &'static [(&'static str, &'static str)] = &[

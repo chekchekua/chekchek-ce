@@ -10,7 +10,7 @@
 pub mod hire_notice;
 pub mod notices;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the rules (after the documents and the closing steps they read).
 pub fn register(m: &mut ModuleBuilder<'_>) {

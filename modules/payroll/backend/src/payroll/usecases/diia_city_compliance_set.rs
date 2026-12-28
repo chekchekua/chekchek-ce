@@ -5,18 +5,18 @@
 //! manual flags instead of those computed from the books (also when the euro rate is not set); the
 //! transition period (пп. 170.14¹.6 ПКУ) still applies.
 
-use engine::access::ProcAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use super::diia_city_compliance_get::ComplianceRecord;
 use crate::payroll::queries::diia::compliance::{clear_manual, manual_compliance};
 use crate::payroll::registers::diia_city_compliance::COMPLIANCE;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ComplianceSetInput {
         org: ["required", "uuid"],
@@ -28,7 +28,7 @@ engine::input! {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `payroll.diiaCityCompliance.set` wrote: the organization's month and whether the manual
     /// record was set (`false` if `clear: true` removed it).
     pub struct ComplianceMarked {
@@ -69,7 +69,7 @@ impl Command for DiiaCityComplianceSet {
     type Output = ComplianceMarked;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Option<ComplianceRecord>>()
+        module_sdk_ledger::usecase::result_schema_of::<Option<ComplianceRecord>>()
     }
 
     /// The month's manual record as stored in the database; `null` after `clear: true`.

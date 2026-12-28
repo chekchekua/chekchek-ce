@@ -1,7 +1,7 @@
 //! «Подорожній лист вантажного автомобіля» (`fuel.waybill_truck`): the landscape form of a waybill of
 //! a truck, dump truck or special vehicle.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::{build_waybill, is_truck};
 use crate::documents::waybill;

@@ -23,7 +23,19 @@ use crate::fields::Fields;
 use crate::kinds::Employee;
 use crate::meta::{CatalogTypeMeta, FieldSemantic};
 use crate::posting::PostingReads;
-use crate::typed::{CardDraft, CatalogFields, CatalogInvariants, FieldSet, Ref, TypedRow};
+use crate::typed::{
+    CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldSet, Ref, TypedRow,
+};
+
+/// What a module that does not know the personnel records reads of a hire
+/// ([`Cap::Hire`](crate::caps::Cap::Hire), the marker `engine::caps::refs::HireDoc`).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct HireView {
+    #[field(label = "Працівник")]
+    pub employee: Option<Ref<Employee>>,
+    #[field(label = "Дата початку роботи")]
+    pub start_date: Option<NaiveDate>,
+}
 
 /// The base employee card (`employee.data`); the personnel records module extends it
 /// (`AppBuilder::catalog_extension_after`).

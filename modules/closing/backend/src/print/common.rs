@@ -1,9 +1,9 @@
 //! Blocks shared by the print forms of the closing module: the template blocks `closing.typ`,
 //! the blank date of filling and the amounts of the declarations, the signatures.
 
-use engine::prelude::*;
-use print::data::{Frame, Signature, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{Frame, Signature, Table};
+use module_sdk_ledger::print::format;
 use serde::Serialize;
 
 /// The data of a calculation certificate for a document of the tax on withdrawn capital
@@ -22,14 +22,14 @@ pub struct CertificateData {
     pub entries: Vec<String>,
     pub words: String,
     pub note: String,
-    pub signatures: [Signature; 2],
+    pub signatures: [Option<Signature>; 2],
 }
 
 /// The signatures of a certificate: drawn up by the chief accountant, approved by the head.
-pub fn certificate_signatures(org: &Party) -> [Signature; 2] {
+pub fn certificate_signatures(org: &Party) -> [Option<Signature>; 2] {
     [
         Signature::accountant("Склав", org),
-        Signature::new("Затверджую", "Керівник", &org.director_name),
+        Some(Signature::head("Затверджую", org)),
     ]
 }
 
@@ -54,14 +54,13 @@ pub fn amount_text(a: Amount) -> String {
 
 /// Signatures of financial statements and declarations: the director and the chief accountant
 /// («Олег БОНДАРЕНКО»). The names are the signature names of the card ([`Party::director_name`],
-/// [`Party::accountant_name`]: [`engine::kernel::SignatoryName`] of the field «… для підпису», else
-/// of the full name). The XML of the declaration carries the same names (`HBOS`, `HBUH`), and the
-/// form names them in the line «(Власне ім'я ПРІЗВИЩЕ (за наявності))» (наказ Мінфіну № 21 у ред.
-/// наказу № 400; a name already written as a signature must not be turned round into «КОВАЛЬЧУК
-/// АНДРІЙ»).
-pub fn head_signatures(org: &Party, head_role: &str) -> Value {
-    json!([
-        {"role": head_role, "name": org.director_name},
-        {"role": "Головний бухгалтер", "name": org.accountant_name},
-    ])
+/// [`Party::accountant_name`]: [`module_sdk_ledger::kernel::SignatoryName`] of the field «… для
+/// підпису», else of the full name). The XML of the declaration carries the same names (`HBOS`,
+/// `HBUH`), and the form names them in the line «(Власне ім'я ПРІЗВИЩЕ (за наявності))» (наказ
+/// Мінфіну № 21 у ред. наказу № 400; a name already written as a signature must not be turned round
+/// into «КОВАЛЬЧУК АНДРІЙ»).
+pub fn head_signatures(org: &Party, head_role: &str) -> Vec<Signature> {
+    let mut out = vec![Signature::head(head_role, org)];
+    out.extend(Signature::accountant("Головний бухгалтер", org));
+    out
 }

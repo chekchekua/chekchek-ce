@@ -20,6 +20,10 @@ class OverflowTextHarness extends Harness {
   /// The whole text (what is laid out, before the ellipsis).
   String get fullText => widgetAs<OverflowText>().text;
 
+  /// The text as laid out: without the shared beginning it has no room for.
+  String? get laidOut =>
+      first(WidgetHarness.ofType<Text>()).widgetAs<Text>().data;
+
   /// The message of the tooltip on hover; `null` when the text fits and
   /// has no explicit tooltip.
   String? get tooltip {

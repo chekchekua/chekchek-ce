@@ -3,8 +3,8 @@
 //! entries (ст. 9 Закону № 996-XIV; Положення № 88 п. 2.3), with the report's table and the
 //! signatures «Склав (бухгалтер)», «Перевірив (головний бухгалтер)».
 
-use engine::prelude::*;
-use print::data;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data;
 
 use crate::print::common::ReportNote;
 use crate::reports::overhead_allocation_sheet::{

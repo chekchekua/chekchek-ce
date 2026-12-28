@@ -14,3 +14,4 @@
 
 mod rules;
 mod vehicle_card;
+mod waybill;

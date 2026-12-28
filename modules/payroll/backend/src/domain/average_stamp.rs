@@ -17,7 +17,7 @@
 //!
 //! The verdict «застаріло» that a saved document keeps is stored apart from this stamp.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::digest::Digest;
 

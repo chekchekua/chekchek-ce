@@ -12,23 +12,25 @@
 //! calculator `vat.line15` reverses its entry.
 //!
 //! Which advances a receipt takes, and at which rates, comes from the core lots
-//! (`engine::vat::advance_lots`, direction `IN`), the single rule behind the seller's code 104
-//! adjustment and its entries. In the reverse case (7 % paid, 20 % received), the credit increases
-//! only through the registered adjustment (пп. 192.1.2 ПКУ, п. 198.6), so nothing happens here.
+//! (`module_sdk_ledger::vat::advance_lots`, direction `IN`), the single rule behind the seller's
+//! code 104 adjustment and its entries. In the reverse case (7 % paid, 20 % received), the credit
+//! increases only through the registered adjustment (пп. 192.1.2 ПКУ, п. 198.6), so nothing happens
+//! here.
 
 use std::collections::VecDeque;
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::vat::VatRate;
-use engine::vat::advance_lots::{self, Taken};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::DealKey;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::{VatRate, VatRates};
+use module_sdk_ledger::vat::{advance_lots, advance_lots::Taken};
 
 use crate::invoices::documents::INCOMING_ADJUSTMENT;
 use crate::invoices::documents::incoming_tax_adjustment::IncomingTaxAdjustmentHeader;
 use crate::invoices::documents::tax_adjustment::{self, Effect};
 use crate::invoices::queries::first_event::{self, ContractKey, EventKind};
 use crate::model::codes::{AdjustmentKind, AdjustmentReason};
-use crate::registers::vat_invoices::{InvoiceDirection, InvoiceKind};
+use crate::registers::vat_invoices::{InvoiceDirection, InvoiceKind, REGISTER, VatInvoiceRecord};
 
 /// The tax credit decrease from a receipt that took an advance at a different rate from its goods:
 /// what line 15 of the receipt's month reduces while the supplier's adjustment is not registered.
@@ -74,12 +76,10 @@ fn registered(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Vec<
     let mut seen: Vec<Id> = Vec::new();
     let mut out = Vec::new();
     for m in ctx.movements(
-        &MovementQuery::new(crate::registers::vat_invoices::REGISTER, *org).filter(
-            DimFilter::new()
+        &MovementQuery::new(REGISTER, *org).filter(
+            key.rows()
                 .eq("direction", InvoiceDirection::In.code())
-                .eq("kind", InvoiceKind::Adjustment.code())
-                .eq_opt("counterparty", key.counterparty)
-                .eq_opt("contract", key.contract),
+                .eq("kind", InvoiceKind::Adjustment.code()),
         ),
     )? {
         if seen.contains(&m.recorder_id) {
@@ -128,13 +128,11 @@ fn advance_credits(
     let mut out = Vec::new();
     let mut of_advance: Vec<(Id, bool)> = Vec::new();
     for m in ctx.movements(
-        &MovementQuery::new(crate::registers::vat_invoices::REGISTER, *org)
+        &MovementQuery::new(REGISTER, *org)
             .filter(
-                DimFilter::new()
+                key.rows()
                     .eq("direction", InvoiceDirection::In.code())
-                    .eq("kind", InvoiceKind::Invoice.code())
-                    .eq_opt("counterparty", key.counterparty)
-                    .eq_opt("contract", key.contract),
+                    .eq("kind", InvoiceKind::Invoice.code()),
             )
             .through(MomentBound::end_of_day(through)),
     )? {
@@ -152,11 +150,7 @@ fn advance_credits(
             }
         };
         if advance {
-            let vat = m.row.amount(
-                crate::registers::vat_invoices::VatInvoiceRecord::F
-                    .vat
-                    .name(),
-            )?;
+            let vat = m.row.amount(VatInvoiceRecord::F.vat.name())?;
             out.push((m.moment.date, if m.sign < 0 { -vat } else { vat }));
         }
     }
@@ -201,7 +195,7 @@ fn several_rates(steps: &[first_event::Step]) -> bool {
 /// part of it the advance covers.
 struct Covered<'a> {
     step: &'a first_event::Step,
-    rates: engine::vat::VatRates,
+    rates: VatRates,
     lines: Vec<(VatRate, Amount)>,
     covered: Amount,
 }
@@ -239,20 +233,58 @@ fn decreases(
     if !credit_through(&credits, Period::of(last).last_day()).is_positive() {
         return Ok(out);
     }
-    let mut covered: Vec<Covered<'_>> = Vec::new();
+    let covered = covered_receipts(ctx, receipts)?;
+    // Computes the lots before each receipt, with one walk per run of receipts that have the same
+    // list of rates.
+    let deal = (&counterparty, &contract, DealKey::Contract);
+    let mut lots_before = Vec::with_capacity(covered.len());
+    for run in covered.chunk_by(|a, b| a.rates == b.rates) {
+        let points: Vec<Moment> = run.iter().map(|c| c.step.group.moment).collect();
+        let rates = &run[0].rates;
+        lots_before.extend(advance_lots::replay_before_each(
+            ctx,
+            org,
+            module_sdk_ledger::vat::IN,
+            deal,
+            &points,
+            rates,
+        )?);
+    }
+
+    // The advance tax invoice credit that receipts have taken so far.
+    let mut used = Amount::ZERO;
+    for (c, mut lots) in covered.into_iter().zip(lots_before) {
+        let taken = lots.take_for_supply(&c.lines, c.covered)?;
+        let month_end = Period::of(c.step.group.moment.date).last_day();
+        let mut credit = CreditLeft {
+            left: (credit_through(&credits, month_end) - used).max_of(Amount::ZERO),
+            used,
+        };
+        out.extend(c.decreases(ctx, &taken, &mut credit)?);
+        used = credit.used;
+    }
+    Ok(out)
+}
+
+/// The receipts that take an advance.
+fn covered_receipts<'a>(
+    ctx: &dyn PostingReads,
+    receipts: Vec<&'a first_event::Step>,
+) -> Result<Vec<Covered<'a>>> {
+    let mut covered: Vec<Covered<'a>> = Vec::new();
     for step in receipts {
         let date = step.group.moment.date;
         let rates = match covered.last() {
             Some(c) if c.step.group.moment.date == date => c.rates.clone(),
-            _ => engine::vat::VatRates::on(ctx, date)?,
+            Some(_) | None => VatRates::on(ctx, date)?,
         };
-        let lines = advance_lots::supply_lines(
-            step.group
-                .events
-                .iter()
-                .filter(|e| e.kind == EventKind::Shipment)
-                .map(|e| (e.rate, e.gross)),
-        )?;
+        let supplies = step
+            .group
+            .events
+            .iter()
+            .filter(|e| e.kind == EventKind::Shipment)
+            .map(|e| (e.rate, e.gross));
+        let lines = advance_lots::supply_lines(supplies)?;
         let shipped: Amount = lines.iter().map(|l| l.1).sum();
         let part = shipped - step.delta().max_of(Amount::ZERO);
         if part.is_positive() {
@@ -264,79 +296,72 @@ fn decreases(
             });
         }
     }
-    // Computes the lots before each receipt, with one walk per run of receipts that have the same
-    // list of rates.
-    let mut lots_before = Vec::with_capacity(covered.len());
-    for run in covered.chunk_by(|a, b| a.rates == b.rates) {
-        let points: Vec<Moment> = run.iter().map(|c| c.step.group.moment).collect();
-        lots_before.extend(advance_lots::replay_before_each(
-            ctx,
-            org,
-            engine::vat::IN,
-            (
-                &counterparty,
-                &contract,
-                engine::settlements::DealKey::Contract,
-            ),
-            &points,
-            &run[0].rates,
-        )?);
+    Ok(covered)
+}
+
+/// The credit of the advance tax invoices a receipt may take.
+struct CreditLeft {
+    left: Amount,
+    /// What this and the earlier receipts have taken.
+    used: Amount,
+}
+
+impl CreditLeft {
+    fn take(&mut self, vat: Amount) -> Amount {
+        let taken = vat.min_of(self.left);
+        self.left -= taken;
+        self.used += taken;
+        taken
     }
-    // The advance tax invoice credit that receipts have taken so far.
-    let mut used = Amount::ZERO;
-    for (c, mut lots) in covered.into_iter().zip(lots_before) {
-        let date = c.step.group.moment.date;
-        let rates = &c.rates;
-        let taken = lots.take_for_supply(&c.lines, c.covered)?;
-        let mut credit =
-            (credit_through(&credits, Period::of(date).last_day()) - used).max_of(Amount::ZERO);
+}
+
+impl Covered<'_> {
+    /// The decreases of the receipt from the lots it took, one per payment.
+    fn decreases(
+        &self,
+        ctx: &dyn PostingReads,
+        taken: &[Taken],
+        credit: &mut CreditLeft,
+    ) -> Result<Vec<NomenclatureDecrease>> {
         // The parts at the rate of the goods take their credit first.
-        for t in taken.iter().filter(|t| !t.changes_rate()) {
-            let own = t.vat.min_of(credit);
-            credit -= own;
-            used += own;
-        }
         let mut payments: Vec<Id> = Vec::new();
-        for t in taken.iter().filter(|t| t.changes_rate()) {
-            if !payments.contains(&t.recorder) {
+        for t in taken {
+            if !t.changes_rate() {
+                let _credited = credit.take(t.vat);
+            } else if !payments.contains(&t.recorder) {
                 payments.push(t.recorder);
             }
         }
+
+        let mut out = Vec::new();
         for payment in payments {
             let parts: Vec<&Taken> = taken
                 .iter()
                 .filter(|t| t.recorder == payment && t.changes_rate())
                 .collect();
-            let lot_vat: Amount = parts.iter().map(|t| t.vat).sum();
-            let credited = lot_vat.min_of(credit);
-            credit -= credited;
-            used += credited;
+            let credited = credit.take(parts.iter().map(|t| t.vat).sum());
             let mut goods = Amount::ZERO;
             for t in &parts {
-                goods += t.vat_at_supply_rate(rates)?;
+                goods += t.vat_at_supply_rate(&self.rates)?;
             }
             let vat = credited - goods;
             if !vat.is_positive() {
                 continue;
             }
-            let Some(rate) = parts
-                .iter()
-                .max_by_key(|t| t.vat)
-                .and_then(|t| t.from.known())
-            else {
+            let largest = parts.iter().max_by_key(|t| t.vat);
+            let Some(rate) = largest.and_then(|t| t.from.known()) else {
                 continue;
             };
-            let paid = ctx.document(&payment)?.date;
             out.push(NomenclatureDecrease {
-                receipt: c.step.group.recorder,
-                date,
+                receipt: self.step.group.recorder,
+                date: self.step.group.moment.date,
                 rate,
-                invoice: Period::of(paid),
+                invoice: Period::of(ctx.document(&payment)?.date),
                 vat,
             });
         }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Walks a contract month by month through `until`: the decreases each month's line 15 makes (what

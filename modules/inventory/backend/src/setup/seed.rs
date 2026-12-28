@@ -2,12 +2,14 @@
 //! realisable value. The cards are core structures (`ExpenseItemData`, `IncomeItemData`), and the
 //! items are the predefined constants of [`crate::model::items`] and of the core.
 
-use engine::acc;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData, Predefined};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::seeding::ensure_catalog_item;
-use engine::typed::{Account, FieldSet, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{
+    ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData, Predefined,
+};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::seeding::ensure_catalog_item;
+use module_sdk_ledger::typed::{Account, FieldSet, Kind};
 
 use crate::model::items;
 
@@ -78,6 +80,12 @@ const INCOME_ITEMS: &[(Predefined<IncomeItem>, &str, acc::AnyAccount)] = &[
     ),
 ];
 
+/// The expense item of a return of stock received free of charge (949): the cost above the income of
+/// the receipt.
+const FREE_RECEIPT_RETURN_NAME: &str = "Повернення безоплатно отриманих запасів";
+/// The income item of a return of stock given free of charge in an earlier year (719): its VAT.
+const RETURNED_FREE_TRANSFER_VAT_NAME: &str = "ПДВ повернених безоплатно переданих запасів";
+
 /// The data of an expense item card: the account and the kind.
 fn expense_data(account: Account, kind: ExpenseKind) -> Value {
     let mut row = Row::new();
@@ -105,12 +113,19 @@ pub fn predefined() -> impl Iterator<Item = (&'static str, &'static str)> {
     let expense = EXPENSE_ITEMS
         .iter()
         .map(|(item, ..)| item.code())
-        .chain([items::INVENTORY_WRITEDOWN.code()])
+        .chain([
+            items::INVENTORY_WRITEDOWN.code(),
+            items::FREE_RECEIPT_RETURN.code(),
+            items::WARRANTY_REPAIR.code(),
+        ])
         .map(|code| (ExpenseItem::CODE, code));
     let income = INCOME_ITEMS
         .iter()
         .map(|(item, ..)| item.code())
-        .chain([items::NRV_RESTORATION.code()])
+        .chain([
+            items::NRV_RESTORATION.code(),
+            items::RETURNED_FREE_TRANSFER_VAT.code(),
+        ])
         .map(|code| (IncomeItem::CODE, code));
     expense.chain(income)
 }
@@ -121,6 +136,43 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
     expense_items(ctx)?;
     nrv_items(ctx)?;
     income_items(ctx)
+}
+
+/// Seeder `inventory.free_return_items`: the items of the returns of free stock. A seeder of its
+/// own, because [`seed`] has already run in the bases of the earlier releases and never runs again
+/// there.
+pub fn seed_free_returns(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    ensure_catalog_item(
+        ctx,
+        ExpenseItem::CODE,
+        items::FREE_RECEIPT_RETURN.code(),
+        FREE_RECEIPT_RETURN_NAME,
+        expense_data(
+            acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+            ExpenseKind::Other,
+        ),
+    )?;
+    ensure_catalog_item(
+        ctx,
+        IncomeItem::CODE,
+        items::RETURNED_FREE_TRANSFER_VAT.code(),
+        RETURNED_FREE_TRANSFER_VAT_NAME,
+        income_data(acc::OTHER_OPERATING_INCOME_ITEMS.account()),
+    )?;
+    Ok(())
+}
+
+/// Seeder `inventory.warranty_repair_item`: the expense item of a warranty repair that no provision
+/// covers (93). A seeder of its own for the same reason as [`seed_free_returns`].
+pub fn seed_warranty_repair(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    ensure_catalog_item(
+        ctx,
+        ExpenseItem::CODE,
+        items::WARRANTY_REPAIR.code(),
+        "Гарантійний ремонт",
+        expense_data(acc::SELLING_EXPENSES.account(), ExpenseKind::Selling),
+    )?;
+    Ok(())
 }
 
 /// The expense items the write-off reasons use.
@@ -168,9 +220,44 @@ fn income_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     use super::*;
+
+    /// A base of an earlier release has run `inventory.expense_items` and has no items of the
+    /// returns of free stock and of the warranty repairs: the next opening adds them, or the
+    /// documents could not be posted.
+    #[test]
+    fn a_base_of_an_earlier_release_gets_the_later_items() {
+        let mut t = TestApp::builder().module(crate::InventoryModule).build();
+        t.write(|ctx| {
+            module_sdk_ledger::testing::unguarded(|| {
+                ctx.test_conn().execute_batch(
+                    "UPDATE pri_core_catalog_items SET code = 'absent_' || code
+                      WHERE code IN ('free_receipt_return', 'returned_free_transfer_vat', 'warranty_repair');
+                     DELETE FROM sys_core_seeders
+                      WHERE name IN ('inventory.free_return_items', 'inventory.warranty_repair_item');
+                     DELETE FROM sys_core_base_meta WHERE key = 'revision';",
+                )
+            })?;
+            Ok(())
+        });
+        let app = t.app.clone();
+        app.init(&mut t.conn).unwrap();
+        for (catalog, code, account) in [
+            (ExpenseItem::CODE, items::FREE_RECEIPT_RETURN.code(), "949"),
+            (ExpenseItem::CODE, items::WARRANTY_REPAIR.code(), "93"),
+            (
+                IncomeItem::CODE,
+                items::RETURNED_FREE_TRANSFER_VAT.code(),
+                "719",
+            ),
+        ] {
+            let id = t.by_code(catalog, code);
+            let item = t.read(|ctx| ctx.catalog_item(&id));
+            assert_eq!(item.data["account"], account, "{code}");
+        }
+    }
 
     #[test]
     fn module_seeds_its_expense_and_income_items() {

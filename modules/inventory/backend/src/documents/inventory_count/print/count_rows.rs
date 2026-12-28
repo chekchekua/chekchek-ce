@@ -2,14 +2,15 @@
 //! «Порівняльна відомість результатів інвентаризації») and the materially responsible person of
 //! the count.
 
-use engine::people::{CommissionMember, Signatory};
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::people::{CommissionMember, Signatory};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::count_receipt::{CountReceipt, after_count};
+use module_sdk_ledger::typed::FieldSet;
 
-use crate::documents::common::stock_moment;
-use crate::documents::inventory_count::{InventoryCountHeader, InventoryCountTables};
+use crate::documents::inventory_count::{
+    InventoryCountHeader, InventoryCountTables, responsible_of,
+};
 use crate::print::common::{ItemText, item_text, warehouse_text};
-use crate::queries::book_balances::{book_balances, unit_cost};
 
 /// A line of an inventory count as printed: book and counted quantities and values.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,25 +28,21 @@ pub(crate) struct CountRow {
     pub diff_amount: Amount,
 }
 
-/// The lines of an inventory count with the book balances at its moment: the same values the form
-/// shows after «Записати», recomputed so that back-dated documents are reflected.
+/// The lines of an inventory count with the book figures of its last save: the ones the form shows
+/// and the commission signs (Положення № 879, розд. II п. 20). A back-dated document does not change
+/// a printed sheet: the form warns that the count must be refreshed (`book_changes`).
 pub(crate) fn count_rows(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<CountRow>> {
-    let h = InventoryCountHeader::read_draft(&doc.header).strict()?;
-    let books = match h.warehouse {
-        Some(w) => book_balances(ctx, &doc.org, w, stock_moment(doc))?,
-        None => Default::default(),
-    };
     let mut out = Vec::new();
     for row in doc.table_draft(InventoryCountTables::F.goods).strict()? {
         let item = row.item;
-        let (book_qty, book_amount) = item
-            .and_then(|i| books.get(&i).copied())
-            // saturate: a row without an item or with no book stock prints zero book figures
+        // A saved row with an item has every book figure.
+        let (book_qty, book_amount, price) = row
+            .book_qty
+            .zip(row.book_amount)
+            .zip(row.price)
+            .map(|((qty, amount), price)| (qty, amount, price))
+            // saturate: a row without an item prints zero book figures
             .unwrap_or_default();
-        let price = match item {
-            Some(i) => unit_cost(ctx, i, book_qty, book_amount)?,
-            None => Price::ZERO,
-        };
         let actual_qty = row.actual_qty;
         let (diff_qty, diff_amount, actual_amount) = match actual_qty {
             Some(actual) => {
@@ -73,10 +70,19 @@ pub(crate) fn count_rows(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<Count
 /// the warehouse's person (the name from the person's card, the position on that date).
 pub(crate) fn count_responsible(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Signatory>> {
     let h = InventoryCountHeader::read_draft(&doc.header).strict()?;
-    if let Some(own) = engine::people::signatory_of(ctx, h.responsible, doc.date)? {
+    if let Some(own) = module_sdk_ledger::people::signatory_of(ctx, h.responsible, doc.date)? {
         return Ok(Some(own));
     }
     Ok(warehouse_text(ctx, h.warehouse, doc.date)?.responsible)
+}
+
+/// The receipts after a count: of the person the list prints, the one in the document field or else
+/// the warehouse's. The document has no reason of its own, so a change of the person is read from
+/// the comment.
+pub(crate) fn count_receipts(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<CountReceipt>> {
+    let h = InventoryCountHeader::read_draft(&doc.header).strict()?;
+    let person = responsible_of(ctx, doc, h.warehouse)?;
+    after_count(ctx, person, &doc.comment, doc.date)
 }
 
 /// The commission of a count, from its table; if it is empty, the list prints blank spaces.

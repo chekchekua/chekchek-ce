@@ -576,4 +576,12 @@ void main() {
     await journal.keys.insertRow();
     expect(journal.createTypeDialog.title, 'Вид документа');
   }, variant: TargetPlatformVariant.only(TargetPlatform.linux));
+
+  testWidgets('Ctrl+F in the journal leads into its search', (tester) async {
+    final app = await pumpApp(tester, _rpc(), location: '/documents');
+    await app.journal.table.focus();
+    expect(app.journal.searchField.hasFocus, isFalse);
+    await app.journal.keys.ctrl(LogicalKeyboardKey.keyF);
+    expect(app.journal.searchField.hasFocus, isTrue);
+  });
 }

@@ -31,22 +31,28 @@
 
 #[macro_use]
 mod annexes;
+mod cells;
 pub mod corrective;
 pub mod d5;
+mod esv_penalty;
 pub mod f0500111;
 pub mod j0500111;
 pub mod katottg;
 mod ktn13;
+mod open;
 pub mod paid;
 pub mod payer;
 pub mod persons;
 pub mod self_employed;
 pub mod stat;
+mod stat_cells;
 pub mod tax_calc;
 pub mod transferred;
 
 use crate::model::filed_by_employers;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::FormArea;
+use module_sdk_ledger::xml::registry;
 
 use crate::payroll::regforms::j0500111::{
     fill_j0500110, fill_j0500111, j0500110_package, j0500111_package,
@@ -56,17 +62,17 @@ use crate::payroll::regforms::j0500111::{
 pub fn register(m: &mut ModuleBuilder<'_>) {
     // Adds the tab «Зарплата і ЄСВ» to «Регламентована звітність»; the Держстат forms have their
     // own tab.
-    m.contribute::<regforms::FormAreas>(regforms::FormArea::new("payroll", "Зарплата і ЄСВ"));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::FormAreas>(FormArea::new("payroll", "Зарплата і ЄСВ"));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         filed_by_employers(j0500110_package()),
         fill_j0500110,
     ));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         filed_by_employers(j0500111_package()),
         fill_j0500111,
     ));
     // A ФОП employer files quarterly, month by month (наказ № 243; пп. «б» п. 176.2 ПКУ).
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         filed_by_employers(f0500111::f0500111_package()),
         f0500111::fill_f0500111,
     ));

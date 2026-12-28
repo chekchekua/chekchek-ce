@@ -4,21 +4,28 @@
 //! who has not reported for the previous one (Положення НБУ № 148, розд. II) and a foreign currency
 //! settlement with a resident (Закон № 2473-VIII, ст. 5 ч. 2).
 
-use engine::cash::{Holder, HolderKind};
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::prelude::*;
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::gl::SubcontoKey;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::vat::payment;
 
-use engine::accountable::AccountableRecord;
-use engine::kinds::{Contract, Counterparty, Employee};
-use engine::typed::{AnyDocRef, Kind, Ref, TypedRow};
+use module_sdk_ledger::accountable::AccountableRecord;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Employee};
+use module_sdk_ledger::typed::{AnyDocRef, Kind, Ref, TypedRow};
 
 use super::MoneyDocSpec;
+use super::posting::contract_payment;
 use super::shared::{AMOUNT, MoneyShared, id_at};
 use crate::documents::common::{balance_excluding, preview_bound};
 use crate::model::ops::Op;
 use crate::model::policy::{CashPolicy, Control};
+use crate::queries::invoice_payments;
 use crate::rules::notices::CashNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Runs the policy checks that are in mode `mode`: their notices go to `out` with their fields and
 /// the code of that mode (a warning, or an error that rejects posting).
@@ -78,7 +85,9 @@ pub(super) fn warnings(
     let Some(op) = spec.op_of(doc)? else {
         return Ok(out);
     };
-    let Some(policy) = engine::unless_refused(CashPolicy::for_org(ctx, &doc.org, doc.date))? else {
+    let Some(policy) =
+        module_sdk_ledger::unless_refused(CashPolicy::for_org(ctx, &doc.org, doc.date))?
+    else {
         return Ok(out);
     };
     apply(ctx, spec, doc, op, &policy, Control::Warning, &mut out)?;
@@ -87,6 +96,9 @@ pub(super) fn warnings(
     }
     out.extend(currency_refund_vat_warning(ctx, doc, op)?);
     out.extend(vat_account_other_warning(ctx, spec, doc, op)?);
+    out.extend(above_invoice_notice(ctx, spec, doc)?);
+    out.extend(card_sales_missing(ctx, doc, op)?);
+    out.extend(income_without_vat(ctx, doc, op)?);
     // The budget account and the purpose of a tax payment follow its tax.
     if op == Op::TaxPayment && spec.code == crate::documents::bank_payment::BANK_PAYMENT.code {
         out.extend(crate::documents::bank_payment::tax_payee::warnings(
@@ -94,6 +106,126 @@ pub(super) fn warnings(
         )?);
     }
     Ok(out)
+}
+
+/// A payment to a supplier of more than was left to pay on its invoice. It is a hint and not a
+/// refusal: an invoice records no operation (Закон № 996-XIV ст. 1), and the difference is an
+/// advance.
+fn above_invoice_notice(
+    ctx: &dyn PostingReads,
+    spec: &MoneyDocSpec,
+    doc: &Document,
+) -> Result<Option<Notice>> {
+    let Some(a) = invoice_payments::above_supplier_invoice(ctx, spec, doc)? else {
+        return Ok(None);
+    };
+    let money = |amount: Amount| {
+        let amount = kernel::format_amount_ua(amount);
+        if a.currency == module_sdk_ledger::info::UAH {
+            amount
+        } else {
+            format!("{amount} {}", a.currency)
+        }
+    };
+    Ok(Some(
+        Notice::new(
+            CashNotice::PaymentAboveSupplierInvoice,
+            format!(
+                "Оплата більша на {}: за рахунком постачальника № {} від {} лишалося сплатити {}. Різниця стане авансом, якщо за рахунком не отримано більше",
+                money(a.above),
+                a.number,
+                kernel::format_date_ua(a.date),
+                money(a.left)
+            ),
+        )
+        .at(AMOUNT),
+    ))
+}
+
+/// A reimbursement of card payments that 333 does not hold at the end of the day: the payments are
+/// not in the books, so 333 gets a credit balance and the debt of the buyers stays. It is a warning
+/// and not a refusal, because the bank statement is right and the payments may be entered later.
+fn card_sales_missing(ctx: &dyn PostingReads, doc: &Document, op: Op) -> Result<Option<Notice>> {
+    let gross = MoneyShared::F.gross_amount;
+    let Some(paid) = doc.header.read(gross)?.filter(|a| a.is_positive()) else {
+        return Ok(None);
+    };
+    if op != Op::AcquiringSettlement {
+        return Ok(None);
+    }
+
+    let transit = module_sdk_ledger::acc::CASH_IN_TRANSIT_UAH.code();
+    let mut held = ctx.account_net(
+        &doc.org,
+        &AccountQuery::new(transit),
+        MomentBound::end_of_day(doc.date),
+    )?;
+    // A posted document has already taken its own sum.
+    let chart = ctx.chart()?;
+    for e in ctx.recorder_entries(&doc.id)? {
+        if chart.is_under(&e.entry.cr, transit) {
+            held += e.entry.amount;
+        }
+    }
+
+    let held = held.max_of(Amount::ZERO);
+    if held >= paid {
+        return Ok(None);
+    }
+    let money = kernel::format_amount_ua;
+    // The income of a single tax payer comes from the check, not from the reimbursement (the
+    // default of the income date).
+    let single_tax = matches!(
+        ctx.tax_profile(&doc.org, doc.date).map(|p| p.tax_system),
+        Ok(module_sdk_ledger::TaxSystem::SingleTax { .. })
+    );
+    let income = if single_tax {
+        ". Якщо дохід від оплат карткою визнаєте датою чека (так типово), дохід єдиного податку за цією сумою не відображено: його дає Z-звіт"
+    } else {
+        ""
+    };
+    Ok(Some(
+        Notice::new(
+            CashNotice::CardSalesMissing,
+            format!(
+                "На рахунку {transit} на {} — {} грн, а відшкодування забирає {} грн: бракує {} грн. Оплат картками, які перераховує банк, в обліку немає, тож рахунок {transit} матиме кредитове сальдо, а борг покупців лишиться{income}",
+                kernel::format_date_ua(doc.date),
+                money(held),
+                money(paid),
+                money(paid - held),
+            ),
+        )
+        .at(gross.name()),
+    ))
+}
+
+/// «Інше надходження» at a rate with VAT that is no payment under a contract: the date of the money is
+/// the date of the tax liabilities (ПКУ п. 187.1 «а»), which this document does not accrue, while the
+/// income of a single tax payer is already without the VAT. It is a warning and not a refusal: the
+/// bank statement is right, and the liabilities may come from another document.
+fn income_without_vat(ctx: &dyn PostingReads, doc: &Document, op: Op) -> Result<Option<Notice>> {
+    let f = MoneyShared::F;
+    let (Some(account), Some(vat)) = (
+        doc.header.read(f.corr_account)?,
+        doc.header.read(f.vat_amount)?.filter(|a| a.is_positive()),
+    ) else {
+        return Ok(None);
+    };
+    if op != Op::OtherIncome || contract_payment(ctx, doc, Some(op))?.is_some() {
+        return Ok(None);
+    }
+
+    Ok(Some(
+        Notice::new(
+            CashNotice::IncomeWithoutVat,
+            format!(
+                "Податкових зобов'язань цим документом не нараховано, а у сумі на рахунок {} є ПДВ {} грн: складіть податкову накладну або проведіть оплату операцією «Оплата від покупця». Якщо це не оплата за постачання, змініть «Ставку ПДВ»",
+                account.code(),
+                kernel::format_amount_ua(vat),
+            ),
+        )
+        .at(f.vat_rate.name()),
+    ))
 }
 
 /// «Інше надходження» or «Інше списання» on a VAT account (СЕА ПДВ) that the law does not know. It
@@ -119,13 +251,8 @@ fn vat_account_other_warning(
     else {
         return Ok(None);
     };
-    let holder = Holder::load(
-        ctx,
-        spec.holder,
-        &doc.org,
-        engine::cash::HolderRef::new(holder),
-    );
-    let Some(holder) = engine::unless_refused(holder)? else {
+    let holder = Holder::load(ctx, spec.holder, &doc.org, HolderRef::new(holder));
+    let Some(holder) = module_sdk_ledger::unless_refused(holder)? else {
         return Ok(None);
     };
     if !holder.is_vat_account() {
@@ -133,9 +260,9 @@ fn vat_account_other_warning(
     }
     let chart = ctx.chart()?;
     let lawful = [
-        engine::acc::BANK_ACCOUNTS.code(),
-        engine::acc::CASH_IN_TRANSIT_UAH.code(),
-        engine::acc::TAXES.code(),
+        module_sdk_ledger::acc::BANK_ACCOUNTS.code(),
+        module_sdk_ledger::acc::CASH_IN_TRANSIT_UAH.code(),
+        module_sdk_ledger::acc::TAXES.code(),
     ]
     .iter()
     .any(|a| chart.is_under(corr.code(), a));
@@ -175,14 +302,14 @@ fn currency_refund_vat_warning(
         return Ok(None);
     };
     let (cp, contract) = (cp.id(), contract.id());
-    if !engine::fx::contract_currency_strict(ctx, engine::typed::Ref::new(contract))?.is_foreign()
-        || engine::vat::payment::payment_direction(
+    if !module_sdk_ledger::fx::contract_currency_strict(ctx, Ref::new(contract))?.is_foreign()
+        || payment::payment_direction(
             ctx,
             &doc.org,
             doc.date,
-            engine::settlements::Side::Customer,
-            engine::typed::Ref::new(cp),
-            engine::typed::Ref::new(contract),
+            Side::Customer,
+            Ref::new(cp),
+            Ref::new(contract),
         )?
         .is_none()
     {
@@ -203,13 +330,13 @@ fn currency_refund_vat_warning(
 /// (п. 192.1 абз. 2 ПКУ). The program reduces the credit through line 15 (Порядок № 21, розд. V
 /// п. 4 пп. 4, тимчасово (а)); the tax authority advises charging liabilities by the mechanism of
 /// п. 198.5 ПКУ (ЗІР 101.15 № 41571, an auxiliary source). The term and the texts belong to the VAT
-/// module (`engine::ports::PurchaseTaxInvoices`), as notices of its catalog
+/// module (`module_sdk_ledger::ports::PurchaseTaxInvoices`), as notices of its catalog
 /// (`vat.supplier_invoice_adjustment_term`); without the module there are none.
 pub(super) fn refund_term_warnings(
     ctx: &dyn PostingReads,
     doc: &Document,
     spec: &MoneyDocSpec,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     if doc.deletion_mark {
         return Ok(Vec::new());
     }
@@ -219,7 +346,7 @@ pub(super) fn refund_term_warnings(
     if op != Op::SupplierRefund {
         return Ok(Vec::new());
     }
-    let Some(invoices) = ctx.port::<dyn engine::ports::PurchaseTaxInvoices>() else {
+    let Some(invoices) = ctx.port::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>() else {
         return Ok(Vec::new());
     };
     let f = MoneyShared::F;
@@ -238,7 +365,7 @@ pub(super) fn refund_term_warnings(
 /// analytics of the account are the counterparty and the contract (Інструкція № 291, рах. 37, 68:
 /// «аналітичний облік … ведеться за кожним … договором» (unverified)).
 fn blank_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     op: Op,
 ) -> Result<Option<(String, String)>> {
@@ -267,6 +394,9 @@ fn blank_contract(
     let Some(field) = [f.corr_sub1, f.corr_sub2, f.corr_sub3].get(c).copied() else {
         return Ok(None);
     };
+    if cp == 0 && closes_without_contract(ctx, doc, op, code, &subs[cp], c)? {
+        return Ok(None);
+    }
     Ok(Some((
         field.name().to_string(),
         format!(
@@ -275,13 +405,49 @@ fn blank_contract(
     )))
 }
 
+/// Whether the account already keeps a balance of the counterparty without a contract that the
+/// money closes: the program itself posts the burial benefit (685) and the sick pay of the Pension
+/// Fund (378) by the counterparty alone, and a contract chosen on the payment would split the
+/// debt from its settlement.
+fn closes_without_contract(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    op: Op,
+    account: &str,
+    counterparty: &str,
+    contract_slot: usize,
+) -> Result<bool> {
+    let key = SubcontoKey::new(account, counterparty.trim());
+    let blank = |sub: &[Option<String>; 3]| {
+        sub[0].as_deref() == Some(counterparty.trim())
+            && sub[contract_slot].as_deref().is_none_or(str::is_empty)
+    };
+    let mut net = Amount::ZERO;
+    for e in ctx.key_entries(&doc.org, &key, None, Some(doc.date))? {
+        if e.recorder_id == doc.id {
+            continue;
+        }
+        if e.entry.dr == account && blank(&e.entry.dr_sub) {
+            net += e.entry.amount;
+        }
+        if e.entry.cr == account && blank(&e.entry.cr_sub) {
+            net -= e.entry.amount;
+        }
+    }
+    Ok(if op.direction().sign() > 0 {
+        net.is_positive()
+    } else {
+        net.is_negative()
+    })
+}
+
 /// A foreign currency settlement (through a currency bank account or cash desk) with a resident
 /// counterparty. Закон № 2473-VIII «Про валюту і валютні операції», ст. 5 ч. 2: «усі розрахунки на
 /// території України проводяться виключно у гривні», except the operations of п. 1–6 of that part.
 /// The program does not know the basis of the payment, so it warns (or rejects, by the policy
 /// option `cash.residentFxControl`).
 fn resident_fx_settlement(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     spec: &MoneyDocSpec,
     op: Op,
@@ -296,8 +462,8 @@ fn resident_fx_settlement(
         return Ok(None);
     };
     let kind: HolderKind = spec.holder;
-    let holder = Holder::load(ctx, kind, &doc.org, engine::cash::HolderRef::new(holder_id));
-    let Some(holder) = engine::unless_refused(holder)? else {
+    let holder = Holder::load(ctx, kind, &doc.org, HolderRef::new(holder_id));
+    let Some(holder) = module_sdk_ledger::unless_refused(holder)? else {
         return Ok(None);
     };
     if !holder.is_foreign() {
@@ -340,7 +506,7 @@ fn accountable_not_reported(
     let f = DimFilter::new().dim(r.employee, &employee);
     let open = balance_excluding(
         ctx,
-        engine::accountable::REGISTER,
+        module_sdk_ledger::accountable::REGISTER,
         &doc.org,
         preview_bound(doc),
         &f,

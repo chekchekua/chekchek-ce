@@ -55,6 +55,7 @@ pub mod ctx;
 pub mod demo_image;
 pub mod desktop;
 pub mod directory;
+mod dispatch;
 pub mod dry_runs;
 pub mod extension;
 pub mod help;
@@ -85,6 +86,7 @@ pub mod update_check;
 pub mod upgrade;
 pub mod usecases;
 pub mod web;
+pub mod webhooks;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -94,7 +96,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as Url
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use engine::{App, AppBuilder, RpcOutput};
+use engine::{App, AppBuilder};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -232,10 +234,8 @@ pub fn build_app_of(edition: &Edition, db_path: Option<&str>) -> Result<App, Ser
     assemble(app_builder_of(edition), db_path)
 }
 
-/// Builds an application and runs the assembly checks. The dispatcher's «method → feature» table is
-/// checked against the engine registry here: a row for a method the engine lacks is a build defect,
-/// and the server does not start. The same holds for a number prefix shared by two document types
-/// ([`number_prefixes`]).
+/// Builds an application and runs the assembly checks ([`start_findings`]): with a finding the
+/// server does not start.
 fn assemble(mut b: AppBuilder, db_path: Option<&str>) -> Result<App, ServerError> {
     if let Some(p) = db_path {
         b = b.db_path(p);
@@ -243,15 +243,25 @@ fn assemble(mut b: AppBuilder, db_path: Option<&str>) -> Result<App, ServerError
     let app = b.build()?;
     // The help serves the markers `{cmd:…}` of its pages as the labels of these commands.
     help::install(&app);
-    let mut findings = rpc::features::findings(&app);
-    // A number prefix names one kind of document.
-    findings.extend(number_prefixes::findings(&app));
+    let findings = start_findings(&app);
     if !findings.is_empty() {
         return Err(ServerError::Engine(engine::Error::internal(
             findings.join("; "),
         )));
     }
     Ok(app)
+}
+
+/// Why the server does not start on a built application, one line per finding: a row of the
+/// dispatcher's «method → feature» table for a method the engine lacks, or a number prefix shared
+/// by several document types ([`number_prefixes`]). [`AppBuilder::build`] refuses a wrong
+/// declaration of a module on its own; these checks need the server level. A test that assembles
+/// an application without the server runs them too, so a composition that does not start does not
+/// pass for a good one.
+pub fn start_findings(app: &App) -> Vec<String> {
+    let mut findings = rpc::features::findings(app);
+    findings.extend(number_prefixes::findings(app));
+    findings
 }
 
 /// Opens (creating and initializing if needed) the database file.
@@ -459,7 +469,7 @@ pub const ANONYMOUS_JOBS: usize = 4;
 /// How long a message waits for an [`ANONYMOUS_JOBS`] turn before it gets 1009 `BUSY`. A turn lasts
 /// a few hundred milliseconds at most (four API description calls), so within 5 s dozens of
 /// messages ahead get served. A longer queue means a flood, and the client repeats a 1009 on its
-/// own.
+/// own. While the server warms up, the wait is that of a write (`AppState::anonymous_wait`).
 pub const ANONYMOUS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Turns for messages without a token that contain only login screen methods (`rpc::LOGIN_SCREEN`,
@@ -526,6 +536,8 @@ pub struct AppState {
     /// `crate::body`) and the longest read of one ([`BIG_BODY_READ_FOR`]).
     big_bodies: Arc<tokio::sync::Semaphore>,
     big_body_read_for: std::time::Duration,
+    /// How long a call of a session waits for its database to be upgraded ([`upgrade::PATIENCE`]).
+    upgrade_patience: std::time::Duration,
 }
 
 /// The `secrets.json` that holds a server's signing keys: in the data directory in the app mode, or
@@ -601,6 +613,7 @@ impl AppState {
             tracing::warn!("{warning}");
         }
         services.set_keys(keys);
+        services.webhooks.set_secrets_file(keys_file.as_deref());
         // The artifacts of the build are compressed once, when they are baked (`crate::artifacts`).
         app.set_artifact_encoder(artifacts::bake);
         let app = Arc::new(app);
@@ -625,6 +638,7 @@ impl AppState {
             session_checks: Arc::new(tokio::sync::Semaphore::new(SESSION_CHECK_JOBS)),
             big_bodies: Arc::new(tokio::sync::Semaphore::new(BIG_BODY_JOBS)),
             big_body_read_for: BIG_BODY_READ_FOR,
+            upgrade_patience: upgrade::PATIENCE,
         }
     }
 
@@ -649,6 +663,12 @@ impl AppState {
     pub fn with_big_body_turns(mut self, turns: usize, read_for: std::time::Duration) -> Self {
         self.big_bodies = Arc::new(tokio::sync::Semaphore::new(turns));
         self.big_body_read_for = read_for;
+        self
+    }
+
+    /// Replaces [`upgrade::PATIENCE`] (a test of a call that waits, or does not, for its database).
+    pub fn with_upgrade_patience(mut self, patience: std::time::Duration) -> Self {
+        self.upgrade_patience = patience;
         self
     }
 
@@ -874,586 +894,6 @@ impl AppState {
     /// Resolves when `server.shutdown` was called.
     pub async fn shutdown_requested(&self) {
         self.shutdown.notified().await
-    }
-
-    /// Handles a JSON-RPC message of this computer without a token.
-    pub async fn dispatch(&self, text: String) -> RpcOutput {
-        self.dispatch_as(text, Caller::local()).await
-    }
-
-    /// Handles a JSON-RPC message from `caller` on the current thread, like
-    /// [`AppState::dispatch_as`] but without waiting for the database. For tools and tests outside
-    /// an async runtime (the server-level API examples, `golden_tests::server_examples`).
-    pub fn dispatch_blocking(&self, text: &str, caller: &Caller) -> RpcOutput {
-        // A started long write: its steps on the queue, the answer of its method at its end.
-        self.live().dispatch_blocking(text, caller)
-    }
-
-    /// Handles a JSON-RPC message from `caller` on a blocking thread. No server lock is taken here.
-    /// Other clients learn what the calls changed through the database's change feed
-    /// (`changes.since`), which the engine dispatcher writes in the call's transaction. A message
-    /// of engine calls first waits for its database (a read connection, or its turn in the write
-    /// queue) **before** `spawn_blocking`: a waiting call takes no thread, and after
-    /// [`PoolLimits::write_wait`] it is rejected with 1009 `BUSY` without running. A message with a
-    /// server method waits for its turn among [`SERVER_JOBS`] the same way.
-    pub async fn dispatch_as(&self, text: String, caller: Caller) -> RpcOutput {
-        self.dispatch_logged(text, caller).await.0
-    }
-
-    /// [`AppState::dispatch_as`] with who made each request of the message and what it changed
-    /// (`logging::CallMeta`, one per request; none for a message refused before it ran): what
-    /// the log of requests shows (`logging::RequestLog::finish`).
-    pub async fn dispatch_logged(
-        &self,
-        text: String,
-        caller: Caller,
-    ) -> (RpcOutput, Vec<logging::CallMeta>) {
-        self.dispatch_with_log(text, caller, None).await
-    }
-
-    /// [`AppState::dispatch_logged`] that also gives `log` the message as the envelope parsed it
-    /// (`logging::RequestLog::read`): the log of requests never reads the body itself.
-    ///
-    /// A message without a live session where the login is required is refused past
-    /// [`MAX_BATCH_WITHOUT_SESSION`] before anything else. Otherwise it waits for a turn in a
-    /// separate queue, [`ANONYMOUS_JOBS`] or [`LOGIN_JOBS`], before the queue of its database and
-    /// instead of [`SERVER_JOBS`] and [`HELP_JOBS`]. `rpc::standing` decides this: the session of a
-    /// token is read on a blocking thread only for a message longer than the bound, with an API
-    /// description or metadata method, or bound for the write queue. A token seen live a moment ago
-    /// spares that read, except for a message that is both longer than the bound and has such a
-    /// method.
-    pub async fn dispatch_with_log(
-        &self,
-        text: String,
-        caller: Caller,
-        log: Option<&mut logging::RequestLog>,
-    ) -> (RpcOutput, Vec<logging::CallMeta>) {
-        let (out, calls, _) = self
-            .dispatch_read(
-                body::Read::text(text),
-                caller,
-                log,
-                artifacts::Splice::Inline,
-            )
-            .await;
-        (out, calls)
-    }
-
-    /// Whether `caller`'s token gives a live session (`rpc::live_session`), checked on a blocking
-    /// thread under a [`SESSION_CHECK_JOBS`] turn, so a flood of made-up tokens takes few threads
-    /// and few read connections of a database. `Err` is a 1009 rejection: no turn within
-    /// [`ANONYMOUS_WAIT`], or the database cannot answer right now.
-    pub(crate) async fn check_session(&self, caller: &Caller) -> Result<bool, engine::Error> {
-        let check = self.session_checks.clone().acquire_owned();
-        let check = match tokio::time::timeout(ANONYMOUS_WAIT, check).await {
-            Ok(Ok(check)) => check,
-            Ok(Err(_)) | Err(_) => {
-                tracing::info!("сервер зайнятий: сеанс не перевірено, запит відхилено");
-                return Err(engine::Error::busy(engine::error::BusyKind::Busy));
-            }
-        };
-        let (s, c) = (self.clone(), caller.clone());
-        let live = tokio::task::spawn_blocking(move || {
-            let _check = check;
-            rpc::live_session(&s.app, &s.services, &c)
-        })
-        .await;
-        // A check that failed tells no session.
-        let live = match live {
-            Ok(live) => live,
-            Err(e) => {
-                tracing::warn!("сеанс не перевірено: {e}");
-                Ok(false)
-            }
-        };
-        if let Err(e) = &live {
-            tracing::info!(code = e.code(), "сеанс не перевірено: запит відхилено");
-        }
-        live
-    }
-
-    /// Returns `presented` with the level of its stored agent token (`rpc::with_stored_level`). The
-    /// token row is read on a read connection of its database, on a blocking thread under a
-    /// [`SESSION_CHECK_JOBS`] turn, like a session check ahead of the queue. If there is no turn
-    /// within [`ANONYMOUS_WAIT`] or the thread fails, the level stays unread and the message is
-    /// planned without it (a write that waits for its turn).
-    async fn stored_level(&self, caller: &Caller, presented: rpc::Presented) -> rpc::Presented {
-        let check = self.session_checks.clone().acquire_owned();
-        let Ok(Ok(check)) = tokio::time::timeout(ANONYMOUS_WAIT, check).await else {
-            tracing::info!("сервер зайнятий: рівень токена агента до плану не прочитано");
-            return presented;
-        };
-        let (s, c, unread) = (self.clone(), caller.clone(), presented.clone());
-        let read = tokio::task::spawn_blocking(move || {
-            let _check = check;
-            rpc::with_stored_level(&s.app, &s.services, &c, presented)
-        })
-        .await;
-        match read {
-            Ok(presented) => presented,
-            Err(e) => {
-                tracing::warn!("рівень токена агента до плану не прочитано: {e}");
-                unread
-            }
-        }
-    }
-
-    /// [`AppState::dispatch_with_log`] for a body the server read itself (`crate::body`): what the
-    /// read learned about the session is not checked again, and a big body without a session keeps
-    /// its turn through parsing and the call.
-    pub(crate) async fn dispatch_read(
-        &self,
-        read: body::Read,
-        caller: Caller,
-        mut log: Option<&mut logging::RequestLog>,
-        splice: artifacts::Splice,
-    ) -> (
-        RpcOutput,
-        Vec<logging::CallMeta>,
-        Vec<artifacts::BakedAnswer>,
-    ) {
-        let body::Read {
-            text,
-            live: known,
-            turn: body_turn,
-        } = read;
-        let state = self.clone();
-        // The message size, for the size limit of a read-only token's dry run.
-        let body_bytes = text.len();
-        // A big body (bank statements) is parsed on a blocking thread; the turn of a big body
-        // without a session goes with it, because parsing continues even if the client disconnects.
-        let (parsed, body_turn) = if text.len() > PARSE_INLINE_BYTES {
-            // A failed thread of the parse is an internal failure, not a body that is not JSON.
-            tokio::task::spawn_blocking(move || (rpc::parse(&text), body_turn))
-                .await
-                .unwrap_or_else(|e| (Err(rpc_kit::WireError::internal(&e.to_string())), None))
-        } else {
-            (rpc::parse(&text), body_turn)
-        };
-        if let Some(log) = &mut log {
-            log.read(parsed.as_ref());
-        }
-        // Check the token before planning, queueing or leasing: if step 0 rejects a delegated
-        // token, that rejection answers the whole message immediately, with no database, connection
-        // or turn.
-        let presented = rpc::Presented::of(&self.services, &caller);
-        if let Some(e) = presented.refusal()
-            && let Ok(message) = parsed.as_ref()
-        {
-            tracing::info!(code = e.code(), "делегований токен відхилено до бази");
-            let refused = rpc::refused_by_token(message, || {
-                rpc::refused(&self.app, &self.services, parsed.as_ref(), e)
-            });
-            return (refused, Vec::new(), Vec::new());
-        }
-        let without_session =
-            match rpc::standing(&self.app, &self.services, parsed.as_ref(), &caller) {
-                rpc::Standing::Free => false,
-                rpc::Standing::WithoutSession => true,
-                // Reading the body checked it a moment ago.
-                rpc::Standing::Unknown if known.is_some() => known.is_some_and(|live| !live),
-                rpc::Standing::Unknown => match self.check_session(&caller).await {
-                    Ok(live) => !live,
-                    Err(e) => {
-                        return (
-                            rpc::refused(&self.app, &self.services, parsed.as_ref(), &e),
-                            Vec::new(),
-                            Vec::new(),
-                        );
-                    }
-                },
-            };
-        // A message without a live session over its limit: one response, nothing runs, no queue.
-        if without_session
-            && let Ok(message) = parsed.as_ref()
-            && let Some(refusal) = rpc::bound_without_session(message)
-        {
-            let items = message.items().len();
-            // The request log writes its own line for it.
-            if !logging::request_log_on() {
-                tracing::info!(items, "пакет без входу завеликий: запит відхилено");
-            }
-            if let Some(log) = &mut log {
-                log.refused_whole(items);
-            }
-            return (refusal, Vec::new(), Vec::new());
-        }
-        // A message without a session takes a separate turn, before the database queue, so while it
-        // waits it holds neither a read connection nor a turn used by logged-in users.
-        let anonymous_turn = if without_session {
-            let (jobs, wait) = match rpc::queue_without_session(
-                &self.app,
-                &self.services,
-                parsed.as_ref(),
-                &caller,
-            ) {
-                rpc::QueueWithoutSession::Rest => (&self.anonymous_jobs, ANONYMOUS_WAIT),
-                rpc::QueueWithoutSession::Login => {
-                    (&self.login_jobs, self.services.pool.limits().write_wait)
-                }
-            };
-            match tokio::time::timeout(wait, jobs.clone().acquire_owned()).await {
-                Ok(Ok(turn)) => Some(turn),
-                Ok(Err(_)) | Err(_) => {
-                    tracing::info!("сервер зайнятий: запит без входу відхилено");
-                    let busy = engine::Error::busy(engine::error::BusyKind::Busy);
-                    return (
-                        rpc::refused(&self.app, &self.services, parsed.as_ref(), &busy),
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        // For a message that writes, read the level of a stored agent token from its row; a message
-        // without a live session takes no lease, so its level is of no use.
-        let presented = if !without_session
-            && rpc::needs_stored_level(&self.app, &self.services, parsed.as_ref(), &presented)
-        {
-            self.stored_level(&caller, presented).await
-        } else {
-            presented
-        };
-        // Limits on a read-only token's dry runs: past a limit the message is answered before
-        // planning, without touching a database or the write queue; a message without a live
-        // session gets 1007 anyway and is not limited. The ticket lives as long as the job: the key
-        // counts as running until the message ends, and the time it holds the write queue is
-        // counted from when it enters the queue.
-        let mut dry_runs = if without_session {
-            None
-        } else {
-            match rpc::limit_dry_runs(
-                &self.app,
-                &self.services,
-                parsed.as_ref(),
-                &presented,
-                &caller,
-                body_bytes,
-            ) {
-                Ok(ticket) => ticket,
-                Err(e) => {
-                    return (
-                        rpc::refused_with(&self.app, &self.services, parsed.as_ref(), &e),
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                }
-            }
-        };
-        // The token's verdict goes into the plan: a call the agent is denied is planned as a read.
-        let mut plan = rpc::plan(&self.app, &self.services, parsed.as_ref(), &presented);
-        // Without a live session only login screen methods write; the other calls, which will be
-        // rejected, are planned as reads, so none waits in the write queue.
-        if without_session {
-            plan.route = rpc::route_without_session(&self.app, &self.services, parsed.as_ref());
-        }
-        // A database still waiting for its startup migrations, or being upgraded: answer
-        // immediately; the client repeats the call (`crate::upgrade`).
-        if let Some(base) = &plan.base
-            && let Err(e) = self.services.refuse_upgrading(base)
-        {
-            tracing::info!(base = %base, "базу оновлюють: запит відхилено");
-            return (
-                rpc::refused(&self.app, &self.services, parsed.as_ref(), &e),
-                Vec::new(),
-                Vec::new(),
-            );
-        }
-        if plan.writes > rpc::MAX_BATCH_WRITES {
-            let e = rpc::too_many_writes(plan.writes);
-            return (
-                rpc::refused(&self.app, &self.services, parsed.as_ref(), &e),
-                Vec::new(),
-                Vec::new(),
-            );
-        }
-        // A message without a live session takes no lease on its token's database: its calls reach
-        // the database one at a time (the token check, a read), and an API description call never
-        // takes a read connection away from that database's users.
-        let leased = plan.lease && !without_session;
-        // The waits of the lease and its hold of the write connection, for the log of requests:
-        // also of a lease refused past the limit (1009 `BUSY`).
-        let clock = pool::LeaseClock::default();
-        let lease = match (&plan.base, leased) {
-            (Some(base), true) => match self
-                .services
-                .pool
-                .lease_as(base, plan.route, plan.class, plan.turn(), clock.clone())
-                .await
-            {
-                Ok(lease) => Some(lease),
-                Err(e) => {
-                    tracing::info!(base = %base, code = e.code(), "базу зайнято: запит відхилено");
-                    if let Some(log) = &mut log {
-                        log.lease(clock.times());
-                    }
-                    return (
-                        rpc::refused(&self.app, &self.services, parsed.as_ref(), &e),
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                }
-            },
-            _ => None,
-        };
-        // A message without a lease reaches its databases on its own thread, so it takes a turn
-        // first; a message without a session already has one.
-        let turn = if lease.is_none() && anonymous_turn.is_none() {
-            let wait = self.services.pool.limits().write_wait;
-            let jobs = match plan.queue {
-                usecases::Queue::Help => &self.help_jobs,
-                usecases::Queue::Server => &self.server_jobs,
-            };
-            let turn = jobs.clone().acquire_owned();
-            match tokio::time::timeout(wait, turn).await {
-                Ok(Ok(turn)) => Some(turn),
-                _ => {
-                    tracing::info!("сервер зайнятий: запит відхилено");
-                    let busy = engine::Error::busy(engine::error::BusyKind::Busy);
-                    return (
-                        rpc::refused(&self.app, &self.services, parsed.as_ref(), &busy),
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        let route = plan.route;
-        // Counted as running until answered, for a bug report: the wait for the database was timed
-        // by the clock above; the work starts now.
-        let _running =
-            self.services
-                .running
-                .enter(plan.base.clone(), rpc::methods_of(parsed.as_ref()), route);
-        // The answer if the thread of the call fails: −32603 to each request with its id.
-        let fallback = rpc::Fallback::of(&self.app, &self.services, parsed.as_ref());
-        // A fast read runs as a first phase: if it would have to compute a remembered verdict (an
-        // input changed), it runs again as a computation, since a fast lease never computes a
-        // verdict (`engine::verdict::escalation`; the `FAST_OR_COMPUTES` queries and the light
-        // signals).
-        let escalating = match (&plan.base, leased) {
-            (Some(base), true)
-                if plan.class == engine::usecase::ReadClass::Fast && route == Route::Read =>
-            {
-                Some((base.clone(), parsed.clone(), clock.clone()))
-            }
-            _ => None,
-        };
-        // A single-trial-run message that gives way runs again behind the writers it gave way to
-        // (`engine::platform::trial`); nothing of the earlier run is kept.
-        let trial_again = match (&plan.base, leased, plan.trial) {
-            (Some(base), true, Some(class)) => Some(TrialAgain {
-                base: base.clone(),
-                parsed: parsed.clone(),
-                clock: clock.clone(),
-                class,
-            }),
-            _ => None,
-        };
-        let job = tokio::task::spawn_blocking(move || {
-            // Held to the end of the job, also when the caller stops waiting for it.
-            let _turn = turn;
-            let _anonymous_turn = anonymous_turn;
-            let _body_turn = body_turn;
-            // The lease holds the place of the last attempt (`pool::Slot::admit`): its trial runs
-            // as the last attempt.
-            let last = lease.as_ref().is_some_and(pool::Lease::holds_place);
-            let (first, gave_way) = {
-                let _held = pool::enter(lease, route);
-                if let Some(t) = &mut dry_runs {
-                    t.hold();
-                }
-                let handle = || {
-                    rpc::handle_parsed_with(
-                        &state.app,
-                        &state.services,
-                        parsed,
-                        &caller,
-                        &presented,
-                        splice,
-                    )
-                };
-                // A trial gives way to a writer that waits: the message runs again (`TrialAgain`).
-                let ((h, escalate), gave) = engine::platform::trial::giving_way(|| {
-                    if escalating.is_some() {
-                        engine::verdict::escalation::interactive(handle)
-                    } else if last {
-                        let limit = engine::platform::trial::last_limit();
-                        (engine::platform::trial::last_attempt(limit, handle), false)
-                    } else {
-                        (handle(), false)
-                    }
-                });
-                match escalating {
-                    Some(second) if escalate => (Err(second), gave),
-                    _ => (Ok(h), gave),
-                }
-            };
-            // The second phase: return the interactive read connection and run the message again
-            // under a computation lease (one of the database's `readers − 1`).
-            let mut h = match first {
-                Ok(h) => h,
-                Err((base, parsed, clock)) => {
-                    let lease =
-                        tokio::runtime::Handle::current().block_on(state.services.pool.lease_as(
-                            &base,
-                            route,
-                            engine::usecase::ReadClass::SlowOnLargeData,
-                            pool::Turn::Write,
-                            clock,
-                        ));
-                    match lease {
-                        Ok(lease) => {
-                            let _held = pool::enter(Some(lease), route);
-                            // The queries `FAST_OR_COMPUTES` start at their computation.
-                            engine::verdict::escalation::second(|| {
-                                rpc::handle_parsed_with(
-                                    &state.app,
-                                    &state.services,
-                                    parsed,
-                                    &caller,
-                                    &presented,
-                                    splice,
-                                )
-                            })
-                        }
-                        Err(e) => rpc::Handled {
-                            output: rpc::refused(&state.app, &state.services, parsed.as_ref(), &e),
-                            ..Default::default()
-                        },
-                    }
-                }
-            };
-            if gave_way && let Some(again) = trial_again {
-                h = again.run(&state, route, h, |parsed| {
-                    rpc::handle_parsed_with(
-                        &state.app,
-                        &state.services,
-                        parsed,
-                        &caller,
-                        &presented,
-                        splice,
-                    )
-                });
-            }
-            // The key's trial-run time in the write queue ends when its leases are released.
-            drop(dry_runs);
-            // The answers of documents after the lease, on a read connection:
-            // the write connection serves the next writer meanwhile.
-            h.complete_answers(&state.app, &state.services);
-            // Run the steps of a started long write on the queue, after the lease is released.
-            h.complete_jobs(&state.app, &state.job_server());
-            // A use case's network work (delivering a bug report) runs after the call, without the
-            // database.
-            h.run_deferred();
-            if h.shutdown {
-                state.shutdown.notify_one();
-            }
-            h
-        });
-        let handled = job.await;
-        // A message without a lease has no times: its clock was never started.
-        if let Some(log) = &mut log {
-            log.lease(clock.times());
-        }
-        if let (Some(base), true) = (&plan.base, leased) {
-            self.services.pool.release_unopened(base);
-        }
-        let handled = handled.unwrap_or_else(|e| rpc::Handled {
-            output: fallback.internal(&e.to_string()),
-            ..Default::default()
-        });
-        (handled.output, handled.calls, handled.baked)
-    }
-}
-
-/// A message of one trial run that gave way to a writer (`engine::platform::trial`). It runs again
-/// (nothing of it was kept), each time behind the writers it gave way to, because the queue for a
-/// database's write permit is FIFO.
-struct TrialAgain {
-    base: String,
-    parsed: rpc::Parsed,
-    clock: pool::LeaseClock,
-    class: engine::usecase::TrialClass,
-}
-
-impl TrialAgain {
-    /// Runs the message with `handle` again while it gives way, up to
-    /// [`engine::platform::trial::GIVE_WAY_TIMES`] times (`h` is the response of the run that gave
-    /// way). An interactive trial then runs once more as the last attempt, which gives way only
-    /// past [`engine::platform::trial::last_limit`]. It takes the queue's last-attempt place
-    /// (`pool::Slot::admit`), like any run whose lease holds it. A computation is repeated further,
-    /// with a pause, until [`engine::platform::trial::computation_patience`] has passed since it
-    /// first gave way: a few writes with pauses between them stop it a few times within a second or
-    /// two, and that is not a database that stays busy. Returns the response of the last run: a
-    /// trial that still gave way answers 1009 `GAVE_WAY` with `retryAfterMs`, and the client repeats
-    /// it.
-    fn run(
-        self,
-        state: &AppState,
-        route: pool::Route,
-        mut h: rpc::Handled,
-        handle: impl Fn(rpc::Parsed) -> rpc::Handled,
-    ) -> rpc::Handled {
-        use engine::platform::trial::{
-            GIVE_WAY_TIMES, REPEAT_PAUSE, computation_patience, giving_way, last_attempt,
-            last_limit,
-        };
-        use engine::usecase::TrialClass;
-        let gave_way_at = std::time::Instant::now();
-        for attempt in 1.. {
-            if attempt > GIVE_WAY_TIMES {
-                match self.class {
-                    TrialClass::Interactive if attempt == GIVE_WAY_TIMES + 1 => {}
-                    TrialClass::Computation if gave_way_at.elapsed() < computation_patience() => {
-                        std::thread::sleep(REPEAT_PAUSE);
-                    }
-                    TrialClass::Interactive | TrialClass::Computation => break,
-                }
-            }
-            tracing::debug!(base = %self.base, attempt, "пробний прогін поступився записові: повтор");
-            // Queue behind the writers it gave way to, with its class's rank, so it waits for
-            // earlier trials of that rank; the last attempt waits for the last-attempt place.
-            let lease = tokio::runtime::Handle::current().block_on(state.services.pool.lease_as(
-                &self.base,
-                route,
-                engine::usecase::ReadClass::Fast,
-                if attempt > GIVE_WAY_TIMES && self.class == TrialClass::Interactive {
-                    pool::Turn::LastAttempt
-                } else {
-                    pool::Turn::Trial(engine::platform::writers::Rank::of(self.class))
-                },
-                self.clock.clone(),
-            ));
-            let lease = match lease {
-                Ok(lease) => lease,
-                Err(e) => {
-                    return rpc::Handled {
-                        output: rpc::refused(&state.app, &state.services, self.parsed.as_ref(), &e),
-                        ..Default::default()
-                    };
-                }
-            };
-            let place = lease.holds_place();
-            let _held = pool::enter(Some(lease), route);
-            let parsed = self.parsed.clone();
-            let (again, gave) = giving_way(|| {
-                if place {
-                    last_attempt(last_limit(), || handle(parsed))
-                } else {
-                    handle(parsed)
-                }
-            });
-            h = again;
-            if !gave {
-                break;
-            }
-        }
-        h
     }
 }
 
@@ -1827,13 +1267,20 @@ async fn rpc_handler(
     }
 }
 
-/// Runs work a request's caller is waiting for on a blocking thread, such as compressing a long
-/// response (`crate::compress`). This is the owner place of such threads (xtask rule `threads`: the
-/// server entry point). Returns `None` if the thread failed (logged).
+/// Runs work a request's caller is waiting for on a blocking thread. This is the owner place of
+/// such threads (xtask rule `threads`: the server entry point).
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(work).await
+}
+
+/// [`blocking`] for work whose failure the response can do without, such as compressing a long
+/// response (`crate::compress`). Returns `None` if the thread failed (logged).
 pub(crate) async fn on_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    match tokio::task::spawn_blocking(work).await {
+    match blocking(work).await {
         Ok(v) => Some(v),
         Err(e) => {
             tracing::warn!(error = %e, "робота запиту на блокувальному потоці не завершилась");
@@ -1844,28 +1291,35 @@ pub(crate) async fn on_blocking<T: Send + 'static>(
 
 /// `GET /help/index.json`: the table of contents of «Можливості програми».
 async fn help_index_handler() -> Response {
-    let pages = tokio::task::spawn_blocking(help::index)
-        .await
-        // saturate: if the help index task fails, the response is an empty index
-        .unwrap_or_default();
+    let Some(Ok(pages)) = on_blocking(|| serde_json::to_string(&help::index())).await else {
+        return help_failed();
+    };
     (
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        serde_json::to_string(&pages).unwrap_or_else(|_| "[]".into()),
+        pages,
+    )
+        .into_response()
+}
+
+/// The help could not be read: not «there is no such page».
+fn help_failed() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Довідку не прочитано. Спробуйте ще раз",
     )
         .into_response()
 }
 
 /// `GET /help/synonyms.yaml`: the search synonyms of the help; 404 while there is no file.
 async fn help_synonyms_handler() -> Response {
-    match tokio::task::spawn_blocking(help::synonyms)
-        .await
-        // saturate: if the help synonyms task fails, the response is 404
-        .ok()
-        .flatten()
-    {
+    let Some(synonyms) = on_blocking(help::synonyms).await else {
+        return help_failed();
+    };
+    match synonyms {
         Some(text) => (
             [
                 (header::CONTENT_TYPE, "text/yaml; charset=utf-8"),
@@ -1888,12 +1342,10 @@ async fn help_page_handler(UrlPath(page): UrlPath<String>) -> Response {
     let Some(id) = page.strip_suffix(".md").map(str::to_string) else {
         return (StatusCode::NOT_FOUND, "Не знайдено").into_response();
     };
-    match tokio::task::spawn_blocking(move || help::page(&id))
-        .await
-        // saturate: a failed task of a page of the help answers 404
-        .ok()
-        .flatten()
-    {
+    let Some(found) = on_blocking(move || help::page(&id)).await else {
+        return help_failed();
+    };
+    match found {
         Some(text) => (
             [
                 (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),

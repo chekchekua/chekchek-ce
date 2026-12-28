@@ -1,7 +1,7 @@
 //! ПКО / ВКО, accountable persons and the advance report over RPC.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 #[test]

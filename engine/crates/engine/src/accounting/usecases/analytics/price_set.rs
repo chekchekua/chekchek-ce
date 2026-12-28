@@ -36,9 +36,6 @@ pub struct PriceSet;
 impl Command for PriceSet {
     const EFFECT: crate::usecase::WriteEffect = crate::usecase::WriteEffect::Data;
     const NAME: &'static str = "analytics.price.set";
-    const API_ONLY: Option<&'static str> = Some(
-        "Екрана ціни об'єкта витрат ще немає: ціну з дати задають помічник, агент або інтеграція; перелік цін — analytics.price.list",
-    );
     /// Requires `EDIT` on «Об'єкти аналітики», the same as the object's card (the group «Об'єкт
     /// витрат» shows and edits the price). A missing object is an error on the field `costObject`.
     const ACCESS: crate::usecase::Access = crate::usecase::Access::owner(

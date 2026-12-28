@@ -16,22 +16,29 @@
 //!   event of the consolidated tax invoice of type 13 that `mod-vat` draws up on the last day of
 //!   the month.
 //!
-//! The liability and the event are the core's conditional supply (`engine::vat::conditional`).
+//! The liability and the event are the core's conditional supply
+//! (`module_sdk_ledger::vat::conditional`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::calc::CalculatorKind;
-use engine::prelude::*;
-use engine::stock::COSTING;
-use engine::stock::register::StockRecord;
-use engine::typed::{Kind, ResourceValue};
-use engine::vat::conditional::{self, ConditionalLine, liability};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::calc::CalculatorKind;
+use module_sdk_ledger::document::Loc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::COSTING;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{Kind, ResourceValue};
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::{
+    conditional,
+    conditional::{ConditionalLine, liability},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::documents::waybill::Waybill;
 
-engine::calculator_kind!(
+module_sdk_ledger::calculator_kind!(
     /// The calculator of VAT on fuel above the norm.
     pub FuelConditional = "fuel.conditional"
 );
@@ -51,21 +58,21 @@ const ACCOUNTS: &[&str] = &[acc::TAXES.code(), acc::TAX_LIABILITIES.code()];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FuelMark {
-    rate: engine::vat::VatRate,
+    rate: module_sdk_ledger::vat::VatRate,
 }
 
-impl engine::platform::ledger::attrs::Attr for FuelMark {
+impl module_sdk_ledger::registers::attrs::Attr for FuelMark {
     const KEY: &'static str = ATTR;
 }
 
 /// The mark of a costing request that carries the liabilities.
-pub fn attrs(rate: engine::vat::VatRate) -> FuelMark {
+pub fn attrs(rate: module_sdk_ledger::vat::VatRate) -> FuelMark {
     FuelMark { rate }
 }
 
 /// The VAT rate of the liabilities of a waybill's costing request (`None` if the request has no
 /// mark of the module); a mark that cannot be read is error 1008.
-fn rate_of(req: &CostingRequest) -> Result<Option<engine::vat::VatRate>> {
+fn rate_of(req: &CostingRequest) -> Result<Option<module_sdk_ledger::vat::VatRate>> {
     Ok(req.attr::<FuelMark>()?.map(|m| m.rate))
 }
 
@@ -82,8 +89,8 @@ impl Calculator for FuelConditionalCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &["accounting_policy", "tax_status"],
             cards: &["organization"],
             posted_cards: &["counterparty", "tax"],
@@ -105,7 +112,7 @@ impl Calculator for FuelConditionalCalculator {
     /// consolidated tax invoice of type 13.
     fn writes(&self) -> Writes {
         Writes {
-            registers: &[engine::vat::VAT_EVENTS],
+            registers: &[module_sdk_ledger::vat::VAT_EVENTS],
             accounts: ACCOUNTS,
             request_accounts: true,
             ..Writes::NOTHING
@@ -134,8 +141,8 @@ impl Calculator for FuelConditionalCalculator {
             }
             for r in tx.costing_requests(
                 org,
-                Some(&engine::document::Loc::one(wh)),
-                Some(engine::typed::AnyItemRef(item)),
+                Some(&Loc::one(wh)),
+                Some(module_sdk_ledger::typed::AnyItemRef(item)),
                 Some(MomentBound::Before(from)),
             )? {
                 if rate_of(&r.request)?.is_some() {
@@ -160,7 +167,7 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
     if doc.doc_type != Waybill::CODE {
         return Ok(());
     }
-    let mut requests: Vec<(CostingRequest, engine::vat::VatRate)> = Vec::new();
+    let mut requests: Vec<(CostingRequest, module_sdk_ledger::vat::VatRate)> = Vec::new();
     for r in tx.recorder_costing_requests(id)? {
         if let Some(rate) = rate_of(&r.request)? {
             requests.push((r.request, rate));
@@ -176,10 +183,10 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
                 <Amount as ResourceValue>::get(&m.row, StockRecord::F.amount.name())?;
         }
     }
-    let tax = engine::vat::liability::vat_tax_id(&tx.read())?;
+    let tax = module_sdk_ledger::vat::liability::vat_tax_id(&tx.read())?;
     let mut set = MovementSet::new();
-    let rates = engine::vat::VatRates::on(&tx.read(), doc.date)?;
-    let mut by_rate: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+    let rates = VatRates::on(&tx.read(), doc.date)?;
+    let mut by_rate: BTreeMap<module_sdk_ledger::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
     for (req, rate) in &requests {
         let cost = cost_by_line
             .get(&req.line_no)
@@ -197,7 +204,7 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
             continue;
         }
         let mut entry = GlEntry::between(
-            engine::typed::Account::parse(&req.dr_account, &tx.read().chart()?)?,
+            Account::parse(&req.dr_account, &tx.read().chart()?)?,
             acc::TAX_LIABILITIES.account(),
             vat,
         )
@@ -206,8 +213,8 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
             doc.number
         ));
         entry.dr_sub = req.dr_sub.clone();
-        // The liability of the event is booked on 641 (`engine::vat::liability`).
-        set.entry(engine::vat::liability::direct(
+        // The liability of the event is booked on 641 (`module_sdk_ledger::vat::liability`).
+        set.entry(module_sdk_ledger::vat::liability::direct(
             entry.line(req.line_no),
             tax.as_deref(),
         ));
@@ -232,20 +239,23 @@ mod tests {
     #[test]
     fn attributes_round_trip() {
         let req = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
         )
-        .with(&attrs(engine::vat::VatRate::Twenty));
-        assert_eq!(rate_of(&req).unwrap(), Some(engine::vat::VatRate::Twenty));
+        .with(&attrs(module_sdk_ledger::vat::VatRate::Twenty));
+        assert_eq!(
+            rate_of(&req).unwrap(),
+            Some(module_sdk_ledger::vat::VatRate::Twenty)
+        );
         assert_eq!(
             req.attrs,
             Some(serde_json::from_str(r#"{"fuelConditional": {"rate": "20"}}"#).unwrap())
         );
         let plain = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
         );

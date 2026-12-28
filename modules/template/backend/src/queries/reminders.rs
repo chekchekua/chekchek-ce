@@ -8,10 +8,11 @@
 //! A reminder lists acts, not the values still held: checking whether they were returned is the job
 //! of the rule `template.custody_returned_by_term`.
 
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref};
-use kernel::trace::Source;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::Source;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -59,7 +60,7 @@ pub struct Reminders {
 pub fn reminders(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Reminders> {
     let (horizon, horizon_source) = TERM_REMINDER_DAYS.sourced_for(ctx, org)?;
     let (overdue, overdue_source) = REMIND_OVERDUE.sourced(ctx)?;
-    let last = kernel::dates::add_days(date, horizon.get());
+    let last = dates::add_days(date, horizon.get());
     let names = ctx.names();
     let mut items = Vec::new();
     for doc in posted_operations(ctx, org, None)? {

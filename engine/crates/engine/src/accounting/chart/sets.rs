@@ -61,7 +61,7 @@ impl AccountSet {
     }
 
     /// The members of the set, in the order of the chart.
-    pub fn members(&self) -> &'static [AnyAccount] {
+    pub const fn members(&self) -> &'static [AnyAccount] {
         self.members
     }
 

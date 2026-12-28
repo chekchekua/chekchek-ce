@@ -38,29 +38,31 @@ pub mod print {
 
 use crate::rules::notices::ClosingDocNotice;
 use chrono::{Datelike, NaiveDate};
-use engine::document::Phase;
-use engine::kinds::{Counterparty, Tax};
-use engine::links::Returns;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::{Counterparty, Tax};
+use module_sdk_ledger::links::Returns;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Link, Ref, RegisterRecord,
     TypedRow,
 };
-use kernel::{Percent, Rounding};
 
+use super::common::form_header;
 use crate::documents::capital_withdrawal::{CapitalWithdrawal, WithdrawalHeader};
 use crate::domain::format::{money, num};
-use crate::model::MODULE;
 use crate::model::policy::ClosingPolicy;
 use crate::queries::capital_tax::{CAPITAL_TAX_SOURCE, ReturnKind, WithdrawalKind};
 use crate::registers::capital_withdrawal_tax::CapitalTaxRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Повернення за операцією з виведення капіталу (Дія Сіті)».
     pub CapitalWithdrawalReturn = "closing.capital_withdrawal_return"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     CapitalWithdrawalReturn => header = ReturnHeader, totals = ReturnTotals
 );
 
@@ -177,7 +179,10 @@ impl Operation {
 
 /// The operation named by `doc`, without its other returns (`None` if none is named or it is not a
 /// posted operation of the organization). A bounded read, for the form.
-fn operation_head(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Operation>> {
+fn operation_head(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Operation>> {
     let f = ReturnHeader::F;
     let Some(id) = doc.header.read(f.operation)? else {
         return Ok(None);
@@ -207,7 +212,10 @@ fn operation_head(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opti
 /// organization), with what its other posted returns have already returned.
 ///
 /// The other returns are found through the link index (they name the operation in their field).
-pub fn operation_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Operation>> {
+pub fn operation_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Operation>> {
     let f = ReturnHeader::F;
     let Some(mut out) = operation_head(ctx, doc)? else {
         return Ok(None);
@@ -241,19 +249,20 @@ impl DocumentType for CapitalWithdrawalReturn {
             "Повернення за операцією з виведення капіталу (Дія Сіті)",
             "Повернення за операціями з виведення капіталу (Дія Сіті)",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ПВК-")
         .moves(&[CapitalTaxRecord::CODE])
         .header_of::<ReturnHeader>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ReturnHeader::F;
         let op = operation_of(ctx, doc)?;
-        let amount = ReturnHeader::read_draft(&doc.header)
-            // saturate(input): `fill` reads a form, a card or a draft before it is saved; the
-            // generic check on save reports a malformed field
-            .value
+        let amount = form_header::<ReturnHeader>(doc)
             .amount
             // saturate: in the form's draft, an amount not typed yet (or not a number) is zero
             .unwrap_or(Amount::ZERO);
@@ -281,7 +290,7 @@ impl DocumentType for CapitalWithdrawalReturn {
     /// document and its operation). There is nothing to reject on posting or withdrawal.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -290,10 +299,7 @@ impl DocumentType for CapitalWithdrawalReturn {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
-        let amount = ReturnHeader::read_draft(&doc.header)
-            // saturate(input): `check` reads a form, a card or a draft before it is saved; the
-            // generic check on save reports a malformed field
-            .value
+        let amount = form_header::<ReturnHeader>(doc)
             .amount
             // saturate: a draft without its amount yet gets no warning (`!amount.is_positive()`
             // below)
@@ -352,7 +358,7 @@ impl DocumentType for CapitalWithdrawalReturn {
         if !tax.is_zero() {
             // A red storno of the operation's entry (П(С)БО 17: the current tax goes down).
             set.entry(
-                GlEntry::between(charge.account_for(op_kind).account(), engine::acc::TAXES.account(), -tax)
+                GlEntry::between(charge.account_for(op_kind).account(), module_sdk_ledger::acc::TAXES.account(), -tax)
                     .cr_subs([tax_item.id])
                     .source(CAPITAL_TAX_SOURCE)
                     .content(format!(
@@ -394,7 +400,7 @@ pub fn year_of_operation_warning(op: &Operation, amount: Amount) -> Notice {
         format!(
             "Кошти повернуто в {year} році — у тому самому році, що й надано за операцією № {} від {}. Податок на виведений капітал за цією операцією ще не сплачено: його декларують за {year} рік і сплачують після подання декларації. За пп. 137.10.5 ПКУ можна зменшити лише сплачений податок, тому програма податку не зменшує: за {year} рік лишається {}, а «відповідну суму» {} ({} × {} / {}) не показує ні в декларації за {year}, ні за {} рік. Так само пояснює ДПС (публікація пресслужби від 01.03.2023: зменшення — лише за операціями, з яких податок визначено в попередніх періодах і сплачено)",
             op.doc.number,
-            kernel::format_date_ua(op.doc.date),
+            module_sdk_ledger::kernel::format_date_ua(op.doc.date),
             money(op.tax),
             money(op.share(amount)),
             num(op.tax),
@@ -417,7 +423,7 @@ pub fn unpaid_risk_warning(
     op: &Operation,
 ) -> Result<Option<Notice>> {
     let year = op.doc.date.year();
-    let year_end = kernel::dates::last_day_of_year(op.doc.date);
+    let year_end = dates::last_day_of_year(op.doc.date);
     let s = crate::queries::capital_tax::summary(ctx, &doc.org, year_end)?;
     if doc.date > s.payment_deadline {
         return Ok(None);
@@ -427,15 +433,12 @@ pub fn unpaid_risk_warning(
         format!(
             "Податок на виведений капітал за {year} рік за операцією № {} декларують до {} і сплачують до {} (пп. 49.18.6, п. 57.1 ПКУ); повернення {} може припасти на час, коли його ще не сплачено. Програма зменшує податок {} року на {}: декларацію за {} рік подають уже після того, як податок за {year} рік визначено й сплачено. За пп. 137.10.5 ПКУ зменшують лише сплачений податок: якщо податок за {year} рік не сплатити вчасно, ДПС може не визнати зменшення",
             op.doc.number,
-            kernel::format_date_ua(s.filing_deadline),
-            kernel::format_date_ua(s.payment_deadline),
-            kernel::format_date_ua(doc.date),
+            module_sdk_ledger::kernel::format_date_ua(s.filing_deadline),
+            module_sdk_ledger::kernel::format_date_ua(s.payment_deadline),
+            module_sdk_ledger::kernel::format_date_ua(doc.date),
             doc.date.year(),
             money(
-                ReturnHeader::read_draft(&doc.header)
-                    // saturate(input): `unpaid_risk_warning` reads the input of a form, card or
-                    // draft before it is saved; the generic save check names a malformed field
-                    .value
+                form_header::<ReturnHeader>(doc)
                     .tax
                     // saturate: the text of the warning on a draft not filled yet
                     .unwrap_or(Amount::ZERO)
@@ -447,16 +450,16 @@ pub fn unpaid_risk_warning(
 }
 
 /// The structural invariants of «Повернення за операцією з виведення капіталу (Дія Сіті)»
-/// (`engine::typed::DocInvariants`): a resident of Дія Сіті on the special conditions, the amount,
-/// and a posted operation of a kind that the return decreases; the return is not dated before the
-/// operation and does not exceed what is left (пп. 137.10.5 ПКУ). The pipeline runs them on posting
-/// together with the generic checks and reports all errors together (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): a resident of Дія Сіті on the special conditions,
+/// the amount, and a posted operation of a kind that the return decreases; the return is not dated
+/// before the operation and does not exceed what is left (пп. 137.10.5 ПКУ). The pipeline runs them
+/// on posting together with the generic checks and reports all errors together (1001).
 impl DocInvariants for CapitalWithdrawalReturn {
     type Reading = DocDraft<CapitalWithdrawalReturn>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let date = doc.doc.date;
@@ -465,7 +468,7 @@ impl DocInvariants for CapitalWithdrawalReturn {
                 "date",
                 format!(
                     "Зменшити податок на виведений капітал за пп. 137.10.5 ПКУ може лише резидент Дія Сіті на особливих умовах оподаткування, а на {} організація на загальних умовах або не є резидентом",
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ),
             ));
         }
@@ -505,7 +508,7 @@ impl DocInvariants for CapitalWithdrawalReturn {
                         "date",
                         format!(
                             "Повернення не може бути раніше операції ({})",
-                            kernel::format_date_ua(op.doc.date)
+                            module_sdk_ledger::kernel::format_date_ua(op.doc.date)
                         ),
                     ));
                 }
@@ -533,7 +536,6 @@ impl DocInvariants for CapitalWithdrawalReturn {
 /// Registers the document type with its invariants and its print form.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(CapitalWithdrawalReturn)
-        .place(MODULE, 51)
         .print(print::capital_withdrawal_return_certificate::CapitalWithdrawalReturnCertificate)
         .typed::<CapitalWithdrawalReturn>()
         .invariants();

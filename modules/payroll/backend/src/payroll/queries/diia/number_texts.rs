@@ -1,11 +1,11 @@
 //! Numbers in the Дія Сіті texts that the accountant reads: a rate is written «48,9000»
 //! (`FxRate: Display`, the NBU format), and a percent or an amount takes a decimal comma
-//! (`print::format`). `normalize()` writes a number as «48.9», with a point and no trailing zeros.
-//! So a `format!` (or `write!`) whose text has Cyrillic letters must not take a `normalize()`d
-//! number. The rule is checked over the sources of the Дія Сіті part of the module, with no
-//! exceptions (the rule `L-print-literals` of the whole code covers the same class elsewhere).
-//! Machine values (a register, a report cell of the kind «decimal») are not texts and keep
-//! `normalize()`.
+//! (`module_sdk_ledger::print::format`). `normalize()` writes a number as «48.9», with a point and
+//! no trailing zeros. So a `format!` (or `write!`) whose text has Cyrillic letters must not take a
+//! `normalize()`d number. The rule is checked over the sources of the Дія Сіті part of the module,
+//! with no exceptions (the rule `L-print-literals` of the whole code covers the same class
+//! elsewhere). Machine values (a register, a report cell of the kind «decimal») are not texts and
+//! keep `normalize()`.
 
 /// The sources of the Дія Сіті part: the texts of its diagnostics, warnings and reports.
 const SOURCES: &[(&str, &str)] = &[
@@ -112,8 +112,8 @@ fn no_normalized_number_in_a_ukrainian_text() {
         .collect();
     assert!(
         found.is_empty(),
-        "a number of a Ukrainian text goes through `print::format` or `FxRate: Display`, not \
-         `normalize()` («48.9» instead of «48,9000»):\n{}",
+        "a number of a Ukrainian text goes through `module_sdk_ledger::print::format` or \
+         `FxRate: Display`, not `normalize()` («48.9» instead of «48,9000»):\n{}",
         found.join("\n")
     );
 }

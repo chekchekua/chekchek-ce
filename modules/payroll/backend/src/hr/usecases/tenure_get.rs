@@ -2,15 +2,15 @@
 //! date, from the periods on the card (`tenure`) and the employments in the database, and the sick
 //! pay percentage for the tenure (ст. 17 Закону № 1105-XIV).
 
-use engine::access::ProcAction;
-use engine::core_catalogs::Person;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::core_catalogs::Person;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::usecase::Access;
 
 use crate::hr::queries::card::{Tenure, tenure};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TenureInput {
         person: ["required", "uuid"],
@@ -28,15 +28,15 @@ impl Query for TenureGet {
     const DESCRIPTION: &'static str = "Страховий і загальний стаж особи на дату (періоди картки і роботи в базі) та відсоток оплати лікарняних за стажем";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("person", "Фізична особа"), ("date", "Дата")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = TenureInput;
     type Output = Tenure;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: TenureInput, ctx: &engine::ReadCtx<'_>) -> Result<Tenure> {
+    fn execute(&self, input: TenureInput, ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<Tenure> {
         ctx.catalog_item_of(Person::CODE, &input.person)
             .map_err(|_| Error::field("person", "Фізичну особу не знайдено"))?;
         let org = input.org.map(|o| *o);

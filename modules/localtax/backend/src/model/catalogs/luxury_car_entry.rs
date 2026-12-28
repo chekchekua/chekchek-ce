@@ -2,17 +2,17 @@
 //! Economy's list of passenger cars for a tax year (пп. 267.2.1 ПКУ), imported by
 //! `localtax.luxuryCar.import`.
 
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum};
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum};
 
 pub const LUXURY_ENTRY: &str = "localtax.luxury_car_entry";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Автомобіль з переліку для транспортного податку».
     pub LuxuryEntry = LUXURY_ENTRY
 );
-engine::typed_catalog!(LuxuryEntry => LuxuryEntryData);
+module_sdk_ledger::typed_catalog!(LuxuryEntry => LuxuryEntryData);
 
 /// Types of fuel of the list (`luxury_car_entry.fuel`): the list names only «газ».
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

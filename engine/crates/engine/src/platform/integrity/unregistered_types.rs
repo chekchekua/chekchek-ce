@@ -6,7 +6,9 @@
 //! `doc.repost` and `integrity.repost.start` reject such documents only within the period of the
 //! repost (`WriteCtx::repost_range`): one outside it does not change the result, and rejecting over
 //! the whole database would block the repost of every period. This rule makes the rest visible:
-//! `integrity.start` (without parameters, over the whole database) names every one of them.
+//! `integrity.start` (without parameters, over the whole database) names every one of them. The
+//! documents of a module the build lacks (`platform::modules_seen`) are one finding per type: they
+//! are not lost, the build with the module reads them.
 
 use chrono::NaiveDate;
 use kernel::Id;
@@ -17,6 +19,7 @@ use super::{
 };
 use crate::codes::CodeEnum;
 use crate::error::Result;
+use crate::platform::modules_seen;
 
 /// Code of [`DocumentTypeRegistered`].
 pub const DOCUMENT_TYPE_REGISTERED: &str = "engine.document_type_registered";
@@ -85,7 +88,43 @@ impl Invariant for DocumentTypeRegistered {
             .into_iter()
             .filter(|t| app.document_meta(t).is_none())
             .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        let absent = modules_seen::absent(ctx.read.conn(), app)?;
         for doc_type in unknown {
+            if let Some(module) = absent.iter().find(|m| m.owns(&doc_type)) {
+                let count: i64 = ctx
+                    .read
+                    .conn()
+                    .prepare_cached(
+                        "SELECT count(*) FROM pri_core_documents
+                          WHERE org_id = ?1 AND type = ?2 AND status = ?5
+                            AND (?3 IS NULL OR date >= ?3) AND (?4 IS NULL OR date <= ?4)",
+                    )?
+                    .query_row(
+                        rusqlite::params![
+                            org,
+                            doc_type,
+                            area.from,
+                            area.to,
+                            crate::DocStatus::Posted.sql()
+                        ],
+                        |r| r.get(0),
+                    )?;
+                out.push(
+                    Finding::new(format!(
+                        "Модуль {} не підключено в цій збірці програми: проведені документи \
+                         «{doc_type}» ({count} шт.) лише для читання, правила модуля їх не \
+                         перевіряють. Відкрийте базу збіркою з цим модулем",
+                        module.named()
+                    ))
+                    .org(*org)
+                    .key(json!({"type": doc_type}))
+                    .details(json!({"type": doc_type, "module": module.code, "count": count})),
+                );
+                continue;
+            }
             let mut stmt = ctx.read.conn().prepare_cached(
                 "SELECT id, number, date FROM pri_core_documents
                   WHERE org_id = ?1 AND type = ?2 AND status = ?5

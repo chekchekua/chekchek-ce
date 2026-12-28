@@ -1,14 +1,6 @@
-import '../../core/json.dart';
-import '../../core/models/meta.dart';
-import '../../core/models/org_profile.dart';
-import '../../core/models/report.dart';
-import '../../core/models/server_enums.g.dart';
-import '../../core/wire_enum.dart';
-import 'regforms_filing.dart';
+import 'package:oblik/module_sdk.dart';
 
-// The reporting period kind is a generated enum.
-export '../../core/models/server_enums.g.dart'
-    show RegformDocState, RegformFieldTypeKind, RegformPeriodKind;
+import 'regforms_filing.dart';
 
 /// The name of a form's reporting period kind ([RegformPeriodKind],
 /// `PERIOD_TYPE` of наказ № 729: 1 = місяць, 2 = квартал, 3 = півріччя, 4 = 9
@@ -394,6 +386,50 @@ class RegPeriodStatus {
   final RegFilingState? filing;
 }
 
+/// The cards of a catalog a form is made for ([RegForm.perCard]): those whose
+/// [field] is [value].
+class RegCardBasis {
+  const RegCardBasis({
+    required this.catalog,
+    required this.field,
+    required this.value,
+    required this.label,
+    required this.dateField,
+  });
+
+  static RegCardBasis? fromJson(JsonMap? json) {
+    if (json == null) return null;
+    final r = JsonReader(json);
+    return RegCardBasis(
+      catalog: r.requireString('catalog'),
+      field: r.requireString('field'),
+      value: r.requireString('value'),
+      label: r.requireString('label'),
+      dateField: r.requireString('dateField'),
+    );
+  }
+
+  final String catalog;
+  final String field;
+  final String value;
+
+  /// What such a card is («Гіг-контракт»).
+  final String label;
+
+  /// The field with the date of the card: its month is the period of the form.
+  final String dateField;
+
+  /// Whether the form is made for a card of [type] with [data].
+  bool covers(String type, JsonMap data) =>
+      type == catalog && data[field] == value;
+
+  /// The month (`YYYY-MM`) of a card with [data]; `null` without a date.
+  String? monthOf(JsonMap data) {
+    final date = data[dateField];
+    return date is String && date.length >= 7 ? date.substring(0, 7) : null;
+  }
+}
+
 /// A form registered by a module (`regforms.form.list`).
 class RegForm {
   const RegForm({
@@ -406,6 +442,7 @@ class RegForm {
     this.validFrom,
     this.validTo,
     this.perDocument,
+    this.perCard,
     this.states = const [RegformDocState.original],
     this.annexes = const [],
     this.linked = const [],
@@ -464,6 +501,7 @@ class RegForm {
       validFrom: r.optString('validFrom'),
       validTo: r.optString('validTo'),
       perDocument: r.optString('perDocument'),
+      perCard: RegCardBasis.fromJson(r.optMap('perCard')),
       states: [
         for (final s in r.stringList('states')) ?RegformDocState.parse(s),
       ],
@@ -512,6 +550,10 @@ class RegForm {
   /// Document type the form is made for (one file per document, e.g. a tax
   /// invoice): such forms are built from a chosen document.
   final String? perDocument;
+
+  /// The cards of a catalog the form is also made for (the notice of hire, for a
+  /// gig contract); `null` for a form made for documents only.
+  final RegCardBasis? perCard;
   final List<RegformDocState> states;
   final List<RegFormRef> annexes;
   final List<RegFormRef> linked;
@@ -684,6 +726,7 @@ class RegIssue {
     this.row,
     this.line,
     this.confirm = false,
+    this.code,
     this.link,
   });
 
@@ -700,6 +743,7 @@ class RegIssue {
       line: r.optString('line'),
       message: r.stringOr('message', ''),
       confirm: r.boolOr('confirm', false),
+      code: r.optString('code'),
       link: switch (r.optMap('link')) {
         final JsonMap m => RegIssueLink.fromJson(m),
         null => null,
@@ -708,6 +752,9 @@ class RegIssue {
   }
 
   final RegformSeverity severity;
+
+  /// The code of the notice; `null` for a problem without one (the schema).
+  final String? code;
 
   /// The card that the remark is about («Стать невідома» leads to the
   /// individual's card); `null` if there is none.
@@ -870,6 +917,7 @@ class RegSubmission {
     this.cDocType = 0,
     this.cDocCnt = 1,
     this.docId,
+    this.document,
     this.size = 0,
     this.dFill,
     this.statusNote,
@@ -896,6 +944,7 @@ class RegSubmission {
       cDocType: r.intOr('cDocType', 0),
       cDocCnt: r.intOr('cDocCnt', 1),
       docId: r.optString('docId'),
+      document: r.optString('document'),
       fileName: r.stringOr('fileName', ''),
       size: r.intOr('size', 0),
       dFill: r.optString('dFill'),
@@ -924,6 +973,10 @@ class RegSubmission {
   final int cDocType;
   final int cDocCnt;
   final String? docId;
+
+  /// The document the form was made for, with its party; `null` for a form of a
+  /// period.
+  final String? document;
   final String fileName;
   final int size;
   final String? dFill;
@@ -1170,6 +1223,20 @@ class RegReport {
       ? editions.single.code
       : regReportFamily(editions.first.code);
 
+  /// The name of the report: of its latest edition.
+  String get title => editions.last.title;
+
+  /// The codes of its editions («J0209514»): the report is searched by them.
+  List<String> get codes => [for (final f in editions) f.code];
+
+  /// Whether one of [labels] (of the menu items) names the report by its code
+  /// («Декларація з ПДВ (J0200126)»): a search does not offer it twice.
+  bool isNamedIn(Iterable<String> labels) =>
+      labels.any((label) => codes.any(label.contains));
+
+  /// Its tab of «Регламентована звітність».
+  String get location => AppRoutes.regformsPage(module: editions.last.area);
+
   /// The periods of [year] in order, each with the edition it is filed in.
   List<(RegPeriod, RegForm)> periodsOf(int year) {
     final out = <RegPeriod, RegForm>{};
@@ -1181,6 +1248,11 @@ class RegReport {
     final periods = out.keys.toList()..sort();
     return [for (final p in periods) (p, out[p]!)];
   }
+
+  /// Whether an edition of the form is in force for a period of [year], even
+  /// when the organization files none of them.
+  bool isValidIn(int year) =>
+      editions.any((f) => periodsOfYear(year, f.periodKinds).any(f.validFor));
 
   /// The editions filed for some period of [year]; the last one when none
   /// is (the card still names the form).

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/models.dart';
 import '../../../core/prepared_forms.dart';
+import '../../../core/ext_definitions.dart';
 import '../../../core/providers.dart';
 import '../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../core/ui/actions/app_commands.dart';
@@ -72,7 +73,7 @@ class CatalogItemPage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final meta = ref.watch(catalogTypeProvider(type));
+    final meta = ref.watch(catalogCardMetaProvider(type));
     return AsyncView<CatalogTypeMeta?>(
       value: meta,
       onRetry: () => ref.invalidate(catalogTypesProvider),

@@ -1127,6 +1127,19 @@ fn an_impure_document_is_reported_by_the_repost_check() {
     assert_eq!(diffs.len(), 1, "{r:#}");
     assert_eq!(diffs[0]["document"], impure["id"]);
     assert_eq!(diffs[0]["sources"], json!(["primary"]));
+    // The entry of 100,00 becomes 101,00, and so does the movement of the stock; the quantity stays.
+    assert_eq!(diffs[0]["changesTotal"], 2, "{r:#}");
+    let changes = diffs[0]["changes"].as_array().unwrap();
+    assert_eq!(changes[0]["dr"], "281", "{r:#}");
+    assert_eq!(changes[0]["cr"], "719");
+    assert_eq!(changes[0]["analytics"], "Дт Цукор, Основний склад");
+    assert_eq!(changes[1]["register"], "stock");
+    for c in changes {
+        assert_eq!(c["kind"], "AMOUNT", "{r:#}");
+        assert_eq!(c["before"], "100.00");
+        assert_eq!(c["after"], "101.00");
+        assert_eq!(c["delta"], "1.00");
+    }
     // The period must be ordered.
     let err =
         f.t.call(

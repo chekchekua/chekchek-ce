@@ -4,10 +4,10 @@
 //! class of the latest receipt (`fop.refundAfterExcess`, one value). The code is pure; the
 //! calculator `fop.income` writes the parts.
 
-use engine::kinds::{Counterparty, Kved};
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::Rounding;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kinds::{Counterparty, Kved};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::status::RateClass;
 use crate::registers::fop_income::IncomeKind;

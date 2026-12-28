@@ -3,7 +3,7 @@
 //! program lacks. The same notices appear above the form's report and as remarks in its package
 //! (`Filled::notice`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// The labour statistics forms (наказ Держстату від 15.04.2024 № 117) and the salary arrears form
 /// (№ 3-борг), with their clarifications (Роз'яснення Держстату).
@@ -12,7 +12,7 @@ const STAT_FORMS: NoticeNorm = NoticeNorm::law(
     "контролі й пояснення бланка",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the Держстат forms in the «Зарплата» area.
     pub enum PayrollStatNotice {
         /// A form check fails (1070 ≤ 1020, 1040 and 1070 together, the PDFO of 1030 not above the

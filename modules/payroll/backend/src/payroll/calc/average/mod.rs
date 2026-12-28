@@ -32,18 +32,21 @@
 //!   maternity benefit is capped by 2 minimum wages / 30,44 for such a tenure (п. 2 ч. 4 ст. 12,
 //!   п. 29 абз. 3) and is not lower than the minimum wage / 30,44 (ч. 2 ст. 19). Without earnings
 //!   or on the first day of work the average comes from the salary: `salary × rate / 30,44` (п. 28,
-//!   п. 5). The daily average of Порядок № 1266 is an intermediate figure: the payment is
+//!   п. 5), and from the minimum wage when no salary is set (pay by the piece). The daily average of Порядок № 1266 is an intermediate figure: the payment is
 //!   `earnings / days × days paid × percent`, rounded once to the kopeck ([`Average::pay`]; Порядок
 //!   № 1266 sets no rounding of the daily average, only the final amount of money is rounded). The
 //!   document shows the daily average to the kopeck ([`Average::daily`]). The averages of Порядок
 //!   № 100 keep the daily average rounded to the kopeck: the rule above applies to Порядок № 1266
 //!   only.
+//! * **An hourly tariff** (every method, without earnings): the salary is the tariff × the norm hours
+//!   of the months of the base period / their number (Порядок № 100), or × the norm hours of the
+//!   month of the event (Порядок № 1266), [`AverageInputs::tariff_hours`].
 //! * **Months before the start of accounting** (every method): the earnings of a base month in
 //!   which the employee already worked, but which precedes the first day of accounting in this
-//!   database (`accountingStartDate`, [`engine::closing::accounting_start`]) and has neither
-//!   accruals nor the initial data «Початкові дані для середнього заробітку», are unknown, not
-//!   zero: they were accrued in the previous program. The average is still calculated from what is
-//!   known, but it names those months ([`Average::missing`]) and the documents warn: Порядок
+//!   database (`accountingStartDate`, [`module_sdk_ledger::closing::accounting_start`]) and has
+//!   neither accruals nor the initial data «Початкові дані для середнього заробітку», are unknown,
+//!   not zero: they were accrued in the previous program. The average is still calculated from what
+//!   is known, but it names those months ([`Average::missing`]) and the documents warn: Порядок
 //!   № 1266, п. 3, 25 and Порядок № 100, п. 2 take the earnings of all 12 (2) calendar months of
 //!   employment, and п. 30 абз. 2 of Порядок № 1266 bases the payment on «даних про нараховану
 //!   заробітну плату». The insurance tenure is not inferred from these months either: it comes from
@@ -59,15 +62,18 @@
 //! ([`crate::payroll::explain::average::note`]).
 
 use crate::hr::WorkRate;
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::norms::keys;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
-use kernel::Days;
-use kernel::OnDate;
-use kernel::trace::Source;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::trace::Source;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
 
 use crate::domain::count::Tally;
 use crate::hr::HR_REGISTER;
@@ -75,6 +81,7 @@ use crate::hr::{AbsenceKind, Absences, Timeline};
 use crate::hr::{Calendar, calendar_days};
 use crate::hr::{EMPLOYEE, Employee};
 use crate::model::policy::AnnualBonusMethod;
+use crate::payroll::documents::piece_work::trip::pay_absences;
 use crate::payroll::domain::rules::average::avg_reasons as r;
 use crate::payroll::model::catalogs::accrual_kind::{BonusPeriod, Kinds};
 use crate::payroll::model::norms::{AVG1266_WHOLE_MONTH_EXCLUSION, WholeMonthExclusion};
@@ -92,8 +99,10 @@ mod tests;
 
 pub use model::{
     Average, AverageDays, AverageMonth, AverageParts, AverageResult, BonusShare, Cap, CapKind,
-    Missing, MonthCap, NormDays, Order, SalaryBase, SalaryDivisor, months_span, pfu_daily_rounded,
+    Missing, MonthCap, NormDays, Order, PaidAverage, SalaryBase, SalaryDivisor, TariffHours,
+    months_span, pfu_daily_rounded,
 };
+pub(crate) use months::under_a_month;
 pub use months::{BasePrint, MonthEarnings, MonthPrint, PayrollMonths};
 
 /// The reason code of the days of an absence excluded from an average.
@@ -127,33 +136,36 @@ const ABSENCE_KINDS: [AbsenceKind; 10] = [
 /// A norm on a date, typed by its key, with its source. Without a version on the date it returns
 /// the error «Норму «…» на … не задано».
 fn norm_src<T>(
-    ctx: &dyn engine::BoundedReads,
-    key: engine::norms::Norm<T>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: module_sdk_ledger::norms::Norm<T>,
     date: NaiveDate,
 ) -> Result<(T, Source)> {
     crate::payroll::model::norms::sourced(ctx, key, date)?.ok_or_else(|| {
         Error::business(format!(
             "Норму «{}» на {} не задано",
             key.code(),
-            kernel::format_date_ua(date)
+            module_sdk_ledger::kernel::format_date_ua(date)
         ))
     })
 }
 
 /// The multiplier of the maximum ЄСВ base on a date, with its source. Before 01.01.2018 the base
 /// was a multiple of the subsistence minimum, so such a date gives the error
-/// [`engine::norms::keys::ESV_MAX_BASE_BEFORE_2018`].
+/// [`module_sdk_ledger::norms::keys::ESV_MAX_BASE_BEFORE_2018`].
 fn max_base_mult_src(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: NaiveDate,
-) -> Result<(engine::norms::Multiple, Source)> {
-    crate::payroll::model::norms::sourced(ctx, engine::norms::keys::ESV_MAX_BASE_MULT, date)?
-        .ok_or_else(|| Error::business(engine::norms::keys::ESV_MAX_BASE_BEFORE_2018))
+) -> Result<(module_sdk_ledger::norms::Multiple, Source)> {
+    crate::payroll::model::norms::sourced(ctx, keys::ESV_MAX_BASE_MULT, date)?
+        .ok_or_else(|| Error::business(keys::ESV_MAX_BASE_BEFORE_2018))
 }
 
 /// The minimum wage on a date with its source (the value of [`rates::min_wage`]).
-fn min_wage_src(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<(Amount, Source)> {
-    norm_src(ctx, engine::norms::keys::MIN_WAGE, date)
+fn min_wage_src(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    date: NaiveDate,
+) -> Result<(Amount, Source)> {
+    norm_src(ctx, keys::MIN_WAGE, date)
 }
 
 /// The cap of the benefit of a calendar month for an insured event on `at` (ч. 3 ст. 17, ч. 2
@@ -164,7 +176,7 @@ fn min_wage_src(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<(Amou
 /// benefit). `None` if the norm `payroll.benefit_month_cap` is not in force or says «лише денна
 /// межа».
 pub fn benefit_month_cap(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     at: NaiveDate,
 ) -> Result<Option<MonthCap>> {
     use crate::payroll::model::norms::{BENEFIT_MONTH_CAP, BenefitMonthCap};
@@ -197,8 +209,8 @@ pub struct AverageInputs<'a> {
     pub facts: &'a [AccrualFact],
     /// How annual and one-off bonuses are spread (policy `annualBonusAvgMethod`).
     pub annual_bonus: AnnualBonusMethod,
-    /// First day of accounting in this database ([`engine::closing::accounting_start`]): earlier
-    /// months without data are missing, not zero ([`Average::missing`]).
+    /// First day of accounting in this database ([`module_sdk_ledger::closing::accounting_start`]):
+    /// earlier months without data are missing, not zero ([`Average::missing`]).
     pub history_from: Option<NaiveDate>,
     /// Whether a date is a working day (a shift) in the employee's work schedule. When given, the
     /// worked days are the working days of that schedule ([`Self::worked_days`]; Порядок № 100,
@@ -212,6 +224,10 @@ pub struct AverageInputs<'a> {
     /// all of them. `None` means not read (the payroll itself, whose base months precede the month
     /// it calculates), so any accrual of the month counts.
     pub payroll_months: Option<&'a PayrollMonths<'a>>,
+    /// The norm hours of the months from the first to the second at the full rate, by the work
+    /// schedule in force on the date ([`crate::hr::Schedules::norm_hours`]). Read only for an
+    /// average from an hourly tariff ([`Self::tariff_hours`]).
+    pub norm_hours: &'a dyn Fn(Period, Period, NaiveDate) -> Result<Hours>,
 }
 
 /// What the program knows about the months of an employee's base periods: the employment, the
@@ -249,7 +265,7 @@ impl<'r> BaseData<'r> {
     pub fn load(
         ctx: &'r dyn PostingReads,
         org: &Id,
-        employee: Ref<engine::kinds::Employee>,
+        employee: Ref<module_sdk_ledger::kinds::Employee>,
         bound: MomentBound,
         exclude: Option<AnyDocRef>,
     ) -> Result<Option<BaseData<'r>>> {
@@ -261,7 +277,7 @@ impl<'r> BaseData<'r> {
             timeline: Timeline::load(ctx, org, &employee)?,
             // Reads the absences, accruals and initial data of this one employee with bounded
             // reads.
-            absences: Absences::load_of(ctx, org, &[employee.id], None)?,
+            absences: pay_absences(ctx, org, &[employee.id], None)?,
             facts: crate::payroll::registers::payroll_accruals::employee_average_facts(
                 ctx,
                 org,
@@ -269,7 +285,7 @@ impl<'r> BaseData<'r> {
                 bound,
                 exclude,
             )?,
-            history_from: engine::closing::accounting_start(ctx, org)?,
+            history_from: module_sdk_ledger::closing::accounting_start(ctx, org)?,
             payroll_months: PayrollMonths::new(ctx, *org, bound),
             employee,
         }))
@@ -312,14 +328,14 @@ struct Base {
 
 /// The number of months in the base period of Порядок № 1266 for an insured event on `at` (the norm
 /// `payroll.avg1266_base_months`: 6 до 03.07.2015, 12 з 04.07.2015 — постанова № 439).
-fn base_months_1266(ctx: &dyn engine::BoundedReads, at: NaiveDate) -> Result<i32> {
+fn base_months_1266(ctx: &dyn module_sdk_ledger::BoundedReads, at: NaiveDate) -> Result<i32> {
     let months = crate::payroll::model::norms::AVG1266_BASE_MONTHS.on(ctx, at)?;
     i32::try_from(months).map_err(|e| Error::internal(e.to_string()))
 }
 
 /// The number of months in the base period of Порядок № 100 for a vacation (or its compensation) on
 /// `at` (the norm `payroll.avg_vacation_base_months`: 12 з 01.01.1995, п. 2 абз. 1 Порядку).
-fn base_months_100(ctx: &dyn engine::BoundedReads, at: NaiveDate) -> Result<i32> {
+fn base_months_100(ctx: &dyn module_sdk_ledger::BoundedReads, at: NaiveDate) -> Result<i32> {
     let months = crate::payroll::model::norms::AVG_VACATION_BASE_MONTHS.on(ctx, at)?;
     i32::try_from(months).map_err(|e| Error::internal(e.to_string()))
 }
@@ -328,7 +344,7 @@ fn base_months_100(ctx: &dyn engine::BoundedReads, at: NaiveDate) -> Result<i32>
 /// maternity leave; the average is computed once per event): which month of the base period is
 /// excluded entirely. `None` before постанова № 837 (18.07.2025): only the days are excluded.
 fn whole_month_rule(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     at: NaiveDate,
 ) -> Result<Option<WholeMonthExclusion>> {
     Ok(AVG1266_WHOLE_MONTH_EXCLUSION
@@ -771,7 +787,7 @@ impl AverageInputs<'_> {
 
     fn months_1266_of(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         base: &Base,
         earnings: &Counted,
         rule: DiiaBase,
@@ -902,7 +918,7 @@ impl AverageInputs<'_> {
     /// Order 100 average on the first day of a vacation (or the dismissal date).
     pub fn order_100(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<AverageResult> {
         let base = self.base(at, base_months_100(ctx, at)?, Order::O100);
@@ -920,7 +936,7 @@ impl AverageInputs<'_> {
     /// caller decides when to apply it, by the norm `payroll.compensation_base_2023`.
     pub fn order_100_rights_before_2024(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         last_day: NaiveDate,
     ) -> Result<AverageResult> {
@@ -937,7 +953,7 @@ impl AverageInputs<'_> {
     /// The average of Порядок № 100 (п. 2, 4, 7) over the base period `base`.
     fn order_100_of(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         base: Base,
     ) -> Result<Average> {
@@ -972,6 +988,7 @@ impl AverageInputs<'_> {
         let salary = self.salary_base(
             ctx,
             at,
+            (Period::of(base.first), Period::of(base.last)),
             SalaryDivisor::Days {
                 months: 12,
                 days: AverageDays::Calendar(Days::new(i64::from(year_days))),
@@ -992,36 +1009,69 @@ impl AverageInputs<'_> {
     /// Salary and rate for an average without earnings (Порядок № 100, п. 4: «Якщо розмір
     /// посадового окладу є меншим від … мінімальної заробітної плати, середня … розраховується
     /// з … мінімальної заробітної плати на час розрахунку; у разі … неповного робочого часу —
-    /// пропорційно до умов укладеного трудового договору»). Hourly rates are kept as they are.
+    /// пропорційно до умов укладеного трудового договору»). `months` are the first and the last
+    /// month of the base period, whose norm hours turn an hourly tariff into a monthly pay.
     fn salary_base(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
+        months: (Period, Period),
+        divisor: SalaryDivisor,
+    ) -> Result<SalaryBase> {
+        let mut out = self.terms_base(at, months, divisor)?;
+        let (mw, src) = min_wage_src(ctx, at)?;
+        if mw.decimal() > out.monthly_full() {
+            out.min_wage = Some((mw, src));
+        }
+        Ok(out)
+    }
+
+    /// The salary (or the hourly tariff with the norm hours of `months`) and the rate of the terms
+    /// on `at`, as they are.
+    fn terms_base(
+        &self,
+        at: NaiveDate,
+        months: (Period, Period),
         divisor: SalaryDivisor,
     ) -> Result<SalaryBase> {
         let (salary, salary_src, rate, rate_src) = self.terms(at);
-        let mut min_wage = None;
-        // Takes the pay system of the terms on the date; an hourly tariff is kept.
-        if !self
-            .timeline
-            .dims_on(self.employee, at)
-            .into_value()
-            .pay_basis
-            .is_hourly()
-        {
-            let (mw, src) = min_wage_src(ctx, at)?;
-            if mw > salary {
-                min_wage = Some((mw, src));
-            }
-        }
         Ok(SalaryBase {
             salary,
             salary_src,
             rate: WorkRate::new(rate),
             rate_src,
-            min_wage,
+            tariff: self.tariff_hours(at, months)?,
+            min_wage: None,
             divisor,
         })
+    }
+
+    /// The norm hours of `first..=last` for an employee paid by the hour on `at`; `None` for a
+    /// monthly salary. Порядок № 100 (п. 4) and Порядок № 1266 (п. 28) compute the average from the
+    /// «тарифна ставка»; how an hourly tariff becomes a monthly one they do not say. Порядок № 100
+    /// multiplies a monthly amount by the months of the base period, so the hours are of the same
+    /// months as the days. For Порядок № 1266 the hours are of the month of the event: the reading of
+    /// the ministry (the letter № 262/0/86-17/273 of 23.05.2017, a supporting source, not a norm).
+    fn tariff_hours(
+        &self,
+        at: NaiveDate,
+        (first, last): (Period, Period),
+    ) -> Result<Option<TariffHours>> {
+        let hourly = self
+            .timeline
+            .dims_on(self.employee, at)
+            .into_value()
+            .pay_basis
+            .is_hourly();
+        if !hourly {
+            return Ok(None);
+        }
+        Ok(Some(TariffHours {
+            hours: (self.norm_hours)(first, last, at)?,
+            months: first.through(last).tally(),
+            first,
+            last,
+        }))
     }
 
     /// Order 100 average of the other cases (2 months before the month of `at`): the daily
@@ -1029,7 +1079,7 @@ impl AverageInputs<'_> {
     /// severance pay (`daily × working days of the 2 months / 2`, [`Average::monthly`]).
     pub fn order_100_other(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<(AverageResult, Amount)> {
         let (avg, monthly) = self.order_100_other_of(ctx, at)?;
@@ -1039,7 +1089,7 @@ impl AverageInputs<'_> {
     /// [`Self::order_100_other`] before its gaps are reported.
     fn order_100_other_of(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<(Average, Amount)> {
         let (months_n, months_src, months_back, base, earlier) = self.base_100_other(ctx, at)?;
@@ -1097,9 +1147,10 @@ impl AverageInputs<'_> {
         let salary = self.salary_base(
             ctx,
             at,
+            (two_from, two_to),
             SalaryDivisor::Days {
                 months: months_n,
-                days: AverageDays::Working(kernel::WorkingDays::new(i64::from(two_months))),
+                days: AverageDays::Working(WorkingDays::new(i64::from(two_months))),
                 from: two_from.first_day(),
                 to: two_to.last_day(),
             },
@@ -1127,7 +1178,7 @@ impl AverageInputs<'_> {
     /// yet. They are left out of its earnings and days, and the average is preliminary.
     pub fn order_100_other_trip(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<(AverageResult, Vec<String>)> {
         let (avg, _) = self.order_100_other_of(ctx, at)?;
@@ -1172,7 +1223,7 @@ impl AverageInputs<'_> {
 
     fn base_1266(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         rule: DiiaBase,
     ) -> Result<(Base, Amount, u32, Vec<AverageMonth>)> {
@@ -1196,43 +1247,46 @@ impl AverageInputs<'_> {
 
     fn by_earnings_or_salary(
         &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         base: &Base,
-        earnings: Amount,
-        days: u32,
-        months: Vec<AverageMonth>,
+        (earnings, days, months): (Amount, u32, Vec<AverageMonth>),
         at: NaiveDate,
         (avg_days, avg_days_src): &(Decimal, Source),
-    ) -> Average {
+    ) -> Result<Average> {
         if earnings.is_positive() && days > 0 {
             // The payment is computed from the unrounded daily average.
             let parts = AverageParts {
                 months,
                 ..AverageParts::default()
             };
-            self.average(Order::O1266, Some(base.from), base, earnings, days, parts)
+            Ok(self.average(Order::O1266, Some(base.from), base, earnings, days, parts))
         } else {
             // Порядок № 1266, п. 28 і п. 5: with no earnings or on the first day of work, the
             // average is the salary (its part for part-time) on the day of the event / 30,44.
-            let (salary, salary_src, rate, rate_src) = self.terms(at);
+            let mut salary = self.terms_base(
+                at,
+                (Period::of(at), Period::of(at)),
+                SalaryDivisor::AvgMonth(*avg_days, avg_days_src.clone()),
+            )?;
+            // п. 28: «Якщо тарифна ставка (посадовий оклад) не встановлюється, розрахунок
+            // проводиться виходячи з розміру мінімальної заробітної плати (або її частини),
+            // встановленого законом на день настання страхового випадку»: the employee paid by the
+            // piece only.
+            if !salary.salary.is_positive() {
+                salary.min_wage = Some(min_wage_src(ctx, at)?);
+            }
             let parts = AverageParts {
-                salary: Some(SalaryBase {
-                    salary,
-                    salary_src,
-                    rate: WorkRate::new(rate),
-                    rate_src,
-                    min_wage: None,
-                    divisor: SalaryDivisor::AvgMonth(*avg_days, avg_days_src.clone()),
-                }),
+                salary: Some(salary),
                 ..AverageParts::default()
             };
-            self.average(
+            Ok(self.average(
                 Order::O1266,
                 None,
                 base,
                 Amount::ZERO,
                 Period::of(at).days(),
                 parts,
-            )
+            ))
         }
     }
 
@@ -1240,7 +1294,7 @@ impl AverageInputs<'_> {
     /// п. 4).
     fn max_base_cap(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         (avg_days, avg_days_src): &(Decimal, Source),
     ) -> Result<Cap> {
@@ -1264,7 +1318,7 @@ impl AverageInputs<'_> {
     /// tenure of less than 6 months in the last 12 months.
     pub fn order_1266(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         short_tenure: bool,
     ) -> Result<AverageResult> {
@@ -1276,7 +1330,7 @@ impl AverageInputs<'_> {
     /// count it from the report on the ESV. Used only for the warning of the sick leave.
     pub fn order_1266_diia_accrued(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         short_tenure: bool,
     ) -> Result<AverageResult> {
@@ -1285,7 +1339,7 @@ impl AverageInputs<'_> {
 
     fn order_1266_by(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         short_tenure: bool,
         rule: DiiaBase,
@@ -1320,7 +1374,8 @@ impl AverageInputs<'_> {
             }
         }
         let diia_cap = self.diia_benefit_cap(ctx, at, &months, &avg_days)?;
-        let avg = self.by_earnings_or_salary(&base, earnings, days, months, at, &avg_days);
+        let avg =
+            self.by_earnings_or_salary(ctx, &base, (earnings, days, months), at, &avg_days)?;
         let mut avg = avg.with_cap(cap);
         // Applied by the sick pay to the days of the Pension Fund.
         avg.diia_cap = diia_cap;
@@ -1333,7 +1388,7 @@ impl AverageInputs<'_> {
     /// than 6 months in the last 12 months) it is not more than 2 minimum wages / 30,44.
     pub fn order_1266_maternity(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         short_tenure: bool,
     ) -> Result<AverageResult> {
@@ -1405,7 +1460,8 @@ impl AverageInputs<'_> {
         {
             cap = diia;
         }
-        let avg = self.by_earnings_or_salary(&base, earnings, days, months, at, &avg_days);
+        let avg =
+            self.by_earnings_or_salary(ctx, &base, (earnings, days, months), at, &avg_days)?;
         let avg = if avg.daily_exact() > cap.value() && cap.value() >= floor.value() {
             avg.with_cap(cap)
         } else {

@@ -3,7 +3,7 @@
 //! for a specialist of a Дія Сіті resident.
 
 use super::*;
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
 
 /// How the parts of a sick leave are paid: the percentage with its source (a field of the document
 /// or the self-isolation norm; 100 if there is none) and the cap for a calendar month that the paid
@@ -52,7 +52,7 @@ impl SickPay<'_> {
     pub(super) fn employer_parts_t(
         &self,
         c: &mut Calc,
-        avg: &Average,
+        avg: &PaidAverage,
         months: &[(Period, NaiveDate, NaiveDate)],
     ) -> Vec<Val> {
         let ranges: Vec<(NaiveDate, NaiveDate)> = months.iter().map(|(_, f, t)| (*f, *t)).collect();
@@ -73,7 +73,7 @@ impl SickPay<'_> {
     pub(super) fn pfu_parts_t(
         &self,
         c: &mut Calc,
-        avg: &Average,
+        avg: &PaidAverage,
         months: &[(Period, NaiveDate, NaiveDate)],
         employer_by_month: &[(Period, Amount)],
     ) -> FundParts {
@@ -125,10 +125,10 @@ impl SickPay<'_> {
 /// salary (`accrued` is that average, `parts_t` gives the parts of the Pension Fund days by it).
 /// `None` if there is no such month or the sums are equal.
 pub(super) fn diia_min_wage_warning(
-    avg: &Average,
+    avg: &PaidAverage,
     amount: Amount,
-    accrued: impl FnOnce() -> Result<Average>,
-    parts_t: impl Fn(&mut Calc, &Average) -> Vec<Val>,
+    accrued: impl FnOnce() -> Result<PaidAverage>,
+    parts_t: impl Fn(&mut Calc, &PaidAverage) -> Vec<Val>,
 ) -> Result<Option<Reason>> {
     let Some((month, paid)) = avg
         .parts

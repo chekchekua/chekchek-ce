@@ -1,24 +1,26 @@
 //! The structures that the templates use to build the cards of the core catalogs and the core
-//! documents (`engine::typed::Body`): one import for every template, plus the cards that several
-//! templates share.
+//! documents (`module_sdk_ledger::typed::Body`): one import for every template, plus the cards that
+//! several templates share.
 
-pub(crate) use engine::acc;
-pub(crate) use engine::cash::{BankAccountData, BankAccountKind, CashDeskData};
-pub(crate) use engine::core_catalogs::{
+pub(crate) use module_sdk_ledger::acc;
+pub(crate) use module_sdk_ledger::cash::{BankAccountData, BankAccountKind, CashDeskData};
+pub(crate) use module_sdk_ledger::core_catalogs::{
     CashFlowActivity, ContractData, ContractVatMode, CounterpartyData, CounterpartyKind, Currency,
     DivisionData, DivisionKind, EnterpriseCategory, ExpenseItemData, ExpenseKind, Item, ItemData,
     ItemKind, OrgKind, OrgTaxSystem, OrganizationData, ReportingFramework, TaxOfficeCatalog, Unit,
     Warehouse, WarehouseData, WarehouseKind,
 };
-pub(crate) use engine::core_docs::{
+pub(crate) use module_sdk_ledger::core_docs::{
     AccountLine, CashKind, CashLine, OpeningBalance, OpeningBalanceTables, OpeningSide,
     SettlementLine, StockLine,
 };
-pub(crate) use engine::kinds::{BankAccount, CashDesk, Contract, Counterparty, ExpenseItem};
-pub(crate) use engine::typed::{Body, Code, Kind, Ref};
-pub(crate) use kernel::Address;
+pub(crate) use module_sdk_ledger::kernel::Address;
+pub(crate) use module_sdk_ledger::kinds::{
+    BankAccount, CashDesk, Contract, Counterparty, ExpenseItem,
+};
+pub(crate) use module_sdk_ledger::typed::{Body, Code, Kind, Ref};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// A bank account of `org`: its IBAN, bank and kind (the keys in this order).
 pub(crate) fn bank_account(

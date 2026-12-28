@@ -14,6 +14,8 @@
 //! * `expense_item` — `statKind`: the per diem (рядок 491 / 443, outside column 6), payments to
 //!   subcontractors (column 7, розд. I.6, IV.8), the operating lease for more than a year (489 /
 //!   441), employment agencies (490 / 442);
+//! * `expense_item` — `operatingLease`: the costs of the property given on an operating lease, line
+//!   440 of the notes, form № 5 ([`crate::queries::notes`]);
 //! * `employee` — `statShared`: the employee works in several activities during the year; their
 //!   count in column 1 is spread over the КВЕД classes in proportion to the costs (Роз'яснення,
 //!   розд. IV.2: «розподілених за відповідними видами економічної діяльності пропорційно витратам,
@@ -28,11 +30,12 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use engine::assets::card::FixedAssetData;
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind, ExpenseItemData};
-use engine::kinds::{Counterparty, ExpenseItem, Kved};
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Kind, Ref, TypedRow};
+use module_sdk_ledger::assets::card::FixedAssetData;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind, ExpenseItemData};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::kinds::{Counterparty, ExpenseItem, Kved};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Kind, Ref, TypedRow};
 
 use super::edition::form;
 
@@ -152,6 +155,12 @@ pub struct ExpenseItemStat {
         hint = "Форма № 1-підприємництво, розділ 3: вид діяльності прямих витрат за статтею; порожньо — основний вид діяльності"
     )]
     pub stat_kved: Option<Ref<Kved>>,
+    #[field(
+        label = "Витрати операційної оренди активів",
+        facet(FACET),
+        hint = "Примітки до річної звітності (форма № 5), рядок 440, графа «Витрати»: витрати на майно, яке підприємство здає в операційну оренду, на рахунку 949 за цією статтею; без позначки вони — в інших операційних витратах (рядок 490)"
+    )]
+    pub operating_lease: bool,
 }
 
 /// The section «Статистика» of the card `fixed_asset`.
@@ -325,6 +334,12 @@ pub fn asset_rows(kind: &str) -> (&'static str, &'static str, &'static str) {
         .map_or(("1190", "2190", ""), |t| (t.2, t.3, t.4))
 }
 
+/// The row that the detail row `detail` of section 9 is a part of besides the total: 2311 is «із
+/// ряд. 2310».
+pub fn detail_within(detail: &str) -> Option<&'static str> {
+    (detail == "2311").then_some("2310")
+}
+
 fn intangible(kind: &str) -> bool {
     asset_rows(kind).0 == "1300"
 }
@@ -349,7 +364,7 @@ pub struct AssetCard {
 /// The attributes of the catalog items, read once.
 #[derive(Default)]
 pub struct Attrs {
-    items: HashMap<String, Option<engine::catalog::CatalogItem>>,
+    items: HashMap<String, Option<module_sdk_ledger::catalog::CatalogItem>>,
     kveds: HashMap<Id, Option<(String, String)>>,
 }
 
@@ -358,7 +373,7 @@ impl Attrs {
         &mut self,
         ctx: &ReadCtx<'_>,
         id: &str,
-    ) -> Result<Option<&engine::catalog::CatalogItem>> {
+    ) -> Result<Option<&module_sdk_ledger::catalog::CatalogItem>> {
         if !self.items.contains_key(id) {
             let item = match Id::parse(id) {
                 Ok(i) => ctx.catalog_item_opt(&i)?,
@@ -375,7 +390,7 @@ impl Attrs {
         if !self.kveds.contains_key(id) {
             let c = ctx
                 .catalog_item_opt(id)?
-                .filter(|c| c.catalog_type == engine::core_catalogs::KVED)
+                .filter(|c| c.catalog_type == module_sdk_ledger::core_catalogs::KVED)
                 .map(|c| (c.code, c.name));
             self.kveds.insert(*id, c);
         }
@@ -412,7 +427,7 @@ impl Attrs {
         for s in subs.iter().filter_map(|s| s.as_ref()) {
             if self
                 .item(ctx, s)?
-                .is_some_and(|i| i.catalog_type == engine::kinds::Employee::CODE)
+                .is_some_and(|i| i.catalog_type == Employee::CODE)
             {
                 return Ok(Some(s.clone()));
             }
@@ -553,8 +568,8 @@ impl Attrs {
         };
         // Use the account on the ledger side for the assets themselves, and the account of the card
         // for the capital investments (15x) and the accumulated depreciation (13x).
-        let account = if account.starts_with(engine::acc::CAPITAL_INVESTMENTS.code())
-            || account.starts_with(engine::acc::DEPRECIATION.code())
+        let account = if account.starts_with(module_sdk_ledger::acc::CAPITAL_INVESTMENTS.code())
+            || account.starts_with(module_sdk_ledger::acc::DEPRECIATION.code())
             || account.is_empty()
         {
             card_account

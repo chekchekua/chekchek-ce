@@ -17,20 +17,29 @@
 //! total in words, the conclusion and the signatures of the commission, of the persons who handed
 //! over and accepted the objects and of the chief accountant.
 
-use engine::people::Signatory;
-use engine::prelude::*;
-use print::data::{self, Align, Col, PersonLine, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::people::Signatory;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, PersonLine, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
 use serde::Serialize;
 
 use crate::documents::COMMISSIONING;
 use crate::documents::asset_commissioning::{CommissioningHeader, CommissioningTables};
+use crate::domain::method::MnmaMethod;
+use crate::domain::term::Months;
+use crate::model::AssetCard;
+use crate::model::catalogs::fixed_asset::validate::by_article_138;
 use crate::print::common::{
-    ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, account_of, approve,
-    commission_signatures, expect_document, form_ref, method_text, number_or_blank,
-    tax_method_text,
+    ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, account_of, approve, basis_title,
+    commission_signatures, expect_document, form_ref, method_text, number_or_blank, printed,
+    serial_column, serial_text, tax_method_text,
 };
-use engine::typed::FieldSet;
+use crate::queries::acceleration::with_tax_terms_on;
+use module_sdk_ledger::typed::FieldSet;
 
 /// The data of the form (`oz1.typ`).
 #[derive(Serialize)]
@@ -38,7 +47,7 @@ use engine::typed::FieldSet;
 struct Oz1Data {
     frame: Value,
     form_ref: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     date: String,
     what: &'static str,
@@ -58,6 +67,7 @@ struct Act {
     accounting_title: &'static str,
     accounting: Option<Table>,
     tax_title: &'static str,
+    /// The terms of ст. 138 ПКУ; none for an entrepreneur, whom the article does not bind.
     tax: Option<Table>,
     count: usize,
     totals: [[String; 2]; 1],
@@ -92,7 +102,7 @@ struct Line {
 fn group_key(l: &Line) -> Option<String> {
     let c = l.obj.card.as_ref()?;
     Some(format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         l.obj.name,
         l.obj.account,
         c.tax_group.code,
@@ -102,7 +112,8 @@ fn group_key(l: &Line) -> Option<String> {
         c.residual,
         c.tax_method.code(),
         c.tax_life,
-        c.tax_residual
+        c.tax_residual,
+        c.accelerated
     ))
 }
 
@@ -111,6 +122,14 @@ fn group_key(l: &Line) -> Option<String> {
 pub(crate) fn is_tangible(account: &str) -> bool {
     crate::model::groups::asset_class(account)
         .is_some_and(|c| c.group_kind != crate::model::groups::GroupKind::Intangible)
+}
+
+/// How the objects of the organization are depreciated on the date of the act.
+#[derive(Clone, Copy)]
+struct DepreciationRules {
+    mnma: MnmaMethod,
+    /// Whether ст. 138 ПКУ binds the organization.
+    article_138: bool,
 }
 
 impl PrintForm for Oz1 {
@@ -140,18 +159,27 @@ impl PrintForm for Oz1 {
         let mnma =
             crate::model::policy::AssetsPolicy::from_policy(&ctx.policy(&doc.org, doc.date)?)?
                 .mnma_method;
+        // An entrepreneur depreciates by пп. 177.4.6–177.4.9 ПКУ and a passenger car not at all
+        // (the closing of the month does it on the general system); ст. 138 is about the profit tax.
+        let rules = DepreciationRules {
+            mnma,
+            article_138: by_article_138(ctx, &doc.org, doc.date)?,
+        };
         let mut lines: Vec<Line> = Vec::new();
         let rows = doc.table_draft(CommissioningTables::F.assets).strict()?;
         for (index, row) in rows.into_iter().enumerate() {
             let Some(asset) = row.asset else {
                 continue;
             };
-            let obj = Obj::load(ctx, &asset.id())?;
+            let mut obj = Obj::load(ctx, &asset.id())?;
+            obj.card = match obj.card.take() {
+                Some(card) => Some(with_tax_terms_on(ctx, card, doc.date, doc.date)?),
+                None => None,
+            };
             if !is_tangible(&obj.account) {
                 continue;
             }
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let cost = row.cost.unwrap_or(Amount::ZERO);
+            let cost = printed(row.cost);
             lines.push(Line { index, obj, cost });
         }
         // Acts follow the order of the rows; an identical object joins the act of the first one.
@@ -163,18 +191,14 @@ impl PrintForm for Oz1 {
                 None => groups.push((key, vec![l])),
             }
         }
-        let based_on = match doc.based_on {
-            // saturate: a document without a title (deleted) shows blank
-            Some(b) => ctx.document_title(&b)?.unwrap_or_default(),
-            None => String::new(),
-        };
+        let based_on = basis_title(ctx, doc)?;
         let h = CommissioningHeader::read_draft(&doc.header).strict()?;
         let location = match h.location {
             Some(d) => ctx.repr(&d.id().to_string())?,
             None => String::new(),
         };
         // Reads the name from the person card and the position on the date of commissioning.
-        let responsible = engine::people::signatory_of(ctx, h.responsible, doc.date)?;
+        let responsible = module_sdk_ledger::people::signatory_of(ctx, h.responsible, doc.date)?;
         let date = format::date(doc.date);
         let number = number_or_blank(doc);
         let several = groups.len() > 1;
@@ -187,7 +211,7 @@ impl PrintForm for Oz1 {
             };
             acts.push(act(
                 group,
-                mnma,
+                rules,
                 act_number,
                 &date,
                 [&location, &based_on],
@@ -212,23 +236,23 @@ impl PrintForm for Oz1 {
     }
 }
 
-/// The data of one act: its objects (graphs 1–6), the depreciation terms, totals and
-/// signatures.
-fn act(
-    group: &[Line],
-    mnma: crate::domain::method::MnmaMethod,
-    number: String,
-    date: &str,
-    [location, based_on]: [&String; 2],
-    responsible: Option<&Signatory>,
-    org: &engine::Party,
-) -> Act {
+/// The tables of one act with the number of its objects and their cost.
+struct ActTables {
+    objects: Table,
+    /// The depreciation terms of the two records; `None` if no object has a card.
+    accounting: Option<Table>,
+    tax: Option<Table>,
+    count: usize,
+    total: Amount,
+}
+
+fn act_tables(group: &[Line], rules: DepreciationRules) -> ActTables {
     // Fixed widths of the graphs (175 mm in total at 7.5 pt): the text columns take the rest.
     let mut objects = Table::new(vec![
         Col::fixed("№ з/п", 10, Align::Center),
         Col::text("Найменування об'єкта", 1),
         Col::fixed("Інвентарний номер", 20, Align::Center),
-        Col::fixed("Заводський номер", 24, Align::Center),
+        serial_column(),
         Col::fixed("Рахунок, субрахунок", 18, Align::Center),
         Col::fixed("Первісна вартість, грн", 25, Align::Right),
     ])
@@ -260,43 +284,14 @@ fn act(
             n.clone(),
             obj.name.clone(),
             obj.inventory.clone(),
-            obj.serial.clone(),
+            serial_text(&obj.serial),
             obj.account.clone(),
             format::amount(l.cost),
         ]);
-        let Some(card) = &obj.card else {
-            continue;
-        };
-        let one_off = card.class.one_off;
-        let life = |l: u32| {
-            if one_off || l == 0 {
-                "—".to_string()
-            } else {
-                l.to_string()
-            }
-        };
-        let residual = |r: Amount| {
-            if one_off {
-                "—".to_string()
-            } else {
-                format::amount(r)
-            }
-        };
-        accounting.row(vec![
-            n.clone(),
-            obj.inventory.clone(),
-            method_text(card, mnma),
-            life(card.life.get()),
-            residual(card.residual),
-        ]);
-        tax.row(vec![
-            n,
-            obj.inventory.clone(),
-            card.tax_group.label.to_string(),
-            tax_method_text(card, mnma),
-            life(card.tax_life.get()),
-            residual(card.tax_residual),
-        ]);
+        if let Some(card) = &obj.card {
+            accounting.row(accounting_terms(&n, obj, card, rules.mnma));
+            tax.row(tax_terms(&n, obj, card, rules.mnma));
+        }
     }
     let count = objects.rows.len();
     objects.bold_row(vec![
@@ -310,12 +305,72 @@ fn act(
     for t in [&mut objects, &mut accounting, &mut tax] {
         t.fit_width(data::PORTRAIT_WIDTH_MM);
     }
+    ActTables {
+        objects,
+        accounting: (!accounting.rows.is_empty()).then_some(accounting),
+        tax: (!tax.rows.is_empty()).then_some(tax),
+        count,
+        total,
+    }
+}
+
+/// A term in months; none for an asset depreciated at once.
+fn term_text(card: &AssetCard, life: Months) -> String {
+    if card.class.one_off || life.get() == 0 {
+        "—".to_string()
+    } else {
+        life.get().to_string()
+    }
+}
+
+/// A residual value; none for an asset depreciated at once.
+fn residual_text(card: &AssetCard, residual: Amount) -> String {
+    if card.class.one_off {
+        "—".to_string()
+    } else {
+        format::amount(residual)
+    }
+}
+
+fn accounting_terms(n: &str, obj: &Obj, card: &AssetCard, mnma: MnmaMethod) -> Vec<String> {
+    vec![
+        n.to_string(),
+        obj.inventory.clone(),
+        method_text(card, mnma),
+        term_text(card, card.life),
+        residual_text(card, card.residual),
+    ]
+}
+
+fn tax_terms(n: &str, obj: &Obj, card: &AssetCard, mnma: MnmaMethod) -> Vec<String> {
+    vec![
+        n.to_string(),
+        obj.inventory.clone(),
+        card.tax_group.label.to_string(),
+        tax_method_text(card, mnma),
+        term_text(card, card.tax_life),
+        residual_text(card, card.tax_residual),
+    ]
+}
+
+/// The data of one act: its objects (graphs 1–6), the depreciation terms, totals and
+/// signatures.
+fn act(
+    group: &[Line],
+    rules: DepreciationRules,
+    number: String,
+    date: &str,
+    [location, based_on]: [&String; 2],
+    responsible: Option<&Signatory>,
+    org: &module_sdk_ledger::Party,
+) -> Act {
+    let tables = act_tables(group, rules);
     let objects_kind = if group.iter().all(|l| l.obj.one_off()) {
         "малоцінних необоротних матеріальних активів"
     } else {
         "основних засобів"
     };
-    let one = count == 1;
+    let one = tables.count == 1;
     Act {
         number,
         info: [
@@ -341,14 +396,17 @@ fn act(
                 "приймаються"
             }
         ),
-        objects,
+        objects: tables.objects,
         accounting_title: "Амортизація в бухгалтерському обліку (НП(С)БО 7)",
-        accounting: (!accounting.rows.is_empty()).then_some(accounting),
+        accounting: tables.accounting,
         tax_title: "Амортизація в податковому обліку (ст. 138 Податкового кодексу України)",
-        tax: (!tax.rows.is_empty()).then_some(tax),
-        count,
-        totals: [["Разом первісна вартість".into(), format::amount(total)]],
-        words: words::words_uah(total),
+        tax: tables.tax.filter(|_| rules.article_138),
+        count: tables.count,
+        totals: [[
+            "Разом первісна вартість".into(),
+            format::amount(tables.total),
+        ]],
+        words: words::words_uah(tables.total),
         conclusion: format!(
             "Висновок комісії: {} технічним умовам, {}, {} до використання за призначенням і {} в експлуатацію з {date}.",
             if one {
@@ -374,17 +432,12 @@ fn act(
         ),
         commission: commission_signatures(),
         handover: [
-            Signature::new("Об'єкти здав", "", &engine::kernel::SignatoryName::BLANK).to_json(),
+            Signature::new("Об'єкти здав", "", &SignatoryName::BLANK).to_json(),
             Signature::of("Об'єкти прийняв", responsible)
                 .with_note("(матеріально відповідальна особа)")
                 .to_json(),
         ],
         accounting_note: "Відмітка бухгалтерії: інвентарні картки відкрито (зроблено записи в інвентарних картках).",
-        chief_accountant: [Signature::new(
-            "Головний бухгалтер",
-            "Головний бухгалтер",
-            &org.accountant_name,
-        )
-        .to_json()],
+        chief_accountant: [data::accountant_signature("", org)],
     }
 }

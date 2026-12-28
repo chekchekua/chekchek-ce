@@ -2,17 +2,24 @@
 //! first half, generated from HR orders, time sheets and accrual kinds. Rows the user entered by
 //! hand are kept.
 
-use engine::prelude::*;
-use engine::typed::Kind as _;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::KeyCond;
+use module_sdk_ledger::typed::KeyFilter;
+use module_sdk_ledger::typed::Kind as _;
 
 use crate::hr::Timeline;
 use crate::payroll::calc::{self, ACCRUAL_DOC, AccrualRow, Env, T_ACCRUALS, doc_period};
 use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::documents::payroll_accrual::model::{AccrualLine, PayrollAccrualHeader};
+use crate::payroll::documents::piece_work;
 use crate::payroll::documents::salary_advance;
-use engine::document::fill::{self, FilledTable, Generated, RowKey};
-use engine::kinds;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::document::{
+    fill,
+    fill::{FilledTable, Generated, RowKey},
+};
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use crate::payroll::model::catalogs::accrual_kind::{AccrualKindItem, Kinds, Method};
 
@@ -35,9 +42,9 @@ fn existing(ctx: &ReadCtx<'_>, doc_type: &str, org: &Id, p: Period) -> Result<Op
     };
     // Filters by the month of the document: the key `period`, which every payroll and personnel
     // type with a month has.
-    filter.where_.push(engine::typed::KeyFilter::named(
+    filter.where_.push(KeyFilter::named(
         "period",
-        engine::typed::KeyCond::Eq(json!(p.to_string())),
+        KeyCond::Eq(json!(p.to_string())),
     ));
     let mut of_period = ctx.all_documents(&filter)?;
     if let Some(i) = of_period.iter().position(Document::is_posted) {
@@ -51,7 +58,7 @@ fn existing(ctx: &ReadCtx<'_>, doc_type: &str, org: &Id, p: Period) -> Result<Op
 /// draft, else a new one.
 fn filled(ctx: &mut WriteCtx<'_>, p: &MonthPayroll) -> Result<Document> {
     let period = p.period;
-    ctx.catalog_item_of(engine::kinds::Organization::CODE, &p.org)
+    ctx.catalog_item_of(Organization::CODE, &p.org)
         .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
     let doc_type = if p.first_half {
         ADVANCE_DOC
@@ -236,14 +243,22 @@ pub fn fill_rows(ctx: &dyn PostingReads, doc: &mut Document, first_half: bool) -
     let rows = if first_half {
         salary_advance::generate(&env, period)?
     } else {
+        doc.header.write(PayrollAccrualHeader::F.part_days, true);
         calc::generate(&env, period, doc)?
     };
+    // The first half leaves out the percent of the revenue that waits for a timesheet.
+    if !first_half {
+        piece_work::shop_days::check(&env, &rows)?;
+    }
     let generated: Vec<Generated> = rows.iter().map(|r| generated(r, FILL_RULE)).collect();
     fill::merge_into(doc, &ACCRUALS_FILLED, generated)?;
     if doc.rows(T_ACCRUALS).is_empty()
         && (first_half
             || crate::payroll::documents::interim::load_month(read, &doc.org, period)?.is_empty())
     {
+        if first_half {
+            salary_advance::piece_rows::check_not_only_unknown(&env, period)?;
+        }
         return Err(no_staff_error(
             read,
             &doc.org,
@@ -289,7 +304,11 @@ fn no_staff(period: Period, first_half: bool) -> String {
 /// for the first half, [`Timeline::hired_by`]). The error is the same as in [`fill_rows`]. The case
 /// where somebody was hired but nobody worked in the month is reported by the command when it is
 /// pressed.
-pub fn fill_check(ctx: &dyn engine::BoundedReads, doc: &Document, first_half: bool) -> Result<()> {
+pub fn fill_check(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    first_half: bool,
+) -> Result<()> {
     let period = period_of(doc)?;
     let until = if first_half {
         salary_advance::first_half_end(period)
@@ -307,7 +326,11 @@ pub fn fill_check(ctx: &dyn engine::BoundedReads, doc: &Document, first_half: bo
 /// for salary debts) and says what to do: the calculation takes only hired employees (КЗпП ст. 24:
 /// укладення трудового договору оформлюється наказом про прийняття на роботу).
 /// `data.kind = "NOT_HIRED"` lets the client offer «Прийняття на роботу».
-fn no_staff_error(ctx: &dyn engine::BoundedReads, org: &Id, message: String) -> Result<Error> {
+fn no_staff_error(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    message: String,
+) -> Result<Error> {
     let not_hired = Timeline::never_hired(ctx, org)?;
     if not_hired.is_empty() {
         return crate::domain::refusal::refused(message, NO_STAFF);

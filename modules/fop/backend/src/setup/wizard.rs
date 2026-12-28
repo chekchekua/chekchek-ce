@@ -14,6 +14,7 @@
 //!   "singleTaxRate": "5",             // 3rd group: "5" | "3" (or 0.05 / 0.03); default by VAT
 //!   "fixedRate": "1729.40",           // 1st–2nd group: the monthly rate of the local council;
 //!                                     // default: the maximum (п. 293.2 ПКУ) with a warning
+//!   "councilRatePercent": "20",       // or its percent of the minimum: every year has its amount
 //!   "localCouncilDecision": "…",      // number and date of the decision
 //!   "registrationDate": "2026-01-15", // state registration of the FOP (if within accounting)
 //!   "kveds": ["62.01", "63.11"]       // classes of the core classifier `kved` (codes or ids),
@@ -27,14 +28,17 @@
 //! the wizard opens the right step.
 
 use chrono::Datelike;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::{Percent, Year};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::setup::SetupPart;
+use module_sdk_ledger::typed::Ref;
 
 use crate::rules::notices::FopNotice;
-use engine::setup::{DraftRate, OpeningClose, SetupCreated};
-use engine::tax_profile::Rate3;
+use module_sdk_ledger::setup::{DraftRate, OpeningClose, SetupCreated};
+use module_sdk_ledger::tax_profile::Rate3;
 
-use engine::typed::TypedRow;
+use module_sdk_ledger::typed::TypedRow;
 use serde_json::Map;
 
 use crate::documents::fop_opening::{
@@ -44,7 +48,8 @@ use crate::documents::fop_tax_status::{KvedLine, TaxStatusHeader, TaxStatusTable
 use crate::documents::{OPENING, TAX_STATUS, put_flag};
 use crate::model::rates::YearRates;
 use crate::model::status::{EsvExemption, Group, StatusReason, System, ThirdGroupRate};
-use engine::core_catalogs::{ACTIVITIES, ActivityRow, KVED, OrganizationData};
+use crate::queries::opening::start_quarter_tax_missing;
+use module_sdk_ledger::core_catalogs::{ACTIVITIES, ActivityRow, KVED, OrganizationData};
 
 /// Path prefix of the module part of the draft.
 const PATH: &str = "draft.modules.fop";
@@ -115,7 +120,7 @@ fn remap(err: Error) -> Error {
 /// step reports a wrong rate). Used to read the VAT status while the draft is parsed; the step
 /// itself reads the rate with [`parse_rate`].
 fn draft_single_tax_rate(raw: &Map<String, Value>) -> Option<u8> {
-    let rate = engine::setup::module_part_as::<FopPart>(raw, "fop")?.single_tax_rate?;
+    let rate = module_sdk_ledger::setup::module_part_as::<FopPart>(raw, "fop")?.single_tax_rate?;
     let text = rate
         .text()
         .trim()
@@ -146,10 +151,12 @@ struct FopPart {
     single_tax_rate: Option<FopRateValue>,
     /// Групи 1 і 2: місячна ставка за рішенням місцевої ради; типово — найбільша (п. 293.2 ПКУ)
     fixed_rate: Option<Amount>,
+    /// Групи 1 і 2: ставка за рішенням місцевої ради у відсотках; сума рахується щороку за нею
+    council_rate_percent: Option<Percent>,
     /// Номер і дата рішення місцевої ради
     local_council_decision: Option<String>,
     /// Дата державної реєстрації ФОП
-    #[schemars(with = "Option<engine::usecase::refs::Date>")]
+    #[schemars(with = "Option<module_sdk_ledger::usecase::refs::Date>")]
     registration_date: Option<Date>,
     /// Класи КВЕД (коди чи id), перший — основний; типово — види діяльності організації
     kveds: Option<Vec<String>>,
@@ -161,7 +168,7 @@ struct FopPart {
 /// they are): a field of «Вступні дані єдиного податку» is named by its label in the document
 /// ([`OPENING`]); for a value that is not one of the exemptions, the text is followed by the
 /// exemptions with their labels.
-impl engine::usecase::ParsedObject for FopPart {
+impl module_sdk_ledger::usecase::ParsedObject for FopPart {
     const TEXTS: &'static [(&'static str, &'static str)] = &[
         (
             "registrationDate",
@@ -172,12 +179,24 @@ impl engine::usecase::ParsedObject for FopPart {
             "Некоректна ставка єдиного податку (сума в гривнях на місяць)",
         ),
         (
+            "councilRatePercent",
+            "Некоректна ставка за рішенням ради (відсоток, наприклад 9 або 17,5)",
+        ),
+        (
             "opening.singleTax",
             "ЄП за попередній звітний період: некоректна сума",
         ),
         (
             "opening.militaryLevy",
             "ВЗ за попередній звітний період: некоректна сума",
+        ),
+        (
+            "opening.startQuarterSingleTax",
+            "ЄП кварталу початку обліку, нарахований до старту: некоректна сума",
+        ),
+        (
+            "opening.startQuarterMilitaryLevy",
+            "ВЗ кварталу початку обліку, нарахований до старту: некоректна сума",
         ),
         (
             "opening.esvFrom",
@@ -260,8 +279,12 @@ struct FopOpening {
     single_tax: Option<Amount>,
     /// Військовий збір з декларації за попередній звітний період
     military_levy: Option<Amount>,
+    /// Єдиний податок за місяці кварталу початку обліку, нарахований до старту
+    start_quarter_single_tax: Option<Amount>,
+    /// Військовий збір за місяці кварталу початку обліку, нарахований до старту
+    start_quarter_military_levy: Option<Amount>,
     /// З якого дня рахується ЄСВ за себе до початку обліку
-    #[schemars(with = "Option<engine::usecase::refs::Date>")]
+    #[schemars(with = "Option<module_sdk_ledger::usecase::refs::Date>")]
     esv_from: Option<Date>,
     /// Бази ЄСВ до початку обліку звірено
     esv_checked: Option<bool>,
@@ -292,7 +315,7 @@ struct FopOpeningQuarter {
 struct FopOpeningEsvMonth {
     /// Місяць, РРРР-ММ
     #[serde(default)]
-    period: Option<kernel::Period>,
+    period: Option<module_sdk_ledger::kernel::Period>,
     /// База ЄСВ місяця
     #[serde(default)]
     base: Option<Amount>,
@@ -348,8 +371,8 @@ impl SetupStep for FopSetup {
     }
 
     /// `draft.modules.fop` (the header of this file): [`FopPart`].
-    fn part(&self) -> Option<engine::setup::SetupPart> {
-        Some(engine::setup::SetupPart::of::<FopPart>("fop"))
+    fn part(&self) -> Option<module_sdk_ledger::setup::SetupPart> {
+        Some(SetupPart::of::<FopPart>("fop"))
     }
 
     /// The rate of the 3rd group of the part (`modules.fop.singleTaxRate`): the core checks it
@@ -370,7 +393,7 @@ impl SetupStep for FopSetup {
     /// and 4 %).
     fn rate3_percent(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         rate_code: &str,
         on: chrono::NaiveDate,
     ) -> Result<Option<String>> {
@@ -398,97 +421,166 @@ impl SetupStep for FopSetup {
         let module = draft.module_as::<FopPart>("fop")?;
         let requested = module.is_some();
         // saturate: a blank part of the wizard keeps its defaults
-        let m = module.unwrap_or_default();
-        let org_part = draft
+        let part = module.unwrap_or_default();
+        let organization = draft
             .part("organization")
             .and_then(Value::as_object)
             .cloned()
             // saturate: a blank part of the wizard keeps its defaults
             .unwrap_or_default();
-        // The draft names the system by its code (checked below against the module part).
-        let org_system = org_part.text_at(OrganizationData::F.tax_system)?;
-        let mut e = Vec::new();
-
-        let module_system = m
-            .tax_system
-            .map(|t| t.code().to_string())
-            // saturate: a blank part of the wizard keeps its defaults
-            .unwrap_or_default();
-        let code = if module_system.is_empty() {
-            org_system.clone()
-        } else {
-            module_system.clone()
+        let given = Given {
+            draft,
+            part,
+            requested,
+            organization,
         };
-        if !module_system.is_empty() && !org_system.is_empty() && module_system != org_system {
-            e.push(FieldError::new(
-                format!("{PATH}.taxSystem"),
-                "Система оподаткування модуля ФОП не збігається з системою оподаткування організації",
-            ));
-        }
-        let wanted = match parse_tax_system(&code) {
-            Some(w) => w,
-            None if code == "SINGLE_4" => {
-                e.push(FieldError::new(
-                    format!("{PATH}.taxSystem"),
-                    "Єдиний податок групи 4 (сільськогосподарські товаровиробники) програма не веде",
-                ));
-                Wanted::General
-            }
-            None if requested => {
-                e.push(FieldError::new(
-                    format!("{PATH}.taxSystem"),
-                    "Оберіть систему оподаткування: єдиний податок групи 1, 2 або 3 чи загальна",
-                ));
-                Wanted::General
-            }
-            None => {
-                if draft.is_fop() {
-                    state.notice(
-                        Notice::new(
-                            FopNotice::SetupTaxSystemMissing,
-                            "Систему оподаткування ФОП не вказано: податковий статус не створено. \
+        let mut errors = Vec::new();
+        let Some(wanted) = given.wanted(&mut errors)? else {
+            if draft.is_fop() {
+                state.notice(
+                    Notice::new(
+                        FopNotice::SetupTaxSystemMissing,
+                        "Систему оподаткування ФОП не вказано: податковий статус не створено. \
                          Оформіть документ «Податковий статус»",
-                        )
-                        .at("draft.organization.taxSystem"),
-                    );
-                }
-                return Ok(());
+                    )
+                    .at("draft.organization.taxSystem"),
+                );
             }
+            return Ok(());
         };
         // A legal entity on the general system has no status (that is the profit tax).
         if wanted == Wanted::General && !draft.is_fop() {
-            return Error::check(e);
+            return Error::check(errors);
         }
 
-        let org = state.org()?;
-        let year = kernel::Year::of(draft.start);
-        let mut doc = Document::new(TAX_STATUS, org, draft.start);
+        let mut doc = Document::new(TAX_STATUS, state.org()?, draft.start);
         doc.comment = "Податковий статус на початок обліку (майстер «Нова організація»)".into();
+        given.write_status(&mut doc.header);
+        match wanted {
+            Wanted::General => doc.header.write(TaxStatusHeader::F.system, System::General),
+            Wanted::Single(group) => {
+                given.write_single_tax(ctx, state, &mut doc.header, group, &mut errors)?;
+            }
+        }
+        let activities = given.activities()?;
+        if matches!(wanted, Wanted::Single(_)) && activities.is_empty() {
+            if !requested {
+                // An API caller without the module part: the organization is still created.
+                state.notice(Notice::new(FopNotice::SetupKvedMissing, "Податковий статус платника єдиного податку не створено: не вказано КВЕД. \
+                     Оформіть документ «Податковий статус» — без нього єдиний податок, військовий збір \
+                     і ЄСВ за себе не нараховуються").at(PATH));
+                return Error::check(errors);
+            }
+            errors.push(FieldError::new(
+                "draft.organization.kved",
+                activity_missing(&wanted),
+            ));
+        }
+        let kveds = kved_rows(&ctx.read(), &activities, &mut errors)?;
+        Error::check(errors)?;
+
+        doc.tables
+            .insert(TaxStatusTables::F.kveds.name().to_string(), kveds);
+        save(ctx, state, doc, remap)?;
+        match wanted {
+            Wanted::Single(_) => given.opening(ctx, state)?,
+            Wanted::General => given.general_mid_year(state),
+        }
+        Ok(())
+    }
+}
+
+/// Why a single tax payer names its activity. The rate of 15 % for an activity that is not in the
+/// register is of groups 1–2 only (пп. 2 п. 293.4 ПКУ); every payer names its activities in the
+/// application (пп. 5 п. 298.3 ПКУ).
+fn activity_missing(wanted: &Wanted) -> &'static str {
+    match wanted {
+        Wanted::Single(Group::G1 | Group::G2) => {
+            "Вкажіть основний вид діяльності (КВЕД): дохід від діяльності, не зазначеної в реєстрі платників єдиного податку, оподатковується за ставкою 15 % (пп. 2 п. 293.4 ПКУ)"
+        }
+        Wanted::Single(Group::G3) | Wanted::General => {
+            "Вкажіть основний вид діяльності (КВЕД): платник єдиного податку зазначає види діяльності в заяві про спрощену систему (пп. 5 п. 298.3 ПКУ)"
+        }
+    }
+}
+
+/// What the draft says about the taxes of the new organization.
+struct Given<'a> {
+    draft: &'a SetupDraft,
+    /// `draft.modules.fop`; the defaults when the draft has none.
+    part: FopPart,
+    /// The draft has the part of the module.
+    requested: bool,
+    organization: Map<String, Value>,
+}
+
+/// An activity (КВЕД) of the draft and the field of the wizard that names it.
+struct Activity {
+    code: String,
+    path: String,
+}
+
+impl Given<'_> {
+    /// The taxation system of the module's part, else of the organization. `None` when the draft
+    /// names none and has no part of the module; an error of the field counts as the general system.
+    fn wanted(&self, errors: &mut Vec<FieldError>) -> Result<Option<Wanted>> {
+        // The draft names the system by its code (checked below against the module part).
+        let of_organization = self.organization.text_at(OrganizationData::F.tax_system)?;
+        let mut error = |text: &str| {
+            errors.push(FieldError::new(format!("{PATH}.taxSystem"), text));
+        };
+        let code = match self.part.tax_system.map(FopTaxSystem::code) {
+            Some(of_module) => {
+                if !of_organization.is_empty() && of_module != of_organization {
+                    error(
+                        "Система оподаткування модуля ФОП не збігається з системою оподаткування організації",
+                    );
+                }
+                of_module
+            }
+            None => &of_organization,
+        };
+        if let Some(wanted) = parse_tax_system(code) {
+            return Ok(Some(wanted));
+        }
+        if code == "SINGLE_4" {
+            error("Єдиний податок групи 4 (сільськогосподарські товаровиробники) програма не веде");
+        } else if self.requested {
+            error("Оберіть систему оподаткування: єдиний податок групи 1, 2 або 3 чи загальна");
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(Wanted::General))
+    }
+
+    /// The fields of the status that any taxation system has.
+    fn write_status(&self, h: &mut Row) {
         let f = TaxStatusHeader::F;
-        let h = &mut doc.header;
-        put_flag(h, f.vat_payer, draft.vat_payer);
+        put_flag(h, f.vat_payer, self.draft.vat_payer);
         // The VAT registration date, taken from the part of the module `vat`; the tax status is its
         // only source.
-        if let Some(on) = draft.vat_registered_on {
+        if let Some(on) = self.draft.vat_registered_on {
             h.write(
-                engine::tax_profile::status_doc::TaxStatusHeader::F.vat_registered_on,
+                module_sdk_ledger::tax_profile::status_doc::TaxStatusHeader::F.vat_registered_on,
                 on,
             );
         }
         h.write(f.esv_exempt, EsvExemption::NotExempt);
-        // saturate: a blank decision of the local council is left out
-        let decision = m.local_council_decision.clone().unwrap_or_default();
-        if !decision.trim().is_empty() {
-            h.write(f.local_council_decision, decision.trim().to_string());
+        let decision = self.part.local_council_decision.as_deref().map(str::trim);
+        if let Some(decision) = decision.filter(|d| !d.is_empty()) {
+            h.write(f.local_council_decision, decision.to_string());
         }
         // The state registration falls within the accounting, so the status (and ЄСВ за себе for
         // the month of registration, ч. 5 ст. 8 Закону № 2464-VI) begins on that date. This is the
         // same reading as in the choice of the rates (`setup.taxOption.list`): no 3 % from it
         // (пп. 298.1.2 абз. 2, пп. 4 п. 293.8 ПКУ, the rules of the profile).
-        let reason = match m.registration_date {
-            Some(r) => {
-                h.write(f.registration_date, r);
-                if engine::tax_profile::begins_at_state_registration(r, draft.start) {
+        let reason = match self.part.registration_date {
+            Some(on) => {
+                h.write(f.registration_date, on);
+                if module_sdk_ledger::tax_profile::begins_at_state_registration(
+                    on,
+                    self.draft.start,
+                ) {
                     StatusReason::Registration
                 } else {
                     StatusReason::Initial
@@ -497,182 +589,241 @@ impl SetupStep for FopSetup {
             None => StatusReason::Initial,
         };
         h.write(f.reason, reason);
+    }
 
-        match wanted {
-            Wanted::General => {
-                h.write(f.system, System::General);
+    /// The group of the single tax and its rate.
+    fn write_single_tax(
+        &self,
+        ctx: &WriteCtx<'_>,
+        state: &mut SetupState,
+        h: &mut Row,
+        group: Group,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<()> {
+        let f = TaxStatusHeader::F;
+        h.write(f.system, System::Single);
+        h.write(f.group, group);
+        if group == Group::G3 {
+            match self.rate_3() {
+                Some(rate) => h.write(f.rate, rate),
+                None => errors.push(FieldError::new(
+                    format!("{PATH}.singleTaxRate"),
+                    "Ставка єдиного податку групи 3 — 3 % або 5 % (п. 293.3 ПКУ)",
+                )),
             }
-            Wanted::Single(g) => {
-                h.write(f.system, System::Single);
-                h.write(f.group, g);
-                if g == Group::G3 {
-                    // п. 293.3 ПКУ: 3 % for a VAT payer, 5 % for a non-payer.
-                    let raw = m
-                        .single_tax_rate
-                        .as_ref()
-                        .map(FopRateValue::text)
-                        // saturate: a blank part of the wizard keeps its defaults
-                        .unwrap_or_default();
-                    let rate = if raw.trim().is_empty() {
-                        Some(if draft.vat_payer {
-                            ThirdGroupRate::Three
-                        } else {
-                            ThirdGroupRate::Five
-                        })
-                    } else {
-                        parse_rate(&raw)
-                    };
-                    match rate {
-                        Some(r) => h.write(f.rate, r),
-                        None => e.push(FieldError::new(
-                            format!("{PATH}.singleTaxRate"),
-                            "Ставка єдиного податку групи 3 — 3 % або 5 % (п. 293.3 ПКУ)",
-                        )),
-                    }
-                } else {
-                    // п. 293.2 ПКУ: the local council sets the rate within 10 % ПМ (1 група) /
-                    // 20 % МЗП (2 група) on 1 January
-                    let rates = YearRates::load(&ctx.read(), year)?;
-                    let max = rates.max_fixed_rate[usize::from(g.number() - 1)];
-                    match m.fixed_rate {
-                        Some(r) => h.write(f.fixed_rate, r),
-                        None => {
-                            h.write(f.fixed_rate, max);
-                            let base = if g == Group::G1 {
-                                "10 % прожиткового мінімуму"
-                            } else {
-                                "20 % мінімальної заробітної плати"
-                            };
-                            state.notice(Notice::new(FopNotice::SetupFixedRateDefault, format!(
-                                    "Ставку єдиного податку групи {} не вказано: застосовано граничну {} грн на місяць ({base} на 01.01.{year}, п. 293.2 ПКУ). \
-                                     Якщо рішенням місцевої ради встановлено меншу ставку, змініть документ «Податковий статус»",
-                                    g.number(),
-                                    kernel::format_amount_ua(max)
-                                )).at(format!("{PATH}.fixedRate")));
-                        }
-                    }
-                }
-            }
+            return Ok(());
         }
 
-        // КВЕД codes: the income from an activity that is not in the register of single tax payers
-        // is taxed at 15 % (п. 293.4 ПКУ), so the status of a single tax payer names its activities
-        // (classes of the core classifier `kved`, ДК 009:2010). These are the module's own `kveds`,
-        // else the kinds of activity of the organization (`activities`, the main one first), else
-        // its main `kved`.
-        let mut codes: Vec<(String, String)> = Vec::new();
-        if let Some(list) = &m.kveds {
-            for (i, v) in list.iter().enumerate() {
-                codes.push((v.trim().to_string(), format!("{PATH}.kveds[{i}]")));
-            }
-        } else if requested {
+        // п. 293.2 ПКУ: the local council sets the rate within 10 % ПМ (1 група) / 20 % МЗП
+        // (2 група) on 1 January
+        let year = Year::of(self.draft.start);
+        let rates = YearRates::load(&ctx.read(), year)?;
+        let max = rates.max_monthly_rate(group);
+        let (percent, amount) = (self.part.council_rate_percent, self.part.fixed_rate);
+        if let Some(percent) = percent {
+            h.write(f.council_rate_percent, percent);
+        }
+        if let Some(amount) = amount {
+            h.write(f.fixed_rate, amount);
+        }
+        if percent.is_some() || amount.is_some() {
+            return Ok(());
+        }
+        h.write(f.fixed_rate, max);
+        let base = if group == Group::G1 {
+            "10 % прожиткового мінімуму"
+        } else {
+            "20 % мінімальної заробітної плати"
+        };
+        state.notice(Notice::new(FopNotice::SetupFixedRateDefault, format!(
+                "Ставку єдиного податку групи {} не вказано: застосовано граничну {} грн на місяць ({base} на 01.01.{year}, п. 293.2 ПКУ). \
+                 Якщо рішенням місцевої ради встановлено меншу ставку, вкажіть її в полі «Ставка ЄП на місяць» кроку «Система оподаткування»",
+                group.number(),
+                module_sdk_ledger::kernel::format_amount_ua(max)
+            )).at(format!("{PATH}.fixedRate")));
+        Ok(())
+    }
+
+    /// п. 293.3 ПКУ: 3 % for a VAT payer, 5 % for a non-payer, unless the draft names the rate;
+    /// `None` for a rate that is neither.
+    fn rate_3(&self) -> Option<ThirdGroupRate> {
+        let given = self.part.single_tax_rate.as_ref().map(FopRateValue::text);
+        match given.filter(|text| !text.trim().is_empty()) {
+            Some(text) => parse_rate(&text),
+            None if self.draft.vat_payer => Some(ThirdGroupRate::Three),
+            None => Some(ThirdGroupRate::Five),
+        }
+    }
+
+    /// КВЕД codes: the income from an activity that is not in the register of single tax payers is
+    /// taxed at 15 % (п. 293.4 ПКУ), so the status of a single tax payer names its activities
+    /// (classes of the core classifier `kved`, ДК 009:2010). These are the module's own `kveds`,
+    /// else the kinds of activity of the organization (`activities`, the main one first), else its
+    /// main `kved`.
+    fn activities(&self) -> Result<Vec<Activity>> {
+        let of_module = |i: usize, code: &str| Activity {
+            code: code.to_string(),
+            path: format!("{PATH}.kveds[{i}]"),
+        };
+        let mut list: Vec<Activity> = match &self.part.kveds {
+            Some(codes) => codes
+                .iter()
+                .enumerate()
+                .map(|(i, code)| of_module(i, code.trim()))
+                .collect(),
             // When the part of the module names no `kveds`, the codes of the kinds of activity that
             // the core resolved are used, the main one first, as if the part had named them.
-            for (i, c) in draft.activity_codes.iter().enumerate() {
-                codes.push((c.clone(), format!("{PATH}.kveds[{i}]")));
+            None if self.requested => self
+                .draft
+                .activity_codes
+                .iter()
+                .enumerate()
+                .map(|(i, code)| of_module(i, code))
+                .collect(),
+            None => Vec::new(),
+        };
+        if list.is_empty() {
+            list = self.activities_of_organization()?;
+        }
+        if list.is_empty() {
+            let main = self.organization.text_at(OrganizationData::F.kved)?;
+            if !main.trim().is_empty() {
+                list.push(Activity {
+                    code: main.trim().to_string(),
+                    path: "draft.organization.kved".to_string(),
+                });
             }
         }
-        if codes.is_empty()
-            && let Some(list) = org_part.get(ACTIVITIES).and_then(Value::as_array)
-        {
-            let mut main_first: Vec<(bool, usize, String)> = Vec::new();
-            for (i, r) in list.iter().enumerate() {
-                let Some(r) = r.as_object() else { continue };
-                // The draft names the kind of activity by its code.
-                let c = r.text_at(ActivityRow::F.kved)?.trim().to_string();
-                if !c.is_empty() {
-                    main_first.push((!r.flag_at(ActivityRow::F.main)?, i, c));
-                }
-            }
-            main_first.sort();
-            for (_, i, c) in main_first {
-                codes.push((c, format!("draft.organization.{ACTIVITIES}[{i}].kved")));
-            }
-        }
-        let org_kved = org_part
-            .text_at(OrganizationData::F.kved)?
-            .trim()
-            .to_string();
-        if codes.is_empty() && !org_kved.is_empty() {
-            codes.push((org_kved, "draft.organization.kved".to_string()));
-        }
-        let single = matches!(wanted, Wanted::Single(_));
-        if single && codes.is_empty() {
-            if !requested {
-                // An API caller without the module part: the organization is still created.
-                state.notice(Notice::new(FopNotice::SetupKvedMissing, "Податковий статус платника єдиного податку не створено: не вказано КВЕД. \
-                     Оформіть документ «Податковий статус» — без нього єдиний податок, військовий збір \
-                     і ЄСВ за себе не нараховуються").at(PATH));
-                return Error::check(e);
-            }
-            e.push(FieldError::new(
-                "draft.organization.kved",
-                "Вкажіть основний вид діяльності (КВЕД): дохід від діяльності, не зазначеної в реєстрі платників єдиного податку, оподатковується за ставкою 15 % (п. 293.4 ПКУ)",
-            ));
-        }
-        let mut rows: Vec<Row> = Vec::new();
-        let mut written = Vec::new();
-        for (c, path) in &codes {
-            let Some(class) = kved_class(&ctx.read(), c)? else {
-                e.push(FieldError::new(
-                    path.clone(),
-                    format!("Код КВЕД «{c}» відсутній у класифікаторі ДК 009:2010"),
-                ));
-                continue;
-            };
-            let kved = engine::typed::Ref::new(class.id);
-            // A КВЕД named twice is one row.
-            if written.contains(&kved) {
-                continue;
-            }
-            written.push(kved);
-            let mut r = Row::new();
-            r.write(KvedLine::F.kved, kved);
-            put_flag(&mut r, KvedLine::F.main, rows.is_empty());
-            rows.push(r);
-        }
-        Error::check(e)?;
-        doc.tables
-            .insert(TaxStatusTables::F.kveds.name().to_string(), rows);
+        Ok(list)
+    }
 
-        let saved = ctx.save_document(doc, true).map_err(remap)?;
-        state.documents.push(saved.id);
-        state.created.push(SetupCreated {
-            kind: "document".into(),
-            object_type: TAX_STATUS.into(),
-            id: saved.id.to_string(),
-            name: saved.number.clone(),
-        });
-        // Accounting starts after 1 January, so the income of the year before the start and the tax
-        // of the last declaration (п. 291.4, 296.3 ПКУ) come from «Вступні дані єдиного податку»,
-        // taken from the draft (`opening`) or entered after the wizard.
-        if single && !(draft.start.month() == 1 && draft.start.day() == 1) {
-            match &m.opening {
-                Some(v) => opening_data(ctx, draft, state, org, v)?,
-                None => state.notice(Notice::new(FopNotice::SetupOpeningMissing, format!(
-                        "Облік починається з {}: внесіть документ «Вступні дані єдиного податку» (Звітність → Вступні дані єдиного податку) — дохід з 1 січня за кварталами і ЄП та ВЗ з декларації за попередній звітний період. Без нього ліміт доходу й декларація наростаючим підсумком рахуються лише з {} (п. 291.4, 296.3 ПКУ)",
-                        draft.start.format("%d.%m.%Y"),
-                        draft.start.format("%d.%m.%Y")
-                    )).at(format!("{PATH}.opening"))),
+    /// The rows of `activities` of the organization that name a КВЕД, the main one first.
+    fn activities_of_organization(&self) -> Result<Vec<Activity>> {
+        let rows = self.organization.get(ACTIVITIES).and_then(Value::as_array);
+        let mut main_first: Vec<(bool, usize, String)> = Vec::new();
+        for (i, row) in rows.into_iter().flatten().enumerate() {
+            let Some(row) = row.as_object() else { continue };
+            // The draft names the kind of activity by its code.
+            let code = row.text_at(ActivityRow::F.kved)?.trim().to_string();
+            if !code.is_empty() {
+                main_first.push((!row.flag_at(ActivityRow::F.main)?, i, code));
             }
         }
+        main_first.sort();
+        Ok(main_first
+            .into_iter()
+            .map(|(_, i, code)| Activity {
+                code,
+                path: format!("draft.organization.{ACTIVITIES}[{i}].kved"),
+            })
+            .collect())
+    }
+
+    /// ПДФО of the general system is counted from the net income of the calendar year (ПКУ п. 177.2,
+    /// пп. 177.5.1), and the books of a ФОП that start after 1 January lack its first months: the
+    /// wizard says what to add by hand. A ФОП registered within the accounting had no income before.
+    fn general_mid_year(&self, state: &mut SetupState) {
+        let start = self.draft.start;
+        let from_new_year = start.month() == 1 && start.day() == 1;
+        let new_fop = self.part.registration_date.is_some_and(|on| {
+            module_sdk_ledger::tax_profile::begins_at_state_registration(on, start)
+        });
+        if from_new_year || new_fop {
+            return;
+        }
+
+        let from = module_sdk_ledger::kernel::format_date_ua(start);
+        state.notice(
+            Notice::new(
+                FopNotice::SetupGeneralMidYear,
+                format!(
+                    "Доходів і витрат з 1 січня до {from} програма не має: «Облік доходів і витрат», ПДФО і військовий збір рахуються лише з {from}. У річній декларації додайте доходи й витрати цих місяців і вже нараховані авансові внески (п. 177.2, пп. 177.5.1, 177.5.3 ПКУ)"
+                ),
+            )
+            .at("draft.accountingStartDate"),
+        );
+    }
+
+    /// Accounting starts after 1 January, so the income of the year before the start and the tax of
+    /// the last declaration (п. 291.4, 296.3 ПКУ) come from «Вступні дані єдиного податку», taken
+    /// from the draft (`opening`) or entered after the wizard.
+    fn opening(&self, ctx: &mut WriteCtx<'_>, state: &mut SetupState) -> Result<()> {
+        let start = self.draft.start;
+        if start.month() == 1 && start.day() == 1 {
+            return Ok(());
+        }
+        if let Some(opening) = &self.part.opening {
+            return opening_data(ctx, self.draft, state, opening);
+        }
+        let from = module_sdk_ledger::kernel::format_date_ua(start);
+        state.notice(Notice::new(FopNotice::SetupOpeningMissing, format!(
+                "Облік починається з {from}: внесіть документ «Вступні дані єдиного податку» (Звітність → Вступні дані єдиного податку) — дохід з 1 січня за кварталами і ЄП та ВЗ з декларації за попередній звітний період. Без нього ліміт доходу й декларація наростаючим підсумком рахуються лише з {from} (п. 291.4, 296.3 ПКУ)"
+            )).at(format!("{PATH}.opening")));
         Ok(())
     }
 }
 
+/// The rows «КВЕД» of the status, the first one is the main; a КВЕД named twice is one row.
+fn kved_rows(
+    ctx: &ReadCtx<'_>,
+    activities: &[Activity],
+    errors: &mut Vec<FieldError>,
+) -> Result<Vec<Row>> {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut written = Vec::new();
+    for Activity { code, path } in activities {
+        let Some(class) = kved_class(ctx, code)? else {
+            errors.push(FieldError::new(
+                path.clone(),
+                format!("Код КВЕД «{code}» відсутній у класифікаторі ДК 009:2010"),
+            ));
+            continue;
+        };
+        let kved = Ref::new(class.id);
+        if written.contains(&kved) {
+            continue;
+        }
+        written.push(kved);
+        let mut row = Row::new();
+        row.write(KvedLine::F.kved, kved);
+        put_flag(&mut row, KvedLine::F.main, rows.is_empty());
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// Saves and posts a document of the wizard and names it in «Підсумок»; `errors` moves the messages
+/// of the fields to the paths of the draft.
+fn save(
+    ctx: &mut WriteCtx<'_>,
+    state: &mut SetupState,
+    doc: Document,
+    errors: fn(Error) -> Error,
+) -> Result<Document> {
+    let saved = ctx.save_document(doc, true).map_err(errors)?;
+    state.documents.push(saved.id);
+    state.created.push(SetupCreated {
+        kind: "document".into(),
+        object_type: saved.doc_type.clone(),
+        id: saved.id.to_string(),
+        name: saved.number.clone(),
+    });
+    Ok(saved)
+}
+
 /// «Вступні дані єдиного податку» from `draft.modules.fop.opening`: `{quarters: [{quarter: "1",
-/// income, incomeExcess}], singleTax, militaryLevy, esvFrom, esvChecked, esvMonths: [{period:
-/// "2026-01", base, exempt}]}`, dated on the first day of accounting. Without `esvMonths` the
+/// income, incomeExcess}], singleTax, militaryLevy, startQuarterSingleTax, startQuarterMilitaryLevy,
+/// esvFrom, esvChecked, esvMonths: [{period: "2026-01", base, exempt}]}`, dated on the first day of
+/// accounting. Without `esvMonths` the
 /// document fills ЄСВ за себе for the months before the start with the minimum base and the wizard
 /// warns.
 fn opening_data(
     ctx: &mut WriteCtx<'_>,
     draft: &SetupDraft,
     state: &mut SetupState,
-    org: Id,
     o: &FopOpening,
 ) -> Result<()> {
-    let mut doc = Document::new(OPENING, org, draft.start);
+    let mut doc = Document::new(OPENING, state.org()?, draft.start);
     doc.comment = "Вступні дані єдиного податку (майстер «Нова організація»)".into();
     let oh = OpeningHeader::F;
     if let Some(a) = o.single_tax {
@@ -681,79 +832,35 @@ fn opening_data(
     if let Some(a) = o.military_levy {
         doc.header.write(oh.military_levy, a);
     }
-    let ql = OpeningQuarterLine::F;
-    let mut rows = Vec::new();
-    for q in &o.quarters {
-        let mut row = Row::new();
-        // The code is kept as given: `doc.save` checks it and reports its own message.
-        let code = q
-            .quarter
-            .as_ref()
-            .map(FopRateValue::text)
-            // saturate: a blank quarter code stays blank
-            .unwrap_or_default();
-        row.insert(ql.quarter.name().to_string(), Value::String(code));
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
-        row.write(ql.income, q.income.unwrap_or(Amount::ZERO));
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
-        row.write(ql.income_excess, q.income_excess.unwrap_or(Amount::ZERO));
-        rows.push(row);
+    if let Some(a) = o.start_quarter_single_tax {
+        doc.header.write(oh.start_quarter_single_tax, a);
     }
-    doc.tables
-        .insert(OpeningTables::F.quarters.name().to_string(), rows);
+    if let Some(a) = o.start_quarter_military_levy {
+        doc.header.write(oh.start_quarter_military_levy, a);
+    }
+    doc.tables.insert(
+        OpeningTables::F.quarters.name().to_string(),
+        o.quarters.iter().map(quarter_row).collect(),
+    );
     // ЄСВ за себе of the months before the start
     if let Some(d) = o.esv_from {
         doc.header.write(oh.esv_from, d);
     }
     put_flag(&mut doc.header, oh.esv_checked, o.esv_checked == Some(true));
-    let el = OpeningEsvLine::F;
-    let mut esv = Vec::new();
-    for month in &o.esv_months {
-        let mut row = Row::new();
-        if let Some(p) = month.period {
-            row.write(el.period, p);
-        }
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
-        row.write(el.base, month.base.unwrap_or(Amount::ZERO));
-        row.write(
-            el.exempt,
-            month
-                .exempt
-                .as_ref()
-                // saturate: a blank exemption from ЄСВ means no exemption (the default of the
-                // field)
-                .map_or(EsvExemption::NotExempt, |e| e.0),
-        );
-        esv.push(row);
+    doc.tables.insert(
+        OpeningTables::F.esv_months.name().to_string(),
+        o.esv_months.iter().map(esv_row).collect(),
+    );
+    let saved = save(ctx, state, doc, remap_opening)?;
+    if let Some(notice) = start_quarter_tax_missing(&ctx.read(), &saved)? {
+        state.notice(notice.at(format!(
+            "{PATH}.opening.{}",
+            oh.start_quarter_single_tax.name()
+        )));
     }
-    let given = !esv.is_empty();
-    doc.tables
-        .insert(OpeningTables::F.esv_months.name().to_string(), esv);
-    let saved = ctx.save_document(doc, true).map_err(|e| {
-        // Only the messages of the fields move to the paths of the draft.
-        let Error::Validation { messages } = e else {
-            return e;
-        };
-        Error::Validation {
-            messages: messages
-                .into_iter()
-                .map(|m| FieldError::new(format!("{PATH}.opening.{}", m.field), m.message))
-                .collect(),
-        }
-    })?;
-    state.documents.push(saved.id);
-    state.created.push(SetupCreated {
-        kind: "document".into(),
-        object_type: OPENING.into(),
-        id: saved.id.to_string(),
-        name: saved.number.clone(),
-    });
     let months = crate::documents::stored_rows(&saved, OpeningTables::F.esv_months);
     let checked = saved.header.read_or_default(oh.esv_checked)?;
-    if !given
+    if o.esv_months.is_empty()
         && !checked
         && let (Some(first), Some(last)) = (months.first(), months.last())
     {
@@ -772,6 +879,52 @@ fn opening_data(
     Ok(())
 }
 
+fn quarter_row(q: &FopOpeningQuarter) -> Row {
+    let f = OpeningQuarterLine::F;
+    let mut row = Row::new();
+    // The code is kept as given: `doc.save` checks it and reports its own message.
+    let code = q
+        .quarter
+        .as_ref()
+        .map_or_else(String::new, FopRateValue::text);
+    row.insert(f.quarter.name().to_string(), Value::String(code));
+    // saturate: a blank field of a draft counts as zero, as in the form and in the recalculation
+    row.write(f.income, q.income.unwrap_or(Amount::ZERO));
+    // saturate: a blank field of a draft counts as zero, as in the form and in the recalculation
+    row.write(f.income_excess, q.income_excess.unwrap_or(Amount::ZERO));
+    row
+}
+
+fn esv_row(month: &FopOpeningEsvMonth) -> Row {
+    let f = OpeningEsvLine::F;
+    let mut row = Row::new();
+    if let Some(p) = month.period {
+        row.write(f.period, p);
+    }
+    // saturate: a blank field of a draft counts as zero, as in the form and in the recalculation
+    row.write(f.base, month.base.unwrap_or(Amount::ZERO));
+    let exempt = month
+        .exempt
+        .as_ref()
+        // saturate: a blank exemption from ЄСВ means no exemption (the default of the field)
+        .map_or(EsvExemption::NotExempt, |e| e.0);
+    row.write(f.exempt, exempt);
+    row
+}
+
+/// The messages of the fields of «Вступні дані єдиного податку» at the paths of the draft.
+fn remap_opening(err: Error) -> Error {
+    let Error::Validation { messages } = err else {
+        return err;
+    };
+    Error::Validation {
+        messages: messages
+            .into_iter()
+            .map(|m| FieldError::new(format!("{PATH}.opening.{}", m.field), m.message))
+            .collect(),
+    }
+}
+
 /// The step `fop.own_funds` of `org.create`: the difference of the opening balances of a ФОП is not
 /// an error but the own funds of the entrepreneur. Закон № 996-XIV does not apply to an individual
 /// entrepreneur (ст. 2: юридичні особи, представництва іноземних суб'єктів). The technical ledger
@@ -785,7 +938,7 @@ fn opening_data(
 pub struct FopOwnFundsSetup;
 
 /// The account of the entrepreneur's own funds in the technical ledger.
-pub const OWN_FUNDS_ACCOUNT: &str = engine::acc::SHARE_CAPITAL.code();
+pub const OWN_FUNDS_ACCOUNT: &str = module_sdk_ledger::acc::SHARE_CAPITAL.code();
 
 impl SetupStep for FopOwnFundsSetup {
     fn code(&self) -> &str {
@@ -847,7 +1000,7 @@ mod tests {
     /// part describes the document in the document's own words (one source of the names).
     #[test]
     fn the_opening_of_the_part_names_the_fields_of_the_document() {
-        let schema = engine::usecase::inline_schema_of::<FopOpening>();
+        let schema = module_sdk_ledger::usecase::inline_schema_of::<FopOpening>();
         let keys = |s: &Value| -> Vec<String> {
             let mut k: Vec<String> = s["properties"]
                 .as_object()
@@ -860,6 +1013,8 @@ mod tests {
         let mut header: Vec<String> = [
             oh.single_tax.name(),
             oh.military_levy.name(),
+            oh.start_quarter_single_tax.name(),
+            oh.start_quarter_military_levy.name(),
             oh.esv_from.name(),
             oh.esv_checked.name(),
             OpeningTables::F.quarters.name(),
@@ -878,7 +1033,9 @@ mod tests {
                 .collect();
         quarter.sort();
         assert_eq!(
-            keys(&engine::usecase::inline_schema_of::<FopOpeningQuarter>()),
+            keys(&module_sdk_ledger::usecase::inline_schema_of::<
+                FopOpeningQuarter,
+            >()),
             quarter
         );
         let el = OpeningEsvLine::F;
@@ -888,7 +1045,9 @@ mod tests {
             .collect();
         month.sort();
         assert_eq!(
-            keys(&engine::usecase::inline_schema_of::<FopOpeningEsvMonth>()),
+            keys(&module_sdk_ledger::usecase::inline_schema_of::<
+                FopOpeningEsvMonth,
+            >()),
             month
         );
     }

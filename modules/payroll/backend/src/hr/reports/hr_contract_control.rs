@@ -3,11 +3,13 @@
 //! [`crate::hr::queries::probation`]), of temporary transfers and of civil-law and gig contracts.
 
 use chrono::NaiveDate;
-use engine::Severity;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams, ReportRowValues, TypedRow};
-use kernel::Days;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams, ReportRowValues, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::employee::{Employee, EmployeeTerms};
@@ -82,7 +84,7 @@ pub struct ContractLine {
 }
 
 /// A row of «Строки договорів і випробувань»: a deadline of one check.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct ContractControlRow {
     /// The name of the check ([`Check::label`]).
     #[column(label = "Перевірка")]
@@ -114,15 +116,14 @@ impl Report for ContractControl {
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: ContractControlParams = read_params(params)?;
         let (org, date) = (p.org.id(), p.date);
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
+        // saturate: the default horizon of the report is 30 days
         let days = p.days.map_or(30, Days::get).clamp(0, 3660);
         let mut result = ReportResult::new(
             "Строки договорів і випробувань",
             format!(
                 "на {}, на {} наперед",
                 fmt_date(date),
-                kernel::words::counted(days, ["день", "дні", "днів"])
+                words::counted(days, ["день", "дні", "днів"])
             ),
             ContractControlRow::columns(),
         );
@@ -147,109 +148,152 @@ impl Report for ContractControl {
 /// ordered by deadline, with the order that a row opens (a temporary transfer). The indicator
 /// «Строки договорів і випробувань» of «Кадри» reads the same rows with the horizon of the panel.
 pub fn rows(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate, days: i64) -> Result<Vec<ContractLine>> {
-    let org = *org;
-    let horizon = kernel::dates::add_days(date, days);
+    let horizon = dates::add_days(date, days);
     let mut rows: Vec<ContractLine> = Vec::new();
-    for emp in Employee::list(ctx, &org)? {
+    for emp in Employee::list(ctx, org)? {
         if emp.employment.is_contractor() {
             continue;
         }
-        let tl = Timeline::load(ctx, &org, &emp)?;
+        let tl = Timeline::load(ctx, org, &emp)?;
         if !tl.is_employed_on(date) {
             continue;
         }
-        let row = |check: Check, deadline: NaiveDate, tone: Severity, label: String| ContractLine {
+        let of = Deadlines {
+            ctx,
+            org,
+            emp: &emp,
+            date,
+            horizon,
+        };
+        rows.extend(of.contract()?);
+        rows.extend(of.probation(&tl)?);
+        of.temporary_transfers(&mut rows)?;
+    }
+    rows.extend(contract_ends(ctx, org, date, horizon)?);
+    rows.sort_by_key(|l| l.row.deadline);
+    Ok(rows)
+}
+
+/// The deadlines of one employee within `date..=horizon`.
+struct Deadlines<'a> {
+    ctx: &'a ReadCtx<'a>,
+    org: &'a Id,
+    emp: &'a Employee,
+    date: NaiveDate,
+    horizon: NaiveDate,
+}
+
+impl Deadlines<'_> {
+    fn line(
+        &self,
+        check: Check,
+        deadline: NaiveDate,
+        tone: Severity,
+        label: String,
+    ) -> ContractLine {
+        ContractLine {
             check,
             tone,
             row: ContractControlRow {
                 check_name: check.label().to_string(),
-                name: emp.name.clone(),
+                name: self.emp.name.clone(),
                 document: None,
                 deadline,
                 // A negative value means the deadline has passed.
-                days_left: Days::new((deadline - date).num_days()),
+                days_left: Days::new((deadline - self.date).num_days()),
                 state_name: tone.state_word().to_string(),
                 state_label: label,
             },
             order: None,
+        }
+    }
+
+    /// The end of a fixed-term contract, also one that has passed.
+    fn contract(&self) -> Result<Option<ContractLine>> {
+        let fields = (HrTermsRecord::F.contract_end, EmployeeTerms::F.contract_end);
+        let Some(end) = latest_hr(self.ctx, self.org, self.emp, fields, self.date)? else {
+            return Ok(None);
         };
-        let (rec, card) = (HrTermsRecord::F, EmployeeTerms::F);
-        let contract_end = latest_hr(ctx, &org, &emp, (rec.contract_end, card.contract_end), date)?;
-        if let Some(e) = contract_end {
-            if e < date {
-                // Not a violation: the contract «вважається продовженою на невизначений строк»
-                // (ч. 1 ст. 39-1 КЗпП), and the card is to be corrected. It is a warning, as on the
-                // tile of «Кадри».
-                rows.push(row(
-                    Check::ContractExpired,
-                    e,
-                    Severity::Warning,
-                    format!(
-                        "строковий договір закінчився {}, працівник працює далі: дія договору вважається продовженою на невизначений строк (ч. 1 ст. 39-1 КЗпП) — уточніть вид договору в картці",
-                        fmt_date(e)
-                    ),
-                ));
-            } else if e <= horizon {
-                rows.push(row(
-                    Check::ContractEnd,
-                    e,
-                    Severity::Warning,
-                    format!(
-                        "строковий договір закінчується {}: звільнення за п. 2 ст. 36 КЗпП або продовження",
-                        fmt_date(e)
-                    ),
-                ));
-            }
+        if end < self.date {
+            // Not a violation: the contract «вважається продовженою на невизначений строк» (ч. 1
+            // ст. 39-1 КЗпП), and the card is to be corrected. It is a warning, as on the tile of
+            // «Кадри».
+            return Ok(Some(self.line(
+                Check::ContractExpired,
+                end,
+                Severity::Warning,
+                format!(
+                    "строковий договір закінчився {}, працівник працює далі: дія договору вважається продовженою на невизначений строк (ч. 1 ст. 39-1 КЗпП) — уточніть вид договору в картці",
+                    fmt_date(end)
+                ),
+            )));
         }
-        if let Some(order_end) = latest_hr(
-            ctx,
-            &org,
-            &emp,
-            (rec.probation_end, card.probation_end),
-            date,
-        )? {
-            // ч. 3 ст. 27 КЗпП: the days the employee did not work are not in the term
-            let start = tl.employment_start(date);
-            // Only the absences of the employee on probation (through the party index): the panel
-            // does not read the absences of the whole organization.
-            let absences = Absences::load_of(ctx, &org, &[emp.id], None)?;
-            let (pe, moved) = probation_end(ctx, &absences, &emp.id, start, order_end)?;
-            if pe >= date && pe <= horizon {
-                let moved_text = if moved > 0 {
-                    format!(
-                        " (за наказом — {}; продовжено на {}, коли працівник фактично не працював: ч. 3 ст. 27 КЗпП)",
-                        fmt_date(order_end),
-                        kernel::words::counted(
-                            moved,
-                            ["календарний день", "календарні дні", "календарних днів"]
-                        )
-                    )
-                } else {
-                    String::new()
-                };
-                rows.push(row(
-                    Check::ProbationEnd,
-                    pe,
-                    Severity::Info,
-                    format!(
-                        "випробування закінчується {}{moved_text}: якщо працівник працює далі, він вважається таким, що витримав випробування (ст. 28 КЗпП)",
-                        fmt_date(pe)
-                    ),
-                ));
-            }
+        Ok((end <= self.horizon).then(|| {
+            self.line(
+                Check::ContractEnd,
+                end,
+                Severity::Warning,
+                format!(
+                    "строковий договір закінчується {}: звільнення за п. 2 ст. 36 КЗпП або продовження",
+                    fmt_date(end)
+                ),
+            )
+        }))
+    }
+
+    /// The end of the probation, moved by the days the employee did not work (ч. 3 ст. 27 КЗпП).
+    fn probation(&self, tl: &Timeline) -> Result<Option<ContractLine>> {
+        let (ctx, org, emp) = (self.ctx, self.org, self.emp);
+        let fields = (
+            HrTermsRecord::F.probation_end,
+            EmployeeTerms::F.probation_end,
+        );
+        let Some(order_end) = latest_hr(ctx, org, emp, fields, self.date)? else {
+            return Ok(None);
+        };
+        // Only the absences of the employee on probation (through the party index): the panel does
+        // not read the absences of the whole organization.
+        let absences = Absences::load_of(ctx, org, &[emp.id], None)?;
+        let start = tl.employment_start(self.date);
+        let (end, moved) = probation_end(ctx, &absences, &emp.id, start, order_end)?;
+        if end < self.date || end > self.horizon {
+            return Ok(None);
         }
-        // The return from a temporary transfer: the record `returnOfTemp` of `hr.transfer`.
-        for r in ctx.info_history(HR_REGISTER, Some(&org), &[&emp.id.to_string()])? {
+        let moved_text = if moved > 0 {
+            format!(
+                " (за наказом — {}; продовжено на {}, коли працівник фактично не працював: ч. 3 ст. 27 КЗпП)",
+                fmt_date(order_end),
+                words::counted(
+                    moved,
+                    ["календарний день", "календарні дні", "календарних днів"]
+                )
+            )
+        } else {
+            String::new()
+        };
+        Ok(Some(self.line(
+            Check::ProbationEnd,
+            end,
+            Severity::Info,
+            format!(
+                "випробування закінчується {}{moved_text}: якщо працівник працює далі, він вважається таким, що витримав випробування (ст. 28 КЗпП)",
+                fmt_date(end)
+            ),
+        )))
+    }
+
+    /// The return from a temporary transfer: the record `returnOfTemp` of `hr.transfer`.
+    fn temporary_transfers(&self, rows: &mut Vec<ContractLine>) -> Result<()> {
+        let ctx = self.ctx;
+        for r in ctx.info_history(HR_REGISTER, Some(self.org), &[&self.emp.id.to_string()])? {
             if r.value.get("returnOfTemp").is_none() {
                 continue;
             }
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            let end = r.period.pred_opt().unwrap_or(r.period);
-            if end < date || end > horizon {
+            let end = dates::prev_day(r.period);
+            if end < self.date || end > self.horizon {
                 continue;
             }
-            let mut line = row(
+            let mut line = self.line(
                 Check::TempTransferEnd,
                 end,
                 Severity::Info,
@@ -259,17 +303,16 @@ pub fn rows(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate, days: i64) -> Result<V
                     fmt_date(r.period)
                 ),
             );
-            // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-            // nothing to the books
-            let order = r.recorder.and_then(|id| ctx.document(&id).ok());
+            let order = match r.recorder {
+                Some(id) => ctx.document_opt(&id)?,
+                None => None,
+            };
             line.row.document = order.as_ref().map(order_text);
             line.order = order.map(|d| d.id);
             rows.push(line);
         }
+        Ok(())
     }
-    rows.extend(contract_ends(ctx, &org, date, horizon)?);
-    rows.sort_by_key(|l| l.row.deadline);
-    Ok(rows)
 }
 
 /// The civil-law and gig contracts (`payroll.gph_contract`) whose term «Строк по» ends within
@@ -328,5 +371,6 @@ fn contract_ends(
             order: None,
         });
     }
+
     Ok(out)
 }

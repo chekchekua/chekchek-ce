@@ -22,26 +22,26 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::links::Returns;
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::links::Returns;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, FieldSet, FromBasis, Kind, Link, NoTables, Ref,
     Remainder, Taken, TypedRow,
 };
-use engine::vat::VatEvent;
+use module_sdk_ledger::vat::VatEvent;
 
 use super::retail_agent_payment::AGENT_CONTRACTS;
 use super::retail_delivery_handover::{HandoverHeader, RetailDeliveryHandover, goods_lines};
 use super::retail_delivery_report::{posted_handover, taken_by};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Повернення від служби доставки».
     pub RetailDeliveryReturn = "retail.delivery_return"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailDeliveryReturn => header = DeliveryReturnHeader, tables = NoTables, totals = DeliveryReturnTotals
 );
 
@@ -53,13 +53,13 @@ pub const RETAIL_DELIVERY_RETURN: &str = RetailDeliveryReturn::CODE;
 pub struct DeliveryReturnHeader {
     #[field(
         label = "Служба доставки",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
         party(role = crate::model::roles::CARRIER, extra)
     )]
     pub delivery_service: Ref<Counterparty>,
     #[field(
         label = "Договір зі службою доставки",
-        ctor = engine::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
     )]
     pub delivery_service_contract: Ref<Contract>,
     /// The parcel's handover. It is the document's base: the VAT module adjusts the tax invoice of
@@ -79,7 +79,7 @@ pub struct DeliveryReturnHeader {
 }
 
 /// The totals (`fill`).
-#[derive(engine::typed::DocTotals, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::DocTotals, Debug, Clone, PartialEq)]
 pub struct DeliveryReturnTotals {
     #[field(no_meta)]
     pub vat: Option<Amount>,
@@ -97,10 +97,10 @@ impl DocumentType for RetailDeliveryReturnType {
             "Повернення від служби доставки",
         )
         .total_labels(&[
-            engine::meta::total_labels::VAT,
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::VAT,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[StockRecord::CODE, engine::vat::VAT_EVENTS])
+        .moves(&[StockRecord::CODE, module_sdk_ledger::vat::VAT_EVENTS])
         .number_prefix("ПВД-")
         .printable()
         .based_on_type::<RetailDeliveryHandover>()
@@ -109,11 +109,15 @@ impl DocumentType for RetailDeliveryReturnType {
         ))
         .base_side_none("the handover fills the service, the field «Передача службі доставки» and the warehouse; that field is what the accounting reads")
         // The goods return from the deal of the handover they were handed over by.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
         .header_of::<DeliveryReturnHeader>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = DeliveryReturnHeader::read_draft(&doc.header).value;
@@ -147,8 +151,7 @@ impl DocumentType for RetailDeliveryReturnType {
             )
         })?;
         let hh = HandoverHeader::read(&hd.header)?;
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
+        // saturate: without another warehouse, the goods return to the one they were sent from
         let back = h.return_warehouse.unwrap_or(hh.warehouse);
         let stock = StockAccounts::for_posting(ctx)?;
         let chart = ctx.chart()?;
@@ -174,8 +177,9 @@ impl DocumentType for RetailDeliveryReturnType {
         }
         // Under п. 192.1 ПКУ the return recalculates the consideration of the handover's supply.
         if ctx.is_vat_payer(&doc.org, doc.date)? {
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-            let mut by_rate: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+            let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
+            let mut by_rate: BTreeMap<module_sdk_ledger::vat::VatRate, (Amount, Amount)> =
+                BTreeMap::new();
             for l in &lines {
                 let e = by_rate.entry(l.rate).or_default();
                 e.0 += l.gross;
@@ -186,11 +190,11 @@ impl DocumentType for RetailDeliveryReturnType {
                     continue;
                 }
                 set.movement(
-                    VatEvent::new(engine::vat::OUT, "RETURN")
+                    VatEvent::new(module_sdk_ledger::vat::OUT, "RETURN")
                         .party(hh.counterparty.id(), hh.contract.id())
                         .amounts(g, v)
                         .rate(&rates, rate.code())
-                        .attrs(engine::vat::attrs::VatEventAttrs {
+                        .attrs(module_sdk_ledger::vat::attrs::VatEventAttrs {
                             vat_rate: Some(rate),
                             ..Default::default()
                         })
@@ -260,7 +264,7 @@ impl FromBasis<RetailDeliveryHandover> for RetailDeliveryReturn {
     fn from_basis(
         basis: &DocDraft<RetailDeliveryHandover>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = DeliveryReturnHeader::F;
@@ -279,7 +283,7 @@ impl FromBasis<RetailDeliveryHandover> for RetailDeliveryReturn {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailDeliveryReturnType)
         .place(crate::model::MODULE, 87)
         .moves_stock()

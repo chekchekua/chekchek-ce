@@ -12,15 +12,16 @@
 //! of the debt paid as `paid` hryvnias closes `paid / rate of the payment` of the currency, so its
 //! difference is `paid × (1 − rate of the shipment / rate of the payment)`.
 
-use engine::accounting::catalogs::IncomeItem;
-use engine::kinds::{Contract, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::{FieldId, FieldSet, Kind, TypedRow};
-use kernel::{Currency, Exact};
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use super::lines::{Cutoff, LineState, adjustments_of, line_states};
 use super::model::SalesAdjustmentHeader;
 use super::{GOODS, SERVICES};
+use crate::documents::common::equivalent::{Rates, currency_of, rate};
 use crate::documents::common::{TradeHeader, compute_lines, doc_vat_mode, effective_rate};
 use crate::setup::seed::{EQUIVALENT_GAIN_ITEM, EQUIVALENT_LOSS_ITEM};
 
@@ -29,98 +30,34 @@ pub(super) fn is_difference(header: &Row) -> Result<bool> {
     header.read_or_default(SalesAdjustmentHeader::F.equivalent_difference)
 }
 
-/// The currency of the equivalent of the price in the contract of the sale («Валюта еквівалента
-/// ціни»; `None`: the price of the contract is no equivalent).
-fn currency_of(ctx: &dyn engine::BoundedReads, sale: &Document) -> Result<Option<Currency>> {
-    let Some(contract) = sale.header.read(TradeHeader::F.contract)? else {
-        return Ok(None);
-    };
-    let Some(card) = ctx.catalog_item_opt(&contract.id())? else {
-        return Ok(None);
-    };
-    if card.catalog_type != <Contract as Kind>::CODE {
-        return Ok(None);
-    }
-    let field = <engine::core_catalogs::ContractData as FieldSet>::F.price_currency;
-    card.data
-        .read(field)?
-        .map(|currency| engine::fx::currency(ctx, Some(currency.id())))
-        .transpose()
-}
-
-/// The rates the price is recalculated by: of the shipment and of the payment.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Rates {
-    shipment: Rate,
-    payment: Rate,
-}
-
-impl Rates {
-    /// The rate of the payment is higher: the buyer pays more than was shipped for.
-    pub(super) fn raises(self) -> bool {
-        self.payment > self.shipment
-    }
-
-    /// The price after / the price before: of the whole debt, or of a debt of `total` hryvnias
-    /// `paid` of which are paid.
-    fn factor(self, paid: Option<Amount>, total: Amount) -> Option<Exact> {
-        let (shipment, payment) = (
-            Exact::new(self.shipment.decimal()),
-            Exact::new(self.payment.decimal()),
-        );
-        let Some(paid) = paid else {
-            return payment.checked_div(shipment);
-        };
-        // What was paid less what the same currency was shipped for.
-        let (paid, total) = (Exact::from(paid), Exact::from(total));
-        let difference = paid - paid * shipment.checked_div(payment)?;
-        (total + difference).checked_div(total)
-    }
-}
-
 /// The rates of the difference: those of the header, else the rates of the NBU on the dates of the
 /// sale and of the adjustment. An error names the field that lacks a rate.
 pub(super) fn rates(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     header: &Row,
     sale: &Document,
     date: Date,
 ) -> Result<std::result::Result<Rates, FieldError>> {
     let h = SalesAdjustmentHeader::F;
-    let Some(currency) = currency_of(ctx, sale)? else {
+    let Some(currency) = currency_of(ctx, sale.header.read(TradeHeader::F.contract)?)? else {
         return Ok(Err(h.equivalent_difference.error(
             "У договорі реалізації не вказано «Валюта еквівалента ціни»: різницю курсу визначають лише за договором у гривні з ціною в еквіваленті валюти",
         )));
     };
-    let rate_of = |field: FieldId<Rate, SalesAdjustmentHeader>, on: Date| -> Result<_> {
-        if let Some(rate) = header.read(field)? {
-            return Ok(if rate.is_positive() {
-                Ok(rate)
-            } else {
-                Err(field.error("Курс має бути більший за нуль"))
-            });
-        }
-        Ok(engine::fx::rate_on(ctx, currency.as_str(), on)?
-            .map(|r| r.rate)
-            .ok_or_else(|| {
-                field.error(format!(
-                    "Немає курсу НБУ {} на {}: завантажте курси або вкажіть курс за договором",
-                    currency.as_str(),
-                    engine::format::date(on)
-                ))
-            }))
-    };
-    let shipment = match rate_of(h.equivalent_rate_shipment, sale.date)? {
+    let supply = match rate(ctx, header, h.equivalent_rate_shipment, currency, sale.date)? {
         Ok(rate) => rate,
         Err(e) => return Ok(Err(e)),
     };
-    Ok(rate_of(h.equivalent_rate_payment, date)?.map(|payment| Rates { shipment, payment }))
+    Ok(
+        rate(ctx, header, h.equivalent_rate_payment, currency, date)?
+            .map(|payment| Rates { supply, payment }),
+    )
 }
 
 /// The price after of a row whose state before is `state` (`None` — the rates are not known yet:
 /// the price stays, the posting names the field).
 pub(super) fn price_after(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     header: &Row,
     sale: &Document,
     view: &Document,
@@ -143,7 +80,11 @@ pub(super) fn price_after(
 }
 
 /// The amount of the sale with VAT before the adjustment `view`.
-fn debt_before(ctx: &dyn engine::BoundedReads, sale: &Document, view: &Document) -> Result<Amount> {
+fn debt_before(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    sale: &Document,
+    view: &Document,
+) -> Result<Amount> {
     let mode = doc_vat_mode(ctx, sale)?;
     let states = line_states(ctx, sale, Cutoff::before(view))?;
     let mut rows = Vec::new();
@@ -156,7 +97,7 @@ fn debt_before(ctx: &dyn engine::BoundedReads, sale: &Document, view: &Document)
     }
     let lines: Vec<(Qty, Price, &str)> =
         rows.iter().map(|(q, p, r)| (*q, *p, r.as_str())).collect();
-    let vat_rates = engine::vat::VatRates::on(ctx, view.date)?;
+    let vat_rates = module_sdk_ledger::vat::VatRates::on(ctx, view.date)?;
     Ok(compute_lines(&vat_rates, &lines, mode)
         .iter()
         .map(|l| l.total)
@@ -167,7 +108,7 @@ fn debt_before(ctx: &dyn engine::BoundedReads, sale: &Document, view: &Document)
 /// rates, the paid amount (positive; named when an earlier payment was recalculated already — the
 /// rates of the whole debt would count it twice).
 pub(super) fn check(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     sale: &Document,
     errors: &mut Vec<FieldError>,
@@ -194,7 +135,7 @@ pub(super) fn check(
                     errors.push(h.equivalent_paid.error(format!(
                         "Різницю за частиною оплати вже враховано ({} від {}): вкажіть суму цієї оплати",
                         earlier.number,
-                        engine::format::date(earlier.date)
+                        module_sdk_ledger::format::date(earlier.date)
                     )));
                     break;
                 }
@@ -205,19 +146,23 @@ pub(super) fn check(
 }
 
 /// The account of the difference and its subconto: 719 of a gain, 949 of a loss.
-pub(super) fn gain(ctx: &PostingCtx<'_>) -> Result<(engine::typed::Account, (&'static str, Id))> {
+pub(super) fn gain(
+    ctx: &PostingCtx<'_>,
+) -> Result<(module_sdk_ledger::typed::Account, (&'static str, Id))> {
     let item = ctx.require_catalog_by_code(IncomeItem::CODE, EQUIVALENT_GAIN_ITEM)?;
     Ok((
-        engine::acc::OTHER_OPERATING_INCOME_ITEMS.account(),
+        module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.account(),
         (IncomeItem::CODE, item.id),
     ))
 }
 
 /// See [`gain`].
-pub(super) fn loss(ctx: &PostingCtx<'_>) -> Result<(engine::typed::Account, (&'static str, Id))> {
+pub(super) fn loss(
+    ctx: &PostingCtx<'_>,
+) -> Result<(module_sdk_ledger::typed::Account, (&'static str, Id))> {
     let item = ctx.require_catalog_by_code(ExpenseItem::CODE, EQUIVALENT_LOSS_ITEM)?;
     Ok((
-        engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+        module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
         (ExpenseItem::CODE, item.id),
     ))
 }
@@ -228,7 +173,10 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn rates(shipment: Rate, payment: Rate) -> Rates {
-        Rates { shipment, payment }
+        Rates {
+            supply: shipment,
+            payment,
+        }
     }
 
     #[test]

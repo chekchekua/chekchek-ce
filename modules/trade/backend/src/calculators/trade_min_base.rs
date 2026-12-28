@@ -16,23 +16,25 @@
 //!
 //! * Dt 949 «Інші витрати операційної діяльності» (expense item «ПДВ на різницю між ціною придбання
 //!   і ціною продажу») Ct 641 «Розрахунки за податками» (ПДВ): the VAT on the difference, a
-//!   liability of the supply (`engine::vat::liability`) that is not charged to the buyer;
+//!   liability of the supply (`module_sdk_ledger::vat::liability`) that is not charged to the
+//!   buyer;
 //! * a `vat_events` movement `direction = out`, `event = min_base` with `amountWithVat` = base
 //!   difference + VAT, `vatAmount`, `rateBp`, `attrs = {vatRate, docType, base}`: the event of the
 //!   reason-15 tax invoice that `mod-vat` draws up (it books nothing, since the liability is on 641
 //!   already).
 //!
 //! Self-made products (`item.kind = product`) are compared with their ordinary price
-//! (`engine::vat::min_base::comparison_base`), not with the cost. Services are compared with the
-//! latest purchase price of the service on the date of the sale. Purchases and sales of services
-//! write [`SERVICES_REGISTER`], which the calculator watches too, so a purchase entered, changed,
-//! redated or unposted after the sale re-evaluates the sale (the entries depend only on the
-//! documents and their dates). A return from the buyer reverses the share of the returned goods
+//! (`module_sdk_ledger::vat::min_base::comparison_base`), not with the cost. Services are compared
+//! with the purchase price of the receipt the row names, otherwise with the latest one on the date
+//! of the sale. Purchases and sales of
+//! services write [`SERVICES_REGISTER`], which the calculator watches too, so a purchase entered,
+//! changed, redated or unposted after the sale re-evaluates the sale (the entries depend only on
+//! the documents and their dates). A return from the buyer reverses the share of the returned goods
 //! ([`crate::documents::customer_return::min_base::book`] with the sign −1).
 //!
 //! The rules of the comparison, the liabilities of a document's goods and their booking belong to
-//! the core service `engine::vat::min_base` (the transfers on commission use it too); this
-//! calculator adds the services of a sale.
+//! the core service `module_sdk_ledger::vat::min_base` (the transfers on commission use it too);
+//! this calculator adds the services of a sale.
 //!
 //! Lines without VAT (`0_export`, `0_domestic`, `exempt`), lines with an exemption of п. 188.1
 //! chosen in the row (`minBaseExempt`) and organizations that are not VAT payers are skipped. The
@@ -41,14 +43,20 @@
 use std::collections::BTreeSet;
 
 use crate::documents::common::TradeHeader;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::vat::min_base::{self, ByRate, MinBaseLine, line_liability};
+use module_sdk_ledger::kernel::{Exact, Rounding};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::{
+    min_base,
+    min_base::{ByRate, MinBaseLine, line_liability},
+};
 
+use crate::documents::PurchaseReceipt;
 use crate::documents::codes::SALES_INVOICE;
 use crate::documents::model::FreeServicePurpose;
-use engine::kinds::Item;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::typed::{Link, Ref, RegisterRecord};
 
 use crate::registers::trade_services::{
     SERVICES_REGISTER, ServiceMove, ServiceSaleData, ServiceSide,
@@ -59,15 +67,33 @@ pub const CODE: &str = "trade.min_base";
 /// `event` of the `vat_events` movement (of the core service).
 pub const EVENT: &str = min_base::EVENT;
 
-/// The latest purchase price without VAT (UAH per unit) of a service bought on or before `date`.
-/// The program takes the last posted purchase of the same service up to the supply; the link of a
-/// resold service to its act is «(перевірити)».
-fn service_purchase_price(
-    ctx: &ReadCtx<'_>,
+/// A purchase of a service: its receipt, the quantity and the amount without VAT, UAH.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ServicePurchase {
+    pub receipt: Id,
+    qty: Qty,
+    amount: Amount,
+}
+
+impl ServicePurchase {
+    pub fn qty(&self) -> Qty {
+        self.qty
+    }
+
+    /// The price without VAT, UAH per unit.
+    pub fn unit(&self) -> Exact {
+        Exact::new(self.amount.decimal() / self.qty.decimal())
+    }
+}
+
+/// The purchases of the service `item` on or before `date`, the latest first; within one document
+/// its lines in their order.
+pub(crate) fn service_purchases(
+    ctx: &dyn PostingReads,
     org: &Id,
     item: Ref<Item>,
     date: Date,
-) -> Result<Option<Decimal>> {
+) -> Result<Vec<ServicePurchase>> {
     let f = ServiceMove::F;
     let q = MovementQuery::new(SERVICES_REGISTER, *org)
         .filter(
@@ -76,13 +102,60 @@ fn service_purchase_price(
                 .dim(f.side, &ServiceSide::Purchase),
         )
         .through(MomentBound::end_of_day(date));
-    // The latest moment wins; within one document its first line of the service.
-    let latest = ctx
-        .movements_of::<ServiceMove>(q)?
-        .into_iter()
-        .filter(|(_, r)| r.qty.is_positive())
-        .min_by_key(|(m, _)| (std::cmp::Reverse(m.moment), m.line_no));
-    Ok(latest.map(|(_, r)| r.amount.decimal() / r.qty.decimal()))
+    let mut found = Vec::new();
+    for m in ctx.movements(&q)? {
+        let r = ServiceMove::from_movement(&m)?;
+        if r.qty.is_positive() {
+            let purchase = ServicePurchase {
+                receipt: m.recorder_id,
+                qty: r.qty,
+                amount: r.amount,
+            };
+            found.push((m.moment, m.line_no, purchase));
+        }
+    }
+    found.sort_by_key(|(moment, line, _)| (std::cmp::Reverse(*moment), *line));
+    Ok(found.into_iter().map(|(_, _, p)| p).collect())
+}
+
+/// How much of the service `item` the other sales of the organization of `doc` name the receipt `act`
+/// for.
+pub(crate) fn resold_by(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+    item: Ref<Item>,
+    act: &Link<Mentions, PurchaseReceipt>,
+) -> Result<Qty> {
+    let f = ServiceMove::F;
+    let q = MovementQuery::new(SERVICES_REGISTER, doc.org).filter(
+        DimFilter::new()
+            .dim(f.item, &item)
+            .dim(f.side, &ServiceSide::Sale),
+    );
+    let mut sold = Qty::ZERO;
+    for m in ctx.movements(&q)? {
+        if m.recorder_id != doc.id
+            && ServiceSaleData::of(m.attrs.as_ref())?.purchase == Some(act.id())
+        {
+            sold += ServiceMove::from_movement(&m)?.qty;
+        }
+    }
+    Ok(sold)
+}
+
+/// The purchase price without VAT (UAH per unit) of a service resold on `date`: of the receipt the
+/// row names («таких товарів/послуг», п. 188.1 ПКУ), otherwise of its latest purchase. A named
+/// receipt that is no longer posted gives the latest one too.
+fn service_purchase_price(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    item: Ref<Item>,
+    date: Date,
+    sale: &ServiceSaleData,
+) -> Result<Option<Exact>> {
+    let purchases = service_purchases(ctx, org, item, date)?;
+    let named = purchases.iter().find(|p| Some(p.receipt) == sale.purchase);
+    Ok(named.or(purchases.first()).map(ServicePurchase::unit))
 }
 
 /// Adds the minimum-base liabilities of the services of a sale (п. 188.1 ПКУ: «товарів/ послуг») to
@@ -94,7 +167,7 @@ fn services_liability(
     by_rate: &mut ByRate,
     promotion: &mut ByRate,
 ) -> Result<()> {
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     for m in ctx.recorder_movements(&doc.id)? {
         if m.register != SERVICES_REGISTER {
             continue;
@@ -103,10 +176,10 @@ fn services_liability(
         if r.side != ServiceSide::Sale {
             continue;
         }
-        let Some(unit) = service_purchase_price(ctx, &doc.org, r.item, doc.date)? else {
+        let data = ServiceSaleData::of(m.attrs.as_ref())?;
+        let Some(unit) = service_purchase_price(ctx, &doc.org, r.item, doc.date, &data)? else {
             continue;
         };
-        let data = ServiceSaleData::of(m.attrs.as_ref())?;
         // A free service promoting sales: selling expenses (93).
         let purpose = data.purpose()?;
         // A line without a rate of the law bears no liabilities on the difference.
@@ -118,7 +191,7 @@ fn services_liability(
             rate,
             exempt: data.exempt,
         };
-        let bought = Amount::new(unit * r.qty.decimal());
+        let bought = (unit * Exact::from(r.qty)).round(Rounding::Kopeck);
         if let Some((base, vat)) = line_liability(&rates, &line, bought) {
             let to = match purpose {
                 Some(FreeServicePurpose::SalesPromotion) => &mut *promotion,
@@ -140,8 +213,8 @@ impl Calculator for MinBaseCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &["accounting_policy", "tax_status"],
             cards: &["item", "organization"],
             posted_cards: &["expense_item", "tax", "vat_balance_kind"],
@@ -167,10 +240,10 @@ impl Calculator for MinBaseCalculator {
             registers: &["vat_events"],
             accounts: const {
                 &[
-                    engine::acc::TAXES.code(),
-                    engine::acc::TAX_LIABILITIES.code(),
-                    engine::acc::SELLING_EXPENSES.code(),
-                    engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
+                    module_sdk_ledger::acc::TAXES.code(),
+                    module_sdk_ledger::acc::TAX_LIABILITIES.code(),
+                    module_sdk_ledger::acc::SELLING_EXPENSES.code(),
+                    module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
                 ]
             },
             ..Writes::NOTHING
@@ -194,7 +267,7 @@ impl Calculator for MinBaseCalculator {
             // rather than leaving a service out of the minimum base (п. 188.1 ПКУ).
             if let Some(item) = key.dim(0)
                 && services.insert(item.to_string())
-                && let Some(item) = engine::stored_id(
+                && let Some(item) = module_sdk_ledger::stored_id(
                     Some(item),
                     &format!("вимір «{}» регістру послуг", ServiceMove::F.item.label()),
                 )?
@@ -261,8 +334,8 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
         &read,
         &mut set,
         &by_rate,
-        engine::typed::Ref::new(cp),
-        engine::typed::Ref::new(contract),
+        module_sdk_ledger::typed::Ref::new(cp),
+        module_sdk_ledger::typed::Ref::new(contract),
         1,
         &doc,
         None,
@@ -272,14 +345,14 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
             &read,
             &mut set,
             c,
-            engine::typed::Ref::new(cp),
-            engine::typed::Ref::new(contract),
+            module_sdk_ledger::typed::Ref::new(cp),
+            module_sdk_ledger::typed::Ref::new(contract),
             &doc,
         )?;
     }
     if !promotion.is_empty() {
         let item = read.require_catalog_by_code(
-            <engine::kinds::ExpenseItem as engine::typed::Kind>::CODE,
+            <module_sdk_ledger::kinds::ExpenseItem as module_sdk_ledger::typed::Kind>::CODE,
             crate::setup::seed::FREE_SERVICE_PROMOTION_ITEM,
         )?;
         min_base::book_with(

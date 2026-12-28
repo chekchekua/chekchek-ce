@@ -4,11 +4,14 @@
 //! the payments (principal, interest, total, the principal left), the totals and the principal in
 //! words, the accountants who drew up and checked it, and their signatures.
 
-use engine::prelude::*;
-use engine::typed::{Currencies, FieldSet};
-use kernel::{CurAmount, Currency};
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Currencies, FieldSet};
 use serde::Serialize;
 
 use crate::documents::finance_schedule::{SCHEDULE_DOC, ScheduleHeader, ScheduleTables};

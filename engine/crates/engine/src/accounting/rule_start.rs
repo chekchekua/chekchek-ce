@@ -9,21 +9,27 @@
 //! that is *fixed*: closed, locked or filed. The former rule keeps acting through that day, the
 //! new one from the next.
 //!
-//! * [`ChangedRule`] names the rule; the module that owns the rule registers a seeder that calls
-//!   [`adopt`] (a seeder runs once per database, and a new database has no organization yet, so it
-//!   gets no record).
+//! * [`ChangedRule`] names the rule, what it changes and the reports its periods are given in; the
+//!   module that owns the rule registers it with [`changed`], which adds a seeder that records the
+//!   start (a seeder runs once per database, and a new database has no organization yet, so it gets
+//!   no record).
 //! * The code of the rule asks [`fixed_through`] and keeps the former behaviour for what is dated
 //!   on or before that day.
 //! * The record is valid from the first day of the new rule, so the calculators that declare the
 //!   register ([`crate::calc::Reads::info`]) replay their open days by the new rule at the end of
 //!   the opening ([`crate::App::init`]).
 
+use std::collections::BTreeMap;
+
 use chrono::NaiveDate;
 use kernel::{Id, dates};
 
 use crate::DimFormat;
+use crate::accounting::closing::hooks::{FiledReports, GivenReport};
+use crate::app::{BuildView, Contribution, Many, ModuleBuilder, Point, Seed};
 use crate::ctx::{ReadCtx, WriteCtx};
 use crate::error::Result;
+use crate::platform::declare::{Check, Findings};
 use crate::posting::BoundedReads;
 use crate::typed::{InfoRecordValue, RegisterRecord};
 
@@ -35,6 +41,107 @@ pub const RULE_START: &str = "rule_start";
 pub struct ChangedRule {
     /// The code in the namespace of the module (`vat.price_decrease_line_15`).
     pub code: &'static str,
+    /// What the program does by the rule, in the words of the accountant: the rest of a sentence
+    /// that starts with the month it would act in.
+    pub change: &'static str,
+    /// The reports made from what the rule changes: the periods given in them keep the former rule.
+    pub given_in: &'static [GivenIn],
+}
+
+/// The reports made from what a changed rule changes. The module that keeps the reports knows the
+/// forms of every kind ([`FiledReports::given`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GivenIn {
+    /// The reports of the financial result: the profit tax return, the financial statements.
+    Result,
+    /// The VAT return.
+    VatReturn,
+    /// The calculation of the ПДФО, the military levy and the ЄСВ.
+    TaxCalculation,
+    /// The form of this code.
+    Form(&'static str),
+}
+
+/// The rules changed by the releases, each contributed by the module that owns it ([`changed`]).
+pub struct ChangedRules;
+
+// surface: the point ChangedRules — the rules changed by the releases (`Many`)
+impl Point for ChangedRules {
+    type Item = ChangedRule;
+    type Arity = Many;
+    const NAME: &'static str = "changed_rules";
+
+    fn verify(items: &[Contribution<ChangedRule>], _view: &BuildView<'_>, out: &mut Findings) {
+        for (i, c) in items.iter().enumerate() {
+            let code = c.item().code;
+            if items[..i].iter().any(|x| x.item().code == code) {
+                out.add(
+                    Check::D02,
+                    c.module(),
+                    format!("point:{}", Self::NAME),
+                    format!("змінене правило «{code}» оголошено двічі"),
+                );
+            }
+        }
+    }
+}
+
+/// Registers `rule` with the seeder of its start: the former rule stays through the last day that
+/// is closed, locked or given in the reports of the rule.
+pub fn changed(m: &mut ModuleBuilder<'_>, rule: &'static ChangedRule) {
+    changed_after(m, rule, |ctx, org| given_through(ctx, org, rule.given_in));
+}
+
+/// [`changed`] of a rule with a last day of its own.
+pub fn changed_after(
+    m: &mut ModuleBuilder<'_>,
+    rule: &'static ChangedRule,
+    fixed: impl Fn(&ReadCtx<'_>, &Id) -> Result<Option<NaiveDate>> + Send + Sync + 'static,
+) {
+    changed_formerly(m, rule);
+    let name = match rule.code.rsplit_once('.') {
+        Some((_, tail)) => tail,
+        None => rule.code,
+    };
+    let seeder = format!("{}.rule_start.{name}", m.app_ref().current_module);
+    m.seed(Seed::run(&seeder, move |ctx| adopt(ctx, rule, &fixed)));
+}
+
+/// Registers a `rule` whose start is not recorded any more: a database keeps the record of the
+/// release that changed it.
+pub fn changed_formerly(m: &mut ModuleBuilder<'_>, rule: &'static ChangedRule) {
+    m.contribute::<ChangedRules>(*rule);
+}
+
+/// The reports of `org` given to the tax office, in the kinds `given_in` ([`FiledReports::given`]);
+/// none without the module that keeps them.
+pub fn given_reports(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    given_in: &[GivenIn],
+) -> Result<Vec<GivenReport>> {
+    match ctx.port::<dyn FiledReports>() {
+        Some(port) => port.given(ctx, org, given_in),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The last day of the latest period given in the reports `given_in`, the approved annual
+/// statements among those of the result. `None` if nothing was given.
+pub fn given_through(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    given_in: &[GivenIn],
+) -> Result<Option<NaiveDate>> {
+    let report = given_reports(ctx, org, given_in)?
+        .iter()
+        .map(|r| r.end)
+        .max();
+    let year = match given_in.contains(&GivenIn::Result) {
+        true => crate::closing::last_filed_year_day(ctx, org)?,
+        false => None,
+    };
+    Ok(report.max(year))
 }
 
 /// The record of one organization and rule, valid from the first day of the new rule.
@@ -73,6 +180,22 @@ pub fn fixed_through(
     Ok(last)
 }
 
+/// [`fixed_through`] of every rule that has it, by the code of the rule.
+pub(crate) fn all_fixed_through(
+    ctx: &dyn BoundedReads,
+    org: &Id,
+) -> Result<BTreeMap<String, NaiveDate>> {
+    let mut out: BTreeMap<String, NaiveDate> = BTreeMap::new();
+    for rec in ctx.info_history(RULE_START, Some(org), &[])? {
+        let rec = RuleStartRecord::from_record(&rec)?;
+        if let Some(through) = rec.fixed_through {
+            let last = out.entry(rec.rule).or_insert(through);
+            *last = through.max(*last);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the new `rule` acts for `org` on `date` ([`fixed_through`]).
 pub fn acts_on(
     ctx: &dyn BoundedReads,
@@ -86,7 +209,7 @@ pub fn acts_on(
 /// The body of the seeder of `rule`: records its start for every organization that already has
 /// books. `filed` names the last day of the returns that the rule changes and that were already
 /// given to the tax office (a month may be filed and not closed).
-pub fn adopt(
+fn adopt(
     ctx: &mut WriteCtx<'_>,
     rule: &ChangedRule,
     filed: impl Fn(&ReadCtx<'_>, &Id) -> Result<Option<NaiveDate>>,
@@ -112,6 +235,23 @@ pub fn adopt(
         record(ctx, &org, rule.code, start, fixed)?;
     }
     Ok(())
+}
+
+/// Starts `rule` for `org` from `first`, before the day recorded at the update. The calculators
+/// replay their days from the record of `first`; the later record keeps its day and says the same.
+pub(crate) fn start_earlier(
+    ctx: &mut WriteCtx<'_>,
+    org: &Id,
+    rule: &ChangedRule,
+    first: NaiveDate,
+) -> Result<()> {
+    let last = dates::prev_day(first);
+    for rec in ctx.info_history(RULE_START, Some(org), &[rule.code])? {
+        if RuleStartRecord::from_record(&rec)?.fixed_through > Some(last) {
+            record(ctx, org, rule.code, rec.period, Some(last))?;
+        }
+    }
+    record(ctx, org, rule.code, first, Some(last))
 }
 
 /// Writes the record of `org` and `rule`, valid from `start`.

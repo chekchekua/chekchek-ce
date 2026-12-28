@@ -2,7 +2,7 @@
 //! наказ № 243 / № 39), derived from the organization's Дія Сіті residency status and its
 //! `esvPayerKind` field.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// ESV payer kind of the organization in month `p` → the tag of рядок 08 (R081G3…R085G3). «Резидент
 /// Дія Сіті» (рядок 085, Порядок № 4 у ред. № 243, розділ II, підрозділ 1) is derived from the
@@ -26,8 +26,8 @@ pub(crate) fn payer_kind(ctx: &ReadCtx<'_>, org: &CatalogItem, p: Period) -> Res
         // A resident without the special regime: the month of acquiring the status, Дефенс Сіті.
         return Ok(PayerKind::Employer);
     }
-    use engine::core_catalogs::{EsvPayerKind, OrganizationData};
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::core_catalogs::{EsvPayerKind, OrganizationData};
+    use module_sdk_ledger::typed::TypedRow;
     // An empty field (not chosen) is an employer, as a code off the list.
     Ok(
         match EsvPayerKind::parse(&org.data.text_at(OrganizationData::F.esv_payer_kind)?) {

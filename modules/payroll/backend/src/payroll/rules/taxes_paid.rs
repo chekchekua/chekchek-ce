@@ -12,8 +12,10 @@
 //! * What the payout withheld. No document links a payment to the tax transfer, so the rule matches
 //!   amounts, not documents. A wage row pays a month's net: the tax the accruals of that month
 //!   withheld for the employee and the settlement account (Дт 661 / 663 Кт 641 / 642 of the
-//!   documents dated in the month) is attributed in proportion to the paid part of the net (accrued
-//!   − withheld − deductions); the payment that completes the net takes the rest. A row of a
+//!   documents dated in the month) is attributed document by document ([`Part`]): first the
+//!   document the payment is entered from, then the others by their dates. A part of a document's net
+//!   takes the same share of its tax, and the payment that completes the net takes the rest, so a
+//!   first half paid in full takes exactly the tax it withheld. A row of a
 //!   civil-law or gig act pays the act's net: the tax the act withheld on its date (Дт 663 / 685 Кт
 //!   641 / 642) is attributed the same way, in proportion to the paid part of `toPay`, cumulatively
 //!   per act. A fee advance before its act (a row on 663 / 685 without an act) withholds its taxes
@@ -50,11 +52,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use engine::calendar::{FilingPeriod, NormCalendar, PaymentCount};
-use engine::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
-use engine::prelude::*;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
-use kernel::{Exact, Rounding};
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar, PaymentCount};
+use module_sdk_ledger::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
+use module_sdk_ledger::kernel::{Exact, Rounding};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use crate::payroll::calc::{Env, PayrollDocs, doc_period};
@@ -68,8 +71,9 @@ use crate::payroll::model::rates::Rates;
 use crate::payroll::registers::payroll_accruals::accrual_moves;
 use crate::payroll::registers::payroll_taxes::{tax, tax_facts};
 use crate::payroll::rules::{far_future, in_area};
-use engine::format::money;
-use engine::typed::TypedRow;
+use module_sdk_ledger::format::money;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::xml::PayoutTax;
 
 /// Code of `payroll.payout_taxes_paid`.
 pub const PAYOUT_TAXES_PAID_CODE: &str = "payroll.payout_taxes_paid";
@@ -84,13 +88,13 @@ const N: usize = 3;
 const ESV: usize = 2;
 
 /// An amount per tax judged, in the order of [`TAXES`].
-type Taxes = [Decimal; N];
+type Taxes = [Exact; N];
 
 /// No tax.
-const NO_TAXES: Taxes = [Decimal::ZERO; N];
+const NO_TAXES: Taxes = [Exact::ZERO; N];
 
 /// Sums by (employee, month).
-type Sums = HashMap<(String, Period), Decimal>;
+type Sums = HashMap<(String, Period), Exact>;
 
 /// The taxes checked: (event code, item of the «Податки» catalog, label); each one's account comes
 /// from its card ([`TaxRefs`]).
@@ -101,20 +105,20 @@ const TAXES: [(&str, &str, &str); N] = [
 ];
 
 /// The items of [`TAXES`] in the database and their settlement accounts
-/// (`engine::core_catalogs::tax_settlement`); `None` if the database has no such item.
+/// (`module_sdk_ledger::core_catalogs::tax_settlement`); `None` if the database has no such item.
 struct TaxRefs {
     items: [Option<String>; N],
     accounts: [Option<String>; N],
 }
 
 impl TaxRefs {
-    fn load(ctx: &CheckCtx<'_>) -> Result<Self> {
+    fn load(ctx: &ReadCtx<'_>) -> Result<Self> {
         let mut out = TaxRefs {
             items: [None, None, None],
             accounts: [None, None, None],
         };
         for (k, (_, code, _)) in TAXES.iter().enumerate() {
-            if let Some(s) = engine::core_catalogs::tax_settlement(&ctx.read, code)? {
+            if let Some(s) = module_sdk_ledger::core_catalogs::tax_settlement(ctx, code)? {
                 out.items[k] = Some(s.id().to_string());
                 out.accounts[k] = Some(s.account().to_string());
             }
@@ -125,8 +129,8 @@ impl TaxRefs {
 
 /// The wage settlement accounts whose net a payment pays.
 const WAGE_ACCOUNTS: &[&str] = &[
-    engine::acc::WAGES.code(),
-    engine::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
+    module_sdk_ledger::acc::WAGES.code(),
+    module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
 ];
 
 /// The core's opening balance document.
@@ -134,7 +138,7 @@ const OPENING_BALANCE: &str = "opening_balance";
 
 /// Money accounts a transfer to the budget is made from.
 fn is_money(account: &str) -> bool {
-    engine::acc::MONEY
+    module_sdk_ledger::acc::MONEY
         .members()
         .iter()
         .any(|p| account.starts_with(p.code()))
@@ -161,7 +165,9 @@ fn working_days_after(cal: &NormCalendar, date: Date, n: i64) -> Date {
     let mut d = date;
     let mut counted = 0;
     while counted < n {
-        // saturate: the next day of a date of the program (`kernel::MIN_YEAR…MAX_YEAR`) always exists; the fallback is never taken
+        // saturate: the next day of a date of the program
+        // (`module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR`) always exists; the fallback is never
+        // taken
         d = d.succ_opt().unwrap_or(d);
         if cal.is_working_day(d) {
             counted += 1;
@@ -175,6 +181,8 @@ struct Payout {
     doc: Document,
     title: String,
     withheld: Taxes,
+    /// `withheld` by the months the taxes were accrued in.
+    by_month: BTreeMap<Period, Taxes>,
 }
 
 /// The deadline for the tax on income accrued in a month and not paid (ПКУ пп. 168.1.5: the
@@ -209,27 +217,29 @@ impl Due {
 /// proportional, to the kopeck by the program's money rounding, half away from zero
 /// (`Rounding::Kopeck`; scenario `payroll/payout-taxes-share-half-kopeck-away-from-zero`). A net of
 /// zero or less takes the whole tax.
-fn attributed(withheld: Decimal, paid: Decimal, net: Decimal) -> Decimal {
-    let share = if net <= Decimal::ZERO {
-        Decimal::ONE
+fn attributed(withheld: Exact, paid: Exact, net: Exact) -> Exact {
+    let part = if net <= Exact::ZERO || paid >= net {
+        None
     } else {
-        (paid / net).clamp(Decimal::ZERO, Decimal::ONE)
+        paid.max(Exact::ZERO).checked_div(net)
     };
-    Exact::new(withheld * share)
-        .round(Rounding::Kopeck)
-        .decimal()
+    let taken = match part {
+        Some(share) => withheld * share,
+        None => withheld,
+    };
+    taken.round(Rounding::Kopeck).exact()
 }
 
 /// An act with the tax it withheld and what the payouts took of it.
 struct ActTax {
     doc: Document,
     /// What the payouts of the act pay: `toPay` less the part an advance before it paid.
-    to_pay: Decimal,
+    to_pay: Exact,
     /// The PDFO and the military levy the act withheld itself (less the advance before it);
     /// the ESV the act charged on the part of the fee its payouts pay.
     withheld: Taxes,
     /// The net paid by the payouts so far.
-    paid: Decimal,
+    paid: Exact,
     /// The tax the payouts dated by [`Due::unpaid_income`] took.
     taken: Taxes,
 }
@@ -238,7 +248,7 @@ impl ActTax {
     /// The tax that a payout of `amount` on `date` takes: its share of `toPay`, cumulative per act.
     /// No PDFO or military levy after the unpaid-income deadline, because that tax was due by it;
     /// ESV on every payout (that deadline does not apply to ESV).
-    fn attribute(&mut self, amount: Decimal, date: Date, due: &Due) -> Result<Taxes> {
+    fn attribute(&mut self, amount: Exact, date: Date, due: &Due) -> Result<Taxes> {
         let before = self.paid;
         let after = before + amount;
         self.paid = after;
@@ -248,7 +258,7 @@ impl ActTax {
             if late && k != ESV {
                 continue;
             }
-            let att = |p: Decimal| attributed(self.withheld[k], p, self.to_pay);
+            let att = |p: Exact| attributed(self.withheld[k], p, self.to_pay);
             *w = att(after) - att(before);
             self.taken[k] += *w;
         }
@@ -257,8 +267,8 @@ impl ActTax {
 }
 
 /// The posted acts of the organization with the tax each withheld.
-fn act_taxes(ctx: &CheckCtx<'_>, org: &Id) -> Result<HashMap<Id, ActTax>> {
-    let acts = ctx.read.all_documents(&DocFilter {
+fn act_taxes(ctx: &ReadCtx<'_>, org: &Id) -> Result<HashMap<Id, ActTax>> {
+    let acts = ctx.all_documents(&DocFilter {
         org: Some(*org),
         types: Some(vec![GPH_ACT.to_string()]),
         status: Some(DocStatus::Posted),
@@ -271,31 +281,31 @@ fn act_taxes(ctx: &CheckCtx<'_>, org: &Id) -> Result<HashMap<Id, ActTax>> {
     for a in acts {
         // An advance before the act paid its part of the fee and withheld its taxes: the payouts of
         // the act pay the rest of `toPay` and carry the rest of the tax.
-        let taken = advances.act(&ctx.read, &a)?;
-        let tax = |f: &str, adv: Amount| -> Result<Decimal> {
-            Ok((a.header.get_amount(f)? - adv).decimal().max(Decimal::ZERO))
+        let taken = advances.act(ctx, &a)?;
+        let tax = |f: &str, adv: Amount| -> Result<Exact> {
+            Ok((a.header.get_amount(f)? - adv).max_of(Amount::ZERO).exact())
         };
-        let full = a.header.get_amount("toPay")?.decimal();
-        let to_pay = (full - taken.net().decimal()).max(Decimal::ZERO);
+        let full = a.header.get_amount("toPay")?;
+        let to_pay = (full - taken.net()).max_of(Amount::ZERO).exact();
         // The act charged ESV on the whole fee (the advance before the act charged none). The
         // payouts of the act carry the part of the fee they pay (абз. 2 ч. 8 ст. 9 Закону
         // № 2464-VI); the part the advance paid is due by the deadline of абз. 1. An act without
         // its ЄСВ (not computed) has nothing to pay with the payouts.
         let esv = match a.header.read(GphActHeader::F.esv)? {
-            Some(v) => v.decimal(),
-            None => Decimal::ZERO,
+            Some(v) => v,
+            None => Amount::ZERO,
         };
         let withheld = [
             tax("pdfo", taken.pdfo())?,
             tax("militaryLevy", taken.military_levy())?,
-            attributed(esv, to_pay, full),
+            attributed(esv.exact(), to_pay, full.exact()),
         ];
         out.insert(
             a.id,
             ActTax {
                 to_pay,
                 withheld,
-                paid: Decimal::ZERO,
+                paid: Exact::ZERO,
                 taken: NO_TAXES,
                 doc: a,
             },
@@ -307,17 +317,102 @@ fn act_taxes(ctx: &CheckCtx<'_>, org: &Id) -> Result<HashMap<Id, ActTax>> {
 /// An employee's net and withheld taxes for a month on a settlement account, with the accrued
 /// amount (which sets the account's share of the employee's ESV for the month) and the ESV charged
 /// on that net.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct MonthNet {
-    net: Decimal,
-    accrued: Decimal,
+    net: Exact,
+    accrued: Exact,
+    /// The ESV charged on the net of the month (the documents charge it for the month).
+    esv: Exact,
+    /// The nets of the documents of the month, by their moments.
+    parts: Vec<Part>,
+}
+
+/// What one document of a month left to pay to an employee and the taxes it withheld.
+#[derive(Clone)]
+struct Part {
+    doc: Id,
+    moment: Moment,
+    net: Exact,
+    /// The PDFO and the military levy.
     withheld: Taxes,
+    /// What the payments before paid of the net.
+    paid: Exact,
+}
+
+impl MonthNet {
+    /// The part of the document `doc`, a new one when it is its first entry.
+    fn part(&mut self, doc: Id, moment: &Moment) -> &mut Part {
+        let at = match self.parts.iter().position(|p| p.doc == doc) {
+            Some(at) => at,
+            None => {
+                self.parts.push(Part {
+                    doc,
+                    moment: *moment,
+                    net: Exact::ZERO,
+                    withheld: NO_TAXES,
+                    paid: Exact::ZERO,
+                });
+                self.parts.len() - 1
+            }
+        };
+        &mut self.parts[at]
+    }
+
+    /// Puts the documents in the order of the books. A document that leaves nothing to pay (a
+    /// deduction, a storno) lowers the net of its neighbour, so its tax goes with that net.
+    fn settle(&mut self) {
+        self.parts.sort_by_key(|a| a.moment);
+        let mut at = 0;
+        while at < self.parts.len() && self.parts.len() > 1 {
+            if self.parts[at].net > Exact::ZERO {
+                at += 1;
+                continue;
+            }
+            let empty = self.parts.remove(at);
+            at = at.saturating_sub(1);
+            self.parts[at].net += empty.net;
+            add_taxes(&mut self.parts[at].withheld, empty.withheld);
+        }
+    }
+
+    /// The tax withheld for the month.
+    fn withheld(&self) -> Taxes {
+        let mut out = NO_TAXES;
+        for p in &self.parts {
+            add_taxes(&mut out, p.withheld);
+        }
+        out
+    }
+
+    /// The PDFO and the military levy that a payment of `amount` takes: of the document `base`
+    /// first, then of the others in their order.
+    fn pay(&mut self, amount: Exact, base: Option<Id>) -> Taxes {
+        let mut out = NO_TAXES;
+        let mut left = amount;
+        let first = self.parts.iter().position(|p| Some(p.doc) == base);
+        let rest = (0..self.parts.len()).filter(|i| Some(*i) != first);
+        for i in first.into_iter().chain(rest) {
+            let p = &mut self.parts[i];
+            let take = left.min(p.net - p.paid);
+            if take <= Exact::ZERO {
+                continue;
+            }
+            for (w, withheld) in out.iter_mut().zip(p.withheld) {
+                *w += attributed(withheld, p.paid + take, p.net)
+                    - attributed(withheld, p.paid, p.net);
+            }
+            p.paid += take;
+            left -= take;
+        }
+        out
+    }
 }
 
 /// Monthly nets by (employee, account, month), from the entries of documents that are not payments
-/// or acts (`skip`: an act is paid by its own rows, [`ActTax`]).
+/// or acts (`skip`: an act is paid by its own rows, [`ActTax`]), each with the part of every
+/// document.
 fn month_nets(
-    ctx: &CheckCtx<'_>,
+    ctx: &ReadCtx<'_>,
     org: &Id,
     skip: &HashSet<Id>,
     taxes: &TaxRefs,
@@ -325,7 +420,7 @@ fn month_nets(
     let items = &taxes.items;
     let mut out: HashMap<(String, String, Period), MonthNet> = HashMap::new();
     for account in WAGE_ACCOUNTS {
-        for e in ctx.read.gl_entries(&EntryQuery {
+        for e in ctx.gl_entries(&EntryQuery {
             org: Some(*org),
             account: Some((*account).to_string()),
             ..Default::default()
@@ -339,27 +434,32 @@ fn month_nets(
                 && let Some(emp) = g.cr_sub[0].clone()
             {
                 let m = out.entry((emp, (*account).to_string(), p)).or_default();
-                m.net += g.amount.decimal();
-                m.accrued += g.amount.decimal();
+                m.net += g.amount.exact();
+                m.accrued += g.amount.exact();
+                m.part(e.recorder_id, &e.moment).net += g.amount.exact();
             }
             if g.dr.starts_with(account)
                 && let Some(emp) = g.dr_sub[0].clone()
             {
                 let m = out.entry((emp, (*account).to_string(), p)).or_default();
-                m.net -= g.amount.decimal();
+                m.net -= g.amount.exact();
+                let part = m.part(e.recorder_id, &e.moment);
+                part.net -= g.amount.exact();
                 for (k, (item, tax_account)) in items.iter().zip(&taxes.accounts).enumerate() {
                     if k != ESV
                         && tax_account.as_deref().is_some_and(|a| g.cr.starts_with(a))
                         && item.is_some()
                         && g.cr_sub[0] == *item
                     {
-                        m.withheld[k] += g.amount.decimal();
+                        part.withheld[k] += g.amount.exact();
                     }
                 }
             }
         }
     }
-    month_esv(ctx, org, skip, &mut out)?;
+    for m in out.values_mut() {
+        m.settle();
+    }
     Ok(out)
 }
 
@@ -373,7 +473,7 @@ fn month_nets(
 /// specialist of a Дія Сіті resident). The ESV of an employee and a month is split between the
 /// settlement accounts in proportion to the accrued amounts.
 fn month_esv(
-    ctx: &CheckCtx<'_>,
+    ctx: &ReadCtx<'_>,
     org: &Id,
     skip: &HashSet<Id>,
     nets: &mut HashMap<(String, String, Period), MonthNet>,
@@ -381,25 +481,25 @@ fn month_esv(
     if nets.is_empty() {
         return Ok(());
     }
-    let computed = PayrollDocs::load(&ctx.read, org, None)?.by_period;
+    let computed = PayrollDocs::load(ctx, org, None)?.by_period;
     let nobody = None;
     let mut charged = Sums::new();
-    for t in tax_facts(&ctx.read, org, None, far_future(), nobody)? {
+    for t in tax_facts(ctx, org, None, far_future(), nobody)? {
         if t.tax == tax::ESV && !skip.contains(&t.recorder) {
             *charged
                 .entry((t.employee.to_string(), t.action))
-                .or_default() += t.amount.decimal();
+                .or_default() += t.amount.exact();
         }
     }
-    let kinds = Kinds::load(&ctx.read)?;
+    let kinds = Kinds::load(ctx)?;
     let mut base = Sums::new();
-    for f in accrual_moves(&ctx.read, org, None, far_future(), nobody)? {
+    for f in accrual_moves(ctx, org, None, far_future(), nobody)? {
         let month = f.esv_period();
         if skip.contains(&f.recorder) || computed.contains_key(&month) {
             continue;
         }
         if kinds.get(&f.kind).is_some_and(|k| k.esv) {
-            *base.entry((f.employee.to_string(), month)).or_default() += f.amount.decimal();
+            *base.entry((f.employee.to_string(), month)).or_default() += f.amount.exact();
         }
     }
     // Sums what was accrued to each employee and month across the settlement accounts.
@@ -422,12 +522,12 @@ fn month_esv(
             let Some(b) = base.get(&key).copied() else {
                 continue;
             };
-            if b <= Decimal::ZERO {
+            if b <= Exact::ZERO {
                 continue;
             }
             // The records of the organization, loaded once for the first month to estimate.
             if env.is_none() {
-                env = Some(Env::load(&ctx.read, *org)?);
+                env = Some(Env::load(ctx, *org)?);
             }
             let Some(emp) = env.as_ref().and_then(|e| {
                 e.persons
@@ -437,16 +537,16 @@ fn month_esv(
             }) else {
                 continue;
             };
-            let rates = Rates::of_month(&ctx.read, org, *p)?;
+            let rates = Rates::of_month(ctx, org, *p)?;
             // A specialist of a Дія Сіті resident pays the minimum contribution on the preferential
             // income (ч. 14¹ ст. 8): not estimated before the payroll of the month.
             if rates.diia_percent_for(emp).is_some() {
                 continue;
             }
-            let b = b.min(rates.max_base.decimal());
-            Exact::new(b * rates.esv_percent_for(emp.disabled).fraction())
+            let b = b.min(rates.max_base.exact());
+            (b * rates.esv_percent_for(emp, emp.disabled))
                 .round(Rounding::Kopeck)
-                .decimal()
+                .exact()
         };
         esv.insert(key, v);
     }
@@ -455,15 +555,20 @@ fn month_esv(
         let (Some(v), Some(total)) = (esv.get(&key), accrued.get(&key)) else {
             continue;
         };
-        m.withheld[ESV] = attributed(*v, m.accrued, *total);
+        m.esv = attributed(*v, m.accrued, *total);
     }
     Ok(())
 }
 
 /// The organization's posted payouts in date order, each with the tax it withheld, and the acts
 /// with how much of their tax the payouts took.
-fn payouts(ctx: &CheckCtx<'_>, org: &Id, taxes: &TaxRefs, due: &Due) -> Result<Payouts> {
-    let docs = ctx.read.all_documents(&DocFilter {
+fn payouts(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    (taxes, checked): (&TaxRefs, Checked),
+    due: &Due,
+) -> Result<Payouts> {
+    let docs = ctx.all_documents(&DocFilter {
         org: Some(*org),
         types: Some(vec![PAYMENT_DOC.to_string()]),
         status: Some(DocStatus::Posted),
@@ -477,56 +582,27 @@ fn payouts(ctx: &CheckCtx<'_>, org: &Id, taxes: &TaxRefs, due: &Due) -> Result<P
         .map(|d| d.id)
         .chain(acts.keys().copied())
         .collect();
-    let nets = month_nets(ctx, org, &ids, taxes)?;
-    // What the payments before paid of a month: (employee, account, month) → paid.
-    let mut paid: HashMap<(String, String, Period), Decimal> = HashMap::new();
-    // The tax the payouts dated by the term of the unpaid income took of a month.
-    let mut taken: HashMap<(String, String, Period), Taxes> = HashMap::new();
-    let mut out = Vec::with_capacity(docs.len());
-    // The tax that a paid amount of a month takes: its share of the net, cumulative per month. No
-    // PDFO or military levy after the unpaid-income deadline (пп. 168.1.5), because that tax was
-    // due by it; ESV on every payout.
-    let attribute = |paid: &mut HashMap<(String, String, Period), Decimal>,
-                     taken: &mut HashMap<(String, String, Period), Taxes>,
-                     key: (String, String, Period),
-                     amount: Decimal,
-                     date: Date|
-     -> Result<Taxes> {
-        let mut out = NO_TAXES;
-        let Some(m) = nets.get(&key).copied() else {
-            return Ok(out);
-        };
-        // saturate: a net not paid out yet: 0 paid before this payment
-        let before = paid.get(&key).copied().unwrap_or_default();
-        let after = before + amount;
-        paid.insert(key.clone(), after);
-        let late = date > due.unpaid_income(key.2.last_day())?;
-        let t = taken.entry(key).or_default();
-        for (k, w) in out.iter_mut().enumerate() {
-            if late && k != ESV {
-                continue;
-            }
-            let att = |p: Decimal| attributed(m.withheld[k], p, m.net);
-            *w = att(after) - att(before);
-            t[k] += *w;
-        }
-        Ok(out)
+    let mut nets = month_nets(ctx, org, &ids, taxes)?;
+    if checked == Checked::WithEsv {
+        month_esv(ctx, org, &ids, &mut nets)?;
+    }
+    let mut attribution = Attribution {
+        nets,
+        due,
+        paid: HashMap::new(),
+        taken: HashMap::new(),
     };
+    let mut out = Vec::with_capacity(docs.len());
     for doc in docs {
         let month = doc_period(&doc)?;
-        let mut withheld = NO_TAXES;
-        let add_to = |withheld: &mut Taxes, w: Taxes| {
-            for (s, v) in withheld.iter_mut().zip(w) {
-                *s += v;
-            }
-        };
+        let mut by_month: BTreeMap<Period, Taxes> = BTreeMap::new();
         for row in doc.rows(T_PAYMENTS) {
             // A row of an act pays the act's net, so it takes its share of the act's tax.
-            if let Some(act) = row_act(&ctx.read, &doc, row)?
+            if let Some(act) = row_act(ctx, &doc, row)?
                 && let Some(a) = acts.get_mut(&act)
             {
-                let w = a.attribute(row.get_amount("amount")?.decimal(), doc.date, due)?;
-                add_to(&mut withheld, w);
+                let w = a.attribute(row.get_amount("amount")?.exact(), doc.date, due)?;
+                add_taxes(by_month.entry(Period::of(a.doc.date)).or_default(), w);
                 continue;
             }
             let (pdfo, ml) = (row.get_amount("pdfo")?, row.get_amount("militaryLevy")?);
@@ -534,8 +610,8 @@ fn payouts(ctx: &CheckCtx<'_>, org: &Id, taxes: &TaxRefs, due: &Due) -> Result<P
                 // A fee advance before its act: the payment withholds the taxes itself. There is no
                 // ESV, because the act charges it (the row has its own warning,
                 // `salary_payment::advance_esv`).
-                withheld[0] += pdfo.decimal();
-                withheld[1] += ml.decimal();
+                let w = [pdfo.exact(), ml.exact(), Exact::ZERO];
+                add_taxes(by_month.entry(Period::of(doc.date)).or_default(), w);
                 continue;
             }
             let account = row.text_at(PaymentLine::F.account)?;
@@ -545,77 +621,150 @@ fn payouts(ctx: &CheckCtx<'_>, org: &Id, taxes: &TaxRefs, due: &Due) -> Result<P
             if !WAGE_ACCOUNTS.contains(&account.as_str()) {
                 continue;
             }
-            let amount = row.get_amount("amount")?.decimal();
-            let mut add = |w: Taxes| add_to(&mut withheld, w);
-            match month {
-                Some(m) => add(attribute(
-                    &mut paid,
-                    &mut taken,
-                    (emp.to_string(), account.clone(), m),
-                    amount,
-                    doc.date,
-                )?),
-                None => {
-                    // A payment without «За місяць» pays the employee's oldest unpaid nets first
-                    // (including the opening balance of 661), and the rest goes to the month of its
-                    // date.
-                    let mut months: Vec<Period> = nets
-                        .keys()
-                        .filter(|(e, a, p)| {
-                            *e == emp.to_string() && *a == account && *p <= Period::of(doc.date)
-                        })
-                        .map(|(_, _, p)| *p)
-                        .collect();
-                    months.sort();
-                    let mut left = amount;
-                    for p in months {
-                        let key = (emp.to_string(), account.clone(), p);
-                        // saturate: a month without the employee's net on the account: 0 to pay
-                        let net = nets.get(&key).map_or(Decimal::ZERO, |m| m.net);
-                        // saturate: a month without the employee's payments on the account: nothing
-                        // paid
-                        let rest = net - paid.get(&key).copied().unwrap_or_default();
-                        if rest <= Decimal::ZERO || left <= Decimal::ZERO {
-                            continue;
-                        }
-                        let take = rest.min(left);
-                        add(attribute(&mut paid, &mut taken, key, take, doc.date)?);
-                        left -= take;
-                    }
-                    if left > Decimal::ZERO {
-                        let key = (emp.to_string(), account.clone(), Period::of(doc.date));
-                        add(attribute(&mut paid, &mut taken, key, left, doc.date)?);
-                    }
+            let amount = row.get_amount("amount")?.exact();
+            let of = (doc.date, doc.based_on);
+            let taken = match month {
+                Some(m) => {
+                    let key = (emp.to_string(), account, m);
+                    vec![(m, attribution.attribute(key, amount, of)?)]
                 }
+                None => attribution.oldest_first(&emp.to_string(), &account, amount, of)?,
+            };
+            for (m, w) in taken {
+                add_taxes(by_month.entry(m).or_default(), w);
             }
         }
+        let mut withheld = NO_TAXES;
+        for w in by_month.values() {
+            add_taxes(&mut withheld, *w);
+        }
         // saturate: a document without a title shows an empty one
-        let title = ctx.read.document_title(&doc.id)?.unwrap_or_default();
+        let title = ctx.document_title(&doc.id)?.unwrap_or_default();
         out.push(Payout {
             doc,
             title,
             withheld,
+            by_month,
         });
     }
     out.sort_by_key(|p| p.doc.date);
     // The tax on a month's wages not paid out by the unpaid-income deadline.
-    let mut wages: Vec<WageDue> = nets
-        .iter()
-        .filter(|(_, m)| m.withheld[..ESV].iter().any(|w| *w > Decimal::ZERO))
-        .map(|(key, m)| {
-            // saturate: a month whose taxes no payment has taken yet: 0 taken
-            let t = taken.get(key).copied().unwrap_or_default();
-            // ESV has no unpaid-income deadline here (its own deadline is the 20th, абз. 1 ч. 8
-            // ст. 9).
-            WageDue {
-                employee: key.0.clone(),
-                month: key.2,
-                left: [m.withheld[0] - t[0], m.withheld[1] - t[1], Decimal::ZERO],
-            }
-        })
-        .collect();
-    wages.sort_by(|a, b| (a.month, &a.employee).cmp(&(b.month, &b.employee)));
+    let wages = attribution.wages_due();
     Ok((out, acts, wages))
+}
+
+/// The payouts of the wages laid over the nets of the months.
+struct Attribution<'a> {
+    nets: HashMap<(String, String, Period), MonthNet>,
+    due: &'a Due,
+    /// What the payments before paid of a month: (employee, account, month) → paid.
+    paid: HashMap<(String, String, Period), Exact>,
+    /// The tax the payouts dated by the term of the unpaid income took of a month.
+    taken: HashMap<(String, String, Period), Taxes>,
+}
+
+impl Attribution<'_> {
+    /// The tax that a paid amount of a month takes ([`MonthNet::pay`]; the ESV by the share of the
+    /// net of the month). `base` is the document the payment is entered from. No PDFO or military levy after the unpaid-income deadline (пп. 168.1.5), because that tax was
+    /// due by it; ESV on every payout.
+    fn attribute(
+        &mut self,
+        key: (String, String, Period),
+        amount: Exact,
+        (date, base): (Date, Option<Id>),
+    ) -> Result<Taxes> {
+        let Some(m) = self.nets.get_mut(&key) else {
+            return Ok(NO_TAXES);
+        };
+        // saturate: a net not paid out yet: 0 paid before this payment
+        let before = self.paid.get(&key).copied().unwrap_or_default();
+        let after = before + amount;
+        self.paid.insert(key.clone(), after);
+        let late = date > self.due.unpaid_income(key.2.last_day())?;
+
+        let mut out = m.pay(amount, base);
+        if late {
+            out = NO_TAXES;
+        }
+        out[ESV] = attributed(m.esv, after, m.net) - attributed(m.esv, before, m.net);
+        add_taxes(self.taken.entry(key).or_default(), out);
+        Ok(out)
+    }
+
+    /// The taxes of a payment without «За місяць», by the months it pays.
+    fn oldest_first(
+        &mut self,
+        emp: &str,
+        account: &str,
+        amount: Exact,
+        (date, base): (Date, Option<Id>),
+    ) -> Result<Vec<(Period, Taxes)>> {
+        let mut out = Vec::new();
+        // A payment without «За місяць» pays the employee's oldest unpaid nets first
+        // (including the opening balance of 661), and the rest goes to the month of its
+        // date.
+        let mut months: Vec<Period> = self
+            .nets
+            .keys()
+            .filter(|(e, a, p)| e == emp && a == account && *p <= Period::of(date))
+            .map(|(_, _, p)| *p)
+            .collect();
+        months.sort();
+        let mut left = amount;
+        for p in months {
+            let key = (emp.to_string(), account.to_string(), p);
+            // saturate: a month without the employee's net on the account: 0 to pay
+            let net = self.nets.get(&key).map_or(Exact::ZERO, |m| m.net);
+            // saturate: a month without the employee's payments on the account: nothing
+            // paid
+            let rest = net - self.paid.get(&key).copied().unwrap_or_default();
+            if rest <= Exact::ZERO || left <= Exact::ZERO {
+                continue;
+            }
+            let take = rest.min(left);
+            out.push((p, self.attribute(key, take, (date, base))?));
+            left -= take;
+        }
+        if left > Exact::ZERO {
+            let p = Period::of(date);
+            let key = (emp.to_string(), account.to_string(), p);
+            out.push((p, self.attribute(key, left, (date, base))?));
+        }
+        Ok(out)
+    }
+
+    /// The tax on the wages of every month that the payouts did not take.
+    fn wages_due(&self) -> Vec<WageDue> {
+        let mut wages: Vec<_> = self
+            .nets
+            .iter()
+            .map(|(key, m)| (key, m.withheld()))
+            .filter(|(_, w)| w[..ESV].iter().any(|w| *w > Exact::ZERO))
+            .collect();
+        // An employee may have the wages of a month on two accounts (661 and 663).
+        wages.sort_by(|(a, _), (b, _)| (a.2, &a.0, &a.1).cmp(&(b.2, &b.0, &b.1)));
+        wages
+            .into_iter()
+            .map(|(key, withheld)| {
+                // saturate: a month whose taxes no payment has taken yet: 0 taken
+                let t = self.taken.get(key).copied().unwrap_or_default();
+                // ESV has no unpaid-income deadline here (its own deadline is the 20th, абз. 1 ч. 8
+                // ст. 9).
+                WageDue {
+                    employee: key.0.clone(),
+                    month: key.2,
+                    left: [withheld[0] - t[0], withheld[1] - t[1], Exact::ZERO],
+                }
+            })
+            .collect()
+    }
+}
+
+/// Adds the taxes `w` to `to`.
+fn add_taxes(to: &mut Taxes, w: Taxes) {
+    for (s, v) in to.iter_mut().zip(w) {
+        *s += v;
+    }
 }
 
 /// The payouts, the acts with what the payouts took of their tax, and the tax of the wages not
@@ -637,18 +786,58 @@ struct Liability<'a> {
     deadline: Date,
     document: Option<Id>,
     title: std::borrow::Cow<'a, str>,
-    amount: Decimal,
+    amount: Exact,
     /// The tax of an income accrued and not paid (an act, the wages of a month).
     unpaid: bool,
     /// The key of the event (without the tax).
     key: serde_json::Value,
 }
 
+/// The taxes [`payouts`] attributes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checked {
+    /// The withheld ones.
+    Withheld,
+    /// The ESV charged on the payouts as well.
+    WithEsv,
+}
+
+/// The PDFO and the military levy withheld from the income paid out, each part with the term of its
+/// payout ([`deadline_of`]): the reporting calendar shows them by these days, and the rest of the
+/// month, of the income accrued and not paid, by the term of the return (пп. 168.1.5 ПКУ).
+pub fn payout_taxes(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<PayoutTax>> {
+    let taxes = TaxRefs::load(ctx)?;
+    let due = Due {
+        cal: NormCalendar::load(ctx)?,
+        // now: the calendar shows the payments by the policy in force
+        count: PaymentCount::of_policy(&ctx.policy(org, ctx.today())?)?,
+    };
+    let (list, _, _) = payouts(ctx, org, (&taxes, Checked::Withheld), &due)?;
+    let mut out = Vec::new();
+    for p in &list {
+        let cash = p.doc.header.text_at(SalaryPaymentHeader::F.method)? == "CASH";
+        for (k, tax) in [Tax::PDFO, Tax::MILITARY_LEVY].into_iter().enumerate() {
+            let term = deadline_of(ctx, p.doc.date, cash, k)?;
+            for (month, w) in &p.by_month {
+                if w[k] > Exact::ZERO {
+                    out.push(PayoutTax {
+                        tax,
+                        month: *month,
+                        due: term,
+                        amount: w[k].round(Rounding::Kopeck),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The area's payouts with tax not transferred by the deadline: one event per payout and tax, with
 /// the uncovered part as the amount. Coverage is computed here over the whole history (see the
 /// module documentation).
 fn uncovered_payouts(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> {
-    let taxes = TaxRefs::load(ctx)?;
+    let taxes = TaxRefs::load(&ctx.read)?;
     // The day of the check: the tax of an unpaid income is judged after its term only.
     let today = area.to.unwrap_or_else(|| ctx.read.today());
     // The 10 days of payment count from the unmoved deadline of the declaration (the DPS, ЗІР
@@ -657,7 +846,7 @@ fn uncovered_payouts(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Ev
         cal: NormCalendar::load(&ctx.read)?,
         count: PaymentCount::of_policy(&ctx.read.policy(org, today)?)?,
     };
-    let (list, acts, wages) = payouts(ctx, org, &taxes, &due)?;
+    let (list, acts, wages) = payouts(&ctx.read, org, (&taxes, Checked::WithEsv), &due)?;
     let mut titles: HashMap<Id, String> = HashMap::new();
     // The acts and the wages past the term of the unpaid income, each with its term.
     let mut overdue_acts: Vec<(&ActTax, Date)> = Vec::new();
@@ -698,148 +887,176 @@ fn uncovered_payouts(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Ev
         };
         let account = account.as_str();
         // The opening liability and the transfers to the budget, by date.
-        let mut opening = Decimal::ZERO;
-        let mut transfers: BTreeMap<Date, Decimal> = BTreeMap::new();
-        let mut kinds: HashMap<Id, bool> = HashMap::new();
-        for e in ctx.read.gl_entries(&EntryQuery {
-            org: Some(*org),
-            account: Some((*account).to_string()),
-            ..Default::default()
-        })? {
-            let g = &e.entry;
-            if g.dr.starts_with(account)
-                && g.dr_sub[0].as_deref() == Some(item.as_str())
-                && is_money(&g.cr)
-            {
-                *transfers.entry(e.moment.date).or_default() += g.amount.decimal();
-            } else if g.cr.starts_with(account) && g.cr_sub[0].as_deref() == Some(item.as_str()) {
-                let opening_doc = match kinds.get(&e.recorder_id) {
-                    Some(v) => *v,
-                    None => {
-                        let v = ctx
-                            .read
-                            .document(&e.recorder_id)
-                            .is_ok_and(|d| d.doc_type == OPENING_BALANCE);
-                        kinds.insert(e.recorder_id, v);
-                        v
-                    }
-                };
-                if opening_doc {
-                    opening += g.amount.decimal();
-                }
-            }
-        }
+        let (opening, transfers) = opening_and_transfers(ctx, org, account, &item)?;
         // The liabilities in date order: the payouts, and the tax of an act not paid out by the
         // term of the unpaid income on that term.
-        let mut liabilities: Vec<Liability<'_>> = list
-            .iter()
-            .map(|p| {
-                Ok(Liability {
-                    date: p.doc.date,
-                    deadline: deadline_of(
-                        &ctx.read,
-                        p.doc.date,
-                        p.doc.header.text_at(SalaryPaymentHeader::F.method)? == "CASH",
-                        k,
-                    )?,
-                    document: Some(p.doc.id),
-                    title: std::borrow::Cow::Borrowed(p.title.as_str()),
-                    amount: p.withheld[k],
-                    unpaid: false,
-                    key: json!({"document": p.doc.id}),
-                })
-            })
-            .collect::<Result<_>>()?;
-        // The term of the unpaid income is the PDFO's and the military levy's (пп. 168.1.5 ПКУ).
-        for (a, d) in overdue_acts.iter().filter(|_| k != ESV) {
-            let d = *d;
-            liabilities.push(Liability {
-                date: d,
-                deadline: d,
-                document: Some(a.doc.id),
-                // saturate: the act's title in the liability: an act without a title shows empty
-                title: std::borrow::Cow::Borrowed(titles.get(&a.doc.id).map_or("", String::as_str)),
-                amount: a.withheld[k] - a.taken[k],
-                unpaid: true,
-                key: json!({"act": a.doc.id}),
-            });
-        }
-        // The wages of a month accrued and not paid out by the term (пп. 168.1.5).
-        for (w, d) in overdue_wages.iter().filter(|_| k != ESV) {
-            let d = *d;
-            liabilities.push(Liability {
-                date: d,
-                deadline: d,
-                document: None,
-                title: std::borrow::Cow::Owned(format!(
-                    "Зарплата за {}: {}",
-                    w.month.label_ua(),
-                    ctx.name(&w.employee)
-                )),
-                amount: w.left[k],
-                unpaid: true,
-                key: json!({"employee": w.employee, "month": w.month}),
-            });
-        }
-        liabilities.sort_by_key(|l| l.date);
+        let liabilities = liabilities_of(ctx, k, &list, &titles, &overdue_acts, &overdue_wages)?;
         let mut required = opening;
         for l in &liabilities {
             let w = l.amount;
-            if w <= Decimal::ZERO {
+            if w <= Exact::ZERO {
                 continue;
             }
             let deadline = l.deadline;
-            let transferred: Decimal = transfers
-                .range(..=deadline)
-                .map(|(_, a)| *a)
-                .sum::<Decimal>();
-            let covered = (transferred - required).max(Decimal::ZERO).min(w);
+            let transferred: Exact = transfers.range(..=deadline).map(|(_, a)| *a).sum::<Exact>();
+            let covered = (transferred - required).max(Exact::ZERO).min(w);
             required += w;
             let missing = w - covered;
-            if missing <= Decimal::ZERO || !in_area(area, Period::of(l.date)) {
+            if missing <= Exact::ZERO || !in_area(area, Period::of(l.date)) {
                 continue;
             }
-            let label = if k == ESV {
-                format!(
-                    "{}: єдиний внесок {}, нарахований на цю виплату, не сплачено одночасно з виплатою (абз. 2 ч. 8 ст. 9 Закону № 2464-VI); перераховано на {} — {}",
-                    l.title,
-                    money(Amount::new(w)),
-                    kernel::format_date_ua(deadline),
-                    money(Amount::new(covered)),
-                )
-            } else if l.unpaid {
-                format!(
-                    "{}: {} з нарахованого й не виплаченого до {} доходу {} не перераховано до бюджету до {} (перераховано {})",
-                    l.title,
-                    label,
-                    kernel::format_date_ua(deadline),
-                    money(Amount::new(w)),
-                    kernel::format_date_ua(deadline),
-                    money(Amount::new(covered)),
-                )
-            } else {
-                format!(
-                    "{}: {} з виплаченого доходу {} не перераховано до бюджету до {} (перераховано {})",
-                    l.title,
-                    label,
-                    money(Amount::new(w)),
-                    kernel::format_date_ua(deadline),
-                    money(Amount::new(covered)),
-                )
-            };
+            let label = event_label(k, label, l, covered);
             let mut key = l.key.clone();
             key["tax"] = json!(code);
             out.push(Event {
                 key,
                 date: l.date,
                 document: l.document,
-                amount: kernel::Exact::new(missing),
+                amount: missing,
                 label,
                 deadline: Some(deadline),
             });
         }
     }
     Ok(out)
+}
+
+/// The opening liability of a tax and its transfers to the budget, by date.
+fn opening_and_transfers(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    account: &str,
+    item: &str,
+) -> Result<(Exact, BTreeMap<Date, Exact>)> {
+    let mut opening = Exact::ZERO;
+    let mut transfers: BTreeMap<Date, Exact> = BTreeMap::new();
+    let mut kinds: HashMap<Id, bool> = HashMap::new();
+    for e in ctx.read.gl_entries(&EntryQuery {
+        org: Some(*org),
+        account: Some(account.to_string()),
+        ..Default::default()
+    })? {
+        let g = &e.entry;
+        if g.dr.starts_with(account) && g.dr_sub[0].as_deref() == Some(item) && is_money(&g.cr) {
+            *transfers.entry(e.moment.date).or_default() += g.amount.exact();
+        } else if g.cr.starts_with(account) && g.cr_sub[0].as_deref() == Some(item) {
+            let opening_doc = match kinds.get(&e.recorder_id) {
+                Some(v) => *v,
+                None => {
+                    let v = ctx
+                        .read
+                        .document(&e.recorder_id)
+                        .is_ok_and(|d| d.doc_type == OPENING_BALANCE);
+                    kinds.insert(e.recorder_id, v);
+                    v
+                }
+            };
+            if opening_doc {
+                opening += g.amount.exact();
+            }
+        }
+    }
+    Ok((opening, transfers))
+}
+
+/// The liabilities of the tax `k` in date order.
+fn liabilities_of<'a>(
+    ctx: &CheckCtx<'_>,
+    k: usize,
+    list: &'a [Payout],
+    titles: &'a HashMap<Id, String>,
+    overdue_acts: &[(&ActTax, Date)],
+    overdue_wages: &[(&WageDue, Date)],
+) -> Result<Vec<Liability<'a>>> {
+    let mut liabilities: Vec<Liability<'a>> = list
+        .iter()
+        .map(|p| {
+            Ok(Liability {
+                date: p.doc.date,
+                deadline: deadline_of(
+                    &ctx.read,
+                    p.doc.date,
+                    p.doc.header.text_at(SalaryPaymentHeader::F.method)? == "CASH",
+                    k,
+                )?,
+                document: Some(p.doc.id),
+                title: std::borrow::Cow::Borrowed(p.title.as_str()),
+                amount: p.withheld[k],
+                unpaid: false,
+                key: json!({"document": p.doc.id}),
+            })
+        })
+        .collect::<Result<_>>()?;
+
+    // The term of the unpaid income is the PDFO's and the military levy's (пп. 168.1.5 ПКУ).
+    for (a, d) in overdue_acts.iter().filter(|_| k != ESV) {
+        let d = *d;
+        liabilities.push(Liability {
+            date: d,
+            deadline: d,
+            document: Some(a.doc.id),
+            // saturate: the act's title in the liability: an act without a title shows empty
+            title: std::borrow::Cow::Borrowed(titles.get(&a.doc.id).map_or("", String::as_str)),
+            amount: a.withheld[k] - a.taken[k],
+            unpaid: true,
+            key: json!({"act": a.doc.id}),
+        });
+    }
+
+    // The wages of a month accrued and not paid out by the term (пп. 168.1.5).
+    for (w, d) in overdue_wages.iter().filter(|_| k != ESV) {
+        let d = *d;
+        liabilities.push(Liability {
+            date: d,
+            deadline: d,
+            document: None,
+            title: std::borrow::Cow::Owned(format!(
+                "Зарплата за {}: {}",
+                w.month.label_ua(),
+                ctx.name(&w.employee)
+            )),
+            amount: w.left[k],
+            unpaid: true,
+            key: json!({"employee": w.employee, "month": w.month}),
+        });
+    }
+
+    liabilities.sort_by_key(|l| l.date);
+    Ok(liabilities)
+}
+
+/// The text of the event: what of the liability is not transferred.
+fn event_label(k: usize, label: &str, l: &Liability<'_>, covered: Exact) -> String {
+    let w = l.amount;
+    let deadline = l.deadline;
+    if k == ESV {
+        format!(
+            "{}: єдиний внесок {}, нарахований на цю виплату, не сплачено одночасно з виплатою (абз. 2 ч. 8 ст. 9 Закону № 2464-VI); перераховано на {} — {}",
+            l.title,
+            money(w.round(Rounding::Kopeck)),
+            module_sdk_ledger::kernel::format_date_ua(deadline),
+            money(covered.round(Rounding::Kopeck)),
+        )
+    } else if l.unpaid {
+        format!(
+            "{}: {} з нарахованого й не виплаченого до {} доходу {} не перераховано до бюджету до {} (перераховано {})",
+            l.title,
+            label,
+            module_sdk_ledger::kernel::format_date_ua(deadline),
+            money(w.round(Rounding::Kopeck)),
+            module_sdk_ledger::kernel::format_date_ua(deadline),
+            money(covered.round(Rounding::Kopeck)),
+        )
+    } else {
+        format!(
+            "{}: {} з виплаченого доходу {} не перераховано до бюджету до {} (перераховано {})",
+            l.title,
+            label,
+            money(w.round(Rounding::Kopeck)),
+            module_sdk_ledger::kernel::format_date_ua(deadline),
+            money(covered.round(Rounding::Kopeck)),
+        )
+    }
 }
 
 /// The uncovered part is the amount of the event (computed in [`uncovered_payouts`]).
@@ -908,7 +1125,7 @@ mod tests {
 
     #[test]
     fn the_cash_deadline_is_the_third_working_day_after_the_payout() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         // The 3 operational days of пп. 168.1.4 ПКУ (the norm `payroll.pdfo_cash_payment_days`):
         // Friday 30.10.2026 → Monday 2, Tuesday 3, Wednesday 4 November.
         let cal = NormCalendar::builtin();
@@ -923,9 +1140,56 @@ mod tests {
         );
     }
 
+    /// The PDFO and the military levy of a document.
+    fn taxes(pdfo: Decimal, levy: Decimal) -> Taxes {
+        [Exact::new(pdfo), Exact::new(levy), Exact::ZERO]
+    }
+
+    #[test]
+    fn a_payment_takes_the_tax_of_the_document_it_pays() {
+        use rust_decimal_macros::dec;
+        let day = |s: &str| Moment::new(module_sdk_ledger::kernel::parse_date(s).unwrap(), 1);
+        let (half, vacation, storno) = (Id::new(), Id::new(), Id::new());
+        let mut month = MonthNet::default();
+        // 7 142,86 less 1 285,71 and 357,14; 2 226,15 less 400,71 and 111,31.
+        for (doc, date, net, pdfo, levy) in [
+            (
+                half,
+                "2026-11-15",
+                dec!(5500.01),
+                dec!(1285.71),
+                dec!(357.14),
+            ),
+            (
+                vacation,
+                "2026-11-10",
+                dec!(1714.13),
+                dec!(400.71),
+                dec!(111.31),
+            ),
+            (storno, "2026-11-30", dec!(-77), dec!(-18), dec!(-5)),
+        ] {
+            let part = month.part(doc, &day(date));
+            part.net = Exact::new(net);
+            part.withheld = taxes(pdfo, levy);
+        }
+        month.settle();
+        let mut pay = |amount, base| month.pay(Exact::new(amount), base);
+
+        // The vacation is the first in the books, but the payment is entered from the first half,
+        // whose net the storno lowered to 5 423,01.
+        assert_eq!(
+            pay(dec!(5423.01), Some(half)),
+            taxes(dec!(1267.71), dec!(352.14))
+        );
+        assert_eq!(pay(dec!(1714.13), None), taxes(dec!(400.71), dec!(111.31)));
+        // Nothing is left to pay: a payment above the net takes no tax.
+        assert_eq!(pay(dec!(1), None), NO_TAXES);
+    }
+
     #[test]
     fn the_term_of_the_unpaid_income_is_the_30th_day_after_the_month_by_default() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         let due = |count| Due {
             cal: NormCalendar::builtin(),
             count,

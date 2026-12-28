@@ -11,7 +11,7 @@ import '../../core/ui/dense_table/dense_table.dart';
 import '../../core/ui/ds/ds.dart';
 import '../../core/ui/error_view/error_view.dart';
 import 'closing_models.dart';
-import 'diagnostic_view.dart';
+import '../../core/ui/diagnostic_view/diagnostic_view.dart';
 
 IconData stepStatusIcon(ClosingStepStatus s) => switch (s) {
   ClosingStepStatus.done => Icons.check_circle_outline,
@@ -467,7 +467,8 @@ class ClosingEntriesTable extends StatelessWidget {
 
   /// The table's name in the semantics tree: `grid:<semanticsId>`; the entry at
   /// position `p` is `grid:<semanticsId>/<p>`, and its cells are
-  /// `grid:<semanticsId>/<p>/<column>` (`dr`, `cr`, `amount`, `content`).
+  /// `grid:<semanticsId>/<p>/<column>` (`dr`, `drSub`, `cr`, `crSub`,
+  /// `amount`, `content`).
   final String? semanticsId;
 
   static String _account(String code, String name) =>
@@ -487,10 +488,22 @@ class ClosingEntriesTable extends StatelessWidget {
         flex: 2,
       ),
       GridColumn(
+        id: 'drSub',
+        label: 'Аналітика Дт',
+        value: (e) => e.drSubNames.join('; '),
+        flex: 3,
+      ),
+      GridColumn(
         id: 'cr',
         label: 'Кт',
         value: (e) => _account(e.cr, e.crName),
         flex: 2,
+      ),
+      GridColumn(
+        id: 'crSub',
+        label: 'Аналітика Кт',
+        value: (e) => e.crSubNames.join('; '),
+        flex: 3,
       ),
       GridColumn(
         role: ColumnRole.amount,

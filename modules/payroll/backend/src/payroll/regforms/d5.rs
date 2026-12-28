@@ -43,12 +43,17 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::{OnDate, dates};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::xml::DocState;
+use module_sdk_ledger::xml::FieldValue;
+use module_sdk_ledger::xml::cp1251;
+use module_sdk_ledger::xml::filed;
+use module_sdk_ledger::xml::journal;
 use serde::Serialize;
 
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 use crate::hr::HrCardNotice;
 use crate::hr::PersonInfo;
@@ -163,7 +168,7 @@ struct RowKey {
 
 fn written(s: &str) -> String {
     let s = s.trim();
-    regforms::cp1251::prepare(s)
+    cp1251::prepare(s)
         .unwrap_or_else(|_| s.to_string())
         .trim()
         .to_string()
@@ -243,118 +248,90 @@ pub fn gig_termination_text(ground: Option<GigTermination>) -> &'static str {
 /// відповідності з формулюванням закону із посиланням на відповідну статтю, пункт закону»).
 pub fn termination_text(basis: DismissalBasis) -> Option<&'static str> {
     Some(match basis {
-        DismissalBasis::Art36P1 => {
-            "угода сторін, пункт 1 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P2 => {
-            "закінчення строку трудового договору, пункт 2 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P3 => {
-            "призов або вступ працівника на військову службу, направлення на альтернативну (невійськову) службу, пункт 3 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P5 => {
-            "переведення працівника, за його згодою, на інше підприємство, в установу, організацію, пункт 5 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P6 => {
-            "відмова працівника від продовження роботи у зв'язку із зміною істотних умов праці, пункт 6 частини першої статті 36 Кодексу законів про працю України"
-        }
+        DismissalBasis::Art36P1 => ground::ART36P1,
+        DismissalBasis::Art36P2 => ground::ART36P2,
+        DismissalBasis::Art36P3 => ground::ART36P3,
+        DismissalBasis::Art36P5 => ground::ART36P5,
+        DismissalBasis::Art36P6 => ground::ART36P6,
         // Each point of the law has its own value: the new points of ст. 36 and 40, the points of
         // ст. 41, and ст. 45.
-        DismissalBasis::Art36P7 => {
-            "набрання законної сили вироком суду, яким працівника засуджено до позбавлення волі або до іншого покарання, яке виключає можливість продовження даної роботи, пункт 7 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P8 => {
-            "підстави, передбачені трудовим договором з нефіксованим робочим часом, контрактом, пункт 8 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P8_2 => {
-            "смерть працівника, визнання його судом безвісно відсутнім або оголошення померлим, пункт 8-2 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art36P8_3 => {
-            "відсутність працівника на роботі та інформації про причини такої відсутності понад чотири місяці поспіль, пункт 8-3 частини першої статті 36 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art38 => {
-            "за власним бажанням, частина перша статті 38 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art38Violation => {
-            "за власним бажанням у зв'язку з невиконанням роботодавцем законодавства про працю, умов колективного чи трудового договору, частина третя статті 38 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art39Violation => {
-            "розірвання строкового трудового договору з ініціативи працівника у зв'язку з порушенням роботодавцем законодавства про працю, умов колективного чи трудового договору, стаття 39 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P1 => {
-            "зміни в організації виробництва і праці, скорочення чисельності або штату працівників, пункт 1 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P1Liquidation => {
-            "ліквідація підприємства, установи, організації, пункт 1 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P2 => {
-            "виявлена невідповідність працівника займаній посаді або виконуваній роботі, пункт 2 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P3 => {
-            "систематичне невиконання працівником без поважних причин обов'язків, покладених на нього трудовим договором або правилами внутрішнього трудового розпорядку, якщо до працівника раніше застосовувалися заходи дисциплінарного стягнення, пункт 3 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P4 => {
-            "прогул (в тому числі відсутність на роботі більше трьох годин протягом робочого дня) без поважних причин, пункт 4 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P5 => {
-            "нез'явлення на роботу протягом більш як чотирьох місяців підряд внаслідок тимчасової непрацездатності, пункт 5 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P6 => {
-            "поновлення на роботі працівника, який раніше виконував цю роботу, пункт 6 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P7 => {
-            "появи на роботі в нетверезому стані, у стані наркотичного або токсичного сп'яніння, пункт 7 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P8 => {
-            "вчинення за місцем роботи викрадення (в тому числі дрібного) майна роботодавця, пункт 8 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P11 => {
-            "встановлення невідповідності працівника займаній посаді, на яку його прийнято, або виконуваній роботі протягом строку випробування, пункт 11 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art40P12 => {
-            "вчинення працівником мобінгу (цькування), встановленого судовим рішенням, що набрало законної сили, пункт 12 частини першої статті 40 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P1 => {
-            "одноразове грубе порушення трудових обов'язків, пункт 1 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P1_1 => {
-            "винні дії керівника підприємства, установи, організації, внаслідок чого заробітна плата виплачувалася несвоєчасно або в розмірах, нижчих від установленого законом розміру мінімальної заробітної плати, пункт 1-1 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P1_2 => {
-            "вчинення керівником підприємства, установи, організації мобінгу (цькування) та/або невжиття заходів щодо його припинення, встановленого судовим рішенням, що набрало законної сили, пункт 1-2 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P2 => {
-            "винні дії працівника, який безпосередньо обслуговує грошові, товарні або культурні цінності, якщо ці дії дають підстави для втрати довір'я до нього з боку роботодавця, пункт 2 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P3 => {
-            "вчинення працівником, який виконує виховні функції, аморального проступку, не сумісного з продовженням даної роботи, пункт 3 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P4 => {
-            "перебування всупереч вимогам Закону України «Про запобігання корупції» у прямому підпорядкуванні у близької особи, пункт 4 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P4_1 => {
-            "наявність у працівника реального чи потенційного конфлікту інтересів, який має постійний характер і не може бути врегульований в інший спосіб, передбачений Законом України «Про запобігання корупції», пункт 4-1 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P5 => {
-            "припинення повноважень посадових осіб, пункт 5 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art41P6 => {
-            "неможливість забезпечення працівника роботою, визначеною трудовим договором, у зв'язку із знищенням (відсутністю) виробничих, організаційних та технічних умов, засобів виробництва або майна роботодавця внаслідок бойових дій, пункт 6 частини першої статті 41 Кодексу законів про працю України"
-        }
-        DismissalBasis::Art45 => {
-            "розірвання трудового договору з керівником на вимогу виборного органу первинної профспілкової організації (профспілкового представника), стаття 45 Кодексу законів про працю України"
-        }
+        DismissalBasis::Art36P7 => ground::ART36P7,
+        DismissalBasis::Art36P8 => ground::ART36P8,
+        DismissalBasis::Art36P8_2 => ground::ART36P8_2,
+        DismissalBasis::Art36P8_3 => ground::ART36P8_3,
+        DismissalBasis::Art38 => ground::ART38,
+        DismissalBasis::Art38Violation => ground::ART38VIOLATION,
+        DismissalBasis::Art39Violation => ground::ART39VIOLATION,
+        DismissalBasis::Art40P1 => ground::ART40P1,
+        DismissalBasis::Art40P1Liquidation => ground::ART40P1LIQUIDATION,
+        DismissalBasis::Art40P2 => ground::ART40P2,
+        DismissalBasis::Art40P3 => ground::ART40P3,
+        DismissalBasis::Art40P4 => ground::ART40P4,
+        DismissalBasis::Art40P5 => ground::ART40P5,
+        DismissalBasis::Art40P6 => ground::ART40P6,
+        DismissalBasis::Art40P7 => ground::ART40P7,
+        DismissalBasis::Art40P8 => ground::ART40P8,
+        DismissalBasis::Art40P11 => ground::ART40P11,
+        DismissalBasis::Art40P12 => ground::ART40P12,
+        DismissalBasis::Art41P1 => ground::ART41P1,
+        DismissalBasis::Art41P1_1 => ground::ART41P1_1,
+        DismissalBasis::Art41P1_2 => ground::ART41P1_2,
+        DismissalBasis::Art41P2 => ground::ART41P2,
+        DismissalBasis::Art41P3 => ground::ART41P3,
+        DismissalBasis::Art41P4 => ground::ART41P4,
+        DismissalBasis::Art41P4_1 => ground::ART41P4_1,
+        DismissalBasis::Art41P5 => ground::ART41P5,
+        DismissalBasis::Art41P6 => ground::ART41P6,
+        DismissalBasis::Art45 => ground::ART45,
         // ч. 1 ст. 4 Закону № 2136-IX (zakon.rada.gov.ua/laws/show/2136-20, стан на 11.12.2026): «У
         // зв'язку з веденням бойових дій у районах, в яких розташоване підприємство, установа,
         // організація, та існування загрози для життя і здоров'я працівника він може розірвати
         // трудовий договір за власною ініціативою у строк, зазначений у його заяві …». The wording
         // below puts the law's word «існування» in the instrumental case. The ground is not ст. 7,
         // which is about personnel records.
-        DismissalBasis::Law2136Art4 => {
-            "розірвання трудового договору з ініціативи працівника у зв'язку з веденням бойових дій у районах, в яких розташоване підприємство, установа, організація, та існуванням загрози для життя і здоров'я працівника, частина перша статті 4 Закону України «Про організацію трудових відносин в умовах воєнного стану»"
-        }
+        DismissalBasis::Law2136Art4 => ground::LAW2136ART4,
         DismissalBasis::Other => return None,
     })
+}
+
+/// The wordings of the grounds ([`termination_text`]).
+mod ground {
+    pub const ART36P1: &str =
+        "угода сторін, пункт 1 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P2: &str = "закінчення строку трудового договору, пункт 2 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P3: &str = "призов або вступ працівника на військову службу, направлення на альтернативну (невійськову) службу, пункт 3 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P5: &str = "переведення працівника, за його згодою, на інше підприємство, в установу, організацію, пункт 5 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P6: &str = "відмова працівника від продовження роботи у зв'язку із зміною істотних умов праці, пункт 6 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P7: &str = "набрання законної сили вироком суду, яким працівника засуджено до позбавлення волі або до іншого покарання, яке виключає можливість продовження даної роботи, пункт 7 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P8: &str = "підстави, передбачені трудовим договором з нефіксованим робочим часом, контрактом, пункт 8 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P8_2: &str = "смерть працівника, визнання його судом безвісно відсутнім або оголошення померлим, пункт 8-2 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART36P8_3: &str = "відсутність працівника на роботі та інформації про причини такої відсутності понад чотири місяці поспіль, пункт 8-3 частини першої статті 36 Кодексу законів про працю України";
+    pub const ART38: &str =
+        "за власним бажанням, частина перша статті 38 Кодексу законів про працю України";
+    pub const ART38VIOLATION: &str = "за власним бажанням у зв'язку з невиконанням роботодавцем законодавства про працю, умов колективного чи трудового договору, частина третя статті 38 Кодексу законів про працю України";
+    pub const ART39VIOLATION: &str = "розірвання строкового трудового договору з ініціативи працівника у зв'язку з порушенням роботодавцем законодавства про працю, умов колективного чи трудового договору, стаття 39 Кодексу законів про працю України";
+    pub const ART40P1: &str = "зміни в організації виробництва і праці, скорочення чисельності або штату працівників, пункт 1 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P1LIQUIDATION: &str = "ліквідація підприємства, установи, організації, пункт 1 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P2: &str = "виявлена невідповідність працівника займаній посаді або виконуваній роботі, пункт 2 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P3: &str = "систематичне невиконання працівником без поважних причин обов'язків, покладених на нього трудовим договором або правилами внутрішнього трудового розпорядку, якщо до працівника раніше застосовувалися заходи дисциплінарного стягнення, пункт 3 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P4: &str = "прогул (в тому числі відсутність на роботі більше трьох годин протягом робочого дня) без поважних причин, пункт 4 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P5: &str = "нез'явлення на роботу протягом більш як чотирьох місяців підряд внаслідок тимчасової непрацездатності, пункт 5 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P6: &str = "поновлення на роботі працівника, який раніше виконував цю роботу, пункт 6 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P7: &str = "появи на роботі в нетверезому стані, у стані наркотичного або токсичного сп'яніння, пункт 7 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P8: &str = "вчинення за місцем роботи викрадення (в тому числі дрібного) майна роботодавця, пункт 8 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P11: &str = "встановлення невідповідності працівника займаній посаді, на яку його прийнято, або виконуваній роботі протягом строку випробування, пункт 11 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART40P12: &str = "вчинення працівником мобінгу (цькування), встановленого судовим рішенням, що набрало законної сили, пункт 12 частини першої статті 40 Кодексу законів про працю України";
+    pub const ART41P1: &str = "одноразове грубе порушення трудових обов'язків, пункт 1 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P1_1: &str = "винні дії керівника підприємства, установи, організації, внаслідок чого заробітна плата виплачувалася несвоєчасно або в розмірах, нижчих від установленого законом розміру мінімальної заробітної плати, пункт 1-1 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P1_2: &str = "вчинення керівником підприємства, установи, організації мобінгу (цькування) та/або невжиття заходів щодо його припинення, встановленого судовим рішенням, що набрало законної сили, пункт 1-2 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P2: &str = "винні дії працівника, який безпосередньо обслуговує грошові, товарні або культурні цінності, якщо ці дії дають підстави для втрати довір'я до нього з боку роботодавця, пункт 2 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P3: &str = "вчинення працівником, який виконує виховні функції, аморального проступку, не сумісного з продовженням даної роботи, пункт 3 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P4: &str = "перебування всупереч вимогам Закону України «Про запобігання корупції» у прямому підпорядкуванні у близької особи, пункт 4 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P4_1: &str = "наявність у працівника реального чи потенційного конфлікту інтересів, який має постійний характер і не може бути врегульований в інший спосіб, передбачений Законом України «Про запобігання корупції», пункт 4-1 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P5: &str = "припинення повноважень посадових осіб, пункт 5 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART41P6: &str = "неможливість забезпечення працівника роботою, визначеною трудовим договором, у зв'язку із знищенням (відсутністю) виробничих, організаційних та технічних умов, засобів виробництва або майна роботодавця внаслідок бойових дій, пункт 6 частини першої статті 41 Кодексу законів про працю України";
+    pub const ART45: &str = "розірвання трудового договору з керівником на вимогу виборного органу первинної профспілкової організації (профспілкового представника), стаття 45 Кодексу законів про працю України";
+    pub const LAW2136ART4: &str = "розірвання трудового договору з ініціативи працівника у зв'язку з веденням бойових дій у районах, в яких розташоване підприємство, установа, організація, та існуванням загрози для життя і здоров'я працівника, частина перша статті 4 Закону України «Про організацію трудових відносин в умовах воєнного стану»";
 }
 
 /// Whether `code` is a code of the classifier of professions ДК 003:2010 as the XSD J0510511
@@ -377,7 +354,10 @@ pub fn profession_code_valid(code: &str) -> bool {
 }
 
 fn order_text(number: &str, date: NaiveDate) -> String {
-    format!("Наказ № {number} від {}", kernel::format_date_ua(date))
+    format!(
+        "Наказ № {number} від {}",
+        module_sdk_ledger::kernel::format_date_ua(date)
+    )
 }
 
 fn join_docs(a: &str, b: &str) -> String {
@@ -435,7 +415,7 @@ impl Builder<'_, '_> {
             employee: emp.id,
             name: emp.name.clone(),
             citizen: info.citizen_ua,
-            rnokpp: info.rnokpp.clone(),
+            rnokpp: info.insured_number(),
             last_name: info.last_name.clone(),
             first_name: info.first_name.clone(),
             middle_name: info.middle_name.clone(),
@@ -650,7 +630,7 @@ impl Builder<'_, '_> {
                             format!(
                                 "Д5: прийняття «{}» з {} записано лише в картці працівника — графу 16 (наказ) не заповнено; проведіть документ «Прийняття на роботу»",
                                 emp.name,
-                                kernel::format_date_ua(e.date)
+                                module_sdk_ledger::kernel::format_date_ua(e.date)
                             ),
                         ));
                     }
@@ -677,26 +657,14 @@ impl Builder<'_, '_> {
                     self.rows.push(row);
                 }
                 HrKind::Dismissal => {
-                    let (termination, ground_given) = match &e.doc {
-                        Some(d) => {
-                            let basis = DismissalBasis::parse(
-                                &d.header.text_at(DismissalHeader::F.basis_code)?,
-                            );
-                            let reason = d.header.text_at(DismissalHeader::F.reason)?;
-                            match basis.and_then(termination_text) {
-                                Some(t) => (t.to_string(), true),
-                                None => (reason.trim().to_string(), !reason.trim().is_empty()),
-                            }
-                        }
-                        None => (String::new(), false),
-                    };
+                    let (termination, ground_given) = dismissal_ground(e.doc.as_ref())?;
                     if !ground_given {
                         self.warnings.push(Notice::new(
                             PayrollFormNotice::D5DismissalGroundMissing,
                             format!(
                                 "Д5: для звільнення «{}» {} не вказано статтю звільнення — графу 17 не заповнено",
                                 emp.name,
-                                kernel::format_date_ua(e.date)
+                                module_sdk_ledger::kernel::format_date_ua(e.date)
                             ),
                         ));
                     }
@@ -723,7 +691,8 @@ impl Builder<'_, '_> {
     }
 
     /// Civil-law contracts that start or end in the month (category 3, or category 9 for a gig
-    /// contract: Порядок № 4 у ред. № 243, розділ II, підрозділ 2, п. 5, графа 07).
+    /// contract: Порядок № 4 у ред. № 243, розділ II, підрозділ 2, п. 5, графа 07). A licence is not
+    /// one of them: the category 3 is «особи, які виконують роботи».
     fn gph(
         &mut self,
         emp: &Employee,
@@ -732,7 +701,9 @@ impl Builder<'_, '_> {
         labour: &[(Employee, Timeline)],
     ) -> Result<()> {
         for c in contracts {
-            if c.data.get_id("employee")? != Some(emp.id) {
+            if c.data.get_id("employee")? != Some(emp.id)
+                || !c.data_draft::<GphContractData>().strict()?.is_for_works()
+            {
                 continue;
             }
             let (Some(from), Some(to)) = (c.data.get_date("from")?, c.data.get_date("to")?) else {
@@ -765,7 +736,10 @@ impl Builder<'_, '_> {
                 "Договір"
             };
             row.document = match c.data.get_date("date")? {
-                Some(d) => format!("{title} № {number} від {}", kernel::format_date_ua(d)),
+                Some(d) => format!(
+                    "{title} № {number} від {}",
+                    module_sdk_ledger::kernel::format_date_ua(d)
+                ),
                 None => format!("{title} № {number}"),
             };
             if end.is_some() {
@@ -831,6 +805,21 @@ impl Builder<'_, '_> {
             }
         }
     }
+}
+
+/// The wording of the ground of a dismissal, and whether its document names one.
+fn dismissal_ground(doc: Option<&Document>) -> Result<(String, bool)> {
+    Ok(match doc {
+        Some(d) => {
+            let basis = DismissalBasis::parse(&d.header.text_at(DismissalHeader::F.basis_code)?);
+            let reason = d.header.text_at(DismissalHeader::F.reason)?;
+            match basis.and_then(termination_text) {
+                Some(t) => (t.to_string(), true),
+                None => (reason.trim().to_string(), !reason.trim().is_empty()),
+            }
+        }
+        None => (String::new(), false),
+    })
 }
 
 /// Posted leave documents that make Д5 rows, by employee: `(category, from, to, document)`.
@@ -899,13 +888,11 @@ pub struct NewWorkplace {
     pub months: u32,
 }
 
-/// Employees hired onto a new workplace (a posted order «Прийняття на роботу» with «Дата створення
-/// нового робочого місця») and their first day of work. For each employee record it takes the
-/// latest such hire, with the months of [`NEW_WORKPLACE_MARK_MONTHS`] on that day.
-pub fn new_workplace_hires(ctx: &ReadCtx<'_>, org: &Id) -> Result<BTreeMap<Id, NewWorkplace>> {
-    let mut starts: BTreeMap<Id, NaiveDate> = BTreeMap::new();
+/// The posted hire orders with «Дата створення нового робочого місця»: the employee, the first day
+/// of work, the day the workplace was created.
+fn new_workplace_orders(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<(Id, NaiveDate, NaiveDate)>> {
     if ctx.app().document_meta(doc_types::HIRE).is_none() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
     let docs = ctx.all_documents(&DocFilter {
         org: Some(*org),
@@ -915,14 +902,36 @@ pub fn new_workplace_hires(ctx: &ReadCtx<'_>, org: &Id) -> Result<BTreeMap<Id, N
         ascending: true,
         ..Default::default()
     })?;
+    let mut out = Vec::new();
     for d in docs {
-        let (Some(emp), Some(start), Some(_)) = (
+        if let (Some(emp), Some(start), Some(created)) = (
             d.header.get_id("employee")?,
             d.header.get_date("startDate")?,
             d.header.get_date("newWorkplaceDate")?,
-        ) else {
-            continue;
-        };
+        ) {
+            out.push((emp, start, created));
+        }
+    }
+    Ok(out)
+}
+
+/// «Кількість створених нових робочих місць у звітному періоді» (Порядок № 4, розд. II, підрозд. 1,
+/// рядок 111; розд. III — рядок 101): the workplaces whose day of creation, as the hire order gives
+/// it, is in the month. `None` if there are none: the line stays empty.
+pub fn workplaces_created(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<Option<usize>> {
+    let n = new_workplace_orders(ctx, org)?
+        .iter()
+        .filter(|(_, _, created)| Period::of(*created) == p)
+        .count();
+    Ok((n > 0).then_some(n))
+}
+
+/// Employees hired onto a new workplace (a posted order «Прийняття на роботу» with «Дата створення
+/// нового робочого місця») and their first day of work. For each employee record it takes the
+/// latest such hire, with the months of [`NEW_WORKPLACE_MARK_MONTHS`] on that day.
+pub fn new_workplace_hires(ctx: &ReadCtx<'_>, org: &Id) -> Result<BTreeMap<Id, NewWorkplace>> {
+    let mut starts: BTreeMap<Id, NaiveDate> = BTreeMap::new();
+    for (emp, start, _) in new_workplace_orders(ctx, org)? {
         let e = starts.entry(emp).or_insert(start);
         *e = (*e).max(start);
     }
@@ -997,8 +1006,8 @@ fn mark_transfers_between_main_and_combo(
             "Д5: «{name}» — закінчення трудових відносин за категорією {from} {} і початок за категорією {to} {} відображено як переведення {}: графа 12 = 1 в обох рядках, графу 17 не заповнено (Порядок № 4, розд. II, підрозд. 2, п. 5). Якщо це звільнення й нове прийняття, а не переведення, — виправте рядки Д5 перед поданням",
             // saturate: a document that names no period of its own applies to the month of the form
             // or of the document (the register's rule)
-            kernel::format_date_ua(next.pred_opt().unwrap_or(next)),
-            kernel::format_date_ua(next),
+            module_sdk_ledger::kernel::format_date_ua(next.pred_opt().unwrap_or(next)),
+            module_sdk_ledger::kernel::format_date_ua(next),
             if to == 1 { "із сумісництва на основне місце роботи" } else { "з основного місця роботи на сумісництво" },
         )));
         if to == 1 {
@@ -1012,7 +1021,7 @@ fn mark_transfers_between_main_and_combo(
             if other_main {
                 warnings.push(Notice::new(PayrollFormNotice::D5MainPlaceTaken, format!(
                     "Д5: «{name}» переведено на основне місце роботи {}, але в особи є незакінчені трудові відносини за категорією 1 — переведення на основне місце можливе лише без них (Порядок № 4, розд. II, підрозд. 2, п. 5)",
-                    kernel::format_date_ua(next),
+                    module_sdk_ledger::kernel::format_date_ua(next),
                 )));
             }
         }
@@ -1043,7 +1052,6 @@ pub fn build(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<D5> {
     let leaves = leave_documents(ctx, org)?;
     for emp in &employees {
         let info = PersonInfo::of(ctx, emp)?;
-        let before = b.rows.len();
         if emp.employment.is_contractor() {
             b.gph(emp, &info, &contracts, &labour)?;
         } else {
@@ -1051,15 +1059,6 @@ pub fn build(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<D5> {
             if let Some(list) = leaves.get(&emp.id) {
                 b.leaves(emp, &info, list);
             }
-        }
-        if b.rows.len() > before && info.rnokpp.trim().is_empty() {
-            b.warnings.push(Notice::new(
-                PayrollFormNotice::D5RnokppMissing,
-                format!(
-                    "Д5: у «{}» не вказано РНОКПП (або серію й номер паспорта) — графа 08 обов'язкова",
-                    emp.name
-                ),
-            ));
         }
     }
     let mut rows = b.rows;
@@ -1078,8 +1077,8 @@ fn sort_rows(rows: &mut [D5Row]) {
     let excluded_first = |r: &D5Row| r.mark != Some(RowMark::Exclude);
     rows.sort_by_cached_key(|r| {
         (
-            engine::catalog::uk_sort_key(&r.last_name),
-            engine::catalog::uk_sort_key(&r.first_name),
+            module_sdk_ledger::catalog::uk_sort_key(&r.last_name),
+            module_sdk_ledger::catalog::uk_sort_key(&r.first_name),
             r.rnokpp.clone(),
             excluded_first(r),
             r.event_date(),
@@ -1128,13 +1127,13 @@ pub fn corrections(current: &[D5Row], filed: &[D5Row]) -> Vec<D5Row> {
 /// of them corrects anything — Д5 is then left out of the package.
 pub fn correct_for_state(
     ctx: &ReadCtx<'_>,
-    req: &regforms::FillRequest,
+    req: &module_sdk_ledger::xml::FillRequest,
     main_form: &str,
     d5_form: &str,
     mark_tag: &str,
     labour: &mut D5,
 ) -> Result<Option<Notice>> {
-    if req.state == regforms::DocState::Original {
+    if req.state == DocState::Original {
         return Ok(None);
     }
     let Some(filed) = filed_rows(ctx, &req.org, main_form, d5_form, mark_tag, &req.period)? else {
@@ -1154,14 +1153,14 @@ pub fn correct_for_state(
     }))
 }
 
-/// A cell of a filed table as text (`""` when the cell is absent). [`regforms::filed::read_form`]
-/// reads every value of a file as text.
-fn filed_cell(data: &regforms::FormData, tag: &str, n: u32) -> String {
+/// A cell of a filed table as text (`""` when the cell is absent).
+/// [`module_sdk_ledger::xml::filed::read_form`] reads every value of a file as text.
+fn filed_cell(data: &module_sdk_ledger::xml::FormData, tag: &str, n: u32) -> String {
     match data.rows.get(tag).and_then(|c| c.get(&n)) {
-        Some(regforms::FieldValue::Text(s)) => s.trim().to_string(),
-        Some(regforms::FieldValue::Number(d)) => d.to_string(),
-        Some(regforms::FieldValue::Date(d)) => d.format("%d%m%Y").to_string(),
-        Some(regforms::FieldValue::Flag(b)) => if *b { "1" } else { "" }.to_string(),
+        Some(FieldValue::Text(s)) => s.trim().to_string(),
+        Some(FieldValue::Number(d)) => d.to_string(),
+        Some(FieldValue::Date(d)) => d.format("%d%m%Y").to_string(),
+        Some(FieldValue::Flag(b)) => if *b { "1" } else { "" }.to_string(),
         None => String::new(),
     }
 }
@@ -1169,7 +1168,11 @@ fn filed_cell(data: &regforms::FormData, tag: &str, n: u32) -> String {
 /// The rows of a filed Д5 file `file` (`T1RXXXXG…` by `ROWNUM`) with their «Ознака (0,1)»
 /// (`mark_tag`). A file that chekchek wrote passes its XSD. A date or a category that cannot be
 /// read is an error that names the file, not a silently changed row.
-fn filed_annex_rows(data: &regforms::FormData, mark_tag: &str, file: &str) -> Result<Vec<D5Row>> {
+fn filed_annex_rows(
+    data: &module_sdk_ledger::xml::FormData,
+    mark_tag: &str,
+    file: &str,
+) -> Result<Vec<D5Row>> {
     let mut numbers: Vec<u32> = data
         .rows
         .iter()
@@ -1187,10 +1190,9 @@ fn filed_annex_rows(data: &regforms::FormData, mark_tag: &str, file: &str) -> Re
         if s.is_empty() {
             return Ok(None);
         }
-        match NaiveDate::parse_from_str(&s, "%d%m%Y") {
-            Ok(d) => Ok(Some(d)),
-            Err(_) => Err(unreadable(n, tag, &s)),
-        }
+        dates::parse_day_first(&s)
+            .map(Some)
+            .ok_or_else(|| unreadable(n, tag, &s))
     };
     let flag = |s: String| match s.as_str() {
         "" => None,
@@ -1258,10 +1260,10 @@ pub fn filed_rows(
     main_form: &str,
     d5_form: &str,
     mark_tag: &str,
-    period: &regforms::ReportPeriod,
+    period: &module_sdk_ledger::xml::ReportPeriod,
 ) -> Result<Option<Vec<D5Row>>> {
     let mut held: Option<Vec<D5Row>> = None;
-    for package in regforms::journal::filed_packages(ctx, org, &[main_form])? {
+    for package in journal::filed_packages(ctx, org, &[main_form])? {
         let Some((main, _)) = package.iter().find(|(s, _)| s.id == s.package_id) else {
             continue;
         };
@@ -1271,7 +1273,7 @@ pub fn filed_rows(
         let state = main.state;
         let mut rows = Vec::new();
         for (s, bytes) in package.iter().filter(|(s, _)| s.form == d5_form) {
-            let data = regforms::filed::read_form(&s.form, bytes).map_err(|e| {
+            let data = filed::read_form(&s.form, bytes).map_err(|e| {
                 Error::business(format!(
                     "Д5 поданого розрахунку (файл {}) не прочитано: {e}",
                     s.file_name
@@ -1279,7 +1281,7 @@ pub fn filed_rows(
             })?;
             rows.extend(filed_annex_rows(&data, mark_tag, &s.file_name)?);
         }
-        if state == regforms::DocState::Original {
+        if state == DocState::Original {
             held = Some(
                 rows.into_iter()
                     .map(|r| D5Row { mark: None, ..r })

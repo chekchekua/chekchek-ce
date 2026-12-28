@@ -16,11 +16,14 @@ pub mod print {
     pub mod transfer_waybill;
 }
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::document::cost_columns;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     Account, DocDraft, DocFields, DocInvariants, DocTables, FieldSet, Kind, Ref, TableSet, TypedRow,
 };
 
@@ -29,11 +32,11 @@ use super::common::{
 };
 use crate::model::accounts::{StockAccounts, refuse_sale_store};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Переміщення товарів».
     pub StockTransfer = "inventory.stock_transfer"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     StockTransfer => header = StockTransferHeader, tables = StockTransferTables, totals = IssueTotals
 );
 
@@ -88,7 +91,7 @@ impl DocumentType for StockTransferType {
             "Переміщення товарів",
             "Переміщення товарів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .moves(&[StockRecord::CODE])
         .number_prefix("ПМ-")
         .printable()
@@ -99,11 +102,15 @@ impl DocumentType for StockTransferType {
             StockTransferTables::F.goods.name(),
             TransferLine::F.amount.name(),
             IssueTotals::F.total.name(),
-            engine::stock::COSTING,
+            module_sdk_ledger::stock::COSTING,
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let from = doc.header.read(StockTransferHeader::F.warehouse_from)?;
         let goods = StockTransferTables::F.goods;
         let total = estimate_issue_amounts(ctx, doc, goods, TransferLine::F.amount, from)?;
@@ -112,19 +119,19 @@ impl DocumentType for StockTransferType {
     }
 
     /// The warnings under the goods rows that cover a negative balance of their item on the
-    /// receiving warehouse (`engine::stock::negative_cover_warnings`).
+    /// receiving warehouse (`stock::negative_cover_warnings`).
     fn check_books(
         &self,
         ctx: &dyn PostingReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
-        if phase == engine::document::Phase::Commit
+        if phase == Phase::Commit
             && out.shows_warnings()
             && let Some(warehouse) = doc.header.read(StockTransferHeader::F.warehouse_to)?
         {
-            out.notices(engine::stock::negative_cover_row_warnings(
+            out.notices(module_sdk_ledger::stock::negative_cover_row_warnings(
                 ctx,
                 doc,
                 (
@@ -161,25 +168,21 @@ impl DocumentType for StockTransferType {
                     .transfer_to(to.id())
                     .content(content.clone())
                     // Gives the row's line number in the cost table.
-                    .line(engine::document::cost_columns::cost_line(
-                        goods.len(),
-                        i,
-                        0,
-                    )?),
+                    .line(cost_columns::cost_line(goods.len(), i, 0)?),
             );
         }
         Ok(set)
     }
 }
 
-/// The invariants of «Переміщення товарів» (`engine::typed::DocInvariants`): two
+/// The invariants of «Переміщення товарів» (`module_sdk_ledger::typed::DocInvariants`): two
 /// different warehouses, neither of them a shop at sale prices, the goods rows.
 impl DocInvariants for StockTransfer {
     type Reading = DocDraft<StockTransfer>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -195,8 +198,7 @@ impl DocInvariants for StockTransfer {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero here: `check_goods_rows` reports a quantity that is not positive
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         let l = TransferLine::F;

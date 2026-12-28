@@ -9,11 +9,14 @@
 //! forward), the remarks of the VAT module, the amount payable in words and the signatures. The
 //! return is filed as the electronic document J0200126, which the VAT module builds.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use print::data::{self, Align, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::Kind;
 use serde::Serialize;
 
 use crate::print::common::{
@@ -110,7 +113,7 @@ pub struct VatDeclarationData {
     words: String,
     notes: Vec<String>,
     filled: &'static str,
-    signatures: Value,
+    signatures: Vec<Signature>,
 }
 
 /// A row of a block: label and value.

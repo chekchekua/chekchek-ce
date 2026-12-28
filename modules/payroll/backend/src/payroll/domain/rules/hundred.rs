@@ -2,7 +2,7 @@
 //! It is a type, so that dividing by it needs no check at the call site: it neither divides by zero
 //! nor overflows (the quotient is smaller than the dividend).
 
-use kernel::trace::{Calc, Unit, Val};
+use module_sdk_ledger::kernel::trace::{Calc, Unit, Val};
 use rust_decimal_macros::dec;
 
 /// The operand 100 of a trace (see the module doc).

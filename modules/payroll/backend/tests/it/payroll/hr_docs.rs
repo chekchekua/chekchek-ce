@@ -1,6 +1,6 @@
 //! Personnel documents and catalogs: hire, transfer, dismissal, initial data, employee card.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -58,7 +58,7 @@ fn transfer_and_dismissal_require_employment() {
     let err = t.err(
         "doc.save",
         json!({"doc": t.doc_json("hr.transfer", org, "2026-03-01",
-            json!({"employee": emp, "effectiveDate": "2026-03-01", "salary": "0", "workRate": "2"}), json!({})), "post": true}),
+            json!({"employee": emp, "effectiveDate": "2026-03-01", "salary": "-1", "workRate": "2"}), json!({})), "post": true}),
     );
     let fields: Vec<&str> = err.data["messages"]
         .as_array()
@@ -247,8 +247,14 @@ fn accrual_kind_catalog_is_seeded_and_validated() {
     // forced absence and the difference for a lower-paid work (абз. 2 ч. 2 ст. 7 Закону №
     // 2464-VI) + the pay for the annual break of a gig specialist (ст. 21 Закону № 1667-IX) + the extra pay
     // for the evening hours (ст. 97 КЗпП)
-    // + the regular allowance of an order (ст. 97 КЗпП)
-    assert_eq!(list["total"], 34);
+    // + the regular allowance of an order (ст. 97 КЗпП) + the piece-rate pay (ст. 97 КЗпП) + a gift not
+    // in money (пп. 165.1.39 ПКУ) + the burial aid of an employee (пп. 165.1.22 ПКУ)
+    // + the percent of the revenue next to a salary (Інструкція № 5 п. 2.2.3)
+    // + the royalty of an author's contract (пп. 14.1.225 ПКУ)
+    // + the premiums of a medical insurance of an employee, of a gig specialist (пп. 164.2.16 ПКУ)
+    // and of the performer of a civil-law contract
+    // + the extra pay for harmful and hard conditions of work (ст. 100 КЗпП)
+    assert_eq!(list["total"], 43);
     let pfu = t.ok(
         "catalog.get",
         json!({"type": "payroll.accrual_kind", "id": kind(&t, "sick_pfu")}),
@@ -404,4 +410,45 @@ fn the_code_of_a_position_is_filled_from_its_profession_only_when_blank() {
         .map(|m| m["field"].as_str().unwrap())
         .collect();
     assert!(fields.contains(&"data.classifierCode"), "{fields:?}");
+}
+
+/// A year before 29 February is 28 February of the year before: an e-ВОД of a month ago is not
+/// «старше року» on the leap day, and one of 27.02.2027 is.
+#[test]
+fn a_reconciliation_on_the_leap_day_counts_a_year_back() {
+    let mut t = app_on("2028-02-29");
+    let org = t.org("ТОВ «Високосний день»");
+    let tck = t.catalog("hr.tck", "Печерський РТЦК та СП", json!({"kind": "TCK"}));
+    let mut liable = |name: &str, vod: &str| {
+        let rnokpp = next_rnokpp();
+        let (last, first) = name.split_once(' ').expect("the name of the test");
+        let person = t.catalog(
+            "person",
+            name,
+            json!({"lastName": last, "firstName": first, "rnokpp": rnokpp, "sex": "MALE",
+                "birthDate": "1990-05-14",
+                "military": [{"from": "2025-01-10", "category": "LIABLE", "vos": "100500",
+                    "registryNumber": "000000000001", "vodKind": "ELECTRONIC", "vodDate": vod,
+                    "tck": tck}]}),
+        );
+        let extra = json!({"person": person, "rnokpp": rnokpp, "hireDate": "2025-01-01"});
+        employee(&mut t, org, name, "20000", extra)
+    };
+    let _ = liable("Свіжий Іван", "2028-01-29");
+    let _ = liable("Межовий Петро", "2027-02-28");
+    let old = liable("Давній Олег", "2027-02-27");
+    let filled = t.ok(
+        "hr.militaryReconciliation.fill",
+        json!({"doc": {"type": "hr.military_reconciliation", "org": org, "date": "2028-02-29",
+            "header": {"kind": "TCK", "tck": tck}}}),
+    );
+    let rows = filled["tables"]["discrepancies"].as_array().expect("rows");
+    let found: Vec<(&Value, &Value)> = rows
+        .iter()
+        .map(|r| (&r["employee"], &r["inList"]))
+        .collect();
+    assert_eq!(
+        found,
+        [(&json!(old), &json!("від 27.02.2027 — старше року"))]
+    );
 }

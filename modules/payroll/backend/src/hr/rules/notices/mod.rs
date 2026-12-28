@@ -1,4 +1,4 @@
-//! The catalogue of the «Кадри» notices (framework: `engine::notice`), registered by
+//! The catalogue of the «Кадри» notices (framework: `module_sdk_ledger::notice`), registered by
 //! `crate::model::register`, grouped by part of the area: the closing checks ([`closing`]), the
 //! documents ([`documents`]) and the reports ([`reports`]). The codes are in the namespace of the
 //! area (`hr.<name>`); the codes of the closing keep their names under the prefix (`staff_over` →

@@ -14,8 +14,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::accounting::policy::{AccountingPolicy, PolicyReadExt};
+use crate::accounting::policy_scope::options_out_of_scope;
 use crate::app::{App, CoreBuilder};
 use crate::error::Result;
+use crate::platform::api::interactive::lacks_a_module;
 use crate::platform::api::openrpc::{ApiCatalog, bodies};
 use kernel::Id;
 
@@ -29,6 +31,11 @@ pub struct PolicyRecord {
     /// Warnings of `policy.set` (the policy is saved).
     #[serde(skip_serializing_if = "crate::notice::Notices::is_empty")]
     pub warnings: crate::notice::Notices,
+    /// The options that do not concern the organization by its tax status and activity, as paths
+    /// inside the policy (`closing.profitTaxPeriod`): the form leaves them out, the order prints
+    /// «не застосовується».
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_applicable: Vec<String>,
 }
 
 /// The policy of an organization on a date (`schema:Policy`) with [`PolicyRecord`].
@@ -67,12 +74,22 @@ pub(crate) fn policy_json(
     // the section reads it (`PolicySection::RETIRED`). The form shows what the program applies, and
     // saving it writes that legal code, with the change recorded in the change log.
     policy.retire(ctx.app());
+    // The sections of a module the build lacks are not options of this program: the form gets a
+    // policy it can send back, and `policy.set` keeps those sections as they are stored.
+    if lacks_a_module(ctx)? {
+        policy.drop_unknown(ctx.app());
+    }
+    let valid_from = rec.map(|r| r.period);
+    let days: Vec<NaiveDate> = valid_from.into_iter().chain([date]).collect();
+    let not_applicable = options_out_of_scope(ctx, org, &days)?;
+
     Ok(PolicyOutput {
         policy,
         record: PolicyRecord {
-            valid_from: rec.map(|r| r.period),
+            valid_from,
             org: *org,
             warnings: crate::notice::Notices::default(),
+            not_applicable,
         },
     })
 }

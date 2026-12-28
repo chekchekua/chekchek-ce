@@ -1,8 +1,9 @@
 //! «Виплата зарплати»: the codes of its fields (the method, the settlement account of a row),
 //! its totals and the metadata of the type built from the structures of [`super`].
 
-use engine::prelude::*;
-use engine::typed::{DocTotals, FieldEnum};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocTotals, FieldEnum};
 
 use super::dates::BaseDates;
 use super::{FILL, PAYMENT_DOC, PaymentLine, SalaryPaymentHeader, SalaryPaymentTables, T_PAYMENTS};
@@ -53,8 +54,8 @@ pub(super) fn type_meta() -> DocumentTypeMeta {
         "Виплата зарплати",
         "Виплати зарплати",
     )
-.total_labels(&[engine::meta::total_labels::TOTAL])
-    .moves(&[engine::cash::REGISTER, SETTLEMENTS])
+.total_labels(&[total_labels::TOTAL])
+    .moves(&[module_sdk_ledger::cash::REGISTER, SETTLEMENTS])
     .capability(Cap::SalaryPayout)
     .number_prefix("ВЗП-")
     .printable()

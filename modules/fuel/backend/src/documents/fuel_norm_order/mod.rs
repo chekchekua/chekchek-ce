@@ -20,24 +20,25 @@ pub mod print {
     pub mod fuel_norm_order;
 }
 
-use engine::core_catalogs::Vehicle;
-use engine::document::Phase;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Ref, TableSet};
-use kernel::Percent;
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Ref, TableSet};
 
 use crate::domain::coefficients::CoefficientCode;
 use crate::domain::norms::{LitresPerHour, PerHundredKm, PerHundredTkm, Tonnes};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Наказ про норми витрат палива».
     pub FuelNormOrder = "fuel.norm_order"
 );
-engine::typed_document!(FuelNormOrder => header = NormOrderHeader, tables = NormOrderTables, totals = NormOrderTotals);
+module_sdk_ledger::typed_document!(FuelNormOrder => header = NormOrderHeader, tables = NormOrderTables, totals = NormOrderTotals);
 
 /// Code of the document type.
-pub const DOC_TYPE: &str = <FuelNormOrder as engine::typed::Kind>::CODE;
+pub const DOC_TYPE: &str = <FuelNormOrder as module_sdk_ledger::typed::Kind>::CODE;
 
 /// The header of the order.
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -58,7 +59,7 @@ pub struct NormOrderHeader {
     #[field(
         label = "Затвердив",
         hint = "Працівник, який працює на дату наказу; порожньо — керівник з картки організації. Друк бере посаду й ім'я з картки працівника",
-        meta = engine::people::signer
+        meta = module_sdk_ledger::people::signer
     )]
     pub approved_by: Option<Ref<Employee>>,
 }
@@ -152,7 +153,7 @@ impl DocumentType for FuelNormOrderType {
         .tables_of::<NormOrderTables>()
     }
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let vehicles = kernel::count::len_i64(doc.rows(T.norms.name()).len());
         NormOrderTotals { vehicles }.write(&mut doc.totals);
         Ok(())
@@ -160,7 +161,7 @@ impl DocumentType for FuelNormOrderType {
 
     fn check(
         &self,
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,

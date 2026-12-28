@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Duration, NaiveDate};
 use quick_xml::events::Event;
 
-use engine::platform::zip::{Limits, ZipError, ZipReader, read_zip};
+use module_sdk_ledger::files::{Limits, ZipError, ZipReader, read_zip};
 
 use super::{Cell, RawRow, RawSheet, Workbook, limits};
 
@@ -338,131 +338,183 @@ fn sheet(
     cx: &SheetCtx<'_>,
     warnings: &mut Vec<(crate::report::MigrationNotice, String)>,
 ) -> R<RawSheet> {
-    let mut out = RawSheet::default();
-    let mut row: Option<RawRow> = None;
-    let mut next_row = 1usize;
-    // The current cell: column, type, style, value text, inline text.
-    let mut cell: Option<(usize, String, usize)> = None;
-    let mut value = String::new();
-    let mut in_v = false;
-    let mut in_is_t = false;
-    let mut next_col = 0usize;
-    let mut cut_cols = false;
-    scan(xml, |ev| {
+    let mut reader = SheetReader {
+        cx,
+        warnings,
+        out: RawSheet::default(),
+        row: None,
+        next_row: 1,
+        cell: None,
+        value: String::new(),
+        in_value: false,
+        in_inline_text: false,
+        next_col: 0,
+        cut_cols: false,
+    };
+    scan(xml, |ev| reader.event(ev))?;
+    Ok(reader.out)
+}
+
+/// A cell being read.
+struct CellAt {
+    col: usize,
+    /// The type of the value (ECMA-376: «n», «s», «b», …).
+    kind: String,
+    style: usize,
+}
+
+/// The rows and the cells of a sheet from the events of its XML.
+struct SheetReader<'c> {
+    cx: &'c SheetCtx<'c>,
+    warnings: &'c mut Vec<(crate::report::MigrationNotice, String)>,
+    out: RawSheet,
+    row: Option<RawRow>,
+    /// The number of a row without one: after the previous row.
+    next_row: usize,
+    cell: Option<CellAt>,
+    /// The text of the cell's value so far.
+    value: String,
+    in_value: bool,
+    in_inline_text: bool,
+    next_col: usize,
+    cut_cols: bool,
+}
+
+impl SheetReader<'_> {
+    fn event(&mut self, ev: Ev) -> R<()> {
         match ev {
-            Ev::Start(n, a) if n == "row" => {
-                let num = attr(&a, "r")
-                    // saturate: a row without its number follows the previous one (ECMA-376)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    // saturate: a row without its number follows the previous one (ECMA-376)
-                    .unwrap_or(next_row);
-                let level = attr(&a, "outlineLevel")
-                    // saturate: a row without an outline level is on the first (ECMA-376: 0)
-                    .and_then(|v| v.parse::<usize>().ok())
-                    // saturate: a row without an outline level is on the first (ECMA-376: 0)
-                    .unwrap_or(0);
-                if level > 0 {
-                    out.has_levels = true;
-                }
-                next_row = num.checked_add(1).ok_or("xlsx_corrupt")?;
-                next_col = 0;
-                row = Some(RawRow {
-                    num,
-                    level,
-                    cells: Vec::new(),
-                });
-            }
-            Ev::End(n) if n == "row" => {
-                // A row without cells says nothing: Excel writes one only for its height or style,
-                // and leaves it out otherwise. The rows after it keep their numbers.
-                if let Some(r) = row.take().filter(|r| !r.cells.is_empty()) {
-                    cx.keep_row()?;
-                    out.rows.push(r);
-                }
-            }
-            Ev::Start(n, a) if n == "c" => {
-                // saturate: a cell without its reference follows the previous one (ECMA-376)
-                let col = attr(&a, "r").and_then(column_of).unwrap_or(next_col);
-                next_col = col + 1;
-                // saturate: a cell without its type is a number (ECMA-376: «n»)
-                let t = attr(&a, "t").unwrap_or("n").to_string();
-                // saturate: a cell without a style has the default one (ECMA-376: 0)
-                let s = attr(&a, "s").and_then(|v| v.parse().ok()).unwrap_or(0);
-                cell = Some((col, t, s));
-                value.clear();
-            }
-            Ev::Start(n, _) if n == "v" => in_v = true,
-            Ev::End(n) if n == "v" => in_v = false,
-            Ev::Start(n, _) if n == "t" && cell.is_some() => in_is_t = true,
-            Ev::End(n) if n == "t" => in_is_t = false,
-            Ev::Text(t) if in_v || in_is_t => value.push_str(&t),
-            Ev::End(n) if n == "c" => {
-                if let (Some((col, t, s)), Some(r)) = (cell.take(), row.as_mut()) {
-                    if col >= limits::MAX_COLS {
-                        if !cut_cols {
-                            cut_cols = true;
-                            warnings.push((
-                                crate::report::MigrationNotice::ColumnsCut,
-                                format!("колонки після {} не читаються", limits::MAX_COLS),
-                            ));
-                        }
-                        return Ok(());
-                    }
-                    let mut v = std::mem::take(&mut value);
-                    if v.chars().count() > limits::MAX_CELL_CHARS {
-                        warnings.push((
-                            crate::report::MigrationNotice::CellCut,
-                            format!(
-                                "рядок {}: текст обрізано до {} символів",
-                                r.num,
-                                limits::MAX_CELL_CHARS
-                            ),
-                        ));
-                        v = v.chars().take(limits::MAX_CELL_CHARS).collect();
-                    }
-                    let c = match t.as_str() {
-                        _ if v.is_empty() => Cell::Empty,
-                        "s" => match v
-                            .trim()
-                            .parse::<usize>()
-                            // saturate: a shared string index that is not a number is an empty cell
-                            .ok()
-                            .and_then(|i| cx.strings.get(i))
-                        {
-                            Some(s) => {
-                                cx.spend(s.chars().count())?;
-                                Cell::Text(s.clone())
-                            }
-                            None => return Err("xlsx_corrupt"),
-                        },
-                        "inlineStr" | "str" | "e" => {
-                            cx.spend(v.chars().count())?;
-                            Cell::Text(v)
-                        }
-                        "b" => Cell::Bool(v.trim() == "1"),
-                        _ => {
-                            // saturate: a style outside the table is not a date
-                            if cx.dates.get(s).copied().unwrap_or(false)
-                                && let Some(d) = excel_date(&v, cx.date1904)
-                            {
-                                Cell::Date(d)
-                            } else {
-                                Cell::Number(v)
-                            }
-                        }
-                    };
-                    if r.cells.len() <= col {
-                        cx.grow(col + 1 - r.cells.len())?;
-                        r.cells.resize(col + 1, Cell::Empty);
-                    }
-                    r.cells[col] = c;
-                }
-            }
+            Ev::Start(n, a) if n == "row" => self.start_row(&a)?,
+            Ev::End(n) if n == "row" => self.end_row()?,
+            Ev::Start(n, a) if n == "c" => self.start_cell(&a),
+            Ev::End(n) if n == "c" => self.end_cell()?,
+            Ev::Start(n, _) if n == "v" => self.in_value = true,
+            Ev::End(n) if n == "v" => self.in_value = false,
+            Ev::Start(n, _) if n == "t" && self.cell.is_some() => self.in_inline_text = true,
+            Ev::End(n) if n == "t" => self.in_inline_text = false,
+            Ev::Text(t) if self.in_value || self.in_inline_text => self.value.push_str(&t),
             Ev::Start(..) | Ev::End(_) | Ev::Text(_) => {}
         }
         Ok(())
-    })?;
-    Ok(out)
+    }
+
+    fn start_row(&mut self, attrs: &[(String, String)]) -> R<()> {
+        let num = attr(attrs, "r")
+            // saturate: a row without its number follows the previous one (ECMA-376)
+            .and_then(|v| v.parse::<usize>().ok())
+            // saturate: a row without its number follows the previous one (ECMA-376)
+            .unwrap_or(self.next_row);
+        let level = attr(attrs, "outlineLevel")
+            // saturate: a row without an outline level is on the first (ECMA-376: 0)
+            .and_then(|v| v.parse::<usize>().ok())
+            // saturate: a row without an outline level is on the first (ECMA-376: 0)
+            .unwrap_or(0);
+        self.out.has_levels |= level > 0;
+        self.next_row = num.checked_add(1).ok_or("xlsx_corrupt")?;
+        self.next_col = 0;
+        self.row = Some(RawRow {
+            num,
+            level,
+            cells: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Keeps the row. One without cells says nothing: Excel writes it only for its height or style,
+    /// and leaves it out otherwise. The rows after it keep their numbers.
+    fn end_row(&mut self) -> R<()> {
+        if let Some(row) = self.row.take().filter(|r| !r.cells.is_empty()) {
+            self.cx.keep_row()?;
+            self.out.rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn start_cell(&mut self, attrs: &[(String, String)]) {
+        let col = attr(attrs, "r")
+            .and_then(column_of)
+            // saturate: a cell without its reference follows the previous one (ECMA-376)
+            .unwrap_or(self.next_col);
+        self.next_col = col + 1;
+        self.cell = Some(CellAt {
+            col,
+            // saturate: a cell without its type is a number (ECMA-376: «n»)
+            kind: attr(attrs, "t").unwrap_or("n").to_string(),
+            // saturate: a cell without a style has the default one (ECMA-376: 0)
+            style: attr(attrs, "s").and_then(|v| v.parse().ok()).unwrap_or(0),
+        });
+        self.value.clear();
+    }
+
+    /// Puts the cell into its row; a column past the limit is left out with one warning per sheet.
+    fn end_cell(&mut self) -> R<()> {
+        let (Some(cell), Some(mut row)) = (self.cell.take(), self.row.take()) else {
+            return Ok(());
+        };
+        if cell.col >= limits::MAX_COLS {
+            if !self.cut_cols {
+                self.cut_cols = true;
+                self.warnings.push((
+                    crate::report::MigrationNotice::ColumnsCut,
+                    format!("колонки після {} не читаються", limits::MAX_COLS),
+                ));
+            }
+        } else {
+            let text = self.text_of_cell(row.num);
+            let value = self.cell_value(&cell, text)?;
+            if row.cells.len() <= cell.col {
+                self.cx.grow(cell.col + 1 - row.cells.len())?;
+                row.cells.resize(cell.col + 1, Cell::Empty);
+            }
+            row.cells[cell.col] = value;
+        }
+        self.row = Some(row);
+        Ok(())
+    }
+
+    /// The text of the cell's value, cut to the limit with a warning.
+    fn text_of_cell(&mut self, row: usize) -> String {
+        let text = std::mem::take(&mut self.value);
+        if text.chars().count() <= limits::MAX_CELL_CHARS {
+            return text;
+        }
+        self.warnings.push((
+            crate::report::MigrationNotice::CellCut,
+            format!(
+                "рядок {row}: текст обрізано до {} символів",
+                limits::MAX_CELL_CHARS
+            ),
+        ));
+        text.chars().take(limits::MAX_CELL_CHARS).collect()
+    }
+
+    /// The value by the type and the style of the cell. A string that the table of shared strings
+    /// does not have means a damaged file.
+    fn cell_value(&self, cell: &CellAt, text: String) -> R<Cell> {
+        if text.is_empty() {
+            return Ok(Cell::Empty);
+        }
+        Ok(match cell.kind.as_str() {
+            "s" => {
+                let index: usize = text.trim().parse().map_err(|_| "xlsx_corrupt")?;
+                let shared = self.cx.strings.get(index).ok_or("xlsx_corrupt")?;
+                self.cx.spend(shared.chars().count())?;
+                Cell::Text(shared.clone())
+            }
+            "inlineStr" | "str" | "e" => {
+                self.cx.spend(text.chars().count())?;
+                Cell::Text(text)
+            }
+            "b" => Cell::Bool(text.trim() == "1"),
+            _ => {
+                // saturate: a style outside the table is not a date
+                let is_date = self.cx.dates.get(cell.style).copied().unwrap_or(false);
+                match excel_date(&text, self.cx.date1904).filter(|_| is_date) {
+                    Some(date) => Cell::Date(date),
+                    None => Cell::Number(text),
+                }
+            }
+        })
+    }
 }
 
 /// Reads all sheets of a workbook.
@@ -891,14 +943,19 @@ mod tests {
         let grouped = sheet_of(r#"<row outlineLevel="1"/><row><c><v>1</v></c></row>"#);
         assert!(read(&book_of_parts(&[&grouped])).unwrap().sheets[0].has_levels);
 
-        engine::testing::in_own_process(module_path!(), "rows_without_cells_are_not_kept", || {
-            let empty = sheet_of(&"<row/>".repeat(limits::MAX_ROWS));
-            let bytes = book_of_parts(&vec![empty.as_str(); 20]);
-            let (wb, peak) = engine::testing::peak_memory_of(|| read(&bytes).unwrap());
-            eprintln!("file {} KiB, peak {peak:?}", bytes.len() / 1024);
-            assert!(wb.sheets.iter().all(|s| s.rows.is_empty()));
-            assert!(peak.is_none_or(|p| p < 50 * 1024 * 1024), "{peak:?}");
-        });
+        module_sdk_ledger::testing::in_own_process(
+            module_path!(),
+            "rows_without_cells_are_not_kept",
+            || {
+                let empty = sheet_of(&"<row/>".repeat(limits::MAX_ROWS));
+                let bytes = book_of_parts(&vec![empty.as_str(); 20]);
+                let (wb, peak) =
+                    module_sdk_ledger::testing::peak_memory_of(|| read(&bytes).unwrap());
+                eprintln!("file {} KiB, peak {peak:?}", bytes.len() / 1024);
+                assert!(wb.sheets.iter().all(|s| s.rows.is_empty()));
+                assert!(peak.is_none_or(|p| p < 50 * 1024 * 1024), "{peak:?}");
+            },
+        );
     }
 
     #[test]

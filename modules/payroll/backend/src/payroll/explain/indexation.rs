@@ -19,16 +19,17 @@
 //! operands and the reasons of the traces, the parameters, the option of the policy, the basis and
 //! the cases that prove it.
 
-use engine::Basis;
+use module_sdk_ledger::Basis;
 
 use crate::payroll::model::norms as payroll_norms;
-use engine::explain::{CalcRule, CalcRules, Tone};
-use engine::norms::keys;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::trace::Unit;
+use module_sdk_ledger::explain::{CalcRule, CalcRules, Tone};
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::domain::text::fmt_amount;
+use crate::hr::doc_types::DISMISSAL;
 use crate::payroll::calc::ACCRUAL_DOC;
 use crate::payroll::calc::indexation::Due;
 use crate::payroll::domain::rules::indexation::index_reasons as r;
@@ -112,62 +113,112 @@ pub fn recalc_note(a: Period, due: Amount, base: Period, accrued: Amount) -> Str
 /// The calculation rule of the indexation.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.contribute::<CalcRules>(
-        CalcRule::new(INDEXATION, "Індексація заробітної плати")
-            .norm(law_1282("ст. 2"))
-            .norm(law_1282("ст. 4 ч. 1, 3, 4"))
-            .norm(order_1078("п. 1-1, 4"))
-            .norm(order_1078("додаток 1 п. 2"))
-            .norm(budget_2026("ст. 41"))
-            .operand("income", "Дохід місяця, що індексується", Unit::Money)
-            .operand(
-                "salary",
-                "Оклад місяця за поточними кадровими даними",
-                Unit::Money,
-            )
-            .operand(
-                "otherIncome",
-                "Інші нарахування місяця, що індексуються",
-                Unit::Money,
-            )
-            .operand(
-                "subsistenceMin",
-                "Прожитковий мінімум для працездатних осіб",
-                Unit::Money,
-            )
-            .operand(
-                "mainIncome",
-                "Зарплата за основним місцем роботи (внутрішнє сумісництво)",
-                Unit::Money,
-            )
-            .operand(
-                "timeShare",
-                "Частка відпрацьованого часу місяця (з урахуванням ставки)",
-                Unit::Coef,
-            )
-            .operand("workRate", "Ставка (частка повного робочого часу)", Unit::Coef)
-            .operand("growth", "Приріст індексу споживчих цін", Unit::Percent)
-            .operand(
-                "increment",
-                "Приріст індексу споживчих цін за одним перевищенням порогу",
-                Unit::Percent,
-            )
-            .operand("hundred", "Сто (приріст і відсоток — у відсотках)", Unit::Coef)
-            .operand("hundredIndex", "Сто відсотків (індекс без зростання)", Unit::Percent)
-            .operand("noGrowth", "Приросту немає", Unit::Percent)
-            .operand("zero", "Нуль", Unit::Money)
-            .operand("fixed", "Фіксована величина індексації", Unit::Money)
-            .operand(
-                "newIncome",
-                "Дохід після підвищення окладу",
-                Unit::Money,
-            )
-            .operand("raise", "Сума підвищення доходу", Unit::Money)
-            .operand(
-                "accrued",
-                "Індексацію за місяць уже нараховано проведеними документами",
-                Unit::Money,
-            )
-            .operand("due", "Індексація, що належить за місяць", Unit::Money)
+        amount_reasons(base_month_reasons(operands(
+            CalcRule::new(INDEXATION, "Індексація заробітної плати")
+                .norm(law_1282("ст. 2"))
+                .norm(law_1282("ст. 4 ч. 1, 3, 4"))
+                .norm(order_1078("п. 1-1, 4"))
+                .norm(order_1078("додаток 1 п. 2"))
+                .norm(budget_2026("ст. 41")),
+        )))
+        // The trace table (`domain::rules::indexation::CpiCount::table`).
+        .table(
+            "cpi",
+            "Індекси споживчих цін від базового місяця",
+            &[
+                ("period", "Місяць"),
+                ("index", "Індекс споживчих цін місяця"),
+                ("cumulative", "Наростаючий індекс"),
+                ("increment", "Приріст для індексації (поріг перевищено)"),
+                ("from", "Застосовується з місяця"),
+            ],
+        )
+        .reads_norm(payroll_norms::CPI_MONTHLY.code())
+        .reads_norm(payroll_norms::INDEXATION_THRESHOLD.code())
+        .reads_norm(payroll_norms::INDEXATION_RESET_MONTH.code())
+        .reads_norm(keys::SUBSISTENCE_MIN_ABLE.code())
+        .reads_norm(payroll_norms::DIIA_INDEXATION.code())
+        .policy("payroll", "indexationPartialMonth")
+        .policy("payroll", "retroDepth")
+        .subject(ACCRUAL_DOC, "field:accruals/*/amount")
+        .subject(DISMISSAL, "field:accruals/*/amount")
+        .subject(DISMISSAL, "field:accruals/*/base")
+        .subject(DISMISSAL, "field:accruals/*/percent")
+        .help("payroll", "doc-payroll.accrual")
+        .since(SINCE),
+    );
+}
+
+/// The operands of the formula.
+fn operands(rule: CalcRule) -> CalcRule {
+    rule.operand("income", "Дохід місяця, що індексується", Unit::Money)
+        .operand(
+            "indexed",
+            "Дохід у межах прожиткового мінімуму, який індексується",
+            Unit::Money,
+        )
+        .operand(
+            "salary",
+            "Оклад місяця за поточними кадровими даними",
+            Unit::Money,
+        )
+        .operand(
+            "otherIncome",
+            "Інші нарахування місяця, що індексуються",
+            Unit::Money,
+        )
+        .operand(
+            "subsistenceMin",
+            "Прожитковий мінімум для працездатних осіб",
+            Unit::Money,
+        )
+        .operand(
+            "mainIncome",
+            "Зарплата за основним місцем роботи (внутрішнє сумісництво)",
+            Unit::Money,
+        )
+        .operand(
+            "timeShare",
+            "Частка відпрацьованого часу місяця (з урахуванням ставки)",
+            Unit::Coef,
+        )
+        .operand(
+            "workRate",
+            "Ставка (частка повного робочого часу)",
+            Unit::Coef,
+        )
+        .operand("growth", "Приріст індексу споживчих цін", Unit::Percent)
+        .operand(
+            "increment",
+            "Приріст індексу споживчих цін за одним перевищенням порогу",
+            Unit::Percent,
+        )
+        .operand(
+            "hundred",
+            "Сто (приріст і відсоток — у відсотках)",
+            Unit::Coef,
+        )
+        .operand(
+            "hundredIndex",
+            "Сто відсотків (індекс без зростання)",
+            Unit::Percent,
+        )
+        .operand("noGrowth", "Приросту немає", Unit::Percent)
+        .operand("zero", "Нуль", Unit::Money)
+        .operand("fixed", "Фіксована величина індексації", Unit::Money)
+        .operand("newIncome", "Дохід після підвищення окладу", Unit::Money)
+        .operand("raise", "Сума підвищення доходу", Unit::Money)
+        .operand(
+            "accrued",
+            "Індексацію за місяць уже нараховано проведеними документами",
+            Unit::Money,
+        )
+        .operand("due", "Індексація, що належить за місяць", Unit::Money)
+}
+
+/// The reasons that name the base month.
+fn base_month_reasons(rule: CalcRule) -> CalcRule {
+    rule
             .reason_norm(
                 r::INDEX_BASE_BUDGET_LAW,
                 Tone::Info,
@@ -214,6 +265,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
                 "базовий місяць {baseMonth} — місяць закону про Державний бюджет, пізніший за власний базовий місяць працівника",
                 budget_2026("ст. 41"),
             )
+}
+
+/// The reasons of the amount: the threshold, the limits, the time worked, the raise.
+fn amount_reasons(rule: CalcRule) -> CalcRule {
+    rule
             .reason_norm(
                 r::INDEX_THRESHOLD_EXCEEDED,
                 Tone::Info,
@@ -295,29 +351,6 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
                 "перерахунок індексації за {month}: належить {due} (базовий місяць {baseMonth}), нараховано {accrued}",
                 order_1078("п. 5"),
             )
-            // The trace table (`domain::rules::indexation::CpiCount::table`).
-            .table(
-                "cpi",
-                "Індекси споживчих цін від базового місяця",
-                &[
-                    ("period", "Місяць"),
-                    ("index", "Індекс споживчих цін місяця"),
-                    ("cumulative", "Наростаючий індекс"),
-                    ("increment", "Приріст для індексації (поріг перевищено)"),
-                    ("from", "Застосовується з місяця"),
-                ],
-            )
-            .reads_norm(payroll_norms::CPI_MONTHLY.code())
-            .reads_norm(payroll_norms::INDEXATION_THRESHOLD.code())
-            .reads_norm(payroll_norms::INDEXATION_RESET_MONTH.code())
-            .reads_norm(keys::SUBSISTENCE_MIN_ABLE.code())
-            .reads_norm(payroll_norms::DIIA_INDEXATION.code())
-            .policy("payroll", "indexationPartialMonth")
-            .policy("payroll", "retroDepth")
-            .subject(ACCRUAL_DOC, "field:accruals/*/amount")
-            .help("payroll", "doc-payroll.accrual")
-            .since(SINCE),
-    );
 }
 
 /// The traces of the rows of a payroll document that recalculate the indexation of past months
@@ -329,7 +362,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 pub fn recalculation_traces(
     ctx: &ReadCtx<'_>,
     doc: &Document,
-) -> Result<Vec<(usize, kernel::trace::Trace)>> {
+) -> Result<Vec<(usize, module_sdk_ledger::kernel::trace::Trace)>> {
     use crate::hr::Employee;
     use crate::hr::Timeline;
     use crate::payroll::calc::indexation::retro_indexation_rows_t;
@@ -337,7 +370,7 @@ pub fn recalculation_traces(
     use crate::payroll::documents::payroll_accrual::model::AccrualLine;
     use crate::payroll::model::catalogs::accrual_kind::kind_codes;
     use crate::payroll::registers::payroll_accruals::{employee_accrual_facts, history_bound};
-    use engine::typed::AnyDocRef;
+    use module_sdk_ledger::typed::AnyDocRef;
 
     let Some(p) = doc_period(doc)? else {
         return Ok(Vec::new());

@@ -6,11 +6,12 @@
 //! |---|---|---|---|
 //! | `finance.feeRecognition` | `AMORTIZED` / `IMMEDIATE` | `AMORTIZED` | the one-off fee for granting a loan ([`FeeRecognition`]) |
 //! | `finance.cashEquivalentMonths` | 1–12 | 3 (its declaration) | the longest term of a deposit that is a cash equivalent ([`cash_equivalent_months`]) |
+//! | `finance.loanInterestIncomeCode` | `CIVIL_CONTRACT` / `INTEREST` / `OTHER` | `CIVIL_CONTRACT` | ознака доходу 4ДФ of the interest paid to an individual ([`LoanInterestIncomeCode`]) |
 
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
 
 /// How the one-off fee of a bank for granting a loan is recognised (policy option
 /// `finance.feeRecognition`).
@@ -34,6 +35,42 @@ impl FeeRecognition {
     /// The option's value in `policy`, or its metadata default if not set.
     pub fn of(policy: &AccountingPolicy) -> Result<Self> {
         Ok(FinancePolicy::from_policy(policy)?.fee_recognition)
+    }
+}
+
+/// The ознака доходу of annex 4ДФ for the interest of a loan received from an individual (policy
+/// option `finance.loanInterestIncomeCode`). The taxes are the same with any of
+/// them.
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoanInterestIncomeCode {
+    /// The default: the ДПС treats a loan as a civil contract (ЗІР, категорія 103.02, № 35509:
+    /// пп. 164.2.2 ПКУ).
+    #[value(
+        code = "CIVIL_CONTRACT",
+        label = "102 — за цивільно-правовим договором"
+    )]
+    CivilContract,
+    /// Interest as passive income (пп. 164.2.8 ПКУ) (unverified: the name of the code).
+    #[value(code = "INTEREST", label = "110 — проценти")]
+    Interest,
+    /// Other income (unverified: the name of the code).
+    #[value(code = "OTHER", label = "127 — інші доходи")]
+    Other,
+}
+
+impl LoanInterestIncomeCode {
+    /// The option's value in `policy`, or its metadata default if not set.
+    pub fn of(policy: &AccountingPolicy) -> Result<Self> {
+        Ok(FinancePolicy::from_policy(policy)?.loan_interest_income_code)
+    }
+
+    /// The three digits of the annex (графа 6).
+    pub fn income_code(self) -> &'static str {
+        match self {
+            LoanInterestIncomeCode::CivilContract => "102",
+            LoanInterestIncomeCode::Interest => "110",
+            LoanInterestIncomeCode::Other => "127",
+        }
     }
 }
 
@@ -62,6 +99,14 @@ pub struct FinancePolicy {
     )]
     #[option(element)]
     pub cash_equivalent_months: i64,
+    /// The ознака доходу of the interest paid to an individual ([`LoanInterestIncomeCode`]).
+    #[field(
+        label = "Ознака доходу процентів за позикою фізичної особи",
+        default_value(json!(LoanInterestIncomeCode::CivilContract.code())),
+        hint = "Код для додатка 4ДФ; ПДФО і військовий збір від нього не залежать"
+    )]
+    #[option(element)]
+    pub loan_interest_income_code: LoanInterestIncomeCode,
 }
 
 impl FinancePolicy {
@@ -116,6 +161,16 @@ pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
                 3,
             )
             .into()
+    } else if o.name == FinancePolicy::F.loan_interest_income_code.name() {
+        o.clause(3)
+            .norm_verified(
+                "Податковий кодекс України",
+                "пп. 164.2.8, 170.4.1, 170.4.3",
+                2026,
+                12,
+                25,
+            )
+            .into()
     } else {
         // Three months is a criterion of the policy, the norm is the definition of НП(С)БО 1 (an
         // option, not a norm).
@@ -145,7 +200,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::{FieldId, FieldSet, FieldValue, TypedRow};
+    use module_sdk_ledger::typed::{FieldId, FieldSet, FieldValue, TypedRow};
 
     fn policy(section: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();
@@ -210,7 +265,8 @@ mod tests {
             clauses,
             [
                 ("feeRecognition".to_string(), 1),
-                ("cashEquivalentMonths".to_string(), 2)
+                ("cashEquivalentMonths".to_string(), 2),
+                ("loanInterestIncomeCode".to_string(), 3)
             ]
         );
     }

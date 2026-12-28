@@ -16,11 +16,12 @@
 //!   РНОКПП and the current (card) account IBAN of every employee and the head's approval.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::{Params, params_object};
-use print::{data, format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format, words};
+use module_sdk_ledger::report::{Params, params_object};
 
-use crate::hr::Timeline;
+use crate::hr::{Employee, Terms, Timeline};
 use crate::payroll::calc::ACCRUAL_DOC;
 use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
@@ -117,7 +118,6 @@ impl PrintForm for PayrollSheet {
         let mut rows = Vec::new();
         let mut total = crate::print::common::EmployeeSums::default();
         let mut benefit = Amount::ZERO;
-        let blank = |a: Amount| format::amount_or_blank(a);
         for (i, emp) in employees.iter().enumerate() {
             let e = &sums[&emp.id];
             let tl = Timeline::load(ctx, &s.org, emp)?;
@@ -134,53 +134,9 @@ impl PrintForm for PayrollSheet {
             total.esv += e.esv;
             total.separate_to_pay += e.separate_to_pay;
             total.month_to_pay += e.month_to_pay;
-            rows.push(vec![
-                (i + 1).to_string(),
-                emp.code.clone(),
-                emp.name.clone(),
-                position,
-                format::amount(terms.salary),
-                if e.worked_days > 0 {
-                    e.worked_days.to_string()
-                } else {
-                    String::new()
-                },
-                blank(e.get(Category::Basic)),
-                blank(e.get(Category::Bonus)),
-                blank(e.get(Category::Vacation)),
-                blank(e.get(Category::Sick)),
-                blank(e.get(Category::Other)),
-                format::amount(e.accrued()),
-                blank(e.pdfo),
-                blank(e.military_levy),
-                blank(e.other_deductions()),
-                format::amount(e.withheld()),
-                blank(e.separate_to_pay),
-                format::amount(e.month_to_pay),
-                blank(e.esv),
-            ]);
+            rows.push(sheet_row(i, emp, position, &terms, e));
         }
-        let totals = vec![
-            String::new(),
-            String::new(),
-            "Разом".to_string(),
-            format!("працівників: {}", employees.len()),
-            String::new(),
-            String::new(),
-            blank(total.get(Category::Basic)),
-            blank(total.get(Category::Bonus)),
-            blank(total.get(Category::Vacation)),
-            blank(total.get(Category::Sick)),
-            blank(total.get(Category::Other)),
-            format::amount(total.accrued()),
-            format::amount(total.pdfo),
-            format::amount(total.military_levy),
-            blank(total.other_deductions()),
-            format::amount(total.withheld()),
-            blank(total.separate_to_pay),
-            format::amount(total.month_to_pay),
-            format::amount(total.esv),
-        ];
+        let totals = totals_row(&total, employees.len());
         let footnote = if benefit.is_zero() {
             String::new()
         } else {
@@ -225,11 +181,78 @@ impl PrintForm for PayrollSheet {
             "words": words::words_uah(total.month_to_pay),
             "footnote": footnote,
             "signatures": [
-                data::signature("Затверджую", data::head_position(&org), &org.director_name),
-                data::signature("Перевірив", "Головний бухгалтер", &org.accountant_name),
-                data::signature("Склав", "Бухгалтер", &engine::kernel::SignatoryName::BLANK),
+                data::head_signature("Затверджую", &org),
+                data::accountant_signature("Перевірив", &org),
+                data::signature("Склав", "Бухгалтер", &SignatoryName::BLANK),
             ],
         });
         Ok(source(PAYROLL_SHEET_TYP, data, file_name))
     }
+}
+
+/// The row of an employee.
+fn sheet_row(
+    i: usize,
+    emp: &Employee,
+    position: String,
+    terms: &Terms,
+    e: &crate::print::common::EmployeeSums,
+) -> Vec<String> {
+    let blank = |a: Amount| format::amount_or_blank(a);
+    vec![
+        (i + 1).to_string(),
+        emp.code.clone(),
+        emp.name.clone(),
+        position,
+        // the tariff of an hourly employee is for an hour, not for the month
+        if terms.hourly {
+            format!("{} за год.", format::amount(terms.salary))
+        } else {
+            format::amount(terms.salary)
+        },
+        if e.worked_days > 0 {
+            e.worked_days.to_string()
+        } else {
+            String::new()
+        },
+        blank(e.get(Category::Basic)),
+        blank(e.get(Category::Bonus)),
+        blank(e.get(Category::Vacation)),
+        blank(e.get(Category::Sick)),
+        blank(e.get(Category::Other)),
+        format::amount(e.accrued()),
+        blank(e.pdfo),
+        blank(e.military_levy),
+        blank(e.other_deductions()),
+        format::amount(e.withheld()),
+        blank(e.separate_to_pay),
+        format::amount(e.month_to_pay),
+        blank(e.esv),
+    ]
+}
+
+/// The row «Разом».
+fn totals_row(total: &crate::print::common::EmployeeSums, employees: usize) -> Vec<String> {
+    let blank = |a: Amount| format::amount_or_blank(a);
+    vec![
+        String::new(),
+        String::new(),
+        "Разом".to_string(),
+        format!("працівників: {}", employees),
+        String::new(),
+        String::new(),
+        blank(total.get(Category::Basic)),
+        blank(total.get(Category::Bonus)),
+        blank(total.get(Category::Vacation)),
+        blank(total.get(Category::Sick)),
+        blank(total.get(Category::Other)),
+        format::amount(total.accrued()),
+        format::amount(total.pdfo),
+        format::amount(total.military_levy),
+        blank(total.other_deductions()),
+        format::amount(total.withheld()),
+        blank(total.separate_to_pay),
+        format::amount(total.month_to_pay),
+        format::amount(total.esv),
+    ]
 }

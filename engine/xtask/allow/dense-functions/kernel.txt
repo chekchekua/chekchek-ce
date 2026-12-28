@@ -1,0 +1,7 @@
+# The zone `kernel` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/crates/kernel/src/thousands.rs 3
+engine/crates/kernel/src/trace/calc.rs 1
+engine/crates/kernel/src/trace/json.rs 2
+engine/crates/kernel/src/values/address.rs 1

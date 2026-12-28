@@ -9,12 +9,13 @@
 //! * [`attrs`] — the statistical attributes of the core catalogs (КВЕД of the revenue and costs,
 //!   ОНП-2020 of the costs, the kinds of the expense items and assets);
 //! * [`compute`] — the exact values from the general ledger and the personnel records (the port
-//!   `engine::ports::Staffing`); [`rounding`] — the presented values by algorithm R of the kernel
-//!   with the controls of the form; [`form`] — the values of the form by the codes of its rows and
-//!   columns ([`form::survey_values`]), from which the report [`crate::reports::enterprise_survey`]
-//!   and the XML of the electronic form are built.
+//!   `module_sdk_ledger::ports::Staffing`); [`rounding`] — the presented values by algorithm R of
+//!   the kernel with the controls of the form; [`form`] — the values of the form by the codes of
+//!   its rows and columns ([`form::survey_values`]), from which the report
+//!   [`crate::reports::enterprise_survey`] and the XML of the electronic form are built.
 
 pub mod attrs;
+mod before_start;
 pub mod compute;
 pub mod edition;
 pub mod form;

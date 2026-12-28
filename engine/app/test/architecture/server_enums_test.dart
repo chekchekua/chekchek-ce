@@ -1,5 +1,4 @@
-// The server's closed lists are generated, not copied (only the enums, no typed
-// client of the API). `tool/server_enums.dart` writes
+// The server's closed lists are generated, not copied. `tool/server_enums.dart` writes
 // `lib/core/models/server_enums.g.dart` from the `rpc.discover` document
 // (`docs/api/openrpc.json`): every named schema of `components.schemas` with
 // `enum`, its codes in the server's order and its names (`x-enumLabels`,

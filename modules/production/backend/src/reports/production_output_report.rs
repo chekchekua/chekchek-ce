@@ -1,18 +1,23 @@
 //! «Випуск продукції» (`production.output_report`): every output document of the period with the
 //! quantity, the planned valuation, the actual cost after the closing (planned plus the corrections
-//! of its batch) and the deviation.
+//! of its batch) and the deviation. The actual cost is known only after the closing of the month,
+//! so the output of a month not closed yet has a blank one, not the planned amount. The closing
+//! corrects the cost of the works and services of a month as a whole, not by document, so theirs
+//! stays blank here; the cost sheet shows it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::stock::register::StockRecord;
-use engine::typed::{FieldSet, RegisterRecord, ReportParams};
-use kernel::Exact;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{FieldSet, RegisterRecord, ReportParams};
 
-use super::production_cost_sheet::percent;
-use super::{DivisionProductFilter, RangeParams, matches, name_of, org_range, read_params};
+use super::percent;
+use super::{
+    DivisionProductFilter, RangeParams, closed_months, matches, name_of, org_range, read_params,
+};
 use crate::closing::step::LEVELS;
 use crate::model::divisions;
 use crate::registers::{OutputRecord, ReleaseKind};
@@ -79,10 +84,11 @@ impl Report for OutputReport {
             }
         }
         let row_corrections = row_corrections(&movements, &corrections)?;
+        let closed = closed_months(ctx, org, from, to)?;
         let names = ctx.names();
         let mut r = ReportResult::new(
             "Випуск продукції",
-            engine::report::period_subtitle(from, to),
+            subtitle(from, to, &movements, &closed),
             vec![
                 DOCUMENT.column("Документ"),
                 DATE.column("Дата"),
@@ -96,20 +102,20 @@ impl Report for OutputReport {
                 DEVIATION_PCT.column("Відхилення, %"),
             ],
         );
-        let (mut tp, mut ta) = (Amount::ZERO, Amount::ZERO);
+        let mut tp = Amount::ZERO;
+        // The total deviation, known when every row has one.
+        let mut deviation = Some(Amount::ZERO);
         let mut qty_by_product: BTreeMap<String, Qty> = BTreeMap::new();
         for ((m, o), correction) in movements.iter().zip(row_corrections) {
             let d = o.division.map(|x| x.to_string());
             let item = o.item.map(|x| x.to_string());
             let qty = o.qty;
             let planned = o.planned_amount;
-            let actual = planned + correction;
-            let label = match o.kind {
-                Some(ReleaseKind::Semi) => "напівфабрикат",
-                Some(ReleaseKind::Service) => "роботи, послуги",
-                Some(ReleaseKind::ByProduct) => "супутня продукція",
-                Some(ReleaseKind::Product) | None => "готова продукція",
-            };
+            let known =
+                closed.contains(&Period::of(m.moment.date)) && o.kind != Some(ReleaseKind::Service);
+            let correction = known.then_some(correction);
+            let actual = correction.map(|correction| planned + correction);
+            let share = correction.map(|correction| percent(correction, planned));
             let title = ctx
                 .document_title(&m.recorder_id)?
                 .unwrap_or_else(|| m.recorder_id.to_string());
@@ -119,29 +125,63 @@ impl Report for OutputReport {
                     .put(&DATE, &m.moment.date)
                     .put(&DIVISION, &name_of(&names, &d, divisions::NO_DIVISION))
                     .put(&PRODUCT, &name_of(&names, &item, ""))
-                    .put(&KIND, &label.to_string())
+                    .put(&KIND, &kind_label(o.kind).to_string())
                     .put(&QTY, &qty)
                     .put(&PLANNED, &planned)
-                    .put(&ACTUAL, &actual)
-                    .put(&DEVIATION, &correction)
-                    .put(&DEVIATION_PCT, &percent(correction, planned))
+                    .put_opt(&ACTUAL, actual.as_ref())
+                    .put_opt(&DEVIATION, correction.as_ref())
+                    .put_opt(&DEVIATION_PCT, share.as_ref())
                     .drill(&DOCUMENT, Drill::document(m.recorder_id)),
             );
             tp += planned;
-            ta += actual;
+            deviation = deviation.zip(correction).map(|(sum, part)| sum + part);
             if let Some(i) = item {
                 *qty_by_product.entry(i).or_default() += qty;
             }
         }
         r.totals.put(PLANNED.key(), tp);
-        r.totals.put(ACTUAL.key(), ta);
-        r.totals.put(DEVIATION.key(), ta - tp);
+        if let Some(deviation) = deviation {
+            r.totals.put(ACTUAL.key(), tp + deviation);
+            r.totals.put(DEVIATION.key(), deviation);
+        }
         if qty_by_product.len() == 1 {
             r.totals
                 .put(QTY.key(), qty_by_product.values().copied().sum::<Qty>());
         }
         Ok(r)
     }
+}
+
+fn kind_label(kind: Option<ReleaseKind>) -> &'static str {
+    match kind {
+        Some(ReleaseKind::Semi) => "напівфабрикат",
+        Some(ReleaseKind::Service) => "роботи, послуги",
+        Some(ReleaseKind::ByProduct) => "супутня продукція",
+        Some(ReleaseKind::Product) | None => "готова продукція",
+    }
+}
+
+/// The period, with the months whose output has no actual cost yet.
+fn subtitle(
+    from: NaiveDate,
+    to: NaiveDate,
+    movements: &[(StoredMovement, OutputRecord)],
+    closed: &BTreeSet<Period>,
+) -> String {
+    let open: BTreeSet<Period> = movements
+        .iter()
+        .map(|(m, _)| Period::of(m.moment.date))
+        .filter(|month| !closed.contains(month))
+        .collect();
+    let period = module_sdk_ledger::report::period_subtitle(from, to);
+    if open.is_empty() {
+        return period;
+    }
+    let months: Vec<String> = open.iter().map(|month| month.label_ua()).collect();
+    format!(
+        "{period} (місяць не закрито: {} — фактичну собівартість порахує закриття)",
+        months.join(", ")
+    )
 }
 
 /// The batch correction of every output row. Rows of products and semis get the correction of the

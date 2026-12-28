@@ -6,7 +6,7 @@ mod pay;
 mod signals;
 mod staff;
 
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     signals::register(m);
     pay::register(m);
     staff::register(m);

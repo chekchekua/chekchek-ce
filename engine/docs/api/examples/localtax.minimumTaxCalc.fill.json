@@ -1,0 +1,211 @@
+{
+  "method": "localtax.minimumTaxCalc.fill",
+  "examples": [
+    {
+      "name": "Розрахунок за 2024 рік — мінімум 1 400 грн з 1 га ріллі",
+      "description": "Сценарій «ТОВ на єдиному податку, МПЗ за 2024 рік: різниця 9 000,00 у рядку 11 J0103508, файл один — без додатка», крок 4 «Розрахунок за 2024 рік — мінімум 1 400 грн з 1 га ріллі»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "localtax.minimum_tax_calc",
+            "org": "$org",
+            "date": "2024-12-31",
+            "header": {
+              "agriculturalShare": 100
+            },
+            "tables": {}
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$filled",
+          "type": "localtax.minimum_tax_calc",
+          "org": "$org",
+          "number": "",
+          "date": "2024-12-31",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "agriculturalShare": 100,
+            "mpzTotal": "14000.00",
+            "countedTaxes": "5000.00",
+            "mpzDifference": "9000.00"
+          },
+          "tables": {
+            "plots": [
+              {
+                "plot": "$own",
+                "cadastralNumber": "3299999000:04:004:0001",
+                "plotTenure": "OWNED",
+                "areaHa": "10",
+                "arableHa": "10",
+                "ngo": "100000.00",
+                "mpzCoefficient": "0.05",
+                "months": 12,
+                "byFormula": "5000.00",
+                "floorArable": "14000.00",
+                "mpz": "14000.00",
+                "plot$": "Поле № 1",
+                "plotTenure$": "Власна"
+              }
+            ],
+            "paidTaxes": [
+              {
+                "tax": "SINGLE_TAX",
+                "paid": "5000.00",
+                "counted": "5000.00",
+                "tax$": "Єдиний податок"
+              }
+            ]
+          },
+          "totals": {
+            "taxIncrease": "9000.00"
+          },
+          "parties": [],
+          "typeLabel": "Розрахунок мінімального податкового зобов'язання",
+          "org$": "ТОВ «Приклад Нива»",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "fop/legal-entity-minimum-tax-liability-2024-without-annex",
+        "step": 4,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Організації з таким ідентифікатором немає",
+      "description": "Сценарій «Розрахунок МПЗ юридичної особи: земельний податок лише за с/г угіддя 1 620,00, 20 % оренди 270,00; за частки 75 % податок на прибуток зараховано повністю», крок 8 «Організації з таким ідентифікатором немає»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "localtax.minimum_tax_calc",
+            "org": "$id6",
+            "date": "2026-12-31",
+            "header": {
+              "agriculturalShare": 75
+            },
+            "tables": {}
+          }
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Організацію не знайдено",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "organization",
+          "id": "$id6"
+        }
+      },
+      "x-source": {
+        "case": "local-taxes/minimum-tax-calc-fill-from-payments",
+        "step": 8,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Рік, для якого коефіцієнта індексації ще не оприлюднено (ст. 289 ПКУ), — розрахунку немає",
+      "description": "Сценарій «Розрахунок МПЗ юридичної особи: земельний податок лише за с/г угіддя 1 620,00, 20 % оренди 270,00; за частки 75 % податок на прибуток зараховано повністю», крок 7 «Рік, для якого коефіцієнта індексації ще не оприлюднено (ст. 289 ПКУ), — розрахунку немає»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "localtax.minimum_tax_calc",
+            "org": "$org",
+            "date": "2027-12-31",
+            "header": {
+              "agriculturalShare": 75
+            },
+            "tables": {}
+          }
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Для ділянки «Рілля, поле № 4» немає коефіцієнта індексації НГО на 2027 рік (норма «Коефіцієнт індексації нормативної грошової оцінки землі», ст. 289 ПКУ). Додайте її версію в «Нормах законодавства» або НГО з витягу на рік у картці ділянки",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "local-taxes/minimum-tax-calc-fill-from-payments",
+        "step": 7,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Рік до 2022 — мінімального податкового зобов'язання ще не було",
+      "description": "Сценарій «Розрахунок МПЗ юридичної особи: земельний податок лише за с/г угіддя 1 620,00, 20 % оренди 270,00; за частки 75 % податок на прибуток зараховано повністю», крок 6 «Рік до 2022 — мінімального податкового зобов'язання ще не було»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "localtax.minimum_tax_calc",
+            "org": "$org",
+            "date": "2021-12-31",
+            "header": {
+              "agriculturalShare": 75
+            },
+            "tables": {}
+          }
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Мінімальне податкове зобов'язання визначають починаючи з 2022 року (п. 64 підрозд. 10 розд. XX ПКУ)",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "date",
+              "message": "Мінімальне податкове зобов'язання визначають починаючи з 2022 року (п. 64 підрозд. 10 розд. XX ПКУ)",
+              "code": "BUSINESS_RULE",
+              "rule": null,
+              "params": null,
+              "pointer": "/date"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "local-taxes/minimum-tax-calc-fill-from-payments",
+        "step": 6,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": false
+}

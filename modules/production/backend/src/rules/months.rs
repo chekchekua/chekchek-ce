@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use engine::closing::MonthStatus;
-use engine::prelude::*;
-use engine::{Area, CheckCtx};
+use module_sdk_ledger::closing::MonthStatus;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, CheckCtx};
 
 use crate::registers;
 
@@ -20,7 +20,7 @@ use crate::registers;
 ///   re-closing.
 pub fn months(ctx: &ReadCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Period>> {
     months_by(ctx, org, area, &mut |year| {
-        let report = engine::closing::status(ctx, org, year)?;
+        let report = module_sdk_ledger::closing::status(ctx, org, year)?;
         Ok(report.months.iter().map(|m| (m.period, m.status)).collect())
     })
 }
@@ -35,7 +35,7 @@ pub fn months_in(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Period
         if let Some(s) = memo.borrow().get(&(*org, year)) {
             return Ok(s.as_ref().clone());
         }
-        let report = engine::closing::status(&ctx.read, org, year)?;
+        let report = module_sdk_ledger::closing::status(&ctx.read, org, year)?;
         let s: Vec<(Period, MonthStatus)> =
             report.months.iter().map(|m| (m.period, m.status)).collect();
         memo.borrow_mut().insert((*org, year), Rc::new(s.clone()));

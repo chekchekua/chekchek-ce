@@ -2,8 +2,9 @@
 //! calculations of the year before it.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 fn quarter_end(d: NaiveDate) -> bool {
     let p = Period::of(d);
@@ -16,7 +17,7 @@ pub(crate) fn check_quarter_date(doc: &Document, errors: &mut Vec<FieldError>) {
             "date",
             format!(
                 "Розрахунок складають за квартал (п. 249.1, 257.1 ПКУ): дата — останній день кварталу, а не {}",
-                kernel::format_date_ua(doc.date)
+                module_sdk_ledger::kernel::format_date_ua(doc.date)
             ),
         ));
     }
@@ -26,10 +27,10 @@ pub(crate) fn check_quarter_date(doc: &Document, errors: &mut Vec<FieldError>) {
 /// by the index of the documents of a period (organization × type × the year up to the date of
 /// `doc`): the form recalculates from them.
 pub(crate) fn earlier_in_year<K: Kind>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Document>> {
-    let from = kernel::dates::first_day_of_year(doc.date);
+    let from = dates::first_day_of_year(doc.date);
     Ok(ctx
         .documents_of_period(&doc.org, K::CODE, from, doc.date)?
         .into_iter()

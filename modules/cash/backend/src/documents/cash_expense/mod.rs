@@ -10,8 +10,8 @@ pub mod print {
     pub mod cash_payment_order;
 }
 
-use engine::cash::HolderKind;
-use engine::typed::FieldSet;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::documents::money_common::{MONEY_MOVES, MoneyDocSpec, OpAccess};
 use crate::model::ops::Op;

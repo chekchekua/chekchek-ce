@@ -7,11 +7,15 @@ pub mod print {
 }
 pub mod validate;
 
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Months;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldValue;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::common::{
     HrEvent, OrderTerms, TermsFields, check_terms, header_employee, hr_write, terms_record,
 };
@@ -23,7 +27,7 @@ pub mod model;
 
 pub use model::HireHeader;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Прийняття на роботу».
     pub Hire = doc_types::HIRE
 );
@@ -37,6 +41,8 @@ impl DocumentType for Hire {
             "Прийняття на роботу",
         )
         .number_prefix("ПР-")
+        // The limit of the employees of a single tax payer is checked on it.
+        .capability(Cap::Hire)
         .printable()
         .fields(
             HireHeader::field_metas()
@@ -63,7 +69,11 @@ impl DocumentType for Hire {
         )
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = HireHeader::F;
         doc.header.unset(f.probation_end);
         if let (Some(start), Some(m)) = (
@@ -73,7 +83,7 @@ impl DocumentType for Hire {
             // A term counted in months ends on the corresponding day of its last month, or on the
             // last day of a month that has no such day (КЗпП ч. 3 ст. 241-1); `Months::after`
             // clamps to the month end. The end is not moved off a day off.
-            && let Some(end) = kernel::Months::of_count(m).after(start)
+            && let Some(end) = Months::of_count(m).after(start)
         {
             doc.header.write(f.probation_end, end);
         }
@@ -82,7 +92,7 @@ impl DocumentType for Hire {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -150,10 +160,10 @@ const CARD_TERMS: [&str; 4] = [
 /// The rate without one on the card is the full rate of a new order. An offer: a written order
 /// keeps the terms it was written with (ст. 9 Закону № 996-XIV), whatever the card says today.
 pub(crate) fn derive_card_terms(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let card = match scope.id(HireHeader::F.employee.name()) {
         Some(id) => reads
             .catalog_item_opt(&id)?
@@ -164,7 +174,7 @@ pub(crate) fn derive_card_terms(
     let of_card = card
         .as_ref()
         .and_then(|c| c.data.get(scope.field))
-        .filter(|v| !engine::meta::derived::blank(v))
+        .filter(|v| !derived::blank(v))
         .cloned();
     if scope.field == TermsFields::F.work_rate.name() {
         return Ok(Some(of_card.unwrap_or_else(|| json!("1"))));
@@ -179,22 +189,22 @@ pub(crate) const SALARY_RULE: &str = "payroll.hireSalary";
 const SALARY_FROM: [&str; 4] = ["employee", "position", "division", "startDate"];
 
 /// The derived «Оклад» of a hire (QA it-diia-demo-c-10): like the order of BAS — the
-/// salary of the card of the employee; else the salary of the position in the staffing table in
+/// salary of the card of the employee (zero when the pay is by piece rates); else the salary of the position in the staffing table in
 /// force on the start date (hr-full §5.4), of the division when the order names one; else
 /// «Оклад за штатним розписом» of the position card; until the accountant enters the salary.
 /// An offer: the salary of the card is in force only «доки немає кадрових документів», so a
 /// written order keeps its own.
 pub(crate) fn derive_salary(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (f, t) = (HireHeader::F, TermsFields::F);
-    let reads: &dyn engine::BoundedReads = ctx;
-    let out = |s: Amount| Some(engine::typed::FieldValue::write_value(&s));
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
+    let out = |s: Amount| Some(FieldValue::write_value(&s));
     if let Some(id) = scope.id(f.employee.name())
         && let Some(card) = reads.catalog_item_opt(&id)?
         && card.catalog_type == EMPLOYEE
-        && let Some(s) = card.data.read(t.salary)?.filter(|s| s.is_positive())
+        && let Some(s) = card.data.read(t.salary)?
     {
         return Ok(out(s));
     }
@@ -211,8 +221,8 @@ pub(crate) fn derive_salary(
     let scheduled = crate::hr::queries::staffing::current(reads, &org, start)?
         .and_then(|(_, rows)| {
             rows.into_iter()
-                .filter(|r| r.position == position && !r.salary.is_zero())
-                .find(|r| division.is_none_or(|d| d == r.division))
+                .filter(|r| r.position.id() == position && !r.salary.is_zero())
+                .find(|r| division.is_none_or(|d| d == r.division.id()))
         })
         .map(|r| r.salary);
     let salary = match scheduled {
@@ -225,16 +235,16 @@ pub(crate) fn derive_salary(
     Ok(salary.and_then(out))
 }
 
-/// The invariants of the hire order (`engine::typed::DocInvariants`): the terms, the employee (a
-/// civil-law contractor, the age, an employment already in force) and the rules of [`validate`].
-/// The order is read as a draft; a malformed value is an error of its field and stops the
-/// document's own checks.
+/// The invariants of the hire order (`module_sdk_ledger::typed::DocInvariants`): the terms, the
+/// employee (a civil-law contractor, the age, an employment already in force) and the rules of
+/// [`validate`]. The order is read as a draft; a malformed value is an error of its field and stops
+/// the document's own checks.
 impl DocInvariants for Hire {
     type Reading = DocDraft<Hire>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -265,8 +275,7 @@ impl DocInvariants for Hire {
                 Timeline::load_for_hire(ctx, &doc.doc.org, &emp, AnyDocRef(doc.doc.id), start)?;
             if tl.is_employed_on(start) {
                 let from = tl.employment_start(start);
-                // saturate: text for the user: a missing value shows as empty text
-                let since = from.map(fmt_date).unwrap_or_default();
+                let since = from.map(fmt_date).or_blank();
                 // The employment comes from «Дата прийняття» on the card (an employee taken over
                 // without an order: the first version of the timeline has no order), so an order
                 // from a later date is a second hire.
@@ -290,11 +299,8 @@ impl DocInvariants for Hire {
 /// Registers the document type and its print forms.
 pub fn register(m: &mut ModuleBuilder<'_>) {
     // Registers the rule that derives the salary of a hire.
-    m.derive_rule(SALARY_RULE, engine::meta::derived::offers(derive_salary));
-    m.derive_rule(
-        CARD_TERMS_RULE,
-        engine::meta::derived::offers(derive_card_terms),
-    );
+    m.derive_rule(SALARY_RULE, derived::offers(derive_salary));
+    m.derive_rule(CARD_TERMS_RULE, derived::offers(derive_card_terms));
     m.document(Hire)
         .print(print::hire_order::HireOrder)
         .typed::<Hire>()

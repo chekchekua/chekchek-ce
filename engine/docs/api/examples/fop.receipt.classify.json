@@ -2,12 +2,12 @@
   "method": "fop.receipt.classify",
   "examples": [
     {
-      "name": "Бухгалтер класифікує надходження — «не дохід»",
-      "description": "Сценарій «ФОП групи 3: ручна операція Дт 313 Кт 311 20 000,00 — не дохід; надходження без ролі рахунку — «Потребує класифікації», закриття стоїть», крок 6 «Бухгалтер класифікує надходження — «не дохід»»",
+      "name": "Рішення бухгалтера — «Не дохід»",
+      "description": "Сценарій «ТОВ на єдиному податку з підставою «Стан на початок ведення обліку»: оплата вступного боргу 100 000,00 — дохід, доки бухгалтер не вкаже «Не дохід»», крок 5 «Рішення бухгалтера — «Не дохід»»",
       "params": [
         {
           "name": "id",
-          "value": "$unknown"
+          "value": "$paid"
         },
         {
           "name": "kind",
@@ -15,19 +15,45 @@
         },
         {
           "name": "comment",
-          "value": "Повернення помилково перерахованих коштів"
+          "value": "Продано до переходу на єдиний податок"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "docId": "$paid",
+          "kind": "NONE"
+        }
+      },
+      "x-source": {
+        "case": "fop/legal-transition-unknown-by-initial-status",
+        "step": 5,
+        "implicit": false
+      }
+    },
+    {
+      "name": "ФОП на загальній системі: надходження 10 000,00 на 685 просить класифікації, після «Інший дохід» місяць закривається, ЄСВ 2 200,00",
+      "description": "Сценарій «ФОП на загальній системі: надходження 10 000,00 на 685 просить класифікації, після «Інший дохід» місяць закривається, ЄСВ 2 200,00», крок 5",
+      "params": [
+        {
+          "name": "id",
+          "value": "$unknown"
+        },
+        {
+          "name": "kind",
+          "value": "OTHER"
         }
       ],
       "result": {
         "name": "result",
         "value": {
           "docId": "$unknown",
-          "kind": "NONE"
+          "kind": "OTHER"
         }
       },
       "x-source": {
-        "case": "fop/receipts/manual-operation-own-transfer-not-income",
-        "step": 6,
+        "case": "fop/receipts/general-system-receipt-classified",
+        "step": 5,
         "implicit": false
       }
     }

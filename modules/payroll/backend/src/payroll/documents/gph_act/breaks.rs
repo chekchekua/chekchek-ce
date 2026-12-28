@@ -13,13 +13,14 @@
 //! days are derived of the dates until the accountant changes them.
 
 use chrono::{Datelike, NaiveDate};
-use engine::explain::{Explain, Subject};
-use engine::meta::derived::DeriveScope;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldSet, Ref, TableId, TypedRow};
-use kernel::WorkingDays;
-use kernel::trace::{Calc, Source, Val};
+use module_sdk_ledger::explain::{Explain, Subject};
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::kernel::trace::{Calc, Source, Val};
+use module_sdk_ledger::meta::derived::DeriveScope;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldValue;
+use module_sdk_ledger::typed::{DocFields, FieldSet, Ref, TableId, TypedRow};
 
 use crate::hr::Calendar;
 use crate::payroll::calc::{AccrualRow, T_ACCRUALS};
@@ -59,7 +60,7 @@ pub struct BreakLine {
 
 /// The working days of the row by the calendar of the date.
 pub(crate) fn derive_break_days(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     scope: &DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let f = BreakLine::F;
@@ -73,7 +74,7 @@ pub(crate) fn derive_break_days(
     if to < from {
         return Ok(None);
     }
-    Ok(Some(engine::typed::FieldValue::write_value(
+    Ok(Some(FieldValue::write_value(
         &Calendar::load(ctx)?.working(from, to),
     )))
 }
@@ -92,7 +93,7 @@ pub(super) fn total(doc: &Document) -> Result<Amount> {
 pub(super) fn accruals(
     doc: &Document,
     kinds: &Kinds,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
 ) -> Result<Vec<(usize, AccrualRow)>> {
     let kind = kinds.by_code(kind_codes::GIG_BREAK)?;
     let mut out = Vec::new();
@@ -183,8 +184,8 @@ pub(super) fn check(
                     f.date_from,
                     format!(
                         "перерва має бути в межах строку договору ({}–{})",
-                        kernel::format_date_ua(cf),
-                        kernel::format_date_ua(ct)
+                        module_sdk_ledger::kernel::format_date_ua(cf),
+                        module_sdk_ledger::kernel::format_date_ua(ct)
                     ),
                 ));
             }
@@ -289,8 +290,8 @@ pub(super) fn notices(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Noti
                     f.date_from,
                     format!(
                         "Перерва з {} — раніше, ніж через {months} міс. безперервної роботи за гіг-контрактом (з {}; ч. 5 ст. 21 Закону № 1667-IX). Якщо контракт передбачає коротший строк, укажіть його в картці договору «Право на перерву через, міс.»",
-                        kernel::format_date_ua(from),
-                        kernel::format_date_ua(since),
+                        module_sdk_ledger::kernel::format_date_ua(from),
+                        module_sdk_ledger::kernel::format_date_ua(since),
                     ),
                 ),
             ));
@@ -303,7 +304,7 @@ pub(super) fn notices(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Noti
 fn posted_acts(
     ctx: &dyn PostingReads,
     doc: &Document,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
 ) -> Result<Vec<Document>> {
     let mut out = Vec::new();
     for d in ctx.all_documents(&DocFilter {
@@ -327,7 +328,7 @@ fn posted_acts(
 fn continuous_since(
     ctx: &dyn PostingReads,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     contract: Ref<GphContract>,
 ) -> Result<Option<NaiveDate>> {
     let f = <GphContractData as FieldSet>::F;

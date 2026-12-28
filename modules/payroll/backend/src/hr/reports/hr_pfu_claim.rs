@@ -7,16 +7,16 @@
 //! [`crate::hr::queries::pfu_claims`].
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::CellStyle;
-use engine::typed::{FieldSet, ReportParams, ReportRowValues};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::CellStyle;
+use module_sdk_ledger::typed::{FieldSet, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::queries::pfu_claims::{self, ClaimRow, Section};
 use crate::hr::reports::common::{OrgParams, check_range, read_params};
 use crate::hr::rules::notices::HrReportNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// `hr.pfu_claim` «Дані для заяви-розрахунку до ПФУ».
 pub struct PfuClaim;
@@ -37,7 +37,7 @@ pub struct PfuClaimParams {
 /// A row of the report: the summary row of a section of the заява-розрахунок (level 0) or a
 /// certificate in that section (level 1). A zero amount shows as blank, as in the other money
 /// columns.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq, Default)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq, Default)]
 pub struct PfuClaimRow {
     /// The summary row of the section (1, 2, 4).
     #[column(label = "Рядок")]
@@ -92,7 +92,7 @@ pub struct PfuClaimRow {
 }
 
 /// The report totals: the sums of the certificates (zero included).
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 struct PfuClaimTotals {
     #[column(label = "Сума всього")]
     amount: Amount,
@@ -105,11 +105,9 @@ fn flow(a: Amount) -> Option<Amount> {
     (!a.is_zero()).then_some(a)
 }
 
-fn row(n: usize, r: &ClaimRow) -> ReportRow {
+fn row(n: i64, r: &ClaimRow) -> ReportRow {
     let cells = PfuClaimRow {
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
-        n: i64::try_from(n).ok(),
+        n: Some(n),
         last_name: Some(r.person.last_name.clone()),
         first_name: Some(r.person.first_name.clone()),
         middle_name: Some(r.person.middle_name.clone()),
@@ -176,8 +174,7 @@ impl Report for PfuClaim {
         let rows: Vec<ClaimRow> = pfu_claims::load(ctx, &org)?
             .into_iter()
             .filter(|r| {
-                // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-                // nothing to the books
+                // saturate: a claim without a decision yet is listed by the date of its document
                 let d = r.decision.unwrap_or(r.doc_date);
                 from <= d && d <= to
             })

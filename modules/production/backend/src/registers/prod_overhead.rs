@@ -1,8 +1,10 @@
 //! Register `production.overhead` «Розподіл загальновиробничих витрат».
 
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::attrs::Attr;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use serde::{Deserialize, Serialize};
 
 use crate::model::articles::Behavior;
 
@@ -35,6 +37,17 @@ pub struct OverheadRecord {
     pub unallocated: Amount,
     #[resource(label = "База розподілу продукту")]
     pub base: Amount,
+}
+
+/// The attribute of the part allocated to a product of a workshop that the division serves: the
+/// workshop, whose 23 has it. A product of the division itself has no such attribute.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct ServedShop(pub Ref<Division>);
+
+impl Attr for ServedShop {
+    const KEY: &'static str = "workshop";
 }
 
 pub fn def() -> RegisterDef {

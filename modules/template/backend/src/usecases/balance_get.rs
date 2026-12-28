@@ -2,15 +2,15 @@
 //! the end of a day, by owner and item. A thin use case: it checks the input and the organization,
 //! then calls the read model in `queries` that the report also uses.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 
 use crate::queries::{Balance, balances};
 use crate::reports::TEMPLATE_STATEMENT;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct BalanceGetInput {
         org: ["required", "uuid"],
@@ -36,15 +36,19 @@ impl Query for BalanceGet {
     ];
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = BalanceGetInput;
     type Output = Balance;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: BalanceGetInput, ctx: &engine::ReadCtx<'_>) -> Result<Balance> {
+    fn execute(
+        &self,
+        input: BalanceGetInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Balance> {
         let org = ctx.catalog_item_of(Organization::CODE, &input.org)?.id;
         let date = input
             .date

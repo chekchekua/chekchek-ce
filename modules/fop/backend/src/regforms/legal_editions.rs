@@ -20,14 +20,19 @@
 //!
 //! The rows are those of the computed declaration (the columns of J0103509 have the same rows
 //! 01–12). Clarifying declarations of these editions and the annex of the minimum tax liability are
-//! not produced (`engine/docs/help/16-fop.md`, «Обмеження»): filling rejects them with the reason.
+//! not produced (`modules/fop/docs/help/16-fop.md`, «Обмеження»): filling rejects them with the reason.
 
-use engine::calendar::FilingPeriod;
-use engine::prelude::*;
-use regforms::forms::{
+use module_sdk_ledger::calendar::FilingPeriod;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::InYear;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::forms::{
     Dec2, Int, J0103203, J0103507, J0103507Required, J0103508, J0103508Required,
 };
-use regforms::{Check, DocState, FillRequest, Filled, FormPackage, TaxPeriodKind, Term};
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::{
+    Check, DocState, FillRequest, Filled, FormPackage, TaxPeriodKind, Term,
+};
 
 use super::common::{decl_period, ensure_single_tax};
 use crate::model::declaration_rows::legal;
@@ -85,9 +90,9 @@ pub fn package_369() -> FormPackage {
             TaxPeriodKind::HalfYear,
             TaxPeriodKind::NineMonths,
             TaxPeriodKind::Year,
-        ], regforms::PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
-        .valid_from(kernel::period!(2021, 3))
-        .valid_to(kernel::period!(2022, 9))
+        ], PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
+        .valid_from(module_sdk_ledger::kernel::period!(2021, 3))
+        .valid_to(module_sdk_ledger::kernel::period!(2022, 9))
         // Under п. 296.3 ПКУ group 3 payers file within the deadlines of a quarterly period, for
         // the year too (пп. 49.18.2 ПКУ, the core norm `tax_filing_days_quarter`), not those of an
         // annual one.
@@ -101,7 +106,7 @@ pub fn package_369() -> FormPackage {
             Term::FilingDays(FilingPeriod::Quarter),
             "",
         );
-    row_checks(p, false)
+    super::legal_cells::describe_369(row_checks(p, false))
 }
 
 /// The package of the edition of the order № 394.
@@ -114,9 +119,9 @@ pub fn package_394() -> FormPackage {
             TaxPeriodKind::HalfYear,
             TaxPeriodKind::NineMonths,
             TaxPeriodKind::Year,
-        ], regforms::PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
-        .valid_from(kernel::period!(2022, 12))
-        .valid_to(kernel::period!(2024, 12))
+        ], PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
+        .valid_from(module_sdk_ledger::kernel::period!(2022, 12))
+        .valid_to(module_sdk_ledger::kernel::period!(2024, 12))
         // Under п. 296.3 ПКУ group 3 payers file within the deadlines of a quarterly period, for
         // the year too (пп. 49.18.2 ПКУ, the core norm `tax_filing_days_quarter`), not those of an
         // annual one.
@@ -130,31 +135,33 @@ pub fn package_394() -> FormPackage {
             Term::FilingDays(FilingPeriod::Quarter),
             "",
         );
-    row_checks(p, true)
+    super::legal_cells::describe_394(row_checks(p, true))
 }
 
 /// The package of the monthly declaration of the regime of 2 %.
 pub fn package_124() -> FormPackage {
-    FormPackage::new(FORM_124).own_calendar()
+    let p = FormPackage::new(FORM_124).own_calendar()
         .title("Податкова декларація платника єдиного податку третьої групи за ставкою 2 % (місячна)")
         .norm("наказ Мінфіну від 26.04.2022 № 124; п. 9 підрозд. 8 розд. XX ПКУ: податковий період — місяць, декларація — протягом 20 днів після місяця (пп. 9.7)")
-        .periods(&[regforms::InYear::Month])
-        .valid_from(kernel::period!(2022, 4))
-        .valid_to(kernel::period!(2023, 7))
+        .periods(&[InYear::Month])
+        .valid_from(module_sdk_ledger::kernel::period!(2022, 4))
+        .valid_to(module_sdk_ledger::kernel::period!(2023, 7))
         // Under пп. 9.7 п. 9 підрозд. 8 розд. XX ПКУ the deadline is 20 calendar days after the
         // month, the general rule of a monthly period (пп. 49.18.1 ПКУ, the core norm
         // `tax_filing_days_month`).
         .check(Check::new(
             "R004G3 = R002G3 + R003G3",
             "Рядок 4 = рядки 2 + 3",
-        ))
+        ));
+    super::legal_cells::describe_124(p)
 }
 
-/// A clarifying declaration of the editions before 2025 is not made.
+/// A clarifying declaration of the periods before 2025 is not made: п. 50.1 ПКУ asks for the form in
+/// force on the day it is filed, not for that of the period.
 fn refuse_clarifying(req: &FillRequest, form: &str) -> Result<()> {
     if req.state == DocState::Clarifying {
         return Err(Error::business(format!(
-            "Уточнюючу декларацію за формою {form} (редакція до 2025 року) програма не формує: розділ виправлення помилок (рядки самостійного виправлення, штраф п. 50.1 ПКУ) цієї редакції не підтримується. Подайте звітну нову декларацію або заповніть уточнюючу вручну"
+            "Уточнюючу декларацію за формою {form} програма не формує: помилку минулого періоду виправляють за формою, чинною на день подання уточнюючої (п. 50.1 ПКУ). Заповніть її в Електронному кабінеті. «Звітну нову» приймають лише до граничного строку подання"
         )));
     }
     Ok(())
@@ -176,11 +183,7 @@ fn legal_declaration(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<declaration
 
 /// The main kind of activity of the declaration (розд. I).
 fn main_kved(d: &declaration::Declaration) -> Option<String> {
-    d.kveds
-        .iter()
-        .find(|(_, _, m)| *m)
-        .or(d.kveds.first())
-        .map(|(code, _, _)| code.clone())
+    d.main_activity().map(|k| k.code.clone())
 }
 
 fn fill_369(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
@@ -262,15 +265,15 @@ fn fill_124(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 }
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         super::filed_by_single_tax_payers(package_369()),
         fill_369,
     ));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         super::filed_by_single_tax_payers(package_394()),
         fill_394,
     ));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         super::filed_by_single_tax_payers(package_124()),
         fill_124,
     ));

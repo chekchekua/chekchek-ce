@@ -4,11 +4,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/signed_in_user.dart';
+import '../../../core/menu.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/models/sections.dart';
-import '../../../core/providers.dart';
 import '../../../core/reload_on_changes.dart';
-import '../../../core/rpc/change_poller.dart';
 import '../../../core/ui/app_dialog/app_dialog.dart';
 import '../../../core/ui/actions/app_action.dart';
 import '../../../core/ui/actions/app_commands.dart';
@@ -16,12 +16,11 @@ import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/list_builder/list_builder.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../auth/auth_api.dart';
 import '../../auth/auth_controller.dart';
 import '../../auth/password_dialog/password_dialog.dart';
-import '../../help/help_link.dart';
-import '../../sections/sections_provider.dart';
+import '../../../core/ui/help_topic/help_topic.dart';
 import '../access_api.dart';
 import 'agent_tokens_view.dart';
 import '../users_routes.dart';
@@ -53,29 +52,11 @@ final sessionsListProvider = FutureProvider.autoDispose<List<SessionRow>>((
 });
 
 /// While «Хто працює» is shown, re-reads [sessionsListProvider] at the pace of
-/// the change poller, so «Зараз» follows what people open and close: every
-/// [ChangePoller.activeInterval] in the foreground, every
-/// [ChangePoller.backgroundInterval] behind other windows, and never while the
-/// OS has the app put away.
-final sessionsRefreshProvider = Provider.autoDispose<void>((ref) {
-  final poller = ref.watch(changePollerProvider);
-  final backgroundTicks =
-      ChangePoller.backgroundInterval.inMilliseconds ~/
-      ChangePoller.activeInterval.inMilliseconds;
-  var ticks = 0;
-  final timer = Timer.periodic(ChangePoller.activeInterval, (_) {
-    ticks++;
-    final due = switch (poller.pace) {
-      PollPace.active => true,
-      PollPace.background || PollPace.hidden => ticks >= backgroundTicks,
-      PollPace.stopped => false,
-    };
-    if (!due) return;
-    ticks = 0;
-    ref.invalidate(sessionsListProvider);
-  });
-  ref.onDispose(timer.cancel);
-});
+/// the change poller, so «Зараз» follows what people open and close
+/// ([repeatAtPollPace]).
+final sessionsRefreshProvider = Provider.autoDispose<void>(
+  (ref) => repeatAtPollPace(ref, () => ref.invalidate(sessionsListProvider)),
+);
 
 /// Tabs of «Користувачі» (`/admin/users?tab=…`).
 enum UsersTab {
@@ -295,6 +276,7 @@ class _UsersViewState extends ConsumerState<UsersView> {
 
   List<AppAction> _actions(UserInfo? u) {
     final editable = u != null && !u.isSystem;
+    final service = u != null && u.isService;
     const system = 'Службового користувача не змінюють';
     return [
       AppAction(
@@ -316,8 +298,13 @@ class _UsersViewState extends ConsumerState<UsersView> {
       AppAction(
         id: 'setPassword',
         label: 'Задати пароль…',
-        enabled: editable,
-        disabledReason: u == null ? null : system,
+        enabled: editable && !service,
+        disabledReason: u == null
+            ? null
+            : service
+            ? 'Сервіс працює з ключем доступу, а не з паролем: ключ замінюють '
+                  'у «Під\'єднаних сервісах»'
+            : system,
         run: () => _dialog(() => _password(u!)),
       ),
       AppAction(
@@ -344,10 +331,12 @@ class _UsersViewState extends ConsumerState<UsersView> {
           enabled: editable,
           disabledReason: u == null ? null : system,
           destructive: true,
-          confirm:
-              'Користувач «${u?.name}» не зможе увійти, його сеанси буде '
-              'завершено. Його ім\'я лишиться в журналі змін та історії '
-              'версій. Увімкнути знову можна будь-коли.',
+          confirm: service
+              ? 'Сервіс «${u.name}» одразу втратить доступ до бази й не '
+                    'отримуватиме подій. Увімкнути знову можна будь-коли.'
+              : 'Користувач «${u?.name}» не зможе увійти, його сеанси буде '
+                    'завершено. Його ім\'я лишиться в журналі змін та історії '
+                    'версій. Увімкнути знову можна будь-коли.',
           run: () => _toggle(u!),
         ),
       AppAction(
@@ -418,7 +407,11 @@ class _UsersViewState extends ConsumerState<UsersView> {
           role: ColumnRole.code,
           label: 'Вид',
           sortKey: 'kind',
-          value: (u) => u.isSystem ? 'службовий' : 'людина',
+          value: (u) => u.isSystem
+              ? 'службовий'
+              : u.isService
+              ? 'сервіс'
+              : 'людина',
         ),
         GridColumn(
           id: 'position',

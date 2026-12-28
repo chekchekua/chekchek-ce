@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::templates::bounded::{Key, Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded};
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use crate::domain::text::fmt_amount;
@@ -53,6 +53,7 @@ fn sides(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, (Decimal
             return Ok(json!(out));
         }
         let env = Env::load(&ctx.read, **org)?;
+        env.keep_whole_days(&docs);
         let salary_kind = env.kinds.by_code(kind_codes::SALARY)?;
         let facts = accrual_moves(&ctx.read, org, None, far_future(), None)?;
         for emp in Employee::list(&ctx.read, org)? {

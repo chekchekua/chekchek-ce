@@ -6,10 +6,10 @@
 //! report them with the same text). Accounting scenarios cover the texts; this test checks the
 //! number of messages on a field, which a scenario does not see.
 
-use engine::prelude::*;
-use engine::stock::CostingProvider;
-use engine::testing::TestApp;
 use mod_fuel::FuelModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::CostingProvider;
+use module_sdk_ledger::testing::TestApp;
 
 use crate::rules::{NoCosting, NoCostingCalc};
 

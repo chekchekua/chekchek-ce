@@ -3,21 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../../core/format/formatters.dart';
-import '../../../core/models/org_profile.dart';
-import '../../../core/modules/active_modules.dart';
-import '../../../core/session.dart';
-import '../../../core/ui/actions/action_buttons/action_buttons.dart';
-import '../../../core/ui/actions/action_host/action_host.dart';
-import '../../../core/ui/actions/app_action.dart';
-import '../../../core/ui/actions/app_commands.dart';
-import '../../../core/ui/async_view/async_view.dart';
-import '../../../core/ui/dense_table/dense_table.dart';
-import '../../../core/ui/ds/ds.dart';
-import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../shell/routes.dart';
-import '../../help/help_link.dart';
 import '../regform_slots.dart';
 import '../regforms_calendar.dart';
 import '../regforms_filing.dart';
@@ -27,6 +14,7 @@ IconData _stateIcon(RegformCalendarState state) => switch (state) {
   RegformCalendarState.filed ||
   RegformCalendarState.paid => Icons.check_circle_outline,
   RegformCalendarState.overdue => Icons.error_outline,
+  RegformCalendarState.nothingToPay ||
   RegformCalendarState.notFiled => Icons.remove_circle_outline,
   RegformCalendarState.exported => Icons.upload_file_outlined,
   RegformCalendarState.notExported ||
@@ -44,9 +32,8 @@ String regCalendarTarget(RegCalendarLine l) =>
 /// number of months set in the program, 3 by default), with their deadlines,
 /// states and sums. The table fills the page; Enter opens the package of the
 /// line's form (for a tax, the return that declares it); Ctrl+Enter marks the
-/// report as filed (or removes the mark). An organization whose deadlines are in
-/// the tax calendar of a module (a ФОП) gets the way there instead of a table
-/// that would claim nothing is due ([OwnTaxCalendar]).
+/// report as filed (or removes the mark). A tax of a module's own calendar (a
+/// ФОП) opens that calendar ([OwnTaxCalendar]).
 class RegformsCalendarPage extends ConsumerWidget {
   const RegformsCalendarPage({super.key});
 
@@ -75,11 +62,10 @@ class RegformsCalendarPage extends ConsumerWidget {
                 message: 'Немає організацій. Створіть організацію.',
               );
             }
-            final profile = OrgProfile.of(o);
-            final own = ownTaxCalendarOf(modules, profile);
-            return own == null
-                ? _CalendarBody(org: id)
-                : _OwnCalendar(calendar: own, profile: profile);
+            return _CalendarBody(
+              org: id,
+              own: ownTaxCalendarOf(modules, OrgProfile.of(o)),
+            );
           },
         ),
       ),
@@ -87,31 +73,13 @@ class RegformsCalendarPage extends ConsumerWidget {
   }
 }
 
-/// Where the deadlines of the organization are; Enter opens them at once.
-class _OwnCalendar extends StatelessWidget {
-  const _OwnCalendar({required this.calendar, required this.profile});
-
-  final OwnTaxCalendar calendar;
-  final OrgProfile profile;
-
-  @override
-  Widget build(BuildContext context) => EmptyState(
-    key: const Key('regforms-own-calendar'),
-    icon: Icons.event_note_outlined,
-    message: calendar.message(profile),
-    action: FilledButton(
-      key: const Key('regforms-own-calendar-open'),
-      autofocus: true,
-      onPressed: () => context.go(calendar.location),
-      child: const Text('Відкрити податковий календар'),
-    ),
-  );
-}
-
 class _CalendarBody extends ConsumerStatefulWidget {
-  const _CalendarBody({required this.org});
+  const _CalendarBody({required this.org, required this.own});
 
   final String org;
+
+  /// The calendar of the module whose taxes are among the lines.
+  final OwnTaxCalendar? own;
 
   @override
   ConsumerState<_CalendarBody> createState() => _CalendarBodyState();
@@ -133,6 +101,7 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
   List<AppAction> _actions(RegCalendarLine? l) {
     final report = l != null && l.isReport;
     final marked = l?.marked ?? false;
+    final hasForm = l != null && l.form.isNotEmpty;
     return [
       AppAction(
         id: 'calendar-filed',
@@ -142,10 +111,13 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
         primary: true,
         enabled:
             report &&
+            hasForm &&
             !l.filedElsewhere &&
             (marked || l.state != RegformCalendarState.notFiled),
         disabledReason: !report
             ? 'Виберіть звіт'
+            : !hasForm
+            ? 'Цієї форми програма не готує'
             : l.filedElsewhere
             ? 'Звіт подано: ${l.filing?.filedBy?.text ?? 'журнал подань'}'
             : 'Форму вимкнено для організації',
@@ -245,7 +217,7 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
                 child: _tableOverDetails(
                   context: context,
                   table: _table(rows),
-                  details: _Details(line: selected),
+                  details: _Details(line: selected, own: widget.own),
                 ),
               ),
             ],
@@ -265,7 +237,11 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
         'Цього й наступного місяця строків подання звітів і сплати '
         'податків немає, прострочених теж',
     onSelectionChanged: (_, l) => setState(() => _selected = l),
-    onActivate: (_, l) => context.go(regCalendarTarget(l)),
+    onActivate: (_, l) => context.go(
+      l.hasPackage
+          ? regCalendarTarget(l)
+          : widget.own?.location ?? regCalendarTarget(l),
+    ),
     columns: [
       GridColumn(
         id: 'due',
@@ -284,7 +260,7 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
       GridColumn(
         id: 'title',
         label: 'Звіт або податок',
-        value: (l) => l.isReport ? '${l.form} ${l.title}' : l.title,
+        value: (l) => l.isReport && !l.own ? '${l.form} ${l.title}' : l.title,
         flex: 4,
       ),
       GridColumn(
@@ -298,7 +274,11 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
         id: 'accrued',
         role: ColumnRole.amount,
         label: 'Нараховано',
-        value: (l) => l.accrued == null ? '' : Fmt.amount(l.accrued),
+        value: (l) => switch (l.negativeValue) {
+          // The return declares a negative value instead of a sum to pay.
+          final v? => Fmt.amount('-$v'),
+          null => l.accrued == null ? '' : Fmt.amount(l.accrued),
+        },
       ),
       GridColumn(
         id: 'paid',
@@ -329,9 +309,10 @@ class _CalendarBodyState extends ConsumerState<_CalendarBody> {
 
 /// How the last day of the selected line is counted and what Enter does.
 class _Details extends StatelessWidget {
-  const _Details({required this.line});
+  const _Details({required this.line, required this.own});
 
   final RegCalendarLine? line;
+  final OwnTaxCalendar? own;
 
   @override
   Widget build(BuildContext context) {
@@ -359,7 +340,15 @@ class _Details extends StatelessWidget {
           if (facts.isNotEmpty)
             Text(facts.join('; '), style: DsText.caption(context)),
           Text(
-            l.isReport
+            !l.hasPackage
+                ? AppCommands.byInput(
+                    context,
+                    keys: 'Enter — відкрити «${own?.label ?? l.title}»',
+                    touch:
+                        'Торкніться рядка, щоб відкрити '
+                        '«${own?.label ?? l.title}»',
+                  )
+                : l.isReport
                 ? AppCommands.byInput(
                     context,
                     keys:

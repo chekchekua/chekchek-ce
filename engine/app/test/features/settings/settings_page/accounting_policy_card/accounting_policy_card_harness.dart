@@ -23,6 +23,15 @@ class AccountingPolicyCardHarness extends Harness {
   WidgetHarness get modules =>
       byKey(WidgetHarness.kind, const Key('policy-modules'));
 
+  /// How many options that do not concern the organization are left out
+  /// (`policy-foreign`).
+  WidgetHarness get foreignOptions =>
+      byKey(WidgetHarness.kind, const Key('policy-foreign'));
+
+  /// «Показати всі» beside [foreignOptions].
+  ButtonHarness get showAllButton =>
+      byKey(ButtonHarness.kind, const Key('policy-show-all'));
+
   /// The details of the order (`policy-order`).
   WidgetHarness get orderRequisites =>
       byKey(WidgetHarness.kind, const Key('policy-order'));

@@ -7,11 +7,12 @@
 //! not on the tile.
 
 use chrono::NaiveDate;
-use engine::Severity;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::payroll::queries::pay_terms::{DueLot, Term, unpaid_on};
@@ -29,7 +30,7 @@ pub struct PayTermsParams {
 }
 
 /// A row: an unpaid part of an accrual document.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct PayTermsRow {
     #[column(label = "Працівник")]
     pub name: String,
@@ -132,7 +133,7 @@ impl Report for PayTermsReport {
             }
             result.rows.push(row);
         }
-        result.notice(engine::notice::Notice::new(
+        result.notice(Notice::new(
             crate::payroll::rules::notices::PayrollReportNotice::ReportMethodNote,
             "Виплата, у якій названо, що вона платить («За місяць», документ, на підставі якого її внесено), спершу погашає цей місяць чи документ; виплата без місяця й сума понад названий борг погашають нарахування з найранішим граничним днем першим, хоч би якою була дата документа. Дні виплати з колективного договору програма не знає — строки граничні за законом; інші виплати (звільнення, компенсації, акти ЦПД, допомога за рахунок Фонду) тут не показано",
         ));

@@ -1,0 +1,30 @@
+# The zone `kernel` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/kernel/src/business_time.rs 3
+engine/crates/kernel/src/count.rs 5
+engine/crates/kernel/src/dates.rs 4
+engine/crates/kernel/src/lib.rs 3
+engine/crates/kernel/src/number.rs 4
+engine/crates/kernel/src/thousands.rs 5
+engine/crates/kernel/src/trace/calc.rs 3
+engine/crates/kernel/src/trace/eval.rs 2
+engine/crates/kernel/src/trace/json.rs 4
+engine/crates/kernel/src/trace/mod.rs 2
+engine/crates/kernel/src/trace/node.rs 1
+engine/crates/kernel/src/trace/source.rs 1
+engine/crates/kernel/src/trace/table.rs 1
+engine/crates/kernel/src/trace/value.rs 3
+engine/crates/kernel/src/translit.rs 1
+engine/crates/kernel/src/values/address.rs 2
+engine/crates/kernel/src/values/arith.rs 1
+engine/crates/kernel/src/values/calendar.rs 6
+engine/crates/kernel/src/values/codes.rs 4
+engine/crates/kernel/src/values/currency.rs 1
+engine/crates/kernel/src/values/doc_number.rs 2
+engine/crates/kernel/src/values/fraction.rs 2
+engine/crates/kernel/src/values/headcount.rs 1
+engine/crates/kernel/src/values/person_name.rs 5
+engine/crates/kernel/src/values/ranged.rs 5
+engine/crates/kernel/src/values/share.rs 2
+engine/crates/kernel/src/values/term.rs 1

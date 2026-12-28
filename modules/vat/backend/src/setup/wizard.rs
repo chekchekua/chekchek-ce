@@ -23,9 +23,9 @@
 //! }
 //! ```
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::setup::DraftDate;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::setup::DraftDate;
 use serde_json::Map;
 
 use crate::rules::VatNotice;
@@ -47,7 +47,7 @@ pub struct VatSetup;
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub(crate) struct VatPart {
     /// Дата реєстрації платником ПДВ (у перший «Податковий статус»)
-    #[schemars(with = "Option<engine::usecase::refs::Date>")]
+    #[schemars(with = "Option<module_sdk_ledger::usecase::refs::Date>")]
     registration_date: Option<Date>,
     /// ΣНакл на дату залишків з електронного кабінету (п. 200¹.3 ПКУ)
     sea_balance: Option<Amount>,
@@ -56,7 +56,7 @@ pub(crate) struct VatPart {
 }
 
 /// The texts of the accountant under the fields of the tab (the client shows them as they are).
-impl engine::usecase::ParsedObject for VatPart {
+impl module_sdk_ledger::usecase::ParsedObject for VatPart {
     const TEXTS: &'static [(&'static str, &'static str)] = &[
         (
             "registrationDate",
@@ -97,8 +97,8 @@ impl SetupStep for VatSetup {
     }
 
     /// `draft.modules.vat` (the header of this file): [`VatPart`].
-    fn part(&self) -> Option<engine::setup::SetupPart> {
-        Some(engine::setup::SetupPart::of::<VatPart>(
+    fn part(&self) -> Option<module_sdk_ledger::setup::SetupPart> {
+        Some(module_sdk_ledger::setup::SetupPart::of::<VatPart>(
             crate::model::MODULE,
         ))
     }
@@ -112,7 +112,8 @@ impl SetupStep for VatSetup {
     /// the core writes it into the first «Податковий статус» (a wrong date is this step's
     /// error).
     fn vat_registration(&self, draft: &Map<String, Value>) -> Option<DraftDate> {
-        let part = engine::setup::module_part_as::<VatPart>(draft, crate::model::MODULE)?;
+        let part =
+            module_sdk_ledger::setup::module_part_as::<VatPart>(draft, crate::model::MODULE)?;
         Some(DraftDate {
             date: part.registration_date?,
             path: REGISTRATION_PATH.to_string(),

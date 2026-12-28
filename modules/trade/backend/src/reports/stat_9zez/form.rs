@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::core_catalogs::{CountryData, CurrencyData};
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::core_catalogs::{CountryData, CurrencyData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use rust_decimal::RoundingStrategy;
 
 use super::collect::{self, Entry, Flow};
@@ -56,7 +56,7 @@ impl Part {
             Part::ExportTravel => ("3", 3),
             Part::ImportTravel => ("4", 4),
         };
-        match engine::format::roman(n) {
+        match module_sdk_ledger::format::roman(n) {
             Some(numeral) if e.roman => numeral,
             _ => arabic,
         }
@@ -65,7 +65,7 @@ impl Part {
 
 /// The purpose of a travel (КЗЕП 04.01–04.07, `engine::catalogs::kzep::TRAVEL_PURPOSES`): the
 /// columns of the tables 3.2.x / 4.2.x.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 pub enum TravelPurpose {
     #[value(code = "GOV_TRIP")]
@@ -120,7 +120,7 @@ struct Service {
 }
 
 fn service(ctx: &ReadCtx<'_>, code: &str) -> Result<Option<Service>> {
-    let Some(i) = ctx.catalog_by_code(engine::core_catalogs::KZEP, code)? else {
+    let Some(i) = ctx.catalog_by_code(module_sdk_ledger::core_catalogs::KZEP, code)? else {
         return Ok(None);
     };
     Ok(Some(Service {
@@ -132,7 +132,8 @@ fn service(ctx: &ReadCtx<'_>, code: &str) -> Result<Option<Service>> {
 
 /// The short name and the numeric code of a country by ПК КС (blank — empty).
 fn country(ctx: &ReadCtx<'_>, code: &str) -> Result<Option<(String, String)>> {
-    let Some(i) = ctx.catalog_by_code(engine::core_catalogs::COUNTRY_CATALOG, code)? else {
+    let Some(i) = ctx.catalog_by_code(module_sdk_ledger::core_catalogs::COUNTRY_CATALOG, code)?
+    else {
         return Ok(None);
     };
     // saturate: a country card without the numeric code gives a blank code
@@ -191,7 +192,10 @@ pub fn fixed(value: Decimal, decimals: u32) -> Decimal {
 /// Гр. 2–3 of № 203: the mode that accounts for the largest part of the row's value (a tie goes to
 /// the lower code) and its share in %, to one decimal («Якщо послуга надана/одержана декількома
 /// способами, необхідно вказати код основного способу постачання, який переважає»).
-fn main_mode(entries: &[Entry], total: Amount) -> (&'static str, kernel::Percent) {
+fn main_mode(
+    entries: &[Entry],
+    total: Amount,
+) -> (&'static str, module_sdk_ledger::kernel::Percent) {
     let mut by_mode: BTreeMap<&'static str, Amount> = BTreeMap::new();
     for e in entries {
         *by_mode.entry(e.mode).or_default() += e.amount;
@@ -204,7 +208,7 @@ fn main_mode(entries: &[Entry], total: Amount) -> (&'static str, kernel::Percent
     } else {
         fixed(part.decimal() * Decimal::from(100) / total.decimal(), 1)
     };
-    let share = kernel::Percent::new(share);
+    let share = module_sdk_ledger::kernel::Percent::new(share);
     (mode, share)
 }
 
@@ -242,10 +246,10 @@ pub struct FormRow {
     pub permit: Option<String>,
     pub resolution: Option<String>,
     /// Гр. 1: thousands of units of the currency with the decimals of the edition.
-    pub value: kernel::Exact,
+    pub value: module_sdk_ledger::kernel::Exact,
     /// Гр. 2–3 of № 203: the main mode of supply and its share, %.
     pub mode: Option<&'static str>,
-    pub share: Option<kernel::Percent>,
+    pub share: Option<module_sdk_ledger::kernel::Percent>,
     /// The total of the row in the currency of the contract, before rounding.
     pub amount: Amount,
     /// What is missing in the data of the row.
@@ -270,7 +274,11 @@ pub struct Form {
     pub missing_country: Vec<String>,
     pub ukraine: Vec<String>,
     pub missing_kzep: Vec<String>,
+    /// «Додаткові витрати на придбання» that name no service.
+    pub missing_service: Vec<String>,
     pub not_positive: Vec<String>,
+    /// Operations with nonresidents that the rows do not hold ([`super::outside`]).
+    pub outside: Vec<String>,
 }
 
 impl Form {
@@ -326,75 +334,28 @@ pub fn build(ctx: &ReadCtx<'_>, org: Id, year: i32, quarter: u32) -> Result<Form
         missing_country: Vec::new(),
         ukraine: Vec::new(),
         missing_kzep: Vec::new(),
+        missing_service: Vec::new(),
         not_positive: Vec::new(),
+        outside: super::outside::operations(ctx, org, from, to)?,
     };
-    let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
     // Reads the ПКВ of the database (`trade.pkv` of the reference data pack) once for the whole
     // form.
     let pkv = super::pkv::pkv_currencies(ctx)?;
+
+    let mut groups: BTreeMap<Key, Group> = BTreeMap::new();
     for entry in collect::entries(ctx, org, from, to)? {
-        let mut notes = Vec::new();
-        let svc = match &entry.kzep {
+        let service = match &entry.kzep {
             Some(code) => service(ctx, code)?,
             None => None,
         };
-        if svc.is_none() {
-            notes.push(format!(
-                "Не заповнено код КЗЕП у картці «{}»",
-                entry.item_name
-            ));
-            push_once(&mut form.missing_kzep, &entry.item_name);
-        }
-        match entry.country.as_deref() {
-            None => {
-                notes.push(format!(
-                    "Не заповнено країну реєстрації в картці «{}»",
-                    entry.counterparty_name
-                ));
-                push_once(&mut form.missing_country, &entry.counterparty_name);
-            }
-            Some(engine::core_catalogs::UKRAINE) => {
-                notes.push(format!(
-                    "Країна «Україна» (804) у звіті не допускається: перевірте картку «{}»",
-                    entry.counterparty_name
-                ));
-                push_once(&mut form.ukraine, &entry.counterparty_name);
-            }
-            Some(_) => {}
-        }
-        let travel = svc.as_ref().is_some_and(|s| s.travel);
-        let part = match (entry.flow, travel) {
-            (Flow::Export, false) => Part::ExportServices,
-            (Flow::Import, false) => Part::ImportServices,
-            (Flow::Export, true) => Part::ExportTravel,
-            (Flow::Import, true) => Part::ImportTravel,
+        let notes = form.missing_details(&entry, service.as_ref());
+        // The purpose of the trip is that of the service.
+        let purpose = match &service {
+            Some(s) => s.purpose.clone(),
+            None => String::new(),
         };
-        // saturate: a row without a service has no purpose of the trip
-        let purpose = svc.as_ref().map(|s| s.purpose.clone()).unwrap_or_default();
-        let key = Key {
-            part,
-            place: if travel {
-                travel_place(part, &purpose, e)
-            } else {
-                String::new()
-            },
-            // saturate: a row without a service has no КЗЕП
-            kzep: svc.as_ref().and(entry.kzep.clone()).unwrap_or_default(),
-            // saturate: a row without a country prints blank, to be filled in by hand
-            country: entry.country.clone().unwrap_or_default(),
-            currency: entry.currency.clone(),
-            // The tables of travel have no permit (гр. А–Г and the purposes).
-            permit: if travel {
-                String::new()
-            } else {
-                entry.permit.clone()
-            },
-            resolution: if travel {
-                String::new()
-            } else {
-                entry.resolution.clone()
-            },
-        };
+        let key = Key::of(&entry, service.as_ref(), &purpose, e);
+
         let g = groups.entry(key).or_default();
         g.purpose = purpose;
         for n in notes {
@@ -402,77 +363,168 @@ pub fn build(ctx: &ReadCtx<'_>, org: Id, year: i32, quarter: u32) -> Result<Form
         }
         g.entries.push(entry);
     }
+
     for (key, group) in groups {
         let total: Amount = group.entries.iter().map(|x| x.amount).sum();
-        if !total.is_positive() {
-            form.not_positive.push(format!(
-                "{} / {} / {}: {}",
-                if key.kzep.is_empty() {
-                    "без КЗЕП"
-                } else {
-                    &key.kzep
-                },
-                if key.country.is_empty() {
-                    "без країни"
-                } else {
-                    &key.country
-                },
-                key.currency,
-                engine::format::amount(total)
-            ));
-            continue;
-        }
-        // saturate: a КЗЕП not in the classifier prints no name
-        let service_name = service(ctx, &key.kzep)?.map(|s| s.name).unwrap_or_default();
-        let travel = !key.place.is_empty();
-        let (country_name, country_code) = if key.country.is_empty() {
-            (String::new(), String::new())
+        if total.is_positive() {
+            let row = form_row(ctx, &pkv, &form, key, group, total)?;
+            form.rows.push(row);
         } else {
-            // saturate: a country not in the classifier prints no name
-            country(ctx, &key.country)?.unwrap_or_default()
-        };
-        let (currency_name, currency_code) = currency(ctx, &pkv, &key.currency)?;
-        let mut notes = group.notes;
-        if pkv.is_empty() {
-            notes.push(PKV_NOT_LOADED.to_string());
+            form.not_positive.push(not_positive(&key, total));
         }
-        let (mode, share) = if !e.supply_mode {
-            (None, None)
-        } else if travel {
-            // travel: 2 «споживання за кордоном»
-            (
-                Some("2"),
-                Some(kernel::Percent::new(fixed(Decimal::from(100), 1))),
-            )
-        } else {
-            let (m, s) = main_mode(&group.entries, total);
-            (Some(m), Some(s))
-        };
-        form.rows.push(FormRow {
-            part: key.part,
-            travel_place: travel.then(|| key.place.clone()),
-            travel_purpose: travel.then(|| group.purpose.clone()),
-            // The report for the IV quarter gives the quarter of every row (гр. А1).
-            a1: (e.supply_mode && quarter == 4).then_some(quarter),
-            service_name,
-            service_code: key.kzep.clone(),
-            country_name,
-            country_code,
-            currency_name,
-            currency_code,
-            currency: key.currency.clone(),
-            permit: (!travel).then(|| key.permit.clone()),
-            resolution: (!travel).then(|| key.resolution.clone()),
-            value: kernel::Exact::new(thousands(total, e.decimals)),
-            mode,
-            share,
-            amount: total,
-            notes,
-            entries: group.entries,
-        });
     }
     if e.supply_mode && quarter == 4 && !form.rows.is_empty() {
         form.row_1000 = Some([false, false, false, true]);
     }
     Ok(form)
+}
+
+impl Form {
+    /// The notes on the details that the cards of `entry` lack; the form lists the cards.
+    fn missing_details(&mut self, entry: &Entry, service: Option<&Service>) -> Vec<String> {
+        let mut notes = Vec::new();
+        if service.is_none() {
+            if let Some(item) = &entry.item_name {
+                notes.push(format!("Не заповнено код КЗЕП у картці «{item}»"));
+                push_once(&mut self.missing_kzep, item);
+            } else {
+                notes.push(format!(
+                    "Не вибрано послуги в документі «{}»",
+                    entry.doc_title
+                ));
+                push_once(&mut self.missing_service, &entry.doc_title);
+            }
+        }
+        match entry.country.as_deref() {
+            None => {
+                notes.push(format!(
+                    "Не заповнено країну реєстрації в картці «{}»",
+                    entry.counterparty_name
+                ));
+                push_once(&mut self.missing_country, &entry.counterparty_name);
+            }
+            Some(module_sdk_ledger::core_catalogs::UKRAINE) => {
+                notes.push(format!(
+                    "Країна «Україна» (804) у звіті не допускається: перевірте картку «{}»",
+                    entry.counterparty_name
+                ));
+                push_once(&mut self.ukraine, &entry.counterparty_name);
+            }
+            Some(_) => {}
+        }
+        notes
+    }
+}
+
+impl Key {
+    /// The row of the form that `entry` goes to.
+    fn of(entry: &Entry, service: Option<&Service>, purpose: &str, e: &Edition) -> Self {
+        let travel = service.is_some_and(|s| s.travel);
+        let part = match (entry.flow, travel) {
+            (Flow::Export, false) => Part::ExportServices,
+            (Flow::Import, false) => Part::ImportServices,
+            (Flow::Export, true) => Part::ExportTravel,
+            (Flow::Import, true) => Part::ImportTravel,
+        };
+        // The tables of travel have no permit (гр. А–Г and the purposes).
+        let (place, permit, resolution) = if travel {
+            (travel_place(part, purpose, e), String::new(), String::new())
+        } else {
+            (
+                String::new(),
+                entry.permit.clone(),
+                entry.resolution.clone(),
+            )
+        };
+        Key {
+            part,
+            place,
+            // saturate: a row without a service has no КЗЕП
+            kzep: service.and(entry.kzep.clone()).unwrap_or_default(),
+            // saturate: a row without a country prints blank, to be filled in by hand
+            country: entry.country.clone().unwrap_or_default(),
+            currency: entry.currency.clone(),
+            permit,
+            resolution,
+        }
+    }
+}
+
+/// The line about a row whose returns are not less than its services: the form does not take it.
+fn not_positive(key: &Key, total: Amount) -> String {
+    let or = |value: &str, blank: &str| {
+        let shown = if value.is_empty() { blank } else { value };
+        shown.to_string()
+    };
+    format!(
+        "{} / {} / {}: {}",
+        or(&key.kzep, "без КЗЕП"),
+        or(&key.country, "без країни"),
+        key.currency,
+        module_sdk_ledger::format::amount(total)
+    )
+}
+
+/// The row of the form for the entries of one key.
+fn form_row(
+    ctx: &ReadCtx<'_>,
+    pkv: &[super::pkv::PkvCurrency],
+    form: &Form,
+    key: Key,
+    group: Group,
+    total: Amount,
+) -> Result<FormRow> {
+    let e = form.edition;
+    // saturate: a КЗЕП not in the classifier prints no name
+    let service_name = service(ctx, &key.kzep)?.map(|s| s.name).unwrap_or_default();
+    let (country_name, country_code) = if key.country.is_empty() {
+        (String::new(), String::new())
+    } else {
+        // saturate: a country not in the classifier prints no name
+        country(ctx, &key.country)?.unwrap_or_default()
+    };
+    let (currency_name, currency_code) = currency(ctx, pkv, &key.currency)?;
+    let mut notes = group.notes;
+    if pkv.is_empty() {
+        notes.push(PKV_NOT_LOADED.to_string());
+    }
+
+    let travel = !key.place.is_empty();
+    let (mode, share) = if !e.supply_mode {
+        (None, None)
+    } else if travel {
+        // travel: 2 «споживання за кордоном»
+        (
+            Some("2"),
+            Some(module_sdk_ledger::kernel::Percent::new(fixed(
+                Decimal::from(100),
+                1,
+            ))),
+        )
+    } else {
+        let (m, s) = main_mode(&group.entries, total);
+        (Some(m), Some(s))
+    };
+    Ok(FormRow {
+        part: key.part,
+        travel_place: travel.then_some(key.place),
+        travel_purpose: travel.then_some(group.purpose),
+        // The report for the IV quarter gives the quarter of every row (гр. А1).
+        a1: (e.supply_mode && form.quarter == 4).then_some(form.quarter),
+        service_name,
+        service_code: key.kzep,
+        country_name,
+        country_code,
+        currency_name,
+        currency_code,
+        currency: key.currency,
+        permit: (!travel).then_some(key.permit),
+        resolution: (!travel).then_some(key.resolution),
+        value: module_sdk_ledger::kernel::Exact::new(thousands(total, e.decimals)),
+        mode,
+        share,
+        amount: total,
+        notes,
+        entries: group.entries,
+    })
 }

@@ -4,23 +4,29 @@
 //!
 //! The card is a struct ([`RetailStoreData`]), from which the catalog metadata is generated.
 
-use engine::core_catalogs::{WarehouseData, WarehouseKind, data_error};
-use engine::kinds::{CashDesk, Counterparty, Employee, Warehouse};
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogInvariants};
+use module_sdk_ledger::core_catalogs::{WarehouseData, WarehouseKind, data_error};
+use module_sdk_ledger::kernel::Katottg;
+use module_sdk_ledger::kinds::{CashDesk, Contract, Counterparty, Employee, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CardDraft, CatalogInvariants};
 
-use engine::typed::{CatalogFields, FieldEnum, FieldSet, Kind, Ref};
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum, FieldSet, Kind, Ref};
 
 use crate::registers::retail_stock::RetailStockRecord;
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Магазин (торгова точка)».
     pub RetailStore = "retail.store"
 );
-engine::typed_catalog!(RetailStore => RetailStoreData);
+module_sdk_ledger::typed_catalog!(RetailStore => RetailStoreData);
 
 /// Code of the store catalog.
 pub const RETAIL_STORE: &str = RetailStore::CODE;
+
+/// The responsible person of a new store, taken from the card of its warehouse.
+pub const STORE_RESPONSIBLE: &str = "retail.storeResponsible";
+/// The address of a new store, taken from the card of its warehouse.
+pub const STORE_ADDRESS: &str = "retail.storeAddress";
 
 /// How a store keeps its goods (`priceAccounting`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,18 +87,58 @@ pub struct RetailStoreData {
         facet = "Розрахунки"
     )]
     pub prro_fiscal_number: Option<String>,
+    /// The other ПРРО of the shop: with [`Self::prro_fiscal_number`], the ones whose Z-reports the
+    /// shop accepts ([`Store::prro_problem`]).
+    #[field(
+        label = "Інші ПРРО магазину",
+        hint = "Фіскальні номери через кому, якщо в магазині кілька ПРРО: Z-звіт з номером, якого немає в картці, не записується",
+        facet = "Розрахунки"
+    )]
+    pub other_prro_numbers: Option<String>,
+    /// The agent of «Інша форма оплати» of a Z-report: a delivery service or an aggregator that
+    /// takes the buyers' money and transfers it to the shop.
+    #[field(
+        label = "Платіжний агент («інша форма оплати»)",
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.payment_agent_contract.name()),
+        hint = "Служба доставки чи агрегатор, які приймають оплату замовлень магазину: «інша форма» Z-звіту — на розрахунках з ними (377)",
+        facet = "Розрахунки"
+    )]
+    pub payment_agent: Option<Ref<Counterparty>>,
+    #[field(
+        label = "Договір з платіжним агентом",
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(
+            Self::F.payment_agent.name(),
+            crate::documents::retail_agent_payment::AGENT_CONTRACTS
+        ),
+        facet = "Розрахунки"
+    )]
+    pub payment_agent_contract: Option<Ref<Contract>>,
     // Named `responsible`, as on the other cards (one name for the role): it is the core's shared
-    // field (`engine::people::mvo_of_card`). The check is soft: an employee dismissed since then
-    // stays selectable with a notice. The personnel records evaluate «працює»
-    // (`engine::people::EMPLOYED_ON`, which is inactive without them).
+    // field (`module_sdk_ledger::people::mvo_of_card`). The check is soft: an employee dismissed
+    // since then stays selectable with a notice. The personnel records evaluate «працює»
+    // (`module_sdk_ledger::people::EMPLOYED_ON`, which is inactive without them).
     #[field(
         label = "Матеріально відповідальна особа",
         facet = "Облік",
-        meta = engine::people::mvo_of_card
+        derived(STORE_RESPONSIBLE, &["warehouse"]),
+        meta = module_sdk_ledger::people::mvo_of_card
     )]
     pub responsible: Option<Ref<Employee>>,
-    #[field(label = "Адреса", ctor = text, facet = "Контакти")]
+    #[field(
+        label = "Адреса",
+        ctor = text,
+        derived(STORE_ADDRESS, &["warehouse"]),
+        facet = "Контакти"
+    )]
     pub address: Option<String>,
+    /// The territory of додаток 5 to the excise return.
+    #[field(
+        label = "Код за КАТОТТГ",
+        hint = "Для декларації з акцизного податку: код громади (третій рівень) або району міста. Порожньо — код з адреси складу магазину",
+        pattern(r"^UA\d{17}$"),
+        facet = "Контакти"
+    )]
+    pub katottg: Option<Katottg>,
     #[field(label = "Банк-еквайр", facet = "Розрахунки")]
     pub acquirer: Option<Ref<Counterparty>>,
 }
@@ -112,8 +158,15 @@ pub struct Store {
     pub item_accounting: bool,
     pub cash_desk: Option<Ref<CashDesk>>,
     pub prro: String,
+    /// The numbers of the other ПРРО of the shop.
+    pub other_prros: Vec<String>,
+    /// The agent of «Інша форма оплати» and the contract with it.
+    pub payment_agent: Option<Ref<Counterparty>>,
+    pub payment_agent_contract: Option<Ref<Contract>>,
     pub responsible: Option<Ref<Employee>>,
     pub address: String,
+    /// The code of the territory on the card of the store ([`Store::territory`]).
+    pub katottg: Option<Katottg>,
     pub acquirer: Option<Ref<Counterparty>>,
 }
 
@@ -147,16 +200,20 @@ impl Store {
             cash_desk: d.cash_desk,
             // saturate: a store without a PRRO has no fiscal number
             prro: d.prro_fiscal_number.unwrap_or_default(),
+            other_prros: prro_list(d.other_prro_numbers.as_deref()),
+            payment_agent: d.payment_agent,
+            payment_agent_contract: d.payment_agent_contract,
             responsible: d.responsible,
             // saturate: a store without an address has none
             address: d.address.unwrap_or_default(),
+            katottg: d.katottg,
             acquirer: d.acquirer,
         })
     }
 
     /// Loads a store and checks that it belongs to the organization (`field` is the error path).
     pub fn load(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         id: &Ref<RetailStore>,
         field: &str,
@@ -190,7 +247,7 @@ impl Store {
 
     /// The store kept on a warehouse, if any (any organization).
     pub fn by_warehouse(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         warehouse: Ref<Warehouse>,
     ) -> Result<Option<Store>> {
         match stores_on_warehouse(ctx, warehouse)?.first() {
@@ -203,7 +260,7 @@ impl Store {
     /// so the verdict on a document that reads it does not depend on other organizations (a verdict
     /// that read another organization's rows is never kept).
     pub fn of_org_by_warehouse(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         warehouse: Ref<Warehouse>,
     ) -> Result<Option<Store>> {
@@ -215,13 +272,62 @@ impl Store {
 
     /// Stores of an organization (not marked for deletion), by name: the whole catalog of the
     /// organization or an error (a bounded page).
-    pub fn of_org(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Vec<Store>> {
+    pub fn of_org(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Vec<Store>> {
         let mut out = Vec::new();
         for item in ctx.catalog_items_page(RetailStore::CODE, Some(org))? {
             out.push(Store::from_item(&item)?);
         }
-        out.sort_by_cached_key(|s| engine::catalog::uk_sort_key(&s.name));
+        out.sort_by_cached_key(|s| module_sdk_ledger::catalog::uk_sort_key(&s.name));
         Ok(out)
+    }
+
+    /// The territory of the store for the excise return: the code of its card, or of the address of
+    /// its warehouse when that code is of the level the form asks for («третім або додатковим …
+    /// рівнем», примітка to додаток 5: a community, a city district; Київ and Севастополь are of
+    /// the first level).
+    pub fn territory(&self, ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Option<Katottg>> {
+        if let Some(code) = &self.katottg {
+            return Ok(Some(*code));
+        }
+        let card = ctx.catalog_item_of(Warehouse::CODE, &self.warehouse.id())?;
+        let address = card.data_draft::<WarehouseData>().strict()?.address;
+        Ok(address
+            .and_then(|address| address.katottg())
+            .filter(|code| matches!(code.level(), 3 | 5) || code.special_status_city()))
+    }
+
+    /// Whether the card names `prro` among the ПРРО of the shop.
+    fn has_prro(&self, prro: &str) -> bool {
+        self.prro == prro || self.other_prros.iter().any(|other| other == prro)
+    }
+
+    /// Why a Z-report of the ПРРО `prro` is not one of this shop: the number belongs to another shop
+    /// of the organization, or the card names the ПРРО of the shop and this is none of them. `None`:
+    /// the report may be booked. A card without numbers accepts any ПРРО that no other shop has.
+    pub fn prro_problem(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        prro: &str,
+    ) -> Result<Option<String>> {
+        if prro.is_empty() || self.has_prro(prro) {
+            return Ok(None);
+        }
+        if let Some(other) = Store::of_org(ctx, &self.org)?
+            .iter()
+            .find(|other| other.id != self.id && other.has_prro(prro))
+        {
+            return Ok(Some(format!(
+                "ПРРО {prro} належить магазину «{}», а не «{}»: виберіть той магазин",
+                other.name, self.name
+            )));
+        }
+        if self.prro.is_empty() && self.other_prros.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "ПРРО {prro} немає в картці магазину «{}»: перевірте номер або додайте його в поле «Інші ПРРО магазину»",
+            self.name
+        )))
     }
 
     /// Error unless the store keeps its goods at sale prices (the documents of the module).
@@ -242,6 +348,15 @@ impl Store {
     }
 }
 
+/// The fiscal numbers of a list separated by commas or spaces.
+fn prro_list(text: Option<&str>) -> Vec<String> {
+    text.into_iter()
+        .flat_map(|text| text.split([',', ';', ' ']))
+        .filter(|number| !number.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn digits(s: &str, n: usize) -> bool {
     s.len() == n && s.chars().all(|c| c.is_ascii_digit())
 }
@@ -249,7 +364,7 @@ fn digits(s: &str, n: usize) -> bool {
 /// Whether the warehouse already has movements of goods (retail or wholesale).
 fn has_movements(ctx: &dyn PostingReads, warehouse: Ref<Warehouse>) -> Result<bool> {
     ctx.has_movements_with_dim(
-        &[RetailStockRecord::CODE, engine::stock::STOCK],
+        &[RetailStockRecord::CODE, module_sdk_ledger::stock::STOCK],
         1,
         &warehouse.to_string(),
     )
@@ -275,10 +390,10 @@ impl CatalogType for RetailStoreCatalog {
     }
 }
 
-/// The invariants of «Магазин (торгова точка)» (`engine::typed::CatalogInvariants`): the warehouse
-/// is retail and belongs to only one store, the cash desk belongs to the organization, the fiscal
-/// number of the ПРРО is checked, and the accounting method changes only while the store has no
-/// goods.
+/// The invariants of «Магазин (торгова точка)» (`module_sdk_ledger::typed::CatalogInvariants`): the
+/// warehouse is retail and belongs to only one store, the cash desk belongs to the organization,
+/// the fiscal number of the ПРРО is checked, and the accounting method changes only while the store
+/// has no goods.
 impl CatalogInvariants for RetailStore {
     type Reading = CardDraft<RetailStore>;
 
@@ -344,6 +459,21 @@ impl CatalogInvariants for RetailStore {
                 "Фіскальний номер ПРРО має містити 10 цифр",
             ));
         }
+        if prro_list(d.other_prro_numbers.as_deref())
+            .iter()
+            .any(|number| !digits(number, 10))
+        {
+            errors.push(data_error(
+                f.other_prro_numbers,
+                "Вкажіть фіскальні номери ПРРО по 10 цифр через кому",
+            ));
+        }
+        if d.payment_agent.is_some() && d.payment_agent_contract.is_none() {
+            errors.push(data_error(
+                f.payment_agent_contract,
+                "Вкажіть договір з платіжним агентом",
+            ));
+        }
         // The accounting method changes only while the store has no goods.
         if let Some(stored) = ctx.catalog_item_opt(&item.id)?
             && stored.catalog_type == RetailStore::CODE
@@ -376,7 +506,7 @@ impl CatalogInvariants for RetailStore {
 /// condition on their field «Склад». A warehouse is the store of at most one card, so there are
 /// only a few rows and the page is never cut.
 pub(crate) fn stores_on_warehouse(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     warehouse: Ref<Warehouse>,
 ) -> Result<Vec<CatalogItem>> {
     stores_on_warehouse_of(ctx, warehouse, None)
@@ -384,15 +514,15 @@ pub(crate) fn stores_on_warehouse(
 
 /// [`stores_on_warehouse`] limited to the organization `org` (`None`: all organizations).
 fn stores_on_warehouse_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     warehouse: Ref<Warehouse>,
     org: Option<Id>,
 ) -> Result<Vec<CatalogItem>> {
-    let mut filter = engine::catalog::CatalogFilter {
+    let mut filter = module_sdk_ledger::catalog::CatalogFilter {
         catalog_type: RetailStore::CODE.to_string(),
         org,
         is_group: Some(false),
-        limit: Some(engine::platform::api::interactive::PAGE_MAX),
+        limit: Some(module_sdk_ledger::catalog::PAGE_MAX),
         ..Default::default()
     };
     filter.data_in.insert(

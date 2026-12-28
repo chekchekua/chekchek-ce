@@ -1,8 +1,8 @@
 //! Warnings of «Коригування реалізації»: no basis for the change, a price below the purchase price
 //! (п. 188.1 ПКУ), a manual tax adjustment of the contract.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::lines::{doc_changes, item_at, qty_at, sale_of};
 use super::model::{AdjustmentGoodsRow, SalesAdjustmentHeader};
@@ -10,9 +10,12 @@ use super::{BASIS, SALE};
 use crate::documents::common::{GOODS, doc_vat_mode, row_label};
 use crate::documents::sales_invoice::costs::sale_costs;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub(super) fn warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     if doc
         .header
@@ -41,7 +44,8 @@ pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
 }
 
 /// Posting warnings (they read other documents): a manual tax adjustment of the contract
-/// ([`manual_adjustment_warning`]).
+/// ([`manual_adjustment_warning`]), an increase that takes the buyer's earlier payment
+/// ([`surcharge_warning`]).
 pub(super) fn posting_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     if !ctx.is_vat_payer(&doc.org, doc.date)? {
@@ -50,14 +54,32 @@ pub(super) fn posting_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result
     if let Some(sale) = sale_of(ctx, doc)? {
         manual_adjustment_warning(ctx, doc, &sale, &mut out)?;
     }
+    if super::is_increase(doc)? {
+        surcharge_warning(ctx, doc, &mut out)?;
+    }
     Ok(out)
+}
+
+/// Warns that the liabilities on the buyer's earlier payment fall only after the buyer registers
+/// the decreasing adjustment: until then the seller declares the VAT of both documents.
+fn surcharge_warning(ctx: &dyn PostingReads, doc: &Document, out: &mut Vec<Notice>) -> Result<()> {
+    let vat = super::posting::surcharge(ctx, doc)?;
+    if !vat.is_positive() {
+        return Ok(());
+    }
+    out.push(Notice::new(TradeNotice::IncreaseAdvanceWaitsBuyer, format!(
+        "Доплату покупця одержано раніше за дату збільшення ціни, тож на {} потрібні два розрахунки коригування: на збільшення — на весь приріст ціни, і на зменшення — до накладної на доплату. Зобов'язання за накладною на доплату (ПДВ {}) можна зменшити лише після того, як покупець зареєструє другий розрахунок (пп. 192.1.1 ПКУ); доти ПДВ доплати лишається у ваших зобов'язаннях. Складіть обидва дією «Сформувати ПН» і одразу надішліть покупцеві другий",
+        module_sdk_ledger::kernel::format_date_ua(doc.date),
+        module_sdk_ledger::format::money(vat),
+    )));
+    Ok(())
 }
 
 /// Warns about a goods price lowered below cost: the base of the supply may not be lower than the
 /// purchase price (п. 188.1 ПКУ), and the difference is a liability of a tax invoice of type 15.
 /// Posting books it (`super::min_base`), and the warning says so.
 fn min_base_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     sale: &Document,
     out: &mut Vec<Notice>,
@@ -66,8 +88,8 @@ fn min_base_warnings(
     if doc.rows(GOODS).is_empty() {
         return Ok(());
     }
-    let costs = sale_costs(ctx, sale)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let costs = sale_costs(ctx, sale)?.items;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let mode = doc_vat_mode(ctx, doc)?;
     let changes = doc_changes(&rates, doc, mode)?;
     for (i, row) in doc.rows(GOODS).iter().enumerate() {
@@ -109,9 +131,9 @@ fn manual_adjustment_warning(
     out: &mut Vec<Notice>,
 ) -> Result<()> {
     // The calculations of adjustment of the seller (`mod-vat`, read for a warning only).
-    let adjustments = ctx
-        .app()
-        .documents_with(Cap::VatAdjustment(engine::settlements::Side::Customer));
+    let adjustments = ctx.app().documents_with(Cap::VatAdjustment(
+        module_sdk_ledger::settlements::Side::Customer,
+    ));
     if adjustments.is_empty() {
         return Ok(());
     }
@@ -128,10 +150,12 @@ fn manual_adjustment_warning(
         ..Default::default()
     };
     // The contract of an adjustment of the seller (`mod-vat`): the key «contract» of its types.
-    filter.where_.push(engine::typed::KeyFilter::named(
-        SalesAdjustmentHeader::F.contract.name(),
-        engine::typed::KeyCond::Eq(json!(contract)),
-    ));
+    filter
+        .where_
+        .push(module_sdk_ledger::typed::KeyFilter::named(
+            SalesAdjustmentHeader::F.contract.name(),
+            module_sdk_ledger::typed::KeyCond::Eq(json!(contract)),
+        ));
     for rk in ctx.all_documents(&filter)? {
         let kind_label = ctx.app().doc_field_label(&rk.doc_type, None, "kind");
         if rk.header.text_of("kind", &kind_label)? == "INCREASE"

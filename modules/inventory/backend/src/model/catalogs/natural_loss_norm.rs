@@ -5,28 +5,29 @@
 //! (наказ Мінагрополітики № 316), and petroleum products have percentages for operations and for
 //! storage per season (постанова КМУ № 686). The formulas are those of «Списання товарів»
 //! (`documents::stock_writeoff::natural_loss`). The card is a structure ([`NaturalLossNormData`]);
-//! the norms in effect are read through the core port [`engine::ports::NaturalLossNorms`]
-//! (`crate::ports`), and the type of a norm is the core's [`LossNorm`].
+//! the norms in effect are read through the core port
+//! [`module_sdk_ledger::ports::NaturalLossNorms`] (`crate::ports`), and the type of a norm is the
+//! core's [`LossNorm`].
 //!
 //! The catalog belongs to «Склад»: the warehouse write-off reads it directly, and the shop
 //! write-off (`mod-retail`) reads it through the port and refers to its cards by the capability
-//! [`Cap::NaturalLossNorms`](engine::Cap::NaturalLossNorms).
+//! [`Cap::NaturalLossNorms`](module_sdk_ledger::Cap::NaturalLossNorms).
 
-use engine::Cap;
-use engine::core_catalogs::data_error;
-use engine::kinds::{Item, Warehouse};
-use engine::meta::Condition;
-use engine::ports::{LossBase, LossNorm};
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogInvariants};
-use engine::typed::{CatalogFields, FieldSet, Kind, Ref};
-use kernel::Percent;
+use module_sdk_ledger::Cap;
+use module_sdk_ledger::core_catalogs::data_error;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::ports::{LossBase, LossNorm};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CardDraft, CatalogInvariants};
+use module_sdk_ledger::typed::{CatalogFields, FieldSet, Kind, Ref};
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Норма природного убутку».
     pub NaturalLossNorm = "inventory.natural_loss_norm"
 );
-engine::typed_catalog!(NaturalLossNorm => NaturalLossNormData);
+module_sdk_ledger::typed_catalog!(NaturalLossNorm => NaturalLossNormData);
 
 /// Code of the natural loss norm catalog.
 pub const NATURAL_LOSS_NORM: &str = NaturalLossNorm::CODE;
@@ -250,8 +251,8 @@ fn norm_of(item: &CatalogItem) -> Result<Option<LossNorm>> {
     }))
 }
 
-/// The norm of the card `id` (the port [`engine::ports::NaturalLossNorms::load`]).
-pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<LossNorm> {
+/// The norm of the card `id` (the port [`module_sdk_ledger::ports::NaturalLossNorms::load`]).
+pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<LossNorm> {
     let item = ctx.catalog_item_of(NaturalLossNorm::CODE, id)?;
     norm_of(&item)?.ok_or_else(|| {
         Error::business(format!(
@@ -262,10 +263,10 @@ pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<LossNorm> {
 }
 
 /// The norms of `base` in effect on `date` for `warehouse` (the port
-/// [`engine::ports::NaturalLossNorms::in_effect`]). Each item group gets one norm: a card for the
-/// warehouse wins over a card for every warehouse, then the latest «Діє з» wins.
+/// [`module_sdk_ledger::ports::NaturalLossNorms::in_effect`]). Each item group gets one norm: a
+/// card for the warehouse wins over a card for every warehouse, then the latest «Діє з» wins.
 pub fn in_effect(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: Date,
     base: LossBase,
     warehouse: Option<Id>,
@@ -316,7 +317,7 @@ impl CatalogType for NaturalLossNormCatalog {
     }
 }
 
-/// The invariants of «Норма природного убутку» (`engine::typed::CatalogInvariants`): a
+/// The invariants of «Норма природного убутку» (`module_sdk_ledger::typed::CatalogInvariants`): a
 /// group of items, a percentage above zero, at most 100 %, to four decimals, «Діє до» not before
 /// «Діє з».
 impl CatalogInvariants for NaturalLossNorm {
@@ -352,7 +353,9 @@ impl CatalogInvariants for NaturalLossNorm {
                     f.percent,
                     "Норма має бути більшою за нуль і не більшою за 100 %",
                 ));
-            } else if p.scale() > 4 && p.round_dp_with_strategy(4, kernel::ROUNDING) != p {
+            } else if p.scale() > 4
+                && p.round_dp_with_strategy(4, module_sdk_ledger::kernel::ROUNDING) != p
+            {
                 errors.push(data_error(
                     f.percent,
                     "Норма задається з точністю до чотирьох знаків після коми",

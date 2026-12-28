@@ -1,0 +1,9 @@
+# The zone `engine-macros` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/crates/engine-macros/src/aggregate.rs 3
+engine/crates/engine-macros/src/enum_value.rs 1
+engine/crates/engine-macros/src/fields.rs 3
+engine/crates/engine-macros/src/party.rs 1
+engine/crates/engine-macros/src/policy.rs 1
+engine/crates/engine-macros/src/register.rs 2

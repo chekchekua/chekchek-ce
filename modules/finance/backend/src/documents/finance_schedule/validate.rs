@@ -1,26 +1,32 @@
-//! The checks of «Графік платежів»: a contract with financial terms; rows inside the term, with one
-//! payment per date and no negative principal; the principal of the rows equal to the amount of the
-//! contract (the first schedule) or to the principal outstanding on the date (a new one).
+//! The checks of «Графік платежів»: a contract with financial terms; rows not before the start of
+//! the contract, with one payment per date, no negative principal and no negative balance after a
+//! payment; the principal of the rows equal to the amount of the contract (the first schedule) or to
+//! the principal outstanding on the date (a new one).
+//!
+//! A payment may be due after the end of the term: the rent of the last month is often paid in the
+//! next one. The recognition reads the term, not the dates of the payments (НП(С)БО 14 розд. II
+//! п. 5, розд. III п. 8), so such a row changes no month.
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::compute::basis;
 use super::{ScheduleDoc, ScheduleHeader, ScheduleRow, ScheduleTables};
 use crate::model::contract;
 use crate::model::fin_kind::FinKind;
 
-/// The structural invariants of «Графік платежів» (`engine::typed::DocInvariants`). The pipeline
-/// runs them on posting with the generic checks and reports all errors together (1001).
+/// The structural invariants of «Графік платежів» (`module_sdk_ledger::typed::DocInvariants`). The
+/// pipeline runs them on posting with the generic checks and reports all errors together (1001).
 impl DocInvariants for ScheduleDoc {
     type Reading = DocDraft<ScheduleDoc>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -43,7 +49,6 @@ impl DocInvariants for ScheduleDoc {
         ));
         }
         let start = c.terms.start;
-        let maturity = c.terms.maturity_date();
         let mut dates: BTreeMap<NaiveDate, usize> = BTreeMap::new();
         let f = ScheduleRow::F;
         for (i, r) in rows.iter().enumerate() {
@@ -58,19 +63,6 @@ impl DocInvariants for ScheduleDoc {
                             "дата платежу {} раніша за дату видачі {}",
                             kernel::format_date_ua(d),
                             kernel::format_date_ua(s)
-                        ),
-                    ));
-                } else if let Some(m) = maturity
-                    && d > m
-                    && c.kind.is_operating_lease()
-                {
-                    errors.push(table.row_error(
-                        i,
-                        f.date,
-                        format!(
-                            "дата платежу {} пізніша за кінець строку оренди {}",
-                            kernel::format_date_ua(d),
-                            kernel::format_date_ua(m)
                         ),
                     ));
                 }
@@ -88,37 +80,85 @@ impl DocInvariants for ScheduleDoc {
                 errors.push(table.row_error(i, f.principal, "сума тіла не може бути від'ємною"));
             }
         }
-        if !rows.is_empty() && c.kind.has_principal() {
-            let total: Amount = rows
-                .iter()
-                // saturate: a blank field of a draft is zero here; the check reports the blank
-                // field itself
-                .map(|r| r.principal.map_or(Amount::ZERO, |p| p.amount()))
-                .sum();
-            let b = basis(ctx, &c, &doc.doc)?;
-            if b.first && c.kind != FinKind::LeaseInFinance {
-                if total != c.terms.principal {
-                    errors.push(FieldError::new(
-                        table.name(),
-                        format!(
-                            "Сума тіла за графіком {} не дорівнює сумі договору {}",
-                            kernel::format_amount_ua(total),
-                            kernel::format_amount_ua(c.terms.principal)
-                        ),
-                    ));
-                }
-            } else if !b.first && total != b.balance {
+        let posted = already_posted(ctx, &doc.doc)?;
+        if !posted {
+            check_balance(doc, errors);
+        }
+        check_principal(doc, ctx, &c, posted, errors)
+    }
+}
+
+/// Whether the schedule is posted already. An earlier version of the program posted what
+/// [`check_balance`] refuses now, so such a schedule is posted and saved again, and only a new posting
+/// is refused. The checks of a posting read the version being saved, so a change of a posted schedule
+/// is not refused either.
+fn already_posted(ctx: &dyn module_sdk_ledger::PostingReads, doc: &Document) -> Result<bool> {
+    Ok(ctx
+        .document_opt(&doc.id)?
+        .is_some_and(|stored| stored.is_posted()))
+}
+
+/// No payment leaves a negative balance: the principal of the rows is not more than the debt.
+fn check_balance(doc: &DocDraft<ScheduleDoc>, errors: &mut Vec<FieldError>) {
+    let overpaid = doc.tables.rows.iter().enumerate().find_map(|(i, r)| {
+        let balance = r.balance.filter(|b| b.is_negative())?;
+        Some((i, r.date?, balance))
+    });
+    if let Some((i, date, balance)) = overpaid {
+        errors.push(ScheduleTables::F.rows.row_error(
+            i,
+            ScheduleRow::F.principal,
+            format!(
+                "після платежу {} залишок тіла від'ємний: {}. Тіло за графіком більше за борг",
+                kernel::format_date_ua(date),
+                kernel::format_amount_ua(balance.amount())
+            ),
+        ));
+    }
+}
+
+/// The principal of the rows is that of the contract (the first schedule) or the one outstanding on
+/// the date (a new schedule, the first one of a lease taken over). An earlier version of the program
+/// did not compare the first schedule of a lease taken over, so one `posted` already is not refused.
+fn check_principal(
+    doc: &DocDraft<ScheduleDoc>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    c: &contract::FinContract,
+    posted: bool,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let table = ScheduleTables::F.rows;
+    let rows = &doc.tables.rows;
+    if !rows.is_empty() && c.kind.has_principal() {
+        let total: Amount = rows
+            .iter()
+            // saturate: a blank field of a draft is zero here; the check reports the blank
+            // field itself
+            .map(|r| r.principal.map_or(Amount::ZERO, |p| p.amount()))
+            .sum();
+        let b = basis(ctx, c, &doc.doc)?;
+        if b.first && c.kind != FinKind::LeaseInFinance {
+            if total != c.terms.principal {
                 errors.push(FieldError::new(
                     table.name(),
                     format!(
-                        "Сума тіла за графіком {} не дорівнює залишку тіла на {} {}",
+                        "Сума тіла за графіком {} не дорівнює сумі договору {}",
                         kernel::format_amount_ua(total),
-                        kernel::format_date_ua(doc.doc.date),
-                        kernel::format_amount_ua(b.balance)
+                        kernel::format_amount_ua(c.terms.principal)
                     ),
                 ));
             }
+        } else if !b.first && total != b.balance && !(posted && b.taken_over) {
+            errors.push(FieldError::new(
+                table.name(),
+                format!(
+                    "Сума тіла за графіком {} не дорівнює залишку тіла на {} {}",
+                    kernel::format_amount_ua(total),
+                    kernel::format_date_ua(doc.doc.date),
+                    kernel::format_amount_ua(b.balance)
+                ),
+            ));
         }
-        Ok(())
     }
+    Ok(())
 }

@@ -10,8 +10,8 @@
 //! the quarter of the sale takes the remainder (примітки 17, 18 до J0312208, 13 до J0303604).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::{Month, Year};
+use module_sdk_ledger::kernel::{Month, Year};
+use module_sdk_ledger::prelude::*;
 
 pub(crate) fn period(year: Year, month: Month) -> Period {
     Period::from_parts(year, month)
@@ -88,7 +88,7 @@ mod tests {
         Year::new(2026).unwrap()
     }
     use crate::domain::units::{exact_div, int};
-    use kernel::Rounding;
+    use module_sdk_ledger::kernel::Rounding;
 
     fn a(s: &str) -> Amount {
         s.parse().unwrap()

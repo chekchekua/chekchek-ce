@@ -14,12 +14,12 @@
 //! would charge its liabilities again), and when the payment is at another rate than the increase
 //! (its tax invoice is then corrected by the adjustment with the code 104).
 
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use super::{ContractKey, Event, EventKind};
 use crate::invoices::documents::TAX_INVOICE;
-use crate::invoices::documents::generator::existing_for;
+use crate::invoices::documents::generator::existing_of_deal;
 use std::collections::BTreeMap;
 
 /// Whether `e` is money of the buyer (its own payment or the one a payment agent holds or credits).
@@ -33,13 +33,14 @@ fn is_money(e: &Event) -> bool {
 /// Takes every increase of the price of `out` before the payments of its date (the module's rule).
 /// The events of each contract are in the order of their moments.
 pub(super) fn before_payments(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     out: &mut BTreeMap<ContractKey, Vec<Event>>,
 ) -> Result<()> {
-    for events in out.values_mut() {
+    for (key, events) in out {
         reorder(events, |payment| {
-            Ok(!existing_for(ctx, org, TAX_INVOICE, &AnyDocRef(payment))?.is_empty())
+            let payment = AnyDocRef(payment);
+            Ok(!existing_of_deal(ctx, org, TAX_INVOICE, &payment, *key)?.is_empty())
         })?;
     }
     Ok(())

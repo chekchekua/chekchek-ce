@@ -5,14 +5,14 @@
 //! and transferred columns). The report «Податки із зарплати» shows the same 4ДФ and Д5 notices
 //! under the same codes.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// The action for Д5 remarks: the person's row in the source data.
 const D5_NORM: NoticeNorm = NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 2, п. 5");
 /// The corrective states of the return.
 const CORRECTIVE_NORM: NoticeNorm = NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 3");
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the payroll returns.
     pub enum PayrollFormNotice {
         /// The code КАТОТТГ of the organization is not of the level the ДПС expects.
@@ -45,6 +45,34 @@ engine::notices! {
                         немає рядків",
             norm: NoticeNorm::law("Порядок № 4", "розд. I п. 7"),
             fix: Fix::document("payroll.accrual", "Перевірте, чи проведено нарахування зарплати за період"),
+        },
+        /// The money allowance of servicemen is in розділ I: the program does not make розділ II.
+        MilitaryPaySectionTwo = "payroll.military_pay_section_two" => NoticeSpec {
+            label: "Грошове забезпечення військовослужбовців: розділ II не складено",
+            kind: NoticeKind::Warning,
+            condition: "За місяць нараховано суми видом нарахування з ознакою грошового \
+                        забезпечення військовослужбовців, поліцейських, осіб рядового і \
+                        начальницького складу",
+            norm: NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 1, п. 3"),
+            fix: Fix::report("payroll.tax_report", "Перенесіть ці суми, єдиний внесок із них і кількість осіб до розділу II в програмі, з якої подаєте звіт"),
+        },
+        /// The «Уточнюючий» accrues ESV more, and the day of its payment is not given.
+        EsvPenaltyDateMissing = "payroll.esv_penalty_date_missing" => NoticeSpec {
+            label: "Пеню з єдиного внеску не пораховано: немає дати сплати",
+            kind: NoticeKind::Warning,
+            condition: "В «Уточнюючому» розрахунку донараховано єдиний внесок (рядок 4), а дату \
+                        сплати донарахованої суми не вказано",
+            norm: NoticeNorm::law("Закон № 2464-VI", "ст. 25, ч. 10, 13"),
+            fix: Fix::report("payroll.tax_report", "Вкажіть дату сплати в полі «Донарахований ЄСВ сплачено» і сформуйте розрахунок знову"),
+        },
+        /// The penalty the payer counts itself is in рядок 5.
+        EsvPenaltyCounted = "payroll.esv_penalty_counted" => NoticeSpec {
+            label: "Пеня з єдиного внеску в рядку 5",
+            kind: NoticeKind::Info,
+            condition: "В «Уточнюючому» розрахунку донараховано єдиний внесок (рядок 4), і його \
+                        сплачено після строку",
+            norm: NoticeNorm::law("Закон № 2464-VI", "ст. 25, ч. 10, 13"),
+            fix: Fix::Informational,
         },
         /// Д5: the event's position is unknown, so графи 13–15 are empty.
         D5PositionMissing = "payroll.d5_position_missing" => NoticeSpec {
@@ -92,15 +120,6 @@ engine::notices! {
                         незакінчені трудові відносини за категорією 1 в іншому записі працівника",
             norm: D5_NORM,
             fix: Fix::document("hr.dismissal", "Звільніть особу з іншого основного місця роботи або оформіть прийняття за сумісництвом"),
-        },
-        /// Д5: the person has no РНОКПП (графа 08 is required).
-        D5RnokppMissing = "payroll.d5_rnokpp_missing" => NoticeSpec {
-            label: "Д5: не вказано РНОКПП",
-            kind: NoticeKind::Warning,
-            condition: "У Д5 є рядок особи, у якої в картці фізичної особи й працівника немає \
-                        РНОКПП чи серії й номера паспорта",
-            norm: D5_NORM,
-            fix: Fix::catalog("person", "Заповніть РНОКПП (або серію й номер паспорта) у картці фізичної особи"),
         },
         /// Д5 of a corrective return is not filed when its rows match the filed ones.
         CorrectiveD5Unchanged = "payroll.corrective_d5_unchanged" => NoticeSpec {
@@ -168,6 +187,32 @@ engine::notices! {
             norm: NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 2, п. 4 (графа 2)"),
             fix: Fix::field("counterparty", "edrpou", "Заповніть РНОКПП у картці контрагента й сформуйте розрахунок знову"),
         },
+        /// The month took more off the income of a ФОП than it accrued (goods of an earlier month
+        /// returned to him): графа 3а is zero, the rest is in no row, and the accountant confirms it.
+        DfFopReductionNotShown = "payroll.df_fop_reduction_not_shown" => NoticeSpec {
+            label: "4ДФ, ознака 157: зменшення доходу ФОП показано не повністю",
+            kind: NoticeKind::Confirm { confirmation: Confirmation::Param { method: "regforms.export", param: "confirmed" } },
+            condition: "Повернення чи коригування покупки у ФОП за місяць більше за нараховане йому \
+                        в цьому місяці: графа 3а — 0,00, решти зменшення в розрахунку немає",
+            norm: NoticeNorm::law("Порядок № 4", "розд. II п. 4 пп. 2 (графа 3а)"),
+            fix: Fix::field(
+                "counterparty",
+                "edrpou",
+                "Відкрийте названі документи й перевірте дату, кореспонденцію і чи не помилка це минулого місяця; якщо все правильно, підтвердьте попередження під час вивантаження",
+            ),
+        },
+        /// A ФОП returned more than he was paid in the month: графа 3 has a minus.
+        DfFopPaymentReturned = "payroll.df_fop_payment_returned" => NoticeSpec {
+            label: "4ДФ, ознака 157: ФОП повернув кошти",
+            kind: NoticeKind::Warning,
+            condition: "Кошти, які ФОП повернув за місяць, більші за виплачене йому в цьому місяці",
+            norm: NoticeNorm::law("Порядок № 4", "розд. II п. 4 пп. 2 (графа 3)"),
+            fix: Fix::field(
+                "counterparty",
+                "edrpou",
+                "Звірте повернення з банківською випискою: графа 3 рядка матиме знак «–»",
+            ),
+        },
         /// The salary of an opening balance of 661 paid without an accrual document of the
         /// program: its income before the taxes is not known.
         OpeningWagesPaid = "payroll.opening_wages_paid" => NoticeSpec {
@@ -177,6 +222,15 @@ engine::notices! {
                         документа нарахування в програмі",
             norm: NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 2, п. 4"),
             fix: Fix::report("payroll.tax_report", "Доповніть графи 3, 4, 5 4ДФ і середню за виплатами даними попередньої облікової програми"),
+        },
+        /// The fee of an opening balance of 663 / 685 paid without an act of the program.
+        OpeningFeesPaid = "payroll.opening_fees_paid" => NoticeSpec {
+            label: "4ДФ: виплата винагороди за вступними залишками",
+            kind: NoticeKind::Warning,
+            condition: "У місяці виплачено винагороду за договором ЦПХ чи гіг-контрактом за \
+                        вступним залишком рахунку 663 (685), без акта в програмі",
+            norm: NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 2, п. 4"),
+            fix: Fix::report("payroll.tax_report", "Доповніть графи 3, 4, 5 рядків з ознакою 102 даними попередньої облікової програми"),
         },
         /// 4ДФ: a payment over the sum due by the accruals: the rest is tied to no accrual.
         DfPaymentUnlinked = "payroll.df_payment_unlinked" => NoticeSpec {
@@ -205,7 +259,7 @@ engine::notices! {
                         сплати",
             norm: NoticeNorm::law("Порядок № 4", "розд. II, підрозд. 2, п. 4 (графи 4, 5)"),
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(),
+                module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(),
                 "Перерахуйте податок до бюджету, поверніть чи зарахуйте переплату, або введіть платіж, якщо його сплачено",
             ),
         },

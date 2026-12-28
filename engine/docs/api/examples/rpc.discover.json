@@ -11,7 +11,7 @@
           "openrpc": "1.4.1",
           "info": {
             "title": "chekchek — JSON-RPC API",
-            "version": "0.24.3",
+            "version": "0.24.4",
             "description": "Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.\n\nЗ чого почати: api.overview — поняття, конвенції, модулі й рецепти (кілька КБ); далі api.module {code}, api.method {name}, api.schema {ref}, api.search {query}, api.guide {topic}. Параметри — завжди об'єкт з іменованими полями; суми — рядки «1200.50»; дати — «РРРР-ММ-ДД»; тексти — українською."
           },
           "servers": [
@@ -84,14 +84,14 @@
           "x-unpublished": "Повний документ, без рецептів (x-guides — їх віддає api.guide)."
         },
         "x-truncated": {
-          "/methods": 366,
+          "/methods": 402,
           "/x-concepts": 7,
           "/x-conventions": 18,
-          "/x-modules": 19,
-          "/x-namespaces": 57,
+          "/x-modules": 20,
+          "/x-namespaces": 61,
           "/components/errors": 16,
-          "/components/schemas": 1600,
-          "/components/tags": 63,
+          "/components/schemas": 2137,
+          "/components/tags": 67,
           "/methods/0": 17,
           "/methods/1": 17,
           "/methods/2": 18,

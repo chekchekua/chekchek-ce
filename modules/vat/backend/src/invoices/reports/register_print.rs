@@ -3,9 +3,9 @@
 //! details of an accounting register: the title, the organization, the period, the unit of measure,
 //! and the job titles, names and signatures of the persons who drew it up (ч. 4 ст. 9 Закону
 //! № 996-XIV; наказ МФУ № 356, п. 3 абз. 2, п. 17 абз. 2). It uses the layout of «Регістр обліку
-//! (наказ № 356)» ([`print::registers::own_register`]).
+//! (наказ № 356)» ([`module_sdk_ledger::print::registers::own_register`]).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::vat_register_credit_documents::CODE;
 
@@ -34,6 +34,6 @@ impl PrintForm for CreditDocumentsRegisterForm {
                 "друкована форма «{CREDIT_DOCUMENTS_REGISTER_FORM}» друкує лише звіт"
             )));
         };
-        print::registers::own_register(ctx, params, result, NOTE)
+        module_sdk_ledger::print::registers::own_register(ctx, params, result, NOTE)
     }
 }

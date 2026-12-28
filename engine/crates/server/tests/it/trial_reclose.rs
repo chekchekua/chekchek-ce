@@ -163,11 +163,9 @@ async fn a_write_during_the_background_trial_waits_for_a_step_and_the_trial_come
 }
 
 /// A month whose closing would change only because a release changed a step (`DIFFERS`,
-/// `program: true`) is not closed again by the background: a re-closing holds the write connection
-/// for a whole month, while a writer must wait for a step at most. The loop leaves it «потребує
-/// перезакриття» with the cause «зміна програми» that the trial kept (the plan of the closing or
-/// the start of the server closes it again), and an accountant's write does not wait for a
-/// re-closing.
+/// `program: true`) is not closed again by the background: it stays as it was closed, with the
+/// cause «зміна програми» that the trial kept, and the loop goes on to the other months. Each is
+/// tried once: a write of the accountant into an open month begins no trial again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_closed_again() {
     let dir = tempfile::Builder::new()
@@ -196,19 +194,22 @@ async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_close
     let id = created["id"].as_str().expect("id").to_string();
     let file = dir.path().join("bases").join(&id).join("oblik.db");
     let raw = Connection::open(&file).expect("a raw connection");
-    // The first closed month gets an older version of a step (as if a release had changed it), and
-    // one entry of its closing document differs from what the step writes now. The dry run differs,
-    // and the program is the only cause: the marks of the changed row are dropped, so for the
-    // fingerprint no input of the month changed.
-    let (org, period, doc, last): (String, String, String, String) = raw
+    // Every closed month gets an older version of a step (as if a release had changed it), and one
+    // entry of the closing document of the last one differs from what the step writes now. The dry
+    // run of that month differs, and the program is the only cause: the closing of a month is no
+    // input of the month itself. It is an input of the later months, so the entry is of the last
+    // closed month: an entry of an earlier one would be a change of the data for the months after
+    // it.
+    let (org, doc, last): (String, String, String) = raw
         .query_row(
-            "SELECT org_id, MIN(period), (SELECT doc_id FROM pri_core_closing_periods p
-                     WHERE p.org_id = c.org_id AND p.state = 'CLOSED' ORDER BY period LIMIT 1),
+            "SELECT org_id, (SELECT doc_id FROM pri_core_closing_periods p
+                     WHERE p.org_id = c.org_id AND p.state = 'CLOSED'
+                     ORDER BY period DESC LIMIT 1),
                     MAX(period)
                FROM pri_core_closing_periods c WHERE state = 'CLOSED'
               GROUP BY org_id ORDER BY COUNT(*) DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("closed months of the demo base");
     raw.execute(
@@ -252,8 +253,11 @@ async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_close
         )
         .expect("a purchase contract");
     drop(raw);
-    let last: engine::kernel::Period = last.parse().expect("a period");
-    let date = last.next().first_day().to_string();
+    // The totals follow the altered entry: a balance of an earlier month is counted back from
+    // them, so totals that disagree with the entries would fail the closing of that month.
+    result(rpc(&c, "infobase.derived.rebuild", json!({"id": id})).await);
+    let last_period: engine::kernel::Period = last.parse().expect("a period");
+    let date = last_period.next().first_day().to_string();
 
     let config = TrialConfig {
         idle: Duration::from_millis(300),
@@ -261,17 +265,27 @@ async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_close
         pause: Duration::from_millis(20),
     };
     let looping = start(&c, config);
-    wait_for("the trial of the month", Duration::from_secs(120), || {
-        looping.stats().differs >= 1
-    })
-    .await;
+    let tried = || {
+        let s = looping.stats();
+        s.kept + s.differs
+    };
+    // A whole year of a production base is tried: each month has its own time, so a busy machine
+    // makes the test long, and a loop that stands still fails it.
+    let all = u64::try_from(before.len()).expect("a count");
+    while tried() < all {
+        let already = tried();
+        let what = format!("a trial after {already} of {all} ({:?})", looping.stats());
+        wait_for(&what, Duration::from_secs(120), || tried() > already).await;
+    }
+    let s = looping.stats();
+    assert_eq!((s.kept, s.differs), (all - 1, 1), "{s:?}");
 
     // The cause is kept with the month: the program (the version of a step), not the accountant.
     let raw = Connection::open(&file).expect("a raw connection");
     let trial: String = raw
         .query_row(
             "SELECT trial FROM pri_core_closing_periods WHERE org_id = ?1 AND period = ?2",
-            [&org, &period],
+            [&org, &last],
             |r| r.get(0),
         )
         .expect("the kept trial of the month");
@@ -292,8 +306,9 @@ async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_close
     assert_eq!(now, amount + 100, "the month was closed again");
 
     // An accountant's write does not wait for a re-closing: while it waits, the trial makes one
-    // look at most (a count, not seconds). The loop returns after it and gives the kept answer
-    // again, and still nothing is closed again.
+    // look at most (a count, not seconds). After it there is nothing to try, and still nothing is
+    // closed again.
+    let tried_before = tried();
     let saved = call(
         &c,
         "doc.save",
@@ -309,16 +324,13 @@ async fn a_month_the_program_changed_is_left_with_its_cause_and_nothing_is_close
         waited <= 1,
         "the write waited for {waited} looks of a trial"
     );
-    wait_for("the loop after the write", Duration::from_secs(60), || {
-        looping.stats().differs >= 2
-    })
-    .await;
+    let next = result(call(&c, "closing.trial.step", json!({"org": org})).await);
+    assert_eq!(next["did"], "NOTHING", "{next:#}");
+    assert_eq!(tried(), tried_before);
     looping.stop();
     let stopping = looping.clone();
     tokio::task::spawn_blocking(move || assert!(stopping.wait_ended(Duration::from_secs(60))))
         .await
         .expect("join");
     assert_eq!(states(&raw), before);
-    let s = looping.stats();
-    assert_eq!(s.kept, 0, "{s:?}");
 }

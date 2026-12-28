@@ -5,7 +5,7 @@
 //! is `payroll.vacation_reserve_inventory_result`; the code `payroll.vacation_reserve_inventory` is
 //! the rule of the books that recomputes the inventory (`payroll::rules::recompute`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// The Дія Сіті law: the conditions for residents.
 const DIIA_CONDITIONS: NoticeNorm = NoticeNorm::law("Закон № 1667-IX", "ч. 1 ст. 5");
@@ -30,11 +30,11 @@ const SET_BY_HAND: Fix = Fix::method(
 );
 /// The action for a surcharge: pay it.
 const PAY_SURCHARGE: Fix = Fix::document_with(
-    engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(),
+    module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(),
     "Сплатіть донараховані ПДФО і ЄСВ до подання податкового розрахунку; у Д1 і 4ДФ вони — у рядках спеціалістів за місяць",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the closing steps of the «Зарплата» area.
     pub enum PayrollClosingNotice {
         /// A personnel or payroll document of the month is a draft.
@@ -64,6 +64,109 @@ engine::notices! {
                 "Повторіть розрахунок зарплати місяця або виконайте розрахунок наступного місяця — різниця нарахується перерахунком",
             ),
         },
+        /// The ESV of the acts of performers with a disability in the earlier months is charged at the
+        /// reduced rate.
+        EsvFeeOfDisabledEarlier = "payroll.esv_fee_of_disabled_earlier" => NoticeSpec {
+            label: "ЄСВ за актами осіб з інвалідністю в попередніх місяцях нараховано менше",
+            kind: NoticeKind::Warning,
+            condition: "За проведеним у попередньому місяці актом виконавцеві з інвалідністю ЄСВ \
+                        нараховано за ставкою, меншою за загальну",
+            norm: NoticeNorm::law("Інструкція № 449", "розд. III п. 2 пп. 5"),
+            fix: Fix::report(
+                "payroll.tax_report",
+                "Донарахуйте різницю в цьому місяці, подайте виправлення в додатку 1 до податкового розрахунку з кодом типу нарахувань 2, сплатіть внесок і пеню",
+            ),
+        },
+        /// Acts of the months closed or reported before the update took the taxes withheld from a
+        /// debt of the opening balances.
+        ActTookTaxesOfDebt = "payroll.act_took_taxes_of_debt" => NoticeSpec {
+            label: "Акти місяців, закритих або поданих у звітності до оновлення, зарахували податки, утримані з боргу із залишків",
+            kind: NoticeKind::Warning,
+            condition: "Акт місяця, який до оновлення програми закрито або подано у звітності, \
+                        зарахував як аванс ПДФО і військовий збір, утримані під час виплати боргу \
+                        на 663 із залишків",
+            norm: NoticeNorm::law("ПКУ", "пп. 168.1.1"),
+            fix: Fix::document(
+                "manual_operation",
+                "Сторнуйте зайве зарахування в цьому місяці (Дт 641 Кт 663 і Дт 642 Кт 663 зі знаком «мінус») і сплатіть податки",
+            ),
+        },
+        /// The payrolls of the months closed or reported before the update withheld more income tax:
+        /// the benefit for a child with a disability was not added to that for the other children.
+        PspChildrenSumEarlier = "payroll.psp_children_sum_earlier" => NoticeSpec {
+            label: "Пільгу на дитину з інвалідністю в попередніх місяцях не додано до пільги на інших дітей",
+            kind: NoticeKind::Warning,
+            condition: "У місяці, який до оновлення програми закрито або подано у звітності, \
+                        працівник мав пільгу на двох і більше дітей і на дитину з інвалідністю, а \
+                        ПДФО розраховано лише з однієї з них",
+            norm: NoticeNorm::law("ПКУ", "пп. 169.3.1, 169.4.2, 169.4.3"),
+            fix: Fix::document(
+                "payroll.accrual",
+                "Збережіть перелік сум для обов'язкового перерахунку податку за рік; операцію за рахунком 641 не вводьте: вона розійдеться з 4ДФ",
+            ),
+        },
+        /// The payrolls of the months closed before the update withheld under the writs from the
+        /// severance, the maternity benefit and the other income of ст. 73 Закону № 1404-VIII.
+        WritFromProtectedIncomeEarlier = "payroll.writ_from_protected_income_earlier" => NoticeSpec {
+            label: "У попередніх місяцях утримано з виплат, на які стягнення не звертають",
+            kind: NoticeKind::Warning,
+            condition: "У місяці, закритому до оновлення програми, утримання за виконавчим документом \
+                        чи наказом розраховано з вихідної допомоги, допомоги по вагітності та \
+                        пологах або іншої виплати, на яку стягнення не звертають",
+            norm: NoticeNorm::law("Закон № 1404-VIII", "ст. 73"),
+            fix: Fix::document(
+                "manual_operation",
+                "Поверніть утримане працівникові («Операція» Дт 661 Кт рахунка утримання зі знаком «мінус»), якщо суму ще не перераховано стягувачеві",
+            ),
+        },
+        /// A separate payment of the open month posted before the update withheld from the income of
+        /// ст. 73 Закону № 1404-VIII.
+        SeparatePaymentByFormerRules = "payroll.separate_payment_by_former_rules" => NoticeSpec {
+            label: "Окрема виплата місяця утримала з доходу, на який стягнення не звертають",
+            kind: NoticeKind::Warning,
+            condition: "Проведене до оновлення звільнення чи інша окрема виплата відкритого місяця \
+                        утримала за виконавчим документом з вихідної допомоги, допомоги по \
+                        вагітності та пологах або іншої виплати, на яку стягнення не звертають",
+            norm: NoticeNorm::law("Закон № 1404-VIII", "ст. 73"),
+            fix: Fix::document(
+                "hr.dismissal",
+                "Перерахуйте документ, запишіть і проведіть його, потім перерахуйте нарахування зарплати місяця",
+            ),
+        },
+        /// The payroll of the open month was calculated by the rules of the earlier release.
+        PayrollByFormerRules = "payroll.payroll_by_former_rules" => NoticeSpec {
+            label: "Утримання в зарплаті місяця відрізняються від належних",
+            kind: NoticeKind::Warning,
+            condition: "«Нарахування зарплати» відкритого місяця проведено до оновлення програми або до \
+                        зміни в картці, і за чинними правилами й картками утримання інші",
+            norm: NoticeNorm::law("ПКУ; Закон № 1404-VIII", "ПКУ пп. 169.3.1; Закон № 1404-VIII ст. 73"),
+            fix: Fix::document(
+                "payroll.accrual",
+                "Перерахуйте нарахування зарплати місяця, запишіть і проведіть його",
+            ),
+        },
+        /// A top-up to the minimum wage beside an own allowance that is not compared with it.
+        TopupBesideUncomparedAllowance = "payroll.topup_beside_uncompared_allowance" => NoticeSpec {
+            label: "Доплата до мінімальної зарплати не враховує надбавку власного виду",
+            kind: NoticeKind::Warning,
+            condition: "Працівникові нараховано доплату до мінімальної зарплати й постійну надбавку \
+                        власного виду, у картці якого знято позначку «Порівнюється з мінімальною \
+                        зарплатою»",
+            norm: NoticeNorm::law("Закон № 108/95-ВР", "ст. 3-1 ч. 2"),
+            fix: Fix::document(
+                "hr.allowance_order",
+                "Якщо надбавка враховується до мінімальної зарплати, припиніть її з 1-го числа ще не нарахованого місяця і встановіть з тієї самої дати новим власним видом",
+            ),
+        },
+        /// A premium of the medical insurance no payroll and no act has taxed.
+        InsuranceNotTaxed = "payroll.insurance_not_taxed" => NoticeSpec {
+            label: "Страховий платіж за працівника не пройшов через зарплату чи акт",
+            kind: NoticeKind::Warning,
+            condition: "Платіж за особу з документа «Страхування працівників» цього місяця не взяло \
+                        жодне проведене «Нарахування зарплати», «Звільнення» чи акт виконавця",
+            norm: NoticeNorm::law("ПКУ", "пп. 164.1.2, пп. 164.2.16"),
+            fix: Fix::document("payroll.accrual", "Заповніть і перепроведіть нарахування місяця; для виконавця за договором — його акт"),
+        },
         /// The CPI a coefficient of the indexation needs is not entered.
         IndexationCpiMissing = "payroll.indexation_cpi_missing" => NoticeSpec {
             label: "Немає індексу споживчих цін для індексації",
@@ -73,7 +176,7 @@ engine::notices! {
             norm: NoticeNorm::law("Порядок № 1078", "п. 1-1, 4"),
             fix: Fix::method(
                 "norms.versions.set",
-                "Оновіть програму: ІСЦ Держстату за місяць додає оновлення (або імпорт ряду через API, norms.series.import), — і перерахуйте зарплату",
+                "Оновіть програму: ІСЦ Держстату за місяць додає оновлення, — і перерахуйте зарплату",
             ),
         },
         /// The month's payroll totals.
@@ -94,7 +197,7 @@ engine::notices! {
                         дебетове сальдо",
             norm: NoticeNorm::law("Закон № 1105-XIV", "ст. 26"),
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyReceipt(engine::cash::HolderKind::Bank).code(),
+                module_sdk_ledger::caps::Cap::MoneyReceipt(module_sdk_ledger::cash::HolderKind::Bank).code(),
                 "Подайте заяву-розрахунок до ПФУ і відобразіть надходження коштів на окремий рахунок (Дт 311 Кт 378, контрагент «Пенсійний фонд України»)",
             ),
         },
@@ -328,6 +431,39 @@ engine::notices! {
                 "розд. III п. 8.2, 8.6 Положення № 879; п. 17 НП(С)БО 11",
             ),
             fix: Fix::Informational,
+        },
+        /// The opening balances of vacations are not entered: the reserve covers the days of all
+        /// the years of work before the start of the accounting.
+        VacationReserveOpeningMissing = "payroll.vacation_reserve_opening_missing" => NoticeSpec {
+            label: "Забезпечення відпусток: залишків відпусток на початок обліку не введено",
+            kind: NoticeKind::Warning,
+            condition: "На початок обліку чи на дату інвентаризації є працівники, прийняті \
+                        до початку обліку, без «Введення залишків відпусток», і в них є \
+                        невикористані дні, зароблені до початку обліку",
+            norm: NoticeNorm::law(
+                "Положення про інвентаризацію, наказ Мінфіну № 879",
+                "розд. III п. 8.2",
+            ),
+            fix: Fix::document(
+                "hr.vacation_opening",
+                "Внесіть використані до початку обліку дні документом «Введення залишків відпусток»; якщо їх справді не використано, нічого вносити не треба",
+            ),
+        },
+        /// The unused days on the start of the accounting have no provision on 471.
+        VacationReserveNoOpeningBalance = "payroll.vacation_reserve_no_opening_balance" => NoticeSpec {
+            label: "Забезпечення відпусток: немає залишку рахунку 471 на початок обліку",
+            kind: NoticeKind::Warning,
+            condition: "Закривається перший місяць обліку або грудень того самого року, облікова \
+                        політика веде забезпечення з першого місяця, на день перед початком обліку \
+                        працівники мають невикористані дні відпусток, а залишок рахунку 471 — нуль",
+            norm: NoticeNorm::law(
+                "НП(С)БО 11 «Зобов'язання»; Положення про інвентаризацію, наказ Мінфіну № 879",
+                "п. 13, 17 НП(С)БО 11; розд. III п. 8.2 Положення № 879",
+            ),
+            fix: Fix::document(
+                "opening_balance",
+                "Перенесіть залишок рахунку 471 з попереднього обліку документом «Введення залишків»: оплату відпусток і ЄСВ — окремими рядками",
+            ),
         },
         /// The reserve introduced in the course of the accounting: the need of the past.
         VacationReserveInitial = "payroll.vacation_reserve_initial" => NoticeSpec {

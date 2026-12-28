@@ -14,19 +14,19 @@ struct LineOfFile {
     line: usize,
 }
 use base64::Engine as _;
-use engine::access::CatAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, Messages};
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, Messages};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::catalogs::LUXURY_ENTRY;
-use engine::typed::TypedRow;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::model::catalogs::luxury_car_entry::{LuxuryEntryData, LuxuryFuel};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct LuxuryImportInput {
         year: ["required", "positive_integer"],
@@ -53,7 +53,7 @@ pub struct ImportResult {
     pub skipped: Vec<Skipped>,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `localtax.luxuryCar.import` wrote: the counts and the skipped lines with their reasons,
     /// which the response cannot read again after the commit (`params.line` is the line of the
     /// file).
@@ -147,7 +147,7 @@ impl Command for LuxuryCarImport {
     type Output = Imported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ImportResult>()
+        module_sdk_ledger::usecase::result_schema_of::<ImportResult>()
     }
 
     fn respond(&self, done: &Imported, _ctx: &dyn InteractiveReads) -> Result<Value> {
@@ -156,102 +156,33 @@ impl Command for LuxuryCarImport {
 
     fn execute(&self, input: LuxuryImportInput, ctx: &mut WriteCtx<'_>) -> Result<Imported> {
         let year = super::year(input.year)?;
-        let list_year = year;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(input.file.trim())
-            .map_err(|_| Error::field("file", "Файл має бути переданий у base64"))?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            Error::field(
-                "file",
-                "Файл переліку має бути CSV у кодуванні UTF-8 (збережіть таблицю як «CSV UTF-8»)",
-            )
-        })?;
-        let text = text.trim_start_matches('\u{feff}');
-        engine::platform::text_list::check_length("file", text)?;
-        let mut lines = text
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty());
-        let Some((_, header)) = lines.next() else {
-            return Err(Error::field("file", "Файл порожній"));
-        };
-        let sep = if header.matches(';').count() >= header.matches(',').count() {
-            ';'
-        } else {
-            ','
-        };
-        let head: Vec<String> = split(header, sep)
-            .iter()
-            .map(|h| h.to_lowercase())
-            .collect();
-        let col = |names: &[&str]| {
-            head.iter()
-                .position(|h| names.iter().any(|n| h.contains(n)))
-        };
-        let (Some(brand), Some(model)) = (col(&["марка"]), col(&["модель"])) else {
-            return Err(Error::field(
-                "file",
-                "У першому рядку файлу немає колонок «Марка» і «Модель»",
-            ));
-        };
-        let made = col(&["рік"]);
-        // term-exception: apostrof-typohrafskyi: the headings of the ministry's file, as typed there
-        let cc = col(&["об'єм", "об’єм", "обєм", "куб"]);
-        let fuel = col(&["пальн"]);
-        let source = format!(
+        let text = text_of(&input.file)?;
+        let list = ListText::read(&text)?;
+        let origin = format!(
             "{} (імпорт {})",
             input
                 .file_name
-                .clone()
                 .unwrap_or_else(|| "перелік Мінекономіки".into()),
-            kernel::format_date_ua(ctx.today())
+            module_sdk_ledger::kernel::format_date_ua(ctx.today())
         );
-        let mut removed = 0;
-        if input.replace {
-            let existing = ctx.read().catalog_items(LUXURY_ENTRY, None)?;
-            for e in existing {
-                if e.data.read(LuxuryEntryData::F.year)? == Some(year) {
-                    ctx.mark_catalog_deleted(LUXURY_ENTRY, &e.id, true)?;
-                    removed += 1;
-                }
-            }
-        }
+
+        let removed = if input.replace {
+            remove_year(ctx, year)?
+        } else {
+            0
+        };
         let mut added = 0;
         let mut skipped = Vec::new();
-        for (i, line) in lines {
-            let cells = split(line, sep);
-            // saturate: a column the file does not have is blank
-            let get = |c: Option<usize>| c.and_then(|c| cells.get(c)).cloned().unwrap_or_default();
-            let (b, m) = (get(Some(brand)), get(Some(model)));
-            if b.is_empty() || m.is_empty() {
+        for (line, cells) in &list.lines {
+            let Some(mut entry) = list.columns.entry(cells, year) else {
                 skipped.push(
                     FieldError::new("file", "немає марки або моделі")
-                        .with_params(&LineOfFile { line: i + 1 })?,
+                        .with_params(&LineOfFile { line: *line })?,
                 );
                 continue;
-            }
-            // saturate: a cell that is not a number is none: the line is reported as not read
-            let num = |s: String| s.replace([' ', '\u{a0}'], "").parse::<i64>().ok();
-            let entry = LuxuryEntryData {
-                year: list_year,
-                brand: b.clone(),
-                model: m.clone(),
-                manufacture_year: num(get(made)),
-                engine_cc: num(get(cc)),
-                fuel: fuel_of(&get(fuel)),
-                origin: Some(source.clone()),
             };
-            // The keys in the order the import wrote them before the structures.
-            let f = LuxuryEntryData::F;
-            let mut data = Row::new();
-            data.write(f.year, entry.year);
-            data.write(f.brand, entry.brand.clone());
-            data.write(f.model, entry.model.clone());
-            data.write_opt(f.origin, entry.origin.clone());
-            data.write_opt(f.manufacture_year, entry.manufacture_year);
-            data.write_opt(f.engine_cc, entry.engine_cc);
-            data.write_opt(f.fuel, entry.fuel);
-            ctx.create_catalog_item(LUXURY_ENTRY, "", &format!("{b} {m}"), Value::Object(data))?;
+            entry.origin = Some(origin.clone());
+            create(ctx, entry)?;
             added += 1;
         }
         Ok(Imported {
@@ -260,4 +191,138 @@ impl Command for LuxuryCarImport {
             skipped: Messages::new(skipped),
         })
     }
+}
+
+/// The text of the file sent in base64.
+fn text_of(file: &str) -> Result<String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(file.trim())
+        .map_err(|_| Error::field("file", "Файл має бути переданий у base64"))?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        Error::field(
+            "file",
+            "Файл переліку має бути CSV у кодуванні UTF-8 (збережіть таблицю як «CSV UTF-8»)",
+        )
+    })?;
+    let text = text.trim_start_matches('\u{feff}');
+    module_sdk_ledger::text_list::check_length("file", text)?;
+    Ok(text.to_string())
+}
+
+/// The list read from the file: its columns and the cells of every line that is not blank, with
+/// the number of the line in the file.
+struct ListText {
+    columns: Columns,
+    lines: Vec<(usize, Vec<String>)>,
+}
+
+impl ListText {
+    fn read(text: &str) -> Result<Self> {
+        let mut lines = text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty());
+        let Some((_, header)) = lines.next() else {
+            return Err(Error::field("file", "Файл порожній"));
+        };
+        let separator = if header.matches(';').count() >= header.matches(',').count() {
+            ';'
+        } else {
+            ','
+        };
+        Ok(ListText {
+            columns: Columns::of_header(&split(header, separator))?,
+            lines: lines
+                .map(|(index, line)| (index + 1, split(line, separator)))
+                .collect(),
+        })
+    }
+}
+
+/// The places of the columns, found by the words of the headings.
+struct Columns {
+    brand: usize,
+    model: usize,
+    made: Option<usize>,
+    engine_cc: Option<usize>,
+    fuel: Option<usize>,
+}
+
+impl Columns {
+    fn of_header(header: &[String]) -> Result<Self> {
+        let header: Vec<String> = header.iter().map(|h| h.to_lowercase()).collect();
+        let place = |words: &[&str]| {
+            header
+                .iter()
+                .position(|h| words.iter().any(|word| h.contains(word)))
+        };
+        let (Some(brand), Some(model)) = (place(&["марка"]), place(&["модель"])) else {
+            return Err(Error::field(
+                "file",
+                "У першому рядку файлу немає колонок «Марка» і «Модель»",
+            ));
+        };
+        Ok(Columns {
+            brand,
+            model,
+            made: place(&["рік"]),
+            // term-exception: apostrof-typohrafskyi: the headings of the ministry's file, as typed there
+            engine_cc: place(&["об'єм", "об’єм", "обєм", "куб"]),
+            fuel: place(&["пальн"]),
+        })
+    }
+
+    /// The entry of a line; `None` without the brand or the model.
+    fn entry(
+        &self,
+        cells: &[String],
+        year: module_sdk_ledger::kernel::Year,
+    ) -> Option<LuxuryEntryData> {
+        let filled = |place: usize| cells.get(place).filter(|cell| !cell.is_empty());
+        let optional = |place: Option<usize>| place.and_then(filled);
+        Some(LuxuryEntryData {
+            year,
+            brand: filled(self.brand)?.clone(),
+            model: filled(self.model)?.clone(),
+            manufacture_year: optional(self.made).and_then(|cell| whole_number(cell)),
+            engine_cc: optional(self.engine_cc).and_then(|cell| whole_number(cell)),
+            fuel: optional(self.fuel).and_then(|cell| fuel_of(cell)),
+            origin: None,
+        })
+    }
+}
+
+/// A whole number of the list, with or without spaces between the thousands.
+fn whole_number(cell: &str) -> Option<i64> {
+    // saturate: a cell that is not a whole number leaves this detail blank; the entry stays in the
+    // list by its brand and model
+    cell.replace([' ', '\u{a0}'], "").parse::<i64>().ok()
+}
+
+/// Marks the entries of the year as deleted; returns how many there were.
+fn remove_year(ctx: &mut WriteCtx<'_>, year: module_sdk_ledger::kernel::Year) -> Result<usize> {
+    let mut removed = 0;
+    for entry in ctx.read().catalog_items(LUXURY_ENTRY, None)? {
+        if entry.data.read(LuxuryEntryData::F.year)? == Some(year) {
+            ctx.mark_catalog_deleted(LUXURY_ENTRY, &entry.id, true)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Creates the entry. A blank detail is not written, so it leaves no key in the card.
+fn create(ctx: &mut WriteCtx<'_>, entry: LuxuryEntryData) -> Result<()> {
+    let name = format!("{} {}", entry.brand, entry.model);
+    let f = LuxuryEntryData::F;
+    let mut data = Row::new();
+    data.write(f.year, entry.year);
+    data.write(f.brand, entry.brand);
+    data.write(f.model, entry.model);
+    data.write_opt(f.origin, entry.origin);
+    data.write_opt(f.manufacture_year, entry.manufacture_year);
+    data.write_opt(f.engine_cc, entry.engine_cc);
+    data.write_opt(f.fuel, entry.fuel);
+    ctx.create_catalog_item(LUXURY_ENTRY, "", &name, Value::Object(data))?;
+    Ok(())
 }

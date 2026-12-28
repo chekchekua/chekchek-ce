@@ -20,10 +20,10 @@
 //! The core declares none of these options, so no other module reads them. The option
 //! `taxMnmaMethod` (`100` / `50_50`) was removed (`OWNER`); its key is an unknown option of the
 //! section like any other.
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::DocFields;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DocFields;
 
 use crate::domain::method::{MnmaMethod, YearBasis};
 
@@ -69,7 +69,8 @@ pub const POLICY_KEY: &str = AssetsPolicy::KEY;
 pub const SECTION_LABEL: &str = "Необоротні активи";
 
 /// Section 8 of the order on the accounting policy. An organization without fixed assets gets it as
-/// «не застосовується»: the section applies when its module does (`engine::assets::applies`,
+/// «не застосовується»: the section applies when its module does
+/// (`module_sdk_ledger::assets::applies`,
 /// `App::policy_section_applies`) and has no condition of its own.
 pub fn order_section() -> PolicyOrderSection {
     PolicyOrderSection::new(POLICY_KEY, 8, SECTION_LABEL)
@@ -92,7 +93,7 @@ fn register_statements(m: &mut ModuleBuilder<'_>) {
         2,
         "depreciation",
         "Метод амортизації основних засобів і нематеріальних активів обирати для кожного об'єкта під час введення в експлуатацію й зазначати в його інвентарній картці: прямолінійний, зменшення залишкової вартості, прискореного зменшення залишкової вартості, кумулятивний або виробничий; для інших необоротних матеріальних активів, крім малоцінних необоротних матеріальних активів і бібліотечних фондів, — прямолінійний або виробничий",
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "НП(С)БО 7 «Основні засоби»",
             "п. 26–28",
             2022,
@@ -156,7 +157,7 @@ impl AssetsPolicy {
             .ok_or_else(|| {
                 Error::business(format!(
                     "На {} податкову вартісну межу основних засобів (пп. 14.1.138 ПКУ) не задано: укажіть вартісну межу необоротних активів в обліковій політиці (розділ «{SECTION_LABEL}»)",
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ))
             })
     }
@@ -178,7 +179,11 @@ impl AssetsPolicy {
     }
 
     /// Options of an organization on a date.
-    pub fn for_org(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Self> {
+    pub fn for_org(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: Date,
+    ) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 }
@@ -186,7 +191,7 @@ impl AssetsPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     /// The section as the database stores it: the values of the options by their fields, a retired
     /// or damaged value included.
@@ -260,12 +265,12 @@ mod tests {
     /// method.
     #[test]
     fn every_option_is_on_the_form() {
-        let uses: Vec<(String, engine::policy::OptionUse)> = AssetsPolicy::options()
+        let uses: Vec<(String, module_sdk_ledger::policy::OptionUse)> = AssetsPolicy::options()
             .into_iter()
             .map(|(f, u)| (f.name, u))
             .collect();
-        let form = |setup| engine::policy::OptionUse::Form {
-            class: engine::policy::OptionClass::Element,
+        let form = |setup| module_sdk_ledger::policy::OptionUse::Form {
+            class: module_sdk_ledger::policy::OptionClass::Element,
             setup,
             group: false,
             amounts: None,

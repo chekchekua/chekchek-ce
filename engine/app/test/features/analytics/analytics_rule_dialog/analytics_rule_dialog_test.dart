@@ -6,6 +6,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/models/models.dart';
+import 'package:oblik/core/models/catalog_codes.dart';
 import 'package:oblik/features/analytics/analytics_api.dart';
 import 'package:oblik/features/analytics/analytics_page/analytics_page.dart';
 import 'package:oblik/features/analytics/analytics_rule_dialog/analytics_rule_dialog.dart';

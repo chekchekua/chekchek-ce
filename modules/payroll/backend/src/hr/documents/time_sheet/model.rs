@@ -6,19 +6,19 @@
 //! their typed reading and their identifiers.
 
 use chrono::NaiveDate;
-use engine::kinds::{Division, Employee};
-use engine::links::Source;
-use engine::meta::{MatrixShape, ValueTone};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::kernel::{Hours, WorkingDays};
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::links::Source;
+use module_sdk_ledger::meta::{MatrixShape, ValueTone};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDoc, Code, DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Link, Ref,
 };
-use kernel::{Hours, WorkingDays};
 
 use super::TimeSheet;
 use crate::hr::model::catalogs::time_code::{self, TimeCode};
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     TimeSheet => header = TimesheetHeader,
     tables = TimesheetTables,
     totals = TimesheetTotals
@@ -151,11 +151,13 @@ pub struct TimesheetCell {
     pub employee: Ref<Employee>,
     #[field(label = "Дата")]
     pub date: NaiveDate,
+    /// Blank only in a day cleared by hand (`manual`): the fill leaves it empty. Any other blank code
+    /// is an error of the checks of the timesheet.
     #[field(
         label = "Код",
         hint = "Буквений код за типовою формою П-5: Р, РС, ВЧ, РН, НУ, РВ, ВД, В, ТН …"
     )]
-    pub code: Code<TimeCode>,
+    pub code: Option<Code<TimeCode>>,
     /// The hours of the code: 0–24, the check of the timesheet (its texts), so a stored value
     /// out of the range still reads.
     #[field(label = "Годин")]
@@ -219,6 +221,14 @@ pub struct TimesheetRow {
         hint = "Заповнюється, коли табель з простоєм проведено після розрахунку зарплати місяця: оклад за ці дні вже нараховано, а належить оплата простою (ст. 113 КЗпП). «Утримується за згодою працівника» — наступна зарплата сторнує оклад і нараховує простій; «Залишено працівникові» — сума лишається. Порожньо — зарплата лише показує розрахунок"
     )]
     pub idle_overpayment: Option<crate::hr::documents::average_check::OverpaymentDecision>,
+    /// The document that keeps the full pay for the idle days left to the employee
+    /// («Залишено працівникові»): the payroll warns while it is blank.
+    #[field(
+        label = "Наказ про оплату простою в повному розмірі",
+        ctor = text,
+        hint = "Для рішення «Залишено працівникові»: номер і дата наказу, яким за дні простою збережено повну оплату"
+    )]
+    pub idle_overpayment_order: Option<String>,
     /// The employee was added to the timesheet by hand (Ins, «Підбір», F9 in the timesheet). The
     /// row stays through the recalculation even without cells, and «Заповнити» keeps it even
     /// outside the division of the header (with a warning), like the cells «Змінено вручну».
@@ -236,7 +246,7 @@ pub struct TimesheetTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {
@@ -269,6 +279,7 @@ mod tests {
                 "availableDays",
                 "note",
                 "idleOverpayment",
+                "idleOverpaymentOrder",
                 "manual"
             ]
         );

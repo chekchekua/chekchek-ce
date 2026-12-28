@@ -38,6 +38,7 @@ use crate::error::Result;
 use crate::platform::document::Document;
 use crate::platform::ledger::registers::{DimFilter, MovementQuery, StoredMovement};
 use crate::posting::PostingReads;
+use crate::typed::Ref;
 
 /// What a costing issue of the use took: the place, the batch and the units.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,22 +63,26 @@ type PoolKey = (Option<String>, Option<String>);
 pub struct NonCredit<'a> {
     ctx: &'a dyn PostingReads,
     doc: &'a Document,
-    fifo: bool,
     pools: BTreeMap<String, BTreeMap<PoolKey, Pool>>,
     /// Whether a document recorded no input VAT ([`purchase_without_vat`]), per document.
     without_vat: BTreeMap<Id, bool>,
 }
 
 impl<'a> NonCredit<'a> {
-    /// The walk for the use `doc` (its moment, its organization and its method of the stock).
-    pub fn of(ctx: &'a dyn PostingReads, doc: &'a Document) -> Result<Self> {
-        Ok(NonCredit {
+    /// The walk for the use `doc` (its moment and its organization).
+    pub fn of(ctx: &'a dyn PostingReads, doc: &'a Document) -> Self {
+        NonCredit {
             ctx,
             doc,
-            fifo: is_fifo(ctx, &doc.org, doc.date)?,
             pools: BTreeMap::new(),
             without_vat: BTreeMap::new(),
-        })
+        }
+    }
+
+    /// Whether `item` is valued by FIFO on the date of the use: its pools are then its batches.
+    fn fifo(&self, item: &str) -> Result<bool> {
+        let item = Ref::new(Id::parse(item)?);
+        is_fifo(self.ctx, &self.doc.org, item, self.doc.date)
     }
 
     /// Returns the part of the cost of `taken` that bore no input VAT, unrounded: that part of its
@@ -90,7 +95,11 @@ impl<'a> NonCredit<'a> {
         }
         let key = (
             taken.warehouse.clone(),
-            if self.fifo { taken.batch.clone() } else { None },
+            if self.fifo(&taken.item)? {
+                taken.batch.clone()
+            } else {
+                None
+            },
         );
         let Some(pool) = self.pools.get(&taken.item).and_then(|p| p.get(&key)) else {
             return Ok(Exact::ZERO);
@@ -164,12 +173,13 @@ impl<'a> NonCredit<'a> {
     ) -> Result<()> {
         let f = StockRecord::F;
         let recorder = group[0].recorder_id;
+        let fifo = self.fifo(item)?;
         // Pool → (units, cost, batch).
         let mut net: BTreeMap<PoolKey, (Qty, Exact, Option<Id>)> = BTreeMap::new();
         for m in group {
             let key = (
                 m.row.dim(f.warehouse.name()).map(str::to_string),
-                if self.fifo {
+                if fifo {
                     m.row.dim(f.batch.name()).map(str::to_string)
                 } else {
                     None

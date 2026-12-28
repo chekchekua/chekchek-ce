@@ -9,16 +9,20 @@
 //! № М-11, наказ Мінстату України від 21.06.1996 № 193): item number, unit, quantity, price and
 //! amount. Goods move at cost, so the amounts carry no VAT.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::people::Signatory;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, signers, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::stock_transfer::{StockTransfer, StockTransferHeader, StockTransferTables};
 use crate::print::common::{
-    document, item_text, qty_with_words, source, unit_price, warehouse_text,
+    WarehouseText, document, item_text, qty_with_words, source, unit_price, warehouse_text,
 };
 
 /// Code of the form.
@@ -118,13 +122,25 @@ impl PrintForm for TransferWaybill {
             total_qty: qty_with_words(total_qty),
             totals: vec![("Усього", format::amount(total))],
             words: words::words_uah(total),
-            signatures: vec![
-                Signature::new("Відпуск дозволив", "Директор", &org.director_name),
-                Signature::of("Відпустив (здав)", from.responsible.as_ref()),
-                Signature::of("Отримав (прийняв)", to.responsible.as_ref()),
-            ],
+            signatures: signatures(&org, &from, &to),
             comment: &doc.comment,
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))
     }
+}
+
+/// Who let the goods go, gave them and took them. An entrepreneur whose warehouses have no employee
+/// moves his goods himself and signs once.
+fn signatures(org: &Party, from: &WarehouseText, to: &WarehouseText) -> Vec<Signature> {
+    let (gave, took) = (from.responsible.as_ref(), to.responsible.as_ref());
+    if let Some(own) = signers::alone(org, &[gave, took], "Перемістив") {
+        return vec![own];
+    }
+
+    let person = |named: Option<&Signatory>| signers::responsible(org, named.cloned());
+    vec![
+        Signature::head("Відпуск дозволив", org),
+        Signature::of("Відпустив (здав)", person(gave).as_ref()),
+        Signature::of("Отримав (прийняв)", person(took).as_ref()),
+    ]
 }

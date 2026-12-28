@@ -70,15 +70,18 @@ impl Actor {
         }
     }
 
-    /// `SYSTEM`, `AGENT` (a call with an agent token: the user acts through an AI agent) or
-    /// `PERSON` (`pri_core_audit_operations.actor_kind`).
+    /// `SYSTEM`, `SERVICE` (a call with the token of an external service), `AGENT` (a call with an
+    /// agent token: the user acts through an AI agent) or `PERSON`
+    /// (`pri_core_audit_operations.actor_kind`).
     pub fn kind(&self) -> ActorKind {
         if self.is_system() {
             ActorKind::System
-        } else if self.agent.is_some() {
-            ActorKind::Agent
         } else {
-            ActorKind::Person
+            match &self.agent {
+                Some(grant) if grant.service().is_some() => ActorKind::Service,
+                Some(_) => ActorKind::Agent,
+                None => ActorKind::Person,
+            }
         }
     }
 }
@@ -100,6 +103,9 @@ pub enum ActorKind {
     /// A user acting through an AI agent (a call with an agent token).
     #[value(code = "AGENT")]
     Agent,
+    /// An external service ([`crate::platform::ext::service`]): the user is the service.
+    #[value(code = "SERVICE")]
+    Service,
 }
 
 /// Read-only context.
@@ -453,6 +459,17 @@ pub(crate) struct EntryTouch {
     pub accounts: Vec<String>,
 }
 
+/// An object of an account in a currency moved by an entry that no calculator wrote (see
+/// `Calculator::watches_items`): the account, its subconto, the currency and the moment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ItemTouch {
+    pub org: Id,
+    pub account: String,
+    pub subs: [Option<String>; 3],
+    pub currency: String,
+    pub moment: Moment,
+}
+
 /// A context with write access. Only the platform creates it: the dispatcher for every RPC call
 /// (one transaction per call), `App::init` for seeders, [`App::write_as_module`] for the
 /// composition root, and the test harness.
@@ -464,6 +481,9 @@ pub struct WriteCtx<'a> {
     /// that other calculators watch (`Calculator::watches_entries`).
     pub(crate) entry_writer: Option<String>,
     pub(crate) entry_touches: Vec<EntryTouch>,
+    /// The items moved by documents and closing steps since the calculators ran
+    /// (`Calculator::watches_items`).
+    pub(crate) item_touches: std::collections::BTreeSet<ItemTouch>,
     /// Recorders whose movements or entries this transaction wrote or deleted, in order
     /// ([`WriteCtx::check_invariants`] checks them before the commit).
     touched: Vec<Id>,
@@ -533,6 +553,7 @@ impl<'a> WriteCtx<'a> {
             dirty: Vec::new(),
             entry_writer: None,
             entry_touches: Vec::new(),
+            item_touches: Default::default(),
             touched: Vec::new(),
             touched_set: HashSet::new(),
             transited: HashMap::new(),

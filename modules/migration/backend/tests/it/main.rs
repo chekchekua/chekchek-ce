@@ -9,3 +9,4 @@
 )]
 
 mod journal;
+mod posting;

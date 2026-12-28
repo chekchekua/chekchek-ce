@@ -17,7 +17,7 @@ use crate::ctx::ReadCtx;
 use crate::error::Result;
 use crate::platform::analytics::{AnalyticTypeCode, Ceiling};
 use crate::platform::ledger::accounts::AccountKind;
-use crate::platform::ledger::analytics_read::{SideHas, ValueRead};
+use crate::platform::ledger::analytics_read::{CarrierFigures, SideHas, ValueKey, ValueRead};
 
 /// Whether a side of the leaf account `account` may carry a value of the type `kind`. It may if the
 /// kind is a subconto of the account, or if the ceiling of the core admits the analytics R on its
@@ -101,63 +101,179 @@ pub(super) fn value_detail(
         .iter()
         .map(|k| turnover_only(ctx, k))
         .collect::<Result<_>>()?;
-    // Collect the kinds that a side of an account carries a value of (by their index in `kinds`).
-    let mut valued: BTreeSet<(String, usize)> = BTreeSet::new();
-    for (account, _, _, values) in figures.keys() {
-        for (i, v) in values.iter().enumerate() {
-            if v.is_some() {
-                valued.insert((account.clone(), i));
+    let picks = level_picks(&chart, accounts, kinds, &flows, &figures);
+    let depth = kinds.len().min(3);
+    let mut levels: Vec<SaldoMap> = level_rows(ctx, &chart, depth, &picks, &flows, &figures)
+        .into_iter()
+        .map(|rows| {
+            rows.into_iter()
+                .map(|((account, key), row)| {
+                    let kind = match chart.get(&account) {
+                        Some(a) => a.kind,
+                        // An account outside the chart shows both balances.
+                        None => AccountKind::ActivePassive,
+                    };
+                    ((account, key), row.saldo(kind))
+                })
+                .collect()
+        })
+        .collect();
+    if leave_out_internal {
+        // Look up the pairs only for the accounts with an internal turnover in the figures read.
+        let internal: Vec<String> = figures
+            .iter()
+            .filter(|(_, f)| f.alloc_dr != 0 || f.alloc_cr != 0)
+            .map(|((account, ..), _)| account.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for ((account, dr, cr), amount) in
+            ctx.allocation_value_pairs(org, &internal, &codes, from, to)?
+        {
+            let Some(picks) = picks.get(&account) else {
+                continue;
+            };
+            let amount = Amount::from_scaled(amount);
+            for (k, level) in levels.iter_mut().enumerate() {
+                let group = picks.group(&dr, k + 1);
+                if group != picks.group(&cr, k + 1) {
+                    continue;
+                }
+                if let Some(s) = level.get_mut(&(account.clone(), group)) {
+                    s.turn_dr -= amount;
+                    s.turn_cr -= amount;
+                }
             }
         }
     }
-    let mut details: BTreeMap<String, AccountDetail> = BTreeMap::new();
-    // For each account, keep the indexes in `kinds` of its levels.
-    let mut picks: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let details = picks.into_iter().map(|(a, p)| (a, p.detail)).collect();
+    Ok(ValueDetail { levels, details })
+}
+
+/// The levels of one account and the indexes of their kinds in `kinds`.
+struct LevelPicks {
+    detail: AccountDetail,
+    kinds: Vec<usize>,
+}
+
+impl LevelPicks {
+    /// The values of the first `k` levels.
+    fn group(&self, values: &[Option<String>], k: usize) -> [Option<String>; 3] {
+        let mut group: [Option<String>; 3] = Default::default();
+        for (slot, i) in group.iter_mut().zip(self.kinds.iter().take(k)) {
+            *slot = values.get(*i).cloned().flatten();
+        }
+        group
+    }
+}
+
+/// The levels of every account: the kinds it has, in their order.
+fn level_picks(
+    chart: &Chart,
+    accounts: &[String],
+    kinds: &[String],
+    flows: &[bool],
+    figures: &BTreeMap<ValueKey, CarrierFigures>,
+) -> BTreeMap<String, LevelPicks> {
+    // The kinds that a side of an account carries a value of (by their index in `kinds`).
+    let mut valued: BTreeSet<(&str, usize)> = BTreeSet::new();
+    for (account, _, _, values) in figures.keys() {
+        for (i, v) in values.iter().enumerate() {
+            if v.is_some() {
+                valued.insert((account, i));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
     for account in accounts {
         let Some(acc) = chart.get(account) else {
             continue;
         };
         let mut levels = Vec::new();
-        let mut pick = Vec::new();
+        let mut picked = Vec::new();
         for (i, kind) in kinds.iter().enumerate().take(3) {
             let level = match acc.subconto_index(kind) {
                 Some(p) if p < 3 => Level::Slot(p),
                 Some(_) => continue,
-                None if may_carry(&chart, account, kind)
-                    && valued.contains(&(account.clone(), i)) =>
+                None if may_carry(chart, account, kind)
+                    && valued.contains(&(account.as_str(), i)) =>
                 {
                     Level::Type(kind.clone())
                 }
                 None => continue,
             };
             levels.push(level);
-            pick.push(i);
+            picked.push(i);
         }
-        // saturate: with no turnover-only kind, every level keeps its balance
-        let flow_from = pick.iter().position(|i| flows[*i]).unwrap_or(pick.len());
-        details.insert(account.clone(), AccountDetail { levels, flow_from });
-        picks.insert(account.clone(), pick);
+        let flow_from = match picked.iter().position(|i| flows[*i]) {
+            Some(first) => first,
+            // With no turnover-only kind, every level keeps its balance.
+            None => picked.len(),
+        };
+        let picks = LevelPicks {
+            detail: AccountDetail { levels, flow_from },
+            kinds: picked,
+        };
+        out.insert(account.clone(), picks);
     }
-    let group = |account: &str, values: &[Option<String>], k: usize| {
-        let mut key: [Option<String>; 3] = Default::default();
-        for (slot, i) in key.iter_mut().zip(picks.get(account)?.iter().take(k)) {
-            *slot = values.get(*i).cloned().flatten();
+    out
+}
+
+/// What an active-passive account is expanded by: its subconto, its currency and the values,
+/// without the turnover-only kinds.
+type Expansion = ([Option<String>; 3], Option<String>, Vec<Option<String>>);
+
+/// A row of a level: its turnovers and the net balances (opening, closing) of its expansions.
+#[derive(Default)]
+struct LevelRow {
+    turn_dr: i64,
+    turn_cr: i64,
+    nets: BTreeMap<Expansion, (i64, i64)>,
+}
+
+impl LevelRow {
+    /// The row of an account of `kind`: the balance of an active-passive one is the sum of its
+    /// expansions by side, that of any other account is its net balance.
+    fn saldo(&self, kind: AccountKind) -> Saldo {
+        let split = |net: i64| crate::gl::split_balance(kind, Amount::from_scaled(net));
+        let by_side = |nets: Vec<i64>| -> (Amount, Amount) {
+            if kind != AccountKind::ActivePassive {
+                return split(nets.into_iter().sum());
+            }
+            nets.into_iter()
+                .map(split)
+                .fold((Amount::ZERO, Amount::ZERO), |sum, (dr, cr)| {
+                    (sum.0 + dr, sum.1 + cr)
+                })
+        };
+        let (open_dr, open_cr) = by_side(self.nets.values().map(|n| n.0).collect());
+        let (close_dr, close_cr) = by_side(self.nets.values().map(|n| n.1).collect());
+        Saldo {
+            open_dr,
+            open_cr,
+            turn_dr: Amount::from_scaled(self.turn_dr),
+            turn_cr: Amount::from_scaled(self.turn_cr),
+            close_dr,
+            close_cr,
         }
-        Some(key)
-    };
-    let depth = kinds.len().min(3);
-    // Per level: (account, group) → the turnovers and the net balances of its expansions.
-    type Expansion = ([Option<String>; 3], Option<String>, Vec<Option<String>>);
-    #[derive(Default)]
-    struct Row {
-        turn_dr: i64,
-        turn_cr: i64,
-        nets: BTreeMap<Expansion, (i64, i64)>,
     }
-    type LevelRows = BTreeMap<(String, [Option<String>; 3]), Row>;
+}
+
+/// The rows of one level by the account and the values of its first levels.
+type LevelRows = BTreeMap<(String, [Option<String>; 3]), LevelRow>;
+
+/// The figures summed by the rows of each of the `depth` levels.
+fn level_rows(
+    ctx: &ReadCtx<'_>,
+    chart: &Chart,
+    depth: usize,
+    picks: &BTreeMap<String, LevelPicks>,
+    flows: &[bool],
+    figures: &BTreeMap<ValueKey, CarrierFigures>,
+) -> Vec<LevelRows> {
     let mut rows: Vec<LevelRows> = (0..depth).map(|_| LevelRows::new()).collect();
-    for ((account, subs, currency, values), f) in &figures {
-        let Some(acc) = chart.get(account) else {
+    for ((account, subs, currency, values), f) in figures {
+        let (Some(acc), Some(picks)) = (chart.get(account), picks.get(account)) else {
             continue;
         };
         let mut expand_subs = subs.clone();
@@ -168,94 +284,19 @@ pub(super) fn value_detail(
         }
         let expand_values: Vec<Option<String>> = values
             .iter()
-            .zip(&flows)
+            .zip(flows)
             .map(|(v, flow)| if *flow { None } else { v.clone() })
             .collect();
-        // saturate: an account without a detail has no levels
-        let levels = details.get(account).map_or(0, |d| d.levels.len());
-        for (k, level) in rows.iter_mut().enumerate() {
-            let k = k + 1;
-            if levels < k {
-                continue;
-            }
-            let Some(key) = group(account, values, k) else {
-                continue;
-            };
-            let r = level.entry((account.clone(), key)).or_default();
-            r.turn_dr += f.turn_dr;
-            r.turn_cr += f.turn_cr;
-            let n = r
-                .nets
-                .entry((expand_subs.clone(), currency.clone(), expand_values.clone()))
-                .or_default();
-            n.0 += f.open;
-            n.1 += f.close();
+        let expansion = (expand_subs, currency.clone(), expand_values);
+        for (k, level) in rows.iter_mut().enumerate().take(picks.kinds.len()) {
+            let key = (account.clone(), picks.group(values, k + 1));
+            let row = level.entry(key).or_default();
+            row.turn_dr += f.turn_dr;
+            row.turn_cr += f.turn_cr;
+            let net = row.nets.entry(expansion.clone()).or_default();
+            net.0 += f.open;
+            net.1 += f.close();
         }
     }
-    let mut levels: Vec<SaldoMap> = Vec::with_capacity(depth);
-    for level in rows {
-        let mut m = SaldoMap::new();
-        for ((account, key), r) in level {
-            let kind = chart
-                .get(&account)
-                // saturate: an account outside the chart is split as an active-passive one, both balances shown
-                .map_or(AccountKind::ActivePassive, |a| a.kind);
-            let split = |nets: &mut dyn Iterator<Item = i64>| -> (Amount, Amount) {
-                if kind == AccountKind::ActivePassive {
-                    let (mut d, mut c) = (Amount::ZERO, Amount::ZERO);
-                    for net in nets {
-                        let (nd, nc) = crate::gl::split_balance(kind, Amount::from_scaled(net));
-                        d += nd;
-                        c += nc;
-                    }
-                    (d, c)
-                } else {
-                    crate::gl::split_balance(kind, Amount::from_scaled(nets.sum()))
-                }
-            };
-            let (open_dr, open_cr) = split(&mut r.nets.values().map(|n| n.0));
-            let (close_dr, close_cr) = split(&mut r.nets.values().map(|n| n.1));
-            m.insert(
-                (account, key),
-                Saldo {
-                    open_dr,
-                    open_cr,
-                    turn_dr: Amount::from_scaled(r.turn_dr),
-                    turn_cr: Amount::from_scaled(r.turn_cr),
-                    close_dr,
-                    close_cr,
-                },
-            );
-        }
-        levels.push(m);
-    }
-    if leave_out_internal {
-        // Look up the pairs only for the accounts with an internal turnover in the figures read.
-        let internal: Vec<String> = figures
-            .iter()
-            .filter(|(_, f)| f.alloc_dr != 0 || f.alloc_cr != 0)
-            .map(|((a, _, _, _), _)| a.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for ((account, dr, cr), amount) in
-            ctx.allocation_value_pairs(org, &internal, &codes, from, to)?
-        {
-            let amount = Amount::from_scaled(amount);
-            for (k, level) in levels.iter_mut().enumerate() {
-                let (Some(a), Some(b)) = (group(&account, &dr, k + 1), group(&account, &cr, k + 1))
-                else {
-                    continue;
-                };
-                if a != b {
-                    continue;
-                }
-                if let Some(s) = level.get_mut(&(account.clone(), a)) {
-                    s.turn_dr -= amount;
-                    s.turn_cr -= amount;
-                }
-            }
-        }
-    }
-    Ok(ValueDetail { levels, details })
+    rows
 }

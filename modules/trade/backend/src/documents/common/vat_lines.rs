@@ -1,13 +1,13 @@
 //! Amounts of document rows: the line amounts at a VAT mode and the rows prepared for posting
 //! with their hryvnia amounts.
 
-use engine::fx::{DocumentValuation, RowCur, RowUah};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use engine::vat::math::LinesBase;
-use engine::vat::{self, VatRate};
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::fx::{DocumentValuation, RowCur, RowUah};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
+use module_sdk_ledger::vat::math::LinesBase;
+use module_sdk_ledger::{vat, vat::VatRate};
 
 use super::VatMode;
 use crate::documents::model::LineFields;
@@ -28,8 +28,8 @@ impl LineAmounts {
         self.total - self.vat
     }
 
-    /// The row of the hryvnia valuation of a document (`engine::fx::DocumentValuation::rows`)
-    /// at the rate code `rate`.
+    /// The row of the hryvnia valuation of a document
+    /// (`module_sdk_ledger::fx::DocumentValuation::rows`) at the rate code `rate`.
     pub fn row(&self, rate: &str) -> RowCur {
         RowCur {
             total: self.total,
@@ -83,10 +83,10 @@ pub fn compute_line(
 
 /// The amounts of the rows of a document, each given as `(rate code, price × qty)`, at a VAT mode.
 /// The VAT of each rate is computed on the document's total volume at that rate and distributed
-/// over its rows by the largest remainder (Порядок № 1307 п. 16; [`engine::vat::math::by_lines`]).
-/// For three rows of 10,03 without VAT at 20 %, the VAT is 2,01 + 2,01 + 2,00 = 30,09 × 20 % =
-/// 6,02, not 3 × 2,01. A single row, or rows whose rounded VAT already adds up, keep the VAT of
-/// [`compute_line`].
+/// over its rows by the largest remainder (Порядок № 1307 п. 16;
+/// [`module_sdk_ledger::vat::math::by_lines`]). For three rows of 10,03 without VAT at 20 %, the
+/// VAT is 2,01 + 2,01 + 2,00 = 30,09 × 20 % = 6,02, not 3 × 2,01. A single row, or rows whose
+/// rounded VAT already adds up, keep the VAT of [`compute_line`].
 pub fn amounts_of(
     rates: &vat::VatRates,
     rows: &[(&str, Amount)],
@@ -301,9 +301,9 @@ pub fn effective_rate(row: &Row, mode: VatMode) -> Result<String> {
 }
 
 /// Sets the hryvnia amounts of a document's lines under its valuation `v` (the debt in UAH with the
-/// part an advance covers, `engine::fx::document_valuation`), by the single rule of the core
-/// (`engine::fx::DocumentValuation::rows`: every line's share of the debt, its VAT base and VAT in
-/// hryvnias). The lines of a hryvnia document keep their amounts.
+/// part an advance covers, `module_sdk_ledger::fx::document_valuation`), by the single rule of the
+/// core (`module_sdk_ledger::fx::DocumentValuation::rows`: every line's share of the debt, its VAT
+/// base and VAT in hryvnias). The lines of a hryvnia document keep their amounts.
 pub fn assign_uah(
     rates: &vat::VatRates,
     lines: &mut [&mut Line],
@@ -325,12 +325,12 @@ pub fn assign_uah(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel::FxRate;
+    use module_sdk_ledger::kernel::FxRate;
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
 
-    fn vr() -> engine::vat::VatRates {
-        engine::testing::vat_rates_on(kernel::date!(2026, 1, 1))
+    fn vr() -> module_sdk_ledger::vat::VatRates {
+        module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1))
     }
 
     fn a(s: &str) -> Amount {
@@ -394,9 +394,9 @@ mod tests {
     #[test]
     fn the_hryvnias_of_the_lines_are_those_of_the_valuation_of_the_core() {
         // The hryvnia VAT follows the document's VAT mode in the core's calculation
-        // (`engine::fx::DocumentValuation::rows`; its tests are the rule). With prices without VAT,
-        // the base is at the rate: 1 000.03 USD × 41.2345 → 41 235.74, and VAT 8 247.15 of the debt
-        // 49 483.05.
+        // (`module_sdk_ledger::fx::DocumentValuation::rows`; its tests are the rule). With prices
+        // without VAT, the base is at the rate: 1 000.03 USD × 41.2345 → 41 235.74, and VAT 8
+        // 247.15 of the debt 49 483.05.
         let money = usd("41.2345");
         let mut l = line("1", "1000.03", VatMode::Excluded);
         let v = DocumentValuation::at_rate(l.cur_total(), &money).unwrap();

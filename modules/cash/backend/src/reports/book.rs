@@ -12,16 +12,20 @@
 //! book. The «Номер документа» of such a document is the cash order number it reserved
 //! ([`engine::cash::orders`]), otherwise its own number.
 
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::Account;
 use std::collections::BTreeMap;
 
-use engine::accounting::reports::{AccountCard, AccountCardParams, PeriodParams};
-use engine::kinds::{BankAccount, CashDesk, Organization};
-use engine::prelude::*;
-use engine::report::{ColumnKey, ColumnKind, period_subtitle};
-use engine::typed::{FieldSet, Ref, ReportParams, SubcontoValue, TypedRow};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{BankAccount, CashDesk, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{AccountCard, AccountCardParams, PeriodParams};
+use module_sdk_ledger::report::{ColumnKey, ColumnKind, period_subtitle};
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, SubcontoValue, TypedRow};
 
-use engine::cash::{CashRecord, Holder, HolderKind, book_number};
+use module_sdk_ledger::cash::{CashRecord, Holder, HolderKind, book_number};
 
 use crate::documents::currency_purchase::model::CurrencyPurchaseHeader;
 use crate::documents::money_common::shared::MoneyShared;
@@ -127,7 +131,7 @@ impl BookOf {
 
 /// Movements of a holder in a period, merged per document.
 fn lines(ctx: &ReadCtx<'_>, org: &Id, h: &Holder, from: Date, to: Date) -> Result<Vec<Line>> {
-    let q = MovementQuery::new(engine::cash::REGISTER, *org)
+    let q = MovementQuery::new(module_sdk_ledger::cash::REGISTER, *org)
         .filter(h.cash_filter())
         .after(MomentBound::start_of_day(from))
         .through(MomentBound::end_of_day(to));
@@ -218,20 +222,73 @@ pub(super) struct Book {
 
 /// Builds a holder's book for a period.
 pub(super) fn run_book(ctx: &ReadCtx<'_>, p: &BookOf, book: &Book) -> Result<ReportResult> {
-    let (org, from, to) = (p.org(), p.from, p.to);
-    let h = Holder::load(ctx, book.kind, &org, engine::cash::HolderRef::new(p.holder))?;
-    let foreign = h.is_foreign();
+    let org = p.org();
+    let holder = Holder::load(ctx, book.kind, &org, HolderRef::new(p.holder))?;
+    let mut result = ReportResult::new(book.title, subtitle(p, &holder), columns(&holder));
+    let opening = ctx
+        .balance_total(
+            module_sdk_ledger::cash::REGISTER,
+            &org,
+            MomentBound::start_of_day(p.from),
+            &holder.cash_filter(),
+        )?
+        .amount(CashRecord::F.cur_amount.name())?;
+    let account = account_drill(ctx, p, &holder)?;
+    result
+        .rows
+        .push(balance_row("Залишок на початок періоду", opening, &account));
+
+    let mut days: BTreeMap<Date, Vec<Line>> = BTreeMap::new();
+    for line in lines(ctx, &org, &holder, p.from, p.to)? {
+        days.entry(line.moment.date).or_default().push(line);
+    }
+    let mut balance = opening;
+    let mut period = Turnover::default();
+    for (day, lines) in days {
+        let row = day_row(ctx, &holder, day, &lines, &mut balance)?;
+        result.rows.push(row);
+        for line in &lines {
+            period.add(line);
+        }
+    }
+
+    result.rows.push(
+        ReportRow::new(0)
+            .style(RowStyle::Total)
+            .put(&DOCUMENT, &"Обороти за період".to_string())
+            .put(&RECEIPT, &period.receipt)
+            .put(&EXPENSE, &period.expense),
+    );
+    result
+        .rows
+        .push(balance_row("Залишок на кінець періоду", balance, &account));
+    result.totals.put(OPENING.key(), opening);
+    result.totals.put(RECEIPT.key(), period.receipt);
+    result.totals.put(EXPENSE.key(), period.expense);
+    result.totals.put(CLOSING.key(), balance);
+    result.totals.put(RECEIPT_DOCS.key(), period.receipt_docs);
+    result.totals.put(EXPENSE_DOCS.key(), period.expense_docs);
+    if holder.is_foreign() {
+        result.totals.put(RECEIPT_UAH.key(), period.receipt_uah);
+        result.totals.put(EXPENSE_UAH.key(), period.expense_uah);
+    }
+    Ok(result)
+}
+
+/// The columns of the book of `holder`: the purpose of a payment for a bank account, the hryvnias
+/// for a currency holder.
+fn columns(holder: &Holder) -> Vec<Column> {
+    let partner = match holder.kind {
+        HolderKind::Cash => CASH_PARTNER_LABEL,
+        HolderKind::Bank => "Контрагент",
+    };
     let mut columns = vec![
         DATE.column("Дата"),
         NUMBER.column(NUMBER_LABEL),
         DOCUMENT.column("Документ"),
-        PARTNER.column(if book.kind == HolderKind::Cash {
-            CASH_PARTNER_LABEL
-        } else {
-            "Контрагент"
-        }),
+        PARTNER.column(partner),
     ];
-    if book.kind == HolderKind::Bank {
+    if holder.kind == HolderKind::Bank {
         columns.push(Column::of_kind(
             PURPOSE.key(),
             "Призначення платежу",
@@ -244,151 +301,142 @@ pub(super) fn run_book(ctx: &ReadCtx<'_>, p: &BookOf, book: &Book) -> Result<Rep
         EXPENSE.column("Видаток"),
         BALANCE.column("Залишок"),
     ]);
-    if foreign {
+    if holder.is_foreign() {
         columns.extend([
             RECEIPT_UAH.column("Надходження, грн"),
             EXPENSE_UAH.column("Видаток, грн"),
         ]);
     }
-    let subtitle = format!(
-        "{} — {}{}",
-        h.name,
-        period_subtitle(from, to),
-        if foreign {
-            format!(", валюта {}", h.currency)
-        } else {
-            String::new()
-        }
-    );
-    let mut r = ReportResult::new(book.title, subtitle, columns);
-    let opening = ctx.balance_total(
-        engine::cash::REGISTER,
-        &org,
-        MomentBound::start_of_day(from),
-        &h.cash_filter(),
-    )?;
-    let mut balance = opening.amount(CashRecord::F.cur_amount.name())?;
-    // The drill-down to «Картка рахунку» of the holder's account, with the holder as its first
-    // subconto.
-    let account_drill = {
-        let mut row = Row::new();
-        p.period.write(&mut row);
-        row.write(
-            AccountCardParams::F.account,
-            engine::typed::Account::parse(&h.gl, &ctx.chart()?)?,
-        );
-        row.write(AccountCardParams::F.sub1, SubcontoValue::Ref(h.id));
-        Drill::report(AccountCard::CODE, Value::Object(row))
+    columns
+}
+
+/// The holder, the period and the currency of a currency holder.
+fn subtitle(p: &BookOf, holder: &Holder) -> String {
+    let currency = if holder.is_foreign() {
+        format!(", валюта {}", holder.currency)
+    } else {
+        String::new()
     };
-    r.rows.push(
-        ReportRow::new(0)
-            .style(RowStyle::Total)
-            .put(&DOCUMENT, &"Залишок на початок періоду".to_string())
-            .put(&BALANCE, &balance)
-            .drill(&BALANCE, account_drill.clone()),
+    format!(
+        "{} — {}{currency}",
+        holder.name,
+        period_subtitle(p.from, p.to)
+    )
+}
+
+/// The drill-down to «Картка рахунку» of the holder's account, with the holder as its first
+/// subconto.
+fn account_drill(ctx: &ReadCtx<'_>, p: &BookOf, holder: &Holder) -> Result<Drill> {
+    let mut row = Row::new();
+    p.period.write(&mut row);
+    row.write(
+        AccountCardParams::F.account,
+        Account::parse(&holder.gl, &ctx.chart()?)?,
     );
-    let mut days: BTreeMap<Date, Vec<Line>> = BTreeMap::new();
-    for l in lines(ctx, &org, &h, from, to)? {
-        days.entry(l.moment.date).or_default().push(l);
-    }
-    let (mut total_in, mut total_out, mut total_uah_in, mut total_uah_out) =
-        (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
-    let mut docs_in = 0i64;
-    let mut docs_out = 0i64;
-    for (day, day_lines) in days {
-        let day_open = balance;
-        let mut group = ReportRow::new(0).style(RowStyle::Group).put(&DATE, &day);
-        let (mut d_in, mut d_out) = (Amount::ZERO, Amount::ZERO);
-        for l in day_lines {
-            let doc = ctx.document(&l.doc)?;
-            let (cur_in, cur_out) = (l.cur_in.amount(), l.cur_out.amount());
-            balance += cur_in - cur_out;
-            d_in += cur_in;
-            d_out += cur_out;
-            total_uah_in += l.uah_in;
-            total_uah_out += l.uah_out;
-            if l.cur_in.is_positive() {
-                docs_in += 1;
-            }
-            if l.cur_out.is_positive() {
-                docs_out += 1;
-            }
-            let label = ctx
-                .app()
-                .document_meta(&doc.doc_type)
-                .map(|m| m.label.clone())
-                .unwrap_or_else(|| doc.doc_type.clone());
-            let drill = Drill::document(doc.id);
-            let mut row = ReportRow::new(1)
-                .put(&DATE, &doc.date)
-                .put(&NUMBER, &book_number(&doc)?)
-                .put(&DOCUMENT, &label)
-                .put(&PARTNER, &partner(ctx, &doc)?)
-                .put(&CORR_ACCOUNT, &corr_accounts(ctx, &doc.id, &h)?)
-                .put(&RECEIPT, &cur_in)
-                .put(&EXPENSE, &cur_out)
-                .put(&BALANCE, &balance)
-                .drill_row(
-                    &DOCUMENT,
-                    &[NUMBER.key(), PARTNER.key(), RECEIPT.key(), EXPENSE.key()],
-                    &drill,
-                );
-            if book.kind == HolderKind::Bank {
-                // The purpose of a money document of any module that moves `cash` (under the key of
-                // this module's money documents); blank if there is none.
-                let purpose = doc.header.read(MoneyShared::F.purpose)?;
-                // saturate: a document without a purpose has a blank cell
-                row = row.put(&PURPOSE, &purpose.unwrap_or_default());
-            }
-            if foreign {
-                row = row
-                    .put(&RECEIPT_UAH, &l.uah_in)
-                    .put(&EXPENSE_UAH, &l.uah_out);
-            }
-            group = group.child(row);
+    row.write(AccountCardParams::F.sub1, SubcontoValue::Ref(holder.id));
+    Ok(Drill::report(AccountCard::CODE, Value::Object(row)))
+}
+
+/// A row of the balance at the start or at the end of the period.
+fn balance_row(label: &str, balance: Amount, account: &Drill) -> ReportRow {
+    ReportRow::new(0)
+        .style(RowStyle::Total)
+        .put(&DOCUMENT, &label.to_string())
+        .put(&BALANCE, &balance)
+        .drill(&BALANCE, account.clone())
+}
+
+/// The receipts and the expenses of a day or of the period.
+#[derive(Default)]
+struct Turnover {
+    receipt: Amount,
+    expense: Amount,
+    receipt_uah: Amount,
+    expense_uah: Amount,
+    receipt_docs: i64,
+    expense_docs: i64,
+}
+
+impl Turnover {
+    fn add(&mut self, line: &Line) {
+        self.receipt += line.cur_in.amount();
+        self.expense += line.cur_out.amount();
+        self.receipt_uah += line.uah_in;
+        self.expense_uah += line.uah_out;
+        if line.cur_in.is_positive() {
+            self.receipt_docs += 1;
         }
-        total_in += d_in;
-        total_out += d_out;
-        group = group
-            .put(
-                &DOCUMENT,
-                &format!(
-                    "{}: залишок на початок дня {}",
-                    kernel::format_date_ua(day),
-                    print::format::amount(day_open)
-                ),
-            )
-            .put(&RECEIPT, &d_in)
-            .put(&EXPENSE, &d_out)
-            .put(&BALANCE, &balance);
-        r.rows.push(group);
+        if line.cur_out.is_positive() {
+            self.expense_docs += 1;
+        }
     }
-    r.rows.push(
-        ReportRow::new(0)
-            .style(RowStyle::Total)
-            .put(&DOCUMENT, &"Обороти за період".to_string())
-            .put(&RECEIPT, &total_in)
-            .put(&EXPENSE, &total_out),
-    );
-    r.rows.push(
-        ReportRow::new(0)
-            .style(RowStyle::Total)
-            .put(&DOCUMENT, &"Залишок на кінець періоду".to_string())
-            .put(&BALANCE, &balance)
-            .drill(&BALANCE, account_drill),
-    );
-    r.totals.put(
-        OPENING.key(),
-        opening.amount(CashRecord::F.cur_amount.name())?,
-    );
-    r.totals.put(RECEIPT.key(), total_in);
-    r.totals.put(EXPENSE.key(), total_out);
-    r.totals.put(CLOSING.key(), balance);
-    r.totals.put(RECEIPT_DOCS.key(), docs_in);
-    r.totals.put(EXPENSE_DOCS.key(), docs_out);
-    if foreign {
-        r.totals.put(RECEIPT_UAH.key(), total_uah_in);
-        r.totals.put(EXPENSE_UAH.key(), total_uah_out);
+}
+
+/// The group row of a day with its documents; `balance` moves to the end of the day.
+fn day_row(
+    ctx: &ReadCtx<'_>,
+    holder: &Holder,
+    day: Date,
+    lines: &[Line],
+    balance: &mut Amount,
+) -> Result<ReportRow> {
+    let opening = *balance;
+    let mut group = ReportRow::new(0).style(RowStyle::Group).put(&DATE, &day);
+    let mut turnover = Turnover::default();
+    for line in lines {
+        turnover.add(line);
+        *balance += line.cur_in.amount() - line.cur_out.amount();
+        group = group.child(document_row(ctx, holder, line, *balance)?);
     }
-    Ok(r)
+    let label = format!(
+        "{}: залишок на початок дня {}",
+        kernel::format_date_ua(day),
+        format::amount(opening)
+    );
+    Ok(group
+        .put(&DOCUMENT, &label)
+        .put(&RECEIPT, &turnover.receipt)
+        .put(&EXPENSE, &turnover.expense)
+        .put(&BALANCE, balance))
+}
+
+/// The row of a document with the balance after it.
+fn document_row(
+    ctx: &ReadCtx<'_>,
+    holder: &Holder,
+    line: &Line,
+    balance: Amount,
+) -> Result<ReportRow> {
+    let doc = ctx.document(&line.doc)?;
+    let label = match ctx.app().document_meta(&doc.doc_type) {
+        Some(meta) => meta.label.clone(),
+        None => doc.doc_type.clone(),
+    };
+    let mut row = ReportRow::new(1)
+        .put(&DATE, &doc.date)
+        .put(&NUMBER, &book_number(&doc)?)
+        .put(&DOCUMENT, &label)
+        .put(&PARTNER, &partner(ctx, &doc)?)
+        .put(&CORR_ACCOUNT, &corr_accounts(ctx, &doc.id, holder)?)
+        .put(&RECEIPT, &line.cur_in.amount())
+        .put(&EXPENSE, &line.cur_out.amount())
+        .put(&BALANCE, &balance)
+        .drill_row(
+            &DOCUMENT,
+            &[NUMBER.key(), PARTNER.key(), RECEIPT.key(), EXPENSE.key()],
+            &Drill::document(doc.id),
+        );
+    if holder.kind == HolderKind::Bank {
+        // The purpose of a money document of any module that moves `cash` (under the key of this
+        // module's money documents).
+        let purpose = doc.header.read(MoneyShared::F.purpose)?;
+        // saturate: a document without a purpose has a blank cell
+        row = row.put(&PURPOSE, &purpose.unwrap_or_default());
+    }
+    if holder.is_foreign() {
+        row = row
+            .put(&RECEIPT_UAH, &line.uah_in)
+            .put(&EXPENSE_UAH, &line.uah_out);
+    }
+    Ok(row)
 }

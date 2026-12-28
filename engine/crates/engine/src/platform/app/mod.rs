@@ -35,6 +35,7 @@ use crate::platform::policy::{
 };
 use crate::platform::print::{PrintForm, PrintFormMeta, PrintFormRef, PrintTarget};
 use crate::platform::report::Report;
+use crate::platform::retired_fields::RetiredFields;
 use crate::platform::setup::SetupStep;
 
 mod builder;
@@ -351,6 +352,9 @@ pub struct App {
     /// [`App::card_field_classes`].
     pub(crate) card_field_classes: Vec<CardFieldClass>,
     pub(crate) seeders: Vec<Seeder>,
+    /// The rules that move what the retired fields of a document held
+    /// ([`crate::platform::retired_fields`]), for a version of an earlier release restored.
+    pub(crate) retired_fields: Vec<RetiredFields>,
     pub(crate) catalogs: IndexMap<String, CatalogEntry>,
     pub(crate) documents: IndexMap<String, DocEntry>,
     /// [`App::doc_header_keys`].
@@ -769,6 +773,18 @@ impl App {
         self.closing_steps
             .iter()
             .any(|s| s.code() == code && s.legal_entity_only())
+    }
+
+    /// The profile the registered step `code` is about, with the reason of the others
+    /// ([`crate::closing::ClosingStep::concerns`]).
+    pub fn closing_step_concerns(
+        &self,
+        code: &str,
+    ) -> Option<(crate::platform::meta::sections::Visibility, &'static str)> {
+        self.closing_steps
+            .iter()
+            .find(|s| s.code() == code)
+            .and_then(|s| s.concerns())
     }
 
     /// The module that registered the closing step `code`.
@@ -1372,15 +1388,15 @@ impl App {
     /// not match its migrations in this build, [`App::schema_drift`]:
     /// `store::Error::EarlierTestBuild`).
     ///
-    /// Migrations of an over-ledger module that the database saw and this build lacks are not a
+    /// Migrations of a module that the database saw and this build lacks are not a
     /// newer schema ([`crate::platform::modules_seen`]): the database opens, and they are kept as
     /// they are.
     pub fn refuse_newer(&self, conn: &Connection) -> Result<()> {
         self.refuse_newer_keeping(conn).map(|_| ())
     }
 
-    /// [`App::refuse_newer`], answering the applied migrations it keeps (those of a module over
-    /// the books absent from this build).
+    /// [`App::refuse_newer`], answering the applied migrations it keeps (those of a module absent
+    /// from this build).
     fn refuse_newer_keeping(&self, conn: &Connection) -> Result<Vec<String>> {
         // Check the epoch first: an older database has migrations this build does not know, and it
         // should get «створіть нову базу», not «створено новішою версією».
@@ -1416,7 +1432,7 @@ impl App {
         Ok(opening.kept)
     }
 
-    /// Over-ledger modules that the database saw and this build lacks: their data is read-only,
+    /// Modules that the database saw and this build lacks: their data is read-only,
     /// «модуль … не підключено» (`system.info.get` → `absentModules`).
     pub fn absent_modules(
         &self,
@@ -1501,31 +1517,7 @@ impl App {
                 "тригери, яких програма не оголошує, прибрано"
             );
         }
-        // The platform and module migrations create and fill the schema. A module's migration runs
-        // as that module and touches only its tables (D03 reads its DDL, and the module table guard
-        // checks every statement). A migration that declares what it changes runs inside a frame:
-        // the generated guard triggers of the `Touches::Schema` / `Touches::Inputs` tables are
-        // removed around it and set again from the declarations (SQLite rewrites triggers on
-        // `RENAME COLUMN`, refuses `DROP COLUMN` of a column a trigger names, and loses them when a
-        // table is rebuilt). `store` rejects a migration that changed the DDL of a table it does
-        // not name.
-        let owners = Arc::clone(&self.table_owners);
-        let scope =
-            |conn: &Connection, m: &Migration, run: &mut dyn FnMut() -> rusqlite::Result<()>| {
-                let mut framed = || match m.touches.schema() {
-                    Some(tables) => {
-                        crate::platform::storage::guards::around_ddl(conn, tables, |_| run())
-                    }
-                    None => run(),
-                };
-                match owners.migration_module(m.id) {
-                    Some(module) => crate::platform::acting::as_module(module, &mut framed),
-                    None => framed(),
-                }
-            };
-        let applied = crate::platform::write_guard::platform_write(|| {
-            store::migrate_in(conn, &self.migrations, &scope, &kept)
-        })?;
+        let applied = self.run_migrations(conn, &kept)?;
         // Record this build's modules, so a database opened later by a build without one of them
         // knows that module's tier.
         crate::platform::modules_seen::record(conn, self)?;
@@ -1539,7 +1531,6 @@ impl App {
         }
         // The seeder tracking table is declared like any other table, so its DDL is generated.
         conn.execute_batch(&store::table::tables::SEEDERS.create_table(true))?;
-        let mut ran = false;
         // A savepoint inside the transaction of the lock (or of an atomic `system.reset`).
         let folds = crate::platform::ledger::folds::Savepoint::opening(conn)?;
         let tx = conn.savepoint()?;
@@ -1563,81 +1554,116 @@ impl App {
             self.restore_indexes(&tx)?;
             self.refuse_altered(&tx)?;
         }
-        {
-            let mut ctx = WriteCtx::new(self, &tx);
-            // The seeders of one opening form one change journal operation: «Створено базу» for a
-            // new database, «Оновлено дані бази» when a newer version adds seeders.
-            let title = if fresh {
-                "Створено базу"
-            } else {
-                "Оновлено дані бази"
-            };
-            ctx.begin_op(crate::audit::OpScope {
-                method: "migrate".into(),
-                kind: crate::audit::AuditKind::Base,
-                title: Some(title.into()),
-                params: "{}".into(),
-                description: title.into(),
-                request_id: None,
-            });
-            // The sets of reference data of the store, before the seeders: a seeder that reads a
-            // set finds it.
-            let reference = crate::platform::reference::apply::apply_pending(&mut ctx, None)?;
-            if !fresh {
-                self.seed_from_new_sets(&mut ctx, &reference)?;
-            }
-            for seeder in &self.seeders {
-                let done: bool = tx
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM sys_core_seeders WHERE name = ?1)",
-                    )?
-                    .query_row([&seeder.key], |r| r.get(0))?;
-                if done {
-                    continue;
-                }
-                (seeder.run)(&mut ctx).map_err(|e| {
-                    Error::internal(format!(
-                        "початкове заповнення «{}» завершилося помилкою: {e}",
-                        seeder.name
-                    ))
-                })?;
-                tx.execute(
-                    "INSERT INTO sys_core_seeders(name) VALUES (?1)",
-                    [&seeder.key],
-                )?;
-                ran = true;
-            }
-            // A seeder that writes movements keeps the rules of the books like any RPC call.
-            ctx.check_invariants()?;
-            // Every derived declaration is rebuilt from the ledger and the objects in this
-            // transaction (no lazy rebuild later and no second way to read). On the server, opening
-            // a database from another build is a queued job, and calls to that database wait for it
-            // and get its progress (`server::upgrade`, 1009 `UPGRADING`).
-            crate::platform::storage::tiers::build_opened(&mut ctx)?;
-            if ran && !fresh {
-                replay_seeded(&mut ctx)?;
-            }
-            if ran {
-                ctx.audit_op_id()?;
-                ctx.audit_entry(crate::audit::AuditEntry {
-                    action: if fresh { "CREATE" } else { "MIGRATE" },
-                    entity: crate::audit::AuditEntity::Base.into(),
-                    entity_id: String::new(),
-                    object_type: String::new(),
-                    label: "База".into(),
-                    org: None,
-                    version: None,
-                    details: serde_json::json!({"version": self.version}),
-                })?;
-            }
-            if ran || !reference.sets.is_empty() {
-                ctx.finish_audit()?;
-            }
-        }
+        let ran = self.seed(&tx, fresh)?;
         // The database is now current for this build: the next opening runs a single statement.
         crate::platform::base_meta::set_revision(&tx, &self.revision, Self::release())?;
         folds.kept(&tx)?;
         tx.commit()?;
+        Ok(ran)
+    }
+
+    /// Runs the migrations the database has not run; `kept` are those of the modules this build
+    /// lacks.
+    ///
+    /// The platform and module migrations create and fill the schema. A module's migration runs
+    /// as that module and touches only its tables (D03 reads its DDL, and the module table guard
+    /// checks every statement). A migration that declares what it changes runs inside a frame:
+    /// the generated guard triggers of the `Touches::Schema` / `Touches::Inputs` tables are
+    /// removed around it and set again from the declarations (SQLite rewrites triggers on
+    /// `RENAME COLUMN`, refuses `DROP COLUMN` of a column a trigger names, and loses them when a
+    /// table is rebuilt). `store` rejects a migration that changed the DDL of a table it does
+    /// not name.
+    fn run_migrations(&self, conn: &mut Connection, kept: &[String]) -> Result<Vec<&'static str>> {
+        let owners = Arc::clone(&self.table_owners);
+        let scope =
+            |conn: &Connection, m: &Migration, run: &mut dyn FnMut() -> rusqlite::Result<()>| {
+                let mut framed = || match m.touches.schema() {
+                    Some(tables) => {
+                        crate::platform::storage::guards::around_ddl(conn, tables, |_| run())
+                    }
+                    None => run(),
+                };
+                match owners.migration_module(m.id) {
+                    Some(module) => crate::platform::acting::as_module(module, &mut framed),
+                    None => framed(),
+                }
+            };
+        Ok(crate::platform::write_guard::platform_write(|| {
+            store::migrate_in(conn, &self.migrations, &scope, kept)
+        })?)
+    }
+
+    /// Applies the pending sets of reference data and runs the seeders that have not run, then
+    /// rebuilds every derived declaration. Returns whether a seeder ran.
+    fn seed(&self, tx: &rusqlite::Savepoint<'_>, fresh: bool) -> Result<bool> {
+        let mut ran = false;
+        let mut ctx = WriteCtx::new(self, tx);
+        // The seeders of one opening form one change journal operation: «Створено базу» for a
+        // new database, «Оновлено дані бази» when a newer version adds seeders.
+        let title = if fresh {
+            "Створено базу"
+        } else {
+            "Оновлено дані бази"
+        };
+        ctx.begin_op(crate::audit::OpScope {
+            method: "migrate".into(),
+            kind: crate::audit::AuditKind::Base,
+            title: Some(title.into()),
+            params: "{}".into(),
+            description: title.into(),
+            request_id: None,
+        });
+        // The sets of reference data of the store, before the seeders: a seeder that reads a
+        // set finds it.
+        let reference = crate::platform::reference::apply::apply_pending(&mut ctx, None)?;
+        if !fresh {
+            self.seed_from_new_sets(&mut ctx, &reference)?;
+        }
+        for seeder in &self.seeders {
+            let done: bool = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM sys_core_seeders WHERE name = ?1)")?
+                .query_row([&seeder.key], |r| r.get(0))?;
+            if done {
+                continue;
+            }
+            (seeder.run)(&mut ctx).map_err(|e| {
+                Error::internal(format!(
+                    "початкове заповнення «{}» завершилося помилкою: {e}",
+                    seeder.name
+                ))
+            })?;
+            tx.execute(
+                "INSERT INTO sys_core_seeders(name) VALUES (?1)",
+                [&seeder.key],
+            )?;
+            ran = true;
+        }
+        // A seeder that writes movements keeps the rules of the books like any RPC call.
+        ctx.check_invariants()?;
+        // Every derived declaration is rebuilt from the ledger and the objects in this
+        // transaction (no lazy rebuild later and no second way to read). On the server, opening
+        // a database from another build is a queued job, and calls to that database wait for it
+        // and get its progress (`server::upgrade`, 1009 `UPGRADING`).
+        crate::platform::storage::tiers::build_opened(&mut ctx)?;
+        if ran && !fresh {
+            replay_seeded(&mut ctx)?;
+        }
+        if ran {
+            ctx.audit_op_id()?;
+            ctx.audit_entry(crate::audit::AuditEntry {
+                action: if fresh { "CREATE" } else { "MIGRATE" },
+                entity: crate::audit::AuditEntity::Base.into(),
+                entity_id: String::new(),
+                object_type: String::new(),
+                label: "База".into(),
+                org: None,
+                version: None,
+                details: serde_json::json!({"version": self.version}),
+            })?;
+        }
+        if ran || !reference.sets.is_empty() {
+            ctx.finish_audit()?;
+        }
         Ok(ran)
     }
 

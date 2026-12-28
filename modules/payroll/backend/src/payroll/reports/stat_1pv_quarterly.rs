@@ -5,15 +5,16 @@
 //! the same data); the report only renders them with the row names
 //! ([`crate::payroll::reports::stat::editions::PV_QUARTERLY_ROWS`]).
 
-use engine::prelude::*;
-use engine::report::{Params, params_object};
-use engine::typed::{ReportRow, ReportRowValues};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{Params, params_object};
+use module_sdk_ledger::typed::{ReportRow, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::payroll::reports::stat::StatValue;
 use crate::payroll::reports::stat::editions::PV_QUARTERLY_ROWS;
 use crate::payroll::reports::stat::forms::{pv_quarterly, stat_quarter};
-use kernel::Exact;
+use module_sdk_ledger::kernel::Exact;
 
 pub const STAT_1PV_QUARTERLY: &str = "payroll.stat_1pv_quarterly";
 
@@ -111,7 +112,7 @@ impl Report for Stat1PvQuarterly {
             ));
         }
         r.notices(f.notices);
-        r.notice(engine::notice::Notice::new(
+        r.notice(Notice::new(
             crate::payroll::rules::notices::PayrollReportNotice::ReportMethodNote,
             "Позаштатні (ряд. 7030, 7040): середня кількість — за днями дії договорів, з округлених місячних значень; гіг-спеціалісти — як працюючі за цивільно-правовими договорами (гіг-контракт — цивільно-правовий договір, ст. 1 Закону № 1667-IX). Розділ V програма не веде — заповніть з колективного договору",
         ));
@@ -128,7 +129,7 @@ pub(crate) fn placements() -> [Placement; 1] {
     [Placement::new("reporting", "regulatory", 61)
         .label("1-ПВ (квартальна): звіт із праці")
         .visible(Visibility::all([
-            Visibility::flag(engine::ProfileFlag::HasEmployees),
+            Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
             Visibility::legal_entity(),
         ]))]
 }

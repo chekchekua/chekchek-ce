@@ -16,7 +16,8 @@
 //! Rounding is half away from zero.
 
 use chrono::NaiveDate;
-use kernel::{Amount, Exact};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Amount, Exact};
 use rust_decimal::RoundingStrategy;
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +33,7 @@ use crate::model::forms::EpsLine;
     Serialize,
     Deserialize,
     schemars::JsonSchema,
-    engine::CodeEnum,
+    module_sdk_ledger::CodeEnum,
 )]
 #[schemars(rename = "StatementsShareEventKind")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -302,8 +303,7 @@ pub fn weighted_average(
     let mut d = from;
     while d <= to {
         // Shares outstanding during day `d` = after the events of the day before
-        // saturate: the day before a day of the books exists.
-        let n = outstanding(events, d.pred_opt().unwrap_or(d))
+        let n = outstanding(events, dates::prev_day(d))
             + events
                 .iter()
                 .filter(|e| e.date == d)
@@ -332,16 +332,41 @@ pub struct EarningsPerShare {
     pub dividends_per_share: PerShare,
 }
 
+/// The value of a line of section IV: a number of shares or an amount per share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(untagged)]
+pub enum EpsValue {
+    Shares(Shares),
+    PerShare(PerShare),
+}
+
+impl EpsValue {
+    /// The number that the form prints.
+    #[must_use]
+    pub fn decimal(self) -> rust_decimal::Decimal {
+        match self {
+            EpsValue::Shares(v) => v.decimal(),
+            EpsValue::PerShare(v) => v.decimal(),
+        }
+    }
+}
+
+impl std::fmt::Display for EpsValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.decimal())
+    }
+}
+
 impl EarningsPerShare {
     /// The value of a line of section IV. A code that is not one of its lines (an edition with its
     /// own line) shows the dividends per share, which are the last line of the section.
-    pub fn value_of(&self, code: &str) -> rust_decimal::Decimal {
+    pub fn value_of(&self, code: &str) -> EpsValue {
         match EpsLine::of(code) {
-            Some(EpsLine::AverageShares) => self.average.decimal(),
-            Some(EpsLine::AdjustedShares) => self.adjusted.decimal(),
-            Some(EpsLine::PerShare) => self.per_share.decimal(),
-            Some(EpsLine::AdjustedPerShare) => self.adjusted_per_share.decimal(),
-            Some(EpsLine::DividendsPerShare) | None => self.dividends_per_share.decimal(),
+            Some(EpsLine::AverageShares) => EpsValue::Shares(self.average),
+            Some(EpsLine::AdjustedShares) => EpsValue::Shares(self.adjusted),
+            Some(EpsLine::PerShare) => EpsValue::PerShare(self.per_share),
+            Some(EpsLine::AdjustedPerShare) => EpsValue::PerShare(self.adjusted_per_share),
+            Some(EpsLine::DividendsPerShare) | None => EpsValue::PerShare(self.dividends_per_share),
         }
     }
 
@@ -429,7 +454,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     /// A worked example.
@@ -450,7 +475,8 @@ mod tests {
         // (1 000 000 × 365 + 200 000 × 184) / 365 = 401 800 000 / 365 = 1 100 821,917…
         let w = weighted_average(&ev, d("2026-01-01"), d("2026-12-31"), d("2026-12-31"));
         assert_eq!(
-            w.decimal().round_dp_with_strategy(3, kernel::ROUNDING),
+            w.decimal()
+                .round_dp_with_strategy(3, module_sdk_ledger::kernel::ROUNDING),
             dec!(1100821.918),
             "exact average {w}"
         );

@@ -1,18 +1,25 @@
 //! The checks of «Подорожній лист»: the errors that stop the posting and the warnings shown with
 //! the form (the odometer chain, the VAT of a consumption above the norm).
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldId, TypedRow};
-use kernel::Percent;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{PaidMeasures, WorkMeasure};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldId, TypedRow};
 
 use super::calc::{Calc, compute};
-use super::meta::{OverNormReason, RefuelLine, RouteLine, T, Waybill, WaybillHeader};
+use super::meta::{
+    OverNormReason, RefuelLine, RefuelLineDraft, RouteLine, RouteLineDraft, T, Waybill,
+    WaybillHeader,
+};
 use crate::domain::coefficients::{self, CoefficientCode};
 use crate::domain::norms::{self, Km, Segment, Tkm};
 use crate::model::catalogs::FuelPlace;
 use crate::model::catalogs::fuel_card::card_of;
 use crate::model::catalogs::warehouse::fuel_place_of;
+use crate::model::driver::may_drive_himself;
+use crate::model::norms_in_force::NormsInForce;
 use crate::model::policy::WriteoffMethod;
 use crate::model::tank;
 use crate::queries::waybills::vehicle_waybills;
@@ -31,14 +38,14 @@ fn l(q: Qty) -> String {
     norms::litres(q)
 }
 
-/// The errors of a waybill (`engine::typed::DocInvariants`): the computation of the
+/// The errors of a waybill (`module_sdk_ledger::typed::DocInvariants`): the computation of the
 /// waybill ([`compute`]) and every check of it ([`check`]).
 impl DocInvariants for Waybill {
     type Reading = DocDraft<Waybill>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         // A malformed value is the error of its field (the checks read the fields strictly).
@@ -126,387 +133,515 @@ pub(crate) fn over_norm_without_vat(doc: &Document, over: Qty) -> Result<bool> {
 
 /// Every check of a waybill.
 pub fn check(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &DocDraft<Waybill>,
     c: &Calc,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
-    let f = WaybillHeader::F;
-    let h = &doc.header;
-    let (date, org) = (doc.doc.date, &doc.doc.org);
-    let vehicle_name = c
-        .vehicle
-        .as_ref()
-        .map(|v| v.item.name.clone())
-        // saturate: a vehicle without a name shows blank
-        .unwrap_or_default();
-    if let Some(v) = &c.vehicle {
-        if c.tank.is_none() {
-            errors.push(FieldError::new(
-                f.vehicle.name(),
+    let mut checks = Checks {
+        ctx,
+        doc,
+        c,
+        errors,
+    };
+    checks.vehicle();
+    checks.driver()?;
+    checks.return_date();
+    checks.odometer();
+    checks.routes();
+    checks.route_against_odometer();
+    checks.refuels()?;
+    match c.policy.writeoff_method {
+        WriteoffMethod::Actual => checks.fuel_left_entered(),
+        WriteoffMethod::Basis => checks.fuel_left_by_norm(),
+    }
+    checks.trips()?;
+    checks.equipment_and_heater();
+    checks.over_norm();
+    checks.conditional_supply()?;
+    checks.overlap()
+}
+
+/// The checks of one waybill against what is computed for it; every error found goes to `errors`.
+struct Checks<'a> {
+    ctx: &'a dyn module_sdk_ledger::PostingReads,
+    doc: &'a DocDraft<Waybill>,
+    c: &'a Calc,
+    errors: &'a mut Vec<FieldError>,
+}
+
+impl Checks<'_> {
+    fn error(&mut self, field: impl Into<String>, text: impl Into<String>) {
+        self.errors.push(FieldError::new(field, text));
+    }
+
+    /// The date of departure, the date of the waybill.
+    fn date(&self) -> Date {
+        self.doc.doc.date
+    }
+
+    /// The card of the vehicle names the tank and the fuel, and an order sets its norms.
+    fn vehicle(&mut self) {
+        let Some(vehicle) = &self.c.vehicle else {
+            return;
+        };
+        let field = WaybillHeader::F.vehicle.name();
+        let name = &vehicle.item.name;
+        if self.c.tank.is_none() {
+            self.error(
+                field,
                 format!(
-                    "У картці ТЗ «{}» не вказано бак: створіть бак командою картки «{}» або оберіть склад виду «Бак ТЗ»",
-                    v.item.name,
+                    "У картці ТЗ «{name}» не вказано бак: створіть бак командою картки «{}» або оберіть склад виду «Бак ТЗ»",
                     crate::usecases::CREATE_TANK
                 ),
-            ));
+            );
         }
-        if c.fuel.is_none() {
-            errors.push(FieldError::new(
-                f.vehicle.name(),
-                format!("У картці ТЗ «{}» не вказано пальне", v.item.name),
-            ));
+        if self.c.fuel.is_none() {
+            self.error(field, format!("У картці ТЗ «{name}» не вказано пальне"));
         }
-        if c.norms.is_none() {
-            errors.push(FieldError::new(
-                f.vehicle.name(),
+        if self.c.norms.is_none() {
+            self.error(
+                field,
                 format!(
-                    "Немає норми витрати палива для «{}» на {}: проведіть наказ про норми витрат палива",
-                    v.item.name,
-                    kernel::format_date_ua(date)
+                    "Немає норми витрати палива для «{name}» на {}: проведіть наказ про норми витрат палива",
+                    kernel::format_date_ua(self.date())
                 ),
-            ));
+            );
         }
     }
-    if let Some(to) = h.date_to
-        && to < date
-    {
-        errors.push(FieldError::new(
-            f.date_to.name(),
-            "Дата повернення раніше за дату виїзду",
-        ));
+
+    fn return_date(&mut self) {
+        if self.doc.header.date_to.is_some_and(|to| to < self.date()) {
+            self.error(
+                WaybillHeader::F.date_to.name(),
+                "Дата повернення раніше за дату виїзду",
+            );
+        }
     }
-    // odometer
-    let (out, inn) = (h.odometer_out, h.odometer_in);
-    if let (Some(o), Some(i)) = (out, inn)
-        && i < o
-    {
-        errors.push(FieldError::new(
-            f.odometer_in.name(),
-            format!(
-                "Показник одометра при поверненні ({}) менший за показник при виїзді ({})",
-                norms::plain(i),
-                norms::plain(o)
-            ),
-        ));
+
+    /// The odometer does not go back, neither within the waybill nor from the previous one.
+    fn odometer(&mut self) {
+        let f = WaybillHeader::F;
+        let h = &self.doc.header;
+        let Some(departure) = h.odometer_out else {
+            return;
+        };
+        if let Some(back) = h.odometer_in
+            && back < departure
+        {
+            self.error(
+                f.odometer_in.name(),
+                format!(
+                    "Показник одометра при поверненні ({}) менший за показник при виїзді ({})",
+                    norms::plain(back),
+                    norms::plain(departure)
+                ),
+            );
+        }
+        if let Some((prev_in, Some(prev))) = &self.c.odometer_prev
+            && departure < *prev_in
+        {
+            self.error(
+                f.odometer_out.name(),
+                format!(
+                    "Показник при виїзді ({}) менший за показник при поверненні в попередньому листі {} від {} ({})",
+                    norms::plain(departure),
+                    prev.number,
+                    kernel::format_date_ua(prev.date),
+                    norms::plain(*prev_in)
+                ),
+            );
+        }
     }
-    if let (Some(o), Some((prev_in, Some(prev)))) = (out, &c.odometer_prev)
-        && o < *prev_in
-    {
-        errors.push(FieldError::new(
-            f.odometer_out.name(),
-            format!(
-                "Показник при виїзді ({}) менший за показник при поверненні в попередньому листі {} від {} ({})",
-                norms::plain(o),
-                prev.number,
-                kernel::format_date_ua(prev.date),
-                norms::plain(*prev_in)
-            ),
-        ));
+
+    fn routes(&mut self) {
+        let routes = &self.doc.tables.routes;
+        if routes.is_empty() {
+            self.error(T.routes.name(), "Додайте хоча б одну ділянку маршруту");
+        }
+        for (i, row) in routes.iter().enumerate() {
+            self.route(i, row);
+        }
     }
-    // routes
-    let r = RouteLine::F;
-    let routes = &doc.tables.routes;
-    if routes.is_empty() {
-        errors.push(FieldError::new(
-            T.routes.name(),
-            "Додайте хоча б одну ділянку маршруту",
-        ));
-    }
-    // saturate: a vehicle without norms has none in force: the check reports the missing order
-    let in_force = c.norms.as_ref().map(|n| n.on(date)).unwrap_or_default();
-    for (i, row) in routes.iter().enumerate() {
+
+    fn route(&mut self, i: usize, row: &RouteLineDraft) {
+        let r = RouteLine::F;
         let msg = |m: &str| format!("Маршрут, рядок {}: {m}", i + 1);
         if !row.km.is_some_and(Km::is_positive) {
-            errors.push(FieldError::new(
-                route_path(i, r.km),
-                msg("пробіг має бути більшим за нуль"),
-            ));
+            self.error(route_path(i, r.km), msg("пробіг має бути більшим за нуль"));
         }
         if row.tkm.is_some_and(Tkm::is_negative) {
-            errors.push(FieldError::new(
+            self.error(
                 route_path(i, r.tkm),
                 msg("транспортна робота не може бути від'ємною"),
-            ));
+            );
         }
-        let extra = row.extra_code;
-        if let Some(code) = extra
-            && let Some(n) = &c.norms
-            && !n.has_code(code)
+        // Without an order there are no coefficients: the check of the vehicle reports it.
+        let Some(order) = &self.c.norms else {
+            return;
+        };
+        if let Some(code) = row.extra_code
+            && !order.has_code(code)
         {
-            errors.push(FieldError::new(
+            self.error(
                 route_path(i, r.extra_code),
                 msg(&format!(
                     "коефіцієнта «{}» немає в наказі про норми {}: він має бути в наказі",
                     code.kind().label,
-                    n.order_number
+                    order.order_number
                 )),
-            ));
+            );
         }
-        if let Some(kind) = row.kind {
-            let seg = Segment {
-                kind,
-                km: Km::from_int(1),
-                tkm: Tkm::ZERO,
-                extra,
-            };
-            let codes: Vec<CoefficientCode> = in_force
-                .iter()
-                .filter(|cf| {
-                    norms::segment_percent(std::slice::from_ref(cf), &seg) != Percent::ZERO
-                        || extra == Some(cf.code)
-                })
-                .map(|cf| cf.code)
-                .collect();
-            if let Some((a, b, norm)) = coefficients::conflict(&codes) {
-                errors.push(FieldError::new(
-                    route_path(i, r.extra_code),
-                    msg(&format!(
-                        "коефіцієнти «{}» і «{}» не застосовуються одночасно (МР {norm})",
-                        a.kind().label,
-                        b.kind().label
-                    )),
-                ));
-            }
-        }
-    }
-    if let Some(m) = c.mileage
-        && !m.is_negative()
-        && !routes.is_empty()
-        && c.km != m
-    {
-        errors.push(FieldError::new(
-            T.routes.name(),
-            format!(
-                "Сума кілометрів маршруту ({} км) не дорівнює пробігу за одометром ({} км)",
-                norms::plain(c.km),
-                norms::plain(m)
-            ),
-        ));
-    }
-    // refuels
-    let rf = RefuelLine::F;
-    for (i, row) in doc.tables.refuels.iter().enumerate() {
-        let msg = |m: &str| format!("Заправки, рядок {}: {m}", i + 1);
-        if let Some(src) = row.source
-            && let Some(w) = ctx.catalog_item_opt(&src.id())?
-        {
-            let place = fuel_place_of(&w)?;
-            match place {
-                Some(FuelPlace::Tank) => {
-                    let owner = tank::tank_owner(ctx, org, src, None)?;
-                    let text = match owner {
-                        Some(o) if Some(src) != c.tank => format!(
-                            "«{}» — бак іншого транспортного засобу («{}»); заправляють зі складу ПММ, талонів або паливної картки",
-                            w.name, o.name
-                        ),
-                        _ => format!(
-                            "«{}» — бак, а не джерело заправки; заправляють зі складу ПММ, талонів або паливної картки",
-                            w.name
-                        ),
-                    };
-                    errors.push(FieldError::new(refuel_path(i, rf.source), msg(&text)));
-                }
-                Some(p) if p.is_refuel_source() => {}
-                Some(_) | None => errors.push(FieldError::new(
-                    refuel_path(i, rf.source),
-                    msg(&format!("«{}» — не склад ПММ, не талони і не літрова паливна картка: у картці складу вкажіть вид місця зберігання пального", w.name)),
-                )),
-            }
-        }
-        if let (Some(item), Some(fuel)) = (row.item, c.fuel)
-            && item != fuel
-        {
-            errors.push(FieldError::new(
-                refuel_path(i, rf.item),
+        if let Some((a, b, norm)) = coefficients::conflict(&acting_codes(order, self.date(), row)) {
+            self.error(
+                route_path(i, r.extra_code),
                 msg(&format!(
-                    "у рядку «{}», а пальне ТЗ — {}",
-                    ctx.repr(&item.id().to_string())?,
-                    ctx.repr(&fuel.id().to_string())?
+                    "коефіцієнти «{}» і «{}» не застосовуються одночасно (МР {norm})",
+                    a.kind().label,
+                    b.kind().label
                 )),
-            ));
-        }
-        // saturate: a blank field of a draft is zero here; the check reports the blank field itself
-        let q = row.qty.unwrap_or(Qty::ZERO);
-        if !q.is_positive() {
-            errors.push(FieldError::new(
-                refuel_path(i, rf.qty),
-                msg("кількість має бути більшою за нуль"),
-            ));
-        } else if let Some(cap) = c.vehicle.as_ref().and_then(|v| v.capacity)
-            && q > cap
-        {
-            errors.push(FieldError::new(
-                refuel_path(i, rf.qty),
-                msg(&format!(
-                    "заправка {} л більша за місткість бака ({} л)",
-                    l(q),
-                    norms::plain(cap)
-                )),
-            ));
-        }
-        if let Some(card) = row.fuel_card
-            && let Some(cd) = ctx.catalog_item_opt(&card.id())?
-        {
-            let data = card_of(&cd)?;
-            if data.blocked == Some(true) {
-                errors.push(FieldError::new(
-                    refuel_path(i, rf.fuel_card),
-                    msg(&format!("картку «{}» заблоковано", cd.name)),
-                ));
-            }
-            if let Some(to) = data.valid_to
-                && to < date
-            {
-                errors.push(FieldError::new(
-                    refuel_path(i, rf.fuel_card),
-                    msg(&format!(
-                        "строк дії картки «{}» закінчився {}",
-                        cd.name,
-                        kernel::format_date_ua(to)
-                    )),
-                ));
-            }
+            );
         }
     }
-    // fuel left on return
-    match c.policy.writeoff_method {
-        WriteoffMethod::Actual => match h.fuel_in {
-            None => errors.push(FieldError::new(
-                f.fuel_in.name(),
-                "Не заповнено поле «Залишок при поверненні, л»",
-            )),
-            Some(left) => {
-                let available = c.fuel_out + c.refuel_qty;
-                if left.is_negative() {
-                    errors.push(FieldError::new(
-                        f.fuel_in.name(),
-                        "Залишок при поверненні не може бути від'ємним",
-                    ));
-                } else if c.tank.is_some() && left > available {
-                    errors.push(FieldError::new(
-                        f.fuel_in.name(),
-                        format!(
-                            "Залишок при поверненні ({} л) більший, ніж було в баку з заправками ({} л)",
-                            l(left),
-                            l(available)
-                        ),
-                    ));
-                }
-                if let Some(cap) = c.vehicle.as_ref().and_then(|v| v.capacity)
-                    && left > cap
-                {
-                    errors.push(FieldError::new(
-                        f.fuel_in.name(),
-                        format!(
-                            "Залишок при поверненні ({} л) більший за місткість бака ({} л)",
-                            l(left),
-                            norms::plain(cap)
-                        ),
-                    ));
-                }
-            }
-        },
-        WriteoffMethod::Basis => {
-            if c.fuel_in.is_some_and(Qty::is_negative) {
-                errors.push(FieldError::new(
-                    f.fuel_in.name(),
-                    format!(
-                        "За нормою в баку не вистачає пального: було {} л, норма {} л",
-                        l(c.fuel_out + c.refuel_qty),
-                        l(c.norm_qty)
-                    ),
-                ));
-            }
-        }
-    }
-    // equipment and heater
-    let equipment = h.equipment_hours.is_some_and(|d| d.is_positive());
-    let heater = h.heater_hours.is_some_and(|d| d.is_positive());
-    if let Some(n) = &c.norms {
-        if equipment && n.norm.equipment.is_none_or(|e| e.is_zero()) {
-            errors.push(FieldError::new(
-                f.equipment_hours.name(),
-                format!("Для «{vehicle_name}» у наказі {} немає норми на роботу спеціального обладнання (Hоб): доповніть наказ або приберіть години", n.order_number),
-            ));
-        }
-        if heater && n.norm.heater.is_none_or(|e| e.is_zero()) {
-            errors.push(FieldError::new(
-                f.heater_hours.name(),
+
+    /// The kilometres of the route are those of the odometer.
+    fn route_against_odometer(&mut self) {
+        if let Some(mileage) = self.c.mileage
+            && !mileage.is_negative()
+            && !self.doc.tables.routes.is_empty()
+            && self.c.km != mileage
+        {
+            self.error(
+                T.routes.name(),
                 format!(
-                    "Для «{vehicle_name}» у наказі {} немає норми автономного обігрівача (Hон)",
-                    n.order_number
+                    "Сума кілометрів маршруту ({} км) не дорівнює пробігу за одометром ({} км)",
+                    norms::plain(self.c.km),
+                    norms::plain(mileage)
                 ),
-            ));
+            );
         }
     }
-    // KТ is a share of the heater's power: above zero and at most 100 % (МР п. 1.8).
-    if heater
-        && h.heater_percent
-            .is_none_or(|p| p <= Percent::ZERO || p > Percent::HUNDRED)
-    {
-        errors.push(FieldError::new(
-            f.heater_percent.name(),
-            "Вкажіть потужність обігрівача KТ від 1 до 100 % (МР п. 1.8)",
-        ));
+
+    fn refuels(&mut self) -> Result<()> {
+        for (i, row) in self.doc.tables.refuels.iter().enumerate() {
+            let msg = |m: &str| format!("Заправки, рядок {}: {m}", i + 1);
+            if let Some(text) = self.refuel_source(row)? {
+                self.error(refuel_path(i, RefuelLine::F.source), msg(&text));
+            }
+            if let (Some(item), Some(fuel)) = (row.item, self.c.fuel)
+                && item != fuel
+            {
+                let text = format!(
+                    "у рядку «{}», а пальне ТЗ — {}",
+                    self.ctx.repr(&item.id().to_string())?,
+                    self.ctx.repr(&fuel.id().to_string())?
+                );
+                self.error(refuel_path(i, RefuelLine::F.item), msg(&text));
+            }
+            if let Some(text) = self.refuel_qty(row) {
+                self.error(refuel_path(i, RefuelLine::F.qty), msg(&text));
+            }
+            for text in self.fuel_card(row)? {
+                self.error(refuel_path(i, RefuelLine::F.fuel_card), msg(&text));
+            }
+        }
+        Ok(())
     }
-    // The platform checks the cost address: the choice of its parts and the values beyond its
-    // account. The checks here are those of a consumption above the norm.
-    let reason = h.over_norm_reason;
-    if c.over.is_positive() {
-        if reason == Some(OverNormReason::Justified) && h.over_norm_basis.is_none() {
-            errors.push(FieldError::new(
-                f.over_norm_basis.name(),
-                "Вкажіть підставу обґрунтування перевитрати: службова записка, наказ керівника",
+
+    /// What is wrong with the source of a refuel: only a store of fuel, talons or a fuel card of
+    /// litres fills the tank.
+    fn refuel_source(&self, row: &RefuelLineDraft) -> Result<Option<String>> {
+        let Some(source) = row.source else {
+            return Ok(None);
+        };
+        let Some(warehouse) = self.ctx.catalog_item_opt(&source.id())? else {
+            return Ok(None);
+        };
+        let name = &warehouse.name;
+        Ok(match fuel_place_of(&warehouse)? {
+            Some(FuelPlace::Tank) => {
+                let owner = tank::tank_owner(self.ctx, &self.doc.doc.org, source, None)?;
+                Some(match owner {
+                    Some(owner) if Some(source) != self.c.tank => format!(
+                        "«{name}» — бак іншого транспортного засобу («{}»); заправляють зі складу ПММ, талонів або паливної картки",
+                        owner.name
+                    ),
+                    _ => format!(
+                        "«{name}» — бак, а не джерело заправки; заправляють зі складу ПММ, талонів або паливної картки"
+                    ),
+                })
+            }
+            Some(place) if place.is_refuel_source() => None,
+            Some(_) | None => Some(format!(
+                "«{name}» — не склад ПММ, не талони і не літрова паливна картка: у картці складу вкажіть вид місця зберігання пального"
+            )),
+        })
+    }
+
+    /// What is wrong with the quantity of a refuel.
+    fn refuel_qty(&self, row: &RefuelLineDraft) -> Option<String> {
+        let Some(qty) = row.qty.filter(|q| q.is_positive()) else {
+            return Some("кількість має бути більшою за нуль".into());
+        };
+        let capacity = self.tank_capacity().filter(|capacity| qty > *capacity)?;
+        Some(format!(
+            "заправка {} л більша за місткість бака ({} л)",
+            l(qty),
+            norms::plain(capacity)
+        ))
+    }
+
+    /// The capacity of the tank from the card of the vehicle.
+    fn tank_capacity(&self) -> Option<Qty> {
+        self.c.vehicle.as_ref()?.capacity
+    }
+
+    /// What is wrong with the fuel card of a refuel: it is blocked, its term has ended.
+    fn fuel_card(&self, row: &RefuelLineDraft) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        let Some(card) = row.fuel_card else {
+            return Ok(problems);
+        };
+        let Some(card) = self.ctx.catalog_item_opt(&card.id())? else {
+            return Ok(problems);
+        };
+        let data = card_of(&card)?;
+        if data.blocked == Some(true) {
+            problems.push(format!("картку «{}» заблоковано", card.name));
+        }
+        if let Some(to) = data.valid_to
+            && to < self.date()
+        {
+            problems.push(format!(
+                "строк дії картки «{}» закінчився {}",
+                card.name,
+                kernel::format_date_ua(to)
             ));
         }
-        if reason == Some(OverNormReason::Driver) && h.culpable_person.is_none() {
-            errors.push(FieldError::new(
+        Ok(problems)
+    }
+
+    /// A legal entity names the driver; a ФОП may drive himself ([`crate::model::driver`]).
+    fn driver(&mut self) -> Result<()> {
+        if self.doc.header.driver.is_none() && !may_drive_himself(self.ctx, &self.doc.doc.org)? {
+            self.error(WaybillHeader::F.driver.name(), "Не заповнено поле «Водій»");
+        }
+        Ok(())
+    }
+
+    /// The fuel left on return that the driver enters: no more than was in the tank with the
+    /// refuels, and no more than the tank holds.
+    fn fuel_left_entered(&mut self) {
+        let field = WaybillHeader::F.fuel_in.name();
+        let Some(left) = self.doc.header.fuel_in else {
+            self.error(field, "Не заповнено поле «Залишок при поверненні, л»");
+            return;
+        };
+        let available = self.c.fuel_out + self.c.refuel_qty;
+        if left.is_negative() {
+            self.error(field, "Залишок при поверненні не може бути від'ємним");
+        } else if self.c.tank.is_some() && left > available {
+            self.error(
+                field,
+                format!(
+                    "Залишок при поверненні ({} л) більший, ніж було в баку з заправками ({} л)",
+                    l(left),
+                    l(available)
+                ),
+            );
+        }
+        if let Some(capacity) = self.tank_capacity()
+            && left > capacity
+        {
+            self.error(
+                field,
+                format!(
+                    "Залишок при поверненні ({} л) більший за місткість бака ({} л)",
+                    l(left),
+                    norms::plain(capacity)
+                ),
+            );
+        }
+    }
+
+    /// The fuel left on return by the norm: the tank held enough for the trip.
+    fn fuel_left_by_norm(&mut self) {
+        if self.c.fuel_in.is_some_and(Qty::is_negative) {
+            self.error(
+                WaybillHeader::F.fuel_in.name(),
+                format!(
+                    "За нормою в баку не вистачає пального: було {} л, норма {} л",
+                    l(self.c.fuel_out + self.c.refuel_qty),
+                    l(self.c.norm_qty)
+                ),
+            );
+        }
+    }
+
+    /// A waybill is of one trip or more.
+    fn trips(&mut self) -> Result<()> {
+        let field = WaybillHeader::F.trips.name();
+        match self.doc.header.trips {
+            Some(n) if n < 1 => self.error(field, "Кількість рейсів — ціле число від 1"),
+            None if self.trips_are_due()? => self.error(
+                field,
+                "Вкажіть кількість рейсів: водій отримує оплату за рейс (розцінка в його картці)",
+            ),
+            Some(_) | None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the driver is paid by the trip on the date of the waybill: the number of trips is the
+    /// record of the work done (Закон № 108/95 ст. 30 ч. 2). A waybill posted without it, before the
+    /// rate, is reposted as it is, and the payroll warns.
+    fn trips_are_due(&self) -> Result<bool> {
+        let Some(driver) = self.doc.header.driver.filter(|_| !self.doc.doc.is_posted()) else {
+            return Ok(false);
+        };
+        match self.ctx.port::<dyn PaidMeasures>() {
+            Some(rates) => rates.is_paid(self.ctx, driver, WorkMeasure::Trips, self.doc.doc.date),
+            None => Ok(false),
+        }
+    }
+
+    /// The hours of the special equipment and of the heater have their norms in the order.
+    fn equipment_and_heater(&mut self) {
+        let f = WaybillHeader::F;
+        let h = &self.doc.header;
+        let equipment = h.equipment_hours.is_some_and(|d| d.is_positive());
+        let heater = h.heater_hours.is_some_and(|d| d.is_positive());
+        // The norms are those of a vehicle: without one there is no order.
+        if let (Some(vehicle), Some(order)) = (&self.c.vehicle, &self.c.norms) {
+            let name = &vehicle.item.name;
+            if equipment && order.norm.equipment.is_none_or(|e| e.is_zero()) {
+                self.error(
+                    f.equipment_hours.name(),
+                    format!("Для «{name}» у наказі {} немає норми на роботу спеціального обладнання (Hоб): доповніть наказ або приберіть години", order.order_number),
+                );
+            }
+            if heater && order.norm.heater.is_none_or(|e| e.is_zero()) {
+                self.error(
+                    f.heater_hours.name(),
+                    format!(
+                        "Для «{name}» у наказі {} немає норми автономного обігрівача (Hон)",
+                        order.order_number
+                    ),
+                );
+            }
+        }
+        // KТ is a share of the heater's power: above zero and at most 100 % (МР п. 1.8).
+        let share = |p: Percent| p > Percent::ZERO && p <= Percent::HUNDRED;
+        if heater && !h.heater_percent.is_some_and(share) {
+            self.error(
+                f.heater_percent.name(),
+                "Вкажіть потужність обігрівача KТ від 1 до 100 % (МР п. 1.8)",
+            );
+        }
+    }
+
+    /// The basis, the culpable person and the recovery of a consumption above the norm. The
+    /// platform checks the cost address: the choice of its parts and the values beyond its account.
+    fn over_norm(&mut self) {
+        let f = WaybillHeader::F;
+        let h = &self.doc.header;
+        let reason = h.over_norm_reason;
+        if self.c.over.is_positive() {
+            if reason == Some(OverNormReason::Justified) && h.over_norm_basis.is_none() {
+                self.error(
+                    f.over_norm_basis.name(),
+                    "Вкажіть підставу обґрунтування перевитрати: службова записка, наказ керівника",
+                );
+            }
+            if reason == Some(OverNormReason::Driver) && h.culpable_person.is_none() {
+                self.error(
+                    f.culpable_person.name(),
+                    "Вкажіть винну особу, яка відшкодовує перевитрату палива",
+                );
+            }
+        }
+        if h.culpable_person.is_some() && reason != Some(OverNormReason::Driver) {
+            self.error(
                 f.culpable_person.name(),
-                "Вкажіть винну особу, яка відшкодовує перевитрату палива",
-            ));
+                "Винну особу вказують лише для перевитрати за рахунок водія",
+            );
+        }
+        if h.recovery_amount.is_some_and(|a| a.is_negative()) {
+            self.error(
+                f.recovery_amount.name(),
+                "Сума до відшкодування не може бути від'ємною",
+            );
         }
     }
-    if h.culpable_person.is_some() && reason != Some(OverNormReason::Driver) {
-        errors.push(FieldError::new(
-            f.culpable_person.name(),
-            "Винну особу вказують лише для перевитрати за рахунок водія",
-        ));
+
+    /// Only a VAT payer accrues the liabilities of п. 198.5 ПКУ.
+    fn conditional_supply(&mut self) -> Result<()> {
+        if self.doc.header.conditional_supply == Some(true)
+            && !self.ctx.is_vat_payer(&self.doc.doc.org, self.date())?
+        {
+            self.error(
+                WaybillHeader::F.conditional_supply.name(),
+                "Організація не є платником ПДВ: податкові зобов'язання за п. 198.5 ПКУ не нараховуються",
+            );
+        }
+        Ok(())
     }
-    if h.recovery_amount.is_some_and(|a| a.is_negative()) {
-        errors.push(FieldError::new(
-            f.recovery_amount.name(),
-            "Сума до відшкодування не може бути від'ємною",
-        ));
-    }
-    if h.conditional_supply == Some(true) && !ctx.is_vat_payer(org, date)? {
-        errors.push(FieldError::new(
-            f.conditional_supply.name(),
-            "Організація не є платником ПДВ: податкові зобов'язання за п. 198.5 ПКУ не нараховуються",
-        ));
-    }
-    // Overlapping waybills of the vehicle.
-    if let Some(v) = h.vehicle {
-        // saturate: a blank return date is the date of the waybill (a one-day trip)
-        let to = h.date_to.unwrap_or(date);
-        for other in vehicle_waybills(ctx, org, v, Some(AnyDocRef(doc.doc.id)))? {
-            // saturate: a blank return date is the date of the waybill (a one-day trip)
-            let o_to = other.header.read(f.date_to)?.unwrap_or(other.date);
-            let overlaps = (date < o_to && other.date < to)
-                || (date == other.date && (to > date || o_to > other.date));
+
+    /// The vehicle makes one trip at a time: the first posted waybill whose dates overlap.
+    fn overlap(&mut self) -> Result<()> {
+        let Some(vehicle) = self.doc.header.vehicle else {
+            return Ok(());
+        };
+        let (doc, date) = (&self.doc.doc, self.date());
+        let to = return_day(self.doc.header.date_to, date);
+        for other in vehicle_waybills(self.ctx, &doc.org, vehicle, Some(AnyDocRef(doc.id)))? {
+            let other_to = return_day(other.header.read(WaybillHeader::F.date_to)?, other.date);
+            let overlaps = (date < other_to && other.date < to)
+                || (date == other.date && (to > date || other_to > other.date));
             if overlaps {
-                errors.push(FieldError::new(
+                self.error(
                     "date",
                     format!(
                         "Лист перетинається з {} ({} – {}) того самого ТЗ",
                         other.number,
                         kernel::format_date_ua(other.date),
-                        kernel::format_date_ua(o_to)
+                        kernel::format_date_ua(other_to)
                     ),
-                ));
+                );
                 break;
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// The day of the return: a waybill without one is of a one-day trip.
+fn return_day(entered: Option<Date>, departure: Date) -> Date {
+    match entered {
+        Some(day) => day,
+        None => departure,
+    }
+}
+
+/// The coefficients of the order that act on a segment of the kind of `row`: those the kind takes
+/// and the one named in the row.
+fn acting_codes(order: &NormsInForce, date: Date, row: &RouteLineDraft) -> Vec<CoefficientCode> {
+    let Some(kind) = row.kind else {
+        return Vec::new();
+    };
+    let segment = Segment {
+        kind,
+        km: Km::from_int(1),
+        tkm: Tkm::ZERO,
+        extra: row.extra_code,
+    };
+    order
+        .on(date)
+        .iter()
+        .filter(|c| {
+            norms::segment_percent(std::slice::from_ref(c), &segment) != Percent::ZERO
+                || row.extra_code == Some(c.code)
+        })
+        .map(|c| c.code)
+        .collect()
 }

@@ -3,11 +3,11 @@
 //! `norms/hr.yaml`. A change in the law, or in how it is read for the days before the limit, is a
 //! new version, not code.
 
-use engine::norms::keys::def;
-use engine::norms::{
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{
     Norm, NormChoice, NormKind, NormSwitch, NormVariant, NormVariants, NotInForce,
 };
-use kernel::Days;
 
 /// Whether an employment contract can be suspended (ст. 13 Закону № 2136-IX, from 24.03.2022). A
 /// switch: with no version, «не діє». The law is in force during martial law («Прикінцеві
@@ -132,8 +132,8 @@ pub const RESUME_NOTICE_DAYS: Norm<Days, NotInForce> = Norm::days(def(
 .or_not_in_force();
 
 /// The descriptions of the norms (`m.norms`), in the group of the payroll.
-pub const DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
-    engine::norms::NormGroup::Payroll,
+pub const DEFS: &[module_sdk_ledger::norms::NormDef] = &module_sdk_ledger::norms::in_group(
+    module_sdk_ledger::norms::NormGroup::Payroll,
     [
         SUSPENSION_ALLOWED.def(),
         ORDER_CONTENT.def(),

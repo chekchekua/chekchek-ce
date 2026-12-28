@@ -4,14 +4,15 @@
 //! that is neither «так» nor «ні») are errors of the core's typed reading, not a blank text or
 //! `false`.
 
-use engine::prelude::Id;
+use mod_vat::vat_return::closing::snapshot::vat_figures;
+use module_sdk_ledger::prelude::Id;
 use serde_json::{Value, json};
 
 use crate::common::World;
 use crate::golden_xml::{Paper, invoice_15, paper_world};
 
-fn raw(w: &mut World, sql: &str, params: &[&dyn rusqlite::ToSql]) -> usize {
-    engine::testing::unguarded(|| w.t.conn.execute(sql, params)).unwrap()
+fn raw(w: &mut World, sql: &str, params: &[&dyn module_sdk_ledger::testing::sql::ToSql]) -> usize {
+    module_sdk_ledger::testing::unguarded(|| w.t.conn.execute(sql, params)).unwrap()
 }
 
 fn break_doc(w: &mut World, doc: &str, path: &str, value_sql: &str) {
@@ -43,14 +44,14 @@ fn refused(w: &mut World, method: &str, params: Value, needle: &str) {
 
 /// The ids of the database's tax invoices.
 fn tax_invoices(w: &World) -> Vec<String> {
-    engine::testing::unguarded(|| {
+    module_sdk_ledger::testing::unguarded(|| {
         let mut st =
             w.t.conn
                 .prepare("SELECT id FROM pri_core_documents WHERE type = 'vat.tax_invoice'")?;
         let ids = st
             .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok::<_, rusqlite::Error>(ids)
+            .collect::<module_sdk_ledger::testing::sql::Result<Vec<_>>>()?;
+        Ok::<_, module_sdk_ledger::testing::sql::Error>(ids)
     })
     .unwrap()
 }
@@ -301,4 +302,29 @@ fn xml_of_an_adjustment_refuses_a_list_in_the_description_of_the_invoice_row() {
         &r,
         "Поле «Опис товару / послуги»: очікується текст, а не список",
     );
+}
+
+/// The return kept with a closed month: figures that cannot be read are an error of the closing,
+/// not a month without a return.
+#[test]
+fn the_snapshot_of_a_month_refuses_a_damaged_invoice() {
+    let mut w = World::new();
+    w.sell("2026-03-05", &[(w.sugar, "1", "120")]);
+    w.generate_posted("2026-03");
+    let (org, month) = (w.org, "2026-03".parse().unwrap());
+    let kept = w.t.read(|ctx| vat_figures(ctx, &org, month)).unwrap();
+    // 120,00 with VAT 20 %: 120 × 20 / 120 = 20,00
+    assert_eq!(kept.payable, module_sdk_ledger::testing::amount("20"));
+
+    let n = raw(
+        &mut w,
+        "UPDATE led_core_reg_movements SET d1 = 'x' WHERE register = 'vat.invoices'",
+        &[],
+    );
+    assert!(n > 0);
+    let e =
+        w.t.read(|ctx| Ok(vat_figures(ctx, &org, month).err()))
+            .expect("the damaged invoice is refused");
+    let text = e.to_string();
+    assert!(text.contains("«x»"), "{text}");
 }

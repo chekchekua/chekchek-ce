@@ -1,10 +1,10 @@
 //! Turnover register `fuel.vehicle_fuel` «Витрата палива транспортними засобами»: litres by the norm,
 //! the fact, above the norm and the saving by vehicle, driver and fuel (written by the waybill).
 
-use engine::core_catalogs::Vehicle;
-use engine::kinds::{Employee, Item};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::{Employee, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// A record of `fuel.vehicle_fuel`: the litres of a trip.
 #[derive(RegisterRecord, Debug, Clone, PartialEq)]
@@ -16,8 +16,9 @@ use engine::typed::{Ref, RegisterRecord};
 pub struct VehicleFuelRecord {
     #[dim(label = "Транспортний засіб")]
     pub vehicle: Ref<Vehicle>,
+    /// `None` when the entrepreneur drives himself.
     #[dim(label = "Водій")]
-    pub driver: Ref<Employee>,
+    pub driver: Option<Ref<Employee>>,
     #[dim(label = "Пальне")]
     pub item: Ref<Item>,
     #[resource(label = "За нормою, л")]

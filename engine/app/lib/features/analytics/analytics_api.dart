@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/json.dart';
+import '../../core/models/catalog_codes.dart';
 import '../../core/models/models.dart';
 import '../../core/providers.dart';
 import '../../core/reload_on_changes.dart';
@@ -9,10 +10,6 @@ import '../../core/rpc/rpc_client.dart';
 /// The «Види аналітики» catalog (`analytic_type`): each row is an analytics
 /// type defined by the core, a module or the user.
 const analyticTypeCatalog = 'analytic_type';
-
-/// The catalog of the types' own value lists («Об'єкти аналітики»,
-/// `analytic_object`): each object belongs to one type (its `subtype`).
-const analyticObjectCatalog = 'analytic_object';
 
 /// Method that returns the analytics rules of an organization in force on a
 /// date.

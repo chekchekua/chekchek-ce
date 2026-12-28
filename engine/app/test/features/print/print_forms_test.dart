@@ -12,16 +12,16 @@ import 'package:oblik/core/providers.dart';
 import 'package:oblik/core/rpc/rpc_client.dart';
 import 'package:oblik/core/ui/file_saver_browser.dart';
 import 'package:oblik/core/ui/pwa/app_window.dart';
-import 'package:oblik/features/print/pdf_platform_io.dart';
-import 'package:oblik/features/print/print_actions.dart';
+import 'package:oblik/core/print/pdf_platform_io.dart';
+import 'package:oblik/core/print/print_actions.dart';
 import 'package:oblik/core/ui/actions/app_commands.dart';
-import 'package:oblik/features/print/print_intent.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/print/print_intent.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../harness_core/harness.dart';
 import '../../support/fake_file_browser.dart';
 import '../../support/fake_rpc.dart';
-import 'print_button_harness.dart';
+import '../../core/print/print_button_harness.dart';
 import '../../support/fixtures.dart';
 import '../../support/test_app.dart';
 

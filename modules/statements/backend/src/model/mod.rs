@@ -17,7 +17,7 @@ pub mod norms;
 pub mod policy;
 pub mod schema;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Registers the module's own tables and the section of the policy (the warning on the organization
 /// card is in [`crate::extensions::organization`]).

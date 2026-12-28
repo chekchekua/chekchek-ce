@@ -2,6 +2,72 @@
   "method": "vat.declarationSettings.set",
   "examples": [
     {
+      "name": "Порожні розділи стираються",
+      "description": "Сценарій «Налаштування декларації з ПДВ — старіший клієнт не стирає розділів, яких не знає», крок 5 «Порожні розділи стираються»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2026-11"
+        },
+        {
+          "name": "seaFunds",
+          "value": {}
+        },
+        {
+          "name": "disabledShares",
+          "value": {}
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "taxDebt": "0.00",
+          "refundToAccount": "0.00",
+          "refundPayments": []
+        }
+      },
+      "x-source": {
+        "case": "engine-data/vat-return-settings-older-client",
+        "step": 5,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Повернення до способу програми",
+      "description": "Сценарій «Реєстрація з 16.03, березневу декларацію подано з податком до сплати 10 000,00: перша декларація — за весь період (22 000,00), березневу зводить до нуля уточнюючий розрахунок», крок 19 «Повернення до способу програми»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2026-04"
+        },
+        {
+          "name": "firstPeriod",
+          "value": "BY_RULE"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "taxDebt": "0.00",
+          "refundToAccount": "0.00",
+          "refundPayments": []
+        }
+      },
+      "x-source": {
+        "case": "vat/first-period-partial-month-filed-with-tax-to-pay",
+        "step": 19,
+        "implicit": false
+      }
+    },
+    {
       "name": "Боргу немає — доступно весь р. 20 = 8 000",
       "description": "Сценарій «Доступно до бюджетного відшкодування = р. 20 − р. 20.1: борг 3 000 → 5 000, борг 9 500 → 0, без боргу → 8 000», крок 13 «Боргу немає — доступно весь р. 20 = 8 000»",
       "params": [
@@ -31,88 +97,12 @@
         "step": 13,
         "implicit": false
       }
-    },
-    {
-      "name": "Вересень без від'ємного значення — БВ не заявляється",
-      "description": "Сценарій «Бюджетне відшкодування: рахунок обов'язковий і не СЕА, податок у т. 1 Д3 обов'язковий; р. 20.2 не більше р. 20 − р. 20.1; без від'ємного значення — без БВ», крок 13 «Вересень без від'ємного значення — БВ не заявляється»",
-      "params": [
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "period",
-          "value": "2026-09"
-        },
-        {
-          "name": "refundToAccount",
-          "value": 100
-        },
-        {
-          "name": "refundBankAccount",
-          "value": "$bank"
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "taxDebt": "0.00",
-          "refundToAccount": "100.00",
-          "refundBankAccount": "$bank",
-          "refundPayments": []
-        }
-      },
-      "x-source": {
-        "case": "vat-corrections/refund-settings-errors",
-        "step": 13,
-        "implicit": false
-      }
-    },
-    {
-      "name": "Заява 6 000 понад доступні 5 000 — доступна сума та сама, заявлена — у р. 20.2",
-      "description": "Сценарій «Доступно до бюджетного відшкодування = р. 20 − р. 20.1: борг 3 000 → 5 000, борг 9 500 → 0, без боргу → 8 000», крок 15 «Заява 6 000 понад доступні 5 000 — доступна сума та сама, заявлена — у р. 20.2»",
-      "params": [
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "period",
-          "value": "2026-10"
-        },
-        {
-          "name": "taxDebt",
-          "value": 3000
-        },
-        {
-          "name": "refundToAccount",
-          "value": 6000
-        },
-        {
-          "name": "refundBankAccount",
-          "value": "$bank"
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "taxDebt": "3000.00",
-          "refundToAccount": "6000.00",
-          "refundBankAccount": "$bank",
-          "refundPayments": []
-        }
-      },
-      "x-source": {
-        "case": "vat/refund-available-line-20-less-20-1",
-        "step": 15,
-        "implicit": false
-      }
     }
   ],
   "errorExamples": [
     {
-      "name": "Рахунок СЕА ПДВ для повернення не підходить",
-      "description": "Сценарій «Бюджетне відшкодування: рахунок обов'язковий і не СЕА, податок у т. 1 Д3 обов'язковий; р. 20.2 не більше р. 20 − р. 20.1; без від'ємного значення — без БВ», крок 6 «Рахунок СЕА ПДВ для повернення не підходить»",
+      "name": "Борг менший за збережену суму в рахунок боргу",
+      "description": "Сценарій «Налаштування декларації з ПДВ — старіший клієнт не стирає розділів, яких не знає», крок 3 «Борг менший за збережену суму в рахунок боргу»",
       "params": [
         {
           "name": "org",
@@ -120,37 +110,41 @@
         },
         {
           "name": "period",
-          "value": "2026-10"
+          "value": "2026-11"
         },
         {
-          "name": "refundToAccount",
-          "value": 1000
+          "name": "taxDebt",
+          "value": 400
         },
         {
           "name": "refundBankAccount",
-          "value": "$sea"
+          "value": "$bank"
+        },
+        {
+          "name": "refundPayments",
+          "value": []
         }
       ],
       "error": {
         "code": 1001,
-        "message": "Бюджетне відшкодування перераховується на поточний рахунок у банку, а не на рахунок СЕА ПДВ (Д3, пп. «а»)",
+        "message": "Сума не може перевищувати податковий борг з ПДВ (додаток 3, графа 3 таблиці 2)",
         "data": {
           "kind": "VALIDATION",
           "messages": [
             {
-              "field": "refundBankAccount",
-              "message": "Бюджетне відшкодування перераховується на поточний рахунок у банку, а не на рахунок СЕА ПДВ (Д3, пп. «а»)",
+              "field": "seaFunds.toDebt",
+              "message": "Сума не може перевищувати податковий борг з ПДВ (додаток 3, графа 3 таблиці 2)",
               "code": "BUSINESS_RULE",
               "rule": null,
               "params": null,
-              "pointer": "/refundBankAccount"
+              "pointer": "/seaFunds/toDebt"
             }
           ]
         }
       },
       "x-source": {
-        "case": "vat-corrections/refund-settings-errors",
-        "step": 6,
+        "case": "engine-data/vat-return-settings-older-client",
+        "step": 3,
         "implicit": false
       }
     }

@@ -17,18 +17,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use engine::{Area, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{Basis, RuleMeta};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::{
+    Area, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{Basis, RuleMeta};
 use serde::Serialize;
 
-use super::{SINCE, i291, moment, np7};
+use super::{SINCE, i291, json_of, moment, np7};
 use crate::domain::text::fmt_uah;
 use crate::model::{AssetCard, CATALOG};
-use crate::registers::{HeldRecord, InUseRecord, TaxRecord};
+use crate::queries::pending::Pending;
+use crate::registers::{HeldRecord, InUseRecord, TaxOp, TaxRecord};
 
 /// The key of a finding on an asset.
 #[derive(Serialize)]
@@ -55,6 +58,21 @@ struct LeftDetails {
     tax_cost: Amount,
     tax_amount: Amount,
     tax_book: Amount,
+}
+
+impl LeftDetails {
+    fn is_nothing(&self) -> bool {
+        [
+            self.cost,
+            self.wear,
+            self.held,
+            self.tax_cost,
+            self.tax_amount,
+            self.tax_book,
+        ]
+        .iter()
+        .all(|left| left.is_zero())
+    }
 }
 
 /// The details of a tax register of an asset held for sale that moved or does not keep the book
@@ -88,12 +106,6 @@ struct TaxDetails {
     tax_amount: Amount,
     tax_cost: Amount,
     tax_residual: Amount,
-}
-
-/// The JSON of a key or of the details of a finding.
-fn json_of(v: impl Serialize) -> Value {
-    // saturate: a structure of ids, dates and texts always serializes
-    serde_json::to_value(v).unwrap_or_default()
 }
 
 /// The asset accounts read under the asset subconto: the cost (10–12), the wear (13), held for
@@ -135,7 +147,7 @@ impl AssetRow {
 fn asset_rows(ctx: &ReadCtx<'_>, org: &Id, at: MomentBound) -> Result<BTreeMap<Id, AssetRow>> {
     let mut rows: BTreeMap<Id, AssetRow> = BTreeMap::new();
     let asset_of = |sub: &Option<String>| {
-        engine::stored_id(sub.as_deref(), "аналітика «Основний засіб» рахунку")
+        module_sdk_ledger::stored_id(sub.as_deref(), "аналітика «Основний засіб» рахунку")
     };
     for root in ROOTS {
         for r in ctx.account_balance(org, &AccountQuery::new(root).by_subconto(1), at)? {
@@ -345,250 +357,324 @@ impl Invariant for AssetState {
         let at = moment(area);
         let names = ctx.read.names();
         for (asset, row) in rows_of(ctx, org, at)? {
-            let name = names.get(&asset.to_string());
-            let key = json_of(AssetKey { asset });
-            let f = |text: String| {
-                Finding::new(text)
-                    .link(catalog_link(asset))
-                    .key(key.clone())
+            let checked = Checked {
+                ctx,
+                org,
+                at,
+                asset: Ref::new(asset),
+                name: names.get(&asset.to_string()),
+                row,
             };
-            match self.kind {
-                Kind::HeldFor286 => {
-                    let has = row.held_balance.is_positive();
-                    if has && row.held <= 0 {
-                        out.push(
-                            f(format!(
-                                "«{name}» має залишок {} на субрахунку 286, але не обліковується як утримуваний для продажу",
-                                fmt_uah(row.held_balance)
-                            ))
-                            .cause("Залишок субрахунку 286 введено ручною операцією або загальним документом, а не «Переведенням до утримуваних для продажу»")
-                            .fix("Сторнуйте цей запис і оформіть «Переведення до утримуваних для продажу» або «Вибуття необоротних активів»")
-                            .details(json_of(HeldDetails {
-                                asset,
-                                balance: row.held_balance,
-                                held: row.held,
-                            })),
-                        );
-                    } else if !has && row.held > 0 {
-                        out.push(
-                            f(format!(
-                                "«{name}» обліковується як утримуваний для продажу, але субрахунок 286 за ним не має залишку"
-                            ))
-                            .cause("Балансову вартість об'єкта списано із субрахунку 286 не документом вибуття")
-                            .fix("Перевірте картку субрахунку 286 за об'єктом і оформіть продаж чи ліквідацію документом «Вибуття необоротних активів»")
-                            .details(json_of(HeldDetails {
-                                asset,
-                                balance: row.held_balance,
-                                held: row.held,
-                            })),
-                        );
-                    }
-                }
-                Kind::DisposalClears => {
-                    if !(row.moved && row.in_use <= 0 && row.held <= 0) {
-                        continue;
-                    }
-                    // The balances right after the document that disposed of the asset: what its
-                    // posting left (a later manual entry on the asset is the other rules').
-                    let Some((moment, document)) = disposal(&ctx.read, org, Ref::new(asset), at)?
-                    else {
-                        continue;
-                    };
-                    let after = MomentBound::Through(moment);
-                    let net = |account: &str| {
-                        ctx.read
-                            .account_net(org, &AccountQuery::new(account).sub(0, asset), after)
-                    };
-                    let cost = net(acc::FIXED_ASSETS.code())?
-                        + net(acc::OTHER_TANGIBLE_ASSETS.code())?
-                        + net(acc::INTANGIBLE_ASSETS.code())?;
-                    let wear = -net(acc::DEPRECIATION.code())?;
-                    let held = net(acc::ASSETS_HELD_FOR_SALE.code())?;
-                    let tax = ctx.read.balance_total(
-                        TaxRecord::CODE,
-                        org,
-                        after,
-                        &TaxRecord::filter(Some(Ref::new(asset)), None),
-                    )?;
-                    let tf = TaxRecord::F;
-                    let (tax_cost, tax_amount, tax_book) = (
-                        tax.amount(tf.cost.name())?,
-                        tax.amount(tf.amount.name())?,
-                        tax.amount(tf.book.name())?,
-                    );
-                    let left = !cost.is_zero()
-                        || !wear.is_zero()
-                        || !held.is_zero()
-                        || !tax_cost.is_zero()
-                        || !tax_amount.is_zero()
-                        || !tax_book.is_zero();
-                    if left {
-                        out.push(
-                            f(format!(
-                                "«{name}» вибув, але після документа вибуття має залишки: первісна вартість {}, знос {}, субрахунок 286 {}, податкова вартість {}, податкова амортизація {}, залишкова вартість на день переведення до утримуваних для продажу {}",
-                                fmt_uah(cost),
-                                fmt_uah(wear),
-                                fmt_uah(held),
-                                fmt_uah(tax_cost),
-                                fmt_uah(tax_amount),
-                                fmt_uah(tax_book)
-                            ))
-                            .document(document)
-                            .cause("Документ вибуття мав списати первісну вартість, знос, балансову вартість на 286 і податкові показники об'єкта повністю")
-                            .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документ вибуття")
-                            .details(json_of(LeftDetails {
-                                asset,
-                                cost,
-                                wear,
-                                held,
-                                tax_cost,
-                                tax_amount,
-                                tax_book,
-                            })),
-                        );
-                    }
-                }
-                Kind::WearWithin => {
-                    if row.in_use <= 0 || row.wear.is_zero() {
-                        continue;
-                    }
-                    let Some(card) = card(ctx, &asset)? else {
-                        continue;
-                    };
-                    let card = card.for_period(Period::of(at_date(at)));
-                    let cost = row.cost_total();
-                    let base = if card.accounting_one_off() {
-                        cost
-                    } else {
-                        cost - card.residual
-                    };
-                    if row.wear > base.max_of(Amount::ZERO) {
-                        out.push(
-                            f(format!(
-                                "Знос «{name}» {} більший за вартість, що амортизується, {} (первісна {} − ліквідаційна {})",
-                                fmt_uah(row.wear),
-                                fmt_uah(base.max_of(Amount::ZERO)),
-                                fmt_uah(cost),
-                                fmt_uah(if card.accounting_one_off() { Amount::ZERO } else { card.residual })
-                            ))
-                            .cause("Ліквідаційну вартість збільшено після нарахування зносу або знос введено залишками більшим за вартість, що амортизується")
-                            .fix("Перевірте ліквідаційну вартість у картці об'єкта і знос у документі введення залишків")
-                            .magnitude((row.wear - base.max_of(Amount::ZERO)).into())
-                            .details(json_of(WearDetails {
-                                asset,
-                                wear: row.wear,
-                                cost,
-                                residual: card.residual,
-                            })),
-                        );
-                    }
-                }
-                Kind::TaxBounds => {
-                    if row.in_use <= 0 && row.held <= 0 {
-                        continue;
-                    }
-                    let Some(card) = card(ctx, &asset)? else {
-                        continue;
-                    };
-                    let card = card.for_period(Period::of(at_date(at)));
-                    let base = if card.tax_one_off() {
-                        row.tax_cost
-                    } else {
-                        row.tax_cost - card.tax_residual
-                    };
-                    let base = base.max_of(Amount::ZERO);
-                    if row.tax_amount.is_negative() || row.tax_amount > base {
-                        out.push(
-                            f(format!(
-                                "Податкова амортизація «{name}» {} виходить за межі 0 … {} (податкова вартість {} − ліквідаційна {})",
-                                fmt_uah(row.tax_amount),
-                                fmt_uah(base),
-                                fmt_uah(row.tax_cost),
-                                fmt_uah(if card.tax_one_off() { Amount::ZERO } else { card.tax_residual })
-                            ))
-                            .cause("Податкову амортизацію введено залишками або змінено податкову ліквідаційну вартість після нарахування")
-                            .fix("Перевірте податкову частину картки об'єкта і податкову амортизацію в документі введення залишків")
-                            .details(json_of(TaxDetails {
-                                asset,
-                                tax_amount: row.tax_amount,
-                                tax_cost: row.tax_cost,
-                                tax_residual: card.tax_residual,
-                            })),
-                        );
-                    }
-                }
-                Kind::HeldTaxFrozen => {
-                    let key_details = |moved_to_286, moves_after| {
-                        json_of(FrozenDetails {
-                            asset,
-                            tax_book: row.tax_book,
-                            moved_to_286,
-                            moves_after,
-                        })
-                    };
-                    if row.held <= 0 {
-                        // Not held for sale: the sum went out with the disposal from 286.
-                        if row.tax_book.is_zero() {
-                            continue;
-                        }
-                        out.push(
-                            f(format!(
-                                "«{name}» не утримується для продажу, але податковий облік зберігає за ним залишкову вартість на день переведення {} — рядок 1.1.2 податкових різниць її не отримає",
-                                fmt_uah(row.tax_book)
-                            ))
-                            .cause("Суму, перенесену на 286, не списано документом вибуття з 286 або записано не документом переведення")
-                            .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документи переведення й вибуття об'єкта")
-                            .magnitude(row.tax_book.abs().into())
-                            .details(key_details(None, 0)),
-                        );
-                        continue;
-                    }
-                    let Some((moment, document)) =
-                        reclassification(&ctx.read, org, Ref::new(asset), at)?
-                    else {
-                        continue;
-                    };
-                    let moved = moved_to_286(&ctx.read, &document, Ref::new(asset))?;
-                    // The reclassification writes off nothing; the depreciation of its month,
-                    // posted by the same document, is a receipt.
-                    let mut written_off = 0;
-                    for m in ctx.read.recorder_movements(&document)? {
-                        if m.register == TaxRecord::CODE
-                            && m.sign < 0
-                            && m.row.ref_id(TaxRecord::F.asset)? == Some(asset)
-                        {
-                            written_off += 1;
-                        }
-                    }
-                    let after = ctx
-                        .read
-                        .movements(
-                            &MovementQuery::new(TaxRecord::CODE, *org)
-                                .filter(TaxRecord::filter(Some(Ref::new(asset)), None))
-                                .after(MomentBound::Through(moment))
-                                .through(at),
-                        )?
-                        .len();
-                    let moves = written_off + after;
-                    if moves == 0 && row.tax_book == moved {
-                        continue;
-                    }
-                    out.push(
-                        f(format!(
-                            "«{name}» утримується для продажу, але його податковий облік після переведення змінився: рухів після переведення {moves}, залишкова вартість на день переведення {} замість перенесених на 286 {} — рядки 1.1.2 і 1.2.2 у місяці вибуття будуть хибні",
-                            fmt_uah(row.tax_book),
-                            fmt_uah(moved)
-                        ))
-                        .document(document)
-                        .cause("Після переведення до утримуваних для продажу податкова амортизація не нараховується, а податкова вартість і залишкова вартість на день переведення чекають вибуття з 286 (ПКУ п. 138.2 абз. 3)")
-                        .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документ переведення та документи об'єкта після нього")
-                        .magnitude((row.tax_book - moved).abs().into())
-                        .details(key_details(Some(moved), moves)),
-                    );
-                }
-            }
+            out.extend(match self.kind {
+                Kind::HeldFor286 => checked.held_matches_286()?,
+                Kind::DisposalClears => checked.disposal_left_balances()?,
+                Kind::WearWithin => checked.wear_above_depreciable()?,
+                Kind::TaxBounds => checked.tax_out_of_bounds()?,
+                Kind::HeldTaxFrozen => checked.tax_moved_while_held()?,
+            });
         }
         Ok(())
+    }
+}
+
+/// One asset under a rule: what each rule finds wrong with it.
+struct Checked<'a, 'c> {
+    ctx: &'a CheckCtx<'c>,
+    org: &'a Id,
+    at: MomentBound,
+    asset: Ref<FixedAsset>,
+    name: String,
+    row: AssetRow,
+}
+
+impl Checked<'_, '_> {
+    fn finding(&self, text: String) -> Result<Finding> {
+        let asset = self.asset.id();
+        Ok(Finding::new(text)
+            .link(catalog_link(asset))
+            .key(json_of(AssetKey { asset })?))
+    }
+
+    /// The card with the estimates in effect at the moment, `None` when it is not valid.
+    fn card(&self) -> Result<Option<AssetCard>> {
+        Ok(card(self.ctx, &self.asset.id())?
+            .map(|card| card.for_period(Period::of(at_date(self.at)))))
+    }
+
+    /// [`HELD_FOR_SALE_MATCHES_286`].
+    fn held_matches_286(&self) -> Result<Option<Finding>> {
+        let (name, row) = (&self.name, &self.row);
+        let details = json_of(HeldDetails {
+            asset: self.asset.id(),
+            balance: row.held_balance,
+            held: row.held,
+        })?;
+        let has_balance = row.held_balance.is_positive();
+        if has_balance && row.held <= 0 {
+            let finding = self
+                .finding(format!(
+                    "«{name}» має залишок {} на субрахунку 286, але не обліковується як утримуваний для продажу",
+                    fmt_uah(row.held_balance)
+                ))?
+                .cause("Залишок субрахунку 286 введено ручною операцією або загальним документом, а не «Переведенням до утримуваних для продажу»")
+                .fix("Сторнуйте цей запис і оформіть «Переведення до утримуваних для продажу» або «Вибуття необоротних активів»")
+                .details(details);
+            return Ok(Some(finding));
+        }
+        if !has_balance && row.held > 0 {
+            let finding = self
+                .finding(format!(
+                    "«{name}» обліковується як утримуваний для продажу, але субрахунок 286 за ним не має залишку"
+                ))?
+                .cause("Балансову вартість об'єкта списано із субрахунку 286 не документом вибуття")
+                .fix("Перевірте картку субрахунку 286 за об'єктом і оформіть продаж чи ліквідацію документом «Вибуття необоротних активів»")
+                .details(details);
+            return Ok(Some(finding));
+        }
+        Ok(None)
+    }
+
+    /// [`DISPOSAL_CLEARS_BALANCES`]: the balances right after the document that disposed of the
+    /// asset, that is, what its posting left (a later manual entry on the asset is the other
+    /// rules').
+    fn disposal_left_balances(&self) -> Result<Option<Finding>> {
+        let (name, row) = (&self.name, &self.row);
+        if !row.moved || row.in_use > 0 || row.held > 0 {
+            return Ok(None);
+        }
+        let read = &self.ctx.read;
+        let Some((moment, document)) = disposal(read, self.org, self.asset, self.at)? else {
+            return Ok(None);
+        };
+        let mut left = self.balances_left(MomentBound::Through(moment))?;
+        // The document writes off the depreciation of the months before it that are not closed yet
+        // too, and their closings accrue it later: until then it is not a balance left.
+        if let Some(card) = card(self.ctx, &self.asset.id())? {
+            let period = Period::of(at_date(MomentBound::Through(moment)));
+            let pending = Pending::before(read, self.org, &card, period)?;
+            let (accounting, tax) = pending.total();
+            left.wear += accounting;
+            left.tax_amount += tax;
+        }
+        if left.is_nothing() {
+            return Ok(None);
+        }
+
+        let finding = self
+            .finding(format!(
+                "«{name}» вибув, але після документа вибуття має залишки: первісна вартість {}, знос {}, субрахунок 286 {}, податкова вартість {}, податкова амортизація {}, залишкова вартість на день переведення до утримуваних для продажу {}",
+                fmt_uah(left.cost),
+                fmt_uah(left.wear),
+                fmt_uah(left.held),
+                fmt_uah(left.tax_cost),
+                fmt_uah(left.tax_amount),
+                fmt_uah(left.tax_book)
+            ))?
+            .document(document)
+            .cause("Документ вибуття мав списати первісну вартість, знос, балансову вартість на 286 і податкові показники об'єкта повністю")
+            .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документ вибуття")
+            .details(json_of(left)?);
+        Ok(Some(finding))
+    }
+
+    fn balances_left(&self, after: MomentBound) -> Result<LeftDetails> {
+        let read = &self.ctx.read;
+        let net = |account: &str| {
+            read.account_net(
+                self.org,
+                &AccountQuery::new(account).sub(0, self.asset.id()),
+                after,
+            )
+        };
+        let cost = net(acc::FIXED_ASSETS.code())?
+            + net(acc::OTHER_TANGIBLE_ASSETS.code())?
+            + net(acc::INTANGIBLE_ASSETS.code())?;
+        let wear = -net(acc::DEPRECIATION.code())?;
+        let held = net(acc::ASSETS_HELD_FOR_SALE.code())?;
+        let tax = read.balance_total(
+            TaxRecord::CODE,
+            self.org,
+            after,
+            &TaxRecord::filter(Some(self.asset), None),
+        )?;
+        let f = TaxRecord::F;
+        Ok(LeftDetails {
+            asset: self.asset.id(),
+            cost,
+            wear,
+            held,
+            tax_cost: tax.amount(f.cost.name())?,
+            tax_amount: tax.amount(f.amount.name())?,
+            tax_book: tax.amount(f.book.name())?,
+        })
+    }
+
+    /// [`WEAR_WITHIN_DEPRECIABLE`].
+    fn wear_above_depreciable(&self) -> Result<Option<Finding>> {
+        let (name, row) = (&self.name, &self.row);
+        if row.in_use <= 0 || row.wear.is_zero() {
+            return Ok(None);
+        }
+        let Some(card) = self.card()? else {
+            return Ok(None);
+        };
+        let cost = row.cost_total();
+        let residual = if card.accounting_one_off() {
+            Amount::ZERO
+        } else {
+            card.residual
+        };
+        let depreciable = (cost - residual).max_of(Amount::ZERO);
+        if row.wear <= depreciable {
+            return Ok(None);
+        }
+
+        let finding = self
+            .finding(format!(
+                "Знос «{name}» {} більший за вартість, що амортизується, {} (первісна {} − ліквідаційна {})",
+                fmt_uah(row.wear),
+                fmt_uah(depreciable),
+                fmt_uah(cost),
+                fmt_uah(residual)
+            ))?
+            .cause("Ліквідаційну вартість збільшено після нарахування зносу або знос введено залишками більшим за вартість, що амортизується")
+            .fix("Перевірте ліквідаційну вартість у картці об'єкта і знос у документі введення залишків")
+            .magnitude((row.wear - depreciable).into())
+            .details(json_of(WearDetails {
+                asset: self.asset.id(),
+                wear: row.wear,
+                cost,
+                residual: card.residual,
+            })?);
+        Ok(Some(finding))
+    }
+
+    /// [`TAX_REGISTER_BOUNDS`].
+    fn tax_out_of_bounds(&self) -> Result<Option<Finding>> {
+        let (name, row) = (&self.name, &self.row);
+        if row.in_use <= 0 && row.held <= 0 {
+            return Ok(None);
+        }
+        let Some(card) = self.card()? else {
+            return Ok(None);
+        };
+        let residual = if card.tax_one_off() {
+            Amount::ZERO
+        } else {
+            card.tax_residual
+        };
+        let depreciable = (row.tax_cost - residual).max_of(Amount::ZERO);
+        if !row.tax_amount.is_negative() && row.tax_amount <= depreciable {
+            return Ok(None);
+        }
+
+        let finding = self
+            .finding(format!(
+                "Податкова амортизація «{name}» {} виходить за межі 0 … {} (податкова вартість {} − ліквідаційна {})",
+                fmt_uah(row.tax_amount),
+                fmt_uah(depreciable),
+                fmt_uah(row.tax_cost),
+                fmt_uah(residual)
+            ))?
+            .cause("Податкову амортизацію введено залишками або змінено податкову ліквідаційну вартість після нарахування")
+            .fix("Перевірте податкову частину картки об'єкта і податкову амортизацію в документі введення залишків")
+            .details(json_of(TaxDetails {
+                asset: self.asset.id(),
+                tax_amount: row.tax_amount,
+                tax_cost: row.tax_cost,
+                tax_residual: card.tax_residual,
+            })?);
+        Ok(Some(finding))
+    }
+
+    /// [`HELD_FOR_SALE_TAX_FROZEN`].
+    fn tax_moved_while_held(&self) -> Result<Option<Finding>> {
+        let (name, row) = (&self.name, &self.row);
+        if row.held <= 0 {
+            return self.tax_book_left();
+        }
+        let read = &self.ctx.read;
+        let Some((moment, document)) = reclassification(read, self.org, self.asset, self.at)?
+        else {
+            return Ok(None);
+        };
+        let moved = moved_to_286(read, &document, self.asset)?;
+        let moves = self.written_off_by(&document)? + self.tax_moves_after(moment)?;
+        if moves == 0 && row.tax_book == moved {
+            return Ok(None);
+        }
+
+        let finding = self
+            .finding(format!(
+                "«{name}» утримується для продажу, але його податковий облік після переведення змінився: рухів після переведення {moves}, залишкова вартість на день переведення {} замість перенесених на 286 {} — рядки 1.1.2 і 1.2.2 у місяці вибуття будуть хибні",
+                fmt_uah(row.tax_book),
+                fmt_uah(moved)
+            ))?
+            .document(document)
+            .cause("Після переведення до утримуваних для продажу податкова амортизація не нараховується, а податкова вартість і залишкова вартість на день переведення чекають вибуття з 286 (ПКУ п. 138.2 абз. 3)")
+            .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документ переведення та документи об'єкта після нього")
+            .magnitude((row.tax_book - moved).abs().into())
+            .details(json_of(FrozenDetails {
+                asset: self.asset.id(),
+                tax_book: row.tax_book,
+                moved_to_286: Some(moved),
+                moves_after: moves,
+            })?);
+        Ok(Some(finding))
+    }
+
+    /// An asset not held for sale keeps no book value of the reclassification: it went out with the
+    /// disposal from 286.
+    fn tax_book_left(&self) -> Result<Option<Finding>> {
+        let (name, tax_book) = (&self.name, self.row.tax_book);
+        if tax_book.is_zero() {
+            return Ok(None);
+        }
+        let finding = self
+            .finding(format!(
+                "«{name}» не утримується для продажу, але податковий облік зберігає за ним залишкову вартість на день переведення {} — рядок 1.1.2 податкових різниць її не отримає",
+                fmt_uah(tax_book)
+            ))?
+            .cause("Суму, перенесену на 286, не списано документом вибуття з 286 або записано не документом переведення")
+            .fix("Повідомте про помилку програми (Ctrl+Shift+B) і перепроведіть документи переведення й вибуття об'єкта")
+            .magnitude(tax_book.abs().into())
+            .details(json_of(FrozenDetails {
+                asset: self.asset.id(),
+                tax_book,
+                moved_to_286: None,
+                moves_after: 0,
+            })?);
+        Ok(Some(finding))
+    }
+
+    /// The write-offs of the tax register by the reclassification `document`, which must have none
+    /// (the depreciation of its month, posted by the same document, is a receipt).
+    fn written_off_by(&self, document: &Id) -> Result<usize> {
+        let mut written_off = 0;
+        for m in self.ctx.read.recorder_movements(document)? {
+            if m.register == TaxRecord::CODE
+                && m.sign < 0
+                && m.row.ref_id(TaxRecord::F.asset)? == Some(self.asset.id())
+                // The breach of п. 43-1 підрозд. 4 розд. XX ПКУ of the month is recorded with it.
+                && TaxRecord::from_reg_row(&m.row)?.operation != TaxOp::AccelerationBreach
+            {
+                written_off += 1;
+            }
+        }
+        Ok(written_off)
+    }
+
+    fn tax_moves_after(&self, moment: Moment) -> Result<usize> {
+        Ok(self
+            .ctx
+            .read
+            .movements(
+                &MovementQuery::new(TaxRecord::CODE, *self.org)
+                    .filter(TaxRecord::filter(Some(self.asset), None))
+                    .after(MomentBound::Through(moment))
+                    .through(self.at),
+            )?
+            .len())
     }
 }
 
@@ -662,7 +748,7 @@ fn card(ctx: &CheckCtx<'_>, asset: &Id) -> Result<Option<AssetCard>> {
     let Some(item) = ctx.read.catalog_item_opt(asset)? else {
         return Ok(None);
     };
-    // saturate: a card that does not parse yet (an incomplete draft) has no accounting data
+    // saturate: the closing reports an invalid card, and without a residual value there is no bound
     Ok(AssetCard::parse(&item).ok())
 }
 

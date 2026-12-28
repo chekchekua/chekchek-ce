@@ -1,12 +1,14 @@
 //! Rules of wage indexation (Закон № 1282-XII, Порядок № 1078): the increments of the coefficient
 //! by the cumulative CPI, the growth from several increments and the amount.
 //!
-//! Every rule has one implementation that builds its trace (`*_t`, `kernel::trace::Calc`); the
-//! plain function calls it with recording off.
+//! Every rule has one implementation that builds its trace (`*_t`,
+//! `module_sdk_ledger::kernel::trace::Calc`); the plain function calls it with recording off.
 
-use engine::prelude::*;
-use kernel::Percent;
-use kernel::trace::{Calc, Cell, Source, TraceTable, Unit, Val};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::trace::Reason;
+use module_sdk_ledger::kernel::trace::Value;
+use module_sdk_ledger::kernel::trace::{Calc, Cell, Source, TraceTable, Unit, Val};
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use super::Hundred;
@@ -311,15 +313,15 @@ impl DiiaIndexation {
 
 /// The reason [`r::INDEX_THRESHOLD_EXCEEDED`] of an increment: the month the cumulative index
 /// exceeded the threshold, the index, the threshold and the month the increment applies from.
-pub fn threshold_reason(s: &IndexationStep, threshold: Decimal) -> kernel::trace::Reason {
-    kernel::trace::Reason::new(r::INDEX_THRESHOLD_EXCEEDED)
+pub fn threshold_reason(
+    s: &IndexationStep,
+    threshold: Decimal,
+) -> module_sdk_ledger::kernel::trace::Reason {
+    Reason::new(r::INDEX_THRESHOLD_EXCEEDED)
         .param("month", s.exceeded_in)
-        .param(
-            "cumulative",
-            kernel::trace::Value::percent(dec!(100) + s.delta.value()),
-        )
-        .param("threshold", kernel::trace::Value::percent(threshold))
-        .param("increment", kernel::trace::Value::percent(s.delta.value()))
+        .param("cumulative", Value::percent(dec!(100) + s.delta.value()))
+        .param("threshold", Value::percent(threshold))
+        .param("increment", Value::percent(s.delta.value()))
         .param("from", s.from)
 }
 
@@ -496,7 +498,7 @@ mod tests {
         assert!(DiiaIndexation::All.indexed(false));
         assert!(!DiiaIndexation::None.indexed(true));
         // The code of a version is one of the variants (the norm rejects any other).
-        use engine::norms::keys::NormVariants;
+        use module_sdk_ledger::norms::keys::NormVariants;
         assert_eq!(DiiaIndexation::of_code("ALL"), Some(DiiaIndexation::All));
         assert_eq!(DiiaIndexation::of_code(""), None);
     }

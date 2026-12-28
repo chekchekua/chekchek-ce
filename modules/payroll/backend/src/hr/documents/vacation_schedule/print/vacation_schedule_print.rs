@@ -13,12 +13,18 @@
 //!   writing no later than two weeks before the start set by the schedule (ч. 11 ст. 10 Закону «Про
 //!   відпустки»); the date of the notice is `notifyBy` (policy `hr.vacationNoticeDays`).
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::vacation_schedule::{
@@ -57,8 +63,7 @@ pub(crate) fn plan_lines(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Vec<PlanLi
         };
         let emp = Employee::load(ctx, &id.id())?;
         let start = r.read(f.planned_start)?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
+        // saturate: a row of a draft without a start shows the terms on the date of the schedule
         let at = start.unwrap_or(doc.date);
         let tl = Timeline::load(ctx, &doc.org, &emp)?;
         let terms = terms_on(&tl, &emp, at);
@@ -72,37 +77,90 @@ pub(crate) fn plan_lines(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Vec<PlanLi
             work_years(ctx, &s, at)?
                 .last()
                 .map(|y| format!("{}–{}", format::date(y.from), format::date(y.to)))
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default()
+                .or_blank()
         };
         out.push(PlanLine {
             division: item_name(ctx, terms.division)?,
             position: position_on(ctx, &doc.org, &emp, at)?,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            kind: kind.map(|k| k.label().to_string()).unwrap_or_default(),
+            kind: kind.map(|k| k.label().to_string()).or_blank(),
             period,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            days: r.read(f.days)?.map(kernel::Days::get).unwrap_or_default(),
+            // saturate: a row of a draft without the days plans none
+            days: r.read(f.days)?.map(Days::get).unwrap_or_default(),
             start,
             end: r.read(f.planned_end)?,
             notify_by: r.read(f.notify_by)?,
             notified_on: r.read(f.notified_on)?,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            note: r.read(f.note)?.unwrap_or_default(),
+            note: r.read_or_default(f.note)?,
             emp,
         });
     }
+
     Ok(out)
 }
 
 pub(crate) fn date_opt(d: Option<NaiveDate>) -> String {
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
-    d.map(format::date).unwrap_or_default()
+    d.map(format::date).or_blank()
+}
+
+/// The table of the schedule with the total days.
+fn plan_table(lines: &[PlanLine]) -> Value {
+    let dates = || Some("Дата відпустки".to_string());
+    let mut groups = vec![None; 14];
+    groups[8..11].fill_with(dates);
+    let mut t = Table::new(vec![
+        Col::fixed("№ з/п", 8, Align::Center),
+        Col::text("Структурний підрозділ", 2),
+        Col::text("Посада (професія)", 2),
+        Col::text("Прізвище, ім'я, по батькові", 3),
+        Col::fixed("Табель\u{ad}ний номер", 13, Align::Center),
+        Col::text("Вид відпустки", 2),
+        Col::fixed("Календар\u{ad}них днів", 14, Align::Right),
+        Col::fixed(
+            "Період роботи, за який надається відпустка",
+            24,
+            Align::Center,
+        ),
+        Col::fixed("заплано\u{ad}вана", 18, Align::Center),
+        Col::fixed("закінчення", 18, Align::Center),
+        Col::fixed("фактична", 18, Align::Center),
+        Col::text("Перенесення відпустки (підстава, дата)", 2),
+        Col::fixed("Повідомлено (дата, підпис)", 22, Align::Center),
+        Col::text("Примітка", 1),
+    ])
+    .header_groups(groups)
+    .size(75)
+    .numbers();
+    let mut total = 0i64;
+    for (i, l) in lines.iter().enumerate() {
+        total += l.days;
+        t.row(vec![
+            (i + 1).to_string(),
+            l.division.clone(),
+            l.position.clone(),
+            l.emp.name.clone(),
+            l.emp.code.clone(),
+            l.kind.clone(),
+            l.days.to_string(),
+            l.period.clone(),
+            date_opt(l.start),
+            date_opt(l.end),
+            String::new(),
+            String::new(),
+            date_opt(l.notified_on),
+            l.note.clone(),
+        ]);
+    }
+    t.bold_row(vec![
+        String::new(),
+        "Разом".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        total.to_string(),
+    ]);
+    t.fit_width(data::LANDSCAPE_WIDTH_MM);
+    t.to_json()
 }
 
 /// «Графік відпусток».
@@ -113,7 +171,8 @@ pub struct VacationSchedulePrint;
 #[serde(rename_all = "camelCase")]
 struct VacationSchedulePrintData {
     frame: Value,
-    org: ScheduleOrg,
+    /// The party whole: the head of the form names it by its status in law.
+    org: Party,
     approve: Value,
     number: String,
     date: String,
@@ -122,16 +181,6 @@ struct VacationSchedulePrintData {
     division: String,
     table: Value,
     signatures: Value,
-}
-
-/// The `org` of [`VacationSchedulePrintData`].
-#[derive(Serialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct ScheduleOrg {
-    full_name: String,
-    name: String,
-    code: String,
-    address: String,
 }
 
 impl PrintForm for VacationSchedulePrint {
@@ -146,103 +195,17 @@ impl PrintForm for VacationSchedulePrint {
         let doc = expect_document(input, "Графік відпусток")?;
         let title = "Графік відпусток";
         let org = ctx.organization(&doc.org, doc.date)?;
-        let year = doc
-            .header
-            .read(VacationScheduleHeader::F.year)?
-            .map(kernel::Year::get)
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            .unwrap_or_default();
-        let mut t = Table::new(vec![
-            Col::fixed("№ з/п", 8, Align::Center),
-            Col::text("Структурний підрозділ", 2),
-            Col::text("Посада (професія)", 2),
-            Col::text("Прізвище, ім'я, по батькові", 3),
-            Col::fixed("Табель\u{ad}ний номер", 13, Align::Center),
-            Col::text("Вид відпустки", 2),
-            Col::fixed("Календар\u{ad}них днів", 14, Align::Right),
-            Col::fixed(
-                "Період роботи, за який надається відпустка",
-                24,
-                Align::Center,
-            ),
-            Col::fixed("заплано\u{ad}вана", 18, Align::Center),
-            Col::fixed("закінчення", 18, Align::Center),
-            Col::fixed("фактична", 18, Align::Center),
-            Col::text("Перенесення відпустки (підстава, дата)", 2),
-            Col::fixed("Повідомлено (дата, підпис)", 22, Align::Center),
-            Col::text("Примітка", 1),
-        ])
-        .header_groups(vec![
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some("Дата відпустки".into()),
-            Some("Дата відпустки".into()),
-            Some("Дата відпустки".into()),
-            None,
-            None,
-            None,
-        ])
-        .size(75)
-        .numbers();
-        let lines = plan_lines(ctx, doc)?;
-        let mut total = 0i64;
-        for (i, l) in lines.iter().enumerate() {
-            total += l.days;
-            t.row(vec![
-                (i + 1).to_string(),
-                l.division.clone(),
-                l.position.clone(),
-                l.emp.name.clone(),
-                l.emp.code.clone(),
-                l.kind.clone(),
-                l.days.to_string(),
-                l.period.clone(),
-                date_opt(l.start),
-                date_opt(l.end),
-                String::new(),
-                String::new(),
-                date_opt(l.notified_on),
-                l.note.clone(),
-            ]);
-        }
-        t.bold_row(vec![
-            String::new(),
-            "Разом".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            total.to_string(),
-        ]);
-        t.fit_width(data::LANDSCAPE_WIDTH_MM);
+        let h = VacationScheduleHeader::F;
+
+        // A draft without a year prints a blank one.
+        let year = doc.header.read(h.year)?.map(|y| y.get().to_string());
+        let year = year.or_blank();
         let mut frame = data::document_frame(ctx, doc, title);
         frame["landscape"] = json!(true);
-        let division = item_name(
-            ctx,
-            doc.header
-                .read(VacationScheduleHeader::F.division)?
-                .map(|r| r.id()),
-        )?;
+        let division = item_name(ctx, doc.header.read(h.division)?.map(|r| r.id()))?;
         let data = data_value(&VacationSchedulePrintData {
             frame,
-            org: ScheduleOrg {
-                full_name: (if org.full_name.is_empty() {
-                    &org.name
-                } else {
-                    &org.full_name
-                })
-                .to_string(),
-                name: org.name.clone(),
-                code: org.code.clone(),
-                address: org.address.clone(),
-            },
+            org: org.clone(),
             approve: approve(&org),
             number: doc.number.clone(),
             date: format::date(doc.date),
@@ -250,14 +213,14 @@ impl PrintForm for VacationSchedulePrint {
                 .to_string(),
             year: format!("на {year} рік"),
             division,
-            table: t.to_json(),
+            table: plan_table(&plan_lines(ctx, doc)?),
             signatures: json!([
                 executor(ctx, "Склав"),
                 hr_officer(ctx, &doc.org, doc.date, "Працівник кадрової служби")?,
                 data::signature(
                     "ПОГОДЖУЮ",
                     "Голова первинної профспілкової організації (представник трудового колективу)",
-                    &engine::kernel::SignatoryName::BLANK,
+                    &SignatoryName::BLANK,
                 ),
             ]),
         });

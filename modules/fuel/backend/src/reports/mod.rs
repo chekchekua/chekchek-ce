@@ -14,11 +14,11 @@ pub mod fuel_movement;
 pub mod fuel_norm_fact;
 pub mod fuel_waybill_journal;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::core_catalogs::Vehicle;
-use engine::kinds::Employee;
-use engine::typed::{FieldSet, Ref};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{FieldSet, Ref};
 
 use crate::documents::waybill::WaybillHeader;
 use crate::queries::waybills::posted_waybills;

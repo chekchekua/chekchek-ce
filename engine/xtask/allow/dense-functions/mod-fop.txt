@@ -1,0 +1,42 @@
+# The zone `mod-fop` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/fop/backend/src/calculators/commission_income.rs 2
+modules/fop/backend/src/calculators/fop_income.rs 1
+modules/fop/backend/src/closing/fop_esv_self.rs 1
+modules/fop/backend/src/closing/fop_general_pdfo.rs 1
+modules/fop/backend/src/closing/fop_lease_depreciation.rs 1
+modules/fop/backend/src/closing/fop_staff_check.rs 1
+modules/fop/backend/src/documents/fop_declaration/meta.rs 1
+modules/fop/backend/src/documents/fop_declaration/mod.rs 1
+modules/fop/backend/src/documents/fop_declaration/print/fop_declaration_form.rs 1
+modules/fop/backend/src/documents/fop_opening/mod.rs 5
+modules/fop/backend/src/documents/fop_tax_holiday/mod.rs 2
+modules/fop/backend/src/domain/classify.rs 1
+modules/fop/backend/src/domain/commission_income.rs 1
+modules/fop/backend/src/domain/declaration.rs 1
+modules/fop/backend/src/domain/income_split.rs 1
+modules/fop/backend/src/extensions/tax_status.rs 2
+modules/fop/backend/src/print/common.rs 1
+modules/fop/backend/src/queries/activity.rs 1
+modules/fop/backend/src/queries/commission_twice.rs 2
+modules/fop/backend/src/queries/esv.rs 1
+modules/fop/backend/src/queries/fixed_month.rs 1
+modules/fop/backend/src/queries/general.rs 2
+modules/fop/backend/src/queries/limit.rs 3
+modules/fop/backend/src/queries/opening.rs 1
+modules/fop/backend/src/regforms/common.rs 1
+modules/fop/backend/src/regforms/j0103509.rs 1
+modules/fop/backend/src/registers/fop_income.rs 2
+modules/fop/backend/src/registers/fop_tax_status.rs 1
+modules/fop/backend/src/reports/fop_budget_settlements.rs 1
+modules/fop/backend/src/reports/fop_income_book/print/fop_income_book_form.rs 1
+modules/fop/backend/src/reports/fop_income_expense_book.rs 2
+modules/fop/backend/src/reports/fop_tax_calendar.rs 1
+modules/fop/backend/src/review/calendar.rs 1
+modules/fop/backend/src/review/income_limit.rs 1
+modules/fop/backend/src/rules/esv_minimum.rs 1
+modules/fop/backend/src/setup/demo.rs 1
+modules/fop/backend/src/setup/samples.rs 2
+modules/fop/backend/src/setup/seed.rs 1
+modules/fop/backend/src/setup/wizard.rs 1

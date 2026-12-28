@@ -38,8 +38,7 @@ impl Query for ClosingMonthList {
         crate::accounting::closing::sections::MONTH_PROCESSOR,
         crate::platform::access::ProcAction::View,
     );
-    const DESCRIPTION: &'static str =
-        "Стан закриття місяців року (місяці до початку обліку — before_start)";
+    const DESCRIPTION: &'static str = "Стан закриття місяців року";
     /// An unknown organization.
     const ERRORS: &'static [crate::usecase::ErrorCode] = &[crate::usecase::ErrorCode::NotFound];
     const LABELS: &'static [(&'static str, &'static str)] =

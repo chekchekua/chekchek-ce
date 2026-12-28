@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use engine::accounting::cash::BankAccountKind;
-use engine::accounting::vat::VatRate;
-use engine::core_catalogs::{ItemKind, Sex, WarehouseKind};
-use engine::core_docs::EquityColumn;
 use indexmap::IndexMap;
+use module_sdk_ledger::cash::BankAccountKind;
+use module_sdk_ledger::core_catalogs::{ItemKind, Sex, WarehouseKind};
+use module_sdk_ledger::core_docs::EquityColumn;
+use module_sdk_ledger::vat::VatRate;
 use serde::Deserialize;
 
-use crate::model::{AssetMethodValue, ContractKindValue, Indicator, LegalKind, Level};
+use crate::model::{AssetMethodValue, BalanceSide, ContractKindValue, Indicator, LegalKind, Level};
 
 /// A field of a sheet kind. An unknown key is an error: in a YAML flow mapping, an unquoted label
 /// or header with a comma splits into a stray key, and the header is never recognized (e.g. «Уцінки
@@ -29,6 +29,14 @@ pub struct FieldDef {
     /// When the value is needed beyond the kind's `required`, or what else the help says.
     #[serde(default)]
     pub note: Option<String>,
+    /// Whether the template has the column (`template: false` — another way to give what other
+    /// columns of the template give).
+    #[serde(default = "in_template")]
+    pub template: bool,
+}
+
+fn in_template() -> bool {
+    true
 }
 
 /// A sheet kind of `columns.yaml`.
@@ -60,6 +68,7 @@ struct ValuesFile {
     vat_rates: IndexMap<String, Vec<String>>,
     warehouse_kinds: IndexMap<String, Vec<String>>,
     sexes: IndexMap<String, Vec<String>>,
+    balance_sides: IndexMap<String, Vec<String>>,
     employment_types: IndexMap<String, Vec<String>>,
     asset_methods: IndexMap<String, Vec<String>>,
     bank_account_kinds: IndexMap<String, Vec<String>>,
@@ -173,6 +182,11 @@ impl<T: Clone> ValueMap<T> {
         ValueMap(m)
     }
 
+    /// The values the texts of a file can give.
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.0.values()
+    }
+
     /// The value of a text of a file (`None` when the dictionary does not know it).
     pub fn get(&self, value: &str) -> Option<T> {
         self.0.get(&normalize_value(value)).cloned()
@@ -197,6 +211,7 @@ pub struct Dict {
     pub vat_rates: ValueMap<VatRate>,
     pub warehouse_kinds: ValueMap<WarehouseKind>,
     pub sexes: ValueMap<Sex>,
+    pub balance_sides: ValueMap<BalanceSide>,
     /// The codes of «Вид зайнятості» of the employee card (a field of the payroll module).
     pub employment_types: ValueMap<String>,
     pub asset_methods: ValueMap<AssetMethodValue>,
@@ -211,7 +226,7 @@ pub struct Dict {
     pub foreign_currency_accounts: Vec<String>,
     pub nonresident_accounts: Vec<String>,
     /// A BAS sub-account of 643 (a prefix of an account in a file) → the kind of the balance.
-    pub vat_643_subaccounts: Vec<(String, engine::vat::balance_kind::Kind643)>,
+    pub vat_643_subaccounts: Vec<(String, module_sdk_ledger::vat::balance_kind::Kind643)>,
     pub tax_groups_by_account: IndexMap<String, String>,
     pub taxes: Vec<TaxDef>,
     pub fop_markers: FopMarkers,
@@ -266,6 +281,12 @@ static DICT: LazyLock<Dict> = LazyLock::new(|| {
         p,
     );
     let sexes = ValueMap::new("sexes", &values.sexes, Sex::parse, p);
+    let balance_sides = ValueMap::new(
+        "balance_sides",
+        &values.balance_sides,
+        BalanceSide::parse,
+        p,
+    );
     let employment_types = ValueMap::new("employment_types", &values.employment_types, any_code, p);
     let asset_methods = ValueMap::new(
         "asset_methods",
@@ -290,7 +311,7 @@ static DICT: LazyLock<Dict> = LazyLock::new(|| {
     let indicators = ValueMap::new("indicators", &values.indicators, Indicator::parse, p);
     let mut vat_643_subaccounts = Vec::new();
     for (code, prefixes) in &values.vat_643_subaccounts {
-        let Some(kind) = engine::vat::balance_kind::Kind643::ALL
+        let Some(kind) = module_sdk_ledger::vat::balance_kind::Kind643::ALL
             .into_iter()
             .find(|k| k.code() == code)
         else {
@@ -311,6 +332,7 @@ static DICT: LazyLock<Dict> = LazyLock::new(|| {
         vat_rates,
         warehouse_kinds,
         sexes,
+        balance_sides,
         employment_types,
         asset_methods,
         bank_account_kinds,
@@ -344,6 +366,7 @@ pub const VALUE_DICTIONARIES: &[&str] = &[
     "vat_rates",
     "warehouse_kinds",
     "sexes",
+    "balance_sides",
     "employment_types",
     "asset_methods",
     "bank_account_kinds",
@@ -354,6 +377,16 @@ pub const VALUE_DICTIONARIES: &[&str] = &[
 ];
 
 impl Dict {
+    /// The account of the fixed assets of a tax group («4», «4.1» → 104): the groups of ПКУ
+    /// пп. 138.3.3 and п. 138.3.4 are the sub-accounts of 10, 11 and 12.
+    pub fn account_of_tax_group(&self, group: &str) -> Option<&str> {
+        let class = |g: &str| g.split('.').next().map(str::to_lowercase);
+        self.tax_groups_by_account
+            .iter()
+            .find(|(_, of)| class(of) == class(group))
+            .map(|(account, _)| account.as_str())
+    }
+
     /// The field of a column header for a sheet kind.
     pub fn field_of(&self, kind: &str, header: &str) -> Option<&str> {
         self.headers
@@ -378,7 +411,10 @@ impl Dict {
     }
 
     /// The kind of a balance on 643 by a BAS subaccount (the account of a file without dots).
-    pub fn vat_643_kind(&self, account: &str) -> Option<engine::vat::balance_kind::Kind643> {
+    pub fn vat_643_kind(
+        &self,
+        account: &str,
+    ) -> Option<module_sdk_ledger::vat::balance_kind::Kind643> {
         self.vat_643_subaccounts
             .iter()
             .find(|(prefix, _)| account.starts_with(prefix.as_str()))

@@ -1,10 +1,10 @@
 //! Catalog `fixed_asset` over RPC: metadata, defaults, validation, minimum tax terms.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
-fn messages(err: &engine::testing::RpcError) -> Vec<(String, String)> {
+fn messages(err: &module_sdk_ledger::testing::RpcError) -> Vec<(String, String)> {
     err.data["messages"]
         .as_array()
         .unwrap()
@@ -30,7 +30,8 @@ fn metadata_is_complete_and_ukrainian() {
         .unwrap();
     assert_eq!(fa["label"], "Необоротний актив");
     assert_eq!(fa["labelPlural"], "Необоротні активи");
-    // The base card comes from the core (`engine::assets`); the module adds the depreciation.
+    // The base card comes from the core (`module_sdk_ledger::assets`); the module adds the
+    // depreciation.
     assert_eq!(fa["module"], "engine");
     assert_eq!(fa["orgScoped"], true);
     let field = |name: &str| {
@@ -294,6 +295,8 @@ fn account_cannot_change_after_commissioning() {
     f.commission("2026-01-10", &[asset]);
     let mut data = saved["data"].clone();
     data["account"] = json!("104");
+    // The tax group follows the account: only the account is refused.
+    data["taxGroup"] = json!("4");
     let err = f.t.err(
         "catalog.save",
         json!({"type": "fixed_asset", "item": {"id": asset, "name": "Сервер", "data": data}}),

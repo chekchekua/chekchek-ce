@@ -6,8 +6,13 @@ pub mod demo;
 pub mod samples;
 pub mod seed;
 
-use engine::ModuleBuilder;
-use engine::app::Seed;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::rule_start::changed;
+use module_sdk_ledger::stock::late_costs::RETURN_LATE_COSTS;
+
+use crate::calculators::costing::EARLIER_YEAR_COVER;
+use crate::calculators::inventory_off_balance::OFF_BALANCE_BY_COVER_DATE;
 
 /// Registers the seeders, after the module's menu.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -16,15 +21,16 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     }
     m.seed(Seed::run("inventory.expense_items", seed::seed));
     m.seed(Seed::run(
-        "inventory.rule_start.earlier_year_cover",
-        |ctx| {
-            engine::rule_start::adopt(
-                ctx,
-                &crate::calculators::costing::EARLIER_YEAR_COVER,
-                |_, _| Ok(None),
-            )
-        },
+        "inventory.free_return_items",
+        seed::seed_free_returns,
     ));
+    m.seed(Seed::run(
+        "inventory.warranty_repair_item",
+        seed::seed_warranty_repair,
+    ));
+    changed(m, &EARLIER_YEAR_COVER);
+    changed(m, &RETURN_LATE_COSTS);
+    changed(m, &OFF_BALANCE_BY_COVER_DATE);
     samples::register(m);
     demo::register(m);
 }

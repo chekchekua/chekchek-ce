@@ -20,8 +20,19 @@
           "inventoryMethod": "AVERAGE",
           "allowNegativeStock": false,
           "close79Monthly": false,
+          "fop": {
+            "singleTaxExpenseAccount": "92"
+          },
           "validFrom": "2026-01-01",
-          "org": "$org"
+          "org": "$org",
+          "notApplicable": [
+            "closing.capitalTaxCharge",
+            "fop.cardPaymentIncomeDate",
+            "fop.commissionWithheldIncomeDate"
+          ]
+        },
+        "x-truncated": {
+          "/notApplicable": 27
         }
       },
       "x-source": {

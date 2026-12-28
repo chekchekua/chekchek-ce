@@ -12,6 +12,7 @@ use crate::ctx::{DirtyEntry, ReadCtx, WriteCtx};
 use crate::error::{Error, Result};
 use crate::platform::ledger::columns::{BookColumns, RegMovementRow};
 use crate::platform::ledger::source::MovementSource;
+use crate::typed::AnyDocRef;
 
 /// Balance registers keep a running balance; turnover registers only accumulate turnovers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -185,9 +186,50 @@ pub struct RegisterDef {
     // Its value is kept in the column `attr_key` of the row, written with the row
     // ([`RegMovementRow::attr_key`]). A plain comment: the budget of `api.module meta`.
     pub keyed_attr: Option<String>,
+    // Whose movements the register shows in a document and under what name; not in the metadata
+    // (`doc.movements.get` answers with the result for the organization of the document).
+    #[serde(skip)]
+    pub applies: Option<crate::platform::meta::sections::Visibility>,
+    #[serde(skip)]
+    pub labels_by: Vec<(crate::platform::meta::sections::Visibility, String)>,
 }
 
 impl RegisterDef {
+    /// The movements concern only the organizations whose profile on the date of the document meets
+    /// `when`; the document of another one does not show them.
+    pub fn applies(mut self, when: crate::platform::meta::sections::Visibility) -> Self {
+        self.applies = Some(when);
+        self
+    }
+
+    /// The label `label` for the organizations whose profile meets `when`.
+    pub fn label_when(
+        mut self,
+        when: crate::platform::meta::sections::Visibility,
+        label: &str,
+    ) -> Self {
+        self.labels_by.push((when, label.to_string()));
+        self
+    }
+
+    /// The label of the register for the profile `p`; `None` when the register does not concern
+    /// such an organization. Without a profile it is [`RegisterDef::label`].
+    pub fn label_for(
+        &self,
+        p: Option<&dyn crate::platform::meta::sections::ProfileFacts>,
+    ) -> Option<&str> {
+        let Some(p) = p else {
+            return Some(&self.label);
+        };
+        if self.applies.as_ref().is_some_and(|w| !w.holds(p)) {
+            return None;
+        }
+        match self.labels_by.iter().find(|(w, _)| w.holds(p)) {
+            Some((_, own)) => Some(own),
+            None => Some(&self.label),
+        }
+    }
+
     fn new(code: &str, label: &str, kind: RegisterKind) -> Self {
         RegisterDef {
             code: code.to_string(),
@@ -200,6 +242,8 @@ impl RegisterDef {
             control_resources: Vec::new(),
             negative_policy_flag: None,
             keyed_attr: None,
+            applies: None,
+            labels_by: Vec::new(),
         }
     }
 
@@ -1154,9 +1198,14 @@ impl ReadCtx<'_> {
         if let Some(folds) = &folds {
             rows.extend(self.balance_before_month(folds, def, org, month, filter, group_by)?);
             if let Some(recorder) = &exclude.recorder {
-                rows.extend(
-                    self.recorder_before_month(def, org, recorder, month, filter, group_by)?,
-                );
+                rows.extend(self.recorder_before_month(
+                    def,
+                    org,
+                    AnyDocRef(*recorder),
+                    month,
+                    filter,
+                    group_by,
+                )?);
             }
             rows = sum_by_dims(def, rows);
         }
@@ -1236,7 +1285,7 @@ impl ReadCtx<'_> {
         &self,
         def: &RegisterDef,
         org: &Id,
-        recorder: &Id,
+        recorder: AnyDocRef,
         month: kernel::Period,
         filter: &DimFilter,
         group_by: &[&str],
@@ -1245,7 +1294,7 @@ impl ReadCtx<'_> {
             return Ok(Vec::new());
         };
         let mut p = SqlParams::new();
-        let r = p.push(*recorder);
+        let r = p.push(recorder.id());
         let reg = p.push(def.code.clone());
         let o = p.push(*org);
         // The unary `+` keeps the register, organization and date conditions out of the choice of
@@ -2330,13 +2379,17 @@ pub struct Recorder {
 impl Recorder {
     /// The recorder from its parts: the engine only (the posting pipeline, the closing
     /// orchestrator, `engine::testing::recorder`).
-    pub(crate) fn new(id: Id, org: Id, moment: Moment) -> Self {
-        Recorder { id, org, moment }
+    pub(crate) fn new(id: AnyDocRef, org: Id, moment: Moment) -> Self {
+        Recorder {
+            id: id.id(),
+            org,
+            moment,
+        }
     }
 
     /// The recorder of a document: its id, organization and moment.
     pub fn of(doc: &crate::document::Document) -> Self {
-        Recorder::new(doc.id, doc.org, doc.moment())
+        Recorder::new(AnyDocRef(doc.id), doc.org, doc.moment())
     }
 
     /// The same recorder with the rows at another moment (a derived row is dated by the event it
@@ -2344,6 +2397,14 @@ impl Recorder {
     #[must_use]
     pub fn at(self, moment: Moment) -> Self {
         Recorder { moment, ..self }
+    }
+
+    /// The moment of a row the recorder writes: the row's own, or the recorder's if it has none.
+    pub(crate) fn moment_of(&self, own: Option<Moment>) -> Moment {
+        match own {
+            Some(moment) => moment,
+            None => self.moment,
+        }
     }
 
     /// The id of the document.
@@ -2378,7 +2439,7 @@ impl StoredMovement {
     /// The movement's recorder at the movement's moment: its document and the organization it is
     /// booked to (for a derived row written for the same document and moment).
     pub fn recorder(&self) -> Recorder {
-        Recorder::new(self.recorder_id, self.org, self.moment)
+        Recorder::new(AnyDocRef(self.recorder_id), self.org, self.moment)
     }
 }
 
@@ -2550,7 +2611,7 @@ impl WriteCtx<'_> {
                 &dims,
                 &signed,
                 moment,
-                &recorder.id,
+                AnyDocRef(recorder.id),
                 source,
             )?;
         }
@@ -2945,7 +3006,15 @@ impl WriteCtx<'_> {
                 dims: super::totals::dims6(&dims),
                 values: negated,
             }));
-            self.note_control_move(&register, &org, &dims, &negated, moment, recorder_id, &src)?;
+            self.note_control_move(
+                &register,
+                &org,
+                &dims,
+                &negated,
+                moment,
+                AnyDocRef(*recorder_id),
+                &src,
+            )?;
         }
         for k in keys {
             self.mark_dirty(k);

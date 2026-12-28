@@ -5,17 +5,24 @@
 //! tool and the first half of a month.
 //!
 //! Each type declares its prefix on its own (`DocumentTypeMeta::number_prefix`), so the check runs
-//! over the assembled application: [`findings`] is run by [`crate::build_app`] (the server does not
-//! start with a repeated prefix) and by the full-set test below. Numbers already assigned keep
+//! over the assembled application: [`findings`] is one of [`crate::start_findings`], so the server
+//! does not start with a repeated prefix, and by the full-set test below. Numbers already assigned keep
 //! their prefixes, because the prefix is read when a new number is assigned.
 
 use std::collections::BTreeMap;
 
+use engine::meta::DocumentTypeMeta;
+
 /// The document types in `app` that share a number prefix, one line per prefix naming every type
 /// (`code` «label»). Types without a prefix (numbers without letters) are ignored.
 pub fn findings(app: &engine::App) -> Vec<String> {
+    repeated(app.document_metas())
+}
+
+/// [`findings`] over the types themselves.
+fn repeated<'a>(types: impl Iterator<Item = &'a DocumentTypeMeta>) -> Vec<String> {
     let mut by_prefix: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for meta in app.document_metas() {
+    for meta in types {
         if meta.number_prefix.is_empty() {
             continue;
         }
@@ -39,6 +46,31 @@ pub fn findings(app: &engine::App) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use engine::meta::DocumentTypeMeta;
+
+    /// The message names the prefix and every type that has it, so the author sees both documents.
+    #[test]
+    fn a_repeated_prefix_names_every_type_that_has_it() {
+        let of = |code: &str, label: &str, prefix: &str| {
+            let mut meta = DocumentTypeMeta::of(code, label, label);
+            meta.number_prefix = prefix.to_string();
+            meta
+        };
+        let types = [
+            of("a.second", "Другий документ", "АА-"),
+            of("a.first", "Перший документ", "АА-"),
+            of("a.other", "Інший документ", "ББ-"),
+            of("a.none", "Без префікса", ""),
+            of("a.none_too", "Теж без префікса", ""),
+        ];
+        assert_eq!(
+            super::repeated(types.iter()),
+            [
+                "префікс номера «АА-» мають кілька видів документів: a.first «Перший документ», a.second «Другий документ»"
+            ]
+        );
+    }
+
     /// Every document type in the full application has its own prefix: the same check as on
     /// assembly ([`crate::build_app`]), listing any repeats.
     #[test]

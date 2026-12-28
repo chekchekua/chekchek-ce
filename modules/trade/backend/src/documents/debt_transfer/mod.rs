@@ -5,7 +5,8 @@
 //!
 //! | role | entry | settlements |
 //! |---|---|---|
-//! | [`DebtTransferRole::Creditor`] | Дт 361 «новий боржник» Кт 361 «первісний боржник» | the debt moves between the contracts with its VAT (`engine::settlements::transfer`) |
+//! | [`DebtTransferRole::Creditor`] | Дт 361 «новий боржник» Кт 361 «первісний боржник» | the debt
+//! moves between the contracts with its VAT (`module_sdk_ledger::settlements::transfer`) |
 //! | [`DebtTransferRole::OriginalDebtor`] | Дт 631 «кредитор» Кт 685 «новий боржник» | our debt to the supplier is settled without money |
 //! | [`DebtTransferRole::NewDebtor`] | Дт 377 «первісний боржник» Кт 685 «кредитор» | — (other settlements) |
 //!
@@ -15,38 +16,32 @@
 //! (`Cap::PartyChange`).
 
 pub mod model;
+mod posting;
 
 pub mod print {
     pub mod debt_transfer_act;
 }
 
-use engine::caps::ChangeBasis;
-use engine::document::Phase;
-use engine::field_states::FieldState;
-use engine::prelude::*;
-use engine::settlements::{Moved, Transfer};
-use engine::typed::{Account, TypedRow};
-use engine::typed::{DocDraft, FromBasis, Remainder, Taken};
-use kernel::Valued;
+use module_sdk_ledger::caps::ChangeBasis;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
 
 use super::codes::{DEBT_TRANSFER, PURCHASE_RECEIPT, SALES_INVOICE};
-use super::common::party_change::{
-    hryvnia_resident, no_advance, other_contract, other_subs, positive, validation_messages,
-    within_debt,
-};
-use super::common::{Deal, SettlementMove, Side, collect, load_deal, settlement_balance};
+use super::common::party_change::{hryvnia_resident, positive, validation_messages};
+use super::common::{Deal, Side, collect, load_deal};
 use super::purchase_receipt::PurchaseReceipt;
 use super::sales_invoice::SalesInvoice;
-use crate::model::accounts::TradeAccounts;
 pub use model::{DebtTransfer, DebtTransferHeader, DebtTransferRole, DebtTransferTotals};
 
 /// The fields of the header.
-const F: <DebtTransferHeader as engine::typed::FieldSet>::Ids = DebtTransferHeader::F;
+const F: <DebtTransferHeader as module_sdk_ledger::typed::FieldSet>::Ids = DebtTransferHeader::F;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(DebtTransferType)
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(module_sdk_ledger::settlements::register::RULES)
         .typed::<DebtTransfer>()
         .based_on::<SalesInvoice>()
         .based_on::<PurchaseReceipt>();
@@ -57,7 +52,7 @@ impl FromBasis<SalesInvoice> for DebtTransfer {
     fn from_basis(
         basis: &DocDraft<SalesInvoice>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -77,7 +72,7 @@ impl FromBasis<PurchaseReceipt> for DebtTransfer {
     fn from_basis(
         basis: &DocDraft<PurchaseReceipt>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -147,7 +142,7 @@ fn deals(ctx: &dyn PostingReads, doc: &Document) -> Result<(Option<Deal>, Option
 impl DocumentType for DebtTransferType {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(DEBT_TRANSFER, "Переведення боргу", "Переведення боргу")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL])
             .moves(&["settlements"])
             .capability(Cap::PartyChange(ChangeBasis::Agreement))
             .number_prefix("ПБ-")
@@ -155,7 +150,9 @@ impl DocumentType for DebtTransferType {
             .based_on(&[SALES_INVOICE, PURCHASE_RECEIPT])
             // The base document only fills in the parties: the transfer moves the balance on the
             // original party's contract.
-            .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+            .capability(module_sdk_ledger::Cap::Basis(
+                module_sdk_ledger::caps::BasisDeal::Fills,
+            ))
             // The transfer moves the debt that the base document left on its date, so it is not
             // dated before that document.
             .base_date(BaseDate::consumes(
@@ -168,7 +165,11 @@ impl DocumentType for DebtTransferType {
             .totals_of::<DebtTransferTotals>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate: a draft without the amount has a zero total
         let amount = doc.header.read(F.amount)?.unwrap_or(Amount::ZERO);
         doc.totals.write(DebtTransferTotals::F.total, amount);
@@ -179,7 +180,7 @@ impl DocumentType for DebtTransferType {
     /// new debtor).
     fn view(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
@@ -209,7 +210,7 @@ impl DocumentType for DebtTransferType {
     /// creditor (ЦКУ ст. 520 ч. 1), and reports all errors at once (1001).
     fn check(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -269,127 +270,6 @@ impl DocumentType for DebtTransferType {
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let role = role(doc)?;
-        let amount = doc.header.read_req(F.amount)?;
-        let content = format!("Переведення боргу, {}", doc.number);
-        let mut set = MovementSet::new();
-        let (old, new) = deals(ctx, doc)?;
-        match (role, old, new) {
-            (DebtTransferRole::Creditor, Some(from), Some(to)) => {
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(from.counterparty),
-                    engine::typed::Ref::new(from.contract),
-                    Side::Customer,
-                )?;
-                let taker = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(to.counterparty),
-                    engine::typed::Ref::new(to.contract),
-                    Side::Customer,
-                )?;
-                let errors: Vec<FieldError> =
-                    within_debt(amount, &before, Side::Customer, F.amount.name())
-                        .into_iter()
-                        .chain(no_advance(&taker, F.new_contract.name()))
-                        .collect();
-                Error::check(errors)?;
-                let acc = TradeAccounts::from_policy(&ctx.policy()?)?;
-                let (entry, movements) = engine::settlements::transfer(
-                    &acc.settlements,
-                    &Transfer {
-                        side: Side::Customer,
-                        moved: Moved::Debt,
-                        from: &from,
-                        to: &to,
-                        amount,
-                        vat: before.debt_vat_share(amount),
-                    },
-                    content,
-                );
-                set.entry(entry);
-                for m in movements {
-                    set.movement(m);
-                }
-            }
-            (DebtTransferRole::OriginalDebtor, Some(creditor), _) => {
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(creditor.counterparty),
-                    engine::typed::Ref::new(creditor.contract),
-                    Side::Supplier,
-                )?;
-                let mut errors: Vec<FieldError> =
-                    within_debt(amount, &before, Side::Supplier, F.amount.name())
-                        .into_iter()
-                        .collect();
-                let new_cp = doc.header.read_req(F.new_counterparty)?;
-                let new_contract = other_contract(
-                    ctx,
-                    new_cp,
-                    doc.header.read(F.new_contract)?,
-                    F.new_contract.name(),
-                    &mut errors,
-                )?;
-                Error::check(errors)?;
-                let acc = TradeAccounts::from_policy(&ctx.policy()?)?;
-                // Our debt to the supplier is settled without money: the new debtor pays it, we owe
-                // the new debtor instead (Інструкція № 291, 685 «за іншими операціями»).
-                let entry = GlEntry::between(
-                    Account::parse(
-                        acc.settlements
-                            .debt(Side::Supplier, creditor.foreign_accounts()),
-                        &ctx.chart()?,
-                    )?,
-                    engine::acc::OTHER_CREDITORS.account(),
-                    amount,
-                )
-                .dr_subs(creditor.parties())
-                .cr_subs(other_subs(new_cp, new_contract))
-                .content(content);
-                SettlementMove::of(&creditor, Side::Supplier)
-                    .sign(-1)
-                    .valued(Valued::in_uah(amount))
-                    .vat(before.debt_vat_share(amount))
-                    .entry(entry)
-                    .post(&mut set);
-            }
-            (DebtTransferRole::NewDebtor, _, _) => {
-                let mut errors = Vec::new();
-                let creditor = doc.header.read_req(F.counterparty)?;
-                let creditor_contract = other_contract(
-                    ctx,
-                    creditor,
-                    doc.header.read(F.contract)?,
-                    F.contract.name(),
-                    &mut errors,
-                )?;
-                let debtor = doc.header.read_req(F.new_counterparty)?;
-                let debtor_contract = other_contract(
-                    ctx,
-                    debtor,
-                    doc.header.read(F.new_contract)?,
-                    F.new_contract.name(),
-                    &mut errors,
-                )?;
-                Error::check(errors)?;
-                // We owe the creditor the debt we took over, and the original debtor owes us
-                // compensation for it (Інструкція № 291: 377, 685 — інші розрахунки).
-                set.entry(
-                    GlEntry::between(
-                        engine::acc::OTHER_DEBTORS.account(),
-                        engine::acc::OTHER_CREDITORS.account(),
-                        amount,
-                    )
-                    .dr_subs(other_subs(debtor, debtor_contract))
-                    .cr_subs(other_subs(creditor, creditor_contract))
-                    .content(content),
-                );
-            }
-            (DebtTransferRole::Creditor | DebtTransferRole::OriginalDebtor, _, _) => {
-                return Err(Error::internal("сторони переведення боргу не прочитано"));
-            }
-        }
-        Ok(set)
+        posting::post(ctx, doc)
     }
 }

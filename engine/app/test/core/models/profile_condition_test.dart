@@ -136,6 +136,11 @@ void main() {
       (shown.single.fields.single.label, shown.single.fields.single.hint),
       ('Ставка групи', ''),
     );
+    // A column that does not apply to the organization is not in the table.
+    final narrow = FieldStates.fromJson({
+      'quarters/*/income': {'visible': false},
+    });
+    expect(narrow.wordedTable(quarters).fields, isEmpty);
     // No wording: the same table is returned.
     expect(
       identical(FieldStates.empty.wordedTable(quarters), quarters),

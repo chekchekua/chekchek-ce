@@ -11,9 +11,11 @@ pub mod fund;
 pub mod hours;
 pub mod staff;
 
-use engine::prelude::*;
-use engine::typed::{ColumnValue, FieldValue};
-use kernel::Exact;
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{ColumnValue, FieldValue};
 use rust_decimal_macros::dec;
 
 /// The value of a cell of a Держстат form as a report shows it: money in thousands of hryvnias with
@@ -41,7 +43,7 @@ impl FieldValue for StatValue {
         FieldMeta::decimal(name, label)
     }
     fn read_value(key: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        Ok(engine::fields::value::opt_decimal(key, v)?.map(|d| StatValue(Exact::new(d))))
+        Ok(value::opt_decimal(key, v)?.map(|d| StatValue(Exact::new(d))))
     }
     fn write_value(&self) -> Value {
         // saturate: the JSON of a plain struct of strings, numbers and ids: serializing it cannot fail
@@ -58,7 +60,7 @@ impl ColumnValue for StatValue {
 /// кількості працівників № 286, додаток, п. 3). Negative sums are not shown (Роз'яснення до 1-ПВ
 /// розд. І п. 7): 0.
 pub fn thousands(a: Amount) -> Decimal {
-    let v = kernel::Rounding::even_digit(a.decimal() / Decimal::ONE_THOUSAND, 1);
+    let v = Rounding::even_digit(a.decimal() / Decimal::ONE_THOUSAND, 1);
     if v.is_sign_negative() { dec!(0) } else { v }
 }
 
@@ -66,9 +68,9 @@ pub fn thousands(a: Amount) -> Decimal {
 /// rounded by the even-digit rule of these forms: «Якщо остання значуща цифра "5", то …
 /// збільшується на одиницю, якщо вона непарна, а парна залишається без змін» (Інструкція зі
 /// статистики кількості працівників № 286, додаток, п. 3). This is not the rule for amounts in the
-/// books (`kernel::Rounding`, half away from zero).
+/// books (`module_sdk_ledger::kernel::Rounding`, half away from zero).
 pub fn even_digit(v: Exact, dp: u32) -> Exact {
-    Exact::new(kernel::Rounding::even_digit(v.decimal(), dp))
+    Exact::new(Rounding::even_digit(v.decimal(), dp))
 }
 
 #[cfg(test)]

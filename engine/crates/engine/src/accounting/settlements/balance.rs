@@ -93,23 +93,30 @@ pub fn settlements_balance(ctx: &ReadCtx<'_>, p: BalanceParams) -> Result<Balanc
     };
     for r in rows {
         let amount = r.amount(f.amount.name())?;
-        // saturate: a row of the register without a side is a key without one
-        let side = r.dim(f.side.name()).unwrap_or_default().to_string();
+        // Every movement of the register has a side: a row without one is damaged, and counted as a
+        // customer it would turn a payable into a receivable.
+        let side = r
+            .dim(f.side.name())
+            .and_then(Side::parse)
+            .ok_or_else(|| Error::internal("рух регістру «settlements» без сторони розрахунків"))?;
         let debt = amount.max_of(Amount::ZERO);
         let advance = (-amount).max_of(Amount::ZERO);
-        if Side::parse(&side) == Some(Side::Supplier) {
-            out.payable += debt;
-            out.advances_issued += advance;
-        } else {
-            out.receivable += debt;
-            out.advances_received += advance;
+        match side {
+            Side::Customer => {
+                out.receivable += debt;
+                out.advances_received += advance;
+            }
+            Side::Supplier => {
+                out.payable += debt;
+                out.advances_issued += advance;
+            }
         }
         out.items.push(BalanceItem {
             counterparty: r.ref_id(f.counterparty)?,
             counterparty_name: names.opt(r.dim(f.counterparty.name())),
             contract: r.ref_id(f.contract)?,
             contract_name: names.opt(r.dim(f.contract.name())),
-            side,
+            side: side.code().to_string(),
             amount,
             cur_amount: CurAmount::new(
                 r.amount(f.cur_amount.name())?,

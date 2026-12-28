@@ -1,0 +1,16 @@
+# The zone `engine.accounting` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+engine/crates/engine/src/accounting/catalogs/mod.rs >100 1
+engine/crates/engine/src/accounting/catalogs/organization.rs >100 1
+engine/crates/engine/src/accounting/catalogs/seed.rs >100 1
+engine/crates/engine/src/accounting/catalogs/seed.rs >200 1
+engine/crates/engine/src/accounting/closing/orchestrator.rs >100 3
+engine/crates/engine/src/accounting/invariants/reports.rs >100 2
+engine/crates/engine/src/accounting/policy.rs >100 1
+engine/crates/engine/src/accounting/reports/base.rs >100 3
+engine/crates/engine/src/accounting/reports/cost_objects.rs >100 1
+engine/crates/engine/src/accounting/sections.rs >100 3
+engine/crates/engine/src/accounting/settlements/invariants.rs >100 2
+engine/crates/engine/src/accounting/stock/valuation.rs >100 1
+engine/crates/engine/src/accounting/tax_profile/status_doc/mod.rs >100 1

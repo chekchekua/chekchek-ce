@@ -28,7 +28,7 @@ use crate::attr::{Item, err};
 /// A parsed `party(…)`.
 #[derive(Clone)]
 pub struct PartyOpt {
-    /// The expression of the role (`::engine::meta::PartyRole::BUYER`, `crate::roles::X`).
+    /// The expression of the role (`__engine::meta::PartyRole::BUYER`, `crate::roles::X`).
     pub role: Option<TokenStream>,
     /// `by = Self::F.<field>, roles = fn`: the role by the value of a field of the header.
     pub by: Option<(Expr, Expr)>,
@@ -144,12 +144,12 @@ impl PartyOpt {
         let flags = self.flags();
         if let Some((by, roles)) = &self.by {
             let via = self.via.as_ref().map(|v| quote! { .via((#v).name()) });
-            return quote! { ::engine::meta::PartyMeta::by_value(#by, #roles) #via #flags };
+            return quote! { __engine::meta::PartyMeta::by_value(#by, #roles) #via #flags };
         }
         match &self.role {
-            Some(r) => quote! { ::engine::meta::PartyMeta::of(#r) #flags },
+            Some(r) => quote! { __engine::meta::PartyMeta::of(#r) #flags },
             None => {
-                quote! { <::engine::meta::PartyMeta as ::core::default::Default>::default() #flags }
+                quote! { <__engine::meta::PartyMeta as ::core::default::Default>::default() #flags }
             }
         }
     }
@@ -166,7 +166,7 @@ fn role_expr(e: &Expr) -> syn::Result<TokenStream> {
     match e {
         Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some() => {
             let i = p.path.get_ident();
-            Ok(quote! { ::engine::meta::PartyRole::#i })
+            Ok(quote! { __engine::meta::PartyRole::#i })
         }
         Expr::Path(_) => Ok(quote! { #e }),
         other => Err(syn::Error::new_spanned(

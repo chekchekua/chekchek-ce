@@ -1,7 +1,7 @@
 //! The money nature of the parts of a payment under a financial contract
-//! ([`engine::ports::PartNatures`]), read by the income and expense books of a ФОП and of a single
-//! tax payer. The finance module, which knows the contract, names both parts, and the money module
-//! writes them as given.
+//! ([`module_sdk_ledger::ports::PartNatures`]), read by the income and expense books of a ФОП and
+//! of a single tax payer. The finance module, which knows the contract, names both parts, and the
+//! money module writes them as given.
 //!
 //! * The principal takes the nature of the operation (the money module's table of operations). But
 //!   a lessee's payment under a finance lease repays a liability for an asset, whose price is never
@@ -10,8 +10,8 @@
 //! * Interest is passive income when received and an expense when paid; the reward of a finance
 //!   lessor follows the variant the program uses ([`LESSOR_REWARD`]).
 
-use engine::cash::MoneyNature;
-use engine::ports::PartNatures;
+use module_sdk_ledger::cash::MoneyNature;
+use module_sdk_ledger::ports::PartNatures;
 
 use super::FinanceOp;
 use crate::model::fin_kind::FinKind;
@@ -43,7 +43,6 @@ const _: () = assert!(matches!(LESSOR_REWARD_VARIANT, 'а' | 'б' | 'в'));
 
 /// The variant the program follows; another choice changes only this letter. The depreciation of the
 /// object is the option `fop.financeLeaseDepreciationStart` of the single tax module.
-/// The letter is the one an accounting expert chose.
 pub(crate) const LESSOR_REWARD_VARIANT: char = 'в';
 
 /// The reward of the lessor of a finance lease the program follows ([`LESSOR_REWARD_VARIANT`]).

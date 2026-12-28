@@ -1,0 +1,45 @@
+# The zone `mod-fop` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/fop/backend/src/calculators/commission_income.rs 2
+modules/fop/backend/src/calculators/fop_income.rs 2
+modules/fop/backend/src/closing/fop_esv_self.rs 3
+modules/fop/backend/src/closing/fop_general_pdfo.rs 5
+modules/fop/backend/src/closing/fop_income_check.rs 2
+modules/fop/backend/src/closing/fop_lease_depreciation.rs 1
+modules/fop/backend/src/closing/fop_military_levy.rs 1
+modules/fop/backend/src/closing/fop_single_tax.rs 2
+modules/fop/backend/src/documents/fop_declaration/fill.rs 2
+modules/fop/backend/src/documents/fop_declaration/print/fop_declaration_form.rs 2
+modules/fop/backend/src/documents/fop_income_entry/mod.rs 1
+modules/fop/backend/src/documents/fop_opening/mod.rs 3
+modules/fop/backend/src/documents/mod.rs 2
+modules/fop/backend/src/extensions/money_receipts.rs 2
+modules/fop/backend/src/extensions/tax_status.rs 5
+modules/fop/backend/src/lib.rs 2
+modules/fop/backend/src/model/rates.rs 1
+modules/fop/backend/src/model/status.rs 2
+modules/fop/backend/src/queries/activity.rs 1
+modules/fop/backend/src/queries/commission_twice.rs 2
+modules/fop/backend/src/queries/declaration.rs 8
+modules/fop/backend/src/queries/esv.rs 1
+modules/fop/backend/src/queries/fixed_month.rs 1
+modules/fop/backend/src/queries/general.rs 1
+modules/fop/backend/src/queries/income.rs 4
+modules/fop/backend/src/queries/limit.rs 2  # growth: update after 0.23.0: written before the rule
+modules/fop/backend/src/queries/opening.rs 2
+modules/fop/backend/src/regforms/common.rs 4
+modules/fop/backend/src/regforms/f0103309.rs 3
+modules/fop/backend/src/regforms/f0103407.rs 1
+modules/fop/backend/src/regforms/j0103509.rs 2
+modules/fop/backend/src/registers/fop_income.rs 6
+modules/fop/backend/src/reports/fop_income_book/mod.rs 3
+modules/fop/backend/src/reports/fop_income_expense_book.rs 2
+modules/fop/backend/src/review/calendar.rs 1
+modules/fop/backend/src/review/income_limit.rs 2
+modules/fop/backend/src/rules/esv_minimum.rs 4
+modules/fop/backend/src/setup/mod.rs 2
+modules/fop/backend/src/setup/wizard.rs 2
+modules/fop/backend/src/usecases/calendar_get.rs 1
+modules/fop/backend/src/usecases/declaration_get.rs 1
+modules/fop/backend/src/usecases/status_get.rs 1

@@ -1,6 +1,10 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import 'package:go_router/go_router.dart';
+
+import '../../../core/menu.dart';
+import '../../../core/routes.dart';
 import '../../../core/format/period.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
@@ -17,7 +21,6 @@ import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../closing/closing_api.dart';
-import '../../sections/sections_provider.dart';
 import '../../bases/first_run_wizard/first_run_wizard.dart';
 import '../dashboard_data.dart';
 import '../dashboard_slots.dart';
@@ -81,6 +84,9 @@ class _Dashboard extends ConsumerWidget {
 
   DashboardKey get _key => (org: _orgId, period: period);
 
+  /// The section whose page the dashboard stands for in the menu.
+  static const _mainSection = 'main';
+
   /// Below this width (inside the gutters), the cards form one column.
   static const double oneColumnBelow = 900;
 
@@ -127,6 +133,26 @@ class _Dashboard extends ConsumerWidget {
     // panels).
     return ActionHost(
       actions: [
+        // «Головне» of the menu opens this page, so the documents, the catalogs
+        // and the processors of the section are reached from here.
+        if (ref
+                .watch(menuAccessProvider)
+                .value
+                ?.section(_mainSection)
+                ?.visible ??
+            false)
+          AppAction(
+            id: 'main-section',
+            label: 'Усе в розділі',
+            icon: Icons.list_alt_outlined,
+            hint:
+                'Документи, довідники, обробки й налаштування розділу '
+                '«Головне»: облікова політика, введення залишків',
+            run: () async {
+              context.go(AppRoutes.section(_mainSection));
+              return null;
+            },
+          ),
         AppAction(
           id: 'refresh',
           label: 'Оновити',

@@ -1,8 +1,8 @@
-//! The driver of the templates (`engine::demo`): `demo.seed` checks the template, its modules and
-//! the year, creates the organization of the template, runs the setup parts, then every seeded
-//! month (its parts in order and the closing of the month), and closes the year at the end. For the
-//! current year it seeds January to the last finished month, closes those months and leaves the
-//! year open.
+//! The driver of the templates (`module_sdk_ledger::demo`): `demo.seed` checks the template, its
+//! modules and the year, creates the organization of the template, runs the setup parts, then every
+//! seeded month (its parts in order and the closing of the month), and closes the year at the end.
+//! For the current year it seeds January to the last finished month, closes those months and leaves
+//! the year open.
 //!
 //! Every part goes through the same RPC methods as the client (`catalog.save`, `doc.new`,
 //! `doc.save`, `payroll.calculate`, `closing.month.close` …), so the demo exercises exactly what a
@@ -14,12 +14,14 @@
 
 pub mod calendar;
 
-use engine::accounting::catalogs::ActivityRow;
-use engine::core_catalogs::OrganizationData;
-use engine::demo::{Cutoff, Demo, DemoState, Slot, Volume};
-use engine::kinds::{Kved, Organization};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::audit::AuditEntity;
+use module_sdk_ledger::core_catalogs::ActivityRow;
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::demo::{Cutoff, Demo, DemoState, Slot, Volume};
+use module_sdk_ledger::kinds::{Kved, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::usecase::Code;
 use serde::{Deserialize, Serialize};
 
 use crate::templates::{self, Template};
@@ -59,7 +61,7 @@ pub struct SeedSummary {
     pub counts: Option<SeedCounts>,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What a volume database holds (a part of the receipt of `demo.seed` / `demo.extend`).
     #[derive(PartialEq, Eq, schemars::JsonSchema)]
     #[schemars(rename = "DemoSeedCounts")]
@@ -71,24 +73,24 @@ engine::receipt! {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// The receipt of `demo.seed` and `demo.extend`: what the call seeded, as the codes, months,
     /// dates and counts that it computed while holding the writer. Counting a database is a scan,
     /// so the response ([`Seeded::summary`]) is built from the receipt, not read again.
     #[derive(PartialEq, Eq)]
     pub struct Seeded {
         pub org: Id,
-        pub template: engine::usecase::Code,
+        pub template: module_sdk_ledger::usecase::Code,
         pub year: i64,
         pub last_month: Period,
         pub year_closed: bool,
         pub documents: i64,
         pub closed_months: i64,
         /// `SMOKE` / `FULL`; `None` with the volume off.
-        pub volume: Option<engine::usecase::Code>,
+        pub volume: Option<module_sdk_ledger::usecase::Code>,
         pub from: Option<Period>,
         /// The cutoff (`YYYY-MM` or `YYYY-MM-DD`).
-        pub through: Option<engine::usecase::Code>,
+        pub through: Option<module_sdk_ledger::usecase::Code>,
         pub cursor: Option<Date>,
         pub complete: Option<bool>,
         pub month_end: Option<bool>,
@@ -346,11 +348,10 @@ fn finish(demo: &mut Demo<'_, '_>) -> Result<Seeded> {
         // saturate: demo database: the generator's own value, not an accounting fact
         .unwrap_or(0);
     let documents = demo.document_count()?;
-    demo.ctx
-        .notify(engine::audit::AuditEntity::System, org, "DEMO");
+    demo.ctx.notify(AuditEntity::System, org, "DEMO");
     Ok(Seeded {
         org,
-        template: engine::usecase::Code::new(demo.template)?,
+        template: Code::new(demo.template)?,
         year: i64::from(year),
         last_month: demo.period(demo.through)?,
         year_closed: demo.whole_year(),
@@ -419,7 +420,7 @@ pub fn begin_volume(
     through: Cutoff,
     labels: bool,
 ) -> Result<Session> {
-    let plan = engine::demo::SeedPlan {
+    let plan = module_sdk_ledger::demo::SeedPlan {
         start: templates::volume_start(template),
         through,
         volume,
@@ -495,11 +496,11 @@ fn session_of(ctx: &ReadCtx<'_>) -> Result<crate::session::Saved> {
             "У базі немає демо-даних з обсягом: продовжити можна лише базу, створену з обсягом «smoke» або «full» (demo.seed {volume})",
         ));
     };
-    if saved.gen_version != engine::demo::GEN_VERSION {
+    if saved.gen_version != module_sdk_ledger::demo::GEN_VERSION {
         return Err(Error::business(format!(
             "Демо-базу створено генератором версії {}, а ця програма має версію {}: продовжити її не можна, створіть демо-базу заново",
             saved.gen_version,
-            engine::demo::GEN_VERSION
+            module_sdk_ledger::demo::GEN_VERSION
         )));
     }
     Ok(saved)
@@ -553,7 +554,7 @@ fn volume_summary(demo: &mut Demo<'_, '_>, complete: bool) -> Result<Seeded> {
     // recompute the fingerprint of every closed month (seconds a year on a full database, after
     // every month of `demo.extend`), and a month that the seeding closed has not changed since.
     let closed_months = i64::try_from(
-        engine::closing::recorded_closed_months(&demo.ctx.read(), &org)?
+        module_sdk_ledger::closing::recorded_closed_months(&demo.ctx.read(), &org)?
             .into_iter()
             .filter(|p| (plan.start.year()..=last.year()).contains(&p.year()))
             .count(),
@@ -574,19 +575,18 @@ fn volume_summary(demo: &mut Demo<'_, '_>, complete: bool) -> Result<Seeded> {
         items: count(demo, "item")?,
         employees: count(demo, "employee")?,
     };
-    demo.ctx
-        .notify(engine::audit::AuditEntity::System, org, "DEMO");
+    demo.ctx.notify(AuditEntity::System, org, "DEMO");
     Ok(Seeded {
         org,
-        template: engine::usecase::Code::new(demo.template)?,
+        template: Code::new(demo.template)?,
         year: i64::from(demo.story_year()),
         last_month: last,
         year_closed: story_closed,
         documents,
         closed_months,
-        volume: Some(engine::usecase::Code::new(plan.volume.code())?),
+        volume: Some(Code::new(plan.volume.code())?),
         from: Some(plan.start),
-        through: Some(engine::usecase::Code::new(plan.through.to_string())?),
+        through: Some(Code::new(plan.through.to_string())?),
         cursor: Some(done),
         complete: Some(complete),
         month_end: Some(month_end),
@@ -610,7 +610,7 @@ fn find_org(ctx: &ReadCtx<'_>, code: &str) -> Result<Option<Id>> {
 pub fn refuse_twice(ctx: &ReadCtx<'_>, code: &str, name: &str) -> Result<()> {
     if find_org(ctx, code)?.is_some() {
         return Err(Error::business(format!(
-            "Демо-дані вже створено: організація {name} є в базі. Щоб створити їх заново, скиньте базу (system.reset {{seedDemo: true}})"
+            "Демо-дані вже створено: організація {name} є в базі. Щоб створити їх заново, скиньте базу: екран входу → «Керування базами»"
         )));
     }
     Ok(())
@@ -641,7 +641,7 @@ pub(crate) fn activities(ctx: &ReadCtx<'_>, codes: &[&str]) -> Result<Vec<Body>>
 
 /// The kinds of activity of an organization card (the table part of `organization.data`).
 pub(crate) const ACTIVITIES: TableId<ActivityRow> = TableId::new(
-    engine::accounting::catalogs::ACTIVITIES,
+    module_sdk_ledger::core_catalogs::ACTIVITIES,
     || "Види діяльності",
 );
 
@@ -658,13 +658,10 @@ pub(crate) fn organization(
     // A database that does not start on 1 January (`templates::Start`) keeps its start date on the
     // card.
     let data = match start {
-        Some(d) => data.set(
-            engine::core_catalogs::OrganizationData::F.accounting_start_date,
-            d,
-        ),
+        Some(d) => data.set(OrganizationData::F.accounting_start_date, d),
         None => data,
     };
     let params = crate::rpc::catalog_save(Organization::CODE, None, name, data)?;
-    let item = engine::demo::call(ctx, "catalog.save", params)?;
-    engine::demo::id_of(&item)
+    let item = module_sdk_ledger::demo::call(ctx, "catalog.save", params)?;
+    module_sdk_ledger::demo::id_of(&item)
 }

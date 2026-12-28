@@ -1,6 +1,7 @@
 //! Catalogs (довідники): generic storage in `pri_core_catalog_items`, validation by metadata and
 //! type-specific hooks.
 
+use crate::platform::meta::derived;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -10,10 +11,15 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::app::App;
 use crate::ctx::{ReadCtx, WriteCtx, now_ts};
 use crate::error::{Error, FieldError, Result};
 use crate::fields::{Fields, Row};
-use crate::meta::CatalogTypeMeta;
+use crate::meta::{CatalogTypeMeta, FieldMeta};
+use crate::platform::events::Event;
+use crate::platform::ext::values;
+use crate::platform::meta::unknown_keys;
+use crate::platform::modules_seen;
 use crate::platform::sql::{self, Sql, SqlParams};
 use crate::platform::verdict::capture;
 use crate::validation;
@@ -165,7 +171,7 @@ pub trait CatalogType: Send + Sync {
 
     /// The item's checks in a phase (the engine does the generic required/format checks).
     /// [`Phase::Edit`]: the warnings of every card the API returns (they never block; `warnings`
-    /// next to `data`); the field checks of the metadata, [`crate::meta::FieldMeta::check`], come
+    /// next to `data`); the field checks of the metadata, [`FieldMeta::check`], come
     /// before them. [`Phase::Commit`]: the rules of `catalog.save`, run once the card fields are
     /// valid. [`Phase::Withdraw`]: before a card gets the deletion mark. Paths are item paths:
     /// `data.<field>`, `name`, `code`. Default: nothing to check.
@@ -177,6 +183,13 @@ pub trait CatalogType: Send + Sync {
         _out: &mut CardChecks,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Whether the field check of the metadata ([`FieldMeta::check`]) does not concern `field` of
+    /// this card: the code of a nonresident counterparty is not a ЄДРПОУ. Default: every check
+    /// concerns every card.
+    fn skips_field_check(&self, _item: &CatalogItem, _field: &str) -> bool {
+        false
     }
 
     /// Item checks that read the history of the books or other objects (the scans of
@@ -359,13 +372,14 @@ pub(crate) fn fill_card(
         [
             crate::platform::meta::derived::MANUAL,
             crate::platform::meta::derived::DERIVED,
+            derived::BASIS,
         ]
         .map(|k| i.data.get(k).cloned())
     };
-    let kept = |i: &CatalogItem, before: &[Option<Value>; 2], what: &str| -> Result<()> {
+    let kept = |i: &CatalogItem, before: &[Option<Value>; 3], what: &str| -> Result<()> {
         if meta.is_some() && marks(i) != *before {
             return Err(Error::Internal(format!(
-                "catalog `{}`: {what} changed the marks of the derived fields (`manualFields`, `derivedValues`)",
+                "catalog `{}`: {what} changed the marks of the derived fields (`manualFields`, `derivedValues`, `basisValues`)",
                 i.catalog_type
             )));
         }
@@ -911,6 +925,109 @@ struct CatalogListQuery {
     indexed: String,
 }
 
+/// The query of the position of an item in a list: the number of list rows before it in the order.
+/// Each sort term is compared with the item's (`me`), without numbering every row. `ph` is the
+/// placeholder of the item.
+fn rows_before_sql(order: &[(String, bool)], ph: &str, where_sql: &str) -> String {
+    let me: Vec<String> = order
+        .iter()
+        .enumerate()
+        .map(|(i, (e, _))| format!("{e} AS k{i}"))
+        .collect();
+    let before: Vec<String> = order
+        .iter()
+        .enumerate()
+        .map(|(i, (e, asc))| {
+            let op = if *asc { "<" } else { ">" };
+            let mut and: Vec<String> = order[..i]
+                .iter()
+                .enumerate()
+                .map(|(j, (ej, _))| format!("{ej} IS me.k{j}"))
+                .collect();
+            and.push(format!("{e} {op} me.k{i}"));
+            format!("({})", and.join(" AND "))
+        })
+        .collect();
+    format!(
+        // sql-text: catalog_list_query composes the conditions from table columns, key generator
+        // texts and the placeholders of its parameters, never from request values; plus its sort
+        // terms and the item's placeholder
+        "SELECT COUNT(*) FROM pri_core_catalog_items, \
+         (SELECT {} FROM pri_core_catalog_items WHERE id = {ph} AND {where_sql}) me \
+         WHERE {where_sql} AND ({})",
+        me.join(", "),
+        before.join(" OR ")
+    )
+}
+
+/// The text typed into the search of a list, for the rank of its matches.
+struct Searched<'s> {
+    /// Trimmed.
+    text: &'s str,
+    /// The code and the name of every object that a `searchBy` reference of the card names.
+    referenced: Vec<Sql>,
+    /// Whether the type has other `searchBy` fields.
+    own_requisites: bool,
+}
+
+impl Searched<'_> {
+    /// Typed text ranks the matches (Enter takes the highlighted row, which is the first):
+    /// - 0: the exact code;
+    /// - 1: the exact name or an exact `searchBy` field (ЄДРПОУ, РНОКПП, ІПН, article);
+    /// - 2: the code or the name starts with the text;
+    /// - 3: the name or another `searchBy` field has every word of the text as a whole word
+    ///   (`uwords`): «Київ» puts the offices of the city (region «М.КИЇВ») above those of the
+    ///   region «КИЇВСЬКА»;
+    /// - 4: another `searchBy` field starts with the text (the name of the КВЕД group);
+    /// - 5: the rest (the text inside).
+    ///
+    /// «34567890» puts the counterparty with that ЄДРПОУ above one whose ІПН merely contains it;
+    /// «Комп'ютерне» puts 62.01 «Комп'ютерне програмування» above the other classes of the group
+    /// «Комп'ютерне програмування, консультування…». Within a rank the requested order
+    /// (`orderBy`) applies.
+    fn rank_sql(&self, p: &mut SqlParams) -> String {
+        let exact = p.push(kernel::search::fold(self.text));
+        let prefix = p.push(kernel::search::like_prefix(self.text));
+        let raw = p.push(self.text.to_string());
+        // The other `searchBy` fields: the lines of the card's searched texts
+        // (`catalog::texts`, folded, one field per line), then the code and name of the
+        // referenced objects.
+        let extra = texts::extra_of_row_sql();
+        let x = extra.sql_text();
+        let (mut any_exact, mut any_words, mut any_starts) = (Vec::new(), Vec::new(), Vec::new());
+        if self.own_requisites {
+            any_exact.push(format!(
+                "instr(char(10) || {x} || char(10), char(10) || {exact} || char(10)) > 0"
+            ));
+            any_words.push(format!("uwordsln({x}, {raw})"));
+            any_starts.push(format!("instr(char(10) || {x}, char(10) || {exact}) > 0"));
+        }
+        for column in &self.referenced {
+            let c = column.sql_text();
+            any_exact.push(format!("{c} = {exact}"));
+            any_words.push(format!("uwords({c}, {raw})"));
+            any_starts.push(format!("{c} LIKE {prefix} ESCAPE '\\'"));
+        }
+        // `<c> … OR <c> …` over the other searched fields, `0` if there are none
+        let any = |terms: Vec<String>| {
+            if terms.is_empty() {
+                "0".to_string()
+            } else {
+                terms.join(" OR ")
+            }
+        };
+        let (any_exact, any_words, any_starts) = (any(any_exact), any(any_words), any(any_starts));
+        format!(
+            "CASE WHEN usearch(code) = {exact} THEN 0 \
+             WHEN usearch(name) = {exact} OR {any_exact} THEN 1 \
+             WHEN usearch(code) LIKE {prefix} ESCAPE '\\' \
+             OR usearch(name) LIKE {prefix} ESCAPE '\\' THEN 2 \
+             WHEN uwords(name, {raw}) OR {any_words} THEN 3 \
+             WHEN {any_starts} THEN 4 ELSE 5 END"
+        )
+    }
+}
+
 pub(crate) const ITEM_COLS: &str = "id, type, code, name, parent_id, is_group, org_id, data, deletion_mark, created_at, updated_at, version, created_by, updated_by, subtype";
 
 pub(crate) fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogItem> {
@@ -1219,53 +1336,28 @@ impl ReadCtx<'_> {
         };
         // The total is counted only up to `TOTAL_PROBE`: a big catalog shows «понад 10 000» instead
         // of counting every card on every call.
-        let total: i64 = self
-            .conn()
-            .prepare_cached(&format!(
-                // sql-text: catalog_list_query composes the conditions from table columns, key
-                // generator texts and the placeholders of `p`, never from request values
-                "SELECT COUNT(*) FROM (SELECT 1 FROM pri_core_catalog_items{count_indexed} WHERE {where_sql} LIMIT {})",
-                sql::int(crate::usecase::TOTAL_PROBE)
-            ))?
-            .query_row(&refs[..where_params], |r| r.get(0))?;
+        let count = || -> Result<i64> {
+            Ok(self
+                .conn()
+                .prepare_cached(&format!(
+                    // sql-text: catalog_list_query composes the conditions from table columns, key
+                    // generator texts and the placeholders of `p`, never from request values
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM pri_core_catalog_items{count_indexed} WHERE {where_sql} LIMIT {})",
+                    sql::int(crate::usecase::TOTAL_PROBE)
+                ))?
+                .query_row(&refs[..where_params], |r| r.get(0))?)
+        };
+        // Known before the page only where the page is placed by it.
+        let mut counted = None;
         let offset = match around {
             // saturate: an optional parameter: from the first row
             None => filter.offset.unwrap_or(0).max(0),
             Some(ph) => {
-                // The item's position is the number of list rows before it in the order: each sort
-                // term is compared with the item's (`me`), without numbering every row.
-                let me: Vec<String> = order
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (e, _))| format!("{e} AS k{i}"))
-                    .collect();
-                let before: Vec<String> = order
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (e, asc))| {
-                        let op = if *asc { "<" } else { ">" };
-                        let mut and: Vec<String> = order[..i]
-                            .iter()
-                            .enumerate()
-                            .map(|(j, (ej, _))| format!("{ej} IS me.k{j}"))
-                            .collect();
-                        and.push(format!("{e} {op} me.k{i}"));
-                        format!("({})", and.join(" AND "))
-                    })
-                    .collect();
                 let before_count: i64 = self
                     .conn()
-                    .prepare_cached(&format!(
-                        // sql-text: catalog_list_query composes the conditions from table columns,
-                        // key generator texts and the placeholders of `p`, never from request
-                        // values; plus its sort terms and the item's placeholder
-                        "SELECT COUNT(*) FROM pri_core_catalog_items, \
-                         (SELECT {} FROM pri_core_catalog_items WHERE id = {ph} AND {where_sql}) me \
-                         WHERE {where_sql} AND ({})",
-                        me.join(", "),
-                        before.join(" OR ")
-                    ))?
+                    .prepare_cached(&rows_before_sql(&order, &ph, &where_sql))?
                     .query_row(refs.as_slice(), |r| r.get(0))?;
+                let total = *counted.insert(count()?);
                 // The last page ends at the end of a list counted exactly.
                 let last = if total < crate::usecase::TOTAL_PROBE {
                     total - limit
@@ -1287,6 +1379,18 @@ impl ReadCtx<'_> {
         ))?;
         let rows = stmt.query_map(&refs[..select_params], row_to_item)?;
         let items: Vec<CatalogItem> = rows.collect::<rusqlite::Result<_>>()?;
+        let total = match counted {
+            Some(total) => total,
+            // A page that is not full ends the list, so the list is as long as the rows before the
+            // page and the page itself: the small catalogs a draft takes its defaults from are not
+            // read a second time to be counted. An empty page past the start may lie beyond the end.
+            None => match i64::try_from(items.len()) {
+                Ok(shown) if shown < limit && (shown > 0 || offset == 0) => {
+                    (offset + shown).min(crate::usecase::TOTAL_PROBE)
+                }
+                _ => count()?,
+            },
+        };
         Ok((items, total))
     }
 
@@ -1301,80 +1405,15 @@ impl ReadCtx<'_> {
             let ph = p.push(o);
             conds.push(format!("org_id = {ph}"));
         }
-        // For the ranking below: the trimmed search text, the columns of the `searchBy` references
-        // (their code and name) and whether the type has other `searchBy` fields.
-        let mut searched: Option<(String, Vec<String>, bool)> = None;
-        if let Some(s) = filter
+        let searched = match filter
             .search
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            // «Введення за рядком» searches the name, the code and the `searchBy` fields (ЄДРПОУ,
-            // article, IBAN…), not the item's whole JSON, where the text would also match reference
-            // ids and service fields. Case and the kind of apostrophe do not matter
-            // (`kernel::search`). Every word of the text must be found, each in any of the searched
-            // texts: «м. Києві» finds «ГУ ДПС У М.КИЄВІ», which is written without the space. The
-            // search uses the indexes of the cards' searched texts (`catalog::texts`): a word of 3
-            // or more characters matches anywhere in them («банк» finds «ПриватБанк», as in
-            // BAS/1С), a word of 1–2 characters only at the start of a word. Matches are read by an
-            // index, not by reading every card of the type. A type without metadata (no catalog of
-            // the application) searches its code and name.
-            let refs = match meta {
-                Some(m) => texts::referenced_requisites(m),
-                None => Vec::new(),
-            };
-            let mut ref_keys = Vec::new();
-            for (field, target) in &refs {
-                let key = self
-                    .app()
-                    .card_field_key(&filter.catalog_type, field)
-                    .ok_or_else(|| {
-                        Error::internal(format!(
-                            "довідник «{}»: поле пошуку «{field}» — посилання, що не є ключем картки",
-                            filter.catalog_type
-                        ))
-                    })?;
-                ref_keys.push((key, *target));
-            }
-            for word in kernel::search::words(s) {
-                let Some(own) = texts::cards_with_sql(word, None, Some(&ph), &mut p) else {
-                    continue;
-                };
-                let mut found = vec![own];
-                // A reference of `searchBy` (the currency of a bank account): the cards of its
-                // catalog that have the word, then the cards that name them, by the key.
-                for (key, target) in &ref_keys {
-                    let target = p.push((*target).to_string());
-                    if let Some(named) = texts::cards_with_sql(word, None, Some(&target), &mut p) {
-                        found.push(crate::sql!(
-                            "SELECT id FROM pri_core_catalog_items INDEXED BY {} WHERE {} AND {} IN ({})",
-                            sql::card_key_index(key).sql_text(),
-                            sql::card_key_condition(key).sql_text(),
-                            sql::card_key_expr(key).sql_text(),
-                            named.sql_text()
-                        ));
-                    }
-                }
-                conds.push(format!(
-                    "id IN ({})",
-                    Sql::join(found, " UNION ").sql_text()
-                ));
-            }
-            let mut columns = Vec::new();
-            for (key, _) in &ref_keys {
-                // The code and the name of the element it names (`USD`), for the rank.
-                for column in ["code", "name"] {
-                    columns.push(format!(
-                        "COALESCE((SELECT usearch(r.{column}) FROM pri_core_catalog_items r \
-                         WHERE r.id = {}), '')",
-                        sql::card_key_value_of_row(key).sql_text()
-                    ));
-                }
-            }
-            let own = meta.is_some_and(|m| texts::own_requisites(m).next().is_some());
-            searched = Some((s.to_string(), columns, own));
-        }
+            Some(typed) => Some(self.search_conditions(filter, typed, &ph, &mut p, &mut conds)?),
+            None => None,
+        };
         if let Some(parent) = filter.parent {
             let ph = p.push(parent);
             conds.push(format!("parent_id = {ph}"));
@@ -1392,65 +1431,7 @@ impl ReadCtx<'_> {
         if let Some(g) = filter.is_group {
             conds.push(format!("is_group = {}", i64::from(g)));
         }
-        let data_field = |param: &str, name: &str| -> Result<&crate::meta::FieldMeta> {
-            meta.and_then(|m| m.fields.iter().find(|f| f.name == name))
-                .ok_or_else(|| {
-                    Error::field(
-                        param,
-                        format!(
-                            "Довідник «{}» не має реквізиту «{name}»",
-                            // saturate: a catalog without metadata is named by its code in the message
-                            meta.map_or(filter.catalog_type.as_str(), |m| m.label.as_str())
-                        ),
-                    )
-                })
-        };
-        // «One of» and «none of» on data fields work only on the cards' search keys (form A): the
-        // key texts let the planner use its index, while a non-key field would require reading the
-        // data of every card of the type. A card that never wrote the field reads as its default
-        // (`data_defaults`), so blank cards are then included in the list.
-        for (negate, map) in [(false, &filter.data_in), (true, &filter.data_not_in)] {
-            for (name, values) in map {
-                data_field("dataIn", name)?;
-                let key = self
-                    .app()
-                    .card_field_key(&filter.catalog_type, name)
-                    .ok_or_else(|| {
-                        Error::field(
-                            "dataIn",
-                            format!("За полем «{name}» відбір недоступний: поле не індексоване"),
-                        )
-                    })?;
-                if values.is_empty() {
-                    conds.push(if negate { "1" } else { "0" }.to_string());
-                    continue;
-                }
-                let blank = filter
-                    .data_defaults
-                    .get(name)
-                    .is_some_and(|d| values.contains(d));
-                let expr = sql::card_key_expr(key);
-                let e = expr.sql_text();
-                let cond = p.json_in(e, values, negate);
-                conds.push(match (negate, blank) {
-                    // A filled value: the rows of the partial index (its condition, as a text).
-                    (false, false) => {
-                        if indexed.is_empty() {
-                            indexed =
-                                format!(" INDEXED BY {}", sql::card_key_index(key).sql_text());
-                        }
-                        format!("{} AND {cond}", sql::card_key_condition(key).sql_text())
-                    }
-                    (false, true) => format!(
-                        "{} AND ({cond} OR {e} IS NULL)",
-                        sql::card_key_types(key).sql_text()
-                    ),
-                    // `cond` keeps blank values (`IS NULL OR NOT IN`)
-                    (true, false) => cond,
-                    (true, true) => format!("({e} IS NOT NULL AND {cond})"),
-                });
-            }
-        }
+        self.data_conditions(filter, &mut p, &mut conds, &mut indexed)?;
         if let Some(ids) = &filter.ids {
             conds.push(p.ids_in("id", ids, false));
         }
@@ -1459,112 +1440,13 @@ impl ReadCtx<'_> {
         }
         let where_sql = conds.join(" AND ");
         let where_params = p.values.len();
-        // saturate: the parameter is optional, so the order is ascending unless requested otherwise
-        let ascending = filter.ascending.unwrap_or(true);
-        // The sort terms, `(expression, ascending)`: groups first (as in 1C), then the requested
-        // key, with ties broken by name and id.
+
+        let key = self.list_order(filter, &mut p)?;
+        // The sort terms, `(expression, ascending)`: the rank of the search, groups first (as in
+        // 1C), then the requested key, with ties broken by name and id.
         let mut order: Vec<(String, bool)> = Vec::new();
-        let key: Vec<(String, bool)> = match filter.order_by.as_deref().map(str::trim) {
-            None | Some("") | Some("name") => vec![("name_key".into(), ascending)],
-            Some("code") => vec![
-                ("(code = '')".into(), true),
-                ("ukey(code)".into(), ascending),
-            ],
-            Some(name) => {
-                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    return Err(Error::field(
-                        "orderBy",
-                        format!("Некоректне ім'я поля для сортування «{name}»"),
-                    ));
-                }
-                let f = data_field("orderBy", name)?;
-                // The server sorts a list by any of its columns (`summary`, the columns of the
-                // client's list; «таблиці сортуються» covers every card of the list, not just the
-                // loaded page) and by a card key: the field value comes from the key generator over
-                // the list's cards (as the journal sorts by its sum).
-                let sortable = f.summary
-                    || self
-                        .app()
-                        .card_field_key(&filter.catalog_type, name)
-                        .is_some();
-                if !sortable {
-                    return Err(Error::field(
-                        "orderBy",
-                        format!(
-                            "За полем «{}» сортування недоступне: це не стовпець списку",
-                            f.label
-                        ),
-                    ));
-                }
-                let Some(value) = sql::card_field_of_row(name) else {
-                    return Err(Error::field(
-                        "orderBy",
-                        format!("Некоректне ім'я поля для сортування «{name}»"),
-                    ));
-                };
-                p.order_by_key(value, f, ascending)
-            }
-        };
-        // Typed text ranks the matches (Enter takes the highlighted row, which is the first):
-        // - 0: the exact code;
-        // - 1: the exact name or an exact `searchBy` field (ЄДРПОУ, РНОКПП, ІПН, article);
-        // - 2: the code or the name starts with the text;
-        // - 3: the name or another `searchBy` field has every word of the text as a whole word
-        //   (`uwords`): «Київ» puts the offices of the city (region «М.КИЇВ») above those of the
-        //   region «КИЇВСЬКА»;
-        // - 4: another `searchBy` field starts with the text (the name of the КВЕД group);
-        // - 5: the rest (the text inside).
-        // «34567890» puts the counterparty with that ЄДРПОУ above one whose ІПН merely contains it;
-        // «Комп'ютерне» puts 62.01 «Комп'ютерне програмування» above the other classes of the group
-        // «Комп'ютерне програмування, консультування…». Within a rank the requested order
-        // (`orderBy`) applies.
-        let rank = match &searched {
-            None => String::new(),
-            Some((text, columns, own)) => {
-                let exact = p.push(kernel::search::fold(text));
-                let prefix = p.push(kernel::search::like_prefix(text));
-                let raw = p.push(text.clone());
-                // The other `searchBy` fields: the lines of the card's searched texts
-                // (`catalog::texts`, folded, one field per line), then the code and name of the
-                // referenced objects.
-                let extra = texts::extra_of_row_sql();
-                let x = extra.sql_text();
-                let (mut any_exact, mut any_words, mut any_starts) =
-                    (Vec::new(), Vec::new(), Vec::new());
-                if *own {
-                    any_exact.push(format!(
-                        "instr(char(10) || {x} || char(10), char(10) || {exact} || char(10)) > 0"
-                    ));
-                    any_words.push(format!("uwordsln({x}, {raw})"));
-                    any_starts.push(format!("instr(char(10) || {x}, char(10) || {exact}) > 0"));
-                }
-                for c in columns {
-                    any_exact.push(format!("{c} = {exact}"));
-                    any_words.push(format!("uwords({c}, {raw})"));
-                    any_starts.push(format!("{c} LIKE {prefix} ESCAPE '\\'"));
-                }
-                // `<c> … OR <c> …` over the other searched fields, `0` if there are none
-                let any = |terms: Vec<String>| {
-                    if terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        terms.join(" OR ")
-                    }
-                };
-                let (any_exact, any_words, any_starts) =
-                    (any(any_exact), any(any_words), any(any_starts));
-                format!(
-                    "CASE WHEN usearch(code) = {exact} THEN 0 \
-                     WHEN usearch(name) = {exact} OR {any_exact} THEN 1 \
-                     WHEN usearch(code) LIKE {prefix} ESCAPE '\\' \
-                     OR usearch(name) LIKE {prefix} ESCAPE '\\' THEN 2 \
-                     WHEN uwords(name, {raw}) OR {any_words} THEN 3 \
-                     WHEN {any_starts} THEN 4 ELSE 5 END"
-                )
-            }
-        };
-        if !rank.is_empty() {
-            order.push((rank, true));
+        if let Some(searched) = &searched {
+            order.push((searched.rank_sql(&mut p), true));
         }
         order.push(("is_group".into(), false));
         order.extend(key);
@@ -1594,6 +1476,209 @@ impl ReadCtx<'_> {
             select_params,
             around,
             indexed,
+        })
+    }
+
+    /// Adds the conditions of the text `typed` («введення за рядком»); `of_type` is the placeholder
+    /// of the catalog type. Returns what the rank of the matches reads.
+    fn search_conditions<'s>(
+        &self,
+        filter: &CatalogFilter,
+        typed: &'s str,
+        of_type: &str,
+        p: &mut SqlParams,
+        conds: &mut Vec<String>,
+    ) -> Result<Searched<'s>> {
+        let meta = self.app().catalog_meta(&filter.catalog_type);
+        // «Введення за рядком» searches the name, the code and the `searchBy` fields (ЄДРПОУ,
+        // article, IBAN…), not the item's whole JSON, where the text would also match reference
+        // ids and service fields. Case and the kind of apostrophe do not matter
+        // (`kernel::search`). Every word of the text must be found, each in any of the searched
+        // texts: «м. Києві» finds «ГУ ДПС У М.КИЄВІ», which is written without the space. The
+        // search uses the indexes of the cards' searched texts (`catalog::texts`): a word of 3
+        // or more characters matches anywhere in them («банк» finds «ПриватБанк», as in
+        // BAS/1С), a word of 1–2 characters only at the start of a word. Matches are read by an
+        // index, not by reading every card of the type. A type without metadata (no catalog of
+        // the application) searches its code and name.
+        let refs = match meta {
+            Some(m) => texts::referenced_requisites(m),
+            None => Vec::new(),
+        };
+        let mut ref_keys = Vec::new();
+        for (field, target) in &refs {
+            let key = self
+                .app()
+                .card_field_key(&filter.catalog_type, field)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "довідник «{}»: поле пошуку «{field}» — посилання, що не є ключем картки",
+                        filter.catalog_type
+                    ))
+                })?;
+            ref_keys.push((key, *target));
+        }
+        for word in kernel::search::words(typed) {
+            let Some(own) = texts::cards_with_sql(word, None, Some(of_type), p) else {
+                continue;
+            };
+            let mut found = vec![own];
+            // A reference of `searchBy` (the currency of a bank account): the cards of its
+            // catalog that have the word, then the cards that name them, by the key.
+            for (key, target) in &ref_keys {
+                let target = p.push((*target).to_string());
+                if let Some(named) = texts::cards_with_sql(word, None, Some(&target), p) {
+                    found.push(crate::sql!(
+                        "SELECT id FROM pri_core_catalog_items INDEXED BY {} WHERE {} AND {} IN ({})",
+                        sql::card_key_index(key).sql_text(),
+                        sql::card_key_condition(key).sql_text(),
+                        sql::card_key_expr(key).sql_text(),
+                        named.sql_text()
+                    ));
+                }
+            }
+            conds.push(format!(
+                "id IN ({})",
+                Sql::join(found, " UNION ").sql_text()
+            ));
+        }
+        let mut columns = Vec::new();
+        for (key, _) in &ref_keys {
+            // The code and the name of the element it names (`USD`), for the rank.
+            for column in ["code", "name"] {
+                columns.push(crate::sql!(
+                    "COALESCE((SELECT usearch(r.{column}) FROM pri_core_catalog_items r \
+                     WHERE r.id = {}), '')",
+                    sql::card_key_value_of_row(key).sql_text()
+                ));
+            }
+        }
+
+        Ok(Searched {
+            text: typed,
+            referenced: columns,
+            own_requisites: meta.is_some_and(|m| texts::own_requisites(m).next().is_some()),
+        })
+    }
+
+    /// The field `name` of the catalog of the filter; the param that names a missing one is refused.
+    fn data_field(&self, filter: &CatalogFilter, param: &str, name: &str) -> Result<&FieldMeta> {
+        let meta = self.app().catalog_meta(&filter.catalog_type);
+        meta.and_then(|m| m.fields.iter().find(|f| f.name == name))
+            .ok_or_else(|| {
+                Error::field(
+                    param,
+                    format!(
+                        "Довідник «{}» не має реквізиту «{name}»",
+                        // saturate: a catalog without metadata is named by its code in the message
+                        meta.map_or(filter.catalog_type.as_str(), |m| m.label.as_str())
+                    ),
+                )
+            })
+    }
+
+    /// Adds the conditions «one of» and «none of» on data fields; `indexed` gets the index of the
+    /// first «one of».
+    ///
+    /// «One of» and «none of» on data fields work only on the cards' search keys (form A): the
+    /// key texts let the planner use its index, while a non-key field would require reading the
+    /// data of every card of the type. A card that never wrote the field reads as its default
+    /// (`data_defaults`), so blank cards are then included in the list.
+    fn data_conditions(
+        &self,
+        filter: &CatalogFilter,
+        p: &mut SqlParams,
+        conds: &mut Vec<String>,
+        indexed: &mut String,
+    ) -> Result<()> {
+        for (negate, map) in [(false, &filter.data_in), (true, &filter.data_not_in)] {
+            for (name, values) in map {
+                self.data_field(filter, "dataIn", name)?;
+                let key = self
+                    .app()
+                    .card_field_key(&filter.catalog_type, name)
+                    .ok_or_else(|| {
+                        Error::field(
+                            "dataIn",
+                            format!("За полем «{name}» відбір недоступний: поле не індексоване"),
+                        )
+                    })?;
+                if values.is_empty() {
+                    conds.push(if negate { "1" } else { "0" }.to_string());
+                    continue;
+                }
+                let blank = filter
+                    .data_defaults
+                    .get(name)
+                    .is_some_and(|d| values.contains(d));
+                let expr = sql::card_key_expr(key);
+                let e = expr.sql_text();
+                let cond = p.json_in(e, values, negate);
+                conds.push(match (negate, blank) {
+                    // A filled value: the rows of the partial index (its condition, as a text).
+                    (false, false) => {
+                        if indexed.is_empty() {
+                            *indexed =
+                                format!(" INDEXED BY {}", sql::card_key_index(key).sql_text());
+                        }
+                        format!("{} AND {cond}", sql::card_key_condition(key).sql_text())
+                    }
+                    (false, true) => format!(
+                        "{} AND ({cond} OR {e} IS NULL)",
+                        sql::card_key_types(key).sql_text()
+                    ),
+                    // `cond` keeps blank values (`IS NULL OR NOT IN`)
+                    (true, false) => cond,
+                    (true, true) => format!("({e} IS NOT NULL AND {cond})"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The sort terms of the requested order (`orderBy`), `(expression, ascending)`.
+    fn list_order(&self, filter: &CatalogFilter, p: &mut SqlParams) -> Result<Vec<(String, bool)>> {
+        // saturate: the parameter is optional, so the order is ascending unless requested otherwise
+        let ascending = filter.ascending.unwrap_or(true);
+        Ok(match filter.order_by.as_deref().map(str::trim) {
+            None | Some("") | Some("name") => vec![("name_key".into(), ascending)],
+            Some("code") => vec![
+                ("(code = '')".into(), true),
+                ("ukey(code)".into(), ascending),
+            ],
+            Some(name) => {
+                if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(Error::field(
+                        "orderBy",
+                        format!("Некоректне ім'я поля для сортування «{name}»"),
+                    ));
+                }
+                let f = self.data_field(filter, "orderBy", name)?;
+                // The server sorts a list by any of its columns (`summary`, the columns of the
+                // client's list; «таблиці сортуються» covers every card of the list, not just the
+                // loaded page) and by a card key: the field value comes from the key generator over
+                // the list's cards (as the journal sorts by its sum).
+                let sortable = f.summary
+                    || self
+                        .app()
+                        .card_field_key(&filter.catalog_type, name)
+                        .is_some();
+                if !sortable {
+                    return Err(Error::field(
+                        "orderBy",
+                        format!(
+                            "За полем «{}» сортування недоступне: це не стовпець списку",
+                            f.label
+                        ),
+                    ));
+                }
+                let Some(value) = sql::card_field_of_row(name) else {
+                    return Err(Error::field(
+                        "orderBy",
+                        format!("Некоректне ім'я поля для сортування «{name}»"),
+                    ));
+                };
+                p.order_by_key(value, f, ascending)
+            }
         })
     }
 
@@ -1698,7 +1783,7 @@ impl ReadCtx<'_> {
     }
 
     /// Adds `key$` display values for reference fields of an object according to metadata.
-    pub fn enrich_row(&self, fields: &[crate::meta::FieldMeta], row: &mut Row) -> Result<()> {
+    pub fn enrich_row(&self, fields: &[FieldMeta], row: &mut Row) -> Result<()> {
         validation::enrich(self, fields, row)
     }
 
@@ -1730,6 +1815,10 @@ impl ReadCtx<'_> {
             }
         }
         if let Ok(ty) = self.app().catalog_type(&item.catalog_type) {
+            out.retain(|w| {
+                let field = w.field.strip_prefix("data.");
+                !field.is_some_and(|f| ty.skips_field_check(item, f))
+            });
             out.extend(check_card_edit(self, ty, item)?);
         }
         for hook in self.app().catalog_warning_hooks(&item.catalog_type) {
@@ -1773,6 +1862,7 @@ impl ReadCtx<'_> {
     fn item_json(&self, item: &CatalogItem, mut data: Row) -> Result<Value> {
         if let Some(meta) = self.app().catalog_meta(&item.catalog_type) {
             self.enrich_row(&meta.fields, &mut data)?;
+            values::enrich_card(self, &item.catalog_type, &mut data)?;
             for t in &meta.tables {
                 if let Some(Value::Array(rows)) = data.get_mut(&t.name) {
                     for row in rows.iter_mut() {
@@ -1878,6 +1968,25 @@ impl Names<'_> {
             Some(i) => self.get(i),
             None => NOT_SPECIFIED.to_string(),
         }
+    }
+
+    /// The unit in which the object of a side's subconto is counted: that of the first one whose
+    /// catalog has a field of units (an item). An object that cannot be read has no unit, as it
+    /// has no name.
+    pub fn unit_of(&self, subs: &[Option<String>; 3]) -> Option<String> {
+        subs.iter().flatten().find_map(|id| {
+            // A value that is not a reference to a card (a code of a list) has no unit.
+            let Ok(id) = Id::parse(id) else {
+                return None;
+            };
+            let item = self.ctx.catalog_item_opt(&id).ok()??;
+            let meta = self.ctx.app().catalog_meta(&item.catalog_type)?;
+            let field = meta
+                .fields
+                .iter()
+                .find(|f| f.ref_type.as_deref() == Some("unit"))?;
+            Some(self.get(item.data.get(&field.name)?.as_str()?))
+        })
     }
 }
 
@@ -2290,14 +2399,13 @@ impl WriteCtx<'_> {
                 "data",
             ));
         }
-        for e in choice_errors.into_iter().chain(states) {
-            if !card.iter().any(|g| g.field == e.field) {
-                card.push(e);
-            }
-        }
+        add_new_fields(&mut card, choice_errors.into_iter().chain(states));
         Ok(card)
     }
 
+    /// Saves a card (`catalog.save`, or the restore of the version `restored_from`): builds it from
+    /// the input, links and fills it, checks everything, reports all the field errors at once (code
+    /// 1001) and writes the card with its version.
     fn save_catalog_item_from(
         &mut self,
         catalog_type: &str,
@@ -2316,6 +2424,63 @@ impl WriteCtx<'_> {
             })?
             .clone();
         let ty = app.catalog_type(catalog_type)?;
+        let existing = self.stored_card(catalog_type, &input)?;
+        let existing = existing.as_ref();
+        let (mut item, mut errors) =
+            self.card_from_input(&meta, input, existing, restored_from.is_some())?;
+
+        let link_refusal = self.link_card(ty, &meta, &mut item)?;
+        // The name comes from the object of the type's filling link (`nameFillFrom`): an employee's
+        // full name is that of the chosen individual. The name is read-only on the form while an
+        // individual is chosen (`fieldStates.name`), so the save writes it, even for a client
+        // without the screen. Without a link the name is typed. A bracketed note on the record
+        // stays («… (сумісництво)»): it distinguishes the records of one individual in one
+        // organization, since all of them point to the same individual.
+        if !item.is_group
+            && let Some((_, name)) = linked_name(&self.read(), &meta, &item.data)?
+        {
+            item.name = with_record_note(name, &item.name);
+        }
+
+        // The save's checks only read, so the read-only windows of the extension hooks (`fill`,
+        // `check(Commit)`) share one `query_only` switch up to the first write below
+        // (`crate::posting::ReadOnlyPhase`).
+        let checks = crate::posting::ReadOnlyPhase::begin(self.conn());
+        let fill_refusal = self.fill_for_save(ty, &mut item)?;
+        header_errors(app, &meta, &item, existing, &mut errors);
+        self.parent_errors(&meta, &item, &mut errors)?;
+        self.value_errors(&meta, &mut item, &fill_refusal, &mut errors)?;
+        let choice_errors = self.choice_errors(&item, &errors)?;
+        self.settle_code(&mut item, &mut errors)?;
+
+        // The link, fill and generic check messages, one per field; the fill's come before the
+        // generic one, because the type's rule names the value more precisely (a personnel number
+        // another employee has, not «the code is used»).
+        let mut refused = link_refusal;
+        add_new_fields(&mut refused, fill_refusal.into_iter().chain(errors));
+        let card = self.type_errors(ty, &meta, &item, existing, &refused, choice_errors)?;
+        if !refused.is_empty() || !card.is_empty() {
+            return Err(crate::posting::with_type_errors(
+                Error::Validation { messages: refused },
+                Err(Error::Validation { messages: card }),
+            ));
+        }
+
+        checks.lower()?;
+        drop(checks);
+        if let Some(stored) = existing {
+            self.keep_absent_fields(&meta, stored, &mut item)?;
+        }
+        self.write_card(existing, item, restored_from)
+    }
+
+    /// The stored card the input changes (`None` for a new one). A card of another catalog and a
+    /// stale version of the form (1005) are refused.
+    fn stored_card(
+        &self,
+        catalog_type: &str,
+        input: &CatalogItemInput,
+    ) -> Result<Option<CatalogItem>> {
         let existing = match &input.id {
             Some(id) => self.catalog_item_opt(id)?,
             None => None,
@@ -2333,13 +2498,30 @@ impl WriteCtx<'_> {
         {
             return Err(self.catalog_conflict(e, expected)?);
         }
-        let mut item = existing.clone().unwrap_or_else(|| {
-            let mut i = CatalogItem::new(catalog_type, "");
-            if let Some(id) = input.id {
-                i.id = id;
+
+        Ok(existing)
+    }
+
+    /// The card as the input asks for it: the stored one (or a new one) with the values sent and the
+    /// defaults of the metadata. The errors are the keys of the data that are no fields of the card.
+    fn card_from_input(
+        &self,
+        meta: &CatalogTypeMeta,
+        input: CatalogItemInput,
+        existing: Option<&CatalogItem>,
+        restored: bool,
+    ) -> Result<(CatalogItem, Vec<FieldError>)> {
+        let mut item = match existing {
+            Some(stored) => stored.clone(),
+            None => {
+                let mut new = CatalogItem::new(&meta.code, "");
+                if let Some(id) = input.id {
+                    new.id = id;
+                }
+                new
             }
-            i
-        });
+        };
+
         if let Some(code) = input.code {
             item.code = code.trim().to_string();
         }
@@ -2355,38 +2537,35 @@ impl WriteCtx<'_> {
         if let Some(subtype) = input.subtype {
             let subtype = subtype.trim().to_string();
             item.subtype = (!subtype.is_empty()).then_some(subtype);
-            if item.subtype.is_some()
-                && !self
-                    .app()
-                    .catalog_meta(catalog_type)
-                    .is_some_and(|m| m.subtyped)
-            {
+            if item.subtype.is_some() && !meta.subtyped {
                 return Err(Error::field(
                     "subtype",
                     "Вид усередині довідника мають лише об'єкти аналітики",
                 ));
             }
         }
+
         // Strict input: a data key that is not a field of the card (of its type or of a registered
         // extension) is rejected along with the card's other errors. Unknown keys that the stored
         // card already holds with the same value are dropped (a card saved by an earlier program
         // version), as are all unknown keys of a restored version (`crate::meta::unknown_keys`).
-        let mut unknown = Vec::new();
+        let mut errors = Vec::new();
         if let Some(mut data) = input.data {
             strip_display(&mut data);
-            let stored = existing.as_ref().map(|e| &e.data);
-            if restored_from.is_some() || stored.is_some() {
-                crate::meta::unknown_keys::drop_catalog_keys(
-                    &meta,
-                    &mut data,
-                    stored.filter(|_| restored_from.is_none()),
-                );
+            let stored = existing.map(|e| &e.data);
+            if restored || stored.is_some() {
+                unknown_keys::drop_catalog_keys(meta, &mut data, stored.filter(|_| !restored));
             }
-            unknown = crate::meta::unknown_keys::catalog_errors(&meta, &data);
+            errors = unknown_keys::catalog_errors(meta, &data);
+            // The values of the external services. A restored version keeps those it was saved with.
+            if !restored {
+                errors.extend(values::check_card(&self.read(), meta, &mut data, stored)?);
+            }
             // The parts and the presentation of the composite fields (engine::typed::composite).
-            crate::platform::typed::composite::normalize_row(app, &meta.fields, &mut data)?;
+            crate::platform::typed::composite::normalize_row(self.app(), &meta.fields, &mut data)?;
             item.data = data;
         }
+
         if existing.is_none() || !item.is_group {
             // Metadata defaults for fields the caller did not send, on an update too (a constant
             // default is declared in the metadata, not filled by the type «when blank»).
@@ -2399,146 +2578,153 @@ impl WriteCtx<'_> {
             }
         }
 
-        // The card the item must reference (`CatalogType::linked_card`) is linked or created before
-        // the checks, so that they see it (an employee's individual and the full name below). If
-        // building the link fails on a card value it reads strictly (such as a malformed hire date
-        // of an employee), no link is made; its messages are reported together with the card's
-        // other errors (code 1001) and the save is rejected.
-        let mut link_refusal = Vec::new();
-        let link = if item.is_group {
-            None
-        } else {
-            match ty.linked_card(&self.read(), &item) {
-                Ok(link) => link,
-                Err(Error::Validation { messages }) => {
-                    link_refusal = messages
-                        .into_iter()
-                        .map(|m| in_card_path(&meta, m))
-                        .collect();
-                    None
-                }
-                Err(e) => return Err(e),
-            }
-        };
-        if let Some(link) = link {
-            let (field, id) = match link {
-                LinkedCard::Existing { field, id } => (field, id),
-                LinkedCard::New {
-                    field,
-                    catalog_type,
-                    input,
-                } => {
-                    let label = match meta.fields.iter().find(|f| f.name == field) {
-                        Some(f) => f.label.clone(),
-                        None => field.to_string(),
-                    };
-                    // The linked card's messages, reported on the item field that links it.
-                    let made = self.save_catalog_item(catalog_type, input).map_err(|e| {
-                        let Error::Validation { messages } = e else {
-                            return e;
-                        };
-                        Error::Validation {
-                            messages: messages
-                                .into_iter()
-                                .map(|m| {
-                                    FieldError::new(
-                                        format!("data.{field}"),
-                                        format!("Картку «{label}» не створено: {}", m.message),
-                                    )
-                                })
-                                .collect(),
-                        }
-                    })?;
-                    (field, made.id)
-                }
-            };
-            item.data.insert(field.to_string(), json!(id.to_string()));
+        Ok((item, errors))
+    }
+
+    /// Links the card that the item must reference (`CatalogType::linked_card`), or creates it,
+    /// before the checks, so that they see it (an employee's individual and the full name). If
+    /// building the link fails on a card value it reads strictly (such as a malformed hire date of
+    /// an employee), no link is made; the messages returned are reported together with the card's
+    /// other errors.
+    fn link_card(
+        &mut self,
+        ty: &dyn CatalogType,
+        meta: &CatalogTypeMeta,
+        item: &mut CatalogItem,
+    ) -> Result<Vec<FieldError>> {
+        if item.is_group {
+            return Ok(Vec::new());
         }
 
-        // The name comes from the object of the type's filling link (`nameFillFrom`): an employee's
-        // full name is that of the chosen individual. The name is read-only on the form while an
-        // individual is chosen (`fieldStates.name`), so the save writes it, even for a client
-        // without the screen. Without a link the name is typed. A bracketed note on the record
-        // stays («… (сумісництво)»): it distinguishes the records of one individual in one
-        // organization, since all of them point to the same individual.
-        if !item.is_group
-            && let Some((_, name)) = linked_name(&self.read(), &meta, &item.data)?
-        {
-            item.name = with_record_note(name, &item.name);
-        }
-
-        // The save's checks only read, so the read-only windows of the extension hooks (`fill`,
-        // `check(Commit)`) share one `query_only` switch up to the first write below
-        // (`crate::posting::ReadOnlyPhase`).
-        let checks = crate::posting::ReadOnlyPhase::begin(self.conn());
-        // A card whose fill fails (on a value it reads strictly or a type rule in the fill, such as
-        // a personnel number another employee already has) is still checked: the failing steps are
-        // skipped as in the form ([`FillRun::Preview`]), and their messages are reported with the
-        // card's other errors (code 1001).
-        let mut filled = item.clone();
-        let fill_refusal = match fill_card(&self.read(), ty, &mut filled, FillRun::Save) {
-            Ok(()) => {
-                item = filled;
-                Vec::new()
-            }
+        let link = match ty.linked_card(&self.read(), item) {
+            Ok(link) => link,
             Err(Error::Validation { messages }) => {
-                fill_card(&self.read(), ty, &mut item, FillRun::Preview)?;
-                messages
+                return Ok(messages
+                    .into_iter()
+                    .map(|m| in_card_path(meta, m))
+                    .collect());
             }
             Err(e) => return Err(e),
         };
+        let (field, id) = match link {
+            None => return Ok(Vec::new()),
+            Some(LinkedCard::Existing { field, id }) => (field, id),
+            Some(LinkedCard::New {
+                field,
+                catalog_type,
+                input,
+            }) => (field, self.create_linked(meta, field, catalog_type, input)?),
+        };
+        item.data.insert(field.to_string(), json!(id.to_string()));
+        Ok(Vec::new())
+    }
 
-        let mut errors: Vec<FieldError> = unknown;
-        if item.name.is_empty() {
-            // Named as the card names it (`nameLabel`, «Назва»).
+    /// Creates the card that the field `field` links; its messages are reported on that field.
+    fn create_linked(
+        &mut self,
+        meta: &CatalogTypeMeta,
+        field: &str,
+        catalog_type: &str,
+        input: CatalogItemInput,
+    ) -> Result<Id> {
+        let label = match meta.fields.iter().find(|f| f.name == field) {
+            Some(f) => f.label.clone(),
+            None => field.to_string(),
+        };
+        let made = self.save_catalog_item(catalog_type, input).map_err(|e| {
+            let Error::Validation { messages } = e else {
+                return e;
+            };
+            Error::Validation {
+                messages: messages
+                    .into_iter()
+                    .map(|m| {
+                        FieldError::new(
+                            format!("data.{field}"),
+                            format!("Картку «{label}» не створено: {}", m.message),
+                        )
+                    })
+                    .collect(),
+            }
+        })?;
+        Ok(made.id)
+    }
+
+    /// Fills the card. A card whose fill fails (on a value it reads strictly or a type rule in the
+    /// fill, such as a personnel number another employee already has) is still checked: the failing
+    /// steps are skipped as in the form ([`FillRun::Preview`]), and their messages are returned to
+    /// be reported with the card's other errors.
+    fn fill_for_save(
+        &self,
+        ty: &dyn CatalogType,
+        item: &mut CatalogItem,
+    ) -> Result<Vec<FieldError>> {
+        let mut filled = item.clone();
+        match fill_card(&self.read(), ty, &mut filled, FillRun::Save) {
+            Ok(()) => {
+                *item = filled;
+                Ok(Vec::new())
+            }
+            Err(Error::Validation { messages }) => {
+                fill_card(&self.read(), ty, item, FillRun::Preview)?;
+                Ok(messages)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The parent of the card is a group of the same hierarchical catalog and not inside the card.
+    fn parent_errors(
+        &self,
+        meta: &CatalogTypeMeta,
+        item: &CatalogItem,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<()> {
+        let Some(parent) = item.parent else {
+            return Ok(());
+        };
+        if !meta.hierarchical {
             errors.push(FieldError::new(
-                "name",
-                format!("Не заповнено поле «{}»", meta.name_label_text()),
+                "parent",
+                format!("Довідник «{}» не є ієрархічним", meta.label_plural),
             ));
+            return Ok(());
         }
-        // A predefined item keeps its code: postings and reports find it by the code, so with a
-        // changed code it would be «not found», or be seeded again next to the renamed card.
-        if let Some(e) = &existing
-            && e.code != item.code
-            && predefined::is_predefined(app, catalog_type, &e.code)
-        {
-            errors.push(predefined::code_kept(&e.name, &meta.label_plural, &e.code));
-        }
-        if item.is_group && !meta.hierarchical {
-            errors.push(FieldError::new(
-                "isGroup",
-                format!("Довідник «{}» не підтримує групи", meta.label_plural),
-            ));
-        }
-        if let Some(parent) = item.parent {
-            if !meta.hierarchical {
+
+        let group = match self.catalog_item_opt(&parent)? {
+            Some(p) if p.catalog_type == item.catalog_type && p.is_group => p,
+            _ => {
+                errors.push(FieldError::new("parent", "Батьківська група не знайдена"));
+                return Ok(());
+            }
+        };
+        // Forbid cycles: the parent chain must not contain the item itself.
+        let mut cursor = Some(group);
+        while let Some(c) = cursor {
+            if c.id == item.id {
                 errors.push(FieldError::new(
                     "parent",
-                    format!("Довідник «{}» не є ієрархічним", meta.label_plural),
+                    "Група не може бути вкладена сама в себе",
                 ));
-            } else {
-                match self.catalog_item_opt(&parent)? {
-                    Some(p) if p.catalog_type == catalog_type && p.is_group => {
-                        // Forbid cycles: the parent chain must not contain the item itself.
-                        let mut cursor = Some(p);
-                        while let Some(c) = cursor {
-                            if c.id == item.id {
-                                errors.push(FieldError::new(
-                                    "parent",
-                                    "Група не може бути вкладена сама в себе",
-                                ));
-                                break;
-                            }
-                            cursor = match c.parent {
-                                Some(pid) => self.catalog_item_opt(&pid)?,
-                                None => None,
-                            };
-                        }
-                    }
-                    _ => errors.push(FieldError::new("parent", "Батьківська група не знайдена")),
-                }
+                break;
             }
+            cursor = match c.parent {
+                Some(pid) => self.catalog_item_opt(&pid)?,
+                None => None,
+            };
         }
+        Ok(())
+    }
+
+    /// The generic checks of the values of the card, its tables and its analytics; sets the
+    /// organization of the card.
+    fn value_errors(
+        &self,
+        meta: &CatalogTypeMeta,
+        item: &mut CatalogItem,
+        fill_refusal: &[FieldError],
+        errors: &mut Vec<FieldError>,
+    ) -> Result<()> {
         validation::validate_values(
             &self.read(),
             &meta.fields,
@@ -2546,36 +2732,10 @@ impl WriteCtx<'_> {
             "data",
             None,
             !item.is_group,
-            &mut errors,
+            errors,
         )?;
         for t in &meta.tables {
-            match item.data.get_mut(&t.name) {
-                None | Some(Value::Null) => {}
-                Some(Value::Array(rows)) => {
-                    for (i, row) in rows.iter_mut().enumerate() {
-                        let path = format!("data.{}[{i}]", t.name);
-                        let label = format!("{}, рядок {}", t.label, i + 1);
-                        match row {
-                            Value::Object(r) => {
-                                strip_display(r);
-                                validation::normalize_values(&t.fields, r);
-                            }
-                            Value::Null
-                            | Value::Bool(_)
-                            | Value::Number(_)
-                            | Value::String(_)
-                            | Value::Array(_) => errors.push(FieldError::new(
-                                path,
-                                format!("{label}: очікується набір полів"),
-                            )),
-                        }
-                    }
-                }
-                Some(_) => errors.push(FieldError::new(
-                    format!("data.{}", t.name),
-                    format!("«{}»: очікується список рядків", t.label),
-                )),
-            }
+            normalize_rows(t, &mut item.data, errors);
             // Rows of a table whose fill failed are checked as a draft: the fill step that derives
             // their values (such as the days of an entitlement the law sets) did not run, so the
             // values it writes are blank here. A malformed value is still an error, but a blank
@@ -2590,10 +2750,11 @@ impl WriteCtx<'_> {
                     &format!("data.{}[{i}]", t.name),
                     Some(&label),
                     required,
-                    &mut errors,
+                    errors,
                 )?;
             }
         }
+
         // The values of the cost addresses and the blocks of the card the organization of the card
         // does not take, a kind of the chart beyond the account of an address.
         let card_org = if meta.org_scoped {
@@ -2609,74 +2770,89 @@ impl WriteCtx<'_> {
             card_org.as_ref(),
         )?);
         item.org = card_org;
-        // Choice parameters of the card fields and rows: strict violations are errors
-        // (`data.<field>`), soft ones become warnings in `catalog_item_warnings`. A field already
-        // reported by the generic checks is not repeated. They do not stop the type's own rules
-        // below, so the accountant sees all the card's errors at once.
-        let mut choice_errors = Vec::new();
-        if !item.is_group {
-            crate::choice::validate_catalog_item(
-                &self.read(),
-                &item,
-                &mut choice_errors,
-                &mut Vec::new(),
-            )?;
-            choice_errors.retain(|e| !errors.iter().any(|g| g.field == e.field));
+        Ok(())
+    }
+
+    /// Choice parameters of the card fields and rows: strict violations are errors (`data.<field>`),
+    /// soft ones become warnings in `catalog_item_warnings`. A field already reported by the generic
+    /// checks (`reported`) is not repeated. They do not stop the type's own rules, so the accountant
+    /// sees all the card's errors at once.
+    fn choice_errors(
+        &self,
+        item: &CatalogItem,
+        reported: &[FieldError],
+    ) -> Result<Vec<FieldError>> {
+        if item.is_group {
+            return Ok(Vec::new());
         }
+
+        let mut errors = Vec::new();
+        crate::choice::validate_catalog_item(&self.read(), item, &mut errors, &mut Vec::new())?;
+        errors.retain(|e| !reported.iter().any(|g| g.field == e.field));
+        Ok(errors)
+    }
+
+    /// Gives a card without a code its next code; a code typed must not be used by another card.
+    fn settle_code(&mut self, item: &mut CatalogItem, errors: &mut Vec<FieldError>) -> Result<()> {
+        let catalog_type = item.catalog_type.clone();
         if item.code.is_empty() {
-            item.code = match generated_code(self, catalog_type, &item)? {
+            item.code = match generated_code(self, &catalog_type, item)? {
                 Some(code) => code,
-                None => next_code(self, catalog_type)?,
+                None => next_code(self, &catalog_type)?,
             };
-        } else {
-            let dup: Option<String> = self
-                .conn()
-                .prepare_cached(
-                    // The type index covers the code too (as in `catalog_by_code`).
-                    "SELECT name FROM pri_core_catalog_items INDEXED BY pri_core_catalog_items__ix_type
-                     WHERE type = ?1 AND code = ?2 AND id <> ?3
-                     AND deletion_mark = 0 AND COALESCE(org_id,'') = COALESCE(?4,'')",
-                )?
-                .query_row(params![catalog_type, item.code, item.id, item.org], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(name) = dup {
-                errors.push(FieldError::new(
-                    "code",
-                    format!("Код «{}» уже використовується: «{name}»", item.code),
-                ));
-            }
+            return Ok(());
         }
-        // The type's own rules run together with the generic card checks, so all field errors come
-        // at once (code 1001). If any check has already rejected values, the rules run on a probe
-        // without them ([`without_refused_values`]): their strict reads do not stop on a rejected
-        // value, and a rule reading a rejected field sees it blank. Its message about that field is
-        // dropped (one message per field, the rejection's stays), and a rule with nothing to
-        // compare stays silent. The link, fill and generic check messages come first, one per
-        // field, with the fill's before the generic one, because the type's rule names the value
-        // more precisely (a personnel number another employee has, not «the code is used»). Then
-        // come the type's own and the choice messages for fields not yet reported, card fields
-        // before rows.
-        let mut refused = link_refusal;
-        for e in fill_refusal.into_iter().chain(errors) {
-            if !refused.iter().any(|g| g.field == e.field) {
-                refused.push(e);
-            }
+
+        let dup: Option<String> = self
+            .conn()
+            .prepare_cached(
+                // The type index covers the code too (as in `catalog_by_code`).
+                "SELECT name FROM pri_core_catalog_items INDEXED BY pri_core_catalog_items__ix_type
+                 WHERE type = ?1 AND code = ?2 AND id <> ?3
+                 AND deletion_mark = 0 AND COALESCE(org_id,'') = COALESCE(?4,'')",
+            )?
+            .query_row(params![catalog_type, item.code, item.id, item.org], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(name) = dup {
+            errors.push(FieldError::new(
+                "code",
+                format!("Код «{}» уже використовується: «{name}»", item.code),
+            ));
         }
+        Ok(())
+    }
+
+    /// The type's own rules run together with the generic card checks, so all field errors come at
+    /// once. If any check has already rejected values (`refused`), the rules run on a probe without
+    /// them ([`without_refused_values`]): their strict reads do not stop on a rejected value, and a
+    /// rule reading a rejected field sees it blank. Its message about that field is dropped (one
+    /// message per field, the rejection's stays), and a rule with nothing to compare stays silent.
+    /// The result holds the type's own and the choice messages for fields not yet reported, card
+    /// fields before rows.
+    fn type_errors(
+        &self,
+        ty: &dyn CatalogType,
+        meta: &CatalogTypeMeta,
+        item: &CatalogItem,
+        existing: Option<&CatalogItem>,
+        refused: &[FieldError],
+        choice_errors: Vec<FieldError>,
+    ) -> Result<Vec<FieldError>> {
         let mut card = if refused.is_empty() {
-            self.card_rule_errors(ty, &meta, &item, existing.as_ref(), choice_errors)?
+            self.card_rule_errors(ty, meta, item, existing, choice_errors)?
         } else {
             let mut probe = item.clone();
-            without_refused_values(&mut probe, &refused);
-            match self.card_rule_errors(ty, &meta, &probe, existing.as_ref(), choice_errors.clone())
-            {
+            without_refused_values(&mut probe, refused);
+            match self.card_rule_errors(ty, meta, &probe, existing, choice_errors.clone()) {
                 Ok(found) => found,
                 // A rule that cannot check the probe without the rejected values adds nothing.
                 Err(e) if refuses_card(&e) => choice_errors,
                 Err(e) => return Err(e),
             }
         };
+
         // A value the card structure cannot read (a code or a year the metadata keeps as a text,
         // `CatalogTypeMeta::data_checks`) is rejected, not stored, as in a document
         // (`posting::pipeline::validate_document`). This check runs after the type's rules, for
@@ -2695,19 +2871,37 @@ impl WriteCtx<'_> {
                 }
             }
         }
-        if !refused.is_empty() || !card.is_empty() {
-            return Err(crate::posting::with_type_errors(
-                Error::Validation { messages: refused },
-                Err(Error::Validation { messages: card }),
-            ));
-        }
+        Ok(card)
+    }
 
-        checks.lower()?;
-        drop(checks);
+    /// Leaves in the `item` to be saved the fields that a module the build lacks added to the
+    /// `stored` card. The modules are read only for a card that has such fields: a save is a hot
+    /// path.
+    fn keep_absent_fields(
+        &self,
+        meta: &CatalogTypeMeta,
+        stored: &CatalogItem,
+        item: &mut CatalogItem,
+    ) -> Result<()> {
+        if !unknown_keys::catalog_errors(meta, &stored.data).is_empty()
+            && modules_seen::any_absent(self.conn(), self.app())?
+        {
+            unknown_keys::keep_catalog_keys(meta, &mut item.data, &stored.data);
+        }
+        Ok(())
+    }
+
+    /// Writes the checked card with its version and runs the hooks of a new one.
+    pub(crate) fn write_card(
+        &mut self,
+        existing: Option<&CatalogItem>,
+        mut item: CatalogItem,
+        restored_from: Option<i64>,
+    ) -> Result<CatalogItem> {
         let now = now_ts();
         let actor = self.actor().user_id;
         item.updated_by = Some(actor);
-        if let Some(old) = &existing {
+        if let Some(old) = existing {
             self.store_catalog_update(old, &mut item)?;
         } else {
             item.created_at = now.clone();
@@ -2716,29 +2910,36 @@ impl WriteCtx<'_> {
             item.created_by = Some(actor);
             self.insert_catalog_row(&item)?;
         }
-        let action = match (&existing, restored_from) {
+        let action = match (existing, restored_from) {
             (_, Some(_)) => CatalogVersionAction::Restore,
             (Some(_), None) => CatalogVersionAction::Save,
             (None, None) => CatalogVersionAction::Create,
         };
-        self.record_catalog_change(existing.as_ref(), &item, action, restored_from)?;
+        self.record_catalog_change(existing, &item, action, restored_from)?;
         if existing.is_none() && restored_from.is_none() {
-            let hooks: Vec<CatalogCreatedFn> = app
-                .slot::<CatalogCreated>()
-                .map(|c| {
-                    c.0.iter()
-                        .filter(|(t, _)| t == catalog_type)
-                        .map(|(_, f)| f.clone())
-                        .collect()
-                })
-                // saturate: a type without metadata has no tables
-                .unwrap_or_default();
-            for hook in hooks {
-                hook(self, &item)?;
-            }
+            self.run_created_hooks(&item)?;
         }
         self.notify(crate::audit::AuditEntity::Catalog, item.id, "SAVED");
         Ok(item)
+    }
+
+    /// Runs what the modules do when a card of the type is created ([`CatalogCreated`]).
+    fn run_created_hooks(&mut self, item: &CatalogItem) -> Result<()> {
+        let hooks: Vec<CatalogCreatedFn> = self
+            .app()
+            .slot::<CatalogCreated>()
+            .map(|c| {
+                c.0.iter()
+                    .filter(|(t, _)| *t == item.catalog_type)
+                    .map(|(_, f)| f.clone())
+                    .collect()
+            })
+            // saturate: no module listens to the creation of cards
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(self, item)?;
+        }
+        Ok(())
     }
 
     /// The conflict error for a stale form (1005).
@@ -2865,6 +3066,10 @@ impl WriteCtx<'_> {
     ) -> Result<()> {
         // Touches the module marks of the documents whose rule reads this card.
         self.touch_marks_of_card(item)?;
+        self.record_event(Event::CatalogSaved {
+            r#type: item.catalog_type.clone(),
+            id: item.id,
+        })?;
         let op = self.audit_op_id()?;
         let json_1248 = serde_json::to_string(item)?;
         crate::platform::write_guard::platform_write(|| {
@@ -3100,6 +3305,78 @@ fn by_org_code_sql() -> String {
 pub mod owners;
 pub(crate) mod predefined;
 pub mod texts;
+
+/// The name, the code of a predefined card and the mark of a group.
+fn header_errors(
+    app: &App,
+    meta: &CatalogTypeMeta,
+    item: &CatalogItem,
+    existing: Option<&CatalogItem>,
+    errors: &mut Vec<FieldError>,
+) {
+    if item.name.is_empty() {
+        // Named as the card names it (`nameLabel`, «Назва»).
+        errors.push(FieldError::new(
+            "name",
+            format!("Не заповнено поле «{}»", meta.name_label_text()),
+        ));
+    }
+    // A predefined item keeps its code: postings and reports find it by the code, so with a
+    // changed code it would be «not found», or be seeded again next to the renamed card.
+    if let Some(e) = existing
+        && e.code != item.code
+        && predefined::is_predefined(app, &item.catalog_type, &e.code)
+    {
+        errors.push(predefined::code_kept(&e.name, &meta.label_plural, &e.code));
+    }
+    if item.is_group && !meta.hierarchical {
+        errors.push(FieldError::new(
+            "isGroup",
+            format!("Довідник «{}» не підтримує групи", meta.label_plural),
+        ));
+    }
+}
+
+/// Normalizes the values of the rows of the table `t` of a card; a value that is no list of rows
+/// is an error.
+fn normalize_rows(t: &crate::meta::TableMeta, data: &mut Row, errors: &mut Vec<FieldError>) {
+    match data.get_mut(&t.name) {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(rows)) => {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let path = format!("data.{}[{i}]", t.name);
+                let label = format!("{}, рядок {}", t.label, i + 1);
+                match row {
+                    Value::Object(r) => {
+                        strip_display(r);
+                        validation::normalize_values(&t.fields, r);
+                    }
+                    Value::Null
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_) => errors.push(FieldError::new(
+                        path,
+                        format!("{label}: очікується набір полів"),
+                    )),
+                }
+            }
+        }
+        Some(_) => errors.push(FieldError::new(
+            format!("data.{}", t.name),
+            format!("«{}»: очікується список рядків", t.label),
+        )),
+    }
+}
+
+/// Adds the messages about fields that `errors` does not report yet: one message per field.
+fn add_new_fields(errors: &mut Vec<FieldError>, more: impl IntoIterator<Item = FieldError>) {
+    for e in more {
+        if !errors.iter().any(|g| g.field == e.field) {
+            errors.push(e);
+        }
+    }
+}
 
 #[cfg(test)]
 mod plan_tests {

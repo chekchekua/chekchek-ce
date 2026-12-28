@@ -10,6 +10,9 @@
 // * a value of the wrong shape: an object or a list where one value is expected
 //   (a scalar, a reference, a part), a list for a composite value;
 // * a key with `$` is never rejected (the server reads it as the name it gave).
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/rpc/rpc_exception.dart';
@@ -92,6 +95,16 @@ List<String> _valueProblems(FieldMeta f, Object? v, String at) {
         FieldKind.account:
       return v is String || v is num || v is bool ? const [] : [at];
   }
+}
+
+/// The keys of a document the server takes: `DocumentInput` of its published
+/// contract (`openrpc.json`). `doc.save` rejects any other key beside them.
+/// [openrpc] is the path of the contract from the folder of the package.
+Set<String> documentInputFields([String openrpc = '../docs/api/openrpc.json']) {
+  final contract = asJsonMap(jsonDecode(File(openrpc).readAsStringSync()));
+  final schemas = asJsonMap(asJsonMap(contract['components'])['schemas']);
+  final input = asJsonMap(schemas['DocumentInput']);
+  return asJsonMap(input['properties']).keys.toSet();
 }
 
 /// What `doc.save` of [meta] refuses in [doc]: the header and the table

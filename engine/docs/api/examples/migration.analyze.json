@@ -2,8 +2,8 @@
   "method": "migration.analyze",
   "examples": [
     {
-      "name": "Невідома колонка «Коментар» — без поля, решта розпізнана",
-      "description": "Сценарій «Перенесення з BAS — невідомий рівень групування ОСВ і ОСВ без рівнів групування — помилки, невідома колонка списку не переноситься», крок 2 «Невідома колонка «Коментар» — без поля, решта розпізнана»",
+      "name": "Назви й суми без рахунку — майстер питає, що це, і нічого не створює",
+      "description": "Сценарій «Перенесення — таблиця з рахунком і однією колонкою суми впізнається як залишки, а не довідник контрагентів», крок 6 «Назви й суми без рахунку — майстер питає, що це, і нічого не створює»",
       "params": [
         {
           "name": "org",
@@ -13,13 +13,10 @@
           "name": "files",
           "value": [
             {
-              "name": "counterparties-extra-column.csv",
-              "content": "0J3QsNC50LzQtdC9…"
+              "name": "spysok.csv",
+              "content": "0J3QsNC30LLQsDvQodGD0LzQsArQmtCw0YHQsDs0MTAwLDAwCtCf0JTQpNCeINGW0Lcg0LfQsNGA0L/Qu9Cw0YLQuDs4NzY1LDIyCg=="
             }
-          ],
-          "x-truncated": {
-            "/0/content": "base64"
-          }
+          ]
         }
       ],
       "result": {
@@ -27,79 +24,73 @@
         "value": {
           "files": [
             {
-              "name": "counterparties-extra-column.csv",
+              "name": "spysok.csv",
               "format": "csv",
               "encoding": "utf-8",
-              "errors": [],
+              "errors": [
+                {
+                  "code": "sheet_kind_unsure",
+                  "file": "spysok.csv",
+                  "sheet": 0,
+                  "message": "Файл «spysok.csv»: за колонками «Назва», «Сума» не видно, що це за таблиця (можливо, «Контрагенти», «Номенклатура» або залишки) — виберіть вид таблиці на кроці «Розпізнавання». Щоб перенести її як залишки, потрібні колонки «Рахунок» і «Сальдо Дт» або «Сальдо Кт» або «Сума сальдо»"
+                }
+              ],
               "sheets": [
                 {
                   "sheet": 0,
                   "title": "",
-                  "kind": "counterparties",
-                  "kindLabel": "Контрагенти",
-                  "confidence": 18,
+                  "kind": null,
+                  "kindLabel": null,
+                  "confidence": 0,
                   "headerRow": 1,
-                  "rowCount": 1,
+                  "rowCount": 0,
                   "columns": [
                     {
                       "index": 1,
-                      "header": "Найменування",
-                      "field": "name",
-                      "fieldLabel": "Найменування"
+                      "header": "Назва",
+                      "field": null,
+                      "fieldLabel": null
                     },
                     {
                       "index": 2,
-                      "header": "Код за ЄДРПОУ",
-                      "field": "code",
-                      "fieldLabel": "Код за ЄДРПОУ / РНОКПП"
-                    },
-                    {
-                      "index": 3,
-                      "header": "Коментар",
+                      "header": "Сума",
                       "field": null,
                       "fieldLabel": null
                     }
                   ],
-                  "fields": [
-                    {
-                      "field": "name",
-                      "label": "Найменування"
-                    },
-                    {
-                      "field": "fullName",
-                      "label": "Повне найменування"
-                    },
-                    {
-                      "field": "code",
-                      "label": "Код за ЄДРПОУ / РНОКПП"
-                    }
-                  ],
+                  "fields": [],
                   "sample": [
                     [
-                      "Найменування",
-                      "Код за ЄДРПОУ",
-                      "Коментар"
+                      "Назва",
+                      "Сума"
                     ],
                     [
-                      "ТОВ «Альфа-Сервіс»",
-                      "45200114",
-                      "постійний клієнт"
+                      "Каса",
+                      "4100,00"
+                    ],
+                    [
+                      "ПДФО із зарплати",
+                      "8765,22"
                     ]
                   ],
-                  "errors": [],
+                  "errors": [
+                    {
+                      "code": "sheet_kind_unsure",
+                      "file": "spysok.csv",
+                      "sheet": 0,
+                      "message": "Файл «spysok.csv»: за колонками «Назва», «Сума» не видно, що це за таблиця (можливо, «Контрагенти», «Номенклатура» або залишки) — виберіть вид таблиці на кроці «Розпізнавання». Щоб перенести її як залишки, потрібні колонки «Рахунок» і «Сальдо Дт» або «Сальдо Кт» або «Сума сальдо»"
+                    }
+                  ],
                   "warnings": []
                 }
               ]
             }
           ]
-        },
-        "x-truncated": {
-          "/files/0/sheets/0/fields": 8
         }
       },
       "x-source": {
-        "case": "migration/errors-osv-levels-unknown-column",
-        "step": 2,
+        "case": "migration/balances-one-amount-column",
+        "step": 6,
         "implicit": false
       }
     }

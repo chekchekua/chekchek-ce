@@ -31,6 +31,7 @@ use chrono::Datelike;
 use kernel::{Amount, Exact, Id, Moment, MomentBound, Qty, Rounding};
 
 use super::costing::StoredCostingRequest;
+use super::late_costs::SoldShare;
 use super::register::STOCK;
 use super::target::{CostTarget, cost_target};
 use crate::InventoryMethod;
@@ -52,8 +53,16 @@ pub enum Lies {
         received: Option<(String, [Option<String>; 3])>,
         amount: Amount,
     },
-    /// Sold in the year of the change (the predicate of [`follow`]): the cost of sales.
-    Sales(Amount),
+    /// Sold in the year of the change (the predicate of [`follow`]): the cost of sales, on the
+    /// account and subconto the sale debited (902 of the goods, 943 of a material; for a part sold
+    /// in a set, those of the set).
+    Sales {
+        account: String,
+        sub: [Option<String>; 3],
+        amount: Amount,
+        /// The parts of `amount` by the sale that issued the goods.
+        sales: BTreeMap<Id, Amount>,
+    },
     /// Issued in another way in the year of the change (a write-off, production, a shortage): the
     /// account the issue debited, with its subconto, and the conditional supply flag of п. 198.5
     /// ПКУ from its costing request, if the issue bears VAT liabilities (a shortage beyond the
@@ -77,8 +86,10 @@ impl Lies {
     /// The amount of the part.
     pub fn amount(&self) -> Amount {
         match self {
-            Lies::Stock { amount, .. } | Lies::Account { amount, .. } => *amount,
-            Lies::Sales(a) | Lies::Earlier(a) | Lies::Other(a) => *a,
+            Lies::Stock { amount, .. }
+            | Lies::Sales { amount, .. }
+            | Lies::Account { amount, .. } => *amount,
+            Lies::Earlier(a) | Lies::Other(a) => *a,
         }
     }
 }
@@ -103,65 +114,6 @@ struct Issue {
     line: i64,
 }
 
-/// The issues of `item` on `warehouse` (of the batch `batch`, if given) after `since` and before
-/// the change `doc`, each with the quantity before it, plus the quantity on the key at `since`.
-fn issues(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    since: Moment,
-    warehouse: crate::typed::Ref<crate::kinds::Warehouse>,
-    item: crate::typed::Ref<crate::kinds::Item>,
-    batch: Option<crate::typed::AnyDocRef>,
-) -> Result<Vec<Issue>> {
-    let warehouse = warehouse.id();
-    let item = item.id();
-    let batch = batch.map(|r| r.id());
-    let mut filter = DimFilter::new().eq("warehouse", warehouse).eq("item", item);
-    if let Some(b) = batch {
-        filter = filter.eq("batch", b);
-    }
-    let start = ctx
-        .balance_total(STOCK, &doc.org, MomentBound::Through(since), &filter)?
-        .qty(
-            crate::accounting::stock::register::StockRecord::F
-                .qty
-                .name(),
-        )?;
-    let mut moves = ctx.movements(
-        &MovementQuery::new(STOCK, doc.org)
-            .filter(filter)
-            .after(MomentBound::Through(since))
-            .through(MomentBound::Before(doc.moment()))
-            .exclude_recorder(doc.id),
-    )?;
-    moves.sort_by_key(|m| (m.moment, m.id));
-    let mut pool = start;
-    let mut out = Vec::new();
-    for m in moves {
-        let q = m.row.qty(
-            crate::accounting::stock::register::StockRecord::F
-                .qty
-                .name(),
-        )?;
-        if q.is_zero() {
-            continue;
-        }
-        if m.sign < 0 {
-            out.push(Issue {
-                moment: m.moment,
-                qty: q,
-                pool,
-                recorder: m.recorder_id,
-                line: m.line_no,
-            });
-            pool -= q;
-        } else {
-            pool += q;
-        }
-    }
-    Ok(out)
-}
-
 /// Splits the change `change` for `qty` units of `item` from the receipt `receipt` (its batch on
 /// `warehouse`) by where the goods are on the date of the change document `doc` ([`Lies`], see the
 /// module documentation). Equal places are merged, and the parts add up to `change` exactly.
@@ -181,37 +133,32 @@ pub fn follow(
     judge: &Judge<'_>,
 ) -> Result<Vec<Lies>> {
     let warehouse = warehouse.id();
-    let item = item.id();
-    let mut out = Vec::new();
     if change.is_zero() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
     if !qty.is_positive() {
-        out.push(Lies::Stock {
+        return Ok(vec![Lies::Stock {
             warehouse,
             received: None,
             amount: change,
-        });
-        return Ok(out);
+        }]);
     }
-    let at = Place {
+    let batch = Batch {
+        ctx,
+        doc,
+        id: crate::typed::AnyDocRef(receipt.id),
+        method,
+        item,
+        judge,
+    };
+    let received = Place {
         warehouse,
         since: receipt.moment(),
         qty,
         received: None,
     };
-    follow_at(
-        ctx,
-        doc,
-        crate::typed::AnyDocRef(receipt.id),
-        method,
-        crate::typed::Ref::new(item),
-        &at,
-        change,
-        judge,
-        &mut vec![warehouse],
-        &mut out,
-    )?;
+    let mut out = Vec::new();
+    batch.follow_at(&received, change, &mut vec![warehouse], &mut out)?;
     Ok(merge(out))
 }
 
@@ -231,7 +178,10 @@ enum Went {
         account: String,
         sub: [Option<String>; 3],
     },
-    Sale,
+    Sale {
+        account: String,
+        sub: [Option<String>; 3],
+    },
     Account {
         account: String,
         sub: [Option<String>; 3],
@@ -240,226 +190,266 @@ enum Went {
     Other,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the place, the batch, the method and the path of the transfers"
-)]
-fn follow_at(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    batch: crate::typed::AnyDocRef,
+/// A batch whose cost changed: what the split of the change reads.
+struct Batch<'a> {
+    ctx: &'a dyn PostingReads,
+    /// The document of the change.
+    doc: &'a Document,
+    id: crate::typed::AnyDocRef,
     method: InventoryMethod,
     item: crate::typed::Ref<crate::kinds::Item>,
-    at: &Place,
-    change: Amount,
-    judge: &Judge<'_>,
-    path: &mut Vec<Id>,
-    out: &mut Vec<Lies>,
-) -> Result<()> {
-    let batch = batch.id();
-    let item = item.id();
-    let one = Exact::from(Qty::from_int(1));
-    // Computes the share left in the stock of the place and the weight of each issue in the part
-    // gone.
-    let (stock_share, issues, weights) = match method {
-        InventoryMethod::Fifo => {
-            let left = ctx
-                .balance_total(
-                    STOCK,
-                    &doc.org,
-                    MomentBound::Before(doc.moment()),
-                    &DimFilter::new()
-                        .eq("warehouse", at.warehouse)
-                        .eq("item", item)
-                        .eq("batch", batch),
-                )?
-                .qty(
-                    crate::accounting::stock::register::StockRecord::F
-                        .qty
-                        .name(),
-                )?;
-            let in_stock = left.min(at.qty).max(Qty::ZERO);
-            let issues = issues(
-                ctx,
-                doc,
-                at.since,
-                crate::typed::Ref::new(at.warehouse),
-                crate::typed::Ref::new(item),
-                Some(crate::typed::AnyDocRef(batch)),
-            )?;
-            let weights: Vec<Exact> = issues.iter().map(|i| Exact::from(i.qty)).collect();
-            (
-                Exact::new(in_stock.decimal() / at.qty.decimal()),
-                issues,
-                weights,
-            )
-        }
-        InventoryMethod::Average => {
-            let issues = issues(
-                ctx,
-                doc,
-                at.since,
-                crate::typed::Ref::new(at.warehouse),
-                crate::typed::Ref::new(item),
-                None,
-            )?;
-            // F = Π (1 − qᵢ / Qᵢ): each issue takes the share left before it × qᵢ / Qᵢ.
-            let mut left = one;
-            let mut weights = Vec::with_capacity(issues.len());
-            for i in &issues {
-                // An issue from an empty pool (negative stock is allowed) takes whatever is left.
-                let taken = match Exact::from(i.qty).checked_div(Exact::from(i.pool)) {
-                    Some(t) if i.pool.is_positive() => t.min_of(one),
-                    Some(_) | None => one,
-                };
-                let share = left * taken;
-                weights.push(share);
-                left -= share;
-            }
-            (left, issues, weights)
-        }
-    };
-    let stock = (Exact::from(change) * stock_share).round(Rounding::Kopeck);
-    if !stock.is_zero() {
-        out.push(Lies::Stock {
-            warehouse: at.warehouse,
-            received: at.received.clone(),
-            amount: stock,
-        });
-    }
-    let gone = change - stock;
-    if gone.is_zero() {
-        return Ok(());
-    }
-    if issues.is_empty() {
-        out.push(Lies::Other(gone));
-        return Ok(());
-    }
-    let parts = shares(&weights, gone);
-    let year = doc.date.year();
-    // The transfers to one warehouse are followed together, from the first of them.
-    let mut transfers: BTreeMap<Id, (Place, Amount)> = BTreeMap::new();
-    for (issue, part) in issues.iter().zip(parts) {
-        if part.is_zero() {
-            continue;
-        }
-        let target = went(
-            ctx,
-            crate::typed::Ref::new(at.warehouse),
-            crate::typed::Ref::new(item),
-            issue,
-            judge,
-        )?;
-        match target {
-            Went::Transfer { to, account, sub } => {
-                let e = transfers.entry(to).or_insert((
-                    Place {
-                        warehouse: to,
-                        since: issue.moment,
-                        qty: Qty::ZERO,
-                        received: Some((account, sub)),
-                    },
-                    Amount::ZERO,
-                ));
-                e.0.qty += issue.qty;
-                e.1 += part;
-            }
-            Went::Sale | Went::Account { .. } | Went::Other if issue.moment.date.year() < year => {
-                out.push(Lies::Earlier(part));
-            }
-            Went::Sale => out.push(Lies::Sales(part)),
-            Went::Account { account, sub, mark } => out.push(Lies::Account {
-                account,
-                sub,
-                amount: part,
-                mark,
-            }),
-            Went::Other => out.push(Lies::Other(part)),
-        }
-    }
-    for (to, (place, amount)) in transfers {
-        // A transfer back to a warehouse on the path, or a chain too long: the units are counted
-        // there already, or cannot be followed.
-        if path.contains(&to) || path.len() >= MAX_DEPTH {
-            out.push(Lies::Other(amount));
-            continue;
-        }
-        path.push(to);
-        follow_at(
-            ctx,
-            doc,
-            crate::typed::AnyDocRef(batch),
-            method,
-            crate::typed::Ref::new(item),
-            &place,
-            amount,
-            judge,
-            path,
-            out,
-        )?;
-        path.pop();
-    }
-    Ok(())
+    judge: &'a Judge<'a>,
 }
 
-/// Where an issue took the goods of `item` from `warehouse`, by its costing request for the key
-/// (the request for the movement's line, if there is one).
-fn went(
-    ctx: &dyn PostingReads,
-    warehouse: crate::typed::Ref<crate::kinds::Warehouse>,
-    item: crate::typed::Ref<crate::kinds::Item>,
-    issue: &Issue,
-    judge: &Judge<'_>,
-) -> Result<Went> {
-    let warehouse = warehouse.id();
-    let item = item.id();
-    let wh = warehouse.to_string();
-    let on_key: Vec<StoredCostingRequest> = ctx
-        .recorder_costing_requests(&issue.recorder)?
-        .into_iter()
-        .filter(|r| {
-            r.request.register == STOCK
-                && r.request.item == item
-                && r.request.location.0.first() == Some(&wh)
-        })
-        .collect();
-    let request = on_key
-        .iter()
-        .find(|r| r.request.line_no == issue.line)
-        .or_else(|| on_key.first());
-    let Some(r) = request else {
-        return Ok(Went::Other);
-    };
-    let r = &r.request;
-    match cost_target(ctx.app(), r)? {
-        Some(CostTarget::Transfer(key)) => {
-            return Ok(match key.warehouse()? {
-                Some(to) if key.is_stock() => Went::Transfer {
-                    to,
-                    account: r.dr_account.clone(),
-                    sub: r.dr_sub.clone(),
-                },
-                Some(_) | None => Went::Other,
+/// How the goods that arrived at a place left it.
+struct Spent {
+    /// The share still in the stock of the place.
+    in_stock: Exact,
+    issues: Vec<Issue>,
+    /// The weight of each issue in the part gone.
+    weights: Vec<Exact>,
+}
+
+impl Batch<'_> {
+    /// Splits `change` of the goods at the place, following the transfers; `path` is the warehouses
+    /// followed so far.
+    fn follow_at(
+        &self,
+        at: &Place,
+        change: Amount,
+        path: &mut Vec<Id>,
+        out: &mut Vec<Lies>,
+    ) -> Result<()> {
+        let spent = self.spent(at)?;
+        let stock = (Exact::from(change) * spent.in_stock).round(Rounding::Kopeck);
+        if !stock.is_zero() {
+            out.push(Lies::Stock {
+                warehouse: at.warehouse,
+                received: at.received.clone(),
+                amount: stock,
             });
         }
-        Some(CostTarget::Receive(_)) => return Ok(Went::Other),
-        None => {}
+        let gone = change - stock;
+        if gone.is_zero() {
+            return Ok(());
+        }
+        if spent.issues.is_empty() {
+            out.push(Lies::Other(gone));
+            return Ok(());
+        }
+
+        let parts = shares(&spent.weights, gone);
+        let year = self.doc.date.year();
+        // The transfers to one warehouse are followed together, from the first of them.
+        let mut transfers: BTreeMap<Id, (Place, Amount)> = BTreeMap::new();
+        for (issue, part) in spent.issues.iter().zip(parts) {
+            if part.is_zero() {
+                continue;
+            }
+            match self.went(at, issue)? {
+                Went::Transfer { to, account, sub } => {
+                    let e = transfers.entry(to).or_insert((
+                        Place {
+                            warehouse: to,
+                            since: issue.moment,
+                            qty: Qty::ZERO,
+                            received: Some((account, sub)),
+                        },
+                        Amount::ZERO,
+                    ));
+                    e.0.qty += issue.qty;
+                    e.1 += part;
+                }
+                Went::Sale { .. } | Went::Account { .. } | Went::Other
+                    if issue.moment.date.year() < year =>
+                {
+                    out.push(Lies::Earlier(part));
+                }
+                Went::Sale { account, sub } => out.push(Lies::Sales {
+                    account,
+                    sub,
+                    amount: part,
+                    sales: BTreeMap::from([(issue.recorder, part)]),
+                }),
+                Went::Account { account, sub, mark } => out.push(Lies::Account {
+                    account,
+                    sub,
+                    amount: part,
+                    mark,
+                }),
+                Went::Other => out.push(Lies::Other(part)),
+            }
+        }
+        for (to, (place, amount)) in transfers {
+            // A transfer back to a warehouse on the path, or a chain too long: the units are
+            // counted there already, or cannot be followed.
+            if path.contains(&to) || path.len() >= MAX_DEPTH {
+                out.push(Lies::Other(amount));
+                continue;
+            }
+            path.push(to);
+            self.follow_at(&place, amount, path, out)?;
+            path.pop();
+        }
+        Ok(())
     }
-    let sale = ctx
-        .document_type_of(&issue.recorder)?
-        .as_deref()
-        .is_some_and(judge.is_sale);
-    if sale {
-        return Ok(Went::Sale);
+
+    /// What is left of the goods at the place and which issues took the rest, by the method of the
+    /// policy (see the module documentation).
+    fn spent(&self, at: &Place) -> Result<Spent> {
+        match self.method {
+            InventoryMethod::Fifo => {
+                let left = self
+                    .ctx
+                    .balance_total(
+                        STOCK,
+                        &self.doc.org,
+                        MomentBound::Before(self.doc.moment()),
+                        &self.key(at).eq("batch", self.id.id()),
+                    )?
+                    .qty(stock_qty())?;
+                let in_stock = left.min(at.qty).max(Qty::ZERO);
+                let issues = self.issues(at, self.key(at).eq("batch", self.id.id()))?;
+                Ok(Spent {
+                    in_stock: Exact::new(in_stock.decimal() / at.qty.decimal()),
+                    weights: issues.iter().map(|i| Exact::from(i.qty)).collect(),
+                    issues,
+                })
+            }
+            InventoryMethod::Average => {
+                let issues = self.issues(at, self.key(at))?;
+                // F = Π (1 − qᵢ / Qᵢ): each issue takes the share left before it × qᵢ / Qᵢ.
+                let one = Exact::from(Qty::from_int(1));
+                let mut left = one;
+                let mut weights = Vec::with_capacity(issues.len());
+                for i in &issues {
+                    // An issue from an empty pool (negative stock is allowed) takes whatever is
+                    // left.
+                    let taken = match Exact::from(i.qty).checked_div(Exact::from(i.pool)) {
+                        Some(t) if i.pool.is_positive() => t.min_of(one),
+                        Some(_) | None => one,
+                    };
+                    let share = left * taken;
+                    weights.push(share);
+                    left -= share;
+                }
+                Ok(Spent {
+                    in_stock: left,
+                    issues,
+                    weights,
+                })
+            }
+        }
     }
-    if (judge.kept_by_register)(&r.dr_account) {
-        return Ok(Went::Other);
+
+    /// The item on the warehouse of the place.
+    fn key(&self, at: &Place) -> DimFilter {
+        DimFilter::new()
+            .eq("warehouse", at.warehouse)
+            .eq("item", self.item)
     }
-    Ok(Went::Account {
-        account: r.dr_account.clone(),
-        sub: r.dr_sub.clone(),
-        mark: crate::accounting::vat::conditional::mark_of(r)?.map(Box::new),
-    })
+
+    /// The issues of the stock `key` after the arrival at the place and before the change, each
+    /// with the quantity before it.
+    fn issues(&self, at: &Place, key: DimFilter) -> Result<Vec<Issue>> {
+        let since = MomentBound::Through(at.since);
+        let mut pool = self
+            .ctx
+            .balance_total(STOCK, &self.doc.org, since, &key)?
+            .qty(stock_qty())?;
+        let mut moves = self.ctx.movements(
+            &MovementQuery::new(STOCK, self.doc.org)
+                .filter(key)
+                .after(since)
+                .through(MomentBound::Before(self.doc.moment()))
+                .exclude_recorder(self.doc.id),
+        )?;
+        moves.sort_by_key(|m| (m.moment, m.id));
+        let mut out = Vec::new();
+        for m in moves {
+            let qty = m.row.qty(stock_qty())?;
+            if qty.is_zero() {
+                continue;
+            }
+            if m.sign < 0 {
+                out.push(Issue {
+                    moment: m.moment,
+                    qty,
+                    pool,
+                    recorder: m.recorder_id,
+                    line: m.line_no,
+                });
+                pool -= qty;
+            } else {
+                pool += qty;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Where an issue took the goods from the place, by its costing request for the key (the request
+    /// for the movement's line, if there is one).
+    fn went(&self, at: &Place, issue: &Issue) -> Result<Went> {
+        let wh = at.warehouse.to_string();
+        let on_key: Vec<StoredCostingRequest> = self
+            .ctx
+            .recorder_costing_requests(&issue.recorder)?
+            .into_iter()
+            .filter(|r| {
+                r.request.register == STOCK
+                    && r.request.item == self.item.id()
+                    && r.request.location.0.first() == Some(&wh)
+            })
+            .collect();
+        let request = on_key
+            .iter()
+            .find(|r| r.request.line_no == issue.line)
+            .or_else(|| on_key.first());
+        let Some(r) = request else {
+            return Ok(Went::Other);
+        };
+        let r = &r.request;
+        match cost_target(self.ctx.app(), r)? {
+            Some(CostTarget::Transfer(key)) => {
+                return Ok(match key.warehouse()? {
+                    Some(to) if key.is_stock() => Went::Transfer {
+                        to,
+                        account: r.dr_account.clone(),
+                        sub: r.dr_sub.clone(),
+                    },
+                    Some(_) | None => Went::Other,
+                });
+            }
+            Some(CostTarget::Receive(_) | CostTarget::Split(_)) => return Ok(Went::Other),
+            None => {}
+        }
+        let sale = self
+            .ctx
+            .document_type_of(&issue.recorder)?
+            .as_deref()
+            .is_some_and(self.judge.is_sale);
+        if sale {
+            return Ok(Went::Sale {
+                account: r.dr_account.clone(),
+                sub: r.dr_sub.clone(),
+            });
+        }
+        if (self.judge.kept_by_register)(&r.dr_account) {
+            return Ok(Went::Other);
+        }
+        Ok(Went::Account {
+            account: r.dr_account.clone(),
+            sub: r.dr_sub.clone(),
+            mark: crate::accounting::vat::conditional::mark_of(r)?.map(Box::new),
+        })
+    }
+}
+
+/// The quantity of the register «stock».
+fn stock_qty() -> &'static str {
+    crate::accounting::stock::register::StockRecord::F
+        .qty
+        .name()
 }
 
 /// Whether two parts are in the same place, ignoring their amounts.
@@ -472,7 +462,9 @@ fn same_place(a: &Lies, b: &Lies) -> bool {
         } => {
             matches!(b, Lies::Stock { warehouse: w, received: r, .. } if w == warehouse && r == received)
         }
-        Lies::Sales(_) => matches!(b, Lies::Sales(_)),
+        Lies::Sales { account, sub, .. } => {
+            matches!(b, Lies::Sales { account: a, sub: s, .. } if a == account && s == sub)
+        }
         Lies::Account {
             account, sub, mark, ..
         } => {
@@ -488,7 +480,7 @@ fn merge(parts: Vec<Lies>) -> Vec<Lies> {
     let mut out: Vec<Lies> = Vec::new();
     for p in parts {
         match out.iter_mut().find(|o| same_place(o, &p)) {
-            Some(o) => add(o, p.amount()),
+            Some(o) => add(o, p),
             None => out.push(p),
         }
     }
@@ -496,10 +488,19 @@ fn merge(parts: Vec<Lies>) -> Vec<Lies> {
     out
 }
 
-fn add(part: &mut Lies, more: Amount) {
+/// Adds the part `other` of the same place ([`same_place`]).
+fn add(part: &mut Lies, other: Lies) {
+    let more = other.amount();
+    if let (Lies::Sales { sales, .. }, Lies::Sales { sales: others, .. }) = (&mut *part, other) {
+        for (sale, amount) in others {
+            *sales.entry(sale).or_insert(Amount::ZERO) += amount;
+        }
+    }
     match part {
-        Lies::Stock { amount, .. } | Lies::Account { amount, .. } => *amount += more,
-        Lies::Sales(a) | Lies::Earlier(a) | Lies::Other(a) => *a += more,
+        Lies::Stock { amount, .. } | Lies::Sales { amount, .. } | Lies::Account { amount, .. } => {
+            *amount += more
+        }
+        Lies::Earlier(a) | Lies::Other(a) => *a += more,
     }
 }
 
@@ -626,8 +627,7 @@ pub fn cost_parts(
     if !received.is_positive() {
         return Ok(None);
     }
-    let method =
-        crate::accounting::policy::PolicyReadExt::policy(ctx, &doc.org, doc.date)?.inventory_method;
+    let method = super::method_of(ctx, &doc.org, crate::typed::Ref::new(line.item), doc.date)?;
     let sales = ctx
         .app()
         .documents_with(crate::accounting::caps::Cap::Supply(
@@ -657,7 +657,7 @@ pub fn unfollowed(parts: &[Lies]) -> Amount {
         .iter()
         .map(|p| match p {
             Lies::Earlier(a) | Lies::Other(a) => *a,
-            Lies::Stock { .. } | Lies::Sales(_) | Lies::Account { .. } => Amount::ZERO,
+            Lies::Stock { .. } | Lies::Sales { .. } | Lies::Account { .. } => Amount::ZERO,
         })
         .sum()
 }
@@ -667,8 +667,9 @@ pub fn unfollowed(parts: &[Lies]) -> Amount {
 /// відображено вибуття цих запасів»). Each part is posted as Дт <where it lies> Кт <the stock
 /// account of the line>, and the batch of the line loses the same amount (`source` gives the
 /// movements of the line's key for a signed amount it loses, with the debit account of the part as
-/// the other side of the entry). The debit is the cost of sales (902 by the item); the account and
-/// subconto of the issue (Дт 23 of the requisition, Дт 947 of the shortage); the stock of the
+/// the other side of the entry). The debit is the account and subconto of the issue (Дт 902 of the
+/// sale, by the set for a part sold in one; Дт 943 of a material sold; Дт 23 of the requisition; Дт
+/// 947 of the shortage); the stock of the
 /// warehouse the goods were transferred to (its Дт 281, where the batch gains the amount); or other
 /// operating expenses (949) for goods gone in an earlier year and for an issue whose account cannot
 /// take it.
@@ -678,7 +679,6 @@ pub fn share_rows(
     source: &mut dyn FnMut(Amount, &str) -> Result<Vec<RegMovement>>,
 ) -> Result<(Vec<GlEntry>, Vec<RegMovement>)> {
     let (mut entries, mut movements) = (Vec::new(), Vec::new());
-    let cost_of_sales = crate::accounting::chart::acc::COST_OF_GOODS_SOLD.code();
     let other = crate::accounting::chart::acc::OTHER_OPERATING_EXPENSE_ITEMS.code();
     let content = match &line.content {
         Some(c) => format!("Частка ТЗВ, що припадає на вибулі запаси партії (НП(С)БО 9 п. 9), {c}"),
@@ -693,12 +693,9 @@ pub fn share_rows(
                 received: Some((account, sub)),
                 ..
             } => (account.clone(), sub.clone(), Some(*warehouse)),
-            Lies::Sales(_) => (
-                cost_of_sales.to_string(),
-                [line.subs[0].clone(), None, None],
-                None,
-            ),
-            Lies::Account { account, sub, .. } => (account.clone(), sub.clone(), None),
+            Lies::Sales { account, sub, .. } | Lies::Account { account, sub, .. } => {
+                (account.clone(), sub.clone(), None)
+            }
             Lies::Earlier(_) | Lies::Other(_) => (other.to_string(), [None, None, None], None),
         };
         let amount = part.amount();
@@ -718,7 +715,20 @@ pub fn share_rows(
         e.dr_sub = dr_sub;
         e.cr_sub = line.subs.clone();
         entries.push(e);
-        movements.extend(source(-amount, &dr)?);
+        let taken = source(-amount, &dr)?;
+        match part {
+            // A customer return takes its share of what the sale got (`super::late_costs`).
+            Lies::Sales { sales, .. } => movements.extend(taken.into_iter().map(|m| {
+                if m.register == STOCK {
+                    m.with(&SoldShare(sales.clone()))
+                } else {
+                    m
+                }
+            })),
+            Lies::Stock { .. } | Lies::Account { .. } | Lies::Earlier(_) | Lies::Other(_) => {
+                movements.extend(taken);
+            }
+        }
         if let Some(to) = moved_to {
             let mv = if amount.is_negative() {
                 super::StockMove::issue(to, line.item).amount(-amount)
@@ -766,4 +776,35 @@ impl crate::platform::app::Point for BatchCosts {
     type Item = BatchCostSource;
     type Arity = crate::platform::app::Many;
     const NAME: &'static str = "batch_costs";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    proptest::proptest! {
+        /// The parts of a change of the cost add up to it exactly (НП(С)БО 9 п. 9 divides the whole
+        /// amount between the stock left and the stock gone), and none goes against its sign or
+        /// beyond it.
+        #[test]
+        fn the_parts_add_up_to_the_change(
+            weights in proptest::collection::vec(0i64..1_000_000, 1..12),
+            change in -100_000_000i64..100_000_000,
+        ) {
+            let weights: Vec<Exact> = weights
+                .into_iter()
+                .map(|w| Exact::from(Qty::from_int(w)))
+                .collect();
+            let change = Amount::from_scaled(change);
+            let parts = shares(&weights, change);
+            proptest::prop_assert_eq!(parts.len(), weights.len());
+            proptest::prop_assert_eq!(parts.iter().copied().sum::<Amount>(), change);
+            for part in parts {
+                proptest::prop_assert!(
+                    part.is_zero() || part.is_negative() == change.is_negative()
+                );
+                proptest::prop_assert!(part.abs() <= change.abs());
+            }
+        }
+    }
 }

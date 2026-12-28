@@ -12,7 +12,7 @@
   column-gutter: 10mm,
   {
     text(weight: "bold", val(d.org, "name"))
-    if present(val(d.org, "code")) { [, #val(d.org, "codeCaption") #val(d.org, "code")] }
+    if present(val(d.org, "code")) { [, #code-caption(d.org)#val(d.org, "code")] }
   },
   if present(d.number) { number-box(d.number, d.date) },
 )

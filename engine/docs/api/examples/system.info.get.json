@@ -8,7 +8,7 @@
       "result": {
         "name": "result",
         "value": {
-          "version": "0.24.3",
+          "version": "0.24.4",
           "dbPath": ":memory:",
           "modules": [
             {
@@ -30,7 +30,7 @@
           "today": "2027-01-15"
         },
         "x-truncated": {
-          "/modules": 17
+          "/modules": 18
         }
       },
       "x-source": {

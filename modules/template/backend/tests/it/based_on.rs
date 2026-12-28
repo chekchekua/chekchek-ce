@@ -7,11 +7,11 @@
 //! * «Прийняття на зберігання» на підставі a return to a supplier: a document of another module,
 //!   known only by its capability and read through the core view (`ByCap<…>`).
 
-use engine::caps::Cap;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::testing::{FnDocument, TestApp};
 use mod_template::TemplateModule;
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::testing::{FnDocument, TestApp};
 use pretty_assertions::assert_eq;
 
 use super::support::{post, receipt, world, world_on};
@@ -98,7 +98,7 @@ fn a_return_is_not_a_base_and_the_owner_is_the_owner_of_the_base() {
 /// it has them, so the template can read its supplier without knowing the type.
 fn with_a_return_to_a_supplier() -> TestApp {
     TestApp::builder()
-        .platform(print::PrintModule)
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(TemplateModule)
         .configure(|app| {
             app.document(FnDocument::new(
@@ -111,7 +111,7 @@ fn with_a_return_to_a_supplier() -> TestApp {
                 // The party the settlements are with (D05: a deal view reads the deal party).
                 .field(
                     FieldMeta::reference("counterparty", "Контрагент", "counterparty")
-                        .party(engine::meta::PartyMeta::default().settles()),
+                        .party(module_sdk_ledger::meta::PartyMeta::default().settles()),
                 )
                 .field(FieldMeta::reference("contract", "Договір", "contract")),
                 |_ctx, _doc| Ok(MovementSet::new()),

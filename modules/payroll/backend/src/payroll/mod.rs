@@ -38,13 +38,17 @@ pub mod usecases;
 // add it to the group it belongs to.
 
 // The accruals of the month and the environment of their calculation.
+// The pay of the month that a dismissal accrues itself.
+pub(crate) use calc::final_month::{
+    final_month, final_month_error, final_month_notices, revenue_kept, salary_accrued_by,
+};
 pub(crate) use calc::salary::{RowTraces, calc_of};
 pub(crate) use calc::{
     ACCRUAL_DOC, AccrualRow, Env as CalcEnv, PayrollDocs, T_ACCRUALS, T_TAXES, accrual_rows,
     doc_period,
 };
 // The averages: the calculation, the arithmetic, the explanation.
-pub(crate) use calc::average::{Average, AverageInputs};
+pub(crate) use calc::average::{AverageInputs, AverageResult};
 pub(crate) use domain::rules::{
     PspCoefs, PspSize, average_pay_t, psp_right, split_by_days_t, zero_t,
 };
@@ -58,10 +62,11 @@ pub(crate) use rules::notices::PayrollNotice;
 // `rules`.
 pub(crate) use domain::rules::average::avg_reasons::{AVG_BY_SALARY, AVG_LAST_PART_REST};
 pub(crate) use domain::rules::taxes::reasons::{
-    PSP_NO_APPLICATION, PSP_NOT_WAGE, PSP_OTHER_RECORD,
+    PSP_NO_APPLICATION, PSP_NOT_WAGE, PSP_OTHER_RECORD, PSP_RESIDENCE_LOST,
 };
 pub(crate) use explain::average as explain_average;
-pub(crate) use explain::salary::PLANNED_BONUS;
+pub(crate) use explain::salary::{FINAL_MONTH_PAY, PLANNED_BONUS};
+pub(crate) use extensions::person::tax_residence;
 // The accrual kinds, the civil-law contracts, the regulatory rates.
 pub(crate) use model::catalogs::accrual_kind::{
     ACCRUAL_KIND, AccrualKindItem, Kinds, Method as AccrualMethod, SICK_PERCENTS, SickPercent,
@@ -79,26 +84,39 @@ pub(crate) use documents::interim;
 pub(crate) use documents::interim::InterimAccrualLine;
 pub(crate) use documents::maternity_leave::MaternityLeaveHeader;
 pub(crate) use documents::payroll_accrual::model::AccrualLine;
+pub(crate) use documents::piece_work::trip::pay_absences;
 pub(crate) use documents::salary_payment::{PAYMENT_DOC, T_PAYMENTS};
 pub(crate) use documents::salary_payment::{PaymentLine, SalaryPaymentHeader};
 pub(crate) use documents::sick_leave::SickLeaveHeader;
 pub(crate) use documents::sick_leave::{SICK_CAUSES, SickCause};
 // Who is paid sick leave in full regardless of the tenure: the check of the 100 % on the card.
 pub(crate) use documents::sick_leave::full_pay::full_pay as sick_paid_in_full;
+// Whose sick leave goes on after a dismissal: the check of «Звільнення».
+pub(crate) use documents::sick_leave::paid_after_dismissal;
+// The labour costs of a month on 23 by employee, for the port of the hours by cost object.
+pub(crate) use queries::labor_costs::labor_costs;
+pub(crate) use queries::piece_costs::piece_work;
+pub(crate) use queries::wages_beyond_basic::wages_beyond_basic;
 // The register of the accruals, the vacation reserve, the closed months.
 pub(crate) use closing::payroll_vacation_reserve::vacation_balance;
+pub(crate) use queries::wage_places::{
+    PostedWages, WageSide, accounts_text, contribution_places, places_of, posted_wages,
+    reserve_places, same_accounts, sides_in_force,
+};
 pub(crate) use rules::closing_months;
 
-/// What the labour forms read from «Зарплата» for a month ([`reports::stat::staff::LabourFacts`]):
+pub(crate) use reports::stat::staff::LabourFacts;
+
+/// What the labour forms read from «Зарплата» for a month ([`LabourFacts`]):
 /// the hours of the staff (those of № 1-ПВ ряд. 1060, [`reports::stat::hours::month_hours`], and
 /// also of № 1-підприємництво ряд. 601) and the civil-law contracts of «Договори ЦПХ».
 pub(crate) fn labour_facts(
-    ctx: &dyn engine::prelude::PostingReads,
-    org: &kernel::Id,
-    p: kernel::Period,
-) -> engine::prelude::Result<reports::stat::staff::LabourFacts> {
+    ctx: &dyn module_sdk_ledger::prelude::PostingReads,
+    org: &module_sdk_ledger::kernel::Id,
+    p: module_sdk_ledger::kernel::Period,
+) -> module_sdk_ledger::prelude::Result<LabourFacts> {
     let list = reports::stat::staff::StatList::load(ctx, org)?;
-    Ok(reports::stat::staff::LabourFacts {
+    Ok(LabourFacts {
         hours: reports::stat::hours::month_hours(ctx, org, &list, p)?,
         contracts: list.contracts(),
     })
@@ -112,10 +130,10 @@ pub(crate) use registers::payroll_accruals::{
 /// та пологами». The fill is computed over bounded reads; a document of another type is left as it
 /// is.
 pub(crate) fn compute_averages(
-    ctx: &dyn engine::BoundedReads,
-    doc: &mut engine::prelude::Document,
-) -> engine::prelude::Result<()> {
-    use engine::typed::Kind;
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut module_sdk_ledger::prelude::Document,
+) -> module_sdk_ledger::prelude::Result<()> {
+    use module_sdk_ledger::typed::Kind;
     let t = doc.doc_type.as_str();
     if t == documents::average_payment::AveragePayment::CODE {
         documents::average_payment::compute(ctx, doc)
@@ -133,6 +151,6 @@ pub(crate) use registers::payroll_taxes::employer_contributions;
 pub(crate) use print::common::{OrderData, average_block, employee_block, exact_daily};
 pub(crate) use print::traced;
 pub(crate) use regforms::d5::termination_text;
-pub(crate) use regforms::tax_calc::tax_calc;
+pub(crate) use regforms::tax_calc::AccruedPay;
 pub(crate) use reports::payslip::owed as payslip_owed;
 pub(crate) use reports::payslip::print::payslip::deduction_label;

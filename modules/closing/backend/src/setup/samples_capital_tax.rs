@@ -1,10 +1,11 @@
 //! Sample documents of the operation equated to the withdrawal of capital and of the return under
-//! it (`print::samples::on_demand`, registered by `super::contributions`). They are drafts made on
-//! top of the demo year, because the demo company is not a Дія Сіті resident on the special
-//! conditions. Their amounts and dates are sample data, not norms.
+//! it (`module_sdk_ledger::print::samples::on_demand`, registered by `super::contributions`). They
+//! are drafts made on top of the demo year, because the demo company is not a Дія Сіті resident on
+//! the special conditions. Their amounts and dates are sample data, not norms.
 
-use engine::prelude::*;
-use engine::typed::{Body, Kind};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::typed::{Body, Kind};
 use serde::Serialize;
 
 use crate::documents::capital_withdrawal::WithdrawalHeader;
@@ -53,7 +54,7 @@ fn draft(
         post: false,
     };
     let saved = ctx.call_method("doc.save", serde_json::to_value(params)?)?;
-    print::samples::id_of(&saved)
+    samples::id_of(&saved)
 }
 
 /// The demo company is not a Дія Сіті resident on the special conditions: the operation equated to

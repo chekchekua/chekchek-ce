@@ -2,17 +2,17 @@
 //! opening balances, transfers and revaluations) and the tax accruals of `assets.tax_depreciation`.
 //! Read by the report `assets.depreciation_sheet` and the tax differences of the profit tax.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::acc;
+use module_sdk_ledger::acc;
 
 use crate::model::accounts::DEPRECIATION_ROOT;
 use crate::registers::{TaxOp, TaxRecord};
 
 /// Accounting depreciation entries in a range: the credit of 13x except opening balances (Dt 00),
-/// transfers within 13x and the revaluation of the accumulated depreciation against equity (Dt 41x
-/// Ct 13x, П(С)БО 7 п. 16–18). The revaluation is not accrued depreciation and not a tax difference
-/// of ПКУ пп. 138.1.
+/// transfers within 13x, the revaluation of the accumulated depreciation against equity (Dt 41x Ct
+/// 13x, П(С)БО 7 п. 16–18) and an impairment loss (Dt 972 Ct 13x, п. 31). Neither of the last two is
+/// accrued depreciation: п. 138.1 ПКУ names the loss apart from it (абз. 2 and абз. 3).
 pub fn depreciation_entries(
     ctx: &dyn PostingReads,
     org: &Id,
@@ -32,6 +32,7 @@ pub fn depreciation_entries(
             e.entry.dr != acc::OPENING_BALANCES.code()
                 && !e.entry.dr.starts_with(DEPRECIATION_ROOT.code())
                 && !e.entry.dr.starts_with(acc::REVALUATION_CAPITAL.code())
+                && !e.entry.dr.starts_with(acc::IMPAIRMENT_LOSSES.code())
         })
         .collect())
 }

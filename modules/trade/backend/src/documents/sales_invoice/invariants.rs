@@ -1,18 +1,21 @@
-//! Invariants of a sale over its structure (`engine::typed::DocInvariants`): the rows, the
-//! warehouse, a shop at sale prices, the customs declaration of an export and the contract. The
+//! Invariants of a sale over its structure (`module_sdk_ledger::typed::DocInvariants`): the rows,
+//! the warehouse, a shop at sale prices, the customs declaration of an export and the contract. The
 //! pipeline runs them on posting with the generic checks, reporting all errors together (1001).
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::ports::item_sets::{part_of_other_vat, parts_of};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::model::{SalesInvoice, SalesInvoiceHeader, SalesInvoiceTables};
+use crate::documents::common::service_revenue::names_rent;
 use crate::documents::common::{
     CUSTOMS_NUMBER_FORMAT, Side, check_lines, collect, customs_number_ok, is_export_sale,
     line_draft, load_deal, no_rows, refuse_free_rows, refuse_free_rows_but,
 };
-use crate::documents::model::{SaleServiceRow, SaleServiceRowDraft};
+use crate::documents::model::{SaleGoodsRow, SaleServiceRow, SaleServiceRowDraft};
 
 line_draft!(SaleServiceRowDraft);
+use crate::ports::lease_acts;
 use crate::ports::retail_pricing::refuse_sale_store;
 
 /// The hint for a sale's goods row with the price 0,00.
@@ -28,7 +31,7 @@ impl DocInvariants for SalesInvoice {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, t) = (SalesInvoiceHeader::F, SalesInvoiceTables::F);
@@ -80,8 +83,16 @@ impl DocInvariants for SalesInvoice {
             header.warehouse,
             errors,
         )?;
+        check_sets(doc, ctx, errors)?;
+        super::resold::check(doc, ctx, errors)?;
         check_customs_declaration(doc, ctx, errors)?;
-        super::unit_codes::check(doc, ctx, errors)?;
+        if let Some(contract) = header.contract
+            && names_rent(ctx, contract, doc.doc.date, &tables.services)?
+            && let Some(refusal) = lease_acts::refusal(ctx, &contract.id(), doc.doc.date)?
+            && !already_posted(ctx, &doc.doc)?
+        {
+            errors.push(h.contract.error(refusal));
+        }
         collect(
             errors,
             load_deal(
@@ -96,6 +107,43 @@ impl DocInvariants for SalesInvoice {
     }
 }
 
+/// Whether the sale is posted already. An earlier version of the program posted the act of a month
+/// whose rent was received as a lease payment, so such a sale is posted and saved again, and only a
+/// new posting is refused. The checks of a posting read the version being saved, so a change of a
+/// posted sale is not refused either.
+fn already_posted(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
+    Ok(ctx
+        .document_opt(&doc.id)?
+        .is_some_and(|stored| stored.is_posted()))
+}
+
+/// A set sold by its parts is one line of a tax invoice at one rate, and an exemption cannot be
+/// waived (ПКУ п. 30.4, 194.1): the cards may have changed since the composition was saved.
+fn check_sets(
+    doc: &DocDraft<SalesInvoice>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    if !ctx.is_vat_payer(&doc.doc.org, doc.doc.date)? {
+        return Ok(());
+    }
+    for (i, row) in doc.tables.goods.iter().enumerate() {
+        let Some(set) = row.item else { continue };
+        let parts = parts_of(ctx, set)?;
+        if let Some(part) = part_of_other_vat(ctx, set, parts.iter().map(|p| p.item))? {
+            errors.push(SalesInvoiceTables::F.goods.row_error(
+                i,
+                SaleGoodsRow::F.item,
+                format!(
+                    "ставка ПДВ або код пільги складової «{}» інші, ніж у набору: зберіть набір документом «Комплектація» або продайте складові окремими рядками",
+                    ctx.repr(&part.id().to_string())?
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks the customs declaration fields: they are allowed only for an export sale of goods (a
 /// contract with the mode «Експорт», regardless of the buyer's residence), and the number must have
 /// the format of `DGNUM_MD`. The date is not tied to the document date: the declaration may be
@@ -103,7 +151,7 @@ impl DocInvariants for SalesInvoice {
 /// declaration (п. 187.1 ПКУ).
 fn check_customs_declaration(
     doc: &DocDraft<SalesInvoice>,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
     let h = SalesInvoiceHeader::F;

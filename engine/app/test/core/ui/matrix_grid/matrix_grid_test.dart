@@ -837,6 +837,48 @@ void main() {
       expect(grid.rowLabels, ['ТОВ «Акорд»', 'ТОВ «Берег»']);
     });
 
+    testWidgets('sorted by a total the server recalculates: the cursor and the '
+        'number being typed stay on their row', (tester) async {
+      MatrixInfo figures(String a, String b) => MatrixInfo(
+        rowInfo: [
+          {'counterparty': _a, 'totalQty': a},
+          {'counterparty': _b, 'totalQty': b},
+        ],
+      );
+      final info = ValueNotifier(figures('6', '2.5'));
+      addTearDown(info.dispose);
+      final changes = _Changes();
+      await pumpHost(
+        tester,
+        ValueListenableBuilder(
+          valueListenable: info,
+          builder: (context, info, _) => _Host(
+            table: _deliveriesTotalled,
+            rows: _deliveryRows,
+            changes: changes,
+            values: const {'month': '2026-02'},
+            info: info,
+          ),
+        ),
+        window: const Size(1600, 900),
+      );
+      final grid = ScreenHarness(tester).first(MatrixGridHarness.kind);
+      await grid.sortBy(0);
+      expect(grid.rowValues, [_b, _a]);
+      await grid.selectCell(_a, '2026-02-05');
+      await grid.startTyping('4');
+
+      info.value = figures('1', '2.5');
+      await grid.settle();
+      expect(grid.rowValues, [_a, _b]);
+      expect(grid.isEditing, isTrue);
+      expect(grid.currentCell.$1, _a);
+      await grid.pressInGrid(LogicalKeyboardKey.enter);
+
+      final typed = changes.rows!.singleWhere((r) => r['day'] == '2026-02-05');
+      expect(typed['counterparty'], _a);
+    });
+
     testWidgets('a number typed where the value is a code goes to the hours '
         '(the server decides the code); a code typed alone has no hours (the '
         'server decides them); «Р8 РН2» and the Latin layout are read', (

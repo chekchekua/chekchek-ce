@@ -22,8 +22,8 @@
 //!   on which the person is on the staff list is not counted again (п. 2.6.2).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::documents::vacation::{VacationHeader, VacationKind};
 use crate::hr::model::calendar::{Calendar, days};
@@ -75,12 +75,19 @@ pub struct StaffDay<'c> {
     pub card: &'c Card<'c>,
 }
 
+/// A posted unpaid leave of martial law (ч. 3 ст. 12 Закону № 2136-IX).
+pub struct MartialLeave {
+    pub employee: Id,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+}
+
 /// What the rule reads from an organization: the absences, the production calendar and the unpaid
-/// leaves of martial law (employee, from, to; read only by [`ListRule::Form1Pv`]).
+/// leaves of martial law (read only by [`ListRule::Form1Pv`]).
 pub struct StaffRules {
     absences: Absences,
     cal: Calendar,
-    martial: Vec<(Id, NaiveDate, NaiveDate)>,
+    martial: Vec<MartialLeave>,
 }
 
 impl StaffRules {
@@ -94,12 +101,12 @@ impl StaffRules {
             {
                 continue;
             }
-            if let (Some(e), Some(f), Some(t)) = (
+            if let (Some(employee), Some(from), Some(to)) = (
                 d.header.read(VacationHeader::F.employee)?.map(|e| e.id()),
                 d.header.read(VacationHeader::F.start_date)?,
                 d.header.read(VacationHeader::F.end_date)?,
             ) {
-                martial.push((e, f, t));
+                martial.push(MartialLeave { employee, from, to });
             }
         }
         Ok(StaffRules::of(
@@ -110,7 +117,7 @@ impl StaffRules {
     }
 
     /// The rules built from given absences, calendar and unpaid leaves of martial law.
-    pub fn of(absences: Absences, cal: Calendar, martial: Vec<(Id, NaiveDate, NaiveDate)>) -> Self {
+    pub fn of(absences: Absences, cal: Calendar, martial: Vec<MartialLeave>) -> Self {
         StaffRules {
             absences,
             cal,
@@ -153,7 +160,7 @@ impl StaffRules {
                     || !self
                         .martial
                         .iter()
-                        .any(|(e, f, t)| e == c.employee && *f <= d && d <= *t))
+                        .any(|l| l.employee == *c.employee && l.from <= d && d <= l.to))
         })
     }
 
@@ -248,7 +255,7 @@ mod tests {
                         expense_account: None,
                         hourly: false,
                         expense_item: None,
-                        dims: engine::analytics::Analytics::new(),
+                        dims: module_sdk_ledger::analytics::Analytics::new(),
                     },
                     source: None,
                 })

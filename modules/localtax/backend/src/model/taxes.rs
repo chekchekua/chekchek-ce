@@ -3,10 +3,10 @@
 //! module's expense items ([`TaxExpense`]). These are predefined items (1С «Предопределенные»):
 //! code finds them by the item's stable code, never by a code string written where they are used.
 
-use engine::core_catalogs::Predefined;
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::Predefined;
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 /// A tax of the module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

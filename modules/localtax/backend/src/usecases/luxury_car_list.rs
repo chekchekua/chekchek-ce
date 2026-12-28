@@ -3,10 +3,10 @@
 //! suggestion: the tax is accrued by the explicit mark of the card.
 
 use crate::model::catalogs::LuxuryEntry;
-use engine::access::CatAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -14,7 +14,7 @@ use crate::extensions::vehicle::is_tax_object;
 use crate::model::catalogs::{LUXURY_ENTRY, LuxuryEntryData, VEHICLE};
 use crate::model::objects::Car;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct LuxuryMatchInput {
         vehicle: ["required", "uuid"],
@@ -60,18 +60,18 @@ impl Query for LuxuryCarList {
         &[("vehicle", "Легковий автомобіль"), ("year", "Рік")];
     /// An unknown vehicle.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = LuxuryMatchInput;
     type Output = Vec<Candidate>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: LuxuryMatchInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<Vec<Candidate>> {
         let item = ctx.catalog_item_of(VEHICLE, &input.vehicle)?;
         if !is_tax_object(&item.data)? {
@@ -140,7 +140,7 @@ impl Query for LuxuryCarList {
         out.sort_by_cached_key(|c| {
             (
                 std::cmp::Reverse(c.matched.len()),
-                engine::catalog::uk_sort_key(&c.name),
+                module_sdk_ledger::catalog::uk_sort_key(&c.name),
             )
         });
         Ok(out)

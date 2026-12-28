@@ -3,16 +3,17 @@
 //! from them.
 
 use chrono::NaiveDate;
-use engine::kinds::{Contract, Counterparty};
-use engine::links::{Corrects, TaxDocument};
-use engine::prelude::*;
-use engine::typed::{AnyDoc, DocFields, Kind, Link, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, CounterpartyBranch};
+use module_sdk_ledger::links::{Corrects, TaxDocument};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDoc, DocFields, Kind, Link, Ref};
 
 use crate::invoices::documents::rows::{AdjustmentTables, InvoiceTotals};
 use crate::invoices::documents::tax_invoice::{TaxInvoice, TaxInvoiceHeader};
 use crate::model::codes::{AdjustmentKind, AdjustmentReason};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Розрахунок коригування» (`vat.tax_adjustment`). An increase books nothing, because the
     /// document that raised the price or the quantity has already booked its liability (an
     /// adjustment to a tax invoice of a nonresident's services is the exception). A decrease leaves
@@ -21,7 +22,7 @@ engine::document_kind!(
     /// [`super::decrease_entry`]).
     pub TaxAdjustment = "vat.tax_adjustment"
 );
-engine::typed_document!(TaxAdjustment => header = TaxAdjustmentHeader, tables = AdjustmentTables, totals = InvoiceTotals);
+module_sdk_ledger::typed_document!(TaxAdjustment => header = TaxAdjustmentHeader, tables = AdjustmentTables, totals = InvoiceTotals);
 
 /// The header of «Розрахунок коригування».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -35,12 +36,14 @@ pub struct TaxAdjustmentHeader {
     pub tax_invoice: Option<Link<Corrects, TaxInvoice>>,
     #[field(
         label = "Вид коригування",
+        facet = "Податки",
         default_value(json!(AdjustmentKind::Decrease.code())),
         hint = "РК на зменшення реєструє в ЄРПН покупець"
     )]
     pub kind: AdjustmentKind,
     #[field(
         label = "Причина коригування",
+        facet = "Податки",
         default_value(json!(AdjustmentReason::Return.code()))
     )]
     pub reason: AdjustmentReason,
@@ -63,6 +66,15 @@ pub struct TaxAdjustmentHeader {
     pub counterparty: Option<Ref<Counterparty>>,
     #[field(key, label = "Договір", meta = crate::invoices::documents::common::adjustment_contract)]
     pub contract: Option<Ref<Contract>>,
+    /// The branch of the buyer that an adjustment of the header corrects the invoice to (Порядок
+    /// № 1307, п. 22). Any other adjustment repeats the branch of its invoice.
+    #[field(
+        label = "Філія покупця",
+        ctor = module_sdk_ledger::core_catalogs::branch_ref(Self::F.counterparty.name()),
+        hint = "Правильна філія, якщо РК виправляє її в заголовку ПН. Порожньо — філія з ПН",
+        visible_when(Condition::field_in(Self::F.reason, &[AdjustmentReason::HeaderError.code()]))
+    )]
+    pub buyer_branch: Option<Ref<CounterpartyBranch>>,
     #[field(
         label = "Порядковий номер РК",
         plain,
@@ -113,9 +125,22 @@ pub struct TaxAdjustmentHeader {
         facet = "Підстава"
     )]
     pub previous_invoice_date: Option<NaiveDate>,
-    /// Set when the goods of a row need the VIN codes or IMEI of their units
-    /// ([`crate::invoices::documents::unit_codes::shown`]); it shows the column «VIN / IMEI» (the
-    /// same field as on the tax invoice).
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
+    /// П. 24 Порядку № 1307: an adjustment of the export of separate kinds of goods by пп. «б», «в»
+    /// пп. 97.4 names the customs declaration (`R002G1D`, `R002G2S` of J1201216).
+    #[field(
+        label = "Митна декларація: номер",
+        hint = "Для вивезення окремих видів товарів (ПН типу 22): митна декларація, за якою товар вивезено",
+        facet = "Податки"
+    )]
+    pub customs_declaration_number: Option<String>,
+    #[field(label = "Митна декларація: дата", facet = "Податки")]
+    pub customs_declaration_date: Option<NaiveDate>,
+    /// The norm of an exemption that the handbooks of the ДПС do not have yet (`R003G10S`): the
+    /// field that accompanies the conditional code of the benefit (Порядок № 1307 п. 16 пп. 7).
+    #[field(
+        label = "Норма звільнення від ПДВ",
+        hint = "Лише для пільги з кодом 99999999: норма, за якою операцію звільнено. Якщо не заповнено — з податкової накладної, що коригується",
+        facet = "Податки"
+    )]
+    pub benefit_norm: Option<String>,
 }

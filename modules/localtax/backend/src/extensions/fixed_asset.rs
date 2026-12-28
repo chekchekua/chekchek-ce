@@ -1,10 +1,10 @@
 //! Local tax objects on the core's fixed asset card (the extension `Of<FixedAsset>`): the land
 //! plots and real estate kept as that asset are its related objects.
 
-use engine::assets::FixedAsset;
-use engine::extension::{ExtDecl, Extension, Of};
-use engine::meta::RelatedMeta;
-use engine::typed::{NoFields, NoTables};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::extension::{ExtDecl, Extension, Of};
+use module_sdk_ledger::meta::RelatedMeta;
+use module_sdk_ledger::typed::{NoFields, NoTables};
 
 use crate::model::catalogs::{LAND_PLOT, LandPlotData, REAL_ESTATE, RealEstateData};
 

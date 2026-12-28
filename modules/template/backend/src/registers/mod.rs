@@ -12,8 +12,8 @@ pub mod template_place_balance;
 pub use template_balance::{TEMPLATE_BALANCE, TemplateBalanceRecord, movement};
 pub use template_place_balance::TemplatePlaceRecord;
 
-use engine::ModuleBuilder;
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::typed::RegisterRecord;
 
 /// Registers the registers. The handle of `m.register` declares that register's mirror: the mirror
 /// rules are derived from the declaration, and the core's month-end rule reads every declaration of

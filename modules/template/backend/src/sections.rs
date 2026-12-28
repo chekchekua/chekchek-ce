@@ -3,10 +3,10 @@
 //! itself are placed: a core type is placed by the extension that adds to it (`d.place`), and
 //! another module's type by that module.
 
-use engine::app::{ItemRef, Menu};
-use engine::meta::Placement;
-use engine::sections::{Action, SectionRef};
-use engine::{AccountingArea, ModuleBuilder, SectionMeta};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::meta::Placement;
+use module_sdk_ledger::sections::{Action, SectionRef};
+use module_sdk_ledger::{AccountingArea, ModuleBuilder, SectionMeta};
 
 use crate::documents::template_operation::TemplateOperation;
 use crate::model::SECTION;
@@ -53,7 +53,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The screen of the module's program settings (`model/settings.rs`), filtered to this module.
     // There is one such screen per section (D02), so it goes in the module's own section, never in
     // a shared one.
-    m.menu(Menu::processor(engine::settings::screen(
+    m.menu(Menu::processor(module_sdk_ledger::settings::screen(
         m.id(),
         SECTION,
         900,

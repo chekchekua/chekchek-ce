@@ -5,9 +5,13 @@
 //! record in the register `org_category`.
 
 use chrono::NaiveDate;
-use engine::kinds::Organization;
-use engine::notice::{Notice, Notices};
-use engine::typed::Kind;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::PriorYearSource;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::year_frame::YearFrame;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -20,14 +24,14 @@ use crate::rules::notices::category::CategoryNotice;
 /// № 996-XIV у ред. Закону № 2164-VIII, C2, see [`crate::model::norms::CATEGORY_BEFORE_2018`]). The
 /// numbers never come from the code.
 pub fn thresholds(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     date: NaiveDate,
-) -> engine::Result<Option<Thresholds>> {
+) -> module_sdk_ledger::Result<Option<Thresholds>> {
     use crate::model::norms::*;
-    use engine::norms::keys::{Norm, NotInForce};
-    let th = |[assets, revenue]: [Norm<kernel::Exact, NotInForce>; 2],
+    use module_sdk_ledger::norms::keys::{Norm, NotInForce};
+    let th = |[assets, revenue]: [Norm<module_sdk_ledger::kernel::Exact, NotInForce>; 2],
               employees: Norm<u32, NotInForce>|
-     -> engine::Result<Option<Threshold>> {
+     -> module_sdk_ledger::Result<Option<Threshold>> {
         Ok(
             match (
                 assets.on(ctx, date)?,
@@ -108,12 +112,12 @@ pub struct CategoryComputation {
 }
 
 impl IndicatorSource {
-    /// The source of a previous-year value ([`kernel::PriorYearSource`]).
-    pub fn of(source: kernel::PriorYearSource) -> IndicatorSource {
+    /// The source of a previous-year value ([`module_sdk_ledger::kernel::PriorYearSource`]).
+    pub fn of(source: module_sdk_ledger::kernel::PriorYearSource) -> IndicatorSource {
         match source {
-            kernel::PriorYearSource::Ledger => IndicatorSource::Ledger,
-            kernel::PriorYearSource::Comparatives => IndicatorSource::Comparatives,
-            kernel::PriorYearSource::Entered => IndicatorSource::Entered,
+            PriorYearSource::Ledger => IndicatorSource::Ledger,
+            PriorYearSource::Comparatives => IndicatorSource::Comparatives,
+            PriorYearSource::Entered => IndicatorSource::Entered,
         }
     }
 }
@@ -127,12 +131,12 @@ pub struct Entered {
 }
 
 fn indicators_of(
-    ctx: &dyn engine::PostingReads,
-    org: &kernel::Id,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &module_sdk_ledger::kernel::Id,
     year: i32,
     entered: Entered,
     notes: &mut Vec<Notice>,
-) -> engine::Result<(
+) -> module_sdk_ledger::Result<(
     Indicators,
     IndicatorSource,
     IndicatorSource,
@@ -140,26 +144,29 @@ fn indicators_of(
 )> {
     let prev = year - 1;
     let prev_year =
-        kernel::Year::new(prev).map_err(|e| engine::Error::field("year", e.to_string()))?;
+        Year::new(prev).map_err(|e| module_sdk_ledger::Error::field("year", e.to_string()))?;
     let end = prev_year.last_day();
     let rate_code = crate::model::norms::EUR_AVG_RATE.code(&prev.to_string());
     let rate = crate::model::norms::EUR_AVG_RATE
         .on(ctx, &prev.to_string(), end)
         .map(|e| EurRate::new(e.decimal()))
         .map_err(|_| {
-        engine::Error::business(format!(
+        module_sdk_ledger::Error::business(format!(
             "Не задано середньорічний курс НБУ євро за {prev} рік (норма {rate_code}): додайте її версію в «Нормах законодавства»"
         ))
     })?;
     // Assets (line 1300 on 31.12 of the previous year) and net revenue (line 2000 of the previous
     // year) come from the single provider of previous-year values: the ledger when the program has
     // the period, the comparatives otherwise, each with its source.
-    let frame = engine::year_frame::YearFrame::of(
+    let frame = YearFrame::of(
         ctx,
         org,
-        kernel::Year::new(year).map_err(|e| engine::Error::field("year", e.to_string()))?,
+        Year::new(year).map_err(|e| module_sdk_ledger::Error::field("year", e.to_string()))?,
     )?;
-    let prior = |form: &str, column, line: &str| -> engine::Result<(Hryvnias, IndicatorSource)> {
+    let prior = |form: &str,
+                 column,
+                 line: &str|
+     -> module_sdk_ledger::Result<(Hryvnias, IndicatorSource)> {
         Ok(
             match crate::ports::prior_year::prior_year_figure(
                 ctx,
@@ -177,7 +184,7 @@ fn indicators_of(
             },
         )
     };
-    use engine::year_frame::PriorColumn;
+    use module_sdk_ledger::year_frame::PriorColumn;
     let (assets, a_src) = match entered.assets {
         Some(a) => (a, IndicatorSource::Entered),
         None => prior("1-м", PriorColumn::YearStart, "1300")?,
@@ -239,10 +246,10 @@ fn indicators_of(
 }
 
 /// Computes «Середня кількість працівників» of a year from the personnel records (the port
-/// `engine::ports::Staffing`, [`crate::queries::survey::workers::annual_workers`], the same
-/// computation as гр. 1 of № 1-підприємництво). It is the sum of the three indicators of Інструкція
-/// зі статистики кількості працівників (наказ Держкомстату від 28.09.2005 № 286), п. 3.1:
-/// «середньооблікової кількості штатних працівників; середньої кількості зовнішніх сумісників;
+/// `module_sdk_ledger::ports::Staffing`, [`crate::queries::survey::workers::annual_workers`], the
+/// same computation as гр. 1 of № 1-підприємництво). It is the sum of the three indicators of
+/// Інструкція зі статистики кількості працівників (наказ Держкомстату від 28.09.2005 № 286), п.
+/// 3.1: «середньооблікової кількості штатних працівників; середньої кількості зовнішніх сумісників;
 /// середньої кількості працюючих за цивільно-правовими договорами». A gig specialist counts as a
 /// civil-law contract; a sole proprietor does not count (п. 3.3); a staff member who also has a
 /// civil-law contract with the same employer counts once, as staff (п. 2.6.2). This is the
@@ -259,14 +266,14 @@ fn indicators_of(
 /// nobody worked during the year (the organization card is then used); an error of the personnel
 /// records is returned, not replaced by the card.
 pub fn annual_average_employees(
-    ctx: &dyn engine::PostingReads,
-    org: &kernel::Id,
-    year: kernel::Year,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &module_sdk_ledger::kernel::Id,
+    year: module_sdk_ledger::kernel::Year,
     notes: &mut Vec<Notice>,
-) -> engine::Result<Option<i64>> {
+) -> module_sdk_ledger::Result<Option<i64>> {
     use crate::queries::survey::workers::{annual_workers, even_of_months};
-    use engine::ports::WorkerKind;
-    let Some(staffing) = ctx.port::<dyn engine::ports::Staffing>() else {
+    use module_sdk_ledger::ports::WorkerKind;
+    let Some(staffing) = ctx.port::<dyn module_sdk_ledger::ports::Staffing>() else {
         return Ok(None);
     };
     let w = annual_workers(ctx, staffing, org, year, |_, _| Ok(()))?;
@@ -298,7 +305,8 @@ pub fn annual_average_employees(
         if sum % 12 == 6 && n * 12 < sum {
             // not-a-norm: technical: a calendar constant, 12 months in a year (the average for a
             // year = the sum of the months ÷ 12)
-            let exact = kernel::Exact::new(Decimal::from(sum) / Decimal::from(12));
+            let exact = Decimal::from(sum) / Decimal::from(12);
+            let exact = Exact::new(exact);
             notes.push(Notice::new(
                 CategoryNotice::EmployeesEvenDigit,
                 format!(
@@ -339,10 +347,10 @@ pub fn annual_average_employees(
 /// фінансової звітності»), so two different numbers in one set of statements contradict each other.
 /// Returns `None` if the card is empty, the personnel records give nothing, or the numbers agree.
 pub fn card_employees_warning(
-    ctx: &dyn engine::PostingReads,
-    org: &kernel::Id,
-    year: kernel::Year,
-) -> engine::Result<Option<String>> {
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &module_sdk_ledger::kernel::Id,
+    year: module_sdk_ledger::kernel::Year,
+) -> module_sdk_ledger::Result<Option<String>> {
     let item = ctx.catalog_item_of(Organization::CODE, org)?;
     let Some(card) = item
         .data
@@ -378,23 +386,23 @@ pub fn card_employees_warning(
 /// застосовують показники на дату складання річної фінансової звітності»), the result is K1, and
 /// the rule does not apply.
 pub fn compute_for_year(
-    ctx: &dyn engine::PostingReads,
-    org: &kernel::Id,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &module_sdk_ledger::kernel::Id,
     year: i32,
     entered: Entered,
-) -> engine::Result<CategoryComputation> {
+) -> module_sdk_ledger::Result<CategoryComputation> {
     let mut notes = Vec::new();
     // Take the thresholds of the year the category is determined for, as of its first day (the
     // indicators are those of the previous year on 31.12): the category of 2018 uses the criteria
     // of Закон № 2164-VIII in force from 01.01.2018 (a read on 31.12 of the previous year would
     // find no version).
     let year_start = |y: i32| {
-        kernel::Year::new(y)
-            .map(kernel::Year::first_day)
-            .map_err(|e| engine::Error::field("year", e.to_string()))
+        Year::new(y)
+            .map(Year::first_day)
+            .map_err(|e| module_sdk_ledger::Error::field("year", e.to_string()))
     };
     let Some(th) = thresholds(ctx, year_start(year)?)? else {
-        return Err(engine::Error::field(
+        return Err(module_sdk_ledger::Error::field(
             "year",
             crate::model::norms::CATEGORY_BEFORE_2018,
         ));
@@ -413,7 +421,9 @@ pub fn compute_for_year(
             Ok(k) => Some(k),
             // saturate: there is no K2 when the rate of the year is not set or the year is outside
             // the books (`indicators_of` refuses); a failed read is an error, not «no K2»
-            Err(engine::Error::Business(_) | engine::Error::Validation { .. }) => None,
+            Err(
+                module_sdk_ledger::Error::Business(_) | module_sdk_ledger::Error::Validation { .. },
+            ) => None,
             Err(e) => return Err(e),
         };
         let k2 = match known

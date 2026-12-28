@@ -4,7 +4,7 @@
 //! specific to its own subject here. A module of `ledgerd` also adds each role to the program's
 //! glossary with the same label and norm.
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 /// Поклажодавець: the owner who hands a thing to the custodian for safekeeping (ЦКУ ст. 936).
 /// Off-balance safekeeping involves no settlements, so the role has no settlement side.

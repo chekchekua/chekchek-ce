@@ -229,19 +229,22 @@ pub(crate) fn put_closing(conn: &Connection, v: &ClosingVerdict) -> Result<()> {
             OR (excluded.seq_org = seq_org AND excluded.seq_global > seq_global)"
     );
     platform_write(|| {
-        conn.prepare_cached(&sql)?.execute(rusqlite::params![
-            v.org,
-            v.period,
-            v.stamp.org.get(),
-            v.stamp.global.get(),
-            v.inputs,
-            v.regulated,
-            v.full,
-            v.ledger,
-            v.card_refs,
-            v.norms,
-            v.stamp.build.stored(),
-        ])
+        conn.execute(
+            &sql,
+            rusqlite::params![
+                v.org,
+                v.period,
+                v.stamp.org.get(),
+                v.stamp.global.get(),
+                v.inputs,
+                v.regulated,
+                v.full,
+                v.ledger,
+                v.card_refs,
+                v.norms,
+                v.stamp.build.stored(),
+            ],
+        )
     })?;
     Ok(())
 }
@@ -261,16 +264,19 @@ pub(crate) fn put_document(conn: &Connection, v: &DocumentVerdict) -> Result<()>
                 OR (excluded.seq_org = seq_org AND excluded.seq_global > seq_global)))"
     );
     platform_write(|| {
-        conn.prepare_cached(&sql)?.execute(rusqlite::params![
-            v.org,
-            v.doc,
-            v.stamp.org.get(),
-            v.stamp.global.get(),
-            v.version,
-            v.inputs,
-            v.result,
-            v.stamp.build.stored(),
-        ])
+        conn.execute(
+            &sql,
+            rusqlite::params![
+                v.org,
+                v.doc,
+                v.stamp.org.get(),
+                v.stamp.global.get(),
+                v.version,
+                v.inputs,
+                v.result,
+                v.stamp.build.stored(),
+            ],
+        )
     })?;
     Ok(())
 }
@@ -291,17 +297,20 @@ pub(crate) fn put_read(conn: &Connection, v: &ReadMemo) -> Result<()> {
             OR (excluded.seq_org = seq_org AND excluded.seq_global > seq_global)"
     );
     platform_write(|| {
-        conn.prepare_cached(&sql)?.execute(rusqlite::params![
-            v.org,
-            v.kind,
-            v.stamp.org.get(),
-            v.stamp.global.get(),
-            v.slot,
-            v.args,
-            v.stamp.build.stored(),
-            v.inputs,
-            v.result,
-        ])
+        conn.execute(
+            &sql,
+            rusqlite::params![
+                v.org,
+                v.kind,
+                v.stamp.org.get(),
+                v.stamp.global.get(),
+                v.slot,
+                v.args,
+                v.stamp.build.stored(),
+                v.inputs,
+                v.result,
+            ],
+        )
     })?;
     Ok(())
 }

@@ -1,10 +1,10 @@
 //! The scope of one average trade markup percentage (П(С)БО 9 п. 22): a store, or an item of a
 //! store when the policy keeps 285 per item (`markupScope = ITEM`).
 
-use engine::acc;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::registers::RetailSalesRecord;
 

@@ -2,26 +2,30 @@
 //! document, with the cash-flow item inferred from that account. A corresponding account kept in a
 //! shared register moves it like a manual entry.
 //!
-//! On the account of the settlements of a contract of supply (`engine::settlements::contract_side`:
-//! 36x, 63x, 371, 681 of every contract, 377 / 685 … of a sale or a purchase) the money is a
-//! payment under the contract or its refund (tr-c-01). [`super::settlement::payment`] posts it with
-//! the chosen account ([`super::settlement::Chosen`]), so the debt, the advance and its VAT, the
-//! VAT of the settlements and the first event in `vat_events` are those of «Оплата від покупця» /
-//! «Оплата постачальнику».
+//! On the account of the settlements of a contract of supply
+//! (`module_sdk_ledger::settlements::contract_side`: 36x, 63x, 371, 681 of every contract, 377 /
+//! 685 … of a sale or a purchase) the money is a payment under the contract or its refund
+//! (tr-c-01). [`super::settlement::payment`] posts it with the chosen account
+//! ([`super::settlement::Chosen`]), so the debt, the advance and its VAT, the VAT of the
+//! settlements and the first event in `vat_events` are those of «Оплата від покупця» / «Оплата
+//! постачальнику».
 //!
 //! Money in a currency on a currency account outside the settlements of a contract (685 —
 //! винагорода нерезиденту, 377 — продаж ОЗ, позика …) settles a monetary item at the rate of its
-//! date: the `cash` movement declares it (`engine::fx::debt::DebtValue::Rate`), and the calculator
+//! date: the `cash` movement declares it (`module_sdk_ledger::fx::debt::DebtValue::Rate`), and the
+//! calculator
 //! `fx_settlement` books the exchange difference of the settled part against its book value
 //! (НП(С)БО 21 п. 8).
 
-use engine::fx::debt::DebtValue;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::fx::debt::DebtValue;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::register_side::OtherSide;
+use module_sdk_ledger::register_side::SideCur;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::money_common::shared::MoneyShared;
-use engine::register_side::{RegisterAccounts, register_movement};
-use engine::settlements::ContractSide;
+use module_sdk_ledger::register_side::{RegisterAccounts, register_movement};
+use module_sdk_ledger::settlements::ContractSide;
 
 use super::settlement::{Chosen, settlement_op};
 use super::{Input, Plan, SettlementBalance, cash_flow};
@@ -32,7 +36,7 @@ use crate::model::ops::{Op, infer_cash_flow};
 /// whose settlements it moves (see the module documentation). `None` for another operation or
 /// another account.
 pub fn contract_payment(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     op: Option<Op>,
 ) -> Result<Option<(Op, ContractSide)>> {
@@ -47,8 +51,12 @@ pub fn contract_payment(
         return Ok(None);
     };
     let registers = RegisterAccounts::load(ctx, &doc.org, doc.date)?;
-    let party =
-        engine::settlements::contract_side(ctx, &registers, account.trim(), &row_subs_of(doc)?)?;
+    let party = module_sdk_ledger::settlements::contract_side(
+        ctx,
+        &registers,
+        account.trim(),
+        &row_subs_of(doc)?,
+    )?;
     Ok(party.map(|p| (settlement_op(p.side, op.direction()), p)))
 }
 
@@ -84,7 +92,7 @@ pub(super) fn post(
     } else {
         total.uah()
     };
-    let side = engine::register_side::Side {
+    let side = module_sdk_ledger::register_side::Side {
         account,
         subs: &subs,
         // «Інша операція» has no row field of a mirror (a local tax is not paid by it)
@@ -92,9 +100,9 @@ pub(super) fn post(
         net,
         qty: None,
         cur: if foreign {
-            engine::register_side::SideCur::Given(total.cur())
+            SideCur::Given(total.cur())
         } else {
-            engine::register_side::SideCur::Unknown
+            SideCur::Unknown
         },
     };
     // The other side of the corresponding account is the money of the holder, so a corresponding
@@ -103,10 +111,12 @@ pub(super) fn post(
         ctx,
         &registers,
         side,
-        engine::register_side::OtherSide::account(&i.holder.gl),
+        OtherSide::account(&i.holder.gl),
         doc.id,
     )?;
-    if let Some(party) = engine::settlements::contract_side(ctx, &registers, account, &subs)? {
+    if let Some(party) =
+        module_sdk_ledger::settlements::contract_side(ctx, &registers, account, &subs)?
+    {
         let chosen = Chosen {
             op: settlement_op(party.side, op.direction()),
             party,

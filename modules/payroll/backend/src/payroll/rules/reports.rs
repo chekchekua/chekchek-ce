@@ -10,7 +10,9 @@
 //!   month (the act's tax is in the 4ДФ of the month of the act);
 //! * 4ДФ графа 5а (accrued military levy) = Кт − Дт 642 (військовий збір), the same way; both also
 //!   against 63x (the taxes withheld from a ФОП, ознака 157) and 671 (from an individual's
-//!   dividends, ознака 109, withheld at accrual, пп. 170.5.4 ПКУ);
+//!   dividends, ознака 109, withheld at accrual, пп. 170.5.4 ПКУ) and 684 (from the interest of a
+//!   loan of an individual, withheld at accrual, пп. 170.4.1, 170.4.3 ПКУ: a payment and the month
+//!   closing post it);
 //! * 4ДФ ознака 109 графа 3а (dividends accrued to individuals) = Кт 671 from Дт 44 with a `PERSON`
 //!   / `FOP` participant in the subconto: a manual accrual that 4ДФ does not show is a finding;
 //! * Д1 графа 20 (ESV) = Кт − Дт 651 (ЄСВ) of the month's payroll documents.
@@ -25,12 +27,12 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc::{self, AnyAccount};
-use engine::core_catalogs::CounterpartyKind;
-use engine::invariants::{FormLine, FormSource, LineBreach, LineCheck, Span, Term};
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::core_catalogs::CounterpartyKind;
+use module_sdk_ledger::invariants::{FormLine, FormSource, LineBreach, LineCheck, Span, Term};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::{acc, acc::AnyAccount};
 use serde_json::json;
 
 use crate::domain::text::fmt_amount;
@@ -71,7 +73,7 @@ fn report_lines(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<BTreeMap<Str
 const DIVIDENDS_CODE: &str = "109";
 
 /// The account of the dividends accrued (Інструкція № 291 субрах. 671).
-const DIVIDENDS_ACCOUNT: &str = engine::acc::DIVIDENDS_PAYABLE.code();
+const DIVIDENDS_ACCOUNT: &str = module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code();
 
 /// Whether the counterparty `cp` (an id in a subconto) is an individual (`PERSON`, `FOP`), cached.
 fn is_individual(ctx: &ReadCtx<'_>, cp: &str, kinds: &mut BTreeMap<String, bool>) -> Result<bool> {
@@ -106,7 +108,10 @@ fn dividends_of_individuals(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<
         ..Default::default()
     })? {
         let g = &e.entry;
-        if !g.dr.starts_with(engine::acc::RETAINED_EARNINGS.code()) {
+        if !g
+            .dr
+            .starts_with(module_sdk_ledger::acc::RETAINED_EARNINGS.code())
+        {
             continue;
         }
         let Some(cp) = g.cr_sub[0].clone().filter(|s| !s.is_empty()) else {
@@ -121,17 +126,22 @@ fn dividends_of_individuals(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<
 }
 
 /// The codes of the «Податки» items for the compared taxes (also the keys of the form lines); their
-/// accounts come from their cards (`engine::core_catalogs::tax_settlement`).
+/// accounts come from their cards (`module_sdk_ledger::core_catalogs::tax_settlement`).
 const TAX_CODES: &[&str] = &[tax::PDFO_ITEM, tax::MILITARY_LEVY_ITEM, tax::ESV_ITEM];
 
 /// The settlement accounts of the taxes in `codes` that the database has, with their codes.
 fn tax_accounts(
     ctx: &ReadCtx<'_>,
     codes: &[&'static str],
-) -> Result<Vec<(engine::core_catalogs::TaxSettlement, &'static str)>> {
+) -> Result<
+    Vec<(
+        module_sdk_ledger::core_catalogs::TaxSettlement,
+        &'static str,
+    )>,
+> {
     let mut out = Vec::new();
     for &code in codes {
-        if let Some(s) = engine::core_catalogs::tax_settlement(ctx, code)? {
+        if let Some(s) = module_sdk_ledger::core_catalogs::tax_settlement(ctx, code)? {
             out.push((s, code));
         }
     }
@@ -141,13 +151,24 @@ fn tax_accounts(
 /// The accounts that correspond with the PDFO and military levy of 4ДФ: settlements with employees
 /// and civil-law contractors (Дт 661 / 663 / 685 Кт 641 / 642), with ФОП suppliers (Дт 631 / 632:
 /// ознака 157, withheld when the registration is not confirmed, п. 177.8 ПКУ) and with participants
-/// (Дт 671: dividends, ознака 109, withheld at accrual, пп. 170.5.4 ПКУ).
+/// (Дт 671: dividends, ознака 109, withheld at accrual, пп. 170.5.4 ПКУ) and with lenders who are
+/// individuals (Дт 684: interest, пп. 170.4.1 ПКУ).
 const WITHHELD_FROM: &[AnyAccount] = &[
     acc::EMPLOYEE_PAYMENTS.any(),
     acc::OTHER_CREDITORS.any(),
     acc::SUPPLIERS_GROUP.any(),
     acc::DIVIDENDS_PAYABLE.any(),
+    acc::ACCRUED_INTEREST.any(),
 ];
+
+/// The settlements with the performers of civil-law and gig contracts.
+const FEES: &[AnyAccount] = &[
+    acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+    acc::OTHER_CREDITORS.any(),
+];
+
+/// The interest accrued to lenders (Інструкція № 291 субрах. 684).
+const INTEREST: &[AnyAccount] = &[acc::ACCRUED_INTEREST.any()];
 
 /// Whether an entry of the closing document is the surcharge for a month in which a Дія Сіті
 /// resident does not comply (the step `payroll.diia_city_check`, «Донарахування … за <місяць>»):
@@ -167,7 +188,7 @@ fn month_surcharge(source: &str, content: &str, span: &Span) -> bool {
 /// * ESV: Кт − Дт 651 (ЄСВ) against any account but money.
 ///
 /// Of the closing document, only the surcharges for a month in which a Дія Сіті resident does not
-/// comply count ([`month_surcharge`]); the documents of the opening balances are not the accruals
+/// comply ([`month_surcharge`]) and the taxes withheld from interest (684) count; the documents of the opening balances are not the accruals
 /// of the month.
 fn ledger_lines(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<BTreeMap<String, Amount>> {
     let chart = ctx.chart()?;
@@ -206,14 +227,16 @@ fn ledger_lines(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<BTreeMap<Str
             if e.source == ADVANCE_CALC {
                 continue;
             }
-            if (t == engine::closing::MONTH_CLOSING
+            let interest = under(&g.dr, INTEREST) || under(&g.cr, INTEREST);
+            if (t == module_sdk_ledger::closing::MONTH_CLOSING
+                && !interest
                 && !month_surcharge(&e.source, &g.content, span))
                 || t.starts_with("opening")
             {
                 continue;
             }
             // A Дія Сіті resident pays the PDFO surcharge at its own expense (Дт 949 Кт 641).
-            let surcharge = t == engine::closing::MONTH_CLOSING;
+            let surcharge = t == module_sdk_ledger::closing::MONTH_CLOSING;
             let wage_tax = *code != tax::ESV_ITEM;
             if wage_tax && t == PAYMENT_DOC {
                 continue;
@@ -223,6 +246,11 @@ fn ledger_lines(ctx: &ReadCtx<'_>, org: &Id, span: &Span) -> Result<BTreeMap<Str
                 (&g.dr, &g.dr_sub, &g.cr, false),
             ] {
                 if !chart.is_under(acc, account) {
+                    continue;
+                }
+                // The red storno of an offset of an advance (Дт 641 / 642 Кт 663, 685): a
+                // withholding and its storno have the tax on the credit.
+                if wage_tax && !credit && g.amount.is_negative() && under(other, FEES) {
                     continue;
                 }
                 let corresponds = if surcharge {
@@ -408,7 +436,8 @@ fn spans(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Span>> {
     })? {
         let g = &e.entry;
         let participant = if g.cr.starts_with(DIVIDENDS_ACCOUNT)
-            && g.dr.starts_with(engine::acc::RETAINED_EARNINGS.code())
+            && g.dr
+                .starts_with(module_sdk_ledger::acc::RETAINED_EARNINGS.code())
         {
             g.cr_sub[0].clone()
         } else if g.dr.starts_with(DIVIDENDS_ACCOUNT)
@@ -425,12 +454,35 @@ fn spans(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Span>> {
             months.push(Period::of(e.moment.date));
         }
     }
+    months.extend(months_with_taxes_on_interest(ctx, org, area, &withheld)?);
     months.sort();
     months.dedup();
     Ok(months
         .into_iter()
         .filter(|p| in_area(area, *p))
         .map(Span::month)
+        .collect())
+}
+
+/// The months with taxes withheld from the interest of a lender: their 4ДФ is due even without any
+/// payroll.
+fn months_with_taxes_on_interest(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    area: &Area,
+    taxes: &[String],
+) -> Result<Vec<Period>> {
+    let entries = ctx.read.gl_entries(&EntryQuery {
+        org: Some(*org),
+        from: area.from,
+        to: area.to,
+        dr: Some(acc::ACCRUED_INTEREST.code().into()),
+        ..Default::default()
+    })?;
+    Ok(entries
+        .iter()
+        .filter(|e| taxes.iter().any(|a| ctx.chart.is_under(&e.entry.cr, a)))
+        .map(|e| Period::of(e.moment.date))
         .collect())
 }
 
@@ -443,7 +495,7 @@ pub const REPORTS_MATCH_LEDGER: FormLine = FormLine::new(
 )
 .checks(CHECKS)
 .message(message)
-.cause("Рядки розрахунку складаються з документів нарахування зарплати, актів ЦПХ, розрахунків з ФОП і документів «Нарахування дивідендів», а суми в обліку — з проводок за рахунками 641, 642, 651, 671: частину нарахувань не проведено або нараховано чи утримано ручною проводкою")
+.cause("Рядки розрахунку складаються з документів нарахування зарплати, актів ЦПХ, розрахунків з ФОП, документів «Нарахування дивідендів» і відсотків за позиками фізичних осіб, а суми в обліку — з проводок за рахунками 641, 642, 651, 671, 684: частину нарахувань не проведено або нараховано чи утримано ручною проводкою")
 .fix("Звірте відомість податків із зарплати й нарахування дивідендів з картками рахунків 641, 642, 651, 671 за місяць; ручні проводки замініть документами нарахування (дивіденди — документом «Нарахування дивідендів»)")
 .link(link)
 .finish(finish)
@@ -463,16 +515,17 @@ pub const REPORTS_MATCH_LEDGER: FormLine = FormLine::new(
         .since(SINCE)
         .cost(Cost::PerOrgPeriod)
         .registers(&[TAXES])
-        .accounts(&engine::core_catalogs::tax_account_scope(&[acc::DIVIDENDS_PAYABLE.code()]))
+        .accounts(&module_sdk_ledger::core_catalogs::tax_account_scope(&[acc::DIVIDENDS_PAYABLE.code(), acc::ACCRUED_INTEREST.code()]))
         .legal_paths(ACCRUING)
 });
 
 /// The rule's findings for the month of a calculation being filed, with the outcome the registry
-/// gives the rule (the template's filing gate) and the rule code (`regforms::Filled::filing`).
+/// gives the rule (the template's filing gate) and the rule code
+/// (`module_sdk_ledger::xml::Filled::filing`).
 pub fn filing_problems(
     ctx: &ReadCtx<'_>,
     org: &Id,
     period: Period,
-) -> Result<engine::invariants::Filing> {
+) -> Result<module_sdk_ledger::invariants::Filing> {
     REPORTS_MATCH_LEDGER.filing(ctx, org, &Span::month(period))
 }

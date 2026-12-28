@@ -14,7 +14,7 @@
 use crate::platform::app::AppBuilder;
 use crate::platform::integrity::{DeclaredNames, DocPart};
 use crate::platform::ledger::accounts::{Account, ChartPatches};
-use crate::platform::meta::RelatedKind;
+use crate::platform::meta::{DocumentTypeMeta, RelatedKind};
 
 /// The module code of the accounting core.
 const CORE: &str = "engine";
@@ -70,25 +70,7 @@ fn problems(
             out.push(format!("subconto kind `{k}` is not registered"));
         }
     }
-    for r in &names.registers {
-        let Some(def) = app.registers.get(r.register) else {
-            out.push(format!("register `{}` is not registered", r.register));
-            continue;
-        };
-        for res in &r.resources {
-            if !def.resources.iter().any(|x| x.name == *res) {
-                out.push(format!("register `{}` has no resource `{res}`", r.register));
-            }
-        }
-        for dim in &r.dims {
-            if !def.dims.iter().any(|x| x.name == *dim) {
-                out.push(format!(
-                    "register `{}` has no dimension `{dim}`",
-                    r.register
-                ));
-            }
-        }
-    }
+    out.extend(register_problems(app, names));
     for p in &names.params {
         let declared = app.hooks.norm_defs.iter().any(|d| d.code == *p)
             || app
@@ -114,20 +96,8 @@ fn problems(
         let Some(m) = app.documents.get(*t).map(|e| &e.meta) else {
             continue; // reported above: the type is not registered
         };
-        let found = match part {
-            DocPart::Header => m.header_field(name).is_some(),
-            DocPart::Totals => true,
-            DocPart::Column(table) => m
-                .tables
-                .iter()
-                .any(|x| x.name == *table && x.fields.iter().any(|f| f.name == *name)),
-        };
-        if !found {
-            let what = match part {
-                DocPart::Header => format!("header field `{name}`"),
-                DocPart::Totals => format!("total `{name}`"),
-                DocPart::Column(table) => format!("column `{table}.{name}`"),
-            };
+        if !has_value(m, *part, name) {
+            let what = value_title(*part, name);
             out.push(format!("{what} is not a value of the document type `{t}`"));
         }
     }
@@ -136,9 +106,41 @@ fn problems(
             out.push(format!("closing step `{s}` is not registered"));
         }
     }
-    // A document type computes its totals (`DocumentType::fill`), and total labels
-    // (`DocumentTypeMeta::total`) are optional, so a total is not a metadata name to check; header
-    // fields and table columns are.
+    out.extend(document_value_problems(app, owner, names));
+    out
+}
+
+fn register_problems(app: &AppBuilder, names: &DeclaredNames) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in &names.registers {
+        let Some(def) = app.registers.get(r.register) else {
+            out.push(format!("register `{}` is not registered", r.register));
+            continue;
+        };
+        for res in &r.resources {
+            if !def.resources.iter().any(|x| x.name == *res) {
+                out.push(format!("register `{}` has no resource `{res}`", r.register));
+            }
+        }
+        for dim in &r.dims {
+            if !def.dims.iter().any(|x| x.name == *dim) {
+                out.push(format!(
+                    "register `{}` has no dimension `{dim}`",
+                    r.register
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The values of documents that no document has.
+///
+/// A document type computes its totals (`DocumentType::fill`), and total labels
+/// (`DocumentTypeMeta::total`) are optional, so a total is not a metadata name to check; header
+/// fields and table columns are.
+fn document_value_problems(app: &AppBuilder, owner: &str, names: &DeclaredNames) -> Vec<String> {
+    let mut out = Vec::new();
     for v in names
         .document_values
         .iter()
@@ -160,32 +162,39 @@ fn problems(
                 })
             })
             .collect();
-        if moving.iter().all(|m| m.module == CORE && owner == CORE) {
+        if moving.iter().all(|m| m.module == CORE && owner == CORE)
+            || moving.iter().any(|m| has_value(m, v.part, v.name))
+        {
             continue;
         }
-        let pool = moving;
-        let found = pool.iter().any(|m| match v.part {
-            DocPart::Header => m.header_field(v.name).is_some(),
-            DocPart::Totals => true,
-            DocPart::Column(table) => m
-                .tables
-                .iter()
-                .any(|t| t.name == table && t.fields.iter().any(|f| f.name == v.name)),
-        });
-        if !found {
-            let what = match v.part {
-                DocPart::Header => format!("header field `{}`", v.name),
-                DocPart::Totals => format!("total `{}`", v.name),
-                DocPart::Column(table) => format!("column `{table}.{}`", v.name),
-            };
-            let of = v
-                .register
-                .map(|r| format!("of the documents that move `{r}`"))
-                .unwrap_or_else(|| "of the documents".to_string());
-            out.push(format!("{what} is not a value {of}"));
-        }
+        let of = match v.register {
+            Some(r) => format!("of the documents that move `{r}`"),
+            None => "of the documents".to_string(),
+        };
+        let what = value_title(v.part, v.name);
+        out.push(format!("{what} is not a value {of}"));
     }
     out
+}
+
+/// Whether the document type has the value. Every total is taken for known: a type computes them.
+fn has_value(meta: &DocumentTypeMeta, part: DocPart, name: &str) -> bool {
+    match part {
+        DocPart::Header => meta.header_field(name).is_some(),
+        DocPart::Totals => true,
+        DocPart::Column(table) => meta
+            .tables
+            .iter()
+            .any(|t| t.name == table && t.fields.iter().any(|f| f.name == name)),
+    }
+}
+
+fn value_title(part: DocPart, name: &str) -> String {
+    match part {
+        DocPart::Header => format!("header field `{name}`"),
+        DocPart::Totals => format!("total `{name}`"),
+        DocPart::Column(table) => format!("column `{table}.{name}`"),
+    }
 }
 
 #[cfg(test)]

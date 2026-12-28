@@ -125,7 +125,10 @@ pub struct PersonData {
         hint = "Тоді обов'язкові серія і номер паспорта"
     )]
     pub no_rnokpp: bool,
-    #[field(label = "Паспорт (серія і номер або номер ID-картки)")]
+    #[field(
+        label = "Паспорт (серія і номер або номер ID-картки)",
+        hint = "Для іноземця — серія й номер його паспортного документа"
+    )]
     pub passport: Option<String>,
     #[field(label = "Громадянство", default_value(json!("UA")))]
     pub citizenship: Citizenship,
@@ -246,6 +249,36 @@ pub(crate) fn passport_ok(s: &str) -> bool {
             .all(|c| ('А'..='Я').contains(c) || matches!(c, 'Є' | 'І' | 'Ї' | 'Ґ'))
         && chars[2..].iter().all(char::is_ascii_digit);
     booklet || digits_n(s, 9)
+}
+
+/// The number of a passport document of another country: letters and digits of any alphabet, with
+/// «-» or «/» between them, as printed in the contracts and acts.
+fn foreign_passport_ok(s: &str) -> bool {
+    let plain = s.chars().filter(|c| c.is_alphanumeric()).count();
+    s.chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '/'))
+        && s.chars().any(|c| c.is_ascii_digit())
+        && (4..=20).contains(&plain)
+}
+
+/// Why the passport number of the card is not accepted. A foreigner has the document of another
+/// country; without a РНОКПП the number goes to the reports of the ДПС instead of the code, which
+/// take only the two Ukrainian formats (п. 63.6 ПКУ).
+fn passport_problem(
+    card: &<PersonData as FieldSet>::Draft,
+    passport: &str,
+) -> Option<&'static str> {
+    if passport.is_empty() || passport_ok(passport) {
+        return None;
+    }
+    let replaces_code = card.no_rnokpp == Some(true);
+    if card.citizenship != Some(Citizenship::Foreign) || replaces_code {
+        return Some(
+            "Паспорт: дві літери серії і 6 цифр номера (паспорт-книжечка) або 9 цифр (ID-картка)",
+        );
+    }
+    (!foreign_passport_ok(passport))
+        .then_some("Паспортний документ іноземця: літери й цифри номера, від 4 до 20 знаків")
 }
 
 pub(crate) struct PersonCatalog;
@@ -546,11 +579,8 @@ impl CatalogInvariants for Person {
                 ));
             }
         }
-        if !passport.is_empty() && !passport_ok(&passport) {
-            errors.push(data_error(
-                f.passport,
-                "Паспорт: дві літери серії і 6 цифр номера (паспорт-книжечка) або 9 цифр (ID-картка)",
-            ));
+        if let Some(problem) = passport_problem(d, &passport) {
+            errors.push(data_error(f.passport, problem));
         }
         let today = ctx.app().today();
         let min_date = kernel::dates::FIRST_ACCEPTED;

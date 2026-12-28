@@ -4,9 +4,12 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../../core/call_gate.dart';
+import '../../core/api/assisted_edits.dart';
 import '../../core/api/ledger_api.dart';
 import '../../core/json.dart';
 import '../../core/models/models.dart';
+import '../../core/row_match.dart';
+import '../../core/row_shift.dart';
 import '../../core/rpc/rpc_exception.dart';
 import '../../core/validation/form_validation.dart';
 import '../../core/validation/validation_errors.dart';
@@ -17,7 +20,8 @@ import 'table_grid_source.dart';
 /// * every edit produces a new immutable [Document];
 /// * committed edits trigger `doc.recalculate` — the server computes line sums,
 ///   VAT and totals; responses that arrive after newer local edits are
-///   discarded (and a fresh recalc is issued);
+///   discarded (and a fresh recalc is issued, also when the newer edit itself
+///   needs none: a new row, a comment);
 /// * the paths the user changed travel with the recalc (`changed`), so that the
 ///   server clears and fills the dependent fields (choice parameters) and
 ///   reports it in `choiceNotices`; the paths are dropped only when an answer
@@ -101,6 +105,7 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
       a.fields.length == b.fields.length &&
       a.fields.indexed.every(
         (e) =>
+            e.$2.name == b.fields[e.$1].name &&
             e.$2.label == b.fields[e.$1].label &&
             e.$2.hint == b.fields[e.$1].hint,
       );
@@ -147,6 +152,7 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
   /// The last action failed with [e] in the call [method].
   void _failed(Object e, String method, {bool posting = false}) {
     _actionError = e;
+    _refused = ValidationErrors.of(e, form: ValidationForm.document);
     _actionCall = (method: method, posting: posting);
     if (method != 'doc.recalculate') _refusedAt = _editSeq;
   }
@@ -195,16 +201,10 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
   /// errors of their fields, until the accountant saves it with those fields
   /// fixed. The error of an action on the same field takes priority.
   ValidationErrors get validationErrors {
-    final action = ValidationErrors.of(
-      _actionError,
-      form: ValidationForm.document,
-    );
-    final damaged = _doc?.damaged ?? const <ServerNotice>[];
-    if (damaged.isEmpty) return action;
-    final stored = ValidationErrors.parsed([
-      for (final d in damaged)
-        {'field': d.field, 'message': d.message, 'code': 'DAMAGED'},
-    ], form: ValidationForm.document);
+    final action = _actionError == null ? ValidationErrors.none : _refused;
+    final doc = _doc;
+    if (doc == null || doc.damaged.isEmpty) return action;
+    final stored = _damagedOf(doc);
     final fields = {for (final m in action.all) m.field};
     return ValidationErrors([
       ...action.all,
@@ -212,6 +212,10 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
         if (!fields.contains(m.field)) m,
     ]);
   }
+
+  /// The field messages of [_actionError]; they follow the rows that shift after
+  /// it ([_shifted]).
+  ValidationErrors _refused = ValidationErrors.none;
 
   /// The field states that the server decides for the document (`fieldStates`);
   /// the header and the grid of a table part consult them.
@@ -238,9 +242,9 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
 
   /// Opens a new draft. [date] (`YYYY-MM-DD`) dates it; without it the server
   /// picks today or the first open day. A new draft nobody has typed into does
-  /// not count as changed, so closing it asks nothing. A draft entered «на
-  /// підставі» holds what the user asked for (the server filled it from the
-  /// source), so it starts as changed.
+  /// not count as changed, so closing it asks nothing. The same holds for a
+  /// draft entered «на підставі»: the server filled it from the source and
+  /// fills it again when asked again.
   ///
   /// Then the commands of the type marked [DocumentCommandMeta.onNew] run on
   /// it, each in its own request while the form is busy (the rows of «Заява зі
@@ -252,17 +256,32 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     required String org,
     String? basedOn,
     String? date,
+    String? workDate,
   }) async {
     await _load(
-      () => api.docNew(meta.code, org, basedOn: basedOn, date: date),
-      dirty: basedOn != null,
+      () => api.docNew(
+        meta.code,
+        org,
+        basedOn: basedOn,
+        date: date,
+        workDate: workDate,
+      ),
     );
+    await fillNew();
+  }
+
+  /// Runs the commands marked [DocumentCommandMeta.onNew] on the new draft in
+  /// the form ([loadNew]). A form that got its draft from «Ввести на підставі»
+  /// ([open]) calls it itself, so the draft is the same whichever way the form
+  /// was opened.
+  Future<void> fillNew() async {
     for (final c in meta.commands.where((c) => c.onNew)) {
       final d = _doc;
       if (d == null || !d.isNew) return;
       if (!d.availableActions.isEnabled(c.method, orElse: false)) continue;
       final dirty = _dirty;
-      if (await runCommand(c.method) != null) {
+      final outcome = await runCommand(c.method);
+      if (outcome != null && !outcome.edited) {
         _dirty = dirty;
         _notify();
       }
@@ -283,15 +302,16 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     _notify();
   }
 
-  /// Opens a document obtained elsewhere: a freshly loaded one, or an
-  /// unsaved draft (a copy, a draft entered «на підставі»), which starts
-  /// dirty.
-  void open(Document document) {
+  /// Opens a document obtained elsewhere: a freshly loaded one, or an unsaved
+  /// draft (a copy, a draft entered «на підставі»). Neither holds anything the
+  /// user typed, so it starts unchanged. [typed] is for a draft with an initial
+  /// body, whose values stand for typed ones: it starts as changed.
+  void open(Document document, {bool typed = false}) {
     generation++;
     _changed.clear();
     _forgetAssisted();
     _doc = document;
-    _dirty = document.isNew;
+    _dirty = typed;
     _loadError = null;
     _staleOnServer = false;
     revision++;
@@ -424,10 +444,7 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     _notify();
   }
 
-  Future<void> _load(
-    Future<Document> Function() fetch, {
-    bool dirty = false,
-  }) async {
+  Future<void> _load(Future<Document> Function() fetch) async {
     _loadError = null;
     _notify();
     try {
@@ -436,7 +453,7 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
       _changed.clear();
       _forgetAssisted();
       _doc = d;
-      _dirty = dirty;
+      _dirty = false;
       revision++;
     } on Object catch (e) {
       _loadError = e;
@@ -453,6 +470,21 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     _notify();
     if (commit) unawaited(recalc());
   }
+
+  /// An edit that asks for no recalculation itself (a new row, a comment). The
+  /// answer on its way is to the document before it and is discarded, so
+  /// [recalc] requests it once more when the last one in flight ends: the sums
+  /// and the dependent fields of what was typed just before must not wait for
+  /// the next change. A comment is an edit per key, so the edit itself sends
+  /// nothing.
+  void _applyAside(Document next) {
+    _apply(next, commit: false);
+    if (recalculating) _overtakenAt = _editSeq;
+  }
+
+  /// The edit of [_applyAside] ([_editSeq]) that overtook the answers in flight;
+  /// `-1` if none. Any later edit brings its own recalculation.
+  int _overtakenAt = -1;
 
   void setDate(String? iso, {required bool commit}) {
     final d = _doc;
@@ -475,13 +507,13 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     if (value == d.number) return;
     // The number is not a source of conditions, so the states of the fields
     // stay.
-    _apply(d.copyWith(number: value ?? ''), commit: false);
+    _applyAside(d.copyWith(number: value ?? ''));
   }
 
   void setComment(String text) {
     final d = _doc;
     if (d == null) return;
-    _apply(d.copyWith(comment: text), commit: false);
+    _applyAside(d.copyWith(comment: text));
   }
 
   /// Whether a value set on a saved, unchanged document is the value it already
@@ -666,10 +698,15 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
       for (final f in tableMeta?.fields ?? const <FieldMeta>[])
         if (f.defaultValue != null) f.name: f.defaultValue,
     };
-    final index = at ?? d.rows(table).length;
-    _dropTablePaths(table);
-    _apply(d.withRowInserted(table, index, row), commit: false);
-    return index.clamp(0, _doc!.rows(table).length - 1);
+    final count = d.rows(table).length;
+    final index = (at ?? count).clamp(0, count);
+    _applyAside(
+      _shifted(
+        d.withRowInserted(table, index, row),
+        RowShift.inserted(table, index),
+      ),
+    );
+    return index;
   }
 
   @override
@@ -678,11 +715,14 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     if (d == null) return -1;
     final rows = d.rows(table);
     if (index < 0 || index >= rows.length) return -1;
-    _dropTablePaths(table);
+    final next = _shifted(
+      d.withRowInserted(table, index + 1, rows[index]),
+      RowShift.copied(table, index),
+    );
     _changed.add(table);
     // A filled row changes the totals: the server recalculates the document and
     // rechecks the table rows.
-    _apply(d.withRowInserted(table, index + 1, rows[index]), commit: true);
+    _apply(next, commit: true);
     return index + 1;
   }
 
@@ -690,38 +730,73 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
   void removeRow(String table, int index) {
     final d = _doc;
     if (d == null) return;
-    _dropTablePaths(table);
-    _apply(d.withRowRemoved(table, index), commit: true);
+    _apply(
+      _shifted(d.withRowRemoved(table, index), RowShift.removed(table, index)),
+      commit: true,
+    );
   }
 
   @override
   void moveRow(String table, int from, int to) {
     final d = _doc;
     if (d == null) return;
-    _dropTablePaths(table);
-    _apply(d.withRowMoved(table, from, to), commit: false);
+    _applyAside(
+      _shifted(
+        d.withRowMoved(table, from, to),
+        RowShift.moved(table, from, to),
+      ),
+    );
   }
 
-  /// When a row is inserted, removed or moved, the row indexes of [table]
-  /// shift, and its pending paths no longer name the same rows. The server then
-  /// rechecks the rows on the next response without them.
+  /// [next], whose rows of a table part have new numbers, with everything kept
+  /// by the number of a row after its row: the pending paths, which the server
+  /// has not answered, the marks of a module's values, the errors of the last
+  /// action and the damaged values.
+  Document _shifted(Document next, RowShift shift) {
+    final pending = shift.follow(_changed);
+    _changed
+      ..clear()
+      ..addAll(pending);
+    _assistedPaths = shift.follow(_assistedPaths).toSet();
+    _refused = _refused.following(shift);
+    if (next.damaged.isEmpty) return next;
+    return next.copyWith(
+      damaged: [
+        for (final e in _damagedOf(next).following(shift).all)
+          ServerNotice(field: e.field ?? '', message: e.message, code: e.code),
+      ],
+    );
+  }
+
+  /// The damaged stored values of [d] as errors of their fields.
+  static ValidationErrors _damagedOf(Document d) => ValidationErrors.parsed([
+    for (final n in d.damaged)
+      {'field': n.field, 'message': n.message, 'code': 'DAMAGED'},
+  ], form: ValidationForm.document);
+
+  /// All the rows of [table] are replaced: its pending paths name rows that are
+  /// no longer there. The table itself goes into the changed paths instead.
   void _dropTablePaths(String table) =>
       _changed.removeWhere((p) => p.startsWith('$table['));
 
   /// Asks the server to recompute sums. Safe to call concurrently: only the
   /// response to the latest edit is applied, and only then the changed paths
   /// it was told about are dropped (a discarded answer leaves them for the
-  /// next recalc).
+  /// next recalc). The recalculation of an answer that [_applyAside] overtook
+  /// belongs to the call: it is done when that one is.
   Future<void> recalc() async {
     final d = _doc;
     if (d == null) return;
     final seq = _editSeq;
     final changed = _changed.toList();
+    Future<void>? again;
+    _overtakenAt = -1;
     _recalcInFlight++;
     _notify();
     try {
       final result = await api.docRecalc(d, changed: changed);
       if (seq == _editSeq && !busy) {
+        _followMarks(d, result);
         _doc = result;
         // A rejection of this very edit stays (see [_refusedAt]).
         if (seq > _refusedAt) _actionError = null;
@@ -738,11 +813,16 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     } finally {
       _recalcInFlight--;
       if (_recalcInFlight == 0) {
-        _recalculated?.complete();
-        _recalculated = null;
+        if (_overtakenAt == _editSeq && !_disposed) {
+          again = recalc();
+        } else {
+          _recalculated?.complete();
+          _recalculated = null;
+        }
       }
       _notify();
     }
+    await again;
   }
 
   /// Runs the commands of the type marked [DocumentCommandMeta.onChange] for
@@ -772,69 +852,196 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
 
   /// Runs a module form command (e.g. `inventory.count.fill`) by its [method]
   /// with the [params] it asked for. The server returns the changed document,
-  /// which replaces the edited one. Nothing is saved, so the form stays dirty.
-  /// Recalc responses to older edits are discarded. The server decides whether
-  /// the command can run now (`availableActions`). A failure becomes the form's
-  /// error, or with [rethrowErrors] is thrown to the caller (the parameters
-  /// dialog shows it under its fields).
-  Future<Document?> runCommand(
+  /// which replaces the edited one, except what the user typed while the
+  /// command ran ([CommandOutcome.kept]). Nothing is saved, so the form stays
+  /// dirty. Recalc responses to older edits are discarded. The server decides
+  /// whether the command can run now (`availableActions`). A failure becomes
+  /// the form's error, or with [rethrowErrors] is thrown to the caller (the
+  /// parameters dialog shows it under its fields).
+  Future<CommandOutcome?> runCommand(
     String method, {
     Map<String, Object?> params = const {},
     bool rethrowErrors = false,
   }) async {
-    final d = _doc;
-    if (d == null || busy) return null;
+    final sent = _doc;
+    if (sent == null || busy) return null;
     _actionError = null;
+    final seq = _editSeq;
     final answer = await _call.run<FormCommandAnswer?>(() async {
       try {
-        return await api.formCommand(method, d, params: params);
+        return await api.formCommand(method, sent, params: params);
       } on Object catch (e) {
         if (rethrowErrors) rethrow;
         _failed(e, method);
         return null;
       }
     });
-    final JsonMap given;
+    if (_disposed) return null;
+    final edited = seq != _editSeq;
     switch (answer) {
       case null:
+        if (edited) await recalc();
         return null;
       case FormCommandDocument(:final doc):
-        _doc = doc;
+        final next = _withTyped(doc, sent: sent, since: seq);
+        _followMarks(_doc!, next.doc);
+        _doc = next.doc;
         _dirty = true;
         _editSeq++;
         _notify();
-        return doc;
+        if (edited) await recalc();
+        return CommandOutcome(
+          edited: edited,
+          kept: _labelsOf([
+            for (final name in next.typed)
+              if (!sameJson(_valueOf(doc, name), _valueOf(sent, name))) name,
+          ]),
+        );
+      // A command that writes answers only the values it gave (a reserved
+      // number): they go into the form as if typed, and the form is
+      // recalculated as after typing.
       case FormCommandValues(:final header):
-        given = header;
+        final kept = <String>[];
+        var changed = false;
+        for (final MapEntry(:key, :value) in header.entries) {
+          if (value == null) continue;
+          if (edited && !sameJson(sent.header[key], _doc!.header[key])) {
+            kept.add(key);
+            continue;
+          }
+          setHeader(key, value, commit: false);
+          changed = true;
+        }
+        if (changed || edited) await recalc();
+        return CommandOutcome(edited: edited, kept: _labelsOf(kept));
     }
-    // A command that writes answers only the values it gave (a reserved
-    // number): they go into the form as if typed, and the form is recalculated
-    // as after typing.
-    var changed = false;
-    for (final MapEntry(:key, :value) in given.entries) {
-      if (value == null) continue;
-      setHeader(key, value, commit: false);
-      changed = true;
+  }
+
+  /// [answer] of the server to the document [sent] at the edit [since] with
+  /// what the user typed meanwhile ([Document.withTypedSince]).
+  ({Document doc, Set<String> typed}) _withTyped(
+    Document answer, {
+    required Document sent,
+    required int since,
+  }) => since == _editSeq
+      ? (doc: answer, typed: const {})
+      : answer.withTypedSince(sent: sent, now: _doc!);
+
+  static Object? _valueOf(Document d, String name) => switch (name) {
+    'date' => d.date,
+    'number' => d.number,
+    'comment' => d.comment,
+    _ => d.tables[name] ?? d.header[name],
+  };
+
+  /// The labels of the fields and table parts [names].
+  List<String> _labelsOf(Iterable<String> names) => [
+    for (final name in names)
+      switch (name) {
+        'date' => 'Дата',
+        'number' => DocNumber.label,
+        'comment' => 'Коментар',
+        _ => meta.field(name)?.label ?? meta.table(name)?.label ?? name,
+      },
+  ];
+
+  /// Runs the button [action] of an external service with the document as it is
+  /// on the form. The values it answers go into the form as if typed: the form
+  /// stays not saved, and `doc.recalculate` names the references, fills what
+  /// depends on them and checks the values. The form can be edited while the
+  /// service answers: a field or a table part changed meanwhile keeps what the
+  /// user typed ([ServiceOutcome.kept]). A failure becomes the error of the
+  /// form. `null` if the call failed or another one is running.
+  Future<ServiceOutcome?> runServiceAction(ExtActionMeta action) async {
+    final sent = _doc;
+    if (sent == null || busy) return null;
+    _actionError = null;
+    final seq = _editSeq;
+    // An answer of `doc.recalculate` that comes during the call is discarded.
+    final unanswered = _recalcInFlight > 0;
+    final answer = await _call.run<ServiceAnswer?>(() async {
+      try {
+        return await api.runServiceAction(action, sent);
+      } on Object catch (e) {
+        _failed(e, 'webhook.action.run');
+        return null;
+      }
+    });
+    final now = _doc;
+    if (_disposed || now == null) return null;
+    final kept = answer == null
+        ? const <String>[]
+        : _takeServiceValues(answer, sent: seq == _editSeq ? now : sent);
+    if (seq != _editSeq || unanswered) await recalc();
+    return answer == null ? null : ServiceOutcome(answer, kept: kept);
+  }
+
+  /// Puts the values of [answer] into the form, except those of the fields and
+  /// table parts that now differ from the document [sent] to the service.
+  /// Returns the labels of these.
+  List<String> _takeServiceValues(
+    ServiceAnswer answer, {
+    required Document sent,
+  }) {
+    final now = _doc!;
+    final header = <String, Object?>{};
+    final tables = <String, List<JsonMap>>{};
+    final kept = <String>[];
+    for (final MapEntry(:key, :value) in answer.header.entries) {
+      if (sameJson(sent.header[key], now.header[key])) {
+        header[key] = value;
+      } else {
+        kept.add(key);
+      }
     }
-    if (changed) await recalc();
-    return _doc;
+    for (final MapEntry(:key, :value) in answer.tables.entries) {
+      if (sameJson(sent.rows(key), now.rows(key))) {
+        tables[key] = value;
+      } else {
+        kept.add(key);
+      }
+    }
+    if (header.isEmpty && tables.isEmpty) return _labelsOf(kept);
+
+    _doc = now.copyWith(
+      header: {
+        for (final e in now.header.entries)
+          // The name of the replaced value goes with it.
+          if (!header.keys.any((n) => e.key == n || e.key == '$n\$'))
+            e.key: e.value,
+        ...header,
+      },
+      tables: {...now.tables, ...tables},
+    );
+    _dirty = true;
+    _editSeq++;
+    tables.keys.forEach(_dropTablePaths);
+    _changed.addAll([...header.keys, ...tables.keys]);
+    _notify();
+    return _labelsOf(kept);
   }
 
   // --- actions --------------------------------------------------------------
 
+  /// Runs a call that writes the document. What the user typed meanwhile stays
+  /// on the form as a change of the document the server returned.
   Future<Document?> _action(
     String method,
     Future<Document> Function(Document d) run, {
     bool posting = false,
   }) async {
-    final d = _doc;
-    if (d == null || busy) return null;
+    final sent = _doc;
+    if (sent == null || busy) return null;
     _actionError = null;
-    return _call.run<Document?>(() async {
+    final seq = _editSeq;
+    var edited = false;
+    final written = await _call.run<Document?>(() async {
       try {
-        final result = await run(d);
-        _doc = result;
-        _dirty = false;
+        final result = await run(sent);
+        final next = _withTyped(result, sent: sent, since: seq);
+        edited = next.typed.isNotEmpty;
+        _doc = next.doc;
+        _dirty = edited;
         _staleOnServer = false;
         _editSeq++;
         revision++;
@@ -842,10 +1049,13 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
         _forgetAssisted();
         return result;
       } on Object catch (e) {
+        edited = seq != _editSeq;
         _failed(e, method, posting: posting);
         return null;
       }
     });
+    if (edited && !_disposed) await recalc();
+    return written;
   }
 
   /// Checks the document against the LIVR rules of its type before a request
@@ -972,17 +1182,22 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
   /// How many values the last change of a module put; who put them, in the
   /// module's words (`ScreenEdits.by`).
   int get assistedCount => _assistedUndo?.count ?? 0;
+
+  /// How many rows it removed.
+  int get assistedRemoved => _assistedUndo?.removed ?? 0;
   String? get assistedBy => _assistedUndo?.by;
 
   /// Puts [next] into the form as an edit, changed and not saved. [next] is the
   /// document with a module's changes, already recalculated by the server as
   /// for a typed value (`doc.recalculate` with the paths changed). [marked] are
-  /// the paths to mark, [count] is the number of values put, and [notices] is
+  /// the paths to mark, [count] is the number of values put, [removed] are the
+  /// rows removed (the marks of the rows below them move up), and [notices] is
   /// what the server's links cleared or filled (reported as for a typed value).
   void applyAssisted(
     Document next, {
     required Set<String> marked,
     required int count,
+    List<({String table, int row})> removed = const [],
     String? by,
     List<ServerNotice> notices = const [],
   }) {
@@ -993,13 +1208,18 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
       dirty: _dirty,
       changed: List.of(_changed),
       error: _actionError,
+      refused: _refused,
       marks: _assistedPaths,
       count: count,
+      removed: removed.length,
       by: by,
       seq: _editSeq + 1,
       recalculating: _recalcInFlight > 0,
     );
-    _assistedPaths = {..._assistedPaths, ...marked};
+    _assistedPaths = {
+      ...marksAfterRemovals(_assistedPaths, removed),
+      ...marked,
+    };
     _doc = next;
     _dirty = true;
     _editSeq++;
@@ -1023,6 +1243,7 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
       ..clear()
       ..addAll(u.changed);
     _actionError = u.error;
+    _refused = u.refused;
     _assistedPaths = u.marks;
     _assistedUndo = null;
     _editSeq++;
@@ -1032,6 +1253,21 @@ class DocumentEditor extends ChangeNotifier implements TableGridSource {
     // to arrive.
     if (u.recalculating) unawaited(recalc());
     return true;
+  }
+
+  /// Moves the marks with their rows when [after], an answer of the server,
+  /// takes the place of [before].
+  void _followMarks(Document before, Document after) {
+    if (_assistedPaths.isEmpty) return;
+    for (final table in meta.tables) {
+      final places = matchRows(
+        before.rows(table.name),
+        after.rows(table.name),
+        identity: table.namingFields,
+      );
+      final shift = RowShift.matched(table.name, places);
+      _assistedPaths = shift.follow(_assistedPaths).toSet();
+    }
   }
 
   void _forgetAssisted() {
@@ -1047,8 +1283,10 @@ final class _AssistedUndo {
     required this.dirty,
     required this.changed,
     required this.error,
+    required this.refused,
     required this.marks,
     required this.count,
+    required this.removed,
     required this.by,
     required this.seq,
     required this.recalculating,
@@ -1058,8 +1296,10 @@ final class _AssistedUndo {
   final bool dirty;
   final List<String> changed;
   final Object? error;
+  final ValidationErrors refused;
   final Set<String> marks;
   final int count;
+  final int removed;
   final String? by;
 
   /// [DocumentEditor.editSeq] right after the change: another edit moves it.
@@ -1068,4 +1308,27 @@ final class _AssistedUndo {
   /// Whether a recalculation of an edit by the user was in flight: the change
   /// discards its response, and the undo requests it again.
   final bool recalculating;
+}
+
+/// How a form command ended ([DocumentEditor.runCommand]).
+class CommandOutcome {
+  const CommandOutcome({this.edited = false, this.kept = const []});
+
+  /// The user edited the form while the command ran.
+  final bool edited;
+
+  /// The labels of the fields and table parts that the command changed too: the
+  /// user's values stay.
+  final List<String> kept;
+}
+
+/// How the button of an external service ended ([DocumentEditor.runServiceAction]).
+class ServiceOutcome {
+  const ServiceOutcome(this.answer, {this.kept = const []});
+
+  final ServiceAnswer answer;
+
+  /// The labels of the fields and table parts whose values were not taken: the
+  /// user changed them while the service was answering.
+  final List<String> kept;
 }

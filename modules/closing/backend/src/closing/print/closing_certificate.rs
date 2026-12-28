@@ -10,15 +10,20 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
-use engine::{Names, StoredGlEntry};
-use print::data::{self, Col, Frame, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::closing::applicability;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::{Names, StoredGlEntry};
 use serde::Serialize;
 
-use engine::closing::document::MONTH_CLOSING;
-use engine::closing::{
+use module_sdk_ledger::closing::document::MONTH_CLOSING;
+use module_sdk_ledger::closing::{
     ClosingKind, MonthClosingHeader, MonthClosingTables, StepResult, StepStatus, journal,
 };
 
@@ -90,7 +95,7 @@ pub struct CertificateData {
     posted: bool,
     total: String,
     words: Option<String>,
-    signatures: [Signature; 2],
+    signatures: [Option<Signature>; 2],
 }
 
 fn severity_label(s: Severity) -> &'static str {
@@ -143,6 +148,29 @@ fn step_entries_table(names: &Names<'_>, entries: &[&StoredGlEntry]) -> (Table, 
     (t, total)
 }
 
+/// The amount of the entries of a step. Reversals (сторно) are shown apart: a step whose reversal is
+/// as large as its entry (the trade markup: Дт 285 Кт 282 and the reversal of Дт 902 Кт 282) nets to
+/// zero, although it did record entries.
+fn step_amount(entries: &[&StoredGlEntry]) -> String {
+    let sum = |reversals: bool| -> Amount {
+        entries
+            .iter()
+            .map(|e| e.entry.amount)
+            .filter(|a| a.is_negative() == reversals)
+            .sum()
+    };
+    let (recorded, reversed) = (sum(false), sum(true));
+    if reversed.is_zero() {
+        return format::amount_or_blank(recorded);
+    }
+    let reversed = format!("сторно {}", format::amount(reversed));
+    if recorded.is_zero() {
+        reversed
+    } else {
+        format!("{}\n{reversed}", format::amount(recorded))
+    }
+}
+
 /// The diagnostics of the steps of the recorded closing of this document (the closing table keeps
 /// them; the document keeps only the counts).
 fn recorded_steps(ctx: &PrintCtx<'_>, doc: &Document, period: Period) -> Result<Vec<StepResult>> {
@@ -154,112 +182,161 @@ fn recorded_steps(ctx: &PrintCtx<'_>, doc: &Document, period: Period) -> Result<
         .unwrap_or_default())
 }
 
+/// The steps of the closing with their entries and diagnostics, as the form lists them.
+struct Listing<'a> {
+    names: Names<'a>,
+    by_source: BTreeMap<&'a str, Vec<&'a StoredGlEntry>>,
+    recorded: Vec<StepResult>,
+    /// The codes of the steps already seen, listed or not.
+    seen: Vec<String>,
+    /// The number of the last step listed.
+    number: usize,
+    steps: Table,
+    groups: Vec<EntriesGroup>,
+    results: Vec<StepResults>,
+    total: Amount,
+}
+
+/// A step of the document as the listing prints it.
+struct Step {
+    code: String,
+    label: String,
+    status: Option<StepStatus>,
+    movements: i64,
+}
+
+impl<'a> Listing<'a> {
+    fn new(
+        ctx: &'a PrintCtx<'_>,
+        doc: &Document,
+        period: Period,
+        entries: &'a [StoredGlEntry],
+    ) -> Result<Self> {
+        let mut by_source: BTreeMap<&str, Vec<&StoredGlEntry>> = BTreeMap::new();
+        for e in entries {
+            by_source.entry(e.source.as_str()).or_default().push(e);
+        }
+        let mut recorded = recorded_steps(ctx, doc, period)?;
+        // Steps that do not apply to the organization and did nothing are not listed, as on the
+        // closing screen (one rule, `module_sdk_ledger::closing::applicability`).
+        applicability::mark(ctx, &doc.org, period, &mut recorded)?;
+        Ok(Listing {
+            names: ctx.names(),
+            by_source,
+            recorded,
+            seen: Vec::new(),
+            number: 0,
+            steps: Table::new(vec![
+                Col::center("№"),
+                Col::text("Крок закриття", 3),
+                Col::center("Стан"),
+                Col::number("Проводок і рухів"),
+                Col::number("Сума проводок, грн"),
+            ]),
+            groups: Vec::new(),
+            results: Vec::new(),
+            total: Amount::ZERO,
+        })
+    }
+
+    /// A step of the document; one that does not apply and has no entries is left out.
+    fn step(&mut self, step: Step) {
+        let Step {
+            code,
+            label,
+            status,
+            movements,
+        } = step;
+        let entries = match self.by_source.get(code.as_str()) {
+            Some(entries) => entries.clone(),
+            None => Vec::new(),
+        };
+        self.seen.push(code.clone());
+        let recorded = self.recorded.iter().find(|s| s.code == code);
+        if entries.is_empty() && recorded.is_some_and(|s| s.not_applicable.is_some()) {
+            return;
+        }
+
+        self.number += 1;
+        let title = format!("{}. {label}", self.number);
+        let items: Vec<ResultItem> = recorded
+            .into_iter()
+            .flat_map(|s| &s.diagnostics)
+            .map(|d| ResultItem {
+                severity: severity_label(d.severity()),
+                text: d.message.clone(),
+            })
+            .collect();
+        if !items.is_empty() {
+            self.results.push(StepResults {
+                step: title.clone(),
+                items,
+            });
+        }
+        self.steps.row(vec![
+            self.number.to_string(),
+            label,
+            status_label(status).to_string(),
+            format::int(movements),
+            step_amount(&entries),
+        ]);
+        if !entries.is_empty() {
+            self.group(title, &entries);
+        }
+    }
+
+    fn group(&mut self, title: String, entries: &[&StoredGlEntry]) {
+        let (table, sum) = step_entries_table(&self.names, entries);
+        self.total += sum;
+        self.groups.push(EntriesGroup { title, table });
+    }
+
+    /// The entries of sources that are not in the steps table (a step registered later), and the
+    /// total row.
+    fn finish(&mut self) {
+        for (source, entries) in std::mem::take(&mut self.by_source) {
+            if !self.seen.iter().any(|c| c == source) {
+                self.group(format!("Інші проводки закриття ({source})"), &entries);
+            }
+        }
+        self.steps.bold_row(vec![
+            String::new(),
+            "Разом".to_string(),
+            String::new(),
+            String::new(),
+            format::amount(self.total),
+        ]);
+        self.steps.fit_width(data::PORTRAIT_WIDTH_MM);
+    }
+}
+
 /// Form data.
 pub fn certificate_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<CertificateData> {
     let org = ctx.organization(&doc.org, doc.date)?;
     let h = MonthClosingHeader::read_draft(&doc.header).strict()?;
-    // The system document is saved with its period only (`engine::closing::document`, validate).
+    // The system document is saved with its period only (`module_sdk_ledger::closing::document`,
+    // validate).
     let period = doc.header.read_req(MonthClosingHeader::F.period)?;
-    let names = ctx.names();
     let posted = doc.status == DocStatus::Posted;
     let entries = if posted {
         ctx.recorder_entries(&doc.id)?
     } else {
         Vec::new()
     };
-    let mut by_source: BTreeMap<&str, Vec<&StoredGlEntry>> = BTreeMap::new();
-    for e in &entries {
-        by_source.entry(e.source.as_str()).or_default().push(e);
-    }
-    let mut recorded = recorded_steps(ctx, doc, period)?;
-    // Steps that do not apply to the organization and did nothing are not listed, as on the closing
-    // screen (one rule, `engine::closing::applicability`).
-    engine::closing::applicability::mark(ctx, &doc.org, period, &mut recorded)?;
-
-    let mut steps = Table::new(vec![
-        Col::center("№"),
-        Col::text("Крок закриття", 3),
-        Col::center("Стан"),
-        Col::number("Проводок і рухів"),
-        Col::number("Сума проводок, грн"),
-    ]);
-    let mut groups = Vec::new();
-    let mut results = Vec::new();
-    let mut total = Amount::ZERO;
-    let mut listed: Vec<String> = Vec::new();
-    let mut i = 0usize;
+    let mut listing = Listing::new(ctx, doc, period, &entries)?;
     for row in doc.table_draft(MonthClosingTables::F.steps).strict()? {
-        // saturate: a step row without a code prints an empty cell
-        let code = row.code.unwrap_or_default();
-        // saturate: a step row without a code prints an empty cell
-        let label = row.label.unwrap_or_default();
-        // saturate: a step row without a code prints an empty cell
-        let step_entries = by_source.get(code.as_str()).cloned().unwrap_or_default();
-        if step_entries.is_empty()
-            && recorded
-                .iter()
-                .any(|s| s.code == code && s.not_applicable.is_some())
-        {
-            listed.push(code);
-            continue;
-        }
-        let sum: Amount = step_entries.iter().map(|e| e.entry.amount).sum();
-        steps.row(vec![
-            (i + 1).to_string(),
-            label.clone(),
-            status_label(row.status).to_string(),
+        listing.step(Step {
+            // saturate: a step row without a code prints an empty cell
+            code: row.code.unwrap_or_default(),
+            // saturate: a step row without a label prints an empty cell
+            label: row.label.unwrap_or_default(),
+            status: row.status,
             // saturate: a step without its count of movements prints 0
-            format::int(row.movements.unwrap_or(0)),
-            format::amount_or_blank(sum),
-        ]);
-        if !step_entries.is_empty() {
-            let (table, sum) = step_entries_table(&names, &step_entries);
-            total += sum;
-            groups.push(EntriesGroup {
-                title: format!("{}. {label}", i + 1),
-                table,
-            });
-        }
-        if let Some(s) = recorded.iter().find(|s| s.code == code)
-            && !s.diagnostics.is_empty()
-        {
-            let items: Vec<ResultItem> = s
-                .diagnostics
-                .iter()
-                .map(|d| ResultItem {
-                    severity: severity_label(d.severity()),
-                    text: d.message.clone(),
-                })
-                .collect();
-            results.push(StepResults {
-                step: format!("{}. {label}", i + 1),
-                items,
-            });
-        }
-        listed.push(code);
-        i += 1;
-    }
-    let not_applicable = engine::closing::applicability::summary(&recorded);
-    // Entries of sources that are not in the steps table (a step registered later).
-    for (source, list) in &by_source {
-        if listed.iter().any(|c| c == source) {
-            continue;
-        }
-        let (table, sum) = step_entries_table(&names, list);
-        total += sum;
-        groups.push(EntriesGroup {
-            title: format!("Інші проводки закриття ({source})"),
-            table,
+            movements: row.movements.unwrap_or(0),
         });
     }
-    steps.bold_row(vec![
-        String::new(),
-        "Разом".to_string(),
-        String::new(),
-        String::new(),
-        format::amount(total),
-    ]);
-    steps.fit_width(data::PORTRAIT_WIDTH_MM);
+    listing.finish();
+    let total = listing.total;
 
     let lock_text = if h.lock == Some(true) {
         format!("встановлено по {}", format::date(period.last_day()))
@@ -277,16 +354,16 @@ pub fn certificate_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Certificat
             ["Вид закриття".to_string(), kind_label(h.kind).to_string()],
             ["Дата заборони змін".to_string(), lock_text],
         ],
-        steps,
-        not_applicable,
-        results,
-        groups,
+        steps: listing.steps,
+        not_applicable: applicability::summary(&listing.recorded),
+        results: listing.results,
+        groups: listing.groups,
         posted,
         total: format::amount(total),
         words: (!total.is_zero()).then(|| words::words_uah(total)),
         signatures: [
-            Signature::new("Склав", "Бухгалтер", &engine::kernel::SignatoryName::BLANK),
-            Signature::new("Перевірив", "Головний бухгалтер", &org.accountant_name),
+            Some(Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK)),
+            Signature::accountant("Перевірив", &org),
         ],
         org,
     })

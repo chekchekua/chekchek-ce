@@ -5,8 +5,8 @@
 //! the arithmetic is [`crate::domain::water`].
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 use super::{WaterRentCalc, WaterRentHeader};
 use crate::documents::common::earlier_in_year;
@@ -29,7 +29,7 @@ pub type NoRate = String;
 /// The rate of the source on a date: `Err` holds the text of what the card lacks or what the norm
 /// does not have.
 pub fn water_pricing(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: &CatalogItem,
     date: NaiveDate,
 ) -> Result<std::result::Result<WaterPricing, NoRate>> {
@@ -141,7 +141,7 @@ type RowRate = (WaterRate, u32);
 /// пп. 255.5.2 ПКУ: the row of the region (and of its part before 2022) in the redaction on the
 /// date.
 fn underground_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &<WaterSourceData as FieldSet>::Draft,
     name: &str,
     date: NaiveDate,
@@ -162,7 +162,7 @@ fn underground_rate(
     if of_region.is_empty() {
         return Ok(Err(format!(
             "{name}: у нормі «{norm}» на {} немає ставки для регіону «{}» (пп. 255.5.2 ПКУ)",
-            kernel::format_date_ua(date),
+            module_sdk_ledger::kernel::format_date_ua(date),
             region.label()
         )));
     }
@@ -176,7 +176,7 @@ fn underground_rate(
         Some(row) => Ok((rate_of(row.rate), row.divisor.max(1))),
         None => Err(format!(
             "{name}: у нормі «{norm}» на {} немає ставки для частини «{}» регіону «{}»",
-            kernel::format_date_ua(date),
+            module_sdk_ledger::kernel::format_date_ua(date),
             part.label(),
             region.label()
         )),
@@ -186,7 +186,7 @@ fn underground_rate(
 /// пп. 255.5.1 ПКУ: the row of the basin (before 2022) or of the district of river basins (from
 /// 2022) in the version in force on the date.
 fn surface_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &<WaterSourceData as FieldSet>::Draft,
     name: &str,
     date: NaiveDate,
@@ -216,7 +216,7 @@ fn surface_rate(
             Some(row) => Ok((rate_of(row.rate), row.divisor.max(1))),
             None => Err(format!(
                 "{name}: у нормі «{norm}» на {} немає ставки для басейну «{basin}» (пп. 255.5.1 ПКУ)",
-                kernel::format_date_ua(date)
+                module_sdk_ledger::kernel::format_date_ua(date)
             )),
         },
     )
@@ -224,7 +224,7 @@ fn surface_rate(
 
 /// пп. 255.5.5–255.5.7 ПКУ: the row of the use (and of the kind of water) with its divisor V.
 fn use_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     water_use: WaterUse,
     kind: Option<WaterKind>,
     name: &str,
@@ -260,7 +260,7 @@ fn use_rate(
         }),
         None => Err(format!(
             "{name}: у нормі «{norm}» на {} немає ставки для напряму {use_code} (пп. 255.5.5–255.5.7 ПКУ)",
-            kernel::format_date_ua(date)
+            module_sdk_ledger::kernel::format_date_ua(date)
         )),
     })
 }
@@ -268,7 +268,7 @@ fn use_rate(
 fn no_version(name: &str, norm: &str, date: NaiveDate) -> NoRate {
     format!(
         "{name}: норму «{norm}» на {} не задано: додайте її версію в «Нормах законодавства»",
-        kernel::format_date_ua(date)
+        module_sdk_ledger::kernel::format_date_ua(date)
     )
 }
 
@@ -276,7 +276,7 @@ fn no_version(name: &str, norm: &str, date: NaiveDate) -> NoRate {
 /// the permit, and an integrated environmental permit only from the day it is such a document
 /// (`localtax.water_rent_integrated_permit`, from 08.08.2025).
 pub fn has_permit_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &<WaterSourceData as FieldSet>::Draft,
     date: NaiveDate,
 ) -> Result<bool> {
@@ -294,7 +294,10 @@ pub fn has_permit_on(
 }
 
 /// The calculation of the quarter of `doc`: `None` if there is no source or no rate on the date.
-pub fn water_calc(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<WaterCalc>> {
+pub fn water_calc(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<WaterCalc>> {
     let h = WaterRentHeader::read_draft(&doc.header).strict()?;
     let Some(sid) = h.water_source else {
         return Ok(None);

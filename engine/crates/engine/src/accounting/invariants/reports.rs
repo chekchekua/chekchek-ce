@@ -342,7 +342,19 @@ fn chain(
             );
         }
     }
-    for (account, _) in sums.iter().filter(|(a, _)| !whole.contains_key(**a)) {
+    // A row of zeros is not shown: an entry reversed in another part gives none in the area.
+    let shown = |account: &String, sum: &(Amount, Amount)| {
+        let at = |part: Option<&(NaiveDate, NaiveDate, Rc<Rows>)>| {
+            part.and_then(|m| m.2.get(account).copied())
+        };
+        let opening = at(months.first()).is_some_and(|s| (s[0], s[1]) != (zero[0], zero[1]));
+        let closing = at(months.last()).is_some_and(|s| (s[4], s[5]) != (zero[4], zero[5]));
+        *sum != (Amount::ZERO, Amount::ZERO) || opening || closing
+    };
+    let missing = sums
+        .iter()
+        .filter(|(account, sum)| !whole.contains_key(**account) && shown(account, sum));
+    for (account, _) in missing {
         push(
             account,
             to,

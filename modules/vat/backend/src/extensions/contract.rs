@@ -2,9 +2,9 @@
 //! the core card (`contract`, the extension `Of<Contract>`), used for the consolidated tax invoice
 //! of a month ([`crate::invoices::documents::generator`]).
 
-use engine::extension::{Extension, Of};
-use engine::kinds::Contract;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 
 /// The field of the flag on the contract card.
 pub const CONTINUOUS_SUPPLY: &str = VatOnContract::F.vat_continuous_supply.name();

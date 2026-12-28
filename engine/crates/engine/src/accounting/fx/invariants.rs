@@ -9,7 +9,8 @@
 //!   кінець дня дати балансу»; the difference: п. 8). Advances (371, 681) are non-monetary (п. 6, 7
 //!   б)) and are not currency accounts of the chart, so they are never checked; neither are the
 //!   advances kept on the account of their settlements, the debit of 685 and the credit of 377
-//!   ([`super::is_advance_balance`]). A month that needs re-closing is skipped (its figures are
+//!   ([`super::is_advance_balance`]), and currency issued to an accountable person until a report
+//!   leaves a part of it to return ([`super::revaluation::monetary_part`]). A month that needs re-closing is skipped (its figures are
 //!   checked after it is closed again).
 //! * `engine.entry_money_fx_rate`: an entry with a currency amount on a money account in a foreign
 //!   currency (under 30 and 31) is in hryvnias at the NBU rate of its date (п. 5: «із застосуванням
@@ -26,7 +27,7 @@
 
 use crate::acc;
 use chrono::NaiveDate;
-use kernel::{Amount, CurAmount, Exact, FxRate, Id, MomentBound, Rounding};
+use kernel::{Amount, CurAmount, Exact, FxRate, Id, MomentBound, Rounding, Valued};
 
 use serde_json::json;
 
@@ -40,6 +41,7 @@ use crate::platform::integrity::{
     Area, Basis, CheckCtx, Cost, DateRange, Finding, Gate, Invariant, InvariantKind, Level,
     Outcome, RecorderData, RuleMeta,
 };
+use crate::registers::{Exclude, StoredMovement};
 
 /// The redaction of НП(С)БО 21 the rules were checked against (наказ № 460 від 24.09.2024,
 /// z1516-24; zakon.rada.gov.ua/laws/show/z0515-00, «Редакція від 05.11.2024»).
@@ -155,7 +157,14 @@ impl Invariant for FxMonetaryRevalued {
                     let Some(rate) = rate_of(ctx, &currency, date)? else {
                         continue;
                     };
-                    let net = row.net();
+                    // Currency issued to an accountable person is an advance until a report leaves a
+                    // part of it to return (п. 6, 7 б)): only that part is monetary.
+                    let Some((cur, net)) = super::revaluation::monetary_part(
+                        &ctx.read, &ctx.chart, org, date, account, &row, cur,
+                    )?
+                    else {
+                        continue;
+                    };
                     let expected =
                         FxRate::convert(rate, CurAmount::new(cur.amount(), rate.currency()))?;
                     if net == expected {
@@ -460,11 +469,15 @@ impl Invariant for AdvancesNotRevalued {
 /// господарської операції»), except the part covered by an advance, which keeps the hryvnias of the
 /// advance (п. 6: «у разі здійснення авансових платежів … за курсом на дату здійснення авансу»).
 /// The `settlements` movement of a sale or a purchase is
-/// `share of the advance in hryvnias + (currency − advanced currency) × rate`, and the share of the
-/// advance is proportional to its currency (several advances of one contract are one balance of the
-/// register, so their hryvnias are averaged; **(unverified)** against FIFO of the advances).
+/// `the advance taken, in hryvnias + (currency − advanced currency) × rate`. Several advances are
+/// taken in the order of their payment (п. 6: «виходячи з послідовності …»), and by the former rule
+/// at their average value ([`crate::accounting::settlements::advance_order`]).
 /// Cashless operations may be recorded in the amount of the bank's documents (п. 5, друге речення,
 /// a right of the enterprise), so the rule only warns.
+///
+/// An advance entered or changed after a later supply moves the split of that supply between the
+/// debt and the advance, but not the hryvnias of its income or goods: the supply itself has to be
+/// posted again. The document and the closing of its month name it with this rule.
 pub struct FxSettlementFirstEventRate;
 
 impl Invariant for FxSettlementFirstEventRate {
@@ -491,7 +504,7 @@ impl Invariant for FxSettlementFirstEventRate {
             .also(Basis::verified(NP21, "п. 6", y, m, d))
             .area("entry")
             .level(Level::L3)
-            .gate(Gate::Integrity)
+            .gate(Gate::Close)
             .outcome(Outcome::Warn)
             .since(SINCE)
             .cost(Cost::PerRecorder)
@@ -505,7 +518,7 @@ impl Invariant for FxSettlementFirstEventRate {
         out: &mut Vec<Finding>,
     ) -> Result<()> {
         use crate::accounting::caps::{Cap, capabilities};
-        use crate::accounting::settlements::{REGISTER, Side, filter};
+        use crate::accounting::settlements::{REGISTER, Side};
         let supply = capabilities(&[Cap::Supply(Side::Customer), Cap::Supply(Side::Supplier)]);
         if !ctx.read.app().document_has_any(&doc.doc_type, &supply) {
             return Ok(());
@@ -534,34 +547,27 @@ impl Invariant for FxSettlementFirstEventRate {
             let Some(rate) = rate_of(ctx, &currency, date)? else {
                 continue;
             };
-            // The advance before the document is a negative balance of the deal of the movement (by
-            // the invoice for payment, `settlements::invoice`: a document moves every deal it
-            // settles separately, and an advance of another deal is not taken).
-            let invoice = crate::accounting::settlements::invoice::dim();
-            let deal = m.row.dim_id(invoice)?;
-            let (mut adv_uah, mut adv_cur) = (Amount::ZERO, Amount::ZERO);
-            for before in ctx.read.balance(
-                REGISTER,
-                &doc.org,
-                MomentBound::Before(m.moment),
-                &filter(cp, contract, side),
-                &[invoice],
-            )? {
-                if before.dim_id(invoice)? == deal {
-                    adv_uah += (-before.amount(S.amount.name())?).max_of(Amount::ZERO);
-                    adv_cur += (-before.amount(S.cur_amount.name())?).max_of(Amount::ZERO);
-                }
-            }
+            let (adv_uah, adv_cur) = advance_before(ctx, &doc.org, m, (cp, contract_id, side))?;
             let advanced_cur = adv_cur.min_of(cur);
             let advanced_uah = if !adv_cur.is_positive() {
                 Amount::ZERO
             } else if advanced_cur == adv_cur {
                 adv_uah
+            } else if let Some(in_order) = advances_in_order(
+                ctx,
+                doc,
+                m,
+                (cp, contract_id, side),
+                Valued::new(CurAmount::new(adv_cur, rate.currency()), adv_uah),
+                CurAmount::new(advanced_cur, rate.currency()),
+            )? {
+                in_order
             } else {
-                // `a × b / c` in this order (the digits of the rule before the types)
+                // The average value, by the former rule: `a × b / c` in this order (the digits of
+                // the rule before the types).
                 (Exact::from(adv_uah) * Exact::from(advanced_cur))
                     .checked_div(Exact::from(adv_cur))
-                    // saturate: no turnover to compare: zero
+                    // saturate: the divisor is positive here (the first branch)
                     .unwrap_or(Exact::ZERO)
                     .round(Rounding::Kopeck)
             };
@@ -606,8 +612,8 @@ impl Invariant for FxSettlementFirstEventRate {
                     "expected": expected,
                     "difference": difference,
                 }))
-                .cause("Гривнева оцінка валютної заборгованості відрізняється від курсу НБУ дати операції (з урахуванням авансу за курсом авансу)")
-                .fix("Перевірте курс НБУ на дату документа і аванси за договором"),
+                .cause("Аванс за договором введено або змінено після цього документа, тож суми документа в гривнях лишилися за попереднім розрахунком. Якщо аванси не змінювалися, у документі інший курс, ніж курс НБУ на його дату, або його провела попередня версія, яка брала середній курс кількох авансів")
+                .fix("Перепроведіть цей документ і документи після нього: «Журнал документів» → «Перепровести за період…». Якщо місяць документа закрито, спершу відкрийте його в «Закритті місяця», а подану звітність за нього уточніть"),
             );
         }
         Ok(())
@@ -616,6 +622,88 @@ impl Invariant for FxSettlementFirstEventRate {
 /// The dimensions and resources of `settlements`.
 const S: crate::accounting::settlements::register::SettlementRecordFields =
     crate::accounting::settlements::SettlementRecord::F;
+
+/// The advance (hryvnias, currency) that the movement `m` of `settlements` finds under its contract:
+/// a negative balance of the deal of the movement (by the invoice for payment,
+/// `settlements::invoice`), as far as it lies on the advance account. A document moves every deal it
+/// settles separately, and an advance of another deal is not taken. An overpayment left on the debt
+/// account (after a discount, or entered with the opening balances) is a monetary debt, not an
+/// advance (п. 6, 7), and the posting does not take it either
+/// ([`crate::accounting::settlements::Balance::offsettable_advance`]).
+fn advance_before(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    m: &StoredMovement,
+    (counterparty, contract, side): (&str, Id, crate::accounting::settlements::Side),
+) -> Result<(Amount, Amount)> {
+    use crate::accounting::settlements::{REGISTER, SettlementKey, balance_at, filter, invoice};
+    use crate::typed::Ref;
+    let deal = m.row.dim_id(invoice::dim())?;
+    let (mut uah, mut cur) = (Amount::ZERO, Amount::ZERO);
+    let at = MomentBound::Before(m.moment);
+    for before in ctx.read.balance(
+        REGISTER,
+        org,
+        at,
+        &filter(counterparty, contract, side),
+        &[invoice::dim()],
+    )? {
+        if before.dim_id(invoice::dim())? == deal {
+            uah += (-before.amount(S.amount.name())?).max_of(Amount::ZERO);
+            cur += (-before.amount(S.cur_amount.name())?).max_of(Amount::ZERO);
+        }
+    }
+    let Ok(counterparty) = Id::parse(counterparty) else {
+        return Ok((uah, cur));
+    };
+    if !cur.is_positive() {
+        return Ok((uah, cur));
+    }
+
+    let key = SettlementKey {
+        counterparty: Ref::new(counterparty),
+        contract: Ref::new(contract),
+        side,
+    };
+    let advance =
+        balance_at(&ctx.read, org, m.moment.date, at, &Exclude::none(), key)?.offsettable_advance();
+    Ok(if advance.cur().amount() < cur {
+        (advance.uah(), advance.cur().amount())
+    } else {
+        (uah, cur)
+    })
+}
+
+/// The hryvnias of `cur` of the oldest advances of `advance` that the
+/// movement `m` of `doc` finds in its deal; `None` by the former rule, which averaged them.
+fn advances_in_order(
+    ctx: &CheckCtx<'_>,
+    doc: &RecorderData,
+    m: &StoredMovement,
+    (counterparty, contract, side): (&str, Id, crate::accounting::settlements::Side),
+    advance: Option<Valued>,
+    cur: CurAmount,
+) -> Result<Option<Amount>> {
+    use crate::accounting::settlements::advance_order::{Taker, value_in_order};
+    use crate::accounting::settlements::{SettlementKey, invoice};
+    use crate::typed::Ref;
+    let (Ok(counterparty), Some(advance)) = (Id::parse(counterparty), advance) else {
+        return Ok(None);
+    };
+    let by = Taker {
+        org: doc.org,
+        document: doc.id,
+        moment: m.moment,
+    };
+    let key = SettlementKey {
+        counterparty: Ref::new(counterparty),
+        contract: Ref::new(contract),
+        side,
+    };
+    let deal = m.row.dim_id(invoice::dim())?;
+    let in_order = value_in_order(&ctx.read, by, key, &[deal], advance, cur)?;
+    Ok(in_order.map(Valued::uah))
+}
 
 /// The NBU rate of a currency, by its code, on a date (`None` if there is no rate, or the code is
 /// not in ISO 4217, for which no rate is kept).

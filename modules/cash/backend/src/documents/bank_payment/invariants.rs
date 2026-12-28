@@ -1,10 +1,10 @@
 //! The invariants of «Списання з банківського рахунку» on its structure
-//! (`engine::typed::DocInvariants`): the type's own check beyond those the four money documents
-//! share (`money_common::validate`), namely the purpose of the payment instruction. The pipeline
-//! runs them on posting right after the shared checks, with every error at once (1001).
+//! (`module_sdk_ledger::typed::DocInvariants`): the type's own check beyond those the four money
+//! documents share (`money_common::validate`), namely the purpose of the payment instruction. The
+//! pipeline runs them on posting right after the shared checks, with every error at once (1001).
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::model::BankPayment;
 use crate::documents::money_common::model::BankRequisites;
@@ -16,7 +16,7 @@ impl DocInvariants for BankPayment {
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         // The shared checks report a blank operation, or one the type does not have, and stop

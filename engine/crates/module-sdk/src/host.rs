@@ -26,6 +26,10 @@ pub struct CatalogList {
     /// The code of the catalog (`counterparty`, `projects.role`).
     #[serde(rename = "type")]
     pub catalog: String,
+    /// The kind of the items of a subtyped catalog: for `analytic_object` the code of the analytic
+    /// type (`projects.project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +50,18 @@ pub struct RateOnDate {
     /// The letter code of the currency (`USD`).
     pub currency: String,
     pub date: NaiveDate,
+}
+
+/// The parameters of `hr.costObjectHours.get`: the hours of the employees by cost object and
+/// direction over a period, from the posted documents of the time by cost object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CostObjectHours {
+    pub org: Id,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Also the hours worked by the posted timesheets.
+    #[serde(default)]
+    pub worked: bool,
 }
 
 /// The records of a register of the module: by the values of some of its dimensions, on a date
@@ -101,6 +117,8 @@ pub enum ReadCall {
     DocumentGet(ById),
     /// `rates.get`.
     Rate(RateOnDate),
+    /// `hr.costObjectHours.get`. A build without «Кадри» has no such method and refuses the call.
+    CostObjectHours(CostObjectHours),
     /// Reads records of one of the module's registers.
     RegisterRead(RegisterRead),
 }
@@ -114,6 +132,7 @@ impl ReadCall {
             ReadCall::CatalogGet(_) => Some("catalog.get"),
             ReadCall::DocumentGet(_) => Some("doc.get"),
             ReadCall::Rate(_) => Some("rates.get"),
+            ReadCall::CostObjectHours(_) => Some("hr.costObjectHours.get"),
             ReadCall::RegisterRead(_) => None,
         }
     }

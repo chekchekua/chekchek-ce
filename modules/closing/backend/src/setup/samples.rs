@@ -8,13 +8,16 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::core_catalogs::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{
     CONTRACT_KIND_OTHER, CashFlowActivity, ContractData, CounterpartyData, CounterpartyKind,
 };
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::people::CommissionMember;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
@@ -25,6 +28,7 @@ use crate::documents::doubtful_debt_assessment::{
     AssessmentHeader, AssessmentTables, DOUBTFUL_ASSESSMENT, DebtRow,
 };
 use crate::documents::loan_schedule::{LOAN_SCHEDULE, PaymentRow, ScheduleHeader, ScheduleTables};
+use crate::documents::provision_review::{PROVISION_REVIEW, ReviewHeader, ReviewRow, ReviewTables};
 use crate::documents::service_wip_count::{
     SERVICE_WIP_COUNT, ServiceWipHeader, ServiceWipRow, ServiceWipTables,
 };
@@ -32,42 +36,36 @@ use crate::documents::service_wip_count::{
 /// Registers the builders, one per document type. Each runs on its own in the savepoint of the
 /// samples, in the order of the forms that need it.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        &[DOUBTFUL_ASSESSMENT],
-        |ctx, org, year| {
-            Ok(BTreeMap::from([(
-                DOUBTFUL_ASSESSMENT,
-                doubtful_debt_assessment(ctx, org, year)?,
-            )]))
-        },
-    ));
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        &[BAD_DEBT_WRITEOFF],
-        |ctx, org, year| {
-            Ok(BTreeMap::from([(
-                BAD_DEBT_WRITEOFF,
-                bad_debt_writeoff(ctx, org, year)?,
-            )]))
-        },
-    ));
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        &[SERVICE_WIP_COUNT],
-        |ctx, org, year| {
-            Ok(BTreeMap::from([(
-                SERVICE_WIP_COUNT,
-                service_wip_count(ctx, org, year)?,
-            )]))
-        },
-    ));
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        &[LOAN_SCHEDULE],
-        |ctx, org, year| {
-            Ok(BTreeMap::from([(
-                LOAN_SCHEDULE,
-                loan_schedule(ctx, org, year)?,
-            )]))
-        },
-    ));
+    m.contribute::<samples::Samples>(samples::sample(&[DOUBTFUL_ASSESSMENT], |ctx, org, year| {
+        Ok(BTreeMap::from([(
+            DOUBTFUL_ASSESSMENT,
+            doubtful_debt_assessment(ctx, org, year)?,
+        )]))
+    }));
+    m.contribute::<samples::Samples>(samples::sample(&[BAD_DEBT_WRITEOFF], |ctx, org, year| {
+        Ok(BTreeMap::from([(
+            BAD_DEBT_WRITEOFF,
+            bad_debt_writeoff(ctx, org, year)?,
+        )]))
+    }));
+    m.contribute::<samples::Samples>(samples::sample(&[SERVICE_WIP_COUNT], |ctx, org, year| {
+        Ok(BTreeMap::from([(
+            SERVICE_WIP_COUNT,
+            service_wip_count(ctx, org, year)?,
+        )]))
+    }));
+    m.contribute::<samples::Samples>(samples::sample(&[PROVISION_REVIEW], |ctx, org, year| {
+        Ok(BTreeMap::from([(
+            PROVISION_REVIEW,
+            provision_review(ctx, org, year)?,
+        )]))
+    }));
+    m.contribute::<samples::Samples>(samples::sample(&[LOAN_SCHEDULE], |ctx, org, year| {
+        Ok(BTreeMap::from([(
+            LOAN_SCHEDULE,
+            loan_schedule(ctx, org, year)?,
+        )]))
+    }));
 }
 
 /// The params of `catalog.save`: a new card.
@@ -104,11 +102,12 @@ struct NewDoc<'a> {
 }
 
 /// The commission of a sample act: up to three employee records of `org` working on
-/// `on`, the first chairs (`engine::people::working_commission`); none without the records.
-fn commission(ctx: &WriteCtx<'_>, org: Id, on: Date) -> Result<Vec<Body>> {
-    let f = engine::people::CommissionMember::F;
+/// `on`, the first chairs (`module_sdk_ledger::people::working_commission`); none without the
+/// records.
+pub(super) fn commission(ctx: &WriteCtx<'_>, org: Id, on: Date) -> Result<Vec<Body>> {
+    let f = CommissionMember::F;
     Ok(
-        engine::people::working_commission(&ctx.read(), &org, &[], None, on, 3)?
+        module_sdk_ledger::people::working_commission(&ctx.read(), &org, &[], None, on, 3)?
             .into_iter()
             .map(|m| {
                 Body::new()
@@ -119,7 +118,7 @@ fn commission(ctx: &WriteCtx<'_>, org: Id, on: Date) -> Result<Vec<Body>> {
     )
 }
 
-fn date(year: i32, month: u32, day: u32) -> Result<Date> {
+pub(super) fn date(year: i32, month: u32, day: u32) -> Result<Date> {
     Date::from_ymd_opt(year, month, day).ok_or_else(|| Error::internal("зразок: некоректна дата"))
 }
 
@@ -143,7 +142,7 @@ fn card<K: Kind>(ctx: &mut WriteCtx<'_>, name: &str, data: Body) -> Result<Id> {
 }
 
 /// Posts a new document (`doc.save {post: true}`); returns its id.
-fn post(
+pub(super) fn post(
     ctx: &mut WriteCtx<'_>,
     doc_type: &str,
     org: Id,
@@ -176,7 +175,7 @@ fn save(
 }
 
 /// The largest debt of a customer on 361 on `on`: (account, counterparty, contract, amount).
-fn largest_debt(
+pub(super) fn largest_debt(
     ctx: &mut WriteCtx<'_>,
     org: Id,
     on: Date,
@@ -221,10 +220,7 @@ fn bad_debt_writeoff(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     );
     let r = WriteoffRow::F;
     let row = Body::new()
-        .set(
-            r.account,
-            engine::typed::Account::parse(&account, &ctx.read().chart()?)?,
-        )
+        .set(r.account, Account::parse(&account, &ctx.read().chart()?)?)
         .set(r.counterparty, Ref::new(counterparty))
         .set_or_null(r.contract, contract.map(Ref::new))
         .set(r.amount, debt.mul_dec(dec!(0.1)))
@@ -275,7 +271,7 @@ fn doubtful_debt_assessment(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Resul
     let row = Body::new()
         .set(
             r.account,
-            engine::typed::Account::parse(&debt.account, &ctx.read().chart()?)?,
+            Account::parse(&debt.account, &ctx.read().chart()?)?,
         )
         .set(r.counterparty, Ref::new(counterparty))
         .set_or_null(r.contract, contract.map(Ref::new))
@@ -285,6 +281,25 @@ fn doubtful_debt_assessment(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Resul
         .table(AssessmentTables::F.debts, [row])
         .table(AssessmentTables::F.commission, commission(ctx, org, on)?);
     post(ctx, DOUBTFUL_ASSESSMENT, org, on, header, tables)
+}
+
+/// The year-end review of the warranty provision (НП(С)БО 11 п. 17).
+fn provision_review(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let on = date(year, 12, 31)?;
+    let h = ReviewHeader::F;
+    let header = Body::new().set(h.basis, "Розрахунок гарантійних витрат".to_string());
+    let r = ReviewRow::F;
+    let row = Body::new()
+        .set(r.provision_account, acc::WARRANTY_PROVISION.account())
+        .set(r.required, Amount::ZERO)
+        .set(
+            r.note,
+            "Гарантійний строк проданих виробів закінчився".to_string(),
+        );
+    let tables = Body::new()
+        .table(ReviewTables::F.provisions, [row])
+        .table(ReviewTables::F.commission, commission(ctx, org, on)?);
+    post(ctx, PROVISION_REVIEW, org, on, header, tables)
 }
 
 /// A repayment schedule of a long-term bank loan (НП(С)БО 2 п. 2: the part due within 12

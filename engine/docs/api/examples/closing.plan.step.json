@@ -2,8 +2,8 @@
   "method": "closing.plan.step",
   "examples": [
     {
-      "name": "Останній крок — грудень закрито, плану більше немає",
-      "description": "Сценарій «План закриття грудня — січень–листопад потребують перезакриття, сервер відкриває лютий, перезакриває січень і закриває 11 місяців», крок 31 «Останній крок — грудень закрито, плану більше немає»",
+      "name": "Крок 4 — грудень закрито, плану більше немає",
+      "description": "Сценарій «План перезакриття жовтня закриває знову й листопад та грудень, які сам відкрив», крок 15 «Крок 4 — грудень закрито, плану більше немає»",
       "params": [
         {
           "name": "org",
@@ -11,18 +11,18 @@
         },
         {
           "name": "period",
-          "value": "2026-12"
+          "value": "2026-10"
         },
         {
           "name": "code",
-          "value": "CLOSE:2026-12;C2026-12"
+          "value": "CLOSE:2026-10;C2026-12"
         }
       ],
       "result": {
         "name": "result",
         "value": {
           "org": "$org",
-          "period": "2026-12",
+          "period": "2026-10",
           "step": {
             "kind": "CLOSE",
             "period": "2026-12",
@@ -34,18 +34,18 @@
             "label": "Грудень 2026",
             "closed": true,
             "status": "CLOSED",
-            "docId": "$month_closing:ЗМ-000012:2026-12-31",
+            "docId": "$month_closing:ЗМ-000003:2026-12-31",
             "lockDate": "2026-12-31",
             "error": null,
             "notices": []
           },
-          "done": 13,
-          "total": 13
+          "done": 4,
+          "total": 4
         }
       },
       "x-source": {
-        "case": "closing/plan-reclose-chain-before-december",
-        "step": 31,
+        "case": "closing/plan-back-dated-month-closes-later-months-again",
+        "step": 15,
         "implicit": false
       }
     },

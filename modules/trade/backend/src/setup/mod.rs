@@ -11,8 +11,11 @@ pub mod samples_party_change;
 pub mod samples_split;
 pub mod seed;
 
-use engine::ModuleBuilder;
-use engine::app::Seed;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::rule_start::changed;
+
+use crate::calculators::trade_return_diff::RETURN_DIFF_BY_COVER_DATE;
 
 /// Registers the seeders and the print-sample builder.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -24,10 +27,15 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         "trade.price_equivalent_items",
         seed::seed_equivalent_items,
     ));
+    m.seed(Seed::run(
+        "trade.write_off_items",
+        seed::seed_write_off_items,
+    ));
+    changed(m, &RETURN_DIFF_BY_COVER_DATE);
     m.norms(crate::rules::offset_within_limitation::NORM_DEFS);
     m.norms(crate::model::norms::NORM_DEFS);
     // Their built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/trade.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/trade.yaml"));
     samples::register(m);
     demo::register(m);
 }

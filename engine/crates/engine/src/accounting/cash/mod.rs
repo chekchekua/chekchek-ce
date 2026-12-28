@@ -7,6 +7,7 @@
 //! | [`register`] | the `cash` register, its «register = ledger» rule `engine.cash_matches_ledger` and the register side of a money account typed by the accountant |
 //! | [`nature`] | what a money movement is ([`MoneyNature`]): the `money_nature` register, to which every `cash` movement writes its record, and the rule `engine.cash_has_nature` |
 //! | [`orders`] | continuous numbering of cash orders (ПКО / ВКО) for documents of any module |
+//! | [`main_holder`] | the main account of the organization in a currency: what a new document takes |
 //! | [`treasury`] | the accounts of the State Treasury in м. Київ for the city as a whole, by budget code and dates: the default payee of a tax payment |
 //! | [`receiving`] | the organization's bank account that receives a payment: the field on the documents that print payment details and on the contract, its choice rule and default |
 //! | this file | a money holder ([`Holder`]: its kind, currency, GL account, limit, dates) and the movement of the register ([`CashMove`]) with its nature: the only constructor of a `cash` movement outside the core |
@@ -16,6 +17,7 @@
 //! (operations in a foreign currency are also recorded in the currency of payment).
 
 pub mod catalogs;
+pub mod main_holder;
 pub mod nature;
 pub mod orders;
 pub mod receiving;
@@ -57,6 +59,7 @@ pub use catalogs::{
     CASH_DESK, CashDeskCatalog, CashDeskData, default_bank_gl, default_cash_gl, desk_cashier,
     iban_bank_code, normalize_iban, overdraft_floor, prro_is_valid,
 };
+pub use main_holder::main_holder;
 pub use nature::{MoneyNature, NatureFacts, NatureRecord};
 pub use orders::{
     CashOrderSeries, ORDER_KIND_FIELD, ORDER_NUMBER_FIELD, OrderKind, OrderSeries, book_number,
@@ -66,7 +69,8 @@ pub use register::{
     BANK_ACCOUNTS, CASH_DESK_ACCOUNTS, CashRecord, HolderRef, REGISTER, cash_matches_ledger,
 };
 pub use view::{
-    BankHolderView, CashHolderView, DealView, MoneyDoc, MoneyDocView, PaidDealView, money_doc,
+    BankHolderView, CashCountView, CashHolderView, DealView, MoneyDoc, MoneyDocView, PaidDealView,
+    money_doc,
 };
 
 /// `bank` or `cash`: the `kind` dimension of the `cash` register.

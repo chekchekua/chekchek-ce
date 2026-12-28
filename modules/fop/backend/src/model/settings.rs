@@ -2,9 +2,9 @@
 //! The law (п. 291.4 ПКУ) gives only the limit; the warning thresholds are a habit of chekchek, and
 //! the defaults are the ones the module has always used.
 
-use engine::norms::NormGroup;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 /// The share of the group's limit from which the `fop.income_limit` control rule (the closing step
 /// `fop.limit_check`, the full check) and the report «Ліміт доходу платника єдиного податку» warn
@@ -39,6 +39,6 @@ pub const DEFS: &[SettingDef] = &[
 ];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

@@ -1,16 +1,16 @@
 //! «Введення залишків відпусток» as a structure: the rows of the balances [`VacationOpeningRow`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, NoFields, Ref};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, NoFields, Ref};
 
 use super::VacationOpening;
 use crate::hr::model::choice::worked_in_month;
 use crate::hr::queries::vacation_rights::BALANCE_KINDS;
 
-engine::typed_document!(VacationOpening => header = NoFields, tables = VacationOpeningTables);
+module_sdk_ledger::typed_document!(VacationOpening => header = NoFields, tables = VacationOpeningTables);
 
 /// A row of «Залишки»: the unused days of a kind of vacation of a working year.
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -49,7 +49,7 @@ pub struct VacationOpeningTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {

@@ -2,13 +2,15 @@
 //! МПЗ coefficient) and the community rates for the arithmetic of [`crate::domain::land`]. The
 //! closing step, the reports, the J0602008 return, the calendar and the use cases read them.
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::{Exact, Year};
+use module_sdk_ledger::BoundedReads;
+use module_sdk_ledger::kernel::{Exact, Month, Year};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::profile_on;
+use module_sdk_ledger::typed::Ref;
 
 use super::communities::Communities;
-use crate::domain::land::{self, MpzRow, Ngo, PlotYear, Problem};
+use crate::domain::land::{self, MpzRow, Ngo, PlotYear, Problem, SingleTaxMonths};
 use crate::model::catalogs::TerritorialCommunity;
 use crate::model::norms;
 use crate::model::objects::{self, Community, LandKind, Plot};
@@ -35,9 +37,22 @@ pub fn ngo(
     })
 }
 
-/// The plot for `year`: `Ok(None)` when it is not held in the year or is not taxed.
+/// The months of `year` the organization is on the single tax, by its status on the first day of
+/// each (the system changes from the first day of a month, пп. 298.1.4, 298.2.2 ПКУ).
+pub fn single_tax_months(ctx: &dyn BoundedReads, org: &Id, year: Year) -> Result<SingleTaxMonths> {
+    let mut out = SingleTaxMonths::default();
+    for (month, on) in Month::all().zip(&mut out.0) {
+        let day = Period::from_parts(year, month).first_day();
+        *on = !profile_on(ctx, org, day)?.tax_system().is_general();
+    }
+    Ok(out)
+}
+
+/// The plot for `year`: `Ok(None)` when it is not held in the year or is not taxed. `single`:
+/// the months of the year on the single tax.
 pub fn plot_year(
     ctx: &dyn PostingReads,
+    single: &SingleTaxMonths,
     plot: &Plot,
     community: &Community,
     year: Year,
@@ -45,7 +60,7 @@ pub fn plot_year(
     if plot.exempt() {
         return Ok(Ok(None));
     }
-    let shares = land::held_months(plot, year);
+    let shares = single.taxed_months(plot, year);
     if shares.is_empty() {
         return Ok(Ok(None));
     }
@@ -58,8 +73,9 @@ pub fn plot_year(
 
 /// МПЗ of an agricultural plot for a year (ст. 38-1 ПКУ) with the coefficient `k` of the year:
 /// `Ok(None)` for a plot that is not agricultural or not held in the year.
-pub fn mpz(
-    ctx: &ReadCtx<'_>,
+fn mpz(
+    ctx: &dyn PostingReads,
+    single: &SingleTaxMonths,
     plot: &Plot,
     community: &Community,
     year: Year,
@@ -78,7 +94,7 @@ pub fn mpz(
     };
     let area = land::area_for(plot, &n);
     let jan1 = year.first_day();
-    let land_tax = match plot_year(ctx, plot, community, year)? {
+    let land_tax = match plot_year(ctx, single, plot, community, year)? {
         Ok(Some(y)) => y.total,
         Ok(None) => Amount::ZERO,
         Err(p) => return Ok(Err(p)),
@@ -89,18 +105,11 @@ pub fn mpz(
     if plot.possible_hostilities {
         return Ok(Ok(Some(row)));
     }
-    let area = match (plot.area.ha, plot.area.sqm) {
-        (Some(ha), _) => ha,
-        (None, Some(sqm)) => sqm.to_ha(),
-        // A plot without its area has no МПЗ of the formula either (the card requires one).
-        (None, None) => return Ok(Ok(Some(row))),
+    // A plot without its area has no МПЗ of the formula either (the card requires one).
+    let Some(area_ha) = plot.area.hectares() else {
+        return Ok(Ok(Some(row)));
     };
-    let area_ha = area.value();
-    let arable_ha = match plot.arable_area {
-        Some(a) => a.value(),
-        // No arable land entered: the share is zero.
-        None => Exact::default(),
-    };
+    let arable_ha = plot.arable_hectares();
     let arable = match norms::MPZ_ARABLE_SHARE.on(ctx, jan1)? {
         Some(share) => land::mostly_arable(arable_ha, area_ha, share),
         None => false,
@@ -111,7 +120,7 @@ pub fn mpz(
         norms::MPZ_MIN_PER_HA.on(ctx, jan1)?
     };
     Ok(Ok(Some(match per_ha {
-        Some(per_ha) => land::with_minimum(row, land::mpz_minimum(per_ha, area_ha, months)),
+        Some(per_ha) => land::with_minimum(row, arable, per_ha, area_ha),
         None => row,
     })))
 }
@@ -140,6 +149,7 @@ pub fn land_rows(
     kind: Option<LandKind>,
 ) -> Result<(Vec<PlotYear>, Vec<Notice>)> {
     let mut cs = Communities::default();
+    let single = single_tax_months(ctx, org, year)?;
     let mut out = Vec::new();
     let mut problems = Vec::new();
     for plot in objects::plots(ctx, org)? {
@@ -148,7 +158,7 @@ pub fn land_rows(
             continue;
         }
         let c = cs.get(ctx, plot.community)?.clone();
-        match plot_year(ctx, &plot, &c, year)? {
+        match plot_year(ctx, &single, &plot, &c, year)? {
             Ok(Some(y)) => out.push(y),
             Ok(None) => {}
             Err(p) => problems.push(problem_notice(&p, &plot)),
@@ -173,6 +183,7 @@ pub fn land_months_as_filed(
     filed: chrono::NaiveDate,
 ) -> Result<[Amount; 12]> {
     let mut cs = Communities::default();
+    let single = single_tax_months(ctx, org, year)?;
     let mut months = [Amount::ZERO; 12];
     for mut plot in objects::plots(ctx, org)? {
         if plot.community != community || plot.kind() != kind || plot.right_date > filed {
@@ -183,7 +194,7 @@ pub fn land_months_as_filed(
         }
         let c = cs.get(ctx, plot.community)?.clone();
         // The return itself reports a plot that the program cannot compute now.
-        if let Ok(Some(y)) = plot_year(ctx, &plot, &c, year)? {
+        if let Ok(Some(y)) = plot_year(ctx, &single, &plot, &c, year)? {
             for (m, v) in months.iter_mut().zip(y.months) {
                 *m += v;
             }
@@ -195,16 +206,25 @@ pub fn land_months_as_filed(
 /// The МПЗ of an organization's agricultural plots for a year (ст. 38-1 ПКУ). A year before the
 /// first МПЗ year is refused: «першим роком, за який визначається мінімальне податкове
 /// зобов'язання, є 2022 рік» (п. 64 підрозд. 10 розд. XX ПКУ, [`norms::MPZ_BEFORE_2022`]).
-pub fn mpz_rows(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<(Vec<MpzRow>, Vec<Notice>)> {
+pub fn mpz_rows(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    year: Year,
+) -> Result<(Vec<MpzRow>, Vec<Notice>)> {
     let Some(k) = norms::MPZ_COEFFICIENT.on(ctx, year.first_day())? else {
         return Err(Error::field("year", norms::MPZ_BEFORE_2022));
     };
     let mut cs = Communities::default();
+    let single = single_tax_months(ctx, org, year)?;
+    let natural_person = profile_on(ctx, org, year.last_day())?.is_fop();
     let mut out = Vec::new();
     let mut problems = Vec::new();
     for plot in objects::plots(ctx, org)? {
+        if plot.without_mpz(natural_person) {
+            continue;
+        }
         let c = cs.get(ctx, plot.community)?.clone();
-        match mpz(ctx, &plot, &c, year, k)? {
+        match mpz(ctx, &single, &plot, &c, year, k)? {
             Ok(Some(m)) => out.push(m),
             Ok(None) => {}
             Err(p) => problems.push(problem_notice(&p, &plot)),

@@ -5,18 +5,18 @@
 //! `mod-cash` knows nothing about communities, and without that module the payee comes from the
 //! `tax` catalog.
 
-use engine::ports::BudgetPayee;
-use engine::prelude::*;
+use module_sdk_ledger::ports::BudgetPayee;
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::bank_payment::tax_payee::TaxPayee;
 
-fn port(ctx: &dyn engine::BoundedReads) -> Option<&dyn BudgetPayee> {
+fn port(ctx: &dyn module_sdk_ledger::BoundedReads) -> Option<&dyn BudgetPayee> {
     ctx.port::<dyn BudgetPayee>()
 }
 
 /// Returns the payee that the module gives, if it knows it.
 pub fn payee(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     tax: &CatalogItem,
 ) -> Result<Option<TaxPayee>> {
@@ -28,7 +28,7 @@ pub fn payee(
 
 /// Whether the module settles the payee of the payment.
 pub fn payee_known(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     tax: &CatalogItem,
 ) -> Result<bool> {

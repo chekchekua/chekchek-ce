@@ -3,20 +3,21 @@
 //! [`AdjustmentRow`] (the price before and after, the change without VAT, its VAT and total, signed
 //! so that a decrease is negative) and the totals [`PurchaseAdjustmentTotals`].
 
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::links::Corrects;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Link, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::links::Corrects;
+use module_sdk_ledger::meta::{Condition, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Link, Ref};
 
 use crate::documents::fields;
 use crate::documents::purchase_receipt::{PurchaseReceipt, PurchaseReceiptHeader};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Коригування надходження».
     pub PurchaseAdjustment = "trade.purchase_adjustment"
 );
-engine::typed_document!(PurchaseAdjustment => header = PurchaseAdjustmentHeader, tables = PurchaseAdjustmentTables, totals = PurchaseAdjustmentTotals);
+module_sdk_ledger::typed_document!(PurchaseAdjustment => header = PurchaseAdjustmentHeader, tables = PurchaseAdjustmentTables, totals = PurchaseAdjustmentTotals);
 
 /// The kind of price change.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,7 +36,7 @@ pub struct PurchaseAdjustmentHeader {
     /// The supplier of the receipt: the deal party.
     #[field(
         label = "Постачальник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         fill_from(Self::F.receipt, PurchaseReceiptHeader::F.counterparty),
         party(role = SUPPLIER, settles)
     )]
@@ -43,7 +44,7 @@ pub struct PurchaseAdjustmentHeader {
     #[field(
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Supplier),
-        meta = engine::settlements::main_contract::unsettled_field,
+        meta = module_sdk_ledger::settlements::main_contract::unsettled_field,
         fill_from(Self::F.receipt, PurchaseReceiptHeader::F.contract)
     )]
     pub contract: Ref<Contract>,
@@ -68,11 +69,40 @@ pub struct PurchaseAdjustmentHeader {
     /// The supplier's document of the change (an additional agreement, an act of adjustment).
     #[field(
         label = "Документ постачальника: номер",
+        meta = FieldMeta::searched,
         hint = "Додаткова угода, акт коригування чи інший документ, яким погоджено зміну ціни (ст. 9 Закону № 996-XIV)"
     )]
     pub supplier_number: Option<String>,
     #[field(label = "Документ постачальника: дата")]
     pub supplier_date: Option<Date>,
+    /// The difference of a price in the equivalent of a foreign currency ([`super::equivalent`]).
+    #[field(
+        label = "Різниця курсу еквівалента ціни",
+        hint = "Договір у гривні, ціна — в еквіваленті валюти, оплата — за курсом дня платежу: різниця між надходженням і оплатою — інші операційні витрати (Дт 949 Кт 631) або дохід (Дт 631 Кт 719) на дату оплати, вартість товарів не змінюється. Документ складають датою оплати, до документа оплати",
+        facet = "Ціни"
+    )]
+    pub equivalent_difference: bool,
+    #[field(
+        label = "Курс на дату надходження",
+        hint = "Курс, за яким ціну перераховано в надходженні. Порожньо — курс НБУ на дату надходження",
+        facet = "Ціни",
+        visible_when(Condition::field_in(Self::F.equivalent_difference, &["true"]))
+    )]
+    pub equivalent_rate_receipt: Option<Rate>,
+    #[field(
+        label = "Курс на дату оплати",
+        hint = "Курс, за яким ви платите за договором. Порожньо — курс НБУ на дату документа",
+        facet = "Ціни",
+        visible_when(Condition::field_in(Self::F.equivalent_difference, &["true"]))
+    )]
+    pub equivalent_rate_payment: Option<Rate>,
+    #[field(
+        label = "Сплачено, грн",
+        hint = "Сума оплати з ПДВ, якщо ви платите частинами: різниця рахується лише на оплачену частину. Порожньо — оплачено все надходження",
+        facet = "Ціни",
+        visible_when(Condition::field_in(Self::F.equivalent_difference, &["true"]))
+    )]
+    pub equivalent_paid: Option<Amount>,
 }
 
 /// A row: an item of the receipt, the quantity whose price changes, the price before (that of the

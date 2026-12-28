@@ -2,9 +2,12 @@
 //! Закону № 2464-VI).
 
 use crate::model::taxes::{FopExpense, FopTax};
-use engine::acc;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::rules::notices::FopNotice;
 
@@ -42,7 +45,7 @@ impl ClosingStep for EsvSelfStep {
 
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         let ctx = cx.read();
-        if crate::model::status::org_kind(&ctx, org)? == engine::core_catalogs::OrgKind::Legal {
+        if crate::model::status::org_kind(&ctx, org)? == OrgKind::Legal {
             return Ok(StepOutcome::skipped());
         }
         let t = Timeline::load(&ctx, org)?;
@@ -112,7 +115,7 @@ impl ClosingStep for EsvSelfStep {
             format!(
                 " ({} з {})",
                 m.days,
-                kernel::words::counted(u64::from(m.days_in_month), ["дня", "днів", "днів"])
+                words::counted(u64::from(m.days_in_month), ["дня", "днів", "днів"])
             )
         } else {
             String::new()
@@ -127,7 +130,7 @@ impl ClosingStep for EsvSelfStep {
         );
         // «до 20 числа» read as «not later than the 19th» (unverified)
         if period.is_quarter_end() {
-            let cal = engine::calendar::NormCalendar::load(&ctx)?;
+            let cal = NormCalendar::load(&ctx)?;
             let due = calendar::esv_quarter(&cal, period)?;
             out.diagnostics.push(Diagnostic::from(Notice::new(
                 FopNotice::EsvDue,

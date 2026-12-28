@@ -15,6 +15,11 @@ const _askedOnTaxStep = {
 /// (`setup.profileDefault.get`: «Є виробництво» → the weighted average).
 final _autoValues = Expando<Map<String, Object?>>('policy defaults');
 
+/// The typical value of each option when the step first showed it, by option:
+/// a later typical value of a changed profile is told to the accountant
+/// ([_PolicyStep._changedDefaults]), not put silently.
+final _shownDefaults = Expando<Map<String, Object?>>('shown policy defaults');
+
 /// Step «Облікова політика» and the profile of activity.
 extension _PolicyStep on _SetupWizardPageState {
   Widget _policyStep() {
@@ -86,9 +91,57 @@ extension _PolicyStep on _SetupWizardPageState {
         const SizedBox(height: 12),
         SectionTitle('Профіль діяльності (керує розділами програми)'),
         _profileFlags(),
+        // Built after the options above: they are what puts the values the
+        // banners speak of.
+        Builder(
+          builder: (_) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: _changedDefaults(),
+          ),
+        ),
       ],
     );
   }
+
+  /// The options whose typical value followed the profile after the step had
+  /// shown another one («Є власне виробництво» → the weighted average): told
+  /// right under the flags, since the option itself is above, out of sight. The
+  /// method of the policy is the accountant's choice (п. 16 НП(С)БО 9), so an
+  /// option they set is neither changed nor listed.
+  List<Widget> _changedDefaults() {
+    final auto = _autoValues[d.data];
+    final shown = _shownDefaults[d.data];
+    if (auto == null || shown == null) return const [];
+    bool same(Object? a, Object? b) => jsonEncode(a) == jsonEncode(b);
+    return [
+      for (final o
+          in ref.watch(policyOptionsProvider).value ??
+              const <PolicyOptionMeta>[])
+        if (setupAsksPolicyOption(o, d) &&
+            shown.containsKey(o.id) &&
+            !same(shown[o.id], auto[o.id]) &&
+            same(d.get(setupPolicyPath(o)), auto[o.id]))
+          NoticeBanner(
+            key: Key('setup-policy-changed-${o.id}'),
+            tone: StatusTone.info,
+            dense: true,
+            text:
+                'За цим профілем типове значення «${o.field.label}» — '
+                '«${_policyValueText(o, auto[o.id])}» (було '
+                '«${_policyValueText(o, shown[o.id])}»), його й підставлено. '
+                'Якщо облікова політика підприємства інша, змініть його вище.',
+          ),
+    ];
+  }
+
+  /// The value [v] of option [o] in words.
+  static String _policyValueText(PolicyOptionMeta o, Object? v) => switch (v) {
+    true => 'так',
+    false => 'ні',
+    _ =>
+      o.field.enumValues.where((e) => e.value == '$v').firstOrNull?.label ??
+          '$v',
+  };
 
   /// The profile flags the wizard asks: those of the organization card (its
   /// fields, labels and order from `meta.catalogTypes`, so the card and the
@@ -159,6 +212,7 @@ extension _PolicyStep on _SetupWizardPageState {
   /// step put ([_autoValues]).
   void _fillPolicyDefaults(List<PolicyOptionMeta> asked) {
     final auto = _autoValues[d.data] ??= <String, Object?>{};
+    final shown = _shownDefaults[d.data] ??= <String, Object?>{};
     final typical = d.defaultsNow;
     for (final o in asked) {
       final path = setupPolicyPath(o);
@@ -166,10 +220,14 @@ extension _PolicyStep on _SetupWizardPageState {
       final put = auto.containsKey(o.id);
       final untouched = put && jsonEncode(current) == jsonEncode(auto[o.id]);
       if (!(current == null && !put) && !untouched) continue;
+      // The answer for the changed profile is on its way: the value of the
+      // profile before it stays, the option's default is not shown in between.
+      if (typical == null && shown.containsKey(o.id)) continue;
       final initial = typical?.policyValue(o.key) ?? o.field.defaultValue;
       if (initial == null) continue;
       d.set(path, deepCopyJson(initial));
       auto[o.id] = deepCopyJson(initial);
+      if (typical != null) shown.putIfAbsent(o.id, () => deepCopyJson(initial));
     }
   }
 

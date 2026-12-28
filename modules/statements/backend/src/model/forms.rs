@@ -6,9 +6,9 @@
 //! looked up in the income statement: where the code names a line, the compiler tells the forms
 //! apart, and a run of a form checks the kind of its edition
 //! ([`crate::queries::run::FormRun::line`]). The lines themselves come with the editions (data):
-//! [`kernel::Form::LINES`] is `None`, and the editions list them.
+//! [`module_sdk_ledger::kernel::Form::LINES`] is `None`, and the editions list them.
 
-use kernel::{Form, FormLine};
+use module_sdk_ledger::kernel::{Form, FormLine};
 
 use super::edition::FormKind;
 
@@ -181,7 +181,7 @@ pub mod notes {
 
     /// A section of the notes (form 5) in the editions: its code is the key of its table in the
     /// edition and in the run, its label the report title.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
     #[code_enum(closed)]
     pub enum Section {
         #[value(code = "I", label = "I. Нематеріальні активи")]

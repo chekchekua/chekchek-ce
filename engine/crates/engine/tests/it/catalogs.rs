@@ -19,7 +19,8 @@ fn seeded_reference_data() {
     // Ordered by name: Гривня, Долар США, Євро.
     assert_eq!(codes, vec!["UAH", "USD", "EUR"]);
     let taxes = t.ok("catalog.list", json!({"type": "tax"}));
-    assert_eq!(taxes["total"], 5);
+    // Five taxes of the core and three cards that hold the payee of another budget code of the ПДФО.
+    assert_eq!(taxes["total"], 8);
     let vat = t.read(|ctx| ctx.require_catalog_by_code("tax", "vat"));
     assert_eq!(vat.data.get_str("account").unwrap(), "641");
     let units = t.ok(
@@ -208,16 +209,16 @@ fn a_duplicate_edrpou_past_the_form_is_refused_by_the_index_of_the_key() {
             ),
         "{e}"
     );
-    // The form check reads the same key through its index.
+    // The check of the card, an import and the opening balances read the key by its index.
     let plan: String = t
         .conn
         .query_row(
             &format!(
-                "EXPLAIN QUERY PLAN SELECT name FROM pri_core_catalog_items WHERE id <> ?1 AND {} AND {} = ?2",
+                "EXPLAIN QUERY PLAN SELECT id, name FROM pri_core_catalog_items WHERE {} AND {} = ?1",
                 engine::storage::tables::COUNTERPARTY_EDRPOU.condition,
                 engine::storage::tables::COUNTERPARTY_EDRPOU.expr
             ),
-            ["x", "11112222"],
+            ["11112222"],
             |r| r.get(3),
         )
         .unwrap();

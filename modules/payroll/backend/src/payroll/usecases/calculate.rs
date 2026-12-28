@@ -2,14 +2,14 @@
 //! month (with `firstHalf`, the accrual for the first half of the month); with `post` it also posts
 //! it. `payroll.preview` does the same filling without writing.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::payroll::calc::fill::{MonthPayroll, calculate};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CalculateInput {
         org: ["required", "uuid"],
@@ -33,10 +33,10 @@ impl Command for Calculate {
         "firstHalf",
         "true — аванс: нарахування за першу половину місяця",
     )];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["payroll.payslip.get", "doc.movements.get"],
         preview: Some("payroll.preview"),
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     /// The month is closed or locked; no employee worked in it (`NO_STAFF`; `NOT_HIRED` names who
     /// is not hired).
@@ -55,7 +55,7 @@ impl Command for Calculate {
     /// The monthly payroll (or the accrual of the first half) as `doc.get` returns it: the body
     /// is described by the metadata of its type.
     fn result_schema() -> Option<Value> {
-        engine::platform::api::openrpc::result_component("Document")
+        module_sdk_ledger::schema::envelope("Document")
     }
 
     fn respond(&self, done: &DocReceipt, ctx: &dyn InteractiveReads) -> Result<Value> {

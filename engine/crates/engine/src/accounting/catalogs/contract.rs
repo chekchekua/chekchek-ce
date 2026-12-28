@@ -133,6 +133,14 @@ pub struct ContractData {
     pub org: Ref<Organization>,
     #[field(key, closing_input, label = "Контрагент", summary)]
     pub counterparty: Ref<Counterparty>,
+    /// The branch that is the party of the contract on behalf of the counterparty (Порядок № 1307,
+    /// п. 1, 7). The documents of the deal take it while their own field is blank.
+    #[field(protected,
+        label = "Філія контрагента",
+        ctor = super::counterparty_branch::branch_ref(Self::F.counterparty.name()),
+        hint = "Якщо стороною договору від імені контрагента є його філія: її номер і назва йдуть у податкову накладну. Борг лишається за контрагентом"
+    )]
+    pub branch: Option<Ref<super::CounterpartyBranch>>,
     /// Derived ([`super::contract_defaults`]): the side that the modules derive from their fields
     /// («Вид фінансового договору»: the build adds them to the sources), else «З покупцем»; a card
     /// created from a field takes the side of that field (its condition).
@@ -167,11 +175,12 @@ pub struct ContractData {
     pub currency: Option<Ref<Currency>>,
     /// The currency the price is fixed in while the contract and the payments are in hryvnias
     /// (ЦКУ ст. 524, 533): it only measures the obligation, the debt stays a hryvnia one and is not
-    /// revalued. «Коригування реалізації» reads it for the difference of the payment.
+    /// revalued. «Коригування реалізації» and «Коригування надходження» read it for the difference
+    /// of the payment, so a contract with a supplier has it as well.
     #[field(protected,
         label = "Валюта еквівалента ціни",
-        hint = "Договір і оплата — у гривні, а ціну визначено в еквіваленті валюти (ЦКУ ст. 524, 533). Борг лишається гривневим, без переоцінки; різницю за курсом дня оплати відображає «Коригування реалізації» з позначкою «Різниця курсу еквівалента ціни»",
-        visible_when(Condition::field_in(Self::F.kind, &[CONTRACT_KIND_SALE]))
+        hint = "Договір і оплата — у гривні, а ціну визначено в еквіваленті валюти (ЦКУ ст. 524, 533). Борг лишається гривневим, без переоцінки; різницю за курсом дня оплати відображає «Коригування реалізації» чи «Коригування надходження» з позначкою «Різниця курсу еквівалента ціни»",
+        visible_when(Condition::field_in(Self::F.kind, &[CONTRACT_KIND_SALE, CONTRACT_KIND_PURCHASE]))
     )]
     pub price_currency: Option<Ref<Currency>>,
     /// The default bank account for documents of a contract with a buyer (or of the kind «Інший»),
@@ -296,6 +305,7 @@ impl CatalogType for ContractCatalog {
         CatalogTypeMeta::of(<Contract as Kind>::CODE, "Договір", "Договори")
             .owner(f.counterparty.name(), &[<Counterparty as Kind>::CODE])
             .search_by(&["code", "name", f.number.name()])
+            .name_optional("Не заповнено — складеться з номера й дати договору")
             .org_scoped()
             .data_of::<ContractData>()
             // Semantic groups of fields (`FieldMeta::facet`, see «Групи реквізитів і позначки
@@ -333,15 +343,26 @@ impl CatalogType for ContractCatalog {
     }
 
     /// «Валюта», «Ціни», «Вид договору» and «Вид діяльності» of a card are derived fields
-    /// ([`super::contract_defaults`]): the platform derives them before this fill.
+    /// ([`super::contract_defaults`]): the platform derives them before this fill. A blank name of
+    /// a contract with a number is composed as the prints call it: «Договір № NB-26/1 від
+    /// 01.12.2026»; without a number the save asks for the name.
     fn fill(&self, _r: &dyn PostingReads, item: &mut CatalogItem) -> Result<()> {
         let f = <ContractData as FieldSet>::F;
         // The accountant chose another mode than the «Експорт» the program had set, so the choice
         // is made and nothing is left to confirm (the mark is shown for «Експорт» only).
         // saturate(input): `fill` reads the input of a form, a card or a draft before its save; the
         // generic check of the save names a malformed field.
-        if item.data_draft::<ContractData>().value.vat_mode != Some(ContractVatMode::Export) {
+        let card = item.data_draft::<ContractData>().value;
+        if card.vat_mode != Some(ContractVatMode::Export) {
             item.data.unset(f.vat_mode_confirmed);
+        }
+
+        if item.name.trim().is_empty()
+            && !item.is_group
+            && let Some(number) = card.number.as_deref()
+            && !number.trim().is_empty()
+        {
+            item.name = contract_caption("", number, card.date);
         }
         Ok(())
     }
@@ -380,7 +401,7 @@ impl CatalogType for ContractCatalog {
 }
 
 /// Why a contract with a nonresident buyer has no default mode (the refusal of a save without it).
-pub const NONRESIDENT_MODE_REQUIRED_TEXT: &str = "Договір з покупцем-нерезидентом: оберіть режим «Ціни». «Експорт» — товар вивозиться за митною декларацією: ставка 0 %, аванс не є першою подією (п. 187.11 ПКУ). Звичайний режим («Ціни включають ПДВ», «ПДВ зверху ціни», «Без ПДВ») — товар передається в Україні чи послуги постачаються в Україні: аванс — перша подія, як від резидента (пп. «а» п. 187.1 ПКУ)";
+pub const NONRESIDENT_MODE_REQUIRED_TEXT: &str = "Договір з покупцем-нерезидентом: оберіть режим «Ціни». «Експорт» — товар вивозиться за митною декларацією: ставка 0 %, аванс не є першою подією (п. 187.11 ПКУ). Звичайний режим («Ціни включають ПДВ», «ПДВ зверху ціни», «Без ПДВ») — товар передається в Україні чи послуги постачаються в Україні: аванс — перша подія, як від резидента (пп. «а» п. 187.1 ПКУ). Для послуг, місце постачання яких за межами України (позначка в цьому договорі), — «Без ПДВ»: це не об'єкт оподаткування, аванс не є першою подією (пп. «б» п. 185.1, п. 186.2–186.3 ПКУ)";
 
 /// The warning of a contract whose mode «Експорт» was set by the program, not by the accountant: by
 /// the transfer of data or by the opening balances ([`ContractData::vat_mode_confirmed`]).
@@ -738,8 +759,25 @@ pub(crate) fn register_field_classes(app: &mut crate::app::AppBuilder) {
 
 #[cfg(test)]
 mod tests {
-    use super::contract_caption;
+    use super::{CONTRACT_KIND_PURCHASE, CONTRACT_KIND_SALE, ContractData, contract_caption};
+    use crate::typed::FieldSet;
     use chrono::NaiveDate;
+
+    /// The difference of the equivalent is booked for both sides, so the field is on the form of
+    /// a contract with a buyer and of one with a supplier.
+    #[test]
+    fn the_currency_of_the_equivalent_is_typed_in_both_kinds_of_contract() {
+        let name = ContractData::F.price_currency.name();
+        let field = ContractData::field_metas()
+            .into_iter()
+            .find(|f| f.name == name)
+            .expect("the field of the contract");
+        let shown = field
+            .visible_when
+            .and_then(|c| c.any_of)
+            .unwrap_or_default();
+        assert_eq!(shown, [CONTRACT_KIND_SALE, CONTRACT_KIND_PURCHASE]);
+    }
 
     fn d(y: i32, m: u32, day: u32) -> Option<NaiveDate> {
         NaiveDate::from_ymd_opt(y, m, day)

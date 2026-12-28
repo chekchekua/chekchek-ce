@@ -54,6 +54,14 @@ const CHUNK: usize = 50;
 /// How many records one portion of the check reads.
 const PORTION: i64 = 10_000;
 
+/// The digest of the rows of a source: without rows it is the digest of an empty list.
+fn digest_of(rows: Option<&String>) -> &str {
+    match rows {
+        Some(digest) => digest,
+        None => EMPTY_DIGEST,
+    }
+}
+
 /// The hash of a record.
 #[expect(
     clippy::too_many_arguments,
@@ -131,11 +139,12 @@ impl WriteCtx<'_> {
                 let last_r: BTreeMap<String, String> = mine(&last).into_iter().collect();
                 let sources: BTreeSet<&String> = now_r.keys().chain(last_r.keys()).collect();
                 for s in sources {
-                    let digest = now_r.get(s).map_or(EMPTY_DIGEST, String::as_str);
+                    let digest = digest_of(now_r.get(s));
                     let sealed = last_r.get(s).map(String::as_str);
                     if sealed == Some(digest) || (sealed.is_none() && digest == EMPTY_DIGEST) {
                         continue;
                     }
+                    // saturate: a recorder deleted in this transaction is sealed with version 0
                     let version = versions.get(id).copied().unwrap_or(0);
                     pending.push((*id, s.clone(), digest.to_string(), version));
                 }
@@ -385,7 +394,7 @@ pub fn verify_journal(conn: &Connection, recorders: &dyn Fn(&Id) -> bool) -> Res
             .collect();
         let sources: BTreeSet<&String> = now.keys().chain(sealed.keys().copied()).collect();
         for s in sources {
-            let digest = now.get(s).map_or(EMPTY_DIGEST, String::as_str);
+            let digest = digest_of(now.get(s));
             let stored = sealed.get(s).map(|d| d.as_str());
             if stored == Some(digest) || (stored.is_none() && digest == EMPTY_DIGEST) {
                 continue;

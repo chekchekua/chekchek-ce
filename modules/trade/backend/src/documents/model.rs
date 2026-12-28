@@ -15,16 +15,17 @@
 //! pins it byte for byte. The shared choice links are the functions of [`super::fields`]
 //! (`meta = …`), so each is written in one place.
 
-use engine::analytics::Analytics;
-use engine::kinds::{Currency as CurrencyItem, Item};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTotals, FieldEnum, Ref};
-use engine::vat::VatRate;
-use kernel::values::unit_codes::UnitCodes;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::kinds::{Currency as CurrencyItem, Item};
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, DocFields, DocTotals, FieldEnum, Link, Ref};
+use module_sdk_ledger::vat::VatRate;
 
 use super::fields;
+use super::purchase_receipt::PurchaseReceipt;
 use super::sales_invoice::model::SalesInvoiceHeader;
 
 /// How the prices of the rows relate to VAT (`vatMode`).
@@ -46,8 +47,8 @@ pub enum VatMode {
 /// (`common::vat::derive_vat_mode`): it follows the seller, the contract and the export until the
 /// accountant changes it by hand (`manualFields`). An organization that is not a VAT payer has no
 /// choice, it is always «Без ПДВ» (ПКУ ст. 180, 183), so the field is not shown to it; documents
-/// saved before the flag have it blank and show the field. Then the currency of a document in the
-/// foreign currency of its contract (`common::put_currency`).
+/// saved before the flag have it blank and show the field. Then the currency of the contract
+/// ([`ContractCurrencyFields`]).
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct PricesFields {
     #[field(
@@ -63,7 +64,16 @@ pub struct PricesFields {
     /// The contract's mode that the document took (`common::VAT_MODE_CONTRACT`).
     #[field(label = "Ціни договору на час вибору", read_only, hidden)]
     pub vat_mode_contract: Option<VatMode>,
-    /// A document in the contract's foreign currency (`common::put_currency`).
+    #[field(flatten)]
+    pub contract_currency: ContractCurrencyFields,
+}
+
+/// The currency of a document in the foreign currency of its contract, as BAS shows it in the
+/// header: the read-only «Валюта договору» and «Курс НБУ на дату документа», and the hidden flag
+/// and code that the totals line reads. A document in hryvnias has none of them
+/// (`common::put_currency`).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct ContractCurrencyFields {
     #[field(
         label = "Валюта договору",
         read_only,
@@ -101,7 +111,7 @@ pub struct LineFields {
     /// accountant changes it (derived, `common::rows::derive_item_price`).
     #[field(
         label = "Ціна",
-        derived(super::common::rows::ITEM_PRICE_RULE, &["item"])
+        derived(super::common::rows::ITEM_PRICE_RULE, &["item", "contract", "vatMode"])
     )]
     pub price: Price,
     /// `price × qty`: with VAT or without it by the mode of the document (`VatMode`).
@@ -118,7 +128,7 @@ pub struct LineFields {
         hint = "Береться з картки номенклатури, статусу продавця й договору; змінену вручну програма не перезаписує — очистіть поле, щоб повернути типову",
         skip_on_tab,
         visible_when(Condition::field_in(PricesFields::F.org_vat_payer, &["", "true"])),
-        derived(engine::vat::LINE_RATE_RULE, &["item", "counterparty", "contract", "vatMode"])
+        derived(module_sdk_ledger::vat::LINE_RATE_RULE, &["item", "counterparty", "contract", "vatMode"])
     )]
     pub vat_rate: Option<VatRate>,
     #[field(
@@ -159,27 +169,11 @@ pub struct SaleGoodsRow {
     pub line: LineFields,
     #[field(
         label = "Виняток з мінімальної бази ПДВ",
-        ctor = enumeration(engine::vat::min_base::EXEMPT_REASONS),
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
+        ctor = enumeration(module_sdk_ledger::vat::min_base::EXEMPT_REASONS),
         hint = "Порожнє — база ПДВ не нижча за ціну придбання (п. 188.1 ПКУ): на різницю нараховуються податкові зобов'язання"
     )]
     pub min_base_exempt: Option<String>,
-    /// The VIN codes or IMEI of the row's units (пп. «е» п. 201.1 ПКУ), which the tax invoice of
-    /// the sale takes. Shown while the goods of a row need them (`unitCodesShown` of the header,
-    /// `sales_invoice::unit_codes`).
-    #[field(
-        label = "VIN / IMEI",
-        hint = "VIN-код кожного транспортного засобу (17 знаків) або IMEI кожного телефона (15 цифр) — через кому; кілька IMEI одного телефона — через «/». Потрапляють у податкову накладну (пп. «е» п. 201.1 ПКУ)",
-        visible_when(Condition::field_in(SalesInvoiceHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes: Option<UnitCodes>,
-    /// The accountant confirms the codes of the row that have neither the format of a VIN nor
-    /// of an IMEI: the law names the code, not its format.
-    #[field(
-        label = "Нестандартні коди підтверджено",
-        hint = "Позначте, якщо VIN-код чи IMEI справді не має стандартного формату: старий чи саморобний транспортний засіб, телефон з нестандартним IMEI",
-        visible_when(Condition::field_in(SalesInvoiceHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes_confirmed: bool,
     /// The «Аналітика» block of the row: values of the analytic types that override those of the
     /// header. The core puts them on the revenue and the cost of sales of the row. The row is not
     /// split: the goods have one quantity and one batch.
@@ -217,6 +211,15 @@ pub struct SaleServiceRow {
     pub line: LineFields,
     #[field(no_meta)]
     pub min_base_exempt: Option<String>,
+    /// The receipt the service was bought by, of a service resold: its price is the least base of
+    /// the row (п. 188.1 ПКУ «таких товарів/послуг»). Blank: the latest purchase of the service.
+    #[field(
+        label = "Акт придбання",
+        meta = fields::act_of_resold_service,
+        hint = "Для перевиставленої послуги — надходження, яким її придбано: база ПДВ не нижча за ціну саме цього акта (п. 188.1 ПКУ). Якщо не вказано, береться останнє надходження цієї послуги",
+        skip_on_tab
+    )]
+    pub purchase_act: Option<Link<Mentions, PurchaseReceipt>>,
     #[field(
         label = "Безоплатно",
         hint = "Послугу надано без оплати (ціна 0,00): доходу немає, податкові зобов'язання з ПДВ з бази, не нижчої за ціну придбання послуги (п. 188.1 ПКУ), — на витрати підприємства"
@@ -231,6 +234,16 @@ pub struct SaleServiceRow {
         hint = "Безоплатна послуга покупцю для стимулювання збуту — податкові зобов'язання на рахунок 93; інше безоплатне надання — на 949"
     )]
     pub free_purpose: Option<FreeServicePurpose>,
+    /// The revenue account of the row ([`super::common::service_revenue`]). A document of an
+    /// earlier version has none.
+    #[field(
+        label = "Рахунок доходу",
+        meta = super::common::service_revenue_field,
+        hint = "Порожньо — рахунок доходу договору операційної оренди, а за іншим договором — послуг з облікової політики (703). 713 — оренда й суборенда, 719 — інша послуга поза основною діяльністю",
+        skip_on_tab,
+        derived(super::common::SERVICE_REVENUE_RULE, &["item", "contract"])
+    )]
+    pub revenue_account: Option<Account>,
     /// The «Аналітика» block of the row with «Розподілити рядок», which splits a revenue row
     /// between the stages of a contract (situation Ґ: the prices of the stages) or between the
     /// values of a dimension (В: weights, percents). The platform splits the revenue and the
@@ -279,9 +292,9 @@ impl TradeTotals {
     /// The labels of the totals (`meta.documentTypes[].totalLabels`): the amount without VAT, the
     /// VAT and the total, in the contract currency, and their hryvnias.
     pub const LABELS: [(&'static str, &'static str); 6] = [
-        engine::meta::total_labels::AMOUNT,
-        engine::meta::total_labels::VAT,
-        engine::meta::total_labels::TOTAL,
+        module_sdk_ledger::meta::total_labels::AMOUNT,
+        module_sdk_ledger::meta::total_labels::VAT,
+        module_sdk_ledger::meta::total_labels::TOTAL,
         ("totalUah", "Усього, грн"),
         ("baseUah", "База ПДВ, грн"),
         ("vatUah", "ПДВ, грн"),

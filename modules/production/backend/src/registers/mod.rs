@@ -24,12 +24,12 @@ pub use prod_capacity::{CAPACITY, CapacityRecord};
 pub use prod_division_settings::DIVISION_SETTINGS;
 pub use prod_issues::{ISSUES, IssueRecord};
 pub use prod_orders::{ORDERS, OrderRecord};
-pub use prod_output::{OUTPUT, OutputRecord, ReleaseKind};
-pub use prod_overhead::{OVERHEAD_CALC, OverheadRecord};
+pub use prod_output::{DeliveredObject, OUTPUT, OutputRecord, ReleaseKind};
+pub use prod_overhead::{OVERHEAD_CALC, OverheadRecord, ServedShop};
 pub use prod_planned_cost::PLANNED_COST;
 pub use prod_wip::{WIP, WipRecord};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the accumulation and information registers of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

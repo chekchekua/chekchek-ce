@@ -9,32 +9,35 @@
 //! * «ТОВ … (зразок)»: юрособа 3 групи, 5 %, one receipt, the declaration J0103509 for the fourth
 //!   quarter (`fop.single_tax_legal_declaration`).
 //!
+//! The first payer also has the form of the goods in stock of the year (`fop.goods_stock_sheet`).
+//!
 //! Every call goes through the same RPC methods the clients use (`catalog.save`, `doc.new`,
 //! `doc.save`); the cards are written through their typed structures. The names and codes are
 //! fictional.
 
 use std::collections::BTreeMap;
 
-use engine::cash::{BankAccountData, BankAccountKind};
-use engine::core_catalogs::{
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind};
+use module_sdk_ledger::core_catalogs::{
     CONTRACT_KIND_SALE, ContractData, CounterpartyData, CounterpartyKind, OrgKind, OrgTaxSystem,
     OrganizationData,
 };
-use engine::kinds::{BankAccount, Contract, Counterparty, Organization};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::kinds::{BankAccount, Contract, Counterparty, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use serde::Serialize;
 
-use crate::documents::{FOP_DECLARATION, LEGAL_DECLARATION};
+use crate::documents::{FOP_DECLARATION, GOODS_STOCK_SHEET, LEGAL_DECLARATION};
 
 /// Document types the builder covers.
-pub const TYPES: &[&str] = &[FOP_DECLARATION, LEGAL_DECLARATION];
+pub const TYPES: &[&str] = &[FOP_DECLARATION, LEGAL_DECLARATION, GOODS_STOCK_SHEET];
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        TYPES,
-        |ctx, _demo_org, year| build(ctx, year),
-    ));
+    m.contribute::<samples::Samples>(samples::sample(TYPES, |ctx, _demo_org, year| {
+        build(ctx, year)
+    }));
 }
 
 fn id_of(v: &Value) -> Result<Id> {
@@ -132,7 +135,7 @@ fn post(
 /// The КВЕД catalog item by its code.
 fn kved(ctx: &mut WriteCtx<'_>, code: &str) -> Result<Id> {
     let params = CatalogSearch {
-        catalog_type: engine::core_catalogs::KVED,
+        catalog_type: module_sdk_ledger::core_catalogs::KVED,
         search: code,
         limit: 50,
     };
@@ -167,7 +170,7 @@ fn payer(ctx: &mut WriteCtx<'_>, year: i32, s: Sample<'_>) -> Result<Id> {
     } = s;
     let org = save_item::<Organization>(ctx, name, data)?;
     let it = kved(ctx, "62.01")?;
-    let status = crate::setup::status_body(engine::typed::Ref::new(it));
+    let status = crate::setup::status_body(Ref::new(it));
     post(
         ctx,
         crate::documents::TAX_STATUS,
@@ -207,7 +210,7 @@ fn payer(ctx: &mut WriteCtx<'_>, year: i32, s: Sample<'_>) -> Result<Id> {
     // capability).
     let receipt = ctx
         .app()
-        .documents_with(Cap::MoneyReceipt(engine::cash::HolderKind::Bank))
+        .documents_with(Cap::MoneyReceipt(HolderKind::Bank))
         .into_iter()
         .next()
         .ok_or_else(|| Error::business("Зразки ФОП потребують модуля «Банк і каса»"))?;
@@ -237,12 +240,24 @@ fn annual_header(year: i32) -> Value {
         .into()
 }
 
+/// The header of the form of the goods in stock for `year`.
+fn sheet_header(year: i32) -> Result<Value> {
+    use crate::documents::fop_goods_stock_sheet::SheetHeader;
+    use module_sdk_ledger::kernel::Year;
+    let year = Year::new(year).map_err(|e| Error::internal(e.to_string()))?;
+    let f = SheetHeader::F;
+    Ok(Body::new()
+        .set(f.period_from, year.first_day())
+        .set(f.period_to, year.last_day())
+        .into())
+}
+
 /// The card of a sample payer on the 3rd group of the single tax, not a VAT payer: its kind and
 /// code, then `name` stored in `name_field` (the full name of a ФОП, the director of a company).
 fn payer_card(
     kind: OrgKind,
     edrpou: &str,
-    name_field: engine::typed::FieldId<String, impl Sized>,
+    name_field: module_sdk_ledger::typed::FieldId<String, impl Sized>,
     name: &str,
 ) -> Body {
     let f = OrganizationData::F;
@@ -255,7 +270,7 @@ fn payer_card(
         .set(name_field, name.to_string())
 }
 
-/// Builds and posts one declaration of each type; returns them by type.
+/// Builds and posts one document of each type; returns them by type.
 pub fn build(ctx: &mut WriteCtx<'_>, year: i32) -> Result<BTreeMap<String, Id>> {
     let fop = payer(
         ctx,
@@ -279,6 +294,15 @@ pub fn build(ctx: &mut WriteCtx<'_>, year: i32) -> Result<BTreeMap<String, Id>> 
         fop,
         &format!("{year}-12-31"),
         annual_header(year),
+        Body::new().into(),
+    )?;
+    // The payer renders services and keeps no goods: the form has no records.
+    let sheet = post(
+        ctx,
+        GOODS_STOCK_SHEET,
+        fop,
+        &format!("{year}-12-31"),
+        sheet_header(year)?,
         Body::new().into(),
     )?;
     let legal = payer(
@@ -308,5 +332,6 @@ pub fn build(ctx: &mut WriteCtx<'_>, year: i32) -> Result<BTreeMap<String, Id>> 
     Ok(BTreeMap::from([
         (FOP_DECLARATION.to_string(), fop_decl),
         (LEGAL_DECLARATION.to_string(), legal_decl),
+        (GOODS_STOCK_SHEET.to_string(), sheet),
     ]))
 }

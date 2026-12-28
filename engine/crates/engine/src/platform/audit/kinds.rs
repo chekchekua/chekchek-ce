@@ -68,6 +68,9 @@ pub enum AuditEntity {
     Closing,
     #[value(code = "USER", label = "Користувач")]
     User,
+    /// An external service: its registration, its fields and buttons, its webhook.
+    #[value(code = "SERVICE", label = "Зовнішній сервіс")]
+    Service,
     #[value(code = "ROLE", label = "Роль")]
     Role,
     /// The roles and the rights of the users as a whole (`access.*`).
@@ -220,6 +223,7 @@ impl AuditEntities for AuditEntity {
             | AuditEntity::Period
             | AuditEntity::Closing
             | AuditEntity::User
+            | AuditEntity::Service
             | AuditEntity::Role
             | AuditEntity::Access
             | AuditEntity::Base
@@ -252,6 +256,7 @@ impl AuditEntities for AuditEntity {
             | AuditEntity::Rates
             | AuditEntity::Closing
             | AuditEntity::User
+            | AuditEntity::Service
             | AuditEntity::Role
             | AuditEntity::Access
             | AuditEntity::Base
@@ -289,6 +294,7 @@ impl AuditEntities for AuditEntity {
             | AuditEntity::Rates
             | AuditEntity::Period
             | AuditEntity::User
+            | AuditEntity::Service
             | AuditEntity::Role
             | AuditEntity::Base
             | AuditEntity::System
@@ -319,6 +325,7 @@ impl AuditEntities for AuditEntity {
             | AuditEntity::Period
             | AuditEntity::Closing
             | AuditEntity::User
+            | AuditEntity::Service
             | AuditEntity::Role
             | AuditEntity::Access
             | AuditEntity::Base
@@ -458,6 +465,11 @@ pub const ACTIONS: &[(Option<AuditEntity>, &str, &str)] = &[
     ),
     (
         Some(AuditEntity::Document),
+        crate::document::requisites::REFRESH_ACTION,
+        "Оновлено реквізити з карток",
+    ),
+    (
+        Some(AuditEntity::Document),
         "ATTACH_FILE",
         "Прикріплено файл",
     ),
@@ -568,11 +580,26 @@ pub const ACTIONS: &[(Option<AuditEntity>, &str, &str)] = &[
     (Some(AuditEntity::Rates), "SET", "Встановлено курс"),
     (Some(AuditEntity::Period), "CLOSE_MONTH", "Закрито місяць"),
     (Some(AuditEntity::Period), "REOPEN_MONTH", "Відкрито місяць"),
+    (
+        Some(AuditEntity::Period),
+        "KEEP_MONTH",
+        "Лишено як є місяць, закритий за попереднім розрахунком",
+    ),
+    (
+        Some(AuditEntity::Period),
+        "NEW_RULES",
+        "Увімкнено нові правила програми з місяця, звіт за який лише вивантажено",
+    ),
     // The trial re-closing of a stale month gave its closing to the row
     (
         Some(AuditEntity::Period),
         "TRIAL_KEPT",
         "Перевірено закритий місяць: зміни не впливають на закриття",
+    ),
+    (
+        Some(AuditEntity::Period),
+        "TRIAL_DIFFERS",
+        "Перевірено закритий місяць: закриття зміниться",
     ),
     (
         Some(AuditEntity::Period),
@@ -605,6 +632,36 @@ pub const ACTIONS: &[(Option<AuditEntity>, &str, &str)] = &[
     (Some(AuditEntity::User), "LOGIN", "Увійшов"),
     (Some(AuditEntity::User), "LOGOUT", "Вийшов"),
     (Some(AuditEntity::User), "SESSION_END", "Сеанс завершено"),
+    (
+        Some(AuditEntity::User),
+        "SERVICE_CREATE",
+        "Зареєстровано зовнішній сервіс",
+    ),
+    (
+        Some(AuditEntity::Service),
+        "EXT_DEFINE",
+        "Оголошено поля й дії сервісу",
+    ),
+    (
+        Some(AuditEntity::Service),
+        "EXT_REMOVE",
+        "Вилучено поля й дії сервісу",
+    ),
+    (
+        Some(AuditEntity::Service),
+        "WEBHOOK_SET",
+        "Змінено адресу для повідомлень сервісу",
+    ),
+    (
+        Some(AuditEntity::Service),
+        "WEBHOOK_SECRET",
+        "Замінено секрет підпису сервісу",
+    ),
+    (
+        Some(AuditEntity::Service),
+        "WEBHOOK_RETRY",
+        "Відновлено надсилання подій сервісу",
+    ),
     (
         Some(AuditEntity::User),
         "AGENT_TOKEN_CREATE",
@@ -765,7 +822,7 @@ pub fn kind_of(method: &str) -> Option<AuditKind> {
         "catalog" => Some(AuditKind::Catalog),
         "period" => Some(AuditKind::Period),
         "policy" | "norms" | "rates" | "settings" => Some(AuditKind::Settings),
-        "user" | "auth" | "session" | "access" => Some(AuditKind::Users),
+        "user" | "auth" | "session" | "access" | "ext" => Some(AuditKind::Users),
         "system" | "migrate" => Some(AuditKind::Base),
         "attachment" => Some(AuditKind::Files),
         _ => None,

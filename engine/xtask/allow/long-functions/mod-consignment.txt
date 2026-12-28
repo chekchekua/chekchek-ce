@@ -1,0 +1,14 @@
+# The zone `mod-consignment` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+modules/consignment/backend/src/closing/consignment_checks.rs >100 1
+modules/consignment/backend/src/documents/consignment_report/posting.rs >100 1
+modules/consignment/backend/src/documents/consignment_report/posting.rs >200 1
+modules/consignment/backend/src/documents/consignment_return/mod.rs >100 1
+modules/consignment/backend/src/documents/consignment_transfer/mod.rs >100 1
+modules/consignment/backend/src/documents/processing_receipt/invariants.rs >100 1
+modules/consignment/backend/src/documents/processing_receipt/posting.rs >100 1
+modules/consignment/backend/src/documents/processing_receipt/print/processing_receipt_act.rs >100 1
+modules/consignment/backend/src/reports/agent_stock_balance.rs >100 1
+modules/consignment/backend/src/setup/samples.rs >100 1
+modules/consignment/backend/src/setup/samples.rs >200 1

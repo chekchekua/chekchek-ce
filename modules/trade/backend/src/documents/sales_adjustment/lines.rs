@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::{FieldId, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldId, TypedRow};
 
 use super::model::AdjustmentGoodsRow;
 use super::{SALE, TABLES};
@@ -74,7 +74,7 @@ impl Cutoff {
 /// field `sale` (adjustments, returns from the buyer), in book order. This is a bounded read of the
 /// link index by sale. A posted document is never marked for deletion, because marking unposts it.
 fn posted_of_sale(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     sale: &Document,
     doc_type: &str,
 ) -> Result<Vec<Document>> {
@@ -84,7 +84,10 @@ fn posted_of_sale(
 }
 
 /// Posted adjustments of a sale, in the order of the timeline.
-pub fn adjustments_of(ctx: &dyn engine::BoundedReads, sale: &Document) -> Result<Vec<Document>> {
+pub fn adjustments_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    sale: &Document,
+) -> Result<Vec<Document>> {
     posted_of_sale(ctx, sale, SALES_ADJUSTMENT)
 }
 
@@ -96,7 +99,7 @@ pub(super) fn sale_line(row: &Row) -> Result<Option<usize>> {
 
 /// The 0-based row index for a sale line number (`saleLine`, from 1); none if blank, zero or
 /// negative.
-pub(super) fn line_index(line: Option<i64>) -> Option<usize> {
+pub(crate) fn line_index(line: Option<i64>) -> Option<usize> {
     line.filter(|n| *n >= 1)
         // saturate: the line number is at least 1 (filtered above), so the index fits usize
         .and_then(|n| usize::try_from(n - 1).ok())
@@ -107,7 +110,7 @@ pub(super) fn line_index(line: Option<i64>) -> Option<usize> {
 /// sale rows of the item in row order); services take the quantity of the latest adjustment. The
 /// price comes from the latest adjustment of the row, or else from the sale.
 pub fn line_states(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     sale: &Document,
     cutoff: Cutoff,
 ) -> Result<BTreeMap<LineKey, LineState>> {
@@ -172,7 +175,7 @@ pub type RowChange = (LineAmounts, LineAmounts, LineAmounts);
 /// The amounts of an adjustment's rows before and after it, and their decrease (before − after), by
 /// `(table, row index)` ([`changes`]).
 pub fn doc_changes(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     doc: &Document,
     mode: VatMode,
 ) -> Result<BTreeMap<LineKey, RowChange>> {
@@ -192,7 +195,7 @@ pub fn doc_changes(
 
 /// [`doc_changes`] for rows passed directly, in their order.
 pub fn row_changes(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &[&Row],
     mode: VatMode,
 ) -> Result<Vec<RowChange>> {
@@ -218,12 +221,12 @@ pub fn row_changes(
 /// adjusted in all its rows keeps the rule: three rows of 10,03 without VAT (6,02) brought to 10,00
 /// decrease the VAT by 6,02 − 6,00 = 0,02, not 3 × 0,01. That change is distributed over the rows
 /// whose amount changes, by the largest remainder of their change × rate
-/// ([`engine::vat::math::distribute`]). A row that does not change keeps its VAT, so no row of the
-/// adjustment (or of its tax adjustment) has a VAT without a volume. «After» is «before» less the
-/// change. Whether the VAT of a tax adjustment should rather be its change of the volume × rate
-/// (ЗІР 101.16 № 38229 for графа 14) is open (**(unverified)**).
+/// ([`module_sdk_ledger::vat::math::distribute`]). A row that does not change keeps its VAT, so no
+/// row of the adjustment (or of its tax adjustment) has a VAT without a volume. «After» is «before»
+/// less the change. Whether the VAT of a tax adjustment should rather be its change of the volume ×
+/// rate (ЗІР 101.16 № 38229 for графа 14) is open (**(unverified)**).
 pub fn changes(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     codes: &[String],
     before: &[(Qty, Price)],
     after: &[(Qty, Price)],
@@ -251,13 +254,13 @@ pub fn changes(
         }
     }
     let base = match mode {
-        VatMode::Included => engine::vat::math::LinesBase::Gross,
-        VatMode::Excluded | VatMode::None => engine::vat::math::LinesBase::Net,
+        VatMode::Included => module_sdk_ledger::vat::math::LinesBase::Gross,
+        VatMode::Excluded | VatMode::None => module_sdk_ledger::vat::math::LinesBase::Net,
     };
     let mut vat = vec![Amount::ZERO; codes.len()];
     for (code, (change, idx)) in by_rate {
         let amounts: Vec<Amount> = idx.iter().map(|&i| delta[i]).collect();
-        let shares = engine::vat::math::distribute(rates, base, code, &amounts, change);
+        let shares = module_sdk_ledger::vat::math::distribute(rates, base, code, &amounts, change);
         for (i, v) in idx.into_iter().zip(shares) {
             vat[i] = v;
         }
@@ -286,14 +289,21 @@ pub fn changes(
 
 /// [`row_changes`] of one row (a document of that row alone).
 #[cfg(test)]
-fn row_change(rates: &engine::vat::VatRates, row: &Row, mode: VatMode) -> Result<RowChange> {
+fn row_change(
+    rates: &module_sdk_ledger::vat::VatRates,
+    row: &Row,
+    mode: VatMode,
+) -> Result<RowChange> {
     row_changes(rates, &[row], mode)?
         .pop()
         .ok_or_else(|| Error::internal("no row"))
 }
 
 /// The sale of an adjustment, when the header refers to a sales invoice.
-pub(super) fn sale_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+pub(super) fn sale_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
     let Some(id) = doc.header.get_id(SALE)? else {
         return Ok(None);
     };
@@ -304,22 +314,24 @@ pub(super) fn sale_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<
 
 /// The reason code of the change, for the tax adjustment: `qty` if a quantity changes, else `price`
 /// (Порядок № 1307, коди причин 101 і 102).
-pub fn adjustment_reason(doc: &Document) -> Result<engine::vat::attrs::AdjustmentReason> {
+pub fn adjustment_reason(
+    doc: &Document,
+) -> Result<module_sdk_ledger::vat::attrs::AdjustmentReason> {
     for table in TABLES {
         for row in doc.rows(table) {
             let f = AdjustmentGoodsRow::F;
             if qty_at(row, f.qty)? != qty_at(row, f.qty_before)? {
-                return Ok(engine::vat::attrs::AdjustmentReason::Qty);
+                return Ok(module_sdk_ledger::vat::attrs::AdjustmentReason::Qty);
             }
         }
     }
-    Ok(engine::vat::attrs::AdjustmentReason::Price)
+    Ok(module_sdk_ledger::vat::attrs::AdjustmentReason::Price)
 }
 
 /// Prices of the goods rows of a sale after the posted adjustments within `cutoff`, by row:
 /// the default price of a return from the buyer (the buyer returns goods at the price it owes).
 pub fn adjusted_goods_prices(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     sale: &Document,
     cutoff: Cutoff,
 ) -> Result<BTreeMap<usize, Price>> {
@@ -345,7 +357,7 @@ mod tests {
         // A code that is not a rate (`exempt` under the mode «без ПДВ») is no rate.
         r.write_opt(
             super::super::model::ChangeFields::F.vat_rate,
-            engine::vat::VatRate::parse(rate),
+            module_sdk_ledger::vat::VatRate::parse(rate),
         );
         r
     }
@@ -359,7 +371,7 @@ mod tests {
         // 10 × 300,00 = 3 000,00 (ПДВ 500,00) → 10 × 276,00 = 2 760,00 (ПДВ 460,00):
         // decrease 240,00, VAT 40,00
         let (b, af, d) = row_change(
-            &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+            &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1)),
             &row("10", "300", "10", "276", "20"),
             VatMode::Included,
         )
@@ -375,7 +387,7 @@ mod tests {
         // The decrease is 0,99 with VAT 0,17 — the difference of the rounded VAT of the sale and
         // of the new amount, not 0,99 / 6 = 0,165 → 0,17 computed separately.
         let (_, _, d) = row_change(
-            &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+            &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1)),
             &row("3", "33.33", "3", "33", "20"),
             VatMode::Included,
         )
@@ -383,7 +395,7 @@ mod tests {
         assert_eq!((d.total, d.vat), (a("0.99"), a("0.17")));
         // VAT on top: 2 × 100,00 → 2 × 90,00: net decrease 20,00, VAT 4,00, total 24,00
         let (_, _, d) = row_change(
-            &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+            &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1)),
             &row("2", "100", "2", "90", "20"),
             VatMode::Excluded,
         )
@@ -391,7 +403,7 @@ mod tests {
         assert_eq!((d.amount, d.vat, d.total), (a("20"), a("4"), a("24")));
         // Services volume 10 → 8 at 50,00 without VAT: 100,00.
         let (_, _, d) = row_change(
-            &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+            &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1)),
             &row("10", "50", "8", "50", "exempt"),
             VatMode::None,
         )

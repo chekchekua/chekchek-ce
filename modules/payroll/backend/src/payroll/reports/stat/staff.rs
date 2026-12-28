@@ -22,14 +22,15 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::PersonInfo;
 use crate::hr::days;
 use crate::hr::{AbsenceKind, Timeline};
 use crate::hr::{Card, ListRule, StaffRules};
 use crate::hr::{Employee, EmploymentType};
-use crate::payroll::model::catalogs::gph_contract::GPH_CONTRACT;
+use crate::payroll::model::catalogs::gph_contract::{GPH_CONTRACT, GphContractData};
 use crate::payroll::reports::stat::hours::MonthHours;
 
 /// One employee record with what the forms need.
@@ -66,7 +67,7 @@ pub struct LabourFacts {
 pub fn round_even(x: Decimal) -> i64 {
     // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
     // nothing to the books
-    kernel::Rounding::even_digit(x, 0).try_into().unwrap_or(0)
+    Rounding::even_digit(x, 0).try_into().unwrap_or(0)
 }
 
 impl StatList {
@@ -79,7 +80,10 @@ impl StatList {
             let mut contracts = Vec::new();
             if emp.employment.is_contractor() && contracts_on {
                 for c in ctx.catalog_items(GPH_CONTRACT, Some(org))? {
-                    if c.deletion_mark || c.data.get_id("employee")? != Some(emp.id) {
+                    if c.deletion_mark
+                        || c.data.get_id("employee")? != Some(emp.id)
+                        || !c.data_draft::<GphContractData>().strict()?.is_for_works()
+                    {
                         continue;
                     }
                     if let (Some(f), Some(t)) = (c.data.get_date("from")?, c.data.get_date("to")?) {

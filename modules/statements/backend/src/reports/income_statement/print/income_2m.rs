@@ -9,7 +9,7 @@
 //! result in hryvnias. Section IV of form 2 (earnings per share) is printed in hryvnias with
 //! kopecks.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::edition::Framework;
 use crate::print::common::statement_header;

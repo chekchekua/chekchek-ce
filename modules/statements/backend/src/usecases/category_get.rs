@@ -8,15 +8,15 @@ use crate::domain::category::{Category, Eur, EurRate, Hryvnias};
 use crate::model::edition::Framework;
 use crate::queries::category::CategoryComputation;
 use crate::queries::store::CategoryRecord;
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::queries::category::{Entered, compute_for_year};
 use crate::queries::store;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CategoryInput {
         org: ["required", "uuid"],
@@ -30,7 +30,7 @@ engine::input! {
 /// An enterprise's category for a year: the computation and the register record.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[schemars(rename = "StatementsCategory")]
+#[schemars(rename = "StatementsCategoryAnswer")]
 pub struct CategoryOutput {
     pub computation: CategoryComputation,
     pub category: Category,
@@ -54,9 +54,9 @@ impl Query for CategoryGet {
     const DESCRIPTION: &'static str =
         "Категорія підприємства на рік за показниками попереднього року (ст. 2 Закону № 996-XIV)";
     /// Unknown organization; indicators not provided.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::Business,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::Business,
     ];
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("year", "Рік"),
@@ -64,15 +64,19 @@ impl Query for CategoryGet {
         ("revenue", "Чистий дохід"),
         ("employees", "Середня кількість працівників"),
     ];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CategoryInput;
     type Output = CategoryOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: CategoryInput, ctx: &engine::ReadCtx<'_>) -> Result<CategoryOutput> {
+    fn execute(
+        &self,
+        input: CategoryInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<CategoryOutput> {
         super::require_legal_org(ctx, &input.org)?;
         let year = super::check_year(input.year)?;
         let c = compute_for_year(

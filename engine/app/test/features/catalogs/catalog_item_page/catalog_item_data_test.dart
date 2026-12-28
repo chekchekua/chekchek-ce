@@ -2,6 +2,7 @@
 // of the item requires (`fieldStates`), not the static `required` of the
 // metadata.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/features/catalogs/catalog_item_page/catalog_item_data.dart';
 
@@ -50,6 +51,63 @@ void main() {
         }),
       ),
       ['data.iban'],
+    );
+  });
+
+  // The rules of the type and the check of the table parts both see a blank
+  // required cell: the card names it once, by its table part, row and label.
+  test('a blank required cell of a table part is named once', () {
+    final meta = CatalogTypeMeta.fromJson({
+      'code': 'person',
+      'label': 'Фізична особа',
+      'labelPlural': 'Фізичні особи',
+      'fields': <Object?>[],
+      'tables': [
+        {
+          'name': 'pdNotices',
+          'label': 'Персональні дані',
+          'fields': [
+            {'name': 'kind', 'label': 'Вид', 'kind': 'ENUM', 'required': true},
+            {'name': 'date', 'label': 'Дата', 'kind': 'DATE', 'required': true},
+          ],
+        },
+      ],
+      'livr': {
+        'item': {
+          'data': {
+            'nested_object': {
+              'pdNotices': {
+                'list_of_objects': {
+                  'kind': ['required', 'string'],
+                  'date': ['required', 'iso_date'],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    String messages(JsonMap row) => [
+      for (final m in validateCatalogCard(
+        meta,
+        CatalogItem(
+          name: 'Климчук Н. С.',
+          data: {
+            'pdNotices': [row],
+          },
+        ),
+      ))
+        m.message,
+    ].join('; ');
+
+    expect(
+      messages({'date': '2026-12-01'}),
+      'Персональні дані, рядок 1: не заповнено поле «Вид»',
+    );
+    // A format error of a cell is named the same way.
+    expect(
+      messages({'kind': 'NOTICE', 'date': '01/12'}),
+      startsWith('Персональні дані, рядок 1: поле «Дата»: '),
     );
   });
 

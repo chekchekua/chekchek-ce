@@ -139,15 +139,195 @@ void main() {
     expect(editor.changedPaths, isEmpty);
   });
 
-  test('row insert / removal drops the pending paths of that table', () async {
+  group('the rows of a table part shift: what the server has not answered yet '
+      'follows its row', () {
+    // Two rows; the second is typed into, and nothing is sent yet.
+    setUp(() async {
+      await editor.loadExisting(invoiceId);
+      editor.copyRow('goods', 0);
+      await pumpEventQueue();
+      editor
+        ..setCell('goods', 1, 'qty', '2.500', commit: false)
+        ..setHeader('vatMode', 'INCLUDED', commit: false);
+      expect(editor.changedPaths, ['goods[1].qty', 'vatMode']);
+    });
+
+    test('a new row above it', () {
+      editor.addRow('goods', at: 1);
+      expect(editor.changedPaths, ['goods[2].qty', 'vatMode']);
+    });
+
+    test('a new row below it', () {
+      editor.addRow('goods');
+      expect(editor.changedPaths, ['goods[1].qty', 'vatMode']);
+    });
+
+    test('its copy waits too', () {
+      editor.copyRow('goods', 1);
+      expect(editor.changedPaths, [
+        'goods[1].qty',
+        'goods[2].qty',
+        'vatMode',
+        'goods',
+      ]);
+    });
+
+    test('it is moved', () {
+      editor.moveRow('goods', 1, 0);
+      expect(editor.changedPaths, ['goods[0].qty', 'vatMode']);
+    });
+
+    test('a row above it is removed', () async {
+      editor.removeRow('goods', 0);
+      await pumpEventQueue();
+      expect(_changedOf(rpc.lastParams('doc.recalculate')), [
+        'goods[0].qty',
+        'vatMode',
+      ]);
+    });
+
+    test('it is removed itself', () async {
+      editor.removeRow('goods', 1);
+      await pumpEventQueue();
+      expect(_changedOf(rpc.lastParams('doc.recalculate')), ['vatMode']);
+    });
+  });
+
+  group('an edit that asks for no recalculation overtakes the answer on its '
+      'way: the answer is requested again', () {
+    for (final (what, edit, path) in <(String, void Function(), String)>[
+      ('a new row', () => editor.addRow('goods', at: 0), 'goods[1].qty'),
+      ('a moved row', () => editor.moveRow('goods', 0, 1), 'goods[1].qty'),
+      ('a comment', () => editor.setComment('Терміново'), 'goods[0].qty'),
+      ('a number', () => editor.setNumber('РН-7'), 'goods[0].qty'),
+    ]) {
+      test(what, () async {
+        await editor.loadExisting(invoiceId);
+        editor.copyRow('goods', 0);
+        await pumpEventQueue();
+        final first = Completer<Object?>();
+        var late = true;
+        rpc.on('doc.recalculate', (p) {
+          final answer = recalcInvoice(asJsonMap(p['doc']));
+          if (!late) return answer;
+          late = false;
+          return first.future.then((_) => answer);
+        });
+        editor.setCell('goods', 0, 'qty', '3.000');
+        await pumpEventQueue();
+        edit();
+        first.complete();
+        await pumpEventQueue();
+        expect(_changedOf(rpc.lastParams('doc.recalculate')), [path]);
+        // 3 × 600 and 2 × 600 = 3 000, VAT 600.
+        expect(editor.doc!.totals['total'], '3600.00');
+        expect(editor.changedPaths, isEmpty);
+      });
+    }
+
+    test('several of them, one per key: the answer is requested once, and the '
+        'recalculation is done when it is here', () async {
+      await editor.loadExisting(invoiceId);
+      final answers = <Completer<void>>[];
+      rpc.on('doc.recalculate', (p) async {
+        final answer = recalcInvoice(asJsonMap(p['doc']));
+        final gate = Completer<void>();
+        answers.add(gate);
+        await gate.future;
+        return answer;
+      });
+      editor.setCell('goods', 0, 'qty', '3.000');
+      var done = false;
+      unawaited(editor.recalculation!.then((_) => done = true));
+      for (final text in ['Т', 'Те', 'Тер', 'Терм', 'Термі']) {
+        editor.setComment(text);
+        await pumpEventQueue();
+      }
+      expect(answers, hasLength(1));
+
+      answers.first.complete();
+      await pumpEventQueue();
+      expect(answers, hasLength(2));
+      expect((done, editor.recalculating), (false, true));
+
+      answers.last.complete();
+      await pumpEventQueue();
+      expect(answers, hasLength(2));
+      expect((done, editor.recalculating), (true, false));
+      // 3 × 600 = 1 800, VAT 360.
+      expect(editor.doc!.totals['total'], '2160.00');
+      expect(editor.doc!.comment, 'Термі');
+    });
+
+    test('a value typed after them waits for its own recalculation', () async {
+      await editor.loadExisting(invoiceId);
+      final late = Completer<void>();
+      rpc.on('doc.recalculate', (p) async {
+        await late.future;
+        return recalcInvoice(asJsonMap(p['doc']));
+      });
+      editor
+        ..setCell('goods', 0, 'qty', '3.000')
+        ..setComment('Терміново')
+        ..setHeader('vatMode', 'INCL', commit: false);
+      final sent = rpc.count('doc.recalculate');
+      late.complete();
+      await pumpEventQueue();
+      expect(rpc.count('doc.recalculate'), sent);
+      expect(editor.changedPaths, ['goods[0].qty', 'vatMode']);
+    });
+
+    test('with nothing on its way they send nothing', () async {
+      await editor.loadExisting(invoiceId);
+      final sent = rpc.count('doc.recalculate');
+      editor
+        ..addRow('goods')
+        ..moveRow('goods', 0, 1)
+        ..setComment('Терміново')
+        ..setNumber('РН-7');
+      await pumpEventQueue();
+      expect(rpc.count('doc.recalculate'), sent);
+    });
+  });
+
+  test('the errors of a failed save follow their rows, the undo of a module '
+      'included', () async {
     await editor.loadExisting(invoiceId);
-    editor.setCell('goods', 0, 'qty', '2.500', commit: false);
-    editor.setHeader('vatMode', 'INCLUDED', commit: false);
-    editor.addRow('goods');
-    expect(editor.changedPaths, ['vatMode']);
-    editor.removeRow('goods', 1);
+    editor.copyRow('goods', 0);
     await pumpEventQueue();
-    expect(_changedOf(rpc.lastParams('doc.recalculate')), ['vatMode']);
+    rpc.onError(
+      'doc.save',
+      const RpcException(
+        code: RpcErrorCode.validation,
+        message: 'Помилка перевірки даних',
+        data: {
+          'kind': 'VALIDATION',
+          'messages': [
+            {
+              'field': 'goods[1].qty',
+              'message': 'Товари, рядок 2: завелика кількість',
+            },
+          ],
+        },
+      ),
+    );
+    await editor.save();
+    expect(editor.fieldErrors, {
+      'goods[1].qty': 'Товари, рядок 2: завелика кількість',
+    });
+
+    editor.addRow('goods', at: 1);
+    expect(editor.fieldErrors, {
+      'goods[2].qty': 'Товари, рядок 3: завелика кількість',
+    });
+    editor.moveRow('goods', 2, 0);
+    const first = {'goods[0].qty': 'Товари, рядок 1: завелика кількість'};
+    expect(editor.fieldErrors, first);
+
+    editor.applyAssisted(editor.doc!, marked: const {}, count: 1);
+    expect(editor.fieldErrors, isEmpty);
+    editor.undoAssisted();
+    expect(editor.fieldErrors, first);
   });
 
   test('choiceNotices of an applied answer reach the form', () async {

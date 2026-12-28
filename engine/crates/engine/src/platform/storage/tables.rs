@@ -15,6 +15,7 @@ use crate::platform::catalog::CatalogVersionAction;
 use crate::platform::closing::ClosingState;
 use crate::platform::ctx::ActorKind;
 use crate::platform::document::{DocStatus, DocVersionAction};
+use crate::platform::events::ConsumerState;
 use crate::platform::explain::{ItemState, Origin as ExplainOrigin, SetState};
 use crate::platform::ledger::accounts::AccountKind;
 use crate::platform::ledger::norms::{BasisKind, Origin as NormOrigin};
@@ -1595,6 +1596,48 @@ pub const CHANGE_FEED: Table = table! {
     writer: Service,
 };
 
+/// The event log of the engine ([`crate::platform::events`]): one row per accounting action, written
+/// in the transaction of the action while the database has an active consumer. `kind` is the kind
+/// of the event (`POSTED`, `PERIOD_CLOSED` …: an open list, no `CHECK`), `data` its other fields.
+/// A row is kept until every active consumer has read it, and no longer than the retention.
+/// PostgreSQL: `seq BIGINT GENERATED ALWAYS AS IDENTITY`. Newer than the freeze of epoch 9
+/// (`engine_e9_002`).
+pub const EVENTS: Table = table! {
+    tier: System, owner: core, entity: events,
+    columns: {
+        seq: Integer [autoincrement],
+        at: Text,
+        kind: Text,
+        data: Text,
+        user_id: Text,
+    },
+    writer: Service,
+    retention: Days { column: "at", days: 90 },
+};
+
+/// Who reads the event log and how far ([`crate::platform::events::consumers`]): an outside service
+/// (`user_id` is the user it acts as) or a module of the build (`module:<code>`, no user). `seq` is
+/// the last event the consumer has handled in the database of `generation`; `NULL` means it has no
+/// place in the log and is owed a `RESYNC`. `failures`, `retry_at` and `last_error` belong to the
+/// deliveries the server makes itself (the handlers of the modules, the webhooks). Newer than the
+/// freeze of epoch 9 (`engine_e9_002`).
+pub const EVENT_CONSUMERS: Table = table! {
+    tier: System, owner: core, entity: event_consumers,
+    columns: {
+        code: Text [pk],
+        user_id: Text [null],
+        state: Text [open_codes(ConsumerState)],
+        generation: Text,
+        seq: BigInt [null],
+        failures: BigInt [default(0)],
+        retry_at: Text [null],
+        last_error: Text [null],
+        created_at: Text,
+        updated_at: Text,
+    },
+    writer: Service,
+};
+
 /// the database preferences (`ui.prefs.*`) and the drafts of the wizard (platform::prefs)
 pub const UI_PREFS: Table = table! {
     tier: System, owner: core, entity: ui_prefs,
@@ -1690,6 +1733,8 @@ pub const ALL: &[Table] = &[
     DOCUMENT_VERSIONS,
     DOC_EXPLANATIONS,
     DOC_EXPLANATION_SETS,
+    EVENTS,
+    EVENT_CONSUMERS,
     EXPLANATION_BODIES,
     GL_ENTRIES,
     GL_TOTALS,
@@ -1721,11 +1766,16 @@ pub const ALL: &[Table] = &[
     UI_PREFS,
     USERS,
     USER_PREFS,
+    // Newer than the release of the epoch (migration `engine_e9_003`).
+    crate::platform::ext::tables::SERVICES,
+    crate::platform::ext::tables::EXT_DEFS,
+    crate::platform::document::requisites::TABLE,
 ];
 
 /// The tables of the base schema of the core ([`crate::platform::schema::BASE`]): every table of
-/// [`ALL`] except the ledgers of `store` (created by `store::migrate` and `App::init`) and the
-/// derived data that an opening creates ([`DRV_META`]).
+/// [`ALL`] except the ledgers of `store` (created by `store::migrate` and `App::init`), the
+/// derived data that an opening creates ([`DRV_META`]) and the tables newer than the freeze of the
+/// format ([`EVENTS`], [`EVENT_CONSUMERS`]: a migration after it).
 pub const BASE_SCHEMA: &[Table] = &[
     MODULE_VERSIONS,
     CLOSING_VERDICTS,

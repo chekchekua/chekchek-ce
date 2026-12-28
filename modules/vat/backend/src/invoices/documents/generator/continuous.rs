@@ -2,9 +2,9 @@
 //! a month for the shipments of a contract that has the flag, and payments above them in the
 //! general order.
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::lookup::{contract_name, existing_for};
 use super::rows::{build_rows, set_sums};
@@ -19,8 +19,8 @@ use crate::model::codes::{Consolidated, FirstEvent};
 use crate::model::rates::vat_in_gross;
 use crate::model::reasons::ReasonType;
 use crate::rules::VatRunNotice;
-use engine::typed::{AnyDocRef, Ref};
-use engine::vat::VatRate;
+use module_sdk_ledger::typed::{AnyDocRef, Link, Ref};
+use module_sdk_ledger::vat::{VatRate, VatRates};
 
 /// The supplies of a month under a contract with the continuous-supply flag (п. 201.4 ПКУ,
 /// п. 19 Порядку № 1307): what the consolidated tax invoice covers and the advances above it.
@@ -177,9 +177,9 @@ pub(super) fn grouped_templates(ctx: &ReadCtx<'_>, docs: &[Id]) -> Result<Vec<Te
         for t in templates_of(ctx, &doc, "20")? {
             // This is only a grouping key (prices to 4 decimals), not a value of the invoice.
             let price = |t: &Template| {
-                if t.qty > kernel::Exact::ZERO {
+                if t.qty > module_sdk_ledger::kernel::Exact::ZERO {
                     (t.weight.decimal() / t.qty.decimal())
-                        .round_dp_with_strategy(4, kernel::ROUNDING)
+                        .round_dp_with_strategy(4, module_sdk_ledger::kernel::ROUNDING)
                 } else {
                     Decimal::ZERO
                 }
@@ -210,18 +210,32 @@ impl Generator<'_, '_> {
         non_payers: bool,
         all_steps: &[(ContractKey, Vec<Step>)],
     ) -> Result<()> {
-        let sources: Vec<Id> = group
-            .iter()
-            .flat_map(|c| c.shipments.iter().copied())
-            .collect();
+        self.consolidated_of_shipments(period, group, non_payers)?;
+        // The payments above the shipments: tax invoices dated with the payments of the month.
+        for c in group {
+            let steps: &[Step] = match all_steps.iter().find(|(k, _)| *k == c.key) {
+                Some((_, steps)) => steps,
+                None => &[],
+            };
+            for part in c.payments_above() {
+                self.invoice(c.key, &part, steps)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn consolidated_of_shipments(
+        &mut self,
+        period: Period,
+        group: &[Continuous],
+        non_payers: bool,
+    ) -> Result<()> {
+        let shipments = group.iter().flat_map(|c| c.shipments.iter().copied());
+        let sources: Vec<Id> = shipments.collect();
         let mut existing = Vec::new();
         for s in &sources {
-            existing.extend(existing_for(
-                self.ctx,
-                &self.org,
-                TAX_INVOICE,
-                &AnyDocRef(*s),
-            )?);
+            let source = AnyDocRef(*s);
+            existing.extend(existing_for(self.ctx, &self.org, TAX_INVOICE, &source)?);
         }
         if let Some(first) = existing.first() {
             self.result.skipped.push(Skipped {
@@ -233,110 +247,96 @@ impl Generator<'_, '_> {
                 source_document: sources[0],
                 doc_id: Some(first.id),
             });
-        } else {
-            let rates = engine::vat::VatRates::on(self.ctx, period.last_day())?;
-            let standard = rates.standard()?.code();
-            let mut rows = Vec::new();
-            for c in group {
-                let templates = grouped_templates(self.ctx, &c.shipments)?;
-                let full = c.covered == c.gross;
-                let vat = if full {
-                    c.vat
-                } else {
-                    vat_in_gross(
-                        &rates,
-                        c.covered,
-                        // saturate: no templates: the standard rate
-                        templates.first().map_or(standard, |t| t.rate.as_str()),
-                    )
-                };
-                if templates.is_empty() {
-                    let mut row = Row::new();
-                    doc_rows::set_taken(
-                        &mut row,
-                        InvoiceRow::F.description,
-                        format!("Постачання за {}", contract_name(self.ctx, c.key)?),
-                    );
-                    set_sums(&mut row, VatRate::Twenty.code(), c.covered - vat, vat);
-                    rows.push(row);
-                } else {
-                    rows.extend(build_rows(&rates, templates, c.covered, vat, full)?);
-                }
-            }
-            let h = TaxInvoiceHeader::F;
-            let mut doc = Document::new(TAX_INVOICE, self.org, period.last_day());
-            if !non_payers {
-                if let Some(cp) = group[0].key.counterparty {
-                    doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
-                }
-                if let Some(ct) = group[0].key.contract {
-                    doc_rows::set(&mut doc.header, h.contract, Ref::new(ct));
-                }
-            } else {
-                doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::NonPayer);
-            }
-            doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Shipment);
-            doc_rows::set(&mut doc.header, h.consolidated, Consolidated::Continuous);
-            doc_rows::set(
-                &mut doc.header,
-                h.source_document,
-                engine::typed::Link::new(sources[0]),
-            );
-            doc_rows::set(
-                &mut doc.header,
-                h.source_documents,
-                sources
-                    .iter()
-                    .map(|d| engine::typed::Link::new(*d))
-                    .collect(),
-            );
-            doc.based_on = Some(sources[0]);
-            let mut names = Vec::new();
-            for s in &sources {
-                names.push(self.ctx.repr(&s.to_string())?);
-            }
-            doc.comment = format!(
-                "Зведена ПН за {} на безперервне (ритмічне) постачання (п. 201.4 ПКУ, п. 19 Порядку № 1307): {}",
-                period.label_ua(),
-                names.join(", ")
-            );
-            *doc.rows_mut(ROWS) = rows;
-            self.save(doc)?;
+            return Ok(());
         }
-        // The payments above the shipments: tax invoices dated with the payments of the month, the
-        // latest first.
+
+        let rates = VatRates::on(self.ctx, period.last_day())?;
+        let mut rows = Vec::new();
         for c in group {
-            let mut left = c.advance;
-            let mut parts: Vec<Step> = Vec::new();
-            for s in c.payment_steps.iter().rev() {
-                if !left.is_positive() {
-                    break;
-                }
-                let paid: Amount = s
-                    .group
-                    .events
-                    .iter()
-                    .filter(|e| e.kind == EventKind::Payment && e.gross.is_positive())
-                    .map(|e| e.gross)
-                    .sum();
-                let take = left.min_of(paid);
-                left -= take;
-                let mut part = s.clone();
-                part.before = Amount::ZERO;
-                part.after = take;
-                part.payments = part.shipments + take;
-                parts.push(part);
+            rows.extend(self.rows_of_shipments(&rates, c)?);
+        }
+        let h = TaxInvoiceHeader::F;
+        let mut doc = Document::new(TAX_INVOICE, self.org, period.last_day());
+        if non_payers {
+            doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::NonPayer);
+        } else {
+            if let Some(cp) = group[0].key.counterparty {
+                doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
             }
-            let steps = all_steps
-                .iter()
-                .find(|(k, _)| *k == c.key)
-                .map(|(_, s)| s.clone())
-                // saturate: a contract with no state yet: the empty one
-                .unwrap_or_default();
-            for part in parts.into_iter().rev() {
-                self.invoice(c.key, &part, &steps)?;
+            if let Some(ct) = group[0].key.contract {
+                doc_rows::set(&mut doc.header, h.contract, Ref::new(ct));
             }
         }
-        Ok(())
+        doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Shipment);
+        doc_rows::set(&mut doc.header, h.consolidated, Consolidated::Continuous);
+        doc_rows::set(&mut doc.header, h.source_document, Link::new(sources[0]));
+        let all = sources.iter().map(|d| Link::new(*d)).collect();
+        doc_rows::set(&mut doc.header, h.source_documents, all);
+        doc.based_on = Some(sources[0]);
+        let mut names = Vec::new();
+        for s in &sources {
+            names.push(self.ctx.repr(&s.to_string())?);
+        }
+        doc.comment = format!(
+            "Зведена ПН за {} на безперервне (ритмічне) постачання (п. 201.4 ПКУ, п. 19 Порядку № 1307): {}",
+            period.label_ua(),
+            names.join(", ")
+        );
+        *doc.rows_mut(ROWS) = rows;
+        self.save(doc)
+    }
+
+    /// The rows of the shipments of a contract, for their part not covered before the month.
+    fn rows_of_shipments(&self, rates: &VatRates, c: &Continuous) -> Result<Vec<Row>> {
+        let standard = rates.standard()?.code();
+        let templates = grouped_templates(self.ctx, &c.shipments)?;
+        let full = c.covered == c.gross;
+        let vat = if full {
+            c.vat
+        } else {
+            let rate = match templates.first() {
+                Some(t) => t.rate.as_str(),
+                None => standard,
+            };
+            vat_in_gross(rates, c.covered, rate)
+        };
+        if templates.is_empty() {
+            let words = format!("Постачання за {}", contract_name(self.ctx, c.key)?);
+            let mut row = Row::new();
+            doc_rows::set_taken(&mut row, InvoiceRow::F.description, words);
+            set_sums(&mut row, VatRate::Twenty.code(), c.covered - vat, vat);
+            return Ok(vec![row]);
+        }
+        build_rows(rates, templates, c.covered, vat, full)
+    }
+}
+
+impl Continuous {
+    /// The parts of the payments of the month above the shipments: the latest payments first take
+    /// the advance; the parts are in the order of their dates.
+    fn payments_above(&self) -> Vec<Step> {
+        let mut left = self.advance;
+        let mut parts: Vec<Step> = Vec::new();
+        for s in self.payment_steps.iter().rev() {
+            if !left.is_positive() {
+                break;
+            }
+            let paid: Amount = s
+                .group
+                .events
+                .iter()
+                .filter(|e| e.kind == EventKind::Payment && e.gross.is_positive())
+                .map(|e| e.gross)
+                .sum();
+            let take = left.min_of(paid);
+            left -= take;
+            let mut part = s.clone();
+            part.before = Amount::ZERO;
+            part.after = take;
+            part.payments = part.shipments + take;
+            parts.push(part);
+        }
+        parts.reverse();
+        parts
     }
 }

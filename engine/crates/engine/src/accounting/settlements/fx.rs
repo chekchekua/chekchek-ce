@@ -29,7 +29,7 @@ use kernel::{Amount, CurAmount, Currency, Date, Id, MomentBound, Valued};
 
 use super::Side;
 use super::accounts::SideAccounts;
-use super::queries::Position;
+use super::queries::{Position, SettlementKey};
 use super::service::Balance;
 use crate::error::Result;
 use crate::kinds::{Contract, Counterparty};
@@ -87,30 +87,24 @@ impl FxDifference {
 
 /// Returns the difference of a payment that settles `paid` (hryvnias and currency) of the debt of a
 /// currency contract, by the ledger balance just before `at`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the separate inputs of one step; grouping them is a separate refactor"
-)]
 pub fn difference(
     ctx: &dyn crate::posting::BoundedReads,
     org: &Id,
     date: Date,
     at: MomentBound,
-    side: Side,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
-    paid_uah: Amount,
-    paid_cur: CurAmount,
+    key: SettlementKey,
+    paid: Valued,
 ) -> Result<Option<FxDifference>> {
+    let (paid_uah, paid_cur) = (paid.uah(), paid.cur());
     if !paid_cur.is_positive() {
         return Ok(None);
     }
-    let accounts = SideAccounts::resolve(ctx, org, date, side, true)?;
+    let accounts = SideAccounts::resolve(ctx, org, date, key.side, true)?;
     let chart = ctx.chart()?;
     if !chart.get(&accounts.debt).is_some_and(|a| a.currency) {
         return Ok(None);
     }
-    let p = Position::at(ctx, org, &accounts, side, counterparty, contract, at)?;
+    let p = Position::at(ctx, org, &accounts, key, at)?;
     let diff = settled_difference(p.debt_uah, p.debt_cur, paid_uah, paid_cur)?;
     let currency = paid_cur.currency();
     if diff.is_zero() {
@@ -118,7 +112,7 @@ pub fn difference(
     }
     // For a customer, receiving more hryvnias than booked is a gain; for a supplier, paying more is
     // a loss.
-    let amount = match side {
+    let amount = match key.side {
         Side::Customer => diff,
         Side::Supplier => -diff,
     };
@@ -214,13 +208,11 @@ pub fn advance_book_value(
     ctx: &dyn crate::posting::BoundedReads,
     org: &Id,
     date: Date,
-    side: Side,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
+    key: SettlementKey,
     at: MomentBound,
 ) -> Result<Amount> {
-    let accounts = SideAccounts::resolve(ctx, org, date, side, true)?;
-    Ok(Position::at(ctx, org, &accounts, side, counterparty, contract, at)?.advance_uah)
+    let accounts = SideAccounts::resolve(ctx, org, date, key.side, true)?;
+    Ok(Position::at(ctx, org, &accounts, key, at)?.advance_uah)
 }
 
 /// Returns a buyer's overpayment under a currency contract that the parties agreed to return in
@@ -574,5 +566,40 @@ mod tests {
             settled_difference(a("-4100"), u("-100"), a("4120"), u("100")).unwrap(),
             Amount::ZERO
         );
+    }
+
+    proptest::proptest! {
+        /// Payments that settle a whole currency debt take exactly its hryvnias, whatever the rates
+        /// of the days (НП(С)БО 21 п. 8): the differences booked bring the debt to zero.
+        #[test]
+        fn payments_of_a_debt_take_exactly_its_book_value(
+            debt in (1i64..1_000_000_000, 1i64..40_000_000_000),
+            payments in proptest::collection::vec((1i64..300_000_000, 1i64..50_000_000_000), 0..12),
+            last_uah in 1i64..50_000_000_000,
+        ) {
+            let scaled = Amount::from_scaled;
+            let (mut left_cur, mut left_uah) = (scaled(debt.0), scaled(debt.1));
+            let last = (i64::MAX, last_uah);
+            for (cur, uah) in payments.into_iter().chain([last]) {
+                let cur = scaled(cur).min_of(left_cur);
+                let diff = settled_difference(
+                    left_uah,
+                    CurAmount::new(left_cur, Currency::USD),
+                    scaled(uah),
+                    CurAmount::new(cur, Currency::USD),
+                )
+                .unwrap();
+                // A debt worth no hryvnias has no book value to compare with.
+                if !left_uah.is_positive() || !left_cur.is_positive() {
+                    proptest::prop_assert!(diff.is_zero());
+                    break;
+                }
+                let book = scaled(uah) - diff;
+                proptest::prop_assert!(!book.is_negative() && book <= left_uah);
+                left_cur -= cur;
+                left_uah -= book;
+            }
+            proptest::prop_assert!(left_uah.is_zero());
+        }
     }
 }

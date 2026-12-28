@@ -2,8 +2,8 @@
 //! `Σ Мі × Нпі` separately for every pollutant (п. 249.2 ПКУ); the payer of CO₂ pays
 //! only above 500 т a year (п. 240.7, 242.4 ПКУ).
 
-use engine::prelude::*;
-use kernel::Rounding;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::prelude::*;
 
 use super::units::{PerTonne, Tonnes};
 
@@ -59,7 +59,7 @@ impl Co2Year {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel::Exact;
+    use module_sdk_ledger::kernel::Exact;
     use rust_decimal_macros::dec;
 
     fn t(v: Decimal) -> Tonnes {

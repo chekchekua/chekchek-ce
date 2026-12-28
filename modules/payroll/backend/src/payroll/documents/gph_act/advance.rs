@@ -5,7 +5,9 @@
 //! employee record of the kind ЦПХ / гіг-контракт) on 663 / 685 that pays no act
 //! (`payroll.salary_payment::row_act`: neither its own act nor the act it was entered on), with the
 //! PDFO and the military levy that the payment withheld itself. The row may name the contract
-//! (column «Договір»); without one it is an advance of any contract of the performer.
+//! (column «Договір»); without one it is an advance of any contract of the performer. What such a
+//! row pays off of a debt that no act stands for (an opening balance) is not an advance
+//! ([`super::debt`]).
 //!
 //! The acts of the performer take the advances in the order of their dates (and numbers). An act
 //! takes the advances dated no later than it, of its contract (or of no contract), that no earlier
@@ -25,10 +27,12 @@
 
 use std::collections::HashMap;
 
-use engine::prelude::*;
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Source, Val};
+use module_sdk_ledger::prelude::*;
 
-use super::GPH_ACT;
+use super::{GPH_ACT, contract_card, contract_data, debt};
 use crate::hr::Employee;
+use crate::model::changed_rules::ADVANCE_OVER_DEBT;
 use crate::payroll::documents::gph_act::GphActHeader;
 use crate::payroll::documents::salary_payment::{
     PAYMENT_DOC, PaymentAccount, PaymentLine, T_PAYMENTS, row_act,
@@ -36,8 +40,9 @@ use crate::payroll::documents::salary_payment::{
 use crate::payroll::model::catalogs::gph_contract::{
     GphContract, GphContractData, GphContractKind,
 };
-use engine::kinds::Employee as EmployeeKind;
-use engine::typed::{FieldId, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::rule_start::fixed_through;
+use module_sdk_ledger::typed::{FieldId, FieldSet, Ref, TypedRow};
 
 /// The settlement accounts of a fee (`gphSettlementAccount`).
 const FEE_ACCOUNTS: &[PaymentAccount] = &[
@@ -52,13 +57,20 @@ fn fee_row(row: &Row) -> Result<bool> {
         .is_some_and(|a| FEE_ACCOUNTS.contains(&a)))
 }
 
+/// Whether the row of a payment names a licence contract: its advance is a royalty.
+pub fn is_of_licence(ctx: &dyn module_sdk_ledger::BoundedReads, row: &Row) -> Result<bool> {
+    let contract = contract_card(ctx, row.read(PaymentLine::F.contract)?)?;
+    let card = contract.as_ref().map(contract_data).transpose()?;
+    Ok(card.is_some_and(|c| !c.is_for_works()))
+}
+
 /// The performer of an act.
-fn act_employee(act: &Document) -> Result<Option<Ref<EmployeeKind>>> {
+pub(super) fn act_employee(act: &Document) -> Result<Option<Ref<EmployeeKind>>> {
     act.header.read(GphActHeader::F.employee)
 }
 
 /// An amount in an act's header (zero if blank).
-fn act_amount(act: &Document, field: FieldId<Amount, impl Sized>) -> Result<Amount> {
+pub(super) fn act_amount(act: &Document, field: FieldId<Amount, impl Sized>) -> Result<Amount> {
     // saturate: a field of the document or its row: a blank or malformed value reads as not
     // entered; the typed check of the document reports a malformed one
     Ok(act.header.read(field)?.unwrap_or_default())
@@ -84,9 +96,32 @@ pub struct Taken {
     pub parts: Parts,
     /// By advance row: (payment, row, the parts taken of it).
     pub from: Vec<(Document, usize, Parts)>,
+    /// For an act of a period closed before the update: the payments its entries name
+    /// ([`ADVANCE_OVER_DEBT`]).
+    former: Option<Vec<Document>>,
 }
 
 impl Taken {
+    /// The payments the entries of the act name.
+    pub fn payments(&self) -> Vec<&Document> {
+        match &self.former {
+            Some(docs) => docs.iter().collect(),
+            None => self.from.iter().map(|(p, _, _)| p).collect(),
+        }
+    }
+    /// The net of this act with the taxes `earlier` took by the former rule.
+    fn with_former_taxes(mut self, earlier: Taken) -> Taken {
+        self.former = Some(earlier.from.iter().map(|(p, _, _)| p.clone()).collect());
+        for (payment, row, parts) in earlier.from {
+            let taxes = [Amount::ZERO, parts[1], parts[2]];
+            if taxes.iter().any(|t| t.is_positive()) {
+                self.parts[1] += taxes[1];
+                self.parts[2] += taxes[2];
+                self.from.push((payment, row, taxes));
+            }
+        }
+        self
+    }
     pub fn net(&self) -> Amount {
         self.parts[0]
     }
@@ -98,13 +133,59 @@ impl Taken {
     }
 }
 
+/// The source of the part `k` of `parts` taken of the row `row` of `payment`: its field, or the
+/// whole document when the rest of the field is not taken.
+fn source_of(payment: &Document, row: usize, parts: &Parts, k: usize) -> Result<Source> {
+    let of = DocRef::new(
+        payment.id,
+        payment.doc_type.clone(),
+        payment.number.clone(),
+        payment.date,
+    )
+    .version(payment.version);
+    let f = PaymentLine::F;
+    let field = [f.amount, f.pdfo, f.military_levy][k];
+    let paid = match payment.rows(T_PAYMENTS).get(row) {
+        Some(r) => r.read(field)?,
+        None => None,
+    };
+    Ok(if paid == Some(parts[k]) {
+        Source::document_field(of, format!("{T_PAYMENTS}/{row}/{}", field.name()))
+    } else {
+        Source::document(of)
+    })
+}
+
+/// The operands `name` of a trace: the part `k` that `taken` takes of each advance row.
+pub fn operands(c: &mut Calc, taken: &Taken, name: &'static str, k: usize) -> Result<Vec<Val>> {
+    let mut out = Vec::new();
+    for (payment, row, parts) in &taken.from {
+        if !parts[k].is_zero() {
+            let source = source_of(payment, *row, parts, k)?;
+            out.push(c.amount(name, parts[k], || source));
+        }
+    }
+    Ok(out)
+}
+
 /// The allocation of one performer's advances.
 #[derive(Debug, Default)]
 pub struct Allocation {
     /// Act → what it takes.
     pub acts: HashMap<Id, Taken>,
-    /// Every advance row, by (payment, row), and whether an act takes any part of it.
+    /// Every advance row, by (payment, row), and whether an act takes any part of it or a debt
+    /// takes the whole ([`debt`]).
     pub rows: HashMap<(Id, usize), bool>,
+    /// The acts of the periods closed before the update that took more than the rule in force
+    /// gives ([`ADVANCE_OVER_DEBT`]).
+    pub over: Vec<TaxesOver>,
+}
+
+/// The taxes an act took by the former rule beyond the rule in force.
+#[derive(Debug, Clone, Copy)]
+pub struct TaxesOver {
+    pub pdfo: Amount,
+    pub military_levy: Amount,
 }
 
 impl Allocation {
@@ -119,7 +200,7 @@ impl Allocation {
 /// because the calculator [`crate::payroll::calculators::gph_advance::AdvanceOffset`] runs while a
 /// document is being posted or unposted, when its entries are already written or deleted but its
 /// status has not changed yet.
-fn in_books(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+fn in_books(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     Ok(ctx
         .recorder_entries(&doc.id)?
         .iter()
@@ -139,7 +220,7 @@ fn candidates(ctx: &dyn PostingReads, org: &Id, doc_type: &str) -> Result<Vec<Do
 }
 
 /// Whether `emp` works under a contract (the advances are of the performers only).
-fn contractor(ctx: &dyn engine::BoundedReads, emp: Ref<EmployeeKind>) -> Result<bool> {
+fn contractor(ctx: &dyn module_sdk_ledger::BoundedReads, emp: Ref<EmployeeKind>) -> Result<bool> {
     Ok(Employee::load(ctx, &emp.id())?.employment.is_contractor())
 }
 
@@ -157,8 +238,8 @@ pub fn advances(
 }
 
 /// [`in_books`] of `doc`, remembered in `books` (document → in the books).
-fn in_books_once(
-    ctx: &dyn engine::BoundedReads,
+pub(super) fn in_books_once(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     books: &mut HashMap<Id, bool>,
     doc: &Document,
 ) -> Result<bool> {
@@ -172,7 +253,7 @@ fn in_books_once(
 
 /// The advance rows of `employee` among the candidate `payments` ([`advances`]).
 fn advances_in(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     employee: Ref<EmployeeKind>,
     payments: &[Document],
     books: &mut HashMap<Id, bool>,
@@ -232,7 +313,7 @@ fn caps(act: &Document) -> Result<Parts> {
 /// document form: it reads the performer's posted payments and acts by the index of the parties.
 /// While a form is open no document is half posted, so «posted» means «in the books».
 pub fn allocate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<EmployeeKind>,
     current: Option<&Document>,
@@ -313,7 +394,7 @@ impl Candidates {
 /// Allocates the advances of `employee` among the candidate `payments` over the candidate acts
 /// `stored_acts` ([`allocate`]).
 fn allocate_over(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     employee: Ref<EmployeeKind>,
     current: Option<&Document>,
     payments: &[Document],
@@ -341,37 +422,117 @@ fn allocate_over(
         acts.push(c.clone());
     }
     acts.sort_by(|a, b| (a.date, a.number.as_str()).cmp(&(b.date, b.number.as_str())));
-    let mut left: Vec<Parts> = advances.iter().map(|a| a.parts).collect();
-    for a in &advances {
-        out.rows.insert((a.payment.id, a.row), false);
+    let org = &advances[0].payment.org;
+    let paid = debt::settled_debts(ctx, employee, (payments, stored_acts), books, &advances)?;
+    for (a, paid) in advances.iter().zip(&paid) {
+        out.rows.insert((a.payment.id, a.row), a.parts == *paid);
+    }
+
+    let mut former = former_acts(ctx, org, &advances, &paid, &acts)?;
+    out.over = former.over;
+    let mut left = not_of_debt(&advances, &paid);
+    for (left, former) in left.iter_mut().zip(&former.left) {
+        left[1] = left[1].min_of(former[1]);
+        left[2] = left[2].min_of(former[2]);
     }
     for act in &acts {
-        let contract = act.header.read(GphActHeader::F.contract)?;
         let mut cap = caps(act)?;
-        let mut taken = Taken::default();
-        for (k, adv) in advances.iter().enumerate() {
-            if adv.payment.date > act.date
-                || adv.contract.is_some_and(|c| Some(c) != contract)
-                || cap.iter().all(|c| !c.is_positive())
-            {
-                continue;
-            }
-            let mut part: Parts = [Amount::ZERO; 3];
-            for j in 0..3 {
-                let t = left[k][j].min_of(cap[j]).max_of(Amount::ZERO);
-                part[j] = t;
-                left[k][j] -= t;
-                cap[j] -= t;
-                taken.parts[j] += t;
-            }
-            if part.iter().any(|p| p.is_positive()) {
-                out.rows.insert((adv.payment.id, adv.row), true);
-                taken.from.push((adv.payment.clone(), adv.row, part));
-            }
+        let earlier = former.acts.remove(&act.id);
+        if earlier.is_some() {
+            cap = [cap[0], Amount::ZERO, Amount::ZERO];
         }
-        if !taken.from.is_empty() {
-            out.acts.insert(act.id, taken);
+        let mut taken = take(&advances, &mut left, act, cap)?;
+        if let Some(e) = earlier {
+            taken = taken.with_former_taxes(e);
         }
+        if taken.from.is_empty() {
+            continue;
+        }
+        for (payment, row, _) in &taken.from {
+            out.rows.insert((payment.id, *row), true);
+        }
+        out.acts.insert(act.id, taken);
+    }
+    Ok(out)
+}
+
+/// What of each of `advances` is not `paid` off of a debt.
+fn not_of_debt(advances: &[Advance], paid: &[Parts]) -> Vec<Parts> {
+    advances
+        .iter()
+        .zip(paid)
+        .map(|(a, paid)| std::array::from_fn(|j| a.parts[j] - paid[j]))
+        .collect()
+}
+
+/// What `act` takes of the `advances` up to `cap`; `left` holds what is left of each.
+fn take(advances: &[Advance], left: &mut [Parts], act: &Document, mut cap: Parts) -> Result<Taken> {
+    let contract = act.header.read(GphActHeader::F.contract)?;
+    let mut taken = Taken::default();
+    for (adv, left) in advances.iter().zip(left) {
+        if adv.payment.date > act.date
+            || adv.contract.is_some_and(|c| Some(c) != contract)
+            || cap.iter().all(|c| !c.is_positive())
+        {
+            continue;
+        }
+
+        let mut part: Parts = [Amount::ZERO; 3];
+        for j in 0..3 {
+            let t = left[j].min_of(cap[j]).max_of(Amount::ZERO);
+            part[j] = t;
+            left[j] -= t;
+            cap[j] -= t;
+            taken.parts[j] += t;
+        }
+        if part.iter().any(|p| p.is_positive()) {
+            taken.from.push((adv.payment.clone(), adv.row, part));
+        }
+    }
+    Ok(taken)
+}
+
+/// What the acts took by the former rule ([`ADVANCE_OVER_DEBT`]).
+struct FormerActs {
+    acts: HashMap<Id, Taken>,
+    /// What these acts left of each advance.
+    left: Vec<Parts>,
+    over: Vec<TaxesOver>,
+}
+
+/// The acts of the periods closed before the update took the taxes of every advance, whatever it
+/// paid off; their entries stay. The net is not in the entries, so it follows the rule in force.
+fn former_acts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    advances: &[Advance],
+    paid: &[Parts],
+    acts: &[Document],
+) -> Result<FormerActs> {
+    let mut out = FormerActs {
+        acts: HashMap::new(),
+        left: advances.iter().map(|a| a.parts).collect(),
+        over: Vec::new(),
+    };
+    // Without a debt paid off both rules give the same.
+    if paid.iter().flatten().all(|p| p.is_zero()) {
+        return Ok(out);
+    }
+    let Some(last) = fixed_through(ctx, org, &ADVANCE_OVER_DEBT)? else {
+        return Ok(out);
+    };
+    let mut due = not_of_debt(advances, paid);
+    for act in acts.iter().filter(|a| a.date <= last) {
+        let taken = take(advances, &mut out.left, act, caps(act)?)?;
+        let right = take(advances, &mut due, act, caps(act)?)?;
+        let over = TaxesOver {
+            pdfo: taken.pdfo() - right.pdfo(),
+            military_levy: taken.military_levy() - right.military_levy(),
+        };
+        if over.pdfo.is_positive() || over.military_levy.is_positive() {
+            out.over.push(over);
+        }
+        out.acts.insert(act.id, taken);
     }
     Ok(out)
 }
@@ -400,7 +561,7 @@ impl Allocations {
     /// The allocation of `employee`.
     pub fn of(
         &mut self,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         org: &Id,
         employee: Ref<EmployeeKind>,
     ) -> Result<&Allocation> {
@@ -411,7 +572,11 @@ impl Allocations {
     }
 
     /// What the posted act `act` takes of its performer's advances.
-    pub fn act(&mut self, ctx: &dyn engine::PostingReads, act: &Document) -> Result<Taken> {
+    pub fn act(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::PostingReads,
+        act: &Document,
+    ) -> Result<Taken> {
         let Some(emp) = act_employee(act)? else {
             return Ok(Taken::default());
         };
@@ -420,7 +585,7 @@ impl Allocations {
 }
 
 /// What the posted act `act` takes of its performer's advances, computed for this act alone.
-pub fn taken_by(ctx: &dyn engine::BoundedReads, act: &Document) -> Result<Taken> {
+pub fn taken_by(ctx: &dyn module_sdk_ledger::BoundedReads, act: &Document) -> Result<Taken> {
     let Some(emp) = act_employee(act)? else {
         return Ok(Taken::default());
     };
@@ -455,7 +620,7 @@ pub fn contract_field() -> FieldMeta {
 /// Whether the row `row` of a payment is an advance of a fee (see the module): a row to a
 /// performer on 663 / 685 that pays no act.
 pub fn is_advance_row(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     payment: &Document,
     row: &Row,
 ) -> Result<bool> {
@@ -527,7 +692,7 @@ pub fn contract_in_force(
 /// and 5 % gives income 6 000,00, PDFO 1 080,00, levy 300,00; the case
 /// `gph-act-advance-partial-and-storno`).
 pub fn advance_taxes(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     employee: Ref<EmployeeKind>,

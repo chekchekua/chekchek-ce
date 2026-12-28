@@ -4,17 +4,26 @@
 //! with 1008. The legal operations are an accounting scenario.
 
 use crate::common::World;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// An entry `Дт dr Кт cr` of 1.00 written on a posted document `doc` behind its posting: the
 /// commit is rolled back with 1008 by the rule `code`.
 fn stray_entry_is_rolled_back(w: &mut World, doc: Id, entry: GlEntry, code: &str) {
     let d = w.t.doc(doc);
-    let rec = engine::testing::recorder(engine::typed::AnyDocRef(doc), d.org, d.moment());
+    let rec = module_sdk_ledger::testing::recorder(
+        module_sdk_ledger::typed::AnyDocRef(doc),
+        d.org,
+        d.moment(),
+    );
     let err =
         w.t.try_write(|ctx| {
             let chart = ctx.chart()?;
-            engine::testing::raw(ctx).insert_gl_entry(&rec, "primary", &entry.line(99), &chart)?;
+            module_sdk_ledger::testing::raw(ctx).insert_gl_entry(
+                &rec,
+                "primary",
+                &entry.line(99),
+                &chart,
+            )?;
             Ok(())
         })
         .unwrap_err();
@@ -102,7 +111,7 @@ fn an_incoming_tax_invoice_with_an_entry_off_its_register_is_rolled_back() {
 /// legal for a supplier registered as a VAT payer before that date.
 #[test]
 fn a_purchase_from_a_non_payer_with_vat_is_rolled_back() {
-    use engine::testing::FnDocument;
+    use module_sdk_ledger::testing::FnDocument;
     let t = crate::common::app_with("2026-03-31", |app| {
         app.document(
             FnDocument::new(
@@ -112,7 +121,7 @@ fn a_purchase_from_a_non_payer_with_vat_is_rolled_back() {
                     // (the rule finds it by the role).
                     .field(
                         FieldMeta::reference("counterparty", "Контрагент", "counterparty")
-                            .party(engine::meta::PartyMeta::default().settles())
+                            .party(module_sdk_ledger::meta::PartyMeta::default().settles())
                             .required(),
                     )
                     .field(FieldMeta::reference("contract", "Договір", "contract")),

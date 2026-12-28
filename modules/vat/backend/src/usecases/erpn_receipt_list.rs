@@ -1,18 +1,18 @@
 //! `vat.erpnReceipt.list {id}`: a document's ЄРПН receipts.
 
 use chrono::NaiveDate;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use engine::usecase::Target;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::usecase::Target;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::invoices::registers::erpn::simulator::ErpnAction;
 use crate::invoices::registers::erpn::{self, ErpnStatus};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ErpnHistoryInput {
         id: ["required", "uuid"],
@@ -29,7 +29,7 @@ pub struct ErpnReceipt {
     /// `SUBMIT`: sent for registration; `EXPLAIN`: an explanation of a suspended document;
     /// `BUYER_REGISTER`: registered by the buyer; `RECORD`: the state entered from M.E.Doc
     /// (`vat.erpn.record`).
-    #[schemars(extend("enum" = <ErpnAction as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <ErpnAction as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub action: String,
     pub status: ErpnStatus,
     pub status_label: String,
@@ -44,22 +44,23 @@ impl Query for ErpnReceiptList {
     /// baseline).
     const ACCESS: Access = Access::document(DocAction::Read, Target::Id("id"));
     const DESCRIPTION: &'static str = "Квитанції ЄРПН документа";
-    const STABILITY: engine::usecase::Stability = engine::usecase::Stability::Beta;
+    const STABILITY: module_sdk_ledger::usecase::Stability =
+        module_sdk_ledger::usecase::Stability::Beta;
     const LABELS: &'static [(&'static str, &'static str)] = super::ERPN_LABELS;
     /// No such document (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = ErpnHistoryInput;
     type Output = Vec<ErpnReceipt>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: ErpnHistoryInput,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
     ) -> Result<Vec<ErpnReceipt>> {
         ctx.document(&input.id)?;
         Ok(erpn::history(ctx, &input.id)?

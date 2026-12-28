@@ -1,7 +1,7 @@
-//! The module's parts of the demo templates (`engine::demo`): the bank and cash documents of every
-//! template, that is, the payments from customers and to suppliers, the taxes due paid to the
-//! budget (to the payees of the tax cards, the real accounts for the demo address's district,
-//! [`payees`]) and the February bank statement of `demo_trade`.
+//! The module's parts of the demo templates (`module_sdk_ledger::demo`): the bank and cash
+//! documents of every template, that is, the payments from customers and to suppliers, the taxes
+//! due paid to the budget (to the payees of the tax cards, the real accounts for the demo address's
+//! district, [`payees`]) and the February bank statement of `demo_trade`.
 
 mod fop3;
 mod it_diia;
@@ -12,12 +12,16 @@ mod trade;
 mod volume;
 
 use chrono::NaiveDate;
-use engine::demo::{Demo, DemoPart};
-use engine::kinds::{BankAccount, CashDesk};
-use engine::prelude::*;
-use engine::typed::{Body, FieldId, Kind, NumForm, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::core_catalogs::IncomeTaxBudget;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{BankAccount, CashDesk};
+use module_sdk_ledger::kinds::{Contract, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, FieldId, Kind, NumForm, Ref};
 
+use crate::documents::bank_payment::income_tax::Owed;
 use crate::documents::bank_payment::model::{
     BankPayment, BankPaymentHeader, BankPaymentOp, BankPaymentOpKind,
 };
@@ -110,9 +114,9 @@ pub(crate) fn customer_purpose(
     contract: Id,
     amount: CurAmount,
 ) -> Result<String> {
-    use engine::core_catalogs::{ContractData, ContractVatMode};
+    use module_sdk_ledger::core_catalogs::{ContractData, ContractVatMode};
     let read = demo.ctx.read();
-    let item = read.catalog_item_of(engine::kinds::Contract::CODE, &contract)?;
+    let item = read.catalog_item_of(Contract::CODE, &contract)?;
     let card = item.data_draft::<ContractData>().strict()?;
     // saturate: a contract without a number leaves it blank, and the purpose then names the
     // contract
@@ -194,7 +198,7 @@ pub(crate) fn header_of(doc: &mut Value) -> Body {
 /// Pays the taxes the other parts left due (`TaxDue`), in their order: one payment order to the
 /// budget for each (to `recipient` when the template pays its taxes to a separate budget account).
 /// With the volume on, the dues of the story and of the volume layer are paid as one payment per
-/// `(date, account, tax)` (`engine::demo::aggregate_dues`).
+/// `(date, account, tax)` (`module_sdk_ledger::demo::aggregate_dues`).
 pub(crate) fn pay_dues(demo: &mut Demo<'_, '_>, recipient: Option<Id>) -> Result<()> {
     let dues = demo.take_dues();
     pay_these(demo, dues, recipient)
@@ -203,15 +207,15 @@ pub(crate) fn pay_dues(demo: &mut Demo<'_, '_>, recipient: Option<Id>) -> Result
 /// Pays `dues` as [`pay_dues`] does.
 pub(crate) fn pay_these(
     demo: &mut Demo<'_, '_>,
-    dues: Vec<engine::demo::TaxDue>,
+    dues: Vec<TaxDue>,
     recipient: Option<Id>,
 ) -> Result<()> {
     let dues = if demo.volume().is_on() {
-        engine::demo::aggregate_dues(dues)?
+        module_sdk_ledger::demo::aggregate_dues(dues)?
     } else {
         dues
     };
-    for due in dues {
+    for due in by_income(demo, dues)? {
         // The amount in the form the part that computed it gave it (`TaxDue::amount`).
         let amount = CurAmount::uah(due.amount_value()?);
         let h = Body::new()
@@ -228,6 +232,57 @@ pub(crate) fn pay_these(
             .opt(BankRequisites::F.purpose, due.purpose)
             .opt(BankPaymentOp::F.counterparty, recipient.map(Ref::new));
         bank_payment(demo, due.date, due.account, h)?;
+    }
+    Ok(())
+}
+
+/// The dues with the ПДФО divided by the budget accounts of the income it was withheld from
+/// ([`IncomeTaxBudget`]): the payroll leaves it due as one sum.
+fn by_income(demo: &Demo<'_, '_>, dues: Vec<TaxDue>) -> Result<Vec<TaxDue>> {
+    let pdfo = demo.by_code(Tax::CODE, Tax::PDFO.code())?;
+    let mut out = Vec::new();
+    for due in dues {
+        if due.tax == pdfo {
+            divide(demo, due, &mut out)?;
+        } else {
+            out.push(due);
+        }
+    }
+    Ok(out)
+}
+
+/// Divides one due of the ПДФО. What no other income explains is of the staff: the wages, or the
+/// income of the specialists of a Дія Сіті resident.
+fn divide(demo: &Demo<'_, '_>, mut due: TaxDue, out: &mut Vec<TaxDue>) -> Result<()> {
+    let read = demo.ctx.read();
+    let staff = if read.tax_regime(&demo.org, due.date)?.is_resident() {
+        IncomeTaxBudget::DiiaCity
+    } else {
+        IncomeTaxBudget::Wages
+    };
+    let owed = Owed::on(&read, &demo.org, due.date, None)?;
+
+    let whole = due.amount_value()?;
+    let mut rest = whole;
+    for budget in IncomeTaxBudget::ALL.into_iter().filter(|b| *b != staff) {
+        let part = owed.of(budget).min_of(rest);
+        if !part.is_positive() {
+            continue;
+        }
+        rest -= part;
+        let mut other = due.clone();
+        other.tax = payees::income_tax(demo, budget)?;
+        other.amount = serde_json::to_value(part)?;
+        out.push(other);
+    }
+
+    if rest.is_positive() {
+        due.tax = payees::income_tax(demo, staff)?;
+        // The whole due keeps the amount in the form the payroll gave it.
+        if rest != whole {
+            due.amount = serde_json::to_value(rest)?;
+        }
+        out.push(due);
     }
     Ok(())
 }
@@ -251,8 +306,8 @@ pub(crate) fn pay_payable_in(
     account: Id,
     currency: kernel::Currency,
 ) -> Result<()> {
-    let doc = engine::demo::id_in(&payable["doc"])?;
-    let amount = engine::demo::amount_of(payable, "amount")?;
+    let doc = module_sdk_ledger::demo::id_in(&payable["doc"])?;
+    let amount = module_sdk_ledger::demo::amount_of(payable, "amount")?;
     let mut pay = demo.based_on(BankPayment::CODE, doc)?;
     pay["date"] = json!(date);
     // The amount in the form the part that left it gave it; the currency is the account's.
@@ -268,10 +323,10 @@ pub(crate) fn pay_payable_in(
     Ok(())
 }
 
-/// Tops up СЕА by the VAT payable the VAT part left ([`engine::demo::VatTopup`]), when there is
-/// any, from the current account.
+/// Tops up СЕА by the VAT payable the VAT part left ([`module_sdk_ledger::demo::VatTopup`]), when
+/// there is any, from the current account.
 pub(crate) fn vat_topup(demo: &mut Demo<'_, '_>, date: NaiveDate) -> Result<()> {
-    let Some(engine::demo::VatTopup { amount }) = demo.take_handover()? else {
+    let Some(module_sdk_ledger::demo::VatTopup { amount }) = demo.take_handover()? else {
         return Ok(());
     };
     if !amount.is_positive() {

@@ -1,0 +1,26 @@
+# The client part of the module `fuel`: its folders of the one client (lib/features/<x>/, test/features/<x>/) over the shell `oblik`.
+name: oblik_fuel
+description: "chekchek: клієнт модуля «Транспорт і ПММ»."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.5
+  flutter: ">=3.47.0"
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^3.5.0
+  material_ui: ^1.14.0
+  oblik:
+    path: ../../../engine/app
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

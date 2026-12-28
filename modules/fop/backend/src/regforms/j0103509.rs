@@ -8,30 +8,40 @@
 //! columns, графа 3 (ставка 3 %) and графа 4 (ставка 5 %), which the declaration computes
 //! ([`crate::domain::declaration::legal_columns`]); the print form shows their sum. The annex
 //! J0135709 (мінімальне податкове зобов'язання, row 11) is filed only by owners and tenants of
-//! agricultural land (п. 297¹ ПКУ) and is not produced.
+//! agricultural land in the declaration for the year (ст. 297-1 ПКУ): [`super::minimum_tax`].
 
-use engine::calendar::FilingPeriod;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::calendar::FilingPeriod;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::MinimumTaxYear;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::filing;
+use module_sdk_ledger::xml::forms;
+use module_sdk_ledger::xml::registry;
 
 use crate::rules::notices::FopNotice;
-use kernel::FormLine;
-use kernel::Rounding;
-use kernel::Year;
-use regforms::forms::{Dec2, Int, J0103509, J0103509Required};
-use regforms::{
+use module_sdk_ledger::kernel::FormLine;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::xml::forms::{Dec2, Int, J0103509, J0103509Required};
+use module_sdk_ledger::xml::{
     Check, DocState, FieldSpec, FillRequest, Filled, FormPackage, LineTag, TableSpec,
     TaxPeriodKind, Term,
 };
 
 use super::common::{decl_period, ensure_single_tax, filed_rows};
+use super::minimum_tax;
 use crate::documents::LEGAL_DECLARATION;
 use crate::domain::decl_period::DeclPeriod;
 use crate::domain::declaration::{COLUMN_ROWS, Columns, DeclRows, Meaning, split_columns};
 use crate::model::declaration_rows::{LEGAL_ROWS, LegalDeclarationForm, legal};
 use crate::queries::declaration::{self, Declaration, PrevSource};
+use crate::queries::minimum_tax::of_declaration;
 
 pub const FORM: &str = "J0103509";
+/// The annex of the minimum tax liability of agricultural land.
+pub const MINIMUM_TAX_ANNEX: &str = "J0135709";
 
 /// The two columns (графа 3, графа 4) of a line in the structure of the form, for the lines filed
 /// by columns ([`COLUMN_ROWS`]).
@@ -62,8 +72,7 @@ fn column_slots(f: &mut J0103509) -> [(FormLine<LegalDeclarationForm>, Slots<'_>
 fn legal_tags(line: &FormLine<LegalDeclarationForm>) -> Vec<LineTag> {
     let n = line.as_str();
     let tag = |g: &str| format!("R0{n}G{g}");
-    let by_graphs =
-        regforms::forms::fields(FORM).is_some_and(|f| f.iter().any(|d| d.tag == tag("4")));
+    let by_graphs = forms::fields(FORM).is_some_and(|f| f.iter().any(|d| d.tag == tag("4")));
     if by_graphs {
         vec![LineTag::at(tag("3"), "3"), LineTag::at(tag("4"), "4")]
     } else {
@@ -124,8 +133,8 @@ pub fn package() -> FormPackage {
             TaxPeriodKind::HalfYear,
             TaxPeriodKind::NineMonths,
             TaxPeriodKind::Year,
-        ], regforms::PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
-        .valid_from(kernel::period!(2025, 3))
+        ], PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
+        .valid_from(module_sdk_ledger::kernel::period!(2025, 3))
         // Under п. 296.3 ПКУ group 3 payers file within the deadlines of a quarterly period, for
         // the year too (пп. 49.18.2 ПКУ, the core norm `tax_filing_days_quarter`), not those of an
         // annual one.
@@ -195,7 +204,7 @@ pub fn package() -> FormPackage {
             p = p.check(Check::new(&expr, &text));
         }
     }
-    describe(p)
+    minimum_tax::blank(describe(p), MINIMUM_TAX_ANNEX, minimum_tax::Payer::Legal)
         .check(Check::new(
             "R015G3 = max(0, R014G3 - R013G3)",
             "Рядок 15 = рядок 14 − рядок 13, якщо рядок 14 > рядка 13",
@@ -214,8 +223,9 @@ pub fn form_data(
     d: &Declaration,
     req: &FillRequest,
     filed: Option<&DeclRows>,
-    self_penalty: Option<kernel::Share>,
+    self_penalty: Option<module_sdk_ledger::kernel::Share>,
     number_in_year: u32,
+    liability: Option<&MinimumTaxYear>,
 ) -> Filled {
     // «Порядковий № за рік» is numbered consecutively, from the count of declarations of any type
     // filed in the year.
@@ -227,8 +237,8 @@ pub fn form_data(
         R012G4: Dec2::from(payable.1),
     });
     // Row 4 of розд. I: the КВЕД is the main activity of the declaration (of the tax status).
-    if let Some((code, _, _)) = d.kveds.iter().find(|(_, _, m)| *m).or(d.kveds.first()) {
-        f.HKVED = Some(code.clone());
+    if let Some(k) = d.main_activity() {
+        f.HKVED = Some(k.code.clone());
     }
     for (line, (g3, g4)) in column_slots(&mut f) {
         let (a, b) = d.columns.get(&line);
@@ -287,6 +297,7 @@ pub fn form_data(
             *r25 = Some(Dec2::from((was - now).max_of(Amount::ZERO)));
         }
         f.HZYP = Some(Int::from(d.year));
+        f.HNUM_U = req.corrected_number();
         match d.period {
             DeclPeriod::Q1 => f.H1KVP = true,
             DeclPeriod::H1 => f.HHYP = true,
@@ -294,7 +305,9 @@ pub fn form_data(
             DeclPeriod::Year => f.HYP = true,
         }
     }
-    let mut filled = Filled::new(f);
+    let annex = minimum_tax::attached(liability).map(minimum_tax::legal);
+    f.HD1 = annex.is_some();
+    let mut filled = annex.into_iter().fold(Filled::new(f), Filled::annex);
     for n in warnings {
         filled = filled.notice(n);
     }
@@ -331,12 +344,12 @@ fn columns_mismatch(d: &Declaration, columns: &Columns) -> Result<Vec<String>> {
 /// «Порядковий № за рік» (HNY). The form says: «послідовно наростаючим числом від кількості поданих
 /// відповідних декларацій будь-якого типу за рік». The number is the declarations of the year
 /// already filed, plus this one. They are the facts of the journal of submissions
-/// (`regforms::filing`): the exported files not rejected, the declarations marked filed and those
-/// filed before the start of accounting (the opening data), each document once, in any edition of
-/// the form (J0103507…J0103509). Whether the DPS counts a clarifying declaration is unverified: the
-/// form says «будь-якого типу».
+/// (`module_sdk_ledger::xml::filing`): the exported files not rejected, the declarations marked
+/// filed and those filed before the start of accounting (the opening data), each document once, in
+/// any edition of the form (J0103507…J0103509). Whether the DPS counts a clarifying declaration is
+/// unverified: the form says «будь-якого типу».
 pub(crate) fn number_in_year(ctx: &ReadCtx<'_>, form: &str, org: &Id, year: Year) -> Result<u32> {
-    let n = regforms::filing::book(ctx, org)?.filed_in_year(form, year);
+    let n = filing::book(ctx, org)?.filed_in_year(form, year);
     u32::try_from(n + 1)
         .map_err(|_| Error::internal(format!("забагато декларацій {form} за рік: {n}")))
 }
@@ -360,13 +373,16 @@ fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
     // declaration is filed; the relief of пп. 69.38 підрозд. 10 розд. XX ПКУ is taken on the same
     // date (the legislation parameter `tax_self_correction_relief`: from 01.08.2023 until martial
     // law ends).
-    let self_penalty =
-        if engine::norms::keys::TAX_SELF_CORRECTION_RELIEF.in_force(ctx, req.today)? {
-            None
-        } else {
-            Some(engine::norms::keys::TAX_SELF_CORRECTION_PENALTY_RATE.on(ctx, req.today)?)
-        };
-    let mut filled = form_data(&d, req, filed.as_ref(), self_penalty, n);
+    let self_penalty = if keys::TAX_SELF_CORRECTION_RELIEF.in_force(ctx, req.today)? {
+        None
+    } else {
+        Some(keys::TAX_SELF_CORRECTION_PENALTY_RATE.on(ctx, req.today)?)
+    };
+    let liability = of_declaration(ctx, &req.org, p, year)?;
+    let mut filled = form_data(&d, req, filed.as_ref(), self_penalty, n, liability.as_ref());
+    for n in liability.into_iter().flat_map(|l| l.notices) {
+        filled = filled.notice(n);
+    }
     let bad = columns_mismatch(&d, &d.columns)?;
     if !bad.is_empty() {
         filled = filled.error_text(format!(
@@ -381,7 +397,7 @@ fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 }
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
         super::filed_by_single_tax_payers(package()),
         fill,
     ));

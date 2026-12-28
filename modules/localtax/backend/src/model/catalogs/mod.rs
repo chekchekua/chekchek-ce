@@ -16,24 +16,28 @@ pub mod waste_kind;
 pub mod water_source;
 
 pub use crate::extensions::vehicle::{TransportTaxOnVehicle, VEHICLE};
-pub use emission_source::{EMISSION_SOURCE, EmissionSource, EmissionSourceData};
+pub use emission_source::{
+    EMISSION_SOURCE, EmissionSource, EmissionSourceData, EmissionSourceDataDraft,
+};
 pub use land_plot::{LAND_PLOT, LandPlot, LandPlotData};
 pub use luxury_car_entry::{LUXURY_ENTRY, LuxuryEntry, LuxuryEntryData};
 pub use pollutant::{POLLUTANT, Pollutant, PollutantData};
 pub use real_estate::{REAL_ESTATE, RealEstate, RealEstateData};
 pub use territorial_community::{COMMUNITY, CommunityData, TerritorialCommunity};
 pub use waste_kind::{WASTE_KIND, WasteKind, WasteKindData};
-pub use water_source::{WATER_SOURCE, WaterSource, WaterSourceData};
+pub use water_source::{WATER_SOURCE, WaterSource, WaterSourceData, WaterSourceDataDraft};
 
-use engine::app::{ItemRef, Menu};
-use engine::core_catalogs::AddressInResponses;
-use engine::prelude::*;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::core_catalogs::AddressInResponses;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::{ProfileFlag, Visibility};
 
 use super::MODULE;
 
 /// The card of a fixed asset that an object of taxation may be kept as (`mod-assets`; the base card
 /// is in the core).
-pub use engine::assets::FIXED_ASSET;
+pub use module_sdk_ledger::assets::FIXED_ASSET;
 
 /// A placement in the section of the module.
 pub(crate) fn place(section_order: u32, group: &str, label: Option<&str>) -> Placement {
@@ -48,8 +52,8 @@ pub(crate) fn place(section_order: u32, group: &str, label: Option<&str>) -> Pla
 /// assets) is in its extensions (`crate::extensions`).
 ///
 /// Each catalog is set up in one chain on its handle: the invariants of its cards on their
-/// structures (`engine::typed::CatalogInvariants`); the addresses of the objects are objects in the
-/// responses of the API (`AddressInResponses` of the core).
+/// structures (`module_sdk_ledger::typed::CatalogInvariants`); the addresses of the objects are
+/// objects in the responses of the API (`AddressInResponses` of the core).
 pub fn register(m: &mut ModuleBuilder<'_>) {
     m.catalog(land_plot::LandPlotCatalog)
         .address_in_responses()
@@ -71,20 +75,31 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<Pollutant>()
         .invariants();
     m.catalog(waste_kind::waste_kind_meta());
-    // Places the catalogs in the section of the module, because the metadata do not place the type.
-    for (item, placement) in [
-        (ItemRef::of::<LandPlot>(), place(10, "catalogs", None)),
-        (ItemRef::of::<RealEstate>(), place(20, "catalogs", None)),
-        (ItemRef::of::<WaterSource>(), place(40, "catalogs", None)),
-        (ItemRef::of::<EmissionSource>(), place(50, "catalogs", None)),
-        (
-            ItemRef::of::<TerritorialCommunity>(),
-            place(60, "catalogs", None),
-        ),
-        (ItemRef::of::<LuxuryEntry>(), place(70, "catalogs", None)),
-        (ItemRef::of::<Pollutant>(), place(80, "catalogs", None)),
-        (ItemRef::of::<WasteKind>(), place(90, "catalogs", None)),
-    ] {
-        m.menu(Menu::place(item, placement));
-    }
+    places(m);
+}
+
+/// Places the catalogs in the section of the module, because the metadata do not place the type.
+/// «Довідники» lists them by the same conditions: the returns of these taxes are filed by legal
+/// entities, while an entrepreneur of the 2nd and 3rd groups enters land for the minimum tax
+/// liability (п. 297-1.1 ПКУ).
+fn places(m: &mut ModuleBuilder<'_>) {
+    let legal = || Some(Visibility::legal_entity());
+    let with_land = Visibility::flag(ProfileFlag::SingleTax1).not();
+
+    catalog::<LandPlot>(m, 10, Some(with_land));
+    catalog::<RealEstate>(m, 20, None);
+    catalog::<TerritorialCommunity>(m, 60, None);
+
+    catalog::<WaterSource>(m, 40, legal());
+    catalog::<EmissionSource>(m, 50, legal());
+    catalog::<LuxuryEntry>(m, 70, legal());
+    catalog::<Pollutant>(m, 80, legal());
+    catalog::<WasteKind>(m, 90, legal());
+}
+
+/// Places the list of the catalog `T` for the organizations `whom` (`None`: for everyone).
+fn catalog<T: Kind>(m: &mut ModuleBuilder<'_>, order: u32, whom: Option<Visibility>) {
+    let mut placement = place(order, "catalogs", None);
+    placement.visible = whom;
+    m.menu(Menu::place(ItemRef::of::<T>(), placement));
 }

@@ -2,7 +2,7 @@
 
 pub mod agent_stock_balance;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the report.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

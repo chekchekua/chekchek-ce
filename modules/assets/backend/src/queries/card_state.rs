@@ -2,7 +2,7 @@
 //! cost, the accumulated depreciation and the carrying amount in accounting and tax accounting, and
 //! the estimates of the card.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -11,9 +11,10 @@ use crate::domain::accrual::months_used;
 use crate::domain::method::Method;
 use crate::model::groups;
 use crate::model::policy::AssetsPolicy;
+use crate::queries::acceleration::with_tax_terms_in_use;
 
 /// The status of an asset on a day ([`CardState::status`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum AssetStatus {
     #[value(code = "IN_USE", label = "В експлуатації")]
     InUse,
@@ -26,6 +27,13 @@ pub enum AssetStatus {
     NotCommissioned,
 }
 
+/// The day an asset was put into use, by which its terms are read; one not in use yet is shown as
+/// if it were put into use on `date`.
+pub(crate) fn put_in_or(usage: &state::Usage, date: Date) -> Date {
+    // saturate: an asset not in use yet has the terms of the date of the state
+    usage.commissioned_on.unwrap_or(date)
+}
+
 /// The state of an asset at the end of a day (`assets.card.get`).
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +44,7 @@ pub struct CardState {
     pub asset_name: String,
     pub inventory_number: String,
     /// In use, held for sale (П(С)БО 27), disposed or not commissioned yet.
-    #[schemars(extend("enum" = <AssetStatus as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <AssetStatus as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub status: &'static str,
     #[serde(rename = "status$")]
     pub status_label: &'static str,
@@ -60,7 +68,7 @@ pub struct CardState {
     /// `method`, `usefulLife` and `residualValue` mean nothing, and `method$` says how the cost is
     /// written off: by the method of the accounting policy (111, 112) or «Не амортизується» (101).
     pub estimates: bool,
-    #[schemars(extend("enum" = <Method as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <Method as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub method: &'static str,
     #[serde(rename = "method$")]
     pub method_label: &'static str,
@@ -89,7 +97,7 @@ pub struct CardTax {
     pub group: &'static str,
     #[serde(rename = "group$")]
     pub group_label: &'static str,
-    #[schemars(extend("enum" = <Method as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <Method as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub method: &'static str,
     #[serde(rename = "method$")]
     pub method_label: &'static str,
@@ -108,7 +116,7 @@ pub struct CardTax {
 /// card, the movements of the asset by its key and the balances of its accounts by the first
 /// subconto from the folds of the ledger.
 pub fn card_state(
-    read: &dyn engine::InteractiveReads,
+    read: &dyn module_sdk_ledger::InteractiveReads,
     asset: &Id,
     date: Option<Date>,
 ) -> Result<CardState> {
@@ -130,14 +138,14 @@ pub fn card_state(
         .map(|d| months_used(d, Period::of(date)))
         // saturate: a card not in use has no months of use
         .unwrap_or(0);
+    let put_in = put_in_or(&usage, date);
     // The method the card shows (`DepreciationFields::mnma_method`) is that of the policy on the
     // day of the commissioning or, for an asset not in use yet, on the date of the state.
     let estimates = groups::has_accounting_estimates(card.account.code());
     let method_label = if estimates {
         card.method.label()
     } else if card.class.one_off {
-        // saturate: an asset not in use yet shows the policy on the date of the state
-        AssetsPolicy::for_org(read, &org, usage.commissioned_on.unwrap_or(date))?
+        AssetsPolicy::for_org(read, &org, put_in)?
             .mnma_method
             .label()
     } else {
@@ -145,6 +153,7 @@ pub fn card_state(
     };
     // The cost address in effect on the date.
     let expense = card.for_period(Period::of(date)).expense;
+    let tax = with_tax_terms_in_use(read, &org, card.clone(), put_in, date)?;
     Ok(CardState {
         asset: card.id.id(),
         asset_name: card.name.clone(),
@@ -164,7 +173,7 @@ pub fn card_state(
         tax_one_off: card.tax_one_off(),
         division: expense
             .analytics
-            .get(<engine::kinds::Division as engine::typed::Kind>::CODE),
+            .get(<module_sdk_ledger::kinds::Division as module_sdk_ledger::typed::Kind>::CODE),
         estimates,
         method: card.method.code(),
         method_label,
@@ -179,9 +188,9 @@ pub fn card_state(
         tax: CardTax {
             group: card.tax_group.code,
             group_label: card.tax_group.label,
-            method: card.tax_method.code(),
-            method_label: card.tax_method.label(),
-            useful_life: card.tax_life.get(),
+            method: tax.tax_method.code(),
+            method_label: tax.tax_method.label(),
+            useful_life: tax.tax_life.get(),
             residual_value: card.tax_residual,
             cost: b.tax_cost,
             accumulated: b.tax_accumulated,

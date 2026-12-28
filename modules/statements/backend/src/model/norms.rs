@@ -7,11 +7,11 @@
 //! answers of `statements.category.get` write them with their scale, `"350000"`, `"47.0635"`): the
 //! keys are numbers ([`Norm::number`]) whose descriptions keep the units of the norms.
 
-use engine::norms::keys::{Norm, NormFamilyKey, NotInForce, def};
-use engine::norms::{
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::norms::keys::{Norm, NormFamilyKey, NotInForce, def};
+use module_sdk_ledger::norms::{
     NUMBER as KD, NormDef, NormGroup, NormKind::Integer as KI, NormSwitch, NormUnit,
 };
-use kernel::Exact;
 
 /// A category threshold in euros (`INTEGER`; the unit is the euro). The thresholds are «не діє»
 /// before 01.01.2018: Закон № 996-XIV had no categories before the Закон від 05.10.2017
@@ -95,7 +95,7 @@ pub const INTERIM_DEADLINE_DAY: Norm<u32> = Norm::whole(def(
 pub const ANNUAL_DEADLINE: Norm<String> = Norm::code_value(def(
     "statements.annual_deadline",
     "Річна фінансова звітність мікро-, малих підприємств — не пізніше цього дня року, що настає за звітним, ММ-ДД (Порядок № 419, п. 5 абз. 1)",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ));
 /// Мікропідприємство й непідприємницьке товариство проміжної фінансової звітності не подають
@@ -114,7 +114,7 @@ pub const MICRO_INTERIM_NOT_FILED: NormSwitch = NormSwitch::new(def(
 pub const ENTERPRISE_SURVEY_DEADLINE: Norm<String, NotInForce> = Norm::code_value(def(
     "statements.enterprise_survey_deadline",
     "№ 1-підприємництво (річна) — не пізніше цього дня року, що настає за звітним, ММ-ДД (бланк форми, наказ Держстату)",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ))
 .or_not_in_force();
@@ -147,7 +147,7 @@ pub fn is_eur_avg_rate_code(code: &str) -> bool {
 
 /// The module's norms in the group «Фінансова звітність» (`m.norms`: `norms.list`, the checks of
 /// `norms.versions.set`); the rates of the years are the family [`EUR_AVG_RATE`].
-pub const NORM_DEFS: &[NormDef] = &engine::norms::in_group(
+pub const NORM_DEFS: &[NormDef] = &module_sdk_ledger::norms::in_group(
     NormGroup::Statements,
     [
         CATEGORY_MICRO_ASSETS_EUR.def(),
@@ -167,9 +167,9 @@ pub const NORM_DEFS: &[NormDef] = &engine::norms::in_group(
 );
 
 /// Declares the norms of the module, the family of the rates and their built-in versions.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.norms(NORM_DEFS);
-    m.contribute::<engine::app::NormFamilies>(EUR_AVG_RATE.family(is_eur_avg_rate_code));
+    m.contribute::<module_sdk_ledger::app::NormFamilies>(EUR_AVG_RATE.family(is_eur_avg_rate_code));
     // The built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/statements.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/statements.yaml"));
 }

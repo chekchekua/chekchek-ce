@@ -19,5 +19,9 @@ module-sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+# the harness of the real engine (`module_host::testing`): only in the tests
+module-host = { workspace = true, features = ["test-stubs"] }
+
 [lints]
 workspace = true

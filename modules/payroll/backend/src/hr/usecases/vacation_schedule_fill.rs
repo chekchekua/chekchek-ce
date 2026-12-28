@@ -2,10 +2,10 @@
 //! adds one row per employee working in the year, with the unused balance on 1 January plus the
 //! year's entitlement; with `includeRights` (default true) it also adds the additional kinds.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::hr::documents::vacation_schedule::{FILL, VACATION_SCHEDULE, fill};
 
@@ -68,7 +68,7 @@ impl Query for VacationScheduleFill {
             }
             fill(ctx, &mut doc, include)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }

@@ -3,7 +3,7 @@
 
 Переміщення, списання, інвентаризація, собівартість
 
-[← Зміст](README.md). Методів: 4; типів документів: 8; звітів: 3. Для агента те саме дає `api.module {code: "inventory"}`.
+[← Зміст](README.md). Методів: 6; типів документів: 15; звітів: 5. Для агента те саме дає `api.module {code: "inventory"}`.
 
 ## Типи документів
 
@@ -12,11 +12,18 @@
 | `doc:inventory.stock_transfer` | Переміщення товарів | так |  |
 | `doc:inventory.stock_writeoff` | Списання товарів | так |  |
 | `doc:inventory.free_receipt` | Безоплатне отримання запасів | так |  |
+| `doc:inventory.free_receipt_return` | Повернення безоплатно отриманих запасів | так |  |
 | `doc:inventory.free_transfer` | Безоплатна передача запасів | так |  |
+| `doc:inventory.free_transfer_return` | Повернення безоплатно переданих запасів | так |  |
 | `doc:inventory.stock_surplus` | Оприбуткування лишків | так |  |
-| `doc:inventory.count` | Інвентаризація товарів | ні | `inventory.count.fill` |
+| `doc:inventory.count` | Інвентаризація товарів | ні | `inventory.count.fill`, `inventory.count.refresh` |
 | `doc:inventory.regrading_offset` | Залік пересортиці | так |  |
 | `doc:inventory.writedown` | Уцінка запасів до чистої вартості реалізації | так | `inventory.writedown.fill` |
+| `doc:inventory.kit_assembly` | Комплектація | так |  |
+| `doc:inventory.kit_disassembly` | Розукомплектування | так |  |
+| `doc:inventory.low_value_handover` | Передача МШП в експлуатацію | так |  |
+| `doc:inventory.low_value_transfer` | Переміщення МШП в експлуатації | так | `inventory.lowValue.fill` |
+| `doc:inventory.low_value_disposal` | Списання МШП з експлуатації | так | `inventory.lowValue.fill` |
 
 ## Довідники
 
@@ -31,12 +38,16 @@
 | `report:inventory.stock_balance` | Залишки товарів |
 | `report:inventory.stock_card` | Картка складського обліку |
 | `report:inventory.writedowns` | Уцінка запасів до чистої вартості реалізації |
+| `report:inventory.low_value_statement` | Відомість МШП в експлуатації |
+| `report:inventory.low_value_card` | Картка обліку МШП в експлуатації |
 
 ## Методи
 
 - [`inventory.costing.check`](#inventorycostingcheck) — Перевірка: собівартість, розрахована під час проведення, проти повного перерахунку
 - [`inventory.costing.recalculate`](#inventorycostingrecalculate) — Повний перерахунок собівартості організації з дати (типово — з першого відкритого дня)
 - [`inventory.count.fill`](#inventorycountfill) — Рядки інвентаризації з облікових залишків складу, без запису
+- [`inventory.count.refresh`](#inventorycountrefresh) — Облікова кількість рядків інвентаризації за поточним обліком, без запису
+- [`inventory.lowValue.fill`](#inventorylowvaluefill) — Предмети, які відповідальна особа має в експлуатації на дату документа, без запису
 - [`inventory.writedown.fill`](#inventorywritedownfill) — Рядки уцінки запасів з товарів із залишком на складі, без запису
 
 ### inventory.costing.check
@@ -126,6 +137,56 @@
 Помилки з випадків:
 
 - `1001` «Оберіть склад, щоб заповнити інвентаризацію» — Сценарій «Інвентаризація — нестача на винну особу (947, 375 / 716) і лишок (719) на підставі», крок 1
+
+### inventory.count.refresh
+
+Облікова кількість рядків інвентаризації за поточним обліком, без запису
+
+> Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `inventory.count`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `doc` | `DocumentInput` | так | Документ | `["required",{"nested_object":{"id":"uuid","type":["required","string"],"org":["r…` |
+
+Результат: `Document`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Інвентаризацію оновлено після надходження заднім числом: облік 15 кг, нестача 1 кг списується на підставі; ще одна зміна обліку — попередження закриття», крок 6):
+
+```json
+{"doc":{"id":"$count","type":"inventory.count","org":"$org","number":"ІН-000001","date":"2026-03-31","seq":2,"status":"DRAFT","deletionMark":false,"version":1,"basedOn":null,"comment":"","header":{"warehouse":"$wh","warehouse$":"Основний склад","responsible$role":"MATERIALLY_RESPONSIBLE","responsible$role$":"Матеріально відповідальна особа"},"tables":{"goods":[{"item":"$sugar","actualQty":"14.000"…
+→ {"id":"$count","type":"inventory.count","org":"$org","number":"ІН-000001","date":"2026-03-31","seq":2,"status":"DRAFT","deletionMark":false,"version":1,"basedOn":null,"comment":"","header":{"warehouse":"$wh","warehouse$":"Основний склад","responsible$role":"MATERIALLY_RESPONSIBLE","responsible$role$":"Матеріально відповідальна особа"},"tables":{"goods":[{"item":"$sugar","actualQty":"14.000","bookQty":"15.000","bookAmount":"160.00","price":"10.6667","diffQty":"-1.000","diffAmount":"-10.67","item$":"Цукор"}],"commission":[]},"totals":{"bookAmount":"160.00","shortageAmount":"10.67","surplusAmount…
+```
+
+### inventory.lowValue.fill
+
+Предмети, які відповідальна особа має в експлуатації на дату документа, без запису
+
+> Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `inventory.low_value_transfer`, `inventory.low_value_disposal`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `doc` | `DocumentInput` | так | Документ | `["required",{"nested_object":{"id":"uuid","type":["required","string"],"org":["r…` |
+
+Результат: `Document`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «МШП в експлуатації: 5 халатів передано Коваль (Дт 93 Кт 22 1 500,00), 2 переміщено Іванову, 1 списано — у відомості 2 і 2, проводки лише при передачі», крок 7):
+
+```json
+{"doc":{"id":"$back","type":"inventory.low_value_transfer","org":"$org","number":"МП-000002","date":"2026-11-30","seq":5,"status":"DRAFT","deletionMark":false,"version":1,"basedOn":null,"comment":"","header":{"responsibleFrom":"$ivanov","divisionFrom":"$sales","responsibleTo":"$koval","divisionTo":"$sales","derivedValues":{"divisionFrom":"$sales"},"responsibleFrom$":"Іванов Петро Ілліч","divisionF…
+→ {"id":"$back","type":"inventory.low_value_transfer","org":"$org","number":"МП-000002","date":"2026-11-30","seq":5,"status":"DRAFT","deletionMark":false,"version":1,"basedOn":null,"comment":"","header":{"responsibleFrom":"$ivanov","divisionFrom":"$sales","responsibleTo":"$koval","divisionTo":"$sales","derivedValues":{"divisionFrom":"$sales"},"responsibleFrom$":"Іванов Петро Ілліч","divisionFrom$":"Відділ продажу","responsibleTo$":"Коваль Ольга Сергіївна","divisionTo$":"Відділ продажу","responsibleFrom$role":null,"responsibleFrom$role$":null,"responsibleTo$role":null,"responsibleTo$role$":null},…
+```
 
 ### inventory.writedown.fill
 

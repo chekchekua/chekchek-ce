@@ -2,7 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/modules/active_modules.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'report_list_page/report_list_page.dart';
 import 'report_slots.dart';
 import 'report_viewer_page/report_viewer_page.dart';

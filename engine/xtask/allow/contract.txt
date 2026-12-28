@@ -1,0 +1,15 @@
+# Allowlist of `cargo xtask check-deps`, check `contract` (engine/xtask/README.md).
+# A ledger module reaches the program only through its contract, module-sdk and module-sdk-ledger.
+# Keys: `dep <crate> <dependency>` a dependency of any kind on engine, kernel, print, regforms,
+# rusqlite, store; `path <file>` the paths of these crates in a file of the module, its tests
+# included, count; `face <name>` a name of module-sdk-ledger without `// surface: <why>`. The list
+# only shrinks and nothing raises it: a new module has none of them. Fail outright: `version
+# <name>` — the surface changed without its version, SURFACE.txt (cargo xtask contract --write)
+# or its line of module-sdk/CHANGELOG.md; `sdk <module>` — a module.toml without the version of
+# the contract the module is written on, or with one the contract does not meet.
+#
+# Ratchet: the accepted violations of today. Entries may only be removed or their counts
+# lowered: a violation that is not listed fails, and so does an entry that no longer
+# occurs or whose count changed. Rewrite from the tree (keeps the reasons):
+# cargo xtask check-deps --write-allowlists
+# Line: <key> [count]  [# reason]

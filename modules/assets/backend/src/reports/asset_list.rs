@@ -5,22 +5,22 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::{Account, FieldSet, Ref, ReportParams, ReportRow, ReportRowValues};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::{Division, Employee, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, FieldSet, Ref, ReportParams, ReportRow, ReportRowValues};
 use serde::Serialize;
 
 use super::asset_card::ASSET_CARD;
 use super::depreciation_sheet::DEPRECIATION_SHEET;
-use super::{account_label, add, put_amounts, read_params, year_start};
+use super::{DrillPeriod, account_label, add_all, put_amounts, read_params, year_start};
 use crate::domain::accrual::Balances;
 use crate::model::accounts::HELD_ACCOUNT;
 use crate::model::{AssetCard, CATALOG};
 use crate::queries::capital_waiting;
-use crate::queries::state::{self, Standing};
+use crate::queries::location::{Location, location};
+use crate::queries::state::{self, Standing, Usage};
 use crate::review::NOT_COMMISSIONED_DAYS;
 
 /// Code of the report.
@@ -61,7 +61,20 @@ pub struct ListParams {
         hint = "Наприклад, 10 — усі основні засоби; порожньо — усі необоротні активи",
         meta = asset_accounts
     )]
+    // not-a-cost-address: the account the assets are carried on, a filter of the report
     pub account: Option<Account>,
+    #[field(
+        label = "Підрозділ",
+        hint = "Активи, що перебувають у підрозділі на дату звіту"
+    )]
+    pub division: Option<Ref<Division>>,
+    /// Whoever the assets are recorded for, a dismissed employee too: the report shows what they
+    /// still have.
+    #[field(
+        label = "Матеріально відповідальна особа",
+        hint = "Активи, за які особа відповідає на дату звіту"
+    )]
+    pub responsible: Option<Ref<Employee>>,
     #[field(
         label = "Лише не введені в експлуатацію довше, ніж задано в налаштуваннях",
         hint = "Капітальні інвестиції на 152, 153, 154 довше, ніж «Не введено в експлуатацію: днів на капітальних інвестиціях» у налаштуваннях програми, — ті самі об'єкти, що показник «Не введено в експлуатацію»"
@@ -77,6 +90,10 @@ pub struct ListRow {
     pub name: String,
     #[column(label = "Інв. №")]
     pub inventory_number: String,
+    #[column(label = "Підрозділ")]
+    pub division: String,
+    #[column(label = "Відповідальна особа")]
+    pub responsible_name: String,
     #[column(label = "Введено в експлуатацію")]
     pub commissioned_on: Date,
     #[column(label = "Метод амортизації")]
@@ -97,14 +114,6 @@ pub struct ListRow {
     pub tax_book_value: Amount,
 }
 
-/// The parameters of the drill to «Картка рахунку»: the account and the asset as its first
-/// subconto.
-#[derive(Serialize)]
-struct AccountCardDrill<'a> {
-    account: &'a str,
-    sub1: Ref<FixedAsset>,
-}
-
 /// The parameters of the drill to «Картка необоротного активу» (`AssetCardParams`): the asset
 /// on the date of the list.
 #[derive(Serialize)]
@@ -120,14 +129,203 @@ struct SheetDrill {
     asset: Ref<FixedAsset>,
 }
 
+/// A recognized asset on the date of the list.
 struct ListLine {
+    /// The account the asset is shown under.
     group: String,
     card: AssetCard,
-    usage: state::Usage,
-    b: Balances,
-    commissioned: bool,
-    /// Held for sale (П(С)БО 27): shown under 286 at its carrying amount.
-    held: bool,
+    usage: Usage,
+    balances: Balances,
+    shown: Shown,
+    /// Where the asset is and who is responsible for it.
+    place: Location,
+}
+
+/// How the asset is recognized: [`Standing`] without the assets that are gone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Held for sale (П(С)БО 27): under 286 at its carrying amount.
+    Held,
+    Commissioned,
+    /// Not commissioned yet: under its account of capital investments.
+    Capital,
+}
+
+/// The amounts of a row by the name of the column.
+type Amounts = BTreeMap<&'static str, Amount>;
+
+impl ListLine {
+    /// The asset of `card`; `None` if nothing of it is on the balance sheet.
+    fn read(
+        ctx: &ReadCtx<'_>,
+        org: &Id,
+        card: AssetCard,
+        at: MomentBound,
+    ) -> Result<Option<ListLine>> {
+        let balances = state::balances(ctx, org, &card, at)?;
+        let usage = state::usage(ctx, org, card.id, at)?;
+        let shown = match state::standing(&usage, &balances) {
+            Standing::Held => Shown::Held,
+            Standing::Commissioned => Shown::Commissioned,
+            Standing::Capital => Shown::Capital,
+            Standing::Gone => return Ok(None),
+        };
+        let group = match shown {
+            Shown::Held => HELD_ACCOUNT.code(),
+            Shown::Commissioned => card.account.code(),
+            Shown::Capital => card.class.capital_account.code(),
+        }
+        .to_string();
+        let place = location(ctx, org, card.id, at)?;
+        Ok(Some(ListLine {
+            group,
+            card,
+            usage,
+            balances,
+            shown,
+            place,
+        }))
+    }
+
+    fn amounts(&self) -> Amounts {
+        let c = ListRow::F;
+        let b = &self.balances;
+        let cost = match self.shown {
+            Shown::Held => b.held_for_sale,
+            Shown::Commissioned => b.cost,
+            Shown::Capital => b.capital,
+        };
+        [
+            (c.cost.name(), cost),
+            (c.depreciation.name(), b.accumulated),
+            (c.book_value.name(), cost - b.accumulated),
+            (c.tax_cost.name(), b.tax_cost),
+            (c.tax_depreciation.name(), b.tax_accumulated),
+            (c.tax_book_value.name(), b.tax_book_value()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// The cells of the use of the asset: since when and how it is depreciated.
+    fn put_use(&self, mut row: ReportRow) -> ReportRow {
+        let c = ListRow::F;
+        if self.shown == Shown::Capital {
+            return row;
+        }
+        if let Some(on) = self.usage.commissioned_on {
+            row = row.cell(c.commissioned_on.name(), on);
+        }
+        if self.shown == Shown::Held {
+            row.cell(
+                c.method.name(),
+                "Не амортизується (утримується для продажу)",
+            )
+        } else if self.card.class.one_off {
+            row.cell(c.method.name(), "Одноразово при введенні / вибутті")
+        } else {
+            row.cell(c.method.name(), self.card.method.label())
+                .cell(c.useful_life.name(), self.card.life)
+        }
+    }
+
+    /// The row of the asset with its drills. The name of an object leads to the object itself (its
+    /// «Картка необоротного активу» on the date of the list), never to a document that holds several
+    /// objects; the date of commissioning leads to its document.
+    fn row(&self, ctx: &ReadCtx<'_>, amounts: &Amounts, period: DrillPeriod) -> Result<ReportRow> {
+        let c = ListRow::F;
+        let (card, usage) = (&self.card, &self.usage);
+        let row = self.put_use(
+            ReportRow::new(1)
+                .cell(c.name.name(), &card.name)
+                .cell(c.inventory_number.name(), card.inventory_number.trim())
+                .cell(c.division.name(), self.place.division_name(ctx)?)
+                .cell(c.responsible_name.name(), self.place.responsible_name(ctx)?),
+        );
+
+        let wear = card.class.depreciation_account.code();
+        let row = put_amounts(row, amounts)
+            .drill(
+                c.cost.name(),
+                period.account_card(&self.group, Some(card.id))?,
+            )
+            .drill(
+                c.depreciation.name(),
+                period.account_card(wear, Some(card.id))?,
+            )
+            .drill(
+                c.tax_depreciation.name(),
+                period.report(DEPRECIATION_SHEET, SheetDrill { asset: card.id })?,
+            )
+            .drill(
+                c.name.name(),
+                Drill::report(
+                    ASSET_CARD,
+                    serde_json::to_value(CardDrill {
+                        org: period.org,
+                        asset: card.id,
+                        date: period.to,
+                    })?,
+                ),
+            );
+
+        Ok(match (usage.commissioned_by, usage.commissioned_on) {
+            (Some(doc), Some(_)) => row.drill(c.commissioned_on.name(), Drill::document(doc)),
+            (Some(_), None) | (None, _) => row,
+        })
+    }
+}
+
+/// The assets of the list in its order: by the account, the inventory number and the name.
+fn lines_of(ctx: &ReadCtx<'_>, p: &ListParams) -> Result<Vec<ListLine>> {
+    let (org, at) = (p.org.id(), MomentBound::end_of_day(p.date));
+    // «Лише не введені в експлуатацію довше, ніж задано в налаштуваннях» shows the objects of the
+    // signal «Не введено в експлуатацію» on the date of the list, chosen by the same rule.
+    let waiting: Option<Vec<Ref<FixedAsset>>> = if p.not_commissioned_only {
+        let days = NOT_COMMISSIONED_DAYS.get(ctx)?;
+        let waiting = capital_waiting::waiting(ctx, &org, p.date, days)?;
+        Some(waiting.into_iter().map(|w| w.asset).collect())
+    } else {
+        None
+    };
+
+    let mut lines = Vec::new();
+    for item in ctx.catalog_items(CATALOG, Some(&org))? {
+        // The error names a card that cannot be read: a list without the asset would give a wrong
+        // total.
+        let card = AssetCard::parse(&item)?;
+        if waiting
+            .as_ref()
+            .is_some_and(|only| !only.contains(&card.id))
+        {
+            continue;
+        }
+        lines.extend(ListLine::read(ctx, &org, card, at)?);
+    }
+    if let Some(account) = &p.account {
+        lines.retain(|l| l.group.starts_with(account.code()));
+    }
+    lines.retain(|l| {
+        (p.division.is_none() || l.place.division == p.division)
+            && (p.responsible.is_none() || l.place.responsible == p.responsible)
+    });
+    lines.sort_by_cached_key(|l| {
+        (
+            l.group.clone(),
+            l.card.inventory_number.clone(),
+            module_sdk_ledger::catalog::uk_sort_key(&l.card.name),
+        )
+    });
+    Ok(lines)
+}
+
+fn group_label(ctx: &ReadCtx<'_>, account: &str) -> Result<String> {
+    let label = account_label(ctx, account)?;
+    Ok(if account.starts_with(acc::CAPITAL_INVESTMENTS.code()) {
+        format!("{label} (не введені в експлуатацію)")
+    } else {
+        label
+    })
 }
 
 impl Report for AssetList {
@@ -138,212 +336,39 @@ impl Report for AssetList {
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: ListParams = read_params(params)?;
-        let (org, date) = (p.org.id(), p.date);
-        let filter = p.account.map(|a| a.code().to_string());
-        let at = MomentBound::end_of_day(date);
-        let from = year_start(date);
-        // «Лише не введені в експлуатацію довше, ніж задано в налаштуваннях» shows the objects of
-        // the signal «Не введено в експлуатацію» on the date of the list, chosen by the same rule.
-        let waiting: Option<Vec<Ref<FixedAsset>>> = if p.not_commissioned_only {
-            let days = NOT_COMMISSIONED_DAYS.get(ctx)?;
-            Some(
-                capital_waiting::waiting(ctx, &org, date, days)?
-                    .into_iter()
-                    .map(|w| w.asset)
-                    .collect(),
-            )
-        } else {
-            None
+        let period = DrillPeriod {
+            org: p.org.id(),
+            from: year_start(p.date),
+            to: p.date,
         };
-        let mut lines: Vec<ListLine> = Vec::new();
-        for item in ctx.catalog_items(CATALOG, Some(&org))? {
-            // The error names a card that cannot be read: a list without the asset would give a
-            // wrong total.
-            let card = AssetCard::parse(&item)?;
-            if let Some(only) = &waiting
-                && !only.contains(&card.id)
-            {
-                continue;
-            }
-            let b = state::balances(ctx, &org, &card, at)?;
-            let usage = state::usage(ctx, &org, card.id, at)?;
-            let standing = state::standing(&usage, &b);
-            let held = standing == Standing::Held;
-            let commissioned = standing == Standing::Commissioned;
-            if standing == Standing::Gone {
-                continue;
-            }
-            let group = if held {
-                HELD_ACCOUNT.code().to_string()
-            } else if commissioned {
-                card.account.code().to_string()
-            } else {
-                card.class.capital_account.code().to_string()
-            };
-            if let Some(f) = &filter
-                && !group.starts_with(f.as_str())
-            {
-                continue;
-            }
-            lines.push(ListLine {
-                group,
-                card,
-                usage,
-                b,
-                commissioned,
-                held,
-            });
-        }
-        lines.sort_by_cached_key(|l| {
-            (
-                l.group.clone(),
-                l.card.inventory_number.clone(),
-                engine::catalog::uk_sort_key(&l.card.name),
-            )
-        });
         let mut result = ReportResult::new(
             "Відомість необоротних активів",
-            format!("на {}", kernel::format_date_ua(date)),
+            format!("на {}", module_sdk_ledger::kernel::format_date_ua(p.date)),
             ListRow::columns(),
         );
-        let c = ListRow::F;
-        let mut grand: BTreeMap<&'static str, Amount> = BTreeMap::new();
-        let mut i = 0;
-        while i < lines.len() {
-            let group = lines[i].group.clone();
-            let mut group_totals: BTreeMap<&'static str, Amount> = BTreeMap::new();
-            let mut children = Vec::new();
-            while i < lines.len() && lines[i].group == group {
-                let l = &lines[i];
-                let cost = if l.held {
-                    l.b.held_for_sale
-                } else if l.commissioned {
-                    l.b.cost
-                } else {
-                    l.b.capital
-                };
-                let values: BTreeMap<&'static str, Amount> = [
-                    (c.cost.name(), cost),
-                    (c.depreciation.name(), l.b.accumulated),
-                    (c.book_value.name(), cost - l.b.accumulated),
-                    (c.tax_cost.name(), l.b.tax_cost),
-                    (c.tax_depreciation.name(), l.b.tax_accumulated),
-                    (c.tax_book_value.name(), l.b.tax_book_value()),
-                ]
-                .into_iter()
-                .collect();
-                for (k, v) in &values {
-                    add(&mut group_totals, k, *v);
-                }
-                let mut row = ReportRow::new(1)
-                    .cell(c.name.name(), &l.card.name)
-                    .cell(c.inventory_number.name(), l.card.inventory_number.trim());
-                if l.held {
-                    if let Some(d) = l.usage.commissioned_on {
-                        row = row.cell(c.commissioned_on.name(), d);
-                    }
-                    row = row.cell(
-                        c.method.name(),
-                        "Не амортизується (утримується для продажу)",
-                    );
-                } else if l.commissioned {
-                    if let Some(d) = l.usage.commissioned_on {
-                        row = row.cell(c.commissioned_on.name(), d);
-                    }
-                    if l.card.class.one_off {
-                        row = row.cell(c.method.name(), "Одноразово при введенні / вибутті");
-                    } else {
-                        row = row
-                            .cell(c.method.name(), l.card.method.label())
-                            .cell(c.useful_life.name(), l.card.life);
-                    }
-                }
-                row = put_amounts(row, &values);
-                let card_drill = |account: &str| {
-                    Drill::report(
-                        "account_card",
-                        std_params(
-                            &org,
-                            from,
-                            date,
-                            serde_json::to_value(AccountCardDrill {
-                                account,
-                                sub1: l.card.id,
-                            })
-                            // saturate: a structure of ids, dates and texts always serializes
-                            .unwrap_or_default(),
-                        ),
-                    )
-                };
-                row = row.drill(
-                    c.cost.name(),
-                    card_drill(if l.held {
-                        HELD_ACCOUNT.code()
-                    } else if l.commissioned {
-                        l.card.account.code()
-                    } else {
-                        l.card.class.capital_account.code()
-                    }),
-                );
-                row = row.drill(
-                    c.depreciation.name(),
-                    card_drill(l.card.class.depreciation_account.code()),
-                );
-                let sheet = Drill::report(
-                    DEPRECIATION_SHEET,
-                    std_params(
-                        &org,
-                        from,
-                        date,
-                        // saturate: a structure of ids, dates and texts always serializes
-                        serde_json::to_value(SheetDrill { asset: l.card.id }).unwrap_or_default(),
-                    ),
-                );
-                row = row.drill(c.tax_depreciation.name(), sheet);
-                // The name of an object leads to the object itself (its «Картка необоротного
-                // активу» on the date of the list), never to a document that holds several objects;
-                // the date of commissioning leads to its document.
-                row = row.drill(
-                    c.name.name(),
-                    Drill::report(
-                        ASSET_CARD,
-                        serde_json::to_value(CardDrill {
-                            org,
-                            asset: l.card.id,
-                            date,
-                        })?,
-                    ),
-                );
-                if let Some(doc) = l.usage.commissioned_by
-                    && l.usage.commissioned_on.is_some()
-                {
-                    row = row.drill(c.commissioned_on.name(), Drill::document(doc));
-                }
-                children.push(row);
-                i += 1;
+
+        let mut grand = Amounts::new();
+        for group in lines_of(ctx, &p)?.chunk_by(|a, b| a.group == b.group) {
+            let mut totals = Amounts::new();
+            let mut children = Vec::with_capacity(group.len());
+            for line in group {
+                let amounts = line.amounts();
+                add_all(&mut totals, &amounts);
+                children.push(line.row(ctx, &amounts, period)?);
             }
-            for (k, v) in &group_totals {
-                add(&mut grand, k, *v);
-            }
-            let label = if group.starts_with(acc::CAPITAL_INVESTMENTS.code()) {
-                format!(
-                    "{} (не введені в експлуатацію)",
-                    account_label(ctx, &group)?
-                )
-            } else {
-                account_label(ctx, &group)?
-            };
-            let mut g = put_amounts(
+            add_all(&mut grand, &totals);
+
+            let mut row = put_amounts(
                 ReportRow::new(0)
                     .style(RowStyle::Group)
-                    .cell(c.name.name(), label),
-                &group_totals,
+                    .cell(ListRow::F.name.name(), group_label(ctx, &group[0].group)?),
+                &totals,
             );
-            g.children = children;
-            result.rows.push(g);
+            row.children = children;
+            result.rows.push(row);
         }
-        for (k, v) in &grand {
-            result.totals.put(k, *v);
+        for (column, total) in &grand {
+            result.totals.put(column, *total);
         }
         Ok(result)
     }

@@ -1,12 +1,14 @@
-//! [`StoreReceipt`]: goods received into a store at sale prices by one document, either «Передача товарів у магазин» or a supplier's receipt straight into the store through the port `engine::stock::RetailPricing`.
+//! [`StoreReceipt`]: goods received into a store at sale prices by one document, either «Передача
+//! товарів у магазин» or a supplier's receipt straight into the store through the port
+//! `module_sdk_ledger::stock::RetailPricing`.
 
 use std::collections::HashMap;
 
-use engine::acc;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::stock::ShopLine;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::ShopLine;
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::documents::common::{rate_before, s282, s285, scope_of};
 use crate::domain::balance::Balance;

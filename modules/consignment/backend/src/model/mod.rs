@@ -8,15 +8,15 @@ pub mod roles;
 /// Re-exports the module's contract card fields (`crate::extensions::contract`) here as well.
 pub use crate::extensions::contract;
 
-use engine::EnumValue;
-use engine::acc;
-use engine::acc::ChartAccount;
-use engine::accounts::ChartPatch;
-use engine::core_catalogs::Predefined;
-use engine::kinds::{Contract, Counterparty, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::settlements::{ContractKindDecl, ContractKinds, Side};
-use engine::typed::{FieldEnum, Kind};
+use module_sdk_ledger::EnumValue;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::acc::ChartAccount;
+use module_sdk_ledger::accounts::ChartPatch;
+use module_sdk_ledger::core_catalogs::Predefined;
+use module_sdk_ledger::kinds::{Contract, Counterparty, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{ContractKindDecl, ContractKinds, Side};
+use module_sdk_ledger::typed::{FieldEnum, Kind};
 
 /// Code of the module.
 pub const MODULE: &str = "consignment";
@@ -28,6 +28,10 @@ pub const SECTION: &str = "inventory";
 pub const COMMISSION_AGENT: &str = "COMMISSION_AGENT";
 /// `contract.kind` «З переробником»: we owe the processor for its services (631 / 371).
 pub const PROCESSOR: &str = "PROCESSOR";
+
+/// `contract.kind` «З комітентом»: we are the commission agent, and we owe the committent the
+/// proceeds of its goods less our fee (685).
+pub const COMMITTENT: &str = "COMMITTENT";
 
 /// The accounts of inventories held by an agent: 283 «Товари на комісії» and 206 «Матеріали,
 /// передані в переробку» (Інструкція № 291, субрах. 283, 206). Both have the same analytics (item,
@@ -112,7 +116,7 @@ impl AgentKind {
 /// manifest). A ФОП of the 1st group or a services company does not see «З комісіонером» and «З
 /// переробником» on a contract card.
 pub fn offered_to() -> Visibility {
-    Visibility::flag(engine::ProfileFlag::HasConsignment)
+    Visibility::flag(module_sdk_ledger::ProfileFlag::HasConsignment)
 }
 
 /// Why the kinds are not offered (the reason of the save error).
@@ -133,8 +137,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .visible(offered_to(), HIDDEN_HINT),
         sides: vec![Side::Supplier],
     });
+    m.contribute::<ContractKinds>(ContractKindDecl {
+        value: EnumValue::new(COMMITTENT, "З комітентом")
+            .hint("Організація — комісіонер: продає товари комітента від свого імені за плату (ЦКУ ст. 1011). Товари лишаються власністю комітента й обліковуються на позабалансовому субрахунку 024 «Товари, прийняті на комісію», борг за продане — на 685, дохід від винагороди — 703")
+            .visible(offered_to(), HIDDEN_HINT),
+        sides: vec![Side::Supplier],
+    });
     for kind in AgentKind::ALL {
-        m.contribute::<engine::app::ChartPatches>(ChartPatch::add_subconto(
+        m.contribute::<module_sdk_ledger::app::ChartPatches>(ChartPatch::add_subconto(
             kind.account().code(),
             <Contract as Kind>::CODE,
         ));

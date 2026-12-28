@@ -36,14 +36,41 @@
 //! непогашеним»). Money that does not say what it pays (blank) belongs to the balance of the
 //! contract: it settles every debt and is offset by every supply. That payment was the first event
 //! of the supply it covers, so no second tax invoice arises (п. 187.1 ПКУ).
+//!
+//! **The money of returned goods credited as an advance** ([`credited_to`]) is no longer a payment of
+//! the invoice of the returned supply: nothing is left to supply under it, and the crediting names
+//! no invoice (п. 187.1 «а», 192.1 ПКУ). It moves like a payment without an invoice, or like a
+//! payment of the invoice that the return names in [`CREDIT_INVOICE_FIELD`].
+//!
+//! **The money of returned goods not credited** above the debt of its deal is owed on the deals the
+//! returned supply was recorded on ([`cover::KeyedCover::give_back_parts`]): the payment and the
+//! supply decide the deal, and the return follows them.
+//!
+//! **Our payments to a supplier** follow the same table by «Рахунок постачальника»
+//! ([`Cap::SupplierInvoiceForPayment`], the field [`SUPPLIER_INVOICE_FIELD`] of a payment or the
+//! base «на підставі»): a payment directed to an invoice is the payment (the advance) of that
+//! invoice and does not settle an earlier debt of the contract, so the first event of the tax credit
+//! (п. 198.2 ПКУ) is the one the seller counts. A contract whose balances name no supplier's invoice
+//! is settled as a whole, whatever its documents are entered on the basis of ([`settled_key`]).
 
+use crate::accounting::fx;
+use crate::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
+use crate::accounting::vat;
+use crate::accounting::vat::cover;
+use crate::accounting::vat::liability;
+use crate::error::Error;
+use crate::meta::RelatedKind;
+use crate::platform::document::party;
+use crate::platform::ledger::attrs;
+use crate::registers::Exclude;
 use std::collections::BTreeMap;
 
-use crate::kinds::{Contract, Counterparty};
+use crate::kinds::Counterparty;
 use crate::typed::{AnyDocRef, Ref};
 
 use kernel::{Amount, CurAmount, Currency, Id, MomentBound};
 
+use super::queries::SettlementKey;
 use super::register::SettlementRecord;
 use super::service::{Balance, LedgerParts};
 use super::{REGISTER, Side};
@@ -53,6 +80,9 @@ use crate::error::Result;
 use crate::fields::Fields;
 use crate::platform::document::{Document, MovementSet};
 use crate::registers::{RegMovement, ResValue};
+
+mod returned;
+use returned::{ReturnedMoney, credited_payments, unmark_credit};
 
 /// The name of the dimension «Рахунок на оплату» of `settlements` (and of `vat_events`).
 pub fn dim() -> &'static str {
@@ -64,6 +94,29 @@ const BASIS_DEPTH: usize = 3;
 
 /// The header field «Рахунок на оплату» of the money documents.
 const INVOICE_FIELD: &str = "invoice";
+
+/// The header field «Рахунок постачальника» of the payments of money.
+pub const SUPPLIER_INVOICE_FIELD: &str = "supplierInvoice";
+
+/// The header field «Зарахувати за рахунком» of a return of goods whose money is credited as an
+/// advance: the invoice of the supplies that the money pays for.
+pub const CREDIT_INVOICE_FIELD: &str = "creditInvoice";
+
+/// The capability of the invoices for payment of a side: ours to a customer, a supplier's to us.
+fn invoice_cap(side: Side) -> Cap {
+    match side {
+        Side::Customer => Cap::InvoiceForPayment,
+        Side::Supplier => Cap::SupplierInvoiceForPayment,
+    }
+}
+
+/// The header field of a money document with the invoice of a side.
+fn invoice_field(side: Side) -> &'static str {
+    match side {
+        Side::Customer => INVOICE_FIELD,
+        Side::Supplier => SUPPLIER_INVOICE_FIELD,
+    }
+}
 
 /// What deal of a buyer a document settles ([`invoice_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,13 +165,23 @@ pub fn invoice_key(
     doc: &Document,
     counterparty: Ref<Counterparty>,
 ) -> Result<DealKey> {
+    invoice_key_of(reads, doc, Side::Customer, counterparty)
+}
+
+/// [`invoice_key`] of the settlements of `side`: for a supplier, by «Рахунок постачальника».
+pub fn invoice_key_of(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    side: Side,
+    counterparty: Ref<Counterparty>,
+) -> Result<DealKey> {
     // Look for the invoice that the document names, or that a document in its short chain of bases
     // names (a return on the basis of a sale on the basis of the invoice; a refund on the basis of
     // a demand on the basis of a payment for it). A base that only fills in details says nothing
     // about the deal (a debt offset on the basis of a sale settles the balance of the contract), so
     // its chain is not followed.
     let deal_basis = |d: &Document| d.based_on.filter(|_| basis_sets_deal(reads.app(), d));
-    let mut named = own_invoice(reads, doc, deal_basis(doc))?;
+    let mut named = own_invoice(reads, doc, side, deal_basis(doc))?;
     let mut basis = deal_basis(doc);
     for _ in 0..BASIS_DEPTH {
         if named.is_some() {
@@ -130,7 +193,7 @@ pub fn invoice_key(
         let Some(b) = reads.document_opt(&id)? else {
             break;
         };
-        named = own_invoice(reads, &b, deal_basis(&b))?;
+        named = own_invoice(reads, &b, side, deal_basis(&b))?;
         basis = deal_basis(&b);
     }
     Ok(match named {
@@ -140,6 +203,33 @@ pub fn invoice_key(
         Some(_) | None if deal_basis(doc).is_some() => DealKey::Unassigned,
         Some(_) | None => DealKey::Contract,
     })
+}
+
+/// The deal to which `doc`, a return of goods marked [`cover::CREDIT_AS_ADVANCE`], credits the money
+/// paid for the returned goods: the invoice it names ([`CREDIT_INVOICE_FIELD`]), or the contract
+/// when it names none. `None` for any other document; its money stays with its own deal.
+pub fn credited_to(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    side: Side,
+    counterparty: Ref<Counterparty>,
+) -> Result<Option<DealKey>> {
+    if !reads
+        .app()
+        .document_has(&doc.doc_type, Cap::SupplyReturn(side))
+        || !doc.header.flag_of(
+            cover::CREDIT_AS_ADVANCE,
+            "Оплату повернутого товару зараховано в аванс",
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(match doc.header.get_id(CREDIT_INVOICE_FIELD)? {
+        Some(id) if is_invoice(reads, &id, side)? && invoice_of(reads, &id, counterparty)? => {
+            DealKey::Invoice(id)
+        }
+        Some(_) | None => DealKey::Contract,
+    }))
 }
 
 /// Returns whether the base «на підставі» of `doc` sets the deal the document settles
@@ -161,7 +251,7 @@ pub fn basis_deal_check(view: &crate::app::BuildView<'_>, errors: &mut Vec<Strin
     let fills = Cap::Basis(BasisDeal::Fills);
     for meta in view.document_metas() {
         let keyed = meta.related.iter().any(|r| {
-            r.kind == crate::meta::RelatedKind::Register
+            r.kind == RelatedKind::Register
                 && r.code
                     .as_deref()
                     .is_some_and(|c| KEYED_REGISTERS.contains(&c))
@@ -195,23 +285,110 @@ pub fn basis_deal_check(view: &crate::app::BuildView<'_>, errors: &mut Vec<Strin
 fn own_invoice(
     reads: &dyn crate::posting::BoundedReads,
     doc: &Document,
+    side: Side,
     basis: Option<Id>,
 ) -> Result<Option<Id>> {
     // A malformed value is an error; the field is also validated by its own type.
-    let field = doc.header.get_id(INVOICE_FIELD)?;
+    let field = doc.header.get_id(invoice_field(side))?;
     for id in field.into_iter().chain(basis) {
-        if is_invoice(reads, &id)? {
+        if is_invoice(reads, &id, side)? {
             return Ok(Some(id));
         }
     }
     Ok(None)
 }
 
-/// Whether `id` is a document with the capability of an invoice for payment.
-fn is_invoice(reads: &dyn crate::posting::BoundedReads, id: &Id) -> Result<bool> {
+/// Whether `id` is an invoice for payment of `side`.
+fn is_invoice(reads: &dyn crate::posting::BoundedReads, id: &Id, side: Side) -> Result<bool> {
     Ok(reads
         .document_type_of(id)?
-        .is_some_and(|t| reads.app().document_has(&t, Cap::InvoiceForPayment)))
+        .is_some_and(|t| reads.app().document_has(&t, invoice_cap(side))))
+}
+
+/// Whether the settlements of `side` of an organization can be kept by an invoice. A buyer's always
+/// can. A supplier's cannot while the base has no supplier's invoice: no document names one, no
+/// balance is kept by one, and every document settles the contract as a whole ([`settled_key`]), so
+/// the posting does not read the balances of the contract by invoice.
+pub(super) fn kept_by_invoice(
+    reads: &dyn crate::posting::BoundedReads,
+    org: &Id,
+    side: Side,
+) -> Result<bool> {
+    match side {
+        Side::Customer => Ok(true),
+        Side::Supplier => {
+            let ctx = crate::posting::bounded_read_ctx(reads);
+            for doc_type in reads.app().documents_with(invoice_cap(side)) {
+                if ctx.has_document_of_type(&doc_type, org)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// The key that `doc` settles of the deal `key`, whose balances before it are `balances`.
+///
+/// On the supplier's side a document that names no invoice settles the contract as a whole while no
+/// balance is kept by an invoice: the settlements of a contract without supplier's invoices are
+/// those of the contract, whatever its documents are entered on the basis of.
+pub(super) fn settled_key(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    key: SettlementKey,
+    balances: &KeyedBalances,
+) -> Result<DealKey> {
+    Ok(
+        match (
+            key.side,
+            invoice_key_of(reads, doc, key.side, key.counterparty)?,
+        ) {
+            (Side::Supplier, DealKey::Unassigned) if balances.is_plain() => DealKey::Contract,
+            (_, deal) => deal,
+        },
+    )
+}
+
+/// The deal by invoice that `doc` settles of the deal `key` with the balances of the contract at `at`
+/// without the document itself; `None` when it settles the contract as a whole. The balances by
+/// invoice are read only for a document that may settle one of them.
+pub fn settled_deal(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    key: SettlementKey,
+    at: MomentBound,
+) -> Result<Option<(DealKey, KeyedBalances)>> {
+    if !kept_by_invoice(reads, &doc.org, key.side)?
+        || invoice_key_of(reads, doc, key.side, key.counterparty)? == DealKey::Contract
+    {
+        return Ok(None);
+    }
+    let own = Some(AnyDocRef(doc.id));
+    let balances = KeyedBalances::read(reads, &doc.org, key, at, own)?;
+    Ok(match settled_key(reads, doc, key, &balances)? {
+        DealKey::Contract => None,
+        deal @ (DealKey::Unassigned | DealKey::Invoice(_)) => Some((deal, balances)),
+    })
+}
+
+/// The deal that `doc` settles of the deal `key`, with the balances of the contract by invoice at
+/// `at` without the document itself; `None` when the settlements of the side are not kept by an
+/// invoice at all. A document that names no invoice ([`DealKey::Contract`]) settles the balances of every deal, each
+/// with its own VAT ([`KeyedBalances::settled_vat`]).
+pub fn settled_balances(
+    reads: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    key: SettlementKey,
+    at: MomentBound,
+) -> Result<Option<(DealKey, KeyedBalances)>> {
+    if !kept_by_invoice(reads, &doc.org, key.side)? {
+        return Ok(None);
+    }
+    let own = Some(AnyDocRef(doc.id));
+    let balances = KeyedBalances::read(reads, &doc.org, key, at, own)?;
+    let deal = settled_key(reads, doc, key, &balances)?;
+    Ok(Some((deal, balances)))
 }
 
 /// The balance of one key, signed as in the register: positive for a debt, negative for an advance.
@@ -261,8 +438,7 @@ impl Part {
         if of == self.cur {
             return *self;
         }
-        let share =
-            |v: Amount| crate::accounting::vat::liability::share(v, of.amount(), self.cur.amount());
+        let share = |v: Amount| liability::share(v, of.amount(), self.cur.amount());
         Part {
             uah: share(self.uah),
             cur: of,
@@ -281,11 +457,11 @@ pub struct KeyedBalances {
 }
 
 impl KeyedBalances {
-    /// Reads the balances of `(counterparty, contract, side)` at `at`, by invoice.
+    /// Reads the balances of `key` at `at`, by invoice.
     pub fn read(
         reads: &dyn crate::posting::BoundedReads,
         org: &Id,
-        (counterparty, contract, side): (Ref<Counterparty>, Ref<Contract>, Side),
+        key: SettlementKey,
         at: MomentBound,
         own: Option<AnyDocRef>,
     ) -> Result<KeyedBalances> {
@@ -298,19 +474,13 @@ impl KeyedBalances {
                 REGISTER,
                 org,
                 at,
-                &super::queries::key(counterparty, contract, side),
+                &key.reg_key(),
                 &[dim()],
-                &crate::registers::Exclude::recorder(doc.id()),
+                &Exclude::recorder(doc.id()),
             )?,
-            None => reads.key_balance(
-                REGISTER,
-                org,
-                at,
-                &super::queries::key(counterparty, contract, side),
-                &[dim()],
-            )?,
+            None => reads.key_balance(REGISTER, org, at, &key.reg_key(), &[dim()])?,
         };
-        let currency = crate::accounting::fx::contract_currency_strict(reads, contract)?;
+        let currency = fx::contract_currency_strict(reads, key.contract)?;
         let mut none = Part::zero(currency);
         let mut keyed: Vec<(Id, Part)> = Vec::new();
         for r in rows {
@@ -407,33 +577,27 @@ impl KeyedBalances {
         )
     }
 
-    /// Returns the balance of the contract: the sum of the keys, with the debts and advances of the
-    /// keys on their accounts as the register splits each key (a debt of one deal and an advance of
-    /// another stay apart, on 361 and 681).
-    pub fn contract_view(&self) -> Balance {
-        // Every part is in the currency of the contract, so the numbers add up.
-        let (mut uah, mut cur, mut vat) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
-        let (mut debt, mut advance) = ((Amount::ZERO, Amount::ZERO), (Amount::ZERO, Amount::ZERO));
-        for (_, p) in &self.keys {
-            let c = p.cur.amount();
-            (uah, cur, vat) = (uah + p.uah, cur + c, vat + p.vat);
-            if c.is_positive() || (c.is_zero() && p.uah.is_positive()) {
-                debt = (debt.0 + p.uah, debt.1 + c);
-            } else {
-                advance = (advance.0 - p.uah, advance.1 - c);
+    /// [`KeyedBalances::view`] of a return that credits the money above the debt of its deal to
+    /// `credit` ([`credited_to`]): that money settles the debts `credit` reaches, so they are a part
+    /// of the debt that the return settles.
+    pub fn view_crediting(&self, key: DealKey, credit: Option<DealKey>) -> Option<Balance> {
+        let view = self.view(key)?;
+        let (Some(credit), Some(mut ledger)) = (credit, view.ledger) else {
+            return Some(view);
+        };
+        let mut cur = ledger.debt_cur.amount();
+        for k in credit.reach(false, self.keys.iter().map(|(k, _)| *k)) {
+            let p = self.part(k);
+            if k != key.own() && p.cur.is_positive() {
+                ledger.debt_uah += p.uah;
+                cur += p.cur.amount();
             }
         }
-        let in_currency = |n: Amount| CurAmount::new(n, self.currency);
-        Balance {
-            ledger: Some(LedgerParts {
-                debt_uah: debt.0,
-                debt_cur: in_currency(debt.1),
-                advance_uah: advance.0,
-                advance_cur: in_currency(advance.1),
-            }),
-            ..Balance::of_register(uah, in_currency(cur))
-        }
-        .with_vat(vat)
+        ledger.debt_cur = CurAmount::new(cur, self.currency);
+        Some(Balance {
+            ledger: Some(ledger),
+            ..view
+        })
     }
 
     /// The register balance of the contract as a whole: the sum of the keys, without its parts in the
@@ -448,6 +612,31 @@ impl KeyedBalances {
         Balance::of_register(uah, CurAmount::new(cur, self.currency)).with_vat(vat)
     }
 
+    /// Returns the balance of the contract: the sum of the keys, with the debts and advances of the
+    /// keys on their accounts as the register splits each key (a debt of one deal and an advance of
+    /// another stay apart, on 361 and 681).
+    pub fn contract_view(&self) -> Balance {
+        let (mut debt, mut advance) = ((Amount::ZERO, Amount::ZERO), (Amount::ZERO, Amount::ZERO));
+        for (_, p) in &self.keys {
+            let c = p.cur.amount();
+            if c.is_positive() || (c.is_zero() && p.uah.is_positive()) {
+                debt = (debt.0 + p.uah, debt.1 + c);
+            } else {
+                advance = (advance.0 - p.uah, advance.1 - c);
+            }
+        }
+        let in_currency = |n: Amount| CurAmount::new(n, self.currency);
+        Balance {
+            ledger: Some(LedgerParts {
+                debt_uah: debt.0,
+                debt_cur: in_currency(debt.1),
+                advance_uah: advance.0,
+                advance_cur: in_currency(advance.1),
+            }),
+            ..self.register()
+        }
+    }
+
     /// The balance that a document of the deal `key` settles, with its parts in the ledger. A deal
     /// with an advance takes from the advance account no more than lies there
     /// ([`Balance::held_in`]); a document of [`DealKey::Contract`] settles the contract as a whole
@@ -458,13 +647,29 @@ impl KeyedBalances {
         key: DealKey,
         whole: impl FnOnce(Balance) -> Result<Balance>,
     ) -> Result<Balance> {
-        match self.view(key) {
+        self.settled_crediting(key, None, whole)
+    }
+
+    /// [`KeyedBalances::settled`] of a return that credits its money to `credit`
+    /// ([`KeyedBalances::view_crediting`]).
+    pub fn settled_crediting(
+        &self,
+        key: DealKey,
+        credit: Option<DealKey>,
+        whole: impl FnOnce(Balance) -> Result<Balance>,
+    ) -> Result<Balance> {
+        match self.view_crediting(key, credit) {
             Some(deal) if deal.ledger_split_cur().1.is_positive() => {
                 Ok(deal.held_in(&whole(self.register())?))
             }
             Some(deal) => Ok(deal),
             None => whole(self.register()),
         }
+    }
+
+    /// The deals of the balances that a supply of the deal `key` settles, in the order it takes them.
+    pub(crate) fn reached(&self, key: DealKey) -> Vec<Option<Id>> {
+        key.reach(true, self.keys.iter().map(|(k, _)| *k))
     }
 
     /// Returns the advance that a supply of the invoice `key` takes and its VAT (positive): the
@@ -505,17 +710,38 @@ impl KeyedBalances {
     /// the register; see the module documentation): what it settles of each key, with the rest on
     /// its own key. The balances change by these parts.
     pub fn allocate(&mut self, key: DealKey, m: Part) -> Result<Vec<(Option<Id>, Part)>> {
+        self.allocate_returned(key, &ReturnedMoney::default(), m)
+    }
+
+    /// [`KeyedBalances::allocate`] of a return whose money above the debt of its deal goes where
+    /// `money` tells: credited, it settles the debts that the credit reaches, and the rest is its
+    /// advance; otherwise it is owed on the deals of the returned supply.
+    fn allocate_returned(
+        &mut self,
+        key: DealKey,
+        money: &ReturnedMoney,
+        m: Part,
+    ) -> Result<Vec<(Option<Id>, Part)>> {
         let currency = self.currency;
         // The movement must be in the currency of the contract.
         if m.cur.currency() != currency {
-            return Err(crate::error::Error::internal(format!(
+            return Err(Error::internal(format!(
                 "рух розрахунків у {} за договором у {currency}",
                 m.cur.currency()
             )));
         }
         let up = m.cur.is_positive() || (m.cur.is_zero() && m.uah.is_positive());
         // These are the keys whose opposite balance the movement settles, in order.
-        let order = key.reach(up, self.keys.iter().map(|(k, _)| *k));
+        let mut order = key.reach(up, self.keys.iter().map(|(k, _)| *k));
+        let mut rest_on = key.own();
+        if let Some(credit) = money.credit.filter(|_| !up) {
+            for k in credit.reach(false, self.keys.iter().map(|(k, _)| *k)) {
+                if !order.contains(&k) {
+                    order.push(k);
+                }
+            }
+            rest_on = credit.own();
+        }
         let mut rest = m;
         let mut out: Vec<(Option<Id>, Part)> = Vec::new();
         for k in order {
@@ -556,8 +782,8 @@ impl KeyedBalances {
                 vat: rest.vat - part.vat,
             };
         }
-        if !rest.is_zero() {
-            push(&mut out, key.own(), rest)?;
+        for (k, part) in money.on_supply(rest_on, m.cur, rest)? {
+            push(&mut out, k, part)?;
         }
         for (k, p) in &out {
             self.add(*k, *p)?;
@@ -565,20 +791,18 @@ impl KeyedBalances {
         Ok(out)
     }
 
-    /// Moves the balances by the stored movements `ms` of a document on the key `(counterparty,
-    /// contract, side)` (the calculator `settlement_split` follows the documents of a key so).
+    /// Moves the balances by the stored movements `ms` of a document on `key` (the calculator `settlement_split` follows the documents of a key so).
     pub fn absorb(
         &mut self,
         ms: &[crate::registers::StoredMovement],
-        (counterparty, contract, side): (Ref<Counterparty>, Ref<Contract>, Side),
+        key: SettlementKey,
     ) -> Result<()> {
-        let (counterparty, contract) = (&counterparty.id(), &contract.id());
         let f = SettlementRecord::F;
         for m in ms {
             if m.register != REGISTER
-                || m.row.dim(f.side.name()) != Some(side.code())
-                || m.row.ref_id(f.counterparty)? != Some(*counterparty)
-                || m.row.ref_id(f.contract)? != Some(*contract)
+                || m.row.dim(f.side.name()) != Some(key.side.code())
+                || m.row.ref_id(f.counterparty)? != Some(key.counterparty.id())
+                || m.row.ref_id(f.contract)? != Some(key.contract.id())
             {
                 continue;
             }
@@ -618,8 +842,50 @@ fn push(out: &mut Vec<(Option<Id>, Part)>, key: Option<Id>, p: Part) -> Result<(
     Ok(())
 }
 
-/// The posting stage that puts the invoice on a document's settlements with buyers and on their
-/// first-event records (`vat_events` of `OUT`, [`KeyedBalances::allocate`]): it splits the
+/// The deal of a movement of the settlements (`None` for another movement, or one that names no
+/// counterparty or no contract).
+fn deal_of_settlement(m: &RegMovement) -> Result<Option<SettlementKey>> {
+    let f = SettlementRecord::F;
+    if m.register != REGISTER {
+        return Ok(None);
+    }
+    let Some(side) = dim_of(m, f.side.name()).and_then(Side::parse) else {
+        return Ok(None);
+    };
+    deal_in_dims(m, side, f.counterparty.name(), f.contract.name())
+}
+
+/// The deal of a first-event record (`vat_events`): of a buyer for `OUT`, of a supplier for `IN`.
+fn deal_of_event(m: &RegMovement) -> Result<Option<SettlementKey>> {
+    let e = VatEventRecord::F;
+    if m.register != vat::VAT_EVENTS {
+        return Ok(None);
+    }
+    let side = match dim_of(m, e.direction.name()) {
+        Some(d) if d == vat::OUT || d == vat::IN => cover::side_of(d),
+        Some(_) | None => return Ok(None),
+    };
+    deal_in_dims(m, side, e.counterparty.name(), e.contract.name())
+}
+
+fn deal_in_dims(
+    m: &RegMovement,
+    side: Side,
+    counterparty: &str,
+    contract: &str,
+) -> Result<Option<SettlementKey>> {
+    Ok(match (id_of(m, counterparty)?, id_of(m, contract)?) {
+        (Some(counterparty), Some(contract)) => Some(SettlementKey {
+            counterparty: Ref::new(counterparty),
+            contract: Ref::new(contract),
+            side,
+        }),
+        (Some(_) | None, _) => None,
+    })
+}
+
+/// The posting stage that puts the invoice on a document's settlements and on their first-event
+/// records (`vat_events`, [`KeyedBalances::allocate`]): it splits the
 /// movements by the keys they settle. For a document without an invoice under a contract that keeps
 /// no balance by an invoice it changes nothing (most documents).
 pub fn key_movements(
@@ -627,133 +893,142 @@ pub fn key_movements(
     doc: &Document,
     set: &mut MovementSet,
 ) -> Result<()> {
-    let f = SettlementRecord::F;
-    let customer = Side::Customer.code();
-    let deals: Vec<(Id, Id)> = {
-        let mut v: Vec<(Id, Id)> = Vec::new();
-        for m in &set.regs {
-            if m.register == REGISTER
-                && dim_of(m, f.side.name()) == Some(customer)
-                && let (Some(cp), Some(c)) = (
-                    id_of(m, f.counterparty.name())?,
-                    id_of(m, f.contract.name())?,
-                )
-                && !v.contains(&(cp, c))
-            {
-                v.push((cp, c));
-            }
+    let mut deals: Vec<SettlementKey> = Vec::new();
+    for m in &set.regs {
+        if let Some(deal) = deal_of_settlement(m)?
+            && !deals.contains(&deal)
+        {
+            deals.push(deal);
         }
-        v
-    };
+    }
     // Some deals get a first event from the document while their settlements do not move (a refund
     // of an overpayment kept on 685, a crediting by a payment agent); their events follow the
     // covers of the keys too.
-    let e = crate::accounting::registers::vat_events::VatEventRecord::F;
-    let mut bare: Vec<(Id, Id)> = Vec::new();
+    let mut bare: Vec<SettlementKey> = Vec::new();
     for m in &set.regs {
-        if m.register == crate::accounting::vat::VAT_EVENTS
-            && dim_of(m, e.direction.name()) == Some(crate::accounting::vat::OUT)
-            && let (Some(cp), Some(c)) = (
-                id_of(m, e.counterparty.name())?,
-                id_of(m, e.contract.name())?,
-            )
-            && !deals.contains(&(cp, c))
-            && !bare.contains(&(cp, c))
+        if let Some(deal) = deal_of_event(m)?
+            && !deals.contains(&deal)
+            && !bare.contains(&deal)
         {
-            bare.push((cp, c));
+            bare.push(deal);
         }
     }
-    for (cp, contract) in bare {
-        let key = invoice_key(reads, doc, Ref::new(cp))?;
-        key_cover_events(reads, doc, set, (&cp, &contract), key)?;
+
+    for side in [Side::Customer, Side::Supplier] {
+        let named = deals.iter().chain(&bare).any(|d| d.side == side);
+        if named && !kept_by_invoice(reads, &doc.org, side)? {
+            deals.retain(|d| d.side != side);
+            bare.retain(|d| d.side != side);
+        }
     }
-    for (cp, contract) in deals {
-        let key = invoice_key(reads, doc, Ref::new(cp))?;
+
+    for deal in bare {
+        let key = invoice_key_of(reads, doc, deal.side, deal.counterparty)?;
+        key_cover_events(reads, doc, set, deal, key)?;
+    }
+    for deal in deals {
         let mut balances = KeyedBalances::read(
             reads,
             &doc.org,
-            (Ref::new(cp), Ref::new(contract), Side::Customer),
+            deal,
             MomentBound::Before(doc.moment()),
             Some(AnyDocRef(doc.id)),
         )?;
-        if key == DealKey::Contract && balances.is_plain() {
+        let key = settled_key(reads, doc, deal, &balances)?;
+        let credit = credited_to(reads, doc, deal.side, deal.counterparty)?;
+        let plain = key == DealKey::Contract
+            && balances.is_plain()
+            && !matches!(credit, Some(DealKey::Invoice(_)));
+        // The settled balances of the contract may be plain while its first event is kept by an
+        // invoice, and a return of goods follows the first event.
+        if plain
+            && !reads
+                .app()
+                .document_has(&doc.doc_type, Cap::SupplyReturn(deal.side))
+        {
+            continue;
+        }
+        key_cover_events(reads, doc, set, deal, key)?;
+        let money = ReturnedMoney::of(&set.regs, deal, credit)?;
+        if plain && !money.is_by_invoice() {
             continue;
         }
         let mut regs: Vec<RegMovement> = Vec::with_capacity(set.regs.len());
         for m in std::mem::take(&mut set.regs) {
-            let ours = m.register == REGISTER
-                && dim_of(&m, f.side.name()) == Some(customer)
-                && id_of(&m, f.counterparty.name())? == Some(cp)
-                && id_of(&m, f.contract.name())? == Some(contract);
-            if !ours {
+            if deal_of_settlement(&m)? == Some(deal) {
+                regs.extend(settlement_parts(&mut balances, key, &money, &m)?);
+            } else {
                 regs.push(m);
-                continue;
-            }
-            let negative = m.sign < 0;
-            let signed = |v: Amount| if negative { -v } else { v };
-            let value = |name: &str| signed(amount_of(&m, name));
-            let moved = Part {
-                uah: value(f.amount.name()),
-                cur: CurAmount::new(value(f.cur_amount.name()), balances.currency()),
-                vat: value(f.vat_amount.name()),
-            };
-            let parts = balances.allocate(key, moved)?;
-            // The VAT of the first event the movement tells (`FIRST_EVENT_VAT`), split as its
-            // parts.
-            let told = first_event_told(&m)?;
-            let told_parts = match (told, parts.len()) {
-                (Some(v), n) if n > 1 => {
-                    let w: Vec<Amount> = parts
-                        .iter()
-                        .map(|(_, p)| p.cur.amount().abs().max_of(p.uah.abs()))
-                        .collect();
-                    Some(split_by(v, &w))
-                }
-                (Some(_) | None, _) => None,
-            };
-            for (i, (k, p)) in parts.into_iter().enumerate() {
-                let mut part = m.clone();
-                if let Some(shares) = &told_parts
-                    && let Some(serde_json::Value::Object(map)) = &mut part.attrs
-                {
-                    map.insert(
-                        super::service::FIRST_EVENT_VAT.into(),
-                        crate::platform::ledger::attrs::to_value(&super::service::FirstEventVat(
-                            shares[i],
-                        )),
-                    );
-                }
-                // Each part has the sign of the movement; a part never flips it.
-                part.values = m
-                    .values
-                    .iter()
-                    .map(|(name, v)| {
-                        let v = match v {
-                            ResValue::Amount(_) if name == f.amount.name() => {
-                                ResValue::Amount(signed(p.uah))
-                            }
-                            ResValue::Amount(_) if name == f.cur_amount.name() => {
-                                ResValue::Amount(signed(p.cur.amount()))
-                            }
-                            ResValue::Amount(_) if name == f.vat_amount.name() => {
-                                ResValue::Amount(signed(p.vat))
-                            }
-                            v @ (ResValue::Amount(_) | ResValue::Qty(_) | ResValue::Int(_)) => *v,
-                        };
-                        (name.clone(), v)
-                    })
-                    .collect();
-                set_dim(&mut part, k);
-                regs.push(part);
             }
         }
         set.regs = regs;
-        key_cover_events(reads, doc, set, (&cp, &contract), key)?;
     }
     Ok(())
 }
 
-/// Splits a document's first-event records for the buyer `deal` (`vat_events` of `OUT`) by the
+/// A movement of the buyer's settlements split by the keys that a document with the invoice `key`
+/// settles and, for a return, where its money goes (`money`).
+fn settlement_parts(
+    balances: &mut KeyedBalances,
+    key: DealKey,
+    money: &ReturnedMoney,
+    m: &RegMovement,
+) -> Result<Vec<RegMovement>> {
+    let f = SettlementRecord::F;
+    // Each part has the sign of the movement; a part never flips it.
+    let signed = |v: Amount| if m.sign < 0 { -v } else { v };
+    let value = |name: &str| signed(amount_of(m, name));
+    let moved = Part {
+        uah: value(f.amount.name()),
+        cur: CurAmount::new(value(f.cur_amount.name()), balances.currency()),
+        vat: value(f.vat_amount.name()),
+    };
+    let parts = balances.allocate_returned(key, money, moved)?;
+    let told_parts = first_event_parts(m, &parts)?;
+
+    let mut out = Vec::with_capacity(parts.len());
+    for (i, (invoice, p)) in parts.into_iter().enumerate() {
+        let mut part = m.clone();
+        if let Some(shares) = &told_parts
+            && let Some(serde_json::Value::Object(map)) = &mut part.attrs
+        {
+            map.insert(
+                super::service::FIRST_EVENT_VAT.into(),
+                attrs::to_value(&super::service::FirstEventVat(shares[i])),
+            );
+        }
+        for (name, v) in &mut part.values {
+            if !matches!(v, ResValue::Amount(_)) {
+                continue;
+            }
+            if name == f.amount.name() {
+                *v = ResValue::Amount(signed(p.uah));
+            } else if name == f.cur_amount.name() {
+                *v = ResValue::Amount(signed(p.cur.amount()));
+            } else if name == f.vat_amount.name() {
+                *v = ResValue::Amount(signed(p.vat));
+            }
+        }
+        set_dim(&mut part, invoice);
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// The VAT of the first event the movement tells ([`super::service::FIRST_EVENT_VAT`]), split as
+/// its `parts` (`None` if it tells none or is not split).
+fn first_event_parts(m: &RegMovement, parts: &[(Option<Id>, Part)]) -> Result<Option<Vec<Amount>>> {
+    let Some(told) = first_event_told(m)?.filter(|_| parts.len() > 1) else {
+        return Ok(None);
+    };
+    let weights: Vec<Amount> = parts
+        .iter()
+        .map(|(_, p)| p.cur.amount().abs().max_of(p.uah.abs()))
+        .collect();
+    Ok(Some(split_by(told, &weights)))
+}
+
+/// Splits a document's first-event records of `deal` (`vat_events`) by the
 /// first-event keys they move, under the cover rule that the postings read
 /// (`crate::accounting::vat::cover::KeyedCover`): a shipment of invoice X takes the payments of X,
 /// then the money paid without an invoice; a payment of X pays the shipments of X; a return gives
@@ -764,17 +1039,11 @@ fn key_cover_events(
     reads: &dyn PostingReads,
     doc: &Document,
     set: &mut MovementSet,
-    (cp, contract): (&Id, &Id),
+    deal: SettlementKey,
     key: DealKey,
 ) -> Result<()> {
-    use crate::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
     let e = VatEventRecord::F;
-    let ours = |m: &RegMovement| -> Result<bool> {
-        Ok(m.register == crate::accounting::vat::VAT_EVENTS
-            && dim_of(m, e.direction.name()) == Some(crate::accounting::vat::OUT)
-            && id_of(m, e.counterparty.name())? == Some(*cp)
-            && id_of(m, e.contract.name())? == Some(*contract))
-    };
+    let ours = |m: &RegMovement| -> Result<bool> { Ok(deal_of_event(m)? == Some(deal)) };
     let mut any = false;
     for m in &set.regs {
         any |= ours(m)?;
@@ -782,37 +1051,63 @@ fn key_cover_events(
     if !any {
         return Ok(());
     }
-    let mut cover = crate::accounting::vat::cover::replay(
+    let mut cover = cover::replay(
         reads,
         &doc.org,
-        crate::accounting::vat::OUT,
-        Ref::new(*cp),
-        Ref::new(*contract),
+        match deal.side {
+            Side::Customer => vat::OUT,
+            Side::Supplier => vat::IN,
+        },
+        deal.counterparty,
+        deal.contract,
         MomentBound::Before(doc.moment()),
     )?;
-    if !matches!(key, DealKey::Invoice(_)) && cover.keys.iter().all(|(k, _)| k.is_none()) {
+    let credit = credited_to(reads, doc, deal.side, deal.counterparty)?;
+    let named = |k: DealKey| matches!(k, DealKey::Invoice(_));
+    if !named(key) && !credit.is_some_and(named) && cover.keys.iter().all(|(k, _)| k.is_none()) {
         return Ok(());
     }
-    let card = reads.catalog_item_opt(cp)?;
-    let refund_first =
-        crate::accounting::vat::cover::refund_first(card.as_ref().map(|c| &c.data), doc.date)?;
+    let card = reads.catalog_item_opt(&deal.counterparty.id())?;
+    let refund_first = cover::refund_first(card.as_ref().map(|c| &c.data), doc.date)?;
     let mut regs: Vec<RegMovement> = Vec::with_capacity(set.regs.len());
     for m in std::mem::take(&mut set.regs) {
         if !ours(&m)? {
             regs.push(m);
             continue;
         }
+        // The money of returned goods that a «Ручна операція» credits names its deals itself
+        // (`docs::manual_operation::credited`).
+        if dim_of(&m, e.event.name()) == Some(VatEventKind::Payment.code())
+            && cover::credits_as_advance(m.attrs.as_ref())?
+        {
+            regs.push(m);
+            continue;
+        }
         let gross = amount_of(&m, e.amount_with_vat.name());
         let signed = if m.sign < 0 { -gross } else { gross };
+        let mut m = m;
+        let mut credited_money = Vec::new();
         let parts: Vec<(Option<Id>, Amount)> = match dim_of(&m, e.event.name())
             .and_then(VatEventKind::parse)
         {
             Some(VatEventKind::Shipment | VatEventKind::PriceIncrease) => cover.ship(key, signed),
             Some(VatEventKind::Payment | VatEventKind::AgentCredit) => cover.pay(key, signed),
             Some(VatEventKind::Return) => {
-                let credited = crate::accounting::vat::cover::credits_as_advance(m.attrs.as_ref())?;
+                let credited = cover::credits_as_advance(m.attrs.as_ref())?;
                 let parts = cover.give_back_parts(key, gross, refund_first);
-                if credited {
+                if let Some(credit) = credit.filter(|_| credited) {
+                    let freed: Vec<(Option<Id>, Amount)> = parts
+                        .iter()
+                        .map(|p| (p.0, cover.money_of_return(*p, refund_first)))
+                        .filter(|(_, a)| a.is_positive())
+                        .collect();
+                    let paid = cover.credit_return(&freed, credit);
+                    // The money that stays with its deal is told by the mark of the return itself.
+                    if by_key(&paid) != by_key(&freed) {
+                        credited_money = credited_payments(reads, doc, &m, &freed, &paid)?;
+                        unmark_credit(&mut m);
+                    }
+                } else if credited {
                     for (k, _, freed) in &parts {
                         cover.credit_key(*k, *freed);
                     }
@@ -827,18 +1122,23 @@ fn key_cover_events(
             // of the document.
             Some(_) | None => vec![(key.own(), signed)],
         };
-        let weights: BTreeMap<Option<Id>, Amount> =
-            parts.iter().fold(BTreeMap::new(), |mut acc, (k, a)| {
-                *acc.entry(*k).or_default() += a.abs();
-                acc
-            });
+        let weights = by_key(&parts);
         let mut one = MovementSet::new();
         one.regs.push(m);
-        key_events(&mut one, (cp, contract), &weights)?;
+        key_events(&mut one, deal, &weights)?;
         regs.extend(one.regs);
+        regs.extend(credited_money);
     }
     set.regs = regs;
     Ok(())
+}
+
+/// The amounts of `parts` by key.
+fn by_key(parts: &[(Option<Id>, Amount)]) -> BTreeMap<Option<Id>, Amount> {
+    parts.iter().fold(BTreeMap::new(), |mut acc, (k, a)| {
+        *acc.entry(*k).or_default() += a.abs();
+        acc
+    })
 }
 
 /// Returns whether the invoice `id` belongs to the buyer `counterparty` (its deal party).
@@ -848,10 +1148,7 @@ fn invoice_of(
     counterparty: Ref<Counterparty>,
 ) -> Result<bool> {
     Ok(match reads.document_opt(id)? {
-        Some(d) => {
-            crate::platform::document::party::deal_party_id(reads.app(), &d)?
-                == Some(counterparty.id())
-        }
+        Some(d) => party::deal_party_id(reads.app(), &d)? == Some(counterparty.id()),
         None => false,
     })
 }
@@ -862,7 +1159,7 @@ fn split_by(total: Amount, weights: &[Amount]) -> Vec<Amount> {
     let whole: Amount = weights.iter().copied().sum();
     let mut out: Vec<Amount> = weights
         .iter()
-        .map(|w| crate::accounting::vat::liability::share(total, *w, whole))
+        .map(|w| liability::share(total, *w, whole))
         .collect();
     let rest = total - out.iter().copied().sum::<Amount>();
     if let Some(last) = out.last_mut() {
@@ -873,10 +1170,7 @@ fn split_by(total: Amount, weights: &[Amount]) -> Vec<Amount> {
 
 /// The VAT of the first event a movement being built tells ([`super::service::FIRST_EVENT_VAT`]).
 fn first_event_told(m: &RegMovement) -> Result<Option<Amount>> {
-    Ok(
-        crate::platform::ledger::attrs::attr_in::<super::service::FirstEventVat>(m.attrs.as_ref())?
-            .map(|v| v.0),
-    )
+    Ok(attrs::attr_in::<super::service::FirstEventVat>(m.attrs.as_ref())?.map(|v| v.0))
 }
 
 /// An amount resource of a movement (zero when it has none).
@@ -905,9 +1199,8 @@ fn dim_of<'m>(m: &'m RegMovement, name: &str) -> Option<&'m str> {
 fn id_of(m: &RegMovement, name: &str) -> Result<Option<Id>> {
     dim_of(m, name)
         .map(|v| {
-            Id::parse(v).map_err(|e| {
-                crate::error::Error::internal(format!("вимір «{name}» руху {}: {e}", m.register))
-            })
+            Id::parse(v)
+                .map_err(|e| Error::internal(format!("вимір «{name}» руху {}: {e}", m.register)))
         })
         .transpose()
 }
@@ -920,16 +1213,14 @@ fn set_dim(m: &mut RegMovement, key: Option<Id>) {
     }
 }
 
-/// A document's first-event records for the buyer `deal` (`vat_events` of `OUT`), split in
+/// A document's first-event records of `deal` (`vat_events`), split in
 /// proportion to `weights` by the keys its settlements moved (with a single key, that key takes the
 /// event).
 fn key_events(
     set: &mut MovementSet,
-    (cp, contract): (&Id, &Id),
+    deal: SettlementKey,
     weights: &BTreeMap<Option<Id>, Amount>,
 ) -> Result<()> {
-    use crate::accounting::registers::vat_events::VatEventRecord;
-    let e = VatEventRecord::F;
     let keys: Vec<(Option<Id>, Amount)> = weights
         .iter()
         .filter(|(_, w)| w.is_positive())
@@ -941,11 +1232,7 @@ fn key_events(
     let shares: Vec<Amount> = keys.iter().map(|(_, w)| *w).collect();
     let mut regs: Vec<RegMovement> = Vec::with_capacity(set.regs.len());
     for m in std::mem::take(&mut set.regs) {
-        let ours = m.register == crate::accounting::vat::VAT_EVENTS
-            && dim_of(&m, e.direction.name()) == Some(crate::accounting::vat::OUT)
-            && id_of(&m, e.counterparty.name())? == Some(*cp)
-            && id_of(&m, e.contract.name())? == Some(*contract);
-        if !ours {
+        if deal_of_event(&m)? != Some(deal) {
             regs.push(m);
             continue;
         }
@@ -1029,6 +1316,28 @@ mod tests {
         assert_eq!(b.part(None), part("1200"));
     }
 
+    /// The balance of the contract is the sum of its keys, a debt of one deal less the advance of
+    /// another, with the VAT inside them: what the register holds without the breakdown by invoice.
+    #[test]
+    fn the_register_balance_is_the_sum_of_the_keys() {
+        let with_vat = |v: &str, vat: &str| Part {
+            vat: a(vat),
+            ..part(v)
+        };
+        let b = KeyedBalances {
+            currency: Currency::UAH,
+            keys: vec![
+                (None, with_vat("1200", "200")),
+                (Some(Id::new()), with_vat("-2400", "-400")),
+            ],
+        };
+        let register = b.register();
+        assert_eq!((register.amount, register.vat), (a("-1200"), a("-200")));
+        assert_eq!(register.cur, CurAmount::uah(a("-1200")));
+        assert_eq!(register.ledger, None);
+        assert_eq!(b.contract_view().register_only(), register);
+    }
+
     /// The debt of invoice № 2 (1 200,00 with VAT 200,00) beside an unused advance of invoice № 1
     /// (240,00 with VAT 40,00): a payment without an invoice closes the whole VAT of the debt, not
     /// the VAT of the balance of the contract, and a refund of the advance takes the VAT of the
@@ -1092,5 +1401,68 @@ mod tests {
             vec![(Some(x), part("1400")), (None, part("1000"))]
         );
         assert_eq!(b.part(Some(x)), part("900"));
+    }
+
+    proptest::proptest! {
+        /// Splitting a movement by the keys it settles loses nothing: the parts sum up to the
+        /// movement in hryvnias, in the currency and in the VAT, the balances change by exactly the
+        /// movement, and a key the movement only settles does not change its side.
+        #[test]
+        fn the_parts_of_a_movement_sum_up_to_it(
+            balances in proptest::collection::vec((-1_000_000i64..1_000_000, 0i64..100), 1..5),
+            movement in (-2_000_000i64..2_000_000, 0i64..100),
+            document in 0usize..6,
+        ) {
+            // The VAT inside an amount is up to a sixth of it (20/120, п. 194.1 ПКУ) and has its
+            // sign.
+            let part = |(uah, vat): (i64, i64)| Part {
+                uah: Amount::from_scaled(uah),
+                cur: CurAmount::uah(Amount::from_scaled(uah)),
+                vat: Amount::from_scaled(uah * vat / 600),
+            };
+            let keys: Vec<(Option<Id>, Part)> = balances
+                .iter()
+                .enumerate()
+                .map(|(i, b)| ((i > 0).then(Id::new), part(*b)))
+                .collect();
+            let key = match document {
+                0 => DealKey::Contract,
+                1 => DealKey::Unassigned,
+                n => DealKey::Invoice(keys.get(n - 1).and_then(|(k, _)| *k).unwrap_or_else(Id::new)),
+            };
+            let mut b = KeyedBalances { currency: Currency::UAH, keys };
+            let before = b.clone();
+            let m = part(movement);
+            let parts = b.allocate(key, m).unwrap();
+
+            let mut sum = Part::zero(Currency::UAH);
+            for (k, p) in &parts {
+                sum.add(*p).unwrap();
+                let mut after = before.part(*k);
+                after.add(*p).unwrap();
+                proptest::prop_assert_eq!(b.part(*k), after);
+                if *k != key.own() {
+                    let was = before.part(*k).uah;
+                    proptest::prop_assert!(
+                        after.uah.is_zero() || after.uah.is_negative() == was.is_negative()
+                    );
+                }
+            }
+            proptest::prop_assert_eq!(sum, m);
+        }
+
+        /// The shares of an amount sum up to it, whatever the rounding of each.
+        #[test]
+        fn the_shares_sum_up_to_the_amount(
+            total in -10_000_000i64..10_000_000,
+            weights in proptest::collection::vec(1i64..5_000_000, 1..8),
+        ) {
+            let weights: Vec<Amount> = weights.into_iter().map(Amount::from_scaled).collect();
+            let shares = split_by(Amount::from_scaled(total), &weights);
+            proptest::prop_assert_eq!(
+                shares.into_iter().sum::<Amount>(),
+                Amount::from_scaled(total)
+            );
+        }
     }
 }

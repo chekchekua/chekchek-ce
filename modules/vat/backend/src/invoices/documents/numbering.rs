@@ -9,7 +9,7 @@
 //! With the policy `month`, a new document gets the next number of its month.
 
 use chrono::Datelike;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::invoices::registers::erpn;
 use crate::model::policy::{Numbering, VatPolicy};
@@ -60,7 +60,7 @@ fn period_of(numbering: Numbering, date: Date) -> (Date, Date) {
             // saturate: 1 January exists in every year
             Date::from_ymd_opt(date.year(), 1, 1).unwrap_or(date),
             // saturate: 31 December exists in every year
-            kernel::dates::year_last_day(date.year()).unwrap_or(date),
+            module_sdk_ledger::kernel::dates::year_last_day(date.year()).unwrap_or(date),
         ),
     }
 }
@@ -70,7 +70,7 @@ type Numbered = (Id, String, Date, Option<i64>);
 
 /// `(id, number, date, sequential number)` of the other documents of the type in a range.
 fn others(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     from: Date,
     to: Date,
@@ -105,7 +105,7 @@ fn others(
 /// of the month + 1. Documents already sent to ЄРПН are never renumbered. It reads the documents of
 /// the month, so it runs only on saving (`DocumentType::fill_on_save`): the form of a new document
 /// shows the number once it is saved, like the number of the document itself.
-pub fn fill(ctx: &dyn engine::PostingReads, doc: &mut Document) -> Result<()> {
+pub fn fill(ctx: &dyn module_sdk_ledger::PostingReads, doc: &mut Document) -> Result<()> {
     if header_serial(doc).is_some() {
         return Ok(());
     }
@@ -130,7 +130,7 @@ pub fn fill(ctx: &dyn engine::PostingReads, doc: &mut Document) -> Result<()> {
 /// Checks of the sequential number: 1…9 999 999, unique on the date and in the numbering
 /// period (п. 6 Порядку № 1307).
 pub fn validate(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {

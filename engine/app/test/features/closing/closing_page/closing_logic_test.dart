@@ -4,12 +4,14 @@ import 'package:oblik/core/format/period.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/features/closing/closing_api.dart';
 import 'package:oblik/features/closing/closing_models.dart';
+import 'package:oblik/features/closing/closing_month_grid.dart';
 import 'package:oblik/features/closing/closing_plan.dart';
 import 'package:oblik/features/closing/closing_page/closing_page.dart';
 import 'package:oblik/features/closing/closing_routes.dart';
 import 'package:oblik/features/closing/closing_steps_view.dart';
-import 'package:oblik/features/closing/diagnostic_view.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/ui/diagnostic_view/diagnostic_view.dart';
+import 'package:oblik/core/routes.dart';
+import 'package:oblik/core/ui/ds/ds.dart';
 
 import '../../../support/fixtures.dart';
 import '../closing_fixtures.dart';
@@ -52,6 +54,52 @@ void main() {
         'Закрито 0 з 12 місяців · потребує перезакриття 12',
       );
       expect(s.lastClosed!.period, Period(2026, 2));
+    });
+
+    test('a month the program checks after its update asks for nothing', () {
+      ClosingMonth month({required bool checking}) => ClosingMonth.fromJson({
+        ...monthJson('2026-01', 'NEEDS_RECLOSE'),
+        if (checking) 'checking': true,
+      });
+      final checked = month(checking: true);
+      expect(checked.statusLabel, 'Перевіряється після оновлення');
+      expect(checked.needsReclose, isFalse);
+      expect(monthStatusTone(checked), StatusTone.neutral);
+      final stale = month(checking: false);
+      expect(stale.statusLabel, 'Потребує перезакриття');
+      expect(stale.needsReclose, isTrue);
+      expect(monthStatusTone(stale), StatusTone.warning);
+      final year = ClosingYearStatus.fromJson(2026, {
+        'months': [
+          {...monthJson('2026-01', 'NEEDS_RECLOSE'), 'checking': true},
+        ],
+        'counts': {'accounting': 1, 'checking': 1},
+      });
+      expect(
+        closedCountText(year),
+        'Закрито 0 з 1 місяця · перевіряється після оновлення 1',
+      );
+    });
+
+    test('a month left as it was closed asks for nothing and says so', () {
+      final left = ClosingMonth.fromJson({
+        ...monthJson('2026-01', 'NEEDS_RECLOSE'),
+        'left': true,
+      });
+      expect(left.statusLabel, 'Закрито за попереднім розрахунком');
+      expect(left.tileLabel, 'За попереднім розрахунком');
+      expect(left.needsReclose, isFalse);
+      expect(monthStatusTone(left), StatusTone.neutral);
+      final year = ClosingYearStatus.fromJson(2026, {
+        'months': [
+          {...monthJson('2026-01', 'NEEDS_RECLOSE'), 'left': true},
+        ],
+        'counts': {'accounting': 1, 'left': 1},
+      });
+      expect(
+        closedCountText(year),
+        'Закрито 1 з 1 місяця · з них за попереднім розрахунком 1',
+      );
     });
 
     test('months of another year in the response are ignored', () {

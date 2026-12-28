@@ -22,16 +22,17 @@ pub mod print {
 }
 
 use crate::rules::notices::InventoryNotice;
-use engine::acc;
-use engine::core_catalogs::{IncomeItem, IncomeItemData};
-use engine::document::Phase;
-use engine::kinds::{Counterparty, Item, Warehouse};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::StockMove;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{IncomeItem, IncomeItemData};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Counterparty, Item, Warehouse};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{ItemMethods, StockMove};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Ref, TableSet,
     TypedRow,
 };
@@ -39,11 +40,11 @@ use engine::typed::{
 use super::common::{GOODS_LABEL, GoodsRow, check_goods_rows, stock_item};
 use crate::model::accounts::{StockAccounts, refuse_sale_store};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Безоплатне отримання запасів».
     pub FreeReceipt = "inventory.free_receipt"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     FreeReceipt => header = FreeReceiptHeader, tables = FreeReceiptTables, totals = FreeReceiptTotals
 );
 
@@ -130,12 +131,34 @@ pub struct FreeReceiptType;
 fn income_account(
     ctx: &dyn PostingReads,
     item: Ref<IncomeItem>,
-) -> Result<Option<engine::typed::Account>> {
+) -> Result<Option<module_sdk_ledger::typed::Account>> {
     let Some(card) = ctx.catalog_item_opt(&item.id())? else {
         return Ok(None);
     };
     // A card without an account leaves 718 of the document; a malformed account is an error.
     card.data.read(IncomeItemData::F.account)
+}
+
+/// The income account of a receipt by its income item: 718 or the sub-account of it the item names
+/// (the invariants refuse another).
+fn income_of_item(
+    ctx: &dyn PostingReads,
+    item: Ref<IncomeItem>,
+) -> Result<module_sdk_ledger::typed::Account> {
+    let chart = ctx.chart()?;
+    Ok(match income_account(ctx, item)? {
+        Some(a) if chart.is_under(a.code(), acc::DONATED_CURRENT_ASSETS_INCOME.code()) => a,
+        Some(_) | None => acc::DONATED_CURRENT_ASSETS_INCOME.account(),
+    })
+}
+
+/// The income account and the income item of the posted receipt `doc`: what its return reverses.
+pub(crate) fn income_of(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+) -> Result<(module_sdk_ledger::typed::Account, Ref<IncomeItem>)> {
+    let item = FreeReceiptHeader::read(&doc.header)?.income_item;
+    Ok((income_of_item(ctx, item)?, item))
 }
 
 impl DocumentType for FreeReceiptType {
@@ -145,7 +168,7 @@ impl DocumentType for FreeReceiptType {
             "Безоплатне отримання запасів",
             "Безоплатні отримання запасів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .moves(&[StockRecord::CODE])
         .number_prefix("БО-")
         .printable()
@@ -153,7 +176,11 @@ impl DocumentType for FreeReceiptType {
         .tables_of::<FreeReceiptTables>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let l = FreeReceiptLine::F;
         let mut total = Amount::ZERO;
         let rows = doc
@@ -175,7 +202,7 @@ impl DocumentType for FreeReceiptType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -197,8 +224,8 @@ impl DocumentType for FreeReceiptType {
         // of groups 1–3, but the program does not add it to the income in the declaration. Group 4
         // pays on its land (ст. 292-1 ПКУ), so there is no income to add.
         let income_payer = match ctx.tax_profile(&doc.org, doc.date)?.tax_system {
-            engine::TaxSystem::SingleTax { group } => (1..=3).contains(&group),
-            engine::TaxSystem::General => false,
+            module_sdk_ledger::TaxSystem::SingleTax { group } => (1..=3).contains(&group),
+            module_sdk_ledger::TaxSystem::General => false,
         };
         if income_payer && !doc.rows(FreeReceiptTables::F.goods.name()).is_empty() {
             out.notice(
@@ -213,19 +240,19 @@ impl DocumentType for FreeReceiptType {
     }
 
     /// The warnings under the goods rows that cover a negative balance of their item on the
-    /// receiving warehouse (`engine::stock::negative_cover_warnings`).
+    /// receiving warehouse (`stock::negative_cover_warnings`).
     fn check_books(
         &self,
         ctx: &dyn PostingReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
-        if phase == engine::document::Phase::Commit
+        if phase == Phase::Commit
             && out.shows_warnings()
             && let Some(warehouse) = doc.header.read(FreeReceiptHeader::F.warehouse)?
         {
-            out.notices(engine::stock::negative_cover_row_warnings(
+            out.notices(module_sdk_ledger::stock::negative_cover_row_warnings(
                 ctx,
                 doc,
                 (
@@ -243,7 +270,7 @@ impl DocumentType for FreeReceiptType {
         let h = FreeReceiptHeader::read(&doc.header)?;
         let goods = FreeReceiptTables::read(&doc.tables)?.goods;
         let warehouse = h.warehouse.id();
-        let fifo = ctx.policy()?.inventory_method == InventoryMethod::Fifo;
+        let methods = ItemMethods::of(&ctx.policy()?)?;
         let content = format!(
             "Безоплатне отримання запасів {}: {}",
             doc.number,
@@ -251,14 +278,11 @@ impl DocumentType for FreeReceiptType {
         );
         let stock = StockAccounts::for_posting(ctx)?;
         let chart = ctx.chart()?;
-        // 718 or the sub-account of it the income item names (the invariants refuse another)
-        let income = match income_account(ctx, h.income_item)? {
-            Some(a) if chart.is_under(a.code(), acc::DONATED_CURRENT_ASSETS_INCOME.code()) => a,
-            Some(_) | None => acc::DONATED_CURRENT_ASSETS_INCOME.account(),
-        };
+        let income = income_of_item(ctx, h.income_item)?;
         let mut set = MovementSet::new();
         for row in goods {
             let item = row.item.id();
+            let fifo = methods.of_item(ctx.reads(), row.item)? == InventoryMethod::Fifo;
             let qty = row.qty;
             let amount = row.fair_value * qty;
             set.movement(
@@ -308,8 +332,7 @@ impl DocInvariants for FreeReceipt {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero, which the row check rejects
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         check_goods_rows(ctx, goods, (l.item, l.qty), &goods_rows, errors)?;

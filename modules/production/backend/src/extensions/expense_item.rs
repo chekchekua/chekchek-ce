@@ -16,10 +16,10 @@
 //! * НП(С)БО 16 п. 16: variable and fixed overhead;
 //! * НП(С)БО 16 п. 21–26: elements of operating costs (form 2, lines 2500–2520).
 
-use engine::extension::{Extension, Of};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables, TypedRow};
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables, TypedRow};
 
 use crate::model::articles::{Behavior, CostArticle, Element, is_module_code, typical_of};
 
@@ -64,8 +64,8 @@ pub const TYPICAL_RULE: &str = "production.typicalArticleAttr";
 
 /// Applies [`TYPICAL_RULE`] to the card field of `scope`.
 pub(crate) fn derive_typical(
-    _ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    _ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let Some(code) = scope.code.filter(|c| is_module_code(c)) else {
         return Ok(None);

@@ -5,10 +5,10 @@
 //! policy says something the program does not understand (`policy.set` rejects it, reporting every
 //! error at once, with paths `policy.cash.<name>`).
 
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
 
 /// Code of the module section of the policy.
 pub const POLICY_KEY: &str = CashPolicy::KEY;
@@ -34,7 +34,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         5,
         "exchangeDifferences",
         "Курсові різниці за монетарними статтями в іноземній валюті на дату здійснення господарської операції визначати в межах суми операції",
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "НП(С)БО 21 «Вплив змін валютних курсів»",
             "п. 8",
             2024,
@@ -55,7 +55,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         6,
         "fxInitialRecognition",
         "Операції в іноземній валюті під час первісного визнання відображати за офіційним курсом НБУ на початок дня дати операції; право відображати безготівкові операції в сумі, визначеній у документах банку, не застосовується",
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "НП(С)БО 21 «Вплив змін валютних курсів»",
             "п. 5",
             2024,
@@ -98,12 +98,14 @@ pub enum LossAccount {
 
 /// The values removed from the options of the section: a stored record reads the legal code,
 /// `policy.set` writes it with a warning.
-pub const RETIRED: &[engine::policy::RetiredValue] = &[engine::policy::RetiredValue {
-    path: "currencyPurchaseLossAccount",
-    from: "949",
-    to: "942",
-    why: "Інструкція № 291: від'ємна різниця між ціною купівлі-продажу іноземної валюти та її балансовою вартістю — субрахунок 942",
-}];
+pub const RETIRED: &[module_sdk_ledger::policy::RetiredValue] = &[
+    module_sdk_ledger::policy::RetiredValue {
+        path: "currencyPurchaseLossAccount",
+        from: "949",
+        to: "942",
+        why: "Інструкція № 291: від'ємна різниця між ціною купівлі-продажу іноземної валюти та її балансовою вартістю — субрахунок 942",
+    },
+];
 
 /// The `cash` section of the accounting policy. Every field is an option of the policy form and a
 /// clause of section 6 of the order under a permanent number ([`clauses`]). They are controls of
@@ -185,7 +187,11 @@ impl CashPolicy {
     }
 
     /// Options of an organization on a date.
-    pub fn for_org(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Self> {
+    pub fn for_org(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: Date,
+    ) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 }
@@ -193,7 +199,7 @@ impl CashPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     fn policy(section: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();
@@ -271,8 +277,8 @@ mod tests {
                     n.no,
                     matches!(
                         u,
-                        engine::policy::OptionUse::Form {
-                            class: engine::policy::OptionClass::OrgSetting,
+                        module_sdk_ledger::policy::OptionUse::Form {
+                            class: module_sdk_ledger::policy::OptionClass::OrgSetting,
                             setup: false,
                             group: false,
                             ..

@@ -15,7 +15,9 @@ import 'package:oblik/core/rpc/session_token.dart';
 import 'package:oblik/core/session.dart';
 import 'package:oblik/core/storage/key_value_store.dart';
 import 'package:oblik/features/help/help_source.dart';
-import 'package:oblik/modules.dart';
+
+import 'test_modules.dart';
+
 import 'package:oblik/shell/router.dart';
 
 import 'fake_change_feed.dart';
@@ -78,7 +80,7 @@ class TestApp {
 /// Pumps the whole application (shell + router) on a desktop-sized surface
 /// ([window], 1600×1000 by default) with [rpc] as the server. Feature tests may
 /// pass extra provider [overrides] (e.g. a fake file picker). The client
-/// modules are those of `lib/modules.dart`, as `main.dart` passes them to
+/// modules are those of `edition/client/lib/modules.dart`, as `main.dart` passes them to
 /// `runOblik`; a test of a build without some of them passes its own [modules].
 /// The provider scope is the one `runOblik` builds (`clientApp`,
 /// `bootstrap.dart`), so the test has whatever the startup gives the providers.
@@ -111,7 +113,7 @@ Future<TestApp> pumpApp(
       (_) {},
     ),
   );
-  final active = modules ?? clientModules;
+  final active = modules ?? testClientModules;
   final router = createRouter(
     initialLocation: location,
     modules: ActiveModules(active),

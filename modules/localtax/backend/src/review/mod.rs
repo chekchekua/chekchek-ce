@@ -3,13 +3,17 @@
 //! not yet paid (the calendar reconciles payments with the settlements register itself, so `DONE`
 //! is not a deadline). The previous year counts too: its debt stays overdue until paid.
 
-use engine::access::{Perm, ProcAction};
-use engine::closing::DiagnosticTable;
-use engine::prelude::*;
-use engine::review::{
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::closing::DiagnosticTable;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::DeadlineSignal;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{
     Deadline, DeadlineAction, DeadlineMeta, DeadlineSource, RemarkObject, ReviewCtx,
 };
-use kernel::trace::Unit;
+use module_sdk_ledger::sections::SectionRef;
 use serde_json::json;
 
 use crate::queries::calendar::{CommunityPart, Obligation, ObligationKind, Status, calendar};
@@ -123,7 +127,7 @@ impl DeadlineSource for LocalTaxCalendar {
         out: &mut Vec<Deadline>,
     ) -> Result<()> {
         let read = ctx.read();
-        let year = kernel::Year::of(to);
+        let year = Year::of(to);
         for y in std::iter::once(year).chain(year.prev()) {
             for o in calendar(&read, org, y)? {
                 if let Some(d) = deadline_of(&o) {
@@ -143,8 +147,8 @@ pub const DEADLINES_SIGNAL: &str = "localtax.deadlines";
 /// signal shares the source's known flaw: a legal entity's land, real estate and vehicle taxes are
 /// accrued by the month closing step, so the debt of a month that is not closed is missing from the
 /// panel after its deadline. The help says so.
-fn deadlines_signal() -> engine::review::DeadlineSignal {
-    engine::review::DeadlineSignal::new(
+fn deadlines_signal() -> module_sdk_ledger::review::DeadlineSignal {
+    DeadlineSignal::new(
         DEADLINES_SIGNAL,
         "Строки податку на майно, екологічного податку й рентної плати",
         "Декларації з податку на майно (плата за землю, податок на нерухоме майно, транспортний \
@@ -154,12 +158,9 @@ fn deadlines_signal() -> engine::review::DeadlineSignal {
          загальнодержавні податки (ПКУ пп. 9.1.5, 9.1.6, ст. 255), податок на майно — місцевий \
          (ст. 10)",
         CODE,
-        engine::platform::api::target::Target::Processor {
-            code: "localtax.calendarScreen".to_string(),
-            period: None,
-        },
+        target::processor("localtax.calendarScreen"),
     )
-    .place(engine::sections::SectionRef::own(crate::model::MODULE), 20)
+    .place(SectionRef::own(crate::model::MODULE), 20)
 }
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

@@ -2,11 +2,11 @@
 //! with the cells of days and codes.
 
 use chrono::NaiveDate;
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
-use kernel::Hours;
-use kernel::WorkingDays;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::time_sheet::cells;
@@ -29,7 +29,7 @@ pub struct WorkTimeUsageParams {
 
 /// A row of the report: an employee with the norm and the time of the posted timesheets. The
 /// hours are decimals written without trailing zeros («7.5»).
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct WorkTimeUsageRow {
     #[column(label = "Працівник")]
     pub name: String,
@@ -105,13 +105,12 @@ impl Report for WorkTimeUsage {
             .into_iter()
             .map(|id| Ok((id, Employee::load(ctx, &id)?)))
             .collect::<Result<_>>()?;
-        emps.sort_by_cached_key(|(id, e)| (engine::catalog::uk_sort_key(&e.name), *id));
+        emps.sort_by_cached_key(|(id, e)| (module_sdk_ledger::catalog::uk_sort_key(&e.name), *id));
         for (id, emp) in emps {
             let tl = Timeline::load(ctx, &org, &emp)?;
             if division.is_some()
                 && tl
-                    // saturate: a report or a read method shows a missing value as empty (0 /
-                    // blank); it writes nothing to the books
+                    // saturate: an employment without an end lasts to the end of the range
                     .terms_on(to.min(tl.employment_end(from).unwrap_or(to)))
                     .and_then(|t| t.value().division)
                     != division
@@ -123,7 +122,7 @@ impl Report for WorkTimeUsage {
             let n = schedules.norm(&cal, &emp, &tl, from, to);
             let usage = if n.hours > Hours::new(Decimal::ZERO) {
                 (t.worked_hours.value() * Decimal::from(100) / n.hours.value())
-                    .round_dp_with_strategy(1, kernel::ROUNDING)
+                    .round_dp_with_strategy(1, module_sdk_ledger::kernel::ROUNDING)
             } else {
                 Decimal::ZERO
             };

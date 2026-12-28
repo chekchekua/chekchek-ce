@@ -3,12 +3,13 @@
 //! lines as the «Виконання виробничих замовлень» report). It has no accounting substance, it is
 //! planning: the number of orders and the oldest date.
 
-use engine::Severity;
-use engine::access::Perm;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::SectionRef;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
+    ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue, target,
+};
+use module_sdk_ledger::sections::SectionRef;
 
 use crate::model::SECTION;
 use crate::reports::orders_progress::order_lines;
@@ -56,21 +57,17 @@ impl SignalSource for OverdueOrders {
             // Opens the report as of today with the filter, so it shows the same orders as the
             // count (an open order is in the report regardless of its date, so the period is the
             // current month).
-            Target::Report {
-                code: REPORT.to_string(),
-                params: Some(
-                    [
-                        (
-                            "from".to_string(),
-                            serde_json::json!(Period::of(scope.today).first_day()),
-                        ),
-                        ("to".to_string(), serde_json::json!(scope.today)),
-                        ("overdueOnly".to_string(), serde_json::json!(true)),
-                    ]
-                    .into(),
-                ),
-                run: true,
-            },
+            target::formed_report(
+                REPORT,
+                vec![
+                    (
+                        "from".to_string(),
+                        serde_json::json!(Period::of(scope.today).first_day()),
+                    ),
+                    ("to".to_string(), serde_json::json!(scope.today)),
+                    ("overdueOnly".to_string(), serde_json::json!(true)),
+                ],
+            ),
         );
         if let Some(d) = due.first() {
             v = v.date(*d).overdue(count);

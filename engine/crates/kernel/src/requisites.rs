@@ -345,6 +345,54 @@ pub fn iban_problem(iban: &str) -> Option<String> {
     })
 }
 
+/// The countries whose banks give IBANs (the register of ISO 13616, **unverified:** the date of the
+/// list): a number of an account that begins with such a code and two digits is an IBAN.
+const IBAN_COUNTRIES: &[&str] = &[
+    "AD", "AE", "AL", "AT", "AZ", "BA", "BE", "BG", "BH", "BI", "BR", "BY", "CH", "CR", "CY", "CZ",
+    "DE", "DJ", "DK", "DO", "EE", "EG", "ES", "FI", "FK", "FO", "FR", "GB", "GE", "GI", "GL", "GR",
+    "GT", "HN", "HR", "HU", "IE", "IL", "IQ", "IS", "IT", "JO", "KW", "KZ", "LB", "LC", "LI", "LT",
+    "LU", "LV", "LY", "MC", "MD", "ME", "MK", "MN", "MR", "MT", "MU", "NI", "NL", "NO", "OM", "PK",
+    "PL", "PS", "PT", "QA", "RO", "RS", "RU", "SA", "SC", "SD", "SE", "SI", "SK", "SM", "SO", "ST",
+    "SV", "TL", "TN", "TR", "UA", "VA", "VG", "XK", "YE",
+];
+
+/// The longest number of an account in a payment message (SWIFT, field 59: `34x`).
+pub const ACCOUNT_NUMBER_MAX_LEN: usize = 34;
+
+/// Describes in Ukrainian what is wrong with the number of an account at a bank of a country without
+/// IBAN; `None` when it is right or empty. The number has no common form, so only its characters and
+/// length are checked, and a number that is an IBAN is sent to the field of the IBAN.
+#[must_use]
+pub fn account_number_problem(number: &str) -> Option<String> {
+    let shown = number.trim();
+    if shown.is_empty() {
+        return None;
+    }
+    let s = normalize_iban(shown);
+    let digits = s
+        .get(2..4)
+        .is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(country) = s.get(..2).filter(|c| digits && IBAN_COUNTRIES.contains(c)) {
+        return Some(format!(
+            "«{shown}» починається з коду країни {country}, де вживають IBAN: вкажіть номер у полі «IBAN»"
+        ));
+    }
+    let len = shown.chars().count();
+    if len > ACCOUNT_NUMBER_MAX_LEN {
+        return Some(format!(
+            "Номер рахунку «{shown}» містить {}, а в платіжному повідомленні — не більше {ACCOUNT_NUMBER_MAX_LEN}",
+            signs(len)
+        ));
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '/' | '.');
+    let has_digit = shown.bytes().any(|b| b.is_ascii_digit());
+    (!has_digit || !shown.chars().all(allowed)).then(|| {
+        format!(
+            "Номер рахунку «{shown}» має складатися з цифр і латинських літер (можна пробіл, дефіс, крапку й скісну риску)"
+        )
+    })
+}
+
 /// The 6-digit МФО (bank code) of a Ukrainian IBAN: characters 5–10, when they are six digits. The
 /// text does not have to pass [`check_iban`] (a wrong check digit still names the bank). It is read
 /// by bytes and never panics: a Cyrillic «О» typed instead of a zero, or any other letter, gives
@@ -478,6 +526,29 @@ mod tests {
             check_iban("UA2132231300000260072335660AB"),
             Err(RequisiteProblem::Characters)
         );
+    }
+
+    #[test]
+    fn account_numbers_without_iban() {
+        for ok in [
+            "0071001234567",
+            "021000021 / 1234567890",
+            "6222-0202-0001-2345-678",
+            "AB1234",
+            "",
+        ] {
+            assert_eq!(account_number_problem(ok), None, "{ok}");
+        }
+        for (wrong, part) in [
+            ("DE89370400440532013000", "вживають IBAN"),
+            ("ua21 3223 1300 0002 6007 2335 6600 1", "вживають IBAN"),
+            ("рахунок 5", "латинських"),
+            ("ACCOUNT", "цифр"),
+            ("12345678901234567890123456789012345", "35 знаків"),
+        ] {
+            let text = account_number_problem(wrong).unwrap();
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[test]

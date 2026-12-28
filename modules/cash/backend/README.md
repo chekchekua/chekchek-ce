@@ -2,11 +2,11 @@
 
 Обліковий модуль. Надходження й списання коштів за банківськими рахунками й касами з розподілом оплати на погашення боргу й аванс за договором, перша подія з ПДВ за оплатою, курсова різниця погашеного валютного боргу, підзвітні особи та авансові звіти, купівля й продаж валюти, імпорт банківської виписки й вивантаження платежів у клієнт-банк, касова дисципліна й щомісячний контроль «Контроль банку і каси».
 
-Спільне належить рушію: довідники `bank_account` і `cash_desk`, регістр `cash` і нумерація касових ордерів (`engine::cash`), регістр `settlements` і розподіл оплати (`engine::settlements`), валюта (`engine::fx`), регістр підзвітних сум (`engine::accountable`).
+Спільне належить рушію: довідники `bank_account` і `cash_desk`, регістр `cash` і нумерація касових ордерів (`module_sdk_ledger::cash`), регістр `settlements` і розподіл оплати (`module_sdk_ledger::settlements`), валюта (`module_sdk_ledger::fx`), регістр підзвітних сум (`module_sdk_ledger::accountable`).
 
-- **Залежить від:** `engine`, `kernel`, `print`; від інших модулів — ні.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
 - **Точки розширення:** використовує, якщо є, `DebtSettlement` (надає `mod-finance`), `BudgetPayee` (надає `mod-localtax`), `PurchaseTaxInvoices` (надає `mod-vat`), `WagePayments` (надає `mod-payroll`); надає `AccountableDeadlines`, `InvoicePayments`, `CashOrderSeries`.
-- **Довідка:** `engine/docs/help/08-cash.md`.
+- **Довідка:** `modules/cash/docs/help/08-cash.md`.
 
 ## Що реєструє
 

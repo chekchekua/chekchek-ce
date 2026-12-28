@@ -2,7 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/format/period.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'closing_page/closing_page.dart';
 import 'cost_mapping_page/cost_mapping_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';

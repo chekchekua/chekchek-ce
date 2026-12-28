@@ -1,5 +1,5 @@
 //! The documents of past months the payroll of their month did not pay. A step of the month that
-//! pays the documents of a month — the sick leaves closed in it ([`super::sick::sick_rows_t`]), the
+//! pays the documents of a month — the sick leaves it accrues ([`super::sick::sick_rows_t`]), the
 //! maternity leaves starting in it
 //! ([`crate::payroll::documents::maternity_leave::payroll_rows_t`]), the days paid by the average
 //! and the business trips ([`crate::payroll::documents::average_payment::payroll_rows_t`]), the
@@ -26,11 +26,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::Employee;
+use crate::hr::doc_types::DISMISSAL;
 use crate::payroll::calc::salary::RowTraces;
 use crate::payroll::calc::{AccrualRow, Env, PayrollDocs, T_ACCRUALS, doc_period};
+use crate::payroll::documents::interim::{self, ADVANCE_DOC};
+use crate::payroll::documents::piece_work;
 use crate::payroll::model::catalogs::accrual_kind::AccrualKind;
 
 /// What the payroll of a month pays for past months: the months of the retro depth before it that
@@ -53,13 +56,27 @@ impl Late {
         let mut amounts: BTreeMap<(Id, Period), BTreeMap<Id, Amount>> = BTreeMap::new();
         for id in &docs.ids {
             let d = env.ctx.document(id)?;
-            let Some(dp) = doc_period(&d)? else {
-                continue;
+            let dp = match doc_period(&d)? {
+                Some(p) => p,
+                // A dismissal that pays its month: the month of its date.
+                None if d.doc_type == DISMISSAL => interim::month_of(&d),
+                None => continue,
             };
+            let first_half = d.doc_type == ADVANCE_DOC;
             for row in d.rows(T_ACCRUALS) {
                 if let Some(r) = AccrualRow::from_row(row, dp)?
                     && let Some(src) = r.source
                 {
+                    // The payroll of the month accrues such a row of the first half once more and
+                    // takes the first half away (`rows::advance_offsets`): it has not paid it.
+                    if first_half
+                        && env
+                            .kinds
+                            .get(&r.kind)
+                            .is_some_and(|k| piece_work::carries_time(k.method))
+                    {
+                        continue;
+                    }
                     paid.insert((r.employee, src, r.action, r.kind));
                     *amounts
                         .entry((r.employee, r.action))
@@ -69,6 +86,7 @@ impl Late {
                 }
             }
         }
+
         let depth = env.policy(p)?.retro_months()?;
         let months = p
             .add_months(-depth)
@@ -120,6 +138,14 @@ impl Late {
             }
         }
         Ok(false)
+    }
+
+    /// Whether a posted payroll has a row with the same employee, document and month of action, of
+    /// any kind.
+    pub(crate) fn has_document(&self, row: &AccrualRow) -> bool {
+        self.paid.iter().any(|(employee, source, action, _)| {
+            *employee == row.employee && Some(*source) == row.source && *action == row.action
+        })
     }
 
     fn sums_of(&self, employee: Id, a: Period) -> Option<&BTreeMap<Id, Amount>> {
@@ -190,14 +216,19 @@ impl Late {
                 if row.source.is_none() || self.has(env, &row)? {
                     continue;
                 }
-                row.note = format!(
-                    "{}; за {} — документ проведено після розрахунку зарплати за цей місяць",
-                    row.note,
-                    a.label_ua()
-                );
+                note_late(&mut row);
                 out.push((row, traces));
             }
         }
         Ok(out)
     }
+}
+
+/// Says on the row of a past month why it is here.
+pub(crate) fn note_late(row: &mut AccrualRow) {
+    row.note = format!(
+        "{}; за {} — документ проведено після розрахунку зарплати за цей місяць",
+        row.note,
+        row.action.label_ua()
+    );
 }

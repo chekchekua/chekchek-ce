@@ -1,26 +1,28 @@
 //! The module's sample document for the print samples (`ledgerd print-samples`, the server test
 //! `every_print_form_prints_on_the_demo_year`). The demo year buys currency and never sells it, so
 //! the application for a sale of currency has nothing to print on. On demand
-//! (`print::samples::on_demand`), the rest of the currency bought in the year is sold back in
-//! December, at a commercial rate slightly below the НБУ rate of the day. Every call goes through
-//! the RPC methods that the clients use. The server runs the builder in a savepoint that it rolls
-//! back, so the demo database is never changed.
+//! (`module_sdk_ledger::print::samples::on_demand`), the rest of the currency bought in the year is
+//! sold back in December, at a commercial rate slightly below the НБУ rate of the day. Every call
+//! goes through the RPC methods that the clients use. The server runs the builder in a savepoint
+//! that it rolls back, so the demo database is never changed.
 
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::print::samples;
 use std::collections::BTreeMap;
 
-use engine::kinds::{BankAccount, Currency};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{BankAccount, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
 use crate::documents::currency_purchase::model::{CurrencyPurchase, CurrencyPurchaseHeader};
 use crate::documents::currency_sale::model::{CurrencySale, CurrencySaleHeader};
 
-/// Builds the sample of «Продаж валюти» (for `print::samples::Samples`).
-pub(crate) fn sample() -> print::samples::SampleSet {
-    print::samples::on_demand(&[CurrencySale::CODE], |ctx, org, year| {
+/// Builds the sample of «Продаж валюти» (for `module_sdk_ledger::print::samples::Samples`).
+pub(crate) fn sample() -> module_sdk_ledger::print::samples::SampleSet {
+    samples::on_demand(&[CurrencySale::CODE], |ctx, org, year| {
         Ok(match currency_sale(ctx, org, year)? {
             Some(id) => BTreeMap::from([(CurrencySale::CODE, id)]),
             None => BTreeMap::new(),
@@ -66,7 +68,7 @@ fn reference<T>(v: &Value) -> Result<Ref<T>> {
 /// Sells back on 10 December the rest of the currency bought in the year; `None` if none was
 /// bought.
 fn currency_sale(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Option<Id>> {
-    let Some(purchase) = print::samples::first_posted(ctx, org, CurrencyPurchase::CODE)? else {
+    let Some(purchase) = samples::first_posted(ctx, org, CurrencyPurchase::CODE)? else {
         return Ok(None);
     };
     let date = Date::from_ymd_opt(year, 12, 10)
@@ -74,8 +76,8 @@ fn currency_sale(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Option<Id
     let h = &purchase["header"];
     let bought = CurrencyPurchaseHeader::F;
     let currency_account = &h[bought.currency_account.name()];
-    let account = print::samples::catalog_item(ctx, BankAccount::CODE, currency_account)?;
-    let currency = print::samples::catalog_item(ctx, Currency::CODE, &account["data"]["currency"])?;
+    let account = samples::catalog_item(ctx, BankAccount::CODE, currency_account)?;
+    let currency = samples::catalog_item(ctx, Currency::CODE, &account["data"]["currency"])?;
     let params = RatesGet {
         currency: &currency["code"],
         date,
@@ -115,5 +117,5 @@ fn currency_sale(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Option<Id
         post: true,
     };
     let saved = ctx.call_method("doc.save", serde_json::to_value(params)?)?;
-    Ok(Some(print::samples::id_of(&saved)?))
+    Ok(Some(samples::id_of(&saved)?))
 }

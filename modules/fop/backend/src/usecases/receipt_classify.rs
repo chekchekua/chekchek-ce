@@ -2,17 +2,19 @@
 //! money document (any document that moves money). `AUTO` returns to the classification by the
 //! nature of the money. A closed period cannot be changed (1002).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::Target;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::cash::nature;
+use module_sdk_ledger::meta::RelatedKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::Target;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::overrides::{self, OverrideKind};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ClassifyReceiptInput {
         id: ["required", "uuid"],
@@ -39,14 +41,11 @@ impl Command for ReceiptClassify {
     /// Sets the income kind of a receipt (a «Банк і каса» document) for the income book: needs
     /// `EDIT` on that document.
     const ACCESS: Access = Access::document(DocAction::Edit, Target::Id("id"));
-    /// Why there is no screen (`x-apiOnly`).
-    const API_ONLY: Option<&'static str> = Some(
-        "Зміни класифікації надходження в книзі обліку доходів на екрані ще немає (обмеження довідки «ФОП»); поки — через API",
-    );
     const DESCRIPTION: &'static str = "Класифікація надходження для книги обліку доходів";
     /// The command writes documents, so it belongs to the «Документи» group of the journal of
     /// changes.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Document);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Document);
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("id", "Документ надходження"),
         ("kind", "Класифікація"),
@@ -62,7 +61,7 @@ impl Command for ReceiptClassify {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ClassifyReceiptOutput>()
+        module_sdk_ledger::usecase::result_schema_of::<ClassifyReceiptOutput>()
     }
 
     fn execute(&self, input: ClassifyReceiptInput, ctx: &mut WriteCtx<'_>) -> Result<Id> {
@@ -71,8 +70,7 @@ impl Command for ReceiptClassify {
         // manual operation, a Z-report …; an unclassified receipt is decided here).
         let moves_money = ctx.app().document_meta(&doc.doc_type).is_some_and(|m| {
             m.related.iter().any(|r| {
-                r.kind == engine::meta::RelatedKind::Register
-                    && r.code.as_deref() == Some(engine::cash::nature::REGISTER)
+                r.kind == RelatedKind::Register && r.code.as_deref() == Some(nature::REGISTER)
             })
         });
         if !moves_money {

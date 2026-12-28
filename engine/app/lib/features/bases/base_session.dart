@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/menu.dart';
 import '../../core/format/period.dart';
 import '../../core/period_lock.dart';
 import '../../core/providers.dart';
@@ -11,10 +12,9 @@ import '../../core/session.dart';
 import '../../core/session_epoch.dart';
 import '../../core/ui_prefs.dart';
 import '../../shell/app_shell/shell_slots.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import '../auth/auth_controller.dart';
 import '../auth/auth_models.dart';
-import '../sections/sections_provider.dart';
 import '../settings/settings_api.dart';
 import 'bases_api.dart';
 

@@ -4,27 +4,32 @@
 mod calendar_get;
 mod declaration_fill;
 mod declaration_get;
+mod goods_stock_sheet_fill;
 mod income_limit_get;
 mod kept;
+mod receipt_class_get;
 mod receipt_classify;
 mod status_get;
 
 pub use calendar_get::{CalendarGet, CalendarInput};
 pub use declaration_fill::DeclarationFill;
 pub use declaration_get::{DeclarationFillInput, DeclarationGet};
+pub use goods_stock_sheet_fill::GoodsStockSheetFill;
 pub use income_limit_get::{IncomeLimitGet, LimitInput};
+pub use receipt_class_get::{ReceiptClassGet, ReceiptClassInput, ReceiptClassOutput};
 pub use receipt_classify::{ClassifyReceiptInput, ClassifyReceiptOutput, ReceiptClassify};
 pub use status_get::{StatusGet, StatusInput, StatusOutput};
 
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 /// The result of the command of the declaration form (`fop.declaration.fill`): the
 /// document recalculated and not saved, exactly as `doc.get` returns it
-/// (`engine::actions::document_response`). The body of a document is described by the metadata of its type
-/// (the schemas of `doc.*` bodies come from `DocumentTypeMeta`; the
+/// (`module_sdk_ledger::actions::document_response`). The body of a document is described by the
+/// metadata of its type (the schemas of `doc.*` bodies come from `DocumentTypeMeta`; the
 /// OpenRPC result of a form command is `Document`), so the type keeps the JSON as is.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
@@ -33,10 +38,12 @@ pub struct FilledDocument(pub Value);
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(StatusGet)
         .usecase(ReceiptClassify)
+        .usecase(ReceiptClassGet)
         .usecase(IncomeLimitGet)
         .usecase(DeclarationGet)
         .usecase(CalendarGet)
-        .usecase(DeclarationFill);
+        .usecase(DeclarationFill)
+        .usecase(GoodsStockSheetFill);
     for kind in kept::memo_kinds() {
         m.memo(kind);
     }
@@ -44,8 +51,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 
 /// The organization exists (1004 otherwise).
 fn require_org(ctx: &ReadCtx<'_>, org: &Id) -> Result<()> {
-    ctx.catalog_item_of(engine::kinds::Organization::CODE, org)
-        .map(|_| ())
+    ctx.catalog_item_of(Organization::CODE, org).map(|_| ())
 }
 
 #[cfg(test)]
@@ -53,7 +59,7 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order; amounts, dates and the share of the limit are strings.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::{ClassifyReceiptOutput, FilledDocument, StatusOutput};
@@ -107,6 +113,8 @@ mod tests {
             exceeded_on: Some(d("2026-11-10")),
             transition_on: Some(d("2027-01-01")),
             mobilized_excess: Amount::ZERO,
+            taxed_excess: a("108951"),
+            platform_income: a("300000"),
             platform_income_note: Some("текст примітки".into()),
         }
     }
@@ -119,7 +127,7 @@ mod tests {
             base: a("8647"),
             esv: a("1902.34"),
             exempt: Some("MOBILIZED".into()),
-            share: kernel::Share::WHOLE,
+            share: module_sdk_ledger::kernel::Share::WHOLE,
         }
     }
 
@@ -139,10 +147,10 @@ mod tests {
             rate: Some("WITHOUT_VAT".into()),
             vat_payer: false,
             fixed_rate: Some(Amount::ZERO),
+            fixed_rate_note: None,
             label: Some("платник єдиного податку групи 3, ставка 5 %".into()),
             valid_from: Some(d("2026-01-01")),
             document: Some(Id::new()),
-            fixed_rate_note: None,
             limit: Some(limit),
         };
         assert_eq!(keys(&status), property_names::<StatusOutput>());
@@ -156,10 +164,15 @@ mod tests {
             kind: crate::queries::obligations::ObligationKind::SingleTax,
             label: "Єдиний податок групи 3".into(),
             period: "I квартал 2026 року".into(),
+            owed_for: module_sdk_ledger::xml::ReportPeriod::quarter_of(
+                module_sdk_ledger::kernel::Period::of(d("2026-03-31")),
+            ),
             tax: Some(crate::model::taxes::FopTax::SingleTaxFop),
+            tax_item: Some(Id::new()),
             accrued: a("4929.78"),
             paid: a("4929.78"),
             balance: Amount::ZERO,
+            estimated: false,
             status: crate::queries::obligations::ObligationStatus::Paid,
             report: None,
         };
@@ -203,7 +216,11 @@ mod tests {
             columns: Default::default(),
             column_split: crate::queries::declaration::ColumnSplit::Exact,
             esv: vec![esv],
-            kveds: vec![("62.01".into(), "Комп'ютерне програмування".into(), true)],
+            kveds: vec![crate::queries::declaration::Activity {
+                code: "62.01".into(),
+                name: "Комп'ютерне програмування".into(),
+                main: true,
+            }],
             employees: 0,
             termination: false,
             to_general: false,

@@ -2,10 +2,10 @@
 //! buyers are not identified, and the VAT of the sales goes to the consolidated tax invoices on
 //! «Неплатник».
 
-use engine::core_catalogs::{CONTRACT_KIND_SALE, ContractData};
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::{CONTRACT_KIND_SALE, ContractData};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 /// Code of the counterparty «Неплатник».
 pub const NONPAYER: &str = "retail_nonpayer";
@@ -52,7 +52,7 @@ pub fn ensure_contract(ctx: &mut WriteCtx<'_>, org: &Id) -> Result<Id> {
 }
 
 /// «Неплатник», if seeded.
-pub fn nonpayer_id(ctx: &dyn engine::BoundedReads) -> Result<Option<Id>> {
+pub fn nonpayer_id(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Option<Id>> {
     Ok(ctx
         .catalog_by_code(Counterparty::CODE, NONPAYER)?
         .map(|c| c.id))
@@ -61,7 +61,7 @@ pub fn nonpayer_id(ctx: &dyn engine::BoundedReads) -> Result<Option<Id>> {
 /// The contract «Роздрібна торгівля» of an organization, if created.
 ///
 /// Looks among the contracts of «Неплатник» for this organization's, read through the owner index.
-pub fn retail_contract(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Option<Id>> {
+pub fn retail_contract(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Option<Id>> {
     let Some(cp) = nonpayer_id(ctx)? else {
         return Ok(None);
     };

@@ -122,6 +122,9 @@ class _TextEditorState extends State<_TextEditor> with PausableEditor {
   void onLeave() => _onFocus();
 
   @override
+  bool commitTyped() => _commit(refuses: true);
+
+  @override
   bool get holdsTyping => _dirty;
 
   void _onFocus() {
@@ -185,23 +188,36 @@ class _TextEditorState extends State<_TextEditor> with PausableEditor {
     e.onChanged(value, null, commit: false);
   }
 
-  void _commit() {
-    if (widget.readOnly || !_dirty) return;
-    _dirty = false;
+  void _notValue(String why) {
+    if (mounted) showErrorSnack(context, UserError('$why. Перевірте введене'));
+  }
+
+  /// Passes the typed text on to the form. With [refuses] (a command is about to
+  /// read the form), text that is not a value stays with its error and the
+  /// result is `false`; on leaving the field the last value comes back.
+  bool _commit({bool refuses = false}) {
+    if (widget.readOnly || !_dirty) return true;
     final (ok, value) = _parse(_controller.text);
+    if (!ok && refuses) {
+      _notValue(value as String);
+      return false;
+    }
+    _dirty = false;
     if (!ok) {
+      EditorPause.dropped(() => _notValue(value as String));
       // Restore the last valid value instead of keeping garbage.
       setState(() {
         _localError = null;
         _controller.text = _display(e.value);
       });
-      return;
+      return true;
     }
     if (kind.isNumeric) {
       final text = _display(value);
       if (text != _controller.text) _controller.text = text;
     }
     e.onChanged(value, null, commit: true);
+    return true;
   }
 
   /// A code from a catalog (`codeOf`, the timesheet letter code): F4 or

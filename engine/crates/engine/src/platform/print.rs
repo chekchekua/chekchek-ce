@@ -20,11 +20,13 @@ use serde_json::Value;
 
 use crate::catalog::CatalogItem;
 use crate::ctx::ReadCtx;
+use crate::document::requisites::CardsAt;
 use crate::document::{DocStatus, Document};
 use crate::error::{Error, Result};
 use crate::fields::Row;
 use crate::gl::GlEntry;
 use crate::meta::{FieldKind, FieldMeta};
+use crate::platform::document::was_comment;
 use crate::platform::report::ReportResult;
 use crate::posting::PostingCtx;
 
@@ -409,6 +411,11 @@ pub struct PrintEntry {
     pub cr_subs: Vec<String>,
     pub amount: Amount,
     pub qty: Option<Qty>,
+    /// The credit quantity when it differs from the debit one, which `qty` then is
+    /// ([`GlEntry::credit_qty_apart`]), and the units of the two.
+    pub cr_qty: Option<Qty>,
+    pub qty_unit: Option<String>,
+    pub cr_qty_unit: Option<String>,
     /// The amount in the account's currency, for a currency account (`currency` is its code).
     pub cur_amount: Option<kernel::CurAmount>,
     pub currency: Option<String>,
@@ -457,6 +464,8 @@ const PRIMARY_SOURCE: &str = "primary";
 pub struct PrintCtx<'a> {
     read: ReadCtx<'a>,
     language: PrintLanguage,
+    /// The moment whose cards of the parties the document prints with; `None` means now.
+    cards: Option<CardsAt>,
 }
 
 impl<'a> Deref for PrintCtx<'a> {
@@ -471,6 +480,23 @@ impl<'a> PrintCtx<'a> {
         PrintCtx {
             read,
             language: PrintLanguage::Uk,
+            cards: None,
+        }
+    }
+
+    /// The same context printing the parties as their cards were when `doc` was drawn up
+    /// ([`crate::document::requisites`]).
+    fn of_document(mut self, doc: &Document) -> Result<Self> {
+        self.cards = self.read.cards_of_document(doc)?;
+        Ok(self)
+    }
+
+    /// The card of a party as the printed document has it: with the requisites of the moment the
+    /// document was drawn up. The card now for a report, a draft and a card without such requisites.
+    pub fn party_card(&self, id: &Id) -> Result<CatalogItem> {
+        match self.cards {
+            Some(at) => self.read.card_at(id, at),
+            None => self.read.catalog_item(id),
         }
     }
 
@@ -582,8 +608,12 @@ impl<'a> PrintCtx<'a> {
                 // saturate: an account missing from the chart shows no name (the code stays)
                 .unwrap_or_default()
         };
+        let units = self.names();
         let subs = move |s: &[Option<String>; 3]| -> Vec<String> {
             s.iter().flatten().map(|v| names.get(v)).collect()
+        };
+        let unit = move |e: &GlEntry, s: &[Option<String>; 3]| -> Option<String> {
+            e.credit_qty_apart().and_then(|_| units.unit_of(s))
         };
         Ok(move |line_no: i64, e: &GlEntry, source: &str| PrintEntry {
             line_no,
@@ -595,6 +625,9 @@ impl<'a> PrintCtx<'a> {
             cr_subs: subs(&e.cr_sub),
             amount: e.amount,
             qty: e.dr_qty.or(e.cr_qty),
+            cr_qty: e.credit_qty_apart(),
+            qty_unit: unit(e, &e.dr_sub),
+            cr_qty_unit: unit(e, &e.cr_sub),
             cur_amount: e.dr_cur.or(e.cr_cur),
             currency: e.dr_cur.or(e.cr_cur).map(|c| c.currency().to_string()),
             content: e.content.clone(),
@@ -837,10 +870,13 @@ impl ReadCtx<'_> {
         form: Option<&str>,
         language: Option<PrintLanguage>,
     ) -> Result<PrintSource> {
-        let doc = self.document(id)?;
+        let mut doc = self.document(id)?;
         // A damaged stored value is not printed as blank or as the hryvnia: printing is rejected,
         // naming the field.
         crate::document::damage::ensure_intact(self, &doc)?;
+        if let Some(meta) = self.app().document_meta(&doc.doc_type) {
+            was_comment::show(meta, &mut doc);
+        }
         let forms = self.document_forms(&doc)?;
         let label = self
             .app()
@@ -860,7 +896,7 @@ impl ReadCtx<'_> {
         {
             return Err(form_not_for(&code, &format!("документа «{label}»")));
         }
-        let ctx = PrintCtx::new(*self);
+        let ctx = PrintCtx::new(*self).of_document(&doc)?;
         if !f.applies(&ctx, &doc)? {
             let meta = f.meta();
             let specific = |code: &str| {

@@ -3,7 +3,7 @@
 //! its form requires: «не задано» makes the read fail, «не діє» gives an empty value, and a switch
 //! without a version is «ні».
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 
 use crate::model::norms::{
@@ -35,7 +35,7 @@ pub struct Terms {
 }
 
 /// The terms in force on `date`.
-pub fn terms(ctx: &dyn engine::BoundedReads, date: Date) -> Result<Terms> {
+pub fn terms(ctx: &dyn module_sdk_ledger::BoundedReads, date: Date) -> Result<Terms> {
     let return_order = match RETURN_ORDER.on(ctx, date)? {
         ReturnOrder::OnDemand => "ON_DEMAND",
         ReturnOrder::ByTerm => "BY_TERM",

@@ -3,14 +3,15 @@
 //! movements of `hr.vacation_days`.
 
 use chrono::{Datelike, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::typed::{AnyDocRef, DocDraft, RegisterRecord, TypedRow};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::{FractionalDays, Year};
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, RegisterRecord, TypedRow};
 
-use engine::typed::DocFields;
+use module_sdk_ledger::typed::DocFields;
 
 use super::{AdditionalGround, Vacation, VacationHeader, VacationKind, VacationTables};
 
@@ -48,7 +49,7 @@ pub struct VacationPartRow {
 
 /// Checks of a vacation by the rights: the martial-law limit, ст. 19.
 pub fn validate_vacation(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &DocDraft<Vacation>,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
@@ -76,10 +77,10 @@ pub fn validate_vacation(
         };
         return validate_adoption(ctx, doc, start, end, adoption, errors);
     }
-    if kind == VacationKind::Creative
-        && let Ok(emp) = Employee::load(ctx, &eid.id())
-        && !emp.is_main()
-    {
+    let Some(emp) = Employee::load_opt(ctx, &eid.id())? else {
+        return Ok(());
+    };
+    if kind == VacationKind::Creative && !emp.is_main() {
         // Умови № 45 п. 1 абз. 1: «Творчі відпустки надаються працівникам … за основним місцем їх
         // роботи». A paid one at a combined job would accrue vacation pay that the norm does not
         // give.
@@ -89,118 +90,169 @@ pub fn validate_vacation(
         ));
         return Ok(());
     }
-    if end < start
-        || !matches!(
-            kind,
-            VacationKind::Annual | VacationKind::Children | VacationKind::Additional
-        )
-    {
+    if end < start {
         return Ok(());
     }
-    let Ok(emp) = Employee::load(ctx, &eid.id()) else {
-        return Ok(());
-    };
+
     let tl = Timeline::load(ctx, &doc.org, &emp)?;
     let cal = Calendar::load(ctx)?;
     let days = whole(vacation_days(&cal, start, end));
-    let s = Subject::load(ctx, &doc.org, &emp, &tl, Some(AnyDocRef(doc.id)), start)?;
-    let r = rights_of(ctx, &doc.org, &s, start)?;
-    if kind == VacationKind::Children {
-        return validate_children(ctx, &r, start, days, errors);
+    match kind {
+        VacationKind::Children => {
+            let r = rights(ctx, &doc.org, &emp, &tl, start, Some(AnyDocRef(doc.id)))?;
+            validate_children(ctx, &r, start, days, errors)
+        }
+        VacationKind::Annual => {
+            let s = Subject::load(ctx, &doc.org, &emp, &tl, Some(AnyDocRef(doc.id)), start)?;
+            let leave = Leave {
+                ctx,
+                doc,
+                emp: &emp,
+                s: &s,
+                cal: &cal,
+                start,
+                end,
+            };
+            validate_martial_cap(&leave, errors)
+        }
+        VacationKind::Additional => {
+            let r = rights(ctx, &doc.org, &emp, &tl, start, Some(AnyDocRef(doc.id)))?;
+            validate_additional(&r, days, errors);
+            Ok(())
+        }
+        VacationKind::Study
+        | VacationKind::Unpaid
+        | VacationKind::UnpaidMandatory
+        | VacationKind::Childcare
+        | VacationKind::Childcare6
+        | VacationKind::Chornobyl
+        | VacationKind::Veteran
+        | VacationKind::Birth
+        | VacationKind::Adoption
+        | VacationKind::Creative
+        | VacationKind::CreativeUnpaid
+        | VacationKind::UnpaidStudy
+        | VacationKind::UnpaidMartial
+        | VacationKind::UnpaidMartialIdp
+        | VacationKind::UnpaidOther => Ok(()),
     }
+}
+
+/// A vacation document of an employee, with what its checks by the rights read.
+#[derive(Clone, Copy)]
+struct Leave<'a, C: ?Sized> {
+    ctx: &'a C,
+    doc: &'a Document,
+    emp: &'a Employee,
+    /// The data of the rights without this document.
+    s: &'a Subject<'a>,
+    cal: &'a Calendar,
+    start: NaiveDate,
+    end: NaiveDate,
+}
+
+/// The martial-law limit of the annual main vacation «за поточний робочий рік» (ч. 1 ст. 12 Закону
+/// № 2136-IX). There is none before the Law (`hr.martial_annual_cap_days` «не діє»), nor for a
+/// minor or a person with a disability (Рішення КСУ № 3-р/2026), judged by their status on the
+/// start of the vacation.
+fn validate_martial_cap(
+    leave: &Leave<'_, dyn module_sdk_ledger::PostingReads + '_>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let Leave {
+        ctx, doc, s, start, ..
+    } = *leave;
+    let ctx: &dyn module_sdk_ledger::BoundedReads = ctx;
+    let r = rights_of(ctx, &doc.org, s, start)?;
     let Some(year) = r.current_work_year() else {
         return Ok(());
     };
-    let annual = VacationKind::Annual.code();
-    if kind == VacationKind::Annual {
-        let policy = HrPolicy::for_org(ctx, &doc.org, start)?;
-        // The limit does not apply to a minor or a person with a disability (Рішення КСУ
-        // № 3-р/2026), judged by their status on the start of the vacation.
-        let (_, special) = annual_days(ctx, &s, start)?;
-        // ч. 1 ст. 12 Закону № 2136-IX: no limit before the Law (`hr.martial_annual_cap_days` «не
-        // діє»)
-        if policy.martial_annual_cap
-            && cal.is_martial(start)
-            && !special
-            && let Some(cap) = norms::keys::MARTIAL_ANNUAL_CAP_DAYS.on(ctx, start)?
-        {
-            let cap = whole(cap.get());
-            let used_now = year
-                .kinds
-                .iter()
-                .find(|k| k.kind == annual)
-                .map(|k| k.used)
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                .unwrap_or_default();
-            let entitled = year
-                .kinds
-                .iter()
-                .find(|k| k.kind == annual)
-                .map(|k| k.entitled)
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                .unwrap_or_default();
-            // The limit is «за поточний робочий рік» (ч. 1 ст. 12 Закону № 2136-IX), so only the
-            // days of the document that FIFO allocates to the current working year count; the part
-            // that closes the balance of an earlier year does not.
-            let mut with_doc =
-                Subject::load(ctx, &doc.org, &emp, &tl, Some(AnyDocRef(doc.id)), start)?;
-            with_doc.vacations.push((
-                doc.id,
-                doc.number.clone(),
-                start,
-                end,
-                kind.code().to_string(),
-            ));
-            let days_now: FractionalDays = rights_of(ctx, &doc.org, &with_doc, start)?
-                .parts
-                .iter()
-                .filter(|p| p.0 == doc.id && p.1 == annual && p.2 == year.from)
-                .map(|p| p.4)
-                .sum();
-            if used_now + days_now > cap {
-                errors.push(FieldError::new(
-                    f.end_date.name(),
-                    format!(
-                        "Щорічну основну відпустку за поточний робочий рік ({}–{}) обмежено {} к. дн. (ч. 1 ст. 12 Закону № 2136-IX, облікова політика): уже надано {}, з цим документом {}; решта {} дн. надається після припинення воєнного стану",
-                        fmt_date(year.from),
-                        fmt_date(year.to),
-                        cap.normalized(),
-                        used_now.normalized(),
-                        (used_now + days_now).normalized(),
-                        (entitled - cap).positive_part().normalized()
-                    ),
-                ));
-            }
-        }
+    let policy = HrPolicy::for_org(ctx, &doc.org, start)?;
+    let (_, special) = annual_days(ctx, s, start)?;
+    if !policy.martial_annual_cap || !leave.cal.is_martial(start) || special {
+        return Ok(());
     }
-    if kind == VacationKind::Additional
-        && let Some((entitled, used, earlier)) = additional_limit(&r)
-        && !(entitled + earlier).is_zero()
-        && used + days > entitled + earlier
-    {
-        // Under ст. 7, 8 Закону «Про відпустки», the additional vacation stays within the right on
-        // the employee card (the duration set by the List or the collective agreement), plus the
-        // unused days of the earlier working years.
+    let Some(cap) = norms::keys::MARTIAL_ANNUAL_CAP_DAYS.on(ctx, start)? else {
+        return Ok(());
+    };
+    let cap = whole(cap.get());
+
+    let used_now = year.used(BalanceKind::Annual);
+    let entitled = year.entitled(BalanceKind::Annual);
+    let with_document = used_now + days_of_year(leave, year)?;
+    if with_document > cap {
         errors.push(FieldError::new(
-            f.end_date.name(),
+            VacationHeader::F.end_date.name(),
             format!(
-                "Щорічна додаткова відпустка (ст. 7, 8 Закону «Про відпустки») — у межах права з картки працівника: {} к. дн. за робочий рік {}–{}{}; уже надано {}, з цим документом {}",
-                entitled.normalized(),
+                "Щорічну основну відпустку за поточний робочий рік ({}–{}) обмежено {} к. дн. (ч. 1 ст. 12 Закону № 2136-IX, облікова політика): уже надано {}, з цим документом {}; решта {} дн. надається після припинення воєнного стану",
                 fmt_date(year.from),
                 fmt_date(year.to),
-                if earlier.is_zero() {
-                    String::new()
-                } else {
-                    format!(" і невикористані {} дн. попередніх років", earlier.normalized())
-                },
-                used.normalized(),
-                (used + days).normalized()
+                cap.normalized(),
+                used_now.normalized(),
+                with_document.normalized(),
+                (entitled - cap).positive_part().normalized()
             ),
         ));
     }
+
     Ok(())
+}
+
+/// The days of the annual vacation that FIFO allocates to the working year `year`: the part of the
+/// document that closes the balance of an earlier year does not count in its limit.
+fn days_of_year(
+    leave: &Leave<'_, dyn module_sdk_ledger::PostingReads + '_>,
+    year: &YearBalance,
+) -> Result<FractionalDays> {
+    let mut with_document = leave.s.clone();
+    with_document.vacations.push(PostedVacation {
+        doc: leave.doc.id,
+        number: leave.doc.number.clone(),
+        from: leave.start,
+        to: leave.end,
+        kind: VacationKind::Annual.code().to_string(),
+    });
+    Ok(
+        rights_of(leave.ctx, &leave.doc.org, &with_document, leave.start)?
+            .parts
+            .iter()
+            .filter(|p| p.vacation == leave.doc.id && p.year_from == year.from)
+            .map(|p| p.days)
+            .sum(),
+    )
+}
+
+/// The additional vacation (ст. 7, 8 Закону «Про відпустки») stays within the right on the employee
+/// card (the duration set by the List or the collective agreement), plus the unused days of the
+/// earlier working years.
+fn validate_additional(r: &Rights, days: FractionalDays, errors: &mut Vec<FieldError>) {
+    let (Some(year), Some(limit)) = (r.current_work_year(), AdditionalLimit::of(r)) else {
+        return;
+    };
+    let AdditionalLimit {
+        entitled,
+        used,
+        earlier,
+    } = limit;
+    if limit.available().is_zero() || used + days <= limit.available() {
+        return;
+    }
+    errors.push(FieldError::new(
+        VacationHeader::F.end_date.name(),
+        format!(
+            "Щорічна додаткова відпустка (ст. 7, 8 Закону «Про відпустки») — у межах права з картки працівника: {} к. дн. за робочий рік {}–{}{}; уже надано {}, з цим документом {}",
+            entitled.normalized(),
+            fmt_date(year.from),
+            fmt_date(year.to),
+            if earlier.is_zero() {
+                String::new()
+            } else {
+                format!(" і невикористані {} дн. попередніх років", earlier.normalized())
+            },
+            used.normalized(),
+            (used + days).normalized()
+        ),
+    ));
 }
 
 /// The additional Chornobyl leave is «14 робочих днів на рік» (Закон № 796-XII п. 22 ч. 1 ст. 20,
@@ -209,7 +261,7 @@ pub fn validate_vacation(
 /// error. The days are those of the document (without the observed holidays, as for every vacation;
 /// whether a holiday inside lengthens this leave in peacetime is open, unverified).
 fn validate_chornobyl(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     start: NaiveDate,
     end: NaiveDate,
     errors: &mut Vec<FieldError>,
@@ -234,7 +286,7 @@ const CREATIVE_TERMS: &str = "Умов, тривалості, порядку н�
 /// The leave of ст. 16-2 Закону «Про відпустки» (ст. 77-2 КЗпП) is «14 календарних днів на рік»
 /// (parameter `hr.veteran_leave_days`). As with the Chornobyl leave, a longer document is an error.
 fn validate_veteran(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     start: NaiveDate,
     end: NaiveDate,
     errors: &mut Vec<FieldError>,
@@ -271,7 +323,7 @@ fn validate_veteran(
 /// 10.07.2021; the days count from the next day after the birth). It is granted once and not
 /// divided (п. 4, 5), so a second one for the same birth is an error.
 fn validate_birth(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     start: NaiveDate,
     end: NaiveDate,
@@ -310,6 +362,7 @@ fn validate_birth(
         ));
         return Ok(());
     }
+
     // Before 09.05.2021 the norm is not in force: no such kind of leave (Закон № 1401-IX).
     let Some(months) = norms::keys::BIRTH_LEAVE_GRANT_MONTHS.on(ctx, start)? else {
         errors.push(FieldError::new(
@@ -341,6 +394,7 @@ fn validate_birth(
             ),
         ));
     }
+
     // Under п. 4, 5 Порядку № 693 the leave is granted once and not divided: looks for another
     // posted leave for the same birth.
     if let Some(e) = doc.header.read(f.employee)? {
@@ -367,6 +421,7 @@ fn validate_birth(
             ));
         }
     }
+
     Ok(())
 }
 
@@ -422,6 +477,7 @@ fn birth_warnings(
         )));
         return Ok(());
     }
+
     Ok(())
 }
 
@@ -442,7 +498,7 @@ struct Adoption {
 /// second one for the same decision is an error. The application within three months (ч. 2) is a
 /// warning ([`adoption_warnings`]), because the program does not keep the day of the application.
 fn validate_adoption(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     start: NaiveDate,
     end: NaiveDate,
@@ -505,7 +561,7 @@ fn validate_adoption(
                 ),
             )),
             Some(birth) => {
-                let older = kernel::dates::checked_add_years(birth, min_age)
+                let older = dates::checked_add_years(birth, min_age)
                     .is_some_and(|d| d < decision);
                 if !older {
                     errors.push(FieldError::new(
@@ -519,6 +575,7 @@ fn validate_adoption(
             }
         }
     }
+
     // Under ч. 1 ст. 18-1 the leave is «одноразова»: looks for another posted leave for the same
     // decision.
     if let Some(e) = doc.header.read(f.employee)? {
@@ -545,6 +602,7 @@ fn validate_adoption(
             ));
         }
     }
+
     Ok(())
 }
 
@@ -553,7 +611,7 @@ fn validate_adoption(
 /// on the same day of the third month, ст. 241-1 КЗпП). The program keeps the day of the order, not
 /// of the application, so it reminds instead of rejecting.
 fn adoption_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     out: &mut Vec<Notice>,
 ) -> Result<()> {
@@ -581,15 +639,16 @@ fn adoption_warnings(
 /// second one in the calendar year (not dividing it is an interpretation, not a norm); more than 14
 /// days in the calendar year of the start (counting by calendar year is the accepted reading, in
 /// line with the practice of the Supreme Court).
-fn veteran_warnings(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-    s: &Subject<'_>,
-    cal: &Calendar,
-    start: NaiveDate,
-    end: NaiveDate,
-    out: &mut Vec<Notice>,
-) -> Result<()> {
+fn veteran_warnings(leave: &Leave<'_, dyn PostingReads + '_>, out: &mut Vec<Notice>) -> Result<()> {
+    let Leave {
+        ctx,
+        doc,
+        s,
+        cal,
+        start,
+        end,
+        ..
+    } = *leave;
     let f = VacationHeader::F;
     let code = VacationKind::Veteran.code();
     let r = rights_of(ctx, &doc.org, s, start)?;
@@ -609,6 +668,7 @@ fn veteran_warnings(
     if end < start {
         return Ok(());
     }
+
     // Before ст. 16-2 there is no right, and the error of the document says so
     // (`validate_veteran`).
     let Some(max) = norms::keys::VETERAN_LEAVE_DAYS.on(ctx, start)? else {
@@ -619,10 +679,11 @@ fn veteran_warnings(
     let earlier: Vec<i64> = s
         .vacations
         .iter()
-        .filter(|v| v.4 == code && v.2.year() == year)
-        .map(|v| vacation_days(cal, v.2, v.3))
+        .filter(|v| v.kind == code && v.from.year() == year)
+        .map(|v| vacation_days(cal, v.from, v.to))
         .collect();
     let days = vacation_days(cal, start, end);
+
     // The division into parts rests on an interpretation (Мінсоцполітики 2016; Верховний Суд,
     // постанова від 05.09.2018 у справі № 750/9956/17, known in paraphrase only), not on a norm, so
     // it is a warning.
@@ -648,6 +709,7 @@ fn veteran_warnings(
             ),
         )));
     }
+
     Ok(())
 }
 
@@ -660,17 +722,11 @@ fn calendar_year_days(
     start: NaiveDate,
     end: NaiveDate,
     of_kind: impl Fn(VacationKind) -> bool,
-) -> Vec<(i32, i64)> {
-    (start.year()..=end.year())
+) -> Vec<(Year, i64)> {
+    std::iter::successors(Some(Year::of(start)), |year| year.next())
+        .take_while(|year| *year <= Year::of(end))
         .map(|year| {
-            let (y_from, y_to) = (
-                // saturate: calendar arithmetic on a date the program accepts
-                // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-                NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or(start),
-                // saturate: calendar arithmetic on a date the program accepts
-                // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-                kernel::dates::year_last_day(year).unwrap_or(end),
-            );
+            let (y_from, y_to) = (year.first_day(), year.last_day());
             let in_year = |f: NaiveDate, t: NaiveDate| -> i64 {
                 let (f, t) = (f.max(y_from), t.min(y_to));
                 if t < f {
@@ -682,8 +738,8 @@ fn calendar_year_days(
             let total = s
                 .vacations
                 .iter()
-                .filter(|v| VacationKind::parse(&v.4).is_some_and(&of_kind))
-                .map(|v| in_year(v.2, v.3))
+                .filter(|v| VacationKind::parse(&v.kind).is_some_and(&of_kind))
+                .map(|v| in_year(v.from, v.to))
                 .sum::<i64>()
                 + in_year(start, end);
             (year, total)
@@ -699,13 +755,17 @@ fn calendar_year_days(
 /// it is a warning, as for ч. 1 ст. 26 (unverified). The paid creative leave has its own limits and
 /// is not added in.
 fn creative_unpaid_warnings(
-    ctx: &dyn engine::BoundedReads,
-    emp: &Employee,
-    s: &Subject<'_>,
-    start: NaiveDate,
-    end: NaiveDate,
+    leave: &Leave<'_, dyn PostingReads + '_>,
     out: &mut Vec<Notice>,
 ) -> Result<()> {
+    let Leave {
+        ctx,
+        emp,
+        s,
+        start,
+        end,
+        ..
+    } = *leave;
     let f = VacationHeader::F;
     if !emp.is_main() {
         out.push(Notice::on(N::VacationCreativeNotMainPlace, FieldError::new(
@@ -715,10 +775,7 @@ fn creative_unpaid_warnings(
     }
     for (year, total) in calendar_year_days(s, start, end, |k| k == VacationKind::CreativeUnpaid) {
         // Takes the limit in force on the last day of the leave in that year.
-        let last = match kernel::dates::year_last_day(year) {
-            Some(dec31) => dec31.min(end),
-            None => end,
-        };
+        let last = year.last_day().min(end);
         let Some(max) = norms::keys::CREATIVE_ACTIVITY_LEAVE_MAX_DAYS.on(ctx, last)? else {
             continue;
         };
@@ -803,6 +860,7 @@ fn additional_ground_warnings(
         )));
         break;
     }
+
     Ok(())
 }
 
@@ -846,7 +904,10 @@ fn additional_grounds_in(
 /// Fills the default ground of the annual additional vacation: the longest right of the card in
 /// force on the start among the grounds. It clears the ground of a vacation of another kind and
 /// keeps a ground set by the accountant.
-pub fn fill_additional_ground(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn fill_additional_ground(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
     let f = VacationHeader::F;
     if doc.header.read(f.vacation_kind)? != Some(VacationKind::Additional) {
         doc.header.unset(f.additional_ground);
@@ -887,14 +948,18 @@ pub fn fill_additional_ground(ctx: &dyn engine::BoundedReads, doc: &mut Document
 /// norm); more than 16 days in the calendar year of the start (counting by calendar year is a
 /// provisional decision).
 fn chornobyl_warnings(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-    s: &Subject<'_>,
-    cal: &Calendar,
-    start: NaiveDate,
-    end: NaiveDate,
+    leave: &Leave<'_, dyn PostingReads + '_>,
     out: &mut Vec<Notice>,
 ) -> Result<()> {
+    let Leave {
+        ctx,
+        doc,
+        s,
+        cal,
+        start,
+        end,
+        ..
+    } = *leave;
     let f = VacationHeader::F;
     let code = VacationKind::Chornobyl.code();
     let r = rights_of(ctx, &doc.org, s, start)?;
@@ -920,8 +985,8 @@ fn chornobyl_warnings(
     let earlier: Vec<i64> = s
         .vacations
         .iter()
-        .filter(|v| v.4 == code && v.2.year() == year)
-        .map(|v| vacation_days(cal, v.2, v.3))
+        .filter(|v| v.kind == code && v.from.year() == year)
+        .map(|v| vacation_days(cal, v.from, v.to))
         .collect();
     if days < max || !earlier.is_empty() {
         out.push(Notice::on(N::VacationChornobylInParts, FieldError::new(
@@ -945,6 +1010,7 @@ fn chornobyl_warnings(
             ),
         )));
     }
+
     Ok(())
 }
 
@@ -952,7 +1018,7 @@ fn chornobyl_warnings(
 /// start (no more than 17 with several grounds, ч. 2 ст. 19) and the unused days of the earlier
 /// calendar years, which accumulate.
 fn validate_children(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     r: &Rights,
     start: NaiveDate,
     days: FractionalDays,
@@ -966,25 +1032,21 @@ fn validate_children(
     let Some((year, earlier)) = years.split_last() else {
         return Ok(());
     };
-    let code = VacationKind::Children.code();
-    let children = |y: &YearBalance| y.kinds.iter().find(|k| k.kind == code).cloned();
-    let k = children(year);
-    let entitled = k
-        .as_ref()
-        .map(|k| k.accrued + k.opening - k.compensated)
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
-        .unwrap_or_default();
-    let entitled = match max17 {
-        Some(max) => entitled.min_of(max),
-        None => entitled,
-    };
-    // saturate: an optional value that was not entered means none (0 / empty), as the
-    // form shows it
-    let used = k.as_ref().map(|k| k.used).unwrap_or_default();
+
+    // The right of the year with what the register moved into it; a year without the leave has none.
+    let entitled = year
+        .kind(BalanceKind::Children)
+        // saturate: a year without the kind has nothing left of it
+        .map_or(FractionalDays::ZERO, |k| {
+            k.accrued + k.opening - k.compensated
+        });
+
+    // saturate: a year without a limit gives the whole right
+    let entitled = max17.map_or(entitled, |max| entitled.min_of(max));
+    let used = year.used(BalanceKind::Children);
     let unused: FractionalDays = earlier
         .iter()
-        .filter_map(|y| children(y))
+        .filter_map(|y| y.kind(BalanceKind::Children))
         .map(|k| k.balance.positive_part())
         .sum();
     if (entitled + unused).is_zero() {
@@ -1011,30 +1073,37 @@ fn validate_children(
             ),
         ));
     }
+
     Ok(())
 }
 
-/// The additional vacation (ст. 7, 8) of the current working year: `(entitled, used, unused
-/// days of the earlier working years)`.
-fn additional_limit(r: &Rights) -> Option<(FractionalDays, FractionalDays, FractionalDays)> {
-    let years: Vec<&YearBalance> = r.working_years().collect();
-    let (last, earlier) = years.split_last()?;
-    let code = VacationKind::Additional.code();
-    let k = last.kinds.iter().find(|k| k.kind == code);
-    let unused: FractionalDays = earlier
-        .iter()
-        .flat_map(|y| y.kinds.iter().filter(|k| k.kind == code))
-        .map(|k| k.balance.positive_part())
-        .sum();
-    Some((
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
-        k.map(|k| k.entitled).unwrap_or_default(),
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
-        k.map(|k| k.used).unwrap_or_default(),
-        unused,
-    ))
+/// The additional vacation (ст. 7, 8) of the current working year.
+struct AdditionalLimit {
+    entitled: FractionalDays,
+    used: FractionalDays,
+    /// The unused days of the earlier working years.
+    earlier: FractionalDays,
+}
+
+impl AdditionalLimit {
+    /// The limit by the rights `r`; none without a working year.
+    fn of(r: &Rights) -> Option<Self> {
+        let years: Vec<&YearBalance> = r.working_years().collect();
+        let (current, earlier) = years.split_last()?;
+        Some(AdditionalLimit {
+            entitled: current.entitled(BalanceKind::Additional),
+            used: current.used(BalanceKind::Additional),
+            earlier: earlier
+                .iter()
+                .filter_map(|y| y.kind(BalanceKind::Additional))
+                .map(|k| k.balance.positive_part())
+                .sum(),
+        })
+    }
+
+    fn available(&self) -> FractionalDays {
+        self.entitled + self.earlier
+    }
 }
 
 /// Warnings of a vacation by the rights: ст. 19 without grounds, unpaid leave above the limits.
@@ -1048,112 +1117,42 @@ pub fn vacation_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<N
     ) else {
         return Ok(out);
     };
+
     // A blank kind gets no warnings.
     let Some(kind) = doc.header.read(f.vacation_kind)? else {
         return Ok(out);
     };
-    let Ok(emp) = Employee::load(ctx, &eid.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &eid.id())? else {
         return Ok(out);
     };
     let tl = Timeline::load(ctx, &doc.org, &emp)?;
     let s = Subject::load(ctx, &doc.org, &emp, &tl, Some(AnyDocRef(doc.id)), start)?;
     let cal = Calendar::load(ctx)?;
+    let leave = Leave {
+        ctx,
+        doc,
+        emp: &emp,
+        s: &s,
+        cal: &cal,
+        start,
+        end,
+    };
     match kind {
-        VacationKind::Children => {
-            // A right of any calendar year up to the start counts, or the unused days of one.
-            let r = rights_of(ctx, &doc.org, &s, start)?;
-            if !r
-                .children_years()
-                .filter(|y| y.from <= start)
-                .flat_map(|y| y.kinds.iter())
-                .any(|k| {
-                    k.kind == VacationKind::Children.code() && (k.accrued + k.opening).is_positive()
-                })
-            {
-                out.push(Notice::on(N::VacationChildrenRightMissing, FieldError::new(
-                    f.vacation_kind.name(),
-                    "У картці фізичної особи немає підстави ст. 19 Закону «Про відпустки» (двоє і більше дітей до 15 років, дитина з інвалідністю тощо) і в картці працівника немає права «Працівникам, які мають дітей»",
-                )));
-            }
-        }
-        VacationKind::Additional => {
-            let r = rights_of(ctx, &doc.org, &s, start)?;
-            if additional_limit(&r).is_none_or(|(e, _, earlier)| (e + earlier).is_zero()) {
-                out.push(Notice::on(N::VacationAdditionalRightMissing, FieldError::new(
-                    f.vacation_kind.name(),
-                    "У картці працівника немає права на щорічну додаткову відпустку (ст. 7 — за роботу зі шкідливими і важкими умовами, ст. 8 — за особливий характер праці, зокрема ненормований робочий день): додайте право в таблицю «Права на щорічні додаткові відпустки»",
-                )));
-            }
-            additional_ground_warnings(ctx, doc, &emp, &r, start, &mut out)?;
-        }
-        VacationKind::Unpaid => {
-            // «не більше 30 календарних днів на рік» (ч. 1 ст. 26 Закону «Про відпустки») means a
-            // calendar year: the Law says «робочий рік» where it means that (ст. 6, 9–12, the
-            // annual vacations only). The days are taken by their dates, so a leave over 31.12 is
-            // split between the years.
-            let max = norms::keys::UNPAID_AGREEMENT_MAX_DAYS.on(ctx, start)?.get();
-            for (year, total) in
-                calendar_year_days(&s, start, end, VacationKind::is_unpaid_by_agreement)
-            {
-                if total > max {
-                    // Under martial law a longer leave at the request of the employee is lawful
-                    // (ч. 3 ст. 26; ч. 3 ст. 12 Закону № 2136-IX), so the hint names the kind that
-                    // the order and П-5 use for that norm.
-                    let message = if cal.is_martial(start) {
-                        format!(
-                            "Відпустка без збереження заробітної плати за згодою сторін — до {max} к. дн. на календарний рік (ч. 1 ст. 26 Закону «Про відпустки»): у {year} році разом {total}. Під час воєнного стану понад цей строк її надають на прохання працівника без обмеження (ч. 3 ст. 26; ч. 3 ст. 12 Закону № 2136-IX) — оберіть вид «Без збереження заробітної плати на прохання працівника під час воєнного стану», і наказ назве її за цією нормою"
-                        )
-                    } else {
-                        format!(
-                            "Відпустка без збереження заробітної плати за згодою сторін — не більше {max} к. дн. на календарний рік (ч. 1 ст. 26 Закону «Про відпустки»): у {year} році разом {total}"
-                        )
-                    };
-                    out.push(Notice::on(
-                        N::VacationUnpaidAgreementOverLimit,
-                        FieldError::new(f.end_date.name(), message),
-                    ));
-                }
-            }
-        }
-        VacationKind::UnpaidMartialIdp => {
-            let Some(max) = norms::keys::UNPAID_LEAVE_MARTIAL_MAX_DAYS.on(ctx, start)? else {
-                out.push(Notice::on(N::VacationUnpaidIdpNotInForce, FieldError::new(
-                    f.vacation_kind.name(),
-                    format!(
-                        "Відпустка без збереження заробітної плати працівнику, який виїхав за кордон або має статус ВПО (ч. 4 ст. 12 Закону № 2136-IX), на {} не діє: такої підстави ще не було",
-                        fmt_date(start)
-                    ),
-                )));
-                return Ok(out);
-            };
-            let max = max.get();
-            let before = s
-                .vacations
-                .iter()
-                .filter(|v| v.4 == VacationKind::UnpaidMartialIdp.code())
-                .map(|v| i64::from(calendar_days(v.2, v.3)))
-                .sum::<i64>();
-            let total = before + i64::from(calendar_days(start, end));
-            if total > max {
-                out.push(Notice::on(N::VacationUnpaidIdpOverLimit, FieldError::new(
-                    f.end_date.name(),
-                    format!("Відпустка без збереження заробітної плати працівнику, який виїхав за кордон або має статус ВПО, — до {max} к. дн. (ч. 4 ст. 12 Закону № 2136-IX): разом {total}"),
-                )));
-            }
-        }
-        VacationKind::Chornobyl => chornobyl_warnings(ctx, doc, &s, &cal, start, end, &mut out)?,
-        VacationKind::Veteran => veteran_warnings(ctx, doc, &s, &cal, start, end, &mut out)?,
-        VacationKind::CreativeUnpaid => {
-            creative_unpaid_warnings(ctx, &emp, &s, start, end, &mut out)?
-        }
-        // There are no limits of the rights to warn about: ст. 25 and the others apply by law or by
-        // the ground; a leave at the request of the employee under martial law falls under ч. 3
-        // ст. 12 Закону № 2136-IX; a paid creative leave at a combined job is an error
-        // (`validate_vacation`), and its limits in months are not checked.
+        VacationKind::Children => children_warnings(&leave, &mut out)?,
+        VacationKind::Additional => additional_warnings(&leave, &mut out)?,
+        VacationKind::Unpaid => unpaid_agreement_warnings(&leave, &mut out)?,
+        VacationKind::UnpaidMartialIdp => unpaid_idp_warnings(&leave, &mut out)?,
+        VacationKind::Chornobyl => chornobyl_warnings(&leave, &mut out)?,
+        VacationKind::Veteran => veteran_warnings(&leave, &mut out)?,
+        VacationKind::CreativeUnpaid => creative_unpaid_warnings(&leave, &mut out)?,
         VacationKind::Adoption => adoption_warnings(ctx, doc, &mut out)?,
         // For ст. 19-1 the terms are errors (`validate_birth`); a leave already granted to another
         // person is a warning.
         VacationKind::Birth => birth_warnings(ctx, doc, eid.id(), &mut out)?,
+        // There are no limits of the rights to warn about: ст. 25 and the others apply by law or by
+        // the ground; a leave at the request of the employee under martial law falls under ч. 3
+        // ст. 12 Закону № 2136-IX; a paid creative leave at a combined job is an error
+        // (`validate_vacation`), and its limits in months are not checked.
         VacationKind::Annual
         | VacationKind::Study
         | VacationKind::UnpaidMandatory
@@ -1164,11 +1163,124 @@ pub fn vacation_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<N
         | VacationKind::UnpaidMartial
         | VacationKind::UnpaidOther => {}
     }
+
     Ok(out)
 }
 
+/// Warns about a leave of ст. 19 without a ground: a right of any calendar year up to the start
+/// counts, or the unused days of one.
+fn children_warnings(
+    leave: &Leave<'_, dyn PostingReads + '_>,
+    out: &mut Vec<Notice>,
+) -> Result<()> {
+    let r = rights_of(leave.ctx, &leave.doc.org, leave.s, leave.start)?;
+    let has_right = r
+        .children_years()
+        .filter(|y| y.from <= leave.start)
+        .filter_map(|y| y.kind(BalanceKind::Children))
+        .any(|k| (k.accrued + k.opening).is_positive());
+    if !has_right {
+        out.push(Notice::on(N::VacationChildrenRightMissing, FieldError::new(
+            VacationHeader::F.vacation_kind.name(),
+            "У картці фізичної особи немає підстави ст. 19 Закону «Про відпустки» (двоє і більше дітей до 15 років, дитина з інвалідністю тощо) і в картці працівника немає права «Працівникам, які мають дітей»",
+        )));
+    }
+    Ok(())
+}
+
+/// Warnings of an additional vacation: no right on the card, and its ground.
+fn additional_warnings(
+    leave: &Leave<'_, dyn PostingReads + '_>,
+    out: &mut Vec<Notice>,
+) -> Result<()> {
+    let r = rights_of(leave.ctx, &leave.doc.org, leave.s, leave.start)?;
+    if AdditionalLimit::of(&r).is_none_or(|limit| limit.available().is_zero()) {
+        out.push(Notice::on(N::VacationAdditionalRightMissing, FieldError::new(
+            VacationHeader::F.vacation_kind.name(),
+            "У картці працівника немає права на щорічну додаткову відпустку (ст. 7 — за роботу зі шкідливими і важкими умовами, ст. 8 — за особливий характер праці, зокрема ненормований робочий день): додайте право в таблицю «Права на щорічні додаткові відпустки»",
+        )));
+    }
+    additional_ground_warnings(leave.ctx, leave.doc, leave.emp, &r, leave.start, out)
+}
+
+/// Warns about an unpaid leave by agreement above «не більше 30 календарних днів на рік» (ч. 1
+/// ст. 26 Закону «Про відпустки»). The year is a calendar one: the Law says «робочий рік» where it
+/// means that (ст. 6, 9–12, the annual vacations only). The days are taken by their dates, so a
+/// leave over 31.12 is split between the years.
+fn unpaid_agreement_warnings(
+    leave: &Leave<'_, dyn PostingReads + '_>,
+    out: &mut Vec<Notice>,
+) -> Result<()> {
+    let Leave {
+        ctx, s, start, end, ..
+    } = *leave;
+    let max = norms::keys::UNPAID_AGREEMENT_MAX_DAYS.on(ctx, start)?.get();
+    for (year, total) in calendar_year_days(s, start, end, VacationKind::is_unpaid_by_agreement) {
+        if total <= max {
+            continue;
+        }
+        // Under martial law a longer leave at the request of the employee is lawful (ч. 3 ст. 26;
+        // ч. 3 ст. 12 Закону № 2136-IX), so the hint names the kind that the order and П-5 use for
+        // that norm.
+        let message = if leave.cal.is_martial(start) {
+            format!(
+                "Відпустка без збереження заробітної плати за згодою сторін — до {max} к. дн. на календарний рік (ч. 1 ст. 26 Закону «Про відпустки»): у {year} році разом {total}. Під час воєнного стану понад цей строк її надають на прохання працівника без обмеження (ч. 3 ст. 26; ч. 3 ст. 12 Закону № 2136-IX) — оберіть вид «Без збереження заробітної плати на прохання працівника під час воєнного стану», і наказ назве її за цією нормою"
+            )
+        } else {
+            format!(
+                "Відпустка без збереження заробітної плати за згодою сторін — не більше {max} к. дн. на календарний рік (ч. 1 ст. 26 Закону «Про відпустки»): у {year} році разом {total}"
+            )
+        };
+        out.push(Notice::on(
+            N::VacationUnpaidAgreementOverLimit,
+            FieldError::new(VacationHeader::F.end_date.name(), message),
+        ));
+    }
+    Ok(())
+}
+
+/// Warnings of the unpaid leave of an employee who left the country or is a displaced person (ч. 4
+/// ст. 12 Закону № 2136-IX): before the ground was in force, and above its limit.
+fn unpaid_idp_warnings(
+    leave: &Leave<'_, dyn PostingReads + '_>,
+    out: &mut Vec<Notice>,
+) -> Result<()> {
+    let Leave {
+        ctx, s, start, end, ..
+    } = *leave;
+    let f = VacationHeader::F;
+    let Some(max) = norms::keys::UNPAID_LEAVE_MARTIAL_MAX_DAYS.on(ctx, start)? else {
+        out.push(Notice::on(N::VacationUnpaidIdpNotInForce, FieldError::new(
+            f.vacation_kind.name(),
+            format!(
+                "Відпустка без збереження заробітної плати працівнику, який виїхав за кордон або має статус ВПО (ч. 4 ст. 12 Закону № 2136-IX), на {} не діє: такої підстави ще не було",
+                fmt_date(start)
+            ),
+        )));
+        return Ok(());
+    };
+    let max = max.get();
+    let before: i64 = s
+        .vacations
+        .iter()
+        .filter(|v| v.kind == VacationKind::UnpaidMartialIdp.code())
+        .map(|v| i64::from(calendar_days(v.from, v.to)))
+        .sum();
+    let total = before + i64::from(calendar_days(start, end));
+    if total > max {
+        out.push(Notice::on(N::VacationUnpaidIdpOverLimit, FieldError::new(
+            f.end_date.name(),
+            format!("Відпустка без збереження заробітної плати працівнику, який виїхав за кордон або має статус ВПО, — до {max} к. дн. (ч. 4 ст. 12 Закону № 2136-IX): разом {total}"),
+        )));
+    }
+    Ok(())
+}
+
 /// The working years a vacation covers (header `workYearFrom` / `workYearTo` and `parts`).
-pub fn fill_vacation_parts(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn fill_vacation_parts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
     let f = VacationHeader::F;
     let parts = VacationTables::F.parts;
     doc.header.unset(f.work_year_from);
@@ -1192,28 +1304,33 @@ pub fn fill_vacation_parts(ctx: &dyn engine::BoundedReads, doc: &mut Document) -
     if end < start {
         return Ok(());
     }
-    let Ok(emp) = Employee::load(ctx, &eid.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &eid.id())? else {
         return Ok(());
     };
     let tl = Timeline::load(ctx, &doc.org, &emp)?;
     let mut s = Subject::load(ctx, &doc.org, &emp, &tl, Some(AnyDocRef(doc.id)), end)?;
-    s.vacations
-        .push((doc.id, doc.number.clone(), start, end, kind.to_string()));
+    s.vacations.push(PostedVacation {
+        doc: doc.id,
+        number: doc.number.clone(),
+        from: start,
+        to: end,
+        kind: kind.to_string(),
+    });
     let r = rights_of(ctx, &doc.org, &s, end)?;
-    let mine: Vec<_> = r.parts.iter().filter(|p| p.0 == doc.id).collect();
+    let mine: Vec<_> = r.parts.iter().filter(|p| p.vacation == doc.id).collect();
     if let (Some(first), Some(last)) = (mine.first(), mine.last()) {
-        doc.header.write(f.work_year_from, first.2);
-        doc.header.write(f.work_year_to, last.3);
+        doc.header.write(f.work_year_from, first.year_from);
+        doc.header.write(f.work_year_to, last.year_to);
     }
     let p = VacationPartRow::F;
     let rows = mine
         .iter()
         .map(|part| {
             let mut row = Row::new();
-            row.write(p.kind, part.1.clone());
-            row.write(p.work_year_from, part.2);
-            row.write(p.work_year_to, part.3);
-            row.write(p.days, part.4.normalized());
+            row.write(p.kind, part.kind.clone());
+            row.write(p.work_year_from, part.year_from);
+            row.write(p.work_year_to, part.year_to);
+            row.write(p.days, part.days.normalized());
             row
         })
         .collect();
@@ -1228,22 +1345,18 @@ pub fn post_vacation(ctx: &dyn PostingReads, doc: &Document, set: &mut MovementS
     }
     let p = VacationPartRow::F;
     for r in doc.rows(VacationTables::F.parts.name()) {
-        let (Some(from), days) = (r.read(p.work_year_from)?, r.read(p.days)?) else {
+        let Some(from) = r.read(p.work_year_from)? else {
             continue;
         };
         // The days of the part as the register stores them (a quantity, scale 3; zero when blank).
-        // saturate: an optional value not entered: none (0 / empty) is its meaning, as the form
-        // shows it
-        let days = FractionalDays::from_qty(days.unwrap_or_default().to_qty());
+        let days = FractionalDays::from_qty(r.read_or_default(p.days)?.to_qty());
         if !days.is_positive() {
             continue;
         }
         set.movement(
             VacationDaysMove {
                 employee: doc.header.read_req(VacationHeader::F.employee)?,
-                // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-                // shows it
-                kind: r.read(p.kind)?.unwrap_or_default(),
+                kind: r.read_or_default(p.kind)?,
                 work_year: from,
                 days,
             }

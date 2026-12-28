@@ -4,8 +4,8 @@
 //! force).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use crate::hr::documents::disciplinary_action::{
     DISCIPLINARY_ACTION, DisciplinaryActionHeader, DisciplinaryKind,
@@ -20,20 +20,20 @@ pub const KINDS: &[(&str, &str)] = DisciplinaryKind::OPTIONS;
 
 /// The label for a kind code («» for an unknown code).
 pub fn kind_label(kind: &str) -> &'static str {
-    // saturate: text for the user: a missing value shows as empty text
+    // saturate: a kind outside the list has no name
     DisciplinaryKind::parse(kind).map_or("", DisciplinaryKind::label)
 }
 
 /// `d` plus `months`: the corresponding date, or the last day of the month (ст. 241-1 КЗпП).
-pub fn add_months(d: NaiveDate, months: i64) -> NaiveDate {
-    // A negative term, or one beyond the calendar, keeps `d`
-    // saturate: an open end (no date «по») is the date it is compared with.
-    kernel::Months::of_count(months).after(d).unwrap_or(d)
+pub fn add_months(d: NaiveDate, months: u32) -> NaiveDate {
+    d.checked_add_months(chrono::Months::new(months))
+        // saturate: beyond the calendar of `chrono`, far from the dates of the books
+        .unwrap_or(NaiveDate::MAX)
 }
 
 /// The action's own end date for an action imposed on `date`: a year later (ст. 151, 241-1 КЗпП).
-pub fn valid_to(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<NaiveDate> {
-    let months = i64::from(norms::keys::DISCIPLINARY_VALIDITY_MONTHS.on(ctx, date)?);
+pub fn valid_to(ctx: &dyn module_sdk_ledger::BoundedReads, date: NaiveDate) -> Result<NaiveDate> {
+    let months = norms::keys::DISCIPLINARY_VALIDITY_MONTHS.on(ctx, date)?;
     Ok(add_months(date, months))
 }
 
@@ -50,8 +50,15 @@ pub struct ActionState {
     pub own_to: NaiveDate,
     /// Extended by new actions imposed while it was in force (ст. 151 ч. 1).
     pub valid_to: NaiveDate,
-    /// The removal: document, number, date.
-    pub removed: Option<(Id, String, NaiveDate)>,
+    pub removed: Option<Removal>,
+}
+
+/// The posted order that removed an action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Removal {
+    pub doc: Id,
+    pub number: String,
+    pub date: NaiveDate,
 }
 
 impl ActionState {
@@ -62,7 +69,7 @@ impl ActionState {
 
     /// In force on `d`: imposed, not removed and not expired.
     pub fn active_on(&self, d: NaiveDate) -> bool {
-        self.date <= d && d <= self.valid_to && self.removed.as_ref().is_none_or(|r| r.2 > d)
+        self.date <= d && d <= self.valid_to && self.removed.as_ref().is_none_or(|r| r.date > d)
     }
 }
 
@@ -94,12 +101,12 @@ pub(crate) fn posted(
 pub fn actions(
     ctx: &dyn PostingReads,
     org: &Id,
-    employee: Option<Ref<engine::kinds::Employee>>,
+    employee: Option<Ref<module_sdk_ledger::kinds::Employee>>,
     exclude: Option<AnyDocRef>,
 ) -> Result<Vec<ActionState>> {
     let removals: Vec<Document> = posted(ctx, org, DISCIPLINARY_REMOVAL, exclude)?;
     let mut out = Vec::new();
-    let (f, removal) = (DisciplinaryActionHeader::F, DisciplinaryRemovalHeader::F);
+    let f = DisciplinaryActionHeader::F;
     for d in posted(ctx, org, DISCIPLINARY_ACTION, exclude)? {
         let Some(emp) = d.header.read(f.employee)?.map(|e| e.id()) else {
             continue;
@@ -108,13 +115,6 @@ pub fn actions(
             continue;
         }
         let own_to = valid_to(ctx, d.date)?;
-        let mut removed = None;
-        for r in &removals {
-            if r.header.read(removal.action)?.map(|a| a.id()) == Some(d.id) {
-                removed = Some((r.id, r.number.clone(), r.date));
-                break;
-            }
-        }
         out.push(ActionState {
             doc: d.id,
             number: d.number.clone(),
@@ -122,28 +122,42 @@ pub fn actions(
             employee: emp,
             // The code (empty if blank).
             kind: d.header.read_code(f.kind)?,
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-            // shows it
-            violation: d.header.read(f.violation)?.unwrap_or_default(),
+            violation: d.header.read_or_default(f.violation)?,
             own_to,
             valid_to: own_to,
-            removed,
+            removed: removal_of(&removals, d.id)?,
         });
     }
     out.sort_by(|a, b| a.date.cmp(&b.date).then(a.number.cmp(&b.number)));
-    // A new action imposed while the previous one is in force keeps the previous one in force until
-    // the new one ends (ст. 151 ч. 1 КЗпП; the interpretation is unverified).
+    extend_by_later(&mut out);
+    Ok(out)
+}
+
+/// The first of the removals that names the action.
+fn removal_of(removals: &[Document], action: Id) -> Result<Option<Removal>> {
+    for r in removals {
+        let removed = r.header.read(DisciplinaryRemovalHeader::F.action)?;
+        if removed.map(|a| a.id()) == Some(action) {
+            return Ok(Some(Removal {
+                doc: r.id,
+                number: r.number.clone(),
+                date: r.date,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// A new action imposed while the previous one is in force keeps the previous one in force until
+/// the new one ends (ст. 151 ч. 1 КЗпП; the interpretation is unverified). An extension may reach
+/// the next action, so the pass repeats until nothing changes.
+fn extend_by_later(actions: &mut [ActionState]) {
     loop {
         let mut changed = false;
-        for i in 0..out.len() {
-            for j in 0..out.len() {
-                if i == j || out[j].employee != out[i].employee || out[j].date <= out[i].date {
-                    continue;
-                }
-                let a = &out[i];
-                let removed_before = a.removed.as_ref().is_some_and(|r| r.2 <= out[j].date);
-                if out[j].date <= a.valid_to && !removed_before && out[j].valid_to > a.valid_to {
-                    out[i].valid_to = out[j].valid_to;
+        for i in 0..actions.len() {
+            for j in 0..actions.len() {
+                if extends(&actions[j], &actions[i]) {
+                    actions[i].valid_to = actions[j].valid_to;
                     changed = true;
                 }
             }
@@ -152,14 +166,22 @@ pub fn actions(
             break;
         }
     }
-    Ok(out)
+}
+
+/// Whether `later` is imposed on the same employee while `action` is in force, and ends after it.
+fn extends(later: &ActionState, action: &ActionState) -> bool {
+    later.employee == action.employee
+        && later.date > action.date
+        && later.date <= action.valid_to
+        && action.removed.as_ref().is_none_or(|r| r.date > later.date)
+        && later.valid_to > action.valid_to
 }
 
 /// Actions of an employee in force on a date.
 pub fn active(
     ctx: &dyn PostingReads,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     date: NaiveDate,
     exclude: Option<AnyDocRef>,
 ) -> Result<Vec<ActionState>> {

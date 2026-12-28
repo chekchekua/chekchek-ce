@@ -54,6 +54,7 @@ pub const KZEP_SET: ReferenceSetDef = ReferenceSetDef {
     },
     rows: RowType::of::<KzepRow>(),
     check: Some(check_kzep),
+    for_demo: true,
 };
 
 /// The level of a classifier item (розд. III КЗЕП: «ХХ – розділ; ХХ.XX – підрозділ; XX.XXY –

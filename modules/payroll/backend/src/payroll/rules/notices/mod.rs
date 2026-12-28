@@ -1,7 +1,8 @@
-//! The catalogue of the notices of the module `payroll` (the framework is `engine::notice`),
-//! registered by `crate::model::register`, by part of the area. This file has the averages and the
-//! benefits ([`PayrollNotice`]); the closing steps ([`closing`]), the documents ([`documents`]),
-//! the cards, the forms, the reports and the statistics have files of their own.
+//! The catalogue of the notices of the module `payroll` (the framework is
+//! `module_sdk_ledger::notice`), registered by `crate::model::register`, by part of the area. This
+//! file has the averages and the benefits ([`PayrollNotice`]); the closing steps ([`closing`]), the
+//! documents ([`documents`]), the cards, the forms, the reports and the statistics have files of
+//! their own.
 
 pub mod cards;
 pub mod closing;
@@ -17,8 +18,8 @@ pub use forms::PayrollFormNotice;
 pub use reports::PayrollReportNotice;
 pub use stat::PayrollStatNotice;
 
-use engine::notice::{Fix, Notice, NoticeCatalog, NoticeKind, NoticeNorm, NoticeSpec};
-use engine::prelude::*;
+use module_sdk_ledger::notice::{Fix, Notice, NoticeCatalog, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::domain::rules::average::avg_reasons as r;
 
@@ -26,7 +27,7 @@ use crate::payroll::domain::rules::average::avg_reasons as r;
 const RECORD_AGAIN: &str =
     "Відкрийте документ і запишіть його повторно — запис перерахує середній заробіток і суми";
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the `payroll` module.
     pub enum PayrollNotice {
         /// The person card has no «Стать» (when saved, a card takes it from a valid РНОКПП, so this
@@ -61,6 +62,33 @@ engine::notices! {
             fix: Fix::document(
                 "payroll.indexation_base",
                 "Оформіть документ «Встановлення базового місяця індексації» або заповніть базовий місяць у картці працівника",
+            ),
+        },
+        /// The enterprise of an organization of persons with disabilities pays the ESV at the common
+        /// rates: the accounting policy does not say that the conditions of 5,3 % or 5,5 % are met.
+        EsvDisabledShareNotMarked = "payroll.esv_disabled_share_not_marked" => NoticeSpec {
+            label: "ЄСВ за загальними ставками: умови 5,3 % / 5,5 % не позначено",
+            kind: NoticeKind::Warning,
+            condition: "Ознака платника ЄСВ — підприємство УТОГ, УТОС чи іншої громадської \
+                        організації осіб з інвалідністю, а в обліковій політиці місяця не \
+                        позначено, що умови пільгової ставки виконано",
+            norm: NoticeNorm::law("Закон № 2464-VI", "ст. 8 ч. 14"),
+            fix: Fix::policy(
+                "payroll.esvDisabledShareMet",
+                "Якщо осіб з інвалідністю не менш як 50 % працюючих, а їхній фонд оплати праці — не менш як 25 % витрат на оплату праці, позначте «ЄСВ 5,3 % / 5,5 %: умови виконано» з потрібного місяця й перерахуйте зарплату",
+            ),
+        },
+        /// The reduced rate is applied, and the shares of the month are less than the law wants.
+        EsvDisabledShareBelow = "payroll.esv_disabled_share_below" => NoticeSpec {
+            label: "ЄСВ 5,3 % / 5,5 %: частки місяця менші за потрібні",
+            kind: NoticeKind::Warning,
+            condition: "В обліковій політиці позначено, що умови пільгової ставки ЄСВ виконано, а \
+                        осіб з інвалідністю в місяці менше 50 % або їхній фонд оплати праці \
+                        менший за 25 %",
+            norm: NoticeNorm::law("Закон № 2464-VI", "ст. 8 ч. 14"),
+            fix: Fix::policy(
+                "payroll.esvDisabledShareMet",
+                "Перевірте чисельність і фонд оплати праці місяця; якщо умов не виконано, зніміть позначку «ЄСВ 5,3 % / 5,5 %: умови виконано» з цього місяця й перерахуйте зарплату",
             ),
         },
         /// The annual limit of a Дія Сіті specialist in a year when accounting starts after 1

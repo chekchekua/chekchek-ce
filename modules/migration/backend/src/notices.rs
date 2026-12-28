@@ -1,11 +1,12 @@
-//! The `migration` module's notice catalogue (the frame is `engine::notice`), registered by
+//! The `migration` module's notice catalogue (the frame is `module_sdk_ledger::notice`), registered
+//! by
 //! `crate::register`: the warnings of a migration run (in the report of `migration.preview` and
 //! `migration.import`, [`crate::report::Report::notice`]) and of reading its files. A warning never
 //! stops the import.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `migration`.
     pub enum MigrationNotice {
         VatPayerByIpn = "migration.vat_payer_by_ipn" => NoticeSpec {
@@ -179,7 +180,7 @@ engine::notices! {
         BatchesMerged = "migration.batches_merged" => NoticeSpec {
             label: "Партії номенклатури зведено в одну",
             kind: NoticeKind::Warning,
-            condition: "Кілька партій однієї номенклатури на складі у файлі зведено в одну з середньою ціною",
+            condition: "Кілька партій однієї номенклатури на складі зведено в одну з середньою ціною: у файлі не видно черговості надходження, або їх так перенесено раніше",
             norm: NoticeNorm::Program { reason: "Далі ФІФО рахує від середньої ціни залишку" },
             fix: Fix::method("migration.preview", "Перевірте ціну залишку номенклатури"),
         },
@@ -286,7 +287,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Облік ФОП починається не з 1 січня",
             norm: NoticeNorm::law("ПКУ", "п. 291.4, 296.3"),
-            fix: Fix::document_with(engine::caps::Cap::SingleTaxOpening.code(), "Введіть дохід з 1 січня і податок останньої декларації документом «Вступні дані єдиного податку»"),
+            fix: Fix::document_with(module_sdk_ledger::caps::Cap::SingleTaxOpening.code(), "Введіть дохід з 1 січня і податок останньої декларації документом «Вступні дані єдиного податку»"),
         },
         ContractDefault = "migration.contract_default" => NoticeSpec {
             label: "Для контрагента створено договір",
@@ -309,6 +310,27 @@ engine::notices! {
             norm: NoticeNorm::Program { reason: "Бухгалтер бачить, яку касу створило перенесення" },
             fix: Fix::catalog("cash_desk", "Перевірте картку каси"),
         },
+        WarehouseDefault = "migration.warehouse_default" => NoticeSpec {
+            label: "Склад підставлено",
+            kind: NoticeKind::Warning,
+            condition: "Рядки залишків запасів не мають складу, а склад у програмі один",
+            norm: NoticeNorm::Program { reason: "Бухгалтер бачить, на який склад віднесено залишки" },
+            fix: Fix::catalog("warehouse", "Якщо складів кілька, створіть їх і вкажіть склад у колонці аналітики файла"),
+        },
+        StockAccountNotInCard = "migration.stock_account_not_in_card" => NoticeSpec {
+            label: "Рахунок залишку не такий, як у картці",
+            kind: NoticeKind::Warning,
+            condition: "Залишок номенклатури — на іншому рахунку запасів, ніж у картці програми, або на кількох рахунках",
+            norm: NoticeNorm::Program { reason: "Наступні надходження проводяться на рахунок картки, а залишок лишається на рахунку файла" },
+            fix: Fix::catalog("item", "Вкажіть «Рахунок обліку запасу» в картці номенклатури"),
+        },
+        AssetDivisionDropped = "migration.asset_division_dropped" => NoticeSpec {
+            label: "Підрозділ ОЗ не перенесено",
+            kind: NoticeKind::Warning,
+            condition: "Список основних засобів має підрозділ, а рахунок витрат на амортизацію не веде аналітики «Підрозділ»",
+            norm: NoticeNorm::Program { reason: "Аналітика рахунку — за Інструкцією № 291: підрозділи ведуться на виробничих рахунках" },
+            fix: Fix::catalog("fixed_asset", "Якщо амортизація належить підрозділу, оберіть у картці рахунок витрат, що веде підрозділи"),
+        },
         MidYearTurnovers = "migration.mid_year_turnovers" => NoticeSpec {
             label: "Обороти з 1 січня не перенесено",
             kind: NoticeKind::Warning,
@@ -321,7 +343,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Файли мають обороти доходів і витрат з 1 січня, а організація — ФОП",
             norm: NoticeNorm::Program { reason: "Підприємець не складає фінансової звітності: дохід з 1 січня вноситься вступними даними єдиного податку" },
-            fix: Fix::document_with(engine::caps::Cap::SingleTaxOpening.code(), "Введіть дохід з 1 січня документом «Вступні дані єдиного податку»"),
+            fix: Fix::document_with(module_sdk_ledger::caps::Cap::SingleTaxOpening.code(), "Введіть дохід з 1 січня документом «Вступні дані єдиного податку»"),
         },
         TurnoversYearEnd = "migration.turnovers_year_end" => NoticeSpec {
             label: "Обороти доходів і витрат на кінець року не перенесено",

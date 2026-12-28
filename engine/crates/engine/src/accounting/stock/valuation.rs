@@ -18,8 +18,9 @@
 use kernel::{Amount, Id, Qty};
 use serde_json::{Value, json};
 
+use super::costing::BATCH;
 use super::register::STOCK;
-use super::target::{LessAttr, PlaceAttr, ReceiveAttr};
+use super::target::{LessAttr, PlaceAttr, ReceiveAttr, SplitAttr, SplitIntoAttr};
 use crate::platform::document::{CostingRequest, Loc, MovementSet};
 use crate::platform::ledger::accounts::Chart;
 
@@ -36,6 +37,11 @@ pub const RECEIVE_AS: &str = "receiveAs";
 /// a fixed amount, which the product does not take
 /// (`[{"register", "location", "item", "qty", "amount", "account"}]`).
 pub const LESS: &str = "less";
+
+/// Attribute of an issue whose cost several items of the same document share by weights (the parts of
+/// a kit taken apart): `{"parts": [{"register", "location", "item", "qty", "weight", "account"}],
+/// "asIn"}`. `asIn` is the document that put the parts together ([`super::SplitSpec::as_in`]).
+pub const SPLIT_INTO: &str = "splitInto";
 
 /// A place of a valued register with the account that keeps it: the warehouse of `stock` on a
 /// stock account, a commission agent on 283, a processor on 206.
@@ -122,6 +128,16 @@ pub struct Less {
     pub amount: Amount,
 }
 
+/// A part received from an issue that is split ([`Valuation::Split`]). Its weight gives its share of
+/// the cost, unless the split takes the costs from the document that put the parts together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub to: StockPlace,
+    pub item: Id,
+    pub qty: Qty,
+    pub weight: Amount,
+}
+
 /// What a document asks the provider of the costing protocol to value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Valuation {
@@ -159,6 +175,25 @@ pub enum Valuation {
         plus: Amount,
         inputs: Vec<Input>,
         content: String,
+    },
+    /// An issue of `qty` of `item` whose cost the `parts` received by the same document share (a kit
+    /// taken apart): Дт the account of the part Кт the account of `from`. The parts share the cost
+    /// by their weights, or, with `as_in`, return at the cost with which that document wrote them
+    /// off, and what is left goes Дт `dr` ([`super::SplitSpec::shares`]). The amounts add up to the
+    /// cost of the issue exactly, also after a recalculation or a later correction of the cost.
+    Split {
+        from: StockPlace,
+        item: Id,
+        qty: Qty,
+        /// The batch issued first (the receipt document), if the document names one.
+        batch: Option<Id>,
+        parts: Vec<Part>,
+        /// The document that put the parts together.
+        as_in: Option<Id>,
+        dr: GlSide,
+        content: String,
+        /// The line of the request (1-based; 0 means the next line).
+        line: i64,
     },
 }
 
@@ -201,6 +236,48 @@ pub fn requests(chart: &Chart, v: Valuation) -> Vec<CostingRequest> {
                 .content(content)
                 .line(line),
             ]
+        }
+        Valuation::Split {
+            from,
+            item,
+            qty,
+            batch,
+            parts,
+            as_in,
+            dr,
+            content,
+            line,
+        } => {
+            let subs = dr.subs.iter().map(|(k, v)| (k.as_str(), *v));
+            let split = SplitIntoAttr {
+                parts: parts
+                    .iter()
+                    .map(|p| SplitAttr {
+                        place: PlaceAttr::of_place(&p.to),
+                        item: p.item,
+                        qty: p.qty,
+                        weight: p.weight,
+                        account: &p.to.account,
+                    })
+                    .collect(),
+                as_in,
+            };
+            let mut r = CostingRequest::of_register(
+                from.register,
+                from.location.clone(),
+                item,
+                qty,
+                &dr.account,
+                &from.account,
+            )
+            .dr_by_kind(chart, subs)
+            .attr_value(SPLIT_INTO, split.value())
+            .content(content)
+            .line(line);
+            if let Some(batch) = batch {
+                r = r.attr_value(BATCH, json!(batch));
+            }
+            vec![r]
         }
         Valuation::Transfer {
             from,
@@ -335,6 +412,82 @@ mod tests {
         .try_into()
         .unwrap();
         assert_eq!(s.attrs, Some(json!({"transferTo": wh2.to_string()})));
+    }
+
+    #[test]
+    fn a_split_names_its_parts_and_its_amounts_add_up_to_the_cost() {
+        let chart = Chart::from_accounts(chart_291());
+        let (wh, kit, a, b, batch) = (Id::new(), Id::new(), Id::new(), Id::new(), Id::new());
+        let part = |item, weight| Part {
+            to: StockPlace::stock(wh, "281"),
+            item,
+            qty: Qty::from_int(1),
+            weight: Amount::from_int(weight),
+        };
+        let [r] = requests(
+            &chart,
+            Valuation::Split {
+                from: StockPlace::stock(wh, "281"),
+                item: kit,
+                qty: Qty::from_int(1),
+                batch: Some(batch),
+                parts: vec![part(a, 1), part(b, 2)],
+                as_in: Some(batch),
+                dr: GlSide::new("949"),
+                content: "Розукомплектування".into(),
+                line: 1,
+            },
+        )
+        .try_into()
+        .unwrap();
+        assert_eq!(
+            (r.dr_account.as_str(), r.cr_account.as_str()),
+            ("949", "281")
+        );
+        let attrs = r.attrs.as_ref().unwrap();
+        assert_eq!(attrs[SPLIT_INTO]["parts"][1]["item"], json!(b));
+        assert_eq!(attrs[SPLIT_INTO]["parts"][1]["account"], json!("281"));
+        assert_eq!(attrs[SPLIT_INTO]["asIn"], json!(batch));
+        assert_eq!(attrs[BATCH], json!(batch));
+
+        let key = |item| super::super::key::StockKey::at(STOCK, Loc::one(wh), item);
+        let spec = super::super::target::SplitSpec {
+            parts: [(a, 1), (b, 2)]
+                .map(|(item, weight)| super::super::target::SplitPart {
+                    key: key(item),
+                    qty: Qty::from_int(1),
+                    weight: Amount::from_int(weight),
+                    account: "281".into(),
+                })
+                .into(),
+            as_in: Some(batch),
+        };
+        let uah = |s: &str| s.parse::<Amount>().unwrap();
+        // By weights 1 : 2 of 100,00: 33,333… and 66,666…; the kopeck left goes to the larger
+        // remainder
+        let (parts, rest) = spec.shares(uah("100"), None).unwrap();
+        assert_eq!((parts, rest), (vec![uah("33.33"), uah("66.67")], uah("0")));
+        // At their costs: what the parts leave is the rest
+        let costs = [uah("640"), uah("160")];
+        let (parts, rest) = spec.shares(uah("870"), Some((&costs, uah("870")))).unwrap();
+        assert_eq!((parts, rest), (costs.to_vec(), uah("70")));
+        // An average cost above that of the assembly: 750,00 in the proportion 400 : 50 : 50
+        let costs = [uah("400"), uah("50")];
+        let (parts, rest) = spec.shares(uah("750"), Some((&costs, uah("500")))).unwrap();
+        assert_eq!((parts, rest), (vec![uah("600"), uah("75")], uah("75")));
+        // Nothing was lost: nothing is left, however far the average is from the assembly
+        let costs = [uah("400"), uah("100")];
+        let (parts, rest) = spec.shares(uah("750"), Some((&costs, uah("500")))).unwrap();
+        assert_eq!((parts, rest), (vec![uah("600"), uah("150")], uah("0")));
+        // A kopeck of rounding is not a rest
+        let costs = [uah("33.33"), uah("66.66")];
+        let (parts, rest) = spec.shares(uah("100"), Some((&costs, uah("100")))).unwrap();
+        assert_eq!((parts, rest), (vec![uah("33.33"), uah("66.67")], uah("0")));
+        // Costs above the whole: shared by them
+        let (parts, rest) = spec
+            .shares(uah("60"), Some((&[uah("80"), uah("40")], uah("60"))))
+            .unwrap();
+        assert_eq!((parts, rest), (vec![uah("40"), uah("20")], uah("0")));
     }
 
     #[test]

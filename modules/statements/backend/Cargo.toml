@@ -9,10 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-engine = { workspace = true }
-print = { workspace = true }
-kernel = { workspace = true }
-rusqlite = { workspace = true }
+module-sdk-ledger = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 chrono = { workspace = true }
@@ -20,16 +17,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-# Typed use case inputs (`engine::input!`)
+# Typed use case inputs (`module_sdk_ledger::input!`)
 livr = { workspace = true }
 # Typed results of the use cases (`result_schema`)
 schemars = { workspace = true, features = ["chrono04", "rust_decimal1"] }
-# DPS XML of the financial statements J09…
-regforms = { workspace = true }
 
 [dev-dependencies]
-# the test constructors of the engine (`engine::testing::diagnostic`)
-engine = { workspace = true, features = ["test-stubs"] }
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
 proptest = { workspace = true }
 
 [lints]

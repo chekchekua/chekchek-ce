@@ -29,18 +29,18 @@ pub mod print {
     pub mod consignment_report;
 }
 
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::document::BasedOnCheck;
-use engine::kinds::{Contract, Counterparty, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::settlements::register::SettlementRecord;
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Contract, Counterparty, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::settlements::register::SettlementRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind, Ref,
     Remainder, Taken, TypedRow,
 };
-use engine::vat::VatRate;
-use engine::vat::input::VatInput;
-use kernel::Percent;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::input::VatInput;
 
 use super::codes::{ConsignmentReport, ConsignmentTransfer};
 use super::common::{
@@ -50,7 +50,7 @@ use super::common::{
 use crate::model::AgentKind;
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ConsignmentReport => header = ConsignmentReportHeader, tables = ConsignmentReportTables, totals = ConsignmentReportTotals
 );
 
@@ -68,7 +68,7 @@ pub struct ConsignmentReportHeader {
     /// The commission agent, the deal party; filled from the contract while blank.
     #[field(
         label = "Комісіонер",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::COMMISSION_AGENT, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -172,6 +172,7 @@ impl DocumentType for ConsignmentReportType {
             ConsignmentReport::CODE,
             "Звіт комісіонера",
             "Звіти комісіонерів")
+        .keywords(&["комісійна торгівля", "звіт про продаж", "консигнація"])
         .moves(&[
             AgentStockRecord::CODE,
             SettlementRecord::CODE,
@@ -193,7 +194,7 @@ impl DocumentType for ConsignmentReportType {
         .base_side_none("the transfer only fills the commission agent, the contract and the goods; the stock at the agent and the settlements are booked by the counterparty and the contract of the report")
         // The transfer only fills the agent and the goods: the report settles the balance of the
         // commission contract.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .header_of::<ConsignmentReportHeader>()
         // Semantic groups; the agent and the contract are the report itself.
         .facet(
@@ -227,7 +228,7 @@ impl DocumentType for ConsignmentReportType {
     /// of the transfer.
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         Ok(if src.is_posted() {
@@ -239,7 +240,11 @@ impl DocumentType for ConsignmentReportType {
         })
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ConsignmentReportHeader::F;
         let prices = prices_of_doc(ctx, doc, f.contract)?;
         let (total, vat) = recalc_priced(
@@ -280,11 +285,11 @@ impl DocumentType for ConsignmentReportType {
 }
 
 /// The input VAT rows of a report for the engine (`app.vat_input_rows`): [`fee_input_vat`].
-fn input_vat(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<VatInput> {
+fn input_vat(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<VatInput> {
     let f = ConsignmentReportHeader::F;
     fee_input_vat(
         ctx,
-        &engine::vat::VatRates::on(ctx, doc.date)?,
+        &module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?,
         // saturate: a blank field of a draft counts as zero, as in the form and in the
         // recalculation
         doc.header.read(f.fee_amount)?.unwrap_or_default(),
@@ -293,15 +298,15 @@ fn input_vat(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<VatInput>
 }
 
 /// The rate of the fee's service: the card's rate by the shared rule of the core
-/// ([`engine::vat::item_rate`]), or, if no service is named, the basic rate of `rates` (пп. «а»
-/// п. 193.1 ПКУ).
+/// ([`module_sdk_ledger::vat::item_rate`]), or, if no service is named, the basic rate of `rates`
+/// (пп. «а» п. 193.1 ПКУ).
 pub(super) fn fee_rate(
-    ctx: &dyn engine::BoundedReads,
-    rates: &engine::vat::VatRates,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    rates: &module_sdk_ledger::vat::VatRates,
     service: Option<Ref<Item>>,
 ) -> Result<VatRate> {
     match service {
-        Some(s) => engine::vat::item_rate_of(ctx, s, rates),
+        Some(s) => module_sdk_ledger::vat::item_rate_of(ctx, s, rates),
         None => rates.standard(),
     }
 }
@@ -309,8 +314,8 @@ pub(super) fn fee_rate(
 /// The input VAT of a report: the fee of the agent, one row of the service «Комісійна
 /// винагорода» (пп. 14.1.185, п. 198.1, 198.6 ПКУ).
 pub(super) fn fee_input_vat(
-    ctx: &dyn engine::BoundedReads,
-    rates: &engine::vat::VatRates,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    rates: &module_sdk_ledger::vat::VatRates,
     fee: Amount,
     service: Option<Ref<Item>>,
 ) -> Result<VatInput> {
@@ -339,31 +344,31 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ConsignmentReportType)
         .print(print::consignment_report::ConsignmentReportForm)
         .typed::<ConsignmentReport>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         .based_on::<ConsignmentTransfer>()
         // The report of a commission agent (the sale to the customer, 361 / 681 under the contract
         // of commission) moves the settlements of the core.
-        .legal_paths(engine::settlements::register::RULES);
-    // The rows of the supplier's tax invoice that carry its input VAT (`engine::vat::input`). By
-    // the capability `VAT_INPUT` the document is also a legal operation of the rule of mod-vat
-    // (D06): the fee of an agent or a processor who is not a VAT payer gives no input VAT (п. 198.6
-    // ПКУ).
-    let rows: engine::vat::input::InputRows = input_vat;
-    m.contribute::<engine::vat::input::VatInputRows>(
-        engine::app::ByDocType::of::<ConsignmentReport>(rows),
+        .legal_paths(module_sdk_ledger::settlements::register::RULES);
+    // The rows of the supplier's tax invoice that carry its input VAT
+    // (`module_sdk_ledger::vat::input`). By the capability `VAT_INPUT` the document is also a legal
+    // operation of the rule of mod-vat (D06): the fee of an agent or a processor who is not a VAT
+    // payer gives no input VAT (п. 198.6 ПКУ).
+    let rows: module_sdk_ledger::vat::input::InputRows = input_vat;
+    m.contribute::<module_sdk_ledger::vat::input::VatInputRows>(
+        module_sdk_ledger::app::ByDocType::of::<ConsignmentReport>(rows),
     );
 }
 
-/// Invariants of a report on its structure (`engine::typed::DocInvariants`): the agent's commission
-/// contract, the goods, a fee within the revenue, the period of the report. The document is read as
-/// a draft, so these errors come together with the generic ones.
+/// Invariants of a report on its structure (`module_sdk_ledger::typed::DocInvariants`): the agent's
+/// commission contract, the goods, a fee within the revenue, the period of the report. The document
+/// is read as a draft, so these errors come together with the generic ones.
 impl DocInvariants for ConsignmentReport {
     type Reading = DocDraft<ConsignmentReport>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ConsignmentReportHeader::F;
@@ -415,7 +420,7 @@ impl FromBasis<ConsignmentTransfer> for ConsignmentReport {
     fn from_basis(
         basis: &DocDraft<ConsignmentTransfer>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = ConsignmentReportHeader::F;
@@ -435,13 +440,13 @@ impl FromBasis<ConsignmentTransfer> for ConsignmentReport {
     }
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): the goods the agent
-/// sold.
-impl engine::vat::supply::SupplyLines for ConsignmentReport {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): the goods
+/// the agent sold.
+impl module_sdk_ledger::vat::supply::SupplyLines for ConsignmentReport {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
 }

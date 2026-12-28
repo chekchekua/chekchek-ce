@@ -11,6 +11,7 @@ import 'package:oblik/core/ui/pickers/pickers.dart';
 import 'package:oblik/features/regforms/regforms_page/regforms_package_panel.dart';
 import 'package:oblik/features/regforms/regforms_page/regforms_page.dart';
 
+import '../../../core/ui/ds/page/key_scroll/key_scroll_harness.dart';
 import '../../../harness_core/harness.dart';
 
 class RegformsPageHarness extends Harness {
@@ -43,6 +44,10 @@ class RegformsPageHarness extends Harness {
   /// A click on the cell: the package of that form and period.
   Future<void> openCell(String form, String period) => cell(form, period).tap();
 
+  /// Why the card of report [key] has no periods to file in the year.
+  WidgetHarness noPeriods(String key) =>
+      byKey(WidgetHarness.kind, Key('regforms-no-periods-$key'));
+
   /// The module filter tab [module] (`vat`, `closing`, `all`).
   WidgetHarness moduleTab(String module) =>
       byKey(WidgetHarness.kind, Key('regforms-module-$module'));
@@ -62,6 +67,10 @@ class RegformsPageHarness extends Harness {
   /// «Сформувати з документа…» of a per-document form.
   ButtonHarness pickDocumentButton(String form) =>
       button(Key('regforms-pick-$form'));
+
+  /// «Гіг-контракт…» of a form made for a card too.
+  ButtonHarness pickCardButton(String form) =>
+      button(Key('regforms-pick-card-$form'));
 
   /// The document picker of a per-document form (in the overlay).
   RegDocumentPickerHarness get documentPicker => screen.byKey(
@@ -148,6 +157,13 @@ class RegPackagePanelHarness extends Harness {
   WidgetHarness get values =>
       byKey(WidgetHarness.kind, const Key('regforms-values'));
 
+  /// «Суми — у тис. грн» of a form in thousands.
+  WidgetHarness get unitNote =>
+      byKey(WidgetHarness.kind, const Key('regforms-unit'));
+
+  /// The tab shown, scrolled with the keyboard.
+  DsKeyScrollHarness get scroll => first(DsKeyScrollHarness.kind);
+
   /// The form lines in the shown file (`grid:regforms.values`).
   WidgetHarness get lines =>
       byKey(WidgetHarness.kind, const Key('regforms-lines'));
@@ -223,6 +239,10 @@ class RegPackagePanelHarness extends Harness {
   /// («Стать невідома» leads to the person card).
   ButtonHarness issueOpenCard(int position) =>
       button(Key('regforms-issue-open-$position'));
+
+  /// The page of a module that corrects the remark at [position].
+  ButtonHarness issueRemedy(int position) =>
+      button(Key('regforms-issue-remedy-$position'));
   ButtonHarness get exportButton => button(const Key('action-export'));
 
   /// The marker of a file checked against the XSD.

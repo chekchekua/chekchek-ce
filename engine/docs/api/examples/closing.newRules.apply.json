@@ -1,0 +1,97 @@
+{
+  "method": "closing.newRules.apply",
+  "examples": [
+    {
+      "name": "Повторний виклик нічого не змінює",
+      "description": "Сценарій «Файл звіту вивантажено лише для перевірки: нові правила діють з відкритого місяця, резерв нараховано», крок 11 «Повторний виклик нічого не змінює»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-07"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "from": "2026-07",
+          "rules": []
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/exported-report-was-only-to-check",
+        "step": 11,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Увімкнути нові правила не можна",
+      "description": "Сценарій «Звіт подано: відкриті місяці його періоду рахуються як у поданому, нові правила для них не вмикаються», крок 11 «Увімкнути нові правила не можна»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-07"
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Липень 2026: звіт за цей період подано, тож місяць рахується так, як у поданому звіті. Помилку поданого звіту виправляє уточнюючий (п. 50.1 ПКУ)",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/filed-report-keeps-the-month",
+        "step": 11,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Закритий місяць – відмова",
+      "description": "Сценарій «Файл звіту вивантажено лише для перевірки: нові правила діють з відкритого місяця, резерв нараховано», крок 9 «Закритий місяць – відмова»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-06"
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Червень 2026 закрито або захищено датою заборони змін: нові правила починаються з відкритого місяця",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "from",
+              "message": "Червень 2026 закрито або захищено датою заборони змін: нові правила починаються з відкритого місяця",
+              "code": "BUSINESS_RULE",
+              "rule": null,
+              "params": null,
+              "pointer": "/from"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "old-data-fixture/exported-report-was-only-to-check",
+        "step": 9,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

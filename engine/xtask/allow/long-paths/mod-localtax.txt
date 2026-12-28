@@ -1,0 +1,11 @@
+# The zone `mod-localtax` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/localtax/backend/src/closing/local_taxes.rs 1
+modules/localtax/backend/src/domain/land.rs 1
+modules/localtax/backend/src/extensions/tax.rs 1
+modules/localtax/backend/src/model/objects.rs 3
+modules/localtax/backend/src/registers/localtax_settlements.rs 1
+modules/localtax/backend/src/rules/rate_present.rs 1
+modules/localtax/backend/src/setup/mod.rs 3
+modules/localtax/backend/src/usecases/luxury_car_import.rs 1

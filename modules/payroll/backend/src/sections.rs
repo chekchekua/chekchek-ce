@@ -4,10 +4,10 @@
 //! keep the standard layout wherever the module is registered. The personnel record processors come
 //! first.
 
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement, ProcessorMeta, Visibility};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Placement, ProcessorMeta, Visibility};
 
 use crate::hr::documents::dismissal::Dismissal;
 use crate::hr::documents::hire::Hire;
@@ -25,6 +25,25 @@ use crate::payroll::model::catalogs::accrual_kind::AccrualKindItem;
 use crate::payroll::reports::payslip::print::payslip::PAYSLIP;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
+    personnel_screens(m);
+    items(m);
+    payroll_screens(m);
+    // Places the module's program settings in both its sections: the horizons and tolerances of
+    // «Кадри» and the cap on union dues of «Зарплата».
+    for section in ["hr", "payroll"] {
+        m.menu(Menu::processor(module_sdk_ledger::settings::screen(
+            m.id(),
+            section,
+            900,
+        )));
+    }
+    for action in actions() {
+        m.menu(Menu::action(action));
+    }
+}
+
+/// The special screens of «Кадри».
+fn personnel_screens(m: &mut ModuleBuilder<'_>) {
     // Special screens of the client: the client opens `route`, the method feeds it. The timesheet
     // has none, because its cells are edited in the form of the document (the matrix of the table
     // `cells`); `hr.timeSheetGrid.get` is only an API method.
@@ -80,9 +99,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             processor
         }));
     }
+}
+
+/// The documents, the catalogs and the reports of the module.
+fn items(m: &mut ModuleBuilder<'_>) {
     let doc = |s: &str, o: u32| Placement::new(s, "documents", o);
     let cat = |s: &str, o: u32| Placement::new(s, "catalogs", o);
     let rep = |s: &str, o: u32| Placement::new(s, "reports", o);
+
     // The cards of the core `employee` (in «Кадри» 10, in «Зарплата» 20) and `position` («Кадри»
     // 20) are placed by the extensions of the area (`crate::hr::extensions`)
     for (item, placement) in [
@@ -128,7 +152,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             ItemRef::report("payroll.tax_report"),
             Placement::new("reporting", "regulatory", 20)
                 .visible(Visibility::all([
-                    Visibility::flag(engine::ProfileFlag::HasEmployees),
+                    Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
                     Visibility::legal_entity(),
                 ]))
                 .without_grant(),
@@ -139,7 +163,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             ItemRef::report("payroll.tax_quarterly"),
             Placement::new("reporting", "regulatory", 20)
                 .visible(Visibility::all([
-                    Visibility::flag(engine::ProfileFlag::HasEmployees),
+                    Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
                     Visibility::fop(),
                 ]))
                 .without_grant(),
@@ -147,6 +171,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     ] {
         m.menu(Menu::place(item, placement));
     }
+}
+
+/// The processors of «Зарплата» and the screen of its forms.
+fn payroll_screens(m: &mut ModuleBuilder<'_>) {
     m.menu(Menu::processor(
         standard_processor("payroll.calculate", "Розрахувати зарплату", "payroll", 10)
             .route("/payroll")
@@ -166,23 +194,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .method("payroll.diiaCityCompliance.get")
         .on_month()
         .hint("Вимоги ст. 5 Закону № 1667-IX за місяцями, донарахування")
-        .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        .visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::DiiaCityResident,
+        )),
     ));
     // The screen of the module's forms (J0500111 with its annexes: [`crate::payroll::regforms`]).
-    let screen = regforms::screen(m.id(), "payroll", 50);
+    let screen = module_sdk_ledger::xml::screen(m.id(), "payroll", 50);
     m.menu(Menu::processor(screen));
-    // Places the module's program settings in both its sections: the horizons and tolerances of
-    // «Кадри» and the cap on union dues of «Зарплата».
-    for section in ["hr", "payroll"] {
-        m.menu(Menu::processor(engine::settings::screen(
-            m.id(),
-            section,
-            900,
-        )));
-    }
-    for action in actions() {
-        m.menu(Menu::action(action));
-    }
 }
 
 /// The «Створити» actions of the «Кадри» and «Зарплата» workplaces (plan «Робоче місце ділянки»,
@@ -216,7 +234,7 @@ fn actions() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use crate::PayrollModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module places every one of its types (without the core's default layout) and keeps its
     /// processors and the screen of its forms (the regforms module registers its method
@@ -224,7 +242,7 @@ mod tests {
     #[test]
     fn the_module_alone_places_its_types() {
         let t = TestApp::builder()
-            .platform(regforms::RegformsModule)
+            .platform(module_sdk_ledger::xml::RegformsModule)
             .module(PayrollModule)
             .build();
         assert!(

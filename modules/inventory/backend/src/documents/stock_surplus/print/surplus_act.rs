@@ -10,16 +10,22 @@
 //! ч. 2 ст. 9 Закону № 996-XIV); and the signatures of the commission and of the responsible person
 //! who takes the goods into custody.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::stock_surplus::{StockSurplus, StockSurplusHeader, StockSurplusTables};
 use crate::print::common::{
-    Approval, act_responsible, approval, count_basis, document, item_text, source, warehouse_text,
+    Approval, act_approval, act_responsible, count_basis, document, item_text, source,
+    warehouse_text,
 };
 
 /// Code of the form.
@@ -40,7 +46,7 @@ struct SurplusActData<'a> {
     number: &'a str,
     date: String,
     org: &'a Party,
-    approval: Approval,
+    approval: Option<Approval>,
     warehouse: String,
     responsible: PersonLine,
     basis: String,
@@ -72,7 +78,8 @@ impl PrintForm for SurplusAct {
         let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
         let basis = count_basis(ctx, doc)?;
         let responsible = act_responsible(ctx, &basis, &warehouse, doc.date)?;
-        let members = print::commission::members_of(ctx, &basis.commission, doc.date)?;
+        let members = commission::members_of(ctx, &basis.commission, doc.date)?;
+        let signers = ActSigners::of(&org, members, responsible).appointed_by(basis.order.clone());
 
         let mut table = Table::new(vec![
             Col::center("№"),
@@ -116,11 +123,6 @@ impl PrintForm for SurplusAct {
         } else {
             "під час інвентаризації виявлено лишки"
         };
-        let mut signatures = print::commission::signatures(&members);
-        signatures.push(data::signatory_signature(
-            "Цінності прийняв на відповідальне зберігання",
-            responsible.as_ref(),
-        ));
 
         let data = SurplusActData {
             frame: Frame::document(ctx, doc, TITLE),
@@ -128,15 +130,14 @@ impl PrintForm for SurplusAct {
             number: &doc.number,
             date: format::date_long(doc.date),
             org: &org,
-            approval: approval(&org),
+            approval: act_approval(&org, &signers),
             warehouse: warehouse.with_address(),
-            opening: format!(
-                "{} склала цей акт про те, що {found} наведених нижче запасів, які підлягають \
+            opening: signers.statement(&format!(
+                "{found} наведених нижче запасів, які підлягають \
                  оприбуткуванню за обліковою ціною або оцінкою можливого використання на дату \
-                 складання акта.",
-                print::commission::opening(&members, responsible.as_ref(), "")
-            ),
-            responsible: PersonLine::of(responsible.as_ref()),
+                 складання акта."
+            )),
+            responsible: PersonLine::of(signers.responsible()),
             basis: basis.text,
             lines: table,
             count: rows.len(),
@@ -145,7 +146,7 @@ impl PrintForm for SurplusAct {
             accounts,
             income_item,
             comment: &doc.comment,
-            signatures,
+            signatures: signers.signatures("Цінності прийняв на відповідальне зберігання"),
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))
     }

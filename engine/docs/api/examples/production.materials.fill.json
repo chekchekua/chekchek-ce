@@ -43,6 +43,7 @@
             "expense": {
               "account": "23"
             },
+            "basis": "",
             "derivedValues": {
               "division": "$press"
             },

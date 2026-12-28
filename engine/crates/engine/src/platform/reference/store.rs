@@ -172,6 +172,49 @@ impl PackStore {
             ))
         }))
     }
+
+    /// The test pack as it was before the sets `absent` existed: an older pack of the installation.
+    #[cfg(any(test, feature = "test-stubs"))]
+    pub fn test_without(absent: &[&str]) -> Result<Arc<PackStore>, super::PackError> {
+        PackStore::test_changed(|sets| sets.retain(|(code, _)| !absent.contains(&code.as_str())))
+    }
+
+    /// The test pack with the rows `more` in its set `code`: a title the official pack has and the
+    /// test one does not.
+    #[cfg(any(test, feature = "test-stubs"))]
+    pub fn test_with(code: &str, more: &[SetRow]) -> Result<Arc<PackStore>, super::PackError> {
+        PackStore::test_changed(|sets| {
+            for (_, rows) in sets.iter_mut().filter(|(c, _)| c == code) {
+                rows.extend_from_slice(more);
+                rows.sort_by(|a, b| a.key.cmp(&b.key));
+            }
+        })
+    }
+
+    #[cfg(any(test, feature = "test-stubs"))]
+    fn test_changed(
+        change: impl FnOnce(&mut Vec<(String, Vec<SetRow>)>),
+    ) -> Result<Arc<PackStore>, super::PackError> {
+        let keys = TrustedKeys::with_test_key();
+        let pack = PackFile::open(TEST_PACK, &keys, Unsigned::Refuse)?;
+        let mut manifest = pack.manifest.clone();
+        let mut sets: Vec<(String, Vec<SetRow>)> = manifest
+            .sets
+            .iter()
+            .map(|s| (s.code.clone(), pack.rows(&s.code).to_vec()))
+            .collect();
+        change(&mut sets);
+        manifest
+            .sets
+            .retain(|s| sets.iter().any(|(code, _)| *code == s.code));
+        let bytes = super::write_pack(manifest, &sets, Some(&super::keys::test_signing_key()))?;
+        Ok(Arc::new(PackStore::from_files(
+            [(TEST_PACK_NAME.to_string(), bytes)],
+            &keys,
+            Unsigned::Refuse,
+            env!("CARGO_PKG_VERSION"),
+        )))
+    }
 }
 
 /// The file name of the crate's test pack.

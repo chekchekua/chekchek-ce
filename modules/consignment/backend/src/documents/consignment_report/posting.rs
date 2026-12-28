@@ -1,19 +1,19 @@
 //! Posting of «Звіт комісіонера» (see the documentation of the type).
 
-use engine::acc;
-use engine::accounting::registers::vat_events::VatDirection;
-use engine::core_catalogs::ExpenseItemData;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::settlements::{
-    SettlementAccounts, SettlementMove, Side, advance_offset_in, load_document_deal, net,
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::ExpenseItemData;
+use module_sdk_ledger::kernel::{CurAmount, MomentBound, Percent, Rounding, Valued};
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatDirection;
+use module_sdk_ledger::settlements::{
+    Balance, SettlementAccounts, SettlementMove, Side, advance_offset_in, load_document_deal, net,
     offset_advance_valued,
 };
-use engine::stock::{GlSide, Valuation, ValueExt, item_accounts};
-use engine::typed::{FieldSet, Kind, Ref, TableSet, TypedRow};
-use engine::vat::VatRate;
-use engine::vat::min_base::ByRate;
-use kernel::{Percent, Rounding};
+use module_sdk_ledger::stock::{GlSide, Valuation, ValueExt, item_accounts};
+use module_sdk_ledger::typed::{Account, FieldSet, Kind, Ref, TableSet, TypedRow};
+use module_sdk_ledger::vat::min_base::ByRate;
+use module_sdk_ledger::vat::{Kind643, VatRate, VatRates, balance_kind, liability, min_base};
 
 use super::{ConsignmentReportHeader, ConsignmentReportTables, fee_rate};
 use crate::documents::codes::{ConsignmentReport, ConsignmentTransfer};
@@ -21,7 +21,7 @@ use crate::documents::common::{
     EventExtra, PRICE_INCREASE_EVENT, Prices, RETURN, SHIPMENT, VatEvents, load_agent,
     priced_lines, prices,
 };
-use crate::documents::min_base::Part;
+use crate::documents::min_base::{Part, sold_below};
 use crate::model::COMMISSION_FEE;
 use crate::queries::transfers::{open_layers, take};
 
@@ -87,25 +87,25 @@ impl PaidAhead {
         if !payer {
             return Ok(ahead);
         }
-        let before = kernel::MomentBound::Before(doc.moment());
+        let before = MomentBound::Before(doc.moment());
         let (counterparty, contract) = (agent.counterparty.id(), agent.contract.id());
-        ahead.held = engine::vat::balance_kind::kind_balance(
+        ahead.held = balance_kind::kind_balance(
             ctx,
             &doc.org,
             &counterparty.to_string(),
             &contract.to_string(),
-            engine::vat::Kind643::Advance,
+            Kind643::Advance,
             before,
         )?
         .max_of(Amount::ZERO);
         if ahead.held.is_positive() {
-            ahead.gross = engine::vat::liability::first_event_advance(
+            ahead.gross = liability::first_event_advance(
                 ctx,
                 &doc.org,
                 (
                     &counterparty,
                     &contract,
-                    engine::settlements::invoice_key(ctx, doc, agent.counterparty)?,
+                    module_sdk_ledger::settlements::invoice_key(ctx, doc, agent.counterparty)?,
                 ),
                 before,
             )?;
@@ -136,7 +136,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     let accounts = SettlementAccounts::from_policy(&policy)?;
     let chart = ctx.chart()?;
     let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-    let vat_rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let vat_rates = VatRates::on(ctx, doc.date)?;
     let parties = agent.parties();
     let receivable = accounts
         .customer_account(deal.foreign_accounts())
@@ -150,12 +150,12 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         prices(ctx, &doc.org, doc.date, Some(h.contract))?,
         &goods,
     )?;
-    let tax = engine::vat::liability::vat_tax_id(ctx)?;
+    let tax = liability::vat_tax_id(ctx)?;
     // рядок 15 of the declaration: the report closes «товари в комісіонера»
-    let consignment = engine::vat::balance_kind::subs(
+    let consignment = balance_kind::subs(
         parties[0],
         parties[1],
-        &engine::vat::balance_kind::kind_id(ctx, engine::vat::Kind643::Consignment)?,
+        &balance_kind::kind_id(ctx, Kind643::Consignment)?,
     );
     let mut set = MovementSet::new();
     let mut total = Amount::ZERO;
@@ -173,8 +173,8 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         // Books the proceeds of the agent's sale (НП(С)БО 15 п. 8; Інструкція № 291 субрах. 702).
         set.entry(
             GlEntry::between(
-                engine::typed::Account::parse(&receivable, &ctx.chart()?)?,
-                engine::typed::Account::parse(&acc.revenue, &ctx.chart()?)?,
+                Account::parse(&receivable, &ctx.chart()?)?,
+                Account::parse(&acc.revenue, &ctx.chart()?)?,
                 l.gross,
             )
             .dr_subs(parties)
@@ -216,14 +216,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                     sold_net: t.qty.share_of(l.qty, l.net()),
                 })
                 .collect();
-            crate::documents::min_base::sold_below(
-                ctx,
-                &vat_rates,
-                l.item,
-                l.rate,
-                &parts,
-                &mut min_base,
-            )?;
+            sold_below(ctx, &vat_rates, l.item, l.rate, &parts, &mut min_base)?;
             for t in taken {
                 let sold = t.qty.share_of(l.qty, l.gross);
                 let diff = sold - t.gross;
@@ -246,11 +239,11 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         // The VAT on the proceeds: the part that the transfer charged (its first event, Дт 643 Кт
         // 641) moves from 643 into the proceeds (п. 189.4 ПКУ: the report is no first event). The
         // increase of the price over the transfer is a separate liability on 641 (п. 192.1 ПКУ,
-        // `engine::vat::liability`).
+        // `module_sdk_ledger::vat::liability`).
         if payer && !l.vat.is_zero() {
-            for e in engine::vat::liability::supply(
+            for e in liability::supply(
                 GlEntry::between(
-                    engine::typed::Account::parse(&acc.revenue, &ctx.chart()?)?,
+                    Account::parse(&acc.revenue, &ctx.chart()?)?,
                     acc::TAX_LIABILITIES.account(),
                     l.vat,
                 )
@@ -270,11 +263,11 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     }
     // The VAT of the agent's money that the increase took becomes «товари в комісіонера», which the
     // entries of the proceeds close.
-    if let Some(e) = engine::vat::balance_kind::transition(
+    if let Some(e) = balance_kind::transition(
         ctx,
         [Some(parties[0].to_string()), Some(parties[1].to_string())],
-        engine::vat::Kind643::Advance,
-        engine::vat::Kind643::Consignment,
+        Kind643::Advance,
+        Kind643::Consignment,
         paid_ahead.taken,
         format!(
             "ПДВ авансу комісіонера — на збільшення ціни проданих товарів, {}",
@@ -284,9 +277,13 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         set.entry(e);
     }
     // The advance of the agent covers the proceeds first (Інструкція № 291, субрах. 681).
-    let balance =
-        engine::settlements::balance(ctx, agent.counterparty, agent.contract, Side::Customer)?;
-    let offset = advance_offset_in(balance, kernel::CurAmount::uah(total))?;
+    let balance = module_sdk_ledger::settlements::balance(
+        ctx,
+        agent.counterparty,
+        agent.contract,
+        Side::Customer,
+    )?;
+    let offset = advance_offset_in(balance, CurAmount::uah(total))?;
     if let Some(e) = offset_advance_valued(
         Side::Customer,
         &accounts,
@@ -300,7 +297,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         set.movement(
             SettlementMove::of(&deal, Side::Customer)
                 .sign(1)
-                .valued(kernel::Valued::in_uah(total))
+                .valued(Valued::in_uah(total))
                 .vat(vat_total)
                 .movement(),
         );
@@ -317,8 +314,8 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
             Amount::ZERO
         };
         let mut e = GlEntry::between(
-            engine::typed::Account::parse(&expense_account, &ctx.chart()?)?,
-            engine::typed::Account::parse(&payable, &ctx.chart()?)?,
+            Account::parse(&expense_account, &ctx.chart()?)?,
+            Account::parse(&payable, &ctx.chart()?)?,
             fee - fee_vat,
         )
         .cr_subs(parties)
@@ -331,7 +328,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
             set.entry(
                 GlEntry::between(
                     acc::TAX_CREDIT.account(),
-                    engine::typed::Account::parse(&payable, &ctx.chart()?)?,
+                    Account::parse(&payable, &ctx.chart()?)?,
                     fee_vat,
                 )
                 .dr_subs(parties)
@@ -353,7 +350,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         set.movement(
             SettlementMove::of(&deal, Side::Supplier)
                 .sign(1)
-                .valued(kernel::Valued::in_uah(fee))
+                .valued(Valued::in_uah(fee))
                 .vat(fee_vat)
                 .movement(),
         );
@@ -365,14 +362,14 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
             if withheld.is_positive() {
                 // The withholding settles a part of the proceeds and of the fee with the VAT inside
                 // each: the debt of the agent after the proceeds, the fee.
-                let receivable = engine::settlements::Balance::uah(balance.amount + total)
-                    .with_vat(balance.vat + vat_total);
-                let fee_debt = engine::settlements::Balance::uah(fee).with_vat(fee_vat);
+                let receivable =
+                    Balance::uah(balance.amount + total).with_vat(balance.vat + vat_total);
+                let fee_debt = Balance::uah(fee).with_vat(fee_vat);
                 let (entry, movements) = net(
                     &accounts,
                     &deal,
                     &deal,
-                    withheld,
+                    Valued::in_uah(withheld),
                     [
                         receivable.debt_vat_share(withheld),
                         fee_debt.debt_vat_share(withheld),
@@ -408,11 +405,11 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     // the compensation of the transfer (п. 192.1 ПКУ). It stays on 643 until the adjustment is
     // registered, now as «зменшення, що чекає реєстрації РК».
     let lowered: Amount = decrease.iter().map(|d| d.3).sum();
-    if let Some(e) = engine::vat::balance_kind::transition(
+    if let Some(e) = balance_kind::transition(
         ctx,
         [Some(parties[0].to_string()), Some(parties[1].to_string())],
-        engine::vat::Kind643::Consignment,
-        engine::vat::Kind643::PendingAdjustment,
+        Kind643::Consignment,
+        Kind643::PendingAdjustment,
         lowered,
         format!(
             "ПДВ продажу комісіонером нижче ціни передачі чекає реєстрації розрахунку коригування (п. 192.1 ПКУ), {}",
@@ -436,8 +433,8 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     }
     // Books the growth in the excess of the purchase price over the sale base: Dt 949 Ct 641 and
     // the event of the report's type 15 tax invoice (п. 188.1 ПКУ).
-    if payer && engine::vat::min_base::enabled(ctx, &doc.org, doc.date)? {
-        engine::vat::min_base::book(
+    if payer && min_base::enabled(ctx, &doc.org, doc.date)? {
+        min_base::book(
             ctx,
             &mut set,
             &min_base,

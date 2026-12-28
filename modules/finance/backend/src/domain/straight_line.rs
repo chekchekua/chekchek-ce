@@ -3,7 +3,7 @@
 //! incomplete month by the number of days of the term in it.
 
 use chrono::NaiveDate;
-use kernel::{Amount, Exact, Period, Rounding};
+use module_sdk_ledger::kernel::{Amount, Exact, Period, Rounding};
 
 /// Straight-line share of a month in a term `[start, end]` (closing step 14): 1 if the term covers
 /// the month fully, otherwise the days of the term in it over its days.

@@ -5,10 +5,10 @@
 //! [`crate::hr::queries::allowances`] reads it for the monthly payroll.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::Employee;
-use engine::typed::{InfoRecordValue, Ref, RegisterRecord};
-use kernel::{Amount, Percent};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kernel::{Amount, Percent};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{InfoRecordValue, Ref, RegisterRecord};
 
 use super::DocId;
 use crate::payroll::ACCRUAL_KIND;

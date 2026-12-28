@@ -21,9 +21,10 @@
 //! month wins). The share comes from [`super::qualified::qualified_share`].
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
 
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 use crate::payroll::model::norms as keys;
 use crate::payroll::queries::diia::compliance::{
@@ -64,6 +65,8 @@ impl ReportKind {
 /// The state of a month for the report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonthState {
+    /// Before the start of the books: the program does not know the month.
+    BeforeBooks,
     /// No preferential accruals and no payments in the month.
     NoData,
     /// No rate on the 1st, or accruals without payments below the threshold.
@@ -79,6 +82,7 @@ pub enum MonthState {
 impl MonthState {
     pub fn label(self) -> &'static str {
         match self {
+            MonthState::BeforeBooks => "до початку обліку",
             MonthState::NoData => "немає пільгових нарахувань і виплат",
             MonthState::Unchecked => "не перевірено",
             MonthState::Met => "виконано",
@@ -96,6 +100,9 @@ pub struct ReportMonth {
     pub period: Period,
     pub regime: DiiaMonth,
     pub c: MonthCompliance,
+    /// The month is before the start of the books, and nothing of it is in the program: the numbers
+    /// of [`ReportMonth::c`] are not those of the month.
+    pub before_books: bool,
     /// The 1 200 € requirement (a manual record wins); `None` if it is not known.
     pub avg_ok: Option<bool>,
     /// The requirement of 9 specialists (a manual record wins).
@@ -110,7 +117,7 @@ impl ReportMonth {
         let by_accruals = crate::payroll::domain::diia_decisions::AVG_PAY_RULE
             == crate::payroll::domain::diia_decisions::AvgPayRule::Accruals;
         match self.avg_ok {
-            _ if self.state == MonthState::NoData => "",
+            _ if matches!(self.state, MonthState::NoData | MonthState::BeforeBooks) => "",
             // The accruals decide; the payments are for reference.
             Some(true) if by_accruals && self.c.reached.paid == Some(false) => {
                 "так (за виплатами — ні)"
@@ -132,6 +139,15 @@ impl ReportMonth {
             None => "",
         }
     }
+
+    /// The mark of the requirement of 9 specialists; blank for a month that is not known.
+    pub fn headcount_mark(&self) -> &'static str {
+        match (self.state, self.headcount_ok) {
+            (MonthState::BeforeBooks, _) => "",
+            (_, true) => "так",
+            (_, false) => "ні",
+        }
+    }
 }
 
 /// The data of the report.
@@ -142,6 +158,8 @@ pub struct ComplianceReport {
     pub to: NaiveDate,
     pub deadline: NaiveDate,
     pub status_date: NaiveDate,
+    /// The first day of the books, if it is known.
+    pub books_from: Option<NaiveDate>,
     pub months: Vec<ReportMonth>,
     pub share: QualifiedShare,
 }
@@ -165,7 +183,7 @@ fn annual_deadline(ctx: &dyn PostingReads, year_end: NaiveDate) -> Result<Option
         m.parse::<u32>().map_err(|_| bad())?,
         d.parse::<u32>().map_err(|_| bad())?,
     );
-    let next = kernel::dates::next_day(year_end);
+    let next = dates::next_day(year_end);
     NaiveDate::from_ymd_opt(next.year(), m, d)
         .map(Some)
         .ok_or_else(bad)
@@ -190,8 +208,7 @@ pub fn compliance_report(
     kind: ReportKind,
     year: i32,
 ) -> Result<std::result::Result<ComplianceReport, Notice>> {
-    let year_end =
-        kernel::dates::year_last_day(year).ok_or_else(|| Error::field("year", "Вкажіть рік"))?;
+    let year_end = dates::year_last_day(year).ok_or_else(|| Error::field("year", "Вкажіть рік"))?;
     let year_start =
         NaiveDate::from_ymd_opt(year, 1, 1).ok_or_else(|| Error::field("year", "Вкажіть рік"))?;
     let status = match ctx.tax_regime(org, year_end)?.diia_city {
@@ -226,7 +243,7 @@ pub fn compliance_report(
                     format!(
                         "Строку звіту про відповідність за {year} рік немає: норма «{}» на {} не діє (ст. 13 Закону № 1667-IX)",
                         keys::DIIA_ANNUAL_REPORT_DEADLINE.code(),
-                        kernel::format_date_ua(year_end)
+                        module_sdk_ledger::kernel::format_date_ua(year_end)
                     ),
                 )));
             };
@@ -250,7 +267,7 @@ pub fn compliance_report(
                     format!(
                         "Початкового звіту про відповідність немає: норма «{}» на {} не діє (ч. 2 ст. 13 Закону № 1667-IX)",
                         keys::DIIA_INITIAL_REPORT_PERIOD_MONTHS.code(),
-                        kernel::format_date_ua(status_date)
+                        module_sdk_ledger::kernel::format_date_ua(status_date)
                     ),
                 )));
             };
@@ -262,16 +279,8 @@ pub fn compliance_report(
             )
         }
     };
-    let mut months = Vec::new();
-    let mut p = first;
-    let mut to = first.first_day();
-    while p <= last {
-        if let Some(regime) = month_regime(ctx, org, p)?.filter(|r| r.preferential) {
-            months.push(month_of(ctx, org, p, regime)?);
-            to = p.last_day();
-        }
-        p = p.next();
-    }
+    let books_from = module_sdk_ledger::closing::accounting_start(ctx, org)?;
+    let (months, to) = preferential_months(ctx, org, first, last, books_from)?;
     if months.is_empty() {
         return Ok(Err(Notice::new(
             PayrollReportNotice::DiiaReportUnavailable,
@@ -288,13 +297,44 @@ pub fn compliance_report(
         to,
         deadline,
         status_date,
+        books_from,
         months,
         share,
     }))
 }
 
-fn month_of(ctx: &ReadCtx<'_>, org: &Id, p: Period, regime: DiiaMonth) -> Result<ReportMonth> {
+/// The months of the preferential regime in `first..=last`, and the last day of the last of them.
+fn preferential_months(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    first: Period,
+    last: Period,
+    books_from: Option<NaiveDate>,
+) -> Result<(Vec<ReportMonth>, NaiveDate)> {
+    let mut months = Vec::new();
+    let mut p = first;
+    let mut to = first.first_day();
+    while p <= last {
+        if let Some(regime) = month_regime(ctx, org, p)?.filter(|r| r.preferential) {
+            let before = books_from.is_some_and(|start| p.last_day() < start);
+            months.push(month_of(ctx, org, p, regime, before)?);
+            to = p.last_day();
+        }
+        p = p.next();
+    }
+    Ok((months, to))
+}
+
+fn month_of(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    p: Period,
+    regime: DiiaMonth,
+    before: bool,
+) -> Result<ReportMonth> {
     let c = month_compliance(ctx, org, p)?;
+    let no_data = c.persons.is_empty() && c.paid.is_empty();
+    let before_books = before && no_data;
     let manual = manual_compliance(ctx, org, p)?;
     let flag = |k: &str| match &manual {
         Some(v) => compliance_mark(v, k),
@@ -312,7 +352,8 @@ fn month_of(ctx: &ReadCtx<'_>, org: &Id, p: Period, regime: DiiaMonth) -> Result
                 MonthState::ManualFailed
             }
         }
-        _ if c.persons.is_empty() && c.paid.is_empty() => MonthState::NoData,
+        _ if before_books => MonthState::BeforeBooks,
+        _ if no_data => MonthState::NoData,
         (None, None) => MonthState::Unchecked,
         (None, Some(a)) if met(a) && !headcount_ok => MonthState::Transition,
         (None, Some(a)) if met(a) => MonthState::Met,
@@ -322,6 +363,7 @@ fn month_of(ctx: &ReadCtx<'_>, org: &Id, p: Period, regime: DiiaMonth) -> Result
         period: p,
         regime,
         c,
+        before_books,
         avg_ok,
         headcount_ok,
         state,

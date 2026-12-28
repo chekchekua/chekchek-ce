@@ -6,10 +6,12 @@
 //! shown in the report «Стан розрахунків з контрагентами».
 
 use chrono::NaiveDate;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, ReportTotals};
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, ReportTotals,
+};
 
 use crate::queries::unpaid_invoices::{Terms, unpaid_invoices};
 
@@ -88,7 +90,7 @@ impl Report for UnpaidInvoicesReport {
     }
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
-        let p = UnpaidParams::read(&engine::report::params_object(params)?)?;
+        let p = UnpaidParams::read(&module_sdk_ledger::report::params_object(params)?)?;
         let (org, at) = (p.org.id(), p.date);
         let terms = Terms::of(ctx)?;
         let names = ctx.names();
@@ -96,15 +98,17 @@ impl Report for UnpaidInvoicesReport {
             TITLE,
             format!(
                 "на {}; строк оплати минув не більше ніж {} тому",
-                engine::format::date(at),
-                kernel::words::counted(terms.limit_days, ["день", "дні", "днів"])
+                module_sdk_ledger::format::date(at),
+                module_sdk_ledger::kernel::words::counted(
+                    terms.limit_days,
+                    ["день", "дні", "днів"]
+                )
             ),
             UnpaidRow::columns(),
         );
         let mut uah = Amount::ZERO;
         for u in unpaid_invoices(ctx, &org, at)? {
-            // saturate: the contract's currency code is a valid code (UAH without one)
-            let currency = engine::fx::parse_currency(&u.currency).unwrap_or(Currency::UAH);
+            let currency = u.currency;
             if currency.is_uah() {
                 uah += u.rest;
             }
@@ -125,11 +129,11 @@ impl Report for UnpaidInvoicesReport {
                 title: format!(
                     "Рахунок покупцю № {} від {}",
                     u.number,
-                    engine::format::date(u.date)
+                    module_sdk_ledger::format::date(u.date)
                 ),
                 due: Some(u.due),
                 days_overdue: u.days_overdue,
-                currency: u.currency.clone(),
+                currency: currency.as_str().to_string(),
                 cur_total: cur(u.total, true),
                 cur_paid: cur(u.paid, false),
                 cur_shipped: cur(u.shipped, false),

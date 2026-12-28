@@ -1,0 +1,136 @@
+{
+  "method": "vat.advanceGoods.list",
+  "examples": [
+    {
+      "name": "Часткові передоплати березня — позиції рахунку й частка оплати за замовчуванням, 40 % кожної",
+      "description": "Сценарій «Часткова передоплата за рахунком: податкова накладна — на вибрані позиції рахунку, накладна на решту відвантаження — на те, що лишилося», крок 5 «Часткові передоплати березня — позиції рахунку й частка оплати за замовчуванням, 40 % кожної»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2026-03"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": [
+          {
+            "source": "$p1",
+            "number": "НР-000001",
+            "date": "2026-03-03",
+            "counterparty": "$buyer",
+            "counterparty$": "ТОВ «Малятко»",
+            "contract": "$k1",
+            "amount": "4800.00",
+            "rows": [
+              {
+                "line": 1,
+                "item": "$desk",
+                "description": "Стіл",
+                "vatRate": "20",
+                "total": "6000.00",
+                "open": "6000.00",
+                "part": "2400.00"
+              },
+              {
+                "line": 2,
+                "item": "$chair",
+                "description": "Стілець",
+                "vatRate": "20",
+                "total": "3600.00",
+                "open": "3600.00",
+                "part": "1440.00"
+              },
+              {
+                "line": 3,
+                "item": "$lamp",
+                "description": "Лампа",
+                "vatRate": "20",
+                "total": "2400.00",
+                "open": "2400.00",
+                "part": "960.00"
+              }
+            ]
+          },
+          {
+            "source": "$p2",
+            "number": "НР-000002",
+            "date": "2026-03-04",
+            "counterparty": "$buyer",
+            "counterparty$": "ТОВ «Малятко»",
+            "contract": "$k2",
+            "amount": "4800.00",
+            "rows": [
+              {
+                "line": 1,
+                "item": "$desk",
+                "description": "Стіл",
+                "vatRate": "20",
+                "total": "6000.00",
+                "open": "6000.00",
+                "part": "2400.00"
+              },
+              {
+                "line": 2,
+                "item": "$chair",
+                "description": "Стілець",
+                "vatRate": "20",
+                "total": "3600.00",
+                "open": "3600.00",
+                "part": "1440.00"
+              },
+              {
+                "line": 3,
+                "item": "$lamp",
+                "description": "Лампа",
+                "vatRate": "20",
+                "total": "2400.00",
+                "open": "2400.00",
+                "part": "960.00"
+              }
+            ]
+          }
+        ]
+      },
+      "x-source": {
+        "case": "vat/advance-invoice-partial-payment-pick-rows",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Часткові передоплати невідомої організації",
+      "description": "Сценарій «Декларація без операцій — нульова, без додатків; помилки параметрів: невідома організація, некоректний місяць, звіти ПДВ без організації і з початком після кінця», крок 4 «Часткові передоплати невідомої організації»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$id4"
+        },
+        {
+          "name": "period",
+          "value": "2026-03"
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Елемент довідника «Організація» $id4 не знайдено",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "catalog",
+          "id": "$id4"
+        }
+      },
+      "x-source": {
+        "case": "vat/declaration-empty-and-report-params",
+        "step": 4,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": false
+}

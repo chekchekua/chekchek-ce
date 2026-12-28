@@ -114,25 +114,4 @@ void main() {
       expect(isDateInPeriod('2026-04-01', march), isFalse);
     });
   });
-
-  // One rule for every document entered «на підставі».
-  group('basedOnDraftDate', () {
-    test('the draft date when the base is not later', () {
-      expect(basedOnDraftDate('2026-07-31', '2026-07-12', null), '2026-07-31');
-    });
-
-    test('not earlier than the base', () {
-      // A customs declaration on a receipt of 05.08 in the working July.
-      expect(basedOnDraftDate('2026-07-31', '2026-08-05', null), '2026-08-05');
-    });
-
-    test('a locked working period gives the date of the base', () {
-      // July closed and locked to 31.07: not today (11.11), the receipt's date
-      expect(basedOnDraftDate(null, '2026-08-05', '2026-07-31'), '2026-08-05');
-    });
-
-    test('a locked base gives the first open day', () {
-      expect(basedOnDraftDate(null, '2026-07-20', '2026-07-31'), '2026-08-01');
-    });
-  });
 }

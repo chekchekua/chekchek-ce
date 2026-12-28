@@ -7,6 +7,8 @@
 //! cargo test -p edition-community --test product -- upgrade:: --ignored --nocapture
 //! cargo test -p edition-community --test product -- old_bases:: --ignored
 //! cargo test -p edition-community --test product -- schema::
+//! cargo test -p edition-community --test product -- form_cells::
+//! cargo test -p edition-community --test product -- changed_rules::
 //! ```
 
 #![allow(
@@ -28,6 +30,8 @@
 )]
 #[path = "../../../engine/crates/server/tests/it/app_client.rs"]
 mod app_client;
+mod changed_rules;
+mod form_cells;
 mod fresh_base_norms;
 mod old_bases;
 mod schema;

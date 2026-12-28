@@ -17,6 +17,11 @@
   data-table(d.pay)
   section(d.headcount_title)
   data-table(d.headcount)
+  let before = d.at("before_books", default: none)
+  if before != none {
+    v(4pt)
+    note(before)
+  }
   section(d.share_title)
   data-table(d.share)
   info(..d.share_info.map(i => (i.at(0), i.at(1))))

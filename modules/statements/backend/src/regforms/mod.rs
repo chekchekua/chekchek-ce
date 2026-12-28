@@ -27,18 +27,27 @@
 //! which form: full statements (НП(С)БО 1) are forms 1, 2 and, for the year, 3 or 3-н, 4, 5
 //! ([`crate::queries::package::forms_of`]).
 
+mod cells;
+mod filed;
 pub mod import;
 mod mid_year;
+mod open;
 pub mod s01;
 pub mod s0400124;
+mod survey_cells;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use print::format;
-use regforms::forms::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::xml::FormArea;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::document;
+use module_sdk_ledger::xml::forms::{
     Int, J0900108, J0900207, J0900904, J0901005, J0901107, J0901205, J0901602, Tag,
 };
-use regforms::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::schemas;
+use module_sdk_ledger::xml::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
 
 use crate::model::norms::{ANNUAL_DEADLINE, INTERIM_DEADLINE_DAY, MICRO_INTERIM_NOT_FILED};
 use rust_decimal::Decimal;
@@ -49,9 +58,9 @@ use crate::model::policy::CashFlowMethod;
 use crate::queries::run::{Builder, FormRun, units_decimal};
 use crate::queries::view::view_lines;
 use crate::rules::notices::StatementsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-/// The DPS forms of the statements (the codes of their XSD, `regforms::forms`).
+/// The DPS forms of the statements (the codes of their XSD, `module_sdk_ledger::xml::forms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementsXml {
     J0901107,
@@ -109,6 +118,29 @@ impl StatementsXml {
             X::J0901005 => &["4"],
             X::J0901602 => &["3-н"],
             X::J0901301 => &["5"],
+        }
+    }
+
+    /// The periods the organization files the form for ([`filed`]). A rule of a package is a plain
+    /// function, so each form has its own.
+    fn filed_for(self) -> filed::FiledFor {
+        /// The rule of one form.
+        macro_rules! rule {
+            ($form:expr) => {
+                |ctx, org, period| {
+                    filed::files_period(ctx, org, period, filed::Format::Dps, $form.forms())
+                }
+            };
+        }
+        match self {
+            X::J0901107 => rule!(X::J0901107),
+            X::J0901205 => rule!(X::J0901205),
+            X::J0900108 => rule!(X::J0900108),
+            X::J0900207 => rule!(X::J0900207),
+            X::J0900904 => rule!(X::J0900904),
+            X::J0901005 => rule!(X::J0901005),
+            X::J0901602 => rule!(X::J0901602),
+            X::J0901301 => rule!(X::J0901301),
         }
     }
 
@@ -228,7 +260,12 @@ pub(crate) fn xml_value(units: i64, step: u32) -> Decimal {
 }
 
 /// Writes the lines of a line form: `R<code>G3`, `R<code>G4`.
-fn put_lines(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun, columns: &[&str]) {
+fn put_lines(
+    d: &mut FormData,
+    schema: &module_sdk_ledger::xml::xsd::Schema,
+    run: &FormRun,
+    columns: &[&str],
+) {
     for v in view_lines(run) {
         if v.def.kind == LineKind::Header || v.def.section == "eps" || v.def.fill == LineFill::Blank
         {
@@ -239,7 +276,7 @@ fn put_lines(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun, co
                 continue;
             };
             let tag = format!("R{}{g}", v.code);
-            if !regforms::document::has_body_tag(schema, &tag) {
+            if !document::has_body_tag(schema, &tag) {
                 continue;
             }
             let units = v.units(run, key);
@@ -254,8 +291,8 @@ fn put_lines(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun, co
 /// and to «видаток» (`G4` / `G6`, written as positive) when negative; a line «у дужках» (paid,
 /// spent) is «видаток». When the form has no such column («Х»), the value keeps its sign in the
 /// other one (3505 амортизація, 3405 залишок на початок року).
-fn put_indirect(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun) {
-    let has = |tag: &str| regforms::document::has_body_tag(schema, tag);
+fn put_indirect(d: &mut FormData, schema: &module_sdk_ledger::xml::xsd::Schema, run: &FormRun) {
+    let has = |tag: &str| document::has_body_tag(schema, tag);
     for v in view_lines(run) {
         if v.def.kind == LineKind::Header || v.def.fill == LineFill::Blank {
             continue;
@@ -286,7 +323,7 @@ fn put_indirect(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun)
 }
 
 /// Writes the filled cells of the form 5 sections: `R<row code, 4 digits>G<column>`.
-fn put_notes(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun) {
+fn put_notes(d: &mut FormData, schema: &module_sdk_ledger::xml::xsd::Schema, run: &FormRun) {
     for def in &run.edition.tables {
         let Some(t) = run.table(&def.code) else {
             continue;
@@ -295,13 +332,20 @@ fn put_notes(d: &mut FormData, schema: &regforms::xsd::Schema, run: &FormRun) {
             for c in &def.columns {
                 let tag = format!("R{:0>4}G{}", r.code, c.key);
                 let u = t.units(&r.code, &c.key);
-                if u != 0 && regforms::document::has_body_tag(schema, &tag) {
+                if u != 0 && document::has_body_tag(schema, &tag) {
                     d.set(&tag, xml_value(u, run.edition.step));
+                    if r.code == OTHER_PROVISIONS.0 {
+                        d.set(OTHER_PROVISIONS.1, OTHER_PROVISIONS.2);
+                    }
                 }
             }
         }
     }
 }
+
+/// The free row of section VII of form 5 that the provisions without their own row take: its code,
+/// the field of its name and the name (наказ Мінфіну № 302: the enterprise names the row).
+pub(crate) const OTHER_PROVISIONS: (&str, &str, &str) = ("760", "R0760G1S", "Інші забезпечення");
 
 /// Sets `HPERIOD` of the form (the notes have no such field, so there is nothing to fill).
 fn put_period(d: &mut FormData, form: StatementsXml, text: String) {
@@ -378,7 +422,8 @@ fn interim_warning(code: &str, day: u32) -> Notice {
 }
 
 /// The remarks that a statement form gives the package filled from it: its errors (the package is
-/// still filled, and the error is reported in it too) and the header warnings that the XML carries.
+/// still filled, and the error is reported in it too), the header warnings that the XML carries, and
+/// what the months before the start of the books lack ([`FormRun::year_start_warnings`]).
 pub(crate) fn form_remarks(run: &FormRun) -> Vec<Notice> {
     let errors = run
         .errors()
@@ -386,7 +431,33 @@ pub(crate) fn form_remarks(run: &FormRun) -> Vec<Notice> {
     let header = run
         .header_warnings()
         .map(|e| Notice::new(StatementsNotice::EmployeesCardDiffers, e.message.clone()));
-    errors.chain(header).collect()
+    let begin = run
+        .year_start_warnings()
+        .map(|(code, e)| {
+            if !matches!(code, StatementsNotice::YearStartFromOpening) {
+                return Notice::new(code, e.message.clone());
+            }
+            // A wrong state on 1 January would go into the file, so the export asks about it.
+            Notice::new(
+                StatementsNotice::PackageYearStartFromOpening,
+                format!(
+                    "{}. Внесіть стан на 1 січня на вкладці «Порівняльні показники» сторінки «Фінансова звітність»; якщо підприємство створено цього року, внесіть 0 хоча б в один рядок графи; якщо воно існувало, але не діяло і залишки ті самі, підтвердьте вивантаження",
+                    e.message
+                ),
+            )
+        });
+    errors.chain(header).chain(begin).collect()
+}
+
+/// The remarks about the comparative columns of a statement form, for the package that is filed: the
+/// accountant exports the XML from here and sees what the form on the screen says.
+pub(crate) fn column_remarks(run: &FormRun) -> impl Iterator<Item = Notice> {
+    run.column_warnings().map(|d| {
+        Notice::new(
+            StatementsNotice::ComparativesTotalMismatch,
+            d.message.clone(),
+        )
+    })
 }
 
 /// The fill function of a statements form.
@@ -400,29 +471,10 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
     if let Some(refusal) = s01::single_tax_refusal(ctx, req, code)? {
         return Err(refusal);
     }
-    let schema =
-        regforms::schemas::schema(code).map_err(|e| Error::internal(format!("XSD {code}: {e}")))?;
+    let schema = schemas::schema(code).map_err(|e| Error::internal(format!("XSD {code}: {e}")))?;
     let mut b = Builder::new(ctx, &req.org)?;
     if form.is_cash_flow() {
-        let method = b.policy(to)?.cash_flow_method;
-        let filed = cash_flow_code(method);
-        if filed != form {
-            return Err(Error::field(
-                "form",
-                format!(
-                    "За обліковою політикою звіт про рух грошових коштів складається {} (форма {}, {}): форма {code} не подається (НП(С)БО 1; облікова політика «Звіт про рух грошових коштів складати»)",
-                    match method {
-                        CashFlowMethod::Direct => "прямим методом",
-                        CashFlowMethod::Indirect => "непрямим методом",
-                    },
-                    match method {
-                        CashFlowMethod::Direct => "№ 3",
-                        CashFlowMethod::Indirect => "№ 3-н",
-                    },
-                    filed.code(),
-                ),
-            ));
-        }
+        require_policy_method(&b, form, to)?;
     }
     let mut d = FormData::new(code);
     let mut warnings = Vec::new();
@@ -431,68 +483,12 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
         let run = b.form(statement, to, None)?;
         require_xml(run.edition, code)?;
         kinds.push(run.edition.kind);
-        match run.edition.kind {
-            edition::FormKind::Balance => {
-                put_period(&mut d, form, balance_period_text(to));
-                put_lines(&mut d, &schema, &run, &["begin", "end"]);
-                if let Some(mark) = form.standards_mark() {
-                    // складено за положеннями (стандартами) бухгалтерського обліку
-                    d.put(mark, true);
-                }
-            }
-            edition::FormKind::Income => {
-                match form.income_period() {
-                    Some((period, year)) => {
-                        d.put(period, period_text(to).to_string());
-                        d.put(year, Int::from(chrono::Datelike::year(&to)));
-                    }
-                    None => put_period(&mut d, form, period_text(to).to_string()),
-                }
-                put_lines(&mut d, &schema, &run, &["current", "previous"]);
-                // Section IV: whole numbers only in the XSD (DGdecimal0).
-                for (col, g) in [("current", "G3"), ("previous", "G4")] {
-                    if let Some(e) = run.eps.get(col) {
-                        d.set(&format!("R{}{g}", is::AVERAGE_SHARES), e.average.decimal());
-                        d.set(
-                            &format!("R{}{g}", is::ADJUSTED_SHARES),
-                            e.adjusted.decimal(),
-                        );
-                        if !e.per_share.decimal().is_zero()
-                            || !e.dividends_per_share.decimal().is_zero()
-                        {
-                            warnings.push(Notice::new(
-                                StatementsNotice::EpsNotInXml,
-                                "Рядки 2610–2650 (прибуток і дивіденди на акцію, гривні з копійками) не передано: XSD J0900207 допускає лише цілі числа",
-                            ));
-                        }
-                    }
-                }
-            }
-            edition::FormKind::CashFlow => {
-                put_period(&mut d, form, period_text(to).to_string());
-                put_lines(&mut d, &schema, &run, &["current", "previous"]);
-            }
-            edition::FormKind::CashFlowIndirect => {
-                put_period(&mut d, form, period_text(to).to_string());
-                put_indirect(&mut d, &schema, &run);
-            }
-            edition::FormKind::Notes => put_notes(&mut d, &schema, &run),
-            edition::FormKind::Equity => {
-                put_period(&mut d, form, period_text(to).to_string());
-                if let (Some(def), Some(t)) = (run.edition.table("4"), run.table("4")) {
-                    for r in def.rows.iter().filter(|r| r.has_value()) {
-                        for c in &def.columns {
-                            let tag = format!("R{}G{}", r.code, c.key);
-                            let u = t.units(&r.code, &c.key);
-                            if u != 0 && regforms::document::has_body_tag(&schema, &tag) {
-                                d.set(&tag, xml_value(u, run.edition.step));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        warnings.extend(put_statement(&mut d, &schema, form, &run, to));
         warnings.extend(form_remarks(&run));
+        // The package says this itself, not again in the return it is attached to.
+        if req.linked_to.is_none() {
+            warnings.extend(column_remarks(&run));
+        }
     }
     // The books started after 1 January, so the turnovers of the year are not all there. The
     // statements package says this itself, not again in the return it is attached to (one remark of
@@ -512,14 +508,131 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
     for n in warnings {
         filled = filled.notice(n);
     }
+    without_micro_interim(ctx, req, filled)
+}
+
+/// The document of an interim period of a micro enterprise has no deadline of its own, whichever
+/// forms the enterprise draws its statements up by.
+pub(crate) fn without_micro_interim(
+    ctx: &ReadCtx<'_>,
+    req: &FillRequest,
+    filled: Filled,
+) -> Result<Filled> {
+    if req.linked_to.is_none() && filed::micro_interim_not_filed(ctx, &req.org, &req.period)? {
+        return Ok(filled.without_deadline(MICRO_INTERIM_NOTE));
+    }
     Ok(filled)
 }
 
-/// Declares for `regforms` ([`regforms::audience`]) who files the financial statements: a legal
-/// entity (Закон № 996-XIV ст. 2, 11; a ФОП does not draw them up).
+/// Refuses a cash flow form of the method that the accounting policy does not choose.
+fn require_policy_method(b: &Builder<'_, '_>, form: StatementsXml, to: NaiveDate) -> Result<()> {
+    let method = b.policy(to)?.cash_flow_method;
+    let filed = cash_flow_code(method);
+    if filed == form {
+        return Ok(());
+    }
+    let (name, number) = match method {
+        CashFlowMethod::Direct => ("прямим методом", "№ 3"),
+        CashFlowMethod::Indirect => ("непрямим методом", "№ 3-н"),
+    };
+    Err(Error::field(
+        "form",
+        format!(
+            "За обліковою політикою звіт про рух грошових коштів складається {name} (форма {number}, {}): форма {} не подається (НП(С)БО 1; облікова політика «Звіт про рух грошових коштів складати»)",
+            filed.code(),
+            form.code(),
+        ),
+    ))
+}
+
+/// Writes one statement into the form; the remarks are on what the XSD does not take.
+fn put_statement(
+    d: &mut FormData,
+    schema: &module_sdk_ledger::xml::xsd::Schema,
+    form: StatementsXml,
+    run: &FormRun,
+    to: NaiveDate,
+) -> Vec<Notice> {
+    match run.edition.kind {
+        edition::FormKind::Balance => {
+            put_period(d, form, balance_period_text(to));
+            put_lines(d, schema, run, &["begin", "end"]);
+            if let Some(mark) = form.standards_mark() {
+                // складено за положеннями (стандартами) бухгалтерського обліку
+                d.put(mark, true);
+            }
+        }
+        edition::FormKind::Income => {
+            match form.income_period() {
+                Some((period, year)) => {
+                    d.put(period, period_text(to).to_string());
+                    d.put(year, Int::from(chrono::Datelike::year(&to)));
+                }
+                None => put_period(d, form, period_text(to).to_string()),
+            }
+            put_lines(d, schema, run, &["current", "previous"]);
+            return put_shares(d, run);
+        }
+        edition::FormKind::CashFlow => {
+            put_period(d, form, period_text(to).to_string());
+            put_lines(d, schema, run, &["current", "previous"]);
+        }
+        edition::FormKind::CashFlowIndirect => {
+            put_period(d, form, period_text(to).to_string());
+            put_indirect(d, schema, run);
+        }
+        edition::FormKind::Notes => put_notes(d, schema, run),
+        edition::FormKind::Equity => {
+            put_period(d, form, period_text(to).to_string());
+            put_equity(d, schema, run);
+        }
+    }
+    Vec::new()
+}
+
+/// Section IV of form № 2: the numbers of shares, whole numbers only in the XSD (DGdecimal0).
+fn put_shares(d: &mut FormData, run: &FormRun) -> Vec<Notice> {
+    let mut warnings = Vec::new();
+    for (col, g) in [("current", "G3"), ("previous", "G4")] {
+        let Some(e) = run.eps.get(col) else {
+            continue;
+        };
+        d.set(&format!("R{}{g}", is::AVERAGE_SHARES), e.average.decimal());
+        d.set(
+            &format!("R{}{g}", is::ADJUSTED_SHARES),
+            e.adjusted.decimal(),
+        );
+        if !e.per_share.decimal().is_zero() || !e.dividends_per_share.decimal().is_zero() {
+            warnings.push(Notice::new(
+                    StatementsNotice::EpsNotInXml,
+                    "Рядки 2610–2650 (прибуток і дивіденди на акцію, гривні з копійками) не передано: XSD J0900207 допускає лише цілі числа",
+                ));
+        }
+    }
+    warnings
+}
+
+/// Writes the filled cells of form № 4: `R<row>G<column>`.
+fn put_equity(d: &mut FormData, schema: &module_sdk_ledger::xml::xsd::Schema, run: &FormRun) {
+    let (Some(def), Some(t)) = (run.edition.table("4"), run.table("4")) else {
+        return;
+    };
+    for r in def.rows.iter().filter(|r| r.has_value()) {
+        for c in &def.columns {
+            let tag = format!("R{}G{}", r.code, c.key);
+            let u = t.units(&r.code, &c.key);
+            if u != 0 && document::has_body_tag(schema, &tag) {
+                d.set(&tag, xml_value(u, run.edition.step));
+            }
+        }
+    }
+}
+
+/// Declares for `regforms` ([`module_sdk_ledger::xml::audience`]) who files the financial
+/// statements: a legal entity (Закон № 996-XIV ст. 2, 11; a ФОП does not draw them up).
 pub(crate) fn filed_by_legal_entities(package: FormPackage) -> FormPackage {
     package.filed_when(
-        engine::Visibility::legal_entity(),
+        module_sdk_ledger::Visibility::legal_entity(),
         "ФОП не складає фінансової звітності (Закон № 996-XIV, ст. 2, 11)",
     )
 }
@@ -528,31 +641,31 @@ pub(crate) fn filed_by_legal_entities(package: FormPackage) -> FormPackage {
 pub fn register(m: &mut ModuleBuilder<'_>) {
     // The DPS forms sit on the tab of the profit tax return they are filed with (п. 46.2 ПКУ), and
     // the forms of Держстат on their own.
-    m.contribute::<regforms::FormAreas>(regforms::FormArea::new(
-        engine::closing::FORMS_AREA,
-        engine::closing::FORMS_AREA_LABEL,
+    m.contribute::<module_sdk_ledger::xml::FormAreas>(FormArea::new(
+        module_sdk_ledger::closing::FORMS_AREA,
+        module_sdk_ledger::closing::FORMS_AREA_LABEL,
     ));
     for form in StatementsXml::ALL.iter().copied() {
         let code = form.code();
         let mut pkg = FormPackage::new(code)
             .title(form.title())
             .norm(form.norm())
-            .valid_from(kernel::period!(2021, 1));
+            .valid_from(module_sdk_ledger::kernel::period!(2021, 1));
         pkg = match form {
             // The cash flow (3, 3-н) and the notes take no data before the start: the fill names
             // them.
             X::J0900904 | X::J0901602 | X::J0901301 => {
-                pkg.from_year_start(&[TaxPeriodKind::Year], regforms::WarnedByFill /* the fill names the statements of turnovers of the package (mid_year.rs, FOP-L10) */)
+                pkg.from_year_start(&[TaxPeriodKind::Year], module_sdk_ledger::xml::WarnedByFill /* the fill names the statements of turnovers of the package (mid_year.rs, FOP-L10) */)
             }
             // Form 4 takes the result and the changes of equity «до початку обліку».
-            X::J0901005 => pkg.from_year_start(&[TaxPeriodKind::Year], regforms::PreStart::Include /* `Builder::pre_start_equity`; without the turnovers the fill says so (mid_year.rs) */),
+            X::J0901005 => pkg.from_year_start(&[TaxPeriodKind::Year], PreStart::Include /* `Builder::pre_start_equity`; without the turnovers the fill says so (mid_year.rs) */),
             // The balance and the income statement take the year through the frame.
             X::J0901107 | X::J0901205 | X::J0900108 | X::J0900207 => pkg.from_year_start(&[
                 TaxPeriodKind::Quarter,
                 TaxPeriodKind::HalfYear,
                 TaxPeriodKind::NineMonths,
                 TaxPeriodKind::Year,
-            ], regforms::PreStart::Include /* form 2 takes the turnovers «до початку обліку» (compute::income), form 1 the state at the beginning of the year; without the turnovers the fill says so (mid_year.rs) */),
+            ], PreStart::Include /* form 2 takes the turnovers «до початку обліку» (compute::income), form 1 the state at the beginning of the year; without the turnovers the fill says so (mid_year.rs) */),
         };
         // Deadlines of the statements filed on their own; statements filed with the profit tax
         // return take the deadline of the return (its package).
@@ -574,8 +687,8 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
             // The annual forms of the full statements: the deadline of the return.
             X::J0900904 | X::J0901005 | X::J0901602 | X::J0901301 => pkg,
         };
-        let pkg = filed_by_legal_entities(pkg);
-        m.contribute::<regforms::RegForms>(regforms::registry::form(pkg, move |ctx, req| {
+        let pkg = cells::with_cells(filed_by_legal_entities(pkg), form).filed_for(form.filed_for());
+        m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(pkg, move |ctx, req| {
             fill(ctx, req, code)
         }));
     }
@@ -591,7 +704,7 @@ mod tests {
 
     #[test]
     fn period_texts() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         assert_eq!(balance_period_text(d("2026-12-31")), "31 грудня");
         assert_eq!(balance_period_text(d("2026-09-30")), "30 вересня");
         assert_eq!(period_text(d("2026-12-31")), "Рік");

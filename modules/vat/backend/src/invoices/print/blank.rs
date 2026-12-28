@@ -13,10 +13,10 @@
 //! XML.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use print::format;
-use regforms::forms::Dec2;
-use regforms::{FieldValue, FormData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::xml::forms::Dec2;
+use module_sdk_ledger::xml::{FieldValue, FormData};
 
 /// How the value of a tag is printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,7 +245,7 @@ pub fn edition_on(editions: &'static [Edition], date: NaiveDate) -> (&'static Ed
 /// The redaction of наказ № 1307 that the form of the tax invoice follows.
 // not-a-norm: form: the start of the printed tax invoice form's edition (наказ № 1307 у ред. з
 // 01.10.2024; XSD J1201016), which is the form edition boundary
-const ORDER_1307_REDACTION: kernel::trace::Redaction = (2024, 10, 1);
+const ORDER_1307_REDACTION: module_sdk_ledger::kernel::trace::Redaction = (2024, 10, 1);
 
 /// Editions of the forms of the tax invoice and of додаток 2 (наказ Мінфіну від 31.12.2015 № 1307).
 /// The edition of наказ № 400 від 09.08.2024 (зі змінами наказу № 418 від 28.08.2024, z1343-24:
@@ -445,8 +445,8 @@ mod tests {
     #[test]
     fn every_element_of_the_xsd_is_a_cell_of_the_blank() {
         for (layout, template) in [(PN, TAX_INVOICE_TEMPLATE), (RK, VAT_ADJUSTMENT_TEMPLATE)] {
-            let schema = regforms::schemas::schema(layout.form).unwrap();
-            let mut xsd = regforms::document::body_tags(&schema);
+            let schema = module_sdk_ledger::xml::schemas::schema(layout.form).unwrap();
+            let mut xsd = module_sdk_ledger::xml::document::body_tags(&schema);
             xsd.sort();
             let mut blank: Vec<String> = layout.tags().iter().map(|t| t.to_string()).collect();
             blank.sort();

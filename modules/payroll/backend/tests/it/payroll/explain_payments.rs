@@ -1,8 +1,8 @@
 //! Payment explanations: the traces of the rows that «Заповнити» fills in `payroll.salary_payment`
 //! (rule `payroll.payment_due`, origin `FILL`) and of a row changed by hand («не відтворюється»).
 
-use engine::explain::Lookup;
-use engine::prelude::*;
+use module_sdk_ledger::explain::Lookup;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -74,7 +74,7 @@ fn the_rows_of_a_filled_payment_are_explained() {
     let rule = t.read(|ctx| Ok(ctx.app().calc_rule("payroll.payment_due").cloned()));
     println!(
         "In one line: {}",
-        engine::explain::text::line(&trace, rule.as_ref())
+        module_sdk_ledger::explain::text::line(&trace, rule.as_ref())
     );
     let _ = payroll;
 }

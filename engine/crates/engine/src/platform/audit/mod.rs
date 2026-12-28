@@ -16,6 +16,7 @@
 //! Rows are append-only (triggers of the base schema of the core), and the operations form a
 //! SHA-256 chain ([`chain`]) that `audit.chain.check` re-checks.
 
+pub mod card_history;
 pub mod chain;
 pub mod diff;
 pub mod export;
@@ -23,14 +24,17 @@ pub(crate) mod journal;
 pub mod kinds;
 pub mod redact;
 
+pub use card_history::{CardHistory, CardThen, PastCard};
 pub use kinds::{AuditEntities, AuditEntity, AuditKind, EntityKind, PartsBound, Whole};
 
 use kernel::Id;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::codes::CodeEnum;
 use crate::ctx::{ReadCtx, WriteCtx, now_ts};
 use crate::error::{Error, Result};
+use crate::platform::events::consumers::ConsumerState;
 
 /// A change to one object (a `pri_core_audit_entries` row).
 #[derive(Debug, Clone)]
@@ -92,6 +96,9 @@ pub(crate) struct OpScope {
 pub(crate) struct OpState {
     pub scope: Option<OpScope>,
     pub id: Option<i64>,
+    /// Whether the event log has a reader, as of the first record of the operation
+    /// ([`WriteCtx::has_event_reader`]).
+    pub event_reader: bool,
     /// `(entity, entity_id)` of the records written for the operation, each once; its objects
     /// are counted by identity ([`OpState::objects`]).
     pub entries: Vec<(EntityKind, String)>,
@@ -191,13 +198,17 @@ impl WriteCtx<'_> {
             description: "Службова операція".into(),
             request_id: None,
         });
+
         let actor = self.actor().clone();
         let prev = last_hash(self.conn())?;
-        crate::platform::write_guard::platform_write(|| {
-            self.conn().execute(
+        // Whether the event log has a reader comes with the row: a statement of its own would be
+        // prepared again after every read-only window of a posting.
+        let (id, event_reader) = crate::platform::write_guard::platform_write(|| {
+            self.conn().query_row(
             "INSERT INTO pri_core_audit_operations(at, user_id, user_name, session_id, client, method, kind, title,
                                    params, objects, prev_hash, actor_kind, request_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12)
+             RETURNING id, EXISTS(SELECT 1 FROM sys_core_event_consumers WHERE state = ?13)",
             params![
                 now_ts(),
                 actor.user_id,
@@ -211,13 +222,23 @@ impl WriteCtx<'_> {
                 scope.params,
                 prev,
                 actor.kind().code(),
-                scope.request_id
+                scope.request_id,
+                ConsumerState::Active.sql()
             ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         })?;
-        let id = store::last_insert_id(self.conn());
+
         self.op.id = Some(id);
+        self.op.event_reader = event_reader;
         Ok(id)
+    }
+
+    /// Whether the event log has a reader ([`crate::platform::events::consumers::listening`]):
+    /// known with the operation of the call, whose transaction keeps other writers out.
+    pub(crate) fn has_event_reader(&mut self) -> Result<bool> {
+        self.audit_op_id()?;
+        Ok(self.op.event_reader)
     }
 
     /// Appends a record of a change of an object to the journal (and the operation of the call).

@@ -6,7 +6,8 @@ import '../../tokens/ds_tokens.dart';
 import '../field_style.dart';
 
 /// A yes/no field among other fields: the same height as they are
-/// ([DsSize.control]), with the label to the right of the box on one line.
+/// ([DsSize.control]), with the label to the right of the box; a label longer
+/// than the field takes a second line.
 ///
 /// [DsCheckboxField.inline] is the same choice among the buttons and texts of a
 /// bar or over a table («Провести створені документи» of the statement import,
@@ -136,8 +137,8 @@ class DsCheckboxField extends StatelessWidget {
       border: InputBorder.none,
       contentPadding: EdgeInsets.zero,
     ),
-    child: SizedBox(
-      height: DsSize.control,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: DsSize.control),
       child: Shortcuts(
         shortcuts: enterMovesOn,
         child: CheckboxListTile(
@@ -151,9 +152,13 @@ class DsCheckboxField extends StatelessWidget {
           contentPadding: EdgeInsets.zero,
           controlAffinity: ListTileControlAffinity.leading,
           autofocus: autofocus,
-          // One line: the field is as high as the others, a longer label is
-          // cut, not drawn over the field below it, and is whole on hover.
-          title: OverflowText(label, style: DsFieldStyle.textOf(context)),
+          // As high as the other fields; a longer label takes two lines, and
+          // an even longer one is cut and is whole on hover.
+          title: OverflowText(
+            label,
+            maxLines: 2,
+            style: DsFieldStyle.textOf(context),
+          ),
           onChanged: onChanged == null ? null : (v) => onChanged!(v ?? false),
         ),
       ),

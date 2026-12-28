@@ -22,9 +22,9 @@ pub mod stat_1pv_quarterly;
 pub mod stat_3borg;
 pub mod vacation_balances;
 
-use engine::ModuleBuilder;
-use engine::app::{ItemRef, Menu};
-use engine::{Placement, Visibility};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::{Placement, Visibility};
 
 /// Registers the reports of the area (each folder with a print form registers it too).
 pub fn register(m: &mut ModuleBuilder<'_>) {
@@ -45,8 +45,9 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     m.report(diia_city_limit::LimitReport);
     m.menu(Menu::place(
         ItemRef::report(diia_city_limit::LIMIT_REPORT),
-        Placement::new("payroll", "reports", 95)
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        Placement::new("payroll", "reports", 95).visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::DiiaCityResident,
+        )),
     ));
     m.report(stat_1pv::Stat1PvMonthly);
     for p in stat_1pv::placements() {

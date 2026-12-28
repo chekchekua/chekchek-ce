@@ -2,10 +2,10 @@
 //! 949 (a FOP's technical ledger). `setup::seed` creates them; the closing steps, the tax calendar
 //! and «Стан розрахунків з бюджетом» read them by code.
 
-use engine::core_catalogs::Predefined;
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::Predefined;
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 /// The payer's taxes. The budget classification codes are from наказ Мінфіну від 14.01.2011 № 11,
 /// Класифікація доходів бюджету (ред. від 27.10.2026, checked, LAW): 18050400 «Єдиний податок з
@@ -92,8 +92,8 @@ impl FopTax {
     /// to or below (рах. 64: the single tax and ПДФО are taxes, 641; the three military levies are
     /// levies, 642; рах. 65: ЄСВ за себе, 651). It gives the seeded account and the rule of the
     /// card ([`crate::extensions::tax_card::FopTaxCard`]).
-    pub const fn root(self) -> engine::core_catalogs::TaxRoot {
-        use engine::core_catalogs::TaxRoot;
+    pub const fn root(self) -> module_sdk_ledger::core_catalogs::TaxRoot {
+        use module_sdk_ledger::core_catalogs::TaxRoot;
         match self {
             FopTax::SingleTaxFop | FopTax::SingleTaxLegal | FopTax::PdfoFop => TaxRoot::Taxes,
             FopTax::MilitaryLevyFop
@@ -122,7 +122,7 @@ impl FopTax {
     }
 
     /// The item, when it exists.
-    pub fn find(self, ctx: &dyn engine::BoundedReads) -> Result<Option<CatalogItem>> {
+    pub fn find(self, ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Option<CatalogItem>> {
         ctx.catalog_by_code(Tax::CODE, self.code())
     }
 }

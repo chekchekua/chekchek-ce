@@ -1,6 +1,7 @@
 //! The module's catalogs: `retail.store` «Магазин (торгова точка)». The norms of natural loss are a
 //! catalog of «Склад», because the write-off reads them through the port
-//! `engine::ports::NaturalLossNorms` and refers to them by the capability `Cap::NaturalLossNorms`.
+//! `module_sdk_ledger::ports::NaturalLossNorms` and refers to them by the capability
+//! `Cap::NaturalLossNorms`.
 
 pub mod retail_store;
 
@@ -9,7 +10,7 @@ pub use retail_store::{
     RetailStoreData, Store,
 };
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the catalogs.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

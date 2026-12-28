@@ -6,22 +6,31 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDate;
-use engine::accounting::deferrals::{DEFERRAL, DeferralData, WriteOffSchedule};
-use engine::core_catalogs::{ExpenseItemData, ItemData};
-use engine::gl::CorrQuery;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::year_frame::{MovementReads, PreStartData, PreStartPart, YearFrame};
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ItemData};
+use module_sdk_ledger::deferrals::{DEFERRAL, DeferralData, WriteOffSchedule};
+use module_sdk_ledger::gl::CorrQuery;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::AccountCard;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::year_frame::{MovementReads, PreStartData, PreStartPart, YearFrame};
 
-use crate::model::edition::{BalanceSide, Edition, Element, Rule, Side, SubFilter, TurnoverSign};
+mod pre_start_elements;
+
+use pre_start_elements::PreStartElements;
+
+use crate::model::edition::{
+    BalanceSide, Edition, Element, MapRule, Rule, Side, SubFilter, TurnoverSign,
+};
 use crate::model::policy::StatementsPolicy;
 use crate::rules::notices::StatementsNotice;
-use engine::closing::gl::acc;
-use engine::format::money;
+use module_sdk_ledger::closing::gl::acc;
+use module_sdk_ledger::format::money;
 
 /// Accounts deliberately outside the balance sheet (besides off-balance class 0): the auxiliary
 /// account of opening balances (its balance ≠ 0 means unbalanced opening entries).
-pub const EXCLUDED: &[&str] = &[engine::acc::OPENING_BALANCES.code()];
+pub const EXCLUDED: &[&str] = &[module_sdk_ledger::acc::OPENING_BALANCES.code()];
 
 /// Balance sheet line 1165 «Гроші та їх еквіваленти» (НП(С)БО 1, ф. № 1): the line of the cash
 /// accounts, which [`StatementColumn::accounts_of`] lists.
@@ -52,7 +61,10 @@ impl StatementColumn {
     }
 
     /// The value of a line of the form the column belongs to.
-    pub fn line<F: kernel::Form>(&self, line: &kernel::FormLine<F>) -> Amount {
+    pub fn line<F: module_sdk_ledger::kernel::Form>(
+        &self,
+        line: &module_sdk_ledger::kernel::FormLine<F>,
+    ) -> Amount {
         self.value(line.as_str())
     }
 
@@ -91,14 +103,14 @@ pub const BANK_CREDIT_CODE: &str = "BANK";
 /// Bank credit accounts (Інструкція № 291: 501–504 довгострокові, 601–604 короткострокові кредити
 /// банків; 505, 506, 605, 606 — інші позики).
 pub const BANK_CREDIT_ACCOUNTS: &[&str] = &[
-    engine::acc::LONG_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::LONG_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::DEFERRED_LONG_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::DEFERRED_LONG_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::LONG_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::LONG_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::DEFERRED_LONG_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::DEFERRED_LONG_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
 ];
 
 /// A derived kind for the subconto filter of a map rule: the kind of the item (subconto `item`),
@@ -118,7 +130,7 @@ pub fn bank_credit_contracts(
 ) -> Result<BTreeSet<String>> {
     let chart = ctx.chart()?;
     let mut out = BTreeSet::new();
-    let start = kernel::dates::FIRST_ACCEPTED;
+    let start = dates::FIRST_ACCEPTED;
     for account in BANK_CREDIT_ACCOUNTS {
         let Some(i) = chart
             .get(account)
@@ -176,7 +188,11 @@ impl SubCodes {
 
     /// The code of the card that a subconto value refers to. Returns `None` for a value that is not
     /// a card id (a code from a list); a failed read is an error.
-    pub fn code(&mut self, ctx: &dyn engine::BoundedReads, id: &str) -> Result<Option<String>> {
+    pub fn code(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        id: &str,
+    ) -> Result<Option<String>> {
         if let Some(c) = self.cache.get(id) {
             return Ok(c.clone());
         }
@@ -192,7 +208,7 @@ impl SubCodes {
     /// Code of the subconto of `kind` in `sub` of `account`.
     pub fn of(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         chart: &Chart,
         account: &str,
         sub: &[Option<String>; 3],
@@ -228,7 +244,11 @@ impl SubCodes {
     }
 
     /// The kind of the item `id` ([`ITEM_KIND`]), cached.
-    fn item_kind(&mut self, ctx: &dyn engine::BoundedReads, id: &str) -> Result<Option<String>> {
+    fn item_kind(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        id: &str,
+    ) -> Result<Option<String>> {
         let key = format!("{ITEM_KIND}:{id}");
         if let Some(c) = self.cache.get(&key) {
             return Ok(c.clone());
@@ -248,7 +268,7 @@ impl SubCodes {
 
     pub fn matches(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         chart: &Chart,
         account: &str,
         sub: &[Option<String>; 3],
@@ -328,12 +348,12 @@ pub fn balance_parts(
 
 /// The account balances of an organization at a bound, as [`ReadCtx::account_balance`] returns
 /// them: either the query itself or the month-end balances that a check rule reads once
-/// ([`engine::CheckCtx::account_balance`]).
+/// ([`module_sdk_ledger::CheckCtx::account_balance`]).
 pub type Balances<'f> = dyn Fn(&AccountQuery, MomentBound) -> Result<Vec<AccBalanceRow>> + 'f;
 
 /// [`balance_parts`] with the balances of `balance`.
 fn balance_parts_by(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: NaiveDate,
     ed: &Edition,
     balance: &Balances<'_>,
@@ -416,16 +436,13 @@ fn deferral_terms(
         if !amount.is_positive() {
             continue;
         }
-        let card = match engine::stored_id(object.as_deref(), "об'єкт розподілу в часі")?
+        let card = match module_sdk_ledger::stored_id(object.as_deref(), "об'єкт розподілу в часі")?
         {
             Some(id) => ctx.catalog_item_opt(&id)?,
             None => None,
         };
         let schedule = match card {
-            Some(item) => {
-                let card = item.data_draft::<DeferralData>().strict()?;
-                WriteOffSchedule::of(card.write_off_start, card.write_off_months)
-            }
+            Some(item) => WriteOffSchedule::of(&item.data::<DeferralData>()?),
             None => None,
         };
         match schedule {
@@ -455,25 +472,109 @@ pub fn balance_by(
     ed: &Edition,
     balance: &Balances<'_>,
 ) -> Result<StatementColumn> {
-    let chart = ctx.chart()?;
+    let mut sheet = BalanceSheet {
+        ctx,
+        org,
+        date,
+        ed,
+        balance,
+        chart: ctx.chart()?,
+        codes: SubCodes::for_balance(ctx, org, date, ed)?,
+        col: StatementColumn::default(),
+        unscheduled: BTreeMap::new(),
+        negative: BTreeMap::new(),
+    };
     let parts = balance_parts_by(ctx, date, ed, balance)?;
-    let mut col = StatementColumn::default();
-    let mut codes = SubCodes::for_balance(ctx, org, date, ed)?;
-    let mut fallback: BTreeMap<String, (String, Amount)> = BTreeMap::new();
-    let mut remarks: BTreeMap<String, Amount> = BTreeMap::new();
-    let mut negative: BTreeMap<String, Amount> = BTreeMap::new();
-    let mut unscheduled: BTreeMap<String, Amount> = BTreeMap::new();
+    let mut provisional = Provisional::default();
     for p in &parts {
-        let account = chart.get(&p.account);
+        sheet.add_part(p, &mut provisional)?;
+    }
+    sheet.add_memo_lines(&parts)?;
+    for l in ed.value_lines() {
+        sheet.col.values.entry(l.code.clone()).or_default();
+    }
+    apply_formulas(&ed.lines, &mut sheet.col.values);
+    provisional.refuse(ed)?;
+    sheet.warn()?;
+    Ok(sheet.col)
+}
+
+/// The balance sheet at the end of `date` as its lines are filled.
+struct BalanceSheet<'a> {
+    ctx: &'a dyn PostingReads,
+    org: &'a Id,
+    date: NaiveDate,
+    ed: &'a Edition,
+    balance: &'a Balances<'a>,
+    chart: Chart,
+    codes: SubCodes,
+    col: StatementColumn,
+    /// The balances of the deferral accounts without a schedule, by account.
+    unscheduled: BTreeMap<String, Amount>,
+    /// The credit balances of the active accounts, by account.
+    negative: BTreeMap<String, Amount>,
+}
+
+/// The balances taken by the map rules that no edition should need: the fallback rules of a class
+/// (by account, with the line) and the rules with a remark (by prefix).
+#[derive(Default)]
+struct Provisional {
+    fallback: BTreeMap<String, (String, Amount)>,
+    remarks: BTreeMap<String, Amount>,
+}
+
+impl Provisional {
+    fn add(&mut self, rule: &MapRule, account: &str, line: &str, amount: Amount) {
+        if rule.fallback {
+            self.fallback
+                .entry(account.to_string())
+                .or_insert((line.to_string(), Amount::ZERO))
+                .1 += amount;
+        }
+        if rule.diagnostic.is_some() {
+            *self.remarks.entry(rule.prefix.clone()).or_default() += amount;
+        }
+    }
+
+    fn refuse(&self, ed: &Edition) -> Result<()> {
+        // A balance taken by the fallback rule of a class is unreachable: every account of the chart
+        // without sub-accounts has its own rule
+        // (`unit::edition::every_balance_leaf_is_mapped_explicitly`), and the chart has no method to
+        // add an account.
+        if let Some((account, (line, _))) = self.fallback.iter().find(|(_, (_, a))| !a.is_zero()) {
+            return Err(Error::internal(format!(
+                "рахунок {account} узято резервним правилом класу (рядок {line}) мапи видання {}",
+                ed.id()
+            )));
+        }
+        // A balance taken by a map rule with a remark is unreachable: no edition has a rule with a
+        // remark (`MapRule::diagnostic`).
+        if let Some((prefix, _)) = self.remarks.iter().find(|(_, a)| !a.is_zero()) {
+            return Err(Error::internal(format!(
+                "правило мапи видання {} для {prefix} має примітку, якої видання не мають",
+                ed.id()
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl BalanceSheet<'_> {
+    /// Puts a part of a balance on its lines by the map of the edition.
+    fn add_part(&mut self, p: &Part, provisional: &mut Provisional) -> Result<()> {
+        let account = self.chart.get(&p.account);
         if account.is_some_and(|a| a.off_balance) {
-            continue;
+            return Ok(());
         }
+        let active = account.is_some_and(|a| a.kind == AccountKind::Active);
         if EXCLUDED.contains(&p.account.as_str()) {
-            col.opening_account += p.dr - p.cr;
-            continue;
+            self.col.opening_account += p.dr - p.cr;
+            return Ok(());
         }
+        let ed = self.ed;
         let rule = ed.try_map_rule(&p.account, |kind| {
-            codes.of(ctx, &chart, &p.account, &p.sub, kind)
+            self.codes
+                .of(self.ctx, &self.chart, &p.account, &p.sub, kind)
         })?;
         let Some(rule) = rule else {
             return Err(Error::business(format!(
@@ -482,143 +583,125 @@ pub fn balance_by(
                 ed.id()
             )));
         };
-        for (line_code, dr, cr) in [
+
+        for (line, dr, cr) in [
             (&rule.dr_line, p.dr, Amount::ZERO),
             (&rule.cr_line, Amount::ZERO, p.cr),
         ] {
             if dr.is_zero() && cr.is_zero() {
                 continue;
             }
-            // saturate: a line of the mapping outside the edition has the normal side of `Side::default()`
-            let normal = ed.line(line_code).map(|l| l.normal).unwrap_or_default();
-            let mut v = signed_by(normal, dr, cr);
-            // НП(С)БО 1 розд. I п. 3: what is written off later than twelve months after the
-            // balance date is a non-current asset
-            if let Some(line) = &rule.non_current
+            let mut amount = signed_by(ed.normal_side(line)?, dr, cr);
+            if let Some(non_current) = &rule.non_current
                 && dr.is_positive()
             {
-                let terms = deferral_terms(ctx, &chart, &p.account, date, balance)?;
-                let later = terms.non_current.min_of(v);
-                col.add(line, &p.account, later);
-                v -= later;
-                if terms.unscheduled.is_positive() {
-                    *unscheduled.entry(p.account.clone()).or_default() += terms.unscheduled;
-                }
+                amount -= self.add_non_current(&p.account, non_current, amount)?;
             }
-            col.add(line_code, &p.account, v);
-            if rule.fallback {
-                let e = fallback
-                    .entry(p.account.clone())
-                    .or_insert((line_code.clone(), Amount::ZERO));
-                e.1 += v;
-            }
-            if rule.diagnostic.is_some() {
-                *remarks.entry(rule.prefix.clone()).or_default() += v;
-            }
+            self.col.add(line, &p.account, amount);
+            provisional.add(rule, &p.account, line, amount);
         }
+
         // A credit balance of an active account of classes 1–6 mapped to a single asset line (28,
         // 20 …) is a negative asset.
-        // saturate: an empty account code (not in the books) counts as class 0, not as an asset of
-        // classes 1–6
-        let class = p.account.chars().next().unwrap_or('0');
-        if account.is_some_and(|a| a.kind == AccountKind::Active)
-            && ('1'..='6').contains(&class)
+        if active
+            && p.account.starts_with(|class| matches!(class, '1'..='6'))
             && rule.dr_line == rule.cr_line
             && p.cr > p.dr
             && ed.line(&rule.dr_line).is_some_and(|l| l.normal == Side::Dr)
         {
-            *negative.entry(p.account.clone()).or_default() += p.cr - p.dr;
+            *self.negative.entry(p.account.clone()).or_default() += p.cr - p.dr;
         }
+        Ok(())
     }
-    // Memo and helper lines have their own balance rules.
-    for l in &ed.lines {
-        for rule in &l.rules {
-            let Rule::Balance {
-                accounts,
-                exclude,
-                side,
-                sub,
-            } = rule
-            else {
-                continue;
-            };
-            for p in &parts {
-                if !starts_any(&p.account, accounts) || starts_any(&p.account, exclude) {
-                    continue;
-                }
-                if let Some(f) = sub
-                    && !codes.matches(ctx, &chart, &p.account, &p.sub, f)?
+
+    /// НП(С)БО 1 розд. I п. 3: what is written off later than twelve months after the balance date
+    /// is a non-current asset. Returns the part moved to the line `line`.
+    fn add_non_current(&mut self, account: &str, line: &str, amount: Amount) -> Result<Amount> {
+        let terms = deferral_terms(self.ctx, &self.chart, account, self.date, self.balance)?;
+        let later = terms.non_current.min_of(amount);
+        self.col.add(line, account, later);
+        if terms.unscheduled.is_positive() {
+            *self.unscheduled.entry(account.to_string()).or_default() += terms.unscheduled;
+        }
+        Ok(later)
+    }
+
+    /// Memo and helper lines have their own balance rules.
+    fn add_memo_lines(&mut self, parts: &[Part]) -> Result<()> {
+        for l in &self.ed.lines {
+            for rule in &l.rules {
+                if let Rule::Balance {
+                    accounts,
+                    exclude,
+                    side,
+                    sub,
+                } = rule
                 {
-                    continue;
+                    let taken = parts.iter().filter(|p| {
+                        starts_any(&p.account, accounts) && !starts_any(&p.account, exclude)
+                    });
+                    for p in taken {
+                        if let Some(f) = sub
+                            && !self
+                                .codes
+                                .matches(self.ctx, &self.chart, &p.account, &p.sub, f)?
+                        {
+                            continue;
+                        }
+                        let (dr, cr) = match side {
+                            BalanceSide::Dr => (p.dr, Amount::ZERO),
+                            BalanceSide::Cr => (Amount::ZERO, p.cr),
+                            BalanceSide::Net => (p.dr, p.cr),
+                        };
+                        self.col
+                            .add(&l.code, &p.account, signed_by(l.normal, dr, cr));
+                    }
                 }
-                let (dr, cr) = match side {
-                    BalanceSide::Dr => (p.dr, Amount::ZERO),
-                    BalanceSide::Cr => (Amount::ZERO, p.cr),
-                    BalanceSide::Net => (p.dr, p.cr),
-                };
-                col.add(&l.code, &p.account, signed_by(l.normal, dr, cr));
             }
         }
+        Ok(())
     }
-    for l in ed.value_lines() {
-        col.values.entry(l.code.clone()).or_default();
-    }
-    apply_formulas(&ed.lines, &mut col.values);
-    // A balance taken by the fallback rule of a class is unreachable: every account of the chart
-    // without sub-accounts has its own rule
-    // (`unit::edition::every_balance_leaf_is_mapped_explicitly`), and the chart has no method to
-    // add an account.
-    if let Some((account, (line, _))) = fallback.iter().find(|(_, (_, a))| !a.is_zero()) {
-        return Err(Error::internal(format!(
-            "рахунок {account} узято резервним правилом класу (рядок {line}) мапи видання {}",
-            ed.id()
-        )));
-    }
-    // A balance taken by a map rule with a remark is unreachable: no edition has a rule with a
-    // remark (`MapRule::diagnostic`).
-    if let Some((prefix, _)) = remarks.iter().find(|(_, a)| !a.is_zero()) {
-        return Err(Error::internal(format!(
-            "правило мапи видання {} для {prefix} має примітку, якої видання не мають",
-            ed.id()
-        )));
-    }
-    for (account, amount) in unscheduled {
-        col.diagnostics.push(Diagnostic::from(
+
+    fn warn(&mut self) -> Result<()> {
+        for (account, amount) in std::mem::take(&mut self.unscheduled) {
+            self.col.diagnostics.push(Diagnostic::from(
             Notice::new(
                 StatementsNotice::DeferredWithoutTerm,
                 format!(
                     "Рахунок {account}: {} на {} без строку списання — уся сума в оборотних активах",
                     money(amount),
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(self.date)
                 ),
             )
             .cause("Частину, яку спишуть пізніше ніж через 12 місяців після дати балансу, показують у рядку 1090 (НП(С)БО 1 розд. I п. 3); програма рахує її за карткою «Об'єкт розподілу в часі»"),
         ));
+        }
+        for (account, amount) in std::mem::take(&mut self.negative) {
+            self.col.diagnostics.push(Diagnostic::from(
+                Notice::new(
+                    StatementsNotice::NegativeAssetBalance,
+                    format!(
+                        "Рахунок {account} має кредитове сальдо {} на {}: від'ємний залишок активу",
+                        money(amount),
+                        module_sdk_ledger::kernel::format_date_ua(self.date)
+                    ),
+                )
+                .cause(
+                    "Списано більше, ніж надійшло, або документи проведено не в тій послідовності",
+                )
+                .link(Link::Report {
+                    code: AccountCard::CODE.into(),
+                    params: crate::reports::drill::account_card_params(
+                        self.org,
+                        dates::first_day_of_year(self.date),
+                        self.date,
+                        &Account::parse(&account, &self.chart)?,
+                    ),
+                }),
+            ));
+        }
+        Ok(())
     }
-    for (account, amount) in negative {
-        col.diagnostics.push(Diagnostic::from(
-            Notice::new(
-                StatementsNotice::NegativeAssetBalance,
-                format!(
-                    "Рахунок {account} має кредитове сальдо {} на {}: від'ємний залишок активу",
-                    money(amount),
-                    kernel::format_date_ua(date)
-                ),
-            )
-            .cause("Списано більше, ніж надійшло, або документи проведено не в тій послідовності")
-            .link(Link::Report {
-                code: engine::accounting::reports::AccountCard::CODE.into(),
-                params: crate::reports::drill::account_card_params(
-                    org,
-                    // saturate: 1 January of a year of the books exists
-                    NaiveDate::from_ymd_opt(chrono::Datelike::year(&date), 1, 1).unwrap_or(date),
-                    date,
-                    &engine::typed::Account::parse(&account, &chart)?,
-                ),
-            }),
-        ));
-    }
-    Ok(col)
 }
 
 /// Income statement values for `from..=to` by the edition `ed`. Turnovers against class 79 (the
@@ -631,32 +714,141 @@ pub fn income(
     ed: &Edition,
     policy: &StatementsPolicy,
 ) -> Result<StatementColumn> {
-    let chart = ctx.chart()?;
-    let mut col = StatementColumn::default();
-    let mut codes = SubCodes::default();
     let has_elements = ed
         .lines
         .iter()
         .any(|l| l.rules.iter().any(|r| matches!(r, Rule::Element { .. })));
-    // The data «до початку обліку» of the year: the turnovers of classes 7–9 from 1 January to the
-    // day before the start of the books.
-    let pre = pre_start_of(ctx, org, from, to)?;
-    let mut elements = if has_elements {
-        expense_elements(ctx, org, from, to, policy)?
+    let mut statement = IncomeStatement {
+        ctx,
+        org,
+        from,
+        to,
+        chart: ctx.chart()?,
+        codes: SubCodes::default(),
+        pre: pre_start_of(ctx, org, from, to)?,
+        col: StatementColumn::default(),
+    };
+    let elements = if has_elements {
+        statement.elements(policy)?
     } else {
         Vec::new()
     };
-    // The social charges of section III by the nature of the entries (a warning; without the data
-    // before the start, which have no correspondence).
-    if has_elements && pre.is_none() {
+    for l in ed.value_lines() {
+        statement.col.values.entry(l.code.clone()).or_default();
+        for rule in &l.rules {
+            match rule {
+                Rule::Turnover {
+                    accounts,
+                    exclude,
+                    sign,
+                    sub,
+                    corr,
+                    exclude_corr,
+                    exclude_sub,
+                } => {
+                    let rule = TurnoverRule {
+                        line: &l.code,
+                        exclude,
+                        sign: *sign,
+                        sub: sub.as_ref(),
+                        corr,
+                        exclude_corr,
+                        exclude_sub: exclude_sub.as_ref(),
+                    };
+                    for prefix in accounts {
+                        if ctx.account(prefix)?.is_some() {
+                            statement.add_movements(&rule, prefix)?;
+                            statement.add_pre_start(&rule, prefix)?;
+                        }
+                    }
+                }
+                Rule::Element { element } => {
+                    for (_, account, v) in elements.iter().filter(|(e, _, _)| e == element) {
+                        statement.col.add(&l.code, account, *v);
+                    }
+                }
+                Rule::Balance { .. } => {}
+            }
+        }
+    }
+    apply_formulas(&ed.lines, &mut statement.col.values);
+    let note = statement.pre_start_note();
+    statement.col.diagnostics.extend(note);
+    Ok(statement.col)
+}
+
+/// The income statement of `from..=to` as its lines are filled.
+struct IncomeStatement<'a> {
+    ctx: &'a dyn PostingReads,
+    org: &'a Id,
+    from: NaiveDate,
+    to: NaiveDate,
+    chart: Chart,
+    codes: SubCodes,
+    /// The data «до початку обліку» of the year: the turnovers of classes 7–9 from 1 January to the
+    /// day before the start of the books.
+    pre: Option<PreStartData>,
+    col: StatementColumn,
+}
+
+/// The rule of a line that takes turnovers ([`Rule::Turnover`]).
+struct TurnoverRule<'r> {
+    line: &'r str,
+    exclude: &'r [String],
+    sign: TurnoverSign,
+    sub: Option<&'r SubFilter>,
+    corr: &'r [String],
+    exclude_corr: &'r [String],
+    exclude_sub: Option<&'r SubFilter>,
+}
+
+impl TurnoverRule<'_> {
+    fn signed(&self, dr: Amount, cr: Amount) -> Amount {
+        match self.sign {
+            TurnoverSign::Income => cr - dr,
+            TurnoverSign::Expense => dr - cr,
+        }
+    }
+
+    /// The closing entries against 79 are never taken.
+    fn takes_corr(&self, corr: &str) -> bool {
+        !corr.starts_with(acc::RESULT)
+            && (self.corr.is_empty() || starts_any(corr, self.corr))
+            && !starts_any(corr, self.exclude_corr)
+    }
+}
+
+impl IncomeStatement<'_> {
+    /// The elements of the operating expenses, with those of the months before the start.
+    fn elements(&mut self, policy: &StatementsPolicy) -> Result<Vec<(Element, String, Amount)>> {
+        let mut elements = expense_elements(self.ctx, self.org, self.from, self.to, policy)?;
+        match &self.pre {
+            Some(pre) => {
+                let before = PreStartElements::of(self.ctx, pre, policy)?;
+                self.col.diagnostics.extend(before.note().map(Into::into));
+                elements.extend(before.elements());
+            }
+            // The data before the start have no correspondence, so there is no nature to compare
+            // with.
+            None => self.compare_with_nature(&elements, policy)?,
+        }
+        Ok(elements)
+    }
+
+    /// Warns when the social charges of section III differ from those by the nature of the entries.
+    fn compare_with_nature(
+        &mut self,
+        elements: &[(Element, String, Amount)],
+        policy: &StatementsPolicy,
+    ) -> Result<()> {
         let social: Amount = elements
             .iter()
             .filter(|(e, _, _)| *e == Element::Social)
             .map(|(_, _, v)| *v)
             .sum();
-        let expected = social_by_nature(ctx, org, from, to, policy)?;
+        let expected = social_by_nature(self.ctx, self.org, self.from, self.to, policy)?;
         if social != expected {
-            col.diagnostics.push(
+            self.col.diagnostics.push(
                 Diagnostic::from(Notice::new(
                     StatementsNotice::ElementsMatchNature,
                     format!(
@@ -669,110 +861,88 @@ pub fn income(
                 .cause("Частину внеску записано на елемент «Витрати на оплату праці» (81) чи інший, або витрату на соціальні заходи — не з Кт 65 / ЄСВ-частини забезпечення (Кт 471)")),
             );
         }
+        Ok(())
     }
-    if has_elements && let Some(pre) = &pre {
-        elements.extend(pre_start_elements(ctx, pre, policy)?);
-    }
-    for l in ed.value_lines() {
-        col.values.entry(l.code.clone()).or_default();
-        for rule in &l.rules {
-            match rule {
-                Rule::Turnover {
-                    accounts,
-                    exclude,
-                    sign,
-                    sub,
-                    corr,
-                    exclude_corr,
-                } => {
-                    for prefix in accounts {
-                        if ctx.account(prefix)?.is_none() {
-                            continue;
-                        }
-                        let mut q = CorrQuery::new(prefix, from, to);
-                        if sub.is_some() {
-                            q = q.by_subconto(3);
-                        }
-                        // The movements of the period: the opening entries are no income nor
-                        // expense, the closing entries against 79 neither.
-                        for r in ctx.movement_turnovers_by_subconto(org, &q)? {
-                            if r.corr().starts_with(acc::RESULT) || starts_any(r.account(), exclude)
-                            {
-                                continue;
-                            }
-                            if !corr.is_empty() && !starts_any(r.corr(), corr) {
-                                continue;
-                            }
-                            if starts_any(r.corr(), exclude_corr) {
-                                continue;
-                            }
-                            if let Some(f) = sub
-                                && !codes.matches(ctx, &chart, r.account(), r.sub(), f)?
-                            {
-                                continue;
-                            }
-                            let v = match sign {
-                                TurnoverSign::Income => r.cr() - r.dr(),
-                                TurnoverSign::Expense => r.dr() - r.cr(),
-                            };
-                            col.add(&l.code, r.account(), v);
-                        }
-                        // The turnovers before the start have no correspondence, so a rule that
-                        // selects by it (the lines of class 4) takes none of them.
-                        let Some(pre) = pre.as_ref().filter(|_| corr.is_empty()) else {
-                            continue;
-                        };
-                        for t in &pre.turnovers {
-                            if !t.account.starts_with(prefix.as_str())
-                                || starts_any(&t.account, exclude)
-                            {
-                                continue;
-                            }
-                            if let Some(f) = sub
-                                && !codes.matches(ctx, &chart, &t.account, &t.subs, f)?
-                            {
-                                continue;
-                            }
-                            let v = match sign {
-                                TurnoverSign::Income => t.cr - t.dr,
-                                TurnoverSign::Expense => t.dr - t.cr,
-                            };
-                            col.add(&l.code, &t.account, v);
-                        }
-                    }
-                }
-                Rule::Element { element } => {
-                    for (e, account, v) in &elements {
-                        if e == element {
-                            col.add(&l.code, account, *v);
-                        }
-                    }
-                }
-                Rule::Balance { .. } => {}
+
+    /// The movements of the period on the accounts under `prefix`: the opening entries are no income
+    /// nor expense.
+    fn add_movements(&mut self, rule: &TurnoverRule<'_>, prefix: &str) -> Result<()> {
+        let mut q = CorrQuery::new(prefix, self.from, self.to);
+        if rule.sub.is_some() || rule.exclude_sub.is_some() {
+            q = q.by_subconto(3);
+        }
+        for r in self.ctx.movement_turnovers_by_subconto(self.org, &q)? {
+            if !rule.takes_corr(r.corr())
+                || starts_any(r.account(), rule.exclude)
+                || !self.matches(rule, r.account(), r.sub())?
+            {
+                continue;
             }
+            self.col
+                .add(rule.line, r.account(), rule.signed(r.dr(), r.cr()));
+        }
+        Ok(())
+    }
+
+    /// The turnovers before the start. They have no correspondence, so a rule that selects by it (the
+    /// lines of class 4) takes none of them.
+    fn add_pre_start(&mut self, rule: &TurnoverRule<'_>, prefix: &str) -> Result<()> {
+        let Some(pre) = self.pre.as_ref().filter(|_| rule.corr.is_empty()) else {
+            return Ok(());
+        };
+        for t in &pre.turnovers {
+            if !t.account.starts_with(prefix) || starts_any(&t.account, rule.exclude) {
+                continue;
+            }
+            if let Some(f) = rule.sub
+                && !self
+                    .codes
+                    .matches(self.ctx, &self.chart, &t.account, &t.subs, f)?
+            {
+                continue;
+            }
+            self.col.add(rule.line, &t.account, rule.signed(t.dr, t.cr));
+        }
+        Ok(())
+    }
+
+    fn matches(
+        &mut self,
+        rule: &TurnoverRule<'_>,
+        account: &str,
+        sub: &[Option<String>; 3],
+    ) -> Result<bool> {
+        if let Some(f) = rule.exclude_sub
+            && self.codes.matches(self.ctx, &self.chart, account, sub, f)?
+        {
+            return Ok(false);
+        }
+        match rule.sub {
+            Some(f) => self.codes.matches(self.ctx, &self.chart, account, sub, f),
+            None => Ok(true),
         }
     }
-    apply_formulas(&ed.lines, &mut col.values);
-    if let Some(pre) = &pre
-        && let Some(e) = pre
+
+    fn pre_start_note(&self) -> Option<Diagnostic> {
+        let entry = self
+            .pre
+            .as_ref()?
             .entries
             .iter()
-            .find(|e| e.part == PreStartPart::Turnovers)
-    {
-        col.diagnostics.push(
+            .find(|e| e.part == PreStartPart::Turnovers)?;
+        Some(
             Notice::new(
                 StatementsNotice::PreStartIncluded,
                 format!(
                     "Включено обороти до початку обліку за {}–{} ({})",
-                    kernel::format_date_ua(from),
-                    kernel::format_date_ua(e.to),
-                    e.label
+                    module_sdk_ledger::kernel::format_date_ua(self.from),
+                    module_sdk_ledger::kernel::format_date_ua(entry.to),
+                    entry.label
                 ),
             )
             .into(),
-        );
+        )
     }
-    Ok(col)
 }
 
 /// The diagnostic code of the rule `statements.elements_match_nature`: the code of
@@ -802,30 +972,60 @@ pub fn social_by_nature(
             .any(|p| account.starts_with(p.code()))
     };
     let expense = |corr: &str| {
-        corr.starts_with(engine::acc::SOCIAL_CONTRIBUTIONS.code())
+        corr.starts_with(module_sdk_ledger::acc::SOCIAL_CONTRIBUTIONS.code())
             || (ELEMENT_COST_ACCOUNTS.iter().any(|p| corr.starts_with(p)) && !excluded(corr))
     };
     let mut sum = Amount::ZERO;
     if ctx
-        .account(engine::acc::INSURANCE_SETTLEMENTS.code())?
+        .account(module_sdk_ledger::acc::INSURANCE_SETTLEMENTS.code())?
         .is_some()
     {
-        for r in ctx.corr_turnovers(org, engine::acc::INSURANCE_SETTLEMENTS.code(), from, to)? {
+        for r in ctx.corr_turnovers(
+            org,
+            module_sdk_ledger::acc::INSURANCE_SETTLEMENTS.code(),
+            from,
+            to,
+        )? {
             if expense(&r.corr) {
                 sum += r.cr;
             }
         }
     }
     if ctx
-        .account(engine::acc::SOCIAL_CONTRIBUTIONS.code())?
+        .account(module_sdk_ledger::acc::SOCIAL_CONTRIBUTIONS.code())?
         .is_some()
     {
-        for r in ctx.corr_turnovers(org, engine::acc::SOCIAL_CONTRIBUTIONS.code(), from, to)? {
-            if r.corr.starts_with(engine::acc::PROVISIONS.code()) {
+        for r in ctx.corr_turnovers(
+            org,
+            module_sdk_ledger::acc::SOCIAL_CONTRIBUTIONS.code(),
+            from,
+            to,
+        )? {
+            if r.corr
+                .starts_with(module_sdk_ledger::acc::PROVISIONS.code())
+            {
                 sum += r.dr;
             }
         }
     }
+    for (item, amount) in provisions_of_costs(ctx, org, from, to, &excluded)? {
+        if item.is_some_and(|e| e.starts_with("82")) {
+            sum += amount;
+        }
+    }
+    Ok(sum)
+}
+
+/// The provisions charged to the function accounts (Дт 23, 24, 91–94 Кт 47), with the element of
+/// their expense item.
+fn provisions_of_costs(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    from: NaiveDate,
+    to: NaiveDate,
+    excluded: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(Option<String>, Amount)>> {
+    let mut out = Vec::new();
     let chart = ctx.chart()?;
     let mut items = ItemElements::default();
     for prefix in ELEMENT_COST_ACCOUNTS {
@@ -834,26 +1034,26 @@ pub fn social_by_nature(
         }
         let q = CorrQuery::new(prefix, from, to).by_subconto(3);
         for r in ctx.corr_turnovers_by_subconto(org, &q)? {
-            if !r.corr.starts_with(engine::acc::PROVISIONS.code()) || excluded(&r.account) {
+            if !r
+                .corr
+                .starts_with(module_sdk_ledger::acc::PROVISIONS.code())
+                || excluded(&r.account)
+            {
                 continue;
             }
-            let item = engine::costs::sub_of(&chart, &r.account, &r.sub, "expense_item");
-            if items
-                .of(ctx, item.as_ref())?
-                .is_some_and(|e| e.starts_with("82"))
-            {
-                sum += r.dr;
-            }
+            let item = module_sdk_ledger::costs::sub_of(&chart, &r.account, &r.sub, "expense_item");
+            out.push((items.of(ctx, item.as_ref())?, r.dr));
         }
     }
-    Ok(sum)
+    Ok(out)
 }
 
 /// The data «до початку обліку» that a column `from..=to` of a form of turnovers includes: the
 /// column starts on 1 January of a year whose books started later
-/// ([`engine::year_frame::YearFrame::mid_year`]) and reaches the day before the start. The data are
-/// a single total for those months, so a column that ends before the start (the first quarter when
-/// the books start in July) cannot take a part of them: it stays without them, under the warning
+/// ([`module_sdk_ledger::year_frame::YearFrame::mid_year`]) and reaches the day before the start.
+/// The data are a single total for those months, so a column that ends before the start (the first
+/// quarter when the books start in July) cannot take a part of them: it stays without them, under
+/// the warning
 /// `mid_year`. Returns `None` if there is nothing to include.
 pub fn pre_start_of(
     ctx: &dyn PostingReads,
@@ -885,55 +1085,6 @@ pub fn pre_start_covering(
     Ok(data.has(part).then_some(data))
 }
 
-/// The expense elements before the start of the books (НП(С)БО 16, пп. 21–26): the turnovers of
-/// class 8 by its accounts and of the function accounts 91–94 by their expense items. These data
-/// have no corresponding accounts and no closing to 79 (the document «Обороти до початку обліку»),
-/// so a reversal is recognized by the account, whereas in the movements of the books it is
-/// recognized by the corresponding account. A credit of 92–94 is a storno or an expense moved away
-/// (Дт 39 Кт 92), so the element is Дт − Кт. A credit of class 8 or of 91 is their write-off to 23
-/// / 9x and the distribution of 91 to 23 (Інструкція № 291, рах. 80–85, 91), which is an internal
-/// transfer, so the element is the debit.
-fn pre_start_elements(
-    ctx: &dyn engine::BoundedReads,
-    pre: &PreStartData,
-    policy: &StatementsPolicy,
-) -> Result<Vec<(Element, String, Amount)>> {
-    let chart = ctx.chart()?;
-    let mut items = ItemElements::default();
-    let mut out = Vec::new();
-    for t in &pre.turnovers {
-        if let Some((_, element)) = ELEMENT_ACCOUNTS_8
-            .iter()
-            .find(|(p, _)| t.account.starts_with(p))
-        {
-            // A credit of class 8 is its write-off, an internal transfer.
-            out.push((*element, t.account.clone(), t.dr));
-            continue;
-        }
-        if t.account.starts_with('9')
-            && ELEMENT_COST_ACCOUNTS
-                .iter()
-                .any(|p| t.account.starts_with(p))
-            && !policy
-                .excluded_accounts()
-                .iter()
-                .any(|p| t.account.starts_with(p.code()))
-        {
-            let item = engine::costs::sub_of(&chart, &t.account, &t.subs, "expense_item");
-            let item_element = items.of(ctx, item.as_ref())?;
-            let element = element_with_item(&t.account, "", item_element.as_deref());
-            // A credit of 91 is its distribution to 23; a credit of 92–94 is a storno.
-            let net = if t.account.starts_with(engine::acc::OVERHEADS.code()) {
-                t.dr
-            } else {
-                t.dr - t.cr
-            };
-            out.push((element, t.account.clone(), net));
-        }
-    }
-    Ok(out)
-}
-
 /// Accounts of class 8 «Витрати за елементами» and their elements (НП(С)БО 16, пп. 21–26;
 /// Інструкція № 291 клас 8: 80–84, 85 «Інші затрати» excluded by the order № 148 of 26.05.2022).
 pub const ELEMENT_ACCOUNTS_8: &[(&str, Element)] = &[
@@ -946,8 +1097,9 @@ pub const ELEMENT_ACCOUNTS_8: &[(&str, Element)] = &[
 
 /// Cost accounts whose debit turnovers form the elements when class 8 is not used: production
 /// (23), defects (24), overhead (91), administrative (92), selling (93) and other
-/// operating expenses (94) — the function accounts of the core (`engine::costs::element`).
-pub const ELEMENT_COST_ACCOUNTS: &[&str] = engine::costs::element::FUNCTION_ACCOUNTS;
+/// operating expenses (94) — the function accounts of the core
+/// (`module_sdk_ledger::costs::element`).
+pub const ELEMENT_COST_ACCOUNTS: &[&str] = module_sdk_ledger::costs::element::FUNCTION_ACCOUNTS;
 
 /// Corresponding accounts of internal transfers between the cost accounts, which are not costs in
 /// themselves: distribution of 91 to 23, defects 24, semi-finished 25 and finished goods 26 used in
@@ -962,14 +1114,14 @@ pub const ELEMENT_INTERNAL: &[&str] = &[
 /// 477 bonuses) → labour; social insurance (65) → social charges; depreciation (13) → depreciation;
 /// anything else → other, unless the expense item names a material element or, on a provision, the
 /// social charges (its ESV part). The scheme «класи 8 і 9» writes class 8 with the same function,
-/// `engine::costs::cost_element`.
+/// `module_sdk_ledger::costs::cost_element`.
 pub fn element_of_corr(account: &str, corr: &str) -> Element {
     element_with_item(account, corr, None)
 }
 
 fn element_with_item(account: &str, corr: &str, item_element: Option<&str>) -> Element {
-    use engine::costs::CostElement as C;
-    match engine::costs::cost_element(account, corr, item_element) {
+    use module_sdk_ledger::costs::CostElement as C;
+    match module_sdk_ledger::costs::cost_element(account, corr, item_element) {
         C::Materials => Element::Materials,
         C::Labor => Element::Labor,
         C::Social => Element::Social,
@@ -985,7 +1137,7 @@ struct ItemElements(HashMap<String, Option<String>>);
 impl ItemElements {
     fn of(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         item: Option<&String>,
     ) -> Result<Option<String>> {
         let Some(item) = item else {
@@ -996,7 +1148,12 @@ impl ItemElements {
         }
         // A subconto that is not an id means a damaged database, reported by its analytics, never
         // an expense left to the default line of form 2.
-        let e = match engine::stored_subconto(ctx.app(), "expense_item", None, Some(item))? {
+        let e = match module_sdk_ledger::stored_subconto(
+            ctx.app(),
+            "expense_item",
+            None,
+            Some(item),
+        )? {
             Some(id) => match ctx.catalog_item_opt(&id)? {
                 Some(i) => i.data_draft::<ExpenseItemData>().strict()?.cost_element,
                 None => None,
@@ -1019,8 +1176,8 @@ impl ItemElements {
 /// counted once, and so is an expense written on class 8 and written off to 23 / 91–94) and the
 /// closing to 79. The accounts of `elementsExclude` are not elements; by default this is the cost
 /// of stocks sold, 943 («Собівартість реалізованих товарів, запасів у цьому розділі не наводиться»,
-/// МР № 433 п. 3.37; the core list `engine::costs::element::BYPASS_ACCOUNTS`, whose accounts bypass
-/// class 8).
+/// МР № 433 п. 3.37; the core list `module_sdk_ledger::costs::element::BYPASS_ACCOUNTS`, whose
+/// accounts bypass class 8).
 ///
 /// Classes 8 and 9 are taken together, regardless of the scheme of the cost accounts (НП(С)БО 16
 /// п. 21 gives no choice of the source):
@@ -1038,80 +1195,125 @@ pub fn expense_elements(
     to: NaiveDate,
     policy: &StatementsPolicy,
 ) -> Result<Vec<(Element, String, Amount)>> {
-    let chart = ctx.chart()?;
-    let excluded = |account: &str| {
-        policy
-            .excluded_accounts()
-            .iter()
-            .any(|p| account.starts_with(p.code()))
+    let mut out = ElementTotals {
+        ctx,
+        org,
+        from,
+        to,
+        policy,
+        chart: ctx.chart()?,
+        totals: BTreeMap::new(),
     };
-    let mut out: BTreeMap<(Element, String), Amount> = BTreeMap::new();
     for (prefix, element) in ELEMENT_ACCOUNTS_8 {
-        if ctx.account(prefix)?.is_none() {
-            continue;
-        }
-        let account = engine::typed::Account::parse(prefix, &chart)?;
-        for r in ctx.movement_turnovers(org, &account, from, to)? {
-            // The write-off of class 8 to 23 / 91–94 (directly or through 899) and the closing to
-            // 79 are internal transfers, not a reversal.
-            if ELEMENT_INTERNAL.iter().any(|p| r.corr().starts_with(p)) {
-                continue;
-            }
-            *out.entry((*element, r.account().to_string())).or_default() += r.dr() - r.cr();
-        }
-        // Expenses of a function account that the policy leaves out of the elements: subtract Дт −
-        // Кт of the entries of that origin, as above, so the storno of such an expense leaves
-        // nothing either.
-        if !policy.excluded_accounts().is_empty() {
-            for side in [Side::Dr, Side::Cr] {
-                let q = EntryQuery {
-                    org: Some(*org),
-                    from: Some(from),
-                    to: Some(to),
-                    dr: (side == Side::Dr).then(|| prefix.to_string()),
-                    cr: (side == Side::Cr).then(|| prefix.to_string()),
-                    ..Default::default()
-                };
-                for e in ctx.movement_entries(&q)? {
-                    let g = &e.entry;
-                    let (account, corr, net) = match side {
-                        Side::Dr => (&g.dr, &g.cr, g.amount),
-                        Side::Cr => (&g.cr, &g.dr, Amount::ZERO - g.amount),
-                    };
-                    if ELEMENT_INTERNAL.iter().any(|p| corr.starts_with(p)) {
-                        continue;
-                    }
-                    if let Some(o) = &g.origin
-                        && excluded(&o.account)
-                    {
-                        *out.entry((*element, account.to_string())).or_default() -= net;
-                    }
-                }
+        if ctx.account(prefix)?.is_some() {
+            out.add_class_8(prefix, *element)?;
+            if !policy.excluded_accounts().is_empty() {
+                out.subtract_excluded(prefix, *element)?;
             }
         }
     }
-    let chart = ctx.chart()?;
     let mut items = ItemElements::default();
     for prefix in ELEMENT_COST_ACCOUNTS {
-        if ctx.account(prefix)?.is_none() {
-            continue;
-        }
-        let q = CorrQuery::new(prefix, from, to).by_subconto(3);
-        for r in ctx.movement_turnovers_by_subconto(org, &q)? {
-            if ELEMENT_INTERNAL.iter().any(|p| r.corr().starts_with(p)) || excluded(r.account()) {
-                continue;
-            }
-            let item = engine::costs::sub_of(&chart, r.account(), r.sub(), "expense_item");
-            let item_element = items.of(ctx, item.as_ref())?;
-            let element = element_with_item(r.account(), r.corr(), item_element.as_deref());
-            *out.entry((element, r.account().to_string())).or_default() += r.dr() - r.cr();
+        if ctx.account(prefix)?.is_some() {
+            out.add_cost_account(prefix, &mut items)?;
         }
     }
     Ok(out
+        .totals
         .into_iter()
         .filter(|(_, v)| !v.is_zero())
         .map(|((e, account), v)| (e, account, v))
         .collect())
+}
+
+/// The elements of `from..=to` by account.
+struct ElementTotals<'a> {
+    ctx: &'a dyn PostingReads,
+    org: &'a Id,
+    from: NaiveDate,
+    to: NaiveDate,
+    policy: &'a StatementsPolicy,
+    chart: Chart,
+    totals: BTreeMap<(Element, String), Amount>,
+}
+
+fn is_internal(corr: &str) -> bool {
+    ELEMENT_INTERNAL.iter().any(|p| corr.starts_with(p))
+}
+
+impl ElementTotals<'_> {
+    fn add(&mut self, element: Element, account: &str, amount: Amount) {
+        *self
+            .totals
+            .entry((element, account.to_string()))
+            .or_default() += amount;
+    }
+
+    fn excluded(&self, account: &str) -> bool {
+        self.policy
+            .excluded_accounts()
+            .iter()
+            .any(|p| account.starts_with(p.code()))
+    }
+
+    /// The expenses on an account of class 8. Its write-off to 23 / 91–94 (directly or through 899)
+    /// and the closing to 79 are internal transfers, not a reversal.
+    fn add_class_8(&mut self, prefix: &str, element: Element) -> Result<()> {
+        let account = Account::parse(prefix, &self.chart)?;
+        for r in self
+            .ctx
+            .movement_turnovers(self.org, &account, self.from, self.to)?
+        {
+            if !is_internal(r.corr()) {
+                self.add(element, r.account(), r.dr() - r.cr());
+            }
+        }
+        Ok(())
+    }
+
+    /// Expenses of a function account that the policy leaves out of the elements: subtract Дт − Кт
+    /// of the entries of that origin, as in [`Self::add_class_8`], so the storno of such an expense
+    /// leaves nothing either.
+    fn subtract_excluded(&mut self, prefix: &str, element: Element) -> Result<()> {
+        for side in [Side::Dr, Side::Cr] {
+            let q = EntryQuery {
+                org: Some(*self.org),
+                from: Some(self.from),
+                to: Some(self.to),
+                dr: (side == Side::Dr).then(|| prefix.to_string()),
+                cr: (side == Side::Cr).then(|| prefix.to_string()),
+                ..Default::default()
+            };
+            for e in self.ctx.movement_entries(&q)? {
+                let g = &e.entry;
+                let (account, corr, net) = match side {
+                    Side::Dr => (&g.dr, &g.cr, g.amount),
+                    Side::Cr => (&g.cr, &g.dr, -g.amount),
+                };
+                let of_excluded = g.origin.as_ref().is_some_and(|o| self.excluded(&o.account));
+                if of_excluded && !is_internal(corr) {
+                    self.add(element, account, -net);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The expenses on a function account by the corresponding account and the expense item.
+    fn add_cost_account(&mut self, prefix: &str, items: &mut ItemElements) -> Result<()> {
+        let q = CorrQuery::new(prefix, self.from, self.to).by_subconto(3);
+        for r in self.ctx.movement_turnovers_by_subconto(self.org, &q)? {
+            if is_internal(r.corr()) || self.excluded(r.account()) {
+                continue;
+            }
+            let item =
+                module_sdk_ledger::costs::sub_of(&self.chart, r.account(), r.sub(), "expense_item");
+            let item_element = items.of(self.ctx, item.as_ref())?;
+            let element = element_with_item(r.account(), r.corr(), item_element.as_deref());
+            self.add(element, r.account(), r.dr() - r.cr());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1153,9 +1355,12 @@ mod tests {
 
     #[test]
     fn formulas_are_applied_in_dependency_order() {
-        let ed =
-            crate::model::edition::select("1-м", kernel::parse_date("2026-12-31").unwrap(), None)
-                .unwrap();
+        let ed = crate::model::edition::select(
+            "1-м",
+            module_sdk_ledger::kernel::parse_date("2026-12-31").unwrap(),
+            None,
+        )
+        .unwrap();
         let mut v: BTreeMap<String, Amount> = BTreeMap::new();
         v.insert("1011".into(), Amount::from_int(120));
         v.insert("1012".into(), Amount::from_int(30));

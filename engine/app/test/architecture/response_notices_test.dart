@@ -19,6 +19,9 @@
 // walk goes through it. An entry is one of:
 // - `Read(files)`: one of the files reads `.notices('<field>')` and the client
 //   calls the method (for a type: one of the methods that return it);
+// - `Generated(screen)`: the module reads its answers by the generated models
+//   (`tool/server_api.dart`), where the field is a `List<ServerNotice>`; the
+//   screen gives it to `ServerNotices` whole;
 // - `SameAs(method, why)`: the same notices that another method in the table
 //   gives earlier (a check before its write);
 // - `OwnReader(file, pattern, why)`: a separate surface shows them (the notices
@@ -44,6 +47,12 @@ sealed class _Reader {
 final class Read extends _Reader {
   const Read(this.files);
   final List<String> files;
+}
+
+/// The field is a `List<ServerNotice>` of a generated model; [screen] shows it.
+final class Generated extends _Reader {
+  const Generated(this.screen);
+  final String screen;
 }
 
 /// The notices of [method] (an entry of the table), shown before this one.
@@ -82,9 +91,9 @@ const _readers = <String, _Reader>{
     'lib/features/retail/retail_api.dart',
     'lib/features/retail/z_report_file.dart',
   ]),
-  '#StatementsCategoryComputation notes': Read([
+  '#StatementsCategoryComputation notes': Generated(
     'lib/features/statements/statements_page/statements_category_tab.dart',
-  ]),
+  ),
   '#VatImportRow warnings': Read([_vatModels]),
   '#VatImportedDocument warnings': Read([_vatModels]),
   'cash.bankPayments.export warnings': Read([
@@ -223,6 +232,19 @@ final _toMessage = RegExp(
 Iterable<int> messageOnly(String src) =>
     _toMessage.allMatches(blankComments(src)).map((m) => m.start);
 
+/// Whether the generated model of [src] reads the field [leaf] as notices.
+bool generatedNotices(String src, String leaf) => RegExp(
+  "$leaf: r\\.\\w+\\('$leaf', "
+  r'readList\(readObject\(ServerNotice\.fromJson\)\)\)',
+).hasMatch(src);
+
+/// Whether [src] gives the field [leaf] of a model to `ServerNotices`, whole.
+bool showsNotices(String src, String leaf) => RegExp(
+  r'\bServerNotices\([^;]*?\w\.'
+  '$leaf'
+  r'\b(?!\s*\.)',
+).hasMatch(blankComments(src));
+
 /// Whether [src] (comments blanked) has the string literal [method].
 bool callsMethod(String src, String method) =>
     blankComments(src).contains("'$method'");
@@ -333,6 +355,22 @@ void main() {
     });
   });
 
+  test('the notices of a generated model are shown whole', () {
+    const model =
+        "notes: r.required('notes', readList(readObject(ServerNotice.fromJson))),";
+    expect(generatedNotices(model, 'notes'), isTrue);
+    expect(
+      generatedNotices("notes: r.required('notes', x),", 'notes'),
+      isFalse,
+    );
+    expect(
+      showsNotices('ServerNotices(c.notes, dense: true),', 'notes'),
+      isTrue,
+    );
+    expect(showsNotices('Text(c.notes.first.message),', 'notes'), isFalse);
+    expect(showsNotices('ServerNotices(c.notes.take(1)),', 'notes'), isFalse);
+  });
+
   final fields = noticeFields(doc);
 
   test('every field of notices of every method has its reader', () {
@@ -341,7 +379,8 @@ void main() {
       isEmpty,
       reason:
           'нове поле повідомлень у відповіді методу: прочитайте його '
-          ".notices('<поле>') і покажіть ServerNotices, тоді внесіть сюди",
+          ".notices('<поле>') або згенерованою моделлю і покажіть "
+          'ServerNotices, тоді внесіть сюди',
     );
     expect(
       _readers.keys.toSet().difference(fields.keys.toSet()),
@@ -370,6 +409,22 @@ void main() {
             methods.any(calledAnywhere),
             isTrue,
             reason: 'клієнт не викликає жодного з $methods ($owner)',
+          );
+        case Generated(:final screen):
+          expect(
+            sources.entries.any(
+              (e) =>
+                  e.key.endsWith('.g.dart') &&
+                  generatedNotices(e.value, leaf) &&
+                  methods.any((m) => callsMethod(e.value, m)),
+            ),
+            isTrue,
+            reason: 'жодна згенерована модель не читає $leaf з $methods',
+          );
+          expect(
+            showsNotices(source(screen), leaf),
+            isTrue,
+            reason: '$screen не показує .$leaf у ServerNotices',
           );
         case SameAs(method: final other, :final why):
           expect(why, isNotEmpty);

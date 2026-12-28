@@ -9,23 +9,19 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The SDK: the core (engine), the print forms (print). A module depends on no other `mod-*`
-# (`cargo xtask check-deps deps`, dev-dependencies included).
-engine = { workspace = true }
-kernel = { workspace = true }
-print = { workspace = true }
+# The contract: everything of the program the module may use. A module depends on no other `mod-*`
+# (`cargo xtask check-deps deps contract`, dev-dependencies included).
+module-sdk-ledger = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# Typed use case inputs (`engine::input!`)
+# Typed use case inputs (`module_sdk_ledger::input!`)
 livr = { workspace = true }
 # Typed outputs of the use cases (the JSON Schema of the OpenRPC document)
 schemars = { workspace = true, features = ["chrono04"] }
 
 [dev-dependencies]
-# the render helpers of the print forms over the harness (`print::testing::render_document`)
-print = { workspace = true, features = ["test-stubs"] }
-# Test stubs of documents (`engine::testing::FnDocument`)
-engine = { workspace = true, features = ["test-stubs"] }
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
 pretty_assertions = { workspace = true }
 
 [lints]

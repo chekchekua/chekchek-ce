@@ -256,6 +256,35 @@ pub fn card_key_types(key: &store::keys::CardFieldKey) -> Sql {
     Sql(key.types_condition())
 }
 
+/// The value at `path` (`$.header.contract`) of the JSON column `col`, for the expressions of a query
+/// plan ([`crate::platform::ledger::query`]): the report builder names the fields at run time, so
+/// there is no key to read them by. Only the platform calls it: a query of a field known in the
+/// code reads its key ([`key_expr`], [`card_key_expr`]).
+pub(in crate::platform) fn plan_value(col: &Sql, path: String, p: &mut SqlParams) -> Sql {
+    let path = p.push(path);
+    Sql(format!("json_extract({}, {path})", col.0))
+}
+
+/// The lines of the table part at `path` of the JSON column `col`, for the relation of a query plan
+/// over the lines of documents (as [`plan_value`]).
+pub(in crate::platform) fn plan_lines(col: &Sql, path: String, p: &mut SqlParams) -> Sql {
+    let path = p.push(path);
+    Sql(format!("json_each({}, {path})", col.0))
+}
+
+/// The condition of the partial index `<table>__ix_<what>` from the table's declaration, for a query
+/// that must name it whole (SQLite uses a partial index only for the same literal term). `None` if
+/// the table has no such partial index.
+pub fn index_condition(table: &crate::platform::storage::Table, what: &str) -> Option<Sql> {
+    let head = format!("CREATE INDEX {} ON ", table.index(what));
+    table
+        .ddl()
+        .iter()
+        .filter(|ddl| ddl.starts_with(&head))
+        .find_map(|ddl| ddl.split_once(" WHERE "))
+        .map(|(_, condition)| Sql(condition.trim_end_matches(';').to_string()))
+}
+
 /// The texts of pieces, for a list of conditions joined later.
 pub fn texts(pieces: impl IntoIterator<Item = Sql>) -> impl Iterator<Item = String> {
     pieces.into_iter().map(|p| p.0)

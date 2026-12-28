@@ -5,7 +5,7 @@
 //! the wizard of a new organization takes the same conditions against its draft
 //! (`FieldMeta::wordings`).
 
-use engine::meta::FieldMeta;
+use module_sdk_ledger::meta::FieldMeta;
 
 use crate::model::declaration_rows::{
     DeclarationBlank, FopDeclarationForm, LegalDeclarationForm, carried_hint,
@@ -47,14 +47,14 @@ pub(super) fn military_levy(f: FieldMeta) -> FieldMeta {
 pub(super) fn income(f: FieldMeta) -> FieldMeta {
     f.worded(
         for_legal_single(),
-        Some("Ставка групи"),
+        Some("Дохід"),
         Some(
             "Дохід кварталу за ставкою 3 % або 5 % за даними бухгалтерського обліку, грн (ст. 292, п. 293.3 ПКУ)",
         ),
     )
     .worded(
         for_fop_group_3(),
-        Some("Ставка групи"),
+        Some("Дохід"),
         Some("Дохід кварталу за ставкою 3 % або 5 % з книги обліку доходів, грн (п. 293.3 ПКУ)"),
     )
     .worded(
@@ -69,14 +69,14 @@ pub(super) fn income(f: FieldMeta) -> FieldMeta {
 pub(super) fn income_excess(f: FieldMeta) -> FieldMeta {
     f.worded(
         for_legal_single(),
-        Some("Подвійна ставка"),
+        Some("Дохід за подвійною ставкою"),
         Some(
             "Дохід кварталу за подвійною ставкою, грн: подвійний розмір ставок п. 293.3 ПКУ — 10 % для ставки 5 %, 6 % для ставки 3 % (п. 293.5 ПКУ)",
         ),
     )
     .worded(
         for_fop_group_3(),
-        Some("Ставка 15 %"),
+        Some("Дохід за 15 %"),
         Some(
             "Дохід кварталу за ставкою 15 %, грн: понад ліміт або з порушенням умов групи (п. 293.4 ПКУ)",
         ),

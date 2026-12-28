@@ -9,7 +9,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# `cargo xtask check-deps` / `cargo xtask metrics` (engine/xtask/README.md): the architecture
+# `cargo xtask check-deps`, `cargo xtask rules` (engine/xtask/README.md): the architecture
 # lint, a small crate that does not depend on the app crates and builds in seconds.
 [alias]
 xtask = "run -q -p xtask --"

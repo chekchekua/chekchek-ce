@@ -9,8 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::kernel::requisites;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 // The card of the employee through the facade the document already reads (`super`).
 use super::{Employee, PAYMENTS, PaymentMethod, SalaryPaymentHeader};
@@ -91,7 +92,7 @@ pub fn bank_register(ctx: &PrintCtx<'_>, doc: &Document) -> Result<BankRegister>
         let emp = Employee::load(ctx, id)?;
         if emp.iban.is_empty() {
             without_account.push(emp.name.clone());
-        } else if kernel::requisites::check_iban(&emp.iban).is_err() {
+        } else if requisites::check_iban(&emp.iban).is_err() {
             without_account.push(format!("{} (IBAN {} хибний)", emp.name, emp.iban));
         }
         total += amount;

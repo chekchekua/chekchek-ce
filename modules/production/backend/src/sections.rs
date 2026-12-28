@@ -3,11 +3,11 @@
 //! the planned cost by the specification). The document types, the catalog and the reports place
 //! themselves there through their metadata (`section(SECTION, order)`).
 
-use engine::access::{Level, Part, RoleSeed, RoleSeeds};
-use engine::accounting::sections::Section;
-use engine::app::Menu;
-use engine::sections::{Action, SectionRef};
-use engine::{AccountingArea, ModuleBuilder, ProcessorMeta, SectionMeta};
+use module_sdk_ledger::access::{Level, Part, RoleSeed, RoleSeeds};
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::sections::{Action, SectionRef};
+use module_sdk_ledger::{AccountingArea, ModuleBuilder, ProcessorMeta, SectionMeta};
 
 use crate::documents::defect_act::DefectAct;
 use crate::documents::material_issue::MaterialIssue;

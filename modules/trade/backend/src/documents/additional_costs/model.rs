@@ -2,31 +2,34 @@
 //! (the kind of costs, the supplier of the service or the customs, their document, the amount, the
 //! VAT and the distribution method), the rows of the received goods that the costs belong to
 //! ([`AdditionalCostsRow`]: the receipt, which is the batch, the item, its quantity, amount and
-//! weight, and the share of the costs) and the totals [`AdditionalCostsTotals`].
+//! weight, and the share of the costs) and the totals [`TradeTotals`]. The amount, the VAT and the
+//! totals are in the currency of the contract; the shares are in hryvnias.
 
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::links::Mentions;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Link, Ref};
-use engine::vat::VatRate;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::meta::{Condition, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum, Link, Ref};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::documents::fields;
+use crate::documents::model::{ContractCurrencyFields, TradeTotals};
 use crate::documents::purchase_receipt::PurchaseReceipt;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Додаткові витрати на придбання».
     pub AdditionalCosts = "trade.additional_costs"
 );
-engine::typed_document!(AdditionalCosts => header = AdditionalCostsHeader, tables = AdditionalCostsTables, totals = AdditionalCostsTotals);
+module_sdk_ledger::typed_document!(AdditionalCosts => header = AdditionalCostsHeader, tables = AdditionalCostsTables, totals = TradeTotals);
 
 /// What the costs are.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CostKind {
     /// Services of a third party bought for the goods: delivery, carriage insurance, forwarding, a
     /// broker (НП(С)БО 9 п. 9: «транспортно-заготівельні витрати»). Settlements are with the
-    /// supplier (631), and the VAT of a payer becomes a tax credit by the supplier's tax invoice.
+    /// supplier (631, a nonresident 632, in the currency of the contract), and the VAT of a payer becomes a tax credit by the supplier's tax invoice.
     #[value(
         code = "SERVICES",
         label = "Послуги: доставка, страхування, експедирування"
@@ -43,6 +46,33 @@ pub enum CostKind {
         label = "Доплата мита й ПДВ за аркушем коригування МД"
     )]
     Customs,
+}
+
+/// Which service was bought (`serviceKind`). For a nonresident the kind sets the usual place of supply,
+/// and with it the VAT of the recipient ([`super::service`]).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServiceKind {
+    /// Carriage from or to abroad by one international transport document (a CMR, a bill of
+    /// lading, an air waybill), including its part over Ukraine.
+    #[value(
+        code = "INTERNATIONAL_CARRIAGE",
+        label = "Міжнародне перевезення вантажу"
+    )]
+    InternationalCarriage,
+    /// Carriage over the territory of Ukraine only, by a contract of its own.
+    #[value(
+        code = "DOMESTIC_CARRIAGE",
+        label = "Перевезення вантажу територією України"
+    )]
+    DomesticCarriage,
+    #[value(code = "FORWARDING", label = "Транспортно-експедиторські послуги")]
+    Forwarding,
+    #[value(code = "INSURANCE", label = "Страхування вантажу")]
+    Insurance,
+    #[value(code = "CUSTOMS_BROKERAGE", label = "Митне оформлення (брокер)")]
+    CustomsBrokerage,
+    #[value(code = "OTHER", label = "Інша послуга з придбання товарів")]
+    Other,
 }
 
 /// How the costs are split between the rows.
@@ -68,7 +98,7 @@ pub struct AdditionalCostsHeader {
     /// party.
     #[field(
         label = "Постачальник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = SUPPLIER, settles),
         hint = "Перевізник, страховик, експедитор — або митниця для доплати за аркушем коригування митної декларації. Дата документа — дата отримання послуги або дата сплати доплати митниці (п. 198.2 ПКУ)"
     )]
@@ -76,12 +106,41 @@ pub struct AdditionalCostsHeader {
     #[field(
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Supplier),
-        meta = engine::settlements::main_contract::deal_field
+        meta = module_sdk_ledger::settlements::main_contract::deal_field
     )]
     pub contract: Ref<Contract>,
+    #[field(flatten)]
+    pub contract_currency: ContractCurrencyFields,
+    #[field(
+        label = "Вид послуги",
+        hint = "Для постачальника-нерезидента задає типове місце постачання, а від нього залежить, чи нараховує отримувач ПДВ",
+        visible_when(Condition::field_in(Self::F.kind, &["SERVICES"]))
+    )]
+    pub service_kind: Option<ServiceKind>,
+    /// The card of the service. For a nonresident it keeps the code of КЗЕП of the form № 9-ЗЕЗ,
+    /// which the kind of the service does not give (a carriage has a code for each mode of
+    /// transport); for a VAT payer it names the row of the supplier's tax invoice. Hidden for other
+    /// suppliers unless it is chosen ([`super::service::states`]).
+    #[field(
+        label = "Послуга",
+        meta = super::meta::service,
+        hint = "Номенклатура виду «Послуга»: її назва й код — у рядку вхідної податкової накладної; для нерезидента її код КЗЕП — рядок звіту 9-ЗЕЗ",
+        visible_when(Condition::field_in(Self::F.kind, &["SERVICES"]))
+    )]
+    pub service_item: Option<Ref<Item>>,
+    /// The place of supply of a nonresident's service (п. 186.2–186.4 ПКУ); hidden for a resident
+    /// ([`super::service::states`]).
+    #[field(
+        label = "Місце постачання послуг — за межами України",
+        hint = "Задає вид послуги, а коли його не вказано — ознака договору. Вирішує предмет договору, тож позначку можна змінити",
+        visible_when(Condition::field_in(Self::F.kind, &["SERVICES"])),
+        derived(super::service::SUPPLY_PLACE_RULE, &["kind", "serviceKind", "counterparty", "contract"])
+    )]
+    pub supply_place_abroad: Option<bool>,
     /// The supplier's primary document (ст. 9 Закону № 996-XIV): an act, an invoice, a policy.
     #[field(
         label = "Документ постачальника: номер",
+        meta = FieldMeta::searched,
         hint = "Акт, рахунок, страховий поліс постачальника послуги (ст. 9 Закону № 996-XIV)",
         visible_when(Condition::field_in(Self::F.kind, &["SERVICES"]))
     )]
@@ -101,15 +160,16 @@ pub struct AdditionalCostsHeader {
     pub declaration_number: Option<String>,
     /// The costs without VAT: the services, or the duty of the correction sheet.
     #[field(
-        label = "Сума без ПДВ, грн",
-        hint = "Вартість послуг без ПДВ або сума доплати мита за аркушем коригування — розподіляється на рядки «Товари»"
+        label = "Сума без ПДВ",
+        hint = "Вартість послуг без ПДВ у валюті договору або сума доплати мита за аркушем коригування (у гривнях) — розподіляється на рядки «Товари» в гривнях",
+        currency_of = Self::F.contract
     )]
-    pub amount: Amount,
+    pub amount: CurAmount,
     /// The VAT rate of the services (from the supplier's tax invoice) or of the import.
     #[field(
         label = "Ставка ПДВ",
         meta = fields::supply_rates,
-        hint = "Порожнє — без ПДВ (постачальник не є платником ПДВ)"
+        hint = "З податкової накладної постачальника. Порожнє — постачальник не є платником ПДВ; звільнену від ПДВ послугу платника (страхування) позначте ставкою «Без ПДВ (звільнено)»"
     )]
     pub vat_rate: Option<VatRate>,
     /// The VAT base of the correction sheet (the change of the customs value plus the duty; ПКУ
@@ -124,9 +184,10 @@ pub struct AdditionalCostsHeader {
         label = "ПДВ",
         default,
         read_only,
-        hint = "Рахується за ставкою: від суми без ПДВ (послуги) або від бази ПДВ доплати (аркуш коригування МД)"
+        hint = "Рахується за ставкою: від суми без ПДВ (послуги) або від бази ПДВ доплати (аркуш коригування МД)",
+        currency_of = Self::F.contract
     )]
-    pub vat: Amount,
+    pub vat: CurAmount,
     #[field(label = "Розподіл", default_value(json!("BY_AMOUNT")))]
     pub allocation: Allocation,
 }
@@ -172,7 +233,7 @@ pub struct AdditionalCostsRow {
         default,
         read_only,
         skip_on_tab,
-        hint = "Частка суми витрат, що припадає на рядок за обраним розподілом"
+        hint = "Частка суми витрат у гривнях, що припадає на рядок за обраним розподілом"
     )]
     pub cost_share: Amount,
 }
@@ -182,15 +243,4 @@ pub struct AdditionalCostsRow {
 pub struct AdditionalCostsTables {
     #[table(label = "Товари")]
     pub goods: Vec<AdditionalCostsRow>,
-}
-
-/// The totals: the costs without VAT, the VAT and the total.
-#[derive(DocTotals, Debug, Clone, PartialEq)]
-pub struct AdditionalCostsTotals {
-    #[field(no_meta, default)]
-    pub amount: Amount,
-    #[field(no_meta, default)]
-    pub vat: Amount,
-    #[field(no_meta, default)]
-    pub total: Amount,
 }

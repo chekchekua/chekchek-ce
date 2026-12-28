@@ -6,6 +6,8 @@
 //! approval of the filing). A remark is visible with the right to view its form
 //! (`regform:<форма>:VIEW`): the right to one form does not open another.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
 use engine::closing::Severity as DiagnosticSeverity;
 use engine::invariants::{Basis, Gate};
@@ -83,7 +85,8 @@ pub fn remark_of(
             Some(Gate::Approve),
         )
         .object(RemarkObject::form(form, form_title.to_string()))
-        .key(json!({"form": form, "period": period, "field": field, "row": row, "line": line}))
+        // The code tells the problems of the whole form apart: they name no field.
+        .key(json!({"form": form, "period": period, "field": field, "row": row, "line": line, "code": code}))
         .details(json!({"source": source_code, "row": row, "line": line, "form": form, "confirm": confirm, "code": code, "link": link}))
         .target(Target::Regform {
             form: form.clone(),
@@ -118,56 +121,85 @@ impl ReviewAdapter for RegformControls {
     }
 
     fn run(&self, ctx: &ReviewCtx<'_>, scope: &ReviewScope, out: &mut Adapter) -> Result<()> {
-        let read = ctx.read();
         let periods = periods(scope.from, scope.to);
-        for f in crate::registry::all(&read) {
-            if f.package.per_document.is_some() {
-                continue;
-            }
-            for (raw, month) in &periods {
-                let Ok(period) = crate::usecases::period(raw) else {
-                    continue;
-                };
-                if f.package.applies_to(&period).is_err() {
-                    continue;
-                }
-                let params = BuildParams {
-                    org: scope.org,
-                    form: f.package.code.clone(),
-                    period,
-                    state: crate::usecases::state(None),
-                    doc_id: None,
-                    params: serde_json::Map::new(),
-                };
-                // A form that cannot be built for the organization (its module does not apply to
-                // it) stays silent in the review.
-                let built = match build(&read, &params) {
-                    Ok(b) => b,
-                    Err(
-                        Error::Business(_)
-                        | Error::Refused { .. }
-                        | Error::Validation { .. }
-                        | Error::NotFound { .. },
-                    ) => {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                let mut remarks: Vec<Remark> = built
-                    .assembled
-                    .issues
-                    .iter()
-                    .map(|issue| remark_of(out, issue, &built.title, raw, *month))
-                    .collect();
-                // Two problems of one field of the form: no subject to tell them apart.
-                engine::review::ordinals(&mut remarks);
-                for r in remarks {
-                    out.push(r);
-                }
+        let built = built_forms(&ctx.read(), scope, &periods)?;
+        // A return carries the problems of the forms attached to it (the financial statements), and
+        // such a form is built for the period on its own too: its problems are its own remarks, not
+        // once more those of the return.
+        let own: BTreeSet<(&str, &str)> = built.iter().map(|b| (b.form.as_str(), b.raw)).collect();
+        for b in &built {
+            let mut remarks: Vec<Remark> = b
+                .issues
+                .iter()
+                .filter(|i| i.form == b.form || !own.contains(&(i.form.as_str(), b.raw)))
+                .map(|issue| remark_of(out, issue, &b.title, b.raw, b.month))
+                .collect();
+            // Two problems of one field of the form: no subject to tell them apart.
+            engine::review::ordinals(&mut remarks);
+            for r in remarks {
+                out.push(r);
             }
         }
         Ok(())
     }
+}
+
+/// The problems of a form built for a period.
+struct BuiltForm<'p> {
+    form: String,
+    title: String,
+    raw: &'p str,
+    month: Option<kernel::Period>,
+    issues: Vec<Issue>,
+}
+
+/// Builds every form that is not of a document for each of `periods` it applies to.
+fn built_forms<'p>(
+    read: &ReadCtx<'_>,
+    scope: &ReviewScope,
+    periods: &'p [(String, Option<kernel::Period>)],
+) -> Result<Vec<BuiltForm<'p>>> {
+    let mut out = Vec::new();
+    for f in crate::registry::all(read) {
+        if f.package.per_document.is_some() {
+            continue;
+        }
+        for (raw, month) in periods {
+            let Ok(period) = crate::usecases::period(raw) else {
+                continue;
+            };
+            if f.package.applies_to(&period).is_err() {
+                continue;
+            }
+            let params = BuildParams {
+                org: scope.org,
+                form: f.package.code.clone(),
+                period,
+                state: crate::usecases::state(None),
+                doc_id: None,
+                params: serde_json::Map::new(),
+            };
+            match build(read, &params) {
+                Ok(b) => out.push(BuiltForm {
+                    form: params.form,
+                    title: b.title,
+                    raw,
+                    month: *month,
+                    issues: b.assembled.issues,
+                }),
+                // A form that cannot be built for the organization (its module does not apply to
+                // it) stays silent in the review.
+                Err(
+                    Error::Business(_)
+                    | Error::Refused { .. }
+                    | Error::Validation { .. }
+                    | Error::NotFound { .. },
+                ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -230,6 +262,18 @@ mod tests {
         );
         assert_eq!(w.blocks(), None);
         assert_ne!(r.key_value(), w.key_value());
+    }
+
+    /// Two warnings of the whole form are two remarks, and each can be marked.
+    #[test]
+    fn the_problems_of_the_whole_form_differ_by_their_codes() {
+        let whole = |code: &str| {
+            let mut i = issue("HKBOS", Severity::Warning);
+            (i.field, i.row, i.line, i.code) = (None, None, None, Some(code.into()));
+            remark_of(&Adapter::stub(), &i, "Фінансова звітність", "2026", None)
+        };
+        let (begin, column) = (whole("statements.a"), whole("statements.b"));
+        assert_ne!(begin.key_value(), column.key_value());
     }
 
     #[test]

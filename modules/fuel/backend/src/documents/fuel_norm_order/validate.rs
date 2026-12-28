@@ -3,10 +3,11 @@
 //! outside the recommendations of the МР. The order is written anyway, because the МР are a
 //! recommendation and the values are set by the order of the enterprise (п. 3.5.8).
 
-use engine::core_catalogs::{VehicleData, VehicleFuel, VehicleType};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldId};
+use module_sdk_ledger::core_catalogs::{VehicleData, VehicleFuel, VehicleType};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldId};
 
 use super::{CoefficientLine, FuelNormOrder, NormLine, T};
 use crate::domain::coefficients::CoefficientCode;
@@ -30,15 +31,15 @@ fn negative(v: Option<impl Number>) -> bool {
     v.is_some_and(|d| d.decimal().is_sign_negative() && !d.decimal().is_zero())
 }
 
-/// The errors of an order (`engine::typed::DocInvariants`): one row of norms per vehicle, a
-/// positive base norm, no negative norms, coefficients only for the vehicles of the order and with
-/// valid terms, and a basis for «Інший».
+/// The errors of an order (`module_sdk_ledger::typed::DocInvariants`): one row of norms per
+/// vehicle, a positive base norm, no negative norms, coefficients only for the vehicles of the
+/// order and with valid terms, and a basis for «Інший».
 impl DocInvariants for FuelNormOrder {
     type Reading = DocDraft<FuelNormOrder>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -135,7 +136,10 @@ struct VehicleOfOrder {
 
 /// The warnings of an order (`DocumentType::check`, `Phase::Edit`): coefficients outside the recommended
 /// limits, a norm of transport work above the limit of the МР.
-pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub(super) fn warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     // saturate(input): `warnings` reads a form, a card or a draft before it is saved; the generic
     // check on save reports a malformed field

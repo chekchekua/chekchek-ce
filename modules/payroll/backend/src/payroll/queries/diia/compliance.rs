@@ -7,15 +7,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::payroll::model::norms as keys;
 use chrono::NaiveDate;
-use engine::info::InfoSource;
-use engine::prelude::*;
-use kernel::{AvgHeadcount, CurAmount, Days, FxRate};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::closing::StepOutdated;
+use module_sdk_ledger::info::InfoSource;
+use module_sdk_ledger::kernel::{AvgHeadcount, CurAmount, Days, FxRate};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::count::Tally;
 use crate::hr::{Employee, EmploymentType};
 use crate::payroll::domain::diia_decisions;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
-use crate::payroll::model::catalogs::accrual_kind::standard::ADDED_KINDS;
+use crate::payroll::queries::diia::cards::{CARDS_DIGEST, Cards, CardsRead, gig_contracts};
 use crate::payroll::queries::diia::{EUR, PersonPay, is_specialist, preferential_pay};
 use crate::payroll::registers::diia_city_compliance::{COMPLIANCE, def as compliance_def};
 use crate::payroll::registers::diia_city_surcharge::SURCHARGES;
@@ -26,15 +28,21 @@ use crate::payroll::registers::info_mark;
 /// [`SURCHARGES`].
 pub const DIIA_CITY_CHECK: &str = "payroll.diia_city_check";
 
-/// A person's surcharges in a month: `(PDFO, ESV, ordinary ESV base)` ([`month_surcharges`]).
-pub type PersonSurcharge = (Amount, Amount, Option<Amount>);
+/// The surcharges of a person for a month that does not comply ([`month_surcharges`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PersonSurcharge {
+    pub pdfo: Amount,
+    /// Negative for a storno.
+    pub esv: Amount,
+    /// The ordinary ESV base of the specialist records: that of ч. 5 ст. 8 with the top-up to the
+    /// minimum wage. `None` if the person has no ESV surcharge, because the step writes the base of
+    /// every person who has one.
+    pub esv_base: Option<Amount>,
+}
 
 /// Surcharges of a month that does not comply, by person ([`Employee::person_key`]), written by the
-/// step `payroll.diia_city_check` to the register [`SURCHARGES`]:
-/// `(PDFO, ESV, ordinary ESV base of the specialist records)`. The ESV is negative for a storno.
-/// The base is that of ч. 5 ст. 8 with the top-up to the minimum wage; it is `None` if the person
-/// has no ESV surcharge, because the step writes the base of every person who has one. Empty for a
-/// month that complies and before the step has run.
+/// step `payroll.diia_city_check` to the register [`SURCHARGES`]. Empty for a month that complies
+/// and before the step has run.
 pub fn month_surcharges(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -69,225 +77,90 @@ pub fn month_surcharges(
             continue;
         };
         let key = Employee::load(ctx, &emp)?.person_key();
-        let e = out.entry(key).or_insert((Amount::ZERO, Amount::ZERO, None));
-        e.0 += amount(p, "surcharge")?;
-        e.1 += amount(p, "esvSurcharge")?;
+        let person: &mut PersonSurcharge = out.entry(key).or_default();
+        person.pdfo += amount(p, "surcharge")?;
+        person.esv += amount(p, "esvSurcharge")?;
         if p.get("esvBase").is_some_and(|v| !v.is_null()) {
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
-            e.2 = Some(e.2.unwrap_or(Amount::ZERO) + amount(p, "esvBase")?);
+            *person.esv_base.get_or_insert(Amount::ZERO) += amount(p, "esvBase")?;
         }
     }
     Ok(out)
 }
 
-/// Whether the result of the step `payroll.diia_city_check` for month `p` (its computed records of
-/// [`COMPLIANCE`] and [`SURCHARGES`]) no longer matches the books: a document of the month was
-/// posted, changed or unposted after the closing, or a card the step read changed. As with the
-/// outdated taxes of a payroll document (`payroll_taxes_outdated`), the result is not used until
-/// the month is closed again: the closing marks the month «потребує перезакриття» and recomputes
-/// the step. A manual record (data of Мінцифри) is not checked.
+/// Why the result of the step `payroll.diia_city_check` for month `p` (its computed records of
+/// [`COMPLIANCE`] and [`SURCHARGES`]) cannot be used until the month is closed again; `None` while it
+/// can, or if the month has no computed record. A manual record (data of Мінцифри) is not checked.
 ///
-/// **The record is as current as the closed month**: the closing of the month writes the records,
-/// and it tells from the marks «змінено з дати» that no GL entry, register movement or other input
-/// of the closing up to the end of the month has changed since
-/// (`engine::closing::step_result_current`, a few rows; a release that adds or corrects another
-/// step changes nothing here). The closing's fingerprint does not see what else the step reads: the employee cards
-/// (the employment type, because a civil-law contract is not a specialist) and the accrual kind
-/// cards (which pay is preferential). So the step writes the digest of the month's cards into its
-/// record ([`CARDS_DIGEST`], the rule is [`month_cards`]: the employees and gig contracts that
-/// concern the month, and the accrual kinds). The current digest is taken by the same rule: a card
-/// of the month created, changed or removed after the closing changes it, and an employee hired
-/// later does not belong to the month. A closed, current month with the same digest is current.
-/// Anything else (a month that needs reclosing or is open again, another digest, a record without
-/// one) is outdated and is **never recomputed here**: recomputing the step (2,7 s on
-/// `demo_it_diia`) belongs to the closing.
+/// The state of the closed month answers, the one the screen «Закриття» shows
+/// (`module_sdk_ledger::closing::step_outdated`), so the report and the screen never disagree: a
+/// document of the month changed, or a card in what the step read of it
+/// ([`super::cards::changed_cards`]). The result is **never recomputed here**: recomputing the step
+/// (2,7 s on `demo_it_diia`) belongs to the closing.
+pub fn outdated(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<Option<StepOutdated>> {
+    if computed_record(ctx, org, p)?.is_none() {
+        return Ok(None);
+    }
+    module_sdk_ledger::closing::step_outdated(ctx, org, p, DIIA_CITY_CHECK)
+}
+
+/// Whether the computed result of month `p` is [`outdated`].
 pub fn computed_outdated(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<bool> {
+    Ok(outdated(ctx, org, p)?.is_some())
+}
+
+/// What the step wrote for a month about its own reading.
+pub(super) struct ComputedRecord {
+    /// The digest of the cards read ([`CARDS_DIGEST`]); `None` for a month without income and
+    /// in a record of a release that wrote none.
+    pub digest: Option<String>,
+    /// The ordinary ESV was due for the month, so the step read the grounds of its minimum base
+    /// (ч. 5, 13 ст. 8 Закону № 2464-VI) and not only those of the requirements.
+    pub ordinary_esv: bool,
+}
+
+/// The record the step computed for month `p`, if any.
+pub(super) fn computed_record(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    p: Period,
+) -> Result<Option<ComputedRecord>> {
     let of_month = |code: &str| -> Result<Option<Value>> {
         Ok(ctx
             .slice_last(code, Some(org), p.first_day(), &[])?
             .filter(|r| r.period == p.first_day() && r.recorder.is_some())
             .map(|r| r.value))
     };
-    let computed = of_month(COMPLIANCE)?;
+    let compliance = of_month(COMPLIANCE)?;
     let surcharges = of_month(SURCHARGES)?;
-    if computed.is_none() && surcharges.is_none() {
-        return Ok(false);
+    if compliance.is_none() && surcharges.is_none() {
+        return Ok(None);
     }
-    let stored_digest = computed
-        .iter()
-        .chain(surcharges.iter())
-        .find_map(|v| v.get(CARDS_DIGEST).and_then(Value::as_str));
-    let Some(stored) = stored_digest else {
-        return Ok(true);
+    let minimum = match &compliance {
+        Some(v) => compliance_mark(v, "esvMinimum")?,
+        None => None,
     };
-    if !engine::closing::step_result_current(ctx, org, p, DIIA_CITY_CHECK)? {
-        return Ok(true);
-    }
-    let employees = ctx.catalog_items(engine::people::EMPLOYEE, Some(org))?;
-    Ok(month_cards(ctx, org, p, &employees, &Kinds::items(ctx)?)?.digest != stored)
-}
-
-/// In the records of [`COMPLIANCE`] and [`SURCHARGES`]: the key of the digest ([`digest_of`]) of
-/// the cards that the step «Перевірка вимог Дія Сіті» read.
-pub const CARDS_DIGEST: &str = "cardsDigest";
-
-/// The key of the codes of the cards of the month ([`month_cards`]), beside [`CARDS_DIGEST`].
-pub const CARDS_READ: &str = "cardsRead";
-
-/// The cards, besides the documents, that concern month `p`. The step «Перевірка вимог Дія Сіті»,
-/// which writes their digest, and [`computed_outdated`], which computes it again, follow this one
-/// rule. The cards are:
-/// * the employees of `org` whom the dates of their card put in the month (hired by the card, that
-///   is without an order (`card_hire_applies`), on or before its last day, and not dismissed by it
-///   before its first day) or whom a personnel record (`payroll.hr`) dated up to its end concerns.
-///   Their type of employment and the other data the step reads decide the specialists and the
-///   preferential pay of the month;
-/// * the gig contracts (`payroll.gph_contract`, kind GIG) whose term meets the month, and the cards
-///   of the gig specialists they name. These are the gig specialists of the headcount (Закон
-///   № 1667-IX, ст. 5 ч. 1 п. 3);
-/// * the accrual kinds (they say which pay is preferential), without the kinds the program added
-///   later while their cards are as it seeded them ([`ADDED_KINDS`]): the upgrade that seeds them
-///   changes nothing in the closed months.
-///
-/// The card of a person taken on later than the month is not part of it. If a card of the month is
-/// created, changed or removed after the closing, the set or the digest changes: the digest has
-/// each card's code, version (it grows with every save) and deletion mark. It is a 64-bit FNV-1a
-/// over the sorted lines. It only detects a change and protects nothing: a collision would just
-/// make [`computed_outdated`] trust a stale record, with a chance of 2⁻⁶⁴ per change of the cards.
-fn month_cards(
-    ctx: &dyn PostingReads,
-    org: &Id,
-    p: Period,
-    employees: &[CatalogItem],
-    kinds: &[CatalogItem],
-) -> Result<CardsRead> {
-    let (first, last) = (p.first_day(), p.last_day());
-    let history = ctx.info_history(crate::hr::HR_REGISTER, Some(org), &[])?;
-    let by_order: std::collections::BTreeSet<&str> = history
-        .iter()
-        .filter(|r| r.period <= last)
-        .filter_map(|r| r.dims[0].as_deref())
-        .collect();
-    let gig = gig_contracts(ctx, org, first, last)?;
-    // A gig specialist named in a contract of the month counts by the data of the card (the type of
-    // employment, the person), whatever the card's dates are.
-    let by_contract: std::collections::BTreeSet<Id> = gig.iter().map(|g| g.employee).collect();
-    let contracts: Vec<CatalogItem> = gig.into_iter().map(|g| g.item).collect();
-    let mut of_month: Vec<CatalogItem> = Vec::new();
-    for item in employees {
-        let id = item.id.to_string();
-        if by_order.contains(id.as_str()) || by_contract.contains(&item.id) {
-            of_month.push(item.clone());
-            continue;
-        }
-        // No record concerns the month, so look at the employment that the card stands for: its
-        // hire and dismissal dates, taken through the timeline (`card_hire_applies`).
-        let e = Employee::from_item(item)?;
-        let records = history
+    Ok(Some(ComputedRecord {
+        digest: compliance
             .iter()
-            .filter(|r| r.dims[0].as_deref() == Some(id.as_str()))
-            .collect();
-        if crate::hr::Timeline::of_records(&e, records, None)?.employed_any(first, last) {
-            of_month.push(item.clone());
-        }
-    }
-    let kinds: Vec<CatalogItem> = kinds
-        .iter()
-        .filter(|k| {
-            let as_seeded = k.version == 1 && !k.deletion_mark;
-            !(as_seeded && ADDED_KINDS.contains(&k.code.as_str()))
-        })
-        .cloned()
-        .collect();
-    let codes = of_month
-        .iter()
-        .map(|c| format!("e {}", c.code))
-        .chain(contracts.iter().map(|c| format!("c {}", c.code)))
-        .collect();
-    Ok(CardsRead {
-        digest: digest_of(&[("e", &of_month), ("c", &contracts), ("k", &kinds)]),
-        codes,
+            .chain(surcharges.iter())
+            .find_map(|v| v.get(CARDS_DIGEST).and_then(Value::as_str))
+            .map(str::to_string),
+        ordinary_esv: surcharges.is_some() || minimum == Some(false),
+    }))
+}
+
+/// The error of a report that would take the surcharges of month `p`, which are [`outdated`] for the
+/// reason `why`.
+pub fn outdated_error(p: Period, why: &StepOutdated) -> Error {
+    let month = p.label_ua();
+    Error::business(match why {
+        StepOutdated::Cards(text) => format!(
+            "Донарахування Дія Сіті за {month} застаріли. {text}. Донарахування мають відповідати нарахуванням місяця (пп. 170.14¹.5 ПКУ, ч. 14¹ ст. 8 Закону № 2464-VI) — закрийте місяць повторно"
+        ),
+        StepOutdated::NotClosed | StepOutdated::Data => format!(
+            "Донарахування Дія Сіті за {month} застаріли: дані місяця змінено після кроку закриття «Перевірка вимог Дія Сіті», а донарахування мають відповідати нарахуванням місяця (пп. 170.14¹.5 ПКУ, ч. 14¹ ст. 8 Закону № 2464-VI) — закрийте місяць повторно"
+        ),
     })
-}
-
-/// A gig contract (`payroll.gph_contract`, kind GIG) whose term meets a month ([`gig_contracts`]).
-struct GigTerm {
-    item: CatalogItem,
-    /// The gig specialist.
-    employee: Id,
-    from: NaiveDate,
-    to: NaiveDate,
-}
-
-/// The gig contracts of `org` that have both dates and whose term meets `first..=last`. They give
-/// the gig specialists of the headcount (Закон № 1667-IX, ст. 5 ч. 1 п. 3), and both
-/// [`month_headcount`] and [`month_cards`] read them here. A contract without the contractor or a
-/// date (a card from an earlier version) does not count.
-fn gig_contracts(
-    ctx: &dyn PostingReads,
-    org: &Id,
-    first: NaiveDate,
-    last: NaiveDate,
-) -> Result<Vec<GigTerm>> {
-    use crate::payroll::model::catalogs::gph_contract::{
-        GPH_CONTRACT, GphContractData, GphContractKind,
-    };
-    if ctx.app().catalog_meta(GPH_CONTRACT).is_none() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for item in ctx.catalog_items(GPH_CONTRACT, Some(org))? {
-        if item.is_group {
-            continue;
-        }
-        let card = item.data_draft::<GphContractData>().strict()?;
-        if card.kind != Some(GphContractKind::Gig) {
-            continue;
-        }
-        if let (Some(employee), Some(from), Some(to)) = (card.employee, card.from, card.to)
-            && from <= last
-            && to >= first
-        {
-            out.push(GigTerm {
-                item,
-                employee: employee.id(),
-                from,
-                to,
-            });
-        }
-    }
-    Ok(out)
-}
-
-/// The digest of the cards read: each card's code, version and deletion mark. It uses the code,
-/// which belongs to the card's content and is the same in every database made by the same story,
-/// and not the id, which differs.
-fn digest_of(groups: &[(&str, &[CatalogItem])]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for (tag, items) in groups {
-        for c in items.iter() {
-            lines.push(format!(
-                "{tag} {} {} {}",
-                c.code, c.version, c.deletion_mark
-            ));
-        }
-    }
-    lines.sort();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in lines.join("\n").bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
-/// The error of a report that would take the outdated surcharges of month `p`
-/// ([`computed_outdated`]).
-pub fn outdated_error(p: Period) -> Error {
-    Error::business(format!(
-        "Донарахування Дія Сіті за {} застаріли: документи місяця змінено після кроку закриття «Перевірка вимог Дія Сіті», а донарахування мають відповідати нарахуванням місяця (пп. 170.14¹.5 ПКУ, ч. 14¹ ст. 8 Закону № 2464-VI) — закрийте місяць повторно",
-        p.label_ua()
-    ))
 }
 
 /// The tax debt mark of a month (register [`TAX_DEBT`], `payroll.diiaCityTaxDebt.set`). With it the
@@ -301,7 +174,7 @@ pub struct TaxDebtMark {
 
 /// The mark of the tax debt of month `p`, if the accountant entered one.
 pub fn tax_debt_mark(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Option<TaxDebtMark>> {
@@ -324,7 +197,11 @@ pub fn tax_debt_mark(
 }
 
 /// Whether month `p` is marked with the tax debt of п. 10 ч. 2 ст. 5 Закону № 1667-IX.
-pub fn has_tax_debt(ctx: &dyn engine::BoundedReads, org: &Id, p: Period) -> Result<bool> {
+pub fn has_tax_debt(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    p: Period,
+) -> Result<bool> {
     Ok(tax_debt_mark(ctx, org, p)?.is_some_and(|m| m.tax_debt))
 }
 
@@ -369,7 +246,7 @@ impl MonthResult {
 /// reads the results here: the minimum contribution of the average pay and of the vacation reserve,
 /// the outdated check and the signals.
 pub fn stored_result(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
     transition: bool,
@@ -395,7 +272,7 @@ pub fn stored_result(
 
 /// A manual record of the compliance of a month, if any (`payroll.diiaCityCompliance.set`).
 pub fn manual_compliance(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Option<Value>> {
@@ -434,14 +311,22 @@ pub fn clear_manual(tx: &mut WriteCtx<'_>, org: &Id, p: Period) -> Result<bool> 
 
 /// The НБУ euro rate in force on `date`: the last rate set on or before the date, but no older than
 /// the last working day before it. A rate set before days off is in force during them
-/// ([`engine::fx::fresh_rate_since`]), but a rate from a year ago does not count.
-pub fn eur_rate_on(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Option<FxRate>> {
-    let Some(rec) = ctx.slice_last(engine::info::EXCHANGE_RATES, None, date, &[EUR.as_str()])?
+/// ([`module_sdk_ledger::fx::fresh_rate_since`]), but a rate from a year ago does not count.
+pub fn eur_rate_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    date: NaiveDate,
+) -> Result<Option<FxRate>> {
+    let Some(rec) = ctx.slice_last(
+        module_sdk_ledger::info::EXCHANGE_RATES,
+        None,
+        date,
+        &[EUR.as_str()],
+    )?
     else {
         return Ok(None);
     };
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    if rec.period < engine::fx::fresh_rate_since(&cal, date) {
+    let cal = NormCalendar::load(ctx)?;
+    if rec.period < module_sdk_ledger::fx::fresh_rate_since(&cal, date) {
         return Ok(None);
     }
     Ok(rec
@@ -687,25 +572,16 @@ type PaidOfMonth = (
     CardsRead,
 );
 
-/// The cards that the step read besides the books: their digest ([`CARDS_DIGEST`]) and the codes of
-/// the employees among them ([`CARDS_READ`]). The step writes both in its records, and
-/// [`computed_outdated`] checks them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardsRead {
-    pub digest: String,
-    pub codes: Vec<String>,
-}
-
 fn preferential_paid(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<PaidOfMonth> {
     use crate::payroll::regforms::paid::{
         PaidPiece, first_paid_month, month_payments, spread_payments,
     };
     // The cards read once: the kinds, the employees and their digest.
-    let kind_items = Kinds::items(ctx)?;
-    let employee_items = ctx.catalog_items(engine::people::EMPLOYEE, Some(org))?;
-    let cards = month_cards(ctx, org, p, &employee_items, &kind_items)?;
-    let kinds = Kinds::of_items(&kind_items)?;
-    let employees: HashMap<Id, Employee> = employee_items
+    let read = Cards::now(ctx, org)?;
+    let cards = read.of_month(ctx, org, p)?.read;
+    let kinds = Kinds::of_items(&read.kinds)?;
+    let employees: HashMap<Id, Employee> = read
+        .employees
         .iter()
         .map(|item| Employee::from_item(item).map(|e| (e.id, e)))
         .collect::<Result<_>>()?;
@@ -896,8 +772,8 @@ pub fn month_headcount(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<DiiaHea
     // declaration).
     let avg = |person_days: i64| AvgHeadcount::of(person_days, days).unwrap_or(AvgHeadcount::ZERO);
     Ok(DiiaHeadcount {
-        staff: avg(staff.staff_days),
+        staff: avg(staff.days_on_list()),
         gig: avg(gig),
-        total: avg(staff.staff_days + gig),
+        total: avg(staff.days_on_list() + gig),
     })
 }

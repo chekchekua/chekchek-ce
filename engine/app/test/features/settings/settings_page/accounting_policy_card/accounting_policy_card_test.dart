@@ -10,11 +10,13 @@ import 'package:oblik/core/json.dart';
 import 'package:oblik/core/providers.dart';
 import 'package:oblik/core/rpc/rpc_exception.dart';
 import 'package:oblik/core/storage/key_value_store.dart';
+import 'package:oblik/core/theme/app_theme.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
-import 'package:oblik/features/print/print_actions.dart';
+import 'package:oblik/core/print/print_actions.dart';
 import 'package:oblik/features/settings/settings_page/accounting_policy_card/accounting_policy_card.dart';
 
 import '../../../../harness_core/harness.dart';
+import '../../../../support/app_fonts.dart';
 import '../../../../support/choice_fixtures.dart';
 import '../../../../support/fake_rpc.dart';
 import '../../../../support/fixtures.dart';
@@ -44,6 +46,41 @@ final _moduleOptions = <JsonMap>[
       'default': true,
     },
     'clause': {'number': '3.1', 'section': 'trade', 'printed': false},
+  },
+];
+
+/// A group of options where one depends on the choice in another.
+final _laborOptions = <JsonMap>[
+  {
+    'module': 'closing',
+    'moduleLabel': 'Закриття періоду',
+    'group': 'laborAllocation',
+    'field': {
+      'name': 'base',
+      'label': 'База розподілу',
+      'kind': 'ENUM',
+      'options': [
+        {'value': 'NONE', 'label': 'Не розподіляти'},
+        {'value': 'HOURS', 'label': 'За годинами'},
+      ],
+      'default': 'NONE',
+    },
+    'clause': {'number': '12.12', 'section': 'closing', 'printed': false},
+  },
+  {
+    'module': 'closing',
+    'moduleLabel': 'Закриття періоду',
+    'group': 'laborAllocation',
+    'field': {
+      'name': 'sales',
+      'label': 'Збут — рахунок',
+      'kind': 'STRING',
+      'visibleWhen': {
+        'field': 'base',
+        'in': ['HOURS'],
+      },
+    },
+    'clause': {'number': '12.13', 'section': 'closing', 'printed': false},
   },
 ];
 
@@ -114,6 +151,7 @@ Future<AccountingPolicyCardHarness> _pump(
   Size size = const Size(1600, 2400),
   String org = org2Id,
   String? focusOption,
+  ThemeData? theme,
 }) async {
   await initializeDateFormatting('uk_UA');
   tester.view.physicalSize = size;
@@ -129,6 +167,7 @@ Future<AccountingPolicyCardHarness> _pump(
         if (opener != null) pdfOpenerProvider.overrideWithValue(opener),
       ],
       child: MaterialApp(
+        theme: theme,
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: const [Locale('uk', 'UA')],
         locale: const Locale('uk', 'UA'),
@@ -185,6 +224,85 @@ void main() {
       expect(
         card.option('engine', 'orderPlace').label,
         'Наказ про облікову політику: місце складання',
+      );
+    });
+
+    testWidgets('an option that does not concern the organization is left out '
+        'and counted; «Показати всі» shows it', (tester) async {
+      final card = await _pump(
+        tester,
+        _rpc(
+          saved: {
+            'org': org2Id,
+            'validFrom': '2026-01-01',
+            'inventoryMethod': 'FIFO',
+            'closing': {'profitTaxPeriod': 'YEAR'},
+            'notApplicable': ['closing.profitTaxPeriod'],
+          },
+        ),
+      );
+      expect(card.option('closing', 'profitTaxPeriod'), isNotShown);
+      expect(
+        card.foreignOptions.text,
+        'Приховано опції, які не стосуються організації: 1',
+      );
+
+      await card.showAllButton.tap();
+      expect(card.option('closing', 'profitTaxPeriod'), isShown);
+      expect(card.foreignOptions, isNotShown);
+    });
+
+    testWidgets('a link to an option left out opens the form with it', (
+      tester,
+    ) async {
+      final card = await _pump(
+        tester,
+        _rpc(
+          saved: {
+            'org': org2Id,
+            'validFrom': '2026-01-01',
+            'inventoryMethod': 'FIFO',
+            'closing': {'profitTaxPeriod': 'YEAR'},
+            'notApplicable': ['closing.profitTaxPeriod'],
+          },
+        ),
+        focusOption: 'closing.profitTaxPeriod',
+      );
+      expect(card.option('closing', 'profitTaxPeriod'), isShown);
+    });
+
+    testWidgets('a link names an option of a group: the keyboard is on it', (
+      tester,
+    ) async {
+      final card = await _pump(
+        tester,
+        _rpc(extra: _laborOptions),
+        focusOption: 'closing.laborAllocation.base',
+      );
+      expect(
+        card.option('closing', 'base', group: 'laborAllocation').hasFocus,
+        isTrue,
+      );
+    });
+
+    testWidgets('a link names an option the current choice hides: the keyboard '
+        'is on the option it depends on, a message says so', (tester) async {
+      final card = await _pump(
+        tester,
+        _rpc(extra: _laborOptions),
+        focusOption: 'closing.laborAllocation.sales',
+      );
+      expect(
+        card.option('closing', 'sales', group: 'laborAllocation'),
+        isNotShown,
+      );
+      expect(
+        card.option('closing', 'base', group: 'laborAllocation').hasFocus,
+        isTrue,
+      );
+      expect(
+        ScreenHarness(tester),
+        showsTextContaining('залежно від вибору в пункті «База розподілу»'),
       );
     });
 
@@ -746,6 +864,50 @@ void main() {
       );
     });
 
+    testWidgets('the saved ground of the change stays in its field while the '
+        'policy is read again', (tester) async {
+      final reread = Completer<Object?>();
+      final rpc = _rpc(saved: approved(), notices: const []);
+      final card = await _pump(tester, rpc);
+      final first = rpc.handlerOf('policy.get')!;
+      const typed = 'Достовірніше відображення подій';
+      final ground = card.option('engine', 'changeGround');
+      await ground.enterText(typed);
+      rpc.on('policy.get', (_) => reread.future);
+      await card.startSave();
+      await card.pump(DsDuration.loadingDelay);
+      expect(ground, showsText(typed));
+
+      final sent = asJsonMap(rpc.lastParams('policy.set')['policy']);
+      reread.complete({
+        ...asJsonMap(first({'org': org2Id})),
+        ...sent,
+      });
+      await card.settle();
+      expect(ground, showsText(typed));
+      expect(card.saveButton.isEnabled, isFalse);
+    });
+
+    testWidgets('what is typed while the policy is being saved is not lost', (
+      tester,
+    ) async {
+      final answer = Completer<Object?>();
+      final rpc = _rpc(saved: approved(), notices: const [])
+        ..on('policy.set', (_) => answer.future);
+      final card = await _pump(tester, rpc);
+      final ground = card.option('engine', 'changeGround');
+      await ground.enterText('Перша редакція');
+      await card.startSave();
+      await ground.enterText('Друга редакція', settle: false);
+      answer.complete({
+        ...asJsonMap(rpc.lastParams('policy.set')['policy']),
+        'org': org2Id,
+      });
+      await card.settle();
+      expect(ground, showsText('Друга редакція'));
+      expect(card.saveButton.isEnabled, isTrue);
+    });
+
     testWidgets('a long save says that the books are recalculated, in the '
         'place of the edition in force', (tester) async {
       final answer = Completer<Object?>();
@@ -860,6 +1022,60 @@ void main() {
       final sent = asJsonMap(rpc.lastParams('policy.set')['policy']);
       // A top-level key of the record (a flat option), a list of codes.
       expect(sent['fxNonOperatingAccounts'], ['14', '60']);
+      expect(asJsonMap(sent['statements'])['editionOverride'], {
+        '1-м': '2027.1',
+      });
+    });
+
+    testWidgets(
+      'Ctrl+S right after typing a list saves it: the first change of '
+      'a card without changes too',
+      (tester) async {
+        final rpc = _rpc(extra: extra);
+        final card = await _pump(tester, rpc);
+        final list = card.option('core', 'fxNonOperatingAccounts');
+        await list.focus();
+        await card.keys.typeAtCaret('14, 60');
+        await card.keys.save();
+        expect(rpc.count('policy.set'), 1);
+        final sent = asJsonMap(rpc.lastParams('policy.set')['policy']);
+        expect(sent['fxNonOperatingAccounts'], ['14', '60']);
+      },
+    );
+
+    testWidgets(
+      'Ctrl+S right after typing the date of the order saves it, in a '
+      'card without changes too',
+      (tester) async {
+        final rpc = _rpc(extra: extra);
+        final card = await _pump(tester, rpc);
+        await card.option('engine', 'orderDate').focus();
+        await card.keys.typeAtCaret('100326');
+        await card.keys.save();
+        expect(rpc.count('policy.set'), 1);
+        final sent = asJsonMap(rpc.lastParams('policy.set')['policy']);
+        expect(asJsonMap(sent['engine'])['orderDate'], '2026-03-10');
+      },
+    );
+
+    testWidgets('a character typed in a set of values opens its parts: the set '
+        'has no form of one line', (tester) async {
+      final rpc = _rpc(extra: extra);
+      final card = await _pump(tester, rpc);
+      final editions = card
+          .option('statements', 'editionOverride')
+          .first(DsCompositeFieldHarness.kind);
+      await editions.focus();
+      await card.keys.typeKeys('2');
+      expect(editions.lineBox.exists, isFalse);
+      expect(editions.partsDialog, isShown);
+      await editions.partsDialog.form
+          .field('1-м')
+          .choose('№ 1-м — видання 2027.1');
+      await card.screen.keys.submit();
+      // The field has given the keyboard to the next one; Ctrl+S saves.
+      await card.keys.save();
+      final sent = asJsonMap(rpc.lastParams('policy.set')['policy']);
       expect(asJsonMap(sent['statements'])['editionOverride'], {
         '1-м': '2027.1',
       });
@@ -1276,6 +1492,54 @@ void main() {
       });
     });
 
+    testWidgets('a reference in a table shows the name of its item, not the '
+        'id', (tester) async {
+      final rpc = _rpc(
+        extra: [
+          {
+            'module': 'closing',
+            'moduleLabel': 'Закриття періоду',
+            'class': 'ELEMENT',
+            'setup': true,
+            'group': 'provisions',
+            'field': {
+              'name': 'rules',
+              'label': 'Забезпечення майбутніх витрат',
+              'kind': 'COMPOSITE',
+              'multiple': true,
+              'parts': [
+                {'name': 'name', 'label': 'Назва', 'kind': 'STRING'},
+                {
+                  'name': 'division',
+                  'label': 'Підрозділ',
+                  'kind': 'REF',
+                  'refType': 'division',
+                },
+              ],
+            },
+          },
+        ],
+        saved: {
+          'org': org2Id,
+          'validFrom': '2026-01-01',
+          'inventoryMethod': 'FIFO',
+          'closing': {
+            'provisions': {
+              'rules': [
+                {'name': 'Гарантія', 'division': divisionMainId},
+              ],
+            },
+          },
+        },
+      );
+      final card = await _pump(tester, rpc);
+      final name = divisions.firstWhere((d) => d['id'] == divisionMainId);
+      expect(
+        card.tableCell('closing', 'rules', 0, 1, group: 'provisions').text,
+        name['name'],
+      );
+    });
+
     testWidgets('Del on a row of the table deletes it after a question', (
       tester,
     ) async {
@@ -1402,6 +1666,211 @@ void main() {
         isTrue,
       );
     });
+  });
+
+  testWidgets('a table option with a reference: the cell shows the name of the '
+      'card, the picker sends the table and its row, the row is saved with the '
+      'id', (tester) async {
+    final rpc = _rpc(
+      saved: {
+        'org': org2Id,
+        'validFrom': '2026-01-01',
+        'inventoryMethod': 'FIFO',
+        'methodByDivision': [
+          {'group': divisionMainId, 'method': 'AVERAGE'},
+        ],
+      },
+      extra: [
+        {
+          'module': 'core',
+          'moduleLabel': 'Основні положення',
+          'flat': true,
+          'class': 'ELEMENT',
+          'field': {
+            'name': 'methodByDivision',
+            'label': 'Інший метод для підрозділів',
+            'kind': 'COMPOSITE',
+            'multiple': true,
+            'parts': [
+              {
+                'name': 'group',
+                'label': 'Підрозділ',
+                'kind': 'REF',
+                'refType': 'division',
+              },
+              {
+                'name': 'method',
+                'label': 'Метод',
+                'kind': 'ENUM',
+                'enumValues': [
+                  {'value': 'FIFO', 'label': 'ФІФО'},
+                  {'value': 'AVERAGE', 'label': 'Середньозважена собівартість'},
+                ],
+              },
+            ],
+          },
+          'clause': {'number': '1.8', 'section': 'core', 'printed': true},
+        },
+      ],
+    );
+    final order = policyOrderResult();
+    rpc.onValue('report.run', {
+      ...order,
+      'rows': [
+        ...asJsonList(order['rows']),
+        {
+          'level': 1,
+          'cells': {
+            'no': '1.8',
+            'text': 'Інший метод для підрозділів',
+            'value': 'Основний цех — Середньозважена собівартість',
+          },
+        },
+      ],
+    });
+    final card = await _pump(tester, rpc);
+    // The dash of the row of a table separates its parts, not a note.
+    expect(card.hasId('status:policy-note.core.methodByDivision'), isFalse);
+    final table = card.table('core', 'methodByDivision');
+    expect(table.rowCount, 1);
+    final division = table.row(0).first(FieldHarness.kind);
+    expect(division.text, 'Основний цех');
+    expect(card, hidesText(divisionMainId));
+
+    await division.openPicker();
+    final sent = rpc.lastParams('catalog.list');
+    expect(asJsonMap(sent['choice']), {
+      'form': 'policy:core',
+      'field': 'group',
+      'table': 'methodByDivision',
+      'org': org2Id,
+      'date': '2026-03-31',
+      'values': isA<Map<String, Object?>>(),
+      'row': {'group': divisionMainId, 'method': 'AVERAGE'},
+    });
+    await card.keys.escape();
+
+    await table.row(0).at(FieldHarness.kind, 1).choose('ФІФО');
+    await card.save();
+    final saved = asJsonMap(rpc.lastParams('policy.set')['policy']);
+    expect(saved['methodByDivision'], [
+      {'group': divisionMainId, 'method': 'FIFO'},
+    ]);
+  });
+
+  // The columns of «Забезпечення майбутніх витрат», the widest table of the
+  // policy; the widths are those of the card beside the menu of the window. The
+  // font is that of the app: a test font has other widths.
+  group('with the font of the app', () {
+    setUpAll(loadAppFonts);
+    for (final (window, width) in [(1280, 1080.0), (1920, 1720.0)]) {
+      testWidgets('a table shows every caption and every name whole in a window '
+          'of $window, in a filled row and in a new one', (tester) async {
+        final rpc = _rpc(
+          extra: [
+            {
+              'module': 'closing',
+              'moduleLabel': 'Закриття періоду',
+              'class': 'ELEMENT',
+              'setup': true,
+              'group': 'provisions',
+              'field': {
+                'name': 'rules',
+                'label': 'Забезпечення майбутніх витрат',
+                'kind': 'COMPOSITE',
+                'multiple': true,
+                'parts': [
+                  {
+                    'name': 'name',
+                    'label': 'Назва',
+                    'kind': 'STRING',
+                    'required': true,
+                  },
+                  {
+                    'name': 'provisionAccount',
+                    'label': 'Рахунок забезпечення',
+                    'kind': 'ACCOUNT',
+                    'required': true,
+                  },
+                  {
+                    'name': 'expenseAccount',
+                    'label': 'Рахунок витрат',
+                    'kind': 'ACCOUNT',
+                    'required': true,
+                  },
+                  {
+                    'name': 'division',
+                    'label': 'Стаття витрат',
+                    'kind': 'REF',
+                    'refType': 'division',
+                  },
+                  {
+                    'name': 'base',
+                    'label': 'Спосіб',
+                    'kind': 'ENUM',
+                    'required': true,
+                    'enumValues': [
+                      {
+                        'value': 'REVENUE',
+                        'label': 'Відсоток від доходу від реалізації',
+                      },
+                      {'value': 'FIXED', 'label': 'Стала сума'},
+                    ],
+                  },
+                  {
+                    'name': 'revenueAccount',
+                    'label': 'Рахунок доходу',
+                    'kind': 'ACCOUNT',
+                  },
+                  {'name': 'rate', 'label': 'Відсоток', 'kind': 'PERCENT'},
+                  {
+                    'name': 'amount',
+                    'label': 'Сума на місяць',
+                    'kind': 'AMOUNT',
+                  },
+                ],
+              },
+            },
+          ],
+          saved: {
+            'org': org2Id,
+            'validFrom': '2026-01-01',
+            'inventoryMethod': 'FIFO',
+            'closing': {
+              'provisions': {
+                'rules': [
+                  {
+                    'name': 'Гарантійний ремонт',
+                    'provisionAccount': '473',
+                    'expenseAccount': '93',
+                    'division': divisionMainId,
+                    'base': 'REVENUE',
+                    'revenueAccount': '703',
+                    'rate': 2,
+                  },
+                ],
+              },
+            },
+          },
+        );
+        final card = await _pump(
+          tester,
+          rpc,
+          size: Size(width, 2400),
+          theme: AppTheme.of(),
+        );
+        final table = card.table('closing', 'rules', group: 'provisions');
+        await table.addButton.tap();
+        expect([
+          for (final c in table.clippedTexts()) '${c.place}: ${c.text}',
+        ], isEmpty);
+        // «Видалити рядок» is beside the last field, not on a line of its own.
+        expect(
+          table.removeButton(0).rect.center.dy,
+          closeTo(table.textField(0, 6).rect.center.dy, 8),
+        );
+      });
+    }
   });
 
   testWidgets('the options fill the width of the card: more columns in a '

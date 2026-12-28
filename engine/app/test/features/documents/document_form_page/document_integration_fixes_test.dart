@@ -1,7 +1,7 @@
 // Tests the behaviour of the form: service documents are read-only, switching
 // the URL to another document loads it, and references to documents of any type
 // work. The ЄРПН state of tax invoices is an addition of `vat`:
-// test/features/vat/erpn_strip/.
+// modules/vat/client/test/features/vat/erpn_strip/.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/json.dart';

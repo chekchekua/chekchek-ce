@@ -2,10 +2,10 @@
 //! of a store by dimensions `[warehouse, item, document]`, value `{price, seq}`; described for the
 //! report builder (`InfoRegisterDef`).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
 
 /// Code of the periodic register of retail prices.
 pub const RETAIL_PRICES: &str = RetailPriceRecord::CODE;

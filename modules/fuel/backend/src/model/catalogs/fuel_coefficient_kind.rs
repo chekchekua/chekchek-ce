@@ -10,23 +10,23 @@
 //! outside the limits is a warning, not an error. The limits are [`Percent`]: a decrease is
 //! negative (−30 % outside a city), so they are not a share.
 
-use engine::core_catalogs::VehicleType;
-use engine::prelude::*;
-use engine::typed::CatalogFields;
-use kernel::Percent;
+use module_sdk_ledger::core_catalogs::VehicleType;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::CatalogFields;
 use serde::Serialize;
 
 use crate::domain::coefficients::{Bounds, CoefficientCode, Scope};
 use crate::model::norms::{BoundVehicles, COEFFICIENT_BOUNDS};
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Коригувальний коефіцієнт норми палива».
     pub FuelCoefficientKind = "fuel.coefficient_kind"
 );
-engine::typed_catalog!(FuelCoefficientKind => CoefficientKindData);
+module_sdk_ledger::typed_catalog!(FuelCoefficientKind => CoefficientKindData);
 
 /// Catalog of the coefficient kinds.
-pub const CATALOG: &str = <FuelCoefficientKind as engine::typed::Kind>::CODE;
+pub const CATALOG: &str = <FuelCoefficientKind as module_sdk_ledger::typed::Kind>::CODE;
 
 /// The document whose points the seeded kinds cite (their limits come from the dated norm-list).
 pub const EDITION: &str = "МР ДП «ДержавтотрансНДІпроект», ред. 1 від 17.11.2023";
@@ -92,7 +92,7 @@ fn fits(vehicles: BoundVehicles, vehicle_type: Option<VehicleType>) -> bool {
 /// (no document gave them 02.11–16.11.2023). A date before the first version is the error «Норму
 /// «…» на … не задано».
 pub fn limits(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     code: CoefficientCode,
     vehicle_type: Option<VehicleType>,
     date: Date,
@@ -159,7 +159,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
             applies_to_equipment: k.equipment,
             edition: EDITION,
         };
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             CATALOG,
             code.code(),

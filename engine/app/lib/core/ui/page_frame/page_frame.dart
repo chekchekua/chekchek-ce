@@ -341,12 +341,15 @@ class PageFrame extends StatelessWidget {
       child: _PageKeepsFocus(
         onBack: leading == null ? onBack : null,
         hasLeading: leading != null,
-        child: fieldsFirst
-            ? FocusTraversalGroup(
-                policy: OrderedTraversalPolicy(),
-                child: frame,
-              )
-            : frame,
+        // Ctrl+F and a letter typed in the list lead into the search.
+        child: DsSearchHost(
+          child: fieldsFirst
+              ? FocusTraversalGroup(
+                  policy: OrderedTraversalPolicy(),
+                  child: frame,
+                )
+              : frame,
+        ),
       ),
     );
   }

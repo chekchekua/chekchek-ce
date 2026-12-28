@@ -4,11 +4,12 @@
 //! There is no standard form, so it carries the mandatory details of a primary document (ст. 9
 //! Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::payroll::documents::average_payment::AveragePaymentHeader;
-use print::format;
+use module_sdk_ledger::print::format;
 
 use crate::hr::doc_types;
 use crate::payroll::domain::rules::average::avg_reasons::AVG_BY_SALARY;
@@ -57,7 +58,7 @@ impl PrintForm for AveragePaymentOrder {
                 // saturate: print: a missing or unreadable value prints as a blank cell (the document was
                 // checked when posted)
                 h.end_date.map(format::date).unwrap_or_default(),
-                kernel::words::counted(
+                words::counted(
                     // saturate: print: a missing or unreadable value prints as a blank cell (the document was
                     // checked when posted)
                     h.working_days.map_or(0, |d| d.get().unsigned_abs()),

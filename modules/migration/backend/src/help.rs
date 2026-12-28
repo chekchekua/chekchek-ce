@@ -1,4 +1,4 @@
-//! The «Структура файлів» section of the help page `engine/docs/help/25-migration.md` lists the
+//! The «Структура файлів» section of the help page `modules/migration/docs/help/25-migration.md` lists the
 //! sheets, their columns and which of them are required, the value formats, the other headers the
 //! program recognizes, an example row and where the table is in BAS / 1С. It is generated from
 //! `dict/columns.yaml` and `dict/values.yaml`, the same data that recognition reads, so the page
@@ -307,15 +307,15 @@ mod tests {
     use super::*;
 
     fn page_path() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../engine/docs/help/25-migration.md")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/help/25-migration.md")
     }
 
     /// The help page shows the structure of the files the recognition reads.
     #[test]
     fn the_help_page_is_fresh() {
         let path = page_path();
-        let page = std::fs::read_to_string(&path).expect("engine/docs/help/25-migration.md");
+        let page =
+            std::fs::read_to_string(&path).expect("modules/migration/docs/help/25-migration.md");
         let fresh = replace_section(&page).expect("the page has the markers of the section");
         if std::env::var_os("MIGRATION_DOC_UPDATE").is_some() {
             std::fs::write(&path, &fresh).expect("write the help page");
@@ -323,7 +323,7 @@ mod tests {
         }
         assert!(
             page == fresh,
-            "the section «Структура файлів» of engine/docs/help/25-migration.md is stale: run MIGRATION_DOC_UPDATE=1 cargo test -p mod-migration help::"
+            "the section «Структура файлів» of modules/migration/docs/help/25-migration.md is stale: run MIGRATION_DOC_UPDATE=1 cargo test -p mod-migration help::"
         );
     }
 

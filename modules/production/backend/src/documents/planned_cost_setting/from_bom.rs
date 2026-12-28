@@ -3,21 +3,21 @@
 //! (`production.plannedCost.fill`, [`fill_from_bom`]) puts that proposal into the calculation; the
 //! accountant enters the other articles.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use engine::core_catalogs::ItemKind;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{Ref, TypedRow};
-use kernel::Exact;
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::{PlanRow, ROWS};
 use crate::model::articles::{self, code};
 use crate::model::catalogs::prod_bom;
-use crate::model::plan::planned;
+use crate::model::plan::{planned, unit_cost_of};
 
 /// A proposed line of a planned calculation.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -57,12 +57,17 @@ pub struct FromBom {
 /// The planned materials cost of a product from its specification: the article `materials` (or the
 /// article of the specification row; `semis_own` for semi-finished products) = Σ norm / qtyBase ×
 /// the last unit cost of the material in stock on the date. A semi-finished product is valued at
-/// its planned cost. The accountant enters the other articles.
+/// its planned cost. The returnable waste of the specification at the price of its possible use
+/// reduces the article `materials` (НП(С)БО 16 п. 12), the same article that the output credits for
+/// the waste received. The accountant enters the other articles. `set_here` is the planned cost of
+/// the semi-finished products that the form being filled sets itself: it takes effect with the
+/// product's one, so it stands in for the cost set before.
 pub fn planned_from_bom(
     ctx: &ReadCtx<'_>,
     org: &Id,
     item: Ref<Item>,
     date: Date,
+    set_here: &BTreeMap<Ref<Item>, Price>,
 ) -> Result<FromBom> {
     let Some(spec) = prod_bom::spec_for(ctx, org, item, date)? else {
         // The param `item` of `production.plannedCost.calculate` (the product).
@@ -71,7 +76,7 @@ pub fn planned_from_bom(
             format!(
                 "Для «{}» немає специфікації на {}",
                 ctx.repr(&item.to_string())?,
-                kernel::format_date_ua(date)
+                module_sdk_ledger::kernel::format_date_ua(date)
             ),
         ));
     };
@@ -83,7 +88,9 @@ pub fn planned_from_bom(
     for m in &spec.materials {
         let it = ctx.catalog_item_opt(&m.item.id())?;
         let is_semi = it.as_ref().map(ItemKind::of).transpose()? == Some(ItemKind::Semi);
-        let unit = if is_semi {
+        let unit = if let Some(cost) = set_here.get(&m.item) {
+            Some(Exact::from(*cost))
+        } else if is_semi {
             planned(ctx, org, m.item, date)?.map(|p| Exact::from(p.unit_cost()))
         } else {
             None
@@ -114,15 +121,11 @@ pub fn planned_from_bom(
             .expense_item
             // saturate: an item without its own article goes to materials or semi-finished products
             .unwrap_or(if is_semi { semis } else { materials });
-        let value = Exact::from(m.qty)
-            .checked_div(Exact::from(spec.qty_base))
-            // saturate: a material without a price has none
-            .unwrap_or(Exact::ZERO)
-            * unit;
-        match by_article.iter_mut().find(|(a, _)| *a == article) {
-            Some((_, v)) => *v += value,
-            None => by_article.push((article, value)),
-        }
+        add(&mut by_article, article, spec.per_unit(m.qty) * unit);
+    }
+    let waste = spec.waste_per_unit();
+    if !waste.is_zero() {
+        add(&mut by_article, materials, Exact::ZERO - waste);
     }
     let names = ctx.names();
     let rows: Vec<PlanProposal> = by_article
@@ -138,18 +141,27 @@ pub fn planned_from_bom(
         item,
         bom: spec.id,
         bom_name: spec.name,
-        total: crate::model::plan::unit_cost_of(rows.iter().map(|r| r.amount)),
+        total: unit_cost_of(rows.iter().map(|r| r.amount)),
         rows,
         missing,
     })
+}
+
+/// Adds `value` to the amount of `article`.
+fn add(by_article: &mut Vec<(Ref<ExpenseItem>, Exact)>, article: Ref<ExpenseItem>, value: Exact) {
+    match by_article.iter_mut().find(|(a, _)| *a == article) {
+        Some((_, v)) => *v += value,
+        None => by_article.push((article, value)),
+    }
 }
 
 /// «Заповнити за специфікацією» of «Встановлення планової собівартості» (the proposal from the
 /// specification on the form, not only in the API). For the product `item`, or without it for every
 /// product of the calculation, the proposal replaces the rows of the articles that the
 /// specification gives ([`planned_from_bom`] on the document date: «Матеріали», own semi-finished
-/// products, the articles of its rows); the rows of other articles stay. A material without a cost
-/// on the date is an error, not a smaller amount.
+/// products, the articles of its rows); the rows of other articles stay. A semi-finished product of
+/// the calculation goes before the products it is put into, and they take the cost it has here. A
+/// material without a cost on the date is an error, not a smaller amount.
 pub(crate) fn fill_from_bom(
     ctx: &ReadCtx<'_>,
     doc: &mut Document,
@@ -176,13 +188,14 @@ pub(crate) fn fill_from_bom(
             "Вкажіть продукт: у калькуляції ще немає рядків",
         ));
     }
-    for product in products {
-        let proposal = planned_from_bom(ctx, &doc.org, product, doc.date)?;
+    for product in semis_first(ctx, doc, products)? {
+        let set_here = costs_of_form(doc, product)?;
+        let proposal = planned_from_bom(ctx, &doc.org, product, doc.date, &set_here)?;
         if !proposal.missing.is_empty() {
             return Err(Error::business(format!(
                 "«{}»: немає собівартості матеріалів на {} — {}. Без неї стаття «Матеріали» була б меншою: оприбуткуйте матеріали або задайте напівфабрикатам планову собівартість",
                 ctx.repr(&product.to_string())?,
-                kernel::format_date_ua(doc.date),
+                module_sdk_ledger::kernel::format_date_ua(doc.date),
                 proposal.missing.join(", ")
             )));
         }
@@ -228,4 +241,55 @@ pub(crate) fn fill_from_bom(
         rows.splice(at..at, new);
     }
     Ok(())
+}
+
+/// The products of the calculation in the order of filling: each after those that its
+/// specification puts into it.
+fn semis_first(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    products: Vec<Ref<Item>>,
+) -> Result<Vec<Ref<Item>>> {
+    let mut parts: BTreeMap<Ref<Item>, Vec<Ref<Item>>> = BTreeMap::new();
+    for product in &products {
+        let spec = prod_bom::spec_for(ctx, &doc.org, *product, doc.date)?;
+        let materials = spec.into_iter().flat_map(|spec| spec.materials);
+        let of_form = materials
+            .map(|material| material.item)
+            .filter(|item| products.contains(item));
+        parts.insert(*product, of_form.collect());
+    }
+
+    let mut rest = products;
+    let mut order: Vec<Ref<Item>> = Vec::with_capacity(rest.len());
+    while !rest.is_empty() {
+        let ready = rest.iter().position(|product| {
+            let mut inside = parts.get(product).into_iter().flatten();
+            inside.all(|part| order.contains(part))
+        });
+        let Some(ready) = ready else {
+            // Specifications that go into each other: the check of the card refuses them.
+            order.append(&mut rest);
+            break;
+        };
+        order.push(rest.remove(ready));
+    }
+    Ok(order)
+}
+
+/// The planned unit cost of the products of the form, without `product` itself.
+fn costs_of_form(doc: &Document, product: Ref<Item>) -> Result<BTreeMap<Ref<Item>, Price>> {
+    let r = PlanRow::F;
+    let mut amounts: BTreeMap<Ref<Item>, Vec<Price>> = BTreeMap::new();
+    for row in doc.rows(ROWS.name()) {
+        if let (Some(item), Some(amount)) = (row.read(r.product)?, row.read(r.amount)?)
+            && item != product
+        {
+            amounts.entry(item).or_default().push(amount);
+        }
+    }
+    Ok(amounts
+        .into_iter()
+        .map(|(item, amounts)| (item, unit_cost_of(amounts)))
+        .collect())
 }

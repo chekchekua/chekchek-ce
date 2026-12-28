@@ -1,16 +1,17 @@
 //! Helpers shared by the print forms of the module.
 
-use engine::core_catalogs::OrganizationData;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 /// The payer: the name for the signature and details lines.
 pub(crate) fn payer(
     ctx: &PrintCtx<'_>,
     org: &Id,
     date: Date,
-) -> Result<(engine::kernel::SignatoryName, Vec<Value>)> {
+) -> Result<(module_sdk_ledger::kernel::SignatoryName, Vec<Value>)> {
     let party = ctx.organization(org, date)?;
     let item = ctx.catalog_item_of(Organization::CODE, org)?;
     let f = OrganizationData::F;
@@ -29,7 +30,7 @@ pub(crate) fn payer(
                 "Платник податку"
             },
             if party.is_entrepreneur() {
-                engine::core_catalogs::entrepreneur_person(&party.full_name)
+                module_sdk_ledger::core_catalogs::entrepreneur_person(&party.full_name)
             } else {
                 party.full_name.clone()
             }
@@ -49,9 +50,11 @@ pub(crate) fn payer(
             n if !n.trim().is_empty() => n,
             _ => item.name.clone(),
         };
-        engine::kernel::SignatoryName::of(&engine::core_catalogs::entrepreneur_person(&full))
+        SignatoryName::of(&module_sdk_ledger::core_catalogs::entrepreneur_person(
+            &full,
+        ))
     } else {
-        engine::kernel::SignatoryName::BLANK
+        SignatoryName::BLANK
     };
     Ok((signer, info))
 }

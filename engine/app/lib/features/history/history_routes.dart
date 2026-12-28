@@ -1,7 +1,7 @@
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'audit_journal_page/audit_journal_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';
 

@@ -10,25 +10,28 @@
 //! answer says nothing about an illness that began after the 20th, so the document warns.
 
 use chrono::Datelike;
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::rules::notices::FopNotice;
-use engine::typed::{AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, FieldSet, Kind};
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, FieldSet, Kind,
+};
 
+use crate::documents::fop_opening;
 use crate::model::status::{Group, Timeline};
 use crate::model::visibility::for_fop_groups_1_2_alone;
 use crate::queries::staff;
 use crate::registers::fop_holiday::{HolidayKind, HolidayRecord};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Податкова відпустка / звільнення від ЄП за хворобою».
     pub TaxHoliday = "fop.tax_holiday"
 );
-engine::typed_document!(TaxHoliday => header = TaxHolidayHeader, tables = TaxHolidayTables);
+module_sdk_ledger::typed_document!(TaxHoliday => header = TaxHolidayHeader, tables = TaxHolidayTables);
 
 /// The header of «Податкова відпустка».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -89,7 +92,7 @@ impl DocumentType for TaxHolidayDoc {
     /// (`DocInvariants`), with nothing to withdraw.
     fn check(
         &self,
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -135,6 +138,11 @@ impl DocumentType for TaxHolidayDoc {
                 .map(OnDate::into_value)
                 .or(timeline.single_on(p.first_day()).map(OnDate::into_value));
             if !status.is_some_and(|s| s.group.is_some_and(Group::is_fixed)) {
+                if let Some(start) = module_sdk_ledger::closing::accounting_start(ctx, &doc.org)?
+                    && p.last_day() < start
+                {
+                    return Err(Error::business(before_start(p, start)));
+                }
                 return Err(Error::business(format!(
                     "Звільнення від сплати єдиного податку на час відпустки чи хвороби мають лише платники першої і другої груп, які не використовують працю найманих осіб (п. 295.5 ПКУ). У {} ФОП не є платником єдиного податку груп 1–2",
                     month_locative(p)
@@ -162,6 +170,17 @@ impl DocumentType for TaxHolidayDoc {
     }
 }
 
+/// The refusal of a month before the accounting of the program: its tax is not accrued here, so its
+/// exemption is a row of the opening data.
+fn before_start(p: Period, start: Date) -> String {
+    format!(
+        "Місяць {} — до початку обліку в програмі ({}): єдиний податок і військовий збір за нього програма не нараховує. Звільнення за такий місяць внесіть у документ «{}»: у таблиці «ЄП і ВЗ груп 1–2 за місяці до початку обліку» поставте 0 в обох сумах цього місяця (п. 295.5 ПКУ)",
+        p.label_ua(),
+        start.format("%d.%m.%Y"),
+        fop_opening::LABEL,
+    )
+}
+
 /// «у липні 2026» — the locative of a month.
 pub fn month_locative(p: Period) -> String {
     const M: [&str; 12] = [
@@ -181,15 +200,15 @@ pub fn month_locative(p: Period) -> String {
     format!("{} {}", M[usize::from(p.month_of().index0())], p.year())
 }
 
-/// The structural invariants of «Податкова відпустка» (`engine::typed::DocInvariants`): the months,
-/// one vacation a year (п. 295.5 ПКУ), an illness of 30 days or more and its months. The pipeline
-/// runs them on posting with the generic checks, all errors at once (1001).
+/// The structural invariants of «Податкова відпустка» (`module_sdk_ledger::typed::DocInvariants`):
+/// the months, one vacation a year (п. 295.5 ПКУ), an illness of 30 days or more and its months.
+/// The pipeline runs them on posting with the generic checks, all errors at once (1001).
 impl DocInvariants for TaxHoliday {
     type Reading = DocDraft<TaxHoliday>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         e: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -236,7 +255,7 @@ impl DocInvariants for TaxHoliday {
                                 "Звільнення на час відпустки за {} рік уже оформлено документом «{LABEL}» {} від {}: воно надається на один календарний місяць на рік (п. 295.5 ПКУ)",
                                 p.year(),
                                 other.doc.number,
-                                kernel::format_date_ua(other.doc.date),
+                                module_sdk_ledger::kernel::format_date_ua(other.doc.date),
                             ),
                         ));
                     }
@@ -245,7 +264,7 @@ impl DocInvariants for TaxHoliday {
         } else {
             match (h.illness_from, h.illness_to) {
                 (Some(a), Some(b)) => {
-                    let days = engine::calendar::calendar_days_between(a, b);
+                    let days = module_sdk_ledger::calendar::calendar_days_between(a, b);
                     if days < 30 {
                         e.push(FieldError::new(
                             TaxHolidayHeader::F.illness_to.name(),

@@ -5,7 +5,7 @@
 //! | order | code | scope |
 //! |---|---|---|
 //! | 6 | `period_checks`: preconditions (drafts, negative balances; after `cash.control` 5) | every month |
-//! | 8 | `class8_writeoff`: 80–84 → 23 / 91–94 (classes 8 and 9) | every month |
+//! | 8 | `class8_writeoff`: 80–84 → 23 / 24 / 91–94 (classes 8 and 9) | every month |
 //! | 10 | `fx_revaluation`: a step of the core service «Валюта» (`crate::accounting::fx`) | every month |
 //! | 70 | `close_income_expense`: classes 7 and 9 except 91 and 98 → 79 | every month |
 //! | 85 | `close_profit_tax`: 98 → 79 (after the profit tax, 80, and the deferred tax, 81) | every month |
@@ -25,9 +25,7 @@ use crate::app::CoreBuilder;
 pub use checks::{FinalChecks, PeriodChecks};
 pub use class8::{CLASS8_ACCOUNTS, Class8Writeoff};
 pub use close79::{Close79, NET_PROFIT_MOVEMENT};
-pub use income_expense::{
-    CloseIncomeExpense, CloseProfitTax, months_with_deductions_closed_to_revenue,
-};
+pub use income_expense::{CloseIncomeExpense, CloseProfitTax};
 
 /// Step codes.
 pub mod code {

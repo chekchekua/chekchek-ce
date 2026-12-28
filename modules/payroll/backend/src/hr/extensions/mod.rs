@@ -17,10 +17,12 @@ pub mod money_documents;
 pub mod person;
 pub mod position;
 
-use engine::ModuleBuilder;
-use engine::caps::refs::{
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::caps::refs::{
     AdvanceReport, MoneyPaymentBank, MoneyPaymentCash, MoneyReceiptBank, MoneyReceiptCash,
 };
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::people::position::PositionData;
 
 use money_documents::EmployedOnDocDate;
 
@@ -34,13 +36,13 @@ pub fn register_cards(m: &mut ModuleBuilder<'_>) {
         .extend::<crate::hr::model::catalogs::person::PersonHr>();
     // The tab number of a new card.
     m.code_generator(
-        <engine::kinds::Employee as engine::typed::Kind>::CODE,
+        <module_sdk_ledger::kinds::Employee as module_sdk_ledger::typed::Kind>::CODE,
         std::sync::Arc::new(crate::hr::model::catalogs::employee::tab_number),
     );
     // The derived «Рахунок витрат» of the card: the account of the division.
     m.derive_rule(
         crate::hr::model::catalogs::employee::WAGE_ADDRESS_RULE,
-        engine::meta::derived::or_gone(crate::hr::model::catalogs::employee::derive_wage_address),
+        derived::or_gone(crate::hr::model::catalogs::employee::derive_wage_address),
     );
     // The core position's «Код за Класифікатором професій» is derived from the code of its
     // profession.
@@ -50,11 +52,11 @@ pub fn register_cards(m: &mut ModuleBuilder<'_>) {
         };
         m.derive_rule(
             KP_CODE_RULE,
-            engine::meta::derived::or_undecided(derive_kp_code),
+            derived::or_undecided(derive_kp_code),
         )
         .derive_field(
-            <engine::people::position::Position as engine::typed::Kind>::CODE,
-            engine::people::position::PositionData::F
+            <module_sdk_ledger::people::position::Position as module_sdk_ledger::typed::Kind>::CODE,
+            PositionData::F
                 .classifier_code
                 .name(),
             KP_CODE_RULE,

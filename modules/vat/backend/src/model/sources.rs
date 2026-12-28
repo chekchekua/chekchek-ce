@@ -1,16 +1,16 @@
 //! The documents of other modules that the VAT module works with, found by their capabilities
-//! (`engine::caps::Cap`). The module names what a source is in VAT terms (the first event of a
-//! sale, a purchase, a payment, a return to the supplier, an import, a Z-report, a disposal of
-//! assets) and never the type codes of the trade, cash, retail, fuel and assets modules
+//! (`module_sdk_ledger::caps::Cap`). The module names what a source is in VAT terms (the first
+//! event of a sale, a purchase, a payment, a return to the supplier, an import, a Z-report, a
+//! disposal of assets) and never the type codes of the trade, cash, retail, fuel and assets modules
 //! (`cargo xtask check-deps coupling`, `README.md` «Coupling»).
 
 use std::collections::HashSet;
 
-use engine::app::ChoicePredicates;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::Ref;
+use module_sdk_ledger::app::ChoicePredicates;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::Ref;
 
 /// The sources of a tax invoice of the seller: the documents that write its first event (a
 /// sale, a customer payment; п. 187.1, 201.1 ПКУ).
@@ -86,8 +86,11 @@ fn supplier_of(arg: &Value) -> Result<Option<Id>> {
 /// [`PURCHASES_OF`] for one document: it reads that document by its key (a [`PURCHASE`] of the
 /// organization whose deal party is the supplier), not the supplier's purchases over the whole
 /// history.
-fn purchase_of(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) -> Result<bool> {
-    let engine::ChoiceHolds {
+fn purchase_of(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -102,7 +105,7 @@ fn purchase_of(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) 
     }
     Ok(match supplier {
         None => true,
-        Some(s) => engine::document::party::deal_party_id(ctx.app(), &doc)? == Some(s),
+        Some(s) => module_sdk_ledger::document::party::deal_party_id(ctx.app(), &doc)? == Some(s),
     })
 }
 
@@ -159,10 +162,16 @@ pub fn is_purchase(app: &App, doc_type: &str) -> bool {
     app.document_has(doc_type, PURCHASE)
 }
 
+/// The type is a purchase of a service for the goods its rows name (`Cap::ServicesOnGoods`): the
+/// rows are not what is bought.
+pub fn is_service_on_goods(app: &App, doc_type: &str) -> bool {
+    app.document_has(doc_type, Cap::ServicesOnGoods)
+}
+
 /// Payment documents among the sources (the rest are shipments): the money documents of the
 /// bank and the cash desk.
 pub fn is_payment(app: &App, doc_type: &str) -> bool {
-    engine::caps::is_money_document(app, doc_type)
+    module_sdk_ledger::caps::is_money_document(app, doc_type)
 }
 
 /// The type is a customs declaration of the import.

@@ -5,7 +5,7 @@
 //! code in its name (`templateContract`), so two modules that extend the same card never declare
 //! the same field (D02).
 //!
-//! This one extension shows every part of the trait (`engine::extension`):
+//! This one extension shows every part of the trait (`module_sdk_ledger::extension`):
 //!
 //! | part | here | why |
 //! |---|---|---|
@@ -20,12 +20,14 @@
 //! `TargetField::owner(CounterpartyData::F.<field>)`), `MOVES` (its registers on a document:
 //! `RegisterKey::of::<Record>()`), `contribute`, `after`.
 
-use engine::core_catalogs::CounterpartyData;
-use engine::extension::{Anchor, Checks, Draft, ExtRow, Extension, Of, Phase, Read, States};
-use engine::field_states::FieldState;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::extension::{
+    Anchor, Checks, Draft, ExtRow, Extension, Of, Phase, Read, States,
+};
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 
 /// The fields the module adds to the card of a counterparty.
 #[derive(CatalogFields, Debug, Clone, PartialEq)]
@@ -68,7 +70,7 @@ impl Extension for TemplateContract {
     /// it for deletion (`Withdraw`) have nothing to check. A `match` lists every phase, so a new
     /// phase does not compile until the extension decides about it.
     fn check(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         _on: &Read<Self>,
         ext: &Draft<Self>,
         phase: Phase,
@@ -96,7 +98,7 @@ impl Extension for TemplateContract {
     /// `check` says the same). Only the card form (`catalog.get`) asks for field states, never a
     /// row of `catalog.list`.
     fn states(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         _on: &Read<Self>,
         ext: &Draft<Self>,
         out: &mut States<Self>,

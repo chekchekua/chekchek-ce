@@ -4,12 +4,12 @@
 //! kopeck, hryvnia or 10 hryvnias, half away from zero. The document is returned recalculated, not
 //! saved.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate, one_of};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate, one_of};
 
-use engine::typed::TypedRow;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::documents::salary_change::{
     FILL, FillChange, FillMethod, FillRounding, FillScope, FillSpec, SALARY_CHANGE,
@@ -50,6 +50,7 @@ impl Validate for SalaryChangeFillInput {
         let doc = DocInput::validate_with(data, ctx, &extra())?;
         let f = SalaryChangeFillParams::F;
         let p = &doc.params;
+
         // LIVR has checked the values (`one_of`, `uuid`, `number`, the required scope and method),
         // so a typed read that fails is an error of its field.
         // saturate: the scope is required by LIVR, so the default (all the employees) is never used
@@ -148,7 +149,7 @@ impl Query for SalaryChangeFill {
             };
             fill(ctx, &mut d, &spec)?;
             let d = ctx.draft_recalc(d, &[])?.0;
-            engine::actions::document_response(ctx, &d)
+            module_sdk_ledger::actions::document_response(ctx, &d)
         })
     }
 }

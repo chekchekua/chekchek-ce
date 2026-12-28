@@ -4,14 +4,14 @@
 //! registered module writes a part of comes with `available: false` and the reason; the current
 //! year is offered up to the last finished month (`partial: true`).
 //!
-//! The result is an artifact of the build and the date (`engine::artifacts`): it reads no database,
-//! so the server lists the templates before the login (`infobase.template.list`) without a
-//! connection.
+//! The result is an artifact of the build and the date (`module_sdk_ledger::artifacts`): it reads
+//! no database, so the server lists the templates before the login (`infobase.template.list`)
+//! without a connection.
 
-use engine::App;
-use engine::artifacts::{Artifact, OfBuild};
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::App;
+use module_sdk_ledger::artifacts::{Artifact, OfBuild};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::templates::{self, TemplateInfo};
 
@@ -26,12 +26,12 @@ impl Artifact for TemplateList {
     const DETAILS: &'static str = "Шаблони демо-підприємств для нової бази: доступність, роки (поточний — до останнього завершеного місяця), робочий період після створення.";
     const TODAY: bool = true;
     type Scope = OfBuild;
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = NoInput;
     type Output = Vec<TemplateInfo>;
 
     fn result_schema() -> Option<serde_json::Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn build(&self, _input: NoInput, app: &App) -> Result<Vec<TemplateInfo>> {
@@ -43,7 +43,7 @@ impl Artifact for TemplateList {
     /// The templates as of a fixed day: what the build says about them, without the date.
     fn fingerprint(&self, app: &App) -> Result<Option<serde_json::Value>> {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
-            .ok_or_else(|| engine::Error::internal("день відбитка шаблонів"))?;
+            .ok_or_else(|| module_sdk_ledger::Error::internal("день відбитка шаблонів"))?;
         Ok(Some(serde_json::to_value(templates::list(day, |t| {
             templates::modules_of(app, t)
         }))?))

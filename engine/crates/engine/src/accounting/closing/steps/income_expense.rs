@@ -3,10 +3,7 @@
 //! `close_income_expense` (70) runs **before** the profit tax and closes classes 7 and 9 except 98
 //! (and except 91, which is distributed by `closing.overhead_allocation`):
 //! 1. sales deductions 704 → 791 by item: «За кредитом субрахунку 704 відображається списання
-//!    дебетових оборотів на рахунок 79» (Інструкція № 291, субрахунок 704). Closings by an earlier
-//!    release closed them to the revenue of the same item (Дт 70x Кт 704), or to 701 when the item
-//!    had no revenue in the month, so a deduction for a service of an earlier month landed on 701;
-//!    [`months_with_deductions_closed_to_revenue`] finds such closed months;
+//!    дебетових оборотів на рахунок 79» (Інструкція № 291, субрахунок 704);
 //! 2. revenue 70x → 791 on the revenue without VAT (VAT was taken out by Дт 70x Кт 641/643): the
 //!    net revenue of line 2000 is 70x less 704, both against 791;
 //! 3. other income 71x/76 → 791, 72x/73x → 792, 74x → 793;
@@ -26,9 +23,7 @@ use crate::accounting::closing::gl::{
 };
 use crate::accounting::format::money;
 use crate::accounting::invariants::notices::EngineClosingNotice;
-use crate::codes::CodeEnum;
 use crate::notice::Notice;
-use crate::platform::closing::ClosingState;
 
 type Key = BalanceKey;
 
@@ -197,75 +192,5 @@ impl ClosingStep for CloseProfitTax {
             return Ok(StepOutcome::skipped());
         }
         Ok(out)
-    }
-}
-
-/// The closed months of `org` whose closing wrote a sales deduction off to a revenue sub-account
-/// (Дт 70x Кт 704 of the step «Закриття доходів і витрат» in an earlier release). The step now
-/// writes 704 off to 791 (Інструкція № 291, субрахунок 704), so such a month no longer closes the
-/// same way (`engine.closing_recompute_stable`): the months from the first of them are to be closed
-/// again after the upgrade, like the months of the corrected write-off of class 8. A month closed
-/// by the corrected step has no such entry, so the list empties once they are closed again.
-pub fn months_with_deductions_closed_to_revenue(
-    ctx: &crate::ctx::ReadCtx<'_>,
-    org: &Id,
-) -> Result<Vec<Period>> {
-    let mut stmt = ctx.conn().prepare_cached(
-        "SELECT DISTINCT p.period FROM pri_core_closing_periods p
-           JOIN led_core_gl_entries e ON e.recorder_id = p.doc_id AND e.source = ?2 AND e.cr_account = ?3
-          WHERE p.org_id = ?1 AND p.state = ?4 AND substr(e.dr_account, 1, 2) = '70'
-          ORDER BY 1",
-    )?;
-    let rows = stmt.query_map(
-        rusqlite::params![
-            org,
-            code::CLOSE_INCOME_EXPENSE,
-            acc::SALES_DEDUCTIONS,
-            ClosingState::Closed.sql()
-        ],
-        |r| r.get::<_, Period>(0),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::prelude::*;
-    use crate::testing::TestApp;
-
-    #[test]
-    fn a_month_whose_deductions_went_to_revenue_is_found() {
-        let mut t = TestApp::builder()
-            .today(kernel::parse_date("2026-03-20").unwrap())
-            .build();
-        let org = t.org("ТОВ «Вирахування»");
-        t.manual(
-            org,
-            "2026-01-15",
-            &[("685", "703", "5000"), ("704", "685", "1000")],
-        );
-        let january: Period = "2026-01".parse().unwrap();
-        let r = t.write(|ctx| {
-            crate::accounting::closing::orchestrator::close_month(ctx, &org, january, false)
-        });
-        assert!(r.closed);
-        // The corrected step: Дт 791 Кт 704 1 000,00, 703 → 791 the whole 5 000,00.
-        assert_eq!(
-            t.net(org, "791", "2026-01-31"),
-            crate::testing::amount("-4000")
-        );
-        let found = t.read(|ctx| super::months_with_deductions_closed_to_revenue(ctx, &org));
-        assert!(found.is_empty(), "{found:?}");
-        // Fakes the data of an earlier release: Дт 703 Кт 704 instead of Дт 791 Кт 704.
-        crate::testing::unguarded(|| {
-            t.conn.execute(
-                "UPDATE led_core_gl_entries SET dr_account = '703'
-                  WHERE source = 'close_income_expense' AND cr_account = '704' AND org_id = ?1",
-                [org],
-            )
-        })
-        .unwrap();
-        let found = t.read(|ctx| super::months_with_deductions_closed_to_revenue(ctx, &org));
-        assert_eq!(found, vec![january]);
     }
 }

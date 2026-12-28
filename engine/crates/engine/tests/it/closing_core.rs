@@ -187,6 +187,8 @@ fn the_core_closes_a_month_without_the_closing_module() {
             "settlements",
             "cash",
             "money_nature",
+            // the revaluation of the currency rest of an accountable person (НП(С)БО 21 п. 8)
+            "accountable",
             "test_counter"
         ]
     );

@@ -1,7 +1,7 @@
 //! Accounts of the module that are not the accounts of a class of assets ([`super::groups`]),
 //! Інструкція до Плану рахунків (наказ Мінфіну від 30.11.1999 № 291).
 
-use engine::acc;
+use module_sdk_ledger::acc;
 
 use super::groups::AssetAccount;
 

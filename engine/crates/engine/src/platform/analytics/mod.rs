@@ -15,6 +15,7 @@ pub mod prices;
 pub mod registers;
 pub(crate) mod regulated;
 pub mod resolve;
+pub mod revenue_methods;
 pub mod rules;
 pub mod side;
 pub mod split;

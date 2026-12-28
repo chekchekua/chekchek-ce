@@ -9,17 +9,24 @@
 //! entries, and the positions and names of the persons responsible for the operation (the head and
 //! the chief accountant).
 
-use engine::core_catalogs::CounterpartyData;
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Ref};
 use serde::Serialize;
 
 use crate::documents::dividends_accrual::{
-    DividendsAccrual, DividendsHeader, DividendsTables, DividendsTotals,
+    DividendsAccrual, DividendsHeader, DividendsHeaderDraft, DividendsTables, DividendsTotals,
+    DividendsTotalsDraft,
 };
+use crate::print::common::or_blank;
+use crate::queries::dividends::special_on;
 
 /// Code of the form.
 pub const DIVIDENDS_PRINT: &str = "finance.dividends_statement";
@@ -28,6 +35,13 @@ const TEMPLATE: &str = include_str!("../../../../templates/dividends_accrual.typ
 
 /// Title of the form.
 const TITLE: &str = "Розрахунок нарахування дивідендів";
+
+/// The note under the statement.
+const NOTE: &str = "Дивіденди виплачуються за вирахуванням утриманих податків.";
+
+/// [`NOTE`] of a resident of Дія Сіті on the special conditions, who also pays the tax on the
+/// withdrawn capital.
+const NOTE_SPECIAL: &str = "Дивіденди виплачуються за вирахуванням утриманих податків. Податок на виведений капітал резидента Дія Сіті на особливих умовах нараховується датою виплати дивідендів (пп. 135.2.1.1, 137.10.4.1 ПКУ).";
 
 pub struct DividendsStatement;
 
@@ -50,42 +64,73 @@ struct StatementData<'a> {
 /// Form data.
 pub fn statement_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
     let org = ctx.organization(&doc.org, doc.date)?;
-    let names = ctx.names();
-    let h = DividendsHeader::read_draft(&doc.header).strict()?;
-    // saturate: a blank text field of a draft prints blank, to be filled in by hand
-    let mut info = vec![("Рішення учасників", h.decision.unwrap_or_default())];
+    let header = DividendsHeader::read_draft(&doc.header).strict()?;
+    let totals = DividendsTotals::read_draft(&doc.totals).strict()?;
+    // The tax on the withdrawn capital and пп. 170.5.5 ПКУ concern only a resident of Дія Сіті on
+    // the special conditions.
+    let special = special_on(&ctx.read(), &doc.org, doc.date)?;
+    let data = StatementData {
+        frame: data::document_frame(ctx, doc, TITLE),
+        title: TITLE,
+        number: &doc.number,
+        date: format::date_long(doc.date),
+        org: &org,
+        info: decision(header, special),
+        rows: participants(ctx, doc, &totals)?,
+        entries: Correspondence::document(ctx, doc)?.lines(),
+        words: words::words_uah(or_zero(totals.amount)),
+        note: if special { NOTE_SPECIAL } else { NOTE },
+        signatures: [
+            data::head_signature("Керівник", &org),
+            data::accountant_signature("", &org),
+        ],
+    };
+    Ok(serde_json::to_value(&data)?)
+}
+
+/// The decision of the participants: the profit it distributes and the grounds of the rates.
+fn decision(h: DividendsHeaderDraft, special: bool) -> Vec<(&'static str, String)> {
+    let mut info = vec![("Рішення учасників", or_blank(h.decision))];
     if let Some(period) = h.profit_period {
         info.push(("Прибуток року", format!("{period} рік")));
     }
-    if let Some(object) = h.profit_object {
-        info.push((
+    let amounts = [
+        (
             "Об'єкт оподаткування року прибутку (рядок 04 декларації)",
-            format::amount(object),
-        ));
-    }
-    if let Some(outside) = h.profit_paid_outside.filter(|a| a.is_positive()) {
-        info.push((
-            "Виплачено з прибутку року поза програмою",
-            format::amount(outside),
-        ));
-    }
-    if let Some(before) = h.profit_before_transition {
-        info.push((
-            "З них — з прибутку частини року на загальних умовах",
-            format::amount(before),
-        ));
-    }
-    if let Some(d) = h.distributed.filter(|a| a.is_positive()) {
-        info.push(("Сума до розподілу", format::amount(d)));
-    }
-    info.push((
-        "Податки учасників — фізичних осіб",
-        format!(
-            "утримуються під час нарахування (пп. 170.5.4 ПКУ); {}",
-            // saturate: a blank text field of a draft prints blank, to be filled in by hand
-            h.exemption_reason.unwrap_or_default()
+            h.profit_object,
         ),
-    ));
+        (
+            "Виплачено з прибутку року поза програмою",
+            h.profit_paid_outside.filter(|a| a.is_positive()),
+        ),
+        (
+            "З них — з прибутку частини року на загальних умовах",
+            h.profit_before_transition,
+        ),
+        (
+            "Сума до розподілу",
+            h.distributed.filter(|a| a.is_positive()),
+        ),
+    ];
+    for (label, amount) in amounts {
+        if let Some(amount) = amount {
+            info.push((label, format::amount(amount)));
+        }
+    }
+    let mut taxes = "утримуються під час нарахування (пп. 170.5.4 ПКУ)".to_string();
+    if special && let Some(reason) = h.exemption_reason.filter(|r| !r.is_empty()) {
+        taxes = format!("{taxes}; {reason}");
+    }
+    info.push(("Податки учасників — фізичних осіб", taxes));
+    info
+}
+
+/// The statement by participant with its total.
+fn participants(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    totals: &DividendsTotalsDraft,
+) -> Result<Value> {
     let mut t = Table::new(vec![
         Col::center("№"),
         Col::text("Учасник", 4),
@@ -98,43 +143,21 @@ pub fn statement_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
         Col::number("Військовий збір"),
         Col::number("До виплати"),
     ]);
-    let read = ctx.read();
-    // saturate: a blank field of a draft prints as zero, as the form shows it
-    let money = |a: Option<Amount>| format::amount(a.unwrap_or_default());
+    let money = |amount: Option<Amount>| format::amount(or_zero(amount));
+    let names = ctx.names();
     let rows = doc.table_draft(DividendsTables::F.participants).strict()?;
     for (i, r) in rows.iter().enumerate() {
-        let (cp, code) = match r.counterparty {
-            Some(c) => (
-                c.id().to_string(),
-                match read.catalog_item_opt(&c.id())? {
-                    Some(item) => item
-                        .data_draft::<CounterpartyData>()
-                        .strict()?
-                        .edrpou
-                        // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                        .unwrap_or_default(),
-                    None => String::new(),
-                },
-            ),
-            None => (String::new(), String::new()),
-        };
-        let share = r
-            .share
-            .map(|s| format::decimal(s.value(), 0, 4))
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            .unwrap_or_default();
         t.row(vec![
             (i + 1).to_string(),
-            names.get(&cp),
-            code,
-            share,
+            names.get(&or_blank(r.counterparty)),
+            participant_code(ctx, r.counterparty)?,
+            or_blank(r.share.map(|s| format::decimal(s.value(), 0, 4))),
             money(r.amount),
             money(r.pdfo),
             money(r.military_levy),
             money(r.net),
         ]);
     }
-    let totals = DividendsTotals::read_draft(&doc.totals).strict()?;
     t.bold_row(vec![
         String::new(),
         "Разом".into(),
@@ -146,35 +169,34 @@ pub fn statement_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
         money(totals.net),
     ]);
     t.fit_width(data::PORTRAIT_WIDTH_MM);
-    let entries = Correspondence::document(ctx, doc)?.lines();
-    let data = StatementData {
-        frame: data::document_frame(ctx, doc, TITLE),
-        title: TITLE,
-        number: &doc.number,
-        date: format::date_long(doc.date),
-        org: &org,
-        info,
-        rows: t.to_json(),
-        entries,
-        // saturate: a blank field of a draft prints as zero, as the form shows it
-        words: words::words_uah(totals.amount.unwrap_or_default()),
-        note: "Дивіденди виплачуються за вирахуванням утриманих податків. Податок на виведений капітал резидента Дія Сіті на особливих умовах нараховується датою виплати дивідендів (пп. 135.2.1.1, 137.10.4.1 ПКУ).",
-        signatures: [
-            data::signature("Керівник", "Директор", &org.director_name),
-            data::signature(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            ),
-        ],
+    Ok(t.to_json())
+}
+
+/// The РНОКПП or the ЄДРПОУ from the card of a participant.
+fn participant_code(ctx: &PrintCtx<'_>, participant: Option<Ref<Counterparty>>) -> Result<String> {
+    let Some(participant) = participant else {
+        return Ok(String::new());
     };
-    Ok(serde_json::to_value(&data)?)
+    let Some(card) = ctx.read().catalog_item_opt(&participant.id())? else {
+        return Ok(String::new());
+    };
+    Ok(or_blank(
+        card.data_draft::<CounterpartyData>().strict()?.edrpou,
+    ))
+}
+
+/// An amount of a draft; a blank one prints as zero, as the form shows it.
+fn or_zero(amount: Option<Amount>) -> Amount {
+    match amount {
+        Some(amount) => amount,
+        None => Amount::ZERO,
+    }
 }
 
 impl PrintForm for DividendsStatement {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(DIVIDENDS_PRINT, TITLE)
-            .document(<DividendsAccrual as engine::typed::Kind>::CODE)
+            .document(<DividendsAccrual as module_sdk_ledger::typed::Kind>::CODE)
             .default_form()
     }
 

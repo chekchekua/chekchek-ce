@@ -14,7 +14,7 @@
 //!   (НП(С)БО 16 п. 15.9: «нестачі незавершеного виробництва»), or Дт 947 if the row chooses it;
 //!   without culprits it is kept off-balance, Дт 072 (Положення № 879 розд. IV п. 4; НП(С)БО 9
 //!   п. 27); with the conditional supply mark (set automatically for a VAT payer) come the VAT
-//!   liabilities on the materials of the shortage, Дт 949 Кт 641, and the consolidated tax invoice
+//!   liabilities on the materials of the shortage, Дт 947 Кт 641, and the consolidated tax invoice
 //!   of type 13 (пп. «г» п. 198.5, п. 189.1 ПКУ);
 //! * a surplus is income: Дт 23 [article, division, product] Кт 719 [«Оприбуткування лишків»]
 //!   (Положення № 879 розд. IV п. 4).
@@ -36,16 +36,17 @@ pub(crate) use fill::fill_wip_count;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
-use engine::document::Phase;
-use engine::kinds::{Division, Employee, ExpenseItem, Item};
-use engine::meta::FieldKind;
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::{Exact, Rounding, Share};
+use module_sdk_ledger::kinds::{Division, Employee, ExpenseItem, Item};
+use module_sdk_ledger::meta::{FieldKind, PartyMeta, PartyRole};
+use module_sdk_ledger::people::MVO_ON;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, FieldValue,
     Kind, Ref, TableId, TypedRow,
 };
-use kernel::{Exact, Rounding, Share};
 use rust_decimal::prelude::ToPrimitive;
 
 use super::common::{check_division, check_product, path, row_msg};
@@ -56,14 +57,14 @@ use crate::model::fields;
 use crate::model::plan::planned;
 use crate::registers::WipRecord;
 use crate::rules::notices::ProductionNotice;
-use engine::acc;
-use engine::notice::Notice;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Інвентаризація незавершеного виробництва».
     pub WipCount = "production.wip_count"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     WipCount => header = WipCountHeader, tables = WipCountTables, totals = WipCountTotals
 );
 
@@ -117,12 +118,12 @@ impl Completion {
     }
 
     /// The value in basis points (50 % is 5 000), as `prod_wip.completionBp` stores it, rounded
-    /// half away from zero (`kernel::ROUNDING`; not half to even: 33,325 % → 3 333). The WIP
-    /// valuation uses the exact [`Completion::share`], not this value.
+    /// half away from zero (`module_sdk_ledger::kernel::ROUNDING`; not half to even: 33,325 % → 3
+    /// 333). The WIP valuation uses the exact [`Completion::share`], not this value.
     pub fn basis_points(self) -> i64 {
         (self.0 * Self::full().0)
             .decimal()
-            .round_dp_with_strategy(0, kernel::ROUNDING)
+            .round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING)
             .to_i64()
             // saturate: a share of 0–100 % in basis points fits an i64
             .unwrap_or(10_000)
@@ -159,7 +160,7 @@ pub enum ShortageAccount {
 
 impl ShortageAccount {
     /// The account in the chart of accounts.
-    pub fn account(self) -> engine::typed::Account {
+    pub fn account(self) -> module_sdk_ledger::typed::Account {
         match self {
             ShortageAccount::Overhead => acc::OVERHEADS.account(),
             ShortageAccount::Shortages => acc::SHORTAGES_AND_SPOILAGE.account(),
@@ -176,6 +177,18 @@ impl ShortageAccount {
     }
 }
 
+/// The person whose work in progress is counted. The condition is soft: a count is due when the
+/// person changes (Положення № 879 розд. I п. 7), and what a dismissed employee had is still
+/// recorded on them.
+fn counted_person(f: FieldMeta) -> FieldMeta {
+    f.party(PartyMeta::of(PartyRole::MATERIALLY_RESPONSIBLE).extra()).choice(
+        MVO_ON
+            .by_context(ChoiceContextKey::Date)
+            .soft()
+            .message("«{value}» не працює в організації на дату документа за трудовим договором чи гіг-контрактом: перевірте, чи незавершене виробництво справді обліковується за цією особою"),
+    )
+}
+
 /// The header of «Інвентаризація НЗВ».
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct WipCountHeader {
@@ -185,8 +198,8 @@ pub struct WipCountHeader {
         derived(crate::documents::derived::DIVISION, &["date"])
     )]
     pub division: Ref<Division>,
-    /// an employee working on the date of the count (`engine::people::mvo`).
-    #[field(label = "Матеріально відповідальна особа", meta = engine::people::mvo)]
+    /// The materially responsible person ([`counted_person`]).
+    #[field(label = "Матеріально відповідальна особа", meta = counted_person)]
     pub responsible: Option<Ref<Employee>>,
     /// The order of the head that set up the commission (Положення № 879, розд. II п. 1).
     #[field(
@@ -248,6 +261,13 @@ pub struct WipLine {
         derived(crate::documents::derived::SHORTAGE_ACCOUNT, &["qty", "bookQty"])
     )]
     pub shortage_account: Option<ShortageAccount>,
+    /// The base of the liabilities on the shortage instead of the calculated one.
+    #[field(
+        label = "База ПЗ з ПДВ",
+        min(0),
+        hint = "Для нестачі з ПЗ з ПДВ. Порожньо — програма рахує сама: матеріали з планової собівартості нестачі, куплені з ПДВ. Впишіть суму, якщо вартість придбання відома точніше"
+    )]
+    pub conditional_base: Option<Amount>,
     /// A share of the work done: 0–100 % (Положення № 879, розд. III п. 4.6).
     #[field(
         label = "Ступінь готовності, %",
@@ -289,15 +309,16 @@ pub struct WipManualLine {
 }
 
 /// The tabular parts of «Інвентаризація НЗВ»: the work in progress, the manual estimate and the
-/// count commission (the organization's employee records, `engine::people::CommissionMember`).
+/// count commission (the organization's employee records,
+/// `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct WipCountTables {
     #[table(label = "Незавершене виробництво")]
     pub items: Vec<WipLine>,
     #[table(label = "Ручна оцінка за статтями")]
     pub manual: Vec<WipManualLine>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// The totals: the estimate of the WIP.
@@ -351,7 +372,7 @@ impl DocumentType for WipCountType {
             "Інвентаризація незавершеного виробництва",
             "Інвентаризації НЗВ",
 )
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[WipRecord::CODE, engine::vat::VAT_EVENTS])
+.total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL]).moves(&[WipRecord::CODE, module_sdk_ledger::vat::VAT_EVENTS])
         .number_prefix("НЗВ-")
         .command(
             DocumentCommand::new(crate::usecases::FILL_WIP_COUNT, "Заповнити")
@@ -364,7 +385,7 @@ impl DocumentType for WipCountType {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -383,21 +404,24 @@ impl DocumentType for WipCountType {
     /// A planned estimate for every method would disagree with the ledger: the journal would show
     /// 8 500,00 for a division valued at raw materials whose ledger holds 4 960,00 after the
     /// closing.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let (org, date) = (doc.org, doc.date);
         let division = doc.header.read(H.division)?.map(|d| d.id());
         let method = crate::model::divisions::settings(
             ctx,
             &org,
-            division.map(engine::typed::Ref::new),
+            division.map(module_sdk_ledger::typed::Ref::new),
             date,
         )?
         .wip_method;
         let mut manual: BTreeMap<Ref<Item>, Amount> = BTreeMap::new();
         for r in doc.table_draft(MANUAL).strict()? {
             if let Some(p) = r.product {
-                // saturate: a blank field of a draft counts as zero, as in the form and in the
-                // recalculation
+                // saturate: an amount of the article not typed yet adds nothing
                 *manual.entry(p).or_default() += r.amount.unwrap_or(Amount::ZERO);
             }
         }
@@ -409,13 +433,11 @@ impl DocumentType for WipCountType {
             let Some(p) = row.read(W.product)? else {
                 continue;
             };
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: a quantity not typed yet counts as zero in the fill
             let qty = row.read(W.qty)?.unwrap_or(Qty::ZERO);
             let c = Completion::of_row(row.read(W.completion)?).share();
             let plan = planned(ctx, &org, p, date)?;
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: a row without its own amount of materials is valued by the plan
             let raw = row.read(W.materials_amount)?.unwrap_or(Amount::ZERO);
             let amount = match method {
                 WipMethod::None => Amount::ZERO,
@@ -445,7 +467,7 @@ impl DocumentType for WipCountType {
 
     fn check(
         &self,
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -466,6 +488,19 @@ impl DocumentType for WipCountType {
         Ok(())
     }
 
+    fn check_books(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase == Phase::Commit && out.shows_warnings() {
+            out.notices(differences::base_notices(ctx, doc)?);
+        }
+        Ok(())
+    }
+
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         let h = WipCountHeader::read(&doc.header)?;
         let mut set = MovementSet::new();
@@ -476,8 +511,7 @@ impl DocumentType for WipCountType {
                     product: Some(row.product),
                     qty: row.qty,
                     completion_bp: Completion::of_row(row.completion).basis_points(),
-                    // saturate: a blank field of a draft counts as zero, as in the form and in the
-                    // recalculation
+                    // saturate: a row may leave the materials blank: the register stores none
                     materials_amount: row.materials_amount.unwrap_or(Amount::ZERO),
                 }
                 .receipt(),
@@ -488,21 +522,21 @@ impl DocumentType for WipCountType {
     }
 }
 
-/// The invariants of «Інвентаризація НЗВ» (`engine::typed::DocInvariants`): the division, the
-/// products of production, one row per product and stage (per product and article in the manual
-/// valuation), no negative quantity or amount, the completion within 0…100 %.
+/// The invariants of «Інвентаризація НЗВ» (`module_sdk_ledger::typed::DocInvariants`): the
+/// division, the products of production, one row per product and stage (per product and article in
+/// the manual valuation), no negative quantity or amount, the completion within 0…100 %.
 impl DocInvariants for WipCount {
     type Reading = DocDraft<WipCount>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         // The materially responsible person named in the inventory list must not be a commission
         // member (Положення № 879 розд. II п. 2.4).
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             WipCountTables::F.commission,
             &doc.tables.commission,
             doc.header.responsible,
@@ -601,9 +635,9 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<WipCount>()
         .invariants();
     // The goods of a count's consolidated tax invoice of type 13 are the products of its shortages,
-    // not every row (`engine::vat::conditional::SupplyRows`).
-    let rows: engine::vat::conditional::SupplyRows = differences::supply_rows;
-    m.contribute::<engine::vat::conditional::ConditionalSupplyRows>(engine::app::ByDocType::of::<
-        WipCount,
-    >(rows));
+    // not every row (`module_sdk_ledger::vat::conditional::SupplyRows`).
+    let rows: module_sdk_ledger::vat::conditional::SupplyRows = differences::supply_rows;
+    m.contribute::<module_sdk_ledger::vat::conditional::ConditionalSupplyRows>(
+        module_sdk_ledger::app::ByDocType::of::<WipCount>(rows),
+    );
 }

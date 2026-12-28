@@ -7,9 +7,9 @@
 //! later setting replaces the item's whole calculation, so an article left out of it no longer
 //! applies.
 
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 use serde::Serialize;
 
 use crate::registers::PLANNED_COST;
@@ -82,15 +82,14 @@ impl Plan {
     }
 
     /// The value stored in the register.
-    pub fn to_value(lines: &[PlanLine]) -> Value {
-        // saturate: a structure of ids, dates and texts always serializes
-        serde_json::to_value(PlanValue { articles: lines }).unwrap_or(Value::Null)
+    pub fn to_value(lines: &[PlanLine]) -> Result<Value> {
+        Ok(serde_json::to_value(PlanValue { articles: lines })?)
     }
 
     /// The plan from a stored record. The setting writes every line with its article and amount
     /// ([`Plan::to_value`]), so a line that cannot be read is an error in the record, not a zero
     /// planned cost.
-    fn from_record(item: Ref<Item>, rec: engine::info::InfoRecord) -> Result<Plan> {
+    fn from_record(item: Ref<Item>, rec: module_sdk_ledger::info::InfoRecord) -> Result<Plan> {
         let unread = |what: &str| {
             Error::internal(format!(
                 "Планова собівартість: {what} рядка запису регістру не читається"
@@ -119,7 +118,7 @@ impl Plan {
 
 /// The planned calculation of an item valid on a date; `None` if there is no planned cost.
 pub fn planned(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     item: Ref<Item>,
     date: Date,

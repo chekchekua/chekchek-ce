@@ -4,7 +4,7 @@
 //! or a function parameter named `*_cur`, `cur_*` or `cur` of the type `Amount` (or
 //! `Option<Amount>`) is a violation; the fix is `CurAmount` / `Option<CurAmount>`.
 
-use super::{Gate, Pending, Rule, Violation, Z2, signatures, structs, type_is};
+use super::{Gate, Pending, Rule, Violation, signatures, structs, type_is};
 use crate::workspace::Input;
 
 pub const RULE: Rule = Rule {
@@ -16,11 +16,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[
-    // The second step of the platform zone is `ledger/gl.rs`; the rest of the platform is in the
-    // gate (`integrity/mirror.rs` `Side.cur` is `SideCur`).
-    Pending::zone("engine/crates/engine/src/platform/ledger/", Z2),
-];
+const PENDING: &[Pending] = &[];
 
 /// Whether `name` names a currency amount.
 pub fn is_cur_name(name: &str) -> bool {

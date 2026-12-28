@@ -2,6 +2,7 @@
 //! submissions, newest first (without file bytes).
 
 use engine::Result;
+use engine::document::party::deal_party_id;
 use engine::usecase::Query;
 
 use crate::journal::{self, Filter, Status, Submission};
@@ -17,6 +18,23 @@ engine::input! {
         document: "uuid",
         mainOnly: "boolean",
     }
+}
+
+/// The document of a submission as the journal names it: its title and its deal party.
+fn document_of(
+    ctx: &dyn engine::InteractiveReads,
+    id: Option<kernel::Id>,
+) -> Result<Option<String>> {
+    let Some(doc) = id.map(|id| ctx.document_opt(&id)).transpose()?.flatten() else {
+        return Ok(None);
+    };
+    let Some(title) = ctx.document_title(&doc.id)? else {
+        return Ok(None);
+    };
+    Ok(Some(match deal_party_id(ctx.app(), &doc)? {
+        Some(party) => format!("{title}, {}", ctx.repr(&party.to_string())?),
+        None => title,
+    }))
 }
 
 /// `regforms.submission.list`.
@@ -55,6 +73,7 @@ impl Query for RegformsSubmissionList {
             // saturate: the filter «main only» is off unless asked
             main_only: input.main_only.unwrap_or(false),
             doc_id: input.document.map(|d| *d),
+            is_filed: false,
         };
         let mut list = journal::list(ctx, &filter)?;
         // The package is the object of the right: its main form (`submission_form`).
@@ -62,6 +81,7 @@ impl Query for RegformsSubmissionList {
         let cal = engine::calendar::NormCalendar::load(ctx)?;
         // The deadline of the period (п. 49.18, 49.20 ПКУ), none for a form of a document.
         for s in &mut list {
+            s.document = document_of(ctx, s.doc_id)?;
             if s.doc_id.is_none()
                 && let Ok(form) = crate::registry::require(ctx, &s.package_form)
             {

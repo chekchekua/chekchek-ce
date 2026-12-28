@@ -3,11 +3,11 @@
 //!
 //! For each row, posting writes a costing request `Dt 282 [item, store] Ct 281 [item, from]` with
 //! the quantity (no `transferTo`: the store has no `stock`), marked `retailTransferIn` with the
-//! sale value. The `inventory.costing` calculator of the costing port's provider (`engine::stock`)
-//! values it (FIFO / average) and shows its estimate before posting. The calculator
-//! [`crate::calculators::TransferMarkup`] then writes the markup Dt 282 Ct 285 = sale − cost, so
-//! that the item's 282 equals the sale value whatever the cost turns out to be (back-dated receipts
-//! on the wholesale warehouse recompute it). `retail.stock` + (qty, sale).
+//! sale value. The `inventory.costing` calculator of the costing port's provider
+//! (`module_sdk_ledger::stock`) values it (FIFO / average) and shows its estimate before posting.
+//! The calculator [`crate::calculators::TransferMarkup`] then writes the markup Dt 282 Ct 285 =
+//! sale − cost, so that the item's 282 equals the sale value whatever the cost turns out to be
+//! (back-dated receipts on the wholesale warehouse recompute it). `retail.stock` + (qty, sale).
 //!
 //! If the new price differs from the accounting price of the goods already in the store, they are
 //! revalued (`autoRevalueOnReceipt`, by the price setting rules).
@@ -21,13 +21,14 @@ mod store_receipt;
 
 pub use store_receipt::StoreReceipt;
 
-use engine::core_catalogs::{WarehouseData, WarehouseKind};
-use engine::document::Phase;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::core_catalogs::{WarehouseData, WarehouseKind};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{WarehouseSide, default_warehouse_of};
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
 use serde::{Deserialize, Serialize};
 
 use super::common::{
@@ -41,13 +42,13 @@ use crate::queries::prices::current_price;
 use crate::queries::stock::{doc_moment, stock_balances};
 use crate::registers::{RetailStockRecord, stock_movement};
 use crate::rules::notices::RetailNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Передача товарів у магазин».
     pub RetailTransferIn = "retail.transfer_in"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailTransferIn => header = TransferInHeader, tables = TransferInTables, totals = TransferInTotals
 );
 
@@ -147,11 +148,11 @@ pub struct RetailTransferInType;
 /// The estimated cost of the rows issued from the wholesale warehouse `from` (zero for a row
 /// without an item or a warehouse), by the costing port of the core.
 fn estimate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     from: Option<Ref<Warehouse>>,
-) -> Result<Vec<engine::stock::Estimated<Amount>>> {
-    Ok(engine::stock::estimate_issues(
+) -> Result<Vec<module_sdk_ledger::stock::Estimated<Amount>>> {
+    Ok(module_sdk_ledger::stock::estimate_issues(
         ctx,
         doc,
         TransferInTables::F.goods.name(),
@@ -161,6 +162,20 @@ fn estimate(
     // saturate: a row the estimate cannot cost (no item or quantity yet) shows zero cost, as the form shows it
     .map(Option::unwrap_or_default)
     .collect())
+}
+
+/// The warehouse a new transfer issues from: the wholesale one the organization sells from, or the
+/// only wholesale one (the goods of a store do not come from another store).
+fn default_source(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: Id,
+) -> Result<Option<Ref<Warehouse>>> {
+    default_warehouse_of(
+        ctx,
+        WarehouseSide::Sale,
+        Some(org),
+        WarehouseKind::Wholesale,
+    )
 }
 
 impl DocumentType for RetailTransferInType {
@@ -179,9 +194,9 @@ impl DocumentType for RetailTransferInType {
             ("sale", "У цінах продажу"),
             ("costEstimate", "Собівартість"),
             ("markupEstimate", "Націнка"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[engine::stock::STOCK, RetailStockRecord::CODE])
+        .moves(&[module_sdk_ledger::stock::STOCK, RetailStockRecord::CODE])
         .number_prefix("ПМР-")
         // The totals are sums of the lines (`engine.document_lines_equal_totals`).
         .lines_total(t.sale.name(), goods, l.sale.name())
@@ -196,7 +211,7 @@ impl DocumentType for RetailTransferInType {
             goods,
             l.cost_estimate.name(),
             t.cost_estimate.name(),
-            engine::stock::COSTING,
+            module_sdk_ledger::stock::COSTING,
         )
         .cost_rest(
             l.markup_estimate.name(),
@@ -205,7 +220,24 @@ impl DocumentType for RetailTransferInType {
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn new_draft(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+        _based_on: Option<&Document>,
+    ) -> Result<()> {
+        if let Some(warehouse) = default_source(ctx, doc.org)? {
+            doc.header
+                .write(TransferInHeader::F.warehouse_from, warehouse);
+        }
+        Ok(())
+    }
+
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = TransferInHeader::read_draft(&doc.header).value;
@@ -279,7 +311,7 @@ impl DocumentType for RetailTransferInType {
         let store = receipt.store.clone();
         let mut set = MovementSet::new();
         // The account the item is kept on in the warehouse: 281 goods, 26 own products.
-        let stock = engine::stock::StockAccounts::for_posting(ctx)?;
+        let stock = module_sdk_ledger::stock::StockAccounts::for_posting(ctx)?;
         let rows = doc.table(TransferInTables::F.goods)?;
         let n = rows.len();
         for (i, row) in rows.into_iter().enumerate() {
@@ -304,7 +336,9 @@ impl DocumentType for RetailTransferInType {
                 .attrs(serde_json::to_value(&attrs)?)
                 .content(content.clone())
                 // Points to the row's line in the cost table.
-                .line(engine::document::cost_columns::cost_line(n, i, 0)?),
+                .line(module_sdk_ledger::document::cost_columns::cost_line(
+                    n, i, 0,
+                )?),
             );
             let stock_qty = if store.item_accounting {
                 qty
@@ -326,7 +360,7 @@ impl DocumentType for RetailTransferInType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -341,7 +375,7 @@ impl DocumentType for RetailTransferInType {
 }
 
 /// The warnings of the document ([`Phase::Edit`]).
-fn edit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn edit_warnings(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     let goods = TransferInTables::F.goods;
     let f = TransferInLine::F;
@@ -361,7 +395,7 @@ fn edit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
                     &format!(
                         "роздрібна ціна нижча за собівартість ({}): різницю буде списано на 946 \
                          (НП(С)БО 9 п. 25)",
-                        kernel::format_amount_ua(cost)
+                        module_sdk_ledger::kernel::format_amount_ua(cost)
                     ),
                 ),
             )));
@@ -371,14 +405,14 @@ fn edit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
     Ok(out)
 }
 
-/// The invariants of «Передача товарів у магазин» (`engine::typed::DocInvariants`): the
+/// The invariants of «Передача товарів у магазин» (`module_sdk_ledger::typed::DocInvariants`): the
 /// store at sale prices, a sender that is not a store, the rows with one price per item.
 impl DocInvariants for RetailTransferIn {
     type Reading = DocDraft<RetailTransferIn>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -442,8 +476,7 @@ impl DocInvariants for RetailTransferIn {
                     prices.push((item, price, i));
                 }
             }
-            // saturate: a blank quantity is zero here and rejected right here as not positive
-            if !row.qty.unwrap_or_default().is_positive() {
+            if !row.qty.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(goods, i, f.qty),
                     msg("кількість має бути більшою за нуль"),
@@ -462,7 +495,7 @@ impl DocInvariants for RetailTransferIn {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailTransferInType)
         .place(crate::model::MODULE, 10)
         .moves_stock()

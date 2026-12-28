@@ -1,12 +1,12 @@
 //! A row of «Виплати» follows the employee chosen in it, and the PDFO and the military levy of an
 //! advance of a civil-law or gig fee follow its amount.
 
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::{PaymentLine, T_PAYMENTS, pay, row_act};
 use crate::hr::Employee;
-use crate::payroll::documents::gph_act::advance as gph_advance;
+use crate::payroll::documents::gph_act::{advance as gph_advance, debt as gph_debt};
 
 /// What follows a change of a row of «Виплати» in the form (`doc.recalculate {changed}`).
 ///
@@ -16,10 +16,11 @@ use crate::payroll::documents::gph_act::advance as gph_advance;
 ///   (`gphSettlementAccount`, 663 or 685, the one the act credits); for an employee, 661.
 /// * **The employee, the account, the amount, the contract or the act** of an advance row (a row to
 ///   a performer on 663 / 685 that pays no act) give its PDFO and military levy again
-///   ([`gph_advance::advance_taxes`]). A row that pays an act, or wages on 661, carries none (the
+///   ([`gph_advance::advance_taxes`]): only of the part above the debt on 663, whose taxes are
+///   withheld already ([`gph_debt`]). A row that pays an act, or wages on 661, carries none (the
 ///   act withheld them; for wages, the accrual did), so they are cleared.
 pub(super) fn follow_changes(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     changed: &[String],
 ) -> Result<()> {
@@ -50,7 +51,7 @@ pub(super) fn follow_changes(
                     }
                 }
             } else {
-                engine::acc::WAGES.code().to_string()
+                module_sdk_ledger::acc::WAGES.code().to_string()
             };
             pay::set_account(row, &account);
         }
@@ -70,7 +71,7 @@ pub(super) fn follow_changes(
 /// [`follow_changes`]); with `None`, for every advance row whose PDFO and military levy are both
 /// blank.
 pub(super) fn fill_advance_taxes(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     rows: Option<&[usize]>,
 ) -> Result<()> {
@@ -97,13 +98,13 @@ pub(super) fn fill_advance_taxes(
                 doc.date,
                 Ref::new(emp),
                 pay::contract(row)?.map(Ref::new),
-                pay::amount(row, PaymentLine::F.amount)?,
+                pay::amount(row, PaymentLine::F.amount)? - gph_debt::covered(ctx, doc, i)?,
             )?;
             row.write(PaymentLine::F.pdfo, pdfo);
             row.write(PaymentLine::F.military_levy, levy);
             changed = true;
         } else if rows.is_some()
-            && (pay::account(row)? == engine::acc::WAGES.code()
+            && (pay::account(row)? == module_sdk_ledger::acc::WAGES.code()
                 || row_act(ctx, doc, row)?.is_some())
         {
             row.remove("pdfo");

@@ -56,6 +56,7 @@ pub const COUNTRIES_SET: ReferenceSetDef = ReferenceSetDef {
     },
     rows: RowType::of::<CountryRow>(),
     check: None,
+    for_demo: true,
 };
 
 /// Whether the numeric code is of ISO 3166-1: the two national rows of ПК КС (680 «Сарк», 900 «ВЕЗ

@@ -2,17 +2,19 @@
 //! files of an import (ZIP), and the fields of a form and its rows into [`Parsed`] ([`super`]
 //! checks them and creates the documents).
 
-use chrono::NaiveDate;
-use regforms::PreviousForm;
+use std::collections::BTreeSet;
 
-use engine::core_catalogs::CounterpartyKind;
-use engine::platform::zip::{Limits, ZipError, ZipReader};
-use engine::typed::TypedRow;
-use engine::vat::VatRate;
-use kernel::NetAmount;
+use chrono::NaiveDate;
+use module_sdk_ledger::xml::PreviousForm;
+
+use module_sdk_ledger::core_catalogs::CounterpartyKind;
+use module_sdk_ledger::files::{Limits, ZipError, ZipReader};
+use module_sdk_ledger::kernel::{NetAmount, dates};
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::VatRate;
 
 use super::*;
-use crate::invoices::documents::rows::{self as doc_rows, InvoiceQty, InvoiceRow};
+use crate::invoices::documents::rows::{self as doc_rows, InvoicePrice, InvoiceQty, InvoiceRow};
 use crate::model::codes::{AdjustmentReason, RowReason};
 
 /// The refusal of a request over its `limits` (1001 on the file it stopped at): the bounds, to
@@ -77,7 +79,7 @@ fn expand(file: &ImportFile, left: Limits) -> std::result::Result<Expanded, TooL
         });
     }
     // A zip bomb is refused on the bytes it unpacks, before any of them is a document.
-    let entries = engine::platform::zip::read_zip(&file.bytes, left).and_then(ZipReader::files);
+    let entries = module_sdk_ledger::files::read_zip(&file.bytes, left).and_then(ZipReader::files);
     let (files, mut bytes) = match &entries {
         Ok(entries) => (entries.len(), 0),
         // An archive that does not read may have unpacked up to its damaged part: taken as unpacked
@@ -129,7 +131,7 @@ fn expand(file: &ImportFile, left: Limits) -> std::result::Result<Expanded, TooL
 /// field.
 pub(super) fn text_of(
     data: &Row,
-    field: engine::typed::FieldId<String, impl Sized>,
+    field: module_sdk_ledger::typed::FieldId<String, impl Sized>,
 ) -> Result<String> {
     Ok(data
         .read(field)?
@@ -140,8 +142,8 @@ pub(super) fn text_of(
 
 /// A date of the DPS documents: `ДДММРРРР` (`DGDate`).
 pub(super) fn dps_date(text: Option<&str>) -> Option<NaiveDate> {
-    // saturate: a text that is not a date is none: the caller reports the date as missing (HFILL, HPODFILL)
-    NaiveDate::parse_from_str(text?.trim(), "%d%m%Y").ok()
+    // A text that is not a date is none: the caller reports the date as missing (HFILL, HPODFILL).
+    dates::parse_day_first(text?)
 }
 
 /// The amount of the form with the given tag: a blank cell is zero (a form leaves a zero total
@@ -278,35 +280,85 @@ pub(super) struct Parsed {
     pub(super) nomenclature: bool,
 }
 
+impl Parsed {
+    /// «ПН» or «РК», as the messages name the document.
+    pub(super) fn what(&self) -> &'static str {
+        if self.adjustment { "РК" } else { "ПН" }
+    }
+
+    /// The type of the document that registers it.
+    pub(super) fn doc_type(&self) -> &'static str {
+        if self.adjustment {
+            INCOMING_ADJUSTMENT
+        } else {
+            INCOMING
+        }
+    }
+
+    /// The number and the date of the tax invoice an adjustment corrects.
+    pub(super) fn adjusted_invoice(&self) -> Result<(&str, NaiveDate)> {
+        // [`parse`] refuses an adjustment without them (HPODNUM, HPODFILL).
+        match &self.adjusted {
+            Some((number, date)) => Ok((number, *date)),
+            None => Err(Error::internal(format!(
+                "РК № {} прочитано без податкової накладної, що коригується",
+                self.number
+            ))),
+        }
+    }
+}
+
+/// A text tag of the header, trimmed: blank when the file does not have it (the checks of the
+/// import report a blank code).
+fn header_text(f: &PreviousForm, tag: &str) -> String {
+    match f.text(tag) {
+        Some(text) => text.trim().to_string(),
+        None => String::new(),
+    }
+}
+
 pub(super) fn parse(code: &str, f: &PreviousForm) -> std::result::Result<Parsed, String> {
-    let adjustment = ADJUSTMENT_FORMS.contains(&code);
+    let mut p = parse_header(code, f)?;
+    // The numbers of the rows of the table.
+    let rows: BTreeSet<u32> = f
+        .column("RXXXXG3S")
+        .into_iter()
+        .chain(f.column("RXXXXG010"))
+        .map(|(n, _)| n)
+        .collect();
+    if p.adjustment {
+        parse_adjustment(f, &rows, &mut p)?;
+    } else {
+        p.total = amount(f, "R04G11")?;
+        p.vat = amount(f, "R03G11")?;
+        for n in rows {
+            p.rows.push(file_row(f, n, Measure::AsFiled)?);
+        }
+    }
+    Ok(p)
+}
+
+/// The document without its rows and sums.
+fn parse_header(code: &str, f: &PreviousForm) -> std::result::Result<Parsed, String> {
     let number =
         number_of(f, "HNUM", "HNUM1").ok_or("У файлі немає порядкового номера документа (HNUM)")?;
     let date = dps_date(f.text("HFILL")).ok_or("У файлі немає дати складання (HFILL)")?;
-    // saturate: a tag the file does not have is blank; the checks of the import report a blank code
-    let tin = f.text("HTINSEL").unwrap_or_default().trim().to_string();
+    let seller_tin = header_text(f, "HTINSEL");
     let seller_kind = match f.text("HKS").map(str::trim) {
         Some("2") => CounterpartyKind::Fop,
-        _ if tin.len() == 10 => CounterpartyKind::Fop,
+        _ if seller_tin.len() == 10 => CounterpartyKind::Fop,
         _ => CounterpartyKind::Legal,
     };
-    let mut p = Parsed {
-        adjustment,
+    Ok(Parsed {
+        adjustment: ADJUSTMENT_FORMS.contains(&code),
         number,
         date,
-        // saturate: a tag the file does not have is blank; the checks of the import report a blank
-        // code
-        seller: f.text("HNAMESEL").unwrap_or_default().trim().to_string(),
-        // saturate: a tag the file does not have is blank; the checks of the import report a blank
-        // code
-        seller_ipn: f.text("HKSEL").unwrap_or_default().trim().to_string(),
-        seller_tin: tin,
+        seller: header_text(f, "HNAMESEL"),
+        seller_ipn: header_text(f, "HKSEL"),
+        seller_tin,
         seller_kind,
-        // saturate: a tag the file does not have is blank; the checks of the import report a blank
-        // code
-        buyer_ipn: f.text("HKBUY").unwrap_or_default().trim().to_string(),
-        // saturate: a tag the file does not have is blank
-        buyer: f.text("HNAMEBUY").unwrap_or_default().trim().to_string(),
+        buyer_ipn: header_text(f, "HKBUY"),
+        buyer: header_text(f, "HNAMEBUY"),
         total: Amount::ZERO,
         vat: Amount::ZERO,
         rows: Vec::new(),
@@ -314,42 +366,58 @@ pub(super) fn parse(code: &str, f: &PreviousForm) -> std::result::Result<Parsed,
         increase: false,
         reason: AdjustmentReason::Other,
         nomenclature: false,
-    };
-    let rownums: std::collections::BTreeSet<u32> = f
-        .column("RXXXXG3S")
-        .into_iter()
-        .map(|(r, _)| r)
-        .chain(f.column("RXXXXG010").into_iter().map(|(r, _)| r))
-        .collect();
-    if !adjustment {
-        p.total = amount(f, "R04G11")?;
-        p.vat = amount(f, "R03G11")?;
-        for n in rownums {
-            let mut row = table_row(f, n).map_err(|e| e.to_string())?;
-            let r = InvoiceRow::F;
-            let base = cell(f, "RXXXXG010", n)?;
-            doc_rows::set(
-                &mut row,
-                r.amount,
-                NetAmount::from_amount(Amount::new(base)),
-            );
-            if let Some(q) = decimal(f, "RXXXXG5", n)? {
-                doc_rows::set(&mut row, r.qty, InvoiceQty::of(q));
-            }
-            if let Some(pr) = decimal(f, "RXXXXG6", n)? {
-                doc_rows::set(&mut row, r.price, doc_rows::InvoicePrice::of(pr));
-            }
-            doc_rows::set(&mut row, r.vat, Amount::new(cell(f, "RXXXXG11_10", n)?));
-            p.rows.push(row);
-        }
-        return Ok(p);
+    })
+}
+
+/// The quantity and the price of a row beside those of the file.
+#[derive(Clone, Copy, PartialEq)]
+enum Measure {
+    AsFiled,
+    WithoutSign,
+}
+
+/// A row of the document as the file has it, with its quantity and price by `measure`.
+fn file_row(f: &PreviousForm, n: u32, measure: Measure) -> std::result::Result<Row, String> {
+    let r = InvoiceRow::F;
+    let mut row = table_row(f, n).map_err(|e| e.to_string())?;
+    let base = cell(f, "RXXXXG010", n)?;
+    doc_rows::set(
+        &mut row,
+        r.amount,
+        NetAmount::from_amount(Amount::new(base)),
+    );
+    let unsigned = measure == Measure::WithoutSign;
+    if let Some(qty) = decimal(f, "RXXXXG5", n)? {
+        doc_rows::set(
+            &mut row,
+            r.qty,
+            InvoiceQty::of(if unsigned { qty.abs() } else { qty }),
+        );
     }
-    // розрахунок коригування: розділ А with the sign of the change (п. 23 Порядку № 1307)
+    if let Some(price) = decimal(f, "RXXXXG6", n)? {
+        doc_rows::set(
+            &mut row,
+            r.price,
+            InvoicePrice::of(if unsigned { price.abs() } else { price }),
+        );
+    }
+    let vat = cell(f, "RXXXXG11_10", n)?;
+    doc_rows::set(&mut row, r.vat, Amount::new(vat));
+    Ok(row)
+}
+
+/// Fills the sums and the rows of a розрахунок коригування: розділ А with the sign of the change
+/// (п. 23 Порядку № 1307).
+fn parse_adjustment(
+    f: &PreviousForm,
+    rows: &BTreeSet<u32>,
+    p: &mut Parsed,
+) -> std::result::Result<(), String> {
     p.vat = amount(f, "R001G03")?;
-    let base_sum = cells(f, "RXXXXG010", &rownums)?;
-    p.total = Amount::new(base_sum) + p.vat;
+    let base = cells(f, "RXXXXG010", rows)?;
+    p.total = Amount::new(base) + p.vat;
     p.increase = if p.vat.is_zero() {
-        base_sum > Decimal::ZERO
+        base > Decimal::ZERO
     } else {
         p.vat.is_positive()
     };
@@ -358,35 +426,52 @@ pub(super) fn parse(code: &str, f: &PreviousForm) -> std::result::Result<Parsed,
     let adjusted_date = dps_date(f.text("HPODFILL"))
         .ok_or("У файлі РК немає дати податкової накладної, що коригується (HPODFILL)")?;
     p.adjusted = Some((adjusted_number, adjusted_date));
-    // Collects the groups of correction (графа 2.2): the row of the invoice with «−» and the new
-    // row make one change, and a row without a group is a separate change.
+    p.reason = reason_of(f);
+
+    // A change of the nomenclature (код 104) puts rows of different rates into one group, so each
+    // row is kept as the file has it, with its sign (Порядок № 1307 п. 21, 23).
+    if p.reason == AdjustmentReason::Nomenclature {
+        p.nomenclature = true;
+        for n in rows {
+            p.rows.push(file_row(f, *n, Measure::WithoutSign)?);
+        }
+        return Ok(());
+    }
+    for group in correction_groups(f, rows) {
+        p.rows.push(group_row(f, &group, p.increase)?);
+    }
+    Ok(())
+}
+
+/// The groups of correction (графа 2.2): the row of the invoice with «−» and the new row make one
+/// change, and a row without a group is a separate change.
+fn correction_groups(f: &PreviousForm, rows: &BTreeSet<u32>) -> Vec<Vec<u32>> {
     let mut groups: Vec<(String, Vec<u32>)> = Vec::new();
-    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for n in &rownums {
-        let g = f
-            .cell("RXXXXG22", *n)
-            .map(|t| t.trim().to_string())
-            .unwrap_or_else(|| format!("row{n}"));
-        let at = *index_of.entry(g.clone()).or_insert(groups.len());
-        match groups.get_mut(at) {
-            Some((_, v)) => v.push(*n),
-            None => groups.push((g, vec![*n])),
+    for n in rows {
+        let name = match f.cell("RXXXXG22", *n) {
+            Some(name) => name.trim().to_string(),
+            None => format!("row{n}"),
+        };
+        match groups.iter_mut().find(|(of, _)| *of == name) {
+            Some((_, members)) => members.push(*n),
+            None => groups.push((name, vec![*n])),
         }
     }
-    let first_code = f
-        .column("RXXXXG21")
-        .into_iter()
-        .map(|(_, t)| t.trim().to_string())
-        .next()
-        // saturate: a file without the codes of the reasons (графа 21) gives a blank code, and the
-        // reason is then «other»
-        .unwrap_or_default();
-    p.reason = match RowReason::parse(first_code.as_str()) {
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The reason of the adjustment by the code of its first row (графа 21); «other» without one.
+fn reason_of(f: &PreviousForm) -> AdjustmentReason {
+    let first = f.column("RXXXXG21").into_iter().next();
+    match first.and_then(|(_, code)| RowReason::parse(code.trim())) {
         Some(RowReason::Price) => AdjustmentReason::Price,
         Some(RowReason::Qty) => AdjustmentReason::Qty,
         Some(RowReason::Return) => AdjustmentReason::Return,
         Some(RowReason::Error) => AdjustmentReason::Error,
         Some(RowReason::Nomenclature) => AdjustmentReason::Nomenclature,
+        Some(RowReason::ExportBeforeDeclaration) => AdjustmentReason::ExportBeforeDeclaration,
+        Some(RowReason::ExportToDeclaration) => AdjustmentReason::ExportToDeclaration,
+        Some(RowReason::ExportZeroRate) => AdjustmentReason::ExportZeroRate,
         Some(
             RowReason::Consolidated1985
             | RowReason::Consolidated1991
@@ -394,73 +479,52 @@ pub(super) fn parse(code: &str, f: &PreviousForm) -> std::result::Result<Parsed,
             | RowReason::FreeSupply,
         )
         | None => AdjustmentReason::Other,
-    };
-    // A change of the nomenclature (код 104) puts rows of different rates into one group, so each
-    // row is kept as the file has it, with its sign (Порядок № 1307 п. 21, 23).
-    if p.reason == AdjustmentReason::Nomenclature {
-        p.nomenclature = true;
-        let r = InvoiceRow::F;
-        for n in &rownums {
-            let mut row = table_row(f, *n).map_err(|e| e.to_string())?;
-            let base = cell(f, "RXXXXG010", *n)?;
-            doc_rows::set(
-                &mut row,
-                r.amount,
-                NetAmount::from_amount(Amount::new(base)),
-            );
-            doc_rows::set(&mut row, r.vat, Amount::new(cell(f, "RXXXXG11_10", *n)?));
-            if let Some(q) = decimal(f, "RXXXXG5", *n)? {
-                doc_rows::set(&mut row, r.qty, InvoiceQty::of(q.abs()));
-            }
-            if let Some(pr) = decimal(f, "RXXXXG6", *n)? {
-                doc_rows::set(&mut row, r.price, doc_rows::InvoicePrice::of(pr.abs()));
-            }
-            p.rows.push(row);
-        }
-        return Ok(p);
     }
-    let sign = if p.increase {
+}
+
+/// The change that the rows of a group make, as one row with positive amounts.
+fn group_row(f: &PreviousForm, group: &[u32], increase: bool) -> std::result::Result<Row, String> {
+    let sign = if increase {
         Decimal::ONE
     } else {
         -Decimal::ONE
     };
-    for (_, ns) in groups {
-        // saturate: a group has at least one row
-        let last = *ns.last().unwrap_or(&0);
-        let mut row = table_row(f, last).map_err(|e| e.to_string())?;
-        let base = cells(f, "RXXXXG010", &ns)?;
-        let vat = cells(f, "RXXXXG11_10", &ns)?;
-        if (base * sign).is_sign_negative() && !base.is_zero() {
-            return Err(
-                "Рядки РК змінюють обсяг у різні боки: такий розрахунок коригування імпортується лише вручну"
-                    .to_string(),
-            );
-        }
-        let r = InvoiceRow::F;
-        doc_rows::set(
-            &mut row,
-            r.amount,
-            NetAmount::from_amount(Amount::new(base * sign)),
+    let Some(last) = group.last() else {
+        return Err("Рядки РК згруповано без жодного рядка".to_string());
+    };
+    let r = InvoiceRow::F;
+    let mut row = table_row(f, *last).map_err(|e| e.to_string())?;
+    let base = cells(f, "RXXXXG010", group)?;
+    let vat = cells(f, "RXXXXG11_10", group)?;
+    if (base * sign).is_sign_negative() && !base.is_zero() {
+        return Err(
+            "Рядки РК змінюють обсяг у різні боки: такий розрахунок коригування імпортується лише вручну"
+                .to_string(),
         );
-        doc_rows::set(&mut row, r.vat, Amount::new(vat * sign));
-        // The change of the quantity at one price (codes 102, 103): графа 7 with the sign.
-        let qty = cells(f, "RXXXXG5", &ns)?;
-        let mut prices = std::collections::BTreeSet::new();
-        for n in &ns {
-            if let Some(pr) = decimal(f, "RXXXXG6", *n)? {
-                prices.insert(pr);
-            }
-        }
-        if !qty.is_zero()
-            && prices.len() == 1
-            && let Some(&pr) = prices.iter().next()
-        {
-            doc_rows::set(&mut row, r.qty, InvoiceQty::of((qty * sign).abs()));
-            doc_rows::set(&mut row, r.price, doc_rows::InvoicePrice::of(pr));
-        }
-        p.rows.push(row);
     }
-    Ok(p)
+    doc_rows::set(
+        &mut row,
+        r.amount,
+        NetAmount::from_amount(Amount::new(base * sign)),
+    );
+    doc_rows::set(&mut row, r.vat, Amount::new(vat * sign));
+
+    // The change of the quantity at one price (codes 102, 103): графа 7 with the sign.
+    let qty = cells(f, "RXXXXG5", group)?;
+    let mut prices = BTreeSet::new();
+    for n in group {
+        if let Some(price) = decimal(f, "RXXXXG6", *n)? {
+            prices.insert(price);
+        }
+    }
+    if !qty.is_zero()
+        && prices.len() == 1
+        && let Some(price) = prices.first()
+    {
+        doc_rows::set(&mut row, r.qty, InvoiceQty::of((qty * sign).abs()));
+        doc_rows::set(&mut row, r.price, InvoicePrice::of(*price));
+    }
+    Ok(row)
 }
 
 #[cfg(test)]

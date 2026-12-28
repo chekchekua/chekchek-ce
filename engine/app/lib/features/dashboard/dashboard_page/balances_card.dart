@@ -4,11 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../dashboard_slots.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/ui/async_view/async_view.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../dashboard_data.dart';
 
 // --- key balances --------------------------------------------------------------

@@ -16,27 +16,34 @@
 //! (columns 1–7) and its disposal, the signatures of the person who keeps the card and of the chief
 //! accountant.
 
-use engine::assets::FixedAssetData;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Operation};
-use kernel::{Percent, Rounding};
-use print::data::{self, Align, Col, PersonLine, Signature, Table};
-use print::format;
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, PersonLine, Signature, Table},
+};
+use module_sdk_ledger::typed::{FieldSet, Kind, Operation};
 use serde::Serialize;
 
-use crate::documents::COMMISSIONING;
-use crate::documents::asset_commissioning::CommissioningHeader;
 use crate::documents::asset_disposal::{DisposalHeader, DisposalOp, DisposalOpKind};
-use crate::domain::accrual::months_used;
-use crate::domain::method::Method;
+use crate::domain::accrual::{Balances, months_used};
+use crate::domain::method::{Method, MnmaMethod};
 use crate::domain::term::Months;
 use crate::model::AssetCard;
 use crate::model::catalogs::fixed_asset::DepreciationFields;
+use crate::model::policy::AssetsPolicy;
 use crate::print::common::{
     ASSETS_TYP, ASSETS_TYP_PATH, account_text, form_ref, method_text, na_form_ref, tax_method_text,
 };
+use crate::queries::acceleration::with_tax_terms_in_use;
+use crate::queries::card_state::put_in_or;
 use crate::queries::history::{self, HistoryLine};
-use crate::queries::state;
+use crate::queries::location::location;
+use crate::queries::state::{self, Usage};
 use crate::reports::asset_card::ASSET_CARD;
 use crate::reports::asset_card::AssetCardParams;
 use crate::reports::read_params;
@@ -61,7 +68,7 @@ struct CardData {
     frame: Value,
     form_ref: Value,
     use_title: &'static str,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     title: String,
     subtitle: String,
     opened: String,
@@ -83,7 +90,7 @@ fn pair(label: &str, value: impl Into<String>) -> Value {
 }
 
 /// Status of the asset on the date as printed.
-fn status_text(usage: &state::Usage) -> String {
+fn status_text(usage: &Usage) -> String {
     if usage.in_use {
         "В експлуатації".to_string()
     } else if let Some((on, _)) = usage.held_for_sale {
@@ -134,69 +141,81 @@ fn moves_table(lines: &[HistoryLine]) -> Table {
     t
 }
 
-impl PrintForm for InventoryCard {
-    fn meta(&self) -> PrintFormMeta {
-        PrintFormMeta::new(ASSET_CARD_FORM, LABEL)
-            .report(ASSET_CARD)
-            .default_form()
+/// The asset as it is on the date of the card.
+struct CardOnDate {
+    org: Id,
+    card: AssetCard,
+    core: <FixedAssetData as FieldSet>::Draft,
+    depreciation: <DepreciationFields as FieldSet>::Draft,
+    date: Date,
+    mnma: MnmaMethod,
+    usage: Usage,
+    balances: Balances,
+    history: Vec<HistoryLine>,
+}
+
+impl CardOnDate {
+    fn read(ctx: &PrintCtx<'_>, p: &AssetCardParams) -> Result<Self> {
+        let (org, date) = (p.org.id(), p.date);
+        let card = AssetCard::load(ctx, &org, p.asset)?;
+        let item = ctx.catalog_item(&p.asset.id())?;
+        let at = MomentBound::end_of_day(date);
+        let usage = state::usage(ctx, &org, p.asset, at)?;
+        Ok(CardOnDate {
+            org,
+            core: FixedAssetData::read_draft(&item.data).strict()?,
+            depreciation: DepreciationFields::read_draft(&item.data).strict()?,
+            date,
+            mnma: AssetsPolicy::from_policy(&ctx.policy(&org, date)?)?.mnma_method,
+            balances: state::balances(ctx, &org, &card, at)?,
+            history: history::history(ctx, &org, &card, date)?,
+            card: with_tax_terms_in_use(ctx, &org, card, put_in_or(&usage, date), date)?,
+            usage,
+        })
     }
 
-    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
-        let PrintInput::Report { params, .. } = input else {
-            return Err(Error::internal(
-                "«Інвентарна картка ОЗ» друкується зі звіту «Картка необоротного активу»",
-            ));
-        };
-        let p: AssetCardParams = read_params(params)?;
-        let (org_id, asset, date) = (p.org.id(), p.asset, p.date);
-        let card = AssetCard::load(ctx, &org_id, asset)?;
-        let item = ctx.catalog_item(&asset.id())?;
-        let core = FixedAssetData::read_draft(&item.data).strict()?;
-        let org = ctx.organization(&org_id, date)?;
-        let mnma = crate::model::policy::AssetsPolicy::from_policy(&ctx.policy(&org_id, date)?)?
-            .mnma_method;
-        let at = MomentBound::end_of_day(date);
-        let usage = state::usage(ctx, &org_id, asset, at)?;
-        let b = state::balances(ctx, &org_id, &card, at)?;
-        let lines = history::history(ctx, &org_id, &card, date)?;
-        let tot = history::totals(&lines);
+    fn number(&self) -> &str {
+        self.card.inventory_number.trim()
+    }
 
-        let intangible = card.is_intangible();
+    fn caption(&self) -> String {
+        let number = self.number();
+        match (number.is_empty(), self.card.is_intangible()) {
+            (true, false) => TITLE.to_string(),
+            (true, true) => TITLE_NA.to_string(),
+            (false, false) => format!("Інвентарна картка № {number} обліку основних засобів"),
+            (false, true) => format!(
+                "Інвентарна картка № {number} обліку об'єкта права інтелектуальної власності у складі нематеріальних активів"
+            ),
+        }
+    }
+
+    /// «1. Об'єкт»: the name, the numbers, the description and the accounts.
+    fn object_rows(&self, ctx: &PrintCtx<'_>) -> Result<Vec<Value>> {
+        let (card, core) = (&self.card, &self.core);
+        let by_kind = if card.is_intangible() {
+            let term = match self.depreciation.legal_term_months {
+                Some(months) => format!("{months} міс."),
+                None => "не встановлено".to_string(),
+            };
+            pair("Строк дії права за правовстановлюючим документом", term)
+        } else {
+            pair("Заводський номер", text_or_blank(&core.serial_number))
+        };
+
         // The cost address in effect on the date of the card.
-        let expense = card.for_period(Period::of(date)).expense;
-        let expense_item = match expense
-            .analytics
-            .get(<engine::kinds::ExpenseItem as engine::typed::Kind>::CODE)
-        {
+        let expense = card.for_period(Period::of(self.date)).expense;
+        let expense_item = match expense.analytics.get(ExpenseItem::CODE) {
             Some(id) => ctx.repr(&id.to_string())?,
             None => String::new(),
         };
-        let mut object = vec![
+        Ok(vec![
             pair("Найменування об'єкта", card.name.clone()),
-            pair("Інвентарний номер", card.inventory_number.trim()),
-        ];
-        if intangible {
-            let term = DepreciationFields::read_draft(&item.data)
-                .strict()?
-                .legal_term_months
-                .map(|m| format!("{m} міс."))
-                .unwrap_or_else(|| "не встановлено".to_string());
-            object.push(pair(
-                "Строк дії права за правовстановлюючим документом",
-                term,
-            ));
-        } else {
-            object.push(pair(
-                "Заводський номер",
-                // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                core.serial_number.clone().unwrap_or_default().trim(),
-            ));
-        }
-        object.extend([
+            pair("Інвентарний номер", self.number()),
+            by_kind,
             pair(
                 "Опис (індивідуальні ознаки об'єкта)",
-                // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                core.description.clone().unwrap_or_default().trim(),
+                text_or_blank(&core.description),
             ),
             pair("Рахунок обліку", account_text(ctx, card.account.code())?),
             pair(
@@ -208,36 +227,27 @@ impl PrintForm for InventoryCard {
                 account_text(ctx, expense.account.code())?,
             ),
             pair("Стаття витрат", expense_item),
-        ]);
+        ])
+    }
 
-        let (mut location, mut responsible, mut commissioned_doc) =
-            (String::new(), String::new(), String::new());
-        if let Some(id) = usage.commissioned_by {
-            // saturate: a document without a title (deleted) shows blank
-            commissioned_doc = ctx.document_title(&id)?.unwrap_or_default();
-            if let Some(doc) = ctx.document_opt(&id)?
-                && doc.doc_type == COMMISSIONING
-            {
-                let h = CommissioningHeader::read_draft(&doc.header).strict()?;
-                if let Some(d) = h.location {
-                    location = ctx.repr(&d.id().to_string())?;
-                }
-                // The person of the commissioning, with their position on the date of the card.
-                responsible = PersonLine::of(
-                    engine::people::signatory_of(ctx, h.responsible, date)?.as_ref(),
-                )
-                .to_string();
-            }
-        }
-        // saturate: a blank date in a draft prints blank
-        let commissioned_on = usage.commissioned_on.map(format::date).unwrap_or_default();
-        let months = usage
-            .commissioned_on
-            .filter(|_| usage.in_use && !card.class.one_off)
-            .map(|d| months_used(d, Period::of(date)).to_string())
-            // saturate: a card not in use prints no months of use
-            .unwrap_or_default();
-        let (put_in, put_in_doc) = if intangible {
+    /// The section of the commissioning: when, by what document, where and under whose charge.
+    fn use_rows(&self, ctx: &PrintCtx<'_>) -> Result<Vec<Value>> {
+        let document = match self.usage.commissioned_by {
+            Some(id) => title_of(ctx, &id)?,
+            None => String::new(),
+        };
+        let place = location(
+            ctx,
+            &self.org,
+            self.card.id,
+            MomentBound::end_of_day(self.date),
+        )?;
+        let division = place.division_name(ctx)?;
+        // The person with their position on the date of the card.
+        let person = module_sdk_ledger::people::signatory_of(ctx, place.responsible, self.date)?;
+        let responsible = PersonLine::of(person.as_ref()).to_string();
+
+        let (put_in, put_in_doc) = if self.card.is_intangible() {
             (
                 "Дата введення в господарський оборот",
                 "Документ про введення в господарський оборот",
@@ -248,81 +258,109 @@ impl PrintForm for InventoryCard {
                 "Документ про введення в експлуатацію",
             )
         };
-        let use_rows = vec![
-            pair(put_in, commissioned_on.clone()),
-            pair(put_in_doc, commissioned_doc),
-            pair("Місце експлуатації (підрозділ)", location),
-            pair("Матеріально відповідальна особа", responsible),
-            pair("Стан об'єкта на дату картки", status_text(&usage)),
-            pair("Місяців нарахування амортизації на дату", months),
-        ];
-
-        let one_off = card.class.one_off;
-        let life = |l: u32| {
-            if one_off || l == 0 {
-                "—".to_string()
-            } else {
-                l.to_string()
-            }
-        };
-        let residual = |r: Amount| {
-            if one_off {
-                "—".to_string()
-            } else {
-                format::amount(r)
-            }
-        };
-        let mut depreciation = vec![
-            pair("Метод амортизації", method_text(&card, mnma)),
-            pair("Строк корисного використання, міс.", life(card.life.get())),
-            pair("Ліквідаційна вартість, грн", residual(card.residual)),
-        ];
-        if !one_off && card.method == Method::StraightLine && !card.life.is_zero() {
-            // Straight line: annual rate 12 / life × 100% (the 1 200 months of 100 years of 12
-            // months over the useful life), monthly (cost − residual) / life.
-            let rate = Months::of_years(100)
-                .exact()
-                .checked_div(card.life.exact())
-                // saturate: a card without a useful life prints no rate
-                .map_or(Percent::default(), |r| Percent::new(r.decimal()));
-            depreciation.push(pair(
-                "Річна норма амортизації",
-                format!("{}%", format::decimal(rate.value(), 2, 2)),
-            ));
-            let base = if tot.cost.is_positive() {
-                tot.cost
-            } else {
-                b.cost
-            };
-            if base.is_positive()
-                && let Some(monthly) = (base - card.residual)
-                    .exact()
-                    .checked_div(card.life.exact())
-                    .map(|m| m.round(Rounding::Kopeck))
-            {
-                depreciation.push(pair(
-                    "Сума амортизації за місяць, грн",
-                    format::amount(monthly),
-                ));
-            }
-        }
-        let tax = vec![
-            pair(
-                if intangible {
-                    "Група (п. 138.3.4 ПКУ)"
-                } else {
-                    "Група (п. 138.3.3 ПКУ)"
-                },
-                card.tax_group.label,
+        let (commissioned_on, months) = match self.usage.commissioned_on {
+            Some(on) if self.usage.in_use && !self.card.class.one_off => (
+                format::date(on),
+                months_used(on, Period::of(self.date)).to_string(),
             ),
-            pair("Метод амортизації", tax_method_text(&card, mnma)),
+            Some(on) => (format::date(on), String::new()),
+            None => (String::new(), String::new()),
+        };
+        Ok(vec![
+            pair(put_in, commissioned_on),
+            pair(put_in_doc, document),
+            pair("Місце експлуатації (підрозділ)", division),
+            pair("Матеріально відповідальна особа", responsible),
+            pair("Стан об'єкта на дату картки", status_text(&self.usage)),
+            pair("Місяців нарахування амортизації на дату", months),
+        ])
+    }
+
+    /// A useful life; none for a low-value asset.
+    fn life_text(&self, life: Months) -> String {
+        if self.card.class.one_off || life.is_zero() {
+            "—".to_string()
+        } else {
+            life.get().to_string()
+        }
+    }
+
+    /// A residual value; none for a low-value asset.
+    fn residual_text(&self, residual: Amount) -> String {
+        if self.card.class.one_off {
+            "—".to_string()
+        } else {
+            format::amount(residual)
+        }
+    }
+
+    fn depreciation_rows(&self) -> Vec<Value> {
+        let card = &self.card;
+        let mut rows = vec![
+            pair("Метод амортизації", method_text(card, self.mnma)),
             pair(
                 "Строк корисного використання, міс.",
-                life(card.tax_life.get()),
+                self.life_text(card.life),
             ),
-            pair("Ліквідаційна вартість, грн", residual(card.tax_residual)),
+            pair(
+                "Ліквідаційна вартість, грн",
+                self.residual_text(card.residual),
+            ),
         ];
+        if card.class.one_off || card.method != Method::StraightLine {
+            return rows;
+        }
 
+        // Straight line: annual rate 12 / life × 100% (the 1 200 months of 100 years of 12 months
+        // over the useful life), monthly (cost − residual) / life. A card without a useful life has
+        // neither.
+        let life = card.life.exact();
+        if let Some(rate) = Months::of_years(100).exact().checked_div(life) {
+            rows.push(pair(
+                "Річна норма амортизації",
+                format!("{}%", format::decimal(rate.decimal(), 2, 2)),
+            ));
+        }
+        let total = history::totals(&self.history).cost;
+        let cost = if total.is_positive() {
+            total
+        } else {
+            self.balances.cost
+        };
+        if cost.is_positive()
+            && let Some(monthly) = (cost - card.residual).exact().checked_div(life)
+        {
+            rows.push(pair(
+                "Сума амортизації за місяць, грн",
+                format::amount(monthly.round(Rounding::Kopeck)),
+            ));
+        }
+        rows
+    }
+
+    fn tax_rows(&self) -> Vec<Value> {
+        let card = &self.card;
+        let group = if card.is_intangible() {
+            "Група (п. 138.3.4 ПКУ)"
+        } else {
+            "Група (п. 138.3.3 ПКУ)"
+        };
+        vec![
+            pair(group, card.tax_group.label),
+            pair("Метод амортизації", tax_method_text(card, self.mnma)),
+            pair(
+                "Строк корисного використання, міс.",
+                self.life_text(card.tax_life),
+            ),
+            pair(
+                "Ліквідаційна вартість, грн",
+                self.residual_text(card.tax_residual),
+            ),
+        ]
+    }
+
+    fn values_table(&self) -> Table {
+        let b = &self.balances;
         let mut values = Table::new(vec![
             Col::text("Показник", 1),
             Col::number("Бухгалтерський облік, грн"),
@@ -351,85 +389,96 @@ impl PrintForm for InventoryCard {
             format::amount(b.tax_book_value()),
         ]);
         values.fit_width(data::PORTRAIT_WIDTH_MM);
+        values
+    }
 
-        let disposal = match usage.disposed.filter(|_| !usage.on_balance()) {
-            Some((on, doc)) => {
-                let kind = match ctx.document_opt(&doc)? {
-                    Some(d) => DisposalHeader::read_draft(&d.header)
-                        .strict()?
-                        .kind
-                        .as_ref()
-                        .map(DisposalOp::draft_kind),
-                    None => None,
-                };
-                vec![
-                    pair("Дата вибуття", format::date(on)),
-                    // saturate: a document without a title (deleted) shows blank
-                    pair("Документ", ctx.document_title(&doc)?.unwrap_or_default()),
-                    pair(
-                        "Вид вибуття",
-                        match kind {
-                            Some(DisposalOpKind::Sale) => "Продаж",
-                            Some(DisposalOpKind::Liquidation) | None => "Ліквідація",
-                        },
-                    ),
-                ]
-            }
-            None => Vec::new(),
+    /// The disposal of an asset that is no longer on the balance sheet (no rows for another).
+    fn disposal_rows(&self, ctx: &PrintCtx<'_>) -> Result<Vec<Value>> {
+        let Some((on, doc)) = self.usage.disposed.filter(|_| !self.usage.on_balance()) else {
+            return Ok(Vec::new());
         };
+        let kind = match ctx.document_opt(&doc)? {
+            Some(d) => DisposalHeader::read_draft(&d.header)
+                .strict()?
+                .kind
+                .as_ref()
+                .map(DisposalOp::draft_kind),
+            None => None,
+        };
+        let kind_text = match kind {
+            Some(DisposalOpKind::Sale) => "Продаж",
+            Some(DisposalOpKind::Liquidation) | None => "Ліквідація",
+        };
+        Ok(vec![
+            pair("Дата вибуття", format::date(on)),
+            pair("Документ", title_of(ctx, &doc)?),
+            pair("Вид вибуття", kind_text),
+        ])
+    }
+}
 
-        let number = card.inventory_number.trim().to_string();
-        let caption = match (number.is_empty(), intangible) {
-            (true, false) => TITLE.to_string(),
-            (true, true) => TITLE_NA.to_string(),
-            (false, false) => format!("Інвентарна картка № {number} обліку основних засобів"),
-            (false, true) => format!(
-                "Інвентарна картка № {number} обліку об'єкта права інтелектуальної власності у складі нематеріальних активів"
-            ),
+/// A text field of the card as printed.
+fn text_or_blank(field: &Option<String>) -> &str {
+    // saturate: a text not entered prints blank, to be filled in by hand
+    field.as_deref().unwrap_or_default().trim()
+}
+
+fn title_of(ctx: &PrintCtx<'_>, document: &Id) -> Result<String> {
+    // saturate: a document without a title (deleted) shows blank
+    Ok(ctx.document_title(document)?.unwrap_or_default())
+}
+
+impl PrintForm for InventoryCard {
+    fn meta(&self) -> PrintFormMeta {
+        PrintFormMeta::new(ASSET_CARD_FORM, LABEL)
+            .report(ASSET_CARD)
+            .default_form()
+    }
+
+    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
+        let PrintInput::Report { params, .. } = input else {
+            return Err(Error::internal(
+                "«Інвентарна картка ОЗ» друкується зі звіту «Картка необоротного активу»",
+            ));
         };
-        let opened = usage
-            .commissioned_on
-            .map(format::date_long)
-            // saturate: a card not in use prints no months of use
-            .unwrap_or_default();
+        let p: AssetCardParams = read_params(params)?;
+        let org = ctx.organization(&p.org.id(), p.date)?;
+        let asset = CardOnDate::read(ctx, &p)?;
+
+        let (caption, on) = (asset.caption(), format::date(p.date));
         let file_name = format!(
-            "Інвентарна картка {} {} на {}",
-            if number.is_empty() { "" } else { &number },
-            card.name,
-            format::date(date)
+            "Інвентарна картка {} {} на {on}",
+            asset.number(),
+            asset.card.name
         );
+        let (form, use_title) = if asset.card.is_intangible() {
+            (na_form_ref("НА-2"), "2. Введення в господарський оборот")
+        } else {
+            (form_ref("ОЗ-6"), "2. Введення в експлуатацію")
+        };
+        let blank = SignatoryName::BLANK;
         let data = CardData {
-            frame: data::report_frame(&caption, &format!("на {}", format::date(date)), false),
-            form_ref: if intangible {
-                na_form_ref("НА-2")
-            } else {
-                form_ref("ОЗ-6")
-            },
-            use_title: if intangible {
-                "2. Введення в господарський оборот"
-            } else {
-                "2. Введення в експлуатацію"
-            },
+            frame: data::report_frame(&caption, &format!("на {on}"), false),
+            form_ref: form,
+            use_title,
             title: caption,
-            subtitle: format!("станом на {}", format::date_long(date)),
-            opened,
-            object,
-            use_rows,
-            depreciation,
-            tax,
-            values,
-            values_title: format!("Вартість об'єкта на {}", format::date(date)),
-            moves: moves_table(&lines),
-            moves_count: lines.len(),
-            disposal,
+            subtitle: format!("станом на {}", format::date_long(p.date)),
+            opened: match asset.usage.commissioned_on {
+                Some(commissioned_on) => format::date_long(commissioned_on),
+                None => String::new(),
+            },
+            object: asset.object_rows(ctx)?,
+            use_rows: asset.use_rows(ctx)?,
+            depreciation: asset.depreciation_rows(),
+            tax: asset.tax_rows(),
+            values: asset.values_table(),
+            values_title: format!("Вартість об'єкта на {on}"),
+            moves: moves_table(&asset.history),
+            moves_count: asset.history.len(),
+            disposal: asset.disposal_rows(ctx)?,
             signatures: [
-                Signature::new(
-                    "Картку склав",
-                    "Бухгалтер",
-                    &engine::kernel::SignatoryName::BLANK,
-                )
-                .to_json(),
-                Signature::new("Перевірив", "Головний бухгалтер", &org.accountant_name).to_json(),
+                Signature::new("Картку склав", "Бухгалтер", &blank).to_json(),
+                data::accountant_signature("Перевірив", &org),
             ],
             org,
         };

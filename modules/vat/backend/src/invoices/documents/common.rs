@@ -2,13 +2,13 @@
 //! the basis and the rates of `vat.invoices`, the ЄРПН state shown with a document, and the
 //! adjusted tax invoice with its open amount.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::core_catalogs::ContractData;
-use engine::kinds::{Contract, Counterparty, Organization, Tax};
-use engine::typed::{AnyDocRef, DocDraft, FieldSet, Kind, Ref, TypedDocument, draft_in};
-use engine::vat::VatRate;
-use kernel::{Currency, FxRate};
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kernel::{Currency, FxRate};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Organization, Tax};
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, FieldSet, Kind, Ref, TypedDocument, draft_in};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::domain::invoice_number::{InvoiceNumber, SameNumber};
 use crate::domain::rows::{RateSums, sums_by_vat_rate};
@@ -19,13 +19,14 @@ use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::invoices::documents::{INCOMING_ADJUSTMENT, TAX_ADJUSTMENT};
 use crate::invoices::queries::first_event::ContractKey;
+use crate::invoices::registers::erpn::status_lines;
 use crate::model::codes::{AdjustmentKind, AdjustmentReason};
 use crate::model::rates::ua_date;
 use crate::model::reasons::ReasonType;
 use crate::registers::vat_invoices::InvoiceBasis;
 use crate::rules::VatNotice;
-use engine::notice::Notice;
-use engine::typed::TypedRow;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::TypedRow;
 
 /// Basis dimension of `vat.invoices` for a tax invoice: what the liabilities arise from. It
 /// routes the amounts to the lines of the VAT return (наказ № 21 у ред. наказу № 400):
@@ -65,13 +66,13 @@ pub fn register_sums(rows: &[Row]) -> Result<Vec<(VatRate, RateSums)>> {
 pub const ADJUSTMENT_REASONS: &[(&str, &str)] = AdjustmentReason::OPTIONS;
 
 /// Id of the seeded tax «ПДВ» (subconto of 641).
-pub fn vat_tax(ctx: &dyn engine::BoundedReads) -> Result<Id> {
+pub fn vat_tax(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Id> {
     Ok(vat_tax_ref(ctx)?.id())
 }
 
 /// The seeded tax «ПДВ» (the subconto of 641), its predefined element ([`Tax::VAT`]); in a database
 /// without it, the error names the code.
-pub fn vat_tax_ref(ctx: &dyn engine::BoundedReads) -> Result<Ref<Tax>> {
+pub fn vat_tax_ref(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Ref<Tax>> {
     Ok(Ref::new(
         ctx.require_catalog_by_code(Tax::CODE, Tax::VAT.code())?.id,
     ))
@@ -80,7 +81,7 @@ pub fn vat_tax_ref(ctx: &dyn engine::BoundedReads) -> Result<Ref<Tax>> {
 /// The organization of a tax document is a VAT payer on its date (a tax document is drawn up by
 /// a payer only).
 pub(super) fn check_vat_payer(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     errors: &mut Vec<FieldError>,
@@ -103,7 +104,7 @@ pub(super) fn check_vat_payer(
 /// implicit I1): the generic check reports the field first, and these texts are then dropped. This
 /// check stays so that posting is correct whatever the client sends.
 pub(super) fn check_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     contract: Option<Ref<Contract>>,
     counterparty: Option<Ref<Counterparty>>,
@@ -116,7 +117,7 @@ pub(super) fn check_contract(
     // Every tax document has the same keys for the deal party and the contract.
     let field = TaxInvoiceHeader::F.contract;
     if item.data.read(ContractData::F.counterparty)? != Some(cp) {
-        errors.push(field.error(engine::choice::fill_placeholder(
+        errors.push(field.error(module_sdk_ledger::choice::fill_placeholder(
             "Договір «{value}» укладено з іншим контрагентом",
             "value",
             &item.name,
@@ -131,17 +132,30 @@ pub(super) fn check_contract(
     Ok(())
 }
 
+/// Whether `doc` is posted already. An earlier version of the program may have posted what is refused
+/// now, so such a document is posted and saved again, and only a new posting is refused. The checks
+/// of a posting read the version being saved, so a change of a posted document is not refused
+/// either.
+pub(super) fn already_posted(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<bool> {
+    Ok(ctx
+        .document_opt(&doc.id)?
+        .is_some_and(|stored| stored.is_posted()))
+}
+
 /// Reads as a draft (`ctx.load_draft`) a tax document of this module that a reference names (the
 /// tax invoice an adjustment corrects). `None` if it is not in the database or has another type;
 /// the check of the reference reports it.
 pub(super) fn draft_of_ref<K: TypedDocument>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     r: Ref<K>,
 ) -> Result<Option<DocDraft<K>>> {
     Ok(ctx
         .document_opt(&r.id())?
         .filter(|d| d.doc_type == K::CODE)
-        .map(|d| draft_in::<K>(d, &engine::typed::Currencies::of(ctx))))
+        .map(|d| draft_in::<K>(d, &module_sdk_ledger::typed::Currencies::of(ctx))))
 }
 
 /// The contract key from the header of a document of this module (by its own field `counterparty`).
@@ -155,13 +169,13 @@ pub fn contract_key(doc: &Document) -> Result<ContractKey> {
 /// The contract key of a document of any module (a purchase, a return or a payment «на підставі»
 /// which a tax document is drawn up): its deal party, found by the role of the field
 /// (`party(…, settles)`), not by this module's literal field `counterparty`.
-pub fn deal_key(app: &engine::App, doc: &Document) -> Result<ContractKey> {
+pub fn deal_key(app: &module_sdk_ledger::App, doc: &Document) -> Result<ContractKey> {
     Ok(ContractKey {
-        counterparty: engine::document::party::deal_party_id(app, doc)?,
+        counterparty: module_sdk_ledger::document::party::deal_party_id(app, doc)?,
         // The contract of the deal is under the same key in every type with a deal (`DealView`).
         contract: doc
             .header
-            .read(engine::cash::DealView::F.contract)?
+            .read(module_sdk_ledger::cash::DealView::F.contract)?
             .map(|c| c.id()),
     })
 }
@@ -171,12 +185,15 @@ pub(super) fn invoice_content(label: &str, doc: &Document) -> String {
 }
 
 /// ЄРПН state shown with an issued document (`extra.erpn`): status, deadline, penalty.
-pub(super) fn erpn_extra(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Value>> {
+pub(super) fn erpn_extra(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Value>> {
     if doc.version == 0 {
         return Ok(None);
     }
-    let line =
-        crate::invoices::registers::erpn::simulator::status_line(ctx, doc, ctx.app().today())?;
+    // now: the state of the registration in ЄРПН and the days left, as the user sees them today
+    let line = status_lines::status_line(ctx, doc, ctx.app().today())?;
     Ok(Some(json!({"erpn": {
         "status": line.status,
         "statusLabel": line.status_label,
@@ -195,16 +212,22 @@ pub(super) fn erpn_extra(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resu
 
 /// The currency code of a contract (`UAH` if it is not set, or if the contract or its currency no
 /// longer exists), from the core service «Валюта».
-pub fn contract_currency(ctx: &dyn engine::BoundedReads, contract: Option<Id>) -> Result<String> {
+pub fn contract_currency(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    contract: Option<Id>,
+) -> Result<String> {
     Ok(match contract {
-        Some(c) => engine::fx::foreign_currency(ctx, &c)?,
+        Some(c) => module_sdk_ledger::fx::foreign_currency(ctx, &c)?,
         None => None,
     }
-    .unwrap_or_else(|| engine::fx::UAH.to_string()))
+    .unwrap_or_else(|| module_sdk_ledger::fx::UAH.to_string()))
 }
 
 /// The currency of a document's contract ([`currency_of_contract`]).
-pub fn contract_currency_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Currency> {
+pub fn contract_currency_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Currency> {
     currency_of_contract(ctx, contract_key(doc)?.contract)
 }
 
@@ -212,7 +235,7 @@ pub fn contract_currency_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> R
 /// ([`contract_currency`]). A stored currency code that is not three Latin letters is an error, not
 /// the hryvnia: otherwise the amounts of the contract would be read in another currency.
 pub fn currency_of_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     contract: Option<Id>,
 ) -> Result<Currency> {
     let code = contract_currency(ctx, contract)?;
@@ -222,7 +245,11 @@ pub fn currency_of_contract(
 /// The NBU rate of a currency on a date, used to convert an amount in that currency into hryvnias
 /// ([`FxRate::convert`]; the rate of the hryvnia is 1). It is the rate the core reads
 /// (`ReadCtx::rate`), with the same error «Курс валюти … не встановлено».
-pub fn fx_rate(ctx: &dyn engine::BoundedReads, currency: Currency, date: Date) -> Result<FxRate> {
+pub fn fx_rate(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    currency: Currency,
+    date: Date,
+) -> Result<FxRate> {
     if currency.is_uah() {
         return Ok(FxRate::uah());
     }
@@ -256,9 +283,7 @@ impl Registered {
         for doc in docs {
             let own = doc
                 .header
-                .read(IncomingTaxInvoiceHeader::F.supplier_number)?
-                // saturate: a draft without the number of the supplier has the number of none
-                .unwrap_or_default();
+                .read_or_default(IncomingTaxInvoiceHeader::F.supplier_number)?;
             if let Some(same) = InvoiceNumber::compare(&own, number) {
                 let other_sum = doc.totals.read(InvoiceTotals::F.total)? != total;
                 found.push((
@@ -280,7 +305,7 @@ impl Registered {
 /// Another non-deleted document of `doc_type` of the organization with the same supplier,
 /// supplier's number and date (a tax invoice or adjustment registered twice).
 pub(super) fn supplier_duplicate(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc_type: &str,
     doc: &Document,
     counterparty: &Id,
@@ -330,7 +355,7 @@ pub(super) fn duplicate_error(
 /// ЄРПН entered twice; the number is not one the register can have (п. 6 Порядку № 1307: digits
 /// only, no zero in front).
 pub(super) fn number_notices(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     what: &str,
     out: &mut DocChecks,
@@ -378,7 +403,7 @@ pub(super) fn number_notices(
 /// Adjustments (non-deleted, any status) referring to a tax invoice, except `exclude`: issued
 /// adjustments of an issued invoice, registered incoming adjustments of an incoming invoice.
 pub fn adjustments_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     invoice: &Id,
     exclude: Option<&AnyDocRef>,
 ) -> Result<Vec<Document>> {
@@ -395,16 +420,27 @@ pub fn adjustments_of(
 /// Gross amount of a tax invoice still open for decreasing adjustments:
 /// invoice total + increases − decreases of the other adjustments.
 pub fn open_amount(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     invoice: &Document,
     exclude: Option<&AnyDocRef>,
 ) -> Result<Amount> {
+    let without: Vec<Id> = exclude.iter().map(|e| e.id()).collect();
+    open_amount_without(ctx, invoice, &without)
+}
+
+/// [`open_amount`] as if the adjustments `without` did not exist.
+pub(super) fn open_amount_without(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    invoice: &Document,
+    without: &[Id],
+) -> Result<Amount> {
     let t = InvoiceTotals::F;
-    // saturate: a blank total of a draft is zero, as the form shows it
-    let mut open = invoice.totals.read(t.total)?.unwrap_or_default();
-    for adj in adjustments_of(ctx, &invoice.id, exclude)? {
-        // saturate: a blank total of an adjustment is zero, as the form shows it
-        let total = adj.totals.read(t.total)?.unwrap_or_default();
+    let mut open = invoice.totals.read_or_default(t.total)?;
+    for adj in adjustments_of(ctx, &invoice.id, None)? {
+        if without.contains(&adj.id) {
+            continue;
+        }
+        let total = adj.totals.read_or_default(t.total)?;
         // Issued and incoming adjustments have the same kinds. The totals of a change of the
         // nomenclature are signed (20 % → 7 %: 6 000,00 out, 6 000,00 in, so 0,00 with VAT).
         if matches!(

@@ -166,6 +166,20 @@ void main() {
       ]);
     });
 
+    testWidgets('the rule changes from the date the list is opened on', (
+      tester,
+    ) async {
+      final (_, page) = await _open(
+        tester,
+        analyticsRpc(),
+        location: '${AnalyticsPage.route}?tab=rules',
+      );
+      await page.date.commitText('01.02.2026');
+      await page.focusRow('Напрям бізнесу');
+      final dialog = await page.change();
+      expect(dialog.validFrom.text, '01.02.2026');
+    });
+
     testWidgets('F2: the rule of the type under the cursor from a date; the '
         'save writes the edition with the other rules in force then', (
       tester,

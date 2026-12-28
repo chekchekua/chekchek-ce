@@ -20,12 +20,16 @@
 //! enterprise, the content and the amount of the operation, the positions and names of the
 //! responsible persons, their signatures.
 
-use engine::closing::document::{MONTH_CLOSING, MonthClosingHeader};
-use engine::closing::journal;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::closing::document::{MONTH_CLOSING, MonthClosingHeader};
+use module_sdk_ledger::closing::journal;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::payroll::closing::payroll_vacation_reserve::{
     INVENTORY_TABLE, RESERVE_ACCOUNT, STEP_CODE,
@@ -61,6 +65,13 @@ fn stored_table(ctx: &PrintCtx<'_>, doc: &Document, period: Period) -> Result<Di
                 period.label_ua()
             ))
         })
+}
+
+/// The total of the stored table in the column `key`.
+fn total_of<'t>(t: &'t DiagnosticTable, key: &str) -> &'t str {
+    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
+    // checked when posted)
+    t.totals.get(key).map(String::as_str).unwrap_or("")
 }
 
 /// A cell of the stored table in the column `key`.
@@ -117,68 +128,8 @@ pub fn act_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
     let stored = stored_table(ctx, doc, period)?;
     let on = period.last_day();
 
-    let mut t = Table::new(vec![
-        Col::center("№"),
-        Col::text("Працівник, табельний номер", 5),
-        Col::center("Рахунок витрат"),
-        Col::number("Основна, дн."),
-        Col::number("Додаткові, дн."),
-        Col::number("На дітей, дн."),
-        Col::number("Разом, дн."),
-        Col::text("Робочі роки (залишок днів)", 7),
-        Col::text("Розрахунковий період", 4),
-        Col::number("Заробіток, грн"),
-        Col::number("Календ. дні"),
-        Col::number("Середньоденна, грн"),
-        Col::number("Оплата днів, грн"),
-        Col::number("ЄСВ, %"),
-        Col::number("ЄСВ, грн"),
-        Col::number("Забезпечення, грн"),
-    ])
-    .size(70);
-    for (i, row) in stored.rows.iter().enumerate() {
-        let c = |k: &str| cell(&stored, row, k);
-        t.row(vec![
-            (i + 1).to_string(),
-            format!("{} ({})", c("employee"), c("tabNumber")),
-            c("account").to_string(),
-            days(c("annual")),
-            days(c("additional")),
-            days(c("children")),
-            days(c("days")),
-            c("years").to_string(),
-            c("period").to_string(),
-            money(c("earnings")),
-            days(c("calendarDays")),
-            exact(c("daily")),
-            money(c("pay")),
-            rate(c("esvRate")),
-            money(c("esv")),
-            money(c("need")),
-        ]);
-    }
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
-    let total = |k: &str| stored.totals.get(k).map(String::as_str).unwrap_or("");
-    t.bold_row(vec![
-        String::new(),
-        "Разом".to_string(),
-        String::new(),
-        days(total("annual")),
-        days(total("additional")),
-        days(total("children")),
-        days(total("days")),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        money(total("pay")),
-        String::new(),
-        money(total("esv")),
-        money(total("need")),
-    ]);
-    t.fit_width(data::LANDSCAPE_WIDTH_MM);
+    let t = days_table(&stored);
+    let total = |k: &str| total_of(&stored, k);
     // saturate: print: a missing or unreadable value prints as a blank cell (the document was
     // checked when posted)
     let need: Amount = total("need").parse().unwrap_or(Amount::ZERO);
@@ -194,22 +145,7 @@ pub fn act_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
     };
     let correction: Amount = entries.iter().map(|e| e.entry.amount).sum();
     let balance = need - correction;
-    let mut posted = Table::new(vec![
-        Col::text("Дебет", 2),
-        Col::text("Кредит", 2),
-        Col::number("Сума, грн"),
-        Col::text("Зміст операції", 5),
-    ]);
-    for e in &entries {
-        posted.row(vec![
-            e.entry.dr.to_string(),
-            e.entry.cr.to_string(),
-            format::amount(e.entry.amount),
-            e.entry.content.clone(),
-        ]);
-    }
-    posted.fit_width(data::LANDSCAPE_WIDTH_MM);
-
+    let posted = posted_table(&entries);
     let mut frame = data::document_frame(ctx, doc, TITLE);
     frame["landscape"] = json!(true);
     Ok(json!({
@@ -237,15 +173,104 @@ pub fn act_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
         "posted": if entries.is_empty() { Value::Null } else { posted.to_json() },
         "needWords": words::words_uah(need),
         "commission": [
-            data::signature("Голова комісії", "", &engine::kernel::SignatoryName::BLANK),
-            data::signature("Член комісії", "", &engine::kernel::SignatoryName::BLANK),
-            data::signature("Член комісії", "", &engine::kernel::SignatoryName::BLANK),
+            data::signature("Голова комісії", "", &SignatoryName::BLANK),
+            data::signature("Член комісії", "", &SignatoryName::BLANK),
+            data::signature("Член комісії", "", &SignatoryName::BLANK),
         ],
         "checked": [
-            data::signature("Розрахунки перевірив", "Головний бухгалтер", &org.accountant_name),
+            data::accountant_signature("Розрахунки перевірив", &org),
         ],
         "protocol": "Результати інвентаризації відображаються в обліку на підставі протоколу інвентаризаційної комісії № ________ від «____» ______________ 20____ р., затвердженого керівником (Положення № 879, розд. IV п. 1–3).",
     }))
+}
+
+/// The days and the reserve by employee with the totals.
+fn days_table(stored: &DiagnosticTable) -> Table {
+    let mut t = Table::new(vec![
+        Col::center("№"),
+        Col::text("Працівник, табельний номер", 5),
+        Col::center("Рахунок витрат"),
+        Col::number("Основна, дн."),
+        Col::number("Додаткові, дн."),
+        Col::number("На дітей, дн."),
+        Col::number("Разом, дн."),
+        Col::text("Робочі роки (залишок днів)", 7),
+        Col::text("Розрахунковий період", 4),
+        Col::number("Заробіток, грн"),
+        Col::number("Календ. дні"),
+        Col::number("Середньоденна, грн"),
+        Col::number("Оплата днів, грн"),
+        Col::number("ЄСВ, %"),
+        Col::number("ЄСВ, грн"),
+        Col::number("Забезпечення, грн"),
+    ])
+    .size(70);
+
+    for (i, row) in stored.rows.iter().enumerate() {
+        let c = |k: &str| cell(stored, row, k);
+        t.row(vec![
+            (i + 1).to_string(),
+            format!("{} ({})", c("employee"), c("tabNumber")),
+            c("account").to_string(),
+            days(c("annual")),
+            days(c("additional")),
+            days(c("children")),
+            days(c("days")),
+            c("years").to_string(),
+            c("period").to_string(),
+            money(c("earnings")),
+            days(c("calendarDays")),
+            exact(c("daily")),
+            money(c("pay")),
+            rate(c("esvRate")),
+            money(c("esv")),
+            money(c("need")),
+        ]);
+    }
+    let total = |k: &str| total_of(stored, k);
+
+    t.bold_row(vec![
+        String::new(),
+        "Разом".to_string(),
+        String::new(),
+        days(total("annual")),
+        days(total("additional")),
+        days(total("children")),
+        days(total("days")),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        money(total("pay")),
+        String::new(),
+        money(total("esv")),
+        money(total("need")),
+    ]);
+
+    t.fit_width(data::LANDSCAPE_WIDTH_MM);
+    t
+}
+
+/// The entries of the correction.
+fn posted_table(entries: &[StoredGlEntry]) -> Table {
+    let mut posted = Table::new(vec![
+        Col::text("Дебет", 2),
+        Col::text("Кредит", 2),
+        Col::number("Сума, грн"),
+        Col::text("Зміст операції", 5),
+    ]);
+    for e in entries {
+        posted.row(vec![
+            e.entry.dr.to_string(),
+            e.entry.cr.to_string(),
+            format::amount(e.entry.amount),
+            e.entry.content.clone(),
+        ]);
+    }
+    posted.fit_width(data::LANDSCAPE_WIDTH_MM);
+
+    posted
 }
 
 impl PrintForm for ReserveInventoryAct {

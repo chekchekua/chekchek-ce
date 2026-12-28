@@ -220,7 +220,7 @@ impl Query for ReviewCheckList {
                     .collect(),
                 thresholds: Vec::new(),
                 not_applicable: None,
-                tests: Vec::new(),
+                tests: m.tests.iter().map(ToString::to_string).collect(),
             });
         }
         Ok(ReviewCheckListOutput { checks })

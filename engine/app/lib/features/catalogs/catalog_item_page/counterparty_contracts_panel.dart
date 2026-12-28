@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/models/catalog_codes.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/reload_on_changes.dart';
@@ -16,12 +17,8 @@ import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/catalog_columns.dart';
 import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../../core/ui/actions/push_page.dart';
-
-/// Catalog types of the counterparty card's «Договори» panel.
-const counterpartyCatalog = 'counterparty';
-const contractCatalog = 'contract';
 
 /// The field of a contract that names its counterparty: the owner of the
 /// subordinate catalog (`CatalogTypeMeta.owner`).

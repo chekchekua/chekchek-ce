@@ -11,17 +11,21 @@
 //! characteristics, the conclusion, and the signatures of the commission, of those who handed over
 //! and accepted the objects and of the chief accountant.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Align, Col, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::asset_improvement::{ImprovementHeader, ImprovementTables};
 use crate::documents::{IMPROVEMENT, improvement_kind_label};
 use crate::print::common::{
     ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, approve, commission_signatures,
-    expect_document, form_ref, number_or_blank,
+    expect_document, form_ref, number_or_blank, printed,
 };
 
 /// The data of the form (`oz2.typ`).
@@ -30,7 +34,7 @@ use crate::print::common::{
 struct Oz2Data {
     frame: Value,
     form_ref: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     number: String,
     date: String,
@@ -62,6 +66,58 @@ const LABEL: &str = "Акт приймання-здавання модерніз
 /// (ОЗ-2).
 pub struct Oz2;
 
+/// The table of the improved assets, their number and the cost of the works in total.
+fn objects_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<(Table, usize, Amount)> {
+    let mut objects = Table::new(vec![
+        Col::fixed("№ з/п", 10, Align::Center),
+        Col::text("Найменування об'єкта", 1),
+        Col::fixed("Інвентарний номер", 20, Align::Center),
+        Col::fixed("Рахунок, субрахунок", 18, Align::Center),
+        Col::fixed("Первісна вартість до поліпшення, грн", 25, Align::Right),
+        Col::fixed("Вартість робіт (поліпшення), грн", 25, Align::Right),
+        Col::fixed("Первісна вартість після поліпшення, грн", 25, Align::Right),
+    ])
+    .size(75)
+    .numbers();
+    let (mut before, mut amount, mut after) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
+    let rows = doc.table_draft(ImprovementTables::F.assets).strict()?;
+    for (i, row) in rows.into_iter().enumerate() {
+        let Some(asset) = row.asset else {
+            continue;
+        };
+        let obj = Obj::load(ctx, &asset.id())?;
+        let (b, a, c) = (
+            printed(row.cost_before),
+            printed(row.amount),
+            printed(row.cost_after),
+        );
+        before += b;
+        amount += a;
+        after += c;
+        objects.row(vec![
+            (i + 1).to_string(),
+            obj.name,
+            obj.inventory,
+            obj.account,
+            format::amount(b),
+            format::amount(a),
+            format::amount(c),
+        ]);
+    }
+    let count = objects.rows.len();
+    objects.bold_row(vec![
+        String::new(),
+        "Разом".to_string(),
+        String::new(),
+        String::new(),
+        format::amount(before),
+        format::amount(amount),
+        format::amount(after),
+    ]);
+    objects.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok((objects, count, amount))
+}
+
 impl PrintForm for Oz2 {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(OZ2, LABEL)
@@ -72,56 +128,7 @@ impl PrintForm for Oz2 {
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, LABEL)?;
         let org = ctx.organization(&doc.org, doc.date)?;
-        let mut objects = Table::new(vec![
-            Col::fixed("№ з/п", 10, Align::Center),
-            Col::text("Найменування об'єкта", 1),
-            Col::fixed("Інвентарний номер", 20, Align::Center),
-            Col::fixed("Рахунок, субрахунок", 18, Align::Center),
-            Col::fixed("Первісна вартість до поліпшення, грн", 25, Align::Right),
-            Col::fixed("Вартість робіт (поліпшення), грн", 25, Align::Right),
-            Col::fixed("Первісна вартість після поліпшення, грн", 25, Align::Right),
-        ])
-        .size(75)
-        .numbers();
-        let (mut before, mut amount, mut after) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
-        let rows = doc.table_draft(ImprovementTables::F.assets).strict()?;
-        for (i, row) in rows.into_iter().enumerate() {
-            let Some(asset) = row.asset else {
-                continue;
-            };
-            let obj = Obj::load(ctx, &asset.id())?;
-            let (b, a, c) = (
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                row.cost_before.unwrap_or(Amount::ZERO),
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                row.amount.unwrap_or(Amount::ZERO),
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                row.cost_after.unwrap_or(Amount::ZERO),
-            );
-            before += b;
-            amount += a;
-            after += c;
-            objects.row(vec![
-                (i + 1).to_string(),
-                obj.name,
-                obj.inventory,
-                obj.account,
-                format::amount(b),
-                format::amount(a),
-                format::amount(c),
-            ]);
-        }
-        let count = objects.rows.len();
-        objects.bold_row(vec![
-            String::new(),
-            "Разом".to_string(),
-            String::new(),
-            String::new(),
-            format::amount(before),
-            format::amount(amount),
-            format::amount(after),
-        ]);
-        objects.fit_width(data::PORTRAIT_WIDTH_MM);
+        let (objects, count, amount) = objects_table(ctx, doc)?;
         let h = ImprovementHeader::read_draft(&doc.header).strict()?;
         let kind = improvement_kind_label(h.kind);
         let date = format::date(doc.date);
@@ -155,17 +162,11 @@ impl PrintForm for Oz2 {
             ),
             commission: commission_signatures(),
             handover: [
-                Signature::new("Об'єкти здав", "", &engine::kernel::SignatoryName::BLANK).to_json(),
-                Signature::new("Об'єкти прийняв", "", &engine::kernel::SignatoryName::BLANK)
-                    .to_json(),
+                Signature::new("Об'єкти здав", "", &SignatoryName::BLANK).to_json(),
+                Signature::new("Об'єкти прийняв", "", &SignatoryName::BLANK).to_json(),
             ],
             accounting_note: "Відмітка бухгалтерії: зміни первісної вартості внесено до інвентарних карток.",
-            chief_accountant: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            chief_accountant: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

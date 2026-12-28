@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::livr::{component, finalize};
 use crate::meta::{
-    CatalogTypeMeta, DocumentTypeMeta, EnumSource, FieldKind, FieldMeta, FieldSemantic, RefKind,
-    ReportMeta, TableMeta,
+    CatalogTypeMeta, DocumentTypeMeta, EnumSource, FieldConstraints, FieldKind, FieldMeta,
+    FieldSemantic, RefKind, ReportMeta, TableMeta,
 };
 
 /// The method that lists the registers and their dimensions (`x-valuesFrom` of a register field).
@@ -68,6 +68,75 @@ pub enum Purpose {
 /// The JSON Schema of the value of one field.
 pub fn field(f: &FieldMeta) -> Value {
     let mut m = Map::new();
+    let mut value = value_schema(f, &mut m);
+    if let Some(c) = &f.constraints {
+        put_constraints(&mut value, c, f.kind == FieldKind::Int);
+    }
+    let value = if f.multiple {
+        let mut list = Map::new();
+        list.insert("type".into(), json!("array"));
+        list.insert("items".into(), Value::Object(finalize(value)));
+        list
+    } else {
+        value
+    };
+    for (k, v) in nullable(value) {
+        m.insert(k, v);
+    }
+    m.insert("title".into(), json!(f.label));
+    if let Some(h) = f.hint.as_ref().filter(|h| !h.is_empty()) {
+        m.insert("description".into(), json!(h));
+    }
+    if let Some(d) = f.default.as_ref().filter(|d| !d.is_null()) {
+        m.insert("default".into(), d.clone());
+    }
+    if f.read_only || f.computed {
+        m.insert("readOnly".into(), json!(true));
+    }
+    if f.computed {
+        m.put(Ext::Computed, json!(true));
+    }
+    if f.hidden || f.service {
+        m.put(Ext::Hidden, json!(true));
+    }
+    match f.semantic {
+        Some(FieldSemantic::Email) => {
+            m.insert("format".into(), json!("email"));
+        }
+        Some(FieldSemantic::Url) => {
+            m.insert("format".into(), json!("uri"));
+        }
+        Some(s) => {
+            m.put(Ext::Semantic, json!(s));
+        }
+        None => {}
+    }
+    for (key, cond) in [
+        (
+            Ext::RequiredWhen.key(),
+            f.required_when.as_ref().map(serde_json::to_value),
+        ),
+        (
+            Ext::ReadOnlyWhen.key(),
+            f.read_only_when.as_ref().map(serde_json::to_value),
+        ),
+        (
+            Ext::VisibleWhen.key(),
+            f.visible_when.as_ref().map(serde_json::to_value),
+        ),
+    ] {
+        if let Some(Ok(v)) = cond {
+            m.insert(key.into(), v);
+        }
+    }
+    if f.choice.iter().any(|c| !c.implicit) {
+        m.put(Ext::Choice, json!(true));
+    }
+    Value::Object(finalize(m))
+}
+
+/// The schema of the value of a field by its kind; `m` gets what the kind says of the field itself.
+fn value_schema(f: &FieldMeta, m: &mut Map<String, Value>) -> Map<String, Value> {
     let mut value = Map::new();
     match f.kind {
         FieldKind::String => {
@@ -132,120 +201,67 @@ pub fn field(f: &FieldMeta) -> Value {
             }
         }
         FieldKind::Enum => {
-            value.insert("type".into(), json!("string"));
-            if let Some(values) = f.enum_values.as_ref().filter(|v| !v.is_empty()) {
-                value.insert(
-                    "enum".into(),
-                    values.iter().map(|v| json!(v.value)).collect(),
-                );
-                let labels: Map<String, Value> = values
-                    .iter()
-                    .map(|v| (v.value.clone(), json!(v.label)))
-                    .collect();
-                m.put(Ext::EnumLabels, Value::Object(labels));
+            value = enumeration_schema(f, m);
+        }
+    }
+    value
+}
+
+fn enumeration_schema(f: &FieldMeta, m: &mut Map<String, Value>) -> Map<String, Value> {
+    let mut value = Map::new();
+    value.insert("type".into(), json!("string"));
+    if let Some(values) = f.enum_values.as_ref().filter(|v| !v.is_empty()) {
+        value.insert(
+            "enum".into(),
+            values.iter().map(|v| json!(v.value)).collect(),
+        );
+        let labels: Map<String, Value> = values
+            .iter()
+            .map(|v| (v.value.clone(), json!(v.label)))
+            .collect();
+        m.put(Ext::EnumLabels, Value::Object(labels));
+    }
+    // The values come from the model: its method and, for a dimension, the field of its
+    // register (`x-valuesFrom`, the only key that means «the values come from elsewhere»).
+    match f.enum_source {
+        Some(EnumSource::Registers) => {
+            m.put(Ext::ValuesFrom, json!({"method": REGISTERS_METHOD}));
+        }
+        Some(EnumSource::RegisterDims) => {
+            let mut from = json!({"method": REGISTERS_METHOD});
+            if let Some(register) = &f.dim_of {
+                from["dependsOn"] = json!(register);
             }
-            // The values come from the model: its method and, for a dimension, the field of its
-            // register (`x-valuesFrom`, the only key that means «the values come from elsewhere»).
-            match f.enum_source {
-                Some(EnumSource::Registers) => {
-                    m.put(Ext::ValuesFrom, json!({"method": REGISTERS_METHOD}));
-                }
-                Some(EnumSource::RegisterDims) => {
-                    let mut from = json!({"method": REGISTERS_METHOD});
-                    if let Some(register) = &f.dim_of {
-                        from["dependsOn"] = json!(register);
-                    }
-                    m.put(Ext::ValuesFrom, from);
-                }
-                None => {}
-            }
-        }
-    }
-    if let Some(c) = &f.constraints {
-        if let Some(n) = c.max_length {
-            value.insert("maxLength".into(), json!(n));
-        }
-        if let Some(p) = &c.pattern {
-            value.insert("pattern".into(), json!(p));
-        }
-        let integer = f.kind == FieldKind::Int;
-        for (key, ext, bound) in [
-            ("minimum", Ext::Minimum, c.min),
-            ("maximum", Ext::Maximum, c.max),
-        ] {
-            if let Some(n) = bound {
-                // JSON Schema cannot express a bound on a decimal string
-                let key = if integer { key } else { ext.key() };
-                value.insert(key.to_string(), json!(n));
-            }
-        }
-        // The maximum is a program setting (given by its code), so its value depends on the
-        // database.
-        if let Some(code) = &c.max_setting {
-            value.put(Ext::MaximumSetting, json!(code));
-        }
-    }
-    let value = if f.multiple {
-        let mut list = Map::new();
-        list.insert("type".into(), json!("array"));
-        list.insert("items".into(), Value::Object(finalize(value)));
-        list
-    } else {
-        value
-    };
-    for (k, v) in nullable(value) {
-        m.insert(k, v);
-    }
-    m.insert("title".into(), json!(f.label));
-    if let Some(h) = f.hint.as_ref().filter(|h| !h.is_empty()) {
-        m.insert("description".into(), json!(h));
-    }
-    if let Some(d) = f.default.as_ref().filter(|d| !d.is_null()) {
-        m.insert("default".into(), d.clone());
-    }
-    if f.read_only || f.computed {
-        m.insert("readOnly".into(), json!(true));
-    }
-    if f.computed {
-        m.put(Ext::Computed, json!(true));
-    }
-    if f.hidden || f.service {
-        m.put(Ext::Hidden, json!(true));
-    }
-    match f.semantic {
-        Some(FieldSemantic::Email) => {
-            m.insert("format".into(), json!("email"));
-        }
-        Some(FieldSemantic::Url) => {
-            m.insert("format".into(), json!("uri"));
-        }
-        Some(s) => {
-            m.put(Ext::Semantic, json!(s));
+            m.put(Ext::ValuesFrom, from);
         }
         None => {}
     }
-    for (key, cond) in [
-        (
-            Ext::RequiredWhen.key(),
-            f.required_when.as_ref().map(serde_json::to_value),
-        ),
-        (
-            Ext::ReadOnlyWhen.key(),
-            f.read_only_when.as_ref().map(serde_json::to_value),
-        ),
-        (
-            Ext::VisibleWhen.key(),
-            f.visible_when.as_ref().map(serde_json::to_value),
-        ),
+    value
+}
+
+/// Adds the constraints of a field to the schema of its value.
+fn put_constraints(value: &mut Map<String, Value>, c: &FieldConstraints, integer: bool) {
+    if let Some(n) = c.max_length {
+        value.insert("maxLength".into(), json!(n));
+    }
+    if let Some(p) = &c.pattern {
+        value.insert("pattern".into(), json!(p));
+    }
+    for (key, ext, bound) in [
+        ("minimum", Ext::Minimum, c.min),
+        ("maximum", Ext::Maximum, c.max),
     ] {
-        if let Some(Ok(v)) = cond {
-            m.insert(key.into(), v);
+        if let Some(n) = bound {
+            // JSON Schema cannot express a bound on a decimal string
+            let key = if integer { key } else { ext.key() };
+            value.insert(key.to_string(), json!(n));
         }
     }
-    if f.choice.iter().any(|c| !c.implicit) {
-        m.put(Ext::Choice, json!(true));
+    // The maximum is a program setting (given by its code), so its value depends on the
+    // database.
+    if let Some(code) = &c.max_setting {
+        value.put(Ext::MaximumSetting, json!(code));
     }
-    Value::Object(finalize(m))
 }
 
 /// `null` means an empty field, as in LIVR (`doc.new` drafts contain it): a typed value gets

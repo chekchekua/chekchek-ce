@@ -32,17 +32,22 @@
 //! single tax have no default, because in Kyiv they are credited to the budget of the payer's
 //! district.
 
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::cash::treasury;
+use module_sdk_ledger::core_catalogs::IncomeTaxBudget;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use super::model::BankPaymentOp;
 use crate::documents::money_common::model::BankRequisites;
 use crate::model::ops::Op;
 use crate::rules::notices::CashNotice;
 use chrono::{Datelike, NaiveDate};
-use engine::calendar::{FilingPeriod, NormCalendar};
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::Period;
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar};
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 /// МФО of the State Treasury of Ukraine (the payee's payment service provider of budget
 /// accounts).
@@ -62,14 +67,15 @@ pub const PAYMENT_KIND: &str = "101";
 /// not paid in time), and ЄСВ paid late is an arrear (Закон № 2464-VI ст. 1 п. 6 «недоїмка»).
 pub const DEBT_PAYMENT_KIND: &str = "140";
 
-/// Payee details of a tax (the type used by the `engine::ports::BudgetPayee` extension point).
-pub use engine::ports::TaxPayee;
+/// Payee details of a tax (the type used by the `module_sdk_ledger::ports::BudgetPayee` extension
+/// point).
+pub use module_sdk_ledger::ports::TaxPayee;
 
 /// The payee details of a tax item, if all three are filled in; a malformed stored value is
 /// reported as an error on its field.
 pub fn tax_payee(tax: &CatalogItem) -> Result<Option<TaxPayee>> {
     let card = tax
-        .data_draft::<engine::core_catalogs::TaxData>()
+        .data_draft::<module_sdk_ledger::core_catalogs::TaxData>()
         .strict()?;
     // saturate: an unfilled detail is blank, and then there is no payee (all three are required
     // below)
@@ -84,55 +90,57 @@ pub fn tax_payee(tax: &CatalogItem) -> Result<Option<TaxPayee>> {
 
 /// The payee details of a tax item for a payment on `date`. They are those of the card, except that
 /// a м. Київ Treasury account that changes by dates (the military levy,
-/// `engine::accounting::cash::treasury`) is replaced by the account with the same code in use on
+/// `module_sdk_ledger::cash::treasury`) is replaced by the account with the same code in use on
 /// that date. The card keeps one of them: a payment of 20.11.2026 goes to the account of
 /// 01.07–31.12.2026, one of 20.01.2027 to the regular account.
 pub fn tax_payee_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     tax: &CatalogItem,
     date: NaiveDate,
 ) -> Result<Option<TaxPayee>> {
     let Some(p) = tax_payee(tax)? else {
         return Ok(None);
     };
-    let accounts = engine::accounting::cash::treasury::accounts(ctx)?;
-    Ok(Some(
-        match engine::accounting::cash::treasury::on_date(&accounts, &p.iban, date) {
-            Some(a) => TaxPayee { iban: a.iban, ..p },
-            None => p,
-        },
-    ))
+    let accounts = treasury::accounts(ctx)?;
+    Ok(Some(match treasury::on_date(&accounts, &p.iban, date) {
+        Some(a) => TaxPayee { iban: a.iban, ..p },
+        None => p,
+    }))
 }
 
 /// The payee's payment service provider for an IBAN: the Treasury for its МФО, otherwise a bank
 /// from the set of banks; an empty string if it is unknown.
-pub fn bank_of_iban(banks: &engine::core_catalogs::bank::BankNames, iban: &str) -> String {
+pub fn bank_of_iban(
+    banks: &module_sdk_ledger::core_catalogs::bank::BankNames,
+    iban: &str,
+) -> String {
     // The set of banks keyed by МФО includes the Treasury (899998).
     banks.of_iban(iban)
 }
 
-/// Taxes withheld from or charged on wages: the PDFO, the military levy and the ESV (one
-/// rule for the three).
-pub const WAGE_TAXES: &[&str] = &["pdfo", "military_levy", "esv"];
+/// Taxes withheld from or charged on the income the payroll pays: the PDFO by its cards (wages, a
+/// fee under a civil law contract, the specialists of a Дія Сіті resident), the military levy and
+/// the ESV.
+pub const WAGE_TAXES: &[&str] = &["pdfo", "pdfo_other", "pdfo_diia", "military_levy", "esv"];
 
-/// Taxes withheld from dividends paid to an individual: the PDFO and the military levy (ПКУ пп.
-/// 170.5.4, п. 16¹ підрозд. 10 розд. XX пп. 1.3). The ESV is not charged on dividends (Закон
-/// № 2464-VI, ст. 7 ч. 1: its base is wages and fees).
-pub const DIVIDEND_TAXES: &[&str] = &["pdfo", "military_levy"];
+/// Taxes withheld from dividends paid to an individual: the PDFO of the income other than wages
+/// and the military levy (ПКУ пп. 170.5.4, п. 16¹ підрозд. 10 розд. XX пп. 1.3). The ESV is not
+/// charged on dividends (Закон № 2464-VI, ст. 7 ч. 1: its base is wages and fees).
+pub const DIVIDEND_TAXES: &[&str] = &["pdfo_other", "military_levy"];
 
 /// The income paid on the date of a tax payment that the tax is paid with (ПКУ пп. 168.1.2: the
 /// tax is paid when the income is paid).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IncomePaid {
-    /// The months of the wages paid on the date (`engine::ports::WagePayments`).
+    /// The months of the wages paid on the date (`module_sdk_ledger::ports::WagePayments`).
     pub wage_months: Vec<Period>,
     /// Dividends paid on the date to a participant the tax was withheld from
     /// ([`crate::documents::money_common::dividends::paid_with_tax_withheld`]).
     pub dividends: bool,
     /// The VAT return period the payment is for, in words: the last one that ended before the date,
-    /// as read by the core (`engine::tax_profile::vat_return_period_paid_on`). For example,
-    /// «березень 2027 р.» for a monthly payer or «I квартал 2027 р.» for a ФОП with a quarterly
-    /// period (п. 202.3 ПКУ).
+    /// as read by the core (`module_sdk_ledger::tax_profile::vat_return_period_paid_on`). For
+    /// example, «березень 2027 р.» for a monthly payer or «I квартал 2027 р.» for a ФОП with a
+    /// quarterly period (п. 202.3 ПКУ).
     pub vat_return: Option<String>,
 }
 
@@ -162,19 +170,25 @@ pub fn tax_period(tax_code: &str, date: NaiveDate, paid: &IncomePaid) -> String 
         } else {
             (date.year(), date.month() - 1)
         };
-        format!("{} {y} р.", print::format::month_name(m))
+        format!("{} {y} р.", format::month_name(m))
     };
     let dividends = paid.dividends && DIVIDEND_TAXES.contains(&tax_code);
     match tax_code {
         "profit_tax" => format!("{} рік", date.year() - 1),
         code if WAGE_TAXES.contains(&code) && (dividends || !paid.wage_months.is_empty()) => {
-            let mut months = paid.wage_months.clone();
+            // The wages paid that day are not the income of this card of the PDFO.
+            let wage_months: &[Period] = if dividends && code == Tax::PDFO_OTHER.code() {
+                &[]
+            } else {
+                &paid.wage_months
+            };
+            let mut months = wage_months.to_vec();
             if dividends && !months.contains(&Period::of(date)) {
                 months.push(Period::of(date));
                 months.sort();
             }
             let text = months_text(&months);
-            match (dividends, paid.wage_months.is_empty()) {
+            match (dividends, wage_months.is_empty()) {
                 (false, _) => text,
                 (true, true) => format!(
                     "{text} з дивідендів, виплачених {}",
@@ -201,7 +215,7 @@ fn months_text(months: &[Period]) -> String {
             "{} {} р.",
             months
                 .iter()
-                .map(|p| print::format::month_name(p.month()))
+                .map(|p| format::month_name(p.month()))
                 .collect::<Vec<_>>()
                 .join(", "),
             months[0].year()
@@ -209,7 +223,7 @@ fn months_text(months: &[Period]) -> String {
     } else {
         months
             .iter()
-            .map(|p| format!("{} {} р.", print::format::month_name(p.month()), p.year()))
+            .map(|p| format!("{} {} р.", format::month_name(p.month()), p.year()))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -240,7 +254,7 @@ pub fn single_tax_period(tax_code: &str, date: NaiveDate, group: Option<u8>) -> 
         }
         "single_tax_fop" | "military_levy_fop" if group <= 2 => Some(format!(
             "{} {} р.",
-            print::format::month_name(date.month()),
+            format::month_name(date.month()),
             date.year()
         )),
         "esv_self" => Some(last_quarter()),
@@ -256,12 +270,13 @@ fn last_quarter_end(date: NaiveDate) -> NaiveDate {
 
 /// The deadline for the period that [`single_tax_period`] names for a payment on `date`. These are
 /// the same deadlines as in the `mod-fop` tax calendar (`domain::calendar`), by the core norms as
-/// read by the production calendar `cal` ([`engine::calendar::NormCalendar`]); `None` if it is not
-/// a single tax payer's own tax:
+/// read by the production calendar `cal` ([`module_sdk_ledger::calendar::NormCalendar`]); `None` if
+/// it is not a single tax payer's own tax:
 /// * ЄП and ВЗ of the 3rd group (a legal entity too): the days of п. 57.1 after the 40th day
 ///   following the quarter (п. 295.3, пп. 49.18.2 ПКУ; пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ),
-///   by the core's shared rule [`engine::calendar::NormCalendar::declaration_deadlines`]: counted
-///   from the unmoved 40th day by default, or from the day moved by п. 49.20 with the policy option
+///   by the core's shared rule
+///   [`module_sdk_ledger::calendar::NormCalendar::declaration_deadlines`]: counted from the unmoved
+///   40th day by default, or from the day moved by п. 49.20 with the policy option
 ///   `tax.paymentDueFromMovedDeadline` (`count`); the last day is moved off a day off while абз. 13
 ///   п. 57.1 is in force;
 /// * ЄП and ВЗ of groups 1–2: paid in advance no later than the day set by the norm
@@ -273,7 +288,7 @@ pub fn single_tax_deadline(
     tax_code: &str,
     date: NaiveDate,
     group: Option<u8>,
-    count: engine::calendar::PaymentCount,
+    count: module_sdk_ledger::calendar::PaymentCount,
 ) -> Result<Option<NaiveDate>> {
     let Some(group) = group else {
         return Ok(None);
@@ -306,7 +321,7 @@ pub fn payment_kind(
     tax_code: &str,
     date: NaiveDate,
     single_group: Option<u8>,
-    count: engine::calendar::PaymentCount,
+    count: module_sdk_ledger::calendar::PaymentCount,
 ) -> Result<&'static str> {
     Ok(
         match single_tax_deadline(cal, tax_code, date, single_group, count)? {
@@ -328,7 +343,7 @@ pub fn tax_purpose(
     date: NaiveDate,
     single_group: Option<u8>,
     paid: &IncomePaid,
-    count: engine::calendar::PaymentCount,
+    count: module_sdk_ledger::calendar::PaymentCount,
 ) -> Result<String> {
     Ok(format!(
         "{};{} за {}",
@@ -339,9 +354,28 @@ pub fn tax_purpose(
     ))
 }
 
+/// The purpose of a payment of the tax of a quarter: `140;…` after its deadline, otherwise `101;…`
+/// ([`payment_kind`]).
+pub fn purpose_of_quarter(
+    tax: &CatalogItem,
+    date: NaiveDate,
+    period: &module_sdk_ledger::ports::TaxDebtPeriod,
+) -> String {
+    let kind = if date > period.due {
+        DEBT_PAYMENT_KIND
+    } else {
+        PAYMENT_KIND
+    };
+    format!(
+        "{kind};{} за {} р.",
+        tax.name,
+        kernel::TaxPeriod::quarter_of(period.quarter_end).label_ua()
+    )
+}
+
 /// The tax of a tax payment; `None` if it is not chosen or not in the catalog.
 pub(crate) fn tax_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<CatalogItem>> {
     match doc.header.read(BankPaymentOp::F.tax) {
@@ -357,7 +391,7 @@ pub(crate) fn tax_of(
 /// ([`kyiv_payee_elsewhere`]): the program does not send its taxes to the budget of Київ on its
 /// own, so the accountant enters the community's account in the card.
 pub(crate) fn own_payee(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     tax: &CatalogItem,
 ) -> Result<Option<TaxPayee>> {
@@ -372,7 +406,7 @@ pub(crate) fn own_payee(
 
 /// [`kyiv_payee_elsewhere`] for the payee on the card of `tax` (its details as entered).
 fn kyiv_card_elsewhere(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     tax: &CatalogItem,
 ) -> Result<Option<kernel::Katottg>> {
@@ -383,17 +417,17 @@ fn kyiv_card_elsewhere(
 }
 
 /// The КАТОТТГ code of the organization of `doc` when `payee` (from a tax card) is a м. Київ payee
-/// and the organization is outside the city (`engine::accounting::cash::treasury`, the same
+/// and the organization is outside the city (`module_sdk_ledger::cash::treasury`, the same
 /// predicate as the organization card warning `engine.org_tax_payees_of_kyiv`). Taxes are credited
 /// to the budget of the payer's community (Бюджетний кодекс, ст. 64; that the accounts follow the
 /// tax address is unverified). `None` if the payee is not of Київ, or the organization is in Київ
 /// or its code is unknown.
 pub(crate) fn kyiv_payee_elsewhere(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     payee: &TaxPayee,
 ) -> Result<Option<kernel::Katottg>> {
-    use engine::accounting::cash::treasury;
+    use module_sdk_ledger::cash::treasury;
     // Without the set of Treasury accounts, no payee is recognized as one of Київ.
     let accounts = treasury::accounts(ctx)?;
     if !treasury::is_kyiv_payee(&accounts, &payee.code, &payee.iban) {
@@ -408,7 +442,7 @@ pub(crate) fn kyiv_payee_elsewhere(
 /// The budget classification code on a tax card (blank if not filled in).
 fn budget_code(tax: &CatalogItem) -> Result<String> {
     let card = tax
-        .data_draft::<engine::core_catalogs::TaxData>()
+        .data_draft::<module_sdk_ledger::core_catalogs::TaxData>()
         .strict()?;
     Ok(card
         .budget_code
@@ -427,6 +461,13 @@ fn same_budget(a: &CatalogItem, b: &CatalogItem) -> Result<bool> {
     Ok(a.id == b.id || (!code.is_empty() && code == budget_code(b)?))
 }
 
+/// Whether the cards are of different taxes: of different budgets ([`same_budget`]), except the
+/// cards of the PDFO, which are paid to different accounts and settle one debt.
+fn is_other_tax(a: &CatalogItem, b: &CatalogItem) -> Result<bool> {
+    let of_income = |t: &CatalogItem| IncomeTaxBudget::of_tax(&t.code).is_some();
+    Ok(!same_budget(a, b)? && !(of_income(a) && of_income(b)))
+}
+
 /// A budget account known to belong to another tax.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OtherTax {
@@ -441,7 +482,7 @@ pub(crate) struct OtherTax {
 /// are opened for a budget classification code, so money paid to the PDFO account is PDFO, whatever
 /// the purpose says (наказ Мінфіну № 148, розд. II п. 2: the purpose is free text; the account
 /// determines the tax). It is known from, in this order:
-/// * the list of the city's accounts (`engine::accounting::cash::treasury`): the account's code is
+/// * the list of the city's accounts (`module_sdk_ledger::cash::treasury`): the account's code is
 ///   not the code of the tax;
 /// * the card of another tax (not of the same code) that has this account as its payee;
 /// * the organization's first posted «Сплата податків і зборів» to this account, if it is for
@@ -459,7 +500,7 @@ pub(crate) fn account_of_another_tax(
     tax: &CatalogItem,
     iban: &str,
 ) -> Result<Option<OtherTax>> {
-    use engine::cash::normalize_iban;
+    use module_sdk_ledger::cash::normalize_iban;
     let n = normalize_iban(iban);
     if n.is_empty() {
         return Ok(None);
@@ -471,9 +512,9 @@ pub(crate) fn account_of_another_tax(
         return Ok(None);
     }
     // The taxes not marked for deletion: a bounded page of the catalog.
-    let taxes: Vec<CatalogItem> = ctx.catalog_items_page(engine::kinds::Tax::CODE, None)?;
+    let taxes: Vec<CatalogItem> = ctx.catalog_items_page(Tax::CODE, None)?;
     // The list of the accounts of the city.
-    let table = engine::accounting::cash::treasury::accounts(ctx)?;
+    let table = treasury::accounts(ctx)?;
     if let Some(a) = table.iter().find(|a| normalize_iban(&a.iban) == n) {
         // The codes of the tax: the one on its card and the one of the row that holds its own
         // account (for a FOP on the general system the levy card keeps 11011000, but it is paid to
@@ -531,7 +572,7 @@ pub(crate) fn account_of_another_tax(
     };
     let card_is_this = match ctx.catalog_item_opt(&cp.id())? {
         Some(c) => c
-            .data_draft::<engine::core_catalogs::CounterpartyData>()
+            .data_draft::<module_sdk_ledger::core_catalogs::CounterpartyData>()
             .strict()?
             .iban
             .is_some_and(|c| normalize_iban(&c) == n),
@@ -560,7 +601,9 @@ pub(crate) fn account_of_another_tax(
         }
     }
     Ok(match first {
-        Some((d, other)) if !same_budget(&other, tax)? => Some(OtherTax {
+        // The first payment proves nothing between the cards of the PDFO: one card served every
+        // kind of income before.
+        Some((d, other)) if is_other_tax(&other, tax)? => Some(OtherTax {
             tax: other.name,
             how: format!(
                 "на нього сплачено документом {} від {}",
@@ -575,6 +618,8 @@ pub(crate) fn account_of_another_tax(
 /// The warnings shown while a tax payment is edited:
 /// * the payee account is known to belong to another tax ([`account_of_another_tax`]), so the money
 ///   is credited to that tax, whatever the purpose says;
+/// * the amount takes in the PDFO withheld from another kind of income
+///   ([`super::income_tax::wrong_budget`]);
 /// * the purpose entered by the accountant (not the generated one, which follows the tax) names
 ///   another tax and not this one, as when a copied payment keeps its text after the tax was
 ///   changed ([`purpose_names_another_tax`]).
@@ -610,7 +655,8 @@ pub(crate) fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Not
     if let Some(other) = account_of_another_tax(ctx, doc, &tax, &iban)? {
         let hint = match own_payee(ctx, doc, &tax)? {
             Some(p)
-                if engine::cash::normalize_iban(&p.iban) != engine::cash::normalize_iban(&iban) =>
+                if module_sdk_ledger::cash::normalize_iban(&p.iban)
+                    != module_sdk_ledger::cash::normalize_iban(&iban) =>
             {
                 format!(
                     "Рахунок «{}» у картці податку — {} ({})",
@@ -636,6 +682,7 @@ pub(crate) fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Not
             .at(f.counterparty_iban.name()),
         );
     }
+    out.extend(super::income_tax::wrong_budget(ctx, doc, &tax)?);
     // saturate: an unfilled detail is blank
     let purpose: String = doc.header.read(f.purpose)?.unwrap_or_default();
     // saturate: an unfilled detail is blank
@@ -681,12 +728,12 @@ pub(crate) fn purpose_names_another_tax(
     if text.trim().is_empty() || names_word(text, &tax.name) {
         return Ok(None);
     }
-    for t in ctx.catalog_items(engine::kinds::Tax::CODE, None)? {
+    for t in ctx.catalog_items(Tax::CODE, None)? {
         // Names of two letters or fewer are too short to search for.
         if !t.deletion_mark
             && t.name.trim().chars().count() > 2
             && names_word(text, &t.name)
-            && !same_budget(&t, tax)?
+            && is_other_tax(&t, tax)?
         {
             return Ok(Some(t.name));
         }
@@ -697,7 +744,7 @@ pub(crate) fn purpose_names_another_tax(
 /// A tax payment needs a known payee for the payment instruction (Інструкція НБУ № 163): the
 /// counterparty with its account, or the payee details of the tax.
 pub(crate) fn check_payee(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     tax: &CatalogItem,
     errors: &mut Vec<FieldError>,
@@ -707,7 +754,7 @@ pub(crate) fn check_payee(
             !doc.header.blank_at(BankRequisites::F.counterparty_iban)
                 || match ctx.catalog_item_opt(&cp.id())? {
                     Some(c) => c
-                        .data_draft::<engine::core_catalogs::CounterpartyData>()
+                        .data_draft::<module_sdk_ledger::core_catalogs::CounterpartyData>()
                         .strict()?
                         .iban
                         .is_some_and(|i| !i.trim().is_empty()),
@@ -807,8 +854,13 @@ mod tests {
             vat_return: None,
         };
         assert_eq!(
-            tax_period("pdfo", d(2026, 12, 1), &dividends),
+            tax_period("pdfo_other", d(2026, 12, 1), &dividends),
             "грудень 2026 р. з дивідендів, виплачених 01.12.2026"
+        );
+        // The PDFO of the wages is another tax card: the dividends are not its income.
+        assert_eq!(
+            tax_period("pdfo", d(2026, 12, 1), &dividends),
+            "листопад 2026 р."
         );
         assert_eq!(
             tax_period("military_levy", d(2026, 12, 1), &dividends),
@@ -826,8 +878,16 @@ mod tests {
             vat_return: None,
         };
         assert_eq!(
-            tax_period("pdfo", d(2026, 12, 1), &both),
+            tax_period("military_levy", d(2026, 12, 1), &both),
             "листопад, грудень 2026 р., зокрема з дивідендів, виплачених 01.12.2026"
+        );
+        assert_eq!(
+            tax_period("pdfo", d(2026, 12, 1), &both),
+            "листопад 2026 р."
+        );
+        assert_eq!(
+            tax_period("pdfo_other", d(2026, 12, 1), &both),
+            "грудень 2026 р. з дивідендів, виплачених 01.12.2026"
         );
     }
 
@@ -863,7 +923,7 @@ mod tests {
     /// розд. II п. 2, приклади 5–6).
     #[test]
     fn payment_kind_after_the_deadline() {
-        use engine::calendar::PaymentCount;
+        use module_sdk_ledger::calendar::PaymentCount;
         let cal = NormCalendar::builtin();
         let k = |c, date, g| payment_kind(&cal, c, date, g, PaymentCount::FromUnmoved).unwrap();
         // ЄП 3 групи за II квартал: 30.06 + 40 = 09.08 (нд), + 10 = 19.08.2026

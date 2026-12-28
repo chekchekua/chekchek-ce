@@ -1,5 +1,5 @@
-// The generator of the server's enums (only the enums, not a typed client of
-// the API).
+// The generator of the server's enums. The typed client of a module is made by
+// `tool/server_api/generate.dart`.
 //
 // Input: the OpenRPC document of `rpc.discover` (`ledgerd api-docs` writes the
 // same document to `docs/api/openrpc.json`). Every closed list that the server
@@ -24,6 +24,7 @@ library;
 
 import 'dart:convert';
 
+import '../dart_text.dart';
 import 'inline.dart';
 
 export 'inline.dart';
@@ -231,7 +232,7 @@ resolveInline(
   List<String> path;
   switch (words) {
     case ['param', final method, final name, ...final rest]:
-      final params = _method(doc, method)?['params'];
+      final params = methodOf(doc, method)?['params'];
       final p = params is List<Object?>
           ? params.whereType<Map<String, Object?>>().where(
               (p) => p['name'] == name,
@@ -241,7 +242,7 @@ resolveInline(
       node = p.single['schema'];
       path = rest.isEmpty ? const [] : rest.single.split('.');
     case ['result', final method, ...final rest]:
-      final result = _method(doc, method)?['result'];
+      final result = methodOf(doc, method)?['result'];
       if (result is! Map<String, Object?>) fail('no method $method');
       node = result['schema'];
       path = rest.isEmpty ? const [] : rest.single.split('.');
@@ -332,7 +333,8 @@ resolveInline(
   return (codes: out.codes, docs: out.docs, labels: labelsOf(s, out.codes));
 }
 
-Map<String, Object?>? _method(Map<String, Object?> doc, String name) {
+/// The method [name] of [doc]; `null` when the document has none.
+Map<String, Object?>? methodOf(Map<String, Object?> doc, String name) {
   final methods = doc['methods'];
   if (methods is! List<Object?>) return null;
   return methods
@@ -375,44 +377,6 @@ String valueName(String code) {
   return name;
 }
 
-const _width = 80;
-
-/// A Dart string literal of [s] in single quotes.
-String _quote(String s) =>
-    "'${s.replaceAll(r'\', r'\\').replaceAll("'", r"\'").replaceAll(r'$', r'\$').replaceAll('\n', r'\n')}'";
-
-/// [head]`(`[args]`)`[tail] at [indent]: on one line if it fits, otherwise one
-/// argument per line with a trailing comma, as `dart format` writes it.
-String _call(String indent, String head, List<String> args, String tail) {
-  final line = '$indent$head(${args.join(', ')})$tail';
-  if (line.length <= _width) return '$line\n';
-  final inner = '$indent  ';
-  return '$indent$head(\n${args.map((a) => '$inner$a,\n').join()}$indent)$tail\n';
-}
-
-/// A doc comment of [text] wrapped at the width, at [indent].
-String _doc(String indent, String text) {
-  final out = StringBuffer();
-  // A line break in the server's comment becomes a space; a blank line starts a
-  // new paragraph.
-  final paragraphs = text
-      .split(RegExp(r'\n\s*\n'))
-      .map((p) => p.replaceAll(RegExp(r'\s*\n\s*'), ' ').trim());
-  for (final (i, paragraph) in paragraphs.indexed) {
-    if (i > 0) out.writeln('$indent///');
-    var line = '$indent///';
-    for (final word in paragraph.split(' ').where((w) => w.isNotEmpty)) {
-      if (line.length + 1 + word.length > _width && line != '$indent///') {
-        out.writeln(line);
-        line = '$indent///';
-      }
-      line += ' $word';
-    }
-    out.writeln(line);
-  }
-  return out.toString();
-}
-
 /// The text of `server_enums.g.dart` for [doc]. A client of a module of another
 /// edition writes its own file of its [inline] lists ([named] `false`) or of
 /// the named enums that [only] its build has. [source] is the document it is
@@ -452,12 +416,12 @@ String generateServerEnums(
     out.writeln();
     if (e.description case final d?) {
       out
-        ..write(_doc('', d))
+        ..write(dartDoc('', d))
         ..writeln('///');
     }
     out
       ..write(
-        _doc(
+        dartDoc(
           '',
           e.schema.contains(' ')
               ? '`rpc.discover`: `${e.schema}` — an inline list the client '
@@ -471,26 +435,26 @@ String generateServerEnums(
     bool whole(String kind) => e.labels[kind]!.length == e.codes.length;
     for (final (i, code) in e.codes.indexed) {
       final args = [
-        _quote(code),
+        dartString(code),
         for (final k in kinds)
-          if (e.labels[k]![code] case final l?) _quote(l) else 'null',
+          if (e.labels[k]![code] case final l?) dartString(l) else 'null',
       ];
       final last = i == e.codes.length - 1;
       final name = valueName(code);
       if (e.docs[code] case final d?) {
         if (i > 0) out.writeln();
-        out.write(_doc('  ', d));
+        out.write(dartDoc('  ', d));
       }
       if (args.length == 1) {
         out.writeln('  $name(${args.single})${last ? ';' : ','}');
       } else {
-        out.write(_call('  ', name, args, last ? ';' : ','));
+        out.write(dartCall('  ', name, args, last ? ';' : ','));
       }
     }
     out
       ..writeln()
       ..write(
-        _call('  ', 'const ${e.dart}', [
+        dartCall('  ', 'const ${e.dart}', [
           'this.wire',
           for (final k in kinds) 'this.$k',
         ], ';'),
@@ -516,7 +480,7 @@ String generateServerEnums(
         'server).',
       )
       ..writeln(
-        parse.length <= _width
+        parse.length <= dartWidth
             ? parse
             : '  static ${e.dart}? parse(Object? wire) =>\n'
                   '      parseWire(values, wire);',

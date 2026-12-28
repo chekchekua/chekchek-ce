@@ -2,16 +2,16 @@
 //! computed from the data, with КВЕД, annex 1 (ЄСВ) and the deadlines; with `month`, the monthly
 //! declaration of the 2 % regime (п. 9 підрозд. 8 розд. XX ПКУ, 01.04.2022–31.07.2023).
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::domain::decl_period::DeclPeriod;
 use crate::queries::declaration::{self, Declaration, MartialDeclaration};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DeclarationFillInput {
         org: ["required", "uuid"],
@@ -44,18 +44,18 @@ impl Query for DeclarationGet {
     ];
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = DeclarationFillInput;
     type Output = DeclarationResult;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: DeclarationFillInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<DeclarationResult> {
         super::require_org(ctx, &input.org)?;
         let year = crate::domain::calendar::year_field(input.year, "year", "Некоректний рік")?;

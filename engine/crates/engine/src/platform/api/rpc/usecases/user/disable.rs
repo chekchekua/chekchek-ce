@@ -16,8 +16,8 @@ impl Command for UserDisable {
     /// The database users (`admin_users`).
     const ACCESS: crate::usecase::Access =
         crate::usecase::Access::special(&crate::platform::access::ADMIN_USERS);
-    const DESCRIPTION: &'static str =
-        "Вимкнути користувача: без входу й сеансів, ім'я лишається в журналі";
+    const DESCRIPTION: &'static str = "Вимкнути користувача: без входу й сеансів";
+    const DETAILS: &'static str = "Ім'я користувача лишається в журналі змін.";
     /// No such user; the last administrator cannot be disabled.
     const ERRORS: &'static [crate::usecase::ErrorCode] = &[
         crate::usecase::ErrorCode::NotFound,

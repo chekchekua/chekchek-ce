@@ -24,20 +24,21 @@
 //! judged ([`crate::queries::limits`]); a finding names the setting and its value
 //! (`details.settings`, a `SETTING` source of the trace, and its cause).
 
+use module_sdk_ledger::kernel;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
-use engine::prelude::*;
-use engine::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 
 use super::{NBU148, SINCE};
 use crate::documents::{CASH_EXPENSE, CASH_RECEIPT};
 use crate::domain::limits::{Excess, excess_text};
 use crate::model::ops::Direction;
 use crate::model::settings::ADVANCE_REPORT_WINDOW_DAYS;
-use kernel::trace::Source;
+use module_sdk_ledger::kernel::trace::Source;
 
 /// Code of the rule.
 pub const CODE: &str = "cash.settlement_limit";
@@ -72,16 +73,34 @@ fn completed(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<Rc<Vec<Excess>>> {
     }
 }
 
+/// The parts of the key of an excess ([`key_of`]).
+const KEY_COUNTERPARTY: usize = 0;
+const KEY_DAY: usize = 1;
+const KEY_DIRECTION: usize = 2;
+
 /// The key of an excess: the counterparty, the day, the direction.
 fn key_of(e: &Excess) -> Key {
     vec![
         e.counterparty.to_string(),
         e.date.to_string(),
-        match e.direction {
-            Direction::In => "IN".into(),
-            Direction::Out => "OUT".into(),
-        },
+        direction_key(e.direction).to_string(),
     ]
+}
+
+fn direction_key(direction: Direction) -> &'static str {
+    match direction {
+        Direction::In => "IN",
+        Direction::Out => "OUT",
+    }
+}
+
+/// A part of the key of a breach as the rule wrote it; blank for a breach without a key (the
+/// template keeps such a pool, this rule never writes one).
+fn key_value<'b>(b: &'b BoundBreach<'_>, part: usize) -> &'b str {
+    match b.key.get(part) {
+        Some(part) => part.value.as_str(),
+        None => "",
+    }
 }
 
 fn totals(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decimal>> {
@@ -100,22 +119,23 @@ fn limits(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decimal
 
 /// The same text as the warning of the document («Розрахунки готівкою з … за … (отримано): …»).
 fn message(b: &BoundBreach<'_>) -> String {
-    // saturate: a part of the key that the breakdown does not have is blank
-    let part = |i: usize| b.key.get(i).map(|k| k.value.clone()).unwrap_or_default();
-    // saturate: a part of the key that the breakdown does not have is blank
-    let name = b.key.first().map(|k| k.name.clone()).unwrap_or_default();
+    let name = match b.key.first() {
+        Some(counterparty) => counterparty.name.as_str(),
+        None => "",
+    };
     // The key as the rule wrote it: a part that is not a date is shown as is.
-    let day = part(1);
-    let date = day
-        .parse::<Date>()
-        .map_or_else(|_| day.clone(), kernel::format_date_ua);
-    let direction = if part(2) == "OUT" {
+    let day = key_value(b, KEY_DAY);
+    let date = match day.parse::<Date>() {
+        Ok(date) => kernel::format_date_ua(date),
+        Err(_) => day.to_string(),
+    };
+    let direction = if key_value(b, KEY_DIRECTION) == direction_key(Direction::Out) {
         Direction::Out
     } else {
         Direction::In
     };
     excess_text(
-        &name,
+        name,
         &date,
         direction,
         Amount::new(b.subject.decimal()),
@@ -153,9 +173,11 @@ fn cause_with_window(cause: Option<String>, b: &BoundBreach<'_>) -> Option<Strin
 /// search to the finding.
 fn finish(mut f: Finding, b: &BoundBreach<'_>) -> Finding {
     f.cause = cause_with_window(f.cause.take(), b);
-    // saturate: a part of the key that the breakdown does not have is blank
-    let part = |i: usize| b.key.get(i).map(|k| k.value.clone()).unwrap_or_default();
-    let key = json!({"counterparty": part(0), "date": part(1), "direction": part(2)});
+    let key = json!({
+        "counterparty": key_value(b, KEY_COUNTERPARTY),
+        "date": key_value(b, KEY_DAY),
+        "direction": key_value(b, KEY_DIRECTION),
+    });
     f.key(key.clone()).details(json!({
         "key": key,
         "total": Amount::new(b.subject.decimal()),

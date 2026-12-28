@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
 
@@ -237,6 +239,33 @@ void main() {
       expect(params['contract'], 'ct-9');
     },
   );
+
+  testWidgets('a parameter changed while the links of another are on their '
+      'way: the links of both are asked for', (tester) async {
+    final late = Completer<void>();
+    final rpc = _rpc()
+      ..on('choice.links.calculate', (p) async {
+        final changed = asJsonList(p['changed']);
+        if (changed.length == 1) await late.future;
+        return {
+          'changes': [
+            if (changed.contains('counterparty'))
+              {'path': 'contract', 'value': 'ct-9', 'repr': 'Договір № 9'},
+          ],
+          'notices': <Object?>[],
+        };
+      });
+    final app = await pumpApp(tester, rpc, location: _reconciliationUrl);
+    await app.report.field('counterparty').report('cp-2', 'ТОВ «Бета»');
+    await app.report.field('org').report('org-2', 'ТОВ «Друга»');
+    late.complete();
+    await tester.pumpAndSettle();
+    expect(rpc.lastParams('choice.links.calculate')['changed'], [
+      'counterparty',
+      'org',
+    ]);
+    expect(app.screen, showsText('Договір № 9'));
+  });
 
   testWidgets(
     'without choice.links.calculate the dependent contract is cleared locally',

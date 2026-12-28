@@ -1,0 +1,50 @@
+{
+  "method": "fop.receiptClass.get",
+  "examples": [
+    {
+      "name": "Документ показує те саме питання",
+      "description": "Сценарій «ФОП на загальній системі: надходження 10 000,00 на 685 просить класифікації, після «Інший дохід» місяць закривається, ЄСВ 2 200,00», крок 4 «Документ показує те саме питання»",
+      "params": [
+        {
+          "name": "id",
+          "value": "$unknown"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "applies": true,
+          "kind": "AUTO",
+          "manual": false,
+          "kinds": [
+            {
+              "value": "AUTO",
+              "label": "За операцією документа",
+              "hint": "Програма визначає сама: за видом операції й рахунком"
+            },
+            {
+              "value": "SALE",
+              "label": "Дохід від продажу"
+            },
+            {
+              "value": "OTHER",
+              "label": "Інший дохід"
+            }
+          ],
+          "label": "Потребує класифікації",
+          "needsDecision": true
+        },
+        "x-truncated": {
+          "/kinds": 4
+        }
+      },
+      "x-source": {
+        "case": "fop/receipts/general-system-receipt-classified",
+        "step": 4,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

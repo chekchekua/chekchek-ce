@@ -2,36 +2,50 @@
 //!
 //! * [`state`]: the usage of an asset (registers `assets.in_use`, `assets.held_for_sale`), its
 //!   balances in the ledger and in `assets.tax_depreciation`, its output;
+//! * [`book`]: everything the ledger and the registers hold of one asset, read once, for the plans
+//!   of its months;
 //! * [`history`]: the movements of one asset (report `assets.card`, inventory card ОЗ-6);
+//! * [`location`]: the division and the responsible person of an asset on a date;
 //! * [`plan_bases`]: the last accrual and the base points of the depreciation plans (changes of the
-//!   estimates, improvements, revaluations) read from the ledger;
+//!   estimates, improvements, revaluations) read from the ledger, and the revaluations and the
+//!   impairment losses themselves ([`value_changes`]);
+//! * [`pending`]: the depreciation of the months before a document that are not closed yet;
 //! * [`accruals`]: the accounting and tax depreciation accrued within a range;
 //! * the read models of the methods `assets.*`: [`card_state`], [`schedule`],
 //!   [`depreciation_preview`], [`tax_differences`], [`tax_bases`], which are typed `Serialize`
 //!   outputs with `schemars::JsonSchema`;
+//! * [`card_reconciliation`]: the cards against the accounts 10–13, in «Звірка регістрів з
+//!   рахунками»;
 //! * [`tax_groups`]: the tax figures by tax group (the appendix АМ, through the port);
 //! * [`revaluation_differences`]: the differences of the write-down, the revaluation and the
 //!   impairment of the assets of ст. 138 (through the port);
 //! * [`capital_waiting`]: the capital investments waiting for the commissioning longer than the
 //!   setting (the signal «Не введено в експлуатацію» and the filter of `assets.list`).
 
+pub mod acceleration;
 pub mod accruals;
+pub mod book;
 pub mod capital_waiting;
+pub mod card_reconciliation;
 pub mod card_state;
 pub mod depreciation_preview;
 pub mod history;
+pub mod location;
+pub mod pending;
 pub mod plan_bases;
 pub mod revaluation_differences;
 pub mod schedule;
 pub mod special_conditions;
 pub mod state;
+pub mod surplus_income;
 pub mod tax_bases;
 pub mod tax_differences;
 pub mod tax_groups;
+pub mod value_changes;
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 use crate::model::{AssetCard, CATALOG};
 
@@ -48,7 +62,7 @@ pub(crate) fn require_org(ctx: &dyn PostingReads, org: &Id) -> Result<()> {
 }
 
 /// The card of an asset of a method, parsed (1004 when there is no such asset).
-pub(crate) fn load_card(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<AssetCard> {
+pub(crate) fn load_card(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<AssetCard> {
     let item = ctx
         .catalog_item_opt(id)?
         .filter(|i| i.catalog_type == CATALOG)

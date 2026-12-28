@@ -13,8 +13,8 @@
 //! template for blank № 203 (from I кв. 2027; stat.gov.ua, «Формати звітних документів 2027»). For
 //! those quarters there is only the report, and the package ends with IV кв. 2026 (`valid_to`).
 
-use engine::prelude::*;
-use regforms::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::{
     FieldSpec, FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term, derzhstat,
 };
 
@@ -23,7 +23,7 @@ use super::edition::EDITION_132;
 use super::form::{FormRow, Part, build};
 use crate::model::norms::STAT_9ZEZ_DUE_DAY;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// The table of a row and the first of the three columns of its purpose (travel).
 fn table_of(row: &FormRow) -> (&'static str, Option<u32>) {
@@ -104,7 +104,7 @@ pub fn s0500913_package() -> FormPackage {
     let package = FormPackage::new("S0500913")
         .title("№ 9-ЗЕЗ (квартальна) «Звіт про експорт-імпорт послуг»")
         .norm("наказ Держстату від 23.04.2024 № 132 (зі звіту за І квартал 2025 року по IV квартал 2026 року); з І кварталу 2027 року — бланк наказу № 203, його електронного шаблону Держстат ще не опублікував: за ці квартали — лише звіт «№ 9-ЗЕЗ» з кодами граф; не пізніше 10-го числа місяця, наступного за звітним періодом")
-        .periods(&[regforms::InYear::Quarter])
+        .periods(&[module_sdk_ledger::xml::InYear::Quarter])
         .valid_from(EDITION_132.from)
         .deadline(
             &[TaxPeriodKind::Quarter],
@@ -114,12 +114,76 @@ pub fn s0500913_package() -> FormPackage {
         .source(STAT_9ZEZ, json!({}))
         // Sections 1 and 2: the tables of the form with columns А–К and 1.
         .table(services_table("1", "Розділ 1. Експорт послуг (крім подорожей)"))
-        .table(services_table("2", "Розділ 2. Імпорт послуг (крім подорожей)"));
+        .table(services_table("2", "Розділ 2. Імпорт послуг (крім подорожей)"))
+        // Sections 3 and 4: the travel tables, business (3.2.1, 4.2.1) and personal (3.2.2, 4.2.2).
+        .table(travel_table(
+            "T3",
+            "3.2.1",
+            "Експорт послуг, пов'язаних з подорожами: ділові подорожі",
+            &BUSINESS_TRIPS,
+        ))
+        .table(travel_table(
+            "T5",
+            "3.2.2",
+            "Експорт послуг, пов'язаних з подорожами: особисті подорожі",
+            &PERSONAL_TRIPS,
+        ))
+        .table(travel_table(
+            "T4",
+            "4.2.1",
+            "Імпорт послуг, пов'язаних з подорожами: ділові подорожі",
+            &BUSINESS_TRIPS,
+        ))
+        .table(travel_table(
+            "T6",
+            "4.2.2",
+            "Імпорт послуг, пов'язаних з подорожами: особисті подорожі",
+            &PERSONAL_TRIPS,
+        ));
+    let package = persons(package)
+        .field(FieldSpec::new("REP_PERNM", HEAD, "Звітний квартал"))
+        .field(FieldSpec::new(
+            "ZERO_ZVIT",
+            HEAD,
+            "Інформація щодо відсутності даних: позначка – V",
+        ))
+        .leaves_empty("S0500913", &["REASON", "REASON_KOD"], NO_REASON);
     // № 132 is replaced by № 203 from the I quarter of 2027: its last quarter bounds the package
     match EDITION_132.to {
         Some(to) => package.valid_to(to),
         None => package,
     }
+}
+
+/// The place of the heading, which has no line codes.
+const HEAD: &str = "заголовок";
+const NO_REASON: &str = "причину відсутності даних респондент обирає у програмі подання: у програмі обліку її не вказують, а довідника кодів Держстат не публікує";
+
+/// The tables 3.1.1, 3.1.2, 4.1.1 and 4.1.2: the numbers of persons by the purpose of the trip.
+fn persons(package: FormPackage) -> FormPackage {
+    let tables: [(&str, &str, &[&str]); 4] = [
+        ("3.1.1", "Експорт: ділові подорожі", &BUSINESS_TRIPS),
+        ("3.1.2", "Експорт: особисті подорожі", &PERSONAL_TRIPS),
+        ("4.1.1", "Імпорт: ділові подорожі", &BUSINESS_TRIPS),
+        ("4.1.2", "Імпорт: особисті подорожі", &PERSONAL_TRIPS),
+    ];
+    let cells = tables
+        .into_iter()
+        .flat_map(|(table, title, purposes)| {
+            (1..)
+                .zip(purposes)
+                .map(move |(graph, purpose)| (table, title, graph, purpose))
+        })
+        .zip(1..)
+        .map(|((table, title, graph, purpose), n)| {
+            let label = format!("{title}, {purpose}: кількість осіб");
+            FieldSpec::new(&format!("N{n}"), table, &label).graph(&graph.to_string())
+        });
+    package.open_cells(
+        "S0500913",
+        "кількості осіб у подорожах програма не рахує",
+        cells,
+    )
 }
 
 /// Fills S0500913 from [`build`]; problems in the data of the report block the export.
@@ -159,11 +223,19 @@ pub fn fill_s0500913(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
             "Послуга «{name}» без коду КЗЕП: заповніть «Код послуги за КЗЕП» у картці номенклатури (гр. А, Б)"
         ));
     }
+    for document in &f.missing_service {
+        out = out.error_text(format!(
+            "Документ «{document}»: виберіть у полі «Послуга» номенклатуру, у картці якої заповнено «Код послуги за КЗЕП» (гр. А, Б)"
+        ));
+    }
     for line in &f.not_positive {
         out = out.notice(Notice::new(
             TradeNotice::Stat9zezRowNotPositive,
             format!("Рядок {line} — сума за квартал не більша за нуль: рядок не подається"),
         ));
+    }
+    for notice in super::outside_notices(&f) {
+        out = out.notice(notice);
     }
     if f.has_part(Part::ExportTravel) || f.has_part(Part::ImportTravel) {
         out = out.notice(Notice::new(TradeNotice::Stat9zezTravelPersons,
@@ -178,12 +250,15 @@ pub fn fill_s0500913(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 
 /// Registers S0500913.
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(s0500913_package(), fill_s0500913));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(module_sdk_ledger::xml::registry::form(
+        s0500913_package(),
+        fill_s0500913,
+    ));
 }
 
 /// Розділ `n` (1 — експорт, 2 — імпорт) of the form: columns А–К and 1 of its table
 /// (`T<n>RXXXXG…`).
-fn services_table(n: &str, title: &str) -> regforms::TableSpec {
+fn services_table(n: &str, title: &str) -> module_sdk_ledger::xml::TableSpec {
     let tag = |g: &str| format!("T{n}RXXXXG{g}");
     let cols: [(String, &str, &str); 9] = [
         (tag("1S"), "А", "Найменування послуги за КЗЕП"),
@@ -196,20 +271,100 @@ fn services_table(n: &str, title: &str) -> regforms::TableSpec {
         (tag("8S"), "К", "Номер постанови"),
         (tag("9"), "1", "Вартість, тис. од. валюти контракту"),
     ];
-    cols.into_iter()
-        .fold(regforms::TableSpec::new(n, title), |t, (tag, g, label)| {
-            t.column(FieldSpec::column(&tag, g, label))
-        })
+    cols.into_iter().fold(
+        module_sdk_ledger::xml::TableSpec::new(n, title),
+        |t, (tag, g, label)| t.column(FieldSpec::column(&tag, g, label)),
+    )
+}
+
+/// The purposes of tables 3.2.1 / 4.2.1, in the order of [`super::form::TravelPurpose::slot`].
+const BUSINESS_TRIPS: [&str; 3] = ["відрядження", "сезонні робітники", "інші ділові подорожі"];
+/// The purposes of tables 3.2.2 / 4.2.2, in the order of [`super::form::TravelPurpose::slot`].
+const PERSONAL_TRIPS: [&str; 4] = [
+    "освітні подорожі",
+    "оздоровчі подорожі",
+    "туристичні подорожі",
+    "інші особисті подорожі",
+];
+
+/// A travel table (`<xsd>RXXXXG…`): the country and the currency in columns А–Г, then three
+/// columns per purpose, numbered as [`super::form::travel_place`] names them.
+fn travel_table(
+    xsd: &str,
+    id: &str,
+    title: &str,
+    purposes: &[&str],
+) -> module_sdk_ledger::xml::TableSpec {
+    let tag = |column: usize, text: &str| format!("{xsd}RXXXXG{column}{text}");
+
+    let mut table = module_sdk_ledger::xml::TableSpec::new(id, title);
+    for (index, (graph, label)) in [
+        ("А", "Назва країни за ПККС"),
+        ("Б", "Код країни"),
+        ("В", "Назва валюти за ПКВ"),
+        ("Г", "Код валюти"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        table = table.column(FieldSpec::column(&tag(index + 1, "S"), graph, label));
+    }
+
+    for (index, purpose) in purposes.iter().enumerate() {
+        let graph = 3 * index + 1;
+        let column = graph + 4;
+        for (offset, text, label) in [
+            (0, "S", "найменування послуги за КЗЕП"),
+            (1, "S", "код послуги за КЗЕП"),
+            (2, "", "вартість, тис. од. валюти контракту"),
+        ] {
+            table = table.column(FieldSpec::column(
+                &tag(column + offset, text),
+                &(graph + offset).to_string(),
+                &format!("{label} ({purpose})"),
+            ));
+        }
+    }
+    table
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::form::{TravelPurpose, travel_place};
     use super::*;
+
+    /// The description, the XML and the report «№ 9-ЗЕЗ» put a purpose into the same columns:
+    /// `BUSINESS` is the third of 4.2.1, гр. 7–9, the cells G11S, G12S and G13 of T4.
+    #[test]
+    fn a_purpose_has_the_columns_of_the_report() {
+        assert_eq!(TravelPurpose::slot("BUSINESS"), (true, 2));
+        assert_eq!(
+            travel_place(Part::ImportTravel, "BUSINESS", &EDITION_132),
+            "4.2.1, гр. 7–9"
+        );
+        let package = s0500913_package();
+        let graphs: Vec<(&str, Option<&str>)> = package
+            .specs("S0500913")
+            .iter()
+            .filter(|s| ["T4RXXXXG11S", "T4RXXXXG12S", "T4RXXXXG13"].contains(&s.tag.as_str()))
+            .map(|s| (s.tag.as_str(), s.graph_code()))
+            .collect();
+        assert_eq!(
+            graphs,
+            [
+                ("T4RXXXXG11S", Some("7")),
+                ("T4RXXXXG12S", Some("8")),
+                ("T4RXXXXG13", Some("9")),
+            ]
+        );
+    }
 
     #[test]
     fn package_is_valid() {
         let p = s0500913_package();
         assert!(p.problems().is_empty(), "{:?}", p.problems());
+        let left = module_sdk_ledger::xml::blank::undescribed_xsd(&p, "S0500913").expect("XSD");
+        assert!(left.is_empty(), "{left:?}");
         assert_eq!(p.valid_to.map(|v| (v.year(), v.month())), Some((2026, 12)));
     }
 }

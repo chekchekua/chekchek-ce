@@ -1,30 +1,34 @@
 //! Rows of trade tables: their labels and checks, and the recalculation of a document (VAT mode,
 //! row rates, prices, amounts, totals, the contract currency).
 
-use engine::core_catalogs::ItemKind;
-use engine::core_catalogs::{ContractData, ItemData};
-use engine::kinds::{Contract, Item};
-use engine::prelude::*;
-use engine::typed::{FieldId, Kind, Ref, TableId, TypedRow};
-use engine::vat;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::core_catalogs::{ContractData, PriceTerms, PriceVat, item_price};
+use module_sdk_ledger::fx::DocumentValuation;
+use module_sdk_ledger::kernel::{CurAmount, Currency, FxRate};
+use module_sdk_ledger::kinds::{Contract, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldId, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::vat;
 
+use crate::documents::additional_costs::valuation;
+use crate::documents::customer_return::CustomerReturnHeader;
 use crate::documents::model::{
-    GoodsRow, GoodsRowDraft, LineFields, LineFieldsDraft, PricesFields, SaleGoodsRowDraft,
-    ServiceRowDraft, TradeTotals,
+    ContractCurrencyFields, GoodsRow, GoodsRowDraft, LineFields, LineFieldsDraft, PricesFields,
+    SaleGoodsRowDraft, ServiceRowDraft, TradeTotals,
 };
 use crate::documents::sales_invoice::SalesInvoiceHeader;
 
-use super::vat::contract_vat_mode;
+use super::vat::{contract_or_default_mode, contract_vat_mode};
 use super::{
     FOREIGN_CURRENCY, GOODS, LineAmounts, ORG_VAT_PAYER, SERVICES, UAH, VatEvents, VatMode,
-    compute_lines, contract_currency, effective_rate, is_export_sale, vat_forced_none,
+    compute_lines, contract_currency, doc_vat_mode, effective_rate, is_export_sale,
+    vat_forced_none,
 };
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-/// The number of a line from 1 of a row and the row of a line (`kernel::count`).
-pub use kernel::count::{line_no, row_index};
+/// The number of a line from 1 of a row and the row of a line (`module_sdk_ledger::kernel::count`).
+pub use module_sdk_ledger::kernel::count::{line_no, row_index};
 
 /// `"Товари, рядок 2"`.
 pub fn row_label(table_label: &str, index: usize) -> String {
@@ -55,7 +59,7 @@ macro_rules! line_draft {
     ($($draft:ty),* $(,)?) => {
         $(
             impl $crate::documents::common::rows::LineDraft for $draft {
-                fn item(&self) -> Option<engine::typed::Ref<engine::kinds::Item>> {
+                fn item(&self) -> Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Item>> {
                     self.item
                 }
                 fn line(&self) -> &$crate::documents::model::LineFieldsDraft {
@@ -86,7 +90,7 @@ pub fn no_rows<T>(goods: TableId<T, impl Sized>, with_services: bool) -> FieldEr
 /// semi-finished and finished products; the services table takes services). The errors have the
 /// form of the generic row checks: `goods[0].qty`, «Товари, рядок 1: …».
 pub fn check_lines<T, R: LineDraft>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: Date,
     table: TableId<T, impl Sized>,
     rows: &[R],
@@ -126,7 +130,10 @@ pub fn check_lines<T, R: LineDraft>(
 
 /// The card of an item of the catalog «Номенклатура» (`None` for an item of another catalog or no
 /// item).
-pub fn item_card(ctx: &dyn engine::BoundedReads, item: Ref<Item>) -> Result<Option<CatalogItem>> {
+pub fn item_card(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: Ref<Item>,
+) -> Result<Option<CatalogItem>> {
     Ok(ctx
         .catalog_item_opt(&item.id())?
         .filter(|c| c.catalog_type == Item::CODE))
@@ -147,11 +154,11 @@ pub(crate) fn contract_of(doc: &Document) -> Result<Option<Ref<Contract>>> {
 /// contract stays an error rather than falling back to the hryvnia, so that amounts in a foreign
 /// currency are not written as hryvnias.
 pub(crate) fn document_currency(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Currency> {
     match contract_of(doc)? {
-        Some(c) => engine::fx::contract_currency_of(ctx, &c.id()),
+        Some(c) => module_sdk_ledger::fx::contract_currency_of(ctx, &c.id()),
         None => Ok(Currency::UAH),
     }
 }
@@ -163,17 +170,19 @@ pub const ITEM_PRICE_RULE: &str = "trade.itemPrice";
 /// The rule `trade.itemPrice`, which derives the price of a row: in a sale and an invoice for
 /// payment it is the selling price from the item card (`item.defaultPrice`), until the accountant
 /// changes it by hand (`manualFields`). A purchase or a return takes no price from the card, and
-/// neither does a row whose card has none. The card price is only the current offer: a row of a
-/// written document keeps the price it took while its item stays the same (ЦКУ ст. 632 ч. 3).
+/// neither does a row whose card has none. The price is converted to the currency of the contract
+/// and to «Ціни» of the document ([`item_price`]). The card price is only the current offer: a row
+/// of a written document keeps the price it took while its item, its contract and its «Ціни» stay
+/// the same (ЦКУ ст. 632 ч. 3).
 pub fn derive_item_price(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     use crate::documents::codes as c;
     if !matches!(s.form, c::SALES_INVOICE | c::CUSTOMER_INVOICE) {
         return Ok(None);
     }
-    let Some(item) = s.id(GoodsRow::F.item.name()) else {
+    let (Some(org), Some(date), Some(item)) = (s.org, s.date, s.id(GoodsRow::F.item.name())) else {
         return Ok(None);
     };
     let Some(card) = ctx
@@ -182,11 +191,75 @@ pub fn derive_item_price(
     else {
         return Ok(None);
     };
-    Ok(card
-        .data
-        .read(ItemData::F.default_price)?
+    let mut doc = Document::new(s.form, org, date);
+    doc.header = s.header.clone();
+    if let Some(price) = price_before_status(ctx, s, &doc, &item)? {
+        return Ok(Some(price));
+    }
+    let terms = PriceTerms {
+        date,
+        currency: document_currency(ctx, &doc)?,
+        vat: prices_vat(ctx, &doc)?,
+    };
+    Ok(item_price(ctx, &card, terms)?
         .map(serde_json::to_value)
         .transpose()?)
+}
+
+/// The price that the row of a written document has, when only the VAT status of the organization
+/// changed since: a registration or a cancellation entered later than its date changes «Ціни», and
+/// not the price the parties agreed (ЦКУ ст. 632 ч. 3). `None` when the status is the same, and
+/// for another item or another contract.
+fn price_before_status(
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
+    doc: &Document,
+    item: &Id,
+) -> Result<Option<serde_json::Value>> {
+    let (Some(id), Some(table), Some(index)) = (s.id, s.table, s.row_index) else {
+        return Ok(None);
+    };
+    let Some(stored) = ctx.document_opt(&id)? else {
+        return Ok(None);
+    };
+    // Written before the mark of the status existed: the status it had is not known.
+    let Some(was_payer) = stored
+        .header
+        .opt_flag_of(ORG_VAT_PAYER, "Організація — платник ПДВ")?
+    else {
+        return Ok(None);
+    };
+    if was_payer == ctx.is_vat_payer(&doc.org, doc.date)?
+        || contract_of(&stored)? != contract_of(doc)?
+    {
+        return Ok(None);
+    }
+    let Some(row) = stored.rows(table).get(index) else {
+        return Ok(None);
+    };
+    let same_item = row.read(GoodsRow::F.item)?.map(|i| i.id()) == Some(*item);
+    Ok(row
+        .stored_at(LineFields::F.price)
+        .filter(|_| same_item)
+        .cloned())
+}
+
+/// Whether the prices of the document contain VAT, by its «Ціни»; `None` if its organization is not
+/// a VAT payer (ст. 180 ПКУ) or the document has none yet.
+fn prices_vat(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<PriceVat>> {
+    if !ctx.is_vat_payer(&doc.org, doc.date)? {
+        return Ok(None);
+    }
+    Ok(doc
+        .header
+        .read(PricesFields::F.vat_mode)?
+        .map(|mode| match mode {
+            VatMode::Included => PriceVat::Included,
+            VatMode::Excluded | VatMode::None => PriceVat::Excluded,
+        }))
 }
 
 /// Recalculates the trade tables of a document: the VAT status of the organization, the stamp of
@@ -195,7 +268,7 @@ pub fn derive_item_price(
 /// ([`super::vat::derive_vat_mode`], `engine::vat::derive_line_rate`, [`derive_item_price`]) that
 /// the platform derives beforehand; this recalculation only reads them.
 pub fn recalc_tables(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     tables: &[&str],
 ) -> Result<()> {
@@ -213,8 +286,7 @@ pub fn recalc_tables(
         // An unknown code is the error of the field.
         match doc.header.read(h.vat_mode)? {
             Some(m) => m,
-            // saturate: a contract without its VAT mode: VAT is in the price («ПДВ у сумі»), the default of the contracts
-            None => contract_vat_mode(ctx, doc)?.unwrap_or(VatMode::Included),
+            None => contract_or_default_mode(ctx, doc)?,
         }
     };
     // The flag is stored even when false: a document without it shows «Ціни» (it was saved before
@@ -223,7 +295,7 @@ pub fn recalc_tables(
     // The mode the document took from its contract (`contract_terms_warnings`): the program's mode
     // is that one (`derive_vat_mode`); gone with the contract, a seller who is not a payer or an
     // export.
-    if !engine::meta::derived::is_manual(&doc.header, h.vat_mode.name()) {
+    if !module_sdk_ledger::meta::derived::is_kept(&doc.header, h.vat_mode.name()) {
         let takes_contract = contract_of(doc)?.is_some()
             && !forced
             && !is_export_sale(ctx, doc)?
@@ -282,7 +354,8 @@ pub fn recalc_tables(
 /// (`totals.baseUah`, `totals.vatUah`, Порядок № 1307 п. 4 абз. 2, ПКУ п. 193.1). They are the
 /// figures of the supply events (`SHIPMENT`, `RETURN`, `PRICE_INCREASE`) that its posting writes
 /// now: the advance part at the hryvnias of the advance, the rest at the NBU rate of the date
-/// (П(С)БО 21 п. 5, 6), with the base of every row in hryvnias and its VAT. The totals in the
+/// (П(С)БО 21 п. 5, 6), with the base of every row in hryvnias and its VAT; the base of an export has
+/// the rate of its customs declaration ([`export_base`]). The totals in the
 /// contract's currency keep the amounts of the rows; these two are what the tax invoice, the tax
 /// credit and the rule `engine.vat_events_match_document_totals` read. A hryvnia document, a draft
 /// whose valuation fails (no contract yet, a blank row) and a document without supply events (a
@@ -291,12 +364,12 @@ pub fn recalc_tables(
 /// The figures come from the valuation of the type's own posting ([`UahFigures`]: the function with
 /// which its `post` books the lines, the debt and the events), over bounded reads, so the form
 /// shows them live (no posting is built in a form).
-pub fn put_uah_vat(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn put_uah_vat(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let totals = TradeTotals::F;
     doc.totals.unset(totals.base_uah);
     doc.totals.unset(totals.vat_uah);
     let foreign = match contract_of(doc)? {
-        Some(contract) => engine::fx::contract_is_foreign(ctx, &contract.id())?,
+        Some(contract) => module_sdk_ledger::fx::contract_is_foreign(ctx, &contract.id())?,
         None => false,
     };
     if !foreign {
@@ -309,9 +382,10 @@ pub fn put_uah_vat(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result
         c::CUSTOMER_RETURN => crate::documents::customer_return::posting::uah_figures(ctx, doc),
         c::SUPPLIER_RETURN => crate::documents::supplier_return::posting::uah_figures(ctx, doc),
         c::SALES_ADJUSTMENT => crate::documents::sales_adjustment::posting::uah_figures(ctx, doc),
+        c::ADDITIONAL_COSTS => valuation::uah_figures(ctx, doc),
         _ => return Ok(()),
     };
-    let Some(figures) = engine::unless_refused(figures)? else {
+    let Some(figures) = module_sdk_ledger::unless_refused(figures)? else {
         return Ok(());
     };
     // «Усього, грн» is the debt that posting books: the hryvnias of its `settlements` movement,
@@ -321,11 +395,75 @@ pub fn put_uah_vat(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result
     if let Some(debt) = figures.debt {
         doc.totals.write(totals.total_uah, debt.abs());
     }
-    if let Some((base, vat)) = figures.events.as_ref().and_then(VatEvents::supply_totals) {
+    if let Some(events) = figures.events
+        && let Some((base, vat)) = events.supply_totals()
+    {
+        // The event of an export keeps the valuation of the revenue; its tax base has a rate of its
+        // own.
+        let base = match export_base(ctx, doc)? {
+            Some(export) => base - events.base_of(vat::VatRate::ZeroExport.code()) + export,
+            None => base,
+        };
         doc.totals.write(totals.base_uah, base);
         doc.totals.write(totals.vat_uah, vat);
     }
     Ok(())
+}
+
+/// The tax base of the goods exported by a sale, or returned from it, in hryvnias: their amount in
+/// the currency at the NBU rate on the date of the customs declaration of the sale. An advance does
+/// not fix it, and a return corrects the tax invoice at its prices (п. 187.1 «б», 187.11, 192.1
+/// ПКУ): the figures of the tax invoice and of its adjustment. `None` without exported goods,
+/// without the sale of a return, or without a rate.
+fn export_base(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Amount>> {
+    use crate::documents::codes as c;
+    let sale_of_return = match doc.doc_type.as_str() {
+        c::SALES_INVOICE => None,
+        c::CUSTOMER_RETURN => {
+            let Some(sale) = doc.header.read(CustomerReturnHeader::F.sale)? else {
+                return Ok(None);
+            };
+            Some(ctx.document(&sale.id())?)
+        }
+        _ => return Ok(None),
+    };
+    let sale = match &sale_of_return {
+        Some(sale) => sale,
+        None => doc,
+    };
+
+    let mode = doc_vat_mode(ctx, doc)?;
+    let mut exported = Amount::ZERO;
+    for row in doc.tables.values().flatten() {
+        if effective_rate(row, mode)? == vat::VatRate::ZeroExport.code()
+            && let Some(total) = row.read_number(LineFields::F.total)?
+        {
+            exported += total;
+        }
+    }
+    if !exported.is_positive() {
+        return Ok(None);
+    }
+
+    let currency = document_currency(ctx, doc)?;
+    let declared = match sale
+        .header
+        .read(SalesInvoiceHeader::F.customs_declaration_date)?
+    {
+        Some(date) => date,
+        // An export without the date of its customs declaration is valued on the date of the
+        // document, like its tax invoice.
+        None => sale.date,
+    };
+    let Some(rate) = module_sdk_ledger::fx::fx_rate_on(ctx, currency, declared)? else {
+        return Ok(None);
+    };
+    rate.convert(CurAmount::new(exported, currency))
+        .map(Some)
+        .map_err(|e| Error::internal(e.to_string()))
 }
 
 /// The hryvnia figures of a trade document in its contract's currency, as its posting books them
@@ -341,21 +479,49 @@ pub struct UahFigures {
 }
 
 /// The balance that `doc` settles under the contract of `deal`, without its own movements: what its
-/// posting reads (`engine::settlements::balance` of the posting), through bounded reads. A document
-/// of an invoice for payment settles the balance of that invoice.
+/// posting reads (`module_sdk_ledger::settlements::balance` of the posting), through bounded reads.
+/// A document of an invoice for payment settles the balance of that invoice.
 pub fn deal_balance(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-    deal: &engine::settlements::Deal,
-    side: engine::settlements::Side,
-) -> Result<engine::settlements::Balance> {
-    engine::settlements::document_balance(
+    deal: &module_sdk_ledger::settlements::Deal,
+    side: module_sdk_ledger::settlements::Side,
+) -> Result<module_sdk_ledger::settlements::Balance> {
+    module_sdk_ledger::settlements::document_balance(ctx, doc, deal_key(deal, side))
+}
+
+/// The hryvnia valuation of the supply `doc` of `total` under `deal` against the `balance` it
+/// settles ([`deal_balance`]).
+pub fn supply_valuation(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    (deal, side): (
+        &module_sdk_ledger::settlements::Deal,
+        module_sdk_ledger::settlements::Side,
+    ),
+    balance: module_sdk_ledger::settlements::Balance,
+    total: CurAmount,
+    rate: &FxRate,
+) -> Result<DocumentValuation> {
+    module_sdk_ledger::settlements::supply_valuation(
         ctx,
         doc,
-        engine::typed::Ref::new(deal.counterparty),
-        engine::typed::Ref::new(deal.contract),
-        side,
+        deal_key(deal, side),
+        balance,
+        total,
+        rate,
     )
+}
+
+fn deal_key(
+    deal: &module_sdk_ledger::settlements::Deal,
+    side: module_sdk_ledger::settlements::Side,
+) -> module_sdk_ledger::settlements::SettlementKey {
+    module_sdk_ledger::settlements::SettlementKey {
+        counterparty: Ref::new(deal.counterparty),
+        contract: Ref::new(deal.contract),
+        side,
+    }
 }
 
 /// The «Курс НБУ» warning for a draft in the foreign currency of its contract when no NBU rate of
@@ -364,10 +530,10 @@ pub fn deal_balance(
 /// shown before «Провести»: the draft has no rate and no hryvnias ([`put_currency`]), and the
 /// accountant learns what is missing before posting, not from the rejection.
 pub fn currency_rate_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<Notice>> {
-    let h = PricesFields::F;
+    let h = ContractCurrencyFields::F;
     if doc.header.read(h.foreign_currency)? != Some(true) {
         return Ok(None);
     }
@@ -383,7 +549,7 @@ pub fn currency_rate_warning(
                 h.currency_rate.name(),
                 format!(
                     "{e}: документ не проведеться. Задайте курс НБУ на дату {} у розділі «Банк і каса» → «Курси валют»",
-                    kernel::format_date_ua(doc.date)
+                    module_sdk_ledger::kernel::format_date_ua(doc.date)
                 ),
             ),
         ))),
@@ -396,8 +562,12 @@ pub fn currency_rate_warning(
 /// uses, П(С)БО 21 п. 5), and the total in hryvnias at that rate. The total is only an estimate: a
 /// document that posts gets the debt its posting books instead ([`put_uah_vat`]: an advance offset
 /// keeps its rate). Hryvnia documents have none of these.
-fn put_currency(ctx: &dyn engine::BoundedReads, doc: &mut Document, total: Amount) -> Result<()> {
-    let h = PricesFields::F;
+pub(crate) fn put_currency(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+    total: Amount,
+) -> Result<()> {
+    let h = ContractCurrencyFields::F;
     let contract = match contract_of(doc)? {
         Some(c) => ctx.catalog_item_opt(&c.id())?,
         None => None,
@@ -425,7 +595,7 @@ fn put_currency(ctx: &dyn engine::BoundedReads, doc: &mut Document, total: Amoun
                     // The total in the currency of the contract at the rate of the date.
                     let currency =
                         Currency::parse(&code).map_err(|e| Error::validation(e.to_string()))?;
-                    let fx = kernel::FxRate::entered(currency, rate)
+                    let fx = module_sdk_ledger::kernel::FxRate::entered(currency, rate)
                         .map_err(|e| Error::validation(e.to_string()))?;
                     doc.totals.write(
                         TradeTotals::F.total_uah,

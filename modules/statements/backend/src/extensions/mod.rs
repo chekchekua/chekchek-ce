@@ -11,7 +11,7 @@ pub mod loan_use;
 pub mod organization;
 pub mod statistics;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions in a fixed order for each target.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

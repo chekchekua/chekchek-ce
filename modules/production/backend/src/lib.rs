@@ -28,8 +28,9 @@
 //! * [`reports`] with drill-down to the postings (two with print forms), [`usecases`] (RPC methods
 //!   `production.*`), the menu with the section «Виробництво» (`sections`), the seeder and print
 //!   samples ([`setup`]).
-//! * [`ports`]: provides `engine::ports::OverheadDistributor`. The steps of this module distribute
-//!   91, so the fallback step `closing.overhead_allocation` of the closing module does nothing.
+//! * [`ports`]: provides `module_sdk_ledger::ports::OverheadDistributor`. The steps of this module
+//!   distribute 91, so the fallback step `closing.overhead_allocation` of the closing module does
+//!   nothing.
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
 #![cfg_attr(
@@ -48,6 +49,7 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 mod print;
@@ -60,7 +62,9 @@ mod sections;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `production` module.
 pub struct ProductionModule;
@@ -70,28 +74,37 @@ impl Module for ProductionModule {
     /// (README «Порти»).
     fn manifest(&self) -> Manifest {
         Manifest::new(model::MODULE, "Виробництво").version(env!("CARGO_PKG_VERSION"))
-.unprinted("production.allocation_base_input", model::UNPRINTED)
-.unprinted("production.planned_cost_setting", model::UNPRINTED)
-.unprinted("production.order", model::UNPRINTED)
-.unprinted("production.division_setup", model::UNPRINTED)
+.unprinted("production.allocation_base_input", module_sdk_ledger::NoPrintForm::NotPrimary)
+.unprinted("production.division_setup", module_sdk_ledger::NoPrintForm::Setup)
+.unprinted("production.order", module_sdk_ledger::NoPrintForm::NotPrimary)
+.unprinted("production.planned_cost_setting", module_sdk_ledger::NoPrintForm::Setup)
         .summary("Специфікації, випуск, собівартість")
         // The text explains why the module has no api.guide recipe and where an agent should
         // look instead (D13).
         .without_guide("рецепта ще немає; шлях — api.module production: звіти production.cost_sheet, production.wip_statement, документи випуску")
-        .requires::<dyn engine::stock::CostingProvider>()
+        .requires::<dyn module_sdk_ledger::stock::CostingProvider>()
+        // The option of the accounting policy for the costs of 23 without a cost object.
+        .uses::<dyn module_sdk_ledger::ports::UnassignedCosts>()
+        // The part of the wages on 23 that is not the basic wage, the base of the overhead.
+        .uses::<dyn module_sdk_ledger::ports::WageStructure>()
+        // The pay by the piece-work orders: which product it is for.
+        .uses::<dyn module_sdk_ledger::ports::LaborHours>()
         // Whoever has production, a ФОП too (`model::applies`).
         .applies(model::applies(), "виробництво")
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group("Виробництво"));
+        m.contribute::<module_sdk_ledger::print::samples::SampleGroups>(
+            module_sdk_ledger::print::samples::group("Виробництво"),
+        );
         model::register(m);
         // «Виробниче замовлення» is a separate list of objects that may be cost objects (job-order
         // costing, НП(С)БО 16 п. 11); the closing reads an entry side by it. The dimensions of the
         // production registers remain those of the planning.
         m.analytic_type(
-            engine::analytics::AnalyticTypeDecl::own_list(model::ORDER_TYPE)
+            module_sdk_ledger::analytics::AnalyticTypeDecl::own_list(model::ORDER_TYPE)
                 .label("Виробниче замовлення", "Виробничі замовлення")
                 .cost_object()
                 .place(model::SECTION, 60)

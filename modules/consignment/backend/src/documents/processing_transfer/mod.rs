@@ -13,22 +13,26 @@ pub mod print {
     pub mod processing_transfer_act;
 }
 
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
-    DocDraft, DocFields, DocInvariants, DocTables, FieldId, FieldSet, Kind, NoFields, Ref, TableId,
-    TableSet, TypedRow,
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
+    DocDraft, DocFields, DocInvariants, DocTables, FieldId, FieldSet, Kind, NoFields, Ref,
+    Remainder, TableId, TableSet, Taken, TypedRow,
 };
 
-use super::codes::ProcessingTransfer;
+use super::codes::{ProcessingReceipt, ProcessingReturn, ProcessingTransfer};
 use super::common::{DealDraft, G, GoodsItem, check_agent, check_goods, line_no, load_agent};
+use super::processing_receipt::{MaterialLine, ProcessingReceiptTables};
+use super::processing_return::ProcessingReturnTables;
+use super::remainder::{self, TakingRows};
 use crate::model::AgentKind;
+use crate::queries::agent_stock::held_by_agent;
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ProcessingTransfer => header = ProcessingTransferHeader, tables = ProcessingTransferTables, totals = NoFields
 );
 
@@ -38,7 +42,7 @@ pub struct ProcessingTransferHeader {
     /// The processor, the deal party; filled from the contract while blank.
     #[field(
         label = "Переробник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::PROCESSOR, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -68,6 +72,7 @@ impl DocumentType for ProcessingTransferType {
             "Передача в переробку",
             "Передачі в переробку",
         )
+        .keywords(&["давальницька сировина", "сировина переробнику"])
         .moves(&[StockRecord::CODE, AgentStockRecord::CODE])
         .number_prefix("ППР-")
         .printable()
@@ -129,38 +134,73 @@ pub(crate) fn copy_deal(
     }
 }
 
-/// «На підставі» a transfer to processing: copies its materials (the item and the quantity) into
-/// the rows of the table `table` of the new document, writing `extra` to each.
-pub(crate) fn copy_materials<R>(
+/// «На підставі» a transfer to processing: what the processor still has of its materials into the
+/// rows of the table `table` of the new document, writing `extra` to each: the transfer less what
+/// the posted reports and returns on it took, and no more than the processor holds under the
+/// contract on the date of the document.
+pub(crate) fn copy_materials_left<R>(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &TransferDraft,
+    taken: &Taken,
     doc: &mut Document,
     table: TableId<R, impl Sized>,
     extra: impl Fn(&mut Row),
-) {
-    let rows: Vec<Row> = src
-        .tables
-        .goods
-        .iter()
-        .map(|r| {
-            let mut row = Row::new();
-            row.write_opt(G.item, r.item);
-            row.write_opt(G.qty, r.qty);
-            extra(&mut row);
-            row
-        })
-        .collect();
+) -> Result<Remainder<()>> {
+    let left = taken.rest(|took| materials_left(ctx, src, doc.date, took))?;
+    let rows = remainder::rows_left(&src.tables.goods, left.get(), |r, qty| {
+        let mut row = Row::new();
+        row.write_opt(G.item, r.item);
+        row.write(G.qty, qty);
+        extra(&mut row);
+        row
+    });
     *doc.rows_mut(table.name()) = rows;
+    Ok(left.map(|_| ()))
 }
 
-/// Invariants of a transfer to processing on its structure (`engine::typed::DocInvariants`): the
-/// processing contract and the production stock that a processor takes. The document is read as a
-/// draft, so these errors come together with the generic ones.
+/// What is left at the processor of every row of the transfer `src` on `date`.
+fn materials_left(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &TransferDraft,
+    date: Date,
+    took: &[Document],
+) -> Result<Vec<Qty>> {
+    let taken = remainder::taken_items(
+        took,
+        &[
+            TakingRows {
+                doc_type: ProcessingReceipt::CODE,
+                table: ProcessingReceiptTables::F.materials.name(),
+                item: MaterialLine::F.item.any(),
+                qty: &[MaterialLine::F.qty.any()],
+            },
+            TakingRows {
+                doc_type: ProcessingReturn::CODE,
+                table: ProcessingReturnTables::F.goods.name(),
+                item: G.item.any(),
+                qty: &[G.qty.any()],
+            },
+        ],
+    )?;
+    let deal = (src.header.counterparty, src.header.contract);
+    let held = held_by_agent(ctx, &src.doc.org, deal, date)?;
+    Ok(remainder::left_of_rows(
+        src.tables.goods.iter().map(|r| (r.item, r.qty)),
+        taken,
+        held,
+    ))
+}
+
+/// Invariants of a transfer to processing on its structure
+/// (`module_sdk_ledger::typed::DocInvariants`): the processing contract and the production stock
+/// that a processor takes. The document is read as a draft, so these errors come together with the
+/// generic ones.
 impl DocInvariants for ProcessingTransfer {
     type Reading = DocDraft<ProcessingTransfer>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ProcessingTransferHeader::F;

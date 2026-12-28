@@ -17,15 +17,17 @@
 //! активів»: the groups 10, 11 take no part in the differences (`LAW`) and the assets module leaves
 //! them out of the figures by group. Group 13 is a fixed asset of пп. 14.1.138 (запаси корисних
 //! копалин) without a row: its tax depreciation stays in the line 1.2.1 АМ of the appendix РІ and
-//! the package warns that the two lines differ (unverified). The sub-rows «у тому числі» А3.1, А3
-//! (житлові), А4.1, А5.1, А9.1 (the minimum terms of п. 43, 43¹ and the dwellings of п. 69 підрозд.
-//! 4 розд. XX ПКУ), the row КП (capitalised interest) and the inventory of the assets of п. 43¹
-//! (`R0301`–`R0304`) are not filled: the assets module records none of these attributes.
+//! the package warns that the two lines differ (unverified). The sub-rows «у тому числі» А3.1,
+//! А4.1, А5.1, А9.1 hold the assets depreciated by п. 43¹ підрозд. 4 розд. XX ПКУ
+//! ([`ACCELERATED_ROWS`]). The dwellings of п. 69, the row КП (capitalised interest) and the
+//! inventory of the assets of п. 43¹ of the defence enterprises (`R0301`–`R0304`) are not filled:
+//! the assets module records none of these attributes
+//! ([`super::cells`] says why of each).
 
-use engine::ports::TaxGroupFigures;
-use kernel::Amount;
-use regforms::FormData;
-use regforms::forms::Dec0;
+use module_sdk_ledger::kernel::Amount;
+use module_sdk_ledger::ports::TaxGroupFigures;
+use module_sdk_ledger::xml::forms::Dec0;
+use module_sdk_ledger::xml::{FieldSpec, FormData};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -44,6 +46,9 @@ pub struct AmRow {
     /// The number of the intangible group (column 2 of the rows Н1–Н6).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<u8>,
+    /// A row «у тому числі» of the row before it: its amounts are not added to the totals.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub part: bool,
     /// Column 3 — the carrying amount at the beginning of the reporting period.
     pub begin: Dec0,
     /// Column 4 — at the end of the reporting period.
@@ -212,11 +217,91 @@ const ROWS: &[(&[&str], FormRow)] = &[
     ),
 ];
 
+/// The rows «у тому числі» of the assets depreciated by п. 43¹ підрозд. 4 розд. XX ПКУ, by the row
+/// of their group: `(row of the group, code, element, label)`.
+// not-a-norm: form: the rows of the appendix АМ form; its edition is the XSD of J0110630
+const ACCELERATED_ROWS: &[(&str, &str, &str, &str)] = &[
+    (
+        "А3",
+        "А3.1",
+        "R01031",
+        "у тому числі передавальні пристрої за строками п. 43¹ підрозд. 4 розд. XX ПКУ",
+    ),
+    (
+        "А4",
+        "А4.1",
+        "R01041",
+        "у тому числі за строками п. 43¹ підрозд. 4 розд. XX ПКУ",
+    ),
+    (
+        "А5",
+        "А5.1",
+        "R01051",
+        "у тому числі за строками п. 43¹ підрозд. 4 розд. XX ПКУ",
+    ),
+    (
+        "А9",
+        "А9.1",
+        "R01091",
+        "у тому числі за строками п. 43¹ підрозд. 4 розд. XX ПКУ",
+    ),
+];
+
+/// The row «у тому числі» under the row `parent`, with the accelerated assets of its groups; `None`
+/// when there are none.
+fn accelerated_row(parent: &str, groups: &[TaxGroupFigures]) -> Option<AmRow> {
+    let &(_, code, element, label) = ACCELERATED_ROWS.iter().find(|r| r.0 == parent)?;
+    let mut sums = [Amount::ZERO; 3];
+    for g in groups {
+        if row_of(&g.group).is_some_and(|row| row.0 == parent) {
+            sums[0] += g.accelerated.tax_value_begin;
+            sums[1] += g.accelerated.tax_value_end;
+            sums[2] += g.accelerated.tax_depreciation;
+        }
+    }
+    let [begin, end, depreciation] = sums.map(|a| Dec0::round_uah(a.decimal()));
+    let filled = !(begin.is_zero() && end.is_zero() && depreciation.is_zero());
+    filled.then(|| AmRow {
+        code: code.to_string(),
+        element: element.to_string(),
+        label: label.to_string(),
+        group: None,
+        part: true,
+        begin,
+        end,
+        depreciation,
+    })
+}
+
 /// The form row of a tax group; `None` if the form has «Х».
 fn row_of(group: &str) -> Option<FormRow> {
     ROWS.iter()
         .find(|(groups, _)| groups.contains(&group))
         .map(|&(_, row)| row)
+}
+
+/// The rows of the appendix on the form: the groups that have a row ([`ROWS`]) and the totals А17 and
+/// Н7, each in the columns 3–5; the rows of the intangible assets also have the number of the group.
+pub(super) fn am_field_specs() -> Vec<FieldSpec> {
+    let totals = [
+        ("А17", "R0117", "Сума рядків А1–А16", None),
+        ("Н7", "R0207", "Сума рядків Н1–Н6", None),
+    ];
+    let mut specs = Vec::new();
+    for &(_, code, element, label) in ACCELERATED_ROWS {
+        for graph in ["3", "4", "5"] {
+            specs.push(FieldSpec::new(&format!("{element}G{graph}"), code, label).graph(graph));
+        }
+    }
+    for (code, element, label, group) in ROWS.iter().map(|&(_, row)| row).chain(totals) {
+        if group.is_some() {
+            specs.push(FieldSpec::new(&format!("{element}G2"), code, label).graph("2"));
+        }
+        for graph in ["3", "4", "5"] {
+            specs.push(FieldSpec::new(&format!("{element}G{graph}"), code, label).graph(graph));
+        }
+    }
+    specs
 }
 
 /// The label of a group that has no row in the form.
@@ -236,7 +321,7 @@ type RowSums = (
     &'static str,
     &'static str,
     Option<u8>,
-    [kernel::Amount; 3],
+    [module_sdk_ledger::kernel::Amount; 3],
 );
 
 /// The appendix from the figures of the assets module by tax group. Each row is rounded to
@@ -289,10 +374,12 @@ pub fn am_values(groups: &[TaxGroupFigures]) -> AmValues {
             element: element.to_string(),
             label: label.to_string(),
             group,
+            part: false,
             begin,
             end,
             depreciation,
         });
+        v.rows.extend(accelerated_row(code, groups));
     }
     v.r00121 = v.a17[2] + v.n7[2];
     v
@@ -323,15 +410,15 @@ pub fn am_form(v: &AmValues) -> FormData {
     }
     // The total of the appendix (line 1.2.1, carried to РІ 1.2.1 АМ) is a field of the form; the
     // rows of the groups above are elements by the code of each tax group (data of the form).
-    d.put(regforms::forms::J0110630::R00121G3, v.r00121);
+    d.put(module_sdk_ledger::xml::forms::J0110630::R00121G3, v.r00121);
     d
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::ports::DepreciationDifferences;
-    use engine::testing::amount;
+    use module_sdk_ledger::ports::{AcceleratedFigures, DepreciationDifferences};
+    use module_sdk_ledger::testing::amount;
     use rust_decimal_macros::dec;
 
     fn g(group: &str, begin: &str, end: &str, dep: &str) -> TaxGroupFigures {
@@ -343,7 +430,24 @@ mod tests {
                 tax_depreciation: amount(dep),
                 ..Default::default()
             },
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn accelerated_assets_are_a_part_of_the_row_of_their_group() {
+        let mut machines = g("4", "0", "175000", "80000");
+        machines.accelerated = AcceleratedFigures {
+            tax_value_begin: Amount::ZERO,
+            tax_value_end: amount("65000"),
+            tax_depreciation: amount("55000"),
+        };
+        let v = am_values(&[machines]);
+        let codes: Vec<_> = v.rows.iter().map(|r| r.code.as_str()).collect();
+        assert_eq!(codes, ["А4", "А4.1"]);
+        assert_eq!(v.rows[1].depreciation.decimal(), dec!(55000));
+        assert_eq!(v.a17[2].decimal(), dec!(80000), "the part is not added");
+        assert_eq!(v.r00121.decimal(), dec!(80000));
     }
 
     #[test]

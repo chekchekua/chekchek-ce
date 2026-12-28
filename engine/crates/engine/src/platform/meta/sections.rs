@@ -16,13 +16,15 @@
 //! that the layer above adds through profile hooks ([`crate::AppBuilder::org_profile_hook`]: the
 //! kind of an organization that has none, the defaults of the profile flags, the Дія Сіті status).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::app::App;
 use crate::meta::Placement;
+use crate::platform::access::{AccessView, CatAction, DocAction, PermCode, ProcAction};
+use crate::platform::manifest::{Applied, DatedOnly, NotApplicable};
 
 pub use super::workspace::{Action, SectionRef, SignalInfo, Workspace, WorkspaceAction};
 
@@ -371,6 +373,23 @@ impl Visibility {
                 .map(Visibility::describe)
                 .collect::<Vec<_>>()
                 .join(" або "),
+        }
+    }
+
+    /// What of the condition fails for the profile, for the accountant: of several conditions, only
+    /// those that the organization does not meet («загальна система оподаткування» for a legal entity
+    /// on the single tax, not «юридична особа, загальна система оподаткування»).
+    pub fn describe_failing(&self, p: &dyn ProfileFacts) -> String {
+        match self {
+            Visibility::All { of } => of
+                .iter()
+                .filter(|v| !v.holds(p))
+                .map(|v| v.describe_failing(p))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Visibility::Flag { .. } | Visibility::Not { .. } | Visibility::Any { .. } => {
+                self.describe()
+            }
         }
     }
 
@@ -1013,7 +1032,6 @@ pub fn past_data(
     org: &kernel::Id,
     today: &dyn ProfileFacts,
 ) -> crate::error::Result<PastData> {
-    use crate::platform::manifest::{Applied, DatedOnly};
     let app = ctx.app();
     let mut out = PastData::default();
     // Only the types that do not apply today, each read from the end of its documents' index (a
@@ -1075,249 +1093,372 @@ pub fn sections_with(
     all: bool,
     extra: &[ExtraReport],
     past: &PastData,
-    view: &crate::platform::access::AccessView,
+    view: &AccessView,
 ) -> Vec<MenuSection> {
-    use crate::platform::access::{CatAction, DocAction, PermCode, ProcAction};
-    let filtered = !view.is_all();
-    let can = |p: PermCode| view.can_code(&p);
-    use crate::platform::manifest::Applied;
-    let applies = |item: Applied<'_>, narrow: Option<&Visibility>| {
-        profile.is_none_or(|p| app.applies(item, narrow, p))
+    let mut menu = Menu {
+        app,
+        profile,
+        all,
+        past,
+        view,
+        content: BTreeMap::new(),
+        held_by_data: BTreeSet::new(),
+        held: BTreeSet::new(),
     };
-    let visible_for =
-        |v: &Option<Visibility>| profile.is_none_or(|p| v.as_ref().is_none_or(|v| v.holds(p)));
-    // Why an item the organization does not use is hidden, and what to switch on (only with `all`,
-    // which lists hidden items)
-    let why = |item: Applied<'_>, narrow: Option<&Visibility>| -> Option<String> {
-        let n = app
-            .applicability(item, narrow, profile?)
+    menu.documents();
+    menu.catalogs();
+    menu.reports(extra);
+    menu.processors();
+    menu.sections()
+}
+
+/// The menu being built ([`sections_with`]).
+struct Menu<'a> {
+    app: &'a App,
+    profile: Option<&'a dyn ProfileFacts>,
+    all: bool,
+    past: &'a PastData,
+    view: &'a AccessView,
+    /// Section → group → items.
+    content: BTreeMap<String, BTreeMap<String, Vec<Item>>>,
+    /// Sections kept visible by a journal that stays for reading.
+    held_by_data: BTreeSet<String>,
+    /// Sections kept by one of the caller's items even though `base` grants it
+    /// (`ProcessorMeta::holds_section`).
+    held: BTreeSet<String>,
+}
+
+impl Menu<'_> {
+    fn can(&self, p: PermCode) -> bool {
+        self.view.can_code(&p)
+    }
+
+    fn applies(&self, item: Applied<'_>, narrow: Option<&Visibility>) -> bool {
+        self.profile
+            .is_none_or(|p| self.app.applies(item, narrow, p))
+    }
+
+    fn visible_for(&self, when: &Option<Visibility>) -> bool {
+        self.profile
+            .is_none_or(|p| when.as_ref().is_none_or(|v| v.holds(p)))
+    }
+
+    /// Why an item the organization does not use is hidden, and what to switch on (only with `all`,
+    /// which lists hidden items).
+    fn why(&self, item: Applied<'_>, narrow: Option<&Visibility>) -> Option<String> {
+        let n = self
+            .app
+            .applicability(item, narrow, self.profile?)
             .not_applicable()?
             .clone();
-        Some(match n.hint {
-            Some(h) => format!("Не застосовується: {}; {h}", n.reason),
-            None => format!("Не застосовується: {}", n.reason),
-        })
-    };
-    // Section -> group -> items.
-    let mut content: BTreeMap<String, BTreeMap<String, Vec<Item>>> = BTreeMap::new();
-    // Sections kept visible by a journal that stays for reading.
-    let mut held_by_data = std::collections::BTreeSet::new();
-    let mut push = |section: &str, group: &str, label: &str, item: MenuItem| {
-        content
+        Some(not_applied(&n))
+    }
+
+    /// The same for an item kept only by the condition of its place (a saved variant).
+    fn why_of(&self, when: Option<&Visibility>) -> Option<String> {
+        let when = when?;
+        Some(not_applied(&NotApplicable::of(
+            &when.describe(),
+            when,
+            self.profile?,
+        )))
+    }
+
+    fn push(&mut self, section: &str, group: &str, label: &str, item: MenuItem) {
+        self.content
             .entry(section.to_string())
             .or_default()
             .entry(group.to_string())
             .or_default()
             .push((item.order, label.to_string(), item));
-    };
-    for m in app.document_metas() {
-        if !can(PermCode::document(&m.code, DocAction::Read)) {
-            continue;
-        }
-        let creatable = !m.system && can(PermCode::document(&m.code, DocAction::Create));
-        for p in &m.placements {
-            let vis = applies(Applied::Document(&m.code), p.visible.as_ref());
-            // A journal that no longer applies but has documents stays for reading
-            let past_data = !vis && past.types.contains_key(&m.code);
-            if vis || past_data || all {
-                let mut item = item_of(
-                    profile,
-                    MenuItemKind::Document,
-                    &m.code,
-                    &m.label_plural,
-                    p,
-                    vis || past_data,
-                    &m.module,
-                );
-                item.create = Some(creatable && vis);
-                if !vis && !past_data {
-                    item.hint = why(Applied::Document(&m.code), p.visible.as_ref());
+    }
+
+    fn documents(&mut self) {
+        for m in self.app.document_metas() {
+            if !self.can(PermCode::document(&m.code, DocAction::Read)) {
+                continue;
+            }
+            let creatable = !m.system && self.can(PermCode::document(&m.code, DocAction::Create));
+            for p in &m.placements {
+                let vis = self.applies(Applied::Document(&m.code), p.visible.as_ref());
+                // A journal that no longer applies but has documents stays for reading
+                let past_data = !vis && self.past.types.contains_key(&m.code);
+                if vis || past_data || self.all {
+                    let mut item = item_of(
+                        self.profile,
+                        MenuItemKind::Document,
+                        &m.code,
+                        &m.label_plural,
+                        p,
+                        vis || past_data,
+                        &m.module,
+                    );
+                    item.create = Some(creatable && vis);
+                    if !vis && !past_data {
+                        item.hint = self.why(Applied::Document(&m.code), p.visible.as_ref());
+                    }
+                    if past_data {
+                        item.hint =
+                            Some(past_hint(self.past.types.get(&m.code).copied().flatten()));
+                        self.held_by_data.insert(p.section.clone());
+                    }
+                    self.push(&p.section, &p.group, &m.label_plural, item);
                 }
-                if past_data {
-                    item.hint = Some(match past.types.get(&m.code).copied().flatten() {
-                        Some(since) => format!(
-                            "Не застосовується з {}: лише перегляд документів минулих періодів",
-                            kernel::format_date_ua(since)
-                        ),
-                        None => {
-                            "Не застосовується до організації: лише перегляд наявних документів"
-                                .to_string()
-                        }
-                    });
-                    held_by_data.insert(p.section.clone());
-                }
-                push(&p.section, &p.group, &m.label_plural, item);
             }
         }
     }
-    for m in app.catalog_metas() {
-        if !can(PermCode::catalog(&m.code, CatAction::Read)) {
-            continue;
-        }
-        for p in &m.placements {
-            let vis = applies(Applied::Catalog(&m.code), p.visible.as_ref());
-            if vis || all {
-                let item = item_of(
-                    profile,
+
+    fn catalogs(&mut self) {
+        for m in self.app.catalog_metas() {
+            if !self.can(PermCode::catalog(&m.code, CatAction::Read)) {
+                continue;
+            }
+            for p in &m.placements {
+                let vis = self.applies(Applied::Catalog(&m.code), p.visible.as_ref());
+                if vis || self.all {
+                    let mut item = item_of(
+                        self.profile,
+                        MenuItemKind::Catalog,
+                        &m.code,
+                        &m.label_plural,
+                        p,
+                        vis,
+                        &m.module,
+                    );
+                    if !vis {
+                        item.hint = self.why(Applied::Catalog(&m.code), p.visible.as_ref());
+                    }
+                    self.push(&p.section, &p.group, &m.label_plural, item);
+                }
+            }
+            // «Довідники» lists every catalog type that applies to the organization (a ФОП in group 1
+            // does not see the payroll and VAT catalogs): by its module and by its places in the
+            // menu, when none of them concerns the organization.
+            let narrow = self.narrow_of(m);
+            let vis = self.applies(Applied::Catalog(&m.code), narrow.as_ref());
+            if vis || self.all {
+                let p = Placement::new("catalogs", "catalogs", 0);
+                let mut item = item_of(
+                    self.profile,
                     MenuItemKind::Catalog,
                     &m.code,
                     &m.label_plural,
-                    p,
+                    &p,
                     vis,
                     &m.module,
                 );
-                push(&p.section, &p.group, &m.label_plural, item);
-            }
-        }
-        // «Довідники» lists every catalog type that applies to the organization (a ФОП in group 1
-        // does not see the payroll and VAT catalogs)
-        let vis = applies(Applied::Catalog(&m.code), None);
-        if vis || all {
-            let p = Placement::new("catalogs", "catalogs", 0);
-            let mut item = item_of(
-                profile,
-                MenuItemKind::Catalog,
-                &m.code,
-                &m.label_plural,
-                &p,
-                vis,
-                &m.module,
-            );
-            if !vis {
-                item.hint = why(Applied::Catalog(&m.code), None);
-            }
-            push("catalogs", "catalogs", &m.label_plural, item);
-        }
-    }
-    for m in app.report_metas() {
-        if !can(PermCode::report(&m.code)) {
-            continue;
-        }
-        for p in &m.placements {
-            let vis = applies(Applied::Report(&m.code), p.visible.as_ref());
-            if vis || all {
-                let item = item_of(
-                    profile,
-                    MenuItemKind::Report,
-                    &m.code,
-                    &m.label,
-                    p,
-                    vis,
-                    &m.module,
-                );
-                push(&p.section, &p.group, &m.label, item);
+                if !vis {
+                    item.hint = self.why(Applied::Catalog(&m.code), narrow.as_ref());
+                }
+                self.push("catalogs", "catalogs", &m.label_plural, item);
             }
         }
     }
-    for (code, label, p) in extra {
-        if !can(PermCode::report(code)) {
-            continue;
-        }
-        let vis = visible_for(&p.visible);
-        if vis || all {
-            let mut item = item_of(profile, MenuItemKind::Report, code, label, p, vis, "engine");
-            item.variant = Some(true);
-            push(&p.section, &p.group, label, item);
-        }
+
+    /// The condition of the places of the catalog `m` in the menu: some of them concerns the
+    /// organization. `None` if there is a place for everyone, or no place at all.
+    fn narrow_of(&self, m: &crate::meta::CatalogTypeMeta) -> Option<Visibility> {
+        let conditions: Option<Vec<Visibility>> =
+            m.placements.iter().map(|p| p.visible.clone()).collect();
+        conditions.filter(|of| !of.is_empty()).map(Visibility::any)
     }
-    // Sections kept by one of the caller's items even though `base` grants it
-    // (`ProcessorMeta::holds_section`).
-    let mut held = std::collections::BTreeSet::new();
-    for pr in app.processors() {
-        if !can(PermCode::processor(&pr.code, ProcAction::View)) {
-            continue;
-        }
-        let vis = applies(Applied::Processor(&pr.code), None);
-        if vis || all {
-            if pr.holds_section {
-                held.insert(pr.section.clone());
-            }
-            let p = Placement::new(&pr.section, &pr.group, pr.order);
-            let mut item = item_of(
-                profile,
-                MenuItemKind::Processor,
-                &pr.code,
-                &pr.label,
-                &p,
-                vis,
-                &pr.module,
-            );
-            item.route = pr.route.clone();
-            item.method = pr.method.clone();
-            item.hint = pr.hint.clone();
-            item.on_month = pr.on_month;
-            item.actions = pr.actions.clone();
-            push(&pr.section, &pr.group, &pr.label, item);
-        }
-    }
-    let mut out = Vec::new();
-    let mut hotkey = 0;
-    for s in app.sections() {
-        let visible = visible_for(&s.visible) || held_by_data.contains(&s.code);
-        if !visible && !all {
-            continue;
-        }
-        // saturate: a section without groups has none
-        let groups_of = content.remove(&s.code).unwrap_or_default();
-        // A section with nothing of the caller's own disappears, along with its Alt number.
-        if filtered && !keeps_section(view, s.code.as_str(), &groups_of, held.contains(&s.code)) {
-            continue;
-        }
-        let mut groups = Vec::new();
-        for (gcode, glabel) in GROUPS {
-            let Some(mut items) = groups_of.get(*gcode).cloned() else {
+
+    /// The reports and the saved variants `extra` placed in the sections.
+    fn reports(&mut self, extra: &[ExtraReport]) {
+        for m in self.app.report_metas() {
+            if !self.can(PermCode::report(&m.code)) {
                 continue;
-            };
-            items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            groups.push(MenuGroup {
-                code: gcode.to_string(),
-                label: glabel.to_string(),
-                items: items.into_iter().map(|(_, _, v)| v).collect(),
-            });
-        }
-        let mut section = MenuSection {
-            code: s.code.clone(),
-            label: s.label.clone(),
-            icon: s.icon.clone(),
-            accent: s.accent,
-            order: s.order,
-            help: s.help.clone(),
-            visible,
-            groups,
-            hotkey: None,
-            hidden_hint: None,
-            workspace: None,
-        };
-        section.workspace =
-            super::workspace::workspace_of(app, profile, view, &section, &s.summary);
-        if visible {
-            hotkey += 1;
-            if hotkey <= 9 {
-                section.hotkey = Some(hotkey);
             }
-        } else {
-            // A section that a card flag switches on says what to switch on, to a ФОП too («ОЗ і
-            // НМА» and «Виробництво» are not only for legal entities).
-            let switch_on = match (profile, &s.visible) {
-                (Some(p), Some(when)) => {
-                    crate::platform::manifest::NotApplicable::of("", when, p).hint
+            for p in &m.placements {
+                let vis = self.applies(Applied::Report(&m.code), p.visible.as_ref());
+                if vis || self.all {
+                    let mut item = item_of(
+                        self.profile,
+                        MenuItemKind::Report,
+                        &m.code,
+                        &m.label,
+                        p,
+                        vis,
+                        &m.module,
+                    );
+                    if !vis {
+                        item.hint = self.why(Applied::Report(&m.code), p.visible.as_ref());
+                    }
+                    self.push(&p.section, &p.group, &m.label, item);
                 }
-                _ => None,
-            };
-            let hint = match (profile, &s.hidden_hint) {
-                (Some(p), _) if p.holds(ProfileFlag::Fop) => {
-                    // saturate: a section switched off for an entrepreneur without its own reason
-                    // gets the default one
-                    switch_on.unwrap_or_else(|| "не використовується для ФОП".to_string())
-                }
-                (_, Some(h)) => h.clone(),
-                _ => "не використовується організацією".to_string(),
-            };
-            section.hidden_hint = Some(hint);
+            }
         }
-        out.push(section);
+        for (code, label, p) in extra {
+            if !self.can(PermCode::report(code)) {
+                continue;
+            }
+            let vis = self.visible_for(&p.visible);
+            if vis || self.all {
+                let mut item = item_of(
+                    self.profile,
+                    MenuItemKind::Report,
+                    code,
+                    label,
+                    p,
+                    vis,
+                    "engine",
+                );
+                item.variant = Some(true);
+                if !vis {
+                    item.hint = self.why_of(p.visible.as_ref());
+                }
+                self.push(&p.section, &p.group, label, item);
+            }
+        }
     }
-    out
+
+    fn processors(&mut self) {
+        for pr in self.app.processors() {
+            if !self.can(PermCode::processor(&pr.code, ProcAction::View)) {
+                continue;
+            }
+            let vis = self.applies(Applied::Processor(&pr.code), None);
+            if vis || self.all {
+                if pr.holds_section {
+                    self.held.insert(pr.section.clone());
+                }
+                let p = Placement::new(&pr.section, &pr.group, pr.order);
+                let mut item = item_of(
+                    self.profile,
+                    MenuItemKind::Processor,
+                    &pr.code,
+                    &pr.label,
+                    &p,
+                    vis,
+                    &pr.module,
+                );
+                item.route = pr.route.clone();
+                item.method = pr.method.clone();
+                item.hint = if vis {
+                    pr.hint.clone()
+                } else {
+                    self.why(Applied::Processor(&pr.code), None)
+                };
+                item.on_month = pr.on_month;
+                item.actions = pr.actions.clone();
+                self.push(&pr.section, &pr.group, &pr.label, item);
+            }
+        }
+    }
+
+    /// The sections in order with their groups and items.
+    fn sections(&self) -> Vec<MenuSection> {
+        let mut out = Vec::new();
+        let mut hotkey = 0;
+        for s in self.app.sections() {
+            let visible = self.visible_for(&s.visible) || self.held_by_data.contains(&s.code);
+            if !visible && !self.all {
+                continue;
+            }
+            let empty = BTreeMap::new();
+            // saturate: a section without groups has none
+            let groups_of = self.content.get(&s.code).unwrap_or(&empty);
+            // A section with nothing of the caller's own disappears, along with its Alt number.
+            if !self.view.is_all()
+                && !keeps_section(
+                    self.view,
+                    s.code.as_str(),
+                    groups_of,
+                    self.held.contains(&s.code),
+                )
+            {
+                continue;
+            }
+
+            let mut section = MenuSection {
+                code: s.code.clone(),
+                label: s.label.clone(),
+                icon: s.icon.clone(),
+                accent: s.accent,
+                order: s.order,
+                help: s.help.clone(),
+                visible,
+                groups: menu_groups(groups_of),
+                hotkey: None,
+                hidden_hint: None,
+                workspace: None,
+            };
+            section.workspace = super::workspace::workspace_of(
+                self.app,
+                self.profile,
+                self.view,
+                &section,
+                &s.summary,
+            );
+            if visible {
+                hotkey += 1;
+                if hotkey <= 9 {
+                    section.hotkey = Some(hotkey);
+                }
+            } else {
+                section.hidden_hint =
+                    Some(self.hidden_hint(s.visible.as_ref(), s.hidden_hint.as_ref()));
+            }
+            out.push(section);
+        }
+        out
+    }
+
+    /// Why a section is hidden. `own` is its own reason.
+    fn hidden_hint(&self, when: Option<&Visibility>, own: Option<&String>) -> String {
+        // A section that a card flag switches on says what to switch on, to a ФОП too («ОЗ і
+        // НМА» and «Виробництво» are not only for legal entities).
+        let switch_on = match (self.profile, when) {
+            (Some(p), Some(when)) => NotApplicable::of("", when, p).hint,
+            _ => None,
+        };
+        match (self.profile, own) {
+            (Some(p), _) if p.holds(ProfileFlag::Fop) => {
+                // saturate: a section switched off for an entrepreneur without its own reason
+                // gets the default one
+                switch_on.unwrap_or_else(|| "не використовується для ФОП".to_string())
+            }
+            (_, Some(h)) => h.clone(),
+            _ => "не використовується організацією".to_string(),
+        }
+    }
+}
+
+/// Why an item does not apply to the organization, and what to switch on when a switch helps.
+fn not_applied(n: &NotApplicable) -> String {
+    match &n.hint {
+        Some(h) => format!("Не застосовується: {}; {h}", n.reason),
+        None => format!("Не застосовується: {}", n.reason),
+    }
+}
+
+/// The groups of a section in their order, the items by their order and label.
+fn menu_groups(groups_of: &BTreeMap<String, Vec<Item>>) -> Vec<MenuGroup> {
+    let mut groups = Vec::new();
+    for (code, label) in GROUPS {
+        let Some(mut items) = groups_of.get(*code).cloned() else {
+            continue;
+        };
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        groups.push(MenuGroup {
+            code: code.to_string(),
+            label: label.to_string(),
+            items: items.into_iter().map(|(_, _, v)| v).collect(),
+        });
+    }
+    groups
+}
+
+/// The hint of a journal that no longer applies but has documents: it stays for reading. `since` is
+/// the first day it does not apply, if it applied before.
+fn past_hint(since: Option<chrono::NaiveDate>) -> String {
+    match since {
+        Some(since) => format!(
+            "Не застосовується з {}: лише перегляд документів минулих періодів",
+            kernel::format_date_ua(since)
+        ),
+        None => "Не застосовується до організації: лише перегляд наявних документів".to_string(),
+    }
 }
 
 /// The home sections of the screens every user has (the brick `base`): «Головне», where work starts
@@ -1333,12 +1474,11 @@ const BASE_HOMES: [Section; 2] = [Section::Main, Section::Admin];
 /// that every user opens from the screen that needs it, not a reason to show a section for work
 /// they do not do (scenario 1: «Зарплатник не бачить банку»).
 fn keeps_section(
-    view: &crate::platform::access::AccessView,
+    view: &AccessView,
     section: &str,
     groups: &BTreeMap<String, Vec<Item>>,
     held: bool,
 ) -> bool {
-    use crate::platform::access::{CatAction, DocAction, PermCode, ProcAction};
     let mut items = groups.values().flatten().map(|(_, _, i)| i).peekable();
     if items.peek().is_none() {
         return false;
@@ -1367,10 +1507,7 @@ pub(crate) fn is_base_home(section: &str) -> bool {
 /// Whether `p` is a permission of the brick `base`, which every user has. Outside the home sections
 /// of `base` it does not keep a section: the one rule for both the menu (`meta.sections`) and the
 /// hidden sections of the description for the caller (`api.overview`).
-pub(crate) fn of_base(
-    catalog: &crate::platform::access::AccessCatalog,
-    p: &crate::platform::access::PermCode,
-) -> bool {
+pub(crate) fn of_base(catalog: &crate::platform::access::AccessCatalog, p: &PermCode) -> bool {
     match (
         catalog.brick(crate::platform::access::view::EVERYONE),
         catalog.index(p),

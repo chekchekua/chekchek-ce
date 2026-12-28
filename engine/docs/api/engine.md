@@ -3,7 +3,7 @@
 
 Довідники, документи, проведення, план рахунків, звіти ГК
 
-[← Зміст](README.md). Методів: 152; типів документів: 4; звітів: 17. Для агента те саме дає `api.module {code: "engine"}`.
+[← Зміст](README.md). Методів: 168; типів документів: 4; звітів: 17. Для агента те саме дає `api.module {code: "engine"}`.
 
 ## Типи документів
 
@@ -20,6 +20,7 @@
 |---|---|
 | `catalog:organization` | Організація |
 | `catalog:counterparty` | Контрагент |
+| `catalog:counterparty_branch` | Філія контрагента |
 | `catalog:contract` | Договір |
 | `catalog:item` | Номенклатура |
 | `catalog:division` | Підрозділ |
@@ -80,21 +81,24 @@
 - [`access.userRoles.set`](#accessuserrolesset) — Ролі користувача
 - [`analytics.derived.list`](#analyticsderivedlist) — Похідна аналітика елемента з дати
 - [`analytics.derived.set`](#analyticsderivedset) — Похідне значення виду аналітики від елемента з дати
+- [`analytics.estimate.set`](#analyticsestimateset) — Оцінка всіх витрат об'єкта
 - [`analytics.field.list`](#analyticsfieldlist) — Поля блоку «Аналітика» документів на дату
 - [`analytics.price.list`](#analyticspricelist) — Ціна об'єкта витрат з дати
 - [`analytics.price.set`](#analyticspriceset) — Ціна об'єкта витрат з дати
+- [`analytics.revenueMethod.list`](#analyticsrevenuemethodlist) — Способи визнання доходу об'єкта
+- [`analytics.revenueMethod.set`](#analyticsrevenuemethodset) — Спосіб визнання доходу об'єкта
 - [`analytics.rule.list`](#analyticsrulelist) — Правила аналітики організації на дату
 - [`analytics.rule.set`](#analyticsruleset) — Нова редакція правил аналітики з дати
-- [`api.guide`](#apiguide) — Рецепти типових завдань: перелік або кроки з викликами й шаблонами параметрів
-- [`api.method`](#apimethod) — Повний опис методу: параметри, результат, помилки з підказками, пов'язані методи
-- [`api.module`](#apimodule) — Модуль, область або простір методів: методи одним рядком, простори, модель даних
-- [`api.overview`](#apioverview) — Огляд API: система, поняття, конвенції, помилки, модулі й рецепти — перший виклик
-- [`api.prompt`](#apiprompt) — Інструкція для ШІ-агента: знайомство з API, домовленості, безпека, спосіб виклику
-- [`api.schema`](#apischema) — Схема: тіло документа, елемент довідника, параметри звіту, форма ДПС, спільна схема або дані помилки
+- [`api.guide`](#apiguide) — Рецепти типових завдань: перелік або кроки з викликами
+- [`api.method`](#apimethod) — Повний опис методу: параметри, результат, помилки, пов'язані методи
+- [`api.module`](#apimodule) — Модуль, область або простір методів: методи й модель даних
+- [`api.overview`](#apioverview) — Огляд API: конвенції, помилки, модулі й рецепти — перший виклик
+- [`api.prompt`](#apiprompt) — Інструкція для ШІ-агента: API, домовленості, безпека, спосіб виклику
+- [`api.schema`](#apischema) — Схема документа, елемента довідника, параметрів звіту, форми ДПС, помилки
 - [`api.search`](#apisearch) — Пошук методів, типів документів, довідників, звітів, форм ДПС і рецептів за словами назв
 - [`attachment.create`](#attachmentcreate) — Прикріпити файли до документа чи елемента довідника
-- [`attachment.get`](#attachmentget) — Файл, прикріплений до документа чи елемента довідника, з вмістом
-- [`attachment.list`](#attachmentlist) — Файли документа чи елемента довідника (для документа — і файли його договору)
+- [`attachment.get`](#attachmentget) — Файл документа чи елемента довідника, з вмістом
+- [`attachment.list`](#attachmentlist) — Файли документа (і його договору) чи елемента довідника
 - [`attachment.markDeleted`](#attachmentmarkdeleted) — Позначка на вилучення файлу (файл лишається в базі)
 - [`audit.chain.check`](#auditchaincheck) — Перевірка цілісності журналу змін (ланцюжок SHA-256) порціями
 - [`audit.entry.list`](#auditentrylist) — Історія змін одного об'єкта з журналу, від новіших
@@ -105,22 +109,25 @@
 - [`catalog.get`](#catalogget) — Елемент довідника
 - [`catalog.list`](#cataloglist) — Список елементів довідника
 - [`catalog.markDeleted`](#catalogmarkdeleted) — Позначка на вилучення елемента довідника
-- [`catalog.new`](#catalognew) — Шаблон нового елемента довідника для створення з поля вибору
+- [`catalog.new`](#catalognew) — Шаблон нового елемента довідника
 - [`catalog.save`](#catalogsave) — Створення або зміна елемента довідника
 - [`catalog.version.diff`](#catalogversiondiff) — Порівняння двох версій елемента довідника або версії з незаписаною карткою
 - [`catalog.version.get`](#catalogversionget) — Елемент довідника певної версії з автором
 - [`catalog.version.list`](#catalogversionlist) — Історія версій елемента довідника: автор, час, дія і що змінилося
-- [`catalog.version.restore`](#catalogversionrestore) — Відновлення попередньої версії елемента довідника як нової версії
+- [`catalog.version.restore`](#catalogversionrestore) — Відновлення попередньої версії елемента довідника як нової
 - [`changes.since`](#changessince) — Зміни бази після курсора, збірка, присутність
 - [`choice.links.calculate`](#choicelinkscalculate) — Зв'язки полів форми довідника чи параметрів звіту після зміни поля
 - [`closing.afterUpdate.step`](#closingafterupdatestep) — Крок перезакриття місяців після оновлення програми
-- [`closing.impact.start`](#closingimpactstart) — Звіт впливу перезакриття: зміни проводок закриття, ОСВ і декларації ПДВ
+- [`closing.impact.start`](#closingimpactstart) — Вплив перезакриття: зміни проводок, ОСВ і декларації ПДВ
 - [`closing.impactProgress.get`](#closingimpactprogressget) — Поступ звіту впливу: місяць і крок закриття
 - [`closing.month.close`](#closingmonthclose) — Закриття місяця з установленням дати заборони
-- [`closing.month.get`](#closingmonthget) — Стан закриття місяця з кроками: результат, проводки й діагностики кожного кроку
-- [`closing.month.list`](#closingmonthlist) — Стан закриття місяців року (місяці до початку обліку — before_start)
+- [`closing.month.get`](#closingmonthget) — Кроки закриття місяця: стан, проводки й діагностики
+- [`closing.month.keep`](#closingmonthkeep) — Лишає як є місяць, закритий за попереднім розрахунком
+- [`closing.month.list`](#closingmonthlist) — Стан закриття місяців року
 - [`closing.month.preview`](#closingmonthpreview) — Попередній перегляд закриття місяця без збереження
-- [`closing.month.reopen`](#closingmonthreopen) — Відкриття місяця: скасовує закриття цього і всіх пізніших місяців
+- [`closing.month.reopen`](#closingmonthreopen) — Скасовує закриття місяця і всіх пізніших
+- [`closing.newRules.apply`](#closingnewrulesapply) — Вмикає нові правила програми з відкритого місяця
+- [`closing.newRules.compare`](#closingnewrulescompare) — Різниця сум закриття за новими правилами
 - [`closing.plan.get`](#closingplanget) — План закриття
 - [`closing.plan.step`](#closingplanstep) — Наступний крок плану закриття місяця
 - [`closing.trial.step`](#closingtrialstep) — Пробне перезакриття закритого місяця
@@ -136,14 +143,24 @@
 - [`doc.new`](#docnew) — Нова незбережена чернетка (типова або на підставі)
 - [`doc.number.set`](#docnumberset) — Новий внутрішній № документа
 - [`doc.post`](#docpost) — Проведення (перепроведення) документа
-- [`doc.recalculate`](#docrecalculate) — Перерахунок сум документа без збереження (зі зв'язками змінених полів)
+- [`doc.recalculate`](#docrecalculate) — Перерахунок сум документа без збереження
 - [`doc.repost`](#docrepost) — Перепроведення документів за період
+- [`doc.requisites.get`](#docrequisitesget) — Реквізити сторін документа проти карток
+- [`doc.requisites.refresh`](#docrequisitesrefresh) — Узяти реквізити сторін з карток
 - [`doc.save`](#docsave) — Запис документа
 - [`doc.unpost`](#docunpost) — Скасування проведення
 - [`doc.version.diff`](#docversiondiff) — Порівняння двох версій документа або версії з незаписаною формою
 - [`doc.version.get`](#docversionget) — Знімок документа певної версії з автором
 - [`doc.version.list`](#docversionlist) — Історія версій документа: автор, час, дія і що змінилося
-- [`doc.version.restore`](#docversionrestore) — Відновлення вмісту попередньої версії документа як нової версії
+- [`doc.version.restore`](#docversionrestore) — Відновлення вмісту попередньої версії документа як нової
+- [`events.ack`](#eventsack) — Підтвердження прочитаних подій
+- [`events.since`](#eventssince) — Події обліку після курсора
+- [`ext.define`](#extdefine) — Оголосити поля й дії сервісу
+- [`ext.list`](#extlist) — Поля й дії зовнішніх сервісів
+- [`ext.remove`](#extremove) — Вилучити поля й дії сервісу
+- [`ext.service.create`](#extservicecreate) — Зареєструвати зовнішній сервіс
+- [`ext.service.list`](#extservicelist) — Зовнішні сервіси
+- [`ext.serviceToken.create`](#extservicetokencreate) — Новий токен сервісу
 - [`integrity.reconciliation.get`](#integrityreconciliationget) — Звірка на дату: регістри-дзеркала проти сальдо рахунків
 - [`integrity.repost.start`](#integrityrepoststart) — Пробне перепроведення документів періоду з порівнянням рухів
 - [`integrity.start`](#integritystart) — Перевірка цілісності обліку: регістри й проводки, сальдо після закриття
@@ -188,11 +205,11 @@
 - [`policy.get`](#policyget) — Облікова політика організації на дату
 - [`policy.set`](#policyset) — Встановлення облікової політики з дати
 - [`presence.set`](#presenceset) — Що відкрито в цьому вікні: документ або елемент довідника, перегляд чи редагування
-- [`rates.check`](#ratescheck) — Що змінить новий курс з дати: курс, який він замінить, і закриті періоди
+- [`rates.check`](#ratescheck) — Що змінить новий курс: попередній курс і закриті періоди
 - [`rates.get`](#ratesget) — Курс валюти на дату
 - [`rates.import`](#ratesimport) — Курси НБУ з файлу bank.gov.ua
 - [`rates.list`](#rateslist) — Історія курсів
-- [`rates.set`](#ratesset) — Встановлення курсу валюти; наявний курс на ту саму дату замінюється
+- [`rates.set`](#ratesset) — Курс валюти на дату; наявний на ту саму дату замінюється
 - [`referenceData.apply`](#referencedataapply) — Застосувати довідкові дані
 - [`referenceData.diff`](#referencedatadiff) — Довідкові дані: що зміниться під час застосування
 - [`referenceData.list`](#referencedatalist) — Довідкові дані: пакети й набори
@@ -216,22 +233,22 @@
 - [`settings.reset`](#settingsreset) — Повернення налаштуванню програми типового значення
 - [`settings.set`](#settingsset) — Зміна налаштування програми
 - [`settlements.balance.list`](#settlementsbalancelist) — Залишки розрахунків з контрагентами за договорами
-- [`setup.balanceTables.get`](#setupbalancetablesget) — Таблиці «Інших залишків» майстра: рахунки «Капітал і інше», рахунки податків, рахунок і сторона нового рядка
+- [`setup.balanceTables.get`](#setupbalancetablesget) — Таблиці «Інших залишків» майстра: рахунки й сторони рядків
 - [`setup.draft.get`](#setupdraftget) — Чернетка майстра
 - [`setup.draft.set`](#setupdraftset) — Збереження чернетки майстра
 - [`setup.preview`](#setuppreview) — Перегляд створення
-- [`setup.profileDefault.get`](#setupprofiledefaultget) — Типові опції облікової політики й ознаки профілю нової організації за профілем; ознаки, які для профілю щось вмикають
+- [`setup.profileDefault.get`](#setupprofiledefaultget) — Типові опції облікової політики й ознаки профілю нової організації
 - [`setup.taxOption.list`](#setuptaxoptionlist) — Системи оподаткування для виду суб'єкта
 - [`system.info.get`](#systeminfoget) — Версія, шлях до бази, модулі, поточна дата
 - [`system.reset`](#systemreset) — Перестворює базу (лише для демо)
 - [`ui.prefs.get`](#uiprefsget) — Налаштування користувача в базі
 - [`ui.prefs.set`](#uiprefsset) — Зміна налаштувань користувача (null — видалити)
 - [`ui.target.resolve`](#uitargetresolve) — Посилання на екрани
-- [`user.agentToken.create`](#useragenttokencreate) — Видати собі токен ШІ-агента (показується один раз): агент діятиме від вашого імені
+- [`user.agentToken.create`](#useragenttokencreate) — Видати собі токен ШІ-агента: він діятиме від вашого імені
 - [`user.agentToken.list`](#useragenttokenlist) — Токени ШІ-агентів користувачів бази
 - [`user.agentToken.revoke`](#useragenttokenrevoke) — Відкликати токен агента
 - [`user.create`](#usercreate) — Створення користувача
-- [`user.disable`](#userdisable) — Вимкнути користувача: без входу й сеансів, ім'я лишається в журналі
+- [`user.disable`](#userdisable) — Вимкнути користувача: без входу й сеансів
 - [`user.enable`](#userenable) — Увімкнути вимкненого користувача
 - [`user.list`](#userlist) — Користувачі бази
 - [`user.setPassword`](#usersetpassword) — Задати пароль користувача
@@ -260,7 +277,7 @@
 
 ```json
 {"permission":"catalog:organization:CHOOSE"}
-→ {"user":{"id":"$intern","name":"Стажер Тимчасовий"},"roles":[],"all":false,"count":20,"permissions":[{"code":"catalog:organization:CHOOSE","label":"Вибір: Організація","granted":true,"reason":"«Базовий доступ»","via":[{"kind":"BRICK","code":"base","label":"Базовий доступ"}]}],"givenBy":[]}
+→ {"user":{"id":"$intern","name":"Стажер Тимчасовий"},"roles":[],"all":false,"count":21,"permissions":[{"code":"catalog:organization:CHOOSE","label":"Вибір: Організація","granted":true,"reason":"«Базовий доступ»","via":[{"kind":"BRICK","code":"base","label":"Базовий доступ"}]}],"givenBy":[]}
 ```
 
 ### access.permissionTree.get
@@ -284,7 +301,7 @@
 
 ```json
 {}
-→ {"count":1521,"sections":[{"code":"main","label":"Головне"},{"code":"sales","label":"Продаж"},{"code":"purchases","label":"Закупівля"}],"kinds":[{"kind":"document","label":"Документи","objects":[{"object":"assets.commissioning","label":"Введення в експлуатацію необоротних активів","module":"assets","sections":["assets"],"actions":["…","…","…"]},{"object":"assets.disposal","label":"Вибуття необоротних активів","module":"assets","sections":["assets"],"actions":["…","…","…"]},{"object":"assets.held_for_sale","label":"Переведення до утримуваних для продажу","module":"assets","sections":["assets"],…
+→ {"count":1794,"sections":[{"code":"main","label":"Головне"},{"code":"sales","label":"Продаж"},{"code":"purchases","label":"Закупівля"}],"kinds":[{"kind":"document","label":"Документи","objects":[{"object":"assets.commissioning","label":"Введення в експлуатацію необоротних активів","module":"assets","sections":["assets"],"actions":["…","…","…"]},{"object":"assets.count","label":"Інвентаризація необоротних активів","module":"assets","sections":["assets"],"actions":["…","…","…"]},{"object":"assets.disposal","label":"Вибуття необоротних активів","module":"assets","sections":["assets"],"actions":["…
 ```
 
 ### access.role.get
@@ -361,7 +378,7 @@
 
 ```json
 {"user":"$accountant","roles":["accountant"]}
-→ {"user":{"id":"$accountant","name":"Ірина Тестова"},"roles":[{"code":"accountant","name":"Бухгалтер"}],"all":false,"count":1513,"permissions":[{"code":"document:assets.commissioning:READ","label":"Перегляд: Введення в експлуатацію необоротних активів","granted":true,"reason":"через роль «Бухгалтер» → «ОЗ і НМА: робота»","via":[{"kind":"ROLE","code":"accountant","label":"Бухгалтер"},{"kind":"BRICK","code":"assets_work","label":"ОЗ і НМА: робота"}]},{"code":"document:assets.commissioning:CREATE","label":"Створення: Введення в експлуатацію необоротних активів","granted":true,"reason":"через роль …
+→ {"user":{"id":"$accountant","name":"Ірина Тестова"},"roles":[{"code":"accountant","name":"Бухгалтер"}],"all":false,"count":1785,"permissions":[{"code":"document:assets.commissioning:READ","label":"Перегляд: Введення в експлуатацію необоротних активів","granted":true,"reason":"через роль «Бухгалтер» → «ОЗ і НМА: робота»","via":[{"kind":"ROLE","code":"accountant","label":"Бухгалтер"},{"kind":"BRICK","code":"assets_work","label":"ОЗ і НМА: робота"}]},{"code":"document:assets.commissioning:CREATE","label":"Створення: Введення в експлуатацію необоротних активів","granted":true,"reason":"через роль …
 ```
 
 Помилки з випадків:
@@ -369,6 +386,8 @@
 - `1004` «Користувача не знайдено» — Сценарій «Ролі користувача відкритої збірки — користувача немає, останній адміністратор», крок 2
 - `1001` «Роль «Каса й зарплата» позначено на вилучення» — Сценарій «Ролі бази — системні й свої, копія, позначка, ролі користувача, захист від блокування», крок 19
 - `1006` «Після цієї зміни в базі не лишиться жодного увімкненого користувача з правом «Користувачі й ролі». Спершу надайте це право іншому користувачеві (наприклад, роль «Адміністратор»)» — Сценарій «Ролі користувача відкритої збірки — користувача немає, останній адміністратор», крок 3
+
+Усі приклади: `engine/docs/api/examples/access.userRoles.set.json`.
 
 ### analytics.derived.list
 
@@ -434,6 +453,42 @@
 - `1004` «Елемент довідника «Організація» $id6 не знайдено» — Сценарій «Похідний від об'єкта витрат «Напрям» — з відомості на дату документа, зберігається в документі», крок 18
 - `1002` «Період закрито: дата заборони змін 31.01.2026. Документи з датою 15.01.2026 змінювати не можна» — Сценарій «Похідний від об'єкта витрат «Напрям» — з відомості на дату документа, зберігається в документі», крок 35
 - `1001` ««Напрям»: значення не з переліку цього виду аналітики» — Сценарій «Похідний від об'єкта витрат «Напрям» — з відомості на дату документа, зберігається в документі», крок 9
+
+### analytics.estimate.set
+
+Оцінка всіх витрат об'єкта
+
+> Оцінка всіх витрат договору на дату: ступінь завершеності — частка понесених витрат у ній. Перегляд оцінки діє з його дати, минулі місяці не перераховуються.
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`OTHER`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `validFrom` | `Date` | так | Діє з | `["required","date"]` |
+| `costObject` | `Id` | так | Об'єкт витрат | `["required","uuid"]` |
+| `expectedCosts` | `Amount` | так | Очікувані загальні витрати | `["required","amount"]` |
+
+Результат: об'єкт.
+ Поля: `org`, `costObject`, `methods`, `estimates`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `PERIOD_LOCKED` | 1002 | Період закрито (data.lockDate): не змінюйте, спитайте людину |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+
+Приклад (Сценарій «Акт 300 000,00 перевищив зароблений дохід 225 000,00: 75 000,00 — зобов'язання на 681, у січні сторно і донарахування 75 000,00», крок 5):
+
+```json
+{"org":"$org","validFrom":"2026-11-01","costObject":"$gamma","expectedCosts":400000}
+→ {"org":"$org","costObject":"$gamma","methods":[],"estimates":[{"validFrom":"2026-11-01","expectedCosts":"400000.00"}]}
+```
+
+Помилки з випадків:
+
+- `1004` «Елемент довідника «Організація» $id4 не знайдено» — Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 13
+- `1002` «Період закрито: дата заборони змін 31.12.2026. Документи з датою 01.12.2026 змінювати не можна» — Сценарій «Дохід у сумі відшкодовуваних витрат: 150 000,00 у грудні; зі зміною способу січень дає 250 000,00», крок 14
 
 ### analytics.field.list
 
@@ -527,6 +582,72 @@
 - `1002` «Період закрито: дата заборони змін 31.03.2026. Документи з датою 15.03.2026 змінювати не можна» — Сценарій «Ціна об'єкта витрат з дати — запис, історія, додаткова угода, «без ціни», відмови», крок 17
 - `1001` «Не заповнено поле «Діє з»; Не заповнено поле «Об'єкт витрат»» — Сценарій «Ціна об'єкта витрат з дати — запис, історія, додаткова угода, «без ціни», відмови», крок 12
 
+### analytics.revenueMethod.list
+
+Способи визнання доходу об'єкта
+
+> Спосіб визнання доходу об'єкта витрат і очікувані загальні витрати, кожен запис — з датою, з якої діє. Без запису дохід визнають за актами.
+
+вид `QUERY`; ефект `NONE`; швидкість `FAST`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `costObject` | `Id` | так |  | `["required","uuid"]` |
+
+Результат: об'єкт.
+ Поля: `org`, `costObject`, `methods`, `estimates`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 10):
+
+```json
+{"org":"$org","costObject":"$gamma"}
+→ {"org":"$org","costObject":"$gamma","methods":[{"validFrom":"2026-12-01","method":"STAGE_OF_COMPLETION","hourPrice":null,"unbilledBefore":null}],"estimates":[{"validFrom":"2026-11-01","expectedCosts":"400000.00"},{"validFrom":"2027-01-01","expectedCosts":"480000.00"}]}
+```
+
+### analytics.revenueMethod.set
+
+Спосіб визнання доходу об'єкта
+
+> Як визнають дохід за договором з першого дня місяця: BY_ACTS — лише за актами; STAGE_OF_COMPLETION — ціна × частка витрат в очікуваних загальних; RECOVERABLE_COSTS — у сумі витрат, що будуть відшкодовані; HOURLY — відпрацьовані години × ціна години. Крім способу за актами, дохід без акта нараховує закриття місяця. Для погодинного договору можна вказати суму послуг, наданих до цієї дати й ще не виставлених.
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`OTHER`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `validFrom` | `Date` | так | Діє з | `["required","date"]` |
+| `costObject` | `Id` | так | Об'єкт витрат | `["required","uuid"]` |
+| `method` | BY_ACTS \| STAGE_OF_COMPLETION \| RECOVERABLE_COSTS \| HOURLY | так | Спосіб визнання доходу | `["required",{"one_of":["BY_ACTS","STAGE_OF_COMPLETION","RECOVERABLE_COSTS","HOUR…` |
+| `hourPrice` | `Amount` |  | Ціна години без ПДВ | `"amount"` |
+| `unbilledBefore` | `Amount` |  | Надано й не виставлено до дати, без ПДВ | `"amount"` |
+
+Результат: об'єкт.
+ Поля: `org`, `costObject`, `methods`, `estimates`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `PERIOD_LOCKED` | 1002 | Період закрито (data.lockDate): не змінюйте, спитайте людину |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+
+Приклад (Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 5):
+
+```json
+{"org":"$org","validFrom":"2026-12-01","costObject":"$gamma","method":"STAGE_OF_COMPLETION"}
+→ {"org":"$org","costObject":"$gamma","methods":[{"validFrom":"2026-12-01","method":"STAGE_OF_COMPLETION","hourPrice":null,"unbilledBefore":null}],"estimates":[]}
+```
+
+Помилки з випадків:
+
+- `1004` «Елемент довідника «Організація» $id4 не знайдено» — Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 12
+- `1002` «Період закрито: дата заборони змін 31.12.2026. Документи з датою 01.12.2026 змінювати не можна» — Сценарій «Дохід у сумі відшкодовуваних витрат: 150 000,00 у грудні; зі зміною способу січень дає 250 000,00», крок 13
+- `1001` «Немає такого об'єкта витрат» — Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 11
+
 ### analytics.rule.list
 
 Правила аналітики організації на дату
@@ -592,7 +713,7 @@
 
 ### api.guide
 
-Рецепти типових завдань: перелік або кроки з викликами й шаблонами параметрів
+Рецепти типових завдань: перелік або кроки з викликами
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -617,7 +738,7 @@
 
 ### api.method
 
-Повний опис методу: параметри, результат, помилки з підказками, пов'язані методи
+Повний опис методу: параметри, результат, помилки, пов'язані методи
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -643,7 +764,7 @@
 
 ### api.module
 
-Модуль, область або простір методів: методи одним рядком, простори, модель даних
+Модуль, область або простір методів: методи й модель даних
 
 > Модуль, область модуля або простір методів: методи одним рядком, простори й модель даних; detail: FULL — повні описи методів. Модель: типи документів і довідників, звіти, регістри, форми ДПС, обробки (method — метод, який вона виконує), розділи меню, де модуль бачить людина, і налаштування програми з описом і типовим значенням (чим керуються пошук і нагадування модуля; поточні значення — settings.list). Код модуля дає методи модуля (стільки, скільки в api.overview.modules[].methods); простір іншого власника з тим самим кодом — alsoNamespace; ns.<код> — завжди лише простір.
 
@@ -666,12 +787,12 @@
 
 ```json
 {"code":"payroll"}
-→ {"code":"payroll","kind":"MODULE","label":"Зарплата і кадри","summary":"Нарахування, податки, ЄСВ, табель","methods":[{"name":"hr.disciplinaryAction.list","summary":"Чинні на дату дисциплінарні стягнення працівника (не зняті, строк дії не минув)","kind":"QUERY"},{"name":"hr.event.list","summary":"Кадрові події за період: документ, тип, дата дії, працівник, зміст змін","kind":"QUERY"},{"name":"hr.militaryReconciliation.fill","summary":"Рядки звіряння військового обліку з розбіжностей у картках осіб на обліку, без запису","kind":"QUERY"}],"model":{"documentTypes":["…","…","…"],"catalogTypes":["……
+→ {"code":"payroll","kind":"MODULE","label":"Зарплата і кадри","summary":"Нарахування, податки, ЄСВ, табель","methods":[{"name":"hr.costObjectHours.get","summary":"Години працівників за об'єктами витрат і напрямами за період, на вимогу — і за табелем","kind":"QUERY"},{"name":"hr.disciplinaryAction.list","summary":"Чинні на дату дисциплінарні стягнення працівника (не зняті, строк дії не минув)","kind":"QUERY"},{"name":"hr.event.list","summary":"Кадрові події за період: документ, тип, дата дії, працівник, зміст змін","kind":"QUERY"}],"model":{"documentTypes":["…","…","…"],"catalogTypes":["…","…","…
 ```
 
 ### api.overview
 
-Огляд API: система, поняття, конвенції, помилки, модулі й рецепти — перший виклик
+Огляд API: конвенції, помилки, модулі й рецепти — перший виклик
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -689,12 +810,12 @@
 
 ```json
 {}
-→ {"system":{"name":"chekchek","summary":"Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.","version":"0.24.3","openrpc":"1.4.1","transport":"…"},"concepts":["…","…","…"],"conventions":["…","…","…"],"errors":["…","…","…"],"modules":["…","…","…"],"namespaces":["…","…","…"],"start":["api.guide — усі рецепти типових завдань (readOnly — лише читає); api.guide {topic} — кроки","api.search {query} — методи, документи, довідники, звіти","api.module {code} — модуль; {code: \"ns.<простір>\"}…
+→ {"system":{"name":"chekchek","summary":"Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.","version":"0.24.4","openrpc":"1.4.1","transport":"…"},"concepts":["…","…","…"],"conventions":["…","…","…"],"errors":["…","…","…"],"modules":["…","…","…"],"namespaces":["…","…","…"],"start":["api.guide — усі рецепти типових завдань (readOnly — лише читає); api.guide {topic} — кроки","api.search {query} — методи, документи, довідники, звіти","api.module {code} — модуль; {code: \"ns.<простір>\"}…
 ```
 
 ### api.prompt
 
-Інструкція для ШІ-агента: знайомство з API, домовленості, безпека, спосіб виклику
+Інструкція для ШІ-агента: API, домовленості, безпека, спосіб виклику
 
 > Текст українською, згенерований з опису API цієї збірки: система (як в api.overview), сходинки знайомства (api.overview → api.guide або api.search → api.method → api.schema, без повного rpc.discover), рецепти, що лише читають, домовленості та правила безпеки (агент діє від імені людини, токен «лише читання», x-irreversible, помилка 1007). `HTTP` — текст з підстановками `{{url}}` і `{{token}}`, які заповнює клієнт; інші значення `transport` (якщо вони є в цій збірці) — способи каналів агентів, без підстановок.
 
@@ -724,7 +845,7 @@
 
 ### api.schema
 
-Схема: тіло документа, елемент довідника, параметри звіту, форма ДПС, спільна схема або дані помилки
+Схема документа, елемента довідника, параметрів звіту, форми ДПС, помилки
 
 > Схема на вимогу: тіло документа doc:<type>, елемент довідника catalog:<type>, параметри звіту report:<code>, форма ДПС regform:<form>, рух регістра register:<code>, спільна схема schema:<Name>, дані помилки error:<KEY>, правило розрахунку calcRule:<code> (схема пояснення й правило в x-calcRule; які правила пояснюють документ — x-calcRules у doc:<type>); livr — правила LIVR параметрів.
 
@@ -816,7 +937,7 @@
 
 ### attachment.get
 
-Файл, прикріплений до документа чи елемента довідника, з вмістом
+Файл документа чи елемента довідника, з вмістом
 
 > Файли зберігаються в базі (і в кожній її резервній копії) разом з іменем, типом, розміром, SHA-256, автором і часом додавання. Файл не видаляється фізично, лише позначається на вилучення: документи зберігаються протягом встановленого строку, не менше трьох років (ч. 3 ст. 8 Закону № 996-XIV), електронні — не менше, ніж паперові (п. 6.4 Положення № 88). Дозволено PDF, зображення, документи Word / Excel / ODF / RTF, текст, CSV, XML і підписи КЕП (p7s, asice, asics); вміст має відповідати розширенню. Найбільший розмір одного файлу — налаштування програми `attachment.max_kb` (типово 20 МБ, не більше 23 МБ; settings.set). Файли можуть містити персональні дані: токен агента читає їх, як людина, що його видала.
 
@@ -847,7 +968,7 @@
 
 ### attachment.list
 
-Файли документа чи елемента довідника (для документа — і файли його договору)
+Файли документа (і його договору) чи елемента довідника
 
 > Файли зберігаються в базі (і в кожній її резервній копії) разом з іменем, типом, розміром, SHA-256, автором і часом додавання. Файл не видаляється фізично, лише позначається на вилучення: документи зберігаються протягом встановленого строку, не менше трьох років (ч. 3 ст. 8 Закону № 996-XIV), електронні — не менше, ніж паперові (п. 6.4 Положення № 88). Дозволено PDF, зображення, документи Word / Excel / ODF / RTF, текст, CSV, XML і підписи КЕП (p7s, asice, asics); вміст має відповідати розширенню. Найбільший розмір одного файлу — налаштування програми `attachment.max_kb` (типово 20 МБ, не більше 23 МБ; settings.set). Файли можуть містити персональні дані: токен агента читає їх, як людина, що його видала.
 
@@ -1002,7 +1123,7 @@
 
 ```json
 {"id":84}
-→ {"id":84,"at":"2026-03-31T10:00:00Z","user":{"id":"$user:Система","name":"Система","kind":"SYSTEM"},"kind":"BASE","kindLabel":"База","method":"demo.seed","title":"Заповнено демо-даними","org":{"id":"$org","name":"ТОВ «Приклад Трейд»"},"client":"","objects":5,"entries":[{"id":1125,"action":"POST","actionLabel":"Проведено","entity":"DOCUMENT","entityLabel":"Документ","entityId":"$month_closing:ЗМ-000012:2025-12-31","objectType":"month_closing","objectTypeLabel":"Закриття місяця","label":"Закриття місяця ЗМ-000012 від 31.12.2025","version":1,"details":{"type":"month_closing","number":"ЗМ-000012",…
+→ {"id":84,"at":"2026-03-31T10:00:00Z","user":{"id":"$user:Система","name":"Система","kind":"SYSTEM"},"kind":"BASE","kindLabel":"База","method":"demo.seed","title":"Заповнено демо-даними","org":{"id":"$org","name":"ТОВ «Приклад Трейд»"},"client":"","objects":5,"entries":[{"id":1207,"action":"POST","actionLabel":"Проведено","entity":"DOCUMENT","entityLabel":"Документ","entityId":"$month_closing:ЗМ-000012:2025-12-31","objectType":"month_closing","objectTypeLabel":"Закриття місяця","label":"Закриття місяця ЗМ-000012 від 31.12.2025","version":1,"details":{"type":"month_closing","number":"ЗМ-000012",…
 ```
 
 ### audit.operation.list
@@ -1021,7 +1142,7 @@
 | `objectType` | string |  | Тип об'єкта | `["trim","string"]` |
 | `entityId` | string |  | Об'єкт | `["trim","string"]` |
 | `org` | `Id` |  | Організація | `"uuid"` |
-| `actorKind` | SYSTEM \| PERSON \| AGENT |  | Хто виконав | `{"one_of":["SYSTEM","PERSON","AGENT"]}` |
+| `actorKind` | SYSTEM \| PERSON \| AGENT \| SERVICE |  | Хто виконав | `{"one_of":["SYSTEM","PERSON","AGENT","SERVICE"]}` |
 | `search` | string |  | Пошук | `["trim","string",{"max_length":100}]` |
 | `cursor` | integer |  | Курсор | `"positive_integer"` |
 | `limit` | integer |  | Кількість | `["positive_integer",{"max_number":500}]` |
@@ -1055,7 +1176,7 @@
 
 ```json
 {}
-→ {"ops":6,"entries":339,"docVersions":1,"catalogVersions":332,"oldestAt":"2026-03-31T10:00:00Z","retentionDays":1825,"dbBytes":5038080}
+→ {"ops":6,"entries":418,"docVersions":1,"catalogVersions":411,"oldestAt":"2026-03-31T10:00:00Z","retentionDays":1825,"dbBytes":5382144}
 ```
 
 ### catalog.get
@@ -1066,8 +1187,8 @@
 
 | Параметр | Тип | Обов'язковий | Назва | LIVR |
 |---|---|---|---|---|
-| `type` | string | так | Тип довідника | `["required","string"]` |
 | `id` | `Id` | так | Ідентифікатор | `["required","uuid"]` |
+| `type` | string |  | Тип довідника | `"string"` |
 
 Результат: `CatalogItem`.
 
@@ -1149,16 +1270,16 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 
-Приклад (Сценарій «Перша зміна вбудованого елемента довідника — спершу версія «Початковий стан»», крок 4):
+Приклад (Сценарій «Новий документ товарів не підставляє складом бак автомобіля, талони чи паливну картку», крок 10):
 
 ```json
-{"type":"tax_office","id":"$office","mark":true}
-→ {"id":"$office","type":"tax_office","code":"1036","name":"ГОЛОВНЕ УПРАВЛІННЯ ДПС У КИЇВСЬКІЙ ОБЛАСТІ","parent":null,"parent$":null,"isGroup":false,"org":null,"deletionMark":true,"data":{"cReg":10,"cRaj":36,"tSti":1,"regionName":"КИЇВСЬКА","districtName":"КИЇВСЬКА ОБЛАСТЬ"},"createdAt":"2026-03-31T10:00:00Z","updatedAt":"2026-03-31T10:00:00Z","version":2,"createdBy":{"id":"$user:Система","name":"Система"},"updatedBy":{"id":"$oleg","name":"Олег Петренко"},"availableActions":[{"id":"create","enabled":true},{"id":"edit","enabled":true},{"id":"markDeletion","enabled":true}],"fieldStates":{}}
+{"type":"warehouse","id":"$wh","mark":true}
+→ {"id":"$wh","type":"warehouse","code":"00004","name":"Основний склад","parent":null,"parent$":null,"isGroup":false,"org":null,"deletionMark":true,"data":{"kind":"WHOLESALE","kind$":"Оптовий"},"createdAt":"2026-12-26T10:00:00Z","updatedAt":"2026-12-26T10:00:00Z","version":2,"createdBy":{"id":"$user:Система","name":"Система"},"updatedBy":{"id":"$user:Система","name":"Система"},"availableActions":[{"id":"create","enabled":true},{"id":"edit","enabled":true},{"id":"markDeletion","enabled":true}],"fieldStates":{"vehicle":{"visible":false}}}
 ```
 
 ### catalog.new
 
-Шаблон нового елемента довідника для створення з поля вибору
+Шаблон нового елемента довідника
 
 > Шаблон нового елемента довідника для створення з поля вибору (типові значення, організація, строгі умови вибору: одне значення заповнює поле, кілька значень переліку звужують його варіанти й заповнюють перше; похідні поля за обраним значенням; fieldStates — варіанти полів для організації); нічого не записує.
 
@@ -1305,7 +1426,7 @@
 
 ### catalog.version.restore
 
-Відновлення попередньої версії елемента довідника як нової версії
+Відновлення попередньої версії елемента довідника як нової
 
 вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`CATALOG`.
 
@@ -1386,11 +1507,11 @@
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «Картка ОЗ — рахунок зносу видно одразу після вибору рахунку обліку, до запису», крок 6):
+Приклад (Сценарій «Планова собівартість: рама й стіл в одному документі — стіл бере раму за 100,00, разом на одиницю 480,00», крок 1):
 
 ```json
-{"values":{"org":"$org","name":"Принтер","account":"104","depreciationAccount":"131"},"form":"catalog:fixed_asset","org":"$org","changed":["account"]}
-→ {"changes":[],"notices":[],"fieldStates":{"expense":{},"taxMethod":{},"taxUsefulLife":{},"taxResidualValue":{}}}
+{"form":"catalog:production.bom","org":"$org","values":{"org":"$org","product":"$table","qtyBase":1,"materials":[{"item":"$bolt","qty":4}]},"changed":["materials[0].item"]}
+→ {"changes":[{"path":"materials[0].unit","value":"$unit:pcs","repr":"шт"}],"notices":[]}
 ```
 
 ### closing.afterUpdate.step
@@ -1402,7 +1523,7 @@
 | Параметр | Тип | Обов'язковий | Назва | LIVR |
 |---|---|---|---|---|
 | `org` | `Id` | так | Організація | `["required","uuid"]` |
-| `all` | boolean |  | Також місяці, змінені бухгалтером | `[{"default":false},"boolean"]` |
+| `all` | boolean |  | Відкрити й закрити місяці ще раз | `[{"default":false},"boolean"]` |
 
 Результат: об'єкт.
  Поля: `org`, `did`, `period`, `reason`, `months`, `done`, `more`.
@@ -1414,7 +1535,7 @@
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 | `INTEGRITY` | 1008 | Дефект програми, відкочено: зупиніться, повідомте людину (data.violations) |
 
-Приклад (Сценарій «Перезакриття після оновлення лишає місяць з власною версією норми бухгалтера; дозаповнення демо перезакриває», крок 3):
+Приклад (Сценарій «Після оновлення місяць з власною версією норми бухгалтера — актуальний, якщо проводки ті самі, інакше чекає бухгалтера; дозаповнення демо перезакриває», крок 4):
 
 ```json
 {"org":"$org"}
@@ -1423,11 +1544,11 @@
 
 Помилки з випадків:
 
-- `1004` «Організацію не знайдено» — Сценарій «Перезакриття після оновлення лишає місяць з власною версією норми бухгалтера; дозаповнення демо перезакриває», крок 11
+- `1004` «Організацію не знайдено» — Сценарій «Після оновлення місяць з власною версією норми бухгалтера — актуальний, якщо проводки ті самі, інакше чекає бухгалтера; дозаповнення демо перезакриває», крок 15
 
 ### closing.impact.start
 
-Звіт впливу перезакриття: зміни проводок закриття, ОСВ і декларації ПДВ
+Вплив перезакриття: зміни проводок, ОСВ і декларації ПДВ
 
 > Звіт рахується у фоні місяць за місяцем: кожен закритий місяць пробно перезакривається з урахуванням пробно перезакритих попередніх і нічого не зберігає. Хід і результат — job.get, скасувати — job.cancel. Поки триває місяць, записи колег мають перевагу: місяць повторюється, коли база вільна; якщо між місяцями дані закритих місяців змінилися, звіт зупиняється з причиною.
 
@@ -1520,7 +1641,7 @@
 
 ### closing.month.get
 
-Стан закриття місяця з кроками: результат, проводки й діагностики кожного кроку
+Кроки закриття місяця: стан, проводки й діагностики
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST_OR_COMPUTES`.
 
@@ -1531,7 +1652,7 @@
 | `diagnosticsOnly` | boolean |  | Лише кроки з діагностиками | `[{"default":false},"boolean"]` |
 
 Результат: об'єкт.
- Поля: `period`, `label`, `status`, `lockDate`, `docId`, `closedAt`, `failed`, `canClose`, `canReopen`, `availableActions`, `closeNotice`, `note`, `diagnosed`, `diagnosedAt`, `summary`, `steps`.
+ Поля: `period`, `label`, `status`, `lockDate`, `docId`, `closedAt`, `failed`, `canClose`, `canReopen`, `checking`, `left`, `kept`, `availableActions`, `closeNotice`, `note`, `heldBack`, `diagnosed`, `diagnosedAt`, `summary`, `steps`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -1541,12 +1662,44 @@
 
 ```json
 {"org":"$org","period":"2026-04"}
-→ {"period":"2026-04","label":"Квітень 2026","status":"OPEN","lockDate":"2026-03-31","docId":null,"closedAt":null,"failed":true,"canClose":true,"canReopen":false,"availableActions":[{"id":"preview","enabled":true},{"id":"close","enabled":true},{"id":"reopen","enabled":false,"reason":"Квітень 2026 не закрито: відкривати нічого"}],"diagnosed":true,"diagnosedAt":"2026-04-30T10:00:00Z","summary":{"steps":43,"done":2,"skipped":36,"failed":1,"pending":4,"errors":1,"warnings":3,"infos":1},"steps":[{"code":"cash.control","label":"Контроль банку і каси","order":5,"scope":"EVERY_MONTH","status":"SKIPPED",…
+→ {"period":"2026-04","label":"Квітень 2026","status":"OPEN","lockDate":"2026-03-31","docId":null,"closedAt":null,"failed":true,"canClose":true,"canReopen":false,"availableActions":[{"id":"preview","enabled":true},{"id":"close","enabled":true},{"id":"reopen","enabled":false,"reason":"Квітень 2026 не закрито: відкривати нічого"}],"diagnosed":true,"diagnosedAt":"2026-04-30T10:00:00Z","summary":{"steps":48,"done":2,"skipped":41,"failed":1,"pending":4,"errors":1,"warnings":3,"infos":1},"steps":[{"code":"cash.control","label":"Контроль банку і каси","order":5,"scope":"EVERY_MONTH","status":"SKIPPED",…
 ```
+
+### closing.month.keep
+
+Лишає як є місяць, закритий за попереднім розрахунком
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`CLOSING`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `period` | `Period` | так | Місяць | `["required","period"]` |
+
+Результат: об'єкт.
+ Поля: `org`, `period`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+| `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
+
+Приклад (Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 9):
+
+```json
+{"org":"$org","period":"2027-03"}
+→ {"org":"$org","period":"2027-03"}
+```
+
+Помилки з випадків:
+
+- `1004` «Організацію не знайдено» — Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 27
+- `1006` «Лютий 2027 не закрито за попереднім розрахунком: лишати як є нічого» — Сценарій «Місяць, закритий за попереднім розрахунком, бухгалтер лишає як є — нагадування зникає, проводки ті самі; інша різниця повертає його», крок 17
 
 ### closing.month.list
 
-Стан закриття місяців року (місяці до початку обліку — before_start)
+Стан закриття місяців року
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST_OR_COMPUTES`.
 
@@ -1571,7 +1724,7 @@
 
 ```json
 {"org":"$org","year":2026}
-→ {"org":"$org","year":2026,"lockDate":"2026-12-31","accountingStart":"2026-01-01","lastClosed":"2026-12","months":[{"period":"2026-01","label":"Січень 2026","status":"CLOSED","lockDate":"2026-12-31","docId":"$month_closing:ЗМ-000001:2026-01-31","closedAt":"2027-01-15T10:00:00Z","failed":false,"canClose":false,"canReopen":true,"availableActions":["…","…","…"],"diagnosed":true,"diagnosedAt":"2027-01-15T10:00:00Z","summary":{"steps":43,"done":6,"skipped":37,"failed":0,"pending":0,"errors":0,"warnings":0,"infos":6}},{"period":"2026-02","label":"Лютий 2026","status":"CLOSED","lockDate":"2026-12-31",…
+→ {"org":"$org","year":2026,"lockDate":"2026-12-31","accountingStart":"2026-01-01","lastClosed":"2026-12","months":[{"period":"2026-01","label":"Січень 2026","status":"CLOSED","lockDate":"2026-12-31","docId":"$month_closing:ЗМ-000001:2026-01-31","closedAt":"2027-01-15T10:00:00Z","failed":false,"canClose":false,"canReopen":true,"availableActions":["…","…","…"],"diagnosed":true,"diagnosedAt":"2027-01-15T10:00:00Z","summary":{"steps":48,"done":6,"skipped":42,"failed":0,"pending":0,"errors":0,"warnings":0,"infos":6}},{"period":"2026-02","label":"Лютий 2026","status":"CLOSED","lockDate":"2026-12-31",…
 ```
 
 Помилки з випадків:
@@ -1592,7 +1745,7 @@
 | `diagnosticsOnly` | boolean |  | Лише кроки з діагностиками | `[{"default":false},"boolean"]` |
 
 Результат: об'єкт.
- Поля: `org`, `period`, `label`, `closed`, `preview`, `status`, `docId`, `lockDate`, `error`, `steps`.
+ Поля: `org`, `period`, `label`, `closed`, `preview`, `status`, `docId`, `lockDate`, `error`, `heldBack`, `steps`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -1614,7 +1767,7 @@
 
 ### closing.month.reopen
 
-Відкриття місяця: скасовує закриття цього і всіх пізніших місяців
+Скасовує закриття місяця і всіх пізніших
 
 вид `COMMAND`; ефект `LEDGER`; квитанція `RECORD`; **спитайте людину**: Відкрити закритий місяць: закриття цього і всіх пізніших місяців буде скасовано; журнал `AUTO`/`CLOSING`.
 
@@ -1645,6 +1798,73 @@
 
 - `1006` «Березень 2026 не закрито: відкривати нічого» — Сценарій «Послідовне закриття місяців, дата заборони змін, відкриття і перезакриття», крок 12
 - `1001` «Фінансову звітність за 2025 рік подано: рік умовно закрито. Помилку минулого року виправте в поточному періоді — бухгалтерською довідкою («Ручна операція») через рахунок 44 «Нерозподілені прибутки (не…» — Сценарій «Рік з поданою фінзвітністю — виправлення поточним періодом через 44; відкрити місяць чи перенести дату заборони в той рік — лише з причиною в журналі», крок 17
+
+### closing.newRules.apply
+
+Вмикає нові правила програми з відкритого місяця
+
+> Потрібно, коли звіт за місяць лише вивантажено, а не подано: через вивантажений файл місяць рахується за попередніми правилами.
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`CLOSING`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `from` | `Period` | так | З місяця | `["required","period"]` |
+
+Результат: об'єкт.
+ Поля: `org`, `from`, `rules`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+| `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
+
+Приклад (Сценарій «Файл звіту вивантажено лише для перевірки: нові правила діють з відкритого місяця, резерв нараховано», крок 11):
+
+```json
+{"org":"$org","from":"2026-07"}
+→ {"org":"$org","from":"2026-07","rules":[]}
+```
+
+Помилки з випадків:
+
+- `1006` «Липень 2026: звіт за цей період подано, тож місяць рахується так, як у поданому звіті. Помилку поданого звіту виправляє уточнюючий (п. 50.1 ПКУ)» — Сценарій «Звіт подано: відкриті місяці його періоду рахуються як у поданому, нові правила для них не вмикаються», крок 11
+- `1001` «Червень 2026 закрито або захищено датою заборони змін: нові правила починаються з відкритого місяця» — Сценарій «Файл звіту вивантажено лише для перевірки: нові правила діють з відкритого місяця, резерв нараховано», крок 9
+
+### closing.newRules.compare
+
+Різниця сум закриття за новими правилами
+
+> Порівнює закриття місяця за попередніми й новими правилами програми; нічого не зберігає.
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; пробний метод на записувачі бази, поступається записам (`x-holdsWriter: INTERACTIVE`).
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `org` | `Id` | так | Організація | `["required","uuid"]` |
+| `period` | `Period` | так | Місяць | `["required","period"]` |
+
+Результат: об'єкт.
+ Поля: `org`, `period`, `label`, `held`, `steps`, `trialBalance`, `notCompared`, `text`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+| `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
+
+Приклад (Сценарій «Звіт лише вивантажено: відкритий місяць після оновлення попереджає, що рахується як раніше, і називає різницю», крок 11):
+
+```json
+{"org":"$org","period":"2026-07"}
+→ {"org":"$org","period":"2026-07","label":"Липень 2026","held":{"rules":[{"code":"closing.reserve_without_debtor","change":"резерв сумнівних боргів нараховується й на борг, у якому не вказано контрагента"}],"reports":[{"form":"J0100130","title":"Податкова декларація з податку на прибуток підприємств","period":"9 місяців 2026","exportedOn":"2026-10-05"}],"from":"2026-07","through":"2026-09","text":"Звіт вивантажено, а поданим не позначено: «Податкова декларація з податку на прибуток підприємств» (9 місяців 2026, файл від 05.10.2026). Щоб облік не розійшовся з цим файлом, липень 2026 рахується та…
+```
+
+Помилки з випадків:
+
+- `1006` «Липень 2026 уже рахується за чинними правилами: порівнювати нічого» — Сценарій «Файл звіту вивантажено лише для перевірки: нові правила діють з відкритого місяця, резерв нараховано», крок 14
 
 ### closing.plan.get
 
@@ -1689,7 +1909,7 @@
 | `reason` | string |  | Причина відкриття місяця року з поданою фінзвітністю | `["trim","string",{"max_length":1000}]` |
 
 Результат: об'єкт.
- Поля: `org`, `period`, `step`, `month`, `reopened`, `done`, `total`, `next`, `code`.
+ Поля: `org`, `period`, `step`, `month`, `reopened`, `done`, `total`, `next`, `code`, `stopped`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -1699,11 +1919,11 @@
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 | `INTEGRITY` | 1008 | Дефект програми, відкочено: зупиніться, повідомте людину (data.violations) |
 
-Приклад (Сценарій «План закриття грудня — січень–листопад потребують перезакриття, сервер відкриває лютий, перезакриває січень і закриває 11 місяців», крок 31):
+Приклад (Сценарій «План перезакриття жовтня закриває знову й листопад та грудень, які сам відкрив», крок 15):
 
 ```json
-{"org":"$org","period":"2026-12","code":"CLOSE:2026-12;C2026-12"}
-→ {"org":"$org","period":"2026-12","step":{"kind":"CLOSE","period":"2026-12","label":"Закрити грудень 2026"},"month":{"org":"$org","period":"2026-12","label":"Грудень 2026","closed":true,"status":"CLOSED","docId":"$month_closing:ЗМ-000012:2026-12-31","lockDate":"2026-12-31","error":null,"notices":[]},"done":13,"total":13}
+{"org":"$org","period":"2026-10","code":"CLOSE:2026-10;C2026-12"}
+→ {"org":"$org","period":"2026-10","step":{"kind":"CLOSE","period":"2026-12","label":"Закрити грудень 2026"},"month":{"org":"$org","period":"2026-12","label":"Грудень 2026","closed":true,"status":"CLOSED","docId":"$month_closing:ЗМ-000003:2026-12-31","lockDate":"2026-12-31","error":null,"notices":[]},"done":4,"total":4}
 ```
 
 Помилки з випадків:
@@ -2030,7 +2250,7 @@
 
 ```json
 {"id":"$rent"}
-→ {"gl":[{"lineNo":1,"source":"primary","sourceLabel":"Документ","date":"2026-03-31","dr":"92","dr$":"Адміністративні витрати","drSub":[],"drSub$":[],"cr":"685","cr$":"Розрахунки з іншими кредиторами","crSub":["$landlord"],"crSub$":["ТОВ «Орендодавець»"],"amount":"300.00","content":""}],"glTotal":{"amount":"300.00"},"registers":[],"authors":[{"code":"engine","label":"Ядро","version":"0.24.3"}]}
+→ {"gl":[{"lineNo":1,"source":"primary","sourceLabel":"Документ","date":"2026-03-31","dr":"92","dr$":"Адміністративні витрати","drSub":[],"drSub$":[],"cr":"685","cr$":"Розрахунки з іншими кредиторами","crSub":["$landlord"],"crSub$":["ТОВ «Орендодавець»"],"amount":"300.00","content":""}],"glTotal":{"amount":"300.00"},"registers":[],"authors":[{"code":"engine","label":"Ядро","version":"0.24.4"}]}
 ```
 
 ### doc.new
@@ -2047,6 +2267,7 @@
 | `org` | `Id` | так | Організація | `["required","uuid"]` |
 | `basedOn` | `Id` |  | Документ-підстава | `"uuid"` |
 | `date` | `Date` |  | Дата | `"date"` |
+| `workDate` | `Date` |  | Робоча дата | `"date"` |
 
 Результат: `Document`.
 
@@ -2101,7 +2322,7 @@
 
 ```json
 {"id":"$late","number":"ПКО-000003","expectedVersion":1}
-→ {"id":"$late","type":"cash.receipt","org":"$org","number":"ПКО-000003","date":"2026-03-04","seq":3,"status":"POSTED","deletionMark":false,"version":2,"basedOn":null,"comment":"","header":{"operation":"OTHER","cashDesk":"$desk","vatRate":"20","derivedValues":{"vatRate":"20"},"foreignHolder":false,"amountUah":"500.00","amount":"500.00","corrAccount":"719","cashDesk$":"Основна каса","operation$":"Інше надходження","vatRate$":"20%","corrAccount$":"Інші доходи від операційної діяльності","counterparty$role":null,"counterparty$role$":null,"employee$role":null,"employee$role$":null},"tables":{},"tota…
+→ {"id":"$late","type":"cash.receipt","org":"$org","number":"ПКО-000003","date":"2026-03-04","seq":3,"status":"POSTED","deletionMark":false,"version":2,"basedOn":null,"comment":"","header":{"operation":"OTHER","cashDesk":"$desk","vatRate":"NOT_OBJECT","derivedValues":{"vatRate":"NOT_OBJECT"},"basis":"","foreignHolder":false,"amountUah":"500.00","amount":"500.00","corrAccount":"719","cashDesk$":"Основна каса","operation$":"Інше надходження","vatRate$":"Не є об'єктом оподаткування (ст. 196, п. 186.2–186.3 ПКУ)","corrAccount$":"Інші доходи від операційної діяльності","counterparty$role":null,"count…
 ```
 
 Помилки з випадків:
@@ -2150,9 +2371,9 @@
 
 ### doc.recalculate
 
-Перерахунок сум документа без збереження (зі зв'язками змінених полів)
+Перерахунок сум документа без збереження
 
-> Документ не зберігається: записати — doc.save {doc}, записати й провести — doc.save {doc, post: true}.
+> За переліком changed спершу оновлює поля, пов'язані зі зміненими.  Документ не зберігається: записати — doc.save {doc}, записати й провести — doc.save {doc, post: true}.
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -2173,7 +2394,7 @@
 
 ```json
 {"changed":["date"],"doc":{"type":"hr.salary_change","org":"$org","date":"2026-11-25","header":{"effectiveDate":"2026-11-14","derivedValues":{"effectiveDate":"2026-11-14"}}}}
-→ {"id":"$id10","type":"hr.salary_change","org":"$org","number":"","date":"2026-11-25","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"effectiveDate":"2026-11-25","derivedValues":{"effectiveDate":"2026-11-25"},"indexationRaise":false},"tables":{"rows":[]},"totals":{"total":"0.00"},"parties":[],"typeLabel":"Зміна окладів","org$":"ТОВ «Тестова організація»","availableActions":[{"id":"create","enabled":true},{"id":"copy","enabled":false,"reason":"Документ ще не записано"},{"id":"edit","enabled":true}],"fieldStates":{"number":{"readOnly":true}}}
+→ {"id":"$id10","type":"hr.salary_change","org":"$org","number":"","date":"2026-11-25","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"effectiveDate":"2026-11-25","derivedValues":{"effectiveDate":"2026-11-25"},"indexationRaise":false,"basis":""},"tables":{"rows":[]},"totals":{"total":"0.00"},"parties":[],"typeLabel":"Зміна окладів","org$":"ТОВ «Тестова організація»","availableActions":[{"id":"create","enabled":true},{"id":"copy","enabled":false,"reason":"Документ ще не записано"},{"id":"edit","enabled":true}],"fieldStates":{"number":{"readOnly":tr…
 ```
 
 Помилки з випадків:
@@ -2209,6 +2430,64 @@
 {"org":"$org","from":"2026-01-01","to":"2026-01-31"}
 → {"reposted":2,"errors":[]}
 ```
+
+### doc.requisites.get
+
+Реквізити сторін документа проти карток
+
+> Документ друкується з реквізитами організації та контрагентів на день, коли його провели вперше. Відповідь називає, чим картки відрізняються тепер, які порожні тоді реквізити друк бере з картки і коли реквізити оновлювали.
+
+вид `QUERY`; ефект `NONE`; швидкість `FAST`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `id` | `Id` | так | Документ | `["required","uuid"]` |
+
+Результат: об'єкт.
+ Поля: `takenAt`, `fixed`, `changes`, `filled`, `madeLater`, `history`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 12):
+
+```json
+{"id":"$inv"}
+→ {"takenAt":"2026-03-31T10:00:00Z","changes":[],"filled":[],"madeLater":[{"card":"$org","catalog":"organization","cardName":"ТОВ «Сигма»","madeOn":"2026-03-31"},{"card":"$buyer","catalog":"counterparty","cardName":"ТОВ «Альфа Груп»","madeOn":"2026-03-31"}],"history":[{"at":"2026-03-31T10:00:00Z","user":{"id":"$user:Система","name":"Система"},"changes":[{"card":"$org","catalog":"organization","cardName":"ТОВ «Сигма»","field":"director","label":"Керівник (прізвище, ім'я, по батькові)","printed":"Іваненко Петро Іванович","current":"Сидоренко Олена Петрівна"},{"card":"$org","catalog":"organization"…
+```
+
+### doc.requisites.refresh
+
+Узяти реквізити сторін з карток
+
+> Після цього документ друкується з назвами, кодами, адресами й підписантами з карток на зараз. Сам документ і його проводки не змінюються; попередні реквізити лишаються в історії.
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; **спитайте людину**: Друкувати документ з реквізитами з карток на зараз (попередні лишаться в історії); журнал `AUTO`/`DOCUMENT`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `id` | `Id` | так | Документ | `["required","uuid"]` |
+
+Результат: `Document`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+| `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
+
+Приклад (Сценарій «Оновлення реквізитів документа закритого місяця — березень лишається «Закрито», проводка та сама», крок 5):
+
+```json
+{"id":"$inv"}
+→ {"id":"$inv","type":"trade.sales_invoice","org":"$org","number":"РН-000001","date":"2026-03-10","seq":1,"status":"POSTED","deletionMark":false,"version":1,"basedOn":null,"comment":"","header":{"derivedValues":{"warehouse":"$wh","vatMode":"NONE"},"warehouse":"$wh","vatMode":"NONE","orgVatPayer":false,"exportSale":false,"counterparty":"$buyer","contract":"$sale","counterparty$":"ТОВ «Альфа Груп»","contract$":"Договір послуг № 5","warehouse$":"Основний склад","vatMode$":"Без ПДВ","counterparty$role":"BUYER","counterparty$role$":"Покупець"},"tables":{"goods":[],"services":[{"item":"$consult","qty"…
+```
+
+Помилки з випадків:
+
+- `1004` «Документ $id4 не знайдено» — Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 14
+- `1006` «Реквізити в картках такі самі, як у документі: оновлювати нічого» — Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 13
 
 ### doc.save
 
@@ -2281,7 +2560,7 @@
 
 - `1006` «Податкову накладну ПН-000001 зареєстровано в ЄРПН 05.02.2026: скасувати проведення або позначити документ на вилучення не можна. Для виправлення складіть розрахунок коригування.» — Сценарій «Реалізація з передоплатою — перша подія, ПН, ЄРПН і декларація з ПДВ», крок 10
 - `1002` «Період закрито: дата заборони змін 28.02.2026. Документи з датою 15.01.2026 змінювати не можна» — Сценарій «Скасування проведення переведення і ліквідації — об'єкт знову в експлуатації і амортизується кроком закриття», крок 5
-- `1001` «Дію трудового договору за цим наказом достроково відновлено наказом ВТ-000001 від 03.11.2026: спершу скасуйте проведення наказу про відновлення» — Сценарій «Дострокове відновлення дії трудового договору: призупинення 01.10–29.12.2026, повідомлення 03.11, вихід 17.11 — листопад 7 142,86 (10 з 21 дня), ЄСВ 1 902,34; повідомлення пізніше ніж за 14 днів — помилка; у відомостях для ПФУ «Поновлення» 17.11.2026», крок 7
+- `1003` «Недостатньо залишку (Товари на складах): Склад: Основний склад; Номенклатура: Чайник — Кількість після документа «Комплектація КМ-000001 від 02.03.2026»: -1» — Сценарій «Набір зібрано й розібрано на одному складі, середньозважена: скасувати залишки, з яких узято складові, програма не дає — 02.03 бракує чайника й чашок», крок 3
 
 Усі приклади: `engine/docs/api/examples/doc.unpost.json`.
 
@@ -2356,12 +2635,12 @@
 
 ```json
 {"id":"$opening_balance:ВЗ-000001:2025-12-31"}
-→ [{"version":1,"action":"POST","actionLabel":"Проведено","status":"POSTED","changedAt":"2026-01-15T10:00:00Z","user":{"id":"$user:Система","name":"Система"},"contentChanged":true,"module":{"code":"engine","label":"Ядро","version":"0.24.3"}}]
+→ [{"version":1,"action":"POST","actionLabel":"Проведено","status":"POSTED","changedAt":"2026-01-15T10:00:00Z","user":{"id":"$user:Система","name":"Система"},"contentChanged":true,"module":{"code":"engine","label":"Ядро","version":"0.24.4"}}]
 ```
 
 ### doc.version.restore
 
-Відновлення вмісту попередньої версії документа як нової версії
+Відновлення вмісту попередньої версії документа як нової
 
 вид `COMMAND`; ефект `LEDGER`; квитанція `RECORD`; журнал `AUTO`/`DOCUMENT`.
 
@@ -2396,6 +2675,228 @@
 - `1002` «Період закрито: дата заборони змін 31.03.2026. Документи з датою 15.03.2026 змінювати не можна» — Сценарій «Відновлення попередньої версії проведеної реалізації», крок 7
 
 Усі приклади: `engine/docs/api/examples/doc.version.restore.json`.
+
+### events.ack
+
+Підтвердження прочитаних подій
+
+> Без cursor — зареєструвати споживача. З cursor — підтвердити все до нього включно; назад курсор не рухається, тож повтор безпечний.
+
+вид `COMMAND`; ефект `DATA`; квитанція `CODE`; журнал `AUTO`/`OTHER`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `consumer` | string | так | Код споживача | `["trim","required","string",{"max_length":40},{"like":"^[a-z][a-z0-9_.-]*$"}]` |
+| `cursor` | string |  | Курсор подій | `["trim","string",{"max_length":80}]` |
+
+Результат: об'єкт.
+ Поля: `consumer`, `cursor`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 3):
+
+```json
+{"consumer":"bi"}
+→ {"consumer":"bi"}
+```
+
+Усі приклади: `engine/docs/api/examples/events.ack.json`.
+
+### events.since
+
+Події обліку після курсора
+
+> Для зовнішнього сервісу. Споживача реєструє events.ack. Без cursor — після останнього підтвердженого. RESYNC — подій бракує: перечитати все й підтвердити cursor. Невідомий вид події пропускайте. by — чий виклик.
+
+вид `QUERY`; ефект `NONE`; швидкість `FAST`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `consumer` | string | так | Код споживача | `["trim","required","string",{"max_length":40}]` |
+| `cursor` | string |  | Курсор подій | `["trim","string",{"max_length":80}]` |
+| `limit` | integer |  | Скільки подій | `["integer",{"number_between":[1,500]}]` |
+
+Результат: об'єкт.
+ Поля: `events`, `cursor`, `more`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 54):
+
+```json
+{"consumer":"crm"}
+→ {"events":[{"cursor":"$id7:1","at":"2026-11-02T10:00:00Z","event":{"kind":"RESYNC"}}],"cursor":"$id7:1","more":false}
+```
+
+### ext.define
+
+Оголосити поля й дії сервісу
+
+> Для документа чи довідника. Оголошення замінює попереднє цілком; те саме оголошення нічого не змінює. Значення поля зберігається під ключем `ext.<сервіс>.<поле>` у шапці, рядку чи картці; проведення й друк його не читають. Сервіс оголошує лише власні поля; `service` може не вказувати.
+
+вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`USERS`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `targetKind` | DOCUMENT \| CATALOG | так | Документ чи довідник | `["required",{"one_of":["DOCUMENT","CATALOG"]}]` |
+| `target` | string | так | Вид документа чи довідник | `["trim","required","string"]` |
+| `definition` | `ExtDeclaration` | так | Поля й дії | `["required","object"]` |
+| `service` | string |  | Сервіс | `["trim","string"]` |
+
+Результат: об'єкт.
+ Поля: `service`, `version`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 60):
+
+```json
+{"service":"wms","targetKind":"DOCUMENT","target":"trade.sales_invoice","definition":{"fields":[{"code":"shipment","label":"Номер відвантаження","kind":{"type":"STRING"}}],"actions":[{"code":"reserve","label":"Зарезервувати на складі"}]}}
+→ {"service":"wms","version":1}
+```
+
+### ext.list
+
+Поля й дії зовнішніх сервісів
+
+> `active: false` — сервіс вимкнено: його поля форма показує лише для читання, а кнопок не пропонує.
+
+вид `QUERY`; ефект `NONE`; швидкість `FAST`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `service` | string |  | Сервіс | `["trim","string"]` |
+| `targetKind` | DOCUMENT \| CATALOG |  | Документ чи довідник | `{"one_of":["DOCUMENT","CATALOG"]}` |
+| `target` | string |  | Вид документа чи довідник | `["trim","string"]` |
+
+Результат: об'єкт.
+ Поля: `items`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 61):
+
+```json
+{}
+→ {"items":[{"service":"wms","serviceName":"Склад WMS","active":true,"targetKind":"DOCUMENT","target":"trade.sales_invoice","version":1,"fields":[{"code":"shipment","label":"Номер відвантаження","kind":{"type":"STRING"}}],"actions":[{"code":"reserve","label":"Зарезервувати на складі"}]}]}
+```
+
+### ext.remove
+
+Вилучити поля й дії сервісу
+
+> З документа чи довідника. Збережені значення лишаються в документах і картках: програма їх більше не показує у формі, а нових не приймає.
+
+вид `COMMAND`; ефект `DATA`; квитанція `NONE`; журнал `AUTO`/`USERS`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `targetKind` | DOCUMENT \| CATALOG | так | Документ чи довідник | `["required",{"one_of":["DOCUMENT","CATALOG"]}]` |
+| `target` | string | так | Вид документа чи довідник | `["trim","required","string"]` |
+| `service` | string |  | Сервіс | `["trim","string"]` |
+
+Результат: null.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 76):
+
+```json
+{"service":"wms","targetKind":"DOCUMENT","target":"trade.sales_invoice"}
+→ null
+```
+
+### ext.service.create
+
+Зареєструвати зовнішній сервіс
+
+> Відповідь містить токен сервісу, його показано один раз. Сервіс — користувач виду «Сервіс»; він працює лише через API зі своїм токеном, і журнал змін позначає його дії «через сервіс». `roles` — коди ролей (`access.role.list`), які визначають, що він читає й записує; без них сервіс — «Адміністратор» з усіма правами, тож завжди називайте потрібні ролі. Змінити їх — `access.userRoles.set`, вимкнути сервіс — `user.disable`. `contract` — версія контракту, на яку сервіс написано; без неї — чинна.
+
+вид `COMMAND`; ефект `ACCESS`; квитанція `CREDENTIAL`; журнал `AUTO`/`USERS`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `code` | string | так | Код сервісу | `["trim","required","string"]` |
+| `name` | string | так | Назва сервісу | `["trim","required","string",{"max_length":100}]` |
+| `roles` | [string] |  | Права сервісу | `{"list_of":["required","string"]}` |
+| `contract` | string |  | Версія контракту | `["trim","string"]` |
+
+Результат: об'єкт.
+ Поля: `token`, `service`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 58):
+
+```json
+{"code":"wms","name":"Склад WMS","roles":["accountant"],"contract":"1.0"}
+→ {"service":{"code":"wms","user":{"id":"$user:Склад WMS","name":"Склад WMS","kind":"SERVICE","position":"","hasPassword":false,"mustChangePassword":false,"disabled":false,"version":1,"createdAt":"2026-11-02T10:00:00Z","lastLoginAt":null},"contract":"1.0","createdAt":"2026-11-02T10:00:00Z"}}
+```
+
+Помилки з випадків:
+
+- `1001` «Виберіть права сервісу: без жодної ролі він нічого не прочитає» — Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 1
+
+Усі приклади: `engine/docs/api/examples/ext.service.create.json`.
+
+### ext.service.list
+
+Зовнішні сервіси
+
+> Стан доставки подій (`delivery`): `waiting` — скільки подій після останньої підтвердженої, `resync` — сервіс має перечитати все. Токена й секрету підпису тут немає.
+
+вид `QUERY`; ефект `NONE`; швидкість `FAST`.
+
+Параметрів немає (`{}`).
+
+Результат: об'єкт.
+ Поля: `items`, `keepDays`.
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 65):
+
+```json
+{}
+→ {"items":[{"code":"wms","user":{"id":"$user:Склад WMS","name":"Склад WMS","kind":"SERVICE","position":"","hasPassword":false,"mustChangePassword":false,"disabled":false,"version":1,"createdAt":"2026-11-02T10:00:00Z","lastLoginAt":null},"contract":"1.0","webhook":{"url":"https://wms.example.com/hook"},"createdAt":"2026-11-02T10:00:00Z","key":{"hint":"4f2a","createdAt":"2026-11-02T10:00:00Z"},"roles":[{"code":"accountant","name":"Бухгалтер"}],"delivery":{"state":"SENDING","resync":true}}],"keepDays":90}
+```
+
+### ext.serviceToken.create
+
+Новий токен сервісу
+
+> Токен показано один раз; попередній перестає діяти.
+
+вид `COMMAND`; ефект `ACCESS`; квитанція `CREDENTIAL`; журнал `AUTO`/`USERS`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `service` | string | так | Сервіс | `["trim","required","string"]` |
+
+Результат: об'єкт.
+ Поля: `token`, `service`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 59):
+
+```json
+{"service":"wms"}
+→ {"service":{"code":"wms","user":{"id":"$user:Склад WMS","name":"Склад WMS","kind":"SERVICE","position":"","hasPassword":false,"mustChangePassword":false,"disabled":false,"version":1,"createdAt":"2026-11-02T10:00:00Z","lastLoginAt":null},"contract":"1.0","createdAt":"2026-11-02T10:00:00Z"}}
+```
 
 ### integrity.reconciliation.get
 
@@ -2450,11 +2951,11 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 
-Приклад (Сценарій «Журнал рухів, підсумки й чистота проведення — облік торгівлі за березень і квітень узгоджений», крок 11):
+Приклад (Сценарій «Січень закрито до оновлення: перепроведення й повторне закриття лишають на 26 170 000,00 і на 154 — 0,00; з лютого розробка — на 154, 200 000,00», крок 7):
 
 ```json
-{"org":"$org","from":"2026-03-01","to":"2026-03-31"}
-→ {"ok":true,"reposted":7,"recorders":8,"differences":[],"errors":[]}
+{"org":"$org","from":"2027-01-01","to":"2027-01-31"}
+→ {"ok":true,"reposted":2,"recorders":2,"differences":[],"errors":[]}
 ```
 
 Помилки з випадків:
@@ -2753,7 +3254,7 @@
 
 ```json
 {}
-→ [{"code":"organization","label":"Організація","labelPlural":"Організації","hierarchical":false,"orgScoped":false,"fields":["…","…","…"],"module":"engine","placements":["…"],"tables":["…"],"creatable":false,"searchBy":["code","name","fullName"],"quick":["code","name","kind"],"presentation":"{name}","related":["…","…","…"],"actions":["…","…","…"],"livr":{"item":"…","group":"…"}},{"code":"counterparty","label":"Контрагент","labelPlural":"Контрагенти","hierarchical":true,"orgScoped":false,"fields":["…","…","…"],"module":"engine","placements":["…","…"],"creatable":true,"searchBy":["code","name","fu…
+→ [{"code":"organization","label":"Організація","labelPlural":"Організації","hierarchical":false,"orgScoped":false,"fields":["…","…","…"],"module":"engine","placements":["…"],"tables":["…","…"],"creatable":false,"searchBy":["code","name","fullName"],"quick":["code","name","kind"],"presentation":"{name}","related":["…","…","…"],"actions":["…","…","…"],"livr":{"item":"…","group":"…"}},{"code":"counterparty","label":"Контрагент","labelPlural":"Контрагенти","hierarchical":true,"orgScoped":false,"fields":["…","…","…"],"module":"engine","placements":["…","…"],"creatable":true,"searchBy":["code","name"…
 ```
 
 ### meta.closingSteps
@@ -2800,7 +3301,7 @@
 
 ```json
 {}
-→ [{"code":"tax_status","label":"Податковий статус","labelPlural":"Податкові статуси","module":"engine","fields":["…","…","…"],"tables":["…"],"basedOn":[],"capabilities":["TAX_STATUS"],"postable":true,"movements":"RECORDS","printable":true,"printForms":["…"],"numberPrefix":"ПС-","system":false,"commands":[],"placements":["…"],"standardFields":["…","…","…"],"related":["…","…","…"],"actions":["…","…","…"],"livr":{"save":"…","post":"…"}},{"code":"opening_balance","label":"Введення залишків","labelPlural":"Введення залишків","module":"engine","fields":[],"tables":["…","…","…"],"basedOn":[],"postable…
+→ [{"code":"tax_status","label":"Податковий статус","labelPlural":"Податкові статуси","module":"engine","fields":["…","…","…"],"tables":["…"],"basedOn":[],"capabilities":["TAX_STATUS"],"postable":true,"movements":"RECORDS","printable":true,"printForms":["…"],"numberPrefix":"ПС-","system":false,"commands":[],"placements":["…","…"],"standardFields":["…","…","…"],"related":["…","…","…"],"actions":["…","…","…"],"livr":{"save":"…","post":"…"}},{"code":"opening_balance","label":"Введення залишків","labelPlural":"Введення залишків","module":"engine","fields":[],"tables":["…","…","…"],"basedOn":[],"post…
 ```
 
 ### meta.infoRegisters
@@ -2965,6 +3466,7 @@
 |---|---|---|---|---|
 | `org` | `Id` |  | Організація | `"uuid"` |
 | `all` | boolean |  | Показати приховане | `[{"default":false},"boolean"]` |
+| `on` | `Date` |  | Кінець робочого періоду | `"date"` |
 | `ifNoneMatch` | string |  | Відбиток (etag) | `["trim","string",{"max_length":200}]` |
 
 Результат: [`MenuSection`] або `ArtifactAnswer`.
@@ -2977,7 +3479,7 @@
 
 ```json
 {"org":"$fop"}
-→ [{"code":"main","label":"Головне","icon":"home","accent":"GENERAL","order":10,"help":"main","visible":true,"groups":[{"code":"catalogs","label":"Довідники","items":[{"kind":"CATALOG","code":"organization","label":"Організації","order":10,"module":"engine"}]},{"code":"processors","label":"Обробки","items":[{"kind":"PROCESSOR","code":"main.dashboard","label":"Робочий стіл","order":10,"module":"engine","route":"/"},{"kind":"PROCESSOR","code":"main.journal","label":"Журнал операцій","order":20,"module":"engine","route":"/documents","hint":"Усі документи організації"}]}],"hotkey":1,"workspace":{"su…
+→ [{"code":"main","label":"Головне","icon":"home","accent":"GENERAL","order":10,"help":"main","visible":true,"groups":[{"code":"catalogs","label":"Довідники","items":["…"]},{"code":"processors","label":"Обробки","items":["…","…"]}],"hotkey":1,"workspace":{"summary":"Початок роботи: робочий стіл, журнал операцій, ручні операції, введення залишків, облікова політика","actions":[],"signals":[{"code":"engine.modules_absent","label":"Модуль не підключено","order":89,"cost":"LIGHT","scope":"TODAY","explain":"База містить дані модулів, яких немає в цій збірці програми. Документи й довідники такого моду…
 ```
 
 Помилки з випадків:
@@ -3394,17 +3896,17 @@
 | `draftKey` | string |  | Ключ чернетки | `["trim","string"]` |
 
 Результат: об'єкт.
- Поля: `org`, `documents`, `created`, `warnings`, `balance`, `balanceClosedTo`, `postings`, `derived`.
+ Поля: `org`, `documents`, `created`, `warnings`, `balance`, `balanceClosedTo`, `preStart`, `postings`, `derived`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «Майстер «Нова організація» створює податковий статус ФОП і платника ЄП», крок 17):
+Приклад (Сценарій «Майстер «Нова організація» створює податковий статус ФОП і платника ЄП», крок 18):
 
 ```json
 {"draft":{"kind":"FOP","organization":{"name":"ФОП Оптова","edrpou":"3224412340","vatPayer":false,"taxSystem":"SINGLE_3","activities":[{"kved":"46.37","main":true}]},"accountingStartDate":"2026-01-01","modules":{"fop":{"taxSystem":"SINGLE_3","singleTaxRate":"5"}}}}
-→ {"org":"$organization:00006","documents":["$tax_status:ПС-000001:2026-01-01#3"],"created":[{"kind":"catalog","type":"organization","id":"$organization:00006","name":"ФОП Оптова"},{"kind":"catalog","type":"cash_desk","id":"$cash_desk:00005","name":"Основна каса"},{"kind":"document","type":"tax_status","id":"$tax_status:ПС-000001:2026-01-01#3","name":"ПС-000001"}],"warnings":[],"balance":null,"balanceClosedTo":"401","postings":[],"derived":[]}
+→ {"org":"$organization:00006","documents":["$tax_status:ПС-000001:2026-01-01#3"],"created":[{"kind":"catalog","type":"organization","id":"$organization:00006","name":"ФОП Оптова"},{"kind":"catalog","type":"cash_desk","id":"$cash_desk:00005","name":"Основна каса"},{"kind":"document","type":"tax_status","id":"$tax_status:ПС-000001:2026-01-01#3","name":"ПС-000001"}],"warnings":[],"balance":null,"balanceClosedTo":"401","preStart":null,"postings":[],"derived":[]}
 ```
 
 Помилки з випадків:
@@ -3601,7 +4103,7 @@
 
 ```json
 {"org":"$org","date":"2026-01-15"}
-→ {"inventoryMethod":"AVERAGE","allowNegativeStock":false,"close79Monthly":false,"validFrom":"2026-01-01","org":"$org"}
+→ {"inventoryMethod":"AVERAGE","allowNegativeStock":false,"close79Monthly":false,"fop":{"singleTaxExpenseAccount":"92"},"validFrom":"2026-01-01","org":"$org","notApplicable":["closing.capitalTaxCharge","fop.cardPaymentIncomeDate","fop.commissionWithheldIncomeDate"]}
 ```
 
 ### policy.set
@@ -3627,14 +4129,14 @@
 Приклад (Сценарій «Метод середньозваженої собівартості за обліковою політикою і зміна методу», крок 5):
 
 ```json
-{"org":"$org","validFrom":"2026-01-01","policy":{"inventoryMethod":"FIFO","allowNegativeStock":false,"close79Monthly":false}}
-→ {"inventoryMethod":"FIFO","allowNegativeStock":false,"close79Monthly":false,"validFrom":"2026-01-01","org":"$org"}
+{"org":"$org","validFrom":"2026-01-01","policy":{"inventoryMethod":"FIFO","allowNegativeStock":false,"close79Monthly":false,"fop":{"singleTaxExpenseAccount":"92"},"notApplicable":["closing.capitalTaxCharge","fop.cardPaymentIncomeDate","fop.commissionWithheldIncomeDate"]}}
+→ {"inventoryMethod":"FIFO","allowNegativeStock":false,"close79Monthly":false,"fop":{"singleTaxExpenseAccount":"92"},"validFrom":"2026-01-01","org":"$org","notApplicable":["closing.capitalTaxCharge","fop.cardPaymentIncomeDate","fop.commissionWithheldIncomeDate"]}
 ```
 
 Помилки з випадків:
 
+- `1001` «Поле «Типовий підрозділ»: обраний елемент не знайдено» — Сценарій «Облікова політика виробництва — перевірка опцій під час запису», крок 3
 - `1002` «Період закрито: дата заборони змін 31.03.2026. Документи з датою 01.03.2026 змінювати не можна» — Сценарій «Документ заднім числом у закритому кварталі — статус «потребує перезакриття» і звіт впливу», крок 22
-- `1001` «Поле «Профспілкові внески, %»: від 0 до 15» — Сценарій «Налаштування — найбільший відсоток профспілкових внесків змінює перевірку політики», крок 5
 
 ### presence.set
 
@@ -3665,7 +4167,7 @@
 
 ### rates.check
 
-Що змінить новий курс з дати: курс, який він замінить, і закриті періоди
+Що змінить новий курс: попередній курс і закриті періоди
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -3769,7 +4271,7 @@
 
 ### rates.set
 
-Встановлення курсу валюти; наявний курс на ту саму дату замінюється
+Курс валюти на дату; наявний на ту саму дату замінюється
 
 вид `COMMAND`; ефект `DATA`; квитанція `RECORD`; журнал `AUTO`/`SETTINGS`.
 
@@ -4135,11 +4637,11 @@
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 
-Приклад (Сценарій «Перевірка обліку — ЄСВ ФОП за квартал на панелі «Потребує уваги» — строк 19 числа, з вихідного — наступний робочий день, у горизонті і прострочений», крок 5):
+Приклад (Сценарій «Перевірка обліку — ЄСВ ФОП за квартал на панелі «Потребує уваги» — строк 19 числа, з вихідного — наступний робочий день, у горизонті і прострочений», крок 10):
 
 ```json
 {}
-→ {"today":"2026-04-10","horizonDays":7,"items":[]}
+→ {"today":"2026-04-13","horizonDays":7,"items":[]}
 ```
 
 Помилки з випадків:
@@ -4343,7 +4845,7 @@
 
 ```json
 {}
-→ {"openrpc":"1.4.1","info":{"title":"chekchek — JSON-RPC API","version":"0.24.3","description":"Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.\n\nЗ чого почати: api.overview — поняття, конвенції, модулі й рецепти (кілька КБ); далі api.module {code}, api.method {name}, api.schema {ref}, api.search {query}, api.guide {topic}. Параметри — завжди об'єкт з іменованими полями; суми — рядки «1200.50»; дати — «РРРР-ММ-ДД»; тексти — українською."},"servers":["…"],"methods":["…","…","…"],"…
+→ {"openrpc":"1.4.1","info":{"title":"chekchek — JSON-RPC API","version":"0.24.4","description":"Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.\n\nЗ чого почати: api.overview — поняття, конвенції, модулі й рецепти (кілька КБ); далі api.module {code}, api.method {name}, api.schema {ref}, api.search {query}, api.guide {topic}. Параметри — завжди об'єкт з іменованими полями; суми — рядки «1200.50»; дати — «РРРР-ММ-ДД»; тексти — українською."},"servers":["…"],"methods":["…","…","…"],"…
 ```
 
 ### settings.list
@@ -4470,7 +4972,7 @@
 
 ### setup.balanceTables.get
 
-Таблиці «Інших залишків» майстра: рахунки «Капітал і інше», рахунки податків, рахунок і сторона нового рядка
+Таблиці «Інших залишків» майстра: рахунки й сторони рядків
 
 вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`.
 
@@ -4483,7 +4985,7 @@
 
 ```json
 {}
-→ {"equity":{"accounts":[{"account":"401","account$":"Статутний капітал","side":"CREDIT"},{"account":"402","account$":"Пайовий капітал","side":"CREDIT"},{"account":"403","account$":"Інший зареєстрований капітал","side":"CREDIT"}],"newRow":{"account":"401","account$":"Статутний капітал","side":"CREDIT"}},"taxes":{"taxes":[{"tax":"military_levy","name":"Військовий збір з доходів фізичних осіб","account":"642"},{"tax":"military_levy_fop_general","name":"Військовий збір ФОП на загальній системі","account":"642"},{"tax":"military_levy_fop","name":"Військовий збір ФОП — платника єдиного податку","acco…
+→ {"equity":{"accounts":[{"account":"401","account$":"Статутний капітал","side":"CREDIT"},{"account":"402","account$":"Пайовий капітал","side":"CREDIT"},{"account":"403","account$":"Інший зареєстрований капітал","side":"CREDIT"}],"newRow":{"account":"401","account$":"Статутний капітал","side":"CREDIT"}},"taxes":{"taxes":[{"tax":"retail_excise","name":"Акцизний податок з роздрібного продажу","account":"641"},{"tax":"military_levy","name":"Військовий збір з доходів фізичних осіб","account":"642"},{"tax":"military_levy_fop_general","name":"Військовий збір ФОП на загальній системі","account":"642"}]…
 ```
 
 ### setup.draft.get
@@ -4550,17 +5052,17 @@
 | `draft` | `OrgSetupDraft` | так | Чернетка майстра | `["required","object"]` |
 
 Результат: об'єкт.
- Поля: `org`, `documents`, `created`, `warnings`, `balance`, `balanceClosedTo`, `postings`, `derived`.
+ Поля: `org`, `documents`, `created`, `warnings`, `balance`, `balanceClosedTo`, `preStart`, `postings`, `derived`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «Майстер: залишок 471 з «у т. ч. ЄСВ» — сервер ділить на оплату відпусток і ЄСВ (20 000,00 + 4 400,00); ЄСВ 0 — один рядок; порожнє чи більше суми — помилка поля», крок 3):
+Приклад (Сценарій «Майстер «Нова організація» — собівартість 903 кредитом у «Оборотах з 1 січня»: попередження й результат на «Підсумку»», крок 3):
 
 ```json
-{"draft":{"organization":{"name":"ТОВ «Відпустка Нуль»","edrpou":"40000006","koatuu":"8036100000","vatPayer":false,"taxSystem":"GENERAL"},"balances":{"cash":[{"kind":"CASH","amount":"24400"}],"accounts":[{"account":"471","cr":"24400","esv":"0"}]},"kind":"LEGAL","profile":{"hasInventory":false,"hasEmployees":true},"accountingStartDate":"2026-12-01"}}
-→ {"org":"$id8","documents":["$id9","$id10"],"created":[{"kind":"catalog","type":"organization","id":"$id8","name":"ТОВ «Відпустка Нуль»"},{"kind":"catalog","type":"cash_desk","id":"$id11","name":"Основна каса"},{"kind":"document","type":"opening_balance","id":"$id9","name":"ВЗ-000001"}],"warnings":[{"field":"draft.balances.preStart","message":"Облік у програмі ведеться з 01.12.2026: без оборотів доходів і витрат з 01.01.2026 фінансова звітність і декларація з податку на прибуток за 2026 рік охоплять лише місяці обліку в програмі. Якщо підприємство працювало до 01.12.2026, внесіть їх на вкладці …
+{"draft":{"kind":"LEGAL","organization":{"name":"ТОВ «Грудневий старт»","edrpou":"40000027","vatPayer":false,"taxSystem":"GENERAL","directorName":"Олена ТЕСТОВА","accountantName":"Оксана СИДОРЕНКО"},"profile":{"hasInventory":false,"hasEmployees":false},"accountingStartDate":"2026-12-01"}}
+→ {"org":"$id12","documents":["$id13"],"created":[{"kind":"catalog","type":"organization","id":"$id12","name":"ТОВ «Грудневий старт»"},{"kind":"catalog","type":"cash_desk","id":"$id14","name":"Основна каса"},{"kind":"document","type":"tax_status","id":"$id13","name":"ПС-000001"}],"warnings":[{"field":"draft.organization.koatuu","message":"Не заповнено код за КОАТУУ: без нього фінансова звітність до ДПС (форми № 1, 2, 1-м, 2-м, 1-мс, 2-мс) не пройде перевірку — поле HKOATUU у ній обов'язкове. Електронна форма ДПС досі вимагає код за КОАТУУ (9–10 цифр), хоча на бланку зазначено КАТОТТГ: укажіть ко…
 ```
 
 Помилки з випадків:
@@ -4569,7 +5071,7 @@
 
 ### setup.profileDefault.get
 
-Типові опції облікової політики й ознаки профілю нової організації за профілем; ознаки, які для профілю щось вмикають
+Типові опції облікової політики й ознаки профілю нової організації
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST`.
 
@@ -4645,7 +5147,7 @@
 
 ```json
 {}
-→ {"version":"0.24.3","dbPath":":memory:","modules":[{"code":"engine","label":"Ядро","reportGroup":"Бухгалтерський облік"},{"code":"print","label":"Друковані форми","reportGroup":"Друковані форми"},{"code":"regforms","label":"Регламентована звітність","reportGroup":"Регламентована звітність"}],"today":"2027-01-15"}
+→ {"version":"0.24.4","dbPath":":memory:","modules":[{"code":"engine","label":"Ядро","reportGroup":"Бухгалтерський облік"},{"code":"print","label":"Друковані форми","reportGroup":"Друковані форми"},{"code":"regforms","label":"Регламентована звітність","reportGroup":"Регламентована звітність"}],"today":"2027-01-15"}
 ```
 
 ### system.reset
@@ -4755,11 +5257,11 @@
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «Цілі інтерфейсу — екран як дані, посилання на нього й права людини», крок 12):
+Приклад (Сценарій «ФОП на загальній системі бачить «Облікову політику» в меню; ФОП на єдиному податку — ні», крок 5):
 
 ```json
-{"targets":[{"kind":"SECTION","code":"production"}]}
-→ {"items":[{"target":{"kind":"SECTION","code":"production"},"exists":true,"available":true,"label":"Розділ: Виробництво","link":"/#/open?t=eyJraW5kIjoiU0VDVElPTiIsImNvZGUiOiJwcm9kdWN0aW9uIn0"}],"notes":["link — шлях від адреси сервера (тієї, де /rpc чи канал агентів): адресу сервера додає викликач; без адреси (агент говорить з програмою через процес, а не за адресою) назвіть людині екран за label","Організацію не задано (org): чи є екран у меню організації (профіль ФОП, без виробництва…), не перевірено — shown немає"]}
+{"org":"$org","targets":[{"kind":"SETTINGS","tab":"ACCOUNTING"}]}
+→ {"items":[{"target":{"kind":"SETTINGS","tab":"ACCOUNTING"},"exists":true,"available":true,"label":"Період і облікова політика","link":"/#/open?t=eyJraW5kIjoiU0VUVElOR1MiLCJ0YWIiOiJBQ0NPVU5USU5HIn0","shown":true}],"org":"$org","notes":["link — шлях від адреси сервера (тієї, де /rpc чи канал агентів): адресу сервера додає викликач; без адреси (агент говорить з програмою через процес, а не за адресою) назвіть людині екран за label"]}
 ```
 
 Помилки з випадків:
@@ -4768,7 +5270,7 @@
 
 ### user.agentToken.create
 
-Видати собі токен ШІ-агента (показується один раз): агент діятиме від вашого імені
+Видати собі токен ШІ-агента: він діятиме від вашого імені
 
 > Видати собі токен ШІ-агента (показується один раз): агент діє від вашого імені й бачить усе, що бачите ви; «Система» токена не видає (1006).
 
@@ -4897,7 +5399,9 @@
 
 ### user.disable
 
-Вимкнути користувача: без входу й сеансів, ім'я лишається в журналі
+Вимкнути користувача: без входу й сеансів
+
+> Ім'я користувача лишається в журналі змін.
 
 вид `COMMAND`; ефект `ACCESS`; квитанція `ID`; **спитайте людину**: Вимкнути користувача: його сеанси буде завершено; журнал `AUTO`/`USERS`.
 

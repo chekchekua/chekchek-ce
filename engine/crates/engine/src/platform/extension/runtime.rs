@@ -46,8 +46,8 @@ fn name_of<E: Extension>() -> &'static str {
     std::any::type_name::<E>()
 }
 
-/// Whether a path of a message of `fill` is a field of the extension, of its tables or of
-/// `E::GUARDS`.
+/// Whether a path of a refusal of a hook is a field of the extension, of its tables or of
+/// `E::GUARDS`, or a part of one: the account of a guarded cost item, a cell of a guarded table.
 fn allowed_path<E: Extension>(path: &str) -> bool {
     let prefix = <SubjectOf<E> as Subject>::PREFIX;
     let Some(rest) = path.strip_prefix(prefix) else {
@@ -61,7 +61,10 @@ fn allowed_path<E: Extension>(path: &str) -> bool {
     E::Tables::names(&mut tables);
     E::Fields::key_list().contains(&head)
         || tables.contains(&head)
-        || E::GUARDS.iter().any(|g| g.name() == rest)
+        || E::GUARDS.iter().any(|g| {
+            rest.strip_prefix(g.name())
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['.', '[']))
+        })
 }
 
 /// Splits the messages of a `fill` of `E` into input refusals, named as the object names them, and
@@ -89,6 +92,68 @@ fn input_refusals<E: Extension>(
     (typed, own)
 }
 
+/// The refusals of a hook of `E` that leave the declaration of `E`: a blocked field that is neither
+/// its own nor named in `E::GUARDS`. An extension that blocks another field is an internal error
+/// naming it, whichever hook refuses.
+fn within_declaration<'m, E: Extension>(
+    refusals: impl IntoIterator<Item = &'m FieldError>,
+) -> Result<()> {
+    let outside: Vec<String> = refusals
+        .into_iter()
+        .filter(|m| !allowed_path::<E>(&m.field))
+        .map(|m| format!("помилка на полі «{}» поза своїми полями й GUARDS", m.field))
+        .collect();
+
+    if outside.is_empty() {
+        return Ok(());
+    }
+    Err(misuse(name_of::<E>(), &outside))
+}
+
+/// The error a hook of `E` returned: the messages of a validation as the object names their fields,
+/// each within the declaration of `E`; any other error as it is.
+fn refusal_of<E: Extension>(subject: &SubjectOf<E>, e: Error) -> Error {
+    let Error::Validation { messages } = e else {
+        return e;
+    };
+    let (typed, own) = input_refusals::<E>(subject, messages);
+
+    match within_declaration::<E>(&own) {
+        Ok(()) => Error::Validation {
+            messages: typed.into_iter().chain(own).collect(),
+        },
+        Err(misuse) => misuse,
+    }
+}
+
+/// The messages of a check hook of `E` (`check`, `check_books`) run in `window`; `true` marks a
+/// refusal. In a phase that blocks, every refusal stays within the declaration of `E`; the form
+/// (`Phase::Edit`) only shows the messages, and a warning may stand on any field.
+fn checked<E: Extension>(
+    ctx: &ReadCtx<'_>,
+    subject: &SubjectOf<E>,
+    phase: Phase,
+    window: Window,
+    hook: impl FnOnce(&super::Read<E>, &super::Draft<E>, &mut Checks<E>) -> Result<()>,
+) -> Result<Vec<(bool, FieldError)>> {
+    let name = name_of::<E>();
+    let on = E::On::read(ctx, subject)?;
+    let ext = draft::<E>(ctx, subject);
+    let mut out = Checks::<E>::new(phase);
+
+    reading(ctx.conn(), window, name, || hook(&on, &ext, &mut out))
+        .map_err(|e| refusal_of::<E>(subject, e))?;
+
+    if !out.misuse.is_empty() {
+        return Err(misuse(name, &out.misuse));
+    }
+    if phase != Phase::Edit {
+        let refusals = out.out.iter().filter(|(refuses, _)| *refuses);
+        within_declaration::<E>(refusals.map(|(_, m)| m))?;
+    }
+    Ok(out.out)
+}
+
 /// The draft of the extension's own fields.
 fn draft<E: Extension>(ctx: &ReadCtx<'_>, subject: &SubjectOf<E>) -> super::Draft<E> {
     // saturate(input): `draft` reads the input of a form, card or draft before it is saved; the
@@ -113,25 +178,7 @@ pub(crate) fn fill<E: Extension>(
             if !row.misuse.is_empty() {
                 return Err(misuse(name, &row.misuse));
             }
-            match result {
-                Err(Error::Validation { messages }) => {
-                    let (typed, messages) = input_refusals::<E>(subject, messages);
-                    let outside: Vec<String> = messages
-                        .iter()
-                        .filter(|m| !allowed_path::<E>(&m.field))
-                        .map(|m| {
-                            format!("помилка на полі «{}» поза своїми полями й GUARDS", m.field)
-                        })
-                        .collect();
-                    if !outside.is_empty() {
-                        return Err(misuse(name, &outside));
-                    }
-                    Err(Error::Validation {
-                        messages: typed.into_iter().chain(messages).collect(),
-                    })
-                }
-                r => r,
-            }
+            result.map_err(|e| refusal_of::<E>(subject, e))
         })
         .map(|_| ())
 }
@@ -148,42 +195,27 @@ pub(crate) fn check<E: Extension>(
     phase: Phase,
     window: Window,
 ) -> Result<Vec<(bool, FieldError)>> {
-    let name = name_of::<E>();
-    let checked = state
+    let shown = state
         .run(Hook::Check, || {
-            let on = E::On::read(ctx, subject)?;
-            let ext = draft::<E>(ctx, subject);
-            let mut out = Checks::<E>::new(phase);
-            reading(ctx.conn(), window, name, || {
-                E::check(ctx, &on, &ext, phase, &mut out)
-            })?;
-            if !out.misuse.is_empty() {
-                return Err(misuse(name, &out.misuse));
-            }
-            Ok(out.out)
+            checked::<E>(ctx, subject, phase, window, |on, ext, out| {
+                E::check(ctx, on, ext, phase, out)
+            })
         })?
         // A hook not implemented: no message.
         .unwrap_or_else(Vec::new);
     if phase != Phase::Commit {
-        return Ok(checked);
+        return Ok(shown);
     }
     // Checks that scan the books run at commit only, not on the form or on withdrawal, which
     // `availableActions` shows on every journal row.
     let books = state
         .run(Hook::CheckBooks, || {
-            let on = E::On::read(ctx, subject)?;
-            let ext = draft::<E>(ctx, subject);
-            let mut out = Checks::<E>::new(phase);
-            reading(ctx.conn(), window, name, || {
-                E::check_books(ctx, &on, &ext, phase, &mut out)
-            })?;
-            if !out.misuse.is_empty() {
-                return Err(misuse(name, &out.misuse));
-            }
-            Ok(out.out)
+            checked::<E>(ctx, subject, phase, window, |on, ext, out| {
+                E::check_books(ctx, on, ext, phase, out)
+            })
         })?
         .unwrap_or_else(Vec::new);
-    Ok(checked.into_iter().chain(books).collect())
+    Ok(shown.into_iter().chain(books).collect())
 }
 
 /// The errors of `check` of `E` in a blocking phase (`Commit`, `Withdraw`), in `window`.

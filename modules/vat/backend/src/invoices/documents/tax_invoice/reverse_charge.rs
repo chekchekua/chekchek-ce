@@ -2,36 +2,44 @@
 //! drawn up «на підставі» a purchase of the services or a payment to the nonresident, on the
 //! increase of the first event of the contract, with the tax credit on its registration in ЄРПН.
 
-use engine::acc;
-use engine::cash::DealView;
-use engine::core_catalogs::{Item, ItemData};
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, CapSource, Kind, Ref, TypedRow};
-use engine::vat::VatRate;
-use kernel::{CurAmount, Exact, KernelError, NetAmount, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::cash::DealView;
+use module_sdk_ledger::core_catalogs::{Item, ItemData};
+use module_sdk_ledger::kernel::{CurAmount, Exact, KernelError, NetAmount, Rounding};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, CapSource, Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::VatRate;
 
-use super::TaxInvoiceHeader;
+use super::{TaxInvoiceHeader, contractor_act};
 use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::documents::common::{
     contract_currency_of, contract_key, fx_rate, invoice_content, register_sums, vat_tax_ref,
 };
 use crate::invoices::documents::rows::{self, InvoiceQty, InvoiceRow, ROWS};
+use crate::invoices::documents::service_on_goods;
 use crate::invoices::documents::tax_invoice::is_reverse_charge;
+use crate::invoices::queries::not_object;
 use crate::invoices::registers::erpn;
 use crate::model::codes::FirstEvent;
 use crate::model::rates::ua_date;
 use crate::model::reasons::ReasonType;
-use crate::model::sources::{REVERSE_CHARGE, is_purchase};
+use crate::model::sources::{REVERSE_CHARGE, is_purchase, is_service_on_goods};
 use crate::registers::vat_invoices::{
     self as register, InvoiceBasis, InvoiceDirection, InvoiceKind, InvoiceMovement,
 };
+
+/// The amount of a purchase or a payment, or of its row: they are documents of other modules, read by
+/// the key all of them share.
+fn amount_of(fields: &Row) -> Result<Amount> {
+    fields.get_amount("amount")
+}
 
 /// The rows of a purchase from a nonresident with an item:
 /// `(item, qty, net amount in the contract currency)`, the services and the goods alike
 /// ([`rows::is_service`] tells them apart).
 fn item_rows_cur(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
 ) -> Result<Vec<(CatalogItem, Qty, CurAmount)>> {
     // The rows of a purchase (a document of another module) are read by the keys of the generic
@@ -53,7 +61,7 @@ fn item_rows_cur(
             let price = r.get_price("price")?;
             let net_cur = match price * qty {
                 a if a.is_positive() => a,
-                _ => r.get_amount("amount")?,
+                _ => amount_of(r)?,
             };
             out.push((item, qty, CurAmount::new(net_cur, currency)));
         }
@@ -64,7 +72,7 @@ fn item_rows_cur(
 /// Service rows of a purchase from a nonresident: `(item, qty, net amount in the contract
 /// currency)` of the rows whose item is a service.
 pub(super) fn service_rows_cur(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
 ) -> Result<Vec<(CatalogItem, Qty, CurAmount)>> {
     crate::invoices::documents::generator::kept(item_rows_cur(ctx, src)?, |(item, _, _)| {
@@ -75,7 +83,7 @@ pub(super) fn service_rows_cur(
 /// The goods of a purchase from a nonresident (the rows whose item is not a service), net, in the
 /// contract currency. A payment under the same contract settles them first (the first event of the
 /// services is the flow of the services).
-fn goods_total_cur(ctx: &dyn engine::BoundedReads, src: &Document) -> Result<CurAmount> {
+fn goods_total_cur(ctx: &dyn module_sdk_ledger::BoundedReads, src: &Document) -> Result<CurAmount> {
     let mut total = CurAmount::zero(contract_currency_of(ctx, src)?);
     for (item, _, net) in item_rows_cur(ctx, src)? {
         if rows::is_service(&item)? {
@@ -86,14 +94,34 @@ fn goods_total_cur(ctx: &dyn engine::BoundedReads, src: &Document) -> Result<Cur
     Ok(total)
 }
 
+/// The price without VAT of a service for goods (`Cap::ServicesOnGoods`), in the contract currency.
+fn service_price_cur(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<CurAmount> {
+    Ok(CurAmount::new(
+        amount_of(&src.totals)?,
+        contract_currency_of(ctx, src)?,
+    ))
+}
+
 /// What a purchase or a payment adds to the flows of a contract with a nonresident, in the
 /// contract currency: `(services received, goods received, paid)`.
 pub(super) fn reverse_charge_contribution(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<(CurAmount, CurAmount, CurAmount)> {
     let currency = contract_currency_of(ctx, doc)?;
     let zero = CurAmount::zero(currency);
+    if is_service_on_goods(ctx.app(), &doc.doc_type) {
+        let price = cur(service_price_cur(ctx, doc)?.max_of(zero))?;
+        // A service supplied outside Ukraine is no event of VAT; its payment settles it as it
+        // settles goods, and is no prepayment of the other services of the contract.
+        return Ok(match not_object::supplied_abroad(ctx, doc)? {
+            true => (zero, price, zero),
+            false => (price, zero, zero),
+        });
+    }
     if is_purchase(ctx.app(), &doc.doc_type) {
         let mut services = zero;
         for (_, _, a) in service_rows_cur(ctx, doc)? {
@@ -103,7 +131,7 @@ pub(super) fn reverse_charge_contribution(
     } else {
         // The amount of a money document (of another module) is in the currency of its account,
         // which is the currency of its contract (the validation of `mod-cash`).
-        let paid = CurAmount::new(doc.header.get_amount("amount")?, currency);
+        let paid = CurAmount::new(amount_of(&doc.header)?, currency);
         Ok((zero, zero, cur(paid.max_of(zero))?))
     }
 }
@@ -119,7 +147,7 @@ fn cur<T>(r: std::result::Result<T, KernelError>) -> Result<T> {
 /// by the key (the counterparty is the first dimension of the settlements). A source without a
 /// counterparty has none: a service of a nonresident always names its supplier.
 fn reverse_charge_sources(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
     types: &[String],
     cp: Option<Ref<Counterparty>>,
@@ -135,7 +163,13 @@ fn reverse_charge_sources(
     let mut seen: Vec<Id> = Vec::new();
     let mut out: Vec<Document> = Vec::new();
     let h = TaxInvoiceHeader::F;
-    for m in ctx.key_movements(engine::settlements::REGISTER, &src.org, &key, None, None)? {
+    for m in ctx.key_movements(
+        module_sdk_ledger::settlements::REGISTER,
+        &src.org,
+        &key,
+        None,
+        None,
+    )? {
         if seen.contains(&m.recorder_id) {
             continue;
         }
@@ -148,7 +182,7 @@ fn reverse_charge_sources(
         }
         // The deal party and the contract by their types (a posted document passed its checks).
         if d.header.read(h.contract)? == contract
-            && engine::document::party::deal_party_id(ctx.app(), &d)? == Some(cp.id())
+            && module_sdk_ledger::document::party::deal_party_id(ctx.app(), &d)? == Some(cp.id())
         {
             out.push(d);
         }
@@ -166,7 +200,7 @@ fn reverse_charge_sources(
 /// on the increase `after − before`: a payment for an act already taxed, or an act within a
 /// prepayment already taxed, does not raise the liabilities again.
 pub fn reverse_charge_cover(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
 ) -> Result<(CurAmount, CurAmount)> {
     let key = crate::invoices::documents::deal_key(ctx.app(), src)?;
@@ -208,20 +242,11 @@ pub fn reverse_charge_cover(
     ))
 }
 
-/// Why no tax invoice of type 14 is drawn up «на підставі» a purchase of services from a
-/// nonresident or a payment to it: one is already drawn up on it, or the document does not raise
-/// the first event of the contract (п. 187.1, 208.2 ПКУ). `None` if one may be drawn up.
-pub fn reverse_charge_refusal(
-    ctx: &dyn engine::BoundedReads,
+/// The refusal of a second tax invoice of type 14 on a source that has one; `None` if it has none.
+pub(super) fn charged_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
 ) -> Result<Option<String>> {
-    // Services supplied outside Ukraine: not an object of VAT (пп. «б» п. 185.1, п. 186.3 ПКУ).
-    if crate::invoices::queries::not_object::supplied_abroad(ctx, src)? {
-        return Ok(Some(
-            crate::invoices::queries::not_object::no_reverse_charge_text(ctx, src)?,
-        ));
-    }
-    let name = ctx.repr(&src.id.to_string())?;
     // The tax invoices made for the source, by the index of the links.
     let existing = crate::invoices::documents::generator::existing_for(
         ctx,
@@ -229,20 +254,43 @@ pub fn reverse_charge_refusal(
         TAX_INVOICE,
         &AnyDocRef(src.id),
     )?;
-    let mut charged: Vec<&Document> = Vec::new();
+    let mut numbers: Vec<&str> = Vec::new();
     for d in &existing {
         if is_reverse_charge(d)? {
-            charged.push(d);
+            numbers.push(&d.number);
         }
     }
-    let existing = charged;
-    if !existing.is_empty() {
-        let numbers: Vec<&str> = existing.iter().map(|d| d.number.as_str()).collect();
-        return Ok(Some(format!(
-            "ПН типу 14 на «{name}» уже складено: {}. Друга ПН на ту саму першу подію подвоїла б податкові зобов'язання (п. 187.1, 208.2 ПКУ)",
-            numbers.join(", ")
-        )));
+    if numbers.is_empty() {
+        return Ok(None);
     }
+    Ok(Some(format!(
+        "ПН типу 14 на «{}» уже складено: {}. Друга ПН на ту саму першу подію подвоїла б податкові зобов'язання (п. 187.1, 208.2 ПКУ)",
+        ctx.repr(&src.id.to_string())?,
+        numbers.join(", ")
+    )))
+}
+
+/// Why no tax invoice of type 14 is drawn up «на підставі» a purchase of services from a
+/// nonresident or a payment to it: one is already drawn up on it, or the document does not raise
+/// the first event of the contract (п. 187.1, 208.2 ПКУ). `None` if one may be drawn up.
+pub fn reverse_charge_refusal(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<Option<String>> {
+    if ctx
+        .app()
+        .document_has(&src.doc_type, contractor_act::CONTRACTOR_ACT)
+    {
+        return contractor_act::refusal(ctx, src);
+    }
+    // Services supplied outside Ukraine: not an object of VAT (пп. «б» п. 185.1, п. 186.3 ПКУ).
+    if not_object::supplied_abroad(ctx, src)? {
+        return Ok(Some(not_object::no_reverse_charge_text(ctx, src)?));
+    }
+    if let Some(text) = charged_on(ctx, src)? {
+        return Ok(Some(text));
+    }
+    let name = ctx.repr(&src.id.to_string())?;
     let (before, after) = reverse_charge_cover(ctx, src)?;
     if cur(after.checked_cmp(before))? != std::cmp::Ordering::Greater {
         let scope = match contract_key(src)?.contract {
@@ -268,7 +316,10 @@ pub fn reverse_charge_refusal(
 /// The latest document of `src`'s contract, before `src`, that raised the first event of the
 /// nonresident's services ([`reverse_charge_cover`] of that document grows) and has no tax invoice
 /// of type 14 drawn up «на підставі» it. `None` if every raise is taxed.
-fn untaxed_earlier_source(ctx: &dyn engine::BoundedReads, src: &Document) -> Result<Option<Id>> {
+fn untaxed_earlier_source(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<Option<Id>> {
     let key = crate::invoices::documents::deal_key(ctx.app(), src)?;
     let mut types = ctx.app().documents_with(REVERSE_CHARGE);
     if !types.contains(&src.doc_type) {
@@ -322,8 +373,8 @@ fn untaxed_earlier_source(ctx: &dyn engine::BoundedReads, src: &Document) -> Res
 /// (act) or for a prepayment. The volume without VAT is the contract value converted at the NBU
 /// rate on the date of the first event (п. 188.1, п. 190.2 ПКУ; П(С)БО 21 п. 5); VAT is charged on
 /// top at the rate of the service, the basic one unless the service has a reduced rate.
-pub(super) fn reverse_charge_rows(
-    ctx: &dyn engine::BoundedReads,
+pub(crate) fn reverse_charge_rows(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
 ) -> Result<Vec<Row>> {
     let contract = contract_key(src)?.contract;
@@ -338,7 +389,17 @@ pub(super) fn reverse_charge_rows(
     let f = InvoiceRow::F;
     let card = ItemData::F;
     let mut rows = Vec::new();
-    if is_purchase(ctx.app(), &src.doc_type) {
+    if is_service_on_goods(ctx.app(), &src.doc_type) {
+        // One service, whose base is the contract value (п. 190.2 ПКУ), at the basic rate: none of
+        // the services of a purchase of goods is one of the 7 % (пп. «в» п. 193.1 ПКУ).
+        let net = to_uah(delta)?;
+        if net.is_positive() {
+            let mut row = service_on_goods::named_row(ctx, src)?;
+            rows::set(&mut row, f.amount, NetAmount::from_amount(net));
+            rows::set_taken(&mut row, f.vat_rate, VatRate::Twenty);
+            rows.push(row);
+        }
+    } else if is_purchase(ctx.app(), &src.doc_type) {
         let lines: Vec<(CatalogItem, Qty, CurAmount)> = service_rows_cur(ctx, src)?
             .into_iter()
             .filter(|(_, _, a)| a.is_positive())
@@ -396,8 +457,8 @@ pub(super) fn reverse_charge_rows(
             // абзацами четвертим - шостим підпункту "в" пункту 193.1») that the list of the core
             // names on the date of the first event (the adapted films after 01.04.2024 too).
             // Otherwise it is the basic 20 % (14 % is for agricultural goods only).
-            let seven = engine::vat::supply::card_rate(&item)? == Some(VatRate::Seven)
-                || engine::vat::recipient_reduced(
+            let seven = module_sdk_ledger::vat::supply::card_rate(&item)? == Some(VatRate::Seven)
+                || module_sdk_ledger::vat::recipient_reduced(
                     ctx,
                     src.date,
                     item.data.read(card.reduced_service)?,
@@ -413,32 +474,40 @@ pub(super) fn reverse_charge_rows(
     } else {
         let paid = to_uah(delta)?;
         if paid.is_positive() {
-            // A prepayment includes no VAT, so the base is the whole amount (п. 208.2 ПКУ).
-            let mut row = Row::new();
-            rows::set_taken(
-                &mut row,
-                f.description,
-                format!(
-                    "Попередня оплата послуг нерезидента за {}",
-                    match contract {
-                        Some(c) => format!("договором «{}»", ctx.repr(&c.to_string())?),
-                        None => "без договору".to_string(),
-                    }
-                ),
-            );
-            rows::set(&mut row, f.amount, NetAmount::from_amount(paid));
-            rows::set_taken(&mut row, f.vat_rate, VatRate::Twenty);
-            rows.push(row);
+            rows.push(prepaid_row(ctx, contract, paid)?);
         }
     }
     Ok(rows)
+}
+
+/// The row of a prepayment `paid` of the services under `contract`. The prepayment includes no VAT,
+/// so the base is the whole amount (п. 208.2 ПКУ).
+fn prepaid_row(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    contract: Option<Id>,
+    paid: Amount,
+) -> Result<Row> {
+    let f = InvoiceRow::F;
+    let deal = match contract {
+        Some(c) => format!("договором «{}»", ctx.repr(&c.to_string())?),
+        None => "без договору".to_string(),
+    };
+    let mut row = Row::new();
+    rows::set_taken(
+        &mut row,
+        f.description,
+        format!("Попередня оплата послуг нерезидента за {deal}"),
+    );
+    rows::set(&mut row, f.amount, NetAmount::from_amount(paid));
+    rows::set_taken(&mut row, f.vat_rate, VatRate::Twenty);
+    Ok(row)
 }
 
 /// The tax invoice of type 14 «на підставі» a purchase of services from a nonresident or a payment
 /// to the nonresident. The engine checks who may draw it up before `new_draft` (`based_on_check`,
 /// [`crate::invoices::documents::based_on::tax_invoice`]).
 pub(super) fn reverse_charge_draft(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     basis: &CapSource<DealView>,
 ) -> Result<()> {
@@ -480,7 +549,7 @@ pub(super) fn reverse_charge_draft(
     rows::set(
         &mut doc.header,
         h.source_document,
-        engine::typed::Link::new(src.id),
+        module_sdk_ledger::typed::Link::new(src.id),
     );
     doc.date = src.date;
     *doc.rows_mut(ROWS) = rows;
@@ -529,14 +598,14 @@ pub(super) fn reverse_charge_credit(
             .at(moment),
     );
     // The scheme «через податкову накладну» passes the liability through 643.
-    if !engine::vat::liability::reverse_charge_on_644() {
+    if !module_sdk_ledger::vat::liability::reverse_charge_on_644() {
         set.entry(
             acc::entry(
                 credit(),
                 acc::TAX_LIABILITIES.with((
                     cp,
                     contract,
-                    engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
+                    module_sdk_ledger::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
                 )),
                 vat,
             )
@@ -562,12 +631,13 @@ pub(super) fn reverse_charge_credit(
 
 /// Warns about a tax invoice of type 14 at 7 % on services of a kind that the list of the core
 /// marks as a disputed reading on its date (the adapted films after 01.04.2024,
-/// [`engine::vat::recipient_rate_disputed`]). The warning says what the literal reading of п. 208.2
-/// ПКУ costs on the volume of those rows ([`engine::vat::disputed_reduced_rate_warning`]).
+/// [`module_sdk_ledger::vat::recipient_rate_disputed`]). The warning says what the literal reading
+/// of п. 208.2 ПКУ costs on the volume of those rows
+/// ([`module_sdk_ledger::vat::disputed_reduced_rate_warning`]).
 pub(super) fn disputed_rate_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let f = InvoiceRow::F;
     let mut base = Amount::ZERO;
     let mut first: Option<usize> = None;
@@ -582,7 +652,7 @@ pub(super) fn disputed_rate_warning(
             Some(card) => card.data.read(ItemData::F.reduced_service)?,
             None => None,
         };
-        if !engine::vat::recipient_rate_disputed(ctx, doc.date, kind)? {
+        if !module_sdk_ledger::vat::recipient_rate_disputed(ctx, doc.date, kind)? {
             continue;
         }
         if let Some(amount) = row.read(f.amount)? {
@@ -594,7 +664,7 @@ pub(super) fn disputed_rate_warning(
         return Ok(Vec::new());
     };
     Ok(vec![
-        engine::vat::disputed_reduced_rate_warning(ctx, doc.date, base)?
+        module_sdk_ledger::vat::disputed_reduced_rate_warning(ctx, doc.date, base)?
             .at(format!("{ROWS}[{i}].{}", f.item.name())),
     ])
 }

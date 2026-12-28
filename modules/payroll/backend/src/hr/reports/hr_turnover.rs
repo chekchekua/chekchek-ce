@@ -3,10 +3,12 @@
 //! period.
 
 use chrono::NaiveDate;
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, FieldSet, Ref, ReportParams, ReportRowValues, TypedRow};
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, FieldSet, Ref, ReportParams, ReportRowValues, TypedRow};
 use rust_decimal::RoundingStrategy;
 
 use crate::domain::count::Tally;
@@ -14,9 +16,9 @@ use crate::domain::text::fmt_date;
 use crate::hr::documents::dismissal::model::{DismissalBasis, DismissalHeader};
 use crate::hr::model::calendar::Calendar;
 use crate::hr::model::catalogs::employee::{Employee, EmploymentType};
-use crate::hr::queries::employment::Timeline;
-use crate::hr::queries::headcount::leaves_list_on;
-use crate::hr::registers::payroll_hr::{HR_REGISTER, HrTermsRecord, TermsEvent};
+use crate::hr::queries::employment::{Timeline, record_event};
+use crate::hr::queries::headcount::{headcount, leaves_list_on};
+use crate::hr::registers::payroll_hr::{HR_REGISTER, TermsEvent};
 use crate::hr::reports::common::{OrgParams, check_range, read_params};
 
 fn pct(part: i64, whole: Decimal) -> Option<String> {
@@ -60,7 +62,7 @@ pub struct TurnoverParams {
 /// A report row: a period, or the totals. The average headcount is a whole number written as a
 /// decimal («12»); the rates are percentages with one decimal digit («8.3»), blank without an
 /// average headcount.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq, Default)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq, Default)]
 pub struct TurnoverRow {
     #[column(label = "Період")]
     pub period: Option<String>,
@@ -127,6 +129,25 @@ struct Counts {
     good: i64,
     discipline: i64,
     other: i64,
+}
+
+impl Counts {
+    fn of(moves: &[Move]) -> Counts {
+        let count = |k: Move| moves.iter().filter(|m| **m == k).tally();
+        let group = |g: LeavingGroup| count(Move::Dismissal(g));
+        let good = group(LeavingGroup::Good);
+        Counts {
+            hired: count(Move::Hire),
+            left: moves
+                .iter()
+                .filter(|m| matches!(m, Move::Dismissal(_)))
+                .tally(),
+            voluntary: group(LeavingGroup::Voluntary) + good,
+            good,
+            discipline: group(LeavingGroup::Discipline),
+            other: group(LeavingGroup::Other),
+        }
+    }
 }
 
 impl std::ops::AddAssign for Counts {
@@ -253,7 +274,83 @@ fn periods(
 /// A number of employees in whole units (п. 1.9 Інструкції № 286), rounded by the rule of the
 /// even digit like the monthly average ([`crate::hr::queries::headcount`]).
 fn whole_units(v: Decimal) -> Decimal {
-    kernel::Rounding::even_digit(v, 0)
+    Rounding::even_digit(v, 0)
+}
+
+/// The average of the monthly averages in whole units (п. 1.9): п. 3.2.5 gives the average of a
+/// quarter (a year) as the sum of the monthly averages divided by the number of months.
+fn average_units(monthly: &[Decimal]) -> Decimal {
+    if monthly.is_empty() {
+        return Decimal::ZERO;
+    }
+    whole_units(monthly.iter().sum::<Decimal>() / Decimal::from(monthly.len()))
+}
+
+/// The hires and dismissals of the main records by the date they count from (external combined jobs
+/// and civil-law contracts are not counted, п. 5.6), of one division if it is given.
+fn moves(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    division: Option<Ref<Division>>,
+) -> Result<Vec<(NaiveDate, Move)>> {
+    let calendar = Calendar::load(ctx)?;
+    let mut out = Vec::new();
+    for emp in Employee::list(ctx, org)? {
+        if emp.employment != EmploymentType::Main {
+            continue;
+        }
+        for r in ctx.info_history(HR_REGISTER, Some(org), &[&emp.id.to_string()])? {
+            // A transfer is not a personnel move.
+            let (date, dismissed) = match record_event(&r)? {
+                Some(TermsEvent::Hire) => (r.period, false),
+                // A dismissal record is dated the day after the last working day.
+                Some(TermsEvent::Dismissal) => (dates::prev_day(r.period), true),
+                Some(TermsEvent::Transfer) | None => continue,
+            };
+            if division.is_some() && division_on(ctx, org, &emp, date)? != division.map(|d| d.id())
+            {
+                continue;
+            }
+            out.push(if dismissed {
+                // п. 5.5: a dismissed employee is among those who left from the first working day
+                // after the last day of work.
+                (
+                    leaves_list_on(&calendar, date),
+                    Move::Dismissal(group_of_order(ctx, r.recorder)?),
+                )
+            } else {
+                (date, Move::Hire)
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The division of the employee on `date`: by the terms in force or by the last ones, else of the
+/// card.
+fn division_on(ctx: &ReadCtx<'_>, org: &Id, emp: &Employee, date: NaiveDate) -> Result<Option<Id>> {
+    let tl = Timeline::load(ctx, org, emp)?;
+    let terms = tl
+        .terms_on(date)
+        .or_else(|| tl.last_terms(date))
+        .map(OnDate::into_value);
+    Ok(terms.and_then(|t| t.division).or(emp.division))
+}
+
+/// The turnover group by the dismissal order that wrote the record.
+fn group_of_order(ctx: &ReadCtx<'_>, order: Option<Id>) -> Result<LeavingGroup> {
+    let order = match order {
+        Some(id) => ctx.document_opt(&id)?,
+        None => None,
+    };
+    let Some(order) = order else {
+        return Ok(LeavingGroup::Other);
+    };
+    let f = DismissalHeader::F;
+    Ok(leaving_group(
+        order.header.read(f.basis_code)?,
+        order.header.read(f.good_reason)? == Some(true),
+    ))
 }
 
 /// `hr.turnover` «Рух і плинність кадрів».
@@ -270,16 +367,16 @@ impl Report for Turnover {
         let p: TurnoverParams = read_params(params)?;
         let org = p.org.id();
         let (from, to) = check_range(p.from, p.to, TurnoverParams::F.to.name())?;
-        // saturate: text for the user: a missing value shows as empty text
+
+        // saturate: the default periodicity of the report is a month
         let periodicity = p.periodicity.unwrap_or(TurnoverPeriodicity::Month);
-        let division = p.division.map(|r| r.id());
         let mut result = ReportResult::new(
             "Рух і плинність кадрів",
             format!(
                 "{}–{}; середньооблікова кількість і коефіцієнти — Інструкція зі статистики кількості працівників № 286 (п. 3.2, 5.7){}",
                 fmt_date(from),
                 fmt_date(to),
-                if division.is_some() {
+                if p.division.is_some() {
                     "; середньооблікова — за організацією"
                 } else {
                     ""
@@ -287,111 +384,37 @@ impl Report for Turnover {
             ),
             TurnoverRow::columns(),
         );
-        // Hires and dismissals of main records (external combined jobs and civil-law contracts are
-        // not counted, п. 5.6): (effective date, event, leaving group).
-        let mut moves: Vec<(NaiveDate, Move)> = Vec::new();
-        let calendar = Calendar::load(ctx)?;
-        for emp in Employee::list(ctx, &org)? {
-            if emp.employment != EmploymentType::Main {
-                continue;
-            }
-            for r in ctx.info_history(HR_REGISTER, Some(&org), &[&emp.id.to_string()])? {
-                // Takes the event of the `payroll.hr` record; a transfer is not a personnel move.
-                let (date, dismissal) = match HrTermsRecord::event_of(&r) {
-                    Some(TermsEvent::Hire) => (r.period, false),
-                    // A dismissal record is dated the day after the last working day.
-                    // saturate: calendar arithmetic of a date the program accepts
-                    // (kernel::MIN_YEAR…MAX_YEAR): it cannot fail; the fallback is never taken
-                    Some(TermsEvent::Dismissal) => (r.period.pred_opt().unwrap_or(r.period), true),
-                    Some(TermsEvent::Transfer) | None => continue,
-                };
-                if let Some(d) = division {
-                    let tl = Timeline::load(ctx, &org, &emp)?;
-                    let terms = tl
-                        .terms_on(date)
-                        .map(OnDate::into_value)
-                        .or_else(|| tl.last_terms(date).map(OnDate::into_value));
-                    if terms.and_then(|t| t.division).or(emp.division) != Some(d) {
-                        continue;
-                    }
-                }
-                let kind = if dismissal {
-                    // Reads the «Звільнення» order: an unknown basis code is «other».
-                    Move::Dismissal(match r.recorder.map(|id| ctx.document(&id)) {
-                        Some(Ok(d)) => {
-                            let f = DismissalHeader::F;
-                            leaving_group(
-                                d.header.read(f.basis_code)?,
-                                d.header.read(f.good_reason)?.is_some_and(|b| b),
-                            )
-                        }
-                        Some(Err(_)) | None => LeavingGroup::Other,
-                    })
-                } else {
-                    Move::Hire
-                };
-                // п. 5.5: a dismissed employee is among those who left from the first working day after
-                // the last day of work.
-                let counted = if dismissal {
-                    leaves_list_on(&calendar, date)
-                } else {
-                    date
-                };
-                moves.push((counted, kind));
-            }
-        }
+        let moves = moves(ctx, &org, p.division)?;
         let mut total = Counts::default();
-        let mut avg_sum = Decimal::ZERO;
-        let mut avg_n = 0usize;
+        let mut headcounts = Vec::new();
         for (label, months) in periods(from, to, periodicity) {
             let first = months[0].first_day().max(from);
             let last = months[months.len() - 1].last_day().min(to);
-            // п. 1.9: the numbers are whole units; п. 3.2.5: the average of a quarter (a year) is
-            // the sum of the monthly averages divided by the number of months
-            let mut sum = Decimal::ZERO;
-            for m in &months {
-                sum += Decimal::from(
-                    crate::hr::queries::headcount::headcount(ctx, &org, *m)?.average_rounded,
-                );
-            }
-            avg_sum += sum;
-            avg_n += months.len();
-            let avg = whole_units(sum / Decimal::from(months.len()));
             let inside: Vec<Move> = moves
                 .iter()
-                .filter(|m| m.0 >= first && m.0 <= last)
-                .map(|m| m.1)
+                .filter(|(date, _)| (first..=last).contains(date))
+                .map(|&(_, kind)| kind)
                 .collect();
-            let count = |k: Move| inside.iter().filter(|m| **m == k).tally();
-            let group = |g: LeavingGroup| count(Move::Dismissal(g));
-            let good = group(LeavingGroup::Good);
-            let c = Counts {
-                hired: count(Move::Hire),
-                left: inside
-                    .iter()
-                    .filter(|m| matches!(m, Move::Dismissal(_)))
-                    .tally(),
-                voluntary: group(LeavingGroup::Voluntary) + good,
-                good,
-                discipline: group(LeavingGroup::Discipline),
-                other: group(LeavingGroup::Other),
-            };
-            total += c;
+            let counts = Counts::of(&inside);
+            total += counts;
+
+            let monthly = months
+                .iter()
+                .map(|m| Ok(headcount(ctx, &org, *m)?.average_rounded().into()))
+                .collect::<Result<Vec<Decimal>>>()?;
+            let avg = average_units(&monthly);
+            headcounts.extend(monthly);
             result.rows.push(ReportRow::of(
                 0,
                 &TurnoverRow::of(
                     Some(label),
                     &avg.normalize().to_string(),
                     |n| pct(n, avg),
-                    c,
+                    counts,
                 ),
             ));
         }
-        let avg = if avg_n > 0 {
-            whole_units(avg_sum / Decimal::from(avg_n))
-        } else {
-            Decimal::ZERO
-        };
+        let avg = average_units(&headcounts);
         result.totals =
             TurnoverRow::of(None, &avg.normalize().to_string(), |n| pct(n, avg), total).cells();
         Ok(result)
@@ -430,7 +453,7 @@ mod tests {
 
     #[test]
     fn quarters_group_months() {
-        let d = |s| kernel::parse_date(s).unwrap();
+        let d = |s| module_sdk_ledger::kernel::parse_date(s).unwrap();
         let q = periods(
             d("2026-10-01"),
             d("2026-12-31"),

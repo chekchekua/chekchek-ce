@@ -18,12 +18,13 @@ pub mod receipts;
 pub mod signals;
 
 use chrono::Datelike;
-use engine::access::{Perm, ProcAction};
-use engine::closing::{Diagnostic, Severity};
-use engine::invariants::Basis;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::closing::{Diagnostic, Severity};
+use module_sdk_ledger::invariants::Basis;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target::{self, Screen};
+use module_sdk_ledger::review::{
     Identity, MarkRule, Remark, RemarkObject, Review, ReviewCtx, ReviewMeta, ReviewScope, Source,
 };
 use serde_json::json;
@@ -93,11 +94,8 @@ fn own_of(d: &Diagnostic) -> Option<Remark> {
 }
 
 /// The package screen.
-fn target() -> Target {
-    Target::Processor {
-        code: crate::sections::PACKAGE_SCREEN.to_string(),
-        period: None,
-    }
+fn screen() -> Screen {
+    target::processor(crate::sections::PACKAGE_SCREEN)
 }
 
 /// A form control that does not hold, as a remark; `None` for an error (the approval refusal
@@ -139,7 +137,7 @@ pub fn remark_of_control(
                 "right": right,
             }))
             .essence(json!({"left": left, "right": right}))
-            .target(target()),
+            .target(screen()),
     )
 }
 
@@ -160,7 +158,7 @@ pub fn remark_of_cross(period: &str, c: &CrossControl) -> Option<Remark> {
             .why(label.clone())
             .key(json!({"form": "package", "id": id, "column": null, "period": period}))
             .details(json!({"id": id, "label": label, "severity": severity}))
-            .target(target()),
+            .target(screen()),
     )
 }
 
@@ -176,7 +174,7 @@ pub fn remark_of_diagnostic(
     let mut r = own_of(d)?
         .key(json!({"form": form_code, "id": d.code(), "column": null, "period": period, "n": ordinal}))
         .details(json!({"form": form_code, "code": d.code()}))
-        .target(target());
+        .target(screen());
     if let Some((f, title)) = form {
         r = r.object(RemarkObject::form(f, title.to_string()));
     }
@@ -234,7 +232,7 @@ pub fn remarks_of(p: &Package) -> Vec<Remark> {
 /// Whether a diagnostic of a form is a failed control relation of the edition (shown from the
 /// results of the controls, not as a diagnostic).
 fn is_control(code: &str) -> bool {
-    use engine::notice::NoticeCatalog;
+    use module_sdk_ledger::notice::NoticeCatalog;
     [
         StatementsNotice::ControlFailed,
         StatementsNotice::ControlFailedEntered,
@@ -283,7 +281,7 @@ impl Review for StatementControls {
         // them (the reporting rules claim every error of the set, `invariants::package_rules`),
         // with the figures of a failed form control taken from the set that this review built.
         for refusal in ctx.refusals(scope)? {
-            out.push(with_figures(refusal.remark(), &p).target(target()));
+            out.push(with_figures(refusal.remark(), &p).target(screen()));
         }
         out.extend(remarks_of(&p));
         Ok(())
@@ -298,8 +296,8 @@ fn why_of(c: &ControlResult) -> String {
     } else {
         format!(
             "Ліва частина {} ≠ права частина {} (графа «{}»)",
-            engine::format::amount(c.left),
-            engine::format::amount(c.right),
+            module_sdk_ledger::format::amount(c.left),
+            module_sdk_ledger::format::amount(c.right),
             c.column
         )
     }
@@ -312,7 +310,7 @@ fn why_of(c: &ControlResult) -> String {
 /// the block.
 fn with_figures(r: Remark, p: &Package) -> Remark {
     let mut details = r.details_value().clone();
-    if details["code"] != engine::notice::NoticeCatalog::code(StatementsNotice::ControlFailed) {
+    if details["code"] != NoticeCatalog::code(StatementsNotice::ControlFailed) {
         return r;
     }
     let Some(form) = details["form"].as_str().map(str::to_string) else {

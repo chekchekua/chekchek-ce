@@ -1,15 +1,15 @@
-//! `engine::ports::AssetTaxCost`: the compensating VAT liabilities of п. 199.1 ПКУ of a purchase of
-//! assets as a part of their initial cost (НП(С)БО 7 п. 8 — «суми непрямих податків у зв'язку з
-//! придбанням (створенням) основних засобів (якщо вони не відшкодовуються підприємству)»; an
-//! intangible asset — unverified). Before the commissioning — Дт 15x, it goes to the cost with the
-//! commissioning; after it — Дт 10x/11x/12x and the tax cost (ПКУ пп. 138.3.1), depreciated from the
-//! next month over the months left (НП(С)БО 6 п. 7, 8; the analogy with НП(С)БО 7 п. 25 —
+//! `module_sdk_ledger::ports::AssetTaxCost`: the compensating VAT liabilities of п. 199.1 ПКУ of a
+//! purchase of assets as a part of their initial cost (НП(С)БО 7 п. 8 — «суми непрямих податків у
+//! зв'язку з придбанням (створенням) основних засобів (якщо вони не відшкодовуються підприємству)»;
+//! an intangible asset — unverified). Before the commissioning — Дт 15x, it goes to the cost with
+//! the commissioning; after it — Дт 10x/11x/12x and the tax cost (ПКУ пп. 138.3.1), depreciated
+//! from the next month over the months left (НП(С)БО 6 п. 7, 8; the analogy with НП(С)БО 7 п. 25 —
 //! unverified), of an asset written off at the commissioning (112, 117) — in the same month.
 
-use engine::assets::FixedAsset;
-use engine::ports::{AcquiredAsset, CapitalizedTax, TaxPart};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, RegisterRecord};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::ports::{AcquiredAsset, CapitalizedTax, TaxPart};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
 
 use crate::closing::depreciation::accrual::{depreciation_address, push_accrual};
 use crate::documents::AssetReceipt;
@@ -21,17 +21,17 @@ use crate::model::policy::AssetsPolicy;
 use crate::queries::state;
 use crate::registers::{InUseRecord, TaxOp, TaxRecord};
 
-/// The provider of the port [`engine::ports::AssetTaxCost`].
+/// The provider of the port [`module_sdk_ledger::ports::AssetTaxCost`].
 pub struct TaxCostPort;
 
-impl engine::ports::AssetTaxCost for TaxCostPort {
+impl module_sdk_ledger::ports::AssetTaxCost for TaxCostPort {
     fn in_use_register(&self) -> &'static str {
         InUseRecord::CODE
     }
 
     fn acquired(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
     ) -> Result<Vec<AcquiredAsset>> {
         if doc.doc_type != AssetReceipt::CODE {

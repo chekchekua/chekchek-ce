@@ -15,10 +15,10 @@
 //! payee that no payment ever used (a new database) is not a finding: the payment asks for the
 //! payee itself.
 
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use engine::{
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 

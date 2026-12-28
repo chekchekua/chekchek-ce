@@ -1,8 +1,8 @@
 // Tests the slot `documentForm`: the generic form shows what the client modules
 // add, each part in its own place in the form, in the order of the additions:
 // those for every type first, then those for the type, each in the order of the
-// modules (`lib/modules.dart`). The modules here are made up for the test;
-// test/features/documents/document_slots_test.dart pins what the real ones add.
+// modules (`edition/client/lib/modules.dart`). The modules here are made up for the test;
+// edition/client/test/features/documents/document_slots_test.dart pins what the real ones add.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/modules/client_module.dart';

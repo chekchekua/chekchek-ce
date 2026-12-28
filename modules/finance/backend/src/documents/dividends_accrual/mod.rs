@@ -34,28 +34,34 @@ pub mod print {
     pub mod dividends_statement;
 }
 
-use engine::app::{ItemRef, Menu};
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind, EquityMovement};
-use engine::document::Phase;
-use engine::kinds::{Counterparty, Tax};
-use engine::ports::ProfitPeriod;
-use engine::prelude::*;
-use engine::typed::{
+use std::collections::BTreeSet;
+
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind, EquityMovement};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::{Counterparty, Tax};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::ports::ProfitPeriod;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref,
     TypedRow,
 };
-use kernel::{Percent, Rounding};
 
+use crate::model::draft::{header_of, or_zero, rows_of};
 use crate::queries::dividends::{
     Rates, exemption_170_5_5, is_individual, kind_of_card, profit_facts_conflicts, profit_warnings,
     rates, same_profit_facts,
 };
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Нарахування дивідендів».
     pub DividendsAccrual = "finance.dividends_accrual"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     DividendsAccrual => header = DividendsHeader, tables = DividendsTables, totals = DividendsTotals
 );
 
@@ -227,16 +233,17 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     ));
 }
 
-/// The structural invariants of «Нарахування дивідендів» (`engine::typed::DocInvariants`): the
-/// participants are residents, each listed once, with an amount and, for an individual, the РНОКПП
-/// (4ДФ), and their shares are not above 100 %. The pipeline runs them on posting with the generic
-/// checks and reports all errors together (1001).
+/// The structural invariants of «Нарахування дивідендів»
+/// (`module_sdk_ledger::typed::DocInvariants`): the participants are residents, each listed once,
+/// with an amount and, for an individual, the РНОКПП (4ДФ), and their shares are not above 100 %.
+/// The pipeline runs them on posting with the generic checks and reports all errors together
+/// (1001).
 impl DocInvariants for DividendsAccrual {
     type Reading = DocDraft<DividendsAccrual>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let table = DividendsTables::F.participants;
@@ -248,120 +255,133 @@ impl DocInvariants for DividendsAccrual {
                 "Додайте учасників, яким нараховано дивіденди",
             ));
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for (i, row) in rows.iter().enumerate() {
-            // saturate: a blank field of a draft is zero here; the check reports the blank field
-            // itself
-            let amount = row.amount.unwrap_or_default();
-            if !amount.is_positive() {
+            if !row.amount.is_some_and(Amount::is_positive) {
                 errors.push(table.row_error(
                     i,
                     f.amount,
                     "сума дивідендів має бути більшою за нуль",
                 ));
             }
-            let Some(cp) = row.counterparty else {
+            let Some(participant) = row.counterparty else {
                 continue;
             };
-            if !seen.insert(cp.id()) {
+            if !seen.insert(participant.id()) {
                 errors.push(table.row_error(
                     i,
                     f.counterparty,
                     "учасника вже вказано в іншому рядку",
                 ));
             }
-            let Some(item) = ctx.catalog_item_opt(&cp.id())? else {
-                continue;
-            };
-            // saturate(input): `check_reads` reads a form, a card or a draft before it is saved;
-            // the generic check on save reports a malformed field
-            let card = item.data_draft::<CounterpartyData>().value;
-            let Some(kind) = card.kind else {
-                errors.push(table.row_error(
-                    i,
-                    f.counterparty,
-                    format!(
-                        "у картці учасника «{}» не вказано вид контрагента",
-                        item.name
-                    ),
-                ));
-                continue;
-            };
-            if kind == CounterpartyKind::Nonresident {
-                errors.push(table.row_error(
-                    i,
-                    f.counterparty,
-                    format!(
-                        "«{}» — нерезидент: дивіденди нерезиденту (податок на доходи нерезидента, п. 141.4 ПКУ) програма не нараховує",
-                        item.name
-                    ),
-                ));
-            }
-            // графа 2 of 4ДФ: the РНОКПП of the individual (Порядок № 4 розд. II п. 4 пп. 2)
-            if is_individual(kind)
-                // saturate: a blank РНОКПП fails its check right here: the error names the participant
-                && kernel::requisites::check_rnokpp(card.edrpou.as_deref().unwrap_or_default())
-                    .is_err()
-            {
-                errors.push(table.row_error(
-                    i,
-                    f.counterparty,
-                    format!(
-                        "у картці учасника — фізичної особи «{}» не вказано правильний РНОКПП: він потрібен для додатка 4ДФ (ознака доходу 109)",
-                        item.name
-                    ),
-                ));
+            if let Some(card) = ctx.catalog_item_opt(&participant.id())? {
+                for text in participant_problems(&card) {
+                    errors.push(table.row_error(i, f.counterparty, text));
+                }
             }
         }
-        let shares = rows
-            .iter()
-            .filter_map(|r| r.share)
-            .fold(Percent::ZERO, |a, s| Percent::new(a.value() + s.value()));
-        if shares > Percent::HUNDRED {
-            errors.push(FieldError::new(
-                format!("{}[0].{}", table.name(), f.share.name()),
-                format!(
-                    "Сума часток учасників — {} %, більше за 100 %",
-                    shares.value().normalize()
-                ),
-            ));
-        }
-        let h = &doc.header;
-        let total: Amount = rows.iter().filter_map(|r| r.amount).sum();
-        let hf = DividendsHeader::F;
-        for (field, value) in [
-            (hf.profit_object.name(), h.profit_object),
-            (hf.profit_paid_outside.name(), h.profit_paid_outside),
-            (
-                hf.profit_before_transition.name(),
-                h.profit_before_transition,
-            ),
-        ] {
-            if value.is_some_and(|v| v.is_negative()) {
-                errors.push(FieldError::new(field, "Сума не може бути від'ємною"));
-            }
-        }
-        if let Some(before) = h.profit_before_transition
-            && before > total
-        {
-            errors.push(FieldError::new(
-                hf.profit_before_transition.name(),
-                format!(
-                    "Більше за дивіденди рішення ({}): з прибутку частини року на загальних умовах розподілено не більше, ніж усього",
-                    kernel::format_amount_ua(total)
-                ),
-            ));
-        }
+        check_shares(rows, errors);
+        check_profit(rows, &doc.header, errors);
         // ПКУ абз. 2 п. 60 підрозд. 4 розд. XX: the object of the year is a single figure in its
         // return, and the payments outside the program are facts of the year, so every decision on
         // the profit of the same year must give the same values.
-        errors.extend(profit_facts_conflicts(ctx, &doc.doc, h)?);
+        errors.extend(profit_facts_conflicts(ctx, &doc.doc, &doc.header)?);
         Ok(())
     }
 }
 
+/// What is wrong with the card of a participant: its kind, a nonresident, the РНОКПП of an
+/// individual.
+fn participant_problems(item: &CatalogItem) -> Vec<String> {
+    // saturate(input): the invariants read a card before the document is saved; the generic check on
+    // save reports a malformed field
+    let card = item.data_draft::<CounterpartyData>().value;
+    let Some(kind) = card.kind else {
+        return vec![format!(
+            "у картці учасника «{}» не вказано вид контрагента",
+            item.name
+        )];
+    };
+    let mut problems = Vec::new();
+    if kind == CounterpartyKind::Nonresident {
+        problems.push(format!(
+            "«{}» — нерезидент: дивіденди нерезиденту (податок на доходи нерезидента, п. 141.4 ПКУ) програма не нараховує",
+            item.name
+        ));
+    }
+    // графа 2 of 4ДФ: the РНОКПП of the individual (Порядок № 4 розд. II п. 4 пп. 2)
+    let has_rnokpp = card
+        .edrpou
+        .is_some_and(|code| kernel::requisites::check_rnokpp(&code).is_ok());
+    if is_individual(kind) && !has_rnokpp {
+        problems.push(format!(
+            "у картці учасника — фізичної особи «{}» не вказано правильний РНОКПП: він потрібен для додатка 4ДФ (ознака доходу 109)",
+            item.name
+        ));
+    }
+    problems
+}
+
+/// The shares of the participants together are not above 100 %.
+fn check_shares(rows: &[ParticipantRowDraft], errors: &mut Vec<FieldError>) {
+    let shares = rows
+        .iter()
+        .filter_map(|r| r.share)
+        .fold(Percent::ZERO, |a, s| Percent::new(a.value() + s.value()));
+    if shares > Percent::HUNDRED {
+        errors.push(FieldError::new(
+            format!(
+                "{}[0].{}",
+                DividendsTables::F.participants.name(),
+                ParticipantRow::F.share.name()
+            ),
+            format!(
+                "Сума часток учасників — {} %, більше за 100 %",
+                shares.value().normalize()
+            ),
+        ));
+    }
+}
+
+/// The figures of the profit of the year: none is negative, and the part from before the
+/// transition is within the dividends of the decision.
+fn check_profit(
+    rows: &[ParticipantRowDraft],
+    h: &DividendsHeaderDraft,
+    errors: &mut Vec<FieldError>,
+) {
+    let f = DividendsHeader::F;
+    for (field, value) in [
+        (f.profit_object.name(), h.profit_object),
+        (f.profit_paid_outside.name(), h.profit_paid_outside),
+        (
+            f.profit_before_transition.name(),
+            h.profit_before_transition,
+        ),
+    ] {
+        if value.is_some_and(|v| v.is_negative()) {
+            errors.push(FieldError::new(field, "Сума не може бути від'ємною"));
+        }
+    }
+    let total: Amount = rows.iter().filter_map(|r| r.amount).sum();
+    if h.profit_before_transition
+        .is_some_and(|before| before > total)
+    {
+        errors.push(FieldError::new(
+            f.profit_before_transition.name(),
+            format!(
+                "Більше за дивіденди рішення ({}): з прибутку частини року на загальних умовах розподілено не більше, ніж усього",
+                kernel::format_amount_ua(total)
+            ),
+        ));
+    }
+}
+
 /// Whether пп. 170.5.5 ПКУ applies to the document and why.
-pub fn exemption_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<(bool, String)> {
+pub fn exemption_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<(bool, String)> {
     let option = DividendsHeader::read_draft(&doc.header).strict()?.exemption;
     match option {
         Some(ExemptionOption::Apply) => Ok((
@@ -381,7 +401,7 @@ pub fn exemption_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<(b
 
 /// The counterparty kind of a participant (`None` if there is no counterparty or its card is gone).
 fn kind_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     cp: Option<Ref<Counterparty>>,
 ) -> Result<Option<CounterpartyKind>> {
     Ok(match cp {
@@ -400,7 +420,7 @@ impl DocumentType for DividendsAccrual {
             "Нарахування дивідендів",
             "Нарахування дивідендів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("НД-")
         // Posting writes entries and does not move any register.
         .writes_entries()
@@ -412,13 +432,15 @@ impl DocumentType for DividendsAccrual {
         .tables_of::<DividendsTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // When blank, the object of the year and the dividends paid outside the program are taken
         // from the other decisions on the profit of the same year (they are facts of the year).
         let h = DividendsHeader::F;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let draft = DividendsHeader::read_draft(&doc.header).value;
+        let draft = header_of::<DividendsHeader>(&doc.header);
         if let Some(period) = draft.profit_period
             && let Some((object, outside)) = same_profit_facts(ctx, doc, period)?
         {
@@ -436,17 +458,12 @@ impl DocumentType for DividendsAccrual {
         doc.header
             .insert(h.exemption_applied.name().into(), Value::Bool(exempt));
         doc.header.write(h.exemption_reason, reason);
-        let distributed = DividendsHeader::read_draft(&doc.header)
-            // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-            // check on save reports a malformed field
-            .value
+        let distributed = header_of::<DividendsHeader>(&doc.header)
             .distributed
             .filter(|a| a.is_positive());
         let table = DividendsTables::F.participants;
         let f = ParticipantRow::F;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let drafts = doc.table_draft(table).value;
+        let drafts = rows_of(doc, table);
         let mut kinds = Vec::new();
         for row in &drafts {
             kinds.push(kind_of(ctx, row.counterparty)?);
@@ -482,14 +499,7 @@ impl DocumentType for DividendsAccrual {
         for (i, row) in rows.iter_mut().enumerate() {
             // The draft of the row: an amount not typed yet (or not a number) is zero, as the form
             // shows it.
-            let amount = ParticipantRow::read_draft(row)
-                // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-                // check on save reports a malformed field
-                .value
-                .amount
-                // saturate: a blank field of a draft counts as zero, as in the form and in the
-                // recalculation
-                .unwrap_or_default();
+            let amount = or_zero(header_of::<ParticipantRow>(row).amount);
             let individual = kinds[i].is_some_and(is_individual);
             let Rates {
                 pdfo: pr,
@@ -521,7 +531,7 @@ impl DocumentType for DividendsAccrual {
     /// are the invariants of the structure, so there is nothing to withdraw.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -530,9 +540,7 @@ impl DocumentType for DividendsAccrual {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
-        // saturate(input): `check` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = DividendsHeader::read_draft(&doc.header).value;
+        let h = header_of::<DividendsHeader>(&doc.header);
         out.notices(profit_warnings(ctx, &doc.org, doc.date, &h)?);
         Ok(())
     }
@@ -541,16 +549,19 @@ impl DocumentType for DividendsAccrual {
         let mut set = MovementSet::new();
         let dividends = ctx.require_catalog_by_code(EquityMovement::CODE, "dividends")?;
         // The taxes and the accounts of their settlements from their cards.
-        let pdfo_tax = engine::core_catalogs::require_tax_settlement(ctx, Tax::PDFO.code())?;
-        let levy_tax =
-            engine::core_catalogs::require_tax_settlement(ctx, Tax::MILITARY_LEVY.code())?;
+        let pdfo_tax =
+            module_sdk_ledger::core_catalogs::require_tax_settlement(ctx, Tax::PDFO.code())?;
+        let levy_tax = module_sdk_ledger::core_catalogs::require_tax_settlement(
+            ctx,
+            Tax::MILITARY_LEVY.code(),
+        )?;
         let h = DividendsHeader::read_draft(&doc.header).strict()?;
         // saturate: a blank decision of the participants is left out of the text of the entry
         let decision = h.decision.unwrap_or_default();
         let rows = doc.table_draft(DividendsTables::F.participants).strict()?;
         let (profit, payable) = (
-            engine::acc::PROFIT_USED.code(),
-            engine::acc::DIVIDENDS_PAYABLE.code(),
+            module_sdk_ledger::acc::PROFIT_USED.code(),
+            module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code(),
         );
         for row in rows {
             let Some(cp) = row.counterparty.map(|r| r.id()) else {
@@ -564,8 +575,8 @@ impl DocumentType for DividendsAccrual {
             if let Some(amount) = row.amount.filter(|a| a.is_positive()) {
                 set.entry(
                     GlEntry::between(
-                        engine::typed::Account::parse(profit, &ctx.chart()?)?,
-                        engine::typed::Account::parse(payable, &ctx.chart()?)?,
+                        Account::parse(profit, &ctx.chart()?)?,
+                        Account::parse(payable, &ctx.chart()?)?,
                         amount,
                     )
                     .dr_subs([dividends.id])
@@ -576,8 +587,8 @@ impl DocumentType for DividendsAccrual {
             if let Some(pdfo) = row.pdfo.filter(|a| a.is_positive()) {
                 set.entry(
                     GlEntry::between(
-                        engine::typed::Account::parse(payable, &ctx.chart()?)?,
-                        engine::typed::Account::parse(pdfo_tax.account(), &ctx.chart()?)?,
+                        Account::parse(payable, &ctx.chart()?)?,
+                        Account::parse(pdfo_tax.account(), &ctx.chart()?)?,
                         pdfo,
                     )
                     .dr_subs([cp])
@@ -588,8 +599,8 @@ impl DocumentType for DividendsAccrual {
             if let Some(ml) = row.military_levy.filter(|a| a.is_positive()) {
                 set.entry(
                     GlEntry::between(
-                        engine::typed::Account::parse(payable, &ctx.chart()?)?,
-                        engine::typed::Account::parse(levy_tax.account(), &ctx.chart()?)?,
+                        Account::parse(payable, &ctx.chart()?)?,
+                        Account::parse(levy_tax.account(), &ctx.chart()?)?,
                         ml,
                     )
                     .dr_subs([cp])

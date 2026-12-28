@@ -2,8 +2,8 @@
   "method": "production.plannedCost.calculate",
   "examples": [
     {
-      "name": "Пропозиція планової ціни НЦ-50 за специфікацією на 31.10 — корпус 895,50 за середньою",
-      "description": "Сценарій «D2 Насосний завод — два переділи, середня, планова з НЗВ, корпуси через місяць, ціна заднім числом», крок 23 «Пропозиція планової ціни НЦ-50 за специфікацією на 31.10 — корпус 895,50 за середньою»",
+      "name": "Стіл — відходи зменшують статтю «Матеріали», а не першу статтю специфікації",
+      "description": "Сценарій «Встановлення планової собівартості — «Заповнити за специфікацією» віднімає зворотні відходи», крок 6 «Стіл — відходи зменшують статтю «Матеріали», а не першу статтю специфікації»",
       "params": [
         {
           "name": "org",
@@ -11,40 +11,40 @@
         },
         {
           "name": "item",
-          "value": "$p50"
+          "value": "$table"
         },
         {
           "name": "date",
-          "value": "2026-10-31"
+          "value": "2026-11-30"
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "item": "$p50",
-          "bom": "$production.bom:00001",
-          "bom$": "НЦ-50 — основна",
+          "item": "$table",
+          "bom": "$production.bom:00003",
+          "bom$": "Стіл — основна",
           "rows": [
             {
-              "item": "$p50",
-              "article": "$expense_item:semis_own",
-              "article$": "Напівфабрикати власного виробництва",
-              "amount": "895.5000"
+              "item": "$table",
+              "article": "$expense_item:fuel_energy",
+              "article$": "Паливо й енергія на технологічні цілі",
+              "amount": "17.1289"
             },
             {
-              "item": "$p50",
-              "article": "$expense_item:purchased_semis",
-              "article$": "Купівельні напівфабрикати та комплектуючі",
-              "amount": "2000.0000"
+              "item": "$table",
+              "article": "$expense_item:production_materials",
+              "article$": "Матеріали, передані у виробництво",
+              "amount": "560.0000"
             }
           ],
-          "total": "2895.5000",
+          "total": "577.1289",
           "missing": []
         }
       },
       "x-source": {
-        "case": "production/derived/pump-plant-two-stages-average",
-        "step": 23,
+        "case": "production/planned-cost-fill-by-spec-returnable-waste",
+        "step": 6,
         "implicit": false
       }
     }

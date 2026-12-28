@@ -93,7 +93,7 @@ impl TaxAccountRule {
     /// The rule for a core tax, by its code; modules state the rules for their taxes in the
     /// extension of the card (`mod-fop`, `mod-localtax`).
     pub fn of_core(code: &str) -> TaxAccountRule {
-        if code == Tax::PDFO.code() {
+        if super::IncomeTaxBudget::of_tax(code).is_some() {
             TaxAccountRule::Under(TaxRoot::Taxes)
         } else if code == Tax::MILITARY_LEVY.code() {
             TaxAccountRule::Under(TaxRoot::Levies)

@@ -1,0 +1,8 @@
+# The zone `rpc-kit` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/rpc-kit/src/field.rs 2
+engine/crates/rpc-kit/src/messages.rs 1
+engine/crates/rpc-kit/src/object.rs 3
+engine/crates/rpc-kit/src/openrpc.rs 1
+engine/crates/rpc-kit/src/schema.rs 2

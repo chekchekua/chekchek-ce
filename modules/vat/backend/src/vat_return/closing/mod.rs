@@ -2,7 +2,7 @@
 
 pub mod snapshot;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     snapshot::register(m);

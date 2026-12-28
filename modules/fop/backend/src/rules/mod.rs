@@ -23,9 +23,9 @@ pub mod notices;
 
 pub use esv_minimum::{ESV_MINIMUM, ESV_MINIMUM_CODE};
 
-use engine::closing::StepRecompute;
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 /// The version the rules of the module appear in.
 pub(crate) const SINCE: &str = "0.8.0";
@@ -47,8 +47,8 @@ pub const SINGLE_TAX_RATE: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 
@@ -77,8 +77,8 @@ pub const MILITARY_LEVY: StepRecompute = StepRecompute {
         .outcome(Outcome::Bug)
         .since(SINCE)
         .cost(Cost::PerOrgPeriod)
-        .legal_paths(&[engine::closing::MONTH_CLOSING])
-        .violation_test(engine::closing::recompute::VIOLATION_TEST)
+        .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+        .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 

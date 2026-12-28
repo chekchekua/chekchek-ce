@@ -1,0 +1,211 @@
+{
+  "method": "inventory.lowValue.fill",
+  "examples": [
+    {
+      "name": "Заповнити предметами особи — усе, що має Іванов, 2 халати",
+      "description": "Сценарій «МШП в експлуатації: 5 халатів передано Коваль (Дт 93 Кт 22 1 500,00), 2 переміщено Іванову, 1 списано — у відомості 2 і 2, проводки лише при передачі», крок 7 «Заповнити предметами особи — усе, що має Іванов, 2 халати»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$back",
+            "type": "inventory.low_value_transfer",
+            "org": "$org",
+            "number": "МП-000002",
+            "date": "2026-11-30",
+            "seq": 5,
+            "status": "DRAFT",
+            "deletionMark": false,
+            "version": 1,
+            "basedOn": null,
+            "comment": "",
+            "header": {
+              "responsibleFrom": "$ivanov",
+              "divisionFrom": "$sales",
+              "responsibleTo": "$koval",
+              "divisionTo": "$sales",
+              "derivedValues": {
+                "divisionFrom": "$sales"
+              },
+              "responsibleFrom$": "Іванов Петро Ілліч",
+              "divisionFrom$": "Відділ продажу",
+              "responsibleTo$": "Коваль Ольга Сергіївна",
+              "divisionTo$": "Відділ продажу",
+              "responsibleFrom$role": null,
+              "responsibleFrom$role$": null,
+              "responsibleTo$role": null,
+              "responsibleTo$role$": null
+            },
+            "tables": {
+              "items": []
+            },
+            "totals": {},
+            "parties": [
+              {
+                "field": "responsibleFrom",
+                "table": null,
+                "row": null,
+                "role": null,
+                "role$": null,
+                "side": null,
+                "settles": false,
+                "id": "$ivanov",
+                "name": "Іванов Петро Ілліч"
+              },
+              {
+                "field": "responsibleTo",
+                "table": null,
+                "row": null,
+                "role": null,
+                "role$": null,
+                "side": null,
+                "settles": false,
+                "id": "$koval",
+                "name": "Коваль Ольга Сергіївна"
+              }
+            ],
+            "typeLabel": "Переміщення МШП в експлуатації",
+            "org$": "ТОВ «Тестова організація»",
+            "createdBy": {
+              "id": "$user:Система",
+              "name": "Система"
+            },
+            "updatedBy": {
+              "id": "$user:Система",
+              "name": "Система"
+            },
+            "availableActions": [
+              {
+                "id": "create",
+                "enabled": true
+              },
+              {
+                "id": "copy",
+                "enabled": true
+              },
+              {
+                "id": "edit",
+                "enabled": true
+              }
+            ],
+            "fieldStates": {
+              "number": {
+                "readOnly": true
+              }
+            }
+          },
+          "x-truncated": {
+            "/availableActions": 5
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$back",
+          "type": "inventory.low_value_transfer",
+          "org": "$org",
+          "number": "МП-000002",
+          "date": "2026-11-30",
+          "seq": 5,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 1,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "responsibleFrom": "$ivanov",
+            "divisionFrom": "$sales",
+            "responsibleTo": "$koval",
+            "divisionTo": "$sales",
+            "derivedValues": {
+              "divisionFrom": "$sales"
+            },
+            "responsibleFrom$": "Іванов Петро Ілліч",
+            "divisionFrom$": "Відділ продажу",
+            "responsibleTo$": "Коваль Ольга Сергіївна",
+            "divisionTo$": "Відділ продажу",
+            "responsibleFrom$role": null,
+            "responsibleFrom$role$": null,
+            "responsibleTo$role": null,
+            "responsibleTo$role$": null
+          },
+          "tables": {
+            "items": [
+              {
+                "item": "$robe",
+                "qty": "2.000",
+                "inUse": "2.000",
+                "item$": "Халат робочий"
+              }
+            ]
+          },
+          "totals": {},
+          "parties": [
+            {
+              "field": "responsibleFrom",
+              "table": null,
+              "row": null,
+              "role": null,
+              "role$": null,
+              "side": null,
+              "settles": false,
+              "id": "$ivanov",
+              "name": "Іванов Петро Ілліч"
+            },
+            {
+              "field": "responsibleTo",
+              "table": null,
+              "row": null,
+              "role": null,
+              "role$": null,
+              "side": null,
+              "settles": false,
+              "id": "$koval",
+              "name": "Коваль Ольга Сергіївна"
+            }
+          ],
+          "typeLabel": "Переміщення МШП в експлуатації",
+          "org$": "ТОВ «Тестова організація»",
+          "createdBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "updatedBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": true
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "inventory/low-value-items-in-use-by-employee",
+        "step": 7,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

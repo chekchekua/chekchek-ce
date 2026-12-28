@@ -1,0 +1,207 @@
+{
+  "method": "doc.requisites.refresh",
+  "examples": [
+    {
+      "name": "Оновити реквізити з карток",
+      "description": "Сценарій «Оновлення реквізитів документа закритого місяця — березень лишається «Закрито», проводка та сама», крок 5 «Оновити реквізити з карток»",
+      "params": [
+        {
+          "name": "id",
+          "value": "$inv"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$inv",
+          "type": "trade.sales_invoice",
+          "org": "$org",
+          "number": "РН-000001",
+          "date": "2026-03-10",
+          "seq": 1,
+          "status": "POSTED",
+          "deletionMark": false,
+          "version": 1,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "derivedValues": {
+              "warehouse": "$wh",
+              "vatMode": "NONE"
+            },
+            "warehouse": "$wh",
+            "vatMode": "NONE",
+            "orgVatPayer": false,
+            "exportSale": false,
+            "counterparty": "$buyer",
+            "contract": "$sale",
+            "counterparty$": "ТОВ «Альфа Груп»",
+            "contract$": "Договір послуг № 5",
+            "warehouse$": "Основний склад",
+            "vatMode$": "Без ПДВ",
+            "counterparty$role": "BUYER",
+            "counterparty$role$": "Покупець"
+          },
+          "tables": {
+            "goods": [],
+            "services": [
+              {
+                "item": "$consult",
+                "qty": "1.000",
+                "price": "1000.0000",
+                "freePurpose": "SALES_PROMOTION",
+                "derivedValues": {
+                  "vatRate": "NON_PAYER"
+                },
+                "vatRate": "NON_PAYER",
+                "amount": "1000.00",
+                "vat": "0.00",
+                "total": "1000.00",
+                "item$": "Консультація",
+                "vatRate$": "Без ПДВ — продавець не є платником ПДВ",
+                "freePurpose$": "Стимулювання збуту (витрати на збут)"
+              }
+            ]
+          },
+          "totals": {
+            "amount": "1000.00",
+            "vat": "0.00",
+            "total": "1000.00"
+          },
+          "parties": [
+            {
+              "field": "counterparty",
+              "table": null,
+              "row": null,
+              "role": "BUYER",
+              "role$": "Покупець",
+              "side": "CUSTOMER",
+              "settles": true,
+              "id": "$buyer",
+              "name": "ТОВ «Альфа Груп»"
+            }
+          ],
+          "typeLabel": "Реалізація товарів і послуг",
+          "org$": "ТОВ «Тестова організація»",
+          "createdBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "updatedBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": true
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "vatMode": {
+              "visible": false
+            },
+            "currency": {
+              "visible": false
+            },
+            "currencyRate": {
+              "visible": false
+            },
+            "customsDeclarationNumber": {
+              "visible": false
+            },
+            "customsDeclarationDate": {
+              "visible": false
+            },
+            "number": {
+              "readOnly": true
+            },
+            "goods/*/minBaseExempt": {
+              "visible": false
+            },
+            "services/0/vatRate": {
+              "visible": false
+            },
+            "services/0/vat": {
+              "visible": false
+            },
+            "services/0/total": {
+              "visible": false
+            },
+            "services/0/freePurpose": {
+              "visible": false
+            },
+            "services/0/revenueAccount": {
+              "hint": "Порожньо: рахунок з облікової політики"
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 4
+        }
+      },
+      "x-source": {
+        "case": "trade/requisites-refresh-leaves-month-closed",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Документа з таким ідентифікатором немає — оновлювати нічого, відмова про сам документ",
+      "description": "Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 14 «Документа з таким ідентифікатором немає — оновлювати нічого, відмова про сам документ»",
+      "params": [
+        {
+          "name": "id",
+          "value": "$id4"
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Документ $id4 не знайдено",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "document",
+          "id": "$id4"
+        }
+      },
+      "x-source": {
+        "case": "trade/reprint-keeps-requisites-of-the-parties",
+        "step": 14,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Удруге оновлювати нічого",
+      "description": "Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 13 «Удруге оновлювати нічого»",
+      "params": [
+        {
+          "name": "id",
+          "value": "$inv"
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Реквізити в картках такі самі, як у документі: оновлювати нічого",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "trade/reprint-keeps-requisites-of-the-parties",
+        "step": 13,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

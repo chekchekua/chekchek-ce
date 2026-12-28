@@ -1,8 +1,9 @@
 //! The portability of a database: a database in which an over-ledger module worked opens in a build
 //! without it. The migrations of the module are kept, its tables and rows stay as they are, its
 //! cards and documents are read-only («модуль … не підключено»); back in a build with the module,
-//! its data are whole. A migration that this build does not know, belonging to the core, a
-//! regulated module or a module the build has, means a newer schema (`store::Error::NewerSchema`).
+//! its data are whole. A regulated module is kept the same way (its rows in the books:
+//! `server/tests/it/absent_ledger.rs`). A migration that this build does not know, belonging to the
+//! core or a module the build has, means a newer schema (`store::Error::NewerSchema`).
 
 use engine::app::Seed;
 use engine::prelude::*;
@@ -207,6 +208,41 @@ fn a_month_closed_with_a_module_over_the_books_stays_closed_without_it() {
     assert_eq!(january(&back, &mut conn, org), "CLOSED");
 }
 
+/// How many statements of `work` read the modules of the database (`modules_seen`). The guard of the
+/// authors of deleted rows only joins their labels: it is one read a transaction, not counted here.
+fn reads_of_modules(t: &mut TestApp, work: impl FnOnce(&mut TestApp)) -> usize {
+    let counter = store::perf::count_texts_on(&mut t.conn).unwrap();
+    work(t);
+    let (_, texts) = counter.finish_with_texts(&mut t.conn).unwrap();
+    texts
+        .iter()
+        .filter(|s| s.contains("FROM sys_core_modules"))
+        .count()
+}
+
+/// The check of the modules in a closing costs the same whatever the number of the documents of the
+/// month, and a posted document does not make it.
+#[test]
+fn a_closing_checks_the_modules_whatever_the_number_of_documents() {
+    let reads = |documents: usize| {
+        let mut t = TestApp::builder().build();
+        let org = t.org("ТОВ «Лічба»");
+        let posting = reads_of_modules(&mut t, |t| {
+            for _ in 0..documents {
+                t.manual(org, "2026-01-15", &[("361", "703", "1000")]);
+            }
+        });
+        assert_eq!(posting, 0, "{documents} documents");
+        reads_of_modules(&mut t, |t| {
+            let r = t.close_month(json!({"org": org, "period": "2026-01"}));
+            assert_eq!(r["closed"], true, "{r:#}");
+        })
+    };
+    let one = reads(1);
+    assert!(one > 0, "the closing checks the modules");
+    assert_eq!(reads(40), one);
+}
+
 /// The database opens without the module and its data stay; the module is absent, and its data are
 /// read-only; back with the module, everything is whole and writable again.
 #[test]
@@ -243,14 +279,14 @@ fn a_base_opens_without_a_module_over_the_books_and_keeps_its_data() {
     assert!(
         card["warnings"][0]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("Модуль «Проєкти» не підключено")),
+            .is_some_and(|m| m.contains("Модуль «Проєкти» версії") && m.contains("не підключено")),
         "{card:#}"
     );
 
     // write: refused with the text
     let refused = |e: String| {
         assert!(
-            e.contains("Модуль «Проєкти» не підключено"),
+            e.contains("Модуль «Проєкти» версії") && e.contains("не підключено"),
             "the refusal names the module: {e}"
         );
     };
@@ -317,24 +353,25 @@ fn a_newer_migration_of_an_absent_module_over_the_books_is_kept() {
     );
 }
 
-/// A migration of a regulated module that the build lacks means a newer schema.
+/// A regulated module that the build lacks is «absent» like an over-ledger one: its migrations are
+/// kept, and the module is named with the version the database was last opened with.
 #[test]
-fn an_unknown_migration_of_a_regulated_module_is_a_newer_schema() {
+fn an_unknown_migration_of_a_regulated_module_is_kept() {
     let mut t = with_module(Proj {
         tier_extension: false,
         migrations: &[SCHEMA],
     });
     let mut conn = std::mem::replace(&mut t.conn, store::open_in_memory().unwrap());
-    let err = reopen(&without_module(), &mut conn)
-        .unwrap_err()
-        .to_string();
+    reopen(&without_module(), &mut conn).expect("opens");
+    let absent = without_module().absent_modules(&conn).unwrap();
+    assert_eq!(absent.len(), 1, "{absent:?}");
+    assert_eq!(absent[0].code, "proj");
+    let version = absent[0].version.as_deref().expect("its version");
     assert!(
-        err.contains("Базу створено новішою версією програми") && err.contains("proj_e9_001"),
-        "{err}"
-    );
-    assert!(
-        without_module().absent_modules(&conn).unwrap().is_empty(),
-        "a regulated module is never «absent»"
+        absent[0]
+            .notice
+            .contains(&format!("Модуль «Проєкти» версії {version} не підключено")),
+        "{absent:?}"
     );
 }
 

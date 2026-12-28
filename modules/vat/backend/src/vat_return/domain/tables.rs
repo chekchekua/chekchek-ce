@@ -2,8 +2,8 @@
 //! logic: read from the form data by their key and value columns, summed by key, with the storno
 //! rows between a filed and a corrected table, and written back.
 
-use engine::prelude::*;
-use regforms::FormData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::FormData;
 
 /// A table of an annex as rows: key columns (text) and value columns (numbers).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,12 +19,12 @@ pub struct TableSpec {
     pub values: &'static [&'static str],
 }
 
-fn text_of(v: &regforms::FieldValue) -> String {
+fn text_of(v: &module_sdk_ledger::xml::FieldValue) -> String {
     match v {
-        regforms::FieldValue::Text(s) => s.trim().to_string(),
-        regforms::FieldValue::Number(d) => d.normalize().to_string(),
-        regforms::FieldValue::Date(d) => d.format("%d%m%Y").to_string(),
-        regforms::FieldValue::Flag(b) => if *b { "1" } else { "" }.to_string(),
+        module_sdk_ledger::xml::FieldValue::Text(s) => s.trim().to_string(),
+        module_sdk_ledger::xml::FieldValue::Number(d) => d.normalize().to_string(),
+        module_sdk_ledger::xml::FieldValue::Date(d) => d.format("%d%m%Y").to_string(),
+        module_sdk_ledger::xml::FieldValue::Flag(b) => if *b { "1" } else { "" }.to_string(),
     }
 }
 
@@ -57,7 +57,8 @@ pub fn table_rows(d: &FormData, spec: TableSpec) -> Result<Vec<TableRow>> {
                 .collect();
             let mut values = Vec::with_capacity(spec.values.len());
             for t in spec.values {
-                let v = regforms::filed::cell_number(d, t, n).map_err(Error::internal)?;
+                let v =
+                    module_sdk_ledger::xml::filed::cell_number(d, t, n).map_err(Error::internal)?;
                 // saturate: a cell missing from the stored form is zero (the form leaves it
                 // blank)
                 values.push(v.unwrap_or_default().decimal());

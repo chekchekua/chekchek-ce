@@ -7,15 +7,15 @@ pub mod fuel_norm_order;
 pub mod fuel_writeoff_act;
 pub mod waybill;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::registers::{VehicleFuelRecord, VehicleWorkRecord};
 
 /// The registers the waybill and the write-off act show on their form: the stock of the core,
 /// the VAT events of a conditional supply and the registers of the module.
 pub(crate) const FUEL_MOVES: &[&str] = &[
-    engine::stock::STOCK,
-    engine::vat::VAT_EVENTS,
+    module_sdk_ledger::stock::STOCK,
+    module_sdk_ledger::vat::VAT_EVENTS,
     VehicleWorkRecord::CODE,
     VehicleFuelRecord::CODE,
 ];

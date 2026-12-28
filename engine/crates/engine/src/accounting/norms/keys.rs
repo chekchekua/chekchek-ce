@@ -705,11 +705,6 @@ impl<E: NormVariants> NormChoice<E, NotInForce> {
 }
 
 impl<E: NormVariants, A> NormChoice<E, A> {
-    #[cfg(test)]
-    fn read_on(&self, ctx: &crate::ReadCtx<'_>, date: Date) -> Result<bool> {
-        Ok(self.version(ctx, date)?.is_some())
-    }
-
     pub const fn code(&self) -> &'static str {
         self.def.code
     }
@@ -1013,7 +1008,7 @@ impl<T> NormSeries<T> {
         reads_of(ctx)
             .norm_series(self.def.code, from, to, false)?
             .into_iter()
-            .map(|p: SeriesPoint| Ok((p.period, self.parse_month(p.value, p.period)?)))
+            .map(|p: SeriesPoint| Ok((p.period, self.parse_month(p.value().decimal(), p.period)?)))
             .collect()
     }
 }
@@ -1021,8 +1016,7 @@ impl<T> NormSeries<T> {
 use crate::accounting::norms::calendar::HolidayRow;
 use crate::accounting::vat::benefits::BenefitExclusionRow;
 use crate::accounting::vat::rates::{ReducedServiceRow, VatRateRow};
-use crate::accounting::vat::unit_codes::{ImeiRule, UnitCodeGoodsRow};
-use NormKind::{Amount as KA, Code as KC, Integer as KI, List as KL};
+use NormKind::{Amount as KA, Integer as KI, List as KL};
 const KD: NormKind = crate::accounting::norms::defs::NUMBER;
 
 /// The norms known to the engine, each a typed key in its group, and their list [`NORM_DEFS`] in
@@ -1121,16 +1115,6 @@ norms! {
     /// code from «Довідник податкових пільг» and the rule that is switched off (пп. «б» п. 198.5,
     /// п. 199.6 ПКУ, п. 26, 32, 99 підрозд. 2 розд. XX ПКУ; `crate::accounting::vat::benefits`).
     VAT_BENEFIT_EXCLUSIONS: NormList<BenefitExclusionRow> = new("vat_benefit_exclusions", "Пільги з ПДВ, для операцій яких не застосовуються п. 198.5 і (або) ст. 199 ПКУ: код Довідника податкових пільг, норма", KL) in Vat;
-    /// Goods whose every unit the tax invoice identifies: the VIN code of a vehicle under headings
-    /// 8702–8705 and the IMEI of a phone under codes 8517 13 00 00, 8517 14 00 00 of УКТ ЗЕД
-    /// (пп. «е» п. 201.1 ПКУ в ред. Закону № 5064-IX, from 01.01.2027;
-    /// `crate::accounting::vat::unit_codes`). Before the first version the norm is not in force,
-    /// and nothing is required.
-    VAT_UNIT_CODE_GOODS: NormList<UnitCodeGoodsRow, NotInForce> = new("vat_unit_code_goods", "Товари, для яких податкова накладна містить ідентифікаційний номер транспортного засобу або ідентифікатор мобільного обладнання кожної одиниці: код УКТ ЗЕД, вид коду (пп. «е» п. 201.1 ПКУ)", KL) then or_not_in_force in Vat;
-    /// How many IMEI of one phone a tax invoice needs: «щонайменше один» with a warning on a count
-    /// other than that of the item card, or all of them. The law says «IMEI кожної одиниці» and does
-    /// not name the count (пп. «е» п. 201.1 ПКУ; `crate::accounting::vat::unit_codes`).
-    VAT_IMEI_PER_UNIT_RULE: NormChoice<ImeiRule, NotInForce> = new("vat_imei_per_unit_rule", "Скільки міжнародних ідентифікаторів мобільного обладнання одного телефона зазначає податкова накладна (пп. «е» п. 201.1 ПКУ)", KC) then or_not_in_force in Vat;
     AUDIT_RETENTION_DAYS: Norm<Days> = days("audit_retention_days", "Мінімальний строк зберігання журналу змін, днів", KI) in Service;
     // Shared by every tax (read by vat, fop and localtax): the limitation period of п. 102.1 ПКУ,
     // the fine for a self-correction under п. 50.1 ПКУ and its relief under martial law.

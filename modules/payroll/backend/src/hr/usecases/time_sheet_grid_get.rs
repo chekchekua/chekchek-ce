@@ -13,17 +13,17 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::usecase::Access;
-use kernel::OnDate;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::usecase::Access;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Map;
 
-use engine::usecase::meta_schema::document_envelope;
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::usecase::meta_schema::document_envelope;
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::hr::documents::time_sheet::cells::{Cell, Planner, effective_cells, totals};
 use crate::hr::documents::time_sheet::staff;
@@ -33,7 +33,7 @@ use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::catalogs::time_code;
 use crate::hr::queries::employment::Timeline;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TimesheetMatrixRef {
         doc: "uuid",
@@ -179,7 +179,7 @@ pub struct MatrixCode {
 pub struct TimeSheetGridGet;
 
 fn dec(d: Decimal) -> String {
-    d.round_dp_with_strategy(2, kernel::ROUNDING)
+    d.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
         .normalize()
         .to_string()
 }
@@ -195,160 +195,236 @@ impl Query for TimeSheetGridGet {
         ("period", "Місяць"),
         ("division", "Підрозділ"),
     ];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = TimesheetMatrixInput;
     type Output = Matrix;
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: TimesheetMatrixInput, ctx: &engine::ReadCtx<'_>) -> Result<Matrix> {
-        let (doc, month) = match input {
-            TimesheetMatrixInput::Body(doc) => (Some(*doc), None),
-            TimesheetMatrixInput::Ref(TimesheetMatrixRef { doc: Some(id), .. }) => (
-                Some(
-                    ctx.document(&id)
-                        .map_err(|_| Error::field("doc", "Табель не знайдено"))?,
-                ),
-                None,
-            ),
-            TimesheetMatrixInput::Ref(r) => (None, Some(r)),
+    fn execute(
+        &self,
+        input: TimesheetMatrixInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Matrix> {
+        let sheet = SheetSource::of(input, ctx)?;
+        let planner = Planner::load(ctx, &sheet.org, sheet.period)?;
+        let staff = match &sheet.document {
+            Some(document) => document.staff(ctx, &sheet.org)?,
+            None => planner.employees(sheet.period, sheet.division)?,
         };
-        // The cells of the document with its employees (rows, then cells), or none: by the month.
-        let (org, period, division, cells) = match (doc, month) {
-            (Some(doc), _) => {
-                if doc.doc_type != TIMESHEET_DOC {
-                    return Err(Error::field("doc", "Документ не є табелем"));
-                }
-                let h = TimesheetHeader::F;
-                let p = doc
-                    .header
-                    .read(h.period)?
-                    .ok_or_else(|| Error::field("doc", "У табелі не заповнено місяць"))?;
-                let cells = effective_cells(ctx, &doc)?;
-                let ids = staff::employees(&doc)?;
-                let division = doc.header.read(h.division)?.map(|r| r.id());
-                (doc.org, p, division, Some((ids, cells)))
-            }
-            (None, None) => return Err(Error::field("doc", "Табель не знайдено")),
-            (None, Some(input)) => {
-                let (org, period) = match (input.org, input.period) {
-                    (Some(org), Some(period)) => (*org, *period),
-                    (org, period) => {
-                        let missing = |field| {
-                            FieldError::new(field, "Вкажіть табель (doc) або організацію і місяць")
-                        };
-                        let mut messages = Vec::new();
-                        if org.is_none() {
-                            messages.push(missing("org"));
-                        }
-                        if period.is_none() {
-                            messages.push(missing("period"));
-                        }
-                        return Err(Error::Validation { messages });
-                    }
-                };
-                (org, period, input.division.map(|d| *d), None)
-            }
+        let cells = match sheet.document {
+            Some(document) => document.cells,
+            None => planner.month(sheet.period, &staff),
         };
-        let planner = Planner::load(ctx, &org, period)?;
-        // A day of the grid is a column of the document matrix (`matrixInfo`).
-        let day_list: Vec<MatrixDay> = days(period.first_day(), period.last_day())
-            .map(|d| {
-                let info = planner.day_info(d);
-                MatrixDay {
-                    date: d,
-                    day: d.day(),
-                    weekday: d.weekday().number_from_monday(),
-                    working: info.working,
-                    holiday: info.holiday,
-                    norm_hours: dec(info.norm.value()),
-                }
-            })
-            .collect();
-        let emps: Vec<(Employee, Timeline)> = match &cells {
-            Some((ids, _)) => {
-                let mut v = Vec::new();
-                for id in ids {
-                    let e = Employee::load(ctx, id)?;
-                    let tl = Timeline::load(ctx, &org, &e)?;
-                    v.push((e, tl));
-                }
-                v
-            }
-            None => planner.employees(period, division)?,
-        };
-        let cells: Vec<Cell> = match cells {
-            Some((_, c)) => c,
-            None => planner.month(period, &emps),
-        };
+
         let mut employees = Vec::new();
-        for (emp, tl) in &emps {
+        for (emp, tl) in &staff {
             let mine: Vec<&Cell> = cells.iter().filter(|c| c.employee == emp.id).collect();
-            let mut by_day: BTreeMap<String, Vec<MatrixCell>> = BTreeMap::new();
-            for c in &mine {
-                by_day
-                    .entry(format!("{:02}", c.date.day()))
-                    .or_default()
-                    .push(MatrixCell {
-                        code: c.code.clone(),
-                        hours: c.hours.map(|h| dec(h.value())),
-                        source: c.source,
-                        manual: c.manual,
-                    });
-            }
-            let t = totals(&mine);
-            let n = planner.norm(emp, tl, period);
-            let at = tl
-                .terms_on(period.last_day())
-                .map(OnDate::into_value)
-                .or_else(|| tl.last_terms(period.last_day()).map(OnDate::into_value));
-            let s = planner.schedules().of(emp, tl, period.last_day());
-            let position = at.and_then(|t| t.position).or(emp.position);
-            employees.push(MatrixEmployee {
-                employee: emp.id,
-                name: emp.name.clone(),
-                tab_number: emp.code.clone(),
-                position,
-                // saturate: text for the user: a missing value shows as empty text
-                position_name: position.map(|p| ctx.repr(&p.to_string()).unwrap_or_default()),
-                schedule: MatrixSchedule {
-                    id: s.id,
-                    code: s.code.clone(),
-                    name: s.name.clone(),
-                },
-                rate: at.map(|t| t.rate.value().normalize().to_string()),
-                norm_days: n.days,
-                norm_hours: dec(n.hours.value()),
-                cells: by_day,
-                totals: MatrixTotals {
-                    worked_days: t.worked_days,
-                    worked_hours: dec(t.worked_hours.value()),
-                    evening_hours: dec(t.evening.value()),
-                    night_hours: dec(t.night.value()),
-                    overtime_hours: dec(t.overtime.value()),
-                    weekend_hours: dec(t.weekend.value()),
-                    absences: t.absences,
-                },
-            });
+            employees.push(matrix_employee(
+                ctx,
+                &planner,
+                sheet.period,
+                emp,
+                tl,
+                &mine,
+            )?);
         }
-        let codes: Vec<MatrixCode> = time_code::CODES
-            .iter()
-            .map(|c| MatrixCode {
-                code: c.letter.to_string(),
-                digit_code: c.digit.to_string(),
-                group: c.group.code().to_string(),
-                name: c.name.to_string(),
-                presence: c.presence,
-                add_on: c.add_on,
-            })
-            .collect();
         Ok(Matrix {
-            period,
-            division,
-            days: day_list,
+            period: sheet.period,
+            division: sheet.division,
+            days: matrix_days(&planner, sheet.period),
             employees,
-            codes,
+            codes: matrix_codes(),
         })
     }
+}
+
+/// What the grid is made of: the month of an organization, and the timesheet when there is one.
+struct SheetSource {
+    org: Id,
+    period: Period,
+    division: Option<Id>,
+    /// None: the cells of the month by the schedule, as «Заповнити» would make them.
+    document: Option<SheetCells>,
+}
+
+/// The employees of a timesheet (its rows, then those that have only cells) and its cells.
+struct SheetCells {
+    employees: Vec<Id>,
+    cells: Vec<Cell>,
+}
+
+impl SheetSource {
+    fn of(input: TimesheetMatrixInput, ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<Self> {
+        match input {
+            TimesheetMatrixInput::Body(doc) => Self::of_document(ctx, &doc),
+            TimesheetMatrixInput::Ref(TimesheetMatrixRef { doc: Some(id), .. }) => {
+                let doc = ctx
+                    .document_opt(&id)?
+                    .ok_or_else(|| Error::field("doc", "Табель не знайдено"))?;
+                Self::of_document(ctx, &doc)
+            }
+            TimesheetMatrixInput::Ref(month) => Self::of_month(month),
+        }
+    }
+
+    fn of_document(ctx: &module_sdk_ledger::ReadCtx<'_>, doc: &Document) -> Result<Self> {
+        if doc.doc_type != TIMESHEET_DOC {
+            return Err(Error::field("doc", "Документ не є табелем"));
+        }
+        let h = TimesheetHeader::F;
+        let period = doc
+            .header
+            .read(h.period)?
+            .ok_or_else(|| Error::field("doc", "У табелі не заповнено місяць"))?;
+        let cells = effective_cells(ctx, doc)?;
+        Ok(SheetSource {
+            org: doc.org,
+            period,
+            document: Some(SheetCells {
+                employees: staff::employees(doc)?,
+                cells,
+            }),
+            division: doc.header.read(h.division)?.map(|r| r.id()),
+        })
+    }
+
+    fn of_month(input: TimesheetMatrixRef) -> Result<Self> {
+        let missing =
+            |field| FieldError::new(field, "Вкажіть табель (doc) або організацію і місяць");
+        match (input.org, input.period) {
+            (Some(org), Some(period)) => Ok(SheetSource {
+                org: *org,
+                period: *period,
+                division: input.division.map(|d| *d),
+                document: None,
+            }),
+            (org, period) => {
+                let mut messages = Vec::new();
+                if org.is_none() {
+                    messages.push(missing("org"));
+                }
+                if period.is_none() {
+                    messages.push(missing("period"));
+                }
+                Err(Error::Validation { messages })
+            }
+        }
+    }
+}
+
+impl SheetCells {
+    /// The cards of the employees with their terms. A card that is gone or does not read is an
+    /// error: the grid never leaves an employee of the timesheet out.
+    fn staff(
+        &self,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+        org: &Id,
+    ) -> Result<Vec<(Employee, Timeline)>> {
+        let mut out = Vec::new();
+        for id in &self.employees {
+            let emp = Employee::load(ctx, id)?;
+            let tl = Timeline::load(ctx, org, &emp)?;
+            out.push((emp, tl));
+        }
+        Ok(out)
+    }
+}
+
+/// The days of the month: a day of the grid is a column of the document matrix (`matrixInfo`).
+fn matrix_days(planner: &Planner<'_>, period: Period) -> Vec<MatrixDay> {
+    days(period.first_day(), period.last_day())
+        .map(|d| {
+            let info = planner.day_info(d);
+            MatrixDay {
+                date: d,
+                day: d.day(),
+                weekday: d.weekday().number_from_monday(),
+                working: info.working,
+                holiday: info.holiday,
+                norm_hours: dec(info.norm.value()),
+            }
+        })
+        .collect()
+}
+
+/// The row of an employee: the terms and the schedule at the end of the month (the last terms of
+/// one dismissed in it), the norm, the cells by day and their totals.
+fn matrix_employee(
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    planner: &Planner<'_>,
+    period: Period,
+    emp: &Employee,
+    tl: &Timeline,
+    cells: &[&Cell],
+) -> Result<MatrixEmployee> {
+    let last_day = period.last_day();
+    let terms = tl
+        .terms_on(last_day)
+        .map(OnDate::into_value)
+        .or_else(|| tl.last_terms(last_day).map(OnDate::into_value));
+    let position = terms.and_then(|t| t.position).or(emp.position);
+    let schedule = planner.schedules().of(emp, tl, last_day);
+    let norm = planner.norm(emp, tl, period);
+    Ok(MatrixEmployee {
+        employee: emp.id,
+        name: emp.name.clone(),
+        tab_number: emp.code.clone(),
+        position,
+        position_name: position.map(|p| ctx.repr(&p.to_string())).transpose()?,
+        schedule: MatrixSchedule {
+            id: schedule.id,
+            code: schedule.code.clone(),
+            name: schedule.name.clone(),
+        },
+        rate: terms.map(|t| t.rate.value().normalize().to_string()),
+        norm_days: norm.days,
+        norm_hours: dec(norm.hours.value()),
+        cells: cells_by_day(cells),
+        totals: matrix_totals(cells),
+    })
+}
+
+fn cells_by_day(cells: &[&Cell]) -> BTreeMap<String, Vec<MatrixCell>> {
+    let mut by_day: BTreeMap<String, Vec<MatrixCell>> = BTreeMap::new();
+    for c in cells {
+        by_day
+            .entry(format!("{:02}", c.date.day()))
+            .or_default()
+            .push(MatrixCell {
+                code: c.code.clone(),
+                hours: c.hours.map(|h| dec(h.value())),
+                source: c.source,
+                manual: c.manual,
+            });
+    }
+    by_day
+}
+
+fn matrix_totals(cells: &[&Cell]) -> MatrixTotals {
+    let t = totals(cells);
+    MatrixTotals {
+        worked_days: t.worked_days,
+        worked_hours: dec(t.worked_hours.value()),
+        evening_hours: dec(t.evening.value()),
+        night_hours: dec(t.night.value()),
+        overtime_hours: dec(t.overtime.value()),
+        weekend_hours: dec(t.weekend.value()),
+        absences: t.absences,
+    }
+}
+
+fn matrix_codes() -> Vec<MatrixCode> {
+    time_code::CODES
+        .iter()
+        .map(|c| MatrixCode {
+            code: c.letter.to_string(),
+            digit_code: c.digit.to_string(),
+            group: c.group.code().to_string(),
+            name: c.name.to_string(),
+            presence: c.presence,
+            add_on: c.add_on,
+        })
+        .collect()
 }

@@ -8,15 +8,16 @@
 //! [`crate::hr::queries::pfu_claims`].
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::CellStyle;
-use engine::typed::{FieldSet, ReportParams, ReportRowValues};
+use module_sdk_ledger::kernel::count;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::CellStyle;
+use module_sdk_ledger::typed::{FieldSet, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::queries::pfu_claims::{self, ClaimRow};
 use crate::hr::reports::common::{OrgParams, check_range, read_params};
 use crate::hr::rules::notices::HrReportNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// `hr.pfu_payment_notice`.
 pub struct PfuPaymentNotice;
@@ -35,7 +36,7 @@ pub struct PfuPaymentNoticeParams {
 }
 
 /// A row of the повідомлення (додаток 2): a certificate whose funds were credited.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct PaymentNoticeRow {
     #[column(label = "№ з/п")]
     pub n: i64,
@@ -65,7 +66,7 @@ pub struct PaymentNoticeRow {
 }
 
 /// The totals: the sum paid (zero included).
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 struct PaymentNoticeTotals {
     #[column(label = "Сума виплати")]
     paid_amount: Amount,
@@ -73,7 +74,7 @@ struct PaymentNoticeTotals {
 
 fn row(n: usize, r: &ClaimRow) -> ReportRow {
     let cells = PaymentNoticeRow {
-        n: kernel::count::len_i64(n),
+        n: count::len_i64(n),
         last_name: r.person.last_name.clone(),
         first_name: r.person.first_name.clone(),
         middle_name: r.person.middle_name.clone(),
@@ -155,6 +156,7 @@ impl Report for PfuPaymentNotice {
                 ),
             ));
         }
+
         Ok(result)
     }
 }

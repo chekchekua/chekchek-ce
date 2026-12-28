@@ -3,9 +3,9 @@
 //! value is the settings written by «Налаштування виробничого підрозділу» (`model::divisions` reads
 //! it).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::Division;
-use engine::typed::{FieldName, FieldSet, Kind};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::typed::{FieldName, FieldSet, Kind};
 
 use crate::documents::prod_division_setup::DivisionSetupHeader;
 
@@ -35,8 +35,8 @@ pub fn def() -> InfoRegisterDef {
     let mut def = InfoRegisterDef::new(
         DIVISION_SETTINGS,
         "Виробництво: налаштування підрозділів",
-        engine::Overlap::Exclusive,
-        engine::typed::DataClass::ClosingInput,
+        module_sdk_ledger::Overlap::Exclusive,
+        module_sdk_ledger::typed::DataClass::ClosingInput,
     )
     .org_scoped()
     .dim(

@@ -14,6 +14,7 @@
 //!   text of the 1007 rejection the call would get) and what is missing: a permission and the roles
 //!   that grant it (`NO_PERMISSION`: ask the database administrator), `WRITE` access for the token
 //!   (`READ_ONLY`: ask the user for another token) or a person (`ADMIN`: never an agent).
+//!   `api.module` writes the text that names those roles once for all its refusals that share it.
 //!
 //! A method's verdict is computed from what the document publishes (`x-access` in the access
 //! grammar, `x-effect`, `x-agent`), so server-level methods are judged like those of the engine;
@@ -508,6 +509,49 @@ pub struct Sight<'a> {
     unseen_areas: BTreeSet<String>,
 }
 
+/// The methods of a module split by the verdicts of the caller ([`Sight::module`]).
+struct Callable {
+    /// The lines of those the caller may call, and their names.
+    shown: Vec<Value>,
+    kept: BTreeSet<String>,
+    /// The key of a refusal → its reason, what it needs and the names of the methods.
+    refusals: BTreeMap<String, Value>,
+    /// The endings of those refusals.
+    endings: RolesTexts,
+}
+
+/// The endings of the refusals of a module (the roles of the caller, the roles that grant the
+/// right, whom to ask), each written once: a view-only role in a full build is refused dozens of
+/// writes, and most of them are granted by the same dozen roles. A refusal has its own sentence, the
+/// codes of the roles (`need.grantedBy`) and the key of its ending (`rolesText: "1"`).
+#[derive(Default)]
+struct RolesTexts(Vec<String>);
+
+impl RolesTexts {
+    fn key_of(&mut self, ending: String) -> String {
+        let at = match self.0.iter().position(|t| *t == ending) {
+            Some(at) => at,
+            None => {
+                self.0.push(ending);
+                self.0.len() - 1
+            }
+        };
+        Self::key(at)
+    }
+
+    fn key(at: usize) -> String {
+        (at + 1).to_string()
+    }
+
+    fn json(&self) -> Value {
+        let mut out = json!({});
+        for (at, ending) in self.0.iter().enumerate() {
+            out[Self::key(at)] = json!(ending);
+        }
+        out
+    }
+}
+
 impl<'a> Sight<'a> {
     pub fn new(doc: &'a ApiDocument, caller: Caller<'a>) -> Sight<'a> {
         let verdicts = methods(doc)
@@ -816,16 +860,60 @@ impl<'a> Sight<'a> {
                 "reason": self.unseen(&label, module),
             }));
         }
-        // Methods over an object that the caller does not see are left out; those it sees but may
-        // not call are named under their reason (`refusals: {key: {reason, need, methods}}`). A
-        // name instead of a line for each keeps the answer within its size limit: a narrow role may
-        // have dozens of methods with the same reason.
-        let mut refusals: BTreeMap<String, Value> = BTreeMap::new();
-        let mut kept: BTreeSet<String> = BTreeSet::new();
         let listed: Vec<Value> = match out["methods"].as_array() {
             Some(list) => list.clone(),
             None => Vec::new(),
         };
+        let Callable {
+            shown,
+            kept,
+            refusals,
+            endings,
+        } = self.callable(listed);
+        out["methods"] = Value::Array(shown);
+        if let Some(list) = out.get_mut("namespaces").and_then(Value::as_array_mut) {
+            for n in list.iter_mut() {
+                n["methods"] = json!(self.methods_in(&own, n, &kept));
+            }
+            list.retain(|n| n["methods"] != 0);
+        }
+        if let Some(list) = out.get_mut("clientMethods").and_then(Value::as_array_mut) {
+            list.retain(|n| n.as_str().is_some_and(|x| self.open(x)));
+        }
+        if out["clientMethods"].as_array().is_some_and(Vec::is_empty)
+            && let Some(o) = out.as_object_mut()
+        {
+            o.remove("clientMethods");
+        }
+        self.keep_seen_model(&mut out["model"]);
+        if let Some(list) = out.get_mut("guides").and_then(Value::as_array_mut) {
+            self.keep_seen_guides(list);
+        }
+        if let Some(list) = out
+            .pointer_mut("/openrpc/methods")
+            .and_then(Value::as_array_mut)
+        {
+            list.retain(|m| m["name"].as_str().is_some_and(|n| kept.contains(n)));
+        }
+        out["accessHash"] = json!(self.access_hash());
+        if !refusals.is_empty() {
+            out["refusals"] = json!(refusals);
+        }
+        if !endings.0.is_empty() {
+            out["rolesTexts"] = endings.json();
+        }
+        Ok(out)
+    }
+
+    /// Methods over an object that the caller does not see are left out; those it sees but may not
+    /// call are named under their reason (`refusals: {key: {reason, need, methods}}`), and the
+    /// endings that name the roles are written once ([`RolesTexts`]). A name
+    /// instead of a line for each keeps the answer within its size limit: a narrow role may have
+    /// dozens of methods with the same reason.
+    fn callable(&self, listed: Vec<Value>) -> Callable {
+        let mut refusals: BTreeMap<String, Value> = BTreeMap::new();
+        let mut endings = RolesTexts::default();
+        let mut kept: BTreeSet<String> = BTreeSet::new();
         let mut shown: Vec<Value> = Vec::new();
         for b in listed {
             let name = text(&b["name"]).to_string();
@@ -838,17 +926,8 @@ impl<'a> Sight<'a> {
             if !v.available {
                 let key = self.caller.refusal_key(m, v);
                 let entry = refusals.entry(key).or_insert_with(|| {
-                    let (reason, mut need) = self.caller.explain(m, v, false);
-                    // The roles that grant the right, by code only: their names are in the reason
-                    // text, and `api.method` gives `{code, label}` (a view-only role in a full
-                    // build is rejected for dozens of writes, each naming most of the database's
-                    // roles).
-                    if let Some(roles) = need.get_mut("grantedBy").and_then(Value::as_array_mut) {
-                        for r in roles.iter_mut() {
-                            *r = r["code"].clone();
-                        }
-                    }
-                    json!({"reason": reason, "need": need, "methods": []})
+                    let (reason, need) = self.caller.explain(m, v, false);
+                    self.refused(reason, need, &mut endings)
                 });
                 if let Some(names) = entry["methods"].as_array_mut() {
                     names.push(json!(name));
@@ -858,42 +937,60 @@ impl<'a> Sight<'a> {
             kept.insert(name);
             shown.push(b);
         }
-        out["methods"] = Value::Array(shown);
-        if let Some(list) = out.get_mut("namespaces").and_then(Value::as_array_mut) {
-            for n in list.iter_mut() {
-                let ns = n["code"].clone();
-                // A namespace with its own level lists its methods there; they are counted with the
-                // same verdict as the listed ones.
-                let apart = n.get("level").is_some();
-                let count = methods(doc)
-                    .iter()
-                    .filter(|m| {
-                        m[Ext::Namespace.key()] == ns && m[Ext::Module.key()] == own.as_str()
-                    })
-                    .filter(|m| m[Ext::Audience.key()] != "CLIENT")
-                    .filter(|m| {
-                        let name = text(&m["name"]);
-                        if apart {
-                            self.shown(m) && self.verdict(name).is_some_and(|v| v.available)
-                        } else {
-                            kept.contains(name)
-                        }
-                    })
-                    .count();
-                n["methods"] = json!(count);
-            }
-            list.retain(|n| n["methods"] != 0);
+        Callable {
+            shown,
+            kept,
+            refusals,
+            endings,
         }
-        if let Some(list) = out.get_mut("clientMethods").and_then(Value::as_array_mut) {
-            list.retain(|n| n.as_str().is_some_and(|x| self.open(x)));
+    }
+
+    /// A refusal of a module without its methods. Refused for want of a right, it has the roles by
+    /// code only (`api.method` gives `{code, label}`): their names are in its ending.
+    fn refused(&self, reason: String, mut need: Value, endings: &mut RolesTexts) -> Value {
+        let Some(granted) = need["grantedBy"].as_array().map(|roles| {
+            roles
+                .iter()
+                .map(|r| RoleRef {
+                    code: text(&r["code"]).to_string(),
+                    label: text(&r["label"]).to_string(),
+                })
+                .collect::<Vec<_>>()
+        }) else {
+            return json!({"reason": reason, "need": need, "methods": []});
+        };
+        need["grantedBy"] = granted.iter().map(|r| json!(r.code)).collect();
+        let (what, ending) = refusal::split_ending(self.caller.view, &reason, &granted);
+        let mut entry = json!({"reason": what, "need": need, "methods": []});
+        if let Some(e) = ending {
+            entry["rolesText"] = json!(endings.key_of(e));
         }
-        if out["clientMethods"].as_array().is_some_and(Vec::is_empty)
-            && let Some(o) = out.as_object_mut()
-        {
-            o.remove("clientMethods");
-        }
-        // The model: what the caller views.
-        let model = &mut out["model"];
+        entry
+    }
+
+    /// The number of the methods of the module `own` in the namespace `n` that the caller may call.
+    fn methods_in(&self, own: &str, n: &Value, kept: &BTreeSet<String>) -> usize {
+        let ns = n["code"].clone();
+        // A namespace with its own level lists its methods there; they are counted with the
+        // same verdict as the listed ones.
+        let apart = n.get("level").is_some();
+        methods(self.doc)
+            .iter()
+            .filter(|m| m[Ext::Namespace.key()] == ns && m[Ext::Module.key()] == own)
+            .filter(|m| m[Ext::Audience.key()] != "CLIENT")
+            .filter(|m| {
+                let name = text(&m["name"]);
+                if apart {
+                    self.shown(m) && self.verdict(name).is_some_and(|v| v.available)
+                } else {
+                    kept.contains(name)
+                }
+            })
+            .count()
+    }
+
+    /// Leaves in the model of a module what the caller views.
+    fn keep_seen_model(&self, model: &mut Value) {
         for (key, kind) in [
             ("documentTypes", "document"),
             ("catalogTypes", "catalog"),
@@ -908,34 +1005,24 @@ impl<'a> Sight<'a> {
         if let Some(list) = model.get_mut("sections").and_then(Value::as_array_mut) {
             list.retain(|s| s["code"].as_str().is_none_or(|c| self.section_seen(c)));
         }
-        // recipes: those with a step the user may not call are dropped, and those the token cannot
-        // run completely are marked
-        let all_guides = discovery::guides(doc);
-        if let Some(list) = out.get_mut("guides").and_then(Value::as_array_mut) {
-            list.retain_mut(|g| {
-                let Some(guide) = all_guides.iter().find(|x| x.topic == g["topic"]) else {
-                    return false;
-                };
-                if !self.guide_seen(guide) {
-                    return false;
-                }
-                if !self.guide_open(guide) {
-                    g["available"] = json!(false);
-                }
-                true
-            });
-        }
-        if let Some(list) = out
-            .pointer_mut("/openrpc/methods")
-            .and_then(Value::as_array_mut)
-        {
-            list.retain(|m| m["name"].as_str().is_some_and(|n| kept.contains(n)));
-        }
-        out["accessHash"] = json!(self.access_hash());
-        if !refusals.is_empty() {
-            out["refusals"] = json!(refusals);
-        }
-        Ok(out)
+    }
+
+    /// Recipes with a step the user may not call are dropped, and those the token cannot run
+    /// completely are marked.
+    fn keep_seen_guides(&self, list: &mut Vec<Value>) {
+        let all_guides = discovery::guides(self.doc);
+        list.retain_mut(|g| {
+            let Some(guide) = all_guides.iter().find(|x| x.topic == g["topic"]) else {
+                return false;
+            };
+            if !self.guide_seen(guide) {
+                return false;
+            }
+            if !self.guide_open(guide) {
+                g["available"] = json!(false);
+            }
+            true
+        });
     }
 
     /// `api.method {name}` for the caller: `available` and, if not, `reason` and `need`; `objects`
@@ -968,7 +1055,11 @@ impl<'a> Sight<'a> {
             Some(("doc", code)) => Some(("document", code)),
             Some(("catalog", code)) => Some(("catalog", code)),
             Some(("report", code)) => Some(("report", code)),
-            Some(("regform", code)) => Some(("regform", code)),
+            // an annex (`<form>.<annex>`) opens with its form
+            Some(("regform", code)) => match code.split_once('.') {
+                Some((form, _)) => Some(("regform", form)),
+                None => Some(("regform", code)),
+            },
             _ => None,
         };
         if let Some((kind, code)) = kind {

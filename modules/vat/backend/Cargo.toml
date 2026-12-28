@@ -9,11 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-engine = { workspace = true }
-kernel = { workspace = true }
-print = { workspace = true }
-regforms = { workspace = true }
-rusqlite = { workspace = true }
+module-sdk-ledger = { workspace = true }
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 chrono = { workspace = true }
@@ -26,16 +22,14 @@ quick-xml = { workspace = true }
 base64 = { workspace = true }
 # ZIP of the received tax invoices (Електронний кабінет, M.E.Doc): stored and Deflate
 zip = { workspace = true }
-# Typed use case inputs (`engine::input!`)
+# Typed use case inputs (`module_sdk_ledger::input!`)
 livr = { workspace = true }
 # Typed use case outputs (`UseCase::result_schema`)
 schemars = { workspace = true, features = ["chrono04", "rust_decimal1"] }
 
 [dev-dependencies]
-# the render helpers of the print forms over the harness (`print::testing::render_document`)
-print = { workspace = true, features = ["test-stubs"] }
-# Test stubs of documents (`engine::testing::FnDocument`)
-engine = { workspace = true, features = ["test-stubs"] }
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
 proptest = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }

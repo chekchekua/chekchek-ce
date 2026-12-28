@@ -785,6 +785,7 @@ pub(crate) fn period_of(date: chrono::NaiveDate) -> String {
 pub(crate) fn dims6(dims: &[Option<String>]) -> [String; 6] {
     let mut out: [String; 6] = Default::default();
     for (i, d) in dims.iter().take(6).enumerate() {
+        // saturate: the folds keep an empty dimension as `''` (their key has no NULL)
         out[i] = d.clone().unwrap_or_default();
     }
     out

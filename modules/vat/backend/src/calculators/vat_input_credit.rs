@@ -25,17 +25,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::ResValue;
-use engine::acc;
-use engine::ports::AssetTaxCost;
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::ResValue;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::ports::AssetTaxCost;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{RegisterRecord, TypedRow};
 
-use crate::registers::vat_invoices::{InvoiceDirection, VatInvoiceRecord};
+use crate::domain::rows::RateSums;
+use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader;
+use crate::invoices::queries::compensating::add_part_liabilities;
+use crate::invoices::queries::first_event::{ContractKey, EVENTS};
+use crate::invoices::queries::input_credit::rows::{add_part, content};
+use crate::invoices::queries::input_credit::schedule::{self, Invoice, Piece, rows_between};
+use crate::registers::vat_invoices::{InvoiceDirection, REGISTER, VatInvoiceRecord};
 
 /// The accounts the calculator writes: the credit Дт 641 Кт 644 and the compensating
 /// liabilities Дт 949, of a purchase of non-current assets — Дт 15x, 10x, 11x, 12x
-/// (`engine::ports::AssetTaxCost`).
+/// (`module_sdk_ledger::ports::AssetTaxCost`).
 const ACCOUNTS: &[&str] = &[
     acc::TAXES.code(),
     acc::TAX_CREDIT.code(),
@@ -45,12 +51,6 @@ const ACCOUNTS: &[&str] = &[
     acc::OTHER_TANGIBLE_ASSETS.code(),
     acc::INTANGIBLE_ASSETS.code(),
 ];
-
-use crate::domain::rows::RateSums;
-use crate::invoices::queries::first_event::{ContractKey, EVENTS};
-use crate::invoices::queries::input_credit::rows::{add_part, content};
-use crate::invoices::queries::input_credit::schedule::{self, Invoice, Piece, rows_between};
-use crate::registers::vat_invoices::REGISTER;
 
 /// Source code of the calculator's rows.
 pub const CODE: &str = "vat.input_credit";
@@ -65,16 +65,16 @@ impl Calculator for InputCreditCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &[
                 "accounting_policy",
                 "tax_status",
-                engine::rule_start::RULE_START,
+                module_sdk_ledger::rule_start::RULE_START,
             ],
             cards: &["contract", "counterparty", "organization"],
             // The asset of the purchase: its account and the state its cost is read by
-            // (`engine::ports::AssetTaxCost`).
+            // (`module_sdk_ledger::ports::AssetTaxCost`).
             posted_cards: &["expense_item", "fixed_asset", "tax", "vat_balance_kind"],
             // The registrations in ЄРПН of the decreasing adjustments of the organization, read
             // across the documents by the share of ст. 199 ПКУ of a purchase «Частково…»
@@ -92,7 +92,7 @@ impl Calculator for InputCreditCalculator {
         &[EVENTS, REGISTER]
     }
 
-    fn watches_of_ports(&self, app: &engine::App) -> Vec<&'static str> {
+    fn watches_of_ports(&self, app: &module_sdk_ledger::App) -> Vec<&'static str> {
         app.port::<dyn AssetTaxCost>()
             .map(|p| p.in_use_register())
             .into_iter()
@@ -266,6 +266,9 @@ fn debit_of(e: &GlEntry) -> String {
     }
 }
 
+/// The rows of the calculator by the line of their part, as they are compared.
+type Lines = BTreeMap<i64, BTreeSet<RowKey>>;
+
 /// Updates the calculator's rows on `doc` to match the schedule.
 fn sync(
     tx: &mut DerivedTx<'_, '_>,
@@ -274,27 +277,57 @@ fn sync(
     sums: &BTreeMap<String, RateSums>,
     pieces: &[Piece],
 ) -> Result<()> {
-    let stored = tx.recorder_movements(&doc.id)?;
+    let have = stored_lines(tx, doc)?;
+    let want = rows_of_parts(tx, doc, inv, sums, pieces)?;
+    let at = doc.moment();
+    let wanted = wanted_lines(&want, at);
+    let lines: BTreeSet<i64> = have.keys().chain(wanted.keys()).copied().collect();
+    let changed: Vec<i64> = lines
+        .into_iter()
+        .filter(|l| have.get(l) != wanted.get(l))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+
+    for line in &changed {
+        tx.delete_movements(&doc.id, Some(*line))?;
+        tx.delete_gl_entries(&doc.id, Some(*line))?;
+    }
+    let mut set = MovementSet::new();
+    for e in want.gl {
+        if changed.contains(&e.line_no) {
+            set.entry(e);
+        }
+    }
+    for m in want.regs {
+        if changed.contains(&m.line_no) {
+            set.movement(m);
+        }
+    }
+    let recorder = Recorder::of(doc).at(at);
+    tx.write_movements(&recorder, set)
+}
+
+/// The rows of the parts of an invoice's credit with their compensating liabilities.
+fn rows_of_parts(
+    tx: &DerivedTx<'_, '_>,
+    doc: &Document,
+    inv: &Invoice,
+    sums: &BTreeMap<String, RateSums>,
+    pieces: &[Piece],
+) -> Result<MovementSet> {
     let mut want = MovementSet::new();
     // `no` is the 1-based line of the part in the source.
     for (no, (moment, from, to, later)) in (1i64..).zip(parts(inv, pieces)) {
+        let mut rows = rows_between(sums, inv.gross, from.min_of(to), from.max_of(to));
         // A part taken back is the difference «down»: negative rows.
-        let rows = rows_between(sums, inv.gross, from.min_of(to), from.max_of(to));
-        let rows: BTreeMap<String, RateSums> = if to < from {
-            rows.into_iter()
-                .map(|(r, s)| {
-                    (
-                        r,
-                        RateSums {
-                            base: -s.base,
-                            vat: -s.vat,
-                        },
-                    )
-                })
-                .collect()
-        } else {
-            rows
-        };
+        if to < from {
+            for s in rows.values_mut() {
+                s.base = -s.base;
+                s.vat = -s.vat;
+            }
+        }
         let words = if later {
             content(doc, Some(moment.date))?
         } else {
@@ -303,38 +336,25 @@ fn sync(
                 content(doc, None)?
             )
         };
-        add_part(
-            &tx.read(),
-            doc,
-            &rows,
-            Some(moment),
-            Some(no),
-            words,
-            &mut want,
-        )?;
-        crate::invoices::queries::compensating::add_part_liabilities(
-            &tx.read(),
-            doc,
-            &rows,
-            &format!(
-                "за ПН № {}",
-                engine::typed::TypedRow::read(
-                    &doc.header,
-                    crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader::F
-                        .supplier_number
-                )?
-                // saturate: an invoice without the supplier's number names none in the content
-                .unwrap_or_default()
-            ),
-            (MomentBound::Before(moment), Some((moment, no))),
-            &mut want,
-        )?;
+        let read = tx.read();
+        add_part(&read, doc, &rows, Some(moment), Some(no), words, &mut want)?;
+        let number = doc
+            .header
+            .read_or_default(IncomingTaxInvoiceHeader::F.supplier_number)?;
+        let what = format!("за ПН № {number}");
+        let at = (MomentBound::Before(moment), Some((moment, no)));
+        add_part_liabilities(&read, doc, &rows, &what, at, &mut want)?;
     }
-    let mut have: BTreeMap<i64, BTreeSet<RowKey>> = BTreeMap::new();
-    for m in stored
-        .iter()
-        .filter(|m| (m.register == REGISTER || m.register == EVENTS) && m.source == CODE)
-    {
+    Ok(want)
+}
+
+/// The rows the calculator has written on `doc`.
+fn stored_lines(tx: &DerivedTx<'_, '_>, doc: &Document) -> Result<Lines> {
+    let mut have = Lines::new();
+    for m in tx.recorder_movements(&doc.id)? {
+        if m.source != CODE || !(m.register == REGISTER || m.register == EVENTS) {
+            continue;
+        }
         let (a, b) = movement_amounts(&m.register);
         have.entry(m.line_no).or_default().insert((
             m.line_no,
@@ -366,8 +386,12 @@ fn sync(
             Amount::ZERO,
         ));
     }
-    let at = doc.moment();
-    let mut wanted: BTreeMap<i64, BTreeSet<RowKey>> = BTreeMap::new();
+    Ok(have)
+}
+
+/// The rows the schedule asks for; `at` is the moment of the document.
+fn wanted_lines(want: &MovementSet, at: Moment) -> Lines {
+    let mut wanted = Lines::new();
     for m in &want.regs {
         let (a, b) = movement_amounts(&m.register);
         wanted.entry(m.line_no).or_default().insert((
@@ -391,37 +415,13 @@ fn sync(
             Amount::ZERO,
         ));
     }
-    let lines: BTreeSet<i64> = have.keys().chain(wanted.keys()).copied().collect();
-    let changed: Vec<i64> = lines
-        .into_iter()
-        .filter(|l| have.get(l) != wanted.get(l))
-        .collect();
-    if changed.is_empty() {
-        return Ok(());
-    }
-    let mut set = MovementSet::new();
-    for line in &changed {
-        tx.delete_movements(&doc.id, Some(*line))?;
-        tx.delete_gl_entries(&doc.id, Some(*line))?;
-    }
-    for e in want.gl.into_iter().filter(|e| changed.contains(&e.line_no)) {
-        set.entry(e);
-    }
-    for m in want
-        .regs
-        .into_iter()
-        .filter(|m| changed.contains(&m.line_no))
-    {
-        set.movement(m);
-    }
-    let recorder = Recorder::of(doc).at(at);
-    tx.write_movements(&recorder, set)
+    wanted
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::{amount, date};
+    use module_sdk_ledger::testing::{amount, date};
 
     #[test]
     fn the_uncovered_part_is_taken_back_on_the_date_and_given_on_the_later_events() {

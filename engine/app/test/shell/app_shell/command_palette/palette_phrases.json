@@ -329,6 +329,51 @@
       "ref": "DOCUMENT_TYPE:assets.improvement"
     },
     {
+      "label": "Створити: Прийняття сировини в переробку",
+      "category": "Документ",
+      "keywords": "новий consignment.tolling_receipt",
+      "ref": "DOCUMENT_TYPE:consignment.tolling_receipt"
+    },
+    {
+      "label": "Журнал: Прийняття сировини в переробку",
+      "category": "Документи",
+      "keywords": "consignment.tolling_receipt",
+      "aliases": [
+        "Прийняття сировини в переробку"
+      ],
+      "ref": "DOCUMENT_TYPE:consignment.tolling_receipt"
+    },
+    {
+      "label": "Створити: Звіт переробника",
+      "category": "Документ",
+      "keywords": "новий consignment.tolling_report",
+      "ref": "DOCUMENT_TYPE:consignment.tolling_report"
+    },
+    {
+      "label": "Журнал: Звіти переробника",
+      "category": "Документи",
+      "keywords": "consignment.tolling_report",
+      "aliases": [
+        "Звіт переробника"
+      ],
+      "ref": "DOCUMENT_TYPE:consignment.tolling_report"
+    },
+    {
+      "label": "Створити: Передача на комісію",
+      "category": "Документ",
+      "keywords": "новий consignment.transfer",
+      "ref": "DOCUMENT_TYPE:consignment.transfer"
+    },
+    {
+      "label": "Журнал: Передачі на комісію",
+      "category": "Документи",
+      "keywords": "consignment.transfer",
+      "aliases": [
+        "Передача на комісію"
+      ],
+      "ref": "DOCUMENT_TYPE:consignment.transfer"
+    },
+    {
       "label": "Довідник: Контрагенти",
       "category": "Довідник",
       "keywords": "counterparty",
@@ -441,7 +486,7 @@
         {
           "kind": "REPORT",
           "ref": "report:fop.tax_calendar",
-          "label": "Податковий календар платника єдиного податку",
+          "label": "Податковий календар",
           "whole": false,
           "target": {
             "kind": "REPORT",
@@ -510,22 +555,22 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:finance.capital_change",
+          "label": "Зміна статутного капіталу",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "finance.capital_change"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:localtax.eco_tax_calc",
           "label": "Розрахунок екологічного податку",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "localtax.eco_tax_calc"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:vat.incoming_tax_invoice",
-          "label": "Вхідна податкова накладна",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "vat.incoming_tax_invoice"
           }
         }
       ]
@@ -575,6 +620,16 @@
           }
         },
         {
+          "kind": "REPORT",
+          "ref": "report:fop.tax_calendar",
+          "label": "Податковий календар",
+          "whole": false,
+          "target": {
+            "kind": "REPORT",
+            "code": "fop.tax_calendar"
+          }
+        },
+        {
           "kind": "CATALOG_TYPE",
           "ref": "catalog:expense_item",
           "label": "Стаття витрат",
@@ -606,32 +661,22 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:finance.capital_change",
+          "label": "Зміна статутного капіталу",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "finance.capital_change"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:localtax.eco_tax_calc",
           "label": "Розрахунок екологічного податку",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "localtax.eco_tax_calc"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:vat.incoming_tax_invoice",
-          "label": "Вхідна податкова накладна",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "vat.incoming_tax_invoice"
-          }
-        },
-        {
-          "kind": "REPORT",
-          "ref": "report:localtax.transport_calc",
-          "label": "Розрахунок транспортного податку",
-          "whole": false,
-          "target": {
-            "kind": "REPORT",
-            "code": "localtax.transport_calc"
           }
         }
       ]
@@ -902,22 +947,22 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:closing.provision_review",
+          "label": "Перегляд забезпечень",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "closing.provision_review"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:hr.vacation_compensation",
           "label": "Компенсація відпустки",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "hr.vacation_compensation"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:payroll.salary_payment",
-          "label": "Виплата зарплати",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "payroll.salary_payment"
           }
         }
       ]
@@ -963,87 +1008,90 @@
         },
         {
           "kind": "SETTING",
-          "ref": "norm:vat_imei_per_unit_rule",
-          "label": "Скільки міжнародних ідентифікаторів мобільного обладнання одного телефона зазначає податкова накладна (пп. «е» п. 201.1 ПКУ)",
+          "ref": "norm:vat.export_support_regime",
+          "label": "Режим експортного забезпечення: податкова накладна на окремі види товарів — у кілограмах (п. 97 підрозд. 2 розд. XX ПКУ)",
           "whole": true,
           "target": {
             "kind": "SETTINGS",
             "tab": "NORMS",
-            "norm": "vat_imei_per_unit_rule"
+            "norm": "vat.export_support_regime"
           }
         },
         {
           "kind": "SETTING",
-          "ref": "norm:vat_unit_code_goods",
-          "label": "Товари, для яких податкова накладна містить ідентифікаційний номер транспортного засобу або ідентифікатор мобільного обладнання кожної одиниці: код УКТ ЗЕД, вид коду (пп. «е» п. 201.1 ПКУ)",
+          "ref": "norm:vat.reg_deadline_regime",
+          "label": "Режим строків реєстрації ПН/РК",
           "whole": true,
           "target": {
             "kind": "SETTINGS",
             "tab": "NORMS",
-            "norm": "vat_unit_code_goods"
-          }
-        },
-        {
-          "kind": "REPORT",
-          "ref": "report:vat.register_in",
-          "label": "Реєстр отриманих податкових накладних",
-          "whole": true,
-          "target": {
-            "kind": "REPORT",
-            "code": "vat.register_in"
-          }
-        },
-        {
-          "kind": "REPORT",
-          "ref": "report:vat.register_out",
-          "label": "Реєстр виданих податкових накладних і РК",
-          "whole": true,
-          "target": {
-            "kind": "REPORT",
-            "code": "vat.register_out"
+            "norm": "vat.reg_deadline_regime"
           }
         },
         {
           "kind": "SETTING",
-          "ref": "policy:vat.taxInvoiceNumbering",
-          "label": "Нумерація податкових накладних і розрахунків коригування",
+          "ref": "policy:vat.erpnExternal",
+          "label": "ПН і РК реєструють через M.E.Doc",
           "whole": true,
           "target": {
             "kind": "SETTINGS",
             "tab": "ACCOUNTING",
-            "option": "vat.taxInvoiceNumbering"
+            "option": "vat.erpnExternal"
           }
         },
         {
           "kind": "SETTING",
-          "ref": "setting:vat.import_match_window_days",
-          "label": "Вікно зіставлення імпортованих податкових накладних, днів",
-          "whole": true,
-          "target": {
-            "kind": "SETTINGS",
-            "tab": "PROGRAM",
-            "setting": "vat.import_match_window_days"
-          }
-        },
-        {
-          "kind": "REPORT",
-          "ref": "report:vat.control",
-          "label": "Контроль ПДВ: перша подія і податкові накладні",
-          "whole": true,
-          "target": {
-            "kind": "REPORT",
-            "code": "vat.control"
-          }
-        },
-        {
-          "kind": "SETTING",
-          "ref": "policy:retail.taxInvoiceGrouping",
-          "label": "Податкові накладні за щоденними підсумками операцій (тип причини 11)",
+          "ref": "policy:vat.invoiceComposer",
+          "label": "Особа, яка складає ПН і РК",
           "whole": true,
           "target": {
             "kind": "SETTINGS",
             "tab": "ACCOUNTING",
-            "option": "retail.taxInvoiceGrouping"
+            "option": "vat.invoiceComposer"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "policy:vat.compensatingLiabilityTiming",
+          "label": "ПЗ за п. 198.5 ПКУ до реєстрації ПН",
+          "whole": true,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "ACCOUNTING",
+            "option": "vat.compensatingLiabilityTiming"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "norm:vat.reg_deadline_general_16_31",
+          "label": "Строк реєстрації ПН/РК, складених 16–31 числа: число наступного місяця",
+          "whole": true,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "NORMS",
+            "norm": "vat.reg_deadline_general_16_31"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "policy:vat.refundPastAdjustmentTerm",
+          "label": "Повернення передоплати за ПН, складеною понад 1095 днів тому",
+          "whole": true,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "ACCOUNTING",
+            "option": "vat.refundPastAdjustmentTerm"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "policy:vat.returnPastAdjustmentTerm",
+          "label": "Повернення постачальнику за ПН, складеною понад 1095 днів тому",
+          "whole": true,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "ACCOUNTING",
+            "option": "vat.returnPastAdjustmentTerm"
           }
         }
       ]
@@ -1114,6 +1162,16 @@
         },
         {
           "kind": "REPORT",
+          "ref": "report:inventory.low_value_statement",
+          "label": "Відомість МШП в експлуатації",
+          "whole": false,
+          "target": {
+            "kind": "REPORT",
+            "code": "inventory.low_value_statement"
+          }
+        },
+        {
+          "kind": "REPORT",
           "ref": "report:production.overhead_allocation_sheet",
           "label": "Відомість розподілу загальновиробничих витрат",
           "whole": false,
@@ -1140,16 +1198,6 @@
           "target": {
             "kind": "REPORT",
             "code": "fuel.movement"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:pre_start_turnovers",
-          "label": "Обороти до початку обліку",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "pre_start_turnovers"
           }
         }
       ]
@@ -1224,6 +1272,16 @@
         },
         {
           "kind": "REPORT",
+          "ref": "report:fop.goods_stock",
+          "label": "Облік товарних запасів",
+          "whole": false,
+          "target": {
+            "kind": "REPORT",
+            "code": "fop.goods_stock"
+          }
+        },
+        {
+          "kind": "REPORT",
           "ref": "report:fop.income_book",
           "label": "Книга обліку доходів",
           "whole": false,
@@ -1250,16 +1308,6 @@
           "target": {
             "kind": "REPORT",
             "code": "inventory.stock_card"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:pre_start_turnovers",
-          "label": "Обороти до початку обліку",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "pre_start_turnovers"
           }
         }
       ]
@@ -1351,6 +1399,16 @@
             "tab": "ACCOUNTING",
             "option": "retail.revenueAccount"
           }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.transfer",
+          "label": "Передача на комісію",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.transfer"
+          }
         }
       ]
     },
@@ -1369,6 +1427,26 @@
           }
         },
         {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:assets.transfer",
+          "label": "Переміщення необоротних активів",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "assets.transfer"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:inventory.low_value_transfer",
+          "label": "Переміщення МШП в експлуатації",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "inventory.low_value_transfer"
+          }
+        },
+        {
           "kind": "SETTING",
           "ref": "policy:retail.autoRevalueOnReceipt",
           "label": "Нова ціна в переміщенні переоцінює товари, що вже є в магазині",
@@ -1377,6 +1455,39 @@
             "kind": "SETTINGS",
             "tab": "ACCOUNTING",
             "option": "retail.autoRevalueOnReceipt"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "norm:closing.real_estate_count_years",
+          "label": "Інвентаризація перед річною звітністю: нерухомість — не рідше одного разу на стільки років (Положення № 879, розд. I п. 10)",
+          "whole": false,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "NORMS",
+            "norm": "closing.real_estate_count_years"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "norm:closing.annual_money_count_months",
+          "label": "Інвентаризація перед річною звітністю: період до дати балансу для коштів і незавершеного виробництва, місяців (Положення № 879, розд. I п. 10)",
+          "whole": false,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "NORMS",
+            "norm": "closing.annual_money_count_months"
+          }
+        },
+        {
+          "kind": "SETTING",
+          "ref": "norm:closing.annual_count_months",
+          "label": "Інвентаризація перед річною звітністю: період до дати балансу для запасів, необоротних активів і розрахунків, місяців (Положення № 879, розд. I п. 10)",
+          "whole": false,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "NORMS",
+            "norm": "closing.annual_count_months"
           }
         }
       ]
@@ -1497,6 +1608,17 @@
         },
         {
           "kind": "SETTING",
+          "ref": "policy:retail.otherPaymentAccount",
+          "label": "Інша форма оплати Z-звіту без платіжного агента",
+          "whole": false,
+          "target": {
+            "kind": "SETTINGS",
+            "tab": "ACCOUNTING",
+            "option": "retail.otherPaymentAccount"
+          }
+        },
+        {
+          "kind": "SETTING",
           "ref": "policy:retail.paymentAgentAccount",
           "label": "Розрахунки з платіжними агентами і службами доставки",
           "whole": false,
@@ -1504,17 +1626,6 @@
             "kind": "SETTINGS",
             "tab": "ACCOUNTING",
             "option": "retail.paymentAgentAccount"
-          }
-        },
-        {
-          "kind": "SETTING",
-          "ref": "norm:localtax.water_rent_housing_coefficient",
-          "label": "Рентна плата: коефіцієнт для житлово-комунальних підприємств (п. 255.7 ПКУ)",
-          "whole": false,
-          "target": {
-            "kind": "SETTINGS",
-            "tab": "NORMS",
-            "norm": "localtax.water_rent_housing_coefficient"
           }
         }
       ]
@@ -1536,13 +1647,13 @@
         },
         {
           "kind": "SETTING",
-          "ref": "policy:core.fxSoldAssetDebt",
+          "ref": "policy:fxSoldAssetDebt",
           "label": "Курсові різниці боргу за проданий необоротний актив",
           "whole": true,
           "target": {
             "kind": "SETTINGS",
             "tab": "ACCOUNTING",
-            "option": "core.fxSoldAssetDebt"
+            "option": "fxSoldAssetDebt"
           }
         },
         {
@@ -1595,6 +1706,16 @@
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "hr.shift_roster"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:finance.capital_change",
+          "label": "Зміна статутного капіталу",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "finance.capital_change"
           }
         },
         {
@@ -1682,17 +1803,6 @@
           }
         },
         {
-          "kind": "SETTING",
-          "ref": "norm:vat_unit_code_goods",
-          "label": "Товари, для яких податкова накладна містить ідентифікаційний номер транспортного засобу або ідентифікатор мобільного обладнання кожної одиниці: код УКТ ЗЕД, вид коду (пп. «е» п. 201.1 ПКУ)",
-          "whole": false,
-          "target": {
-            "kind": "SETTINGS",
-            "tab": "NORMS",
-            "norm": "vat_unit_code_goods"
-          }
-        },
-        {
           "kind": "DOCUMENT_TYPE",
           "ref": "doc:trade.transport_note",
           "label": "Товарно-транспортна накладна",
@@ -1759,6 +1869,26 @@
           }
         },
         {
+          "kind": "CATALOG_TYPE",
+          "ref": "catalog:counterparty_branch",
+          "label": "Філія контрагента",
+          "whole": true,
+          "target": {
+            "kind": "CATALOG",
+            "type": "counterparty_branch"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:closing.settlement_count",
+          "label": "Інвентаризація розрахунків з контрагентами",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "closing.settlement_count"
+          }
+        },
+        {
           "kind": "REPORT",
           "ref": "report:trade.settlements",
           "label": "Стан розрахунків з контрагентами",
@@ -1810,12 +1940,12 @@
         },
         {
           "kind": "REPORT",
-          "ref": "report:trade.reconciliation_act",
-          "label": "Акт звірки взаєморозрахунків",
+          "ref": "report:fop.income_book",
+          "label": "Книга обліку доходів",
           "whole": true,
           "target": {
             "kind": "REPORT",
-            "code": "trade.reconciliation_act"
+            "code": "fop.income_book"
           }
         }
       ]
@@ -2010,6 +2140,16 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:hr.time_allocation",
+          "label": "Облік часу за об'єктами витрат",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "hr.time_allocation"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:hr.vacation",
           "label": "Відпустка",
           "whole": false,
@@ -2068,12 +2208,32 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.committent_report",
+          "label": "Звіт комітентові",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.committent_report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:consignment.report",
           "label": "Звіт комісіонера",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "consignment.report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_report",
+          "label": "Звіт переробника",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_report"
           }
         },
         {
@@ -2088,42 +2248,22 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:excise.turnover_report",
+          "label": "Звіт № 1-ОП",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "excise.turnover_report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:production.aux_service_report",
           "label": "Звіт допоміжного виробництва",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "production.aux_service_report"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:retail.delivery_report",
-          "label": "Звіт служби доставки",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "retail.delivery_report"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:production.output",
-          "label": "Звіт виробництва (випуск продукції)",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "production.output"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:retail.sales_report",
-          "label": "Звіт про роздрібні продажі (Z-звіт)",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "retail.sales_report"
           }
         }
       ]
@@ -2144,12 +2284,32 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.committent_report",
+          "label": "Звіт комітентові",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.committent_report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:consignment.report",
           "label": "Звіт комісіонера",
           "whole": false,
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "consignment.report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_report",
+          "label": "Звіт переробника",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_report"
           }
         },
         {
@@ -2174,6 +2334,16 @@
         },
         {
           "kind": "DOCUMENT_TYPE",
+          "ref": "doc:excise.turnover_report",
+          "label": "Звіт № 1-ОП",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "excise.turnover_report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
           "ref": "doc:production.aux_service_report",
           "label": "Звіт допоміжного виробництва",
           "whole": false,
@@ -2200,37 +2370,6 @@
           "target": {
             "kind": "DOCUMENT_JOURNAL",
             "type": "production.output"
-          }
-        },
-        {
-          "kind": "REPORT",
-          "ref": "report:cash.accountable_unreported",
-          "label": "Підзвітні суми без звіту",
-          "whole": false,
-          "target": {
-            "kind": "REPORT",
-            "code": "cash.accountable_unreported"
-          }
-        },
-        {
-          "kind": "SETTING",
-          "ref": "policy:retail.otherPaymentAccount",
-          "label": "Інша форма оплати Z-звіту",
-          "whole": false,
-          "target": {
-            "kind": "SETTINGS",
-            "tab": "ACCOUNTING",
-            "option": "retail.otherPaymentAccount"
-          }
-        },
-        {
-          "kind": "DOCUMENT_TYPE",
-          "ref": "doc:retail.sales_report",
-          "label": "Звіт про роздрібні продажі (Z-звіт)",
-          "whole": false,
-          "target": {
-            "kind": "DOCUMENT_JOURNAL",
-            "type": "retail.sales_report"
           }
         }
       ]
@@ -2408,6 +2547,134 @@
           "target": {
             "kind": "REPORT",
             "code": "payroll.stat_3borg"
+          }
+        }
+      ]
+    },
+    {
+      "query": "давальницька сировина",
+      "top3": "Створити: Прийняття сировини в переробку",
+      "server": [
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_report",
+          "label": "Звіт переробника",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.processing_transfer",
+          "label": "Передача в переробку",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.processing_transfer"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_receipt",
+          "label": "Прийняття сировини в переробку",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_receipt"
+          }
+        }
+      ]
+    },
+    {
+      "query": "тканина замовника",
+      "top3": "Створити: Прийняття сировини в переробку",
+      "server": [
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_receipt",
+          "label": "Прийняття сировини в переробку",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_receipt"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.tolling_report",
+          "label": "Звіт переробника",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.tolling_report"
+          }
+        },
+        {
+          "kind": "REPORT",
+          "ref": "report:fop.income_book",
+          "label": "Книга обліку доходів",
+          "whole": false,
+          "target": {
+            "kind": "REPORT",
+            "code": "fop.income_book"
+          }
+        }
+      ]
+    },
+    {
+      "query": "комісійна торгівля",
+      "top3": "Створити: Передача на комісію",
+      "server": [
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.report",
+          "label": "Звіт комісіонера",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.report"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.transfer",
+          "label": "Передача на комісію",
+          "whole": true,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.transfer"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:closing.count_protocol",
+          "label": "Протокол інвентаризаційної комісії",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "closing.count_protocol"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:consignment.goods_receipt",
+          "label": "Прийняття товарів на комісію",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "consignment.goods_receipt"
+          }
+        },
+        {
+          "kind": "DOCUMENT_TYPE",
+          "ref": "doc:retail.agent_settlement",
+          "label": "Надходження від платіжного агента",
+          "whole": false,
+          "target": {
+            "kind": "DOCUMENT_JOURNAL",
+            "type": "retail.agent_settlement"
           }
         }
       ]

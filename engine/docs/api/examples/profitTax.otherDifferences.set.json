@@ -1,0 +1,126 @@
+{
+  "method": "profitTax.otherDifferences.set",
+  "examples": [
+    {
+      "name": "Виняток за пп. 14.1.11 вводять зі знаком мінус",
+      "description": "Сценарій «Відстрочений податок — забезпечення, резерв сумнівних боргів та інші тимчасові різниці», крок 6 «Виняток за пп. 14.1.11 вводять зі знаком мінус»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "year",
+          "value": 2026
+        },
+        {
+          "name": "asset",
+          "value": -360
+        },
+        {
+          "name": "liability",
+          "value": 0
+        },
+        {
+          "name": "note",
+          "value": "Борг 2 000,00 буде прощено"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "year": 2026,
+          "asset": "-360.00",
+          "liability": "0.00"
+        }
+      },
+      "x-source": {
+        "case": "closing/deferred-tax-reserves-and-other-differences",
+        "step": 6,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Сума без пояснення не записується",
+      "description": "Сценарій «Відстрочений податок — забезпечення, резерв сумнівних боргів та інші тимчасові різниці», крок 4 «Сума без пояснення не записується»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "year",
+          "value": 2026
+        },
+        {
+          "name": "asset",
+          "value": 450
+        },
+        {
+          "name": "liability",
+          "value": 90
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Напишіть, за якими різницями ці суми: програма їх не рахує",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "note",
+              "message": "Напишіть, за якими різницями ці суми: програма їх не рахує",
+              "code": "BUSINESS_RULE",
+              "rule": null,
+              "params": null,
+              "pointer": "/note"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "closing/deferred-tax-reserves-and-other-differences",
+        "step": 4,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Рік закрито — суми не змінюються, доки грудень не відкрито",
+      "description": "Сценарій «Відстрочений податок — забезпечення, резерв сумнівних боргів та інші тимчасові різниці», крок 12 «Рік закрито — суми не змінюються, доки грудень не відкрито»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "year",
+          "value": 2026
+        },
+        {
+          "name": "asset",
+          "value": 0
+        },
+        {
+          "name": "liability",
+          "value": 0
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Грудень 2026 року закрито: інші тимчасові різниці на 31.12.2026 уже в залишках рахунків 17 і 54. Щоб змінити їх, відкрийте грудень 2026 року («Закриття періоду»), запишіть суми й закрийте його знову",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "closing/deferred-tax-reserves-and-other-differences",
+        "step": 12,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

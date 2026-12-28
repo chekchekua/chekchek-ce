@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::accounting::reports::PeriodParams;
-use engine::core_catalogs::{Item, Warehouse};
-use engine::prelude::*;
-use engine::report::{period_subtitle, std_params};
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::{Item, Warehouse};
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::{period_subtitle, std_params};
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     FieldSet, Ref, ReportParams, ReportRow as TypedReportRow, ReportRowValues, TypedRow,
 };
 
@@ -18,7 +19,8 @@ use super::{stock_filter, stock_item_param};
 /// Code of the report.
 pub const STOCK_CARD: &str = "inventory.stock_card";
 
-/// Label of the [`engine::stock::STORNO`] mark of a movement, used in the error for a damaged one.
+/// Label of the [`module_sdk_ledger::stock::STORNO`] mark of a movement, used in the error for a
+/// damaged one.
 const STORNO_LABEL: &str = "Червоне сторно собівартості";
 
 /// «Картка складського обліку».
@@ -53,7 +55,7 @@ pub fn card_params(
 }
 
 /// Builds the drill-down to the card of `item` in `warehouse` (values of the dimensions of `stock`)
-/// over a period: the card that reports of other modules open (`engine::stock::StockCardExt`).
+/// over a period: the card that reports of other modules open (`stock::StockCardExt`).
 pub(crate) fn card_drill(
     org: &Id,
     from: NaiveDate,
@@ -100,12 +102,102 @@ struct CardColumns {
     bal_amount: Amount,
 }
 
+/// The receipts and the issues of a line of the card, or of the whole period.
 #[derive(Default)]
 struct CardLine {
     in_qty: Qty,
     in_amount: Amount,
     out_qty: Qty,
     out_amount: Amount,
+}
+
+impl CardLine {
+    /// Adds a movement of the register `stock`. A red storno of the cost (a correction of an issue
+    /// by a cheaper receipt) is a negative issue (or a negative receipt), as in the turnovers of the
+    /// stock account, not a movement the other way.
+    fn add_movement(&mut self, m: &StoredMovement) -> Result<()> {
+        let s = StockRecord::F;
+        let (qty, amount) = (m.row.qty(s.qty.name())?, m.row.amount(s.amount.name())?);
+        let storno = value::boolean(
+            module_sdk_ledger::stock::STORNO,
+            STORNO_LABEL,
+            m.attrs
+                .as_ref()
+                .and_then(|x| x.get(module_sdk_ledger::stock::STORNO)),
+        )? == Some(true);
+        match (m.sign > 0, storno) {
+            (true, false) => {
+                self.in_qty += qty;
+                self.in_amount += amount;
+            }
+            (false, false) => {
+                self.out_qty += qty;
+                self.out_amount += amount;
+            }
+            (true, true) => self.out_amount -= amount,
+            (false, true) => self.in_amount -= amount,
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, line: &CardLine) {
+        self.in_qty += line.in_qty;
+        self.in_amount += line.in_amount;
+        self.out_qty += line.out_qty;
+        self.out_amount += line.out_amount;
+    }
+
+    /// The cells of the receipts and the issues in a row.
+    fn write(&self, row: ReportRow) -> ReportRow {
+        let c = CardColumns::F;
+        row.qty(c.in_qty.name(), self.in_qty)
+            .amount(c.in_amount.name(), self.in_amount)
+            .qty(c.out_qty.name(), self.out_qty)
+            .amount(c.out_amount.name(), self.out_amount)
+    }
+}
+
+/// The remainder after the movements of the card so far.
+struct RunningBalance {
+    qty: Qty,
+    amount: Amount,
+}
+
+impl RunningBalance {
+    fn add(&mut self, line: &CardLine) {
+        self.qty += line.in_qty - line.out_qty;
+        self.amount += line.in_amount - line.out_amount;
+    }
+
+    /// The cells of the remainder in a row.
+    fn write(&self, row: ReportRow) -> ReportRow {
+        let c = CardColumns::F;
+        row.state_qty(c.bal_qty.name(), self.qty)
+            .state(c.bal_amount.name(), self.amount)
+    }
+}
+
+/// A line of the card: a document at a moment on a warehouse and an item (the values of the
+/// dimensions of `stock`), in timeline order.
+type LineKey = (Moment, Id, String, String);
+
+fn card_lines(movements: Vec<StoredMovement>) -> Result<BTreeMap<LineKey, CardLine>> {
+    let s = StockRecord::F;
+    let mut lines: BTreeMap<LineKey, CardLine> = BTreeMap::new();
+    for m in movements {
+        // saturate: the stock register always writes the warehouse
+        let warehouse = m.row.dim(s.warehouse.name()).unwrap_or_default();
+        // saturate: the stock register always writes the item
+        let item = m.row.dim(s.item.name()).unwrap_or_default();
+        let key = (
+            m.moment,
+            m.recorder_id,
+            warehouse.to_string(),
+            item.to_string(),
+        );
+        lines.entry(key).or_default().add_movement(&m)?;
+    }
+    Ok(lines)
 }
 
 impl Report for StockCard {
@@ -123,7 +215,6 @@ impl Report for StockCard {
         let (warehouse, item) = (p.warehouse, p.item);
         let filter = stock_filter(warehouse, item);
         let names = ctx.names();
-        let s = StockRecord::F;
         let start = MomentBound::start_of_day(from);
         let opening = ctx.balance_total(StockRecord::CODE, &org, start, &filter)?;
         let movements = ctx.movements(
@@ -132,40 +223,8 @@ impl Report for StockCard {
                 .after(start)
                 .through(MomentBound::end_of_day(to)),
         )?;
-        // One line per (moment, document, warehouse, item) in timeline order.
-        let mut lines: BTreeMap<(Moment, Id, String, String), CardLine> = BTreeMap::new();
-        for m in movements {
-            let wh = m
-                .row
-                .dim(s.warehouse.name())
-                // saturate: the stock register always writes the warehouse and the item
-                .unwrap_or_default()
-                .to_string();
-            // saturate: the stock register always writes the item
-            let it = m.row.dim(s.item.name()).unwrap_or_default().to_string();
-            let line = lines.entry((m.moment, m.recorder_id, wh, it)).or_default();
-            let (q, a) = (m.row.qty(s.qty.name())?, m.row.amount(s.amount.name())?);
-            // A red storno of the cost (a correction of an issue by a cheaper receipt) is a
-            // negative issue (or a negative receipt), as in the turnovers of the stock account, not
-            // a movement the other way.
-            let storno = engine::fields::value::boolean(
-                engine::stock::STORNO,
-                STORNO_LABEL,
-                m.attrs.as_ref().and_then(|x| x.get(engine::stock::STORNO)),
-            )? == Some(true);
-            match (m.sign > 0, storno) {
-                (true, false) => {
-                    line.in_qty += q;
-                    line.in_amount += a;
-                }
-                (false, false) => {
-                    line.out_qty += q;
-                    line.out_amount += a;
-                }
-                (true, true) => line.out_amount -= a,
-                (false, true) => line.in_amount -= a,
-            }
-        }
+        let lines = card_lines(movements)?;
+
         let mut subtitle = period_subtitle(from, to);
         for id in [warehouse.map(|w| w.id()), item.map(|i| i.id())]
             .into_iter()
@@ -184,46 +243,23 @@ impl Report for StockCard {
             })
             .collect();
         let mut result = ReportResult::new("Картка складського обліку", subtitle, columns);
-        let mut bal_qty = opening.qty(s.qty.name())?;
-        let mut bal_amount = opening.amount(s.amount.name())?;
+
+        let mut remainder = RunningBalance {
+            qty: opening.qty(StockRecord::F.qty.name())?,
+            amount: opening.amount(StockRecord::F.amount.name())?,
+        };
         result.rows.push(
-            ReportRow::new(0)
-                .style(RowStyle::Group)
-                .cell(c.document.name(), "Залишок на початок періоду")
-                .state_qty(c.bal_qty.name(), bal_qty)
-                .state(c.bal_amount.name(), bal_amount),
+            remainder.write(
+                ReportRow::new(0)
+                    .style(RowStyle::Group)
+                    .cell(c.document.name(), "Залишок на початок періоду"),
+            ),
         );
         let mut total = CardLine::default();
-        for ((moment, recorder, wh, it), l) in lines {
-            bal_qty += l.in_qty - l.out_qty;
-            bal_amount += l.in_amount - l.out_amount;
-            total.in_qty += l.in_qty;
-            total.in_amount += l.in_amount;
-            total.out_qty += l.out_qty;
-            total.out_amount += l.out_amount;
-            let title = ctx
-                .document_title(&recorder)?
-                .unwrap_or_else(|| recorder.to_string());
-            let drill = Drill::document(recorder);
-            let mut row = ReportRow::new(0)
-                .cell(c.date.name(), moment.date)
-                .cell(c.document.name(), title)
-                .qty(c.in_qty.name(), l.in_qty)
-                .amount(c.in_amount.name(), l.in_amount)
-                .qty(c.out_qty.name(), l.out_qty)
-                .amount(c.out_amount.name(), l.out_amount)
-                .state_qty(c.bal_qty.name(), bal_qty)
-                .state(c.bal_amount.name(), bal_amount)
-                .drill_row(
-                    c.document.name(),
-                    &[
-                        c.in_qty.name(),
-                        c.in_amount.name(),
-                        c.out_qty.name(),
-                        c.out_amount.name(),
-                    ],
-                    &drill,
-                );
+        for ((moment, recorder, wh, it), line) in lines {
+            remainder.add(&line);
+            total.add(&line);
+            let mut row = document_row(ctx, moment, recorder, &line, &remainder)?;
             if warehouse.is_none() {
                 row = row.cell(c.warehouse.name(), names.get(&wh));
             }
@@ -232,26 +268,48 @@ impl Report for StockCard {
             }
             result.rows.push(row);
         }
-        result.rows.push(
-            ReportRow::new(0)
-                .style(RowStyle::Total)
-                .cell(c.document.name(), "Залишок на кінець періоду")
-                .qty(c.in_qty.name(), total.in_qty)
-                .amount(c.in_amount.name(), total.in_amount)
-                .qty(c.out_qty.name(), total.out_qty)
-                .amount(c.out_amount.name(), total.out_amount)
-                .state_qty(c.bal_qty.name(), bal_qty)
-                .state(c.bal_amount.name(), bal_amount),
-        );
+        let closing = ReportRow::new(0)
+            .style(RowStyle::Total)
+            .cell(c.document.name(), "Залишок на кінець періоду");
+        result.rows.push(remainder.write(total.write(closing)));
+
         let t = &mut result.totals;
         t.write(c.in_qty, total.in_qty);
         t.write(c.in_amount, total.in_amount);
         t.write(c.out_qty, total.out_qty);
         t.write(c.out_amount, total.out_amount);
-        t.write(c.bal_qty, bal_qty);
-        t.write(c.bal_amount, bal_amount);
+        t.write(c.bal_qty, remainder.qty);
+        t.write(c.bal_amount, remainder.amount);
         Ok(result)
     }
+}
+
+/// The row of a document: its receipts and issues (each opens the document) and the remainder after
+/// it.
+fn document_row(
+    ctx: &ReadCtx<'_>,
+    moment: Moment,
+    recorder: Id,
+    line: &CardLine,
+    remainder: &RunningBalance,
+) -> Result<ReportRow> {
+    let c = CardColumns::F;
+    let title = ctx
+        .document_title(&recorder)?
+        .unwrap_or_else(|| recorder.to_string());
+    let row = ReportRow::new(0)
+        .cell(c.date.name(), moment.date)
+        .cell(c.document.name(), title);
+    Ok(remainder.write(line.write(row)).drill_row(
+        c.document.name(),
+        &[
+            c.in_qty.name(),
+            c.in_amount.name(),
+            c.out_qty.name(),
+            c.out_amount.name(),
+        ],
+        &Drill::document(recorder),
+    ))
 }
 
 #[cfg(test)]

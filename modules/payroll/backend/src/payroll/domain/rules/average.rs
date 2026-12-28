@@ -12,9 +12,9 @@
 //! recording is on, its trace; the plain function calls it with recording off. The calculation
 //! rules that explain these numbers are in [`crate::payroll::explain::average`].
 
-use engine::prelude::*;
-use kernel::trace::{Calc, Source, Unit, Val};
-use kernel::{Days, Exact, PayPercent};
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::kernel::{Days, Exact, PayPercent};
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use super::Hundred;
@@ -47,6 +47,13 @@ pub mod avg_reasons {
     /// The average is computed from the salary because the base period has no earnings (Порядок
     /// № 100, п. 4, п. 8 абз. 2; Порядок № 1266, п. 28, п. 5).
     pub const AVG_BY_SALARY: &str = "AVG_BY_SALARY";
+    /// The employee is paid by the hour: the tariff is turned into a monthly pay by the average
+    /// norm hours of the base period (Порядок № 100, п. 4) or by those of the month of the event
+    /// (Порядок № 1266, п. 28).
+    pub const AVG_HOURLY_TARIFF: &str = "AVG_HOURLY_TARIFF";
+    /// No salary is set (pay by the piece only): the minimum wage is taken (Порядок № 1266,
+    /// п. 28; Порядок № 100, п. 4).
+    pub const AVG_SALARY_NOT_SET: &str = "AVG_SALARY_NOT_SET";
     /// The salary is below the minimum wage: the minimum wage is taken (Порядок № 100, п. 4).
     pub const AVG_SALARY_BELOW_MIN_WAGE: &str = "AVG_SALARY_BELOW_MIN_WAGE";
     /// The daily average is capped by the maximum ESV base / 30,44 (Порядок № 1266, п. 4).
@@ -113,6 +120,12 @@ pub mod avg_reasons {
     /// The Pension Fund pays from the first day (the cause is not an illness, an injury or a
     /// self-isolation; ч. 3–5 ст. 15).
     pub const SICK_FUND_FROM_FIRST_DAY: &str = "SICK_FUND_FROM_FIRST_DAY";
+    /// A continuation: the employer paid all its first days in the earlier leaves of the case, so the
+    /// Pension Fund pays from the first day of this leave (ч. 2 ст. 15).
+    pub const SICK_FIRST_DAYS_USED: &str = "SICK_FIRST_DAYS_USED";
+    /// The daily average is that of the primary leave of the case, entered because that leave is not
+    /// in the program (Порядок № 1266, п. 25).
+    pub const AVG_FROM_PRIMARY: &str = "AVG_FROM_PRIMARY";
     /// For a sick leave over several months, the last month of a payer takes the rest of the amount
     /// of all the payer's days, which is computed as one product and rounded once.
     pub const SICK_LAST_PART_REST: &str = "SICK_LAST_PART_REST";
@@ -129,6 +142,11 @@ pub mod avg_reasons {
     /// Care of a sick child or a family member is paid for at most the days set by law (ч. 3, 4
     /// ст. 15 Закону № 1105-XIV); the days after them are not paid.
     pub const SICK_CARE_DAYS_LIMIT: &str = "SICK_CARE_DAYS_LIMIT";
+    /// The benefit of a lighter work is cut so that with the wages it does not exceed the former
+    /// wages (ч. 8 ст. 15 Закону № 1105-XIV).
+    pub const SICK_LIGHTER_WORK_LIMIT: &str = "SICK_LIGHTER_WORK_LIMIT";
+    /// The benefit of a lighter work is paid by the Pension Fund from the first day.
+    pub const SICK_LIGHTER_WORK_FUND: &str = "SICK_LIGHTER_WORK_FUND";
     /// The last month of the maternity benefit takes the rest of the total.
     pub const MATERNITY_LAST_PART_REST: &str = "MATERNITY_LAST_PART_REST";
     /// The benefit for a calendar month does not exceed the maximum ESV base of the last month of
@@ -144,6 +162,10 @@ pub mod avg_reasons {
     pub const TRIP_CONTRACT_HIGHER: &str = "TRIP_CONTRACT_HIGHER";
     /// A business trip: the average is not lower than the pay by the terms of the contract.
     pub const TRIP_AVERAGE_NOT_LOWER: &str = "TRIP_AVERAGE_NOT_LOWER";
+    /// A business trip with piece-rate orders: with the pay by the terms they are above the average.
+    pub const TRIP_ORDERS_HIGHER: &str = "TRIP_ORDERS_HIGHER";
+    /// A business trip with piece-rate orders below the average: the rest is paid.
+    pub const TRIP_ORDERS_BELOW: &str = "TRIP_ORDERS_BELOW";
 }
 
 fn input_amount(c: &mut Calc, code: &'static str, a: Amount) -> Val {
@@ -240,7 +262,11 @@ pub fn agrees_with_kopeck_daily(
 /// The daily share of a payment by an average, to the kopeck: `amount × 100 / (days × percent)`,
 /// the inverse of [`average_pay`]. A row that a cap reduced shows it as its base, so that the
 /// amount agrees with it ([`agrees_with_kopeck_daily`]). Zero without days or percent.
-pub fn daily_share(amount: Amount, days: i64, percent: kernel::Percent) -> Amount {
+pub fn daily_share(
+    amount: Amount,
+    days: i64,
+    percent: module_sdk_ledger::kernel::Percent,
+) -> Amount {
     match percent.value().checked_mul(days.into()) {
         Some(by) if !by.is_zero() => Amount::new(amount.decimal() * dec!(100) / by),
         Some(_) | None => Amount::ZERO,

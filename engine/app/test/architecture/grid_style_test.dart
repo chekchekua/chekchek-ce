@@ -10,6 +10,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'workspace_sources.dart';
+
 import 'field_style_test.dart' show Violation, blankCommentsAndStrings;
 
 /// The design-system home: the only place that styles grids.
@@ -21,14 +23,18 @@ const _themeFile = 'lib/core/theme/app_theme.dart';
 
 /// The grid engines lay out and scroll rows, so they may use the row and header
 /// heights (`DsGrid.rowHeight`) in those calculations, but they still take
-/// every style from `GridStyle`.
+/// every style from `GridStyle`. An engine in several files is named by its
+/// folder.
 const engines = {
   'lib/core/ui/dense_table/dense_table.dart',
-  'lib/features/reports/report_table.dart',
-  'lib/features/documents/table_section_grid.dart',
+  'lib/core/ui/report/report_table/',
+  'lib/features/documents/table_section_grid/',
   // A table part described as a matrix (`TableMeta.shape`).
   'lib/core/ui/matrix_grid/matrix_grid.dart',
 };
+
+bool _isEngine(String path) =>
+    engines.any((e) => e.endsWith('/') ? path.startsWith(e) : path == e);
 
 /// Constructors replaced by the design system, with the replacement.
 const _forbiddenCalls = {
@@ -66,6 +72,33 @@ final _engineLiteral = RegExp(
   r'Duration\(\s*milliseconds\s*:',
 );
 
+/// A column whose cell draws a state (`StatusPill`, `StatusBadge`, a chip) and
+/// is not measured as one: its text would be cut beside free room («Не по…» of
+/// «Не подано»).
+final _statusCell = RegExp(r'\b\w*(Pill|Badge|Chip)(\.of)?\s*\(');
+final _statusRole = RegExp(r'\brole:\s*ColumnRole\.(status|mark)\b');
+
+/// The columns whose state may give way, with the reason.
+const _statusGivesWay = {
+  // One pill in a few rows of a page, a whole sentence in its hint: the
+  // counterparty and the kind of the document come first.
+  'lib/features/documents/document_journal_page/document_journal_page.dart',
+  // Several marks side by side, not a state.
+  'lib/features/api_docs/api_module_page/api_module_page.dart',
+  'lib/features/services/services_page/services_page.dart',
+};
+
+/// The text of the call that starts at [start] of [src], to its closing
+/// parenthesis.
+String _callAt(String src, int start) {
+  var depth = 0;
+  for (var i = src.indexOf('(', start); i < src.length; i++) {
+    if (src[i] == '(') depth++;
+    if (src[i] == ')' && --depth == 0) return src.substring(start, i + 1);
+  }
+  return src.substring(start);
+}
+
 int _lineOf(String src, int offset) =>
     '\n'.allMatches(src.substring(0, offset)).length + 1;
 
@@ -89,7 +122,18 @@ List<Violation> scan(String path, String source) {
   for (final m in _strikeThrough.allMatches(src)) {
     report(m.start, 'row struck through by hand: use GridStyle.deletedRowText');
   }
-  if (!engines.contains(path)) {
+  if (!_statusGivesWay.contains(path)) {
+    for (final m in RegExp(r'\bGridColumn(<[^>(]*>)?\(').allMatches(src)) {
+      final column = _callAt(src, m.start);
+      if (_statusCell.hasMatch(column) && !_statusRole.hasMatch(column)) {
+        report(
+          m.start,
+          'a column of states without ColumnRole.status: its text is cut',
+        );
+      }
+    }
+  }
+  if (!_isEngine(path)) {
     for (final m in _gridHeight.allMatches(src)) {
       report(
         m.start,
@@ -104,7 +148,7 @@ List<Violation> scan(String path, String source) {
       'table height computed from its rows: use DenseTable(maxVisibleRows:)',
     );
   }
-  if (engines.contains(path)) {
+  if (_isEngine(path)) {
     for (final m in _engineLiteral.allMatches(src)) {
       report(m.start, 'hand-written grid style: use DsGrid / GridStyle');
     }
@@ -116,6 +160,17 @@ void main() {
   group('scanner', () {
     List<String> messages(String code, {String path = 'lib/features/x.dart'}) =>
         [for (final v in scan(path, code)) v.message];
+
+    test('reports a column of states that is not measured as one', () {
+      String column(String role) =>
+          'GridColumn(id: a, $role label: b, value: (e) => c(e), '
+          'builder: (x, e) => ErpnStatusChip(status: e.status))';
+      expect(messages(column('role: ColumnRole.code,')), [
+        contains('ColumnRole.status'),
+      ]);
+      expect(messages(column('')), [contains('ColumnRole.status')]);
+      expect(messages(column('role: ColumnRole.status,')), isEmpty);
+    });
 
     test('reports raw tables, grid colours and row maths', () {
       expect(messages('final t = Table(children: [TableRow(children: [])]);'), [
@@ -153,7 +208,7 @@ void main() {
       expect(
         messages(
           'Padding(padding: const EdgeInsets.symmetric(horizontal: 6));',
-          path: 'lib/features/documents/table_section_grid.dart',
+          path: 'lib/features/documents/table_section_grid/grid_table.dart',
         ),
         [contains('DsGrid')],
       );
@@ -175,7 +230,7 @@ void main() {
         expect(
           messages(
             'final top = row * DsGrid.rowHeight;',
-            path: 'lib/features/reports/report_table.dart',
+            path: 'lib/core/ui/report/report_table/report_table.dart',
           ),
           isEmpty,
         );
@@ -192,12 +247,8 @@ void main() {
 
   test('grids take their look from lib/core/ui/ds/', () {
     final violations = <Violation>[];
-    for (final f in Directory(
-      'lib',
-    ).listSync(recursive: true).whereType<File>()) {
-      if (!f.path.endsWith('.dart')) continue;
-      final path = f.path.replaceAll(r'\', '/');
-      violations.addAll(scan(path, f.readAsStringSync()));
+    for (final (path, src) in workspaceDartSources('lib')) {
+      violations.addAll(scan(path, src));
     }
     if (violations.isNotEmpty) {
       fail(

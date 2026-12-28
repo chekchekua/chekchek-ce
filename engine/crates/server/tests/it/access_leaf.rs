@@ -165,7 +165,7 @@ fn the_access_of_the_server_is_named_in_pinned_places() {
         .collect();
     let want: Vec<(String, Vec<String>)> = [
         (
-            "rpc.rs",
+            "rpc/server_path.rs",
             vec![
                 "crate::access::session_access",
                 "crate::access::SessionVerdict",
@@ -291,7 +291,8 @@ fn the_context_of_a_call_is_a_leaf_module_outside_the_use_cases() {
     let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(flat.contains("pub(crate) fn for_dispatch( d: &Dispatch<'a>,"));
     assert!(code.contains("pub(crate) fn admit_proof(&mut self, granted: &Granted<'_>)"));
-    // The dispatcher of a request is made only in `rpc.rs` (its field `sealed` is private).
+    // The dispatcher of a request is made only in `rpc.rs` and its own modules (its field `sealed`
+    // is private).
     let rpc = std::fs::read_to_string(src().join("rpc.rs")).unwrap();
     assert!(
         rpc.contains("    _sealed: (),\n}"),
@@ -300,7 +301,7 @@ fn the_context_of_a_call_is_a_leaf_module_outside_the_use_cases() {
     // Who names the builder and the admission of the context: the dispatcher alone.
     let named: Vec<(String, usize)> = all
         .iter()
-        .filter(|f| !f.ends_with("ctx.rs"))
+        .filter(|f| !f.ends_with("ctx.rs") && !f.ends_with("rpc/tests.rs"))
         .filter_map(|f| {
             let t = tokens(production(&std::fs::read_to_string(f).unwrap()));
             let n = t
@@ -318,7 +319,7 @@ fn the_context_of_a_call_is_a_leaf_module_outside_the_use_cases() {
             })
         })
         .collect();
-    assert_eq!(named, vec![("rpc.rs".to_string(), 2)]);
+    assert_eq!(named, vec![("rpc/server_path.rs".to_string(), 2)]);
 }
 
 /// No use case of the server calls the `execute` of another one (the runner is private, so the

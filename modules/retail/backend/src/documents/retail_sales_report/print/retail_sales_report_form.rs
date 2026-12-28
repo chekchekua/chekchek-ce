@@ -2,21 +2,27 @@
 //! own form with the details of the fiscal report (sales and returns, totals by forms of payment
 //! and by VAT rates).
 
-use engine::prelude::*;
-use engine::vat::VatRate;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use std::collections::BTreeSet;
+
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::documents::codes::RETAIL_SALES_REPORT;
+use crate::documents::retail_sales_report::validate::parse_datetime;
 use crate::documents::retail_sales_report::{
     LineKind, Payments, ZLine, ZReportHeader, compute, day_payments, is_split, tax_groups,
 };
 use crate::model::catalogs::Store;
 use crate::print::common::{
-    DOC_TEMPLATE, Form, amount_cell, document, info, item_text, section, source, store_mvo,
-    store_text,
+    DOC_TEMPLATE, Form, Section, amount_cell, document, info, item_text, section, shown, source,
+    store_mvo, store_text,
 };
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 /// Code of «Звіт про роздрібні продажі».
 pub const SALES_REPORT_FORM: &str = "retail.sales_report_form";
@@ -31,86 +37,294 @@ enum Part {
     Returns,
 }
 
-/// The table of sales or returns. The rate prints as its value's label («Без ПДВ — продавець не є
-/// платником ПДВ», not the code). «Облікова вартість» and «Відхилення (знижки)» are columns for a
-/// store at sale prices (the goods' sale price against the check amount). A store at cost has no
-/// sale price for its goods, and a service has none anywhere, so their cells are blank instead of
-/// showing the whole amount as a discount.
-fn lines_table(ctx: &PrintCtx<'_>, lines: &[&ZLine], part: Part, store: &Store) -> Result<Table> {
-    let returns = part == Part::Returns;
-    let at_sale_prices = store.at_sale_prices;
-    let mut cols = vec![
-        Col::center("№"),
-        Col::text("Товар", 2),
-        Col::center("УКТЗЕД"),
-        Col::number("Кількість"),
-        Col::number("Сума з ПДВ"),
-        Col::center("Ставка"),
-        Col::number("ПДВ"),
-    ];
-    if at_sale_prices {
-        cols.push(Col::number("Облікова вартість"));
+/// The columns of a table of sales or returns.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    part: Part,
+    /// «Облікова вартість» and «Відхилення (знижки)»: a store at sale prices (the goods' sale price
+    /// against the check amount). A store at cost has no sale price for its goods.
+    at_sale_prices: bool,
+    /// A seller who does not pay VAT has no column for it, and the amount is not «з ПДВ».
+    payer: bool,
+    /// The retail excise, when the goods of the table bear it: it is in the amount.
+    excise: bool,
+}
+
+impl Layout {
+    fn returns(self) -> bool {
+        self.part == Part::Returns
     }
-    if returns {
-        cols.push(Col::center("Дата продажу"));
-    } else if at_sale_prices {
-        cols.push(Col::number("Відхилення (знижки)"));
-    }
-    let mut t = Table::new(cols);
-    t.numbers = true;
-    let (mut amount, mut vat, mut sale) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
-    for (i, l) in lines.iter().enumerate() {
-        let item = item_text(ctx, l.item)?;
-        let name = if l.item.is_none() && !l.name.is_empty() {
-            l.name.clone()
-        } else {
-            item.name
-        };
-        amount += l.amount.amount();
-        vat += l.vat;
-        sale += l.sale;
-        let mut row = vec![
-            (i + 1).to_string(),
-            name,
-            l.uktzed.clone(),
-            format::qty_or_blank(l.qty),
-            format::amount(l.amount.amount()),
-            l.rate.label().to_string(),
-            amount_cell(l.vat),
+
+    fn table(self) -> Table {
+        let mut cols = vec![
+            Col::center("№"),
+            Col::text("Товар", 2),
+            Col::center("УКТЗЕД"),
+            Col::number("Кількість"),
+            Col::number(if self.payer {
+                "Сума з ПДВ"
+            } else {
+                "Сума"
+            }),
         ];
-        if at_sale_prices {
-            row.push(amount_cell(l.sale));
+        if self.excise {
+            cols.push(Col::number("Акцизний податок"));
         }
-        if returns {
+        cols.push(Col::center("Ставка"));
+        if self.payer {
+            cols.push(Col::number("ПДВ"));
+        }
+        if self.at_sale_prices {
+            cols.push(Col::number("Облікова вартість"));
+        }
+        if self.returns() {
+            cols.push(Col::center("Дата продажу"));
+        } else if self.at_sale_prices {
+            cols.push(Col::number("Відхилення (знижки)"));
+        }
+        let mut table = Table::new(cols);
+        table.numbers = true;
+        table
+    }
+
+    fn row(self, number: usize, name: String, line: &ZLine) -> Vec<String> {
+        let mut row = vec![
+            number.to_string(),
+            name,
+            line.uktzed.clone(),
+            format::qty_or_blank(line.qty),
+            format::amount(line.amount.amount()),
+        ];
+        if self.excise {
+            row.push(amount_cell(excise_of([line])));
+        }
+        row.push(line.rate.label().to_string());
+        if self.payer {
+            row.push(amount_cell(line.vat));
+        }
+        if self.at_sale_prices {
+            row.push(amount_cell(line.sale));
+        }
+        if self.returns() {
             // saturate: a return without the sale date prints blank
-            row.push(l.sale_date.map(format::date).unwrap_or_default());
-        } else if at_sale_prices {
-            row.push(if l.service {
+            row.push(line.sale_date.map(format::date).unwrap_or_default());
+        } else if self.at_sale_prices {
+            // A service has no sale price, so its whole amount is not a discount.
+            row.push(if line.service {
                 String::new()
             } else {
-                amount_cell(l.sale - l.amount.amount())
+                amount_cell(line.sale - line.amount.amount())
             });
         }
-        t.row(row);
+        row
     }
-    let mut total = vec![
-        String::new(),
-        "Разом".into(),
-        String::new(),
-        String::new(),
-        format::amount(amount),
-        String::new(),
-        amount_cell(vat),
-    ];
-    if at_sale_prices {
-        total.push(amount_cell(sale));
-    }
-    if returns || at_sale_prices {
+
+    fn total(self, lines: &[&ZLine]) -> Vec<String> {
+        let mut total = vec![
+            String::new(),
+            "Разом".into(),
+            String::new(),
+            String::new(),
+            format::amount(lines.iter().map(|line| line.amount.amount()).sum()),
+        ];
+        if self.excise {
+            total.push(amount_cell(excise_of(lines.iter().copied())));
+        }
         total.push(String::new());
+        if self.payer {
+            total.push(amount_cell(lines.iter().map(|line| line.vat).sum()));
+        }
+        if self.at_sale_prices {
+            total.push(amount_cell(lines.iter().map(|line| line.sale).sum()));
+        }
+        if self.returns() || self.at_sale_prices {
+            total.push(String::new());
+        }
+        total
     }
-    t.bold_row(total);
-    t.fit_width(data::LANDSCAPE_WIDTH_MM);
-    Ok(t)
+}
+
+/// The retail excise in the amounts of the lines (ПКУ пп. 213.1.9).
+fn excise_of<'a>(lines: impl IntoIterator<Item = &'a ZLine>) -> Amount {
+    lines
+        .into_iter()
+        .filter_map(|line| line.excise)
+        .map(|excise| excise.amount)
+        .sum()
+}
+
+/// The table of sales or returns. The rate prints as its value's label («Без ПДВ — продавець не є
+/// платником ПДВ», not the code).
+fn lines_table(
+    ctx: &PrintCtx<'_>,
+    lines: &[&ZLine],
+    part: Part,
+    store: &Store,
+    payer: bool,
+) -> Result<Table> {
+    let layout = Layout {
+        part,
+        at_sale_prices: store.at_sale_prices,
+        payer,
+        excise: lines.iter().any(|line| line.excise.is_some()),
+    };
+    let mut table = layout.table();
+    for (i, line) in lines.iter().enumerate() {
+        let name = if line.item.is_none() && !line.name.is_empty() {
+            line.name.clone()
+        } else {
+            item_text(ctx, line.item)?.name
+        };
+        table.row(layout.row(i + 1, name, line));
+    }
+    table.bold_row(layout.total(lines));
+    table.fit_width(data::LANDSCAPE_WIDTH_MM);
+    Ok(table)
+}
+
+/// A moment of the shift as the Z-report prints it, however it was entered.
+fn shift_time(entered: Option<&str>) -> String {
+    // saturate: a blank field of a draft prints blank
+    let entered = entered.unwrap_or_default();
+    match parse_datetime(entered) {
+        Some(time) => time.format("%d.%m.%Y %H:%M").to_string(),
+        None => entered.to_string(),
+    }
+}
+
+/// A row of the sales, the returns and the difference.
+fn pay_row(label: &str, sales: Amount, returns: Amount) -> Vec<String> {
+    vec![
+        label.into(),
+        format::amount(sales),
+        format::amount(returns),
+        format::amount(sales - returns),
+    ]
+}
+
+/// The totals by forms of payment, with the rounding of the cash.
+fn payments_table(pay: &Payments) -> Table {
+    let mut table = Table::new(vec![
+        Col::text("Форма оплати", 2),
+        Col::number("Продажі"),
+        Col::number("Повернення"),
+        Col::number("Разом"),
+    ]);
+    table.row(pay_row("Готівка", pay.sales_cash, pay.returns_cash));
+    table.row(pay_row("Платіжна картка", pay.sales_card, pay.returns_card));
+    table.row(pay_row(
+        "Інша форма оплати",
+        pay.sales_other,
+        pay.returns_other,
+    ));
+    table.bold_row(pay_row("Разом", pay.sales(), pay.returns()));
+    if !pay.sales_rounding.is_zero() || !pay.returns_rounding.is_zero() {
+        // Постанова НБУ № 25 п. 5: the sums before and after the rounding
+        table.row(pay_row(
+            "у тому числі заокруглення готівки",
+            pay.sales_rounding,
+            pay.returns_rounding,
+        ));
+        table.row(pay_row(
+            "Сума чеків до заокруглення",
+            pay.sales() - pay.sales_rounding,
+            pay.returns() - pay.returns_rounding,
+        ));
+    }
+    table.fit_width(data::LANDSCAPE_WIDTH_MM);
+    table
+}
+
+/// A shift across the end of a day, booked by the days of its checks.
+fn days_section(doc: &Document, lines: &[ZLine], payer: bool) -> Result<Section> {
+    let mut cols = vec![
+        Col::center("День чеків"),
+        Col::number("Продажі: готівка"),
+        Col::number("Продажі: картка"),
+        Col::number("Продажі: інша форма"),
+        Col::number("Повернення"),
+        Col::number("Разом"),
+    ];
+    if payer {
+        cols.push(Col::number("ПДВ"));
+    }
+    let mut days = Table::new(cols);
+
+    for (day, pay) in day_payments(doc)? {
+        let vat: Amount = lines
+            .iter()
+            .filter(|line| line.day == day)
+            .map(|line| match line.kind {
+                LineKind::Sale => line.vat,
+                LineKind::SameDayReturn | LineKind::EarlierReturn => -line.vat,
+            })
+            .sum();
+        let mut row = vec![
+            format::date(day),
+            format::amount(pay.sales_cash),
+            format::amount(pay.sales_card),
+            format::amount(pay.sales_other),
+            format::amount(pay.returns()),
+            format::amount(pay.sales() - pay.returns()),
+        ];
+        if payer {
+            row.push(amount_cell(vat));
+        }
+        days.row(row);
+    }
+
+    days.fit_width(data::LANDSCAPE_WIDTH_MM);
+    let note = if payer {
+        "Виручка, ПДВ і вибуття товарів відображено датою чеків — податкові зобов'язання виникають у день продажу (п. 187.1 «б» ПКУ), ПН за щоденними підсумками складається на кожен день"
+    } else {
+        "Виручку й вибуття товарів відображено датою чеків"
+    };
+    Ok(section(Some("Розбивка за днями чеків"), &days, vec![]).note(note))
+}
+
+/// The totals by VAT rates.
+fn taxes_section(doc: &Document, lines: &[ZLine]) -> Result<Section> {
+    let with_excise = lines.iter().any(|line| line.excise.is_some());
+    let mut cols = vec![
+        Col::text("Ставка ПДВ", 2),
+        Col::number("Продажі з ПДВ"),
+        Col::number("ПДВ продажів"),
+        Col::number("Повернення з ПДВ"),
+        Col::number("ПДВ повернень"),
+    ];
+    if with_excise {
+        cols.push(Col::number("Акцизний податок продажів"));
+        cols.push(Col::number("Акцизний податок повернень"));
+    }
+    let mut taxes = Table::new(cols);
+    let rates: BTreeSet<VatRate> = lines.iter().map(|line| line.rate).collect();
+    for rate in rates {
+        let (sales, returns): (Vec<&ZLine>, Vec<&ZLine>) = lines
+            .iter()
+            .filter(|line| line.rate == rate)
+            .partition(|line| line.kind == LineKind::Sale);
+        let gross = |lines: &[&ZLine]| -> Amount { lines.iter().map(|l| l.amount.amount()).sum() };
+        let vat = |lines: &[&ZLine]| -> Amount { lines.iter().map(|l| l.vat).sum() };
+        let mut row = vec![
+            rate.label().to_string(),
+            format::amount(gross(&sales)),
+            amount_cell(vat(&sales)),
+            amount_cell(gross(&returns)),
+            amount_cell(vat(&returns)),
+        ];
+        if with_excise {
+            row.push(amount_cell(excise_of(sales.iter().copied())));
+            row.push(amount_cell(excise_of(returns.iter().copied())));
+        }
+        taxes.row(row);
+    }
+    taxes.fit_width(data::LANDSCAPE_WIDTH_MM);
+    let note = if tax_groups(doc)?.is_empty() {
+        "ПДВ розраховано від суми за ставкою (у Z-звіті не вказано фіскальних підсумків за податковими групами)"
+    } else {
+        "ПДВ — фіскальні підсумки Z-звіту за податковими групами, розподілені між рядками пропорційно сумі"
+    };
+    Ok(section(Some("Підсумки за ставками ПДВ"), &taxes, vec![]).note(note))
 }
 
 impl PrintForm for SalesReportForm {
@@ -130,179 +344,38 @@ impl PrintForm for SalesReportForm {
         let lines = compute(ctx, doc, Some(&store), payer)?;
         let sales: Vec<&ZLine> = lines.iter().filter(|l| l.kind == LineKind::Sale).collect();
         let returns: Vec<&ZLine> = lines.iter().filter(|l| l.kind != LineKind::Sale).collect();
-        let mut sections = Vec::new();
-        let t = lines_table(ctx, &sales, Part::Sales, &store)?;
-        sections.push(section(Some("Продажі"), &t, vec![]));
+        let mut sections = vec![section(
+            Some("Продажі"),
+            &lines_table(ctx, &sales, Part::Sales, &store, payer)?,
+            vec![],
+        )];
         if !returns.is_empty() {
-            let t = lines_table(ctx, &returns, Part::Returns, &store)?;
-            sections.push(section(Some("Повернення"), &t, vec![]));
+            let table = lines_table(ctx, &returns, Part::Returns, &store, payer)?;
+            sections.push(section(Some("Повернення"), &table, vec![]));
         }
         let pay = Payments::of(doc)?;
-        let mut forms = Table::new(vec![
-            Col::text("Форма оплати", 2),
-            Col::number("Продажі"),
-            Col::number("Повернення"),
-            Col::number("Разом"),
-        ]);
-        for (label, s, r) in [
-            ("Готівка", pay.sales_cash, pay.returns_cash),
-            ("Платіжна картка", pay.sales_card, pay.returns_card),
-            ("Інша форма оплати", pay.sales_other, pay.returns_other),
-        ] {
-            forms.row(vec![
-                label.into(),
-                format::amount(s),
-                format::amount(r),
-                format::amount(s - r),
-            ]);
-        }
-        forms.bold_row(vec![
-            "Разом".into(),
-            format::amount(pay.sales()),
-            format::amount(pay.returns()),
-            format::amount(pay.sales() - pay.returns()),
-        ]);
-        if !pay.sales_rounding.is_zero() || !pay.returns_rounding.is_zero() {
-            // Постанова НБУ № 25 п. 5: the sums before and after the rounding
-            let due = pay.sales() - pay.sales_rounding;
-            let returned = pay.returns() - pay.returns_rounding;
-            for (label, s, r) in [
-                (
-                    "у тому числі заокруглення готівки",
-                    pay.sales_rounding,
-                    pay.returns_rounding,
-                ),
-                ("Сума чеків до заокруглення", due, returned),
-            ] {
-                forms.row(vec![
-                    label.into(),
-                    format::amount(s),
-                    format::amount(r),
-                    format::amount(s - r),
-                ]);
-            }
-        }
-        forms.fit_width(data::LANDSCAPE_WIDTH_MM);
-        sections.push(section(Some("Підсумки за формами оплати"), &forms, vec![]));
-        // A shift across the end of a day, booked by the days of its checks.
+        sections.push(section(
+            Some("Підсумки за формами оплати"),
+            &payments_table(&pay),
+            vec![],
+        ));
         if is_split(doc) {
-            let mut days = Table::new(vec![
-                Col::center("День чеків"),
-                Col::number("Продажі: готівка"),
-                Col::number("Продажі: картка"),
-                Col::number("Продажі: інша форма"),
-                Col::number("Повернення"),
-                Col::number("Разом"),
-                Col::number("ПДВ"),
-            ]);
-            for (day, p) in day_payments(doc)? {
-                let vat: Amount = lines
-                    .iter()
-                    .filter(|l| l.day == day)
-                    .map(|l| {
-                        if l.kind == LineKind::Sale {
-                            l.vat
-                        } else {
-                            -l.vat
-                        }
-                    })
-                    .sum();
-                days.row(vec![
-                    format::date(day),
-                    format::amount(p.sales_cash),
-                    format::amount(p.sales_card),
-                    format::amount(p.sales_other),
-                    format::amount(p.returns()),
-                    format::amount(p.sales() - p.returns()),
-                    amount_cell(vat),
-                ]);
-            }
-            days.fit_width(data::LANDSCAPE_WIDTH_MM);
-            sections.push(
-                section(Some("Розбивка за днями чеків"), &days, vec![]).note(
-                    "Виручка, ПДВ і вибуття товарів відображено датою чеків — податкові зобов'язання виникають у день продажу (п. 187.1 «б» ПКУ), ПН за щоденними підсумками складається на кожен день",
-                ),
-            );
+            sections.push(days_section(doc, &lines, payer)?);
         }
         if payer {
-            let groups = tax_groups(doc)?;
-            let mut taxes = Table::new(vec![
-                Col::text("Ставка ПДВ", 2),
-                Col::number("Продажі з ПДВ"),
-                Col::number("ПДВ продажів"),
-                Col::number("Повернення з ПДВ"),
-                Col::number("ПДВ повернень"),
-            ]);
-            let mut rates: Vec<VatRate> = lines.iter().map(|l| l.rate).collect();
-            rates.sort();
-            rates.dedup();
-            for rate in rates {
-                let s: Vec<&ZLine> = lines.iter().filter(|l| l.rate == rate).collect();
-                let sg: Amount = s
-                    .iter()
-                    .filter(|l| l.kind == LineKind::Sale)
-                    .map(|l| l.amount.amount())
-                    .sum();
-                let sv: Amount = s
-                    .iter()
-                    .filter(|l| l.kind == LineKind::Sale)
-                    .map(|l| l.vat)
-                    .sum();
-                let rg: Amount = s
-                    .iter()
-                    .filter(|l| l.kind != LineKind::Sale)
-                    .map(|l| l.amount.amount())
-                    .sum();
-                let rv: Amount = s
-                    .iter()
-                    .filter(|l| l.kind != LineKind::Sale)
-                    .map(|l| l.vat)
-                    .sum();
-                taxes.row(vec![
-                    rate.label().to_string(),
-                    format::amount(sg),
-                    amount_cell(sv),
-                    amount_cell(rg),
-                    amount_cell(rv),
-                ]);
-            }
-            taxes.fit_width(data::LANDSCAPE_WIDTH_MM);
-            let note = if groups.is_empty() {
-                "ПДВ розраховано від суми за ставкою (у Z-звіті не вказано фіскальних підсумків за податковими групами)"
-            } else {
-                "ПДВ — фіскальні підсумки Z-звіту за податковими групами, розподілені між рядками пропорційно сумі"
-            };
-            sections.push(section(Some("Підсумки за ставками ПДВ"), &taxes, vec![]).note(note));
+            sections.push(taxes_section(doc, &lines)?);
         }
         let mvo = store_mvo(ctx, &store, doc.date)?;
         let h = ZReportHeader::read_draft(&doc.header).strict()?;
-        let opened = h
-            .shift_opened_at
-            .clone()
-            // saturate: a blank field of a draft prints blank
-            .unwrap_or_default()
-            .replace('T', " ");
-        let closed = h
-            .shift_closed_at
-            .clone()
-            // saturate: a blank field of a draft prints blank
-            .unwrap_or_default()
-            .replace('T', " ");
+        let opened = shift_time(h.shift_opened_at.as_deref());
+        let closed = shift_time(h.shift_closed_at.as_deref());
         let mut form = Form::new(data::document_frame(ctx, doc, title), org.clone(), title);
         form.number = Some(doc.number.clone());
         form.date = Some(format::date_long(doc.date));
         form.info = info(&[
             ("Магазин", store_text(&store)),
-            (
-                "Фіскальний номер ПРРО",
-                // saturate: a draft without a fiscal number prints blank
-                h.prro_fiscal_number.clone().unwrap_or_default(),
-            ),
-            (
-                "Фіскальний номер Z-звіту",
-                // saturate: a draft without a fiscal number prints blank
-                h.z_fiscal_number.clone().unwrap_or_default(),
-            ),
+            ("Фіскальний номер ПРРО", shown(h.prro_fiscal_number.clone())),
+            ("Фіскальний номер Z-звіту", shown(h.z_fiscal_number.clone())),
             (
                 "Зміна",
                 // saturate: a draft without the shift prints blank
@@ -335,7 +408,7 @@ impl PrintForm for SalesReportForm {
             data::signature(
                 "Перевірив",
                 "Бухгалтер",
-                &engine::kernel::SignatoryName::BLANK,
+                &module_sdk_ledger::kernel::SignatoryName::BLANK,
             ),
         ];
         source(

@@ -1,7 +1,7 @@
 //! Retail module (`mod-retail`): retail outlets at sale prices (accounts 282/285), Z-reports of
 //! PRRO, card acquiring through 333, the average trade markup percentage of П(С)БО 9 п. 22.
 //!
-//! Capability page: `engine/docs/help/07-retail.md`.
+//! Capability page: `modules/retail/docs/help/07-retail.md`.
 //!
 //! Standard module layout (`README.md` of the crate): `lib.rs` only registers; every folder
 //! registers its own contents.
@@ -16,16 +16,17 @@
 //! * [`calculators`]: the markup of goods transferred into a store;
 //! * [`rules`]: `retail.zero_qty_zero_sale`, `retail.markup_within_sale_value`,
 //!   `retail.sales_match_ledger`;
-//! * [`closing`]: `retail.checks` (26), `retail.markup` (42), `retail.transit_check` (62);
+//! * [`closing`]: `retail.checks` (26), `retail.markup` (44), `retail.transit_check` (62);
 //! * [`reports`] (two with print forms), [`import`] (Z-reports of a PRRO service), [`usecases`]
 //!   (`retail.*`), the menu (`sections`), the seeder and the wizard step ([`setup`]);
 //! * [`domain`] holds the pure arithmetic, [`queries`] the shared reads;
-//! * [`ports`]: provides `engine::stock::RetailPricing` (shops at sale prices, for trade and
-//!   inventory). Requires `engine::stock::CostingProvider` (the cost of goods transferred into a
-//!   store; the markup is calculated after the calculator `inventory.costing`) and
-//!   `engine::ports::NaturalLossNorms` (the norms of natural loss for a count, from the catalog of
-//!   «Склад»). It also defines the group of the daily tax invoice of a Z-report
-//!   (`engine::vat::DailyInvoiceGroups`);
+//! * [`ports`]: provides `module_sdk_ledger::stock::RetailPricing` (shops at sale prices, for trade
+//!   and inventory). Requires `module_sdk_ledger::stock::CostingProvider` (the cost of goods
+//!   transferred into a store; the markup is calculated after the calculator `inventory.costing`)
+//!   and
+//!   `module_sdk_ledger::ports::NaturalLossNorms` (the norms of natural loss for a count, from the
+//!   catalog of «Склад»). It also defines the group of the daily tax invoice of a Z-report
+//!   (`module_sdk_ledger::vat::DailyInvoiceGroups`);
 //! * [`extensions`]: a purchase received straight into a store writes the store's registers
 //!   (`retail.stock`, `retail.prices`).
 #![forbid(unsafe_code)]
@@ -47,11 +48,13 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod import;
 pub mod model;
 pub mod ports;
 mod print;
 pub mod queries;
+mod regforms;
 pub mod registers;
 pub mod reports;
 pub mod review;
@@ -60,7 +63,9 @@ mod sections;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `retail` module.
 pub struct RetailModule;
@@ -74,59 +79,39 @@ impl Module for RetailModule {
         // The text explains why the module has no api.guide recipe and where an agent should
         // look instead (D13).
         .without_guide("рецепта ще немає; шлях — api.module retail: звіти retail.goods_report, retail.stock_balance, retail.z_journal")
-        .requires::<dyn engine::stock::CostingProvider>()
+        .requires::<dyn module_sdk_ledger::stock::CostingProvider>()
         // The norms of natural loss of a count (`documents::retail_writeoff::natural_loss`): the
         // catalog of «Склад».
-        .requires::<dyn engine::ports::NaturalLossNorms>()
+        .requires::<dyn module_sdk_ledger::ports::NaturalLossNorms>()
         // The tax invoices of «Неплатник» with their ЄРПН status in the journal of the Z-reports
         // (`reports::retail_z_journal`), when the VAT module is in the application.
-        .uses::<dyn engine::ports::IssuedTaxInvoices>()
+        .uses::<dyn module_sdk_ledger::ports::IssuedTaxInvoices>()
+        // What the goods sold or written off were bought for with VAT (`documents::shortage_vat`,
+        // `retail_sales_report::untaxed_goods`): the tax invoices of the suppliers, and the
+        // materials of an own product.
+        .uses::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>()
+        .uses::<dyn module_sdk_ledger::ports::ProductMaterials>()
         // The numbering of the cash orders of a Z-report, when the module of the cash desk is in
-        // the application (`engine::cash::OrderKind::doc_type`).
-        .uses::<engine::cash::CashOrderSeries>()
+        // the application (`module_sdk_ledger::cash::OrderKind::doc_type`).
+        .uses::<module_sdk_ledger::cash::CashOrderSeries>()
         // an organization with shops
-        .applies(engine::Visibility::flag(engine::ProfileFlag::HasRetail), "роздрібна торгівля")
+        .applies(module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::HasRetail), "роздрібна торгівля")
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group(
-            "Роздрібна торгівля",
-        ));
-        model::register(m);
-        // «Точка продажу»: an analytic type over the warehouses of the kind «Роздрібний», which
-        // marks the turnovers of a shop (93, 702, 902 of a café with several points). There is no
-        // list of points alongside the warehouses.
-        m.analytic_type(
-            engine::analytics::AnalyticTypeDecl::catalog::<engine::kinds::Warehouse>(
-                model::POINT_TYPE,
-            )
-            .label("Точка продажу", "Точки продажу")
-            .choice(
-                ChoiceParam::values(
-                    engine::core_catalogs::WarehouseData::F.kind.name(),
-                    &[engine::core_catalogs::WarehouseKind::Retail.code()],
-                )
-                .message("«{value}» — не роздрібний склад: точка продажу — склад магазину"),
-            ),
+        m.contribute::<::module_sdk_ledger::print::samples::SampleGroups>(
+            ::module_sdk_ledger::print::samples::group("Роздрібна торгівля"),
         );
-        // «Місце торгівлі» is the second analytics of 641: the retail excise is accrued and paid by
-        // place of trade, the shop (ПКУ пп. 213.1.9, 214.1.4, ст. 213–216 (unverified: the
-        // points)). Its value is the shop's warehouse (the same items as «Точка продажу» above),
-        // and the КАТОТТГ of the place is the address on the warehouse card. An account with
-        // entries keeps its subconto kinds (`engine.chart_attributes_frozen`), so the kind is in
-        // the e9 chart before the launch; the Z-report with the excise and the declaration fill it
-        // later. A side built from `acc::TAXES` leaves the position empty.
-        m.contribute::<engine::app::ChartPatches>(engine::accounts::ChartPatch::add_subconto(
-            engine::acc::TAXES.code(),
-            <engine::kinds::Warehouse as engine::typed::Kind>::CODE,
-        ));
+        model::register(m);
         registers::register(m);
         // The document types, then their print forms (before the forms of the reports).
         documents::register(m);
         calculators::register(m);
         closing::register(m);
         reports::register(m);
+        regforms::register(m);
         rules::register(m);
         usecases::register(m);
         sections::register(m);

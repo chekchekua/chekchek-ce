@@ -80,4 +80,24 @@ void main() {
     );
     expect(text.tooltip, 'Рахунок 301');
   });
+
+  testWidgets('a narrow cell leaves out the beginning the value shares with '
+      'its neighbours', (tester) async {
+    const name = 'Товариство з обмеженою відповідальністю «Захід»';
+    final shared = name.indexOf('«');
+    final text = await _pump(
+      tester,
+      200,
+      OverflowText(name, sharedStart: shared),
+    );
+    expect(text.laidOut, startsWith('…'));
+    expect(text.laidOut, endsWith('«Захід»'));
+    expect(text.tooltip, name);
+    final wide = await _pump(
+      tester,
+      1200,
+      OverflowText(name, sharedStart: shared),
+    );
+    expect(wide.laidOut, name);
+  });
 }

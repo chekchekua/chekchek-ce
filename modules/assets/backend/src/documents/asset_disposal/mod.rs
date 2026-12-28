@@ -40,10 +40,10 @@
 //!
 //! A sale under a contract in a foreign currency: the prices of the rows are in the currency of the
 //! contract; the income and the debt in hryvnias use the same valuation as trade
-//! (`engine::fx::document_valuation`, НП(С)БО 21 п. 5, 6): the part covered by an advance received
-//! (681) at the hryvnias of the advance, the rest at the NBU rate of the date; the debt (362, 377)
-//! and the offset of the advance carry the currency amount, the VAT of a row is that of its base in
-//! hryvnias, and the minimum base compares that base.
+//! (`module_sdk_ledger::settlements::supply_valuation`, НП(С)БО 21 п. 5, 6): the part covered by an
+//! advance received (681) at the hryvnias of the advance, the rest at the NBU rate of the date; the
+//! debt (362, 377) and the offset of the advance carry the currency amount, the VAT of a row is
+//! that of its base in hryvnias, and the minimum base compares that base.
 //!
 //! The cash-flow line of the payment («Надходження від реалізації необоротних активів», form № 3,
 //! line 3205) follows the contract of investing activity.
@@ -70,6 +70,7 @@ mod meta;
 pub(crate) mod min_base;
 pub mod non_business;
 pub(crate) mod posting;
+mod sale;
 mod validate;
 
 pub mod print {
@@ -87,24 +88,30 @@ pub use meta::{
 /// minimum base of a sale and the base of the compensating liabilities of п. 198.5.
 pub(crate) use min_base::vat_floor as min_base_floor;
 
-use engine::acc;
-use engine::analytics::{CostAddress, DraftAddress};
-use engine::core_catalogs::IncomeItem;
-use engine::document::Phase;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::{CostAddress, DraftAddress};
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::core_catalogs::Unit;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Qty;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Basis, DocDraft, FieldSet, FromBasis, Kind, Operation, Remainder, Taken, TypedRow,
 };
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::supply;
 
 use super::common::{
     AssetSource, display_bound, draft_card, draft_valuation, put_contract_currency, recalc_vat_rows,
 };
 use crate::domain::accrual::Balances;
-use crate::queries::state;
-use engine::settlements::Side;
+use crate::queries::pending::balances_due;
+use module_sdk_ledger::settlements::Side;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Вибуття необоротних активів».
     pub AssetDisposal = "assets.disposal"
 );
@@ -146,7 +153,7 @@ impl DocumentType for AssetDisposal {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -159,9 +166,14 @@ impl DocumentType for AssetDisposal {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let org = doc.org;
+        let period = Period::of(doc.date);
         let kind = DisposalHeader::read_draft(&doc.header)
             // saturate(input): the value comes from a form being typed or saved; the generic check
             // on save reports a malformed field
@@ -181,18 +193,13 @@ impl DocumentType for AssetDisposal {
         for row in doc.rows_mut(table.name()) {
             let card = draft_card(ctx, row.read(f.asset)?)?;
             let b = match &card {
-                Some(card) => state::balances(ctx, &org, card, at)?,
+                Some(card) => balances_due(ctx, &org, card, (period, at))?.0,
                 None => Balances::default(),
             };
             row.write(f.cost, b.cost);
             row.write(f.accumulated, b.accumulated);
             row.write(f.residual, b.carrying_amount());
             residual_total += b.carrying_amount();
-            // «ПДВ при придбанні» and the share are derived ([`INPUT_VAT_RULE`]: пп. «г»
-            // п. 198.5 ПКУ); another choice than the share has no share, over one typed too
-            if !matches!(row.read(f.input_vat)?, Some(InputVat::CreditShare) | None) {
-                row.unset(f.credit_share);
-            }
             if !sale {
                 row.unset(f.amount);
                 row.unset(f.vat);
@@ -201,10 +208,10 @@ impl DocumentType for AssetDisposal {
         }
         let t = DisposalTotals::F;
         if sale {
-            // The account the buyer pays to is derived (`engine::cash::receiving`) an organization
-            // that is not a VAT payer charges no VAT (ПКУ ст. 180).
+            // The account the buyer pays to is derived (`module_sdk_ledger::cash::receiving`) an
+            // organization that is not a VAT payer charges no VAT (ПКУ ст. 180).
             let mut lines = doc.table_draft(table).strict()?;
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+            let rates = VatRates::on(ctx, doc.date)?;
             let (net, vat) = recalc_vat_rows(&rates, &mut lines, ctx.is_vat_payer(&org, doc.date)?);
             for (row, l) in doc.rows_mut(table.name()).iter_mut().zip(&lines) {
                 row.write_opt(f.vat, l.vat);
@@ -225,7 +232,7 @@ impl DocumentType for AssetDisposal {
             {
                 // A draft the posting refuses (no rate of the date yet) has no hryvnias.
                 let v = draft_valuation(ctx, doc, cp, contract, Side::Customer, net + vat);
-                if let Some(v) = engine::unless_refused(v)? {
+                if let Some(v) = module_sdk_ledger::unless_refused(v)? {
                     doc.totals.write(t.total_uah, v.total_uah);
                 }
             }
@@ -244,7 +251,7 @@ impl DocumentType for AssetDisposal {
     /// structure (`DocInvariants`), and withdrawal has nothing to check.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -286,7 +293,7 @@ pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
 }
 
 /// «Вибуття необоротних активів» на підставі a document of the module: the assets of
-/// its rows, each once (`engine::typed::FromBasis`).
+/// its rows, each once (`module_sdk_ledger::typed::FromBasis`).
 impl<B> FromBasis<B> for AssetDisposal
 where
     B: AssetSource + Basis<Read = DocDraft<B>>,
@@ -294,7 +301,7 @@ where
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let (org, date) = (doc.org, doc.date);
@@ -320,17 +327,14 @@ where
 /// one piece in графа 5 and графа 6, the sale price without VAT in графа 7 and графа 10, and never
 /// the goods of another supply under the contract. A row without a sale price (a liquidation, a
 /// shortage) supplies nothing.
-impl engine::vat::supply::SupplyLines for AssetDisposal {
+impl module_sdk_ledger::vat::supply::SupplyLines for AssetDisposal {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
-    ) -> Result<Vec<engine::vat::supply::SupplyLine>> {
-        use engine::vat::supply::{LineChange, SupplyLine};
+    ) -> Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        use module_sdk_ledger::vat::supply::{LineChange, SupplyLine};
         let pcs = ctx
-            .catalog_by_code(
-                engine::core_catalogs::Unit::CODE,
-                engine::core_catalogs::Unit::PCS.code(),
-            )?
+            .catalog_by_code(Unit::CODE, Unit::PCS.code())?
             .map(|u| u.id);
         let t = DisposalTables::F;
         let mut out = Vec::new();
@@ -341,16 +345,13 @@ impl engine::vat::supply::SupplyLines for AssetDisposal {
             };
             // A row of a sale bears its rate (the posting refuses one without); a row that is not
             // an object of VAT enters no tax invoice.
-            let Some(rate) = line
-                .vat_rate
-                .filter(|r| *r != engine::vat::VatRate::NotObject)
-            else {
+            let Some(rate) = line.vat_rate.filter(|r| *r != VatRate::NotObject) else {
                 continue;
             };
             let Some(card) = ctx.catalog_item_opt(&asset.id())? else {
                 continue;
             };
-            let code = engine::vat::supply::asset_code(&card)?;
+            let code = supply::asset_code(&card)?;
             let gross = match line.vat {
                 Some(vat) => amount + vat,
                 None => amount,
@@ -363,14 +364,11 @@ impl engine::vat::supply::SupplyLines for AssetDisposal {
                 code,
                 service: false,
                 unit: pcs,
-                qty: kernel::Qty::from_int(1),
+                qty: Qty::from_int(1),
                 // One asset: the price of the unit is the amount without VAT.
-                net_price: amount.unit_price(kernel::Qty::from_int(1)),
-                weight: kernel::Exact::from(gross),
+                net_price: amount.unit_price(Qty::from_int(1)),
+                weight: Exact::from(gross),
                 rate: rate.code().to_string(),
-                unit_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-                returned_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-                unit_codes_confirmed: false,
                 change: LineChange::Supply,
                 free: false,
                 date: None,
@@ -389,8 +387,8 @@ pub const RESIDUAL_ACCOUNT_RULE: &str = "assets.disposalResidualAccount";
 
 /// [`RESIDUAL_ACCOUNT_RULE`].
 pub(crate) fn derive_residual_account(
-    _ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    _ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let h = DisposalHeader::F;
     if scope
@@ -423,8 +421,8 @@ pub const INPUT_VAT_RULE: &str = "assets.disposalInputVat";
 
 /// [`INPUT_VAT_RULE`] for the field of the row of `scope`.
 pub(crate) fn derive_input_vat(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (Some(row), Some(org), Some(date)) = (scope.row, scope.org, scope.date) else {
         return Ok(None);
@@ -452,7 +450,12 @@ pub(crate) fn derive_input_vat(
     }
     compensating::derive_choice(
         ctx,
-        (&org, &card, date, scope.id.map(engine::typed::AnyDocRef)),
+        (
+            &org,
+            &card,
+            date,
+            scope.id.map(module_sdk_ledger::typed::AnyDocRef),
+        ),
         row,
         scope.field,
         (f.input_vat, f.credit_share),

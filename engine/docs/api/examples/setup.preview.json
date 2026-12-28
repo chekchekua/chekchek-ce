@@ -2,38 +2,24 @@
   "method": "setup.preview",
   "examples": [
     {
-      "name": "У т. ч. ЄСВ 0 — один рядок «Заробітна плата» на всю суму",
-      "description": "Сценарій «Майстер: залишок 471 з «у т. ч. ЄСВ» — сервер ділить на оплату відпусток і ЄСВ (20 000,00 + 4 400,00); ЄСВ 0 — один рядок; порожнє чи більше суми — помилка поля», крок 3 «У т. ч. ЄСВ 0 — один рядок «Заробітна плата» на всю суму»",
+      "name": "Без оборотів — підсумку оборотів немає",
+      "description": "Сценарій «Майстер «Нова організація» — собівартість 903 кредитом у «Оборотах з 1 січня»: попередження й результат на «Підсумку»», крок 3 «Без оборотів — підсумку оборотів немає»",
       "params": [
         {
           "name": "draft",
           "value": {
-            "organization": {
-              "name": "ТОВ «Відпустка Нуль»",
-              "edrpou": "40000006",
-              "koatuu": "8036100000",
-              "vatPayer": false,
-              "taxSystem": "GENERAL"
-            },
-            "balances": {
-              "cash": [
-                {
-                  "kind": "CASH",
-                  "amount": "24400"
-                }
-              ],
-              "accounts": [
-                {
-                  "account": "471",
-                  "cr": "24400",
-                  "esv": "0"
-                }
-              ]
-            },
             "kind": "LEGAL",
+            "organization": {
+              "name": "ТОВ «Грудневий старт»",
+              "edrpou": "40000027",
+              "vatPayer": false,
+              "taxSystem": "GENERAL",
+              "directorName": "Олена ТЕСТОВА",
+              "accountantName": "Оксана СИДОРЕНКО"
+            },
             "profile": {
               "hasInventory": false,
-              "hasEmployees": true
+              "hasEmployees": false
             },
             "accountingStartDate": "2026-12-01"
           }
@@ -42,32 +28,43 @@
       "result": {
         "name": "result",
         "value": {
-          "org": "$id8",
+          "org": "$id12",
           "documents": [
-            "$id9",
-            "$id10"
+            "$id13"
           ],
           "created": [
             {
               "kind": "catalog",
               "type": "organization",
-              "id": "$id8",
-              "name": "ТОВ «Відпустка Нуль»"
+              "id": "$id12",
+              "name": "ТОВ «Грудневий старт»"
             },
             {
               "kind": "catalog",
               "type": "cash_desk",
-              "id": "$id11",
+              "id": "$id14",
               "name": "Основна каса"
             },
             {
               "kind": "document",
-              "type": "opening_balance",
-              "id": "$id9",
-              "name": "ВЗ-000001"
+              "type": "tax_status",
+              "id": "$id13",
+              "name": "ПС-000001"
             }
           ],
           "warnings": [
+            {
+              "field": "draft.organization.koatuu",
+              "message": "Не заповнено код за КОАТУУ: без нього фінансова звітність до ДПС (форми № 1, 2, 1-м, 2-м, 1-мс, 2-мс) не пройде перевірку — поле HKOATUU у ній обов'язкове. Електронна форма ДПС досі вимагає код за КОАТУУ (9–10 цифр), хоча на бланку зазначено КАТОТТГ: укажіть код за КОАТУУ тієї самої території — населеного пункту, а в місті з районами — району міста",
+              "code": "engine.org_koatuu_missing",
+              "fix": {
+                "kind": "ACTION",
+                "target": "FIELD",
+                "object": "organization",
+                "field": "koatuu",
+                "how": "Заповніть код за КОАТУУ в картці організації"
+              }
+            },
             {
               "field": "draft.balances.preStart",
               "message": "Облік у програмі ведеться з 01.12.2026: без оборотів доходів і витрат з 01.01.2026 фінансова звітність і декларація з податку на прибуток за 2026 рік охоплять лише місяці обліку в програмі. Якщо підприємство працювало до 01.12.2026, внесіть їх на вкладці «Обороти з 1 січня» або пізніше документом «Обороти до початку обліку» (розділ «Головне»)",
@@ -80,52 +77,15 @@
               }
             }
           ],
-          "balance": {
-            "dr": "24400.00",
-            "cr": "24400.00",
-            "difference": "0.00"
-          },
+          "balance": null,
           "balanceClosedTo": null,
-          "postings": [
-            {
-              "id": "$id9",
-              "type": "opening_balance",
-              "title": "Введення залишків",
-              "number": "ВЗ-000001",
-              "date": "2026-11-30",
-              "entries": [
-                {
-                  "dr": "00",
-                  "cr": "471",
-                  "amount": "24400.00",
-                  "drSub": [],
-                  "crSub": [
-                    "Поточні (до 12 місяців після дати балансу)",
-                    "Заробітна плата"
-                  ],
-                  "content": "Введення залишків"
-                },
-                {
-                  "dr": "301",
-                  "cr": "00",
-                  "amount": "24400.00",
-                  "drSub": [
-                    "Основна каса"
-                  ],
-                  "crSub": [],
-                  "content": "Введення залишків грошових коштів"
-                }
-              ]
-            }
-          ],
+          "preStart": null,
+          "postings": [],
           "derived": []
-        },
-        "x-truncated": {
-          "/created": 1
         }
       },
       "x-source": {
-        "case": "engine-core/org-setup-vacation-reserve-esv-split",
+        "case": "app/setup-pre-start-turnover-on-the-wrong-side",
         "step": 3,
         "implicit": false
       }

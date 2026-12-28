@@ -1,0 +1,29 @@
+# The zone `mod-localtax` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/localtax/backend/src/closing/local_taxes.rs 1
+modules/localtax/backend/src/closing/mod.rs 1
+modules/localtax/backend/src/documents/water_rent_calc/calc.rs 2
+modules/localtax/backend/src/documents/water_rent_calc/mod.rs 1
+modules/localtax/backend/src/domain/land.rs 1
+modules/localtax/backend/src/domain/property.rs 1
+modules/localtax/backend/src/extensions/vehicle.rs 1
+modules/localtax/backend/src/model/catalogs/pollutant.rs 2
+modules/localtax/backend/src/model/catalogs/real_estate.rs 1
+modules/localtax/backend/src/model/catalogs/territorial_community.rs 1
+modules/localtax/backend/src/model/catalogs/water_source.rs 1
+modules/localtax/backend/src/model/objects.rs 4
+modules/localtax/backend/src/queries/calendar.rs 2
+modules/localtax/backend/src/queries/land.rs 1
+modules/localtax/backend/src/regforms/common.rs 1
+modules/localtax/backend/src/registers/localtax_settlements.rs 1
+modules/localtax/backend/src/reports/localtax_land_calc.rs 1
+modules/localtax/backend/src/reports/localtax_property_calc.rs 1
+modules/localtax/backend/src/reports/localtax_settlements.rs 1
+modules/localtax/backend/src/reports/localtax_transport_calc.rs 1
+modules/localtax/backend/src/review/mod.rs 1
+modules/localtax/backend/src/rules/rate_present.rs 1
+modules/localtax/backend/src/sections.rs 1
+modules/localtax/backend/src/usecases/calculate.rs 1
+modules/localtax/backend/src/usecases/luxury_car_list.rs 1
+modules/localtax/backend/src/usecases/tax_object_new.rs 1

@@ -36,6 +36,13 @@ class CommandPaletteDialogHarness extends Harness {
     for (final m in all(MatchTextHarness.kind)) m.marked,
   ];
 
+  /// The line under the list: why the menu does not have the selected command;
+  /// `null` if it does.
+  String? get whyHidden {
+    final line = byKey(WidgetHarness.kind, const Key('palette-why-hidden'));
+    return line.exists ? line.text : null;
+  }
+
   /// Types [text] into the query.
   Future<void> search(String text) => query.enterText(text);
 

@@ -4,11 +4,11 @@
 //! numbers give the order inside a group (`meta.sections` sorts by them), so the standard layout is
 //! kept wherever the module is registered.
 
-use engine::ModuleBuilder;
-use engine::Placement;
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{Placement, Visibility};
 
 use crate::documents::advance_report::AdvanceReportKind;
 use crate::documents::bank_payment::model::BankPayment;
@@ -20,6 +20,12 @@ use crate::documents::currency_sale::model::CurrencySale;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     let doc = |o: u32| Placement::new("cash", "documents", o);
+    // The exchange of currency is for an organization with operations in it.
+    let currency = |o: u32| {
+        doc(o).visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::HasForeignCurrency,
+        ))
+    };
     let rep = |o: u32| Placement::new("cash", "reports", o);
     for (item, placement) in [
         (ItemRef::of::<BankReceipt>(), doc(10)),
@@ -27,8 +33,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         (ItemRef::of::<CashReceipt>(), doc(30)),
         (ItemRef::of::<CashExpense>(), doc(40)),
         (ItemRef::of::<AdvanceReportKind>(), doc(50)),
-        (ItemRef::of::<CurrencyPurchase>(), doc(60)),
-        (ItemRef::of::<CurrencySale>(), doc(70)),
+        (ItemRef::of::<CurrencyPurchase>(), currency(60)),
+        (ItemRef::of::<CurrencySale>(), currency(70)),
         (ItemRef::report("cash.book"), rep(10)),
         (ItemRef::report("cash.bank_statement"), rep(20)),
     ] {
@@ -40,7 +46,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .method("cash.bankStatement.preview"),
     ));
     // The module's program settings: the search window for advance reports.
-    m.menu(Menu::processor(engine::settings::screen(
+    m.menu(Menu::processor(module_sdk_ledger::settings::screen(
         m.id(),
         "cash",
         900,
@@ -74,7 +80,7 @@ fn actions() -> [Action; 7] {
 #[cfg(test)]
 mod tests {
     use crate::CashModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module places every one of its types by itself (without the default layout of the core)
     /// and keeps its processor.

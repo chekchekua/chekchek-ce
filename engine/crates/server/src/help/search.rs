@@ -708,11 +708,16 @@ fn score_page<'a>(
 /// The phrase of the words `ws` («тимчасова непрацездатність»): each the start of a word of the
 /// text, next to each other, in their order, in any case.
 fn words_phrase(ws: &[String]) -> Option<Regex> {
+    phrase_with(ws, "[^\\p{L}\\p{N}]{1,3}")
+}
+
+/// The phrase of `ws` with `between` (a pattern) from one word to the next.
+fn phrase_with(ws: &[String], between: &str) -> Option<Regex> {
     let pattern = ws
         .iter()
         .map(|w| format!("{}[\\p{{L}}\\p{{N}}_'’ʼ]*", regex::escape(w)))
         .collect::<Vec<_>>()
-        .join("[^\\p{L}\\p{N}]{1,3}");
+        .join(between);
     // saturate: the words are escaped, so the pattern compiles; a failure only means no phrase
     Regex::new(&format!("(?i)(?:^|[^\\p{{L}}\\p{{N}}_]){pattern}")).ok()
 }
@@ -748,22 +753,23 @@ struct Ranked<'i, 'q> {
     used: Vec<Vec<&'q String>>,
 }
 
-/// Searches `query` in `part` (both when `None`): the `limit` best pages.
-pub fn search(query: &str, part: Option<Part>, limit: usize) -> Result<Found, Refusal> {
-    let words = query_words(query)?;
-    let index = index();
-    // The variants of the query: its words and, for a query that is the expansion of an
-    // abbreviation («єдиний соціальний внесок»), that abbreviation (`ЄСВ`), which matches itself or
-    // the phrase of its expansion. A page gets the score of its best variant; the response names
-    // the words of the query as they were.
-    let mut variants: Vec<Vec<String>> = vec![words.clone()];
+/// The variants of the query: its words and, for a query that is the expansion of an abbreviation
+/// («єдиний соціальний внесок»), that abbreviation (`ЄСВ`), which matches itself or the phrase of
+/// its expansion. A page gets the score of its best variant; the response names the words of the
+/// query as they were.
+fn variants_of(words: &[String], index: &Index) -> Vec<Vec<String>> {
+    let mut variants = vec![words.to_vec()];
     if let Some((key, _)) = index.synonyms.iter().find(|(_, s)| s.words == words) {
         variants.push(vec![key.clone()]);
     }
-    // The alternatives of every word: itself and, for an abbreviation, its expansion. Each is its
-    // words, the vocabulary ranges they match and, for an expansion of several words, the phrase it
-    // is searched as («тимчасова непрацездатність», not «тимчасово»).
-    let variant_groups: Vec<Vec<Vec<Alternative>>> = variants
+    variants
+}
+
+/// The alternatives of every word of each variant: itself and, for an abbreviation, its expansion.
+/// Each is its words, the vocabulary ranges they match and, for an expansion of several words, the
+/// phrase it is searched as («тимчасова непрацездатність», not «тимчасово»).
+fn alternatives_of(variants: &[Vec<String>], index: &Index) -> Vec<Vec<Vec<Alternative>>> {
+    variants
         .iter()
         .map(|searched| {
             searched
@@ -780,9 +786,13 @@ pub fn search(query: &str, part: Option<Part>, limit: usize) -> Result<Found, Re
                 })
                 .collect()
         })
-        .collect();
-    // Both steps of a chain: «ЦПХ → ЦПД», «ЦПД → цивільно-правовий договір».
-    let applied = variants
+        .collect()
+}
+
+/// The synonyms the query used, each once («ЦПХ ЦПД» names the second one once), with both steps of
+/// a chain: «ЦПХ → ЦПД», «ЦПД → цивільно-правовий договір».
+fn applied_synonyms(variants: &[Vec<String>], index: &Index) -> Vec<(String, String)> {
+    variants
         .iter()
         .flatten()
         .filter_map(|w| index.synonyms.get(w))
@@ -792,93 +802,122 @@ pub fn search(query: &str, part: Option<Part>, limit: usize) -> Result<Found, Re
         })
         .map(|s| (s.abbreviation.clone(), s.expansion.clone()))
         .fold(Vec::new(), |mut all: Vec<(String, String)>, pair| {
-            // «ЦПХ ЦПД» names the second synonym once
             if !all.contains(&pair) {
                 all.push(pair);
             }
             all
-        });
-    let mut matched: Vec<Ranked<'_, '_>> = Vec::new();
-    // A long word is matched in its other forms by its start (the two-letter ending cut off).
-    let query_phrase = (words.len() > 1)
-        .then(|| {
-            let starts: Vec<String> = words
-                .iter()
-                .map(|w| {
-                    let n = w.chars().count();
-                    if n >= FORM_LETTERS {
-                        w.chars().take(n - 2).collect()
-                    } else {
-                        w.clone()
-                    }
-                })
-                .collect();
-            words_phrase(&starts)
         })
-        .flatten();
-    for doc in index
+}
+
+/// The words of a query of several as one phrase, a function word between them allowed
+/// ([`QUERY_GAP`]). A long word is matched in its other forms by its start (the two-letter ending
+/// cut off).
+fn phrase_of(words: &[String]) -> Option<Regex> {
+    if words.len() < 2 {
+        return None;
+    }
+    let starts: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let n = w.chars().count();
+            if n >= FORM_LETTERS {
+                w.chars().take(n - 2).collect()
+            } else {
+                w.clone()
+            }
+        })
+        .collect();
+    phrase_with(&starts, &QUERY_GAP)
+}
+
+/// What may stand between two words of a query in the text: at most one function word, because
+/// [`query_words`] drops them from the query — «повернення від покупця» is searched as
+/// «повернення», «покупця» and must still find its own words in the text.
+static QUERY_GAP: LazyLock<String> = LazyLock::new(|| {
+    let function = engine::platform::api::openrpc::words::STOP_WORDS
+        .iter()
+        .map(|w| regex::escape(w))
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("[^\\p{{L}}\\p{{N}}]{{1,3}}(?:(?:{function})[^\\p{{L}}\\p{{N}}]{{1,3}})?")
+});
+
+/// The score of page `doc` for the query `words`; `None` if it does not have them. `groups` are the
+/// alternatives of `variants`, `phrase` the words together.
+fn rank<'d, 'q>(
+    doc: &'d Indexed,
+    words: &[String],
+    variants: &[Vec<String>],
+    groups: &'q [Vec<Vec<Alternative>>],
+    phrase: Option<&Regex>,
+) -> Option<Ranked<'d, 'q>> {
+    // The abbreviation of the query (`МЗП` for «мінімальна заробітна плата») stands for all its
+    // words, so its weight is multiplied by their number.
+    let best = groups
+        .iter()
+        .zip(variants)
+        .filter_map(|(groups, searched)| {
+            let (total, hits, used) = score_page(doc, groups)?;
+            // saturate: a query has a handful of words, never more than u32
+            let weight = u32::try_from(words.len() / searched.len().max(1)).unwrap_or(1);
+            Some((total.saturating_mul(weight), hits, used))
+        })
+        .max_by_key(|(total, hits, _)| (*total, *hits));
+    let (total, hits, used) = best?;
+    // The words of a multi-word query together, in any of their forms («мінімальної
+    // заробітної плати»): such a page goes before the pages that have them apart.
+    let text = doc.page.markdown();
+    let together = phrase
+        .zip(text.as_deref())
+        .is_some_and(|(p, text)| p.is_match(text));
+    let total = if together {
+        total.saturating_mul(2)
+    } else {
+        total
+    };
+    // The words together in a heading name a rule or a section («Залік авансу покупця …»
+    // for «аванс покупця»): among pages with the same score, the page that names the query
+    // goes first. It matters whether it does, not how many times: the parts of a book area
+    // hold as many rules as fit, so a count would depend on where the parts happen to split
+    //
+    // Among those, a page with a heading that begins with the words (the rule on that
+    // subject, «Повернення товару: …») goes before the count of headings with the words,
+    // for the same reason: that count depends on how many rules merely mentioning the words
+    // a part happens to hold (otherwise a part on trade with «Уцінка … без повернення
+    // товару» and an export with returns would outnumber the rule on the return of goods).
+    let outline = text
+        .as_deref()
+        .filter(|_| together)
+        .map(library::outline)
+        // saturate: with no text, or with the words apart, no heading names the query
+        .unwrap_or_default();
+    let rules = || outline.iter().filter(|o| o.heading.level >= 2);
+    let named = phrase.is_some_and(|p| rules().any(|o| p.is_match(&o.heading.text)));
+    let leads = phrase.is_some_and(|p| rules().any(|o| self::leads(p, &o.heading.text)));
+    Some(Ranked {
+        doc,
+        score: total,
+        named,
+        leads,
+        hits,
+        used,
+    })
+}
+
+/// Searches `query` in `part` (both when `None`): the `limit` best pages.
+pub fn search(query: &str, part: Option<Part>, limit: usize) -> Result<Found, Refusal> {
+    let words = query_words(query)?;
+    let index = index();
+    let variants = variants_of(&words, index);
+    let groups = alternatives_of(&variants, index);
+    let applied = applied_synonyms(&variants, index);
+    let phrase = phrase_of(&words);
+    let mut matched: Vec<Ranked<'_, '_>> = index
         .pages
         .iter()
         .filter(|d| part.is_none_or(|p| p == d.page.part))
-    {
-        // The abbreviation of the query (`МЗП` for «мінімальна заробітна плата») stands for all its
-        // words, so its weight is multiplied by their number.
-        let best = variant_groups
-            .iter()
-            .zip(&variants)
-            .filter_map(|(groups, searched)| {
-                let (total, hits, used) = score_page(doc, groups)?;
-                // saturate: a query has a handful of words, never more than u32
-                let weight = u32::try_from(words.len() / searched.len().max(1)).unwrap_or(1);
-                Some((total.saturating_mul(weight), hits, used))
-            })
-            .max_by_key(|(total, hits, _)| (*total, *hits));
-        if let Some((total, hits, used)) = best {
-            // The words of a multi-word query together, in any of their forms («мінімальної
-            // заробітної плати»): such a page goes before the pages that have them apart.
-            let text = doc.page.markdown();
-            let together = query_phrase
-                .as_ref()
-                .zip(text.as_deref())
-                .is_some_and(|(p, text)| p.is_match(text));
-            let total = if together {
-                total.saturating_mul(2)
-            } else {
-                total
-            };
-            // The words together in a heading name a rule or a section («Залік авансу покупця …»
-            // for «аванс покупця»): among pages with the same score, the page that names the query
-            // goes first. It matters whether it does, not how many times: the parts of a book area
-            // hold as many rules as fit, so a count would depend on where the parts happen to split
-            //
-            // Among those, a page with a heading that begins with the words (the rule on that
-            // subject, «Повернення товару: …») goes before the count of headings with the words,
-            // for the same reason: that count depends on how many rules merely mentioning the words
-            // a part happens to hold (otherwise a part on trade with «Уцінка … без повернення
-            // товару» and an export with returns would outnumber the rule on the return of goods).
-            let outline = text
-                .as_deref()
-                .filter(|_| together)
-                .map(library::outline)
-                // saturate: with no text, or with the words apart, no heading names the query
-                .unwrap_or_default();
-            let rules = || outline.iter().filter(|o| o.heading.level >= 2);
-            let named = query_phrase
-                .as_ref()
-                .is_some_and(|p| rules().any(|o| p.is_match(&o.heading.text)));
-            let leads = query_phrase
-                .as_ref()
-                .is_some_and(|p| rules().any(|o| self::leads(p, &o.heading.text)));
-            matched.push(Ranked {
-                doc,
-                score: total,
-                named,
-                leads,
-                hits,
-                used,
-            });
-        }
-    }
+        .filter_map(|doc| rank(doc, &words, &variants, &groups, phrase.as_ref()))
+        .collect();
     // A code joined by punctuation («ABC-Q9», `trade/advance-…`) is a phrase: its words stand
     // together in the text, in its order.
     let phrases = phrases(query);
@@ -907,7 +946,7 @@ pub fn search(query: &str, part: Option<Part>, limit: usize) -> Result<Found, Re
         .into_iter()
         .take(limit)
         .map(|r| Hit {
-            excerpts: excerpts(r.doc.page, &r.used, query_phrase.as_ref()),
+            excerpts: excerpts(r.doc.page, &r.used, phrase.as_ref()),
             page: r.doc.page,
             score: r.score,
         })
@@ -1346,6 +1385,19 @@ mod tests {
         let found = search("ЦПХ", None, 1).unwrap();
         let steps: Vec<&str> = found.synonyms.iter().map(|(a, _)| a.as_str()).collect();
         assert_eq!(steps, ["ЦПХ", "ЦПД"]);
+    }
+
+    /// A function word the query drops may stand between its words in the text: «повернення від
+    /// покупця» finds the rule named so. One function word, not another word that names something.
+    #[test]
+    fn a_query_with_a_function_word_finds_its_own_words() {
+        let words = query_words("повернення від покупця").unwrap();
+        assert_eq!(words, ["повернення", "покупця"]);
+        let phrase = phrase_of(&words).unwrap();
+        assert!(leads(&phrase, "Повернення від покупця: частина партії"));
+        assert!(leads(&phrase, "Повернення покупцеві: оплата раніше"));
+        assert!(!phrase.is_match("Повернення товару покупцем"));
+        assert!(!phrase.is_match("Повернення постачальнику і від покупця"));
     }
 
     /// The tie-break for a heading that begins with the query: of two pages with the same score

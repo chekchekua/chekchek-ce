@@ -2,31 +2,37 @@
 //! core): the fuel, the tank, the driver and the odometer of a vehicle ([`VehicleFuelData`]), their
 //! checks, and [`FuelVehicle`] — the fuel side of a card the waybill reads.
 
-use engine::core_catalogs::{ItemData, STOCK_ITEM_KINDS, VehicleData};
-use engine::extension::{Checks, Draft, ExtDecl, Extension, Of, Phase, Read, TargetField};
-use engine::kinds::{Employee, ExpenseItem, Item, Warehouse};
-use engine::meta::Condition;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, FieldEnum, FieldSet, Kind, NoTables, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::core_catalogs::{ItemData, STOCK_ITEM_KINDS, VehicleData};
+use module_sdk_ledger::extension::{
+    Checks, Draft, ExtDecl, Extension, Of, Phase, Read, TargetField,
+};
+use module_sdk_ledger::kinds::{Employee, ExpenseItem, Item, Warehouse};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    CardDraft, CatalogFields, FieldEnum, FieldSet, Kind, NoTables, Ref, TypedRow,
+};
 
 use super::warehouse::{FUEL_PLACE, FuelPlace, fuel_place_of};
 use crate::domain::norms::{Formula, Odometer};
 use crate::model::FUEL_EXPENSE;
 use crate::model::accounts::DEFAULT_EXPENSE_ACCOUNT;
+use crate::model::driver::driver_field;
 use crate::model::fields::not_group;
 use crate::model::tank::tank_owner;
 use crate::rules::notices::FuelNotice;
 use crate::usecases::{CREATE_TANK, TANK_CREATE};
 
-/// The shared catalog of vehicles (core, `engine::core_catalogs::Vehicle`).
-pub use engine::core_catalogs::{VEHICLE, Vehicle};
+/// The shared catalog of vehicles (core, `module_sdk_ledger::core_catalogs::Vehicle`).
+pub use module_sdk_ledger::core_catalogs::{VEHICLE, Vehicle};
 
 /// Kinds of fuel of a vehicle (the shared catalog of the core).
-pub use engine::core_catalogs::VEHICLE_FUEL_TYPES as FUEL_TYPES;
+pub use module_sdk_ledger::core_catalogs::VEHICLE_FUEL_TYPES as FUEL_TYPES;
 
 /// Kinds of a vehicle (the shared catalog of the core).
-pub use engine::core_catalogs::VEHICLE_TYPES;
+pub use module_sdk_ledger::core_catalogs::VEHICLE_TYPES;
 
 /// The ground the organization uses a vehicle on (`vehicle.ownership`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,6 +100,7 @@ pub struct VehicleFuelData {
     pub ownership: Option<Ownership>,
     #[field(
         label = "Типовий водій",
+        meta = driver_field,
         visible_when(Condition::field_in(Self::F.fuel_accounting, ON)),
         facet = "Подорожні листи"
     )]
@@ -168,7 +175,7 @@ impl Extension for FuelOnVehicle {
     /// Without `fuelAccounting` (a car kept only for the transport tax) nothing is checked: neither
     /// the errors of the section on saving nor its warnings when the card is shown.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,
@@ -200,7 +207,10 @@ impl Extension for FuelOnVehicle {
 }
 
 /// «Не заповнено поле …» of a field of the card.
-fn missing<T>(item: &CatalogItem, field: engine::typed::FieldId<T, impl Sized>) -> Option<String> {
+fn missing<T>(
+    item: &CatalogItem,
+    field: module_sdk_ledger::typed::FieldId<T, impl Sized>,
+) -> Option<String> {
     item.data
         .blank_at(field)
         .then(|| format!("Не заповнено поле «{}»", field.label()))
@@ -244,7 +254,7 @@ fn validate_vehicle(
     }
     if let Some(fuel) = d.fuel_item
         && let Some(it) = ctx.catalog_item_opt(&fuel.id())?
-        && engine::core_catalogs::ItemKind::of(&it)? == engine::core_catalogs::ItemKind::Service
+        && ItemKind::of(&it)? == ItemKind::Service
     {
         out.error(f.fuel_item, format!("«{}» — послуга, а не пальне", it.name));
     }
@@ -257,7 +267,7 @@ fn validate_vehicle(
 }
 
 fn vehicle_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     on: &CardDraft<Vehicle>,
     out: &mut Checks<FuelOnVehicle>,
 ) -> Result<()> {
@@ -276,7 +286,7 @@ fn vehicle_warnings(
             .map(|a| a.code().to_string())
             // saturate: a blank account of a card shows blank
             .unwrap_or_default();
-        if account != engine::acc::FUEL.code() {
+        if account != module_sdk_ledger::acc::FUEL.code() {
             out.notice(
                 Notice::new(
                     FuelNotice::VehicleFuelAccount,
@@ -318,7 +328,7 @@ pub struct FuelVehicle {
 
 impl FuelVehicle {
     /// The vehicle card `id` (`None` if there is no such card or it is not a vehicle).
-    pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Option<FuelVehicle>> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Option<FuelVehicle>> {
         let Some(item) = ctx.catalog_item_opt(id)? else {
             return Ok(None);
         };
@@ -375,10 +385,10 @@ pub fn fuel_item_part() -> String {
 /// матеріали» of the module. Nothing is derived for another account or for a car kept only for the
 /// transport tax. An item the accountant chose stays.
 pub(crate) fn derive_fuel_item(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
-    use engine::analytics::DraftAddress;
+    use module_sdk_ledger::analytics::DraftAddress;
     // saturate(input): the value comes from a form being typed or saved; the generic check on save
     // reports a malformed field
     let kept = s.get(FUEL_ACCOUNTING).and_then(serde_json::Value::as_bool) == Some(true);

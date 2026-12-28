@@ -1,10 +1,10 @@
 //! The transport tax on an organization's passenger cars from the database: the year's rate for the
 //! arithmetic of [`crate::domain::transport`].
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::domain::transport::{self, CarYear};
 use crate::model::catalogs::TerritorialCommunity;
@@ -26,7 +26,7 @@ pub fn object_of(ctx: &dyn PostingReads, year: Year) -> Result<Option<transport:
                 return Err(Error::business(format!(
                     "Норму «{}» на {} не задано: додайте її версію в «Нормах законодавства»",
                     norms::TRANSPORT_ENGINE_CC_MIN.code(),
-                    kernel::format_date_ua(jan1)
+                    module_sdk_ledger::kernel::format_date_ua(jan1)
                 )));
             };
             Some(transport::Object::EngineOver { cc })

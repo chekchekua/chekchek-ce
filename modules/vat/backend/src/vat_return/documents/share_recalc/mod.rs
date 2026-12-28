@@ -36,11 +36,12 @@
 //!
 //! Posting: the difference of every row books Дт 949 Кт 641 (ПДВ) on the document date, an increase
 //! as is, a decrease as a red storno (the document of the event books the liabilities on 641,
-//! `engine::vat::liability::direct`). «Сформувати ПН» of the month draws up an adjustment to every
-//! consolidated tax invoice of the rows (`crate::invoices::documents::generator`): the adjustment
-//! books nothing, and its decrease belongs to the return of the month of the document, not of its
-//! registration (п. 199.5, [`is_recalc_adjustment`]). The return of December shows them in lines
-//! 4.1.1–4.3.1 and the annex Д5 (`crate::vat_return::regforms::j0200126`).
+//! `module_sdk_ledger::vat::liability::direct`). «Сформувати ПН» of the month draws up an
+//! adjustment to every consolidated tax invoice of the rows
+//! (`crate::invoices::documents::generator`): the adjustment books nothing, and its decrease
+//! belongs to the return of the month of the document, not of its registration (п. 199.5,
+//! [`is_recalc_adjustment`]). The return of December shows them in lines 4.1.1–4.3.1 and the annex
+//! Д5 (`crate::vat_return::regforms::j0200126`).
 
 mod model;
 pub mod print;
@@ -49,22 +50,26 @@ pub use model::{ShareRecalcHeader, ShareRecalcRow, ShareRecalcTables, ShareRecal
 
 use std::collections::BTreeMap;
 
-use engine::ModuleBuilder;
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
-    AnyDocRef, DocDraft, DocInvariants, FieldSet, InfoRecordValue, Kind, RegisterRecord, TableId,
-    TypedRow,
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::{VatCreditCoef, Year};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocInvariants, FieldSet, InfoRecordValue, Kind, Ref, RegisterRecord,
+    TableId, TypedRow,
 };
-use kernel::{VatCreditCoef, Year};
+use rust_decimal::RoundingStrategy;
 
-use crate::domain::rows::sums_by_rate;
-use crate::invoices::documents::TAX_ADJUSTMENT;
+use crate::domain::rows::{RateSums, sums_by_rate};
+use crate::invoices::documents::generator::special_invoices_for;
+use crate::invoices::documents::numbering::serial_of;
 use crate::invoices::documents::rows::ROWS;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
+use crate::invoices::documents::{INCOMING, TAX_ADJUSTMENT};
 use crate::invoices::queries::compensating::{self as comp};
 use crate::invoices::queries::first_event::{self, SpecialKind};
 use crate::model::codes::CreditUsage;
@@ -175,17 +180,17 @@ fn charged_of_year(
 /// which the year's liabilities were charged (e.g. 10 000,00 of the credit, not the 12 000,00 of
 /// the invoice).
 fn credit_of_year(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     doc: &Document,
     year: Year,
-) -> Result<BTreeMap<String, crate::domain::rows::RateSums>> {
+) -> Result<BTreeMap<String, RateSums>> {
     use crate::registers::vat_invoices::{
         InvoiceDirection, InvoiceKind, REGISTER, VatInvoiceRecord,
     };
     let r = VatInvoiceRecord::F;
     let (from, to) = (year.first_day(), year.last_day());
-    let mut out: BTreeMap<String, crate::domain::rows::RateSums> = BTreeMap::new();
+    let mut out: BTreeMap<String, RateSums> = BTreeMap::new();
     for m in ctx.movements(
         &MovementQuery::new(REGISTER, *org)
             .recorder(doc.id)
@@ -219,15 +224,14 @@ fn credit_of_year(
 /// malformed stored volume is an error that names the field.
 pub fn prior_volumes(doc: &Document) -> Result<(Amount, Amount)> {
     let f = ShareRecalcHeader::F;
-    // saturate: a volume from before the program that was not entered is zero (see the doc above)
-    let get = |id| Ok::<_, Error>(doc.header.read(id)?.unwrap_or(Amount::ZERO));
+    let get = |id| doc.header.read_or_default(id);
     Ok((get(f.prior_taxable_volume)?, get(f.prior_total_volume)?))
 }
 
 /// The liabilities of one purchase in one of its consolidated tax invoices.
 #[derive(Clone, Copy)]
 struct Part {
-    purchase: crate::domain::rows::RateSums,
+    purchase: RateSums,
     /// `(base, VAT)` charged during the year.
     charged: (Amount, Amount),
     /// `(base, VAT)` by the actual share of the year.
@@ -235,6 +239,47 @@ struct Part {
 }
 
 impl Part {
+    /// The purchase with its charged liabilities, before the recalculation.
+    fn of(purchase: RateSums, charged: (Amount, Amount)) -> Self {
+        Part {
+            purchase,
+            charged,
+            recalc: charged,
+        }
+    }
+
+    /// Takes the part of the invoice that is left after the untaxed supplies took `used` of it, and
+    /// the same proportion of its liabilities.
+    fn without_used(self, used: Option<RateSums>) -> Self {
+        let Some(used) = used.filter(|_| self.purchase.vat.is_positive()) else {
+            return self;
+        };
+        let left_vat = self.purchase.vat - used.vat;
+        let left =
+            |a: Amount| Amount::new(a.decimal() * left_vat.decimal() / self.purchase.vat.decimal());
+        let purchase = RateSums {
+            base: self.purchase.base - used.base,
+            vat: left_vat,
+        };
+        Part::of(purchase, (left(self.charged.0), left(self.charged.1)))
+    }
+
+    /// The liabilities by the actual share of the year; without a share they stay as charged.
+    fn recalculated(mut self, share: Option<VatCreditCoef>) -> Self {
+        let Some(share) = share else {
+            return self;
+        };
+        let purchase = self.purchase;
+        let vat = comp::liability_of(purchase.vat, Some(CreditUsage::Mixed), Some(share));
+        let base = if purchase.vat.is_zero() {
+            Amount::ZERO
+        } else {
+            Amount::new(purchase.base.decimal() * vat.decimal() / purchase.vat.decimal())
+        };
+        self.recalc = (base, vat);
+        self
+    }
+
     /// The part of the exempt supplies: of the charged liabilities by the volumes `charged_kinds`,
     /// of the recalculated ones by `kinds` of the year; the purchase — as the charged liabilities,
     /// so that both tax invoices show the one share of п. 199.2.
@@ -247,7 +292,7 @@ impl Part {
             kinds
         };
         Part {
-            purchase: crate::domain::rows::RateSums { base, vat },
+            purchase: RateSums { base, vat },
             charged: charged_kinds.exempt_sums(self.charged.0, self.charged.1),
             recalc: recalc.exempt_sums(self.recalc.0, self.recalc.1),
         }
@@ -255,7 +300,7 @@ impl Part {
 
     fn minus(&self, o: &Part) -> Part {
         Part {
-            purchase: crate::domain::rows::RateSums {
+            purchase: RateSums {
                 base: self.purchase.base - o.purchase.base,
                 vat: self.purchase.vat - o.purchase.vat,
             },
@@ -268,7 +313,7 @@ impl Part {
 /// The recalculation of `year` (п. 199.4 ПКУ). `prior` holds the volumes from before the start of
 /// accounting in the program, `(taxable, total)` ([`prior_volumes`]).
 pub fn plan(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     year: Year,
     prior: (Amount, Amount),
@@ -289,11 +334,12 @@ pub fn plan(
     let used = if charged.is_empty() {
         BTreeMap::new()
     } else {
-        engine::vat::compensated::mixed_used(ctx, org, year.last_day())?
+        module_sdk_ledger::vat::compensated::mixed_used(ctx, org, year.last_day())?
     };
-    for ((incoming, rate), (charged_base, charged_vat)) in charged {
+
+    for ((incoming, rate), charged) in charged {
         let doc = ctx.document(&incoming)?;
-        let sums = if doc.doc_type == crate::invoices::documents::INCOMING {
+        let sums = if doc.doc_type == INCOMING {
             credit_of_year(ctx, org, &doc, year)?
         } else {
             sums_by_rate(doc.rows(ROWS))?
@@ -301,129 +347,30 @@ pub fn plan(
         let Some(purchase) = sums.get(&rate) else {
             continue;
         };
-        let (purchase, charged_base, charged_vat) = match used_untaxed(&doc, &rate, &used)? {
-            Some(used) if purchase.vat.is_positive() => {
-                // Takes the part of the invoice that is left, and the same proportion of its
-                // liabilities.
-                let left = |a: Amount| {
-                    Amount::new(
-                        a.decimal() * (purchase.vat - used.vat).decimal() / purchase.vat.decimal(),
-                    )
-                };
-                (
-                    crate::domain::rows::RateSums {
-                        base: purchase.base - used.base,
-                        vat: purchase.vat - used.vat,
-                    },
-                    left(charged_base),
-                    left(charged_vat),
-                )
-            }
-            Some(_) | None => (*purchase, charged_base, charged_vat),
-        };
-        let invoices = crate::invoices::documents::generator::special_invoices_for(
-            ctx,
-            org,
-            SpecialKind::PartialUse,
-            &AnyDocRef(incoming),
-        )?;
-        // Of a payer with both kinds of untaxed supplies — two consolidated tax invoices, of type
-        // 08 and of type 09 (Порядок № 1307 п. 11).
-        let (mut not_object, mut exempt) = (None, None);
-        let mut drafts = [false, false];
-        for d in invoices {
-            let of_exempt =
-                d.header.read(TaxInvoiceHeader::F.reason_type)? == Some(ReasonType::ExemptSupplies);
-            if !d.is_posted() {
-                drafts[usize::from(of_exempt)] = true;
-            } else if of_exempt {
-                exempt.get_or_insert(d);
-            } else {
-                not_object.get_or_insert(d);
-            }
-        }
-        let (recalc_base, recalc_vat) = match share {
-            Some(s) => {
-                let vat = comp::liability_of(purchase.vat, Some(CreditUsage::Mixed), Some(s));
-                let base = if purchase.vat.is_zero() {
-                    Amount::ZERO
-                } else {
-                    Amount::new(purchase.base.decimal() * vat.decimal() / purchase.vat.decimal())
-                };
-                (base, vat)
-            }
-            None => (charged_base, charged_vat),
-        };
-        let whole = Part {
-            purchase,
-            charged: (charged_base, charged_vat),
-            recalc: (recalc_base, recalc_vat),
-        };
-        let parts = match (not_object, exempt) {
-            (Some(n), Some(e)) => {
-                // The liabilities charged — by the volumes of the period of their share, the
-                // recalculated ones — by the actual volumes of the year.
-                let charged_kinds = comp::untaxed_kinds(ctx, org, doc.date)?;
-                let part = whole.exempt(&charged_kinds, &kinds);
-                vec![(n, whole.minus(&part)), (e, part)]
-            }
-            (Some(d), None) if !drafts[1] => vec![(d, whole)],
-            (None, Some(d)) if !drafts[0] => vec![(d, whole)],
-            // None, or the second of the two is not posted yet.
-            (None, _) | (_, None) => {
-                problems.push(format!(
-                    "{} від {}: зведену податкову накладну за ст. 199 ПКУ (тип 08 чи 09, код 2) не складено або не проведено — сформуйте ПН за {}",
-                    credit_document_label(&doc)?,
-                    ua_date(doc.date),
-                    Period::of(doc.date).label_ua()
-                ));
-                continue;
-            }
+        let whole = Part::of(*purchase, charged)
+            .without_used(used_untaxed(&doc, &rate, &used)?)
+            .recalculated(share);
+        let Some(parts) =
+            CoveredBy::load(ctx, org, AnyDocRef(incoming))?.parts(ctx, org, &doc, whole, &kinds)?
+        else {
+            problems.push(format!(
+                "{} від {}: зведену податкову накладну за ст. 199 ПКУ (тип 08 чи 09, код 2) не складено або не проведено — сформуйте ПН за {}",
+                credit_document_label(&doc)?,
+                ua_date(doc.date),
+                Period::of(doc.date).label_ua()
+            ));
+            continue;
         };
         for (invoice, part) in parts {
-            let key = (invoice.date, invoice.id, rate.clone());
-            let row = rows.entry(key).or_insert_with(|| PlanRow {
-                tax_invoice: invoice.id,
-                invoice_date: invoice.date,
-                invoice_number: crate::invoices::documents::numbering::serial_of(&invoice)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| invoice.number.clone()),
-                rate: rate.clone(),
-                purchase_base: Amount::ZERO,
-                purchase_vat: Amount::ZERO,
-                applied_share: VatCreditCoef::ZERO,
-                charged_base: Amount::ZERO,
-                charged_vat: Amount::ZERO,
-                recalc_base: Amount::ZERO,
-                recalc_vat: Amount::ZERO,
-                purchases: Vec::new(),
-            });
-            row.purchase_base += part.purchase.base;
-            row.purchase_vat += part.purchase.vat;
-            row.charged_base += part.charged.0;
-            row.charged_vat += part.charged.1;
-            row.recalc_base += part.recalc.0;
-            row.recalc_vat += part.recalc.1;
-            row.purchases.push(PurchaseDelta {
-                credit_document: incoming,
-                base_delta: part.recalc.0 - part.charged.0,
-                vat_delta: part.recalc.1 - part.charged.1,
-            });
+            rows.entry((invoice.date, invoice.id, rate.clone()))
+                .or_insert_with(|| PlanRow::blank(&invoice, &rate))
+                .add(incoming, &part);
         }
     }
+
     let mut rows: Vec<PlanRow> = rows.into_values().collect();
-    for r in rows.iter_mut() {
-        // The share the liabilities were charged at: 100 − charged / VAT × 100 (the share used by
-        // the documents of the invoice, all of them from the year: п. 199.2 / 199.3).
-        r.applied_share = if r.purchase_vat.is_positive() {
-            let applied = (Decimal::from(100)
-                - r.charged_vat.decimal() * Decimal::from(100) / r.purchase_vat.decimal())
-            .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-            // The compensating liabilities of ст. 199 are within the VAT of the purchase.
-            VatCreditCoef::new(applied.normalize()).map_err(|e| Error::business(e.to_string()))?
-        } else {
-            VatCreditCoef::HUNDRED
-        };
+    for r in &mut rows {
+        r.applied_share = applied_share(r.charged_vat, r.purchase_vat)?;
     }
     Ok(Plan {
         year,
@@ -435,23 +382,131 @@ pub fn plan(
     })
 }
 
+/// The posted consolidated tax invoices of ст. 199 ПКУ on a purchase. Of a payer with both kinds of
+/// untaxed supplies there are two, of type 08 and of type 09 (Порядок № 1307 п. 11).
+#[derive(Default)]
+struct CoveredBy {
+    not_object: Option<Document>,
+    exempt: Option<Document>,
+    /// An invoice of the type is drawn up and not posted yet.
+    not_object_draft: bool,
+    exempt_draft: bool,
+}
+
+impl CoveredBy {
+    fn load(
+        ctx: &dyn module_sdk_ledger::PostingReads,
+        org: &Id,
+        incoming: AnyDocRef,
+    ) -> Result<Self> {
+        let mut out = CoveredBy::default();
+        for d in special_invoices_for(ctx, org, SpecialKind::PartialUse, &incoming)? {
+            let reason = d.header.read(TaxInvoiceHeader::F.reason_type)?;
+            let (posted, draft) = if reason == Some(ReasonType::ExemptSupplies) {
+                (&mut out.exempt, &mut out.exempt_draft)
+            } else {
+                (&mut out.not_object, &mut out.not_object_draft)
+            };
+            if d.is_posted() {
+                posted.get_or_insert(d);
+            } else {
+                *draft = true;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The liabilities of the purchase `doc` by the tax invoice they are in. `None` when no invoice
+    /// is posted, or the second of the two is not posted yet.
+    fn parts(
+        self,
+        ctx: &dyn module_sdk_ledger::PostingReads,
+        org: &Id,
+        doc: &Document,
+        whole: Part,
+        kinds: &comp::UntaxedKinds,
+    ) -> Result<Option<Vec<(Document, Part)>>> {
+        Ok(match (self.not_object, self.exempt) {
+            (Some(not_object), Some(exempt)) => {
+                // The liabilities charged — by the volumes of the period of their share, the
+                // recalculated ones — by the actual volumes of the year.
+                let charged_kinds = comp::untaxed_kinds(ctx, org, doc.date)?;
+                let part = whole.exempt(&charged_kinds, kinds);
+                Some(vec![(not_object, whole.minus(&part)), (exempt, part)])
+            }
+            (Some(invoice), None) if !self.exempt_draft => Some(vec![(invoice, whole)]),
+            (None, Some(invoice)) if !self.not_object_draft => Some(vec![(invoice, whole)]),
+            (None, _) | (_, None) => None,
+        })
+    }
+}
+
+impl PlanRow {
+    fn blank(invoice: &Document, rate: &str) -> Self {
+        PlanRow {
+            tax_invoice: invoice.id,
+            invoice_date: invoice.date,
+            invoice_number: match serial_of(invoice) {
+                Some(serial) => serial.to_string(),
+                None => invoice.number.clone(),
+            },
+            rate: rate.to_string(),
+            purchase_base: Amount::ZERO,
+            purchase_vat: Amount::ZERO,
+            applied_share: VatCreditCoef::ZERO,
+            charged_base: Amount::ZERO,
+            charged_vat: Amount::ZERO,
+            recalc_base: Amount::ZERO,
+            recalc_vat: Amount::ZERO,
+            purchases: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, credit_document: Id, part: &Part) {
+        self.purchase_base += part.purchase.base;
+        self.purchase_vat += part.purchase.vat;
+        self.charged_base += part.charged.0;
+        self.charged_vat += part.charged.1;
+        self.recalc_base += part.recalc.0;
+        self.recalc_vat += part.recalc.1;
+        self.purchases.push(PurchaseDelta {
+            credit_document,
+            base_delta: part.recalc.0 - part.charged.0,
+            vat_delta: part.recalc.1 - part.charged.1,
+        });
+    }
+}
+
+/// The share the liabilities were charged at: 100 − charged / VAT × 100 (the share used by the
+/// documents of the invoice, all of them from the year: п. 199.2 / 199.3).
+fn applied_share(charged_vat: Amount, purchase_vat: Amount) -> Result<VatCreditCoef> {
+    if !purchase_vat.is_positive() {
+        return Ok(VatCreditCoef::HUNDRED);
+    }
+    let hundred = Decimal::from(100);
+    let applied = (hundred - charged_vat.decimal() * hundred / purchase_vat.decimal())
+        .round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    // The compensating liabilities of ст. 199 are within the VAT of the purchase.
+    VatCreditCoef::new(applied.normalize()).map_err(|e| Error::business(e.to_string()))
+}
+
 /// The part of the incoming tax invoice `doc` at `rate` (`(base, VAT)`) whose goods the year's
-/// untaxed supplies took (`used`, per invoice and item) (`engine::vat::compensated`). Those
-/// supplies charged the п. 198.5 ПКУ liabilities on the rest of the credit when they were made, so
-/// the annual п. 199.4 recalculation no longer counts these goods (a provisional decision): of
-/// 1 000 pieces + VAT 6 000,00 with 500 sold exempt, the recalculation takes 3 000,00 and the
-/// 1 200,00 charged on them. The goods are taken from the item's rows in their order; `None` if
-/// nothing is taken.
+/// untaxed supplies took (`used`, per invoice and item) (`module_sdk_ledger::vat::compensated`).
+/// Those supplies charged the п. 198.5 ПКУ liabilities on the rest of the credit when they were
+/// made, so the annual п. 199.4 recalculation no longer counts these goods (a provisional
+/// decision): of 1 000 pieces + VAT 6 000,00 with 500 sold exempt, the recalculation takes 3 000,00
+/// and the 1 200,00 charged on them. The goods are taken from the item's rows in their order;
+/// `None` if nothing is taken.
 fn used_untaxed(
     doc: &Document,
     rate: &str,
-    used: &BTreeMap<(Id, Id), Qty>,
-) -> Result<Option<crate::domain::rows::RateSums>> {
+    used: &BTreeMap<(Id, Ref<Item>), Qty>,
+) -> Result<Option<RateSums>> {
     use crate::invoices::documents::rows::{InvoiceRow, row_qty};
-    let mut left: BTreeMap<Id, Qty> = BTreeMap::new();
-    let mut out = crate::domain::rows::RateSums::default();
+    let mut left: BTreeMap<Ref<Item>, Qty> = BTreeMap::new();
+    let mut out = RateSums::default();
     for row in doc.rows(ROWS) {
-        let Some(item) = row.read(InvoiceRow::F.item)?.map(|r| r.id()) else {
+        let Some(item) = row.read(InvoiceRow::F.item)? else {
             continue;
         };
         let qty = Qty::new(row_qty(row)?.value());
@@ -484,14 +539,10 @@ fn used_untaxed(
 /// ПН-000003».
 fn credit_document_label(doc: &Document) -> Result<String> {
     Ok(if doc.doc_type == crate::invoices::documents::INCOMING {
-        let number = doc
-            .header
-            .read(
-                crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader::F
-                    .supplier_number,
-            )?
-            // saturate: an invoice without the supplier's number names none
-            .unwrap_or_default();
+        let number = doc.header.read_or_default(
+            crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader::F
+                .supplier_number,
+        )?;
         format!("Вхідна ПН № {number}")
     } else {
         format!("ПН типу 14 {}", doc.number)
@@ -535,10 +586,8 @@ pub fn unmarked_of_year(
     let vat = docs
         .iter()
         .map(|d| {
-            Ok(d.totals
-                .read(crate::invoices::documents::rows::InvoiceTotals::F.vat)?
-                // saturate: a blank VAT of a document is zero, as its form shows it
-                .unwrap_or(Amount::ZERO))
+            d.totals
+                .read_or_default(crate::invoices::documents::rows::InvoiceTotals::F.vat)
         })
         .sum::<Result<Amount>>()?;
     Ok((docs, vat))
@@ -550,7 +599,7 @@ pub fn unmarked_of_year(
 /// distribute it by itself. `None` if every purchase has its use or the year has no untaxed
 /// supplies.
 fn unmarked_note(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     year: Year,
     share: Option<VatCreditCoef>,
@@ -592,7 +641,7 @@ fn ua_percent(p: Decimal) -> String {
 }
 
 /// The start of accounting in the program if it falls in `year` after 1 January, so the database
-/// lacks months of that year (`engine::closing::accounting_start`).
+/// lacks months of that year (`module_sdk_ledger::closing::accounting_start`).
 fn incomplete_year(ctx: &dyn PostingReads, org: &Id, year: Year) -> Result<Option<Date>> {
     let january = year.first_day();
     Ok(comp::accounting_start(ctx, org)?.filter(|s| *s > january && year.contains(*s)))
@@ -602,7 +651,10 @@ fn incomplete_year(ctx: &dyn PostingReads, org: &Id, year: Year) -> Result<Optio
 /// [`SHARE_RECALC`]). Such an adjustment posts nothing, because the recalculation already posted
 /// the difference, and its decrease belongs to the return for the month of its date, the last
 /// period of the year (п. 199.5 ПКУ), not to the month of its registration.
-pub fn is_recalc_adjustment(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn is_recalc_adjustment(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<bool> {
     if doc.doc_type != TAX_ADJUSTMENT {
         return Ok(false);
     }
@@ -666,7 +718,7 @@ pub fn change_of(ctx: &dyn PostingReads, doc: &Document, to: Date) -> Result<Amo
 
 /// The adjustments drawn up for a recalculation (not deleted), in date order.
 pub fn adjustments_of(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     recalc: &AnyDocRef,
 ) -> Result<Vec<Document>> {
@@ -760,7 +812,7 @@ fn fill_from_plan(doc: &mut Document, p: &Plan) -> Result<()> {
         .iter()
         .map(|r| {
             Ok(ShareRecalcRow {
-                tax_invoice: Some(engine::typed::Link::new(r.tax_invoice)),
+                tax_invoice: Some(module_sdk_ledger::typed::Link::new(r.tax_invoice)),
                 vat_rate: Some(r.rate.clone()),
                 purchase_base: r.purchase_base,
                 purchase_vat: r.purchase_vat,
@@ -782,9 +834,9 @@ fn fill_from_plan(doc: &mut Document, p: &Plan) -> Result<()> {
 
 /// Sets a header field to the stored form of `value`. The field is always written, as the save
 /// writes its figures.
-fn set<T: engine::typed::FieldValue>(
+fn set<T: module_sdk_ledger::typed::FieldValue>(
     row: &mut Row,
-    field: engine::typed::FieldId<T, impl Sized>,
+    field: module_sdk_ledger::typed::FieldId<T, impl Sized>,
     value: T,
 ) {
     crate::invoices::documents::rows::set(row, field, value);
@@ -832,10 +884,10 @@ impl DocumentType for ShareRecalculation {
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         let mut set = MovementSet::new();
         let item = ctx.catalog_by_code(
-            <engine::kinds::ExpenseItem as Kind>::CODE,
+            <module_sdk_ledger::kinds::ExpenseItem as Kind>::CODE,
             comp::EXPENSE_ITEM,
         )?;
-        let tax = engine::vat::liability::vat_tax_id(ctx)?;
+        let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
         let h = ShareRecalcHeader::read(&doc.header)?;
         let percent = |s: Option<VatCreditCoef>| {
             s.map(|s| s.to_string().replace('.', ","))
@@ -852,12 +904,14 @@ impl DocumentType for ShareRecalculation {
                 None => String::new(),
             };
             let entry = acc::entry(
-                acc::OTHER_OPERATING_EXPENSE_ITEMS
-                    .with(item.as_ref().map(|i| engine::typed::Ref::new(i.id))),
+                acc::OTHER_OPERATING_EXPENSE_ITEMS.with(
+                    item.as_ref()
+                        .map(|i| module_sdk_ledger::typed::Ref::new(i.id)),
+                ),
                 acc::TAX_LIABILITIES.with((
                     None,
                     None,
-                    engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
+                    module_sdk_ledger::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
                 )),
                 r.vat_delta,
             )
@@ -868,7 +922,10 @@ impl DocumentType for ShareRecalculation {
             ));
             // Кт 641 (ПДВ) by the document itself; a decrease is a red storno, so that
             // the turnover of 641 against 949 is the liability of the return (line 4.1.1)
-            set.entry(engine::vat::liability::direct(entry, tax.as_deref()));
+            set.entry(module_sdk_ledger::vat::liability::direct(
+                entry,
+                tax.as_deref(),
+            ));
         }
         // The credit left of the year's purchases changes with it (the register's documentation).
         let record = ActualShareRecord {
@@ -1025,7 +1082,7 @@ pub struct D5 {
     /// Table 2: the recalculation adjustments (in the December return).
     pub recalc: Vec<D5Row>,
     /// Remarks for the return (the recalculation is not made or its adjustments are missing).
-    pub notes: Vec<engine::notice::Notice>,
+    pub notes: Vec<module_sdk_ledger::notice::Notice>,
 }
 
 impl D5 {
@@ -1092,7 +1149,7 @@ pub fn d5_of(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Option<
         let u = u + (prior.1 - prior.0).max_of(Amount::ZERO);
         d5.current_year = share_row(t, u);
         if recalcs.is_empty() {
-            d5.notes.push(engine::notice::Notice::new(crate::rules::VatReturnNotice::ShareRecalcMissing, format!(
+            d5.notes.push(module_sdk_ledger::notice::Notice::new(crate::rules::VatReturnNotice::ShareRecalcMissing, format!(
                 "У {year} році є вхідні ПН з використанням «Частково в оподатковуваних операціях» (ст. 199 ПКУ): проведіть «Річний перерахунок частки ПДВ (п. 199.4)» датою 31.12.{year} і сформуйте ПН за грудень — результат перерахунку відображається в декларації за грудень (п. 199.4, 199.5 ПКУ; таблиця 2 додатка 5)"
             )));
         }
@@ -1122,7 +1179,7 @@ pub fn d5_of(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Option<
             .flatten()
             .collect::<std::collections::BTreeSet<Id>>();
         if expected.difference(&covered).next().is_some() {
-            d5.notes.push(engine::notice::Notice::new(crate::rules::VatNotice::ShareAdjustmentsPending, format!(
+            d5.notes.push(module_sdk_ledger::notice::Notice::new(crate::rules::VatNotice::ShareAdjustmentsPending, format!(
                 "Перерахунок частки {} від {}: розрахунки коригування до зведених ПН складено не всі — «Сформувати ПН» за {} складе решту; без них р. 4.1.1–4.3.1 і таблиця 2 додатка 5 неповні",
                 recalc.number,
                 ua_date(recalc.date),
@@ -1168,15 +1225,16 @@ pub fn d5_of(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Option<
     })
 }
 
-/// The recalculation's invariants on its structure (`engine::typed::DocInvariants`): dated in
-/// December (п. 199.4, 199.5 ПКУ), a VAT payer, one recalculation per year, the volumes from before
-/// the start of accounting, purchases with partial use and the year's supplies to recalculate by.
+/// The recalculation's invariants on its structure (`module_sdk_ledger::typed::DocInvariants`):
+/// dated in December (п. 199.4, 199.5 ПКУ), a VAT payer, one recalculation per year, the volumes
+/// from before the start of accounting, purchases with partial use and the year's supplies to
+/// recalculate by.
 impl DocInvariants for ShareRecalculation {
     type Reading = DocDraft<ShareRecalculation>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         _errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (org, date) = (&doc.doc.org, doc.doc.date);

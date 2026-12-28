@@ -2,15 +2,15 @@
   "method": "payroll.salaryPayment.fill",
   "examples": [
     {
-      "name": "Друге «Заповнити» — лише Петренко",
-      "description": "Сценарій ««Заповнити» виплату за жовтень (до початку обліку) — борг 661 зі вступних залишків: 54 000,00 і 49 500,00; після виплати першому — лише другий», крок 4 «Друге «Заповнити» — лише Петренко»",
+      "name": "«Заповнити» від 16.10 — лише розрахунок Бойка",
+      "description": "Сценарій ««Заповнити» виплату до нарахування місяця: перша половина, відпускні й розрахунок під час звільнення — 20 838,52 на 15.10 і 5 569,32 на 16.10; після нарахування — залишок 5 390,00», крок 9 ««Заповнити» від 16.10 — лише розрахунок Бойка»",
       "params": [
         {
           "name": "doc",
           "value": {
             "type": "payroll.salary_payment",
             "org": "$org",
-            "date": "2026-11-12",
+            "date": "2026-10-16",
             "header": {
               "period": "2026-10",
               "method": "BANK",
@@ -22,11 +22,11 @@
       "result": {
         "name": "result",
         "value": {
-          "id": "$id6",
+          "id": "$final",
           "type": "payroll.salary_payment",
           "org": "$org",
           "number": "",
-          "date": "2026-11-12",
+          "date": "2026-10-16",
           "seq": 0,
           "status": "DRAFT",
           "deletionMark": false,
@@ -43,15 +43,15 @@
           "tables": {
             "payments": [
               {
-                "employee": "$b",
+                "employee": "$boiko",
                 "account": "661",
-                "amount": "49500.00",
+                "amount": "5569.32",
                 "rowOrigin": {
-                  "key": "$b|661|",
+                  "key": "$boiko|661|",
                   "rule": "payroll.payment_due",
-                  "stamp": "7f373d79a7955650"
+                  "stamp": "0123456789abcdef"
                 },
-                "employee$": "Петренко Олег Васильович",
+                "employee$": "Бойко Семен Петрович",
                 "account$": "Заробітна плата (661)",
                 "employee$role": "EMPLOYEE",
                 "employee$role$": "Працівник"
@@ -59,7 +59,7 @@
             ]
           },
           "totals": {
-            "total": "49500.00"
+            "total": "5569.32"
           },
           "parties": [
             {
@@ -70,8 +70,8 @@
               "role$": "Працівник",
               "side": null,
               "settles": false,
-              "id": "$b",
-              "name": "Петренко Олег Васильович"
+              "id": "$boiko",
+              "name": "Бойко Семен Петрович"
             }
           ],
           "typeLabel": "Виплата зарплати",
@@ -105,8 +105,8 @@
         }
       },
       "x-source": {
-        "case": "payroll/settlements/payment-fill-opening-salary-before-start",
-        "step": 4,
+        "case": "payroll/settlements/payment-fill-separate-accruals-before-payroll",
+        "step": 9,
         "implicit": false
       }
     }

@@ -21,7 +21,7 @@ import 'place_slots.dart';
 
 export 'place_slots.dart';
 
-/// One of the two places: its slot, its name in widget keys (`place-<name>-…`)
+/// One of the places: its slot, its name in widget keys (`place-<name>-…`)
 /// and its keyboard shortcut.
 final class Place<C extends Object> {
   const Place._(this.slot, this.name, this.key);
@@ -39,6 +39,13 @@ final class Place<C extends Object> {
 
   /// Beside «Провести» ([postPlace], Alt+Enter).
   static const post = Place<PostPlace>._(postPlace, 'post', PlaceKeys.post);
+
+  /// In a report builder ([reportBuildPlace], Alt+Enter).
+  static const reportBuild = Place<ReportBuildPlace>._(
+    reportBuildPlace,
+    'build',
+    PlaceKeys.reportBuild,
+  );
 
   /// The id of the action [id] of a module as an action of the host and the
   /// key of its button: `place-<name>-<id>`.
@@ -76,6 +83,7 @@ final class Place<C extends Object> {
             run: () => _run(a, context, ref, read),
           ),
           a.mark,
+          a.examples,
         ),
       );
     }
@@ -144,10 +152,13 @@ final class Place<C extends Object> {
 /// An action of a module at a place: the action of the form's host and the
 /// face of its button.
 final class PlaceButton {
-  const PlaceButton._(this.action, this.mark);
+  const PlaceButton._(this.action, this.mark, this.examples);
 
   final AppAction action;
   final ShellMark? mark;
+
+  /// [PlaceAction.examples].
+  final List<String> examples;
 
   String get id => action.id;
 }

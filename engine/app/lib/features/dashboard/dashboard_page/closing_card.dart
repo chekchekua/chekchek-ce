@@ -48,8 +48,7 @@ class DashboardClosingCard extends ConsumerWidget {
           final last = s.lastClosed;
           final attention = [
             for (final m in s.months)
-              if (m.status == ClosingMonthStatus.needsReclose || m.hasErrors)
-                m.period,
+              if (m.needsReclose || m.hasErrors) m.period,
           ];
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,

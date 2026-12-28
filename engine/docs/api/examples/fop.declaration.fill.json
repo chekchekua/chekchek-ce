@@ -39,6 +39,7 @@
             "form": "F0103309",
             "termination": false,
             "toGeneral": false,
+            "toGeneralComputed": false,
             "payable": "5000.00",
             "militaryLevy": "1000.00",
             "submitBy": "2026-05-11",
@@ -78,7 +79,8 @@
                 "manual": false
               }
             ],
-            "esvAnnex": []
+            "esvAnnex": [],
+            "advances": []
           },
           "totals": {
             "total": "5000.00"

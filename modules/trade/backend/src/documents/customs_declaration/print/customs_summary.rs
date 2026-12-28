@@ -11,14 +11,17 @@
 //! the totals of customs payments in words; the postings; and the signatures of the director and
 //! the chief accountant (Art. 9 of Law 996-XIV). Landscape A4.
 
-use engine::core_catalogs::VAT_RATES;
-use engine::prelude::*;
-use kernel::{Currency, FxRate};
-use print::data::{self, Col, Table};
-use print::generic::{entries_table, responsible_signatures};
-use print::{format, words};
+use module_sdk_ledger::core_catalogs::VAT_RATES;
+use module_sdk_ledger::kernel::{Currency, FxRate, Rate};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::generic::{entries_table, responsible_signatures};
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
-use engine::typed::{Currencies, FieldSet, TypedRow};
+use module_sdk_ledger::typed::{Currencies, FieldSet, TypedRow};
 
 use super::super::model::{CustomsDeclarationHeader, CustomsDeclarationTables};
 use crate::documents::codes::CUSTOMS_DECLARATION;
@@ -83,31 +86,13 @@ impl PrintForm for CustomsSummary {
             None => UAH.to_string(),
         };
         let foreign = currency != UAH;
-        // The rate of the contract currency, a positive one: the declaration shows it only for a
-        // foreign currency.
+        // The declaration shows the rate only for a foreign currency.
         let rate = match h.rate {
-            Some(r) if foreign => Some(
-                FxRate::parse(
-                    Currency::parse(&currency).map_err(|e| Error::validation(e.to_string()))?,
-                    &r.to_string(),
-                    None,
-                )
-                .map_err(|e| Error::validation(e.to_string()))?,
-            ),
-            _ => None,
+            Some(rate) if foreign => format::rate(contract_rate(&currency, &rate.to_string())?),
+            _ => String::new(),
         };
         let (supplier, import_contract) = match &receipt {
-            Some(r) => (
-                match r.header.read(PurchaseReceiptHeader::F.counterparty)? {
-                    Some(cp) => ctx.catalog_item(&cp.id())?.name,
-                    None => String::new(),
-                },
-                crate::print::common::contract_text(
-                    ctx,
-                    r,
-                    PurchaseReceiptHeader::F.contract.name(),
-                )?,
-            ),
+            Some(receipt) => supplier_of(ctx, receipt)?,
             None => (String::new(), String::new()),
         };
         let customs = match h.counterparty {
@@ -115,84 +100,7 @@ impl PrintForm for CustomsSummary {
             None => String::new(),
         };
 
-        let cur = currency_short(&currency);
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Товар", 1),
-            Col::center("Од. вим."),
-            Col::number("Кількість"),
-            Col::number(&format!("Фактурна вартість, {cur}")),
-            Col::number("Витрати до митної вартості, грн"),
-            Col::number("Митна вартість, грн"),
-            Col::number("Ставка мита, %"),
-            Col::number("Ввізне мито, грн"),
-            Col::number("Акцизний податок, грн"),
-            Col::number("База оподаткування ПДВ, грн"),
-            Col::center("Ставка ПДВ"),
-            Col::number("ПДВ, грн"),
-        ])
-        .size(75)
-        .numbers();
-        let mut s = CustomsSums::default();
-        let rows = doc
-            .table_draft_in(CustomsDeclarationTables::F.goods, &Currencies::of(ctx))
-            .strict()?;
-        // saturate: a blank amount of a row prints zero, as the form shows it
-        let z = |a: Option<Amount>| a.unwrap_or(Amount::ZERO);
-        for (i, row) in rows.iter().enumerate() {
-            let (name, unit) = item_name_unit(ctx, row.item.map(|r| r.id()))?;
-            let invoice = z(row.invoice_value.map(|a| a.amount()));
-            let additions = z(row.additions);
-            let customs_value = z(row.customs_value);
-            let duty = z(row.duty);
-            let excise = z(row.excise);
-            let base = z(row.vat_base);
-            let vat = z(row.vat);
-            s.invoice += invoice;
-            s.additions += additions;
-            s.customs_value += customs_value;
-            s.duty += duty;
-            s.excise += excise;
-            s.base += base;
-            s.vat += vat;
-            table.row(vec![
-                (i + 1).to_string(),
-                name,
-                unit,
-                // saturate: a row without a quantity prints zero
-                format::qty(row.qty.unwrap_or(Qty::ZERO)),
-                format::amount(invoice),
-                format::amount_or_blank(additions),
-                format::amount(customs_value),
-                row.duty_rate
-                    .map(|r| format::decimal(r.value(), 0, 2))
-                    // saturate: a row without a duty rate prints blank
-                    .unwrap_or_default(),
-                format::amount_or_blank(duty),
-                format::amount_or_blank(excise),
-                format::amount(base),
-                // saturate: a row without a rate prints none
-                vat_rate_text(row.vat_rate.map_or("", |r| r.code())),
-                format::amount_or_blank(vat),
-            ]);
-        }
-        table.bold_row(vec![
-            String::new(),
-            "Разом".into(),
-            String::new(),
-            String::new(),
-            format::amount(s.invoice),
-            format::amount_or_blank(s.additions),
-            format::amount(s.customs_value),
-            String::new(),
-            format::amount_or_blank(s.duty),
-            format::amount_or_blank(s.excise),
-            format::amount(s.base),
-            String::new(),
-            format::amount_or_blank(s.vat),
-        ]);
-        table.fit_width(data::LANDSCAPE_WIDTH_MM);
-
+        let (table, s) = goods_table(ctx, doc, currency_short(&currency))?;
         let payments = s.duty + s.excise + s.vat;
         let entries = ctx.document_entries(doc)?;
         let (entries_json, _) = entries_table(&entries);
@@ -217,10 +125,7 @@ impl PrintForm for CustomsSummary {
                 .join("; "),
             "warehouse": warehouse_of(ctx, doc)?.0,
             "currency": if foreign { currency.clone() } else { String::new() },
-            "rate": match rate {
-                Some(r) => format::rate(r.rate()),
-                None => String::new(),
-            },
+            "rate": rate,
             // saturate: a draft without the account of the payments prints none
             "account": h.customs_account.map(|a| a.code().to_string()).unwrap_or_default(),
             "lines": table.to_json(),
@@ -243,4 +148,104 @@ impl PrintForm for CustomsSummary {
             data::document_file_name(title, doc),
         ))
     }
+}
+
+/// The rate of the contract currency, a positive one.
+fn contract_rate(currency: &str, rate: &str) -> Result<Rate> {
+    let currency = Currency::parse(currency).map_err(|e| Error::validation(e.to_string()))?;
+    let rate = FxRate::parse(currency, rate, None).map_err(|e| Error::validation(e.to_string()))?;
+    Ok(rate.rate())
+}
+
+/// The supplier of the import receipt and its contract.
+fn supplier_of(ctx: &PrintCtx<'_>, receipt: &Document) -> Result<(String, String)> {
+    let f = PurchaseReceiptHeader::F;
+    let supplier = match receipt.header.read(f.counterparty)? {
+        Some(cp) => ctx.catalog_item(&cp.id())?.name,
+        None => String::new(),
+    };
+    let contract = crate::print::common::contract_text(ctx, receipt, f.contract.name())?;
+    Ok((supplier, contract))
+}
+
+/// The goods of the declaration with their totals in the last row; `cur` is the currency of the
+/// invoice value.
+fn goods_table(ctx: &PrintCtx<'_>, doc: &Document, cur: &str) -> Result<(Table, CustomsSums)> {
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text("Товар", 1),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number(&format!("Фактурна вартість, {cur}")),
+        Col::number("Витрати до митної вартості, грн"),
+        Col::number("Митна вартість, грн"),
+        Col::number("Ставка мита, %"),
+        Col::number("Ввізне мито, грн"),
+        Col::number("Акцизний податок, грн"),
+        Col::number("База оподаткування ПДВ, грн"),
+        Col::center("Ставка ПДВ"),
+        Col::number("ПДВ, грн"),
+    ])
+    .size(75)
+    .numbers();
+    let mut s = CustomsSums::default();
+    let rows = doc
+        .table_draft_in(CustomsDeclarationTables::F.goods, &Currencies::of(ctx))
+        .strict()?;
+    // saturate: a blank amount of a row prints zero, as the form shows it
+    let z = |a: Option<Amount>| a.unwrap_or(Amount::ZERO);
+    for (i, row) in rows.iter().enumerate() {
+        let (name, unit) = item_name_unit(ctx, row.item.map(|r| r.id()))?;
+        let invoice = z(row.invoice_value.map(|a| a.amount()));
+        let additions = z(row.additions);
+        let customs_value = z(row.customs_value);
+        let duty = z(row.duty);
+        let excise = z(row.excise);
+        let base = z(row.vat_base);
+        let vat = z(row.vat);
+        s.invoice += invoice;
+        s.additions += additions;
+        s.customs_value += customs_value;
+        s.duty += duty;
+        s.excise += excise;
+        s.base += base;
+        s.vat += vat;
+        table.row(vec![
+            (i + 1).to_string(),
+            name,
+            unit,
+            // saturate: a row without a quantity prints zero
+            format::qty(row.qty.unwrap_or(Qty::ZERO)),
+            format::amount(invoice),
+            format::amount_or_blank(additions),
+            format::amount(customs_value),
+            row.duty_rate
+                .map(|r| format::decimal(r.value(), 0, 2))
+                // saturate: a row without a duty rate prints blank
+                .unwrap_or_default(),
+            format::amount_or_blank(duty),
+            format::amount_or_blank(excise),
+            format::amount(base),
+            // saturate: a row without a rate prints none
+            vat_rate_text(row.vat_rate.map_or("", |r| r.code())),
+            format::amount_or_blank(vat),
+        ]);
+    }
+    table.bold_row(vec![
+        String::new(),
+        "Разом".into(),
+        String::new(),
+        String::new(),
+        format::amount(s.invoice),
+        format::amount_or_blank(s.additions),
+        format::amount(s.customs_value),
+        String::new(),
+        format::amount_or_blank(s.duty),
+        format::amount_or_blank(s.excise),
+        format::amount(s.base),
+        String::new(),
+        format::amount_or_blank(s.vat),
+    ]);
+    table.fit_width(data::LANDSCAPE_WIDTH_MM);
+    Ok((table, s))
 }

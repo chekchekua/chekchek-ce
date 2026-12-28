@@ -17,27 +17,30 @@
 //! («Рахунок контрагента») or the one in the counterparty's catalog item. A non-resident payee with
 //! no code assigned is printed with nine zeros as the code (указівки, п. 12).
 
-use engine::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::core_catalogs::bank::BankNames;
+use module_sdk_ledger::error::FieldError;
+use module_sdk_ledger::typed::Currencies;
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::documents::bank_payment::model::{BankPaymentHeader, BankPaymentOp};
-use engine::prelude::*;
-use print::{data, format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format, words};
 
 use crate::documents::BANK_PAYMENT;
 use crate::documents::bank_payment::analytics_payee::{AnalyticsPayee, analytics_payee};
-use crate::documents::bank_payment::purpose::purpose_vat_clause;
+use crate::documents::bank_payment::purpose::{is_transfer_abroad, purpose_vat_clause};
 use crate::documents::money_common::model::BankRequisites;
 use crate::documents::money_common::shared::{MoneyShared, amount_of};
 use crate::documents::money_common::{payment_vat_treatment, vat_in_amount, vat_parts_in_amount};
 use crate::model::ops::Op;
-use crate::print::common::{bank_account, employee, expect_document, first_of};
+use crate::print::common::{account_signatures, bank_account, employee, expect_document, first_of};
 use crate::rules::notices::CashNotice;
-use engine::cash::normalize_iban;
-use engine::cash::{Holder, HolderKind};
-use engine::notice::Notice;
-use engine::vat::Treatment;
-use engine::vat::payment::RatePart;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::cash::normalize_iban;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::vat::Treatment;
+use module_sdk_ledger::vat::payment::RatePart;
 
 /// Code of the form.
 pub const PAYMENT_INSTRUCTION: &str = "cash.payment_instruction";
@@ -56,6 +59,11 @@ pub(crate) struct Side {
     pub name: String,
     pub code: String,
     pub iban: String,
+    /// The account of a nonresident at a bank of a country without IBAN, printed only on a payment
+    /// instruction in a foreign currency.
+    pub account_number: String,
+    /// The address of a nonresident, printed only on a payment instruction in a foreign currency.
+    pub address: String,
     pub bank: String,
     /// The bank's SWIFT (BIC), printed only on a payment instruction in a foreign currency
     /// ([`ForeignRequisites`]) and left out of the data of a hryvnia one.
@@ -96,7 +104,7 @@ struct InstructionData<'a> {
     amount: String,
     words: String,
     purpose: &'a str,
-    signatures: [[&'a str; 2]; 2],
+    signatures: Vec<[String; 2]>,
     /// For a currency account, the details of Положення НБУ № 216 (the data of a hryvnia
     /// instruction stay unchanged).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,14 +113,17 @@ struct InstructionData<'a> {
 
 /// A detail of the document's payment instruction (blank if not filled in). The header was checked
 /// against its structure when saved.
-fn requisite(doc: &Document, field: engine::typed::FieldId<String, impl Sized>) -> Result<String> {
+fn requisite(
+    doc: &Document,
+    field: module_sdk_ledger::typed::FieldId<String, impl Sized>,
+) -> Result<String> {
     // saturate: a detail that is not filled in prints blank
     Ok(doc.header.read(field)?.unwrap_or_default())
 }
 
 fn payee(ctx: &PrintCtx<'_>, doc: &Document, op: Option<Op>, payer: &Side) -> Result<Side> {
     // The banks of the database by МФО (the Treasury and the banks of the set `engine.banks`).
-    let banks = engine::core_catalogs::bank::BankNames::load(ctx)?;
+    let banks = BankNames::load(ctx)?;
     let bank_of_iban =
         |iban: &str| crate::documents::bank_payment::tax_payee::bank_of_iban(&banks, iban);
     let entered_iban = requisite(doc, BankRequisites::F.counterparty_iban)?;
@@ -123,6 +134,7 @@ fn payee(ctx: &PrintCtx<'_>, doc: &Document, op: Option<Op>, payer: &Side) -> Re
         if !entered.is_empty() && entered != normalize_iban(&s.iban) {
             s.bank = bank_of_iban(&entered_iban);
             s.iban = entered_iban.clone();
+            s.account_number = String::new();
             s.swift = String::new();
         }
         s
@@ -174,7 +186,7 @@ fn payee(ctx: &PrintCtx<'_>, doc: &Document, op: Option<Op>, payer: &Side) -> Re
                 name: p.name,
                 code: p.code,
                 iban: p.iban,
-                swift: String::new(),
+                ..Default::default()
             };
             if doc.header.blank_at(BankPaymentOp::F.counterparty) {
                 // saturate: with no known payee it is left blank (posting asks for one,
@@ -228,9 +240,14 @@ fn counterparty_side(ctx: &PrintCtx<'_>, id: Id, date: chrono::NaiveDate) -> Res
     } else {
         p.code.clone()
     };
+    let address = if p.is_nonresident() {
+        p.address_en.clone()
+    } else {
+        String::new()
+    };
     let bank = if p.bank.is_empty() {
         // The banks of the database by МФО (the Treasury and the banks of the set `engine.banks`).
-        let banks = engine::core_catalogs::bank::BankNames::load(ctx)?;
+        let banks = BankNames::load(ctx)?;
         crate::documents::bank_payment::tax_payee::bank_of_iban(&banks, &p.iban)
     } else {
         p.bank
@@ -239,6 +256,8 @@ fn counterparty_side(ctx: &PrintCtx<'_>, id: Id, date: chrono::NaiveDate) -> Res
         name: p.full_name,
         code,
         iban: p.iban,
+        account_number: p.account_number,
+        address,
         bank,
         swift: p.swift,
     })
@@ -277,7 +296,7 @@ fn check_payee(op: Option<Op>, payee: &Side) -> Result<()> {
     Error::check(vec![
         Notice::on(
             CashNotice::PaymentPayeeMissing,
-            engine::error::FieldError::new(
+            FieldError::new(
                 field,
                 format!("Платіжна інструкція без отримувача — банк її не прийме: {what}"),
             ),
@@ -372,6 +391,10 @@ struct ForeignRequisites {
     payer_bank_city: String,
     payer_swift: String,
     payee_country: String,
+    /// The address of a nonresident payee, when its card has one: п. 14 does not ask for it, the
+    /// banks do.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    payee_address: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     payee_swift: String,
     /// The charges code (`DEBT`, `CRED`, `SHAR`); if blank, it is marked by hand.
@@ -391,7 +414,7 @@ struct AccountCard {
 fn card_of(ctx: &PrintCtx<'_>, id: &Id) -> Result<AccountCard> {
     let card = ctx
         .catalog_item(id)?
-        .data_draft::<engine::cash::BankAccountData>()
+        .data_draft::<module_sdk_ledger::cash::BankAccountData>()
         .strict()?;
     // saturate: if the card has no city, the line is filled in by hand
     let city = card.bank_city.unwrap_or_default();
@@ -412,19 +435,19 @@ fn foreign_requisites(
     payer_city: String,
     currency: &str,
 ) -> Result<Option<ForeignRequisites>> {
-    if currency == engine::info::UAH {
+    if currency == module_sdk_ledger::info::UAH {
         return Ok(None);
     }
     // saturate: an IBAN shorter than its country code prints no country
     let country_of_iban = payer.iban.get(..2).unwrap_or_default().to_uppercase();
-    let payer_bank_country = engine::core_catalogs::country_card(ctx, &country_of_iban)?
+    let payer_bank_country = module_sdk_ledger::core_catalogs::country_card(ctx, &country_of_iban)?
         .map(|c| c.name)
         // saturate: a country code outside the catalog (or the set of the countries not loaded)
         // prints as the code of the IBAN
         .unwrap_or(country_of_iban);
     let payee_country = match doc.header.read(BankPaymentOp::F.counterparty)? {
         Some(r) => match ctx.catalog_item_opt(&r.id())? {
-            Some(c) => engine::core_catalogs::counterparty_country(&c.data)?,
+            Some(c) => module_sdk_ledger::core_catalogs::counterparty_country(&c.data)?,
             None => None,
         }
         // saturate: a counterparty without a country (or no longer in the catalog) prints blank, to
@@ -442,6 +465,7 @@ fn foreign_requisites(
         payer_bank_city: payer_city,
         payer_swift: payer.swift.clone(),
         payee_country,
+        payee_address: payee.address.clone(),
         payee_swift: payee.swift.clone(),
         charges,
     }))
@@ -473,9 +497,9 @@ pub(crate) fn instruction(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Instruct
         code: org.code.clone(),
         iban: org.iban.clone(),
         bank: org.bank.clone(),
-        swift: String::new(),
+        ..Default::default()
     };
-    let mut currency = engine::info::UAH.to_string();
+    let mut currency = module_sdk_ledger::info::UAH.to_string();
     let mut payer_city = String::new();
     let h = BankPaymentHeader::F;
     if let Some(r) = doc.header.read(h.bank_account)? {
@@ -487,18 +511,23 @@ pub(crate) fn instruction(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Instruct
         payer.swift = card.swift;
         payer_city = card.city;
     }
-    let op = BankPaymentHeader::read_draft_in(&doc.header, &engine::typed::Currencies::of(ctx))
+    let op = BankPaymentHeader::read_draft_in(&doc.header, &Currencies::of(ctx))
         .strict()?
         .operation
         .map(|d| d.kind().op());
-    let payee = payee(ctx, doc, op, &payer)?;
-    let treatment = match op {
-        Some(o) if o.side().is_some() => Some(payment_vat_treatment(ctx, doc, op)?),
-        _ => None,
-    };
+    let mut payee = payee(ctx, doc, op, &payer)?;
+    if payee.iban.is_empty() && currency != module_sdk_ledger::info::UAH {
+        payee.iban = std::mem::take(&mut payee.account_number);
+    }
     let amount = amount_of(ctx, &BANK_PAYMENT, doc)?
         // saturate: a draft without an amount prints a zero amount in its currency (hryvnia for a malformed code)
         .unwrap_or_else(|| CurAmount::zero(Currency::parse(&currency).unwrap_or(Currency::UAH)));
+    let treatment = match op {
+        Some(o) if o.side().is_some() && !is_transfer_abroad(ctx, doc, amount)? => {
+            Some(payment_vat_treatment(ctx, doc, op)?)
+        }
+        _ => None,
+    };
     // Splits the VAT by rate for goods of several rates, into the same parts as the form's purpose.
     let parts = match treatment {
         Some(_) => vat_parts_in_amount(ctx, doc, op, amount)?,
@@ -558,8 +587,6 @@ impl PrintForm for PaymentInstruction {
             format!("{} {}", format::amount(amount.amount()), amount.currency())
         };
         let foreign = foreign_requisites(ctx, doc, &org, &payer, &payee, payer_city, &currency)?;
-        let director = org.director_name.to_string();
-        let accountant = org.accountant_name.to_string();
         let data = InstructionData {
             frame,
             title,
@@ -571,7 +598,7 @@ impl PrintForm for PaymentInstruction {
             amount: amount_text,
             words: words::words(amount),
             purpose: &purpose,
-            signatures: [["Керівник", &director], ["Головний бухгалтер", &accountant]],
+            signatures: account_signatures(&org),
             foreign,
         };
         Ok(PrintSource::new(
@@ -681,8 +708,10 @@ mod tests {
             BankRequisites::F.purpose,
             "Оплата за накладною № 15".to_string(),
         );
-        d.header
-            .write(BankPaymentOp::F.vat_rate, engine::vat::VatRate::Twenty);
+        d.header.write(
+            BankPaymentOp::F.vat_rate,
+            module_sdk_ledger::vat::VatRate::Twenty,
+        );
         // 113,50 split 120 : 107 → 60,00 (20 %: 10,00) and 53,50 (7 %: 3,50). The parts come in
         // code order («20» < «7»), and 14 % is printed between them.
         let parts = [part("20", 60, "10.00"), part("7", 53, "3.50")];

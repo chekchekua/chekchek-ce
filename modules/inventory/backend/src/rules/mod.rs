@@ -16,17 +16,17 @@ pub mod notices;
 pub mod nrv_restoration;
 pub mod return_within_sale;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the rules of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.notices::<notices::InventoryNotice>();
-    use engine::caps::Cap;
-    use engine::settlements::Side;
+    use module_sdk_ledger::caps::Cap;
+    use module_sdk_ledger::settlements::Side;
     m.rule(nrv_restoration::NrvRestorationWithinWritedown);
     // The legal path of the rule is a customer return at the cost of its sale together with the
     // sale itself: documents of another module, named by their capabilities.
     m.rule(return_within_sale::ReturnWithinSale)
         .legal_path_of(Cap::SupplyReturn(Side::Customer))
-        .legal_path_of(Cap::Supply(Side::Customer));
+        .legal_path_of(Cap::GoodsSale);
 }

@@ -13,8 +13,8 @@ pub mod policy;
 pub mod roles;
 pub(crate) mod schema;
 
-use engine::ModuleBuilder;
-use engine::app::Policy;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Policy;
 
 /// The module code, used by the manifest, as the RPC prefix and for the policy section. The
 /// `module` in the metadata of its types is the module that registers them.

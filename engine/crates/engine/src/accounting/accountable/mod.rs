@@ -1,12 +1,14 @@
 //! «Підзвітні особи» (service `accountable`): the register of settlements with accountable persons
 //! ([`register`]) and the movement that every document moving 372 writes along with its entry
 //! ([`movement`]): the issue of an advance (+), the advance report and the return of an unspent
-//! advance (−), and the deduction of an unspent advance from the salary (ст. 127 КЗпП, −).
+//! advance (−), and the deduction of an unspent advance from the salary (ст. 127 КЗпП, −). What is
+//! left of the advances in a foreign currency is read from the ledger ([`currency`]).
 //!
 //! Law: Інструкція № 291, субрах. 372 (аналітичний облік — за кожною підзвітною особою); Закон
 //! № 996-XIV ст. 9 ч. 3 абз. 2 (аналітика тотожна синтетиці); Положення НБУ № 148 розд. II п. 19
 //! (видача під звіт за умови звіту про попередній аванс).
 
+pub mod currency;
 pub mod register;
 
 use kernel::{Amount, Id, Period};
@@ -18,6 +20,7 @@ use crate::platform::storage::tiers::{Derived, DerivedKind};
 use crate::registers::{DimFilter, RegMovement};
 use crate::typed::{Ref, RegisterRecord};
 
+pub use currency::{CurrencyAdvances, FormerDifference, Spent, open_currencies};
 pub use register::{AccountableRecord, REGISTER};
 
 /// The current balances of accountable persons (`drv_core_accountable_balances`, one of the family

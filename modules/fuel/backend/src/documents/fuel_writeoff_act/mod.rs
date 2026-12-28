@@ -14,13 +14,16 @@ pub mod print {
 }
 
 pub use fill::fill;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::meta::RelatedMeta;
+use module_sdk_ledger::meta::total_labels;
 
-use engine::core_catalogs::Vehicle;
-use engine::kinds::{Employee, Item};
-use engine::links::Executes;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::{Employee, Item};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Link, Ref, TableSet,
     TypedRow,
 };
@@ -29,11 +32,11 @@ use crate::documents::waybill::{self, Waybill, WaybillHeader};
 use crate::domain::norms::Km;
 use crate::model::roles;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Акт списання паливно-мастильних матеріалів».
     pub FuelWriteoffAct = "fuel.writeoff_act"
 );
-engine::typed_document!(FuelWriteoffAct => header = ActHeader, tables = ActTables, totals = ActTotals);
+module_sdk_ledger::typed_document!(FuelWriteoffAct => header = ActHeader, tables = ActTables, totals = ActTotals);
 
 /// Code of the document type.
 pub const DOC_TYPE: &str = FuelWriteoffAct::CODE;
@@ -53,7 +56,7 @@ pub struct ActHeader {
     #[field(
         label = "Затверджую",
         hint = "Працівник, який працює на дату акта; порожньо — керівник з картки організації. Друк бере посаду й ім'я з картки працівника",
-        meta = engine::people::signer
+        meta = module_sdk_ledger::people::signer
     )]
     pub approved_by: Option<Ref<Employee>>,
 }
@@ -97,13 +100,13 @@ pub struct ActLine {
 }
 
 /// The table parts of the act: the waybills and the commission that signs the act (the
-/// employee records of the organization — `engine::people::CommissionMember`).
+/// employee records of the organization — `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct ActTables {
     #[table(label = "Подорожні листи")]
     pub lines: Vec<ActLine>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// The totals of `fill`: the amount written off, its parts within and above the norm.
@@ -145,10 +148,7 @@ impl DocumentType for FuelWriteoffActType {
             "Акт списання паливно-мастильних матеріалів",
             "Акти списання ПММ",
         )
-        .total_labels(&[
-            engine::meta::total_labels::AMOUNT,
-            engine::meta::total_labels::TOTAL,
-        ])
+        .total_labels(&[total_labels::AMOUNT, total_labels::TOTAL])
         .moves(crate::documents::FUEL_MOVES)
         .number_prefix("АСП-")
         .totals_of::<ActTotals>()
@@ -164,7 +164,11 @@ impl DocumentType for FuelWriteoffActType {
         .tables_of::<ActTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ActLine::F;
         let mut totals = ActTotals {
             amount: Amount::ZERO,
@@ -219,19 +223,19 @@ impl DocumentType for FuelWriteoffActType {
     }
 }
 
-/// The checks of the act (`engine::typed::DocInvariants`): the period, the posted
+/// The checks of the act (`module_sdk_ledger::typed::DocInvariants`): the period, the posted
 /// waybills of the organization, of the period and of the vehicle, each once.
 impl DocInvariants for FuelWriteoffAct {
     type Reading = DocDraft<FuelWriteoffAct>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         // No materially responsible person on the act.
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             ActTables::F.commission,
             &doc.tables.commission,
             None,
@@ -318,6 +322,6 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 }
 
 /// The acts of a vehicle in the related objects of its card.
-pub(crate) fn related() -> engine::meta::RelatedMeta {
-    engine::meta::RelatedMeta::document(DOC_TYPE, ActHeader::F.vehicle.name(), "")
+pub(crate) fn related() -> module_sdk_ledger::meta::RelatedMeta {
+    RelatedMeta::document(DOC_TYPE, ActHeader::F.vehicle.name(), "")
 }

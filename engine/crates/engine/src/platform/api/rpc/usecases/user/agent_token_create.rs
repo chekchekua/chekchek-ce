@@ -31,8 +31,7 @@ crate::receipt! {
 impl Command for AgentTokenCreate {
     const EFFECT: crate::usecase::WriteEffect = crate::usecase::WriteEffect::Access;
     const NAME: &'static str = "user.agentToken.create";
-    const DESCRIPTION: &'static str =
-        "Видати собі токен ШІ-агента (показується один раз): агент діятиме від вашого імені";
+    const DESCRIPTION: &'static str = "Видати собі токен ШІ-агента: він діятиме від вашого імені";
     const DETAILS: &'static str = "Видати собі токен ШІ-агента (показується один раз): агент діє від вашого імені й бачить усе, що бачите ви; «Система» токена не видає (1006).";
     const AGENT: crate::usecase::AgentPolicy = crate::usecase::AgentPolicy::Never;
     /// Anyone who has logged in can issue a token to themselves; the agent has that person's roles.

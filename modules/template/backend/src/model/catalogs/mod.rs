@@ -4,7 +4,7 @@ pub mod template_item;
 
 pub use template_item::{TEMPLATE_ITEM, TemplateItem, TemplateItemData};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the catalog types. The verb returns the handle of the type; `.typed::<K>()` ties it to
 /// its marker (a marker with a different code is `build` error D02), and the invariants of the card

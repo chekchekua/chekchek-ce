@@ -1,6 +1,6 @@
 //! Metadata, document lifecycle, validation and RPC contract of the payroll document.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -38,6 +38,9 @@ fn metadata_is_complete_and_ukrainian() {
             ),
             ("payroll.average_payment", "Оплата за середнім заробітком"),
             ("payroll.extra_work", "Робота понад норму"),
+            ("payroll.piece_work_order", "Наряд на відрядну роботу"),
+            ("payroll.burial_aid", "Допомога на поховання"),
+            ("payroll.staff_insurance", "Страхування працівників"),
             ("hr.suspension", "Призупинення дії трудового договору"),
             (
                 "hr.suspension_renewal",
@@ -69,6 +72,7 @@ fn metadata_is_complete_and_ukrainian() {
             ("hr.business_trip", "Відрядження"),
             ("hr.military_reconciliation", "Звіряння військового обліку"),
             ("hr.reservation", "Бронювання працівника"),
+            ("hr.time_allocation", "Облік часу за об'єктами витрат"),
             // The preferential income before the start of accounting.
             (
                 "payroll.diia_limit_opening",
@@ -116,7 +120,7 @@ fn metadata_is_complete_and_ukrainian() {
         .unwrap();
     assert_eq!(employee["label"], "Працівник");
     assert_eq!(employee["orgScoped"], true);
-    // The core's base card (`engine::people`), extended by the module.
+    // The core's base card (`module_sdk_ledger::people`), extended by the module.
     assert_eq!(employee["module"], "engine");
     let names: Vec<&str> = employee["fields"]
         .as_array()
@@ -371,7 +375,7 @@ fn a_malformed_share_of_an_order_is_reported_with_the_other_fields() {
         "header": {"employee": emp, "kind": "ALIMONY_SHARE", "method": "SHARE", "share": "1//3",
                    "recipient": recipient, "startDate": start, "basis": "Рішення суду № 1"}})
     };
-    let fields = |err: &engine::testing::RpcError| -> Vec<String> {
+    let fields = |err: &module_sdk_ledger::testing::RpcError| -> Vec<String> {
         err.data["messages"]
             .as_array()
             .unwrap()

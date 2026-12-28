@@ -2,64 +2,6 @@
   "method": "regforms.preview",
   "examples": [
     {
-      "name": "Уточнююча за півріччя 2026 — чинна форма, без попередження",
-      "description": "Сценарій «Звітна декларація за I квартал 2026 — попередження про попередню редакцію форми», крок 5 «Уточнююча за півріччя 2026 — чинна форма, без попередження»",
-      "params": [
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "form",
-          "value": "J0100130"
-        },
-        {
-          "name": "period",
-          "value": "2026-H1"
-        },
-        {
-          "name": "state",
-          "value": "CLARIFYING"
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "form": "J0100130",
-          "title": "Податкова декларація з податку на прибуток підприємств",
-          "period": "2026-H1",
-          "periodLabel": "півріччя 2026",
-          "state": "CLARIFYING",
-          "cDocType": 0,
-          "ok": false,
-          "files": [],
-          "issues": [
-            {
-              "severity": "WARNING",
-              "source": "DATA",
-              "form": "J0100130",
-              "message": "За півріччя 2026 ще не подано звітного документа J0100130: «уточнюючий» подається лише після звітного",
-              "code": "regforms.state_conflicts_journal"
-            },
-            {
-              "severity": "ERROR",
-              "source": "DATA",
-              "form": "J0901107",
-              "message": "Форма J0901107 не має відміток стану документа: подається лише як звітна; виправлення — новим документом (для ПН — розрахунком коригування)"
-            }
-          ],
-          "deadline": "2026-08-10",
-          "afterDeadline": true,
-          "confirm": []
-        }
-      },
-      "x-source": {
-        "case": "closing/profit-tax-early-2026-original-edition-warning",
-        "step": 5,
-        "implicit": false
-      }
-    },
-    {
       "name": "«Звітний новий» на наказ № 12-к неможливий — у формі немає відміток стану (виправлення — новим повідомленням)",
       "description": "Сценарій «J3001005: два прийняття в листопаді різними наказами — два повідомлення (номер однотипного документа 1 і 2), кожне зі своїм працівником; попередження закриття зникає лише для наказу з вивантаженим повідомленням», крок 10 ««Звітний новий» на наказ № 12-к неможливий — у формі немає відміток стану (виправлення — новим повідомленням)»",
       "params": [
@@ -145,6 +87,85 @@
       }
     },
     {
+      "name": "«Уточнюючий» — окрема форма J0217026",
+      "description": "Сценарій «Декларація з ПДВ: вивантаження ZIP у журнал подань, повторний «звітний» — помилка, «звітний новий» — номер нового звітного документа 1», крок 5 ««Уточнюючий» — окрема форма J0217026»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "form",
+          "value": "J0200126"
+        },
+        {
+          "name": "period",
+          "value": "2026-10"
+        },
+        {
+          "name": "state",
+          "value": "CLARIFYING"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "form": "J0200126",
+          "title": "Податкова декларація з податку на додану вартість",
+          "period": "2026-10",
+          "periodLabel": "жовтень 2026",
+          "state": "CLARIFYING",
+          "cDocType": 1,
+          "ok": false,
+          "files": [],
+          "issues": [
+            {
+              "severity": "WARNING",
+              "source": "CHECK",
+              "form": "J0200126",
+              "message": "ПН-000001 від 05.10.2026 не зареєстровано в ЄРПН на дату подання декларації (10.11.2026): податкові зобов'язання включено до декларації, ПН наводиться в таблиці 1.1 додатка 1 (Д1, файл J0200526 у пакеті декларації)",
+              "code": "vat.invoice_unregistered_at_filing"
+            },
+            {
+              "severity": "ERROR",
+              "source": "DATA",
+              "form": "J0200126",
+              "message": "Форма J0200126 не передбачає стану «уточнюючий» (відмітки HZU немає в XSD). Уточнюючий розрахунок з ПДВ подається окремою формою J0217026."
+            }
+          ],
+          "deadline": "2026-11-20",
+          "afterDeadline": false,
+          "confirm": [],
+          "previous": {
+            "id": "$id4",
+            "packageId": "$id4",
+            "org": "$org",
+            "form": "J0200126",
+            "packageForm": "J0200126",
+            "title": "Податкова декларація з податку на додану вартість",
+            "role": "MAIN",
+            "period": "2026-10",
+            "periodLabel": "жовтень 2026",
+            "state": "ORIGINAL",
+            "cDocType": 0,
+            "cDocCnt": 1,
+            "fileName": "26500012345678J0200126100000000111020262650.xml",
+            "size": 1274,
+            "dFill": "2026-11-10",
+            "status": "EXPORTED",
+            "statusLabel": "вивантажено",
+            "createdAt": "2026-11-10T10:00:00Z"
+          },
+          "filedBefore": "файл 26500012345678J0200126100000000111020262650.xml, звітний вивантажено"
+        }
+      },
+      "x-source": {
+        "case": "vat/regforms-export-journal",
+        "step": 5,
+        "implicit": false
+      }
+    },
+    {
       "name": "ПН на митній території за 0 % — код 902",
       "description": "Сценарій «Нульові ставки і звільнені операції: рядки 2.1, 3, 5 декларації, коди 901 / 902 / 903, додаток Д4», крок 13 «ПН на митній території за 0 % — код 902»",
       "params": [
@@ -184,7 +205,7 @@
               "cDocType": 0,
               "cDocCnt": 2,
               "state": "ORIGINAL",
-              "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"J1201016.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>J12</C_DOC><C_DOC_SUB>010</C_DOC_SUB><C_DOC_VER>16</C_DOC_VER><C_DOC_TYPE>0</C_DOC_TYPE><C_DOC_CNT>2</C_DOC_CNT><C_REG>26</C_REG><C_RAJ>50</C_RAJ><PERIOD_MONTH>3</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><C_STI_ORIG>2650</C_STI_ORIG><C_DOC_STAN>1</C_DOC_STAN><D_FILL>10042026</D_FILL><SOFTWARE>chekchek 0.24.3</SOFTWARE></DECLARHEAD><DECLARBODY><HFILL>06032026</HFILL><HNUM>2</HNUM><HNAMESEL>ТОВ «Тестова організація»</HNAMESEL><HNAMEBUY>ТОВ «Покупець»</HNAMEBUY><HKSEL>387100180126</HKSEL><HTINSEL>38710018</HTINSEL><HKS>1</HKS><HKBUY>410000070001</HKBUY><HTINBUY>41000007</HTINBUY><HKB>1</HKB><R04G11>3000.00</R04G11><R01G8>3000.00</R01G8><RXXXXG3S ROWNUM=\"1\">Товар</RXXXXG3S><RXXXXG4 ROWNUM=\"1\">1701</RXXXXG4><RXXXXG4S ROWNUM=\"1\">шт</RXXXXG4S><RXXXXG105_2S ROWNUM=\"1\">2009</RXXXXG105_2S><RXXXXG008 ROWNUM=\"1\">902</RXXXXG008><RXXXXG010 ROWNUM=\"1\">3000.00</RXXXXG010><HBOS>Іван ПЕТРЕНКО</HBOS><HKBOS>1234567890</HKBOS></DECLARBODY></DECLAR>",
+              "xml": "<?xml version=\"1.0\" encoding=\"windows-1251\"?><DECLAR xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:noNamespaceSchemaLocation=\"J1201016.xsd\"><DECLARHEAD><TIN>38710018</TIN><C_DOC>J12</C_DOC><C_DOC_SUB>010</C_DOC_SUB><C_DOC_VER>16</C_DOC_VER><C_DOC_TYPE>0</C_DOC_TYPE><C_DOC_CNT>2</C_DOC_CNT><C_REG>26</C_REG><C_RAJ>50</C_RAJ><PERIOD_MONTH>3</PERIOD_MONTH><PERIOD_TYPE>1</PERIOD_TYPE><PERIOD_YEAR>2026</PERIOD_YEAR><C_STI_ORIG>2650</C_STI_ORIG><C_DOC_STAN>1</C_DOC_STAN><D_FILL>10042026</D_FILL><SOFTWARE>chekchek 0.24.4</SOFTWARE></DECLARHEAD><DECLARBODY><HFILL>06032026</HFILL><HNUM>2</HNUM><HNAMESEL>ТОВ «Тестова організація»</HNAMESEL><HNAMEBUY>ТОВ «Покупець»</HNAMEBUY><HKSEL>387100180126</HKSEL><HTINSEL>38710018</HTINSEL><HKS>1</HKS><HKBUY>410000070001</HKBUY><HTINBUY>41000007</HTINBUY><HKB>1</HKB><R04G11>3000.00</R04G11><R01G8>3000.00</R01G8><RXXXXG3S ROWNUM=\"1\">Товар</RXXXXG3S><RXXXXG4 ROWNUM=\"1\">1701</RXXXXG4><RXXXXG4S ROWNUM=\"1\">шт</RXXXXG4S><RXXXXG105_2S ROWNUM=\"1\">2009</RXXXXG105_2S><RXXXXG008 ROWNUM=\"1\">902</RXXXXG008><RXXXXG010 ROWNUM=\"1\">3000.00</RXXXXG010><HBOS>Іван ПЕТРЕНКО</HBOS><HKBOS>1234567890</HKBOS></DECLARBODY></DECLAR>",
               "data": {
                 "code": "J1201016",
                 "values": {
@@ -321,8 +342,8 @@
   ],
   "errorExamples": [
     {
-      "name": "J-форма для ФОП — помилка з назвою F-форми",
-      "description": "Сценарій «ФОП — платник ПДВ: ПН F1201016 і декларація F0200126 + Д1 F0200426 за XSD, РНОКПП у заголовку та імені файлу», крок 7 «J-форма для ФОП — помилка з назвою F-форми»",
+      "name": "На договір ЦПД повідомлення не подають",
+      "description": "Сценарій «J3001005 на гіг-контракт ГК-26/12: графа 5 = 3, номер, дата контракту й початку робіт; без нього закриття грудня попереджає; на договір ЦПД повідомлення немає», крок 7 «На договір ЦПД повідомлення не подають»",
       "params": [
         {
           "name": "org",
@@ -330,22 +351,26 @@
         },
         {
           "name": "form",
-          "value": "J0200126"
+          "value": "J3001005"
         },
         {
           "name": "period",
-          "value": "2026-10"
+          "value": "2026-12"
+        },
+        {
+          "name": "document",
+          "value": "$gph"
         }
       ],
       "error": {
         "code": 1006,
-        "message": "Форма J0200126 подається юридичними особами. ФОП — платник ПДВ подає форму F0200126",
+        "message": "Повідомлення про прийняття не подається на виконавців за договорами ЦПХ",
         "data": {
           "kind": "BUSINESS"
         }
       },
       "x-source": {
-        "case": "vat-corrections/fop-vat-f-forms",
+        "case": "payroll/regforms/j3001005-gig-contract",
         "step": 7,
         "implicit": false
       }

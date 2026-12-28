@@ -2,9 +2,11 @@
 //! determinism, watermarks of drafts. Expected values are computed by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{
+    assert_text, count, document_source, render_document, run_of, text_runs,
+};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, count, document_source, render_document, run_of, text_runs};
 
 /// A customer payment of 1 500,00 in cash against a sale of 1 200,00.
 fn customer_payment(f: &mut Fx, post: bool) -> Id {

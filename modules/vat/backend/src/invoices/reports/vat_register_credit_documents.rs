@@ -23,13 +23,13 @@
 //! Пп. «в» (the accounting note of п. 36 підрозд. 2 розд. XX ПКУ, the VAT paid before 01.07.2015,
 //! within 1095 days) gets no such event from the program: the term ended in 2018.
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::core_catalogs::CounterpartyData;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{FieldSet, Ref, RegisterRecord, ReportParams};
-use engine::vat::VatRate;
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{FieldSet, Ref, RegisterRecord, ReportParams};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::reports::{BASE, COUNTERPARTY, DATE, KIND, RegisterParams, TOTAL, VAT};
 
@@ -61,7 +61,7 @@ fn kind_label(code: &str) -> String {
 
 /// The documents of п. 201.11 ПКУ that support a tax credit without a tax invoice: the
 /// `vatDocument` values of the events this register reads (the advance report writes them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 enum CreditDocumentKind {
     #[value(code = "TRANSPORT_TICKET", label = "Транспортний квиток")]
@@ -104,7 +104,7 @@ fn rows(
     let f = VatEventRecord::F;
     let mut out = Vec::new();
     for m in ctx.movements(
-        &MovementQuery::new(engine::vat::VAT_EVENTS, org)
+        &MovementQuery::new(module_sdk_ledger::vat::VAT_EVENTS, org)
             .filter(
                 DimFilter::new()
                     .dim(f.direction, &VatDirection::In)
@@ -118,7 +118,7 @@ fn rows(
         if cp.is_some() && e.counterparty != cp {
             continue;
         }
-        let attrs = m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?;
+        let attrs = m.attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?;
         // saturate: a detail the event does not carry (a report posted before the field existed) is an empty cell of the register
         let text = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().to_string();
         // A reversal of the event counts as negative.

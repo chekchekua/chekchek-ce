@@ -77,109 +77,7 @@ FakeRpc _rpc() {
   return rpc;
 }
 
-/// A ФОП (the second organization) with an overdue single tax. The server has
-/// no lines for a ФОП in the reporting calendar.
-FakeRpc _fopRpc({bool employer = false}) {
-  final rpc = standardRpc();
-  final catalogs = rpc.handlerOf('catalog.list')!;
-  return rpc
-    ..on('catalog.list', (p) async {
-      if (p['type'] != 'organization') return catalogs(p);
-      return page([
-        {
-          'id': org2Id,
-          'code': '0002',
-          'name': 'ФОП Петренко',
-          'isGroup': false,
-          'deletionMark': false,
-          'data': {
-            'kind': 'FOP',
-            'edrpou': '1234567890',
-            'taxSystem': 'SINGLE_1',
-            'vatPayer': false,
-            'hasEmployees': employer,
-          },
-        },
-      ]);
-    })
-    ..onValue('regforms.calendar.list', <Object?>[])
-    ..onValue('fop.status.get', {
-      'date': '2026-12-31',
-      'payer': true,
-      'label': 'платник єдиного податку 1 групи',
-    })
-    ..onValue('fop.calendar.get', [
-      {
-        'kind': 'single_tax',
-        'due': '2026-12-21',
-        'label': 'Єдиний податок за грудень 2026',
-        'period': 'грудень 2026',
-        'tax': 'single_tax_fop',
-        'accrued': '332.80',
-        'paid': '0.00',
-        'balance': '332.80',
-        'status': 'OVERDUE',
-      },
-    ]);
-}
-
-const _fopStore = {'session.period': '2026-12', 'session.organization': org2Id};
-
 void main() {
-  testWidgets('a ФОП is not told that nothing is overdue: the screen leads to '
-      'the tax calendar of the ФОП', (tester) async {
-    final app = await pumpApp(
-      tester,
-      _fopRpc(),
-      location: '/regforms/calendar',
-      store: _fopStore,
-    );
-    final calendar = app.harness(RegformsCalendarPageHarness.kind);
-    expect(app.screen, hidesText('Прострочено: 0'));
-    expect(calendar.table, isNotShown);
-    expect(
-      calendar.ownCalendar,
-      showsText(
-        'Строки податків і звітів ФОП — у «Податковому календарі ФОП» на '
-        '«Панелі ФОП».',
-      ),
-    );
-    await calendar.ownCalendarButton.tap();
-    expect(app.location, '/fop');
-    expect(app.screen, showsText('Податковий календар 2026 року'));
-    expect(app.screen, showsText('Єдиний податок за грудень 2026'));
-  });
-
-  testWidgets('Enter opens the tax calendar of a ФОП at once', (tester) async {
-    final app = await pumpApp(
-      tester,
-      _fopRpc(),
-      location: '/regforms/calendar',
-      store: _fopStore,
-    );
-    await app.harness(RegformsCalendarPageHarness.kind).keys.enter();
-    expect(app.location, '/fop');
-  });
-
-  testWidgets('a ФОП who employs people reads where the reports on them are', (
-    tester,
-  ) async {
-    final app = await pumpApp(
-      tester,
-      _fopRpc(employer: true),
-      location: '/regforms/calendar',
-      store: _fopStore,
-    );
-    expect(
-      app.harness(RegformsCalendarPageHarness.kind).ownCalendar,
-      showsText(
-        'Строки податків і звітів ФОП — у «Податковому календарі ФОП» на '
-        '«Панелі ФОП». Звітів за працівників і декларації з ПДВ там немає: '
-        'їхній строк подання — у пакеті форми в «Регламентованій звітності».',
-      ),
-    );
-  });
-
   testWidgets('the calendar shows the reports and the taxes with their '
       'states and sums', (tester) async {
     final rpc = _rpc();
@@ -204,6 +102,31 @@ void main() {
       'До сплати',
       'Стан',
     ]);
+  });
+
+  testWidgets('a month with a negative value of VAT has nothing to pay and '
+      'shows the value', (tester) async {
+    final rpc = standardRpc();
+    rpc.onValue('regforms.calendar.list', [
+      {
+        'kind': 'PAY',
+        'form': 'J0200126',
+        'title': 'ПДВ',
+        'period': '2026-11',
+        'periodLabel': 'листопад 2026',
+        'due': '2026-12-30',
+        'state': 'NOTHING_TO_PAY',
+        'stateLabel': 'платити нічого',
+        'tax': 'vat',
+        'accrued': '0.00',
+        'paid': '0.00',
+        'balance': '0.00',
+        'negativeValue': '182910.00',
+      },
+    ]);
+    final app = await pumpApp(tester, rpc, location: '/regforms/calendar');
+    expect(app.screen, showsText('платити нічого'));
+    expect(app.screen, showsText('-182\u00a0910,00'));
   });
 
   testWidgets('Ctrl+Enter marks the selected report filed by one press', (

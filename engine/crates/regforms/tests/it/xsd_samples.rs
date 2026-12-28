@@ -47,8 +47,8 @@ fn all_samples_are_valid() {
     let samples = samples();
     assert_eq!(
         samples.len(),
-        48,
-        "engine/crates/regforms/xsd has 48 samples"
+        49,
+        "engine/crates/regforms/xsd has 49 samples"
     );
     for (code, path) in &samples {
         let bytes = std::fs::read(path).unwrap();

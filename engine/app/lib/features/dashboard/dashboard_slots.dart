@@ -2,10 +2,22 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/format/period.dart';
+import '../../core/models/notification.dart';
 import '../../core/models/org_profile.dart';
 import '../../core/models/sections.dart';
+import '../../core/models/server_enums.g.dart';
 import '../../core/modules/active_modules.dart';
 import '../../core/modules/slot.dart';
+
+/// Key of the dashboard providers: organization and working period.
+typedef DashboardKey = ({String org, Period period});
+
+/// A change that the dashboard figures follow: a document, a month closing or a
+/// period lock.
+bool dashboardChanged(ChangeNotification c) =>
+    c.isDocument ||
+    c.kind == AuditEntity.closing ||
+    c.kind == AuditEntity.period;
 
 /// What a dashboard panel receives: the active organization, its profile and
 /// the working period.
@@ -65,7 +77,7 @@ final class DashboardPanel {
 /// The dashboard reads [dashboardPanelsOf] and imports no module.
 const dashboardPanel = Slot<DashboardPanel>('dashboard.panel');
 
-/// The panels of [modules], in module order (`lib/modules.dart`): panels
+/// The panels of [modules], in module order (`edition/client/lib/modules.dart`): panels
 /// sharing a place appear in this order.
 List<DashboardPanel> dashboardPanelsOf(ActiveModules modules) =>
     modules.of(dashboardPanel);

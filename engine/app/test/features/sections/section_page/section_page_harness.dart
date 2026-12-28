@@ -6,9 +6,9 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:oblik/features/sections/recent_documents.dart';
 import 'package:oblik/features/sections/section_page/section_page.dart';
 
+import '../../../core/ui/recent_documents/recent_documents_harness.dart';
 import '../../../harness_core/harness.dart';
 import 'attention_block/attention_block_harness.dart';
 import 'create_sheet/create_sheet_harness.dart';
@@ -176,9 +176,7 @@ class SectionPageHarness extends Harness {
       byKey(SectionTitleHarness.kind, const Key('ws-recent-title'));
 
   /// The table of the section's latest documents.
-  DenseTableHarness get recent =>
-      first(WidgetHarness.ofType<RecentDocumentsTable>())
-          .first(DenseTableHarness.kind);
+  DenseTableHarness get recent => first(RecentDocumentsTableHarness.kind).table;
 }
 
 /// Focus checks of a processor page.

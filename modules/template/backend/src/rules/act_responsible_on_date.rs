@@ -9,13 +9,13 @@
 //! employee hired by that date). The same template can check a legal norm or a rate on a date
 //! ([`Presence::Norm`]).
 
-use engine::invariants::{Absent, CheckCtx, Demand, Demands, NormPresent, Presence};
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
+use module_sdk_ledger::invariants::{Absent, CheckCtx, Demand, Demands, NormPresent, Presence};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
 
 use super::SINCE;
-use engine::people::EmployeeData;
-use engine::typed::TypedRow;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::template_operation::{OperationHeader, TEMPLATE_OPERATION};
 use crate::model::MODULE;
@@ -71,7 +71,7 @@ fn responsible(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
         Some(hired) if hired > d.at => Some(format!(
             "матеріально відповідальну особу «{}» прийнято на роботу лише {}",
             card.name,
-            kernel::format_date_ua(hired)
+            module_sdk_ledger::kernel::format_date_ua(hired)
         )),
         _ => None,
     })
@@ -80,7 +80,7 @@ fn responsible(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
 fn message(a: &Absent<'_>) -> String {
     format!(
         "Акт від {}, місце зберігання «{}»: {}",
-        kernel::format_date_ua(a.demand.at),
+        module_sdk_ledger::kernel::format_date_ua(a.demand.at),
         a.demand.label,
         a.why
     )

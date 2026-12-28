@@ -13,7 +13,7 @@
 #para(d.intro)
 
 #data-table(d.objects)
-[Кількість об'єктів: #d.count]
+#object-count(d.count)
 
 #keep({
   para(d.conclusion)

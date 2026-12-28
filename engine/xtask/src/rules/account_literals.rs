@@ -32,24 +32,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[
-    Pending::planned(
-        "engine/crates/engine/src/platform/ledger/gl.rs",
-        "the zone platform: the codes of the partial indexes SECOND_SUBCONTO_KEYED / THIRD_SUBCONTO_KEYED",
-    ),
-    Pending::planned(
-        "modules/inventory/backend/src/closing/inventory_nrv_writedown.rs",
-        "the zone trade: INCOME_CLASS \"71\"",
-    ),
-    Pending::planned(
-        "modules/inventory/backend/src/documents/inventory_writedown/mod.rs",
-        "the zone trade: the income class \"71\"",
-    ),
-    Pending::planned(
-        "modules/inventory/backend/src/reports/inventory_writedowns.rs",
-        "the zone trade: the income class \"71\"",
-    ),
-];
+const PENDING: &[Pending] = &[];
 
 const OWNERS: &[&str] = &["engine/crates/engine/src/accounting/chart/"];
 

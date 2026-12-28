@@ -47,7 +47,7 @@ struct Projects;
 /// The code of [`Projects`].
 const PROJECTS: &str = "projects_demo";
 
-module_sdk::sdk_requirement!(PROJECTS_SDK = "1.x");
+module_sdk::sdk_requirement!(PROJECTS_SDK = "2.x");
 
 impl ExtensionModule for Projects {
     fn manifest(&self) -> ModuleManifest {

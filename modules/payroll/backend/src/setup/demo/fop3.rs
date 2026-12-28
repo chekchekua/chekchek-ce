@@ -1,11 +1,11 @@
 //! `demo_fop3`: the salary of the sole proprietor's one employee (the timeline is in
 //! `mod-demo/src/templates/fop3.rs`).
 
-use engine::acc;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
 
 use super::{opening_cr, push_opening, tax};
 
@@ -68,9 +68,11 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
 /// the December of the opening balances they are 12 000 × 18 % / 5 % / 22 %.
 fn wages(demo: &mut Demo<'_, '_>) -> Result<()> {
     let bank = demo.r("bank.current")?;
+
     // The 5th, or the working day before it (ч. 2 ст. 115 КЗпП).
     let (d5, d15) = (demo.day_of(super::WAGES_DAY)?, demo.day(15)?);
     let (employee, net) = employee(demo)?;
+
     // The story's January takes the December of the opening balances; later months take the
     // previous month's payroll, across the year boundary.
     let (pdfo, levy, esv) = if demo.after_opening()? {
@@ -106,6 +108,7 @@ fn wages(demo: &mut Demo<'_, '_>) -> Result<()> {
         // volume layer pays it earlier.
         return super::owe_esv(demo, d15, bank, None, Amount::ZERO);
     }
+
     // The ЄСВ on the wages is paid with them (абз. 2 ч. 8 ст. 9 Закону № 2464-VI). With the volume
     // on, only what 651 still holds is paid, because the payouts of the volume layer before the 5th
     // have already paid their share of it (in the studio's full database 651 would otherwise be in

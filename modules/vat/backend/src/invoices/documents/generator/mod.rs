@@ -23,16 +23,13 @@
 //!   declaration; prepayments give none (see [`crate::invoices::queries::first_event`]);
 //! * **retail** (`retail.sales_report`; п. 201.4 ПКУ, п. 12, 14, 17 Порядку № 1307): one
 //!   tax invoice of type 11 per day (per organization, per store or per Z-report — the group the
-//!   module of the Z-report tells by its policy, `engine::vat::daily_invoice`) for all Z-reports
-//!   of the day, a separate one for exempt supplies; a return of an earlier day is adjusted
-//!   against the invoice of the day of the sale (`attrs.saleDate`);
+//!   module of the Z-report tells by its policy, `module_sdk_ledger::vat::daily_invoice`) for all
+//!   Z-reports of the day, a separate one for exempt supplies; a return of an earlier day is
+//!   adjusted against the invoice of the day of the sale (`attrs.saleDate`);
 //! * **minimum base** (event `min_base`, п. 188.1 ПКУ): a tax invoice of type 15 for the
 //!   excess of the purchase price over the price of supply, the payer is its recipient;
 //! * **conditional supply** (event `conditional`, п. 198.5 ПКУ): one consolidated tax
 //!   invoice of type 13 dated with the last day of the month;
-//! * **the units an advance paid for** (пп. «е» п. 201.1 ПКУ, from 01.01.2027): the adjustment
-//!   with the code 104 and no change of the sums that names the VIN codes or IMEI of the shipment in
-//!   the tax invoice on its advance ([`advance_units`]);
 //! * **refund of a prepayment past the term** (п. 192.1 абз. 2, п. 198.5 ПКУ): one
 //!   consolidated tax invoice of type 13 «на себе» dated with the last day of the month
 //!   ([`refund_self`]);
@@ -41,11 +38,13 @@
 //!   with the recalculation.
 
 mod adjustments;
-mod advance_units;
+pub mod advance_goods;
 mod continuous;
 mod draft;
+mod excess;
 mod lookup;
 mod nonresident;
+mod not_charged;
 pub(crate) mod partial;
 mod rate_change;
 mod refund_self;
@@ -54,34 +53,41 @@ mod rows;
 mod share_recalc;
 mod special;
 mod stale;
+mod surcharge;
 mod templates;
+mod used_purchases;
 
-pub(crate) use adjustments::{pending_adjustment_for, pending_decreases};
-pub use draft::{draft_for_source, rows_for_document, rows_for_part};
+pub(crate) use adjustments::{adjustment_on, pending_adjustment_for, pending_decreases};
+pub use draft::{draft_for_source, rows_for_advance, rows_for_document, rows_for_part};
 pub(crate) use lookup::{
-    decrease_order, exempt_part_pending, existing_for, kept, posted_of_contract,
-    special_invoices_for, special_invoices_of_month, tax_invoice_sources,
+    decrease_order, exempt_part_pending, existing_for, existing_of_deal, first_event_invoices,
+    kept, posted_of_contract, sale_of, special_invoices_for, special_invoices_of_month,
+    tax_invoice_sources,
 };
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use schemars::JsonSchema;
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::invoices::documents::separate_goods::separate_goods_warnings;
+use advance_goods::PickedRow;
 use continuous::{Continuous, continuous_of};
 pub(crate) use continuous::{Rhythm, rhythm_of};
 use draft::invoice_draft;
 use lookup::reason_type_for;
-use retail::{RetailKey, split_retail};
+use retail::RetailKey;
 
 use crate::invoices::documents::rows::{InvoiceRow, ROWS};
-use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
+use crate::invoices::documents::tax_adjustment::{TaxAdjustmentHeader, describe_by_invoice};
 use crate::invoices::documents::{TAX_ADJUSTMENT, TAX_INVOICE};
-use crate::invoices::queries::first_event::{self, ContractKey, Direction, Step};
+use crate::invoices::queries::first_event::{self, ContractKey, DecreaseDate, Direction, Step};
+use crate::model::rates::ua_date;
 use crate::model::reasons::ReasonType;
 use crate::model::sources::is_retail_report;
 use crate::rules::VatRunNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -114,7 +120,7 @@ pub struct GenerateResult {
     /// The notices of the run, with codes from the catalogue (`crate::rules::VatRunNotice`; a saved
     /// document without its mandatory details gets the notices of its form,
     /// `crate::rules::VatNotice`).
-    pub warnings: engine::notice::Notices,
+    pub warnings: module_sdk_ledger::notice::Notices,
     /// The drafts of the clarifying calculations for the filed months the run changed
     /// (`crate::vat_return::documents::vat_correction::draft_for`); absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -125,7 +131,7 @@ pub struct GenerateResult {
 /// `sourceDocument` and the `docId` of [`Skipped`]).
 const SKIPPED: &str = "skipped";
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `vat.taxInvoice.generate` wrote: the saved documents (the tax invoices and adjustments,
     /// then the drafts of the clarifying calculations), and what the run computed while holding the
     /// writer: the sources it skipped (`skipped`: the message is the reason, `params` holds the
@@ -133,16 +139,15 @@ engine::receipt! {
     /// [`answer`] builds the response from it.
     pub struct Generated {
         pub created: Vec<Id>,
-        pub skipped: engine::usecase::Messages,
-        pub warnings: engine::usecase::Notices,
+        pub skipped: module_sdk_ledger::usecase::Messages,
+        pub warnings: module_sdk_ledger::usecase::Notices,
         pub corrections: Vec<Id>,
     }
 }
 
 impl Generated {
     fn of(created: Vec<Id>, result: GenerateResult, corrections: Vec<Id>) -> Result<Generated> {
-        let skipped = result
-            .skipped
+        let skipped = one_per_document(result.skipped)
             .into_iter()
             .map(|s| {
                 Ok(
@@ -155,17 +160,33 @@ impl Generated {
             .collect::<Result<Vec<_>>>()?;
         Ok(Generated {
             created,
-            skipped: engine::usecase::Messages::new(skipped),
+            skipped: module_sdk_ledger::usecase::Messages::new(skipped),
             warnings: result.warnings.into(),
             corrections,
         })
     }
 }
 
+/// The skipped sources, those of one drawn-up document as one: a consolidated tax invoice has a
+/// source per purchase, and the accountant reads that it is drawn up once.
+fn one_per_document(skipped: Vec<Skipped>) -> Vec<Skipped> {
+    let mut said = BTreeSet::new();
+    skipped
+        .into_iter()
+        .filter(|s| {
+            s.doc_id
+                .is_none_or(|doc| said.insert((doc, s.reason.clone())))
+        })
+        .collect()
+}
+
 /// Builds the response of `vat.taxInvoice.generate` from its receipt: the saved documents as the
 /// database holds them now (in the API representation), the skipped sources and the warnings of the
 /// run.
-pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Generated) -> Result<GenerateResult> {
+pub fn answer(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    done: &Generated,
+) -> Result<GenerateResult> {
     let json_of = |id: &Id| -> Result<Value> { ctx.document_json(&ctx.document(id)?) };
     let mut skipped = Vec::new();
     for n in &done.skipped {
@@ -180,7 +201,7 @@ pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Generated) -> Result<Ge
     // Signs the sums of a created document by the same rule as the register.
     let signed_json_of = |id: &Id| -> Result<Value> {
         let doc = ctx.document(id)?;
-        let (vat, total) = crate::invoices::registers::erpn::simulator::signed_amounts(&doc)?;
+        let (vat, total) = crate::invoices::registers::erpn::status_lines::signed_amounts(&doc)?;
         let mut v = ctx.document_json(&doc)?;
         let obj = v
             .as_object_mut()
@@ -216,17 +237,17 @@ struct Generator<'c, 'a> {
     created: Vec<Id>,
     /// Tax invoices saved by this run.
     invoices: Vec<Id>,
+    /// The rows of the invoices for payment that the accountant named for the payments, and those
+    /// of them whose payment got its tax invoice.
+    picks: Vec<PickedRow>,
+    picked: std::collections::BTreeSet<Id>,
     /// The months of the documents this run posted; a month whose return is filed gets a clarifying
     /// calculation.
     posted_months: std::collections::BTreeSet<Period>,
 }
 
 impl Generator<'_, '_> {
-    fn save(&mut self, doc: Document) -> Result<()> {
-        // A tax invoice of the daily totals without the codes of its units is not posted: the run
-        // keeps it as a draft and says what to fill, the other documents are posted.
-        let without_codes =
-            crate::invoices::documents::unit_codes::daily_without_codes(self.ctx, &doc)?;
+    fn save(&mut self, mut doc: Document) -> Result<()> {
         // An adjustment is posted after its tax invoice (the check of its form), so one to a draft
         // stays a draft too: a run never fails for the invoice somebody has yet to complete.
         let to_draft = if doc.doc_type == TAX_ADJUSTMENT {
@@ -237,34 +258,21 @@ impl Generator<'_, '_> {
         } else {
             None
         };
-        let saved = self.ctx.save_document(
-            doc,
-            self.post && without_codes.is_empty() && to_draft.is_none(),
-        )?;
+        if doc.doc_type == TAX_ADJUSTMENT {
+            describe_by_invoice(&self.ctx.read(), &mut doc)?;
+        }
+        let saved = self
+            .ctx
+            .save_document(doc, self.post && to_draft.is_none())?;
         if let Some(ti) = to_draft.filter(|_| self.post) {
             self.result.warnings.put(Notice::new(
                 VatRunNotice::AdjustmentOfDraftInvoice,
                 format!(
                     "РК {} від {} — чернетка: ПН {} від {}, яку він коригує, ще не проведено. Доповніть і проведіть ПН, потім проведіть розрахунок коригування",
                     saved.number,
-                    crate::model::rates::ua_date(saved.date),
+                    ua_date(saved.date),
                     ti.number,
-                    crate::model::rates::ua_date(ti.date)
-                ),
-            ));
-        }
-        if !without_codes.is_empty() {
-            self.result.warnings.put(Notice::new(
-                VatRunNotice::DailyTotalsWithoutUnitCodes,
-                format!(
-                    "ПН {} від {} за щоденними підсумками — чернетка: немає VIN-коду чи IMEI кожної проданої одиниці (рядки {}), а без них її не проводять (пп. «е» п. 201.1 ПКУ, з 01.01.2027). Впишіть коди в «VIN / IMEI» рядка Z-звіту, позначте чернетку на вилучення й сформуйте ПН ще раз або впишіть їх у рядку ПН",
-                    saved.number,
-                    crate::model::rates::ua_date(saved.date),
-                    without_codes
-                        .iter()
-                        .map(|(i, _, _)| (i + 1).to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    ua_date(ti.date)
                 ),
             ));
         }
@@ -282,7 +290,7 @@ impl Generator<'_, '_> {
                 .rows(ROWS)
                 .iter()
                 .all(|r| r.blank_at(InvoiceRow::F.item));
-        let missing: Vec<engine::notice::Notice> = if generic {
+        let missing: Vec<module_sdk_ledger::notice::Notice> = if generic {
             Vec::new()
         } else {
             let mut w =
@@ -293,13 +301,8 @@ impl Generator<'_, '_> {
                 w.extend(crate::invoices::documents::rows::quantity_price_warnings(
                     &saved,
                 )?);
+                w.extend(separate_goods_warnings(&self.ctx.read(), &saved)?);
             }
-            w.extend(crate::invoices::documents::unit_codes::imei_warnings(
-                &self.ctx.read(),
-                &saved,
-            )?);
-            // The adjustment that names the units of an advance: not confirmed by the ДПС.
-            w.extend(crate::invoices::documents::unit_codes::unconfirmed_adjustment(&saved)?);
             w
         };
         // Adds the notices of the saved document's form, each with its code and prefixed with the
@@ -310,7 +313,7 @@ impl Generator<'_, '_> {
                 format!(
                     "{} від {}: {}",
                     saved.number,
-                    crate::model::rates::ua_date(saved.date),
+                    ua_date(saved.date),
                     w.message()
                 ),
             )?);
@@ -330,7 +333,7 @@ impl Generator<'_, '_> {
                 &read,
                 &self.org,
                 Direction::Out,
-                MomentBound::end_of_day(kernel::dates::OPEN_END),
+                MomentBound::end_of_day(module_sdk_ledger::kernel::dates::OPEN_END),
                 Some(key),
             )?
             .remove(&key)
@@ -343,19 +346,31 @@ impl Generator<'_, '_> {
                 .iter()
                 .find(|s| s.group.recorder == step.group.recorder && s.delta() == step.delta())
             {
-                Some(mine) => draft::displaced_invoices(&read, &self.org, mine, &all)?,
-                None => draft::displaced_invoices(&read, &self.org, step, steps)?,
+                Some(mine) => draft::displaced_invoices(&read, (&self.org, key), mine, &all)?,
+                None => draft::displaced_invoices(&read, (&self.org, key), step, steps)?,
             }
         } else {
             Vec::new()
         };
-        let Some(doc) = invoice_draft(&read, &self.org, key, step, steps, &mut self.result)? else {
+        let source = step.group.recorder;
+        let picks: Vec<&PickedRow> = self.picks.iter().filter(|p| p.source == source).collect();
+        let draft = invoice_draft(&read, &self.org, key, step, steps, &mut self.result, &picks)?;
+        let Some(doc) = draft else {
             return Ok(());
         };
+        if step.basis() == first_event::EventKind::Payment {
+            self.picked.insert(source);
+        }
         if !displaced.is_empty() {
             let numbers: Vec<String> = displaced
                 .iter()
-                .map(|(d, _)| format!("{} від {}", d.number, kernel::format_date_ua(d.date)))
+                .map(|(d, _)| {
+                    format!(
+                        "{} від {}",
+                        d.number,
+                        module_sdk_ledger::kernel::format_date_ua(d.date)
+                    )
+                })
                 .collect();
             self.result.warnings.put(Notice::new(
                 VatRunNotice::PaymentDisplacedInvoice,
@@ -398,7 +413,7 @@ impl Generator<'_, '_> {
                 format!(
                     "ПН {} від {} складено датою відвантаження на {}, а оплата покрила лише {}: розрахунок коригування з типом причини 20 до частини накладної програма не складає — складіть його вручну (п. 25 Порядку № 1307)",
                     invoice.number,
-                    crate::model::rates::ua_date(invoice.date),
+                    ua_date(invoice.date),
                     crate::model::rates::money(total),
                     crate::model::rates::money(part)
                 ),
@@ -412,7 +427,7 @@ impl Generator<'_, '_> {
         crate::invoices::documents::rows::set(
             &mut doc.header,
             h.tax_invoice,
-            engine::typed::Link::new(invoice.id),
+            module_sdk_ledger::typed::Link::new(invoice.id),
         );
         crate::invoices::documents::rows::set(&mut doc.header, h.kind, AdjustmentKind::Decrease);
         crate::invoices::documents::rows::set(&mut doc.header, h.reason, AdjustmentReason::Error);
@@ -420,7 +435,7 @@ impl Generator<'_, '_> {
         crate::invoices::documents::rows::set(
             &mut doc.header,
             h.correct_invoice,
-            engine::typed::Link::new(correct),
+            module_sdk_ledger::typed::Link::new(correct),
         );
         for key in [ih.counterparty.erased(), ih.contract.erased()] {
             crate::invoices::documents::rows::fill_field(&invoice.header, &mut doc.header, key);
@@ -430,7 +445,13 @@ impl Generator<'_, '_> {
             "Розрахунок коригування до зайво складеної ПН {} (тип причини 20, п. 25 Порядку № 1307)",
             invoice.number
         );
-        *doc.rows_mut(ROWS) = crate::invoices::documents::tax_adjustment::redundant_rows(invoice)?;
+        // An adjustment to an invoice with an earlier one bears no rows (п. 25 абз. 9).
+        let read: &ReadCtx<'_> = self.ctx;
+        let earlier = crate::invoices::documents::tax_adjustment::earlier_of_redundant(read, &doc)?;
+        if earlier.is_none() {
+            *doc.rows_mut(ROWS) =
+                crate::invoices::documents::tax_adjustment::redundant_rows(invoice)?;
+        }
         self.save(doc)
     }
 
@@ -468,97 +489,66 @@ impl Generator<'_, '_> {
         self.save(doc)?;
         self.save(second)
     }
-}
 
-/// Generates drafts (or posted documents with `post`) for a period.
-pub fn generate(ctx: &mut WriteCtx<'_>, org: &Id, period: Period, post: bool) -> Result<Generated> {
-    ctx.catalog_item_of("organization", org)?;
-    let events = first_event::load(
-        ctx,
-        org,
-        Direction::Out,
-        MomentBound::end_of_day(period.last_day()),
-        None,
-    )?;
-    // The policy the group of a Z-report follows (its module tells it,
-    // `engine::vat::daily_invoice`).
-    let policy = ctx.policy(org, period.last_day())?;
-    let mut g = Generator {
-        ctx,
-        org: *org,
-        post,
-        result: GenerateResult {
-            created: Vec::new(),
-            skipped: Vec::new(),
-            warnings: engine::notice::Notices::default(),
-            corrections: Vec::new(),
-        },
-        created: Vec::new(),
-        invoices: Vec::new(),
-        posted_months: Default::default(),
-    };
-    // Drafts from earlier runs that the first event no longer covers are marked for deletion before
-    // the new ones are drawn up.
-    g.stale_drafts(period)?;
-    // Consolidated tax invoices of the contracts with continuous supply (п. 201.4 ПКУ).
-    let walked: Vec<(ContractKey, Vec<Step>)> = events
-        .into_iter()
-        .map(|(k, list)| (k, first_event::walk(list)))
-        .collect();
-    let mut handled: Vec<ContractKey> = Vec::new();
-    let mut non_payers: Vec<Continuous> = Vec::new();
-    for (key, steps) in &walked {
-        let mut warnings = Vec::new();
-        let c = continuous_of(g.ctx, *key, steps, period, &mut warnings)?;
-        g.result.warnings.extend(warnings);
-        let Some(c) = c else { continue };
-        handled.push(*key);
-        if reason_type_for(g.ctx, key.counterparty, period.last_day())?
-            == Some(ReasonType::NonPayer)
-        {
-            non_payers.push(c);
-        } else {
-            g.consolidated(period, std::slice::from_ref(&c), false, &walked)?;
-        }
-    }
-    if !non_payers.is_empty() {
-        g.consolidated(period, &non_payers, true, &walked)?;
-    }
-    for (key, steps) in walked.iter().cloned() {
-        let key: ContractKey = key;
-        if handled.contains(&key) {
-            // The consolidated invoice covers the steps of the month; the earlier and later steps
-            // are not part of this period.
-            continue;
-        }
-        // Z-reports of one day are grouped. The groups of earlier days are issued before a
-        // decrease, so that a return can be adjusted against the invoice of its sale day.
-        let mut retail: std::collections::BTreeMap<RetailKey, Vec<Step>> = Default::default();
-        let mut expanded: Vec<Step> = Vec::with_capacity(steps.len());
-        for step in &steps {
-            let retail_doc = g
-                .ctx
-                .document_opt(&step.group.recorder)?
-                .is_some_and(|d| is_retail_report(g.ctx.app(), &d.doc_type));
-            match retail_doc.then(|| split_retail(step)).flatten() {
-                Some((sale, ret)) => {
-                    expanded.push(sale);
-                    expanded.push(ret);
-                }
-                None => expanded.push(step.clone()),
+    /// Consolidated tax invoices of the contracts with continuous supply (п. 201.4 ПКУ): one for
+    /// each buyer that is a VAT payer, one for all the non-payers. Returns these contracts.
+    fn continuous_supplies(
+        &mut self,
+        period: Period,
+        walked: &[(ContractKey, Vec<Step>)],
+    ) -> Result<Vec<ContractKey>> {
+        let mut handled: Vec<ContractKey> = Vec::new();
+        let mut non_payers: Vec<Continuous> = Vec::new();
+        for (key, steps) in walked {
+            let mut warnings = Vec::new();
+            let supply = continuous_of(self.ctx, *key, steps, period, &mut warnings)?;
+            self.result.warnings.extend(warnings);
+            let Some(supply) = supply else { continue };
+
+            handled.push(*key);
+            if reason_type_for(self.ctx, key.counterparty, period.last_day())?
+                == Some(ReasonType::NonPayer)
+            {
+                non_payers.push(supply);
+            } else {
+                self.consolidated(period, std::slice::from_ref(&supply), false, walked)?;
             }
         }
-        let steps = expanded;
+        if !non_payers.is_empty() {
+            self.consolidated(period, &non_payers, true, walked)?;
+        }
+        Ok(handled)
+    }
+
+    /// The tax invoices and adjustments of one contract for the steps of its first event in the
+    /// month.
+    fn invoices_of_contract(
+        &mut self,
+        key: ContractKey,
+        steps: &[Step],
+        period: Period,
+        policy: &AccountingPolicy,
+    ) -> Result<()> {
         // Computes the lots of the advance before every shipment of the month that offsets it, in
         // one walk of the contract.
-        let mut offsetting = rate_change::offsetting(g.ctx, &g.org, key, &steps, period)?;
+        let mut offsetting = rate_change::offsetting(self.ctx, &self.org, key, steps, period)?;
+        // Z-reports of one day are grouped. The groups of earlier days are issued before a
+        // decrease, so that a return can be adjusted against the invoice of its sale day.
+        let mut retail: BTreeMap<RetailKey, Vec<Step>> = BTreeMap::new();
+
         for (i, step) in steps.iter().enumerate() {
-            if !period.contains(step.group.moment.date) {
+            let moment = step.group.moment;
+            if !period.contains(moment.date) {
                 continue;
             }
             let delta = step.delta();
+            // An increase of the price that takes the buyer's earlier payment has adjustments of
+            // its own, whatever the first event shows.
+            if !delta.is_negative() && self.surcharge(key, step)? {
+                continue;
+            }
             if delta.is_positive() {
-                let source = g.ctx.document_opt(&step.group.recorder)?;
+                let source = self.ctx.document_opt(&step.group.recorder)?;
                 // The first event of the opening balances (a debt or an advance, with VAT or
                 // without) took place before the books started, and its tax invoice was drawn up in
                 // the previous program (п. 187.1, 198.2, 198.6 ПКУ, `first_event::is_opening`). So
@@ -569,57 +559,158 @@ pub fn generate(ctx: &mut WriteCtx<'_>, org: &Id, period: Period, post: bool) ->
                 {
                     continue;
                 }
-                match source.filter(|d| is_retail_report(g.ctx.app(), &d.doc_type)) {
-                    Some(z) => {
+                match source.filter(|d| is_retail_report(self.ctx.app(), &d.doc_type)) {
+                    Some(report) => {
                         // An option of the grouping that does not read stops the generation with
                         // its error: the group is the payer's choice, never guessed.
-                        let part = engine::vat::daily_invoice_group(g.ctx.app(), &policy, &z)?;
+                        let part = module_sdk_ledger::vat::daily_invoice_group(
+                            self.ctx.app(),
+                            policy,
+                            &report,
+                        )?;
                         retail
-                            .entry((key, step.group.moment.date, part))
+                            .entry((key, moment.date, part))
                             .or_default()
                             .push(step.clone());
                     }
-                    None => {
-                        let adjusts = step.group.events.iter().find_map(|e| e.adjusts);
-                        let done = match adjusts {
-                            Some(sale) => g.increase_adjustment(key, step, sale)?,
-                            None => false,
-                        };
-                        if !done {
-                            g.invoice(key, step, &steps)?;
-                        }
-                    }
+                    None => self.increase(key, step, steps)?,
                 }
             } else if delta.is_negative() {
                 let due: Vec<RetailKey> = retail
                     .keys()
-                    .filter(|(_, d, _)| *d <= step.group.moment.date)
+                    .filter(|(_, date, _)| *date <= moment.date)
                     .cloned()
                     .collect();
-                for k in due {
-                    if let Some(group) = retail.remove(&k) {
-                        g.retail_invoices(k.0, k.1, &group)?;
+                for day in due {
+                    if let Some(group) = retail.remove(&day) {
+                        self.retail_invoices(day.0, day.1, &group)?;
                     }
                 }
-                g.adjustments(key, step)?;
+                self.adjustments(key, step)?;
             }
-            // A shipment that offsets an advance: the adjustment that names the units the advance
-            // paid for in its tax invoice, and — of an advance at another rate than the goods — the
-            // adjustment with the code 104 of the rate.
+            // A shipment that offsets an advance at another rate than the goods: the adjustment with
+            // the code 104 of the rate.
             if !delta.is_negative() && step.group.has(first_event::EventKind::Shipment) {
-                g.advance_units(key, step, &steps)?;
-                g.rate_change(key, step, offsetting[i].take())?;
+                self.rate_change(key, step, offsetting[i].take())?;
             }
         }
-        for ((k, date, _), group) in retail {
-            g.retail_invoices(k, date, &group)?;
+
+        for ((key, date, _), group) in retail {
+            self.retail_invoices(key, date, &group)?;
+        }
+        Ok(())
+    }
+
+    /// The decreases of the price of the month that have no adjustment because the buyer has not
+    /// settled the new price yet (the policy «Дата РК на знижку»): the run says when it comes.
+    fn unsettled_discounts(&mut self, steps: &[Step], period: Period) {
+        let released = |doc: Id| steps.iter().any(|s| s.released && s.group.recorder == doc);
+        for step in steps {
+            let doc = step.group.recorder;
+            let waits = !step.released
+                && period.contains(step.group.moment.date)
+                && (step.group.events)
+                    .iter()
+                    .any(|e| e.decrease_date == DecreaseDate::UntilSettled);
+            if waits && !released(doc) {
+                self.result.skipped.push(Skipped {
+                    reason: "Розрахунок коригування на знижку ще не складено: покупець не \
+                             розрахувався за новою ціною. Його буде складено датою остаточного \
+                             розрахунку (облікова політика, «Дата РК на знижку»)"
+                        .to_string(),
+                    source_document: doc,
+                    doc_id: None,
+                });
+            }
         }
     }
+
+    /// Refuses the rows named for a payment that got no tax invoice in this run: the choice would be
+    /// lost without a word.
+    fn picks_used(&self) -> Result<()> {
+        match self.picks.iter().find(|p| !self.picked.contains(&p.source)) {
+            None => Ok(()),
+            Some(p) => Err(Error::field(
+                format!("{}[{}].source", advance_goods::ADVANCE_ROWS, p.index),
+                "Для цієї оплати нової податкової накладної на аванс немає: її вже складено, або оплата не є першою подією цього місяця",
+            )),
+        }
+    }
+
+    /// An increase of the first event: an adjustment of the invoice of the sale the event corrects,
+    /// else a tax invoice.
+    fn increase(&mut self, key: ContractKey, step: &Step, steps: &[Step]) -> Result<()> {
+        let sale = step.group.events.iter().find_map(|e| e.adjusts);
+        if let Some(sale) = sale
+            && self.increase_adjustment(key, step, sale)?
+        {
+            return Ok(());
+        }
+        self.invoice(key, step, steps)
+    }
+}
+
+/// Generates drafts (or posted documents with `post`) for a period. `picks` are the rows of the
+/// invoices for payment that the partial prepayments of the month pay for ([`advance_goods`]).
+pub fn generate(
+    ctx: &mut WriteCtx<'_>,
+    org: &Id,
+    period: Period,
+    post: bool,
+    picks: Vec<PickedRow>,
+) -> Result<Generated> {
+    ctx.catalog_item_of("organization", org)?;
+    let events = first_event::load(
+        ctx,
+        org,
+        Direction::Out,
+        MomentBound::end_of_day(period.last_day()),
+        None,
+    )?;
+    // The policy the group of a Z-report follows (its module tells it,
+    // `module_sdk_ledger::vat::daily_invoice`).
+    let policy = ctx.policy(org, period.last_day())?;
+    let mut g = Generator {
+        ctx,
+        org: *org,
+        post,
+        result: GenerateResult {
+            created: Vec::new(),
+            skipped: Vec::new(),
+            warnings: module_sdk_ledger::notice::Notices::default(),
+            corrections: Vec::new(),
+        },
+        created: Vec::new(),
+        invoices: Vec::new(),
+        picks,
+        picked: Default::default(),
+        posted_months: Default::default(),
+    };
+    // Drafts from earlier runs that the first event no longer covers are marked for deletion before
+    // the new ones are drawn up.
+    g.stale_drafts(period)?;
+    let mut walked: Vec<(ContractKey, Vec<Step>)> = Vec::new();
+    for (key, list) in events {
+        walked.push((key, first_event::steps(&g.ctx.read(), list)?));
+    }
+    let continuous = g.continuous_supplies(period, &walked)?;
+    for (key, steps) in &walked {
+        // The consolidated invoice covers the steps of the month; the earlier and later steps are
+        // not part of this period.
+        if !continuous.contains(key) {
+            g.invoices_of_contract(*key, steps, period, &policy)?;
+        }
+        g.unsettled_discounts(steps, period);
+    }
+
+    g.picks_used()?;
     g.special(period)?;
     // Draws up the consolidated tax invoice «на себе» for the refunds of a prepayment past the
     // term.
     g.refund_self_invoice(period)?;
     g.share_recalculation(period)?;
+    g.uncharged_payments(period)?;
+    g.manual_liabilities(period)?;
     // When a document is posted in a month whose return is filed, the program drafts the clarifying
     // calculation (п. 50.1 ПКУ) instead of leaving the accountant to guess.
     let months = std::mem::take(&mut g.posted_months);

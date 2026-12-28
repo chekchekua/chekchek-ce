@@ -799,14 +799,19 @@ impl Invariant for CostColumnsEqualEntries {
         let mut qty = vec![kernel::Qty::ZERO; rows.len()];
         for r in &requests {
             let line = r.request.line_no;
+            // The parts of a set have the item of their row in its mark; the quantity of the row is
+            // counted once, by the first part.
+            let goods = r.request.row_goods()?;
             let item = row_of_line(rows.len(), line)
                 .and_then(|i| rows.get(i).map(|row| (i, row)))
                 .map(|(i, row)| -> Result<_> { Ok((i, row.get_id("item")?)) })
                 .transpose()?;
             match item {
-                Some((i, Some(it))) if it == r.request.item => {
-                    if let Some(q) = qty.get_mut(i) {
-                        *q += r.request.qty;
+                Some((i, Some(it))) if it == goods.item => {
+                    if goods.line == line
+                        && let Some(q) = qty.get_mut(i)
+                    {
+                        *q += goods.qty;
                     }
                 }
                 Some((i, _)) => out.push(

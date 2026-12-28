@@ -92,6 +92,7 @@ Future<CatalogItemHarness> _pump(
   FakeRpc rpc,
   String type, {
   String? id,
+  ChoiceRequest? choice,
 }) async {
   await initializeDateFormatting('uk_UA');
   tester.view.physicalSize = const Size(1600, 1000);
@@ -120,6 +121,7 @@ Future<CatalogItemHarness> _pump(
           body: CatalogItemForm(
             meta: metas.firstWhere((m) => m.code == type),
             id: id,
+            choice: choice,
           ),
         ),
       ),
@@ -247,6 +249,94 @@ void main() {
       await card.field('kind').choose('З постачальником');
       expect(rpc.count('choice.links.calculate'), 2);
       expect(card.name.isReadOnly, isFalse);
+    },
+  );
+
+  /// A new contract that opens with the kinds [opened]; each answer of the
+  /// links brings the state of the kind that [links] gives.
+  FakeRpc newContract(
+    List<String> opened,
+    JsonMap Function(JsonMap params) links,
+  ) => _rpc()
+    ..on(
+      'catalog.new',
+      (_) => {
+        'item': {
+          'name': '',
+          'parent': null,
+          'isGroup': false,
+          'data': {
+            'org': orgId,
+            r'org$': 'ТОВ «Приклад Трейд»',
+            'kind': 'SALE',
+          },
+        },
+        'fieldStates': {
+          'kind': {'options': opened},
+        },
+      },
+    )
+    ..on(
+      'choice.links.calculate',
+      (p) => {
+        'changes': <Object?>[],
+        'notices': <Object?>[],
+        'fieldStates': {'kind': links(p)},
+      },
+    );
+
+  testWidgets(
+    'a contract created from the field of a sale offers the kinds the field takes after its other fields change',
+    (tester) async {
+      final card = await _pump(
+        tester,
+        // The links know the organization, not the field: it offers every kind.
+        newContract(['SALE', 'OTHER'], (_) => {'hint': 'Змінено вручну'}),
+        'contract',
+        choice: (
+          form: 'document:trade.sales_invoice',
+          field: 'contract',
+          table: null,
+          org: orgId,
+          date: '2026-03-31',
+          values: const {},
+          row: null,
+        ),
+      );
+      final kind = card.field('kind');
+      expect(kind.dropdown.options, ['З покупцем', 'Інший']);
+      await kind.choose('Інший');
+      expect(kind.stateHint, 'Змінено вручну');
+      expect(kind.dropdown.options, ['З покупцем', 'Інший']);
+    },
+  );
+
+  testWidgets(
+    'a contract created in the catalog follows the kinds of the links, narrower or wider',
+    (tester) async {
+      final card = await _pump(
+        tester,
+        newContract(
+          ['SALE', 'OTHER'],
+          (p) => asJsonMap(p['values'])['kind'] == 'OTHER'
+              ? {
+                  'options': ['SALE', 'PURCHASE', 'OTHER'],
+                }
+              : {
+                  'options': ['SALE'],
+                },
+        ),
+        'contract',
+      );
+      final kind = card.field('kind');
+      await kind.choose('Інший');
+      expect(kind.dropdown.options, [
+        'З покупцем',
+        'З постачальником',
+        'Інший',
+      ]);
+      await kind.choose('З покупцем');
+      expect(kind.dropdown.options, ['З покупцем']);
     },
   );
 

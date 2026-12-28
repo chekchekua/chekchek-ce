@@ -5,7 +5,7 @@
 //!
 //! The lines follow the current form (наказ Мінфіну від 20.10.2015 № 897 у ред. наказу від
 //! 20.02.2023 № 101) in whole hryvnias: 01 income, 02 financial result before taxation, 03 РІ
-//! differences (appendix РІ: 1.1.1, 1.1.2, 1.2.1 АМ, 1.2.2, 2.1.1, 2.1.2, 2.2.1, 2.2.2, 3.2.4;
+//! differences (appendix РІ: 1.1.1, 1.1.2, 1.2.1 АМ, 1.2.2, 2.1.1, 2.1.2, 2.2.1, 2.2.1.1, 2.2.2, 3.2.4;
 //! appendix АМ: the tax depreciation by tax group, «АМ А3» … «АМ 1.2.1»), 04 object of taxation, 06
 //! tax, 17 tax of the period, 18 tax of the previous period of the year, 19 change. The amounts are
 //! those of the closing step `closing.profit_tax`.
@@ -15,22 +15,32 @@ pub mod print {
 }
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::kinds::Organization;
-use engine::notice::{Notice, Notices};
-use engine::prelude::*;
-use engine::report::{AccountAnalysis, params_object, std_params};
-use engine::typed::{DocFields, FieldSet, Kind, Ref, ReportParams, ReportRow, ReportRowValues};
-use kernel::{Percent, TaxPeriod, TaxPeriodKind, Year};
-use regforms::forms::Dec0;
-use regforms::{DocState, ReportPeriod};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Percent, TaxPeriod, TaxPeriodKind, Year};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{AccountAnalysis, params_object, std_params};
+use module_sdk_ledger::typed::{
+    DocFields, FieldSet, Kind, Ref, ReportParams, ReportRow, ReportRowValues,
+};
+use module_sdk_ledger::xml::forms::Dec0;
+use module_sdk_ledger::xml::service;
+use module_sdk_ledger::xml::{DocState, ReportPeriod};
 use serde::Serialize;
 
-use crate::closing::{ProfitTaxComputation, percent, reserve_remark, reserve_warnings};
+use crate::closing::single_tax_notices::single_tax_notices;
+use crate::closing::{ProfitTaxComputation, percent, pre_start, reserve_remark, reserve_warnings};
 use crate::domain::format::money;
 use crate::queries::profit_tax_regime::ProfitTaxRegime;
 use crate::queries::tax_losses::LossSource;
-use crate::regforms::j0100130::{J0100130, ReturnValues, differences_decision, values_for};
+use crate::regforms::j0100130::{
+    J0100130, ReturnValues, differences_decision, undeclared, values_for,
+};
+use crate::regforms::j0110630::AmValues;
+use crate::regforms::j0114830::MpzValues;
 use crate::rules::notices::{ClosingDeclarationNotice, ClosingFormNotice, ClosingNotice};
 
 /// A line of the declaration.
@@ -171,12 +181,18 @@ fn special_lines(v: &ReturnValues) -> Vec<DeclarationLine> {
             1,
         ));
     }
-    lines.push(line(
+    lines.extend(tax_lines(v));
+    lines
+}
+
+/// Lines 17–19: the tax of the period and its change.
+fn tax_lines(v: &ReturnValues) -> Vec<DeclarationLine> {
+    let mut lines = vec![line(
         "17",
         "Податок на прибуток за звітний (податковий) період",
         v.r017,
         0,
-    ));
+    )];
     if !v.r018.is_zero() {
         lines.push(line(
             "18",
@@ -190,6 +206,151 @@ fn special_lines(v: &ReturnValues) -> Vec<DeclarationLine> {
         "Сума податку на прибуток, що підлягає сплаті або зменшенню (рядок 17 − рядок 18)",
         v.r019,
         0,
+    ));
+    lines
+}
+
+/// A line of the appendix РІ: the code, the label and the amount.
+type Difference = (&'static str, &'static str, Dec0);
+
+/// The differences of the appendix РІ.
+fn ri_lines(v: &ReturnValues) -> impl Iterator<Item = Difference> {
+    ri_assets(v).into_iter().chain(ri_provisions_and_others(v))
+}
+
+/// The differences of the non-current assets (ст. 138; п. 43-1 підрозд. 4 розд. XX ПКУ).
+fn ri_assets(v: &ReturnValues) -> [Difference; 11] {
+    [
+        (
+            "РІ 1.1.1",
+            "Сума нарахованої амортизації основних засобів або нематеріальних активів відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності (пункт 138.1 статті 138 розділу III Податкового кодексу України) (+)",
+            v.ri_0111,
+        ),
+        (
+            "РІ 1.1.2",
+            "Сума залишкової вартості окремого об'єкта основних засобів або нематеріальних активів, визначеної відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності, у разі ліквідації або продажу такого об'єкта (пункт 138.1 статті 138 розділу III Податкового кодексу України) (+)",
+            v.ri_0112,
+        ),
+        (
+            "РІ 1.1.3",
+            "Сума залишкової вартості окремого об'єкта невиробничих основних засобів або невиробничих нематеріальних активів, визначеної відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності, у разі ліквідації або продажу такого об'єкта (пункт 138.1 статті 138 розділу III Податкового кодексу України) (+)",
+            v.ri_0113,
+        ),
+        (
+            "РІ 1.1.1.1",
+            "Сума уцінки та втрат від зменшення корисності основних засобів або нематеріальних активів, включених до витрат звітного періоду (п. 138.1 ПКУ) (+)",
+            v.ri_01111,
+        ),
+        (
+            "РІ 1.2.1 АМ",
+            "Сума розрахованої амортизації необоротних активів відповідно до пункту 138.3 статті 138 Податкового кодексу України (−)",
+            v.ri_0121,
+        ),
+        (
+            "РІ 1.2.2",
+            "Залишкова вартість окремого об'єкта необоротних активів, визначена з урахуванням положень статті 138 Податкового кодексу України, у разі його ліквідації або продажу (−)",
+            v.ri_0122,
+        ),
+        (
+            "РІ 1.2.3",
+            "Сума первісної вартості придбання або виготовлення окремого об'єкта невиробничих основних засобів або невиробничих нематеріальних активів та витрат на їх ремонт, реконструкцію, модернізацію або інші поліпшення у разі продажу такого об'єкта, але не більше суми доходу (виручки), отриманої від такого продажу (пункт 138.2 статті 138 розділу III Податкового кодексу України) (−)",
+            v.ri_0123,
+        ),
+        (
+            "РІ 1.2.1.1",
+            "Сума дооцінки основних засобів або нематеріальних активів у межах попередньо віднесених до витрат уцінки (п. 138.2 ПКУ) (−)",
+            v.ri_01211,
+        ),
+        (
+            "РІ 1.2.1.2",
+            "Сума вигід від відновлення корисності основних засобів або нематеріальних активів у межах попередньо віднесених до витрат втрат від зменшення корисності (п. 138.2 ПКУ) (−)",
+            v.ri_01212,
+        ),
+        (
+            "РІ 4.1.17.1",
+            "Сума нарахованої амортизації основних засобів відповідно до пункту 43¹ підрозділу 4 розділу ХХ Податкового кодексу України протягом податкових (звітних) періодів, в яких здійснювалося нарахування амортизації із застосуванням мінімально допустимих строків амортизації основних засобів (+)",
+            v.ri_041171,
+        ),
+        (
+            "РІ 4.2.16.1",
+            "Сума розрахованої амортизації основних засобів (визначених пунктом 43¹ підрозділу 4 розділу ХХ Податкового кодексу України) відповідно до пункту 138.3 статті 138 розділу III Податкового кодексу України за відповідні податкові (звітні) періоди (−)",
+            v.ri_042161,
+        ),
+    ]
+}
+
+/// The differences of the provisions and the reserve of doubtful debts (ст. 139 ПКУ), of the
+/// purchases from the payers of the single tax and of the losses of the past years (ст. 140).
+fn ri_provisions_and_others(v: &ReturnValues) -> [Difference; 9] {
+    [
+        (
+            "РІ 2.1.1",
+            "Сума витрат на створення забезпечень (резервів) для відшкодування наступних (майбутніх) витрат (крім забезпечення (резерву) витрат на оплату відпусток працівникам, інших виплат, пов'язаних з оплатою праці, та витрат на сплату єдиного соціального внеску, що нараховується на такі виплати) відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності (підпункт 139.1.1 пункту 139.1 статті 139 розділу III Податкового кодексу України) (+)",
+            v.ri_0211,
+        ),
+        (
+            "РІ 2.1.2",
+            "Сума витрат на формування резерву сумнівних боргів (пп. 139.2.1 ПКУ) (+)",
+            v.ri_0212,
+        ),
+        (
+            "РІ 2.2.1",
+            "Сума використання створених забезпечень (резервів) витрат, крім забезпечень на оплату відпусток та інших виплат, пов'язаних з оплатою праці (пп. 139.1.2 ПКУ) (−)",
+            v.ri_0221,
+        ),
+        (
+            "РІ 2.2.1.1",
+            "Сума коригування (зменшення) забезпечень (резервів) для відшкодування наступних (майбутніх) витрат, на яку збільшився фінансовий результат до оподаткування (пп. 139.1.2 ПКУ) (−)",
+            v.ri_02211,
+        ),
+        (
+            "РІ 2.2.2",
+            "Сума коригування (зменшення) резерву сумнівних боргів, на яку збільшено фінансовий результат до оподаткування (пп. 139.2.2 ПКУ) (−)",
+            v.ri_0222,
+        ),
+        (
+            "РІ 2.1.3",
+            "Сума витрат від списання дебіторської заборгованості понад суму резерву сумнівних боргів (пп. 139.2.1 ПКУ) (+)",
+            v.ri_0213,
+        ),
+        (
+            "РІ 2.2.3",
+            "Сума списаної дебіторської заборгованості (у тому числі за рахунок створеного резерву сумнівних боргів), що відповідає ознакам, визначеним пп. 14.1.11 ПКУ (пп. 139.2.2 ПКУ) (−)",
+            v.ri_0223,
+        ),
+        (
+            "РІ 3.1.15",
+            "Сума вартості майна, робіт, послуг (крім роялті), придбаних резидентом Дія Сіті на загальних підставах у платників єдиного податку, у розмірі, що перевищує 20 відсотків суми витрат від будь-якої діяльності за Звітом про фінансові результати попереднього року (пп. 140.5.17 ПКУ) (+)",
+            v.ri_03115,
+        ),
+        (
+            "РІ 3.2.4",
+            "Сума від'ємного значення об'єкта оподаткування минулих податкових (звітних) років (−)",
+            v.ri_0324,
+        ),
+    ]
+}
+
+/// Appendix АМ: the period's tax depreciation by row (графа 5) and line 1.2.1, which goes to РІ
+/// 1.2.1 АМ. The balance values appear in the print form and the XML.
+fn am_lines(am: &AmValues) -> Vec<DeclarationLine> {
+    let mut lines: Vec<DeclarationLine> = am
+        .rows
+        .iter()
+        .map(|r| {
+            line(
+                &format!("АМ {}", r.code),
+                &format!("{}: розрахована сума амортизації (графа 5)", r.label),
+                r.depreciation,
+                1,
+            )
+        })
+        .collect();
+    lines.push(line(
+        "АМ 1.2.1",
+        "Усього амортизації за додатком АМ (рядок А17 + рядок Н7), переноситься до рядка 1.2.1 АМ додатка РІ",
+        am.r00121,
+        1,
     ));
     lines
 }
@@ -220,105 +381,12 @@ fn declaration_lines(v: &ReturnValues, rate: Percent) -> Vec<DeclarationLine> {
             v.r003,
             0,
         ));
-        for (code, label, amount) in [
-            (
-                "РІ 1.1.1",
-                "Сума нарахованої амортизації основних засобів або нематеріальних активів відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності (пункт 138.1 статті 138 розділу III Податкового кодексу України) (+)",
-                v.ri_0111,
-            ),
-            (
-                "РІ 1.1.2",
-                "Сума залишкової вартості окремого об'єкта основних засобів або нематеріальних активів, визначеної відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності, у разі ліквідації або продажу такого об'єкта (пункт 138.1 статті 138 розділу III Податкового кодексу України) (+)",
-                v.ri_0112,
-            ),
-            (
-                "РІ 1.1.1.1",
-                "Сума уцінки та втрат від зменшення корисності основних засобів або нематеріальних активів, включених до витрат звітного періоду (п. 138.1 ПКУ) (+)",
-                v.ri_01111,
-            ),
-            (
-                "РІ 1.2.1 АМ",
-                "Сума розрахованої амортизації необоротних активів відповідно до пункту 138.3 статті 138 Податкового кодексу України (−)",
-                v.ri_0121,
-            ),
-            (
-                "РІ 1.2.2",
-                "Залишкова вартість окремого об'єкта необоротних активів, визначена з урахуванням положень статті 138 Податкового кодексу України, у разі його ліквідації або продажу (−)",
-                v.ri_0122,
-            ),
-            (
-                "РІ 1.2.1.1",
-                "Сума дооцінки основних засобів або нематеріальних активів у межах попередньо віднесених до витрат уцінки (п. 138.2 ПКУ) (−)",
-                v.ri_01211,
-            ),
-            (
-                "РІ 1.2.1.2",
-                "Сума вигід від відновлення корисності основних засобів або нематеріальних активів у межах попередньо віднесених до витрат втрат від зменшення корисності (п. 138.2 ПКУ) (−)",
-                v.ri_01212,
-            ),
-            (
-                "РІ 2.1.1",
-                "Сума витрат на створення забезпечень (резервів) для відшкодування наступних (майбутніх) витрат (крім забезпечення (резерву) витрат на оплату відпусток працівникам, інших виплат, пов'язаних з оплатою праці, та витрат на сплату єдиного соціального внеску, що нараховується на такі виплати) відповідно до національних положень (стандартів) бухгалтерського обліку або міжнародних стандартів фінансової звітності (підпункт 139.1.1 пункту 139.1 статті 139 розділу III Податкового кодексу України) (+)",
-                v.ri_0211,
-            ),
-            (
-                "РІ 2.1.2",
-                "Сума витрат на формування резерву сумнівних боргів (пп. 139.2.1 ПКУ) (+)",
-                v.ri_0212,
-            ),
-            (
-                "РІ 2.2.1",
-                "Сума витрат, які відшкодовуються за рахунок створених резервів (забезпечень), якщо витрати на їх формування збільшували фінансовий результат, і сума коригування (зменшення) забезпечень, на яку збільшився фінансовий результат (пп. 139.1.2 ПКУ) (−)",
-                v.ri_0221,
-            ),
-            (
-                "РІ 2.2.2",
-                "Сума коригування (зменшення) резерву сумнівних боргів, на яку збільшено фінансовий результат до оподаткування (пп. 139.2.2 ПКУ) (−)",
-                v.ri_0222,
-            ),
-            (
-                "РІ 2.1.3",
-                "Сума витрат від списання дебіторської заборгованості понад суму резерву сумнівних боргів (пп. 139.2.1 ПКУ) (+)",
-                v.ri_0213,
-            ),
-            (
-                "РІ 2.2.3",
-                "Сума списаної дебіторської заборгованості (у тому числі за рахунок створеного резерву сумнівних боргів), що відповідає ознакам, визначеним пп. 14.1.11 ПКУ (пп. 139.2.2 ПКУ) (−)",
-                v.ri_0223,
-            ),
-            (
-                "РІ 3.1.15",
-                "Сума вартості майна, робіт, послуг (крім роялті), придбаних резидентом Дія Сіті на загальних підставах у платників єдиного податку, у розмірі, що перевищує 20 відсотків суми витрат від будь-якої діяльності за Звітом про фінансові результати попереднього року (пп. 140.5.17 ПКУ) (+)",
-                v.ri_03115,
-            ),
-            (
-                "РІ 3.2.4",
-                "Сума від'ємного значення об'єкта оподаткування минулих податкових (звітних) років (−)",
-                v.ri_0324,
-            ),
-        ] {
-            if !amount.is_zero() {
-                lines.push(line(code, label, amount, 1));
-            }
-        }
-        // Adds appendix АМ: the period's tax depreciation by row (графа 5) and line 1.2.1, which
-        // goes to РІ 1.2.1 АМ. The balance values appear in the print form and the XML.
-        if let Some(am) = &v.am {
-            for r in &am.rows {
-                lines.push(line(
-                    &format!("АМ {}", r.code),
-                    &format!("{}: розрахована сума амортизації (графа 5)", r.label),
-                    r.depreciation,
-                    1,
-                ));
-            }
-            lines.push(line(
-                "АМ 1.2.1",
-                "Усього амортизації за додатком АМ (рядок А17 + рядок Н7), переноситься до рядка 1.2.1 АМ додатка РІ",
-                am.r00121,
-                1,
-            ));
-        }
+        lines.extend(
+            ri_lines(v)
+                .filter(|(_, _, amount)| !amount.is_zero())
+                .map(|(code, label, amount)| line(code, label, amount, 1)),
+        );
+        lines.extend(v.am.iter().flat_map(am_lines));
     }
     lines.push(line(
         "04",
@@ -344,26 +412,15 @@ fn declaration_lines(v: &ReturnValues, rate: Percent) -> Vec<DeclarationLine> {
         lines.extend(special_lines(v));
         return lines;
     }
-    lines.push(line(
-        "17",
-        "Податок на прибуток за звітний (податковий) період",
-        v.r017,
-        0,
-    ));
-    if !v.r018.is_zero() {
+    if let Some(increase) = v.mpz.as_ref().and_then(MpzValues::increase) {
         lines.push(line(
-            "18",
-            "Податок на прибуток за попередній звітний (податковий) період поточного року",
-            v.r018,
+            "06.2 МПЗ",
+            "Позитивна різниця між загальним мінімальним податковим зобов'язанням і сплаченими податками (додаток МПЗ)",
+            increase,
             0,
         ));
     }
-    lines.push(line(
-        "19",
-        "Сума податку на прибуток, що підлягає сплаті або зменшенню (рядок 17 − рядок 18)",
-        v.r019,
-        0,
-    ));
+    lines.extend(tax_lines(v));
     lines
 }
 
@@ -431,35 +488,7 @@ fn general_notes(notes: &mut Notices, c: &ProfitTaxComputation, period: TaxPerio
     for (code, text) in reserve_warnings(c) {
         notes.put(Notice::new(code, reserve_remark(code, &text)));
     }
-    // РІ 3.1.15 (пп. 140.5.17): the purchases, the limit and where its expenses come from
-    let st = &c.single_tax_purchases;
-    if st.applies && !st.purchases.is_zero() {
-        match (&st.warning, st.expenses, st.limit) {
-            (Some(w), ..) => notes.put(Notice::new(ClosingNotice::SingleTaxLimitUnknown, w.clone())),
-            (None, Some(expenses), Some(limit)) => notes.put(Notice::new(
-                ClosingDeclarationNotice::SingleTaxPurchasesLimit,
-                format!(
-                    "РІ 3.1.15 (пп. 140.5.17 ПКУ): придбано в платників єдиного податку {}; межа {} від {} ({}) = {}; перевищення {}",
-                    money(st.purchases),
-                    st.share.format_ua(),
-                    st.expenses_source.text(year),
-                    money(expenses),
-                    money(limit),
-                    money(st.excess)
-                ),
-            )),
-            (None, ..) => {}
-        }
-        if let Some(d) = st.books_from {
-            notes.put(Notice::new(
-                ClosingDeclarationNotice::SingleTaxPurchasesBeforeBooks,
-                format!(
-                    "РІ 3.1.15: облік у програмі ведеться з {}: придбання в платників єдиного податку до цієї дати не враховано — різниця може бути заниженою",
-                    kernel::format_date_ua(d)
-                ),
-            ));
-        }
-    }
+    notes.extend(single_tax_notices(&c.single_tax_purchases));
     if c.prior_losses_source != LossSource::None {
         notes.put(Notice::new(ClosingNotice::ProfitTaxPriorLosses, format!(
             "Від'ємне значення об'єкта оподаткування на 01.01.{year} — {} ({}){}",
@@ -507,7 +536,7 @@ fn special_notes(
             format!(
                 "Річна декларація резидента Дія Сіті на особливих умовах за період {} після втрати статусу (пп. 137.10.8 «б» ПКУ); подання — до {}",
                 crate::queries::capital_tax::period_text(part.from, part.to),
-                kernel::format_date_ua(s.filing_deadline)
+                module_sdk_ledger::kernel::format_date_ua(s.filing_deadline)
             ),
         ));
     }
@@ -516,15 +545,14 @@ fn special_notes(
             ClosingNotice::ProfitTaxDiiaCityRegimeChanged,
             format!(
                 "Перший податковий (звітний) період на особливих умовах — з {} (пп. 137.10.3 ПКУ): додаток ДІЯ — операції з цієї дати",
-                kernel::format_date_ua(part.from)
+                module_sdk_ledger::kernel::format_date_ua(part.from)
             ),
         ));
     }
     if v.combined {
         notes.put(Notice::new(ClosingFormNotice::CombinedYear, format!(
             "Річна декларація поєднує обидві частини року: рядок 01 — дохід усього року, рядки 02–06 — загальні умови {}, рядок 06.3 ДІЯ — особливі умови {}; рядок 17 = 06 + 06.1 КІК + 06.3 ДІЯ (п. 137.5 «в», пп. 137.10.3 ПКУ; тимчасове рішення, правило уточнюється)",
-            // saturate: the text of the day before the part of the year
-            crate::queries::capital_tax::period_text(end.year_start().first_day(), part.from.pred_opt().unwrap_or(part.from)),
+            crate::queries::capital_tax::period_text(end.year_start().first_day(), dates::prev_day(part.from)),
             crate::queries::capital_tax::period_text(part.from, part.to),
         )));
     }
@@ -539,7 +567,7 @@ fn special_notes(
         format!(
             "Податок на виведений капітал з початку року за обліком: {}; сплата — до {} (п. 57.1 ПКУ)",
             money(s.tax),
-            kernel::format_date_ua(s.payment_deadline)
+            module_sdk_ledger::kernel::format_date_ua(s.payment_deadline)
         ),
     ));
     if !v.r0061.is_zero() {
@@ -577,11 +605,9 @@ fn special_notes(
             ClosingNotice::CapitalSingleTaxPaymentsBase,
             b.text(),
         ));
-        notes.extend(
-            b.warning()
-                .map(|w| Notice::new(ClosingNotice::CapitalSingleTaxPaymentsBaseMismatch, w)),
-        );
     }
+    notes.extend(undeclared(ctx, org, part.from, end)?);
+    notes.extend(pre_start::withdrawals_notice(ctx, org, end.last_day())?);
     notes.append(s.notes);
     Ok(notes)
 }
@@ -597,15 +623,9 @@ pub fn profit_tax_declaration(
     declaration_for(ctx, org, declaration_period(year, quarter)?)
 }
 
-/// Builds the declaration for a reporting period of the return: the year or a cumulative period
-/// from 1 January ([`cumulative_quarter`]).
-pub fn declaration_for(
-    ctx: &ReadCtx<'_>,
-    org: &Id,
-    period: TaxPeriod,
-) -> Result<ProfitTaxDeclaration> {
-    let quarter = cumulative_quarter(period)?;
-    let year = period.year_of().get();
+/// The organization that files the return: a legal entity on the general system at the end of the
+/// reporting period (the dated tax profile).
+fn payer(ctx: &ReadCtx<'_>, org: &Id, end: Period) -> Result<CatalogItem> {
     let organization = match ctx.catalog_item_opt(org)? {
         Some(i) if i.catalog_type == Organization::CODE => i,
         _ => {
@@ -616,14 +636,12 @@ pub fn declaration_for(
             ));
         }
     };
-    if engine::core_catalogs::OrgKind::of(&organization)? == engine::core_catalogs::OrgKind::Fop {
+    if OrgKind::of(&organization)? == OrgKind::Fop {
         return Err(Error::business(format!(
             "«{}» — фізична особа — підприємець: декларація з податку на прибуток підприємств не подається (п. 133.1 ПКУ)",
             organization.name
         )));
     }
-    let end = period.end();
-    // The tax system at the end of the reporting period (the dated tax profile).
     if !ctx
         .tax_profile(org, end.last_day())?
         .tax_system
@@ -634,40 +652,59 @@ pub fn declaration_for(
             organization.name
         )));
     }
-    let (c, v) = values_for(ctx, org, end)?;
-    let regime = c.regime.clone();
+    Ok(organization)
+}
+
+/// The notes of the return by the regime of the payer.
+fn regime_notes(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: TaxPeriod,
+    c: &ProfitTaxComputation,
+    v: &ReturnValues,
+) -> Result<Notices> {
     let mut notes = Notices::default();
     if v.special {
-        notes.append(special_notes(ctx, org, period, &v)?);
+        notes.append(special_notes(ctx, org, period, v)?);
         if v.combined {
-            general_notes(&mut notes, &c, period);
+            general_notes(&mut notes, c, period);
         }
-    } else {
-        general_notes(&mut notes, &c, period);
-        if let Some(text) = crate::queries::capital_tax::regime_year_text(ctx, org, year)? {
-            notes.put(Notice::new(
-                ClosingNotice::ProfitTaxDiiaCityRegimeChanged,
-                text,
-            ));
-        }
+        return Ok(notes);
     }
-    let decision = differences_decision(ctx, org, end, &c)?;
-    notes.extend(
-        decision
-            .warning
-            .map(|w| Notice::new(ClosingFormNotice::DifferencesDecisionMissing, w)),
-    );
-    let (xml, file_name) = match regforms::service::build(
+    general_notes(&mut notes, c, period);
+    notes.extend(pre_start::return_notices(
         ctx,
-        &regforms::service::BuildParams {
-            org: *org,
-            form: J0100130.to_string(),
-            period: report_period(period),
-            state: DocState::Original,
-            doc_id: None,
-            params: Default::default(),
-        },
-    ) {
+        org,
+        period.end(),
+        &period.label_ua(),
+        c,
+    )?);
+    let year = period.year_of().get();
+    if let Some(text) = crate::queries::capital_tax::regime_year_text(ctx, org, year)? {
+        notes.put(Notice::new(
+            ClosingNotice::ProfitTaxDiiaCityRegimeChanged,
+            text,
+        ));
+    }
+    Ok(notes)
+}
+
+/// The DPS XML of the return and its file name. Without them, the notes say why.
+fn return_xml(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: TaxPeriod,
+    notes: &mut Notices,
+) -> (String, Option<String>) {
+    let params = service::BuildParams {
+        org: *org,
+        form: J0100130.to_string(),
+        period: report_period(period),
+        state: DocState::Original,
+        doc_id: None,
+        params: Default::default(),
+    };
+    match service::build(ctx, &params) {
         Ok(built) => {
             for i in built.assembled.issues.iter().filter(|i| i.is_error()) {
                 notes.put(Notice::new(
@@ -687,15 +724,37 @@ pub fn declaration_for(
             ));
             (String::new(), None)
         }
-    };
+    }
+}
+
+/// Builds the declaration for a reporting period of the return: the year or a cumulative period
+/// from 1 January ([`cumulative_quarter`]).
+pub fn declaration_for(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: TaxPeriod,
+) -> Result<ProfitTaxDeclaration> {
+    let quarter = cumulative_quarter(period)?;
+    payer(ctx, org, period.end())?;
+    let (c, v) = values_for(ctx, org, period.end())?;
+
+    let mut notes = regime_notes(ctx, org, period, &c, &v)?;
+    let decision = differences_decision(ctx, org, period.end(), &c)?;
+    notes.extend(
+        decision
+            .warning
+            .map(|w| Notice::new(ClosingFormNotice::DifferencesDecisionMissing, w)),
+    );
+    let (xml, file_name) = return_xml(ctx, org, period, &mut notes);
+
     Ok(ProfitTaxDeclaration {
         org: *org,
-        year,
+        year: period.year_of().get(),
         quarter,
         period_label: period.label_ua(),
         // Cumulative from the start of the part of the year that is under the period's regime.
         from: c.part.from,
-        to: end.last_day(),
+        to: period.last_day(),
         lines: declaration_lines(&v, c.rate),
         tax: Amount::new(v.r017.decimal()),
         tax_previous_period: Amount::new(v.r018.decimal()),
@@ -703,8 +762,8 @@ pub fn declaration_for(
         loss_carried_forward: quarter.is_none().then_some(c.loss_carried_forward),
         notes,
         differences_decision: decision.text,
+        regime: c.regime.clone(),
         computation: c,
-        regime,
         values: v,
         xml,
         file_name,
@@ -819,7 +878,7 @@ impl Report for ProfitTaxDeclarationReport {
             format!(
                 "{org_name} · {} (наростаючим підсумком з {}) · грн",
                 d.period_label,
-                kernel::format_date_ua(d.from)
+                module_sdk_ledger::kernel::format_date_ua(d.from)
             ),
             DeclarationRow::columns(),
         );
@@ -839,7 +898,7 @@ impl Report for ProfitTaxDeclarationReport {
                 Some(acc::DEPRECIATION.code())
             } else if matches!(l.code.as_str(), "РІ 2.1.2" | "РІ 2.2.2" | "РІ 2.2.3") {
                 Some(acc::DOUBTFUL_DEBTS_PROVISION.code())
-            } else if matches!(l.code.as_str(), "РІ 2.1.1" | "РІ 2.2.1") {
+            } else if matches!(l.code.as_str(), "РІ 2.1.1" | "РІ 2.2.1" | "РІ 2.2.1.1") {
                 Some(acc::PROVISIONS.code())
             } else {
                 None
@@ -860,7 +919,7 @@ impl Report for ProfitTaxDeclarationReport {
             }
             if matches!(
                 l.code.as_str(),
-                "04" | "06" | "06.1 КІК" | "06.3 ДІЯ" | "17" | "19"
+                "04" | "06" | "06.1 КІК" | "06.2 МПЗ" | "06.3 ДІЯ" | "17" | "19"
             ) {
                 row = row.style(RowStyle::Total);
             }

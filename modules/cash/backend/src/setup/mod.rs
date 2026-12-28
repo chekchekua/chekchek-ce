@@ -6,13 +6,14 @@ pub mod norms;
 pub mod samples;
 pub mod seed;
 
-use engine::ModuleBuilder;
-use engine::app::Seed;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::cash::treasury;
 
 /// Registers the seeders.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.predefined(
-        <engine::kinds::ExpenseItem as engine::typed::Kind>::CODE,
+        <module_sdk_ledger::kinds::ExpenseItem as module_sdk_ledger::typed::Kind>::CODE,
         seed::EXPENSE_ITEMS,
     );
     m.seed(Seed::run("cash.items", seed::seed));
@@ -24,10 +25,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             seed::seed_tax_payees,
         )
         // Runs once more when a database made without the reference data pack gets the accounts.
-        .reading(&[engine::accounting::cash::treasury::TREASURY_SET.code]),
+        .reading(&[treasury::TREASURY_SET.code]),
     );
     m.norms(norms::NORM_DEFS);
     // Their built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/cash.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/cash.yaml"));
     demo::register(m);
 }

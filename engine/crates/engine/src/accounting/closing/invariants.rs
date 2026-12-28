@@ -13,15 +13,19 @@
 //!   closing turns it into «потребує перезакриття» (its fingerprint differs). `Cl·Bus`: the closing
 //!   of a later month (rejected by the orchestrator before its steps) and the approval of the
 //!   statements stop while an earlier closed month needs re-closing; `integrity.start` reports it.
-//!   The two rules above skip such months, because their figures are checked again after the
+//!   A month that an update of the program leaves as it was closed ([`super::left`]) is none of
+//!   them. The two rules above skip such months, because their figures are checked again after the
 //!   re-closing.
 //!
 //! The step `final_checks` checks the first two rules at the moment of the closing;
 //! `integrity.start` also sees a later change of a closed month (a document posted after the lock
 //! date was moved back without reopening the month).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::gl::{acc, end_of};
-use super::orchestrator::{MonthStatus, load_rows};
+use super::left::Standing;
+use super::orchestrator::{ClosingState, Judged, load_rows, months_under_check};
 use crate::accounting::format::{money, period_title};
 use serde::Serialize;
 
@@ -37,26 +41,33 @@ fn closed_months(
     ctx: &ReadCtx<'_>,
     org: &Id,
     area: &Area,
-) -> Result<Vec<(Period, Option<Id>, MonthStatus)>> {
+) -> Result<Vec<(Period, Option<Id>, Standing)>> {
     let rows: Vec<_> = load_rows(ctx, org)?
         .into_iter()
         .filter(|r| {
-            area.from.is_none_or(|f| r.period.last_day() >= f)
+            r.state == ClosingState::Closed
+                && area.from.is_none_or(|f| r.period.last_day() >= f)
                 && area.to.is_none_or(|t| r.period.last_day() <= t)
         })
         .collect();
     // Compares the closed months with the ledger in one read of it, by the regulated fingerprint. A
     // month whose analytics alone changed (`ANALYTICS_ONLY`) keeps its regulated figures, so it
     // blocks neither the next month's closing nor the approval of the statements.
-    let statuses =
-        super::orchestrator::regulated_statuses(ctx, org, &rows.iter().collect::<Vec<_>>())?;
-    let mut out = Vec::new();
-    for (r, status) in rows.into_iter().zip(statuses) {
-        if matches!(status, MonthStatus::Closed | MonthStatus::NeedsReclose) {
-            out.push((r.period, r.doc_id, status));
-        }
-    }
-    Ok(out)
+    let read: Vec<_> = rows.iter().collect();
+    let stale = super::orchestrator::stalenesses_of(ctx, org, &read)?;
+    let standings = super::left::standings(ctx, &read, &stale)?;
+    Ok(rows
+        .iter()
+        .zip(stale.iter().zip(standings))
+        .map(|(r, (stale, standing))| {
+            let standing = if stale.regulated_current() {
+                Standing::Current
+            } else {
+                standing
+            };
+            (r.period, r.doc_id, standing)
+        })
+        .collect())
 }
 
 /// The closed months of the area as [`closed_months`] returns them, computed once per check: their
@@ -67,8 +78,8 @@ fn closed_months_of_check(
     ctx: &CheckCtx<'_>,
     org: &Id,
     area: &Area,
-) -> Result<Vec<(Period, Option<Id>, MonthStatus)>> {
-    type Months = Vec<(Period, Option<Id>, MonthStatus)>;
+) -> Result<Vec<(Period, Option<Id>, Standing)>> {
+    type Months = Vec<(Period, Option<Id>, Standing)>;
     type Key = (Id, Option<Id>, Option<Date>, Option<Date>);
     type Memo = std::cell::RefCell<std::collections::HashMap<Key, Months>>;
     let memo = ctx.shared_typed("engine.closed_months", Memo::default);
@@ -85,6 +96,8 @@ fn closed_months_of_check(
 /// transitional state, not a broken database: a document, rate or policy changed after the closing,
 /// the closing status shows it to the accountant, `closing.impact.start` explains it and
 /// `engine.closed_month_is_current` reports it. Its figures are checked again after the reclosing.
+/// A month that an update of the program leaves as it is ([`super::left`]) was closed by other
+/// steps than these rules go with, so they do not judge it either.
 pub(crate) fn current_months(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -92,7 +105,7 @@ pub(crate) fn current_months(
 ) -> Result<Vec<(Period, Option<Id>)>> {
     Ok(closed_months(ctx, org, area)?
         .into_iter()
-        .filter(|(_, _, s)| *s == MonthStatus::Closed)
+        .filter(|(_, _, s)| *s == Standing::Current)
         .map(|(p, d, _)| (p, d))
         .collect())
 }
@@ -123,7 +136,7 @@ pub fn current_months_in(
 ) -> Result<Vec<(Period, Option<Id>)>> {
     Ok(closed_months_of_check(ctx, org, area)?
         .into_iter()
-        .filter(|(_, _, s)| *s == MonthStatus::Closed)
+        .filter(|(_, _, s)| *s == Standing::Current)
         .map(|(p, d, _)| (p, d))
         .collect())
 }
@@ -488,16 +501,18 @@ impl Invariant for ClosedMonthIsCurrent {
             // saturate: a closing not running ends the area where the check ends it
             to: running.map_or(area.to, |p| Some(p.prev().last_day())),
         };
-        for (period, doc, status) in closed_months_of_check(ctx, org, &upto)? {
-            if status != MonthStatus::NeedsReclose {
-                continue;
+        let stale: Vec<(Period, Option<Id>)> = closed_months_of_check(ctx, org, &upto)?
+            .into_iter()
+            .filter(|(_, _, standing)| *standing == Standing::Stale)
+            .map(|(period, doc, _)| (period, doc))
+            .collect();
+        let under_check = under_check(&ctx.read, org, &stale)?;
+        for (period, doc) in stale {
+            let mut f = if under_check.contains(&period) {
+                checked_after_update(period)
+            } else {
+                changed_after_closing(period)
             }
-            let mut f = Finding::new(format!(
-                "{} закрито, але після закриття дані місяця змінено: місяць потребує перезакриття",
-                period_title(period)
-            ))
-            .cause("Після закриття місяця змінено його документи, курси, облікову політику, норми законодавства або дані модулів, що впливають на закриття")
-            .fix("Перегляньте звіт впливу перезакриття, відкрийте місяць і закрийте його знову")
             .key(links::value(&MonthKey { period }))
             .details(links::value(&MonthKey { period }));
             if let Some(d) = doc {
@@ -507,6 +522,43 @@ impl Invariant for ClosedMonthIsCurrent {
         }
         Ok(())
     }
+}
+
+/// The months of `stale` that the program still checks after its update.
+fn under_check(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    stale: &[(Period, Option<Id>)],
+) -> Result<BTreeSet<Period>> {
+    if stale.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let rows: Vec<_> = load_rows(ctx, org)?
+        .into_iter()
+        .filter(|r| stale.iter().any(|(p, _)| *p == r.period))
+        .collect();
+    months_under_check(ctx, org, &rows.iter().collect::<Vec<_>>(), &Judged::new())
+}
+
+/// The accountant's data of a closed month changed.
+fn changed_after_closing(period: Period) -> Finding {
+    Finding::new(format!(
+        "{} закрито, але після закриття дані місяця змінено: місяць потребує перезакриття",
+        period_title(period)
+    ))
+    .cause("Після закриття місяця змінено його документи, курси, облікову політику, норми законодавства або дані модулів, що впливають на закриття")
+    .fix("Перегляньте звіт впливу перезакриття, відкрийте місяць і закрийте його знову")
+}
+
+/// Only an update of the program changed what closes the month, and its check has not ended: the
+/// next closing and the approval of the statements wait for it, but nobody changed the data.
+fn checked_after_update(period: Period) -> Finding {
+    Finding::new(format!(
+        "{} закрито до оновлення програми: програма ще перевіряє, чи змінилися б через оновлення проводки закриття",
+        period_title(period)
+    ))
+    .cause("Оновлення програми змінило крок закриття або норму законодавства; даних місяця ніхто не змінював")
+    .fix("Зачекайте кілька хвилин: якщо проводки ті самі, місяць знову буде «Закритий». Якщо перевірка триває довго, відкрийте місяць і закрийте його знову")
 }
 
 /// `engine.verdicts_current` — every remembered verdict of a closed month that is valid now (no
@@ -678,8 +730,7 @@ impl Invariant for CostObjectBalanceNotNegative {
                 if ctx.chart.get(account).is_none() {
                     continue;
                 }
-                let mut by_key: std::collections::BTreeMap<crate::ports::CostObjectKey, Amount> =
-                    std::collections::BTreeMap::new();
+                let mut by_key: BTreeMap<crate::ports::CostObjectKey, Amount> = BTreeMap::new();
                 for row in ctx.read.account_balance_by_side(
                     org,
                     &AccountQuery::new(account),

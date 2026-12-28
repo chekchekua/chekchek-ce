@@ -1,8 +1,8 @@
 //! Property tests of the module's invariants.
 
 use crate::common::*;
-use engine::prelude::*;
 use mod_cash::statement::parser;
+use module_sdk_ledger::prelude::*;
 use proptest::prelude::*;
 
 fn kop(k: i64) -> Amount {

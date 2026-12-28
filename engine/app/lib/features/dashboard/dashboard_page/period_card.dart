@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../core/format/formatters.dart';
 import '../../../core/format/period.dart';
-import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
 import '../../../core/period_lock.dart';
 import '../../../core/session.dart';
@@ -94,10 +93,10 @@ class DashboardPeriodCard extends ConsumerWidget {
               // `closing.month.list` takes a while on a large database or a Pi,
               // so «…» is shown past the threshold until it responds.
               valueChild: month == null && status.isLoading ? _waiting : null,
-              value: month?.status.label ?? '',
+              value: month?.statusLabel ?? '',
               valueColor: month == null
                   ? null
-                  : scheme.toneColor(monthStatusTone(month.status)),
+                  : scheme.toneColor(monthStatusTone(month)),
             ),
           if (month != null && !month.counts.isEmpty)
             KeyValueLine(
@@ -168,9 +167,8 @@ class _OutsideDraftsLine extends StatelessWidget {
       color: scheme.primary,
       fontWeight: DsFontWeight.medium,
     );
-    void open(({String from, String to}) r) => context.go(
-      journalLocation(status: DocStatus.draft, from: r.from, to: r.to),
-    );
+    void open(({String from, String to}) r) =>
+        context.go(unpostedJournalLocation(from: r.from, to: r.to));
     final before = drafts.beforeRange;
     final after = drafts.afterRange;
     final count = '${drafts.count} ${draftsWord(drafts.count)}';

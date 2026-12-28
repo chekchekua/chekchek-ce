@@ -1,19 +1,19 @@
 //! «Рахунок покупцю» as a structure: the header [`CustomerInvoiceHeader`], the tables
 //! [`CustomerInvoiceTables`] and the totals of a trade document ([`TradeTotals`]).
 
-use engine::kinds::{BankAccount, Contract, Counterparty, Warehouse};
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTables, Ref};
+use module_sdk_ledger::kinds::{BankAccount, Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTables, Ref};
 
 use crate::documents::fields;
 use crate::documents::model::{GoodsRow, PricesFields, ServiceRow, TradeTotals};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Рахунок покупцю».
     pub CustomerInvoice = "trade.customer_invoice"
 );
-engine::typed_document!(CustomerInvoice => header = CustomerInvoiceHeader, tables = CustomerInvoiceTables, totals = TradeTotals);
+module_sdk_ledger::typed_document!(CustomerInvoice => header = CustomerInvoiceHeader, tables = CustomerInvoiceTables, totals = TradeTotals);
 
 /// The header of «Рахунок покупцю».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -22,7 +22,7 @@ pub struct CustomerInvoiceHeader {
     #[field(
         key,
         label = "Покупець",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = BUYER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -30,7 +30,7 @@ pub struct CustomerInvoiceHeader {
         key,
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Customer),
-        meta = engine::settlements::main_contract::unsettled_field
+        meta = module_sdk_ledger::settlements::main_contract::unsettled_field
     )]
     pub contract: Ref<Contract>,
     /// The account the buyer pays to.
@@ -42,6 +42,7 @@ pub struct CustomerInvoiceHeader {
     #[field(
         label = "Склад",
         meta = fields::sale_warehouse,
+        hint = "Типові склади вказують у картці організації",
         derived(crate::documents::common::returns::WAREHOUSE_RULE, &["date"])
     )]
     pub warehouse: Option<Ref<Warehouse>>,

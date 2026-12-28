@@ -3,23 +3,23 @@
 //! its receipt, customs value, duty, excise and VAT ([`CustomsGoodsRow`]), and the customs payments
 //! ([`CustomsTotals`], hryvnias).
 
-use engine::kinds::{Contract, Counterparty, Currency as CurrencyItem, Item, Warehouse};
-use engine::links::Executes;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{Account, DocFields, DocTables, DocTotals, Link, Ref};
-use engine::vat::VatRate;
-use kernel::{CurAmount, Percent};
+use module_sdk_ledger::kernel::{CurAmount, Percent};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Currency as CurrencyItem, Item, Warehouse};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{Account, DocFields, DocTables, DocTotals, Link, Ref};
+use module_sdk_ledger::vat::VatRate;
 
 use super::DEFAULT_CUSTOMS_ACCOUNT;
 use crate::documents::fields;
 use crate::documents::purchase_receipt::PurchaseReceipt;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Митна декларація (імпорт)».
     pub CustomsDeclaration = "trade.customs_declaration"
 );
-engine::typed_document!(CustomsDeclaration => header = CustomsDeclarationHeader, tables = CustomsDeclarationTables, totals = CustomsTotals);
+module_sdk_ledger::typed_document!(CustomsDeclaration => header = CustomsDeclarationHeader, tables = CustomsDeclarationTables, totals = CustomsTotals);
 
 /// Taken from the receipt (read-only).
 const FROM_RECEIPT: &str = "Береться з надходження товарів рядків";
@@ -37,14 +37,14 @@ pub struct CustomsDeclarationHeader {
     #[field(
         key,
         label = "Митниця",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = CUSTOMS, settles)
     )]
     pub counterparty: Ref<Counterparty>,
     #[field(
         label = "Договір з митницею",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Supplier),
-        meta = engine::settlements::main_contract::deal_field
+        meta = module_sdk_ledger::settlements::main_contract::deal_field
     )]
     pub contract: Ref<Contract>,
     #[field(
@@ -125,7 +125,7 @@ pub struct CustomsGoodsRow {
     pub duty: Amount,
     #[field(label = "Акцизний податок", default)]
     pub excise: Amount,
-    /// The rates of a supply of a VAT payer (`engine::vat::VAT_RATES`).
+    /// The rates of a supply of a VAT payer (`module_sdk_ledger::vat::VAT_RATES`).
     #[field(
         label = "Ставка ПДВ",
         meta = fields::supply_rates,

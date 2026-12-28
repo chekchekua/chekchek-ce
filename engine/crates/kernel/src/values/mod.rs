@@ -71,7 +71,6 @@ pub mod sourced;
 pub mod tax_period;
 pub mod term;
 pub mod time;
-pub mod unit_codes;
 pub mod vat;
 
 use std::fmt;
@@ -141,9 +140,6 @@ pub enum ValueKind {
     FractionalDays,
     Bic,
     ContractPrice,
-    Vin,
-    Imei,
-    UnitCode,
     Kspovo,
 }
 
@@ -185,9 +181,6 @@ impl ValueKind {
             ValueKind::FractionalDays => "Календарні дні з часткою",
             ValueKind::Bic => "SWIFT (BIC)",
             ValueKind::ContractPrice => "Ціна договору",
-            ValueKind::Vin => "VIN-код",
-            ValueKind::Imei => "IMEI",
-            ValueKind::UnitCode => "Код одиниці товару",
             ValueKind::Kspovo => "Код КСПОВО",
         }
     }

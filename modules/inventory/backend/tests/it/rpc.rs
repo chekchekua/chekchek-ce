@@ -2,7 +2,7 @@
 //! detection and repair of damaged derived rows and checkpoints, the locked period.
 
 use crate::common::{Fx, a, fx};
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 fn scenario() -> (Fx, Id, Id) {
@@ -23,10 +23,10 @@ fn scenario() -> (Fx, Id, Id) {
 
 fn corrupt_amount(f: &mut Fx, doc: Id, amount_kopecks: i64) {
     f.t.write(|ctx| {
-        engine::testing::unguarded(|| {
+        module_sdk_ledger::testing::unguarded(|| {
             ctx.test_conn().execute(
                 "UPDATE led_core_reg_movements SET r2 = ?2 WHERE recorder_id = ?1 AND source = 'inventory.costing'",
-                rusqlite::params![doc, amount_kopecks],
+                module_sdk_ledger::testing::sql::params![doc, amount_kopecks],
             )
         })?;
         Ok(())
@@ -46,8 +46,8 @@ fn methods_are_discoverable() {
         .collect();
     assert_eq!(
         names.len(),
-        4,
-        "inventory.costing.recalculate, inventory.costing.check, inventory.count.fill, inventory.writedown.fill: {names:?}"
+        6,
+        "inventory.costing.recalculate, inventory.costing.check, inventory.count.fill, inventory.count.refresh, inventory.lowValue.fill, inventory.writedown.fill: {names:?}"
     );
 }
 
@@ -121,7 +121,7 @@ fn damaged_checkpoints_are_reported_and_rebuilt() {
     assert_eq!(f.checkpoints(f.wh1, f.sugar), vec!["2026-02-01"]);
     // The damage of a derived table past its writer (the calculator of the module): a fixture.
     f.t.write(|ctx| {
-        engine::testing::unguarded(|| {
+        module_sdk_ledger::testing::unguarded(|| {
             ctx.test_conn()
                 .execute("UPDATE drv_inventory_cost_checkpoints SET state = '{}'", [])
         })?;
@@ -151,12 +151,12 @@ fn stale_rows_without_a_request_are_removed() {
     let org = f.org;
     let (wh, item) = (f.wh1, f.sugar);
     f.t.write(|ctx| {
-        let rec = engine::testing::recorder(
-            engine::typed::AnyDocRef(jan),
+        let rec = module_sdk_ledger::testing::recorder(
+            module_sdk_ledger::typed::AnyDocRef(jan),
             org,
             ctx.document(&jan)?.moment(),
         );
-        engine::testing::raw(ctx).insert_movement(
+        module_sdk_ledger::testing::raw(ctx).insert_movement(
             &rec,
             "inventory.costing",
             &RegMovement::expense("stock")

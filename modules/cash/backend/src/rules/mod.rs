@@ -8,6 +8,7 @@
 //! | `cash.settlement_limit` | L2 · Cm·Warn | Т4 | cash settlements with a counterparty in a day ≤ the maximum amount (10 000 / 50 000 грн) |
 //! | `cash.accountable_report_before_next` | L2 · Cm·Warn | Т4 | a new advance is given only after the report on the previous one |
 //! | `cash.accountable_overdue_is_income` | L3 · Cl·Warn | Т6 | an advance not covered by a report or a return by the end of the month after the month in which the trip or the action ended is the person's income (пп. 164.2.11 ПКУ) |
+//! | `cash.supplier_payment_vat_once` | L2 · Cm·Warn | — | a payment to a supplier in an advance report settles its whole amount: the reports of an earlier release that recorded the VAT twice |
 //! | `cash.tax_payee_known` | L3 · In·Warn | — | the card of a tax (ПДФО, ПДВ, the profit tax, ЄСВ) paid by its payment details names the payee |
 //!
 //! The policy controls of documents (`cash.cashLimitControl`, `cash.accountableControl` in the mode
@@ -19,21 +20,23 @@ pub mod accountable_report_before_next;
 pub mod desk_limit;
 pub mod notices;
 pub mod settlement_limit;
+pub mod supplier_payment_vat_once;
 pub mod tax_payee_known;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 pub use accountable_overdue::ACCOUNTABLE_OVERDUE_IS_INCOME;
 pub use accountable_report_before_next::ACCOUNTABLE_REPORT_BEFORE_NEXT;
 pub use desk_limit::DESK_LIMIT;
 pub use settlement_limit::SETTLEMENT_LIMIT;
+pub use supplier_payment_vat_once::SupplierPaymentVatOnce;
 pub use tax_payee_known::TaxPayeeKnown;
 
 /// The program version that introduced the rules.
 pub(crate) const SINCE: &str = "0.8.0";
 
 /// The version of Положення НБУ № 148 that the references were checked against.
-pub(crate) const NBU148: kernel::trace::Redaction = (2024, 8, 29);
+pub(crate) const NBU148: module_sdk_ledger::kernel::trace::Redaction = (2024, 8, 29);
 
 /// The codes of the rules the step `cash.control` asks the registry for.
 pub const STEP_RULES: &[&str] = &[
@@ -43,12 +46,18 @@ pub const STEP_RULES: &[&str] = &[
     accountable_overdue::CODE,
 ];
 
+/// The JSON of the key or of the details of a finding.
+pub(crate) fn json_of(value: &impl serde::Serialize) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
 /// Registers the rules.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.rule(DESK_LIMIT);
     m.rule(SETTLEMENT_LIMIT);
     m.rule(ACCOUNTABLE_REPORT_BEFORE_NEXT);
     m.rule(ACCOUNTABLE_OVERDUE_IS_INCOME);
+    m.rule(SupplierPaymentVatOnce);
     m.rule(TaxPayeeKnown);
     m.notices::<notices::CashNotice>();
 }

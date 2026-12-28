@@ -1,9 +1,9 @@
 //! «Облік витрат»: expenses by elements (class 8) alongside expenses by functions (23 and class 9),
 //! under the scheme of the accounting policy ([`scheme`], `policy.costs.scheme`). The principle:
 //! with classes 8 and 9, every operating expense is first posted Дт 80–84, and the month closing
-//! writes it off Дт 23 / 91–94 Кт 80–84, before the allocation of 91 and the costing of 23. After
+//! writes it off Дт 23 / 24 / 91–94 Кт 80–84, before the allocation of 91 and the costing of 23. After
 //! the closing, 80–84 have no balance (Інструкція № 291 клас 8 абз. 5 «з щомісячним списанням
-//! сальдо»); otherwise the closing is impossible. Class 8 is written off only to 23 and 91–94,
+//! сальдо»); otherwise the closing is impossible. Class 8 is written off only to 23, 24 and 91–94,
 //! never to 90 or 79. The cost of sales (90), the financial and other expenses (95–97) and the cost
 //! of stocks sold (943, [`element::BYPASS_ACCOUNTS`]) do not go through class 8; the allocation of
 //! 91 to 23 / 90 is an internal transfer and never goes through class 8.
@@ -57,9 +57,8 @@ use crate::typed::TypedRow;
 /// The subconto kinds an entry on class 8 keeps (`expense_item`, `division`).
 pub const CLASS8_KINDS: [&str; 2] = ["expense_item", "division"];
 
-/// The technical account that the class 8 write-off goes through (the expert: «проводки потрібно
-/// робити не напряму, а через 899»; [`scheme::DEFAULT_TRANSIT`]): Дт 899 Кт 80–84, Дт 23 / 91–94 Кт
-/// 899. Its balance after the closing is zero (the rule `engine.class8_closed`).
+/// The technical account that the class 8 write-off goes through
+/// ([`scheme::DEFAULT_TRANSIT`]): Дт 899 Кт 80–84, Дт 23 / 24 / 91–94 Кт 899. Its balance after the closing is zero (the rule `engine.class8_closed`).
 pub const TRANSIT_ACCOUNT: &str = crate::acc::ELEMENT_COSTS_TRANSIT_ACCOUNT.code();
 
 /// Registers the option of the policy, the table of the mapping and the transformation of the
@@ -134,7 +133,7 @@ fn signed_entry(
 /// account `target` (`target_sub`); a negative amount (more credits than debits) swaps the sides.
 /// With `transit` ([`class8_transit`]), the write-off goes through the technical account
 /// [`TRANSIT_ACCOUNT`] with the expense item and division of the class 8 side: Дт 899 Кт 80–84 and
-/// Дт 23 / 91–94 Кт 899. Otherwise it is direct, Дт 23 / 91–94 Кт 80–84 (also when the chart has no
+/// Дт 23 / 24 / 91–94 Кт 899. Otherwise it is direct, Дт 23 / 24 / 91–94 Кт 80–84 (also when the chart has no
 /// 899). This is the only builder of the write-off, for the closing step «Списання рахунків класу
 /// 8» and for the entries of a closing step's expense. Writing off in the document itself (the BAS
 /// variant) would therefore be a policy variant that calls it from [`transform`] for every writer.

@@ -9,8 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:oblik/features/documents/document_form_page/document_form_page.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/form_builder/form_builder.dart';
-import 'package:oblik/features/documents/document_status.dart';
 
+import '../../../core/ui/document_status_harness.dart';
 import '../../../core/ui/ds/feedback/changed_mark/changed_mark_harness.dart';
 import '../../../core/ui/form_grid/form_grid_harness.dart';
 import '../../../harness_core/harness.dart';
@@ -454,31 +454,4 @@ class DocumentFormHarness extends Harness {
 
   /// F5: re-read the document.
   Future<void> reload() => keys.press(LogicalKeyboardKey.f5);
-}
-
-/// Drives `DocStatusBadge`, the status of a document, however it looks (a badge
-/// or a pill, depending on the theme).
-class DocStatusBadgeHarness extends Harness {
-  DocStatusBadgeHarness(super.tester, super.root, super.description);
-
-  static const kind = HarnessKind<DocStatusBadgeHarness>(
-    'стан документа',
-    _isStatus,
-    DocStatusBadgeHarness.new,
-  );
-
-  static bool _isStatus(Widget w) => w is DocStatusBadge;
-
-  StatusLook get _look {
-    final w = widgetAs<DocStatusBadge>();
-    return docStatusLook(w.status, deletionMark: w.deletionMark);
-  }
-
-  /// «Проведено», «Чернетка», «Позначено на вилучення».
-  String get label => _look.label;
-
-  StatusTone get tone => _look.tone;
-
-  /// Whether it is drawn as a filled pill («chek chek»).
-  bool get isPill => exists && has(StatusPillHarness.kind);
 }

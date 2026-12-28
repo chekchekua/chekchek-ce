@@ -1,0 +1,10 @@
+# The zone `engine.accounting` of the check `raw-id-tuples` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places raw-id-tuples <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists raw-id-tuples
+engine/crates/engine/src/accounting/closing/invariants.rs 1
+engine/crates/engine/src/accounting/costs/mapping.rs 1
+engine/crates/engine/src/accounting/docs/manual_operation.rs 1
+engine/crates/engine/src/accounting/movable_sale/income.rs 1
+engine/crates/engine/src/accounting/ports/tax_invoices.rs 1
+engine/crates/engine/src/accounting/settlements/allocation.rs 1
+engine/crates/engine/src/accounting/settlements/invariants.rs 1

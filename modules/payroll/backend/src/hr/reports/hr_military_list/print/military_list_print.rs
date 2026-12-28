@@ -4,14 +4,17 @@
 //! The appendix is published as a file on zakon.rada.gov.ua.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
 use serde::Serialize;
 
-use crate::hr::model::catalogs::employee::Employee;
+use crate::domain::text::OrBlank;
 use crate::hr::model::policy::HrPolicy;
-use crate::hr::print::common::{data_value, position_on};
+use crate::hr::print::common::{data_value, officer_signature};
 use crate::hr::reports::common::{OnDateParams, read_params};
 use crate::print::common::{date_quoted, head_signature, org_block, source};
 
@@ -45,19 +48,7 @@ struct MilitaryListData {
 /// blank lines to fill in.
 fn military_officer(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate, role: &str) -> Result<Value> {
     let policy = HrPolicy::for_org(ctx, org, date)?;
-    let officer = policy
-        .military_officer
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .and_then(|r| Employee::load(ctx, &r.id()).ok());
-    Ok(match officer {
-        Some(emp) => data::signature(
-            role,
-            &position_on(ctx, org, &emp, date)?,
-            &engine::kernel::SignatoryName::of(&emp.name),
-        ),
-        None => data::signature(role, "", &engine::kernel::SignatoryName::BLANK),
-    })
+    officer_signature(ctx, org, date, role, policy.military_officer)
 }
 
 /// «Списки персонального військового обліку» (додаток 5 Порядку № 1487), from the report.
@@ -83,139 +74,11 @@ impl PrintForm for MilitaryListPrint {
         let p: OnDateParams = read_params(params)?;
         let (org_id, date) = (p.org.id(), p.date);
         let org = ctx.organization(&org_id, date)?;
-        // 18 columns of додаток 5 (ред. № 916 зі змінами № 812; the set of columns and their order
-        // are checked). The headers are those of the form word for word: a form of the Cabinet of
-        // Ministers is printed as it is established, and its text has been read.
-        // not-a-norm: form: the 18 columns of annex 5 to Порядок № 1487 and their width weights are
-        // the structure of the approved form and its layout
-        const COLS: &[(&str, &str, u32)] = &[
-            ("n", "Порядковий номер", 0),
-            ("category", "Категорія військового обов'язку", 2),
-            ("rank", "Військове звання", 2),
-            (
-                "name",
-                "Прізвище, власне ім'я та по батькові (за наявності)",
-                3,
-            ),
-            ("birthDate", "Число, місяць, рік народження", 0),
-            (
-                "registryNumber",
-                "Реєстраційний номер облікового запису в Єдиному державному реєстрі призовників, військовозобов'язаних та резервістів",
-                2,
-            ),
-            (
-                "rnokpp",
-                "Реєстраційний номер облікової картки платника податків (за наявності)",
-                0,
-            ),
-            ("vos", "Військово-облікова спеціальність", 1),
-            (
-                "vod",
-                "Реквізити військово-облікового документа (серія (за наявності), номер, ким та коли видано, час та дата формування)",
-                2,
-            ),
-            (
-                "passport",
-                "Реквізити паспорта громадянина України (серія (за наявності), номер, ким та коли видано)",
-                2,
-            ),
-            (
-                "address",
-                "Адреса задекларованого/зареєстрованого або фактичного місця проживання",
-                3,
-            ),
-            (
-                "tck",
-                "Найменування територіального центру комплектування та соціальної підтримки, органу СБУ, відповідного підрозділу розвідувального органу, в якому перебуває на військовому обліку",
-                2,
-            ),
-            (
-                "deferral",
-                "Відомості про наявність відстрочки від призову на військову службу (направлення для проходження базової військової служби)",
-                2,
-            ),
-            (
-                "specialRecord",
-                "Відомості про перебування на спеціальному військовому обліку",
-                1,
-            ),
-            (
-                "serviceInfo",
-                "Відомості про проходження військової служби",
-                2,
-            ),
-            (
-                "mobilization",
-                "Відомості про наявність мобілізаційного розпорядження (дата видачі)",
-                1,
-            ),
-            (
-                "position",
-                "Посада, реквізити акта про призначення на посаду/ звільнення з посади",
-                3,
-            ),
-            (
-                "notice",
-                "Реквізити повідомлення про призначення на посаду/ звільнення з посади",
-                2,
-            ),
-        ];
-        let table = || {
-            Table::new(
-                COLS.iter()
-                    .map(|(key, label, w)| match (*key, *w) {
-                        ("n", _) => Col::fixed(label, 10, Align::Center),
-                        ("rnokpp", _) => Col::fixed(label, 20, Align::Center),
-                        (_, 0) => Col::fixed(label, 16, Align::Center),
-                        (_, w) => Col::text(label, w),
-                    })
-                    .collect(),
-            )
-            .size(60)
-            .numbers()
-        };
-        // A separate list for every group of п. 36 (the report rows are sorted by group).
-        let group_of = |r: &ReportRow| {
-            r.cells
-                .get("group")
-                .and_then(Value::as_str)
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default()
-                .to_string()
-        };
-        let mut groups: Vec<(String, Table, usize)> = Vec::new();
-        for rows in result.rows.chunk_by(|a, b| group_of(a) == group_of(b)) {
-            // `chunk_by` yields no empty slice
-            let [first, ..] = rows else { continue };
-            let mut t = table();
-            for r in rows {
-                t.row(
-                    COLS.iter()
-                        .map(|(k, _, _)| match r.cells.get(*k) {
-                            Some(Value::String(s)) if *k == "birthDate" => kernel::parse_date(s)
-                                .map(format::date)
-                                .unwrap_or_else(|_| s.clone()),
-                            Some(Value::String(s)) => s.clone(),
-                            Some(Value::Null) | None => String::new(),
-                            Some(v) => v.to_string(),
-                        })
-                        .collect(),
-                );
-            }
-            groups.push((group_of(first), t, rows.len()));
-        }
-        let groups: Vec<GroupData> = groups
-            .into_iter()
+        let groups = result
+            .rows
+            .chunk_by(|a, b| group_of(a) == group_of(b))
             .enumerate()
-            .map(|(i, (title, mut t, count))| {
-                t.fit_width(data::LANDSCAPE_WIDTH_MM);
-                GroupData {
-                    title: format!("{}. {title}", i + 1),
-                    rows: t.to_json(),
-                    count: count.to_string(),
-                }
-            })
+            .map(|(i, rows)| group_list(i + 1, rows))
             .collect();
         let title = "Списки персонального військового обліку";
         let data = MilitaryListData {
@@ -239,5 +102,130 @@ impl PrintForm for MilitaryListPrint {
             data_value(&data),
             format!("{title} на {}", format::date(date)),
         ))
+    }
+}
+
+// 18 columns of додаток 5 (ред. № 916 зі змінами № 812; the set of columns and their order
+// are checked). The headers are those of the form word for word: a form of the Cabinet of
+// Ministers is printed as it is established, and its text has been read.
+// not-a-norm: form: the 18 columns of annex 5 to Порядок № 1487 and their width weights are
+// the structure of the approved form and its layout
+const COLS: &[(&str, &str, u32)] = &[
+    ("n", "Порядковий номер", 0),
+    ("category", "Категорія військового обов'язку", 2),
+    ("rank", "Військове звання", 2),
+    (
+        "name",
+        "Прізвище, власне ім'я та по батькові (за наявності)",
+        3,
+    ),
+    ("birthDate", "Число, місяць, рік народження", 0),
+    (
+        "registryNumber",
+        "Реєстраційний номер облікового запису в Єдиному державному реєстрі призовників, військовозобов'язаних та резервістів",
+        2,
+    ),
+    (
+        "rnokpp",
+        "Реєстраційний номер облікової картки платника податків (за наявності)",
+        0,
+    ),
+    ("vos", "Військово-облікова спеціальність", 1),
+    (
+        "vod",
+        "Реквізити військово-облікового документа (серія (за наявності), номер, ким та коли видано, час та дата формування)",
+        2,
+    ),
+    (
+        "passport",
+        "Реквізити паспорта громадянина України (серія (за наявності), номер, ким та коли видано)",
+        2,
+    ),
+    (
+        "address",
+        "Адреса задекларованого/зареєстрованого або фактичного місця проживання",
+        3,
+    ),
+    (
+        "tck",
+        "Найменування територіального центру комплектування та соціальної підтримки, органу СБУ, відповідного підрозділу розвідувального органу, в якому перебуває на військовому обліку",
+        2,
+    ),
+    (
+        "deferral",
+        "Відомості про наявність відстрочки від призову на військову службу (направлення для проходження базової військової служби)",
+        2,
+    ),
+    (
+        "specialRecord",
+        "Відомості про перебування на спеціальному військовому обліку",
+        1,
+    ),
+    (
+        "serviceInfo",
+        "Відомості про проходження військової служби",
+        2,
+    ),
+    (
+        "mobilization",
+        "Відомості про наявність мобілізаційного розпорядження (дата видачі)",
+        1,
+    ),
+    (
+        "position",
+        "Посада, реквізити акта про призначення на посаду/ звільнення з посади",
+        3,
+    ),
+    (
+        "notice",
+        "Реквізити повідомлення про призначення на посаду/ звільнення з посади",
+        2,
+    ),
+];
+
+/// The list of a group of п. 36 (the report rows are sorted by group).
+fn group_list(number: usize, rows: &[ReportRow]) -> GroupData {
+    let columns = COLS
+        .iter()
+        .map(|(key, label, w)| match (*key, *w) {
+            ("n", _) => Col::fixed(label, 10, Align::Center),
+            ("rnokpp", _) => Col::fixed(label, 20, Align::Center),
+            (_, 0) => Col::fixed(label, 16, Align::Center),
+            (_, w) => Col::text(label, w),
+        })
+        .collect();
+    let mut t = Table::new(columns).size(60).numbers();
+    for r in rows {
+        t.row(
+            COLS.iter()
+                .map(|(key, _, _)| cell_text(key, r.cells.get(*key)))
+                .collect(),
+        );
+    }
+    t.fit_width(data::LANDSCAPE_WIDTH_MM);
+    GroupData {
+        title: format!("{number}. {}", rows.first().map(group_of).or_blank()),
+        rows: t.to_json(),
+        count: rows.len().to_string(),
+    }
+}
+
+/// The group of a row of the report.
+fn group_of(row: &ReportRow) -> &str {
+    match row.cells.get("group") {
+        Some(Value::String(group)) => group,
+        _ => "",
+    }
+}
+
+fn cell_text(key: &str, value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(date)) if key == "birthDate" => {
+            // saturate: the report writes a typed date; any other text would print as it is
+            module_sdk_ledger::kernel::parse_date(date).map_or_else(|_| date.clone(), format::date)
+        }
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
     }
 }

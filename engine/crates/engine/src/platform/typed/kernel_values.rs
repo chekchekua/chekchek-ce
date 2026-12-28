@@ -16,7 +16,6 @@
 use std::fmt::Display;
 use std::str::FromStr;
 
-use kernel::values::unit_codes::UnitCodes;
 use kernel::{
     Bic, Currency, DailyHours, DayOfMonth, Days, Discount, DocNumber, Edrpou, EdrpouOrRnokpp,
     Exact, Form, FormLine, Fraction, FractionalDays, GrossAmount, Hours, Iban, IpnVat, Katottg,
@@ -129,8 +128,6 @@ code_value!(PostalCode, None);
 code_value!(Currency, None);
 code_value!(DocNumber, None);
 code_value!(TaxPeriod, None);
-// The VIN codes or IMEI of the units in a goods row (пп. «е» п. 201.1 ПКУ).
-code_value!(UnitCodes, None);
 // A common fraction as a court writes it, `"1/3"` (ст. 183 СК): a text field where the accountant
 // types «1/3»; a decimal is also read, exactly as written (`kernel::Fraction`).
 code_value!(Fraction, None);

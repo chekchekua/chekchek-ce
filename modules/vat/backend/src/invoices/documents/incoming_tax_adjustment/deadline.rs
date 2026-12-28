@@ -1,8 +1,8 @@
 //! The registration term of an incoming decreasing adjustment registered by the buyer
 //! (п. 192.1 абз. 5, п. 201.10 ПКУ, ст. 120-1 ПКУ).
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use super::IncomingTaxAdjustmentHeader;
@@ -39,7 +39,7 @@ pub struct IncomingDeadline {
 /// the date of its receipt to register it, and the penalty for late registration follows the scale
 /// of ст. 120-1 ПКУ. `None` for increases (the supplier registers them).
 pub fn incoming_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<IncomingDeadline>> {
     if doc.doc_type != INCOMING_ADJUSTMENT || super::is_increase(doc)? {
@@ -54,14 +54,12 @@ pub fn incoming_deadline(
     let registered = super::registered_on(doc)?;
     let rules = DeadlineRules::load(ctx, supplier_date)?;
     let t = InvoiceTotals::F;
-    // saturate: a blank document total is zero, as the form shows it
-    let vat = doc.totals.read(t.vat)?.unwrap_or_default();
+    let vat = doc.totals.read_or_default(t.vat)?;
     let (days_late, penalty) = rules.buyer_penalty(
         received,
         registered,
         vat,
-        // saturate: a blank document total is zero, as the form shows it
-        doc.totals.read(t.amount)?.unwrap_or_default(),
+        doc.totals.read_or_default(t.amount)?,
     );
     Ok(Some(IncomingDeadline {
         received,

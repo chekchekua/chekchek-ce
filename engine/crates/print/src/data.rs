@@ -10,6 +10,7 @@
 
 use engine::meta::FieldKind;
 use engine::people::Signatory;
+use engine::report::CellStyle;
 use engine::{DocStatus, Document, PrintCtx, PrintSource, Result};
 use kernel::{Amount, Decimal, Price, Qty, Rate, SignatoryName};
 use serde::Serialize;
@@ -184,14 +185,29 @@ impl Signature {
         self
     }
 
-    /// The signature of the party's head ([`head_signature`]).
+    /// The signature of the party's head ([`head_signature`]). An individual entrepreneur is not
+    /// called «Керівник»: that role is left out, the position says who signs.
     pub fn head(role: &str, party: &engine::Party) -> Self {
+        let role = match role {
+            HEAD_ROLE if is_entrepreneur(party) => "",
+            role => role,
+        };
         Signature::new(role, head_position(party), &party.director_name)
     }
 
-    /// The signature of the party's chief accountant, for the role `role`.
-    pub fn accountant(role: &str, party: &engine::Party) -> Self {
-        Signature::new(role, ACCOUNTANT_POSITION, &party.accountant_name)
+    /// The signature of the party's chief accountant, for the role `role`. An individual
+    /// entrepreneur with no accountant on the organization card has no such signature: a ФОП keeps
+    /// the records personally (Закон № 996-XIV ст. 2 ч. 1, ст. 9 ч. 2). A legal entity always has
+    /// the line, left blank to fill in by hand when the name is unknown.
+    pub fn accountant(role: &str, party: &engine::Party) -> Option<Self> {
+        if is_entrepreneur(party) && party.accountant_name.is_empty() {
+            return None;
+        }
+        Some(Signature::new(
+            role,
+            ACCOUNTANT_POSITION,
+            &party.accountant_name,
+        ))
     }
 
     /// The signature as JSON.
@@ -258,6 +274,9 @@ pub const ENTREPRENEUR_POSITION: &str = "Фізична особа — підп�
 /// The position printed under the signature of the head of a legal entity.
 pub const DIRECTOR_POSITION: &str = "Директор";
 
+/// The role of the head of a legal entity in a signature.
+const HEAD_ROLE: &str = "Керівник";
+
 /// Position of the chief accountant under a signature.
 pub const ACCOUNTANT_POSITION: &str = "Головний бухгалтер";
 
@@ -267,14 +286,17 @@ pub fn is_entrepreneur(party: &engine::Party) -> bool {
     party.is_entrepreneur()
 }
 
-/// The position of the head who signs for the party: «Директор» for a legal entity, «Фізична особа
-/// — підприємець» for an individual entrepreneur (never «Директор»: the sales waybill of a ФОП is
-/// not signed «Директор»).
-pub fn head_position(party: &engine::Party) -> &'static str {
+/// The position of the head who signs for the party: «Фізична особа — підприємець» for an
+/// individual entrepreneur (never «Директор»: the sales waybill of a ФОП is not signed «Директор»);
+/// for a legal entity the position of the personnel records on the date of the form
+/// (`engine::Party::director_position`: «Генеральний директор»), otherwise «Директор».
+pub fn head_position(party: &engine::Party) -> &str {
     if is_entrepreneur(party) {
-        ENTREPRENEUR_POSITION
-    } else {
-        DIRECTOR_POSITION
+        return ENTREPRENEUR_POSITION;
+    }
+    match party.director_position.trim() {
+        "" => DIRECTOR_POSITION,
+        position => position,
     }
 }
 
@@ -282,6 +304,13 @@ pub fn head_position(party: &engine::Party) -> &'static str {
 /// [`head_position`] and the signature name of the director (of the entrepreneur for a ФОП).
 pub fn head_signature(role: &str, party: &engine::Party) -> Value {
     Signature::head(role, party).to_json()
+}
+
+/// The signature of the party's chief accountant for the role `role` ([`Signature::accountant`]);
+/// `null` for an individual entrepreneur without an accountant, and the block `signatures` of
+/// `lib.typ` leaves it out.
+pub fn accountant_signature(role: &str, party: &engine::Party) -> Value {
+    json_of(&Signature::accountant(role, party))
 }
 
 /// [`signature`] with a note printed under it («за довіреністю № ____ від ________»).
@@ -401,7 +430,7 @@ pub struct Table {
     pub groups: Vec<Option<String>>,
     /// Conditional formatting of cells `(row, column, style)`: `NEGATIVE`, `BOLD`,
     /// `HIGHLIGHT`, `MUTED`, `GOOD`, `WARNING`.
-    pub styles: Vec<(usize, usize, String)>,
+    pub styles: Vec<(usize, usize, CellStyle)>,
 }
 
 /// Width of the text area of an A4 page with the margins of `lib.typ` (20 + 15 mm), portrait.
@@ -501,10 +530,10 @@ impl Table {
         self
     }
 
-    /// Formats a cell of the last added row; `style` is a `CellStyle` name.
-    pub fn style_cell(&mut self, col: usize, style: &str) -> &mut Self {
+    /// Formats a cell of the last added row.
+    pub fn style_cell(&mut self, col: usize, style: CellStyle) -> &mut Self {
         if let Some(row) = self.rows.len().checked_sub(1) {
-            self.styles.push((row, col, style.to_string()));
+            self.styles.push((row, col, style));
         }
         self
     }

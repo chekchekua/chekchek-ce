@@ -1,9 +1,10 @@
 //! Register `assets.in_use` «Необоротні активи в експлуатації».
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use serde::Serialize;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::attrs::Attr;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use serde::{Deserialize, Serialize};
 
 /// Register of assets in use: +1 at commissioning (or opening balances), −1 at disposal.
 pub const REG_IN_USE: &str = InUseRecord::CODE;
@@ -30,33 +31,30 @@ impl InUseRecord {
     }
 }
 
-/// The attributes of the receipt of an asset into use: the date it was put into use (for the
+/// The date an asset was put into use, an attribute of its receipt into the register (for the
 /// opening balances, the date entered in the document, not the date of the document).
-#[derive(Serialize, Debug, Clone, Copy, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct InUseAttrs {
-    pub commissioned_on: Date,
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct CommissionedOn(pub Date);
+
+impl Attr for CommissionedOn {
+    const KEY: &'static str = "commissionedOn";
 }
 
-impl InUseAttrs {
-    /// The receipt of `asset` into use on `on` with its attributes.
-    pub fn receipt(asset: Ref<FixedAsset>, on: Date) -> RegMovement {
-        InUseRecord::one(asset).receipt().attrs(
-            serde_json::to_value(InUseAttrs {
-                commissioned_on: on,
-            })
-            // saturate: a structure of ids, dates and texts always serializes
-            .unwrap_or_default(),
-        )
+impl CommissionedOn {
+    /// The receipt of `asset` into use on this date.
+    pub fn receipt(self, asset: Ref<FixedAsset>) -> RegMovement {
+        InUseRecord::one(asset).receipt().with(&self)
     }
 
-    /// The date from the attributes of a stored receipt (`None` if it is missing or malformed).
-    pub fn date_of(attrs: Option<&Value>) -> Option<Date> {
-        attrs
-            .and_then(|a| a.get("commissionedOn"))
-            .and_then(Value::as_str)
-            // saturate: the attributes of a movement of an older format carry no date: the date of the movement
-            .and_then(|s| kernel::parse_date(s).ok())
+    /// The date of the stored receipt `m` dated `movement`. A receipt of an older format carries no
+    /// date, so it is that of the movement; a damaged date is an error.
+    pub fn of(m: &StoredMovement, movement: Date) -> Result<Date> {
+        Ok(match m.attr::<CommissionedOn>()? {
+            Some(CommissionedOn(date)) => date,
+            None => movement,
+        })
     }
 }
 

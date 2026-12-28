@@ -10,24 +10,25 @@
 //!
 //! The tone is `WARNING` if the balance went negative in the current month: the receipt can still
 //! be entered with a date not later than the issue. It is `ERROR` if the position was also negative
-//! at the end of the month before: that month has passed with a negative balance on its books (the
-//! catalogue). The month is the boundary because of НП(С)БО 9 п. 18 (the weighted average cost of
-//! the month: the balance at its start and the receipts during it), not because of Закон № 996-XIV:
-//! its ст. 9 ч. 1, ч. 5 say only that a negative balance means a receipt not reflected or an issue
-//! too large, and its reporting period is a year or a quarter (ст. 13). Whether a passed month is
-//! «overdue» or «needs an action» is decided by the scale, not by the law. No amount is shown,
+//! at the end of the month before: that month has passed with a negative balance on its books. The
+//! month is the boundary because the books are closed by months, not because of a norm: Закон
+//! № 996-XIV ст. 9 ч. 1, ч. 5 say only that a negative balance means a receipt not reflected or an
+//! issue too large, and its reporting period is a year or a quarter (ст. 13). Whether a passed month
+//! is «overdue» or «needs an action» is decided by the scale, not by the law. No amount is shown,
 //! because how to value a shortage under negative balances is an open question. The signal only
 //! reads.
 
-use engine::Visibility;
-use engine::access::Perm;
-use engine::closing::Severity;
-use engine::core_catalogs::ItemData;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use engine::typed::TypedRow;
+use module_sdk_ledger::Visibility;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::closing::Severity;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::review::{
+    ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue, target,
+};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::typed::TypedRow;
 use serde_json::json;
 
 use crate::queries::negative_stock::{NegativePosition, negative_positions};
@@ -48,13 +49,14 @@ impl SignalSource for NegativeStock {
             "Номенклатура на складах з від'ємним залишком на сьогодні — облікова політика \
              дозволяє від'ємні залишки. Вибуло більше, ніж надійшло: надходження ще не введено \
              або кількість у документі вибуття завелика. Якщо залишок був від'ємним і на кінець \
-             минулого місяця, той місяць уже минув з від'ємним залишком в обліку, а \
-             середньозважену собівартість вибуття рахують за місяць (НП(С)БО 9 п. 18)",
+             минулого місяця, той місяць уже минув з від'ємним залишком в обліку",
             SUBJECTS,
         )
         // 20: after «Непроведені документи» (10) of the core, before the waybills of `fuel` (50)
         .place(Section::Inventory, 20)
-        .visible(Visibility::flag(engine::ProfileFlag::NegativeStockAllowed))
+        .visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::NegativeStockAllowed,
+        ))
         .today()
     }
 
@@ -71,8 +73,8 @@ impl SignalSource for NegativeStock {
         now.sort_by_cached_key(|p| {
             let (item, warehouse) = name_of(p);
             (
-                engine::catalog::uk_sort_key(&item),
-                engine::catalog::uk_sort_key(&warehouse),
+                module_sdk_ledger::catalog::uk_sort_key(&item),
+                module_sdk_ledger::catalog::uk_sort_key(&warehouse),
             )
         });
         // The end of the month before today: the position negative then too has passed a month.
@@ -90,7 +92,7 @@ impl SignalSource for NegativeStock {
                 let (item, warehouse) = name_of(first);
                 let mut t = format!(
                     "«{item}» на складі «{warehouse}»: {} {}",
-                    print::format::qty(first.qty),
+                    format::qty(first.qty),
                     unit_of(&read, first)?
                 );
                 if now.len() > 1 {
@@ -99,7 +101,7 @@ impl SignalSource for NegativeStock {
                 if carried > 0 {
                     t.push_str(&format!(
                         "; від'ємних і на {} — {carried}",
-                        kernel::format_date_ua(month_end)
+                        module_sdk_ledger::kernel::format_date_ua(month_end)
                     ));
                 }
                 t
@@ -114,17 +116,13 @@ impl SignalSource for NegativeStock {
             count,
             text,
             severity,
-            Target::Report {
-                code: STOCK_BALANCE.to_string(),
-                params: Some(
-                    [
-                        ("date".to_string(), json!(scope.today)),
-                        ("negativeOnly".to_string(), json!(true)),
-                    ]
-                    .into(),
-                ),
-                run: true,
-            },
+            target::formed_report(
+                STOCK_BALANCE,
+                vec![
+                    ("date".to_string(), json!(scope.today)),
+                    ("negativeOnly".to_string(), json!(true)),
+                ],
+            ),
         ))
     }
 }

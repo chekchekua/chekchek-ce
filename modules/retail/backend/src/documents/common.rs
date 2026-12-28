@@ -2,11 +2,11 @@
 //! 282/285, the scope and the average percentage at the document's moment, a row's item and its
 //! checks, the store of a document.
 
-use engine::acc::{self, Side};
-use engine::core_catalogs::{ItemData, ItemKind};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::{acc, acc::Side};
 
 use crate::model::catalogs::{RetailStore, Store};
 use crate::model::policy::RetailPolicy;
@@ -66,9 +66,9 @@ pub fn s285(store: &Store, policy: &RetailPolicy, item: Option<Ref<Item>>) -> Si
 /// A costing request of `qty` of `item` issued from the warehouse `from` to the side `dr` (its
 /// account and subconto).
 pub fn cost_into(
-    stock: &engine::typed::Account,
+    stock: &module_sdk_ledger::typed::Account,
     dr: Side,
-    from: Ref<engine::kinds::Warehouse>,
+    from: Ref<module_sdk_ledger::kinds::Warehouse>,
     item: Ref<Item>,
     qty: Qty,
 ) -> CostingRequest {
@@ -95,7 +95,7 @@ pub fn with_qty_282(e: GlEntry, store: &Store, qty: Qty, debit: bool) -> GlEntry
 
 /// The average percentage of a scope just before a document.
 pub fn rate_before(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     policy: &RetailPolicy,
     scope: &Scope,
@@ -121,16 +121,7 @@ pub struct ItemInfo {
     pub packaged: bool,
 }
 
-/// Goods whose sale to a consumer bears the retail excise (ПКУ пп. 213.1.9): beer and alcoholic
-/// drinks, the headings 2203–2208 of УКТ ЗЕД (пп. 215.3.1, 215.3.10). Tobacco is not among them: its
-/// producer or importer pays the excise (пп. 212.1.17, 213.1.14).
-pub fn bears_retail_excise(uktzed: &str) -> bool {
-    ["2203", "2204", "2205", "2206", "2207", "2208"]
-        .iter()
-        .any(|heading| uktzed.trim_start().starts_with(heading))
-}
-
-pub fn item_info(ctx: &dyn engine::BoundedReads, item: Ref<Item>) -> Result<ItemInfo> {
+pub fn item_info(ctx: &dyn module_sdk_ledger::BoundedReads, item: Ref<Item>) -> Result<ItemInfo> {
     let it = ctx.catalog_item_of(Item::CODE, &item.id())?;
     let d = it.data_draft::<ItemData>().strict()?;
     Ok(ItemInfo {
@@ -173,7 +164,10 @@ pub fn cost_of_sales(own_product: bool, item: Option<Ref<Item>>) -> Side {
 }
 
 /// [`cost_of_sales`] of an item by its card.
-pub fn cost_of_sales_of(ctx: &dyn engine::BoundedReads, item: Option<Ref<Item>>) -> Result<Side> {
+pub fn cost_of_sales_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: Option<Ref<Item>>,
+) -> Result<Side> {
     let own = match item {
         Some(i) => item_info(ctx, i)?.own_product(),
         None => false,
@@ -181,10 +175,44 @@ pub fn cost_of_sales_of(ctx: &dyn engine::BoundedReads, item: Option<Ref<Item>>)
     Ok(cost_of_sales(own, item))
 }
 
+/// The item of a goods row of a store with item accounting: filled, admitted to a store
+/// ([`check_store_item`]) and listed once. `seen` holds the items of the rows above with the numbers
+/// of their rows.
+pub fn check_listed_once(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    row: usize,
+    item: Option<Ref<Item>>,
+    path: String,
+    seen: &mut Vec<(Ref<Item>, usize)>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let msg = |message: &str| row_msg(GOODS_LABEL, row, message);
+    let Some(item) = item else {
+        errors.push(FieldError::new(
+            path,
+            msg("не заповнено поле «Номенклатура»"),
+        ));
+        return Ok(());
+    };
+    check_store_item(ctx, item, path.clone(), msg, errors)?;
+    match seen.iter().find(|(listed, _)| *listed == item) {
+        Some((_, first)) => errors.push(FieldError::new(
+            path,
+            msg(&format!(
+                "номенклатура «{}» уже є в рядку {}",
+                ctx.repr(&item.to_string())?,
+                first + 1
+            )),
+        )),
+        None => seen.push((item, row)),
+    }
+    Ok(())
+}
+
 /// Checks that a row's item can be kept in a store: it must be goods or an own product, not a
 /// group. Services are not kept in stock.
 pub fn check_store_item(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: Ref<Item>,
     path: String,
     msg: impl Fn(&str) -> String,
@@ -229,14 +257,14 @@ pub fn check_store_item(
 
 /// The name of the store header field of every document ([`super::fields::StoreField`]).
 pub fn store_field_name() -> &'static str {
-    <super::fields::StoreField as engine::typed::FieldSet>::F
+    <super::fields::StoreField as module_sdk_ledger::typed::FieldSet>::F
         .store
         .name()
 }
 
 /// A document's store for `validate`; the error goes to the field `store`.
 pub fn store_for_validation(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Option<Ref<RetailStore>>,
     errors: &mut Vec<FieldError>,
@@ -256,21 +284,24 @@ pub fn store_for_validation(
 
 /// The store of a document for `fill`: `None` while it is not chosen or invalid.
 pub fn store_for_recalc(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Option<Ref<RetailStore>>,
 ) -> Result<Option<Store>> {
     match store {
-        Some(store) => {
-            engine::unless_refused(Store::load(ctx, &doc.org, &store, store_field_name()))
-        }
+        Some(store) => module_sdk_ledger::unless_refused(Store::load(
+            ctx,
+            &doc.org,
+            &store,
+            store_field_name(),
+        )),
         None => Ok(None),
     }
 }
 
 /// The store of a posted document (its header field `store`).
 pub fn store_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Ref<RetailStore>,
 ) -> Result<Store> {

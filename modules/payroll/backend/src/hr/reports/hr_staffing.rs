@@ -4,11 +4,14 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues, TypedRow};
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
+use crate::hr::documents::staff_schedule::StaffScheduleHeader;
+use crate::hr::model::catalogs::employee::EMPLOYMENT_TYPES;
+use crate::hr::queries::staffing::{Holder, VacancyRow, free_units, vacancies};
 use crate::hr::reports::common::{OrgParams, dec_cell, name, read_params};
 use crate::hr::reports::hr_personnel_history;
 
@@ -26,7 +29,7 @@ pub struct StaffingParams {
 /// A row of «Штатна розстановка»: a division (level 0), a position of the staffing table (1) or an
 /// employee in it (2), and the totals. Staff units are decimals without trailing zeros («0.5»); a
 /// zero amount is left blank.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq, Default)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq, Default)]
 pub struct StaffingRow {
     #[column(label = "Підрозділ, посада, працівник")]
     pub name: Option<String>,
@@ -57,6 +60,101 @@ fn flow(a: Amount) -> Option<Amount> {
     (!a.is_zero()).then_some(a)
 }
 
+/// The sums of the units and of the monthly fund.
+#[derive(Default)]
+struct Units {
+    units: Decimal,
+    occupied: Decimal,
+    absent: Decimal,
+    vacant: Decimal,
+    fund: Amount,
+}
+
+impl Units {
+    fn add_position(&mut self, r: &VacancyRow) {
+        self.units += r.units.value();
+        self.occupied += r.occupied.value();
+        self.absent += r.temporarily_absent.value();
+        self.vacant += free_units(r);
+        self.fund += r.monthly_fund;
+    }
+
+    fn add(&mut self, other: &Units) {
+        self.units += other.units;
+        self.occupied += other.occupied;
+        self.absent += other.absent;
+        self.vacant += other.vacant;
+        self.fund += other.fund;
+    }
+
+    /// The cells of the units; the fund is printed by the row.
+    fn cells(&self) -> StaffingRow {
+        StaffingRow {
+            units: Some(dec_cell(self.units)),
+            occupied: Some(dec_cell(self.occupied)),
+            temporarily_absent: Some(dec_cell(self.absent)),
+            vacant: Some(dec_cell(self.vacant)),
+            ..StaffingRow::default()
+        }
+    }
+}
+
+/// A position with its employees.
+fn position_row(ctx: &ReadCtx<'_>, org: Id, r: &VacancyRow) -> Result<ReportRow> {
+    let outside = if r.outside {
+        " (поза штатним розписом)"
+    } else {
+        ""
+    };
+    let position = StaffingRow {
+        name: Some(format!(
+            "{}{outside}",
+            name(ctx, r.position.map(|p| p.id()))?
+        )),
+        classifier_code: Some(r.classifier_code.clone()),
+        units: Some(dec_cell(r.units.value())),
+        salary: flow(r.salary),
+        monthly_fund: flow(r.monthly_fund),
+        occupied: Some(dec_cell(r.occupied.value())),
+        temporarily_absent: Some(dec_cell(r.temporarily_absent.value())),
+        vacant: Some(dec_cell(r.vacant.value())),
+        ..StaffingRow::default()
+    };
+    let holders = r.holders.iter().map(|h| holder_row(org, h));
+    Ok(holders.fold(ReportRow::of(1, &position), ReportRow::child))
+}
+
+/// An employee in a position.
+fn holder_row(org: Id, h: &Holder) -> ReportRow {
+    let state = if h.absent {
+        " — тимчасово відсутній"
+    } else if h.replaced {
+        " — заміщується"
+    } else {
+        ""
+    };
+    let holder = StaffingRow {
+        name: Some(format!("{}{state}", h.name)),
+        tab_number: Some(h.tab_number.clone()),
+        occupied: Some(dec_cell(h.rate.value())),
+        salary: flow(h.salary),
+        employment: Some(
+            EMPLOYMENT_TYPES
+                .iter()
+                .find(|t| t.0 == h.employment)
+                // saturate: a contractor of another kind has no name of the employment
+                .map_or("", |t| t.1)
+                .to_string(),
+        ),
+        since: h.since,
+        ..StaffingRow::default()
+    };
+    ReportRow::of(2, &holder).drill(
+        StaffingRow::F.name,
+        hr_personnel_history::drill(org, Ref::new(h.employee)),
+    )
+}
+
 /// `hr.staffing` «Штатна розстановка»: division › position › employees on a date.
 pub struct Staffing;
 
@@ -68,8 +166,8 @@ impl Report for Staffing {
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: StaffingParams = read_params(params)?;
         let (org, date) = (p.org.id(), p.date);
-        let division = p.division.map(|r| r.id());
-        let (doc, rows) = crate::hr::queries::staffing::vacancies(ctx, &org, date)?;
+        let division = p.division;
+        let (doc, rows) = vacancies(ctx, &org, date)?;
         let mut result = ReportResult::new(
             "Штатна розстановка",
             match &doc {
@@ -78,137 +176,47 @@ impl Report for Staffing {
                     fmt_date(date),
                     d.number,
                     d.header
-                        .read(
-                            crate::hr::documents::staff_schedule::StaffScheduleHeader::F
-                                .effective_date
-                        )?
+                        .read(StaffScheduleHeader::F.effective_date)?
                         .map(fmt_date)
-                        // saturate: text for the user: a missing value shows as empty text
-                        .unwrap_or_default()
+                        .or_blank()
                 ),
                 None => format!("на {}; штатного розпису немає", fmt_date(date)),
             },
             StaffingRow::columns(),
         );
-        let mut by_div: BTreeMap<
-            String,
-            (Option<Id>, Vec<crate::hr::queries::staffing::VacancyRow>),
-        > = BTreeMap::new();
+        let mut by_division: BTreeMap<String, Vec<VacancyRow>> = BTreeMap::new();
         for r in rows {
-            if division.is_some() && r.division != division {
-                continue;
+            if division.is_none() || r.division == division {
+                by_division
+                    .entry(name(ctx, r.division.map(|d| d.id()))?)
+                    .or_default()
+                    .push(r);
             }
-            let key = name(ctx, r.division);
-            by_div
-                .entry(key)
-                .or_insert_with(|| (r.division, Vec::new()))
-                .1
-                .push(r);
         }
-        let (mut tu, mut to, mut ta, mut tv, mut tf) = (
-            Decimal::ZERO,
-            Decimal::ZERO,
-            Decimal::ZERO,
-            Decimal::ZERO,
-            Amount::ZERO,
-        );
-        for (div_name, (_, positions)) in by_div {
-            let (mut u, mut o, mut a, mut v, mut f) = (
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Amount::ZERO,
-            );
+
+        let mut total = Units::default();
+        for (division_name, positions) in by_division {
+            let mut units = Units::default();
             let mut children = Vec::new();
-            for r in positions {
-                u += r.units.value();
-                o += r.occupied.value();
-                a += r.temporarily_absent.value();
-                v += crate::hr::queries::staffing::free_units(&r);
-                f += r.monthly_fund;
-                let position = StaffingRow {
-                    name: Some(format!(
-                        "{}{}",
-                        name(ctx, r.position),
-                        if r.outside {
-                            " (поза штатним розписом)"
-                        } else {
-                            ""
-                        }
-                    )),
-                    classifier_code: Some(r.classifier_code.clone()),
-                    units: Some(dec_cell(r.units.value())),
-                    salary: flow(r.salary),
-                    monthly_fund: flow(r.monthly_fund),
-                    occupied: Some(dec_cell(r.occupied.value())),
-                    temporarily_absent: Some(dec_cell(r.temporarily_absent.value())),
-                    vacant: Some(dec_cell(r.vacant.value())),
-                    ..StaffingRow::default()
-                };
-                let mut row = ReportRow::of(1, &position);
-                for h in &r.holders {
-                    let holder = StaffingRow {
-                        name: Some(format!(
-                            "{}{}",
-                            h.name,
-                            if h.absent {
-                                " — тимчасово відсутній"
-                            } else if h.replaced {
-                                " — заміщується"
-                            } else {
-                                ""
-                            }
-                        )),
-                        tab_number: Some(h.tab_number.clone()),
-                        occupied: Some(dec_cell(h.rate.value())),
-                        salary: flow(h.salary),
-                        employment: Some(
-                            crate::hr::model::catalogs::employee::EMPLOYMENT_TYPES
-                                .iter()
-                                .find(|t| t.0 == h.employment)
-                                // saturate: text for the user: a missing value shows as empty text
-                                .map_or("", |t| t.1)
-                                .to_string(),
-                        ),
-                        since: h.since,
-                        ..StaffingRow::default()
-                    };
-                    row = row.child(ReportRow::of(2, &holder).drill(
-                        StaffingRow::F.name,
-                        hr_personnel_history::drill(org, Ref::new(h.employee)),
-                    ));
-                }
-                children.push(row);
+            for r in &positions {
+                units.add_position(r);
+                children.push(position_row(ctx, org, r)?);
             }
             let head = StaffingRow {
-                name: Some(div_name),
-                units: Some(dec_cell(u)),
-                monthly_fund: flow(f),
-                occupied: Some(dec_cell(o)),
-                temporarily_absent: Some(dec_cell(a)),
-                vacant: Some(dec_cell(v)),
-                ..StaffingRow::default()
+                name: Some(division_name),
+                monthly_fund: flow(units.fund),
+                ..units.cells()
             };
-            let mut group = ReportRow::of(0, &head).style(RowStyle::Group);
-            for c in children {
-                group = group.child(c);
-            }
-            tu += u;
-            to += o;
-            ta += a;
-            tv += v;
-            tf += f;
-            result.rows.push(group);
+            let group = ReportRow::of(0, &head).style(RowStyle::Group);
+            result
+                .rows
+                .push(children.into_iter().fold(group, ReportRow::child));
+            total.add(&units);
         }
         result.totals = StaffingRow {
-            units: Some(dec_cell(tu)),
-            occupied: Some(dec_cell(to)),
-            temporarily_absent: Some(dec_cell(ta)),
-            vacant: Some(dec_cell(tv)),
             // The totals keep a zero fund («0,00»).
-            monthly_fund: Some(tf),
-            ..StaffingRow::default()
+            monthly_fund: Some(total.fund),
+            ..total.cells()
         }
         .cells();
         Ok(result)

@@ -1,7 +1,7 @@
 //! «Примітки до річної фінансової звітності» (form 5) — the default print form of the report
 //! `statements.statement_notes`: every section built from the ledger.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::edition::FormKind;
 

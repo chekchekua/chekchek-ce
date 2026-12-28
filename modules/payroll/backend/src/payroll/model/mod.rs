@@ -7,7 +7,7 @@ pub mod income_feature;
 pub mod norms;
 pub mod rates;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the catalogs of the area.
 pub fn register(m: &mut ModuleBuilder<'_>) {

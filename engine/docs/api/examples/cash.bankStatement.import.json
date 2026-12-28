@@ -118,9 +118,17 @@
       }
     },
     {
-      "name": "Імпорт зі створенням контрагентів — хибний IBAN нового контрагента не впізнає наступний рядок",
-      "description": "Сценарій «Виписка — IBAN, що не проходить контрольну суму, не доказ ні для контрагента, ні для Казначейства», крок 2 «Імпорт зі створенням контрагентів — хибний IBAN нового контрагента не впізнає наступний рядок»",
+      "name": "Імпорт зі створенням контрагентів — три надходження, одна картка",
+      "description": "Сценарій «Імпорт виписки — кілька платежів одного нового платника записано на одну нову картку контрагента, дати з роком із двох цифр», крок 2 «Імпорт зі створенням контрагентів — три надходження, одна картка»",
       "params": [
+        {
+          "name": "createDrafts",
+          "value": true
+        },
+        {
+          "name": "createCounterparties",
+          "value": true
+        },
         {
           "name": "org",
           "value": "$org"
@@ -139,39 +147,26 @@
         {
           "name": "format",
           "value": "1c"
-        },
-        {
-          "name": "createDrafts",
-          "value": false
-        },
-        {
-          "name": "createCounterparties",
-          "value": true
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "created": [],
+          "created": [
+            "$cash.bank_receipt:НР-000001:2026-04-06",
+            "$cash.bank_receipt:НР-000002:2026-04-08",
+            "$cash.bank_receipt:НР-000003:2026-04-09"
+          ],
           "posted": [],
           "counterparties": [
             "$counterparty:00001"
           ],
           "skipped": [],
-          "errors": [
-            {
-              "index": 2,
-              "message": "Контрагента не створено: у рядку немає коду ЄДРПОУ (8 цифр) чи РНОКПП (10 цифр) — оберіть контрагента вручну"
-            },
-            {
-              "index": 3,
-              "message": "Контрагента не створено: у рядку немає коду ЄДРПОУ (8 цифр) чи РНОКПП (10 цифр) — оберіть контрагента вручну"
-            }
-          ]
+          "errors": []
         }
       },
       "x-source": {
-        "case": "cash/statement-invalid-iban-is-not-evidence",
+        "case": "cash/statement-import-two-payments-of-new-payer",
         "step": 2,
         "implicit": false
       }

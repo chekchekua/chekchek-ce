@@ -78,11 +78,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             (Some(syn::Expr::Lit(l)), _) => quote! { #l },
             (Some(k), _) => quote! { (#k).code() },
             (None, true) => quote! { "amount" },
-            (None, false) => quote! { <#inner as ::engine::typed::ColumnValue>::COL_TYPE },
+            (None, false) => quote! { <#inner as __engine::typed::ColumnValue>::COL_TYPE },
         };
         let calls = builders.iter().map(Item::builder_call);
         columns.push(quote! {
-            ::engine::report::Column::new(#key, #label, #col_type) #(#calls)*
+            __engine::report::Column::new(#key, #label, #col_type) #(#calls)*
         });
         cells.push(cell_stmt(
             &inner,
@@ -91,7 +91,7 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             &quote! { #key },
             &quote! { self.#ident },
         ));
-        id_fields.push(quote! { pub #ident: ::engine::typed::FieldId<#inner> });
+        id_fields.push(quote! { pub #ident: __engine::typed::FieldId<#inner> });
         let id = crate::fields::field_id(&key, &quote! { #label }, &inner);
         id_inits.push(quote! { #ident: #id });
     }
@@ -107,13 +107,13 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             pub const F: #ids = #ids { #(#id_inits,)* };
         }
 
-        impl ::engine::typed::ReportRowValues for #name {
-            fn columns() -> ::std::vec::Vec<::engine::report::Column> {
+        impl __engine::typed::ReportRowValues for #name {
+            fn columns() -> ::std::vec::Vec<__engine::report::Column> {
                 ::std::vec![#(#columns),*]
             }
 
-            fn cells(&self) -> ::engine::fields::Row {
-                let mut row = ::engine::fields::Row::new();
+            fn cells(&self) -> __engine::fields::Row {
+                let mut row = __engine::fields::Row::new();
                 #(#cells)*
                 row
             }
@@ -130,13 +130,13 @@ fn cell_stmt(
     v: &TokenStream,
 ) -> TokenStream {
     match (cur, optional) {
-        (true, true) => quote! { ::engine::typed::__private::cell_cur_opt(&mut row, #key, &#v); },
-        (true, false) => quote! { ::engine::typed::__private::cell_cur(&mut row, #key, &#v); },
+        (true, true) => quote! { __engine::typed::__private::cell_cur_opt(&mut row, #key, &#v); },
+        (true, false) => quote! { __engine::typed::__private::cell_cur(&mut row, #key, &#v); },
         (false, true) => {
-            quote! { ::engine::typed::__private::cell_opt::<#inner>(&mut row, #key, &#v); }
+            quote! { __engine::typed::__private::cell_opt::<#inner>(&mut row, #key, &#v); }
         }
         (false, false) => {
-            quote! { ::engine::typed::__private::cell::<#inner>(&mut row, #key, &#v); }
+            quote! { __engine::typed::__private::cell::<#inner>(&mut row, #key, &#v); }
         }
     }
 }
@@ -199,7 +199,7 @@ pub fn derive_totals(input: &DeriveInput) -> syn::Result<TokenStream> {
         };
         // Checks that the row has a column with the same Rust name and type, and takes its key.
         checks.push(quote_spanned! {f.ty.span()=>
-            let _: ::engine::typed::FieldId<#inner, _> = <#of>::F.#ident;
+            let _: __engine::typed::FieldId<#inner, _> = <#of>::F.#ident;
         });
         let key = quote! { <#of>::F.#ident.name() };
         let cur = crate::fields::is_cur_amount(&inner);
@@ -219,9 +219,9 @@ pub fn derive_totals(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
         };
 
-        impl ::engine::typed::ReportTotalsValues for #name {
-            fn cells(&self) -> ::engine::fields::Row {
-                let mut row = ::engine::fields::Row::new();
+        impl __engine::typed::ReportTotalsValues for #name {
+            fn cells(&self) -> __engine::fields::Row {
+                let mut row = __engine::fields::Row::new();
                 #(#cells)*
                 row
             }

@@ -72,7 +72,8 @@ use crate::ctx::ReadCtx;
 use crate::document::Document;
 use crate::error::{Error, FieldError, Result};
 use crate::fields::Row;
-use crate::meta::{Condition, FieldMeta, TableMeta};
+use crate::meta::{Condition, FieldKind, FieldMeta, TableMeta};
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 use crate::validation::{blank, message, path};
 
 /// The state of one field of an instance (`fieldStates.<path>`). Only the attributes that
@@ -310,9 +311,11 @@ fn worded(f: &FieldMeta, profile: Option<&Profiles>) -> FieldState {
     let (label, hint) = f.wording_for(|w| profile.all_hold(w));
     FieldState {
         label: (label != f.label).then(|| label.to_string()),
-        // saturate: a wording without a hint, on a field that has one, gives an empty help and no
-        // hint
-        help: (hint != f.hint.as_deref()).then(|| hint.unwrap_or_default().to_string()),
+        // An empty help takes the hint off a field whose wording has none.
+        help: (hint != f.hint.as_deref()).then(|| match hint {
+            Some(text) => text.to_string(),
+            None => String::new(),
+        }),
         ..FieldState::default()
     }
 }
@@ -320,15 +323,56 @@ fn worded(f: &FieldMeta, profile: Option<&Profiles>) -> FieldState {
 /// The states of the table parts for `profile`: a table that does not apply to the organization is
 /// hidden; the wordings of its columns go to `<table>/*/<field>`. Returns whether the rows of the
 /// table are shown.
-fn table_states(t: &TableMeta, profile: Option<&Profiles>, out: &mut FieldStates) -> bool {
+///
+/// A column that does not apply to the organization is hidden as a whole, so an empty table does not
+/// show it either; one with entered values stays, so what was entered before is seen and corrected.
+fn table_states(
+    t: &TableMeta,
+    rows: &[&Row],
+    profile: Option<&Profiles>,
+    out: &mut FieldStates,
+) -> bool {
     if !profile.is_none_or(|p| p.admits(t.applies.as_ref())) {
         put(out, t.name.clone(), FieldState::hidden());
         return false;
     }
     for f in &t.fields {
-        put(out, format!("{}/*/{}", t.name, f.name), worded(f, profile));
+        let mut state = worded(f, profile);
+        if !column_shown(f, rows, profile) {
+            state.visible = Some(false);
+        }
+        put(out, format!("{}/*/{}", t.name, f.name), state);
     }
     true
+}
+
+/// Whether the table shows the column `f`: it applies to the organization, or some row has a value.
+fn column_shown(f: &FieldMeta, rows: &[&Row], profile: Option<&Profiles>) -> bool {
+    profile.is_none_or(|p| p.admits(f.applies.as_ref()))
+        || rows
+            .iter()
+            .any(|row| row.get(&f.name).is_some_and(|v| is_entered(f, v)))
+}
+
+/// Whether a stored value of `f` is one: not blank, not an unset mark, not a zero amount, not a code
+/// that says nothing ([`FieldMeta::nothing`]).
+fn is_entered(f: &FieldMeta, value: &Value) -> bool {
+    let number = matches!(
+        f.kind,
+        FieldKind::Int
+            | FieldKind::Decimal
+            | FieldKind::Amount
+            | FieldKind::Qty
+            | FieldKind::Price
+            | FieldKind::Rate
+    );
+    let zero = |text: &str| number && text.chars().all(|c| matches!(c, '0' | '.' | '-'));
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.is_empty() && !zero(text) && !f.nothing.contains(text),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::Bool(true) | Value::Array(_) | Value::Object(_) => true,
+    }
 }
 
 /// The profiles of the organization of an instance on `date` (a document: on its date; a card:
@@ -403,34 +447,50 @@ fn offered_options(
 pub const MANUAL_HINT: &str =
     "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама";
 
-/// The states of the derived fields of a card form after its links (`choice.links.calculate`):
-/// «Змінено вручну» under a manual one, an empty state under the others. The form applies them over
-/// its states path by path, so removing a mark removes its hint immediately, before the save (the
-/// document form gets them from `doc.recalculate`).
-pub(crate) fn derived_card_states(
-    fields: &[FieldMeta],
-    tables: &[TableMeta],
-    header: &Row,
-    rows: &indexmap::IndexMap<String, Vec<Row>>,
-) -> FieldStates {
-    let mut out = FieldStates::new();
-    let mut of = |fields: &[FieldMeta], map: &Row, prefix: String| {
-        for f in fields.iter().filter(|f| f.derive.is_some()) {
-            let state = if crate::platform::meta::derived::is_manual_slot(map, f) {
-                FieldState::default().with_hint(MANUAL_HINT)
-            } else {
-                FieldState::default()
-            };
-            out.insert(format!("{prefix}{}", f.name), state);
-        }
+/// The states a card form gets with its links (`choice.links.calculate`), out of [`catalog_states`]
+/// for the values of the form: those of the derived fields («Змінено вручну» comes and goes with the
+/// mark, before the save; the document form gets them from `doc.recalculate`) and of the `enum`
+/// fields that do not offer every value to every card (the kinds of a contract follow its
+/// organization). The form replaces the state of each path, so every state is complete, and a field
+/// without one gets an empty state.
+pub(crate) fn linked_card_states(
+    ctx: &ReadCtx<'_>,
+    meta: &crate::meta::CatalogTypeMeta,
+    item: &CatalogItem,
+) -> Result<FieldStates> {
+    let conditional = |f: &FieldMeta| {
+        let mut values = f.enum_values.iter().flatten();
+        values.any(|v| v.visible.is_some() || v.when.is_some())
     };
-    of(fields, header, String::new());
-    for t in tables {
-        for (i, row) in rows.get(&t.name).into_iter().flatten().enumerate() {
-            of(&t.fields, row, format!("{}/{i}/", t.name));
+    let mut paths: Vec<String> = meta
+        .fields
+        .iter()
+        .filter(|f| f.derive.is_some() || conditional(f))
+        .map(|f| f.name.clone())
+        .collect();
+    for t in &meta.tables {
+        for i in 0..item_rows(&item.data, &t.name).len() {
+            let derived = t.fields.iter().filter(|f| f.derive.is_some());
+            paths.extend(derived.map(|f| format!("{}/{i}/{}", t.name, f.name)));
         }
     }
-    out
+    if paths.is_empty() {
+        return Ok(FieldStates::new());
+    }
+    let mut states = match catalog_states(ctx, item) {
+        Ok(states) => states,
+        // The card is half typed: the form keeps the states it has, the save reports the error.
+        Err(e) if crate::catalog::refuses_card(&e) => return Ok(FieldStates::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            // saturate: a field without a state is as the metadata describes it
+            let state = states.shift_remove(&p).unwrap_or_default();
+            (p, state)
+        })
+        .collect())
 }
 
 /// The «Змінено вручну» marks of the derived fields of one map (header, card, row).
@@ -462,7 +522,9 @@ fn list_states(
         // The condition of the form, and whether the field applies to the organization of the
         // instance on its date (a non-payer has no VAT rate on an item).
         let visible = f.visible_when.as_ref().is_none_or(|c| holds(c, get))
-            && profile.is_none_or(|p| p.admits(f.applies.as_ref()));
+            && (profile.is_none_or(|p| p.admits(f.applies.as_ref()))
+                // An entered value of a table row stays in sight ([`table_states`]).
+                || (!prefix.is_empty() && get(&f.name).is_some_and(|v| is_entered(f, v))));
         if !visible {
             state.visible = Some(false);
         } else if !f.required && f.required_when.as_ref().is_some_and(|c| holds(c, get)) {
@@ -566,10 +628,11 @@ pub fn document_states(ctx: &ReadCtx<'_>, doc: &Document) -> Result<FieldStates>
     super::value_access::states(ctx, &meta.fields, &doc.header, &mut out);
     manual_states(&meta.fields, &doc.header, "", &mut out);
     for t in &meta.tables {
-        if !table_states(t, profile.as_ref(), &mut out) {
+        let rows: Vec<&Row> = doc.rows(&t.name).iter().collect();
+        if !table_states(t, &rows, profile.as_ref(), &mut out) {
             continue;
         }
-        for (i, row) in doc.rows(&t.name).iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
             manual_states(&t.fields, row, &format!("{}/{i}/", t.name), &mut out);
             let get = lookup(Some((row, &t.fields)), &doc.header);
             list_states(
@@ -705,10 +768,11 @@ pub fn catalog_states(
     );
     manual_states(&meta.fields, &item.data, "", &mut out);
     for t in &meta.tables {
-        if !table_states(t, profile.as_ref(), &mut out) {
+        let rows = item_rows(&item.data, &t.name);
+        if !table_states(t, &rows, profile.as_ref(), &mut out) {
             continue;
         }
-        for (i, row) in item_rows(&item.data, &t.name).into_iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
             manual_states(&t.fields, row, &format!("{}/{i}/", t.name), &mut out);
             let get = lookup(Some((row, &t.fields)), &item.data);
             list_states(
@@ -840,7 +904,7 @@ pub(crate) fn hidden_value_errors(
 /// condition that leaves them out of `fieldStates.<field>.options` also rejects saving them, so the
 /// list offers only what the server accepts. `values` is the header, the card or a row, `header`
 /// the header around a row; a value that the stored version holds is kept (the form shows it, and
-/// the next change of the source clears it).
+/// the next change of the source clears it: `crate::choice::links`).
 pub(crate) fn form_value_errors(
     fields: &[FieldMeta],
     values: &Row,
@@ -874,21 +938,24 @@ pub(crate) fn form_value_errors(
         {
             continue;
         }
-        out.push(FieldError::new(
-            path(prefix, &f.name),
-            match &ev.hidden_hint {
-                Some(reason) => format!(
-                    "Поле «{}»: значення «{}» не підходить — {reason}",
-                    f.label, ev.label
-                ),
-                None => format!(
-                    "Поле «{}»: значення «{}» не підходить до інших полів форми",
-                    f.label, ev.label
-                ),
-            },
-        ));
+        out.push(FieldError::new(path(prefix, &f.name), misfit_text(f, ev)));
     }
     out
+}
+
+/// The message about the option `ev` of `f` that does not fit the form
+/// ([`crate::meta::EnumValue::when`]).
+pub(crate) fn misfit_text(f: &FieldMeta, ev: &crate::meta::EnumValue) -> String {
+    match &ev.hidden_hint {
+        Some(reason) => format!(
+            "Поле «{}»: значення «{}» не підходить — {reason}",
+            f.label, ev.label
+        ),
+        None => format!(
+            "Поле «{}»: значення «{}» не підходить до інших полів форми",
+            f.label, ev.label
+        ),
+    }
 }
 
 /// Checks the conditions of all registered forms (called by `App::build`): `requiredWhen` and
@@ -1134,9 +1201,7 @@ fn merge_errors(own: Result<()>, found: Vec<FieldError>) -> Result<()> {
 /// [`crate::actions::decorate_document`], with `availableActions`).
 pub(crate) fn decorate_document(ctx: &ReadCtx<'_>, doc: &Document, json: &mut Value) -> Result<()> {
     let states = document_states(ctx, doc)?;
-    if let Some(obj) = json.as_object_mut() {
-        obj.insert("fieldStates".into(), serde_json::to_value(states)?);
-    }
+    DocumentKey::FieldStates.set(json, serde_json::to_value(states)?);
     Ok(())
 }
 

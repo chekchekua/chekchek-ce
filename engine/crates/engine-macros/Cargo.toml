@@ -12,6 +12,8 @@ publish.workspace = true
 proc-macro = true
 
 [dependencies]
+# The name of the crate the generated code refers to (`src/root.rs`)
+proc-macro-crate = { workspace = true }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }

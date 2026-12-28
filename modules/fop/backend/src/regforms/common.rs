@@ -4,16 +4,19 @@
 //! the flag 8.2).
 
 use chrono::Datelike;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::forms;
 
 use crate::rules::notices::FopNotice;
-use kernel::{FormLine, Percent, Year, dates};
-use regforms::{
+use module_sdk_ledger::kernel::{FormLine, Percent, Year, dates};
+use module_sdk_ledger::xml::{
     Check, FieldSpec, Filled, FormData, FormPackage, LineTag, TableSpec, TaxPeriodKind,
 };
 
 use crate::documents::fop_declaration::{is_filed, period_of, rows_of};
+use crate::domain::calendar::roman;
 use crate::domain::decl_period::DeclPeriod;
 use crate::domain::declaration::DeclRows;
 use crate::model::declaration_rows::{FopDeclarationForm, ROWS};
@@ -27,7 +30,9 @@ use crate::queries::declaration::{Declaration, PrevSource};
 pub const ESV_CATEGORY: u32 = 6;
 
 /// The cumulative period of the declaration (п. 294.1, 296.7 ПКУ).
-pub fn decl_period(p: &regforms::ReportPeriod) -> std::result::Result<DeclPeriod, String> {
+pub fn decl_period(
+    p: &module_sdk_ledger::xml::ReportPeriod,
+) -> std::result::Result<DeclPeriod, String> {
     match p.kind() {
         TaxPeriodKind::Quarter if p.quarter_number() == Some(1) => Ok(DeclPeriod::Q1),
         TaxPeriodKind::HalfYear => Ok(DeclPeriod::H1),
@@ -96,12 +101,12 @@ macro_rules! fop_body {
     ($f:ident, $d:expr, $req:expr, $filed:expr) => {{
         let d: &$crate::queries::declaration::Declaration = $d;
         let rows = d.rows.fop_rows()?;
-        let row = |l: &kernel::FormLine<$crate::model::declaration_rows::FopDeclarationForm>| {
-            Some(regforms::forms::Dec2::from(rows.get(l)))
+        let row = |l: &module_sdk_ledger::kernel::FormLine<$crate::model::declaration_rows::FopDeclarationForm>| {
+            Some(module_sdk_ledger::xml::forms::Dec2::from(rows.get(l)))
         };
-        for (n, (code, name, _)) in (1u32..).zip(&d.kveds) {
-            $f.T1RXXXXG1S.set(n, code.as_str());
-            $f.T1RXXXXG2S.set(n, name.as_str());
+        for (n, k) in (1u32..).zip(&d.kveds) {
+            $f.T1RXXXXG1S.set(n, k.code.as_str());
+            $f.T1RXXXXG2S.set(n, k.name.as_str());
         }
         // розд. II / III: щомісячні авансові внески ЄП 1 / 2 групи за кварталами (графи 1–4)
         for a in &d.advances {
@@ -114,7 +119,7 @@ macro_rules! fop_body {
                 .zip(quarters)
                 .find_map(|(q, slot)| (q == a.quarter).then_some(slot))
             {
-                *slot = Some(regforms::forms::Dec2::from(a.amount));
+                *slot = Some(module_sdk_ledger::xml::forms::Dec2::from(a.amount));
             }
         }
         {
@@ -161,13 +166,13 @@ macro_rules! fop_body {
         $f.M081 = d.termination;
         let filed: Option<&$crate::domain::declaration::DeclRows> = $filed;
         let clarifying = match filed {
-            Some(f) if $req.state == regforms::DocState::Clarifying => Some(f),
+            Some(f) if $req.state == module_sdk_ledger::xml::DocState::Clarifying => Some(f),
             Some(_) | None => None,
         };
         if let Some(f) = clarifying {
             use $crate::domain::declaration::Meaning;
             // Rows 15–18, 26–29 against the filed declaration (п. 50.1 ПКУ).
-            let dec = |a: Amount| Some(regforms::forms::Dec2::from(a));
+            let dec = |a: Amount| Some(module_sdk_ledger::xml::forms::Dec2::from(a));
             let (was, now) = (f.get(Meaning::TaxPayable), d.get(Meaning::TaxPayable));
             $f.R015G3 = dec(was);
             $f.R016G3 = dec(now);
@@ -178,7 +183,7 @@ macro_rules! fop_body {
             $f.R027G3 = dec(now);
             $f.R028G3 = dec((now - was).max_of(Amount::ZERO));
             $f.R029G3 = dec((was - now).max_of(Amount::ZERO));
-            $f.HZYP = Some(regforms::forms::Int::from(d.year));
+            $f.HZYP = Some(module_sdk_ledger::xml::forms::Int::from(d.year));
         }
         $f.HD1 = !d.esv.is_empty();
         clarifying.is_some()
@@ -231,7 +236,7 @@ pub fn esv_annex_facts(
     org: &Id,
     year: Year,
     p: DeclPeriod,
-    months: &[kernel::Period],
+    months: &[module_sdk_ledger::kernel::Period],
 ) -> Result<Option<EsvAnnex>> {
     let Some(first_month) = months.first() else {
         return Ok(None);
@@ -247,7 +252,7 @@ pub fn esv_annex_facts(
             p.label_of(year)
         )));
     };
-    let first = timeline.on(run_from).map(kernel::OnDate::into_value);
+    let first = timeline.on(run_from).map(OnDate::into_value);
     let mut from = match first {
         Some(s) if s.registration_date == Some(run_from) => {
             single_from_registration(run_from, s.group)
@@ -301,8 +306,8 @@ macro_rules! esv_annex {
     ($a:ident, $d:expr, $facts:expr) => {{
         let d: &$crate::queries::declaration::Declaration = $d;
         let facts: &$crate::regforms::common::EsvAnnex = $facts;
-        if let Some((code, _, _)) = d.kveds.iter().find(|(_, _, m)| *m).or(d.kveds.first()) {
-            $a.HKVED = Some(code.clone());
+        if let Some(k) = d.main_activity() {
+            $a.HKVED = Some(k.code.clone());
         }
         let months = [
             (&mut $a.R091G2, &mut $a.R091G3, &mut $a.R091G4),
@@ -325,28 +330,29 @@ macro_rules! esv_annex {
                 continue;
             };
             for e in d.esv.iter().filter(|e| e.period.month() == m) {
-                *g2 = Some(regforms::forms::Dec2::from(e.base));
+                *g2 = Some(module_sdk_ledger::xml::forms::Dec2::from(e.base));
                 // The value of графа 3, «Розмір єдиного внеску, відсоток» (примітка 12), is 22,00.
-                *g3 = Some(regforms::forms::Dec2::exact(rate.value()).ok_or_else(|| {
+                *g3 = Some(module_sdk_ledger::xml::forms::Dec2::exact(rate.value()).ok_or_else(|| {
                     Error::internal(format!("ставка ЄСВ {rate} має більше двох знаків"))
                 })?);
-                *g4 = Some(regforms::forms::Dec2::from(e.esv));
+                *g4 = Some(module_sdk_ledger::xml::forms::Dec2::from(e.esv));
                 base += e.base;
                 esv += e.esv;
             }
         }
-        $a.R09G2 = Some(regforms::forms::Dec2::from(base));
-        $a.R09G4 = Some(regforms::forms::Dec2::from(esv));
+        $a.R09G2 = Some(module_sdk_ledger::xml::forms::Dec2::from(base));
+        $a.R09G4 = Some(module_sdk_ledger::xml::forms::Dec2::from(esv));
     }};
 }
 pub(crate) use esv_annex;
 
-/// The filled form of a FOP with its annex 1 and the warning on rows 13 and 24.
-pub fn fop_filled(main: FormData, annex: Option<FormData>, d: &Declaration) -> Filled {
-    let mut filled = Filled::new(main);
-    if let Some(a) = annex {
-        filled = filled.annex(a);
-    }
+/// The filled form of a FOP with its annexes and the warning on rows 13 and 24.
+pub fn fop_filled(
+    main: FormData,
+    annexes: impl IntoIterator<Item = FormData>,
+    d: &Declaration,
+) -> Filled {
+    let mut filled = annexes.into_iter().fold(Filled::new(main), Filled::annex);
     if d.prev_source == PrevSource::Computed {
         filled = filled.notice(Notice::new(
             FopNotice::PreviousComputed,
@@ -413,7 +419,7 @@ pub fn with_checks(p: FormPackage) -> FormPackage {
 /// Whether the body of the XSD `code` has the tag `tag` (F0103309 and F0103407 are one form with
 /// two sets of period marks).
 fn has_tag(code: &str, tag: &str) -> bool {
-    regforms::forms::fields(code).is_some_and(|f| f.iter().any(|d| d.tag == tag))
+    forms::fields(code).is_some_and(|f| f.iter().any(|d| d.tag == tag))
 }
 
 /// The descriptions `(tag, line, name)` of the form `code` that its XSD has.
@@ -435,144 +441,130 @@ fn fop_tag(line: &FormLine<FopDeclarationForm>) -> Option<LineTag> {
     )))
 }
 
-/// The description of the form of a FOP, F0103309 or F0103407 (`code`), with its annex 1 (`annex`):
+/// The description of the form of a FOP, F0103309 or F0103407 (`code`), with its annex 1 (`annex`; annex 2 is
+/// [`super::minimum_tax::blank`]):
 /// every tag of the body that chekchek does not fill from the card stands on the form by its line
 /// (field) and its name word for word (наказ № 578 у ред. № 57, f445117n51.pdf). The rows 01–29
 /// come from the module's catalog of lines ([`ROWS`]), which the computation, the document and the
 /// print form also use.
 pub fn fop_blank(p: FormPackage, code: &str, annex: &str) -> FormPackage {
     let p = p.lines_from(code, ROWS, fop_tag);
-    let marks: Vec<(String, String)> = (1..=12)
-        .map(|m| {
-            (
-                format!("R08G{m}"),
-                format!(
-                    "Відмітка про щомісячні авансові внески військового збору платників єдиного податку першої, другої груп: {m:02}"
-                ),
-            )
+    let p = lines_of(p, code, FOP_HEADER);
+    let p = fop_advances(p, code);
+    let p = lines_of(p, code, FOP_CORRECTION);
+    let p = fop_levy_marks(p, code);
+    let p = lines_of(p, code, FOP_SUPPLEMENTS);
+    esv_annex_blank(fop_tables(p, code), annex)
+}
+
+/// The descriptions `(tag, line, name)` of the header of the form of a ФОП.
+const FOP_HEADER: &[(&str, &str, &str)] = &[
+    ("HD", "1", "Довідково"),
+    (
+        "H1KVP",
+        "3",
+        "Податковий (звітний) період, який уточнюється: I квартал",
+    ),
+    (
+        "HHYP",
+        "3",
+        "Податковий (звітний) період, який уточнюється: півріччя",
+    ),
+    (
+        "H3KVP",
+        "3",
+        "Податковий (звітний) період, який уточнюється: три квартали",
+    ),
+    (
+        "HYP",
+        "3",
+        "Податковий (звітний) період, який уточнюється: рік",
+    ),
+    (
+        "HZYP",
+        "3",
+        "Податковий (звітний) період, який уточнюється: 20__ року",
+    ),
+    (
+        "M081",
+        "8.1",
+        "Особливі відмітки: платника податку, що подає цю податкову декларацію за останній податковий (звітний) період, на який припадає дата державної реєстрації припинення",
+    ),
+    (
+        "M082",
+        "8.2",
+        "Особливі відмітки: платника податку, що подає цю податкову декларацію за останній податковий (звітний) період, в якому здійснено перехід на сплату інших податків і зборів",
+    ),
+    (
+        "HNACTL",
+        "9",
+        "Фактична чисельність найманих працівників у звітному періоді (осіб)",
+    ),
+];
+
+const FOP_CORRECTION: &[(&str, &str, &str)] = &[(
+    "R019G1",
+    "19",
+    "Сума штрафу, яка нарахована платником податку самостійно у зв'язку з виправленням помилки, %",
+)];
+
+/// The supplements and the annexes of the form, the authorized person.
+const FOP_SUPPLEMENTS: &[(&str, &str, &str)] = &[
+    (
+        "HJAR",
+        "Доповнення",
+        "Доповнення до цієї податкової декларації (заповнюється і додається відповідно до пункту 46.4 статті 46 глави 2 розділу II Податкового кодексу України): кількість аркушів",
+    ),
+    (
+        "HD1",
+        "Додаток 1",
+        "Додаток 1 «Відомості про суми нарахованого доходу застрахованих осіб та суми нарахованого єдиного внеску»",
+    ),
+    (
+        "HD2",
+        "Додаток 2",
+        "Додаток 2 «Розрахунок загального мінімального податкового зобов'язання за податковий (звітний) рік»",
+    ),
+    (
+        "HEXECUTOR",
+        "Уповноважена особа",
+        "Прізвище (за наявності), ім'я, по батькові (за наявності) уповноваженої особи",
+    ),
+    (
+        "HKEXECUTOR",
+        "Уповноважена особа",
+        "Реєстраційний номер облікової картки платника податків або серія (за наявності) та номер паспорта",
+    ),
+];
+
+/// розд. II and III: the advances of groups 1 and 2 by quarter (`R02G1…G4`, `R03G1…G4`).
+fn fop_advances(p: FormPackage, code: &str) -> FormPackage {
+    (2..=3u32).fold(p, |p, section| {
+        (1..=4u32).fold(p, |p, quarter| {
+            let tag = format!("R0{section}G{quarter}");
+            let label = format!(
+                "Щомісячні авансові внески єдиного податку, (грн, коп): {} квартал",
+                roman(quarter)
+            );
+            lines_of(p, code, &[(&tag, &roman(section), &label)])
         })
-        .collect();
-    let mut header: Vec<(&str, &str, &str)> = vec![
-        ("HD", "1", "Довідково"),
-        (
-            "H1KVP",
-            "3",
-            "Податковий (звітний) період, який уточнюється: I квартал",
-        ),
-        (
-            "HHYP",
-            "3",
-            "Податковий (звітний) період, який уточнюється: півріччя",
-        ),
-        (
-            "H3KVP",
-            "3",
-            "Податковий (звітний) період, який уточнюється: три квартали",
-        ),
-        (
-            "HYP",
-            "3",
-            "Податковий (звітний) період, який уточнюється: рік",
-        ),
-        (
-            "HZYP",
-            "3",
-            "Податковий (звітний) період, який уточнюється: 20__ року",
-        ),
-        (
-            "M081",
-            "8.1",
-            "Особливі відмітки: платника податку, що подає цю податкову декларацію за останній податковий (звітний) період, на який припадає дата державної реєстрації припинення",
-        ),
-        (
-            "M082",
-            "8.2",
-            "Особливі відмітки: платника податку, що подає цю податкову декларацію за останній податковий (звітний) період, в якому здійснено перехід на сплату інших податків і зборів",
-        ),
-        (
-            "HNACTL",
-            "9",
-            "Фактична чисельність найманих працівників у звітному періоді (осіб)",
-        ),
-        (
-            "R02G1",
-            "II",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): I квартал",
-        ),
-        (
-            "R02G2",
-            "II",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): II квартал",
-        ),
-        (
-            "R02G3",
-            "II",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): III квартал",
-        ),
-        (
-            "R02G4",
-            "II",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): IV квартал",
-        ),
-        (
-            "R03G1",
-            "III",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): I квартал",
-        ),
-        (
-            "R03G2",
-            "III",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): II квартал",
-        ),
-        (
-            "R03G3",
-            "III",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): III квартал",
-        ),
-        (
-            "R03G4",
-            "III",
-            "Щомісячні авансові внески єдиного податку, (грн, коп): IV квартал",
-        ),
-        (
-            "R019G1",
-            "19",
-            "Сума штрафу, яка нарахована платником податку самостійно у зв'язку з виправленням помилки, %",
-        ),
-    ];
-    header.extend(
-        marks
-            .iter()
-            .map(|(t, l)| (t.as_str(), "VIII.1", l.as_str())),
-    );
-    header.extend([
-        (
-            "HJAR",
-            "Доповнення",
-            "Доповнення до цієї податкової декларації (заповнюється і додається відповідно до пункту 46.4 статті 46 глави 2 розділу II Податкового кодексу України): кількість аркушів",
-        ),
-        (
-            "HD1",
-            "Додаток 1",
-            "Додаток 1 «Відомості про суми нарахованого доходу застрахованих осіб та суми нарахованого єдиного внеску»",
-        ),
-        (
-            "HD2",
-            "Додаток 2",
-            "Додаток 2 «Розрахунок загального мінімального податкового зобов'язання за податковий (звітний) рік»",
-        ),
-        (
-            "HEXECUTOR",
-            "Уповноважена особа",
-            "Прізвище (за наявності), ім'я, по батькові (за наявності) уповноваженої особи",
-        ),
-        (
-            "HKEXECUTOR",
-            "Уповноважена особа",
-            "Реєстраційний номер облікової картки платника податків або серія (за наявності) та номер паспорта",
-        ),
-    ]);
-    let p = lines_of(p, code, &header)
+    })
+}
+
+/// розд. VIII.1: the marks of the months with the military levy of groups 1 and 2.
+fn fop_levy_marks(p: FormPackage, code: &str) -> FormPackage {
+    (1..=12u32).fold(p, |p, month| {
+        let tag = format!("R08G{month}");
+        let label = format!(
+            "Відмітка про щомісячні авансові внески військового збору платників єдиного податку першої, другої груп: {month:02}"
+        );
+        lines_of(p, code, &[(&tag, "VIII.1", &label)])
+    })
+}
+
+/// The kinds of activity (рядок 10) and the supplement to the declaration.
+fn fop_tables(p: FormPackage, code: &str) -> FormPackage {
+    p
         .table_of(
             code,
             TableSpec::new("10", "Види підприємницької діяльності у звітному періоді").columns(&[
@@ -591,8 +583,7 @@ pub fn fop_blank(p: FormPackage, code: &str, annex: &str) -> FormPackage {
                 "Доповнення до цієї податкової декларації (заповнюється і додається відповідно до пункту 46.4 статті 46 глави 2 розділу II Податкового кодексу України)",
             )
             .columns(&[("T2RXXXXG2S", "2", "Зміст доповнення")]),
-        );
-    esv_annex_blank(p, annex)
+        )
 }
 
 /// The months of п. 9 of annex 1: the suffix of the tag and the name of the line of the form.
@@ -618,65 +609,73 @@ const ANNEX_RATE_NOTE: &str = "примітка 12 до додатка 1: «За
 /// осіб та суми нарахованого єдиного внеску» (F0133109 / F0134107): its points 1–10 word for word;
 /// п. 9 is a line per month by графи 2–4.
 fn esv_annex_blank(p: FormPackage, annex: &str) -> FormPackage {
-    let header: [(&str, &str, &str); 16] = [
-        ("HD", "Тип", "Довідково"),
-        (
-            "HTINPF",
-            "2",
-            "Серія (за наявності) та номер паспорта для ідентифікації платника єдиного внеску у Пенсійному фонді України",
-        ),
-        (
-            "H1KVP",
-            "4",
-            "Податковий (звітний) період, який уточнюється: I квартал",
-        ),
-        (
-            "HHYP",
-            "4",
-            "Податковий (звітний) період, який уточнюється: півріччя",
-        ),
-        (
-            "H3KVP",
-            "4",
-            "Податковий (звітний) період, який уточнюється: три квартали",
-        ),
-        (
-            "HYP",
-            "4",
-            "Податковий (звітний) період, який уточнюється: рік",
-        ),
-        (
-            "HZYP",
-            "4",
-            "Податковий (звітний) період, який уточнюється: 20__ року",
-        ),
-        ("H01", "5", "Тип форми: після припинення"),
-        ("H02", "5", "Тип форми: призначення пенсії"),
-        (
-            "H03",
-            "5",
-            "Тип форми: перехід на сплату інших податків і зборів",
-        ),
-        (
-            "H04",
-            "5",
-            "Тип форми: призначення матеріального забезпечення, страхових виплат",
-        ),
-        ("R06G1", "6", "Дата державної реєстрації припинення: число"),
-        ("R06G2", "6", "Дата державної реєстрації припинення: місяць"),
-        ("R06G3", "6", "Дата державної реєстрації припинення: рік"),
-        (
-            "R08G1D",
-            "8",
-            "Період перебування фізичної особи – підприємця на спрощеній системі оподаткування: з",
-        ),
-        (
-            "R08G2D",
-            "8",
-            "Період перебування фізичної особи – підприємця на спрощеній системі оподаткування: по",
-        ),
-    ];
-    let mut p = lines_of(p, annex, &header)
+    let p = lines_of(p, annex, ANNEX_HEADER);
+    esv_annex_correction(esv_annex_months(p, annex), annex)
+}
+
+/// The descriptions `(tag, point, name)` of пп. 2–8 of annex 1.
+const ANNEX_HEADER: &[(&str, &str, &str)] = &[
+    ("HD", "Тип", "Довідково"),
+    (
+        "HTINPF",
+        "2",
+        "Серія (за наявності) та номер паспорта для ідентифікації платника єдиного внеску у Пенсійному фонді України",
+    ),
+    (
+        "H1KVP",
+        "4",
+        "Податковий (звітний) період, який уточнюється: I квартал",
+    ),
+    (
+        "HHYP",
+        "4",
+        "Податковий (звітний) період, який уточнюється: півріччя",
+    ),
+    (
+        "H3KVP",
+        "4",
+        "Податковий (звітний) період, який уточнюється: три квартали",
+    ),
+    (
+        "HYP",
+        "4",
+        "Податковий (звітний) період, який уточнюється: рік",
+    ),
+    (
+        "HZYP",
+        "4",
+        "Податковий (звітний) період, який уточнюється: 20__ року",
+    ),
+    ("H01", "5", "Тип форми: після припинення"),
+    ("H02", "5", "Тип форми: призначення пенсії"),
+    (
+        "H03",
+        "5",
+        "Тип форми: перехід на сплату інших податків і зборів",
+    ),
+    (
+        "H04",
+        "5",
+        "Тип форми: призначення матеріального забезпечення, страхових виплат",
+    ),
+    ("R06G1", "6", "Дата державної реєстрації припинення: число"),
+    ("R06G2", "6", "Дата державної реєстрації припинення: місяць"),
+    ("R06G3", "6", "Дата державної реєстрації припинення: рік"),
+    (
+        "R08G1D",
+        "8",
+        "Період перебування фізичної особи – підприємця на спрощеній системі оподаткування: з",
+    ),
+    (
+        "R08G2D",
+        "8",
+        "Період перебування фізичної особи – підприємця на спрощеній системі оподаткування: по",
+    ),
+];
+
+/// пп. 8.1 and 9: the category of the payer and a line per month by графи 2–4.
+fn esv_annex_months(p: FormPackage, annex: &str) -> FormPackage {
+    let mut p = p
         .field_of(
             annex,
             FieldSpec::new("R081G1", "8.1", "Код категорії застрахованої особи"),
@@ -718,6 +717,11 @@ fn esv_annex_blank(p: FormPackage, annex: &str) -> FormPackage {
     }
     p.field_of(annex, FieldSpec::new("R09G2", "9", "Усього").graph("2"))
         .field_of(annex, FieldSpec::new("R09G4", "9", "Усього").graph("4"))
+}
+
+/// п. 10: the correction of an earlier declaration.
+fn esv_annex_correction(p: FormPackage, annex: &str) -> FormPackage {
+    p
         .fields_from(
             annex,
             [

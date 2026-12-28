@@ -2,10 +2,13 @@
 //! «Про відпустки»: the employee is notified in writing not later than two weeks before the
 //! vacation), document `hr.vacation_schedule`, not the default form.
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::words;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::vacation_schedule::print::vacation_schedule_print::{
@@ -65,23 +68,20 @@ impl PrintForm for VacationNotices {
         let year = doc
             .header
             .read(VacationScheduleHeader::F.year)?
-            .map(kernel::Year::get)
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
+            .map(Year::get)
+            // saturate: the year is required, a draft without it prints 0
             .unwrap_or_default();
         let officer = hr_officer(ctx, &doc.org, doc.date, "Працівник кадрової служби")?;
         let mut notices = Vec::new();
         for (i, l) in plan_lines(ctx, doc)?.iter().enumerate() {
-            let days = print::words::plural(
+            let days = words::plural(
                 l.days.unsigned_abs(),
                 ["календарний день", "календарні дні", "календарних днів"],
             );
             notices.push(data_value(&VacationNotice {
                 n: format!("{}/{}", doc.number, i + 1),
                 // Non-breaking spaces keep the date on one line.
-                // saturate: print: an absent or unreadable value prints as a blank cell of the form
-                // (the document was checked when posted)
-                date: l.notify_by.map(|d| date_quoted(d).replace(' ', "\u{a0}")).unwrap_or_default(),
+                date: l.notify_by.map(|d| date_quoted(d).replace(' ', "\u{a0}")).or_blank(),
                 name: l.emp.name.clone(),
                 tab_number: l.emp.code.clone(),
                 position: l.position.clone(),

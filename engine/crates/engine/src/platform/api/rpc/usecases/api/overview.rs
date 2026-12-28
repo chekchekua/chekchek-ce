@@ -17,7 +17,7 @@ impl Artifact for ApiOverview {
     const NAME: &'static str = "api.overview";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
     const DESCRIPTION: &'static str =
-        "Огляд API: система, поняття, конвенції, помилки, модулі й рецепти — перший виклик";
+        "Огляд API: конвенції, помилки, модулі й рецепти — перший виклик";
     type Scope = OfCaller;
     type Speed = crate::usecase::Fast;
     type Input = NoInput;

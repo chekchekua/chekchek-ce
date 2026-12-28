@@ -1,7 +1,7 @@
 //! The party roles of the module's documents (each with its glossary entry). The lender of a loan
 //! schedule uses the shared role of the core (`PartyRole::LENDER`).
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 use crate::domain::withdrawal::WithdrawalKind;
 
@@ -24,12 +24,13 @@ pub const CAPITAL_RECIPIENT: PartyRole = PartyRole::new(
 );
 
 /// The role of the counterparty of an «Операція з виведення капіталу (Дія Сіті)» by its kind
-/// (`capital_withdrawal.counterparty`, the deal party; `engine::meta::PartyMeta::by_value`, by
-/// design): a participant paid the dividends or the payment on their exit (пп. 141.9¹.2.1,
-/// 141.9¹.2.2 ПКУ) is [`PartyRole::PARTICIPANT`]; a creditor paid the interest or the debt of a
-/// loan (пп. 141.9¹.2.4–2.5, 2.7 «а») is [`PartyRole::LENDER`]; a lessor paid the lease payments
-/// (пп. 137.10.6) is [`PartyRole::LESSOR`]; any other person the capital is paid (provided) to is
-/// [`CAPITAL_RECIPIENT`]. A blank kind means the recipient.
+/// (`capital_withdrawal.counterparty`, the deal party;
+/// `module_sdk_ledger::meta::PartyMeta::by_value`, by design): a participant paid the dividends or
+/// the payment on their exit (пп. 141.9¹.2.1, 141.9¹.2.2 ПКУ) is [`PartyRole::PARTICIPANT`]; a
+/// creditor paid the interest or the debt of a loan (пп. 141.9¹.2.4–2.5, 2.7 «а») is
+/// [`PartyRole::LENDER`]; a lessor paid the lease payments (пп. 137.10.6) is [`PartyRole::LESSOR`];
+/// any other person the capital is paid (provided) to is [`CAPITAL_RECIPIENT`]. A blank kind means
+/// the recipient.
 pub fn withdrawal_role(kind: Option<WithdrawalKind>) -> Option<PartyRole> {
     use WithdrawalKind as K;
     Some(match kind {

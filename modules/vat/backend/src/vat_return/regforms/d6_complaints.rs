@@ -2,15 +2,20 @@
 //! the return (columns 2–9) and the number of sheets of the copies (`HEXPL`;
 //! `crate::vat_return::complaint`), used by [`super::j0200126`].
 
-use engine::core_catalogs::CounterpartyData;
-use engine::prelude::*;
-use engine::tax_profile::VatReturnPeriod;
-use engine::typed::{FieldSet, TypedRow};
-use regforms::FormData;
-use regforms::forms::{Int, J0215826, J0215826Code};
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::VatReturnPeriod;
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::xml::FormData;
+use module_sdk_ledger::xml::forms::{Int, J0215826, J0215826Code};
 
-use crate::vat_return::complaint::{ComplaintHeader, ComplaintKind, ROWS_TABLE};
+use crate::vat_return::complaint::{ComplaintHeader, ROWS_TABLE};
 use crate::vat_return::queries::declaration;
+
+/// The text of a field without the spaces around it, `None` if there is none.
+fn filled(text: &Option<String>) -> Option<&str> {
+    text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
 
 /// Builds Д6 of `org` for the months of `span`.
 pub(super) fn annex_d6(
@@ -31,38 +36,23 @@ pub(super) fn annex_d6(
             // saturate: a complaint without the number of sheets adds none
             .unwrap_or(0)
             .max(0);
-        for r in doc.table_draft(ROWS_TABLE).strict()? {
+        for r in doc.table(ROWS_TABLE)? {
             n += 1;
-            // saturate: a row without a kind is about a tax invoice, the default of the field
-            let label = r.kind.unwrap_or(ComplaintKind::TaxInvoice).label();
-            f.T1RXXXXG2S.set(n, label);
-            let name = match r.counterparty {
-                Some(id) => counterparty_name(ctx, id.id())?,
-                None => String::new(),
-            };
+            f.T1RXXXXG2S.set(n, r.kind.label());
+            let name = counterparty_name(ctx, r.counterparty.id())?;
             if !name.trim().is_empty() {
                 f.T1RXXXXG3S.set(n, name.trim());
             }
-            // saturate: a row without ІПН has none
-            let ipn = r.ipn.unwrap_or_default();
-            if !ipn.trim().is_empty() {
-                f.T1RXXXXG4.set(n, Int::code(ipn.trim()));
+            if let Some(ipn) = filled(&r.ipn) {
+                f.T1RXXXXG4.set(n, Int::code(ipn));
             }
-            if let Some(date) = r.doc_date {
-                f.T1RXXXXG5D.set(n, date);
+            f.T1RXXXXG5D.set(n, r.doc_date);
+            if let Some(number) = filled(&r.doc_number) {
+                f.T1RXXXXG6S.set(n, number);
             }
-            // saturate: a row without the number of the document has none
-            let number = r.doc_number.unwrap_or_default();
-            if !number.trim().is_empty() {
-                f.T1RXXXXG6S.set(n, number.trim());
-            }
-            // saturate: a blank amount in a row is zero, as the form shows it
-            f.T1RXXXXG7.set(n, r.base.unwrap_or(Amount::ZERO));
-            // saturate: a blank VAT of a row is zero, as the form shows it
-            f.T1RXXXXG8.set(n, r.vat.unwrap_or(Amount::ZERO));
-            f.T1RXXXXG9S
-                // saturate: a row without a description has none
-                .set(n, r.description.unwrap_or_default().trim());
+            f.T1RXXXXG7.set(n, r.base);
+            f.T1RXXXXG8.set(n, r.vat);
+            f.T1RXXXXG9S.set(n, r.description.trim());
         }
     }
     if sheets > 0 {

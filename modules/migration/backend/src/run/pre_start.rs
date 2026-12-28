@@ -19,16 +19,17 @@
 //! (the year is closed in BAS).
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_catalogs::{CashFlowItemData, CashFlowKind};
-use engine::core_docs::{CashFlowLine, EquityChangeLine, EquityLine};
-use engine::kinds::CashFlowItem;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{CashFlowItemData, CashFlowKind};
+use module_sdk_ledger::core_docs::{CashFlowLine, EquityChangeLine, EquityLine};
+use module_sdk_ledger::kinds::CashFlowItem;
+use module_sdk_ledger::prelude::*;
 
 use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use super::Run;
 use super::documents::{DocRow, DocTable, cash_flow_key, equity_key};
+use super::refs::Res;
 use crate::dict::{dict, normalize_name};
 use crate::read::values;
 use crate::report::{Issue, Place};
@@ -52,7 +53,7 @@ impl Run<'_> {
                 year_end,
                 format!(
                     "{what} не перенесено: дата залишків {} — кінець року, рік закрито в BAS",
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ),
             ));
             return true;
@@ -100,76 +101,20 @@ impl Run<'_> {
                 sheet: s.sheet,
                 row: r.num,
             };
-            let Some(name) = r.text(cf::ITEM) else {
-                self.report
-                    .error(place.at("cash_flow_item", "не вказано статтю руху коштів"));
-                continue;
-            };
-            let (Ok(inflow), Ok(outflow)) = (
-                values::amount(r.cell(cf::INFLOW)),
-                values::amount(r.cell(cf::OUTFLOW)),
-            ) else {
-                self.report.error(place.at(
-                    "cash_flow_amount",
-                    "надходження чи видаток — не сума (наприклад, 1 200 000,00)",
-                ));
-                continue;
-            };
-            // A blank cell is a side with no money (the sheet has one of the two columns).
-            let side = |v: Option<Amount>| match v {
-                Some(a) => a,
-                None => Amount::ZERO,
-            };
-            let (inflow, outflow) = (side(inflow), side(outflow));
-            if inflow.is_negative() || outflow.is_negative() {
-                self.report.error(place.at(
-                    "cash_flow_amount",
-                    "надходження й видаток вносяться додатними сумами",
-                ));
-                continue;
-            }
-            if inflow.is_zero() && outflow.is_zero() {
-                continue;
-            }
-            let wanted = normalize_name(&name);
-            let found = self.find(&read, CashFlowItem::CODE, |c| {
-                normalize_name(&c.name) == wanted || c.code == name.trim()
-            })?;
-            let [id] = found.as_slice() else {
-                let message = if found.is_empty() {
-                    format!(
-                        "статтю руху коштів «{name}» не знайдено в довіднику «Статті руху грошових коштів»: виправте назву в аркуші або додайте статтю з рядками форми № 3"
-                    )
-                } else {
-                    format!(
-                        "у довіднику «Статті руху грошових коштів» кілька статей «{name}»: вкажіть код статті"
-                    )
-                };
-                self.report.error(place.at("cash_flow_item", message));
-                continue;
-            };
-            let id = *id;
-            let internal = match self.get(CashFlowItem::CODE, &id) {
-                Some(c) => {
-                    c.data_draft::<CashFlowItemData>().strict()?.kind
-                        == Some(CashFlowKind::Internal)
+            let (item, inflow, outflow) = match self.cash_flow(&read, &place, r)? {
+                Ok(Some(flow)) => flow,
+                Ok(None) => continue,
+                Err(issue) => {
+                    self.report.error(issue);
+                    continue;
                 }
-                None => false,
             };
-            if internal {
-                self.report.notice(place.notice_at(N::CashFlowInternal,
-                    format!(
-                        "стаття «{name}» — переміщення між рахунками коштів: у звіті про рух грошових коштів його немає, рядок не перенесено"
-                    ),
-                ));
-                continue;
-            }
-            match sums.iter_mut().find(|s| s.0 == id) {
+            match sums.iter_mut().find(|s| s.0 == item) {
                 Some(s) => {
                     s.1 += inflow;
                     s.2 += outflow;
                 }
-                None => sums.push((id, inflow, outflow, place)),
+                None => sums.push((item, inflow, outflow, place)),
             }
         }
         let f = CashFlowLine::F;
@@ -179,13 +124,80 @@ impl Run<'_> {
                 let mut row = Row::new();
                 row.write(
                     f.cash_flow_item,
-                    engine::typed::Ref::<CashFlowItem>::new(id),
+                    module_sdk_ledger::typed::Ref::<CashFlowItem>::new(id),
                 );
                 row.write(f.inflow, inflow);
                 row.write(f.outflow, outflow);
                 DocRow::new(DocTable::CashFlows, &cash_flow_key(&id), row, place)
             })
             .collect())
+    }
+
+    /// The item, the cash received and the cash paid of a row (`None` for a row without money and for
+    /// a transfer between the accounts of money, with a warning).
+    fn cash_flow(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        place: &Place,
+        r: &DataRow,
+    ) -> Result<Res<Option<(Id, Amount, Amount)>>> {
+        let amount_error = |text: &str| Ok(Err(place.at("cash_flow_amount", text)));
+        let Some(name) = r.text(cf::ITEM) else {
+            return Ok(Err(
+                place.at("cash_flow_item", "не вказано статтю руху коштів")
+            ));
+        };
+        let (Ok(inflow), Ok(outflow)) = (
+            values::amount(r.cell(cf::INFLOW)),
+            values::amount(r.cell(cf::OUTFLOW)),
+        ) else {
+            return amount_error("надходження чи видаток — не сума (наприклад, 1 200 000,00)");
+        };
+        // saturate: a blank cell is a side with no money (the sheet has one of the two columns)
+        let side = |v: Option<Amount>| v.unwrap_or(Amount::ZERO);
+        let (inflow, outflow) = (side(inflow), side(outflow));
+        if inflow.is_negative() || outflow.is_negative() {
+            return amount_error("надходження й видаток вносяться додатними сумами");
+        }
+        if inflow.is_zero() && outflow.is_zero() {
+            return Ok(Ok(None));
+        }
+
+        let item = match self.cash_flow_item(ctx, place, &name)? {
+            Ok(item) => item,
+            Err(issue) => return Ok(Err(issue)),
+        };
+        let kind = match self.get(CashFlowItem::CODE, &item) {
+            Some(card) => card.data_draft::<CashFlowItemData>().strict()?.kind,
+            None => None,
+        };
+        if kind == Some(CashFlowKind::Internal) {
+            self.report.notice(place.notice_at(N::CashFlowInternal,
+                format!(
+                    "стаття «{name}» — переміщення між рахунками коштів: у звіті про рух грошових коштів його немає, рядок не перенесено"
+                ),
+            ));
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some((item, inflow, outflow))))
+    }
+
+    /// The one cash flow item with the name or the code of the file.
+    fn cash_flow_item(&mut self, ctx: &ReadCtx<'_>, place: &Place, name: &str) -> Result<Res<Id>> {
+        let wanted = normalize_name(name);
+        let found = self.find(ctx, CashFlowItem::CODE, |c| {
+            normalize_name(&c.name) == wanted || c.code == name.trim()
+        })?;
+        let message = match found.as_slice() {
+            [item] => return Ok(Ok(*item)),
+            [] => format!(
+                "статтю руху коштів «{name}» не знайдено в довіднику «Статті руху грошових коштів»: виправте назву в аркуші або додайте статтю з рядками форми № 3"
+            ),
+            _ => format!(
+                "у довіднику «Статті руху грошових коштів» кілька статей «{name}»: вкажіть код статті"
+            ),
+        };
+        Ok(Err(place.at("cash_flow_item", message)))
     }
 
     /// The rows of «Власний капітал» from the `equity` sheets on `date`.
@@ -203,7 +215,7 @@ impl Run<'_> {
         let lines: Vec<EquityChangeLine> = EquityChangeLine::ALL.to_vec();
         let mut sums: Vec<(
             EquityChangeLine,
-            engine::core_docs::EquityColumn,
+            module_sdk_ledger::core_docs::EquityColumn,
             Amount,
             Place,
         )> = Vec::new();

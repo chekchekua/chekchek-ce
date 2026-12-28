@@ -26,67 +26,66 @@
 //! 3190).
 
 pub mod model;
+mod posting;
 
 pub mod print {
     pub mod currency_application;
 }
 
-use ::print::format;
-use engine::cash::{BankAccountData, BankAccountKind};
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::{BankAccountKind, Holder, HolderKind, main_holder};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Currency, Date};
+use module_sdk_ledger::kinds::{BankAccount, CashFlowItem, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Kind, Ref, TypedRow};
 
-use engine::acc;
-use engine::cash::{Holder, HolderKind, MoneyNature};
-use engine::kinds::{BankAccount, CashFlowItem, ExpenseItem};
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Kind, Ref, TypedRow};
-use kernel::Valued;
-
-use crate::documents::common::{check_available, clear_statement_line_fields, seeded, seeded_ref};
-use crate::documents::currency_exchange::{
-    ChartSides, CommissionDay, DateWords, Entered, Exchange, ExchangeResult, Settlement,
-    day_moment, figures,
+use crate::documents::common::{
+    clear_statement_line_fields, holder_subs, seeded_ref, show_currency,
 };
-use crate::model::policy::CashPolicy;
+use crate::documents::currency_exchange::{
+    ChartSides, CommissionDay, DateWords, Entered, Exchange, Settlement, day_moment, figures,
+};
 use model::CurrencyPurchaseHeader;
 
 /// Купівля валюти.
 pub struct CurrencyPurchase;
 
-/// The first current account in hryvnias and the first one in a foreign currency (`None` if there
-/// is none).
+/// The main account in hryvnias and the only one in a foreign currency (`None` if there is none to
+/// take).
 pub(crate) type CurrentAccounts = (Option<Ref<BankAccount>>, Option<Ref<BankAccount>>);
 
-/// The organization's current bank accounts for a new exchange: the first in hryvnias and the first
-/// in a foreign currency.
-///
-/// The organization's bank accounts are read as a bounded page (the whole catalog of the
-/// organization or an error) and sorted by name.
+/// The organization's bank accounts for a new exchange: the main hryvnia one and the only current one
+/// in a foreign currency. With several the currency is the choice of the accountant: an account
+/// filled in would sell euros instead of dollars.
 pub(crate) fn current_accounts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
+    date: Date,
 ) -> Result<CurrentAccounts> {
-    let mut uah_account = None;
-    let mut cur_account = None;
-    let mut items = ctx.catalog_items_page(BankAccount::CODE, Some(org))?;
-    items.sort_by_cached_key(|a| (engine::catalog::uk_sort_key(&a.name), a.id));
-    for item in items {
-        if item.data.read(BankAccountData::F.kind)? != Some(BankAccountKind::Current) {
-            continue;
-        }
-        let h = Holder::from_item(ctx, HolderKind::Bank, &item)?;
-        if h.is_foreign() {
-            cur_account.get_or_insert(Ref::new(h.id));
-        } else {
-            uah_account.get_or_insert(Ref::new(h.id));
+    let mut foreign = Vec::new();
+    for item in ctx.catalog_items_page(BankAccount::CODE, Some(org))? {
+        let account = Holder::from_item(ctx, HolderKind::Bank, &item)?;
+        if account.is_foreign()
+            && account.bank_kind == BankAccountKind::Current.code()
+            && account.inactive_on(date).is_none()
+        {
+            foreign.push(Ref::new(account.id));
         }
     }
-    Ok((uah_account, cur_account))
+    let currency = match foreign.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    };
+    let main = main_holder(ctx, HolderKind::Bank, org, date, Some(Currency::UAH))?;
+    Ok((main.map(Ref::new), currency))
 }
 
 /// The bank account of the field `field` of an exchange, with the errors of its organization and
 /// of its activity on the date in `errors`.
 pub(crate) fn load_account(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     account: Option<Ref<BankAccount>>,
     field: &str,
@@ -99,7 +98,7 @@ pub(crate) fn load_account(
         ctx,
         HolderKind::Bank,
         &doc.org,
-        engine::cash::HolderRef::new(account.id()),
+        HolderRef::new(account.id()),
     ) {
         Ok(h) => {
             if let Some(msg) = h.inactive_on(doc.date) {
@@ -123,7 +122,7 @@ pub(crate) fn load_account(
 /// field of the date of the credit when it is a later day), and the day of the debit unless
 /// `exchange` is a purchase completed later (hryvnias in transit need no rate).
 pub(crate) fn check_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     e: &Entered,
     exchange: Exchange,
     currency: &str,
@@ -152,7 +151,7 @@ pub(crate) fn check_rate(
 /// what leaves the hryvnia account of a purchase or arrives on that of a sale; `with_commission`
 /// adds the commission to it.
 pub(crate) fn write_figures(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     with_commission: bool,
 ) -> Result<()> {
@@ -219,7 +218,7 @@ pub(crate) fn clear_bank_dates(doc: &mut Document) {
 }
 
 /// The totals of an exchange (both types).
-#[derive(engine::typed::DocTotals, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::DocTotals, Debug, Clone, PartialEq)]
 pub(crate) struct ExchangeTotals {
     /// In the currency of the currency account.
     #[field(no_meta)]
@@ -279,11 +278,7 @@ pub(crate) fn commission_entry(
             set.entry(
                 GlEntry::credit_only(&c.account.gl, c.amount)
                     .dr_side(&expense)
-                    .cr_subs([
-                        c.account.id.to_string(),
-                        // saturate: a blank cash-flow item stays blank in the entry
-                        fee_cfi.map(|c| c.to_string()).unwrap_or_default(),
-                    ])
+                    .cr_subs(holder_subs(c.account, fee_cfi))
                     .content(c.content),
             );
         }
@@ -318,7 +313,7 @@ impl DocumentType for CurrencyPurchase {
             .total_labels(&[
                 ("currencyAmount", "Сума у валюті"),
                 ("nbuAmount", "За курсом НБУ"),
-                ("difference", "Курсова різниця"),
+                ("difference", "Різниця від купівлі (плюс — витрати)"),
                 ("total", "Сума, грн"),
             ])
             .moves(&["cash"])
@@ -330,11 +325,11 @@ impl DocumentType for CurrencyPurchase {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
-        let (uah_account, cur_account) = current_accounts(ctx, &doc.org)?;
+        let (uah_account, cur_account) = current_accounts(ctx, &doc.org, doc.date)?;
         let h = CurrencyPurchaseHeader::F;
         if let Some(a) = uah_account {
             doc.header.write(h.bank_account, a);
@@ -356,7 +351,7 @@ impl DocumentType for CurrencyPurchase {
 
     fn on_copy(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _source: &Document,
     ) -> Result<()> {
@@ -365,168 +360,27 @@ impl DocumentType for CurrencyPurchase {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         write_figures(ctx, doc, true)
     }
 
+    fn view(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+        out: &mut DocView,
+    ) -> Result<()> {
+        let account = CurrencyPurchaseHeader::F.currency_account;
+        let holder = doc.header.read(account)?.map(|a| a.id());
+        show_currency(ctx, account.name(), HolderKind::Bank, holder, out)
+    }
+
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let chart = ctx.chart()?;
-        let h = CurrencyPurchaseHeader::read_in(&doc.header, &engine::typed::Currencies::of(ctx))?;
-        let source = Holder::load(
-            ctx,
-            HolderKind::Bank,
-            &doc.org,
-            engine::cash::HolderRef::new(h.bank_account.id()),
-        )?;
-        let target = Holder::load(
-            ctx,
-            HolderKind::Bank,
-            &doc.org,
-            engine::cash::HolderRef::new(h.currency_account.id()),
-        )?;
-        let e = Entered::of(ctx, doc)?;
-        let f = figures(ctx, doc)?.ok_or_else(|| {
-            Error::business(format!(
-                "Курс НБУ {} на {} не встановлено",
-                target.currency,
-                kernel::format_date_ua(
-                    // saturate: an exchange not completed is of the day of the debit
-                    e.settlement().completed_on(doc.date).unwrap_or(doc.date)
-                )
-            ))
-        })?;
-        let commercial = f.commercial_rate.ok_or_else(|| {
-            Error::field(
-                CurrencyPurchaseHeader::F.commercial_rate.name(),
-                "Курс купівлі має бути більшим за нуль",
-            )
-        })?;
-        check_available(ctx, &source, f.uah_amount + f.commission)?;
-        let cfi = seeded_ref::<CashFlowItem>(ctx, "currency_exchange")?;
-        // saturate: a blank cash-flow item stays blank in the entry
-        let cfi_s = cfi.map(|c| c.to_string()).unwrap_or_default();
-        let transit = acc::CASH_IN_TRANSIT_UAH.with(cfi);
-        let policy = CashPolicy::for_org(ctx, &doc.org, doc.date)?;
-        let cur = f.currency_amount;
-        let commission_day = e.commission_day();
-        let with_commission = f.commission.is_positive() && commission_day.in_transit();
-        let mut set = MovementSet::new();
-        set.entry(
-            GlEntry::credit_only(
-                &source.gl,
-                if with_commission {
-                    f.uah_amount + f.commission
-                } else {
-                    f.uah_amount
-                },
-            )
-            .dr_side(&transit)
-            .cr_subs([source.id.to_string(), cfi_s.clone()])
-            .content(format!(
-                "Перераховано на купівлю {} {} за курсом {}{}",
-                format::amount(cur.amount()),
-                cur.currency(),
-                format::rate(commercial.rate()),
-                if with_commission {
-                    format!(", разом з комісією банку {}", format::amount(f.commission))
-                } else {
-                    String::new()
-                }
-            )),
-        );
-        // The currency and the result — on the day the bank credited it, at its НБУ rate.
-        if let Some(day) = e.settlement().completed_on(doc.date) {
-            let at = day_moment(doc, day);
-            set.entry(
-                GlEntry::debit_only(&target.gl, f.nbu_amount)
-                    .dr_subs([target.id.to_string(), cfi_s.clone()])
-                    .cr_side(&transit)
-                    .dr_cur(cur)
-                    .at(at)
-                    .content(format!(
-                        "Зараховано {} {} за курсом НБУ {}",
-                        format::amount(cur.amount()),
-                        cur.currency(),
-                        format::rate(f.nbu_rate.rate())
-                    )),
-            );
-            // The result of the purchase is only the difference with the book value (the same rule as
-            // for the sale, `ExchangeResult`).
-            let result = ExchangeResult::of_figures(Exchange::Purchase, &f);
-            if result != ExchangeResult::Even {
-                let loss_item = match h.expense_item {
-                    Some(i) => Some(i.id()),
-                    None => seeded(ctx, ExpenseItem::CODE, "currency_purchase")?,
-                };
-                let income_item = match h.income_item {
-                    Some(i) => Some(i),
-                    None => seeded_ref::<engine::core_catalogs::IncomeItem>(ctx, "currency_sale")?,
-                };
-                let loss = engine::typed::Account::parse(
-                    policy.currency_purchase_loss_account.code(),
-                    &chart,
-                )?;
-                let loss_subs: Vec<(&str, String)> = loss_item
-                    .map(|i| ("expense_item", i.to_string()))
-                    .into_iter()
-                    .collect();
-                // 711 «Дохід від купівлі-продажу іноземної валюти» (Інструкція 291)
-                if let Some(entry) = result.entry(
-                    &transit,
-                    None,
-                    (
-                        acc::CURRENCY_TRADING_INCOME.with(income_item),
-                        "Різниця між курсом НБУ і курсом купівлі (дохід від купівлі валюти)",
-                    ),
-                    (
-                        acc::Side::by_kind(&chart, &loss, &loss_subs),
-                        "Різниця між курсом купівлі і курсом НБУ (витрати)",
-                    ),
-                ) {
-                    set.entry(entry.at(at));
-                }
-            }
-            set.regs.extend(
-                target
-                    .valued_movement(
-                        1,
-                        Valued::new(cur, f.nbu_amount).ok_or_else(|| {
-                            Error::internal("the currency of a purchase is the hryvnia".to_string())
-                        })?,
-                        MoneyNature::Exchange,
-                    )?
-                    .at(at),
-            );
-        }
-        if f.commission.is_positive() {
-            // The hryvnia account is debited by the commission on the day of the debit whatever the
-            // day of the expense.
-            set.regs.extend(source.valued_movement(
-                -1,
-                Valued::in_uah(f.commission),
-                MoneyNature::BankFee,
-            )?);
-            commission_entry(
-                ctx,
-                doc,
-                &mut set,
-                Commission {
-                    amount: f.commission,
-                    day: commission_day,
-                    item: h.fee_expense_item,
-                    account: &source,
-                    transit: Transit::Hryvnias,
-                    content: "Комісія банку за купівлю валюти",
-                },
-            )?;
-        }
-        // A purchase of currency is an exchange (ПКУ п. 292.11).
-        set.regs.extend(source.valued_movement(
-            -1,
-            Valued::in_uah(f.uah_amount),
-            MoneyNature::Exchange,
-        )?);
-        Ok(set)
+        posting::post(ctx, doc)
     }
 }
 
@@ -539,7 +393,7 @@ impl DocInvariants for model::CurrencyPurchase {
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let doc = &draft.doc;

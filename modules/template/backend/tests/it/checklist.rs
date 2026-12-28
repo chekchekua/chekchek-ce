@@ -12,9 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use engine::App;
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp};
+use module_sdk_ledger::App;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp};
 
 use super::support::app;
 
@@ -109,7 +109,7 @@ fn the_module_builds_alone_on_the_core_and_its_manifest_holds() {
     );
     // Of the extension points the module reads only the optional work calendar and has no
     // `requires`, so it builds alone (this test).
-    let points = |p: &[engine::platform::manifest::PointRef]| -> Vec<String> {
+    let points = |p: &[module_sdk_ledger::testing::PointRef]| -> Vec<String> {
         p.iter().map(|p| p.name.to_string()).collect()
     };
     assert_eq!(points(&m.requires), Vec::<String>::new());
@@ -123,7 +123,7 @@ fn the_module_builds_alone_on_the_core_and_its_manifest_holds() {
         .iter()
         .filter(|f| f.module == MODULE)
         .collect();
-    assert_eq!(own, Vec::<&engine::platform::declare::Finding>::new());
+    assert_eq!(own, Vec::<&module_sdk_ledger::testing::Finding>::new());
 }
 
 #[test]
@@ -489,7 +489,7 @@ fn the_example_of_the_groups_in_the_guide_follows_the_layout_rules() {
         .facet("Сума", &["currency", "perDiem", "amount"])
         .facet("Облік", &["expenseAccount", "division"]);
     let t = TestApp::builder()
-        .platform(print::PrintModule)
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(mod_template::TemplateModule)
         .configure(move |app| {
             app.document(FnDocument::new(trip.clone(), |_ctx, _doc| {

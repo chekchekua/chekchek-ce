@@ -5,27 +5,34 @@
 //! on 333 less its commission — Дт 311 Кт 333 (the amount credited) and Дт 92 Кт 333 (the
 //! commission). 333 / 334 carry the cash-flow item.
 
-use engine::acc;
-use engine::cash::{Holder, HolderKind};
-use engine::kinds::{CashFlowItem, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::typed::TypedRow;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::MoneyNature;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::{CashFlowItem, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::money_common::shared::MoneyShared;
-use engine::typed::{Currencies, FieldSet};
+use module_sdk_ledger::typed::{Currencies, FieldSet};
 
-use super::{BANK_FEES, GENERAL_EXPENSES, Input, Plan, cash_flow, expense_account, transit_subs};
+use super::{
+    BANK_FEES, GENERAL_EXPENSES, Input, Plan, card_sales, cash_flow, expense_account, transit_subs,
+};
 use crate::documents::bank_receipt::model::{BankReceiptHeader, BankReceiptOp};
-use crate::documents::common::seeded_ref;
+use crate::documents::common::{holder_subs, seeded_ref};
 
 /// Account for operations through «кошти в дорозі»: 333 in the national currency, 334 in a
 /// foreign one (Інструкція № 291, рахунок 33).
 fn transit_account(foreign: bool) -> &'static str {
     if foreign {
-        engine::acc::CASH_IN_TRANSIT_FOREIGN.code()
+        module_sdk_ledger::acc::CASH_IN_TRANSIT_FOREIGN.code()
     } else {
-        engine::acc::CASH_IN_TRANSIT_UAH.code()
+        module_sdk_ledger::acc::CASH_IN_TRANSIT_UAH.code()
     }
 }
 
@@ -49,27 +56,15 @@ pub(super) fn own_account(i: &Input<'_>, plan: &mut Plan) -> Result<()> {
     let (ctx, doc, op, total) = (i.ctx, i.doc, i.op, i.total);
     let field = MoneyShared::F.target_bank_account;
     let target_id = doc.header.read_req(field)?.id();
-    let target = Holder::load(
-        ctx,
-        HolderKind::Bank,
-        &doc.org,
-        engine::cash::HolderRef::new(target_id),
-    )
-    .map_err(|e| e.with_field_prefix(field.name()))?;
+    let target = Holder::load(ctx, HolderKind::Bank, &doc.org, HolderRef::new(target_id))
+        .map_err(|e| e.with_field_prefix(field.name()))?;
     let cfi = cash_flow(ctx, doc, op.cash_flow())?;
-    let subs = vec![
-        target.id.to_string(),
-        // saturate: a blank cash-flow item stays blank in the entry
-        cfi.map(|c| c.to_string()).unwrap_or_default(),
-    ];
+    let subs = holder_subs(&target, cfi).to_vec();
     plan.leg(&target.gl, subs, total, cfi, op.label());
     // ПКУ пп. 1 п. 292.1: money credited to another own account (the VAT account of the СЕА
     // included) is not income
-    plan.regs.extend(target.cash_movement(
-        1,
-        total,
-        engine::cash::MoneyNature::InternalTransfer,
-    )?);
+    plan.regs
+        .extend(target.cash_movement(1, total, MoneyNature::InternalTransfer)?);
     Ok(())
 }
 
@@ -79,8 +74,9 @@ pub const ACQUIRING_FEE_ITEM: &str = "acquiring_fee";
 /// The fields of the «Відшкодування за еквайрингом» variant of a «Надходження на банківський
 /// рахунок».
 struct Acquiring {
-    gross_amount: Option<Amount>,
-    fee: Option<Amount>,
+    gross: Amount,
+    /// The commission of the bank; zero if the bank withheld none.
+    fee: Amount,
     period_from: Option<Date>,
     period_to: Option<Date>,
     expense_item: Option<Id>,
@@ -97,8 +93,11 @@ fn acquiring_of(ctx: &dyn BoundedReads, doc: &Document) -> Result<Acquiring> {
             fee_expense_item,
             ..
         } => Ok(Acquiring {
-            gross_amount,
-            fee,
+            gross: card_sales(gross_amount)?,
+            fee: match fee {
+                Some(fee) => fee,
+                None => Amount::ZERO,
+            },
             period_from,
             period_to,
             expense_item: fee_expense_item.map(|r| r.id()),
@@ -127,8 +126,7 @@ pub(super) fn acquiring(i: &Input<'_>, plan: &mut Plan) -> Result<()> {
     // 311 Кт 333 — internal movement) and the commission is an administrative expense (Дт 92 Кт
     // 333, П(С)БО 16 п. 18).
     let a = acquiring_of(ctx, doc)?;
-    // saturate: a blank bank commission means none
-    let fee = a.fee.unwrap_or(Amount::ZERO);
+    let fee = a.fee;
     let cfi = cash_flow(ctx, doc, op.cash_flow())?;
     plan.leg(
         acc::CASH_IN_TRANSIT_UAH.code(),
@@ -152,12 +150,12 @@ pub(super) fn acquiring(i: &Input<'_>, plan: &mut Plan) -> Result<()> {
         let fee_cfi = seeded_ref::<CashFlowItem>(ctx, BANK_FEES)?.map(|r| r.id());
         plan.extra.push(
             GlEntry::between(
-                engine::typed::Account::parse(&account, &ctx.chart()?)?,
-                engine::acc::CASH_IN_TRANSIT_UAH.account(),
+                Account::parse(&account, &ctx.chart()?)?,
+                module_sdk_ledger::acc::CASH_IN_TRANSIT_UAH.account(),
                 fee,
             )
             .dr_subs(
-                engine::analytics::resolve::slots_of(i.chart, &account, &[("expense_item", item)])
+                resolve::slots_of(i.chart, &account, &[("expense_item", item)])
                     .map(Option::unwrap_or_default)
                     .to_vec(),
             )
@@ -186,9 +184,7 @@ fn acquiring_text(a: &Acquiring) -> String {
     };
     format!(
         "Відшкодування за еквайрингом{period} (операції {}, комісія {})",
-        // saturate: a blank part of the text is left out
-        kernel::format_amount_ua(a.gross_amount.unwrap_or(Amount::ZERO)),
-        // saturate: a blank part of the text is left out
-        kernel::format_amount_ua(a.fee.unwrap_or(Amount::ZERO))
+        kernel::format_amount_ua(a.gross),
+        kernel::format_amount_ua(a.fee)
     )
 }

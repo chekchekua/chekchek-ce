@@ -2,15 +2,16 @@
 //! catalog card: `{org, id}`, `id` is the vehicle): creates the place «Бак <держномер>» of kind
 //! «Бак ТЗ» and links it to the vehicle card. A vehicle that already has a tank gets error 1006.
 
-use engine::access::CatAction;
-use engine::core_catalogs::Vehicle;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::model::tank::{self, CreatedTank};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CreateTankInput {
         org: ["required", "uuid"],
@@ -28,7 +29,8 @@ impl Command for TankCreate {
     const DESCRIPTION: &'static str =
         "Створити бак ТЗ — склад виду «Бак ТЗ» — і прив'язати його до картки ТЗ";
     const LABELS: &'static [(&'static str, &'static str)] = &[("id", "Транспортний засіб")];
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Catalog);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Catalog);
     /// No such organization or vehicle (1004); fuel is not kept for the vehicle or it already has
     /// a tank (1006).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
@@ -40,11 +42,11 @@ impl Command for TankCreate {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<CreatedTank>()
+        module_sdk_ledger::usecase::result_schema_of::<CreatedTank>()
     }
 
     fn execute(&self, input: CreateTankInput, ctx: &mut WriteCtx<'_>) -> Result<Id> {
-        tank::create_tank(ctx, &input.org, engine::typed::Ref::new(*input.id)).map(|t| t.id)
+        tank::create_tank(ctx, &input.org, Ref::new(*input.id)).map(|t| t.id)
     }
 
     /// The tank and its name, read from the catalog after the commit.

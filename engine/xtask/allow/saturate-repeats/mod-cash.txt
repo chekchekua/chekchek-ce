@@ -1,0 +1,5 @@
+# The zone `mod-cash` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats
+mod-cash: a blank text field of a draft prints blank, to be filled in by hand 8
+mod-cash: demo database: the generator's own value, not an accounting fact 8

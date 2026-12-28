@@ -4,13 +4,14 @@
 //! after the quarter (пп. 7 пп. 298.2.3 ПКУ, LAW). The warning appears on the posted receipt or the
 //! manual record of the book.
 
-use engine::kinds::Kved;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::Kved;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::rules::notices::FopNotice;
-use engine::typed::Ref;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::typed::Ref;
 
 use crate::domain::calendar;
 use crate::model::status::{Group, Timeline};
@@ -23,7 +24,7 @@ use crate::queries::income;
 /// and cash, the `Cap::MoneyReceipt` capabilities), and the manual record of the book shows them
 /// through its own type (`IncomeEntryDoc::warnings`).
 pub fn outside_register_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
     let mut w = Vec::new();
@@ -39,7 +40,7 @@ pub fn outside_register_warnings(
     if rows.is_empty() {
         return Ok(w);
     }
-    if crate::model::status::org_kind(ctx, &doc.org)? == engine::core_catalogs::OrgKind::Legal {
+    if crate::model::status::org_kind(ctx, &doc.org)? == OrgKind::Legal {
         return Ok(w);
     }
     let t = Timeline::load(ctx, &doc.org)?;

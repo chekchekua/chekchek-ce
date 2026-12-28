@@ -68,3 +68,20 @@ class DsFindScopeHarness extends Harness {
   /// Ctrl+F.
   Future<void> find() => keys.ctrl(LogicalKeyboardKey.keyF);
 }
+
+/// Drives `DsSearchHost`: the keys of a list that lead into the search of its
+/// screen.
+class DsSearchHostHarness extends Harness {
+  DsSearchHostHarness(super.tester, super.root, super.description);
+
+  static const kind = HarnessKind<DsSearchHostHarness>(
+    'екран зі своїм пошуком',
+    _isHost,
+    DsSearchHostHarness.new,
+  );
+
+  static bool _isHost(Widget w) => w is DsSearchHost;
+
+  /// Ctrl+F.
+  Future<void> find() => keys.ctrl(LogicalKeyboardKey.keyF);
+}

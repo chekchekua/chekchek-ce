@@ -2,7 +2,7 @@
 //! provisional decision): the declarations of the type, and the production calendar by which the
 //! engine moves an accrual dated on a day off.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::doc_types;
 use crate::payroll::calc::ACCRUAL_DOC;
@@ -63,13 +63,13 @@ impl BaseDates for DocumentTypeMeta {
 /// date rule of the documents «на підставі» (`BaseDate::from_last_workday`).
 struct ProductionCalendar;
 
-impl engine::WorkCalendar for ProductionCalendar {
+impl module_sdk_ledger::WorkCalendar for ProductionCalendar {
     fn is_working_day(&self, r: &dyn BoundedReads, day: Date) -> Result<bool> {
         Ok(crate::hr::Calendar::load(r)?.is_working_day(day))
     }
 }
 
-/// Provides the calendar to the engine: the port `engine::WorkCalendar` (one provider).
+/// Provides the calendar to the engine: the port `module_sdk_ledger::WorkCalendar` (one provider).
 pub(super) fn register_calendar(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<dyn engine::WorkCalendar>(ProductionCalendar);
+    m.contribute::<dyn module_sdk_ledger::WorkCalendar>(ProductionCalendar);
 }

@@ -17,7 +17,7 @@
 pub(crate) mod cash_order;
 pub(crate) mod common;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 use crate::documents::advance_report::print::advance_report::AdvanceReportForm;
 use crate::documents::bank_payment::print::payment_instruction::PaymentInstruction;

@@ -13,19 +13,23 @@
 //! * [`NotesPrint`] (`statements.fs_notes`): the sections of form 5 (landscape).
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_catalogs::{OrganizationData, OrganizationDataDraft};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use print::data::{self, Align, Col, Frame, Table};
-use print::format;
+use module_sdk_ledger::core_catalogs::{OrganizationData, OrganizationDataDraft};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Frame, Table},
+};
+use module_sdk_ledger::tax_profile::activities::with_activities_on;
+use module_sdk_ledger::typed::Kind;
 use serde::Serialize;
 
-use crate::model::edition::{FormKind, Framework, LineKind};
+use crate::model::edition::{FormKind, Framework, LineDef, LineKind};
 use crate::queries::package;
 use crate::queries::run::{FormRun, tax_period_of};
 use crate::queries::store;
-use crate::queries::view::{self, presented_text, view_lines};
+use crate::queries::view::{self, ViewLine, presented_text, view_lines};
 
 /// Shared blocks of the statement forms (`#import "/statements.typ": *`).
 pub const STATEMENTS_TYP: &str = include_str!("../../templates/statements.typ");
@@ -139,7 +143,7 @@ pub struct Requisites {
 
 /// The data of the organization card (every field may be blank; a malformed one gives the error of
 /// its field).
-fn card_of(item: &engine::catalog::CatalogItem) -> Result<OrganizationDataDraft> {
+fn card_of(item: &module_sdk_ledger::catalog::CatalogItem) -> Result<OrganizationDataDraft> {
     item.data_draft::<OrganizationData>().strict()
 }
 
@@ -163,7 +167,8 @@ pub fn statement_header(
     org: &Id,
     reporting_date: NaiveDate,
 ) -> Result<Requisites> {
-    let item = ctx.catalog_item_of(Organization::CODE, org)?;
+    let mut item = ctx.catalog_item_of(Organization::CODE, org)?;
+    with_activities_on(ctx, org, reporting_date, &mut item.data)?;
     let party = ctx.organization(org, reporting_date)?;
     let card = card_of(&item)?;
     let (mut kopfg, mut legal_form) = (shown(card.kopfg), shown(card.legal_form));
@@ -235,7 +240,7 @@ pub struct HeaderCodes {
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct SignatureData {
     pub role: &'static str,
-    pub name: engine::kernel::SignatoryName,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
 }
 
 /// The header of a form: the reference to the approved form; the codes block (its date is the day
@@ -244,7 +249,8 @@ pub struct SignatureData {
 /// unit of measure and the flags «складено за П(С)БО / за МСФЗ» (form 1).
 pub fn header(ctx: &PrintCtx<'_>, run: &FormRun) -> Result<HeaderData> {
     let ed = run.edition;
-    let item = ctx.catalog_item_of(Organization::CODE, &run.org)?;
+    let mut item = ctx.catalog_item_of(Organization::CODE, &run.org)?;
+    with_activities_on(ctx, &run.org, run.period.to, &mut item.data)?;
     let party = ctx.organization(&run.org, run.period.to)?;
     let card = card_of(&item)?;
     let box_date = run.period.to.succ_opt().ok_or_else(|| {
@@ -395,103 +401,112 @@ pub fn footer(ctx: &PrintCtx<'_>, run: &FormRun) -> Result<(String, bool)> {
 /// sheet has a table of the assets «Актив | …» and a table of the equity and liabilities «Пасив |
 /// …», as on the official form; form 3-н has «надходження» and «видаток» for every period.
 pub fn line_tables(run: &FormRun) -> Vec<Table> {
-    let ed = run.edition;
-    let indirect = ed.kind == FormKind::CashFlowIndirect;
-    let new_table = |first: &str| {
-        let mut cols = vec![
-            Col::text(first, 1),
-            Col::fixed("Код рядка", 14, Align::Center),
-        ];
-        for c in &run.columns {
-            if indirect {
-                cols.push(Col::fixed(
-                    &format!("{}: надходження", c.label),
-                    24,
-                    Align::Right,
-                ));
-                cols.push(Col::fixed(
-                    &format!("{}: видаток", c.label),
-                    24,
-                    Align::Right,
-                ));
-            } else {
-                cols.push(Col::fixed(c.label, 31, Align::Right));
-            }
-        }
-        Table::new(cols).numbers()
-    };
     let mut tables: Vec<Table> = Vec::new();
     let mut current: Option<Table> = None;
     for v in view_lines(run) {
         let l = v.def;
-        if l.kind == LineKind::Header {
-            // «АКТИВ» / «ПАСИВ» of the balance sheet start a table of the side
-            if l.label.chars().all(|c| !c.is_lowercase()) && ed.kind == FormKind::Balance {
-                if let Some(t) = current.take() {
-                    tables.push(t);
-                }
-                let side = if l.section == "assets" {
-                    "Актив"
-                } else {
-                    "Пасив"
-                };
-                current = Some(new_table(side));
-                continue;
-            }
+        if l.kind != LineKind::Header {
             current
-                .get_or_insert_with(|| new_table("Стаття"))
-                .level_row(0, true, vec![l.label.clone()]);
+                .get_or_insert_with(|| line_table(run, "Стаття"))
+                .level_row(u32::from(l.level), is_bold(l), line_cells(run, &v));
             continue;
         }
-        let t = current.get_or_insert_with(|| new_table("Стаття"));
-        let bold = matches!(l.kind, LineKind::Formula | LineKind::Result)
-            || l.label.split_once(". ").is_some_and(|(n, _)| {
-                !n.is_empty() && n.chars().all(|c| matches!(c, 'I' | 'V' | 'X'))
-            });
-        let mut cells = vec![v.label.clone(), v.code.clone()];
-        for c in &run.columns {
-            if l.section == "eps" {
-                let x = run.eps.get(c.key).map(|e| {
-                    view::number_text(
-                        e.value_of(&v.code),
-                        crate::domain::eps::EarningsPerShare::decimals_of(&v.code),
-                    )
-                });
-                // saturate: a column without earnings per share keeps its cell empty
-                cells.push(x.unwrap_or_default());
-                continue;
-            }
-            let u = v.units(run, c.key);
-            if indirect {
-                let (inflow, outflow) = if l.bracket {
-                    (0, u)
-                } else if u >= 0 {
-                    (u, 0)
-                } else {
-                    (0, -u)
-                };
-                cells.push(presented_text(inflow, ed.step, false));
-                cells.push(presented_text(outflow, ed.step, outflow != 0));
+        // «АКТИВ» / «ПАСИВ» of the balance sheet start a table of the side
+        let is_side = l.label.chars().all(|c| !c.is_lowercase());
+        if is_side && run.edition.kind == FormKind::Balance {
+            tables.extend(current.take());
+            let side = if l.section == "assets" {
+                "Актив"
             } else {
-                // An expense line that may turn into income (2300 «Витрати (дохід) з податку на
-                // прибуток») shows the income as a positive number without brackets.
-                let shown = if v.def.bracket && v.def.any_sign && !v.loss && u < 0 {
-                    -u
-                } else {
-                    u
-                };
-                cells.push(presented_text(shown, ed.step, v.in_brackets(u)));
-            }
+                "Пасив"
+            };
+            current = Some(line_table(run, side));
+            continue;
         }
-        t.level_row(u32::from(l.level), bold, cells);
+        current
+            .get_or_insert_with(|| line_table(run, "Стаття"))
+            .level_row(0, true, vec![l.label.clone()]);
     }
-    if let Some(t) = current {
-        tables.push(t);
-    }
+    tables.extend(current);
     for t in &mut tables {
         t.fit_width(data::PORTRAIT_WIDTH_MM);
     }
     tables
+}
+
+/// An empty table of the lines with the first column `first`.
+fn line_table(run: &FormRun, first: &str) -> Table {
+    let indirect = run.edition.kind == FormKind::CashFlowIndirect;
+    let mut cols = vec![
+        Col::text(first, 1),
+        Col::fixed("Код рядка", 14, Align::Center),
+    ];
+    for c in &run.columns {
+        if indirect {
+            cols.push(Col::fixed(
+                &format!("{}: надходження", c.label),
+                24,
+                Align::Right,
+            ));
+            cols.push(Col::fixed(
+                &format!("{}: видаток", c.label),
+                24,
+                Align::Right,
+            ));
+        } else {
+            cols.push(Col::fixed(c.label, 31, Align::Right));
+        }
+    }
+    Table::new(cols).numbers()
+}
+
+/// The totals and the lines numbered by section («I. …») are bold.
+fn is_bold(l: &LineDef) -> bool {
+    matches!(l.kind, LineKind::Formula | LineKind::Result)
+        || l.label
+            .split_once(". ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| matches!(c, 'I' | 'V' | 'X')))
+}
+
+fn line_cells(run: &FormRun, v: &ViewLine<'_>) -> Vec<String> {
+    let l = v.def;
+    let step = run.edition.step;
+    let mut cells = vec![v.label.clone(), v.code.clone()];
+    for c in &run.columns {
+        if l.section == "eps" {
+            let x = run.eps.get(c.key).map(|e| {
+                view::number_text(
+                    e.value_of(&v.code).decimal(),
+                    crate::domain::eps::EarningsPerShare::decimals_of(&v.code),
+                )
+            });
+            // saturate: a column without earnings per share keeps its cell empty
+            cells.push(x.unwrap_or_default());
+            continue;
+        }
+        let u = v.units(run, c.key);
+        if run.edition.kind == FormKind::CashFlowIndirect {
+            let (inflow, outflow) = if l.bracket {
+                (0, u)
+            } else if u >= 0 {
+                (u, 0)
+            } else {
+                (0, -u)
+            };
+            cells.push(presented_text(inflow, step, false));
+            cells.push(presented_text(outflow, step, outflow != 0));
+        } else {
+            // An expense line that may turn into income (2300 «Витрати (дохід) з податку на
+            // прибуток») shows the income as a positive number without brackets.
+            let shown = if v.def.bracket && v.def.any_sign && !v.loss && u < 0 {
+                -u
+            } else {
+                u
+            };
+            cells.push(presented_text(shown, step, v.in_brackets(u)));
+        }
+    }
+    cells
 }
 
 /// A table of a table form in presented values.
@@ -528,29 +543,14 @@ pub fn table_of(run: &FormRun, code: &str, landscape: bool) -> Option<(String, T
     Some((def.title.clone(), table))
 }
 
-/// Notes under a form: the mapping remarks of an unverified edition, the sources of the
-/// comparative columns, the diagnostics of error severity.
+/// Notes under a form: the diagnostics of error severity, so that a form with an error is not
+/// signed by mistake. The other remarks of the program (the source of a comparative column, an
+/// edition not checked against the official form) are on the screen of the report
+/// (`crate::reports::common`): they are for the accountant, not for the head who signs the form.
 fn notes(run: &FormRun) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in &run.columns {
-        if c.source != crate::queries::run::ColumnSource::Ledger {
-            out.push(format!(
-                "Графа «{}»: {}.",
-                c.label,
-                package::source_label(c.source)
-            ));
-        }
-    }
-    for d in run.errors() {
-        out.push(format!("Увага: {}", d.message));
-    }
-    if !run.edition.verified {
-        out.push(format!(
-            "Редакцію форми {} не звірено з офіційним бланком: перевірте коди рядків перед поданням.",
-            run.edition.id()
-        ));
-    }
-    out
+    run.errors()
+        .map(|d| format!("Увага: {}", d.message))
+        .collect()
 }
 
 /// Fills the empty details of `header` from `base` (the header of the simplified statements in the
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn period_labels() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         assert_eq!(
             statement_period_label(d("2026-01-01"), d("2026-12-31")),
             "за 2026 рік"

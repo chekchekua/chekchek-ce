@@ -44,12 +44,16 @@
 
 use std::collections::BTreeMap;
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::{Amount, Rounding};
-use regforms::{DocState, FieldValue, FillRequest, Filled, FormData};
+use module_sdk_ledger::kernel::Amount;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::cp1251;
+use module_sdk_ledger::xml::filed;
+use module_sdk_ledger::xml::journal;
+use module_sdk_ledger::xml::{DocState, FieldValue, FillRequest, Filled, FormData};
 
 use super::d5::RowMark;
+use crate::payroll::model::rates::{EsvTariff, EsvTariffs, ReliefKind};
 use crate::payroll::rules::notices::PayrollFormNotice;
 
 /// Графа 25 «Ознака (0,1)» Д1 (Порядок № 4, розд. II, підрозд. 2, п. 1: «Графа заповнюється лише
@@ -73,6 +77,8 @@ const D1_G18: &str = "T1RXXXXG18";
 const D1_G20: &str = "T1RXXXXG20";
 /// Д1 графи 12–15: the days of a row.
 const D1_DAYS: [&str; 4] = ["T1RXXXXG12", "T1RXXXXG13", "T1RXXXXG14", "T1RXXXXG15"];
+/// Д1 графа 26: the contract with non-fixed working hours.
+const D1_NONFIXED: &str = "T1RXXXXG26";
 /// Д1: what makes a row of a person — РНОКПП (07), the category (08), the accrual type (09), the
 /// month and year (10).
 const D1_PERSON: [&str; 5] = [
@@ -97,6 +103,10 @@ const D1_TOTALS: [(&str, &str); 4] = [
     ("R01G18", "T1RXXXXG18"),
     ("R01G20", "T1RXXXXG20"),
 ];
+/// 4ДФ in the edition of наказ № 39, and there the number of the rows and of the persons.
+const DF_39: &str = "J0510410";
+const DF_ROWS: &str = "R02G01I";
+const DF_PERSONS: &str = "R02G02I";
 const DF_TOTALS: [(&str, &str); 6] = [
     ("R01G03A", "T1RXXXXG03A"),
     ("R01G03", "T1RXXXXG03"),
@@ -202,7 +212,7 @@ fn canon(v: &FieldValue) -> Option<String> {
             if !leading_zero && let Some(d) = FieldValue::Text(t.to_string()).as_decimal() {
                 return Some(d.normalize().to_string());
             }
-            let w = regforms::cp1251::prepare(t).unwrap_or_else(|_| t.to_string());
+            let w = cp1251::prepare(t).unwrap_or_else(|_| t.to_string());
             Some(w.trim().to_string())
         }
     }
@@ -237,6 +247,9 @@ impl Row {
             .iter()
             .filter(|(t, _)| !skip(t))
             .filter_map(|(t, v)| canon(v).map(|c| (t.clone(), c)))
+            // The files of the earlier releases have no графа 26. Their rows and the rows with «0»
+            // say the same: no contract with non-fixed hours, so there is nothing to correct.
+            .filter(|(t, c)| t != D1_NONFIXED || c != "0")
             .collect()
     }
 
@@ -344,7 +357,7 @@ fn d1_id(r: &Row) -> String {
 
 fn d1_label(r: &Row) -> String {
     // The surname and the first name in the order of the Ukrainian alphabet.
-    engine::catalog::uk_sort_key(&format!(
+    module_sdk_ledger::catalog::uk_sort_key(&format!(
         "{} {}",
         r.text("T1RXXXXG111S"),
         r.text("T1RXXXXG112S")
@@ -639,7 +652,7 @@ fn held(ctx: &ReadCtx<'_>, req: &FillRequest, codes: &Codes<'_>) -> Result<Optio
             .map(|_| (Vec::new(), Vec::new()))
             .collect()
     };
-    for package in regforms::journal::filed_packages(ctx, &req.org, &[codes.main])? {
+    for package in journal::filed_packages(ctx, &req.org, &[codes.main])? {
         let Some((main, _)) = package.iter().find(|(s, _)| s.id == s.package_id) else {
             continue;
         };
@@ -656,7 +669,7 @@ fn held(ctx: &ReadCtx<'_>, req: &FillRequest, codes: &Codes<'_>) -> Result<Optio
             if s.form != codes.main && !is_d1 && s.form != codes.df {
                 continue;
             }
-            let data = regforms::filed::read_form(&s.form, bytes).map_err(|e| {
+            let data = filed::read_form(&s.form, bytes).map_err(|e| {
                 Error::business(format!(
                     "Поданий розрахунок (файл {}) не прочитано: {e}",
                     s.file_name
@@ -688,37 +701,7 @@ fn held(ctx: &ReadCtx<'_>, req: &FillRequest, codes: &Codes<'_>) -> Result<Optio
                 .iter()
                 .all(|(d1, _)| d1.iter().all(|r| r.mark(MARK_D1).is_none()));
         if let Some(m) = &main_data {
-            let value = |t: &str| {
-                m.values
-                    .get(t)
-                    .and_then(FieldValue::as_decimal)
-                    .map(Amount::new)
-            };
-            match state {
-                DocState::Original => {
-                    h.main = m
-                        .values
-                        .keys()
-                        .filter(|t| in_section_one(t) || quantity(t))
-                        .filter_map(|t| value(t).map(|v| (t.clone(), v)))
-                        .collect();
-                }
-                DocState::New => {
-                    if full {
-                        h.main.retain(|t, _| !in_section_one(t));
-                    }
-                    for t in m.values.keys() {
-                        let Some(v) = value(t) else { continue };
-                        if in_section_one(t) {
-                            *h.main.entry(t.clone()).or_default() += v;
-                        } else if quantity(t) {
-                            h.main.insert(t.clone(), v);
-                        }
-                    }
-                }
-                // A «Уточнюючий» corrects the ESV by рядки 4, 6, not the period rows.
-                DocState::Clarifying => {}
-            }
+            apply_main(&mut h.main, m, state, full, (&in_section_one, &quantity));
         }
         for (i, (d1, df)) in annexes.into_iter().enumerate() {
             apply_filed(&mut h.months[i].0, d1, MARK_D1, state, true);
@@ -728,34 +711,87 @@ fn held(ctx: &ReadCtx<'_>, req: &FillRequest, codes: &Codes<'_>) -> Result<Optio
     Ok(out)
 }
 
-/// Whether the ESV of `r` is at the rate of a person with a disability (8,41 %, ч. 13 ст. 8 Закону
-/// № 2464-VI), which counts it in рядки 4.1.1 / 6.1.1. It is if графа 20 of the row is nearer to
-/// графи 17 + 18 at `payroll.esv_rate_disabled` than at `esv_rate` of its month.
-fn at_disabled_rate(ctx: &ReadCtx<'_>, r: &Row) -> Result<bool> {
-    let base = r.amount(D1_G17) + r.amount(D1_G18);
-    if base.is_zero() {
-        return Ok(false);
+/// Whether a line of the main part is of the kind.
+type Picks<'a> = &'a dyn Fn(&str) -> bool;
+
+/// The sums of the main part after a filed package: a «Звітний» states them, a «Звітний новий»
+/// states them again (`full`) or the difference.
+fn apply_main(
+    main: &mut BTreeMap<String, Amount>,
+    m: &FormData,
+    state: DocState,
+    full: bool,
+    (in_section_one, quantity): (Picks<'_>, Picks<'_>),
+) {
+    let value = |t: &str| {
+        m.values
+            .get(t)
+            .and_then(FieldValue::as_decimal)
+            .map(Amount::new)
+    };
+    match state {
+        DocState::Original => {
+            *main = m
+                .values
+                .keys()
+                .filter(|t| in_section_one(t) || quantity(t))
+                .filter_map(|t| value(t).map(|v| (t.clone(), v)))
+                .collect();
+        }
+        DocState::New => {
+            if full {
+                main.retain(|t, _| !in_section_one(t));
+            }
+            for t in m.values.keys() {
+                let Some(v) = value(t) else { continue };
+                if in_section_one(t) {
+                    *main.entry(t.clone()).or_default() += v;
+                } else if quantity(t) {
+                    main.insert(t.clone(), v);
+                }
+            }
+        }
+        // A «Уточнюючий» corrects the ESV by рядки 4, 6, not the period rows.
+        DocState::Clarifying => {}
     }
+}
+
+/// The rate of ст. 8 Закону № 2464-VI at which the ESV of `r` is, which decides its line of рядки 4.1
+/// and 6.1: графа 20 of the row is the nearest to графи 17 + 18 at that rate of its month.
+fn tariff_of(ctx: &ReadCtx<'_>, relief: Option<ReliefKind>, r: &Row) -> Result<EsvTariff> {
     let (Ok(m), Ok(y)) = (
         r.text("T1RXXXXG101").parse::<u32>(),
         r.text("T1RXXXXG102").parse::<i32>(),
     ) else {
-        return Ok(false);
+        return Ok(EsvTariff::General);
     };
     let Some(day) = chrono::NaiveDate::from_ymd_opt(y, m, 1) else {
-        return Ok(false);
+        return Ok(EsvTariff::General);
     };
-    let esv = r.amount(D1_G20);
-    // Before 01.01.2016 not in force: the payroll of those periods is refused.
-    let esv_rate = engine::norms::keys::ESV_RATE
-        .on(ctx, day)?
-        .ok_or_else(|| Error::business(engine::norms::keys::PAYROLL_BEFORE_2016))?;
-    let full = base.percent(esv_rate, Rounding::Kopeck);
-    let disabled = base.percent(
-        crate::payroll::model::norms::ESV_RATE_DISABLED.on(ctx, day)?,
-        Rounding::Kopeck,
-    );
-    Ok((esv - disabled).abs() < (esv - full).abs())
+    let base = r.amount(D1_G17) + r.amount(D1_G18);
+    Ok(EsvTariffs::on(ctx, relief, day)?.nearest(base, r.amount(D1_G20)))
+}
+
+/// The ESV of the КТН 2 (3) rows: all of it (рядок 4.1, 6.1) and by the reduced rates (the lines
+/// under it).
+#[derive(Default)]
+struct ByTariff {
+    total: Amount,
+    disabled: Amount,
+    society: Amount,
+    ngo: Amount,
+}
+
+impl ByTariff {
+    fn add(&mut self, tariff: EsvTariff, esv: Amount) {
+        self.total += esv;
+        match tariff {
+            EsvTariff::General => {}
+            EsvTariff::Disabled => self.disabled += esv,
+            EsvTariff::Society => self.society += esv,
+            EsvTariff::Ngo => self.ngo += esv,
+        }
+    }
 }
 
 fn set_or_clear(main: &mut FormData, tag: &str, v: Amount) {
@@ -783,6 +819,7 @@ struct MonthRows {
 fn correct_main(
     ctx: &ReadCtx<'_>,
     state: DocState,
+    relief: Option<ReliefKind>,
     month: &Month<'_>,
     d1_rows: &[Row],
     held: &BTreeMap<String, Amount>,
@@ -801,38 +838,32 @@ fn correct_main(
             // The quantitative indicators are corrected only by a new reporting calculation
             // («Звітним новим»; п. 7 абз. 6 / п. 6 абз. 6). ЄСВ goes to рядки 4.1 / 6.1 from графи
             // 20 of the КТН 2 / 3 rows (розд. II, підрозд. 1 / розд. III, підрозд. 1: рядки 4.1,
-            // 4.1.1, 6.1, 6.1.1; рядок 7 = 3 + 4 − 6).
+            // 4.1.1–4.1.3, 6.1, 6.1.1–6.1.3; рядок 7 = 3 + 4 − 6).
             for t in month.quantities.iter().flat_map(|g| g.iter()) {
                 main.values.remove(*t);
             }
-            let (mut up, mut up_dis, mut down, mut down_dis) =
-                (Amount::ZERO, Amount::ZERO, Amount::ZERO, Amount::ZERO);
+            let mut up = ByTariff::default();
+            let mut down = ByTariff::default();
             for r in d1_rows.iter().filter(|r| r.mark(MARK_D1).is_none()) {
                 let esv = r.amount(D1_G20);
-                let dis = at_disabled_rate(ctx, r)?;
-                match r.ktn() {
-                    Some(KTN_INCREASE) => {
-                        up += esv;
-                        if dis {
-                            up_dis += esv;
-                        }
-                    }
-                    Some(KTN_DECREASE) => {
-                        down += esv;
-                        if dis {
-                            down_dis += esv;
-                        }
-                    }
-                    _ => {}
+                let to = match r.ktn() {
+                    Some(KTN_INCREASE) => &mut up,
+                    Some(KTN_DECREASE) => &mut down,
+                    _ => continue,
+                };
+                to.add(tariff_of(ctx, relief, r)?, esv);
+            }
+            for (line, sums) in [("4", &up), ("6", &down)] {
+                set_or_clear(main, &format!("R010{line}{col}"), sums.total);
+                set_or_clear(main, &format!("R010{line}1{col}"), sums.total);
+                set_or_clear(main, &format!("R010{line}11{col}"), sums.disabled);
+                // The lines of a legal entity only: the individual's form has no such rates.
+                if relief.is_some() {
+                    set_or_clear(main, &format!("R010{line}12{col}"), sums.society);
+                    set_or_clear(main, &format!("R010{line}13{col}"), sums.ngo);
                 }
             }
-            set_or_clear(main, &format!("R0104{col}"), up);
-            set_or_clear(main, &format!("R01041{col}"), up);
-            set_or_clear(main, &format!("R010411{col}"), up_dis);
-            set_or_clear(main, &format!("R0106{col}"), down);
-            set_or_clear(main, &format!("R01061{col}"), down);
-            set_or_clear(main, &format!("R010611{col}"), down_dis);
-            set_or_clear(main, &format!("R0107{col}"), up - down);
+            set_or_clear(main, &format!("R0107{col}"), up.total - down.total);
         }
         DocState::Original | DocState::New => {
             // п. 10 пп. 1 / п. 9 пп. 1: the lines of розділу I hold the difference from what was
@@ -912,24 +943,12 @@ pub fn correct_for_state(
     };
     // The annexes Д1 and 4ДФ as built, by month; the other annexes (Д5) keep their places and the
     // corrected ones go where the first of them stood.
+    let relief = ReliefKind::of_org(&ctx.catalog_item(&req.org)?)?;
     let at = filled
         .annexes
         .iter()
         .position(|a| a.code == codes.d1 || a.code == codes.df);
-    let mut built: Vec<(Option<FormData>, Option<FormData>)> =
-        codes.months.iter().map(|_| (None, None)).collect();
-    let mut kept = Vec::new();
-    for a in std::mem::take(&mut filled.annexes) {
-        let slot = (a.code == codes.d1 || a.code == codes.df)
-            .then(|| month_of(&codes.months, &a))
-            .flatten();
-        match slot {
-            Some(i) if a.code == codes.d1 => built[i].0 = Some(a),
-            Some(i) => built[i].1 = Some(a),
-            None => kept.push(a),
-        }
-    }
-    filled.annexes = kept;
+    let built = take_built(&codes, filled);
     let mut months = Vec::new();
     for ((month, (d1_built, df_built)), (held_d1, held_df)) in
         codes.months.iter().zip(built).zip(&held.months)
@@ -948,7 +967,15 @@ pub fn correct_for_state(
         let df_current = df_built.as_ref().map(rows_of).unwrap_or_default();
         let mut df = marked_corrections(&df_current, held_df, MARK_DF);
         sort(&mut df, MARK_DF, &df_id, &df_id);
-        correct_main(ctx, req.state, month, &d1, &held.main, &mut filled.main)?;
+        correct_main(
+            ctx,
+            req.state,
+            relief,
+            month,
+            &d1,
+            &held.main,
+            &mut filled.main,
+        )?;
         months.push(MonthRows {
             d1,
             df,
@@ -958,60 +985,8 @@ pub fn correct_for_state(
             both,
         });
     }
-    // Add Д1 of every month, then 4ДФ (п. 9 / п. 8: an annex with nothing to correct is not filed).
-    let mut annexes = Vec::new();
-    let mut n_d1 = 0u32;
-    for m in months.iter().filter(|m| !m.d1.is_empty()) {
-        let mut data = m.d1_data.clone();
-        put_rows(&mut data, &m.d1, &D1_TOTALS);
-        n_d1 += 1;
-        if let Some(tag) = codes.d1_number {
-            data.set(tag, n_d1);
-        }
-        annexes.push(data);
-    }
-    let mut n_df = 0u32;
-    for m in months.iter().filter(|m| !m.df.is_empty()) {
-        let mut data = m.df_data.clone();
-        put_rows(&mut data, &m.df, &DF_TOTALS);
-        n_df += 1;
-        annexes.push(data);
-    }
-    // saturate: no Д1 or 4ДФ built — after the others
-    let at = at.unwrap_or(filled.annexes.len()).min(filled.annexes.len());
-    filled.annexes.splice(at..at, annexes);
-    mark_r06(&mut filled.main, codes.r06_d1, n_d1);
-    mark_r06(&mut filled.main, codes.r06_df, n_df);
-    let count = |rows: &mut dyn Iterator<Item = &Row>, mark: &str| {
-        let (mut ex, mut en, mut all) = (0, 0, 0);
-        for r in rows {
-            all += 1;
-            match r.mark(mark) {
-                Some(RowMark::Exclude) => ex += 1,
-                Some(RowMark::Enter) => en += 1,
-                None => {}
-            }
-        }
-        (ex, en, all - ex - en)
-    };
-    let (d1_ex, d1_en, d1_adj) = count(&mut months.iter().flat_map(|m| &m.d1), MARK_D1);
-    let (df_ex, df_en, _) = count(&mut months.iter().flat_map(|m| &m.df), MARK_DF);
-    let mut parts = Vec::new();
-    if d1_ex + d1_en + d1_adj > 0 {
-        let mut s =
-            format!("{d1n} — рядків на виключення («1») {d1_ex}, на введення («0») {d1_en}");
-        if d1_adj > 0 {
-            s.push_str(&format!(
-                ", рядків з кодом типу нарахувань 2 / 3 (уточнення сум єдиного внеску) {d1_adj}"
-            ));
-        }
-        parts.push(s);
-    }
-    if df_ex + df_en > 0 {
-        parts.push(format!(
-            "{dfn} — рядків на виключення («1») {df_ex}, на введення («0») {df_en}"
-        ));
-    }
+    put_annexes(&codes, &months, at, filled);
+    let parts = parts_of(&r, &months);
     filled.notices.push(if parts.is_empty() {
         Notice::new(
             PayrollFormNotice::CorrectiveAnnexesUnchanged,
@@ -1042,6 +1017,101 @@ pub fn correct_for_state(
         ));
     }
     Ok(())
+}
+
+/// Takes Д1 and 4ДФ of every month out of the annexes; the others stay.
+fn take_built(codes: &Codes<'_>, filled: &mut Filled) -> Vec<(Option<FormData>, Option<FormData>)> {
+    let mut built: Vec<(Option<FormData>, Option<FormData>)> =
+        codes.months.iter().map(|_| (None, None)).collect();
+    let mut kept = Vec::new();
+    for a in std::mem::take(&mut filled.annexes) {
+        let slot = (a.code == codes.d1 || a.code == codes.df)
+            .then(|| month_of(&codes.months, &a))
+            .flatten();
+        match slot {
+            Some(i) if a.code == codes.d1 => built[i].0 = Some(a),
+            Some(i) => built[i].1 = Some(a),
+            None => kept.push(a),
+        }
+    }
+    filled.annexes = kept;
+    built
+}
+
+/// The numbers of rows and of persons of 4ДФ in the edition of наказ № 39 (J0510410), counted over
+/// the rows that are filed. The other editions have no such cells.
+fn count_rows(data: &mut FormData, rows: &[Row]) {
+    if data.code != DF_39 {
+        return;
+    }
+    let persons: std::collections::BTreeSet<String> = rows.iter().map(df_id).collect();
+    data.set(DF_ROWS, rows.len());
+    data.set(DF_PERSONS, persons.len());
+}
+
+/// Files the corrected annexes in place of the built ones.
+fn put_annexes(codes: &Codes<'_>, months: &[MonthRows], at: Option<usize>, filled: &mut Filled) {
+    // Add Д1 of every month, then 4ДФ (п. 9 / п. 8: an annex with nothing to correct is not filed).
+    let mut annexes = Vec::new();
+    let mut n_d1 = 0u32;
+    for m in months.iter().filter(|m| !m.d1.is_empty()) {
+        let mut data = m.d1_data.clone();
+        put_rows(&mut data, &m.d1, &D1_TOTALS);
+        n_d1 += 1;
+        if let Some(tag) = codes.d1_number {
+            data.set(tag, n_d1);
+        }
+        annexes.push(data);
+    }
+    let mut n_df = 0u32;
+    for m in months.iter().filter(|m| !m.df.is_empty()) {
+        let mut data = m.df_data.clone();
+        put_rows(&mut data, &m.df, &DF_TOTALS);
+        count_rows(&mut data, &m.df);
+        n_df += 1;
+        annexes.push(data);
+    }
+    // saturate: no Д1 or 4ДФ built — after the others
+    let at = at.unwrap_or(filled.annexes.len()).min(filled.annexes.len());
+    filled.annexes.splice(at..at, annexes);
+    mark_r06(&mut filled.main, codes.r06_d1, n_d1);
+    mark_r06(&mut filled.main, codes.r06_df, n_df);
+}
+
+/// What the corrected annexes hold, in the words of the notice.
+fn parts_of(r: &Rules, months: &[MonthRows]) -> Vec<String> {
+    let (d1n, dfn) = (r.d1_name, r.df_name);
+    let count = |rows: &mut dyn Iterator<Item = &Row>, mark: &str| {
+        let (mut ex, mut en, mut all) = (0, 0, 0);
+        for r in rows {
+            all += 1;
+            match r.mark(mark) {
+                Some(RowMark::Exclude) => ex += 1,
+                Some(RowMark::Enter) => en += 1,
+                None => {}
+            }
+        }
+        (ex, en, all - ex - en)
+    };
+    let (d1_ex, d1_en, d1_adj) = count(&mut months.iter().flat_map(|m| &m.d1), MARK_D1);
+    let (df_ex, df_en, _) = count(&mut months.iter().flat_map(|m| &m.df), MARK_DF);
+    let mut parts = Vec::new();
+    if d1_ex + d1_en + d1_adj > 0 {
+        let mut s =
+            format!("{d1n} — рядків на виключення («1») {d1_ex}, на введення («0») {d1_en}");
+        if d1_adj > 0 {
+            s.push_str(&format!(
+                ", рядків з кодом типу нарахувань 2 / 3 (уточнення сум єдиного внеску) {d1_adj}"
+            ));
+        }
+        parts.push(s);
+    }
+    if df_ex + df_en > 0 {
+        parts.push(format!(
+            "{dfn} — рядків на виключення («1») {df_ex}, на введення («0») {df_en}"
+        ));
+    }
+    parts
 }
 
 #[cfg(test)]

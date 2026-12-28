@@ -11,14 +11,15 @@
 use std::collections::BTreeMap;
 
 use chrono::{Duration, NaiveDate};
-use engine::demo::vol::{CustomerKind, PayProfile, Receivable, VolCustomer};
-use engine::demo::{Demo, DemoRng};
-use engine::prelude::*;
+use module_sdk_ledger::demo::vol;
+use module_sdk_ledger::demo::vol::{CustomerKind, PayProfile, Receivable, VolCustomer};
+use module_sdk_ledger::demo::{Demo, DemoRng};
+use module_sdk_ledger::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use engine::kinds::Counterparty;
-use engine::typed::{Body, Kind, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 
 use super::{
     bank_receipt, cash_receipt, contract_currency, currency_account, desk_add, fx_add, working,
@@ -186,7 +187,7 @@ fn pay(
         fx_add(demo, &code, p.amount)?;
         return Ok(true);
     }
-    let account = match demo.find_ref(engine::demo::vol::BANK_SECOND) {
+    let account = match demo.find_ref(vol::BANK_SECOND) {
         Some(second) if rng.chance(300) => second,
         _ => demo.r("bank.current")?,
     };

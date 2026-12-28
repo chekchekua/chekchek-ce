@@ -3,13 +3,13 @@ part of 'setup_wizard_page.dart';
 /// Step «Система оподаткування» with «Резидент Дія Сіті».
 extension _TaxStep on _SetupWizardPageState {
   Widget _taxStep() {
-    final general = onGeneralSystem(d);
-    final capital = general && _capitalTax;
+    final profitTax = paysProfitTax(d);
+    final capital = profitTax && _capitalTax;
     // The resident flag is shown where the server offers it (a legal entity on
     // the general system or on the single tax); the regime of the profit tax
     // only on the general system.
     final diia = d.diiaCityAllowed;
-    if (!general && d.diiaCityProfitRegime == ProfitRegime.special) {
+    if (!profitTax && d.diiaCityProfitRegime == ProfitRegime.special) {
       d.set('tax.diiaCityProfitRegime', ProfitRegime.general.wire);
     }
     // The systems, the rates and their labels are the server's
@@ -24,14 +24,13 @@ extension _TaxStep on _SetupWizardPageState {
           live: {'tax.diiaCitySpecialFrom': diiaCitySpecialFromError(d)},
           [
             // The systems the server offers to the kind: groups 1 and 2 only to
-            // a ФОП (пп. 1, 2 п. 291.4 ПКУ); «Загальна система ФОП» not until
-            // the next version.
+            // a ФОП (пп. 1, 2 п. 291.4 ПКУ).
             setupListField('tax.taxSystem', 'Система оподаткування', [
               for (final s
                   in d.taxOptionsOfKind?.systems ?? const <SetupTaxSystem>[])
                 (s.code, s.label),
             ]),
-            if (general) ...[
+            if (profitTax) ...[
               setupListField(
                 'tax.profitTaxPeriod',
                 'Звітний період з податку на прибуток',
@@ -48,24 +47,50 @@ extension _TaxStep on _SetupWizardPageState {
                     'коригувати, крім перенесення збитків (ПКУ пп. 134.1.1).',
               ),
             ],
-            if (diia) ..._diiaCityFields(resident, regime: general),
-            // A payer of the single tax registered within the accounting: its
-            // status begins at the registration, and the rates it may choose
-            // from it are the server's.
-            if (paysSingleTax(d))
+            if (diia) ..._diiaCityFields(resident, regime: profitTax),
+            // Registered within the accounting, the status begins at the
+            // registration; the rates of the single tax that may be chosen from
+            // it are the server's.
+            if (d.asksRegistrationDate)
               FieldMeta(
                 name: registrationDatePath,
                 label: 'Дата державної реєстрації',
                 kind: FieldKind.date,
                 hint:
-                    'Заповніть, якщо державна реєстрація — з дати початку '
-                    'обліку чи пізніше: статус платника єдиного податку діятиме '
-                    'з неї. Порожньо — зареєстровано раніше.',
+                    'За випискою з ЄДР; її покаже й картка організації. Якщо '
+                    'реєстрація — з дати початку обліку чи пізніше, податковий '
+                    'статус діятиме з неї.',
               ),
             if (rates.isNotEmpty)
               setupListField('tax.singleTaxRate', 'Ставка єдиного податку', [
                 for (final r in rates) (r.code, r.label),
               ]),
+            // Groups 1–2: the rate of the local council. Blank is the maximum,
+            // which the server names on «Підсумок».
+            if (asksCouncilRate(d)) ...[
+              const FieldMeta(
+                name: councilPercentPath,
+                label: 'Ставка за рішенням ради, %',
+                kind: FieldKind.decimal,
+                hint:
+                    'Програма порахує суму сама — щороку за мінімумом на '
+                    '1 січня. Якщо знаєте лише суму, заповніть поле поруч.',
+              ),
+              FieldMeta(
+                name: councilRatePath,
+                label: 'Ставка ЄП на місяць, грн',
+                kind: FieldKind.amount,
+                hint:
+                    'Ставку встановлює місцева рада (ПКУ п. 293.2). Порожньо — '
+                    'гранична: ${d.orgTaxSystem == OrgTaxSystem.single1 ? '10 % прожиткового мінімуму' : '20 % мінімальної зарплати'} '
+                    'на 1 січня. За цією ставкою програма порахує й місяці до '
+                    'початку обліку.',
+              ),
+              setupTextField(
+                councilDecisionPath,
+                'Рішення місцевої ради (номер і дата)',
+              ),
+            ],
           ],
         ),
         // Why a rate is not offered: the server's rule (`ratesRefusal`).
@@ -89,12 +114,17 @@ extension _TaxStep on _SetupWizardPageState {
             'лишаються ІПН і дата реєстрації, для ставки неплатника кроку '
             '«ПДВ» немає.',
           ),
+        if (d.isFop && onGeneralSystem(d))
+          _note(
+            'ФОП на загальній системі сплачує ПДФО і військовий збір з чистого '
+            'доходу — різниці між доходом і документально підтвердженими '
+            'витратами (ПКУ п. 177.2) — і ЄСВ за себе. Платником ПДВ '
+            'реєструється окремо: крок «ПДВ».',
+          ),
         if (system case final s? when s.rates.isEmpty && !s.vatChoice) ...[
           if (s.employeesRefusal case final refusal?) _note('$refusal.'),
           _note(
-            'Ставку групи встановлює місцева рада (ПКУ п. 293.2); її вносять '
-            'у документ «Податковий статус». Платники цієї групи не є '
-            'платниками ПДВ, тож кроку «ПДВ» немає.',
+            'Платники цієї групи не є платниками ПДВ, тож кроку «ПДВ» немає.',
           ),
         ],
         // A ФОП has no accounting policy step, so the profile of activity

@@ -187,6 +187,61 @@ impl Op {
     }
 }
 
+/// A form XObject: a content stream drawn by another one.
+struct DrawnForm<'a>(&'a lopdf::Stream);
+
+/// The form that a `Do` operator draws; `None` if it draws something else (a picture) or its
+/// operand names no form that can be read, so there is no text to collect.
+fn drawn_form<'a>(
+    doc: &'a Document,
+    operands: &[Object],
+    resources: &'a Dictionary,
+) -> Option<DrawnForm<'a>> {
+    // saturate: a Do operator whose first operand is not a name draws no form
+    let name = operands.first()?.as_name().ok()?;
+    // saturate: resources without /XObject have no nested forms
+    let xobjects = resolve(doc, resources.get(b"XObject").ok()?)?;
+    // saturate: an /XObject entry that is not a dictionary, or without the name, has no form to draw
+    let drawn = resolve(doc, xobjects.as_dict().ok()?.get(name).ok()?)?;
+    // saturate: an XObject that is not a stream draws no form
+    let stream = drawn.as_stream().ok()?;
+    // saturate: an XObject without a readable /Subtype is not a form and is skipped
+    let subtype = stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok()?;
+    (subtype == b"Form").then_some(DrawnForm(stream))
+}
+
+impl<'a> DrawnForm<'a> {
+    fn content(&self) -> Vec<u8> {
+        self.0
+            .decompressed_content()
+            .unwrap_or_else(|_| self.0.content.clone())
+    }
+
+    /// Its resources: its own, or those of the page that draws it.
+    fn resources_or(&self, doc: &'a Document, page: &'a Dictionary) -> &'a Dictionary {
+        let own = || {
+            // saturate: a form without /Resources has none of its own
+            let own = self.0.dict.get(b"Resources").ok()?;
+            // saturate: /Resources that is not a dictionary is read as none of its own
+            resolve(doc, own)?.as_dict().ok()
+        };
+        // saturate: a form without its own resources uses those of the page that draws it
+        own().unwrap_or(page)
+    }
+
+    /// Its matrix, or the identity matrix: the form is not transformed.
+    fn matrix(&self, doc: &Document) -> Matrix {
+        let own = || {
+            // saturate: a form without /Matrix is not transformed
+            let m = resolve(doc, self.0.dict.get(b"Matrix").ok()?)?;
+            // saturate: /Matrix that is not an array is read as no matrix
+            matrix_of(m.as_array().ok()?)
+        };
+        // saturate: a form without a readable /Matrix is not transformed
+        own().unwrap_or(IDENTITY)
+    }
+}
+
 fn collect_text(
     doc: &Document,
     content: &[u8],
@@ -198,13 +253,6 @@ fn collect_text(
         return;
     };
     let encodings = font_encodings(doc, resources);
-    let xobjects = resources
-        .get(b"XObject")
-        // saturate: resources without /XObject have no nested forms
-        .ok()
-        .and_then(|x| resolve(doc, x))
-        // saturate: an /XObject entry that is not a dictionary has no nested forms
-        .and_then(|x| x.as_dict().ok());
     let mut current: Option<&Encoding> = None;
     let newline = |out: &mut String| {
         if !out.is_empty() && !out.ends_with('\n') {
@@ -239,40 +287,11 @@ fn collect_text(
                 }
             }
             Some(Op::Draw) if depth < 8 => {
-                // saturate: a Do operator whose first operand is not a name draws no form
-                let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
-                    continue;
-                };
-                let Some(stream) = xobjects
-                    // saturate: a name that is not in /XObject draws no form
-                    .and_then(|x| x.get(name).ok())
-                    .and_then(|o| resolve(doc, o))
-                    // saturate: an XObject that is not a stream draws no form
-                    .and_then(|o| o.as_stream().ok())
-                else {
-                    continue;
-                };
-                // saturate: an XObject without a readable /Subtype is not a form and is skipped
-                if stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok() != Some(b"Form") {
-                    continue;
+                if let Some(form) = drawn_form(doc, &op.operands, resources) {
+                    newline(out);
+                    let resources = form.resources_or(doc, resources);
+                    collect_text(doc, &form.content(), resources, out, depth + 1);
                 }
-                let inner = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
-                let inner_res = stream
-                    .dict
-                    .get(b"Resources")
-                    // saturate: a form without /Resources is read as having no resources
-                    .ok()
-                    .and_then(|r| resolve(doc, r))
-                    // saturate: a form whose /Resources is not a dictionary is read as having no
-                    // resources
-                    .and_then(|r| r.as_dict().ok())
-                    // saturate: a form without its own resources uses those of the page that draws
-                    // it
-                    .unwrap_or(resources);
-                newline(out);
-                collect_text(doc, &inner, inner_res, out, depth + 1);
             }
             // The graphics state and a form too deep move no text.
             Some(Op::Save | Op::Restore | Op::Concat | Op::Draw) | None => {}
@@ -358,8 +377,12 @@ fn mul(m1: &Matrix, m2: &Matrix) -> Matrix {
 }
 
 fn matrix_of(operands: &[Object]) -> Option<Matrix> {
-    let v: Vec<Decimal> = operands.iter().filter_map(number).collect();
-    (v.len() == 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]])
+    // saturate: operands that are not six numbers are not a matrix
+    numbers(operands).try_into().ok()
+}
+
+fn numbers(operands: &[Object]) -> Vec<Decimal> {
+    operands.iter().filter_map(number).collect()
 }
 
 /// Text runs of each page with their positions, to check the layout of a form: lines of
@@ -417,13 +440,6 @@ fn collect_runs(
         return;
     };
     let encodings = font_encodings(doc, resources);
-    let xobjects = resources
-        .get(b"XObject")
-        // saturate: resources without /XObject have no nested forms
-        .ok()
-        .and_then(|x| resolve(doc, x))
-        // saturate: an /XObject entry that is not a dictionary has no nested forms
-        .and_then(|x| x.as_dict().ok());
     let mut stack = Vec::new();
     let mut ctm = ctm;
     let (mut tm, mut tlm) = (IDENTITY, IDENTITY);
@@ -446,17 +462,9 @@ fn collect_runs(
                 }
             }
             Some(Op::Move | Op::MoveLeading) => {
-                let v: Vec<Decimal> = op.operands.iter().filter_map(number).collect();
-                if v.len() == 2 {
-                    let shift = [
-                        Decimal::ONE,
-                        Decimal::ZERO,
-                        Decimal::ZERO,
-                        Decimal::ONE,
-                        v[0],
-                        v[1],
-                    ];
-                    tlm = mul(&shift, &tlm);
+                if let [x, y] = numbers(&op.operands)[..] {
+                    let (one, zero) = (Decimal::ONE, Decimal::ZERO);
+                    tlm = mul(&[one, zero, zero, one, x, y], &tlm);
                     tm = tlm;
                 }
             }
@@ -490,57 +498,11 @@ fn collect_runs(
                 });
             }
             Some(Op::Draw) if depth < 8 => {
-                // saturate: a Do operator whose first operand is not a name draws no form
-                let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
-                    continue;
-                };
-                let Some(stream) = xobjects
-                    // saturate: a name that is not in /XObject draws no form
-                    .and_then(|x| x.get(name).ok())
-                    .and_then(|o| resolve(doc, o))
-                    // saturate: an XObject that is not a stream draws no form
-                    .and_then(|o| o.as_stream().ok())
-                else {
-                    continue;
-                };
-                // saturate: an XObject without a readable /Subtype is not a form and is skipped
-                if stream.dict.get(b"Subtype").and_then(|s| s.as_name()).ok() != Some(b"Form") {
-                    continue;
+                if let Some(form) = drawn_form(doc, &op.operands, resources) {
+                    let resources = form.resources_or(doc, resources);
+                    let ctm = mul(&form.matrix(doc), &ctm);
+                    collect_runs(doc, &form.content(), resources, ctm, out, depth + 1);
                 }
-                let inner = stream
-                    .decompressed_content()
-                    .unwrap_or_else(|_| stream.content.clone());
-                let inner_res = stream
-                    .dict
-                    .get(b"Resources")
-                    // saturate: a form without /Resources is read as having no resources
-                    .ok()
-                    .and_then(|r| resolve(doc, r))
-                    // saturate: a form whose /Resources is not a dictionary is read as having no
-                    // resources
-                    .and_then(|r| r.as_dict().ok())
-                    // saturate: a form without its own resources uses those of the page that draws
-                    // it
-                    .unwrap_or(resources);
-                let form_matrix = stream
-                    .dict
-                    .get(b"Matrix")
-                    // saturate: a form without /Matrix is read as having no matrix
-                    .ok()
-                    .and_then(|m| resolve(doc, m))
-                    // saturate: a form whose /Matrix is not an array is read as having no matrix
-                    .and_then(|m| m.as_array().ok())
-                    .and_then(|m| matrix_of(m))
-                    // saturate: a form without a valid matrix is not transformed (the identity matrix)
-                    .unwrap_or(IDENTITY);
-                collect_runs(
-                    doc,
-                    &inner,
-                    inner_res,
-                    mul(&form_matrix, &ctm),
-                    out,
-                    depth + 1,
-                );
             }
             // Runs are placed by the matrices, so the end of a text object, a line break without an
             // offset and the strings of `'` and `"` move nothing here (the run readers take only

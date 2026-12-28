@@ -6,8 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/format/period_range.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/features/history/audit_journal_page/audit_verify_dialog/audit_verify_dialog.dart';
-import 'package:oblik/features/print/print_actions.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/print/print_actions.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -148,6 +148,26 @@ void main() {
     final app = await pumpApp(tester, rpc, location: AppRoutes.adminAudit);
     expect(app.screen, showsText('Анна Коваль · через ШІ-агента', times: null));
     expect(app.screen, isNot(showsTextContaining('Агент:')));
+  });
+
+  testWidgets('an operation of an external service: «через сервіс» and its '
+      'name', (tester) async {
+    final rpc = _rpc()
+      ..on('audit.operation.list', (_) {
+        final journal = auditPageJson();
+        final first = asJsonMap(asJsonList(journal['items']).first);
+        return {
+          ...journal,
+          'items': [
+            {
+              ...first,
+              'user': {'id': annaId, 'name': 'CRM', 'kind': 'SERVICE'},
+            },
+          ],
+        };
+      });
+    final app = await pumpApp(tester, rpc, location: AppRoutes.adminAudit);
+    expect(app.screen, showsText('через сервіс «CRM»', times: null));
   });
 
   testWidgets('settings show «до/після»', (tester) async {

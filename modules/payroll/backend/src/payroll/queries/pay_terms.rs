@@ -39,8 +39,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::meta::base_date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::Calendar;
 use crate::hr::{VacationHeader, doc_types};
@@ -52,17 +54,17 @@ use crate::payroll::model::norms::SALARY_TERM_DAYS;
 use crate::payroll::reports::stat::arrears::{Category, Lot, lots_at_by};
 
 /// `d`, or the nearest working day before it (ч. 2 ст. 115 КЗпП). This is the one rule of the pay
-/// days (`engine::meta::base_date::working_on_or_before`), used for the demo pay day
+/// days (`module_sdk_ledger::meta::base_date::working_on_or_before`), used for the demo pay day
 /// `DemoDay::PayDay` too.
 fn working_or_before(cal: &Calendar, d: NaiveDate) -> Result<NaiveDate> {
-    engine::meta::base_date::working_on_or_before(d, &mut |day| Ok(cal.is_working_day(day)))
+    base_date::working_on_or_before(d, &mut |day| Ok(cal.is_working_day(day)))
 }
 
 /// `end` of the period plus the days of `payroll.salary_term_days`; a day off moves to the working
 /// day before. If the norm is not in force (before 19.11.2010), it is `end` itself.
 fn after_period(ctx: &dyn PostingReads, cal: &Calendar, end: NaiveDate) -> Result<NaiveDate> {
     let d = match SALARY_TERM_DAYS.on(ctx, end)? {
-        Some(days) => kernel::dates::add_days(end, days.get()),
+        Some(days) => dates::add_days(end, days.get()),
         None => end,
     };
     working_or_before(cal, d)
@@ -191,7 +193,7 @@ pub fn unpaid_on(ctx: &ReadCtx<'_>, org: &Id, on: NaiveDate) -> Result<Vec<DueLo
         };
         out.push(DueLot { lot, term, due });
     }
-    out.sort_by_cached_key(|l| (l.due, engine::catalog::uk_sort_key(&l.lot.name)));
+    out.sort_by_cached_key(|l| (l.due, module_sdk_ledger::catalog::uk_sort_key(&l.lot.name)));
     Ok(out)
 }
 

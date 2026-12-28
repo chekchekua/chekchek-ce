@@ -7,20 +7,20 @@
 //!   for a currency contract `curAmount` in the header gives the currency amount;
 //! * `trade.purchase_receipt` — Дт 92 Кт 631 (632 for a nonresident) + `settlements` (+,
 //!   supplier); for a currency contract `curAmount` in the header gives the currency amount. The
-//!   sub-account is that of the real documents: `engine::settlements::foreign_accounts`
+//!   sub-account is that of the real documents: `module_sdk_ledger::settlements::foreign_accounts`
 //!   (by the counterparty, not the currency);
 //! * catalog `employee` with `rnokpp`.
 //!
-//! The stand-ins declare the capabilities of the real types (`engine::caps`): the module finds
-//! them by capability, not by code.
+//! The stand-ins declare the capabilities of the real types (`module_sdk_ledger::caps`): the module
+//! finds them by capability, not by code.
 #![allow(
     dead_code,
     reason = "shared by the files of this test binary; each uses a part of it"
 )]
 
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, TestFields, amount, date};
 use mod_cash::CashModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, TestFields, amount, date};
 
 pub const ORG_IBAN: &str = "UA933000010000026001000000001";
 pub const SEA_IBAN: &str = "UA733000010000026003000000002";
@@ -40,7 +40,7 @@ fn amount_doc(code: &str, label: &str, plural: &str) -> DocumentTypeMeta {
             FieldMeta::reference("counterparty", "Контрагент", "counterparty")
                 .required()
                 .key()
-                .party(engine::meta::PartyMeta::default().settles()),
+                .party(module_sdk_ledger::meta::PartyMeta::default().settles()),
         )
         .field(
             FieldMeta::reference("contract", "Договір", "contract")
@@ -51,7 +51,7 @@ fn amount_doc(code: &str, label: &str, plural: &str) -> DocumentTypeMeta {
         .field(FieldMeta::amount("curAmount", "Сума у валюті"))
 }
 
-fn total_recalc(_ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+fn total_recalc(_ctx: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
     let a = doc.header.get_amount("amount")?;
     doc.totals.put("total", a);
     Ok(())
@@ -80,8 +80,10 @@ pub fn stubs(m: &mut ModuleBuilder<'_>) {
                 "Реалізація товарів і послуг",
                 "Реалізації",
             )
-            .capability(Cap::Supply(engine::settlements::Side::Customer))
-            .capability(Cap::VatFirstEvent(engine::settlements::Side::Customer))
+            .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Customer))
+            .capability(Cap::VatFirstEvent(
+                module_sdk_ledger::settlements::Side::Customer,
+            ))
             .number_prefix("РН-"),
             |ctx, doc| {
                 let cp = doc.header.req_id("counterparty", "Контрагент")?;
@@ -89,11 +91,15 @@ pub fn stubs(m: &mut ModuleBuilder<'_>) {
                 let a = doc.header.get_amount("amount")?;
                 let cur = doc.header.opt_amount("curAmount")?;
                 let mut set = MovementSet::new();
-                let debt = engine::settlements::Side::Customer
-                    .debt_account(engine::settlements::foreign_accounts(ctx, &cp)?);
+                let debt = module_sdk_ledger::settlements::Side::Customer
+                    .debt_account(module_sdk_ledger::settlements::foreign_accounts(ctx, &cp)?);
                 let e = match cur {
-                    Some(c) => GlEntry::new(debt, "702", a)
-                        .dr_cur(kernel::CurAmount::new(c, kernel::Currency::USD)),
+                    Some(c) => GlEntry::new(debt, "702", a).dr_cur(
+                        module_sdk_ledger::kernel::CurAmount::new(
+                            c,
+                            module_sdk_ledger::kernel::Currency::USD,
+                        ),
+                    ),
                     None => GlEntry::new(debt, "702", a),
                 };
                 set.entry(e.dr_subs([cp, contract]));
@@ -117,8 +123,10 @@ pub fn stubs(m: &mut ModuleBuilder<'_>) {
                 "Надходження товарів і послуг",
                 "Надходження",
             )
-            .capability(Cap::Supply(engine::settlements::Side::Supplier))
-            .capability(Cap::VatFirstEvent(engine::settlements::Side::Supplier))
+            .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Supplier))
+            .capability(Cap::VatFirstEvent(
+                module_sdk_ledger::settlements::Side::Supplier,
+            ))
             .number_prefix("ПН-"),
             |ctx, doc| {
                 let cp = doc.header.req_id("counterparty", "Контрагент")?;
@@ -127,11 +135,15 @@ pub fn stubs(m: &mut ModuleBuilder<'_>) {
                 let cur = doc.header.opt_amount("curAmount")?;
                 let item = ctx.require_catalog_by_code("expense_item", "other")?.id;
                 let mut set = MovementSet::new();
-                let debt = engine::settlements::Side::Supplier
-                    .debt_account(engine::settlements::foreign_accounts(ctx, &cp)?);
+                let debt = module_sdk_ledger::settlements::Side::Supplier
+                    .debt_account(module_sdk_ledger::settlements::foreign_accounts(ctx, &cp)?);
                 let e = match cur {
-                    Some(c) => GlEntry::new("92", debt, a)
-                        .cr_cur(kernel::CurAmount::new(c, kernel::Currency::USD)),
+                    Some(c) => GlEntry::new("92", debt, a).cr_cur(
+                        module_sdk_ledger::kernel::CurAmount::new(
+                            c,
+                            module_sdk_ledger::kernel::Currency::USD,
+                        ),
+                    ),
                     None => GlEntry::new("92", debt, a),
                 };
                 set.entry(e.dr_subs([item]).cr_subs([cp, contract]));
@@ -160,7 +172,7 @@ pub fn app() -> TestApp {
 /// The app with the print module (print forms tests).
 pub fn print_app() -> TestApp {
     TestApp::builder()
-        .platform(print::PrintModule)
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(CashModule)
         .configure(stubs)
         .build()
@@ -360,7 +372,7 @@ impl Fx {
         doc_type: &str,
         on: &str,
         header: Value,
-    ) -> engine::testing::RpcError {
+    ) -> module_sdk_ledger::testing::RpcError {
         let doc = self.money(doc_type, on, header);
         self.t.err("doc.save", json!({"doc": doc, "post": true}))
     }

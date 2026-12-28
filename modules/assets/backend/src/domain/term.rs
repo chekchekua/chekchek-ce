@@ -4,7 +4,7 @@
 //! minimum in years, or a count of months of use taken for a calendar month, is a compile error: a
 //! minimum in years becomes months only through [`Months::of_years`].
 //!
-//! This is the `kernel` type ([`kernel::Months`]): the same count of months also serves the length
-//! of service and the terms of payroll.
+//! This is the `kernel` type ([`module_sdk_ledger::kernel::Months`]): the same count of months also
+//! serves the length of service and the terms of payroll.
 
-pub use kernel::Months;
+pub use module_sdk_ledger::kernel::Months;

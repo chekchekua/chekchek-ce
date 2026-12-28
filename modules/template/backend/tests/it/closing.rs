@@ -2,11 +2,11 @@
 //! values left at a place closed by then, runs after the core's checks (the module gives it no
 //! number) and does not stop the closing.
 
-use engine::closing::StepKind;
-use engine::notice::NoticeCatalog;
-use engine::prelude::*;
 use mod_template::closing::ClosedPlacesStep;
 use mod_template::rules::notices::TemplateNotice;
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{receipt, world};

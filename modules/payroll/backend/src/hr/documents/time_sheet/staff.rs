@@ -6,12 +6,13 @@
 //! the schedule of the month and the division; its response names whom it added and whom it
 //! removed, and why, instead of changing the timesheet silently.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::time_sheet::cells::read_cells;
 use crate::hr::documents::time_sheet::{T_ROWS, TimesheetHeader, TimesheetRow};
+use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::Timeline;
 
 /// The timesheet's employees in document order: its rows, then those that have only cells.
@@ -65,7 +66,7 @@ fn name_of(ctx: &ReadCtx<'_>, id: &Id) -> Result<String> {
 /// civil-law contractor, not employed in the month, of another division.
 fn reason(ctx: &ReadCtx<'_>, doc: &Document, id: &Id) -> Result<String> {
     let h = TimesheetHeader::F;
-    let Some(emp) = super::cells::employee_opt(ctx, id)? else {
+    let Some(emp) = Employee::load_opt(ctx, id)? else {
         return Ok("працівника не знайдено".into());
     };
     if emp.employment.is_contractor() {
@@ -109,6 +110,7 @@ pub fn fill_summary(
             reason: reason(ctx, before, id)?,
         });
     }
+
     // Collects the employees added by hand for whom the schedule of the header has no place.
     let mut kept = Vec::new();
     if let Some(p) = filled.header.read(TimesheetHeader::F.period)? {
@@ -150,6 +152,7 @@ pub fn fill_summary(
             .collect();
         message.push_str(&format!("; лишено доданих вручну: {}", who.join("; ")));
     }
+
     Ok(FillSummary {
         added,
         removed,

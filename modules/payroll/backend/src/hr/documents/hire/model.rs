@@ -3,9 +3,9 @@
 //! form, and of the field identifiers (`HireHeader::F.start_date`).
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{DocFields, Ref};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Ref};
 
 use super::Hire;
 use crate::hr::documents::common::{SCHEDULE_HINT, TermsFields};
@@ -13,7 +13,7 @@ use crate::hr::model::catalogs::employee::ContractKind;
 use crate::hr::model::catalogs::work_schedule::WorkSchedule;
 use crate::hr::model::choice::{NOT_EMPLOYED_ON, by_field, works_on};
 
-engine::typed_document!(Hire => header = HireHeader);
+module_sdk_ledger::typed_document!(Hire => header = HireHeader);
 
 /// The hint of «Випробування, місяців» (ст. 26, 27 КЗпП).
 const PROBATION_HINT: &str = "0 — без випробування; до 3 місяців, за погодженням з профспілкою — до 6, для робітників — до 1 (ст. 27 КЗпП). Не встановлюється (ст. 26 КЗпП): особам до 18 років, молодим робітникам і спеціалістам після закінчення закладів освіти, звільненим у запас, особам з інвалідністю за направленням, обраним на посаду, переможцям конкурсу, після стажування, вагітним, одиноким матерям дитини до 14 років або дитини з інвалідністю, за строковим договором до 12 місяців, на тимчасові та сезонні роботи, ВПО, при прийнятті в іншу місцевість і переведенні з іншого підприємства";
@@ -74,6 +74,13 @@ pub struct HireHeader {
     )]
     pub new_workplace_date: Option<NaiveDate>,
     #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ-підстава: заява працівника, трудовий договір (контракт), наприклад: заява від 01.10.2026. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
+    pub basis: Option<String>,
+    #[field(
         label = "Дата перевірки ВОД",
         hint = "Е-ВОД, сформований не раніше ніж за 72 години до дня прийняття (п. 34 Порядку № 1487 у ред. постанови № 812)",
         facet = "Кадрові відомості"
@@ -97,7 +104,7 @@ impl HireHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {
@@ -118,6 +125,7 @@ mod tests {
                 "probationEnd",
                 "replacesEmployee",
                 "newWorkplaceDate",
+                "basis",
                 "vodCheckedDate",
                 "laborBookRequested",
             ]

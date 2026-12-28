@@ -3,12 +3,13 @@
 //! with their element of operating costs, and the dated limits of the norm of transport work (МР
 //! п. 1.3, from 17.11.2023).
 
-use engine::acc::{self, ChartAccount};
-use engine::app::Seed;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, Predefined};
-use engine::kinds::{Division, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::app::Seed;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, Predefined};
+use module_sdk_ledger::kinds::{Division, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldEnum;
+use module_sdk_ledger::typed::{FieldSet, Kind};
+use module_sdk_ledger::{acc, acc::ChartAccount};
 
 use crate::model::catalogs::fuel_coefficient_kind;
 use crate::model::norms::HwLimit;
@@ -17,7 +18,8 @@ use crate::model::{FUEL_EXPENSE, OVER_NORM_EXPENSE};
 /// A class 8 account an expense item names as its element of operating costs (`costElement`: 80–84,
 /// the accounts of the chart with the subconto «стаття витрат», «підрозділ»). A seeded item of the
 /// module always names it: if it were left blank, an expense posted with the item that bypasses the
-/// stocks (Кт 372, 631) would go to 84 «Інші операційні витрати» (`engine::costs::cost_element`).
+/// stocks (Кт 372, 631) would go to 84 «Інші операційні витрати»
+/// (`module_sdk_ledger::costs::cost_element`).
 type ElementAccount = ChartAccount<(Option<ExpenseItem>, Option<Division>)>;
 
 /// A seeded expense item of the module: its code, name, expense account, kind and element.
@@ -76,7 +78,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         fuel_coefficient_kind::CATALOG,
         crate::domain::coefficients::CoefficientCode::ALL
             .iter()
-            .map(|c| engine::typed::FieldEnum::code(*c)),
+            .map(|c| FieldEnum::code(*c)),
     );
     m.seed(Seed::run(
         "fuel.coefficient_kinds_v1",
@@ -88,7 +90,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     );
     m.seed(Seed::run("fuel.expense_items_v1", |ctx| {
         for s in seeded() {
-            engine::seeding::ensure_catalog_item(
+            module_sdk_ledger::seeding::ensure_catalog_item(
                 ctx,
                 ExpenseItem::CODE,
                 s.item.code(),
@@ -102,13 +104,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.norms(&HwLimit::DEFS);
     m.norms(&crate::model::norms::BOUND_DEFS);
     // Their built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/fuel.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/fuel.yaml"));
 }
 
 #[cfg(test)]
 mod tests {
-    use engine::Chart;
-    use engine::accounts::chart_291;
+    use module_sdk_ledger::Chart;
+    use module_sdk_ledger::accounts::chart_291;
 
     use super::*;
 
@@ -128,14 +130,14 @@ mod tests {
         }
         // The fuel is a material cost (НП(С)БО 16 п. 22), whatever account its expense entry
         // credits.
-        let fuel = engine::costs::class8_account(&chart, "92", "372", Some("803"));
+        let fuel = module_sdk_ledger::costs::class8_account(&chart, "92", "372", Some("803"));
         assert_eq!(fuel.code(), "803");
         // The tax liability of the conditional supply on the item above the norm is no material.
-        let vat = engine::costs::class8_account(&chart, "949", "641", Some("84"));
+        let vat = module_sdk_ledger::costs::class8_account(&chart, "949", "641", Some("84"));
         assert_eq!(vat.code(), "84");
         // The fuel above the norm itself goes to 803 by the resource.
         assert_eq!(
-            engine::costs::class8_account(&chart, "949", "203", Some("84")).code(),
+            module_sdk_ledger::costs::class8_account(&chart, "949", "203", Some("84")).code(),
             "803"
         );
     }

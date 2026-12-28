@@ -15,11 +15,11 @@
 //! One typed structure, [`FuelPolicy`], defines the options: the fields of the policy form, the
 //! keys of the section and what the module reads; the values are enums of codes.
 
-use engine::acc;
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
 
 use crate::domain::norms::NormPrecision;
 
@@ -54,7 +54,7 @@ pub enum OverNormAccount {
 
 impl OverNormAccount {
     /// The account of the chart.
-    pub fn account(self) -> engine::typed::Account {
+    pub fn account(self) -> module_sdk_ledger::typed::Account {
         match self {
             OverNormAccount::OtherExpenses => acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
             OverNormAccount::Shortages => acc::SHORTAGES_AND_SPOILAGE.account(),
@@ -116,7 +116,7 @@ impl FuelPolicy {
     /// rejects, so such a section read from the books (written around `policy.set`) is an error
     /// with the paths `policy.fuel.<key>`, not a reason to take the defaults: a waybill is not
     /// posted with options that the accountant did not choose.
-    pub fn of(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Self> {
+    pub fn of(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, date: Date) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 }
@@ -129,8 +129,9 @@ pub const SECTION_LABEL: &str = "Транспорт і ПММ";
 /// inventories gets it as «не застосовується» (fuel is a part of the section «Склад»).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.policy(Policy::section(
-        PolicyOrderSection::new(POLICY_KEY, 11, SECTION_LABEL)
-            .applies(Visibility::flag(engine::ProfileFlag::HasInventory)),
+        PolicyOrderSection::new(POLICY_KEY, 11, SECTION_LABEL).applies(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::HasInventory,
+        )),
     ));
     m.policy(Policy::typed::<FuelPolicy>(clauses));
 }
@@ -163,7 +164,7 @@ pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     /// The section as the database keeps it: the values of the options by their fields, including a
     /// retired or a damaged value.
@@ -211,7 +212,7 @@ mod tests {
             (p.norm_decimals, p.over_norm_account.account()),
             (
                 NormPrecision::Thousandths,
-                engine::acc::SHORTAGES_AND_SPOILAGE.account()
+                module_sdk_ledger::acc::SHORTAGES_AND_SPOILAGE.account()
             )
         );
         let e = FuelPolicy::from_policy(&policy(stored(&[(

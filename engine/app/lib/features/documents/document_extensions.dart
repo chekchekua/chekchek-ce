@@ -108,7 +108,7 @@ class DocumentExtension {
 
 /// What every module adds to the form of one document type, merged
 /// ([DocumentExtensions.merge]) in the order of the additions: the order of the
-/// modules in `lib/modules.dart`, with the additions for every type before
+/// modules in `edition/client/lib/modules.dart`, with the additions for every type before
 /// those for the type (`documentExtensionsOf`, `document_slots.dart`).
 final class DocumentExtensions {
   /// The additions in [all], in their order.

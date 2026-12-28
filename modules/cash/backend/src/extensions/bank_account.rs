@@ -4,10 +4,10 @@
 //! ([`crate::domain::client_bank::CsvColumn`]); if it is blank, every column goes in the default
 //! order.
 
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::BankAccount;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables, TypedRow};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::kinds::BankAccount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables, TypedRow};
 
 use crate::domain::client_bank::parse_template;
 
@@ -41,7 +41,7 @@ impl Extension for ExportOnBankAccount {
 
     /// The template names known columns only (on saving the card).
     fn check(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

@@ -4,9 +4,9 @@
 
 Будову цього крейта варто брати за зразок для нового модуля: `lib.rs` лише реєструє, кожна тека має свою `register(m: &mut ModuleBuilder<'_>)`, а все про один тип — це один ланцюжок викликів на його дескрипторі.
 
-- **Залежить від:** `engine`, `kernel`, `print`, `regforms`; від інших модулів — ні.
-- **Точки розширення:** потребує `engine::stock::CostingProvider` (надає `mod-inventory`); надає `OverheadDistributor`, `ProductMaterials`, `WipCount`.
-- **Довідка:** `engine/docs/help/06-production.md`.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
+- **Точки розширення:** потребує `module_sdk_ledger::stock::CostingProvider` (надає `mod-inventory`); надає `OverheadDistributor`, `ProductMaterials`, `WipCount`.
+- **Довідка:** `modules/production/docs/help/06-production.md`.
 
 ## Що реєструє
 
@@ -52,4 +52,4 @@ templates/         шаблони Typst друкованих форм
 
 ## Тести
 
-`cargo test -p mod-production`: unit-тести чистих розрахунків і порядку кроків закриття в `src/` та інтеграційні тести в `tests/it/` — розділ меню, порт `OverheadDistributor` і правила документів. Порт `CostingProvider` вони заміняють підставним постачальником.
+`cargo test -p mod-production`: unit-тести чистих розрахунків і порядку кроків закриття в `src/` та інтеграційні тести в `tests/it/`: проведення документів (`documents.rs`), кроки закриття (`closing.rs`; числа пораховано вручну), розділ меню, порт `OverheadDistributor` і правила документів. Порт `CostingProvider` вони заміняють підставним постачальником.

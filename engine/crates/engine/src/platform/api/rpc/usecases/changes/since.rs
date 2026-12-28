@@ -106,6 +106,7 @@ fn visible(ctx: &dyn crate::InteractiveReads, changes: Vec<FeedChange>) -> Resul
                 | AuditEntity::Period
                 | AuditEntity::Closing
                 | AuditEntity::User
+                | AuditEntity::Service
                 | AuditEntity::Role
                 | AuditEntity::Access
                 | AuditEntity::Base

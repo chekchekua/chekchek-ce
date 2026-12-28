@@ -3,7 +3,7 @@
 
 Введення, амортизація, вибуття
 
-[← Зміст](README.md). Методів: 5; типів документів: 10; звітів: 4. Для агента те саме дає `api.module {code: "assets"}`.
+[← Зміст](README.md). Методів: 6; типів документів: 13; звітів: 4. Для агента те саме дає `api.module {code: "assets"}`.
 
 ## Типи документів
 
@@ -18,7 +18,10 @@
 | `doc:assets.improvement` | Поліпшення (модернізація) необоротних активів | так |  |
 | `doc:assets.held_for_sale_valuation` | Оцінка утримуваних для продажу | так |  |
 | `doc:assets.state_change` | Зміна стану необоротного активу | так |  |
+| `doc:assets.transfer` | Переміщення необоротних активів | так |  |
 | `doc:assets.untaxed_use` | Використання необоротних активів у неоподатковуваних операціях | так |  |
+| `doc:assets.count` | Інвентаризація необоротних активів | ні | `assets.count.fill` |
+| `doc:assets.surplus` | Оприбуткування лишків необоротних активів | так |  |
 
 ## Звіти
 
@@ -32,6 +35,7 @@
 ## Методи
 
 - [`assets.card.get`](#assetscardget) — Стан необоротного активу на дату: вартість, знос, податкові дані
+- [`assets.count.fill`](#assetscountfill) — Рядки інвентаризації необоротних активів за даними обліку, без запису
 - [`assets.depreciation.preview`](#assetsdepreciationpreview) — Попередній розрахунок амортизації за місяць без запису
 - [`assets.depreciationSchedule.get`](#assetsdepreciationscheduleget) — Плановий графік амортизації (бухгалтерський і податковий облік)
 - [`assets.taxBase.list`](#assetstaxbaselist) — Балансова вартість і податкова база необоротних активів на дату (тимчасові різниці НП(С)БО 17)
@@ -64,6 +68,31 @@
 → {"asset":"$laptop","asset$":"Ноутбук бухгалтера","inventoryNumber":"0001","status":"IN_USE","status$":"В експлуатації","commissionedOn":"2026-01-20","commissionedBy":"$commissioning","heldForSaleOn":null,"heldForSaleBy":null,"disposedOn":null,"disposedBy":null,"account":"104","depreciationAccount":"131","expenseAccount":"92","oneOff":false,"taxOneOff":false,"division":null,"estimates":true,"method":"STRAIGHT_LINE","method$":"Прямолінійний","usefulLife":36,"monthsUsed":2,"residualValue":"0.00","cost":"36000.00","accumulated":"2000.00","bookValue":"34000.00","heldForSale":"0.00","capitalInvestme…
 ```
 
+### assets.count.fill
+
+Рядки інвентаризації необоротних активів за даними обліку, без запису
+
+> Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `assets.count`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `doc` | `DocumentInput` | так | Документ | `["required",{"nested_object":{"id":"uuid","type":["required","string"],"org":["r…` |
+
+Результат: `Document`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+
+Приклад (Сценарій «Річна інвентаризація необоротних активів: опис за відповідальною особою, нестача ноутбука списана «на підставі» з ПЗ 6 000,00, лишок у звіряльній відомості», крок 10):
+
+```json
+{"doc":{"type":"assets.count","org":"$org","date":"2026-12-01","header":{"responsible":"$koval"},"tables":{"assets":[]}}}
+→ {"id":"$id4","type":"assets.count","org":"$org","number":"","date":"2026-12-01","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"responsible":"$koval","responsible$":"Коваль Ірина Петрівна","responsible$role":"MATERIALLY_RESPONSIBLE","responsible$role$":"Матеріально відповідальна особа"},"tables":{"assets":[{"asset":"$monitor","checkResult":"PRESENT","cost":"24000.00","accumulated":"2000.00","residual":"22000.00","asset$":"Монітор","checkResult$":"Є в наявності"},{"asset":"$laptop","checkResult":"PRESENT","cost":"32000.00","accumulated":"2000.00"…
+```
+
 ### assets.depreciation.preview
 
 Попередній розрахунок амортизації за місяць без запису
@@ -94,7 +123,7 @@
 
 Помилки з випадків:
 
-- `1004` «Організацію не знайдено» — Сценарій «Попередній перегляд амортизації нічого не записує; закриття нараховує ті самі суми з підсумком «Нараховано … 2 об'єкти»», крок 8
+- `1004` «Організацію не знайдено» — Сценарій «Попередній перегляд амортизації нічого не записує; закриття нараховує ті самі суми з підсумком «Нараховано … 2 об'єкти»», крок 9
 - `1001` «Не заповнено поле «Місяць»» — Сценарій «Параметри методів модулів — місяць, рік, перелік, список, булеві», крок 9
 
 ### assets.depreciationSchedule.get
@@ -167,7 +196,7 @@
 | `to` | `Date` | так | Кінець періоду | `["required","date"]` |
 
 Результат: об'єкт.
- Поля: `accountingDepreciation`, `taxDepreciation`, `disposedBookValue`, `disposedTaxBookValue`, `increase`, `decrease`, `net`, `rows`.
+ Поля: `accountingDepreciation`, `taxDepreciation`, `disposedBookValue`, `disposedTaxBookValue`, `nonProductionBookValue`, `nonProductionSoldCost`, `returnedAccelerated`, `returnedRegular`, `increase`, `decrease`, `net`, `rows`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -178,6 +207,6 @@
 
 ```json
 {"org":"$org","from":"2026-02-01","to":"2026-03-31"}
-→ {"accountingDepreciation":"2000.00","taxDepreciation":"2000.00","disposedBookValue":"0.00","disposedTaxBookValue":"0.00","increase":"2000.00","decrease":"2000.00","net":"0.00","rows":[{"asset":"$laptop","accountingDepreciation":"2000.00","taxDepreciation":"2000.00","disposedBookValue":"0.00","disposedTaxBookValue":"0.00","asset$":"Ноутбук бухгалтера"}]}
+→ {"accountingDepreciation":"2000.00","taxDepreciation":"2000.00","disposedBookValue":"0.00","disposedTaxBookValue":"0.00","nonProductionBookValue":"0.00","nonProductionSoldCost":"0.00","returnedAccelerated":"0.00","returnedRegular":"0.00","increase":"2000.00","decrease":"2000.00","net":"0.00","rows":[{"asset":"$laptop","accountingDepreciation":"2000.00","taxDepreciation":"2000.00","disposedBookValue":"0.00","disposedTaxBookValue":"0.00","nonProductionBookValue":"0.00","nonProductionSoldCost":"0.00","returnedAccelerated":"0.00","returnedRegular":"0.00","acceleratedDepreciation":"0.00","asset$":"…
 ```
 

@@ -9,9 +9,11 @@
 //! The set is computed once per check and date ([`CheckCtx::shared`]) and read by every rule.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level};
-use engine::{Outcome, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level,
+};
+use module_sdk_ledger::{Outcome, RuleMeta};
 use serde::{Deserialize, Serialize};
 
 use super::{Dates, REPORTING, RNP1, SINCE, reporting_dates, strict};
@@ -61,7 +63,7 @@ pub struct SetDiagnostic {
     #[serde(default)]
     pub fix: Option<String>,
     #[serde(default)]
-    pub link: Option<engine::closing::Link>,
+    pub link: Option<module_sdk_ledger::closing::Link>,
 }
 
 impl SetDiagnostic {
@@ -99,7 +101,7 @@ fn evaluated(ctx: &CheckCtx<'_>, org: &Id, date: NaiveDate, strict: bool) -> Res
             p?
         } else {
             // Without an edition of the forms for the year, the statements are not computed.
-            match engine::unless_refused(p)? {
+            match module_sdk_ledger::unless_refused(p)? {
                 Some(p) => p,
                 None => return value_of(&EvaluatedSet::default()),
             }
@@ -223,7 +225,7 @@ impl Invariant for PackageRule {
     ) -> Result<()> {
         for date in reporting_dates(ctx, org, area, Dates::Approved)? {
             let set = evaluated(ctx, org, date, strict(area))?;
-            out.extend(self.findings(org, date, &set));
+            out.extend(self.findings(org, date, &set)?);
         }
         Ok(())
     }
@@ -231,19 +233,17 @@ impl Invariant for PackageRule {
 
 impl PackageRule {
     /// The rule's findings in the set of statements for `date` (`evaluated`).
-    pub fn findings(&self, org: &Id, date: NaiveDate, set: &EvaluatedSet) -> Vec<Finding> {
+    pub fn findings(&self, org: &Id, date: NaiveDate, set: &EvaluatedSet) -> Result<Vec<Finding>> {
         let severity = self.severity();
         let others = if self.rest { claimed() } else { Vec::new() };
-        let link = |date: NaiveDate| Link::Report {
+        let link = Link::Report {
             code: self.report.into(),
             params: value_of(&LinkParams {
                 org,
                 date,
                 from: Period::of(date).year_start().first_day(),
                 to: date,
-            })
-            // saturate: a key made of plain fields always serializes
-            .unwrap_or_default(),
+            })?,
         };
         let mut out = Vec::new();
         for c in &set.controls {
@@ -251,13 +251,12 @@ impl PackageRule {
             if c.ok || !self.controls.contains(&id) || c.severity != severity {
                 continue;
             }
-            // saturate: a key made of plain fields always serializes
-            let key = value_of(&ControlKey { date, control: id }).unwrap_or_default();
+            let key = value_of(&ControlKey { date, control: id })?;
             out.push(
                 Finding::new(c.message.as_str())
                     .key(key.clone())
                     .at(date)
-                    .link(link(date))
+                    .link(link.clone())
                     .details(key),
             );
         }
@@ -280,19 +279,14 @@ impl PackageRule {
                 form: d.form.as_deref(),
             };
             let mut f = Finding::new(d.message.clone())
-                .key(
-                    value_of(&DiagnosticKey {
-                        details: details(),
-                        n,
-                    })
-                    // saturate: a key made of plain fields always serializes
-                    .unwrap_or_default(),
-                )
+                .key(value_of(&DiagnosticKey {
+                    details: details(),
+                    n,
+                })?)
                 .at(date)
-                // saturate: a key made of plain fields always serializes
-                .link(d.link.clone().unwrap_or_else(|| link(date)))
-                // saturate: details of plain fields always serialize
-                .details(value_of(&details()).unwrap_or_default());
+                // saturate: a diagnostic without a link of its own leads to the report of the rule
+                .link(d.link.clone().unwrap_or_else(|| link.clone()))
+                .details(value_of(&details())?);
             if let Some(cause) = &d.cause {
                 f = f.cause(cause.clone());
             }
@@ -301,7 +295,7 @@ impl PackageRule {
             }
             out.push(f);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -313,7 +307,7 @@ fn np1(article: &str) -> Basis {
 /// cases that prove it; the warnings name the cases where they appear.
 fn blocking(m: RuleMeta) -> RuleMeta {
     m.outcome(Outcome::Business)
-        .legal_paths(&[engine::closing::MONTH_CLOSING])
+        .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
         .violation_test(UNIT_CASE)
 }
 
@@ -470,6 +464,7 @@ pub const RULES: &[PackageRule] = &[
         controls: &[],
         diagnostics: &[
             "statements.comparatives_differ_from_ledger",
+            "statements.comparatives_total_mismatch",
             "statements.comparatives_changed",
             "statements.comparative_changed_after_filing",
         ],
@@ -548,7 +543,7 @@ mod tests {
         let diag = |severity: Severity, code: &str, text: &str| {
             SetDiagnostic::of(
                 Some("1".into()),
-                &engine::testing::diagnostic(severity, code, text),
+                &module_sdk_ledger::testing::diagnostic(severity, code, text),
             )
         };
         let control = |id: &str, ok: bool, severity: ControlSeverity, message: &str| SetControl {
@@ -635,6 +630,7 @@ mod tests {
         let texts = |code: &str| -> Vec<String> {
             rule(code)
                 .findings(&org, date, &set)
+                .unwrap()
                 .into_iter()
                 .map(|f| f.message)
                 .collect()

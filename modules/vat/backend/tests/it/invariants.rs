@@ -1,7 +1,7 @@
 //! Property tests over random sequences of sales, payments, returns and refunds of one contract:
 //! after `vat.taxInvoice.generate` with posting
 //! * issued invoices − adjustments = the first-event cover `max(0, S, P)` of
-//!   `engine::vat::cover` (a return of paid goods lowers it at once);
+//!   `module_sdk_ledger::vat::cover` (a return of paid goods lowers it at once);
 //! * the control report shows no differences (first event, adjustments, balance of 643);
 //! * 641 holds exactly the VAT of the issued tax invoices while the decreasing adjustments wait
 //!   for the buyer, and the VAT of all issued documents once the buyer registered them;
@@ -10,7 +10,7 @@
 use crate::common;
 
 use common::{World, amt};
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -18,7 +18,7 @@ enum Op {
     /// Sale of up to two rows `(qty, price with VAT in kopecks)` (Цукор, Кава; 20%).
     Sale(u32, i64, Option<(u32, i64)>),
     Pay(i64),
-    /// Return of a share (‰) of the net shipments.
+    /// Return of a share (‰) of the net shipments of each of the goods.
     Return(u32),
     /// Refund of a share (‰) of the net payments.
     Refund(u32),
@@ -41,11 +41,12 @@ fn kop(v: i64) -> String {
 fn run(ops: &[Op]) -> std::result::Result<(), TestCaseError> {
     let mut w = World::on("2026-04-01");
     let (sugar, coffee) = (w.sugar, w.coffee);
-    let mut shipped = Amount::ZERO;
+    // The net shipments of the goods, sugar and coffee: no more of one comes back than was sold.
+    let mut shipped = [Amount::ZERO; 2];
     let mut paid = Amount::ZERO;
     // The first-event oracle: a return of paid goods lowers the cover at once; the money is the
     // seller's debt, and refunding it gives nothing (п. 192.1 ПКУ).
-    let mut first = engine::vat::cover::Cover::default();
+    let mut first = module_sdk_ledger::vat::cover::Cover::default();
     let mut cover = Amount::ZERO;
     for (i, op) in ops.iter().enumerate() {
         let day = format!("2026-03-{:02}", i + 1);
@@ -53,11 +54,13 @@ fn run(ops: &[Op]) -> std::result::Result<(), TestCaseError> {
             Op::Sale(q, p, second) => {
                 let mut rows = vec![(sugar, q.to_string(), kop(*p))];
                 let mut gross = Amount::from_scaled(*p).mul_dec(Decimal::from(*q));
+                shipped[0] += gross;
                 if let Some((q2, p2)) = second {
                     rows.push((coffee, q2.to_string(), kop(*p2)));
-                    gross += Amount::from_scaled(*p2).mul_dec(Decimal::from(*q2));
+                    let of_second = Amount::from_scaled(*p2).mul_dec(Decimal::from(*q2));
+                    shipped[1] += of_second;
+                    gross += of_second;
                 }
-                shipped += gross;
                 first.ship(gross);
                 let rows: Vec<(Id, &str, &str)> = rows
                     .iter()
@@ -71,13 +74,25 @@ fn run(ops: &[Op]) -> std::result::Result<(), TestCaseError> {
                 w.pay(&day, &kop(*v));
             }
             Op::Return(share) => {
-                let gross = shipped.mul_dec(Decimal::new(i64::from(*share), 3));
+                let share = Decimal::new(i64::from(*share), 3);
+                let mut back = Vec::new();
+                for (item, held) in [sugar, coffee].into_iter().zip(&mut shipped) {
+                    let of_item = held.mul_dec(share);
+                    if of_item.is_positive() {
+                        *held -= of_item;
+                        back.push((item, of_item));
+                    }
+                }
+                let gross: Amount = back.iter().map(|(_, of_item)| *of_item).sum();
                 if gross.is_positive() {
-                    shipped -= gross;
                     // The money freed is at most the goods returned.
                     let freed = first.give_back(gross, false);
                     assert!(!freed.is_negative() && freed <= gross, "{freed} of {gross}");
-                    w.return_goods(&day, &[(sugar, "1", &gross.to_string())]);
+                    let prices: Vec<(Id, String)> =
+                        back.iter().map(|(i, g)| (*i, g.to_string())).collect();
+                    let rows: Vec<(Id, &str, &str)> =
+                        prices.iter().map(|(i, p)| (*i, "1", p.as_str())).collect();
+                    w.return_goods(&day, &rows);
                 }
             }
             Op::Refund(share) => {
@@ -110,7 +125,20 @@ fn run(ops: &[Op]) -> std::result::Result<(), TestCaseError> {
             adjustments.push(d["id"].clone());
         }
     }
-    prop_assert!(r["skipped"].as_array().unwrap().is_empty(), "{}", r);
+    // The invoice of an advance states the goods of the nearest sale. When two goods were sold, it may
+    // not have enough of the one that comes back: what no invoice holds is named, not lost.
+    let skipped = r["skipped"].as_array().unwrap();
+    let advances = ops.iter().any(|op| matches!(op, Op::Pay(_)));
+    let two_goods = ops.iter().any(|op| matches!(op, Op::Sale(_, _, Some(_))));
+    if advances && two_goods && !skipped.is_empty() {
+        for s in skipped {
+            let reason = s["reason"].as_str().unwrap();
+            prop_assert!(reason.contains("виправте її рядки"), "{}", reason);
+        }
+        prop_assert!(invoices > cover, "{} {}", invoices, cover);
+        return Ok(());
+    }
+    prop_assert!(skipped.is_empty(), "{}", r);
     prop_assert_eq!(invoices, cover);
     let check_controls = |w: &mut World| -> std::result::Result<(), TestCaseError> {
         let rep = w.t.report(

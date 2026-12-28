@@ -3,6 +3,7 @@
 
 pub mod fop_budget_settlements;
 pub mod fop_declaration_preview;
+pub mod fop_goods_stock;
 pub mod fop_income_book;
 pub mod fop_income_expense_book;
 pub mod fop_limit_monitor;
@@ -11,17 +12,20 @@ pub mod params;
 
 pub use fop_budget_settlements::BudgetSettlements;
 pub use fop_declaration_preview::DeclarationPreview;
+pub use fop_goods_stock::GoodsStock;
 pub use fop_income_book::IncomeBook;
 pub use fop_income_expense_book::IncomeExpenseBook;
 pub use fop_limit_monitor::LimitMonitor;
 pub use fop_tax_calendar::TaxCalendar;
 
-use engine::app::{ItemRef, Menu};
-use engine::core_catalogs::OrganizationData;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, ReportRowValues};
-use kernel::Year;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::PartyCode;
+use module_sdk_ledger::typed::{FieldSet, Kind, ReportRowValues};
 
 use crate::model::status::Timeline;
 use params::YearParams;
@@ -33,6 +37,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     for p in fop_income_expense_book::placements() {
         m.menu(Menu::place(ItemRef::report("fop.income_expense_book"), p));
     }
+    fop_goods_stock::register(m);
     m.report(LimitMonitor);
     for p in fop_limit_monitor::placements() {
         m.menu(Menu::place(ItemRef::report(LimitMonitor::CODE), p));
@@ -54,8 +59,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// A report's organization and year: the year must be 2000–2100, otherwise «Вкажіть рік» (for a
 /// blank year too).
 fn read_year(params: &Value) -> Result<(Id, Year)> {
-    let p = engine::report::params_object(params)?;
-    let org = engine::report::Params(&p).org()?;
+    let p = module_sdk_ledger::report::params_object(params)?;
+    let org = module_sdk_ledger::report::Params(&p).org()?;
     let draft = YearParams::read_draft(&p).strict()?;
     Ok((org, year_of(draft.year)?))
 }
@@ -79,11 +84,11 @@ fn typed_row<R: ReportRowValues>(level: u32, row: &R) -> ReportRow {
 }
 
 /// The parameters of the core's «Картка рахунку» for a tax's account (from its card, read by the
-/// one reader `engine::core_catalogs::settlement_of`), with the tax as the first subconto (the
-/// drill-down of the payer's taxes).
-fn account_card_params(tax: &engine::core_catalogs::TaxSettlement) -> Value {
-    use engine::accounting::reports::AccountCardParams;
-    use engine::typed::{SubcontoValue, TypedRow};
+/// one reader `module_sdk_ledger::core_catalogs::settlement_of`), with the tax as the first
+/// subconto (the drill-down of the payer's taxes).
+fn account_card_params(tax: &module_sdk_ledger::core_catalogs::TaxSettlement) -> Value {
+    use module_sdk_ledger::report::AccountCardParams;
+    use module_sdk_ledger::typed::{SubcontoValue, TypedRow};
     let mut row = Row::new();
     row.write(AccountCardParams::F.account, tax.side().account().clone());
     row.write(AccountCardParams::F.sub1, SubcontoValue::Ref(tax.id()));
@@ -125,15 +130,11 @@ fn payer_line(ctx: &ReadCtx<'_>, org: &Id, t: &Timeline, year: Year) -> Result<S
     // saturate: a blank text field of a draft prints blank, to be filled in by hand
     let edrpou = data.edrpou.unwrap_or_default();
     // The caption of the code depends on the kind of the card: a ФОП has no ЄДРПОУ.
-    let code_label = engine::print::PartyCode::of_organization(
-        engine::core_catalogs::OrgKind::of(&item)?,
-        &edrpou,
-    )
-    .label();
+    let code_label = PartyCode::of_organization(OrgKind::of(&item)?, &edrpou).label();
     let (from, to) = year_range(year);
     let status = match t.periods(from, to).last() {
         Some((_, _, s)) => s.label_on(ctx, to)?,
-        None => "не є платником єдиного податку (немає документа «Податковий статус»)".into(),
+        None => "немає документа «Податковий статус»".into(),
     };
     let mut line = format!(
         "{}, {code_label} {}; {status}; {year} рік",

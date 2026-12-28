@@ -4,7 +4,7 @@
 
 | Тека | Що |
 |---|---|
-| `module.toml` | код `sample`, назва, вид `extension`, потрібна версія контракту (`sdk = "1.x"`) |
+| `module.toml` | код `sample`, назва, вид `extension`, потрібна версія контракту (`sdk = "2.x"`) |
 | `backend/` | крейт `sample-module`: залежить лише від `module-sdk` (і `serde`, `serde_json`) |
 | `client/` | пакет Dart `oblik_sample`: додає модуль до клієнтських модулів своєї точки входу; меню приходить із метаданих сервера |
 | `docs/sample.md` | сторінка довідки, яку програма віддає із самого модуля |
@@ -21,5 +21,5 @@
 
 ## Тести
 
-- `cargo test -p sample-module` — обробники модуля на підставному хості (`backend/tests/`).
-- `client/test/` — тести клієнтського пакета; перед запуском скопіюйте `engine/app/pubspec.lock`, щоб версії збігалися зі збіркою (`make modules-client-test` робить це сам).
+- `cargo test -p sample-module` — обробники модуля на підставному хості (`backend/tests/plan_fact.rs`) і весь модуль на справжньому рушії (`backend/tests/on_engine.rs`).
+- `client/test/` — тести клієнтського пакета; перед запуском скопіюйте `pubspec.lock`, щоб версії збігалися зі збіркою (`make modules-client-test` робить це сам).

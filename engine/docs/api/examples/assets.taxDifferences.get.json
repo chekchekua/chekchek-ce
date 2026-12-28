@@ -25,6 +25,10 @@
           "taxDepreciation": "2000.00",
           "disposedBookValue": "0.00",
           "disposedTaxBookValue": "0.00",
+          "nonProductionBookValue": "0.00",
+          "nonProductionSoldCost": "0.00",
+          "returnedAccelerated": "0.00",
+          "returnedRegular": "0.00",
           "increase": "2000.00",
           "decrease": "2000.00",
           "net": "0.00",
@@ -35,6 +39,11 @@
               "taxDepreciation": "2000.00",
               "disposedBookValue": "0.00",
               "disposedTaxBookValue": "0.00",
+              "nonProductionBookValue": "0.00",
+              "nonProductionSoldCost": "0.00",
+              "returnedAccelerated": "0.00",
+              "returnedRegular": "0.00",
+              "acceleratedDepreciation": "0.00",
               "asset$": "Ноутбук бухгалтера"
             }
           ]

@@ -1,8 +1,55 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../semantics_id.dart';
 import '../../tokens/ds_tokens.dart';
 import '../grid_style.dart';
+
+/// The width of a column of numbers with a long name: as wide as its widest
+/// value, and its name wraps between words (never inside the longest one). The
+/// first cell of the column is its header.
+class ValuesColumnWidth extends TableColumnWidth {
+  const ValuesColumnWidth();
+
+  @override
+  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      _width(cells);
+
+  @override
+  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      _width(cells);
+
+  static double _width(Iterable<RenderBox> cells) {
+    var width = 0.0;
+    for (final (i, cell) in cells.indexed) {
+      width = math.max(
+        width,
+        i == 0
+            ? cell.getMinIntrinsicWidth(double.infinity)
+            : cell.getMaxIntrinsicWidth(double.infinity),
+      );
+    }
+    return width.ceilToDouble();
+  }
+}
+
+/// The width of the column that takes the rest of the table, at least [min]:
+/// when there is less left, the columns sized by their content wrap instead.
+class RestColumnWidth extends FlexColumnWidth {
+  const RestColumnWidth(this.min);
+
+  /// The least width of the column.
+  final double min;
+
+  @override
+  double minIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      min;
+
+  @override
+  double maxIntrinsicWidth(Iterable<RenderBox> cells, double containerWidth) =>
+      min;
+}
 
 /// Column of a [SimpleTable].
 class SimpleColumn {
@@ -22,7 +69,7 @@ class SimpleColumn {
   final String label;
 
   /// Width of the column: `FlexColumnWidth` (default), `FixedColumnWidth`,
-  /// `IntrinsicColumnWidth`.
+  /// `IntrinsicColumnWidth`, [ValuesColumnWidth], [RestColumnWidth].
   final TableColumnWidth width;
 
   /// Right-aligned with tabular figures (amounts, quantities).

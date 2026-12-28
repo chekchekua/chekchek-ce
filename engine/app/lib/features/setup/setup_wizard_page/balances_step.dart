@@ -55,351 +55,19 @@ extension _BalancesStep on _SetupWizardPageState {
   }
 
   Widget _balanceTab(BalanceTab tab) {
-    const p = 'balances';
     if (d.parts.tab(tab) case final part?) return part.build(_partContext);
-    switch (tab) {
-      case BalanceTab.cash:
-        return _rowsEditor(
-          tab,
-          (r) {
-            final isBank =
-                CashBalanceKind.parse(r['kind']) == CashBalanceKind.bank;
-            final bank = isBank ? bankRowOf(d, r['account']) : null;
-            return [
-              _rowChoice(
-                r,
-                'kind',
-                'Вид',
-                [
-                  (CashBalanceKind.cash.wire, 'Каса (301)'),
-                  (
-                    CashBalanceKind.bank.wire,
-                    'Банківський рахунок (311 / 312)',
-                  ),
-                ],
-                260,
-                after: (v) {
-                  // The only bank account is the one meant.
-                  final banks = bankRows(d);
-                  if (CashBalanceKind.parse(v) == CashBalanceKind.bank &&
-                      r['account'] == null &&
-                      banks.length == 1) {
-                    r['account'] = banks.first['uid'];
-                  }
-                },
-              ),
-              if (isBank) _bankChoice(r),
-              if (bank != null && bankForeign(bank))
-                _rowText(
-                  '$p.cash',
-                  r,
-                  'amountCur',
-                  'Сума у валюті ${bankCurrencyCode(bank)}',
-                  170,
-                  amount: true,
-                ),
-              _rowText('$p.cash', r, 'amount', 'Сума, грн', 150, amount: true),
-            ];
-          },
-          () => {'kind': CashBalanceKind.cash.wire},
-          // Without a limit, every closing would warn «ліміт каси не
-          // встановлено» for each day of the month.
-          header: [
-            if (!d.isFop) ...[
-              _fields([
-                _amountText(cashDeskLimitPath, 'Ліміт каси, грн', width: 220),
-              ]),
-              _note(
-                'Ліміт залишку готівки в касі встановлює підприємство '
-                'розпорядчим документом (п. 14–15 розд. II Положення НБУ '
-                '№ 148). Він потрапить у картку «Основна каса»; змінити — '
-                'Банк і каса → Каси.',
-              ),
-              const SizedBox(height: 8),
-            ],
-          ],
-          note:
-              'Залишок на банківському рахунку вибирається з таблиці «Банківські '
-              'рахунки» кроку «Реквізити»: IBAN вводиться один раз. Валютний '
-              'рахунок — 312, сума в гривні — за курсом НБУ на дату залишків, '
-              'якщо її не вказано.',
-          below: (r, i) =>
-              _rateNote('cash', 'amount', r, i, cashRowCurrency(d, r)),
-        );
-      case BalanceTab.customers:
-        return _rowsEditor(
-          tab,
-          (r) => [
-            _rowText('$p.customers', r, 'counterparty', 'Покупець', 240),
-            _rowText('$p.customers', r, 'edrpou', 'ЄДРПОУ / РНОКПП', 150),
-            ..._partyKindCell('$p.customers', r),
-            ..._partyVatCells('$p.customers', r),
-            ..._currencyCells('$p.customers', r),
-            _rowText(
-              '$p.customers',
-              r,
-              'debt',
-              'Заборгованість покупця (з ПДВ)',
-              170,
-              amount: true,
-            ),
-            _rowText(
-              '$p.customers',
-              r,
-              'advance',
-              'Аванс отриманий',
-              150,
-              amount: true,
-            ),
-            if (d.vatPayer) ...[
-              _vatRegimeChoice(r),
-              // A typed amount, 0 too, is sent as typed; an empty one is the
-              // server's (shown in the hint, `setup.preview`).
-              _rowText(
-                '$p.customers',
-                r,
-                'advanceVat',
-                'ПДВ з авансу (643)',
-                150,
-                amount: true,
-                hint: _derivedHint('customers', r, 'advanceVat'),
-              ),
-            ],
-          ],
-          () => {},
-          below: (r, i) =>
-              _rateNote('customers', 'debt', r, i, settlementCurrency(r)),
-        );
-      case BalanceTab.suppliers:
-        return _rowsEditor(
-          tab,
-          (r) => [
-            _rowText('$p.suppliers', r, 'counterparty', 'Постачальник', 240),
-            _rowText('$p.suppliers', r, 'edrpou', 'ЄДРПОУ / РНОКПП', 150),
-            ..._partyKindCell('$p.suppliers', r),
-            ..._partyVatCells('$p.suppliers', r),
-            ..._currencyCells('$p.suppliers', r),
-            _rowText(
-              '$p.suppliers',
-              r,
-              'debt',
-              'Заборгованість постачальнику',
-              170,
-              amount: true,
-            ),
-            _rowText(
-              '$p.suppliers',
-              r,
-              'advance',
-              'Аванс виданий',
-              150,
-              amount: true,
-            ),
-            if (d.vatPayer) ...[
-              _vatRegimeChoice(r),
-              // The mark records that «the tax invoice of the advance is
-              // registered» (ПКУ п. 198.6); the server computes the credit from
-              // it and posts Дт 00 Кт 644, and the hint of the field below
-              // shows that amount (`setup.preview`).
-              _rowCheck(
-                r,
-                'vatRegistered',
-                'Вхідну ПН зареєстровано',
-                after: (on) {
-                  // No invoice, no credit: an amount left here would be a
-                  // contradiction that the server rejects.
-                  if (!on) r.remove('advanceVat');
-                },
-              ),
-              if (r['vatRegistered'] == true)
-                _rowText(
-                  '$p.suppliers',
-                  r,
-                  'advanceVat',
-                  'ПК з авансу (644)',
-                  150,
-                  amount: true,
-                  hint: _derivedHint('suppliers', r, 'advanceVat'),
-                )
-              else
-                _gap('advanceVat', 150),
-            ],
-          ],
-          () => {},
-          below: (r, i) =>
-              _rateNote('suppliers', 'debt', r, i, settlementCurrency(r)),
-        );
-      case BalanceTab.stock:
-        return _rowsEditor(
-          tab,
-          (r) => [
-            _rowText('$p.stock', r, 'item', 'Номенклатура', 240),
-            // The kind of the item as the server's card describes it: by the
-            // server's rule the row's account is the account of that kind
-            // (materials 201, products 26, goods 281…), not a choice in the
-            // wizard.
-            ..._itemKindCell('$p.stock', r),
-            _rowText(
-              '$p.stock',
-              r,
-              'warehouse',
-              'Склад',
-              200,
-              hint: 'Порожньо — основний склад',
-            ),
-            _rowChoice(r, 'unit', 'Од.', stockUnits, 90),
-            _rowText('$p.stock', r, 'qty', 'Кількість', 120, amount: true),
-            _rowText('$p.stock', r, 'amount', 'Сума, грн', 150, amount: true),
-          ],
-          () => {'unit': 'pcs'},
-          note:
-              'Рахунок рядка — за видом номенклатури: сировина й матеріали — '
-              '201, готова продукція — 26, МШП — 22, товари — 281. Склад, '
-              'якого ще немає, буде створено за назвою.',
-        );
-      case BalanceTab.taxes:
-        final taxes = wizardTaxOptions(d);
-        final tables = d.balanceTables;
-        return _rowsEditor(
-          tab,
-          (r) => [
-            _rowChoice(r, 'tax', 'Податок', [
-              for (final t in taxes)
-                (
-                  t.code,
-                  switch (tables?.taxAccount(t.code)) {
-                    final account? => '${t.name} ($account)',
-                    null => t.name,
-                  },
-                ),
-            ], 340),
-            _rowChoice(r, 'side', 'Стан', [
-              (DraftTaxSide.debt.wire, 'Заборгованість перед бюджетом'),
-              (DraftTaxSide.overpaid.wire, 'Переплата'),
-            ], 200),
-            _rowText('$p.taxes', r, 'amount', 'Сума', 150, amount: true),
-          ],
-          () => {'tax': taxes.first.code, 'side': DraftTaxSide.debt.wire},
-          note:
-              'Сальдо 641, 642, 651 ведеться за видами податків (аналітика '
-              '«Податок»): сплата податку після початку обліку закриє саме '
-              'цей залишок.',
-        );
-      case BalanceTab.equity:
-        final tables = d.balanceTables;
-        final offered = tables?.equityOffered(d) ?? const [];
-        _offerOptionRows(offered);
-        final reserve = offered.any((a) => a.fields.isNotEmpty);
-        return _rowsEditor(
-          tab,
-          (r) => [
-            _rowChoice(r, 'account', 'Рахунок', [
-              for (final a in offered) (a.account, a.label),
-            ], 320),
-            _rowChoice(r, 'side', 'Сальдо', [
-              (SetupBalanceSide.credit.wire, 'Кредит (капітал, прибуток)'),
-              (
-                SetupBalanceSide.debit.wire,
-                'Дебет (збиток, неоплачений капітал)',
-              ),
-            ], 280),
-            _rowText('$p.equity', r, 'amount', 'Сума', 150, amount: true),
-            // 471: the part of the ESV from the inventory act of the previous
-            // program; the server enters the two parts by it (НП(С)БО 11
-            // п. 13). Blank is not 0.
-            ...switch (tables?.equityAccount(r['account'])?.fields) {
-              final fields? when fields.isNotEmpty => [
-                for (final f in fields)
-                  _rowText('$p.equity', r, f.key, f.label, 150, amount: true),
-              ],
-              _ => [_gap('esv', 150)],
-            },
-          ],
-          () => {
-            'account': ?tables?.newEquityRow.account,
-            'side': (tables?.newEquityRow.side ?? SetupBalanceSide.credit).wire,
-          },
-          // The tab takes only class 4 accounts, so the help says where the
-          // rest goes (372 and 685 are looked for here) and, with 471, what «у
-          // т. ч. ЄСВ» is (an empty field stays empty, with no sample in it).
-          note:
-              'Рахунки власного капіталу (клас 4). Залишки на інших рахунках '
-              'без окремої вкладки (372, 377, 685, 644 тощо) введіть після '
-              'створення в документі «Введення залишків», вкладка «Залишки на '
-              'рахунках», — з тією самою датою залишків.'
-              '${reserve ? ' Для 471 «у т. ч. ЄСВ» — ЄСВ, нарахований на '
-                        'забезпечення, з акта інвентаризації попередньої '
-                        'програми (немає — 0): оплату відпусток і ЄСВ буде '
-                        'введено окремими рядками.' : ''}',
-        );
-      case BalanceTab.preStart:
-        return _rowsEditor(
-          tab,
-          (r) => [
-            // An account of the chart, as in the document: typing searches it,
-            // F4 opens the chart; the row keeps the code.
-            _rowField(
-              '$p.preStart',
-              r,
-              const FieldMeta(
-                name: 'account',
-                label: 'Рахунок',
-                kind: FieldKind.account,
-                hint: 'Класи 7–9, крім 79',
-              ),
-              150,
-            ),
-            _rowChoice(r, 'side', 'Оборот', [
-              (SetupBalanceSide.credit.wire, 'Кредит (доходи)'),
-              (SetupBalanceSide.debit.wire, 'Дебет (витрати)'),
-            ], 220),
-            _rowText('$p.preStart', r, 'amount', 'Сума', 170, amount: true),
-          ],
-          () => {'side': SetupBalanceSide.credit.wire},
-          note:
-              'Обороти рахунків доходів і витрат з 1 січня до дати залишків '
-              '${Fmt.date(d.balancesDate)} без закриття на 79: звіт про '
-              'фінансові результати й декларація з податку на прибуток за рік '
-              'беруть їх разом з місяцями в програмі. Результат цих місяців '
-              '(доходи мінус витрати) уже є у вступному сальдо 79 на вкладці '
-              '«Капітал і інше» — вони мають збігатися. Майстер створить '
-              'документ «Обороти до початку обліку» (розділ «Головне»): '
-              'проводок він не має, рух коштів і зміни капіталу з 1 січня '
-              'для звітів про рух грошових коштів і про власний капітал '
-              'вносять на його вкладках. Якщо підприємство зареєстроване '
-              'цього року й до початку обліку не працювало, вкладку лишіть '
-              'порожньою.',
-        );
-      case BalanceTab.assets:
-        return ListView(
-          padding: const EdgeInsets.only(top: 12),
-          children: [
-            Text(
-              'Основні засоби й НМА вводяться документом «$assetOpeningDocument» '
-              '(розділ «ОЗ і НМА») після створення організації: первісна '
-              'вартість, накопичений знос, строк використання, метод '
-              'амортизації, податкова група. Проводки: Дт 10x Кт 00 і Дт 00 '
-              'Кт 131. Документ відкривається з датою залишків '
-              '${Fmt.date(d.balancesDate)}.'
-              '${_balanceControlShown ? ' Поки їх не введено, контроль сальдо рахунку 00 унизу показує різницю на їхню залишкову вартість (кредитові залишки більші): якщо капітал (40, 44) пораховано разом з ними, створіть підприємство «як є».' : ''}',
-            ),
-            if (d.flag('start.setLockDate'))
-              _note(
-                'Документ датується ${Fmt.date(d.balancesDate)}. Дату '
-                'заборони змін майстер встановить на цю ж дату, тож перед '
-                'введенням ОЗ її доведеться зняти. Щоб не знімати, '
-                'поверніться до кроку «Початок обліку» і зніміть позначку '
-                '«Встановити дату заборони змін», а після введення ОЗ '
-                'встановіть її в меню ⋮ → «Налаштування» → «Період і '
-                'облікова політика»'
-                '${AppCommands.byInput(context, keys: ' (${AppCommands.hint(AppCommands.palette)} «Дата заборони змін»)', touch: '')}.',
-              ),
-          ],
-        );
-      case _:
-        // A part tab that no part provides: nothing is shown.
-        return const SizedBox.shrink();
-    }
+    return switch (tab) {
+      BalanceTab.cash => _moneyTab(),
+      BalanceTab.customers => _customersTab(),
+      BalanceTab.suppliers => _suppliersTab(),
+      BalanceTab.stock => _stockTab(),
+      BalanceTab.taxes => _taxesTab(),
+      BalanceTab.equity => _equityTab(),
+      BalanceTab.preStart => _preStartTab(),
+      BalanceTab.assets => _assetsTab(),
+      // A part tab that no part provides: nothing is shown.
+      _ => const SizedBox.shrink(),
+    };
   }
 
   /// «ПДВ» of a customer or supplier row: the VAT of its supplies. The server
@@ -468,6 +136,18 @@ extension _BalancesStep on _SetupWizardPageState {
       ).all.where((m) => m.fieldPath == path).firstOrNull,
     };
     if (refusal == null) return null;
+    // The amount comes first: without it there is nothing to convert, whatever
+    // the rate is.
+    if (draftEntered(r['amountCur']) == null) {
+      return NoticeBanner(
+        key: Key('setup-$table-no-amount-$index'),
+        tone: StatusTone.warning,
+        dense: true,
+        text:
+            '${refusal.message}. Вкажіть суму у валюті $currency: гривню '
+            'програма порахує за курсом НБУ на ${Fmt.date(date)}.',
+      );
+    }
     return NoticeBanner(
       key: Key('setup-$table-no-rate-$index'),
       tone: StatusTone.warning,
@@ -607,8 +287,8 @@ extension _BalancesStep on _SetupWizardPageState {
   }) {
     final view = AppTabView(children: [for (final t in tabs) _balanceTab(t)]);
     // The check of 00 is the balance of the documents the server would post
-    // (`setup.preview`): «Дт 00» is the credit balances of the accounts, «Кт
-    // 00» the debit ones.
+    // (`setup.preview`): the debit and the credit balances of the accounts, the
+    // same two figures the server compares in «Активів уведено на … більше…».
     final preview = _freshPreview;
     final b = preview?.balance;
     final rowChecks = balanceRowChecks(d);
@@ -682,12 +362,12 @@ extension _BalancesStep on _SetupWizardPageState {
                 children: [
                   withSemanticsId(
                     'status:setup-balance.debit',
-                    Text('Дт 00: ${figure(b?.cr)}'),
+                    Text('Дебет: ${figure(b?.dr)}'),
                   ),
                   const Text(' · '),
                   withSemanticsId(
                     'status:setup-balance.credit',
-                    Text('Кт 00: ${figure(b?.dr)}'),
+                    Text('Кредит: ${figure(b?.cr)}'),
                   ),
                   const Text(' · '),
                   withSemanticsId('status:setup-balance.state', Text(state)),

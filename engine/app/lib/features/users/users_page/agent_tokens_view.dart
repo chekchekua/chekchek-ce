@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/signed_in_user.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/ui/app_dialog/app_dialog.dart';
 import '../../../core/ui/actions/app_action.dart';
@@ -9,8 +10,7 @@ import '../../../core/ui/actions/app_commands.dart';
 import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/list_builder/list_builder.dart';
-import '../../../shell/routes.dart';
-import '../../auth/auth_controller.dart';
+import '../../../core/routes.dart';
 import '../agent_tokens_api.dart';
 import 'agent_connect_dialog/agent_connect_dialog.dart';
 import 'agent_token_dialog/agent_token_dialog.dart';

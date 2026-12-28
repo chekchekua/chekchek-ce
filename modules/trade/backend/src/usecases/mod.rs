@@ -1,7 +1,7 @@
 //! The trade module's JSON-RPC methods as use cases, one file per method. Every output is a typed
 //! `Serialize` struct with `schemars::JsonSchema` (`result_schema`), and the schemas have
 //! module-qualified names (`TradeContractDebt`…). The settlement balances
-//! (`settlements.balance.list`) belong to the core (`engine::settlements::balance`).
+//! (`settlements.balance.list`) belong to the core (`module_sdk_ledger::settlements::balance`).
 
 mod basis_fill;
 mod customs_declaration_fill;
@@ -13,7 +13,7 @@ pub use customs_declaration_fill::{CustomsDeclarationFill, CustomsDeclarationFil
 pub use debt_offset_calculate::{DebtOffsetCalculate, DebtOffsetSuggestInput};
 pub use returnable_qty_get::{ReturnableInput, ReturnableQtyGet};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -46,13 +46,13 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order (every optional field filled).
 
-    use engine::prelude::*;
-    use engine::testing::{amount, date};
+    use module_sdk_ledger::prelude::*;
+    use module_sdk_ledger::testing::{amount, date};
     use schemars::generate::SchemaSettings;
 
     use crate::queries::debt_offset_suggest::{ContractDebt, OffsetSuggestion, SuggestResult};
     use crate::queries::returnable::{ReturnableItem, ReturnableResult};
-    use engine::settlements::balance::{BalanceItem, BalanceResult};
+    use module_sdk_ledger::settlements::balance::{BalanceItem, BalanceResult};
 
     fn schema<T: schemars::JsonSchema>() -> Value {
         let schema = SchemaSettings::draft07()
@@ -89,7 +89,7 @@ mod tests {
             contract_name: "Договір № 1".into(),
             side: "CUSTOMER".into(),
             amount: amount("1200"),
-            cur_amount: kernel::CurAmount::uah(amount("1200")),
+            cur_amount: module_sdk_ledger::kernel::CurAmount::uah(amount("1200")),
             vat_amount: amount("200"),
             debt: amount("1200"),
             advance: Amount::ZERO,
@@ -109,12 +109,14 @@ mod tests {
             contract: Id::new(),
             contract_name: "Договір № 1".into(),
             debt: amount("500"),
+            currency: "UAH".into(),
         };
         assert_eq!(keys(&debt), property_names::<ContractDebt>());
         let offset = OffsetSuggestion {
             customer_contract: debt.contract,
             supplier_contract: Id::new(),
             amount: amount("300"),
+            currency: "UAH".into(),
         };
         assert_eq!(keys(&offset), property_names::<OffsetSuggestion>());
         let suggest = SuggestResult {

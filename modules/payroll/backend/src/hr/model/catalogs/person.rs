@@ -8,12 +8,15 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use engine::extension::{Checks, Phase};
-use engine::prelude::*;
-use engine::typed::{CatalogFields, DocFields, DocTables, FieldEnum, FieldSet, Ref};
-use kernel::Months;
+use module_sdk_ledger::extension::{Checks, Phase};
+use module_sdk_ledger::kernel::Months;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, DocFields, DocTables, FieldEnum, FieldSet, Ref};
 
+use crate::hr::model::catalogs::table_rows;
 use crate::hr::model::catalogs::tck::Tck;
+use crate::hr::rules::notices::HrCardNotice;
 
 /// The marital status of a person (`person.maritalStatus`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -406,21 +409,10 @@ pub struct PersonTables {
     pub data_changes: Vec<DataChangeRow>,
 }
 
-fn rows<'a>(item: &'a CatalogItem, table: &str) -> Vec<&'a Row> {
-    item.data
-        .get(table)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .collect()
-}
-
 /// Rows of a table of a stored card (a blank value is `None`; a malformed one is the error of its
 /// field).
 fn drafts<R: FieldSet>(item: &CatalogItem, table: &str) -> Result<Vec<R::Draft>> {
-    rows(item, table)
-        .into_iter()
+    table_rows(&item.data, table)
         .map(|r| R::read_draft(r).strict())
         .collect()
 }
@@ -428,8 +420,7 @@ fn drafts<R: FieldSet>(item: &CatalogItem, table: &str) -> Result<Vec<R::Draft>>
 /// The rows of a table of the card being saved, for its own checks ([`check`]): a malformed value
 /// is `None` here.
 fn input_drafts<R: FieldSet>(item: &CatalogItem, table: &str) -> Vec<R::Draft> {
-    rows(item, table)
-        .into_iter()
+    table_rows(&item.data, table)
         // saturate(input): `check` validates the card being saved; the generic check of the save
         // reports a malformed value in the row.
         .map(|r| R::read_draft(r).value)
@@ -473,108 +464,113 @@ fn gap_text(gap: Months) -> String {
 /// «Діє з» (the setting `hr.vod_date_gap_warning_months`, a year by default), because an e-ВОД is
 /// formed on the day of the check.
 pub(crate) fn check(item: &CatalogItem, vod_gap: Months, out: &mut Checks<PersonHr>) {
-    let errors = out.phase() == Phase::Commit;
-    let warnings = out.phase() == Phase::Edit;
-    let (t, m) = (PersonTables::F, MilitaryRow::F);
+    match out.phase() {
+        Phase::Commit => {
+            military_errors(item, out);
+            data_change_errors(item, out);
+            tenure_errors(item, out);
+        }
+        Phase::Edit => late_vod_warnings(item, vod_gap, out),
+        Phase::Withdraw => {}
+    }
+}
+
+/// The name of row `i` of the military table in a message.
+fn military_label(i: usize) -> String {
+    format!("Військовий облік, рядок {}", i + 1)
+}
+
+fn military_errors(item: &CatalogItem, out: &mut Checks<PersonHr>) {
+    let (table, m) = (PersonTables::F.military, MilitaryRow::F);
     let mut seen: BTreeSet<NaiveDate> = BTreeSet::new();
-    for (i, r) in input_drafts::<MilitaryRow>(item, MILITARY)
-        .into_iter()
-        .enumerate()
-    {
-        let label = format!("Військовий облік, рядок {}", i + 1);
-        let from = r.from;
-        if let Some(f) = from
-            && !seen.insert(f)
-            && errors
+    for (i, r) in (0..).zip(input_drafts::<MilitaryRow>(item, MILITARY)) {
+        let label = military_label(i);
+        if let Some(from) = r.from
+            && !seen.insert(from)
         {
             out.error_in(
-                t.military,
+                table,
                 i,
                 m.from,
                 format!(
                     "{label}: дата «Діє з» {} повторюється — зміна облікових даних записується новим рядком з іншою датою",
-                    kernel::format_date_ua(f)
+                    module_sdk_ledger::kernel::format_date_ua(from)
                 ),
             );
         }
-        if errors
-            && r.category.is_some_and(MilitaryCategory::is_off_register)
+        if r.category.is_some_and(MilitaryCategory::is_off_register)
             && r.removal_reason
-                .as_deref()
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
+                .is_none_or(|reason| reason.trim().is_empty())
         {
             out.error_in(
-                t.military,
+                table,
                 i,
                 m.removal_reason,
                 format!("{label}: для зняття (виключення) з обліку вкажіть причину"),
             );
         }
-        if let (Some(f), Some(to)) = (from, r.deferral_to)
-            && to < f
-            && errors
+        if let (Some(from), Some(to)) = (r.from, r.deferral_to)
+            && to < from
         {
             out.error_in(
-                t.military,
+                table,
                 i,
                 m.deferral_to,
                 format!("{label}: строк відстрочки раніше за дату «Діє з»"),
             );
         }
-        if let (Some(f), Some(vod)) = (from, r.vod_date)
-            && vod_gap.after(f).is_some_and(|last| vod > last)
-            && warnings
+    }
+}
+
+fn late_vod_warnings(item: &CatalogItem, vod_gap: Months, out: &mut Checks<PersonHr>) {
+    for (i, r) in (0..).zip(input_drafts::<MilitaryRow>(item, MILITARY)) {
+        if let (Some(from), Some(vod)) = (r.from, r.vod_date)
+            && vod_gap.after(from).is_some_and(|last| vod > last)
         {
-            out.notice(engine::notice::Notice::on(
-                crate::hr::rules::notices::HrCardNotice::PersonVodDateLate,
+            out.notice(Notice::on(
+                HrCardNotice::PersonVodDateLate,
                 FieldError::new(
-                    format!("data.{MILITARY}[{i}].{}", m.vod_date.name()),
+                    format!("data.{MILITARY}[{i}].{}", MilitaryRow::F.vod_date.name()),
                     format!(
-                        "{label}: дата ВОД більш ніж на {} пізніша за «Діє з» — перевірте дату",
+                        "{}: дата ВОД більш ніж на {} пізніша за «Діє з» — перевірте дату",
+                        military_label(i),
                         gap_text(vod_gap)
                     ),
                 ),
             ));
         }
     }
-    if !errors {
-        return;
-    }
+}
+
+fn data_change_errors(item: &CatalogItem, out: &mut Checks<PersonHr>) {
     let mut changes: BTreeSet<(NaiveDate, &'static str)> = BTreeSet::new();
-    for (i, r) in input_drafts::<DataChangeRow>(item, DATA_CHANGES)
-        .into_iter()
-        .enumerate()
-    {
-        let label = format!("Зміни облікових даних, рядок {}", i + 1);
+    for (i, r) in (0..).zip(input_drafts::<DataChangeRow>(item, DATA_CHANGES)) {
         // A blank date or kind is reported as an error of the required field.
-        if let (Some(f), Some(k)) = (r.from, r.kind)
-            && !changes.insert((f, k.code()))
+        if let (Some(from), Some(kind)) = (r.from, r.kind)
+            && !changes.insert((from, kind.code()))
         {
             out.error_in(
-                t.data_changes,
+                PersonTables::F.data_changes,
                 i,
                 DataChangeRow::F.kind,
                 format!(
-                    "{label}: зміна «{}» з {} уже записана",
-                    k.label(),
-                    kernel::format_date_ua(f)
+                    "Зміни облікових даних, рядок {}: зміна «{}» з {} уже записана",
+                    i + 1,
+                    kind.label(),
+                    module_sdk_ledger::kernel::format_date_ua(from)
                 ),
             );
         }
     }
-    for (i, r) in input_drafts::<TenureRow>(item, TENURE)
-        .into_iter()
-        .enumerate()
-    {
-        if let (Some(f), Some(to)) = (r.from, r.to)
-            && to < f
+}
+
+fn tenure_errors(item: &CatalogItem, out: &mut Checks<PersonHr>) {
+    for (i, r) in (0..).zip(input_drafts::<TenureRow>(item, TENURE)) {
+        if let (Some(from), Some(to)) = (r.from, r.to)
+            && to < from
         {
             out.error_in(
-                t.tenure,
+                PersonTables::F.tenure,
                 i,
                 TenureRow::F.to,
                 format!(
@@ -589,7 +585,7 @@ pub(crate) fn check(item: &CatalogItem, vod_gap: Months, out: &mut Checks<Person
 /// The military row in force on a date: the last row with `from ≤ date`.
 pub fn military_on(person: &CatalogItem, date: NaiveDate) -> Result<Option<Row>> {
     let mut best: Option<(NaiveDate, &Row)> = None;
-    for r in rows(person, MILITARY) {
+    for r in table_rows(&person.data, MILITARY) {
         if let Some(f) = MilitaryRow::read_draft(r).strict()?.from
             && f <= date
             && best.is_none_or(|(b, _)| f >= b)

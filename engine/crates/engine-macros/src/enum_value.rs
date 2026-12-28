@@ -144,7 +144,7 @@ pub fn enum_impl(ty: &Ident, variants: &[EnumVariant], constant: bool) -> syn::R
         let msg = format!("two values of `{ty}` have one code");
         quote! {
             const _: () = ::core::assert!(
-                ::engine::typed::__private::unique_codes(&[#(#codes),*]),
+                __engine::typed::__private::unique_codes(&[#(#codes),*]),
                 #msg
             );
         }
@@ -182,39 +182,39 @@ pub fn enum_impl(ty: &Ident, variants: &[EnumVariant], constant: bool) -> syn::R
 
         #unique
 
-        impl ::engine::typed::FieldEnum for #ty {
+        impl __engine::typed::FieldEnum for #ty {
             const ALL: &'static [Self] = #ty::ALL;
             fn code(self) -> &'static str { #ty::code(self) }
             fn label(self) -> &'static str { #ty::label(self) }
             fn hint(self) -> ::core::option::Option<&'static str> { #ty::hint(self) }
         }
 
-        impl ::engine::typed::FieldValue for #ty {
-            const KINDS: &'static [::engine::meta::FieldKind] = &[::engine::meta::FieldKind::Enum];
-            fn field_meta(name: &str, label: &str) -> ::engine::meta::FieldMeta {
-                ::engine::typed::__private::enum_meta::<#ty>(name, label)
+        impl __engine::typed::FieldValue for #ty {
+            const KINDS: &'static [__engine::meta::FieldKind] = &[__engine::meta::FieldKind::Enum];
+            fn field_meta(name: &str, label: &str) -> __engine::meta::FieldMeta {
+                __engine::typed::__private::enum_meta::<#ty>(name, label)
             }
             fn read_value(
                 key: &str,
-                v: ::core::option::Option<&::engine::typed::__private::serde_json::Value>,
-            ) -> ::engine::error::Result<::core::option::Option<Self>> {
-                ::engine::typed::__private::read_enum::<#ty>(key, key, v)
+                v: ::core::option::Option<&__engine::typed::__private::serde_json::Value>,
+            ) -> __engine::error::Result<::core::option::Option<Self>> {
+                __engine::typed::__private::read_enum::<#ty>(key, key, v)
             }
             fn read_labeled(
                 key: &str,
                 label: &str,
-                v: ::core::option::Option<&::engine::typed::__private::serde_json::Value>,
-            ) -> ::engine::error::Result<::core::option::Option<Self>> {
-                ::engine::typed::__private::read_enum::<#ty>(key, label, v)
+                v: ::core::option::Option<&__engine::typed::__private::serde_json::Value>,
+            ) -> __engine::error::Result<::core::option::Option<Self>> {
+                __engine::typed::__private::read_enum::<#ty>(key, label, v)
             }
-            fn write_value(&self) -> ::engine::typed::__private::serde_json::Value {
-                ::engine::typed::__private::serde_json::Value::String(#ty::code(*self).to_string())
+            fn write_value(&self) -> __engine::typed::__private::serde_json::Value {
+                __engine::typed::__private::serde_json::Value::String(#ty::code(*self).to_string())
             }
         }
 
-        impl ::engine::typed::DimValue for #ty {
-            fn dim_def(name: &str, label: &str) -> ::engine::registers::DimDef {
-                ::engine::typed::__private::enum_dim_def::<#ty>(name, label)
+        impl __engine::typed::DimValue for #ty {
+            fn dim_def(name: &str, label: &str) -> __engine::registers::DimDef {
+                __engine::typed::__private::enum_dim_def::<#ty>(name, label)
             }
             fn dim_text(&self) -> ::std::string::String {
                 #ty::code(*self).to_string()
@@ -222,15 +222,15 @@ pub fn enum_impl(ty: &Ident, variants: &[EnumVariant], constant: bool) -> syn::R
             fn from_dim(
                 key: &str,
                 text: ::core::option::Option<&str>,
-            ) -> ::engine::error::Result<::core::option::Option<Self>> {
-                ::engine::typed::__private::enum_from_dim::<#ty>(key, text)
+            ) -> __engine::error::Result<::core::option::Option<Self>> {
+                __engine::typed::__private::enum_from_dim::<#ty>(key, text)
             }
         }
 
-        impl ::engine::typed::ColumnValue for #ty {
+        impl __engine::typed::ColumnValue for #ty {
             const COL_TYPE: &'static str = "string";
-            fn cell(&self) -> ::engine::typed::__private::serde_json::Value {
-                ::engine::typed::__private::serde_json::Value::String(#ty::label(*self).to_string())
+            fn cell(&self) -> __engine::typed::__private::serde_json::Value {
+                __engine::typed::__private::serde_json::Value::String(#ty::label(*self).to_string())
             }
         }
     })

@@ -65,6 +65,9 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
   void onLeave() => _onFocus();
 
   @override
+  bool commitTyped() => _commit();
+
+  @override
   bool get holdsTyping => _dirty;
 
   void _onFocus() {
@@ -101,7 +104,9 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
 
   /// A form command key commits a short form being typed (`12.25`).
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (_dirty && _isFormCommand(event)) _commit();
+    if (_dirty && _isFormCommand(event) && !_commit()) {
+      return KeyEventResult.handled;
+    }
     // A character whose text the browser typed into the field just left
     // ([keepTypedKey]).
     if (!widget.readOnly) {
@@ -126,8 +131,10 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
     return KeyEventResult.ignored;
   }
 
-  void _commit() {
-    if (widget.readOnly || !_dirty) return;
+  /// Passes the typed month on to the form. `false` if the text is not a month:
+  /// the field says why ([_rejected], [_localError]).
+  bool _commit() {
+    if (widget.readOnly || !_dirty) return true;
     _dirty = false;
     final text = _controller.text;
     final wire = text.trim().isEmpty
@@ -140,7 +147,7 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
       _refused = true;
       setState(() => _localError = day);
       e.onChanged(null, null, commit: true);
-      return;
+      return false;
     }
     if (wire == null && text.trim().isNotEmpty) {
       setState(() {
@@ -148,7 +155,12 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
         _controller.text = Fmt.period(e.value?.toString());
       });
       if (mounted) _rejected(context, _periodFormat);
-      return;
+      if (!_focus.hasFocus) {
+        EditorPause.dropped(() {
+          if (mounted) _rejected(context, _periodFormat);
+        });
+      }
+      return false;
     }
     final shown = Fmt.period(wire);
     // The field may keep the focus (Ctrl+S): move the caret to the end.
@@ -158,6 +170,7 @@ class _PeriodEditorState extends State<_PeriodEditor> with PausableEditor {
     );
     setState(() => _localError = null);
     e.onChanged(wire, null, commit: true);
+    return true;
   }
 
   Future<void> _pick() async {

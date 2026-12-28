@@ -1,5 +1,5 @@
 // Checks that the «Звіти» list takes module-specific rows, buttons and keys
-// from the `reportViewer` slot. With the modules of `lib/modules.dart` (none of
+// from the `reportViewer` slot. With the modules of `edition/client/lib/modules.dart` (none of
 // them adds to the list) it lists only the ready reports, and module rows go
 // where the list puts them, in module order. A report that opens only from
 // another one (`drillOnly`) is never listed. The report builder in the list is

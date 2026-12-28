@@ -2,15 +2,18 @@
 //! the parcels handed to the buyers and the cash on delivery the service collected (Закон
 //! № 996-XIV, ст. 9).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_DELIVERY_REPORT;
 use crate::documents::retail_delivery_handover::{HandoverHeader, goods_lines};
 use crate::documents::retail_delivery_report::{DeliveryReportHeader, DeliveryReportTables};
-use crate::print::common::{DOC_TEMPLATE, Form, document, info, section, source};
-use engine::typed::{FieldSet, TableSet};
+use crate::print::common::{DOC_TEMPLATE, Form, document, info, section, shown, source};
+use module_sdk_ledger::typed::{FieldSet, TableSet};
 
 /// Code of «Звіт служби доставки».
 pub const DELIVERY_REPORT_FORM: &str = "retail.delivery_report_form";
@@ -56,16 +59,13 @@ impl PrintForm for DeliveryReportForm {
             };
             let hh = HandoverHeader::read_draft(&hd.header).strict()?;
             let sum: Amount = goods_lines(ctx, &hd)?.iter().map(|l| l.gross).sum();
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
+            // saturate: with nothing entered as collected, the service collected the price of the parcel
             let got = p.collected.unwrap_or(sum);
             total += sum;
             collected += got;
             t.row(vec![
                 (i + 1).to_string(),
-                // saturate: a blank value reads as its default; the document invariants reject fields
-                // that must not be blank
-                hh.tracking_number.clone().unwrap_or_default(),
+                shown(hh.tracking_number.clone()),
                 repr(hh.counterparty.map(|c| c.to_string()))?,
                 "Вручено".into(),
                 format::amount(sum),
@@ -99,8 +99,8 @@ impl PrintForm for DeliveryReportForm {
         form.words = Some(words::words_uah(collected));
         form.words_label = Some("Отримано накладеними платежами".into());
         let org = form.org.clone();
-        if let Some(s) = print::lang::accountant_signature(
-            engine::PrintLanguage::Uk,
+        if let Some(s) = module_sdk_ledger::print::lang::accountant_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Склав",
             "Prepared by",
             &org,

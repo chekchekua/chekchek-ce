@@ -2,10 +2,10 @@
 //! the rights, the used days and the opening balances.
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::hr::queries::vacation_rights::BALANCE_KINDS;
 

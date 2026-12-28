@@ -1,12 +1,13 @@
-//! The provider of the port `engine::ports::ImportVat`: the VAT paid at customs from the register
+//! The provider of the port `module_sdk_ledger::ports::ImportVat`: the VAT paid at customs from the
+//! register
 //! `trade.customs_vat` of the customs declarations ([`crate::registers::CUSTOMS_REGISTER`]), one
 //! movement per declaration and VAT rate, signed (a reversal is negative). The VAT module reads it
 //! for line 11 of the VAT return and for ΣМитн of the VAT account limit.
 
-use engine::ports::{ImportVat, ImportVatMove};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{ImportVat, ImportVatMove};
+use module_sdk_ledger::prelude::*;
 
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::typed::RegisterRecord;
 
 use crate::registers::CUSTOMS_REGISTER;
 use crate::registers::customs_vat::CustomsVatMove;
@@ -43,7 +44,11 @@ impl ImportVat for CustomsDeclarations {
             .collect()
     }
 
-    fn first_date(&self, ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Option<Date>> {
+    fn first_date(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+    ) -> Result<Option<Date>> {
         ctx.first_movement_date(CUSTOMS_REGISTER, org)
     }
 }

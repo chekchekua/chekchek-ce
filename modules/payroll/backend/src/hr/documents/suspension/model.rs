@@ -3,14 +3,14 @@
 //! the military service is `hr.military_call_up`).
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::typed::{DocFields, FieldEnum, Ref};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Ref};
 
 use super::Suspension;
 use crate::hr::model::choice::works_on;
 
-engine::typed_document!(Suspension => header = SuspensionHeader);
+module_sdk_ledger::typed_document!(Suspension => header = SuspensionHeader);
 
 /// Who initiates the suspension (абз. 3 ч. 1 ст. 13 Закону № 2136-IX: «за ініціативи однієї із
 /// сторін»).
@@ -101,7 +101,7 @@ pub struct SuspensionHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_initiatives_their_codes() {

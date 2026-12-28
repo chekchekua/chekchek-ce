@@ -2,8 +2,9 @@ code = "migration"
 name = "Перенесення з BAS / 1С"
 tier = "ledger"
 type = "MigrationModule"
+sdk = "2.x"
 order = 260
 
 [[client]]
-file = "../../engine/app/lib/features/migration/migration_module.dart"
+file = "client/lib/features/migration/migration_module.dart"
 name = "migrationModule"

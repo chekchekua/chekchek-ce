@@ -3,18 +3,23 @@
 //! (with the mandatory details of ст. 9 Закону № 996-XIV).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
 
 use crate::hr::Employee;
 use crate::hr::Timeline;
-use crate::payroll::calc::average::{Average, AverageMonth};
+use crate::payroll::calc::average::{AverageMonth, PaidAverage};
 use crate::payroll::print::traced;
 use crate::print::common::{
-    accountant_signatures, head_signature, hryvnias, person, rate_text, source, terms_on,
+    accountant_signatures, division_name, head_signature, hryvnias, person, rate_text, source,
+    terms_on,
 };
-use kernel::trace::Trace;
+use module_sdk_ledger::kernel::trace::Trace;
 
 /// The base period table of an Order 100 average computed again (for a version without a trace):
 /// earnings and days by month.
@@ -72,7 +77,10 @@ pub(crate) fn month_cell(m: &AverageMonth) -> String {
 
 /// Lines of an average: the earnings, the days and the daily average, or the calculation from
 /// the salary when there were no earnings.
-pub(crate) fn average_lines(avg: &Average, salary: Amount, rate: Decimal) -> Value {
+pub(crate) fn average_lines(avg: &PaidAverage, salary: Amount, rate: Decimal) -> Value {
+    if avg.parts.entered.is_some() {
+        return json!([[traced::FROM_PRIMARY, hryvnias(avg.daily)]]);
+    }
     if avg.by_salary {
         let months = match avg.order {
             crate::payroll::calc::average::Order::O100 => 12,
@@ -84,18 +92,31 @@ pub(crate) fn average_lines(avg: &Average, salary: Amount, rate: Decimal) -> Val
             crate::payroll::calc::average::Order::O100Other => "робочих днів місяця",
             crate::payroll::calc::average::Order::O1266 => "календарних днів місяця",
         };
-        return json!([
-            ["Оклад", hryvnias(salary)],
-            ["Ставка", rate_text(rate)],
-            [
+        let mut lines = Vec::new();
+        match avg.parts.salary.as_ref().and_then(|s| s.tariff.as_ref()) {
+            Some(t) => {
+                lines.push(json!(["Тарифна ставка за годину", hryvnias(salary)]));
+                lines.push(traced::monthly_tariff_line(
+                    salary.exact(),
+                    t.hours,
+                    (t.months > 1).then(|| Exact::new(t.months.into())),
+                ));
+            }
+            None => lines.push(json!(["Оклад", hryvnias(salary)])),
+        }
+        lines.extend([
+            json!(["Ставка", rate_text(rate)]),
+            json!([
                 format!(
                     "Середньоденна заробітна плата: оклад × ставка × {months} : {} {days_label}",
                     avg.days
                 ),
                 hryvnias(avg.daily)
-            ],
+            ]),
         ]);
+        return Value::Array(lines);
     }
+
     let mut lines = vec![
         json!(["Заробіток за розрахунковий період", hryvnias(avg.earnings)]),
         json!([
@@ -131,7 +152,7 @@ pub(crate) fn average_lines(avg: &Average, salary: Amount, rate: Decimal) -> Val
 }
 
 /// The base period of an average (`з 01.07.2024 по 30.06.2025`).
-pub(crate) fn base_period_text(avg: &Average) -> String {
+pub(crate) fn base_period_text(avg: &PaidAverage) -> String {
     match avg.from {
         Some(from) => format!("з {} по {}", format::date(from), format::date(avg.to)),
         None => String::new(),
@@ -145,9 +166,9 @@ fn average_100(
     doc: &Document,
     emp: &Employee,
     at: NaiveDate,
-) -> Result<Option<(Average, Vec<AverageMonth>)>> {
+) -> Result<Option<(PaidAverage, Vec<AverageMonth>)>> {
     // The vacation reads its history through the eve of the vacation, as it did when posted.
-    let avg = crate::hr::document_average_100(ctx, doc, emp, at)?;
+    let avg = crate::hr::document_average_100(ctx, doc, emp, at)?.preliminary();
     let months = avg.parts.months.clone();
     let stored = doc.header.opt_amount("avgDaily")?;
     Ok((stored == Some(avg.daily)).then_some((avg, months)))
@@ -170,7 +191,7 @@ pub(crate) fn exact_daily(
         return Ok(d);
     }
     if let Some((avg, _)) = average_100(ctx, doc, emp, at)? {
-        return Ok(avg.daily_exact());
+        return Ok(avg.day_rate().decimal());
     }
     Ok(doc.header.get_amount("avgDaily")?.decimal())
 }
@@ -312,14 +333,6 @@ pub(crate) fn employee_block(
     let emp = Employee::load(ctx, &id)?;
     let tl = Timeline::load(ctx, &doc.org, &emp)?;
     let terms = terms_on(&tl, &emp, at);
-    let department = match terms.division.or(emp.division) {
-        Some(d) => ctx
-            .catalog_item_opt(&d)?
-            .map(|c| c.name)
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            .unwrap_or_default(),
-        None => String::new(),
-    };
+    let department = division_name(ctx, &emp, &terms)?;
     Ok((person(ctx, &emp, &terms)?, department))
 }

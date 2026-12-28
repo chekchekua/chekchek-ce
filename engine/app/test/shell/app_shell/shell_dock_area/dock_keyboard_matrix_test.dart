@@ -23,6 +23,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/ui/actions/page_back_keys/back_history.dart';
 
+import '../../../architecture/workspace_sources.dart';
 import '../../../harness_core/harness.dart';
 import '../../../support/fixtures.dart';
 import '../../../support/test_app.dart';
@@ -148,6 +149,15 @@ final _editors = <_Editor>[
       await app.shell.keys.typeAtCaret('ф');
       return 'альф|list';
     },
+  ),
+  // A value of several parts being typed as one line.
+  _Editor(
+    'складене поле, що набирається одним рядком',
+    file: 'composite_field',
+    start: (app) =>
+        app.screen.first(DsCompositeFieldHarness.kind).typeLine('вул. Садова'),
+    read: (app) => _field(app, 'address').text,
+    goOn: (app, before) => _typeOn(app, 'address', before, ', 5'),
   ),
   _Editor(
     'комірка, що редагується («Кількість»)',
@@ -343,8 +353,9 @@ void main() {
       'of the metadata, and each file of lib/ with a text field that commits '
       'what is typed or steps aside for the panel', () {
     final dart = [
-      for (final f in Directory('lib').listSync(recursive: true))
-        if (f is File && f.path.endsWith('.dart')) f,
+      for (final package in workspacePackages())
+        for (final f in Directory('$package/lib').listSync(recursive: true))
+          if (f is File && f.path.endsWith('.dart')) f,
     ];
     String name(File f) => f.uri.pathSegments.last.replaceAll('.dart', '');
     final metadata = [
@@ -362,13 +373,26 @@ void main() {
       r'\b(TextField|TextFormField|EditableText|GridCellEditor)\(',
     );
     final commits = RegExp(r'[cC]ommit[A-Za-z]*\(|PausableEditor|EditorPause');
+    // A part counts as its library: the editor of a grid and its commit may be
+    // in two files.
+    final partOf = RegExp(r"^part of '(\w+)\.dart';", multiLine: true);
+    final libraries = <String, String>{};
+    for (final f in dart) {
+      if (f.path.endsWith('/editor_pause.dart') ||
+          f.path.contains('/shell/app_shell/shell_dock_area/')) {
+        continue;
+      }
+      // The editors of the metadata are parts too, each with its own row above.
+      if (metadata.contains(name(f))) continue;
+      final src = f.readAsStringSync();
+      final library =
+          '${f.parent.path}/${partOf.firstMatch(src)?[1] ?? name(f)}';
+      libraries[library] = '${libraries[library] ?? ''}$src';
+    }
     final committing = [
-      for (final f in dart)
-        if (!f.path.endsWith('/editor_pause.dart') &&
-            !f.path.contains('/shell/app_shell/shell_dock_area/'))
-          if (f.readAsStringSync() case final src
-              when textField.hasMatch(src) && commits.hasMatch(src))
-            name(f),
+      for (final MapEntry(key: path, value: src) in libraries.entries)
+        if (textField.hasMatch(src) && commits.hasMatch(src))
+          path.split('/').last,
     ];
     final covered = {for (final e in _editors) e.file};
     expect(metadata, isNotEmpty);

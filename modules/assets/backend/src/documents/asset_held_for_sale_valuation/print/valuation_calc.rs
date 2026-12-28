@@ -8,11 +8,15 @@
 //! realizable values, the markdowns and the recoveries with the entries, and the signatures of the
 //! persons who made and checked it.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::correspondence::Correspondence;
-use print::data::{self, Align, Col, Signature, Table};
-use print::format;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::model::accounts::HELD_ACCOUNT;
 use serde::Serialize;
@@ -29,7 +33,7 @@ use crate::print::common::{
 #[serde(rename_all = "camelCase")]
 struct ValuationData {
     frame: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     number: String,
     date: String,
@@ -53,6 +57,77 @@ const LABEL: &str = "Розрахунок оцінки утримуваних д
 /// «Розрахунок оцінки необоротних активів, утримуваних для продажу».
 pub struct ValuationCalc;
 
+/// The table of the valued assets with the markdowns and the recoveries in total.
+struct Valued {
+    objects: Table,
+    down: Amount,
+    up: Amount,
+}
+
+fn valued_objects(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Valued> {
+    // The columns of the markdown and the recovery name the account pairs of the document's
+    // entries.
+    let entries = Correspondence::document(ctx, doc)?;
+    let markdown = entries.select(|p| p.is(MARKDOWN_ACCOUNT.code(), HELD_ACCOUNT.code()));
+    let recovery = entries.select(|p| p.is(HELD_ACCOUNT.code(), RECOVERY_ACCOUNT.code()));
+    let mut objects = Table::new(vec![
+        Col::fixed("№ з/п", 9, Align::Center),
+        Col::text("Об'єкт (інв. №)", 1),
+        Col::fixed("Балансова вартість (286), грн", 24, Align::Right),
+        Col::fixed("Очікувана ціна без ПДВ, грн", 24, Align::Right),
+        Col::fixed("Витрати на продаж, грн", 22, Align::Right),
+        Col::fixed("Чиста вартість реалізації, грн", 24, Align::Right),
+        Col::fixed(
+            &format!("{}, грн", markdown.labelled("Уцінка")),
+            22,
+            Align::Right,
+        ),
+        Col::fixed(
+            &format!("{}, грн", recovery.labelled("Відновлення")),
+            24,
+            Align::Right,
+        ),
+    ])
+    .size(75)
+    .numbers();
+    let (mut down, mut up) = (Amount::ZERO, Amount::ZERO);
+    let rows = doc.table_draft(ValuationTables::F.assets).strict()?;
+    for (i, row) in rows.into_iter().enumerate() {
+        let Some(asset) = row.asset else {
+            continue;
+        };
+        let obj = Obj::load(ctx, &asset.id())?;
+        // saturate: a draft not recalculated yet prints no adjustment
+        let adjustment = row.adjustment.unwrap_or(Amount::ZERO);
+        let (markdown, recovery) = if adjustment.is_negative() {
+            (-adjustment, Amount::ZERO)
+        } else {
+            (Amount::ZERO, adjustment)
+        };
+        down += markdown;
+        up += recovery;
+        // saturate: an empty cell for a value not entered or not computed yet
+        let amount = |a: Option<Amount>| a.map(format::amount).unwrap_or_default();
+        let title = if obj.inventory.is_empty() {
+            obj.name
+        } else {
+            format!("{} (інв. № {})", obj.name, obj.inventory)
+        };
+        objects.row(vec![
+            (i + 1).to_string(),
+            title,
+            amount(row.book_value),
+            amount(row.expected_price),
+            amount(row.costs_to_sell),
+            amount(row.net_realizable_value),
+            format::amount(markdown),
+            format::amount(recovery),
+        ]);
+    }
+    objects.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(Valued { objects, down, up })
+}
+
 impl PrintForm for ValuationCalc {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(VALUATION_CALC, LABEL)
@@ -63,66 +138,7 @@ impl PrintForm for ValuationCalc {
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, LABEL)?;
         let org = ctx.organization(&doc.org, doc.date)?;
-        // The columns of the markdown and the recovery name the account pairs of the document's
-        // entries.
-        let entries = Correspondence::document(ctx, doc)?;
-        let markdown = entries.select(|p| p.is(MARKDOWN_ACCOUNT.code(), HELD_ACCOUNT.code()));
-        let recovery = entries.select(|p| p.is(HELD_ACCOUNT.code(), RECOVERY_ACCOUNT.code()));
-        let mut objects = Table::new(vec![
-            Col::fixed("№ з/п", 9, Align::Center),
-            Col::text("Об'єкт (інв. №)", 1),
-            Col::fixed("Балансова вартість (286), грн", 24, Align::Right),
-            Col::fixed("Очікувана ціна без ПДВ, грн", 24, Align::Right),
-            Col::fixed("Витрати на продаж, грн", 22, Align::Right),
-            Col::fixed("Чиста вартість реалізації, грн", 24, Align::Right),
-            Col::fixed(
-                &format!("{}, грн", markdown.labelled("Уцінка")),
-                22,
-                Align::Right,
-            ),
-            Col::fixed(
-                &format!("{}, грн", recovery.labelled("Відновлення")),
-                24,
-                Align::Right,
-            ),
-        ])
-        .size(75)
-        .numbers();
-        let (mut down, mut up) = (Amount::ZERO, Amount::ZERO);
-        let rows = doc.table_draft(ValuationTables::F.assets).strict()?;
-        for (i, row) in rows.into_iter().enumerate() {
-            let Some(asset) = row.asset else {
-                continue;
-            };
-            let obj = Obj::load(ctx, &asset.id())?;
-            // saturate: a draft not recalculated yet prints no adjustment
-            let adjustment = row.adjustment.unwrap_or(Amount::ZERO);
-            let (markdown, recovery) = if adjustment.is_negative() {
-                (-adjustment, Amount::ZERO)
-            } else {
-                (Amount::ZERO, adjustment)
-            };
-            down += markdown;
-            up += recovery;
-            // saturate: an empty cell for a value not entered or not computed yet
-            let amount = |a: Option<Amount>| a.map(format::amount).unwrap_or_default();
-            let title = if obj.inventory.is_empty() {
-                obj.name
-            } else {
-                format!("{} (інв. № {})", obj.name, obj.inventory)
-            };
-            objects.row(vec![
-                (i + 1).to_string(),
-                title,
-                amount(row.book_value),
-                amount(row.expected_price),
-                amount(row.costs_to_sell),
-                amount(row.net_realizable_value),
-                format::amount(markdown),
-                format::amount(recovery),
-            ]);
-        }
-        objects.fit_width(data::PORTRAIT_WIDTH_MM);
+        let Valued { objects, down, up } = valued_objects(ctx, doc)?;
         let h = ValuationHeader::read_draft(&doc.header).strict()?;
         let data = ValuationData {
             frame: data::document_frame(ctx, doc, TITLE),
@@ -149,13 +165,8 @@ impl PrintForm for ValuationCalc {
             ],
             conclusion: "Уцінку визнано іншими операційними витратами (НП(С)БО 27 розд. II п. 10), відновлення — іншими операційними доходами в межах попередніх уцінок (п. 11).",
             signers: [
-                Signature::new(
-                    "Розрахунок склав",
-                    "Бухгалтер",
-                    &engine::kernel::SignatoryName::BLANK,
-                )
-                .to_json(),
-                Signature::new("Перевірив", "Головний бухгалтер", &org.accountant_name).to_json(),
+                Signature::new("Розрахунок склав", "Бухгалтер", &SignatoryName::BLANK).to_json(),
+                data::accountant_signature("Перевірив", &org),
             ],
             comment: doc.comment.clone(),
             org,

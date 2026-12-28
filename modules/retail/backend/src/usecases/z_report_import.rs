@@ -4,18 +4,18 @@
 //! name; a report with unrecognized goods of an itemised store is saved as a draft «на розгляд».
 //! Import is idempotent by (`prroFiscalNumber`, `zFiscalNumber`).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::import::{ImportResult, ZReportsImported, import_z_reports};
 
 /// The name of the method (also the method of the processor «Імпорт Z-звітів ПРРО»).
 pub const IMPORT_Z_REPORTS: &str = "retail.zReport.import";
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ImportZReportsInput {
         org: ["required", "uuid"],
@@ -50,7 +50,7 @@ impl Command for ZReportImport {
     type Output = ZReportsImported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ImportResult>()
+        module_sdk_ledger::usecase::result_schema_of::<ImportResult>()
     }
 
     fn execute(

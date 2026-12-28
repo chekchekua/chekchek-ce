@@ -42,7 +42,8 @@ impl PostingCap {
     }
 }
 pub(crate) use ctx::{ReadOnlyPhase, ReadOnlyWindow, is_readonly_refusal};
-pub use lifecycle::{BasedOnOption, NewDraft, RepostAfter, RepostError, RepostResult};
+pub(crate) use lifecycle::Repost;
+pub use lifecycle::{BasedOnOption, DraftDay, NewDraft, RepostAfter, RepostError, RepostResult};
 pub(crate) use pipeline::with_type_errors;
 pub(crate) use reads::check_read_ctx;
 pub(crate) use reads::reads_of;

@@ -36,6 +36,7 @@
 pub mod closing;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 pub mod print;
@@ -47,28 +48,30 @@ pub mod rules;
 mod sections;
 pub mod usecases;
 
-use ::regforms::RegForms;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::RegForms;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `statements` module.
 pub struct StatementsModule;
 
 /// The object kinds of the financial statements in the change journal and the change feed: the
-/// manifest declares them (`engine::Manifest::audit_entities`), the writer accepts them
+/// manifest declares them (`module_sdk_ledger::Manifest::audit_entities`), the writer accepts them
 /// (`WriteCtx::notify`), and the journal filter and `audit.kind.list` list them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum StatementsEntity {
     /// The statements of an organization: their approval, categories, comparatives, lines.
     #[value(code = "STATEMENTS", label = "Фінансова звітність")]
     Statements,
 }
-engine::audit_entities!(StatementsEntity);
+module_sdk_ledger::audit_entities!(StatementsEntity);
 
 impl Module for StatementsModule {
     /// Owns the methods `statements.*`; provides the totals of the balance sheet and of the
     /// income statement, compares the profit tax return when an application has it.
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(model::MODULE, "Фінансова звітність")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(model::MODULE, "Фінансова звітність")
             .audit_entities::<StatementsEntity>()
             // The signal «Вивантажено без квитанції» of each regulated report applies to any
             // organization (a ФОП files declarations too); the objects of the financial statements
@@ -86,14 +89,14 @@ impl Module for StatementsModule {
                 "код форми (editions[].form)",
             )
             // The financial statements are in the report group of the closing that produces them.
-            .report_group(engine::closing::REPORT_GROUP)
-            .uses::<dyn engine::ports::ProfitTaxReturn>()
+            .report_group(module_sdk_ledger::closing::REPORT_GROUP)
+            .uses::<dyn module_sdk_ledger::ports::ProfitTaxReturn>()
             // The signal «Фінансова звітність не затверджена» reads the deadline of the form's
             // package (regforms::registry::require).
             .gathers::<RegForms>()
             // Uses the employee headcount for the category of the enterprise and the form
             // № 1-підприємництво, when payroll is in the build.
-            .uses::<dyn engine::ports::Staffing>()
+            .uses::<dyn module_sdk_ledger::ports::Staffing>()
             .guide(include_str!("../guides/close_year.yaml"))
     }
 
@@ -101,10 +104,13 @@ impl Module for StatementsModule {
     /// tables, the reports (each with its print form), the methods, the DPS forms, the warning on
     /// the organization card and the checks of the year.
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // Declares the КВЕД → NACE 2.1-UA table: the set `statements.kved_nace` of the reference
         // data pack.
         m.reference_sets(&[queries::survey::nace::KVED_NACE_SET]);
-        m.contribute::<dyn engine::ports::CashFlowMethod>(ports::cash_flow_method::port());
+        m.contribute::<dyn module_sdk_ledger::ports::CashFlowMethod>(
+            ports::cash_flow_method::port(),
+        );
         model::register(m);
         reports::register(m);
         // Registers the section «Статистика» of the core cards and the warning on the organization

@@ -8,7 +8,7 @@ pub mod template_place_balance;
 
 pub use template_place_balance::PlaceBalanceCalculator;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the calculators (the order of the calls is the order of a round).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

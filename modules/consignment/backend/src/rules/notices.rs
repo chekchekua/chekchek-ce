@@ -1,8 +1,10 @@
-//! The catalogue of the `consignment` module's notices (the frame is `engine::notice`), registered
-//! by [`super::register`]: the remarks of the closing step `consignment.checks` and the warnings of
-//! «Списання запасів у комісіонера (переробника)».
+//! The catalogue of the `consignment` module's notices (the frame is `module_sdk_ledger::notice`),
+//! registered by [`super::register`]: the remarks of the closing step `consignment.checks` and the
+//! warnings of «Списання запасів у комісіонера (переробника)».
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::settlements::Side;
 
 /// The fix for an overdue report: the report of the agent (or a return).
 const STOCK_REPORT: Fix = Fix::document(
@@ -10,7 +12,7 @@ const STOCK_REPORT: Fix = Fix::document(
     "Отримайте звіт контрагента й зареєструйте його документом «Звіт комісіонера» чи «Надходження з переробки» або оформіть повернення",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the `consignment` module.
     pub enum ConsignmentNotice {
         /// The month ends with stock at a commission agent or a processor: how much, by contract.
@@ -61,6 +63,57 @@ engine::notices! {
                 "consignment.agent_stock_writeoff",
                 "conditionalSupply",
                 "Поставте позначку «Нараховувати ПЗ з ПДВ», якщо ПДВ за цією сировиною включали до податкового кредиту",
+            ),
+        },
+        /// An entrepreneur on the single tax, a commission agent, takes its fee from the proceeds.
+        FeeWithheldOnSingleTax = "consignment.fee_withheld_on_single_tax" => NoticeSpec {
+            label: "ФОП на єдиному податку утримує винагороду з коштів комітента",
+            kind: NoticeKind::Warning,
+            condition: "У «Звіті комітентові» ФОП — платника єдиного податку є винагорода, а \
+                        позначки «Винагорода окремим платежем» немає",
+            norm: NoticeNorm::law("ПКУ", "п. 291.6, пп. 3 п. 293.4, пп. 298.2.3"),
+            fix: Fix::field(
+                "consignment.committent_report",
+                "feePaidSeparately",
+                "Безпечніше перерахувати комітентові всю виручку й отримати винагороду окремим платежем: поставте позначку «Винагорода окремим платежем». Якщо утримуєте, закріпіть це умовою договору комісії",
+            ),
+        },
+        /// Goods of a committent are sold and the month ends without a report to it.
+        CommittentNotReported = "consignment.committent_not_reported" => NoticeSpec {
+            label: "Продані товари комітента не показано у звіті",
+            kind: NoticeKind::Warning,
+            condition: "На кінець місяця є товари комітента, продані документом «Продаж товарів \
+                        комітента», яких немає в жодному «Звіті комітентові»",
+            norm: NoticeNorm::law("Цивільний кодекс України", "ч. 1 ст. 1022"),
+            fix: Fix::document(
+                "consignment.committent_report",
+                "Складіть «Звіт комітентові» («Заповнити проданим без звіту»): він нарахує винагороду",
+            ),
+        },
+        /// The VAT credit of a committent's goods does not agree with the goods left unsold.
+        CommittentVatDiffers = "consignment.committent_vat_differs" => NoticeSpec {
+            label: "ПДВ непроданих товарів комітента не збігається з рахунком 644",
+            kind: NoticeKind::Warning,
+            condition: "Комітент і організація — платники ПДВ, а кредитове сальдо 644 за договором \
+                        на кінець місяця відрізняється від ПДВ у вартості товарів на 024 на 1 грн і \
+                        більше",
+            norm: NoticeNorm::law("ПКУ", "пп. 14.1.191 «е», п. 192.1, 198.6"),
+            fix: Fix::document_with(
+                Cap::TaxInvoice(Side::Supplier).code(),
+                "Внесіть зареєстровану податкову накладну комітента на передані товари чи його розрахунок коригування",
+            ),
+        },
+        /// A processor's report uses more raw materials of the customer than the norm of the
+        /// contract.
+        TollingOverNorm = "consignment.tolling_over_norm" => NoticeSpec {
+            label: "Сировини замовника використано більше за норму",
+            kind: NoticeKind::Warning,
+            condition: "У «Звіті переробника» в рядку сировини заповнено «За нормою», а \
+                        «Використано» більше за неї",
+            norm: NoticeNorm::law("Цивільний кодекс України", "ч. 1, 2 ст. 840"),
+            fix: Fix::document(
+                "consignment.tolling_report",
+                "Звірте використану кількість; якщо перевитрата справжня, узгодьте її із замовником",
             ),
         },
     }

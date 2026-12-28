@@ -11,11 +11,11 @@ use std::borrow::Cow;
 
 use chrono::NaiveDate;
 
-use engine::access::ProcAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::Access;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Serialize;
 
@@ -86,7 +86,7 @@ impl JsonSchema for CompliancePreview {
     }
 }
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CompliancePreviewInput {
         org: ["required", "uuid"],
@@ -104,22 +104,22 @@ impl Query for DiiaCityCompliancePreview {
         "Попередня оцінка відповідності вимогам Дія Сіті за місяць до його закриття, без запису";
     const DETAILS: &'static str = "Дія Сіті: попередня оцінка вимог ст. 5 Закону № 1667-IX за місяць за даними обліку зараз — той самий розрахунок, що й крок закриття «Перевірка вимог Дія Сіті» (нарахування місяця, середньооблікова кількість спеціалістів, курс євро НБУ на перше число), без проводок донарахувань і без запису в регістр. Остаточну оцінку дає закриття місяця.";
     const LABELS: &'static [(&'static str, &'static str)] = &[("period", "Місяць")];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["closing.month.close"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CompliancePreviewInput;
     type Output = CompliancePreview;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: CompliancePreviewInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<CompliancePreview> {
         let p: Period = *input.period;
         let org = ctx
@@ -153,7 +153,7 @@ impl Query for DiiaCityCompliancePreview {
             }),
             preliminary: true,
             checked,
-            accounting_start: engine::closing::accounting_start(ctx, &org.id)?,
+            accounting_start: module_sdk_ledger::closing::accounting_start(ctx, &org.id)?,
             diagnostics: out.diagnostics,
             missing: crate::payroll::queries::diia::preview::missing(ctx, &org.id, p)?,
             tax_debt_mark: TaxDebtRecord::of_month(ctx, &org.id, p)?,

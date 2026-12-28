@@ -1,5 +1,5 @@
-//! The module's `engine::ports::VatLiabilityExplainer`: the VAT of the goods handed over to a
-//! commission agent and not sold, returned or written off by the end of a day.
+//! The module's `module_sdk_ledger::ports::VatLiabilityExplainer`: the VAT of the goods handed over
+//! to a commission agent and not sold, returned or written off by the end of a day.
 //!
 //! **Basis.** A transfer on commission is a supply (пп. «е» пп. 14.1.191 ПКУ). Its tax invoice
 //! charges the liabilities on the date of the transfer (п. 187.1 ПКУ), which is Дт 643 Кт 641 in
@@ -10,11 +10,11 @@
 //! transfers).
 
 use chrono::NaiveDate;
-use engine::core_catalogs::ContractData;
-use engine::kinds::Contract;
-use engine::ports::{Explained643, VatLiabilityExplainer};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::ports::{Explained643, VatLiabilityExplainer};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use crate::documents::common::contract_kind;
 use crate::model::AgentKind;
@@ -60,15 +60,15 @@ impl VatLiabilityExplainer for GoodsAtAgents {
     /// (otherwise: a manual operation or a row of the opening balances on it).
     fn default_643_kind(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         contract: &Id,
-    ) -> Result<Option<engine::vat::Kind643>> {
+    ) -> Result<Option<module_sdk_ledger::vat::Kind643>> {
         let Some(card) = ctx.catalog_item_opt(contract)? else {
             return Ok(None);
         };
         Ok(
             (AgentKind::of_contract_kind(&contract_kind(&card)?) == Some(AgentKind::Commission))
-                .then_some(engine::vat::Kind643::Consignment),
+                .then_some(module_sdk_ledger::vat::Kind643::Consignment),
         )
     }
 }

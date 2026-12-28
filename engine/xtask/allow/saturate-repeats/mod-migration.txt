@@ -1,0 +1,5 @@
+# The zone `mod-migration` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats
+mod-migration: a blank value in the file means none 11
+mod-migration: this migration built the row from the file in this call; its foreign-currency amount is read as a number (`cur_number`), not through the typed structure, which is read here without the database 6

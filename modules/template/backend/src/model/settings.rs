@@ -6,18 +6,18 @@
 //! reminders (`queries::reminders`).
 //!
 //! ```
-//! # fn f(ctx: &engine::ReadCtx<'_>, org: &kernel::Id) -> engine::Result<()> {
+//! # fn f(ctx: &module_sdk_ledger::ReadCtx<'_>, org: &module_sdk_ledger::kernel::Id) -> module_sdk_ledger::Result<()> {
 //! use mod_template::model::settings;
 //! // a setting of an organization: its own value, else the value of the base, else 7
-//! let ahead: kernel::Days = settings::TERM_REMINDER_DAYS.get_for(ctx, org)?;
+//! let ahead: module_sdk_ledger::kernel::Days = settings::TERM_REMINDER_DAYS.get_for(ctx, org)?;
 //! // a setting of the base: the stored value, else `true`
 //! let overdue: bool = settings::REMIND_OVERDUE.get(ctx)?;
 //! # let _ = (ahead, overdue); Ok(()) }
 //! ```
 
-use engine::norms::NormGroup;
-use engine::settings::{PerOrg, Setting, SettingDef, about, bounds};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{PerOrg, Setting, SettingDef, about, bounds};
 
 /// How many days before its storage term ends an act appears in the reminders
 /// (`template.termReminder.list`); an organization's value overrides the database value.
@@ -49,6 +49,6 @@ pub const REMIND_OVERDUE: Setting<bool> = Setting::flag(
 pub const DEFS: &[SettingDef] = &[TERM_REMINDER_DAYS.def(), REMIND_OVERDUE.def()];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

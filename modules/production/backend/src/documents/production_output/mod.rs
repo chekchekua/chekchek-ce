@@ -33,12 +33,12 @@ pub use model::{
     ProductionOutputTables, ProductionOutputTotals, ServiceLine, WasteLine,
 };
 
-use engine::core_catalogs::ItemKind;
-use engine::document::Phase;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{
     DocDraft, FieldSet, FromBasis, Kind, Link, Ref, Remainder, TableId, Taken, TypedRow,
 };
 
@@ -48,8 +48,8 @@ use super::common::{
 use crate::documents::production_order::ProductionOrder;
 use crate::model::plan::planned;
 use crate::rules::notices::ProductionNotice;
-use engine::acc;
-use engine::notice::Notice;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::notice::Notice;
 
 /// Code of the document type.
 pub const PRODUCTION_OUTPUT: &str = ProductionOutput::CODE;
@@ -106,8 +106,7 @@ impl From<&model::BackflushLineDraft> for MaterialLine {
     fn from(l: &model::BackflushLineDraft) -> Self {
         MaterialLine {
             item: l.item,
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: the shared checks refuse a material without a quantity, as one with zero
             qty: l.qty.unwrap_or(Qty::ZERO),
             product: l.product,
             expense_item: l.expense_item,
@@ -123,16 +122,18 @@ impl DocumentType for ProductionOutputType {
     // The division is a derived field (`documents::derived::DIVISION`): of the order «на підставі»
     // which (`FromBasis<ProductionOrder>` below) the output is made, else the default.
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let (org, date) = (doc.org, doc.date);
         let mut total = Amount::ZERO;
         for row in doc.rows_mut(PRODUCTS.name()) {
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: a quantity not typed yet counts as zero in the fill
             let qty = row.read(P.qty)?.unwrap_or(Qty::ZERO);
             if row.read(P.by_product)? == Some(true) {
-                // saturate: a blank field of a draft counts as zero, as in the form and in the
-                // recalculation
+                // saturate: the value of a by-product not typed yet is zero in the fill
                 let v = row.read(P.by_product_value)?.unwrap_or(Amount::ZERO);
                 // saturate: a zero quantity has no unit price
                 row.write(P.planned_price, v.unit_price(qty).unwrap_or(Price::ZERO));
@@ -160,8 +161,7 @@ impl DocumentType for ProductionOutputType {
         let w = WasteLine::F;
         for row in doc.rows_mut(WASTE.name()) {
             let amount =
-                // saturate: a blank field of a draft counts as zero, as in the form and in the
-                // recalculation
+                // saturate: waste without its price or quantity yet has no amount
                 row.read(w.price)?.unwrap_or(Price::ZERO) * row.read(w.qty)?.unwrap_or(Qty::ZERO);
             row.write(w.amount, amount);
         }
@@ -197,7 +197,7 @@ impl DocumentType for ProductionOutputType {
     /// For a row with a chosen specification, reads the specification by its id (in the form).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -241,7 +241,7 @@ impl DocumentType for ProductionOutputType {
 /// Raises the warning «специфікація … передбачає виготовлення в іншому підрозділі» for every
 /// product row whose specification, `spec(product, chosen specification)`, names another division.
 fn division_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     out: &mut DocChecks,
     spec: impl Fn(
@@ -279,12 +279,13 @@ fn division_warnings(
 }
 
 /// «Звіт виробництва» на підставі «Виробниче замовлення»: takes the order, its division and a row
-/// of its product (a service goes into «Роботи (послуги)») with the quantity and the specification.
+/// of its product (a service goes into «Роботи (послуги)») with the quantity not released yet and
+/// the specification.
 impl FromBasis<ProductionOrder> for ProductionOutput {
     fn from_basis(
         basis: &DocDraft<ProductionOrder>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let o = &basis.header;
@@ -293,11 +294,15 @@ impl FromBasis<ProductionOrder> for ProductionOutput {
             doc.header.write(H.division, d);
         }
         if let Some(p) = o.product {
+            // saturate: a draft order without a quantity leaves zero to type over
+            let ordered = o.qty.unwrap_or(Qty::ZERO);
+            let left = taken.rest(|took| Ok((ordered - released(took, p)?).max_of(Qty::ZERO)))?;
+            if ordered.is_positive() && !left.get().is_positive() {
+                return Ok(left.map(|_| ()));
+            }
             let mut row = Row::new();
             row.write(P.item, p);
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
-            row.write(P.qty, o.qty.unwrap_or(Qty::ZERO));
+            row.write(P.qty, *left.get());
             if let Some(b) = o.bom {
                 row.write(P.bom, b);
             }
@@ -308,9 +313,28 @@ impl FromBasis<ProductionOrder> for ProductionOutput {
                 PRODUCTS.name()
             };
             doc.rows_mut(table).push(row);
+            return Ok(left.map(|_| ()));
         }
         Ok(taken.whole())
     }
+}
+
+/// The quantity of `product` that the reports of production among `took` (the posted documents that
+/// name the order) released, by-products apart.
+fn released(took: &[Document], product: Ref<Item>) -> Result<Qty> {
+    let mut done = Qty::ZERO;
+    for doc in took.iter().filter(|d| d.doc_type == ProductionOutput::CODE) {
+        let tables = doc.rows(PRODUCTS.name()).iter();
+        for row in tables.chain(doc.rows(SERVICES.name())) {
+            if row.read(P.item)? == Some(product)
+                && row.read(P.by_product)? != Some(true)
+                && let Some(qty) = row.read(P.qty)?
+            {
+                done += qty;
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// Registers the document type with its print forms, invariants and the filling «на підставі».

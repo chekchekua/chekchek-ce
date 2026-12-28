@@ -16,6 +16,7 @@ use super::document::add_posting_warnings;
 use crate::ctx::WriteCtx;
 use crate::error::{FieldError, Result};
 use crate::platform::api::interactive::InteractiveReads;
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 use crate::platform::catalog::CatalogItem;
 use crate::platform::document::Document;
 
@@ -72,7 +73,7 @@ impl DocReceipt {
         let doc = ctx.document(&self.id)?;
         let mut v = crate::actions::document_response(ctx, &doc)?;
         if !self.notices.is_empty() {
-            v["choiceNotices"] = serde_json::to_value(&self.notices)?;
+            DocumentKey::ChoiceNotices.set(&mut v, serde_json::to_value(&self.notices)?);
         }
         add_posting_warnings(&mut v, &serde_json::to_value(&self.posting)?);
         Ok(v)

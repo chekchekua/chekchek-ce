@@ -37,7 +37,9 @@ export '../dialog_size.dart' show DialogSize;
 /// [id] names the dialog: semantics `dialog:<id>`, keys `<id>-dialog`,
 /// `<id>-save`, `<id>-cancel`; the fields are `field:<name>`. [save] gets the
 /// values in the form's wire form (a reference with its representation under
-/// `<name>$`). [org] scopes the pickers of the reference fields.
+/// `<name>$`). [org] scopes the pickers of the reference fields. [asksUnsaved]
+/// is off for a form that writes nothing (the parameters of a command): there
+/// is nothing to lose, so Esc closes it at once.
 Future<T?> showFormDialog<T>(
   BuildContext context, {
   required String id,
@@ -48,6 +50,7 @@ Future<T?> showFormDialog<T>(
   String saveLabel = 'Записати',
   DialogSize size = DialogSize.medium,
   String? org,
+  bool asksUnsaved = true,
 }) => showAppDialog<T>(
   context,
   builder: (_) => FormDialog<T>(
@@ -59,6 +62,7 @@ Future<T?> showFormDialog<T>(
     saveLabel: saveLabel,
     size: size,
     org: org,
+    asksUnsaved: asksUnsaved,
   ),
 );
 
@@ -178,7 +182,12 @@ class FormDialog<T> extends StatefulWidget {
     this.saveIcon = Icons.check,
     this.autofocus,
     this.dismiss = DialogDismiss.cancel,
+    this.asksUnsaved = true,
   });
+
+  /// Whether closing with typed values asks first; off for a form that writes
+  /// nothing.
+  final bool asksUnsaved;
 
   final String id;
   final String title;
@@ -414,7 +423,7 @@ class _FormDialogState<T> extends State<FormDialog<T>> {
       // Esc, «Скасувати», a click beside the dialog, browser «Назад» and
       // leaving the page under the dialog all ask before typed input is lost
       builder: (context, _) => UnsavedGuard(
-        dirty: () => !_written && _changed,
+        dirty: () => widget.asksUnsaved && !_written && _changed,
         changes: _model,
         save: () async {
           await _submit(widget.save);
@@ -472,8 +481,10 @@ class _FormDialogState<T> extends State<FormDialog<T>> {
                       // A dialog with no field to type in (a confirmation with
                       // a message) focuses the main button, so Enter and
                       // Ctrl+Enter work immediately («Затвердити фінансову
-                      // звітність»).
-                      autofocus: _firstEditable() == null,
+                      // звітність»). Values that [FormDialog.below] edits take
+                      // the focus themselves.
+                      autofocus:
+                          _firstEditable() == null && widget.outside.isEmpty,
                       // A question of the save over the dialog (a write into
                       // closed months): the button waits without spinning.
                       busy:

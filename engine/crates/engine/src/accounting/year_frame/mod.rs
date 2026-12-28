@@ -44,8 +44,8 @@ pub use movement::{
     opening_side,
 };
 pub use pre_start::{
-    PreStartCashFlow, PreStartData, PreStartEntry, PreStartEquity, PreStartPart, PreStartSource,
-    PreStartTurnover,
+    PreStartCashFlow, PreStartData, PreStartEntry, PreStartEquity, PreStartNote, PreStartPart,
+    PreStartSource, PreStartTaxDifference, PreStartTurnover,
 };
 pub use prior_year::{PriorColumn, PriorYear, PriorYearFigure};
 

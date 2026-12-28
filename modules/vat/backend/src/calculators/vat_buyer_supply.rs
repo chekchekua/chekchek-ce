@@ -23,21 +23,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::vat::VatEvent;
-use engine::vat::attrs::VatEventAttrs;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::vat::attrs::VatEventAttrs;
+use module_sdk_ledger::vat::balance_kind::kind_ref;
+use module_sdk_ledger::vat::{Kind643, VatEvent, VatRateHistory};
 
 use crate::invoices::documents::common::vat_tax_ref;
 use crate::invoices::queries::first_event::{ContractKey, EVENTS};
 use crate::model::rates::ua_date;
-use engine::accounting::registers::vat_events::{
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::registers::vat_events::{
     VatDirection, VatEventKind, VatEventRecord, VatEventRecordFields,
 };
-use engine::core_catalogs::ContractData;
-use engine::settlements::Side;
-use engine::typed::{RegisterRecord, TypedRow};
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{RegisterRecord, TypedRow};
 
 /// The dimensions and resources of `vat_events`.
 const E: VatEventRecordFields = VatEventRecord::F;
@@ -58,8 +59,8 @@ impl Calculator for BuyerSupplyCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &[],
             cards: &["contract"],
             posted_cards: &["tax", "vat_balance_kind"],
@@ -128,22 +129,12 @@ fn advances(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Vec<Ad
                 .eq("contract", contract.to_string()),
         ),
     )?;
-    let mut any_supply = false;
-    for m in &rows {
-        if m.source == "primary"
-            && m.row.dim(E.direction.name()) == Some(VatDirection::Out.code())
-            && is_buyer_supply(m)?
-        {
-            any_supply = true;
-            break;
-        }
-    }
-    if !any_supply {
+    if !any_buyer_supply(&rows)? {
         return Ok(Vec::new());
     }
     rows.retain(|m| m.source != CODE);
     rows.sort_by_key(|m| (m.moment, m.line_no));
-    let history = engine::vat::VatRateHistory::read(ctx)?;
+    let history = VatRateHistory::read(ctx)?;
     let (mut paid, mut supplied) = (Amount::ZERO, Amount::ZERO);
     // (refund, its moment, what is left of it)
     let mut pool: Vec<(Id, Moment, Amount)> = Vec::new();
@@ -167,6 +158,12 @@ fn advances(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Vec<Ad
     let mut out = Vec::new();
     for m in &rows {
         let e = VatEventRecord::from_movement(m)?;
+        // The money of a return credited to another deal of the contract: nobody paid anything back.
+        if e.event == VatEventKind::Payment
+            && m.attrs_as::<VatEventAttrs>()?.credit_as_advance == Some(true)
+        {
+            continue;
+        }
         let gross = e.amount_with_vat;
         let buyer_supply = m.source == "primary" && is_buyer_supply(m)?;
         match (e.direction, e.event) {
@@ -253,33 +250,37 @@ fn touched(ctx: &ReadCtx<'_>, org: &Id, key: ContractKey) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether the documents wrote a buyer's own supply among the movements of a contract.
+fn any_buyer_supply(rows: &[module_sdk_ledger::registers::StoredMovement]) -> Result<bool> {
+    for m in rows {
+        if m.source == "primary"
+            && m.row.dim(E.direction.name()) == Some(VatDirection::Out.code())
+            && is_buyer_supply(m)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a movement of `vat_events` is the buyer's own supply (`attrs.buyerSupply`,
 /// [`crate::queries::buyer_supply::ATTR`]); returns error 1008 if the attributes cannot be read.
-fn is_buyer_supply(m: &engine::registers::StoredMovement) -> Result<bool> {
+fn is_buyer_supply(m: &module_sdk_ledger::registers::StoredMovement) -> Result<bool> {
     Ok(m.attrs_as::<VatEventAttrs>()?.buyer_supply.is_some())
 }
 
 /// The rate code of a movement: `attrs.vatRate` (it tells `0_export` from `exempt`), else the
-/// code of its rate in basis points or its amounts ([`engine::vat::VatRates::undeclared_code`]).
-fn rate_of(rates: &engine::vat::VatRateHistory, m: &StoredMovement, bp: i64) -> Result<String> {
-    match m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?.vat_rate {
+/// code of its rate in basis points or its amounts
+/// ([`module_sdk_ledger::vat::VatRates::undeclared_code`]).
+fn rate_of(rates: &VatRateHistory, m: &StoredMovement, bp: i64) -> Result<String> {
+    match m.attrs_as::<VatEventAttrs>()?.vat_rate {
         Some(r) => Ok(r.code().to_string()),
-        None => Ok(rates
-            .on(m.moment.date)?
-            .undeclared_code(
-                bp,
-                m.row.amount(
-                    engine::accounting::registers::vat_events::VatEventRecord::F
-                        .amount_with_vat
-                        .name(),
-                )?,
-                m.row.amount(
-                    engine::accounting::registers::vat_events::VatEventRecord::F
-                        .vat_amount
-                        .name(),
-                )?,
-            )?
-            .to_string()),
+        None => {
+            let gross = m.row.amount(E.amount_with_vat.name())?;
+            let vat = m.row.amount(E.vat_amount.name())?;
+            let rates = rates.on(m.moment.date)?;
+            Ok(rates.undeclared_code(bp, gross, vat)?.to_string())
+        }
     }
 }
 
@@ -304,87 +305,145 @@ impl Rows {
     }
 }
 
+/// The rows a recorder has to carry.
+struct Wanted {
+    moment: Moment,
+    set: MovementSet,
+    rows: Rows,
+}
+
+impl Wanted {
+    fn at(moment: Moment) -> Self {
+        Wanted {
+            moment,
+            set: MovementSet::new(),
+            rows: Rows::default(),
+        }
+    }
+}
+
 /// Updates the calculator's rows for a contract to match its advances.
 fn sync(tx: &mut DerivedTx<'_, '_>, org: &Id, key: ContractKey) -> Result<()> {
     let read = tx.read();
     if !touched(&read, org, key)? {
         return Ok(());
     }
-    let list = advances(&read, org, key)?;
-    let history = engine::vat::VatRateHistory::read(&read)?;
-    let mut want: BTreeMap<Id, (Moment, MovementSet, Rows)> = BTreeMap::new();
-    if !list.is_empty() {
-        let tax = Some(vat_tax_ref(&read)?);
-        // The advance of the buyer's supply and its closing by the return of the goods both carry
-        // «ПДВ авансу».
-        let parties = (
-            key.counterparty.map(Ref::new),
-            key.contract.map(Ref::new),
-            engine::vat::balance_kind::kind_ref(&read, engine::vat::Kind643::Advance)?,
-        );
-        for a in &list {
-            let (Some(cp), Some(contract)) = (key.counterparty, key.contract) else {
-                continue;
-            };
-            // Both are the recorders of the movements just read.
-            let ret = read.document(&a.ret)?;
-            let ret_label = format!("{} від {}", ret.number, ua_date(ret.date));
-            let doc_type = read.document(&a.refund)?.doc_type;
-            // The refund: the advance of the supply and its liability (п. 187.1 «а» ПКУ).
-            let slot = want
-                .entry(a.refund)
-                .or_insert_with(|| (a.refund_moment, MovementSet::new(), Rows::default()));
-            slot.1.movement(
-                VatEvent::out("PAYMENT")
-                    .party(cp, contract)
-                    .amounts(a.gross, a.vat)
-                    .rate(&history.on(a.refund_moment.date)?, &a.rate)
-                    .attrs(VatEventAttrs {
-                        vat_rate: VatEventAttrs::rate_of(&a.rate)?,
-                        doc_type: Some(doc_type.clone()),
-                        buyer_supply: Some(true),
-                        ..VatEventAttrs::default()
-                    })
-                    .movement(),
-            );
-            slot.2.add_movement(1, a.rate.clone(), a.gross, a.vat);
-            slot.1.entry(
-                acc::entry(acc::TAX_LIABILITIES.with(parties), acc::TAXES.with(tax), a.vat)
-                    .content(format!(
-                        "ПДВ: аванс постачання покупця — повернення товарів постачальнику {ret_label} за ПН, складеною понад 1095 днів тому (п. 187.1 «а», п. 192.1 абз. 2 ПКУ)"
-                    )),
-            );
-            slot.2
-                .add_entry(acc::TAX_LIABILITIES.code(), acc::TAXES.code(), a.vat);
-            // The return: its liability was the advance's.
-            let slot = want
-                .entry(a.ret)
-                .or_insert_with(|| (a.ret_moment, MovementSet::new(), Rows::default()));
-            slot.1.entry(
-                acc::entry(acc::TAXES.with(tax), acc::TAX_LIABILITIES.with(parties), a.vat)
-                    .content(
-                        "ПДВ: зобов'язання постачання покупця виникли раніше — на дату повернення коштів постачальником (п. 187.1 «а» ПКУ)".to_string(),
-                    ),
-            );
-            slot.2
-                .add_entry(acc::TAXES.code(), acc::TAX_LIABILITIES.code(), a.vat);
+    let history = VatRateHistory::read(&read)?;
+    let mut want = wanted_rows(&read, org, key, &history)?;
+    let have = written_rows(&read, org, key, &history)?;
+    let recorders: BTreeSet<Id> = have.keys().chain(want.keys()).copied().collect();
+    for id in recorders {
+        let written = have.get(&id);
+        let same = match want.get(&id) {
+            Some(wanted) => written == Some(&wanted.rows),
+            None => written == Some(&Rows::default()),
+        };
+        if same {
+            continue;
         }
+        if written.is_some() {
+            tx.delete_movements(&id, None)?;
+            tx.delete_gl_entries(&id, None)?;
+        }
+        let Some(wanted) = want.remove(&id) else {
+            continue;
+        };
+        let Some(doc) = tx.document_opt(&id)? else {
+            continue;
+        };
+        tx.write_movements(&Recorder::of(&doc).at(wanted.moment), wanted.set)?;
     }
-    // What is written now, by recorder.
+    Ok(())
+}
+
+/// The rows of the advances of a contract, by recorder.
+fn wanted_rows(
+    read: &ReadCtx<'_>,
+    org: &Id,
+    key: ContractKey,
+    history: &VatRateHistory,
+) -> Result<BTreeMap<Id, Wanted>> {
+    let mut want: BTreeMap<Id, Wanted> = BTreeMap::new();
+    let list = advances(read, org, key)?;
+    let (Some(cp), Some(contract), false) = (key.counterparty, key.contract, list.is_empty())
+    else {
+        return Ok(want);
+    };
+    let tax = Some(vat_tax_ref(read)?);
+    // The advance of the buyer's supply and its closing by the return of the goods both carry «ПДВ
+    // авансу».
+    let parties = (
+        Some(Ref::new(cp)),
+        Some(Ref::new(contract)),
+        kind_ref(read, Kind643::Advance)?,
+    );
+    const LIABILITIES: &str = acc::TAX_LIABILITIES.code();
+    const TAXES: &str = acc::TAXES.code();
+    for a in &list {
+        // Both are the recorders of the movements just read.
+        let ret = read.document(&a.ret)?;
+        let ret_label = format!("{} від {}", ret.number, ua_date(ret.date));
+        let doc_type = read.document(&a.refund)?.doc_type;
+
+        // The refund: the advance of the supply and its liability (п. 187.1 «а» ПКУ).
+        let refund = want
+            .entry(a.refund)
+            .or_insert_with(|| Wanted::at(a.refund_moment));
+        refund.set.movement(
+            VatEvent::out("PAYMENT")
+                .party(cp, contract)
+                .amounts(a.gross, a.vat)
+                .rate(&history.on(a.refund_moment.date)?, &a.rate)
+                .attrs(VatEventAttrs {
+                    vat_rate: VatEventAttrs::rate_of(&a.rate)?,
+                    doc_type: Some(doc_type),
+                    buyer_supply: Some(true),
+                    ..VatEventAttrs::default()
+                })
+                .movement(),
+        );
+        refund.rows.add_movement(1, a.rate.clone(), a.gross, a.vat);
+        refund.set.entry(
+            acc::entry(acc::TAX_LIABILITIES.with(parties), acc::TAXES.with(tax), a.vat)
+                .content(format!(
+                    "ПДВ: аванс постачання покупця — повернення товарів постачальнику {ret_label} за ПН, складеною понад 1095 днів тому (п. 187.1 «а», п. 192.1 абз. 2 ПКУ)"
+                )),
+        );
+        refund.rows.add_entry(LIABILITIES, TAXES, a.vat);
+
+        // The return: its liability was the advance's.
+        let ret = want
+            .entry(a.ret)
+            .or_insert_with(|| Wanted::at(a.ret_moment));
+        ret.set.entry(
+            acc::entry(acc::TAXES.with(tax), acc::TAX_LIABILITIES.with(parties), a.vat)
+                .content(
+                    "ПДВ: зобов'язання постачання покупця виникли раніше — на дату повернення коштів постачальником (п. 187.1 «а» ПКУ)".to_string(),
+                ),
+        );
+        ret.rows.add_entry(TAXES, LIABILITIES, a.vat);
+    }
+    Ok(want)
+}
+
+/// The rows the calculator has written for a contract, by recorder.
+fn written_rows(
+    read: &ReadCtx<'_>,
+    org: &Id,
+    key: ContractKey,
+    history: &VatRateHistory,
+) -> Result<BTreeMap<Id, Rows>> {
     let mut have: BTreeMap<Id, Rows> = BTreeMap::new();
     if let (Some(cp), Some(contract)) = (key.counterparty, key.contract) {
-        for m in read.movements(
-            &MovementQuery::new(EVENTS, *org).filter(
-                DimFilter::new()
-                    .eq("counterparty", cp.to_string())
-                    .eq("contract", contract.to_string()),
-            ),
-        )? {
+        let of_contract = DimFilter::new()
+            .eq("counterparty", cp.to_string())
+            .eq("contract", contract.to_string());
+        for m in read.movements(&MovementQuery::new(EVENTS, *org).filter(of_contract))? {
             if m.source != CODE {
                 continue;
             }
             let e = VatEventRecord::from_movement(&m)?;
-            let rate = rate_of(&history, &m, e.rate_bp)?;
+            let rate = rate_of(history, &m, e.rate_bp)?;
             have.entry(m.recorder_id).or_default().add_movement(
                 m.sign,
                 rate,
@@ -404,38 +463,14 @@ fn sync(tx: &mut DerivedTx<'_, '_>, org: &Id, key: ContractKey) -> Result<()> {
         source: Some(CODE.into()),
         ..Default::default()
     })? {
-        let dr = if e.entry.dr.starts_with(acc::TAX_LIABILITIES.code()) {
-            acc::TAX_LIABILITIES.code()
+        let (dr, cr) = if e.entry.dr.starts_with(acc::TAX_LIABILITIES.code()) {
+            (acc::TAX_LIABILITIES.code(), acc::TAXES.code())
         } else {
-            acc::TAXES.code()
-        };
-        let cr = if dr == acc::TAXES.code() {
-            acc::TAX_LIABILITIES.code()
-        } else {
-            acc::TAXES.code()
+            (acc::TAXES.code(), acc::TAX_LIABILITIES.code())
         };
         have.entry(e.recorder_id)
             .or_default()
             .add_entry(dr, cr, e.entry.amount);
     }
-    let recorders: BTreeSet<Id> = have.keys().chain(want.keys()).copied().collect();
-    for id in recorders {
-        let wanted = want.get(&id).map(|w| &w.2);
-        if have.get(&id) == wanted || (wanted.is_none() && have.get(&id) == Some(&Rows::default()))
-        {
-            continue;
-        }
-        if have.contains_key(&id) {
-            tx.delete_movements(&id, None)?;
-            tx.delete_gl_entries(&id, None)?;
-        }
-        let Some((moment, set, _)) = want.remove(&id) else {
-            continue;
-        };
-        let Some(doc) = tx.document_opt(&id)? else {
-            continue;
-        };
-        tx.write_movements(&Recorder::of(&doc).at(moment), set)?;
-    }
-    Ok(())
+    Ok(have)
 }

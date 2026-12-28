@@ -1,4 +1,5 @@
-//! module-tree: only this area has the explanations of a calculation (`kernel::trace`) as a folder;
+//! module-tree: only this area has the explanations of a calculation
+//! (`module_sdk_ledger::kernel::trace`) as a folder;
 //! `explain/` becomes a standard folder when a second module explains its calculation in its own
 //! folder.
 //!
@@ -8,14 +9,14 @@
 //! One file per area of the calculation, split like the rules of [`crate::payroll::domain::rules`]:
 //! [`taxes`] (the bases, the social tax benefit, PDFO, the military levy, ESV, the net), [`salary`]
 //! (the time-based pay, the top-up, the recalculation of past months, the other rows of the fill),
-//! [`average`] (the averages and the payments based on them), [`indexation`], [`deductions`] and
-//! [`payments`] (what the payment pays and withholds). Each file names the codes of its rules
+//! [`average`] (the averages and the payments based on them), [`indexation`], [`deductions`],
+//! [`payments`] (what the payment pays and withholds) and [`premiums`] (the medical insurance). Each file names the codes of its rules
 //! ([`AREAS`]); whoever makes a calculation explainable registers and traces its rule.
 //!
 //! How a rule of an area becomes an explanation:
 //!
 //! * the area registers it with the builder of the engine, next to the other registries of the
-//!   module, as a contribution to the point `engine::explain::CalcRules`:
+//!   module, as a contribution to the point `module_sdk_ledger::explain::CalcRules`:
 //!   `m.contribute::<CalcRules>(CalcRule::new(taxes::PDFO,
 //!   "…").norm(…).operand(…).reason(…).reads_norm(…).subject(ACCRUAL_DOC, "field:taxes/*/pdfo"))`;
 //!   `App::build` rejects a rule whose parameters, policy options, document types or subject fields
@@ -35,12 +36,13 @@ pub mod average;
 pub mod deductions;
 pub mod indexation;
 pub mod payments;
+pub mod premiums;
 pub mod salary;
 pub mod taxes;
 
 /// Registers the calculation rules of the areas that explain their numbers: the taxes, the
 /// averages, the time-based pay and the fill, the indexation, the deductions, the payments.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     taxes::register(m);
     salary::register(m);
     average::register(m);
@@ -48,6 +50,7 @@ pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
     indexation::register(m);
     deductions::register(m);
     payments::register(m);
+    premiums::register(m);
 }
 
 /// The rules whose numbers the fill of the payroll documents computes (`payroll.accrual`,
@@ -63,6 +66,9 @@ pub const ACCRUAL_RULES: &[&str] = &[
     salary::IDLE_PAY,
     salary::EXTRA_WORK,
     salary::ALLOWANCE,
+    salary::PIECE_WORK,
+    salary::MEASURED_WORK,
+    salary::FIRST_HALF_ABOVE,
     salary::ALLOWANCE_RECALC,
     salary::PLANNED_BONUS,
     salary::DELAY_COMPENSATION,
@@ -86,6 +92,7 @@ pub const ACCRUAL_RULES: &[&str] = &[
     taxes::ESV_DIIA_CITY,
     taxes::NET_PAY,
     taxes::INTERIM_WITHHOLDING,
+    premiums::INSURANCE_PREMIUM,
 ];
 
 /// The rules whose numbers «Заповнити» on a salary payment computes: the `x-calcRules` of
@@ -105,6 +112,7 @@ pub const AREAS: &[(&str, &[&str])] = &[
     ("indexation", indexation::CODES),
     ("deductions", deductions::CODES),
     ("payments", payments::CODES),
+    ("premiums", premiums::CODES),
 ];
 
 #[cfg(test)]
@@ -118,8 +126,10 @@ mod tests {
         let codes: Vec<&str> = AREAS.iter().flat_map(|(_, c)| c.iter().copied()).collect();
         // 35 rules of the payroll and the total of the payment sheet, the compensation of the
         // delayed wages, the recalculation of a past month by a late absence, the regular allowance
-        // of an order and its recalculation
-        assert_eq!(codes.len(), 40);
+        // of an order and its recalculation, the pay of the month in a dismissal, the piece-rate
+        // pay, the pay by output, the pay for the first half of the month above the worked time and
+        // the premium of the medical insurance
+        assert_eq!(codes.len(), 45);
         let unique: BTreeSet<&str> = codes.iter().copied().collect();
         assert_eq!(unique.len(), codes.len(), "a code is in two areas");
         for code in codes {

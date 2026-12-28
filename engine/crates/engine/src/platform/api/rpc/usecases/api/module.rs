@@ -43,8 +43,7 @@ pub struct ApiModule;
 impl Artifact for ApiModule {
     const NAME: &'static str = "api.module";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
-    const DESCRIPTION: &'static str =
-        "Модуль, область або простір методів: методи одним рядком, простори, модель даних";
+    const DESCRIPTION: &'static str = "Модуль, область або простір методів: методи й модель даних";
     const DETAILS: &'static str = "Модуль, область модуля або простір методів: методи одним рядком, простори й модель даних; detail: FULL — повні описи методів. Модель: типи документів і довідників, звіти, регістри, форми ДПС, обробки (method — метод, який вона виконує), розділи меню, де модуль бачить людина, і налаштування програми з описом і типовим значенням (чим керуються пошук і нагадування модуля; поточні значення — settings.list). Код модуля дає методи модуля (стільки, скільки в api.overview.modules[].methods); простір іншого власника з тим самим кодом — alsoNamespace; ns.<код> — завжди лише простір.";
     const LABELS: &'static [(&'static str, &'static str)] = &[
         (
@@ -91,7 +90,8 @@ impl Artifact for ApiModule {
                                    "effect": {"type": "string", "description": "x-effect методу, що записує дані (COMMAND, JOB); у QUERY — NONE, в ADMIN — ADMIN"},
                                    "confirm": {"const": true, "description": "x-confirmText: спершу спитайте людину"},
                                    "irreversible": {"const": true, "description": "x-irreversible: дію звичайним шляхом не відкотити"}}}},
-                "refusals": {"type": "object", "description": "Недоступні методи за причинами: {ключ: {reason, need, methods}}"},
+                "refusals": {"type": "object", "description": "Недоступні методи за причинами: {ключ: {reason, need, rolesText?, methods}}; reason — чого бракує, rolesText — ключ закінчення причини в rolesTexts"},
+                "rolesTexts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Закінчення причин refusals, кожне один раз: ваші ролі, назви ролей, що дають право, і до кого звернутися"},
                 "namespaces": {"type": "array", "description": "Простори методів модуля (якщо їх кілька): api.module {code} кожного",
                     "items": {"type": "object", "required": ["code", "label", "methods"],
                         "properties": {"code": {"type": "string"}, "label": {"type": "string"}, "methods": {"type": "integer"},
@@ -106,6 +106,7 @@ impl Artifact for ApiModule {
                                    "available": {"const": false}}}},
                 "next": {"type": "string"},
                 "openrpc": {"type": "object", "description": "detail: FULL — методи й компоненти"},
+                "deferredSchemas": {"type": "array", "items": {"type": "string"}, "description": "detail: FULL — розділи облікової політики, яких у відповіді немає: api.schema {ref: \"schema:<Name>\"}"},
                 "fullByNamespace": {"type": "boolean", "description": "detail: FULL модуля, більшого за бюджет: повні описи — api.module {code: <простір>, detail: FULL}"},
             },
         }))

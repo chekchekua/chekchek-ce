@@ -3,17 +3,18 @@
 //! a group (`meta.sections` sorts by them), so the standard layout holds wherever the module is
 //! registered.
 
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Placement};
 
 use crate::documents::{
-    FreeReceipt, FreeTransfer, InventoryCount, RegradingOffset, StockSurplus, StockTransfer,
-    StockWriteoff,
+    FreeReceipt, FreeReceiptReturn, FreeTransfer, FreeTransferReturn, InventoryCount, KitAssembly,
+    KitDisassembly, LowValueDisposal, LowValueHandover, LowValueTransfer, RegradingOffset,
+    StockSurplus, StockTransfer, StockWriteoff,
 };
 use crate::model::SECTION;
-use crate::reports::{STOCK_BALANCE, STOCK_CARD};
+use crate::reports::{LOW_VALUE_CARD, LOW_VALUE_STATEMENT, STOCK_BALANCE, STOCK_CARD};
 use crate::usecases::{RECALCULATE, VERIFY_COSTING};
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -23,12 +24,21 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         (ItemRef::of::<StockTransfer>(), doc(10)),
         (ItemRef::of::<StockWriteoff>(), doc(20)),
         (ItemRef::of::<FreeTransfer>(), doc(25)),
+        (ItemRef::of::<FreeTransferReturn>(), doc(27)),
         (ItemRef::of::<StockSurplus>(), doc(30)),
         (ItemRef::of::<FreeReceipt>(), doc(35)),
+        (ItemRef::of::<FreeReceiptReturn>(), doc(37)),
         (ItemRef::of::<InventoryCount>(), doc(40)),
         (ItemRef::of::<RegradingOffset>(), doc(45)),
+        (ItemRef::of::<KitAssembly>(), doc(46)),
+        (ItemRef::of::<KitDisassembly>(), doc(47)),
+        (ItemRef::of::<LowValueHandover>(), doc(51)),
+        (ItemRef::of::<LowValueTransfer>(), doc(52)),
+        (ItemRef::of::<LowValueDisposal>(), doc(53)),
         (ItemRef::report(STOCK_BALANCE), rep(10)),
         (ItemRef::report(STOCK_CARD), rep(20)),
+        (ItemRef::report(LOW_VALUE_STATEMENT), rep(32)),
+        (ItemRef::report(LOW_VALUE_CARD), rep(34)),
     ] {
         m.menu(Menu::place(item, placement));
     }
@@ -64,7 +74,7 @@ fn actions() -> [Action; 4] {
 #[cfg(test)]
 mod tests {
     use crate::InventoryModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module builds on its own, places all its types (without a default layout from the core)
     /// and keeps its processors.

@@ -5,15 +5,15 @@
 //! ст. 120¹ ПКУ run to that date, and a decreasing adjustment reduces the liabilities on it
 //! (п. 192.1.1 ПКУ).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::invoices::registers::erpn::simulator::{self, Recorded, Registration};
 use crate::invoices::registers::erpn::{ErpnStored, Submitted};
 
-engine::input! {
+module_sdk_ledger::input! {
     /// `{id, date, status?, regNumber?, reason?}`: `status` is `REGISTERED` by default.
     #[derive(Debug)]
     pub struct ErpnRecordInput {
@@ -26,7 +26,7 @@ engine::input! {
 }
 
 /// The states the accountant enters from M.E.Doc (`status`): registered, suspended, refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, module_sdk_ledger::CodeEnum)]
 pub enum RecordedStatus {
     #[default]
     #[value(code = ErpnStored::Registered.code())]
@@ -55,12 +55,13 @@ impl Command for ErpnRecord {
     /// change of the document, so it needs `RUN` (the access plan baseline).
     const ACCESS: Access = Access::processor("vat.registry", ProcAction::Run);
     const DESCRIPTION: &'static str = "Ввести стан ПН / РК в ЄРПН з M.E.Doc: реєстраційний номер і дату квитанції, зупинення чи відмову";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["regforms.documents.export"],
         next: &["vat.erpnStatus.list"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
-    const STABILITY: engine::usecase::Stability = engine::usecase::Stability::Beta;
+    const STABILITY: module_sdk_ledger::usecase::Stability =
+        module_sdk_ledger::usecase::Stability::Beta;
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("id", "Податкова накладна / розрахунок коригування"),
         ("date", "Дата реєстрації (квитанції)"),
@@ -80,13 +81,14 @@ impl Command for ErpnRecord {
     const EFFECT: WriteEffect = WriteEffect::Ledger;
     const DRY_RUN: DryRun = DryRun::Person;
     /// The journal group: the registration of a tax invoice in the ЄРПН.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     type Input = ErpnRecordInput;
     /// The ЄРПН state record and the call's warnings; [`simulator::answer`] builds the response.
     type Output = Registration;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<simulator::SubmitResult>()
+        module_sdk_ledger::usecase::result_schema_of::<simulator::SubmitResult>()
     }
 
     fn respond(&self, done: &Registration, ctx: &dyn InteractiveReads) -> Result<Value> {

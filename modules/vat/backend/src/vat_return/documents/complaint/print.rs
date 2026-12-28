@@ -4,13 +4,17 @@
 //! signatures of the director and the chief accountant (ст. 9 Закону № 996-XIV). The electronic
 //! form is filed with the return as J0215826 / F0215826.
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
 
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 use super::{COMPLAINT, ComplaintHeader, ROWS_TABLE};
+use crate::vat_return::documents::shown;
 
 pub const COMPLAINT_FORM: &str = "vat.complaint";
 
@@ -55,21 +59,14 @@ impl PrintForm for ComplaintForm {
             };
             t.row(vec![
                 (i + 1).to_string(),
-                // saturate: a blank field of a draft prints blank
-                r.kind.map(|k| k.label().to_string()).unwrap_or_default(),
+                shown::text(r.kind.map(|k| k.label())),
                 cp,
-                // saturate: a blank field of a draft prints blank
-                r.ipn.unwrap_or_default(),
-                // saturate: a blank field of a draft prints blank
-                r.doc_date.map(format::date).unwrap_or_default(),
-                // saturate: a blank field of a draft prints blank
-                r.doc_number.unwrap_or_default(),
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                format::amount(r.base.unwrap_or(Amount::ZERO)),
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                format::amount(r.vat.unwrap_or(Amount::ZERO)),
-                // saturate: a blank field of a draft prints blank
-                r.description.unwrap_or_default(),
+                shown::text(r.ipn),
+                shown::text(r.doc_date.map(format::date)),
+                shown::text(r.doc_number),
+                shown::amount(r.base),
+                shown::amount(r.vat),
+                shown::text(r.description),
             ]);
         }
         let period = Period::of(doc.date);
@@ -86,15 +83,10 @@ impl PrintForm for ComplaintForm {
         let sheets = ComplaintHeader::read_draft(&doc.header)
             .strict()?
             .sheets
-            // saturate: a draft without the number of sheets prints 0
-            .unwrap_or(0);
+            .filter(|sheets| *sheets > 0);
         let summary = vec![json!([
             "Копії документів, що засвідчують факт сплати податку або отримання товарів / послуг, аркушів",
-            if sheets > 0 {
-                sheets.to_string()
-            } else {
-                String::new()
-            }
+            shown::text(sheets)
         ])];
         let frame = data::document_frame(ctx, doc, "Заява зі скаргою (Д6)");
         let data = json!({
@@ -110,7 +102,7 @@ impl PrintForm for ComplaintForm {
             "statement": "Відповідно до пункту 201.10 статті 201 розділу V Кодексу заявляю про допущення продавцем товарів / послуг помилок при зазначенні обов'язкових реквізитів податкової накладної та/або порушення продавцем / покупцем граничних строків реєстрації в Єдиному реєстрі податкових накладних податкової накладної та/або розрахунку коригування.",
             "rows": t.to_json(),
             "summary": summary,
-            "signatures": print::generic::responsible_signatures(&org),
+            "signatures": module_sdk_ledger::print::generic::responsible_signatures(&org),
             "note": "Заява подається в електронній формі (J0215826 / F0215826) у складі декларації з ПДВ за звітний період з кваліфікованим електронним підписом; копії документів подаються до контролюючого органу в строки подання декларації (п. 201.10 ПКУ). Цей примірник — друкований вигляд.",
         });
         Ok(PrintSource::new(

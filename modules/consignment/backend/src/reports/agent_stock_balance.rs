@@ -7,12 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use engine::accounting::reports::PeriodParams;
-use engine::core_catalogs::ItemData;
-use engine::kinds::{Counterparty, Item};
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kinds::{Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::{
     DimValue, FieldSet, Ref, ReportParams, ReportRow as TypedReportRow, ReportRowValues,
     ReportTotals, TypedRow,
 };

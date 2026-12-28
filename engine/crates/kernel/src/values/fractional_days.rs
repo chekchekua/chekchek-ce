@@ -1,4 +1,4 @@
-//! Calendar days with a fraction ([`FractionalDays`]): a vacation entitlement balance, the days of
+//! Days with a fraction ([`FractionalDays`]): a vacation entitlement balance, the days of
 //! a proportional vacation (ст. 6 Закону «Про відпустки»: the days earned for the time worked), the
 //! days compensated at dismissal (ст. 24), the days granted in advance. Part of a day is kept until
 //! a rule rounds it to a whole day; [`super::Days`] are whole calendar days and do not add up with

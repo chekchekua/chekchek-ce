@@ -1,13 +1,17 @@
 //! Closing step `assets.depreciation` (order 20): monthly accounting depreciation (Dt expense account
-//! Ct 131/132/133) and tax depreciation (register `assets.tax_depreciation`) of all assets in use.
+//! Ct 131/132/133) and tax depreciation (register `assets.tax_depreciation`) of all assets in use,
+//! with the income of the assets found by inventory counts (Dt 69 Ct 745), which follows their
+//! depreciation.
 
 pub mod accrual;
 pub mod period;
+pub(crate) mod warnings;
 
-use engine::acc;
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::closing::RunningTotal;
+use module_sdk_ledger::prelude::*;
 
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::{Gate, RuleScope};
 use period::compute_period;
 
 /// Code of the closing step (and the source of its movements).
@@ -42,6 +46,9 @@ impl ClosingStep for DepreciationStep {
                 acc::ADMINISTRATIVE_EXPENSES.code(),
                 acc::SELLING_EXPENSES.code(),
                 acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
+                // Dt 69 Ct 745: the income of the surpluses of an inventory count
+                acc::DEFERRED_INCOME.code(),
+                acc::DONATED_ASSETS_INCOME.code(),
             ]
         }
     }
@@ -57,6 +64,11 @@ impl ClosingStep for DepreciationStep {
         &[crate::sections::DEPRECIATION_PREVIEW]
     }
 
+    fn running_total(&self, _period: Period) -> RunningTotal {
+        // The plan of an asset on the date less its accumulated depreciation.
+        RunningTotal::OfBooks
+    }
+
     fn scope(&self) -> StepScope {
         StepScope::EveryMonth
     }
@@ -65,7 +77,9 @@ impl ClosingStep for DepreciationStep {
         let read = cx.read();
         let calc = compute_period(&read, org, period)?;
         let movements = calc.movements(&read, period)?;
+        let accrued = warnings::accrued(&calc, period, period);
         let mut diagnostics = calc.diagnostics;
+        diagnostics.extend(accrued);
         // The rules of the registry check the asset accounts against the state of the asset and the
         // capital investments (in one check).
         diagnostics.extend(cx.check_rules(

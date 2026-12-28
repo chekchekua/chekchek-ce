@@ -18,10 +18,10 @@
 //! never total more than the act), so the rule guards the books: it reports an overpaid act written
 //! around the API (kept as a guard).
 
-use engine::RuleMeta;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::{
+use module_sdk_ledger::RuleMeta;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
 };
 use serde_json::json;

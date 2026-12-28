@@ -39,8 +39,7 @@ impl Query for RatesCheck {
     const NAME: &'static str = "rates.check";
     /// The rates are read by everyone.
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Public;
-    const DESCRIPTION: &'static str =
-        "Що змінить новий курс з дати: курс, який він замінить, і закриті періоди";
+    const DESCRIPTION: &'static str = "Що змінить новий курс: попередній курс і закриті періоди";
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
     type Speed = crate::usecase::Fast;
     type Input = RatesCheckInput;

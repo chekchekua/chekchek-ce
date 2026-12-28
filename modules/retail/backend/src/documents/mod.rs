@@ -23,8 +23,10 @@ pub mod retail_surplus;
 pub mod retail_transfer_in;
 pub mod retail_transfer_out;
 pub mod retail_writeoff;
+pub(crate) mod shortage_vat;
+pub(crate) mod store_parts;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Codes of the document types.
 pub mod codes {

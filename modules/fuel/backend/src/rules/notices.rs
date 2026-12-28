@@ -1,8 +1,9 @@
-//! The notice catalogue of the module `fuel` (the framework is `engine::notice`), registered by
+//! The notice catalogue of the module `fuel` (the framework is `module_sdk_ledger::notice`),
+//! registered by
 //! [`super::register`]: the warnings of the waybill, the norm order and the card of a vehicle, and
 //! the diagnostics of the closing check `fuel.check`.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// The chain of waybills of a vehicle is kept by the program: a waybill posted before a document
 /// entered back-dated keeps the fuel and the norm it was posted with.
@@ -22,7 +23,7 @@ const REPOST: Fix = Fix::method(
 /// «Нараховувати ПЗ з ПДВ» flag is on by default, and an accountant who clears it is warned.
 const FUEL_Q1: NoticeNorm = NoticeNorm::Reading;
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `fuel`.
     pub enum FuelNotice {
         /// The closing check: the fuel at the departure or the refuelling of a posted waybill

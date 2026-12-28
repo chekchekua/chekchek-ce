@@ -22,15 +22,16 @@
 //! The warning names the filed file, the changed lines (filed → books) and the draft with its
 //! underpayment and fine.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::{ReturnOfMonth, vat_return_of_month};
+use module_sdk_ledger::typed::TypedRow;
 
 use super::plan::{Action, Plan, PlanLine};
 use super::{VAT_CORRECTION, VatCorrectionHeader, exported, plan};
 use crate::model::rates::{money, ua_date};
 use crate::rules::VatNotice;
 use crate::vat_return::queries::filed::Filed;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// What [`draft_for`] did for the months of a run: the drafts saved and the warnings.
 #[derive(Debug, Default)]
@@ -145,6 +146,13 @@ pub fn draft_for(
         let Some(rev) = filed.latest(period) else {
             continue;
         };
+        // A month inside another return has none of its own, so the run changed nothing in it.
+        if !matches!(
+            vat_return_of_month(&ctx.read(), org, period)?,
+            ReturnOfMonth::Return(_)
+        ) {
+            continue;
+        }
         let filed_on = ua_date(rev.submission.d_fill);
         let p = plan(&ctx.read(), org, period, today, None)?;
         let changed = changed_lines(&p.lines);

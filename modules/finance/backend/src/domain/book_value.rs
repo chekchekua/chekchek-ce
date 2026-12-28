@@ -3,13 +3,14 @@
 //! hryvnias of the payment at the rate of its date is the exchange difference of the settled part.
 //!
 //! [`Carried`] is a balance of a contract: what is owed in the currency of the contract and the
-//! hryvnias it is carried at. It is not a [`kernel::Valued`] (an amount with its hryvnias at a
-//! rate): a hryvnia loan carried less a fee not amortised yet owes its principal (`owed`, the
-//! nominal, in hryvnias) and is carried at less (`book`), so the two numbers of a hryvnia balance
-//! differ by the fee left. The register `finance.debt` keeps them as `curAmount` and `amount`; the
-//! type keeps the two meanings apart from the «amount in the currency» of a payment.
+//! hryvnias it is carried at. It is not a [`module_sdk_ledger::kernel::Valued`] (an amount with its
+//! hryvnias at a rate): a hryvnia loan carried less a fee not amortised yet owes its principal
+//! (`owed`, the nominal, in hryvnias) and is carried at less (`book`), so the two numbers of a
+//! hryvnia balance differ by the fee left. The register `finance.debt` keeps them as `curAmount`
+//! and `amount`; the type keeps the two meanings apart from the «amount in the currency» of a
+//! payment.
 
-use kernel::{Amount, CurAmount, Currency, KernelError};
+use module_sdk_ledger::kernel::{Amount, CurAmount, Currency, KernelError};
 
 /// The hryvnia book value of `part` of a balance `(uah, cur)`.
 pub fn share(uah: Amount, owed: CurAmount, part: CurAmount) -> Amount {

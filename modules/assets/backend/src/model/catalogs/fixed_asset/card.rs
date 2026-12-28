@@ -2,12 +2,12 @@
 //! the estimates in effect for a month, its depreciation plans and the kinds of depreciation of
 //! its accounting class and tax group.
 
-use engine::analytics::CostAddress;
-use engine::assets::{FixedAsset, FixedAssetData};
-use engine::prelude::*;
-use engine::typed::{Account, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::analytics::address_history::AddressHistory;
+use module_sdk_ledger::assets::{FixedAsset, FixedAssetData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, FieldSet, Ref, TypedRow};
 
-use super::expense_history::AddressRevision;
 use super::validate::check_data;
 use super::{CATALOG, DepreciationFields};
 use crate::domain::estimates::{self, Estimates, Revision};
@@ -35,12 +35,20 @@ pub struct AssetCard {
     pub tax_method: Method,
     pub tax_life: Months,
     pub tax_residual: Amount,
+    /// The date since which the asset is a non-production one (ПКУ пп. 138.3.2); `None` for an
+    /// asset used in the business.
+    pub non_production_from: Option<Date>,
+    /// The accelerated tax depreciation of п. 43-1 підрозд. 4 розд. XX ПКУ is chosen.
+    pub accelerated: bool,
+    /// The date since which the conditions of п. 43-1 are breached while the asset stays on the
+    /// books (rent, free use, the taxpayer gives the right up).
+    pub accelerated_ended_on: Option<Date>,
     /// History of the estimates (`estimateHistory`): empty when they never changed after
     /// depreciation was accrued; otherwise the original estimates and every change.
     pub history: Vec<Revision>,
     /// History of the cost address (`expenseHistory`): empty when it never changed after
     /// depreciation was accrued; otherwise the original address and every change.
-    pub expense_history: Vec<AddressRevision>,
+    pub expense_history: AddressHistory,
 }
 
 impl AssetCard {
@@ -48,13 +56,10 @@ impl AssetCard {
     /// that applies from it or earlier; the original ones before the first change).
     pub fn for_period(&self, period: Period) -> AssetCard {
         let mut card = self.clone();
-        if let Some(r) = self
-            .expense_history
-            .iter()
-            .rev()
-            .find(|r| r.from.is_none_or(|from| from <= period))
+        if let Some(r) = self.expense_history.in_force(period)
+            && let Some(expense) = &r.expense
         {
-            card.expense = r.expense.clone();
+            card.expense = expense.clone();
         }
         if let Some(r) = self
             .history
@@ -168,14 +173,21 @@ impl AssetCard {
             tax_method,
             tax_life,
             tax_residual,
+            non_production_from: dep
+                .non_production_from
+                .filter(|_| dep.non_production == Some(true)),
+            accelerated: dep.accelerated == Some(true),
+            accelerated_ended_on: dep
+                .accelerated_ended_on
+                .filter(|_| dep.accelerated == Some(true)),
             history: estimates::parse_history(data)?,
-            expense_history: super::expense_history::parse_history(data)?,
+            expense_history: AddressHistory::parse(data)?,
         })
     }
 
     /// Loads and parses a card, checking that it belongs to the organization.
     pub fn load(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         id: Ref<FixedAsset>,
     ) -> Result<AssetCard> {
@@ -208,6 +220,7 @@ impl AssetCard {
             method: self.method,
             expected_output: self.expected_output,
             reporting_from: None,
+            object: None,
         }
     }
 
@@ -222,6 +235,7 @@ impl AssetCard {
             // (ПКУ пп. 138.3.1 абз. 1 — «відповідно до національних положень»).
             expected_output: self.expected_output,
             reporting_from: None,
+            object: None,
         }
     }
 
@@ -240,6 +254,38 @@ impl AssetCard {
     /// Whether both depreciations are one-off, so the monthly closing step has nothing to accrue.
     pub fn fully_one_off(&self) -> bool {
         self.accounting_one_off() && self.tax_one_off()
+    }
+
+    /// Whether the asset is a non-production one on `date` (ПКУ пп. 138.3.2).
+    pub fn non_production_on(&self, date: Date) -> bool {
+        self.non_production_from.is_some_and(|from| from <= date)
+    }
+
+    /// Whether `period` gives no tax depreciation because the asset is a non-production one: the
+    /// months after the month of its transfer, as the depreciation stops (НП(С)БО 7 п. 29 абз. 4,
+    /// by analogy, unverified), and every month of an asset put into use as such.
+    pub fn no_tax_depreciation(&self, commissioned_on: Date, period: Period) -> bool {
+        self.non_production_from
+            .is_some_and(|from| from <= commissioned_on || Period::of(from) < period)
+    }
+
+    /// The month in which the card breaches the conditions of п. 43-1: the date of the card or the
+    /// transfer to non-production assets («використовуються у власній господарській діяльності»).
+    pub fn acceleration_broken_in(&self) -> Option<Period> {
+        self.accelerated_ended_on
+            .into_iter()
+            .chain(self.non_production_from)
+            .min()
+            .filter(|_| self.accelerated)
+            .map(Period::of)
+    }
+
+    /// Whether the tax depreciation of `period` goes by п. 43-1 підрозд. 4 розд. XX ПКУ.
+    pub fn accelerated_in(&self, period: Period) -> bool {
+        self.accelerated
+            && self
+                .acceleration_broken_in()
+                .is_none_or(|broken| period <= broken)
     }
 
     /// Whether the asset is an intangible one.

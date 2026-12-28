@@ -78,6 +78,13 @@ fn receiver_is(toks: &[crate::lexer::Token], i: usize, words: &[&str]) -> bool {
     false
 }
 
+/// `data.hire_date.name()`: the name of the declared field, not its value.
+fn names_the_field(toks: &[crate::lexer::Token], i: usize) -> bool {
+    toks.get(i + 1).is_some_and(|p| p.is_punct('.'))
+        && ident(toks.get(i + 2)) == "name"
+        && toks.get(i + 3).is_some_and(|p| p.is_punct('('))
+}
+
 /// A file where the books are made.
 pub fn books_made_in(path: &str) -> bool {
     let in_scope =
@@ -121,7 +128,8 @@ pub fn run(input: &Input) -> Vec<Violation> {
             };
             let access = i > 0
                 && toks[i - 1].is_punct('.')
-                && !toks.get(i + 1).is_some_and(|p| p.is_punct('('));
+                && !toks.get(i + 1).is_some_and(|p| p.is_punct('('))
+                && !names_the_field(toks, i);
             if access && (any_receiver || receiver_is(toks, i, words)) {
                 out.push(Violation::new(
                     &u.path,
@@ -149,6 +157,7 @@ mod tests {
             let t = profile.on(date).tax_system();
             let h = data.hire_date;
             let f = employment.on(date).hire_date();
+            let n = EmployeeData::F.hire_date.name();
         }"#;
         assert_eq!(
             found(run, "mod-x", "modules/x/backend/src/documents/a.rs", src),

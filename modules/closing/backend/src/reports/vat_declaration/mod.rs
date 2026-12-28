@@ -5,17 +5,17 @@
 //! builds the file for the DPS through `regforms` (form J0200126).
 //!
 //! The closing module does not depend on the VAT module: the declaration comes from the provider of
-//! the port `engine::ports::VatReturn`. Without the VAT module the report explains that the
-//! declaration is not available.
+//! the port `module_sdk_ledger::ports::VatReturn`. Without the VAT module the report explains that
+//! the declaration is not available.
 
 pub mod print {
     pub mod vat_declaration_print;
 }
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::params_object;
-use engine::typed::{
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::params_object;
+use module_sdk_ledger::typed::{
     DocFields, FieldSet, Kind, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow,
 };
 use serde::Deserialize;
@@ -34,7 +34,7 @@ pub struct VatDeclarationLine {
     pub vat: Amount,
 }
 
-/// The VAT declaration of a month (`engine::ports::VatReturnFigures`).
+/// The VAT declaration of a month (`module_sdk_ledger::ports::VatReturnFigures`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VatDeclaration {
@@ -60,13 +60,9 @@ pub struct VatDeclaration {
 /// (lines 1–9), 2 is «Податковий кредит» (10–17, including 16 and 16.1), 3 is «Розрахунки з
 /// бюджетом» (18–21).
 pub fn section_of(code: &str) -> u8 {
-    let major: u32 = code
-        .split('.')
-        .next()
-        // saturate: a period text without its month gives month 0, which is rejected below
-        .and_then(|m| m.parse().ok())
-        // saturate: a period text without its month gives month 0, which is rejected below
-        .unwrap_or(0);
+    let major = code.split('.').next();
+    // saturate: the codes are those of the form, all numbers («10.1»)
+    let major: u32 = major.and_then(|m| m.parse().ok()).unwrap_or(0);
     match major {
         0..=9 => 1,
         10..=17 => 2,
@@ -86,7 +82,7 @@ pub const SECTIONS: [&str; 3] = [
 
 /// The VAT declaration of `org` for `period` from the VAT module.
 pub fn vat_declaration(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<VatDeclaration> {
-    let Some(vat) = ctx.port::<dyn engine::ports::VatReturn>() else {
+    let Some(vat) = ctx.port::<dyn module_sdk_ledger::ports::VatReturn>() else {
         return Err(Error::business(
             "Декларація з ПДВ недоступна: модуль обліку ПДВ не підключено",
         ));
@@ -180,11 +176,12 @@ impl Report for VatDeclarationReport {
         let (org, period) = vat_declaration_params(params)?;
         let org_name = ctx.catalog_item_of(Organization::CODE, &org)?.name;
         let d = vat_declaration(ctx, &org, period)?;
-        let form = if engine::tax_profile::profile_on(ctx, &org, period.last_day())?.is_fop() {
-            "F0200126"
-        } else {
-            "J0200126"
-        };
+        let form =
+            if module_sdk_ledger::tax_profile::profile_on(ctx, &org, period.last_day())?.is_fop() {
+                "F0200126"
+            } else {
+                "J0200126"
+            };
         let mut r = ReportResult::new(
             format!("Податкова декларація з податку на додану вартість ({form})"),
             format!("{org_name} · {} · грн", period_title(period).to_lowercase()),

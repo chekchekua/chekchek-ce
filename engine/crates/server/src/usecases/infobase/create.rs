@@ -111,35 +111,8 @@ impl ServerUseCase for Create {
         if let Some(first) = &input.first_user {
             crate::server_admin::check_length("firstUser.password", &first.password)?;
         }
-        let template = input.template.code();
-        let available = super::templates(ctx)?;
-        let volume = templates::parse_volume(input.volume.map(|v| v.get()));
-        let through = input.through.as_deref().filter(|t| !t.is_empty());
         check_unique_name(&dir.registry()?, &input.name, None)?;
-        let from_image = match volume {
-            Some(v) if template != templates::EMPTY => {
-                let target = templates::target(through, app.today())?;
-                crate::demo_image::find(template, v, target).is_some()
-            }
-            Some(_) | None => false,
-        };
-        templates::check_reference_data(app, template, from_image)?;
-        let year = match volume {
-            Some(_) => {
-                templates::check_volume(&available, template, input.year)?;
-                None
-            }
-            None => match through {
-                // The year of the limit; the demo module checks the month and the year itself.
-                Some(t) => {
-                    let year = templates::story_year(template, input.year, t)?;
-                    templates::resolve(&available, template, None)?;
-                    Some(year)
-                }
-                None => templates::resolve(&available, template, input.year)?,
-            },
-        };
-        let story_through = through.filter(|_| volume.is_none());
+        let demo = Demo::of(&input, ctx)?;
         // The id is reserved by creating its directory under the registry lock; the database is
         // then created and seeded without the lock (a demo database takes seconds).
         let id = dir.with_registry(|r| {
@@ -149,33 +122,18 @@ impl ServerUseCase for Create {
                 .map_err(|e| io_error("створення теки бази", &e))?;
             Ok(id)
         })?;
-        let seeded = match volume {
-            Some(v) => create_volume(app, dir, &id, template, v, through),
-            None => create_seeded(app, dir, &id, &available, template, year, story_through)
-                .map(|c| (c, None)),
-        };
-        let caller = ctx.caller().clone();
+        let seeded = demo.fill(app, dir, &id);
         let services = ctx.services();
-        let mut details = serde_json::json!({"template": template, "year": year,
-                                             "volume": volume.map(|v| v.code())});
-        if let Some(t) = story_through {
-            details["through"] = serde_json::json!(t);
-        }
-        let event = super::event(
-            ctx,
-            crate::catalog::journal::Action::BaseCreated,
-            &id,
-            &input.name,
-            details,
-        );
+        let action = crate::catalog::journal::Action::BaseCreated;
+        let event = super::event(ctx, action, &id, &input.name, demo.journal());
         let registered = seeded.and_then(|(mut conn, seeding)| {
             let now = now_rfc3339();
             let entry = BaseEntry {
                 id: id.clone(),
                 name: input.name.clone(),
                 file: Layout::base_file_relative(&id),
-                template: template.to_string(),
-                template_year: year,
+                template: demo.template.to_string(),
+                template_year: demo.year,
                 created_at: now.clone(),
                 // The creation counts as an opening
                 last_opened_at: Some(now),
@@ -192,33 +150,13 @@ impl ServerUseCase for Create {
             // to the registry, so once `infobase.list` shows it, it already has users (an anonymous
             // network caller cannot become the first user of somebody else's new database).
             let first = match &input.first_user {
-                Some(first) => {
-                    let made = crate::usecases::auth::first_user_create::create_first_on(
-                        app,
-                        &mut conn,
-                        &first.name,
-                        first.position.as_deref(),
-                        &first.password,
-                    )
-                    .and_then(|user| {
-                        crate::usecases::auth::open_session_on(
-                            app,
-                            services,
-                            &mut conn,
-                            &id,
-                            &user,
-                            &caller,
-                            crate::usecases::auth::Verified::Created,
-                        )
-                    });
-                    match made {
-                        Ok(login) => Some(login),
-                        Err(e) => {
-                            close(conn);
-                            return Err(e);
-                        }
+                Some(first) => match first_login(ctx, &mut conn, &id, first) {
+                    Ok(login) => Some(login),
+                    Err(e) => {
+                        close(conn);
+                        return Err(e);
                     }
-                }
+                },
                 None => None,
             };
             close(conn);
@@ -241,7 +179,7 @@ impl ServerUseCase for Create {
                 return Err(e);
             }
         };
-        tracing::info!(base = %id, template, volume = ?volume, "базу створено");
+        tracing::info!(base = %id, template = demo.template, volume = ?demo.volume, "базу створено");
         let Some((token, info)) = first else {
             return Ok(CreateOutput {
                 id,
@@ -262,18 +200,118 @@ impl ServerUseCase for Create {
     }
 }
 
+/// The checked demo data of a new database ([`templates::EMPTY`]: none).
+struct Demo<'a> {
+    template: &'static str,
+    available: Vec<templates::Template>,
+    volume: Option<engine::demo::Volume>,
+    year: Option<i32>,
+    through: Option<&'a str>,
+}
+
+impl<'a> Demo<'a> {
+    fn of(input: &'a CreateInput, ctx: &mut Ctx<'_>) -> Result<Demo<'a>, Error> {
+        let app = ctx.app();
+        let template = input.template.code();
+        let available = super::templates(ctx)?;
+        let volume = templates::parse_volume(input.volume.map(|v| v.get()));
+        let through = input.through.as_deref().filter(|t| !t.is_empty());
+        let from_image = match volume {
+            Some(v) if template != templates::EMPTY => {
+                let target = templates::target(through, app.today())?;
+                crate::demo_image::find(template, v, target).is_some()
+            }
+            Some(_) | None => false,
+        };
+        templates::check_reference_data(app, template, from_image)?;
+
+        let year = match (volume, through) {
+            (Some(_), _) => {
+                templates::check_volume(&available, template, input.year)?;
+                None
+            }
+            // The year of the limit; the demo module checks the month and the year itself.
+            (None, Some(t)) => {
+                let year = templates::story_year(template, input.year, t)?;
+                templates::resolve(&available, template, None)?;
+                Some(year)
+            }
+            (None, None) => templates::resolve(&available, template, input.year)?,
+        };
+        Ok(Demo {
+            template,
+            available,
+            volume,
+            year,
+            through,
+        })
+    }
+
+    /// Creates the file of database `id` with this demo data.
+    fn fill(&self, app: &engine::App, dir: &CatalogDirectory, id: &str) -> Result<Filled, Error> {
+        let Some(volume) = self.volume else {
+            let conn = create_seeded(app, dir, id, self)?;
+            return Ok((conn, None));
+        };
+        create_volume(app, dir, id, self.template, volume, self.through)
+    }
+
+    /// The details of the journal row.
+    fn journal(&self) -> serde_json::Value {
+        let mut details = serde_json::json!({"template": self.template, "year": self.year,
+                                             "volume": self.volume.map(|v| v.code())});
+        if let (None, Some(t)) = (self.volume, self.through) {
+            details["through"] = serde_json::json!(t);
+        }
+        details
+    }
+}
+
+/// A new database, and the seeding that `infobase.demo.extend` goes on with.
+type Filled = (rusqlite::Connection, Option<templates::Seeding>);
+
+/// Creates the first user of the new database `id` and the session of that user.
+fn first_login(
+    ctx: &Ctx<'_>,
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    first: &CreateInputFirstUser,
+) -> Result<(String, crate::auth::SessionInfo), Error> {
+    use crate::usecases::auth;
+    let user = auth::first_user_create::create_first_on(
+        ctx.app(),
+        conn,
+        &first.name,
+        first.position.as_deref(),
+        &first.password,
+    )?;
+    auth::open_session_on(
+        ctx.app(),
+        ctx.services(),
+        conn,
+        id,
+        &user,
+        ctx.caller(),
+        auth::Verified::Created,
+    )
+}
+
 fn create_seeded(
     app: &engine::App,
     ib: &CatalogDirectory,
     id: &str,
-    available: &[templates::Template],
-    template: &str,
-    year: Option<i32>,
-    through: Option<&str>,
+    demo: &Demo<'_>,
 ) -> Result<rusqlite::Connection, Error> {
     let mut conn = ib.create_file(app, id)?;
-    if let Some(year) = year
-        && let Err(e) = templates::seed(app, &mut conn, available, template, year, through)
+    if let Some(year) = demo.year
+        && let Err(e) = templates::seed(
+            app,
+            &mut conn,
+            &demo.available,
+            demo.template,
+            year,
+            demo.through,
+        )
     {
         close(conn);
         return Err(e);
@@ -291,7 +329,7 @@ fn create_volume(
     template: &str,
     volume: engine::demo::Volume,
     through: Option<&str>,
-) -> Result<(rusqlite::Connection, Option<templates::Seeding>), Error> {
+) -> Result<Filled, Error> {
     let target = templates::target(through, app.today())?;
     if let Some((image, manifest)) = crate::demo_image::find(template, volume, target) {
         match open_image(app, ib, id, &image) {

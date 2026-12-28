@@ -114,7 +114,7 @@
 
 ```json
 {"org":"$org","date":"2026-11-30"}
-→ [{"division":"$boiler","name":"Котельня","kind":"AUXILIARY","closingLevel":1,"warehouse":null,"wipMethod":"NONE","directBase":"DIRECT_MATERIALS","overheadBase":"DIRECT_WAGES","capacityMeasure":"OUTPUT_QTY","normalCapacity":null,"fixedOverheadNorm":null,"outputKind":"PRODUCTS","source":null},{"division":"$shop","name":"Цех","kind":"MAIN","closingLevel":2,"warehouse":null,"wipMethod":"NONE","directBase":"DIRECT_MATERIALS","overheadBase":"DIRECT_WAGES","capacityMeasure":"OUTPUT_QTY","normalCapacity":null,"fixedOverheadNorm":null,"outputKind":"PRODUCTS","source":null}]
+→ [{"division":"$boiler","name":"Котельня","kind":"AUXILIARY","closingLevel":1,"warehouse":null,"wipMethod":"NONE","directBase":"DIRECT_MATERIALS","overheadBase":"DIRECT_WAGES","capacityMeasure":"OUTPUT_QTY","normalCapacity":null,"fixedOverheadNorm":null,"outputKind":"PRODUCTS","serves":[],"source":null},{"division":"$shop","name":"Цех","kind":"MAIN","closingLevel":2,"warehouse":null,"wipMethod":"NONE","directBase":"DIRECT_MATERIALS","overheadBase":"DIRECT_WAGES","capacityMeasure":"OUTPUT_QTY","normalCapacity":null,"fixedOverheadNorm":null,"outputKind":"PRODUCTS","serves":[],"source":null}]
 ```
 
 ### production.materials.fill
@@ -139,7 +139,7 @@
 
 ```json
 {"doc":{"type":"production.material_issue","org":"$org","date":"2026-09-02","header":{"outputQty":5000,"warehouse":"$raw","division":"$press","product":"$oil"},"tables":{}}}
-→ {"id":"$fill1","type":"production.material_issue","org":"$org","number":"","date":"2026-09-02","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"outputQty":"5000.000","warehouse":"$raw","division":"$press","product":"$oil","expense":{"account":"23"},"derivedValues":{"division":"$press"},"warehouse$":"Склад сировини","division$":"Пресовий цех","expense$":"23","product$":"Олія соняшникова нерафінована","requestedBy$role":null,"requestedBy$role$":null,"approvedBy$role":null,"approvedBy$role$":null,"issuedBy$role":null,"issuedBy$role$":null,"receivedB…
+→ {"id":"$fill1","type":"production.material_issue","org":"$org","number":"","date":"2026-09-02","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"outputQty":"5000.000","warehouse":"$raw","division":"$press","product":"$oil","expense":{"account":"23"},"basis":"","derivedValues":{"division":"$press"},"warehouse$":"Склад сировини","division$":"Пресовий цех","expense$":"23","product$":"Олія соняшникова нерафінована","requestedBy$role":null,"requestedBy$role$":null,"approvedBy$role":null,"approvedBy$role$":null,"issuedBy$role":null,"issuedBy$role$":null…
 ```
 
 Помилки з випадків:
@@ -165,11 +165,11 @@
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «D2 Насосний завод — два переділи, середня, планова з НЗВ, корпуси через місяць, ціна заднім числом», крок 23):
+Приклад (Сценарій «Встановлення планової собівартості — «Заповнити за специфікацією» віднімає зворотні відходи», крок 6):
 
 ```json
-{"org":"$org","item":"$p50","date":"2026-10-31"}
-→ {"item":"$p50","bom":"$production.bom:00001","bom$":"НЦ-50 — основна","rows":[{"item":"$p50","article":"$expense_item:semis_own","article$":"Напівфабрикати власного виробництва","amount":"895.5000"},{"item":"$p50","article":"$expense_item:purchased_semis","article$":"Купівельні напівфабрикати та комплектуючі","amount":"2000.0000"}],"total":"2895.5000","missing":[]}
+{"org":"$org","item":"$table","date":"2026-11-30"}
+→ {"item":"$table","bom":"$production.bom:00003","bom$":"Стіл — основна","rows":[{"item":"$table","article":"$expense_item:fuel_energy","article$":"Паливо й енергія на технологічні цілі","amount":"17.1289"},{"item":"$table","article":"$expense_item:production_materials","article$":"Матеріали, передані у виробництво","amount":"560.0000"}],"total":"577.1289","missing":[]}
 ```
 
 Помилки з випадків:
@@ -199,8 +199,8 @@
 Приклад (Сценарій «Встановлення планової собівартості — «Заповнити за специфікацією» ставить статтю «Матеріали»», крок 5):
 
 ```json
-{"doc":{"type":"production.planned_cost_setting","org":"$org","date":"2026-11-30","header":{},"tables":{"rows":[{"product":"$bread","expenseItem":"$expense_item:production_materials","amount":"12.3000","product$":"Хліб","expenseItem$":"Матеріали, передані у виробництво"}]}}}
-→ {"id":"$id5","type":"production.planned_cost_setting","org":"$org","number":"","date":"2026-11-30","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{},"tables":{"rows":[{"product":"$bread","expenseItem":"$expense_item:production_materials","amount":"12.3000","product$":"Хліб","expenseItem$":"Матеріали, передані у виробництво"}]},"totals":{"items":1},"parties":[],"typeLabel":"Встановлення планової собівартості","org$":"ТОВ «Тестова організація»","availableActions":[{"id":"create","enabled":true},{"id":"copy","enabled":false,"reason":"Документ ще не …
+{"doc":{"type":"production.planned_cost_setting","org":"$org","date":"2026-11-30","header":{},"tables":{"rows":[{"product":"$bread","expenseItem":"$expense_item:production_materials","amount":"12.3000","unitTotal":"12.3000","product$":"Хліб","expenseItem$":"Матеріали, передані у виробництво"}]}}}
+→ {"id":"$id5","type":"production.planned_cost_setting","org":"$org","number":"","date":"2026-11-30","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{},"tables":{"rows":[{"product":"$bread","expenseItem":"$expense_item:production_materials","amount":"12.3000","unitTotal":"12.3000","product$":"Хліб","expenseItem$":"Матеріали, передані у виробництво"}]},"totals":{"items":1},"parties":[],"typeLabel":"Встановлення планової собівартості","org$":"ТОВ «Тестова організація»","availableActions":[{"id":"create","enabled":true},{"id":"copy","enabled":false,"re…
 ```
 
 Помилки з випадків:
@@ -230,7 +230,7 @@
 
 ```json
 {"doc":{"type":"production.output","org":"$org","date":"2026-11-12","header":{"division":"$shop","warehouse":"$pantry"},"tables":{"products":[{"item":"$body","qty":10}]}}}
-→ {"id":"$id4","type":"production.output","org":"$org","number":"","date":"2026-11-12","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"division":"$shop","warehouse":"$pantry","backflush":false,"derivedValues":{"division":"$shop"},"division$":"Цех корпусних меблів","warehouse$":"Комора цеху","master$role":null,"master$role$":null,"storekeeper$role":null,"storekeeper$role$":null,"inspector$role":null,"inspector$role$":null},"tables":{"products":[{"item":"$body","qty":"10.000","byProduct":false,"plannedPrice":"0.0000","plannedAmount":"0.00","item$":"…
+→ {"id":"$id4","type":"production.output","org":"$org","number":"","date":"2026-11-12","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"division":"$shop","warehouse":"$pantry","backflush":false,"basis":"","derivedValues":{"division":"$shop"},"division$":"Цех корпусних меблів","warehouse$":"Комора цеху","master$role":null,"master$role$":null,"storekeeper$role":null,"storekeeper$role$":null,"inspector$role":null,"inspector$role$":null},"tables":{"products":[{"item":"$body","qty":"10.000","byProduct":false,"plannedPrice":"0.0000","plannedAmount":"0.00…
 ```
 
 ### production.wipCount.fill

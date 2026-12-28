@@ -13,10 +13,10 @@
 //! calculator of the income book, whose result must not depend on the day it runs
 //! (`engine.calculator_reads_no_today`).
 
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::model::status::Timeline;
 

@@ -5,11 +5,13 @@
 //! results of [`crate::payroll::calc::taxes`]) and writes them by the identifiers of these fields.
 
 use chrono::NaiveDate;
-use engine::kinds::{Contract, Counterparty, Employee};
-use engine::links::{Executes, Source};
-use engine::prelude::*;
-use engine::typed::{Account, AnyDoc, DocFields, DocTables, DocTotals, Kind, Link, Ref, TableId};
-use kernel::{Hours, Percent};
+use module_sdk_ledger::kernel::{FractionalDays, Hours, Percent};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Employee};
+use module_sdk_ledger::links::{Executes, Source};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    Account, AnyDoc, DocFields, DocTables, DocTotals, Kind, Link, Ref, TableId,
+};
 
 /// The rate (ставка) of a row's position: the same type as in the employment terms, with the same
 /// JSON (`"0.5"`).
@@ -28,6 +30,11 @@ pub struct PayrollAccrualHeader {
         derived(crate::documents::follow::MONTH_OF_DATE_RULE, &["date"])
     )]
     pub period: Period,
+    /// The salary of the month counts a day worked in part by its hours
+    /// ([`crate::payroll::calc::salary::Worked`]). Blank: the payroll was filled before that rule,
+    /// and the recalculation of the month keeps whole days.
+    #[field(no_meta)]
+    pub part_days: Option<bool>,
 }
 
 /// A row of «Нарахування»: an accrual of an employee by kind for a month of action.
@@ -51,6 +58,12 @@ pub struct AccrualLine {
     /// calendar days of a vacation or a sick leave.
     #[field(label = "Дні", default)]
     pub days: i64,
+    /// Of the days, the part not worked by the timesheet: a day of 4 hours of 8 is 0.5.
+    #[field(
+        label = "Невідпрацьовано частин днів",
+        hint = "За табелем: день, у якому годин менше за норму, входить в оклад часткою — години / норма дня"
+    )]
+    pub short_days: Option<FractionalDays>,
     #[field(label = "Норма днів")]
     pub norm_days: Option<i64>,
     #[field(label = "Ставка")]
@@ -78,7 +91,7 @@ pub struct AccrualLine {
     #[field(
         label = "Не оподатковується ПДФО і ВЗ",
         read_only,
-        hint = "Нецільова благодійна допомога, у тому числі матеріальна, за рік сукупно в межах граничного розміру доходу (ПКУ пп. 170.7.3)"
+        hint = "Частина в межах ліміту виду нарахування: нецільова допомога за рік (пп. 170.7.3 ПКУ), подарунки за місяць (пп. 165.1.39), допомога на поховання (пп. 165.1.22), страхові платежі (пп. 164.2.16)"
     )]
     pub exempt: Option<Amount>,
     #[field(label = "Розрахунок", ctor = text)]
@@ -86,6 +99,10 @@ pub struct AccrualLine {
     /// The month of the ESV base of a back-dated wage, set by the calculation.
     #[field(no_meta)]
     pub esv_period: Option<Period>,
+    /// The amount of the salary row is typed by hand and the recalculation keeps it
+    /// ([`crate::payroll::calc::salary::typed_amount`]). Blank: the amount follows the cells.
+    #[field(no_meta)]
+    pub amount_manual: Option<bool>,
     /// Overrides the kind's alimony base flag for the row (Перелік № 146, п. 12 пп. 2).
     #[field(no_meta)]
     pub alimony_base: Option<bool>,
@@ -217,6 +234,10 @@ pub struct PayrollAccrualTotals {
     pub total: Amount,
     #[field(no_meta, default)]
     pub accrued: Amount,
+    /// What `accrued` leaves out: the accrual for the first half of the month, taken off by its own
+    /// row. Absent without one.
+    #[field(no_meta, default)]
+    pub first_half: Amount,
     #[field(no_meta, default)]
     pub psp: Amount,
     #[field(no_meta, default)]

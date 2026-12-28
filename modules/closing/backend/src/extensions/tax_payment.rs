@@ -5,12 +5,14 @@
 //! means a payment of the tax. Posting an advance payment records it as paid in the register
 //! `closing.dividend_advance` (the rule of the payment «до/або одночасно з виплатою дивідендів»).
 
-use engine::extension::{Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey};
-use engine::kinds::Tax;
-use engine::meta::Condition;
-use engine::ports::{TaxPaymentBank, TaxPaymentOp, TaxPaymentView};
-use engine::prelude::*;
-use engine::typed::{ByCap, DocFields, FieldEnum, Kind, NoTables, RegisterRecord};
+use module_sdk_ledger::extension::{
+    Anchor, Checks, Draft, Extension, Moves, Phase, Read, RegisterKey,
+};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::ports::{TaxPaymentBank, TaxPaymentOp, TaxPaymentView};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{ByCap, DocFields, FieldEnum, Kind, NoTables, RegisterRecord};
 
 use crate::registers::dividend_advance::{AdvanceOp, DividendAdvanceRecord};
 
@@ -46,7 +48,7 @@ impl Extension for ProfitTaxPaymentKind {
 
     /// Posting: the advance payment is a payment of the profit tax.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         ext: &Draft<Self>,
         phase: Phase,

@@ -12,7 +12,7 @@ Flutter 3.47 / Dart 3.13, Material 3, `flutter_riverpod`, `go_router`. Шриф�
 
 ```sh
 flutter pub get --enforce-lockfile
-flutter run -d chrome          # або -d linux, на Mac — -d macos
+flutter run -t ../../edition/client/lib/main.dart -d chrome          # або -d linux, на Mac — -d macos
 ```
 
 Типовий сервер — `http://127.0.0.1:8080`. Змінити: `--dart-define=LEDGER_URL=http://…` або в програмі, «Налаштування → Сервер обліку». Сервер приймає сторінки з `localhost`, `127.0.0.1` і `[::1]` на будь-якому порту; інше джерело потребує `ledgerd serve --allow-origin <джерело>`.
@@ -21,18 +21,26 @@ flutter run -d chrome          # або -d linux, на Mac — -d macos
 
 ```
 lib/
-  main.dart, app.dart    запуск, тема, українська локаль, маршрутизатор
-  modules.dart           єдиний перелік клієнтських модулів; імпортує його лише main.dart
+  bootstrap.dart, app.dart  запуск, тема, українська локаль, маршрутизатор
   core/                  клієнт RPC, типізоване API, моделі, Decimal і форматування, налаштування,
                          дизайн-система (core/ui/ds) і генеричні віджети (core/ui)
   shell/                 каркас: бокове меню, верхня панель, Ctrl+K, F1, маршрути
-  features/<фіча>/       екрани: генеричні (довідники, документи, звіти, друк, довідка, налаштування …)
-                         та екрани модулів сервера (vat, payroll, trade …)
+  features/<фіча>/       генеричні екрани (довідники, документи, звіти, друк, довідка, налаштування …)
 test/                    дзеркало lib/; harness_core/ — набір для харнесів; architecture/ — правила нижче
-integration_api/         наскрізні тести проти справжнього ledgerd
 ```
 
-Більшість екранів генеричні: списки, форми, звіти й меню будуються з метаданих, які надсилає сервер (`meta.*`). Власні екрани модуля лежать у `features/<модуль>/`; модуль додає їх в оболонку через `ClientModule` (`<модуль>_module.dart`) і заповнює слоти генеричних екранів з `<модуль>_contributions.dart`.
+Поруч, у тому самому робочому просторі (`pubspec.yaml` у корені, один `pubspec.lock`):
+
+```
+../../modules/<код>/client/   екрани модуля: пакет `oblik_<код>` з теками lib/features/ і test/features/
+../../edition/client/         збірка: edition/client/lib/main.dart, edition/client/lib/modules.dart (єдиний перелік клієнтських модулів),
+                              тести, яким потрібні всі модулі, edition/client/integration_api/ — наскрізні тести
+                              проти справжнього ledgerd
+```
+
+Перелік пакетів і їхні тести — `tool/packages.sh` (`list`, `test`).
+
+Більшість екранів генеричні: списки, форми, звіти й меню будуються з метаданих, які надсилає сервер (`meta.*`). Власні екрани модуля лежать у його пакеті; модуль додає їх в оболонку через `ClientModule` (`<модуль>_module.dart`) і заповнює слоти генеричних екранів з `<модуль>_contributions.dart`.
 
 ## Правила
 
@@ -52,9 +60,9 @@ integration_api/         наскрізні тести проти справжн
 ```sh
 make app-test                    # з кореня репозиторію: dart format, flutter analyze, усі тести
 flutter test                     # тут: unit- і widget-тести, сервер не потрібен
-flutter test test/features/vat   # одна тека
+flutter test ../../modules/vat/client/test/features/vat   # одна тека
 ```
 
 - `test/core`, `test/shell`, `test/features` — unit- і widget-тести на підставному RPC (`test/support/`).
 - `test/integration` — короткі тести проти запущеного `ledgerd`; без змінної `LEDGER_URL` пропускаються.
-- `integration_api/` — шар API клієнта проти справжнього сервера: документи від створення до скасування проведення, кожен звіт із розшифровкою, закриття, ПДВ, зарплата, імпорт виписки. `tool/api_integration.sh` збирає `ledgerd`, створює демо-базу (з пакетом довідкових даних з `OBLIK_DATA_PACKS`, а без цієї змінної — з тестовим пакетом репозиторію), запускає сервер на вільному порту й ці тести. Тести змінюють базу, тому завжди йдуть на свіжій. Теку названо не `integration_test*`, бо такі теки `flutter test` вважає тестами на пристрої.
+- `../../edition/client/integration_api/` — шар API клієнта проти справжнього сервера: документи від створення до скасування проведення, кожен звіт із розшифровкою, закриття, ПДВ, зарплата, імпорт виписки. `tool/api_integration.sh` збирає `ledgerd`, створює демо-базу (з пакетом довідкових даних з `OBLIK_DATA_PACKS`, а без цієї змінної — з тестовим пакетом репозиторію), запускає сервер на вільному порту й ці тести. Тести змінюють базу, тому завжди йдуть на свіжій. Теку названо не `integration_test*`, бо такі теки `flutter test` вважає тестами на пристрої.

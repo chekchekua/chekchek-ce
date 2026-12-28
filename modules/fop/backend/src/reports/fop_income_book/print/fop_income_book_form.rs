@@ -1,12 +1,16 @@
 //! «Книга обліку доходів» `fop.income_book_form`, пп. 296.1.1 ПКУ (a free form; the columns of
 //! наказ № 579): prints the report `fop.income_book` for any year.
 
-use engine::prelude::*;
-use engine::report::{Params, params_object};
-use engine::typed::FieldSet;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{Params, params_object};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 use serde::Serialize;
 
-use crate::reports::params::YearParams;
+use crate::model::status::org_kind;
+use crate::reports::IncomeBook;
+use crate::reports::params::{BookMode, IncomeBookParams, YearParams};
 
 /// The data for the template of the book.
 #[derive(Serialize)]
@@ -19,12 +23,20 @@ struct BookPrint<'a> {
     note: &'a str,
     signatures: Vec<Value>,
 }
-use print::data::{self, Col, Table};
-use print::format;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
 
 use crate::print::common::payer;
 
 const BOOK_TEMPLATE: &str = include_str!("../../../../templates/income_book.typ");
+
+/// The width of the first column.
+const DATE_MM: u32 = 30;
+/// Names a row whose sums the row above includes.
+const OF_WHICH: &str = "у тому числі";
 
 pub const INCOME_BOOK_FORM: &str = "fop.income_book_form";
 
@@ -47,6 +59,22 @@ fn cell(row: &ReportRow, key: &str, amount: bool) -> String {
 
 fn is_amount(key: &str) -> bool {
     matches!(key, "income" | "refund" | "excess" | "total" | "passive")
+}
+
+/// The entries of the book for the paper: of the view by counterparty the book prints by day,
+/// because the income is recorded by month (пп. 296.1.1 ПКУ).
+fn chronological(
+    ctx: &PrintCtx<'_>,
+    params: &Value,
+    shown: &ReportResult,
+) -> Result<Vec<ReportRow>> {
+    let mut by_day = params_object(params)?;
+    if IncomeBookParams::read_draft(&by_day).strict()?.mode != Some(BookMode::Counterparties) {
+        return Ok(shown.rows.clone());
+    }
+
+    by_day.write(IncomeBookParams::F.mode, BookMode::Daily);
+    Ok(IncomeBook.run(ctx, &Value::Object(by_day))?.rows)
 }
 
 /// «Книга обліку доходів».
@@ -76,17 +104,17 @@ impl PrintForm for IncomeBookForm {
         // never replaced by a year of the program's choosing.
         let not_a_year = || Error::field("year", format!("Рік «{year}» не є роком"));
         let year_of = i32::try_from(year).map_err(|_| not_a_year())?;
-        let date = kernel::Year::new(year_of)
-            .map_err(|_| not_a_year())?
-            .last_day();
+        let date = Year::new(year_of).map_err(|_| not_a_year())?.last_day();
         let (name, info) = payer(ctx, &org, date)?;
+        let legal = org_kind(ctx, &org)? == OrgKind::Legal;
         let mut t = Table::new(vec![
-            Col::short("Дата"),
+            // fixed, so that «Разом за II квартал 2026» does not take the place of the documents
+            Col::fixed("Дата", DATE_MM, data::Align::Left),
             Col::number("Сума доходу, грн"),
             Col::number("Повернення коштів (передоплати), грн"),
-            Col::number("Дохід за ставкою 15 %, грн"),
+            Col::number(super::super::excess_label(legal)),
             Col::number("Усього дохід (2 + 3 + 4), грн"),
-            Col::text("Первинні документи", 2),
+            Col::text("Первинні документи", 3),
             Col::text("Контрагент", 1),
             Col::number("Довідково: пасивні доходи, грн"),
         ])
@@ -101,7 +129,7 @@ impl PrintForm for IncomeBookForm {
             "counterparty",
             "passive",
         ];
-        for row in &result.rows {
+        for row in &chronological(ctx, params, result)? {
             let cells: Vec<String> = keys.iter().map(|k| cell(row, k, is_amount(k))).collect();
             if row.style == RowStyle::Total {
                 t.bold_row(cells);
@@ -109,11 +137,13 @@ impl PrintForm for IncomeBookForm {
                 t.row(cells);
             }
             for c in &row.children {
-                t.level_row(
-                    1,
-                    false,
-                    keys.iter().map(|k| cell(c, k, is_amount(k))).collect(),
-                );
+                let mut cells: Vec<String> =
+                    keys.iter().map(|k| cell(c, k, is_amount(k))).collect();
+                // the documents of a day are in its sum: on paper the rows do not fold
+                if cells[0].is_empty() {
+                    cells[0] = OF_WHICH.into();
+                }
+                t.level_row(1, false, cells);
             }
         }
         t.fit_width(data::LANDSCAPE_WIDTH_MM);

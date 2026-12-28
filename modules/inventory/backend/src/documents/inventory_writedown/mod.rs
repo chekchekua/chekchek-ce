@@ -41,11 +41,14 @@ pub use meta::{
 
 use std::collections::HashMap;
 
-use engine::acc;
-use engine::core_catalogs::{IncomeItemData, Item};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Ref, TableSet, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{IncomeItemData, Item};
+use module_sdk_ledger::kernel::count;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{
+    Account, DocDraft, DocInvariants, FieldSet, Ref, TableSet, TypedRow,
+};
 
 use super::common::{GoodsRow, check_goods_rows, clear, stock_moment};
 use crate::domain::costing::RevalueAttrs;
@@ -58,6 +61,9 @@ pub const FILL_WRITEDOWN: &str = "inventory.writedown.fill";
 pub const WRITEDOWN_ACCOUNT: &str = acc::INVENTORY_IMPAIRMENT.code();
 /// Default account of restorations: 719 (МР № 2 п. 5.8 абз. 2).
 pub const RESTORATION_ACCOUNT: &str = acc::OTHER_OPERATING_INCOME_ITEMS.code();
+/// Any restoration is credited here or to a sub-account: 71 «Інший операційний дохід»
+/// (П(С)БО 9 п. 28).
+pub const RESTORATION_INCOME: acc::AnyAccount = acc::OTHER_OPERATING_INCOME.any();
 
 /// «Уцінка запасів до чистої вартості реалізації».
 pub struct InventoryWritedownType;
@@ -67,7 +73,11 @@ impl DocumentType for InventoryWritedownType {
         meta::meta()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let est = row_effects(ctx, doc)?;
         let l = WritedownLine::F;
         let (mut down, mut up) = (Amount::ZERO, Amount::ZERO);
@@ -123,14 +133,13 @@ impl DocumentType for InventoryWritedownType {
             .map(|i| income_account(&i))
             .transpose()?
             .flatten()
-            .filter(|a| a.starts_with(INCOME_CLASS) && chart.is_leaf(a))
-            .unwrap_or_else(|| RESTORATION_ACCOUNT.to_string());
+            .filter(|a| RESTORATION_INCOME.covers(a) && chart.is_leaf(a.code()))
+            .map_or_else(|| RESTORATION_ACCOUNT.to_string(), |a| a.to_string());
         let stock = StockAccounts::for_posting(ctx)?;
         let mut set = MovementSet::new();
         for (i, row) in goods.iter().enumerate() {
             let item = row.item.id();
-            // saturate: a row index fits i64 (a document has far fewer rows)
-            let line_no = i64::try_from(i + 1).unwrap_or(i64::MAX);
+            let line_no = count::line_no(i);
             let revalue = RevalueAttrs {
                 nrv: Some(row.nrv_price),
                 batch: None,
@@ -162,24 +171,24 @@ impl DocumentType for InventoryWritedownType {
     }
 }
 
-/// The invariants of «Уцінка запасів до чистої вартості реалізації» (`engine::typed::DocInvariants`):
-/// the goods rows, the NRV, one row per item within the book stock, the expense and
-/// income items.
+/// The invariants of «Уцінка запасів до чистої вартості реалізації»
+/// (`module_sdk_ledger::typed::DocInvariants`): the goods rows, the NRV, one row per item within
+/// the book stock, the expense and income items.
 impl DocInvariants for InventoryWritedown {
     type Reading = DocDraft<InventoryWritedown>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         // The materially responsible person of the warehouse signs the act separately, not as a
         // commission member (Положення № 879 розд. II п. 2.4).
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             WritedownTables::F.commission,
             &doc.tables.commission,
-            engine::people::warehouse_mvo(ctx, doc.header.warehouse)?,
+            module_sdk_ledger::people::warehouse_mvo(ctx, doc.header.warehouse)?,
             errors,
         );
         let f = WritedownHeader::F;
@@ -191,8 +200,7 @@ impl DocInvariants for InventoryWritedown {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero here: `check_goods_rows` reports a quantity that is not positive
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         check_goods_rows(ctx, goods, (l.item, l.qty), &goods_rows, errors)?;
@@ -268,7 +276,7 @@ impl DocInvariants for InventoryWritedown {
         if let Some(id) = h.income_item
             && let Some(it) = ctx.catalog_item_opt(&id.id())?
             && let Some(acc) = income_account(&it)?
-            && !acc.starts_with(INCOME_CLASS)
+            && !RESTORATION_INCOME.covers(&acc)
         {
             errors.push(FieldError::new(
                 f.income_item.name(),
@@ -282,16 +290,10 @@ impl DocInvariants for InventoryWritedown {
     }
 }
 
-/// The class of other operating income (71, П(С)БО 9 п. 28: «інший операційний дохід»).
-const INCOME_CLASS: &str = "71";
-
 /// The account on the card of an income item. If it is blank, there is none, and the restoration
 /// falls back to 719 (МР № 2 п. 5.8); a damaged value is an error of the field.
-fn income_account(item: &CatalogItem) -> Result<Option<String>> {
-    Ok(item
-        .data
-        .read(IncomeItemData::F.account)?
-        .map(|a| a.code().to_string()))
+fn income_account(item: &CatalogItem) -> Result<Option<Account>> {
+    item.data.read(IncomeItemData::F.account)
 }
 
 /// Registers the document type with its print form.

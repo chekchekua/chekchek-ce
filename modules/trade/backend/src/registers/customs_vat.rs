@@ -3,11 +3,13 @@
 //! `mod-vat` reads it for line 11 of the VAT return and for the СЕА ПДВ limit (ΣМитн) instead of
 //! guessing from account pairs (ПКУ п. 187.8, 201.12).
 
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 
 /// A movement of the customs declaration register (VAT paid at customs), read by `mod-vat`: the
 /// customs office, the declaration number and the VAT rate code; the customs value, duty, VAT base
@@ -23,7 +25,7 @@ pub struct CustomsVatMove {
     pub customs: Ref<Counterparty>,
     #[dim(label = "Номер митної декларації", ctor = code(DimFormat::Text))]
     pub declaration: String,
-    #[dim(label = "Ставка ПДВ", ctor = enumeration(engine::vat::VAT_RATES))]
+    #[dim(label = "Ставка ПДВ", ctor = enumeration(module_sdk_ledger::vat::VAT_RATES))]
     pub rate: String,
     #[resource(label = "Митна вартість")]
     pub customs_value: Amount,
@@ -106,7 +108,7 @@ impl Invariant for CustomsVatMatchesLedger {
             .since("0.5.0")
             .cost(Cost::PerRecorder)
             .registers(&[CUSTOMS_REGISTER])
-            .accounts(&[engine::acc::TAXES.code()])
+            .accounts(&[module_sdk_ledger::acc::TAXES.code()])
             .legal_paths(&[crate::documents::codes::CUSTOMS_DECLARATION])
             .violation_scenario(
                 "trade/a-customs-declaration-with-an-entry-off-its-register-is-rolled-back",
@@ -143,9 +145,13 @@ impl Invariant for CustomsVatMatchesLedger {
             .entries
             .iter()
             .map(|e| {
-                let dr = ctx.chart.is_under(&e.entry.dr, engine::acc::TAXES.code())
+                let dr = ctx
+                    .chart
+                    .is_under(&e.entry.dr, module_sdk_ledger::acc::TAXES.code())
                     && is_vat(&e.entry.dr_sub);
-                let cr = ctx.chart.is_under(&e.entry.cr, engine::acc::TAXES.code())
+                let cr = ctx
+                    .chart
+                    .is_under(&e.entry.cr, module_sdk_ledger::acc::TAXES.code())
                     && is_vat(&e.entry.cr_sub);
                 match (dr, cr) {
                     (true, false) => e.entry.amount,
@@ -161,16 +167,16 @@ impl Invariant for CustomsVatMatchesLedger {
         out.push(
             Finding::new(format!(
                 "ПДВ митної декларації в регістрі «Митні декларації (ПДВ при імпорті)» не відповідає проводкам Дт 641 (ПДВ): регістр {}, проводки {}, різниця {}",
-                engine::format::money(register),
-                engine::format::money(ledger),
-                engine::format::money(difference),
+                module_sdk_ledger::format::money(register),
+                module_sdk_ledger::format::money(ledger),
+                module_sdk_ledger::format::money(difference),
             ))
             .document(doc.id)
             .magnitude(difference.abs().decimal())
             .details(json!({
                 "register": CUSTOMS_REGISTER,
                 "resource": "vat",
-                "accounts": [engine::acc::TAXES.code()],
+                "accounts": [module_sdk_ledger::acc::TAXES.code()],
                 "registerAmount": register,
                 "ledgerAmount": ledger,
                 "difference": difference,

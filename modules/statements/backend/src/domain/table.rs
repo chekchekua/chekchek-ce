@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use kernel::Amount;
+use module_sdk_ledger::kernel::Amount;
 
 use crate::domain::round::{RoundSpec, round};
-use crate::model::edition::{LineKind, TableDef, parse_formula};
+use crate::model::edition::{LineKind, TableDef};
 
 /// Exact values of a table: row → column → amount.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,7 +36,11 @@ impl TableValues {
     }
 
     /// The value of a row of the form in the column `col`.
-    pub fn line<F: kernel::Form>(&self, row: &kernel::FormLine<F>, col: &str) -> Amount {
+    pub fn line<F: module_sdk_ledger::kernel::Form>(
+        &self,
+        row: &module_sdk_ledger::kernel::FormLine<F>,
+        col: &str,
+    ) -> Amount {
         self.get(row.as_str(), col)
     }
 
@@ -74,13 +78,12 @@ impl TableValues {
     /// Computed columns from the data columns of each row.
     pub fn apply_columns(&mut self, def: &TableDef) {
         for c in &def.columns {
-            // saturate: a formula of the edition parses (the editions are checked by their tests);
-            // none means no formula
-            let Some(terms) = c.formula.as_deref().and_then(|f| parse_formula(f).ok()) else {
+            let Some(formula) = &c.formula else {
                 continue;
             };
             for r in def.rows.iter().filter(|r| r.has_value()) {
-                let v: Amount = terms
+                let v: Amount = formula
+                    .terms()
                     .iter()
                     .map(|(k, key)| {
                         let x = self.get(&r.code, key);
@@ -118,10 +121,9 @@ pub fn round_table(
         ..RoundSpec::default()
     };
     for r in &def.rows {
-        if let Some(f) = r.formula.as_deref()
-            && let Ok(terms) = parse_formula(f)
-        {
-            spec.formulas.insert(r.code.clone(), terms);
+        if let Some(formula) = &r.formula {
+            spec.formulas
+                .insert(r.code.clone(), formula.terms().to_vec());
             if !r.others.is_empty() {
                 spec.others.insert(r.code.clone(), r.others.clone());
             }
@@ -158,13 +160,12 @@ pub fn round_table(
         }
     }
     for c in &def.columns {
-        // saturate: a formula of the edition parses (the editions are checked by their tests); none
-        // means no formula
-        let Some(terms) = c.formula.as_deref().and_then(|f| parse_formula(f).ok()) else {
+        let Some(formula) = &c.formula else {
             continue;
         };
         for r in def.rows.iter().filter(|r| r.has_value()) {
-            let v: i64 = terms
+            let v: i64 = formula
+                .terms()
                 .iter()
                 .map(|(k, key)| {
                     k * out

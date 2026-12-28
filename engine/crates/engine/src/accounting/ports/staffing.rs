@@ -164,6 +164,19 @@ pub trait Staffing: Send + Sync {
         Ok(None)
     }
 
+    /// The division of `employee` of `org` on the date `on` according to the personnel records (the
+    /// hire and transfer orders, else the card), for a document that asks where the person works.
+    /// By default there is none (an application without the personnel records).
+    fn division_on(
+        &self,
+        _ctx: &dyn crate::posting::BoundedReads,
+        _org: &Id,
+        _employee: crate::typed::Ref<crate::kinds::Employee>,
+        _on: Date,
+    ) -> Result<Option<Id>> {
+        Ok(None)
+    }
+
     /// The employer's ЄСВ charged by the documents of `org` dated `from..=to`, by document and
     /// person ([`EmployerContribution`]). By default there is none (an application without payroll
     /// knows the contribution only from the entries, without the person).

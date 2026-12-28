@@ -20,12 +20,14 @@
 //! ([`crate::payroll::queries::pay_terms`]): the tile and the report read the same lots on the same
 //! day. A tile names no person, only the number of persons and the amount.
 
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
+    ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue, target,
+};
+use module_sdk_ledger::sections::Section;
 
 use super::signals::{capitalized, report};
 use crate::domain::text::fmt_date;
@@ -92,13 +94,15 @@ impl SignalSource for SalaryNotAccrued {
         let read = ctx.read();
         let last = Period::of(scope.today).prev();
         let mut first = last.year_start();
-        if let Some(start) = engine::closing::accounting_start(&read, &scope.org)? {
+        if let Some(start) = module_sdk_ledger::closing::accounting_start(&read, &scope.org)? {
             first = first.max(Period::of(start));
         }
         let accrued = accrued_months(&read, &scope.org, first, last)?;
         let cal = Calendar::load(&read)?;
+
         // (month, its latest day of the payment)
         let mut months: Vec<MonthDue> = Vec::new();
+
         // Reads the staff timelines once for all the months of the year.
         let staff = staff(&read, &scope.org)?;
         let mut p = first;
@@ -147,14 +151,12 @@ impl SignalSource for SalaryNotAccrued {
             // Opens the oldest month the tile counts, not the working period: the screen shows the
             // month the tile names first (the plan's rule: what the tile counts is what its target
             // shows).
-            Target::Processor {
-                code: CALCULATE.to_string(),
-                period: months.first().map(|(p, _)| *p),
-            },
+            target::processor_on(CALCULATE, months.first().map(|(p, _)| *p)),
         );
         if let Some((_, d)) = months.first() {
             v = v.date(*d).overdue(count_of(late.len()));
         }
+
         Ok(v)
     }
 }
@@ -251,7 +253,7 @@ impl SignalSource for VacationPayUnpaid {
 
     fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
         let today = scope.today;
-        let horizon = kernel::dates::add_days(today, scope.horizon_days);
+        let horizon = dates::add_days(today, scope.horizon_days);
         let all = unpaid(ctx, scope)?;
         let (mut late, mut soon): (Vec<&DueLot>, Vec<&DueLot>) = (Vec::new(), Vec::new());
         for l in all.iter().filter(|l| matches!(l.term, Term::Vacation(_))) {
@@ -278,6 +280,7 @@ impl SignalSource for VacationPayUnpaid {
         }
         let both: Vec<&DueLot> = late.iter().chain(soon.iter()).copied().collect();
         let (count, amount, first) = summary(&both);
+
         // A contract may set another term of the vacation pay, which the program does not know
         // (ч. 1 ст. 21 Закону «Про відпустки»): a warning, never an error.
         let mut v = SignalValue::new(
@@ -289,6 +292,7 @@ impl SignalSource for VacationPayUnpaid {
         if let Some(d) = first {
             v = v.date(d).amount(amount).overdue(count_of(persons(&late)));
         }
+
         Ok(v)
     }
 }

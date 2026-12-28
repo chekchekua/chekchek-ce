@@ -7,12 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
-use engine::accounting::catalogs::DivisionData;
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use kernel::{Days, Hours, Year};
+use chrono::{Datelike, NaiveDate};
+use module_sdk_ledger::core_catalogs::DivisionData;
+use module_sdk_ledger::kernel::{Days, Hours, Year};
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use rust_decimal_macros::dec;
 
 use crate::hr::documents::salary_change::{
@@ -32,7 +32,7 @@ use crate::hr::model::calendar::{Calendar, days};
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::catalogs::position::POSITION;
 use crate::hr::model::catalogs::work_schedule::{ScheduleKind, WORK_SCHEDULE, WorkScheduleData};
-use crate::hr::queries::employment::Timeline;
+use crate::hr::queries::employment::{Terms, Timeline};
 use crate::print::common::terms_on;
 
 /// The document types the builder covers.
@@ -49,11 +49,7 @@ fn date(year: i32, month: u32, day: u32) -> Result<NaiveDate> {
 }
 
 /// Staff employees of the organization working on the date with their terms, by name.
-fn working(
-    ctx: &ReadCtx<'_>,
-    org: &Id,
-    on: NaiveDate,
-) -> Result<Vec<(Employee, crate::hr::queries::employment::Terms)>> {
+fn working(ctx: &ReadCtx<'_>, org: &Id, on: NaiveDate) -> Result<Vec<(Employee, Terms)>> {
     let mut out = Vec::new();
     for emp in Employee::list(ctx, org)? {
         if emp.employment.is_contractor() {
@@ -65,7 +61,7 @@ fn working(
             out.push((emp, terms));
         }
     }
-    out.sort_by_cached_key(|(emp, _)| engine::catalog::uk_sort_key(&emp.name));
+    out.sort_by_cached_key(|(emp, _)| module_sdk_ledger::catalog::uk_sort_key(&emp.name));
     Ok(out)
 }
 
@@ -101,22 +97,42 @@ pub(crate) fn save(
 
 /// Builds and posts the sample documents of December of `year`; returns them by type.
 pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<String, Id>> {
-    let mut out = BTreeMap::new();
     let first = date(year, 12, 1)?;
     let staff = working(&ctx.read(), &org, first)?;
     if staff.is_empty() {
         return Err(Error::business(format!(
             "зразок: на {} в організації немає працівників",
-            kernel::format_date_ua(first)
+            module_sdk_ledger::kernel::format_date_ua(first)
         )));
     }
+    let samples = [
+        (SALARY_CHANGE, salary_change(ctx, org, first, &staff)?),
+        (STAFF_SCHEDULE, staff_schedule(ctx, org, first, &staff)?),
+        (SHIFT_ROSTER, shift_roster(ctx, org, first, &staff)?),
+        (
+            VACATION_SCHEDULE,
+            vacation_schedule(ctx, org, year, &staff)?,
+        ),
+    ];
+    Ok(samples
+        .into_iter()
+        .map(|(code, id)| (code.to_string(), id))
+        .collect())
+}
 
-    // A salary change of 10 % from 1 December, rounded to the hryvnia, half away from zero
-    // (`kernel::ROUNDING`).
+/// A salary change of 10 % from the first day, rounded to the hryvnia, half away from zero
+/// (`module_sdk_ledger::kernel::ROUNDING`).
+fn salary_change(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    first: NaiveDate,
+    staff: &[(Employee, Terms)],
+) -> Result<Id> {
     let r = SalaryChangeRow::F;
     let rows = staff.iter().take(3).map(|(e, t)| {
         let new = Amount::new(
-            (t.salary.decimal() * dec!(1.1)).round_dp_with_strategy(0, kernel::ROUNDING),
+            (t.salary.decimal() * dec!(1.1))
+                .round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING),
         );
         Body::new()
             .set(r.employee, Ref::new(e.id))
@@ -124,17 +140,18 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     });
     let doc = ctx.new_document_on(SALARY_CHANGE, &org, None, Some(first))?;
     let h = SalaryChangeHeader::F;
-    let id = save(
+    save(
         ctx,
         doc,
         Body::new()
             .set(h.effective_date, first)
             .set(h.basis, "Рішення власника від 28.11 (зразок)".to_string()),
         Body::new().table(SalaryChangeTables::F.rows, rows),
-    )?;
-    out.insert(SALARY_CHANGE.to_string(), id);
+    )
+}
 
-    // A staffing table from 1 December with the positions of the employees in one division.
+/// The first division of the organization, or a new one for the sample.
+fn division_of(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Id> {
     let division = match ctx
         .read()
         .catalog_items(Division::CODE, Some(&org))?
@@ -153,8 +170,17 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             .id
         }
     };
-    let mut by_position: BTreeMap<Id, (Decimal, Amount)> = BTreeMap::new();
-    for (e, t) in &staff {
+    Ok(division)
+}
+
+/// The positions of the employees with the sum of their rates and the highest salary; a new
+/// position for the sample if nobody has one.
+fn occupied_positions(
+    ctx: &mut WriteCtx<'_>,
+    staff: &[(Employee, Terms)],
+) -> Result<BTreeMap<Id, (Decimal, Amount)>> {
+    let mut by_position = BTreeMap::new();
+    for (e, t) in staff {
         if let Some(p) = t.position.or(e.position) {
             let entry = by_position
                 .entry(p)
@@ -172,6 +198,18 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         let t = &staff[0].1;
         by_position.insert(p, (t.rate.value(), t.salary));
     }
+    Ok(by_position)
+}
+
+/// A staffing table from the first day with the positions of the employees in one division.
+fn staff_schedule(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    first: NaiveDate,
+    staff: &[(Employee, Terms)],
+) -> Result<Id> {
+    let division = division_of(ctx, org)?;
+    let by_position = occupied_positions(ctx, staff)?;
     // A position's rates are rounded up to a step of 0,25.
     let u = StaffUnitRow::F;
     let units = by_position.iter().map(|(p, (rates, salary))| {
@@ -181,26 +219,31 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             .set(u.units, StaffUnits::ceil_quarter(*rates))
             .set(u.salary, *salary)
     });
-    {
-        let doc = ctx.new_document_on(STAFF_SCHEDULE, &org, None, Some(first))?;
-        let h = StaffScheduleHeader::F;
-        let id = save(
-            ctx,
-            doc,
-            Body::new()
-                .set(h.kind, StaffScheduleKind::Full)
-                .set(h.effective_date, first)
-                .set(
-                    h.basis,
-                    "Наказ про затвердження штатного розпису (зразок)".to_string(),
-                ),
-            Body::new().table(StaffScheduleTables::F.units, units),
-        )?;
-        out.insert(STAFF_SCHEDULE.to_string(), id);
-    }
+    let doc = ctx.new_document_on(STAFF_SCHEDULE, &org, None, Some(first))?;
+    let h = StaffScheduleHeader::F;
+    save(
+        ctx,
+        doc,
+        Body::new()
+            .set(h.kind, StaffScheduleKind::Full)
+            .set(h.effective_date, first)
+            .set(
+                h.basis,
+                "Наказ про затвердження штатного розпису (зразок)".to_string(),
+            ),
+        Body::new().table(StaffScheduleTables::F.units, units),
+    )
+}
 
-    // A December shift roster on the sample's own roster schedule: 12-hour shifts, 08:00 / 20:00,
-    // every other working day.
+/// A shift roster of the month on the sample's own roster schedule: 12-hour shifts, 08:00 / 20:00,
+/// every other working day.
+fn shift_roster(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    first: NaiveDate,
+    staff: &[(Employee, Terms)],
+) -> Result<Id> {
+    let year = first.year();
     let w = WorkScheduleData::F;
     let card = Body::new()
         .org(org)
@@ -214,41 +257,45 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             card.into(),
         )?
         .id;
-    {
-        let cal = Calendar::load(&ctx.read())?;
-        let c = ShiftCell::F;
-        let mut cells = Vec::new();
-        for (i, (e, _)) in staff.iter().take(2).enumerate() {
-            for (k, d) in days(first, date(year, 12, 31)?)
-                .filter(|d| cal.is_working_day(*d))
-                .enumerate()
-            {
-                if (k + i) % 2 == 0 {
-                    let start = if i == 0 { "08:00" } else { "20:00" };
-                    cells.push(
-                        Body::new()
-                            .set(c.employee, Ref::new(e.id))
-                            .set(c.date, d)
-                            .set(c.start, start.to_string())
-                            .set(c.hours, Hours::from_int(12)),
-                    );
-                }
+    let cal = Calendar::load(&ctx.read())?;
+    let c = ShiftCell::F;
+    let mut cells = Vec::new();
+    for (i, (e, _)) in staff.iter().take(2).enumerate() {
+        for (k, d) in days(first, date(year, 12, 31)?)
+            .filter(|d| cal.is_working_day(*d))
+            .enumerate()
+        {
+            if (k + i) % 2 == 0 {
+                let start = if i == 0 { "08:00" } else { "20:00" };
+                cells.push(
+                    Body::new()
+                        .set(c.employee, Ref::new(e.id))
+                        .set(c.date, d)
+                        .set(c.start, start.to_string())
+                        .set(c.hours, Hours::from_int(12)),
+                );
             }
         }
-        let doc = ctx.new_document_on(SHIFT_ROSTER, &org, None, Some(date(year, 11, 20)?))?;
-        let h = ShiftRosterHeader::F;
-        let id = save(
-            ctx,
-            doc,
-            Body::new()
-                .set(h.period, Period::of(first))
-                .set(h.work_schedule, Ref::new(schedule)),
-            Body::new().table(ShiftRosterTables::F.cells, cells),
-        )?;
-        out.insert(SHIFT_ROSTER.to_string(), id);
     }
+    let doc = ctx.new_document_on(SHIFT_ROSTER, &org, None, Some(date(year, 11, 20)?))?;
+    let h = ShiftRosterHeader::F;
+    save(
+        ctx,
+        doc,
+        Body::new()
+            .set(h.period, Period::of(first))
+            .set(h.work_schedule, Ref::new(schedule)),
+        Body::new().table(ShiftRosterTables::F.cells, cells),
+    )
+}
 
-    // A vacation schedule of the next year: 14 + 10 days of the annual vacation.
+/// A vacation schedule of the next year: 14 + 10 days of the annual vacation.
+fn vacation_schedule(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    year: i32,
+    staff: &[(Employee, Terms)],
+) -> Result<Id> {
     let next = year + 1;
     let v = ScheduleRow::F;
     let part = |employee: Id, start: NaiveDate, days: i64| {
@@ -265,25 +312,23 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     }
     let doc = ctx.new_document_on(VACATION_SCHEDULE, &org, None, Some(date(year, 12, 15)?))?;
     let year_of = Year::new(next).map_err(|e| Error::internal(e.to_string()))?;
-    let id = save(
+    save(
         ctx,
         doc,
         Body::new().set(VacationScheduleHeader::F.year, year_of),
         Body::new().table(VacationScheduleTables::F.rows, rows),
-    )?;
-    out.insert(VACATION_SCHEDULE.to_string(), id);
-    Ok(out)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::{TestApp, date as day};
-    use print::testing::{assert_text, render_document};
+    use module_sdk_ledger::print::testing::{assert_text, render_document};
+    use module_sdk_ledger::testing::{TestApp, date as day};
 
     fn app() -> TestApp {
         TestApp::builder()
-            .platform(print::PrintModule)
+            .platform(module_sdk_ledger::print::PrintModule)
             .module(crate::PayrollModule)
             .today(day("2026-11-30"))
             .build()
@@ -371,11 +416,13 @@ mod tests {
                 crate::hr::documents::vacation_schedule::print::vacation_notices::VACATION_NOTICES,
             ),
         );
+
         // Each employee has two rows in the schedule, and each row gets its own page.
         assert_eq!(notices.pages, 4);
+
         // П-2 of an employee without a natural person card keeps its blank lines to be filled in.
         let emp = t.read(|ctx| Ok(Employee::list(ctx, &org)?[0].id));
-        let card = print::testing::render_report(
+        let card = module_sdk_ledger::print::testing::render_report(
             &t,
             crate::hr::reports::hr_personal_card::print::personal_card::PERSONAL_CARD_REPORT,
             json!({"org": org, "employee": emp, "date": "2026-12-31"}),
@@ -417,7 +464,7 @@ mod tests {
         let pdf = base64::engine::general_purpose::STANDARD
             .decode(printed["base64"].as_str().expect("base64"))
             .expect("pdf");
-        let text = print::testing::pdf_text(&pdf);
+        let text = module_sdk_ledger::print::testing::pdf_text(&pdf);
         assert_text(&text, &["Виконавець", "Анна ВИКОНАВИЦЯ"]);
         let by_system = render_document(&t, doc, None);
         assert!(!by_system.text.contains("Анна ВИКОНАВИЦЯ"));

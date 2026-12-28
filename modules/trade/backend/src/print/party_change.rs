@@ -5,10 +5,10 @@
 //! and the date, the parties with their codes, the basis (the agreement), the content and the
 //! amount of the operation in figures and in words, the persons and their signatures.
 
-use engine::prelude::*;
-use print::data;
-use print::data::Table;
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::print::data::Table;
+use module_sdk_ledger::print::{format, words};
 
 use super::common::director_signature;
 
@@ -51,6 +51,17 @@ pub(crate) fn build_in(
     act: Act,
     words: String,
 ) -> Result<PrintSource> {
+    build_signed(ctx, doc, act, words, Vec::new())
+}
+
+/// [`build_in`] with more signatures after those of the parties (the members of a commission).
+pub(crate) fn build_signed(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    act: Act,
+    words: String,
+    more: Vec<Value>,
+) -> Result<PrintSource> {
     let org = ctx.organization(&doc.org, doc.date)?;
     let mut parties = Vec::new();
     let mut signatures = Vec::new();
@@ -65,12 +76,13 @@ pub(crate) fn build_in(
                 signatures.push(data::signature(
                     &format!("{role} ({})", party.name),
                     "",
-                    &engine::kernel::SignatoryName::BLANK,
+                    &module_sdk_ledger::kernel::SignatoryName::BLANK,
                 ));
                 parties.push(json!([role, party]));
             }
         }
     }
+    signatures.extend(more);
     let mut table = act.table;
     table.fit_width(data::PORTRAIT_WIDTH_MM);
     let (total_label, amount) = act.total;

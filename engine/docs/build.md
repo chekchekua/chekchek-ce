@@ -13,7 +13,7 @@
 | [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) | — | `make audit` і `make licenses` |
 | [`reuse`](https://reuse.software) | — | `make licenses` |
 
-`Cargo.lock` і `engine/app/pubspec.lock` — частина коду: кожен виклик `cargo` іде з `--locked`, а `flutter pub get` лишає файл блокування як є.
+`Cargo.lock` і `pubspec.lock` — частина коду: кожен виклик `cargo` іде з `--locked`, а `flutter pub get` лишає файл блокування як є.
 
 ## Збирання
 
@@ -76,7 +76,7 @@ cargo run -p edition-community --bin ledgerd -- serve --db ~/chekchek-data/demo.
 
 cd engine/app
 flutter pub get --enforce-lockfile
-flutter run -d chrome          # або: flutter run -d linux
+flutter run -t ../../edition/client/lib/main.dart -d chrome          # або: -d linux
 ```
 
 Демо-базі потрібен пакет довідкових даних: без нього `seed-demo` і створення демо-бази в програмі відмовляють ще до початку й кажуть, що зробити. Для розробки досить тестового пакета з репозиторію — малої вибірки кодів, підписаної ключем, якому звичайна збірка не довіряє: `OBLIK_DATA_PACKS=engine/crates/engine/testdata OBLIK_ALLOW_UNSIGNED_PACKS=1`. Для справжнього обліку він не годиться. Без пакета можна почати з порожньої бази: `ledgerd init --db ~/chekchek-data/empty.db`.
@@ -93,7 +93,7 @@ make audit       # серед залежностей Rust немає вразл�
 make licenses    # кожна залежність Rust — під дозвільною ліцензією; кожен файл має позначку (REUSE)
 ```
 
-Дрібніші цілі: `rust-test`, `app-test`, `app-unit-test`, `modules-client-test`, `rust-lint`, `app-lint`, `module-check M=<код>` (один модуль окремо). Тести Rust ідуть з `--no-fail-fast`, щоб одна помилка не ховала решту.
+Дрібніші цілі: `rust-test`, `app-test`, `app-unit-test` (оболонка й збірка), `app-modules-test` (пакети модулів), `modules-client-test`, `rust-lint`, `app-lint`, `module-check M=<код>` (один модуль окремо). Тести Rust ідуть з `--no-fail-fast`, щоб одна помилка не ховала решту.
 
 Окремий крейт чи тест — як звичайно:
 
@@ -102,9 +102,10 @@ cargo test -p kernel
 cargo test -p mod-vat -- declaration
 cargo xtask check-deps coupling      # одна архітектурна перевірка; див. engine/xtask/README.md
 cd engine/app && flutter test test/core
+cd modules/vat/client && flutter test
 ```
 
-`engine/app/integration_api/` — наскрізні тести клієнта проти запущеного `ledgerd` (`engine/app/tool/api_integration.sh` сам запускає його на свіжій демо-базі).
+`edition/client/integration_api/` — наскрізні тести клієнта проти запущеного `ledgerd` (`engine/app/tool/api_integration.sh` сам запускає його на свіжій демо-базі).
 
 ## Згенеровані файли
 

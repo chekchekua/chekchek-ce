@@ -6,8 +6,9 @@
 //!
 //! The figures belong to the owner of the return: this module registers the hook itself and builds
 //! them with its own calculation ([`crate::vat_return::queries::declaration::build`], the same as
-//! `vat.declaration.get` without the DPS file preview). For an organization that files no return
-//! (not a VAT payer) there are no figures (`null`).
+//! `vat.declaration.get` without the DPS file preview). For a month without a return of its own (a
+//! month inside a quarter of a ФОП, п. 202.3 ПКУ) there are no figures (`null`). A return that
+//! cannot be read stops the closing: a month kept without its figures would hide the later changes.
 //!
 //! The stored and returned JSON must keep its shape, because the snapshots saved in existing
 //! databases are read in exactly this form: `vat: {lines, payable, refundable}` in the snapshot and
@@ -15,8 +16,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::closing::{ClosingSnapshot, ClosingSnapshots};
-use engine::prelude::*;
+use module_sdk_ledger::closing::{ClosingSnapshot, ClosingSnapshots};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::{ReturnOfMonth, vat_return_of_month};
 use serde::{Deserialize, Serialize};
 
 use crate::vat_return::domain::lines::{L9, L16, L17, L19_1};
@@ -55,8 +57,8 @@ pub struct VatChange {
     pub vat_after: Amount,
 }
 
-/// The figures of a month's return (`None` if not available).
-pub fn vat_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Option<VatFigures> {
+/// The figures of a month's return; `None` for a month without a return of its own.
+pub fn vat_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Option<VatFigures>> {
     vat_figures_with(ctx, org, period, &declaration::MonthInput::default())
 }
 
@@ -66,15 +68,14 @@ fn vat_figures_with(
     org: &Id,
     period: Period,
     input: &declaration::MonthInput,
-) -> Option<VatFigures> {
-    let d = match declaration::build_with(ctx, org, period, input) {
-        Ok(d) => d,
-        Err(e) => {
-            // An organization that files no VAT return (not a VAT payer) has no figures.
-            tracing::debug!(%org, %period, error = %e, "VAT declaration is not available");
-            return None;
-        }
-    };
+) -> Result<Option<VatFigures>> {
+    match vat_return_of_month(ctx, org, period)? {
+        ReturnOfMonth::Return(_) => {}
+        // A month inside a quarter of a ФОП (п. 202.3 ПКУ) or the first period (пп. «а» п. 202.1):
+        // its events are in the return of that period.
+        ReturnOfMonth::InsideOf(_) | ReturnOfMonth::TakenIn { .. } => return Ok(None),
+    }
+    let d = declaration::build_with(ctx, org, period, input)?;
     let mut figures = VatFigures {
         payable: d.payable,
         refundable: d.refundable,
@@ -90,7 +91,7 @@ fn vat_figures_with(
             },
         );
     }
-    Some(figures)
+    Ok(Some(figures))
 }
 
 /// The changed lines of the declaration (`None` when neither side has a declaration).
@@ -168,7 +169,7 @@ fn parse(v: Option<&Value>) -> Option<VatFigures> {
 /// Line 9 less line 17 without the negative value carried in (line 16) of the return kept with the
 /// closed month `period`; `None`: the month is not closed or has no return.
 pub(crate) fn net_of_closed(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Option<Amount>> {
-    let kept = engine::closing::kept_figures(ctx, org, period, SNAPSHOT_KEY)?;
+    let kept = module_sdk_ledger::closing::kept_figures(ctx, org, period, SNAPSHOT_KEY)?;
     Ok(parse(kept.as_ref()).and_then(|f| {
         let vat = |line: &str| f.lines.get(line).map(|l| l.vat);
         Some(vat(L9.as_str())? - vat(L17.as_str())? + vat(L16.as_str())?)
@@ -184,7 +185,7 @@ pub fn compare_snapshots(before: Option<&Value>, after: Option<&Value>) -> Optio
 }
 
 /// The figures of the declaration in the snapshot of a closed month, under [`SNAPSHOT_KEY`] (a
-/// contribution to the core's point `engine::closing::ClosingSnapshots`).
+/// contribution to the core's point `module_sdk_ledger::closing::ClosingSnapshots`).
 struct VatSnapshot;
 
 impl ClosingSnapshot for VatSnapshot {
@@ -193,7 +194,7 @@ impl ClosingSnapshot for VatSnapshot {
     }
 
     fn take(&self, ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Option<Value>> {
-        Ok(vat_figures(ctx, org, period)
+        Ok(vat_figures(ctx, org, period)?
             .map(serde_json::to_value)
             .transpose()?)
     }
@@ -214,7 +215,7 @@ impl ClosingSnapshot for VatSnapshot {
             sea_closed: sea_of(&parse(stored)),
             ..Default::default()
         };
-        Ok(vat_figures_with(ctx, org, period, &input)
+        Ok(vat_figures_with(ctx, org, period, &input)?
             .map(serde_json::to_value)
             .transpose()?)
     }

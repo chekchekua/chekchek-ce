@@ -20,9 +20,14 @@
 //! 13.11.2024, the distribution to the owners (НП(С)БО 27 у ред. наказу № 478; the switch
 //! `assets.held_for_distribution`).
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{
+pub mod print {
+    pub mod held_for_sale_act;
+}
+
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Basis, DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, FieldSet, FromBasis, Kind,
     Ref, Remainder, Taken, TypedRow,
 };
@@ -31,21 +36,22 @@ use super::common::{
     AssetSource, check_rows, display_bound, draft_card, end_suspension, row_card, row_error,
 };
 use super::{ASSETS, ASSETS_LABEL, AssetCommissioning, AssetOpening, CostTotal};
-use crate::closing::depreciation::accrual::{FinalMonth, accrue_final_month};
+use crate::closing::depreciation::accrual::{FinalMonth, accrue_final_month, end_acceleration};
 use crate::domain::accrual::Balances;
 use crate::model::accounts::HELD_ACCOUNT;
 use crate::model::choice::{AssetState, asset_choices};
 use crate::model::norms;
+use crate::queries::pending::balances_due;
 use crate::queries::state;
 use crate::registers::{HeldRecord, InUseRecord, SuspendedRecord, TaxRecord};
-use engine::typed::RegisterRecord;
-use kernel::BookCost;
+use module_sdk_ledger::kernel::BookCost;
+use module_sdk_ledger::typed::RegisterRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Переведення до необоротних активів, утримуваних для продажу».
     pub AssetHeldForSale = "assets.held_for_sale"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetHeldForSale => header = HeldForSaleHeader, tables = HeldForSaleTables, totals = CostTotal
 );
 
@@ -127,7 +133,7 @@ impl DocumentType for AssetHeldForSale {
             HELD_FOR_SALE,
             "Переведення до утримуваних для продажу",
             "Переведення до утримуваних для продажу",)
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[InUseRecord::CODE, HeldRecord::CODE, TaxRecord::CODE, SuspendedRecord::CODE])
+.total_labels(&[total_labels::TOTAL]).moves(&[InUseRecord::CODE, HeldRecord::CODE, TaxRecord::CODE, SuspendedRecord::CODE])
         .number_prefix("УП-")
         // The totals are sums of the lines (`engine.document_lines_equal_totals`).
         .lines_total(CostTotal::F.total.name(), ASSETS, HeldForSaleLine::F.residual.name())
@@ -141,14 +147,19 @@ impl DocumentType for AssetHeldForSale {
         .tables_of::<HeldForSaleTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let org = doc.org;
+        let period = Period::of(doc.date);
         let f = HeldForSaleLine::F;
         let mut total = Amount::ZERO;
         for row in doc.rows_mut(HeldForSaleTables::F.assets.name()) {
             let b = match draft_card(ctx, row.read(f.asset)?)? {
-                Some(card) => state::balances(ctx, &org, &card, at)?,
+                Some(card) => balances_due(ctx, &org, &card, (period, at))?.0,
                 None => Balances::default(),
             };
             row.write(f.cost, b.cost);
@@ -165,32 +176,10 @@ impl DocumentType for AssetHeldForSale {
         let period = Period::of(doc.date);
         let h = HeldForSaleHeader::read(&doc.header)?;
         let accrue = h.accrue_depreciation != Some(false);
-        // НП(С)БО 27 у ред. наказу № 478: the category of the assets held for distribution to the
-        // owners exists from the day of the switch `assets.held_for_distribution`
-        if h.purpose == Some(HoldPurpose::Distribution)
-            && !norms::HELD_FOR_DISTRIBUTION.in_force(ctx, doc.date)?
-        {
-            let since = norms::HELD_FOR_DISTRIBUTION
-                .versions(ctx)?
-                .into_iter()
-                .filter(|v| v.status.applies() && v.value.trim() == "1" && v.valid_from > doc.date)
-                .map(|v| v.valid_from)
-                .min();
-            return Err(Error::field(
-                HeldForSaleHeader::F.purpose.name(),
-                match since {
-                    Some(from) => format!(
-                        "Утримувані для розподілу між власниками визнаються з {} (НП(С)БО 27 у ред. наказу Мінфіну № 478)",
-                        kernel::format_date_ua(from)
-                    ),
-                    None => format!(
-                        "Утримувані для розподілу між власниками на {} не визнаються (норма «{}» не діє)",
-                        kernel::format_date_ua(doc.date),
-                        norms::HELD_FOR_DISTRIBUTION.code()
-                    ),
-                },
-            ));
+        if h.purpose == Some(HoldPurpose::Distribution) {
+            refuse_before_distribution(ctx, doc.date)?;
         }
+
         let asset_field = HeldForSaleLine::F.asset.name();
         let mut set = MovementSet::new();
         for (i, line) in doc.table(HeldForSaleTables::F.assets)?.iter().enumerate() {
@@ -203,7 +192,7 @@ impl DocumentType for AssetHeldForSale {
                     format!(
                         "{} уже переведено до утримуваних для продажу {}",
                         card.title(),
-                        kernel::format_date_ua(on)
+                        module_sdk_ledger::kernel::format_date_ua(on)
                     ),
                 ));
             }
@@ -217,7 +206,7 @@ impl DocumentType for AssetHeldForSale {
                     ),
                 ));
             };
-            let mut b = state::balances(ctx, &org, &card, ctx.at())?;
+            let (mut b, pending) = balances_due(ctx, &org, &card, (period, ctx.at()))?;
             if accrue && !card.fully_one_off() {
                 accrue_final_month(
                     ctx,
@@ -229,9 +218,20 @@ impl DocumentType for AssetHeldForSale {
                         commissioned_on,
                         note: "місяць переведення до утримуваних для продажу",
                     },
-                    &mut b,
+                    (&mut b, &pending),
                 )?;
             }
+            // The asset is meant for the sale from now on, not for the business of the taxpayer
+            // (п. 43-1 підрозд. 4 розд. XX ПКУ): the breach belongs to this month.
+            end_acceleration(
+                ctx,
+                (&org, ctx.at()),
+                &mut set,
+                &card,
+                (period, commissioned_on),
+                accrue,
+                &mut b,
+            )?;
             set.entry(
                 GlEntry::between(
                     card.class.depreciation_account.account(),
@@ -270,8 +270,35 @@ impl DocumentType for AssetHeldForSale {
     }
 }
 
+/// НП(С)БО 27 у ред. наказу № 478: the category of the assets held for distribution to the owners
+/// exists from the day of the switch `assets.held_for_distribution`.
+fn refuse_before_distribution(ctx: &PostingCtx<'_>, on: Date) -> Result<()> {
+    let category = &norms::HELD_FOR_DISTRIBUTION;
+    if category.in_force(ctx, on)? {
+        return Ok(());
+    }
+    let since = category
+        .versions(ctx)?
+        .into_iter()
+        .filter(|v| v.status.applies() && v.value.trim() == "1" && v.valid_from > on)
+        .map(|v| v.valid_from)
+        .min();
+    let message = match since {
+        Some(from) => format!(
+            "Утримувані для розподілу між власниками визнаються з {} (НП(С)БО 27 у ред. наказу Мінфіну № 478)",
+            module_sdk_ledger::kernel::format_date_ua(from)
+        ),
+        None => format!(
+            "Утримувані для розподілу між власниками на {} не визнаються (норма «{}» не діє)",
+            module_sdk_ledger::kernel::format_date_ua(on),
+            category.code()
+        ),
+    };
+    Err(Error::field(HeldForSaleHeader::F.purpose.name(), message))
+}
+
 /// «Переведення до утримуваних для продажу» на підставі a document of the module: the assets of
-/// its rows, each once (`engine::typed::FromBasis`).
+/// its rows, each once (`module_sdk_ledger::typed::FromBasis`).
 impl<B> FromBasis<B> for AssetHeldForSale
 where
     B: AssetSource + Basis<Read = DocDraft<B>>,
@@ -279,7 +306,7 @@ where
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let (org, date) = (doc.org, doc.date);
@@ -300,14 +327,14 @@ where
     }
 }
 
-/// The invariants of «Переведення до утримуваних для продажу» (`engine::typed::DocInvariants`):
-/// the rows of assets.
+/// The invariants of «Переведення до утримуваних для продажу»
+/// (`module_sdk_ledger::typed::DocInvariants`): the rows of assets.
 impl DocInvariants for AssetHeldForSale {
     type Reading = DocDraft<AssetHeldForSale>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -322,4 +349,9 @@ impl AssetSource for AssetHeldForSale {
     fn row_assets(basis: &DocDraft<Self>) -> Vec<Option<Ref<FixedAsset>>> {
         basis.tables.assets.iter().map(|l| l.asset).collect()
     }
+}
+
+/// Registers the print form of the document.
+pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
+    m.print_form(print::held_for_sale_act::HeldForSaleAct);
 }

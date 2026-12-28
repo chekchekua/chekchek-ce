@@ -53,4 +53,27 @@ void main() {
     );
     expect(screen.first(DsValueFieldHarness.kind).isReadOnly, isTrue);
   });
+
+  testWidgets('a field with a choice: Tab stops on it, F4 opens the choice, '
+      'Shift+F4 clears it', (tester) async {
+    final log = <String>[];
+    final screen = await pumpComponent(
+      tester,
+      SizedBox(
+        width: 300,
+        child: DsValueField(
+          label: 'Група',
+          text: 'Товари',
+          onChoose: () => log.add('choose'),
+          onClear: () => log.add('clear'),
+        ),
+      ),
+    );
+    final value = screen.first(DsValueFieldHarness.kind);
+    await value.keys.tab();
+    expect(value.hasFocus, isTrue);
+    await value.keys.activator(DsValueField.chooseKey);
+    await value.keys.activator(DsValueField.clearKey);
+    expect(log, ['choose', 'clear']);
+  });
 }

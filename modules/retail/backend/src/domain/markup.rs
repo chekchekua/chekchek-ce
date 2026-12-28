@@ -16,9 +16,9 @@
 //! markdowns) is already written off at K(t), so the balance form does not overstate the
 //! percentage.
 
-use engine::acc;
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
 use rust_decimal::RoundingStrategy::MidpointAwayFromZero;
 
 use crate::model::policy::PercentRounding;

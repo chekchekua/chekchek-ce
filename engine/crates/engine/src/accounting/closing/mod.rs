@@ -15,10 +15,12 @@
 //!   of a used norm marks the month, and the reason names the norm);
 //! * [`verdicts`]: whether a closed month is current, without reading the ledger: its remembered
 //!   inputs, with the classes they read and the change counters;
-//! * [`after_update`]: after a program upgrade, re-closes the closed months whose only change is a
-//!   value of a built-in norm (`closing.afterUpdate.step`);
+//! * [`after_update`]: after an update of the program, tries the closed months that the update
+//!   changed (`closing.afterUpdate.step`) and closes them again only in a demo database;
 //! * [`trial`]: the trial re-closing of a stale closed month: a dry run of its closing, a new mark
 //!   if its rows come out the same, named causes ([`causes`]) if they do not;
+//! * [`left`]: the months an update leaves as they were closed, with the difference;
+//! * [`carry`]: that difference in the next month a step closes;
 //! * [`impact`]: the re-closing impact report (`closing.impact.start`), with the figures that
 //!   modules keep in a closed month's snapshot (`ClosingSnapshots`);
 //! * [`progress`]: where a long run of the steps of one call currently is (the dry run of
@@ -44,8 +46,10 @@
 //! The first day of an organization's accounting ([`accounting_start`]): months before it are not
 //! closed and are not part of the VAT shares of `mod-vat`.
 
+pub(crate) mod absent;
 pub mod after_update;
 pub mod applicability;
+pub(crate) mod carry;
 pub mod causes;
 pub mod document;
 pub mod filed_year;
@@ -54,6 +58,8 @@ pub mod gl;
 pub mod hooks;
 pub mod impact;
 pub mod invariants;
+pub(crate) mod left;
+pub(crate) mod new_rules;
 pub mod orchestrator;
 pub mod plan;
 pub mod progress;
@@ -67,9 +73,11 @@ pub(crate) mod verdicts;
 #[cfg(any(test, feature = "test-stubs"))]
 pub use verdicts::verdicts_differing;
 
+pub use carry::{KeptDifference, kept_by_month};
 pub use document::{
     ClosingKind, MONTH_CLOSING, MonthClosing, MonthClosingHeader, MonthClosingTables, StepRow,
 };
+pub(crate) use filed_year::last_filed_year_day;
 pub use filed_year::{FiledYear, filed_year_reason};
 pub use fingerprint::{
     KeptClosing, Staleness, any_month_changed_by_the_program, fingerprint, fingerprints,
@@ -77,16 +85,19 @@ pub use fingerprint::{
 };
 pub use hooks::{
     BalanceSheetTotals, BalanceTotals, ClosingHooks, ClosingInput, ClosingInputs, ClosingSnapshot,
-    ClosingSnapshots, FiledStatements, YearCloseCheck, YearCloseChecks,
+    ClosingSnapshots, FiledReport, FiledReports, FiledStatements, GivenReport, YearCloseCheck,
+    YearCloseChecks,
 };
 pub use impact::{ImpactReport, MonthSnapshot, ReasonKind, ReclosingReason, reasons};
 
 pub use invariants::{CLOSED_MONTH_IS_CURRENT, closing_months, closing_months_in};
+pub use plan::months_to_close_before;
+
 pub use orchestrator::{
     EntryView, JournalEntry, MonthReport, MonthState, MonthStatus, ReopenReport, StatusReport,
-    StepResult, StepStatus, YearReport, close_month, close_year, journal, kept_figures,
-    month_state, preview_month, recorded_closed_months, regulated_current, reopen_month, states_of,
-    status, step_result_current,
+    StepOutdated, StepResult, StepStatus, YearReport, close_month, close_year, journal,
+    kept_figures, month_state, preview_month, recorded_closed_months, regulated_current,
+    reopen_month, states_of, status, step_outdated,
 };
 pub use recompute::StepRecompute;
 
@@ -101,7 +112,7 @@ pub const REPORT_GROUP: &str = "Закриття і фінзвітність";
 /// (`/regforms?module=closing`).
 pub const FORMS_AREA: &str = "closing";
 /// The label of [`FORMS_AREA`].
-pub const FORMS_AREA_LABEL: &str = "Податок на прибуток";
+pub const FORMS_AREA_LABEL: &str = "Прибуток і фінансова звітність";
 
 use chrono::NaiveDate;
 use kernel::Id;
@@ -135,16 +146,16 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
 pub const CLOSE_INCOME_EXPENSE_ORDER: u32 = 70;
 /// Order of the step that closes 98 to 79.
 pub const CLOSE_PROFIT_TAX_ORDER: u32 = 85;
-/// The first order of the month's cost calculation: the production closing (32–39), the fallback
-/// allocation of general production costs (40) and the cost of services provided without the
-/// production module (41) close 23, 24 and 91.
+/// The first order of the month's cost calculation: the production closing (32–39) and, without the
+/// production module, the allocation of general production costs (40), the cost of the services
+/// provided (42) and the capitalization of the cost objects (47) close 23, 24 and 91.
 pub const PRODUCTION_FIRST_ORDER: u32 = 32;
-/// Last order of the cost calculation of the month (`closing.services_cost`: 23 → 903 after the
+/// Last order of the cost calculation of the month (`closing.capitalization`: 23 → 154 after the
 /// overhead of 40 reached 23).
-pub const PRODUCTION_LAST_ORDER: u32 = 41;
+pub const PRODUCTION_LAST_ORDER: u32 = 47;
 
 /// Whether an account is a production cost account closed by the cost calculation steps
-/// 32–41: 23 «Виробництво», 24 «Брак у виробництві», 91 «Загальновиробничі витрати»
+/// 32–47: 23 «Виробництво», 24 «Брак у виробництві», 91 «Загальновиробничі витрати»
 /// (Інструкція 291; НП(С)БО 16 п. 11–15: direct labour with its social contributions and the
 /// general production costs make the production cost of the period).
 fn closed_by_cost_calculation(code: &str) -> bool {
@@ -171,7 +182,7 @@ fn closed_by_step_70(code: &str) -> bool {
 ///   close to 79 (those that declare `79`);
 /// * a step posting to `98` must have `order < 85`, with the same exception;
 /// * a step posting to the production cost accounts 23, 24, 91 must have `order < 32`, so that the
-///   month's cost calculation sees its costs, unless it is one of the cost calculation steps 32–41
+///   month's cost calculation sees its costs, unless it is one of the cost calculation steps 32–47
 ///   (otherwise, for example, the vacation reserve of production workers posted at order 58 would
 ///   stay on 23 after the production closing).
 ///
@@ -270,7 +281,7 @@ mod tests {
             ("late_98", 86, late98.as_slice()),
             // td-assets-closing № 1: the vacation reserve on 58 missed the production closing
             ("vacation_reserve_old", 58, reserve.as_slice()),
-            ("payroll.vacation_reserve", 31, reserve.as_slice()),
+            ("payroll.vacation_reserve", 27, reserve.as_slice()),
             ("production.level_2", 35, production.as_slice()),
             ("closing.overhead_allocation", 40, overhead.as_slice()),
         ];

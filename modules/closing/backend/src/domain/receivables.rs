@@ -26,12 +26,37 @@
 //! * The reserve reduces the balance sheet article in which the receivable itself is shown
 //!   (Методичні рекомендації № 433 п. 2.26, 2.27, 2.30, 2.32, 2.33; НП(С)БО 25 розд. II п. 2.9,
 //!   2.11), so it is kept on 38 by debtor and by [`ReserveArticle`], the second analytics of 38,
-//!   «Статті дебіторської заборгованості» (`engine::core_catalogs::RECEIVABLE_ITEMS`); the editions
-//!   of the balance sheet map each article to its line.
+//!   «Статті дебіторської заборгованості» (`module_sdk_ledger::core_catalogs::RECEIVABLE_ITEMS`);
+//!   the editions of the balance sheet map each article to its line.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kernel::Amount;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::accounts::instruction291;
+use module_sdk_ledger::kernel::Amount;
+
+/// The accounts of a debt of a buyer: the promissory notes received and the settlements with
+/// buyers (Інструкція № 291, рахунки 34, 36). An advance paid (371) or a claim (374) belongs to a
+/// contract with a supplier as rightly as to a sale contract.
+pub(crate) const BUYER_ACCOUNTS: &[&str] = &[
+    acc::SHORT_TERM_BILLS_RECEIVED_UAH.code(),
+    acc::DOMESTIC_CUSTOMERS.code(),
+    acc::FOREIGN_CUSTOMERS.code(),
+    acc::CUSTOMERS_IN_GROUPS.code(),
+];
+
+/// The accounts of the current receivables (Інструкція № 291): a hopeless debt on them is written
+/// off by «Списання безнадійної дебіторської заборгованості», with a reserve or without one.
+pub(crate) const RECEIVABLE_GROUPS: &[&str] = &[
+    acc::SHORT_TERM_BILLS_RECEIVED.code(),
+    acc::CUSTOMERS.code(),
+    acc::OTHER_DEBTORS_GROUP.code(),
+];
+
+/// Whether `account` keeps a current receivable ([`RECEIVABLE_GROUPS`]).
+pub(crate) fn is_current(account: &str) -> bool {
+    RECEIVABLE_GROUPS.iter().any(|g| account.starts_with(g))
+}
 
 /// The article of a current receivable that is a financial asset: the balance sheet article that
 /// its reserve reduces (form № 1: 1120, 1125, 1140, 1155).
@@ -100,19 +125,19 @@ impl ReserveArticle {
     /// The article of a receivable account of the chart or of the policy (a group `37` too: its
     /// sub-accounts but 371, 378, 379).
     pub fn of(account: &str) -> Result<ReserveArticle, NotReserveBase> {
-        if account.starts_with(engine::acc::ADVANCES_ISSUED.code()) {
+        if account.starts_with(module_sdk_ledger::acc::ADVANCES_ISSUED.code()) {
             Err(NotReserveBase::Advances)
-        } else if account.starts_with(engine::acc::STATE_FUNDS_RECEIVABLE.code()) {
+        } else if account.starts_with(module_sdk_ledger::acc::STATE_FUNDS_RECEIVABLE.code()) {
             Err(NotReserveBase::StateFunds)
-        } else if account.starts_with(engine::accounting::chart::instruction291::DERIVATIVES) {
+        } else if account.starts_with(instruction291::DERIVATIVES) {
             Err(NotReserveBase::Derivatives)
-        } else if account.starts_with(engine::acc::SHORT_TERM_BILLS_RECEIVED.code()) {
+        } else if account.starts_with(module_sdk_ledger::acc::SHORT_TERM_BILLS_RECEIVED.code()) {
             Ok(ReserveArticle::Bills)
-        } else if account.starts_with(engine::acc::CUSTOMERS.code()) {
+        } else if account.starts_with(module_sdk_ledger::acc::CUSTOMERS.code()) {
             Ok(ReserveArticle::Trade)
-        } else if account.starts_with(engine::acc::ACCRUED_INCOME.code()) {
+        } else if account.starts_with(module_sdk_ledger::acc::ACCRUED_INCOME.code()) {
             Ok(ReserveArticle::AccruedIncome)
-        } else if account.starts_with(engine::acc::OTHER_DEBTORS_GROUP.code()) {
+        } else if account.starts_with(module_sdk_ledger::acc::OTHER_DEBTORS_GROUP.code()) {
             // 372, 374–377 (and the group 37 itself)
             Ok(ReserveArticle::Other)
         } else {
@@ -121,7 +146,7 @@ impl ReserveArticle {
     }
 
     /// The code of the article's item in the catalog `receivable_item`
-    /// (`engine::core_catalogs::RECEIVABLE_ITEMS`).
+    /// (`module_sdk_ledger::core_catalogs::RECEIVABLE_ITEMS`).
     pub fn code(self) -> &'static str {
         match self {
             ReserveArticle::Bills => "bills",
@@ -251,7 +276,7 @@ mod tests {
 
     #[test]
     fn the_articles_are_the_items_of_the_core_catalog() {
-        let core: Vec<&str> = engine::core_catalogs::RECEIVABLE_ITEMS
+        let core: Vec<&str> = module_sdk_ledger::core_catalogs::RECEIVABLE_ITEMS
             .iter()
             .map(|(c, _)| *c)
             .collect();

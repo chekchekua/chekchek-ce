@@ -2,9 +2,9 @@
 //! part of a resident's total income and, by the kind of activity under ч. 4 ст. 5 Закону
 //! № 1667-IX, of the qualified income (`crate::payroll::queries::diia::qualified`).
 
-use engine::core_catalogs::IncomeItem;
-use engine::extension::{Extension, Of};
-use engine::typed::NoTables;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::typed::NoTables;
 
 use crate::payroll::queries::diia::qualified::DiiaActivityOfIncomeItem;
 

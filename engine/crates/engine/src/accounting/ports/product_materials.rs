@@ -29,6 +29,23 @@ pub trait ProductMaterials: Send + Sync {
         on: Date,
     ) -> Result<Amount>;
 
+    /// The cost of the goods and services bought with VAT in `qty` units of the product `item` of
+    /// `org`, by the rate of their purchase, for a use of the product on `on` (п. 198.5, 189.1 ПКУ).
+    /// What was bought without VAT and the salary are not in it. The composition is that of what
+    /// was spent on the product in the month of its last output through `on`. `None` when the books
+    /// name nothing spent in that month (the materials are written off later), or when the product
+    /// is already on the path `inside` of the products it goes into: the caller takes
+    /// [`ProductMaterials::materials_cost`].
+    fn purchased_cost(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        item: crate::typed::Ref<crate::accounting::kinds::Item>,
+        qty: Qty,
+        on: Date,
+        inside: &crate::accounting::vat::compensated::MadeInto,
+    ) -> Result<Option<crate::accounting::vat::compensated::ByRate>>;
+
     /// Whether a document of the type `doc_type` issues materials into production (an issue of
     /// materials, or an output that writes its materials off). The compensating liabilities of
     /// п. 198.5 ПКУ that it charges on the materials of an exempt product are not yet a use of the

@@ -10,12 +10,18 @@
 //! the notice of a change of essential terms (ч. 3 ст. 32), and the basis; the signatures of the
 //! head, the employee's acknowledgement, the executor and the HR officer.
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, TypedRow};
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 use serde::Serialize;
 
 use crate::hr::documents::common::TermsFields;
@@ -25,8 +31,8 @@ use crate::hr::model::work_rate::WorkRate;
 use crate::hr::print::common::{executor, hr_officer, schedule_name, unverified};
 use crate::hr::queries::employment::{Terms, Timeline, doc_types};
 use crate::print::common::{
-    date_quoted, expect_document, head_signature, hryvnias, org_block, person, position_text,
-    rate_text, source, terms_on,
+    date_quoted, expect_document, head_signature, org_block, person, position_text, rate_text,
+    salary_text, source, terms_on,
 };
 
 pub const TRANSFER_ORDER: &str = "hr.transfer_order";
@@ -40,6 +46,8 @@ fn order_verb(kind: TransferKind) -> &'static str {
         TransferKind::Temp => "Тимчасово перевести",
         TransferKind::Conditions => "Змінити істотні умови праці",
         TransferKind::SalaryChange => "Змінити умови оплати праці",
+        // Not printed by this form: the kind has an accounting note ([`super::expense_note`]).
+        TransferKind::ExpenseAccount => "",
         TransferKind::Transfer => "Перевести",
     }
 }
@@ -62,7 +70,7 @@ fn consent_text(kind: TransferKind, consent: bool, notice: Option<NaiveDate>) ->
             ),
             None => "повідомлення про зміну істотних умов праці (ч. 3 ст. 32 КЗпП)".into(),
         },
-        TransferKind::SalaryChange => String::new(),
+        TransferKind::SalaryChange | TransferKind::ExpenseAccount => String::new(),
         TransferKind::Transfer | TransferKind::Temp if consent => {
             "отримано (заява працівника)".into()
         }
@@ -81,9 +89,9 @@ fn terms_cells(ctx: &ReadCtx<'_>, org: &Id, t: &Terms) -> Result<[String; 5]> {
     Ok([
         division,
         position,
-        hryvnias(t.salary),
+        salary_text(t.salary, t.hourly),
         rate_text(t.rate.value()),
-        schedule_name(ctx, org, t.schedule.map(engine::typed::Ref::new))?,
+        schedule_name(ctx, org, t.schedule.map(Ref::new))?,
     ])
 }
 
@@ -115,6 +123,73 @@ struct TransferOrderData {
     signatures: Vec<Value>,
 }
 
+/// п. 5 Порядку № 1078: the month of a raise of the salary is the base of the indexation.
+const INDEXATION_RAISE: &str = "У місяці підвищення окладу індекс споживчих цін приймається за 100 відсотків (п. 5 Порядку проведення індексації грошових доходів населення, затвердженого постановою КМУ від 17.07.2003 № 1078)";
+
+fn part_time_text(rate: WorkRate) -> String {
+    if WorkRate::new(rate.value()) < WorkRate::FULL {
+        format!("неповний робочий час ({} ставки)", rate_text(rate.value()))
+    } else {
+        String::new()
+    }
+}
+
+/// The day after the last day of a temporary transfer.
+fn return_text(end: NaiveDate) -> String {
+    format!(
+        "З {} діють умови праці, що були до переведення",
+        format::date(dates::next_day(end))
+    )
+}
+
+/// The terms by the order; its empty fields keep the terms in force.
+fn terms_after(doc: &Document, before: &Terms) -> Result<Terms> {
+    let (f, terms, h) = (HrTransferHeader::F, TermsFields::F, &doc.header);
+    let salary = h.read(terms.salary)?;
+    let rate = h.read(terms.work_rate)?;
+    let position = h.read(terms.position)?.map(|r| r.id());
+    let division = h.read(terms.division)?.map(|r| r.id());
+    let schedule = h.read(f.work_schedule)?.map(|r| r.id());
+    Ok(Terms {
+        // saturate: a blank salary of the order keeps the salary in force
+        salary: salary.unwrap_or(before.salary),
+        // saturate: a blank rate of the order keeps the rate in force
+        rate: rate.unwrap_or(before.rate),
+        position: position.or(before.position),
+        division: division.or(before.division),
+        schedule: schedule.or(before.schedule),
+        expense_account: None,
+        hourly: before.hourly,
+        expense_item: before.expense_item,
+        dims: before.dims.clone(),
+    })
+}
+
+/// The terms «було / стало» with a mark on those that change.
+fn change_table(ctx: &PrintCtx<'_>, org: &Id, before: &Terms, after: &Terms) -> Result<Value> {
+    let was = terms_cells(ctx, org, before)?;
+    let now = terms_cells(ctx, org, after)?;
+    let mut t = Table::new(vec![
+        Col::text("Умови праці", 1),
+        Col::text("Було", 2),
+        Col::text("Стало", 2),
+        Col::fixed("Зміна", 16, Align::Center),
+    ]);
+    let labels = [
+        "Структурний підрозділ",
+        "Посада (професія)",
+        "Посадовий оклад (тарифна ставка)",
+        "Ставка",
+        "Графік роботи",
+    ];
+    for ((label, was), now) in labels.into_iter().zip(was).zip(now) {
+        let change = if was == now { "" } else { "змінено" };
+        t.row(vec![label.to_string(), was, now, change.to_string()]);
+    }
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(t.to_json())
+}
+
 impl PrintForm for TransferOrder {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(TRANSFER_ORDER, "Наказ про переведення (переміщення)")
@@ -122,79 +197,27 @@ impl PrintForm for TransferOrder {
             .default_form()
     }
 
+    /// Every kind but the change of the account of the wages alone, which takes no order.
+    fn applies(&self, _ctx: &PrintCtx<'_>, doc: &Document) -> Result<bool> {
+        Ok(!super::expense_note::replaces_order(doc)?)
+    }
+
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, "Наказ про переведення (переміщення)")?;
         let title = "Наказ про переведення (переміщення)";
-        let org = ctx.organization(&doc.org, doc.date)?;
+
         // A draft prints too: the fields are read one by one.
-        let (f, terms) = (HrTransferHeader::F, TermsFields::F);
+        let f = HrTransferHeader::F;
         let emp = Employee::load(ctx, &doc.header.read_req(f.employee)?.id())?;
         let effective = doc.header.read_req(f.effective_date)?;
         let kind = TransferKind::or_default(doc.header.read(f.kind)?);
+
         // The terms before: the orders without this one.
         let tl = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let before = terms_on(&tl, &emp, effective.pred_opt().unwrap_or(effective));
-        let after = Terms {
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            salary: doc.header.read(terms.salary)?.unwrap_or(before.salary),
-            rate: doc
-                .header
-                .read(terms.work_rate)?
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or(before.rate),
-            position: doc
-                .header
-                .read(terms.position)?
-                .map(|r| r.id())
-                .or(before.position),
-            division: doc
-                .header
-                .read(terms.division)?
-                .map(|r| r.id())
-                .or(before.division),
-            schedule: doc
-                .header
-                .read(f.work_schedule)?
-                .map(|r| r.id())
-                .or(before.schedule),
-            expense_account: None,
-            hourly: before.hourly,
-            expense_item: before.expense_item,
-            dims: before.dims.clone(),
-        };
-        let was = terms_cells(ctx, &doc.org, &before)?;
-        let now = terms_cells(ctx, &doc.org, &after)?;
-        let mut t = Table::new(vec![
-            Col::text("Умови праці", 1),
-            Col::text("Було", 2),
-            Col::text("Стало", 2),
-            Col::fixed("Зміна", 16, Align::Center),
-        ]);
-        let labels = [
-            "Структурний підрозділ",
-            "Посада (професія)",
-            "Посадовий оклад (тарифна ставка)",
-            "Ставка",
-            "Графік роботи",
-        ];
-        for (i, label) in labels.iter().enumerate() {
-            let changed = was[i] != now[i];
-            t.row(vec![
-                label.to_string(),
-                was[i].clone(),
-                now[i].clone(),
-                if changed {
-                    "змінено".into()
-                } else {
-                    String::new()
-                },
-            ]);
-        }
-        t.fit_width(data::PORTRAIT_WIDTH_MM);
+        let before = terms_on(&tl, &emp, dates::prev_day(effective));
+        let after = terms_after(doc, &before)?;
+        let org = ctx.organization(&doc.org, doc.date)?;
+        let terms = change_table(ctx, &doc.org, &before, &after)?;
         let end = doc
             .header
             .read(f.end_date)?
@@ -218,30 +241,19 @@ impl PrintForm for TransferOrder {
             verb: order_verb(kind),
             kind: (kind.label()).to_string(),
             employee: person(ctx, &emp, &before)?,
-            terms: t.to_json(),
+            terms,
             from: date_quoted(effective),
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            to: end.map(date_quoted).unwrap_or_default(),
+            to: end.map(date_quoted).or_blank(),
             temp: kind == TransferKind::Temp,
-            return_text: end
-                .and_then(|e| e.succ_opt())
-                .map(|r| format!("З {} діють умови праці, що були до переведення", format::date(r)))
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default(),
+            return_text: end.map(return_text).or_blank(),
             consent: consent_text(kind, consent, notice),
-            indexation: (if raise && after.salary > before.salary {
-                "У місяці підвищення окладу індекс споживчих цін приймається за 100 відсотків (п. 5 Порядку проведення індексації грошових доходів населення, затвердженого постановою КМУ від 17.07.2003 № 1078)"
-            } else {
-                ""
-            }).to_string(),
-            part_time: (if WorkRate::new(after.rate.value()) < WorkRate::FULL {
-                format!("неповний робочий час ({} ставки)", rate_text(after.rate.value()))
+            indexation: if raise && after.salary > before.salary {
+                INDEXATION_RAISE.to_string()
             } else {
                 String::new()
-            }).to_string(),
-            basis: (doc.comment.trim()).to_string(),
+            },
+            part_time: part_time_text(after.rate),
+            basis: doc.header.read_or_default(f.basis)?,
             head: head_signature(&org),
             signatures,
         });

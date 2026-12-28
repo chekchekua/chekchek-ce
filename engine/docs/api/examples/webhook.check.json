@@ -1,0 +1,75 @@
+{
+  "method": "webhook.check",
+  "examples": [
+    {
+      "name": "Пробне повідомлення: чому сервіс його не отримав",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 67 «Пробне повідомлення: чому сервіс його не отримав»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "accepted": false,
+          "message": "Сервіс не прийняв повідомлення: Адреса для повідомлень веде в локальну мережу: дозволено лише адреси в інтернеті"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 67,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Сервіс з таким кодом не зареєстровано — відмова",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 72 «Сервіс з таким кодом не зареєстровано — відмова»",
+      "params": [
+        {
+          "name": "service",
+          "value": "erp"
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Сервіс «erp» не зареєстровано",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "service",
+          "id": "erp"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 72,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Пробне повідомлення без адреси — відмова",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 69 «Пробне повідомлення без адреси — відмова»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Сервісу «Склад WMS» не задано адресу для повідомлень: її задає адміністратор",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 69,
+        "implicit": false
+      }
+    }
+  ]
+}

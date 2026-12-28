@@ -8,10 +8,11 @@
 //! JSON: a decimal written as a string without trailing zeros (`"0.5"`, `"1"`), as the orders write
 //! it; read leniently (a number, a string, a comma) by the rules of `Fields`.
 
-use engine::meta::{FieldKind, FieldMeta};
-use engine::prelude::{Decimal, Result, Value};
-use engine::typed::FieldValue;
-use kernel::Percent;
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::prelude::{Decimal, Result, Value};
+use module_sdk_ledger::typed::FieldValue;
 use rust_decimal_macros::dec;
 
 /// The rate of a position: `1` is full time.
@@ -70,7 +71,7 @@ impl FieldValue for WorkRate {
     }
 
     fn read_value(key: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        Ok(engine::fields::value::opt_decimal(key, v)?.map(WorkRate))
+        Ok(value::opt_decimal(key, v)?.map(WorkRate))
     }
 
     fn write_value(&self) -> Value {

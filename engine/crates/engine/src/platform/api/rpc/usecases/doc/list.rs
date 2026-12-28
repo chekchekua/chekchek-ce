@@ -60,6 +60,7 @@ use crate::document::{
 };
 use crate::error::{Error, FieldError, Result};
 use crate::fields::Fields;
+use crate::platform::access::{DocAction, PermCode};
 use crate::usecase::Query;
 use kernel::count::page_bound;
 
@@ -773,10 +774,8 @@ impl Query for DocList {
     const NAME: &'static str = "doc.list";
     /// `READ` of every type named in `types` (1007 for one without it); without `types`, the
     /// journal lists only the types with `READ`.
-    const ACCESS: crate::usecase::Access = crate::usecase::Access::document(
-        crate::platform::access::DocAction::Read,
-        crate::usecase::Target::Codes("types"),
-    );
+    const ACCESS: crate::usecase::Access =
+        crate::usecase::Access::document(DocAction::Read, crate::usecase::Target::Codes("types"));
     const DESCRIPTION: &'static str = "Журнал документів";
     /// `ids` lists the documents the user opened recently (`recentDocuments`): one of a type the
     /// user can no longer read is left out instead of rejecting the whole journal.
@@ -827,220 +826,67 @@ impl Query for DocList {
         input: DocListInput,
         ctx: &dyn crate::InteractiveReads,
     ) -> Result<DocListOutput> {
-        // A sum over all document kinds of the journal means nothing, so the caller must name them.
-        if input.sums == Some(true) && input.types.as_ref().is_none_or(Vec::is_empty) {
-            return Err(Error::field(
-                "sums",
-                "Підсумок sums — лише з types: види документів, суми яких додаються (наприклад, types: [\"cash.bank_receipt\", \"cash.receipt\"])",
-            ));
-        }
-        if input.ids.as_ref().is_some_and(|ids| ids.len() > MAX_IDS) {
-            return Err(Error::field(
-                "ids",
-                format!("Не більше {MAX_IDS} документів за один виклик (ids)"),
-            ));
-        }
-        // An unknown role would silently list nothing.
-        if let Some(r) = &input.party_role
-            && ctx.app().party_role(r).is_none()
-        {
-            let known: Vec<&str> = ctx.app().party_roles().iter().map(|r| r.code).collect();
-            return Err(Error::field(
-                "partyRole",
-                format!(
-                    "Невідома роль сторони «{r}». Допустимі ролі: {}",
-                    known.join(", ")
-                ),
-            ));
-        }
-        // An unknown type would silently list nothing (x-valuesFrom meta.documentTypes).
-        crate::usecase::codes::check_all(
-            ctx.app(),
-            crate::usecase::codes::CodeKind::DocumentType,
-            "types",
-            input.types.iter().flatten().map(String::as_str),
-        )?;
+        check_input(&input, ctx)?;
+        // The compact answer of an agent (`actions: false`) has no commands.
+        // saturate: an optional parameter: row actions are included unless asked otherwise
+        let actions = input.actions.unwrap_or(true);
+        let available_actions = if actions {
+            journal_commands(ctx, input.types.as_deref())
+        } else {
+            Vec::new()
+        };
         // The journal of operations without `types` lists only the types the caller may read; the
-        // dispatcher rejects (1007) a type named in `types` without `READ`. The compact answer of
-        // an agent (`actions: false`) has no commands.
-        let mut list_actions = match input.types.as_deref() {
-            Some([one]) if input.actions != Some(false) => {
-                crate::actions::list_actions(ctx, true, one)
-            }
-            Some(_) | None => Vec::new(),
+        // dispatcher rejects (1007) a type named in `types` without `READ`.
+        let types = match input.types.as_deref() {
+            Some([_, ..]) => input.types.clone(),
+            Some([]) | None => readable_types(ctx),
         };
-        if input.actions != Some(false) {
-            list_actions.extend(crate::actions::journal_actions(ctx));
+        if types.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(DocListOutput {
+                items: Vec::new(),
+                total: 0,
+                total_exact: true,
+                next: None,
+                sums: None,
+                damaged_skipped: 0,
+                applied: Vec::new(),
+                relaxed: false,
+                available_actions: Vec::new(),
+            });
         }
-        let types = match input.types.filter(|t| !t.is_empty()) {
-            Some(types) => Some(types),
-            None if !ctx.access().is_all() => {
-                let view = ctx.access();
-                let readable: Vec<String> = ctx
-                    .app()
-                    .document_metas()
-                    .filter(|m| {
-                        view.can_code(&crate::platform::access::PermCode::document(
-                            &m.code,
-                            crate::platform::access::DocAction::Read,
-                        ))
-                    })
-                    .map(|m| m.code.clone())
-                    .collect();
-                if readable.is_empty() {
-                    return Ok(DocListOutput {
-                        items: Vec::new(),
-                        total: 0,
-                        total_exact: true,
-                        next: None,
-                        sums: None,
-                        damaged_skipped: 0,
-                        applied: Vec::new(),
-                        relaxed: false,
-                        available_actions: Vec::new(),
-                    });
-                }
-                Some(readable)
-            }
-            None => None,
-        };
-        let order_by = input.order_by.map(|o| o.get());
-        let by_moment = matches!(order_by, None | Some(DocOrderBy::Date));
-        let mut filter = DocFilter {
-            org: input.org.map(|v| v.into_inner()),
-            types,
-            from: input.from.map(|v| v.into_inner()),
-            to: input.to.map(|v| v.into_inner()),
-            status: input.status.map(|s| s.get()),
-            search: input.search,
-            counterparty: input.counterparty.map(|v| v.into_inner()),
-            party: input.party.map(|v| v.into_inner()),
-            party_role: input.party_role.clone(),
-            // saturate: an optional parameter: deleted documents are shown unless asked otherwise
-            include_deleted: Some(input.include_deleted.unwrap_or(true)),
-            // saturate: an optional parameter: by default, moment order is newest first and other
-            // orders ascend
-            ascending: input.ascending.unwrap_or(!by_moment),
-            limit: Some(
-                input
-                    .limit
-                    // saturate: an optional parameter: the default size of a page
-                    .unwrap_or(DOC_LIST_DEFAULT_LIMIT)
-                    .clamp(1, DOC_LIST_MAX_LIMIT),
-            ),
-            offset: input.offset,
-            after: input
-                .after
-                .as_deref()
-                .map(|c| cursor_of(c, by_moment))
-                .transpose()?,
-            where_: input
-                .r#where
-                .map(|w| key_filters(&w))
-                .transpose()?
-                // saturate: an optional parameter: by default no conditions on the keys
-                .unwrap_or_default(),
-            order_by,
-            ids: input
-                .ids
-                .map(|ids| ids.into_iter().map(|v| v.into_inner()).collect()),
-            ..Default::default()
-        };
+
+        let with_sums = input.sums == Some(true);
+        let choice = input.choice.clone();
+        // saturate: an optional parameter: the choice is filtered unless all items are asked for
+        let relax = input.choice_all.unwrap_or(false);
+        let mut filter = filter_of(input, types)?;
         let (mut applied, mut relaxed) = (Vec::new(), false);
-        if let Some(choice) = input.choice {
+        if let Some(choice) = choice {
             let req = ChoiceRequest::from_json(&Value::Object(choice))?;
-            // saturate: an optional parameter: the choice is filtered unless all items are asked
-            // for
-            let conds = list_conds(ctx, &req, !input.choice_all.unwrap_or(false))?;
+            let conds = list_conds(ctx, &req, !relax)?;
             filter.apply_conds(&conds);
             (applied, relaxed) = (conds.applied, conds.relaxed);
             // A field that refers to documents of one type narrows the list to that type: a type
             // the caller may not read is rejected, as if the caller had named it.
             for t in filter.types.iter().flatten() {
-                ctx.access().require_code(
-                    &crate::platform::access::PermCode::document(
-                        t,
-                        crate::platform::access::DocAction::Read,
-                    ),
-                    Some(Self::NAME),
-                )?;
+                ctx.access()
+                    .require_code(&PermCode::document(t, DocAction::Read), Some(Self::NAME))?;
             }
         }
-        // The journal shows a decreasing document with «−» (`DocumentType::journal_sign`), which
-        // the stored total lacks. To order by total, the whole filtered list is therefore sorted
-        // here by the signed total and then paged, so pages follow the order the rows show.
-        let by_total = matches!(filter.order_by, Some(DocOrderBy::Total));
-        let (sums, mut damaged_skipped) = match input.sums {
-            Some(true) => {
-                let (sums, damaged) = sums_of(ctx, &filter)?;
-                (Some(sums), damaged)
-            }
-            _ => (None, 0),
+
+        let (sums, damaged_in_sums) = if with_sums {
+            let (sums, damaged) = sums_of(ctx, &filter)?;
+            (Some(sums), damaged)
+        } else {
+            (None, 0)
         };
-        let page = (filter.limit, filter.offset);
-        if by_total {
-            // The whole filter is sorted here: at most `SUMS_MAX_DOCUMENTS` of them, as the sums
-            // (an interactive read is bounded).
-            let mut count = filter.clone();
-            (count.limit, count.offset) = (Some(1), None);
-            let total = ctx.document_page(&count)?.total;
-            if over_sums_bound(total) {
-                return Err(Error::field(
-                    "orderBy",
-                    // The journal sends it when the accountant sorts by «Сума»: the words of the
-                    // journal, not the names of the parameters.
-                    format!(
-                        "Упорядкувати журнал за сумою можна, коли в ньому не більше {} документів, а за цим відбором їх {}. Звузьте період або відбір журналу",
-                        kernel::format_qty_ua(kernel::Qty::from_int(SUMS_MAX_DOCUMENTS)),
-                        total_words(total)?
-                    ),
-                ));
-            }
-            (filter.limit, filter.offset) = (Some(SUMS_MAX_DOCUMENTS), None);
-        }
-        let found = ctx.document_page(&filter)?;
-        let (mut docs, mut total) = (found.items, found.total);
-        if by_total {
-            // A damaged document has no known amount: last, as one without a total, and counted.
-            let mut damaged = 0;
-            let mut keyed = docs
-                .into_iter()
-                .map(|d| {
-                    Ok(match crate::document::damage::split(amount_of(ctx, &d))? {
-                        Ok((total, _)) => (total, d),
-                        Err(_) => {
-                            damaged += 1;
-                            (None, d)
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            damaged_skipped = damaged_skipped.max(damaged);
-            let ascending = filter.ascending;
-            // stable: equal totals keep the order of the moment; documents without a total last
-            keyed.sort_by(|(a, _), (b, _)| match (a, b) {
-                (Some(a), Some(b)) if ascending => a.cmp(b),
-                (Some(a), Some(b)) => b.cmp(a),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            });
-            total =
-                crate::usecase::Total::Exact(u64::try_from(keyed.len()).map_err(Error::internal)?);
-            // saturate: an optional parameter: from the first row
-            let skip = page_bound(page.1.unwrap_or(0));
-            // saturate: an optional parameter: without a limit, every row
-            let take = page.0.map_or(usize::MAX, page_bound);
-            docs = keyed
-                .into_iter()
-                .skip(skip)
-                .take(take)
-                .map(|(_, d)| d)
-                .collect();
-        }
+        let (docs, total, damaged_in_order) = if filter.order_by == Some(DocOrderBy::Total) {
+            page_by_total(ctx, &filter)?
+        } else {
+            let found = ctx.document_page(&filter)?;
+            (found.items, found.total, 0)
+        };
         let mut rows = crate::actions::JournalRows::default();
-        // saturate: an optional parameter: row actions are included unless asked otherwise
-        let actions = input.actions.unwrap_or(true);
         let party_id = filter.party.map(|v| v.to_string());
         let party = (filter.party.is_some() || filter.party_role.is_some())
             .then_some((party_id.as_deref(), filter.party_role.as_deref()));
@@ -1055,7 +901,8 @@ impl Query for DocList {
         // A full page in the order by the moment: the cursor after its last row.
         let next = docs
             .last()
-            .filter(|_| by_moment && page.0.is_some_and(|l| page_bound(l) == docs.len()))
+            .filter(|_| is_by_moment(filter.order_by))
+            .filter(|_| filter.limit.is_some_and(|l| page_bound(l) == docs.len()))
             .map(|d| format!("{}/{}", d.date, d.seq));
         Ok(DocListOutput {
             items,
@@ -1063,10 +910,195 @@ impl Query for DocList {
             total_exact: total.is_exact(),
             next,
             sums,
-            damaged_skipped,
+            damaged_skipped: damaged_in_sums.max(damaged_in_order),
             applied,
             relaxed,
-            available_actions: list_actions,
+            available_actions,
         })
     }
+}
+
+/// Refuses the params that would silently list nothing or sum what cannot be summed.
+fn check_input(input: &DocListInput, ctx: &dyn crate::InteractiveReads) -> Result<()> {
+    // A sum over all document kinds of the journal means nothing, so the caller must name them.
+    if input.sums == Some(true) && input.types.as_ref().is_none_or(Vec::is_empty) {
+        return Err(Error::field(
+            "sums",
+            "Підсумок sums — лише з types: види документів, суми яких додаються (наприклад, types: [\"cash.bank_receipt\", \"cash.receipt\"])",
+        ));
+    }
+    if input.ids.as_ref().is_some_and(|ids| ids.len() > MAX_IDS) {
+        return Err(Error::field(
+            "ids",
+            format!("Не більше {MAX_IDS} документів за один виклик (ids)"),
+        ));
+    }
+    // An unknown role would silently list nothing.
+    if let Some(r) = &input.party_role
+        && ctx.app().party_role(r).is_none()
+    {
+        let known: Vec<&str> = ctx.app().party_roles().iter().map(|r| r.code).collect();
+        return Err(Error::field(
+            "partyRole",
+            format!(
+                "Невідома роль сторони «{r}». Допустимі ролі: {}",
+                known.join(", ")
+            ),
+        ));
+    }
+    // An unknown type would silently list nothing (x-valuesFrom meta.documentTypes).
+    crate::usecase::codes::check_all(
+        ctx.app(),
+        crate::usecase::codes::CodeKind::DocumentType,
+        "types",
+        input.types.iter().flatten().map(String::as_str),
+    )?;
+    Ok(())
+}
+
+/// The commands of the journal: those of the one type it lists, and those of every journal.
+fn journal_commands(
+    ctx: &dyn crate::InteractiveReads,
+    types: Option<&[String]>,
+) -> Vec<crate::actions::AvailableAction> {
+    let mut commands = match types {
+        Some([one]) => crate::actions::list_actions(ctx, true, one),
+        Some(_) | None => Vec::new(),
+    };
+    commands.extend(crate::actions::journal_actions(ctx));
+    commands
+}
+
+/// The document types the caller may read; `None` for a caller who may read every one.
+fn readable_types(ctx: &dyn crate::InteractiveReads) -> Option<Vec<String>> {
+    let view = ctx.access();
+    if view.is_all() {
+        return None;
+    }
+    let readable = ctx
+        .app()
+        .document_metas()
+        .filter(|m| view.can_code(&PermCode::document(&m.code, DocAction::Read)))
+        .map(|m| m.code.clone())
+        .collect();
+    Some(readable)
+}
+
+fn is_by_moment(order_by: Option<DocOrderBy>) -> bool {
+    matches!(order_by, None | Some(DocOrderBy::Date))
+}
+
+/// The filter of the journal of the types `types` (`None`: of every type).
+fn filter_of(input: DocListInput, types: Option<Vec<String>>) -> Result<DocFilter> {
+    let order_by = input.order_by.map(|o| o.get());
+    let by_moment = is_by_moment(order_by);
+    Ok(DocFilter {
+        org: input.org.map(|v| v.into_inner()),
+        types,
+        from: input.from.map(|v| v.into_inner()),
+        to: input.to.map(|v| v.into_inner()),
+        status: input.status.map(|s| s.get()),
+        search: input.search,
+        counterparty: input.counterparty.map(|v| v.into_inner()),
+        party: input.party.map(|v| v.into_inner()),
+        party_role: input.party_role,
+        // saturate: an optional parameter: deleted documents are shown unless asked otherwise
+        include_deleted: Some(input.include_deleted.unwrap_or(true)),
+        // saturate: an optional parameter: by default, moment order is newest first and other
+        // orders ascend
+        ascending: input.ascending.unwrap_or(!by_moment),
+        limit: Some(
+            input
+                .limit
+                // saturate: an optional parameter: the default size of a page
+                .unwrap_or(DOC_LIST_DEFAULT_LIMIT)
+                .clamp(1, DOC_LIST_MAX_LIMIT),
+        ),
+        offset: input.offset,
+        after: input
+            .after
+            .as_deref()
+            .map(|c| cursor_of(c, by_moment))
+            .transpose()?,
+        where_: input
+            .r#where
+            .map(|w| key_filters(&w))
+            .transpose()?
+            // saturate: an optional parameter: by default no conditions on the keys
+            .unwrap_or_default(),
+        order_by,
+        ids: input
+            .ids
+            .map(|ids| ids.into_iter().map(|v| v.into_inner()).collect()),
+        ..Default::default()
+    })
+}
+
+/// The page of the journal ordered by the total. The journal shows a decreasing document with «−»
+/// (`DocumentType::journal_sign`), which the stored total lacks, so the whole filtered list is
+/// sorted here by the signed total and then paged: pages follow the order the rows show.
+///
+/// Returns the page, the number of the documents found and of those without a known amount
+/// (damaged).
+fn page_by_total(
+    ctx: &dyn crate::InteractiveReads,
+    filter: &DocFilter,
+) -> Result<(Vec<Document>, crate::usecase::Total, i64)> {
+    // The whole filter is sorted here: at most `SUMS_MAX_DOCUMENTS` of them, as the sums
+    // (an interactive read is bounded).
+    let mut count = filter.clone();
+    (count.limit, count.offset) = (Some(1), None);
+    let total = ctx.document_page(&count)?.total;
+    if over_sums_bound(total) {
+        return Err(Error::field(
+            "orderBy",
+            // The journal sends it when the accountant sorts by «Сума»: the words of the
+            // journal, not the names of the parameters.
+            format!(
+                "Упорядкувати журнал за сумою можна, коли в ньому не більше {} документів, а за цим відбором їх {}. Звузьте період або відбір журналу",
+                kernel::format_qty_ua(kernel::Qty::from_int(SUMS_MAX_DOCUMENTS)),
+                total_words(total)?
+            ),
+        ));
+    }
+
+    let mut all = filter.clone();
+    (all.limit, all.offset) = (Some(SUMS_MAX_DOCUMENTS), None);
+    let docs = ctx.document_page(&all)?.items;
+    // A damaged document has no known amount: last, as one without a total, and counted.
+    let mut damaged = 0;
+    let mut keyed = docs
+        .into_iter()
+        .map(|d| {
+            Ok(match crate::document::damage::split(amount_of(ctx, &d))? {
+                Ok((total, _)) => (total, d),
+                Err(_) => {
+                    damaged += 1;
+                    (None, d)
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ascending = filter.ascending;
+    // stable: equal totals keep the order of the moment; documents without a total last
+    keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) if ascending => a.cmp(b),
+        (Some(a), Some(b)) => b.cmp(a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let found = crate::usecase::Total::Exact(u64::try_from(keyed.len()).map_err(Error::internal)?);
+
+    // saturate: an optional parameter: from the first row
+    let skip = page_bound(filter.offset.unwrap_or(0));
+    // saturate: an optional parameter: without a limit, every row
+    let take = filter.limit.map_or(usize::MAX, page_bound);
+    let page = keyed
+        .into_iter()
+        .skip(skip)
+        .take(take)
+        .map(|(_, d)| d)
+        .collect();
+    Ok((page, found, damaged))
 }

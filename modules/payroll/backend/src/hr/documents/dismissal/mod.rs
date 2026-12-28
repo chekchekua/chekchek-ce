@@ -11,43 +11,40 @@ pub mod print {
     pub mod dismissal_amounts_notice;
     pub mod dismissal_order;
 }
+mod calc;
 pub mod model;
 pub mod norms;
 pub mod validate;
 
+pub(crate) use calc::compute;
 pub use model::{DismissalBasis, DismissalHeader};
 
+use crate::hr::documents::disciplinary_action::DisciplinaryAction;
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::{Days, NaiveDate};
-use engine::document::BasedOnCheck;
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::kinds::Employee as EmployeeKind;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
-use kernel::Days as DayCount;
-use kernel::Exact;
-use kernel::FractionalDays;
-use kernel::trace::{Calc, Source, Trace};
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Days as DayCount;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::words::{Gender, number_in_words, plural};
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
 
-use crate::domain::text::{fmt_amount, fmt_date};
-use crate::hr::documents::common::{
-    average_gap_warning, header_employee, load_employee_opt, preview_inputs, put_withholdings,
-};
-use crate::hr::documents::disciplinary_action::DisciplinaryAction;
-use crate::hr::model::catalogs::employee::Employee;
+use crate::domain::text::fmt_date;
+use crate::hr::documents::common::{average_gap_warning, header_employee, load_employee_opt};
 use crate::hr::model::policy::{HrPolicy, VacationDaysRounding};
-use crate::hr::queries::employment::{Absences, Timeline, doc_types};
+use crate::hr::queries::employment::{Absence, Absences, Timeline, doc_types};
 use crate::hr::queries::vacation_rights::round_days;
 use crate::hr::registers::payroll_hr::{HrTermsRecord, TermsEvent};
 use crate::hr::registers::{DocId, info_write};
-use crate::payroll::explain_average as rule;
-use crate::payroll::interim;
-use crate::payroll::{AccrualRow, T_ACCRUALS};
-use crate::payroll::{Kinds, kind_codes};
+use crate::payroll::{Rates, interim};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звільнення».
     pub Dismissal = doc_types::DISMISSAL
 );
@@ -59,14 +56,18 @@ impl DocumentType for Dismissal {
         true
     }
 
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         crate::hr::documents::average_check::judge(ctx, doc)
     }
 
     fn meta(&self) -> DocumentTypeMeta {
-        interim::with_tables(
+        interim::with_last_payment_tables(
             DocumentTypeMeta::of(doc_types::DISMISSAL, "Звільнення", "Звільнення")
-.total_labels(&[engine::meta::total_labels::TOTAL, ("accrued", "Нараховано"), ("pdfo", "ПДФО"), ("militaryLevy", "Військовий збір"), ("toPay", "До виплати")]).moves(&["payroll.accruals", "payroll.taxes", "payroll.deductions", "payroll.settlements", "hr.vacation_days"])
+.total_labels(&[total_labels::TOTAL, ("accrued", "Нараховано"), ("pdfo", "ПДФО"), ("militaryLevy", "Військовий збір"), ("toPay", "До виплати")]).moves(&["payroll.accruals", "payroll.taxes", "payroll.deductions", "payroll.settlements", "hr.vacation_days"])
                 .number_prefix("ЗВЛ-")
                 .printable()
                 // A dismissal as a disciplinary action (ст. 147 КЗпП).
@@ -89,13 +90,29 @@ impl DocumentType for Dismissal {
 
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         crate::hr::documents::dismissal::disciplinary::dismissal_based_on_check(src)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    /// A new order pays everything due on the day of the dismissal (ст. 116 КЗпП), the days of its
+    /// month too.
+    fn new_draft(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+        _based_on: Option<&Document>,
+    ) -> Result<()> {
+        doc.header.write(DismissalHeader::F.accrue_salary, true);
+        Ok(())
+    }
+
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         compute(ctx, doc)
     }
 
@@ -114,7 +131,7 @@ impl DocumentType for Dismissal {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -123,16 +140,21 @@ impl DocumentType for Dismissal {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
+
         // Warns if the stored withholdings are behind the rows; posting rejects the document with
         // the same text.
         out.notices(interim::stale_warning(ctx, doc)?);
         out.notices(crate::hr::documents::dismissal::disciplinary::dismissal_warnings(doc)?);
         out.notices(severance_warnings(ctx, doc)?);
+        out.notices(month_pay_notice(ctx, doc)?);
+        out.notices(month_pay_warnings(ctx, doc)?);
+
         // ст. 83 КЗпП, ст. 24 Закону «Про відпустки»: on dismissal the compensation is paid for
         // all unused days
         let f = DismissalHeader::F;
         let days = unused_days(doc)?;
         let proposed = proposed_days(ctx, doc)?;
+
         // A fractional balance: how the policy rounded it.
         if let (Some(exact), Some(whole)) = (proposed_exact(doc)?, proposed)
             && FractionalDays::from(DayCount::new(whole)) != exact
@@ -161,13 +183,14 @@ impl DocumentType for Dismissal {
                 f.unused_vacation_days.name(),
                 format!(
                     "Компенсується {days} з {} відпустки за залишком: при звільненні компенсацію виплачують за всі невикористані дні (ст. 83 КЗпП, ст. 24 Закону «Про відпустки»). Перевірте залишок або кількість днів",
-                    kernel::words::counted(
+                    words::counted(
                         proposed.unsigned_abs(),
                         ["невикористаного дня", "невикористаних днів", "невикористаних днів"]
                     )
                 ),
             )));
         }
+
         // ст. 116 КЗпП: all sums owed are paid on the day of dismissal. So what was accrued earlier
         // and is still unpaid is named, so that a payment «за місяць» does not leave it behind.
         if let (Some(date), Some(emp)) = (
@@ -186,11 +209,12 @@ impl DocumentType for Dismissal {
                     format!(
                         "Працівникові не виплачено {} грн, нарахованих раніше (рахунки 661, 663). При звільненні всі належні суми виплачуються в день звільнення, {} (ст. 116 КЗпП): включіть їх у виплату разом з остаточним розрахунком",
                         crate::domain::text::fmt_amount(owed),
-                        kernel::format_date_ua(date)
+                        module_sdk_ledger::kernel::format_date_ua(date)
                     ),
                 )));
             }
         }
+
         Ok(())
     }
 
@@ -207,9 +231,11 @@ impl DocumentType for Dismissal {
         if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
         }
+
         // While the stamp of the fill holds, its warnings are used: the averages are not computed
         // again and are not stale.
         let stamped = crate::hr::documents::common::stamped(ctx, doc)?;
+
         // Catches a document posted with a preliminary average whose base month is accrued now.
         if stamped.is_none()
             && let Some(stale) = crate::hr::documents::average_check::warning(ctx, doc)?
@@ -222,6 +248,7 @@ impl DocumentType for Dismissal {
         out.notices(crate::hr::documents::dismissal::validate::dismissal_warnings(ctx, doc)?);
         out.notices(crate::hr::documents::dismissal::rights::dismissal_rights_warnings(ctx, doc)?);
         let f = DismissalHeader::F;
+
         // The payroll of the month is posted: the storno of the days granted in advance waits for
         // that payroll calculated again.
         if let (Some(date), Some(advance)) = (
@@ -229,11 +256,7 @@ impl DocumentType for Dismissal {
             doc.header
                 .read(f.advance_vacation_days)?
                 .filter(|d| d.is_positive()),
-        ) && doc.header.read(f.no_advance_storno)? != Some(true)
-            && !doc
-                .header
-                .read(f.basis_code)?
-                .is_some_and(DismissalBasis::keeps_advance_vacation)
+        ) && DismissalHeader::reverses_advance_vacation(&doc.header)?
         {
             out.notices(crate::payroll::late_dismissal_notice(
                 ctx,
@@ -244,6 +267,7 @@ impl DocumentType for Dismissal {
             )?);
         }
         let days = unused_days(doc)?;
+
         // The base periods of the compensation and the severance reach months before the start of
         // accounting that have no earnings (Порядок № 100, п. 2).
         if let Some(date) = doc.header.read(f.dismissal_date)? {
@@ -257,20 +281,7 @@ impl DocumentType for Dismissal {
                 };
                 out.notices(crate::payroll::PayrollNotice::kept(gaps)?);
                 if let Some(emp) = load_employee_opt(ctx, doc)? {
-                    let tl =
-                        Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
-                    let r = if tl.is_employed_on(date) {
-                        Some(crate::hr::queries::vacation_rights::rights(
-                            ctx,
-                            &doc.org,
-                            &emp,
-                            &tl,
-                            date,
-                            Some(AnyDocRef(doc.id)),
-                        )?)
-                    } else {
-                        None
-                    };
+                    let r = calc::rights_at_dismissal(ctx, doc, &emp, date)?;
                     out.notices(
                         crate::hr::documents::vacation_compensation::calc::before_2024_gap_warning(
                             ctx,
@@ -299,363 +310,78 @@ impl DocumentType for Dismissal {
                 out.notices(crate::payroll::PayrollNotice::kept(gaps)?);
             }
         }
+
         Ok(())
     }
 }
 
-/// The fill of the form ([`DocumentType::fill`]) and the computation the check of a posted
-/// document repeats (`average_check`): one body over the bounded reads.
-pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
-    // A decided overpayment keeps the sums.
-    if crate::hr::documents::average_check::fill_decided(ctx, doc, |c| compute(ctx, c))?.is_some() {
-        return Ok(());
-    }
-    let f = DismissalHeader::F;
-    let before = proposed_days(ctx, doc)?;
-    crate::hr::documents::dismissal::rights::propose_dismissal_days(ctx, doc)?;
-    // The compensated days follow the balance (ст. 83 КЗпП, ст. 24 Закону «Про відпустки»:
-    // compensation for all unused days); the default 0 would leave the compensation empty until the
-    // accountant retyped the balance. A value the accountant typed (other than the previous
-    // proposal) stays.
-    if let Some(now) = proposed_days(ctx, doc)? {
-        let typed = doc.header.read(f.unused_vacation_days)?.map(DayCount::get);
-        // No value yet, or the previous proposal untouched.
-        let follows = match (typed, before) {
-            (None, _) => true,
-            (Some(t), Some(b)) => t == b,
-            (Some(_), None) => false,
-        };
-        if follows {
-            doc.header.write(f.unused_vacation_days, DayCount::new(now));
-        }
-    }
-    // ст. 44 КЗпП: the minimum for the basis on the dismissal date is proposed as the number of
-    // average monthly earnings unless the accountant has typed another one (a number the document
-    // proposed earlier follows the basis and the date).
-    let severance = propose_severance(ctx, doc)?;
-    let basis_in_force = match (
-        doc.header.read(f.basis_code)?,
-        doc.header.read(f.dismissal_date)?,
-    ) {
-        (Some(basis), Some(date)) => norms::basis_not_in_force(ctx, basis, date)?.is_none(),
-        _ => true,
-    };
-    // The calculated fields are calculated anew.
-    doc.header.unset(f.severance_min_wages);
-    doc.header.unset(f.min_wage);
-    doc.header.unset(f.avg_daily);
-    doc.header.unset(f.compensation);
-    doc.header.unset(f.avg_monthly);
-    doc.header.unset(f.severance);
-    doc.header.unset(f.pdfo);
-    doc.header.unset(f.military_levy);
-    doc.header.unset(f.to_pay);
-    doc.header.unset(f.calculation);
-    interim::clear(doc);
-    // A fill that computes no average leaves no calculation stamp.
-    crate::domain::average_stamp::clear(doc);
-    let (Some(emp), Some(date)) = (
-        load_employee_opt(ctx, doc)?,
-        doc.header.read(f.dismissal_date)?,
-    ) else {
-        return Ok(());
-    };
-    let days = unused_days(doc)?;
-    let months = doc.header.read_or_default(f.severance_months)?;
-    // A severance in average monthly earnings is requested (ст. 44 КЗпП).
-    let by_months = months > Exact::ZERO;
-    let kinds = Kinds::load(ctx)?;
-    let ex = ctx.explain();
-    let mut rows = Vec::new();
-    // Collects what the calculation stamp keeps: the gaps of the averages and their bases.
-    let (mut daily_gaps, mut monthly_gaps, mut prints) = (None, None, Vec::new());
-    let mut notes = Vec::new();
-    // The traces to put once the rows are written: (subject, trace).
-    let mut traces: Vec<(Subject, Option<Trace>)> = Vec::new();
-    // The minimum of the basis: the number ст. 44 КЗпП writes («тримісячного», «шестимісячний»),
-    // read from the norm `hr.severance_minimums`.
-    if ex.is_on()
-        && let Some(m) = doc.header.read(f.severance_months_min)?
-    {
-        let mut c = Calc::on();
-        let v = c.coef(f.severance_months_min.name(), m.into(), || Source::Constant);
-        traces.push((
-            Subject::field(f.severance_months_min.name()),
-            c.finish(rule::SEVERANCE, &v),
-        ));
-    }
-    if days > 0 {
-        let kind = kinds.by_code(kind_codes::VACATION_COMPENSATION)?;
-        // The compensation (rule `payroll.vacation_compensation`), a calculation shared with
-        // «Компенсація відпустки»: since 12.09.2023 the days earned by 31.12.2023 are computed from
-        // the payments of 2023, in a separate row (абз. 2 п. 2 Порядку № 100).
-        let tl = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
-        let r = if tl.is_employed_on(date) {
-            Some(crate::hr::queries::vacation_rights::rights(
-                ctx,
-                &doc.org,
-                &emp,
-                &tl,
-                date,
-                Some(AnyDocRef(doc.id)),
-            )?)
-        } else {
-            None
-        };
-        let c = crate::hr::documents::vacation_compensation::calc::compensate(
-            ctx,
-            doc,
-            &emp,
-            r.as_ref(),
-            date,
-            days,
-            days_rounding(ctx, doc)?,
-            (
-                f.unused_vacation_days.name(),
-                f.compensation.name(),
-                f.avg_daily.name(),
-            ),
-            rows.len(),
-            kind.id,
-        )?;
-        // Перелік № 146, п. 12 пп. 2: the compensation is outside the alimony base, except for a
-        // vacation not used over several (working) years.
-        let years = compensated_work_years(ctx, doc, &emp, date, days)?;
-        for mut row in c.rows {
-            if years > 1 {
-                row.alimony_base = Some(true);
-                row.note = row.note.replacen(
-                    " невикористаної відпустки",
-                    &format!(
-                        " невикористаної відпустки за {years} робочі роки (входить у базу аліментів)"
-                    ),
-                    1,
-                );
-            }
-            rows.push(row);
-        }
-        if ex.is_on() {
-            traces.extend(c.traces);
-        }
-        doc.header.write(f.avg_daily, c.avg_daily);
-        doc.header.write(f.compensation, c.amount);
-        notes.extend(c.notes);
-        daily_gaps = c.gaps;
-        prints.extend(c.prints);
-    }
-    if let Some(norms::SeveranceRow {
-        kind: norms::SeveranceKind::MinWages,
-        value,
-        basis,
-    }) = severance
-    {
-        // ст. 44 КЗпП: for п. 3 ст. 36 it is «у розмірі двох мінімальних заробітних плат», the ones
-        // in force on the day of dismissal (ч. 1 ст. 116 КЗпП: the day of the payment).
-        let kind = kinds.by_code(kind_codes::SEVERANCE)?;
-        let key = engine::norms::keys::MIN_WAGE;
-        let min_wage = key.on(ctx, date)?;
-        let source = match key.version(ctx, date)? {
-            Some((_, v)) => Source::norm(key.code(), v.valid_from, v.legal_ref),
-            None => Source::Input,
-        };
-        let mut c = Calc::on();
-        let w = c.amount("minWage", min_wage, || source.clone());
-        // The number from the row of the norm `hr.severance_minimums`, kept in its field.
-        let k = c.coef(f.severance_min_wages.name(), value.into(), || {
-            Source::field(f.severance_min_wages.name())
-        });
-        let v = c.mul(&w, &k);
-        let v = c.money(&v);
-        let amount = v.amount();
-        let trace = c.finish(rule::SEVERANCE, &v);
-        let i = rows.len();
-        if ex.is_on() {
-            traces.push((Subject::field(f.severance.name()), trace.clone()));
-            traces.push((Subject::cell(T_ACCRUALS, i, "amount"), trace));
-            // The minimum wage of the dismissal date and the number ст. 44 writes («двох»).
-            let mut c = Calc::on();
-            let w = c.amount("minWage", min_wage, || source);
-            traces.push((
-                Subject::field(f.min_wage.name()),
-                c.finish(rule::SEVERANCE, &w),
-            ));
-            let mut c = Calc::on();
-            let k = c.coef(f.severance_min_wages.name(), value.into(), || {
-                Source::Constant
-            });
-            traces.push((
-                Subject::field(f.severance_min_wages.name()),
-                c.finish(rule::SEVERANCE, &k),
-            ));
-        }
-        let mut row = AccrualRow::new(emp.reference(), kind.reference(), Period::of(date), amount);
-        row.to = Some(date);
-        row.base = Some(min_wage);
-        row.note = format!(
-            "Вихідна допомога ({}): {} × мінімальна заробітна плата {}",
-            basis.article(),
-            value,
-            fmt_amount(min_wage)
-        );
-        rows.push(row);
-        doc.header.write(f.severance_min_wages, i64::from(value));
-        doc.header.write(f.min_wage, min_wage);
-        doc.header.write(f.severance, amount);
-        notes.push(format!(
-            "вихідна допомога {} × {} = {} (мінімальна заробітна плата на {}, ст. 44 КЗпП)",
-            fmt_amount(min_wage),
-            value,
-            fmt_amount(amount),
-            fmt_date(date)
-        ));
-    } else if by_months && basis_in_force {
-        // ст. 44 КЗпП: severance in average monthly earnings (Порядок № 100, п. 2, 8)
-        let kind = kinds.by_code(kind_codes::SEVERANCE)?;
-        // The gaps are the warnings of the document (`average_gap_warning`), which the calculation
-        // stamp keeps with the fingerprint of the base.
-        let (avg, monthly, gaps, print) = preview_inputs(ctx, doc, &emp, |i| {
-            let (r, monthly) = i.order_100_other(ctx, date)?;
-            let print = i.base_print(r.average())?;
-            let gaps = r.gap_warnings(f.avg_monthly.name());
-            Ok((r.preliminary(), monthly, gaps, print))
-        })?;
-        monthly_gaps = Some(gaps);
-        prints.extend(print);
-        // The severance with its trace (rule `payroll.severance`): `round2(monthly × months)`, the
-        // average monthly earnings nested.
-        let mut c = Calc::on();
-        let mut n = c.nested();
-        let m = avg.monthly_t(&mut n);
-        let m = c.child("monthly", n.finish(avg.rule(), &m), &m);
-        let k = c.coef(f.severance_months.name(), months.decimal(), || {
-            Source::field(f.severance_months.name())
-        });
-        let v = c.mul(&m, &k);
-        let v = c.money(&v);
-        let amount = v.amount();
-        let trace = c.finish(rule::SEVERANCE, &v);
-        let (shown_monthly, shown_months, shown) = trace
-            .as_ref()
-            .map(crate::payroll::explain_average::severance_line)
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
-            .unwrap_or((monthly.decimal(), months.decimal(), amount));
-        let i = rows.len();
-        if ex.is_on() {
-            traces.push((Subject::field(f.avg_monthly.name()), avg.monthly_trace()));
-            traces.push((Subject::field(f.severance.name()), trace.clone()));
-            traces.push((Subject::cell(T_ACCRUALS, i, "amount"), trace));
-        }
-        let mut row = AccrualRow::new(emp.reference(), kind.reference(), Period::of(date), amount);
-        row.to = Some(date);
-        row.base = Some(monthly);
-        row.note = format!(
-            "Вихідна допомога: {} середнього місячного заробітку {}; {}",
-            months.decimal().normalize(),
-            fmt_amount(monthly),
-            avg.explain()
-        );
-        rows.push(row);
-        doc.header.write(f.avg_monthly, monthly);
-        doc.header.write(f.severance, amount);
-        // Shows the unrounded average monthly earnings, so that the product gives the sum.
-        notes.push(format!(
-            "вихідна допомога {} × {} = {}",
-            crate::domain::text::fmt_exact(shown_monthly),
-            shown_months.normalize(),
-            fmt_amount(shown)
-        ));
-    }
-    if rows.is_empty() {
-        return Ok(());
-    }
-    interim::retax(ctx, doc, &rows)?;
-    put_withholdings(doc);
-    doc.header.write(f.calculation, notes.join("; "));
-    for (subject, trace) in traces {
-        ex.put(subject, trace);
-    }
-    // This is the last write, so the stamp covers the filled document. It is written only if the
-    // fill computed every average that the open document warns by: the 12 months for the
-    // compensation (unused days) and the 2 months for the severance in average monthly earnings.
-    let base = match (days > 0, daily_gaps) {
-        (true, None) => return Ok(()),
-        (_, gaps) => gaps.into_iter().flatten().collect(),
-    };
-    let sums = match (by_months, monthly_gaps) {
-        (true, None) => return Ok(()),
-        (_, gaps) => gaps.into_iter().flatten().collect(),
-    };
-    crate::domain::average_stamp::put(
-        doc,
-        prints,
-        crate::domain::average_stamp::CalcWarnings {
-            base,
-            sums,
-            ..Default::default()
-        },
-    )
+/// Whether the order accrues the pay of its month itself (`accrueSalary`): then the payroll of the
+/// month leaves those days out.
+pub(crate) fn accrues_month_pay(doc: &Document) -> Result<bool> {
+    doc.header.read_or_default(DismissalHeader::F.accrue_salary)
 }
 
-/// The severance for the basis on the dismissal date (the norm `hr.severance_minimums`): `None`
-/// without a basis, a date or a severance. Its minimum in average monthly earnings goes to
-/// `severanceMonthsMin` and is proposed in `severanceMonths` while that field holds the previous
-/// proposal or nothing (a number the accountant typed stays: ст. 44 sets only the minimum).
-fn propose_severance(
-    ctx: &dyn engine::BoundedReads,
-    doc: &mut Document,
-) -> Result<Option<norms::SeveranceRow>> {
+/// Why the order that is to accrue the pay of its month does not: the payroll of the month has the
+/// days, or must reverse the vacation pay of the days granted in advance.
+fn month_pay_notice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Notice>> {
     let f = DismissalHeader::F;
-    let before = doc.header.read(f.severance_months_min)?;
-    let row = match (
-        doc.header.read(f.basis_code)?,
+    let (Some(date), Some(emp)) = (
         doc.header.read(f.dismissal_date)?,
-    ) {
-        // A basis that did not exist in law on the date gets no severance; the invariant reports
-        // its error (the averages of a date before the norms are not computed).
-        (Some(basis), Some(date)) if norms::basis_not_in_force(ctx, basis, date)?.is_none() => {
-            norms::severance_of(ctx, basis, date)?
-        }
-        _ => None,
+        doc.header.read(f.employee)?,
+    ) else {
+        return Ok(None);
     };
-    let minimum = match row {
-        Some(norms::SeveranceRow {
-            kind: norms::SeveranceKind::AvgMonthsMin,
-            value,
-            ..
-        }) => Some(value),
-        Some(norms::SeveranceRow {
-            kind: norms::SeveranceKind::MinWages,
-            ..
-        })
-        | None => None,
-    };
-    let typed = doc.header.read(f.severance_months)?;
-    let follows = match (typed, before) {
-        (None, _) => true,
-        (Some(t), Some(b)) => t == Exact::new(Decimal::from(b)),
-        (Some(_), None) => false,
-    };
-    if follows {
-        match minimum {
-            Some(m) => doc
-                .header
-                .write(f.severance_months, Exact::new(Decimal::from(m))),
-            None => doc.header.unset(f.severance_months),
-        }
+    if !doc.header.read_or_default(f.accrue_salary)? || doc.header.read(f.month_pay)?.is_some() {
+        return Ok(None);
     }
-    match minimum {
-        Some(m) => doc.header.write(f.severance_months_min, i64::from(m)),
-        None => doc.header.unset(f.severance_months_min),
+    let month = Period::of(date).label_ua();
+    let text = if !Rates::computed_on(ctx, date)? {
+        format!(
+            "Зарплату за {month} програма не нараховує: у ній немає ставок і меж тих років. Розрахунки з оплати праці на початок обліку введіть вступними залишками"
+        )
+    } else if DismissalHeader::reverses_advance_vacation(&doc.header)? {
+        format!(
+            "Зарплату за {month} нарахує зарплата за місяць: вона ж сторнує відпускні за дні, надані авансом, і утримує борг у межах 20 % (ч. 1 ст. 128 КЗпП). Розрахуйте її в день звільнення, щоб виплатити всі суми вчасно (ст. 116 КЗпП)"
+        )
+    } else if let Some(title) = crate::payroll::salary_accrued_by(ctx, doc, emp.id(), date)? {
+        format!(
+            "Зарплату за {month} працівникові вже нараховано документом «{title}», тож звільнення її не повторює. Розрахуйте зарплату за {month} ще раз: вона залишить дні до звільнення"
+        )
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Notice::on(
+        N::DismissalMonthPayElsewhere,
+        FieldError::new(f.accrue_salary.name(), text),
+    )))
+}
+
+/// The warnings about the pay of the month that the order accrued.
+fn month_pay_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
+    let f = DismissalHeader::F;
+    let Some(date) = doc.header.read(f.dismissal_date)? else {
+        return Ok(Vec::new());
+    };
+    if doc.header.read(f.month_pay)?.is_none() {
+        return Ok(Vec::new());
     }
-    Ok(row)
+    crate::payroll::final_month_notices(ctx, doc, date, f.month_pay.name())
 }
 
 /// Warnings about the severance in minimum wages (п. 3 ст. 36 КЗпП). Under ч. 3 ст. 119, a
 /// called-up employee keeps the job during the special period, so this basis is only for those the
 /// guarantee does not cover (the norm `hr.military_service_keeps_job`). Also the sum the document
 /// computed, so that the accountant sees it is not a number of average earnings.
-fn severance_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn severance_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let f = DismissalHeader::F;
     let mut out = Vec::new();
     let (Some(basis), Some(date)) = (
@@ -687,7 +413,7 @@ fn severance_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<
                 format!(
                     "Вихідна допомога — {}: {} (ст. 44 КЗпП)",
                     min_wages_words(value),
-                    engine::format::amount(sum)
+                    module_sdk_ledger::format::amount(sum)
                 ),
             ),
         ));
@@ -699,8 +425,8 @@ fn severance_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<
 fn min_wages_words(n: u32) -> String {
     format!(
         "{} {}",
-        ::print::words::number_in_words(u64::from(n), ::print::words::Gender::Feminine),
-        ::print::words::plural(
+        number_in_words(u64::from(n), Gender::Feminine),
+        plural(
             u64::from(n),
             [
                 "мінімальна заробітна плата",
@@ -722,19 +448,19 @@ fn proposed_exact(doc: &Document) -> Result<Option<FractionalDays>> {
 /// The unused days that the balance suggests: whole days, rounded by the policy
 /// `hr.vacationDaysRounding` on the dismissal date (`ARITHMETIC`, the default, rounds half up; `UP`
 /// rounds up). The accepted method: no automatic rounding up by default.
-fn proposed_days(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<i64>> {
+fn proposed_days(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<i64>> {
     let Some(exact) = proposed_exact(doc)? else {
         return Ok(None);
     };
     let rounding = days_rounding(ctx, doc)?;
     Ok(round_days(exact, rounding)
         .whole_days()
-        .map(kernel::Days::get))
+        .map(module_sdk_ledger::kernel::Days::get))
 }
 
 /// The policy `hr.vacationDaysRounding` on the dismissal date (the date of the order without it).
 pub(crate) fn days_rounding(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<VacationDaysRounding> {
     // While the last working day is blank, the policy of the order date applies (a damaged date is
@@ -752,7 +478,7 @@ fn unused_days(doc: &Document) -> Result<i64> {
     Ok(doc
         .header
         .read(DismissalHeader::F.unused_vacation_days)?
-        // saturate: blank days are none (0), as the form shows them
+        // saturate: a dismissal without days of unused vacation compensates none
         .map_or(0, DayCount::get))
 }
 
@@ -780,139 +506,65 @@ fn dismissal_record(doc: &Document, employee: Ref<EmployeeKind>) -> HrTermsRecor
     }
 }
 
-/// The number of working years whose unused days a dismissal compensates. The days are taken from
-/// the balances of the working years in order (FIFO, as the posting of the dismissal does,
-/// [`crate::hr::documents::dismissal::rights::post_dismissal`]); 1 if the balances are unknown.
-fn compensated_work_years(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-    emp: &Employee,
-    date: NaiveDate,
-    days: i64,
-) -> Result<usize> {
-    let tl = Timeline::load_excluding(ctx, &doc.org, emp, Some(AnyDocRef(doc.id)))?;
-    if !tl.is_employed_on(date) {
-        return Ok(1);
-    }
-    let r = crate::hr::queries::vacation_rights::rights(
-        ctx,
-        &doc.org,
-        emp,
-        &tl,
-        date,
-        Some(AnyDocRef(doc.id)),
-    )?;
-    let mut left = crate::hr::queries::vacation_rights::whole(days);
-    let mut years = 0;
-    let positive = |y: &crate::hr::queries::vacation_rights::YearBalance| -> FractionalDays {
-        y.kinds.iter().map(|k| k.balance.positive_part()).sum()
-    };
-    for y in r.working_years() {
-        if !left.is_positive() {
-            break;
-        }
-        // The days of ст. 19 of the calendar years that start in the working year count with it, as
-        // they did while the leave was granted for a working year.
-        let balance: FractionalDays = positive(y)
-            + r.children_years()
-                .filter(|c| y.from <= c.from && c.from <= y.to)
-                .map(positive)
-                .sum::<FractionalDays>();
-        if balance.is_positive() {
-            years += 1;
-            left -= balance.min_of(left);
-        }
-    }
-    Ok(years.max(1))
-}
-
-/// The invariants of the dismissal order (`engine::typed::DocInvariants`): the days and the
-/// severance, the month of the compensation, the employment on the last working day, the guarantees
-/// ([`validate`]), the disciplinary action ([`disciplinary`]) and the absences after the dismissal.
-/// The order is read as a draft; a malformed value is an error of its field and stops the
-/// document's own checks.
+/// The invariants of the dismissal order (`module_sdk_ledger::typed::DocInvariants`): the days and
+/// the severance, the month of the compensation, the employment on the last working day, the
+/// guarantees ([`validate`]), the disciplinary action ([`disciplinary`]) and the absences after the
+/// dismissal. The order is read as a draft; a malformed value is an error of its field and stops
+/// the document's own checks.
 impl DocInvariants for Dismissal {
     type Reading = DocDraft<Dismissal>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         let (f, h) = (DismissalHeader::F, &doc.header);
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        let days = h.unused_vacation_days.unwrap_or_default();
-        if days.get() < 0 {
+        if h.unused_vacation_days.is_some_and(|days| days.get() < 0) {
             errors.push(
                 f.unused_vacation_days
                     .error("Кількість днів відпустки не може бути від'ємною"),
             );
         }
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        let months = h.severance_months.unwrap_or_default();
-        if months < Exact::ZERO {
+        if h.severance_months
+            .is_some_and(|months| months < Exact::ZERO)
+        {
             errors.push(
                 f.severance_months
                     .error("Кількість середніх місячних заробітків не може бути від'ємною"),
             );
         }
+
+        // A blank number is none: the order pays no compensation or no severance.
+        let compensated = h
+            .unused_vacation_days
+            .is_some_and(|days| days.is_positive());
+
+        // saturate: a blank number of monthly averages is no severance
+        let months = h.severance_months.unwrap_or_default();
+
         // The basis exists on the dismissal date (the norm `hr.dismissal_bases`) and its severance
         // (ст. 44 КЗпП, the norm `hr.severance_minimums`).
         if let (Some(basis), Some(date)) = (h.basis_code, h.dismissal_date) {
-            if let Some(later) = norms::basis_not_in_force(ctx, basis, date)? {
-                errors.push(f.basis_code.error(match later {
-                    Some(v) => format!(
-                        "Підстава «{}» діє з {}{}",
-                        basis.article(),
-                        fmt_date(v.valid_from),
-                        if v.act.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", v.act)
-                        }
-                    ),
-                    None => format!(
-                        "Підстави «{}» на {} у законі немає",
-                        basis.article(),
-                        fmt_date(date)
-                    ),
-                }));
-            }
-            match norms::severance_of(ctx, basis, date)? {
-                Some(norms::SeveranceRow {
-                    kind: norms::SeveranceKind::AvgMonthsMin,
-                    value,
-                    ..
-                }) if months < Exact::new(Decimal::from(value)) => {
-                    errors.push(f.severance_months.error(format!(
-                        "За цією підставою вихідна допомога — не менше {} (ст. 44 КЗпП)",
-                        norms::at_least_words(value)
-                    )));
-                }
-                Some(norms::SeveranceRow {
-                    kind: norms::SeveranceKind::MinWages,
-                    value,
-                    ..
-                }) if !months.is_zero() => {
-                    errors.push(f.severance_months.error(format!(
-                        "За цією підставою вихідна допомога — {} (ст. 44 КЗпП), документ рахує її сам: кількість середніх місячних заробітків не заповнюється",
-                        min_wages_words(value)
-                    )));
-                }
-                Some(_) | None => {}
-            }
+            errors.extend(basis_error(ctx, basis, date)?);
+            errors.extend(severance_error(ctx, basis, date, months)?);
+        }
+        let month_pay = h.month_pay.is_some();
+        if month_pay
+            && let (Some(emp), Some(date)) = (h.employee, h.dismissal_date)
+            && let Some(text) = crate::payroll::final_month_error(ctx, &doc.doc, emp.id(), date)?
+        {
+            errors.push(f.month_pay.error(text));
         }
         if let Some(date) = h.dismissal_date
-            && (days.is_positive() || months > Exact::ZERO || h.severance_min_wages.is_some())
+            && (month_pay || compensated || months > Exact::ZERO || h.severance_min_wages.is_some())
             && Period::of(date) != Period::of(doc.doc.date)
         {
             errors.push(FieldError::new(
                 "date",
                 format!(
-                    "Компенсація відпустки нараховується в місяці звільнення: дата документа має належати місяцю {}",
+                    "Зарплата за дні місяця, компенсація відпустки й вихідна допомога нараховуються в місяці звільнення: дата документа має належати місяцю {}",
                     Period::of(date).label_ua()
                 ),
             ));
@@ -934,8 +586,15 @@ impl DocInvariants for Dismissal {
             disciplinary::validate_dismissal(ctx, doc, &emp, date, errors)?;
             let absences = Absences::load(ctx, &doc.doc.org, None)?;
             // An open mobilization ends with the employment (ст. 119 ч. 3 КЗпП: «до дня фактичного
-            // звільнення»).
-            for a in absences.of(&emp.id).filter(|a| a.to > date && !a.open_end) {
+            // звільнення»). A sick leave whose benefit does not depend on the dismissal goes on
+            // after it (ч. 2 ст. 15 Закону № 1105-XIV), if it began in the employment.
+            let goes_on = |a: &Absence| {
+                a.is_sick() && a.from <= date && crate::payroll::paid_after_dismissal(&a.cause)
+            };
+            for a in absences
+                .of(&emp.id)
+                .filter(|a| a.to > date && !a.open_end && !goes_on(a))
+            {
                 errors.push(f.dismissal_date.error(format!(
                     "Після дати звільнення триває {} {} ({}): скоротіть її або змініть дату звільнення",
                     a.kind.label(),
@@ -944,8 +603,66 @@ impl DocInvariants for Dismissal {
                 )));
             }
         }
+
         Ok(())
     }
+}
+
+/// The error of a basis that the law does not have on the date (the norm `hr.dismissal_bases`).
+fn basis_error(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    basis: DismissalBasis,
+    date: NaiveDate,
+) -> Result<Option<FieldError>> {
+    let Some(later) = norms::basis_not_in_force(ctx, basis, date)? else {
+        return Ok(None);
+    };
+    let text = match later {
+        Some(v) => format!(
+            "Підстава «{}» діє з {}{}",
+            basis.article(),
+            fmt_date(v.valid_from),
+            if v.act.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", v.act)
+            }
+        ),
+        None => format!(
+            "Підстави «{}» на {} у законі немає",
+            basis.article(),
+            fmt_date(date)
+        ),
+    };
+    Ok(Some(DismissalHeader::F.basis_code.error(text)))
+}
+
+/// The error of the number of average monthly wages against the severance of the basis (ст. 44
+/// КЗпП, the norm `hr.severance_minimums`): fewer than the minimum, or a number where the order
+/// counts the severance itself, from the minimum wages.
+fn severance_error(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    basis: DismissalBasis,
+    date: NaiveDate,
+    months: Exact,
+) -> Result<Option<FieldError>> {
+    let Some(row) = norms::severance_of(ctx, basis, date)? else {
+        return Ok(None);
+    };
+    let text = match row.kind {
+        norms::SeveranceKind::AvgMonthsMin if months < Exact::new(Decimal::from(row.value)) => {
+            format!(
+                "За цією підставою вихідна допомога — не менше {} (ст. 44 КЗпП)",
+                norms::at_least_words(row.value)
+            )
+        }
+        norms::SeveranceKind::MinWages if !months.is_zero() => format!(
+            "За цією підставою вихідна допомога — {} (ст. 44 КЗпП), документ рахує її сам: кількість середніх місячних заробітків не заповнюється",
+            min_wages_words(row.value)
+        ),
+        norms::SeveranceKind::AvgMonthsMin | norms::SeveranceKind::MinWages => return Ok(None),
+    };
+    Ok(Some(DismissalHeader::F.severance_months.error(text)))
 }
 
 /// Registers the document type and its print forms.

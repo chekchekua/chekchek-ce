@@ -21,6 +21,7 @@
 //!   consumption above it as the waybill decides), «Акт списання ПММ» (`fuel.writeoff_act`, without
 //!   entries);
 //! * [`domain`]: the pure formulas of the norm, the table of coefficients, consumption;
+//! * `ports`: the kilometres and the trips of the waybills for the piece-rate pay of the drivers;
 //! * [`calculators`]: `fuel.conditional` computes the VAT liabilities of fuel above the norm
 //!   (п. 198.5 «г» ПКУ) and the event of the consolidated tax invoice of type 13;
 //! * [`closing`]: the step `fuel.check` (order 29);
@@ -48,7 +49,9 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
+mod ports;
 mod print;
 pub mod queries;
 pub mod registers;
@@ -58,30 +61,35 @@ pub mod rules;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `fuel` module.
 pub struct FuelModule;
 
 impl Module for FuelModule {
-    /// Owns the methods `fuel.*` and the policy section `fuel`; provides no ports (the waybill
-    /// issues fuel through the costing requests of the core register `stock`).
+    /// Owns the methods `fuel.*` and the policy section `fuel`; provides the measures of the
+    /// waybills for the pay of the drivers (`ports`). The waybill issues fuel through the costing requests of the core register `stock`).
     fn manifest(&self) -> Manifest {
         Manifest::new(model::MODULE, "Транспорт і ПММ")
-            .applies(engine::Visibility::flag(engine::ProfileFlag::HasTransport), "транспорт").version(env!("CARGO_PKG_VERSION"))
+            .applies(module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::HasTransport), "транспорт").version(env!("CARGO_PKG_VERSION"))
         .summary("Подорожні листи, ПММ")
         // The text explains why the module has no api.guide recipe and where an agent should
         // look instead (D13).
         .without_guide("рецепта ще немає; шлях — api.module fuel: fuel.tankBalance.get, звіти fuel.movement, fuel.norm_fact")
         // The fuel is issued at cost by the provider of the costing protocol, and the calculator
-        // `fuel.conditional` runs after its calculator (`engine::stock::COSTING`).
-        .requires::<dyn engine::stock::CostingProvider>()
+        // `fuel.conditional` runs after its calculator (`module_sdk_ledger::stock::COSTING`).
+        .requires::<dyn module_sdk_ledger::stock::CostingProvider>()
         // The drill-down of the report `fuel.movement` goes to the stock card of the module that
-        // keeps it (`engine::stock::stock_card` reads the point for it).
-        .uses::<engine::stock::StockCard>()
+        // keeps it (`module_sdk_ledger::stock::stock_card` reads the point for it).
+        .uses::<module_sdk_ledger::stock::StockCard>()
+        // Whether the driver is paid by the trip: the waybill then needs their number.
+        .uses::<dyn module_sdk_ledger::ports::PaidMeasures>()
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         model::register(m);
         registers::register(m);
         // The types, then their print forms in the order of `print-samples`.
@@ -93,5 +101,6 @@ impl Module for FuelModule {
         rules::register(m);
         usecases::register(m);
         setup::register(m);
+        ports::register(m);
     }
 }

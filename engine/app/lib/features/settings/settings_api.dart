@@ -685,17 +685,23 @@ class AccountingPolicy {
     required this.values,
     this.validFrom,
     this.warnings = const [],
+    this.notApplicable = const {},
   });
 
   factory AccountingPolicy.fromJson(JsonMap json) {
     final values = deepCopyMap(json)
       ..remove('validFrom')
       ..remove('org')
+      ..remove('notApplicable')
       ..remove('warnings');
     return AccountingPolicy(
       values: values,
       validFrom: JsonReader(json).optString('validFrom'),
       warnings: JsonReader(json).notices('warnings'),
+      notApplicable: {
+        for (final key in json['notApplicable'] as List? ?? const [])
+          key.toString(),
+      },
     );
   }
 
@@ -708,6 +714,10 @@ class AccountingPolicy {
   /// `policy.set` warnings about the saved policy (a change during a year
   /// without its ground); the policy is saved anyway.
   final List<ServerNotice> warnings;
+
+  /// The options that do not concern the organization by its tax status and
+  /// activity ([PolicyOptionMeta.key]).
+  final Set<String> notApplicable;
 }
 
 /// Units whose settings are whole numbers with bounds.

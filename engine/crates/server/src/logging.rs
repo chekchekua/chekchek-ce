@@ -767,12 +767,12 @@ impl RequestLog {
             Some(v) => vec![v],
             None => Vec::new(),
         };
-        // Responses by `id` (the JSON value as text; the first response per `id`): one pass instead
-        // of a search per request, so a batch of N takes N steps, not N².
-        let mut by_id: HashMap<String, &Value> = HashMap::with_capacity(responses.len());
+        // Responses by `id` (the JSON value as text), those of one `id` in the order of its
+        // requests: one pass instead of a search per request, so a batch of N takes N steps, not N².
+        let mut by_id: HashMap<String, VecDeque<&Value>> = HashMap::with_capacity(responses.len());
         for r in &responses {
             if let Some(id) = r.get("id") {
-                by_id.entry(id.to_string()).or_insert(r);
+                by_id.entry(id.to_string()).or_default().push_back(r);
             }
         }
         // saturate: a duration beyond u64 milliseconds is the largest count of milliseconds
@@ -796,7 +796,10 @@ impl RequestLog {
                 // `id: null`, so a single request takes the only response.
                 let single = || responses.first().copied().filter(|_| lines == 1);
                 let answer = match &h.id {
-                    Some(id) => by_id.get(&id.to_string()).copied().or_else(single),
+                    Some(id) => by_id
+                        .get_mut(&id.to_string())
+                        .and_then(VecDeque::pop_front)
+                        .or_else(single),
                     None => single(),
                 };
                 let method = h.method.clone();
@@ -1106,6 +1109,24 @@ mod tests {
         assert_eq!(lines[1]["level"], "WARN");
         assert_eq!(lines[1]["code"], 1009);
         assert!(lines[1].get("absent").is_none(), "{}", lines[1]);
+    }
+
+    /// Two requests of a batch with one `id` are logged each with its own response, in their order.
+    #[test]
+    fn requests_of_one_id_are_logged_with_their_own_responses() {
+        set_request_log(true);
+        let body = json!([
+            {"jsonrpc": "2.0", "id": 7, "method": "doc.save", "params": {}},
+            {"jsonrpc": "2.0", "id": 7, "method": "doc.save", "params": {}},
+        ])
+        .to_string();
+        let log = RequestLog::of(crate::rpc::parse(&body).as_ref(), None).unwrap();
+        let response = json!([
+            {"jsonrpc": "2.0", "id": 7, "result": {}},
+            {"jsonrpc": "2.0", "id": 7, "error": {"code": 1001, "message": "Заповніть дату"}},
+        ]);
+        let calls = log.calls(Some(&response), &[], Duration::ZERO);
+        assert_eq!((calls[0].code, calls[1].code), (None, Some(1001)));
     }
 
     /// A request log line shows the database, method, `requestId`, error code and kind, duration,

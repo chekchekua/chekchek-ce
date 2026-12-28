@@ -3,16 +3,18 @@
 //! ESV the base is the increment of the effective (min/max-limited) base, so the sum over documents
 //! gives the month's base.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::calculators::gph_advance::CODE as ADVANCE_CALC;
 use crate::payroll::model::income_feature::IncomeFeature;
 use crate::payroll::registers::ledger_rules::{ACCRUING, base_meta, mismatch, signed_value};
 use crate::payroll::registers::payroll_accruals::signed;
-use engine::DimFormat;
-use engine::kinds::{self, Tax};
-use engine::typed::{AnyDocRef, FieldEnum, Kind, Ref, RegisterRecord};
-use engine::{Basis, CheckCtx, Finding, Invariant, InvariantKind, RecorderData, RuleMeta};
+use module_sdk_ledger::DimFormat;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, Kind, Ref, RegisterRecord};
+use module_sdk_ledger::{
+    Basis, CheckCtx, Finding, Invariant, InvariantKind, RecorderData, RuleMeta,
+};
+use module_sdk_ledger::{kinds, kinds::Tax};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -123,14 +125,14 @@ pub struct TaxFact {
 }
 
 /// The employer's ЄСВ charged by `org`'s documents dated `from..=to`, by document and person (the
-/// port `engine::ports::Staffing::employer_contributions`: № 1-підприємництво, розд. III гр. 10 by
-/// the people of each activity).
+/// port `module_sdk_ledger::ports::Staffing::employer_contributions`: № 1-підприємництво, розд. III
+/// гр. 10 by the people of each activity).
 pub fn employer_contributions(
     ctx: &dyn PostingReads,
     org: &Id,
     from: Date,
     to: Date,
-) -> Result<Vec<engine::ports::EmployerContribution>> {
+) -> Result<Vec<module_sdk_ledger::ports::EmployerContribution>> {
     let mut q = MovementQuery::new(TAXES, *org).through(MomentBound::end_of_day(to));
     if let Some(before) = from.pred_opt() {
         q = q.after(MomentBound::end_of_day(before));
@@ -142,7 +144,7 @@ pub fn employer_contributions(
         if t.tax != PayrollTax::Esv || amount.is_zero() {
             continue;
         }
-        out.push(engine::ports::EmployerContribution {
+        out.push(module_sdk_ledger::ports::EmployerContribution {
             document: m.recorder_id,
             employee: t.employee.id(),
             amount,
@@ -155,7 +157,7 @@ pub fn employer_contributions(
 /// movements of `exclude`. It reads one index key (employee, tax, month of action), not the
 /// employee's history.
 pub fn employee_esv_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     action: Period,
@@ -202,7 +204,7 @@ pub fn tax_facts(
 /// One employee's tax movements visible at `bound`, excluding the movements of `exclude`: a read by
 /// the register key, whose lead dimension is the employee.
 pub fn employee_tax_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     bound: MomentBound,
@@ -271,13 +273,29 @@ pub fn posted_parts(
         .collect())
 }
 
+/// The social tax benefit that the posted document `recorder` applied, by employee.
+pub fn recorder_benefits(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    recorder: AnyDocRef,
+) -> Result<BTreeMap<Id, Amount>> {
+    let list = ctx.movements(&MovementQuery::new(TAXES, *org).recorder(recorder.id()))?;
+    let mut out: BTreeMap<Id, Amount> = BTreeMap::new();
+    for t in tax_facts_of(list)? {
+        if t.tax == PayrollTax::Psp {
+            *out.entry(t.employee).or_default() += t.amount;
+        }
+    }
+    Ok(out)
+}
+
 /// `payroll.taxes_match_ledger`.
 pub struct TaxesMatchLedger;
 
 pub const TAXES_MATCH_LEDGER: &str = "payroll.taxes_match_ledger";
 
 /// The taxes of `payroll.taxes` that have an account; each tax's account is the one on its card
-/// (`engine::core_catalogs::tax_settlement`).
+/// (`module_sdk_ledger::core_catalogs::tax_settlement`).
 const LEDGER_TAXES: &[PayrollTax] = &[PayrollTax::Pdfo, PayrollTax::MilitaryLevy, PayrollTax::Esv];
 
 impl Invariant for TaxesMatchLedger {
@@ -302,7 +320,7 @@ impl Invariant for TaxesMatchLedger {
             .also(Basis::verified("ПКУ", "п. 168.1", 2026, 11, 1))
             .also(Basis::verified("Закон № 2464-VI", "ст. 8", 2026, 11, 1))
             .registers(&[TAXES])
-            .accounts(&engine::core_catalogs::tax_account_scope(&[]))
+            .accounts(&module_sdk_ledger::core_catalogs::tax_account_scope(&[]))
             .legal_paths(ACCRUING)
             .violation_test(
                 "modules/payroll/backend/tests/it/payroll/settlements.rs::a_tax_without_its_entry_is_rolled_back",
@@ -334,7 +352,8 @@ impl Invariant for TaxesMatchLedger {
             };
             // A database without the item has no entries of the tax, so only the register is
             // compared.
-            let settlement = engine::core_catalogs::tax_settlement(&ctx.read, catalog_code)?;
+            let settlement =
+                module_sdk_ledger::core_catalogs::tax_settlement(&ctx.read, catalog_code)?;
             let item = settlement.as_ref().map(|s| s.id().to_string());
             let account = settlement.map(|s| s.account().to_string());
             let register: Decimal = doc

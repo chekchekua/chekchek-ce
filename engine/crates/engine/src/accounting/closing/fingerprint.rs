@@ -59,9 +59,10 @@ use super::hooks::ClosingHooks;
 use crate::codes::CodeEnum;
 use crate::ctx::ReadCtx;
 use crate::error::Result;
-use crate::platform::closing::ClosingState;
+use crate::platform::closing::{ChangedCards, ClosingState};
 use crate::platform::ledger::norm_usage::{NormChange, NormStamp, changes};
 use crate::platform::ledger::writer::InputClass;
+use crate::platform::modules_seen;
 use crate::platform::verdict::{Input, Kind, What, capture};
 use crate::typed::DataClass;
 
@@ -81,13 +82,26 @@ pub fn fingerprint(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<String
 /// from one read of the ledger ([`inputs_fingerprints`]).
 pub fn fingerprints(ctx: &ReadCtx<'_>, org: &Id, periods: &[Period]) -> Result<Vec<String>> {
     let inputs = inputs_fingerprints(ctx, org, periods)?;
+    // A build without a module of the database cannot compute the text of a closed month as its
+    // closing did: a month whose inputs have not changed gives the text it was closed with.
+    let closed = if modules_seen::absent_ledger(ctx.conn(), ctx.app())?.is_empty() {
+        BTreeMap::new()
+    } else {
+        super::orchestrator::fingerprints_kept(ctx, org, periods)?
+    };
+
     let mut out = Vec::with_capacity(periods.len());
     for (period, inputs) in periods.iter().zip(inputs) {
         let period = *period;
+        let regulated = match closed.get(&period) {
+            Some(text) => text,
+            None => &inputs.regulated,
+        };
         let mut h = Sha256::new();
-        h.update(inputs.regulated.as_bytes());
+        h.update(regulated.as_bytes());
         h.update(b"norms");
         h.update([0x1d]);
+
         let kept = match super::orchestrator::kept_norms(ctx, org, period)? {
             Some(text) => {
                 let stored: NormStamp = serde_json::from_str(&text)?;
@@ -409,6 +423,27 @@ pub(crate) fn section_digests(
         .ok_or_else(|| crate::error::Error::internal("a month without its inputs"))
 }
 
+/// [`section_digests`] of each period of `periods`, using the ledger digests `ledgers` and the
+/// cards `refs` that a verdict kept ([`rest_only_inputs`]).
+pub(crate) fn rest_only_sections(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    periods: &[Period],
+    ledgers: Vec<LedgerDigests>,
+    refs: Vec<Vec<CardRef>>,
+) -> Result<Vec<BTreeMap<String, String>>> {
+    if periods.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rest = rest_sections(ctx, org, periods, &refs)?;
+    Ok(ledgers
+        .into_iter()
+        .zip(rest)
+        .zip(refs)
+        .map(|((ledger, rest), refs)| compose_inputs(ledger, &rest, refs).1)
+        .collect())
+}
+
 /// The hex SHA-256 of `sections` (name, hex digest) taken in the byte order of the names (see the
 /// module doc); callers never pass an empty section.
 fn compose<'a>(sections: impl Iterator<Item = (&'a str, &'a str)>) -> String {
@@ -484,14 +519,12 @@ fn section_bytes(digest: &Option<String>) -> &[u8] {
 /// modules, so the fingerprint of a closed month is the same with and without the module.
 fn register_class(
     app: &crate::App,
-    absent: &[crate::platform::modules_seen::AbsentModule],
+    absent: &[modules_seen::AbsentModule],
     register: &str,
 ) -> DataClass {
     match app.info_register_def(register) {
         Some(d) => d.class,
-        None if crate::platform::modules_seen::is_of_absent(absent, register) => {
-            DataClass::Protected
-        }
+        None if modules_seen::is_of_absent_extension(absent, register) => DataClass::Protected,
         None => DataClass::ClosingInput,
     }
 }
@@ -516,7 +549,8 @@ fn rest_sections(
         }
     })?;
     let org_line = ctx.project_card("organization", org, "org")?;
-    let absent = crate::platform::modules_seen::absent(ctx.conn(), ctx.app())?;
+    let absent = modules_seen::absent(ctx.conn(), ctx.app())?;
+
     let mut out = Vec::with_capacity(periods.len());
     for (((period, records), excluded), refs) in periods.iter().zip(records).zip(excluded).zip(refs)
     {
@@ -537,6 +571,7 @@ fn rest_sections(
                 sections.insert(format!("info:{register}"), (regulated, full));
             }
         }
+
         both(
             &mut sections,
             "org".to_string(),
@@ -556,6 +591,7 @@ fn rest_sections(
                 lines_digest(&lines),
             );
         }
+
         // Each module table gets its own section (codes are unique, D02).
         let mut read = BTreeSet::new();
         for input in ClosingHooks::inputs(ctx.app()) {
@@ -687,6 +723,17 @@ pub enum ChangedInput {
         before: Option<serde_json::Value>,
         after: Option<serde_json::Value>,
     },
+    /// A card that a closing step read and that differs now in what it read. `fields` are the
+    /// labels of the fields; they are empty for a card added since the closing (`added`) and for
+    /// one whose version at the closing the history does not have.
+    #[serde(rename_all = "camelCase")]
+    Card {
+        catalog: String,
+        id: Id,
+        title: String,
+        fields: Vec<String>,
+        added: bool,
+    },
     /// Module data that the closing reads has changed: a module table (`ClosingInputs`; `label` is
     /// its code) or the records of an information register without a named change (`label` is the
     /// register).
@@ -743,8 +790,12 @@ impl<'de> serde::Deserialize<'de> for RecloseCauses {
 /// What changed in the inputs of a closed month since it was closed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Staleness {
-    /// The regulated fingerprint of the inputs other than the norms differs.
+    /// The regulated fingerprint of the inputs other than the norms differs, or a card a step read
+    /// does ([`Staleness::cards`]): the data of the month are other than it was closed by.
     pub inputs: bool,
+    /// The cards that differ in what the closing steps read of them
+    /// ([`crate::ClosingStep::changed_cards`]), by the code of the step.
+    pub cards: BTreeMap<String, ChangedCards>,
     /// The full fingerprint differs (the analytics or a regulated input changed).
     pub analytics: bool,
     /// The used norms in the stamp whose values changed on a date on which the month read them.
@@ -790,11 +841,37 @@ pub fn step_versions(app: &crate::App) -> std::collections::BTreeMap<String, u32
         .collect()
 }
 
+/// Whether a month was closed with a step the build does not have: whether its module is absent
+/// decides if that is a change ([`version_changes`]).
+fn a_step_is_gone<'a>(app: &crate::App, kept: impl Iterator<Item = &'a str>) -> Result<bool> {
+    let now = step_versions(app);
+    for versions in kept {
+        let kept: BTreeMap<String, u32> = serde_json::from_str(versions)?;
+        if kept.keys().any(|code| !now.contains_key(code)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The steps whose current version differs from the kept one (`kept` is the JSON text of the
-/// [`step_versions`] the month was closed with).
-pub fn version_changes(app: &crate::App, kept: &str) -> Result<Vec<StepVersionChange>> {
+/// [`step_versions`] the month was closed with). A step gone with its module, one of the `absent`
+/// ones, is not a change: the module comes back with it. Neither is a step the month was closed
+/// without that starts by a changed rule ([`crate::closing::ClosingStep::added_by_rule`]): it does
+/// nothing for the months of the earlier release.
+fn version_changes(
+    app: &crate::App,
+    absent: &[modules_seen::AbsentModule],
+    kept: &str,
+) -> Result<Vec<StepVersionChange>> {
     let kept: std::collections::BTreeMap<String, u32> = serde_json::from_str(kept)?;
     let now = step_versions(app);
+    let by_rule: BTreeSet<&str> = app
+        .closing_steps()
+        .iter()
+        .filter(|s| s.added_by_rule().is_some())
+        .map(|s| s.code())
+        .collect();
     let codes: std::collections::BTreeSet<&String> = kept.keys().chain(now.keys()).collect();
     Ok(codes
         .into_iter()
@@ -803,7 +880,9 @@ pub fn version_changes(app: &crate::App, kept: &str) -> Result<Vec<StepVersionCh
             let from = kept.get(code).copied().unwrap_or(0);
             // saturate: a step gone since has the version 0, as one never run
             let to = now.get(code).copied().unwrap_or(0);
-            (from != to).then(|| StepVersionChange {
+            let gone_with_module = to == 0 && modules_seen::is_of_absent(absent, code);
+            let added = !kept.contains_key(code) && by_rule.contains(code.as_str());
+            (from != to && !gone_with_module && !added).then(|| StepVersionChange {
                 step: code.clone(),
                 from,
                 to,
@@ -833,6 +912,10 @@ pub struct KeptClosing<'a> {
     pub norms: &'a str,
     /// The closing step versions (JSON text).
     pub versions: &'a str,
+    /// The digests of the parts of the inputs (JSON text; [`section_digests`]).
+    pub sections: Option<&'a str>,
+    /// The moment of the closing.
+    pub closed_at: &'a str,
 }
 
 /// [`staleness`] of each kept closing `(period, fingerprint, norms)` in `kept`, in the same order;
@@ -849,11 +932,42 @@ pub fn stalenesses(
         .iter()
         .map(|k| serde_json::from_str(k.norms))
         .collect::<std::result::Result<_, _>>()?;
+    let differs = |k: &KeptClosing<'_>, now: &Fingerprints| {
+        (k.fingerprint != now.regulated, k.analytics != now.full)
+    };
+    // In a build without a regulated module of the database, the fingerprints of every month differ
+    // from those its closing kept: these months are compared by the parts of their inputs. While
+    // nothing differs, the modules of the database are not read.
+    let differing = kept
+        .iter()
+        .zip(&now)
+        .any(|(k, n)| differs(k, n) != (false, false));
+    let absent = if differing || a_step_is_gone(ctx.app(), kept.iter().map(|k| k.versions))? {
+        modules_seen::absent_ledger(ctx.conn(), ctx.app())?
+    } else {
+        Vec::new()
+    };
+    let by_parts: Vec<Period> = kept
+        .iter()
+        .zip(&now)
+        .filter(|(k, now)| !absent.is_empty() && differs(k, now) != (false, false))
+        .map(|(k, _)| k.period)
+        .collect();
+    let parts: BTreeMap<Period, BTreeMap<String, String>> = by_parts
+        .iter()
+        .copied()
+        .zip(super::verdicts::section_digests(ctx, org, &by_parts)?)
+        .collect();
     let mut out = Vec::with_capacity(kept.len());
     for ((k, now), stored) in kept.iter().zip(now).zip(stamps) {
         let period = &k.period;
-        let inputs = k.fingerprint != now.regulated;
-        let analytics = k.analytics != now.full;
+        let (inputs, analytics) = match parts.get(period) {
+            Some(parts) => {
+                let changed = super::absent::changed(ctx, org, k, &absent, parts)?;
+                (changed.inputs, changed.analytics)
+            }
+            None => differs(k, &now),
+        };
         let codes: Vec<String> = stored.0.keys().cloned().collect();
         let last = period.last_day();
         // The month's current norms as its verdict keeps them ([`NormPart`]). A code that the
@@ -864,13 +978,32 @@ pub fn stalenesses(
             None => ctx.norm_stamp(&codes, last)?,
         };
         let norms = changes(&stored, &stamp_now, &now.norms.reads, last);
-        let steps = version_changes(ctx.app(), k.versions)?;
+        let steps = version_changes(ctx.app(), &absent, k.versions)?;
+        let cards = changed_cards(ctx, org, k)?;
         out.push(Staleness {
-            inputs,
+            inputs: inputs || !cards.is_empty(),
+            cards,
             analytics,
             norms,
             steps,
         });
+    }
+    Ok(out)
+}
+
+/// The cards the steps of the closed month `k` read that differ since it was closed.
+fn changed_cards(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    k: &KeptClosing<'_>,
+) -> Result<BTreeMap<String, ChangedCards>> {
+    let history = super::causes::cards_at_closing(ctx, org, k.period, k.closed_at)?;
+    let mut out = BTreeMap::new();
+    for step in ctx.app().closing_steps() {
+        let changed = step.changed_cards(&history, org, k.period)?;
+        if !changed.is_empty() {
+            out.insert(step.code().to_string(), changed);
+        }
     }
     Ok(out)
 }
@@ -901,6 +1034,7 @@ pub fn changed_by_the_program(ctx: &ReadCtx<'_>, org: &Id) -> Result<bool> {
     if !months_with_changed_norms(ctx, org)?.is_empty() {
         return Ok(true);
     }
+    let absent = modules_seen::absent_ledger(ctx.conn(), ctx.app())?;
     let mut stmt = ctx.conn().prepare_cached(
         "SELECT DISTINCT versions FROM pri_core_closing_periods
           WHERE org_id = ?1 AND state = ?2 AND versions IS NOT NULL",
@@ -911,7 +1045,7 @@ pub fn changed_by_the_program(ctx: &ReadCtx<'_>, org: &Id) -> Result<bool> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     for versions in kept {
-        if !version_changes(ctx.app(), &versions)?.is_empty() {
+        if !version_changes(ctx.app(), &absent, &versions)?.is_empty() {
             return Ok(true);
         }
     }

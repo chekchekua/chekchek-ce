@@ -8,24 +8,27 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDate;
-use engine::app::ChoicePredicates;
-use engine::prelude::*;
-use engine::typed::{DocFields, Ref, TypedRow};
+use module_sdk_ledger::app::ChoicePredicates;
+use module_sdk_ledger::kernel::parse_date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Ref, TypedRow};
 
+use crate::hr::documents::business_trip::{BUSINESS_TRIP, absences as trip_absences};
 use crate::hr::model::catalogs::employee::{EMPLOYEE, Employee, EmploymentType};
 use crate::hr::queries::employment::Timeline;
 use crate::payroll::GPH_CONTRACT;
+use crate::queries::page::posted_of_parties;
 
 /// `@employedOn ← date`: employees working in the organization on the date. The core declares it
-/// for its own card (`engine::people::EMPLOYED_ON`: the code, the target, the label), so the forms
-/// of other modules use it without naming this module; this module evaluates it.
+/// for its own card (`module_sdk_ledger::people::EMPLOYED_ON`: the code, the target, the label), so
+/// the forms of other modules use it without naming this module; this module evaluates it.
 pub const EMPLOYED_ON: ChoicePredicate =
-    engine::people::EMPLOYED_ON.provide(employed_on, employed_on_holds);
+    module_sdk_ledger::people::EMPLOYED_ON.provide(employed_on, employed_on_holds);
 
 /// `@mvoOn ← date`: employees who may be the materially responsible person on the date, that is,
 /// working in the organization then under a labour contract or a gig contract, not a ЦПХ contractor
-/// (КЗпП ст. 135¹). The core declares it for its own card (`engine::people::MVO_ON`).
-pub const MVO_ON: ChoicePredicate = engine::people::MVO_ON.provide(mvo_on, mvo_on_holds);
+/// (КЗпП ст. 135¹). The core declares it for its own card (`module_sdk_ledger::people::MVO_ON`).
+pub const MVO_ON: ChoicePredicate = module_sdk_ledger::people::MVO_ON.provide(mvo_on, mvo_on_holds);
 
 /// `@employedIn ← period`: employees who worked at least one day of the month.
 pub const EMPLOYED_IN: ChoicePredicate = ChoicePredicate {
@@ -76,10 +79,58 @@ pub const CONTRACT_ACTIVE_ON: ChoicePredicate = ChoicePredicate {
     holds: contract_active_on,
 };
 
+/// `@businessTripOf ← employee`: the posted trips of the employee with a day in the month of the
+/// form.
+pub const TRIP_OF: ChoicePredicate = ChoicePredicate {
+    code: "businessTripOf",
+    target: BUSINESS_TRIP,
+    label: "Відрядження працівника в місяці документа",
+    eval: trips_of,
+    holds: trip_of_holds,
+};
+
+fn trips_of(ctx: &ReadCtx<'_>, org: &Id, arg: &Value, on: Option<Date>) -> Result<HashSet<Id>> {
+    trips_in_month(ctx, org, arg, on)
+}
+
+fn trip_of_holds(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds { org, arg, on, id } = *q;
+    Ok(trips_in_month(ctx, org, arg, on)?.contains(id))
+}
+
+/// The trips of the employee `arg` of the row; none while the row has no employee (a bounded read,
+/// by the index of the parties).
+fn trips_in_month(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    arg: &Value,
+    on: Option<Date>,
+) -> Result<HashSet<Id>> {
+    let mut out = HashSet::new();
+    let Some(text) = arg.as_str().filter(|s| !s.is_empty()) else {
+        return Ok(out);
+    };
+    let employee = Id::parse(text)?;
+    for d in posted_of_parties(ctx, org, &[BUSINESS_TRIP], &[employee], None, None)? {
+        let in_month = trip_absences(&d)?.iter().any(|a| {
+            a.employee == employee
+                && on
+                    .map(Period::of)
+                    .is_none_or(|p| a.from <= p.last_day() && p.first_day() <= a.to)
+        });
+        if in_month {
+            out.insert(d.id);
+        }
+    }
+    Ok(out)
+}
+
 fn arg_date(arg: &Value) -> Option<Date> {
-    // saturate: the program wrote this value itself (an id, a date, a code in its own JSON); an
-    // unreadable one is treated as missing
-    arg.as_str().and_then(|s| kernel::parse_date(s).ok())
+    // saturate: the platform passes a date or nothing; another argument selects without a date
+    arg.as_str().and_then(|s| parse_date(s).ok())
 }
 
 fn arg_period(arg: &Value) -> Option<Period> {
@@ -94,7 +145,7 @@ fn arg_period(arg: &Value) -> Option<Period> {
 #[derive(DocFields, Debug, Clone, PartialEq)]
 struct ContractTerm {
     #[field(label = "Виконавець")]
-    employee: Option<Ref<engine::kinds::Employee>>,
+    employee: Option<Ref<module_sdk_ledger::kinds::Employee>>,
     #[field(label = "Діє з")]
     from: Option<NaiveDate>,
     #[field(label = "Діє по")]
@@ -105,9 +156,9 @@ struct ContractTerm {
 /// timeline that satisfies `pred`. It reads only that employee's card and timeline, by their keys
 /// (a bounded read), to check a filled field.
 fn employee_holds(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
-    id: Ref<engine::kinds::Employee>,
+    id: Ref<module_sdk_ledger::kinds::Employee>,
     pred: impl Fn(&Timeline) -> bool,
 ) -> Result<bool> {
     let Some(item) = ctx.catalog_item_opt(&id.id())? else {
@@ -151,8 +202,11 @@ fn mvo_on(ctx: &ReadCtx<'_>, org: &Id, arg: &Value, _on: Option<Date>) -> Result
     Ok(out)
 }
 
-fn mvo_on_holds(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) -> Result<bool> {
-    let engine::ChoiceHolds {
+fn mvo_on_holds(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -176,10 +230,10 @@ fn mvo_on_holds(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>)
 }
 
 fn employed_on_holds(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -192,10 +246,10 @@ fn employed_on_holds(
 }
 
 fn not_employed_on_holds(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -210,10 +264,10 @@ fn not_employed_on_holds(
 }
 
 fn employed_in_holds(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -231,8 +285,11 @@ fn employed_in_holds(
 /// catalog by the contractor (a bounded read; a contractor has only a handful of contracts).
 const CONTRACTS_OF_PERFORMER: i64 = 1000;
 
-fn paid_in_holds(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>) -> Result<bool> {
-    let engine::ChoiceHolds { org, arg, id, .. } = *q;
+fn paid_in_holds(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
+) -> Result<bool> {
+    let module_sdk_ledger::ChoiceHolds { org, arg, id, .. } = *q;
     let Some(p) = arg_period(arg) else {
         return Ok(false);
     };
@@ -243,7 +300,7 @@ fn paid_in_holds(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>
     let f = ContractTerm::F;
     // The contractor field of the card, as its search key.
     let k = crate::payroll::GphContractData::K;
-    let filter = engine::CatalogFilter {
+    let filter = module_sdk_ledger::CatalogFilter {
         catalog_type: GPH_CONTRACT.to_string(),
         org: Some(*org),
         limit: Some(CONTRACTS_OF_PERFORMER),
@@ -263,10 +320,10 @@ fn paid_in_holds(ctx: &dyn engine::InteractiveReads, q: &engine::ChoiceHolds<'_>
 }
 
 fn employed_from_holds(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds { org, arg, on, id } = *q;
+    let module_sdk_ledger::ChoiceHolds { org, arg, on, id } = *q;
     match arg_date(arg) {
         Some(from) => {
             let to = range_end(from, on);
@@ -278,10 +335,10 @@ fn employed_from_holds(
 
 /// [`CONTRACT_ACTIVE_ON`] of one contract: its card.
 fn contract_active_on(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg,
         on: _on,
@@ -303,7 +360,7 @@ fn contract_active_on(
 
 /// The end of the [`EMPLOYED_FROM`] range: the date of the form, but not earlier than `from`.
 fn range_end(from: Date, on: Option<Date>) -> Date {
-    // saturate: an open end (no «по» date) is treated as the date it is compared with
+    // saturate: a form without a later date selects by the start of the range
     on.filter(|d| *d >= from).unwrap_or(from)
 }
 
@@ -438,6 +495,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         EMPLOYED_FROM,
         NOT_EMPLOYED_ON,
         CONTRACT_ACTIVE_ON,
+        TRIP_OF,
     ] {
         m.contribute::<ChoicePredicates>(p);
     }
@@ -495,7 +553,7 @@ mod tests {
     fn arguments_are_dates_and_months() {
         assert_eq!(
             arg_date(&json!("2026-03-05")),
-            kernel::parse_date("2026-03-05").ok()
+            parse_date("2026-03-05").ok()
         );
         assert_eq!(arg_date(&Value::Null), None);
         assert_eq!(arg_period(&json!("2026-03")), "2026-03".parse().ok());

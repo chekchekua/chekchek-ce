@@ -10,7 +10,8 @@
 //! - the core document «Обороти до початку обліку» (`pre_start_turnovers`): the turnovers of the
 //!   accounts of classes 7–9 with their subconto ([`PreStartTurnover`]) and, optionally, the cash
 //!   flows by cash flow item ([`PreStartCashFlow`]) and the changes of equity by the columns of
-//!   form № 4 ([`PreStartEquity`]). The turnovers of classes 7–9 do not make up forms № 3 and № 4
+//!   form № 4 ([`PreStartEquity`]), the figures of the appendices РІ and АМ
+//!   ([`PreStartTaxDifference`]) and the cells of form № 5 ([`PreStartNote`]). The turnovers of classes 7–9 do not make up forms № 3 and № 4
 //!   of the year; without the cash flows, form № 3 of such a year warns (`mid_year`);
 //! - the introductory documents of the modules (mod-fop «Вступні дані ЄП», mod-payroll «Вступні
 //!   дані ліміту Дія Сіті», «Початкові дані для середнього заробітку»), contributed through the
@@ -21,6 +22,7 @@ use chrono::NaiveDate;
 use kernel::{Amount, Id};
 
 use super::YearFrame;
+use crate::accounting::docs::{TaxAssetGroup, TaxDifferenceKind};
 use crate::error::Result;
 use crate::posting::PostingReads;
 
@@ -33,6 +35,10 @@ pub enum PreStartPart {
     CashFlows,
     /// The changes of equity by the columns of form № 4.
     Equity,
+    /// The tax differences and the tax values of the assets by group (the appendices РІ, АМ).
+    TaxDifferences,
+    /// The cells of form № 5.
+    Notes,
     /// The introductory data of a module (`code` is the code of its document type).
     Module { code: String },
 }
@@ -82,6 +88,27 @@ pub struct PreStartEquity {
     pub amount: Amount,
 }
 
+/// A figure of the appendix РІ or АМ of the profit tax return before the start of the books.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreStartTaxDifference {
+    pub kind: TaxDifferenceKind,
+    /// The tax group, for the figures of the appendix АМ.
+    pub group: Option<TaxAssetGroup>,
+    /// Not negative: the line says whether it increases or decreases the result.
+    pub amount: Amount,
+}
+
+/// A cell of form № 5 before the start of the books: a movement from 1 January, or the state on
+/// 1 January.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreStartNote {
+    /// The code of the row of form № 5 (`130`).
+    pub row: String,
+    /// The number of the column (`5`).
+    pub column: String,
+    pub amount: Amount,
+}
+
 /// The data «до початку обліку» of a year, from every source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreStartData {
@@ -90,6 +117,8 @@ pub struct PreStartData {
     pub turnovers: Vec<PreStartTurnover>,
     pub cash_flows: Vec<PreStartCashFlow>,
     pub equity: Vec<PreStartEquity>,
+    pub tax_differences: Vec<PreStartTaxDifference>,
+    pub notes: Vec<PreStartNote>,
 }
 
 impl PreStartData {
@@ -114,6 +143,8 @@ impl PreStartData {
         self.turnovers.extend(other.turnovers);
         self.cash_flows.extend(other.cash_flows);
         self.equity.extend(other.equity);
+        self.tax_differences.extend(other.tax_differences);
+        self.notes.extend(other.notes);
     }
 }
 

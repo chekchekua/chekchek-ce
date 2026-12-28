@@ -1,6 +1,7 @@
 //! The module's registers, one per file: its code, its `RegisterDef` and (later) its mirror in the
 //! ledger and its rules. The settlements, stock and VAT events that the documents also move are
-//! core registers (`engine::settlements`, `engine::stock`, `engine::vat`).
+//! core registers (`module_sdk_ledger::settlements`, `module_sdk_ledger::stock`,
+//! `module_sdk_ledger::vat`).
 
 pub mod customs_vat;
 pub mod trade_services;
@@ -8,7 +9,7 @@ pub mod trade_services;
 pub use customs_vat::CUSTOMS_REGISTER;
 pub use trade_services::SERVICES_REGISTER;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the module's registers and the rule of `trade.customs_vat`. The trade documents
 /// declare on their handles (`crate::documents`) the core rules for which they are the legal

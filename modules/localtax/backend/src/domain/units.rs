@@ -9,7 +9,7 @@
 //! document); the fields read and write them as decimals.
 //!
 //! ```
-//! use kernel::Exact;
+//! use module_sdk_ledger::kernel::Exact;
 //! use mod_localtax::domain::units::{Hectares, PerTonne, SquareMeters, Tonnes};
 //! use rust_decimal_macros::dec;
 //! let plot = Hectares::new(Exact::new(dec!(1.5)));
@@ -31,7 +31,7 @@
 //!
 //! ```compile_fail
 //! use mod_localtax::domain::units::{CubicMeters, PerTonne};
-//! let _ = PerTonne::new(kernel::Exact::ZERO).of(CubicMeters::ZERO);
+//! let _ = PerTonne::new(module_sdk_ledger::kernel::Exact::ZERO).of(CubicMeters::ZERO);
 //! ```
 
 use std::cmp::Ordering;
@@ -39,10 +39,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Add, AddAssign, Sub};
 
-use engine::fields::value;
-use engine::meta::{FieldKind, FieldMeta};
-use engine::typed::{ColumnValue, FieldValue};
-use kernel::Exact;
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::typed::{ColumnValue, FieldValue};
 use serde_json::Value;
 
 /// A unit of a [`Measure`].
@@ -90,9 +90,9 @@ pub fn exact_div(a: Exact, b: Exact) -> Exact {
 }
 
 /// Rounds an exact value to `dp` digits, half away from zero. This is the engine's rule
-/// (`kernel::Rounding`), applied to the digits a form keeps for values that are not amounts: the
-/// share of a month (4 digits), the НГО of a unit of area (2 digits), the area of a declarant (4
-/// digits).
+/// (`module_sdk_ledger::kernel::Rounding`), applied to the digits a form keeps for values that are
+/// not amounts: the share of a month (4 digits), the НГО of a unit of area (2 digits), the area of
+/// a declarant (4 digits).
 pub fn round_dp(e: Exact, dp: u32) -> Exact {
     Exact::new(
         e.decimal()
@@ -101,11 +101,11 @@ pub fn round_dp(e: Exact, dp: u32) -> Exact {
 }
 
 /// The metadata field kinds of a measure or rate field: a number with a decimal point (the kinds of
-/// `kernel::Percent`, also a decimal field).
-const NUMBER: &[FieldKind] = <kernel::Percent as FieldValue>::KINDS;
+/// `module_sdk_ledger::kernel::Percent`, also a decimal field).
+const NUMBER: &[FieldKind] = <module_sdk_ledger::kernel::Percent as FieldValue>::KINDS;
 
 /// The value of a decimal field as an exact number, as `Fields::opt_decimal` reads it.
-fn read_exact(key: &str, v: Option<&Value>) -> engine::Result<Option<Exact>> {
+fn read_exact(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Exact>> {
     Ok(value::opt_decimal(key, v)?.map(Exact::new))
 }
 
@@ -258,7 +258,7 @@ impl<U: Unit> FieldValue for Measure<U> {
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
-    fn read_value(key: &str, v: Option<&Value>) -> engine::Result<Option<Self>> {
+    fn read_value(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Self>> {
         Ok(read_exact(key, v)?.map(Measure::new))
     }
     fn write_value(&self) -> Value {
@@ -321,7 +321,7 @@ impl FieldValue for WaterRate {
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
-    fn read_value(key: &str, v: Option<&Value>) -> engine::Result<Option<Self>> {
+    fn read_value(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Self>> {
         Ok(read_exact(key, v)?.map(WaterRate))
     }
     fn write_value(&self) -> Value {
@@ -380,7 +380,7 @@ impl<U: Unit> FieldValue for PerUnit<U> {
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
-    fn read_value(key: &str, v: Option<&Value>) -> engine::Result<Option<Self>> {
+    fn read_value(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Self>> {
         Ok(read_exact(key, v)?.map(PerUnit::new))
     }
     fn write_value(&self) -> Value {
@@ -417,7 +417,7 @@ impl FieldValue for Valuation {
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
-    fn read_value(key: &str, v: Option<&Value>) -> engine::Result<Option<Self>> {
+    fn read_value(key: &str, v: Option<&Value>) -> module_sdk_ledger::Result<Option<Self>> {
         Ok(read_exact(key, v)?.map(Valuation))
     }
     fn write_value(&self) -> Value {

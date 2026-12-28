@@ -1,0 +1,8 @@
+# The zone `engine.platform.storage` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/engine/src/platform/storage/guards.rs 1  # growth: update after 0.23.0: written before the rule
+engine/crates/engine/src/platform/storage/marks.rs 5
+engine/crates/engine/src/platform/storage/mod.rs 2
+engine/crates/engine/src/platform/storage/projection.rs 8
+engine/crates/engine/src/platform/storage/tiers.rs 25

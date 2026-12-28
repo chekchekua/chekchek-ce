@@ -2,13 +2,8 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../../core/format/formatters.dart';
-import '../../../core/models/models.dart';
-import '../../../core/session.dart';
-import '../../../core/ui/app_dialog/app_dialog.dart';
-import '../../../core/ui/ds/ds.dart';
-import '../../../core/ui/form_dialog/form_dialog.dart';
 import '../regforms_filing.dart';
 
 /// Asks for confirmation before removing the «подано» mark of [form]; the strip
@@ -67,8 +62,25 @@ class RegFilingStrip extends ConsumerWidget {
   /// document's own mark if there is a document, otherwise the report's.
   bool get _marked => document != null ? documentFiled : filing.marked;
 
+  /// The report of the period is filed, but not by this [document]: a new
+  /// «Звітна нова» is not filed by the receipt of the declaration before it.
+  bool get _filedByAnother =>
+      document != null && filing.isFiled && !documentFiled;
+
   String get _text {
     final f = filing;
+    if (_filedByAnother) {
+      final receipt = switch (f.receipt) {
+        final r? when r.isNotEmpty => ', квитанція № $r',
+        _ => '',
+      };
+      final on = f.filedOn == null ? '' : ' ${Fmt.date(f.filedOn)}';
+      return [
+        'Стан подання: цей документ не подано',
+        'за період уже подано інший звіт$on$receipt',
+        if (superseded) 'пізніший поданий документ періоду його виправляє',
+      ].join(' · ');
+    }
     final parts = <String>[
       'Стан подання: ${f.label}',
       if (f.filedOn case final d?) 'від ${Fmt.date(d)}',
@@ -76,8 +88,6 @@ class RegFilingStrip extends ConsumerWidget {
       if (f.filedBy case final o?) o.text,
       if (f.kind == RegformFilingKind.exported && f.exportedOn != null)
         'XML вивантажено ${Fmt.date(f.exportedOn)}, квитанцію не відмічено',
-      if (document != null && f.isFiled && !documentFiled)
-        'цей документ поданим не позначено',
       if (superseded) 'пізніший поданий документ періоду його виправляє',
     ];
     return parts.join(' · ');
@@ -153,8 +163,10 @@ class RegFilingStrip extends ConsumerWidget {
         (document != null || !filing.isFiled);
     return NoticeBanner(
       key: const Key('regforms-filing-strip'),
-      tone: filing.kind.tone,
-      icon: filing.isFiled ? Icons.verified_outlined : Icons.outbox_outlined,
+      tone: _filedByAnother ? StatusTone.neutral : filing.kind.tone,
+      icon: filing.isFiled && !_filedByAnother
+          ? Icons.verified_outlined
+          : Icons.outbox_outlined,
       strip: true,
       text: _text,
       actions: [

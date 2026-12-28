@@ -8,11 +8,11 @@
 //! (`based_on::auto_reason_type`); a draft with both goods and services is split here into two
 //! invoices, one of each type.
 
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::kinds::{Counterparty, Item};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kinds::{Counterparty, Item};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::documents::rows::{InvoiceRow, ROWS, is_service};
@@ -23,7 +23,7 @@ use crate::rules::VatRunNotice;
 /// Whether the tax invoices of `key` are of a nonresident buyer outside an export: a nonresident
 /// counterparty that is not a VAT payer on `date`, a contract that is not «Експорт».
 pub(super) fn outside_export(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: ContractKey,
     date: chrono::NaiveDate,
 ) -> Result<bool> {
@@ -33,7 +33,7 @@ pub(super) fn outside_export(
     let nonresident = match ctx.catalog_item_opt(&cp)? {
         Some(c) if c.catalog_type == Counterparty::CODE => {
             c.data.read(CounterpartyData::F.kind)? == Some(CounterpartyKind::Nonresident)
-                && !engine::vat::counterparty_vat_payer_on(&c.data, date)?
+                && !module_sdk_ledger::vat::counterparty_vat_payer_on(&c.data, date)?
         }
         Some(_) | None => false,
     };
@@ -42,7 +42,7 @@ pub(super) fn outside_export(
 
 /// Whether a row of a tax invoice is for services (according to its item card). A row without an
 /// item (an advance whose goods the program does not know) is not.
-fn row_is_service(ctx: &dyn engine::BoundedReads, row: &Row) -> Result<bool> {
+fn row_is_service(ctx: &dyn module_sdk_ledger::BoundedReads, row: &Row) -> Result<bool> {
     let Some(item) = row.read(InvoiceRow::F.item)? else {
         return Ok(false);
     };
@@ -57,7 +57,7 @@ fn row_is_service(ctx: &dyn engine::BoundedReads, row: &Row) -> Result<bool> {
 /// draft of one kind stays as it is. A row without an item is counted with the goods, and the run
 /// warns that its type 02 is a guess (`warnings`).
 pub(super) fn split(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: Id,
     mut doc: Document,
     warnings: &mut Vec<Notice>,
@@ -84,7 +84,7 @@ pub(super) fn split(
     if unknown && services.is_empty() {
         warnings.push(Notice::new(VatRunNotice::NonresidentTypeGuessed, format!(
             "ПН нерезидентові на {} складено з типом причини 02 «Неплатник» — як на товар, переданий в Україні: що саме оплачено, програма не знає. Якщо передоплата — за послуги з місцем постачання в Україні, змініть тип причини на 21 до реєстрації (п. 8, 12 Порядку № 1307)",
-            kernel::format_date_ua(doc.date)
+            module_sdk_ledger::kernel::format_date_ua(doc.date)
         )));
     }
     if goods.is_empty() || services.is_empty() {

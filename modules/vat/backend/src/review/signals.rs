@@ -30,6 +30,10 @@
 //!   скаргою (Д6)» offers (`complaint::uncovered_purchases`), before the deadline the tax invoice
 //!   may lawfully not be there yet.
 //!
+//! * **«Послуги нерезидента без ПН отримувача»** («ПДВ», «Закупівля») — the payments to nonresidents
+//!   for services supplied in Ukraine that raised the first event and have no tax invoice of type
+//!   14 (п. 187.8, 208.2 ПКУ): the liabilities of the recipient that were not charged.
+//!
 //! * **«Декларація з ПДВ не збігається з обліком»** — the findings of the rule
 //!   `vat.declaration_matches_ledger` for the working month: the liabilities or the credit of the
 //!   return differ from the turnovers of 641 (ПДВ). The mismatch is a warning, the return is
@@ -39,20 +43,26 @@
 //! A ФОП or a legal entity not paying VAT sees none of them (`vatPayer`): the section «ПДВ» is
 //! hidden for it, and the group in «Продаж» says so itself.
 
-use engine::Severity;
-use engine::access::{DocAction, Perm, ProcAction};
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{
+use std::collections::{BTreeMap, BTreeSet};
+
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{DocAction, Perm, ProcAction};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target::{self, Screen};
+use module_sdk_ledger::review::{
     Deadline, DeadlineSignal, ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue,
 };
-use engine::sections::Section;
-use engine::typed::{AnyDocRef, Kind};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::typed::{AnyDocRef, Kind};
 
-use crate::invoices::documents::IncomingTaxInvoice;
+use crate::control::queries::ratios::PostedHeads;
+use crate::control::rules::coverage::{first_uncovered, month_differences};
 use crate::invoices::documents::incoming_tax_invoice::{
     Term, UNCONFIRMED_MARK, final_credit_day, unconfirmed_vat, waiting,
 };
+use crate::invoices::documents::{IncomingTaxInvoice, TaxInvoice};
+use crate::invoices::queries::first_event::{ContractKey, Direction, EVENTS, Preload};
+use crate::invoices::queries::nonresident_prepayment;
 use crate::invoices::registers::erpn::ErpnStatus;
 use crate::model::norms::{EXPLANATION_DAYS, MAX_DAYS};
 use crate::vat_return::documents::complaint::{Complaint, uncovered_purchases};
@@ -70,6 +80,8 @@ pub const AWAITING: &str = "vat.incoming_awaiting_registration";
 pub const NOT_DRAWN_UP: &str = "vat.first_event_without_invoice";
 /// The code of the signal «Надходження без вхідної ПН».
 pub const PURCHASES_WITHOUT_INVOICE: &str = "vat.purchases_without_invoice";
+/// The code of the signal «Послуги нерезидента без ПН отримувача».
+pub const REVERSE_CHARGE_NOT_DRAWN_UP: &str = "vat.reverse_charge_not_drawn_up";
 /// The code of the signal «Декларація з ПДВ не збігається з обліком».
 pub const DECLARATION_MISMATCH: &str = "vat.declaration_mismatch";
 
@@ -86,6 +98,10 @@ const CONTROL_SUBJECTS: &[Perm] = &[Perm::report(CONTROL_REPORT)];
 /// leads to.
 const COMPLAINT_SUBJECTS: &[Perm] = &[Perm::document::<Complaint>(DocAction::Create)];
 
+/// Who sees «Послуги нерезидента без ПН отримувача»: whoever reads the tax invoices. It leads to the
+/// journal of the payments, not to a new document, so the right to draw one up is not needed.
+const REVERSE_CHARGE_SUBJECTS: &[Perm] = &[Perm::document::<TaxInvoice>(DocAction::Read)];
+
 /// The processor «Строки реєстрації»: where the registration signals lead and who sees them.
 const DEADLINES_SCREEN: &str = "vat.deadline.list";
 
@@ -96,16 +112,13 @@ const DEADLINES_SUBJECTS: &[Perm] = &[Perm::processor(DEADLINES_SCREEN, ProcActi
 const INCOMING_SUBJECTS: &[Perm] = &[Perm::document::<IncomingTaxInvoice>(DocAction::Read)];
 
 /// The screen «Строки реєстрації».
-fn deadlines_screen() -> Target {
-    Target::Processor {
-        code: DEADLINES_SCREEN.to_string(),
-        period: None,
-    }
+fn deadlines_screen() -> Screen {
+    target::processor(DEADLINES_SCREEN)
 }
 
 /// The organization pays VAT: the condition of every signal of the area.
 fn vat_payer() -> Visibility {
-    Visibility::flag(engine::ProfileFlag::VatPayer)
+    Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer)
 }
 
 /// A line of the source that waits for the registration (not the suspended ones).
@@ -166,7 +179,7 @@ impl SignalSource for RegistrationSuspended {
             count += 1;
             vat += line.vat;
             if let Some(days) = EXPLANATION_DAYS.on(&read, line.date)? {
-                let last = kernel::dates::add_days(line.date, days.get());
+                let last = module_sdk_ledger::kernel::dates::add_days(line.date, days.get());
                 if last < scope.today {
                     passed.push(last);
                 } else {
@@ -182,7 +195,7 @@ impl SignalSource for RegistrationSuspended {
             (Some(d), _) => (
                 format!(
                     "Строк пояснень минув — {n_passed}, найдавніший — {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 Severity::Error,
                 Some(*d),
@@ -190,7 +203,7 @@ impl SignalSource for RegistrationSuspended {
             (None, Some(d)) => (
                 format!(
                     "Пояснення й копії документів до ДПС — до {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 Severity::Warning,
                 Some(*d),
@@ -245,7 +258,7 @@ impl SignalSource for UnconfirmedIncoming {
         // These are the marked invoices of the organization up to today (O(the unconfirmed); the
         // posting and the credit calculator set the mark).
         let mut docs = Vec::new();
-        for id in engine::marks::marked(&read, &UNCONFIRMED_MARK, &scope.org)? {
+        for id in module_sdk_ledger::marks::marked(&read, &UNCONFIRMED_MARK, &scope.org)? {
             if let Some(d) = read.document_opt(&id)?
                 && d.date <= scope.today
             {
@@ -272,14 +285,14 @@ impl SignalSource for UnconfirmedIncoming {
         }
         ahead.sort();
         passed.sort();
-        let horizon = kernel::dates::add_days(scope.today, scope.horizon_days);
+        let horizon = module_sdk_ledger::kernel::dates::add_days(scope.today, scope.horizon_days);
         let (text, severity) = match (lost, ahead.first()) {
             (0, None) => (String::new(), Severity::Info),
             (0, Some(d)) => (
                 format!(
                     "Податковий кредит буде відображено після реєстрації надходження або оплати, \
                      право на нього — до {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 if *d <= horizon {
                     Severity::Warning
@@ -295,7 +308,7 @@ impl SignalSource for UnconfirmedIncoming {
             (n, Some(d)) => (
                 format!(
                     "Право на податковий кредит втрачено — {n} (ПКУ п. 198.6); за рештою — до {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 Severity::Warning,
             ),
@@ -304,7 +317,7 @@ impl SignalSource for UnconfirmedIncoming {
             count,
             text,
             severity,
-            Target::journal(Some(crate::invoices::documents::INCOMING.to_string())),
+            target::journal(Some(crate::invoices::documents::INCOMING)),
         );
         if count > 0 {
             v = v.amount(vat).overdue(lost);
@@ -361,21 +374,21 @@ impl SignalSource for IncomingAwaiting {
             (0, None) => String::new(),
             (0, Some(d)) => format!(
                 "Право на податковий кредит — до {} (ПКУ п. 198.6)",
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ),
             (n, None) => format!(
                 "Право на податковий кредит втрачено — {n} (ПКУ п. 198.6): внесіть дату реєстрації або спишіть ПДВ"
             ),
             (n, Some(d)) => format!(
                 "Право на податковий кредит втрачено — {n} (ПКУ п. 198.6): внесіть дату реєстрації або спишіть ПДВ; за рештою — до {}",
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ),
         };
         let mut v = SignalValue::new(
             u32::try_from(list.len()).map_err(Error::internal)?,
             text,
             severity,
-            Target::journal(Some(crate::invoices::documents::INCOMING.to_string())),
+            target::journal(Some(crate::invoices::documents::INCOMING)),
         );
         if !list.is_empty() {
             let vat = list.iter().fold(Amount::ZERO, |sum, w| sum + w.vat);
@@ -386,6 +399,59 @@ impl SignalSource for IncomingAwaiting {
             v = v.date(d);
         }
         Ok(v)
+    }
+}
+
+/// The first day of the earliest month whose tax invoices can still be registered on `today`.
+fn first_registrable(read: &ReadCtx<'_>, today: Date) -> Result<Date> {
+    Ok(match MAX_DAYS.on(read, today)? {
+        Some(n) => {
+            Period::of(module_sdk_ledger::kernel::dates::add_days(today, -n.get())).first_day()
+        }
+        None => Date::MIN,
+    })
+}
+
+/// «Послуги нерезидента без ПН отримувача»: see the module documentation.
+struct ReverseChargeNotDrawnUp;
+
+impl SignalSource for ReverseChargeNotDrawnUp {
+    fn meta(&self) -> SignalMeta {
+        SignalMeta::new(
+            REVERSE_CHARGE_NOT_DRAWN_UP,
+            "Послуги нерезидента без ПН отримувача",
+            "Оплати нерезидентам за послуги з місцем постачання в Україні, які стали першою подією, \
+             а податкової накладної з типом причини 14 на них немає: податкові зобов'язання \
+             отримувача не нараховано (ПКУ п. 187.8, 208.2). Сума — ПДВ, дата — найдавніша оплата",
+            REVERSE_CHARGE_SUBJECTS,
+        )
+        .place(Section::Vat, 25)
+        .place(Section::Purchases, 31)
+        .visible(vat_payer())
+        .today()
+        .heavy()
+    }
+
+    fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
+        let read = ctx.read();
+        let since = first_registrable(&read, scope.today)?;
+        let mut list =
+            nonresident_prepayment::uncharged(&read, &scope.org, Some(since), Some(scope.today))?;
+        list.retain(|p| p.services);
+        // The journal of the documents that have to become the basis of the tax invoices.
+        let journal = target::journal(list.first().map(|p| p.payment.doc_type.as_str()));
+        let Some(first) = list.first() else {
+            return Ok(SignalValue::new(0, "", Severity::Info, journal));
+        };
+        let text = format!(
+            "Складіть податкову накладну (тип 14) на підставі оплати «{}»",
+            read.repr(&first.payment.id.to_string())?
+        );
+        let count = u32::try_from(list.len()).map_err(Error::internal)?;
+        let vat = list.iter().map(|p| p.vat).sum();
+        Ok(SignalValue::new(count, text, Severity::Warning, journal)
+            .amount(vat)
+            .date(first.payment.date))
     }
 }
 
@@ -411,54 +477,18 @@ impl SignalSource for NotDrawnUp {
     }
 
     fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
-        use crate::control::rules::coverage::{first_uncovered, month_differences};
         let read = ctx.read();
         let today = scope.today;
         // These are the months that have first events and whose tax invoices can still be
         // registered (the last day of the registration is `vat.reg_max_days` from the date of the
         // tax invoice, п. 192.1 ПКУ).
-        let since = match MAX_DAYS.on(&read, today)? {
-            Some(n) => kernel::Period::of(kernel::dates::add_days(today, -n.get())).first_day(),
-            None => Date::MIN,
-        };
-        let mut months = std::collections::BTreeSet::new();
-        let q = MovementQuery::new(crate::invoices::queries::first_event::EVENTS, scope.org)
+        let since = first_registrable(&read, today)?;
+        let q = MovementQuery::new(EVENTS, scope.org)
             .after(MomentBound::start_of_day(since))
             .through(MomentBound::end_of_day(today));
-        for m in read.movements(&q)? {
-            months.insert(kernel::Period::of(m.moment.date));
-        }
-        // Every month and contract below reads the sales of the first event through the end of its
-        // month, so they are read once, through the end of the current month.
-        let _sales = crate::invoices::queries::first_event::Preload::enter(
-            &read,
-            &scope.org,
-            crate::invoices::queries::first_event::Direction::Out,
-            kernel::Period::of(today).last_day(),
-        )?;
-        // And the control of each month reads the posted tax invoices and adjustments from the
-        // start: read once too.
-        let _posted = crate::control::queries::ratios::PostedHeads::enter(
-            &read,
-            &scope.org,
-            kernel::Period::of(today).last_day(),
-        )?;
-        // Contract → (the earliest deadline, the VAT not covered).
-        let mut by_contract: std::collections::BTreeMap<_, (Date, Amount)> = Default::default();
-        for period in &months {
-            for (c, diff) in month_differences(&read, &scope.org, *period)? {
-                if !diff.is_positive() {
-                    continue;
-                }
-                let (deadline, vat) =
-                    first_uncovered(&read, &read, &scope.org, c.key, *period, c.issued)?
-                        .required()?
-                        .into_value();
-                let e = by_contract.entry(c.key).or_insert((deadline, Amount::ZERO));
-                e.0 = e.0.min(deadline);
-                e.1 += vat;
-            }
-        }
+        let events = read.movements(&q)?;
+        let months: BTreeSet<Period> = events.iter().map(|m| Period::of(m.moment.date)).collect();
+        let by_contract = uncovered_by_contract(&read, &scope.org, &months, today)?;
         let count = u32::try_from(by_contract.len()).map_err(Error::internal)?;
         let mut overdue: Vec<Date> = Vec::new();
         let mut ahead: Vec<Date> = Vec::new();
@@ -476,29 +506,24 @@ impl SignalSource for NotDrawnUp {
         let n_overdue = u32::try_from(overdue.len()).map_err(Error::internal)?;
         // saturate: with no month that has first events, nothing is counted and the report is of
         // this month
-        let from = months.iter().next().map_or(today, |p| p.first_day());
-        let target = Target::Report {
-            code: CONTROL_REPORT.to_string(),
-            params: Some(
-                [
-                    ("from".to_string(), serde_json::json!(from)),
-                    (
-                        "to".to_string(),
-                        serde_json::json!(kernel::Period::of(today).last_day()),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            run: true,
-        };
-        let horizon = kernel::dates::add_days(today, scope.horizon_days);
+        let from = months.first().map_or(today, |p| p.first_day());
+        let target = target::formed_report(
+            CONTROL_REPORT,
+            vec![
+                ("from".to_string(), serde_json::json!(from)),
+                (
+                    "to".to_string(),
+                    serde_json::json!(Period::of(today).last_day()),
+                ),
+            ],
+        );
+        let horizon = module_sdk_ledger::kernel::dates::add_days(today, scope.horizon_days);
         let (text, severity, date) = match (overdue.first(), ahead.first()) {
             (None, None) => (String::new(), Severity::Info, None),
             (Some(d), _) => (
                 format!(
                     "Прострочено — {n_overdue}, найдавніший строк реєстрації — {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 Severity::Error,
                 Some(*d),
@@ -506,7 +531,7 @@ impl SignalSource for NotDrawnUp {
             (None, Some(d)) => (
                 format!(
                     "Найближчий строк реєстрації — {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 if *d <= horizon {
                     Severity::Warning
@@ -525,6 +550,38 @@ impl SignalSource for NotDrawnUp {
         }
         Ok(v)
     }
+}
+
+/// What the tax invoices of `months` do not cover of the first event, by contract: the earliest
+/// deadline and the VAT.
+fn uncovered_by_contract(
+    read: &ReadCtx<'_>,
+    org: &Id,
+    months: &BTreeSet<Period>,
+    today: Date,
+) -> Result<BTreeMap<ContractKey, (Date, Amount)>> {
+    let end = Period::of(today).last_day();
+    // Every month and contract reads the sales of the first event through the end of its month, so
+    // they are read once, through the end of the current month.
+    let _sales = Preload::enter(read, org, Direction::Out, end)?;
+    // And the control of each month reads the posted tax invoices and adjustments from the start:
+    // read once too.
+    let _posted = PostedHeads::enter(read, org, end)?;
+    let mut by_contract: BTreeMap<ContractKey, (Date, Amount)> = BTreeMap::new();
+    for period in months {
+        for (c, diff) in month_differences(read, org, *period)? {
+            if !diff.is_positive() {
+                continue;
+            }
+            let (deadline, vat) = first_uncovered(read, read, org, c.key, *period, c.issued)?
+                .required()?
+                .into_value();
+            let e = by_contract.entry(c.key).or_insert((deadline, Amount::ZERO));
+            e.0 = e.0.min(deadline);
+            e.1 += vat;
+        }
+    }
+    Ok(by_contract)
 }
 
 /// «Надходження без вхідної ПН»: see the module documentation.
@@ -554,10 +611,7 @@ impl SignalSource for PurchasesWithoutInvoice {
         // No application is being filled in, so every posted one claims its rows.
         let lines =
             uncovered_purchases(&read, &scope.org, scope.today, &AnyDocRef(Id::from_u128(0)))?;
-        let target = Target::NewDocument {
-            doc_type: Complaint::CODE.to_string(),
-            based_on: None,
-        };
+        let target = target::new_document(Complaint::CODE);
         let count = u32::try_from(lines.len()).map_err(Error::internal)?;
         let Some(oldest) = lines.iter().map(|u| u.deadline).min() else {
             return Ok(SignalValue::new(0, "", Severity::Warning, target));
@@ -569,12 +623,12 @@ impl SignalSource for PurchasesWithoutInvoice {
         let text = match right {
             Some(right) => format!(
                 "Строк реєстрації постачальником минув {}; заява зі скаргою — до {}",
-                kernel::format_date_ua(oldest),
-                kernel::format_date_ua(right)
+                module_sdk_ledger::kernel::format_date_ua(oldest),
+                module_sdk_ledger::kernel::format_date_ua(right)
             ),
             None => format!(
                 "Строк реєстрації постачальником минув {}; заява зі скаргою — без строку (п. 201.10 ПКУ до 01.01.2014)",
-                kernel::format_date_ua(oldest)
+                module_sdk_ledger::kernel::format_date_ua(oldest)
             ),
         };
         Ok(SignalValue::new(count, text, Severity::Warning, target)
@@ -629,18 +683,13 @@ impl SignalSource for DeclarationMismatch {
         } else {
             Severity::Warning
         };
-        let target = Target::Report {
-            code: DECLARATION_LINES.to_string(),
-            params: Some(
-                [
-                    ("from".to_string(), serde_json::json!(span.from)),
-                    ("to".to_string(), serde_json::json!(span.to)),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            run: true,
-        };
+        let target = target::formed_report(
+            DECLARATION_LINES,
+            vec![
+                ("from".to_string(), serde_json::json!(span.from)),
+                ("to".to_string(), serde_json::json!(span.to)),
+            ],
+        );
         Ok(SignalValue::new(count, text, severity, target))
     }
 }
@@ -652,5 +701,6 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.signals(IncomingAwaiting);
     m.signals(NotDrawnUp);
     m.signals(PurchasesWithoutInvoice);
+    m.signals(ReverseChargeNotDrawnUp);
     m.signals(DeclarationMismatch);
 }

@@ -1,0 +1,14 @@
+# The zone `kernel` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/kernel/src/id.rs 1
+engine/crates/kernel/src/period.rs 1
+engine/crates/kernel/src/values/arith.rs 1
+engine/crates/kernel/src/values/calendar.rs 2
+engine/crates/kernel/src/values/codes.rs 6
+engine/crates/kernel/src/values/currency.rs 3
+engine/crates/kernel/src/values/doc_number.rs 3
+engine/crates/kernel/src/values/entered.rs 1
+engine/crates/kernel/src/values/form_line.rs 1
+engine/crates/kernel/src/values/mod.rs 1
+engine/crates/kernel/src/values/tax_period.rs 1

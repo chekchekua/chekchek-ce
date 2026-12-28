@@ -2,8 +2,8 @@
 //! (`payroll.indexation_suspended`: 2023 — п. 3 Прикінцевих положень Закону № 2710-IX), and the sum
 //! formed before it that the policy may continue (`indexationAfterSuspension`).
 
-use engine::prelude::*;
-use kernel::trace::{Calc, Reason};
+use module_sdk_ledger::kernel::trace::{Calc, Reason};
+use module_sdk_ledger::prelude::*;
 
 use super::cpi_count;
 use crate::model::policy::{IndexationAfterSuspension, PayrollPolicy};
@@ -20,7 +20,7 @@ use crate::payroll::model::norms as payroll_norms;
 /// the law resets after a year that was not suspended (2025, 2026: the laws say the sum formed is
 /// not accrued).
 pub(super) fn carried_steps(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     base: Period,
     reset: Period,
@@ -49,7 +49,7 @@ pub(super) fn carried_steps(
 /// Whether a law on the State Budget suspends the wage indexation of month `m`
 /// (`payroll.indexation_suspended`: 2023 — п. 3 Прикінцевих положень Закону № 2710-IX): nothing is
 /// accrued for the month, and the base months and fixed amounts are kept.
-pub fn suspended(ctx: &dyn engine::BoundedReads, m: Period) -> Result<bool> {
+pub fn suspended(ctx: &dyn module_sdk_ledger::BoundedReads, m: Period) -> Result<bool> {
     payroll_norms::INDEXATION_SUSPENDED.in_force(ctx, m.first_day())
 }
 

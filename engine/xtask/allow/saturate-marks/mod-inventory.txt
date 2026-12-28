@@ -1,0 +1,41 @@
+# The zone `mod-inventory` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/inventory/backend/src/calculators/costing/run.rs 2
+modules/inventory/backend/src/calculators/costing/run/pass.rs 1
+modules/inventory/backend/src/calculators/costing/verify.rs 1
+modules/inventory/backend/src/calculators/inventory_regrading.rs 1
+modules/inventory/backend/src/closing/costing_check.rs 2
+modules/inventory/backend/src/documents/free_receipt/mod.rs 3
+modules/inventory/backend/src/documents/free_receipt/print/free_receipt_act.rs 4
+modules/inventory/backend/src/documents/free_transfer/print/free_transfer_act.rs 6
+modules/inventory/backend/src/documents/inventory_count/mod.rs 2
+modules/inventory/backend/src/documents/inventory_count/print/count_rows.rs 1
+modules/inventory/backend/src/documents/inventory_count/print/inventory_list.rs 6
+modules/inventory/backend/src/documents/inventory_writedown/estimate.rs 1
+modules/inventory/backend/src/documents/inventory_writedown/mod.rs 3
+modules/inventory/backend/src/documents/inventory_writedown/print/writedown_act.rs 4
+modules/inventory/backend/src/documents/regrading_offset/mod.rs 7
+modules/inventory/backend/src/documents/regrading_offset/print/regrading_act.rs 2
+modules/inventory/backend/src/documents/stock_surplus/mod.rs 4
+modules/inventory/backend/src/documents/stock_surplus/print/surplus_act.rs 2
+modules/inventory/backend/src/documents/stock_transfer/print/transfer_waybill.rs 2
+modules/inventory/backend/src/documents/stock_writeoff/mod.rs 2
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss_kinds.rs 6
+modules/inventory/backend/src/documents/stock_writeoff/print/writeoff_act.rs 6
+modules/inventory/backend/src/documents/stock_writeoff/validate.rs 1
+modules/inventory/backend/src/domain/costing/request.rs 2
+modules/inventory/backend/src/domain/costing/rows.rs 1
+modules/inventory/backend/src/domain/costing/state.rs 3
+modules/inventory/backend/src/model/catalogs/natural_loss_norm.rs 1
+modules/inventory/backend/src/model/choice.rs 2
+modules/inventory/backend/src/print/common.rs 2
+modules/inventory/backend/src/queries/book_balances.rs 1
+modules/inventory/backend/src/queries/costing_events.rs 1
+modules/inventory/backend/src/reports/inventory_writedowns.rs 1
+modules/inventory/backend/src/reports/stock_balance.rs 2
+modules/inventory/backend/src/reports/stock_card.rs 2
+modules/inventory/backend/src/review/mod.rs 1
+modules/inventory/backend/src/rules/return_within_sale.rs 1
+modules/inventory/backend/src/setup/demo.rs 1

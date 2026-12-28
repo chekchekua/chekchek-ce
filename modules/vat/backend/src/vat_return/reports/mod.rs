@@ -2,7 +2,7 @@
 
 pub mod vat_declaration_lines;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.report(vat_declaration_lines::DeclarationLines)

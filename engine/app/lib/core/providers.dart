@@ -558,6 +558,14 @@ final reportsMetaProvider = FutureProvider<List<ReportMeta>>(
   (ref) async => (await metaModelOf(ref)).reports,
 );
 
+/// The accounting policy options, including those of the accounting core
+/// (`policyOptions` of the build's model, as `meta.policyOptions` gives them by
+/// default). The policy form is built from them.
+final policyOptionsProvider =
+    FutureProvider.autoDispose<List<PolicyOptionMeta>>(
+      (ref) async => (await metaModelOf(ref)).policyOptions,
+    );
+
 /// The whole chart of accounts keyed by code (for resolving subconto). It is an
 /// artifact of the database, re-read with this window's `ifNoneMatch`.
 final accountsProvider = FutureProvider<Map<String, AccountMeta>>(
@@ -583,6 +591,27 @@ final subcontoKindsProvider = FutureProvider<Map<String, SubcontoKind>>((
   final list = (await metaModelOf(ref)).subcontoKinds;
   return {for (final k in list) k.code: k};
 });
+
+/// Loads the chart of accounts and the kinds of subconto before a form with a
+/// field that reads them ([FieldMeta.readsChart]) is built for the first time.
+/// If the chart cannot be loaded, the form shows the error with «Повторити», as
+/// when its metadata cannot be loaded: without the chart its subconto would
+/// have no kind, no list and no explanation why. The kinds of subconto stay
+/// optional, as on every screen that shows subconto (the kind's code then names
+/// its catalog). «Повторити» asks the server again, since a provider keeps its
+/// error (the app does not retry).
+Future<void> loadChart(WidgetRef ref) async {
+  if (ref.read(accountsProvider).hasError) ref.invalidate(accountsProvider);
+  if (ref.read(subcontoKindsProvider).hasError) {
+    ref.invalidate(subcontoKindsProvider);
+  }
+  await Future.wait<Object?>([
+    ref.read(accountsProvider.future),
+    ref
+        .read(subcontoKindsProvider.future)
+        .then<Object?>((kinds) => kinds, onError: (Object _) => null),
+  ]);
+}
 
 final catalogTypeProvider = FutureProvider.family<CatalogTypeMeta?, String>((
   ref,

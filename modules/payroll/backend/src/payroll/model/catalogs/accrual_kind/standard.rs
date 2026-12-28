@@ -2,14 +2,14 @@
 //! the kind upgrades of existing databases), with their attributes for the taxes, the averages and
 //! the tax calculation.
 
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::{Account, Body};
+use module_sdk_ledger::people::position::PositionData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Body};
 
 use crate::hr::{POSITION, SEEDED_POSITIONS};
 use crate::payroll::model::catalogs::accrual_kind::{
-    ACCRUAL_KIND, AccrualKindData, BonusPeriod, EsvRow, LaborAccount, Method, WageFund,
-    WageFundRow, kind_codes,
+    ACCRUAL_KIND, AccrualKindData, BonusPeriod, EsvRow, LaborAccount, Method, PurposeLimit,
+    WageFund, WageFundRow, kind_codes,
 };
 
 /// A standard accrual kind.
@@ -21,10 +21,10 @@ pub struct KindSeed {
     pub code: &'static str,
     pub name: &'static str,
     pub method: Method,
-    pub credit: engine::acc::AnyAccount,
+    pub credit: module_sdk_ledger::acc::AnyAccount,
     /// `None` if the kind has no debit account of its own: the employee's expense account is used
     /// and the key stays blank.
-    pub debit: Option<engine::acc::AnyAccount>,
+    pub debit: Option<module_sdk_ledger::acc::AnyAccount>,
     pub pdfo: bool,
     pub military_levy: bool,
     pub esv: bool,
@@ -44,6 +44,8 @@ pub struct KindSeed {
     pub tax_only: bool,
     pub natural: bool,
     pub annual_exempt: bool,
+    /// The tax-free limit by the purpose (`exemptLimit`).
+    pub exempt_limit: Option<PurposeLimit>,
     /// Дія Сіті preferential income ([`super::AccrualKind::diia_preferential`]).
     pub diia: bool,
     /// Component of the wage fund ([`super::WageFund`], `wageFund`; Інструкція № 5).
@@ -62,7 +64,7 @@ const WAGE: KindSeed = KindSeed {
     code: "",
     name: "",
     method: Method::Manual,
-    credit: engine::acc::WAGES.any(),
+    credit: module_sdk_ledger::acc::WAGES.any(),
     debit: None,
     pdfo: true,
     military_levy: true,
@@ -83,6 +85,7 @@ const WAGE: KindSeed = KindSeed {
     tax_only: false,
     natural: false,
     annual_exempt: false,
+    exempt_limit: None,
     // The accepted option (а): the wage fund (Інструкція № 5: основна, додаткова зарплата,
     // заохочувальні й компенсаційні виплати, відпускні) is taxed at 5 % with the minimum ESV.
     diia: true,
@@ -138,7 +141,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         wage_fund: WageFund::Outside,
         name: "Оплата перших 5 днів тимчасової непрацездатності (за рахунок роботодавця)",
         method: Method::SickEmployer,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
         avg1266: false,
         min_wage_compare: false,
         indexation_base: false,
@@ -160,8 +163,8 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         wage_fund: WageFund::Outside,
         name: "Допомога по тимчасовій непрацездатності (за рахунок ПФУ)",
         method: Method::SickPfu,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
-        debit: Some(engine::acc::STATE_FUNDS_RECEIVABLE.any()),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        debit: Some(module_sdk_ledger::acc::STATE_FUNDS_RECEIVABLE.any()),
         avg1266: false,
         min_wage_compare: false,
         indexation_base: false,
@@ -361,6 +364,44 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         method: Method::Allowance,
         ..WAGE
     },
+    // ст. 100 КЗпП; ст. 3¹: not compared
+    KindSeed {
+        code: kind_codes::WORK_CONDITIONS,
+        // 811: доплати й надбавки (Інструкція № 5 п. 2.2.1)
+        class8: LaborAccount::Salaries,
+        // Інструкція № 5 п. 2.2.1 — ряд. 5040
+        wage_fund: WageFund::Additional,
+        wage_fund_row: Some(WageFundRow::Supplements),
+        name: "Доплата за шкідливі, важкі умови праці",
+        method: Method::Allowance,
+        min_wage_compare: false,
+        ..WAGE
+    },
+    // ст. 97 ч. 1 КЗпП («відрядною … системами оплати праці»); the wages for the work done, so all
+    // the attributes are those of the salary
+    KindSeed {
+        code: kind_codes::PIECE_WORK,
+        // 811: виплати за окладами й тарифами (відрядні розцінки визначаються з тарифів)
+        class8: LaborAccount::Salaries,
+        // Інструкція № 5 п. 2.1.1: «відрядними розцінками робітників»
+        wage_fund: WageFund::Basic,
+        name: "Відрядна оплата",
+        method: Method::PieceWork,
+        ..WAGE
+    },
+    // ст. 97 КЗпП: the percent of the revenue next to a salary; the attributes are those of the
+    // piece-rate pay
+    KindSeed {
+        code: kind_codes::SALES_COMMISSION,
+        // 811: оплата за розцінками, як відрядна
+        class8: LaborAccount::Salaries,
+        // Інструкція № 5 п. 2.2.3: «Відсоткові або комісійні винагороди, виплачені додатково до
+        // тарифної ставки (окладу, посадового окладу)»
+        wage_fund: WageFund::Additional,
+        name: "Відсоток від виручки",
+        method: Method::PieceWork,
+        ..WAGE
+    },
     // ст. 72 КЗпП
     KindSeed {
         code: kind_codes::WEEKEND,
@@ -477,8 +518,8 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         wage_fund: WageFund::Outside,
         name: "Матеріальна допомога нецільова",
         method: Method::Manual,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
-        debit: Some(engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.any()),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        debit: Some(module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.any()),
         esv: false,
         avg100: false,
         avg1266: false,
@@ -489,6 +530,55 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         psp_income: false,
         income_code: "127",
         annual_exempt: true,
+        ..WAGE
+    },
+    // ПКУ пп. 165.1.22 «б»: the aid for the burial of an employee, given by his last employer. The
+    // recipient of a payroll row is an employee who buried a colleague (663); the income code is
+    // 146 for the whole amount. No ESV: not wages (Інструкція № 5 п. 3.31).
+    KindSeed {
+        code: kind_codes::BURIAL_AID,
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        wage_fund: WageFund::Outside,
+        name: "Допомога на поховання працівника (коштом роботодавця)",
+        method: Method::Manual,
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        debit: Some(module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.any()),
+        esv: false,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        alimony_base: false,
+        psp_income: false,
+        income_code: "146",
+        exempt_limit: Some(PurposeLimit::BurialAid),
+        ..WAGE
+    },
+    // ПКУ пп. 165.1.39, 164.2.17 «е», п. 174.6 абз. 2, п. 164.5: a gift not in money. For taxation
+    // only: the value is written off by «Безоплатна передача запасів» (Дт 949), and the payroll
+    // withholds the taxes. ESV on the whole value is a temporary decision (the reading of the tax
+    // office: Закон № 108/95-ВР ст. 2); Інструкція № 5 п. 2.3.2: an incentive payment.
+    KindSeed {
+        code: kind_codes::GIFT,
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        wage_fund: WageFund::Incentive,
+        name: "Подарунок працівникові (не грошима)",
+        method: Method::Benefit,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        // (unverified: Перелік № 146 does not name gifts)
+        alimony_base: false,
+        psp_income: false,
+        income_code: "126",
+        tax_only: true,
+        natural: true,
+        exempt_limit: Some(PurposeLimit::MonthlyGifts),
         ..WAGE
     },
     // ст. 44 КЗпП; Перелік № 1170, розд. I п. 1: no ESV (the item is unverified); settled on 663.
@@ -502,7 +592,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         wage_fund: WageFund::Outside,
         name: "Вихідна допомога",
         method: Method::Severance,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
         // Перелік № 146, п. 12 пп. 1: аліменти не утримуються з вихідної допомоги
         alimony_base: false,
         esv: false,
@@ -526,8 +616,8 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         wage_fund: WageFund::Outside,
         name: "Допомога по вагітності та пологах",
         method: Method::Maternity,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
-        debit: Some(engine::acc::STATE_FUNDS_RECEIVABLE.any()),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        debit: Some(module_sdk_ledger::acc::STATE_FUNDS_RECEIVABLE.any()),
         pdfo: false,
         military_levy: false,
         avg100: false,
@@ -556,7 +646,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         // workers), п. 1.5 абз. 2.
         name: "Винагорода за цивільно-правовим договором",
         method: Method::Gph,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
         avg100: false,
         avg1266: true,
         min_wage_compare: false,
@@ -583,7 +673,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         // under non-staff workers (the norm says so directly).
         name: "Винагорода за гіг-контрактом (Дія Сіті)",
         method: Method::Gph,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
         avg100: false,
         avg1266: true,
         min_wage_compare: false,
@@ -607,7 +697,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         diia: false,
         name: "Оплата щорічної перерви гіг-спеціаліста",
         method: Method::Gph,
-        credit: engine::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
         esv: false,
         avg100: false,
         avg1266: false,
@@ -616,6 +706,109 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         avg100_other: false,
         psp_income: false,
         income_code: "102",
+        esv_row: EsvRow::CivilContract,
+        ..WAGE
+    },
+    // The pay for the right to use a work under an author's contract (ПКУ пп. 14.1.225, ЦК ст.
+    // 1109): ПДФО 18 % (п. 170.3.1, пп. 167.5.1), the military levy 5 %, 4ДФ income code 103. No
+    // ЄСВ: the author does no work for it (п. 1 ч. 1 ст. 7 Закону № 2464-VI; Перелік № 1170, розд. I
+    // п. 9 is unverified).
+    KindSeed {
+        code: kind_codes::ROYALTY,
+        // The act names the element 84 itself: a royalty is not a labour cost.
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        // Інструкція № 5 п. 3.14: «Винагорода, що сплачується за авторським договором на створення
+        // та використання творів» is not part of the fund.
+        wage_fund: WageFund::Outside,
+        name: "Роялті: право використання твору",
+        method: Method::Gph,
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        esv: false,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        psp_income: false,
+        income_code: "103",
+        esv_row: EsvRow::CivilContract,
+        ..WAGE
+    },
+    // ПКУ пп. 164.2.16 «в»: the premium of a voluntary medical insurance, paid to the insurer. For
+    // taxation only: the document of the insurance posts its cost. Above the share of the wage it is
+    // a non-cash income (п. 164.5); 4ДФ income code 125 for the whole sum. No ЄСВ and outside the wage
+    // fund: Інструкція № 5 п. 3.5 (Перелік № 1170, розд. II п. 2 is unverified).
+    KindSeed {
+        code: kind_codes::INSURANCE,
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        wage_fund: WageFund::Outside,
+        name: "Страхування працівника (медичне)",
+        method: Method::Benefit,
+        esv: false,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        // (unverified: Перелік № 146 does not name the premiums)
+        alimony_base: false,
+        psp_income: false,
+        income_code: "125",
+        tax_only: true,
+        natural: true,
+        exempt_limit: Some(PurposeLimit::Insurance),
+        ..WAGE
+    },
+    // ПКУ пп. 164.2.16 «г»: the same for a gig specialist, in the share of his fee; the act of the
+    // month withholds the taxes. 4ДФ income code 204.
+    KindSeed {
+        code: kind_codes::GIG_INSURANCE,
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        wage_fund: WageFund::Outside,
+        name: "Страхування гіг-спеціаліста (медичне)",
+        method: Method::Gph,
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        esv: false,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        alimony_base: false,
+        psp_income: false,
+        income_code: "204",
+        tax_only: true,
+        natural: true,
+        exempt_limit: Some(PurposeLimit::Insurance),
+        esv_row: EsvRow::CivilContract,
+        ..WAGE
+    },
+    // ПКУ пп. 164.2.16: the same for the performer of a civil-law contract. «в» is of an employee
+    // and «г» of a gig specialist, so nothing is tax-free. 4ДФ income code 124: paid by a resident
+    // who is not the employer of the person. Whether ЄСВ is due when the contract makes the
+    // insurance a part of the pay, the law does not say: the act warns.
+    KindSeed {
+        code: kind_codes::CONTRACTOR_INSURANCE,
+        class8: LaborAccount::OtherLabor,
+        diia: false,
+        wage_fund: WageFund::Outside,
+        name: "Страхування виконавця за цивільно-правовим договором (медичне)",
+        method: Method::Gph,
+        credit: module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.any(),
+        esv: false,
+        avg100: false,
+        avg1266: false,
+        min_wage_compare: false,
+        indexation_base: false,
+        avg100_other: false,
+        alimony_base: false,
+        psp_income: false,
+        income_code: "124",
+        tax_only: true,
+        natural: true,
         esv_row: EsvRow::CivilContract,
         ..WAGE
     },
@@ -666,7 +859,7 @@ pub const STANDARD_KINDS: &[KindSeed] = &[
         unworked: true,
         name: "Середній заробіток за час вимушеного прогулу",
         method: Method::ForcedAbsence,
-        debit: Some(engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.any()),
+        debit: Some(module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.any()),
         avg100_other: false,
         min_wage_compare: false,
         indexation_base: false,
@@ -776,6 +969,7 @@ pub fn kind_data(k: &KindSeed) -> Value {
         .opt(f.natural_coefficient, k.natural.then_some(true))
         .opt(f.diia_preferential, k.diia.then_some(true))
         .opt(f.annual_exempt_limit, k.annual_exempt.then_some(true))
+        .opt(f.exempt_limit, k.exempt_limit)
         .set(f.wage_fund, k.wage_fund)
         .set(f.class8_account, k.class8)
         .opt(f.wage_fund_row, k.wage_fund_row)
@@ -797,19 +991,36 @@ pub fn predefined() -> Vec<(&'static str, &'static str)> {
 }
 
 /// The kinds added to [`STANDARD_KINDS`] after the first release: databases seeded before get them
-/// from the seeder `payroll.accrual_kinds_allowance_evening_gig_break` ([`seed_kinds`]).
-pub const ADDED_KINDS: [&str; 3] = [
+/// from the seeders `payroll.accrual_kinds_allowance_evening_gig_break`,
+/// `payroll.accrual_kind_piece_work`, `payroll.accrual_kinds_burial_aid_gift`,
+/// `payroll.accrual_kind_sales_commission`, `payroll.accrual_kind_royalty`,
+/// `payroll.accrual_kinds_insurance` and `payroll.accrual_kind_work_conditions` ([`seed_kinds`]).
+pub const ADDED_KINDS: [&str; 12] = [
     kind_codes::ALLOWANCE,
     kind_codes::EVENING,
     kind_codes::GIG_BREAK,
+    kind_codes::PIECE_WORK,
+    kind_codes::BURIAL_AID,
+    kind_codes::GIFT,
+    kind_codes::SALES_COMMISSION,
+    kind_codes::ROYALTY,
+    kind_codes::INSURANCE,
+    kind_codes::GIG_INSURANCE,
+    kind_codes::CONTRACTOR_INSURANCE,
+    kind_codes::WORK_CONDITIONS,
 ];
 
-/// Creates the standard accrual kinds the database does not have. The seeder
-/// `payroll.accrual_kinds_allowance_evening_gig_break` runs it on the databases that were seeded
-/// before [`ADDED_KINDS`] existed: the calculation finds a kind by its code.
+/// Creates the standard accrual kinds the database does not have. The seeders of [`ADDED_KINDS`]
+/// run it on the databases that were seeded before those kinds existed: the calculation finds a kind by its code.
 pub fn seed_kinds(ctx: &mut WriteCtx<'_>) -> Result<()> {
     for k in STANDARD_KINDS.iter().chain([&PER_DIEM_SEED]) {
-        engine::seeding::ensure_catalog_item(ctx, ACCRUAL_KIND, k.code, k.name, kind_data(k))?;
+        module_sdk_ledger::seeding::ensure_catalog_item(
+            ctx,
+            ACCRUAL_KIND,
+            k.code,
+            k.name,
+            kind_data(k),
+        )?;
     }
     Ok(())
 }
@@ -819,7 +1030,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
     seed_kinds(ctx)?;
     for (code, name, classifier) in SEEDED_POSITIONS {
         let data = Body::new().set(PositionData::F.classifier_code, classifier.to_string());
-        engine::seeding::ensure_catalog_item(ctx, POSITION, code, name, data.into())?;
+        module_sdk_ledger::seeding::ensure_catalog_item(ctx, POSITION, code, name, data.into())?;
     }
     Ok(())
 }

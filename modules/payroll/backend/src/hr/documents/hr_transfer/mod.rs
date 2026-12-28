@@ -3,23 +3,26 @@
 //! its additional rules are in [`validate`].
 
 pub mod print {
+    pub mod expense_note;
     pub mod transfer_order;
 }
 pub mod validate;
 
-use engine::analytics::CostAddress;
-use engine::document::Phase;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Account, AnyDocRef, DocDraft, DocInvariants, FieldSet, FieldValue as _, Kind as _, TypedRow,
 };
-use kernel::OnDate;
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::common::{
     HrEvent, OrderTerms, RECORD_ADDRESS, TermsFields, check_terms, header_employee, hr_write,
-    terms_record,
+    terms_record, zero_salary_of,
 };
 use crate::hr::model::catalogs::employee::{EMPLOYEE, EXPENSE_ACCOUNTS, Employee};
 use crate::hr::model::work_rate::WorkRate;
@@ -40,9 +43,13 @@ pub const TRANSFER_KINDS: &[(&str, &str)] = &[
     ("TEMP", "Тимчасове переведення (ст. 33, 34 КЗпП)"),
     ("CONDITIONS", "Зміна істотних умов праці (ч. 3 ст. 32 КЗпП)"),
     ("SALARY_CHANGE", "Зміна окладу або ставки"),
+    (
+        "EXPENSE_ACCOUNT",
+        "Рахунок витрат зарплати (без кадрового наказу)",
+    ),
 ];
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Кадрове переведення» (change of position, salary or rate from a date, also retroactive).
     pub HrTransfer = doc_types::TRANSFER
 );
@@ -68,7 +75,7 @@ impl DocumentType for HrTransfer {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -78,6 +85,8 @@ impl DocumentType for HrTransfer {
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
         out.notices(crate::hr::documents::hr_transfer::validate::transfer_warnings(ctx, doc)?);
+        out.notices(zero_salary_of(&doc.header)?);
+        out.notices(validate::additional_leave_warning(ctx, doc)?);
         Ok(())
     }
 
@@ -170,7 +179,7 @@ fn derived_terms(fields: Vec<FieldMeta>) -> Vec<FieldMeta> {
                 // The part «account» of the address: the item and the types of R are typed.
                 f.derived_part(
                     EXPENSE_RULE,
-                    engine::meta::ADDRESS_ACCOUNT,
+                    module_sdk_ledger::meta::ADDRESS_ACCOUNT,
                     &[from[0], from[1], TermsFields::F.division.name()],
                 )
             } else {
@@ -188,8 +197,8 @@ fn derived_terms(fields: Vec<FieldMeta>) -> Vec<FieldMeta> {
 /// order keeps the terms it was written with (ст. 9 Закону № 996-XIV) — a card corrected or an
 /// earlier order entered later does not change it.
 pub(crate) fn derive_terms_in_force(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let f = HrTransferHeader::F;
     let (Some(org), Some(id)) = (scope.org, scope.id(f.employee.name())) else {
@@ -200,7 +209,7 @@ pub(crate) fn derive_terms_in_force(
     let Some(from) = scope.header.read(f.effective_date).ok().flatten() else {
         return Ok(None);
     };
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let Some(item) = reads
         .catalog_item_opt(&id)?
         .filter(|i| i.catalog_type == EMPLOYEE)
@@ -219,10 +228,15 @@ pub(crate) fn derive_terms_in_force(
         n if n == terms.position.name() => id_value(t.position),
         n if n == f.work_schedule.name() => id_value(t.schedule),
         n if n == terms.work_rate.name() && t.rate > WorkRate::new(Decimal::ZERO) => Some(
-            engine::typed::FieldValue::write_value(&WorkRate::new(t.rate.value())),
+            module_sdk_ledger::typed::FieldValue::write_value(&WorkRate::new(t.rate.value())),
         ),
-        n if n == terms.salary.name() && t.salary.is_positive() => {
-            Some(engine::typed::FieldValue::write_value(&t.salary))
+        // Zero is a salary when an order or the card states it: the pay is by piece rates.
+        n if n == terms.salary.name()
+            && (t.salary.is_positive()
+                || tl.source_on(from).is_some()
+                || item.data.read(terms.salary)?.is_some()) =>
+        {
+            Some(module_sdk_ledger::typed::FieldValue::write_value(&t.salary))
         }
         _ => None,
     })
@@ -236,16 +250,16 @@ pub(crate) fn derive_terms_in_force(
 /// the account manual. An account the accountant chose stays (manual). An offer: a written order
 /// keeps its account when the division gets another typical one.
 pub(crate) fn derive_transfer_expense(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let chart = reads.chart()?;
     let of_division = match scope.id(TermsFields::F.division.name()) {
         // The card of the division is stored data: a damaged value is an error naming it.
         Some(id) => match reads.catalog_item_opt(&id)? {
             Some(d) => d
-                .data_draft::<engine::core_catalogs::DivisionData>()
+                .data_draft::<module_sdk_ledger::core_catalogs::DivisionData>()
                 .strict()?
                 .default_cost_account
                 .map(|a| a.code().trim().to_string()),
@@ -263,8 +277,8 @@ pub(crate) fn derive_transfer_expense(
 
 /// The wage account in force for the transferred employee on «Діє з» (without this order).
 fn in_force_account(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<String>> {
     let f = HrTransferHeader::F;
     let (Some(org), Some(id)) = (scope.org, scope.id(f.employee.name())) else {
@@ -275,7 +289,7 @@ fn in_force_account(
     let Some(from) = scope.header.read(f.effective_date).ok().flatten() else {
         return Ok(None);
     };
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let Some(item) = reads
         .catalog_item_opt(&id)?
         .filter(|i| i.catalog_type == EMPLOYEE)
@@ -309,23 +323,23 @@ fn return_record(
         "returnOfTemp": true,
     });
     if let Some(a) = t.expense_account.as_deref() {
-        let analytics =
-            engine::analytics::Analytics::of([(ExpenseItem::CODE, t.expense_item)])?.over(&t.dims);
+        let analytics = Analytics::of([(ExpenseItem::CODE, t.expense_item)])?.over(&t.dims);
         let address = CostAddress::new(Account::parse(a, chart)?, analytics);
         v[RECORD_ADDRESS] = address.write_value();
     }
     Ok(v)
 }
 
-/// The invariants of the transfer order (`engine::typed::DocInvariants`): the terms, the expense
-/// account, the employment on the date of the transfer and the rules of [`validate`]. The order is
-/// read as a draft; a malformed value is an error of its field and stops the document's own checks.
+/// The invariants of the transfer order (`module_sdk_ledger::typed::DocInvariants`): the terms, the
+/// expense account, the employment on the date of the transfer and the rules of [`validate`]. The
+/// order is read as a draft; a malformed value is an error of its field and stops the document's
+/// own checks.
 impl DocInvariants for HrTransfer {
     type Reading = DocDraft<HrTransfer>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -344,6 +358,9 @@ impl DocInvariants for HrTransfer {
                     fmt_date(from)
                 )));
             }
+            if let Some(t) = tl.terms_on(from).map(OnDate::into_value) {
+                validate::validate_expense_only(doc, t, errors);
+            }
         }
         validate::validate_transfer(ctx, doc, errors)
     }
@@ -352,16 +369,11 @@ impl DocInvariants for HrTransfer {
 /// Registers the document type and its print forms.
 pub fn register(m: &mut ModuleBuilder<'_>) {
     // The terms in force of a transfer ([`derive_terms_in_force`]).
-    m.derive_rule(
-        TERMS_IN_FORCE_RULE,
-        engine::meta::derived::offers(derive_terms_in_force),
-    );
-    m.derive_rule(
-        EXPENSE_RULE,
-        engine::meta::derived::offers(derive_transfer_expense),
-    );
+    m.derive_rule(TERMS_IN_FORCE_RULE, derived::offers(derive_terms_in_force));
+    m.derive_rule(EXPENSE_RULE, derived::offers(derive_transfer_expense));
     m.document(HrTransfer)
         .print(print::transfer_order::TransferOrder)
+        .print(print::expense_note::ExpenseAccountNote)
         .typed::<HrTransfer>()
         .invariants();
 }

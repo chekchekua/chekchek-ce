@@ -1,9 +1,9 @@
 //! The program settings of «ПДВ»: program habits that no law stands behind, each with the default
 //! the module has always used.
 
-use engine::norms::NormGroup;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 /// How many days before the date of an imported incoming tax invoice to search the supplier's
 /// purchases for the document it was drawn up on (`vat.invoices.import`). The law sets no matching
@@ -23,6 +23,6 @@ pub const IMPORT_MATCH_WINDOW_DAYS: Setting<Days> = Setting::days(
 pub const DEFS: &[SettingDef] = &[IMPORT_MATCH_WINDOW_DAYS.def()];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

@@ -1,9 +1,13 @@
 //! «Виробіток необоротних активів»: actual output (products, works, kilometres, machine hours)
 //! of assets depreciated by the production method. Register `assets.output`.
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{
+pub mod print {
+    pub mod output_note;
+}
+
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, Kind, NoFields, Ref, RegisterRecord,
     TypedRow,
 };
@@ -17,11 +21,11 @@ use crate::model::norms;
 use crate::queries::state;
 use crate::registers::OutputRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Виробіток необоротних активів».
     pub AssetOutput = "assets.output"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetOutput => header = NoFields, tables = OutputTables, totals = OutputTotals
 );
 
@@ -48,6 +52,14 @@ pub struct OutputLine {
     pub asset: Ref<FixedAsset>,
     #[field(label = "Обсяг продукції (робіт)")]
     pub qty: Qty,
+    /// The unit of the operation (ст. 9 ч. 2 Закону № 996-XIV) for the printed note; it changes no
+    /// amount.
+    #[field(
+        label = "Одиниця виміру",
+        max_length(30),
+        hint = "Тонни, кілометри, машино-години — та сама, у якій у картці задано очікуваний обсяг. Друкується в довідці, на суми не впливає"
+    )]
+    pub unit: Option<String>,
 }
 
 /// The table parts of «Виробіток необоротних активів».
@@ -79,7 +91,7 @@ impl DocumentType for AssetOutput {
         .tables_of::<OutputTables>()
     }
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let mut total = Qty::ZERO;
         for l in doc.table_draft(OutputTables::F.assets).strict()? {
             // saturate: a blank field of a draft counts as zero, as in the form and in the
@@ -127,7 +139,7 @@ impl DocumentType for AssetOutput {
                         "{} {} {}: амортизація призупинена (НП(С)БО 7 п. 29 абз. 4)",
                         card.title(),
                         crate::documents::asset_state_change::suspended_text(&s.kind),
-                        kernel::format_date_ua(s.from)
+                        module_sdk_ledger::kernel::format_date_ua(s.from)
                     ),
                 ));
             }
@@ -140,9 +152,13 @@ impl DocumentType for AssetOutput {
                     format!(
                         "{} введено в експлуатацію {}: виробіток для амортизації виробничим методом враховується з наступного дня — {} (НП(С)БО 7 п. 29 абз. 3). Вкажіть дату документа не раніше {}",
                         card.title(),
-                        kernel::format_date_ua(commissioned_on),
-                        kernel::format_date_ua(norms::production_start(commissioned_on)),
-                        kernel::format_date_ua(norms::production_start(commissioned_on))
+                        module_sdk_ledger::kernel::format_date_ua(commissioned_on),
+                        module_sdk_ledger::kernel::format_date_ua(norms::production_start(
+                            commissioned_on
+                        )),
+                        module_sdk_ledger::kernel::format_date_ua(norms::production_start(
+                            commissioned_on
+                        ))
                     ),
                 ));
             }
@@ -158,14 +174,14 @@ impl DocumentType for AssetOutput {
     }
 }
 
-/// The invariants of «Виробіток необоротних активів» (`engine::typed::DocInvariants`):
+/// The invariants of «Виробіток необоротних активів» (`module_sdk_ledger::typed::DocInvariants`):
 /// the rows of assets, a positive output.
 impl DocInvariants for AssetOutput {
     type Reading = DocDraft<AssetOutput>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -181,4 +197,9 @@ impl DocInvariants for AssetOutput {
         }
         Ok(())
     }
+}
+
+/// Registers the print form of the document.
+pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
+    m.print_form(print::output_note::OutputNote);
 }

@@ -2,16 +2,16 @@
 //! (ст. 246 ПКУ), by hazard class (п. 246.2; without a class it counts as class I, п. 246.3) or as
 //! an item paid per unit (п. 246.1). The rates are the norm `localtax.eco_waste_rates`.
 
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum};
 
 pub const WASTE_KIND: &str = "localtax.waste_kind";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Вид відходів».
     pub WasteKind = WASTE_KIND
 );
-engine::typed_catalog!(WasteKind => WasteKindData);
+module_sdk_ledger::typed_catalog!(WasteKind => WasteKindData);
 
 /// The hazard class of waste (п. 246.2 ПКУ).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

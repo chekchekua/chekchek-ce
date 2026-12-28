@@ -1,19 +1,19 @@
 //! «Вимога про повернення переплати» as a structure:
 //! the header [`RefundDemandHeader`] and its totals [`RefundDemandTotals`].
 
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTotals, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTotals, Ref};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Вимога про повернення переплати».
     pub RefundDemand = "trade.refund_demand"
 );
-engine::typed_document!(RefundDemand => header = RefundDemandHeader, totals = RefundDemandTotals);
+module_sdk_ledger::typed_document!(RefundDemand => header = RefundDemandHeader, totals = RefundDemandTotals);
 
 /// The header of «Вимога про повернення переплати»: the buyer, their contract in a foreign
 /// currency, the part of the overpayment returned in money (in the contract currency), the party's

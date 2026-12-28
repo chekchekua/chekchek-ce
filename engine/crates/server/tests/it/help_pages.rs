@@ -1,10 +1,12 @@
-//! Lints the «Можливості програми» help pages (`engine/docs/help/`): every page has valid front
-//! matter whose `id` and `order` match `index.yaml`, and the mandatory sections «Як перевірити
-//! результат» and «Обмеження…». The case runner checks a page's `clients:` against the private
+//! Lints the «Можливості програми» help pages: those of the engine (`engine/docs/help/`, listed in
+//! `index.yaml` with the `id` and the `order` of their front matter) and those the modules register
+//! from their folders (`ModuleBuilder::help_page`). Every page has a valid front matter and the
+//! mandatory sections «Як перевірити результат» and «Обмеження…». The case runner checks a page's `clients:` against the private
 //! client requirements.
 
 use std::path::PathBuf;
 
+use engine::platform::help_pages::HelpPage;
 use serde_json::Value;
 
 fn features_dir() -> PathBuf {
@@ -15,6 +17,41 @@ fn index() -> Vec<serde_yaml::Value> {
     let text = std::fs::read_to_string(features_dir().join("index.yaml")).expect("index.yaml");
     let v: serde_yaml::Value = serde_yaml::from_str(&text).expect("index.yaml is YAML");
     v["pages"].as_sequence().expect("pages").clone()
+}
+
+/// The pages the modules of the edition register.
+fn module_pages() -> Vec<HelpPage> {
+    let app = crate::app_builder().build().expect("app builds");
+    app.module_help_pages().to_vec()
+}
+
+/// The status and the mandatory sections of a page.
+fn check_page(name: &str, text: &str) -> server::help::FrontMatter {
+    let (fm, body) =
+        server::help::parse_page(text).unwrap_or_else(|e| panic!("{name}: front matter: {e}"));
+    assert!(
+        ["ready", "partial", "planned"].contains(&fm.status.as_str()),
+        "{name}: status {}",
+        fm.status
+    );
+    let headings: Vec<String> = server::help::headings(body)
+        .into_iter()
+        .filter(|h| h.level == 2)
+        .map(|h| h.text)
+        .collect();
+    assert!(
+        headings.iter().any(|h| h == "Як перевірити результат"),
+        "{name}: «## Як перевірити результат» is mandatory"
+    );
+    assert!(
+        headings.iter().any(|h| h.starts_with("Обмеження")),
+        "{name}: «## Обмеження і спрощення» is mandatory"
+    );
+    assert!(
+        !text.contains("/home/") || text.contains("/home/alice"),
+        "{name}: home path"
+    );
+    fm
 }
 
 #[test]
@@ -49,44 +86,36 @@ fn every_page_has_front_matter_and_the_mandatory_sections() {
             continue;
         }
         let text = std::fs::read_to_string(entry.path()).unwrap();
-        let (fm, body) =
-            server::help::parse_page(&text).unwrap_or_else(|e| panic!("{name}: front matter: {e}"));
+        let fm = check_page(&name, &text);
         let listed = pages
             .iter()
             .find(|p| p["file"].as_str() == Some(name.as_str()))
             .unwrap_or_else(|| panic!("{name} is not in index.yaml"));
         assert_eq!(listed["id"].as_str(), Some(fm.id.as_str()), "{name}: id");
         assert_eq!(listed["order"].as_i64(), Some(fm.order), "{name}: order");
-        assert!(
-            ["ready", "partial", "planned"].contains(&fm.status.as_str()),
-            "{name}: status {}",
-            fm.status
-        );
-        let headings: Vec<String> = server::help::headings(body)
-            .into_iter()
-            .filter(|h| h.level == 2)
-            .map(|h| h.text)
-            .collect();
-        assert!(
-            headings.iter().any(|h| h == "Як перевірити результат"),
-            "{name}: «## Як перевірити результат» is mandatory"
-        );
-        assert!(
-            headings.iter().any(|h| h.starts_with("Обмеження")),
-            "{name}: «## Обмеження і спрощення» is mandatory"
-        );
-        assert!(
-            !text.contains("/home/") || text.contains("/home/alice"),
-            "{name}: home path"
-        );
         checked += 1;
     }
     assert!(checked >= 1, "at least 19-admin.md");
+    // The front matter of a page of a module says what its registration says and an order of its
+    // own: without one the page would stand after the pages of the program.
+    let modules = module_pages();
+    for page in &modules {
+        let name = format!("{} ({})", page.slug, page.module);
+        let fm = check_page(&name, &page.markdown);
+        assert_eq!(fm.id, page.slug, "{name}: id");
+        assert_eq!(fm.title, page.title, "{name}: title");
+        assert!(fm.order > 0, "{name}: order");
+        assert!(
+            pages.iter().all(|p| p["id"].as_str() != Some(&page.slug)),
+            "{name}: index.yaml has a page with this address"
+        );
+    }
+    assert!(!modules.is_empty(), "the modules register their pages");
 }
 
 #[test]
 fn the_index_json_has_every_listed_page() {
-    let json: Value = serde_json::to_value(server::help::index()).unwrap();
+    let json: Value = serde_json::to_value(server::help::index_of(&module_pages())).unwrap();
     let ids: Vec<&str> = json
         .as_array()
         .unwrap()
@@ -105,19 +134,19 @@ fn the_index_json_has_every_listed_page() {
     assert!(orders.windows(2).all(|w| w[0] <= w[1]), "sorted by order");
 }
 
-/// `SectionMeta.help` is the `id` of a page of `index.yaml` (the client opens `/help/<help>`),
-/// not a file name.
+/// `SectionMeta.help` is the `id` of a page of the help (the client opens `/help/<help>`), not a
+/// file name.
 #[test]
 fn every_section_links_to_a_page_of_the_index() {
-    let ids: Vec<String> = index()
-        .iter()
-        .map(|p| p["id"].as_str().unwrap().to_string())
-        .collect();
     let app = crate::app_builder().build().expect("app builds");
+    let ids: Vec<String> = server::help::index_of(app.module_help_pages())
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     for s in app.sections() {
         assert!(
             ids.contains(&s.help),
-            "section «{}»: help «{}» is not an id of index.yaml",
+            "section «{}»: help «{}» is no address of the help",
             s.code,
             s.help
         );
@@ -138,7 +167,7 @@ fn the_contents_of_the_help_match_their_pin() {
          # id<TAB>title, in their order. Written by\n\
          # HELP_CONTENTS_UPDATE=1 cargo test -p server --test it -- help_pages::\n",
     );
-    for p in server::help::index() {
+    for p in server::help::index_of(&module_pages()) {
         text.push_str(&format!("{}\t{}\n", p.id, p.title));
     }
     if std::env::var_os("HELP_CONTENTS_UPDATE").is_some() {
@@ -170,4 +199,72 @@ fn the_contents_of_the_help_match_their_pin() {
 fn synonyms_are_served_as_the_file() {
     let file = std::fs::read_to_string(features_dir().join("synonyms.yaml")).ok();
     assert_eq!(server::help::synonyms(), file);
+}
+
+/// The headings by the old rule of `/help/index.json`, which did not number repeated anchors:
+/// the oracle of [`the_anchors_of_the_pages_did_not_change`].
+fn legacy_headings(body: &str) -> Vec<server::help::Heading> {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let after = trimmed.trim_start_matches('#');
+        let Ok(level) = u8::try_from(trimmed.len() - after.len()) else {
+            continue;
+        };
+        if level == 0 || level > 6 || !after.starts_with(' ') {
+            continue;
+        }
+        let raw = after.trim().trim_end_matches('#').trim();
+        let (text, anchor) = match raw.rsplit_once("{#") {
+            Some((t, a)) if a.ends_with('}') => {
+                (t.trim().to_string(), a.trim_end_matches('}').to_string())
+            }
+            _ => (raw.to_string(), server::help::anchor_of(raw)),
+        };
+        out.push(server::help::Heading {
+            level,
+            text,
+            anchor,
+        });
+    }
+    out
+}
+
+/// Every «Можливості програми» page gets the same anchors from the old rule and the current one: a
+/// repeated heading has its explicit `{#…-2}`, so no two headings of a page share an anchor, and
+/// the old rule (no numbering of repeats) gives the same anchors as the current one.
+#[test]
+fn the_anchors_of_the_pages_did_not_change() {
+    let mut texts: Vec<(String, String)> = index()
+        .iter()
+        .filter_map(|p| {
+            let file = p["file"].as_str()?;
+            let text = std::fs::read_to_string(features_dir().join(file)).ok()?;
+            Some((file.to_string(), text))
+        })
+        .collect();
+    texts.extend(module_pages().into_iter().map(|p| (p.slug, p.markdown)));
+    assert!(texts.len() > 20, "{}", texts.len());
+    for (name, text) in &texts {
+        let body = server::help::parse_page(text).map_or(text.as_str(), |(_, b)| b);
+        let legacy = legacy_headings(body);
+        let mut anchors: Vec<&str> = legacy.iter().map(|h| h.anchor.as_str()).collect();
+        anchors.sort_unstable();
+        let count = anchors.len();
+        anchors.dedup();
+        assert_eq!(
+            anchors.len(),
+            count,
+            "{name}: a repeated heading without its {{#…-2}}"
+        );
+        assert_eq!(server::help::headings(body), legacy, "{name}");
+    }
 }

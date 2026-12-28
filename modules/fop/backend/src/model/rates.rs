@@ -5,15 +5,20 @@
 //! розд. XX ПКУ). The minimum ЄСВ uses the minimum wage of the month itself (ст. 8 Закону
 //! № 2464-VI).
 
-use engine::norms::keys as norms;
-use engine::norms::keys::{Multiple, Norm, NormChoice, NormSwitch, NormVariants, NotInForce, def};
-use engine::norms::{Gather, Halt, NormOn, NormSource, gather};
-use engine::norms::{
+use module_sdk_ledger::codes::CodeEnum;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::{Percent, Rounding, Share};
+use module_sdk_ledger::norms::keys as norms;
+use module_sdk_ledger::norms::keys::{
+    Multiple, Norm, NormChoice, NormSwitch, NormVariants, NotInForce, def,
+};
+use module_sdk_ledger::norms::{Gather, Halt, NormOn, NormSource, gather};
+use module_sdk_ledger::norms::{
     NUMBER as KD, NormDef, NormGroup, NormKind::Integer as KI, NormVariant, in_group,
 };
-use engine::prelude::*;
-use kernel::Year;
-use kernel::{Percent, Rounding, Share};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::AccountingFloors;
 
 use crate::model::status::Group;
 
@@ -37,7 +42,7 @@ pub const FOP_LIMIT_AMOUNT_G1: Norm<Amount, NotInForce> = Norm::amount(
     def(
         "fop.limit_amount_g1",
         "Ліміт доходу ЄП групи 1, гривень (до 31.12.2020)",
-        engine::norms::NormKind::Amount,
+        module_sdk_ledger::norms::NormKind::Amount,
         Some(2),
     )
     .single_tax(),
@@ -63,7 +68,7 @@ pub const FOP_LIMIT_AMOUNT_G2: Norm<Amount, NotInForce> = Norm::amount(
     def(
         "fop.limit_amount_g2",
         "Ліміт доходу ЄП групи 2, гривень (до 31.12.2020)",
-        engine::norms::NormKind::Amount,
+        module_sdk_ledger::norms::NormKind::Amount,
         Some(2),
     )
     .single_tax(),
@@ -89,7 +94,7 @@ pub const FOP_LIMIT_AMOUNT_G3: Norm<Amount, NotInForce> = Norm::amount(
     def(
         "fop.limit_amount_g3",
         "Ліміт доходу ЄП групи 3, гривень (до 31.12.2020)",
-        engine::norms::NormKind::Amount,
+        module_sdk_ledger::norms::NormKind::Amount,
         Some(2),
     )
     .single_tax(),
@@ -138,7 +143,7 @@ impl NormVariants for G1RateBase {
 pub const FOP_G1_MAX_RATE_BASE: NormChoice<G1RateBase> = NormChoice::new(def(
     "fop.g1_max_rate_base",
     "База максимальної ставки ЄП групи 1 (п. 293.2 ПКУ): мінімальна заробітна плата чи прожитковий мінімум на 1 січня",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ).single_tax());
 /// Максимальна ставка ЄП 2 групи, частка МЗП (п. 293.2 ПКУ).
@@ -195,8 +200,8 @@ pub const FOP_LIMIT_PROPORTIONAL_AFTER_MARTIAL: NormSwitch = NormSwitch::new(def
 ));
 /// The income through digital platforms counts toward the income limit whether the person received it
 /// as an entrepreneur or not (п. 292.17 ПКУ, added by Закон № 4903-IX, from 01.01.2027).
-/// chekchek counts only the income of the book, so from this date the limit says what it leaves out
-/// ([`crate::queries::limit::platform_income_notice`]).
+/// The income received not as an entrepreneur is entered by its own record, outside the book
+/// ([`crate::queries::limit::platform_income`]).
 pub const FOP_PLATFORM_INCOME_IN_LIMIT: NormSwitch = NormSwitch::new(
     def(
         "fop.platform_income_in_limit",
@@ -231,14 +236,12 @@ pub const LEGAL_ENTITY_BEFORE_GROUP3: &str = "Єдиний податок юри
 /// Whether the single tax of the organization `org` on `date` is outside what the program keeps:
 /// a legal entity while [`FOP_LEGAL_ENTITY_GROUP3`] is not in force.
 pub fn legal_entity_before_group3(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<bool> {
-    Ok(
-        crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal
-            && !FOP_LEGAL_ENTITY_GROUP3.in_force(ctx, date)?,
-    )
+    Ok(crate::model::status::org_kind(ctx, org)? == OrgKind::Legal
+        && !FOP_LEGAL_ENTITY_GROUP3.in_force(ctx, date)?)
 }
 
 /// The edition of the declaration form for a legal entity that pays the single tax (наказ Мінфіну
@@ -301,7 +304,7 @@ impl NormVariants for LegalDeclarationForm {
 pub const FOP_LEGAL_DECLARATION_FORM: NormChoice<LegalDeclarationForm, NotInForce> = NormChoice::new(def(
     "fop.legal_declaration_form",
     "Редакція форми декларації платника єдиного податку — юридичної особи (наказ Мінфіну № 578) за останнім днем звітного періоду",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ).single_tax())
 .or_not_in_force();
@@ -424,32 +427,30 @@ pub const FOP_MIN_TERM_INTANGIBLE: Norm<u32, NotInForce> = min_term(
 
 /// How ЄСВ за себе of a FOP on the general system is an expense of the year: the
 /// variants of [`FOP_GENERAL_ESV_EXPENSE_BASIS`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum EsvExpenseBasis {
     /// The contribution accrued for the months of the range (the former rule).
+    #[value(code = "ACCRUED", label = "нарахований за місяці періоду")]
     Accrued,
     /// The contribution paid within the range (Порядок № 261, п. 177.2 ПКУ).
+    #[value(code = "PAID", label = "сплачений у періоді")]
     Paid,
 }
 
 impl NormVariants for EsvExpenseBasis {
     const VARIANTS: &'static [NormVariant] = &[
         NormVariant {
-            code: "ACCRUED",
+            code: <Self as CodeEnum>::CODES[0],
             label: "нарахований за місяці періоду",
         },
         NormVariant {
-            code: "PAID",
+            code: <Self as CodeEnum>::CODES[1],
             label: "сплачений у періоді",
         },
     ];
 
     fn of_code(code: &str) -> Option<Self> {
-        match code {
-            "ACCRUED" => Some(EsvExpenseBasis::Accrued),
-            "PAID" => Some(EsvExpenseBasis::Paid),
-            _ => None,
-        }
+        <Self as CodeEnum>::parse(code)
     }
 }
 
@@ -461,7 +462,7 @@ impl NormVariants for EsvExpenseBasis {
 pub const FOP_GENERAL_ESV_EXPENSE_BASIS: NormChoice<EsvExpenseBasis> = NormChoice::new(def(
     "fop.general_esv_expense_basis",
     "ЄСВ за себе ФОП на загальній системі як витрата",
-    engine::norms::NormKind::Code,
+    module_sdk_ledger::norms::NormKind::Code,
     None,
 ));
 
@@ -521,11 +522,11 @@ fn limit<S: NormSource + ?Sized>(
     match g.maybe_on(amount, year.last_day())? {
         Some(a) => Ok(a),
         None => {
-            let floors = engine::accounting::tax_profile::AccountingFloors::load(g.reads())?;
+            let floors = AccountingFloors::load(g.reads())?;
             Err(Halt::Failed(Error::validation(format!(
                 "Ліміт доходу єдиного податку за {} рік програма не визначає: рік раніше за нижню межу обліку платника єдиного податку {}",
                 year.get(),
-                kernel::format_date_ua(floors.single)
+                module_sdk_ledger::kernel::format_date_ua(floors.single)
             ))))
         }
     }
@@ -586,7 +587,7 @@ impl YearRates {
     /// The year's values. Every amount of the year is a multiple or a share of the minimum wage or
     /// the subsistence minimum on 1 January, rounded to the kopeck (the general rule for amounts,
     /// `Rounding::Kopeck`). A norm without a version on 1 January gives «Норму … не задано».
-    pub fn load(ctx: &dyn engine::BoundedReads, year: Year) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, year: Year) -> Result<Self> {
         Ok(Self::read(ctx, year)?.required()?.into_value())
     }
 
@@ -639,6 +640,30 @@ impl YearRates {
         })
     }
 
+    /// The monthly rate of the fixed group `group` by the percent of the decision of the council
+    /// (п. 293.2 ПКУ: «у відсотках … на 1 січня податкового (звітного) року»), to the kopeck.
+    pub fn monthly_rate(&self, group: Group, percent: Percent) -> Amount {
+        Self::tax(self.monthly_base(group), percent)
+    }
+
+    /// What the monthly rate of the group `group` is a percent of. The 3rd group has no monthly rate.
+    pub fn monthly_base(&self, group: Group) -> Amount {
+        match group {
+            Group::G1 => self.fixed_rate_base[0],
+            Group::G2 => self.fixed_rate_base[1],
+            Group::G3 => Amount::ZERO,
+        }
+    }
+
+    /// The maximum monthly rate of the group `group`. The 3rd group has no monthly rate.
+    pub fn max_monthly_rate(&self, group: Group) -> Amount {
+        match group {
+            Group::G1 => self.max_fixed_rate[0],
+            Group::G2 => self.max_fixed_rate[1],
+            Group::G3 => Amount::ZERO,
+        }
+    }
+
     /// The single tax of `income` at `rate`, to the kopeck.
     pub fn tax(income: Amount, rate: Percent) -> Amount {
         income.percent(rate, Rounding::Kopeck)
@@ -683,7 +708,7 @@ impl EsvRates {
         norms::ESV_MAX_BASE_MULT.code(),
     ];
 
-    pub fn load(ctx: &dyn engine::BoundedReads, period: Period) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, period: Period) -> Result<Self> {
         Ok(Self::read(ctx, period)?.required()?.into_value())
     }
 

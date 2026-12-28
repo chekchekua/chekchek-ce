@@ -9,7 +9,7 @@
 //!   print tickets.
 //! * The state of a session lives in its database: whether it is open, who ended it and why, and
 //!   when it was last active (`last_seen_at`, renewed at most every 5 min by any call except
-//!   [`crate::rpc::NOT_ACTIVITY`]). A session idle for `idleHours` by `last_seen_at` ends at the
+//!   [`crate::rpc::features::NOT_ACTIVITY`]). A session idle for `idleHours` by `last_seen_at` ends at the
 //!   next request (reason `IDLE`), whichever process serves it; the session lists («Хто працює»,
 //!   `OTHER_SESSIONS`) are read from `sys_core_auth_sessions` too.
 //! * Failed logins are limited:
@@ -993,7 +993,7 @@ impl AuthService {
     }
 
     /// The session of a token whose database is open in `conn`. Ended or idle sessions give 1007.
-    /// `activity` marks the call as user activity (it is not one of [`crate::rpc::NOT_ACTIVITY`]),
+    /// `activity` marks the call as user activity (it is not one of [`crate::rpc::features::NOT_ACTIVITY`]),
     /// which renews `last_seen_at`.
     pub fn resolve(
         &self,

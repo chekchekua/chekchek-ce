@@ -8,7 +8,7 @@ pub mod print {
     pub mod invoice;
 }
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::codes::CUSTOMER_INVOICE;
 use super::common::{GOODS, SERVICES, recalc_tables};
@@ -38,15 +38,19 @@ impl DocumentType for CustomerInvoiceType {
             .totals_of::<TradeTotals>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        // The account the buyer pays to is derived (`engine::cash::receiving`).
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
+        // The account the buyer pays to is derived (`module_sdk_ledger::cash::receiving`).
         recalc_tables(ctx, doc, &[GOODS, SERVICES])
     }
 
     /// Shows the contract's «Оплатити до» under the blank field.
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {

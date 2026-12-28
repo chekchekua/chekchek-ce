@@ -69,11 +69,13 @@ final class BannerStop extends ErrorStop {
 
 /// The error locations of a failed call, in form order. First come the fields
 /// and cells that show their messages, as [ValidationErrors.inOrder] gives
-/// them, each location once. Then the banner, if it lists a message that no
-/// field or cell shows. Then the locations of such messages that the form still
-/// has, such as the table part of «Додайте хоча б один товар»: the message is
-/// in the banner, so the banner comes first and the next step puts the keyboard
-/// into the table.
+/// them, each location once. The table part of «Додайте хоча б один товар» is
+/// among them, although the message is in the banner: a screen reader announces
+/// the banner as it appears, and the next key of the user is Ins. On a phone
+/// ([ErrorStops.of] with `tablesFirst: false`) the banner may be scrolled out
+/// of sight, so it comes first there. Then the banner, if it lists a message
+/// that no field or cell shows. Then the locations of such messages that the
+/// form still has.
 class ErrorStops {
   const ErrorStops._(this.stops, this.count);
 
@@ -81,11 +83,12 @@ class ErrorStops {
   /// that have a place in the order, but no field or cell of the form shows
   /// them (a row of a matrix no cell shows); they go to the banner. An error
   /// without a single field message (a rejection, a rule of the whole document)
-  /// yields the banner alone.
+  /// yields the banner alone. [tablesFirst] is `false` on a phone.
   factory ErrorStops.of(
     ValidationErrors errors,
     FormOrder order, {
     Iterable<ValidationError> unshown = const [],
+    bool tablesFirst = true,
   }) {
     final hidden = unshown.toSet();
     final shown = <ErrorStop>[];
@@ -94,6 +97,12 @@ class ErrorStops {
     for (final e in errors.inOrder(order)) {
       final stop = stopOf(e, order);
       if (order.contains(e) && !hidden.contains(e) && stop != null) {
+        shown.add(stop);
+      } else if (tablesFirst &&
+          !hidden.contains(e) &&
+          stop is CellStop &&
+          stop.row == null) {
+        banner = true;
         shown.add(stop);
       } else {
         banner = true;

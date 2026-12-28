@@ -1,12 +1,13 @@
 //! `fuel.norm.calculate`: the norm of a trip by the order in force on the date (the panel «Розрахунок
 //! норми» of the waybill form), by the formulas of the МР ([`crate::domain::norms`]).
 
-use engine::notice::{Notice, Notices};
-use engine::prelude::*;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use kernel::{Hours, Percent};
+use module_sdk_ledger::kernel::{Hours, Percent};
 
 use crate::domain::coefficients::CoefficientCode;
 use crate::domain::norms::{self, Km, NormInput, PerHundredKm, Segment, SegmentKind, Tkm};
@@ -71,7 +72,7 @@ pub struct NormCalcResult {
 /// the segments and the hours of the equipment and of the heater.
 #[derive(Debug, Clone)]
 pub struct NormCalcRequest {
-    pub vehicle: engine::typed::Ref<engine::core_catalogs::Vehicle>,
+    pub vehicle: module_sdk_ledger::typed::Ref<module_sdk_ledger::core_catalogs::Vehicle>,
     pub date: Date,
     pub routes: Vec<RouteInput>,
     pub equipment_hours: Option<Hours>,
@@ -81,7 +82,7 @@ pub struct NormCalcRequest {
 
 /// The norm of a trip of the organization `org` by the order in force on its date.
 pub fn norm_calc(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     org: &Id,
     req: &NormCalcRequest,
 ) -> Result<NormCalcResult> {

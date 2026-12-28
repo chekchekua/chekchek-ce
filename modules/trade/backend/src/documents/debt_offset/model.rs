@@ -5,22 +5,22 @@
 //! (it owes us, 361) and the supplier by `supplierContract` (we owe it, 631). The counterparty is
 //! the deal party of both and has no separate role.
 
-use engine::kinds::{Contract, Counterparty};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTotals, FieldEnum, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTotals, FieldEnum, Ref};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Взаємозалік заборгованостей».
     pub DebtOffset = "trade.debt_offset"
 );
-engine::typed_document!(DebtOffset => header = DebtOffsetHeader, totals = DebtOffsetTotals);
+module_sdk_ledger::typed_document!(DebtOffset => header = DebtOffsetHeader, totals = DebtOffsetTotals);
 
-/// The header of «Взаємозалік заборгованостей». Both contracts are in hryvnias (`validate`), so
-/// the amount is a hryvnia amount.
+/// The header of «Взаємозалік заборгованостей». Both contracts are in one currency (`validate`), and
+/// the amount is in it.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct DebtOffsetHeader {
     #[field(label = "Контрагент", party(settles))]
@@ -39,7 +39,10 @@ pub struct DebtOffsetHeader {
         hint = "Договір, за яким ми винні контрагенту (рахунок 631)"
     )]
     pub supplier_contract: Ref<Contract>,
-    #[field(label = "Сума заліку")]
+    #[field(
+        label = "Сума заліку",
+        hint = "У валюті договорів: обидва договори мають бути в одній валюті"
+    )]
     pub amount: Amount,
     /// How the offset is made (ЦКУ ст. 601 ч. 2): a bilateral act (blank) or a notice of one party,
     /// in which case only the claims that have fallen due are offset (ч. 1).

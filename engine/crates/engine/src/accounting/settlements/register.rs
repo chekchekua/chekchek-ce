@@ -15,7 +15,7 @@ use crate::accounting::invariants::{LEDGER_NORM, LEDGER_REDACTION, SINCE};
 use crate::accounting::policy::PolicyReadExt;
 use crate::accounts::Chart;
 use crate::ctx::ReadCtx;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::fields::Fields;
 use crate::kinds::{Contract, Counterparty};
 use crate::platform::integrity::SideCur;
@@ -237,7 +237,7 @@ impl SideRules for SettlementSide {
                 SideCur::Unknown | SideCur::Difference => CurAmount::zero(currency),
                 SideCur::Given(c) if c.currency() == currency => c.abs(),
                 SideCur::Given(c) => {
-                    return Err(crate::error::Error::validation(format!(
+                    return Err(Error::validation(format!(
                         "Сума у валюті {} не відповідає валюті договору {currency}",
                         c.currency()
                     )));
@@ -299,7 +299,9 @@ const FX_DIFFERENCE_ACCOUNTS: &[&str] = &[
 /// * under a foreign-currency contract the side has its amount in the currency: its absence is an
 ///   error in «Введення залишків» (the other side there is 00, never an exchange difference) and a
 ///   warning in «Ручна операція» unless the other side is an exchange difference (714, 945, 744,
-///   974).
+///   974);
+/// * a row of «Ручна операція» on a currency account (362, 632) under such a contract names its
+///   currency, an exchange difference too: without it the entry has no currency at all.
 ///
 /// «Інша операція» of the money documents takes the currency of its holder and is checked by its
 /// module.
@@ -354,7 +356,20 @@ fn currency_problems(
                 .iter()
                 .any(|a| input.chart.is_under(o, a))
     });
-    if input.place == Place::Opening {
+    if input.place == Place::Manual && input.account.currency && input.currency.is_none() {
+        out.push(SideProblem::error(
+            "currency",
+            format!(
+                "договір «{}» — у валюті {code}: {}",
+                item.name,
+                if fx {
+                    "заповніть поле «Валюта», а «Суму у валюті» лишіть порожньою — курсова різниця змінює лише гривневу оцінку розрахунків"
+                } else {
+                    "заповніть поля «Валюта» і «Сума у валюті»"
+                }
+            ),
+        ));
+    } else if input.place == Place::Opening {
         out.push(SideProblem::error(
             "curAmount",
             format!(
@@ -401,10 +416,8 @@ pub fn default_contract(
     ctx: &dyn engine::posting::BoundedReads,
     org: &Id,
     counterparty: crate::typed::Ref<crate::kinds::Counterparty>,
-    party: &str,
+    side: Side,
 ) -> Result<Option<Id>> {
-    // saturate: a party that does not parse is a supplier (the side of a credit account)
-    let side = Side::parse(party).unwrap_or(Side::Supplier);
     Ok(super::main_contract::find(ctx, org, counterparty, side)?.map(|c| c.id))
 }
 
@@ -424,8 +437,11 @@ pub fn fill_contract(
     else {
         return Ok(false);
     };
-    // saturate: a mirror without the side is of the suppliers
-    let party = ms.when("side").unwrap_or("SUPPLIER");
+    let side = ms.when("side").and_then(Side::parse).ok_or_else(|| {
+        Error::internal(format!(
+            "дзеркало регістру «{REGISTER}» для рахунку {account} не називає сторони розрахунків"
+        ))
+    })?;
     let (Some(cp_pos), Some(c_pos)) = (
         acc.subconto_index(Counterparty::CODE),
         acc.subconto_index(Contract::CODE),
@@ -439,7 +455,7 @@ pub fn fill_contract(
     let Some(cp) = crate::stored_id(subs[cp_pos].as_deref(), what)? else {
         return Ok(false);
     };
-    match default_contract(ctx, org, crate::typed::Ref::new(cp), party)? {
+    match default_contract(ctx, org, crate::typed::Ref::new(cp), side)? {
         Some(c) => {
             subs[c_pos] = Some(c.to_string());
             Ok(true)

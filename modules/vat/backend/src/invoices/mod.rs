@@ -16,7 +16,7 @@ pub mod regforms;
 pub mod registers;
 pub mod reports;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the documents (with their print forms), reports and DPS forms of the area.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

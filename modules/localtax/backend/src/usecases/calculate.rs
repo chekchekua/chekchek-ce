@@ -2,15 +2,15 @@
 //! property tax and the transport tax by object without entries, as the lines of the returns, the
 //! months and the quarters.
 
-use engine::access::Perm;
-use engine::notice::Notices;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::notice::Notices;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::typed::Ref;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::catalogs::TerritorialCommunity;
 use crate::model::objects::LandKind;
@@ -19,7 +19,7 @@ use crate::queries::land::land_rows;
 use crate::queries::property::property_rows;
 use crate::queries::transport::transport_rows;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CalculateInput {
         org: ["required", "uuid"],
@@ -32,7 +32,7 @@ engine::input! {
 
 /// The taxes the method calculates (`kind`; all three without it): the two kinds of the land
 /// payment ([`LandKind`]), the property tax and the transport tax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum CalcKind {
     #[value(code = LandKind::Tax.code(), label = LandKind::Tax.label())]
     LandTax,
@@ -73,7 +73,7 @@ pub struct CalcRow {
     /// НГО of a unit of area of the year (land).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Decimal>")]
-    pub ngo: Option<kernel::Exact>,
+    pub ngo: Option<module_sdk_ledger::kernel::Exact>,
     /// `index`, `extract`, `arable`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ngo_source: Option<String>,
@@ -166,15 +166,19 @@ impl Query for Calculate {
     ];
     /// An unknown organization or community; a norm of the legislation not set on the date.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CalculateInput;
     type Output = CalcOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: CalculateInput, ctx: &engine::ReadCtx<'_>) -> Result<CalcOutput> {
+    fn execute(
+        &self,
+        input: CalculateInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<CalcOutput> {
         super::require_org(ctx, &input.org)?;
         let year = super::year(input.year)?;
         let community = input.community.map(|c| Ref::new(*c));

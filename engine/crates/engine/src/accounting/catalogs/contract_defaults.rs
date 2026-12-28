@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | `kind` | the terms the modules contribute ([`ContractTermSources`]: «Вид фінансового договору») | the side of the terms; «З покупцем» if there is none |
 //! | `currency` | the counterparty | the hryvnia for a resident; for a nonresident, «Валюта розрахунків» from its card (blank: none); the hryvnia for the main contract |
-//! | `vatMode` | the counterparty, the kind | «Без ПДВ» for a nonresident supplier; none for a nonresident buyer of a VAT payer (the accountant chooses); none for the main contract (the prices follow the document); else «Ціни включають ПДВ» |
+//! | `vatMode` | the counterparty, the kind | «Без ПДВ» for a nonresident supplier; none for a nonresident buyer of a VAT payer (the accountant chooses), «Без ПДВ» for one of an organization that is not a payer; none for the main contract (the prices follow the document); else «Ціни включають ПДВ» |
 //! | `activity` | the terms the modules contribute | the activity of the terms; «Операційна» if there is none |
 //! | import flag (mod-trade) | the counterparty, the kind | set for a contract with a nonresident supplier |
 //!
@@ -42,7 +42,8 @@ pub const RULE_VAT_MODE: &str = "contract.vatMode";
 pub const RULE_ACTIVITY: &str = "contract.activity";
 /// The rule of the trade module's flag «Імпорт: аванс під граничним строком» (`importGoods`): a
 /// contract with a nonresident supplier is an import, and its advance falls under the limit term of
-/// the settlements (Закон № 2473-VIII ст. 13 (unverified); Постанова НБУ № 18 п. 14-2).
+/// the settlements (Закон № 2473-VIII ст. 13; Постанова НБУ № 18 п. 14-2). Any other contract has
+/// no value: a stored «no» is always the choice of the accountant.
 pub const RULE_IMPORT_DEADLINE: &str = "contract.importDeadline";
 
 /// What a module says about a contract based on the fields it adds to the card (such as «Вид
@@ -197,10 +198,12 @@ pub fn contract_defaults(r: &dyn PostingReads, b: &ContractBasis<'_>) -> Result<
         // Ukrainian VAT: on goods the tax is paid at customs (п. 187.8), and on services the
         // recipient charges it (п. 208.2).
         Some(ContractVatMode::None)
-    } else if nonresident && side == Some(Side::Customer) && buyer_mode_chosen(r, b)? {
+    } else if nonresident && side == Some(Side::Customer) {
         // Whether the mode is «Експорт» or an ordinary one depends on whether the goods are
-        // exported, which the buyer's residence does not tell, so the accountant chooses.
-        None
+        // exported, which the buyer's residence does not tell, so the accountant of a VAT payer
+        // chooses. An organization that is not a payer charges no VAT and has no export at 0 %
+        // (п. 180.1, 195.1 ПКУ).
+        (!buyer_mode_chosen(r, b)?).then_some(ContractVatMode::None)
     } else {
         Some(ContractVatMode::Included)
     };
@@ -298,7 +301,7 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
         crate::meta::derived::or_gone(
             |ctx: &crate::ctx::ReadCtx<'_>, scope: &crate::meta::derived::DeriveScope<'_>| {
                 let d = contract_defaults(ctx, &basis(scope, card_side(scope)))?;
-                Ok(Some(Value::Bool(d.import_deadline)))
+                Ok(d.import_deadline.then_some(Value::Bool(true)))
             },
         ),
     );

@@ -4,7 +4,9 @@
 //! | Option | Values | Default | Basis |
 //! |---|---|---|---|
 //! | `cashFlowMethod` | `direct` / `indirect` | `direct` | НП(С)БО 1 (форма № 3 / № 3-н) |
-//! | `elementsExclude` | sub-accounts of 94 left out of the elements | `["943"]` (the core's list `engine::costs::element::BYPASS_ACCOUNTS`) | МР № 433 п. 3.37 (собівартість реалізованих запасів у розділі III не наводиться) |
+//! | `elementsExclude` | sub-accounts of 94 left out of the elements | `["943"]` (the core's list
+//! `module_sdk_ledger::costs::element::BYPASS_ACCOUNTS`) | МР № 433 п. 3.37 (собівартість
+//! реалізованих запасів у розділі III не наводиться) |
 //! | `editionOverride` | `{form: edition}` | — | — |
 //!
 //! The interest paid is not an option («окремий вибір в наказі про облікову політику не
@@ -25,14 +27,15 @@
 
 use std::collections::BTreeMap;
 
-use engine::AccountingPolicy;
-use engine::Visibility;
-use engine::app::{Policy, PolicyEntry};
-use engine::meta::FieldKind;
-use engine::policy::PolicySection;
-use engine::prelude::{FieldMeta, ModuleBuilder, PolicyOrderSection};
-use engine::typed::{Account, DocFields, FieldEnum, FieldSet, FieldValue};
-use engine::{Error, Result};
+use module_sdk_ledger::AccountingPolicy;
+use module_sdk_ledger::Visibility;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::costs::element;
+use module_sdk_ledger::meta::FieldKind;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::{FieldMeta, ModuleBuilder, PolicyOrderSection};
+use module_sdk_ledger::typed::{Account, DocFields, FieldEnum, FieldSet, FieldValue};
+use module_sdk_ledger::{Error, Result};
 use serde_json::{Map, Value, json};
 
 /// Section 14 «Фінансова звітність» of the order on the accounting policy (a new section takes a
@@ -75,7 +78,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // НП(С)БО 1 розд. II п. 4, додаток 3: the additional articles 3360 and 3585 (redaction of
         // 23.12.2025); the division by the use of the loan follows МР № 433 п. 4.7.11, 4.33
         // (recommendations, not a norm).
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "НП(С)БО 1 «Загальні вимоги до фінансової звітності»",
             "розд. II п. 4, додаток 3",
             2025,
@@ -91,7 +94,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             3,
             "expenseElementsMethod",
             ELEMENTS_CLAUSE,
-            Some(engine::Basis::verified(
+            Some(module_sdk_ledger::Basis::verified(
                 "НП(С)БО 16 «Витрати»",
                 "п. 21",
                 2020,
@@ -122,7 +125,9 @@ pub fn clauses(_group: Option<&str>, meta: FieldMeta) -> PolicyEntry {
     if name == f.cash_flow_method.name() {
         return meta
             .clause(1)
-            .applies(Visibility::flag(engine::ProfileFlag::FullStatements))
+            .applies(Visibility::flag(
+                module_sdk_ledger::ProfileFlag::FullStatements,
+            ))
             .norm_verified(
                 "НП(С)БО 1 «Загальні вимоги до фінансової звітності»",
                 "розд. II п. 9",
@@ -141,7 +146,8 @@ pub fn clauses(_group: Option<&str>, meta: FieldMeta) -> PolicyEntry {
         return meta.into();
     };
     let meta = if name == f.elements_exclude.name() {
-        // The default is the list of the core (`engine::costs::element::BYPASS_ACCOUNTS`).
+        // The default is the list of the core
+        // (`module_sdk_ledger::costs::element::BYPASS_ACCOUNTS`).
         let hint = format!(
             "Собівартість реалізованих запасів у розділі III не наводиться (МР № 433 п. 3.37); не задано — {}",
             default_elements_exclude().join(", ")
@@ -183,7 +189,10 @@ fn edition_override(mut meta: FieldMeta) -> FieldMeta {
                     let from = if n == 0 {
                         String::new()
                     } else {
-                        format!(" (з {})", kernel::format_date_ua(e.valid_from))
+                        format!(
+                            " (з {})",
+                            module_sdk_ledger::kernel::format_date_ua(e.valid_from)
+                        )
                     };
                     (
                         e.edition.clone(),
@@ -353,7 +362,7 @@ pub struct StatementsPolicy {
     /// bypasses class 8); `[]` (read as `None`) puts every sub-account in the elements.
     #[field(
         label = "Субрахунки 94, яких немає в елементах операційних витрат",
-        default_value(json!(engine::costs::element::BYPASS_ACCOUNTS))
+        default_value(json!(module_sdk_ledger::costs::element::BYPASS_ACCOUNTS))
     )]
     #[option(org_setting)]
     pub elements_exclude: Option<Vec<Account>>,
@@ -367,7 +376,7 @@ pub struct StatementsPolicy {
 
 /// The default of `elementsExclude`: the accounts that bypass class 8 (`943`).
 pub fn default_elements_exclude() -> Vec<String> {
-    engine::costs::element::BYPASS_ACCOUNTS
+    element::BYPASS_ACCOUNTS
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -394,7 +403,7 @@ impl StatementsPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     use serde_json::json;
 
     fn policy(section: Value) -> AccountingPolicy {
@@ -412,7 +421,7 @@ mod tests {
         assert_eq!(uses.len(), StatementsPolicy::field_metas().len());
         let internal: Vec<String> = uses
             .iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Internal { .. }))
+            .filter(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Internal { .. }))
             .map(|(f, _)| f.name.clone())
             .collect();
         assert_eq!(internal, ["expenseElementsMethod"]);
@@ -448,7 +457,10 @@ mod tests {
             .collect();
         assert_eq!(values, ["2026.1", "2027.1"]);
         assert!(by("elementsExclude").multiple);
-        assert_eq!(by("elementsExclude").kind, engine::meta::FieldKind::Account);
+        assert_eq!(
+            by("elementsExclude").kind,
+            module_sdk_ledger::meta::FieldKind::Account
+        );
     }
 
     #[test]

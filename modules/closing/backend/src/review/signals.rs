@@ -1,7 +1,7 @@
 //! The «Потребує уваги» signals of «Закриття»: the closing state of the months as the screen
 //! «Закриття місяця і року» and «Робочий стіл» show it. They use the same function
-//! (`engine::closing::status`, the state of `closing.month.list`), never a separate count. The
-//! three signals of one call read the months once (the memo of the call, [`months`]).
+//! (`module_sdk_ledger::closing::status`, the state of `closing.month.list`), never a separate
+//! count. The signals of one call read the months once (the memo of the call, [`months`]).
 //!
 //! * **«Незакриті місяці»**: the months from the start of accounting to the month before today
 //!   whose state is «Відкрито» (`OPEN`), including those with a failed attempt. The month that has
@@ -14,6 +14,9 @@
 //!   «Перевірка обліку».
 //! * **«Закриття з помилкою»**: open months whose last closing attempt failed on a step (`failed`).
 //!   The step's error stands in the way of the closing, so this is an error.
+//! * **«Закрито за попереднім розрахунком»**: closed months an update of the program left as they
+//!   were (`left`), until the accountant closes them again or leaves them as they are
+//!   (`closing.month.keep`). They hold nothing up, so this is a warning.
 //!
 //! The months begin at the start of accounting (the organization's `accountingStartDate` or the day
 //! after the opening balances). Without one they begin with the first closed month, or else with
@@ -21,13 +24,14 @@
 
 use std::rc::Rc;
 
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::closing::{MonthState, MonthStatus, sections::MONTH_PROCESSOR};
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::closing::{MonthState, MonthStatus, sections::MONTH_PROCESSOR};
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target::{self, Screen};
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
 
 /// The code of «Незакриті місяці».
 pub const UNCLOSED: &str = "closing.unclosed_months";
@@ -35,6 +39,8 @@ pub const UNCLOSED: &str = "closing.unclosed_months";
 pub const NEEDS_RECLOSE: &str = "closing.months_need_reclose";
 /// The code of «Закриття з помилкою».
 pub const FAILED: &str = "closing.failed_closings";
+/// The code of «Закрито за попереднім розрахунком».
+pub const LEFT: &str = "closing.months_left";
 
 /// Who sees them: the state of the months is `VIEW` of «Закриття місяця і року» (`closing_view`),
 /// as `closing.month.list`.
@@ -43,8 +49,8 @@ const SUBJECTS: &[Perm] = &[Perm::processor(MONTH_PROCESSOR, ProcAction::View)];
 /// How many months a text names one by one; above that it gives the count and the oldest month.
 const NAMED: usize = 3;
 
-/// Returns the months from the start of accounting to the month before `today`, in order, with
-/// their closing state. They are read once per `review.signal.list` call and shared by the three
+/// Returns the months from the start of accounting to the current month or the last closed one, in
+/// order, with their closing state. They are read once per `review.signal.list` call and shared by the
 /// signals.
 fn months(ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<Rc<Vec<MonthState>>> {
     let key = format!("{UNCLOSED}:{}:{}", scope.org, scope.today);
@@ -58,20 +64,28 @@ fn months(ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<Rc<Vec<MonthState>
 }
 
 /// Reads [`months`] from the database: the state that `closing.month.list` gives for every month of
-/// the range.
+/// the range. The current month and the closed months after it are in the range: a document of a
+/// closed month makes them «потребує перезакриття» whatever the date of the work is.
 fn read_months(ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<Vec<MonthState>> {
     let read = ctx.read();
-    let last = Period::of(scope.today).prev();
-    let first = match engine::closing::accounting_start(&read, &scope.org)? {
+    let current = Period::of(scope.today);
+    let closed = module_sdk_ledger::closing::recorded_closed_months(&read, &scope.org)?;
+    let first = match module_sdk_ledger::closing::accounting_start(&read, &scope.org)? {
         Some(start) => Period::of(start),
-        None => engine::closing::recorded_closed_months(&read, &scope.org)?
-            .into_iter()
+        None => closed
+            .iter()
             .min()
-            .unwrap_or_else(|| Period::of(scope.today).year_start()),
+            .copied()
+            .unwrap_or_else(|| current.year_start()),
     };
+    let last = match closed.iter().max() {
+        Some(closed) => current.max(*closed),
+        None => current,
+    };
+
     // Reads the months of all years in one pass: the closings, their verdicts and the ledger are
     // read once, not once a year (the doubling of `read_budget`).
-    engine::closing::states_of(&read, &scope.org, first, last)
+    module_sdk_ledger::closing::states_of(&read, &scope.org, first, last)
 }
 
 /// The months named in a text: «лютий 2026, березень 2026», or the count and the oldest.
@@ -81,35 +95,32 @@ fn named(months: &[&MonthState], what: &str) -> String {
         None => String::new(),
         Some(oldest) if labels.len() > NAMED => format!(
             "{what} {}, найдавніший — {oldest}",
-            kernel::words::counted(labels.len(), ["місяць", "місяці", "місяців"])
+            words::counted(labels.len(), ["місяць", "місяці", "місяців"])
         ),
         Some(_) => format!("{what}: {}", labels.join(", ")),
     }
 }
 
 /// The closing on the first of `months`.
-fn target(months: &[&MonthState]) -> Target {
-    Target::Closing {
-        period: months.first().map(|m| m.period),
-        year: None,
-    }
+fn screen(months: &[&MonthState]) -> Screen {
+    target::closing(months.first().map(|m| m.period))
 }
 
 /// Builds the value of a signal over the months `chosen` with the severity `severity`.
 fn value(chosen: &[&MonthState], text: String, severity: Severity) -> Result<SignalValue> {
     let count = u32::try_from(chosen.len()).map_err(Error::internal)?;
-    let mut v = SignalValue::new(count, text, severity, target(chosen));
+    let mut v = SignalValue::new(count, text, severity, screen(chosen));
     if let Some(m) = chosen.first() {
         v = v.date(m.period.first_day());
     }
     Ok(v)
 }
 
-/// Metadata of the three signals: they appear in «Закриття» (after the core's «Непроведені
+/// Metadata of the signals: they appear in «Закриття» (after the core's «Непроведені
 /// документи» at 10), are evaluated as of today and are light, so every refresh counts them too. In
 /// the steady state the state of a closed month is its stored verdict, which takes one comparison
 /// of the change counters. A refresh that has to compute one escalates to a computation
-/// (`ReadClass::Escalating` of `cost: LIGHT`, `engine::verdict::escalation`).
+/// (`ReadClass::Escalating` of `cost: LIGHT`, `module_sdk_ledger::verdict::escalation`).
 fn meta(code: &str, label: &str, explain: &str, order: u32) -> SignalMeta {
     SignalMeta::new(code, label, explain, SUBJECTS)
         .place(Section::Closing, order)
@@ -136,7 +147,7 @@ impl SignalSource for Unclosed {
         let months = months(ctx, scope)?;
         let open: Vec<&MonthState> = months
             .iter()
-            .filter(|m| m.status == MonthStatus::Open)
+            .filter(|m| m.status == MonthStatus::Open && m.period < Period::of(scope.today))
             .collect();
         let previous = Period::of(scope.today).prev();
         let severity = if open.iter().any(|m| m.period < previous) {
@@ -167,7 +178,9 @@ impl SignalSource for NeedsReclose {
         let months = months(ctx, scope)?;
         let stale: Vec<&MonthState> = months
             .iter()
-            .filter(|m| m.status == MonthStatus::NeedsReclose)
+            // A month the program still checks after its update, or leaves as it was closed, asks
+            // nothing of the accountant.
+            .filter(|m| m.status == MonthStatus::NeedsReclose && !m.checking && !m.left)
             .collect();
         value(
             &stale,
@@ -205,10 +218,37 @@ impl SignalSource for Failed {
     }
 }
 
+/// «Закрито за попереднім розрахунком» (Зк-4).
+struct Left;
+
+impl SignalSource for Left {
+    fn meta(&self) -> SignalMeta {
+        meta(
+            LEFT,
+            "Закрито за попереднім розрахунком",
+            "Закриті місяці, які після оновлення програми закрилися б інакше: проводки й подана \
+             звітність ті самі, причину й різницю сум показує «Закриття місяця і року». Лишіть \
+             місяць як є або перезакрийте його — і нагадування зникне",
+            45,
+        )
+    }
+
+    fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
+        let months = months(ctx, scope)?;
+        let left: Vec<&MonthState> = months.iter().filter(|m| m.left && !m.kept).collect();
+        value(
+            &left,
+            named(&left, "Закрито за попереднім розрахунком"),
+            Severity::Warning,
+        )
+    }
+}
+
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.signals(Unclosed);
     m.signals(NeedsReclose);
     m.signals(Failed);
+    m.signals(Left);
 }
 
 #[cfg(test)]
@@ -226,6 +266,10 @@ mod tests {
             failed: false,
             can_close: false,
             can_reopen: false,
+            checking: false,
+            left: false,
+            kept: false,
+            held_back: None,
             available_actions: Vec::new(),
             close_notice: None,
             note: None,

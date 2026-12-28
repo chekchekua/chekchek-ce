@@ -184,6 +184,7 @@ async fn rpc_single_batch_and_notification() {
             "localtax",
             "fuel",
             "consignment",
+            "excise",
             "statements",
             "closing",
             "demo",

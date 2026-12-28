@@ -48,11 +48,16 @@ extension _BasedOnFlow on _DocumentFormPageState {
     final source = e.doc!;
     final Document draft;
     try {
-      final date = await _basedOnDate(source, option.type);
+      final workDate = await _workDate(source.org);
       if (!mounted) return;
       draft = await ref
           .read(apiProvider)
-          .docNew(option.type, source.org, basedOn: source.id, date: date);
+          .docNew(
+            option.type,
+            source.org,
+            basedOn: source.id,
+            workDate: workDate,
+          );
     } on Object catch (error) {
       if (mounted) await _showBasedOnError(option, error);
       return;
@@ -72,33 +77,6 @@ extension _BasedOnFlow on _DocumentFormPageState {
             if (mounted && identical(_editor, e)) unawaited(e.refreshStates());
           }),
     );
-  }
-
-  /// The date of a document of [type] entered «на підставі» [source]
-  /// ([basedOnDraftDate]). A type dated by its base document
-  /// ([DocumentTypeMeta.datedByBase]) starts from the date of that document.
-  Future<String?> _basedOnDate(Document source, String type) async {
-    final draft = _datedByBase(type)
-        ? DraftDate(source.date)
-        : await _draftDate(source.org);
-    // A form that is gone reads nothing more; its caller checks this too.
-    if (!mounted) return null;
-    String? lock;
-    try {
-      lock = await ref.read(lockDateProvider(source.org).future);
-    } on Object {
-      lock = null;
-    }
-    return basedOnDraftDate(draft.date, source.date, lock);
-  }
-
-  bool _datedByBase(String code) {
-    for (final t
-        in ref.read(documentTypesProvider).value ??
-            const <DocumentTypeMeta>[]) {
-      if (t.code == code) return t.datedByBase;
-    }
-    return false;
   }
 
   String _typeLabel(String code) {

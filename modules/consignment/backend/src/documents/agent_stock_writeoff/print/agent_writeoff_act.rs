@@ -4,9 +4,9 @@
 //! cost, the amount the counterparty is to compensate (ЦКУ ст. 1021 for a commission agent;
 //! ст. 840, 841 for a processor) and the signatures of both sides (ст. 9 Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::agent_stock_writeoff::{AgentStockWriteoffHeader, AgentStockWriteoffTables};
 use crate::documents::codes::AgentStockWriteoff;

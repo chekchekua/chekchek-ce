@@ -1,6 +1,6 @@
 //! The liabilities of п. 199.1 ПКУ as a part of the initial cost of non-current assets (НП(С)БО 7
 //! п. 8 — «суми непрямих податків у зв'язку з придбанням (створенням) основних засобів (якщо вони не
-//! відшкодовуються підприємству)»; `engine::ports::AssetTaxCost`).
+//! відшкодовуються підприємству)»; `module_sdk_ledger::ports::AssetTaxCost`).
 //!
 //! | the assets of the purchase | where from |
 //! |---|---|
@@ -13,12 +13,12 @@
 //! unverified). While no row names the asset, the liabilities are Дт 949, and
 //! [`warn_of_unnamed_asset`] gives the entry that transfers them.
 
-use engine::acc;
-use engine::notice::Notice;
-use engine::ports::{AcquiredAsset, AssetTaxCost, CapitalizedTax, TaxPart};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use engine::vat::VatRate;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{AcquiredAsset, AssetTaxCost, CapitalizedTax, TaxPart};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
+use module_sdk_ledger::vat::VatRate;
 
 use super::{liability_of, taxable_share, usage_of};
 use crate::domain::rows::sums_by_rate;
@@ -29,7 +29,11 @@ use crate::model::rates::money;
 use crate::rules::VatNotice;
 
 /// `(asset, amount, where it joins the cost)`.
-pub(super) type Parts = Vec<(Ref<engine::assets::FixedAsset>, Amount, CapitalizedTax)>;
+pub(super) type Parts = Vec<(
+    Ref<module_sdk_ledger::assets::FixedAsset>,
+    Amount,
+    CapitalizedTax,
+)>;
 
 /// The assets the rows of a registration name.
 fn named_assets(doc: &Document) -> Result<Vec<AcquiredAsset>> {

@@ -5,16 +5,21 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::cash::CashRecord;
-use engine::prelude::*;
-use engine::registers::RegKey;
-use engine::typed::{Currencies, DimValue, RegisterRecord};
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::cash::CashRecord;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::RegKey;
+use module_sdk_ledger::rule_start::acts_on;
+use module_sdk_ledger::typed::{Currencies, DimValue, RegisterRecord};
 
 use crate::documents::finance_schedule::{ScheduleDoc, ScheduleHeader, ScheduleTables};
 use crate::domain::interest::{self, DayCount, InterestMethod};
 use crate::domain::schedule::Row as SchedRow;
 use crate::model::at::At;
+use crate::model::changed_rules::INTEREST_AFTER_OPENING;
 use crate::model::contract::FinContract;
 use crate::model::fin_kind::FinKind;
 use crate::model::terms::Terms;
@@ -27,7 +32,7 @@ fn include(at: &At, m: &StoredMovement) -> bool {
 /// Changes of the principal outstanding by day, in the contract currency (receipts of a loan
 /// or a deposit increase it, repayments decrease it).
 pub fn principal_events(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     at: At,
 ) -> Result<Vec<(NaiveDate, Amount)>> {
@@ -36,10 +41,8 @@ pub fn principal_events(
         // The key of the deposit account in `cash`: the kind «bank» (the first dimension) and the
         // account (the form of a schedule reads it).
         let f = CashRecord::F;
-        let key = RegKey::of(engine::cash::HolderKind::Bank.dim_text()).eq(
-            f.account.name(),
-            engine::cash::HolderRef::new(account).dim_text(),
-        );
+        let key = RegKey::of(HolderKind::Bank.dim_text())
+            .eq(f.account.name(), HolderRef::new(account).dim_text());
         for m in ctx.key_movements(CashRecord::CODE, &c.org, &key, None, Some(at.bound))? {
             if !include(&at, &m) {
                 continue;
@@ -82,7 +85,7 @@ pub struct Version {
 
 /// The rows of a schedule document, in its contract's currency. Rows without a date are skipped; a
 /// blank amount is zero.
-pub fn doc_rows(ctx: &dyn engine::BoundedReads, doc: &Document) -> Vec<SchedRow> {
+pub fn doc_rows(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Vec<SchedRow> {
     let currencies = Currencies::of(ctx);
     let mut rows: Vec<SchedRow> = doc
         .table_draft_in(ScheduleTables::F.rows, &currencies)
@@ -109,13 +112,17 @@ pub fn doc_rows(ctx: &dyn engine::BoundedReads, doc: &Document) -> Vec<SchedRow>
 
 /// A contract's posted schedules within the bound, oldest first; if there are none, the schedule by
 /// the contract terms.
-pub fn versions(ctx: &dyn engine::BoundedReads, c: &FinContract, at: At) -> Result<Vec<Version>> {
+pub fn versions(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    c: &FinContract,
+    at: At,
+) -> Result<Vec<Version>> {
     // By the index of the references: the schedules that name the contract.
-    let code = <ScheduleDoc as engine::typed::Kind>::CODE;
+    let code = <ScheduleDoc as module_sdk_ledger::typed::Kind>::CODE;
     let mut docs: Vec<Document> = ctx
         .documents_naming(
             &c.org,
-            engine::typed::AnyItemRef(c.id),
+            module_sdk_ledger::typed::AnyItemRef(c.id),
             code,
             ScheduleHeader::F.contract.name(),
         )?
@@ -190,9 +197,48 @@ pub struct Fixed {
     pub base: Amount,
 }
 
-/// Interest periods of a contract.
-pub fn periods(c: &FinContract, rows: &[SchedRow]) -> Vec<Period> {
-    let Some(start) = c.terms.start else {
+/// The day the first row of the schedule counts its interest from: the start of the contract. For a
+/// finance lease taken over, whose first schedule is dated by the balances, it is the day after the
+/// last payment date of the terms before that schedule: the interest of its first row is that of one
+/// period, not of the whole time since the start.
+fn first_period_start(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    c: &FinContract,
+    versions: &[Version],
+) -> Result<Option<NaiveDate>> {
+    let (Some(start), Some(first)) = (c.terms.start, versions.first()) else {
+        return Ok(c.terms.start);
+    };
+    if c.terms.interest_method != InterestMethod::Periodic || first.doc.is_none() {
+        return Ok(Some(start));
+    }
+    let Some(row) = first.rows.first() else {
+        return Ok(Some(start));
+    };
+    let dates = c.terms.payment_dates();
+    let paid = dates
+        .into_iter()
+        .rfind(|d| *d <= first.date && *d < row.date);
+    let Some(paid) = paid else {
+        return Ok(Some(start));
+    };
+
+    let acts = acts_on(
+        ctx,
+        &c.org,
+        &INTEREST_AFTER_OPENING,
+        kernel::dates::next_day(first.date),
+    )?;
+    Ok(Some(if acts {
+        kernel::dates::next_day(paid)
+    } else {
+        start
+    }))
+}
+
+/// Interest periods of a contract; the first one begins on `start`.
+fn periods(c: &FinContract, start: Option<NaiveDate>, rows: &[SchedRow]) -> Vec<Period> {
+    let Some(start) = start else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -254,11 +300,15 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    pub fn load(ctx: &dyn engine::BoundedReads, c: &FinContract, at: At) -> Result<Timeline> {
+    pub fn load(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        c: &FinContract,
+        at: At,
+    ) -> Result<Timeline> {
         let events = principal_events(ctx, c, at)?;
         let versions = versions(ctx, c, at)?;
         let rows = merged_rows(&versions);
-        let periods = periods(c, &rows);
+        let periods = periods(c, first_period_start(ctx, c, &versions)?, &rows);
         Ok(Timeline {
             events,
             versions,
@@ -399,6 +449,38 @@ impl Timeline {
         self.periods
             .iter()
             .find(|p| p.start <= d && p.end.is_none_or(|e| d < e))
+    }
+
+    /// The payment to expect after day `d` under a loan or a deposit.
+    ///
+    /// The schedule counts on the whole sum of the contract. A credit line drawn in part (or a loan
+    /// repaid ahead of the schedule) bears interest on the principal outstanding only, so the row
+    /// takes the interest of the days on the balances of the books and, for the days to come, on
+    /// the balance of `d`; it repays no more than is outstanding. `None` when nothing is owed.
+    pub fn next_payment(&self, terms: &Terms, d: NaiveDate) -> Option<SchedRow> {
+        let row = self.next_row(d)?.clone();
+        let period = self.periods.iter().find(|p| p.payment == Some(row.date))?;
+        let planned = row.balance + row.principal;
+        let outstanding = self.balance_at(d);
+        if self.balance_at(period.start.min(d)) == planned && outstanding == planned {
+            return Some(row);
+        }
+
+        let interest = match period.fixed {
+            Some(fixed) => fixed.interest,
+            None => self
+                .raw_interest(terms, period.start, row.date)
+                .round(Rounding::Kopeck),
+        };
+        let principal = row.principal.min_of(outstanding).max_of(Amount::ZERO);
+        let total = principal + interest;
+        total.is_positive().then_some(SchedRow {
+            principal,
+            interest,
+            total,
+            balance: outstanding - principal,
+            ..row
+        })
     }
 
     /// The next schedule row after `d`.

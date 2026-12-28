@@ -12,21 +12,25 @@
 
 use crate::registers::fop_income::IncomeKind;
 use chrono::Datelike;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::closing::accounting_start;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::year_frame::PreStartData;
+use module_sdk_ledger::year_frame::PreStartPart;
 
 use crate::rules::notices::FopNotice;
-use kernel::OnDate;
-use kernel::{Year, dates};
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::{Year, dates, format_amount_ua};
 
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 use crate::documents::fop_opening::{
     Opening as OpeningDocKind, OpeningHeader, OpeningTables, Quarter,
 };
 use crate::domain::decl_period::DeclPeriod;
 use crate::domain::declaration::IncomeByRows;
-use crate::model::status::{EsvExemption, RateClass, Timeline};
+use crate::model::rates::YearRates;
+use crate::model::status::{EsvExemption, Group, RateClass, Timeline};
 
 /// Income of one quarter before the start of accounting.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,7 +106,7 @@ pub fn prev_period(start: Date) -> Option<DeclPeriod> {
 /// The day the income of quarter `q` of the opening data counts on.
 pub fn as_of(start: Date, q: Quarter) -> Date {
     let end = Period::from_parts(Year::of(start), q.last_month()).last_day();
-    end.min(kernel::dates::prev_day(start))
+    end.min(dates::prev_day(start))
 }
 
 impl Opening {
@@ -187,7 +191,11 @@ impl Opening {
 }
 
 /// The posted opening data of an organization for a year (the latest posted document wins).
-pub fn of_year(ctx: &dyn engine::BoundedReads, org: &Id, year: Year) -> Result<Option<Opening>> {
+pub fn of_year(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    year: Year,
+) -> Result<Option<Opening>> {
     if ctx.app().document_meta(OpeningDocKind::CODE).is_none() {
         return Ok(None);
     }
@@ -202,6 +210,19 @@ pub fn of_year(ctx: &dyn engine::BoundedReads, org: &Id, year: Year) -> Result<O
         found = Some(read(&full)?);
     }
     Ok(found)
+}
+
+/// The income of the year before the start of accounting that counts toward the limit (п. 291.4
+/// ПКУ); zero without the opening data.
+pub fn income_of_year(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    year: Year,
+) -> Result<Amount> {
+    match of_year(ctx, org, year)? {
+        Some(o) => Ok(o.income_between(year.first_day(), year.last_day())),
+        None => Ok(Amount::ZERO),
+    }
 }
 
 /// The opening data of a document.
@@ -281,22 +302,23 @@ pub fn read(doc: &Document) -> Result<Opening> {
 /// the module still reads its own document for its amounts.
 pub struct OpeningPreStart;
 
-impl engine::ports::PreStartSource for OpeningPreStart {
+impl module_sdk_ledger::ports::PreStartSource for OpeningPreStart {
     fn pre_start(
         &self,
-        ctx: &dyn engine::PostingReads,
-        frame: &engine::year_frame::YearFrame,
-    ) -> Result<engine::year_frame::PreStartData> {
-        let mut data = engine::year_frame::PreStartData::default();
+        ctx: &dyn module_sdk_ledger::PostingReads,
+        frame: &module_sdk_ledger::year_frame::YearFrame,
+    ) -> Result<module_sdk_ledger::year_frame::PreStartData> {
+        let mut data = PreStartData::default();
         if let Some(o) = of_year(ctx, frame.org(), frame.year())? {
-            data.entries.push(engine::year_frame::PreStartEntry {
-                part: engine::year_frame::PreStartPart::Module {
-                    code: OpeningDocKind::CODE.to_string(),
-                },
-                label: format!("Вступні дані єдиного податку {}", o.number),
-                document: Some(o.doc),
-                to: dates::prev_day(o.start),
-            });
+            data.entries
+                .push(module_sdk_ledger::year_frame::PreStartEntry {
+                    part: PreStartPart::Module {
+                        code: OpeningDocKind::CODE.to_string(),
+                    },
+                    label: format!("Вступні дані єдиного податку {}", o.number),
+                    document: Some(o.doc),
+                    to: dates::prev_day(o.start),
+                });
         }
         Ok(data)
     }
@@ -341,7 +363,7 @@ pub fn esv_months_before(from: Date, start: Date) -> Vec<Period> {
 /// єдиного податку» and the remark of the declaration and its XML. A month the accountant changed
 /// (a larger base, an exemption) is the accountant's own fact, not the default.
 pub fn esv_month_is_default(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     period: Period,
     exempt: Option<EsvExemption>,
     base: Amount,
@@ -354,7 +376,7 @@ pub fn esv_month_is_default(
 /// base for months before the start of accounting, and the accountant has not confirmed them
 /// (chekchek's default, not a fact). `None` if there is nothing to warn about.
 pub fn esv_default_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
 ) -> Result<Option<Notice>> {
@@ -383,15 +405,161 @@ pub fn esv_default_warning(
     )))
 }
 
+/// The books of the 3rd group start inside a quarter that has income, and the opening data `doc`
+/// name no tax accrued for its months before the start: the closing of the quarter accrues the tax
+/// of the whole quarter (п. 294.1, 296.3 ПКУ), a second time if the previous program did it too.
+/// `None` if there is nothing to warn about.
+pub fn start_quarter_tax_missing(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Notice>> {
+    let timeline = Timeline::load(ctx, &doc.org)?;
+    let group_3 = timeline
+        .single_on(doc.date)
+        .is_some_and(|s| !s.value().group.is_some_and(Group::is_fixed));
+    if !group_3 {
+        return Ok(None);
+    }
+
+    let opening = read(doc)?;
+    let quarter = Period::of(doc.date).quarter_start();
+    let income = opening.income_between(quarter.first_day(), dates::prev_day(doc.date));
+    let entered = !opening.start_quarter_single_tax.is_zero()
+        || !opening.start_quarter_military_levy.is_zero();
+    if entered || !income.is_positive() {
+        return Ok(None);
+    }
+
+    Ok(Some(
+        Notice::new(
+            FopNotice::StartQuarterTaxMissing,
+            format!(
+                "Облік починається посеред кварталу, а його дохід до початку обліку — {} грн. Закриття кварталу нарахує ЄП і ВЗ з усього доходу кварталу. Якщо за місяці до початку обліку їх уже нараховано в попередній програмі (вони у вступних залишках 641 і 642), внесіть ці суми в поля «ЄП кварталу початку обліку, нарахований до старту» і «ВЗ кварталу початку обліку, нарахований до старту» — інакше податок потрапить у витрати двічі",
+                module_sdk_ledger::kernel::format_amount_ua(income)
+            ),
+        )
+        .at(OpeningHeader::F.start_quarter_single_tax.name()),
+    ))
+}
+
+/// The months of groups 1–2 before the start whose advance differs from the rate of the tax status
+/// that the books start with. The program fills them with the rate of the status of that moment and
+/// never writes over what is there, so a rate corrected later leaves them behind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateGap {
+    /// The document «Вступні дані єдиного податку».
+    pub doc: Id,
+    pub number: String,
+    /// The first day of the books.
+    pub start: Date,
+    pub first: Period,
+    pub last: Period,
+    pub months: usize,
+    /// The rate of the tax status.
+    pub rate: Amount,
+    /// The advances of those months in the opening data.
+    pub entered: Amount,
+}
+
+impl RateGap {
+    /// What to do; the program never writes over the months by itself.
+    pub const FIX: &str = "Щоб узяти ставку статусу, видаліть у «Вступних даних єдиного податку» рядки цих місяців і проведіть документ: програма додасть їх за новою ставкою. Якщо ставка тих місяців справді була іншою, нічого не змінюйте";
+
+    /// The gap of the opening data `o`. A month with 0 is a holiday or the month of the
+    /// registration (п. 295.5, 294.4 ПКУ), not a rate.
+    pub fn of(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        o: &Opening,
+        timeline: &Timeline,
+    ) -> Result<Option<Self>> {
+        let status = timeline.single_on(o.start).map(OnDate::into_value);
+        let Some(status) = status.filter(|s| s.group.is_some_and(Group::is_fixed)) else {
+            return Ok(None);
+        };
+        let rate = status.monthly_rate(&YearRates::load(ctx, Year::of(o.start))?);
+        let other: Vec<&OpeningFixed> = o
+            .fixed
+            .iter()
+            .filter(|m| m.single_tax.is_positive() && m.single_tax != rate)
+            .collect();
+        let (Some(first), Some(last)) = (other.first(), other.last()) else {
+            return Ok(None);
+        };
+        let (first, last) = (first.period, last.period);
+        Ok(Some(RateGap {
+            doc: o.doc,
+            number: o.number.clone(),
+            start: o.start,
+            first,
+            last,
+            months: other.len(),
+            rate,
+            entered: other.iter().map(|m| m.single_tax).sum(),
+        }))
+    }
+
+    /// The gap of the posted opening data of the year.
+    pub fn of_year(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        year: Year,
+    ) -> Result<Option<Self>> {
+        let Some(o) = of_year(ctx, org, year)? else {
+            return Ok(None);
+        };
+        Self::of(ctx, &o, &Timeline::load(ctx, org)?)
+    }
+
+    /// The gap of the opening data of the year the books start in.
+    pub fn at_start(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Option<Self>> {
+        match accounting_start(ctx, org)? {
+            Some(start) => Self::of_year(ctx, org, Year::of(start)),
+            None => Ok(None),
+        }
+    }
+
+    /// The advances of the months at the rate of the status.
+    pub fn by_status(&self) -> Amount {
+        std::iter::repeat_n(self.rate, self.months).sum()
+    }
+
+    /// What is wrong, with both sums.
+    pub fn what(&self) -> String {
+        let months = if self.first == self.last {
+            self.first.label_ua()
+        } else {
+            format!("{} — {}", self.first.label_ua(), self.last.label_ua())
+        };
+        format!(
+            "У «Вступних даних єдиного податку» {} авансові внески за {months} — {} грн, а за ставкою «Податкового статусу» {} грн на місяць було б {} грн",
+            self.number,
+            format_amount_ua(self.entered),
+            format_amount_ua(self.rate),
+            format_amount_ua(self.by_status()),
+        )
+    }
+
+    pub fn notice(&self) -> Notice {
+        Notice::new(
+            FopNotice::OpeningRateDiffers,
+            format!(
+                "{}. Річна декларація візьме суми вступних даних (п. 293.2, 295.1 ПКУ). {}",
+                self.what(),
+                Self::FIX
+            ),
+        )
+    }
+}
+
 /// Why the amounts of `year` are incomplete: accounting in chekchek starts after 1 January of the
 /// year, the payer is on the single tax on the start day, and no opening data are posted. `None` if
 /// nothing is missing.
 pub fn missing_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
 ) -> Result<Option<Notice>> {
-    let Some(start) = engine::closing::accounting_start(ctx, org)? else {
+    let Some(start) = module_sdk_ledger::closing::accounting_start(ctx, org)? else {
         return Ok(None);
     };
     if !year.contains(start) || (start.month() == 1 && start.day() == 1) {

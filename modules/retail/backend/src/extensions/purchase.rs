@@ -2,12 +2,12 @@
 //! `ByCap<StoreReceipt>` of every purchase that may be received into a store, not of every purchase
 //! from a supplier: «Надходження ОЗ» never receives into a store. The purchase moves the store's
 //! goods at sale prices and records the new retail price through the module's port
-//! (`engine::stock::RetailPricing`, `crate::ports`). The extension only declares the store
-//! registers that the purchase types write: it has no fields and no behavior.
+//! (`module_sdk_ledger::stock::RetailPricing`, `crate::ports`). The extension only declares the
+//! store registers that the purchase types write: it has no fields and no behavior.
 
-use engine::caps::refs::StoreReceipt;
-use engine::extension::{Extension, RegisterKey};
-use engine::typed::{ByCap, NoFields, NoTables};
+use module_sdk_ledger::caps::refs::StoreReceipt;
+use module_sdk_ledger::extension::{Extension, RegisterKey};
+use module_sdk_ledger::typed::{ByCap, NoFields, NoTables};
 
 use crate::registers::retail_prices::RetailPriceRecord;
 use crate::registers::retail_stock::RetailStockRecord;

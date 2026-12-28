@@ -9,8 +9,8 @@
 //! This is the only place of the rule ([`PART_MONTH`]): the other variant is a change of the
 //! constant.
 
-use kernel::trace::{Calc, Reason, Source, Unit, Val};
-use kernel::{Amount, Period};
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Unit, Val};
 
 use super::DeductionOrder;
 use crate::payroll::domain::rules::deductions::deduction_reasons as r;
@@ -44,15 +44,6 @@ pub fn days_in_force(o: &DeductionOrder, p: Period) -> Option<(i64, i64)> {
     (days < month).then_some((days, month))
 }
 
-/// `round2(amount × days / month)`: the monthly sum for the days in force, or the whole sum when
-/// the order is in force the whole month. The only formula is in [`part_t`]: the monthly payroll
-/// traces it, and a separate payment of the month takes its number.
-pub fn part_of(amount: Amount, o: &DeductionOrder, p: Period) -> Amount {
-    let mut c = Calc::off();
-    let sum = c.amount("amount", amount, Source::Input);
-    part_t(&mut c, sum, o, p).amount()
-}
-
 /// The monthly sum for the days in force, in a trace: `sum × daysInForce ÷ monthDays`, rounded to the kopeck once, with the
 /// reason `ALIMONY_PART_MONTH`; `sum` itself when the order is in force the whole month.
 pub fn part_t(c: &mut Calc, sum: Val, o: &DeductionOrder, p: Period) -> Val {
@@ -60,7 +51,7 @@ pub fn part_t(c: &mut Calc, sum: Val, o: &DeductionOrder, p: Period) -> Val {
         return sum;
     };
     let d = c.days("daysInForce", days, || o.source_doc());
-    let m = c.days("monthDays", month, kernel::trace::Source::Constant);
+    let m = c.days("monthDays", month, Source::Constant);
     let v = c.mul(&sum, &d);
     let v = match c.div(&v, &m) {
         Some(v) => v,
@@ -80,15 +71,16 @@ pub fn part_t(c: &mut Calc, sum: Val, o: &DeductionOrder, p: Period) -> Val {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+    use module_sdk_ledger::kernel::Amount;
 
     fn order(from: (u32, u32), to: Option<(u32, u32)>) -> DeductionOrder {
         let d = |(m, day): (u32, u32)| NaiveDate::from_ymd_opt(2026, m, day).unwrap();
         DeductionOrder {
-            id: kernel::Id::new(),
+            id: module_sdk_ledger::kernel::Id::new(),
             number: "УТ-000001".into(),
             date: d(from),
             version: 1,
-            employee: kernel::Id::new(),
+            employee: module_sdk_ledger::kernel::Id::new(),
             kind: crate::payroll::documents::deduction_order::DeductionKind::AlimonyFixed,
             method: crate::payroll::documents::deduction_order::DeductionMethod::Fixed,
             recipient: None,
@@ -106,8 +98,32 @@ mod tests {
         }
     }
 
+    /// The amount of [`part_t`].
+    fn part_of(amount: Amount, o: &DeductionOrder, p: Period) -> Amount {
+        let mut c = Calc::off();
+        let sum = c.amount("amount", amount, Source::Input);
+        part_t(&mut c, sum, o, p).amount()
+    }
+
     fn a(s: &str) -> Amount {
         s.parse().unwrap()
+    }
+
+    /// The percent of a posted order is required; without one the calculation stops, it does not
+    /// withhold zero.
+    #[test]
+    fn an_order_in_percent_without_the_percent_is_an_error() {
+        let mut o = order((10, 1), None);
+        o.method = crate::payroll::documents::deduction_order::DeductionMethod::Percent;
+        let error = o.percent_of_income().unwrap_err().to_string();
+        assert!(error.contains("УТ-000001 від 01.10.2026"), "{error}");
+        o.percent = Some(module_sdk_ledger::kernel::Percent::new(
+            rust_decimal_macros::dec!(20),
+        ));
+        assert_eq!(
+            o.percent_of_income().unwrap().value(),
+            rust_decimal_macros::dec!(20)
+        );
     }
 
     #[test]

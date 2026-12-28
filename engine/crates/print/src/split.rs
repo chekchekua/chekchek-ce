@@ -107,8 +107,7 @@ impl PrintForm for SplitAppendix {
             .app()
             .document_meta(&doc.doc_type)
             .map(|m| m.label.clone())
-            // saturate: a document type without metadata has an empty label
-            .unwrap_or_default();
+            .ok_or_else(|| Error::internal(format!("невідомий тип документа {}", doc.doc_type)))?;
         let org = ctx.organization(&doc.org, doc.date)?;
         let rows = engine::analytics::split::appendix(ctx, doc)?;
         // The amounts «Сума» of the rows are in the document currency, as the totals of the generic
@@ -125,10 +124,10 @@ impl PrintForm for SplitAppendix {
             org: &org,
             document: format!("{label} № {} від {}", doc.number, format::date(doc.date)),
             rows: rows.iter().map(|r| row_block(r, &currency)).collect(),
-            signatures: vec![
-                Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK),
-                Signature::accountant("Перевірив", &org),
-            ],
+            signatures: [Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK)]
+                .into_iter()
+                .chain(Signature::accountant("Перевірив", &org))
+                .collect(),
         };
         data::source(
             SPLIT_APPENDIX_TYP,

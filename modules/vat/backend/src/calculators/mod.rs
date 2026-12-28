@@ -8,7 +8,7 @@ pub mod vat_buyer_supply;
 pub mod vat_input_credit;
 pub mod vat_line15;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the calculators in the order they run.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

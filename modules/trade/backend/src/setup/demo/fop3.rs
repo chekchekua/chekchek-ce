@@ -5,12 +5,12 @@
 //! volume off). The story has its own acts, in the story year only; later years get their acts from
 //! the volume layer (`volume.rs`).
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::demo::{Demo, DemoPart, id_of};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::demo::{Demo, DemoPart, id_of};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 
 use super::{one, price_of, service_row};
 use crate::documents::purchase_receipt::model::{

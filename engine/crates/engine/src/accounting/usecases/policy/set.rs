@@ -68,11 +68,11 @@ pub struct PolicySetInput {
 }
 
 /// The keys that `policy.get` adds to the policy (`PolicyRecord`: the date of the record in force,
-/// the organization, the warnings of the save); they are not keys of the record. `policy.set` drops
+/// the organization, the warnings of the save, the options that do not concern it); they are not keys of the record. `policy.set` drops
 /// them from `policy`, so the policy that was read can be changed and sent back (the client and the
 /// API tests do this) instead of being rejected for unknown keys, and they are not written into the
 /// record.
-pub(crate) const RECORD_KEYS: [&str; 3] = ["validFrom", "org", "warnings"];
+pub(crate) const RECORD_KEYS: [&str; 4] = ["validFrom", "org", "warnings", "notApplicable"];
 
 impl Validate for PolicySetInput {
     fn validate(data: Value, ctx: &InputCtx<'_>) -> Result<Self> {

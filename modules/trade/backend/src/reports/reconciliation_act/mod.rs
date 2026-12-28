@@ -28,18 +28,21 @@ pub mod print {
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use engine::accounting::reports::PeriodParams;
-use engine::accounting::reports::params::read;
-use engine::core_catalogs::ContractData;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::settlements::{SettlementRecord, Side};
-use engine::typed::{FieldSet, Kind, Ref, ReportParams, TypedRow};
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::params::read;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::settlements::{SettlementRecord, Side};
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, ReportParams, TypedRow};
 use serde::{Deserialize, Serialize};
 
 use super::RECONCILIATION_ACT;
+use crate::rules::notices::TradeNotice;
+use crate::rules::reconciliation_act::OUTSIDE;
 
 pub struct ReconciliationAct;
 
@@ -124,12 +127,16 @@ struct CurrencyCells {
 }
 
 impl ActTotals {
-    /// The totals taken from a result of the report (zero when absent), for an act in `currency`
-    /// (none for a hryvnia act).
-    pub fn of(result: &ReportResult, currency: Option<Currency>) -> Self {
-        let cells: TotalsCells =
-            // saturate: the totals of the report itself: a result without totals is zero (the doc above)
-            serde_json::from_value(Value::Object(result.totals.clone())).unwrap_or_default();
+    /// The totals taken from a result of the report (zero when it has none), for an act in
+    /// `currency` (none for a hryvnia act). Damaged totals are an error: an act must not print
+    /// zeroes instead of them.
+    pub fn of(result: &ReportResult, currency: Option<Currency>) -> Result<Self> {
+        let cells = if result.totals.is_empty() {
+            TotalsCells::default()
+        } else {
+            serde_json::from_value(Value::Object(result.totals.clone()))
+                .map_err(|e| Error::internal(format!("підсумки акта звірки: {e}")))?
+        };
         let cur = match (currency, cells.in_currency) {
             (Some(c), Some(t)) => Some(ActCurTotals {
                 debit: CurAmount::new(t.debit, c),
@@ -139,13 +146,13 @@ impl ActTotals {
             }),
             _ => None,
         };
-        ActTotals {
+        Ok(ActTotals {
             debit: cells.debit,
             credit: cells.credit,
             opening_balance: cells.opening_balance,
             closing_balance: cells.closing_balance,
             cur,
-        }
+        })
     }
 
     fn put(&self, result: &mut ReportResult) -> Result<()> {
@@ -223,8 +230,12 @@ fn demanded_contract(
     }
     // A text that is not an id means a damaged database; the error names the analytics of the
     // account.
-    let v = match engine::stored_subconto(ctx.app(), Contract::CODE, Some(account), Some(contract))?
-    {
+    let v = match module_sdk_ledger::stored_subconto(
+        ctx.app(),
+        Contract::CODE,
+        Some(account),
+        Some(contract),
+    )? {
         Some(id) => {
             let item = ctx.catalog_item_opt(&id)?.ok_or_else(|| {
                 Error::internal(format!(
@@ -233,8 +244,9 @@ fn demanded_contract(
             })?;
             // A contract without a kind is not a sale contract.
             let kind = item.data.read(ContractData::F.kind)?;
-            kind.is_some_and(|k| engine::settlements::SALE_CONTRACTS.contains(&k.as_str()))
-                && engine::fx::contract_currency_of(ctx, &id)?.is_foreign()
+            kind.is_some_and(|k| {
+                module_sdk_ledger::settlements::SALE_CONTRACTS.contains(&k.as_str())
+            }) && module_sdk_ledger::fx::contract_currency_of(ctx, &id)?.is_foreign()
         }
         // The callers' `let Some(c)` has already filtered out a blank contract.
         None => false,
@@ -253,7 +265,7 @@ pub fn demanded_balances(
     counterparty: Option<&Ref<Counterparty>>,
     contract: Option<&Ref<Contract>>,
 ) -> Result<std::collections::BTreeMap<String, (Amount, Amount)>> {
-    let mut q = AccountQuery::new(engine::acc::OTHER_CREDITORS.code())
+    let mut q = AccountQuery::new(module_sdk_ledger::acc::OTHER_CREDITORS.code())
         .by_subconto(2)
         .by_currency();
     if let Some(cp) = counterparty {
@@ -303,7 +315,7 @@ struct Line {
 /// refund or a smaller debt after an exchange difference (debit).
 fn demanded_lines(ctx: &ReadCtx<'_>, scope: &ActScope) -> Result<Vec<Line>> {
     let cp = scope.counterparty.id().to_string();
-    let mut key = SubcontoKey::new(engine::acc::OTHER_CREDITORS.code(), &cp);
+    let mut key = SubcontoKey::new(module_sdk_ledger::acc::OTHER_CREDITORS.code(), &cp);
     let contract = scope.contract.map(|c| c.id().to_string());
     if let Some(c) = &contract {
         key = key.sub2(c);
@@ -319,7 +331,7 @@ fn demanded_lines(ctx: &ReadCtx<'_>, scope: &ActScope) -> Result<Vec<Line>> {
             continue;
         }
         // An exchange difference has no amount in the currency.
-        let cur_of = |c: &Option<kernel::CurAmount>| match c {
+        let cur_of = |c: &Option<module_sdk_ledger::kernel::CurAmount>| match c {
             Some(c) => c.amount(),
             None => Amount::ZERO,
         };
@@ -327,7 +339,7 @@ fn demanded_lines(ctx: &ReadCtx<'_>, scope: &ActScope) -> Result<Vec<Line>> {
             (&e.entry.dr, &e.entry.dr_sub, true),
             (&e.entry.cr, &e.entry.cr_sub, false),
         ] {
-            if !engine::acc::OTHER_CREDITORS.covers(account)
+            if !module_sdk_ledger::acc::OTHER_CREDITORS.covers(account)
                 || subs[0].as_deref() != Some(cp.as_str())
             {
                 continue;
@@ -476,7 +488,7 @@ pub fn act_currency(
     movements: &[(StoredMovement, SettlementRecord)],
 ) -> Result<Option<Currency>> {
     if let Some(c) = contract {
-        let cur = engine::fx::contract_currency_of(ctx, &c.id())?;
+        let cur = module_sdk_ledger::fx::contract_currency_of(ctx, &c.id())?;
         return Ok(cur.is_foreign().then_some(cur));
     }
     let mut contracts: BTreeSet<Option<Id>> = BTreeSet::new();
@@ -493,7 +505,7 @@ pub fn act_currency(
     let mut currencies = BTreeSet::new();
     for c in contracts {
         let cur = match c {
-            Some(id) => engine::fx::contract_currency_of(ctx, &id)?,
+            Some(id) => module_sdk_ledger::fx::contract_currency_of(ctx, &id)?,
             None => Currency::UAH,
         };
         currencies.insert(cur);
@@ -526,97 +538,27 @@ impl Report for ReconciliationAct {
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let scope = ActScope::of(ctx, params)?;
-        let ActScope {
-            org,
-            from,
-            to,
-            counterparty: cp,
-            contract,
-            ref filter,
-            movements: _,
-            currency,
-        } = scope;
-        let with_demanded = |at: MomentBound| -> Result<(Amount, Amount)> {
-            let (uah, cur) = net_balance(ctx, &org, at, filter)?;
-            let cp_id = cp.id();
-            let demanded = demanded_balances(ctx, &org, at, Some(&cp), contract.as_ref())?;
-            let (d_uah, d_cur) = match demanded.get(&cp_id.to_string()) {
-                Some(v) => *v,
-                // No overpayment is demanded back for this counterparty.
-                None => (Amount::ZERO, Amount::ZERO),
-            };
-            Ok((uah + d_uah, cur + d_cur))
-        };
-        let (opening, cur_opening) = with_demanded(MomentBound::start_of_day(from))?;
-        let (closing, cur_closing) = with_demanded(MomentBound::end_of_day(to))?;
-        let names = ctx.names();
-        let mut subtitle = format!(
-            "{}, {}",
-            names.get(&cp.id().to_string()),
-            period_subtitle(from, to)
-        );
-        if let Some(c) = contract {
-            subtitle.push_str(&format!(", {}", names.get(&c.id().to_string())));
-        }
-        let mut columns = vec![DATE.column("Дата"), DOCUMENT.column("Документ")];
-        if let Some(cur) = currency {
-            subtitle.push_str(&format!(", у валюті договору {cur} і в гривні"));
-            columns.extend([
-                DEBIT.column("Дебет, грн"),
-                CREDIT.column("Кредит, грн"),
-                CUR_DEBIT.column(&format!("Дебет, {cur}")),
-                CUR_CREDIT.column(&format!("Кредит, {cur}")),
-            ]);
-        } else {
-            columns.extend([DEBIT.column("Дебет"), CREDIT.column("Кредит")]);
-        }
+        let currency = scope.currency;
+        let opening = balance_at(ctx, &scope, MomentBound::start_of_day(scope.from))?;
+        let closing = balance_at(ctx, &scope, MomentBound::end_of_day(scope.to))?;
+        let (subtitle, columns) = heading(ctx, &scope);
         let mut result = ReportResult::new("Акт звірки взаєморозрахунків", subtitle, columns);
         result.rows.push(balance_row(
             "Сальдо на початок періоду",
-            opening,
-            currency.map(|c| CurAmount::new(cur_opening, c)),
+            opening.uah,
+            opening.cur,
         ));
         let (mut debit, mut credit) = (Amount::ZERO, Amount::ZERO);
         let mut in_currency = currency.map(|c| (CurAmount::zero(c), CurAmount::zero(c)));
         for l in act_lines(ctx, &scope)? {
-            let (dr, cr) = (l.debit, l.credit);
-            debit += dr;
-            credit += cr;
-            let title = ctx
-                .document_title(&l.recorder)?
-                .unwrap_or_else(|| l.recorder.to_string());
-            let drill = Drill::document(l.recorder);
-            let mut row = ReportRow::new(0)
-                .put(&DATE, &l.moment.date)
-                .put(&DOCUMENT, &title)
-                .put(&DEBIT, &dr)
-                .put(&CREDIT, &cr);
+            debit += l.debit;
+            credit += l.credit;
             if let (Some((cur_debit, cur_credit)), Some((cdr, ccr))) = (in_currency.as_mut(), l.cur)
             {
                 *cur_debit = cur_debit.checked_add(cdr)?;
                 *cur_credit = cur_credit.checked_add(ccr)?;
-                row = row
-                    .put(&CUR_DEBIT, &cdr.amount())
-                    .put(&CUR_CREDIT, &ccr.amount())
-                    .drill_row(
-                        DOCUMENT.key(),
-                        &[
-                            DATE.key(),
-                            DEBIT.key(),
-                            CREDIT.key(),
-                            CUR_DEBIT.key(),
-                            CUR_CREDIT.key(),
-                        ],
-                        &drill,
-                    );
-            } else {
-                row = row.drill_row(
-                    DOCUMENT.key(),
-                    &[DATE.key(), DEBIT.key(), CREDIT.key()],
-                    &drill,
-                );
             }
-            result.rows.push(row);
+            result.rows.push(line_row(ctx, &l, currency.is_some())?);
         }
         let mut turnover = ReportRow::new(0)
             .style(RowStyle::Total)
@@ -631,33 +573,192 @@ impl Report for ReconciliationAct {
         result.rows.push(turnover);
         result.rows.push(balance_row(
             "Сальдо на кінець періоду",
-            closing,
-            currency.map(|c| CurAmount::new(cur_closing, c)),
+            closing.uah,
+            closing.cur,
         ));
         ActTotals {
             debit,
             credit,
-            opening_balance: opening,
-            closing_balance: closing,
-            cur: match (currency, in_currency) {
-                (Some(c), Some((cur_debit, cur_credit))) => Some(ActCurTotals {
-                    debit: cur_debit,
-                    credit: cur_credit,
-                    opening_balance: CurAmount::new(cur_opening, c),
-                    closing_balance: CurAmount::new(cur_closing, c),
-                }),
+            opening_balance: opening.uah,
+            closing_balance: closing.uah,
+            cur: match (in_currency, opening.cur, closing.cur) {
+                (Some((debit, credit)), Some(opening_balance), Some(closing_balance)) => {
+                    Some(ActCurTotals {
+                        debit,
+                        credit,
+                        opening_balance,
+                        closing_balance,
+                    })
+                }
                 _ => None,
             },
         }
         .put(&mut result)?;
+        result.notices(outside_the_act(ctx, &scope)?);
         Ok(result)
     }
+}
+
+/// The balances of 374, 375, 377 and 685 with the counterparty that the act does not show (it is
+/// built from the settlements of sales and purchases): rent, claims, a loan. Without this line an
+/// act of 0,00 reads as «no debts».
+fn outside_the_act(ctx: &ReadCtx<'_>, scope: &ActScope) -> Result<Option<Notice>> {
+    let at = MomentBound::end_of_day(scope.to);
+    let mut left: std::collections::BTreeMap<String, Amount> = Default::default();
+    let chart = ctx.chart()?;
+
+    for group in OUTSIDE {
+        if chart.get(group).is_none() {
+            continue;
+        }
+        for row in ctx.account_balance(&scope.org, &AccountQuery::new(group).by_subconto(3), at)? {
+            let sub = |kind: &str| {
+                chart
+                    .get(&row.account)
+                    .and_then(|a| a.subconto_index(kind))
+                    .and_then(|i| row.sub[i].clone())
+            };
+            let of_scope = sub("counterparty") == Some(scope.counterparty.id().to_string())
+                && scope
+                    .contract
+                    .is_none_or(|c| sub("contract") == Some(c.id().to_string()));
+            if of_scope {
+                *left.entry(row.account.clone()).or_default() += row.net();
+            }
+        }
+    }
+
+    let demanded = demanded_balances(
+        ctx,
+        &scope.org,
+        at,
+        Some(&scope.counterparty),
+        scope.contract.as_ref(),
+    )?;
+    if let Some((uah, _)) = demanded.get(&scope.counterparty.id().to_string()) {
+        *left
+            .entry(module_sdk_ledger::acc::OTHER_CREDITORS.code().to_string())
+            .or_default() -= *uah;
+    }
+
+    left.retain(|_, v| !v.is_zero());
+    if left.is_empty() {
+        return Ok(None);
+    }
+
+    let listed: Vec<String> = left
+        .iter()
+        .map(|(account, v)| {
+            let side = if v.is_negative() { "Кт" } else { "Дт" };
+            format!(
+                "{account} — {side} {}",
+                module_sdk_ledger::format::money(v.abs())
+            )
+        })
+        .collect();
+    Ok(Some(Notice::new(
+        TradeNotice::ActOutsideBalance,
+        format!(
+            "В акті немає сальдо інших розрахунків із контрагентом на {}: {}. Акт показує розрахунки за продажем і закупівлею (рахунки 36, 63, 681, 371); решту дивіться у звіті «Картка рахунку»",
+            module_sdk_ledger::kernel::format_date_ua(scope.to),
+            listed.join(", ")
+        ),
+    )))
+}
+
+/// The balance of the act at a moment.
+struct ActBalance {
+    uah: Amount,
+    /// In the currency of the act.
+    cur: Option<CurAmount>,
+}
+
+/// The balance of the scope at `at`, with the overpayments demanded back from the counterparty.
+fn balance_at(ctx: &ReadCtx<'_>, scope: &ActScope, at: MomentBound) -> Result<ActBalance> {
+    let (uah, cur) = net_balance(ctx, &scope.org, at, &scope.filter)?;
+    let demanded = demanded_balances(
+        ctx,
+        &scope.org,
+        at,
+        Some(&scope.counterparty),
+        scope.contract.as_ref(),
+    )?;
+    let (demanded_uah, demanded_cur) = match demanded.get(&scope.counterparty.id().to_string()) {
+        Some(v) => *v,
+        // No overpayment is demanded back for this counterparty.
+        None => (Amount::ZERO, Amount::ZERO),
+    };
+    Ok(ActBalance {
+        uah: uah + demanded_uah,
+        cur: scope
+            .currency
+            .map(|c| CurAmount::new(cur + demanded_cur, c)),
+    })
+}
+
+/// The subtitle and the columns: an act in a foreign currency has both the hryvnia and the currency
+/// ones.
+fn heading(ctx: &ReadCtx<'_>, scope: &ActScope) -> (String, Vec<Column>) {
+    let names = ctx.names();
+    let mut subtitle = format!(
+        "{}, {}",
+        names.get(&scope.counterparty.id().to_string()),
+        period_subtitle(scope.from, scope.to)
+    );
+    if let Some(c) = scope.contract {
+        subtitle.push_str(&format!(", {}", names.get(&c.id().to_string())));
+    }
+
+    let mut columns = vec![DATE.column("Дата"), DOCUMENT.column("Документ")];
+    if let Some(cur) = scope.currency {
+        subtitle.push_str(&format!(", у валюті договору {cur} і в гривні"));
+        columns.extend([
+            DEBIT.column("Дебет, грн"),
+            CREDIT.column("Кредит, грн"),
+            CUR_DEBIT.column(&format!("Дебет, {cur}")),
+            CUR_CREDIT.column(&format!("Кредит, {cur}")),
+        ]);
+    } else {
+        columns.extend([DEBIT.column("Дебет"), CREDIT.column("Кредит")]);
+    }
+    (subtitle, columns)
+}
+
+/// The row of a line of the act; `in_currency`: the act has the currency columns.
+fn line_row(ctx: &ReadCtx<'_>, l: &Line, in_currency: bool) -> Result<ReportRow> {
+    let title = ctx
+        .document_title(&l.recorder)?
+        .unwrap_or_else(|| l.recorder.to_string());
+    let mut row = ReportRow::new(0)
+        .put(&DATE, &l.moment.date)
+        .put(&DOCUMENT, &title)
+        .put(&DEBIT, &l.debit)
+        .put(&CREDIT, &l.credit);
+    let (date, dr, cr) = (DATE, DEBIT, CREDIT);
+    let (cur_dr, cur_cr) = (CUR_DEBIT, CUR_CREDIT);
+    let mut drilled = vec![date.key(), dr.key(), cr.key()];
+    if in_currency && let Some((debit, credit)) = l.cur {
+        row = row
+            .put(&cur_dr, &debit.amount())
+            .put(&cur_cr, &credit.amount());
+        drilled.extend([cur_dr.key(), cur_cr.key()]);
+    }
+    Ok(row.drill_row(DOCUMENT.key(), &drilled, &Drill::document(l.recorder)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
+
+    /// The act prints the totals of the report: none are zero, damaged ones are refused.
+    #[test]
+    fn damaged_totals_are_an_error() {
+        let mut result = ReportResult::new("Акт звірки взаєморозрахунків", "", Vec::new());
+        assert_eq!(ActTotals::of(&result, None).unwrap(), ActTotals::default());
+        result.totals.put(DEBIT.key(), amount("10"));
+        assert!(ActTotals::of(&result, None).is_err());
+    }
 
     #[test]
     fn sides_of_the_act() {

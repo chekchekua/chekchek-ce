@@ -2,10 +2,10 @@
 //! special equipment and the heater by vehicle and driver (written by the waybill). The register
 //! keeps them as quantities (to 0,001).
 
-use engine::core_catalogs::Vehicle;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// A record of `fuel.vehicle_work`: the work of a vehicle with a driver.
 #[derive(RegisterRecord, Debug, Clone, PartialEq)]
@@ -17,8 +17,9 @@ use engine::typed::{Ref, RegisterRecord};
 pub struct VehicleWorkRecord {
     #[dim(label = "Транспортний засіб")]
     pub vehicle: Ref<Vehicle>,
+    /// `None` when the entrepreneur drives himself.
     #[dim(label = "Водій")]
-    pub driver: Ref<Employee>,
+    pub driver: Option<Ref<Employee>>,
     #[resource(label = "Пробіг, км")]
     pub km: Qty,
     #[resource(label = "Транспортна робота, ткм")]

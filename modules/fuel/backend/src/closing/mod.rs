@@ -3,7 +3,7 @@
 
 pub mod fuel_check;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.closing_step(fuel_check::FuelCheck);

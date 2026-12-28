@@ -74,8 +74,9 @@ pub mod rule;
 pub use notices::{Purchase, seller_warnings};
 
 use crate::meta::Condition;
-use kernel::{Amount, Date, Days, Id, Percent, Rounding};
+use kernel::{Amount, Date, Days, Id, Percent, Rounding, Year};
 
+use crate::Document;
 use crate::GlEntry;
 use crate::Row;
 use crate::accounting::catalogs::CountryCatalog;
@@ -83,6 +84,7 @@ use crate::accounting::norms::keys::{
     self, MILITARY_LEVY_RATE, Norm, NormSwitch, NotInForce, PDFO_RATE,
 };
 use crate::accounting::policy::{NonresidentMovableSale, PolicyReadExt, TaxOptions};
+use crate::accounting::tax_treaty::{self, Certificate, TreatyRate};
 use crate::core_catalogs::{CounterpartyData, CounterpartyKind, NonresidentKind};
 use crate::error::{FieldError, Result};
 use crate::kinds::Tax;
@@ -307,6 +309,14 @@ pub struct PersonSaleFields {
         visible_when(Condition::field_in(Self::F.seller_nonresident, &["true"]))
     )]
     pub treaty_exemption: bool,
+    /// The rate the treaty leaves to Ukraine; blank is an exemption ([`TreatyRate`]).
+    #[field(
+        label = "Ставка ПДФО за договором, %",
+        ctor = decimal,
+        hint = "Порожньо — звільнення (0 %). Якщо договір лишає Україні зменшену ставку, вкажіть її: діє менша зі ставок договору й кодексу (п. 103.1, 103.2 ПКУ)",
+        visible_when(Condition::field_in(Self::F.treaty_exemption, &["true"]))
+    )]
+    pub treaty_rate: Option<Percent>,
     #[field(
         label = "Країна довідки про резидентство",
         max_length(3),
@@ -319,6 +329,13 @@ pub struct PersonSaleFields {
         visible_when(Condition::field_in(Self::F.treaty_exemption, &["true"]))
     )]
     pub residence_certificate_date: Option<Date>,
+    #[field(
+        label = "Рік, який підтверджує довідка",
+        ctor = int,
+        hint = "Рік, названий у довідці, а не рік її видачі: довідка від 15.01.2026 звичайно підтверджує 2025 рік. Дає ставку договору доходам цього року і наступного (п. 103.8 ПКУ)",
+        visible_when(Condition::field_in(Self::F.treaty_exemption, &["true"]))
+    )]
+    pub residence_certificate_year: Option<Year>,
     /// The seller paid the taxes of the sale himself (for a notary, a service centre of the МВС):
     /// it changes no amount, the tax agent withholds all the same (п. 173.3, пп. 168.1.1 ПКУ).
     #[field(
@@ -402,8 +419,10 @@ impl Default for PersonSaleFields {
             inherited: false,
             market_value: None,
             treaty_exemption: false,
+            treaty_rate: None,
             residence_certificate_country: None,
             residence_certificate_date: None,
+            residence_certificate_year: None,
             seller_paid_taxes: false,
             seller_tax_payment_date: None,
             seller_tax_payment_number: None,
@@ -427,13 +446,20 @@ pub const STATEMENT_FACET: &[&str] = &[
     PersonSaleFields::F.vehicle_registered_on.name(),
     PersonSaleFields::F.inherited.name(),
     PersonSaleFields::F.market_value.name(),
+];
+
+/// The fields about the relief of a treaty for a nonresident: the group «Міжнародний договір» after
+/// [`STATEMENT_FACET`].
+pub const TREATY_FACET: &[&str] = &[
     PersonSaleFields::F.treaty_exemption.name(),
+    PersonSaleFields::F.treaty_rate.name(),
     PersonSaleFields::F.residence_certificate_country.name(),
     PersonSaleFields::F.residence_certificate_date.name(),
+    PersonSaleFields::F.residence_certificate_year.name(),
 ];
 
 /// The fields about the taxes the seller paid himself: the group «Продавець сплатив податки» after
-/// [`STATEMENT_FACET`].
+/// [`TREATY_FACET`].
 pub const PAID_HIMSELF_FACET: &[&str] = &[
     PersonSaleFields::F.seller_paid_taxes.name(),
     PersonSaleFields::F.seller_tax_payment_date.name(),
@@ -470,7 +496,9 @@ pub struct SaleStatement {
     pub inherited: bool,
     pub market_value: Option<Amount>,
     /// The mark «Міжнародний договір (ст. 103 ПКУ)» of a nonresident seller.
-    pub treaty: bool,
+    pub treaty: Option<TreatyRate>,
+    /// His certificate of residence.
+    pub certificate: Certificate,
 }
 
 /// The seller of movable property as п. 173 ПКУ taxes him: a natural person who is not an
@@ -493,7 +521,11 @@ impl SaleStatement {
             vehicle_registered_on: f.vehicle_registered_on,
             inherited: f.inherited == Some(true),
             market_value: f.market_value,
-            treaty: f.treaty_exemption == Some(true),
+            treaty: (f.treaty_exemption == Some(true)).then(|| TreatyRate::stated(f.treaty_rate)),
+            certificate: Certificate {
+                date: f.residence_certificate_date,
+                year: f.residence_certificate_year,
+            },
         }))
     }
 
@@ -681,7 +713,7 @@ fn relief_applies(
 /// The rates of a nonresident's sale (п. 173.6 ПКУ) by the reading the policy chose. The relief
 /// comes first: income that is not taxed bears neither tax nor levy (пп. 1.7 п. 16¹), so a treaty,
 /// a second ground not to withhold the ПДФО, adds nothing to it. Where the income is taxed, the mark
-/// of a treaty takes the ПДФО away and leaves the military levy.
+/// of a treaty lowers the ПДФО to its rate (none by default) and leaves the military levy.
 fn nonresident_rates(
     ctx: &dyn crate::posting::BoundedReads,
     date: Date,
@@ -691,10 +723,10 @@ fn nonresident_rates(
     if reading == NonresidentMovableSale::ResidentRelief && relief_applies(ctx, date, s)? {
         return Ok((Percent::ZERO, Percent::ZERO));
     }
-    let pdfo = if s.treaty {
-        Percent::ZERO
-    } else {
-        general_rate(ctx, date)?
+    let general = general_rate(ctx, date)?;
+    let pdfo = match s.treaty {
+        Some(treaty) => treaty.applied(general),
+        None => general,
     };
     Ok((pdfo, levy_rate(ctx, date)?))
 }
@@ -830,33 +862,12 @@ pub fn fill(
 ) -> Result<()> {
     let f = PersonSaleFields::F;
     let seller = seller_of(ctx, org, date, counterparty)?;
-    let person = seller.is_some();
     let nonresident = matches!(seller, Some(Seller::Nonresident(_)));
     // With `write`, a blank flag adds no key to a header that does not have it, so the headers of
     // other suppliers stay as they were.
-    header.write(f.seller_person, person);
+    header.write(f.seller_person, seller.is_some());
     header.write(f.seller_nonresident, nonresident);
-    if !person {
-        header.unset(f.person_property);
-        header.unset(f.sale_order);
-        header.unset(f.vehicle_registered_on);
-        header.unset(f.inherited);
-        header.unset(f.market_value);
-        header.unset(f.seller_paid_taxes);
-    }
-    if !nonresident {
-        header.unset(f.treaty_exemption);
-    }
-    if header.read(f.treaty_exemption)? != Some(true) {
-        header.unset(f.residence_certificate_country);
-        header.unset(f.residence_certificate_date);
-    }
-    if header.read(f.seller_paid_taxes)? != Some(true) {
-        header.unset(f.seller_tax_payment_date);
-        header.unset(f.seller_tax_payment_number);
-        header.unset(f.seller_paid_pdfo);
-        header.unset(f.seller_paid_military_levy);
-    }
+    clear_stale(header, seller)?;
     let w = match withholding(ctx, org, date, counterparty, header, price)? {
         Some(Ok(w)) => Some(w),
         _ => None,
@@ -866,6 +877,36 @@ pub fn fill(
     header.write_opt(f.seller_pdfo, w.map(|w| w.pdfo));
     header.write_opt(f.seller_military_levy, w.map(|w| w.military_levy));
     header.write_opt(f.seller_net, w.map(|w| w.net()));
+    Ok(())
+}
+
+/// Clears the statement of a supplier that is not a natural person, and the details under a mark
+/// that is not set.
+fn clear_stale(header: &mut Row, seller: Option<Seller>) -> Result<()> {
+    let f = PersonSaleFields::F;
+    if seller.is_none() {
+        header.unset(f.person_property);
+        header.unset(f.sale_order);
+        header.unset(f.vehicle_registered_on);
+        header.unset(f.inherited);
+        header.unset(f.market_value);
+        header.unset(f.seller_paid_taxes);
+    }
+    if !matches!(seller, Some(Seller::Nonresident(_))) {
+        header.unset(f.treaty_exemption);
+    }
+    if header.read(f.treaty_exemption)? != Some(true) {
+        header.unset(f.treaty_rate);
+        header.unset(f.residence_certificate_country);
+        header.unset(f.residence_certificate_date);
+        header.unset(f.residence_certificate_year);
+    }
+    if header.read(f.seller_paid_taxes)? != Some(true) {
+        header.unset(f.seller_tax_payment_date);
+        header.unset(f.seller_tax_payment_number);
+        header.unset(f.seller_paid_pdfo);
+        header.unset(f.seller_paid_military_levy);
+    }
     Ok(())
 }
 
@@ -906,20 +947,43 @@ pub fn entries(
     Ok(out)
 }
 
+/// The errors of the treaty relief stated in the header.
+fn treaty_errors(doc: &Document) -> Result<Vec<FieldError>> {
+    let f = PersonSaleFields::F;
+    let stated = PersonSaleFields::read_draft(&doc.header).strict()?;
+    let treaty = tax_treaty::Statement {
+        rate: (f.treaty_rate.name(), stated.treaty_rate),
+        country: (
+            f.residence_certificate_country.name(),
+            stated.residence_certificate_country.is_some(),
+        ),
+        date: (
+            f.residence_certificate_date.name(),
+            stated.residence_certificate_date,
+        ),
+        year: (
+            f.residence_certificate_year.name(),
+            stated.residence_certificate_year,
+        ),
+        income: doc.date,
+        is_posted: doc.is_posted(),
+    };
+    Ok(treaty.errors())
+}
+
 /// The errors of a purchase with movable property of a natural person (the document's invariants):
 /// the supplier is a natural person, the document buys only this one object (`rows` are the
 /// document's rows, `rows_field` the table they are in), the statement is complete, and the seller
 /// has a valid РНОКПП for the 4ДФ.
 pub fn check(
     ctx: &dyn crate::posting::BoundedReads,
-    org: &Id,
-    date: Date,
+    doc: &Document,
     (counterparty, counterparty_field): (Option<Ref<Counterparty>>, &str),
-    header: &Row,
     (rows, rows_field): (usize, &str),
 ) -> Result<Vec<FieldError>> {
+    let (org, date) = (&doc.org, doc.date);
     let mut out = Vec::new();
-    let Some(s) = SaleStatement::of_header(header)? else {
+    let Some(s) = SaleStatement::of_header(&doc.header)? else {
         return Ok(out);
     };
     let f = PersonSaleFields::F;
@@ -960,27 +1024,8 @@ pub fn check(
         let (field, message) = e.field_message();
         out.push(FieldError::new(field, message));
     }
-    if matches!(seller, Seller::Nonresident(_)) && s.treaty {
-        // «Підставою для звільнення … є подання нерезидентом … довідки» (п. 103.4); without it the
-        // income is taxed by the law of Ukraine (п. 103.10).
-        let stated = PersonSaleFields::read_draft(header).strict()?;
-        for (field, missing) in [
-            (
-                f.residence_certificate_country.name(),
-                stated.residence_certificate_country.is_none(),
-            ),
-            (
-                f.residence_certificate_date.name(),
-                stated.residence_certificate_date.is_none(),
-            ),
-        ] {
-            if missing {
-                out.push(FieldError::new(
-                    field,
-                    "Вкажіть країну й дату довідки про резидентство: без неї звільнення за міжнародним договором немає, і ПДФО утримується (п. 103.4, 103.10 ПКУ)",
-                ));
-            }
-        }
+    if matches!(seller, Seller::Nonresident(_)) && s.treaty.is_some() {
+        out.extend(treaty_errors(doc)?);
     }
     let valid = match &data.edrpou {
         Some(code) => kernel::requisites::check_rnokpp(code).is_ok(),

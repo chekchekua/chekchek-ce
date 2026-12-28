@@ -5,33 +5,37 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::Datelike;
-use engine::prelude::*;
-use kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val};
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val};
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 
-use crate::hr::Employee;
-use crate::hr::Timeline;
-use crate::hr::{PersonInfo, PspDecision};
-use crate::payroll::calc::esv::{
-    EsvFixed, EsvLine, EsvPart, diia_esv_person_month, esv_person_month, esv_prev,
-};
-use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS, T_TAXES, accrual_rows};
-use crate::payroll::documents::interim;
+use crate::hr::{Employee, PersonInfo, Timeline};
+use crate::payroll::calc::deductions::{self, PayrollMonth};
+use crate::payroll::calc::esv::EsvLine;
+use crate::payroll::calc::premiums;
+use crate::payroll::calc::vacation_storno::is_storno;
+use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS, T_TAXES};
 use crate::payroll::documents::payroll_accrual::model::AccrualLine;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::taxes::{reasons, zero_t};
 use crate::payroll::explain::taxes as rule;
-use crate::payroll::model::catalogs::accrual_kind::{AccrualKind, Kinds, Method, kind_codes};
-use crate::payroll::model::rates::Rates;
-use crate::payroll::registers::payroll_accruals::{
-    ACCRUALS, employee_action_facts, employee_facts_from, history_bound,
-};
-use engine::kinds::Employee as EmployeeKind;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
-use kernel::Percent;
+use crate::payroll::model::catalogs::accrual_kind::{AccrualKind, ExemptRule, Kinds, kind_codes};
+use crate::payroll::model::norms as payroll_norms;
+use crate::payroll::model::rates::{self, Rates, ReliefKind, deduction_limits, esv_relief};
+use crate::payroll::registers::payroll_accruals::{employee_facts_from, history_bound};
 
+mod contribution;
+mod last_payment;
+mod psp;
+mod records;
+mod withheld;
 mod write;
 
+use contribution::Contributions;
+pub use last_payment::MonthTaxes;
+pub(crate) use last_payment::recalculate as recalculate_last_payment;
+use records::TaxMonth;
 use write::net_pay_trace;
 pub use write::{put_traces, write_taxes};
 
@@ -57,7 +61,9 @@ pub struct EmployeeTaxes {
     /// Part of the month's military levy base accrued by this document.
     pub own_military_levy_base: Amount,
     pub psp: Amount,
-    /// Kind of the social tax benefit applied (`engine::core_catalogs::PSP_KINDS`).
+    /// Part of `psp` the last payment to a dismissed employee applied, in its own PDFO base.
+    pub other_psp: Amount,
+    /// Kind of the social tax benefit applied (`module_sdk_ledger::core_catalogs::PSP_KINDS`).
     pub psp_kind: String,
     /// PDFO and military levy withheld by the separate documents of the month.
     pub other_pdfo: Amount,
@@ -417,35 +423,13 @@ pub fn esv_minimum_refusal(
         Some(reasons::ESV_MIN_NONFIXED_HOURS)
     } else if person.disabled_on(emp, a.last_day()) {
         Some(reasons::ESV_MIN_DISABLED)
+    } else if esv_relief(env.ctx, &env.org, a)?.is_some_and(|r| r.kind == ReliefKind::Society) {
+        Some(reasons::ESV_MIN_SOCIETY)
     } else if !full_month(env, emp, tl, a)? {
         Some(reasons::ESV_MIN_INCOMPLETE_MONTH)
     } else {
         None
     })
-}
-
-/// Whether the document accrues the employee's forced absence average for month `action`, and the
-/// rule of a minimum contribution for each month of the absence is in force in the accrual month
-/// `p` (`payroll.esv_min_each_month_forced_absence`).
-fn forced_absence_minimum(
-    env: &Env<'_>,
-    rows: &[AccrualRow],
-    emp: &Id,
-    action: Period,
-    p: Period,
-) -> Result<bool> {
-    let any = rows.iter().any(|r| {
-        r.employee == *emp
-            && r.action == action
-            && r.amount.is_positive()
-            && env
-                .kinds
-                .get(&r.kind)
-                .is_some_and(|k| k.method == Method::ForcedAbsence)
-    });
-    Ok(any
-        && crate::payroll::model::norms::ESV_MIN_EACH_MONTH_FORCED_ABSENCE
-            .in_force(env.ctx, p.last_day())?)
 }
 
 pub(crate) fn employees_in_order(rows: &[AccrualRow]) -> Vec<Id> {
@@ -471,695 +455,79 @@ pub(crate) fn psp_month(kind: &AccrualKind, action: Period, registered: Period) 
     }
 }
 
-/// Wage income of month `p` for the PSP limit (ПКУ пп. 169.4.1; [`psp_month`]): the rows of this
-/// document (registered in `p`) and of the other documents (registered by the document date) that
-/// count in `p`, returned as `(this document, the other documents)`.
-fn psp_income_of_month(
-    env: &Env<'_>,
-    rows: &[AccrualRow],
-    employee: Ref<EmployeeKind>,
-    p: Period,
-    bound: MomentBound,
-    doc: Option<AnyDocRef>,
-) -> Result<(Amount, usize, Amount)> {
-    let counts = |k: &Id, action: Period, registered: Period| {
-        env.kinds.get(k).is_some_and(|k| {
-            k.pdfo && k.psp_income && !k.tax_only && psp_month(k, action, registered) == p
-        })
-    };
-    let mine: Vec<&AccrualRow> = rows
-        .iter()
-        .filter(|r| r.employee == employee.id() && counts(&r.kind, r.action, p))
-        .collect();
-    let own: Amount = mine.iter().map(|r| r.amount).sum();
-    // Reads the facts that can count in `p` by their keys, not from the employee's history. The
-    // kinds with kept earnings count by the month of action, so these are their facts with month of
-    // action `p`; the others count by the month of their document, so these are their facts dated
-    // in `p` (the two sets do not overlap).
-    let kept = env.kinds.ids_where(|k| k.method.kept_earnings());
-    let by_action = employee_action_facts(env.ctx, &env.org, employee, p, &kept, bound, doc)?;
-    let dated = env.month_facts(p, bound, doc)?;
-    let others: Amount = by_action
-        .iter()
-        .chain(
-            dated
-                .iter()
-                .filter(|f| f.employee == employee.id() && !kept.contains(&f.kind)),
-        )
-        .filter(|f| counts(&f.kind, f.action, Period::of(f.moment.date)))
-        .map(|f| f.amount)
-        .sum();
-    Ok((own, mine.len(), others))
-}
-
-/// Employees absent in month `p` for whom the document accrues nothing, but whose ESV base of `p`
-/// was accrued earlier below the minimum wage: the maternity benefit of a later month of the leave,
-/// accrued in the month the leave started. The month stays full (the employment continues), and its
-/// ESV is charged on at least the minimum wage (ч. 5 ст. 8 Закону № 2464-VI; ЗІР 201.04 № 39798:
-/// «якщо після помісячного розподілу суми допомоги … така сума за повний місяць становить менше
-/// мінімального розміру заробітної плати, єдиний внесок розраховується як добуток розміру
-/// мінімальної заробітної плати … та ставки»). The month's payroll charges the addition.
-fn base_only_employees(
-    env: &Env<'_>,
-    p: Period,
-    present: &[Id],
-    rates: &Rates,
-    bound: MomentBound,
-    doc: &Id,
-    interim: &BTreeSet<Id>,
-) -> Result<Vec<Id>> {
-    // Loads the month's absences of the employees without rows through the index of parties, in one
-    // load for all of them. The list keeps the order of the organization's [`Absences::load`]
-    // (documents in the order of the books, the travellers of a trip in the order of its rows, then
-    // the suspensions by employee), so the rows of the table `taxes` come in that order.
-    let absent: Vec<Id> = env
-        .employees()
-        .map(|e| e.id)
-        .filter(|id| !present.contains(id))
-        .collect();
-    let month = env.absences_of(&absent)?;
-    let mut out: Vec<Id> = Vec::new();
-    for a in month
-        .list
-        .iter()
-        .filter(|a| a.from <= p.last_day() && p.first_day() <= a.to)
-    {
-        if out.contains(&a.employee) {
-            continue;
-        }
-        let emp = Employee::load(env.ctx, &a.employee)?;
-        if emp.org != Some(env.org) || !emp.is_main() || emp.employment.is_contractor() {
-            continue;
-        }
-        let prev = esv_prev(
-            env,
-            emp.reference(),
-            p,
-            bound,
-            Some(AnyDocRef(*doc)),
-            interim,
-        )?;
-        if prev.base.is_positive() && prev.eff < rates.min_wage {
-            out.push(emp.id);
-        }
-    }
-    Ok(out)
-}
-
-/// One record in the [`compute_taxes`] computation.
-struct Rec {
-    emp: Employee,
-    /// Its row number in the table `taxes`.
-    idx: usize,
-    own: IncomeSums,
-    other: IncomeSums,
-    other_pdfo: Amount,
-    other_ml: Amount,
-    /// The month's wage income for the PSP limit, from this document and from the others.
-    psp_own: Amount,
-    psp_own_rows: usize,
-    psp_others: Amount,
-}
-
-/// A person's wage income for the month for the PSP limit, as a trace value (the person's records,
-/// in this document and the others).
-fn psp_income_t(c: &mut Calc, group: &[&Rec], p: Period) -> Val {
-    let mut terms = Vec::new();
-    for r in group {
-        let emp = r.emp.id;
-        let n = r.psp_own_rows;
-        terms.push(c.amount("income", r.psp_own, || {
-            Source::rows(T_ACCRUALS, n)
-                .filter("employee", emp)
-                .filter("actionPeriod", p)
-        }));
-        if !r.psp_others.is_zero() {
-            terms.push(c.amount("otherIncome", r.psp_others, || {
-                Source::register(ACCRUALS)
-                    .filter("employee", emp)
-                    .filter("actionPeriod", p)
-            }));
-        }
-    }
-    if terms.len() == 1 {
-        terms.remove(0)
-    } else {
-        c.sum(&terms)
-    }
-}
-
 /// The source of a field in row `i` of the table `taxes`.
 fn tax_field(i: usize, field: &str) -> Source {
     Source::field(format!("{T_TAXES}/{i}/{field}"))
 }
-
 /// Computes the taxes of the document's rows: PSP, PDFO and military levy on the month's income
 /// (with the month's separate accrual documents, minus what they withheld), ESV by months of action
 /// net of what other documents already charged, aggregated by person; and deductions.
 ///
-/// Every number is a value of the trace builder (`kernel::trace::Calc`). While the recalculation of
+/// Every number is a value of the trace builder (`module_sdk_ledger::kernel::trace::Calc`). While
+/// the recalculation of
 /// `doc.save` records (`ctx.explain()`), the rows get the traces of their PDFO base, PSP, PDFO,
 /// military levy, net and ESV ([`put_traces`]); otherwise nothing is built.
 pub fn compute_taxes(env: &Env<'_>, doc: &Document, p: Period) -> Result<TaxResult> {
-    // `Env::month_facts`, used by `esv_prev` and `psp_income_of_month`, reads the accruals dated in
-    // a month once for all the employees and months of the computation.
-    let ex = env.ctx.explain();
-    let rows = accrual_rows(doc, p)?;
-    let row_index = accrual_row_index(doc, p)?;
-    let interim = interim::load_month(env.ctx, &env.org, p)?;
-    let interim_ids: BTreeSet<Id> = interim.iter().map(|d| d.id).collect();
-    let rates = Rates::of_month(env.ctx, &env.org, p)?;
-    let bound = history_bound(doc);
-    let mut out = TaxResult::default();
-    let mut month_rates: HashMap<Period, Rates> = HashMap::new();
-    let mut employees = employees_in_order(&rows);
-    for d in &interim {
-        for r in &d.rows {
-            if !employees.contains(&r.employee) {
-                employees.push(r.employee);
-            }
-        }
-    }
-    let base_only = base_only_employees(env, p, &employees, &rates, bound, &doc.id, &interim_ids)?;
-    employees.extend(base_only.iter().copied());
-    let mut calcs: Vec<Rec> = Vec::new();
-    for (idx, emp_id) in employees.iter().enumerate() {
-        let emp = Employee::load(env.ctx, emp_id)?;
-        let own = IncomeSums::of_indexed(&env.kinds, &rates, &rows, &row_index, emp_id)?;
-        let mut other = IncomeSums::default();
-        let (mut other_pdfo, mut other_ml) = (Amount::ZERO, Amount::ZERO);
-        for d in &interim {
-            let src = || {
-                TermSource::Doc(DocRef::new(
-                    d.id,
-                    d.doc_type.clone(),
-                    d.number.clone(),
-                    d.date,
-                ))
-            };
-            for r in d.rows.iter().filter(|r| &r.employee == emp_id) {
-                other.add_term(env.kinds.require(&r.kind)?, r, &rates, Some(src()));
-            }
-            for t in d.taxes.iter().filter(|t| &t.employee == emp_id) {
-                other_pdfo += t.pdfo;
-                other_ml += t.military_levy;
-            }
-        }
-        let (psp_own, psp_own_rows, psp_others) = psp_income_of_month(
-            env,
-            &rows,
-            emp.reference(),
-            p,
-            bound,
-            Some(AnyDocRef(doc.id)),
-        )?;
-        calcs.push(Rec {
-            emp,
-            idx,
-            own,
-            other,
-            other_pdfo,
-            other_ml,
-            psp_own,
-            psp_own_rows,
-            psp_others,
-        });
-    }
-    // Persons in the order of their first record.
-    let mut persons: Vec<String> = Vec::new();
-    for c in &calcs {
-        let key = c.emp.person_key();
-        if !persons.contains(&key) {
-            persons.push(key);
-        }
-    }
+    let month = TaxMonth::read(env, doc, p)?;
+    let records = month.records()?;
+
     let mut taxes: HashMap<Id, EmployeeTaxes> = HashMap::new();
-    let mut esv_lines: Vec<EsvLine> = Vec::new();
-    for key in &persons {
-        let group: Vec<&Rec> = calcs
-            .iter()
-            .filter(|c| &c.emp.person_key() == key)
-            .collect();
-        let info = PersonInfo::of(env.ctx, &group[0].emp)?;
-        // PSP: one benefit per person, and the limit counts the wage income of all the person's
-        // records (the same tax agent). The person's benefit goes to the record of the main place
-        // of work, else of an external part-time job: one benefit from one employer (п. 169.1 ПКУ)
-        // at one place the payer chooses by application (пп. 169.2.1, 169.2.2). An internal
-        // part-time job takes what the main record leaves (п. 169.1: the wage income from one
-        // employer).
-        let holder = group.iter().position(|c| c.emp.is_main()).or_else(|| {
-            group
-                .iter()
-                .position(|c| c.emp.employment == crate::hr::EmploymentType::ExternalCombo)
-        });
-        let decision = holder.map(|h| info.psp_decision(&group[h].emp, p, &rates.psp_coefs));
-        let mut order: Vec<usize> = holder.into_iter().collect();
-        order.extend((0..group.len()).filter(|g| Some(*g) != holder));
-        // The person's benefit and its kind, before the records' bases are processed.
-        let mut granted: Option<(Val, String, Option<Reason>)> = None;
-        // The `taxes` rows that took a part of the benefit.
-        let mut applied: Vec<(usize, Amount)> = Vec::new();
-        let mut psps: HashMap<Id, (Amount, Option<Trace>, Option<Reason>, String)> = HashMap::new();
-        for gi in order {
-            let c = group[gi];
-            let i = c.idx;
-            let pdfo_base = c.own.pdfo_base + c.other.pdfo_base;
-            let mut cp = ex.calc();
-            let mut refusal: Option<Reason> = None;
-            let mut psp_kind = String::new();
-            let remainder = granted
-                .clone()
-                .filter(|_| c.emp.employment == crate::hr::EmploymentType::InternalCombo);
-            let psp_v = match (&decision, Some(gi) == holder, remainder) {
-                (Some(PspDecision::Granted(g)), true, _) => {
-                    let income = psp_income_t(&mut cp, &group, p);
-                    let base = rates.psp_amount_t(&mut cp, "benefit");
-                    let limit = rates.psp_limit_t(&mut cp, "limit");
-                    let emp = c.emp.id;
-                    let (person, from_card) = (c.emp.person, g.children_from_card);
-                    let children = cp.count("children", g.children.max(0), || {
-                        if from_card {
-                            Source::catalog("person", person.id(), "children")
-                        } else {
-                            Source::catalog(crate::hr::EMPLOYEE, emp, "pspChildren")
-                        }
-                    });
-                    let (benefit, limit) = rules::psp_right_t(
-                        &mut cp,
-                        g.size,
-                        &children,
-                        &base,
-                        &limit,
-                        &rates.psp_coefs,
-                    );
-                    if g.size != rules::PspSize::Basic {
-                        let kind = g.kind.clone();
-                        cp.note(|| {
-                            Reason::new(reasons::PSP_SIZE)
-                                .param("kind", kernel::trace::Value::text(kind))
-                                .param("children", &children)
-                        });
-                    }
-                    let v = rules::psp_t(&mut cp, &income, true, &benefit, &limit);
-                    if v.is_positive() {
-                        psp_kind = g.kind.clone();
-                        // The reason on the benefit node goes with it to the records that take the
-                        // remainder (a trace names every reason of its nodes).
-                        let why = ex.is_on().then(|| {
-                            Reason::new(reasons::PSP_APPLIED)
-                                .param("income", &income)
-                                .param("limit", &limit)
-                        });
-                        granted = Some((v.clone(), g.kind.clone(), why));
-                        let base = cp.amount("pdfoBase", pdfo_base, || tax_field(i, "pdfoBase"));
-                        if base.decimal() < v.decimal() {
-                            let m = cp.min(&v, &base);
-                            cp.because(m, || {
-                                Reason::new(reasons::PSP_LIMITED_BY_INCOME).param("pdfoBase", &base)
-                            })
-                        } else {
-                            v
-                        }
-                    } else {
-                        if ex.is_on() {
-                            refusal = rules::taxes::psp_refusal(&income, &limit);
-                        }
-                        v
-                    }
-                }
-                (Some(PspDecision::Refused(code)), true, _) => {
-                    // Without an application, the month's income is checked against the highest
-                    // limit the person could have. Above it, the benefit is impossible even with an
-                    // application, and that is then the reason (пп. 169.4.1 before пп. 169.2.2 ПКУ,
-                    // `rules::taxes::psp_refusal_ordered`).
-                    let why = if *code == reasons::PSP_NO_APPLICATION {
-                        let income = psp_income_t(&mut cp, &group, p);
-                        let limit = rates.psp_limit_t(&mut cp, "limit");
-                        let (n, from_card) = info.psp_children_known(&c.emp, p.last_day());
-                        let (emp, person) = (c.emp.id, c.emp.person);
-                        let children = cp.count("children", n, || {
-                            if from_card {
-                                Source::catalog("person", person.id(), "children")
-                            } else {
-                                Source::catalog(crate::hr::EMPLOYEE, emp, "pspChildren")
-                            }
-                        });
-                        let limit = rules::taxes::psp_highest_limit_t(&mut cp, &children, &limit);
-                        rules::taxes::psp_refusal_ordered(code, &income, &limit)
-                    } else {
-                        Reason::new(code)
-                    };
-                    if ex.is_on() {
-                        refusal = Some(why.clone());
-                    }
-                    cp.note(why);
-                    zero_t(&mut cp)
-                }
-                (_, false, Some((whole, kind, why))) => {
-                    if let Some(r) = why {
-                        cp.note(r);
-                    }
-                    // What the other records of the employer took.
-                    let used: Vec<Val> = applied
-                        .iter()
-                        .map(|(row, a)| {
-                            let row = *row;
-                            cp.amount("pspOtherRecords", *a, || tax_field(row, "psp"))
-                        })
-                        .collect();
-                    let used = match used.len() {
-                        0 => zero_t(&mut cp),
-                        1 => used[0].clone(),
-                        _ => cp.sum(&used),
-                    };
-                    let left = cp.sub_nonzero(&whole, &used);
-                    if left.is_positive() {
-                        psp_kind = kind;
-                        let left = cp.because(left, reasons::PSP_EMPLOYER_REMAINDER);
-                        let base = cp.amount("pdfoBase", pdfo_base, || tax_field(i, "pdfoBase"));
-                        if base.decimal() < left.decimal() {
-                            let m = cp.min(&left, &base);
-                            cp.because(m, || {
-                                Reason::new(reasons::PSP_LIMITED_BY_INCOME).param("pdfoBase", &base)
-                            })
-                        } else {
-                            left
-                        }
-                    } else {
-                        cp.note(reasons::PSP_OTHER_RECORD);
-                        if ex.is_on() {
-                            refusal = Some(Reason::new(reasons::PSP_OTHER_RECORD));
-                        }
-                        zero_t(&mut cp)
-                    }
-                }
-                _ => {
-                    cp.note(reasons::PSP_OTHER_RECORD);
-                    if ex.is_on() {
-                        refusal = Some(Reason::new(reasons::PSP_OTHER_RECORD));
-                    }
-                    zero_t(&mut cp)
-                }
-            };
-            let psp = psp_v.amount();
-            if psp.is_positive() {
-                applied.push((i, psp));
-            }
-            let psp_trace = cp.finish(rule::PSP, &psp_v);
-            psps.insert(c.emp.id, (psp, psp_trace, refusal, psp_kind));
+    // The ESV lines with the number of the employee's row in the table `taxes`.
+    let mut esv: Vec<(usize, EsvLine)> = Vec::new();
+    let mut contributions = Contributions::new(&month);
+    for person in records::persons(&records) {
+        let info = PersonInfo::of(env.ctx, &person.records[0].emp)?;
+        let benefits = psp::of_person(&month, &person.records, &info);
+        for (record, psp) in person.records.iter().zip(benefits) {
+            taxes.insert(record.emp.id, withheld::record_taxes(&month, record, psp));
         }
-        for c in &group {
-            let i = c.idx;
-            let pdfo_base = c.own.pdfo_base + c.other.pdfo_base;
-            let ml_base = c.own.military_levy_base + c.other.military_levy_base;
-            let terms = || {
-                c.own
-                    .terms
-                    .iter()
-                    .chain(&c.other.terms)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            // the PDFO base (`payroll.income_bases`)
-            let pdfo_base_trace = if ex.is_on() {
-                let mut cb = ex.calc();
-                let b = base_t(&mut cb, &terms(), &rates, BaseOf::Pdfo);
-                cb.finish(rule::INCOME_BASES, &b)
-            } else {
-                None
-            };
-            // saturate: an employee without a decision on the PSP gets none
-            let (psp, psp_trace, refusal, psp_kind) = psps.remove(&c.emp.id).unwrap_or_default();
-            // PDFO (`payroll.pdfo`; for a Дія Сіті specialist, `payroll.pdfo_diia_city`).
-            let mut ct = ex.calc();
-            let income = ct.amount("income", pdfo_base, || tax_field(i, "pdfoBase"));
-            let psp_t = if psp.is_zero() {
-                if let Some(r) = refusal.clone() {
-                    ct.note(r);
-                }
-                zero_t(&mut ct)
-            } else {
-                ct.child("psp", psp_trace.clone(), psp)
-            };
-            let rate = rates.pdfo_rate_t(&mut ct, "rate");
-            let (month_tax, pdfo_rule) = match rates.diia_percent_for(&c.emp) {
-                Some(diia_percent) => {
-                    let pref = c.own.diia_base + c.other.diia_base;
-                    let emp = c.emp.id;
-                    let n = c.own.diia_rows + c.other.diia_rows;
-                    let pref = ct.amount("preferential", pref, || {
-                        Source::rows(T_ACCRUALS, n)
-                            .filter("employee", emp)
-                            .filter("diiaPreferential", true)
-                    });
-                    let general = ct.sub_nonzero(&income, &pref);
-                    let diia_rate = rates.diia_percent_t(&mut ct, "diiaRate", diia_percent);
-                    (
-                        rules::pdfo_diia_t(&mut ct, &general, &pref, &psp_t, &rate, &diia_rate),
-                        rule::PDFO_DIIA_CITY,
-                    )
-                }
-                None => (rules::pdfo_t(&mut ct, &income, &psp_t, &rate), rule::PDFO),
-            };
-            let other = ct.amount("otherPdfo", c.other_pdfo, || tax_field(i, "otherPdfo"));
-            let pdfo_v = ct.sub_nonzero(&month_tax, &other);
-            let pdfo = pdfo_v.amount();
-            let pdfo_trace = ct.finish(pdfo_rule, &pdfo_v);
-            // The military levy (`payroll.military_levy`); its base is `payroll.income_bases`.
-            let mut cm = ex.calc();
-            let base_trace = if ex.is_on() {
-                let mut n = cm.nested();
-                let b = base_t(&mut n, &terms(), &rates, BaseOf::MilitaryLevy);
-                n.finish(rule::INCOME_BASES, &b)
-            } else {
-                None
-            };
-            let base = cm.child("base", base_trace, ml_base);
-            let rate = rates.military_levy_rate_t(&mut cm, "rate");
-            let levy = rules::military_levy_t(&mut cm, &base, &rate);
-            let other = cm.amount("otherMilitaryLevy", c.other_ml, || {
-                tax_field(i, "otherMilitaryLevy")
-            });
-            let ml_v = cm.sub_nonzero(&levy, &other);
-            let military_levy = ml_v.amount();
-            let ml_trace = cm.finish(rule::MILITARY_LEVY, &ml_v);
-            taxes.insert(
-                c.emp.id,
-                EmployeeTaxes {
-                    employee: c.emp.id,
-                    row: c.idx,
-                    accrued: c.own.accrued,
-                    other_accrued: c.other.accrued,
-                    benefit: c.own.benefit + c.other.benefit,
-                    pdfo_base,
-                    own_pdfo_base: c.own.pdfo_base,
-                    military_levy_base: ml_base,
-                    own_military_levy_base: c.own.military_levy_base,
-                    psp,
-                    psp_kind,
-                    other_pdfo: c.other_pdfo,
-                    other_military_levy: c.other_ml,
-                    pdfo,
-                    military_levy,
-                    esv: Amount::ZERO,
-                    deductions: Amount::ZERO,
-                    storno_unwithheld: Amount::ZERO,
-                    to_pay: c.own.accrued - pdfo - military_levy,
-                    traces: TaxTraces {
-                        pdfo_base: pdfo_base_trace,
-                        psp: psp_trace,
-                        pdfo: pdfo_trace,
-                        military_levy: ml_trace,
-                        to_pay: None,
-                    },
-                },
-            );
-        }
-        // ESV by months of action
-        let mut actions: BTreeSet<Period> = BTreeSet::new();
-        for c in &group {
-            actions.extend(c.own.esv.keys().copied());
-            actions.extend(c.other.esv.keys().copied());
-            if base_only.contains(&c.emp.id) {
-                actions.insert(p);
-            }
-        }
-        let in_doc: BTreeSet<Id> = group.iter().map(|c| c.emp.id).collect();
-        for action in actions {
-            if let std::collections::hash_map::Entry::Vacant(e) = month_rates.entry(action) {
-                e.insert(Rates::of_month(env.ctx, &env.org, action)?);
-            }
-            let mr = &month_rates[&action];
-            let mut parts = Vec::new();
-            for c in &group {
-                // saturate: a month with no ESV base accruals of the employee in this document has
-                // a base of 0
-                let base_own = c.own.esv.get(&action).copied().unwrap_or(Amount::ZERO);
-                // saturate: a month with no ESV base accruals of the employee in the other
-                // documents of the month has a base of 0
-                let base_interim = c.other.esv.get(&action).copied().unwrap_or(Amount::ZERO);
-                let base = base_own + base_interim;
-                // saturate: a month with no preferential (Дія Сіті) ESV base of the employee in
-                // this document counts as 0
-                let pref_base = c.own.diia_esv.get(&action).copied().unwrap_or(Amount::ZERO)
-                    + c.other
-                        .diia_esv
-                        .get(&action)
-                        .copied()
-                        // saturate: a month with no preferential (Дія Сіті) ESV base of the
-                        // employee in the other documents counts as 0
-                        .unwrap_or(Amount::ZERO);
-                let tl = Timeline::load(env.ctx, &env.org, &c.emp)?;
-                let prev = esv_prev(
-                    env,
-                    c.emp.reference(),
-                    action,
-                    bound,
-                    Some(AnyDocRef(doc.id)),
-                    &interim_ids,
-                )?;
-                if base.is_zero() && prev.base.is_zero() && prev.eff.is_zero() {
-                    continue;
-                }
-                let min_refusal = if action <= p {
-                    esv_minimum_refusal(env, &c.emp, &info, &tl, action)?
-                } else {
-                    Some(reasons::ESV_MIN_LATER_MONTH)
-                };
-                // «сума єдиного внеску, нарахована за кожний місяць вимушеного прогулу … не може
-                // бути меншою за розмір мінімального страхового внеску» (абз. 2 ч. 2 ст. 7 Закону
-                // № 2464-VI у ред. Закону № 4697-IX; the version of the norm is the one in force on
-                // the accrual date): a month of forced absence gets the minimum even though it is
-                // not a full month in employment. The other refusals (not the main place, a
-                // disability, the non-fixed hours) still apply (unverified).
-                let min_refusal = if min_refusal == Some(reasons::ESV_MIN_INCOMPLETE_MONTH)
-                    && action < p
-                    && forced_absence_minimum(env, &rows, &c.emp.id, action, p)?
-                {
-                    None
-                } else {
-                    min_refusal
-                };
-                parts.push(EsvPart {
-                    emp: &c.emp,
-                    base,
-                    base_own,
-                    // saturate: the source of the trace: a month without ESV rows of the employee counts 0 rows
-                    own_rows: c.own.esv_rows.get(&action).copied().unwrap_or(0),
-                    base_interim,
-                    row: None,
-                    prev,
-                    min_applies: min_refusal.is_none(),
-                    min_refusal,
-                    disabled: info.disabled_on(&c.emp, action.last_day()),
-                    pref_base: if crate::payroll::queries::diia::is_specialist(&c.emp) {
-                        pref_base
-                    } else {
-                        Amount::ZERO
-                    },
-                });
-            }
-            if parts.is_empty() {
-                continue;
-            }
-            // For грошове забезпечення військовослужбовців, поліцейських, осіб рядового і
-            // начальницького складу, the maximum base of the person's month is that of the military
-            // pay (ст. 39 Закону № 4059-IX у ред. Закону № 4561-IX — з 01.08.2025; ст. 32 Закону
-            // № 4695-IX — 2026 рік).
-            let military_rates;
-            let mr = if group.iter().any(|c| {
-                c.own.military_esv.contains(&action) || c.other.military_esv.contains(&action)
-            }) {
-                military_rates = mr.clone().with_military_pay(env.ctx, action)?;
-                &military_rates
-            } else {
-                mr
-            };
-            // The person's other records keep what other documents charged for them. For the
-            // records of the other pool of the minimum contribution (the gig fee), only their base
-            // counts (the payroll has no contractors).
-            let pool = crate::payroll::queries::diia::esv_pool(parts[0].emp);
-            let mut fixed = EsvFixed::default();
-            let mut cross_eff = Amount::ZERO;
-            for other in env.persons.get(key).into_iter().flatten() {
-                if in_doc.contains(&other.id) {
-                    continue;
-                }
-                let mut prev = esv_prev(
-                    env,
-                    other.reference(),
-                    action,
-                    bound,
-                    Some(AnyDocRef(doc.id)),
-                    &interim_ids,
-                )?;
-                if !crate::payroll::queries::diia::is_specialist(other) {
-                    prev.pref_base = Amount::ZERO;
-                }
-                if crate::payroll::queries::diia::esv_pool(other) == pool {
-                    fixed.add(other, &prev);
-                } else {
-                    cross_eff += prev.eff;
-                }
-            }
-            // Дія Сіті: the minimum contribution of a specialist (ч. 14¹ ст. 8 Закону № 2464-VI)
-            let diia = mr
-                .diia_pdfo_rate
-                .and_then(|_| diia_esv_person_month(&parts, action, mr, &fixed, cross_eff, ex));
-            let lines = match diia {
-                Some(lines) => lines,
-                None => esv_person_month(
-                    &parts,
-                    action,
-                    mr,
-                    fixed.sums.eff + cross_eff,
-                    fixed.sums.base,
-                    ex,
-                    rule::ESV,
-                ),
-            };
-            for line in lines {
-                if let Some(t) = taxes.get_mut(&line.employee) {
-                    t.esv += line.esv;
-                }
-                esv_lines.push(line);
-            }
+        for line in contributions.of_person(&person, &info)? {
+            let t = taxes_of(&mut taxes, line.employee)?;
+            t.esv += line.esv;
+            esv.push((t.row, line));
         }
     }
-    // deductions after the taxes
-    let lines =
-        crate::payroll::calc::deductions::compute(env, doc, p, &rows, &interim, &taxes, &rates)?;
-    for l in &lines {
-        if let Some(t) = taxes.get_mut(&l.employee) {
-            t.deductions += l.withheld;
-            t.to_pay -= l.withheld;
+
+    // The deductions are taken after the taxes.
+    let deductions = deductions::compute(&PayrollMonth {
+        env,
+        doc,
+        p,
+        rows: &month.rows,
+        interim: &month.interim,
+        taxes: &taxes,
+        rates: &month.rates,
+    })?;
+    for line in &deductions {
+        let t = taxes_of(&mut taxes, line.employee)?;
+        t.deductions += line.withheld;
+        t.to_pay -= line.withheld;
+    }
+    let storno = storno_debts(env, doc, p, &month.rows, &mut taxes)?;
+
+    let mut employees: Vec<EmployeeTaxes> = taxes.into_values().collect();
+    employees.sort_by_key(|t| t.row);
+    if month.ex.is_on() {
+        for t in &mut employees {
+            t.traces.to_pay = net_pay_trace(month.ex, t.row, t);
         }
     }
-    out.deductions = lines;
-    out.storno = storno_debts(env, doc, p, &rows, &mut taxes)?;
-    for c in &calcs {
-        if let Some(mut t) = taxes.remove(&c.emp.id) {
-            if ex.is_on() {
-                t.traces.to_pay = net_pay_trace(ex, c.idx, &t);
-            }
-            out.employees.push(t);
-        }
-    }
-    // ESV lines in the order of the employees, months ascending
-    let order: Vec<Id> = out.employees.iter().map(|t| t.employee).collect();
-    esv_lines.sort_by_key(|l| {
-        (
-            order
-                .iter()
-                .position(|e| *e == l.employee)
-                // saturate: as a sort key, an ESV line of an employee who is not among the
-                // document's employees goes last
-                .unwrap_or(usize::MAX),
-            l.action,
-        )
-    });
-    out.esv = esv_lines;
-    Ok(out)
+    esv.sort_by_key(|(row, line)| (*row, line.action));
+    Ok(TaxResult {
+        employees,
+        esv: esv.into_iter().map(|(_, line)| line).collect(),
+        deductions,
+        storno,
+    })
+}
+
+/// The taxes of an employee of the computation.
+fn taxes_of(taxes: &mut HashMap<Id, EmployeeTaxes>, employee: Id) -> Result<&mut EmployeeTaxes> {
+    taxes.get_mut(&employee).ok_or_else(|| {
+        Error::internal(format!(
+            "податки місяця: працівника {employee} немає серед рядків документа"
+        ))
+    })
 }
 
 /// The document's vacation pay storno debts ([`StornoDebt`]); the part above the limit is added
@@ -1173,7 +541,6 @@ fn storno_debts(
     rows: &[AccrualRow],
     taxes: &mut HashMap<Id, EmployeeTaxes>,
 ) -> Result<Vec<StornoDebt>> {
-    use crate::payroll::calc::vacation_storno::is_storno;
     if !rows.iter().any(is_storno) {
         return Ok(Vec::new());
     }
@@ -1186,7 +553,7 @@ fn storno_debts(
     }
     *plain.rows_mut(T_ACCRUALS) = kept;
     let without = compute_taxes(env, &plain, p)?;
-    let limits = crate::payroll::model::rates::deduction_limits(env.ctx, p.last_day())?;
+    let limits = deduction_limits(env.ctx, p.last_day())?;
     let mut out = Vec::new();
     for w in &without.employees {
         let Some(t) = taxes.get_mut(&w.employee) else {
@@ -1223,65 +590,125 @@ fn storno_debts(
     Ok(out)
 }
 
-/// Sets the tax-free part of the rows of kinds with an annual limit (нецільова матеріальна
-/// допомога, ПКУ пп. 170.7.3). Per person, the total for the calendar year of the accrual must not
-/// exceed the income limit of пп. 169.4.1 in force on 1 January (`payroll.psp_income_limit`: 1,4 ×
-/// the subsistence minimum, rounded to 10 UAH; 2026 — 4 660,00). The rows of earlier documents of
-/// the year use the limit first; the excess is taxed.
-pub fn apply_annual_exempt(env: &Env<'_>, doc: &mut Document, p: Period) -> Result<()> {
-    let year_start = p.year_start();
-    let limit = Rates::on(env.ctx, year_start.first_day())?.psp_limit;
+/// Sets the tax-free part of the rows of kinds with a limit ([`ExemptRule`]); the excess is taxed.
+/// The limits follow the parameters in force on 1 January of the year of the accrual:
+///
+/// * нецільова матеріальна допомога (ПКУ пп. 170.7.3): per person, the total for the calendar year
+///   within the income limit of пп. 169.4.1 (`payroll.psp_income_limit`: 1,4 × the subsistence
+///   minimum, rounded to 10 UAH; 2026 — 4 660,00);
+/// * подарунки (пп. 165.1.39): per person, the total for the month within 25 % of the minimum wage
+///   (2026 — 8 647,00 × 25 % = 2 161,75);
+/// * допомога на поховання (пп. 165.1.22 «б»): every row within twice the limit of пп. 169.4.1
+///   (2026 — 9 320,00), because the limit is for one deceased;
+/// * медичне страхування (пп. 164.2.16 «в»): per person, within a share of the wage of the month
+///   ([`premiums::apply_limit`]).
+///
+/// The rows of earlier documents of the year or the month use a shared limit first.
+pub fn apply_exempt_limits(env: &Env<'_>, doc: &mut Document, p: Period) -> Result<()> {
     let bound = history_bound(doc);
     let doc_id = doc.id;
-    let exempt_kind = |k: &Id| env.kinds.get(k).is_some_and(|k| k.annual_exempt);
-    let mut remaining: HashMap<String, Amount> = HashMap::new();
-    let rows = doc.rows_mut(T_ACCRUALS);
-    for r in rows.iter_mut() {
+    let mut remaining: HashMap<(String, ExemptRule), Amount> = HashMap::new();
+    for r in doc.rows_mut(T_ACCRUALS).iter_mut() {
         r.unset(AccrualLine::F.exempt);
     }
+    premiums::apply_limit(env, doc, p)?;
+
+    let rows = doc.rows_mut(T_ACCRUALS);
     for r in rows.iter_mut() {
         let Some(a) = AccrualRow::from_row(r, p)? else {
             continue;
         };
-        if !exempt_kind(&a.kind) || !a.amount.is_positive() {
+        let Some(rule) = env.kinds.get(&a.kind).and_then(|k| k.exempt) else {
+            continue;
+        };
+        if !a.amount.is_positive() || rule == ExemptRule::Insurance {
             continue;
         }
-        let emp = Employee::load(env.ctx, &a.employee)?;
-        let left = match remaining.entry(emp.person_key()) {
-            Entry::Occupied(left) => left.into_mut(),
-            Entry::Vacant(slot) => {
-                // Counts what other documents granted earlier in the year to any record of the
-                // person.
-                let mut used = Amount::ZERO;
-                let mut records = vec![emp.clone()];
-                records.extend(env.same_person(&emp).into_iter().cloned());
-                // Reads each record's movements in the year of `p` (from the first day of the year,
-                // not the employee's whole history).
-                for e in &records {
-                    let from = year_start.first_day();
-                    used += employee_facts_from(
-                        env.ctx,
-                        &env.org,
-                        e.reference(),
-                        from,
-                        bound,
-                        Some(AnyDocRef(doc_id)),
-                    )?
-                    .iter()
-                    .filter(|f| f.moment.date.year() == p.year() && exempt_kind(&f.kind))
-                    .map(|f| f.amount)
-                    .sum::<Amount>();
+        let exempt = if rule == ExemptRule::BurialAid {
+            a.amount.min_of(exempt_limit(env, rule, p)?)
+        } else {
+            let emp = Employee::load(env.ctx, &a.employee)?;
+            let left = match remaining.entry((emp.person_key(), rule)) {
+                Entry::Occupied(left) => left.into_mut(),
+                Entry::Vacant(slot) => {
+                    let used = used_of_limit(env, &emp, rule, p, (bound, doc_id))?;
+                    slot.insert((exempt_limit(env, rule, p)? - used).max_of(Amount::ZERO))
                 }
-                slot.insert((limit - used).max_of(Amount::ZERO))
-            }
+            };
+            let exempt = a.amount.min_of(*left);
+            *left -= exempt;
+            exempt
         };
-        let exempt = a.amount.min_of(*left);
-        *left -= exempt;
         if exempt.is_positive() {
             r.put("exempt", exempt);
         }
     }
     Ok(())
+}
+
+/// The burial aid of the employer not taxed for one deceased, by the norms of 1 January of the year
+/// of `on` (пп. 165.1.22 «б», абз. 1 пп. 169.4.1 ПКУ).
+pub(crate) fn burial_aid_limit(ctx: &dyn BoundedReads, on: Date) -> Result<Amount> {
+    let on = Period::of(on).year_start().first_day();
+    let mult = payroll_norms::BURIAL_AID_EXEMPT_MULT.on(ctx, on)?;
+    Ok(Rates::on(ctx, on)?
+        .psp_limit
+        .mul_dec(mult.exact().decimal()))
+}
+
+/// The tax-free limit of `rule` for an accrual of month `p`.
+fn exempt_limit(env: &Env<'_>, rule: ExemptRule, p: Period) -> Result<Amount> {
+    let on = p.year_start().first_day();
+    match rule {
+        ExemptRule::AnnualAid => Ok(Rates::on(env.ctx, on)?.psp_limit),
+        ExemptRule::BurialAid => burial_aid_limit(env.ctx, on),
+        ExemptRule::MonthlyGifts => {
+            let share = payroll_norms::GIFT_EXEMPT_SHARE
+                .on(env.ctx, on)?
+                .ok_or_else(|| Error::business(payroll_norms::GIFTS_BEFORE_2019))?;
+            Ok(rates::min_wage(env.ctx, on)?.part(share, Rounding::Kopeck))
+        }
+        ExemptRule::Insurance => Err(Error::internal(
+            "межу страхового платежу рахують від зарплати, а не від розміру на 1 січня",
+        )),
+    }
+}
+
+/// What other documents granted earlier under the shared limit of `rule` to any record of the
+/// person: in the year of `p` for the aid, in the month `p` for the gifts. Reads each record's
+/// movements from the first day of that period, not the employee's whole history.
+fn used_of_limit(
+    env: &Env<'_>,
+    emp: &Employee,
+    rule: ExemptRule,
+    p: Period,
+    (bound, doc): (MomentBound, Id),
+) -> Result<Amount> {
+    let (from, to) = match rule {
+        ExemptRule::AnnualAid => (p.year_start().first_day(), p.year_end().last_day()),
+        ExemptRule::MonthlyGifts | ExemptRule::BurialAid | ExemptRule::Insurance => {
+            (p.first_day(), p.last_day())
+        }
+    };
+    let mut records = vec![emp.clone()];
+    records.extend(env.same_person(emp).into_iter().cloned());
+    let mut used = Amount::ZERO;
+    for e in &records {
+        used += employee_facts_from(
+            env.ctx,
+            &env.org,
+            e.reference(),
+            from,
+            bound,
+            Some(AnyDocRef(doc)),
+        )?
+        .iter()
+        .filter(|f| (from..=to).contains(&f.moment.date))
+        .filter(|f| env.kinds.get(&f.kind).and_then(|k| k.exempt) == Some(rule))
+        .map(|f| f.amount)
+        .sum::<Amount>();
+    }
+    Ok(used)
 }
 
 /// An employee's PDFO rates `(general, preferential)` when the Дія Сіті rate applies in the month
@@ -1372,15 +799,15 @@ pub fn tax_parts(
     employee: &Id,
     pdfo: Amount,
     military_levy: Amount,
-) -> rules::PdfoByFeature {
-    let terms: Vec<rules::FeatureTerm> = rows
-        .iter()
-        .filter(|r| &r.employee == employee)
-        .filter_map(|r| kinds.get(&r.kind).map(|k| (k, r)))
-        .filter(|(k, _)| k.pdfo || k.military_levy)
-        .map(|(k, r)| row_term(k, r, rates))
-        .collect();
-    rules::pdfo_by_code(&terms, pdfo, military_levy)
+) -> Result<rules::PdfoByFeature> {
+    let mut terms: Vec<rules::FeatureTerm> = Vec::new();
+    for r in rows.iter().filter(|r| &r.employee == employee) {
+        let k = kinds.require(&r.kind)?;
+        if k.pdfo || k.military_levy {
+            terms.push(row_term(k, r, rates));
+        }
+    }
+    Ok(rules::pdfo_by_code(&terms, pdfo, military_levy))
 }
 
 /// Splits an employee's withholdings between the settlement accounts (661/663):
@@ -1400,13 +827,11 @@ pub fn settlement_split(
     pdfo: Amount,
     military_levy: Amount,
     diia: Option<(Percent, Percent)>,
-) -> Vec<(String, Amount, Amount, Amount)> {
+) -> Result<Vec<(String, Amount, Amount, Amount)>> {
     let mut accounts: BTreeMap<String, (Amount, Amount, Amount)> = BTreeMap::new();
     let mut preferential: BTreeMap<String, Amount> = BTreeMap::new();
     for r in rows.iter().filter(|r| &r.employee == employee) {
-        let Some(k) = kinds.get(&r.kind) else {
-            continue;
-        };
+        let k = kinds.require(&r.kind)?;
         let e = accounts.entry(k.credit_account.clone()).or_insert((
             Amount::ZERO,
             Amount::ZERO,
@@ -1431,14 +856,14 @@ pub fn settlement_split(
         // The employee has no rows in the document (only separate accruals in the month), so the
         // correction of the withholdings goes to 661.
         if pdfo.is_zero() && military_levy.is_zero() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        return vec![(
-            engine::acc::WAGES.code().to_string(),
+        return Ok(vec![(
+            module_sdk_ledger::acc::WAGES.code().to_string(),
             Amount::ZERO,
             pdfo,
             military_levy,
-        )];
+        )]);
     }
     let list: Vec<(String, (Amount, Amount, Amount))> = accounts.into_iter().collect();
     let weights: Vec<Amount> = list
@@ -1458,8 +883,9 @@ pub fn settlement_split(
         military_levy,
         &list.iter().map(|(_, v)| v.2).collect::<Vec<_>>(),
     );
-    list.into_iter()
+    Ok(list
+        .into_iter()
         .enumerate()
         .map(|(i, (acc, v))| (acc, v.0, pdfo[i], ml[i]))
-        .collect()
+        .collect())
 }

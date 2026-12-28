@@ -1,22 +1,23 @@
-//! The computed lines of a Z-report: the forms of payment, the line kinds, the VAT by rate
-//! allocated to the lines and the accounting sale values written off or taken back. The money of
-//! the lines by the forms of payment is shared when the report is posted
-//! (`super::posting::shares`).
+//! The computed lines of a Z-report: the line kinds, the VAT by rate allocated to the lines and the
+//! accounting sale values written off or taken back. The money of the lines by the forms of payment
+//! is shared when the report is posted (`super::posting::shares`).
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::core_catalogs::ItemKind;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref, RegisterRecord};
-use engine::vat::VatRate;
-use kernel::values::unit_codes::UnitCodes;
-use kernel::{Exact, GrossAmount, NetAmount, Rounding, VatSplit};
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::kernel::{Exact, GrossAmount, NetAmount, Percent, Rounding, VatSplit};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, RegisterRecord};
+use module_sdk_ledger::vat::daily_invoice::day_vat;
+use module_sdk_ledger::vat::{VatRate, VatRates};
 
-use super::meta::{Pay, ZReportHeader, ZReportTables};
+use super::excise;
+use super::meta::{Pay, ZLineBaseDraft, ZReportHeader, ZReportTables};
 use crate::documents::common::item_info;
 use crate::domain::balance::Balance;
 use crate::model::catalogs::Store;
+use crate::model::excise::{ExciseGroup, RetailExcise};
 use crate::queries::prices::fallback_price;
 use crate::queries::stock::{doc_moment, stock_balances};
 use crate::registers::RetailSalesRecord;
@@ -48,6 +49,9 @@ pub struct ZLine {
     /// Revenue with VAT (after discounts).
     pub amount: GrossAmount,
     pub vat: Amount,
+    /// The retail excise in [`ZLine::amount`]; `None` for goods without it and for a report kept
+    /// without the rule (`super::excise::applied`).
+    pub excise: Option<LineExcise>,
     /// Accounting sale value written off (sales) or taken back (returns). A return of goods sold on
     /// an earlier day takes back the value at which the goods left 282 on the sale day.
     pub sale: Amount,
@@ -61,16 +65,47 @@ pub struct ZLine {
     /// The calendar day of the line's checks (its `checkDate`, or the date of the Z-report if
     /// blank): the day on which its revenue, VAT and disposal are booked.
     pub day: Date,
-    /// The VIN codes or IMEI of the units of the row (пп. «е» п. 201.1 ПКУ).
-    pub unit_codes: UnitCodes,
-    /// The accountant confirmed the non-standard codes of the row.
-    pub unit_codes_confirmed: bool,
+}
+
+/// The retail excise of a line (ПКУ пп. 213.1.9).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineExcise {
+    pub group: ExciseGroup,
+    /// The rate on top of the base (пп. 215.3.10).
+    pub rate: Percent,
+    pub amount: Amount,
 }
 
 impl ZLine {
-    /// Revenue without VAT.
+    /// The amount with VAT and without the retail excise: the base of the excise (ПКУ
+    /// пп. 214.1.4), and the value the VAT is in (п. 188.1 leaves this excise out of its base).
+    pub fn taxable(&self) -> GrossAmount {
+        match &self.excise {
+            Some(excise) => self.amount - GrossAmount::from_amount(excise.amount),
+            None => self.amount,
+        }
+    }
+
+    /// Revenue without VAT and without the retail excise.
     pub fn net(&self) -> NetAmount {
-        VatSplit::of_gross(self.amount, self.vat).net()
+        VatSplit::of_gross(self.taxable(), self.vat).net()
+    }
+
+    /// The price of a unit with VAT and without the retail excise.
+    pub fn taxable_price(&self) -> Price {
+        // From the price of the check, not from the rounded sums of the rows: the same price of two
+        // rows stays the same.
+        let taxed = match &self.excise {
+            Some(excise) => Exact::from(self.qty) + Exact::from(self.qty) * excise.rate,
+            None => Exact::from(self.qty),
+        };
+        let price = Exact::from(self.amount.amount())
+            .checked_div(taxed)
+            .filter(|_| self.qty.is_positive());
+        let Some(price) = price else {
+            return Price::ZERO;
+        };
+        price.to_price()
     }
 }
 
@@ -114,40 +149,24 @@ fn rounded_up(rounding: Amount) -> Amount {
     }
 }
 
-impl Payments {
-    /// The cash not received (not paid out for the returns) of the sums of the checks.
-    pub fn rounded_off(&self) -> (Amount, Amount) {
-        (
-            rounded_off(self.sales_rounding),
-            rounded_off(self.returns_rounding),
-        )
-    }
+/// A sum of the Z-report: a blank one is zero, as the Z-report prints it.
+pub(super) fn printed<T: Default>(sum: Option<T>) -> T {
+    // saturate: nothing was sold, paid, returned or rounded that way
+    sum.unwrap_or_default()
+}
 
+impl Payments {
     pub fn of(doc: &Document) -> Result<Payments> {
         let h = ZReportHeader::read_draft(&doc.header).strict()?;
         Ok(Payments {
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            sales_cash: h.sales_cash.unwrap_or_default(),
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            sales_card: h.sales_card.unwrap_or_default(),
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            sales_other: h.sales_other.unwrap_or_default(),
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            returns_cash: h.returns_cash.unwrap_or_default(),
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            returns_card: h.returns_card.unwrap_or_default(),
-            // saturate: a blank Z-report sum means nothing was paid or returned that way: zero, as
-            // the Z-report prints it
-            returns_other: h.returns_other.unwrap_or_default(),
-            // saturate: a blank rounding is none (a Z-report without it)
-            sales_rounding: h.sales_rounding.unwrap_or_default(),
-            // saturate: a blank rounding is none (a Z-report without it)
-            returns_rounding: h.returns_rounding.unwrap_or_default(),
+            sales_cash: printed(h.sales_cash),
+            sales_card: printed(h.sales_card),
+            sales_other: printed(h.sales_other),
+            returns_cash: printed(h.returns_cash),
+            returns_card: printed(h.returns_card),
+            returns_other: printed(h.returns_other),
+            sales_rounding: printed(h.sales_rounding),
+            returns_rounding: printed(h.returns_rounding),
         })
     }
 
@@ -182,6 +201,14 @@ impl Payments {
         )
     }
 
+    /// The cash not received (not paid out for the returns) of the sums of the checks.
+    pub fn rounded_off(&self) -> (Amount, Amount) {
+        (
+            rounded_off(self.sales_rounding),
+            rounded_off(self.returns_rounding),
+        )
+    }
+
     pub fn returns_of(&self, pay: Pay) -> Amount {
         match pay {
             Pay::Cash => self.returns_cash,
@@ -206,28 +233,14 @@ pub fn day_payments(doc: &Document) -> Result<BTreeMap<Date, Payments>> {
     for r in rows {
         let Some(day) = r.date else { continue };
         let p = out.entry(day).or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.sales_cash += r.sales_cash.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.sales_card += r.sales_card.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.sales_other += r.sales_other.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.returns_cash += r.returns_cash.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.returns_card += r.returns_card.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        p.returns_other += r.returns_other.unwrap_or_default();
-        // saturate: a blank rounding is none (a Z-report without it)
-        p.sales_rounding += r.sales_rounding.unwrap_or_default();
-        // saturate: a blank rounding is none (a Z-report without it)
-        p.returns_rounding += r.returns_rounding.unwrap_or_default();
+        p.sales_cash += printed(r.sales_cash);
+        p.sales_card += printed(r.sales_card);
+        p.sales_other += printed(r.sales_other);
+        p.returns_cash += printed(r.returns_cash);
+        p.returns_card += printed(r.returns_card);
+        p.returns_other += printed(r.returns_other);
+        p.sales_rounding += printed(r.sales_rounding);
+        p.returns_rounding += printed(r.returns_rounding);
     }
     Ok(out)
 }
@@ -255,22 +268,18 @@ pub fn tax_groups(doc: &Document) -> Result<BTreeMap<VatRate, TaxGroup>> {
             continue;
         };
         let g = out.entry(rate).or_default();
-        // saturate: a blank amount in a Z-report tax group is zero, as the Z-report prints it
-        g.sales_gross += row.sales_gross.unwrap_or_default();
-        // saturate: a blank VAT in a Z-report tax group is zero, as the Z-report prints it
-        g.sales_vat += row.sales_vat.unwrap_or_default();
-        // saturate: a blank returns amount of a tax group means nothing was returned
-        g.returns_gross += row.returns_gross.unwrap_or_default();
-        // saturate: a blank returns VAT of a tax group means nothing was returned
-        g.returns_vat += row.returns_vat.unwrap_or_default();
+        g.sales_gross += printed(row.sales_gross);
+        g.sales_vat += printed(row.sales_vat);
+        g.returns_gross += printed(row.returns_gross);
+        g.returns_vat += printed(row.returns_vat);
     }
     Ok(out)
 }
 
 /// VAT included in a gross amount at a rate (0 for zero rates and `exempt`): «у т. ч. ПДВ», to the
 /// kopeck, at the percentage in the list of rates on the date
-/// ([`engine::vat::VatRates::in_gross`]).
-pub fn vat_of(rates: &engine::vat::VatRates, gross: GrossAmount, rate: VatRate) -> Amount {
+/// ([`VatRates::in_gross`]).
+pub fn vat_of(rates: &VatRates, gross: GrossAmount, rate: VatRate) -> Amount {
     rates.in_gross(rate, gross).vat()
 }
 
@@ -284,9 +293,9 @@ fn allocate(total: Amount, weights: &[GrossAmount]) -> Result<Vec<Amount>> {
     Ok(Amount::allocate(total, &w)?)
 }
 
-/// Computes the lines of a Z-report: VAT by rate, payment shares, sale values.
+/// Computes the lines of a Z-report: VAT by rate, sale values.
 pub fn compute(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Option<&Store>,
     vat_payer: bool,
@@ -298,219 +307,393 @@ pub fn compute(
 /// (`stock`: `crate::queries::stock::MonthStock`, for a check of many Z-reports of one month). With
 /// `None` they are read here ([`stock_balances`]). The same balances give the same lines.
 pub fn compute_at(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Option<&Store>,
     vat_payer: bool,
     stock: Option<HashMap<Option<Ref<Item>>, Balance>>,
 ) -> Result<Vec<ZLine>> {
-    let itemised = store.is_none_or(|s| s.item_accounting);
-    let mut lines = Vec::new();
+    let rates = VatRates::on(ctx, doc.date)?;
+    let mut lines = read_lines(ctx, doc, &rates)?;
+    if let Some(excise) = excise::applied(ctx, doc)? {
+        share_excise(ctx, doc, store, &excise, &mut lines)?;
+    }
+    if vat_payer {
+        share_vat(doc, &rates, &mut lines)?;
+    }
+    value_goods(ctx, doc, store, stock, &mut lines)?;
+    Ok(lines)
+}
+
+/// A row of a table of the Z-report.
+struct Row {
+    /// Its index in the table.
+    index: usize,
+    base: ZLineBaseDraft,
+    /// What a return adds; `None` for a sale.
+    returned: Option<Returned>,
+}
+
+struct Returned {
+    sale_date: Option<Date>,
+    pay: Pay,
+}
+
+/// The rows of the sales, then of the returns, with the rates and the kinds of the lines; the VAT
+/// and the values of the goods are shared out by the next steps.
+pub(super) fn read_lines(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    rates: &VatRates,
+) -> Result<Vec<ZLine>> {
     let t = ZReportTables::F;
-    let sales = doc
-        .table_draft(t.sales)
-        .strict()?
+    let sales = doc.table_draft(t.sales).strict()?;
+    let returns = doc.table_draft(t.returns).strict()?;
+    let sales = sales.into_iter().enumerate().map(|(index, sale)| Row {
+        index,
+        base: sale.base,
+        returned: None,
+    });
+    let returns = returns
         .into_iter()
-        .map(|r| (r.base, None, None));
-    let split = is_split(doc);
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-    let returns = doc
-        .table_draft(t.returns)
-        .strict()?
-        .into_iter()
-        .map(|r| (r.base, Some(r.sale_date), Some(Pay::of(r.payment_form))));
-    for (i, base, sale_date, pay) in sales
         .enumerate()
-        .map(|(i, (b, d, p))| (i, b, d, p))
-        .chain(returns.enumerate().map(|(i, (b, d, p))| (i, b, d, p)))
-    {
-        let returned = pay.is_some();
-        let item = base.item;
-        let info = match item {
-            Some(id) => ctx
-                .catalog_item_opt(&id.id())?
-                .filter(|it| it.catalog_type == Item::CODE)
-                .map(|_| item_info(ctx, id))
-                .transpose()?,
-            None => None,
+        .map(|(index, returned)| Row {
+            index,
+            base: returned.base,
+            returned: Some(Returned {
+                sale_date: returned.sale_date,
+                pay: Pay::of(returned.payment_form),
+            }),
+        });
+    let split = is_split(doc);
+    sales
+        .chain(returns)
+        .map(|row| {
+            // The day of the row's checks: its own day only when the report is split.
+            let day = match row.base.check_date {
+                Some(day) if split => day,
+                Some(_) | None => doc.date,
+            };
+            read_line(ctx, row, day, rates)
+        })
+        .collect()
+}
+
+fn read_line(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    row: Row,
+    day: Date,
+    rates: &VatRates,
+) -> Result<ZLine> {
+    let Row {
+        index,
+        base,
+        returned,
+    } = row;
+    let info = match base.item {
+        Some(id) => ctx
+            .catalog_item_opt(&id.id())?
+            .filter(|it| it.catalog_type == Item::CODE)
+            .map(|_| item_info(ctx, id))
+            .transpose()?,
+        None => None,
+    };
+    // Takes the rate of the row, otherwise that of its item by the shared rule
+    // (`module_sdk_ledger::vat::item_rate`), otherwise (a row without an item) the basic rate on
+    // the report date (пп. «а» п. 193.1 ПКУ).
+    let rate = match (base.vat_rate, base.item) {
+        (Some(rate), _) => rate,
+        (None, Some(id)) => module_sdk_ledger::vat::item_rate_of(ctx, id, rates)?,
+        (None, None) => rates.standard()?,
+    };
+    let kind = match &returned {
+        None => LineKind::Sale,
+        Some(r) if r.sale_date.is_some_and(|sold| sold < day) => LineKind::EarlierReturn,
+        Some(_) => LineKind::SameDayReturn,
+    };
+    let name = match &info {
+        Some(card) => card.name.clone(),
+        // saturate: a row without an item or a name is blank here; the row check rejects it
+        // (validate)
+        None => base.name.unwrap_or_default(),
+    };
+
+    Ok(ZLine {
+        kind,
+        row: index,
+        item: base.item,
+        name,
+        // saturate: a row without a card has no УКТ ЗЕД
+        uktzed: info.as_ref().map(|i| i.uktzed.clone()).unwrap_or_default(),
+        service: info.as_ref().is_some_and(|i| i.kind == ItemKind::Service),
+        own_product: info.as_ref().is_some_and(|i| i.own_product()),
+        rate,
+        // saturate: a blank quantity is zero here; the row check rejects a quantity that is not
+        // positive (validate)
+        qty: base.qty.unwrap_or_default(),
+        // saturate: a blank amount is zero here; the row check rejects it (validate)
+        amount: base.amount.unwrap_or_default(),
+        vat: Amount::ZERO,
+        excise: None,
+        sale: Amount::ZERO,
+        revaluation: Amount::ZERO,
+        // saturate: a sale has no form of its own (its money is shared by the forms of the report);
+        // the form is read only of a return
+        pay: returned.as_ref().map_or(Pay::Cash, |r| r.pay),
+        sale_date: returned.and_then(|r| r.sale_date),
+        day,
+    })
+}
+
+/// The indices of the lines that `wanted` takes.
+fn indices(lines: &[ZLine], wanted: impl Fn(&ZLine) -> bool) -> Vec<usize> {
+    (0..lines.len()).filter(|&i| wanted(&lines[i])).collect()
+}
+
+/// Shares `total` among the lines `among` by their amounts and gives each its part.
+fn share(
+    lines: &mut [ZLine],
+    among: &[usize],
+    total: Amount,
+    give: impl Fn(&mut ZLine, Amount),
+) -> Result<()> {
+    share_by(lines, among, |line| line.amount, total, give)
+}
+
+/// [`share`] by another weight of the lines.
+fn share_by(
+    lines: &mut [ZLine],
+    among: &[usize],
+    weight: impl Fn(&ZLine) -> GrossAmount,
+    total: Amount,
+    give: impl Fn(&mut ZLine, Amount),
+) -> Result<()> {
+    let amounts: Vec<GrossAmount> = among.iter().map(|&i| weight(&lines[i])).collect();
+    for (&i, part) in among.iter().zip(allocate(total, &amounts)?) {
+        give(&mut lines[i], part);
+    }
+    Ok(())
+}
+
+/// The retail excise of the lines with its goods: the fiscal sum of the Z-report, or 5 % of the base
+/// in the total of a day (as the VAT, rounded on the total), allocated by amount. The sales and the
+/// returns of the same day form one net total: the excise of the returns is what they take off it.
+fn share_excise(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    store: Option<&Store>,
+    excise: &RetailExcise,
+    lines: &mut [ZLine],
+) -> Result<()> {
+    for line in lines.iter_mut().filter(|line| !line.service) {
+        let Some(group) = excise.group_of(&line.uktzed) else {
+            continue;
         };
-        // Takes the rate of the row, otherwise that of its item by the shared rule
-        // (`engine::vat::item_rate`), otherwise (a row without an item) the basic rate on the
-        // report date (пп. «а» п. 193.1 ПКУ).
-        let rate = match (base.vat_rate, item) {
-            (Some(rate), _) => rate,
-            (None, Some(id)) => engine::vat::item_rate_of(ctx, id, &rates)?,
-            (None, None) => rates.standard()?,
-        };
-        let sale_date = sale_date.flatten();
-        // The day of the row's checks: its own day only when the report is split.
-        let day = match base.check_date {
-            Some(d) if split => d,
-            Some(_) | None => doc.date,
-        };
-        let kind = if !returned {
-            LineKind::Sale
-        } else if sale_date.is_some_and(|d| d < day) {
-            LineKind::EarlierReturn
-        } else {
-            LineKind::SameDayReturn
-        };
-        let name = match &info {
-            Some(i) => i.name.clone(),
-            // saturate: a row without an item or a name is blank here; the row check rejects it
-            // (validate)
-            None => base.name.unwrap_or_default(),
-        };
-        lines.push(ZLine {
-            kind,
-            row: i,
-            item,
-            name,
-            // saturate: a row without a card has no УКТ ЗЕД
-            uktzed: info.as_ref().map(|i| i.uktzed.clone()).unwrap_or_default(),
-            service: info.as_ref().is_some_and(|i| i.kind == ItemKind::Service),
-            own_product: info.as_ref().is_some_and(|i| i.own_product()),
-            rate,
-            // saturate: a blank quantity is zero here; the row check rejects a quantity that is not
-            // positive (validate)
-            qty: base.qty.unwrap_or_default(),
-            // saturate: a blank amount is zero here; the row check rejects it (validate)
-            amount: base.amount.unwrap_or_default(),
-            vat: Amount::ZERO,
-            sale: Amount::ZERO,
-            revaluation: Amount::ZERO,
-            // saturate: if a row's form of payment is blank, it is cash, the field's default
-            // (`Pay::of`)
-            pay: pay.unwrap_or(Pay::Cash),
-            sale_date,
-            day,
-            // saturate: a row without codes has none
-            unit_codes: base.unit_codes.unwrap_or_default(),
-            unit_codes_confirmed: base.unit_codes_confirmed == Some(true),
+        if excise::sold_without(ctx, doc, store, line)? {
+            continue;
+        }
+        line.excise = Some(LineExcise {
+            group,
+            rate: excise.rate(),
+            amount: Amount::ZERO,
         });
     }
 
-    // VAT of the lines: the fiscal VAT of the tax group, or computed from the rate total
-    // (rounded on the total of the rate, not per line), allocated by amount.
-    if vat_payer {
-        let groups = tax_groups(doc)?;
-        // The fiscal VAT of a tax group covers the whole shift, so it is allocated over the lines
-        // of that rate across every day. Without the groups, the VAT is computed on each rate's
-        // total for each day of the checks (the base of that day's tax invoice).
-        let by_day = groups.is_empty();
-        let mut keys: Vec<(VatRate, Option<Date>)> = lines
-            .iter()
-            .map(|l| (l.rate, by_day.then_some(l.day)))
-            .collect();
-        keys.sort();
-        keys.dedup();
-        for (rate, day) in keys {
-            let of = |kind: LineKind| -> Vec<usize> {
-                (0..lines.len())
-                    .filter(|&i| {
-                        lines[i].rate == rate
-                            && lines[i].kind == kind
-                            && day.is_none_or(|d| lines[i].day == d)
-                    })
-                    .collect()
-            };
-            let (sales, same, earlier) = (
-                of(LineKind::Sale),
-                of(LineKind::SameDayReturn),
-                of(LineKind::EarlierReturn),
-            );
-            let total =
-                |idx: &[usize]| -> GrossAmount { idx.iter().map(|&i| lines[i].amount).sum() };
-            let fiscal = groups.get(&rate);
-            // A rate's sales and same-day returns form one net total for the day, and the day's VAT
-            // is the VAT of that total (`engine::vat::daily_invoice::day_vat`). The tax invoice of
-            // type 11 takes the same figure (so it is not 1 895,17 in the tax invoice and 1 938,33
-            // − 43,17 = 1 895,16 in the entries).
-            let dv = engine::vat::daily_invoice::day_vat(
-                &rates,
-                rate,
-                total(&sales).amount(),
-                total(&same).amount(),
-                fiscal.map(|g| (g.sales_vat, g.returns_vat)),
-            );
-            let mut parts: Vec<(Vec<usize>, Amount)> = vec![(sales, dv.sales)];
-            match fiscal {
-                // The shift's fiscal VAT on returns covers the returns of every day.
-                Some(_) => parts.push(([same, earlier].concat(), dv.returns)),
-                None => {
-                    parts.push((same, dv.returns));
-                    let vat = if rate.is_taxed() {
-                        vat_of(&rates, total(&earlier), rate)
-                    } else {
-                        Amount::ZERO
-                    };
-                    parts.push((earlier, vat));
+    let fiscal = excise::fiscal(doc)?;
+    let whole_shift = !fiscal.is_blank();
+    let mut days: Vec<Option<Date>> = lines
+        .iter()
+        .map(|line| (!whole_shift).then_some(line.day))
+        .collect();
+    days.sort();
+    days.dedup();
+    for day in days {
+        let of = |kind: LineKind| {
+            indices(lines, |line| {
+                line.excise.is_some() && line.kind == kind && day.is_none_or(|d| line.day == d)
+            })
+        };
+        let total =
+            |among: &[usize]| -> GrossAmount { among.iter().map(|&i| lines[i].amount).sum() };
+        let (sales, same_day) = (of(LineKind::Sale), of(LineKind::SameDayReturn));
+        let earlier = of(LineKind::EarlierReturn);
+        let of_sales = excise.in_gross(total(&sales));
+        let parts = if whole_shift {
+            vec![
+                (sales, printed(fiscal.sales)),
+                ([same_day, earlier].concat(), printed(fiscal.returns)),
+            ]
+        } else {
+            let of_net = excise.in_gross(total(&sales) - total(&same_day));
+            let of_earlier = excise.in_gross(total(&earlier));
+            vec![
+                (sales, of_sales),
+                (same_day, of_sales - of_net),
+                (earlier, of_earlier),
+            ]
+        };
+        for (among, sum) in parts {
+            share(lines, &among, sum, |line, part| {
+                if let Some(excise) = &mut line.excise {
+                    excise.amount = part;
                 }
-            }
-            for (idx, vat) in parts {
-                if idx.is_empty() {
-                    continue;
-                }
-                let amounts: Vec<GrossAmount> = idx.iter().map(|&i| lines[i].amount).collect();
-                for (k, share) in allocate(vat, &amounts)?.into_iter().enumerate() {
-                    lines[idx[k]].vat = share;
-                }
-            }
+            })?;
         }
     }
+    Ok(())
+}
 
-    // Sale values: sales are issued at the accounting price one after another, and returns come
-    // back at the current price (after the report's sales). A return of goods sold on an earlier
-    // day reverses the disposal at the value at which the goods left 282 on the sale day; the
-    // difference from the current price is a revaluation of the goods put back on the shelf (Dt 282
-    // Ct 285, or a markdown charged to 285 / 946). Under П(С)БО 9 п. 22, Т_real is the sale value
-    // of the goods sold, and a later price change of goods on hand is not a sale.
-    match store {
-        Some(s) if s.at_sale_prices && itemised => {
-            let at = MomentBound::Before(doc_moment(doc));
-            let mut balances = match stock {
-                Some(b) => b,
-                None => stock_balances(ctx, &doc.org, s.warehouse, at)?,
-            };
-            for pass_sales in [true, false] {
-                for l in lines.iter_mut() {
-                    if l.service || (l.kind == LineKind::Sale) != pass_sales {
-                        continue;
-                    }
-                    let Some(item) = l.item else { continue };
-                    let fallback = fallback_price(ctx, &doc.org, s.warehouse, item, doc.date)?;
-                    let b: &mut Balance = balances.entry(Some(item)).or_default();
-                    l.sale = if pass_sales {
-                        b.issue(l.qty, fallback).0
-                    } else {
-                        b.receive(l.qty, fallback)
-                    };
-                    if l.kind == LineKind::EarlierReturn
-                        && let Some(day) = l.sale_date
-                        && let Some(sold) =
-                            sold_value(ctx, &doc.org, s.warehouse, item, day, l.qty)?
-                    {
-                        l.revaluation = l.sale - sold;
-                        l.sale = sold;
-                    }
-                }
-            }
+/// The VAT of the lines: the fiscal VAT of the tax group, or computed from the rate total (rounded
+/// on the total of the rate, not per line), allocated by amount.
+fn share_vat(doc: &Document, rates: &VatRates, lines: &mut [ZLine]) -> Result<()> {
+    let groups = tax_groups(doc)?;
+    // The fiscal VAT of a tax group covers the whole shift, so it is allocated over the lines of
+    // that rate across every day. Without the groups, the VAT is computed on each rate's total for
+    // each day of the checks (the base of that day's tax invoice).
+    let by_day = groups.is_empty();
+    let mut keys: Vec<(VatRate, Option<Date>)> = lines
+        .iter()
+        .map(|line| (line.rate, by_day.then_some(line.day)))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    for (rate, day) in keys {
+        for (among, vat) in vat_parts(rates, lines, rate, day, groups.get(&rate)) {
+            share_by(lines, &among, ZLine::taxable, vat, |line, part| {
+                line.vat = part;
+            })?;
         }
-        Some(s) if !s.at_sale_prices => {}
-        _ => {
-            for l in lines.iter_mut().filter(|l| !l.service) {
-                l.sale = l.amount.amount();
+    }
+    Ok(())
+}
+
+/// The VAT of a rate (on one day, or of the whole shift) with the lines it is shared among: the
+/// sales, the returns of the same day and the earlier ones.
+fn vat_parts(
+    rates: &VatRates,
+    lines: &[ZLine],
+    rate: VatRate,
+    day: Option<Date>,
+    fiscal: Option<&TaxGroup>,
+) -> Vec<(Vec<usize>, Amount)> {
+    let of = |kind: LineKind| {
+        indices(lines, |line| {
+            line.rate == rate && line.kind == kind && day.is_none_or(|d| line.day == d)
+        })
+    };
+    // п. 188.1 ПКУ: the retail excise is not in the base of VAT.
+    let total =
+        |among: &[usize]| -> GrossAmount { among.iter().map(|&i| lines[i].taxable()).sum() };
+    let sales = of(LineKind::Sale);
+    let same_day = of(LineKind::SameDayReturn);
+    let earlier = of(LineKind::EarlierReturn);
+
+    // A rate's sales and same-day returns form one net total for the day, and the day's VAT is the
+    // VAT of that total (`module_sdk_ledger::vat::daily_invoice::day_vat`). The tax invoice of type
+    // 11 takes the same figure (so it is not 1 895,17 in the tax invoice and 1 938,33 − 43,17 = 1
+    // 895,16 in the entries).
+    let vat = day_vat(
+        rates,
+        rate,
+        total(&sales).amount(),
+        total(&same_day).amount(),
+        fiscal.map(|group| (group.sales_vat, group.returns_vat)),
+    );
+    if fiscal.is_some() {
+        // The shift's fiscal VAT on returns covers the returns of every day.
+        return vec![
+            (sales, vat.sales),
+            ([same_day, earlier].concat(), vat.returns),
+        ];
+    }
+    let earlier_vat = if rate.is_taxed() {
+        vat_of(rates, total(&earlier), rate)
+    } else {
+        Amount::ZERO
+    };
+    vec![
+        (sales, vat.sales),
+        (same_day, vat.returns),
+        (earlier, earlier_vat),
+    ]
+}
+
+/// The accounting sale values of the goods: from the stock of a store with item accounting, the
+/// revenue itself of a store by the sum; a store at cost has none.
+fn value_goods(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    store: Option<&Store>,
+    stock: Option<HashMap<Option<Ref<Item>>, Balance>>,
+    lines: &mut [ZLine],
+) -> Result<()> {
+    match store {
+        Some(store) if store.at_sale_prices && store.item_accounting => {
+            let balances = match stock {
+                Some(balances) => balances,
+                None => {
+                    let before = MomentBound::Before(doc_moment(doc));
+                    stock_balances(ctx, &doc.org, store.warehouse, before)?
+                }
+            };
+            value_by_item(ctx, doc, store.warehouse, balances, lines)
+        }
+        Some(store) if !store.at_sale_prices => Ok(()),
+        Some(_) | None => {
+            for line in lines.iter_mut().filter(|line| !line.service) {
+                line.sale = line.amount.amount();
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Sales are issued at the accounting price one after another, and returns come back at the current
+/// price (after the report's sales).
+///
+/// A return of goods sold on an earlier day reverses the disposal at the value at which the goods
+/// left 282 on the sale day; the difference from the current price is a revaluation of the goods put
+/// back on the shelf (Dt 282 Ct 285, or a markdown charged to 285 / 946). Under П(С)БО 9 п. 22,
+/// Т_real is the sale value of the goods sold, and a later price change of goods on hand is not a
+/// sale.
+fn value_by_item(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    warehouse: Ref<Warehouse>,
+    mut balances: HashMap<Option<Ref<Item>>, Balance>,
+    lines: &mut [ZLine],
+) -> Result<()> {
+    for sales in [true, false] {
+        for line in lines.iter_mut() {
+            if line.service || (line.kind == LineKind::Sale) != sales {
+                continue;
+            }
+            let Some(item) = line.item else { continue };
+            let price = fallback_price(ctx, &doc.org, warehouse, item, doc.date)?;
+            let balance = balances.entry(Some(item)).or_default();
+            line.sale = if sales {
+                balance.issue(line.qty, price).0
+            } else {
+                balance.receive(line.qty, price)
+            };
+
+            if line.kind == LineKind::EarlierReturn
+                && let Some(day) = line.sale_date
+                && let Some(sold) = sold_value(ctx, &doc.org, warehouse, item, day, line.qty)?
+            {
+                line.revaluation = line.sale - sold;
+                line.sale = sold;
             }
         }
     }
-    Ok(lines)
+    Ok(())
 }
 
 /// The accounting sale value with which `qty` of an item left the store on `day`, from the sales of
 /// the day's Z-reports (`retail.sales`, sale / qty); `None` if the item was not sold that day (the
 /// goods then come back at the current price).
 pub(super) fn sold_value(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -558,7 +741,8 @@ mod tests {
 
     #[test]
     fn vat_of_the_rate_total() {
-        let r = engine::testing::vat_rates_on(kernel::date!(2026, 1, 1));
+        let r =
+            module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1));
         // The worked example 11.2: 8 500.00 / 6 = 1 416.67; 212.50 / 6 = 35.42.
         assert_eq!(vat_of(&r, g("8500"), VatRate::Twenty), a("1416.67"));
         assert_eq!(vat_of(&r, g("212.50"), VatRate::Twenty), a("35.42"));
@@ -569,16 +753,8 @@ mod tests {
     }
 
     #[test]
-    fn payment_shares_and_vat_allocation() {
-        // The worked example 11.1: cash 7 200 and VAT 2 000 by the weights 7 000 / 5 000.
-        assert_eq!(
-            allocate(a("7200"), &[g("7000"), g("5000")]).unwrap(),
-            vec![a("4200.00"), a("3000.00")]
-        );
-        assert_eq!(
-            allocate(a("4800"), &[g("7000"), g("5000")]).unwrap(),
-            vec![a("2800.00"), a("2000.00")]
-        );
+    fn vat_allocation() {
+        // The worked example 11.1: VAT 2 000 by the weights 7 000 / 5 000.
         assert_eq!(
             allocate(a("2000"), &[g("7000"), g("5000")]).unwrap(),
             vec![a("1166.67"), a("833.33")]

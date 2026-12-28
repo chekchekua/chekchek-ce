@@ -19,7 +19,7 @@ use crate::format::XmlFormat;
 use crate::forms::{Tag, standard};
 use crate::period::ReportPeriod;
 use crate::values::{self, FieldType, FieldValue};
-use crate::xsd::body::slots;
+use crate::xsd::body::{Slot, slots};
 use crate::xsd::{ElementDecl, FieldKind, Schema};
 
 /// State of a document (`C_DOC_STAN`) and its mark in the body (`HZ` / `HZN` / `HZU`)
@@ -111,6 +111,11 @@ pub struct FormData {
     /// several annexes of one kind: their order number).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_count: Option<u32>,
+    /// The filling rules leave the table of this document blank: the columns that the schema
+    /// requires are written as empty elements (`xsi:nil`). Not set, a missing row is an error.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub blank_table: bool,
 }
 
 impl FormData {
@@ -120,6 +125,7 @@ impl FormData {
             values: BTreeMap::new(),
             rows: BTreeMap::new(),
             doc_count: None,
+            blank_table: false,
         }
     }
 
@@ -536,9 +542,10 @@ pub enum IssueSource {
     Xsd,
 }
 
-/// A problem with a form, with a message for the accountant. Code outside this crate cannot build
-/// it with a literal (`#[non_exhaustive]`), so a warning comes only from a catalogue notice
-/// ([`Issue::notice`]) or from the finding of a rule (`Filled::filing`).
+/// A problem with a form, with a message for the accountant.
+// Code outside this crate cannot build it with a literal (`#[non_exhaustive]`), so a warning comes
+// only from a catalogue notice ([`Issue::notice`]) or from the finding of a rule
+// (`Filled::filing`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[non_exhaustive]
 #[serde(rename_all = "camelCase")]
@@ -558,9 +565,9 @@ pub struct Issue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
     pub message: String,
-    /// A warning the accountant must confirm before the export (`regforms.export` with
-    /// `confirmed: true`): the package may be filed, but the program does not do so without
-    /// confirmation (a VAT return that does not match the books).
+    /// A warning to confirm before the export (`regforms.export` with `confirmed: true`).
+    // The package may be filed, but the program does not do so without confirmation (a VAT return
+    // that does not match the books).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub confirm: bool,
     /// The notice catalogue code of a remark made from a notice ([`Issue::notice`]), or the rule
@@ -876,69 +883,15 @@ pub fn render(
     specs: &[FieldSpec],
 ) -> Result<String, Vec<Issue>> {
     let code = schema.code.as_str();
-    // A zero of a Derzhstat report is written («Якщо значення показника дорівнює нулю, то воно
-    // записується як 0 або 0.00», п. 14 формату): the module sets only the lines it fills.
-    let write_zeros = crate::schemas::format_of(code) == XmlFormat::Derzhstat;
-    let mut issues = Vec::new();
-    let body = match slots(schema, "DECLARBODY") {
-        Ok(s) => s,
-        Err(e) => {
-            return Err(vec![Issue::error(
-                IssueSource::Data,
-                code,
-                format!("XSD {code}: {e}"),
-            )]);
-        }
-    };
-    // Every tag of the data must exist in the schema.
-    let tags: std::collections::BTreeSet<&String> =
-        data.values.keys().chain(data.rows.keys()).collect();
-    for tag in tags {
-        match body.iter().find(|s| &s.decl.name == tag) {
-            None => issues.push(
-                Issue::error(
-                    IssueSource::Data,
-                    code,
-                    format!("Поле {tag} не передбачене формою {code} (XSD)"),
-                )
-                .at(tag),
-            ),
-            Some(slot) => {
-                let is_rows = data.rows.contains_key(tag);
-                if slot.column && !is_rows {
-                    issues.push(
-                        Issue::error(
-                            IssueSource::Data,
-                            code,
-                            format!("Поле {tag} — колонка таблиці: заповнюйте його в рядках"),
-                        )
-                        .at(tag),
-                    );
-                } else if !slot.column && is_rows {
-                    issues.push(
-                        Issue::error(
-                            IssueSource::Data,
-                            code,
-                            format!(
-                                "Поле {tag} не є колонкою таблиці: рядки для нього не заповнюються"
-                            ),
-                        )
-                        .at(tag),
-                    );
-                }
-            }
-        }
-    }
-    if let Some((tag, _)) = data.rows.iter().find(|(_, r)| r.contains_key(&0)) {
-        issues.push(
-            Issue::error(
-                IssueSource::Data,
-                code,
-                format!("Поле {tag}: номери рядків таблиці починаються з 1"),
-            )
-            .at(tag),
-        );
-    }
+    let body = slots(schema, "DECLARBODY").map_err(|e| {
+        vec![Issue::error(
+            IssueSource::Data,
+            code,
+            format!("XSD {code}: {e}"),
+        )]
+    })?;
+    let mut issues = misplaced_tags(code, &body, data);
+
     let mut out = String::with_capacity(2048);
     out.push_str("<?xml version=\"1.0\" encoding=\"windows-1251\"?>");
     out.push_str(&format!(
@@ -949,55 +902,123 @@ pub fn render(
     for slot in &body {
         let tag = slot.decl.name.as_str();
         let spec = specs.iter().find(|s| s.tag == tag);
-        let ty = field_type(schema, slot.decl, spec);
-        let mut write = |value: &FieldValue, row: Option<u32>, out: &mut String| {
-            let title = field_title(tag, row, spec);
-            match values::format(value, ty) {
-                Ok(Some(s)) => {
-                    let s = if ty == FieldType::Text {
-                        match text_value(code, &title, &s, &mut issues, tag, row) {
-                            Some(s) => s,
-                            None => return,
-                        }
-                    } else {
-                        values::escape(&s)
-                    };
-                    // saturate: a field outside a table has no ROWNUM attribute
-                    let attrs = row.map(|r| format!(" ROWNUM=\"{r}\"")).unwrap_or_default();
-                    element(out, tag, &attrs, &s);
-                }
-                Ok(None) => {}
-                Err(p) => issues.push(
-                    Issue::error(IssueSource::Data, code, format!("{title}: {}", p.0))
-                        .at(tag)
-                        .row(row.map(|r| r.to_string())),
-                ),
-            }
+        let mut field = FieldWriter {
+            code,
+            tag,
+            spec,
+            ty: field_type(schema, slot.decl, spec),
+            out: &mut out,
+            issues: &mut issues,
         };
         if slot.column {
-            if let Some(rows) = data.rows.get(tag) {
-                for (r, v) in rows {
-                    write(v, Some(*r), &mut out);
-                }
+            let rows = data.rows.get(tag);
+            for (row, value) in rows.into_iter().flatten() {
+                field.write(value, Some(*row));
             }
-        } else if let Some(v) = data.values.get(tag) {
-            // A field the official form requires is written even when it is zero.
-            let skip_zero = !write_zeros
-                && ty.is_amount()
-                && values::is_zero(v)
-                && !slot.required
-                && crate::forms::blank_required(code, tag).is_none()
-                && !spec.is_some_and(|s| s.keep_zero);
-            if !skip_zero {
-                write(v, None, &mut out);
+            if rows.is_none() && data.blank_table && slot.required && slot.decl.nillable {
+                field
+                    .out
+                    .push_str(&format!("<{tag} ROWNUM=\"1\" xsi:nil=\"true\"/>"));
             }
+        } else if let Some(value) = data.values.get(tag)
+            && !field.leaves_zero_out(value, slot.required)
+        {
+            field.write(value, None);
         }
     }
     out.push_str("</DECLARBODY></DECLAR>");
+
     if issues.is_empty() {
         Ok(out)
     } else {
         Err(issues)
+    }
+}
+
+/// The tags of `data` that the schema does not have, or has as the other kind (a column filled as
+/// one value, one value filled by rows), and the rows not counted from 1.
+fn misplaced_tags(code: &str, body: &[Slot<'_>], data: &FormData) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let tags: std::collections::BTreeSet<&String> =
+        data.values.keys().chain(data.rows.keys()).collect();
+    for tag in tags {
+        let slot = body.iter().find(|s| &s.decl.name == tag);
+        let problem = match (slot.map(|s| s.column), data.rows.contains_key(tag)) {
+            (None, _) => format!("Поле {tag} не передбачене формою {code} (XSD)"),
+            (Some(true), false) => {
+                format!("Поле {tag} — колонка таблиці: заповнюйте його в рядках")
+            }
+            (Some(false), true) => {
+                format!("Поле {tag} не є колонкою таблиці: рядки для нього не заповнюються")
+            }
+            (Some(true), true) | (Some(false), false) => continue,
+        };
+        issues.push(Issue::error(IssueSource::Data, code, problem).at(tag));
+    }
+
+    if let Some((tag, _)) = data.rows.iter().find(|(_, r)| r.contains_key(&0)) {
+        issues.push(
+            Issue::error(
+                IssueSource::Data,
+                code,
+                format!("Поле {tag}: номери рядків таблиці починаються з 1"),
+            )
+            .at(tag),
+        );
+    }
+    issues
+}
+
+/// Writes the values of one field of the body.
+struct FieldWriter<'a> {
+    /// The code of the form.
+    code: &'a str,
+    tag: &'a str,
+    spec: Option<&'a FieldSpec>,
+    ty: FieldType,
+    out: &'a mut String,
+    issues: &'a mut Vec<Issue>,
+}
+
+impl FieldWriter<'_> {
+    /// Whether `value` is a zero amount that is not written. A field the official form requires is
+    /// written even when it is zero, and so is a zero of a Derzhstat report («Якщо значення
+    /// показника дорівнює нулю, то воно записується як 0 або 0.00», п. 14 формату): the module sets
+    /// only the lines it fills.
+    fn leaves_zero_out(&self, value: &FieldValue, required_by_xsd: bool) -> bool {
+        self.ty.is_amount()
+            && values::is_zero(value)
+            && crate::schemas::format_of(self.code) != XmlFormat::Derzhstat
+            && !required_by_xsd
+            && crate::forms::blank_required(self.code, self.tag).is_none()
+            && !self.spec.is_some_and(|s| s.keep_zero)
+    }
+
+    fn write(&mut self, value: &FieldValue, row: Option<u32>) {
+        let title = field_title(self.tag, row, self.spec);
+        let text = match values::format(value, self.ty) {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(p) => {
+                self.issues.push(
+                    Issue::error(IssueSource::Data, self.code, format!("{title}: {}", p.0))
+                        .at(self.tag)
+                        .row(row.map(|r| r.to_string())),
+                );
+                return;
+            }
+        };
+
+        let escaped = if self.ty == FieldType::Text {
+            text_value(self.code, &title, &text, self.issues, self.tag, row)
+        } else {
+            Some(values::escape(&text))
+        };
+        if let Some(escaped) = escaped {
+            // saturate: a field outside a table has no ROWNUM attribute
+            let attrs = row.map(|r| format!(" ROWNUM=\"{r}\"")).unwrap_or_default();
+            element(self.out, self.tag, &attrs, &escaped);
+        }
     }
 }
 

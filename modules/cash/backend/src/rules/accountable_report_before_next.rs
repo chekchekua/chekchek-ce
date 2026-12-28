@@ -16,12 +16,12 @@
 
 use std::collections::BTreeMap;
 
-use engine::accountable::AccountableRecord;
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::accountable::AccountableRecord;
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 
 use super::{NBU148, SINCE};
 use crate::documents::{BANK_PAYMENT, CASH_EXPENSE};
@@ -29,8 +29,8 @@ use crate::documents::{BANK_PAYMENT, CASH_EXPENSE};
 /// Code of the rule.
 pub const CODE: &str = "cash.accountable_report_before_next";
 
-/// The register of the accountable persons (the core, `engine::accountable`).
-const ACCOUNTABLE: &str = engine::accountable::REGISTER;
+/// The register of the accountable persons (the core, `module_sdk_ledger::accountable`).
+const ACCOUNTABLE: &str = module_sdk_ledger::accountable::REGISTER;
 
 /// Whether a document of type `doc_type` that advances money to an accountable person issues cash,
 /// which is the scope of Положення НБУ № 148 розд. II п. 19 абз. 6 («Видача … готівки під звіт»):
@@ -50,10 +50,12 @@ fn open_before(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, De
         return Ok(BTreeMap::new());
     }
     let mut out = BTreeMap::new();
+    // The posting of the document issues the cash; a calculator only values the currency that the
+    // person returns, and its exchange difference is no advance.
     for m in doc
         .movements
         .iter()
-        .filter(|m| m.register == ACCOUNTABLE && m.sign > 0)
+        .filter(|m| m.register == ACCOUNTABLE && m.sign > 0 && m.source.is_primary())
     {
         // This is the movement the document has just written, so a row that cannot be read is an
         // error.
@@ -68,10 +70,10 @@ fn open_before(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, De
                 ACCOUNTABLE,
                 &doc.org,
                 MomentBound::Before(m.moment),
-                &engine::accountable::filter(employee),
+                &module_sdk_ledger::accountable::filter(employee),
                 &Exclude::recorder(doc.id),
             )?
-            .amount(engine::accountable::AccountableRecord::F.amount.name())?;
+            .amount(AccountableRecord::F.amount.name())?;
         if open.is_positive() {
             out.insert(key, open.decimal());
         }
@@ -85,18 +87,22 @@ fn nothing(_ctx: &CheckCtx<'_>, _scope: &Scope<'_>) -> Result<BTreeMap<Key, Deci
 }
 
 fn message(b: &BoundBreach<'_>) -> String {
-    // saturate: a part of the key that the breakdown does not have is blank
-    let who = b.key.first().map(|k| k.name.clone()).unwrap_or_default();
+    let who = match b.key.first() {
+        Some(person) => person.name.as_str(),
+        None => "",
+    };
     format!(
         "Видано під звіт особі {who}, яка не відзвітувала за попередній аванс (не повернено {})",
-        engine::format::money(Amount::new(b.subject.decimal()))
+        module_sdk_ledger::format::money(Amount::new(b.subject.decimal()))
     )
 }
 
 /// Adds the key (the person) and the figure under its name to the finding.
 fn finish(f: Finding, b: &BoundBreach<'_>) -> Finding {
-    // saturate: a part of the key that the breakdown does not have is blank
-    let who = b.key.first().map(|k| k.value.clone()).unwrap_or_default();
+    let who = match b.key.first() {
+        Some(person) => person.value.as_str(),
+        None => "",
+    };
     f.key(json!({"employee": who}))
         .details(json!({"key": {"employee": who}, "unreported": Amount::new(b.subject.decimal())}))
 }

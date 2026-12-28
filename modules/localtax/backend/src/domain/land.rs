@@ -24,10 +24,11 @@
 //! in as arguments, and `queries::land` reads them.
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use kernel::{Exact, Month, Percent, Rounding, Year};
+use module_sdk_ledger::kernel::{Exact, Month, Percent, Rounding, Year};
+use module_sdk_ledger::prelude::*;
 
 use super::units::{exact_div, int, round_dp};
+use crate::model::catalogs::land_plot::NgoUnit;
 use crate::model::objects::{Community, LandKind, Plot, Relief, RightKind};
 
 /// Where the НГО of the year comes from.
@@ -86,7 +87,7 @@ impl Problem {
                 date,
             } => format!(
                 "У громаді «{community}» немає ставки земельного податку для цільового призначення {purpose} на {} (п. 284.1 ПКУ). Додайте рішення ради в довідник «Територіальні громади»",
-                kernel::format_date_ua(*date)
+                module_sdk_ledger::kernel::format_date_ua(*date)
             ),
             Problem::NgoMissing => format!(
                 "Для ділянки «{}» не вказано нормативну грошову оцінку: ні НГО одиниці площі з витягу, ні НГО ріллі по області (ст. 271, 277 ПКУ)",
@@ -225,7 +226,7 @@ pub fn ngo(
 
 /// Area in the unit the НГО is given for.
 pub fn area_for(plot: &Plot, ngo: &Ngo) -> Exact {
-    let per_ha = ngo.source == NgoSource::Arable || plot.ngo_per_ha;
+    let per_ha = ngo.source == NgoSource::Arable || plot.ngo_unit == Some(NgoUnit::Ha);
     let a = plot.area;
     if per_ha {
         a.ha.or(a.sqm.map(|s| s.to_ha()))
@@ -250,7 +251,7 @@ pub fn held_share(plot: &Plot, p: Period) -> Exact {
     if p < Period::of(start) {
         return Exact::ZERO;
     }
-    if plot.right != RightKind::Lease {
+    if !plot.right.is_lease() {
         return match plot.right_end {
             Some(e) if Period::of(e) <= p => Exact::ZERO,
             _ => whole_month(),
@@ -283,6 +284,25 @@ pub fn held_months(plot: &Plot, year: Year) -> Vec<(Month, Exact)> {
         .map(|m| (m, held_share(plot, period(year, m))))
         .filter(|(_, s)| !s.is_zero())
         .collect()
+}
+
+/// The months of a year the payer is on the single tax.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct SingleTaxMonths(pub [bool; 12]);
+
+impl SingleTaxMonths {
+    /// Whether no land tax is due for the plot in the month (пп. 4 п. 297.1 ПКУ).
+    pub fn frees(&self, plot: &Plot, month: Month) -> bool {
+        plot.free_on_single_tax() && self.0[usize::from(month.index0())]
+    }
+
+    /// The months of `year` the plot is held and taxed, with their shares ([`held_share`]).
+    pub fn taxed_months(&self, plot: &Plot, year: Year) -> Vec<(Month, Exact)> {
+        let mut months = held_months(plot, year);
+        months.retain(|(m, _)| !self.frees(plot, *m));
+        months
+    }
 }
 
 /// The months of `year` in which a relief starts and ends (both inclusive): from the month after
@@ -347,7 +367,7 @@ fn month_rate(
         }
     }
     match community.land_rate(
-        &plot.purpose,
+        plot,
         plot.right,
         ngo.source != NgoSource::Arable,
         p.first_day(),
@@ -478,6 +498,15 @@ pub fn plot_year(
 #[derive(Debug, Clone)]
 pub struct MpzRow {
     pub plot: Plot,
+    /// НГО of a unit of the area and its source.
+    pub unit: Ngo,
+    /// К of the year.
+    pub k: Exact,
+    /// The liability by the formula of ст. 38-1 (графи 13, 14).
+    pub by_formula: Amount,
+    /// The floor of п. 74 when the formula gives less per hectare (графи 16, 17): whether it is the
+    /// floor of arable land, and its amount.
+    pub floor: Option<(bool, Amount)>,
     /// НГО of the plot (НГО of a unit × area).
     pub ngo: Amount,
     pub months: u32,
@@ -497,7 +526,7 @@ pub fn mpz_month(plot: &Plot, p: Period) -> bool {
     if p < Period::of(plot.right_date) {
         return false;
     }
-    let lease_end = if plot.right == RightKind::Lease {
+    let lease_end = if plot.right.is_lease() {
         plot.lease_end.and_then(|d| d.succ_opt())
     } else {
         None
@@ -532,6 +561,10 @@ pub fn mpz_row(
         exact_div(ngo_total * k * int(i64::from(months)), months_of_year()).round(Rounding::Kopeck);
     MpzRow {
         plot: plot.clone(),
+        unit: *ngo,
+        k,
+        by_formula: mpz,
+        floor: None,
         ngo: ngo_total.round(Rounding::Kopeck),
         months,
         mpz,
@@ -554,8 +587,13 @@ pub fn mpz_minimum(per_ha: Exact, area_ha: Exact, months: u32) -> Amount {
 }
 
 /// The МПЗ of the formula raised to the minimum of п. 74 when it is lower (графа 18 is the largest
-/// of columns 13, 14, 16, 17).
-pub fn with_minimum(mut row: MpzRow, minimum: Amount) -> MpzRow {
+/// of columns 13, 14, 16, 17). Columns 16 and 17 are filled when the formula gives less than
+/// `per_ha` for a hectare (графа 15), whichever of the two is larger.
+pub fn with_minimum(mut row: MpzRow, arable: bool, per_ha: Exact, area_ha: Exact) -> MpzRow {
+    let minimum = mpz_minimum(per_ha, area_ha, row.months);
+    if row.by_formula.exact() < per_ha * area_ha {
+        row.floor = Some((arable, minimum));
+    }
     if minimum > row.mpz {
         row.mpz = minimum;
         row.minimum = Some(minimum);
@@ -573,7 +611,7 @@ mod tests {
     use crate::domain::units::{SquareMeters, Valuation};
     use crate::model::expense::Expense;
     use crate::model::objects::{LandRate, PlotArea};
-    use engine::typed::Ref;
+    use module_sdk_ledger::typed::Ref;
     use rust_decimal_macros::dec;
 
     fn d(s: &str) -> NaiveDate {
@@ -604,6 +642,7 @@ mod tests {
             address: String::new(),
             cadastral: String::new(),
             purpose: "03.07".into(),
+            land_use: None,
             right: RightKind::Ownership,
             right_document: String::new(),
             right_doc_number: String::new(),
@@ -614,7 +653,7 @@ mod tests {
                 ha: None,
                 sqm: Some(SquareMeters::new(Exact::new(dec!(1000)))),
             },
-            ngo_per_ha: false,
+            ngo_unit: Some(NgoUnit::Sqm),
             ngo_per_unit: Some(Valuation::new(Exact::new(ngo_per_sqm))),
             ngo_year: Some(Year::new(2026).unwrap()),
             arable_ngo: None,
@@ -627,11 +666,13 @@ mod tests {
             lease_annual: None,
             lease_end: None,
             expense: Expense {
-                account: engine::acc::ADMINISTRATIVE_EXPENSES.account(),
-                analytics: engine::analytics::Analytics::default(),
+                account: module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.account(),
+                analytics: module_sdk_ledger::analytics::Analytics::default(),
             },
             reliefs,
             exemption: None,
+            outside_business: false,
+            inside_settlement: true,
             asset: None,
         }
     }
@@ -647,6 +688,7 @@ mod tests {
                 valid_from: d("2021-01-01"),
                 purpose: "03.07".into(),
                 right_kind: None,
+                land_use: None,
                 with_ngo: true,
                 rate: Percent::new(dec!(1)),
                 decision: String::new(),
@@ -666,11 +708,17 @@ mod tests {
         // п. 284.2: право виникло 15.04 → з травня; втрачено 10.10 → по жовтень включно
         assert_eq!(
             relief_months(&relief("2026-04-15", Some("2026-12-31")), y2026()),
-            Some((Month::of(kernel::date!(2026, 5, 1)), Month::DECEMBER))
+            Some((
+                Month::of(module_sdk_ledger::kernel::date!(2026, 5, 1)),
+                Month::DECEMBER
+            ))
         );
         assert_eq!(
             relief_months(&relief("2025-06-01", Some("2026-10-10")), y2026()),
-            Some((Month::JANUARY, Month::of(kernel::date!(2026, 10, 1))))
+            Some((
+                Month::JANUARY,
+                Month::of(module_sdk_ledger::kernel::date!(2026, 10, 1))
+            ))
         );
         assert_eq!(relief_months(&relief("2026-12-10", None), y2026()), None);
         assert_eq!(

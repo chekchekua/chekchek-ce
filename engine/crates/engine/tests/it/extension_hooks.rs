@@ -14,6 +14,7 @@ use engine::extension::{
     States, TargetField, Values,
 };
 use engine::field_states::FieldState;
+use engine::notice::{Notice, PlatformNotice};
 use engine::people::person::{Person, PersonData};
 use engine::prelude::*;
 use engine::testing::{FnDocument, TestApp};
@@ -452,6 +453,11 @@ fn the_registry_lists_who_extends_what() {
                 "довідник «organization»".to_string()
             ),
             (
+                "ActivitiesOnCard".to_string(),
+                "engine".to_string(),
+                "довідник «organization»".to_string()
+            ),
+            (
                 "TypicalPolicyOfNew".to_string(),
                 "engine".to_string(),
                 "довідник «organization»".to_string()
@@ -547,6 +553,96 @@ fn an_extension_blocks_only_on_its_fields_and_guards() {
         "{e}"
     );
     assert!(person(&mut t, Some("КК000001")).is_ok());
+}
+
+/// Refuses a card through a field it did not declare: by the number of the passport, as an error
+/// returned from the check, as one returned from the check of the books, and as a warning, which
+/// blocks nothing.
+struct RefusesPhone;
+
+fn phone_refused() -> Error {
+    refused_on("data.phone", "телефон — не поле модуля")
+}
+
+fn refused_on(field: &str, message: &str) -> Error {
+    Error::Validation {
+        messages: vec![FieldError::new(field, message)],
+    }
+}
+
+impl Extension for RefusesPhone {
+    type On = Of<Person>;
+    type Fields = NoFields;
+    type Tables = NoTables;
+    const GUARDS: &'static [TargetField<Of<Person>>] =
+        &[TargetField::owner(PersonData::F.passport)];
+
+    fn check(
+        _r: &dyn engine::BoundedReads,
+        on: &Read<Self>,
+        _ext: &Draft<Self>,
+        phase: Phase,
+        out: &mut Checks<Self>,
+    ) -> Result<()> {
+        match (on.data.passport.as_deref(), phase) {
+            (Some("ТТ000001"), Phase::Commit) => return Err(phone_refused()),
+            (Some("КК000002"), Phase::Edit) => {
+                out.notice(
+                    Notice::new(PlatformNotice::ChoiceConditionUnmet, "телефон без коду")
+                        .at("data.phone"),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_books(
+        _r: &dyn PostingReads,
+        on: &Read<Self>,
+        _ext: &Draft<Self>,
+        _phase: Phase,
+        _out: &mut Checks<Self>,
+    ) -> Result<()> {
+        match on.data.passport.as_deref() {
+            Some("ТТ000002") => Err(phone_refused()),
+            Some("ЗЗ000001") => Err(refused_on("data.passport", "паспорт заборонено")),
+            Some("ЗЗ000002") => Err(refused_on("data.passport.series", "серію заборонено")),
+            Some("ЗЗ000003") => Err(refused_on("data.passport[0].series", "рядок заборонено")),
+            Some("ТТ000003") => Err(refused_on("data.passportIssuer", "не поле модуля")),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn a_returned_error_of_a_check_stays_within_the_declaration_too() {
+    let mut t = TestApp::builder()
+        .module(As("ext_test", |m| {
+            m.extend::<RefusesPhone>();
+        }))
+        .build();
+
+    for passport in ["ТТ000001", "ТТ000002", "ТТ000003"] {
+        let e = person(&mut t, Some(passport)).unwrap_err();
+        assert!(
+            !e.starts_with("1001") && e.contains("RefusesPhone") && e.contains("GUARDS"),
+            "{passport}: {e}"
+        );
+    }
+
+    // the guarded field and the parts of it
+    for (passport, message) in [
+        ("ЗЗ000001", "паспорт заборонено"),
+        ("ЗЗ000002", "серію заборонено"),
+        ("ЗЗ000003", "рядок заборонено"),
+    ] {
+        let e = person(&mut t, Some(passport)).unwrap_err();
+        assert!(e.starts_with("1001") && e.contains(message), "{e}");
+    }
+
+    let saved = person(&mut t, Some("КК000002")).unwrap();
+    assert!(saved.to_string().contains("телефон без коду"), "{saved:#}");
 }
 
 /// Moves a register of its module that it did not name in `MOVES`.
@@ -789,7 +885,7 @@ fn build_checks_the_declarations_of_an_extension() {
         })));
     assert!(text.contains("D06") && text.contains("ext_reg"), "{text}");
     // An extension of its own module's catalog gives D06 (only the core extends its own cards, one
-    // area extending another: an organization's tax status and typical policy).
+    // area extending another: an organization's tax status, its activities and typical policy).
     let text = err(TestApp::builder().module(As("ext_test", |m| {
         m.catalog(
             CatalogTypeMeta::of(OwnShelf::CODE, "Своя полиця", "Свої полиці")
@@ -808,7 +904,10 @@ fn build_checks_the_declarations_of_an_extension() {
         .filter(|e| e.module == "engine")
         .map(|e| e.short_name())
         .collect();
-    assert_eq!(core, ["TaxStatusOnCard", "TypicalPolicyOfNew"]);
+    assert_eq!(
+        core,
+        ["TaxStatusOnCard", "ActivitiesOnCard", "TypicalPolicyOfNew"]
+    );
 }
 
 engine::catalog_kind!(OwnShelf = "t_ext_shelf");

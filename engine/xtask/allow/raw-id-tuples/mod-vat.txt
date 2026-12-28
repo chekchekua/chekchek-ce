@@ -1,0 +1,5 @@
+# The zone `mod-vat` of the check `raw-id-tuples` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places raw-id-tuples <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists raw-id-tuples
+modules/vat/backend/src/invoices/documents/generator/special.rs 1
+modules/vat/backend/src/ports/tax_invoices.rs 1

@@ -3,9 +3,9 @@
 //! core's «Нове підприємство» wizard. The processor is restricted: the «Налаштування обліку» brick
 //! grants it, not «Головне» (`crate::access`).
 
-use engine::ModuleBuilder;
-use engine::accounting::sections::standard_processor;
-use engine::app::Menu;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::standard_processor;
 
 use crate::access::{MIGRATION_TO_SETUP, PROCESSOR};
 
@@ -17,13 +17,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .hint("Довідники й залишки з файлів XLSX / CSV, збережених у BAS")
             .restricted(),
     ));
-    m.contribute::<engine::access::Grants>(MIGRATION_TO_SETUP);
+    m.contribute::<module_sdk_ledger::access::Grants>(MIGRATION_TO_SETUP);
 }
 
 #[cfg(test)]
 mod tests {
     use crate::MigrationModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     #[test]
     fn the_processor_is_in_main_after_the_wizard() {

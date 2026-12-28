@@ -1,12 +1,12 @@
 //! `demo_production`: the salaries of the bakery (the timeline is in
 //! `mod-demo/src/templates/production.rs`).
 
-use engine::acc;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::Tax;
-use engine::people::EmployeeData;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use super::{opening_cr, push_opening, tax};
 
@@ -81,7 +81,7 @@ fn vacation_opening(demo: &mut Demo<'_, '_>) -> Result<()> {
     for s in super::staff(demo)? {
         let card = demo
             .ctx
-            .catalog_item_of(engine::people::EMPLOYEE, &s.employee)?;
+            .catalog_item_of(module_sdk_ledger::people::EMPLOYEE, &s.employee)?;
         let Some(hired) = card.data.read(EmployeeData::F.hire_date)? else {
             continue;
         };
@@ -101,6 +101,7 @@ fn vacation_opening(demo: &mut Demo<'_, '_>) -> Result<()> {
 /// month the previous month's payroll (across the year boundary).
 fn wages(demo: &mut Demo<'_, '_>) -> Result<()> {
     let bank = demo.r("bank.current")?;
+
     // The 5th, or the working day before it (ч. 2 ст. 115 КЗпП).
     let d5 = demo.day_of(super::WAGES_DAY)?;
     let (pdfo, levy, esv) = if demo.after_opening()? {
@@ -139,6 +140,7 @@ fn wages(demo: &mut Demo<'_, '_>) -> Result<()> {
         // The ЄСВ of the opening balances is paid on the 15th ([`esv`]).
         return Ok(());
     }
+
     // The ЄСВ on the wages is paid with them (абз. 2 ч. 8 ст. 9 Закону № 2464-VI). With the volume
     // on, only what 651 still holds is paid: the payouts of the volume layer before the 5th (a
     // vacation, the advance, a payout on the 1st–4th) have already paid their share, and paying the

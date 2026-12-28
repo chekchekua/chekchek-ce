@@ -1,13 +1,13 @@
 //! Choice parameters of the retail module: the predicate `@retailContract`. The predicate
 //! `@lossNormOfItem` of the norms of natural loss belongs to `mod-inventory`, the owner of the
-//! catalog; its parameter is `engine::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM`.
+//! catalog; its parameter is `module_sdk_ledger::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM`.
 
 use std::collections::HashSet;
 
-use engine::core_catalogs::ContractData;
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 /// The parameter of a choice by [`RETAIL_CONTRACT`] (`ChoiceParam::value(…, true)`).
 pub const RETAIL_CONTRACT_PARAM: &str = "@retailContract";
@@ -24,10 +24,10 @@ pub const RETAIL_CONTRACT: ChoicePredicate = ChoicePredicate {
 
 /// [`RETAIL_CONTRACT`] of one contract: its card and «Неплатник» (by their keys).
 fn retail_contract(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg: _arg,
         on: _on,
@@ -75,5 +75,5 @@ fn retail_contracts(
 
 /// Registers the predicates of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<engine::app::ChoicePredicates>(RETAIL_CONTRACT);
+    m.contribute::<module_sdk_ledger::app::ChoicePredicates>(RETAIL_CONTRACT);
 }

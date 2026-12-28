@@ -10,7 +10,7 @@ pub mod objects;
 pub mod taxes;
 pub mod water_rates;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Code of the module and of its section of the client.
 pub const MODULE: &str = "localtax";

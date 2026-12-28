@@ -1,7 +1,7 @@
 //! The module's JSON-RPC methods as use cases, one file per method, named `<entity>_<verb>.rs`
 //! after the method. The method name is `template.<entity>.<verb>`, under the prefix the manifest
-//! owns; the input is a LIVR schema (`engine::input!`, all field errors together, 1001); the output
-//! is a typed struct with `schemars::JsonSchema` (the OpenRPC document describes it).
+//! owns; the input is a LIVR schema (`module_sdk_ledger::input!`, all field errors together, 1001);
+//! the output is a typed struct with `schemars::JsonSchema` (the OpenRPC document describes it).
 //!
 //! | method | output |
 //! |---|---|
@@ -17,7 +17,7 @@ pub use balance_get::{BalanceGet, BalanceGetInput};
 pub use term_reminder_list::{TermReminderList, TermReminderListInput};
 pub use terms_get::{TermsGet, TermsGetInput};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Registers the methods.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

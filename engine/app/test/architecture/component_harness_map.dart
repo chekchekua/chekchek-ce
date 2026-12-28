@@ -48,6 +48,9 @@ const componentHarnessMap = <String, String>{
   // The kind matches the `Dialog` keyed `picker-dialog` that `PickerScaffold`
   // builds; it reads the search, the list and the buttons of the scaffold.
   'PickerScaffold': 'PickerDialogHarness',
+  // `FormBuilderHarness.allFieldsButton` reads the text of the line: the fields
+  // it names at the width it has (form_builder_test.dart).
+  'LeftOutLine': 'FormBuilderHarness',
   // ---- zone: documents, catalogs, auth, bases ----
   // The kind matches `LoginPage`; `FirstUserPage` only builds a `LoginPage`.
   'LoginPage': 'LoginHarness',

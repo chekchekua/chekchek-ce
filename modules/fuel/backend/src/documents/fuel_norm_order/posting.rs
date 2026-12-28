@@ -2,8 +2,8 @@
 //! [vehicle] for each row of norms, with the coefficients of the vehicle (and those of all the
 //! vehicles of the order), from the date of the order; it makes no entries.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, InfoRecordValue};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, InfoRecordValue};
 
 use super::{NormOrderHeader, T};
 use crate::registers::fuel_norms::{
@@ -16,7 +16,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     let header = NormOrderHeader::read_draft(&doc.header).strict()?;
     let order_number = header.order_number.unwrap_or_else(|| doc.number.clone());
     let norms = doc.table(T.norms)?;
-    let coefficients = doc.table_draft(T.coefficients).strict()?;
+    let coefficients = doc.table(T.coefficients)?;
     let vehicles: Vec<Id> = norms.iter().map(|r| r.vehicle.id()).collect();
     for row in &norms {
         let vehicle = row.vehicle.id();
@@ -29,10 +29,8 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                 continue;
             }
             list.push(StoredCoefficient {
-                // saturate: a blank coefficient code is stored blank; the check of the row rejects
-                // it
-                code: c.code.map(|k| k.code().to_string()).unwrap_or_default(),
-                percent: norm_text(c.percent),
+                code: c.code.code().to_string(),
+                percent: norm_text(Some(c.percent)),
                 date_from: c.date_from,
                 date_to: c.date_to,
                 // saturate: a blank comment is stored blank

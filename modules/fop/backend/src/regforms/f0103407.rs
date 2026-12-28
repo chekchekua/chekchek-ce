@@ -8,21 +8,31 @@
 //! declaration document and its print form. Розд. II / III add the monthly advances of the single
 //! tax by quarter (`R02G1…G4`, `R03G1…G4`).
 
-use engine::prelude::*;
-use regforms::forms::{Dec2, F0103407, F0103407Required, F0134107, F0134107Required, Int};
-use regforms::{DocState, FillRequest, Filled, FormData, FormPackage, TaxPeriodKind};
+use module_sdk_ledger::ports::MinimumTaxYear;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::forms::{
+    Dec2, F0103407, F0103407Required, F0134107, F0134107Required, F0134207Code, Int,
+};
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::{DocState, FillRequest, Filled, FormData, FormPackage, TaxPeriodKind};
 
 use super::common::{
     ESV_CATEGORY, EsvAnnex, decl_period, ensure_single_tax, esv_annex, esv_annex_facts, filed_rows,
     fop_blank, fop_body, fop_filled, with_checks,
 };
+use super::minimum_tax;
 use crate::documents::FOP_DECLARATION;
 use crate::documents::fop_declaration::DeclForm;
 use crate::domain::declaration::DeclRows;
 use crate::queries::declaration::{self, Declaration};
+use crate::queries::minimum_tax::of_declaration;
+use crate::queries::opening;
 
 pub const FORM: &str = "F0103407";
 pub const ANNEX: &str = "F0134107";
+/// Annex 2, the minimum tax liability of agricultural land.
+pub const MINIMUM_TAX_ANNEX: &str = "F0134207";
 
 /// The package of the form: annual periods only. The first year of the edition of наказ № 57 is
 /// 2025 (the declaration for 2025 is filed in 2026).
@@ -30,10 +40,15 @@ pub fn package() -> FormPackage {
     let p = FormPackage::new(FORM).own_calendar()
         .title("Податкова декларація платника єдиного податку — фізичної особи — підприємця (групи 1, 2 — річна)")
         .norm("наказ Мінфіну від 19.06.2015 № 578 у ред. наказу від 31.01.2025 № 57; п. 296.2 ПКУ — річна, 60 днів після року (пп. 49.18.3 ПКУ)")
-        .from_year_start(&[TaxPeriodKind::Year], regforms::PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
-        .valid_from(kernel::period!(2025, 12))
+        .from_year_start(&[TaxPeriodKind::Year], PreStart::Include /* the income before the start of accounting comes from «Вступні дані єдиного податку» */)
+        .valid_from(module_sdk_ledger::kernel::period!(2025, 12))
         .annex(ANNEX);
-    with_checks(fop_blank(p, FORM, ANNEX))
+    let p = minimum_tax::blank(
+        fop_blank(p, FORM, ANNEX),
+        MINIMUM_TAX_ANNEX,
+        minimum_tax::Payer::Entrepreneur,
+    );
+    with_checks(p)
 }
 
 /// The values of the form from a computed declaration — the same declaration that the preview
@@ -43,6 +58,7 @@ pub fn form_data(
     req: &FillRequest,
     filed: Option<&DeclRows>,
     annex: Option<&EsvAnnex>,
+    liability: Option<&MinimumTaxYear>,
 ) -> Result<Filled> {
     let payable = d
         .rows
@@ -55,6 +71,9 @@ pub fn form_data(
     });
     // The annual form has only the mark of the year and no flag 8.2.
     f.HYP = fop_body!(f, d, req, filed);
+    let liability = minimum_tax::attached(liability)
+        .map(|l| minimum_tax::entrepreneur(l, F0134207Code::F0134207));
+    f.HD2 = liability.is_some();
     let annex = match annex {
         Some(facts) => {
             let mut a = F0134107::new(F0134107Required {
@@ -68,7 +87,11 @@ pub fn form_data(
         }
         None => None,
     };
-    Ok(fop_filled(FormData::from(f), annex, d))
+    Ok(fop_filled(
+        FormData::from(f),
+        annex.into_iter().chain(liability),
+        d,
+    ))
 }
 
 fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
@@ -90,15 +113,22 @@ fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
         )));
     }
     let filed = filed_rows(ctx, FOP_DECLARATION, &req.org, year, p)?;
-    let months: Vec<kernel::Period> = d.esv.iter().map(|e| e.period).collect();
+    let months: Vec<module_sdk_ledger::kernel::Period> = d.esv.iter().map(|e| e.period).collect();
     let annex = esv_annex_facts(ctx, &req.org, year, p, &months)?;
-    let mut filled = form_data(&d, req, filed.as_ref(), annex.as_ref())?;
-    if let Some(n) = crate::queries::opening::missing_warning(ctx, &req.org, year)? {
+    let liability = of_declaration(ctx, &req.org, p, year)?;
+    let mut filled = form_data(&d, req, filed.as_ref(), annex.as_ref(), liability.as_ref())?;
+    for n in liability.into_iter().flat_map(|l| l.notices) {
         filled = filled.notice(n);
+    }
+    if let Some(n) = opening::missing_warning(ctx, &req.org, year)? {
+        filled = filled.notice(n);
+    }
+    if let Some(gap) = opening::RateGap::of_year(ctx, &req.org, year)? {
+        filled = filled.notice(gap.notice());
     }
     // Annex 1 with the months before the start of accounting taken by default.
     if !d.esv.is_empty()
-        && let Some(n) = crate::queries::opening::esv_default_warning(ctx, &req.org, year)?
+        && let Some(n) = opening::esv_default_warning(ctx, &req.org, year)?
     {
         filled = filled.notice(n);
     }
@@ -106,8 +136,8 @@ fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 }
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
-        super::filed_by_single_tax_payers(package()),
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
+        super::filed_by_single_tax_payers(package()).filed_for(super::files_annual),
         fill,
     ));
 }

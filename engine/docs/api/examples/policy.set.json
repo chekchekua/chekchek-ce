@@ -18,7 +18,18 @@
           "value": {
             "inventoryMethod": "FIFO",
             "allowNegativeStock": false,
-            "close79Monthly": false
+            "close79Monthly": false,
+            "fop": {
+              "singleTaxExpenseAccount": "92"
+            },
+            "notApplicable": [
+              "closing.capitalTaxCharge",
+              "fop.cardPaymentIncomeDate",
+              "fop.commissionWithheldIncomeDate"
+            ]
+          },
+          "x-truncated": {
+            "/notApplicable": 27
           }
         }
       ],
@@ -28,8 +39,19 @@
           "inventoryMethod": "FIFO",
           "allowNegativeStock": false,
           "close79Monthly": false,
+          "fop": {
+            "singleTaxExpenseAccount": "92"
+          },
           "validFrom": "2026-01-01",
-          "org": "$org"
+          "org": "$org",
+          "notApplicable": [
+            "closing.capitalTaxCharge",
+            "fop.cardPaymentIncomeDate",
+            "fop.commissionWithheldIncomeDate"
+          ]
+        },
+        "x-truncated": {
+          "/notApplicable": 27
         }
       },
       "x-source": {
@@ -40,6 +62,50 @@
     }
   ],
   "errorExamples": [
+    {
+      "name": "Типовий підрозділ — не склад",
+      "description": "Сценарій «Облікова політика виробництва — перевірка опцій під час запису», крок 3 «Типовий підрозділ — не склад»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "validFrom",
+          "value": "2026-11-01"
+        },
+        {
+          "name": "policy",
+          "value": {
+            "production": {
+              "defaultDivision": "$raw"
+            }
+          }
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Поле «Типовий підрозділ»: обраний елемент не знайдено",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "policy.production.defaultDivision",
+              "message": "Поле «Типовий підрозділ»: обраний елемент не знайдено",
+              "code": "NOT_FOUND",
+              "rule": null,
+              "params": null,
+              "pointer": "/policy/production/defaultDivision"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "production/policy-options",
+        "step": 3,
+        "implicit": false
+      }
+    },
     {
       "name": "Політику закритого періоду змінити не можна (дата заборони 31.03.2026)",
       "description": "Сценарій «Документ заднім числом у закритому кварталі — статус «потребує перезакриття» і звіт впливу», крок 22 «Політику закритого періоду змінити не можна (дата заборони 31.03.2026)»",
@@ -58,10 +124,21 @@
             "inventoryMethod": "FIFO",
             "allowNegativeStock": false,
             "close79Monthly": true,
+            "fop": {
+              "singleTaxExpenseAccount": "92"
+            },
             "closing": {
               "profitTaxPeriod": "QUARTER",
               "applyTaxDifferences": false
-            }
+            },
+            "notApplicable": [
+              "closing.capitalTaxCharge",
+              "fop.cardPaymentIncomeDate",
+              "fop.commissionWithheldIncomeDate"
+            ]
+          },
+          "x-truncated": {
+            "/notApplicable": 27
           }
         }
       ],
@@ -78,53 +155,6 @@
       "x-source": {
         "case": "closing/reclose-impact-report",
         "step": 22,
-        "implicit": false
-      }
-    },
-    {
-      "name": "Від'ємний відсоток — і далі помилка, з новою межею в тексті",
-      "description": "Сценарій «Налаштування — найбільший відсоток профспілкових внесків змінює перевірку політики», крок 5 «Від'ємний відсоток — і далі помилка, з новою межею в тексті»",
-      "params": [
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "validFrom",
-          "value": "2026-03-01"
-        },
-        {
-          "name": "policy",
-          "value": {
-            "inventoryMethod": "FIFO",
-            "allowNegativeStock": false,
-            "close79Monthly": false,
-            "payroll": {
-              "unionDuesPercent": -1
-            }
-          }
-        }
-      ],
-      "error": {
-        "code": 1001,
-        "message": "Поле «Профспілкові внески, %»: від 0 до 15",
-        "data": {
-          "kind": "VALIDATION",
-          "messages": [
-            {
-              "field": "policy.payroll.unionDuesPercent",
-              "message": "Поле «Профспілкові внески, %»: від 0 до 15",
-              "code": "TOO_LOW",
-              "rule": "min_number",
-              "params": 0,
-              "pointer": "/policy/payroll/unionDuesPercent"
-            }
-          ]
-        }
-      },
-      "x-source": {
-        "case": "payroll/settings-union-dues-max",
-        "step": 5,
         "implicit": false
       }
     }

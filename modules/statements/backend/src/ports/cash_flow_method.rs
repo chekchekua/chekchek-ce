@@ -4,8 +4,8 @@
 //! statements ([`crate::queries::package::forms_of`]). The profit tax return of the closing module
 //! lists the form among the statements filed with it.
 
-use engine::ports::CashFlowMethod;
-use engine::prelude::*;
+use module_sdk_ledger::ports::CashFlowMethod;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::policy::{CashFlowMethod as Method, StatementsPolicy};
 

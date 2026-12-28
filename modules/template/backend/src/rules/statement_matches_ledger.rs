@@ -10,11 +10,11 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::{
+use module_sdk_ledger::invariants::{
     BookSide, CheckCtx, FormLine, FormSource, LineBreach, LineCheck, Span, Term,
 };
-use engine::prelude::*;
-use engine::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::SINCE;
 use crate::model::MODULE;
@@ -46,7 +46,7 @@ fn dates(ctx: &CheckCtx<'_>, _org: &Id, area: &Area) -> Result<Vec<Span>> {
     Ok(vec![Span {
         from: date,
         to: date,
-        label: format!("на {}", kernel::format_date_ua(date)),
+        label: format!("на {}", module_sdk_ledger::kernel::format_date_ua(date)),
     }])
 }
 

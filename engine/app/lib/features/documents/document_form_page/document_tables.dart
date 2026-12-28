@@ -142,7 +142,7 @@ extension _DocumentTables on _DocumentFormPageState {
     // cards, not a box with its own scroll.
     final grows = !matrix && _cardsFlow(context, table);
     return TableAreaKeys(
-      onInsert: _insertRow(e, readOnly: readOnly),
+      onInsert: () => _insertRow(e, readOnly: readOnly),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: grows ? MainAxisSize.min : MainAxisSize.max,
@@ -160,16 +160,29 @@ extension _DocumentTables on _DocumentFormPageState {
   /// buttons and a field of the header or «Коментар» (Ins in «Договір» too, as
   /// a BAS form adds the row to its table part). A field that takes Ins itself
   /// (the list under a reference field: «Створити „текст“») handles it first.
-  /// Returns `null` if there is nothing to add to: no table parts, a matrix or
-  /// a locked table.
-  VoidCallback? _insertRow(DocumentEditor e, {required bool readOnly}) {
-    final doc = e.doc!;
+  /// The tab is read when the key arrives, so Ins right after → adds to the
+  /// table part just chosen, whose grid comes with the next frame. Returns
+  /// `false` if there is nothing to add to: no table parts, a matrix or a
+  /// locked table.
+  bool _insertRow(DocumentEditor e, {required bool readOnly}) {
+    final doc = e.doc;
     final tables = e.tables;
-    if (tables.isEmpty) return null;
+    if (doc == null || tables.isEmpty) return false;
     final table = tables[_tableIndex.clamp(0, tables.length - 1)];
-    if (table.shape.isMatrix) return null;
-    if (readOnly || doc.fieldStates.isTableReadOnly(table.name)) return null;
-    return () => _gridKey(table.name).currentState?.addRow();
+    if (table.shape.isMatrix ||
+        readOnly ||
+        doc.fieldStates.isTableReadOnly(table.name)) {
+      return false;
+    }
+    final grid = _gridKey(table.name);
+    if (grid.currentState case final shown?) {
+      shown.addRow();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) grid.currentState?.addRow();
+      });
+    }
+    return true;
   }
 
   Widget _tableToolbar(TableMeta table) {

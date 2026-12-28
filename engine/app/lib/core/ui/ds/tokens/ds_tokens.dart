@@ -291,6 +291,12 @@ abstract final class DsForm {
       3 * DsSize.gridRow +
       DsSpace.xl;
 
+  /// Height that the figures of a report package keep however tall the
+  /// parameters and the notes above them are: the strip of the files, the grid
+  /// header and four rows with the margins of the table.
+  static const double figuresInSight =
+      DsSize.tab + DsSize.gridHeader + 4 * DsSize.gridRow + 2 * DsSpace.xl;
+
   /// Height of a document's table parts kept in view when the document header
   /// is taller than the window allows, for table parts of at most [rows] rows,
   /// under a grid [header] of that height (one line by default): the tabs (with

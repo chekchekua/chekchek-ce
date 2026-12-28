@@ -3,24 +3,24 @@
 //! ([`AdjustmentGoodsRow`], [`AdjustmentServiceRow`]) and the totals of a trade document
 //! ([`TradeTotals`]).
 
-use engine::kinds::{BankAccount, Contract, Counterparty, Item};
-use engine::links::Corrects;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTables, FieldEnum, Link, Ref};
-use engine::vat::VatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{BankAccount, Contract, Counterparty, Item};
+use module_sdk_ledger::links::Corrects;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{Account, DocFields, DocTables, FieldEnum, Link, Ref};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::documents::fields;
 use crate::documents::model::{TradeTotals, VatMode};
 use crate::documents::sales_invoice::SalesInvoice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Коригування реалізації».
     pub SalesAdjustment = "trade.sales_adjustment"
 );
-engine::typed_document!(SalesAdjustment => header = SalesAdjustmentHeader, tables = SalesAdjustmentTables, totals = TradeTotals);
+module_sdk_ledger::typed_document!(SalesAdjustment => header = SalesAdjustmentHeader, tables = SalesAdjustmentTables, totals = TradeTotals);
 
 /// The direction of the price change (`kind`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,7 +59,7 @@ pub struct SalesAdjustmentHeader {
     /// The buyer of the sale: the deal party.
     #[field(
         label = "Покупець",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         read_only,
         computed,
         hint = FROM_SALE,
@@ -69,6 +69,7 @@ pub struct SalesAdjustmentHeader {
     #[field(
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Customer),
+        computed_from(&[SalesAdjustmentHeader::F.sale.name()]),
         read_only,
         computed,
         hint = FROM_SALE
@@ -223,6 +224,9 @@ pub struct AdjustmentServiceRow {
         derived(super::ROW_FROM_SALE, PRICE_SOURCES)
     )]
     pub price: Price,
+    /// Of the row of the sale: a change of the price changes the income where the sale put it.
+    #[field(label = "Рахунок доходу", read_only, hint = "За реалізацією")]
+    pub revenue_account: Option<Account>,
     #[field(flatten)]
     pub change: ChangeFields,
 }

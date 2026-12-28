@@ -14,6 +14,10 @@
 //! - `.normalize()` on a number inside a `format!` with Cyrillic text formats a figure for the
 //!   accountant past the formatting of the print (`format_amount_ua`).
 //!
+//! - «претензій», «належної якості», «якісно»: a form records the fact and the volume of an
+//!   operation; an assessment of the quality or a waiver of claims belongs to the parties, who write
+//!   it in the comment of the document. The text of a statutory form is marked [`FORM_TEXT`].
+//!
 //! Reads the templates `**/templates/**.typ`, `engine/crates/print/typ/` and the print code (a path
 //! with a `print` folder, the crate `print`).
 
@@ -27,6 +31,7 @@ pub const RULE: Rule = Rule {
     about: "In the templates (.typ) and the print code: «ЄДРПОУ» outside the helper of a party \
             (print/typ/lib.typ, engine::accounting::print_party), «Дт NNN» / «Кт NNN» as text, \
             the kind of a party compared in a template, \
+            an assessment on behalf of the parties (претензій, належної якості, якісно), \
             «Дт {…}» / «Кт {…}» and a field `accounts: &'static str` outside \
             print::correspondence, .normalize() inside a format! with Cyrillic.",
     run,
@@ -107,6 +112,22 @@ pub fn side_with_placeholder(text: &str, mark: char) -> usize {
     n
 }
 
+/// The words by which a form would assess the quality or waive the claims on behalf of the parties.
+const ASSESSMENTS: &[&str] = &["претензій", "належної якості", "якісно"];
+
+/// The words of [`ASSESSMENTS`] in a text of a form.
+pub fn assessments(text: &str) -> impl Iterator<Item = &'static str> {
+    let text = text.to_lowercase();
+    ASSESSMENTS
+        .iter()
+        .copied()
+        .filter(move |word| text.contains(word))
+}
+
+fn assessment(word: &str) -> String {
+    format!("«{word}»: an assessment on behalf of the parties")
+}
+
 fn has_cyrillic(s: &str) -> bool {
     s.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c))
 }
@@ -114,7 +135,8 @@ fn has_cyrillic(s: &str) -> bool {
 /// The marker for text of a statutory form that names the code itself (a footnote from the order
 /// that approves the form, a register column that holds either code): `// form-text: <why>` on the
 /// line or in the comment lines right above it. Such text is not a detail of a party, so the party
-/// helper does not write it. Only for «ЄДРПОУ»; an account as text has no exception.
+/// helper does not write it. Only for «ЄДРПОУ» and [`ASSESSMENTS`]; an account as text has no
+/// exception.
 pub const FORM_TEXT: &str = "// form-text:";
 
 fn form_text(text: &str, line: u32) -> bool {
@@ -139,6 +161,11 @@ pub fn run(input: &Input) -> Vec<Violation> {
                     line_no,
                     "«ЄДРПОУ» outside the helper of a party",
                 ));
+            }
+            for word in assessments(line) {
+                if !form_text(text, line_no) {
+                    out.push(Violation::new(path, line_no, assessment(word)));
+                }
             }
             for _ in 0..account_as_text(line) {
                 out.push(Violation::new(path, line_no, "«Дт/Кт NNN» as text"));
@@ -177,6 +204,11 @@ pub fn run(input: &Input) -> Vec<Violation> {
                         t.line,
                         "«ЄДРПОУ» outside the helper of a party",
                     ));
+                }
+                for word in assessments(s) {
+                    if !form_text(&u.text, t.line) {
+                        out.push(Violation::new(&u.path, t.line, assessment(word)));
+                    }
                 }
                 for _ in 0..account_as_text(s) {
                     out.push(Violation::new(&u.path, t.line, "«Дт/Кт NNN» as text"));
@@ -254,6 +286,9 @@ mod tests {
                 let d = format!("Ставка {} %", rate.normalize());
                 let e = format!("{}", rate.normalize());
                 let g = format!("Дт {dr} — Кт{}", cr);
+                let h = "Сторони претензій не мають";
+                // form-text: the receipt of the order
+                let i = "Претензій до комісії не маю";
             }
             struct D { accounts: &'static str, account: &str, title: &'static str }"#,
             ),
@@ -266,7 +301,7 @@ mod tests {
         inp.templates = vec![
             (
                 "modules/x/backend/templates/x.typ".into(),
-                "#let a = [Код за ЄДРПОУ]\n// ЄДРПОУ in a comment\n[Дт 361]\n[Дт #d.dr Кт #d.cr]"
+                "#let a = [Код за ЄДРПОУ]\n// ЄДРПОУ in a comment\n[Дт 361]\n[Дт #d.dr Кт #d.cr]\n[Роботу виконано якісно]"
                     .into(),
             ),
             (
@@ -285,6 +320,7 @@ mod tests {
                 "modules/x/backend/templates/x.typ 3 «Дт/Кт NNN» as text",
                 "modules/x/backend/templates/x.typ 4 «Дт/Кт #…» outside print::correspondence",
                 "modules/x/backend/templates/x.typ 4 «Дт/Кт #…» outside print::correspondence",
+                "modules/x/backend/templates/x.typ 5 «якісно»: an assessment on behalf of the parties",
                 "engine/crates/print/typ/lib.typ 2 the kind of a party compared in a template",
                 "modules/x/backend/src/print/act.rs 2 «ЄДРПОУ» outside the helper of a party",
                 "modules/x/backend/src/print/act.rs 3 «Дт/Кт {…}» outside print::correspondence",
@@ -294,7 +330,8 @@ mod tests {
                 "modules/x/backend/src/print/act.rs 5 .normalize() in a format! for the accountant",
                 "modules/x/backend/src/print/act.rs 7 «Дт/Кт {…}» outside print::correspondence",
                 "modules/x/backend/src/print/act.rs 7 «Дт/Кт {…}» outside print::correspondence",
-                "modules/x/backend/src/print/act.rs 9 an account as `&'static str` outside print::correspondence",
+                "modules/x/backend/src/print/act.rs 8 «претензій»: an assessment on behalf of the parties",
+                "modules/x/backend/src/print/act.rs 12 an account as `&'static str` outside print::correspondence",
             ]
         );
     }

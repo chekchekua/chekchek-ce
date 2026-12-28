@@ -19,15 +19,16 @@ pub use model::{
 
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::NaiveDate;
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
-use kernel::{Exact, Percent};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::{Exact, Percent};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
 use rust_decimal_macros::dec;
 
 use crate::domain::text::fmt_date;
-use crate::hr::documents::common::HrEvent;
+use crate::hr::documents::common::{HrEvent, zero_salary};
 use crate::hr::documents::hr_transfer::TransferKind;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::work_rate::WorkRate;
@@ -63,7 +64,7 @@ pub const ROUNDINGS: &[(&str, &str)] = &[
 
 /// Old terms of an employee: on `date − 1` (or on `date` for a hire on that day).
 fn old_terms(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     date: NaiveDate,
@@ -73,19 +74,19 @@ fn old_terms(
     let d = date
         .pred_opt()
         .filter(|d| tl.is_employed_on(*d))
-        // saturate: an open end (no «по» date) is treated as the date it is compared with
+        // saturate: an employee hired on the date itself has the terms of that date
         .unwrap_or(date);
     Ok(terms_on(&tl, emp, d))
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub SalaryChange = SALARY_CHANGE
 );
 
 impl DocumentType for SalaryChange {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(SALARY_CHANGE, "Зміна окладів", "Зміни окладів")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[total_labels::TOTAL])
             .number_prefix("ЗО-")
             .printable()
             .fields(SalaryChangeHeader::field_metas())
@@ -100,7 +101,11 @@ impl DocumentType for SalaryChange {
             )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = SalaryChangeRow::F;
         let date = doc.header.read(SalaryChangeHeader::F.effective_date)?;
         let org = doc.org;
@@ -113,7 +118,7 @@ impl DocumentType for SalaryChange {
             let (Some(date), Some(e)) = (date, r.read(f.employee)?) else {
                 continue;
             };
-            let Ok(emp) = Employee::load(ctx, &e.id()) else {
+            let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
                 continue;
             };
             let old = old_terms(ctx, &org, &emp, date, Some(AnyDocRef(id)))?;
@@ -136,8 +141,7 @@ impl DocumentType for SalaryChange {
             let e = r.employee.id();
             let emp = Employee::load(ctx, &e)?;
             let old = old_terms(ctx, &doc.org, &emp, date, Some(AnyDocRef(doc.id)))?;
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
+            // saturate: a row without a new rate keeps the old one
             let rate = r.new_rate.unwrap_or(WorkRate::new(old.rate.value()));
             set.info(InfoWrite {
                 register: HR_REGISTER.into(),
@@ -165,7 +169,7 @@ impl DocumentType for SalaryChange {
     /// № 108/95) and about rows that change nothing.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -178,24 +182,30 @@ impl DocumentType for SalaryChange {
         let Some(date) = doc.header.read(SalaryChangeHeader::F.effective_date)? else {
             return Ok(());
         };
-        // saturate: the fill of a draft: what cannot be read is left out; the check of the document reports the employee when it is posted
-        let min = crate::payroll::min_wage(ctx, date).ok();
+
+        // A date before the first version of the norm has no minimum to compare with.
+        let min = module_sdk_ledger::norms::keys::MIN_WAGE
+            .version(ctx, date)?
+            .map(|(wage, _)| wage);
+
         // The first row that changes the pay for the worse: (row, old, new).
         let mut worse: Option<(usize, Amount, Amount)> = None;
         for (i, r) in doc.rows(T_ROWS).iter().enumerate() {
             let (Some(e), Some(new)) = (r.read(f.employee)?, r.read(f.new_salary)?) else {
                 continue;
             };
-            let Ok(emp) = Employee::load(ctx, &e.id()) else {
+            let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
                 continue;
             };
             let old = old_terms(ctx, &doc.org, &emp, date, Some(AnyDocRef(doc.id)))?;
             let new_rate = r.read(f.new_rate)?;
             // The rate multiplies the salaries to compare them: a free decimal here
-            // saturate: an optional value not entered: none (0 / empty) is its meaning, as the form
-            // shows it.
+            // saturate: a row without a new rate keeps the old one
             let rate = new_rate.map_or(old.rate.value(), WorkRate::value);
-            if let Some(m) = min
+            if new.is_zero() {
+                let field = format!("{T_ROWS}[{i}].{}", f.new_salary.name());
+                out.notice(zero_salary(field, &format!("Працівники, рядок {}", i + 1)));
+            } else if let Some(m) = min
                 && new.decimal() * rate < m.decimal() * rate.min(Decimal::ONE)
                 && new < m
             {
@@ -221,6 +231,7 @@ impl DocumentType for SalaryChange {
         if let Some(w) = worse {
             out.notices(notice_warnings(ctx, doc, date, w)?);
         }
+
         Ok(())
     }
 }
@@ -229,7 +240,7 @@ impl DocumentType for SalaryChange {
 /// Закону № 2136-IX: the norm `hr.working_conditions_notice` on the date of the change) and about a
 /// decrease back-dated before the order (the pay for time already worked is not made worse).
 fn notice_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     date: NaiveDate,
     (i, old, new): (usize, Amount, Amount),
@@ -239,6 +250,7 @@ fn notice_warnings(
     let mut out = Vec::new();
     let notice = doc.header.read(h.notice_date)?;
     let cal = crate::hr::Calendar::load(ctx)?;
+
     // The amounts with plain spaces: the text is quoted into the order and the notice.
     let amount = |a: Amount| crate::domain::text::fmt_amount(a).replace('\u{a0}', " ");
     match keys::working_conditions_notice(ctx, &cal, date)? {
@@ -298,6 +310,7 @@ fn notice_warnings(
             ),
         )));
     }
+
     Ok(out)
 }
 
@@ -390,16 +403,16 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, spec: &FillSpec) -> Result<()
     Ok(())
 }
 
-/// The invariants of the salary change (`engine::typed::DocInvariants`): at least one employee,
-/// each only once; the new salary is positive and the rate is in range; every employee belongs to
-/// the organization and works on the effective date. The order is read as a draft; a malformed
-/// value is an error of its field and stops the document's own checks.
+/// The invariants of the salary change (`module_sdk_ledger::typed::DocInvariants`): at least one
+/// employee, each only once; the new salary is not negative and the rate is in range; every employee
+/// belongs to the organization and works on the effective date. The order is read as a draft; a
+/// malformed value is an error of its field and stops the document's own checks.
 impl DocInvariants for SalaryChange {
     type Reading = DocDraft<SalaryChange>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -415,13 +428,9 @@ impl DocInvariants for SalaryChange {
         let max_rate = WORK_RATE_MAX.get_in_check(ctx)?;
         for (i, r) in doc.tables.rows.iter().enumerate() {
             if let Some(s) = r.new_salary
-                && !s.is_positive()
+                && s.is_negative()
             {
-                errors.push(rows.row_error(
-                    i,
-                    f.new_salary,
-                    "новий оклад має бути більшим за нуль",
-                ));
+                errors.push(rows.row_error(i, f.new_salary, "новий оклад не може бути від'ємним"));
             }
             if let Some(rate) = r.new_rate
                 && !rate.in_range(max_rate)
@@ -444,7 +453,7 @@ impl DocInvariants for SalaryChange {
             }
             seen.push(e);
             if let Some(d) = date
-                && let Ok(emp) = Employee::load(ctx, &e)
+                && let Some(emp) = Employee::load_opt(ctx, &e)?
             {
                 if emp.org != Some(org) {
                     errors.push(rows.row_error(
@@ -464,6 +473,7 @@ impl DocInvariants for SalaryChange {
                 }
             }
         }
+
         Ok(())
     }
 }

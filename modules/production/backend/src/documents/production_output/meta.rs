@@ -1,7 +1,7 @@
 //! Metadata of «Звіт виробництва»: the structures of [`super::model`], the fill command, the
 //! sum of the lines, the basis.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::model::{
     BackflushLine, ProductLine, ProductionOutputHeader, ProductionOutputTables,
@@ -18,7 +18,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
         "Звіт виробництва (випуск продукції)",
         "Звіти виробництва",
 )
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[engine::stock::STOCK, OutputRecord::CODE, IssueRecord::CODE, engine::vat::VAT_EVENTS])
+.total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL]).moves(&[module_sdk_ledger::stock::STOCK, OutputRecord::CODE, IssueRecord::CODE, module_sdk_ledger::vat::VAT_EVENTS])
     .number_prefix("ВП-")
     // The planned value of the output is the sum of its lines
     // (`engine.document_lines_equal_totals`).
@@ -32,7 +32,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .cost_column_untotalled(
         MATERIALS.name(),
         BackflushLine::F.amount_estimate.name(),
-        engine::stock::COSTING,
+        module_sdk_ledger::stock::COSTING,
     )
     .based_on_type::<ProductionOrder>()
     // A production order is a plan and accrues nothing that the output would spend.
@@ -41,7 +41,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
     // products; the posting reads that field.
     .base_side_none("the production order only fills the field «Виробниче замовлення», the division and the products; the posting reads that field")
     // The production order names no deal.
-    .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+    .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
     .command(
         DocumentCommand::new(crate::usecases::FILL_BY_SPEC, "Заповнити матеріали за нормами")
             .hint("Таблиця «Списано матеріалів за нормами» = норми специфікацій × випуск (для списання матеріалів у цьому ж документі)")

@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use kernel::{Amount, Id};
 
-use crate::accounting::setup::{Commit, SetupBalance, SetupResult, postings, run_setup};
+use crate::accounting::setup::{
+    Commit, SetupBalance, SetupResult, postings, pre_start_totals, run_setup,
+};
 use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
 use crate::platform::setup::{SetupCreated, SetupDerived};
@@ -120,6 +122,7 @@ impl Command for OrgCreate {
                 .balance_closed_to
                 .as_ref()
                 .map(|c| c.as_str().to_string()),
+            pre_start: pre_start_totals(ctx, &done.documents)?,
             postings: postings(ctx, &done.documents)?,
             derived,
         })?)

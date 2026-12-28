@@ -25,13 +25,13 @@
 use std::collections::HashSet;
 
 use crate::documents::money_common::model::BankRequisites;
-use engine::cash::MoneyDocView;
-use engine::cash::{CashRecord, Holder, REGISTER};
-use engine::core_catalogs::CounterpartyData;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::typed::TypedRow;
+use module_sdk_ledger::cash::MoneyDocView;
+use module_sdk_ledger::cash::{CashRecord, Holder, REGISTER};
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::analysis::AnalyzedLine;
 use crate::model::ops::Direction;

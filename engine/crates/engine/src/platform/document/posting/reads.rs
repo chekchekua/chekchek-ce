@@ -301,6 +301,10 @@ posting_reads! {
     /// whether a filed report already includes the saved document (`payroll.salary_payment`). A
     /// posting must not depend on it, or a repost would produce different movements.
     fn document_saved_at(&self, id: &Id) -> Result<Option<String>>;
+    /// When a document was first posted ([`ReadCtx::document_first_posted_at`]). A repost or an edit
+    /// does not change it, so «Заповнити» may tell by it which of two documents came later. `None`
+    /// if there is no posted version.
+    fn document_first_posted_at(&self, id: &Id) -> Result<Option<String>>;
     /// The judgement of a document's stored version: the rejection its posting will give, or a
     /// calculation that is out of date with its data ([`ReadCtx::document_judgement`], the
     /// document's kept verdict).
@@ -471,7 +475,7 @@ posting_reads! {
     ) -> Result<Vec<StoredGlEntry>>;
     /// The net balance of an account by its second subconto alone (on 282, a store's goods
     /// regardless of item; [`ReadCtx::account_net_by_second`]): read through the partial indexes of
-    /// the `SECOND_SUBCONTO_KEYED` accounts; any other account is an error.
+    /// the accounts with the partial index of the second subconto; any other account is an error.
     fn account_net_by_second(
         &self,
         org: &Id,
@@ -721,9 +725,10 @@ fn prepare_read<'c>(
     let prepared = if core {
         conn.prepare_cached(sql)
     } else {
+        use crate::platform::write_guard::{self, OwnUse};
         // The tables of the modules it reads, for the reads of a calculator (`calc_reads`).
         let (prepared, read) =
-            crate::platform::write_guard::own_statement_reading(|| conn.prepare_cached(sql));
+            write_guard::own_statement_reading(OwnUse::Read, || conn.prepare_cached(sql));
         if prepared.is_ok() {
             crate::platform::verdict::capture::note_module_tables(conn, sql, read);
         }

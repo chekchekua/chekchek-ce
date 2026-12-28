@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/ui/pickers/pickers.dart';
-import 'package:oblik/features/documents/table_section_grid.dart'
+import 'package:oblik/features/documents/table_section_grid/table_section_grid.dart'
     show typedInto;
 
 import '../../../harness_core/harness.dart';

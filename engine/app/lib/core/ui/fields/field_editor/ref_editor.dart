@@ -54,7 +54,8 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
     text: _controller,
     onChoose: _chooseRow,
     onCreate: (name) => unawaited(_createNew(name)),
-    onOpenPicker: (query) => unawaited(_open(query)),
+    onOpenPicker: (query, {required showAll}) =>
+        unawaited(_open(query, showAll)),
     onClosed: () {
       if (mounted) _showValue();
     },
@@ -76,6 +77,45 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
 
   @override
   void onLeave() => _onFocusChange();
+
+  /// A search is not a value yet: with text that has not been chosen from the
+  /// list the command stops and the search stays, so the form is not saved with
+  /// the old value while the user believes the typed one is in it.
+  @override
+  bool commitTyped() {
+    if (!_listOpen) return true;
+    final typed = _search;
+    if (typed == null) {
+      _suggest.close();
+      return true;
+    }
+    _notChosen(
+      typed,
+      AppCommands.byInput(
+        context,
+        keys: 'Виберіть зі списку (Enter) або скасуйте пошук (Esc)',
+        touch: 'Виберіть рядок зі списку',
+      ),
+    );
+    return false;
+  }
+
+  /// The search typed into the field with the list open; `null` if the text is
+  /// the value or empty.
+  String? get _search {
+    final typed = _controller.text.trim();
+    return !_listOpen || typed.isEmpty || _controller.text == _text
+        ? null
+        : typed;
+  }
+
+  void _notChosen(String typed, String next) {
+    if (!mounted) return;
+    showErrorSnack(
+      context,
+      UserError('«${e.meta.label}»: «$typed» не вибрано. $next'),
+    );
+  }
 
   /// A search typed into the field: its text is not the representation of
   /// the value (the list open for it, or kept while the keyboard is in a
@@ -128,7 +168,11 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
   /// The focus left the field (a click elsewhere, Tab): the list closes and the
   /// field shows its value.
   void _onFocusChange() {
-    if (!_focus.hasFocus && _listOpen && !_picking && !paused) _suggest.close();
+    if (_focus.hasFocus || !_listOpen || _picking || paused) return;
+    if (_search case final typed?) {
+      EditorPause.dropped(() => _notChosen(typed, 'Значення не змінено'));
+    }
+    _suggest.close();
   }
 
   /// Opens the list under the field for [query]. A filled field opens it on its
@@ -260,7 +304,7 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
     return e.value.toString();
   }
 
-  Future<void> _open([String initialSearch = '']) async {
+  Future<void> _open([String initialSearch = '', bool showAll = false]) async {
     if (widget.readOnly || _picking) return;
     _picking = true;
     // The full picker replaces the list under the field; a value chosen in
@@ -315,7 +359,9 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
           // F2 of the list: the card only when the form lets open it
           openRefused: RefAccessScope.peek(context).openRefusal(type),
           withGroups: e.meta.choosesGroups,
+          createsGroup: e.meta.choosesOnlyGroups,
           subtype: e.meta.subtype,
+          showAll: showAll,
         );
         chosen = choice != null;
         if (choice != null && mounted && !isSameChoice(choice.id, e.value)) {
@@ -416,6 +462,11 @@ class _RefEditorState extends ConsumerState<_RefEditor> with PausableEditor {
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     _keepTypedChar(event);
     if (!widget.readOnly && _listOpen) {
+      // A command of the form asks the field itself what to do with the search
+      // ([commitTyped]).
+      if (_search != null && _isFormCommand(event)) {
+        return KeyEventResult.ignored;
+      }
       // The open list takes its keys first.
       final result = _suggest.handleKey(event);
       if (result != null) return result;

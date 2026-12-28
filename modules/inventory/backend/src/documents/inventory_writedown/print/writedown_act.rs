@@ -14,18 +14,24 @@
 //! `inventory.costing` calculator (for a draft, an estimate printed with the «НЕ ПРОВЕДЕНО»
 //! watermark).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::inventory_writedown::{
     InventoryWritedown, WritedownHeader, WritedownTables, row_effects,
 };
 use crate::print::common::{
-    Approval, approval, document, item_text, source, unit_price, warehouse_text,
+    Approval, act_approval, conclusion_label, document, item_text, source, unit_price,
+    warehouse_text,
 };
 
 /// Code of the form.
@@ -46,7 +52,7 @@ struct WritedownActData<'a> {
     number: &'a str,
     date: String,
     org: &'a Party,
-    approval: Approval,
+    approval: Option<Approval>,
     warehouse: String,
     responsible: PersonLine,
     basis: String,
@@ -57,6 +63,7 @@ struct WritedownActData<'a> {
     words: String,
     restoration_words: Option<String>,
     entries: Vec<(String, String)>,
+    conclusion_label: &'static str,
     conclusion: &'a str,
     signatures: Vec<Value>,
 }
@@ -73,9 +80,9 @@ impl PrintForm for WritedownAct {
         let org = ctx.organization(&doc.org, doc.date)?;
         let h = WritedownHeader::read_draft(&doc.header).strict()?;
         let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
-        let responsible = warehouse.responsible.clone();
         let commission = doc.table(WritedownTables::F.commission)?;
-        let members = print::commission::members_of(ctx, &commission, doc.date)?;
+        let members = commission::members_of(ctx, &commission, doc.date)?;
+        let signers = ActSigners::of(&org, members, warehouse.responsible.clone());
         let effects = row_effects(ctx, doc)?;
 
         let mut table = Table::new(vec![
@@ -126,11 +133,11 @@ impl PrintForm for WritedownAct {
         // Takes the write-down (Дт 946 Кт the stock account) and the restoration within the earlier
         // write-down (Дт the stock account Кт 71x) from the entries of the document.
         let entries = Correspondence::document(ctx, doc)?.rows();
-        let mut signatures = print::commission::signatures(&members);
-        if responsible.is_some() {
+        let mut signatures = signers.drew_up_as("Склав");
+        if let Some(person) = signers.apart() {
             signatures.push(data::signatory_signature(
                 "Матеріально відповідальна особа",
-                responsible.as_ref(),
+                Some(person),
             ));
         }
         // Eleven columns: a landscape page.
@@ -140,16 +147,12 @@ impl PrintForm for WritedownAct {
             number: &doc.number,
             date: format::date_long(doc.date),
             org: &org,
-            approval: approval(&org),
+            approval: act_approval(&org, &signers),
             warehouse: warehouse.with_address(),
             // saturate: with no basis entered, the act prints a blank basis
             basis: h.basis.unwrap_or_default(),
-            opening: format!(
-                "{} провела оцінку запасів за чистою вартістю реалізації станом на {} і встановила, що наведені нижче запаси відображаються в балансі за меншою з двох оцінок — первісною вартістю або чистою вартістю реалізації (НП(С)БО 9 «Запаси», п. 24–28).",
-                print::commission::opening(&members, responsible.as_ref(), ""),
-                format::date_long(doc.date)
-            ),
-            responsible: PersonLine::of(responsible.as_ref()),
+            opening: opening(&signers, doc.date),
+            responsible: PersonLine::of(signers.responsible()),
             lines: table,
             count: rows.len(),
             totals: [
@@ -161,9 +164,26 @@ impl PrintForm for WritedownAct {
             words: words::words_uah(down),
             restoration_words: up.is_positive().then(|| words::words_uah(up)),
             entries,
+            conclusion_label: conclusion_label(&signers),
             conclusion: &doc.comment,
             signatures,
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))
+    }
+}
+
+/// What was valued and how. НП(С)БО 9 binds legal entities, so the act of an entrepreneur does not
+/// refer to it.
+fn opening(signers: &ActSigners, on: Date) -> String {
+    let on = format::date_long(on);
+    if signers.has_commission() {
+        format!(
+            "{} провела оцінку запасів за чистою вартістю реалізації станом на {on} і встановила, що наведені нижче запаси відображаються в балансі за меншою з двох оцінок — первісною вартістю або чистою вартістю реалізації (НП(С)БО 9 «Запаси», п. 24–28).",
+            signers.convened()
+        )
+    } else {
+        format!(
+            "Запаси оцінено за чистою вартістю реалізації станом на {on}. Наведені нижче запаси обліковуються за меншою з двох оцінок — первісною вартістю або чистою вартістю реалізації."
+        )
     }
 }

@@ -3,8 +3,8 @@
 //! under the constant periodic rate.
 
 use chrono::NaiveDate;
-use engine::typed::FieldEnum;
-use kernel::{Amount, Exact, Percent, Rounding};
+use module_sdk_ledger::kernel::{Amount, Exact, Percent, Rounding};
+use module_sdk_ledger::typed::FieldEnum;
 
 use super::interest::{DayCount, InterestMethod, days, interest_raw, monthly_rate};
 

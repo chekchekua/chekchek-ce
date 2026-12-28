@@ -1,6 +1,6 @@
 //! The totals of the return from its rounded leaf lines (lines 9, 16–21) and the form lines.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 
 use crate::vat_return::domain::lines::{Figures, LINES, LineDef, Source, Total, round};

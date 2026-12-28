@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../models/repeated_notices.dart';
 import '../../../../models/server_notice.dart';
 import '../../dialogs/app_dialog/app_dialog.dart';
 import '../../../app_dialog/app_dialog.dart';
@@ -14,13 +15,27 @@ import '../notice_banner/notice_banner.dart';
 StatusTone serverNoticeTone(ServerNotice n) =>
     n.how == null ? StatusTone.info : StatusTone.warning;
 
+/// [notices] by cause ([repeatedNotices]).
+List<RepeatedNotices<ServerNotice>> noticesByCause(
+  Iterable<ServerNotice> notices,
+) => repeatedNotices(
+  notices,
+  text: (n) => n.message,
+  code: (n) => n.code,
+  rest: (n) => (n.cause, n.how),
+);
+
 /// The notices from the server's notice catalogue in a response (`warnings`,
 /// `notes`, `problems` of a method, the notices above a report). This is the
-/// only way the client shows them: one [NoticeBanner] per notice, with its
+/// only way the client shows them: one [NoticeBanner] per cause, with its
 /// message and, under it, why (`cause`) and what to do (`fix.how`), unless the
 /// message already says so ([ServerNotice.details]). Nothing is shown if there
 /// are none. Where banners do not fit (a table cell), [ServerNotice.line] is
 /// used.
+///
+/// Notices of one cause are one banner ([noticesByCause]): the message, how many
+/// it is about and the first of them; «Показати всіх» lists everybody. A form
+/// that has its own button for that passes [unfolded].
 ///
 /// [strip] and [dense] are as in [NoticeBanner]. [actions] go on the first
 /// banner (they act on the whole block: «Ще N» of the warnings of a document).
@@ -30,12 +45,13 @@ StatusTone serverNoticeTone(ServerNotice n) =>
 /// its banners; the banners have no separate identifiers, so a block inside
 /// another `status:` (the result of the setup wizard) keeps its texts there
 /// too.
-class ServerNotices extends StatelessWidget {
+class ServerNotices extends StatefulWidget {
   const ServerNotices(
     this.notices, {
     super.key,
     this.strip = false,
     this.dense = false,
+    this.unfolded,
     this.actions = const [],
     this.onClose,
     this.closeKey,
@@ -44,32 +60,60 @@ class ServerNotices extends StatelessWidget {
   final List<ServerNotice> notices;
   final bool strip;
   final bool dense;
+
+  /// Whether everybody a notice is about is listed; `null` leaves it to the
+  /// button of the banner.
+  final bool? unfolded;
   final List<Widget> actions;
   final VoidCallback? onClose;
   final Key? closeKey;
 
   @override
+  State<ServerNotices> createState() => _ServerNoticesState();
+}
+
+class _ServerNoticesState extends State<ServerNotices> {
+  /// The messages whose list the accountant unfolded.
+  final _open = <String>{};
+
+  @override
   Widget build(BuildContext context) {
-    if (notices.isEmpty) return const SizedBox.shrink();
+    final groups = noticesByCause(widget.notices);
+    if (groups.isEmpty) return const SizedBox.shrink();
     final column = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: strip ? 0 : DsSpace.xs,
-      children: [
-        for (final (i, n) in notices.indexed)
-          NoticeBanner(
-            tone: serverNoticeTone(n),
-            strip: strip,
-            dense: dense,
-            text: n.message,
-            details: n.details,
-            actions: i == 0 ? actions : const [],
-            onClose: i == 0 ? onClose : null,
-            closeKey: i == 0 ? closeKey : null,
-          ),
-      ],
+      spacing: widget.strip ? 0 : DsSpace.xs,
+      children: [for (final (i, g) in groups.indexed) _banner(i, g)],
     );
-    return withSemanticsId(keyedId('status', key), column);
+    return withSemanticsId(keyedId('status', widget.key), column);
+  }
+
+  Widget _banner(int i, RepeatedNotices<ServerNotice> g) {
+    final open = widget.unfolded ?? _open.contains(g.message);
+    return NoticeBanner(
+      tone: serverNoticeTone(g.first),
+      strip: widget.strip,
+      dense: widget.dense,
+      text: g.message,
+      details: [
+        ?g.subjectsLine(all: open),
+        ...g.first.details,
+      ],
+      actions: [
+        if (widget.unfolded == null && g.folds)
+          TextButton(
+            key: Key('notice-subjects-$i'),
+            onPressed: () => setState(() {
+              if (!_open.remove(g.message)) _open.add(g.message);
+            }),
+            child: Text(open ? 'Згорнути' : 'Показати всіх'),
+          ),
+        if (i == 0) ...widget.actions,
+      ],
+      onClose: i == 0 ? widget.onClose : null,
+      closeKey: i == 0 ? widget.closeKey : null,
+    );
   }
 }
 

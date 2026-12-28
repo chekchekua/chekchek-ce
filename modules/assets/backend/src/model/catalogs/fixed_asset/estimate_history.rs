@@ -4,9 +4,10 @@
 //! after the month of the decision (НП(С)БО 7 п. 25, 28; НП(С)БО 8 п. 31; НП(С)БО 6 п. 6–8), and
 //! checked to leave at least one month of the useful life.
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::DataTables;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DataTables;
 
 use super::AssetCard;
 use super::{DepreciationFields, HISTORY_TABLE};
@@ -116,7 +117,10 @@ pub fn track(ctx: &dyn PostingReads, item: &mut CatalogItem, decided: Option<Dat
 /// remain after the months already depreciated. For a change recorded by this save (the last row of
 /// the history differs from the stored one), the decision is not later than today, and its month is
 /// after the month of the change before it and not depreciated yet (НП(С)БО 7 п. 25, 28).
-pub fn check_change(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Vec<FieldError>> {
+pub fn check_change(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &CatalogItem,
+) -> Result<Vec<FieldError>> {
     let mut errors = Vec::new();
     let Ok(card) = AssetCard::parse(item) else {
         return Ok(errors);
@@ -168,7 +172,7 @@ pub fn check_change(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Resul
 /// the change before it, and no month from `from` on is depreciated yet (by the stored card: the
 /// depreciation accrued so far).
 fn new_change_errors(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     stored: &AssetCard,
     card: &AssetCard,
@@ -204,8 +208,8 @@ fn new_change_errors(
             path.clone(),
             format!(
                 "Дата рішення про зміну оцінок {} пізніша за сьогодні ({}): рішення вже має бути прийнято",
-                kernel::format_date_ua(decided),
-                kernel::format_date_ua(today)
+                module_sdk_ledger::kernel::format_date_ua(decided),
+                module_sdk_ledger::kernel::format_date_ua(today)
             ),
         ));
         return Ok(errors);
@@ -236,7 +240,7 @@ fn new_change_errors(
             path,
             format!(
                 "Рішення від {} змінює оцінки з місяця «{}» — наступного за місяцем рішення (НП(С)БО 7 п. 25, 28), а амортизацію за «{}» уже нараховано за попередніми оцінками. Перевідкрийте місяці з «{}» і запишіть картку знову або перевірте дату рішення",
-                kernel::format_date_ua(decided),
+                module_sdk_ledger::kernel::format_date_ua(decided),
                 from.label_ua(),
                 if first.prev() == from {
                     from.label_ua()
@@ -251,13 +255,13 @@ fn new_change_errors(
 }
 
 /// The refusal of a new change of the useful life, the residual value or the method decided not on
-/// the last day of a reporting year (an answer of the expert): НП(С)БО 7 п. 25,
+/// the last day of a reporting year: НП(С)БО 7 п. 25,
 /// 28 since 29.07.2022 ([`ESTIMATES_REVIEWED_AT_YEAR_END`]) and НП(С)БО 8 п. 31 (the intangible
 /// assets) say that they «переглядаються на кінець звітного року»; the general rule of НП(С)БО 6
 /// п. 6 does not cancel the special one. The expected output of the production method is not named
 /// there: its decision may have any date. A change recorded before this rule stays in the history.
 fn not_at_year_end(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     stored: &AssetCard,
     card: &AssetCard,
     last: Revision,
@@ -268,7 +272,7 @@ fn not_at_year_end(
     let Some((decided, norm)) = decided_mid_year(ctx, card, last)? else {
         return Ok(None);
     };
-    let year_end = kernel::dates::last_day_of_year(decided);
+    let year_end = dates::last_day_of_year(decided);
     let error = FieldError::new(
         format!(
             "data.{}",
@@ -276,8 +280,8 @@ fn not_at_year_end(
         ),
         format!(
             "Рішення від {} прийнято не на кінець звітного року, а строк корисного використання, ліквідаційну вартість і метод амортизації переглядають на кінець звітного року ({norm}). До кінця року амортизація йде за чинними оцінками; запишіть рішення від {} — нові оцінки діятимуть із січня",
-            kernel::format_date_ua(decided),
-            kernel::format_date_ua(year_end)
+            module_sdk_ledger::kernel::format_date_ua(decided),
+            module_sdk_ledger::kernel::format_date_ua(year_end)
         ),
     );
     Ok(Some(
@@ -289,7 +293,7 @@ fn not_at_year_end(
 /// norm, when the change is of an estimate reviewed at the end of a reporting year and the date is
 /// another day.
 fn decided_mid_year(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &AssetCard,
     last: Revision,
 ) -> Result<Option<(Date, &'static str)>> {
@@ -302,7 +306,7 @@ fn decided_mid_year(
         .rev()
         .nth(1)
         .is_some_and(|prev| prev.estimates.reviewed_at_year_end_differs(&last.estimates));
-    if !reviewed || decided == kernel::dates::last_day_of_year(decided) {
+    if !reviewed || decided == dates::last_day_of_year(decided) {
         return Ok(None);
     }
     if card.is_intangible() {
@@ -318,7 +322,7 @@ fn decided_mid_year(
 /// The change stays: the depreciation goes on by it, the months reopened are closed with the same
 /// amounts, and only a new decision is refused.
 pub fn recorded_mid_year_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<String>> {
     let Ok(card) = AssetCard::parse(item) else {
@@ -345,7 +349,7 @@ pub fn recorded_mid_year_note(
     Ok(decided_mid_year(ctx, &card, last)?.map(|(decided, norm)| {
         format!(
             "Рішення від {} прийнято не на кінець звітного року, а строк корисного використання, ліквідаційну вартість і метод амортизації переглядають на кінець звітного року ({norm}). Його записано раніше, тож воно діє й далі — з місяця «{}», суми амортизації не змінюються; наступне рішення датуйте 31 грудня",
-            kernel::format_date_ua(decided),
+            module_sdk_ledger::kernel::format_date_ua(decided),
             from.label_ua()
         )
     }))
@@ -383,7 +387,7 @@ impl Correction {
 /// ([`super::validate::residual_problem`]) or the tax term was not the one of пп. 138.3.3
 /// ([`super::validate::tax_term_problem`]).
 pub fn correction_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &AssetCard,
     commissioned_on: Date,
     from: Period,
@@ -416,7 +420,7 @@ pub fn correction_of(
 /// The warning for a card whose last change is a correction of its tax estimates that is not
 /// depreciated yet: the months closed before are not recalculated ([`Correction::advice`]).
 pub fn correction_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<String>> {
     let Ok(card) = AssetCard::parse(item) else {

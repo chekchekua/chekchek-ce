@@ -368,6 +368,8 @@ macro_rules! receipt {
             $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $ty:ty ),* $(,)?
         }
     ) => {
+        // `#[serde(rename_all = "camelCase", crate = "<the crate of the module>")]`
+        #[$crate::__receipt_serde]
         $(#[$meta])*
         #[derive(
             Debug,
@@ -375,7 +377,6 @@ macro_rules! receipt {
             $crate::usecase::receipt_serde::Serialize,
             $crate::usecase::receipt_serde::Deserialize,
         )]
-        #[serde(rename_all = "camelCase", crate = "engine::usecase::receipt_serde")]
         $vis struct $name {
             $( $(#[$fmeta])* $fvis $field : $ty ),*
         }

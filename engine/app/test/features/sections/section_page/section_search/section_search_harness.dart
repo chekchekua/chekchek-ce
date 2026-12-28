@@ -45,6 +45,10 @@ class SectionSearchResultsHarness extends Harness {
     for (var i = 0; byKeyExists(Key('ws-search-hit-$i')); i++) hit(i).text,
   ];
 
+  /// «В інших розділах»: shown when the rest of the program has something.
+  WidgetHarness get elsewhere =>
+      byKey(WidgetHarness.kind, const Key('ws-search-elsewhere'));
+
   /// The document [i] found.
   WidgetHarness document(int i) =>
       byKey(WidgetHarness.kind, Key('ws-search-doc-$i'));

@@ -8,6 +8,7 @@
 //! | [`employee`] | the base card `employee` for an employee record of an organization: the person, РНОКПП, tab number (the code), division, position, hire and dismissal dates |
 //! | [`position`] | the base card `position` (посада): its name and its code in the Класифікатор професій ДК 003:2010 |
 //! | [`mvo`] | the field «Матеріально відповідальна особа» on documents and cards (a reference to an employee record working on the date) and the signatory of the forms: the name from the person card, the position on the date |
+//! | `head` | the position of the head of the organization on a date, from the personnel records, for the signatures of the forms |
 //! | [`signer`] | the other persons on a document or a card: the master, the storekeeper, the head of a shop and the approver are references to an employee record working on the date; the cashier and the person who checked the military registration are references to a natural person working in the organization or the entrepreneur himself; also the name of a person card |
 //!
 //! The cards are always registered, so an application without mod-payroll (a module's `TestApp`)
@@ -24,6 +25,7 @@
 
 pub mod commission;
 pub mod employee;
+pub(crate) mod head;
 pub mod mvo;
 pub mod person;
 pub mod position;
@@ -36,11 +38,12 @@ use crate::error::Result;
 use crate::fields::Fields;
 use crate::posting::PostingReads;
 
+pub(crate) use commission::chairman_notice;
 pub use commission::{
     COMMISSION_LABEL, COMMISSION_TABLE, CommissionDraft, CommissionMember, check_commission,
     in_order, working_commission,
 };
-pub use employee::{EMPLOYED_ON, EMPLOYEE, EmployeeCatalog, EmployeeData};
+pub use employee::{EMPLOYED_ON, EMPLOYEE, EmployeeCatalog, EmployeeData, HireView};
 pub use mvo::{
     MVO_LABEL, MVO_ON, Signatory, mvo, mvo_of_card, signatory, signatory_of, warehouse_mvo,
     working_mvo, works_on,

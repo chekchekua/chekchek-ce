@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use super::components::{self, ERRORS, case_of};
 use super::livr::{self, component};
-use super::{ApiCatalog, ApiDocument, Findings, OPENRPC_VERSION, Published, bodies, examples};
+use super::{
+    ApiCatalog, ApiDocument, Findings, OPENRPC_VERSION, Published, RegformSchema, bodies, examples,
+};
 use crate::app::App;
 use crate::audit::AuditEntity;
 use crate::usecase::{AuditPolicy, Effect, ErrorCode, MethodKind, common_label, rules::RULES};
@@ -78,6 +80,63 @@ pub(crate) fn build(app: &App, catalog: &ApiCatalog) -> ApiDocument {
         guides: BTreeMap::new(),
         names: names.iter().map(|n| n.to_string()).collect(),
     };
+    index_guides_and_commands(&mut ctx);
+    find_unknown_names(&mut ctx);
+    let mut methods: Vec<Value> = entries.iter().map(|e| method_object(e, &mut ctx)).collect();
+    methods.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+
+    put_body_schemas(&mut ctx);
+    put_named_schemas(&mut ctx);
+
+    let guides = guides(catalog, &names, &mut ctx.findings);
+    let modules = modules(&ctx, &entries);
+    let namespaces = namespaces(app, &entries, &modules);
+    let tags = tags(&modules, &namespaces);
+    let mut doc = Map::new();
+    doc.insert("openrpc".into(), json!(OPENRPC_VERSION));
+    doc.insert("info".into(), info(app, catalog));
+    doc.insert(
+        "servers".into(),
+        json!([
+            {"name": "http", "url": "http://127.0.0.1:17380/rpc", "summary": "JSON-RPC 2.0: POST /rpc, один запит або пакет (адреса режиму app; у serve — та, що в --addr). Сервер нічого не шле сам: зміни інших — опитуванням changes.since"},
+        ]),
+    );
+    doc.insert("methods".into(), Value::Array(methods));
+    doc.insert(
+        "components".into(),
+        json!({
+            "schemas": Value::Object(std::mem::take(&mut ctx.schemas)),
+            "errors": Value::Object(components::errors()),
+            "tags": tags,
+        }),
+    );
+    doc.put(Ext::Livr, json!({"version": crate::usecase::LIVR_VERSION, "rules": crate::usecase::livr_rule_names(), "customRules": RULES}),
+    );
+    doc.put(Ext::Errors, error_catalogue());
+    doc.put(Ext::Concepts, concepts(catalog));
+    doc.put(Ext::Conventions, conventions());
+    doc.put(Ext::Modules, Value::Array(modules));
+    doc.put(Ext::Namespaces, Value::Array(namespaces));
+    doc.put(Ext::Model, model(app, catalog));
+    doc.put(Ext::Guides, guides);
+    let mut doc = Value::Object(doc);
+    let hash = api_hash(&doc);
+    if let Some(m) = doc.as_object_mut() {
+        m.put(Ext::ApiHash, json!(hash));
+    }
+    ApiDocument {
+        openrpc: doc,
+        hash,
+        findings: ctx.findings,
+        published: OnceLock::new(),
+        screens: crate::platform::api::target::screens::ScreenIndex::of(app),
+        unpublished_notes: super::contrib::unpublished_notes(app),
+    }
+}
+
+/// Fills the recipes that call each method and the documents that each command serves.
+fn index_guides_and_commands(ctx: &mut Ctx<'_>) {
+    let (app, catalog) = (ctx.app, ctx.catalog);
     for g in &catalog.guides {
         for step in &g.steps {
             let topics = ctx.guides.entry(step.call.clone()).or_default();
@@ -94,27 +153,33 @@ pub(crate) fn build(app: &App, catalog: &ApiCatalog) -> ApiDocument {
                 .push(meta.code.clone());
         }
     }
+}
+
+/// Finds the effects, the modes and the examples of methods that the build does not have.
+fn find_unknown_names(ctx: &mut Ctx<'_>) {
+    let catalog = ctx.catalog;
     for method in catalog
         .effects
         .iter()
         .map(|(m, _)| m)
         .chain(catalog.modes.iter().map(|(m, _)| m))
     {
-        if !names.contains(method.as_str()) {
+        if !ctx.names.contains(method) {
             ctx.findings.unknown_overrides.push(method.clone());
         }
     }
     for (method, _) in &catalog.examples {
-        if !names.contains(method.as_str()) {
+        if !ctx.names.contains(method) {
             ctx.findings
                 .example_problems
                 .push(format!("{method}: no such method"));
         }
     }
-    let mut methods: Vec<Value> = entries.iter().map(|e| method_object(e, &mut ctx)).collect();
-    methods.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+}
 
-    // Bodies whose schema depends on the data.
+/// Puts the schemas of the bodies: they depend on the metadata of the build.
+fn put_body_schemas(ctx: &mut Ctx<'_>) {
+    let app = ctx.app;
     for meta in app.document_metas() {
         ctx.schemas
             .insert(format!("doc:{}", meta.code), bodies::document(meta));
@@ -153,14 +218,19 @@ pub(crate) fn build(app: &App, catalog: &ApiCatalog) -> ApiDocument {
             bodies::register(def, module),
         );
     }
+}
+
+/// Puts the schemas known by a name.
+fn put_named_schemas(ctx: &mut Ctx<'_>) {
+    let (app, catalog) = (ctx.app, ctx.catalog);
     // The named schemas of the layers above (`api.schema {ref: "schema:Policy"}`).
     for (name, build) in &catalog.schemas {
-        let schema = take_definitions(build(app), &format!("schema:{name}"), &mut ctx);
+        let schema = take_definitions(build(app), &format!("schema:{name}"), ctx);
         ctx.schemas.insert(name.clone(), schema);
     }
     // The envelope of the dispatcher around the answer of any method (`dryRun: true`).
     if let Some(schema) = crate::usecase::result_schema_of::<crate::rpc::dry_run::DryRunAnswer>() {
-        let schema = take_definitions(schema, "schema:DryRunAnswer", &mut ctx);
+        let schema = take_definitions(schema, "schema:DryRunAnswer", ctx);
         ctx.schemas.insert("DryRunAnswer".into(), schema);
     }
     // The core's object kinds in the change feed. `FeedChange.entity` stays an open string, since a
@@ -176,67 +246,27 @@ pub(crate) fn build(app: &App, catalog: &ApiCatalog) -> ApiDocument {
     for form in &catalog.regforms {
         ctx.schemas
             .insert(format!("regform:{}", form.code), form.schema.clone());
+        for (annex, schema) in &form.annexes {
+            ctx.schemas
+                .insert(RegformSchema::annex_key(&form.code, annex), schema.clone());
+        }
     }
+}
 
-    let guides = guides(catalog, &names, &mut ctx.findings);
-    let modules = modules(&ctx, &entries);
-    let namespaces = namespaces(app, &entries, &modules);
-    let tags = tags(&modules, &namespaces);
-    let mut doc = Map::new();
-    doc.insert("openrpc".into(), json!(OPENRPC_VERSION));
-    doc.insert("info".into(), info(app, catalog));
-    doc.insert(
-        "servers".into(),
-        json!([
-            {"name": "http", "url": "http://127.0.0.1:17380/rpc", "summary": "JSON-RPC 2.0: POST /rpc, один запит або пакет (адреса режиму app; у serve — та, що в --addr). Сервер нічого не шле сам: зміни інших — опитуванням changes.since"},
-        ]),
-    );
-    doc.insert("methods".into(), Value::Array(methods));
-    doc.insert(
-        "components".into(),
-        json!({
-            "schemas": Value::Object(std::mem::take(&mut ctx.schemas)),
-            "errors": Value::Object(components::errors()),
-            "tags": tags,
-        }),
-    );
-    doc.put(Ext::Livr, json!({"version": crate::usecase::LIVR_VERSION, "rules": crate::usecase::livr_rule_names(), "customRules": RULES}),
-    );
-    // A single error catalogue (in the extension registry): each key carries its data schema, the
-    // next-step hint and the global flag together.
-    doc.put(
-        Ext::Errors,
-        ERRORS
-            .iter()
-            .map(|e| {
-                let mut x = json!({"code": e.code, "kind": e.kind, "next": e.next,
-                                   "data": component(e.data_schema)});
-                if e.global {
-                    x["global"] = json!(true);
-                }
-                (e.key.to_string(), x)
-            })
-            .collect::<Map<_, _>>(),
-    );
-    doc.put(Ext::Concepts, concepts(catalog));
-    doc.put(Ext::Conventions, conventions());
-    doc.put(Ext::Modules, Value::Array(modules));
-    doc.put(Ext::Namespaces, Value::Array(namespaces));
-    doc.put(Ext::Model, model(app, catalog));
-    doc.put(Ext::Guides, guides);
-    let mut doc = Value::Object(doc);
-    let hash = api_hash(&doc);
-    if let Some(m) = doc.as_object_mut() {
-        m.put(Ext::ApiHash, json!(hash));
-    }
-    ApiDocument {
-        openrpc: doc,
-        hash,
-        findings: ctx.findings,
-        published: OnceLock::new(),
-        screens: crate::platform::api::target::screens::ScreenIndex::of(app),
-        unpublished_notes: super::contrib::unpublished_notes(app),
-    }
+/// A single error catalogue (in the extension registry): each key carries its data schema, the
+/// next-step hint and the global flag together.
+fn error_catalogue() -> Map<String, Value> {
+    ERRORS
+        .iter()
+        .map(|e| {
+            let mut x = json!({"code": e.code, "kind": e.kind, "next": e.next,
+                               "data": component(e.data_schema)});
+            if e.global {
+                x["global"] = json!(true);
+            }
+            (e.key.to_string(), x)
+        })
+        .collect()
 }
 
 /// The engine's methods in registration order, then those of the catalogue (a catalogue method
@@ -370,25 +400,10 @@ fn method_object(e: &Entry<'_>, ctx: &mut Ctx<'_>) -> Value {
     m.insert("result".into(), result(e, info, ctx));
 
     let effect = effect_of(e, info, ctx);
-    let mut errors: Vec<ErrorCode> = Vec::new();
-    if has_params {
-        errors.push(ErrorCode::Validation);
-    }
-    errors.extend(declared(info));
-    if effect == Effect::Ledger {
-        errors.push(ErrorCode::Integrity);
-    }
-    let mut keys: Vec<&str> = Vec::new();
-    for code in errors {
-        let key = case_of(code).key;
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    keys.sort_by_key(|k| ERRORS.iter().position(|e| e.key == *k));
+    let errors = errors_of(info, has_params, effect);
     m.insert(
         "errors".into(),
-        keys.iter().map(|k| reference("errors", k)).collect(),
+        errors.iter().map(|k| reference("errors", k)).collect(),
     );
     let refused: Vec<&str> = declared(info)
         .filter_map(|c| match c {
@@ -413,57 +428,17 @@ fn method_object(e: &Entry<'_>, ctx: &mut Ctx<'_>) -> Value {
     m.put(Ext::Kind, json!(kind.code()));
     m.put(Ext::Effect, json!(effect.code()));
     if kind == MethodKind::Query {
-        match info.ext.speed() {
-            Some(speed) => {
-                m.put(Ext::Speed, json!(speed.code()));
-            }
-            None => ctx
-                .findings
-                .workflow_problems
-                .push(format!("{}: a query without x-speed", e.name)),
-        }
-        if let Some(rule) = info.ext.speed_rule() {
-            m.put(Ext::SpeedRule, json!(rule));
-        }
+        put_speed(&mut m, e, ctx);
     }
-    // The response is an unsaved document, and its description says so.
     if let Some(text) = returns_draft(&e.name, effect, ctx.commands.contains_key(&e.name), &m) {
-        // saturate: a method without a description gets only the remark about the draft
-        let details = m.get("description").and_then(Value::as_str).unwrap_or("");
-        let description = if details.is_empty() {
-            text.to_string()
-        } else {
-            format!("{details}\n\n{text}")
-        };
-        m.insert("description".into(), json!(description));
+        add_description(&mut m, text);
     }
     // A trial holds the database writer and yields to others (`platform::trial`).
     if let Some(class) = info.ext.holds_writer() {
         m.put(Ext::HoldsWriter, json!(class));
     }
-    // Facts that only a writing method has, never a query.
     if kind != MethodKind::Query {
-        let consent = info.ext.consent();
-        if let Some(question) = consent.question() {
-            m.put(Ext::ConfirmText, json!(question));
-        }
-        if let Some(why) = consent.irreversibility() {
-            m.put(Ext::Irreversible, json!(why.code()));
-        }
-        if let Some(access) = info.ext.dry_run() {
-            m.put(Ext::DryRun, json!(access));
-        }
-        if info.ext.blocks_others() {
-            m.put(Ext::BlocksOthers, json!(true));
-        }
-        // The hold class, if it differs from the usual one.
-        if let Some(hold) = info
-            .ext
-            .hold()
-            .filter(|h| *h != crate::usecase::Hold::Click)
-        {
-            m.put(Ext::Hold, json!(hold.code()));
-        }
+        put_writer_facts(&mut m, info);
     }
     // A method with no screen says so, and why (`Command::API_ONLY`)
     if let Some(why) = info.ext.api_only() {
@@ -488,21 +463,7 @@ fn method_object(e: &Entry<'_>, ctx: &mut Ctx<'_>) -> Value {
     m.put(Ext::Audience, json!(info.audience.code()));
     m.put(Ext::Stability, json!(info.stability.code()));
     m.put(Ext::Since, json!(info.since));
-    let mut workflow = info.workflow.to_json();
-    for method in info.workflow.methods() {
-        if !ctx.names.contains(method) {
-            ctx.findings.workflow_problems.push(format!(
-                "{}: x-workflow names «{method}», which does not exist",
-                e.name
-            ));
-        }
-    }
-    if let Some(topics) = ctx.guides.get(&e.name) {
-        workflow.insert("guides".into(), json!(topics));
-    }
-    if !workflow.is_empty() {
-        m.put(Ext::Workflow, Value::Object(workflow));
-    }
+    put_workflow(&mut m, e, ctx);
     if let Some(paging) = &info.paging {
         m.put(Ext::Paging, paging.to_json());
     }
@@ -518,27 +479,125 @@ fn method_object(e: &Entry<'_>, ctx: &mut Ctx<'_>) -> Value {
         &mut m,
         &mut ctx.findings.calc_rule_problems,
     );
-    if let Some((_, file)) = ctx.catalog.examples.iter().find(|(n, _)| *n == e.name) {
-        match examples::of_file(&e.name, file) {
-            Ok(x) => {
-                m.insert("examples".into(), Value::Array(x.examples));
-                if !x.errors.is_empty() {
-                    m.put(Ext::ErrorExamples, Value::Array(x.errors));
-                }
-                if x.more {
-                    m.put(
-                        Ext::ExamplesFile,
-                        json!(format!("{}/{}.json", examples::DIR, e.name)),
-                    );
-                }
-            }
-            Err(problem) => ctx
-                .findings
-                .example_problems
-                .push(format!("{}: {problem}", e.name)),
+    put_examples(&mut m, e, ctx);
+    Value::Object(m)
+}
+
+/// The keys of the errors a method answers with, in the order of [`ERRORS`].
+fn errors_of(info: &Published, has_params: bool, effect: Effect) -> Vec<&'static str> {
+    let mut errors: Vec<ErrorCode> = Vec::new();
+    if has_params {
+        errors.push(ErrorCode::Validation);
+    }
+    errors.extend(declared(info));
+    if effect == Effect::Ledger {
+        errors.push(ErrorCode::Integrity);
+    }
+    let mut keys: Vec<&'static str> = Vec::new();
+    for code in errors {
+        let key = case_of(code).key;
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
-    Value::Object(m)
+    keys.sort_by_key(|k| ERRORS.iter().position(|e| e.key == *k));
+    keys
+}
+
+fn put_speed(m: &mut Map<String, Value>, e: &Entry<'_>, ctx: &mut Ctx<'_>) {
+    let info = e.info;
+    match info.ext.speed() {
+        Some(speed) => {
+            m.put(Ext::Speed, json!(speed.code()));
+        }
+        None => ctx
+            .findings
+            .workflow_problems
+            .push(format!("{}: a query without x-speed", e.name)),
+    }
+    if let Some(rule) = info.ext.speed_rule() {
+        m.put(Ext::SpeedRule, json!(rule));
+    }
+}
+
+/// Adds that the response is an unsaved document to the description.
+fn add_description(m: &mut Map<String, Value>, text: &str) {
+    // saturate: a method without a description gets only the remark about the draft
+    let details = m.get("description").and_then(Value::as_str).unwrap_or("");
+    let description = if details.is_empty() {
+        text.to_string()
+    } else {
+        format!("{details}\n\n{text}")
+    };
+    m.insert("description".into(), json!(description));
+}
+
+/// The facts that only a writing method has, never a query.
+fn put_writer_facts(m: &mut Map<String, Value>, info: &Published) {
+    let consent = info.ext.consent();
+    if let Some(question) = consent.question() {
+        m.put(Ext::ConfirmText, json!(question));
+    }
+    if let Some(why) = consent.irreversibility() {
+        m.put(Ext::Irreversible, json!(why.code()));
+    }
+    if let Some(access) = info.ext.dry_run() {
+        m.put(Ext::DryRun, json!(access));
+    }
+    if info.ext.blocks_others() {
+        m.put(Ext::BlocksOthers, json!(true));
+    }
+    // The hold class, if it differs from the usual one.
+    if let Some(hold) = info
+        .ext
+        .hold()
+        .filter(|h| *h != crate::usecase::Hold::Click)
+    {
+        m.put(Ext::Hold, json!(hold.code()));
+    }
+}
+
+fn put_workflow(m: &mut Map<String, Value>, e: &Entry<'_>, ctx: &mut Ctx<'_>) {
+    let info = e.info;
+    let mut workflow = info.workflow.to_json();
+    for method in info.workflow.methods() {
+        if !ctx.names.contains(method) {
+            ctx.findings.workflow_problems.push(format!(
+                "{}: x-workflow names «{method}», which does not exist",
+                e.name
+            ));
+        }
+    }
+    if let Some(topics) = ctx.guides.get(&e.name) {
+        workflow.insert("guides".into(), json!(topics));
+    }
+    if !workflow.is_empty() {
+        m.put(Ext::Workflow, Value::Object(workflow));
+    }
+}
+
+fn put_examples(m: &mut Map<String, Value>, e: &Entry<'_>, ctx: &mut Ctx<'_>) {
+    let Some((_, file)) = ctx.catalog.examples.iter().find(|(n, _)| *n == e.name) else {
+        return;
+    };
+    match examples::of_file(&e.name, file) {
+        Ok(x) => {
+            m.insert("examples".into(), Value::Array(x.examples));
+            if !x.errors.is_empty() {
+                m.put(Ext::ErrorExamples, Value::Array(x.errors));
+            }
+            if x.more {
+                m.put(
+                    Ext::ExamplesFile,
+                    json!(format!("{}/{}.json", examples::DIR, e.name)),
+                );
+            }
+        }
+        Err(problem) => ctx
+            .findings
+            .example_problems
+            .push(format!("{}: {problem}", e.name)),
+    }
 }
 
 /// Engine params whose values are codes of the model, with the method that lists them
@@ -1036,9 +1095,14 @@ fn namespaces(app: &App, entries: &[Entry<'_>], modules: &[Value]) -> Vec<Value>
 /// of a product area that grows step by step (`review`: «Перевірка обліку»), which grows within the
 /// budget of a namespace, not of the engine (`server/tests/api_docs.rs`
 /// `discovery_fits_the_budgets`); and for `analytics`, the analytics R of an organization (first
-/// the rules and fields of the «Аналітика» block, then documents and reads by type).
+/// the rules and fields of the «Аналітика» block, then documents and reads by type); and for
+/// `events`, the event log, which only outside services read, `ext` and `webhook`, the external
+/// services themselves.
 fn namespace_own_level(prefix: &str) -> bool {
-    matches!(prefix, "review" | "analytics")
+    matches!(
+        prefix,
+        "review" | "analytics" | "events" | "ext" | "webhook"
+    )
 }
 
 /// The labels of the platform's own namespaces.
@@ -1046,12 +1110,14 @@ fn namespace_label(prefix: &str) -> Option<&'static str> {
     Some(match prefix {
         "api" => "Опис API",
         "rpc" => "Документ OpenRPC",
-        "meta" => "Модель: типи, звіти, регістри, план рахунків",
+        "meta" => "Модель: типи, звіти, план рахунків",
         "doc" => "Документи",
+        "events" => "Події",
         "catalog" => "Довідники",
         "report" => "Звіти",
         "period" => "Дата заборони змін",
-        "norms" => "Норми законодавства з датою дії",
+        // short, like the names of `setup`, `integrity` and `regforms`: the room of `api.overview`
+        "norms" => "Норми законодавства",
         // «Нумерація документів»: where the numbering of a document type starts each year
         "numbering" => "Нумерація документів",
         "settings" => "Налаштування програми",
@@ -1059,19 +1125,22 @@ fn namespace_label(prefix: &str) -> Option<&'static str> {
         "notices" => "Попередження",
         // «Пов'язані документи»: the core's tree of document links (`engine::links`)
         "links" => "Пов'язані документи",
+        // the external services, their fields and buttons (`platform::ext`)
+        "ext" => "Зовнішні сервіси",
+        "webhook" => "Виклики зовнішніх сервісів",
         "rates" => "Курси валют",
         "policy" => "Облікова політика",
         "org" => "Організація",
         // `ui.prefs.*` of the client and the targets of the interface (`ui.target.resolve`)
         "ui" => "Інтерфейс",
-        "setup" => "Майстер початкового налаштування",
+        "setup" => "Майстер налаштування",
         "user" => "Користувачі",
         "access" => "Ролі й права",
         "audit" => "Журнал змін",
         // short: `api.overview` lists every namespace within its 16 КБ (`changes`)
         "attachment" => "Файли документів і довідників",
         "system" => "Система",
-        "integrity" => "Перевірка цілісності обліку",
+        "integrity" => "Цілісність обліку",
         // «Перевірка обліку»
         "review" => "Перевірка обліку",
         // The analytics R of an organization and the costs by elements (class 8).
@@ -1083,7 +1152,7 @@ fn namespace_label(prefix: &str) -> Option<&'static str> {
         "settlements" => "Розрахунки з контрагентами",
         "choice" => "Зв'язки полів форми",
         "print" => "Друк у PDF і XLSX",
-        "regforms" => "Регламентована звітність (XML для ДПС)",
+        "regforms" => "Регламентована звітність (XML)",
         "auth" => "Вхід і сеанс",
         // short: the room of `api.overview` paid for the namespace `help`;
         // the methods and their modes are in `api.module {code: "ns.<code>"}`, `x-serverModes`
@@ -1092,9 +1161,9 @@ fn namespace_label(prefix: &str) -> Option<&'static str> {
         // Not «Сервер»: that is the module `server` next to it in the contents.
         "server" => "Керування сервером",
         "presence" => "Хто що відкрив",
-        "changes" => "Стрічка змін бази",
+        "changes" => "Стрічка змін",
         "bug" => "Повідомлення про проблему",
-        "job" => "Довгі операції бази",
+        "job" => "Довгі операції",
         "referenceData" => "Довідкові дані",
         "help" => "Довідка й книга правил",
         _ => return None,

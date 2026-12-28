@@ -54,29 +54,11 @@
             "language": "UK"
           },
           {
-            "code": "trade.services_act",
-            "label": "Акт надання послуг (виконаних робіт)",
-            "default": false,
-            "languages": [
-              {
-                "value": "UK",
-                "label": "Українська"
-              },
-              {
-                "value": "UK_EN",
-                "label": "Українська + English"
-              },
-              {
-                "value": "EN",
-                "label": "English (додатковий примірник)"
-              }
-            ],
-            "language": "UK"
+            "code": "generic_document",
+            "label": "Документ (загальна форма)",
+            "default": false
           }
-        ],
-        "x-truncated": {
-          "": 1
-        }
+        ]
       },
       "x-source": {
         "case": "_examples/reference-reads",

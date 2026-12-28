@@ -9,33 +9,34 @@ pub mod print {
 use crate::payroll::domain::rules::DeductionGroup;
 use crate::payroll::model::norms;
 use chrono::NaiveDate;
-use engine::acc;
-use engine::document::Phase;
-use engine::kinds::{Contract, Counterparty, Employee};
-use engine::meta::Condition;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Employee};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::rules::notices::PayrollDocNotice as N;
-use engine::typed::{
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, Kind, Ref, TableId, TypedRow,
 };
-use kernel::Exact;
 
-use kernel::{Fraction, Share};
+use module_sdk_ledger::kernel::{Fraction, Share};
 use rust_decimal_macros::dec;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Утримання з працівника».
     pub DeductionOrder = "payroll.deduction_order"
 );
 
-engine::typed_document!(DeductionOrder => header = DeductionOrderHeader, tables = DeductionOrderTables);
+module_sdk_ledger::typed_document!(DeductionOrder => header = DeductionOrderHeader, tables = DeductionOrderTables);
 
 pub const DEDUCTION_DOC: &str = DeductionOrder::CODE;
 /// The core register of accountable persons (dimension `employee`), which holds the analytics of
 /// 372 «Розрахунки з підзвітними особами».
-pub const ACCOUNTABLE_REGISTER: &str = engine::accountable::REGISTER;
+pub const ACCOUNTABLE_REGISTER: &str = module_sdk_ledger::accountable::REGISTER;
 
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeductionKind {
@@ -114,7 +115,7 @@ impl DeductionKind {
     /// Credit account of the deduction. `661` is for overpaid wages or a wage advance (ст. 127 ч. 2
     /// п. 1 КЗпП): the employee's debt is already the debit of 661, so the deduction closes it by
     /// reducing the amount to pay and has no separate entry (a provisional decision).
-    pub fn account(self) -> engine::acc::AnyAccount {
+    pub fn account(self) -> module_sdk_ledger::acc::AnyAccount {
         match self {
             DeductionKind::Loan => acc::OTHER_DEBTORS.any(),
             DeductionKind::Art127 => acc::ACCOUNTABLE_PERSONS.any(),
@@ -400,20 +401,9 @@ impl DocumentType for DeductionOrderDoc {
         .tables_of::<DeductionOrderTables>()
     }
 
-    fn new_draft(
-        &self,
-        _ctx: &dyn engine::InteractiveReads,
-        doc: &mut Document,
-        _b: Option<&Document>,
-    ) -> Result<()> {
-        doc.header
-            .write(DeductionOrderHeader::F.start_date, doc.date);
-        Ok(())
-    }
-
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -433,7 +423,7 @@ impl DocumentType for DeductionOrderDoc {
     /// The share is stored as its reduced common fraction («1 / 3» as «1/3», «0,25» as «1/4»,
     /// «0.3333» as «3333/10000»), the only notation the form, the print and the calculation show. A
     /// value that does not parse stays as typed, and the validation reports the field's error.
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let f = DeductionOrderHeader::F.share;
         // A blank share leaves nothing to store, and one that is not a fraction is reported by the
         // validation. The typed `write` is not used, because it keeps a stored JSON that reads as
@@ -469,8 +459,8 @@ pub const DAMAGE_KINDS: &[&str] = &[DeductionKind::Damage136.code()];
 /// The value of a norm measured in days on a date; `None` if it is not set on that date (before its
 /// first version).
 fn days_on(
-    ctx: &dyn engine::BoundedReads,
-    key: engine::norms::keys::Norm<kernel::Days>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: module_sdk_ledger::norms::keys::Norm<module_sdk_ledger::kernel::Days>,
     date: NaiveDate,
 ) -> Result<Option<i64>> {
     Ok(key.version(ctx, date)?.map(|(v, _)| v.get()))
@@ -487,7 +477,7 @@ fn plus_days(date: NaiveDate, n: i64) -> Result<NaiveDate> {
 /// до виконання не раніше семи днів з дня повідомлення про це працівникові»). `None` if no notice
 /// is entered or the norm is not set.
 pub fn damage_executable_from(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     notified: NaiveDate,
 ) -> Result<Option<NaiveDate>> {
     days_on(ctx, norms::DAMAGE_NOTICE_DAYS, notified)?
@@ -503,7 +493,10 @@ pub fn damage_executable_from(
 /// court (ч. 3 ст. 136; п. 2 постанови Пленуму ВСУ № 14 від 29.12.1992, судова практика) or with
 /// the employee's consent (voluntary coverage; the article is (unverified)). Without the day of the
 /// notice the payroll does not know when the order may be executed.
-fn damage_term_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn damage_term_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let f = DeductionOrderHeader::F;
     if doc.header.read(f.kind)? != Some(DeductionKind::Damage136) {
         return Ok(Vec::new());
@@ -522,9 +515,9 @@ fn damage_term_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
                 field,
                 format!(
                     "Розпорядження від {} — пізніше {}: розпорядження про покриття шкоди робиться не пізніше двох тижнів з дня виявлення ({}, ч. 2 ст. 136 КЗпП)",
-                    kernel::format_date_ua(ordered),
-                    kernel::format_date_ua(deadline),
-                    kernel::format_date_ua(found),
+                    module_sdk_ledger::kernel::format_date_ua(ordered),
+                    module_sdk_ledger::kernel::format_date_ua(deadline),
+                    module_sdk_ledger::kernel::format_date_ua(found),
                 ),
             )));
             // Says what follows when the order is out of time (п. 2 постанови Пленуму ВСУ № 14 від
@@ -552,7 +545,7 @@ fn damage_term_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
 /// months before the month the damage was found × the average number of working days in those
 /// months (the same amount as the severance pay on dismissal).
 fn damage_limit_error(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     employee: &Id,
     found: NaiveDate,
@@ -567,12 +560,12 @@ fn damage_limit_error(
     Ok(Some(match liability {
         Liability::Full => format!(
             "Шкода {} перевищує середній місячний заробіток працівника {}: розпорядженням роботодавця її не утримують, покриття — лише позовом до суду (ч. 1, 3 ст. 136 КЗпП)",
-            engine::format::money(debt),
-            engine::format::money(monthly),
+            module_sdk_ledger::format::money(debt),
+            module_sdk_ledger::format::money(monthly),
         ),
         Liability::Limited => format!(
             "За обмеженої матеріальної відповідальності працівник відшкодовує не більше середнього місячного заробітку — {} (ст. 132 КЗпП); зменште суму",
-            engine::format::money(monthly),
+            module_sdk_ledger::format::money(monthly),
         ),
     }))
 }
@@ -584,7 +577,7 @@ fn damage_limit_error(
 /// № 1404-VIII, the invariants). Before the law that set it, the norm is not in force, so there is
 /// no warning.
 fn court_order_share_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
     let f = DeductionOrderHeader::F;
@@ -618,7 +611,10 @@ fn court_order_share_warnings(
 /// above the alimony deduction limit on the document date (`payroll.deduction_limit_alimony`). It
 /// is only a warning, because the document is the court's and the program withholds within the
 /// limit (the accepted method).
-fn alimony_limit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn alimony_limit_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let f = DeductionOrderHeader::F;
     let (kind, method) = (doc.header.read(f.kind)?, doc.header.read(f.method)?);
     if !kind.is_some_and(DeductionKind::is_alimony) {
@@ -640,13 +636,10 @@ fn alimony_limit_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Res
             None => return Ok(Vec::new()),
         },
         Some(DeductionMethod::Percent) => match doc.header.read(f.percent)? {
-            Some(p) if kernel::Percent::new(p.decimal()) <= limit.as_percent() => {
+            Some(p) if Percent::new(p.decimal()) <= limit.as_percent() => {
                 return Ok(Vec::new());
             }
-            Some(p) => (
-                f.percent.name(),
-                kernel::Percent::new(p.decimal()).format_ua(),
-            ),
+            Some(p) => (f.percent.name(), Percent::new(p.decimal()).format_ua()),
             None => return Ok(Vec::new()),
         },
         Some(DeductionMethod::Fixed | DeductionMethod::Total) | None => return Ok(Vec::new()),
@@ -720,7 +713,7 @@ fn share_approximation_warnings(doc: &Document) -> Result<Vec<Notice>> {
 /// The limit of the deductions for alimony on `date` (ч. 3 ст. 70 Закону № 1404-VIII, ч. 3 ст. 128
 /// КЗпП). An order may not set a share (the field «Частка») or a percent above it. The exception is
 /// alimony: such an order is accepted with a warning, and the deduction stays within the limit.
-fn alimony_limit(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Share> {
+fn alimony_limit(ctx: &dyn module_sdk_ledger::BoundedReads, date: NaiveDate) -> Result<Share> {
     norms::DEDUCTION_LIMIT_ALIMONY.on(ctx, date)
 }
 
@@ -753,8 +746,8 @@ fn order_term_warnings(doc: &Document) -> Result<Vec<Notice>> {
     };
     let deadline = from
         .checked_add_months(chrono::Months::new(1))
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
+        // saturate: calendar arithmetic on a date the program accepts
+        // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
         .unwrap_or(from);
     if ordered <= deadline {
         return Ok(Vec::new());
@@ -765,16 +758,16 @@ fn order_term_warnings(doc: &Document) -> Result<Vec<Notice>> {
             field,
             format!(
                 "Наказ від {} — пізніше {}: наказ роботодавця про відрахування видається не пізніше одного місяця від {} (ст. 127 КЗпП). Після цього строку борг утримують лише за згодою працівника або через суд",
-                kernel::format_date_ua(ordered),
-                kernel::format_date_ua(deadline),
-                kernel::format_date_ua(from),
+                module_sdk_ledger::kernel::format_date_ua(ordered),
+                module_sdk_ledger::kernel::format_date_ua(deadline),
+                module_sdk_ledger::kernel::format_date_ua(from),
             ),
         ),
     )])
 }
 
-/// Invariants of the deduction order (`engine::typed::DocInvariants`): the employee of the
-/// organization, the term, the recipient, the amount for the method, the total of a debt, the
+/// Invariants of the deduction order (`module_sdk_ledger::typed::DocInvariants`): the employee of
+/// the organization, the term, the recipient, the amount for the method, the total of a debt, the
 /// minimum of alimony. The order is read as a draft: a malformed kind, method or share reads as
 /// blank (the share then fails its own check), while a malformed value of another field is reported
 /// as that field's error and stops the order's own checks.
@@ -783,7 +776,7 @@ impl DocInvariants for DeductionOrder {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (f, h) = (DeductionOrderHeader::F, &doc.header);
@@ -820,8 +813,8 @@ impl DocInvariants for DeductionOrder {
         // 372 is the accountable employee, and 661 is the employee's own debt on the wages.
         let own_account = kind.is_some_and(|k| {
             [
-                engine::acc::ACCOUNTABLE_PERSONS.code(),
-                engine::acc::WAGES.code(),
+                module_sdk_ledger::acc::ACCOUNTABLE_PERSONS.code(),
+                module_sdk_ledger::acc::WAGES.code(),
             ]
             .contains(&k.account().code())
         });
@@ -834,18 +827,69 @@ impl DocInvariants for DeductionOrder {
         }
         // saturate: an optional value that was not entered means none (0 / empty), as the form
         // shows it
-        let amount = h.amount.unwrap_or_default();
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
         let debt_total = h.debt_total.unwrap_or_default();
-        // The value may not exceed the alimony deduction limit in force on the document date (ч. 3
-        // ст. 70 Закону № 1404-VIII, ч. 3 ст. 128 КЗпП); a share above that of a court order (ч. 5
-        // ст. 183 СК) gets a warning from the check.
-        let limit = || alimony_limit(ctx, doc.doc.date);
-        // Alimony above the limit is accepted with a warning and withheld within the limit
-        // ([`alimony_limit_warnings`]).
-        let alimony = kind.is_some_and(DeductionKind::is_alimony);
-        match method {
+        check_method(doc, ctx, errors, debt_total)?;
+        if let (Some(k), Some(m)) = (kind, method)
+            && k.is_debt(m)
+            && !debt_total.is_positive()
+        {
+            errors.push(
+                f.debt_total.error(
+                    "Для заборгованості, позики чи відшкодування вкажіть загальну суму боргу",
+                ),
+            );
+        }
+        if kind == Some(DeductionKind::Damage136) {
+            check_damage(doc, ctx, errors, debt_total)?;
+        }
+        let min_guaranteed = h.min_guaranteed.is_some_and(|b| b);
+        if min_guaranteed && doc.tables.children.is_empty() {
+            errors.push(FieldError::new(
+                CHILDREN.name(),
+                "Для мінімального гарантованого розміру аліментів додайте дати народження дітей",
+            ));
+        }
+        if min_guaranteed && !kind.is_some_and(DeductionKind::is_alimony) {
+            errors.push(
+                f.min_guaranteed
+                    .error("Мінімальний гарантований розмір застосовується лише до аліментів"),
+            );
+        }
+        // The arrears the executor calculated belong to the current alimony: the debt of another
+        // deduction is its «Загальна сума боргу».
+        let current_alimony =
+            matches!((kind, method), (Some(k), Some(m)) if k.is_alimony() && !k.is_debt(m));
+        if !doc.tables.executor_debts.is_empty() && !current_alimony {
+            errors.push(FieldError::new(
+                EXECUTOR_DEBTS.name(),
+                "Розрахунок виконавця вносять лише для поточних аліментів (частка заробітку або тверда сума); борг за окремим документом — у полі «Загальна сума боргу»",
+            ));
+        }
+        check_executor_debts(doc, errors);
+        Ok(())
+    }
+}
+
+/// The share, the percent or the sum of the method.
+fn check_method(
+    doc: &DocDraft<DeductionOrder>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    errors: &mut Vec<FieldError>,
+    debt_total: Amount,
+) -> Result<()> {
+    let (f, h) = (DeductionOrderHeader::F, &doc.header);
+    let (kind, method) = (h.kind, h.method);
+    // saturate: an optional value that was not entered means none (0 / empty), as the form
+    // shows it
+    let amount = h.amount.unwrap_or_default();
+    // The value may not exceed the alimony deduction limit in force on the document date (ч. 3
+    // ст. 70 Закону № 1404-VIII, ч. 3 ст. 128 КЗпП); a share above that of a court order (ч. 5
+    // ст. 183 СК) gets a warning from the check.
+    let limit = || alimony_limit(ctx, doc.doc.date);
+    // Alimony above the limit is accepted with a warning and withheld within the limit
+    // ([`alimony_limit_warnings`]).
+    let alimony = kind.is_some_and(DeductionKind::is_alimony);
+    match method {
             Some(DeductionMethod::Share) => match h.share {
                 // A `Fraction` is above zero by its type.
                 Some(s) if alimony || s.cmp_share(limit()?).is_le() => {}
@@ -873,82 +917,56 @@ impl DocInvariants for DeductionOrder {
             Some(DeductionMethod::Percent | DeductionMethod::Fixed | DeductionMethod::Total)
             | None => {}
         }
-        if let (Some(k), Some(m)) = (kind, method)
-            && k.is_debt(m)
-            && !debt_total.is_positive()
-        {
-            errors.push(
-                f.debt_total.error(
-                    "Для заборгованості, позики чи відшкодування вкажіть загальну суму боргу",
-                ),
-            );
-        }
-        // Checks a damage recovery order (ст. 136 КЗпП): the day the damage was found, the
-        // liability and the limit of the average monthly earnings on that day.
-        if kind == Some(DeductionKind::Damage136) {
-            if h.damage_found_on.is_none() {
-                errors.push(f.damage_found_on.error(
+    Ok(())
+}
+
+fn check_damage(
+    doc: &DocDraft<DeductionOrder>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    errors: &mut Vec<FieldError>,
+    debt_total: Amount,
+) -> Result<()> {
+    let (f, h) = (DeductionOrderHeader::F, &doc.header);
+
+    // Checks a damage recovery order (ст. 136 КЗпП): the day the damage was found, the
+    // liability and the limit of the average monthly earnings on that day.
+    if h.damage_found_on.is_none() {
+        errors.push(f.damage_found_on.error(
                     "Вкажіть дату виявлення шкоди: від неї рахують строк розпорядження і середній місячний заробіток (ст. 136 КЗпП)",
                 ));
-            }
-            if h.liability.is_none() {
-                errors.push(f.liability.error(
+    }
+    if h.liability.is_none() {
+        errors.push(f.liability.error(
                     "Вкажіть вид матеріальної відповідальності працівника: обмежена (ст. 132–133 КЗпП) чи повна (ст. 134 КЗпП)",
                 ));
-            }
-            if let (Some(emp), Some(found), Some(liability)) =
-                (h.employee, h.damage_found_on, h.liability)
-                && debt_total.is_positive()
-                && let Some(text) =
-                    damage_limit_error(ctx, &doc.doc, &emp.id(), found, liability, debt_total)?
-            {
-                errors.push(f.debt_total.error(text));
-            }
-        }
-        let min_guaranteed = h.min_guaranteed.is_some_and(|b| b);
-        if min_guaranteed && doc.tables.children.is_empty() {
-            errors.push(FieldError::new(
-                CHILDREN.name(),
-                "Для мінімального гарантованого розміру аліментів додайте дати народження дітей",
+    }
+    if let (Some(emp), Some(found), Some(liability)) = (h.employee, h.damage_found_on, h.liability)
+        && debt_total.is_positive()
+        && let Some(text) =
+            damage_limit_error(ctx, &doc.doc, &emp.id(), found, liability, debt_total)?
+    {
+        errors.push(f.debt_total.error(text));
+    }
+    Ok(())
+}
+
+/// The calculations of the executor: no negative sums, one calculation for a date.
+fn check_executor_debts(doc: &DocDraft<DeductionOrder>, errors: &mut Vec<FieldError>) {
+    let mut dates = std::collections::BTreeSet::new();
+    for (i, r) in doc.tables.executor_debts.iter().enumerate() {
+        let f = ExecutorDebtLine::F;
+        if r.debt_amount.is_some_and(|a| a.is_negative()) {
+            errors.push(EXECUTOR_DEBTS.row_error(
+                i,
+                f.debt_amount,
+                "заборгованість не може бути від'ємною: переплати за розрахунком — 0,00",
             ));
         }
-        if min_guaranteed && !kind.is_some_and(DeductionKind::is_alimony) {
-            errors.push(
-                f.min_guaranteed
-                    .error("Мінімальний гарантований розмір застосовується лише до аліментів"),
-            );
+        if let Some(date) = r.as_of
+            && !dates.insert(date)
+        {
+            errors.push(EXECUTOR_DEBTS.row_error(i, f.as_of, "на цю дату розрахунок уже внесено"));
         }
-        // The arrears the executor calculated belong to the current alimony: the debt of another
-        // deduction is its «Загальна сума боргу».
-        let current_alimony =
-            matches!((kind, method), (Some(k), Some(m)) if k.is_alimony() && !k.is_debt(m));
-        if !doc.tables.executor_debts.is_empty() && !current_alimony {
-            errors.push(FieldError::new(
-                EXECUTOR_DEBTS.name(),
-                "Розрахунок виконавця вносять лише для поточних аліментів (частка заробітку або тверда сума); борг за окремим документом — у полі «Загальна сума боргу»",
-            ));
-        }
-        let mut dates = std::collections::BTreeSet::new();
-        for (i, r) in doc.tables.executor_debts.iter().enumerate() {
-            let f = ExecutorDebtLine::F;
-            if r.debt_amount.is_some_and(|a| a.is_negative()) {
-                errors.push(EXECUTOR_DEBTS.row_error(
-                    i,
-                    f.debt_amount,
-                    "заборгованість не може бути від'ємною: переплати за розрахунком — 0,00",
-                ));
-            }
-            if let Some(date) = r.as_of
-                && !dates.insert(date)
-            {
-                errors.push(EXECUTOR_DEBTS.row_error(
-                    i,
-                    f.as_of,
-                    "на цю дату розрахунок уже внесено",
-                ));
-            }
-        }
-        Ok(())
     }
 }
 

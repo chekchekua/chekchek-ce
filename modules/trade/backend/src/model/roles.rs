@@ -1,7 +1,7 @@
 //! The party roles of the module's documents (each with its glossary entry): the parties to a
 //! replacement of a party of an obligation, besides the deal party of the header.
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 /// Новий контрагент: the other party to a replacement of a party of an obligation: the new debtor
 /// or the new creditor, or the original debtor whose debt we take over (`trade.debt_transfer`,

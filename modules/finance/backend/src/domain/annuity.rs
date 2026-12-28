@@ -2,7 +2,7 @@
 //! present value of equal lease payments at the end of each month (НП(С)БО 14 розд. II п. 1). Exact
 //! decimals, no floats.
 
-use kernel::{Amount, Exact, Percent, Rounding};
+use module_sdk_ledger::kernel::{Amount, Exact, Percent, Rounding};
 
 use super::interest::monthly_rate;
 

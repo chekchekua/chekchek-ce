@@ -3,8 +3,8 @@
 //! writes off 286 (Dt 943 Ct 286) and the tax register.
 
 use crate::common::*;
-use engine::prelude::*;
-use engine::testing::date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::date;
 use pretty_assertions::assert_eq;
 
 /// Server: cost 36 000, straight line 36 months (1 000.00 per month), tax 60 months (600.00),

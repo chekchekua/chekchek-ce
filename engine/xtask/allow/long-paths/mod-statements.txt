@@ -1,0 +1,39 @@
+# The zone `mod-statements` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/statements/backend/src/closing/statement_checks.rs 2
+modules/statements/backend/src/domain/category.rs 1
+modules/statements/backend/src/domain/eps.rs 2
+modules/statements/backend/src/domain/table.rs 1
+modules/statements/backend/src/extensions/mod.rs 5
+modules/statements/backend/src/lib.rs 3
+modules/statements/backend/src/model/mapping.rs 2
+modules/statements/backend/src/ports/balance_sheet_totals.rs 1
+modules/statements/backend/src/ports/category_of_year.rs 1
+modules/statements/backend/src/ports/filed_statements.rs 1
+modules/statements/backend/src/ports/income_statement_totals.rs 1
+modules/statements/backend/src/ports/prior_year.rs 7
+modules/statements/backend/src/print/common.rs 2
+modules/statements/backend/src/queries/category.rs 5
+modules/statements/backend/src/queries/compute.rs 1
+modules/statements/backend/src/queries/notes.rs 2
+modules/statements/backend/src/queries/package.rs 1
+modules/statements/backend/src/queries/run.rs 2
+modules/statements/backend/src/queries/run/helpers.rs 2
+modules/statements/backend/src/queries/store.rs 8
+modules/statements/backend/src/queries/survey/compute.rs 5
+modules/statements/backend/src/queries/survey/nace.rs 1
+modules/statements/backend/src/queries/totals.rs 1
+modules/statements/backend/src/reports/cash_flow_statement/print/fs_cash_flow.rs 2
+modules/statements/backend/src/reports/common.rs 8
+modules/statements/backend/src/reports/equity_statement/print/fs_equity.rs 2
+modules/statements/backend/src/reports/income_statement/mod.rs 1
+modules/statements/backend/src/reports/statement_notes/print/fs_notes.rs 2
+modules/statements/backend/src/review/calendar.rs 1
+modules/statements/backend/src/review/mod.rs 1
+modules/statements/backend/src/review/signals.rs 1
+modules/statements/backend/src/rules/invariants/balance.rs 1
+modules/statements/backend/src/rules/invariants/mod.rs 3
+modules/statements/backend/src/usecases/category_set.rs 2
+modules/statements/backend/src/usecases/comparatives_set.rs 1
+modules/statements/backend/src/usecases/mod.rs 2

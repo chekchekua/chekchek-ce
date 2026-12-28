@@ -7,8 +7,8 @@ pub mod samples;
 pub mod seed;
 pub mod wizard;
 
-use engine::ModuleBuilder;
-use engine::app::Seed;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Seed;
 
 /// Registers the wizard step, the seeder and the print-sample builder.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -23,7 +23,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     crate::model::changed_rules::register(m);
     m.norms(crate::model::rates::NORM_DEFS);
     // Their built-in versions, compiled in.
-    m.norm_data(engine::norm_data!("norms/fop.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/fop.yaml"));
     samples::register(m);
     demo::register(m);
 }
@@ -32,21 +32,21 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// and the print samples give a payer at the start: the header and the tables of a document, as
 /// `doc.save` takes them.
 pub(crate) fn status_body(
-    kved: engine::typed::Ref<engine::kinds::Kved>,
+    kved: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Kved>,
 ) -> (serde_json::Value, serde_json::Value) {
     use crate::documents::fop_tax_status::{KvedLine, TaxStatusHeader, TaxStatusTables};
     use crate::model::status::{Group, StatusReason, System, ThirdGroupRate};
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     let f = TaxStatusHeader::F;
-    let mut h = engine::Row::new();
+    let mut h = module_sdk_ledger::Row::new();
     h.write(f.reason, StatusReason::Initial);
     h.write(f.system, System::Single);
     h.write(f.group, Group::G3);
     h.write(f.rate, ThirdGroupRate::Five);
-    let mut line = engine::Row::new();
+    let mut line = module_sdk_ledger::Row::new();
     line.write(KvedLine::F.kved, kved);
     line.write(KvedLine::F.main, true);
-    let mut tables = engine::Row::new();
+    let mut tables = module_sdk_ledger::Row::new();
     tables.insert(
         TaxStatusTables::F.kveds.name().to_string(),
         serde_json::Value::Array(vec![serde_json::Value::Object(line)]),

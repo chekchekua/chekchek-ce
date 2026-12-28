@@ -4,7 +4,7 @@
 //! equals the remaining debt, and a fully paid debt has no hryvnia balance (П(С)БО 21 п. 7–8).
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use proptest::prelude::*;
 
 fn kop(k: i64) -> Amount {
@@ -50,9 +50,9 @@ proptest! {
             json!({"cash": [{"kind": "BANK", "bankAccount": usd_acc, "currency": usd,
                              "curAmount": "100000", "amount": kop(100_000 * book / 100).to_string()}]}),
         );
-        let book_uah = kernel::FxRate::entered(kernel::Currency::USD, rate(book).parse().unwrap())
+        let book_uah = module_sdk_ledger::kernel::FxRate::entered(module_sdk_ledger::kernel::Currency::USD, rate(book).parse().unwrap())
             .unwrap()
-            .convert(kernel::CurAmount::new(kop(debt), kernel::Currency::USD))
+            .convert(module_sdk_ledger::kernel::CurAmount::new(kop(debt), module_sdk_ledger::kernel::Currency::USD))
             .unwrap();
         f.t.post_doc(
             "trade.purchase_receipt",
@@ -83,7 +83,7 @@ proptest! {
                 ctx.account_balance(
                     &org,
                     &AccountQuery::new("631").by_currency(),
-                    MomentBound::end_of_day(engine::testing::date(&day)),
+                    MomentBound::end_of_day(module_sdk_ledger::testing::date(&day)),
                 )
             });
             let (uah, cur) = ledger

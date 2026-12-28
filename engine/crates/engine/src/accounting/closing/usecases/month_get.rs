@@ -18,8 +18,7 @@ impl Query for ClosingMonthGet {
         crate::accounting::closing::sections::MONTH_PROCESSOR,
         crate::platform::access::ProcAction::View,
     );
-    const DESCRIPTION: &'static str =
-        "Стан закриття місяця з кроками: результат, проводки й діагностики кожного кроку";
+    const DESCRIPTION: &'static str = "Кроки закриття місяця: стан, проводки й діагностики";
     const SINCE: &'static str = crate::usecase::API_NEXT;
     const LABELS: &'static [(&'static str, &'static str)] = &[DIAGNOSTICS_ONLY];
     const HINTS: &'static [(&'static str, &'static str)] = &[DIAGNOSTICS_ONLY_HINT];

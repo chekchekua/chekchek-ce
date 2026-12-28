@@ -2,7 +2,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/ui/page_frame/page_frame.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'processor_page/processor_page.dart';
 import 'section_page/section_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';

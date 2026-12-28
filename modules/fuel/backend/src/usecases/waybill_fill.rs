@@ -3,10 +3,10 @@
 //! waybill, and adds one city segment for the whole mileage when the route is empty; returns the
 //! recalculated document (not saved).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::DocInput;
-use engine::usecase::{Access, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
 
 use super::{FilledDocument, WAYBILL_FILL};
 use crate::documents::waybill::{self, DOC_TYPE};
@@ -37,7 +37,7 @@ impl Query for WaybillFill {
             }
             waybill::fill(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

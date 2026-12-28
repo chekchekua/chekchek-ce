@@ -18,6 +18,11 @@
 //! system role written before the column existed (no owner) that the build declares but does not
 //! seed is kept the same way.
 //!
+//! **The rights to a module the build lacks**: a system role that the build does seed keeps the
+//! permissions and the bricks of the objects of an absent module
+//! (`engine::platform::modules_seen`). They give nothing in this build, and in a build with the
+//! module the role is as it was; the seeder of that build has already run and does not restore them.
+//!
 //! A database has no users when it is seeded. Its creator gets «Адміністратор» (the seed role with
 //! `*`) as its first user (`platform::users`), and a reset keeps the users with their roles.
 
@@ -28,7 +33,7 @@ use super::store::{self, RoleWrite, StoredRole};
 use crate::app::App;
 use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
-use crate::platform::base_meta;
+use crate::platform::{base_meta, modules_seen};
 
 /// Proof that a write of a system role comes from the release seed. Its constructor is private to
 /// this module, the role seeder, so no other code (a role method, a module, a migration) writes a
@@ -65,6 +70,7 @@ pub fn sync_roles(ctx: &mut WriteCtx<'_>) -> Result<()> {
     let by = ctx.actor().clone();
     let release = ReleaseSeed::new();
     let mut changed = false;
+    let absent = modules_seen::any_absent(ctx.conn(), ctx.app())?;
     // A system role the seed no longer has becomes an ordinary role with the same permissions,
     // unless the module it depends on is not in the build (see the module documentation).
     for r in store::roles(ctx.conn())? {
@@ -96,6 +102,13 @@ pub fn sync_roles(ctx: &mut WriteCtx<'_>) -> Result<()> {
         let found = store::role_by_code(ctx.conn(), &seed.code)?;
         match found {
             Some(r) if r.system => {
+                let whole;
+                let seed = if absent {
+                    whole = with_unknown_of(&catalog, seed, &r);
+                    &whole
+                } else {
+                    seed
+                };
                 let changes = differences(&catalog, &r, seed);
                 if changes.is_empty() {
                     if r.seed_owner.as_deref() != Some(seed.owner.as_str()) {
@@ -155,6 +168,22 @@ pub fn sync_roles(ctx: &mut WriteCtx<'_>) -> Result<()> {
         ctx.access_changed()?;
     }
     Ok(())
+}
+
+/// The role of the seed with the bricks and the permissions of the stored role `r` that the build
+/// does not know: those of an absent module.
+fn with_unknown_of(catalog: &AccessCatalog, seed: &SeedInfo, r: &StoredRole) -> SeedInfo {
+    let mut whole = seed.clone();
+    let unknown = r.includes.iter().filter(|i| catalog.brick(i).is_none());
+    whole.includes.extend(unknown.cloned());
+    let known = |g: &str| g == "*" || catalog.perms().any(|p| p.code.as_str() == g);
+    let unknown = r.grants.iter().filter(|g| !known(g));
+    whole.grants.extend(unknown.cloned());
+    for list in [&mut whole.includes, &mut whole.grants] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    whole
 }
 
 /// What the seed writes of a role of the seed.

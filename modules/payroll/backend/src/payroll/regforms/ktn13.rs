@@ -12,13 +12,13 @@
 //!   the category is that of the wage row (the Порядок does not name it; unverified).
 //! * A past month ([`benefit_row`], [`split`]): sick pay or a maternity benefit accrued for it
 //!   changes the difference of that month. The category is that of the benefit row (29 / 36,
-//!   42 / 43; unverified). A decrease of the difference gives negative графи 18, 20 (a provisional
-//!   decision).
+//!   42 / 43; unverified). A decrease of the difference is a row of КТН 3 with sums without a minus,
+//!   and its ESV is рядок 6.1 of розділ I ([`turn_decrease`]).
 
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
 
-use super::tax_calc::D1Row;
+use super::tax_calc::{D1Row, Part, Split, allocate, wage_category};
 
 /// Moves the difference up to the minimum wage of the reporting month `p` out of its Д1 row into a
 /// КТН 13 row: графа 18 and the ESV on it. The ESV of the two rows is the ESV of the row before.
@@ -51,45 +51,56 @@ pub(super) fn split_reporting_month(d1: &mut Vec<D1Row>, p: Period) {
     *d1 = out;
 }
 
+/// A decrease of the difference of a past month: the row gets КТН 3 instead of 13, the sums without
+/// a minus and the category of the employee (the Порядок names neither the category nor the column
+/// of such a row; unverified). An increase stays a КТН 13 row.
+pub(super) fn turn_decrease(row: &mut D1Row, disabled: bool) {
+    if row.min_add.is_negative() {
+        row.turn_into_decrease();
+        row.category = wage_category(disabled).to_string();
+    }
+}
+
 /// The benefit row of a past month whose change of the difference makes a КТН 13 row: a sick pay
-/// (29 / 36) or maternity (42 / 43) row accrued in the report, when the difference changed. `keys`
-/// holds the (category, КТН, row, cause) of the month's rows, `weights` their accruals.
-pub(super) fn benefit_row<K>(
-    keys: &[(String, String, String, K)],
-    weights: &[Amount],
-    min_change: Amount,
-) -> Option<usize> {
+/// (29 / 36) or maternity (42 / 43) row accrued in the report, when the difference changed. `parts`
+/// holds the accruals of the month's rows.
+pub(super) fn benefit_row(parts: &[Part], min_change: Amount) -> Option<usize> {
     if min_change.is_zero() {
         return None;
     }
-    keys.iter().zip(weights).position(|((c, _, _, _), w)| {
-        matches!(c.as_str(), "29" | "36" | "42" | "43") && w.is_positive()
+    parts.iter().position(|p| {
+        matches!(p.key.category.as_str(), "29" | "36" | "42" | "43") && p.accrued.is_positive()
     })
 }
 
-/// Splits the base within the maximum and the ESV between the month's rows and the КТН 13 row,
-/// which comes last. Each row is charged at the rate on its own base (a negative recalculation and
-/// a positive benefit row are not shares of one sum), and the kopecks left up to the charged ESV go
-/// to the largest row. The КТН 13 row takes the change of the difference. Returns its index.
+/// Splits the base within the maximum and the ESV between the month's rows, whose accruals are
+/// `accrued`, and the КТН 13 row, which comes last. Each row is charged at the rate on its own base
+/// (a negative recalculation and a positive benefit row are not shares of one sum), and the kopecks
+/// left up to the charged ESV go to the largest row. The КТН 13 row takes the change of the
+/// difference.
 pub(super) fn split(
     delta: Amount,
     min_change: Amount,
     esv: Amount,
     rate: Percent,
-    weights: &[Amount],
-) -> (Vec<Amount>, Vec<Amount>, usize) {
-    let esv13 = (Exact::from(min_change) * rate).round(Rounding::Kopeck);
-    let mut within = super::tax_calc::allocate(delta - min_change, weights);
+    accrued: &[Amount],
+) -> Split {
+    let own_esv = (Exact::from(min_change) * rate).round(Rounding::Kopeck);
+    let mut within = allocate(delta - min_change, accrued);
     let mut esvs: Vec<Amount> = within
         .iter()
         .map(|w| (Exact::from(*w) * rate).round(Rounding::Kopeck))
         .collect();
-    let rest = esv - esv13 - esvs.iter().copied().sum::<Amount>();
+    let rest = esv - own_esv - esvs.iter().copied().sum::<Amount>();
     if let Some(big) = (0..within.len()).max_by_key(|i| within[*i].abs()) {
         esvs[big] += rest;
     }
+
     within.push(Amount::ZERO);
-    esvs.push(esv13);
-    let row = weights.len();
-    (within, esvs, row)
+    esvs.push(own_esv);
+    Split {
+        within,
+        esv: esvs,
+        main: accrued.len(),
+    }
 }

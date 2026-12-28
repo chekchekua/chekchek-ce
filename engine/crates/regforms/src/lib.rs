@@ -47,6 +47,7 @@ pub mod blank;
 pub mod calendar;
 pub mod checks;
 pub mod cp1251;
+pub mod declared;
 mod demo;
 pub mod derzhstat;
 pub mod document;
@@ -56,6 +57,7 @@ pub mod filing;
 pub mod format;
 pub mod forms;
 pub mod journal;
+pub mod own_calendar;
 pub mod package;
 pub mod period;
 pub mod presented;
@@ -66,6 +68,7 @@ pub mod rounding;
 pub mod rules;
 pub mod schemas;
 pub mod service;
+pub mod stat_address;
 pub mod tax_office;
 pub mod taxpayer;
 pub mod usecases;
@@ -87,8 +90,9 @@ pub use engine::year_frame::PreStart;
 pub use format::XmlFormat;
 pub use kernel::TaxPeriodKind;
 pub use package::{
-    DeadlineRule, DeclaredNet, FiledFor, FillRequest, Filled, FormDeadline, FormPackage, PayTerm,
-    PendingEdition, PeriodDeadline, ReportSource, TaxPayment, Term,
+    CardBasis, DeadlineRule, DeclaredNet, FiledFor, FillRequest, Filled, FormDeadline, FormPackage,
+    MovedAccrual, MovedAccruals, OnExport, PayTerm, PendingEdition, PeriodDeadline, PeriodStart,
+    ReportSource, TaxPayment, Term,
 };
 pub use period::ReportPeriod;
 pub use previous::{PreviousFiling, PreviousForm};
@@ -143,6 +147,8 @@ impl Module for RegformsModule {
         m.tables(journal::TABLES);
         m.notices::<rules::RegformsNotice>();
         usecases::register(m);
+        // The plan of a re-closing names the reports already filed.
+        m.contribute::<dyn engine::closing::FiledReports>(filing::FiledSince);
         // The demo accountant files the reports of every seeded month on time ([`demo`]).
         demo::register(m);
         // The screen of all forms in «Звітність»; a module that files forms places the screen
@@ -181,9 +187,7 @@ impl Module for RegformsModule {
                 engine::sections::Section::Reporting,
                 25,
             )
-            .hint("строки звітів і податків цього й наступного місяця, прострочене")
-            // A single tax payer uses the tax calendar of its module.
-            .visible(engine::Visibility::legal_entity()),
+            .hint("строки звітів і податків цього й наступного місяця, прострочене"),
         ));
     }
 }
@@ -195,6 +199,7 @@ impl PlatformModule for RegformsModule {
         c.point::<RegForms>()
             .point::<FormAreas>()
             .point::<calendar::OverdueReports>()
+            .point::<own_calendar::OwnCalendars>()
             .point::<filing::FiledDocuments>();
         // Forms are objects in the permission catalog.
         c.access_kind(&access::REGFORM);

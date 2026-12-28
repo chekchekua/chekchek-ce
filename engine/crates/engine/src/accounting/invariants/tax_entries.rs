@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use super::links::value as value_of;
-use crate::core_catalogs::{settlement_of, tax_account_scope};
+use crate::core_catalogs::{IncomeTaxBudget, holds_payee_only, settlement_of, tax_account_scope};
 use crate::error::Result;
 use crate::kinds::Tax;
 use crate::platform::integrity::{
@@ -28,8 +28,17 @@ pub struct TaxEntryOnCardAccount;
 /// What a tax card says, read once per check run: its name and its account, or why it has no
 /// account.
 enum Card {
-    Account { name: String, account: String },
-    Broken { text: String },
+    Account {
+        name: String,
+        account: String,
+    },
+    Broken {
+        text: String,
+    },
+    /// The card holds only the payee of a budget account; the debt is kept by another card.
+    PayeeOnly {
+        name: String,
+    },
 }
 
 impl Invariant for TaxEntryOnCardAccount {
@@ -96,6 +105,9 @@ impl Invariant for TaxEntryOnCardAccount {
                         continue;
                     };
                     let card = match ctx.read.catalog_item_opt(&id)? {
+                        Some(item) if holds_payee_only(&item.code) => Card::PayeeOnly {
+                            name: item.name.clone(),
+                        },
                         Some(item) => match settlement_of(&item) {
                             Ok(s) => Card::Account {
                                 name: item.name.clone(),
@@ -119,6 +131,12 @@ impl Invariant for TaxEntryOnCardAccount {
                     } => format!(
                         "Проводка Дт {} Кт {}: {side} {account} — податок «{name}» ведеться на рахунку {card} (картка в довіднику «Податки та збори»)",
                         e.entry.dr, e.entry.cr
+                    ),
+                    Card::PayeeOnly { name } => format!(
+                        "Проводка Дт {} Кт {}: {side} {account} — картка «{name}» задає лише рахунок бюджету для платежу, а розрахунки ведуться за «{}»: виберіть цей податок",
+                        e.entry.dr,
+                        e.entry.cr,
+                        IncomeTaxBudget::Wages.card_name()
                     ),
                     Card::Broken { text } => format!(
                         "Проводка Дт {} Кт {}: {side} {account} — {text}",

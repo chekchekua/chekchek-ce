@@ -127,6 +127,7 @@ abstract final class ShellKeys {
     const SingleActivator(LogicalKeyboardKey.keyA, alt: true),
     const SingleActivator(LogicalKeyboardKey.keyB, alt: true),
     const SingleActivator(LogicalKeyboardKey.keyF, alt: true),
+    const SingleActivator(LogicalKeyboardKey.keyG, alt: true),
     const SingleActivator(LogicalKeyboardKey.keyN, alt: true),
     const SingleActivator(LogicalKeyboardKey.keyX, alt: true),
     const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true),
@@ -142,8 +143,8 @@ abstract final class ShellKeys {
     const SingleActivator(LogicalKeyboardKey.pageDown, alt: true),
     const SingleActivator(LogicalKeyboardKey.home, control: true),
     const SingleActivator(LogicalKeyboardKey.end, control: true),
-    // The actions at the two places of a form (`PlaceKeys`): beside a save
-    // error and beside «Провести».
+    // The actions at the places of a form (`PlaceKeys`): beside a save error,
+    // and beside «Провести» or in a report builder.
     const SingleActivator(LogicalKeyboardKey.f8, control: true, shift: true),
     const SingleActivator(LogicalKeyboardKey.enter, alt: true),
     // ---- a text field ---------------------------------------------------

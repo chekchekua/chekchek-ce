@@ -13,13 +13,21 @@
 //! A count without counted quantities prints as a blank list for the commission: the counted
 //! columns and totals stay empty, to be filled in by hand.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::data::{self, Col, Frame, PersonLine, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::count_receipt::CountReceipt;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
-use super::count_rows::{count_commission, count_responsible, count_rows};
+use super::count_rows::{
+    CountRow, count_commission, count_receipts, count_responsible, count_rows,
+};
 use crate::documents::inventory_count::{InventoryCount, InventoryCountHeader};
 use crate::print::common::{document, qty_with_words, source, warehouse_text};
 
@@ -28,6 +36,11 @@ pub const INVENTORY_LIST: &str = "inventory.list";
 
 pub(crate) const TITLE: &str = "Інвентаризаційний опис";
 const TEMPLATE: &str = include_str!("../../../../templates/inventory_list.typ");
+
+/// The receipt of the materially responsible person before the count (Положення № 879 розд. II).
+const RECEIPT_BEFORE: &str = "До початку проведення інвентаризації всі видаткові та прибуткові \
+    документи на цінності здано в бухгалтерію, і всі цінності, що надійшли під мою (нашу) \
+    відповідальність, оприбутковано, а ті, що вибули, — списано у витрати.";
 
 /// A line to fill in by hand.
 const BLANK: &str = "________________________________________";
@@ -48,9 +61,11 @@ struct InventoryListData<'a> {
     warehouse: String,
     responsible: PersonLine,
     as_of: String,
-    order: &'static str,
-    receipt_before: &'static str,
-    receipt_after: String,
+    /// Blank when nobody convened a commission.
+    order: String,
+    /// `None` when the entrepreneur answers for his own goods.
+    receipt_before: Option<&'static str>,
+    receipts_after: Vec<CountReceipt>,
     responsible_signature: Vec<Signature>,
     lines: Table,
     groups: [&'static str; 9],
@@ -61,24 +76,14 @@ struct InventoryListData<'a> {
     comment: &'a str,
 }
 
-impl PrintForm for InventoryList {
-    fn meta(&self) -> PrintFormMeta {
-        PrintFormMeta::new(INVENTORY_LIST, TITLE)
-            .document(InventoryCount::CODE)
-            .default_form()
-    }
+/// The table of the list with the lines under it.
+struct Listed {
+    table: Table,
+    summary: Vec<(&'static str, String)>,
+}
 
-    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
-        let doc = document(input, TITLE)?;
-        let org = ctx.organization(&doc.org, doc.date)?;
-        let h = InventoryCountHeader::read_draft(&doc.header).strict()?;
-        let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
-        let responsible = count_responsible(ctx, doc)?;
-        let members = print::commission::members_of(ctx, &count_commission(doc)?, doc.date)?;
-        let rows = count_rows(ctx, doc)?;
-
-        const FACT: &str = "Фактична наявність";
-        const BOOK: &str = "За даними бухгалтерського обліку";
+impl Listed {
+    fn of(rows: &[CountRow]) -> Self {
         let mut table = Table::new(vec![
             Col::center("№ з/п"),
             Col::text("Найменування", 1),
@@ -92,8 +97,6 @@ impl PrintForm for InventoryList {
         ])
         .size(75)
         .numbers();
-        let groups = ["", "", "", "", "", FACT, FACT, BOOK, BOOK];
-
         let mut book_qty = Qty::ZERO;
         let mut book_amount = Amount::ZERO;
         let mut actual_qty = Qty::ZERO;
@@ -136,9 +139,11 @@ impl PrintForm for InventoryList {
         ]);
         table.fit_width(data::PORTRAIT_WIDTH_MM);
 
-        let n = rows.len();
         let summary = vec![
-            ("а) кількість порядкових номерів", count_with_words(n)),
+            (
+                "а) кількість порядкових номерів",
+                count_with_words(rows.len()),
+            ),
             (
                 "б) загальна кількість одиниць, фактично",
                 if counted {
@@ -160,11 +165,41 @@ impl PrintForm for InventoryList {
                 },
             ),
         ];
-        let range = if n == 0 {
-            "з № ____ до № ____".to_string()
-        } else {
-            format!("з № 1 до № {n}")
+        Listed { table, summary }
+    }
+}
+
+impl PrintForm for InventoryList {
+    fn meta(&self) -> PrintFormMeta {
+        PrintFormMeta::new(INVENTORY_LIST, TITLE)
+            .document(InventoryCount::CODE)
+            .default_form()
+    }
+
+    fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
+        let doc = document(input, TITLE)?;
+        let org = ctx.organization(&doc.org, doc.date)?;
+        let h = InventoryCountHeader::read_draft(&doc.header).strict()?;
+        let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
+        let members = commission::members_of(ctx, &count_commission(doc)?, doc.date)?;
+        let signers = ActSigners::of(&org, members, count_responsible(ctx, doc)?);
+        // The owner gives no receipt to himself.
+        let receipts = !signers.answers_himself();
+        let receipts_after = match (receipts, signers.has_commission()) {
+            (false, _) => Vec::new(),
+            (true, true) => count_receipts(ctx, doc)?,
+            (true, false) => count_receipts(ctx, doc)?
+                .into_iter()
+                .map(CountReceipt::without_commission)
+                .collect(),
         };
+        let rows = count_rows(ctx, doc)?;
+
+        const FACT: &str = "Фактична наявність";
+        const BOOK: &str = "За даними бухгалтерського обліку";
+        let groups = ["", "", "", "", "", FACT, FACT, BOOK, BOOK];
+
+        let listed = Listed::of(&rows);
         let data = InventoryListData {
             frame: Frame::document(ctx, doc, TITLE),
             title: TITLE,
@@ -173,32 +208,25 @@ impl PrintForm for InventoryList {
             date: format::date_long(doc.date),
             org: &org,
             warehouse: warehouse.with_address(),
-            responsible: PersonLine::of(responsible.as_ref()),
+            responsible: PersonLine::of(signers.responsible()),
             as_of: format::date(doc.date),
-            order: "наказ (розпорядження) № ______ від «____» ____________ 20____ р.",
-            receipt_before: "До початку проведення інвентаризації всі видаткові та прибуткові \
-                документи на цінності здано в бухгалтерію, і всі цінності, що надійшли під мою \
-                (нашу) відповідальність, оприбутковано, а ті, що вибули, — списано у витрати.",
-            receipt_after: format!(
-                "Усі цінності, пойменовані в цьому інвентаризаційному описі {range}, комісією \
-                 перевірено в натурі в моїй (нашій) присутності та внесено в опис, у зв'язку з \
-                 чим претензій до інвентаризаційної комісії не маю (не маємо). Цінності, \
-                 перелічені в описі, перебувають на моєму (нашому) відповідальному зберіганні."
-            ),
+            order: if signers.has_commission() {
+                commission::order_basis(h.order_number.as_deref(), h.order_date)
+            } else {
+                String::new()
+            },
+            receipt_before: receipts.then_some(RECEIPT_BEFORE),
+            receipts_after,
             responsible_signature: vec![Signature::of(
                 "Матеріально відповідальна особа",
-                responsible.as_ref(),
+                signers.responsible(),
             )],
-            lines: table,
+            lines: listed.table,
             groups,
-            summary,
-            commission: print::commission::signatures(&members),
+            summary: listed.summary,
+            commission: signers.drew_up_as("Опис склав"),
             checked_text: "Зазначені в цьому описі дані та підрахунки перевірив:",
-            checked: vec![Signature::new(
-                "",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )],
+            checked: Signature::accountant("", &org).into_iter().collect(),
             comment: &doc.comment,
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))

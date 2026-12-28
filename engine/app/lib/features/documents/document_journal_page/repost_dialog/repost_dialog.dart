@@ -21,7 +21,7 @@ import '../../../../core/ui/error_view/error_view.dart';
 import '../../../../core/ui/form_builder/form_builder.dart';
 import '../../../../core/validation/form_validation.dart';
 import '../../../../core/validation/validation_errors.dart';
-import '../../../../shell/routes.dart';
+import '../../../../core/routes.dart';
 
 /// `doc.repost` result: `{reposted, errors:[{id, message}]}`.
 class RepostResult {

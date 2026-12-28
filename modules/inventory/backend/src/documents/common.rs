@@ -2,15 +2,15 @@
 //! stock row, the field paths and messages of a row, the common checks of goods rows and the
 //! estimated cost of issues.
 
-use engine::core_catalogs::{ItemData, ItemKind, STOCK_ITEM_KINDS};
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::Estimated;
-use engine::typed::{DocTotals, FieldId, FieldSet, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind, STOCK_ITEM_KINDS};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::Estimated;
+use module_sdk_ledger::typed::{DocTotals, FieldId, FieldSet, Kind, Ref, TableId, TypedRow};
 
 /// The moment at which a document "looks at" stock. It comes from the core and is shared by the
 /// documents of every module.
-pub(crate) use engine::stock::stock_moment;
+pub(crate) use module_sdk_ledger::stock::stock_moment;
 
 /// Label of the goods table.
 pub(crate) const GOODS_LABEL: &str = "Товари";
@@ -62,14 +62,13 @@ pub(crate) fn clear<T: ?Sized>(row: &mut Row, field: FieldId<T, impl Sized>) {
 /// The item and the quantity of a goods row of a draft, for [`check_goods_rows`].
 pub(crate) struct GoodsRow {
     pub item: Option<Ref<Item>>,
-    /// Zero if blank (`Fields::get_qty`).
-    pub qty: Qty,
+    pub qty: Option<Qty>,
 }
 
 /// Common checks of goods rows: at least one row, goods (not services), a positive quantity. The
 /// error paths are those of the table `table` with the fields `item` and `qty` of its rows.
 pub(crate) fn check_goods_rows<R: FieldSet>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     table: TableId<R, impl Sized>,
     fields: (FieldId<Ref<Item>, R>, FieldId<Qty, R>),
     rows: &[GoodsRow],
@@ -108,7 +107,7 @@ pub(crate) fn check_goods_rows<R: FieldSet>(
                 Some(_) | None => {}
             }
         }
-        if !row.qty.is_positive() {
+        if !row.qty.is_some_and(Qty::is_positive) {
             errors.push(FieldError::new(
                 path(table, i, qty_f),
                 row_msg(i, "кількість має бути більшою за нуль"),
@@ -119,17 +118,22 @@ pub(crate) fn check_goods_rows<R: FieldSet>(
 }
 
 /// Fills the cost column `amount` of the rows of `table` with the estimated cost of issuing them
-/// from `warehouse` at the document's moment (`engine::stock::estimate_issues`; a row with nothing
-/// to estimate is cleared) and returns the total. This is the estimate for a draft: a posted
-/// document is read with the cost of its entries (`DocumentTypeMeta::cost_column`).
+/// from `warehouse` at the document's moment (`module_sdk_ledger::stock::estimate_issues`; a row
+/// with nothing to estimate is cleared) and returns the total. This is the estimate for a draft: a
+/// posted document is read with the cost of its entries (`DocumentTypeMeta::cost_column`).
 pub(crate) fn estimate_issue_amounts<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     table: TableId<R, impl Sized>,
     amount: FieldId<Amount, impl Sized>,
     warehouse: Option<Ref<Warehouse>>,
 ) -> Result<Estimated<Amount>> {
-    let costs = engine::stock::estimate_issues(ctx, doc, table.name(), warehouse.map(|w| w.id()))?;
+    let costs = module_sdk_ledger::stock::estimate_issues(
+        ctx,
+        doc,
+        table.name(),
+        warehouse.map(|w| w.id()),
+    )?;
     let mut total = Estimated::default();
     let rows = doc.tables.entry(table.name().to_string()).or_default();
     for (row, cost) in rows.iter_mut().zip(costs) {

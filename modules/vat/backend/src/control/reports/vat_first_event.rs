@@ -1,10 +1,10 @@
 //! Report `vat.first_event`: the timeline of the first event of a contract.
 
-use engine::accounting::reports::PeriodParams;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{FieldEnum, FieldSet, Ref, ReportParams};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{FieldEnum, FieldSet, Ref, ReportParams};
 
 use crate::control::queries::ratios::key_label;
 use crate::invoices::queries::first_event::{self, ContractKey, Direction, EventKind};
@@ -96,7 +96,7 @@ impl Report for FirstEventReport {
         let mut total = Amount::ZERO;
         let events = first_event::load(ctx, &org, direction, MomentBound::end_of_day(to), only)?;
         for (key, list) in events {
-            let steps = first_event::walk(list);
+            let steps = first_event::steps(ctx, list)?;
             let mut group = ReportRow::new(0)
                 .style(RowStyle::Group)
                 .put(&CONTRACT, &key_label(ctx, key)?);

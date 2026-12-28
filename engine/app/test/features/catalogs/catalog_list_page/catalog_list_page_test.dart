@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/json.dart';
@@ -330,5 +331,24 @@ void main() {
     expect(data['counterparty'], alphaId);
     expect(data[r'counterparty$'], 'ТОВ «Альфа»');
     expect(data['paymentDays'], 15);
+  });
+
+  testWidgets('a letter typed in the list and Ctrl+F lead into the search', (
+    tester,
+  ) async {
+    final app = await pumpApp(
+      tester,
+      standardRpc(),
+      location: '/catalogs/counterparty',
+    );
+    final list = app.catalogList;
+    await list.table.focus();
+    await list.keys.typeKeys('а');
+    expect(list.searchField.hasFocus, isTrue);
+    expect(list.searchField.text, 'а');
+    await list.table.focus();
+    await list.keys.ctrl(LogicalKeyboardKey.keyF);
+    expect(list.searchField.hasFocus, isTrue);
+    expect(list.searchField.allSelected, isTrue);
   });
 }

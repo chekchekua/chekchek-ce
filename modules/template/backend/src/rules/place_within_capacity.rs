@@ -12,13 +12,13 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::templates::bounded::{Key, Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::{SINCE, posted_operations};
-use engine::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::documents::template_operation::{OperationHeader, OperationTables, TEMPLATE_OPERATION};
 use crate::model::MODULE;

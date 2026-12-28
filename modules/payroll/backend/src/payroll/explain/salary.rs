@@ -28,21 +28,23 @@
 
 use std::collections::BTreeMap;
 
-use engine::Basis;
+use module_sdk_ledger::Basis;
 
 use crate::payroll::model::norms as payroll_norms;
-use engine::explain::{CalcRule, CalcRules, ItemState, Origin, Subject, Tone};
-use engine::norms::keys;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::trace::{Trace, Unit};
+use module_sdk_ledger::explain::{CalcRule, CalcRules, ItemState, Origin, Subject, Tone};
+use module_sdk_ledger::kernel::trace::{Trace, Unit};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::Employee;
+use crate::hr::doc_types::DISMISSAL;
 use crate::payroll::calc::salary::RowTraces;
 use crate::payroll::calc::{ACCRUAL_DOC, AccrualRow, Env, MonthFill, T_ACCRUALS, doc_period};
 use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::documents::payroll_accrual::model::AccrualLine;
 use crate::payroll::domain::rules::pay_reasons as why;
+use crate::payroll::explain::taxes::treaty_reason;
 
 /// The salary for the worked days or hours.
 pub const SALARY_BY_DAYS: &str = "payroll.salary_by_days";
@@ -54,14 +56,23 @@ pub const MIN_WAGE_TOPUP: &str = "payroll.min_wage_topup";
 pub const RETRO_RECALC: &str = "payroll.retro_recalc";
 /// The recalculation of a past month caused by an absence document posted after its payroll.
 pub const RETRO_RECALC_ABSENCE: &str = "payroll.retro_recalc_absence";
+/// The pay of the month that a dismissal accrues itself.
+pub const FINAL_MONTH_PAY: &str = "payroll.final_month_pay";
 /// The offset of the accrual for the first half of the month.
 pub const ADVANCE_OFFSET: &str = "payroll.advance_offset";
+/// What the sum of the enterprise for the first half of the month has above the pay for the worked
+/// time.
+pub const FIRST_HALF_ABOVE: &str = "payroll.first_half_above";
 /// The idle time pay.
 pub const IDLE_PAY: &str = "payroll.idle_pay";
 /// Overtime, night work and work on a day off.
 pub const EXTRA_WORK: &str = "payroll.extra_work";
 /// A regular allowance of an order for a month.
 pub const ALLOWANCE: &str = "payroll.allowance";
+/// The part of a worker in the earnings of a piece-rate order.
+pub const PIECE_WORK: &str = "payroll.piece_work";
+/// The pay by the kilometres, the trips or the revenue of a document.
+pub const MEASURED_WORK: &str = "payroll.measured_work";
 /// The recalculation of the allowances of a past month.
 pub const ALLOWANCE_RECALC: &str = "payroll.allowance_recalc";
 /// The bonus of an incentive order.
@@ -84,10 +95,14 @@ pub const CODES: &[&str] = &[
     MIN_WAGE_TOPUP,
     RETRO_RECALC,
     RETRO_RECALC_ABSENCE,
+    FINAL_MONTH_PAY,
     ADVANCE_OFFSET,
+    FIRST_HALF_ABOVE,
     IDLE_PAY,
     EXTRA_WORK,
     ALLOWANCE,
+    PIECE_WORK,
+    MEASURED_WORK,
     ALLOWANCE_RECALC,
     PLANNED_BONUS,
     DELAY_COMPENSATION,
@@ -239,7 +254,7 @@ fn fill_traces(ctx: &ReadCtx<'_>, doc: &Document) -> Result<()> {
 }
 
 /// The fields of the first half of the month (`payroll.salary_advance`) the fill sets and explains.
-const ADVANCE_FILLED: &[&str] = &["days", "normDays", "base", "workRate"];
+const ADVANCE_FILLED: &[&str] = &["days", "normDays", "base", "workRate", "amount"];
 
 /// The filled values of the first half of the month (`DocumentType::explain_filled` of
 /// `payroll.salary_advance`, origin `FILL`): the worked days of the 1st–15th, the norm of the month
@@ -302,7 +317,7 @@ fn key(
 /// Puts the traces of the fill rows of `emp` on the document rows that they match (the first row
 /// with the same key that is not matched yet).
 fn put_matched(
-    ex: engine::explain::Explain<'_>,
+    ex: module_sdk_ledger::explain::Explain<'_>,
     typed: &[Option<AccrualRow>],
     emp: Id,
     filled: Vec<(AccrualRow, RowTraces)>,
@@ -345,6 +360,11 @@ fn with_pay_terms(rule: CalcRule) -> CalcRule {
         .operand("tariff", "Годинна тарифна ставка", Unit::Money)
         .operand("workRate", "Ставка (частка посади)", Unit::Coef)
         .operand("days", "Відпрацьовано днів", Unit::Days)
+        .operand(
+            "shortDays",
+            "Невідпрацьовано частин днів за табелем",
+            Unit::Days,
+        )
         .operand("normDays", "Норма днів місяця", Unit::Days)
         .operand("hours", "Відпрацьовано годин", Unit::Hours)
         .operand("zero", "Нуль", Unit::Money)
@@ -367,100 +387,127 @@ fn longer_week(rule: CalcRule) -> CalcRule {
 
 /// The calculation rules of the time-based pay and of the other rows of the fill.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    let accruals = |rule: CalcRule, fields: &[&str]| {
-        fields.iter().fold(rule, |rule, f| {
-            rule.subject(ACCRUAL_DOC, &format!("field:accruals/*/{f}"))
-        })
-    };
+    for rule in [
+        salary_by_days(),
+        worked_days(),
+        min_wage_topup(),
+        retro_recalc(),
+        retro_recalc_absence(),
+        final_month_pay(),
+        advance_offset(),
+        first_half_above(),
+        idle_pay(),
+        extra_work(),
+        allowance(),
+        piece_work(),
+        measured_work(),
+        allowance_recalc(),
+        planned_bonus(),
+        delay_compensation(),
+    ] {
+        m.contribute::<CalcRules>(rule);
+    }
+}
 
-    // The salary for the worked days or hours.
-    m.contribute::<CalcRules>(
-        accruals(
-            with_pay_terms(CalcRule::new(
-                SALARY_BY_DAYS,
-                "Оклад за відпрацьовані дні чи години",
-            ))
-            // The salary for the worked time: ст. 1, ст. 2 ч. 1 (checked: ст. 3¹ ч. 5 is about the
-            // minimum wage, which is the rule `payroll.min_wage_topup`; ст. 56 ч. 2 КЗпП is about
-            // part-time work and applies to a full rate by analogy).
-            .norm(zop("ст. 1"))
-            .norm(zop("ст. 2 ч. 1"))
-            .norm(kzpp("ст. 56 ч. 2 (за аналогією)"))
-            .norm(kzpp("ст. 97 ч. 2"))
-            .help(HELP, "doc-payroll.accrual")
-            .since(SINCE),
-            &["amount", "base", "workRate"],
+fn accruals(rule: CalcRule, fields: &[&str]) -> CalcRule {
+    fields.iter().fold(rule, |rule, f| {
+        let subject = format!("field:accruals/*/{f}");
+        rule.subject(ACCRUAL_DOC, &subject)
+            // A dismissal accrues the pay of its month itself (`calc::final_month`).
+            .subject(DISMISSAL, &subject)
+    })
+}
+
+/// The salary for the worked days or hours.
+fn salary_by_days() -> CalcRule {
+    accruals(
+        with_pay_terms(CalcRule::new(
+            SALARY_BY_DAYS,
+            "Оклад за відпрацьовані дні чи години",
+        ))
+        // The salary for the worked time: ст. 1, ст. 2 ч. 1 (checked: ст. 3¹ ч. 5 is about the
+        // minimum wage, which is the rule `payroll.min_wage_topup`; ст. 56 ч. 2 КЗпП is about
+        // part-time work and applies to a full rate by analogy).
+        .norm(zop("ст. 1"))
+        .norm(zop("ст. 2 ч. 1"))
+        .norm(kzpp("ст. 56 ч. 2 (за аналогією)"))
+        .norm(kzpp("ст. 97 ч. 2"))
+        .help(HELP, "doc-payroll.accrual")
+        .since(SINCE),
+        &["amount", "base", "workRate"],
+    )
+    .subject(ACCRUAL_DOC, "field:accruals/*/shortDays")
+    .subject(ADVANCE_DOC, "field:accruals/*/amount")
+    .subject(ADVANCE_DOC, "field:accruals/*/base")
+    .subject(ADVANCE_DOC, "field:accruals/*/workRate")
+}
+
+/// The worked days by the calendar, the schedule and the timesheet.
+fn worked_days() -> CalcRule {
+    accruals(
+        CalcRule::new(
+            WORKED_DAYS,
+            "Відпрацьовані дні за календарем, графіком і табелем",
         )
-        .subject(ADVANCE_DOC, "field:accruals/*/amount")
-        .subject(ADVANCE_DOC, "field:accruals/*/base")
-        .subject(ADVANCE_DOC, "field:accruals/*/workRate"),
-    );
-
-    // The worked days by the calendar, the schedule and the timesheet.
-    m.contribute::<CalcRules>(
-        accruals(
-            CalcRule::new(
-                WORKED_DAYS,
-                "Відпрацьовані дні за календарем, графіком і табелем",
-            )
-            .norm(kzpp("ст. 50, 52, 53, 67, 73"))
-            // Redaction 19.05.2026 (Рішення КСУ № 3-р/2026; ч. 6 ст. 6 not changed).
-            .norm(Basis::verified("Закон № 2136-IX", "ч. 6 ст. 6", 2026, 5, 19))
-            .norm(zop("ст. 30 ч. 2"))
-            .norm(Basis::verified(
-                "Наказ Держкомстату № 489",
-                "форма П-5 (примітка 2)",
-                2010,
-                1,
-                1,
-            ))
-            .operand(
-                "workingDays",
-                "Робочих днів за виробничим календарем чи графіком",
-                Unit::Days,
-            )
-            .operand("absentDays", "Робочих днів відсутності", Unit::Days)
-            .operand(
-                "timesheetCut",
-                "Днів, не відпрацьованих за табелем",
-                Unit::Days,
-            )
-            .operand("hours", "Відпрацьовано годин", Unit::Hours)
-            .reason(
-                why::TIMESHEET_DAYS,
-                Tone::Info,
-                "за табелем відпрацьовано {timesheet} дн. із {calendar} за календарем",
-            )
-            .reason(
-                why::TIMESHEET_DAYS_ABOVE_SUMMARIZED,
-                Tone::Info,
-                "за табелем відпрацьовано {timesheet}, за нормою — {calendar}: оклад нараховано за днями норми, а години понад норму облікового періоду оплачуються як надурочні в останньому місяці періоду (підсумований облік, ст. 61, ч. 3 ст. 106 КЗпП)",
-            )
-            .reason(
-                why::TIMESHEET_DAYS_ABOVE,
-                Tone::Info,
-                "за табелем відпрацьовано {timesheet}, за нормою — {calendar}: оклад нараховано за днями норми; робота у вихідний день оплачується окремим рядком, якщо табель позначає її як роботу у вихідний (ст. 72, 107 КЗпП)",
-            )
-            .reason(
-                why::BY_SCHEDULE,
-                Tone::Info,
-                "дні й норма — за графіком роботи працівника",
-            )
-            .reason(
-                why::TIMESHEET_HOURS,
-                Tone::Info,
-                "години — за табелем обліку використання робочого часу",
-            )
-            .help(HELP, "doc-payroll.accrual")
-            .since(SINCE),
-            &["days", "normDays", "hours"],
+        .norm(kzpp("ст. 50, 52, 53, 67, 73"))
+        // Redaction 19.05.2026 (Рішення КСУ № 3-р/2026; ч. 6 ст. 6 not changed).
+        .norm(Basis::verified("Закон № 2136-IX", "ч. 6 ст. 6", 2026, 5, 19))
+        .norm(zop("ст. 30 ч. 2"))
+        .norm(Basis::verified(
+            "Наказ Держкомстату № 489",
+            "форма П-5 (примітка 2)",
+            2010,
+            1,
+            1,
+        ))
+        .operand(
+            "workingDays",
+            "Робочих днів за виробничим календарем чи графіком",
+            Unit::Days,
         )
-        .subject(ADVANCE_DOC, "field:accruals/*/days")
-        .subject(ADVANCE_DOC, "field:accruals/*/normDays"),
-    );
+        .operand("absentDays", "Робочих днів відсутності", Unit::Days)
+        .operand(
+            "timesheetCut",
+            "Днів, не відпрацьованих за табелем",
+            Unit::Days,
+        )
+        .operand("hours", "Відпрацьовано годин", Unit::Hours)
+        .reason(
+            why::TIMESHEET_DAYS,
+            Tone::Info,
+            "за табелем відпрацьовано {timesheet} дн. із {calendar} за календарем",
+        )
+        .reason(
+            why::TIMESHEET_DAYS_ABOVE_SUMMARIZED,
+            Tone::Info,
+            "за табелем відпрацьовано {timesheet}, за нормою — {calendar}: оклад нараховано за днями норми, а години понад норму облікового періоду оплачуються як надурочні в останньому місяці періоду (підсумований облік, ст. 61, ч. 3 ст. 106 КЗпП)",
+        )
+        .reason(
+            why::TIMESHEET_DAYS_ABOVE,
+            Tone::Info,
+            "за табелем відпрацьовано {timesheet}, за нормою — {calendar}: оклад нараховано за днями норми; робота у вихідний день оплачується окремим рядком, якщо табель позначає її як роботу у вихідний (ст. 72, 107 КЗпП)",
+        )
+        .reason(
+            why::BY_SCHEDULE,
+            Tone::Info,
+            "дні й норма — за графіком роботи працівника",
+        )
+        .reason(
+            why::TIMESHEET_HOURS,
+            Tone::Info,
+            "години — за табелем обліку використання робочого часу",
+        )
+        .help(HELP, "doc-payroll.accrual")
+        .since(SINCE),
+        &["days", "normDays", "hours"],
+    )
+    .subject(ADVANCE_DOC, "field:accruals/*/days")
+    .subject(ADVANCE_DOC, "field:accruals/*/normDays")
+}
 
-    // the minimum wage top-up
-    m.contribute::<CalcRules>(accruals(
+/// The minimum wage top-up.
+fn min_wage_topup() -> CalcRule {
+    accruals(
         with_pay_terms(CalcRule::new(
             MIN_WAGE_TOPUP,
             "Доплата до мінімальної заробітної плати",
@@ -500,10 +547,15 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["amount"],
-    ));
+    )
+    .subject(DISMISSAL, "field:accruals/*/base")
+    .subject(DISMISSAL, "field:accruals/*/days")
+    .subject(DISMISSAL, "field:accruals/*/normDays")
+}
 
-    // The recalculation of past months.
-    m.contribute::<CalcRules>(accruals(
+/// The recalculation of past months.
+fn retro_recalc() -> CalcRule {
+    accruals(
         CalcRule::new(RETRO_RECALC, "Перерахунок минулих місяців")
             .norm(Basis::verified(
                 "Порядок № 4",
@@ -535,16 +587,28 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
                 "Нараховано за місяць проведеними документами",
                 Unit::Money,
             )
+            .operand(
+                "lateAbsences",
+                "З нарахованого — за дні відсутностей, внесених після розрахунку місяця (їх перерахунок — окремими рядками)",
+                Unit::Money,
+            )
+            .operand(
+                "typedAbove",
+                "З нарахованого — введено вручну понад розрахункову суму окладу (не знімається)",
+                Unit::Money,
+            )
             .policy("payroll", "retroDepth")
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["amount"],
-    ));
+    )
+}
 
-    // The recalculation of a past month caused by a late absence: a separate row, so that Д1 shows
-    // a decrease of the worked time by a vacation, a sickness or a maternity leave as a negative
-    // row and the rest of the recalculation with КТН 3.
-    m.contribute::<CalcRules>(accruals(
+/// The recalculation of a past month caused by a late absence: a separate row, so that Д1 shows a
+/// decrease of the worked time by a vacation, a sickness or a maternity leave as a negative row and
+/// the rest of the recalculation with КТН 3.
+fn retro_recalc_absence() -> CalcRule {
+    accruals(
         CalcRule::new(
             RETRO_RECALC_ABSENCE,
             "Перерахунок минулого місяця через відсутність, внесену пізніше",
@@ -576,14 +640,47 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             "Належало доплати до мінімальної зарплати без цього документа відсутності",
             Unit::Money,
         )
+        .operand(
+            "accrued",
+            "Нараховано за місяць проведеними документами",
+            Unit::Money,
+        )
+        .operand(
+            "typedAbove",
+            "З нарахованого — введено вручну понад розрахункову суму окладу (не знімається)",
+            Unit::Money,
+        )
+        .operand(
+            "absentDays",
+            "Робочі дні відсутності, за які нараховано зарплату",
+            Unit::Days,
+        )
+        .operand(
+            "recordedDays",
+            "Робочі дні, за які нараховано зарплату місяця",
+            Unit::Days,
+        )
         .policy("payroll", "retroDepth")
         .help(HELP, "doc-payroll.accrual")
         .since("0.22.0"),
         &["amount"],
-    ));
+    )
+}
 
-    // The offset of the accrual for the first half of the month.
-    m.contribute::<CalcRules>(accruals(
+/// The pay of the month that a dismissal accrues itself (`calc::final_month`).
+fn final_month_pay() -> CalcRule {
+    CalcRule::new(FINAL_MONTH_PAY, "Зарплата за місяць звільнення")
+        .norm(kzpp("ст. 47 ч. 1"))
+        .norm(kzpp("ст. 116 ч. 1"))
+        .operand("row", "Рядок нарахувань за місяць звільнення", Unit::Money)
+        .subject(DISMISSAL, "field:monthPay")
+        .help("hr", "doc-hr.dismissal")
+        .since("0.24.4")
+}
+
+/// The offset of the accrual for the first half of the month.
+fn advance_offset() -> CalcRule {
+    accruals(
         CalcRule::new(
             ADVANCE_OFFSET,
             "Зарахування нарахування за першу половину місяця",
@@ -594,13 +691,60 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             "Оклад, нарахований за першу половину місяця",
             Unit::Money,
         )
+        .operand(
+            "firstHalfDays",
+            "Дні, за які нараховано першу половину місяця",
+            Unit::Days,
+        )
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["amount"],
-    ));
+    )
+    .subject(DISMISSAL, "field:accruals/*/days")
+}
 
-    // the idle time
-    m.contribute::<CalcRules>(accruals(
+/// The sum of the enterprise for the first half of the month above the pay for the worked time.
+fn first_half_above() -> CalcRule {
+    treaty_reason(CalcRule::new(
+        FIRST_HALF_ABOVE,
+        "Перша половина місяця: сума понад оплату відпрацьованого часу",
+    ))
+    .norm(kzpp("ст. 115 ч. 3"))
+    .operand("salary", "Оклад", Unit::Money)
+    .operand("workRate", "Ставка", Unit::Coef)
+    .operand(
+        "percent",
+        "Відсоток окладу за обліковою політикою",
+        Unit::Percent,
+    )
+    .operand("hundred", "Відсотків у цілому", Unit::Coef)
+    .operand("fixedSum", "Сума з картки працівника", Unit::Money)
+    .operand("days", "Відпрацьовано днів з 1 по 15 число", Unit::Days)
+    .operand(
+        "plannedDays",
+        "Робочих днів з 1 по 15 число за графіком",
+        Unit::Days,
+    )
+    .operand("whole", "Уся сума", Unit::Rate)
+    .operand("pdfoRate", "Ставка ПДФО", Unit::Rate)
+    .operand("levyRate", "Ставка військового збору", Unit::Rate)
+    .operand(
+        "workedPay",
+        "Оплата за відпрацьований час (мінімум ст. 115 КЗпП)",
+        Unit::Money,
+    )
+    .reads_norm(keys::PDFO_RATE.code())
+    .reads_norm(keys::MILITARY_LEVY_RATE.code())
+    .reads_norm(payroll_norms::DIIA_PDFO_RATE.code())
+    .policy("payroll", "firstHalfPercent")
+    .subject(ADVANCE_DOC, "field:accruals/*/amount")
+    .help(HELP, "doc-payroll.accrual")
+    .since("0.24.4")
+}
+
+/// The idle time.
+fn idle_pay() -> CalcRule {
+    accruals(
         longer_week(CalcRule::new(
             IDLE_PAY,
             "Оплата часу простою не з вини працівника",
@@ -650,10 +794,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["amount"],
-    ));
+    )
+}
 
-    // Overtime, night work, work on a day off.
-    m.contribute::<CalcRules>(accruals(
+/// Overtime, night work, work on a day off.
+fn extra_work() -> CalcRule {
+    accruals(
         CalcRule::new(
             EXTRA_WORK,
             "Надурочна робота, робота в нічний і вечірній час, у вихідний день",
@@ -705,10 +851,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["amount"],
-    ));
+    )
+}
 
-    // The regular allowances of the orders.
-    m.contribute::<CalcRules>(accruals(
+/// The regular allowances of the orders.
+fn allowance() -> CalcRule {
+    accruals(
         CalcRule::new(ALLOWANCE, "Доплата чи надбавка за наказом")
             .norm(kzpp("ст. 97 ч. 1–2"))
             .operand("salary", "Оклад за повну ставку", Unit::Money)
@@ -719,14 +867,80 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .operand("hundred", "Сто", Unit::Coef)
             .operand("monthly", "Сума на місяць за наказом", Unit::Money)
             .operand("days", "Відпрацьовано днів", Unit::Days)
+            .operand(
+                "shortDays",
+                "Невідпрацьовано частин днів за табелем",
+                Unit::Days,
+            )
             .operand("normDays", "Норма днів місяця", Unit::Days)
             .operand("normHours", "Норма годин місяця", Unit::Hours)
             .operand("none", "Немає норми робочого часу", Unit::Money)
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["amount", "base", "percent", "hours", "days", "normDays"],
-    ));
-    m.contribute::<CalcRules>(accruals(
+    )
+    .subject(ACCRUAL_DOC, "field:accruals/*/shortDays")
+}
+
+/// The piece-rate pay.
+fn piece_work() -> CalcRule {
+    accruals(
+        CalcRule::new(PIECE_WORK, "Відрядна оплата за нарядом")
+            .norm(kzpp("ст. 97 ч. 1–2"))
+            .operand("orderPart", "Заробіток працівника за нарядом", Unit::Money)
+            .help(HELP, "doc-payroll.piece_work_order")
+            .since("0.24.4"),
+        &["amount"],
+    )
+    .subject(ADVANCE_DOC, "field:accruals/*/amount")
+}
+
+/// The piece-rate pay by the measures of a document.
+fn measured_work() -> CalcRule {
+    accruals(
+        CalcRule::new(MEASURED_WORK, "Оплата за кілометри, рейси чи виручку")
+            .norm(kzpp("ст. 97 ч. 1–2"))
+            .operand("quantity", "Кілометри або рейси за документом", Unit::Qty)
+            .operand(
+                "quantityBefore",
+                "Кілометри або рейси попередніх документів місяця",
+                Unit::Qty,
+            )
+            .operand(
+                "pieceRate",
+                "Розцінка з картки працівника",
+                Unit::MoneyExact,
+            )
+            .operand("revenue", "Виручка за документом", Unit::Money)
+            .operand(
+                "shiftPart",
+                "Частка працівника у зміні: один з тих, хто працював, або його години",
+                Unit::Coef,
+            )
+            .operand(
+                "shiftWhole",
+                "Уся зміна: скільки працівників працювало або скільки годин",
+                Unit::Coef,
+            )
+            .operand(
+                "revenueBefore",
+                "Виручка за попередніми документами місяця",
+                Unit::Money,
+            )
+            .operand(
+                "revenueShare",
+                "Відсоток виручки з картки працівника",
+                Unit::Rate,
+            )
+            .help(HELP, "doc-payroll.piece_work_order")
+            .since("0.24.4"),
+        &["amount"],
+    )
+    .subject(ADVANCE_DOC, "field:accruals/*/amount")
+}
+
+fn allowance_recalc() -> CalcRule {
+    accruals(
         CalcRule::new(
             ALLOWANCE_RECALC,
             "Перерахунок доплати чи надбавки за минулий місяць",
@@ -737,10 +951,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["amount"],
-    ));
+    )
+}
 
-    // The bonus of an incentive order.
-    m.contribute::<CalcRules>(accruals(
+/// The bonus of an incentive order.
+fn planned_bonus() -> CalcRule {
+    accruals(
         CalcRule::new(PLANNED_BONUS, "Премія за наказом про заохочення")
             .norm(zop("ст. 2 ч. 2–3"))
             .norm(zop("ст. 15"))
@@ -751,11 +967,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["amount"],
-    ));
+    )
+}
 
-    // Compensation for delayed wages: the months of delay are counted in calendar months from the
-    // month of the income (a provisional decision, named by the case).
-    m.contribute::<CalcRules>(accruals(
+/// Compensation for delayed wages: the months of delay are counted in calendar months from the
+/// month of the income (a provisional decision, named by the case).
+fn delay_compensation() -> CalcRule {
+    accruals(
         CalcRule::new(
             DELAY_COMPENSATION,
             "Компенсація втрати частини заробітної плати через порушення строків її виплати",
@@ -796,7 +1014,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.salary_payment")
         .since(SINCE),
         &["amount", "base", "percent"],
-    ));
+    )
 }
 
 /// Закон № 2050-III «Про компенсацію громадянам втрати частини доходів у зв'язку з порушенням

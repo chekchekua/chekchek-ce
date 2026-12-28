@@ -22,14 +22,23 @@
 //!
 //! The first scope of a thread owns the memo; a nested one changes nothing. Without a scope
 //! `remember` simply computes.
+//!
+//! **The scope of a replay** ([`CallMemo::replay`]) is the one exception to the first rule: a
+//! calculator that posts the documents of one contract again one after another writes between them.
+//! Its reads of the contract ([`replayed`]) are of registers, documents and cards, not of the
+//! entries of the ledger, so they outlive a write of entries alone ([`CallMemo::over_entries`]);
+//! any other write makes the memo forget them too.
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use rusqlite::Connection;
+
 use super::PostingReads;
 use crate::error::Result;
+use crate::platform::ledger::folds;
 
 /// The values of one pass: by the type of the key and the value, then by the key.
 struct Memo {
@@ -37,7 +46,50 @@ struct Memo {
     conn: usize,
     /// `total_changes` of that connection when the values were read.
     changes: u64,
-    maps: HashMap<TypeId, Box<dyn Any>>,
+    maps: Maps,
+    /// The values of [`replayed`]; `None` outside the scope of a replay.
+    replay: Option<Maps>,
+}
+
+/// The values by the types of the key and of the value.
+type Maps = HashMap<TypeId, Box<dyn Any>>;
+
+impl Memo {
+    fn new(conn: &Connection, replay: Option<Maps>) -> Memo {
+        Memo {
+            conn: std::ptr::from_ref(conn).addr(),
+            changes: conn.total_changes(),
+            maps: Maps::new(),
+            replay,
+        }
+    }
+
+    /// Something has written on the connection since the values were read, so none of them holds.
+    fn written(&mut self, changes: u64) {
+        self.maps.clear();
+        if let Some(replay) = &mut self.replay {
+            replay.clear();
+        }
+        self.changes = changes;
+    }
+}
+
+/// The value of `key` in `maps`.
+fn found<K: Hash + Eq + 'static, V: Clone + 'static>(maps: &Maps, key: &K) -> Option<V> {
+    maps.get(&TypeId::of::<HashMap<K, V>>())?
+        .downcast_ref::<HashMap<K, V>>()?
+        .get(key)
+        .cloned()
+}
+
+fn keep<K: Hash + Eq + 'static, V: Clone + 'static>(maps: &mut Maps, key: K, value: V) {
+    if let Some(map) = maps
+        .entry(TypeId::of::<HashMap<K, V>>())
+        .or_insert_with(|| Box::new(HashMap::<K, V>::new()))
+        .downcast_mut::<HashMap<K, V>>()
+    {
+        map.insert(key, value);
+    }
 }
 
 thread_local! {
@@ -57,21 +109,48 @@ impl CallMemo {
     pub fn enter(reads: &dyn PostingReads) -> CallMemo {
         // The connection keys the memo, it is not read: not an input of a judgement
         // (`verdict::capture::raw`).
-        let conn = super::read_ctx(reads).capture_key();
-        let (key, changes) = (std::ptr::from_ref(conn).addr(), conn.total_changes());
+        CallMemo::open(Memo::new(super::read_ctx(reads).capture_key(), None))
+    }
+
+    /// Enters the memo for a calculator that posts the documents of one contract again one after
+    /// another (module docs).
+    pub(crate) fn replay(conn: &Connection) -> CallMemo {
+        CallMemo::open(Memo::new(conn, Some(Maps::new())))
+    }
+
+    fn open(memo: Memo) -> CallMemo {
         let owner = MEMO.with(|m| {
             let mut m = m.borrow_mut();
-            if m.is_some() {
-                return false;
-            }
-            *m = Some(Memo {
-                conn: key,
-                changes,
-                maps: HashMap::new(),
-            });
-            true
+            let owner = m.is_none();
+            m.get_or_insert(memo);
+            owner
         });
         CallMemo { owner }
+    }
+
+    /// Runs `write`, which writes nothing but entries of the ledger (and the folds of them), in the
+    /// scope of a replay on `conn`: the values of [`replayed`] stay.
+    pub(crate) fn over_entries<R>(
+        &self,
+        conn: &Connection,
+        write: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let (addr, before) = (std::ptr::from_ref(conn).addr(), conn.total_changes());
+        let written = write()?;
+        // The folds of the entries are written now: later, their rows would count as another write.
+        folds::flush(conn)?;
+        MEMO.with(|m| {
+            // Values read before an earlier write are left to the next use to forget.
+            if let Some(memo) = m
+                .borrow_mut()
+                .as_mut()
+                .filter(|memo| memo.conn == addr && memo.changes == before)
+            {
+                memo.maps.clear();
+                memo.changes = conn.total_changes();
+            }
+        });
+        Ok(written)
     }
 
     /// Runs `f` in its own scope on the connection of `reads`, with the memo of the pass put aside
@@ -122,27 +201,66 @@ where
     V: Clone + 'static,
 {
     let conn = super::read_ctx(reads).capture_key();
-    let (addr, changes) = (std::ptr::from_ref(conn).addr(), conn.total_changes());
-    let found = MEMO.with(|m| {
+    match once(conn, |memo| Some(&mut memo.maps), key, compute)? {
+        Once::Value(value) => Ok(value),
+        Once::NoScope(compute) => compute(),
+    }
+}
+
+/// The value of `key`, computed by `compute` once per scope of a replay ([`CallMemo::replay`]) on
+/// the connection of `reads`; `None` outside such a scope. The computation reads no entries of the
+/// ledger ([`CallMemo::over_entries`]).
+pub(crate) fn replayed<K, V>(
+    reads: &dyn super::BoundedReads,
+    key: K,
+    compute: impl FnOnce() -> Result<V>,
+) -> Result<Option<V>>
+where
+    K: Hash + Eq + 'static,
+    V: Clone + 'static,
+{
+    let conn = super::bounded_read_ctx(reads).capture_key();
+    Ok(
+        match once(conn, |memo| memo.replay.as_mut(), key, compute)? {
+            Once::Value(value) => Some(value),
+            Once::NoScope(_) => None,
+        },
+    )
+}
+
+/// What [`once`] found.
+enum Once<V, F> {
+    Value(V),
+    /// No such scope is open on the connection: the computation comes back unused.
+    NoScope(F),
+}
+
+/// The value of `key` among those that `of` names in the memo open on `conn`, computed by `compute`
+/// if they have none.
+fn once<K, V, F>(
+    conn: &Connection,
+    of: impl Fn(&mut Memo) -> Option<&mut Maps>,
+    key: K,
+    compute: F,
+) -> Result<Once<V, F>>
+where
+    K: Hash + Eq + 'static,
+    V: Clone + 'static,
+    F: FnOnce() -> Result<V>,
+{
+    let addr = std::ptr::from_ref(conn).addr();
+    let changes = conn.total_changes();
+    let known = MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let memo = m.as_mut().filter(|memo| memo.conn == addr)?;
-        // Something has written on the connection since the values were read, so none of them
-        // holds.
         if memo.changes != changes {
-            memo.maps.clear();
-            memo.changes = changes;
+            memo.written(changes);
         }
-        Some(
-            memo.maps
-                .get(&TypeId::of::<HashMap<K, V>>())
-                .and_then(|b| b.downcast_ref::<HashMap<K, V>>())
-                .and_then(|map| map.get(&key).cloned()),
-        )
+        Some(found(of(memo)?, &key))
     });
-    match found {
-        // No scope on this connection.
-        None => compute(),
-        Some(Some(value)) => Ok(value),
+    match known {
+        None => Ok(Once::NoScope(compute)),
+        Some(Some(value)) => Ok(Once::Value(value)),
         Some(None) => {
             // Computed outside the borrow, since the computation may remember values itself.
             let value = compute()?;
@@ -153,21 +271,13 @@ where
                     // The computation itself wrote, so what it read no longer belongs to the
                     // snapshot.
                     if memo.changes != changes {
-                        memo.maps.clear();
-                        memo.changes = changes;
-                        return;
-                    }
-                    if let Some(map) = memo
-                        .maps
-                        .entry(TypeId::of::<HashMap<K, V>>())
-                        .or_insert_with(|| Box::new(HashMap::<K, V>::new()))
-                        .downcast_mut::<HashMap<K, V>>()
-                    {
-                        map.insert(key, value.clone());
+                        memo.written(changes);
+                    } else if let Some(maps) = of(memo) {
+                        keep(maps, key, value.clone());
                     }
                 }
             });
-            Ok(value)
+            Ok(Once::Value(value))
         }
     }
 }
@@ -232,6 +342,49 @@ mod tests {
             )?;
             assert_eq!(remember(ctx, Key(1), compute)?, 2);
             assert_eq!(remember(ctx, Key(1), compute)?, 2);
+            Ok(())
+        });
+    }
+
+    /// In the scope of a replay the reads of the contract outlive a write declared to touch entries
+    /// alone and no other; what the scope remembers otherwise outlives none.
+    #[test]
+    fn a_replay_keeps_its_reads_over_entries_only() {
+        let t = TestApp::new();
+        t.read(|ctx| {
+            let conn = ctx.conn();
+            conn.execute_batch("CREATE TEMP TABLE memo_probe(x);")?;
+            let write = || -> Result<()> {
+                conn.execute_batch("INSERT INTO memo_probe VALUES (1);")?;
+                Ok(())
+            };
+            let calls = Cell::new(0);
+            let compute = || {
+                calls.set(calls.get() + 1);
+                Ok(calls.get())
+            };
+            assert_eq!(replayed(ctx, Key(1), compute)?, None);
+            {
+                let _plain = CallMemo::enter(ctx);
+                assert_eq!(replayed(ctx, Key(1), compute)?, None, "no replay");
+            }
+            let memo = CallMemo::replay(conn);
+            assert_eq!(replayed(ctx, Key(1), compute)?, Some(1));
+            assert_eq!(remember(ctx, Key(1), compute)?, 2);
+            assert_eq!(replayed(ctx, Key(1), compute)?, Some(1));
+            memo.over_entries(conn, write)?;
+            assert_eq!(replayed(ctx, Key(1), compute)?, Some(1));
+            assert_eq!(remember(ctx, Key(1), compute)?, 3);
+            write()?;
+            // A write before that nobody declared: the next declared one does not hide it.
+            memo.over_entries(conn, write)?;
+            assert_eq!(replayed(ctx, Key(1), compute)?, Some(4));
+            // The scope of a computation that captures its own input takes nothing from here.
+            CallMemo::isolated(ctx, || {
+                assert_eq!(replayed(ctx, Key(1), compute).unwrap(), None);
+            });
+            drop(memo);
+            assert_eq!(replayed(ctx, Key(1), compute)?, None);
             Ok(())
         });
     }

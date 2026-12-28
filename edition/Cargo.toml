@@ -38,6 +38,7 @@ mod-finance = { workspace = true }
 mod-localtax = { workspace = true }
 mod-fuel = { workspace = true }
 mod-consignment = { workspace = true }
+mod-excise = { workspace = true }
 mod-statements = { workspace = true }
 mod-closing = { workspace = true }
 mod-demo = { workspace = true }
@@ -54,6 +55,7 @@ mimalloc = { workspace = true }
 # The tests of the built binary (`CARGO_BIN_EXE_ledgerd`): they live with it.
 [dev-dependencies]
 engine = { workspace = true }
+regforms = { workspace = true }
 store = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }

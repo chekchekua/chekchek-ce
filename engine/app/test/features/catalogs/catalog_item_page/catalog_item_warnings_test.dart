@@ -9,7 +9,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -110,5 +110,26 @@ void main() {
     await card.save();
     expect(app.location, AppRoutes.catalogItem('counterparty', _savedId));
     expect(app.screen, showsText(_general));
+  }, variant: _desktop);
+
+  // Under its field a long text is a narrow column of tens of lines.
+  testWidgets('a long warning about a field is over the fields', (
+    tester,
+  ) async {
+    final long = 'Рахунки отримувача належать іншій громаді. ' * 8;
+    final app = await _openNew(
+      tester,
+      _rpc(
+        warnings: [
+          {'field': 'data.edrpou', 'message': long.trim()},
+        ],
+      ),
+    );
+    final card = app.catalogItem;
+    await card.name.enterText('ТОВ Довгий Текст');
+    await card.field('edrpou').enterText('44000071');
+    await card.save();
+    expect(app.catalogItem.field('edrpou').stateHint, isNull);
+    expect(app.screen, showsText(long.trim()));
   }, variant: _desktop);
 }

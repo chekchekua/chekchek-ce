@@ -1,14 +1,14 @@
 //! `statements.comparatives.get {org, year, form?}`: comparative figures for the `year` statements,
 //! entered manually or imported (for enterprises with no history in the system).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::model::edition;
 use crate::queries::store::{self, Comparative};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ComparativesInput {
         org: ["required", "uuid"],
@@ -28,18 +28,18 @@ impl Query for ComparativesGet {
         "Порівняльні показники фінзвітності року (введені вручну або імпортовані)";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("year", "Рік"), ("form", "Форма звітності")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ComparativesInput;
     type Output = Vec<Comparative>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: ComparativesInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<Vec<Comparative>> {
         super::require_legal_org(ctx, &input.org)?;
         let year = super::check_year(input.year)?;

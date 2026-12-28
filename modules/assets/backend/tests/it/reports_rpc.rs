@@ -1,7 +1,7 @@
 //! Reports `assets.list`, `assets.depreciation_sheet` with drill-down, module RPC methods and metadata.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 /// Server (104, 36 000, 1 000 / 600 per month, commissioned 15.01), chair (112, 6 000, 100% at
@@ -424,8 +424,8 @@ fn tax_differences_for_profit_tax() {
         mod_assets::queries::tax_differences::tax_differences(
             ctx,
             &org,
-            engine::testing::date("2026-04-01"),
-            engine::testing::date("2026-04-30"),
+            module_sdk_ledger::testing::date("2026-04-01"),
+            module_sdk_ledger::testing::date("2026-04-30"),
         )
     });
     assert_eq!(td.net, a("-800.00"));
@@ -486,7 +486,8 @@ fn metadata_of_documents_reports_registers_and_methods() {
         json!([
             "assets.commissioning",
             "assets.opening",
-            "assets.held_for_sale"
+            "assets.held_for_sale",
+            "assets.count"
         ])
     );
     assert_eq!(
@@ -542,7 +543,7 @@ fn metadata_of_documents_reports_registers_and_methods() {
         .collect();
     assert_eq!(
         names.len(),
-        5,
-        "assets.depreciation.preview, assets.card.get, assets.depreciationSchedule.get, assets.taxDifferences.get, assets.taxBase.list: {names:?}"
+        6,
+        "assets.depreciation.preview, assets.card.get, assets.depreciationSchedule.get, assets.taxDifferences.get, assets.taxBase.list, assets.count.fill: {names:?}"
     );
 }

@@ -23,28 +23,28 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::meta::PartyRole;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kernel::GrossAmount;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::meta::PartyRole;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Ref, TableSet,
     TypedRow,
 };
-use engine::vat::{VatEvent, VatRate};
-use kernel::GrossAmount;
+use module_sdk_ledger::vat::{VatEvent, VatRate};
 
 use super::common::{path, row_msg};
 use super::retail_agent_payment::AGENT_CONTRACTS;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Передача службі доставки».
     pub RetailDeliveryHandover = "retail.delivery_handover"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailDeliveryHandover => header = HandoverHeader, tables = HandoverTables, totals = HandoverTotals
 );
 
@@ -59,25 +59,25 @@ pub(crate) const GOODS_LABEL: &str = "Товари";
 pub struct HandoverHeader {
     #[field(
         label = "Покупець",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = PartyRole::BUYER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
     #[field(
         label = "Договір",
-        ctor = engine::core_catalogs::contract_ref(Self::F.counterparty.name(), engine::core_catalogs::SALE_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.counterparty.name(), module_sdk_ledger::core_catalogs::SALE_CONTRACTS)
     )]
     pub contract: Ref<Contract>,
     #[field(
         key,
         label = "Служба доставки",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
         party(role = crate::model::roles::CARRIER, extra)
     )]
     pub delivery_service: Ref<Counterparty>,
     #[field(
         label = "Договір зі службою доставки",
-        ctor = engine::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
     )]
     pub delivery_service_contract: Ref<Contract>,
     #[field(label = "Склад", hint = "Звідки відправлено товари")]
@@ -105,7 +105,7 @@ pub struct HandoverLine {
     #[field(
         label = "Ставка ПДВ",
         hint = "Береться з картки номенклатури; змінену вручну програма не перезаписує — очистіть поле, щоб повернути типову",
-        derived(engine::vat::LINE_RATE_RULE, &["item"])
+        derived(module_sdk_ledger::vat::LINE_RATE_RULE, &["item"])
     )]
     pub vat_rate: Option<VatRate>,
     #[field(label = "Сума з ПДВ", read_only, default)]
@@ -156,8 +156,11 @@ pub struct GoodsLine {
 
 /// The goods of a handover (of a draft: the rows that read), at the rates of its date; the VAT of
 /// an organization that is no VAT payer is zero.
-pub fn goods_lines(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<GoodsLine>> {
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+pub fn goods_lines(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<GoodsLine>> {
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
     let mut out = Vec::new();
     for (i, r) in doc
@@ -169,13 +172,13 @@ pub fn goods_lines(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec
         let Some(item) = r.item else { continue };
         // saturate: a blank quantity or price is zero (the invariants reject it)
         let qty = r.qty.unwrap_or_default();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
+        // saturate: a blank quantity or price is zero (the invariants reject it)
         let price = r.price.unwrap_or_default();
         let rate = match r.vat_rate {
             Some(rate) => rate,
-            // Uses the shared item rate rule (`engine::vat::item_rate`, пп. «а» п. 193.1 ПКУ).
-            None => engine::vat::item_rate_of(ctx, item, &rates)?,
+            // Uses the shared item rate rule (`module_sdk_ledger::vat::item_rate`, пп. «а» п. 193.1
+            // ПКУ).
+            None => module_sdk_ledger::vat::item_rate_of(ctx, item, &rates)?,
         };
         let gross = price * qty;
         let vat = if payer {
@@ -206,10 +209,10 @@ impl DocumentType for RetailDeliveryHandoverType {
             "Передачі службі доставки",
         )
         .total_labels(&[
-            engine::meta::total_labels::VAT,
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::VAT,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[StockRecord::CODE, engine::vat::VAT_EVENTS])
+        .moves(&[StockRecord::CODE, module_sdk_ledger::vat::VAT_EVENTS])
         // The shipment of the seller: the first event of the supply (п. 187.1 «б» ПКУ).
         .capability(Cap::VatFirstEvent(Side::Customer))
         .number_prefix("ПСД-")
@@ -218,7 +221,11 @@ impl DocumentType for RetailDeliveryHandoverType {
         .tables_of::<HandoverTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let lines = goods_lines(ctx, doc)?;
         let f = HandoverLine::F;
         let (mut total, mut vat) = (Amount::ZERO, Amount::ZERO);
@@ -260,33 +267,40 @@ impl DocumentType for RetailDeliveryHandoverType {
         }
         if ctx.is_vat_payer(&doc.org, doc.date)? {
             let (cp, contract) = (h.counterparty.id(), h.contract.id());
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+            let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
             let gross: Amount = lines.iter().map(|l| l.gross).sum();
             let vat: Amount = lines.iter().map(|l| l.vat).sum();
             // The first-event liability ahead of the revenue is booked as Дт 643 Кт 641 and closed
             // by the revenue of «Звіт служби доставки» (Дт 70х Кт 643), as for a transfer to a
             // commission agent. An advance received earlier has already booked its part.
-            let new_part = engine::vat::liability::first_event_part(
+            let new_part = module_sdk_ledger::vat::liability::first_event_part(
                 ctx,
                 &doc.org,
                 (
                     &cp,
                     &contract,
-                    engine::settlements::invoice_key(ctx, doc, engine::typed::Ref::new(cp))?,
+                    module_sdk_ledger::settlements::invoice_key(
+                        ctx,
+                        doc,
+                        module_sdk_ledger::typed::Ref::new(cp),
+                    )?,
                 ),
                 MomentBound::Before(doc.moment()),
                 gross,
             )?;
             // A shipment whose revenue is not recognized yet has the liability kind «Товари в
             // комісіонера», as a transfer to a commission agent does.
-            if let Some(e) = engine::vat::liability::advance(
-                engine::vat::balance_kind::subs(
+            if let Some(e) = module_sdk_ledger::vat::liability::advance(
+                module_sdk_ledger::vat::balance_kind::subs(
                     cp,
                     contract,
-                    &engine::vat::balance_kind::kind_id(ctx, engine::vat::Kind643::Consignment)?,
+                    &module_sdk_ledger::vat::balance_kind::kind_id(
+                        ctx,
+                        module_sdk_ledger::vat::Kind643::Consignment,
+                    )?,
                 ),
-                engine::vat::liability::share(vat, new_part, gross),
-                engine::vat::liability::vat_tax_id(ctx)?.as_deref(),
+                module_sdk_ledger::vat::liability::share(vat, new_part, gross),
+                module_sdk_ledger::vat::liability::vat_tax_id(ctx)?.as_deref(),
                 format!(
                     "Податкові зобов'язання з ПДВ на передачу товарів службі доставки (п. 187.1 «б» ПКУ), {}",
                     doc.number
@@ -294,7 +308,8 @@ impl DocumentType for RetailDeliveryHandoverType {
             ) {
                 set.entry(e);
             }
-            let mut by_rate: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+            let mut by_rate: BTreeMap<module_sdk_ledger::vat::VatRate, (Amount, Amount)> =
+                BTreeMap::new();
             for l in &lines {
                 let e = by_rate.entry(l.rate).or_default();
                 e.0 += l.gross;
@@ -305,11 +320,11 @@ impl DocumentType for RetailDeliveryHandoverType {
                     continue;
                 }
                 set.movement(
-                    VatEvent::new(engine::vat::OUT, "SHIPMENT")
+                    VatEvent::new(module_sdk_ledger::vat::OUT, "SHIPMENT")
                         .party(cp, contract)
                         .amounts(g, v)
                         .rate(&rates, rate.code())
-                        .attrs(engine::vat::attrs::VatEventAttrs {
+                        .attrs(module_sdk_ledger::vat::attrs::VatEventAttrs {
                             vat_rate: Some(rate),
                             ..Default::default()
                         })
@@ -349,7 +364,7 @@ impl DocInvariants for RetailDeliveryHandover {
                 let it = ctx.catalog_item_of(Item::CODE, &item.id())?;
                 if it.is_group
                     || it.data.read(ItemData::F.kind)?
-                        == Some(engine::core_catalogs::ItemKind::Service)
+                        == Some(module_sdk_ledger::core_catalogs::ItemKind::Service)
                 {
                     errors.push(FieldError::new(
                         path(table, i, f.item),
@@ -360,17 +375,13 @@ impl DocInvariants for RetailDeliveryHandover {
                     ));
                 }
             }
-            // saturate: a blank value reads as its default; the document invariants reject fields that
-            // must not be blank
-            if !r.qty.unwrap_or_default().is_positive() {
+            if !r.qty.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(table, i, f.qty),
                     msg("кількість має бути більшою за нуль"),
                 ));
             }
-            // saturate: a blank value reads as its default; the document invariants reject fields that
-            // must not be blank
-            if !r.price.unwrap_or_default().is_positive() {
+            if !r.price.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(table, i, f.price),
                     msg("ціна має бути більшою за нуль"),
@@ -383,13 +394,13 @@ impl DocInvariants for RetailDeliveryHandover {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailDeliveryHandoverType)
         .place(crate::model::MODULE, 85)
         // The goods move between the warehouses at cost.
         .moves_stock()
         .typed::<RetailDeliveryHandover>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants();
 }
 
@@ -398,13 +409,13 @@ pub(super) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
     m.print_form(print::retail_delivery_waybill::DeliveryWaybill);
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): the goods handed over
-/// to the buyer.
-impl engine::vat::supply::SupplyLines for RetailDeliveryHandover {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): the goods
+/// handed over to the buyer.
+impl module_sdk_ledger::vat::supply::SupplyLines for RetailDeliveryHandover {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
 }

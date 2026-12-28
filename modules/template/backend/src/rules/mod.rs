@@ -24,7 +24,7 @@ pub mod place_open_for_receipts;
 pub mod place_within_capacity;
 pub mod statement_matches_ledger;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::template_operation::TEMPLATE_OPERATION;
 

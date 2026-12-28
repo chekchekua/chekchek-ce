@@ -1,9 +1,9 @@
-//! The provider of [`engine::ports::ProfitTaxReturn`]: the lines of the profit tax return of a
-//! period ([`crate::reports::profit_tax_declaration::profit_tax_declaration`]) that the
+//! The provider of [`module_sdk_ledger::ports::ProfitTaxReturn`]: the lines of the profit tax
+//! return of a period ([`crate::reports::profit_tax_declaration::profit_tax_declaration`]) that the
 //! financial statements compare with the income statement (control X11 of their package).
 
-use engine::ports::{ProfitTaxReturn, ProfitTaxReturnLines};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{ProfitTaxReturn, ProfitTaxReturnLines};
+use module_sdk_ledger::prelude::*;
 
 use crate::reports::profit_tax_declaration::declaration_for;
 
@@ -14,7 +14,7 @@ impl ProfitTaxReturn for Return {
         &self,
         ctx: &ReadCtx<'_>,
         org: &Id,
-        period: kernel::TaxPeriod,
+        period: module_sdk_ledger::kernel::TaxPeriod,
     ) -> Result<ProfitTaxReturnLines> {
         let decl = declaration_for(ctx, org, period)?;
         let line = |code: &str| {

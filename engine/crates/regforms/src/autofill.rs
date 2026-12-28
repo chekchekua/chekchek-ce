@@ -19,6 +19,8 @@
 //! | Tag | Value |
 //! |---|---|
 //! | `FIRM_EDRPOU`, `FIRM_NAME`, `FIRM_KVED`, `FIRM_ZIP` | ЄДРПОУ, name, main КВЕД and ZIP from the card |
+//! | `FIRM_OBL` … `FIRM_KVART` | the parts of the address of the card ([`crate::stat_address`]) |
+//! | `ZIP_FACT`, `OBL_FACT` … `KVART_FACT` | the same address: the card has one |
 //! | `OBL`, `RAY` | oblast and district by КАТОТТГ (as `C_REG`, `C_RAJ`) |
 //! | `KATOTTG_FACT` | the 17 digits of КАТОТТГ without `UA` (приклад п. 15 формату) |
 //! | `RUK` | the director's «Власне ім'я ПРІЗВИЩЕ» |
@@ -149,12 +151,35 @@ pub fn apply(schema: &Schema, data: &mut FormData, req: &FillRequest, per_docume
     }
 }
 
+/// The cells of the parts of the address in the order of [`StatAddress::in_order`]: of the legal
+/// seat and of the place of activity (the card has one address, as `KATOTTG_FACT` has).
+///
+/// [`StatAddress::in_order`]: crate::stat_address::StatAddress::in_order
+const STAT_ADDRESS_TAGS: [[Tag<String>; 2]; 9] = [
+    [FIRM_OBL, OBL_FACT],
+    [FIRM_RAYON, RAYON_FACT],
+    [FIRM_TERGROM, TERGROM_FACT],
+    [FIRM_CITY, CITY_FACT],
+    [FIRM_RAYGOR, RAYGOR_FACT],
+    [FIRM_STREET, STREET_FACT],
+    [FIRM_DOM1, DOM1_FACT],
+    [FIRM_KORPUS, KORPUS_FACT],
+    [FIRM_KVART, KVART_FACT],
+];
+
 /// The standard fields of the body of a Derzhstat report (see the module docs).
 fn apply_stat(schema: &Schema, data: &mut FormData, t: &Taxpayer) {
     put(data, schema, FIRM_EDRPOU, t.tin.clone());
     put(data, schema, FIRM_NAME, t.name.clone());
     put(data, schema, FIRM_KVED, t.kved.clone());
     put(data, schema, FIRM_ZIP, t.zip.clone());
+    put(data, schema, ZIP_FACT, t.zip.clone());
+    let parts = t.stat_address.in_order();
+    for (tags, part) in STAT_ADDRESS_TAGS.iter().zip(parts) {
+        for tag in tags {
+            put(data, schema, *tag, part.to_string());
+        }
+    }
     if let Ok(ter) = derzhstat::territory(&t.katottg) {
         put(data, schema, OBL, ter.reg());
         put(data, schema, RAY, ter.raj());
@@ -352,8 +377,8 @@ pub fn card_issues(
                 issues.push(Issue::error(IssueSource::Data, code, message).at(&at));
                 covered.push(tag);
             } else if tag == HKBUH.name() && !t.accountant_name.is_empty() && fop == 0 {
-                // HKBUH is optional in XSD, but the return is signed by the chief accountant
-                // with РНОКПП (наказ МФУ № 21) when the card names one
+                // HKBUH is optional in XSD (a director may keep the books), but a return without the
+                // number of an official who signs it is not a return (ПКУ п. 48.3, 48.5.1, 48.7)
                 issues.push(
                     Issue {
                         source: IssueSource::Data,
@@ -362,7 +387,7 @@ pub fn card_issues(
                             engine::notice::Notice::new(
                                 crate::rules::RegformsNotice::AccountantRnokppMissing,
                                 format!(
-                                    "У картці організації вказано головного бухгалтера, але не заповнено {what}: форму {code} буде сформовано без нього (поле {tag})"
+                                    "У картці організації вказано головного бухгалтера, але не заповнено {what}: це обов'язковий реквізит підпису (п. 48.3 ПКУ), без нього форму {code} (поле {tag}) можуть не прийняти. Заповніть номер, а якщо окремого головного бухгалтера немає (облік веде керівник чи стороння фірма), приберіть його з картки"
                                 ),
                             )
                             .at(&at),

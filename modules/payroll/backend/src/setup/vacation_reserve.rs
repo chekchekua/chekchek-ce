@@ -7,10 +7,11 @@
 //! part is not written. «У т. ч. ЄСВ» has no default: blank is not 0, so the program does not guess
 //! the split for the accountant. A value above the balance is rejected as an error of the field.
 
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, TypedRow};
-use engine::{OpeningAccountOffer, SetupDraft, SetupState, SetupStep};
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, TypedRow};
+use module_sdk_ledger::{OpeningAccountOffer, SetupDraft, SetupState, SetupStep};
 use serde_json::{Map, Value, json};
 
 use crate::model::policy::PayrollPolicy;
@@ -52,7 +53,7 @@ impl SetupStep for VacationReserveOpening {
     fn opening_account_offer(&self) -> Option<OpeningAccountOffer> {
         let f = ReserveOpeningRow::F;
         Some(OpeningAccountOffer {
-            account: engine::acc::VACATION_PROVISION.code(),
+            account: module_sdk_ledger::acc::VACATION_PROVISION.code(),
             fields: vec![(f.esv.name(), f.esv.label())],
             policy_option: Some(format!(
                 "{}.{}",
@@ -69,7 +70,7 @@ impl SetupStep for VacationReserveOpening {
         path: &str,
     ) -> Result<Option<Vec<Map<String, Value>>>> {
         let f = ReserveOpeningRow::F;
-        let account = engine::acc::VACATION_PROVISION.code();
+        let account = module_sdk_ledger::acc::VACATION_PROVISION.code();
         if row.read(f.account)?.as_deref() != Some(account) {
             return Ok(None);
         }
@@ -93,8 +94,8 @@ impl SetupStep for VacationReserveOpening {
                 field,
                 format!(
                     "ЄСВ {} більший за залишок {}",
-                    kernel::format_amount_ua(esv),
-                    kernel::format_amount_ua(cr)
+                    module_sdk_ledger::kernel::format_amount_ua(esv),
+                    module_sdk_ledger::kernel::format_amount_ua(cr)
                 ),
             ));
         }
@@ -107,11 +108,7 @@ impl SetupStep for VacationReserveOpening {
             let mut r = Map::new();
             r.insert("account".into(), json!(account));
             r.insert("cr".into(), json!(amount));
-            let subs = engine::analytics::resolve::slots_of(
-                &chart,
-                account,
-                &reserve_side(ctx, part)?.pairs(),
-            );
+            let subs = resolve::slots_of(&chart, account, &reserve_side(ctx, part)?.pairs());
             for (i, id) in subs.iter().enumerate() {
                 if let Some(id) = id {
                     r.insert(format!("sub{}", i + 1), json!(id));
@@ -119,6 +116,7 @@ impl SetupStep for VacationReserveOpening {
             }
             rows.push(r);
         }
+
         Ok(Some(rows))
     }
 }

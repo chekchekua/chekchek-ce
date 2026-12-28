@@ -16,10 +16,14 @@
 //! report for 2026; stat.gov.ua, «Формати звітних документів 2027»): for 2026 there is only the
 //! report, and the package ends with 2025 (`valid_to`).
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use regforms::forms::{Int, S0400124};
-use regforms::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::document;
+use module_sdk_ledger::xml::forms::{Int, S0400124};
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::schemas;
+use module_sdk_ledger::xml::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
 
 use crate::model::norms::ENTERPRISE_SURVEY_DEADLINE;
 use crate::rules::notices::survey::SurveyNotice;
@@ -28,10 +32,15 @@ use crate::queries::survey::form::{FormValues, Node, Value as Cell, survey_value
 use crate::reports::enterprise_survey::{self, EnterpriseSurvey, inputs_of};
 
 /// The code of the form edition that the template is made for.
-const EDITION: &str = "96";
+pub(super) const EDITION: &str = "96";
+
+/// The tag of a cell of the sections 7–9: the line and the column by their numbers.
+pub(super) fn table_tag(line: &str, column: &str) -> String {
+    format!("A{line}_{column}")
+}
 
 /// The element of a section cell; `None` for a cell that the template has no element for.
-fn tag_of(section: usize, line: &str, column: &str) -> Option<String> {
+pub(super) fn tag_of(section: usize, line: &str, column: &str) -> Option<String> {
     let col: u32 = column.parse().ok()?;
     match section {
         4..=6 if col == 1 => Some(match line {
@@ -41,7 +50,7 @@ fn tag_of(section: usize, line: &str, column: &str) -> Option<String> {
             _ => format!("A{line}"),
         }),
         3 if line == "300" => Some(format!("A300_{}", if col <= 5 { col } else { col + 1 })),
-        7..=9 => Some(format!("A{line}_{col}")),
+        7..=9 => Some(table_tag(line, column)),
         _ => None,
     }
 }
@@ -58,11 +67,11 @@ fn number(v: &Cell) -> Option<Decimal> {
 /// The S0400124 values of the form, and the problems of the mapping as `(field, message)`.
 pub fn data_of(f: &FormValues, tin: &str) -> (FormData, Vec<String>) {
     // saturate: the XSD is compiled in; without it every tag is reported as unknown
-    let schema = regforms::schemas::schema("S0400124").ok();
+    let schema = schemas::schema("S0400124").ok();
     let known = |t: &str| {
         schema
             .as_ref()
-            .is_some_and(|s| regforms::document::has_body_tag(s, t))
+            .is_some_and(|s| document::has_body_tag(s, t))
     };
     let mut d = FormData::new("S0400124");
     let mut problems = Vec::new();
@@ -70,76 +79,16 @@ pub fn data_of(f: &FormValues, tin: &str) -> (FormData, Vec<String>) {
     d.put(S0400124::YY, Int::from(f.year));
     // sections[0] is the header of the respondent; then the sections 1–10 in order
     for (i, section) in f.sections.iter().enumerate().skip(1) {
-        let mut cells: Vec<&Node> = Vec::new();
-        collect(section, &mut cells);
         match i {
-            1 => {
-                for n in cells {
-                    let (Some(line), Some(v)) = (n.line.as_deref(), n.value.as_ref()) else {
-                        continue;
-                    };
-                    match (line, v) {
-                        ("100", Cell::Int(m)) => {
-                            d.put(S0400124::N1, Int::from(*m));
-                        }
-                        (_, Cell::Text(t)) if !t.is_empty() => {
-                            // «число.місяць»
-                            let mut it = t.split('.');
-                            if let (Some(day), Some(month)) = (it.next(), it.next()) {
-                                d.set(&format!("A{line}_1"), day.trim_start_matches('0'));
-                                d.set(&format!("A{line}_2"), month.trim_start_matches('0'));
-                            }
-                        }
-                        (_, Cell::Mark(true)) => {
-                            d.set(&format!("A{line}_1"), 1);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            2 => {
-                for n in cells {
-                    if let (Some(line), Some(Cell::YesNo(yes))) = (n.line.as_deref(), &n.value) {
-                        d.set(&format!("A{line}_{}", if *yes { 1 } else { 2 }), 1);
-                    }
-                }
-            }
+            1 => put_events(&mut d, section),
+            2 => put_abroad(&mut d, section),
             3 => {
-                // The lines by КВЕД: one ROWNUM per class in T1 and T2.
-                let mut row = 0;
-                for line in &section.children {
-                    let Some(code) = line.line.as_deref() else {
-                        continue;
-                    };
-                    if code == "300" {
-                        for c in &line.children {
-                            put(&mut d, &mut problems, &known, 3, c);
-                        }
-                        continue;
-                    }
-                    row += 1;
-                    d.cell("T1RXXXXG1S", row, code);
-                    d.cell("T1RXXXXG2S", row, line.label.as_str());
-                    d.cell("T2RXXXXG1S", row, code);
-                    for c in &line.children {
-                        let (Some(col), Some(v)) = (
-                            // saturate: a column that is not a number is not a column of the form
-                            c.column.as_deref().and_then(|x| x.parse::<u32>().ok()),
-                            c.value.as_ref().and_then(number),
-                        ) else {
-                            continue;
-                        };
-                        let tag = if col <= 5 {
-                            format!("T1RXXXXG{}", col + 2)
-                        } else {
-                            format!("T2RXXXXG{}", col - 4)
-                        };
-                        d.cell(&tag, row, v);
-                    }
+                for c in put_activities(&mut d, section) {
+                    put(&mut d, &mut problems, &known, 3, c);
                 }
             }
             4..=9 => {
-                for c in cells {
+                for c in cells_of(section) {
                     put(&mut d, &mut problems, &known, i, c);
                 }
             }
@@ -149,7 +98,84 @@ pub fn data_of(f: &FormValues, tin: &str) -> (FormData, Vec<String>) {
     (d, problems)
 }
 
+/// Section 1: the months of activity, the dates of the events and the marks.
+fn put_events(d: &mut FormData, section: &Node) {
+    for n in cells_of(section) {
+        let (Some(line), Some(v)) = (n.line.as_deref(), n.value.as_ref()) else {
+            continue;
+        };
+        match (line, v) {
+            ("100", Cell::Int(m)) => {
+                d.put(S0400124::N1, Int::from(*m));
+            }
+            (_, Cell::Text(t)) if !t.is_empty() => {
+                // «число.місяць»
+                let mut it = t.split('.');
+                if let (Some(day), Some(month)) = (it.next(), it.next()) {
+                    d.set(&format!("A{line}_1"), day.trim_start_matches('0'));
+                    d.set(&format!("A{line}_2"), month.trim_start_matches('0'));
+                }
+            }
+            (_, Cell::Mark(true)) => {
+                d.set(&format!("A{line}_1"), 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Section 2: «Так» or «Ні».
+fn put_abroad(d: &mut FormData, section: &Node) {
+    for n in cells_of(section) {
+        if let (Some(line), Some(Cell::YesNo(yes))) = (n.line.as_deref(), &n.value) {
+            d.set(&format!("A{line}_{}", if *yes { 1 } else { 2 }), 1);
+        }
+    }
+}
+
+/// Section 3: the lines by КВЕД, one ROWNUM per class in T1 and T2. Returns the cells of the total
+/// line 300, which have elements of their own.
+fn put_activities<'a>(d: &mut FormData, section: &'a Node) -> Vec<&'a Node> {
+    let mut total = Vec::new();
+    let mut row = 0;
+    for line in &section.children {
+        let Some(code) = line.line.as_deref() else {
+            continue;
+        };
+        if code == "300" {
+            total.extend(&line.children);
+            continue;
+        }
+        row += 1;
+        d.cell("T1RXXXXG1S", row, code);
+        d.cell("T1RXXXXG2S", row, line.label.as_str());
+        d.cell("T2RXXXXG1S", row, code);
+        for c in &line.children {
+            let (Some(col), Some(v)) = (
+                // saturate: a column that is not a number is not a column of the form
+                c.column.as_deref().and_then(|x| x.parse::<u32>().ok()),
+                c.value.as_ref().and_then(number),
+            ) else {
+                continue;
+            };
+            let tag = if col <= 5 {
+                format!("T1RXXXXG{}", col + 2)
+            } else {
+                format!("T2RXXXXG{}", col - 4)
+            };
+            d.cell(&tag, row, v);
+        }
+    }
+    total
+}
+
 /// The nodes with a line, a column and a value under `n`.
+fn cells_of(n: &Node) -> Vec<&Node> {
+    let mut out = Vec::new();
+    collect(n, &mut out);
+    out
+}
+
 fn collect<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     if n.line.is_some() && n.value.is_some() {
         out.push(n);
@@ -177,6 +203,9 @@ fn put(
         return;
     }
     match tag_of(section, line, col) {
+        // The books do not tell the cell from the others: a zero would say that there is nothing.
+        Some(t) if v.is_zero() && super::survey_cells::is_open(section, line, col) && known(&t) => {
+        }
         Some(t) if known(&t) => {
             d.set(&t, v);
         }
@@ -199,9 +228,9 @@ pub fn s0400124_package() -> FormPackage {
         FormPackage::new("S0400124")
             .title("№ 1-підприємництво (річна) «Структурне обстеження підприємства»")
             .norm("наказ Держстату від 20.06.2025 № 96 (звіт за 2025 рік); за 2026 рік — бланк наказу № 202, його електронного шаблону Держстат ще не опублікував: лише звіт «1-підприємництво» з кодами рядків; не пізніше 28 лютого")
-            .from_year_start(&[TaxPeriodKind::Year], regforms::PreStart::Warn /* the turnovers of the year are of the books only */)
-            .valid_from(kernel::period!(2025, 12))
-            .valid_to(kernel::period!(2025, 12))
+            .from_year_start(&[TaxPeriodKind::Year], PreStart::Warn /* the turnovers of the year are of the books only */)
+            .valid_from(module_sdk_ledger::kernel::period!(2025, 12))
+            .valid_to(module_sdk_ledger::kernel::period!(2025, 12))
             // «не пізніше 28 лютого» року після звітного — норма бланка
             .deadline(
                 &[TaxPeriodKind::Year],
@@ -260,8 +289,8 @@ pub fn fill_s0400124(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 
 /// Registers S0400124.
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(
-        super::filed_by_legal_entities(s0400124_package()),
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
+        super::filed_by_legal_entities(super::survey_cells::with_cells(s0400124_package())),
         fill_s0400124,
     ));
 }

@@ -162,6 +162,7 @@ sealed class Target {
         entity: f.optString('entity'),
         entityId: f.optString('entityId'),
       ),
+      TargetKind.service => ServiceTarget(f.string('code')),
     };
     f.checkNoOthers();
     return target;
@@ -544,4 +545,17 @@ final class AuditJournalTarget extends Target {
     'entity': ?entity,
     'entityId': ?entityId,
   };
+}
+
+/// The card of the connected service [code] («Під'єднані сервіси»).
+final class ServiceTarget extends Target {
+  const ServiceTarget(this.code);
+
+  final String code;
+
+  @override
+  TargetKind get kind => TargetKind.service;
+
+  @override
+  JsonMap get _fields => {'code': code};
 }

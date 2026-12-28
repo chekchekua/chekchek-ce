@@ -1,8 +1,8 @@
 //! Operations (види операцій) of money documents.
 
-use engine::core_catalogs::{CashFlowActivity, INSURANCE_GROUP, TaxRoot};
-use engine::meta::PartyRole;
-use engine::settlements::Side;
+use module_sdk_ledger::core_catalogs::{CashFlowActivity, INSURANCE_GROUP, TaxRoot};
+use module_sdk_ledger::meta::PartyRole;
+use module_sdk_ledger::settlements::Side;
 
 /// Direction of money relative to the holder (`IN` / `OUT` in the results of the methods).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
@@ -73,9 +73,10 @@ pub enum Op {
 
 impl Op {
     /// The operation under a financial contract that the finance module's port settles
-    /// (`engine::ports::FinanceOperation`, direction included); `None` if this is not one of them.
-    pub fn finance_operation(self) -> Option<engine::ports::FinanceOperation> {
-        use engine::ports::FinanceOperation as F;
+    /// (`module_sdk_ledger::ports::FinanceOperation`, direction included); `None` if this is not
+    /// one of them.
+    pub fn finance_operation(self) -> Option<module_sdk_ledger::ports::FinanceOperation> {
+        use module_sdk_ledger::ports::FinanceOperation as F;
         Some(match self {
             Op::Loan => F::Loan,
             Op::LoanRepayment => F::LoanRepayment,
@@ -109,10 +110,56 @@ impl Op {
         })
     }
 
+    /// The operation of a money document for an operation of the port.
+    pub fn of_finance(op: module_sdk_ledger::ports::FinanceOperation) -> Option<Op> {
+        Op::ALL
+            .iter()
+            .copied()
+            .find(|o| o.finance_operation() == Some(op))
+    }
+
+    /// The payment that gives back the money of this receipt: it settles the account that the
+    /// receipt moved. A receipt that no operation of a payment mirrors (a rent of a lessor,
+    /// interest, an acquirer's reimbursement) is given back by «Інше списання», for which the
+    /// accountant names the account. It is not asked of a payment.
+    pub fn returned_by(self) -> Op {
+        match self {
+            Op::CustomerPayment => Op::CustomerRefund,
+            Op::SupplierRefund => Op::SupplierPayment,
+            Op::Loan => Op::LoanRepayment,
+            Op::CashDeposit => Op::CashWithdrawal,
+            Op::AccountableReturn => Op::AccountableIssue,
+            Op::LoanCollection => Op::LoanIssue,
+            Op::DepositReturn => Op::DepositPlacement,
+            Op::OtherIncome
+            | Op::InterestReceived
+            | Op::LeaseReceipt
+            | Op::AcquiringSettlement
+            | Op::BankWithdrawal
+            | Op::SupplierPayment
+            | Op::CustomerRefund
+            | Op::TaxPayment
+            | Op::SalaryPayment
+            | Op::BankFee
+            | Op::VatAccountTopup
+            | Op::OwnTransfer
+            | Op::AccountableIssue
+            | Op::LoanRepayment
+            | Op::CashWithdrawal
+            | Op::BankDeposit
+            | Op::LoanFee
+            | Op::LoanIssue
+            | Op::LeasePayment
+            | Op::DepositPlacement
+            | Op::DividendPayment
+            | Op::OtherExpense => Op::OtherExpense,
+        }
+    }
+
     /// Code stored in `header.operation`.
     pub fn code(self) -> &'static str {
         match self {
-            Op::CustomerPayment => engine::cash::OP_CUSTOMER_PAYMENT,
+            Op::CustomerPayment => module_sdk_ledger::cash::OP_CUSTOMER_PAYMENT,
             Op::SupplierRefund => "SUPPLIER_REFUND",
             Op::Loan => "LOAN",
             Op::CashDeposit => "CASH_DEPOSIT",
@@ -122,7 +169,7 @@ impl Op {
             Op::OtherIncome | Op::OtherExpense => "OTHER",
             Op::SupplierPayment => "SUPPLIER_PAYMENT",
             Op::CustomerRefund => "CUSTOMER_REFUND",
-            Op::TaxPayment => engine::cash::OP_TAX_PAYMENT,
+            Op::TaxPayment => module_sdk_ledger::cash::OP_TAX_PAYMENT,
             Op::SalaryPayment => "SALARY_PAYMENT",
             Op::BankFee => "BANK_FEE",
             Op::VatAccountTopup => "VAT_ACCOUNT_TOPUP",
@@ -255,7 +302,7 @@ impl Op {
     }
 
     /// Operations under financial contracts that only the finance module posts
-    /// (the port `engine::ports::DebtSettlement`).
+    /// (the port `module_sdk_ledger::ports::DebtSettlement`).
     pub fn is_financial(self) -> bool {
         matches!(
             self,
@@ -280,11 +327,11 @@ impl Op {
     /// accept the customer-side kinds («З покупцем», «Інший» and module kinds such as «З
     /// комісіонером»), supplier operations accept the supplier-side ones, and other operations do
     /// not restrict the kind. `build` completes the lists from the registry of contract kinds
-    /// (`engine::settlements::CUSTOMER_SIDE`).
+    /// (`module_sdk_ledger::settlements::CUSTOMER_SIDE`).
     pub fn contract_kinds(self) -> Option<&'static [&'static str]> {
         match self.side()? {
-            Side::Customer => Some(engine::core_catalogs::CUSTOMER_SIDE),
-            Side::Supplier => Some(engine::core_catalogs::SUPPLIER_SIDE),
+            Side::Customer => Some(module_sdk_ledger::core_catalogs::CUSTOMER_SIDE),
+            Side::Supplier => Some(module_sdk_ledger::core_catalogs::SUPPLIER_SIDE),
         }
     }
 
@@ -580,7 +627,7 @@ impl Op {
     /// the operation code. The sign of the movement is the direction of the operation
     /// ([`Op::direction`]).
     pub const fn nature(self) -> OpNature {
-        use engine::cash::MoneyNature as N;
+        use module_sdk_ledger::cash::MoneyNature as N;
         OpNature::Of(match self {
             Op::CustomerPayment | Op::CustomerRefund => N::Sale,
             Op::SupplierPayment | Op::SupplierRefund => N::Purchase,
@@ -619,10 +666,10 @@ impl Op {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpNature {
     /// The operation alone determines it.
-    Of(engine::cash::MoneyNature),
+    Of(module_sdk_ledger::cash::MoneyNature),
     /// «Інше надходження» / «Інше списання»: the role of the corresponding account determines it
-    /// ([`engine::cash::MoneyNature::of_counter_account`]; an account without a role gives
-    /// «Потребує класифікації»).
+    /// ([`module_sdk_ledger::cash::MoneyNature::of_counter_account`]; an account without a role
+    /// gives «Потребує класифікації»).
     ByCorrAccount,
 }
 
@@ -648,7 +695,7 @@ pub fn contract_cash_flow(op: Op, activity: CashFlowActivity) -> Option<&'static
 
 /// The cash-flow item of a tax payment, chosen by the tax's settlement account: ЄСВ (65x) is a
 /// payment of social contributions (line 3110), the rest are taxes (3115). The groups and
-/// sub-accounts of the kinds of payment are those of the core (`engine::core_catalogs`).
+/// sub-accounts of the kinds of payment are those of the core (`module_sdk_ledger::core_catalogs`).
 pub fn tax_cash_flow(account: &str) -> &'static str {
     if account.starts_with(INSURANCE_GROUP) {
         "social_contributions"
@@ -765,7 +812,7 @@ mod tests {
     /// income (ПКУ пп. 1 п. 292.1); interest is passive income.
     #[test]
     fn the_nature_of_the_operations_that_are_no_income() {
-        use engine::cash::MoneyNature as N;
+        use module_sdk_ledger::cash::MoneyNature as N;
         for op in [
             Op::OwnTransfer,
             Op::VatAccountTopup,

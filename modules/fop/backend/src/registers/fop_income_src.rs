@@ -1,10 +1,11 @@
 //! Primary register `fop.income_src` «Записи книги обліку доходів (вручну)»: the records of the
-//! document «Запис книги обліку доходів» and of the calculator `fop.commission_income` (the income
-//! from a commission agent that no money shows) the calculator `fop.income` reads.
+//! document «Запис книги обліку доходів» and of the calculators `fop.commission_income` (the income
+//! from a commission agent that no money shows), `fop.agent_money` and `fop.tax_transition` the
+//! calculator `fop.income` reads.
 
-use engine::kinds::{Counterparty, Kved};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
+use module_sdk_ledger::kinds::{Counterparty, Kved};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
 
 use super::fop_income::IncomeKind;
 

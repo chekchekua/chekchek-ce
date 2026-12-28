@@ -4,20 +4,20 @@
 //! [`DismissalBasis`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::links::Executes;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Link, Ref};
-use kernel::Exact;
-use kernel::{Days, FractionalDays};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::{Days, FractionalDays};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Link, Ref, TypedRow};
 
 use super::Dismissal;
 use crate::hr::documents::common::{PersonFields, STATUS_PARAM};
 use crate::hr::documents::disciplinary_action::DisciplinaryAction;
 use crate::hr::model::choice::works_on;
 
-engine::typed_document!(Dismissal => header = DismissalHeader);
+module_sdk_ledger::typed_document!(Dismissal => header = DismissalHeader);
 
 /// The basis of a dismissal (КЗпП; Закон № 2136-IX) for the order П-4 and Д5: one value for every
 /// point of the law. The date from which a basis exists is the norm
@@ -191,6 +191,21 @@ pub enum DismissalBasis {
     Other,
 }
 
+impl DismissalHeader {
+    /// Whether the vacation pay of the days granted in advance is reversed: there are such days and
+    /// neither the article nor the accountant keeps them with the employee (п. 2 ч. 2 ст. 127 КЗпП).
+    pub fn reverses_advance_vacation(header: &Row) -> Result<bool> {
+        let f = Self::F;
+        Ok(header
+            .read(f.advance_vacation_days)?
+            .is_some_and(|days| days.is_positive())
+            && header.read(f.no_advance_storno)? != Some(true)
+            && !header
+                .read(f.basis_code)?
+                .is_some_and(DismissalBasis::keeps_advance_vacation))
+    }
+}
+
 impl DismissalBasis {
     /// Whether, on this basis, no deduction is made for the vacation days granted in advance: п. 2
     /// ч. 2 ст. 127 КЗпП («крім випадків звільнення з підстав, зазначених у пунктах 3, 5, 6 статті
@@ -293,6 +308,14 @@ pub struct DismissalHeader {
         facet = "Підстава"
     )]
     pub reason: Option<String>,
+    #[field(
+        label = "Документ-підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ, на підставі якого видано наказ: заява, службова записка, угода сторін. Друкується в рядку «Підстава» наказу; коментар документа в наказ не потрапляє",
+        facet = "Підстава"
+    )]
+    pub basis_doc: Option<String>,
     // Інструкція зі статистики кількості працівників № 286, п. 5.4, 5.7.2: звільнені за власним
     // бажанням з поважних причин не входять у плинність кадрів
     #[field(
@@ -329,6 +352,23 @@ pub struct DismissalHeader {
         facet = "Підстава"
     )]
     pub disciplinary_action: Option<Link<Executes, DisciplinaryAction>>,
+    /// The order accrues the pay for the days of its month up to the last working day
+    /// (`crate::payroll::final_month`): ст. 116 КЗпП, all the sums due are paid on the day of the
+    /// dismissal. A new order has the mark; an order stored without the key leaves these days to
+    /// the payroll of the month, as it did.
+    #[field(
+        label = "Нарахувати зарплату за дні місяця звільнення",
+        hint = "Документ нарахує зарплату за відпрацьовані дні місяця до дня звільнення включно, індексацію, доплати й премії за наказами: усі суми виплачуються в день звільнення (ст. 116 КЗпП). Зарплата за місяць цих днів удруге не нараховує, вона додає ЄСВ і податкову соціальну пільгу. Зніміть позначку, якщо ці дні нарахує зарплата за місяць",
+        facet = "Зарплата місяця звільнення"
+    )]
+    pub accrue_salary: bool,
+    #[field(
+        label = "Зарплата за місяць звільнення",
+        read_only,
+        hint = "Рахується: зарплата за відпрацьовані дні, індексація, доплати й премії місяця мінус нараховане за першу половину місяця",
+        facet = "Зарплата місяця звільнення"
+    )]
+    pub month_pay: Option<Amount>,
     #[field(
         label = "Невикористані дні відпустки",
         hint = "Календарні дні, за які нараховується компенсація. Заповнюється залишком «Невикористані дні за залишком»; можна змінити",
@@ -468,7 +508,7 @@ pub struct DismissalHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_bases_their_codes() {
@@ -479,8 +519,11 @@ mod tests {
                 "dismissalDate",
                 "basisCode",
                 "reason",
+                "basisDoc",
                 "goodReason",
                 "disciplinaryAction",
+                "accrueSalary",
+                "monthPay",
                 "unusedVacationDays",
                 "unusedVacationDaysProposed",
                 "advanceVacationDays",

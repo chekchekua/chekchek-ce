@@ -1,14 +1,14 @@
 //! The catalog items that the module seeds: the expense items its documents use by default, and the
 //! payee details of the taxes paid to a Treasury account in м. Київ opened for the city as a whole
 //! (the military levy and the VAT) and of the ЄСВ of an employer (the city account of ГУ ДПС у м.
-//! Києві; `engine::accounting::cash::treasury`).
+//! Києві; `module_sdk_ledger::cash::treasury`).
 
-use engine::acc;
-use engine::accounting::cash::treasury;
-use engine::accounting::catalogs::{ExpenseItemData, ExpenseKind, TaxData, TaxDataDraft};
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::cash::treasury;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, TaxData, TaxDataDraft};
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, TypedRow};
 
 use crate::documents::currency_sale::COST_ITEM;
 use crate::documents::money_common::ACQUIRING_FEE_ITEM;
@@ -31,7 +31,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
 /// (Інструкція № 291; the account of an item is only a hint, as the entry takes the account from
 /// the policy option `cash.currencyPurchaseLossAccount`).
 fn seed_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         CURRENCY_PURCHASE_ITEM,
@@ -44,7 +44,7 @@ fn seed_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
 /// The expense item of the negative difference of a sale of currency (Дт 942) used by «Продаж
 /// валюти»: the book value of the currency sold is no expense (НП(С)БО 16 п. 9.6).
 fn seed_currency_sale_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         COST_ITEM,
@@ -57,7 +57,7 @@ fn seed_currency_sale_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
 /// Seeds the expense item of the acquiring commission («Комісія за еквайринг» → 92, administrative
 /// expenses, П(С)БО 16 п. 18), unless mod-retail seeded it first.
 fn seed_acquiring_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         ACQUIRING_FEE_ITEM,
@@ -68,13 +68,13 @@ fn seed_acquiring_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
 }
 
 /// The card of an expense item: its account and kind (in this order).
-fn item_data(account: engine::typed::Account, kind: ExpenseKind) -> Value {
+fn item_data(account: module_sdk_ledger::typed::Account, kind: ExpenseKind) -> Value {
     let f = ExpenseItemData::F;
     Body::new().set(f.account, account).set(f.kind, kind).into()
 }
 
 /// The taxes paid to a Treasury account in м. Київ opened for the city as a whole
-/// (`engine::accounting::cash::treasury`), as (code of the item, its code of the budget
+/// (`module_sdk_ledger::cash::treasury`), as (code of the item, its code of the budget
 /// classification, code of the table row that holds its account). They are the military levy of tax
 /// agents (the core), of a FOP and of a legal entity on the single tax (`mod-fop`, which seeds its
 /// own items after this module, fills them itself in a new database), the VAT (14060100) and the
@@ -90,8 +90,8 @@ const KYIV_CITY_TAXES: &[(&str, &str, &str)] = &[
     ("military_levy_fop_general", "11011000", "11011001"),
     (
         "vat",
-        engine::accounting::catalogs::VAT_BUDGET_CODE,
-        engine::accounting::catalogs::VAT_BUDGET_CODE,
+        module_sdk_ledger::core_catalogs::VAT_BUDGET_CODE,
+        module_sdk_ledger::core_catalogs::VAT_BUDGET_CODE,
     ),
     // The ЄСВ of an employer: the account of ГУ ДПС у м. Києві for the whole city (symbol 201).
     ("esv", "71040000", "71040000"),
@@ -104,7 +104,7 @@ pub const TAX_PAYEES_REVISION: &str = "3";
 
 /// Fills the payee details of the basic taxes (`cash.tax_payees`): each tax of [`KYIV_CITY_TAXES`]
 /// without a payee gets the account of the city in use today
-/// (`engine::accounting::cash::treasury`), while a payment takes the account of its own date. What
+/// (`module_sdk_ledger::cash::treasury`), while a payment takes the account of its own date. What
 /// the accountant entered is kept.
 ///
 /// A database whose organizations are all outside м. Київ (by their КАТОТТГ codes; a run of a new
@@ -114,7 +114,8 @@ pub const TAX_PAYEES_REVISION: &str = "3";
 ///
 /// Without the set of accounts (the reference data pack is not loaded) no payee is filled, as for a
 /// district tax. The seeder runs again when the set first reaches the database
-/// (`engine::app::Seed::reading`). A card with any of the three details counts as the accountant's.
+/// (`module_sdk_ledger::app::Seed::reading`). A card with any of the three details counts as the
+/// accountant's.
 pub fn seed_tax_payees(ctx: &mut WriteCtx<'_>) -> Result<()> {
     let orgs = ctx.organizations()?;
     let mut all_outside = !orgs.is_empty();

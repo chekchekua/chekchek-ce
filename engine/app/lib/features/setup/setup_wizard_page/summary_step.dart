@@ -152,6 +152,26 @@ extension _SummaryStep on _SetupWizardPageState {
             key: const Key('setup-entries'),
             semanticsId: 'setup-entries',
           ),
+        // What the reports of the year take for the months before the start: a
+        // wrong side of a turnover is seen in the result.
+        if (preview?.preStart case final turnovers?) ...[
+          const SizedBox(height: 16),
+          SectionTitle('Обороти з 1 січня по ${Fmt.date(d.balancesDate)}'),
+          const SizedBox(height: 8),
+          KeyValueList(
+            key: const Key('setup-pre-start'),
+            semanticsId: 'setup-pre-start',
+            items: [
+              KeyValue('Доходи', Fmt.amount(turnovers.income), id: 'income'),
+              KeyValue(
+                'Витрати',
+                Fmt.amount(turnovers.expenses),
+                id: 'expenses',
+              ),
+              KeyValue('Результат', Fmt.amount(turnovers.result), id: 'result'),
+            ],
+          ),
+        ],
         if (preview != null && preview.warnings.isNotEmpty) ...[
           const SizedBox(height: 8),
           withSemanticsId(
@@ -167,7 +187,7 @@ extension _SummaryStep on _SetupWizardPageState {
         Text(
           'Після «Створити» однією дією буде створено: організацію, '
           'облікову політику з дати початку, банківські рахунки, «Основну '
-          'касу»${d.flag('profile.hasInventory') ? ', «Основний склад»' : ''}, '
+          'касу»${d.flag('profile.hasInventory') ? ', «Основний склад» (якщо залишки не називають інших складів)' : ''}, '
           'субрахунки, проведений документ залишків і дату заборони змін (якщо '
           'вибрано). Якщо щось не вдасться, не буде створено нічого.',
           style: theme.textTheme.bodySmall,

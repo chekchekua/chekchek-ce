@@ -4,22 +4,27 @@
 //! [article, division, product] Кт 23 [article, division, —]), keeping the article.
 
 use crate::rules::notices::ProductionNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 use std::collections::BTreeMap;
 
-use engine::kinds::{Division as DivisionKind, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::Kind;
-use kernel::Exact;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Division as DivisionKind, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
+use super::actual_cost::ByArticle;
+use super::cost_objects::ObjectCosts;
+use super::materials_at_plan::MaterialsAtPlan;
+use super::rows23::{Credits, credit23_by_rows};
 use crate::closing::production_defects::excess_account;
 use crate::closing::{Articles, link_card_23, money};
 use crate::documents::allocation_base_input::BasePurpose;
 use crate::domain::calc::{Sub, shares};
 use crate::model::articles::{Attrs, CostArticle};
 use crate::model::divisions::{DirectBase, DivisionSettings};
+use crate::queries::beyond_basic::part_of_pool;
 use crate::queries::month_data::MonthData;
-use engine::acc;
+use module_sdk_ledger::acc;
 
 /// The in-memory ledger of one division while the step works on it.
 pub(super) struct Division<'a> {
@@ -30,6 +35,12 @@ pub(super) struct Division<'a> {
     pub(super) bal: BTreeMap<(Sub, Sub), Amount>,
     /// The month's debit turnover by (product, article), including this step's allocations.
     pub(super) debit: BTreeMap<(Sub, Sub), Amount>,
+    /// The wages in `debit` beyond the basic wage.
+    beyond_basic: BTreeMap<(Sub, Sub), Amount>,
+    /// The losses within the norms on 24 put into the costs of the products before the write-off of 24.
+    pub(super) assumed: BTreeMap<Sub, Amount>,
+    /// The materials of the WIP at the planned and at the actual price.
+    pub(super) at_plan: MaterialsAtPlan,
     pub(super) chart: Option<Chart>,
 }
 
@@ -47,12 +58,19 @@ impl<'a> Division<'a> {
                 *debit.entry((p.clone(), e.clone())).or_default() += *a;
             }
         }
+        let beyond_basic = (data.beyond_basic.by_key())
+            .filter(|((div, _, _), _)| div == d)
+            .map(|((_, p, e), a)| ((p.clone(), e.clone()), a))
+            .collect();
         Division {
             data,
             d,
             s,
             bal,
             debit,
+            beyond_basic,
+            assumed: BTreeMap::new(),
+            at_plan: MaterialsAtPlan::default(),
             chart: None,
         }
     }
@@ -102,11 +120,24 @@ impl<'a> Division<'a> {
         ctx: &ReadCtx<'_>,
         articles: &Articles,
         attrs: &mut Attrs<'_, '_>,
+        objects: &mut ObjectCosts,
         out: &mut StepOutcome,
     ) -> Result<()> {
-        self.step_a(ctx, attrs, out)?;
+        objects.assign_to_only_object(self.data, self.d)?;
+        objects.settle_credits(self.data, self.d)?;
+
+        let development = objects.hold_development(self.data, self.d);
+        let allocated_from = out.movements.gl.len();
+        self.step_a(ctx, attrs, &development, out)?;
+        self.served_by_final_base(ctx, articles, attrs, out)?;
         self.step_b(ctx, articles, attrs, out)?;
-        self.step_c(ctx, articles, attrs, out)
+
+        let allocated = out.movements.gl.split_off(allocated_from);
+        let by_rows = credit23_by_rows(self.data, objects, Credits::WithoutProduct, allocated)?;
+        let placed = objects.place(self.data, attrs, by_rows)?;
+        out.movements.gl.extend(placed);
+
+        self.step_c(ctx, articles, attrs, objects, out)
     }
 
     /// The materials marked «понад норму» in the requisitions leave the costs of their product
@@ -116,10 +147,11 @@ impl<'a> Division<'a> {
     pub(super) fn above_norm_to_sales(
         &mut self,
         ctx: &ReadCtx<'_>,
+        objects: &mut ObjectCosts,
         out: &mut StepOutcome,
     ) -> Result<()> {
         let data = self.data;
-        for ((division, product, article), amount) in &data.above_norm {
+        for ((division, product, article), side, amount) in data.above_norm() {
             if division != self.d {
                 continue;
             }
@@ -132,7 +164,7 @@ impl<'a> Division<'a> {
             let mut entry = GlEntry::between(
                 excess_account(data, self.s),
                 acc::PRODUCTION.account(),
-                *amount,
+                amount,
             )
             .cr_by_kind(
                 &chart,
@@ -144,8 +176,14 @@ impl<'a> Division<'a> {
             if let Some(p) = product {
                 entry = entry.dr_subs([p.clone()]);
             }
+            // The costs of a cost object stay its costs on both sides.
+            if let Some(side) = side {
+                let debit = side.with_sub(entry.dr_sub.clone());
+                entry = entry.dr_carried(&debit).cr_carried(side);
+                objects.credit(data, &entry);
+            }
             out.movements.entry(entry);
-            self.move23(product, article, -*amount, true);
+            self.move23(product, article, -amount, true);
         }
         Ok(())
     }
@@ -166,11 +204,34 @@ impl<'a> Division<'a> {
         Ok(sum)
     }
 
+    /// The basic wage of a product (Інструкція зі статистики заробітної плати № 5 п. 2.1), its part of
+    /// the wages without a product included: the base «Основна заробітна плата».
+    pub(super) fn basic_wage_of(&self, product: &str, attrs: &mut Attrs<'_, '_>) -> Result<Exact> {
+        let is_wage = |article| article == CostArticle::Wages;
+        let mut wage = self.debit_of(product, attrs, is_wage)?;
+        for ((p, article), beyond) in &self.beyond_basic {
+            if p.as_deref() == Some(product) && is_wage(attrs.of(article.as_deref())?.cost_article)
+            {
+                wage -= beyond.exact();
+            }
+        }
+        Ok(wage)
+    }
+
     /// The products that receive a cost without a product: the month's output, otherwise the
-    /// products with costs in the month.
+    /// products with costs in the month. The works in progress of a cost object (a contract, an
+    /// order) take their part beside the output: the overhead goes «на кожен об'єкт витрат» by the
+    /// base (НП(С)БО 16 п. 16).
     pub(super) fn recipients(&self) -> Vec<String> {
-        let out = self.data.output_products(self.d);
+        let mut out = self.data.output_products(self.d);
         if !out.is_empty() {
+            let by_objects = self.data.products_by_objects(self.d);
+            out.extend(
+                by_objects
+                    .into_iter()
+                    .filter(|p| !out.contains(p))
+                    .collect::<Vec<_>>(),
+            );
             return out;
         }
         let mut v: Vec<String> = Vec::new();
@@ -185,17 +246,24 @@ impl<'a> Division<'a> {
         v
     }
 
-    fn step_a(
+    pub(super) fn step_a(
         &mut self,
         ctx: &ReadCtx<'_>,
         attrs: &mut Attrs<'_, '_>,
+        development: &ByArticle,
         out: &mut StepOutcome,
     ) -> Result<()> {
+        // The costs of a development become an asset: the products take none of them.
+        let left_of = |article: &Sub, amount: Amount| {
+            let kept: Amount = development.get(article).copied().into_iter().sum();
+            amount - kept
+        };
         let unassigned: Vec<(Sub, Amount)> = self
             .bal
             .iter()
-            .filter(|((p, _), a)| p.is_none() && !a.is_zero())
-            .map(|((_, e), a)| (e.clone(), *a))
+            .filter(|((p, _), _)| p.is_none())
+            .map(|((_, e), a)| (e.clone(), left_of(e, *a)))
+            .filter(|(_, a)| !a.is_zero())
             .collect();
         if unassigned.is_empty() {
             return Ok(());
@@ -220,7 +288,7 @@ impl<'a> Division<'a> {
                         "{}: прямі витрати без продукту {} залишено в незавершеному виробництві",
                         self.name(),
                         money(total)
-                    )).cause("У місяці немає випуску і витрат на конкретні продукти, тож немає бази розподілу").link(link_card_23(&self.data.org, self.data.period, self.d))),
+                    )).cause("У місяці немає випуску і витрат на конкретні продукти, тож немає бази розподілу").link(link_card_23(&self.data.org, self.data.period, self.d)?)),
             );
             return Ok(());
         }
@@ -236,6 +304,8 @@ impl<'a> Division<'a> {
             let Some(parts) = shares(amount, &weights)? else {
                 continue;
             };
+            let pool = (None, article.clone());
+            let beyond_pool = self.beyond_basic.get(&pool).copied();
             for (p, share) in recipients.iter().zip(parts) {
                 if share.is_zero() {
                     continue;
@@ -260,6 +330,10 @@ impl<'a> Division<'a> {
                 );
                 self.move23(&product, &article, share, true);
                 self.move23(&None, &article, -share, false);
+                if let Some(beyond_pool) = beyond_pool {
+                    let of_product = self.beyond_basic.entry((product, article.clone()));
+                    *of_product.or_default() += part_of_pool(beyond_pool, share, amount);
+                }
             }
         }
         Ok(())

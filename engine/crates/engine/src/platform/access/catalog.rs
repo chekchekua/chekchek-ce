@@ -34,10 +34,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::app::{App, AppBuilder};
-use crate::meta::{FieldKind, FieldMeta, RefKind};
+use crate::meta::{CatalogTypeMeta, DocumentTypeMeta, FieldKind, FieldMeta, RefKind, ReportMeta};
 use crate::platform::app::{BuildView, Contribution};
 use crate::platform::declare::{self, Finding};
-use crate::platform::meta::sections::{ItemKind, Section};
+use crate::platform::meta::sections::{ItemKind, ProcessorMeta, Section};
 use crate::platform::print::PrintTarget;
 
 use super::closure::Bits;
@@ -582,53 +582,11 @@ impl<'a> Builder<'a> {
     /// objects of the platform kinds.
     fn objects_of_registries(&mut self) -> Vec<Object> {
         let b = self.b;
-        let mut out = Vec::new();
-        for e in b.documents.values() {
-            let m = &e.meta;
-            let actions: Vec<DocAction> = DocAction::ALL
-                .into_iter()
-                .filter(|a| match a {
-                    DocAction::Read => true,
-                    DocAction::Print => m.printable,
-                    // A system type is made by the program: reading and printing only.
-                    DocAction::Post | DocAction::Unpost => !m.system && m.postable,
-                    DocAction::Create | DocAction::Edit | DocAction::MarkDeletion => !m.system,
-                })
-                .collect();
-            let mut implies: Vec<(&'static str, PermCode)> = Vec::new();
-            for a in &actions {
-                let to = match a {
-                    DocAction::Read => None,
-                    DocAction::Post => Some(DocAction::Edit),
-                    DocAction::Create
-                    | DocAction::Edit
-                    | DocAction::Unpost
-                    | DocAction::MarkDeletion
-                    | DocAction::Print => Some(DocAction::Read),
-                };
-                if let Some(to) = to.filter(|t| actions.contains(t)) {
-                    implies.push((a.code(), PermCode::document(&m.code, to)));
-                }
-            }
-            for c in catalog_refs(
-                m.fields
-                    .iter()
-                    .chain(m.tables.iter().flat_map(|t| &t.fields)),
-            ) {
-                implies.push(("READ", PermCode::catalog(&c, CatAction::Choose)));
-            }
-            out.push(Object {
-                kind: "document".into(),
-                code: m.code.clone(),
-                label: m.label.clone(),
-                module: m.module.clone(),
-                actions: actions
-                    .into_iter()
-                    .map(|a| (a.code(), a.label(), a.level()))
-                    .collect(),
-                implies,
-            });
-        }
+        let mut out: Vec<Object> = b
+            .documents
+            .values()
+            .map(|e| document_object(&e.meta))
+            .collect();
         let printed_catalogs: HashSet<&str> = b
             .print_forms
             .values()
@@ -641,64 +599,17 @@ impl<'a> Builder<'a> {
                 | PrintTarget::AnyReport => None,
             })
             .collect();
-        for e in b.catalogs.values() {
-            let m = &e.meta;
-            let actions: Vec<CatAction> = CatAction::ALL
-                .into_iter()
-                .filter(|a| *a != CatAction::Print || printed_catalogs.contains(m.code.as_str()))
-                .collect();
-            let mut implies: Vec<(&'static str, PermCode)> = Vec::new();
-            for a in &actions {
-                let to = match a {
-                    CatAction::Choose => None,
-                    CatAction::Read => Some(CatAction::Choose),
-                    CatAction::Create
-                    | CatAction::Edit
-                    | CatAction::MarkDeletion
-                    | CatAction::Print => Some(CatAction::Read),
-                };
-                if let Some(to) = to {
-                    implies.push((a.code(), PermCode::catalog(&m.code, to)));
-                }
-            }
-            for c in catalog_refs(
-                m.fields
-                    .iter()
-                    .chain(m.tables.iter().flat_map(|t| &t.fields)),
-            ) {
-                if c != m.code {
-                    implies.push(("READ", PermCode::catalog(&c, CatAction::Choose)));
-                }
-            }
-            out.push(Object {
-                kind: "catalog".into(),
-                code: m.code.clone(),
-                label: m.label.clone(),
-                module: m.module.clone(),
-                actions: actions
-                    .into_iter()
-                    .map(|a| (a.code(), a.label(), a.level()))
-                    .collect(),
-                implies,
-            });
-        }
-        for e in b.reports.values() {
-            let m = &e.meta;
-            if m.drill_only {
-                continue;
-            }
-            out.push(Object {
-                kind: "report".into(),
-                code: m.code.clone(),
-                label: m.label.clone(),
-                module: m.module.clone(),
-                actions: vec![("RUN", "Запуск", Level::View)],
-                implies: catalog_refs(m.params.iter())
-                    .into_iter()
-                    .map(|c| ("RUN", PermCode::catalog(&c, CatAction::Choose)))
-                    .collect(),
-            });
-        }
+        out.extend(
+            b.catalogs
+                .values()
+                .map(|e| catalog_object(&e.meta, printed_catalogs.contains(e.meta.code.as_str()))),
+        );
+        out.extend(
+            b.reports
+                .values()
+                .filter(|e| !e.meta.drill_only)
+                .map(|e| report_object(&e.meta)),
+        );
         // `RUN` of a processor exists when a method declares it
         let runs: HashSet<&str> = b
             .rpc
@@ -719,28 +630,11 @@ impl<'a> Builder<'a> {
                 | crate::usecase::Access::Resolve(_) => None,
             })
             .collect();
-        for p in b.processors.values() {
-            let mut actions = vec![ProcAction::View];
-            let mut implies = Vec::new();
-            if runs.contains(p.code.as_str()) {
-                actions.push(ProcAction::Run);
-                implies.push((
-                    ProcAction::Run.code(),
-                    PermCode::processor(&p.code, ProcAction::View),
-                ));
-            }
-            out.push(Object {
-                kind: "processor".into(),
-                code: p.code.clone(),
-                label: p.label.clone(),
-                module: p.module.clone(),
-                actions: actions
-                    .into_iter()
-                    .map(|a| (a.code(), a.label(), a.level()))
-                    .collect(),
-                implies,
-            });
-        }
+        out.extend(
+            b.processors
+                .values()
+                .map(|p| processor_object(p, runs.contains(p.code.as_str()))),
+        );
         if let Some(kinds) = b.slot_ref::<AccessKinds>() {
             let view = BuildView::new(b);
             for (k, owner) in &kinds.0 {
@@ -1054,6 +948,132 @@ pub(super) fn code_of(kind: &str, code: &str, action: &str) -> PermCode {
         "special" => PermCode::special(code),
         _ => PermCode::parse(&format!("{kind}:{code}:{action}"))
             .unwrap_or_else(|_| PermCode::special(code)),
+    }
+}
+
+/// The permissions of a document type.
+fn document_object(m: &DocumentTypeMeta) -> Object {
+    let actions: Vec<DocAction> = DocAction::ALL
+        .into_iter()
+        .filter(|a| match a {
+            DocAction::Read => true,
+            DocAction::Print => m.printable,
+            // A system type is made by the program: reading and printing only.
+            DocAction::Post | DocAction::Unpost => !m.system && m.postable,
+            DocAction::Create | DocAction::Edit | DocAction::MarkDeletion => !m.system,
+        })
+        .collect();
+    let mut implies: Vec<(&'static str, PermCode)> = Vec::new();
+    for a in &actions {
+        let to = match a {
+            DocAction::Read => None,
+            DocAction::Post => Some(DocAction::Edit),
+            DocAction::Create
+            | DocAction::Edit
+            | DocAction::Unpost
+            | DocAction::MarkDeletion
+            | DocAction::Print => Some(DocAction::Read),
+        };
+        if let Some(to) = to.filter(|t| actions.contains(t)) {
+            implies.push((a.code(), PermCode::document(&m.code, to)));
+        }
+    }
+    for c in catalog_refs(
+        m.fields
+            .iter()
+            .chain(m.tables.iter().flat_map(|t| &t.fields)),
+    ) {
+        implies.push(("READ", PermCode::catalog(&c, CatAction::Choose)));
+    }
+    Object {
+        kind: "document".into(),
+        code: m.code.clone(),
+        label: m.label.clone(),
+        module: m.module.clone(),
+        actions: actions
+            .into_iter()
+            .map(|a| (a.code(), a.label(), a.level()))
+            .collect(),
+        implies,
+    }
+}
+
+/// The permissions of a catalog type; `printed` if it has a print form.
+fn catalog_object(m: &CatalogTypeMeta, printed: bool) -> Object {
+    let actions: Vec<CatAction> = CatAction::ALL
+        .into_iter()
+        .filter(|a| *a != CatAction::Print || printed)
+        .collect();
+    let mut implies: Vec<(&'static str, PermCode)> = Vec::new();
+    for a in &actions {
+        let to = match a {
+            CatAction::Choose => None,
+            CatAction::Read => Some(CatAction::Choose),
+            CatAction::Create | CatAction::Edit | CatAction::MarkDeletion | CatAction::Print => {
+                Some(CatAction::Read)
+            }
+        };
+        if let Some(to) = to {
+            implies.push((a.code(), PermCode::catalog(&m.code, to)));
+        }
+    }
+    for c in catalog_refs(
+        m.fields
+            .iter()
+            .chain(m.tables.iter().flat_map(|t| &t.fields)),
+    ) {
+        if c != m.code {
+            implies.push(("READ", PermCode::catalog(&c, CatAction::Choose)));
+        }
+    }
+    Object {
+        kind: "catalog".into(),
+        code: m.code.clone(),
+        label: m.label.clone(),
+        module: m.module.clone(),
+        actions: actions
+            .into_iter()
+            .map(|a| (a.code(), a.label(), a.level()))
+            .collect(),
+        implies,
+    }
+}
+
+fn report_object(m: &ReportMeta) -> Object {
+    Object {
+        kind: "report".into(),
+        code: m.code.clone(),
+        label: m.label.clone(),
+        module: m.module.clone(),
+        actions: vec![("RUN", "Запуск", Level::View)],
+        implies: catalog_refs(m.params.iter())
+            .into_iter()
+            .map(|c| ("RUN", PermCode::catalog(&c, CatAction::Choose)))
+            .collect(),
+    }
+}
+
+/// The permissions of a processor; `runs` if a method declares its `RUN`.
+fn processor_object(p: &ProcessorMeta, runs: bool) -> Object {
+    let mut actions = vec![ProcAction::View];
+    let mut implies = Vec::new();
+    if runs {
+        actions.push(ProcAction::Run);
+        implies.push((
+            ProcAction::Run.code(),
+            PermCode::processor(&p.code, ProcAction::View),
+        ));
+    }
+    Object {
+        kind: "processor".into(),
+        code: p.code.clone(),
+        label: p.label.clone(),
+        module: p.module.clone(),
+        actions: actions
+            .into_iter()
+            .map(|a| (a.code(), a.label(), a.level()))
+            .collect(),
+        implies,
     }
 }
 

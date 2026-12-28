@@ -4,13 +4,13 @@
 //! posted document, drop one and run the rule (the violation cases of the rules' metadata), or post
 //! a stub document that writes an entry on 661 without its movement.
 
-use engine::prelude::*;
-use engine::testing::TestFields;
-use engine::{CheckCtx, Invariant, RecorderData};
 use mod_payroll::payroll::registers::{
     payroll_accruals::AccrualsMatchLedger, payroll_deductions::DeductionsMatchLedger,
     payroll_taxes::TaxesMatchLedger,
 };
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::TestFields;
+use module_sdk_ledger::{CheckCtx, Invariant, RecorderData};
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -134,7 +134,7 @@ fn an_entry_on_661_without_its_settlement_movement_is_rolled_back() {
         .today(date("2026-03-15"))
         .configure(|app| {
             app.document(
-                engine::testing::FnDocument::new(
+                module_sdk_ledger::testing::FnDocument::new(
                     DocumentTypeMeta::new("test_wages", "Тест", "Тести", "test")
                         .field(FieldMeta::reference("employee", "Працівник", "employee"))
                         .field(FieldMeta::boolean("moved", "З рухом регістру"))

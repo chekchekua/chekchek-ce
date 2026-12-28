@@ -87,8 +87,8 @@ impl ProfileFacts for RunProfile<'_> {
 /// The run is decided by the condition of the module ([`crate::Manifest::applies`]) and the
 /// condition of the step itself ([`ClosingStep::applies`]), with a flag of the card replaced by
 /// «the flag, or the area has data». The accounting of a legal entity
-/// ([`ClosingStep::legal_entity_only`]) and [`crate::Manifest::steps_apply`] only mark a step that
-/// did nothing ([`mark`]): for a ФОП, the closing of 949 and 79 (the single tax, the military levy,
+/// ([`ClosingStep::legal_entity_only`]), [`ClosingStep::concerns`] and
+/// [`crate::Manifest::steps_apply`] only mark a step that did nothing ([`mark`]): for a ФОП, the closing of 949 and 79 (the single tax, the military levy,
 /// own ЄСВ) still runs, because applicability does not break the books.
 pub fn decide<'a>(
     ctx: &ReadCtx<'_>,
@@ -330,7 +330,7 @@ pub fn mark(ctx: &ReadCtx<'_>, org: &Id, period: Period, steps: &mut [StepResult
     Ok(())
 }
 
-/// «Не застосовуються до організації: 18 кроків (ФОП і єдиний податок, виробництво)» for the
+/// «Не застосовуються до організації: 18 кроків (потрібно: ФОП і єдиний податок, виробництво)» for the
 /// steps [`mark`] marked; `None` when there are none.
 pub fn summary(steps: &[StepResult]) -> Option<String> {
     let reasons: Vec<&str> = steps
@@ -348,7 +348,7 @@ pub fn summary(steps: &[StepResult]) -> Option<String> {
     }
     let n = reasons.len();
     Some(format!(
-        "Не застосовуються до організації: {} ({})",
+        "Не застосовуються до організації: {} (потрібно: {})",
         kernel::words::counted(n, ["крок", "кроки", "кроків"]),
         distinct.join(", ")
     ))
@@ -425,7 +425,9 @@ mod tests {
         ];
         assert_eq!(
             summary(&steps).as_deref(),
-            Some("Не застосовуються до організації: 3 кроки (ФОП і єдиний податок, виробництво)")
+            Some(
+                "Не застосовуються до організації: 3 кроки (потрібно: ФОП і єдиний податок, виробництво)"
+            )
         );
         assert_eq!(summary(&steps[1..2]), None);
     }

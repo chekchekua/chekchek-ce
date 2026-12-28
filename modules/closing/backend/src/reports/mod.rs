@@ -4,7 +4,7 @@ pub mod closing_journal;
 pub mod profit_tax_declaration;
 pub mod vat_declaration;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the reports in their order, each with its print form.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

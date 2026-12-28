@@ -8,10 +8,10 @@
 //! operation field are the functions of `money_common::meta` (`meta = …`), one source for all the
 //! documents.
 
-use engine::kinds::CashFlowItem;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTotals, Ref};
+use module_sdk_ledger::kinds::CashFlowItem;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTotals, Ref};
 
 /// The totals of a money document (`recalc`): the amount, its VAT and its hryvnia figures, and the
 /// settlement plan shown under the form.
@@ -45,8 +45,8 @@ impl MoneyTotals {
     /// The labels of the totals the line under the form shows besides the ones of the
     /// structure (`meta.documentTypes[].totalLabels`).
     pub const LABELS: [(&'static str, &'static str); 3] = [
-        engine::meta::total_labels::TOTAL,
-        engine::meta::total_labels::VAT,
+        module_sdk_ledger::meta::total_labels::TOTAL,
+        module_sdk_ledger::meta::total_labels::VAT,
         ("amountUah", "Сума, грн"),
     ];
 }
@@ -92,7 +92,11 @@ pub struct BankRequisites {
     pub purpose_auto: Option<String>,
     #[field(label = "Номер платіжного документа", facet = "Платіжна інструкція")]
     pub ext_number: Option<String>,
-    #[field(label = "Рахунок контрагента (IBAN)", facet = "Платіжна інструкція")]
+    #[field(
+        label = "Рахунок контрагента (IBAN)",
+        hint = "Заповнюється з картки контрагента. Рахунок нерезидента без IBAN платіжна інструкція бере з картки сама",
+        facet = "Платіжна інструкція"
+    )]
     pub counterparty_iban: Option<String>,
     /// The IBAN of the counterparty filled from its card
     /// ([`crate::documents::bank_payment::purpose::fill_iban`]).

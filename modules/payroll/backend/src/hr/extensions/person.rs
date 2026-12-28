@@ -3,9 +3,9 @@
 //! extension reject the card, and the age of the e-ВОД is a warning. The fields, the tables and the
 //! checks are in `crate::hr::model::catalogs::person`.
 
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::people::person::Person;
-use engine::prelude::*;
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::model::catalogs::person::{PersonHr, PersonTables, check};
 use crate::model::settings::VOD_DATE_GAP_WARNING_MONTHS;
@@ -19,7 +19,7 @@ impl Extension for PersonHr {
     /// Checks the military registration and tenure rows: errors when the card is saved, a warning
     /// in every response.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         _phase: Phase,

@@ -560,6 +560,11 @@ fn without_cost_columns(meta: Option<&crate::meta::DocumentTypeMeta>, doc: &Docu
             doc.totals.remove(total);
         }
     }
+    for cost in meta.into_iter().filter_map(|m| m.header_cost.as_ref()) {
+        for total in &cost.totals {
+            doc.totals.remove(total);
+        }
+    }
     doc
 }
 

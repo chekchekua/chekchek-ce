@@ -1,0 +1,85 @@
+{
+  "method": "doc.requisites.get",
+  "examples": [
+    {
+      "name": "Попередні реквізити лишилися в історії",
+      "description": "Сценарій «Повторний друк накладної після перейменування покупця й зміни керівника — ті самі назва й підписант; після «Оновити реквізити з карток» — нові, попередні лишаються в історії», крок 12 «Попередні реквізити лишилися в історії»",
+      "params": [
+        {
+          "name": "id",
+          "value": "$inv"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "takenAt": "2026-03-31T10:00:00Z",
+          "changes": [],
+          "filled": [],
+          "madeLater": [
+            {
+              "card": "$org",
+              "catalog": "organization",
+              "cardName": "ТОВ «Сигма»",
+              "madeOn": "2026-03-31"
+            },
+            {
+              "card": "$buyer",
+              "catalog": "counterparty",
+              "cardName": "ТОВ «Альфа Груп»",
+              "madeOn": "2026-03-31"
+            }
+          ],
+          "history": [
+            {
+              "at": "2026-03-31T10:00:00Z",
+              "user": {
+                "id": "$user:Система",
+                "name": "Система"
+              },
+              "changes": [
+                {
+                  "card": "$org",
+                  "catalog": "organization",
+                  "cardName": "ТОВ «Сигма»",
+                  "field": "director",
+                  "label": "Керівник (прізвище, ім'я, по батькові)",
+                  "printed": "Іваненко Петро Іванович",
+                  "current": "Сидоренко Олена Петрівна"
+                },
+                {
+                  "card": "$org",
+                  "catalog": "organization",
+                  "cardName": "ТОВ «Сигма»",
+                  "field": "directorName",
+                  "label": "Керівник для підпису",
+                  "printed": "Петро ІВАНЕНКО",
+                  "current": "Олена СИДОРЕНКО"
+                },
+                {
+                  "card": "$buyer",
+                  "catalog": "counterparty",
+                  "cardName": "ТОВ «Альфа Груп»",
+                  "field": "name",
+                  "label": "Назва",
+                  "printed": "ТОВ «Альфа»",
+                  "current": "ТОВ «Альфа Груп»"
+                }
+              ]
+            }
+          ]
+        },
+        "x-truncated": {
+          "/history/0/changes": 1
+        }
+      },
+      "x-source": {
+        "case": "trade/reprint-keeps-requisites-of-the-parties",
+        "step": 12,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

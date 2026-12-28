@@ -4,10 +4,11 @@
 //!
 //! * [`settlement`]: payments and refunds of customers and suppliers, with the split into the debt
 //!   and the advance by the `settlements` balance of the contract and the VAT first events; the
-//!   calculator's `fx_settlement` (`engine::fx::debt`) books the exchange difference of a settled
-//!   currency debt, and the document only declares that its money settles at the rate of its date;
+//!   calculator's `fx_settlement` (`module_sdk_ledger::fx::debt`) books the exchange difference of
+//!   a settled currency debt, and the document only declares that its money settles at the rate of
+//!   its date;
 //! * [`finance`]: loans and the operations under a contract with financial terms (the port
-//!   `engine::ports::DebtSettlement` of the finance module);
+//!   `module_sdk_ledger::ports::DebtSettlement` of the finance module);
 //! * [`transfer`]: money between own holders: «кошти в дорозі» (333/334), own transfers and the VAT
 //!   account top-up, the acquiring reimbursement;
 //! * [`employee`]: accountable persons and salaries;
@@ -15,7 +16,8 @@
 //! * [`dividend`]: the dividends paid to a participant (Дт 671);
 //! * [`other`]: «Інше надходження» / «Інше списання» with any corresponding account; on the account
 //!   of the settlements of a contract of supply it is the payment of [`settlement`] with that
-//!   account (tr-c-01).
+//!   account (tr-c-01);
+//! * [`withheld`]: the commission an intermediary kept of the payment of a buyer.
 //!
 //! The cash-flow item of every leg follows [`crate::model::ops`].
 
@@ -26,26 +28,35 @@ mod finance;
 mod other;
 mod settlement;
 mod transfer;
+mod withheld;
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::core_catalogs::ExpenseItemData;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::vat::VatRates;
 pub use other::contract_payment;
 pub use transfer::ACQUIRING_FEE_ITEM;
 
-use engine::cash::{Holder, MoneyNature, NatureFacts};
-use engine::fx::debt::DebtValue;
-use engine::prelude::*;
-use engine::settlements::fx::FxDifference;
-use engine::typed::TypedRow;
+use module_sdk_ledger::cash::{Holder, MoneyNature, NatureFacts};
+use module_sdk_ledger::fx::debt::DebtValue;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::fx::FxDifference;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::MoneyDocSpec;
-use crate::documents::common::{check_available, seeded_ref};
+use crate::documents::common::{check_available, holder_subs, seeded_ref};
 use crate::documents::money_common::model::MoneyTail;
-use crate::documents::money_common::shared::{MoneyShared, PaymentRate, amount_of, id_at};
+use crate::documents::money_common::shared::{
+    MoneyShared, PaymentRate, draft_amount, draft_sum, id_at,
+};
+use crate::documents::money_common::{recalc, returned};
+use crate::model::changed_rules::rent_is_without_vat;
 use crate::model::ops::{Direction, Op, OpNature};
 use crate::ports::debt_settlement::finance_settlement;
-use engine::kinds::{CashFlowItem, Counterparty, Employee, Kved, Tax};
-use engine::typed::{Account, DocFields, FieldSet, Kind, Ref};
-use kernel::{CurAmount, FxRate, GrossAmount, Valued};
+use module_sdk_ledger::kernel::{CurAmount, FxRate, GrossAmount, Valued};
+use module_sdk_ledger::kinds::{CashFlowItem, Counterparty, Employee, Kved, Tax};
+use module_sdk_ledger::typed::{Account, DocFields, FieldSet, Kind, Ref};
 
 /// The header fields that the nature of a document's money reads: the fields the money documents
 /// share, namely the counterparty, the activity of the income of a single tax payer, the tax of a
@@ -61,6 +72,8 @@ struct NatureView {
     kved: Option<Ref<Kved>>,
     #[field(label = "Податок")]
     tax: Option<Ref<Tax>>,
+    #[field(label = "Утримано посередником")]
+    withheld_amount: Option<Amount>,
     #[field(label = "Сума операцій за картками")]
     gross_amount: Option<Amount>,
     #[field(label = "Кореспондуючий рахунок")]
@@ -71,9 +84,10 @@ struct NatureView {
 /// it ([`Op::nature`], an exhaustive `match`); for «Інше надходження» / «Інше списання» the role of
 /// the corresponding account does. It carries the facts of the header and the VAT that the hryvnias
 /// `uah` contain at the rate of the document (a VAT payer on the single tax records the income
-/// without VAT, ПКУ п. 292.1; a payment to a supplier records its VAT, наказ № 405).
+/// without VAT, ПКУ п. 292.1; a payment to a supplier records its VAT, наказ № 405). The money of
+/// the settlements of a contract takes the VAT of what it pays for instead ([`Plan::paid_vat`]).
 fn nature_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     op: Op,
     uah: Amount,
@@ -87,29 +101,44 @@ fn nature_of(
             None => MoneyNature::NeedsDecision,
         },
     };
+    let at_rate = || -> Result<Amount> {
+        Ok(match PaymentRate::of_doc(doc)? {
+            Some(rate @ PaymentRate::One(_)) => {
+                module_sdk_ledger::vat::in_gross(&VatRates::on(ctx, doc.date)?, uah, rate.code())
+            }
+            Some(PaymentRate::Several) | None => Amount::ZERO,
+        })
+    };
+
     let vat = match nature {
+        // The VAT is at the rate the form shows. Without the field nothing says that there is VAT in
+        // the money: the header may keep a rate that the user does not see, and only a sum that is
+        // VAT is left out of the income of a single tax payer (ПКУ п. 292.11 пп. 1). The rent has the
+        // rate of its contract ([`rent_is_without_vat`]; before the rule, the rate kept in the header),
+        // and the money of a receipt given back has the VAT of the receipt.
         MoneyNature::Sale
         | MoneyNature::Purchase
         | MoneyNature::OtherIncome
-        | MoneyNature::NeedsDecision => match PaymentRate::of_doc(doc)? {
-            Some(rate @ PaymentRate::One(_)) => {
-                engine::vat::in_gross(&engine::vat::VatRates::on(ctx, doc.date)?, uah, rate.code())
+        | MoneyNature::NeedsDecision => {
+            if op == Op::LeaseReceipt {
+                if rent_is_without_vat(ctx, &doc.org, doc.date)? {
+                    recalc::vat_of_rent(ctx, doc, uah)?
+                } else {
+                    at_rate()?
+                }
+            } else if recalc::has_vat_rate(ctx, doc, Some(op))? {
+                at_rate()?
+            } else {
+                returned::vat_given_back(ctx, doc, op, uah)?
             }
-            Some(PaymentRate::Several) | None => Amount::ZERO,
-        },
+        }
         // The acquirer credits the whole card sales. For a VAT payer they contain VAT at the basic
         // rate (п. 193.1 ПКУ; for a sale at another rate, the Z-report under the date of the check
         // gives its own VAT), so the income on the crediting date is without VAT (п. 292.1 ПКУ).
         MoneyNature::AcquirerCredit => {
             if ctx.is_vat_payer(&doc.org, doc.date)? {
-                let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-                // The checks of the document require the card sales (and its recalculation writes
-                // them of the amount credited and the commission): none is an error.
-                let gross = view.gross_amount.ok_or_else(|| {
-                    Error::validation(
-                        "Вкажіть суму операцій за платіжними картками (більшу за нуль)",
-                    )
-                })?;
+                let rates = VatRates::on(ctx, doc.date)?;
+                let gross = card_sales(view.gross_amount)?;
                 rates
                     .in_gross(rates.standard()?, GrossAmount::from_amount(gross))
                     .vat()
@@ -136,9 +165,32 @@ fn nature_of(
         | MoneyNature::FxDifference
         | MoneyNature::Opening => Amount::ZERO,
     };
-    let gross = (nature == MoneyNature::AcquirerCredit)
-        .then_some(view.gross_amount)
-        .flatten();
+    let gross = match nature {
+        MoneyNature::AcquirerCredit => view.gross_amount,
+        // The income is the whole payment of the buyer, the commission withheld included.
+        MoneyNature::Sale => view.withheld_amount.map(|_| uah),
+        MoneyNature::Purchase
+        | MoneyNature::OtherIncome
+        | MoneyNature::NeedsDecision
+        | MoneyNature::CardSale
+        | MoneyNature::AgentCredit
+        | MoneyNature::PassiveIncome
+        | MoneyNature::DividendsReceived
+        | MoneyNature::OwnFunds
+        | MoneyNature::InternalTransfer
+        | MoneyNature::Exchange
+        | MoneyNature::Loan
+        | MoneyNature::Lending
+        | MoneyNature::Accountable
+        | MoneyNature::Salary
+        | MoneyNature::Tax
+        | MoneyNature::StateFunds
+        | MoneyNature::BankFee
+        | MoneyNature::Dividends
+        | MoneyNature::OtherExpense
+        | MoneyNature::FxDifference
+        | MoneyNature::Opening => None,
+    };
     Ok(nature
         .facts()
         .counterparty(view.counterparty)
@@ -147,6 +199,14 @@ fn nature_of(
         .tax(view.tax)
         .gross(gross)
         .vat(vat))
+}
+
+/// The card sales an acquirer credits. The checks of the document require them (and its
+/// recalculation writes them of the amount credited and the commission): none is an error.
+fn card_sales(gross: Option<Amount>) -> Result<Amount> {
+    gross.ok_or_else(|| {
+        Error::validation("Вкажіть суму операцій за платіжними картками (більшу за нуль)")
+    })
 }
 
 /// One correspondence of a money document: the account opposite the money holder.
@@ -172,6 +232,9 @@ pub(super) struct Plan {
     /// Part that becomes an advance (payments) or the returned advance (refunds).
     pub(super) advance: Valued,
     vat: Amount,
+    /// The VAT of money that settles a contract: that of the debt it closes and that of the advance
+    /// above it, each by its own rates. `None` for other money: its VAT is at the rate of the document.
+    paid_vat: Option<Amount>,
     /// Entries that do not involve the money holder (the acquiring commission Дт 92 Кт 333).
     extra: Vec<GlEntry>,
     /// Exchange difference of a settled currency debt the form shows before the posting
@@ -196,7 +259,8 @@ struct Input<'a> {
     op: Op,
     holder: &'a Holder,
     foreign: bool,
-    /// The amount of the document in the currency of the holder with its hryvnias.
+    /// What the document settles, in the currency of the holder with its hryvnias: its amount with
+    /// the commission withheld from it.
     total: Valued,
     /// The rate of the holder's currency on the document date (1 for the hryvnia).
     fx: FxRate,
@@ -222,20 +286,15 @@ pub(super) const GENERAL_EXPENSES: &str = acc::ADMINISTRATIVE_EXPENSES.code();
 
 /// The account of an expense item (its field «Рахунок витрат»); [`GENERAL_EXPENSES`] if blank.
 pub(super) fn expense_account(item: &CatalogItem) -> Result<String> {
-    Ok(
-        match item
-            .data
-            .read(engine::core_catalogs::ExpenseItemData::F.account)?
-        {
-            Some(a) => a.code().to_string(),
-            None => GENERAL_EXPENSES.to_string(),
-        },
-    )
+    Ok(match item.data.read(ExpenseItemData::F.account)? {
+        Some(a) => a.code().to_string(),
+        None => GENERAL_EXPENSES.to_string(),
+    })
 }
 
 /// Subconto of «кошти в дорозі» (333/334): the cash-flow item.
 fn transit_subs(chart: &Chart, account: &str, cfi: Option<Id>) -> Vec<String> {
-    engine::analytics::resolve::slots_of(chart, account, &[(CashFlowItem::CODE, cfi)])
+    resolve::slots_of(chart, account, &[(CashFlowItem::CODE, cfi)])
         .map(Option::unwrap_or_default)
         .to_vec()
 }
@@ -244,7 +303,7 @@ fn transit_subs(chart: &Chart, account: &str, cfi: Option<Id>) -> Vec<String> {
 /// (`None` means just before the document). With `preview`, the form shows the exchange difference
 /// of a settled currency debt ([`Plan::fx`]) before posting.
 pub(super) fn build_plan(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     spec: &MoneyDocSpec,
     rate: Rate,
@@ -263,9 +322,7 @@ pub(super) fn build_plan(
             ),
         ));
     };
-    // saturate: the document check (validate.rs) rejects a blank or non-positive amount before
-    // posting
-    let amount = amount_of(ctx, spec, doc)?.map_or(Amount::ZERO, |a| a.amount());
+    let amount = draft_amount(ctx, spec, doc)?;
     let foreign = holder.is_foreign();
     let currency = holder.iso_currency()?;
     let fx = if foreign {
@@ -275,7 +332,10 @@ pub(super) fn build_plan(
     };
     let total = Valued::at(CurAmount::new(amount, currency), &fx)?;
     let chart = ctx.chart()?;
-    let nature = nature_of(ctx, doc, op, total.uah())?;
+    // What the counterparty paid: the money credited and the commission withheld from it.
+    let withheld = CurAmount::new(draft_sum(doc, MoneyShared::F.withheld_amount)?, currency);
+    let paid = Valued::at(total.cur().checked_add(withheld)?, &fx)?;
+    let nature = nature_of(ctx, doc, op, paid.uah())?;
     let mut plan = Plan::new(op, holder.clone(), currency);
     // A payment under a contract with financial terms is split by the finance module (interest
     // first, ЦКУ ст. 534), new operations need one.
@@ -300,7 +360,7 @@ pub(super) fn build_plan(
         op,
         holder: &holder,
         foreign,
-        total,
+        total: paid,
         fx,
         chart: &chart,
         preview,
@@ -317,12 +377,13 @@ pub(super) fn build_plan(
         Op::AccountableIssue | Op::AccountableReturn => employee::accountable(&i, &mut plan)?,
         Op::SalaryPayment => employee::salary(&i, &mut plan)?,
         Op::TaxPayment | Op::BankFee => expense::post(&i, &mut plan)?,
-        Op::DividendPayment => dividend::payment(
-            &i,
-            // saturate: if no moment of the rate is given, the rate before the payment applies
-            fx_at.unwrap_or(MomentBound::Before(doc.moment())),
-            &mut plan,
-        )?,
+        Op::DividendPayment => {
+            let at = match fx_at {
+                Some(at) => at,
+                None => MomentBound::Before(doc.moment()),
+            };
+            dividend::payment(&i, at, &mut plan)?
+        }
         Op::VatAccountTopup | Op::OwnTransfer => transfer::own_account(&i, &mut plan)?,
         Op::LoanCollection
         | Op::InterestReceived
@@ -336,6 +397,11 @@ pub(super) fn build_plan(
         }
         Op::OtherIncome | Op::OtherExpense => other::post(&i, settlements, fx_at, &mut plan)?,
     }
+    let nature = match plan.paid_vat {
+        Some(vat) => nature.vat(vat),
+        None => nature,
+    };
+    withheld::withhold(&i, paid.checked_sub(total)?, &mut plan)?;
     let cash = holder.cash_movement(op.direction().sign(), total, nature)?;
     let cash = match plan.settles {
         Some(value) => cash.settling(value),
@@ -355,6 +421,7 @@ impl Plan {
             debt: Valued::zero(currency),
             advance: Valued::zero(currency),
             vat: Amount::ZERO,
+            paid_vat: None,
             extra: Vec::new(),
             fx: None,
             settles: None,
@@ -396,18 +463,14 @@ impl Plan {
             if leg.money.is_zero() {
                 continue;
             }
-            let holder_subs = [
-                h.id.to_string(),
-                // saturate: a blank cash-flow item stays blank in the entry
-                leg.cash_flow.map(|c| c.to_string()).unwrap_or_default(),
-            ];
+            let holder_subs = holder_subs(h, leg.cash_flow);
             let counter_currency =
                 h.is_foreign() && chart.get(&leg.account).is_some_and(|a| a.currency);
             let e = match self.op.direction() {
                 Direction::In => {
                     let mut e = GlEntry::between(
-                        engine::typed::Account::parse(&h.gl, chart)?,
-                        engine::typed::Account::parse(&leg.account, chart)?,
+                        Account::parse(&h.gl, chart)?,
+                        Account::parse(&leg.account, chart)?,
                         leg.money.uah(),
                     )
                     .dr_subs(holder_subs)
@@ -428,8 +491,8 @@ impl Plan {
                 }
                 Direction::Out => {
                     let mut e = GlEntry::between(
-                        engine::typed::Account::parse(&leg.account, chart)?,
-                        engine::typed::Account::parse(&h.gl, chart)?,
+                        Account::parse(&leg.account, chart)?,
+                        Account::parse(&h.gl, chart)?,
                         leg.money.uah(),
                     )
                     .dr_subs(leg.subs)
@@ -464,12 +527,12 @@ impl Plan {
 /// Posts the document: builds the plan at the moment of the document and, for an outflow, checks
 /// that the money is available. Calculators book the exchange differences on the date of the
 /// operation (НП(С)БО 21 п. 8): `fx_money` (`engine::fx::money`) for currency money written off and
-/// `fx_settlement` (`engine::fx::debt`) for a settled currency debt. Both follow the final
-/// chronology, also after a back-dated document.
+/// `fx_settlement` (`module_sdk_ledger::fx::debt`) for a settled currency debt. Both follow the
+/// final chronology, also after a back-dated document.
 pub(super) fn post(ctx: &PostingCtx<'_>, s: &MoneyDocSpec, doc: &Document) -> Result<MovementSet> {
     let holder = Holder::of_doc(ctx, s.holder, doc)?;
     let rate = ctx.rate(&holder.currency)?;
-    let reader = |f: &DimFilter| ctx.balance_total(engine::settlements::REGISTER, f);
+    let reader = |f: &DimFilter| ctx.balance_total(module_sdk_ledger::settlements::REGISTER, f);
     let at = MomentBound::Before(doc.moment());
     let plan = build_plan(ctx, doc, s, rate, &reader, Some(at), false)?;
     if s.direction() == Direction::Out {

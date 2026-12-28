@@ -1,14 +1,15 @@
 //! «Об'єкт нерухомості» `localtax.real_estate`: an object of the tax on real estate other than land
 //! (ст. 266 ПКУ; the rows of the annexes J0312108, J0312208).
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::assets::FixedAsset;
-use engine::core_catalogs::OrganizationData;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, CatalogInvariants, FieldEnum, Ref};
-use kernel::{Address, Katottg, Share};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::kernel::{Address, Katottg, Share};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::activities::with_activities_on;
+use module_sdk_ledger::typed::{CardDraft, CatalogFields, CatalogInvariants, FieldEnum, Ref};
 
 use super::common::{KATOTTG_PATTERN, RELIEFS, asset_hint, expense_address, relief_errors};
 use super::territorial_community::TerritorialCommunity;
@@ -17,11 +18,11 @@ use crate::domain::units::SquareMeters;
 
 pub const REAL_ESTATE: &str = "localtax.real_estate";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Об'єкт нерухомості».
     pub RealEstate = REAL_ESTATE
 );
-engine::typed_catalog!(RealEstate => RealEstateData);
+module_sdk_ledger::typed_catalog!(RealEstate => RealEstateData);
 
 /// Objects that are not objects of the property tax (пп. 266.2.2 ПКУ).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,7 +116,7 @@ pub struct RealEstateData {
     /// expenses (the item of the tax by default), the division and the types of the organization.
     #[field(
         label = "Рахунок витрат",
-        default_value(engine::meta::address_default("92")),
+        default_value(module_sdk_ledger::meta::address_default("92")),
         meta = |f| expense_address(f, "Порожньо — стаття «Податок на нерухоме майно»")
     )]
     pub expense: Option<CostAddress>,
@@ -123,7 +124,9 @@ pub struct RealEstateData {
 
 impl RealEstateData {
     /// The card's ownership share (`share`, a fraction `a/b`); the whole object if blank.
-    pub fn share_of(text: Option<&str>) -> std::result::Result<Share, kernel::ValueError> {
+    pub fn share_of(
+        text: Option<&str>,
+    ) -> std::result::Result<Share, module_sdk_ledger::kernel::ValueError> {
         match text.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(Share::WHOLE),
             Some(s) => Share::parse_ratio(s),
@@ -169,8 +172,8 @@ impl CatalogType for RealEstateCatalog {
 }
 
 /// Invariants of the «Нерухоме майно» card, checked on its structure
-/// (`engine::typed::CatalogInvariants`): the class of the building, the share, the area, the
-/// ownership dates, the conditions of the exemptions of пп. 266.2.2 ПКУ and the reliefs.
+/// (`module_sdk_ledger::typed::CatalogInvariants`): the class of the building, the share, the area,
+/// the ownership dates, the conditions of the exemptions of пп. 266.2.2 ПКУ and the reliefs.
 /// `catalog.save` runs them with the generic checks (1001, `data.<поле>`).
 impl CatalogInvariants for RealEstate {
     type Reading = CardDraft<RealEstate>;
@@ -279,15 +282,22 @@ impl CatalogInvariants for RealEstate {
     }
 }
 
-/// The main КВЕД of the card's organization (its `kved`); empty if none.
+/// The main КВЕД of the card's organization today, by its «Податковий статус» or its card; empty if
+/// none.
 fn org_kved(ctx: &dyn PostingReads, item: &CatalogItem) -> Result<String> {
     let Some(org) = item.org.or(item.data.get_id("org")?) else {
         return Ok(String::new());
     };
-    Ok(match ctx.catalog_item_opt(&org)? {
-        Some(o) => o.data_draft::<OrganizationData>().strict()?.kved,
-        None => None,
-    }
-    // saturate: an organization without its main КВЕД has none
-    .unwrap_or_default())
+    let Some(mut card) = ctx.catalog_item_opt(&org)? else {
+        return Ok(String::new());
+    };
+    // now: the condition of the exemption is checked when the card of the object is saved
+    let today = ctx.app().today();
+    with_activities_on(ctx, &org, today, &mut card.data)?;
+    Ok(card
+        .data_draft::<OrganizationData>()
+        .strict()?
+        .kved
+        // saturate: an organization without its main КВЕД has none
+        .unwrap_or_default())
 }

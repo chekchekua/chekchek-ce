@@ -109,12 +109,20 @@ final class _ButtonPrimary extends DialogPrimary {
 
   @override
   Widget _button() {
-    final pressed = busy ? null : onPressed;
+    // The press takes what is typed into the field with the keyboard first, as
+    // Ctrl+Enter does ([submitIn]).
+    final press = switch (onPressed) {
+      final press? => () {
+        if (EditorPause.commitTyping()) press();
+      },
+      null => null,
+    };
+    final pressed = busy ? null : press;
     if (icon case final icon?) {
       return BusyButton(
         key: key,
         busy: busy,
-        onPressed: onPressed,
+        onPressed: press,
         icon: icon,
         label: label,
         autofocus: autofocus,
@@ -142,7 +150,7 @@ final class _ButtonPrimary extends DialogPrimary {
   @override
   VoidCallback? submitIn(BuildContext context) => () {
     // A held key does not press it twice; a busy dialog is pressed once.
-    if (busy) return;
+    if (busy || !EditorPause.commitTyping()) return;
     if (onPressed case final press?) {
       press();
       return;

@@ -6,8 +6,8 @@
 //!   up to the last finished month, `periods`) and the working period the client opens after
 //!   creation (`workingPeriodHint`).
 //! * `demo.seed {template?, year?}` creates the company of a template ([`scenario`]): first its
-//!   organization, then the parts of the template in order (`engine::demo`), closing every month
-//!   along the way and the year at the end.
+//!   organization, then the parts of the template in order (`module_sdk_ledger::demo`), closing
+//!   every month along the way and the year at the end.
 //!
 //! Every template has demo users ([`templates::people`]), one for each seeded core role that keeps
 //! the books, all with the password `demo`.
@@ -47,19 +47,21 @@ pub mod session;
 pub mod templates;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 pub use scenario::{SeedCounts, SeedSummary, Seeded};
 
 /// The module code.
 pub(crate) const MODULE: &str = "demo";
 
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
+
 /// The `demo` module.
 pub struct DemoModule;
 
 impl Module for DemoModule {
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(MODULE, "Демо-дані")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(MODULE, "Демо-дані")
             .applies_to_all("шаблони демо-баз — для будь-якої організації")
             .version(env!("CARGO_PKG_VERSION"))
             .summary("Шаблони демо-баз")
@@ -77,7 +79,7 @@ impl Module for DemoModule {
     fn register(&self, m: &mut ModuleBuilder<'_>) {
         // `system.reset {seedDemo}` and the server (`infobase.create {template}`, `ledgerd
         // seed-demo`, the demo images, the print samples) seed through these methods
-        m.contribute::<engine::app::DemoMethods>(engine::app::DemoSeeder {
+        m.contribute::<module_sdk_ledger::app::DemoMethods>(module_sdk_ledger::app::DemoSeeder {
             seed: usecases::SEED.to_string(),
             templates: usecases::TEMPLATES.to_string(),
             extend: Some(usecases::EXTEND.to_string()),
@@ -86,7 +88,7 @@ impl Module for DemoModule {
         m.tables(session::TABLES);
         // Provides the server with the saved sessions of volume seedings (kept in the module's own
         // table).
-        m.contribute::<dyn engine::demo::DemoSessions>(session::Sessions);
+        m.contribute::<dyn module_sdk_ledger::demo::DemoSessions>(session::Sessions);
         templates::register(m);
         // The journal of changes files the demo methods under «База» and names the seeding
         // (thousands of documents) in one line: `AUDIT_KIND`, `audit_title` of the use cases.

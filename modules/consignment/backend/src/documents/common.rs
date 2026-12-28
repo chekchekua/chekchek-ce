@@ -8,17 +8,18 @@
 //! rows flatten [`GoodsItem`] (and the priced ones [`PricedAmounts`]), so the shared code reads and
 //! writes them by the identifiers of these blocks.
 
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind};
-use engine::core_catalogs::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{
     ContractData, ContractVatMode, ItemData, ItemKind, STOCK_ITEM_KINDS, contract_ref,
 };
-use engine::kinds::{Contract, Counterparty, Currency, Item};
-use engine::prelude::*;
-use engine::stock::{StockAccounts, StockPlace};
-use engine::typed::{DocFields, FieldId, FieldSet, Kind, Ref, TableId, TypedRow};
-use engine::vat::{VatEvent, VatRate};
-use kernel::{Days, GrossAmount, NetAmount};
+use module_sdk_ledger::kernel::{Days, GrossAmount, NetAmount};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Currency, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind};
+use module_sdk_ledger::settlements::SALE_CONTRACTS;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace};
+use module_sdk_ledger::typed::{DocFields, FieldId, FieldSet, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::vat::{VatEvent, VatRate};
 
 use super::codes::ConsignmentTransfer;
 use crate::model::AgentKind;
@@ -29,8 +30,9 @@ use crate::registers::STOCK_AT_AGENTS;
 pub const GOODS_LABEL: &str = "Товари";
 
 /// The `vat_events` event for an increase of a supply's compensation (п. 192.1 ПКУ), when the agent
-/// sells above the price of the transfer: the core's event [`engine::vat::PRICE_INCREASE`].
-pub const PRICE_INCREASE_EVENT: &str = engine::vat::PRICE_INCREASE;
+/// sells above the price of the transfer: the core's event
+/// [`module_sdk_ledger::vat::PRICE_INCREASE`].
+pub const PRICE_INCREASE_EVENT: &str = module_sdk_ledger::vat::PRICE_INCREASE;
 
 /// Message prefix of a row: «Товари, рядок 3: …».
 pub fn row_msg(label: &str, i: usize, msg: &str) -> String {
@@ -67,19 +69,35 @@ fn kind_message(kinds: &[AgentKind]) -> &'static str {
 /// kinds; it is filled when exactly one contract fits.
 pub fn contract_of(name: &str, label: &str, cp_field: &str, kinds: &[AgentKind]) -> FieldMeta {
     let codes: Vec<&str> = kinds.iter().map(|k| k.contract_kind()).collect();
-    let mut f = contract_ref(name, label, cp_field, &codes).required();
+    let mut f = own_contract(name, label, cp_field, &codes);
+    explain_kind(&mut f, kind_message(kinds));
+    f
+}
+
+/// Metadata of a contract with a buyer or a customer of the organization.
+pub(crate) fn buyer_contract(name: &str, label: &str, cp_field: &str) -> FieldMeta {
+    own_contract(name, label, cp_field, SALE_CONTRACTS)
+}
+
+/// A required contract of the organization with the counterparty `cp_field`, of one of `kinds`.
+pub(crate) fn own_contract(name: &str, label: &str, cp_field: &str, kinds: &[&str]) -> FieldMeta {
+    let mut f = contract_ref(name, label, cp_field, kinds).required();
     f.choice.insert(
         0,
         ChoiceParam::context("$org", ChoiceContextKey::Org).message(
             "Договір «{value}» укладено іншою організацією. Оберіть договір цієї організації.",
         ),
     );
+    f
+}
+
+/// Sets the message of a contract of another kind.
+pub(crate) fn explain_kind(f: &mut FieldMeta, message: &str) {
     for p in &mut f.choice {
         if p.param == ContractData::F.kind.name() {
-            p.message = Some(kind_message(kinds).to_string());
+            p.message = Some(message.to_string());
         }
     }
-    f
 }
 
 /// The item choices of a stock row (`#[field(meta = stock_item)]`): no groups and no services.
@@ -125,7 +143,7 @@ pub struct PricedAmounts {
     #[field(
         label = "Ставка ПДВ",
         hint = "Береться з картки номенклатури й статусу продавця; змінену вручну програма не перезаписує",
-        derived(engine::vat::LINE_RATE_RULE, &["item"])
+        derived(module_sdk_ledger::vat::LINE_RATE_RULE, &["item"])
     )]
     pub vat_rate: Option<VatRate>,
     #[field(label = "ПДВ", default, read_only)]
@@ -147,7 +165,7 @@ macro_rules! priced_row {
             fn goods(&self) -> &$crate::documents::common::GoodsItem {
                 &self.goods
             }
-            fn price(&self) -> Option<engine::kernel::Price> {
+            fn price(&self) -> Option<module_sdk_ledger::kernel::Price> {
                 self.price
             }
             fn amounts(&self) -> &$crate::documents::common::PricedAmounts {
@@ -197,10 +215,11 @@ impl Prices {
 
     /// Returns `(VAT, amount with VAT)` for a row's `amount` at `rate` (`None` if it is not a rate
     /// of the law, and then there is no VAT). The VAT is rounded to the kopeck at the percent that
-    /// the list of rates gives on the date (`engine::vat::VatRates::in_gross`, `VatRates::on_net`).
+    /// the list of rates gives on the date (`module_sdk_ledger::vat::VatRates::in_gross`,
+    /// `VatRates::on_net`).
     pub fn vat_of(
         self,
-        rates: &engine::vat::VatRates,
+        rates: &module_sdk_ledger::vat::VatRates,
         amount: Amount,
         rate: Option<VatRate>,
     ) -> (Amount, Amount) {
@@ -222,13 +241,13 @@ impl Prices {
     /// Returns `(VAT, amount with VAT)` for each row of one document, given as `(amount, rate)`, in
     /// the order of the rows. The VAT of each rate is computed on the total amount of the rows at
     /// that rate and distributed over them by the largest remainder
-    /// ([`engine::vat::math::by_lines`]); a lone row gets [`Prices::vat_of`].
+    /// ([`module_sdk_ledger::vat::math::by_lines`]); a lone row gets [`Prices::vat_of`].
     pub fn vats_of(
         self,
-        rates: &engine::vat::VatRates,
+        rates: &module_sdk_ledger::vat::VatRates,
         lines: &[(Amount, Option<VatRate>)],
     ) -> Vec<(Amount, Amount)> {
-        use engine::vat::math::{LinesBase, by_lines};
+        use module_sdk_ledger::vat::math::{LinesBase, by_lines};
         let codes: Vec<(&str, Amount)> = lines.iter().map(|(a, r)| (rate_code(*r), *a)).collect();
         let vats = match self {
             Prices::Included => by_lines(rates, LinesBase::Gross, &codes),
@@ -246,7 +265,11 @@ impl Prices {
     }
 
     /// Returns the VAT included in an amount with VAT at `rate` (`None` means no VAT).
-    pub fn vat_in(rates: &engine::vat::VatRates, amount: Amount, rate: Option<VatRate>) -> Amount {
+    pub fn vat_in(
+        rates: &module_sdk_ledger::vat::VatRates,
+        amount: Amount,
+        rate: Option<VatRate>,
+    ) -> Amount {
         Prices::Included.vat_of(rates, amount, rate).0
     }
 }
@@ -254,7 +277,7 @@ impl Prices {
 /// The prices of a document of `org` on `date` under `contract`: `Without` if the organization is
 /// not a VAT payer (its prices carry no VAT of its own), otherwise those of the contract.
 pub fn prices(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     contract: Option<Ref<Contract>>,
@@ -274,7 +297,7 @@ pub fn prices(
 /// The prices of a document by the contract in its header (`header_contract` is the identifier of
 /// that header field).
 pub fn prices_of_doc(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     header_contract: FieldId<Ref<Contract>, impl Sized>,
 ) -> Result<Prices> {
@@ -282,18 +305,18 @@ pub fn prices_of_doc(
 }
 
 /// Returns a row's rate: its own; otherwise the rate of its item by the shared rule of the core
-/// ([`engine::vat::item_rate`]: the card's, otherwise the basic rate of `rates`); otherwise, for a
-/// row without an item, the basic rate of `rates` (пп. «а» п. 193.1 ПКУ). A damaged rate on a card
-/// is an error that names the card, not «без ПДВ» here and 20 % in retail.
+/// ([`module_sdk_ledger::vat::item_rate`]: the card's, otherwise the basic rate of `rates`);
+/// otherwise, for a row without an item, the basic rate of `rates` (пп. «а» п. 193.1 ПКУ). A
+/// damaged rate on a card is an error that names the card, not «без ПДВ» here and 20 % in retail.
 pub fn row_rate(
-    ctx: &dyn engine::BoundedReads,
-    rates: &engine::vat::VatRates,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    rates: &module_sdk_ledger::vat::VatRates,
     own: Option<VatRate>,
     item: Option<Ref<Item>>,
 ) -> Result<VatRate> {
     match (own, item) {
         (Some(rate), _) => Ok(rate),
-        (None, Some(item)) => engine::vat::item_rate_of(ctx, item, rates),
+        (None, Some(item)) => module_sdk_ledger::vat::item_rate_of(ctx, item, rates),
         (None, None) => rates.standard(),
     }
 }
@@ -302,8 +325,8 @@ pub fn row_rate(
 /// own that is not a rate stays as it is (`None` means no VAT; the field check reports it). `true`
 /// means a blank rate that the program fills from the item.
 pub fn draft_rate(
-    ctx: &dyn engine::BoundedReads,
-    rates: &engine::vat::VatRates,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    rates: &module_sdk_ledger::vat::VatRates,
     row: &Row,
     rate: FieldId<VatRate, impl Sized>,
     item: FieldId<Ref<Item>, impl Sized>,
@@ -318,7 +341,7 @@ pub fn draft_rate(
 /// Recalculates the priced rows of a table (`qty × price`, the rate, the VAT by `prices`) and
 /// returns `(total with VAT, VAT)`; `price` — the field of the price of the rows.
 pub fn recalc_priced<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     prices: Prices,
     table: TableId<R, impl Sized>,
@@ -326,7 +349,7 @@ pub fn recalc_priced<R>(
 ) -> Result<(Amount, Amount)> {
     let mut total = Amount::ZERO;
     let mut vat_total = Amount::ZERO;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let mut rows = std::mem::take(doc.rows_mut(table.name()));
     let mut lines = Vec::with_capacity(rows.len());
     for row in rows.iter_mut() {
@@ -377,8 +400,8 @@ impl PricedLine {
     }
 }
 
-/// The line of a costing request for the row `index` (1-based, `kernel::count`).
-pub use kernel::count::line_no;
+/// The line of a costing request for the row `index` (1-based, `module_sdk_ledger::kernel::count`).
+pub use module_sdk_ledger::kernel::count::line_no;
 
 /// The code of a row's rate (`""` for a code that is not a rate of the law).
 pub fn rate_code(rate: Option<VatRate>) -> &'static str {
@@ -390,7 +413,7 @@ pub fn rate_code(rate: Option<VatRate>) -> &'static str {
 /// stored ones).
 pub fn priced_lines<R: PricedRow>(
     ctx: &dyn PostingReads,
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     prices: Prices,
     rows: &[R],
 ) -> Result<Vec<PricedLine>> {
@@ -424,6 +447,15 @@ pub fn priced_lines<R: PricedRow>(
     Ok(out)
 }
 
+/// The amounts of a document by rate, `(rate, amount with VAT, VAT)`, in the order of the rows.
+pub fn by_rate(lines: &[PricedLine]) -> Vec<(Option<VatRate>, Amount, Amount)> {
+    let mut out = VatEvents::default();
+    for l in lines {
+        out.add(l.rate, l.gross, l.vat);
+    }
+    out.by_rate
+}
+
 /// The agent of a document: the counterparty, the contract and where our inventories are.
 #[derive(Debug, Clone)]
 pub struct Agent {
@@ -431,7 +463,7 @@ pub struct Agent {
     pub contract: Ref<Contract>,
     pub kind: AgentKind,
     /// The counterparty is a VAT payer on the date of the document (its dated status,
-    /// `engine::vat::counterparty_vat_payer_on`; not the flag of the card).
+    /// `module_sdk_ledger::vat::counterparty_vat_payer_on`; not the flag of the card).
     pub vat_payer_on_date: bool,
     /// The agent's reporting term (`contract.reportTermDays`; zero means it is not checked).
     pub report_term: Days,
@@ -457,9 +489,9 @@ impl Agent {
     }
 
     /// The agent of a contract (no checks); its VAT payer status is the status on `date`
-    /// (`engine::vat::counterparty_vat_payer_on`).
+    /// (`module_sdk_ledger::vat::counterparty_vat_payer_on`).
     pub fn of_contract(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         counterparty: Ref<Counterparty>,
         c: &CatalogItem,
         date: Date,
@@ -473,7 +505,7 @@ impl Agent {
         // comment above)
         let kind = AgentKind::of_contract_kind(&contract_kind(c)?).unwrap_or(AgentKind::Commission);
         let vat_payer = match ctx.catalog_item_opt(&counterparty.id())? {
-            Some(cp) => engine::vat::counterparty_vat_payer_on(&cp.data, date)?,
+            Some(cp) => module_sdk_ledger::vat::counterparty_vat_payer_on(&cp.data, date)?,
             None => false,
         };
         Ok(Agent {
@@ -497,7 +529,7 @@ pub fn contract_kind(c: &CatalogItem) -> Result<String> {
 
 /// Loads the agent of a document being posted; `validate` has already made the checks.
 pub fn load_agent(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     counterparty: Ref<Counterparty>,
     contract: Ref<Contract>,
     date: Date,
@@ -508,7 +540,7 @@ pub fn load_agent(
 
 /// Whether the currency of a contract is not the hryvnia (the module keeps commission and
 /// processing in hryvnias: a contract in a currency is refused, [`check_agent`]).
-fn foreign_contract(ctx: &dyn engine::BoundedReads, c: &CatalogItem) -> Result<bool> {
+fn foreign_contract(ctx: &dyn module_sdk_ledger::BoundedReads, c: &CatalogItem) -> Result<bool> {
     let Some(cur) = c.data.read(ContractData::F.currency)? else {
         return Ok(false);
     };
@@ -516,6 +548,28 @@ fn foreign_contract(ctx: &dyn engine::BoundedReads, c: &CatalogItem) -> Result<b
         Some(item) => !item.code.is_empty() && item.code != Currency::UAH.code(),
         None => false,
     })
+}
+
+/// The refusal of a contract in a foreign currency.
+const FOREIGN_CONTRACT: &str =
+    "Договір у валюті не підтримується: облік комісії й переробки ведеться в гривнях";
+
+/// Checks that a contract is in hryvnias (a blank contract is the error of the required field).
+pub fn check_hryvnia(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    contract: Option<Ref<Contract>>,
+    field: FieldId<Ref<Contract>, impl Sized>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let Some(contract) = contract else {
+        return Ok(());
+    };
+    if let Some(card) = ctx.catalog_item_opt(&contract.id())?
+        && foreign_contract(ctx, &card)?
+    {
+        errors.push(FieldError::new(field.name(), FOREIGN_CONTRACT));
+    }
+    Ok(())
 }
 
 /// The deal fields of a header as the checks read them: the counterparty and the contract.
@@ -529,7 +583,7 @@ pub struct DealDraft {
 /// the counterparty and is in hryvnias. Returns the agent if the contract can be used.
 /// `contract_field` is the header's contract field, where the errors are reported.
 pub fn check_agent(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: Date,
     deal: DealDraft,
     contract_field: FieldId<Ref<Contract>, impl Sized>,
@@ -559,12 +613,9 @@ pub fn check_agent(
         ));
     }
     if foreign_contract(ctx, &c)? {
-        errors.push(FieldError::new(
-            field,
-            "Договір у валюті не підтримується: облік комісії й переробки ведеться в гривнях",
-        ));
+        errors.push(FieldError::new(field, FOREIGN_CONTRACT));
     }
-    if engine::core_catalogs::vat_mode_of(&c)?.is_some_and(ContractVatMode::is_export) {
+    if module_sdk_ledger::core_catalogs::vat_mode_of(&c)?.is_some_and(ContractVatMode::is_export) {
         errors.push(FieldError::new(
             field,
             "Договір «Експорт» не підтримується: передача на комісію й у переробку — внутрішні операції (п. 189.6 ПКУ)",
@@ -596,7 +647,7 @@ fn fits(kind: AgentKind, account: &str) -> bool {
 /// at a commission agent, production stock (20х except 206) at a processor. Returns `None` if the
 /// item fits, otherwise the text.
 pub fn item_refusal(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     stock: &StockAccounts,
     kind: AgentKind,
     item: Ref<Item>,
@@ -686,7 +737,7 @@ pub(crate) use goods_line_draft;
 /// The checks of a goods table of a document of `org` dated `date`: at least one row, a
 /// positive quantity, the items of the kind.
 pub fn check_goods<T, R: GoodsLineDraft>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     (org, date): (&Id, Date),
     table: TableId<T, impl Sized>,
     rows: &[R],
@@ -749,7 +800,7 @@ impl VatEvents {
     )]
     pub fn emit(
         self,
-        rates: &engine::vat::VatRates,
+        rates: &module_sdk_ledger::vat::VatRates,
         set: &mut MovementSet,
         agent: &Agent,
         direction: VatDirection,
@@ -770,12 +821,12 @@ impl VatEvents {
             // the agent below the price of the transfer changes the price, not the quantity
             // (п. 192.1 ПКУ; the code 101 of the adjustment rows, the quantity of the tax invoice
             // row): the same reason that «Коригування реалізації» writes.
-            let attrs = engine::vat::attrs::VatEventAttrs {
+            let attrs = module_sdk_ledger::vat::attrs::VatEventAttrs {
                 vat_rate: rate,
                 doc_type: Some(doc_type.to_string()),
                 price_decrease,
                 adjustment_reason: price_decrease
-                    .map(|_| engine::vat::attrs::AdjustmentReason::Price),
+                    .map(|_| module_sdk_ledger::vat::attrs::AdjustmentReason::Price),
                 sale: sale.map(|t| t.id()),
                 ..Default::default()
             };
@@ -796,8 +847,8 @@ pub const SHIPMENT: &str = VatEventKind::Shipment.code();
 /// A return of a supply (and a decrease of its price).
 pub const RETURN: &str = VatEventKind::Return.code();
 
-/// An incoming tax invoice row of a module document (`engine::vat::input`: the agent's fee, a
-/// processor's service), with the row keys that the VAT module reads.
+/// An incoming tax invoice row of a module document (`module_sdk_ledger::vat::input`: the agent's
+/// fee, a processor's service), with the row keys that the VAT module reads.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct InputVatRow {
     #[field(label = "Послуга")]
@@ -824,12 +875,13 @@ mod tests {
     /// «без ПДВ» here and 20 % in retail).
     #[test]
     fn the_rate_of_an_item_is_the_rule_of_the_core() {
-        let mut t = engine::testing::TestApp::new();
-        let rates = engine::testing::vat_rates_on(kernel::date!(2026, 3, 5));
+        let mut t = module_sdk_ledger::testing::TestApp::new();
+        let rates =
+            module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 3, 5));
         let seven = t.goods("Ліки");
         let blank = t.goods("Чайник");
         let damaged = t.goods("Цукор");
-        engine::testing::unguarded(|| {
+        module_sdk_ledger::testing::unguarded(|| {
             for (id, data) in [
                 (seven, r#"json_set(data, '$.vatRate', '7')"#),
                 (blank, r#"json_remove(data, '$.vatRate')"#),

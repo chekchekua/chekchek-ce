@@ -17,12 +17,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::acc;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::stock::{COSTING, ReceiveSpec};
-use engine::typed::Kind;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::document::Loc;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::CostTarget;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{COSTING, ReceiveSpec};
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::conditional;
+use module_sdk_ledger::vat::liability;
 
 use crate::documents::regrading_offset::RegradingOffset;
 
@@ -38,10 +43,10 @@ pub const ATTR: &str = "regradingVat";
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VatMark {
-    pub rate: engine::vat::VatRate,
+    pub rate: module_sdk_ledger::vat::VatRate,
 }
 
-impl engine::platform::ledger::attrs::Attr for VatMark {
+impl module_sdk_ledger::registers::attrs::Attr for VatMark {
     const KEY: &'static str = ATTR;
 }
 
@@ -63,8 +68,8 @@ impl Calculator for RegradingCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
             info: &["accounting_policy"],
             cards: &[],
             posted_cards: &["expense_item", "tax"],
@@ -116,8 +121,8 @@ impl Calculator for RegradingCalculator {
             }
             for r in tx.costing_requests(
                 org,
-                Some(&engine::document::Loc::one(wh)),
-                Some(engine::typed::AnyItemRef(item)),
+                Some(&Loc::one(wh)),
+                Some(module_sdk_ledger::typed::AnyItemRef(item)),
                 Some(MomentBound::Before(from)),
             )? {
                 if is_regrading(&r.request) {
@@ -136,8 +141,8 @@ impl Calculator for RegradingCalculator {
 fn is_regrading(req: &CostingRequest) -> bool {
     req.attrs
         .as_ref()
-        .and_then(|a| a.get(engine::stock::RECEIVE_AS))
-        .and_then(|r| r.get(engine::stock::FIXED))
+        .and_then(|a| a.get(module_sdk_ledger::stock::RECEIVE_AS))
+        .and_then(|r| r.get(module_sdk_ledger::stock::FIXED))
         .is_some_and(|f| !f.is_null())
 }
 
@@ -152,7 +157,7 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
         return Ok(());
     }
     let app = tx.app();
-    let rates = engine::vat::VatRates::on(&tx.read(), doc.date)?;
+    let rates = VatRates::on(&tx.read(), doc.date)?;
     let requests: Vec<CostingRequest> = tx
         .recorder_costing_requests(id)?
         .into_iter()
@@ -167,16 +172,16 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
         }
     }
     let read = tx.read();
-    let tax = engine::vat::liability::vat_tax_id(&read)?;
+    let tax = liability::vat_tax_id(&read)?;
     let shortage = ExpenseItem::SHORTAGE
         .find(&read)?
         .map(|i| i.id().to_string());
     let mut set = MovementSet::new();
-    let mut by_rate: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+    let mut by_rate: BTreeMap<module_sdk_ledger::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
     for req in &requests {
-        let Some(engine::stock::CostTarget::Receive(ReceiveSpec {
+        let Some(CostTarget::Receive(ReceiveSpec {
             fixed: Some(fixed), ..
-        })) = engine::stock::cost_target(app, req)?
+        })) = module_sdk_ledger::stock::cost_target(app, req)?
         else {
             continue;
         };
@@ -198,12 +203,11 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
         let Some(VatMark { rate }) = req.attr::<VatMark>()? else {
             continue;
         };
-        let line = engine::vat::conditional::ConditionalLine {
+        let line = conditional::ConditionalLine {
             rate,
             min_base: None,
         };
-        let Some((base, vat)) = engine::vat::conditional::liability(&rates, &line, difference)
-        else {
+        let Some((base, vat)) = conditional::liability(&rates, &line, difference) else {
             continue;
         };
         if vat.is_zero() {
@@ -219,22 +223,13 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
             doc.number
         ));
         entry.dr_sub = [shortage.clone(), None, None];
-        set.entry(engine::vat::liability::direct(
-            entry.line(req.line_no),
-            tax.as_deref(),
-        ));
+        set.entry(liability::direct(entry.line(req.line_no), tax.as_deref()));
         let e = by_rate.entry(rate).or_insert((Amount::ZERO, Amount::ZERO));
         e.0 += base;
         e.1 += vat;
     }
     for (rate, (base, vat)) in by_rate {
-        set.movement(engine::vat::conditional::event(
-            &rates,
-            rate,
-            base,
-            vat,
-            &doc.doc_type,
-        ));
+        set.movement(conditional::event(&rates, rate, base, vat, &doc.doc_type));
     }
     if set.is_empty() {
         return Ok(());

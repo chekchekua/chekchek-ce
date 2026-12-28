@@ -16,11 +16,12 @@ use crate::payroll::registers::ledger_rules::{
     ACCRUING, GPH_OTHER, SETTLEMENT, base_meta, employee_of, mismatch, signed_value, under_any,
 };
 use chrono::NaiveDate;
-use engine::kinds;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, RegisterRecord, TypedRow};
-use engine::{CheckCtx, Finding, Invariant, InvariantKind, RecorderData, RuleMeta};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::posting::memo;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::{CheckCtx, Finding, Invariant, InvariantKind, RecorderData, RuleMeta};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -134,7 +135,7 @@ pub(crate) fn signed(sign: i8, a: Amount) -> Amount {
 /// `bound`, excluding the movements of `exclude`. Each kind reads one key of the movement index
 /// (employee, kind, month of action): the employee's facts for one month, not the history.
 pub fn employee_action_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     action: Period,
@@ -167,7 +168,7 @@ pub fn month_facts(
     bound: MomentBound,
     exclude: Option<AnyDocRef>,
 ) -> Result<std::rc::Rc<Vec<AccrualFact>>> {
-    engine::posting::memo::remember(ctx, MonthFactsKey(*org, month, bound, exclude), || {
+    memo::remember(ctx, MonthFactsKey(*org, month, bound, exclude), || {
         month_facts_of(ctx, org, month, bound, exclude).map(std::rc::Rc::new)
     })
 }
@@ -176,7 +177,7 @@ pub fn month_facts(
 /// `month`. This is what a calculation keeps once for every employee itself
 /// ([`crate::payroll::calc::Env::month_facts`]).
 pub fn month_facts_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     month: Period,
     bound: MomentBound,
@@ -199,7 +200,7 @@ pub fn month_facts_of(
 /// of `exclude`. It reads one index key (the employee) from a date: the employee's facts for a
 /// year, not the history.
 pub fn employee_facts_from(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     from: NaiveDate,
@@ -227,7 +228,7 @@ pub fn employee_facts_from(
 /// months it needs, not the history). The result is a superset of `months`, so readers filter by
 /// their own months.
 pub fn employee_months_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     months: &[Period],
@@ -249,7 +250,10 @@ pub fn employee_months_facts(
 }
 
 /// The accrual facts of the document `recorder` (its movements by its key).
-pub fn recorder_facts(ctx: &dyn engine::BoundedReads, recorder: &Id) -> Result<Vec<AccrualFact>> {
+pub fn recorder_facts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    recorder: &Id,
+) -> Result<Vec<AccrualFact>> {
     let list = ctx
         .recorder_movements(recorder)?
         .into_iter()
@@ -262,7 +266,7 @@ pub fn recorder_facts(ctx: &dyn engine::BoundedReads, recorder: &Id) -> Result<V
 /// dimension), dated after `after`, visible at `bound`, excluding the movements of `exclude`: a
 /// read by the register key. A filter without the employee is an internal error.
 fn employee_key_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     filter: &DimFilter,
     after: Option<MomentBound>,
@@ -282,11 +286,21 @@ fn employee_key_facts(
     ))
 }
 
+/// The accruals that the posted document `recorder` wrote.
+pub fn recorder_accruals(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    recorder: AnyDocRef,
+) -> Result<Vec<AccrualFact>> {
+    let list = ctx.movements(&MovementQuery::new(ACCRUALS, *org).recorder(recorder.id()))?;
+    Ok(facts_of(list))
+}
+
 /// The accrual history for the averages, visible at `bound`, without the document `exclude`: the
 /// register's movements ([`accrual_moves`]) and the initial data earnings (`payroll.history`)
 /// posted before `bound`, that is, the earnings of months before the program that the averages use.
 pub fn accrual_facts(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     employee: Option<&Ref<kinds::Employee>>,
     bound: MomentBound,
@@ -338,7 +352,7 @@ pub fn accrual_moves(
 /// read by the register key, whose lead dimension is the employee. The form of a document paid by
 /// the average reads them.
 pub fn employee_accrual_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     bound: MomentBound,
@@ -358,7 +372,7 @@ pub fn employee_accrual_facts(
 /// ([`employee_accrual_facts`]) and initial data (`payroll.history`, not a movement) by the index
 /// of the parties ([`InitialData::load_of`]).
 pub fn employee_average_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<kinds::Employee>,
     bound: MomentBound,

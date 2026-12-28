@@ -11,10 +11,11 @@
 //! 13 п. 31: the liability at amortised cost).
 
 use chrono::{Months, NaiveDate};
-use engine::acc;
-use engine::ports::CurrentPortion;
-use engine::prelude::*;
-use kernel::{Exact, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::{Exact, Rounding};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::ports::CurrentPortion;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::accounts::is_long_term_account;
 use crate::model::at::At;
@@ -32,7 +33,7 @@ pub(super) fn current_portions(
     let chart = ctx.chart()?;
     // НП(С)БО 11 п. 4 абз. 2: the part due within the horizon of the current liabilities from
     // the balance date
-    let months = engine::norms::keys::CURRENT_LIABILITY_MONTHS.on(ctx, date)?;
+    let months = keys::CURRENT_LIABILITY_MONTHS.on(ctx, date)?;
     // saturate: the last representable date has no months after it
     let limit = date.checked_add_months(Months::new(months)).unwrap_or(date);
     let at = At::end_of(date);

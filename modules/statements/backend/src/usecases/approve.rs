@@ -4,15 +4,15 @@
 //! values and the ledger fingerprint. A later approval of the same period supersedes the earlier
 //! one.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::Consent;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::Consent;
 
 use crate::queries::package::approve;
 use crate::queries::store::{self, StoredRun};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ApproveInput {
         org: ["required", "uuid"],
@@ -30,14 +30,14 @@ impl Command for Approve {
     const ACCESS: Access = Access::processor("statements.packageScreen", ProcAction::Run);
     const DESCRIPTION: &'static str = "Затвердити фінансову звітність періоду і зберегти знімок";
     /// An unknown organization; the statements have errors.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::Business,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::Business,
     ];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["statements.check"],
         next: &["statements.approval.list"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("to", "Кінець звітного періоду"),
@@ -52,7 +52,7 @@ impl Command for Approve {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<StoredRun>()
+        module_sdk_ledger::usecase::result_schema_of::<StoredRun>()
     }
 
     fn respond(&self, id: &Id, ctx: &dyn InteractiveReads) -> Result<Value> {

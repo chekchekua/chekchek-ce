@@ -2,6 +2,8 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::error::{Error, Result};
+
 /// A moment written as text: RFC 3339 UTC with milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Stamp(DateTime<Utc>);
@@ -17,6 +19,13 @@ impl Stamp {
     /// its application ([`crate::App::stamp`]).
     pub fn now() -> Stamp {
         Stamp(Utc::now())
+    }
+
+    /// The moment written as `text` ([`Stamp::FORMAT`]).
+    pub fn parse(text: &str) -> Result<Stamp> {
+        DateTime::parse_from_rfc3339(text)
+            .map(|at| Stamp(at.to_utc()))
+            .map_err(Error::internal)
     }
 
     /// The moment.

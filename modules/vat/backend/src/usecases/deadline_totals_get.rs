@@ -3,13 +3,13 @@
 //! and the sums with the sign of an adjustment. It adds up the lines that the list reads ready-made
 //! (`deadline_lines`, M3 Memo).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::invoices::registers::erpn::deadline_lines::deadline_lines;
-use crate::invoices::registers::erpn::simulator::PeriodTotals;
+use crate::invoices::registers::erpn::status_lines::PeriodTotals;
 
 use super::DeadlinesInput;
 
@@ -25,20 +25,20 @@ impl Query for DeadlineTotalsGet {
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
     /// The remembered lines of the list first; a computation only when they must be computed
     /// again.
-    type Speed = engine::usecase::FastOrComputes;
+    type Speed = module_sdk_ledger::usecase::FastOrComputes;
     type Input = DeadlinesInput;
     type Output = PeriodTotals;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute<'c>(
         &self,
         input: DeadlinesInput,
-        phase: &'c engine::usecase::Phase<'c>,
-    ) -> Result<engine::usecase::FastOrComputesAnswer<PeriodTotals>> {
-        engine::verdict::escalation::fast_or_computes(phase, |ctx| {
+        phase: &'c module_sdk_ledger::usecase::Phase<'c>,
+    ) -> Result<module_sdk_ledger::usecase::FastOrComputesAnswer<PeriodTotals>> {
+        module_sdk_ledger::verdict::escalation::fast_or_computes(phase, |ctx| {
             super::require_org(ctx, &input.org)?;
             if input.from > input.to {
                 return Err(Error::field("from", "Початок періоду пізніший за кінець"));

@@ -1,13 +1,24 @@
 //! Print helpers shared by several forms of the module (the general ones are in the `print` crate):
 //! the document a form prints, items and names as printed, signatures, the costs of the costing
-//! lines and a report table (for the commission, the shared `print::commission`).
+//! lines and a report table (for the commission, the shared
+//! `module_sdk_ledger::print::commission`).
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use print::data::{self, Frame, Signature, Table};
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Frame, Signature, Table},
+};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use serde::Serialize;
+
+/// A field of a draft as its form shows it: a blank number prints as zero, a blank text prints blank,
+/// to be filled in by hand.
+pub(crate) fn shown<T: Default>(value: Option<T>) -> T {
+    // saturate: a printed draft shows its blank fields the way the form on the screen does
+    value.unwrap_or_default()
+}
 
 /// The document a form prints.
 pub(crate) fn document<'a>(input: PrintInput<'a>, title: &str) -> Result<&'a Document> {
@@ -73,10 +84,10 @@ pub(crate) fn person_sign(
     ctx: &PrintCtx<'_>,
     role: &str,
     position: &str,
-    employee: Option<Ref<engine::kinds::Employee>>,
+    employee: Option<Ref<module_sdk_ledger::kinds::Employee>>,
     on: Date,
 ) -> Result<Signature> {
-    let person = engine::people::signatory_of(ctx, employee, on)?;
+    let person = module_sdk_ledger::people::signatory_of(ctx, employee, on)?;
     let mut s = Signature::of(role, person.as_ref());
     if s.position.trim().is_empty() {
         s.position = position.to_string();
@@ -90,7 +101,7 @@ pub(crate) fn sign(role: &str, position: &str, full_name: &str) -> Signature {
     Signature::new(
         role,
         position,
-        &engine::kernel::SignatoryName::of(full_name),
+        &module_sdk_ledger::kernel::SignatoryName::of(full_name),
     )
 }
 
@@ -106,7 +117,7 @@ pub(crate) struct ReportNote<'a> {
     pub org: &'a Party,
     pub lines: Value,
     pub note: &'a str,
-    pub signatures: [Signature; 2],
+    pub signatures: [Option<Signature>; 2],
 }
 
 impl<'a> ReportNote<'a> {
@@ -123,13 +134,13 @@ impl<'a> ReportNote<'a> {
             frame: Frame::report(title, &result.subtitle, true),
             title,
             subtitle: &result.subtitle,
-            date: kernel::format_date_ua(date),
+            date: module_sdk_ledger::kernel::format_date_ua(date),
             org,
             lines: report_table(result, keys, true),
             note,
             signatures: [
-                sign("Склав", "Бухгалтер", ""),
-                sign("Перевірив", "Головний бухгалтер", &org.accountant),
+                Some(sign("Склав", "Бухгалтер", "")),
+                Signature::accountant("Перевірив", org),
             ],
         }
     }
@@ -169,7 +180,7 @@ pub(crate) fn report_table(result: &ReportResult, keys: &[&str], landscape: bool
                         .unwrap_or_else(|| "string".into());
                     r.cells
                         .get(*k)
-                        .map(|v| print::generic::report_cell(&ty, v))
+                        .map(|v| module_sdk_ledger::print::generic::report_cell(&ty, v))
                         // saturate: a row without cells prints blank
                         .unwrap_or_default()
                 })
@@ -195,7 +206,7 @@ pub(crate) fn report_table(result: &ReportResult, keys: &[&str], landscape: bool
             result
                 .totals
                 .get(*k)
-                .map(|v| print::generic::report_cell(&ty, v))
+                .map(|v| module_sdk_ledger::print::generic::report_cell(&ty, v))
                 // saturate: a report without a result prints none
                 .unwrap_or_default()
         })

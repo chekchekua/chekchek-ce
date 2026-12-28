@@ -70,7 +70,7 @@ class LedgerApi {
   }) async => [
     for (final j in await _list('meta.accounts', {
       if (search != null && search.isNotEmpty) 'search': search,
-      if (choice != null) 'choice': choiceRequestToJson(choice),
+      'choice': ?_choiceOf(choice),
       if (prefixes != null && prefixes.isNotEmpty) 'prefixes': prefixes,
       if (leafOnly) 'leafOnly': true,
     }))
@@ -78,6 +78,14 @@ class LedgerApi {
   ];
 
   // --- catalogs -----------------------------------------------------------
+
+  /// The `choice` of a call. The choice parameters are those of the metadata;
+  /// a field of an external service has none, and the server does not know it
+  /// there, so its list is the whole catalog.
+  static JsonMap? _choiceOf(ChoiceRequest? choice) =>
+      choice == null || isServiceField(choice.field)
+      ? null
+      : choiceRequestToJson(choice);
 
   /// `catalog.list`. [choice] asks the server to apply the choice parameters of
   /// that form field (the answer lists the chips in `applied`); [choiceAll]
@@ -112,8 +120,8 @@ class LedgerApi {
         if (includeDeleted) 'includeDeleted': true,
         if (groupsOnly) 'groupsOnly': true,
         'limit': limit,
-        if (choice != null) 'choice': choiceRequestToJson(choice),
-        if (choice != null && choiceAll) 'choiceAll': true,
+        'choice': ?_choiceOf(choice),
+        if (_choiceOf(choice) != null && choiceAll) 'choiceAll': true,
         if (dataIn != null && dataIn.isNotEmpty) 'dataIn': dataIn,
         if (orderBy != null) ...{'orderBy': orderBy, 'ascending': ascending},
         // The page that holds this item (a picker opens on the field's value);
@@ -177,7 +185,7 @@ class LedgerApi {
         'type': type,
         'subtype': ?subtype,
         'org': ?org,
-        if (choice != null) 'choice': choiceRequestToJson(choice),
+        'choice': ?_choiceOf(choice),
         if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
         'parent': ?parent,
         if (isGroup) 'isGroup': true,
@@ -275,8 +283,8 @@ class LedgerApi {
         'partyRole': ?partyRole,
         'limit': limit,
         if (after != null) 'after': after else 'offset': offset,
-        if (choice != null) 'choice': choiceRequestToJson(choice),
-        if (choice != null && choiceAll) 'choiceAll': true,
+        'choice': ?_choiceOf(choice),
+        if (_choiceOf(choice) != null && choiceAll) 'choiceAll': true,
         if (where != null && where.isNotEmpty)
           'where': {for (final e in where.entries) e.key: e.value.toJson()},
         'orderBy': ?(orderBy == null ? null : upperSnake(orderBy)),
@@ -313,16 +321,21 @@ class LedgerApi {
 
   Future<Document> docGet(String id) => _doc('doc.get', {'id': id});
 
+  /// `doc.new`: a new unsaved draft, blank or entered on [basedOn]. [date] is
+  /// kept as given. [workDate] is a day of the period the user works in: the
+  /// server moves it past the closed period and past the base document.
   Future<Document> docNew(
     String type,
     String org, {
     String? basedOn,
     String? date,
+    String? workDate,
   }) => _doc('doc.new', {
     'type': type,
     'org': org,
     'basedOn': ?basedOn,
     'date': ?date,
+    'workDate': ?workDate,
   });
 
   /// `doc.recalculate`. [changed] are the paths the user changed since the last
@@ -349,6 +362,31 @@ class LedgerApi {
         ? FormCommandDocument(Document.fromJson(answer))
         : FormCommandValues(answer);
   }
+
+  /// `ext.list`: the fields and the buttons the external services of the
+  /// database added to the forms. A server without the method has none.
+  Future<List<ExtDefinition>> extDefinitions() async {
+    try {
+      final r = JsonReader(await _map('ext.list'));
+      return [for (final j in r.mapList('items')) ExtDefinition.fromJson(j)];
+    } on RpcException catch (e) {
+      if (e.code == RpcErrorCode.methodNotFound) return const [];
+      rethrow;
+    }
+  }
+
+  /// `webhook.action.run`: sends [doc] as it is on the form to the service and
+  /// returns its answer. Nothing is written.
+  Future<ServiceAnswer> runServiceAction(
+    ExtActionMeta action,
+    Document doc,
+  ) async => ServiceAnswer.fromJson(
+    await _map('webhook.action.run', {
+      'service': action.service,
+      'action': action.code,
+      'doc': doc.toJson(),
+    }),
+  );
 
   /// Runs a module form command (`DocumentTypeMeta.commands`): sends `{doc}`
   /// and the [params] the command asked for (`CommandMeta.params`) and returns
@@ -378,6 +416,21 @@ class LedgerApi {
     'number': number,
     'expectedVersion': expectedVersion,
   });
+
+  /// `doc.requisites.get`: the requisites of the parties the document prints
+  /// with, against their cards.
+  Future<DocumentRequisites> docRequisites(String id) async =>
+      DocumentRequisites.fromJson(
+        asJsonMap(
+          await rpc.call('doc.requisites.get', {'id': id}),
+          'doc.requisites.get',
+        ),
+      );
+
+  /// `doc.requisites.refresh` («Оновити реквізити з карток»): the document
+  /// prints with the cards now; the document and its entries do not change.
+  Future<Document> docRequisitesRefresh(String id) =>
+      _doc('doc.requisites.refresh', {'id': id});
 
   Future<Document> docMarkDeleted(String id, bool mark) =>
       _doc('doc.markDeleted', {'id': id, 'mark': mark});

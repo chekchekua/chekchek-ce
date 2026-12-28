@@ -1,11 +1,11 @@
 //! Databases after a server start (`server::upgrade`). Before the server answers, it already knows
 //! that a database of an older build (one lacking a later migration of the next build, declared
-//! with its `Touches`) has to wait. A call to it is rejected immediately with 1009 `UPGRADING`
-//! «База оновлюється після оновлення програми…» (the database is not opened on the thread of the
-//! call). The background brings it up to this build and records that in the server journal, and
+//! with its `Touches`) has to wait. A call to it waits a few seconds and is then rejected with
+//! 1009 `UPGRADING` «База оновлюється після оновлення програми…» (the database is not opened on the
+//! thread of the call). The background brings it up to this build and records that in the server journal, and
 //! `GET /health` and `infobase.list` report the state. A current database is not touched. The
 //! closing of months again after an upgrade is covered by `edition/tests/product/upgrade.rs`
-//! (`upgrade::a_volume_base_is_closed_again_by_the_server_after_its_start`).
+//! (`upgrade::a_volume_base_is_checked_by_the_server_after_its_start`).
 
 use crate::build_app;
 use serde_json::{Value, json};
@@ -121,8 +121,7 @@ async fn a_base_of_an_older_build_is_upgraded_in_the_background_after_the_start(
     let current = current["result"]["id"].as_str().expect("id").to_string();
     drop(c);
 
-    // At the start the old database waits before any call, and a call to it is rejected
-    // immediately.
+    // At the start the old database waits before any call, and a call to it does not open it.
     let c = start_next(dir.path());
     let upgrades = &c.services().upgrades;
     // Nothing runs yet: `start` starts the background.
@@ -327,6 +326,66 @@ async fn a_base_another_copy_holds_waits_and_is_not_failed() {
     assert_eq!(state.state, UpgradeState::Done, "{state:?}");
 }
 
+/// A call of a session to a database that is being upgraded waits for it (`upgrade::PATIENCE`) and
+/// is answered, so a short upgrade after a restart goes unnoticed. Past the wait it gets 1009
+/// `UPGRADING`, which the client repeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_of_a_session_waits_for_its_base_to_be_upgraded() {
+    use std::time::Duration;
+    let dir = tempfile::Builder::new()
+        .prefix("oblik-upgrade-wait-")
+        .tempdir()
+        .expect("a data directory");
+    let mut before = crate::app_builder();
+    before.server_build("the build before");
+    let c = start_with(dir.path(), before.build().expect("the build before"));
+    let created = rpc(
+        &c,
+        "infobase.create",
+        json!({"serverPassword": crate::app_client::ADMIN_PASSWORD, "name": "База з сеансом",
+               "template": "empty",
+               "firstUser": {"name": "Ганна Коваль", "password": crate::app_client::PASSWORD}}),
+    )
+    .await;
+    let old = created["result"]["id"].as_str().expect("id").to_string();
+    let caller = server::Caller {
+        token: created["result"]["token"].as_str().map(str::to_string),
+        ..server::Caller::local()
+    };
+    drop(c);
+
+    let c = start_with(
+        dir.path(),
+        crate::app_builder().build().expect("this build"),
+    );
+    let dirs = c.services().bases().expect("a catalog");
+    let file = dirs
+        .layout()
+        .resolve(&dirs.entry(&old).expect("the base").file);
+    // The upgrade cannot end while another connection holds the write lock.
+    let other = rusqlite::Connection::open(&file).expect("the file of the base");
+    other.execute_batch("BEGIN EXCLUSIVE").expect("the lock");
+    assert!(server::upgrade::start(&c, false), "the base waits");
+    let ask = |patience: Duration| {
+        let state = (*c).clone().with_upgrade_patience(patience);
+        let caller = caller.clone();
+        async move {
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "catalog.list",
+                              "params": {"type": "counterparty"}});
+            let out = state.dispatch_as(list.to_string(), caller).await;
+            out.response.expect("an answer")
+        }
+    };
+
+    let refused = ask(Duration::ZERO).await;
+    assert_eq!(refused["error"]["data"]["kind"], "UPGRADING", "{refused}");
+    let waiting = tokio::spawn(ask(Duration::from_secs(120)));
+    other.execute_batch("COMMIT").expect("the lock let go");
+    drop(other);
+    let answered = waiting.await.expect("the call");
+    assert!(answered["result"]["items"].is_array(), "{answered}");
+}
+
 /// The progress of a rebuild in the state of a database shows the step, the number of steps and
 /// what is being rebuilt.
 #[test]
@@ -346,7 +405,7 @@ fn the_progress_of_a_rebuild_says_what_is_rebuilt() {
     );
 }
 
-/// A waiting database rejects calls immediately with 1009 `UPGRADING` and a message for the user.
+/// A waiting database rejects calls with 1009 `UPGRADING` and a message for the user.
 #[test]
 fn the_refusal_says_the_base_is_upgraded_after_an_update() {
     let e = server::upgrade::Upgrades::refusal();

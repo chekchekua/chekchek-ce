@@ -1154,71 +1154,10 @@ pub fn declaration_errors(
         }
         let key = m.key();
         for g in &m.groups {
-            if g.key_dims() != key {
-                errors.push(format!(
-                    "{who}: every group has the same key dimensions {key:?}, not {:?}",
-                    g.key_dims()
-                ));
-            }
-            for (d, _) in g.when.iter() {
-                if def.dim_index(d).is_err() {
-                    errors.push(format!("{who}: unknown dimension `{d}` of a selector"));
-                }
-            }
-            for (d, _) in &g.dims {
-                if def.dim_index(d).is_err() {
-                    errors.push(format!("{who}: unknown dimension `{d}`"));
-                }
-            }
-            if g.sign != 1 && g.sign != -1 {
-                errors.push(format!("{who}: the sign of a group is +1 or −1"));
-            }
-            // The key matches the chart: every leaf account of the group carries the subconto kinds
-            // of the key (otherwise the comparison would silently be coarser).
-            if let Some(chart) = chart {
-                for a in &g.accounts {
-                    if chart.get(a).is_none() {
-                        errors.push(format!("{who}: account {a} is not in the standard chart"));
-                        continue;
-                    }
-                    for leaf in chart.leaves(a) {
-                        for kind in g.key_kinds() {
-                            if leaf.subconto_index(kind).is_none() {
-                                errors.push(format!(
-                                    "{who}: account {} has no subconto `{kind}` of the key",
-                                    leaf.code
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            group_errors(&who, &def, &key, g, chart, &mut errors);
         }
         for r in &m.resources {
-            match def.resource_index(r.resource) {
-                Err(_) => errors.push(format!("{who}: unknown resource `{}`", r.resource)),
-                Ok(ri) => {
-                    let kind = def.resources[ri].kind;
-                    let fits = match r.measure {
-                        Measure::Qty => kind == ResourceKind::Qty,
-                        Measure::Amount | Measure::Currency => kind == ResourceKind::Amount,
-                    };
-                    if !fits {
-                        errors.push(format!(
-                            "{who}: resource `{}` has another kind than its measure",
-                            r.resource
-                        ));
-                    }
-                }
-            }
-            if let Some(rule) = r.rule
-                && !rule_registered(rule.code)
-            {
-                errors.push(format!(
-                    "{who}: the rule `{}` of resource `{}` is not registered",
-                    rule.code, r.resource
-                ));
-            }
+            resource_errors(&who, &def, r, rule_registered, &mut errors);
         }
         if let Some(f) = m.filter
             && def.dim_index(f.dim).is_err()
@@ -1238,76 +1177,178 @@ pub fn declaration_errors(
                 "{who}: «Інша операція» is checked before its direction is known: Any or None"
             ));
         }
-        // No two mirrors keep the same account unless the later one refines the earlier. A mirror
-        // of one source may share its accounts (the source partitions the entries and the mirror
-        // has no typed side).
-        for earlier in &mirrors[..i] {
-            if m.refines.contains(&earlier.register)
-                || earlier.register == m.register
-                || !m.has_typed_side()
-                || !earlier.has_typed_side()
-            {
-                continue;
-            }
-            let overlap: BTreeSet<String> = m
-                .groups
-                .iter()
-                .flat_map(|g| g.accounts.iter())
-                .filter(|a| {
-                    earlier
-                        .groups
-                        .iter()
-                        .flat_map(|g| g.accounts.iter())
-                        .any(|b| {
-                            let under = |x: &str, y: &str| match chart {
-                                Some(c) if c.get(x).is_some() => c.is_under(x, y),
-                                _ => x.starts_with(y),
-                            };
-                            under(a, b) || under(b, a)
-                        })
-                })
-                .map(|a| (*a).to_string())
-                .collect();
-            if !overlap.is_empty() {
-                errors.push(format!(
-                    "{who}: accounts {overlap:?} are kept by the mirror of `{}`; a mirror that overlaps names it in `refines`",
-                    earlier.register
-                ));
-            }
-        }
+        overlap_errors(&who, m, &mirrors[..i], chart, &mut errors);
         if m.register == ANY_ACCOUNT {
             errors.push(format!("{who}: invalid register code"));
         }
-        // A guarded account is kept by no mirror (else its typed side would be ambiguous).
-        if !m.guards.is_empty() && !m.has_typed_side() {
-            errors.push(format!(
-                "{who}: a mirror of one source has no typed side and guards no account"
-            ));
+        guard_errors(&who, m, mirrors, chart, &mut errors);
+    }
+    errors
+}
+
+fn group_errors(
+    who: &str,
+    def: &RegisterDef,
+    key: &[&'static str],
+    g: &MirrorGroup,
+    chart: Option<&Chart>,
+    errors: &mut Vec<String>,
+) {
+    if g.key_dims() != key {
+        errors.push(format!(
+            "{who}: every group has the same key dimensions {key:?}, not {:?}",
+            g.key_dims()
+        ));
+    }
+    for (d, _) in g.when.iter() {
+        if def.dim_index(d).is_err() {
+            errors.push(format!("{who}: unknown dimension `{d}` of a selector"));
         }
-        for g in m.guards {
-            if let Some(chart) = chart
-                && chart.get(g).is_none()
-            {
-                errors.push(format!(
-                    "{who}: guarded account {g} is not in the standard chart"
-                ));
+    }
+    for (d, _) in &g.dims {
+        if def.dim_index(d).is_err() {
+            errors.push(format!("{who}: unknown dimension `{d}`"));
+        }
+    }
+    if g.sign != 1 && g.sign != -1 {
+        errors.push(format!("{who}: the sign of a group is +1 or −1"));
+    }
+    // The key matches the chart: every leaf account of the group carries the subconto kinds
+    // of the key (otherwise the comparison would silently be coarser).
+    if let Some(chart) = chart {
+        for a in &g.accounts {
+            if chart.get(a).is_none() {
+                errors.push(format!("{who}: account {a} is not in the standard chart"));
+                continue;
             }
-            for other in mirrors.iter().filter(|o| o.has_typed_side()) {
-                if other
-                    .groups
-                    .iter()
-                    .flat_map(|gr| gr.accounts.iter())
-                    .any(|a| g.starts_with(a) || a.starts_with(g))
-                {
-                    errors.push(format!(
-                        "{who}: guarded account {g} is kept by the mirror of `{}`",
-                        other.register
-                    ));
+            for leaf in chart.leaves(a) {
+                for kind in g.key_kinds() {
+                    if leaf.subconto_index(kind).is_none() {
+                        errors.push(format!(
+                            "{who}: account {} has no subconto `{kind}` of the key",
+                            leaf.code
+                        ));
+                    }
                 }
             }
         }
     }
-    errors
+}
+
+fn resource_errors(
+    who: &str,
+    def: &RegisterDef,
+    r: &MirrorResource,
+    rule_registered: &dyn Fn(&str) -> bool,
+    errors: &mut Vec<String>,
+) {
+    match def.resource_index(r.resource) {
+        Err(_) => errors.push(format!("{who}: unknown resource `{}`", r.resource)),
+        Ok(ri) => {
+            let kind = def.resources[ri].kind;
+            let fits = match r.measure {
+                Measure::Qty => kind == ResourceKind::Qty,
+                Measure::Amount | Measure::Currency => kind == ResourceKind::Amount,
+            };
+            if !fits {
+                errors.push(format!(
+                    "{who}: resource `{}` has another kind than its measure",
+                    r.resource
+                ));
+            }
+        }
+    }
+    if let Some(rule) = r.rule
+        && !rule_registered(rule.code)
+    {
+        errors.push(format!(
+            "{who}: the rule `{}` of resource `{}` is not registered",
+            rule.code, r.resource
+        ));
+    }
+}
+
+/// No two mirrors keep the same account unless the later one (`m`) refines an earlier one. A mirror
+/// of one source may share its accounts (the source partitions the entries and the mirror has no
+/// typed side).
+fn overlap_errors(
+    who: &str,
+    m: &Mirror,
+    earlier: &[Mirror],
+    chart: Option<&Chart>,
+    errors: &mut Vec<String>,
+) {
+    for earlier in earlier {
+        if m.refines.contains(&earlier.register)
+            || earlier.register == m.register
+            || !m.has_typed_side()
+            || !earlier.has_typed_side()
+        {
+            continue;
+        }
+        let overlap: BTreeSet<String> = m
+            .groups
+            .iter()
+            .flat_map(|g| g.accounts.iter())
+            .filter(|a| {
+                earlier
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.accounts.iter())
+                    .any(|b| {
+                        let under = |x: &str, y: &str| match chart {
+                            Some(c) if c.get(x).is_some() => c.is_under(x, y),
+                            _ => x.starts_with(y),
+                        };
+                        under(a, b) || under(b, a)
+                    })
+            })
+            .map(|a| (*a).to_string())
+            .collect();
+        if !overlap.is_empty() {
+            errors.push(format!(
+                "{who}: accounts {overlap:?} are kept by the mirror of `{}`; a mirror that overlaps names it in `refines`",
+                earlier.register
+            ));
+        }
+    }
+}
+
+/// A guarded account is kept by no mirror (else its typed side would be ambiguous).
+fn guard_errors(
+    who: &str,
+    m: &Mirror,
+    mirrors: &[Mirror],
+    chart: Option<&Chart>,
+    errors: &mut Vec<String>,
+) {
+    if !m.guards.is_empty() && !m.has_typed_side() {
+        errors.push(format!(
+            "{who}: a mirror of one source has no typed side and guards no account"
+        ));
+    }
+    for g in m.guards {
+        if let Some(chart) = chart
+            && chart.get(g).is_none()
+        {
+            errors.push(format!(
+                "{who}: guarded account {g} is not in the standard chart"
+            ));
+        }
+        for other in mirrors.iter().filter(|o| o.has_typed_side()) {
+            if other
+                .groups
+                .iter()
+                .flat_map(|gr| gr.accounts.iter())
+                .any(|a| g.starts_with(a) || a.starts_with(g))
+            {
+                errors.push(format!(
+                    "{who}: guarded account {g} is kept by the mirror of `{}`",
+                    other.register
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

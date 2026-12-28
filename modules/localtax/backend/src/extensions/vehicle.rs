@@ -2,13 +2,13 @@
 //! extension `Of<Vehicle>`). A passenger car is an object of the transport tax (пп. 267.2.1 ПКУ;
 //! the rows of J0303604) when its card is marked `transportTax`.
 
-use engine::core_catalogs::{Vehicle, VehicleData, VehicleFuel, VehicleType};
-use engine::extension::{ExtDecl, ExtRow, Extension, Of, Read, TargetField};
-use engine::kinds::ExpenseItem;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, DocFields, DocTables, FieldSet, Ref, TypedRow};
-use kernel::{Month, Year};
+use module_sdk_ledger::core_catalogs::{Vehicle, VehicleData, VehicleFuel, VehicleType};
+use module_sdk_ledger::extension::{ExtDecl, ExtRow, Extension, Of, Read, TargetField};
+use module_sdk_ledger::kernel::{Month, Year};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, DocFields, DocTables, FieldSet, Ref, TypedRow};
 
 use crate::model::catalogs::common::{CardTable, typed_text};
 use crate::model::catalogs::luxury_car_entry::LuxuryEntry;
@@ -16,7 +16,7 @@ use crate::model::catalogs::place;
 use crate::model::catalogs::territorial_community::TerritorialCommunity;
 
 /// The shared catalog of vehicles (core); the module adds the section «Транспортний податок».
-pub use engine::core_catalogs::VEHICLE;
+pub use module_sdk_ledger::core_catalogs::VEHICLE;
 
 /// The `transportTax` values for which the section's fields are shown.
 const TAX: &[&str] = &["true"];
@@ -69,14 +69,15 @@ pub struct TransportTaxOnVehicle {
     pub tax_expense_item: Option<Ref<ExpenseItem>>,
 }
 
-/// A mark of the list of the Ministry of Economy for a year (`luxuryList`).
+/// A mark of the list of the Ministry of Economy for a year (`luxuryList`): only for a car checked for
+/// the transport tax, so the card of a lorry has no such table.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct LuxuryMarkRow {
-    #[field(label = "Рік переліку", ctor = int)]
+    #[field(label = "Рік переліку", ctor = int, visible_when(Condition::field_in(TransportTaxOnVehicle::F.transport_tax, TAX)))]
     pub year: Year,
-    #[field(label = "Є в переліку")]
+    #[field(label = "Є в переліку", visible_when(Condition::field_in(TransportTaxOnVehicle::F.transport_tax, TAX)))]
     pub listed: bool,
-    #[field(label = "Рядок переліку")]
+    #[field(label = "Рядок переліку", visible_when(Condition::field_in(TransportTaxOnVehicle::F.transport_tax, TAX)))]
     pub list_entry: Option<Ref<LuxuryEntry>>,
 }
 
@@ -157,10 +158,10 @@ fn vehicle_errors(d: &Row) -> Vec<FieldError> {
     }
     // saturate: a blank VIN on a card stays blank
     let vin = card.vin.unwrap_or_default();
-    if !engine::core_catalogs::vin_ok(vin.trim()) {
+    if !module_sdk_ledger::core_catalogs::vin_ok(vin.trim()) {
         errors.push(FieldError::new(
             path(v.vin.name()),
-            engine::core_catalogs::vin_message(vin.trim()),
+            module_sdk_ledger::core_catalogs::vin_message(vin.trim()),
         ));
     }
     missing(

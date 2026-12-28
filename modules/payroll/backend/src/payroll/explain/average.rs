@@ -17,13 +17,14 @@
 //! and the cases.
 
 use chrono::NaiveDate;
-use engine::Basis;
+use module_sdk_ledger::Basis;
+use module_sdk_ledger::kernel::format_date_ua;
 
 use crate::payroll::model::norms as payroll_norms;
-use engine::explain::{CalcRule, CalcRules, Tone};
-use engine::norms::keys;
-use engine::prelude::*;
-use kernel::trace::{Node, NodeKind, Trace, TraceTable, Unit};
+use module_sdk_ledger::explain::{CalcRule, CalcRules, Tone};
+use module_sdk_ledger::kernel::trace::{Node, NodeKind, Trace, TraceTable, Unit};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::text::{fmt_amount, fmt_exact};
 use crate::hr::doc_types;
@@ -89,12 +90,7 @@ pub fn cap_label(kind: CapKind, month: Period, avg_days: Decimal) -> String {
 /// earnings. `months` lists their runs («серпень 2025 – червень 2026»).
 pub fn missing_text(months: &str, since: Option<NaiveDate>) -> String {
     let since = since
-        .map(|d| {
-            format!(
-                " (облік у програмі ведеться з {})",
-                kernel::format_date_ua(d)
-            )
-        })
+        .map(|d| format!(" (облік у програмі ведеться з {})", format_date_ua(d)))
         // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
         // the books changes
         .unwrap_or_default();
@@ -180,9 +176,21 @@ pub fn note(t: &Trace) -> String {
     // the books changes
     let daily = Amount::new(t.result().decimal().unwrap_or_default());
     let label = order.label();
-    let mut s = if t.reason(r::AVG_BY_SALARY).is_some() {
+    let mut s = if t.reason(r::AVG_FROM_PRIMARY).is_some() {
         format!(
-            "Середньоденна {} ({label}: заробітку в розрахунковому періоді немає, розраховано з окладу)",
+            "Середньоденна {} ({label}: за первинним листком цього випадку, внесена вручну)",
+            fmt_amount(daily)
+        )
+    } else if t.reason(r::AVG_BY_SALARY).is_some() {
+        let from = if t.reason(r::AVG_SALARY_NOT_SET).is_some() {
+            "з мінімальної зарплати, бо оклад не встановлено"
+        } else if t.reason(r::AVG_HOURLY_TARIFF).is_some() {
+            "з годинної ставки, переведеної в місячну за нормою годин"
+        } else {
+            "з окладу"
+        };
+        format!(
+            "Середньоденна {} ({label}: заробітку в розрахунковому періоді немає, розраховано {from})",
             fmt_amount(daily)
         )
     } else {
@@ -220,10 +228,10 @@ pub fn note(t: &Trace) -> String {
             days.normalize(),
             // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
             // the books changes
-            from.map(kernel::format_date_ua).unwrap_or_default(),
+            from.map(format_date_ua).unwrap_or_default(),
             // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
             // the books changes
-            to.map(kernel::format_date_ua).unwrap_or_default()
+            to.map(format_date_ua).unwrap_or_default()
         )
     };
     if let Some(b) = t.table("bonuses") {
@@ -232,6 +240,34 @@ pub fn note(t: &Trace) -> String {
             s.push_str(&bonus_text(b, i));
         }
     }
+    s.push_str(&caps_text(t));
+    if t.reason(r::AVG_NOT_ROUNDED).is_some() {
+        // «математично округлюється кінцевий грошовий результат» (the accepted reading): the
+        // unrounded value with the digits the product needs
+        s.push_str(&format!(
+            "; суму пораховано з середньоденної без округлення до копійки ({})",
+            // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
+            // the books changes
+            fmt_exact(t.result().decimal().unwrap_or_default())
+        ));
+    }
+    if let Some(reason) = t.reason(r::AVG_MISSING_MONTHS) {
+        let months = reason
+            .get("months")
+            .map(ToString::to_string)
+            // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
+            // the books changes
+            .unwrap_or_default();
+        let since = reason.get("since").and_then(|v| v.as_date());
+        s.push_str("; ");
+        s.push_str(&missing_text(&months, since));
+    }
+    s
+}
+
+/// The caps that changed the average, each with the average before it.
+fn caps_text(t: &Trace) -> String {
+    let mut s = String::new();
     for kind in [
         CapKind::MaxBase,
         CapKind::ShortTenure,
@@ -265,27 +301,6 @@ pub fn note(t: &Trace) -> String {
             fmt_amount(before)
         ));
     }
-    if t.reason(r::AVG_NOT_ROUNDED).is_some() {
-        // «математично округлюється кінцевий грошовий результат» (the accepted reading): the
-        // unrounded value with the digits the product needs
-        s.push_str(&format!(
-            "; суму пораховано з середньоденної без округлення до копійки ({})",
-            // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
-            // the books changes
-            fmt_exact(t.result().decimal().unwrap_or_default())
-        ));
-    }
-    if let Some(reason) = t.reason(r::AVG_MISSING_MONTHS) {
-        let months = reason
-            .get("months")
-            .map(ToString::to_string)
-            // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
-            // the books changes
-            .unwrap_or_default();
-        let since = reason.get("since").and_then(|v| v.as_date());
-        s.push_str("; ");
-        s.push_str(&missing_text(&months, since));
-    }
     s
 }
 
@@ -294,7 +309,7 @@ fn bonus_text(b: &TraceTable, i: usize) -> String {
     let amount = fmt_amount(amount_of(cell(b, i, "amount")));
     let date = |k: &str| {
         date_of(cell(b, i, k))
-            .map(kernel::format_date_ua)
+            .map(format_date_ua)
             // saturate: a calculation explanation shows a missing operand as 0 / blank; no number in
             // the books changes
             .unwrap_or_default()
@@ -365,6 +380,15 @@ pub fn trip_choice(t: &Trace) -> Option<(Amount, Amount)> {
     let reason = t.reason(r::TRIP_CONTRACT_HIGHER)?;
     let v = |k: &str| reason.get(k).and_then(|v| v.decimal()).map(Amount::new);
     Some((v("contract")?, v("byAverage")?))
+}
+
+/// The piece-rate orders of a trip and its pay by the average, and whether the orders are below it
+/// ([`trip_choice`] for a trip with orders).
+pub fn trip_orders(t: &Trace) -> Option<(Amount, Amount, bool)> {
+    let below = t.reason(r::TRIP_ORDERS_BELOW);
+    let reason = below.or_else(|| t.reason(r::TRIP_ORDERS_HIGHER))?;
+    let v = |k: &str| reason.get(k).and_then(|v| v.decimal()).map(Amount::new);
+    Some((v("orders")?, v("byAverage")?, below.is_some()))
 }
 
 /// The value of a parameter of a reason as an amount.
@@ -456,56 +480,74 @@ pub(crate) fn month_column(order: Order, key: &str) -> &'static str {
 
 /// The operands and the reasons of a daily average of `order` ([`crate::payroll::calc::average`]).
 fn with_average_terms(rule: CalcRule, order: Order) -> CalcRule {
-    rule.operand(
-        "earnings",
-        "Заробіток розрахункового періоду",
-        Unit::Money,
-    )
-    .operand("days", "Днів розрахункового періоду", Unit::Days)
-    .operand("salary", "Оклад (тарифна ставка)", Unit::Money)
-    .operand("rate", "Ставка (частка посади)", Unit::Coef)
-    .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
-    .operand("months", "Кількість місяців", Unit::Count)
-    .operand(
-        "salaryDays",
-        "Днів, на які ділиться оклад, за виробничим календарем",
-        Unit::Days,
-    )
-    .operand("zero", "Нуль", Unit::Money)
-    // The tables of the trace ([`crate::payroll::calc::average`]: `months_table`, `bonuses_table`);
-    // the columns of the months are named as the print forms name them ([`month_column`]).
-    .table(
-        "months",
-        "Місяці розрахункового періоду",
-        &MONTH_COLUMNS.map(|key| (key, month_column(order, key))),
-    )
-    .table(
-        "bonuses",
-        "Премії за період, враховані частково",
-        &[
-            ("amount", "Сума премії"),
-            ("from", "Період премії з"),
-            ("to", "Період премії по"),
-            ("accrued", "Нараховано за місяць"),
-            ("method", "Спосіб урахування"),
-            ("whole", "Днів (місяців) періоду премії"),
-            ("part", "З них у розрахунковому періоді"),
-            ("spanFrom", "Розподілено з місяця"),
-            ("spanTo", "Розподілено по місяць"),
-            ("counted", "Враховано"),
-        ],
-    )
-    .table_values(
-        "bonuses",
-        &[
-            ("MONTHS", "пропорційно місяцям"),
-            ("WORKED_DAYS", "пропорційно відпрацьованим робочим дням"),
-        ],
-    )
-    .reason(
+    let rule = rule
+        .operand("earnings", "Заробіток розрахункового періоду", Unit::Money)
+        .operand("days", "Днів розрахункового періоду", Unit::Days)
+        .operand("salary", "Оклад (тарифна ставка)", Unit::Money)
+        .operand("normHours", "Норма годин за графіком роботи", Unit::Hours)
+        .operand(
+            "normMonths",
+            "Місяців, за які взято норму годин",
+            Unit::Count,
+        )
+        .operand("rate", "Ставка (частка посади)", Unit::Coef)
+        .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
+        .operand("months", "Кількість місяців", Unit::Count)
+        .operand(
+            "salaryDays",
+            "Днів, на які ділиться оклад, за виробничим календарем",
+            Unit::Days,
+        )
+        .operand("zero", "Нуль", Unit::Money)
+        // The tables of the trace ([`crate::payroll::calc::average`]: `months_table`, `bonuses_table`);
+        // the columns of the months are named as the print forms name them ([`month_column`]).
+        .table(
+            "months",
+            "Місяці розрахункового періоду",
+            &MONTH_COLUMNS.map(|key| (key, month_column(order, key))),
+        )
+        .table(
+            "bonuses",
+            "Премії за період, враховані частково",
+            &[
+                ("amount", "Сума премії"),
+                ("from", "Період премії з"),
+                ("to", "Період премії по"),
+                ("accrued", "Нараховано за місяць"),
+                ("method", "Спосіб урахування"),
+                ("whole", "Днів (місяців) періоду премії"),
+                ("part", "З них у розрахунковому періоді"),
+                ("spanFrom", "Розподілено з місяця"),
+                ("spanTo", "Розподілено по місяць"),
+                ("counted", "Враховано"),
+            ],
+        )
+        .table_values(
+            "bonuses",
+            &[
+                ("MONTHS", "пропорційно місяцям"),
+                ("WORKED_DAYS", "пропорційно відпрацьованим робочим дням"),
+            ],
+        );
+    with_average_reasons(rule)
+}
+
+/// The reasons of a daily average.
+fn with_average_reasons(rule: CalcRule) -> CalcRule {
+    rule.reason(
         r::AVG_BY_SALARY,
         Tone::Info,
         "заробітку в розрахунковому періоді немає — середню розраховано з окладу",
+    )
+    .reason(
+        r::AVG_HOURLY_TARIFF,
+        Tone::Info,
+        "годинну ставку переведено в місячну {monthly} за нормою годин на місяць з {from} по {to}",
+    )
+    .reason(
+        r::AVG_SALARY_NOT_SET,
+        Tone::Info,
+        "оклад не встановлено (оплата за нарядами) — середню розраховано з мінімальної зарплати {minWage}",
     )
     .reason(
         r::AVG_NOT_ROUNDED,
@@ -579,94 +621,104 @@ fn with_pay_terms(rule: CalcRule) -> CalcRule {
 
 /// The calculation rules of the averages and of the payments based on them.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    // The daily average of Порядок № 1266.
-    m.contribute::<CalcRules>(
-        with_average_terms(CalcRule::new(
-            AVERAGE_1266,
-            "Середньоденна заробітна плата за Порядком № 1266",
-        ), Order::O1266)
-        .norm(p1266("п. 3 абз. 1"))
-        .norm_of(
-            p1266("п. 3 абз. 2 (з 18.07.2025 — постанова № 837, з 01.05.2026 — № 533)"),
-            r::AVG_EXCLUDED_WHOLE_MONTH,
-        )
-        .reads_norm(payroll_norms::AVG1266_WHOLE_MONTH_EXCLUSION.code())
-        .norm_of(p1266("п. 4"), r::AVG_CAP_MAX_BASE)
-        .norm(p1266("п. 5"))
-        .norm(p1266("п. 25–27"))
-        // 30,44 is the number of п. 5 itself: п. 28 (from the salary) and п. 29 (the caps of a
-        // short tenure) are computed by п. 5
-        .norm_of(p1266("п. 28, п. 5"), r::AVG_BY_SALARY)
-        .norm_of(p1266("п. 29 абз. 2, п. 5"), r::AVG_CAP_SHORT_TENURE)
-        .norm_of(p1266("п. 29 абз. 3, п. 5"), r::AVG_CAP_SHORT_TENURE_MATERNITY)
-        .norm(p1266("п. 30"))
-        .norm(p1266("п. 2 абз. 4"))
-        .norm_of(
-            law1105("п. 1 ч. 4 ст. 12 (до 31.12.2022 — ч. 4 ст. 19)"),
-            r::AVG_CAP_SHORT_TENURE,
-        )
-        .norm_of(law1105("п. 2 ч. 4 ст. 12"), r::AVG_CAP_SHORT_TENURE_MATERNITY)
-        .norm_of(law1105("ст. 19 ч. 2"), r::AVG_FLOOR_MIN_WAGE)
-        .norm(law1105("ст. 25"))
-        .operand(
-            "maxBaseMult",
-            "Максимальна база ЄСВ, мінімальних зарплат",
-            Unit::Coef,
-        )
-        .operand(
-            "avgMonthDays",
-            "Середня кількість календарних днів у місяці (30,44)",
-            Unit::Coef,
-        )
-        .operand(
-            "minWageMult",
-            "Кратність мінімальної зарплати (страховий стаж менше 6 місяців)",
-            Unit::Coef,
-        )
-        .reads_norm(payroll_norms::MATERNITY_SHORT_TENURE_MW_MULT.code())
-        .reason(
-            r::AVG_CAP_MAX_BASE,
-            Tone::Limit,
-            "обмежено: максимальна база ЄСВ за {month} / {avgMonthDays} (до обмеження {before})",
-        )
-        .reason(
-            r::AVG_CAP_SHORT_TENURE,
-            Tone::Limit,
-            "обмежено: страховий стаж менше 6 місяців — мінімальна зарплата за {month} / {avgMonthDays} (до обмеження {before})",
-        )
-        .reason(
-            r::AVG_CAP_SHORT_TENURE_MATERNITY,
-            Tone::Limit,
-            "обмежено: страховий стаж менше 6 місяців — 2 мінімальні зарплати за {month} / {avgMonthDays} (до обмеження {before})",
-        )
-        .reason(
-            r::AVG_FLOOR_MIN_WAGE,
-            Tone::Limit,
-            "не менше мінімальної зарплати / {avgMonthDays} (до обмеження {before})",
-        )
-        .reason(
-            r::AVG_EXCLUDED_WHOLE_MONTH,
-            Tone::Info,
-            "місяць виключено повністю: його не відпрацьовано з поважних причин, нараховане за нього в середню не входить",
-        )
-        // the accepted reading
-        .norm_of(law1105("ст. 17 ч. 1 п. 6"), r::AVG_DIIA_ESV_PAID)
-        .norm_of(law1105("ст. 19 ч. 1"), r::SICK_DIIA_CAP)
-        .operand(
-            "esvPaidLastMonth",
-            "Зарплата останнього місяця розрахункового періоду, з якої сплачено ЄСВ (Дія Сіті)",
-            Unit::Money,
-        )
-        .reason(
-            r::SICK_DIIA_CAP,
-            Tone::Limit,
-            "обмежено: спеціаліст резидента Дія Сіті — зарплата за {month}, з якої сплачено ЄСВ, / {avgMonthDays} (до обмеження {before})",
-        )
-        .reason(
-            r::AVG_DIIA_ESV_PAID,
-            Tone::Info,
-            "спеціаліст резидента Дія Сіті: у місяцях мінімального внеску заробіток — зарплата, з якої фактично сплачено ЄСВ (мінімальна зарплата за пільгову частину)",
-        )
+    for rule in [
+        average_1266(),
+        sick_pay(),
+        maternity_benefit(),
+        average_100(),
+        vacation_pay(),
+        vacation_compensation(),
+        average_100_other(),
+        average_pay(),
+        severance(),
+    ] {
+        m.contribute::<CalcRules>(rule);
+    }
+}
+
+/// The daily average of Порядок № 1266.
+fn average_1266() -> CalcRule {
+    let rule = with_average_terms(CalcRule::new(
+        AVERAGE_1266,
+        "Середньоденна заробітна плата за Порядком № 1266",
+    ), Order::O1266)
+    .norm(p1266("п. 3 абз. 1"))
+    .norm_of(
+        p1266("п. 3 абз. 2 (з 18.07.2025 — постанова № 837, з 01.05.2026 — № 533)"),
+        r::AVG_EXCLUDED_WHOLE_MONTH,
+    )
+    .reads_norm(payroll_norms::AVG1266_WHOLE_MONTH_EXCLUSION.code())
+    .norm_of(p1266("п. 4"), r::AVG_CAP_MAX_BASE)
+    .norm(p1266("п. 5"))
+    .norm(p1266("п. 25–27"))
+    // 30,44 is the number of п. 5 itself: п. 28 (from the salary) and п. 29 (the caps of a
+    // short tenure) are computed by п. 5
+    .norm_of(p1266("п. 28, п. 5"), r::AVG_BY_SALARY)
+    .norm_of(p1266("п. 28"), r::AVG_SALARY_NOT_SET)
+    .norm_of(p1266("п. 29 абз. 2, п. 5"), r::AVG_CAP_SHORT_TENURE)
+    .norm_of(p1266("п. 29 абз. 3, п. 5"), r::AVG_CAP_SHORT_TENURE_MATERNITY)
+    .norm(p1266("п. 30"))
+    .norm(p1266("п. 2 абз. 4"))
+    .norm_of(
+        law1105("п. 1 ч. 4 ст. 12 (до 31.12.2022 — ч. 4 ст. 19)"),
+        r::AVG_CAP_SHORT_TENURE,
+    )
+    .norm_of(law1105("п. 2 ч. 4 ст. 12"), r::AVG_CAP_SHORT_TENURE_MATERNITY)
+    .norm_of(law1105("ст. 19 ч. 2"), r::AVG_FLOOR_MIN_WAGE)
+    .norm(law1105("ст. 25"))
+    .norm_of(p1266("п. 25"), r::AVG_FROM_PRIMARY)
+    .operand(
+        "primaryAverage",
+        "Середньоденна за первинним листком випадку",
+        Unit::MoneyExact,
+    )
+    .reason(
+        r::AVG_FROM_PRIMARY,
+        Tone::Info,
+        "первинного листка випадку в програмі немає — середньоденну взято з нього, внесену в продовження вручну",
+    )
+    .operand(
+        "maxBaseMult",
+        "Максимальна база ЄСВ, мінімальних зарплат",
+        Unit::Coef,
+    )
+    .operand(
+        "avgMonthDays",
+        "Середня кількість календарних днів у місяці (30,44)",
+        Unit::Coef,
+    )
+    .operand(
+        "minWageMult",
+        "Кратність мінімальної зарплати (страховий стаж менше 6 місяців)",
+        Unit::Coef,
+    )
+    .reads_norm(payroll_norms::MATERNITY_SHORT_TENURE_MW_MULT.code())
+    .reason(
+        r::AVG_CAP_MAX_BASE,
+        Tone::Limit,
+        "обмежено: максимальна база ЄСВ за {month} / {avgMonthDays} (до обмеження {before})",
+    )
+    .reason(
+        r::AVG_CAP_SHORT_TENURE,
+        Tone::Limit,
+        "обмежено: страховий стаж менше 6 місяців — мінімальна зарплата за {month} / {avgMonthDays} (до обмеження {before})",
+    )
+    .reason(
+        r::AVG_CAP_SHORT_TENURE_MATERNITY,
+        Tone::Limit,
+        "обмежено: страховий стаж менше 6 місяців — 2 мінімальні зарплати за {month} / {avgMonthDays} (до обмеження {before})",
+    )
+    .reason(
+        r::AVG_FLOOR_MIN_WAGE,
+        Tone::Limit,
+        "не менше мінімальної зарплати / {avgMonthDays} (до обмеження {before})",
+    )
+    .reason(
+        r::AVG_EXCLUDED_WHOLE_MONTH,
+        Tone::Info,
+        "місяць виключено повністю: його не відпрацьовано з поважних причин, нараховане за нього в середню не входить",
+    );
+    with_diia_average(rule)
         .reads_norm(keys::MIN_WAGE.code())
         .reads_norm(keys::ESV_MAX_BASE_MULT.code())
         .reads_norm(crate::payroll::model::rates::AVG_MONTH_DAYS_NORM)
@@ -675,20 +727,117 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // The daily average of a row of the sick pay in the payroll (the fill).
         .subject(ACCRUAL_DOC, "field:accruals/*/base")
         .help(HR, "doc-payroll.sick_leave")
-        .since(SINCE),
-    );
+        .since(SINCE)
+}
 
-    // the sick pay
-    let sick_pay = with_pay_terms(CalcRule::new(
+/// The average of a specialist of a Дія Сіті resident: the accepted reading of ст. 17 and 19.
+fn with_diia_average(rule: CalcRule) -> CalcRule {
+    rule.norm_of(law1105("ст. 17 ч. 1 п. 6"), r::AVG_DIIA_ESV_PAID)
+    .norm_of(law1105("ст. 19 ч. 1"), r::SICK_DIIA_CAP)
+    .operand(
+        "esvPaidLastMonth",
+        "Зарплата останнього місяця розрахункового періоду, з якої сплачено ЄСВ (Дія Сіті)",
+        Unit::Money,
+    )
+    .reason(
+        r::SICK_DIIA_CAP,
+        Tone::Limit,
+        "обмежено: спеціаліст резидента Дія Сіті — зарплата за {month}, з якої сплачено ЄСВ, / {avgMonthDays} (до обмеження {before})",
+    )
+    .reason(
+        r::AVG_DIIA_ESV_PAID,
+        Tone::Info,
+        "спеціаліст резидента Дія Сіті: у місяцях мінімального внеску заробіток — зарплата, з якої фактично сплачено ЄСВ (мінімальна зарплата за пільгову частину)",
+    )
+}
+
+/// The sick pay.
+fn sick_pay() -> CalcRule {
+    with_sick_limits(with_sick_payers(with_pay_terms(CalcRule::new(
         SICK_PAY,
         "Оплата тимчасової непрацездатності",
-    ))
+    ))))
+    .operand(
+        "allDays",
+        "Календарні дні листка за цим джерелом оплати (усі місяці)",
+        Unit::Days,
+    )
+    .operand(
+        "otherMonths",
+        "Сума за попередні місяці листка за цим джерелом оплати",
+        Unit::Money,
+    )
+    .reason(
+        r::SICK_LAST_PART_REST,
+        Tone::Info,
+        "останній місяць — решта суми за всі дні листка за цим джерелом оплати {total}: суму пораховано одним добутком і округлено один раз",
+    )
+    .reason(
+        r::BENEFIT_PFU_DAILY_ROUNDED,
+        Tone::Warning,
+        PFU_DAILY_ROUNDED_TEXT,
+    )
+    .reason(
+        r::SICK_DIIA_MIN_WAGE_BASE,
+        Tone::Warning,
+        "Середню й межу пораховано з мінімальної зарплати, з якої сплачено внесок (п. 6 ч. 1, ч. 3 ст. 17 Закону № 1105-XIV). У звіті з ЄСВ нарахована зарплата ({accrued}) і доплата до мінімальної ({topup}) показані окремо; якщо ПФУ порахує з нарахованої, він профінансує менше (на {less})",
+    )
+    // ч. 8 ст. 15 Закону № 1105-XIV: a lighter, lower-paid work
+    .operand("wholePercent", "Попередня зарплата, відсотків", Unit::Percent)
+    .operand(
+        "lighterWages",
+        "Зарплата за легшу роботу за ці дні",
+        Unit::Money,
+    )
+    .operand("nothing", "Найменша допомога", Unit::Money)
+    .operand("lighterMonth", "Допомога за місяць легшої роботи", Unit::Money)
+    .operand("leaveAmount", "Допомога за місяць за листком", Unit::Money)
+    .norm_of(law1105("ст. 15 ч. 8"), r::SICK_LIGHTER_WORK_LIMIT)
+    .norm_of(law1105("ст. 15 ч. 8"), r::SICK_LIGHTER_WORK_FUND)
+    .reason(
+        r::SICK_LIGHTER_WORK_LIMIT,
+        Tone::Limit,
+        "обмежено: допомога разом із зарплатою за легшу роботу не перевищує середньої зарплати до переведення",
+    )
+    .reason(
+        r::SICK_LIGHTER_WORK_FUND,
+        Tone::Info,
+        "легша робота: з першого дня й не більш як за два місяці — коштом Пенсійного фонду",
+    )
+    .reads_norm(payroll_norms::SICK_LIGHTER_WORK_MONTHS.code())
+    .operand(
+        "dayShare",
+        "Допомога за місяць у розрахунку на день і повний відсоток",
+        Unit::Money,
+    )
+    .subject(SICK_LEAVE, "field:lighterWork/*/days")
+    .subject(SICK_LEAVE, "field:lighterWork/*/benefitByRules")
+    .subject(SICK_LEAVE, "field:lighterWork/*/wages")
+    .subject(SICK_LEAVE, "field:lighterWork/*/benefitMax")
+    .subject(SICK_LEAVE, "field:lighterWork/*/amount")
+    .invariant("payroll.sick_leave_employer_days")
+    .subject(SICK_LEAVE, "field:employerAmount")
+    .subject(SICK_LEAVE, "field:pfuAmount")
+    .subject(SICK_LEAVE, "field:benefitUnpaidDays")
+    .subject(SICK_LEAVE, "field:monthCapEmployerCut")
+    .subject(ACCRUAL_DOC, "field:accruals/*/amount")
+    .subject(ACCRUAL_DOC, "field:accruals/*/base")
+    .subject(ACCRUAL_DOC, "field:accruals/*/days")
+    .subject(ACCRUAL_DOC, "field:accruals/*/percent")
+    .help(HR, "doc-payroll.sick_leave")
+    .since(SINCE)
+}
+
+/// Who pays the days of a sick leave, and the percent of its norms.
+fn with_sick_payers(rule: CalcRule) -> CalcRule {
+    rule
     // The employer pays the first five days (абз. 2), the fund from the sixth day (абз. 1); ч. 3–5
     // are the cases that the fund pays from the first day.
     .norm_of(law1105("ст. 15 ч. 2 абз. 2"), r::SICK_EMPLOYER_DAYS)
     .norm_of(p1266("п. 2 абз. 1"), r::SICK_EMPLOYER_DAYS)
     .norm_of(law1105("ст. 36 ч. 3 абз. 3"), r::SICK_EMPLOYER_DAYS)
-    .norm_of(law1105("ст. 15 ч. 3–5"), r::SICK_FUND_FROM_FIRST_DAY)
+    .norm_of(law1105("ст. 15 ч. 2 абз. 1"), r::SICK_FIRST_DAYS_USED)
+    .norm_of(law1105("ст. 15 ч. 3–5, 9, 10"), r::SICK_FUND_FROM_FIRST_DAY)
     .norm_of(law1105("ст. 15 ч. 3, 4"), r::SICK_CARE_DAYS_LIMIT)
     .norm_of(law1105("ст. 17 ч. 1 п. 1–6"), "percent")
     .norm(law1105("ст. 17 ч. 3"))
@@ -712,6 +861,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         "з першого дня — коштом Пенсійного фонду: причина — {cause}",
     )
     .reason(
+        r::SICK_FIRST_DAYS_USED,
+        Tone::Info,
+        "продовження листка: перші дні випадку роботодавець уже оплатив за попередніми листками, тут усі дні — коштом Пенсійного фонду",
+    )
+    .reason(
         r::SICK_CARE_DAYS_LIMIT,
         Tone::Warning,
         "допомогу нараховано не більш як за {days}: межа закону для причини «{cause}»; решта днів ({unpaid}) — без оплати",
@@ -720,6 +874,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // Self-isolation, observation: the percentage does not depend on the tenure (ч. 2 ст. 17,
     // before 2023 ч. 2 ст. 24 Закону № 1105-XIV).
     .norm_of(law1105("ст. 17 ч. 2 (до 31.12.2022 — ст. 24 ч. 2)"), "percent")
+}
+
+/// The limits of the sick pay: the days of care the law pays for, the cap of a month, the salary the
+/// ESV was paid from of a Дія Сіті specialist.
+fn with_sick_limits(rule: CalcRule) -> CalcRule {
+    rule
     // «в розрахунку на місяць» (ч. 3 ст. 17), the accepted reading
     .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
     .operand(
@@ -782,312 +942,303 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         Tone::Warning,
         "ПФУ радить округлювати денну частку до копійки (лист від 07.08.2025 № 2800-030401-8/52666): {share} × {pfuDays} = {limitRounded}. Програма частку не округлює, округлює лише підсумок: {esvPaid} / {avgMonthDays} × {pfuDays} = {limit}. Різниця {diff}: під час перевірки заяви-розрахунку ПФУ може порахувати по-своєму",
     )
+}
+
+/// The maternity benefit.
+fn maternity_benefit() -> CalcRule {
+    with_pay_terms(CalcRule::new(
+        MATERNITY_BENEFIT,
+        "Допомога по вагітності та пологах",
+    ))
+    .norm(vacations("ст. 17"))
+    .norm(law1105("ст. 18 ч. 1"))
+    .norm(law1105("ст. 19 ч. 1–2"))
+    .norm(law1105("п. 2 ч. 4 ст. 12"))
+    .norm(p1266("п. 2 абз. 3"))
+    .norm(p1266("п. 5"))
+    .norm(p1266("п. 29 абз. 3"))
+    .norm(Basis::verified("ПКУ", "пп. 165.1.1", 2026, 11, 1))
+    .operand("total", "Допомога за весь період відпустки", Unit::Money)
     .operand(
-        "allDays",
-        "Календарні дні листка за цим джерелом оплати (усі місяці)",
-        Unit::Days,
+        "average",
+        "Середньоденна заробітна плата першого документа",
+        Unit::MoneyExact,
     )
     .operand(
-        "otherMonths",
-        "Сума за попередні місяці листка за цим джерелом оплати",
+        "part",
+        "Частина допомоги за місяць (документ відпустки)",
         Unit::Money,
     )
     .reason(
-        r::SICK_LAST_PART_REST,
+        r::MATERNITY_LAST_PART_REST,
         Tone::Info,
-        "останній місяць — решта суми за всі дні листка за цим джерелом оплати {total}: суму пораховано одним добутком і округлено один раз",
+        "останній місяць — решта суми, щоб частини дорівнювали допомозі за весь період {total}",
+    )
+    // The sum under a floor or a cap of the day is one product, rounded once.
+    .reason(r::BENEFIT_PFU_DAILY_ROUNDED, Tone::Warning, PFU_DAILY_ROUNDED_TEXT)
+    .reason(
+        r::MATERNITY_FIRST_DOCUMENT,
+        Tone::Info,
+        "продовження того самого страхового випадку: середньоденна {daily} — з документа {number}, середня не перераховується",
+    )
+    // «у розрахунку на місяць» (ч. 2 ст. 19), the accepted reading
+    .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
+    .operand(
+        "maxBaseMult",
+        "Максимальна база ЄСВ, мінімальних зарплат",
+        Unit::Coef,
     )
     .reason(
-        r::BENEFIT_PFU_DAILY_ROUNDED,
-        Tone::Warning,
-        PFU_DAILY_ROUNDED_TEXT,
+        r::BENEFIT_MONTH_CAP,
+        Tone::Limit,
+        "обмежено: допомога за календарний місяць — не більше максимальної бази ЄСВ за {month} (до обмеження {before})",
     )
-    .reason(
-        r::SICK_DIIA_MIN_WAGE_BASE,
-        Tone::Warning,
-        "Середню й межу пораховано з мінімальної зарплати, з якої сплачено внесок (п. 6 ч. 1, ч. 3 ст. 17 Закону № 1105-XIV). У звіті з ЄСВ нарахована зарплата ({accrued}) і доплата до мінімальної ({topup}) показані окремо; якщо ПФУ порахує з нарахованої, він профінансує менше (на {less})",
-    )
-    .invariant("payroll.sick_leave_employer_days")
-    .subject(SICK_LEAVE, "field:employerAmount")
-    .subject(SICK_LEAVE, "field:pfuAmount")
-    .subject(SICK_LEAVE, "field:benefitUnpaidDays")
-    .subject(SICK_LEAVE, "field:monthCapEmployerCut")
+    .reads_norm(payroll_norms::BENEFIT_MONTH_CAP.code())
+    .reads_norm(keys::MIN_WAGE.code())
+    .reads_norm(keys::ESV_MAX_BASE_MULT.code())
+    .reads_norm(payroll_norms::MATERNITY_DAYS_NORMAL.code())
+    .subject(MATERNITY_LEAVE, "field:amount")
+    .subject(MATERNITY_LEAVE, "field:parts/*/amount")
     .subject(ACCRUAL_DOC, "field:accruals/*/amount")
+    .subject(ACCRUAL_DOC, "field:accruals/*/base")
     .subject(ACCRUAL_DOC, "field:accruals/*/days")
     .subject(ACCRUAL_DOC, "field:accruals/*/percent")
-    .help(HR, "doc-payroll.sick_leave")
-    .since(SINCE);
-    m.contribute::<CalcRules>(sick_pay);
+    .help(HR, "doc-payroll.maternity_leave")
+    .since(SINCE)
+}
 
-    // the maternity benefit
-    m.contribute::<CalcRules>(
-        with_pay_terms(CalcRule::new(
-            MATERNITY_BENEFIT,
-            "Допомога по вагітності та пологах",
+/// The daily average of Порядок № 100, 12 months.
+fn average_100() -> CalcRule {
+    with_average_terms(CalcRule::new(
+        AVERAGE_100,
+        "Середньоденна заробітна плата за Порядком № 100",
+    ), Order::O100)
+    .norm(p100("п. 2 абз. 1"))
+    .norm(p100("п. 2 абз. 3"))
+    .norm(p100("п. 2 абз. 7"))
+    .norm(p100("п. 3 абз. 2"))
+    .norm_of(p100("п. 3 абз. 3 (ред. постанови № 917)"), r::AVG_BONUS_SHARES)
+    .norm(p100("п. 3 абз. 4"))
+    .norm_of(p100("п. 4"), r::AVG_SALARY_BELOW_MIN_WAGE)
+    .norm_of(p100("п. 4"), r::AVG_SALARY_NOT_SET)
+    .norm(p100("п. 7 абз. 1"))
+    .reason(
+        r::AVG_SALARY_BELOW_MIN_WAGE,
+        Tone::Limit,
+        "оклад {salary} менший за мінімальну зарплату {minWage}: середню розраховано з мінімальної зарплати",
+    )
+    .reason(
+        r::AVG_BONUS_SHARES,
+        Tone::Info,
+        "премії за період враховано частинами, що припадають на розрахунковий період (таблиця премій)",
+    )
+    // A month that is worked but not yet accrued is not among the days with zero earnings (п. 7
+    // абз. 1: «відповідну кількість календарних днів»); the accepted reading is a preliminary
+    // average without it.
+    .reason(
+        r::AVG_MONTH_NOT_ACCRUED,
+        Tone::Warning,
+        "за {months} зарплату ще не нараховано: ці місяці не враховано ні в заробітку, ні в днях, середній попередній",
+    )
+    .reads_norm(keys::MIN_WAGE.code())
+    .policy(PAYROLL, "annualBonusAvgMethod")
+    .subject(VACATION, "field:avgDaily")
+    .subject(DISMISSAL, "field:avgDaily")
+    .subject(VACATION_COMPENSATION_DOC, "field:avgDaily")
+    .help(HR, "doc-hr.vacation")
+    .since(SINCE)
+}
+
+/// The vacation pay.
+fn vacation_pay() -> CalcRule {
+    with_pay_terms(CalcRule::new(VACATION_PAY, "Відпускні"))
+        .norm(vacations("ст. 6 ч. 1"))
+        .norm(vacations("ст. 21 ч. 1–2"))
+        .norm(kzpp("ст. 115 ч. 5"))
+        .norm(p100("п. 7 абз. 1–2"))
+        // Redaction 19.05.2026 (Рішення КСУ № 3-р/2026 on абз. 2 ч. 1 ст. 12).
+        .norm(Basis::verified(
+            "Закон № 2136-IX",
+            "ст. 12 ч. 1, ч. 6 ст. 6",
+            2026,
+            5,
+            19,
         ))
-        .norm(vacations("ст. 17"))
-        .norm(law1105("ст. 18 ч. 1"))
-        .norm(law1105("ст. 19 ч. 1–2"))
-        .norm(law1105("п. 2 ч. 4 ст. 12"))
-        .norm(p1266("п. 2 абз. 3"))
-        .norm(p1266("п. 5"))
-        .norm(p1266("п. 29 абз. 3"))
-        .norm(Basis::verified("ПКУ", "пп. 165.1.1", 2026, 11, 1))
-        .operand("total", "Допомога за весь період відпустки", Unit::Money)
         .operand(
-            "average",
-            "Середньоденна заробітна плата першого документа",
-            Unit::MoneyExact,
-        )
-        .operand(
-            "part",
-            "Частина допомоги за місяць (документ відпустки)",
+            "amount",
+            "Відпускні за місяць (рядок документа)",
             Unit::Money,
         )
         .reason(
-            r::MATERNITY_LAST_PART_REST,
+            r::AVG_LAST_PART_REST,
             Tone::Info,
-            "останній місяць — решта суми, щоб частини дорівнювали допомозі за весь період {total}",
+            "останній місяць — решта відпускних за всі дні відпустки {total}, щоб місяці дорівнювали середньоденній × дні відпустки",
         )
-        // The sum under a floor or a cap of the day is one product, rounded once.
-        .reason(r::BENEFIT_PFU_DAILY_ROUNDED, Tone::Warning, PFU_DAILY_ROUNDED_TEXT)
-        .reason(
-            r::MATERNITY_FIRST_DOCUMENT,
-            Tone::Info,
-            "продовження того самого страхового випадку: середньоденна {daily} — з документа {number}, середня не перераховується",
-        )
-        // «у розрахунку на місяць» (ч. 2 ст. 19), the accepted reading
-        .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
+        .subject(VACATION, "field:accruals/*/amount")
+        .subject(VACATION, "field:amount")
+        .help(HR, "doc-hr.vacation")
+        .since(SINCE)
+}
+
+/// The compensation for unused vacation.
+fn vacation_compensation() -> CalcRule {
+    with_pay_terms(CalcRule::new(
+        VACATION_COMPENSATION,
+        "Компенсація невикористаної відпустки",
+    ))
+    .norm(kzpp("ст. 83 ч. 1"))
+    .norm(vacations("ст. 24 ч. 1, 2, 5"))
+    .norm(p100("п. 2 абз. 1–2"))
+    .norm(p100("п. 7"))
+    .norm(kzpp("ч. 1 ст. 116"))
+    .operand(
+        "wholePercent",
+        "Компенсація — повна середня заробітна плата, відсотків",
+        Unit::Percent,
+    )
+    .subject(DISMISSAL, "field:compensation")
+    .subject(DISMISSAL, "field:accruals/*/amount")
+    .subject(DISMISSAL, "field:accruals/*/percent")
+    .subject(VACATION_COMPENSATION_DOC, "field:compensation")
+    .subject(VACATION_COMPENSATION_DOC, "field:accruals/*/amount")
+    .help(HR, "doc-hr.dismissal")
+    .since(SINCE)
+}
+
+/// The average of Порядок № 100, 2 months.
+fn average_100_other() -> CalcRule {
+    with_average_terms(CalcRule::new(
+        AVERAGE_100_OTHER,
+        "Середній заробіток за Порядком № 100 (2 місяці)",
+    ), Order::O100Other)
+    .norm(p100("п. 2 абз. 4"))
+    .norm_of(p100("п. 2 абз. 5"), r::AVG_EARLIER_MONTHS)
+    .norm_of(p100("п. 4"), r::AVG_SALARY_BELOW_MIN_WAGE)
+    .norm_of(p100("п. 4"), r::AVG_SALARY_NOT_SET)
+    .norm(p100("п. 8 абз. 1"))
+    .norm_of(p100("п. 8 абз. 2"), r::AVG_BY_SALARY)
+    .norm_of(p100("п. 8 абз. 3–4"), "normDays")
+    .operand(
+        "normDays",
+        "Робочих днів двох місяців за виробничим календарем",
+        Unit::Days,
+    )
+    .reason(
+        r::AVG_SALARY_BELOW_MIN_WAGE,
+        Tone::Limit,
+        "оклад {salary} менший за мінімальну зарплату {minWage}: середню розраховано з мінімальної зарплати",
+    )
+    .reason(
+        r::AVG_BONUS_SHARES,
+        Tone::Info,
+        "премії за період враховано частинами, що припадають на розрахунковий період (таблиця премій)",
+    )
+    .reason(
+        r::AVG_EARLIER_MONTHS,
+        Tone::Info,
+        "у двох місяцях перед подією працівник не працював: узято попередні два місяці роботи ({from}–{to})",
+    )
+    .reason(
+        r::AVG_MONTH_NOT_ACCRUED,
+        Tone::Warning,
+        "за {months} зарплату ще не нараховано: ці місяці не враховано ні в заробітку, ні в днях, середній попередній",
+    )
+    .reads_norm(keys::MIN_WAGE.code())
+    .reads_norm(payroll_norms::AVG_BASE_MONTHS.code())
+    .policy(PAYROLL, "annualBonusAvgMethod")
+    .subject(AVERAGE_PAYMENT, "field:avgDaily")
+    .subject(DISMISSAL, "field:avgMonthly")
+    .subject(BUSINESS_TRIP, "field:travellers/*/avgDaily")
+    // The daily average of a row of pay by the average in the payroll (the fill) and in a
+    // dismissal that accrues the pay of its month.
+    .subject(ACCRUAL_DOC, "field:accruals/*/base")
+    .subject(DISMISSAL, "field:accruals/*/base")
+    .help(HR, "doc-payroll.average_payment")
+    .since(SINCE)
+}
+
+/// The pay by the average.
+fn average_pay() -> CalcRule {
+    with_pay_terms(CalcRule::new(
+        AVERAGE_PAY,
+        "Оплата за середнім заробітком: відрядження, державні обов'язки, донорство",
+    ))
+    .norm(kzpp("ст. 119 ч. 1"))
+    .norm_of(kzpp("ст. 121 ч. 5"), r::TRIP_CONTRACT_HIGHER)
+    .norm_of(kzpp("ст. 121 ч. 5"), r::TRIP_ORDERS_HIGHER)
+    .norm_of(kzpp("ст. 121 ч. 5"), r::TRIP_ORDERS_BELOW)
+    .norm(kzpp("ст. 124"))
+    .operand(
+        "contract",
+        "Оплата днів відрядження за умовами трудового договору",
+        Unit::Money,
+    )
+    .operand("contractDaily", "Оплата одного дня за договором", Unit::MoneyExact)
+    .operand("orders", "Відрядна оплата за нарядами відрядження", Unit::Money)
+    .reason(
+        r::TRIP_ORDERS_HIGHER,
+        Tone::Limit,
+        "за умовами трудового договору {contract} (оклад за ці дні) і {orders} за нарядами відрядження — разом більше, ніж за середнім {byAverage}",
+    )
+    .reason(
+        r::TRIP_ORDERS_BELOW,
+        Tone::Limit,
+        "за нарядами відрядження {orders} — менше, ніж за середнім {byAverage}: доплата до середнього заробітку",
+    )
+    .reason(
+        r::TRIP_CONTRACT_HIGHER,
+        Tone::Limit,
+        "за умовами трудового договору (оклад за ці дні) {contract} — більше, ніж за середнім {byAverage}: оплата не нижче середнього заробітку",
+    )
+    .reason(
+        r::TRIP_AVERAGE_NOT_LOWER,
+        Tone::Info,
+        "за середнім {byAverage} — не менше, ніж за умовами трудового договору {contract}",
+    )
+    .subject(AVERAGE_PAYMENT, "field:amount")
+    .subject(BUSINESS_TRIP, "field:travellers/*/amount")
+    .subject(ACCRUAL_DOC, "field:accruals/*/amount")
+    .subject(ACCRUAL_DOC, "field:accruals/*/base")
+    .subject(ACCRUAL_DOC, "field:accruals/*/days")
+    .subject(ACCRUAL_DOC, "field:accruals/*/percent")
+    .subject(DISMISSAL, "field:accruals/*/amount")
+    .subject(DISMISSAL, "field:accruals/*/days")
+    .subject(DISMISSAL, "field:accruals/*/percent")
+    .help(HR, "doc-payroll.average_payment")
+    .since(SINCE)
+}
+
+/// The severance pay.
+fn severance() -> CalcRule {
+    CalcRule::new(SEVERANCE, "Вихідна допомога")
+        .norm(kzpp("ст. 44"))
+        .norm(p100("п. 2 абз. 4"))
+        .norm(p100("п. 8 абз. 3–4"))
         .operand(
-            "maxBaseMult",
-            "Максимальна база ЄСВ, мінімальних зарплат",
+            "severanceMonths",
+            "Вихідна допомога, середніх місячних заробітків",
             Unit::Coef,
         )
-        .reason(
-            r::BENEFIT_MONTH_CAP,
-            Tone::Limit,
-            "обмежено: допомога за календарний місяць — не більше максимальної бази ЄСВ за {month} (до обмеження {before})",
+        // Under п. 3 ст. 36 КЗпП, the amount «у розмірі двох мінімальних заробітних плат» is
+        // the minimum wage on the dismissal date × the number from the norm
+        // `hr.severance_minimums` (the field `severanceMinWages` of the order keeps it).
+        .operand(
+            "severanceMinWages",
+            "Вихідна допомога, мінімальних заробітних плат",
+            Unit::Coef,
         )
-        .reads_norm(payroll_norms::BENEFIT_MONTH_CAP.code())
-        .reads_norm(keys::MIN_WAGE.code())
-        .reads_norm(keys::ESV_MAX_BASE_MULT.code())
-        .reads_norm(payroll_norms::MATERNITY_DAYS_NORMAL.code())
-        .subject(MATERNITY_LEAVE, "field:amount")
-        .subject(MATERNITY_LEAVE, "field:parts/*/amount")
-        .subject(ACCRUAL_DOC, "field:accruals/*/amount")
-        .subject(ACCRUAL_DOC, "field:accruals/*/base")
-        .subject(ACCRUAL_DOC, "field:accruals/*/days")
-        .subject(ACCRUAL_DOC, "field:accruals/*/percent")
-        .help(HR, "doc-payroll.maternity_leave")
-        .since(SINCE),
-    );
-
-    // The daily average of Порядок № 100, 12 months.
-    m.contribute::<CalcRules>(
-        with_average_terms(CalcRule::new(
-            AVERAGE_100,
-            "Середньоденна заробітна плата за Порядком № 100",
-        ), Order::O100)
-        .norm(p100("п. 2 абз. 1"))
-        .norm(p100("п. 2 абз. 3"))
-        .norm(p100("п. 2 абз. 7"))
-        .norm(p100("п. 3 абз. 2"))
-        .norm_of(p100("п. 3 абз. 3 (ред. постанови № 917)"), r::AVG_BONUS_SHARES)
-        .norm(p100("п. 3 абз. 4"))
-        .norm_of(p100("п. 4"), r::AVG_SALARY_BELOW_MIN_WAGE)
-        .norm(p100("п. 7 абз. 1"))
-        .reason(
-            r::AVG_SALARY_BELOW_MIN_WAGE,
-            Tone::Limit,
-            "оклад {salary} менший за мінімальну зарплату {minWage}: середню розраховано з мінімальної зарплати",
-        )
-        .reason(
-            r::AVG_BONUS_SHARES,
-            Tone::Info,
-            "премії за період враховано частинами, що припадають на розрахунковий період (таблиця премій)",
-        )
-        // A month that is worked but not yet accrued is not among the days with zero earnings (п. 7
-        // абз. 1: «відповідну кількість календарних днів»); the accepted reading is a preliminary
-        // average without it.
-        .reason(
-            r::AVG_MONTH_NOT_ACCRUED,
-            Tone::Warning,
-            "за {months} зарплату ще не нараховано: ці місяці не враховано ні в заробітку, ні в днях, середній попередній",
+        .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
+        .operand(
+            "severanceMonthsMin",
+            "Мінімум вихідної допомоги, середніх місячних заробітків",
+            Unit::Coef,
         )
         .reads_norm(keys::MIN_WAGE.code())
-        .policy(PAYROLL, "annualBonusAvgMethod")
-        .subject(VACATION, "field:avgDaily")
-        .subject(DISMISSAL, "field:avgDaily")
-        .subject(VACATION_COMPENSATION_DOC, "field:avgDaily")
-        .help(HR, "doc-hr.vacation")
-        .since(SINCE),
-    );
-
-    // the vacation pay
-    m.contribute::<CalcRules>(
-        with_pay_terms(CalcRule::new(VACATION_PAY, "Відпускні"))
-            .norm(vacations("ст. 6 ч. 1"))
-            .norm(vacations("ст. 21 ч. 1–2"))
-            .norm(kzpp("ст. 115 ч. 5"))
-            .norm(p100("п. 7 абз. 1–2"))
-            // Redaction 19.05.2026 (Рішення КСУ № 3-р/2026 on абз. 2 ч. 1 ст. 12).
-            .norm(Basis::verified(
-                "Закон № 2136-IX",
-                "ст. 12 ч. 1, ч. 6 ст. 6",
-                2026,
-                5,
-                19,
-            ))
-            .operand(
-                "amount",
-                "Відпускні за місяць (рядок документа)",
-                Unit::Money,
-            )
-            .reason(
-                r::AVG_LAST_PART_REST,
-                Tone::Info,
-                "останній місяць — решта відпускних за всі дні відпустки {total}, щоб місяці дорівнювали середньоденній × дні відпустки",
-            )
-            .subject(VACATION, "field:accruals/*/amount")
-            .subject(VACATION, "field:amount")
-            .help(HR, "doc-hr.vacation")
-            .since(SINCE),
-    );
-
-    // The compensation for unused vacation.
-    m.contribute::<CalcRules>(
-        with_pay_terms(CalcRule::new(
-            VACATION_COMPENSATION,
-            "Компенсація невикористаної відпустки",
-        ))
-        .norm(kzpp("ст. 83 ч. 1"))
-        .norm(vacations("ст. 24 ч. 1, 2, 5"))
-        .norm(p100("п. 2 абз. 1–2"))
-        .norm(p100("п. 7"))
-        .norm(kzpp("ч. 1 ст. 116"))
-        .subject(DISMISSAL, "field:compensation")
+        .subject(DISMISSAL, "field:severance")
         .subject(DISMISSAL, "field:accruals/*/amount")
-        .subject(VACATION_COMPENSATION_DOC, "field:compensation")
-        .subject(VACATION_COMPENSATION_DOC, "field:accruals/*/amount")
+        .subject(DISMISSAL, "field:severanceMonthsMin")
+        .subject(DISMISSAL, "field:severanceMinWages")
+        .subject(DISMISSAL, "field:minWage")
         .help(HR, "doc-hr.dismissal")
-        .since(SINCE),
-    );
-
-    // The average of Порядок № 100, 2 months.
-    m.contribute::<CalcRules>(
-        with_average_terms(CalcRule::new(
-            AVERAGE_100_OTHER,
-            "Середній заробіток за Порядком № 100 (2 місяці)",
-        ), Order::O100Other)
-        .norm(p100("п. 2 абз. 4"))
-        .norm_of(p100("п. 2 абз. 5"), r::AVG_EARLIER_MONTHS)
-        .norm_of(p100("п. 4"), r::AVG_SALARY_BELOW_MIN_WAGE)
-        .norm(p100("п. 8 абз. 1"))
-        .norm_of(p100("п. 8 абз. 2"), r::AVG_BY_SALARY)
-        .norm_of(p100("п. 8 абз. 3–4"), "normDays")
-        .operand(
-            "normDays",
-            "Робочих днів двох місяців за виробничим календарем",
-            Unit::Days,
-        )
-        .reason(
-            r::AVG_SALARY_BELOW_MIN_WAGE,
-            Tone::Limit,
-            "оклад {salary} менший за мінімальну зарплату {minWage}: середню розраховано з мінімальної зарплати",
-        )
-        .reason(
-            r::AVG_BONUS_SHARES,
-            Tone::Info,
-            "премії за період враховано частинами, що припадають на розрахунковий період (таблиця премій)",
-        )
-        .reason(
-            r::AVG_EARLIER_MONTHS,
-            Tone::Info,
-            "у двох місяцях перед подією працівник не працював: узято попередні два місяці роботи ({from}–{to})",
-        )
-        .reason(
-            r::AVG_MONTH_NOT_ACCRUED,
-            Tone::Warning,
-            "за {months} зарплату ще не нараховано: ці місяці не враховано ні в заробітку, ні в днях, середній попередній",
-        )
-        .reads_norm(keys::MIN_WAGE.code())
-        .reads_norm(payroll_norms::AVG_BASE_MONTHS.code())
-        .policy(PAYROLL, "annualBonusAvgMethod")
-        .subject(AVERAGE_PAYMENT, "field:avgDaily")
-        .subject(DISMISSAL, "field:avgMonthly")
-        .subject(BUSINESS_TRIP, "field:travellers/*/avgDaily")
-        // The daily average of a row of pay by the average in the payroll (the fill).
-        .subject(ACCRUAL_DOC, "field:accruals/*/base")
-        .help(HR, "doc-payroll.average_payment")
-        .since(SINCE),
-    );
-
-    // The pay by the average.
-    m.contribute::<CalcRules>(
-        with_pay_terms(CalcRule::new(
-            AVERAGE_PAY,
-            "Оплата за середнім заробітком: відрядження, державні обов'язки, донорство",
-        ))
-        .norm(kzpp("ст. 119 ч. 1"))
-        .norm_of(kzpp("ст. 121 ч. 5"), r::TRIP_CONTRACT_HIGHER)
-        .norm(kzpp("ст. 124"))
-        .operand(
-            "contract",
-            "Оплата днів відрядження за умовами трудового договору",
-            Unit::Money,
-        )
-        .operand("contractDaily", "Оплата одного дня за договором", Unit::MoneyExact)
-        .reason(
-            r::TRIP_CONTRACT_HIGHER,
-            Tone::Limit,
-            "за умовами трудового договору (оклад за ці дні) {contract} — більше, ніж за середнім {byAverage}: оплата не нижче середнього заробітку",
-        )
-        .reason(
-            r::TRIP_AVERAGE_NOT_LOWER,
-            Tone::Info,
-            "за середнім {byAverage} — не менше, ніж за умовами трудового договору {contract}",
-        )
-        .subject(AVERAGE_PAYMENT, "field:amount")
-        .subject(BUSINESS_TRIP, "field:travellers/*/amount")
-        .subject(ACCRUAL_DOC, "field:accruals/*/amount")
-        .subject(ACCRUAL_DOC, "field:accruals/*/days")
-        .subject(ACCRUAL_DOC, "field:accruals/*/percent")
-        .help(HR, "doc-payroll.average_payment")
-        .since(SINCE),
-    );
-
-    // the severance pay
-    m.contribute::<CalcRules>(
-        CalcRule::new(SEVERANCE, "Вихідна допомога")
-            .norm(kzpp("ст. 44"))
-            .norm(p100("п. 2 абз. 4"))
-            .norm(p100("п. 8 абз. 3–4"))
-            .operand(
-                "severanceMonths",
-                "Вихідна допомога, середніх місячних заробітків",
-                Unit::Coef,
-            )
-            // Under п. 3 ст. 36 КЗпП, the amount «у розмірі двох мінімальних заробітних плат» is
-            // the minimum wage on the dismissal date × the number from the norm
-            // `hr.severance_minimums` (the field `severanceMinWages` of the order keeps it).
-            .operand(
-                "severanceMinWages",
-                "Вихідна допомога, мінімальних заробітних плат",
-                Unit::Coef,
-            )
-            .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
-            .operand(
-                "severanceMonthsMin",
-                "Мінімум вихідної допомоги, середніх місячних заробітків",
-                Unit::Coef,
-            )
-            .reads_norm(keys::MIN_WAGE.code())
-            .subject(DISMISSAL, "field:severance")
-            .subject(DISMISSAL, "field:accruals/*/amount")
-            .subject(DISMISSAL, "field:severanceMonthsMin")
-            .subject(DISMISSAL, "field:severanceMinWages")
-            .subject(DISMISSAL, "field:minWage")
-            .help(HR, "doc-hr.dismissal")
-            .since(SINCE),
-    );
+        .since(SINCE)
 }

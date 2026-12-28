@@ -121,6 +121,7 @@ pub const HELPERS: &[(&[&str], &str)] = &[
     (&["stock_card"], "StockCard"),
     (&["input_rows"], "VatInputRows"),
     (&["supply_rows"], "ConditionalSupplyRows"),
+    (&["nonresident_services"], "ContractorServices"),
     (&["daily_invoice_group"], "DailyInvoiceGroups"),
     (&["valued_registers"], "ValuedRegisters"),
     (&["valued_register"], "ValuedRegisters"),
@@ -582,7 +583,8 @@ mod tests {
              struct YearCloseChecks; impl Point for YearCloseChecks { type Arity = Many; }\n\
              impl Point for dyn RetailPricing { type Arity = Optional; }\n\
              struct CashOrderSeries; impl Point for CashOrderSeries { type Arity = Optional; }\n\
-             impl Point for dyn PurchaseTaxInvoices { type Arity = Optional; }\n",
+             impl Point for dyn PurchaseTaxInvoices { type Arity = Optional; }\n\
+             struct ContractorServices; impl Point for ContractorServices { type Arity = Many; }\n",
         );
         for (tail, _) in HELPERS.iter().filter(|(t, _)| !is_full(t)) {
             match tail {

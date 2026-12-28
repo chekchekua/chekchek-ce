@@ -1,12 +1,12 @@
-//! Implements `engine::stock::CostingProvider` with the module's costing engine
+//! Implements `module_sdk_ledger::stock::CostingProvider` with the module's costing engine
 //! ([`crate::calculators::costing`], [`crate::queries::costing_state`]). The operative cost
 //! estimate replays the key's events by the accounting policy's method (FIFO or the weighted
 //! average, НП(С)БО 9 п. 16), the same one the calculator `inventory.costing` applies when the
 //! document is posted.
 
-use engine::prelude::*;
-use engine::stock::{CostingProvider, OpenShortage, StockKey};
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{CostingProvider, OpenShortage, StockKey};
+use module_sdk_ledger::typed::AnyDocRef;
 
 /// The provider of the costing port.
 pub struct InventoryCosting;
@@ -14,7 +14,7 @@ pub struct InventoryCosting;
 impl CostingProvider for InventoryCosting {
     fn preview_issues(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         at: Moment,
         lines: &[(StockKey, Qty)],

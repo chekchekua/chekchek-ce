@@ -6,9 +6,9 @@
 //! suspension order it cancels, the first working day, the notice to the employee «про необхідність
 //! стати до роботи» and its date.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::documents::suspension_renewal::{
     SUSPENSION_RENEWAL, SuspensionRenewalHeader, suspension_text,
@@ -39,9 +39,11 @@ impl PrintForm for RenewalOrder {
 
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, "Наказ про відновлення дії трудового договору")?;
+
         // A draft prints too: the fields are read one by one, only the resumption is required.
         let f = SuspensionRenewalHeader::F;
         let resume = doc.header.read_req(f.resume_date)?;
+
         // No amounts, so no «Розрахунок склав» (`OrderData::calc`).
         let mut d = OrderData::new("Наказ про відновлення дії трудового договору", true);
         d.subject = "про відновлення дії трудового договору".into();
@@ -52,7 +54,7 @@ impl PrintForm for RenewalOrder {
             None,
         );
         if let Some(s) = doc.header.read(f.suspension)?
-            && let Ok(src) = ctx.document(&s.id())
+            && let Some(src) = ctx.document_opt(&s.id())?
         {
             d.line(
                 "Скасовується призупинення",

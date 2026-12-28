@@ -6,7 +6,7 @@
 
 pub mod template_operation;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the document types with their print forms, in the order of the section page.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

@@ -2,9 +2,9 @@
 //! createCounterparties?}` — creates draft documents for the recognized lines of a statement
 //! (posts them with `post`); lines imported before are skipped with a link to their document.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::{Access, DryRun};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, DryRun};
 
 use super::bank_statement_preview::StatementInput;
 use crate::statement::import_statement;
@@ -18,9 +18,9 @@ impl Command for BankStatementImport {
     const ACCESS: Access = Access::processor("cash.import", ProcAction::Run);
     const DESCRIPTION: &'static str =
         "Імпорт банківської виписки: чернетки документів за розпізнаними рядками";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         preview: Some("cash.bankStatement.preview"),
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = super::STATEMENT_LABELS;
     type Input = StatementInput;
@@ -32,7 +32,7 @@ impl Command for BankStatementImport {
     type Output = StatementImported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ImportedStatement>()
+        module_sdk_ledger::usecase::result_schema_of::<ImportedStatement>()
     }
 
     fn execute(&self, input: StatementInput, ctx: &mut WriteCtx<'_>) -> Result<StatementImported> {

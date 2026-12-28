@@ -10,6 +10,7 @@
 #   build     make build (the web client embedded in a release ledgerd), then make smoke
 #   audit     make audit (cargo deny: no known vulnerability, yanked or unmaintained crate)
 #   licenses  make licenses (cargo deny: every Rust dependency is permissive; reuse lint)
+# All of them on Linux; Windows and macOS are in platforms.yml.
 #
 # Rules for every workflow file here:
 #   - `permissions: {}` at the top level; a job asks only for what it needs
@@ -18,15 +19,18 @@
 #     with the version in a comment (Dependabot updates both); only actions of
 #     GitHub itself (`actions/*`): the repository allows no others;
 #   - no secrets: CI of a public repository runs code from forks;
-#   - triggers `pull_request` and `push` to `main` only; never
-#     `pull_request_target` or `workflow_run` (they run with the rights of
-#     this repository on code a fork controls);
+#   - triggers `pull_request` and `push` to `main`, for the long checks also
+#     `schedule` and `workflow_dispatch` (both run the code of this repository
+#     itself); never `pull_request_target` or `workflow_run` (they run with the
+#     rights of this repository on code a fork controls);
 #   - `actions/checkout` with `persist-credentials: false`;
 #   - tools that are not actions are pinned too: Rust by its version (rustup checks the
 #     signed manifest), Flutter and cargo-deny by their version and the SHA-256 of the archive
 #     (.github/scripts/), reuse by its version;
 #   - caches are restored everywhere but saved only by a push to `main`: a pull request reads
-#     them and cannot replace them.
+#     them and cannot replace them. They keep the compiled dependencies, not the crates of the
+#     workspace (`cargo clean --workspace` before the save): cargo compiles those anew after every
+#     checkout, and all the caches of the repository share 10 GB.
 #
 # The job name `policy` is a required status check in the `ce-main` ruleset
 # (the settings of the repository are kept in the source repository): renaming the
@@ -146,6 +150,9 @@ jobs:
           restore-keys: rust-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
       - run: make rust-style
       - run: make rust-test
+      - name: Only the dependencies stay in the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
       - name: Save the cargo cache
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -176,7 +183,7 @@ jobs:
       - run: make arch
 
   # The client has thousands of widget tests: six shards side by side (flutter test
-  # --total-shards); the first one also runs dart format, flutter analyze and the module clients.
+  # --total-shards); the first one also runs dart format, flutter analyze and the tests of the modules.
   flutter:
     name: flutter ${{ matrix.shard }} (format, analyze, tests)
     runs-on: ubuntu-24.04
@@ -198,13 +205,13 @@ jobs:
           path: |
             ~/flutter-sdk
             ~/.pub-cache
-          key: flutter-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('engine/app/pubspec.lock') }}
+          key: flutter-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('pubspec.lock') }}
           restore-keys: flutter-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-
       - name: Flutter
         run: .github/scripts/install-flutter.sh
-      - name: dart format, flutter analyze, the module clients
+      - name: dart format, flutter analyze, the tests of the modules
         if: matrix.shard == 0
-        run: make app-lint modules-client-test
+        run: make app-lint app-modules-test modules-client-test
       - name: the tests of the client, shard ${{ matrix.shard }} of 6
         run: make app-unit-test FLUTTER_TEST_ARGS="--total-shards=6 --shard-index=${{ matrix.shard }}"
       - name: Save the Flutter cache
@@ -243,12 +250,15 @@ jobs:
             target
             ~/flutter-sdk
             ~/.pub-cache
-          key: build-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('Cargo.lock', 'engine/app/pubspec.lock') }}
+          key: build-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('Cargo.lock', 'pubspec.lock') }}
           restore-keys: build-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ env.FLUTTER_VERSION }}-
       - name: Flutter
         run: .github/scripts/install-flutter.sh
       - run: make build
       - run: make smoke
+      - name: Only the dependencies stay in the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
       - name: Save the caches
         if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

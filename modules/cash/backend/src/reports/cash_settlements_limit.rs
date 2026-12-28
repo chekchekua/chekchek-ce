@@ -1,9 +1,10 @@
 //! «Розрахунки готівкою з контрагентами (гранична сума)» (`cash.settlements_limit`).
 
-use engine::accounting::reports::PeriodParams;
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{FieldSet, ReportParams};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 static DATE: ColumnKey<Date> = ColumnKey::flow("date");
 static COUNTERPARTY: ColumnKey<String> = ColumnKey::flow("counterparty");

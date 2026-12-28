@@ -1,16 +1,16 @@
 //! Rules shared by several documents of the module: field paths and messages for table rows; the
 //! checks of divisions, products and materials; the default division and expense item; the estimate
 //! and costing requests for issued materials; the receipt of a batch into `stock` (the core's stock
-//! service, `engine::stock`).
+//! service, `module_sdk_ledger::stock`).
 
-use engine::acc;
-use engine::analytics::{Analytics, CostAddress};
-use engine::core_catalogs::ItemKind;
-use engine::kinds::{Division, ExpenseItem, Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::{StockMove, item_accounts};
-use engine::typed::RegisterRecord;
-use engine::typed::{Account, FieldId, FieldName, Kind, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::{Analytics, CostAddress};
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{StockMove, item_accounts};
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::typed::{Account, FieldId, FieldName, Kind, Ref, TypedRow};
 
 use super::production_order::{ProductionOrder, ProductionOrderHeader};
 use crate::model::articles::{self, code};
@@ -20,7 +20,7 @@ use crate::model::fields::kind_label;
 use crate::registers::IssueRecord;
 
 /// The attribute «стан» of a chosen document (an attribute of the platform, not a field).
-const STATUS: &str = "$status";
+pub(crate) const POSTED_CHOICE: &str = "$status";
 
 /// The production order choices of an issue or an output: posted, of the same division (the
 /// document's `division` field), preferably of the same product; the division and the product are
@@ -29,7 +29,7 @@ pub(crate) fn order_choices(
     f: FieldMeta,
     division: FieldId<Ref<Division>, impl Sized>,
 ) -> FieldMeta {
-    f.choice(ChoiceParam::values(STATUS, &["POSTED"]).message("{value} не проведено"))
+    f.choice(ChoiceParam::values(POSTED_CHOICE, &["POSTED"]).message("{value} не проведено"))
         .choice(
             ChoiceParam::field(ProductionOrderHeader::F.division.name(), division)
                 .message("{value} оформлено для іншого підрозділу"),
@@ -48,7 +48,7 @@ pub(crate) fn row_msg(label: &str, i: usize, msg: &str) -> String {
 
 /// An item of the catalog `item`, or `None` for an empty / unknown reference.
 pub(crate) fn item(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     id: Option<Ref<Item>>,
 ) -> Result<Option<CatalogItem>> {
     match id {
@@ -80,7 +80,7 @@ pub(crate) fn stock_account(
 
 /// Checks a division reference: it exists, belongs to the organization and is not a group.
 pub(crate) fn check_division(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     field: &str,
     division: Option<Ref<Division>>,
@@ -116,7 +116,7 @@ pub(crate) fn check_division(
 /// Checks that an item is a product of production (product, semi or service as allowed) and
 /// not a group.
 pub(crate) fn check_product(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     field: &str,
     prefix: Option<(&str, usize)>,
     id: Option<Ref<Item>>,
@@ -167,7 +167,7 @@ pub(crate) fn check_product(
 /// otherwise `semis_own` for semi-finished products, `overhead_materials` for 91,
 /// `production_materials` for the rest.
 pub(crate) fn default_expense_item(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     account: &str,
@@ -199,17 +199,19 @@ pub(crate) fn default_expense_item(
 
 /// Estimates the cost of issuing the rows of `table` (columns `item`, `qty`) from `warehouse` at
 /// the moment of the document, through the costing port of the core
-/// (`engine::stock::estimate_issues`, the same estimate the warehouse documents show). Writes the
+/// (`module_sdk_ledger::stock::estimate_issues`, the same estimate the warehouse documents show).
+/// Writes the
 /// `estimate` field of each row and returns the total.
 pub(crate) fn estimate_issues(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     table: &str,
     estimate: FieldId<Amount, impl Sized>,
     warehouse: Option<Ref<Warehouse>>,
-) -> Result<engine::stock::Estimated<Amount>> {
-    let costs = engine::stock::estimate_issues(ctx, doc, table, warehouse.map(|w| w.id()))?;
-    let mut total = engine::stock::Estimated::default();
+) -> Result<module_sdk_ledger::stock::Estimated<Amount>> {
+    let costs =
+        module_sdk_ledger::stock::estimate_issues(ctx, doc, table, warehouse.map(|w| w.id()))?;
+    let mut total = module_sdk_ledger::stock::Estimated::default();
     for (row, cost) in doc.rows_mut(table).iter_mut().zip(costs) {
         match cost {
             Some(cost) => {
@@ -246,7 +248,7 @@ pub(crate) struct MaterialKeys {
 /// a good (goods are written off by «Списання товарів») and not the product itself, with a positive
 /// quantity and an expense item that is not a group.
 pub(crate) fn check_materials(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     lines: &[MaterialLine],
     table: &str,
     label: &str,
@@ -355,9 +357,9 @@ pub(crate) fn issue_requests(
     // liabilities are charged on their written-off cost (the purchase price, п. 189.1, not the cost
     // of the product) at the rate of the material card, Dt 949 Ct 641 through the conditional
     // supply of the core. Materials whose input VAT was compensated at the purchase, or that were
-    // bought without VAT, charge nothing (`engine::vat::compensated`).
+    // bought without VAT, charge nothing (`module_sdk_ledger::vat::compensated`).
     let untaxed = UntaxedIssue::new(ctx, doc)?;
-    let mut parts = engine::vat::compensated::DocParts::new(
+    let mut parts = module_sdk_ledger::vat::compensated::DocParts::new(
         doc,
         lines.iter().filter_map(|r| r.item.map(|i| i.id())),
     );
@@ -407,7 +409,7 @@ pub(crate) fn issue_requests(
         .cr_account(&credit)
         .content(issue.content.to_string())
         // The row's line in the materials cost table.
-        .line(engine::document::cost_columns::cost_line(
+        .line(module_sdk_ledger::document::cost_columns::cost_line(
             lines.len(),
             i,
             0,
@@ -432,15 +434,17 @@ pub(crate) fn issue_requests(
 
 /// The п. 198.5 ПКУ compensating liabilities of an issue of materials into the production of an
 /// untaxed product ([`issue_requests`]). If the organization is a VAT payer on the date, this holds
-/// the core's rule of an untaxed supply ([`engine::vat::compensated::UntaxedSupply`]).
+/// the core's rule of an untaxed supply ([`module_sdk_ledger::vat::compensated::UntaxedSupply`]).
 struct UntaxedIssue {
-    supply: Option<engine::vat::compensated::UntaxedSupply>,
+    supply: Option<module_sdk_ledger::vat::compensated::UntaxedSupply>,
 }
 
 impl UntaxedIssue {
     fn new(ctx: &PostingCtx<'_>, doc: &Document) -> Result<Self> {
         let supply = if ctx.is_vat_payer(&doc.org, doc.date)? {
-            Some(engine::vat::compensated::UntaxedSupply::new(ctx)?)
+            Some(module_sdk_ledger::vat::compensated::UntaxedSupply::new(
+                ctx,
+            )?)
         } else {
             None
         };
@@ -449,33 +453,38 @@ impl UntaxedIssue {
 
     /// The mark of a material issued for `product` when the product card says its supply is exempt
     /// («б») or not an object of VAT («а»): the rate of the material card (the basic rate of the
-    /// date when blank, `engine::vat::item_rate`); `None` otherwise. If the law takes the product's
-    /// benefit (the code on its card) out of п. 198.5 ПКУ on the date of the issue (the defence
-    /// goods of пп. 4 і 5 п. 32 підрозд. 2 розд. XX, п. 197.11 ПКУ, …), its materials charge
-    /// nothing. An issue has no contract, so the exclusion that applies only to a state contract of
-    /// the defence procurement (пп. 4 і 5 п. 32 before 26.12.2025) does not apply to it.
+    /// date when blank, `module_sdk_ledger::vat::item_rate`); `None` otherwise. If the law takes
+    /// the product's benefit (the code on its card) out of п. 198.5 ПКУ on the date of the issue
+    /// (the defence goods of пп. 4 і 5 п. 32 підрозд. 2 розд. XX, п. 197.11 ПКУ, …), its materials
+    /// charge nothing. An issue has no contract, so the exclusion that applies only to a state
+    /// contract of the defence procurement (пп. 4 і 5 п. 32 before 26.12.2025) does not apply to
+    /// it.
     fn mark(
         &self,
         ctx: &PostingCtx<'_>,
         date: Date,
         product: Option<Id>,
         material: &CatalogItem,
-    ) -> Result<Option<engine::vat::conditional::Mark>> {
+    ) -> Result<Option<module_sdk_ledger::vat::conditional::Mark>> {
         let (Some(supply), Some(product)) = (&self.supply, product) else {
             return Ok(None);
         };
-        // The rate of the product card by the shared rule (`engine::vat::item_rate`): a card
-        // without a rate is taxed at the basic rate on the date, so its materials charge nothing.
-        let rates = engine::vat::VatRates::on(ctx, date)?;
-        let product_rate =
-            engine::vat::item_rate_of(ctx, engine::typed::Ref::new(product), &rates)?;
+        // The rate of the product card by the shared rule (`module_sdk_ledger::vat::item_rate`): a
+        // card without a rate is taxed at the basic rate on the date, so its materials charge
+        // nothing.
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, date)?;
+        let product_rate = module_sdk_ledger::vat::item_rate_of(
+            ctx,
+            module_sdk_ledger::typed::Ref::new(product),
+            &rates,
+        )?;
         supply.mark(
             ctx,
             date,
             Some(product_rate),
             None,
-            engine::typed::Ref::new(product),
-            engine::typed::Ref::new(material.id),
+            module_sdk_ledger::typed::Ref::new(product),
+            module_sdk_ledger::typed::Ref::new(material.id),
         )
     }
 }
@@ -486,7 +495,7 @@ impl UntaxedIssue {
 /// The organization's divisions are read as a bounded page: the whole catalog of the organization
 /// or an error.
 pub(crate) fn default_division(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<Option<Ref<Division>>> {
@@ -530,7 +539,7 @@ pub(crate) fn stock_receipt(
 /// The specification of a product for a document: the given one (the row's `bom`), else the
 /// product's default specification on the document date.
 pub(crate) fn spec_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     product: Ref<Item>,
     bom: Option<Ref<prod_bom::Bom>>,

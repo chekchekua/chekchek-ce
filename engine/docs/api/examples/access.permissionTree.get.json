@@ -8,7 +8,7 @@
       "result": {
         "name": "result",
         "value": {
-          "count": 1521,
+          "count": 1794,
           "sections": [
             {
               "code": "main",
@@ -42,8 +42,8 @@
                   ]
                 },
                 {
-                  "object": "assets.disposal",
-                  "label": "Вибуття необоротних активів",
+                  "object": "assets.count",
+                  "label": "Інвентаризація необоротних активів",
                   "module": "assets",
                   "sections": [
                     "assets"
@@ -55,8 +55,8 @@
                   ]
                 },
                 {
-                  "object": "assets.held_for_sale",
-                  "label": "Переведення до утримуваних для продажу",
+                  "object": "assets.disposal",
+                  "label": "Вибуття необоротних активів",
                   "module": "assets",
                   "sections": [
                     "assets"
@@ -166,13 +166,13 @@
               "code": "admin_users",
               "label": "Користувачі й ролі",
               "module": "engine",
-              "count": 2
+              "count": 3
             },
             {
               "code": "assets_view",
               "label": "ОЗ і НМА: перегляд",
               "module": "engine",
-              "count": 33
+              "count": 39
             }
           ]
         },
@@ -180,11 +180,11 @@
           "/bricks": 36,
           "/kinds": 3,
           "/sections": 13,
-          "/kinds/0/objects": 135,
-          "/kinds/1/objects": 47,
-          "/kinds/2/objects": 107,
+          "/kinds/0/objects": 171,
+          "/kinds/1/objects": 49,
+          "/kinds/2/objects": 112,
           "/kinds/0/objects/0/actions": 4,
-          "/kinds/0/objects/1/actions": 4,
+          "/kinds/0/objects/1/actions": 2,
           "/kinds/0/objects/2/actions": 4,
           "/kinds/1/objects/0/actions": 2,
           "/kinds/1/objects/1/actions": 2,
@@ -210,7 +210,7 @@
       "result": {
         "name": "result",
         "value": {
-          "count": 1521,
+          "count": 1794,
           "sections": [
             {
               "code": "main",
@@ -244,8 +244,8 @@
                   ]
                 },
                 {
-                  "object": "assets.disposal",
-                  "label": "Вибуття необоротних активів",
+                  "object": "assets.count",
+                  "label": "Інвентаризація необоротних активів",
                   "module": "assets",
                   "sections": [
                     "assets"
@@ -257,8 +257,8 @@
                   ]
                 },
                 {
-                  "object": "assets.held_for_sale",
-                  "label": "Переведення до утримуваних для продажу",
+                  "object": "assets.disposal",
+                  "label": "Вибуття необоротних активів",
                   "module": "assets",
                   "sections": [
                     "assets"
@@ -368,13 +368,13 @@
               "code": "admin_users",
               "label": "Користувачі й ролі",
               "module": "engine",
-              "count": 2
+              "count": 3
             },
             {
               "code": "assets_view",
               "label": "ОЗ і НМА: перегляд",
               "module": "engine",
-              "count": 33
+              "count": 39
             }
           ]
         },
@@ -382,11 +382,11 @@
           "/bricks": 36,
           "/kinds": 3,
           "/sections": 13,
-          "/kinds/0/objects": 135,
-          "/kinds/1/objects": 47,
-          "/kinds/2/objects": 107,
+          "/kinds/0/objects": 171,
+          "/kinds/1/objects": 49,
+          "/kinds/2/objects": 112,
           "/kinds/0/objects/0/actions": 4,
-          "/kinds/0/objects/1/actions": 4,
+          "/kinds/0/objects/1/actions": 2,
           "/kinds/0/objects/2/actions": 4,
           "/kinds/1/objects/0/actions": 2,
           "/kinds/1/objects/1/actions": 2,

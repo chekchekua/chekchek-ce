@@ -4,10 +4,12 @@
 //! to the retail module). The category: a small enterprise with the statements of a small one, like
 //! the wholesaler.
 
-use engine::core_catalogs::DivisionKind;
-use engine::demo::vol::{CustomerKind, StaffKind, SupplierKind};
-use engine::demo::{Demo, DemoPart, Volume};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::DivisionKind;
+use module_sdk_ledger::core_catalogs::EnterpriseCategory;
+use module_sdk_ledger::core_catalogs::ReportingFramework;
+use module_sdk_ledger::demo::vol::{CustomerKind, StaffKind, SupplierKind};
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume};
+use module_sdk_ledger::prelude::*;
 
 use super::trade::{GROUPS, SERVICES};
 use super::{DivisionSpec, Org, PositionSpec, Profile, Size};
@@ -158,14 +160,14 @@ pub const PROFILE: Profile = Profile {
     creditors: 300,
     debt: (8_000, 200_000),
     stock_packs: (20, 80),
-    vat_rate: engine::vat::VatRate::Twenty,
+    vat_rate: module_sdk_ledger::vat::VatRate::Twenty,
 };
 
 /// The size of the company in a volume mode.
 pub fn size(volume: Volume, story_employees: u32) -> Size {
     Size {
-        category: engine::core_catalogs::EnterpriseCategory::Small,
-        framework: engine::core_catalogs::ReportingFramework::Small,
+        category: EnterpriseCategory::Small,
+        framework: ReportingFramework::Small,
         employees: story_employees + PROFILE.employees(volume),
     }
 }

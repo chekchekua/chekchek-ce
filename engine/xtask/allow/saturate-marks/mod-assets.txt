@@ -1,0 +1,47 @@
+# The zone `mod-assets` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/assets/backend/src/documents/asset_commissioning/print/na1.rs 1
+modules/assets/backend/src/documents/asset_disposal/compensating.rs 2
+modules/assets/backend/src/documents/asset_disposal/liquidation_vat.rs 1
+modules/assets/backend/src/documents/asset_disposal/meta.rs 2
+modules/assets/backend/src/documents/asset_disposal/mod.rs 8
+modules/assets/backend/src/documents/asset_disposal/posting.rs 1
+modules/assets/backend/src/documents/asset_disposal/print/asset_sale_act.rs 1
+modules/assets/backend/src/documents/asset_disposal/print/na3.rs 2
+modules/assets/backend/src/documents/asset_disposal/print/oz3.rs 3
+modules/assets/backend/src/documents/asset_disposal/validate.rs 6
+modules/assets/backend/src/documents/asset_held_for_sale_valuation/mod.rs 2
+modules/assets/backend/src/documents/asset_held_for_sale_valuation/print/valuation_calc.rs 3
+modules/assets/backend/src/documents/asset_improvement/mod.rs 1
+modules/assets/backend/src/documents/asset_improvement/print/oz2.rs 1
+modules/assets/backend/src/documents/asset_opening/mod.rs 6
+modules/assets/backend/src/documents/asset_output/mod.rs 1
+modules/assets/backend/src/documents/asset_receipt/mod.rs 4
+modules/assets/backend/src/documents/asset_state_change/print/state_change_act.rs 2
+modules/assets/backend/src/documents/asset_untaxed_use/mod.rs 4
+modules/assets/backend/src/documents/asset_untaxed_use/print/untaxed_use_act.rs 4
+modules/assets/backend/src/documents/common.rs 3
+modules/assets/backend/src/domain/accrual.rs 5
+modules/assets/backend/src/domain/estimates.rs 1
+modules/assets/backend/src/domain/method.rs 2
+modules/assets/backend/src/domain/text.rs 1
+modules/assets/backend/src/extensions/fixed_asset.rs 6
+modules/assets/backend/src/model/catalogs/fixed_asset/card.rs 9
+modules/assets/backend/src/model/catalogs/fixed_asset/validate.rs 10
+modules/assets/backend/src/model/choice.rs 2
+modules/assets/backend/src/ports/asset_usage.rs 1
+modules/assets/backend/src/print/common.rs 4
+modules/assets/backend/src/queries/card_state.rs 2
+modules/assets/backend/src/queries/history.rs 4
+modules/assets/backend/src/queries/schedule.rs 1
+modules/assets/backend/src/registers/tax_depreciation.rs 1
+modules/assets/backend/src/reports/asset_card/print/asset_card.rs 2
+modules/assets/backend/src/review/mod.rs 2
+modules/assets/backend/src/rules/mod.rs 2
+modules/assets/backend/src/rules/state.rs 1
+modules/assets/backend/src/rules/tax_cost_threshold.rs 2
+modules/assets/backend/src/rules/tax_min_useful_life.rs 4
+modules/assets/backend/src/setup/demo.rs 7
+modules/assets/backend/src/setup/samples.rs 1
+modules/assets/backend/src/setup/wizard.rs 4

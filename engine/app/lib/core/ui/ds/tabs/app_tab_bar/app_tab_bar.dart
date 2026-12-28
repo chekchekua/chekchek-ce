@@ -539,7 +539,8 @@ class _AppTabBarState extends State<AppTabBar> with TickerProviderStateMixin {
   }
 
   /// The semantics node of a tab: `tab:<key>` with a text key. The strip is one
-  /// Tab stop, and its focus belongs to the [current] tab: the node of that tab
+  /// Tab stop, and its focus belongs to the [current] tab (the first one if none
+  /// is, as in a collapsed panel): the node of that tab
   /// is the focusable one and reports when the strip is focused. A screen
   /// reader then reads the tab, and on the web the DOM focus is on the element
   /// with the identifier, not on a nameless node of the strip («the step opens
@@ -592,13 +593,14 @@ class _AppTabBarState extends State<AppTabBar> with TickerProviderStateMixin {
       indicatorColor: none ? Colors.transparent : null,
       indicatorSize: _focused ? TabBarIndicatorSize.tab : null,
       // A focused strip tints its current tab: the only focus ring of a strip
-      // that is a single Tab stop.
-      indicator: _focused && !none
+      // that is a single Tab stop. Without a current tab it tints the first one,
+      // which → opens.
+      indicator: _focused
           ? BoxDecoration(
               color: scheme.primary.withValues(alpha: 0.12),
               border: Border(
                 bottom: BorderSide(
-                  color: scheme.primary,
+                  color: none ? Colors.transparent : scheme.primary,
                   width: AppTabBar.indicatorWeight,
                 ),
               ),
@@ -613,7 +615,7 @@ class _AppTabBarState extends State<AppTabBar> with TickerProviderStateMixin {
         for (final (i, t) in widget.tabs.indexed)
           _tabNode(
             t,
-            current: i == current,
+            current: i == (current ?? 0),
             child: Tab(
               key: t.key,
               height: tabHeight,
@@ -639,9 +641,9 @@ class _AppTabBarState extends State<AppTabBar> with TickerProviderStateMixin {
             Expanded(
               child: Focus(
                 focusNode: _focus,
-                // The current tab reports the focus of the strip ([_tabNode]);
-                // a strip without one reports it itself.
-                includeSemantics: current == null,
+                // The current tab, or the first one of a strip without it,
+                // reports the focus of the strip ([_tabNode]).
+                includeSemantics: widget.tabs.isEmpty,
                 onFocusChange: (f) => setState(() => _focused = f),
                 onKeyEvent: (_, e) => _onKey(context, e),
                 // The tabs themselves are not Tab stops: the strip is one.

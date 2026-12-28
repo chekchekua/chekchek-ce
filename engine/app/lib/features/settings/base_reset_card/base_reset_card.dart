@@ -13,7 +13,7 @@ import '../../../core/ui/app_dialog/app_dialog.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../../../core/ui/form_builder/form_builder.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../bases/base_dialogs/base_dialogs.dart';
 import '../../bases/base_session.dart';
 import '../../bases/bases_api.dart';

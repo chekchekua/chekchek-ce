@@ -2,26 +2,41 @@
 //! limit, the income, what remains, the share, and the dates of the excess and of the mandatory
 //! transition (п. 298.2.3 ПКУ).
 
+use std::collections::{BTreeMap, HashMap};
+
+use crate::calculators::agent_money::CorrectedPayment;
 use crate::registers::fop_income::IncomeKind;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::rules::notices::FopNotice;
-use kernel::OnDate;
-use kernel::Percent;
-use kernel::Year;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::Year;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::documents::fop_income_entry::{IncomeEntry, IncomeEntryHeader, IncomeEntryKind};
 use crate::domain::calendar::{self, jan1};
+use crate::domain::income_split::split_by_limit;
 use crate::model::rates::YearRates;
 use crate::model::rates::{
     FOP_LIMIT_EXCESS_APPLICATION_DAY, FOP_LIMIT_PROPORTIONAL_AFTER_MARTIAL,
     FOP_PLATFORM_INCOME_IN_LIMIT, LEGAL_ENTITY_BEFORE_GROUP3, legal_entity_before_group3,
 };
 use crate::model::settings::{INCOME_LIMIT_DOCUMENT_WARNING_PERCENT, INCOME_LIMIT_WARNING_PERCENT};
-use crate::model::status::{Group, RateClass, ThirdGroupRate, Timeline};
-use crate::queries::income;
+use crate::model::status::{Group, RateClass, ThirdGroupRate, Timeline, org_kind};
+use crate::queries::income::{self, Known};
+use crate::queries::opening;
+use module_sdk_ledger::typed::{FieldSet, Kind};
+
+/// Whether an amount is left out of the answer: the zero of a figure that most payers do not have.
+fn blank_amount(amount: &Amount) -> bool {
+    amount.is_zero()
+}
 
 /// Use of the limit up to a date.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -30,7 +45,13 @@ use crate::queries::income;
 pub struct LimitState {
     pub group: Option<u8>,
     pub limit: Option<Amount>,
+    /// The income from 1 January that counts toward the limit, [`LimitState::platform_income`]
+    /// included.
     pub income: Amount,
+    /// The part of [`LimitState::income`] that a ФОП received through digital platforms as a natural
+    /// person (п. 292.17 ПКУ, from 01.01.2027): the single tax does not apply to it.
+    #[serde(skip_serializing_if = "blank_amount")]
+    pub platform_income: Amount,
     pub remaining: Option<Amount>,
     /// Share of the limit, % (2 decimals).
     #[schemars(with = "Option<Decimal>")]
@@ -46,16 +67,21 @@ pub struct LimitState {
     #[serde(skip)]
     #[schemars(skip)]
     pub mobilized_excess: Amount,
-    /// What the income leaves out: the income through digital platforms outside the business
-    /// ([`platform_income_notice`]). Only for a ФОП from 01.01.2027.
+    /// The part of the excess that the income of the book makes: only it is taxed at the higher rate
+    /// (п. 293.4, 293.5 ПКУ). The income through digital platforms outside the business counts
+    /// toward the limit but is not income of the single tax payer.
+    #[serde(skip_serializing_if = "blank_amount")]
+    pub taxed_excess: Amount,
+    /// A reminder to enter the income through digital platforms outside the business
+    /// ([`platform_income_notice`]). Only for a ФОП from 01.01.2027 without such records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform_income_note: Option<String>,
 }
 
 /// How much of a limit is used: the income as a percentage of the limit with 2 decimals, rounded
-/// half away from zero (`kernel::ROUNDING`; scenario `fop/limit-share-half-away-from-zero`: 50,005
-/// % → 50,01 %). It is not a share, as the income can go over the limit (101,08 %); a zero limit
-/// gives 0 %.
+/// half away from zero (`module_sdk_ledger::kernel::ROUNDING`; scenario
+/// `fop/limit-share-half-away-from-zero`: 50,005 % → 50,01 %). It is not a share, as the income can
+/// go over the limit (101,08 %); a zero limit gives 0 %.
 pub fn share_of(income: Amount, limit: Amount) -> Percent {
     if limit.is_zero() {
         return Percent::ZERO;
@@ -63,7 +89,7 @@ pub fn share_of(income: Amount, limit: Amount) -> Percent {
     // The order of operations is × 100, then ÷ the limit, then rounding.
     Percent::new(
         (income.decimal() * Percent::HUNDRED.value() / limit.decimal())
-            .round_dp_with_strategy(2, kernel::ROUNDING),
+            .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING),
     )
 }
 
@@ -84,7 +110,7 @@ impl LimitState {
 /// legal entity in a year before it was a payer of the third group (2012–2014: groups 4 and 6) is
 /// rejected ([`LEGAL_ENTITY_BEFORE_GROUP3`]).
 pub fn group_limit(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     rates: &YearRates,
@@ -114,11 +140,10 @@ pub fn group_limit(
     if regime_months == 0 {
         return Ok(Some(limit));
     }
-    let months = |n: usize| -> Result<kernel::Exact> {
-        Ok(kernel::Exact::new(Decimal::from(
-            u32::try_from(n)
-                .map_err(|_| Error::internal("the number of the months of a year is not a u32"))?,
-        )))
+    let months = |n: usize| -> Result<module_sdk_ledger::kernel::Exact> {
+        Ok(Exact::new(Decimal::from(u32::try_from(n).map_err(
+            |_| Error::internal("the number of the months of a year is not a u32"),
+        )?)))
     };
     let without = months(all_months.saturating_sub(regime_months))?;
     let all = months(all_months)?;
@@ -127,36 +152,85 @@ pub fn group_limit(
         .checked_mul(without)
         .and_then(|x| x.checked_div(all))
         .ok_or_else(|| Error::internal("the proportional income limit overflows"))?;
-    Ok(Some(proportional.round(kernel::Rounding::Kopeck)))
+    Ok(Some(proportional.round(Rounding::Kopeck)))
 }
 
-/// The notice beside the income limit of a ФОП on `date`: from 01.01.2027 the income the person
+/// Whether the income a person received through digital platforms outside the business counts toward
+/// the limit of `org` on `date` (п. 292.17 ПКУ, from 01.01.2027). Not for a legal entity, which has
+/// no other income than that of its books.
+pub fn counts_platform_income(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    date: Date,
+) -> Result<bool> {
+    let legal = org_kind(ctx, org)? == OrgKind::Legal;
+    Ok(!legal && FOP_PLATFORM_INCOME_IN_LIMIT.in_force(ctx, date)?)
+}
+
+/// The income through digital platforms outside the business in `from..=to`, by date: the posted
+/// manual records of the kind [`IncomeEntryKind::PlatformLimit`].
+pub fn platform_income(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    from: Date,
+    to: Date,
+) -> Result<Vec<(Date, Amount)>> {
+    if !counts_platform_income(ctx, org, to)? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for doc in ctx.documents_of_period(org, IncomeEntry::CODE, from, to)? {
+        let h = IncomeEntryHeader::read(&doc.header)?;
+        if h.kind == IncomeEntryKind::PlatformLimit {
+            out.push((doc.date, h.amount));
+        }
+    }
+    out.sort_by_key(|(date, _)| *date);
+    Ok(out)
+}
+
+/// The reminder beside the income limit of a ФОП on `date`: from 01.01.2027 the income the person
 /// received through digital platforms outside the business counts toward the limit as well
-/// (п. 292.17 ПКУ), and chekchek does not keep it. `None` before the norm is in force and
-/// for a legal entity, which has no other income than that of its books. The caller checks that the
-/// payer is on the single tax.
+/// (п. 292.17 ПКУ), and only the accountant knows of it. `None` before the norm is in force, for a
+/// legal entity, and when the year has such a record. The caller checks that the payer is on the
+/// single tax.
 pub fn platform_income_notice(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<Option<Notice>> {
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
-    if legal || !FOP_PLATFORM_INCOME_IN_LIMIT.in_force(ctx, date)? {
+    if !counts_platform_income(ctx, org, date)?
+        || !platform_income(ctx, org, jan1(Year::of(date)), date)?.is_empty()
+    {
         return Ok(None);
     }
     Ok(Some(Notice::new(
         FopNotice::PlatformIncomeNotCounted,
-        "З 01.01.2027 до обсягу доходу, від якого залежить право на єдиний податок, входить і дохід, який ви отримали через цифрові платформи як фізична особа, не як підприємець: оренда нерухомості й транспорту, особисті послуги, продаж товарів (п. 292.17 ПКУ). Програма цього доходу не веде й у ліміті не враховує — додайте його до показника самі. Єдиним податком він не оподатковується: податок з нього утримує оператор платформи (ст. 178¹ ПКУ)",
+        "З 01.01.2027 до обсягу доходу, від якого залежить право на єдиний податок, входить і дохід, який ви отримали через цифрові платформи як фізична особа, не як підприємець: оренда нерухомості й транспорту, особисті послуги, продаж товарів (п. 292.17 ПКУ). Якщо такий дохід є, внесіть його документом «Запис доходу (вручну)» з видом «Через цифрову платформу, не як підприємець»: він увійде лише в ліміт. Єдиним податком він не оподатковується: податок з нього утримує оператор платформи (ст. 178¹ ПКУ)",
     )))
 }
 
+/// The use of the limit from 1 January to `to`, by what is recorded through that day.
 pub fn limit_state(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     rates: &YearRates,
     year: Year,
     to: Date,
+) -> Result<LimitState> {
+    limit_state_as_of(ctx, org, timeline, rates, (year, to), Known::through(to))
+}
+
+/// [`limit_state`] with the corrections of the income of these days that are `known` later, as the
+/// declaration of the period has them.
+pub fn limit_state_as_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    timeline: &Timeline,
+    rates: &YearRates,
+    (year, to): (Year, Date),
+    known: Known,
 ) -> Result<LimitState> {
     let status = timeline.single_on(to).map(OnDate::into_value).or_else(|| {
         timeline
@@ -171,13 +245,16 @@ pub fn limit_state(
         Some(g) => group_limit(ctx, org, timeline, rates, g, year)?,
         None => None,
     };
+    // `income` is what counts toward the limit, `book` its part from the book of income.
     let mut income = Amount::ZERO;
+    let mut book = Amount::ZERO;
     let mut exceeded_on = None;
     // The income of the year before the start of accounting in the program (document «Вступні дані
     // єдиного податку»): the limit is the income «протягом календарного року» (п. 291.4 ПКУ).
-    if let Some(o) = crate::queries::opening::of_year(ctx, org, year)? {
+    if let Some(o) = opening::of_year(ctx, org, year)? {
         for q in o.quarters.iter().filter(|q| q.as_of <= to) {
             income += q.income + q.excess;
+            book = income;
             if exceeded_on.is_none()
                 && !q.excess.is_zero()
                 && let Some(l) = limit
@@ -187,18 +264,38 @@ pub fn limit_state(
             }
         }
     }
+    let mut platform = platform_income(ctx, org, jan1(year), to)?
+        .into_iter()
+        .peekable();
+    let mut platform_total = Amount::ZERO;
+    // Adds the income through digital platforms received before a day of the book (all of it at the
+    // end): it may bring the income over the limit by itself.
+    let mut add_platform =
+        |before: Option<Date>, income: &mut Amount, exceeded: &mut Option<Date>| {
+            while let Some((date, amount)) =
+                platform.next_if(|(date, _)| before.is_none_or(|day| *date < day))
+            {
+                platform_total += amount;
+                *income += amount;
+                if exceeded.is_none() && limit.is_some_and(|l| *income > l) {
+                    *exceeded = Some(date);
+                }
+            }
+            !platform_total.is_zero()
+        };
     let mut mobilized_excess = Amount::ZERO;
-    for m in income::income_rows(ctx, org, jan1(year), to)? {
+    for (m, signed) in counted_rows(ctx, org, (year, to), known)? {
         // Under пп. 9-1.4.1 п. 9-1 підрозд. 8 розд. XX ПКУ the income of the 2 % regime does not
         // count toward the limit.
-        if income::record(&m)?.rate_class == Some(RateClass::R2) {
-            continue;
-        }
-        let before = income;
-        // A refund of an advance of an earlier year does not reduce this year's income.
-        income += income::year_signed_income(&m, year)?;
         let rec = income::record(&m)?;
         let class = rec.rate_class;
+        if class == Some(RateClass::R2) {
+            continue;
+        }
+        let with_platform = add_platform(Some(m.moment.date), &mut income, &mut exceeded_on);
+        let before = book;
+        income += signed;
+        book += signed;
         let receipt = rec.kind != IncomeKind::Refund;
         // Under п. 25 підрозд. 10 розд. XX ПКУ the income of the months of the service is not split
         // off at 15 %, but it counts toward the limit (п. 291.4), so its part over the limit is
@@ -206,12 +303,12 @@ pub fn limit_state(
         let mobilized = class == Some(RateClass::Mobilized) && receipt;
         if mobilized
             && let Some(l) = limit
-            && income > l
+            && book > l
         {
-            mobilized_excess += income - before.max_of(l);
+            mobilized_excess += book - before.max_of(l);
         }
         if exceeded_on.is_none()
-            && (class.is_some_and(RateClass::is_excess) || mobilized)
+            && (class.is_some_and(RateClass::is_excess) || mobilized || with_platform)
             && receipt
         {
             // Only an excess of the limit, not a violation of the conditions.
@@ -222,11 +319,11 @@ pub fn limit_state(
             }
         }
     }
+    add_platform(None, &mut income, &mut exceeded_on);
     // A later refund lowers the excess.
     // saturate: with no limit, nothing is over it
-    let over = limit.map_or(Amount::ZERO, |l| (income - l).max_of(Amount::ZERO));
-    let mobilized_excess = mobilized_excess.min_of(over);
-    let share = limit.filter(|l| !l.is_zero()).map(|l| share_of(income, l));
+    let taxed_excess = limit.map_or(Amount::ZERO, |l| (book - l).max_of(Amount::ZERO));
+    let mobilized_excess = mobilized_excess.min_of(taxed_excess);
     let platform_income_note = match limit {
         Some(_) => platform_income_notice(ctx, org, to)?.map(|n| n.message().to_string()),
         None => None,
@@ -235,13 +332,156 @@ pub fn limit_state(
         group: group.map(Group::number),
         limit,
         income,
+        platform_income: platform_total,
         remaining: limit.map(|l| l - income),
-        share,
+        share: limit.filter(|l| !l.is_zero()).map(|l| share_of(income, l)),
         exceeded_on,
         transition_on: exceeded_on.map(calendar::next_quarter_start),
         mobilized_excess,
+        taxed_excess,
         platform_income_note,
     })
+}
+
+/// The income over the limit of a quarter that was taxed at the rate of the group.
+pub struct UntaxedExcess {
+    /// The last month of the quarter.
+    pub quarter: Period,
+    pub excess: Amount,
+    /// What the higher rate adds to the tax given.
+    pub tax: Amount,
+}
+
+/// The income over the limit through `last`, by quarters of `year`, that the former rule
+/// ([`OPENING_INCOME`](crate::model::changed_rules::OPENING_INCOME)) taxed at the rate of the group,
+/// for it did not count the income before the start of accounting. Each receipt is over the limit of
+/// the group of its own day, whatever the status is later.
+pub fn untaxed_excess(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    timeline: &Timeline,
+    year: Year,
+    last: Date,
+) -> Result<Vec<UntaxedExcess>> {
+    let mut counted = opening::income_of_year(ctx, org, year)?;
+    if !counted.is_positive() {
+        return Ok(Vec::new());
+    }
+    let rates = YearRates::load(ctx, year)?;
+    let to = last.min(year.last_day());
+
+    // The parts over the limit in the order of the receipts.
+    let mut over: Vec<(Period, RateClass, Amount)> = Vec::new();
+    for (m, signed) in counted_rows(ctx, org, (year, to), Known::through(to))? {
+        let date = m.moment.date;
+        let (Some(class), Some(status)) =
+            (income::record(&m)?.rate_class, timeline.single_on(date))
+        else {
+            continue;
+        };
+        if matches!(class, RateClass::R2 | RateClass::General) {
+            continue;
+        }
+        let before = counted;
+        counted += signed;
+        if class.is_excess() || class == RateClass::Mobilized {
+            continue;
+        }
+        if signed.is_negative() {
+            // What was given back is of the latest receipt: its part over the limit goes first.
+            let mut back = -signed;
+            while let Some((_, _, part)) = over.last_mut().filter(|_| back.is_positive()) {
+                let taken = back.min_of(*part);
+                *part -= taken;
+                back -= taken;
+                if part.is_zero() {
+                    over.pop();
+                }
+            }
+            continue;
+        }
+        let Some(group) = status.value().group else {
+            continue;
+        };
+        if let Some(limit) = group_limit(ctx, org, timeline, &rates, group, year)? {
+            let excess = split_by_limit(before, signed, limit).1;
+            if excess.is_positive() {
+                over.push((Period::of(date).quarter_end(), class, excess));
+            }
+        }
+    }
+
+    let legal = org_kind(ctx, org)? == OrgKind::Legal;
+    let mut sums: BTreeMap<(Period, RateClass), Amount> = BTreeMap::new();
+    for (quarter, class, excess) in over {
+        *sums.entry((quarter, class)).or_default() += excess;
+    }
+    let mut out: Vec<UntaxedExcess> = Vec::new();
+    for ((quarter, class), excess) in sums {
+        let rate = match class {
+            RateClass::R3 => rates.rate_vat,
+            RateClass::R5 => rates.rate_novat,
+            // The tax of groups 1–2 does not depend on the income.
+            // The others are not over the limit of the group.
+            RateClass::Fixed
+            | RateClass::R2
+            | RateClass::R15
+            | RateClass::Double3
+            | RateClass::Double5
+            | RateClass::General
+            | RateClass::Mobilized => Percent::ZERO,
+        };
+        let higher = match legal {
+            true => YearRates::double_tax(excess, rate),
+            false => YearRates::tax(excess, rates.rate_excess),
+        };
+        let tax = higher - YearRates::tax(excess, rate);
+        match out.last_mut().filter(|q| q.quarter == quarter) {
+            Some(q) => {
+                q.excess += excess;
+                q.tax += tax;
+            }
+            None => out.push(UntaxedExcess {
+                quarter,
+                excess,
+                tax,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// The rows of the book of a year through `to` with what each adds to the income of the year; a
+/// refund of an advance of an earlier year adds nothing. The
+/// money of a committent never was the income of its agent (п. 292.4 ПКУ), so it does not exceed the
+/// limit on the day it came either: a reduction of the income of a payment counts with the payment,
+/// not on the day of the document that showed it. The corrections recorded after `to` that are
+/// `known` are among them.
+fn counted_rows(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    (year, to): (Year, Date),
+    known: Known,
+) -> Result<Vec<(StoredMovement, Amount)>> {
+    let mut rows = Vec::new();
+    let mut reductions: HashMap<Id, Amount> = HashMap::new();
+    let mut recorded = income::income_rows(ctx, org, jan1(year), to)?;
+    recorded.extend(income::later_corrections(ctx, org, to, known)?);
+    for m in recorded {
+        let signed = income::year_signed_income(&m, year)?;
+        match m.attr::<CorrectedPayment>()? {
+            Some(of) if signed.is_negative() => {
+                *reductions.entry(of.payment).or_default() += signed;
+            }
+            Some(_) | None => rows.push((m, signed)),
+        }
+    }
+    for (m, signed) in &mut rows {
+        if let Some(reduction) = reductions.remove(&m.recorder_id) {
+            *signed += reduction;
+        }
+    }
+    Ok(rows)
 }
 
 /// How the excess over the limit is taxed, for the messages about it (the finding
@@ -254,10 +494,8 @@ pub fn mobilized_excess_text(st: &LimitState, rates: &YearRates, rate: &str) -> 
     if st.mobilized_excess.is_zero() {
         return None;
     }
-    let money = kernel::format_amount_ua;
-    // saturate: with no limit, nothing is over it
-    let over = st.limit.map_or(Amount::ZERO, |l| st.income - l);
-    let outside = over - st.mobilized_excess;
+    let money = module_sdk_ledger::kernel::format_amount_ua;
+    let outside = st.taxed_excess - st.mobilized_excess;
     let mut text = String::new();
     if outside.is_positive() {
         text.push_str(&format!(
@@ -301,7 +539,7 @@ pub struct LimitFacts {
 
 /// The limit facts of the year of `to`, as of `to` ([`LimitFacts`]).
 pub fn limit_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     t: &Timeline,
     to: Date,
@@ -309,13 +547,10 @@ pub fn limit_facts(
     let year = Year::of(to);
     let rates = YearRates::load(ctx, year)?;
     let state = limit_state(ctx, org, t, &rates, year, to)?;
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
+    let legal = org_kind(ctx, org)? == OrgKind::Legal;
     let rate_text = crate::registers::fop_income::excess_rate_text(ctx, org)?;
-    // With no group limit, nothing is over it.
-    let over = match state.limit {
-        Some(l) => (state.income - l).max_of(Amount::ZERO),
-        None => Amount::ZERO,
-    };
+    // Only the excess of the book is income of the single tax payer (п. 292.17, 293.4 ПКУ).
+    let over = state.taxed_excess;
     let excess_tax = if legal {
         // The double rate of п. 293.3, from the status on the day of the excess.
         let status = state
@@ -406,7 +641,7 @@ impl CurrentFacts {
 /// quarter, the application is due in January). The signal «Ліміт доходу» and the review
 /// `fop.income_limit_use` of the panel share this one reading.
 pub fn current_facts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     t: &Timeline,
     on: Date,
@@ -445,6 +680,10 @@ pub enum LimitVerdict {
         income: Amount,
         /// The income over the limit.
         excess: Amount,
+        /// Its part that is taxed at the higher rate: the excess of the book of income.
+        taxed: Amount,
+        /// The income through digital platforms outside the business in `income`.
+        platform: Amount,
         exceeded_on: Date,
         /// The first day of the month after the quarter of the excess.
         transition_on: Date,
@@ -483,6 +722,8 @@ pub fn verdict(f: &LimitFacts, warn_from: Percent) -> Option<LimitVerdict> {
             limit,
             income: st.income,
             excess: (st.income - limit).max_of(Amount::ZERO),
+            taxed: st.taxed_excess,
+            platform: st.platform_income,
             exceeded_on,
             transition_on: st
                 .transition_on
@@ -501,6 +742,20 @@ pub fn verdict(f: &LimitFacts, warn_from: Percent) -> Option<LimitVerdict> {
         share,
         warn_from,
     })
+}
+
+/// The excess that the income through digital platforms alone makes (п. 292.17 ПКУ).
+const PLATFORM_EXCESS: &str = "Ставку 15 % до перевищення не застосовують: його дає дохід через цифрові платформи, отриманий не як підприємець, а він єдиним податком не оподатковується (п. 292.17 ПКУ).";
+
+/// « (з них через цифрові платформи не як підприємець — 300 000,00 грн)»; empty without it.
+fn platform_part(platform: Amount) -> String {
+    if platform.is_zero() {
+        return String::new();
+    }
+    format!(
+        " (з них через цифрові платформи не як підприємець — {} грн)",
+        module_sdk_ledger::format::amount(platform)
+    )
 }
 
 /// A percent with a decimal comma, as the amounts beside it: «98,11».
@@ -522,18 +777,20 @@ impl LimitVerdict {
 
     /// What is wrong, the income named by `since` («з початку року», «за 2026 рік»).
     fn what_since(&self, since: &str) -> String {
-        let money = engine::format::amount;
+        let money = module_sdk_ledger::format::amount;
         match self {
             LimitVerdict::Exceeded {
                 group,
                 limit,
                 income,
                 excess,
+                platform,
                 exceeded_on,
                 ..
             } => format!(
-                "Дохід {since} {} грн перевищив ліміт групи {group} {} грн {} на {} грн",
+                "Дохід {since} {} грн{} перевищив ліміт групи {group} {} грн {} на {} грн",
                 money(*income),
+                platform_part(*platform),
                 money(*limit),
                 day_ua(*exceeded_on),
                 money(*excess)
@@ -559,7 +816,7 @@ impl LimitVerdict {
         match self {
             LimitVerdict::Exceeded {
                 group,
-                excess,
+                taxed,
                 transition_on,
                 rate_text,
                 excess_tax,
@@ -567,17 +824,18 @@ impl LimitVerdict {
                 ..
             } => {
                 let taxed = match (mobilized, excess_tax) {
+                    (None, _) if taxed.is_zero() => PLATFORM_EXCESS.to_string(),
                     // The excess in the months of the service is not charged (п. 25 підрозд. 10
                     // розд. XX ПКУ); the text names the position of ДПС.
                     (Some(t), _) => t.clone(),
                     (None, Some(tax)) => format!(
                         "Сума перевищення {} грн оподатковується {rate_text}: {} грн.",
-                        engine::format::amount(*excess),
-                        engine::format::amount(*tax)
+                        module_sdk_ledger::format::amount(*taxed),
+                        module_sdk_ledger::format::amount(*tax)
                     ),
                     (None, None) => format!(
                         "Сума перевищення {} грн оподатковується {rate_text}.",
-                        engine::format::amount(*excess)
+                        module_sdk_ledger::format::amount(*taxed)
                     ),
                 };
                 // Under пп. 298.2.3 ПКУ group 3 moves to the other taxes (пп. 3); groups 1 and 2
@@ -680,12 +938,17 @@ fn setting_name() -> &'static str {
 /// `fop.income_limit_document_warning_percent` (90 % by default). The extension
 /// `crate::extensions::money_receipts::IncomeLimitWarning` shows them with the receipt on money
 /// receipts (bank and cash, the `Cap::MoneyReceipt` capabilities).
-pub fn receipt_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub fn receipt_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mut w = Vec::new();
     if !doc.is_posted() {
         return Ok(w);
     }
-    let mut income_here = false;
+    // A record of the income through digital platforms is outside the book, but it is in the limit.
+    let mut income_here = doc.doc_type == IncomeEntry::CODE
+        && IncomeEntryHeader::read(&doc.header)?.kind == IncomeEntryKind::PlatformLimit;
     for m in income::income_rows(ctx, &doc.org, doc.date, doc.date)? {
         income_here |= m.recorder_id == doc.id && income::signed_income(&m)?.is_positive();
     }
@@ -699,7 +962,7 @@ pub fn receipt_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
     let (Some(limit), Some(g)) = (st.limit, st.group) else {
         return Ok(w);
     };
-    let money = kernel::format_amount_ua;
+    let money = module_sdk_ledger::kernel::format_amount_ua;
     let warn_from = INCOME_LIMIT_DOCUMENT_WARNING_PERCENT.get_in_check(ctx)?;
     if st.income > limit
         && let Some(text) = mobilized_excess_text(&st, &rates, "за ставкою 15 % (п. 293.4 ПКУ)")
@@ -725,7 +988,19 @@ pub fn receipt_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
         )
         .at("amount"));
     } else if st.income > limit {
-        let rate = crate::registers::fop_income::excess_rate_text(ctx, &doc.org)?;
+        let taxed = if st.taxed_excess.is_zero() {
+            "ставка 15 % до перевищення не застосовується, бо його дає дохід через цифрові платформи, отриманий не як підприємець (п. 292.17 ПКУ)".to_string()
+        } else {
+            let rate = crate::registers::fop_income::excess_rate_text(ctx, &doc.org)?;
+            if st.platform_income.is_zero() {
+                format!("сума перевищення оподатковується {rate}")
+            } else {
+                format!(
+                    "{} грн перевищення за книгою доходів оподатковується {rate}",
+                    money(st.taxed_excess)
+                )
+            }
+        };
         let transition = st
             .transition_on
             .map(|d| {
@@ -739,7 +1014,7 @@ pub fn receipt_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
         w.push(Notice::new(
             FopNotice::IncomeLimitExceeded,
             format!(
-                "Дохід з початку року {} грн перевищує ліміт групи {g} {} грн на {} грн: сума перевищення оподатковується {rate}{transition}",
+                "Дохід з початку року {} грн перевищує ліміт групи {g} {} грн на {} грн: {taxed}{transition}",
                 money(st.income),
                 money(limit),
                 money(st.income - limit)

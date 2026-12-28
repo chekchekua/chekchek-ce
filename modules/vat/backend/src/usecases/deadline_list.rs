@@ -2,16 +2,16 @@
 //! in the ЄРПН (п. 201.10 ПКУ), earliest first. The lines are read ready-made, from a memoized read
 //! of the window (`deadline_lines`, M3 Memo); they are computed only when they need recomputing.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use engine::usecase::OutputSchema;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::usecase::OutputSchema;
 
 use crate::invoices::registers::erpn::deadline_lines::deadline_lines;
-use crate::invoices::registers::erpn::simulator::StatusLine;
+use crate::invoices::registers::erpn::status_lines::StatusLine;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DeadlinesInput {
         org: ["required", "uuid"],
@@ -31,12 +31,12 @@ impl Query for DeadlineList {
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
     /// The remembered lines first; a computation only when they must be computed again.
-    type Speed = engine::usecase::FastOrComputes;
+    type Speed = module_sdk_ledger::usecase::FastOrComputes;
     type Input = DeadlinesInput;
     type Output = Vec<StatusLine>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn output() -> Option<OutputSchema> {
@@ -50,9 +50,9 @@ impl Query for DeadlineList {
     fn execute<'c>(
         &self,
         input: DeadlinesInput,
-        phase: &'c engine::usecase::Phase<'c>,
-    ) -> Result<engine::usecase::FastOrComputesAnswer<Vec<StatusLine>>> {
-        engine::verdict::escalation::fast_or_computes(phase, |ctx| {
+        phase: &'c module_sdk_ledger::usecase::Phase<'c>,
+    ) -> Result<module_sdk_ledger::usecase::FastOrComputesAnswer<Vec<StatusLine>>> {
+        module_sdk_ledger::verdict::escalation::fast_or_computes(phase, |ctx| {
             super::require_org(ctx, &input.org)?;
             if input.from > input.to {
                 return Err(Error::field("from", "Початок періоду пізніший за кінець"));

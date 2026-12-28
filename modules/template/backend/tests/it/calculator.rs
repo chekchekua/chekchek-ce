@@ -2,14 +2,14 @@
 //! follows the acts (a receipt, a return, an unposting, a change of place), and the rule the core
 //! derives for the calculator finds nothing.
 
-use engine::prelude::*;
 use mod_template::registers::TemplatePlaceRecord;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{post, q, receipt, world};
 
 /// The balance by place and item at the end of `date`: `(place, item, qty)`.
-fn by_place(t: &engine::testing::TestApp, org: Id, date: &str) -> Vec<(Id, Id, Qty)> {
+fn by_place(t: &module_sdk_ledger::testing::TestApp, org: Id, date: &str) -> Vec<(Id, Id, Qty)> {
     let date: Date = date.parse().expect("a date");
     let mut rows: Vec<(Id, Id, Qty)> = t
         .read(|ctx| {

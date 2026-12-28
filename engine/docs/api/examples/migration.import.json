@@ -278,8 +278,8 @@
       }
     },
     {
-      "name": "1. Рахунок 361",
-      "description": "Сценарій «Перенесення з BAS — залишки частинами, повтор без змін і заміна рахунку», крок 2 «1. Рахунок 361»",
+      "name": "Перенесення",
+      "description": "Сценарій «Перенесення — підрозділ ОЗ на рахунку витрат без цієї аналітики пропускається з попередженням; повторний список — без розбіжностей», крок 2 «Перенесення»",
       "params": [
         {
           "name": "org",
@@ -293,8 +293,8 @@
           "name": "files",
           "value": [
             {
-              "name": "osv-361.xlsx",
-              "content": "UEsDBBQAAAAIAAAA…"
+              "name": "fixed-assets.csv",
+              "content": "0J3QsNC50LzQtdC9…"
             }
           ],
           "x-truncated": {
@@ -305,7 +305,7 @@
       "result": {
         "name": "result",
         "value": {
-          "id": "$first",
+          "id": "$id4",
           "at": "2026-01-15T10:00:00Z",
           "user": {
             "id": "$user:Система",
@@ -314,20 +314,20 @@
           "date": "2025-12-31",
           "files": [
             {
-              "name": "osv-361.xlsx",
-              "size": 3014
+              "name": "fixed-assets.csv",
+              "size": 546
             }
           ],
           "summary": {
             "counterparty": {
-              "create": 2,
+              "create": 0,
               "update": 0,
               "match": 0,
               "duplicate": 0,
               "skip": 0
             },
             "contract": {
-              "create": 2,
+              "create": 0,
               "update": 0,
               "match": 0,
               "duplicate": 0,
@@ -369,7 +369,7 @@
               "skip": 0
             },
             "division": {
-              "create": 0,
+              "create": 1,
               "update": 0,
               "match": 0,
               "duplicate": 0,
@@ -383,7 +383,7 @@
               "skip": 0
             },
             "fixed_asset": {
-              "create": 0,
+              "create": 2,
               "update": 0,
               "match": 0,
               "duplicate": 0,
@@ -407,24 +407,56 @@
             "warnings": 3,
             "conflicts": 0
           },
-          "documents": [
-            {
-              "type": "opening_balance",
-              "id": "$opening_balance:ВЗ-000001:2025-12-31",
-              "number": "ВЗ-000001",
-              "version": 1
-            }
-          ]
+          "documents": []
         }
       },
       "x-source": {
-        "case": "migration/reimport-merge-replace",
+        "case": "migration/fixed-assets-division-and-refused-row",
         "step": 2,
         "implicit": false
       }
     }
   ],
   "errorExamples": [
+    {
+      "name": "Базу змінено після перегляду — запис відмовляє",
+      "description": "Сценарій «Перенесення — нові контрагенти разом з їхніми договорами записуються за відбитком перегляду», крок 8 «Базу змінено після перегляду — запис відмовляє»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "files",
+          "value": [
+            {
+              "name": "counterparties.csv",
+              "content": "0J3QsNC50LzQtdC9…"
+            },
+            {
+              "name": "contracts.csv",
+              "content": "0J3QsNC50LzQtdC9…"
+            }
+          ],
+          "x-truncated": {
+            "/0/content": "base64",
+            "/1/content": "base64"
+          }
+        }
+      ],
+      "error": {
+        "code": 1005,
+        "message": "Дані в базі змінилися після попереднього перегляду — перегляньте ще раз",
+        "data": {
+          "kind": "CONFLICT"
+        }
+      },
+      "x-source": {
+        "case": "migration/new-counterparties-with-contracts",
+        "step": 8,
+        "implicit": false
+      }
+    },
     {
       "name": "Імпорт у закритий період — 1002",
       "description": "Сценарій «Перенесення з BAS — попередження контролю і заборона змін на дату залишків», крок 2 «Імпорт у закритий період — 1002»",
@@ -606,55 +638,6 @@
       "x-source": {
         "case": "migration/catalogs-contracts",
         "step": 2,
-        "implicit": false
-      }
-    },
-    {
-      "name": "Дані змінилися після перегляду — імпорт за старим відбитком відмовляє",
-      "description": "Сценарій «Перенесення з BAS — попередній перегляд дорівнює імпорту і нічого не записує», крок 8 «Дані змінилися після перегляду — імпорт за старим відбитком відмовляє»",
-      "params": [
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "date",
-          "value": "2025-12-31"
-        },
-        {
-          "name": "files",
-          "value": [
-            {
-              "name": "counterparties-short.csv",
-              "content": "0J3QsNC50LzQtdC9…"
-            },
-            {
-              "name": "items.csv",
-              "content": "0J3QsNC50LzQtdC9…"
-            },
-            {
-              "name": "bank-accounts.csv",
-              "content": "0J3QvtC80LXRgCDR…"
-            }
-          ],
-          "x-truncated": {
-            "": 2,
-            "/0/content": "base64",
-            "/1/content": "base64",
-            "/2/content": "base64"
-          }
-        }
-      ],
-      "error": {
-        "code": 1005,
-        "message": "Дані в базі змінилися після попереднього перегляду — перегляньте ще раз",
-        "data": {
-          "kind": "CONFLICT"
-        }
-      },
-      "x-source": {
-        "case": "migration/dry-run-equals-import",
-        "step": 8,
         "implicit": false
       }
     }

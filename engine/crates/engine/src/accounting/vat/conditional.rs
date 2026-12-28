@@ -28,34 +28,26 @@
 //! 641 and the event of the rate. The document type does not matter: the request carries all the
 //! calculator needs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use kernel::{Amount, Date, Exact, Id, Moment, MomentBound, Qty, Rounding};
+use kernel::{Amount, Id, Qty, Rounding};
 use serde_json::Value;
 
 use super::attrs::VatEventAttrs;
 use super::event::VatEvent;
 use super::rates::VatRate;
-use crate::accounting::chart::acc;
 use crate::accounting::registers::vat_events::VatEventKind;
-use crate::accounting::stock::register::StockRecord;
-use crate::accounting::stock::{COSTING, COVER_COST, COVER_OF, ValuedLayout};
-use crate::gl::GlEntry;
 use crate::platform::app::App;
-use crate::platform::document::{CostingRequest, Document, MovementSet};
-use crate::platform::error::{Error, Result};
-use crate::platform::ledger::calc::{Calculator, DimKey, Writes};
-use crate::platform::ledger::derived::DerivedTx;
-use crate::platform::ledger::registers::{Recorder, RegMovement};
+use crate::platform::document::{CostingRequest, Document};
+use crate::platform::error::Result;
+use crate::platform::ledger::registers::RegMovement;
 use crate::platform::meta::fields::Row;
+use crate::posting::PostingReads;
 
-/// The accounts the calculator writes: Дт <write-off> Кт 641, or 643 in the earlier scheme, and
-/// 949, the debit of the compensating liabilities of a sale ([`attrs_of`]).
-const WRITTEN_ACCOUNTS: &[&str] = &[
-    acc::TAXES.code(),
-    acc::TAX_LIABILITIES.code(),
-    acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
-];
+mod calculator;
+
+pub use calculator::ConditionalSupply;
+pub(super) use calculator::{WrittenOff, charged_cost};
 
 /// Code of the expense item for compensating liabilities (account 949; пп. «а», «б» п. 198.5,
 /// ст. 199 ПКУ). It is the debit of the liabilities of a purchase used in untaxed supplies
@@ -552,6 +544,23 @@ pub fn with_purchase_base(mut mark: Mark, base: Option<Amount>) -> Mark {
     mark
 }
 
+/// Adds to `mark` the purchases with VAT in the row's product
+/// (`engine::ports::ProductMaterials::purchased_cost`): the liabilities take each at the rate of its
+/// purchase instead of the rate of the card (п. 198.5, 189.1 ПКУ; Порядок № 1307 п. 16 пп. 8).
+/// Empty: nothing in the product was bought with VAT, so the use charges nothing.
+pub fn with_purchases(mut mark: Mark, by_rate: &BTreeMap<VatRate, Amount>) -> Mark {
+    mark.purchases = Some(by_rate.iter().map(|(r, a)| (*r, a.to_scaled())).collect());
+    mark
+}
+
+/// The `mark` of a loss charged on what was bought with VAT, at the rate of the purchase
+/// ([`super::compensated::loss_mark`]). The calculator reads the purchases of the units the costing
+/// wrote off, so the mark stores only that they decide.
+pub(super) fn by_purchases(mut mark: Mark) -> Mark {
+    mark.by_purchases = true;
+    mark
+}
+
 /// The п. 198.5 ПКУ mark of a row, as stored under [`ATTR`] of its costing request. [`attrs`],
 /// [`attrs_of`], [`attrs_for`], [`with_covered`] and [`with_purchase_base`] write it, and
 /// [`mark_of`] reads it. It is one structure, so a mark without its rate or with a key the program
@@ -606,6 +615,16 @@ pub struct Mark {
         skip_serializing_if = "Option::is_none"
     )]
     purchase_base: Option<i64>,
+    /// The purchases with VAT in a product: the rate and the kopecks ([`with_purchases`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purchases: Option<Vec<(VatRate, i64)>>,
+    /// The purchases of the lost goods decide the base and the rate ([`by_purchases`]).
+    #[serde(
+        rename = "byPurchases",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    by_purchases: bool,
     /// The reason type that a mark of an earlier release stored for an exempt use
     /// ([`EXEMPT_REASON`]); only read.
     #[serde(rename = "reasonType", default, skip_serializing)]
@@ -632,6 +651,8 @@ impl Mark {
             taxed: Vec::new(),
             costs: None,
             purchase_base: None,
+            purchases: None,
+            by_purchases: false,
             reason_type: None,
         }
     }
@@ -676,6 +697,12 @@ impl Mark {
                 .collect::<Result<_>>()?,
             // The kopecks, as `with_purchase_base` writes them.
             purchase_base: self.purchase_base.map(Amount::from_scaled),
+            by_purchases: self.by_purchases,
+            purchases: self.purchases.map(|p| {
+                p.into_iter()
+                    .map(|(rate, a)| (rate, Amount::from_scaled(a)))
+                    .collect()
+            }),
         })
     }
 }
@@ -892,6 +919,12 @@ pub struct ConditionalMark {
     /// The purchase cost of the materials in the row's product ([`with_purchase_base`]). When it is
     /// lower than the cost written off, it is the base instead.
     pub purchase_base: Option<Amount>,
+    /// The purchases with VAT in the row's product, by rate ([`with_purchases`]). When stored, the
+    /// liabilities are charged on them, each at its rate, and on nothing else.
+    pub purchases: Option<Vec<(VatRate, Amount)>>,
+    /// The liabilities take the purchases of the units written off, each at its rate
+    /// ([`super::compensated::loss_mark`]).
+    pub by_purchases: bool,
 }
 
 impl ConditionalMark {
@@ -985,7 +1018,7 @@ fn deferred(
 }
 
 /// The cost the provider of the costing wrote off per batch of a row: `batch → (qty, amount)`.
-type BatchCosts = BTreeMap<Id, (Qty, Amount)>;
+pub(super) type BatchCosts = BTreeMap<Id, (Qty, Amount)>;
 
 /// Returns the cost of `qty` units of `batch` written off by a row, at the batch's own cost per
 /// unit (all of the cost for all of its units). Returns `None` if the row took nothing from the
@@ -1167,8 +1200,9 @@ pub fn event_of(
 /// never in equal parts (Порядок № 1307 п. 16, графа 10: «вартість (частина вартості) товару … на
 /// яку нараховується податок відповідно до пункту 198.5»). The module of the document type provides
 /// these rows (a contribution to [`ConditionalSupplyRows`]), and the consolidated tax invoice of
-/// type 13 takes its rows from them (`mod-vat`).
-pub type SupplyRows = fn(&Document) -> Result<Vec<Row>>;
+/// type 13 takes its rows from them (`mod-vat`). The reads are for a base that the document does
+/// not store (the purchase cost of the goods missing in a store at sale prices).
+pub type SupplyRows = fn(&dyn PostingReads, &Document) -> Result<Vec<Row>>;
 
 /// The extension point for the goods of a conditional supply (`Many`): the [`SupplyRows`] of a
 /// document type, one per type (a type given twice is D02).
@@ -1192,537 +1226,12 @@ impl crate::platform::app::Point for ConditionalSupplyRows {
 
 /// Returns the goods of the conditional supply of `doc` if its module provides them
 /// ([`SupplyRows`]). `None` means the item rows of its tables.
-pub fn supply_rows(app: &App, doc: &Document) -> Option<Result<Vec<Row>>> {
+pub fn supply_rows(app: &App, ctx: &dyn PostingReads, doc: &Document) -> Option<Result<Vec<Row>>> {
     crate::platform::app::by_doc_type_of(
         app.contributions::<ConditionalSupplyRows>(),
         &doc.doc_type,
     )
-    .map(|c| c.run(|rows| (rows.item())(doc)))
-}
-
-/// The calculator of the conditional supply of a module (п. 198.5 «г» ПКУ). For every document with
-/// costing requests marked [`attrs`] in the valued `registers`, it books per row Dt <the debit of
-/// the request, with its subconto> Ct 643, re-accounted on the account of the scheme in force
-/// ([`liability::direct`](super::liability::direct)), on
-/// `max(the cost written off, the base entered)` at the rate of the row ([`liability`]), and
-/// records per rate the event of the consolidated tax invoice of type 13 ([`event`]). It runs after
-/// the provider of the costing protocol ([`COSTING`]) in the same round, because the cost is known
-/// only after the issue is valued. `mod-inventory` registers it as `inventory.conditional` on
-/// `stock` (the write-offs of the warehouse), `mod-consignment` as `consignment.conditional` on
-/// `consignment.stock_at_agents` (a shortage at a commission agent or a processor).
-pub struct ConditionalSupply {
-    /// The source of the entries and movements (`<module>_conditional`).
-    pub code: &'static str,
-    /// The valued registers whose issues the calculator reads.
-    pub registers: &'static [&'static str],
-    /// What it reads besides the books (`Calculator::reads`). Which list a catalog goes into
-    /// depends on the registers (the counterparty is a dimension of the stock at the agents, not of
-    /// `stock`).
-    pub reads: crate::calc::Reads,
-}
-
-impl Calculator for ConditionalSupply {
-    fn code(&self) -> &str {
-        self.code
-    }
-
-    fn reads(&self) -> crate::calc::Reads {
-        self.reads
-    }
-
-    fn label(&self) -> Option<&str> {
-        Some("ПЗ з ПДВ за п. 198.5 ПКУ")
-    }
-
-    /// The uses of the periods closed or filed before the update keep the liabilities by the
-    /// document of the purchase ([`super::goods_vat::GOODS_VAT_BY_ROWS`]).
-    fn verified_after(&self, ctx: &crate::ctx::ReadCtx<'_>, org: &Id) -> Result<Option<Date>> {
-        crate::rule_start::fixed_through(ctx, org, &super::goods_vat::GOODS_VAT_BY_ROWS)
-    }
-
-    fn watches(&self) -> &[&str] {
-        self.registers
-    }
-
-    /// It reads the cost the provider has just written off in the same round (a module tested
-    /// without the provider has no cost to read).
-    fn after_if_registered(&self) -> &[&'static str] {
-        &[COSTING]
-    }
-
-    /// Dt <the debit of the request> Ct 641 and the `vat_events` event of the
-    /// consolidated tax invoice of type 13.
-    fn writes(&self) -> Writes {
-        Writes {
-            registers: &["vat_events"],
-            accounts: WRITTEN_ACCOUNTS,
-            request_accounts: true,
-            ..Writes::NOTHING
-        }
-    }
-
-    fn recalc(
-        &self,
-        tx: &mut DerivedTx<'_, '_>,
-        org: &Id,
-        keys: &[DimKey],
-        from: Moment,
-    ) -> Result<()> {
-        let mut recorders: BTreeSet<Id> = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        for key in keys {
-            if !self.registers.contains(&key.register.as_str()) {
-                continue;
-            }
-            let layout = ValuedLayout::of(tx.app(), &key.register)?;
-            let Some(k) = layout.key_of_dims(&key.dims)? else {
-                continue;
-            };
-            if !seen.insert(k.clone()) {
-                continue;
-            }
-            for r in tx.costing_requests_at(
-                org,
-                k.register,
-                &k.location,
-                crate::typed::AnyItemRef(k.item),
-                Some(MomentBound::Before(from)),
-            )? {
-                if is_marked(&r.request) {
-                    recorders.insert(r.recorder_id);
-                }
-            }
-            // When a receipt covers an earlier document's shortage and so corrects its cost, that
-            // document's liabilities change on the date of the correction.
-            let layouts = crate::accounting::stock::store::Layouts::of(tx.app())?;
-            recorders.extend(crate::accounting::stock::store::cover_recorders_shared(
-                tx, &layouts, org, &k, from,
-            )?);
-        }
-        for id in recorders {
-            self.rebuild(tx, &id)?;
-        }
-        Ok(())
-    }
-}
-
-/// Why the base of a conditional supply row changes on a date after its use. A receipt corrected
-/// the cost of the units the row took beyond the stock, and the reason depends on what the receipt
-/// brings to them ([`super::compensated::CoverCredit`]). The order of the variants is the order of
-/// the entries on one date.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum CoverWhy {
-    /// The credit is there: the base follows the cost.
-    Cost,
-    /// There is no credit to compensate, so the provisional base is removed.
-    NoCredit,
-    /// The credit is pending, so the provisional base is removed on the date of the cover.
-    Pending,
-    /// The tax invoice of the purchase was registered: the purchase cost on that date.
-    Registered,
-    /// ст. 199: the purchase cost × the share of the taxable supplies.
-    Mixed,
-}
-
-/// Returns how a row's base changes when its cost is corrected by `delta` (a correction on `at`
-/// with the attributes `attrs`). The result depends on what the receipt brings to the units
-/// ([`super::compensated::cover_credit`]): the date of the receipt, the registration and the share.
-/// The units that the receipt brought without VAT lose their provisional base; the others follow
-/// their credit at their own purchase price.
-/// Every correction of the cost of an issue carries the units and their provisional cost
-/// (`COVER_COST`), whether from its own shortage or from provisional units passed on by another
-/// key. Without them, only the cost changes.
-fn cover_changes(
-    tx: &DerivedTx<'_, '_>,
-    org: &Id,
-    item: crate::typed::Ref<crate::kinds::Item>,
-    attrs: Option<&Value>,
-    delta: Amount,
-    at: Moment,
-) -> Result<Vec<(Moment, CoverWhy, Amount)>> {
-    use super::compensated::CoverCredit;
-    let Some(cost) = attrs.and_then(|a| a.get(COVER_COST)) else {
-        return Ok(vec![(at, CoverWhy::Cost, delta)]);
-    };
-    let by = attrs
-        .and_then(|a| a.get(COVER_OF))
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::internal(format!("«{COVER_COST}» без «{COVER_OF}»")))?;
-    let by = Id::parse(by).map_err(|e| Error::internal(format!("«{COVER_OF}» «{by}»: {e}")))?;
-    let cost: crate::accounting::stock::CoverCost = serde_json::from_value(cost.clone())
-        .map_err(|e| Error::internal(format!("«{COVER_COST}»: {e}")))?;
-    let cover = super::compensated::cover_credit(
-        &tx.read(),
-        org,
-        crate::typed::AnyDocRef(by),
-        item,
-        at.date,
-    )?;
-    // The provisional cost lies evenly on the units; the units with VAT of a receipt of both kinds
-    // take the price of their rows.
-    let (provisional, without_vat) = cover.goods.split_even(cost.provisional);
-    let actual = match cover.with_vat {
-        Some((qty, amount)) => cover.goods.split(cost.qty).0.share_of(qty, amount),
-        None => cost.provisional + delta,
-    };
-    let mut out = Vec::new();
-    if !without_vat.is_zero() {
-        out.push((at, CoverWhy::NoCredit, -without_vat));
-    }
-    if cover.goods.is_without_vat() {
-        return Ok(out);
-    }
-    match cover.credit {
-        CoverCredit::Credited => out.push((at, CoverWhy::Cost, actual - provisional)),
-        CoverCredit::NoCredit => out.push((at, CoverWhy::NoCredit, -provisional)),
-        CoverCredit::Pending(None) => out.push((at, CoverWhy::Pending, -provisional)),
-        CoverCredit::Pending(Some(registered)) => out.extend([
-            (at, CoverWhy::Pending, -provisional),
-            (Moment::end_of(registered), CoverWhy::Registered, actual),
-        ]),
-        CoverCredit::Mixed(share) => out.push((
-            at,
-            CoverWhy::Mixed,
-            actual.mul_dec(share.fraction()) - provisional,
-        )),
-    }
-    Ok(out)
-}
-
-impl ConditionalSupply {
-    /// Rebuilds the entries and events of the conditional supply of one document.
-    fn rebuild(&self, tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
-        tx.delete_gl_entries(id, None)?;
-        tx.delete_movements(id, None)?;
-        let Some(doc) = tx.document_opt(id)? else {
-            return Ok(());
-        };
-        let requests: Vec<CostingRequest> = tx
-            .recorder_costing_requests(id)?
-            .into_iter()
-            .map(|r| r.request)
-            .filter(|r| self.registers.contains(&r.register.as_str()) && is_marked(r))
-            .collect();
-        if requests.is_empty() {
-            return Ok(());
-        }
-        // Collects the cost the provider wrote off per (register, line) and per batch of it, that
-        // is, the issue itself. A later correction of its cost by a receipt that covered its
-        // shortage (`COVER_OF`) changes the liabilities on its own date (п. 189.1 ПКУ: the base is
-        // the purchase cost, which the receipt made known).
-        let mut cost: BTreeMap<(String, i64), Amount> = BTreeMap::new();
-        let mut batches: BTreeMap<(String, i64), BatchCosts> = BTreeMap::new();
-        // Collects the part of the cost written off that bore no input VAT: a delivery bought
-        // without VAT in the cost of a batch bought with VAT (`super::non_credit`). This applies
-        // only to the goods of `stock`.
-        let read = tx.read();
-        let mut non_credit = super::non_credit::NonCredit::of(&read, &doc)?;
-        let mut no_credit: BTreeMap<(String, i64), (Exact, BTreeMap<Id, Exact>)> = BTreeMap::new();
-        // Maps (register, line) → (moment, why) → the change of the base made by cost corrections
-        // of the units the row took beyond the stock ([`cover_changes`]).
-        let mut corrections: BTreeMap<(String, i64), BTreeMap<(Moment, CoverWhy), Amount>> =
-            BTreeMap::new();
-        for m in tx.recorder_movements(id)? {
-            if m.source != COSTING || !self.registers.contains(&m.register.as_str()) {
-                continue;
-            }
-            if m.attrs.as_ref().is_some_and(|a| a.get(COVER_OF).is_some()) {
-                // An additional charge is an expense, a reversal a receipt without quantity.
-                let layout = ValuedLayout::of(tx.app(), &m.register)?;
-                let amount = m.row.amount(layout.amount_name)?;
-                let delta = if m.sign < 0 { amount } else { -amount };
-                let item = m.row.dim_id(layout.item_name)?.ok_or_else(|| {
-                    Error::internal(format!("рух регістру «{}» без номенклатури", m.register))
-                })?;
-                for (at, why, change) in cover_changes(
-                    tx,
-                    &doc.org,
-                    crate::typed::Ref::new(item),
-                    m.attrs.as_ref(),
-                    delta,
-                    m.moment,
-                )? {
-                    *corrections
-                        .entry((m.register.clone(), m.line_no))
-                        .or_default()
-                        .entry((at, why))
-                        .or_insert(Amount::ZERO) += change;
-                }
-                continue;
-            }
-            if m.sign < 0 {
-                let layout = ValuedLayout::of(tx.app(), &m.register)?;
-                let amount = m.row.amount(layout.amount_name)?;
-                let key = (m.register.clone(), m.line_no);
-                *cost.entry(key.clone()).or_insert(Amount::ZERO) += amount;
-                let batch = m.row.dim_id(layout.batch_name)?;
-                if let Some(batch) = batch {
-                    let e = batches
-                        .entry(key.clone())
-                        .or_default()
-                        .entry(batch)
-                        .or_insert((Qty::ZERO, Amount::ZERO));
-                    e.0 += m.row.qty(layout.qty_name)?;
-                    e.1 += amount;
-                }
-                let f = StockRecord::F;
-                if m.register == StockRecord::CODE
-                    && let Some(item) = m.row.dim(f.item.name())
-                {
-                    let share = non_credit.share(&super::non_credit::Taken {
-                        warehouse: m.row.dim(f.warehouse.name()).map(str::to_string),
-                        item: item.to_string(),
-                        batch: m.row.dim(f.batch.name()).map(str::to_string),
-                        qty: m.row.qty(f.qty.name())?,
-                    })?;
-                    if !share.is_zero() {
-                        let e = no_credit.entry(key).or_default();
-                        e.0 += share;
-                        if let Some(b) = batch {
-                            *e.1.entry(b).or_insert(Exact::ZERO) += share;
-                        }
-                    }
-                }
-            }
-        }
-        drop(non_credit);
-        // The cost bought with VAT: the cost written off less the part without input VAT, per line
-        // and per batch of it (each not below zero).
-        for (key, (total, per_batch)) in &no_credit {
-            if let Some(c) = cost.get_mut(key) {
-                *c = (*c - total.round(Rounding::Kopeck)).max_of(Amount::ZERO);
-            }
-            if let Some(b) = batches.get_mut(key) {
-                for (batch, share) in per_batch {
-                    if let Some(e) = b.get_mut(batch) {
-                        e.1 = (e.1 - share.round(Rounding::Kopeck)).max_of(Amount::ZERO);
-                    }
-                }
-            }
-        }
-        let tax = super::liability::vat_tax_id(&tx.read())?;
-        let rates = super::VatRates::on(&tx.read(), doc.date)?;
-        let mut set = MovementSet::new();
-        // Maps (target, rate, the date of a deferred part, or none at the use) → (base, VAT).
-        let mut by_rate: BTreeMap<
-            (ConditionalTarget, VatRate, Option<kernel::Date>),
-            (Amount, Amount),
-        > = BTreeMap::new();
-        // Maps (target, rate, the date of a correction) → the change of (base, VAT).
-        let mut by_cover: BTreeMap<(ConditionalTarget, VatRate, Moment), (Amount, Amount)> =
-            BTreeMap::new();
-        for req in &requests {
-            let Some(mark) = mark_of(req)? else {
-                continue;
-            };
-            let mut covered = mark.covered();
-            covered.costs = costs_of(req)?;
-            let purchase_base = mark.purchase_base;
-            let ConditionalMark {
-                line,
-                target,
-                debit,
-                ..
-            } = mark;
-            let key = (req.register.clone(), req.line_no);
-            // saturate: a key without a written cost has none
-            let written = cost.get(&key).copied().unwrap_or(Amount::ZERO);
-            // For a product, the base is the purchase cost of its materials (п. 189.1 ПКУ).
-            let (written, by_batch) = match purchase_base {
-                Some(b) => (b.min_of(written), None),
-                // Under FIFO, uses the cost of the batches themselves.
-                None => (written, batches.get(&key)),
-            };
-            // The parts whose credit was pending at the use are charged on the date the tax invoice
-            // of their purchase was registered (none while it is not).
-            let deferred = deferred(req.qty, &covered, written, by_batch);
-            // Under п. 198.5 ПКУ, neither the part whose input VAT the liabilities compensated at
-            // the purchase nor the part bought without VAT charges anything (`super::compensated`).
-            let (written, line) = if covered.is_empty() {
-                (written, line)
-            } else {
-                let (proportional, line) = uncovered(req.qty, &covered, written, line);
-                match (&covered.costs, by_batch) {
-                    // The average cost: the purchase price of the parts.
-                    (Some(costs), _) if costs.layers.is_none() => {
-                        (priced_cost(req.qty, &covered, costs, written), line)
-                    }
-                    (None, Some(b)) if !covered.taxed.is_empty() => {
-                        (taxed_cost(req.qty, &covered, written, b), line)
-                    }
-                    // Under FIFO, prices the batches charged at their purchase price when the mark
-                    // has it.
-                    (Some(_), Some(b)) if !covered.taxed.is_empty() => {
-                        (taxed_cost(req.qty, &covered, written, b), line)
-                    }
-                    (_, Some(_) | None) => (proportional, line),
-                }
-            };
-            // Applies the cost corrections of the units the row took beyond the stock. No part of
-            // these units was covered at the use (they had no batch), so each correction changes
-            // the row's liability by the liability on the cost through that correction minus the
-            // liability on the cost before it.
-            let mut through = written;
-            for ((at, why), delta) in corrections.get(&key).into_iter().flatten() {
-                let zero = (Amount::ZERO, Amount::ZERO);
-                // saturate: no liability (a rate without VAT, nothing to charge) counts as zero.
-                let (b0, v0) = liability(&rates, &line, through).unwrap_or(zero);
-                through += *delta;
-                // saturate: no liability (a rate without VAT, nothing to charge) counts as zero.
-                let (b1, v1) = liability(&rates, &line, through).unwrap_or(zero);
-                if (b1 - b0).is_zero() && (v1 - v0).is_zero() {
-                    continue;
-                }
-                let e = by_cover
-                    .entry((target, line.rate, *at))
-                    .or_insert((Amount::ZERO, Amount::ZERO));
-                e.0 += b1 - b0;
-                e.1 += v1 - v0;
-                let what = match why {
-                    CoverWhy::NoCredit => {
-                        "Зменшення податкових зобов'язань з ПДВ: товар, списаний понад залишок, покрито надходженням без податкового кредиту — компенсувати нічого (п. 198.5 ПКУ)".to_string()
-                    }
-                    CoverWhy::Pending => {
-                        "Зменшення податкових зобов'язань з ПДВ: товар, списаний понад залишок, покрито надходженням, ПН якого ще не зареєстровано, — права на податковий кредит ще немає; зобов'язання — у періоді кредиту за ПН (п. 198.5 ПКУ)".to_string()
-                    }
-                    CoverWhy::Registered => format!(
-                        "Податкові зобов'язання з ПДВ на товар, списаний понад залишок, — у періоді податкового кредиту за ПН постачальника {} (п. 198.5 ПКУ)",
-                        kernel::format_date_ua(at.date)
-                    ),
-                    CoverWhy::Mixed => {
-                        "Податкові зобов'язання з ПДВ на товар, списаний понад залишок: ПН надходження «Частково в оподатковуваних операціях» — база лише на частку оподатковуваних операцій (п. 198.5, 199.1 ПКУ)".to_string()
-                    }
-                    CoverWhy::Cost if (v1 - v0).is_negative() => {
-                        "Зменшення податкових зобов'язань з ПДВ: товар, списаний понад залишок, надійшов дешевше (п. 189.1, 198.5 ПКУ)".to_string()
-                    }
-                    CoverWhy::Cost => {
-                        "Податкові зобов'язання з ПДВ на різницю собівартості товару, списаного понад залишок: ціну придбання визначило надходження (п. 189.1, 198.5 ПКУ)".to_string()
-                    }
-                };
-                let entry = match &debit {
-                    Some((account, subs)) => GlEntry::between(
-                        crate::typed::Account::stored(account),
-                        acc::TAX_LIABILITIES.account(),
-                        v1 - v0,
-                    )
-                    .dr_subs(subs.iter().cloned()),
-                    None => {
-                        let mut entry = GlEntry::between(
-                            crate::typed::Account::stored(&req.dr_account),
-                            acc::TAX_LIABILITIES.account(),
-                            v1 - v0,
-                        );
-                        entry.dr_sub = req.dr_sub.clone();
-                        entry
-                    }
-                };
-                set.entry(super::liability::direct(
-                    entry
-                        .content(format!("{what}, {}", doc.number))
-                        .line(req.line_no)
-                        .at(*at),
-                    tax.as_deref(),
-                ));
-            }
-            let mut parts: Vec<(Option<kernel::Date>, ConditionalLine, Amount)> =
-                vec![(None, line.clone(), written)];
-            for (date, cost) in deferred {
-                parts.push((
-                    Some(date),
-                    ConditionalLine {
-                        rate: line.rate,
-                        min_base: None,
-                    },
-                    cost,
-                ));
-            }
-            for (date, line, written) in parts {
-                let Some((base, vat)) = liability(&rates, &line, written) else {
-                    continue;
-                };
-                if vat.is_zero() {
-                    continue;
-                }
-                let what = match target {
-                    ConditionalTarget::Use(Use::NonBusiness) => {
-                        "на умовне постачання (п. 198.5 ПКУ)".to_string()
-                    }
-                    ConditionalTarget::Use(use_) => format!("за {}", use_.norm()),
-                    ConditionalTarget::FreeSupply(_) => {
-                        "на безоплатне постачання (п. 188.1 ПКУ)".to_string()
-                    }
-                };
-                let content = match date {
-                    Some(d) => format!(
-                        "Податкові зобов'язання з ПДВ {what}, {} — у періоді податкового кредиту за ПН постачальника {}",
-                        doc.number,
-                        kernel::format_date_ua(d)
-                    ),
-                    None => format!("Податкові зобов'язання з ПДВ {what}, {}", doc.number),
-                };
-                let entry = match &debit {
-                    Some((account, subs)) => GlEntry::between(
-                        crate::typed::Account::stored(account),
-                        acc::TAX_LIABILITIES.account(),
-                        vat,
-                    )
-                    .dr_subs(subs.iter().cloned())
-                    .content(content),
-                    None => {
-                        let mut entry = GlEntry::between(
-                            crate::typed::Account::stored(&req.dr_account),
-                            acc::TAX_LIABILITIES.account(),
-                            vat,
-                        )
-                        .content(content);
-                        entry.dr_sub = req.dr_sub.clone();
-                        entry
-                    }
-                };
-                let entry = match date {
-                    Some(d) => entry.at(Moment::end_of(d)),
-                    None => entry,
-                };
-                // The event books the liability of the conditional supply on 641.
-                set.entry(super::liability::direct(
-                    entry.line(req.line_no),
-                    tax.as_deref(),
-                ));
-                let e = by_rate
-                    .entry((target, line.rate, date))
-                    .or_insert((Amount::ZERO, Amount::ZERO));
-                e.0 += base;
-                e.1 += vat;
-            }
-        }
-        for ((target, rate, date), (base, vat)) in by_rate {
-            let m = event_of(target, &rates, rate, base, vat, &doc.doc_type);
-            set.movement(match date {
-                Some(d) => m.at(Moment::end_of(d)),
-                None => m,
-            });
-        }
-        // A decrease reverses the event of the use (its consolidated tax invoice is adjusted).
-        for ((target, rate, at), (base, vat)) in by_cover {
-            if base.is_zero() && vat.is_zero() {
-                continue;
-            }
-            let mut m = event_of(target, &rates, rate, base.abs(), vat.abs(), &doc.doc_type);
-            if vat.is_negative() || (vat.is_zero() && base.is_negative()) {
-                m.sign = -1;
-            }
-            set.movement(m.at(at));
-        }
-        if set.is_empty() {
-            return Ok(());
-        }
-        let recorder = Recorder {
-            id: doc.id,
-            org: doc.org,
-            moment: doc.moment(),
-        };
-        tx.write_movements(&recorder, set)
-    }
+    .map(|c| c.run(|rows| (rows.item())(ctx, doc)))
 }
 
 #[cfg(test)]
@@ -1786,6 +1295,8 @@ mod tests {
                 pending: Vec::new(),
                 taxed: Vec::new(),
                 purchase_base: None,
+                purchases: None,
+                by_purchases: false,
             })
         );
         // The part compensated at the purchase.

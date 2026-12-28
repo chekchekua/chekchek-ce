@@ -14,23 +14,23 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::core_catalogs::{CONTRACT_KIND_OTHER, ContractData};
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{CONTRACT_KIND_OTHER, ContractData};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Account, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Ref,
     TypedRow,
 };
 
-use super::common::posted;
-use crate::model::MODULE;
+use super::common::{form_rows, posted};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Графік погашення довгострокової заборгованості».
     pub LoanSchedule = "closing.loan_schedule"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     LoanSchedule => header = ScheduleHeader, tables = ScheduleTables, totals = ScheduleTotals
 );
 
@@ -68,7 +68,7 @@ pub struct ScheduleHeader {
     /// The lender: the deal party of the loan.
     #[field(
         label = "Кредитор",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = LENDER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -133,21 +133,16 @@ impl DocumentType for LoanSchedule {
             "Графік погашення довгострокової заборгованості",
             "Графіки погашення довгострокової заборгованості",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ГП-")
         .header_of::<ScheduleHeader>()
         .tables_of::<ScheduleTables>()
     }
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        let total: Amount = doc
-            .table_draft(ScheduleTables::F.payments)
-            // saturate(input): `fill` reads a form, a card or a draft before it is saved; the
-            // generic check on save reports a malformed field
-            .value
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
+        let total: Amount = form_rows(doc, ScheduleTables::F.payments)
             .iter()
-            // saturate: a payment row without its amount adds nothing
-            .map(|r| r.amount.unwrap_or(Amount::ZERO))
+            .filter_map(|r| r.amount)
             .sum();
         doc.totals.write(ScheduleTotals::F.total, total);
         Ok(())
@@ -226,15 +221,15 @@ pub fn current_schedules(ctx: &ReadCtx<'_>, org: &Id, at: Date) -> Result<Vec<Sc
 }
 
 /// The structural invariants of «Графік погашення довгострокової заборгованості»
-/// (`engine::typed::DocInvariants`): a loan account, and payments that each have an amount, one per
-/// date. The pipeline runs them on posting together with the generic checks and reports all errors
-/// together (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): a loan account, and payments that each have an
+/// amount, one per date. The pipeline runs them on posting together with the generic checks and
+/// reports all errors together (1001).
 impl DocInvariants for LoanSchedule {
     type Reading = DocDraft<LoanSchedule>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let h = &doc.header;
@@ -285,7 +280,6 @@ impl DocInvariants for LoanSchedule {
 /// Registers the document type with its invariants and its print form.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(LoanSchedule)
-        .place(MODULE, 40)
         .print(print::loan_schedule_print::LoanSchedulePrint)
         .typed::<LoanSchedule>()
         .invariants();
@@ -294,11 +288,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
 
     #[test]
     fn current_part_is_due_within_twelve_months_after_the_balance_date() {
-        let d = |s: &str| kernel::parse_date(s).unwrap();
+        let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
         let s = ScheduleItem {
             doc: Id::new(),
             account: acc::LONG_TERM_BANK_LOANS_UAH.account(),

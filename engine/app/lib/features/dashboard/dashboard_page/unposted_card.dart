@@ -4,14 +4,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../dashboard_slots.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/models/models.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/dense_table/dense_table.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../dashboard_data.dart';
-import 'all_good.dart';
+import '../../../core/ui/all_good/all_good.dart';
 
 // --- unposted documents --------------------------------------------------------
 
@@ -44,9 +45,7 @@ class DashboardUnpostedCard extends ConsumerWidget {
         onRetry: () => ref.invalidate(unpostedDocsProvider(dashKey)),
         data: (page) {
           if (page.items.isEmpty) {
-            return const DashboardAllGood(
-              text: 'Усі документи періоду проведено',
-            );
+            return const AllGood(text: 'Усі документи періоду проведено');
           }
           final rows = page.items;
           return Column(
@@ -105,8 +104,7 @@ class DashboardUnpostedCard extends ConsumerWidget {
                     TextButton(
                       key: const Key('dash-unposted-all'),
                       onPressed: () => context.go(
-                        journalLocation(
-                          status: DocStatus.draft,
+                        unpostedJournalLocation(
                           from: dashKey.period.fromIso,
                           to: dashKey.period.toIso,
                         ),

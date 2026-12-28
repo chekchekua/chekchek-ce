@@ -35,6 +35,20 @@ crate::notices! {
                 "Укажіть у картці організації код за КАТОТТГ району міста, у якому вона розташована",
             ),
         },
+        /// An exempt item without the code of its benefit: графа 9 of the tax invoice takes the
+        /// code from the row, the contract or the card.
+        ItemVatBenefitCodeMissing = "engine.item_vat_benefit_code_missing" => NoticeSpec {
+            label: "У картці звільненої від ПДВ номенклатури немає коду пільги",
+            kind: NoticeKind::Warning,
+            condition: "Картка номенклатури зі ставкою «Звільнено від ПДВ» не має коду пільги з \
+                        ПДВ",
+            norm: NoticeNorm::law("Порядок № 1307", "п. 16 пп. 7"),
+            fix: Fix::field(
+                "item",
+                "vatBenefitCode",
+                "Упишіть код пільги з Довідників податкових пільг ДПС; пільга, якої в них ще немає, — умовний код 99999999",
+            ),
+        },
         /// A legal entity without a КОАТУУ code cannot file financial statements to ДПС: `HKOATUU`
         /// is required in the XSD of J0900108, J0901107, J0901205 and J0901301. The notice names
         /// the field and which code to enter: the КОАТУУ code of the same territory

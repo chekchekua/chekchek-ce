@@ -370,6 +370,36 @@ async fn every_credential_in_an_answer_is_marked() {
         &mut issued,
     );
     lock.read(&s, &delegated).await;
+    // An external service: its token and a new one.
+    for (method, params) in [
+        (
+            "ext.service.create",
+            json!({"code": "crm", "name": "CRM", "contract": "1.0"}),
+        ),
+        ("ext.serviceToken.create", json!({"service": "crm"})),
+    ] {
+        let seen = run(call(&s, Some(&token), method, params).await, &mut issued);
+        lock.read(&s, &seen).await;
+    }
+    // The secret of its signature opens no session, so the lock does not know it by sight: the mark
+    // of the answers with it is checked here.
+    let signatures = [
+        (
+            "webhook.set",
+            json!({"service": "crm", "url": "https://crm.example.com/hook"}),
+        ),
+        ("webhook.secret.create", json!({"service": "crm"})),
+    ];
+    let not_a_login = signatures.len();
+    for (method, params) in signatures {
+        let seen = run(call(&s, Some(&token), method, params).await, &mut issued);
+        assert!(result(&seen)["secret"].is_string(), "{method}");
+        let answered = seen.answered.as_ref().unwrap();
+        assert!(
+            !lock.policy.may_compress(answered) && seen.coding.is_none(),
+            "{method}"
+        );
+    }
     for seen in [&login, &own, &first, &stored, &delegated] {
         result(seen);
     }
@@ -379,8 +409,8 @@ async fn every_credential_in_an_answer_is_marked() {
         "a method that issues a credential (a result marked x-secret) has no call in this lock: {uncovered:?}"
     );
     assert!(
-        lock.found >= issuers.len(),
-        "the lock saw {} answers with a credential for {} methods that issue one",
+        lock.found + not_a_login >= issuers.len(),
+        "the lock saw {} answers with a token for {} methods that issue a credential",
         lock.found,
         issuers.len()
     );

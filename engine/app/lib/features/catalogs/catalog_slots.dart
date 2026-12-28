@@ -10,7 +10,7 @@ const catalogCard = Slot<CatalogExtension>('catalogs.card');
 
 /// What the core ([coreCatalogExtensions]) and [modules] add to the card of a
 /// [type] item: the core's first, then the modules' extensions for every type
-/// and for [type], each in module order (`lib/modules.dart`).
+/// and for [type], each in module order (`edition/client/lib/modules.dart`).
 CatalogExtensions catalogExtensionsOf(ActiveModules modules, String type) =>
     CatalogExtensions.merge([
       ?coreCatalogExtensions[type],

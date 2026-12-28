@@ -6,11 +6,13 @@ pub mod print {
 }
 
 use chrono::{Datelike, NaiveDate};
-use engine::accounting::reports::PeriodParams;
-use engine::app::{ItemRef, Menu};
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::{FieldSet, ReportParams};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 use serde::Serialize;
 
 use crate::model::edition::FormKind;
@@ -91,7 +93,7 @@ pub fn drill(org: &Id, from: NaiveDate, to: NaiveDate) -> Drill {
         CODE,
         params_value(&IncomeStatementInput {
             period: PeriodParams {
-                org: engine::typed::Ref::new(*org),
+                org: Ref::new(*org),
                 from,
                 to,
             },
@@ -143,7 +145,7 @@ impl Report for IncomeStatementReport {
                 &org,
                 from,
                 to,
-                &engine::typed::Account::parse(a, &chart)?,
+                &Account::parse(a, &chart)?,
             ))
         };
         r.rows = line_rows(ctx, &run, p.view, &drill)?;

@@ -5,8 +5,12 @@
 //! calculator of the transport cost share for a batch entered by «Ручна операція», which follows
 //! the batch's goods that are gone or moved ([`transport_costs`]).
 
-mod manual_operation;
+pub(crate) mod manual_operation;
 pub(crate) use manual_operation::advance::{ADVANCE_MOVE, SETTLE, TRANSFER};
+pub use manual_operation::advance::{
+    AdvanceMove, advance_moved_text, move_buyer_advance, move_supplier_advance,
+    moved_with_first_event, supplier_advance_lost,
+};
 pub mod opening;
 mod opening_balance;
 pub mod opening_contributor;
@@ -24,9 +28,9 @@ pub use opening_balance::{
 };
 pub use opening_contributor::{MirrorOpening, OpeningContributor, OpeningContributors};
 pub use pre_start_turnovers::{
-    CashFlowLine, EquityChangeLine, EquityColumn, EquityLine, PreStartTurnovers,
-    PreStartTurnoversTables, PreStartTurnoversTotals, PreStartTurnoversType, TurnoverLine,
-    year_reports_cover,
+    CashFlowLine, EquityChangeLine, EquityColumn, EquityLine, NoteLine, PreStartTurnovers,
+    PreStartTurnoversTables, PreStartTurnoversTotals, PreStartTurnoversType, TaxAssetGroup,
+    TaxDifferenceKind, TaxDifferenceLine, TurnoverLine, year_reports_cover,
 };
 
 use serde_json::json;
@@ -95,6 +99,7 @@ fn row_msg(table_label: &str, i: usize, msg: &str) -> String {
 
 /// Registers the core documents.
 pub(crate) fn register(app: &mut crate::app::CoreBuilder<'_>) {
+    opening_balance::currency::register(app);
     // Their rows are typed sides of entries (the register side of the mirrors, `build`).
     app.document(OpeningBalanceType)
         .typed_side(crate::platform::integrity::Place::Opening)

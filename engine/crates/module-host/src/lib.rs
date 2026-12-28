@@ -31,6 +31,8 @@ pub mod edition;
 mod errors;
 mod host;
 mod intern;
+#[cfg(feature = "test-stubs")]
+pub mod testing;
 mod translate;
 
 pub use edition::{Edition, Entry, Registration};

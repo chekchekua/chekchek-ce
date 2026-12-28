@@ -3,16 +3,16 @@
 //! accrued is accrued now, with the period of action in the past.
 //! [`super::indexation::retro_indexation_rows_t`] recalculates the indexation of those months.
 
-use engine::prelude::*;
-use kernel::trace::{DocRef, Source, Value};
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Source, Val, Value};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::text::fmt_amount;
 use crate::hr::Employee;
 use crate::hr::Timeline;
-use crate::payroll::calc::salary::{MonthDue, RowTraces, calc_of, month_due_t};
+use crate::payroll::calc::salary::{MonthDue, RowTraces, calc_of, month_due_t, typed_amount};
 use crate::payroll::calc::{AccrualRow, Env, PayrollDocs};
-use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
-use crate::payroll::registers::payroll_accruals::AccrualFact;
+use crate::payroll::model::catalogs::accrual_kind::{AccrualKind, Method, kind_codes};
+use crate::payroll::registers::payroll_accruals::{ACCRUALS, AccrualFact};
 
 /// What the document being filled adds to the wage of a past month that is compared with the minimum
 /// wage.
@@ -31,11 +31,18 @@ pub(crate) struct Added {
 ///
 /// The difference of a month is split by its cause, each part a separate row. Each absence document
 /// posted after the payroll of the month (a vacation, a sick leave … entered late) gives a row
-/// whose source is that document (`payroll.retro_recalc_absence`: the due with the absence less the
-/// due without it). The rest (a back-dated salary order, a corrected error) is the row without a
-/// source. Annex Д1 shows a decrease by its cause ([`crate::payroll::regforms::tax_calc`]): a
+/// whose source is that document (`payroll.retro_recalc_absence`): what the month accrued for its
+/// days, on the salary it was accrued on. The rest (a back-dated salary order, a corrected error)
+/// is the row without a source, for the days worked. When the absences are the only cause, the
+/// salary is the same and their row is the due with the absence less the due without it. Annex Д1 shows a decrease by its cause ([`crate::payroll::regforms::tax_calc`]): a
 /// negative row only for the time of a vacation, a sickness or a maternity leave (Порядок № 4, Д1),
 /// otherwise КТН 3.
+///
+/// What the accountant typed above the calculated salary of a month
+/// ([`typed_amount::above_calculated`]) is not taken back from the wage of a later month (ст. 127
+/// КЗпП): the rows are the due of now less the due the month was calculated with, both for the
+/// absences and for the rest. The typed sum is not the pay of a day, so no share of it goes with the
+/// days of an absence.
 pub(crate) fn retro_rows(
     env: &Env<'_>,
     emp: &Employee,
@@ -53,166 +60,315 @@ pub(crate) fn retro_rows(
             continue;
         }
         let m = month_due_t(env, emp, tl, a, (facts, docs), pending(a).total, on)?;
-        if !m.has_salary && m.accrued.is_zero() {
+        if !m.has_salary && (m.accrued.is_zero() || is_piece_month(env, facts, a)) {
             continue;
         }
         if m.due() == m.accrued {
             continue;
         }
         let (base, steps) = causes(env, emp, tl, a, (facts, docs), pending(a).total, on, &m)?;
-        let new_row = |amount: Amount| {
-            let mut row = AccrualRow::new(emp.reference(), recalc_kind.reference(), a, amount);
-            row.from = Some(a.first_day());
-            row.to = Some(a.last_day());
-            row.days = i64::from(m.worked);
-            row.norm_days = Some(m.norm);
-            row.base = Some(m.last_salary);
-            row
-        };
-        // The part of the personnel data: the due without the late absences less the accrued.
-        let mut c = calc_of(on);
-        let salary = c.child(
-            "salary",
-            base.salary_trace.clone(),
-            Value::money(base.salary),
+        let above = typed_amount::kept_of(
+            base.due() - m.accrued,
+            typed_amount::above_calculated(env, docs, &emp.id, a)?,
         );
-        let due_v = if base.topup.is_zero() {
-            salary
-        } else {
-            let topup = c.child("topup", base.topup_trace.clone(), Value::money(base.topup));
-            c.add(&salary, &topup)
+        let month = RetroMonth {
+            env,
+            emp,
+            kind: recalc_kind,
+            a,
+            m: &m,
+            above,
+            on,
         };
-        let accrued = c.amount("accrued", m.accrued, || {
-            let docs = m.accrued_by.iter().filter_map(|id| {
-                env.ctx
-                    .document(id)
-                    // saturate: the source of a trace (an explanation, not a value): what cannot be read names no source
-                    .ok()
-                    .map(|d| DocRef::new(d.id, d.doc_type, d.number, d.date).version(d.version))
-            });
-            Source::register(crate::payroll::registers::payroll_accruals::ACCRUALS)
-                .filter("employee", emp.id)
-                .filter("actionPeriod", a)
-                .documents(docs)
-        });
-        let diff_v = c.sub(&due_v, &accrued);
-        let due = due_v.amount();
-        debug_assert_eq!(due, base.due());
-        let diff = diff_v.amount();
-        if !diff.is_zero() {
-            let mut row = new_row(diff);
-            row.note = if base.topup.is_zero() {
-                format!(
-                    "Перерахунок за {}: належить {}, нараховано {}",
-                    a.label_ua(),
-                    fmt_amount(due),
-                    fmt_amount(m.accrued)
-                )
-            } else {
-                format!(
-                    "Перерахунок за {}: належить {} (оклад {} + доплата до мінімальної зарплати {}), нараховано {}",
-                    a.label_ua(),
-                    fmt_amount(due),
-                    fmt_amount(base.salary),
-                    fmt_amount(base.topup),
-                    fmt_amount(m.accrued)
-                )
-            };
-            if !steps.is_empty() {
-                row.note = format!(
-                    "{}; без відсутностей, внесених після розрахунку зарплати за цей місяць (їх перерахунок — окремими рядками)",
-                    row.note
-                );
+
+        // The absences are the only cause: a row by each, the due with it less the due before it.
+        if !steps.is_empty() && base.due() == m.accrued - above {
+            let mut before = &base;
+            for (doc, with) in &steps {
+                out.extend(month.absence_row(doc, with, before)?);
+                before = with;
             }
-            let added = pending(a);
-            if added.total.is_positive() {
-                // Why the top-up of the month falls.
-                row.note = format!(
-                    "{}; до заробітної плати для порівняння з мінімальною зарплатою додано {} цього документа (ст. 3-1 Закону «Про оплату праці»)",
-                    row.note,
-                    fmt_amount(added.total)
-                );
-                // Even with what was added the month stays below the minimum wage, so the top-up
-                // absorbs it. A difference for a lower-paid work entered net of the top-up would
-                // leave the worker below the previous average earnings that ст. 114 КЗпП
-                // guarantees, so the note says so.
-                if added.by_hand.is_positive() && base.topup.is_positive() {
-                    row.note = format!(
-                        "{}. Увага: і з цією сумою заробітна плата за {} нижча за мінімальну — доплата до мінімальної зарплати лишається {}. Різницю за нижчеоплачувану роботу (ст. 114 КЗпП) вводять повністю — попередній середній заробіток мінус фактичний, без доплати до мінімальної зарплати: її програма перераховує сама",
-                        row.note,
-                        a.label_ua(),
-                        fmt_amount(base.topup)
-                    );
-                }
-            }
-            let traces = c
-                .finish(crate::payroll::explain::salary::RETRO_RECALC, &diff_v)
-                .into_iter()
-                .map(|t| ("amount", t))
-                .collect();
-            out.push((row, traces));
+            continue;
         }
-        // A row by each late absence: the due with it less the due before it.
-        let mut before = &base;
+        // Two causes: the accrued for the days of each absence, and the rest of the difference for
+        // the days worked.
+        let mut absences = Vec::new();
+        let mut worked = base.worked;
         for (doc, with) in &steps {
-            let mut c = calc_of(on);
-            let salary = c.child(
-                "salary",
-                with.salary_trace.clone(),
-                Value::money(with.salary),
-            );
-            let due_v = if with.topup.is_zero() {
-                salary
-            } else {
-                let topup = c.child("topup", with.topup_trace.clone(), Value::money(with.topup));
-                c.add(&salary, &topup)
-            };
-            let salary_b = c.child(
-                "salaryBefore",
-                before.salary_trace.clone(),
-                Value::money(before.salary),
-            );
-            let before_v = if before.topup.is_zero() {
-                salary_b
-            } else {
-                let topup_b = c.child(
-                    "topupBefore",
-                    before.topup_trace.clone(),
-                    Value::money(before.topup),
-                );
-                c.add(&salary_b, &topup_b)
-            };
-            let diff_v = c.sub(&due_v, &before_v);
-            let diff = diff_v.amount();
-            before = with;
-            if diff.is_zero() {
-                continue;
-            }
-            let mut row = new_row(diff);
-            row.source = Some(*doc);
-            let title = env
-                .ctx
-                .document_title(doc)?
-                // saturate: a text: an absent title or note shows empty
-                .unwrap_or_else(|| "документ відсутності".to_string());
-            row.note = format!(
-                "Перерахунок за {} через «{title}», проведений після розрахунку зарплати за цей місяць: належить {} замість {}",
-                a.label_ua(),
-                fmt_amount(due_v.amount()),
-                fmt_amount(before_v.amount())
-            );
-            let traces = c
-                .finish(
-                    crate::payroll::explain::salary::RETRO_RECALC_ABSENCE,
-                    &diff_v,
-                )
-                .into_iter()
-                .map(|t| ("amount", t))
-                .collect();
-            out.push((row, traces));
+            absences.extend(month.accrued_days_row(
+                doc,
+                worked.saturating_sub(with.worked),
+                base.worked,
+            )?);
+            worked = with.worked;
         }
+        let of_absences: Amount = absences.iter().map(|(r, _)| r.amount).sum();
+        out.extend(month.personnel_row(-of_absences, &pending(a))?);
+        out.extend(absences);
     }
     Ok(out)
+}
+
+/// Whether the posted payrolls accrued piece-rate pay for month `a` and no salary: the top-up of a
+/// piece worker stands on the time and the orders of its own payroll, and a recalculation by the
+/// salary would take it back whole.
+pub(crate) fn is_piece_month(env: &Env<'_>, facts: &[AccrualFact], a: Period) -> bool {
+    let has = |method: Method| {
+        facts
+            .iter()
+            .any(|f| f.action == a && env.kinds.get(&f.kind).is_some_and(|k| k.method == method))
+    };
+    has(Method::PieceWork) && !has(Method::Salary)
+}
+
+/// The recalculation of a past month `a` of an employee.
+struct RetroMonth<'a> {
+    env: &'a Env<'a>,
+    emp: &'a Employee,
+    kind: &'a AccrualKind,
+    a: Period,
+    m: &'a MonthDue,
+    /// What the employee still has of the salary typed above the calculated one.
+    above: Amount,
+    on: bool,
+}
+
+impl RetroMonth<'_> {
+    fn new_row(&self, amount: Amount) -> AccrualRow {
+        let mut row = AccrualRow::new(self.emp.reference(), self.kind.reference(), self.a, amount);
+        row.from = Some(self.a.first_day());
+        row.to = Some(self.a.last_day());
+        row.days = i64::from(self.m.worked);
+        row.norm_days = Some(self.m.norm);
+        row.base = Some(self.m.last_salary);
+        row
+    }
+
+    /// The records of the posted documents for the month.
+    fn recorded(&self) -> Source {
+        let docs = self.m.accrued_by.iter().filter_map(|id| {
+            self.env
+                .ctx
+                .document(id)
+                // saturate: the source of a trace (an explanation, not a value): what cannot be read names no source
+                .ok()
+                .map(|d| DocRef::new(d.id, d.doc_type, d.number, d.date).version(d.version))
+        });
+        Source::register(ACCRUALS)
+            .filter("employee", self.emp.id)
+            .filter("actionPeriod", self.a)
+            .documents(docs)
+    }
+
+    /// What the posted documents accrued for the month.
+    fn accrued_t(&self, c: &mut Calc) -> Val {
+        c.amount("accrued", self.m.accrued, || self.recorded())
+    }
+
+    /// The part of the personnel data, for the days worked: the due less the accrued without
+    /// `of_absences`, what was accrued for the days of the late absences (their own rows). A
+    /// decrease leaves the employee what was typed above the calculated salary.
+    fn personnel_row(
+        &self,
+        of_absences: Amount,
+        added: &Added,
+    ) -> Result<Option<(AccrualRow, RowTraces)>> {
+        let mut c = calc_of(self.on);
+        let due_v = due_t(&mut c, self.m, ["salary", "topup"]);
+        let accrued = self.accrued_t(&mut c);
+        let kept = if of_absences.is_zero() {
+            accrued
+        } else {
+            let days = c.amount("lateAbsences", of_absences, || self.recorded());
+            c.sub(&accrued, &days)
+        };
+        let diff_v = c.sub(&due_v, &kept);
+        let above = typed_amount::kept_of(diff_v.amount(), self.above);
+        let diff_v = if above.is_zero() {
+            diff_v
+        } else {
+            let above = c.amount("typedAbove", above, || self.recorded());
+            c.add(&diff_v, &above)
+        };
+        let diff = diff_v.amount();
+        if diff.is_zero() {
+            return Ok(None);
+        }
+        let mut row = self.new_row(diff);
+        row.note = self.personnel_note(of_absences, above, added);
+        let traces = c
+            .finish(crate::payroll::explain::salary::RETRO_RECALC, &diff_v)
+            .into_iter()
+            .map(|t| ("amount", t))
+            .collect();
+        Ok(Some((row, traces)))
+    }
+
+    fn personnel_note(&self, of_absences: Amount, above: Amount, added: &Added) -> String {
+        let (a, m) = (self.a, self.m);
+        let due = m.due();
+        let mut note = if m.topup.is_zero() {
+            format!(
+                "Перерахунок за {}: належить {}, нараховано {}",
+                a.label_ua(),
+                fmt_amount(due),
+                fmt_amount(m.accrued)
+            )
+        } else {
+            format!(
+                "Перерахунок за {}: належить {} (оклад {} + доплата до мінімальної зарплати {}), нараховано {}",
+                a.label_ua(),
+                fmt_amount(due),
+                fmt_amount(m.salary),
+                fmt_amount(m.topup),
+                fmt_amount(m.accrued)
+            )
+        };
+
+        if !of_absences.is_zero() {
+            note = format!(
+                "{note}, з них {} — за дні відсутностей, внесених після розрахунку зарплати за цей місяць (їх перерахунок — окремими рядками)",
+                fmt_amount(of_absences)
+            );
+        }
+        if above.is_positive() {
+            note = format!(
+                "{note}; {} введено вручну понад розрахункову суму окладу — їх не знято",
+                fmt_amount(above)
+            );
+        }
+        if added.total.is_positive() {
+            // Why the top-up of the month falls.
+            note = format!(
+                "{note}; до заробітної плати для порівняння з мінімальною зарплатою додано {} цього документа (ст. 3-1 Закону «Про оплату праці»)",
+                fmt_amount(added.total)
+            );
+            // Even with what was added the month stays below the minimum wage, so the top-up
+            // absorbs it. A difference for a lower-paid work entered net of the top-up would
+            // leave the worker below the previous average earnings that ст. 114 КЗпП
+            // guarantees, so the note says so.
+            if added.by_hand.is_positive() && m.topup.is_positive() {
+                note = format!(
+                    "{note}. Увага: і з цією сумою заробітна плата за {} нижча за мінімальну — доплата до мінімальної зарплати лишається {}. Різницю за нижчеоплачувану роботу (ст. 114 КЗпП) вводять повністю — попередній середній заробіток мінус фактичний, без доплати до мінімальної зарплати: її програма перераховує сама",
+                    a.label_ua(),
+                    fmt_amount(m.topup)
+                );
+            }
+        }
+        note
+    }
+
+    /// The row of a late absence `doc` of a month with another cause: what the month accrued for its
+    /// `lost` days of the `recorded` ones, on the salary it was accrued on, without what was typed
+    /// above that salary.
+    fn accrued_days_row(
+        &self,
+        doc: &Id,
+        lost: u32,
+        recorded: u32,
+    ) -> Result<Option<(AccrualRow, RowTraces)>> {
+        let mut c = calc_of(self.on);
+        let mut accrued = self.accrued_t(&mut c);
+        if self.above.is_positive() {
+            let above = c.amount("typedAbove", self.above, || self.recorded());
+            accrued = c.sub(&accrued, &above);
+        }
+        let lost_v = c.days("absentDays", i64::from(lost), || self.recorded());
+        let recorded_v = c.days("recordedDays", i64::from(recorded), || self.recorded());
+        let share = c.mul(&accrued, &lost_v);
+        let Some(share) = c.div(&share, &recorded_v) else {
+            return Ok(None);
+        };
+        let share = c.money(&share);
+        let diff_v = c.neg(&share);
+        if diff_v.is_zero() {
+            return Ok(None);
+        }
+        let mut row = self.new_row(diff_v.amount());
+        row.source = Some(*doc);
+        row.note = self.accrued_days_note(doc, lost, recorded)?;
+        let traces = c
+            .finish(
+                crate::payroll::explain::salary::RETRO_RECALC_ABSENCE,
+                &diff_v,
+            )
+            .into_iter()
+            .map(|t| ("amount", t))
+            .collect();
+        Ok(Some((row, traces)))
+    }
+
+    fn accrued_days_note(&self, doc: &Id, lost: u32, recorded: u32) -> Result<String> {
+        let above = if self.above.is_positive() {
+            format!(
+                " (без {}, введених вручну понад розрахункову суму окладу)",
+                fmt_amount(self.above)
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Перерахунок за {} через «{}», проведений після розрахунку зарплати за цей місяць: нараховано {}{above} за {recorded} роб. дн., з них {lost} дн. відсутності",
+            self.a.label_ua(),
+            self.title(doc)?,
+            fmt_amount(self.m.accrued - self.above),
+        ))
+    }
+
+    fn title(&self, doc: &Id) -> Result<String> {
+        Ok(self
+            .env
+            .ctx
+            .document_title(doc)?
+            // saturate: a text: an absent title or note shows empty
+            .unwrap_or_else(|| "документ відсутності".to_string()))
+    }
+
+    /// The row of a late absence `doc`, the only cause: the due with it less the due before it.
+    fn absence_row(
+        &self,
+        doc: &Id,
+        with: &MonthDue,
+        before: &MonthDue,
+    ) -> Result<Option<(AccrualRow, RowTraces)>> {
+        let mut c = calc_of(self.on);
+        let due_v = due_t(&mut c, with, ["salary", "topup"]);
+        let before_v = due_t(&mut c, before, ["salaryBefore", "topupBefore"]);
+        let diff_v = c.sub(&due_v, &before_v);
+        let diff = diff_v.amount();
+        if diff.is_zero() {
+            return Ok(None);
+        }
+        let mut row = self.new_row(diff);
+        row.source = Some(*doc);
+        let title = self.title(doc)?;
+        row.note = format!(
+            "Перерахунок за {} через «{title}», проведений після розрахунку зарплати за цей місяць: належить {} замість {}",
+            self.a.label_ua(),
+            fmt_amount(due_v.amount()),
+            fmt_amount(before_v.amount())
+        );
+        let traces = c
+            .finish(
+                crate::payroll::explain::salary::RETRO_RECALC_ABSENCE,
+                &diff_v,
+            )
+            .into_iter()
+            .map(|t| ("amount", t))
+            .collect();
+        Ok(Some((row, traces)))
+    }
+}
+
+/// The due of a cause: the salary and the top-up to the minimum wage, under the names of the trace.
+fn due_t(c: &mut Calc, of: &MonthDue, [salary, topup]: [&'static str; 2]) -> Val {
+    let salary = c.child(salary, of.salary_trace.clone(), Value::money(of.salary));
+    if of.topup.is_zero() {
+        salary
+    } else {
+        let topup = c.child(topup, of.topup_trace.clone(), Value::money(of.topup));
+        c.add(&salary, &topup)
+    }
 }
 
 /// The causes of the difference of month `a`, by document: the due of the month without the
@@ -259,6 +415,7 @@ fn causes(
         let at = env.ctx.document(&x.doc)?.moment();
         tried.push((at > accrued_at, at, x.doc));
     }
+
     // After the payroll of the month first, then the latest.
     tried.sort_by_key(|x| std::cmp::Reverse((x.0, x.1)));
     let mut late: Vec<(Moment, Id)> = Vec::new();
@@ -325,9 +482,7 @@ fn recorded_time(
         .iter()
         .filter(|f| f.employee == emp.id && f.action == a && docs.ids.contains(&f.recorder))
     {
-        let Some(k) = env.kinds.get(&f.kind) else {
-            continue;
-        };
+        let k = env.kinds.require(&f.kind)?;
         let at = match moments.get(&f.recorder) {
             Some(at) => *at,
             None => {
@@ -361,6 +516,7 @@ fn recorded_time(
             | Method::Evening
             | Method::Weekend
             | Method::Allowance
+            | Method::PieceWork
             | Method::AverageOther
             | Method::Severance
             | Method::Idle
@@ -370,6 +526,7 @@ fn recorded_time(
             | Method::LowerPaidDifference => {}
         }
     }
+
     let (days, at) = match (retro, salary_at) {
         (Some((at, days)), _) => (days, at),
         (None, Some(at)) => (salary_days, at),

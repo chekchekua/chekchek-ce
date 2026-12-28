@@ -20,12 +20,6 @@
   on-line(value, caption, align-to: left),
 )
 
-/// The text with its first letter in upper case (a caption of the party at the start of a cell).
-#let capitalized(s) = {
-  let c = s.clusters()
-  if c.len() == 0 { s } else { upper(c.first()) + c.slice(1).join() }
-}
-
 /// Top of an official form: the organization (name on a line, the code of the party in a box
 /// under its caption, `codeCaption` of the block of the organization) on the left, the form
 /// reference on the right.
@@ -40,7 +34,7 @@
       columns: (auto, 30mm),
       column-gutter: 2mm,
       align: horizon,
-      text(size: small-size + 1pt, capitalized(val(org, "codeCaption"))),
+      text(size: small-size + 1pt, capitalized(must(org, "codeCaption"))),
       box(width: 100%, stroke: rule-stroke, inset: (x: 3pt, y: 3pt), align(center, text(weight: "bold", val(org, "code")))),
     )
   },
@@ -132,7 +126,7 @@
 /// Signatures one per line: the role, then the position, the signature and the name on lines
 /// with captions (wide forms where the three-column `signatures` block is too narrow).
 #let sign-lines(items, role-width: 38mm) = block(above: 8pt, breakable: false, {
-  for s in items {
+  for s in items.filter(s => s != none) {
     grid(
       columns: (role-width, 60mm, 30mm, 60mm),
       column-gutter: 4mm,

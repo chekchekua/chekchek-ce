@@ -1,5 +1,5 @@
-//! Integration tests of `mod-payroll` through `engine::testing::TestApp` (RPC as the client
-//! uses it). Every expected number is computed by hand in the comments.
+//! Integration tests of `mod-payroll` through `module_sdk_ledger::testing::TestApp` (RPC as the
+//! client uses it). Every expected number is computed by hand in the comments.
 
 mod absence_window;
 mod absences;
@@ -10,17 +10,20 @@ mod choice;
 mod closing;
 mod common;
 mod damaged;
+mod diia_cards;
 mod explain;
 mod explain_payments;
 mod explain_salary;
 mod explain_z4;
 mod hr_docs;
+mod hr_posting;
 mod hr_seeders;
 mod invariants;
 mod lifecycle;
 mod month_facts;
 mod norms;
 mod payment;
+mod profession_pack;
 mod regforms;
 mod reports;
 mod retro;

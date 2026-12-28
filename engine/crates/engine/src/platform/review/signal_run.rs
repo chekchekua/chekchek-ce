@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::ctx::ReviewCtx;
-use super::deadline::DeadlineStatus;
+use super::deadline::{Deadline, DeadlineStatus};
 use super::run::{Caller, NotDone, read_only, run_deadlines_of};
 use super::signal::{Counter, DeadlineFilter, SignalCost, SignalEntry, SignalScope, SignalValue};
 use crate::codes::CodeEnum;
@@ -251,12 +251,7 @@ fn deadlines(
             parts.push(format!("найближчий строк — {d}"));
         }
     }
-    if let Some(a) = amount {
-        parts.push(format!(
-            "на суму {} грн",
-            kernel::format_amount_exact_ua(a.decimal())
-        ));
-    }
+    parts.extend(amounts_text(&lines));
     let mut value = SignalValue::new(
         count,
         capitalized(&parts.join("; ")),
@@ -267,6 +262,32 @@ fn deadlines(
     value.date = date;
     value.overdue = (count > 0).then_some(overdue);
     Ok(Some(value))
+}
+
+/// The amounts of the lines: of the overdue ones first, since the text starts with their number,
+/// then of all of them. `None` if no line has an amount.
+fn amounts_text(lines: &[Deadline]) -> Option<String> {
+    let of = |overdue_only: bool| -> Option<Amount> {
+        let amounts: Vec<Amount> = lines
+            .iter()
+            .filter(|d| !overdue_only || d.status() == DeadlineStatus::Overdue)
+            .filter_map(|d| d.amount)
+            .collect();
+        (!amounts.is_empty()).then(|| amounts.into_iter().sum())
+    };
+    let shown = |a: Amount| kernel::format_amount_exact_ua(a.decimal());
+    let all = of(false)?;
+    let any_overdue = lines.iter().any(|d| d.status() == DeadlineStatus::Overdue);
+
+    Some(match of(true) {
+        Some(overdue) if overdue != all => format!(
+            "на суму {} грн, а разом із наступними строками — {} грн",
+            shown(overdue),
+            shown(all)
+        ),
+        None if any_overdue => format!("разом із наступними строками — {} грн", shown(all)),
+        _ => format!("на суму {} грн", shown(all)),
+    })
 }
 
 /// A count in the type the response uses.

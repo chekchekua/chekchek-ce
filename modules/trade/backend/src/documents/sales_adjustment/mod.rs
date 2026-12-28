@@ -57,15 +57,13 @@ pub mod print {
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::documents::common::TradeHeader;
-use engine::document::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
 
 use super::common::rows::LineDraft;
 use super::common::{GOODS, LineAmounts, SERVICES, copy_header, doc_vat_mode, line_no};
-use super::model::{LineFields, TradeTotals, VatMode};
+use super::model::{LineFields, SaleServiceRow, TradeTotals, VatMode};
 use super::sales_invoice::SalesInvoice;
-use engine::typed::{DocDraft, FromBasis, Link, Remainder, Taken, TypedRow};
-use kernel::CurAmount;
 use lines::{
     Cutoff, LineKey, LineState, adjustments_of, doc_changes, line_states, sale_line, sale_of,
 };
@@ -73,6 +71,8 @@ pub use model::{
     AdjustmentGoodsRow, AdjustmentKind, ChangeFields, SalesAdjustment, SalesAdjustmentHeader,
     SalesAdjustmentTables,
 };
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Link, Remainder, Taken, TypedRow};
 
 /// Header field: the sale being adjusted.
 pub const SALE: &str = SalesAdjustmentHeader::F.sale.name();
@@ -101,7 +101,10 @@ pub const QUALITY: &str = SalesAdjustmentHeader::F.quality_defect.name();
 /// mode is a buyer that is not a VAT payer (its tax invoice is of type 02 or 21), so the rule of
 /// п. 192.2 applies to it as to any non-payer: the contract mode decides, not the buyer's
 /// residence.
-pub fn decrease_lowers_liabilities(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn decrease_lowers_liabilities(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<bool> {
     let Some(sale) = (match doc.header.get_id(SALE)? {
         Some(id) => ctx.document_opt(&id)?,
         None => None,
@@ -109,7 +112,7 @@ pub fn decrease_lowers_liabilities(ctx: &dyn engine::BoundedReads, doc: &Documen
         return Ok(true);
     };
     if let Some(contract) = sale.header.read(TradeHeader::F.contract)?
-        && engine::core_catalogs::is_export_contract(ctx, &contract.id())?
+        && module_sdk_ledger::core_catalogs::is_export_contract(ctx, &contract.id())?
     {
         return Ok(true);
     }
@@ -117,7 +120,7 @@ pub fn decrease_lowers_liabilities(ctx: &dyn engine::BoundedReads, doc: &Documen
         return Ok(true);
     };
     Ok(match ctx.catalog_item_opt(&cp.id())? {
-        Some(item) => engine::vat::counterparty_vat_payer_on(&item.data, sale.date)?,
+        Some(item) => module_sdk_ledger::vat::counterparty_vat_payer_on(&item.data, sale.date)?,
         None => true,
     })
 }
@@ -126,7 +129,7 @@ pub fn decrease_lowers_liabilities(ctx: &dyn engine::BoundedReads, doc: &Documen
 /// supplies (the header field `creditAsAdvance`, [`engine::vat::cover::CREDIT_AS_ADVANCE`]): an
 /// advance received, with its tax invoice on the date of the document. Otherwise the overpayment is
 /// the seller's debt to the buyer until it is refunded.
-pub fn credit_as_advance(doc: &Document) -> engine::Result<bool> {
+pub fn credit_as_advance(doc: &Document) -> module_sdk_ledger::Result<bool> {
     doc.header
         .read_or_default(SalesAdjustmentHeader::F.credit_as_advance)
 }
@@ -136,7 +139,7 @@ pub const KIND: &str = SalesAdjustmentHeader::F.kind.name();
 pub const KINDS: &[(&str, &str)] = AdjustmentKind::OPTIONS;
 
 /// Whether the adjustment raises the price.
-pub fn is_increase(doc: &Document) -> engine::Result<bool> {
+pub fn is_increase(doc: &Document) -> module_sdk_ledger::Result<bool> {
     Ok(doc.header.read(SalesAdjustmentHeader::F.kind)? == Some(AdjustmentKind::Increase))
 }
 
@@ -170,7 +173,7 @@ fn copy_sale_header(sale: &Document, doc: &mut Document) {
 /// factory, called by «Ввести на підставі», by choosing the sale in the field of an adjustment
 /// without rows, and by the command «Заповнити за реалізацією» (the type handle's `basis_field`).
 fn fill_from_sale(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     sale: &DocDraft<SalesInvoice>,
     doc: &mut Document,
 ) -> Result<()> {
@@ -232,14 +235,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The item, the quantity and the price after of a row from the sale.
     m.derive_rule(
         ROW_FROM_SALE,
-        engine::meta::derived::or_gone(derive_row_from_sale),
+        module_sdk_ledger::meta::derived::or_gone(derive_row_from_sale),
     );
     m.document(SalesAdjustmentType)
         .place("sales", 25)
         .legal_paths(legal::ADJUSTMENT)
         .legal_path(legal::FX_DIFFERENCE)
         .typed::<SalesAdjustment>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         .based_on::<SalesInvoice>()
         .basis_field::<SalesInvoice, _>(
@@ -262,7 +265,7 @@ impl FromBasis<SalesInvoice> for SalesAdjustment {
     fn from_basis(
         basis: &DocDraft<SalesInvoice>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         fill_from_sale(ctx, basis, doc)?;
@@ -292,7 +295,11 @@ impl DocumentType for SalesAdjustmentType {
         super::common::put_uah_vat(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         if let Some(sale) = sale_of(ctx, doc)? {
             copy_sale_header(&sale, doc);
             let states = line_states(ctx, &sale, Cutoff::before(doc))?;
@@ -308,6 +315,12 @@ impl DocumentType for SalesAdjustmentType {
                     row.write(g.sale_line, line_no(i));
                     // Copies the rate of the sale row.
                     row.write_opt(ChangeFields::F.vat_rate, src.read(LineFields::F.vat_rate)?);
+                    if table == SERVICES {
+                        row.write_opt(
+                            model::AdjustmentServiceRow::F.revenue_account,
+                            src.read(SaleServiceRow::F.revenue_account)?,
+                        );
+                    }
                     // The item, the quantity and the price after are derived from the sale row
                     // ([`ROW_FROM_SALE`]).
                     if let Some(state) = states.get(&(table, i)) {
@@ -332,7 +345,7 @@ impl DocumentType for SalesAdjustmentType {
             );
         }
         let mode = doc_vat_mode(ctx, doc)?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         let increase = is_increase(doc)?;
         let mut totals = LineAmounts::default();
         let currency = super::common::rows::document_currency(ctx, doc)?;
@@ -367,7 +380,7 @@ impl DocumentType for SalesAdjustmentType {
     /// [`Phase::Edit`]: the adjustment's warnings ([`warnings::warnings`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -429,13 +442,13 @@ fn unpost_refusal(ctx: &dyn PostingReads, doc: &Document) -> Result<()> {
 /// the changed quantity, a price change as the quantity whose price changed. A row with no change
 /// (the delivery on a sale whose goods got cheaper) is no line: the adjustment holds the
 /// differences in the tax invoice's rows (п. 23 Порядку № 1307), not a share of the whole decrease.
-impl engine::vat::supply::SupplyLines for SalesAdjustment {
+impl module_sdk_ledger::vat::supply::SupplyLines for SalesAdjustment {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        use engine::typed::{Currencies, doc_in};
-        use engine::vat::supply::LineChange;
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        use module_sdk_ledger::typed::{Currencies, doc_in};
+        use module_sdk_ledger::vat::supply::LineChange;
         let typed = doc_in::<SalesAdjustment>(doc.clone(), &Currencies::of(ctx))?;
         let tables = SalesAdjustmentTables::F;
         // The change with VAT of the row («Усього зміни з ПДВ», in the contract currency), its
@@ -453,16 +466,17 @@ impl engine::vat::supply::SupplyLines for SalesAdjustment {
         };
         // Prices with VAT are not the prices of a tax invoice (графа 7 — «без урахування ПДВ»),
         // prices in a currency — not in hryvnias.
-        let net_prices = matches!(
-            typed.header.vat_mode,
-            Some(VatMode::Excluded | VatMode::None)
-        ) && engine::fx::foreign_currency(ctx, &typed.header.contract.id())?
-            .is_none();
+        let net_prices =
+            matches!(
+                typed.header.vat_mode,
+                Some(VatMode::Excluded | VatMode::None)
+            ) && module_sdk_ledger::fx::foreign_currency(ctx, &typed.header.contract.id())?
+                .is_none();
         let mut out = Vec::new();
-        for mut line in engine::vat::supply::item_lines(ctx, doc, &[])? {
+        for mut line in module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])? {
             let (change, price_before, price) =
                 change_of(&line.table, line.row).ok_or_else(|| {
-                    engine::error::Error::internal(format!(
+                    module_sdk_ledger::error::Error::internal(format!(
                         "Коригування реалізації: немає рядка {} таблиці «{}»",
                         line.row + 1,
                         line.table
@@ -472,7 +486,7 @@ impl engine::vat::supply::SupplyLines for SalesAdjustment {
             if change.is_zero() {
                 continue;
             }
-            line.weight = kernel::Exact::from(change);
+            line.weight = module_sdk_ledger::kernel::Exact::from(change);
             if line.change == LineChange::Supply {
                 line.change = LineChange::Price;
             }
@@ -492,10 +506,10 @@ impl engine::vat::supply::SupplyLines for SalesAdjustment {
 
 /// The rule of the bank account of an adjustment (`fields::ADJUSTMENT_RECEIVING_ACCOUNT`):
 /// the account of the sale it adjusts, else the default of its contract
-/// (`engine::cash::receiving::derive_receiving_account`).
+/// (`module_sdk_ledger::cash::receiving::derive_receiving_account`).
 pub(crate) fn derive_receiving_account(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     if let Some(sale) = scope.id(SALE)
         && let Some(account) = ctx
@@ -503,14 +517,14 @@ pub(crate) fn derive_receiving_account(
             .filter(|d| d.doc_type == crate::documents::codes::SALES_INVOICE)
             .and_then(|d| {
                 d.header
-                    .get(engine::cash::receiving::RECEIVING_ACCOUNT)
+                    .get(module_sdk_ledger::cash::receiving::RECEIVING_ACCOUNT)
                     .cloned()
             })
-            .filter(|v| !engine::meta::derived::blank(v))
+            .filter(|v| !module_sdk_ledger::meta::derived::blank(v))
     {
         return Ok(Some(account));
     }
-    engine::cash::receiving::derive_receiving_account(ctx, scope)
+    module_sdk_ledger::cash::receiving::derive_receiving_account(ctx, scope)
 }
 
 /// The rule for the item, the quantity and the price after of an adjustment row: they come from the
@@ -559,7 +573,7 @@ fn matched_lines(sale_rows: &[Row], rows: &[Row], upto: usize) -> Result<Vec<Opt
 /// Applies [`ROW_FROM_SALE`] to the row field of `scope`.
 pub(crate) fn derive_row_from_sale(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (Some(table), Some(index), Some(tables), Some(date)) =
         (scope.table, scope.row_index, scope.tables, scope.date)
@@ -592,7 +606,7 @@ pub(crate) fn derive_row_from_sale(
     if scope.field == g.item.name() {
         return Ok(sale_rows[i]
             .read(g.item)?
-            .map(|item| engine::typed::FieldValue::write_value(&item)));
+            .map(|item| module_sdk_ledger::typed::FieldValue::write_value(&item)));
     }
     // The cutoff of the stored adjustment is the posted documents before it.
     let mut view = match scope

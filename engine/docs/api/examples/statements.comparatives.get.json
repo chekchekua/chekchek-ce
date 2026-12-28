@@ -27,6 +27,63 @@
         "step": 9,
         "implicit": false
       }
+    },
+    {
+      "name": "Внесене лишилося",
+      "description": "Сценарій «Порівняльні показники — імпорт XML поверх внесеного вручну називає, що замінить», крок 4 «Внесене лишилося»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "year",
+          "value": 2027
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": [
+          {
+            "form": "1-м",
+            "edition": "2026.1",
+            "year": 2027,
+            "month": 0,
+            "column": "begin",
+            "line": "1125",
+            "exact": "119000.00",
+            "source": "MANUAL",
+            "comment": ""
+          },
+          {
+            "form": "2-м",
+            "edition": "2026.1",
+            "year": 2027,
+            "month": 12,
+            "column": "previous",
+            "line": "2000",
+            "exact": "4950012.45",
+            "source": "MANUAL",
+            "comment": ""
+          },
+          {
+            "form": "2-м",
+            "edition": "2026.1",
+            "year": 2027,
+            "month": 12,
+            "column": "previous",
+            "line": "2050",
+            "presented": "3800.5",
+            "source": "MANUAL",
+            "comment": ""
+          }
+        ]
+      },
+      "x-source": {
+        "case": "statements/comparatives-import-over-entered",
+        "step": 4,
+        "implicit": false
+      }
     }
   ],
   "errorExamples": [],

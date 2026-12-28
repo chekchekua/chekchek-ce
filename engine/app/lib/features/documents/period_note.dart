@@ -1,11 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/format/formatters.dart';
 import '../../core/format/period.dart';
 import '../../core/period_lock.dart';
+import '../../core/routes.dart';
 import '../../core/session.dart';
 import '../../core/ui/ds/ds.dart';
 
@@ -47,6 +49,49 @@ String periodNoteText({
       '«${period.label}»$lock.';
 }
 
+/// Text of [ClosedDateNote] (without the button).
+String closedDateNoteText({required String date, required String lockDate}) =>
+    'Місяць закрито: дата заборони змін ${Fmt.date(lockDate)}, тому документ '
+    'від ${Fmt.date(date)} не провести. Поставте пізнішу дату або відкрийте '
+    'місяць.';
+
+/// Strip above the header of a new document whose date is in a closed month:
+/// why «Провести» is off and where the month is reopened. Renders nothing for
+/// an open date.
+class ClosedDateNote extends StatelessWidget {
+  const ClosedDateNote({super.key, required this.date, this.lockDate});
+
+  /// Date of the document, `YYYY-MM-DD`.
+  final String date;
+
+  /// Lock date of the organization (`period.lock.get`), if any.
+  final String? lockDate;
+
+  @override
+  Widget build(BuildContext context) {
+    final lock = lockDate;
+    final closed = Fmt.parseIso(date) != null && isDateLocked(date, lock);
+    return DsAppear(
+      child: closed && lock != null
+          ? NoticeBanner(
+              key: const Key('closed-date-note'),
+              tone: StatusTone.warning,
+              icon: Icons.lock_clock_outlined,
+              strip: true,
+              text: closedDateNoteText(date: date, lockDate: lock),
+              actions: [
+                TextButton(
+                  key: const Key('closed-date-note-open'),
+                  onPressed: () => unawaited(context.push(AppRoutes.closing)),
+                  child: const Text('Перейти до закриття'),
+                ),
+              ],
+            )
+          : null,
+    );
+  }
+}
+
 /// Information strip above the header of a document whose date lies outside the
 /// working period. This is not an error: the accountant may keep the date, but
 /// then the journals and reports of the working period will not show the
@@ -83,7 +128,11 @@ class PeriodNote extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final day = Fmt.parseIso(date);
-    final outside = day != null && !isDateInPeriod(date, period);
+    // A closed month is said by [ClosedDateNote].
+    final outside =
+        day != null &&
+        !isDateInPeriod(date, period) &&
+        !isDateLocked(date, lockDate);
     return DsAppear(child: outside ? _strip(ref, Period.ofDate(day)) : null);
   }
 

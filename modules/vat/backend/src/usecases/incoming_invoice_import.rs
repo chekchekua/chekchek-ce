@@ -15,14 +15,14 @@
 
 use crate::invoices::documents::IncomingTaxInvoice;
 use base64::Engine as _;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::invoices::import::{self, ImportAnswer, ImportFile, ImportOptions, Imported};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct IncomingImportInput {
         org: ["required", "uuid"],
@@ -96,10 +96,10 @@ impl Command for IncomingInvoiceImport {
     const LABELS: &'static [(&'static str, &'static str)] = LABELS;
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["vat.incomingInvoice.check"],
         next: &["doc.list"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     /// The created registrations book the tax credit.
     const EFFECT: WriteEffect = WriteEffect::Ledger;
@@ -109,7 +109,7 @@ impl Command for IncomingInvoiceImport {
     type Output = Imported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ImportAnswer>()
+        module_sdk_ledger::usecase::result_schema_of::<ImportAnswer>()
     }
 
     fn respond(&self, done: &Imported, ctx: &dyn InteractiveReads) -> Result<Value> {

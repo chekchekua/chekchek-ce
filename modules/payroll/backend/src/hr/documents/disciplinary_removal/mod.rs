@@ -8,13 +8,14 @@ pub mod print {
 
 pub use model::DisciplinaryRemovalHeader;
 
-use engine::document::BasedOnCheck;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Link;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocInvariants, FieldSet, FromBasis, Remainder, Taken, TypedRow,
 };
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::disciplinary_action::{
     DISCIPLINARY_ACTION, DisciplinaryAction, DisciplinaryActionHeader, check_employed,
 };
@@ -22,7 +23,7 @@ use crate::hr::queries::discipline::{DISCIPLINARY_REGISTER, actions, valid_to};
 
 pub const DISCIPLINARY_REMOVAL: &str = "hr.disciplinary_removal";
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Зняття дисциплінарного стягнення» (ч. 2 ст. 151 КЗпП).
     pub DisciplinaryRemoval = DISCIPLINARY_REMOVAL
 );
@@ -51,27 +52,29 @@ impl DocumentType for DisciplinaryRemoval {
 
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         _src: &Document,
     ) -> Result<BasedOnCheck> {
         Ok(BasedOnCheck::available().needs_post())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let (f, a) = (DisciplinaryRemovalHeader::F, DisciplinaryActionHeader::F);
         doc.header.unset(f.action_info);
         if let Some(r) = doc.header.read(f.action)?
-            && let Ok(src) = ctx.document(&r.id())
+            && let Some(src) = ctx.document_opt(&r.id())?
         {
             let kind = src.header.read(a.kind)?;
             let info = format!(
                 "{} від {}: {} — {}",
                 src.number,
                 fmt_date(src.date),
-                // saturate: text for the user: a missing value shows as empty text
-                kind.map(|k| k.label()).unwrap_or_default(),
-                // saturate: text for the user: a missing value shows as empty text
-                src.header.read(a.violation)?.unwrap_or_default()
+                kind.map(|k| k.label()).or_blank(),
+                src.header.read_or_default(a.violation)?
             );
             doc.header.write(f.action_info, info);
         }
@@ -94,8 +97,7 @@ impl DocumentType for DisciplinaryRemoval {
                     .header
                     .read(DisciplinaryActionHeader::F.kind)?
                     .map(|k| k.code())
-                    // saturate: an optional value that was not entered means none (0 / empty), as
-                    // the form shows it
+                    // saturate: the kind is required in the posted order that this one removes
                     .unwrap_or_default(),
                 "from": src.date,
                 "to": valid_to(ctx, src.date)?,
@@ -107,14 +109,15 @@ impl DocumentType for DisciplinaryRemoval {
     }
 }
 
-/// The invariants of the removal (`engine::typed::DocInvariants`): the employee is employed on the
-/// date of the order; the action is a posted action of the employee in force on that date.
+/// The invariants of the removal (`module_sdk_ledger::typed::DocInvariants`): the employee is
+/// employed on the date of the order; the action is a posted action of the employee in force on
+/// that date.
 impl DocInvariants for DisciplinaryRemoval {
     type Reading = DocDraft<DisciplinaryRemoval>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -138,11 +141,11 @@ impl DocInvariants for DisciplinaryRemoval {
                     fmt_date(s.date)
                 ))),
                 Some(s) if !s.active_on(date) => errors.push(f.action.error(match &s.removed {
-                    Some((_, n, d)) => format!(
+                    Some(removal) => format!(
                         "Стягнення {} уже знято наказом {} від {}",
                         s.number,
-                        n,
-                        fmt_date(*d)
+                        removal.number,
+                        fmt_date(removal.date)
                     ),
                     None => format!(
                         "Строк дії стягнення {} минув {} (ч. 1 ст. 151 КЗпП): знімати нічого",
@@ -153,6 +156,7 @@ impl DocInvariants for DisciplinaryRemoval {
                 Some(_) => {}
             }
         }
+
         Ok(())
     }
 }
@@ -163,15 +167,14 @@ impl FromBasis<DisciplinaryAction> for DisciplinaryRemoval {
     fn from_basis(
         basis: &DocDraft<DisciplinaryAction>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = DisciplinaryRemovalHeader::F;
         if let Some(e) = basis.header.employee {
             doc.header.write(f.employee, e);
         }
-        doc.header
-            .write(f.action, engine::typed::Link::new(basis.doc.id));
+        doc.header.write(f.action, Link::new(basis.doc.id));
         Ok(taken.whole())
     }
 }

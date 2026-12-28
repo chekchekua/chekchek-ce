@@ -9,8 +9,8 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::documents::codes::{SALES_ADJUSTMENT, SALES_INVOICE};
@@ -21,7 +21,9 @@ use crate::documents::sales_adjustment::model::SalesAdjustmentHeader;
 pub const TYPES: &[&str] = &[SALES_ADJUSTMENT];
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(TYPES, build));
+    m.contribute::<module_sdk_ledger::print::samples::Samples>(
+        module_sdk_ledger::print::samples::sample(TYPES, build),
+    );
 }
 
 /// The parameters of `doc.new` «на підставі» a document.
@@ -80,12 +82,16 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
     .ok_or_else(|| Error::internal("зразок коригування: у реалізації немає ціни товару"))?;
-    let lowered = (price * Decimal::new(9, 1)).round_dp_with_strategy(2, kernel::ROUNDING);
+    let lowered =
+        (price * Decimal::new(9, 1)).round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING);
     doc["tables"][GOODS][0]["price"] = json!(lowered.to_string());
     if let Some(header) = doc["header"].as_object_mut() {
         header.write(
             SalesAdjustmentHeader::F.basis,
-            format!("Додаткова угода № 3 від {}", kernel::format_date_ua(date)),
+            format!(
+                "Додаткова угода № 3 від {}",
+                module_sdk_ledger::kernel::format_date_ua(date)
+            ),
         );
     }
     let save = SaveAndPost { doc, post: true };

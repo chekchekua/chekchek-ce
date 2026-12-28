@@ -1,12 +1,13 @@
 //! The register of the module that the supplier's tax invoice moves (`Cap::TaxInvoice(Supplier)`):
 //! the compensating liabilities of п. 199.1 ПКУ of a purchase of assets join their tax cost through
-//! the port of the module (`engine::ports::AssetTaxCost`, [`crate::ports::TaxCostPort`]). The module
-//! of the register grants it to every type with the capability
-//! (`engine.movement_register_granted`), as [`super::disposal_docs`] does for a disposal.
+//! the port of the module (`module_sdk_ledger::ports::AssetTaxCost`,
+//! [`crate::ports::TaxCostPort`]). The module of the register grants it to every type with the
+//! capability (`engine.movement_register_granted`), as [`super::disposal_docs`] does for a
+//! disposal.
 
-use engine::caps::refs;
-use engine::extension::{Extension, RegisterKey};
-use engine::typed::{ByCap, NoFields, NoTables};
+use module_sdk_ledger::caps::refs;
+use module_sdk_ledger::extension::{Extension, RegisterKey};
+use module_sdk_ledger::typed::{ByCap, NoFields, NoTables};
 
 use crate::registers::TaxRecord;
 

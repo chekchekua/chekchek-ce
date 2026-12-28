@@ -16,7 +16,7 @@ import '../../../core/ui/catalog_columns.dart';
 import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import 'catalog_list_source.dart';
 import '../../../core/ui/actions/push_page.dart';
 

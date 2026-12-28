@@ -11,18 +11,19 @@
 //! in memory (recalc, posting, print, matrix) and never written into the document.
 
 use crate::hr::model::work_rate::WorkRate;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDate;
-use engine::document::fill::{self, FilledTable, Generated, RowKey};
-use engine::prelude::*;
+use module_sdk_ledger::document::{
+    fill,
+    fill::{FilledTable, Generated, RowKey},
+};
+use module_sdk_ledger::prelude::*;
 
-use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
-use engine::typed::{Code, Link, Ref, RegisterRecord, TypedRow};
-use kernel::OnDate;
-use kernel::{Hours, WorkingDays};
-use rust_decimal_macros::dec;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::{Hours, WorkingDays};
+use module_sdk_ledger::typed::{Code, Link, Ref, RegisterRecord, TypedRow};
 
 use crate::domain::count::Tally;
 use crate::domain::text::fmt_date;
@@ -90,7 +91,7 @@ impl Cell {
     }
 
     /// The generated row of the cell (by the schedule or from its document).
-    fn generated(&self) -> Generated {
+    pub(super) fn generated(&self) -> Generated {
         let rule = if self.source.is_some() {
             DOCUMENT_RULE
         } else {
@@ -103,20 +104,37 @@ impl Cell {
         )
     }
 
-    fn add_on(&self) -> bool {
+    pub(super) fn add_on(&self) -> bool {
         time_code::by_letter(&self.code).is_some_and(|c| c.add_on)
+    }
+
+    /// The hours of an absence that takes a part of a day worked («НЗ 4» next to «Р 4»): the day
+    /// counts as worked, the absence by its hours. `worked` has the days with hours of work
+    /// ([`days_worked`]): the hours of an absence on another day are of a whole day, and so are
+    /// those of «ІН».
+    pub(super) fn part_absence(&self, worked: &BTreeSet<(Id, NaiveDate)>) -> Option<Hours> {
+        let absence = time_code::bucket_of(&self.code).is_none_or(|b| b == TimeBucket::Absence);
+        self.hours.filter(|h| {
+            absence
+                && self.code != "ІН"
+                && h.is_positive()
+                && worked.contains(&(self.employee, self.date))
+        })
     }
 }
 
-/// The employee `id` of a timesheet: `None` if there is no such card (a row of the document names a
-/// deleted or unknown employee; the fill and its summary report it). A malformed card or a database
-/// failure is an error, never a silent skip.
-pub(crate) fn employee_opt(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Option<Employee>> {
-    match Employee::load(ctx, id) {
-        Ok(e) => Ok(Some(e)),
-        Err(Error::NotFound { .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
+/// The days of each employee with hours of work (Р, РС, РВ).
+fn days_worked<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> BTreeSet<(Id, NaiveDate)> {
+    cells
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                time_code::bucket_of(&c.code),
+                Some(TimeBucket::Worked | TimeBucket::Weekend)
+            ) && c.hours.is_some_and(|h| h.is_positive())
+        })
+        .map(|c| (c.employee, c.date))
+        .collect()
 }
 
 /// Whether the document is a v2 timesheet (has cells).
@@ -150,29 +168,33 @@ pub fn read_cells(doc: &Document) -> Result<Vec<Cell>> {
 }
 
 /// A cell's code, trimmed (empty if there is none).
-fn code_of(r: &Row) -> Result<String> {
+pub(super) fn code_of(r: &Row) -> Result<String> {
     Ok(r.read(TimesheetCell::F.code)?
         .map(|c| c.code().trim().to_string())
-        // saturate: a blank code is none (empty), as the form shows it
+        // saturate: a cell of hours without a code; the check of the document asks for one
         .unwrap_or_default())
 }
 
 /// A cell's source document (the field «Документ-джерело»); a malformed id is an error on the
 /// field.
-fn source_of(r: &Row) -> Result<Option<Id>> {
+pub(super) fn source_of(r: &Row) -> Result<Option<Id>> {
     Ok(r.read(TimesheetCell::F.source)?.map(|l| l.id()))
 }
 
 /// Whether the timesheet records only the deviations. A blank mode means the full record; a damaged
 /// value is an error on the field.
-fn deviations_only(doc: &Document) -> Result<bool> {
+pub(super) fn deviations_only(doc: &Document) -> Result<bool> {
     Ok(doc.header.read(TimesheetHeader::F.mode)? == Some(TimesheetMode::Deviations))
 }
 
 /// The organization's employees employed for at least one day of month `p`, including civil-law
 /// contractors: their absences produce no cells, but a timesheet may name them. Reads the cards by
 /// a bounded page and the terms by the key of the register.
-fn staff_of_month(ctx: &dyn engine::BoundedReads, org: &Id, p: Period) -> Result<Vec<Id>> {
+fn staff_of_month(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    p: Period,
+) -> Result<Vec<Id>> {
     let mut out = Vec::new();
     for emp in Employee::list(ctx, org)? {
         let tl = Timeline::load(ctx, org, &emp)?;
@@ -201,7 +223,10 @@ impl RatedDay {
         // The schedule says whether the day has such hours; the rate only scales them.
         let at_rate = |x: Hours| {
             x.is_positive().then(|| {
-                Hours::new((x.value() * rate.value()).round_dp_with_strategy(2, kernel::ROUNDING))
+                Hours::new(
+                    (x.value() * rate.value())
+                        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING),
+                )
             })
         };
         RatedDay {
@@ -223,7 +248,7 @@ impl RatedDay {
 /// (РС for a part-time rate) with hours × rate, plus РН / ВЧ of a shift. Hours from posted «Робота
 /// понад норму» documents become НУ / РН / РВ with that document as the source.
 pub struct Planner<'a> {
-    ctx: &'a dyn engine::BoundedReads,
+    ctx: &'a dyn module_sdk_ledger::BoundedReads,
     org: Id,
     cal: Calendar,
     schedules: Schedules,
@@ -235,7 +260,7 @@ pub struct Planner<'a> {
 impl<'a> Planner<'a> {
     /// Loads the plan for month `p`: the documents of the employees employed in it, found through
     /// the index of parties, so the read is bounded by the staff of the month.
-    pub fn load(ctx: &'a dyn engine::BoundedReads, org: &Id, p: Period) -> Result<Self> {
+    pub fn load(ctx: &'a dyn module_sdk_ledger::BoundedReads, org: &Id, p: Period) -> Result<Self> {
         let staff = staff_of_month(ctx, org, p)?;
         let absences = Absences::load_of(ctx, org, &staff, None)?;
         let mut absence_codes = HashMap::new();
@@ -290,6 +315,13 @@ impl<'a> Planner<'a> {
         Ok(out)
     }
 
+    /// The norm of the employee's day: the scheduled hours × the rate of the terms; none on a day
+    /// off and outside the employment.
+    pub fn day_hours(&self, emp: &Employee, tl: &Timeline, d: NaiveDate) -> Option<Hours> {
+        let terms = tl.terms_on(d).map(OnDate::into_value)?;
+        RatedDay::of(self.schedules.day(&self.cal, emp, tl, d), terms.rate).hours
+    }
+
     /// Planned cells of one employee and day.
     pub fn day(&self, emp: &Employee, tl: &Timeline, d: NaiveDate) -> Vec<Cell> {
         let Some(terms) = tl.terms_on(d).map(OnDate::into_value) else {
@@ -297,7 +329,7 @@ impl<'a> Planner<'a> {
         };
         let mut out = Vec::new();
         if let Some(a) = self.absences.of(&emp.id).find(|a| a.from <= d && d <= a.to) {
-            // saturate: text for the user: a missing value shows as empty text
+            // saturate: an absence without a code of its own is «інші причини» of the form П-5
             let code = self.absence_codes.get(&a.doc).copied().unwrap_or("І");
             let mut c = Cell::new(emp.id, d, code, None);
             c.source = Some(a.doc);
@@ -336,6 +368,18 @@ impl<'a> Planner<'a> {
         out
     }
 
+    /// The scheduled hours of an employee on a day at the rate of their terms, whatever the absence:
+    /// those of a business trip. Zero on a day off and outside the employment.
+    pub fn rated_hours(&self, emp: &Employee, tl: &Timeline, d: NaiveDate) -> Hours {
+        let Some(terms) = tl.terms_on(d).map(OnDate::into_value) else {
+            return Hours::ZERO;
+        };
+        match RatedDay::of(self.schedules.day(&self.cal, emp, tl, d), terms.rate).hours {
+            Some(hours) => hours,
+            None => Hours::ZERO,
+        }
+    }
+
     /// Planned cells of a month.
     pub fn month(&self, p: Period, emps: &[(Employee, Timeline)]) -> Vec<Cell> {
         let mut out = Vec::new();
@@ -361,7 +405,10 @@ impl<'a> Planner<'a> {
 
 /// The cells the timesheet stands for: the entered cells, plus, in `deviations` mode, the planned
 /// cells for the other (employee, day) pairs of the document's employees.
-pub fn effective_cells(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Cell>> {
+pub fn effective_cells(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Cell>> {
     let cells = read_cells(doc)?;
     if !deviations_only(doc)? {
         return Ok(cells);
@@ -383,7 +430,7 @@ pub fn effective_cells(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
     for id in emps {
         // No such card, so no cells (the document check names the row). Any other read failure is
         // an error of the recalculation, not a silent skip.
-        let Some(emp) = employee_opt(ctx, &id)? else {
+        let Some(emp) = Employee::load_opt(ctx, &id)? else {
             continue;
         };
         let tl = Timeline::load(ctx, &doc.org, &emp)?;
@@ -407,7 +454,9 @@ pub struct Totals {
     pub weekend: Hours,
     /// Days by absence code (vacations and other absences), in the order of П-5.
     pub absences: BTreeMap<String, u32>,
-    /// Hours of absence codes (ІН with hours).
+    /// Hours by the code of an absence that takes a part of a day ([`Cell::part_absence`]).
+    pub part_absences: BTreeMap<String, Hours>,
+    /// Hours of absence codes (ІН with hours, a part of a day).
     pub absence_hours: Hours,
 }
 
@@ -417,12 +466,16 @@ impl Totals {
         v.sort_by_key(|(c, _)| {
             time_code::by_letter(c)
                 .map(|d| d.digit.to_string())
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
+                // saturate: a letter outside the classifier goes after its digital codes
                 .unwrap_or_else(|| "99".into())
         });
         v.into_iter()
             .map(|(c, n)| format!("{c} {n}"))
+            .chain(
+                self.part_absences
+                    .iter()
+                    .map(|(c, h)| format!("{c} {} год", h.value().normalize())),
+            )
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -437,10 +490,10 @@ pub fn totals(cells: &[&Cell]) -> Totals {
     let mut t = Totals::default();
     let mut worked: BTreeSet<NaiveDate> = BTreeSet::new();
     let mut absent: BTreeMap<String, BTreeSet<NaiveDate>> = BTreeMap::new();
+    let with_hours = days_worked(cells.iter().copied());
     // The bucket of the code decides: ВД counts as a day of «Неявки».
     for c in cells {
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
+        // saturate: a cell of an absence has no hours
         let h = c.hours.unwrap_or_default();
         match time_code::bucket_of(&c.code) {
             Some(TimeBucket::Worked) => {
@@ -457,8 +510,13 @@ pub fn totals(cells: &[&Cell]) -> Totals {
             Some(TimeBucket::Extra(ExtraHours::Overtime)) => t.overtime += h,
             // A custom code from the catalog counts with the other absences.
             Some(TimeBucket::Away | TimeBucket::Vacation | TimeBucket::Absence) | None => {
-                absent.entry(c.code.clone()).or_default().insert(c.date);
                 t.absence_hours += h;
+                match c.part_absence(&with_hours) {
+                    Some(part) => *t.part_absences.entry(c.code.clone()).or_default() += part,
+                    None => {
+                        absent.entry(c.code.clone()).or_default().insert(c.date);
+                    }
+                }
             }
         }
     }
@@ -516,9 +574,9 @@ impl Planner<'_> {
 /// ([`totals`], as in the rows and `hr.timeSheetGrid.get`), and the days of the month with
 /// [`Planner::day_info`]. `None` if there is no month.
 pub fn matrix_info(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-) -> Result<Option<engine::meta::MatrixInfo>> {
+) -> Result<Option<module_sdk_ledger::meta::MatrixInfo>> {
     let Some(p) = doc.header.read(TimesheetHeader::F.period)? else {
         return Ok(None);
     };
@@ -527,7 +585,7 @@ pub fn matrix_info(
     let mut row_info = Vec::new();
     for id in super::staff::employees(doc)? {
         // No such card, so no row, as in the grid (the document check names it).
-        let Some(emp) = employee_opt(ctx, &id)? else {
+        let Some(emp) = Employee::load_opt(ctx, &id)? else {
             continue;
         };
         let mine: Vec<&Cell> = cells.iter().filter(|c| c.employee == id).collect();
@@ -554,12 +612,18 @@ pub fn matrix_info(
             r
         })
         .collect();
-    Ok(Some(engine::meta::MatrixInfo { row_info, col_info }))
+    Ok(Some(module_sdk_ledger::meta::MatrixInfo {
+        row_info,
+        col_info,
+    }))
 }
 
 /// The hours written to a row: to 0,01 hour, without trailing zeros.
 pub fn hours_of(d: Decimal) -> Hours {
-    Hours::new(d.round_dp_with_strategy(2, kernel::ROUNDING).normalize())
+    Hours::new(
+        d.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
+            .normalize(),
+    )
 }
 
 /// The cells that «Заповнити» fills and the core merges. A cell is keyed by employee and day, so a
@@ -600,37 +664,40 @@ const DOCUMENT_RULE: &str = "hr.timesheet.document";
 const ROW_RULE: &str = "hr.timesheet.row";
 
 /// A derived row of «Працівники» of the employee `id` (not «Додано вручну»).
-fn derived_row(r: Row, id: Id) -> Row {
+pub(super) fn derived_row(r: Row, id: Id) -> Row {
     fill::derived(r, RowKey::of([id]), ROW_RULE)
 }
 
 /// What the accountant entered in a row of «Працівники»: the recalculation and «Заповнити» keep
 /// it.
 #[derive(Debug, Clone)]
-struct EnteredRow {
-    employee: Id,
+pub(super) struct EnteredRow {
+    pub(super) employee: Id,
     /// The flag «Додано вручну» is set, or the row has no origin — the accountant chose its
     /// employee.
-    manual: bool,
+    pub(super) manual: bool,
     /// The reason of absences.
     note: Option<String>,
     /// The decision about the salary paid for idle days.
     idle_overpayment: Option<OverpaymentDecision>,
+    /// The order that keeps the full pay for them.
+    idle_overpayment_order: Option<String>,
 }
 
 impl EnteredRow {
     /// The row of an employee the accountant entered nothing in.
-    fn of(employee: Id) -> Self {
+    pub(super) fn of(employee: Id) -> Self {
         EnteredRow {
             employee,
             manual: false,
             note: None,
             idle_overpayment: None,
+            idle_overpayment_order: None,
         }
     }
 
     /// A fresh row of the employee with what the accountant entered.
-    fn to_row(&self) -> Row {
+    pub(super) fn to_row(&self) -> Row {
         let f = TimesheetRow::F;
         let mut r = Row::new();
         r.write(f.employee, Ref::new(self.employee));
@@ -639,13 +706,19 @@ impl EnteredRow {
         }
         r.write_opt(f.note, self.note.clone().filter(|n| !n.is_empty()));
         r.write_opt(f.idle_overpayment, self.idle_overpayment);
+        r.write_opt(
+            f.idle_overpayment_order,
+            self.idle_overpayment_order
+                .clone()
+                .filter(|o| !o.is_empty()),
+        );
         r
     }
 }
 
 /// The rows of «Працівники» of the document ([`EnteredRow`]); a row without an employee is none (a
 /// malformed value is the error of its field).
-fn read_rows(doc: &Document) -> Result<Vec<EnteredRow>> {
+pub(super) fn read_rows(doc: &Document) -> Result<Vec<EnteredRow>> {
     let f = TimesheetRow::F;
     let mut out = Vec::new();
     for r in doc.rows(T_ROWS) {
@@ -657,26 +730,48 @@ fn read_rows(doc: &Document) -> Result<Vec<EnteredRow>> {
             manual: r.read(f.manual)? == Some(true) || ROWS_FILLED.is_entered(r)?,
             note: r.read(f.note)?,
             idle_overpayment: r.read(f.idle_overpayment)?,
+            idle_overpayment_order: r.read(f.idle_overpayment_order)?,
         });
     }
     Ok(out)
 }
 
-/// The codes in the catalog «Види робочого часу»: the organization's own codes besides П-5.
-fn custom_codes(ctx: &dyn engine::PostingReads) -> Result<BTreeSet<String>> {
-    if ctx.app().catalog_meta(TIME_CODE).is_none() {
-        return Ok(BTreeSet::new());
+/// The employees that the cells of a timesheet name, each read once with the terms of employment.
+pub(super) struct StaffCache<'a> {
+    ctx: &'a dyn module_sdk_ledger::BoundedReads,
+    org: Id,
+    read: HashMap<Id, Option<(Employee, Timeline)>>,
+}
+
+impl<'a> StaffCache<'a> {
+    pub(super) fn new(ctx: &'a dyn module_sdk_ledger::BoundedReads, org: Id) -> Self {
+        StaffCache {
+            ctx,
+            org,
+            read: HashMap::new(),
+        }
     }
-    Ok(ctx
-        .catalog_items(TIME_CODE, None)?
-        .into_iter()
-        .map(|i| i.code)
-        .collect())
+
+    /// The employee `id`, `None` if there is no such card. A card or terms that do not read are an
+    /// error, never a missing employee.
+    pub(super) fn of(&mut self, id: &Id) -> Result<Option<&(Employee, Timeline)>> {
+        let found = match self.read.entry(*id) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(match Employee::load_opt(self.ctx, id)? {
+                Some(emp) => {
+                    let tl = Timeline::load(self.ctx, &self.org, &emp)?;
+                    Some((emp, tl))
+                }
+                None => None,
+            }),
+        };
+        Ok(found.as_ref())
+    }
 }
 
 /// How messages name a cell, the same as in every timesheet check: «"Лисенко Андрій Петрович"
 /// 02.03.2022», or just the day if the employee has no card.
-fn cell_label(employee: Option<&str>, date: NaiveDate) -> String {
+pub(super) fn cell_label(employee: Option<&str>, date: NaiveDate) -> String {
     match employee {
         Some(name) => format!("«{name}» {}", fmt_date(date)),
         None => fmt_date(date),
@@ -686,7 +781,7 @@ fn cell_label(employee: Option<&str>, date: NaiveDate) -> String {
 /// Returns a cell's code as the form or the catalog «Види робочого часу» spells it: `code` itself
 /// or in capitals («тн» → «ТН», «др» → «ДР»). `None` if neither has it. Looks the code up instead
 /// of listing the catalog, because the recalculation gets only bounded reads.
-fn known_code(ctx: &dyn engine::BoundedReads, code: &str) -> Result<Option<String>> {
+fn known_code(ctx: &dyn module_sdk_ledger::BoundedReads, code: &str) -> Result<Option<String>> {
     let catalog = ctx.app().catalog_meta(TIME_CODE).is_some();
     for c in [code.to_string(), code.to_uppercase()] {
         if time_code::by_letter(&c).is_some()
@@ -699,7 +794,7 @@ fn known_code(ctx: &dyn engine::BoundedReads, code: &str) -> Result<Option<Strin
 }
 
 /// The error for a code that is in neither П-5 nor the catalog.
-fn unknown_code(label: &str, code: &str) -> String {
+pub(super) fn unknown_code(label: &str, code: &str) -> String {
     format!("{label}: невідомий код «{code}» — оберіть вид часу з довідника «Види робочого часу»")
 }
 
@@ -718,7 +813,7 @@ fn unknown_code(label: &str, code: &str) -> String {
 ///   it is «Змінено вручну»: a day the accountant cleared (Delete in the grid), which «Заповнити»
 ///   leaves empty.
 fn complete_typed_cells(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     planner: &Planner<'_>,
 ) -> Result<()> {
@@ -727,27 +822,15 @@ fn complete_typed_cells(
     let Some(rows) = doc.tables.get_mut(T_CELLS) else {
         return Ok(());
     };
-    let mut emps: HashMap<Id, Option<(Employee, Timeline)>> = HashMap::new();
+    let mut staff = StaffCache::new(ctx, org);
     let mut errors = Vec::new();
     for (i, r) in rows.iter_mut().enumerate() {
         let (Some(employee), Some(date)) = (r.read(f.employee)?, r.read(f.date)?) else {
             continue;
         };
         let employee = employee.id();
-        let entry = match emps.entry(employee) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let found = match employee_opt(ctx, &employee)? {
-                    Some(emp) => {
-                        let tl = Timeline::load(ctx, &org, &emp)?;
-                        Some((emp, tl))
-                    }
-                    None => None,
-                };
-                v.insert(found)
-            }
-        };
-        let rated = entry.as_ref().and_then(|(emp, tl)| {
+        let entry = staff.of(&employee)?;
+        let rated = entry.and_then(|(emp, tl)| {
             let rate = tl.terms_on(date).map(OnDate::into_value)?.rate;
             Some(RatedDay::of(
                 planner.schedules().day(planner.cal(), emp, tl, date),
@@ -755,7 +838,7 @@ fn complete_typed_cells(
             ))
         });
         // The document check names an unknown employee; the message about the cell gives the day.
-        let label = cell_label(entry.as_ref().map(|(e, _)| e.name.as_str()), date);
+        let label = cell_label(entry.map(|(e, _)| e.name.as_str()), date);
         let mut code = code_of(r)?;
         if !code.is_empty() {
             match known_code(ctx, &code)? {
@@ -786,7 +869,7 @@ fn complete_typed_cells(
                     format!("{label}: вкажіть код виду часу або години"),
                 ));
             }
-            (true, Some(_)) => match (&rated, entry.as_ref()) {
+            (true, Some(_)) => match (&rated, entry) {
                 (Some(day), _) => r.write(f.code, Code::new(day.code.to_string())),
                 // No rate on the day: the hours have no code, the cell would be lost.
                 (None, Some(_)) => errors.push(FieldError::new(
@@ -814,7 +897,7 @@ fn complete_typed_cells(
 }
 
 /// Recalculation of a v2 timesheet: `rows` from the cells, the norm of the month.
-pub fn recalc(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn recalc(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let h = TimesheetHeader::F;
     let Some(p) = doc.header.read(h.period)? else {
         return Ok(());
@@ -832,6 +915,7 @@ pub fn recalc(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> 
     doc.header.write(h.norm_hours, hours_of(five.hours.value()));
     let cells = effective_cells(ctx, doc)?;
     let f = TimesheetRow::F;
+
     // The employees of the timesheet: the rows of the document — the ones with cells and the ones
     // added by hand without cells yet — then the employees that have only cells; a row keeps what
     // the accountant entered in it ([`EnteredRow`]).
@@ -856,7 +940,7 @@ pub fn recalc(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> 
         let worked = WorkingDays::new(i64::from(t.worked_days));
         let mut r = entered.to_row();
         write_totals(&mut r, &t);
-        if let Some(emp) = employee_opt(ctx, &id)? {
+        if let Some(emp) = Employee::load_opt(ctx, &id)? {
             let tl = Timeline::load(ctx, &doc.org, &emp)?;
             let n = planner.norm(&emp, &tl, p);
             r.write(f.norm_days, WorkingDays::new(i64::from(n.days)));
@@ -871,504 +955,28 @@ pub fn recalc(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> 
     Ok(())
 }
 
-/// Checks of a v2 timesheet («Перевірки»).
-pub fn validate(
-    ctx: &dyn engine::PostingReads,
-    doc: &Document,
-    errors: &mut Vec<FieldError>,
-) -> Result<()> {
-    let Some(p) = doc.header.read(TimesheetHeader::F.period)? else {
-        return Ok(());
-    };
-    let f = TimesheetCell::F;
-    let planner = Planner::load(ctx, &doc.org, p)?;
-    let custom = custom_codes(ctx)?;
-    let mut emps: HashMap<Id, Option<(Employee, Timeline)>> = HashMap::new();
-    let mut seen: BTreeSet<(Id, NaiveDate, String)> = BTreeSet::new();
-    let cells_raw = doc.rows(T_CELLS);
-    let mut by_day: BTreeMap<(Id, NaiveDate), Vec<(usize, Cell)>> = BTreeMap::new();
-    for (i, r) in cells_raw.iter().enumerate() {
-        let path = |name: &str| format!("{T_CELLS}[{i}].{name}");
-        let (Some(employee), Some(date)) = (r.read(f.employee)?, r.read(f.date)?) else {
-            continue;
-        };
-        let employee = employee.id();
-        let code = code_of(r)?;
-        let hours = r.read(f.hours)?.map(Hours::value);
-        let entry = emps.entry(employee).or_insert_with(|| {
-            Employee::load(ctx, &employee)
-                // saturate: filling a draft leaves out an employee whose card or timeline cannot be
-                // read; the document check reports them at posting
-                .ok()
-                .filter(|e| e.org == Some(doc.org))
-                // saturate: the fill of a draft: what cannot be read is left out; the check of the document reports the employee when it is posted
-                .and_then(|e| Timeline::load(ctx, &doc.org, &e).ok().map(|tl| (e, tl)))
-        });
-        let label = cell_label(entry.as_ref().map(|(e, _)| e.name.as_str()), date);
-        if !p.contains(date) {
-            errors.push(FieldError::new(
-                path(f.date.name()),
-                format!("{label}: день поза місяцем табеля {}", p.label_ua()),
-            ));
-            continue;
-        }
-        let def = time_code::by_letter(&code);
-        if code.is_empty() {
-            continue;
-        }
-        if def.is_none() && !custom.contains(&code) {
-            errors.push(FieldError::new(
-                path(f.code.name()),
-                unknown_code(&label, &code),
-            ));
-            continue;
-        }
-        let Some((_, tl)) = entry.as_ref() else {
-            errors.push(FieldError::new(
-                path(f.employee.name()),
-                format!("{label}: працівника не знайдено в організації"),
-            ));
-            continue;
-        };
-        if !tl.is_employed_on(date) {
-            errors.push(FieldError::new(
-                path(f.employee.name()),
-                format!("{label}: працівник не працює в організації в цей день"),
-            ));
-            continue;
-        }
-        if !seen.insert((employee, date, code.clone())) {
-            errors.push(FieldError::new(
-                path(f.code.name()),
-                format!("{label}: код «{code}» уже є в цьому дні"),
-            ));
-            continue;
-        }
-        let bucket = def.map(|d| d.bucket);
-        match (bucket, hours) {
-            (Some(b), h) if b.is_presence() && h.is_none_or(|h| h <= Decimal::ZERO) => {
-                errors.push(FieldError::new(
-                    path(f.hours.name()),
-                    format!("{label}: для коду «{code}» вкажіть години більше нуля"),
-                ));
-            }
-            // not-a-norm: technical: a day has 24 hours (the upper bound of a day's hours)
-            (_, Some(h)) if h < Decimal::ZERO || h > dec!(24) => {
-                errors.push(FieldError::new(
-                    path(f.hours.name()),
-                    format!("{label}: години — від 0 до 24"),
-                ));
-            }
-            (Some(TimeBucket::Vacation | TimeBucket::Absence), Some(h))
-                if h > Decimal::ZERO && code != "ІН" =>
-            {
-                errors.push(FieldError::new(
-                    path(f.hours.name()),
-                    format!("{label}: для неявки «{code}» години не вказують"),
-                ));
-            }
-            _ => {}
-        }
-        // РВ only on a day off of the calendar (ст. 72 КЗпП); under martial law a public
-        // holiday is a working day (ст. 6 Закону № 2136-IX)
-        if code == "РВ" && planner.cal().is_working_day(date) {
-            errors.push(FieldError::new(
-                path(f.code.name()),
-                format!(
-                    "{label}: робочий день за календарем{}: роботу в цей день позначають кодом «Р», а не «РВ»",
-                    if planner.cal().is_martial(date) && planner.cal().is_public_holiday(date) {
-                        " (святковий день під час воєнного стану робочий, ст. 6 Закону № 2136-IX)"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
-        }
-        by_day.entry((employee, date)).or_default().push((
-            i,
-            Cell {
-                employee,
-                date,
-                code,
-                hours: hours.map(Hours::new),
-                // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-                // shows it
-                manual: r.read(f.manual)?.unwrap_or_default(),
-                source: source_of(r)?,
-            },
-        ));
-    }
-    for ((employee, date), cells) in &by_day {
-        let Some(Some((emp, tl))) = emps.get(employee) else {
-            continue;
-        };
-        let first = cells[0].0;
-        let path = |i: usize, name: &str| format!("{T_CELLS}[{i}].{name}");
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
-        let h = |c: &Cell| c.hours.unwrap_or_default();
-        let presence: Decimal = cells
-            .iter()
-            .filter(|(_, c)| matches!(c.code.as_str(), "Р" | "РС" | "РВ"))
-            .map(|(_, c)| h(c).value())
-            .sum();
-        // not-a-norm: technical: a day has 24 hours (the upper bound of a day's hours)
-        if presence > dec!(24) {
-            errors.push(FieldError::new(
-                path(first, f.hours.name()),
-                format!(
-                    "«{}» {}: годин явки {} — більше 24 за добу",
-                    emp.name,
-                    fmt_date(*date),
-                    presence.normalize()
-                ),
-            ));
-        }
-        let absences: Vec<&(usize, Cell)> = cells
-            .iter()
-            // A custom code from the catalog is an absence.
-            .filter(|(_, c)| time_code::bucket_of(&c.code).is_none_or(TimeBucket::is_absence))
-            .collect();
-        if absences.len() > 1 {
-            errors.push(FieldError::new(
-                path(absences[1].0, f.code.name()),
-                format!(
-                    "«{}» {}: дві неявки в один день ({} і {}) — залиште одну",
-                    emp.name,
-                    fmt_date(*date),
-                    absences[0].1.code,
-                    absences[1].1.code
-                ),
-            ));
-        }
-        if let Some(a) = absences.first()
-            && presence > Decimal::ZERO
-            && !(a.1.code == "ІН" && a.1.hours.is_some())
-        {
-            errors.push(FieldError::new(
-                path(a.0, f.code.name()),
-                format!(
-                    "«{}» {}: неявка «{}» разом з годинами роботи — залиште одне",
-                    emp.name,
-                    fmt_date(*date),
-                    a.1.code
-                ),
-            ));
-        }
-        for (i, c) in cells {
-            if matches!(c.code.as_str(), "РН" | "ВЧ") && h(c) > Hours::new(presence) {
-                errors.push(FieldError::new(
-                    path(*i, f.hours.name()),
-                    format!(
-                        "«{}» {}: годин «{}» ({}) більше, ніж годин роботи ({})",
-                        emp.name,
-                        fmt_date(*date),
-                        c.code,
-                        h(c).value().normalize(),
-                        presence.normalize()
-                    ),
-                ));
-            }
-            if c.code == "НУ" {
-                if presence.is_zero() && !planner.schedules().of(emp, tl, *date).summarized {
-                    errors.push(FieldError::new(
-                        path(*i, f.code.name()),
-                        format!(
-                            "«{}» {}: надурочні години без годин роботи в цей день допустимі лише при підсумованому обліку робочого часу (ст. 61 КЗпП)",
-                            emp.name,
-                            fmt_date(*date)
-                        ),
-                    ));
-                }
-                // Under ст. 106 КЗпП, overtime is paid once: either by the document or by the
-                // timesheet.
-                if c.source.is_none()
-                    && let Some(x) = planner.extra_rows().iter().find(|x| {
-                        x.employee == *employee
-                            && x.date == *date
-                            && x.kind == Some(ExtraKind::Overtime)
-                    })
-                {
-                    errors.push(FieldError::new(
-                        path(*i, f.code.name()),
-                        format!(
-                            // The kind with the number: a number alone named two kinds.
-                            "Надурочні {} уже оформлено документом «Робота понад норму» {} — приберіть рядок або документ (ст. 106 КЗпП: оплата один раз)",
-                            fmt_date(*date),
-                            x.number
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Warnings of a v2 timesheet: an absence that the posted documents do not have (or a working
-/// day during a posted absence).
-pub fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
-    let mut out = Vec::new();
-    let Some(p) = doc.header.read(TimesheetHeader::F.period)? else {
-        return Ok(out);
-    };
-    let f = TimesheetCell::F;
-    let planner = Planner::load(ctx, &doc.org, p)?;
-    let mut tls: HashMap<Id, Option<(Employee, Timeline)>> = HashMap::new();
-    for (i, r) in doc.rows(T_CELLS).iter().enumerate() {
-        let (Some(employee), Some(date)) = (r.read(f.employee)?, r.read(f.date)?) else {
-            continue;
-        };
-        let employee = employee.id();
-        // Takes the code as stored, not trimmed.
-        let code = r
-            .read(f.code)?
-            .map(|c| c.code().to_string())
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
-            .unwrap_or_default();
-        let entry = tls.entry(employee).or_insert_with(|| {
-            Employee::load(ctx, &employee)
-                // saturate: filling a draft leaves out an employee whose card or timeline cannot be
-                // read; the document check reports them at posting
-                .ok()
-                // saturate: the fill of a draft: what cannot be read is left out; the check of the document reports the employee when it is posted
-                .and_then(|e| Timeline::load(ctx, &doc.org, &e).ok().map(|tl| (e, tl)))
-        });
-        let Some((emp, tl)) = entry.as_ref() else {
-            continue;
-        };
-        let planned = planner.day(emp, tl, date);
-        let planned_absence = planned
-            .iter()
-            .find(|c| c.source.is_some() && !c.add_on() && c.hours.is_none());
-        let is_work = time_code::by_letter(&code).is_some_and(|d| d.bucket.is_presence());
-        match planned_absence {
-            Some(a) if is_work => out.push(Notice::on(
-                N::TimesheetCodeDiffersDocument,
-                FieldError::new(
-                    format!("{T_CELLS}[{i}].{}", f.code.name()),
-                    format!(
-                        "«{}» {}: у табелі «{code}», а за проведеним документом — «{}»",
-                        emp.name,
-                        fmt_date(date),
-                        a.code
-                    ),
-                ),
-            )),
-            Some(a) if !is_work && a.code != code => out.push(Notice::on(
-                N::TimesheetCodeDiffersDocument,
-                FieldError::new(
-                    format!("{T_CELLS}[{i}].{}", f.code.name()),
-                    format!(
-                        "«{}» {}: у табелі «{code}», а за проведеним документом — «{}»",
-                        emp.name,
-                        fmt_date(date),
-                        a.code
-                    ),
-                ),
-            )),
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
 /// Movements of a posted v2 timesheet: `hr.worked_time` per cell on its day.
 pub fn post(ctx: &dyn PostingReads, doc: &Document, set: &mut MovementSet) -> Result<()> {
-    for c in effective_cells(ctx, doc)? {
-        // saturate: an optional value that was not entered means none (0 / empty), as the
-        // form shows it
+    let cells = effective_cells(ctx, doc)?;
+    let with_hours = days_worked(&cells);
+    for c in &cells {
+        // saturate: a cell of an absence has no hours
         let hours = c.hours.unwrap_or_default();
         set.movement(
             WorkedTimeMove {
                 employee: Ref::new(c.employee),
                 code: c.code.clone(),
-                days: if c.add_on() { 0 } else { 1 },
+                days: if c.add_on() || c.part_absence(&with_hours).is_some() {
+                    0
+                } else {
+                    1
+                },
                 hours: Qty::new(hours.value()),
             }
             .receipt()
             .at(Moment::new(c.date, doc.seq)),
         );
     }
-    Ok(())
-}
-
-/// `hr.timeSheet.fill`: fills the cells of the month from schedules and documents. With
-/// `keep_manual`, the (employee, day) pairs that have a cell marked `manual` keep their cells.
-///
-/// The employees are those of the schedule of the month and the division, plus those added to the
-/// timesheet by hand (a «Додано вручну» row or «Змінено вручну» cells), whom the fill keeps, with
-/// their cells by the schedule, even outside the division (the summary names them with the reason,
-/// [`super::staff::fill_summary`]). With `only`, just the listed employees are filled (Ins,
-/// «Підбір» of the grid): they get «Додано вручну» rows and the cells by the schedule, and the rest
-/// of the timesheet is kept as it is.
-pub fn fill(
-    ctx: &ReadCtx<'_>,
-    doc: &mut Document,
-    keep_manual: bool,
-    only: Option<&[Id]>,
-) -> Result<()> {
-    let h = TimesheetHeader::F;
-    let p = doc.header.read(h.period)?.ok_or_else(|| {
-        Error::field(
-            format!("doc.header.{}", h.period.name()),
-            format!("Не заповнено поле «{}»", h.period.label()),
-        )
-    })?;
-    let division = doc.header.read(h.division)?.map(|r| r.id());
-    let planner = Planner::load(ctx, &doc.org, p)?;
-    // What the accountant entered in the document rows.
-    let old_rows = read_rows(doc)?;
-    // The fill leaves an employee unplanned only by a rule: no such card, or a civil-law contractor
-    // (the summary names the reason, `staff::fill_summary`). Any other read failure is an error of
-    // the fill, not a silent skip.
-    let load = |id: &Id| -> Result<Option<(Employee, Timeline)>> {
-        let Some(emp) = employee_opt(ctx, id)? else {
-            return Ok(None);
-        };
-        if emp.employment.is_contractor() {
-            return Ok(None);
-        }
-        let tl = Timeline::load(ctx, &doc.org, &emp)?;
-        Ok(Some((emp, tl)))
-    };
-    // Picks whom the fill plans and which of them were added by hand.
-    let (emps, by_hand): (Vec<(Employee, Timeline)>, BTreeSet<Id>) = match only {
-        Some(ids) => {
-            let mut v = Vec::new();
-            for id in ids {
-                if let Some(e) = load(id)? {
-                    v.push(e);
-                }
-            }
-            (v, ids.iter().copied().collect())
-        }
-        None => {
-            let mut by_hand: BTreeSet<Id> = old_rows
-                .iter()
-                .filter(|row| row.manual)
-                .map(|row| row.employee)
-                .collect();
-            if keep_manual {
-                for r in doc.rows(T_CELLS) {
-                    if !CELLS_FILLED.is_entered(r)? {
-                        continue;
-                    }
-                    if let Some(e) = r.read(TimesheetCell::F.employee)? {
-                        by_hand.insert(e.id());
-                    }
-                }
-            }
-            let mut v = planner.employees(p, division)?;
-            for id in &by_hand {
-                if !v.iter().any(|(e, _)| e.id == *id)
-                    && let Some(e) = load(id)?
-                {
-                    v.push(e);
-                }
-            }
-            (v, by_hand)
-        }
-    };
-    let planned: BTreeSet<Id> = emps.iter().map(|(e, _)| e.id).collect();
-    // Without «Зберегти змінені вручну» the typed cells are replaced too.
-    if !keep_manual {
-        for r in doc.rows_mut(T_CELLS) {
-            r.unset(TimesheetCell::F.manual);
-            r.remove(fill::ORIGIN);
-        }
-    }
-    let mut generated: Vec<Cell> = planner.month(p, &emps);
-    if deviations_only(doc)? {
-        // Only the days that differ from the schedule (absences, documents' hours).
-        generated.retain(|c| c.source.is_some());
-    }
-    // Filling only some employees keeps the cells of the others as they are.
-    let of =
-        |r: &Row| -> Result<Option<Id>> { Ok(r.read(TimesheetCell::F.employee)?.map(|e| e.id())) };
-    let others: Vec<Row> = match only {
-        Some(_) => {
-            let (mut mine, mut others) = (Vec::new(), Vec::new());
-            for r in doc.rows(T_CELLS) {
-                if of(r)?.is_some_and(|e| planned.contains(&e)) {
-                    mine.push(r.clone());
-                } else {
-                    others.push(r.clone());
-                }
-            }
-            doc.tables.insert(T_CELLS.into(), mine);
-            others
-        }
-        None => Vec::new(),
-    };
-    fill::merge_into(
-        doc,
-        &CELLS_FILLED,
-        generated.iter().map(Cell::generated).collect(),
-    )?;
-    doc.rows_mut(T_CELLS).extend(others);
-    let mut order: Vec<Id> = Vec::new();
-    if only.is_some() {
-        order.extend(old_rows.iter().map(|row| row.employee));
-    }
-    for (e, _) in &emps {
-        if !order.contains(&e.id) {
-            order.push(e.id);
-        }
-    }
-    // An employee added by hand who works no day of the month keeps the row, with no cells.
-    for id in &by_hand {
-        if !order.contains(id) {
-            order.push(*id);
-        }
-    }
-    // Employees with cells the fill kept (typed by hand) keep their rows too.
-    for r in doc.rows(T_CELLS) {
-        if let Some(e) = of(r)?
-            && !order.contains(&e)
-        {
-            order.push(e);
-        }
-    }
-    let f_cell = TimesheetCell::F;
-    let digit = |r: &Row| -> Result<&'static str> {
-        Ok(time_code::by_letter(&code_of(r)?)
-            .map(|d| d.digit)
-            // saturate: a code with no digit sorts last, after the codes of П-5
-            .unwrap_or("99"))
-    };
-    // By the employee in the order of the rows, the day, the digit of the code.
-    let mut keyed = Vec::new();
-    for r in doc.rows(T_CELLS) {
-        let at = of(r)?
-            .and_then(|e| order.iter().position(|x| *x == e))
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
-            .unwrap_or(usize::MAX);
-        keyed.push(((at, r.read(f_cell.date)?, digit(r)?), r.clone()));
-    }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    *doc.rows_mut(T_CELLS) = keyed.into_iter().map(|(_, r)| r).collect();
-    // The rows of a v2 timesheet are derived: every employee of the timesheet gets one, and those
-    // added by hand keep the flag.
-    let rows = order
-        .iter()
-        .map(|id| {
-            let mut entered = match old_rows.iter().find(|row| row.employee == *id) {
-                Some(row) => row.clone(),
-                None => EnteredRow::of(*id),
-            };
-            entered.manual |= by_hand.contains(id);
-            let r = entered.to_row();
-            if entered.manual {
-                r
-            } else {
-                derived_row(r, *id)
-            }
-        })
-        .collect();
-    doc.tables.insert(T_ROWS.into(), rows);
     Ok(())
 }
 
@@ -1380,6 +988,8 @@ pub struct SheetHours {
     /// Night, overtime and day-off hours not covered by «Робота понад норму» (no source):
     /// `(date, code, hours)`.
     pub extras: Vec<(NaiveDate, String, Decimal)>,
+    /// The days marked «НЗ» (an absence for a reason not known yet), whole or in part.
+    pub unexplained: Vec<NaiveDate>,
     /// The evening hours («ВЧ»), a part of the hours worked on the day: `(date, hours)`.
     pub evening: Vec<(NaiveDate, Hours)>,
     /// Number of the timesheet.
@@ -1391,7 +1001,7 @@ pub struct SheetHours {
 /// timesheets through the index of accounting months, so the read is bounded by organization ×
 /// months.
 pub fn posted_hours_of_months(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Period,
     to: Period,
@@ -1408,7 +1018,7 @@ pub fn posted_hours_of_months(
 
 /// Hours from the v2 timesheets among `docs` (in book order).
 fn sheet_hours_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     docs: &[Document],
 ) -> Result<HashMap<(Id, Period), SheetHours>> {
     let mut out: HashMap<(Id, Period), SheetHours> = HashMap::new();
@@ -1420,8 +1030,7 @@ fn sheet_hours_of(
             let e = out.entry((c.employee, p)).or_default();
             e.number = d.number.clone();
             e.doc = Some(d.id);
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
+            // saturate: a cell of an absence has no hours
             let h = c.hours.unwrap_or_default();
             match c.code.as_str() {
                 "Р" | "РС" => *e.worked_by_date.entry(c.date).or_default() += h.value(),
@@ -1432,6 +1041,7 @@ fn sheet_hours_of(
                     }
                 }
                 "ВЧ" if h.is_positive() => e.evening.push((c.date, h)),
+                "НЗ" => e.unexplained.push(c.date),
                 "РН" | "НУ" if c.source.is_none() => {
                     e.extras.push((c.date, c.code.clone(), h.value()))
                 }

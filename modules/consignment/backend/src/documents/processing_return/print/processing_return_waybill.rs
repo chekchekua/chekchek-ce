@@ -3,9 +3,9 @@
 //! the warehouse, the materials at cost, «Повернув (переробник)» / «Прийняв» (ЦКУ ст. 840 ч. 1;
 //! ст. 9 Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::codes::ProcessingReturn;
 use crate::documents::lines::cost_table;

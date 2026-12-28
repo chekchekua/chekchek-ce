@@ -93,6 +93,83 @@ impl ServerUseCase for Reset {
             Some(s) => s.actor(),
             None => engine::Actor::system().clone(),
         };
+        let demo = Demo::of(&input, ctx)?;
+        let app = ctx.app();
+        let services = ctx.services();
+        let ctx_ref = &*ctx;
+        let backup = services.with_base_exclusive(app, &input.id, |conn| {
+            // Under the same mutex as the reset: check that the caller's session is still open, and
+            // reject or end other users' sessions while nobody can log in.
+            if let Some(s) = &me {
+                services
+                    .auth
+                    .resolve_hash(conn, &input.id, &s.token_hash, false)?;
+            }
+            super::end_others_on(ctx_ref, conn, &input.id, force, "BASE_RESET", true)?;
+            let file = dir.file_of(&input.id)?;
+            let backup = backups::create(&file, dir.layout(), &input.id, &Reason::BeforeReset)
+                .map_err(|e| {
+                    Error::business(format!(
+                        "Резервну копію перед скиданням не створено ({e}); базу не скинуто"
+                    ))
+                })?;
+            let seeding = demo.replace(app, conn, &actor)?;
+            // Write the database identity: the reset re-created `sys_core_base_meta`.
+            super::write_identity(
+                conn,
+                &crate::registry::BaseEntry {
+                    template: demo.template.clone(),
+                    ..entry.clone()
+                },
+            )?;
+            // Whoever reset the database stays logged in (users survive the reset).
+            if let Some(s) = &me {
+                services.auth.write(conn, |tx| tx.reinsert(s))?;
+            }
+            app.write_base_event(
+                conn,
+                &actor,
+                "infobase.reset",
+                "RESET",
+                demo.journal("fromBackup", &backup),
+            )?;
+            // Clients polling the database start over: a new generation (the reset already made
+            // one; this one covers the demo data seeded after it) and «*».
+            app.record_base_replaced(conn, &actor, "RESET")?;
+            Ok((backup, seeding))
+        })?;
+        let (backup, seeding) = backup;
+        dir.update(|r| {
+            if let Some(e) = r.get_mut(&input.id) {
+                e.template = demo.template.clone();
+                e.template_year = demo.year;
+                e.seeding = seeding.clone();
+            }
+            Ok(())
+        })?;
+        dir.record(&super::event(
+            ctx,
+            crate::catalog::journal::Action::BaseReset,
+            &input.id,
+            &entry.name,
+            demo.journal("backup", &backup),
+        ));
+        tracing::info!(base = %input.id, %backup, "базу скинуто");
+        Ok(ResetOutput { backup, seeding })
+    }
+}
+
+/// The checked demo data that replaces the database ([`templates::EMPTY`]: none).
+struct Demo {
+    template: String,
+    available: Vec<templates::Template>,
+    volume: Option<engine::demo::Volume>,
+    through: Option<String>,
+    year: Option<i32>,
+}
+
+impl Demo {
+    fn of(input: &ResetInput, ctx: &mut Ctx<'_>) -> Result<Demo, Error> {
         let template = match input.mode.get() {
             ResetMode::Empty => templates::EMPTY.to_string(),
             ResetMode::Template => input
@@ -117,79 +194,36 @@ impl ServerUseCase for Reset {
             }
             None => templates::resolve(&available, &template, input.year)?,
         };
-        let app = ctx.app();
-        let services = ctx.services();
-        let ctx_ref = &*ctx;
-        let backup = services.with_base_exclusive(app, &input.id, |conn| {
-            // Under the same mutex as the reset: check that the caller's session is still open, and
-            // reject or end other users' sessions while nobody can log in.
-            if let Some(s) = &me {
-                services
-                    .auth
-                    .resolve_hash(conn, &input.id, &s.token_hash, false)?;
-            }
-            super::end_others_on(ctx_ref, conn, &input.id, force, "BASE_RESET", true)?;
-            let file = dir.file_of(&input.id)?;
-            let backup = backups::create(&file, dir.layout(), &input.id, &Reason::BeforeReset)
-                .map_err(|e| {
-                    Error::business(format!(
-                        "Резервну копію перед скиданням не створено ({e}); базу не скинуто"
-                    ))
-                })?;
-            let seeding = match volume {
-                Some(v) => {
-                    reset_volume(app, conn, &actor, &template, v, through.as_deref())?;
-                    templates::seeding_of(app, conn, through.as_deref(), app.today(), false)?
-                }
-                None => {
-                    reset_database(app, conn, &actor, &available, &template, year)?;
-                    None
-                }
-            };
-            // Write the database identity: the reset re-created `sys_core_base_meta`.
-            super::write_identity(
-                conn,
-                &crate::registry::BaseEntry {
-                    template: template.clone(),
-                    ..entry.clone()
-                },
-            )?;
-            // Whoever reset the database stays logged in (users survive the reset).
-            if let Some(s) = &me {
-                services.auth.write(conn, |tx| tx.reinsert(s))?;
-            }
-            app.write_base_event(
-                conn,
-                &actor,
-                "infobase.reset",
-                "RESET",
-                json!({"fromBackup": backup, "template": template, "year": year,
-                       "volume": volume.map(|v| v.code())}),
-            )?;
-            // Clients polling the database start over: a new generation (the reset already made
-            // one; this one covers the demo data seeded after it) and «*».
-            app.record_base_replaced(conn, &actor, "RESET")?;
-            Ok((backup, seeding))
-        })?;
-        let (backup, seeding) = backup;
-        dir.update(|r| {
-            if let Some(e) = r.get_mut(&input.id) {
-                e.template = template.clone();
-                e.template_year = year;
-                e.seeding = seeding.clone();
-            }
-            Ok(())
-        })?;
-        dir.record(&super::event(
-            ctx,
-            crate::catalog::journal::Action::BaseReset,
-            &input.id,
-            &entry.name,
-            json!({"backup": backup, "template": template, "year": year,
-                   "volume": volume.map(|v| v.code())}),
-        ));
-        tracing::info!(base = %input.id, %backup, "базу скинуто");
-        Ok(ResetOutput { backup, seeding })
+        Ok(Demo {
+            template,
+            available,
+            volume,
+            through,
+            year,
+        })
+    }
+
+    /// Replaces the data of the database of `conn`; returns what `infobase.demo.extend` goes on
+    /// with.
+    fn replace(
+        &self,
+        app: &engine::App,
+        conn: &mut rusqlite::Connection,
+        actor: &engine::Actor,
+    ) -> Result<Option<templates::Seeding>, Error> {
+        let through = self.through.as_deref();
+        let Some(volume) = self.volume else {
+            reset_database(app, conn, actor, &self.available, &self.template, self.year)?;
+            return Ok(None);
+        };
+        reset_volume(app, conn, actor, &self.template, volume, through)?;
+        templates::seeding_of(app, conn, through, app.today(), false)
+    }
+
+    /// The details of a journal row, with the name of the copy made before under `key`.
+    fn journal(&self, key: &str, backup: &str) -> serde_json::Value {
+        json!({key: backup, "template": self.template, "year": self.year,
+               "volume": self.volume.map(|v| v.code())})
     }
 }
 

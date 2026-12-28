@@ -1,0 +1,14 @@
+# The zone `mod-demo` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/demo/backend/src/scenario/mod.rs 2
+modules/demo/backend/src/templates/fop3.rs 2
+modules/demo/backend/src/templates/it_diia.rs 3
+modules/demo/backend/src/templates/mod.rs 2
+modules/demo/backend/src/templates/production.rs 3
+modules/demo/backend/src/templates/trade.rs 2
+modules/demo/backend/src/templates/volume/fop3.rs 1
+modules/demo/backend/src/templates/volume/mod.rs 5
+modules/demo/backend/src/templates/volume/production.rs 1
+modules/demo/backend/src/usecases/extend.rs 1
+modules/demo/backend/src/usecases/seed.rs 1

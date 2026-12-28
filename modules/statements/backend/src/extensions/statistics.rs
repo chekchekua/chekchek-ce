@@ -2,11 +2,11 @@
 //! that the form № 1-підприємництво reads ([`crate::queries::survey::attrs`]), at the end of each
 //! card, without behavior.
 
-use engine::assets::card::FixedAsset;
-use engine::core_catalogs::Item;
-use engine::extension::{Extension, Of};
-use engine::kinds::{Contract, Employee, ExpenseItem};
-use engine::typed::NoTables;
+use module_sdk_ledger::assets::card::FixedAsset;
+use module_sdk_ledger::core_catalogs::Item;
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::{Contract, Employee, ExpenseItem};
+use module_sdk_ledger::typed::NoTables;
 
 use crate::queries::survey::attrs::{
     ContractStat, EmployeeStat, ExpenseItemStat, FixedAssetStat, ItemStat,

@@ -1,6 +1,6 @@
-//! The parts of the demo templates that this module writes (`engine::demo`): the personnel orders,
-//! every month's payroll, the salary payments with the withheld taxes left due for the cash module,
-//! and the opening rows of salaries and payroll history.
+//! The parts of the demo templates that this module writes (`module_sdk_ledger::demo`): the
+//! personnel orders, every month's payroll, the salary payments with the withheld taxes left due
+//! for the cash module, and the opening rows of salaries and payroll history.
 //!
 //! The employees are cards of the core catalog `employee` that the template creates (`mod-demo`);
 //! the template leaves their payroll data in the value `staff`: `[{employee, salary, hired, …}]`.
@@ -13,20 +13,25 @@ mod trade;
 mod volume;
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::accounting::catalogs::{Predefined, WarehouseData};
-use engine::accounting::chart::ChartAccount;
-use engine::accounting::docs::AccountLine;
-use engine::accounting::people::EmployeeData;
-use engine::demo::vol::StaffKind;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::{BankAccount, Employee, Tax, Warehouse};
-use engine::people::position::Position;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::accounts::ChartAccount;
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{Predefined, WarehouseData};
+use module_sdk_ledger::core_docs::AccountLine;
+use module_sdk_ledger::demo::vol;
+use module_sdk_ledger::demo::vol::StaffKind;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Days, Exact, Percent, Rounding};
+use module_sdk_ledger::kinds::{BankAccount, Employee, Tax, Warehouse};
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::people::position::Position;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Account, AnyDocRef, Body, DocFields, FieldSet, Kind, Ref, SubcontoValue, TableId, TypedRow,
 };
-use kernel::{Days, Exact, Percent, Rounding};
 use serde::{Deserialize, Serialize};
 
 use crate::hr::documents::common::TermsFields;
@@ -62,13 +67,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     trade::register(m);
     volume::register(m);
     military::register(m);
-    m.demo_card(engine::demo::DemoCard {
-        catalog_type: engine::people::EMPLOYEE,
+    m.demo_card(module_sdk_ledger::demo::DemoCard {
+        catalog_type: module_sdk_ledger::people::EMPLOYEE,
         fill: employee_card,
     });
     // The key under which the sick leave left its claim to the Pension Fund before the hand-over
     // was typed: a session saved back then still passes it to the cash part.
-    m.demo_former_key::<engine::demo::PfuClaim>("payroll.pfu_claim");
+    m.demo_former_key::<module_sdk_ledger::demo::PfuClaim>("payroll.pfu_claim");
     // The last part of the setup: it runs after every template's employees (`mod-demo`, setup
     // 30–50) and every document of the opening balances day, so the order dated that day does not
     // shift any other document in the chronology.
@@ -117,13 +122,15 @@ fn employee_card(demo: &mut Demo<'_, '_>, row: &mut Row) -> Result<()> {
 /// не перевищує шістнадцяти календарних днів»), so the 5th pays the rest of the month; the story
 /// alone (the short example) pays once a month. A 5th that is a day off pays on the working day
 /// before it (ч. 2 ст. 115 КЗпП, `DemoDay::PayDay`, the rule of `payroll::queries::pay_terms`): the
-/// parts date the payment by the same anchor ([`engine::demo::Demo::day_of`]).
-pub(crate) const WAGES_DAY: engine::demo::DemoDay = engine::demo::DemoDay::PayDay(5);
+/// parts date the payment by the same anchor ([`module_sdk_ledger::demo::Demo::day_of`]).
+pub(crate) const WAGES_DAY: module_sdk_ledger::demo::DemoDay =
+    module_sdk_ledger::demo::DemoDay::PayDay(5);
 
 /// The day the previous month's ЄСВ is due when a payout has not paid it along with itself (абз. 1
 /// ч. 8 ст. 9 Закону № 2464-VI: no later than the 20th of the next month): the «ЄСВ до сплати»
 /// parts of the trading year and of the bakery pay it on the 15th (`.on_day`, like [`WAGES_DAY`]).
-pub(crate) const ESV_DAY: engine::demo::DemoDay = engine::demo::DemoDay::Of(15);
+pub(crate) const ESV_DAY: module_sdk_ledger::demo::DemoDay =
+    module_sdk_ledger::demo::DemoDay::Of(15);
 
 /// The templates with employees under labour contracts (`demo_fop3` has none on the staff).
 const STAFFED: [&str; 4] = [
@@ -157,7 +164,7 @@ fn staff_schedule(demo: &mut Demo<'_, '_>) -> Result<()> {
         }
     };
     let one = one_unit();
-    let mut rows: Vec<(Id, Id, StaffUnits, Amount)> = Vec::new();
+    let mut rows: Vec<volume::DemoUnit> = Vec::new();
     for s in staff(demo)? {
         let card = demo.ctx.catalog_item_of(Employee::CODE, &s.employee)?;
         let contractor = card
@@ -173,33 +180,32 @@ fn staff_schedule(demo: &mut Demo<'_, '_>) -> Result<()> {
         else {
             continue;
         };
-        let (division, position) = (division.id(), position.id());
         let salary = s.salary()?;
-        match rows
-            .iter_mut()
-            .find(|(d, p, _, _)| *d == division && *p == position)
-        {
-            Some(row) => row.2 += one,
-            None => rows.push((division, position, one, salary)),
+        match volume::DemoUnit::find(&mut rows, division, position) {
+            Some(row) => row.units += one,
+            None => rows.push(volume::DemoUnit {
+                division,
+                position,
+                units: one,
+                salary,
+            }),
         }
     }
+
     // The volume people on the staff (none with the volume off).
-    for (division, position, units, salary) in volume::schedule_units(demo)? {
-        match rows
-            .iter_mut()
-            .find(|(d, p, _, _)| *d == division && *p == position)
-        {
-            Some(row) => row.2 += units,
-            None => rows.push((division, position, units, salary)),
+    for unit in volume::schedule_units(demo)? {
+        match volume::DemoUnit::find(&mut rows, unit.division, unit.position) {
+            Some(row) => row.units += unit.units,
+            None => rows.push(unit),
         }
     }
     let u = StaffUnitRow::F;
-    let units = rows.into_iter().map(|(division, position, units, salary)| {
+    let units = rows.into_iter().map(|r| {
         Body::new()
-            .set(u.division, Ref::new(division))
-            .set(u.position, Ref::new(position))
-            .set(u.units, units)
-            .set(u.salary, salary)
+            .set(u.division, r.division)
+            .set(u.position, r.position)
+            .set(u.units, r.units)
+            .set(u.salary, r.salary)
     });
     let h = StaffScheduleHeader::F;
     demo.post_new(
@@ -382,7 +388,7 @@ pub(crate) fn vacation_used_before(
     let mut from = hired;
     while from <= on {
         let next = |d: NaiveDate| {
-            kernel::dates::checked_add_years(d, 1)
+            dates::checked_add_years(d, 1)
                 .ok_or_else(|| Error::internal("робочий рік поза календарем"))
         };
         let to = next(from)?;
@@ -404,12 +410,13 @@ pub(crate) fn vacation_used_before(
                 employee,
                 kind: "ANNUAL".to_string(),
                 work_year: from,
-                days: kernel::FractionalDays::from(Days::new(-days)),
+                days: FractionalDays::from(Days::new(-days)),
                 note: Some(note.to_string()),
             });
         }
         from = to;
     }
+
     Ok(rows)
 }
 
@@ -445,13 +452,13 @@ pub(crate) fn hand_over_warehouses(
     let next = on
         .succ_opt()
         .ok_or_else(|| Error::internal("день після звільнення"))?;
-    let mut warehouses: Vec<(Id, String, Row)> = Vec::new();
+    let mut warehouses: Vec<module_sdk_ledger::prelude::CatalogItem> = Vec::new();
     for w in demo.ctx.read().catalog_items(Warehouse::CODE, None)? {
         if w.data
             .read(WarehouseData::F.responsible)?
             .is_some_and(|r| r.id() == leaving)
         {
-            warehouses.push((w.id, w.name, w.data));
+            warehouses.push(w);
         }
     }
     if warehouses.is_empty() {
@@ -459,23 +466,25 @@ pub(crate) fn hand_over_warehouses(
     }
     let storekeeper = demo
         .ctx
-        .catalog_by_code(engine::people::POSITION, STOREKEEPER)?
+        .catalog_by_code(module_sdk_ledger::people::POSITION, STOREKEEPER)?
         .map(|p| p.id);
     let mut preferred: Vec<Id> = demo
-        .vol::<engine::demo::vol::VolStaff>()?
+        .vol::<vol::VolStaff>()?
         .into_iter()
         .filter(|s| Some(s.position) == storekeeper && s.employee != leaving)
         .map(|s| s.employee)
         .collect();
     preferred.extend(demo.find_ref("employee.manager"));
-    let new = engine::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, next)?;
-    for (id, name, mut data) in warehouses {
+    let new =
+        module_sdk_ledger::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, next)?;
+    for mut w in warehouses {
         match new {
-            Some(mvo) => data.write(WarehouseData::F.responsible, mvo),
-            None => data.unset(WarehouseData::F.responsible),
+            Some(mvo) => w.data.write(WarehouseData::F.responsible, mvo),
+            None => w.data.unset(WarehouseData::F.responsible),
         };
-        save_card::<Warehouse>(demo, Some(id), None, &name, &data)?;
+        save_card::<Warehouse>(demo, Some(w.id), None, &w.name, &w.data)?;
     }
+
     Ok(())
 }
 
@@ -490,7 +499,7 @@ const STOREKEEPER: &str = "storekeeper";
 /// The employees of the volume layer (`vol.staff`; none with the volume off).
 pub(crate) fn volume_people(demo: &Demo<'_, '_>) -> Result<Vec<Id>> {
     Ok(demo
-        .vol::<engine::demo::vol::VolStaff>()?
+        .vol::<vol::VolStaff>()?
         .into_iter()
         .map(|s| s.employee)
         .collect())
@@ -683,7 +692,7 @@ pub(crate) fn tax(demo: &Demo<'_, '_>, tax: Predefined<Tax>) -> Result<Ref<Tax>>
 /// subconto.
 pub(crate) fn opening_tax(demo: &Demo<'_, '_>, tax: Predefined<Tax>, cr: Amount) -> Result<Value> {
     let read = demo.ctx.read();
-    let s = engine::core_catalogs::require_tax_settlement(&read, tax.code())?;
+    let s = module_sdk_ledger::core_catalogs::require_tax_settlement(&read, tax.code())?;
     Ok(opening_row(
         Account::parse(s.account(), &read.chart()?)?,
         Some(s.id()),
@@ -768,8 +777,10 @@ pub(crate) fn esv_due(
     ahead: Option<(Period, Amount)>,
     others: Amount,
 ) -> Result<Amount> {
-    let settlement =
-        engine::core_catalogs::require_tax_settlement(&demo.ctx.read(), Tax::ESV.code())?;
+    let settlement = module_sdk_ledger::core_catalogs::require_tax_settlement(
+        &demo.ctx.read(),
+        Tax::ESV.code(),
+    )?;
     let esv = settlement.id();
     let org = demo.org;
     let held = -demo.ctx.read().account_net(
@@ -884,6 +895,7 @@ pub(crate) fn esv_ahead(
         return Ok(None);
     }
     let rates = crate::payroll::model::rates::Rates::on(&demo.ctx.read(), doc.date)?;
+
     // The regime of Дія Сіті of the month, read only with the volume on (the story keeps its
     // readings).
     let diia = if demo.volume().is_on() {
@@ -940,6 +952,7 @@ pub(crate) fn esv_ahead(
     if diia {
         demo.put(DIIA_AHEAD, prepaid)?;
     }
+
     Ok(Some((
         period,
         accrued.percent(rates.esv_rate, Rounding::Kopeck),
@@ -1123,7 +1136,7 @@ pub(crate) fn save_card_of(
         },
     };
     let saved = demo.call("catalog.save", serde_json::to_value(params)?)?;
-    engine::demo::id_of(&saved)
+    module_sdk_ledger::demo::id_of(&saved)
 }
 
 /// The card of a contract with `employee` (`payroll.gph_contract`): `(date, from, to)` are the date
@@ -1152,12 +1165,54 @@ pub(crate) fn contract_data(
     }
     data.write(
         f.expense,
-        engine::analytics::CostAddress::new(
-            acc::ADMINISTRATIVE_EXPENSES.account(),
-            engine::analytics::Analytics::new(),
-        ),
+        CostAddress::new(acc::ADMINISTRATIVE_EXPENSES.account(), Analytics::new()),
     );
     data
+}
+
+/// The params of the preview and of the export of a notice by its document.
+#[derive(Serialize)]
+struct GigNoticeRequest {
+    org: Id,
+    form: &'static str,
+    period: Period,
+    document: Id,
+    /// The texts of the warnings confirmed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    confirmed: Vec<Value>,
+}
+
+impl GigNoticeRequest {
+    fn params(&self) -> Result<Value> {
+        serde_json::to_value(self).map_err(|e| Error::internal(e.to_string()))
+    }
+}
+
+/// The notice of a gig contract to the tax office (Закон № 1667-IX, ч. 1 ст. 23): the form
+/// J3001005 made from the card of the contract whose works start on `from`. A demo base signs the
+/// contracts on the first day of the works, so the warning about the late notice is confirmed.
+pub(crate) fn file_gig_notice(
+    demo: &mut Demo<'_, '_>,
+    contract: Id,
+    from: NaiveDate,
+) -> Result<()> {
+    let mut request = GigNoticeRequest {
+        org: demo.org,
+        form: "J3001005",
+        period: Period::of(from),
+        document: contract,
+        confirmed: Vec::new(),
+    };
+    let preview = demo.call("regforms.preview", request.params()?)?;
+    request.confirmed = preview["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["severity"] == "WARNING")
+        .map(|i| i["message"].clone())
+        .collect();
+    demo.call("regforms.export", request.params()?)?;
+    Ok(())
 }
 
 /// Posts the act of `contract` for the work of `(from, to)`, dated `to`, with one «послуга» service

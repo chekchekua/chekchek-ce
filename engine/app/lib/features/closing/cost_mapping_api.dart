@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/json.dart';
+import '../../core/models/catalog_codes.dart';
 import '../../core/models/meta.dart';
 import '../../core/models/meta_model.dart';
 import '../../core/providers.dart';
@@ -20,9 +21,6 @@ const costMappingListMethod = 'costs.mapping.list';
 /// The catalogs used in a row's key.
 const expenseItemCatalog = 'expense_item';
 const divisionCatalog = 'division';
-
-/// The catalog of the values of an address's analytic types.
-const analyticObjectCatalog = 'analytic_object';
 
 /// The value of a record, «Адреса витрат»: the account and the analytic-type
 /// values keyed by type code

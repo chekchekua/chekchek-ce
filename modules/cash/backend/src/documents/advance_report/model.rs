@@ -2,18 +2,20 @@
 //! trip and its per diem), the expense table [`ExpenseLine`] and the totals
 //! [`AdvanceReportTotals`]. The form metadata is generated from them (the snapshot `meta` pins it).
 
-use engine::analytics::CostAddress;
-use engine::core_catalogs::{ItemData, PURCHASE_CONTRACTS, STOCK_ITEM_KINDS};
-use engine::kinds::{Contract, Counterparty, Currency, Employee, Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
-use kernel::{CurAmount, Days, WorkingDays};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{ItemData, PURCHASE_CONTRACTS, STOCK_ITEM_KINDS};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Days, WorkingDays};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Currency, Employee, Item, Warehouse};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Авансовий звіт».
     pub AdvanceReportKind = "cash.advance_report"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AdvanceReportKind => header = AdvanceReportHeader,
     tables = AdvanceReportTables,
     totals = AdvanceReportTotals
@@ -75,6 +77,13 @@ pub struct AdvanceReportHeader {
     // The main person: the accountable person (Положення НБУ № 148, the advance report).
     #[field(label = "Підзвітна особа", party(role = ACCOUNTABLE_PERSON))]
     pub employee: Ref<Employee>,
+    // НП(С)БО 21 п. 6: the report of currency issued under report is in that currency
+    #[field(
+        label = "Валюта",
+        hint = "Для підзвітної суми, виданої в іноземній валюті: витрати вносять у цій валюті, у гривню їх перераховано за курсом дня видачі, перевитрату — за курсом дати звіту (НП(С)БО 21 п. 5, 6). Порожньо — звіт у гривні",
+        facet = "Розрахунки"
+    )]
+    pub currency: Option<Ref<Currency>>,
     #[field(label = "Призначення авансу (мета відрядження)", ctor = text)]
     pub purpose: Option<String>,
     #[field(label = "Відрядження", default_value(json!(TripKind::Domestic.code())))]
@@ -112,9 +121,9 @@ pub struct AdvanceReportHeader {
     pub per_diem_rate: Option<Amount>,
     #[field(
         label = "Валюта добових",
-        hint = "Для відрядження за кордон; типово — євро",
+        hint = "Для відрядження за кордон; типово — валюта авансу, у звіті у гривні — євро",
         facet = "Розрахунки",
-        derived("cash.perDiemCurrency", &["tripKind"])
+        derived("cash.perDiemCurrency", &["tripKind", "currency"])
     )]
     pub per_diem_currency: Option<Ref<Currency>>,
     #[field(
@@ -125,7 +134,7 @@ pub struct AdvanceReportHeader {
     pub per_diem_rate_cur: Option<CurAmount>,
     #[field(
         label = "Дата курсу НБУ",
-        hint = "Курс для суми добових в обліку; порожньо — дата початку відрядження. Норму 80 євро й перевищення рахують за курсом кожного дня відрядження",
+        hint = "Курс для суми добових в обліку; порожньо — дата початку відрядження; у звіті у валюті авансу не застосовується. Норму 80 євро й перевищення рахують за курсом кожного дня відрядження",
         facet = "Розрахунки"
     )]
     pub per_diem_rate_date: Option<Date>,
@@ -169,7 +178,7 @@ pub struct AdvanceReportHeader {
     /// expenses («Добові» by default) with the types of the organization on the account.
     #[field(
         label = "Рахунок витрат на добові",
-        default_value(engine::meta::address_default("92")),
+        default_value(module_sdk_ledger::meta::address_default("92")),
         meta = super::meta::per_diem_address,
         facet = "Облік"
     )]
@@ -191,7 +200,7 @@ pub struct ExpenseLine {
     /// fill the slots of a stock or settlement account.
     #[field(
         label = "Рахунок витрат",
-        default_value(engine::meta::address_default("92")),
+        default_value(module_sdk_ledger::meta::address_default("92")),
         meta = super::meta::expense_address
     )]
     pub expense: CostAddress,
@@ -213,14 +222,21 @@ pub struct ExpenseLine {
         label = "Постачальник",
         // The party of the row's own deal: the supplier the accountable person paid.
         party(role = SUPPLIER, settles),
-        ctor = engine::core_catalogs::counterparty_ref("contract")
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref("contract")
     )]
     pub counterparty: Option<Ref<Counterparty>>,
     #[field(
         label = "Договір",
-        ctor = engine::core_catalogs::contract_ref("counterparty", PURCHASE_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref("counterparty", PURCHASE_CONTRACTS)
     )]
     pub contract: Option<Ref<Contract>>,
+    #[field(
+        label = "Сума у валюті авансу",
+        hint = "Витрата у валюті, виданій під звіт; суму у гривні програма рахує за курсом дня видачі",
+        currency_of = AdvanceReportHeader::F.currency,
+        visible_when(Condition::field_not_in(AdvanceReportHeader::F.currency, &[""]))
+    )]
+    pub amount_cur: Option<CurAmount>,
     #[field(label = "Сума з ПДВ")]
     pub amount: Amount,
     #[field(label = "ПДВ (податковий кредит)")]
@@ -266,7 +282,8 @@ pub struct AdvanceReportTotals {
     pub excess_per_diem: Option<Amount>,
     #[field(no_meta)]
     pub total: Option<Amount>,
-    /// The accountable person's balance before the report (issued − reported).
+    /// The accountable person's balance before the report (issued − reported), without the exchange
+    /// differences of the former rule that the report reverses.
     #[field(no_meta)]
     pub issued: Option<Amount>,
     /// What the person returns (`issued − total`, not below zero).

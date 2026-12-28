@@ -146,7 +146,9 @@ class DsColors extends ThemeExtension<DsColors> {
   final Color onTooltip;
 
   /// Colours of the series of a chart, in order: general, money,
-  /// purchases, people, taxes, stock.
+  /// purchases, people, taxes, stock. They are the accents of the areas, except
+  /// that the first four are told apart in every pair, by a colour-blind reader
+  /// too: a chart shows no more series than four.
   final List<Color> chartSeries;
 
   /// The AI mark: the fill of the button that calls an assistant and of the

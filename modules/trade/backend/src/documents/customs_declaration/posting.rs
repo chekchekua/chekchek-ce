@@ -3,17 +3,19 @@
 //! movements of `trade.customs_vat` by rate (see the documentation of the type).
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
-use engine::prelude::*;
-use engine::typed::{Account, Currencies, Ref, RegisterRecord, doc_in};
+use module_sdk_ledger::kernel::FxRate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Currencies, Doc, Ref, RegisterRecord, doc_in};
+use module_sdk_ledger::vat::VatRates;
 
 use super::model::{CustomsDeclaration, CustomsDeclarationHeader, CustomsGoodsRow};
 use super::{
     RowValues, basis, customs_account, fx_rate, missing_rate_text, row_amounts, row_vat_rate,
 };
-use crate::documents::common::{GOODS, Side, line_no, load_deal};
+use crate::documents::common::{Deal, GOODS, Side, line_no, load_deal};
 use crate::domain::customs::CustomsAmounts;
-use crate::model::accounts::TradeAccounts;
 use crate::model::items::Resolver;
 use crate::registers::customs_vat::CustomsVatMove;
 
@@ -50,118 +52,189 @@ impl Place {
 
 pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
     let typed = doc_in::<CustomsDeclaration>(doc.clone(), &Currencies::of(ctx))?;
-    // The receipts of the rows: the goods of several of one foreign contract (the invariants).
-    let mut places: BTreeMap<Id, Place> = BTreeMap::new();
-    for (i, row) in typed.tables.goods.iter().enumerate() {
+    let rows = &typed.tables.goods;
+    let posting = Posting::of(ctx, doc, &typed)?;
+    let mut set = MovementSet::new();
+
+    let mut by_rate: BTreeMap<String, CustomsAmounts> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let vat_rate = row_vat_rate(&posting.rates, row.vat_rate)?;
+        let amounts = row_amounts(
+            &posting.rates,
+            RowValues::of_row(row),
+            posting.rate,
+            &vat_rate,
+        )?;
+        posting.goods_cost(&mut set, row, &amounts, line_no(i))?;
+        *by_rate.entry(vat_rate).or_default() += amounts;
+    }
+    if posting.payer {
+        posting.import_vat(&mut set, &by_rate)?;
+    }
+
+    Ok(set)
+}
+
+/// The places of the receipts of the rows: the goods of several of one foreign contract (the
+/// invariants).
+fn places(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    rows: &[CustomsGoodsRow],
+) -> Result<BTreeMap<Id, Place>> {
+    let mut places = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
         let id = row.receipt.id();
-        if let std::collections::btree_map::Entry::Vacant(slot) = places.entry(id) {
+        if let Entry::Vacant(slot) = places.entry(id) {
             let field = format!("{GOODS}[{i}].{}", CustomsGoodsRow::F.receipt.name());
             slot.insert(Place::of(ctx, doc, &id, &field)?);
         }
     }
-    let currency = typed
-        .tables
-        .goods
-        .first()
-        .and_then(|r| places.get(&r.receipt.id()))
-        .map(|p| p.currency.clone())
-        .ok_or_else(|| Error::field(GOODS, "Додайте рядок товарів"))?;
-    // With no rate at all, this is the error of the field «Курс» (the invariants report it first,
-    // with the other errors of the declaration).
-    let rate = fx_rate(ctx, &currency, doc.date)?.ok_or_else(|| {
-        Error::field(
-            CustomsDeclarationHeader::F.rate.name(),
-            missing_rate_text(&currency, doc.date),
-        )
-    })?;
-    let deal = load_deal(
-        ctx,
-        doc,
-        Side::Supplier,
-        CustomsDeclarationHeader::F.counterparty.name(),
-        "contract",
-    )?;
-    let res = Resolver::for_posting(ctx)?;
-    let acc: &TradeAccounts = res.trade();
-    let chart = ctx.chart()?;
-    let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-    let account = customs_account(typed.header.customs_account.as_ref());
-    let number = typed.header.declaration_number.trim().to_string();
-    let parties = [deal.counterparty, deal.contract];
-    let mut set = MovementSet::new();
-    let mut by_rate: BTreeMap<String, CustomsAmounts> = BTreeMap::new();
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-    for (i, row) in typed.tables.goods.iter().enumerate() {
+    Ok(places)
+}
+
+/// The posting of a declaration: what its rows share.
+struct Posting<'a, 'c> {
+    ctx: &'a PostingCtx<'c>,
+    places: BTreeMap<Id, Place>,
+    /// The rate of the currency of the receipts.
+    rate: FxRate,
+    /// The settlements with the customs.
+    deal: Deal,
+    account: Account,
+    res: Resolver,
+    chart: Chart,
+    /// The organization is a VAT payer on the date of the declaration.
+    payer: bool,
+    /// The number of the declaration.
+    number: String,
+    rates: VatRates,
+}
+
+impl<'a, 'c> Posting<'a, 'c> {
+    fn of(
+        ctx: &'a PostingCtx<'c>,
+        doc: &Document,
+        typed: &Doc<CustomsDeclaration>,
+    ) -> Result<Self> {
+        let rows = &typed.tables.goods;
+        let places = places(ctx, doc, rows)?;
+        let currency = rows
+            .first()
+            .and_then(|r| places.get(&r.receipt.id()))
+            .map(|p| p.currency.clone())
+            .ok_or_else(|| Error::field(GOODS, "Додайте рядок товарів"))?;
+        // With no rate at all, this is the error of the field «Курс» (the invariants report it
+        // first, with the other errors of the declaration).
+        let rate = fx_rate(ctx, &currency, doc.date)?.ok_or_else(|| {
+            Error::field(
+                CustomsDeclarationHeader::F.rate.name(),
+                missing_rate_text(&currency, doc.date),
+            )
+        })?;
+        let deal = load_deal(
+            ctx,
+            doc,
+            Side::Supplier,
+            CustomsDeclarationHeader::F.counterparty.name(),
+            "contract",
+        )?;
+        Ok(Posting {
+            ctx,
+            places,
+            rate,
+            deal,
+            account: customs_account(typed.header.customs_account.as_ref()),
+            res: Resolver::for_posting(ctx)?,
+            chart: ctx.chart()?,
+            payer: ctx.is_vat_payer(&doc.org, doc.date)?,
+            number: typed.header.declaration_number.trim().to_string(),
+            rates: VatRates::on(ctx, doc.date)?,
+        })
+    }
+
+    /// The payments of a row that go into the cost of the batch of its receipt: the duty and the
+    /// excise, and for a non-payer the VAT.
+    fn goods_cost(
+        &self,
+        set: &mut MovementSet,
+        row: &CustomsGoodsRow,
+        a: &CustomsAmounts,
+        line: i64,
+    ) -> Result<()> {
         let item = row.item.id();
         let receipt = row.receipt.id();
         let Place {
             warehouse,
             capitalized_at,
             ..
-        } = &places[&receipt];
-        let vat_rate = row_vat_rate(&rates, row.vat_rate)?;
-        let a = row_amounts(&rates, RowValues::of_row(row), rate, &vat_rate)?;
+        } = &self.places[&receipt];
         // The duty joins the cost of the batch on the stock account of the item's kind.
-        let stock = match res.accounts(ctx, &item)?.stock {
-            Some(code) => Account::parse(&code, &chart)?,
-            None => acc.goods_stock.clone(),
+        let stock = match self.res.accounts(self.ctx, &item)?.stock {
+            Some(code) => Account::parse(&code, &self.chart)?,
+            None => self.res.trade().goods_stock.clone(),
         };
-        let to_inventory = |sum: Amount, what: &str| {
-            let e = GlEntry::between(stock.clone(), account.clone(), sum)
-                .dr_by_kind(&chart, [("item", item), ("warehouse", *warehouse)])
-                .cr_subs(parties)
-                .content(format!("{what}, МД {number}"));
-            match capitalized_at {
-                Some(m) => e.at(*m),
-                None => e,
-            }
-        };
-        let mut capitalized = a.duty + a.excise;
-        set.entry(to_inventory(a.duty, "Ввізне мито"));
-        set.entry(to_inventory(
-            a.excise,
-            "Акцизний податок при ввезенні товарів",
-        ));
-        if !payer {
-            set.entry(to_inventory(
+
+        let mut payments = vec![
+            (a.duty, "Ввізне мито"),
+            (a.excise, "Акцизний податок при ввезенні товарів"),
+        ];
+        if !self.payer {
+            payments.push((
                 a.vat,
                 "ПДВ при ввезенні товарів (неплатник ПДВ — у собівартість)",
             ));
-            capitalized += a.vat;
         }
+        for (sum, what) in &payments {
+            let e = GlEntry::between(stock.clone(), self.account.clone(), *sum)
+                .dr_by_kind(&self.chart, [("item", item), ("warehouse", *warehouse)])
+                .cr_subs(self.deal.parties())
+                .content(format!("{what}, МД {}", self.number));
+            set.entry(match capitalized_at {
+                Some(m) => e.at(*m),
+                None => e,
+            });
+        }
+
+        let capitalized: Amount = payments.iter().map(|(sum, _)| *sum).sum();
         if !capitalized.is_zero() {
             let mv = RegMovement::receipt("stock")
                 .dim("warehouse", *warehouse)
                 .dim("item", item)
                 .dim("batch", receipt)
                 .amount("amount", capitalized)
-                .line(line_no(i));
+                .line(line);
             set.movement(match capitalized_at {
                 Some(m) => mv.at(*m),
                 None => mv,
             });
         }
-        let total = by_rate.entry(vat_rate).or_default();
-        total.customs_value += a.customs_value;
-        total.duty += a.duty;
-        total.excise += a.excise;
-        total.base += a.base;
-        total.vat += a.vat;
+        Ok(())
     }
-    if payer {
-        let vat_tax = ctx.require_catalog_by_code("tax", VAT_TAX)?;
-        for (rate_code, a) in &by_rate {
+
+    /// The import VAT of a payer by rate: the tax credit of the declaration.
+    fn import_vat(
+        &self,
+        set: &mut MovementSet,
+        by_rate: &BTreeMap<String, CustomsAmounts>,
+    ) -> Result<()> {
+        let vat_tax = self.ctx.require_catalog_by_code("tax", VAT_TAX)?;
+        for (rate, a) in by_rate {
             set.entry(
-                GlEntry::between(engine::acc::TAXES.account(), account.clone(), a.vat)
-                    .dr_subs([vat_tax.id])
-                    .cr_subs(parties)
-                    .content(format!("ПДВ при ввезенні товарів, МД {number}")),
+                GlEntry::between(
+                    module_sdk_ledger::acc::TAXES.account(),
+                    self.account.clone(),
+                    a.vat,
+                )
+                .dr_subs([vat_tax.id])
+                .cr_subs(self.deal.parties())
+                .content(format!("ПДВ при ввезенні товарів, МД {}", self.number)),
             );
             set.movement(
                 CustomsVatMove {
-                    customs: Ref::new(deal.counterparty),
-                    declaration: number.to_string(),
-                    rate: rate_code.to_string(),
+                    customs: Ref::new(self.deal.counterparty),
+                    declaration: self.number.clone(),
+                    rate: rate.clone(),
                     customs_value: a.customs_value,
                     duty: a.duty,
                     base: a.base,
@@ -170,6 +243,6 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                 .receipt(),
             );
         }
+        Ok(())
     }
-    Ok(set)
 }

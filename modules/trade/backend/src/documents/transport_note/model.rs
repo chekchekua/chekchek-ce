@@ -3,18 +3,18 @@
 //! goods [`TransportGoodsRow`] (графи 1–10 of the form № 1-ТН, Правила № 363 п. 11.6) and the
 //! totals [`TransportNoteTotals`].
 
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::people::person::Person;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, Ref};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Товарно-транспортна накладна».
     pub TransportNote = "trade.transport_note"
 );
-engine::typed_document!(TransportNote => header = TransportNoteHeader, tables = TransportNoteTables, totals = TransportNoteTotals);
+module_sdk_ledger::typed_document!(TransportNote => header = TransportNoteHeader, tables = TransportNoteTables, totals = TransportNoteTotals);
 
 /// The header of «Товарно-транспортна накладна»: the parties of the carriage, the driver, the
 /// vehicle and the trailer with their dimensions, the points of loading and unloading.
@@ -135,7 +135,7 @@ impl TransportNoteTotals {
     pub const LABELS: [(&'static str, &'static str); 4] = [
         ("grossWeightKg", "Маса брутто, кг"),
         ("places", "Кількість місць"),
-        engine::meta::total_labels::TOTAL,
-        engine::meta::total_labels::VAT,
+        module_sdk_ledger::meta::total_labels::TOTAL,
+        module_sdk_ledger::meta::total_labels::VAT,
     ];
 }

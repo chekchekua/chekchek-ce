@@ -180,9 +180,9 @@ abstract final class InkwellTheme {
     onTooltip: _page,
     chartSeries: [
       _accentGeneral,
-      _accentMoney,
+      Color(0xFF0D91B2), // the teal of «гроші», lighter than the blue ink
       _accentPurchases,
-      _accentPeople,
+      Color(0xFF781D59), // the plum of «люди», redder than the blue ink
       _accentTaxes,
       _accentStock,
     ],

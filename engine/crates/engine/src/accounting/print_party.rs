@@ -3,6 +3,12 @@
 //! [`PrintCtx::organization`] / [`PrintCtx::party`] over the catalogs of the accounting core, bank
 //! lookup by the МФО of a Ukrainian IBAN and the tax status line of an organization.
 
+use crate::accounting::catalogs;
+use crate::accounting::tax_profile::history;
+use crate::accounting::vat;
+use crate::core_catalogs::BranchName;
+use crate::kinds::CounterpartyBranch;
+use crate::meta::FieldMeta;
 use chrono::NaiveDate;
 use kernel::Id;
 use serde::{Deserialize, Serialize};
@@ -12,6 +18,7 @@ use crate::accounting::cash::receiving::{account_to_print, receiving_accounts};
 use crate::accounting::catalogs::{
     ContractData, CounterpartyData, CounterpartyKind, CounterpartyTaxSystem, OrganizationData,
 };
+use crate::accounting::people::head::{CardHead, head_position_on};
 use crate::accounting::tax_profile::status::TaxSystem;
 use crate::catalog::CatalogItem;
 use crate::core_catalogs::OrgKind;
@@ -20,9 +27,9 @@ use crate::document::Document;
 use crate::error::Result;
 use crate::fields::{Fields, Row};
 use crate::platform::print::{PrintCtx, PrintLanguage};
-use crate::typed::TypedRow;
-use kernel::SignatoryName;
+use crate::typed::{Ref, TypedRow};
 use kernel::translit;
+use kernel::{PersonName, SignatoryName};
 
 /// Details of a party to a document (organization, counterparty, employee) for print forms (Art. 9
 /// of Law 996-XIV: name, codes, address, bank account).
@@ -54,6 +61,9 @@ pub struct Party {
     /// nonresident; blank if there is no code. Set together with the code ([`Party::identify`]).
     #[serde(default)]
     pub code_caption: String,
+    /// [`Party::code_caption`] on a form in English.
+    #[serde(default)]
+    pub code_caption_en: String,
     /// The caption of the name among the details on a form: «найменування підприємства» for a legal
     /// entity, «прізвище, ім'я, по батькові ФОП» for an entrepreneur, «прізвище, ім'я, по батькові»
     /// for any other natural person, «найменування» for a nonresident; blank for any other party.
@@ -69,6 +79,9 @@ pub struct Party {
     pub tax_status: String,
     pub address: String,
     pub iban: String,
+    /// The account of a nonresident at a bank of a country without IBAN; blank beside an IBAN.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub account_number: String,
     /// Bank of the IBAN (account catalog, else known by the MFO in the IBAN).
     pub bank: String,
     /// МФО (bank code, digits 5–10 of a Ukrainian IBAN).
@@ -80,6 +93,11 @@ pub struct Party {
     pub director: String,
     /// Chief accountant (organizations), full name.
     pub accountant: String,
+    /// The position the head of an organization signs with on the date of the form: that of the
+    /// personnel records («Генеральний директор»), «Фізична особа — підприємець» for an entrepreneur;
+    /// blank when the records do not give it ([`Party::head_position`]).
+    #[serde(default)]
+    pub director_position: String,
     /// Director for signatures, «Власне ім'я ПРІЗВИЩЕ» ([`SignatoryName`]).
     #[serde(default)]
     pub director_name: SignatoryName,
@@ -192,7 +210,7 @@ impl PartyCode {
             PartyCode::None => "",
             PartyCode::Edrpou => "EDRPOU code",
             PartyCode::Rnokpp => "taxpayer ID (RNOKPP)",
-            PartyCode::Registration => "registration number",
+            PartyCode::Registration => "registration No.",
         }
     }
 }
@@ -321,6 +339,7 @@ impl Party {
         self.person = Some(person);
         self.code_label = person.code_of(&code);
         self.code_caption = self.code_label.caption().to_string();
+        self.code_caption_en = self.code_label.caption_en().to_string();
         self.name_caption = person.name_caption().to_string();
         self.code = code;
     }
@@ -356,8 +375,7 @@ pub const DOCUMENT_LANGUAGES: &[(&str, &str)] = &[
 
 /// The field «Мова документів»; `hint` says what a blank value means for this catalog.
 pub fn document_language_field(hint: &str) -> crate::meta::FieldMeta {
-    crate::meta::FieldMeta::enumeration(DOCUMENT_LANGUAGE, "Мова документів", DOCUMENT_LANGUAGES)
-        .hint(hint)
+    FieldMeta::enumeration(DOCUMENT_LANGUAGE, "Мова документів", DOCUMENT_LANGUAGES).hint(hint)
 }
 
 /// The default language of the forms printed for a counterparty under a contract: «Мова документів»
@@ -440,6 +458,16 @@ pub trait PrintPartyExt {
     /// Details of a counterparty (or of an organization or any catalog item by id: the kind comes
     /// from the catalog type).
     fn party(&self, id: &Id, date: NaiveDate) -> Result<Party>;
+
+    /// [`Self::party`] of a deal that the branch `branch` of the counterparty is the party of: the
+    /// name of the company with the branch after a comma, and the number and the address of the
+    /// branch (Порядок № 1307, п. 1, 7). The codes stay those of the company.
+    fn party_with_branch(
+        &self,
+        id: &Id,
+        branch: Option<Ref<CounterpartyBranch>>,
+        date: NaiveDate,
+    ) -> Result<Party>;
 }
 
 impl PrintPartyExt for PrintCtx<'_> {
@@ -475,7 +503,7 @@ impl PrintPartyExt for PrintCtx<'_> {
     }
 
     fn party(&self, id: &Id, date: NaiveDate) -> Result<Party> {
-        let item = self.catalog_item(id)?;
+        let item = self.party_card(id)?;
         match item.catalog_type.as_str() {
             "organization" => self.organization(id, date),
             "counterparty" => counterparty_party(self, &item, date),
@@ -486,6 +514,39 @@ impl PrintPartyExt for PrintCtx<'_> {
             }
         }
     }
+
+    fn party_with_branch(
+        &self,
+        id: &Id,
+        branch: Option<Ref<CounterpartyBranch>>,
+        date: NaiveDate,
+    ) -> Result<Party> {
+        let mut p = self.party(id, date)?;
+        if let Some(branch) = branch {
+            let branch = BranchName::of(&self.party_card(&branch.id())?)?;
+            put_branch(&mut p, &branch);
+        }
+        Ok(p)
+    }
+}
+
+/// Names the branch in the details of its company.
+fn put_branch(p: &mut Party, branch: &crate::core_catalogs::BranchName) {
+    p.name = branch.after(&p.name);
+    p.full_name = branch.after(&p.full_name);
+    p.name_en = branch_en(&p.name_en, &branch.name);
+    if p.vat_payer {
+        p.branch.clone_from(&branch.number);
+    }
+    if !branch.address.is_empty() {
+        p.address.clone_from(&branch.address);
+        p.address_en = translit::latin(&branch.address);
+    }
+}
+
+/// The English name of the company with the branch in Latin letters.
+fn branch_en(company: &str, branch: &str) -> String {
+    format!("{company}, {}", translit::latin(branch))
 }
 
 /// Puts the bank details of `acc` on the party: the IBAN, the bank (from the catalog, otherwise
@@ -533,10 +594,9 @@ fn text_of(v: Option<impl std::fmt::Display>) -> String {
 /// An organization's details on a date, without a bank account.
 fn organization_party(ctx: &PrintCtx<'_>, org: &Id, date: NaiveDate) -> Result<Party> {
     let of = OrganizationData::F;
-    let mut item = ctx.catalog_item_of("organization", org)?;
+    let mut item = ctx.party_card(org)?;
     // The tax status on the date of the form (the dated history, else the card).
-    let status =
-        crate::accounting::tax_profile::history::with_status_on(ctx, org, date, &mut item.data)?;
+    let status = history::with_status_on(ctx, org, date, &mut item.data)?;
     let mut card = CardParty::organization(&item.data)?;
     // ІПН платника ПДВ — фізичної особи збігається з РНОКПП (as the card sync of the status
     // document writes it). This sets the detail in print only; the card is not changed.
@@ -577,7 +637,7 @@ fn organization_party(ctx: &PrintCtx<'_>, org: &Id, date: NaiveDate) -> Result<P
         if p.full_name.trim().is_empty() || p.full_name == item.name {
             p.full_name = format!("фізична особа — підприємець {person}");
         }
-        if p.director.trim().is_empty() {
+        if p.director.trim().is_empty() || is_shortened(&p.director, &person) {
             p.director = person.clone();
         }
     }
@@ -608,6 +668,15 @@ fn organization_party(ctx: &PrintCtx<'_>, org: &Id, date: NaiveDate) -> Result<P
     } else {
         p.director_name.to_string()
     };
+    p.director_position = if fop {
+        OrgKind::Fop.label().to_string()
+    } else {
+        let head = CardHead {
+            name: &p.director,
+            rnokpp: &item.data.read_or_default(of.director_rnokpp)?,
+        };
+        head_position_on(ctx, org, &head, date)?
+    };
     p.director_name_en = latin_name(
         item.data.read_or_default(of.director_name_en)?,
         p.director_name.as_str(),
@@ -627,14 +696,32 @@ fn organization_party(ctx: &PrintCtx<'_>, org: &Id, date: NaiveDate) -> Result<P
     Ok(p)
 }
 
-/// A signatory in Latin letters: `explicit` of the card, otherwise the Ukrainian signature name
+/// A signatory in Latin letters: `explicit` of the card, otherwise the Ukrainian signature name `uk`
 /// transliterated (постанова КМУ від 27.01.2010 № 55).
+///
+/// A name in Latin letters is written with the own name first («Oleh Bondarenko»), unlike «Бондаренко
+/// Олег Іванович» of ЄДР. The surname is the last word, unless the first word is the surname of `uk`
+/// or the only one in capitals («BONDARENKO Oleh»).
 fn latin_name(explicit: String, uk: &str) -> SignatoryName {
-    SignatoryName::of(&if explicit.trim().is_empty() {
-        translit::latin(uk)
+    let by_table = SignatoryName::of(&translit::latin(uk));
+    let words: Vec<&str> = explicit.split_whitespace().collect();
+    let [first, .., last] = words.as_slice() else {
+        return match words.first() {
+            Some(word) => SignatoryName::of(word),
+            None => by_table,
+        };
+    };
+    let surname = by_table.as_str().split_whitespace().last();
+    let is_surname = |w: &str| surname.is_some_and(|s| s.eq_ignore_ascii_case(w));
+    let capitals = |w: &str| w.len() > 2 && w.to_uppercase() == w;
+    let surname_first = (is_surname(first) && !is_surname(last))
+        || (capitals(first) && !capitals(last) && !is_surname(last));
+    let (last, own) = if surname_first {
+        (first, &words[1..])
     } else {
-        explicit
-    })
+        (last, &words[..words.len() - 1])
+    };
+    PersonName::new(last, &own.join(" "), "").signatory()
 }
 
 /// A counterparty as printed on `date`: its VAT payer status (and with it the ІПН and the branch)
@@ -646,7 +733,7 @@ fn counterparty_party(
 ) -> Result<Party> {
     let cf = CounterpartyData::F;
     let mut p = base_party(item, CardParty::counterparty(&item.data)?);
-    if !crate::accounting::vat::counterparty_vat_payer_on(&item.data, date)? {
+    if !vat::counterparty_vat_payer_on(&item.data, date)? {
         p.vat_payer = false;
         p.ipn = String::new();
         p.branch = String::new();
@@ -679,34 +766,9 @@ fn counterparty_party(
         .data
         .read(cf.tax_system)?
         .and_then(CounterpartyTaxSystem::single_tax_group);
-    p.tax_status = match group {
-        Some(g) => {
-            if p.vat_payer {
-                format!("платник єдиного податку групи {g}, платник ПДВ")
-            } else {
-                format!("платник єдиного податку групи {g}")
-            }
-        }
-        None if p.vat_payer => "платник ПДВ".into(),
-        None => "не є платником ПДВ".into(),
-    };
-    p.tax_status_en = match group {
-        Some(g) => {
-            if p.vat_payer {
-                format!("single tax payer, group {g}, VAT payer")
-            } else {
-                format!("single tax payer, group {g}")
-            }
-        }
-        // The translation of the Ukrainian line «не є платником ПДВ» of a nonresident: a bilingual
-        // form printed it untranslated (Положення № 88 п. 1.4).
-        None if kind == Some(CounterpartyKind::Nonresident) && !p.vat_payer => {
-            "not a VAT payer in Ukraine".into()
-        }
-        None if p.vat_payer => "VAT payer".into(),
-        None => "not a VAT payer".into(),
-    };
+    (p.tax_status, p.tax_status_en) = tax_status(group, p.vat_payer, kind);
     p.iban = item.data.read_or_default(cf.iban)?;
+    p.account_number = text_of(item.data.read(cf.account_number)?);
     // saturate: an IBAN that is no Ukrainian one has no МФО
     p.mfo = iban_mfo(&p.iban).unwrap_or_default();
     // The bank of the card (a foreign bank has no МФО), else known by the МФО of the IBAN; the
@@ -727,6 +789,61 @@ fn counterparty_party(
             translit::latin_organization(&p.full_name)
         };
     }
+    name_country(ctx, item, &mut p)?;
+    if p.address_en.is_empty() {
+        // A nonresident's address is already foreign; a Ukrainian one is transliterated into Latin
+        // letters.
+        p.address_en = if p.is_nonresident() {
+            p.address.clone()
+        } else {
+            translit::latin(&p.address)
+        };
+    }
+    Ok(p)
+}
+
+/// The tax status line of a counterparty, in Ukrainian and in English.
+fn tax_status(
+    group: Option<u8>,
+    vat_payer: bool,
+    kind: Option<CounterpartyKind>,
+) -> (String, String) {
+    let uk = match group {
+        Some(g) => {
+            if vat_payer {
+                format!("платник єдиного податку групи {g}, платник ПДВ")
+            } else {
+                format!("платник єдиного податку групи {g}")
+            }
+        }
+        None if vat_payer => "платник ПДВ".into(),
+        None => "не є платником ПДВ".into(),
+    };
+    let en = match group {
+        Some(g) => {
+            if vat_payer {
+                format!("single tax payer, group {g}, VAT payer")
+            } else {
+                format!("single tax payer, group {g}")
+            }
+        }
+        // The translation of the Ukrainian line «не є платником ПДВ» of a nonresident: a bilingual
+        // form printed it untranslated (Положення № 88 п. 1.4).
+        None if kind == Some(CounterpartyKind::Nonresident) && !vat_payer => {
+            "not a VAT payer in Ukraine".into()
+        }
+        None if vat_payer => "VAT payer".into(),
+        None => "not a VAT payer".into(),
+    };
+    (uk, en)
+}
+
+/// Names the country of a nonresident whose address does not.
+fn name_country(
+    ctx: &dyn crate::posting::PostingReads,
+    item: &CatalogItem,
+    p: &mut Party,
+) -> Result<()> {
     if p.is_nonresident()
         && let Some(code) = crate::core_catalogs::counterparty_country(&item.data)?
         && let Some(c) = crate::core_catalogs::country_card(ctx, &code)?
@@ -751,16 +868,7 @@ fn counterparty_party(
             p.country_en = c.name_en.clone();
         }
     }
-    if p.address_en.is_empty() {
-        // A nonresident's address is already foreign; a Ukrainian one is transliterated into Latin
-        // letters.
-        p.address_en = if p.is_nonresident() {
-            p.address.clone()
-        } else {
-            translit::latin(&p.address)
-        };
-    }
-    Ok(p)
+    Ok(())
 }
 
 /// The card fields that every party prints, read through the structure of the card (an organization
@@ -826,7 +934,7 @@ fn base_party(item: &CatalogItem, card: CardParty) -> Party {
             String::new()
         },
         // Either an object of parts or an old line (the address is a composite field).
-        address: crate::accounting::catalogs::address_text(&item.data, "address"),
+        address: catalogs::address_text(&item.data, "address"),
         phone: card.phone,
         email: card.email,
         name_en: card.name_en.trim().to_string(),
@@ -915,7 +1023,7 @@ pub fn org_tax_status_en(system: TaxSystem, vat: VatPayer, kind: OrgKind) -> Str
 /// without the «ФОП» prefix and quotes, else the short name.
 fn fop_person_name(item: &CatalogItem) -> Result<String> {
     let clean = |s: &str| {
-        crate::accounting::catalogs::entrepreneur_person(s)
+        catalogs::entrepreneur_person(s)
             .replace(['«', '»', '"'], "")
             .trim()
             .to_string()
@@ -926,6 +1034,16 @@ fn fop_person_name(item: &CatalogItem) -> Result<String> {
     } else {
         full
     })
+}
+
+/// Whether `name` is `full` without its patronymic («Петро КЕЙСЕНКО» of «Кейсенко Петро Іванович»):
+/// a form that prints the initials needs the full one.
+fn is_shortened(name: &str, full: &str) -> bool {
+    let (name, full) = (PersonName::parse_text(name), PersonName::parse_text(full));
+    name.middle.is_empty()
+        && !full.middle.is_empty()
+        && name.last.to_lowercase() == full.last.to_lowercase()
+        && name.first.to_lowercase() == full.first.to_lowercase()
 }
 
 /// A signatory «Власне ім'я ПРІЗВИЩЕ» ([`SignatoryName::of`]), made from `explicit` of the card
@@ -940,6 +1058,27 @@ fn signature_name(explicit: String, full: &str) -> SignatoryName {
 
 #[cfg(test)]
 mod tests {
+    /// «Oleh Bondarenko» of the card is signed «Oleh BONDARENKO», not «Bondarenko OLEH».
+    #[test]
+    fn the_own_name_goes_first_in_latin_letters() {
+        for (typed, signed) in [
+            ("Oleh Bondarenko", "Oleh BONDARENKO"),
+            ("Oleh BONDARENKO", "Oleh BONDARENKO"),
+            ("Bondarenko Oleh", "Oleh BONDARENKO"),
+            ("BONDARENKO Oleg", "Oleg BONDARENKO"),
+            // another spelling than the table gives (a passport of old times)
+            ("Oleg Bondarenco", "Oleg BONDARENCO"),
+            ("Anna Maria Kowal", "Anna Maria KOWAL"),
+            ("", "Oleh BONDARENKO"),
+        ] {
+            assert_eq!(
+                super::latin_name(typed.to_string(), "Олег БОНДАРЕНКО").as_str(),
+                signed,
+                "{typed}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

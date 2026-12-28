@@ -7,82 +7,131 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::gl::{CarriedSide, allocate_table_regulated};
+use module_sdk_ledger::prelude::*;
 
-use crate::domain::calc::Sub;
+use super::cost_objects::ObjectCosts;
 use crate::queries::month_data::{Key23, MonthData};
-use engine::acc;
 
-fn plain(v: &Option<String>) -> Sub {
-    v.as_ref().filter(|s| !s.is_empty()).cloned()
+/// Which credits of 23 a pass splits. The direct costs without a product are split before they reach
+/// the products, so that every product knows whose costs it received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Credits {
+    /// The direct costs without a product (the first allocation of the step).
+    WithoutProduct,
+    /// The costs of the products.
+    OfProducts,
 }
 
-/// The key of a side of 23: (division with the default one, product, article).
-fn key(data: &MonthData, sub: &[Option<String>; 3]) -> Key23 {
-    (data.division(&sub[1]), plain(&sub[2]), plain(&sub[0]))
-}
-
-/// Returns the step's entries with every credit of 23 split by the balance rows of its key
-/// (`MonthData::raw23` and the debits of the step, which go to the key's own division). The credits
-/// of a key and what stays on it at the end of the month are the parts of one table
-/// (`Amount::allocate_table`): each credit keeps its amount, and each row ends with its share of
-/// what stays. A key whose only row has the key's division is left as it is. The entries keep their
-/// order.
-pub(super) fn credit23_by_rows(data: &MonthData, gl: Vec<GlEntry>) -> Result<Vec<GlEntry>> {
-    let is23 = |a: &str| a.starts_with(acc::PRODUCTION.code());
-    let mut credits: BTreeMap<Key23, Vec<usize>> = BTreeMap::new();
+/// The step's entries with every credit of 23 split by the balance rows of its key and the debits of
+/// the step on the key. The credits of a key and what stays on it at the end of the month are the
+/// parts of one table ([`allocate_table_regulated`]): each credit keeps its amount, and each row
+/// ends with its share of what stays. A key whose only row has the key's division is left as it
+/// is. The entries keep their order.
+///
+/// The rows of the works not handed over are passed by ([`ObjectCosts::is_held`]). The cost of
+/// sales takes the cost object of the row it is credited from.
+pub(super) fn credit23_by_rows(
+    data: &MonthData,
+    objects: &ObjectCosts,
+    credits: Credits,
+    gl: Vec<GlEntry>,
+) -> Result<Vec<GlEntry>> {
+    let in_scope = |key: &Key23| key.1.is_some() == matches!(credits, Credits::OfProducts);
+    let mut by_key: BTreeMap<Key23, Vec<usize>> = BTreeMap::new();
     for (i, e) in gl.iter().enumerate() {
-        if is23(&e.cr) {
-            credits.entry(key(data, &e.cr_sub)).or_default().push(i);
+        if acc::PRODUCTION.covers(&e.cr) && !has_side(&e.credit_side()) {
+            let key = data.key23(&e.cr_sub);
+            if in_scope(&key) {
+                by_key.entry(key).or_default().push(i);
+            }
         }
     }
+
     let mut split: Vec<Option<Vec<GlEntry>>> = vec![None; gl.len()];
-    for (k, indices) in credits {
-        let mut rows: BTreeMap<Sub, Amount> = BTreeMap::new();
-        if let Some(raw) = data.ledger.raw23.get(&k) {
-            rows.extend(
-                raw.iter()
-                    .filter(|(_, a)| !a.is_zero())
-                    .map(|(d, a)| (d.clone(), *a)),
-            );
-        }
-        if rows.keys().all(|d| *d == k.0) {
+    for (key, indices) in by_key {
+        let rows = rows_of(data, objects, &key, &gl);
+        if rows.iter().all(|(side, _)| *side == default_row(&key)) {
             continue;
         }
-        for e in gl
-            .iter()
-            .filter(|e| is23(&e.dr) && key(data, &e.dr_sub) == k)
-        {
-            *rows.entry(k.0.clone()).or_default() += e.amount;
-        }
-        let rows: Vec<(Sub, Amount)> = rows.into_iter().collect();
-        let mut parts: Vec<Amount> = indices.iter().map(|&i| gl[i].amount).collect();
-        let credited: Amount = parts.iter().copied().sum();
-        let stays = rows.iter().map(|(_, a)| *a).sum::<Amount>() - credited;
-        parts.push(stays);
-        let nets: Vec<Amount> = rows.iter().map(|(_, a)| *a).collect();
-        let cells =
-            Amount::allocate_table(&parts, &nets).map_err(|e| Error::internal(e.to_string()))?;
-        for (&i, by_row) in indices.iter().zip(cells) {
-            let mut out = Vec::new();
-            for ((division, _), part) in rows.iter().zip(by_row) {
-                if part.is_zero() {
-                    continue;
-                }
-                let mut entry = gl[i].clone();
-                entry.amount = part;
-                entry.cr_sub[1] = division.clone();
-                out.push(entry);
-            }
-            split[i] = Some(out);
+        let parts: Vec<Amount> = indices.iter().map(|&i| gl[i].amount).collect();
+        for (&i, by_row) in indices.iter().zip(cells(parts, &rows)?) {
+            let by_row = rows.iter().zip(by_row).filter(|(_, part)| !part.is_zero());
+            split[i] = Some(
+                by_row
+                    .map(|((side, _), part)| on_row(&gl[i], side, part))
+                    .collect(),
+            );
         }
     }
-    let mut out = Vec::with_capacity(gl.len());
-    for (e, s) in gl.into_iter().zip(split) {
-        match s {
-            Some(parts) => out.extend(parts),
-            None => out.push(e),
+
+    let entries = gl.into_iter().zip(split);
+    Ok(entries
+        .flat_map(|(entry, parts)| parts.unwrap_or_else(|| vec![entry]))
+        .collect())
+}
+
+/// Whether a side has more than its slots: a cost object or a set.
+fn has_side(side: &CarriedSide) -> bool {
+    side.carrier.is_some() || !side.dims().is_empty()
+}
+
+/// The row of a key that needs no split: the key's own division, no cost object, no set.
+fn default_row((division, product, article): &Key23) -> CarriedSide {
+    CarriedSide::plain([article.clone(), division.clone(), product.clone()])
+}
+
+/// The balance rows of a key that its credits take from, in a stable order.
+fn rows_of(
+    data: &MonthData,
+    objects: &ObjectCosts,
+    key: &Key23,
+    gl: &[GlEntry],
+) -> Vec<(CarriedSide, Amount)> {
+    let mut rows: BTreeMap<CarriedSide, Amount> = BTreeMap::new();
+    if let Some(as_read) = data.ledger.raw23.get(key) {
+        let as_read = as_read.iter().filter(|(_, amount)| !amount.is_zero());
+        rows.extend(as_read.map(|(side, amount)| (side.clone(), *amount)));
+    }
+    let transfers = objects.transfers().iter().map(|entry| (entry, true));
+    let of_the_step = gl
+        .iter()
+        .map(|entry| (entry, has_side(&entry.credit_side())));
+    for (entry, names_its_row) in transfers.chain(of_the_step) {
+        if acc::PRODUCTION.covers(&entry.dr) && data.key23(&entry.dr_sub) == *key {
+            *rows.entry(entry.debit_side()).or_default() += entry.amount;
+        }
+        if acc::PRODUCTION.covers(&entry.cr) && names_its_row && data.key23(&entry.cr_sub) == *key {
+            *rows.entry(entry.credit_side()).or_default() -= entry.amount;
         }
     }
-    Ok(out)
+
+    rows.retain(|side, _| !objects.is_held(key, side));
+    rows.into_iter().collect()
+}
+
+/// What each of `credits` takes of each row; what they leave stays on the rows by their shares.
+fn cells(mut credits: Vec<Amount>, rows: &[(CarriedSide, Amount)]) -> Result<Vec<Vec<Amount>>> {
+    let credited: Amount = credits.iter().copied().sum();
+    let balance: Amount = rows.iter().map(|(_, amount)| *amount).sum();
+    credits.push(balance - credited);
+
+    let rows: Vec<(CarriedSide, Amount)> = (rows.iter())
+        .map(|(side, amount)| (side.regulated(), *amount))
+        .collect();
+    allocate_table_regulated(&credits, &rows)
+}
+
+/// The part of an entry credited from a row.
+fn on_row(entry: &GlEntry, row: &CarriedSide, part: Amount) -> GlEntry {
+    let mut entry = entry.clone();
+    entry.amount = part;
+    let to_sales = acc::COST_OF_SERVICES.covers(&entry.dr)
+        || acc::COST_OF_FINISHED_GOODS_SOLD.covers(&entry.dr);
+    if to_sales && has_side(row) {
+        let debit = row.with_sub(entry.dr_sub.clone());
+        entry = entry.dr_carried(&debit);
+    }
+    entry.cr_carried(row)
 }

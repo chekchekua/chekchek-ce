@@ -1,9 +1,9 @@
 //! Notices shown above the report tables of the «Зарплата» area (`ReportResult::notice`): the Дія
 //! Сіті reports (qualified income, the annual report, the limit) and notes on how a report counts.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the reports in the «Зарплата» area.
     pub enum PayrollReportNotice {
         /// How the report counts: the sources, the rounding, what the program does not do (the
@@ -41,9 +41,37 @@ engine::notices! {
             label: "Частку кваліфікованого доходу не визначено",
             kind: NoticeKind::Info,
             condition: "За період немає загального доходу резидента (чистого доходу від \
-                        реалізації, роялті)",
+                        реалізації, роялті), або дохід місяців до початку обліку в програмі \
+                        не внесено чи внесено без виду діяльності",
             norm: NoticeNorm::law("Закон № 1667-IX", "п. 4 ч. 1 ст. 5"),
             fix: Fix::Informational,
+        },
+        /// The income before the start of the books is not entered, or it has no kind of activity:
+        /// the share of the period is not determined.
+        DiiaIncomeBeforeBooks = "payroll.diia_income_before_books" => NoticeSpec {
+            label: "Дохід до початку обліку не розподілено за видами діяльності",
+            kind: NoticeKind::Warning,
+            condition: "Період звіту про частку кваліфікованого доходу охоплює місяці до початку \
+                        обліку в програмі, а їхній дохід не внесено, внесено без виду діяльності \
+                        або внесено однією сумою з місяцями поза періодом звіту",
+            norm: NoticeNorm::law("Закон № 1667-IX", "п. 4 ч. 1 ст. 5"),
+            fix: Fix::document(
+                "pre_start_turnovers",
+                "Внесіть дохід з 1 січня документом «Обороти до початку обліку»: рахунки 70 — за номенклатурою, у картці якої вказано «Дія Сіті: вид діяльності»",
+            ),
+        },
+        /// The annual report: months before the start of the books, whose pay and headcount the
+        /// program does not know.
+        DiiaReportMonthsBeforeBooks = "payroll.diia_report_months_before_books" => NoticeSpec {
+            label: "Місяці звіту про відповідність — до початку обліку",
+            kind: NoticeKind::Warning,
+            condition: "У звітному періоді звіту про відповідність є місяці до початку обліку в \
+                        програмі: середньої винагороди й кількості спеціалістів за них немає",
+            norm: NoticeNorm::law("Закон № 1667-IX", "п. 2, 3 ч. 4 ст. 13"),
+            fix: Fix::method(
+                "payroll.diiaCityCompliance.set",
+                "Установіть ознаки цих місяців вручну на екрані «Дія Сіті: відповідність вимогам» за даними попередньої програми",
+            ),
         },
         /// The annual report: the conditions of п. 2, 3 ч. 1 ст. 5 failed in some months.
         DiiaReportMonthsFailed = "payroll.diia_report_months_failed" => NoticeSpec {

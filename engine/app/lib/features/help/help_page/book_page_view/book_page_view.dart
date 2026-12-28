@@ -13,7 +13,7 @@ import '../../../../core/ui/async_view/async_view.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/error_view/error_view.dart';
 import '../../../../core/ui/page_frame/page_frame.dart';
-import '../../../../shell/routes.dart';
+import '../../../../core/routes.dart';
 import '../../help_book.dart';
 import '../../help_markdown.dart';
 import '../../help_models.dart';

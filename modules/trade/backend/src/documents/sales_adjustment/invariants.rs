@@ -1,16 +1,16 @@
-//! Invariants of «Коригування реалізації» over its structure (`engine::typed::DocInvariants`): the
-//! sale (posted, of the organization, not later), every row against its row of the sale, and the
-//! direction of the change (a price decrease or increase; the quantity of goods changes only
-//! through a return). The pipeline runs them on posting with the generic checks, reporting all
-//! errors together (1001).
+//! Invariants of «Коригування реалізації» over its structure
+//! (`module_sdk_ledger::typed::DocInvariants`): the sale (posted, of the organization, not later),
+//! every row against its row of the sale, and the direction of the change (a price decrease or
+//! increase; the quantity of goods changes only through a return). The pipeline runs them on
+//! posting with the generic checks, reporting all errors together (1001).
 
 use std::collections::BTreeSet;
 
-use engine::format;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, Kind, Ref, TableId, draft_in};
-use engine::vat::VatRate;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Kind, Ref, TableId, draft_in};
+use module_sdk_ledger::vat::VatRate;
 
 use super::lines::line_index;
 use super::model::{
@@ -65,19 +65,6 @@ macro_rules! adjustment_line {
 }
 adjustment_line!(AdjustmentGoodsRowDraft, AdjustmentServiceRowDraft);
 
-/// A number in a row: zero if missing or empty, as `Fields` reads numbers
-/// (`engine::meta::fields::value`).
-fn qty_of(q: Option<Qty>) -> Qty {
-    // saturate: a missing or empty number of a row is zero (the lenient reading)
-    q.unwrap_or(Qty::ZERO)
-}
-
-/// [`qty_of`] of a price.
-fn price_of(p: Option<Price>) -> Price {
-    // saturate: a missing or empty price of a row is zero (the lenient reading)
-    p.unwrap_or(Price::ZERO)
-}
-
 /// The adjustment's sale read as a draft (its rows by table).
 type SaleDraft = DocDraft<SalesInvoice>;
 
@@ -88,7 +75,7 @@ impl DocInvariants for SalesAdjustment {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, t) = (SalesAdjustmentHeader::F, SalesAdjustmentTables::F);
@@ -129,10 +116,11 @@ impl DocInvariants for SalesAdjustment {
                 "Додайте рядки реалізації, ціна яких зменшується",
             ));
         }
-        let sale = sale.map(|s| draft_in::<SalesInvoice>(s, &engine::typed::Currencies::of(ctx)));
+        let sale = sale
+            .map(|s| draft_in::<SalesInvoice>(s, &module_sdk_ledger::typed::Currencies::of(ctx)));
         let rows = Rows {
             mode: doc_vat_mode(ctx, &doc.doc)?,
-            rates: engine::vat::VatRates::on(ctx, doc.doc.date)?,
+            rates: module_sdk_ledger::vat::VatRates::on(ctx, doc.doc.date)?,
             increase: doc.header.kind == Some(AdjustmentKind::Increase),
             sale: sale.as_ref(),
         };
@@ -165,7 +153,7 @@ struct Rows<'a> {
     /// The VAT mode of the adjustment (of its sale).
     mode: VatMode,
     /// VAT rates on the adjustment date.
-    rates: engine::vat::VatRates,
+    rates: module_sdk_ledger::vat::VatRates,
     /// The price is raised (`kind = INCREASE`).
     increase: bool,
     /// The sale, when it is a sale.
@@ -183,133 +171,208 @@ impl Rows<'_> {
         goods: bool,
         errors: &mut Vec<FieldError>,
     ) -> Amount {
-        let f = AdjustmentGoodsRow::F;
-        let label = table.label();
         let mut decrease = Amount::ZERO;
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         for (i, row) in rows.iter().enumerate() {
-            if let (Some(sale), Some(sale_rows)) = (self.sale, sale_rows) {
-                let line = line_index(row.sale_line());
-                match line.and_then(|n| sale_rows.get(n).map(|src| (n, src))) {
-                    None => {
-                        errors.push(table.row_error(
-                            i,
-                            f.item,
-                            format!(
-                                "такого рядка немає на вкладці «{label}» реалізації {}. Створіть коригування на підставі реалізації",
-                                sale.doc.number
-                            ),
-                        ));
-                        continue;
-                    }
-                    Some((n, src)) if src.item() != row.item() => {
-                        errors.push(table.row_error(
-                            i,
-                            f.item,
-                            format!(
-                                "номенклатура відрізняється від рядка {} реалізації {}",
-                                n + 1,
-                                sale.doc.number
-                            ),
-                        ));
-                        continue;
-                    }
-                    Some(_) => {}
-                }
-                if let Some(n) = line
-                    && !seen.insert(n)
-                {
-                    errors.push(table.row_error(
-                        i,
-                        f.item,
-                        format!(
-                            "рядок {} реалізації вже коригується в цьому документі",
-                            n + 1
-                        ),
-                    ));
-                }
+            if let (Some(sale), Some(sale_rows)) = (self.sale, sale_rows)
+                && !of_sale(table, i, row, sale, sale_rows, &mut seen, errors)
+            {
+                continue;
             }
-            let (qty, before_qty) = (qty_of(row.qty()), qty_of(row.qty_before()));
-            let (price, before_price) = (price_of(row.price()), price_of(row.price_before()));
-            if qty.is_negative() {
-                errors.push(table.row_error(i, f.qty, "кількість не може бути від'ємною"));
+
+            let change = Change::of(row);
+            change.check_volume(table, i, goods, errors);
+            if self.increase {
+                change.check_increase(table, i, goods, errors);
+            } else {
+                change.check_decrease(table, i, errors);
             }
-            if price.is_negative() {
-                errors.push(table.row_error(i, f.price, "ціна не може бути від'ємною"));
-            }
-            if goods && qty != before_qty {
-                errors.push(table.row_error(
-                    i,
-                    f.qty,
-                    format!(
-                        "кількість відвантаженого товару цим документом не змінюється ({}). Товар, який покупець повертає, оформіть документом «Повернення товарів від покупця»",
-                        format::qty(before_qty)
-                    ),
-                ));
-            } else if qty > before_qty {
-                errors.push(table.row_error(
-                    i,
-                    f.qty,
-                    format!(
-                        "обсяг послуги після коригування ({}) більший, ніж до нього ({}). Додаткові послуги оформіть новою реалізацією",
-                        format::qty(qty),
-                        format::qty(before_qty)
-                    ),
-                ));
-            }
+
             // Computes the row's own decrease (before − after). Its sign is that of the change
             // `lines::doc_changes` posts: computing the VAT of a rate over the rows moves only
             // kopecks, never against the change of the volume.
             let rate = effective_rate_of(row.rate(), self.mode);
-            let change = compute_line(&self.rates, before_qty, before_price, &rate, self.mode)
-                .total
-                - compute_line(&self.rates, qty, price, &rate, self.mode).total;
+            let total = |qty, price| compute_line(&self.rates, qty, price, &rate, self.mode).total;
+            let lowered =
+                total(change.qty_before, change.price_before) - total(change.qty, change.price);
             if self.increase {
-                if price < before_price {
-                    errors.push(table.row_error(
-                        i,
-                        f.price,
-                        format!(
-                            "нова ціна ({}) нижча за ціну до коригування ({}). Для зменшення ціни оберіть вид «Зменшення ціни (кількості послуг)»",
-                            format::price(price),
-                            format::price(before_price)
-                        ),
-                    ));
-                }
-                if !goods && qty != before_qty {
-                    errors.push(table.row_error(
-                        i,
-                        f.qty,
-                        format!(
-                            "у виді «Збільшення ціни» обсяг послуги не змінюється ({}). Додаткові послуги оформіть новою реалізацією",
-                            format::qty(before_qty)
-                        ),
-                    ));
-                }
-                decrease -= change;
-                continue;
+                decrease -= lowered;
+            } else {
+                decrease += lowered;
             }
-            if price > before_price {
-                errors.push(table.row_error(
-                    i,
-                    f.price,
-                    format!(
-                        "нова ціна ({}) вища за ціну до коригування ({}). Для збільшення ціни оберіть вид «Збільшення ціни»",
-                        format::price(price),
-                        format::price(before_price)
-                    ),
-                ));
-            }
-            decrease += change;
         }
         decrease
+    }
+}
+
+/// Whether row `i` of table `table` adjusts a row of the sale (`sale_rows` are those of the same
+/// table) of the same item; otherwise the error says why. A row of the sale adjusted twice is an
+/// error too, and the row is checked further. `seen` keeps the rows of the sale met.
+fn of_sale<T, R: AdjustmentLine, S: LineDraft>(
+    table: TableId<T, impl Sized>,
+    i: usize,
+    row: &R,
+    sale: &SaleDraft,
+    sale_rows: &[S],
+    seen: &mut BTreeSet<usize>,
+    errors: &mut Vec<FieldError>,
+) -> bool {
+    let item = AdjustmentGoodsRow::F.item;
+    let number = &sale.doc.number;
+    let source = line_index(row.sale_line()).and_then(|n| Some((n, sale_rows.get(n)?)));
+    let Some((n, source)) = source else {
+        errors.push(table.row_error(
+            i,
+            item,
+            format!(
+                "такого рядка немає на вкладці «{}» реалізації {number}. Створіть коригування на підставі реалізації",
+                table.label()
+            ),
+        ));
+        return false;
+    };
+    if source.item() != row.item() {
+        errors.push(table.row_error(
+            i,
+            item,
+            format!(
+                "номенклатура відрізняється від рядка {} реалізації {number}",
+                n + 1
+            ),
+        ));
+        return false;
+    }
+    if !seen.insert(n) {
+        errors.push(table.row_error(
+            i,
+            item,
+            format!(
+                "рядок {} реалізації вже коригується в цьому документі",
+                n + 1
+            ),
+        ));
+    }
+    true
+}
+
+/// The quantity and the price of a row before and after the adjustment. A missing number is zero,
+/// as `Fields` reads numbers (`engine::meta::fields::value`).
+struct Change {
+    qty_before: Qty,
+    qty: Qty,
+    price_before: Price,
+    price: Price,
+}
+
+impl Change {
+    fn of(row: &impl AdjustmentLine) -> Self {
+        Change {
+            // saturate: a missing number of a row is zero (the documentation of the type)
+            qty_before: row.qty_before().unwrap_or(Qty::ZERO),
+            // saturate: as `qty_before`
+            qty: row.qty().unwrap_or(Qty::ZERO),
+            // saturate: as `qty_before`
+            price_before: row.price_before().unwrap_or(Price::ZERO),
+            // saturate: as `qty_before`
+            price: row.price().unwrap_or(Price::ZERO),
+        }
+    }
+
+    /// The errors of the numbers after the adjustment and of a changed quantity: the quantity of
+    /// goods changes only through a return, that of a service only down.
+    fn check_volume<T>(
+        &self,
+        table: TableId<T, impl Sized>,
+        i: usize,
+        goods: bool,
+        errors: &mut Vec<FieldError>,
+    ) {
+        let f = AdjustmentGoodsRow::F;
+        if self.qty.is_negative() {
+            errors.push(table.row_error(i, f.qty, "кількість не може бути від'ємною"));
+        }
+        if self.price.is_negative() {
+            errors.push(table.row_error(i, f.price, "ціна не може бути від'ємною"));
+        }
+        if goods && self.qty != self.qty_before {
+            errors.push(table.row_error(
+                i,
+                f.qty,
+                format!(
+                    "кількість відвантаженого товару цим документом не змінюється ({}). Товар, який покупець повертає, оформіть документом «Повернення товарів від покупця»",
+                    format::qty(self.qty_before)
+                ),
+            ));
+        } else if self.qty > self.qty_before {
+            errors.push(table.row_error(
+                i,
+                f.qty,
+                format!(
+                    "обсяг послуги після коригування ({}) більший, ніж до нього ({}). Додаткові послуги оформіть новою реалізацією",
+                    format::qty(self.qty),
+                    format::qty(self.qty_before)
+                ),
+            ));
+        }
+    }
+
+    /// The errors of an adjustment that raises the price.
+    fn check_increase<T>(
+        &self,
+        table: TableId<T, impl Sized>,
+        i: usize,
+        goods: bool,
+        errors: &mut Vec<FieldError>,
+    ) {
+        let f = AdjustmentGoodsRow::F;
+        if self.price < self.price_before {
+            errors.push(table.row_error(
+                i,
+                f.price,
+                format!(
+                    "нова ціна ({}) нижча за ціну до коригування ({}). Для зменшення ціни оберіть вид «Зменшення ціни (кількості послуг)»",
+                    format::price(self.price),
+                    format::price(self.price_before)
+                ),
+            ));
+        }
+        if !goods && self.qty != self.qty_before {
+            errors.push(table.row_error(
+                i,
+                f.qty,
+                format!(
+                    "у виді «Збільшення ціни» обсяг послуги не змінюється ({}). Додаткові послуги оформіть новою реалізацією",
+                    format::qty(self.qty_before)
+                ),
+            ));
+        }
+    }
+
+    /// The error of an adjustment that lowers the price.
+    fn check_decrease<T>(
+        &self,
+        table: TableId<T, impl Sized>,
+        i: usize,
+        errors: &mut Vec<FieldError>,
+    ) {
+        if self.price > self.price_before {
+            errors.push(table.row_error(
+                i,
+                AdjustmentGoodsRow::F.price,
+                format!(
+                    "нова ціна ({}) вища за ціну до коригування ({}). Для збільшення ціни оберіть вид «Збільшення ціни»",
+                    format::price(self.price),
+                    format::price(self.price_before)
+                ),
+            ));
+        }
     }
 }
 
 /// Checks that the sale is posted, belongs to the same organization and is not later than the
 /// adjustment.
 fn check_sale(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     sale: &Document,
     errors: &mut Vec<FieldError>,

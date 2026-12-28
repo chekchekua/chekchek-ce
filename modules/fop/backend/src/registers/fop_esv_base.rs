@@ -2,9 +2,9 @@
 //! entrepreneur for a month, written by the document «База ЄСВ за себе» (`InfoRegisterDef` for
 //! the report builder).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, InfoRecordValue, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue, RegisterRecord};
 
 /// Periodic register of the chosen ЄСВ base: dims `[period, document]`, value `{base}`.
 pub const ESV_BASE_REGISTER: &str = EsvBaseRecord::CODE;

@@ -1,11 +1,12 @@
 //! «Надходження товарів і послуг»:
-//! * goods Dt 281 Ct 631 (net), VAT Dt 644 Ct 631; services Dt 23/91/92/93 (expense item) Ct 631;
+//! * goods Dt 281 Ct 631 (net), VAT Dt 644 Ct 631; services Dt 23/39/91/92/93 (expense item) Ct 631;
 //! * advance offset Dt 631 Ct 371 on `min(advance issued, total)`;
 //! * `stock` (+, batch = this document), `settlements` (+, supplier), `vat_events` (in, shipment).
 //!
 //! The metadata is in `meta.rs`, the checks in `invariants.rs`, the posting in `posting.rs`, and
 //! the handling of goods received into a shop at sale prices in `shop_receipt.rs`.
 
+mod basis;
 mod invariants;
 mod meta;
 pub mod model;
@@ -16,37 +17,43 @@ pub mod print {
     pub mod goods_receipt;
 }
 
-use engine::analytics::DraftAddress;
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::analytics::DraftAddress;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use super::common::{
-    GOODS, SERVICES, forced_vat_mode_states, non_payer_supplier_warning, recalc_tables,
-    single_tax_nonresident_services_warning,
+    GOODS, NO_RECIPIENT_VAT, RecipientOfServices, SERVICES, charges_recipient_vat,
+    forced_vat_mode_states, non_payer_supplier_warning, recalc_tables, recipient_of_services,
+    recipient_vat_warning,
 };
 use super::customs_declaration::declarations_of_receipt;
+use super::supplier_invoice::SupplierInvoice;
 use crate::model::choice::is_foreign_receipt;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{PurchaseReceipt, PurchaseReceiptHeader, PurchaseReceiptTables, ReceiptGoodsRow};
+use module_sdk_ledger::notice::Notice;
 use shop_receipt::recalc_retail;
 
 /// Default expense account of purchased services.
-pub const DEFAULT_SERVICE_ACCOUNT: &str = engine::acc::ADMINISTRATIVE_EXPENSES.code();
+pub const DEFAULT_SERVICE_ACCOUNT: &str = module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.code();
 
 /// Hidden field of a service row: the account the rule gave it (`fill`). While the row's
 /// account equals it, the account follows the expense item and the division; an account the
-/// accountant chose stays.
+/// accountant chose stays, and the row then holds no account of the rule, so choosing the first
+/// account again is a choice too.
 pub(crate) const ACCOUNT_AUTO: &str = model::ReceiptServiceRow::F.account_auto.name();
 
-/// Accounts acceptable for purchased services (with sub-accounts).
+/// Accounts acceptable for purchased services (with sub-accounts). A service paid ahead for later
+/// months (a licence, a subscription) goes to 39, from which the closing writes it off by the
+/// schedule of its object (НП(С)БО 16 п. 8; Інструкція № 291).
 const SERVICE_ACCOUNTS: &[&str] = &[
-    engine::acc::PRODUCTION.code(),
-    engine::acc::OVERHEADS.code(),
-    engine::acc::ADMINISTRATIVE_EXPENSES.code(),
-    engine::acc::SELLING_EXPENSES.code(),
-    engine::acc::OTHER_OPERATING_EXPENSES.code(),
+    module_sdk_ledger::acc::PRODUCTION.code(),
+    module_sdk_ledger::acc::PREPAID_EXPENSES.code(),
+    module_sdk_ledger::acc::OVERHEADS.code(),
+    module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.code(),
+    module_sdk_ledger::acc::SELLING_EXPENSES.code(),
+    module_sdk_ledger::acc::OTHER_OPERATING_EXPENSES.code(),
 ];
 
 /// Row flag of a receipt: the warehouse is a shop at sale prices. Filled by `fill`; the
@@ -62,18 +69,19 @@ pub fn is_service_account(account: &str) -> bool {
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     use crate::documents::legal;
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(PurchaseReceiptType)
         .legal_paths(legal::DEAL)
         .moves_stock()
         // A purchase from a supplier who is not a VAT payer, «Без ПДВ» (п. 198.6 ПКУ): mod-vat
         // names the receipt by its capability `GOODS_RECEIPT`.
         .typed::<PurchaseReceipt>()
-        .invariants();
+        .invariants()
+        .based_on::<SupplierInvoice>();
     // The derived «Роздрібна ціна» of a row into a shop at sale prices.
     m.derive_rule(
         shop_receipt::RETAIL_PRICE_RULE,
-        engine::meta::derived::offers(shop_receipt::derive_retail_price),
+        module_sdk_ledger::meta::derived::offers(shop_receipt::derive_retail_price),
     );
     m.derive_force(
         shop_receipt::RETAIL_PRICE_RULE,
@@ -98,7 +106,7 @@ impl DocumentType for PurchaseReceiptType {
     /// [`Phase::Edit`]: warnings about the supplier, the services and the contract terms.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -107,7 +115,7 @@ impl DocumentType for PurchaseReceiptType {
             return Ok(());
         }
         out.notices(non_payer_supplier_warning(ctx, doc)?);
-        out.notices(single_tax_nonresident_services_warning(ctx, doc)?);
+        out.notices(recipient_vat_warnings(ctx, doc)?);
         out.notices(disputed_recipient_rate_warning(ctx, doc)?);
         out.notices(super::common::contract_terms_warnings(ctx, doc)?);
         // A natural person who sells goods makes the buyer the tax agent (п. 173.3 ПКУ). A
@@ -115,11 +123,12 @@ impl DocumentType for PurchaseReceiptType {
         // saturate(input): `check` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let goods = doc.table_draft(PurchaseReceiptTables::F.goods).value;
-        let purchase = engine::movable_sale::Purchase::of_rows(&goods, |row| match row.item {
-            Some(item) => engine::movable_sale::is_vehicle_item(ctx, item.id()),
-            None => Ok(false),
-        })?;
-        out.notices(engine::movable_sale::seller_warnings(
+        let purchase =
+            module_sdk_ledger::movable_sale::Purchase::of_rows(&goods, |row| match row.item {
+                Some(item) => module_sdk_ledger::movable_sale::is_vehicle_item(ctx, item.id()),
+                None => Ok(false),
+            })?;
+        out.notices(module_sdk_ledger::movable_sale::seller_warnings(
             ctx,
             &doc.org,
             doc.date,
@@ -158,7 +167,7 @@ impl DocumentType for PurchaseReceiptType {
 
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
@@ -176,7 +185,11 @@ impl DocumentType for PurchaseReceiptType {
         super::common::put_uah_vat(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let (org, date) = (doc.org, doc.date);
         let address = model::ReceiptServiceRow::F.expense;
         for row in doc.rows_mut(SERVICES) {
@@ -186,15 +199,16 @@ impl DocumentType for PurchaseReceiptType {
             if let Some(account) = row.address_account(address)
                 && account != row.text_at(model::ReceiptServiceRow::F.account_auto)?
             {
+                row.unset(model::ReceiptServiceRow::F.account_auto);
                 continue;
             }
             let item = row
-                .address_value(address, engine::kinds::ExpenseItem::CODE)
+                .address_value(address, module_sdk_ledger::kinds::ExpenseItem::CODE)
                 .map(|i| i.to_string());
             let division = row
-                .address_value(address, engine::kinds::Division::CODE)
+                .address_value(address, module_sdk_ledger::kinds::Division::CODE)
                 .map(|d| d.to_string());
-            let by_rule = engine::costs::function_account(
+            let by_rule = module_sdk_ledger::costs::function_account(
                 ctx,
                 &org,
                 date,
@@ -214,7 +228,7 @@ impl DocumentType for PurchaseReceiptType {
         let total = crate::documents::model::TradeTotals::F.total.name();
         let price = Amount::new(doc.totals.get_decimal(total)?);
         let counterparty = doc.header.read(PurchaseReceiptHeader::F.counterparty)?;
-        engine::movable_sale::fill(ctx, &org, date, counterparty, &mut doc.header, price)
+        module_sdk_ledger::movable_sale::fill(ctx, &org, date, counterparty, &mut doc.header, price)
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
@@ -242,21 +256,120 @@ fn unpost_refusal(ctx: &dyn PostingReads, doc: &Document) -> Result<()> {
     )))
 }
 
+/// Warns about the VAT that a buyer who is not a VAT payer owes on the services of a nonresident
+/// (п. 208.2 ПКУ): the calculation and its deadlines where the receipt charges it
+/// ([`recipient_vat_warning`]), and the sums it does not charge ([`TradeNotice::RecipientVatNotCharged`]):
+/// - of a ФОП, whose electronic services may be taxed by the nonresident itself (п. 208.1 абз. 2);
+/// - of a legal entity in a month that an earlier release closed;
+/// - of the payments of the earlier months, on which the tax arose (п. 187.8);
+/// - of a receipt posted by an earlier release and not posted again.
+fn recipient_vat_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
+    let recipient = match recipient_of_services(ctx, doc)? {
+        Some(recipient) => recipient,
+        None => return Ok(Vec::new()),
+    };
+    // A draft without its amounts has no VAT yet.
+    let Some(vat) = module_sdk_ledger::unless_refused(posting::recipient_vat_of_receipt(ctx, doc))?
+    else {
+        return recipient_vat_warning(ctx, doc);
+    };
+    let of_month = vat.of_month();
+    let of_earlier = vat.of_earlier_months();
+    let total = of_month + of_earlier;
+    if total.is_zero() {
+        return Ok(Vec::new());
+    }
+    if recipient == RecipientOfServices::SingleTax {
+        return recipient_vat_warning(ctx, doc);
+    }
+    let money = module_sdk_ledger::format::amount;
+    let notice = |text: String| {
+        Notice::on(
+            TradeNotice::RecipientVatNotCharged,
+            FieldError::new("counterparty", format!("{text}. {NO_RECIPIENT_VAT}")),
+        )
+    };
+
+    if !charges_recipient_vat(ctx, doc)? {
+        let why = match recipient {
+            RecipientOfServices::Fop => {
+                "Не нараховуйте його лише на електронні послуги (реклама в соцмережах, підписки), якщо нерезидент сам зареєстрований в Україні платником ПДВ (п. 208.1 абз. 2, п. 208¹.2 ПКУ). Інакше"
+            }
+            RecipientOfServices::LegalEntity | RecipientOfServices::SingleTax => {
+                "Місяць закрито чи подано до оновлення програми, тож документ його не змінює. Якщо ви не нарахували ПДВ самі,"
+            }
+        };
+        let paid = if of_earlier.is_positive() {
+            format!(
+                ", а за оплаченим раніше — за місяць оплати: {}",
+                vat.earlier_text()
+            )
+        } else {
+            String::new()
+        };
+        return Ok(vec![notice(format!(
+            "ПДВ отримувача послуг нерезидента {} грн не нараховано. {why} проведіть його ручною операцією (Дт рахунка послуг Кт 641) і подайте розрахунок податкових зобов'язань за {}{paid} (п. 187.8, 208.2, 208.4 ПКУ)",
+            money(total),
+            Period::of(doc.date).label_ua()
+        ))]);
+    }
+
+    let booked = if doc.is_posted() {
+        posting::booked_recipient_vat(ctx, doc)?
+    } else {
+        of_month
+    };
+    let mut out = if booked < of_month {
+        vec![notice(format!(
+            "Документ проведено без ПДВ отримувача послуг нерезидента {} грн (п. 208.2 ПКУ). Перепроведіть його: програма нарахує податок. Якщо ви вже провели цей ПДВ ручною операцією, скасуйте її",
+            money(of_month - booked)
+        ))]
+    } else if of_month.is_positive() {
+        recipient_vat_warning(ctx, doc)?
+    } else {
+        Vec::new()
+    };
+    if of_earlier.is_positive() {
+        let what = if booked > of_month {
+            format!(
+                "Документ нарахував ПДВ отримувача {} грн, а {} грн виникли датою оплати в попередніх місяцях: {} (п. 187.8 ПКУ). Перепроведіть документ: він нарахує {} грн",
+                money(booked),
+                money(of_earlier),
+                vat.earlier_text(),
+                money(of_month)
+            )
+        } else {
+            format!(
+                "ПДВ отримувача послуг нерезидента {} грн документ не нараховує, бо він виник датою оплати в попередніх місяцях: {} (п. 187.8 ПКУ)",
+                money(of_earlier),
+                vat.earlier_text()
+            )
+        };
+        out.push(notice(format!(
+            "{what}. Якщо ви не нарахували ПДВ за оплатою самі, проведіть його ручною операцією датою оплати, а якщо місяць закрито — датою акта (Дт рахунка послуг Кт 641) і подайте розрахунок податкових зобов'язань за місяць кожної оплати (п. 208.4 ПКУ)"
+        )));
+    }
+    Ok(out)
+}
+
 /// Warns about the recipient's 7 % on a nonresident's services of a kind that the core's list marks
 /// as a disputed reading (`vat_nonresident_reduced_services` from 01.04.2024: the adapted films,
 /// since п. 208.2 ПКУ still names «абзацами четвертим - шостим»). The document says what the
-/// literal reading costs ([`engine::vat::disputed_reduced_rate_warning`]) on the volume of those
-/// rows in hryvnias (at the NBU rate on the document date for a contract in a currency).
+/// literal reading costs ([`module_sdk_ledger::vat::disputed_reduced_rate_warning`]) on the volume
+/// of those rows in hryvnias (at the NBU rate on the document date for a contract in a currency).
 fn disputed_recipient_rate_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
-    if !super::common::charges_recipient_vat(ctx, doc)? {
+    if !charges_recipient_vat(ctx, doc)? {
         return Ok(Vec::new());
     }
     let currency = doc
         .header
-        .text_at(super::model::PricesFields::F.currency_code)?;
+        .text_at(super::model::ContractCurrencyFields::F.currency_code)?;
     let currency = currency.trim();
     let mut base = Amount::ZERO;
     let mut first: Option<usize> = None;
@@ -267,10 +380,10 @@ fn disputed_recipient_rate_warning(
         let kind = match ctx.catalog_item_opt(&item)? {
             Some(card) => card
                 .data
-                .read(engine::core_catalogs::ItemData::F.reduced_service)?,
+                .read(module_sdk_ledger::core_catalogs::ItemData::F.reduced_service)?,
             None => None,
         };
-        if !engine::vat::recipient_rate_disputed(ctx, doc.date, kind)? {
+        if !module_sdk_ledger::vat::recipient_rate_disputed(ctx, doc.date, kind)? {
             continue;
         }
         // The row amount is `price × qty` (a read-only field).
@@ -279,7 +392,7 @@ fn disputed_recipient_rate_warning(
             continue;
         };
         let amount = price * qty;
-        base += if currency.is_empty() || currency == engine::info::UAH {
+        base += if currency.is_empty() || currency == module_sdk_ledger::info::UAH {
             amount
         } else {
             ctx.to_uah(currency, amount, doc.date)?
@@ -290,7 +403,7 @@ fn disputed_recipient_rate_warning(
         return Ok(Vec::new());
     };
     Ok(vec![
-        engine::vat::disputed_reduced_rate_warning(ctx, doc.date, base)?
+        module_sdk_ledger::vat::disputed_reduced_rate_warning(ctx, doc.date, base)?
             .at(format!("{SERVICES}[{i}].item")),
     ])
 }
@@ -300,11 +413,11 @@ fn disputed_recipient_rate_warning(
 fn negative_cover_warnings(
     ctx: &dyn PostingReads,
     doc: &Document,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let Some(warehouse) = doc.header.read(PurchaseReceiptHeader::F.warehouse)? else {
         return Ok(Vec::new());
     };
-    engine::stock::negative_cover_row_warnings(
+    module_sdk_ledger::stock::negative_cover_row_warnings(
         ctx,
         doc,
         (GOODS, model::ReceiptGoodsRow::F.item.name()),

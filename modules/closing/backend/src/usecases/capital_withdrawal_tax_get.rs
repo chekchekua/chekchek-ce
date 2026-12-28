@@ -9,9 +9,9 @@
 //! (пп. 137.10.8 «б») and the deadline is 40 days after it (a provisional decision, awaits
 //! clarification).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use super::OrgYearInput;
 use crate::queries::capital_tax::{CapitalTaxSummary, summary};
@@ -26,15 +26,19 @@ impl Query for CapitalWithdrawalTaxGet {
     const DESCRIPTION: &'static str =
         "Податок на виведений капітал резидента Дія Сіті на особливих умовах за рік";
     const DETAILS: &'static str = "Податок на виведений капітал резидента Дія Сіті на особливих умовах за рік: база і податок за видами операцій наростаючим підсумком, строки подання і сплати.";
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = OrgYearInput;
     type Output = CapitalTaxSummary;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: OrgYearInput, ctx: &engine::ReadCtx<'_>) -> Result<CapitalTaxSummary> {
+    fn execute(
+        &self,
+        input: OrgYearInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<CapitalTaxSummary> {
         let year = super::check_year(input.year)?;
         super::require_org(ctx, &input.org)?;
         let to = year.last_day();

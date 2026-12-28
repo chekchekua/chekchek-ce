@@ -8,19 +8,30 @@
 //!   wages stays;
 //! * the per diem above the norm of an advance report — the next payroll accrues the income; when
 //!   the income in fact arose in the month of the report, the payroll of that month is calculated
-//!   again.
+//!   again;
+//! * the salary typed above the calculated one — the recalculation leaves it with the employee
+//!   ([`KeptAbove`]); told by the payroll of the next month and by every one that recalculates the
+//!   month;
+//! * the bonus of an order whose person has got a civil-law or a gig contract since — the payroll
+//!   has no such person, the act of the work accrues the sum;
+//! * the piece-rate pay for a past month by a rate set later
+//!   ([`crate::payroll::documents::piece_work::past_work`]).
 
 use std::collections::BTreeSet;
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use crate::domain::text::fmt_amount;
 use crate::hr::Employee;
 use crate::payroll::calc::late::Late;
 use crate::payroll::calc::late_idle::IdleOverpayment;
-use crate::payroll::calc::{AccrualRow, Env, PayrollDocs, T_ACCRUALS, vacation_storno};
+use crate::payroll::calc::salary::typed_amount::{self, KeptAbove};
+use crate::payroll::calc::{
+    AccrualRow, Env, PayrollDocs, T_ACCRUALS, accrual_rows, vacation_storno,
+};
+use crate::payroll::documents::piece_work::past_work;
 use crate::payroll::model::catalogs::accrual_kind::kind_codes;
 use crate::payroll::rules::notices::PayrollDocNotice as N;
 
@@ -87,7 +98,7 @@ impl UnreversedStorno {
 /// The notices of the documents entered after the payroll of their month, for the payroll `doc` of
 /// month `p` ([module](self)).
 pub(crate) fn payroll_notices(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     env: &Env<'_>,
     doc: &Document,
     p: Period,
@@ -101,6 +112,7 @@ pub(crate) fn payroll_notices(
         Some(AnyDocRef(doc.id)),
     )?;
     let late = Late::load(env, p, &docs)?;
+
     let place = |employee: &Id| {
         rows.iter()
             .position(|r| r.employee == *employee)
@@ -109,10 +121,35 @@ pub(crate) fn payroll_notices(
                 |i| format!("{T_ACCRUALS}[{i}].amount"),
             )
     };
+
     for o in idle(env, &late, &docs, Some(AnyDocRef(doc.id)))? {
         out.push(Notice::on(
             N::LateIdleOverpayment,
             FieldError::new(place(&o.employee), o.text()),
+        ));
+    }
+    for (employee, text) in left_without_order(env, &late)? {
+        out.push(Notice::on(
+            N::IdleLeftWithoutOrder,
+            FieldError::new(place(&employee), text),
+        ));
+    }
+    for k in kept_above(
+        env,
+        late.months(),
+        &docs,
+        p,
+        (rows, Some(AnyDocRef(doc.id))),
+    )? {
+        out.push(Notice::on(
+            N::TypedSalaryAboveKept,
+            FieldError::new(place(&k.employee), k.text()),
+        ));
+    }
+    for (_, text) in contractor_bonuses(env, p)? {
+        out.push(Notice::on(
+            N::BonusOfContractorNotAccrued,
+            FieldError::new(T_ACCRUALS, text),
         ));
     }
     for s in unreversed(env, &late, late.months())? {
@@ -121,6 +158,13 @@ pub(crate) fn payroll_notices(
             FieldError::new(T_ACCRUALS, s.text()),
         ));
     }
+    out.extend(past_work::notices(
+        env,
+        (&late, &docs),
+        (doc, p),
+        None,
+        T_ACCRUALS,
+    )?);
     Ok(out)
 }
 
@@ -136,6 +180,118 @@ fn idle(
         out.extend(IdleOverpayment::of(env, late, docs, emp, exclude)?);
     }
     Ok(out)
+}
+
+/// What the typed salary left with the employees for the past `months` of the payroll of `p`, whose
+/// `rows` are given: of the month before it and of the months it recalculates, so that a sum the
+/// accountant meant to give is not told every month of the depth. The rows of a payroll being
+/// checked, `exclude`, are not among the accruals of `docs`.
+fn kept_above(
+    env: &Env<'_>,
+    months: &[Period],
+    docs: &PayrollDocs,
+    p: Period,
+    (rows, exclude): (&[AccrualRow], Option<AnyDocRef>),
+) -> Result<Vec<KeptAbove>> {
+    let recalc = env.kinds.by_code(kind_codes::RECALC)?.id;
+    let current = if exclude.is_some() { rows } else { &[] };
+    let mut out = Vec::new();
+    for &a in months.iter().filter(|a| **a < p) {
+        for employee in typed_amount::employees(env, docs, a)? {
+            let recalculated = rows
+                .iter()
+                .any(|r| r.employee == employee && r.action == a && r.kind == recalc);
+            if a == p.prev() || recalculated {
+                out.extend(KeptAbove::of(env, docs, &employee, a, exclude, current)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The notices of [`kept_above`] for the step «Перевірка зарплати» of month `p`, whose payrolls are
+/// among `docs`.
+fn kept_above_notices(
+    env: &Env<'_>,
+    late: &Late,
+    docs: &PayrollDocs,
+    p: Period,
+) -> Result<Vec<Notice>> {
+    let mut rows = Vec::new();
+    for id in docs.by_period.get(&p).into_iter().flatten() {
+        rows.extend(accrual_rows(&env.ctx.document(id)?, p)?);
+    }
+    let kept = kept_above(env, late.months(), docs, p, (&rows, None))?;
+    Ok(kept
+        .into_iter()
+        .map(|k| {
+            Notice::new(N::TypedSalaryAboveKept, k.text()).link(Link::Catalog {
+                catalog_type: "employee".into(),
+                id: k.employee,
+            })
+        })
+        .collect())
+}
+
+/// The employees whose overpayment for the idle time is left without the document that keeps the full
+/// pay, with the text of the notice.
+fn left_without_order(env: &Env<'_>, late: &Late) -> Result<Vec<(Id, String)>> {
+    let mut out = Vec::new();
+    for &a in late.months() {
+        let sheets = env.sheets(a)?;
+        for emp in env.employees() {
+            if sheets.timesheets.idle_left_without_order(&emp.id, a) {
+                out.push((
+                    emp.id,
+                    format!(
+                        "{}: оклад за дні простою за {} залишено працівникові як оплату простою, а наказу, яким збережено повну оплату, у табелі не вказано. Оформіть наказ і запишіть його номер і дату в табелі, графа «Наказ про оплату простою в повному розмірі»",
+                        emp.name,
+                        a.label_ua(),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The bonuses of the orders for month `p` to the persons without a labour contract: the payroll
+/// has no such person, so nobody else would tell that the sum is not accrued. Returns the order and
+/// the text of the notice.
+fn contractor_bonuses(env: &Env<'_>, p: Period) -> Result<Vec<(Id, String)>> {
+    let mut out = Vec::new();
+    for emp in env.employees() {
+        if !emp.employment.is_contractor() {
+            continue;
+        }
+        for (r, _) in crate::hr::incentive_payroll_rows_t(env, emp, p, false)? {
+            let Some(id) = r.source else {
+                continue;
+            };
+            let order = env.ctx.document(&id)?;
+
+            let text = format!(
+                "{}: премію {} грн за наказом «Заохочення» № {} від {} не нараховано — за видом зайнятості в картці ця особа працює не за трудовим договором, і зарплату їй не нараховують. Внесіть суму окремим рядком у документ «Акт виконаних робіт» і приберіть рядок премії з наказу; якщо договір трудовий, виправте «Вид зайнятості»",
+                emp.name,
+                fmt_amount(r.amount),
+                order.number,
+                module_sdk_ledger::kernel::format_date_ua(order.date),
+            );
+            out.push((id, text));
+        }
+    }
+    Ok(out)
+}
+
+/// The notices of [`contractor_bonuses`] for the step «Перевірка зарплати».
+pub(crate) fn contractor_bonus_notices(env: &Env<'_>, p: Period) -> Result<Vec<Notice>> {
+    let bonuses = contractor_bonuses(env, p)?;
+    Ok(bonuses
+        .into_iter()
+        .map(|(id, text)| {
+            Notice::new(N::BonusOfContractorNotAccrued, text).link(Link::Document { id })
+        })
+        .collect())
 }
 
 /// The same for the step «Перевірка зарплати» of month `p`: the month itself — its payroll is
@@ -163,6 +319,10 @@ pub(crate) fn closing_notices(env: &Env<'_>, p: Period) -> Result<(Vec<Notice>, 
         }
         out.push(n);
     }
+    out.extend(kept_above_notices(env, &late, &docs, p)?);
+    for (_, text) in left_without_order(env, &late)? {
+        out.push(Notice::new(N::IdleLeftWithoutOrder, text));
+    }
     for s in unreversed(env, &late, late.months())? {
         out.push(
             Notice::new(N::LateDismissalStorno, s.text()).link(Link::Document { id: s.dismissal }),
@@ -174,7 +334,7 @@ pub(crate) fn closing_notices(env: &Env<'_>, p: Period) -> Result<(Vec<Notice>, 
 /// The per diem above the norm of the advance reports of earlier months the payroll of `p` accrues:
 /// why the income is of this month and when it is not.
 fn per_diem_notices(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     env: &Env<'_>,
     p: Period,
     rows: &[AccrualRow],
@@ -207,7 +367,7 @@ fn per_diem_notices(
                 format!(
                     "{name}: авансовий звіт № {} від {} проведено після розрахунку зарплати за {month}, тож добові понад норму {} грн нараховано в {} — ПДФО, військовий збір і рядок 4ДФ з ознакою 118 цього місяця. Якщо дохід фактично нараховано ще за {month}, а документ лише внесено із запізненням, розрахуйте зарплату за {month} ще раз. {AMEND}.{year}",
                     report.number,
-                    kernel::format_date_ua(report.date),
+                    module_sdk_ledger::kernel::format_date_ua(report.date),
                     fmt_amount(r.amount),
                     p.label_ua(),
                 ),
@@ -220,7 +380,7 @@ fn per_diem_notices(
 /// The warning of a dismissal posted after the payroll of its month: the vacation pay of the days
 /// granted in advance waits for that payroll calculated again.
 pub(crate) fn dismissal_notice(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     date: Date,
     days: &str,

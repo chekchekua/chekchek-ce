@@ -2,23 +2,27 @@
 //! every recalculation of the document, compared with the indexation) and the rounding of
 //! the rows.
 
-use engine::explain::{Explain, Subject};
-use engine::prelude::*;
-use kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::explain::{Explain, Subject};
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use crate::domain::text::fmt_amount;
-use crate::payroll::calc::salary::{RowBasis, cell, norm_source, salary_row_t, sum_of};
+use crate::payroll::calc::salary::{
+    RowBasis, cell, norm_source, salary_row_t, sum_of, time_t, typed_amount,
+};
 use crate::payroll::calc::taxes::employees_in_order;
 use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS};
 use crate::payroll::documents::payroll_accrual::model::AccrualLine;
+use crate::payroll::documents::piece_work;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::pay_reasons as why;
 use crate::payroll::explain::salary as rule;
 use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
 use crate::payroll::model::rates;
-use engine::typed::{Ref, TypedRow};
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 /// The minimum wage top-up of one employee from the rows of the month (the rows of other
 /// months and the top-up rows of the month left out by the caller).
@@ -35,7 +39,7 @@ struct EmployeeTopup {
 /// The top-up of employee `emp` (ст. 3¹ Закону «Про оплату праці»): the minimum wage minus the wage
 /// compared with it (the rows of the kinds compared with the minimum wage). The minimum wage is the
 /// monthly one × the share of the working time `Σ workRate × days / normDays` of the salary rows of
-/// the month, or the hourly one × the hours of an hourly employee. `None` when the employee has no
+/// the month (of the row of a piece worker that carries the time, [`piece_work::carry_time`]), or the hourly one × the hours of an hourly employee. `None` when the employee has no
 /// salary rows in the month. The operands are the cells of the rows (`rows` holds
 /// `(index in the table, row)`).
 fn employee_topup_t(
@@ -59,7 +63,7 @@ fn employee_topup_t(
         if r.action != p {
             continue;
         }
-        if k.method == Method::Salary
+        if piece_work::carries_time(k.method)
             && let Some(n) = r.norm_days.filter(|n| *n > 0)
         {
             let rate = match r.work_rate {
@@ -73,6 +77,7 @@ fn employee_topup_t(
             } else {
                 d
             };
+            let d = time_t(c, d, r.short_days, || cell(i, "shortDays"));
             let nd = c.days("normDays", i64::from(n), || cell(i, "normDays"));
             shares.push(rules::time_share_t(c, &rate, &d, &nd));
             days += r.days;
@@ -98,7 +103,7 @@ fn employee_topup_t(
     // Hourly pay: the hourly minimum wage × the hours (ст. 3-1 Закону «Про оплату праці»).
     let (value, base, hours_total) = if hours.is_empty() {
         let mw = c.amount("minWage", min_wage, || {
-            norm_source(env.ctx, engine::norms::keys::MIN_WAGE, p.first_day())
+            norm_source(env.ctx, keys::MIN_WAGE, p.first_day())
         });
         (
             rules::min_wage_topup_t(c, &mw, &share, &compared_v),
@@ -128,6 +133,23 @@ fn employee_topup_t(
         share: share.decimal(),
         compared: compared_v.amount(),
     }))
+}
+
+/// The top-up of the employee for the `rows` of month `p` (`(index in the table, row)`, without the
+/// top-up rows themselves), as the recalculation of the document gives it.
+pub(crate) fn topup_of(
+    env: &Env<'_>,
+    rows: &[(usize, AccrualRow)],
+    emp: Id,
+    p: Period,
+) -> Result<Amount> {
+    let min_wage = rates::min_wage(env.ctx, p.first_day())?;
+    let topup = employee_topup_t(&mut Calc::off(), env, rows, emp, p, min_wage)?;
+    Ok(match topup {
+        Some(t) => t.value.amount(),
+        // No time worked: nothing to top up.
+        None => Amount::ZERO,
+    })
 }
 
 /// Rebuilds the minimum wage top-up rows of the month (step 6).
@@ -214,8 +236,9 @@ pub(crate) fn put_row_traces(
         }
         let basis = bases.of(row)?;
         let mut c = ex.calc();
-        if let Some(v) = salary_row_t(&mut c, row, i, basis) {
-            row.write(AccrualLine::F.amount, v.amount());
+        if let Some(v) = salary_row_t(&mut c, row, i, basis)
+            && typed_amount::settle(row, v.amount())?
+        {
             ex.put(
                 || Subject::cell(T_ACCRUALS, i, AccrualLine::F.amount.name()),
                 c.finish(rule::SALARY_BY_DAYS, &v),
@@ -275,7 +298,7 @@ pub(crate) fn round_rows(env: &Env<'_>, doc: &mut Document, p: Period) -> Result
             Method::Salary => {
                 let basis = bases.of(row)?;
                 if let Some(v) = salary_row_t(&mut Calc::off(), row, 0, basis) {
-                    row.write(f.amount, v.amount());
+                    typed_amount::settle(row, v.amount())?;
                 }
             }
             // Maternity parts are split so that they add up to the total (the last month takes the
@@ -318,6 +341,7 @@ pub(crate) fn round_rows(env: &Env<'_>, doc: &mut Document, p: Period) -> Result
             | Method::Evening
             | Method::Weekend
             | Method::Allowance
+            | Method::PieceWork
             | Method::Severance
             | Method::Idle
             | Method::Manual

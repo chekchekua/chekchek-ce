@@ -1,16 +1,16 @@
 //! The sample «Митна декларація (імпорт)» document for the print samples (`ledgerd print-samples`),
-//! made on demand (`print::samples::on_demand`) when a demo year has no customs declaration to
-//! print the certificate of: a second delivery under the import contract of the year, cleared by a
-//! customs declaration the same day (8 December). Every call goes through the RPC methods the
-//! clients use; the server runs the builder in a savepoint it rolls back, so the demo database is
-//! never changed.
+//! made on demand (`module_sdk_ledger::print::samples::on_demand`) when a demo year has no customs
+//! declaration to print the certificate of: a second delivery under the import contract of the
+//! year, cleared by a customs declaration the same day (8 December). Every call goes through the
+//! RPC methods the clients use; the server runs the builder in a savepoint it rolls back, so the
+//! demo database is never changed.
 
 use std::collections::BTreeMap;
 
-use engine::core_catalogs::{ContractData, CounterpartyData, CounterpartyKind};
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::{ContractData, CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 use serde::Serialize;
 
 use crate::documents::codes::{CUSTOMS_DECLARATION, PURCHASE_RECEIPT};
@@ -19,9 +19,9 @@ use crate::documents::customs_declaration::model::CustomsDeclarationHeader;
 use crate::documents::model::{GoodsRow, LineFields};
 use crate::documents::purchase_receipt::model::PurchaseReceiptHeader;
 
-/// The builder (to `print::samples::Samples`, on demand).
-pub(crate) fn sample() -> print::samples::SampleSet {
-    print::samples::on_demand(&[CUSTOMS_DECLARATION], |ctx, org, year| {
+/// The builder (to `module_sdk_ledger::print::samples::Samples`, on demand).
+pub(crate) fn sample() -> module_sdk_ledger::print::samples::SampleSet {
+    module_sdk_ledger::print::samples::on_demand(&[CUSTOMS_DECLARATION], |ctx, org, year| {
         Ok(match customs_declaration(ctx, org, year)? {
             Some(id) => BTreeMap::from([(CUSTOMS_DECLARATION, id)]),
             None => BTreeMap::new(),
@@ -87,13 +87,13 @@ fn items(ctx: &mut WriteCtx<'_>, catalog_type: &'static str) -> Result<Vec<Value
 /// A posted receipt of goods from a nonresident (an import).
 fn import_receipt(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Option<Value>> {
     let (h, c) = (PurchaseReceiptHeader::F, CounterpartyData::F);
-    for item in print::samples::posted(ctx, org, PURCHASE_RECEIPT, None, 1000)? {
-        let doc = print::samples::document(ctx, &item["id"])?;
+    for item in module_sdk_ledger::print::samples::posted(ctx, org, PURCHASE_RECEIPT, None, 1000)? {
+        let doc = module_sdk_ledger::print::samples::document(ctx, &item["id"])?;
         let cp = &doc["header"][h.counterparty.name()];
         if !cp.is_string() {
             continue;
         }
-        let party = print::samples::catalog_item(ctx, Counterparty::CODE, cp)?;
+        let party = module_sdk_ledger::print::samples::catalog_item(ctx, Counterparty::CODE, cp)?;
         let nonresident = party["data"][c.kind.name()] == CounterpartyKind::Nonresident.code();
         if nonresident && !doc["tables"][GOODS][0].is_null() {
             return Ok(Some(doc));
@@ -175,5 +175,5 @@ fn customs_declaration(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Opt
     d["header"][c.counterparty.name()] = customs;
     d["header"][c.contract.name()] = contract;
     let saved = post(ctx, &d)?;
-    Ok(Some(print::samples::id_of(&saved)?))
+    Ok(Some(module_sdk_ledger::print::samples::id_of(&saved)?))
 }

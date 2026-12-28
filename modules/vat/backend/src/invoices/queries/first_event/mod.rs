@@ -2,10 +2,10 @@
 //! earlier of shipment and payment, per contract.
 //!
 //! The rule is evaluated on the timeline of `vat_events` of a contract by the cover of the core,
-//! [`engine::vat::cover::Cover`]: with shipments `S` (shipments minus returns) and payments for
-//! goods `P`, the base covered by the first event at any moment is `max(0, S, P)`. Every document
-//! that raises the cover needs a tax invoice for the increase; a document that lowers it needs an
-//! adjustment decreasing liabilities:
+//! [`module_sdk_ledger::vat::cover::Cover`]: with shipments `S` (shipments minus returns) and
+//! payments for goods `P`, the base covered by the first event at any moment is `max(0, S, P)`.
+//! Every document that raises the cover needs a tax invoice for the increase; a document that
+//! lowers it needs an adjustment decreasing liabilities:
 //!
 //! * prepayment 1200, then shipment 1200 → invoice 1200 on the payment date, nothing on shipment;
 //! * shipment 1200, then payment → invoice 1200 on the shipment date;
@@ -24,10 +24,10 @@
 //! shipment) is an expense (`sign = −1`); a `RETURN` always reduces shipments by its amount
 //! whatever its sign; `rateBp` is the VAT rate × 100 (20% → 2000). The rate code is taken from
 //! `attrs.vatRate` when present (it tells `0_export` / `0_domestic` from `exempt`; every event
-//! without VAT has it: `engine::vat::VatEvent::rate`), otherwise from `rateBp`, and when that is
-//! zero it is inferred from `vatAmount`; no VAT means a supply without VAT
-//! (`engine::vat::VatRates::undeclared_code`). `attrs.saleDate` of a return (retail) names the day
-//! of the original sale: the adjustment goes to the tax invoice of that day. An event
+//! without VAT has it: `module_sdk_ledger::vat::VatEvent::rate`), otherwise from `rateBp`, and when
+//! that is zero it is inferred from `vatAmount`; no VAT means a supply without VAT
+//! (`module_sdk_ledger::vat::VatRates::undeclared_code`). `attrs.saleDate` of a return (retail)
+//! names the day of the original sale: the adjustment goes to the tax invoice of that day. An event
 //! `PRICE_INCREASE` (a later increase of the price of a sale, `attrs.sale`) raises the shipments
 //! like a shipment; on the date the difference is paid it goes before the payment
 //! ([`price_increase`]).
@@ -44,23 +44,21 @@
 //! Events of other kinds (`MIN_BASE`: п. 188.1, `CONDITIONAL`: п. 198.5) are not part of the first
 //! event; [`load_special`] reads them for the generator.
 
-use engine::vat::attrs::{AdjustmentReason, VatEventAttrs};
+use module_sdk_ledger::vat::attrs::{AdjustmentReason, VatEventAttrs};
 use std::collections::BTreeMap;
 
-use engine::accounting::registers::vat_events::{
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{
     VatEventKind, VatEventRecord, VatEventRecordFields,
 };
-use engine::prelude::*;
-use kernel::CurAmount;
 
 /// The dimensions and resources of the register `vat_events` of the core.
 const E: VatEventRecordFields = VatEventRecord::F;
 
-use engine::vat::cover::{Cover, NettingKind, refund_first};
-
 use crate::model::rates::RATE_CODES;
-use engine::vat::{VatRateHistory, VatRates};
-use kernel::{GrossAmount, Percent, Rounding};
+use module_sdk_ledger::kernel::{GrossAmount, Percent, Rounding};
+use module_sdk_ledger::vat::{VatRateHistory, VatRates};
 
 pub const EVENTS: &str = "vat_events";
 
@@ -71,41 +69,42 @@ pub enum EventKind {
     Payment,
     Return,
     /// Money paid for returned goods and credited as payment for future supplies (an advance,
-    /// п. 187.1 «а» ПКУ). It is not a movement of `vat_events` but the second step that [`walk`]
-    /// makes of a return marked `creditAsAdvance`.
+    /// п. 187.1 «а» ПКУ). It is the second step that [`walk`] makes of a return marked
+    /// `creditAsAdvance`, or the movements `PAYMENT` with this mark, by which a return moves the
+    /// money to another deal (`module_sdk_ledger::settlements::credited_to`).
     Offset,
     /// A debt settled by a netting (a document of [`Cap::DebtOffset`], Дт 631 Кт 361): the buyer's
     /// debt for the liabilities, our debt to the supplier for the tax credit. It is not a movement
-    /// of `vat_events`: [`load`] reads it from `settlements` (`engine::vat::cover::nettings`). It
-    /// settles what was shipped and never raises the cover itself
-    /// (`engine::vat::cover::Cover::settle`: a netting is no first event, п. 187.1 «а», 198.2 ПКУ).
-    /// But the next money is an advance for the cover, as it is for the settlements: the first
-    /// event. A netting completes the settlement at the new price of a held decrease like a payment
-    /// does.
+    /// of `vat_events`: [`load`] reads it from `settlements`
+    /// (`module_sdk_ledger::vat::cover::nettings`). It settles what was shipped and never raises
+    /// the cover itself (`module_sdk_ledger::vat::cover::Cover::settle`: a netting is no first
+    /// event, п. 187.1 «а», 198.2 ПКУ). But the next money is an advance for the cover, as it is
+    /// for the settlements: the first event. A netting completes the settlement at the new price of
+    /// a held decrease like a payment does.
     Netting,
     /// A netting of our debt against a future supply. What it settles above the unpaid shipments is
     /// an advance of the settlements without a first event: the seller's debt to the buyer
-    /// (`engine::vat::cover::Cover::settle_into_advance`). The next shipment is the first event of
-    /// its whole amount, and a refund of it is no tax document.
+    /// (`module_sdk_ledger::vat::cover::Cover::settle_into_advance`). The next shipment is the
+    /// first event of its whole amount, and a refund of it is no tax document.
     NettingAdvance,
     /// A balance moved to or from the contract by a replacement of a party of the obligation (a
     /// document of [`Cap::PartyChange`]: відступлення права вимоги, переведення боргу,
     /// правонаступництво, ЦКУ ст. 104, 512, 520). It is not a movement of `vat_events`: [`load`]
-    /// reads it from `settlements` (`engine::vat::cover::nettings`), with `gross` signed as the
-    /// register moves it. The balance carries its first event along
-    /// (`engine::vat::cover::Cover::transfer`): the contract that gives it away keeps its cover,
-    /// and the contract that takes it over gets the cover without a tax document of its own,
-    /// because the tax documents of the supply stay with the original party (пп. «д» п. 201.1 ПКУ).
-    /// Its step changes no tax document ([`Step::shift`]).
+    /// reads it from `settlements` (`module_sdk_ledger::vat::cover::nettings`), with `gross` signed
+    /// as the register moves it. The balance carries its first event along
+    /// (`module_sdk_ledger::vat::cover::Cover::transfer`): the contract that gives it away keeps
+    /// its cover, and the contract that takes it over gets the cover without a tax document of its
+    /// own, because the tax documents of the supply stay with the original party (пп. «д» п. 201.1
+    /// ПКУ). Its step changes no tax document ([`Step::shift`]).
     Transfer,
     /// Buyer's money that a payment agent of the seller received and has not yet credited to the
     /// seller's account (`AGENT_HELD`). It is no payment of the first event
-    /// (`engine::vat::cover::Cover::hold`); a shipment settles its goods with it.
+    /// (`module_sdk_ledger::vat::cover::Cover::hold`); a shipment settles its goods with it.
     Held,
     /// Buyer's money that the payment agent credited to the seller's account (`AGENT_CREDIT`). What
     /// was held and no shipment settled becomes a payment: the first event on the date of the
-    /// crediting, of the whole contract value (`engine::vat::cover::Cover::credit`; п. 187.1 «а»,
-    /// 188.1 ПКУ).
+    /// crediting, of the whole contract value (`module_sdk_ledger::vat::cover::Cover::credit`; п.
+    /// 187.1 «а», 188.1 ПКУ).
     Credit,
 }
 
@@ -175,12 +174,24 @@ pub struct ContractKey {
 impl ContractKey {
     /// The key (counterparty, contract) from stored dimensions of a register or a subconto of the
     /// books. Blank means none (no counterparty / no contract). A text that is not an id is a
-    /// damaged database and an error ([`engine::stored_id`]), not the key «без договору».
+    /// damaged database and an error ([`module_sdk_ledger::stored_id`]), not the key «без
+    /// договору».
     pub fn stored(counterparty: Option<&str>, contract: Option<&str>) -> Result<Self> {
         Ok(Self {
-            counterparty: engine::stored_id(counterparty, "вимір «Контрагент»")?,
-            contract: engine::stored_id(contract, "вимір «Договір»")?,
+            counterparty: module_sdk_ledger::stored_id(counterparty, "вимір «Контрагент»")?,
+            contract: module_sdk_ledger::stored_id(contract, "вимір «Договір»")?,
         })
+    }
+
+    /// The rows of `vat_events` or `vat.invoices` of this very key: a purchase without a contract
+    /// (an advance report) is a deal of its own beside the contracts of the same counterparty.
+    pub fn rows(&self) -> DimFilter {
+        let of = |filter: DimFilter, dim: &str, id: Option<Id>| match id {
+            Some(id) => filter.eq(dim, id),
+            None => filter.is_null(dim),
+        };
+        let filter = of(DimFilter::new(), E.counterparty.name(), self.counterparty);
+        of(filter, E.contract.name(), self.contract)
     }
 }
 
@@ -210,7 +221,7 @@ pub struct Event {
     /// `None` for a return of goods and for every other event.
     pub adjustment_reason: Option<&'static str>,
     /// A return whose money is credited as payment for future supplies (`attrs.creditAsAdvance`,
-    /// [`engine::vat::cover::CREDIT_AS_ADVANCE`]).
+    /// `engine::vat::cover::CREDIT_AS_ADVANCE`).
     pub credit_as_advance: bool,
     /// A return to a buyer who is not a VAT payer on its date: the cover falls only with the
     /// refund of the money (п. 192.2 ПКУ).
@@ -240,7 +251,7 @@ pub enum DecreaseDate {
 }
 
 /// The VAT included in `gross` at `percent` («у т. ч. ПДВ», to the kopeck, half away from zero);
-/// none without a percent. Same arithmetic as [`engine::vat::VatRates::in_gross`].
+/// none without a percent. Same arithmetic as [`module_sdk_ledger::vat::VatRates::in_gross`].
 fn vat_of(gross: Amount, percent: Option<Percent>) -> Amount {
     match percent {
         Some(p) => GrossAmount::from_amount(gross)
@@ -284,6 +295,10 @@ pub struct Step {
     /// skips them here; otherwise the VAT of a discount is counted twice and «Контроль ПДВ» waits
     /// for an «advance» on 643.
     pub released: bool,
+    /// The change of the advance by rate that the money of the step made ([`walk`]): the payments of
+    /// a rate above its shipments. Empty for a step of anything but payments, and when the rates of
+    /// the contract do not tell it.
+    pub advances: Vec<(&'static str, Amount)>,
 }
 
 impl Step {
@@ -373,6 +388,37 @@ impl Step {
         )
     }
 
+    /// The part of a payment above the debt it settles, by rate: `(rate, |gross|, |vat|)`. A payment
+    /// of 96 000,00 for an exempt debt of 60 000,00 and an advance of 36 000,00 at 20 % moves the
+    /// cover by the advance alone, at its own rate, not by shares of both parts (п. 187.1 «а», 193.1
+    /// ПКУ). The posting of the payment accrues the same VAT. `None` when the rates do not add up to
+    /// the change of the cover.
+    fn advances_by_rate(&self) -> Option<Vec<(&'static str, Amount, Amount)>> {
+        let delta = self.delta();
+        let total: Amount = self.advances.iter().map(|(_, gross)| *gross).sum();
+        if self.advances.is_empty()
+            || total != delta
+            || self
+                .advances
+                .iter()
+                .any(|(_, gross)| gross.is_positive() != delta.is_positive())
+        {
+            return None;
+        }
+
+        let part = |(rate, gross): &(&'static str, Amount)| {
+            let of_rate = || self.group.events.iter().filter(|e| e.rate == *rate);
+            let paid: Amount = of_rate().map(|e| e.gross).sum();
+            let vat = if paid == *gross {
+                of_rate().map(|e| e.vat).sum::<Amount>().abs()
+            } else {
+                vat_of(gross.abs(), of_rate().find_map(|e| e.percent))
+            };
+            (*rate, gross.abs(), vat)
+        };
+        Some(self.advances.iter().map(part).collect())
+    }
+
     /// Splits `|delta|` by VAT rate into `(rate, gross, vat)`, weighted by the group's events that
     /// moved the cover in the same direction.
     pub fn delta_by_rate(&self) -> Vec<(&'static str, Amount, Amount)> {
@@ -384,6 +430,9 @@ impl Step {
         // the same-day returns of that rate), not a share of the gross of all sales.
         if let Some(nets) = self.net_by_rate() {
             return nets;
+        }
+        if let Some(advances) = self.advances_by_rate() {
+            return advances;
         }
         // Rate → (weight, percent of the rate on the date of the group).
         let mut weights: BTreeMap<&'static str, (Amount, Option<Percent>)> = BTreeMap::new();
@@ -413,237 +462,15 @@ impl Step {
     }
 }
 
-/// Groups events (already in moment order) by document and moment.
-pub fn group_events(events: Vec<Event>) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
-    for e in events {
-        match groups.last_mut() {
-            Some(g) if g.recorder == e.recorder && g.moment == e.moment => g.events.push(e),
-            _ => groups.push(Group {
-                recorder: e.recorder,
-                moment: e.moment,
-                events: vec![e],
-            }),
-        }
-    }
-    groups
-}
-
-/// A decrease of the price held until the settlement at the new price ([`DecreaseDate::UntilSettled`]).
-#[derive(Debug, Clone)]
-struct Held {
-    recorder: Id,
-    /// The key of the first event of the decrease ([`Event::invoice`]).
-    key: Option<Id>,
-    events: Vec<Event>,
-    /// The decrease (with VAT, positive).
-    gross: Amount,
-    /// The shipments of the contract at the new price right after the decrease, less the later
-    /// decreases: the payments that reach it settle the supply at the new price.
-    threshold: Amount,
-    /// The overpayment the decrease made (the seller's debt to the buyer) not refunded,
-    /// credited or settled yet.
-    owed: Amount,
-}
-
-/// Walks the timeline of one contract (events in moment order). A return marked `creditAsAdvance`
-/// gives two steps of its document: the return lowers the cover (an adjustment), then the money it
-/// freed is credited as an advance ([`EventKind::Offset`], a tax invoice on the advance). These are
-/// two events of п. 192.1 and п. 187.1 «а» ПКУ that do not net out.
-///
-/// **A decrease of the price waiting for the settlement** ([`DecreaseDate::UntilSettled`]). The
-/// adjustment is dated with the settlement at the new price (ЗІР 101.15 № 43723). The overpayment
-/// the decrease makes is the seller's debt until it is refunded or credited; then comes the
-/// adjustment. The decrease lowers the shipments at once, but the cover keeps the old value,
-/// `max(0, S + H, P)` with `H` the held decreases, until both of these happen: the payments reach
-/// the shipments at the new price of the moment of the decrease (the debt at the new price is paid
-/// in full), and the overpayment the decrease made is refunded, credited or settled by a later
-/// shipment. Then a step of the decrease's document, dated with the moment that settled it, lowers
-/// the cover: the adjustment on that date. A partial payment gives nothing. There is one
-/// adjustment, on the payment that completes the settlement: the last payment, a netting
-/// ([`EventKind::Netting`]) or the refund of the overpayment («датою події, що остаточно погашає
-/// зобов'язання за новою ціною (остання оплата, взаємозалік, повернення переплати тощо)»). If it is
-/// never settled, there is no adjustment and the liabilities stay.
-///
-/// **A balance moved by a replacement of a party** ([`EventKind::Transfer`]) moves the cover
-/// without a tax document. Its step keeps `before == after` and records the move in
-/// [`Step::shift`]. Every later step reports the cover of the documents (the cover less the shifts
-/// so far), so a debt taken over and paid needs no tax invoice of the new party, and an advance
-/// taken over covers the shipments to it.
-pub fn walk(events: Vec<Event>) -> Vec<Step> {
-    // Holds the cover of every first-event key of the contract (by the invoice for payment; `None`
-    // means by the contract). Every event moves the cover of its own key.
-    let mut covers: BTreeMap<Option<Id>, Cover> = BTreeMap::new();
-    // The cover the balances taken over by a replacement of a party brought ([`Step::shift`]).
-    let mut shifted = Amount::ZERO;
-    let mut held: Vec<Held> = Vec::new();
-    let value = |covers: &BTreeMap<Option<Id>, Cover>, held: &[Held]| -> Amount {
-        covers
-            .iter()
-            .map(|(k, c)| {
-                let h: Amount = held.iter().filter(|x| x.key == *k).map(|x| x.gross).sum();
-                c.value().max_of(c.shipped + h)
-            })
-            .sum()
-    };
-    // Sums the shipments and the payments of the keys the events of a step moved, for its
-    // [`Step::basis`] (the side that raised the cover of its own key).
-    let totals = |covers: &BTreeMap<Option<Id>, Cover>, events: &[Event]| -> (Amount, Amount) {
-        let mut keys: Vec<Option<Id>> = events.iter().map(|e| e.invoice).collect();
-        keys.sort();
-        keys.dedup();
-        // A key without an event has no cover.
-        let of = |k: &Option<Id>| match covers.get(k) {
-            Some(c) => *c,
-            None => Cover::default(),
-        };
-        (
-            keys.iter().map(|k| of(k).shipped).sum(),
-            keys.iter().map(|k| of(k).paid).sum(),
-        )
-    };
-    let mut out = Vec::new();
-    for group in group_events(events) {
-        let before = value(&covers, &held);
-        let mut offsets: Vec<Event> = Vec::new();
-        for e in &group.events {
-            let cover = covers.entry(e.invoice).or_default();
-            match e.kind {
-                EventKind::Shipment => cover.ship(e.gross),
-                EventKind::Payment => cover.pay(e.gross),
-                EventKind::Return => {
-                    // A later decrease lowers the shipments the held decreases of its key wait for.
-                    for h in held.iter_mut().filter(|h| h.key == e.invoice) {
-                        h.threshold -= e.gross.abs();
-                    }
-                    let freed = cover.give_back(e.gross, e.refund_first);
-                    if e.decrease_date == DecreaseDate::UntilSettled {
-                        match held.iter_mut().find(|h| h.recorder == e.recorder) {
-                            Some(h) => {
-                                h.events.push(e.clone());
-                                h.gross += e.gross.abs();
-                                h.threshold = cover.shipped;
-                                h.owed += freed;
-                            }
-                            None => held.push(Held {
-                                recorder: e.recorder,
-                                key: e.invoice,
-                                events: vec![e.clone()],
-                                gross: e.gross.abs(),
-                                threshold: cover.shipped,
-                                owed: freed,
-                            }),
-                        }
-                        continue;
-                    }
-                    if e.credit_as_advance && freed.is_positive() {
-                        let mut offset = e.clone();
-                        offset.kind = EventKind::Offset;
-                        offset.vat = if freed == e.gross.abs() {
-                            e.vat.abs()
-                        } else {
-                            vat_of(freed, e.percent)
-                        };
-                        offset.gross = freed;
-                        offset.credit_as_advance = false;
-                        offsets.push(offset);
-                    }
-                }
-                EventKind::Offset => {}
-                // A netting settles what was shipped and never more, so it is no first event of its
-                // own.
-                EventKind::Netting => {
-                    cover.settle(e.gross);
-                }
-                // What is above the unpaid shipments is the seller's debt, not a payment.
-                EventKind::NettingAdvance => cover.settle_into_advance(e.gross),
-                // A balance moved by a replacement of a party carries its first event along.
-                EventKind::Transfer => cover.transfer(e.gross),
-                // A payment agent first holds the money, then credits it.
-                EventKind::Held => cover.hold(e.gross),
-                EventKind::Credit => cover.credit(e.gross),
-            }
-        }
-        // The debt of the held decreases is what is left of the seller's debt of their key, the
-        // oldest first.
-        for (k, c) in &covers {
-            let mut left = c.owed;
-            for h in held.iter_mut().filter(|h| h.key == *k) {
-                h.owed = h.owed.min_of(left);
-                left -= h.owed;
-            }
-        }
-        let after = value(&covers, &held);
-        // A replacement of a party moves the cover without a tax document: the cover the documents
-        // make is the cover less what the balances taken over brought.
-        let shift = if group.events.iter().all(|e| e.kind == EventKind::Transfer) {
-            after - before
-        } else {
-            Amount::ZERO
-        };
-        let (recorder, moment) = (group.recorder, group.moment);
-        let (shipments, payments) = totals(&covers, &group.events);
-        out.push(Step {
-            group,
-            shipments,
-            payments,
-            before: before - shifted,
-            after: after - shifted - shift,
-            shift,
-            released: false,
-        });
-        shifted += shift;
-        let mut level = after;
-        let mut i = 0;
-        while i < held.len() {
-            let paid = match covers.get(&held[i].key) {
-                Some(c) => c.paid,
-                None => Amount::ZERO,
-            };
-            if held[i].owed.is_positive() || paid < held[i].threshold {
-                i += 1;
-                continue;
-            }
-            let h = held.remove(i);
-            let next = value(&covers, &held);
-            let (shipments, payments) = totals(&covers, &h.events);
-            out.push(Step {
-                group: Group {
-                    recorder: h.recorder,
-                    moment,
-                    events: h.events,
-                },
-                shipments,
-                payments,
-                before: level - shifted,
-                after: next - shifted,
-                shift: Amount::ZERO,
-                released: true,
-            });
-            level = next;
-        }
-        if offsets.is_empty() {
-            continue;
-        }
-        for o in &offsets {
-            covers.entry(o.invoice).or_default().credit(o.gross);
-        }
-        let (shipments, payments) = totals(&covers, &offsets);
-        out.push(Step {
-            group: Group {
-                recorder,
-                moment,
-                events: offsets,
-            },
-            shipments,
-            payments,
-            before: level - shifted,
-            after: value(&covers, &held) - shifted,
-            shift: Amount::ZERO,
-            released: false,
-        });
-    }
-    out
+/// What the document `source` adds to the first event: the rises of the cover in its steps. Its tax
+/// invoice is drawn up on this amount (п. 187.1, 201.1 ПКУ). A payment that a sale of an earlier
+/// date turned into the settlement of a debt adds nothing.
+pub fn rise_of(steps: &[Step], source: &Id) -> Amount {
+    steps
+        .iter()
+        .filter(|s| s.group.recorder == *source)
+        .map(|s| s.delta().max_of(Amount::ZERO))
+        .sum()
 }
 
 /// First-event cover after the last step (zero when there are no events).
@@ -662,9 +489,17 @@ pub const OPENING_BALANCE: &str = "opening_balance";
 /// the one rule of every coverage control: the tax invoices of the sales
 /// (`vat.invoices_cover_first_event`), «Податковий кредит під ризиком» and the complaint
 /// candidates.
-pub fn is_opening(ctx: &dyn engine::BoundedReads, step: &Step) -> Result<bool> {
+pub fn is_opening(ctx: &dyn module_sdk_ledger::BoundedReads, step: &Step) -> Result<bool> {
+    is_opening_recorder(ctx, &step.group.recorder)
+}
+
+/// [`is_opening`] for the document that wrote an event.
+pub fn is_opening_recorder(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    recorder: &Id,
+) -> Result<bool> {
     Ok(ctx
-        .document_opt(&step.group.recorder)?
+        .document_opt(recorder)?
         .is_some_and(|d| recorded_by_opening(&d)))
 }
 
@@ -714,11 +549,11 @@ pub fn opening_rises(ctx: &ReadCtx<'_>, steps: &[Step], period: Option<Period>) 
 /// residence of the buyer: a nonresident under a contract of an ordinary mode buys goods handed
 /// over in Ukraine or services supplied in Ukraine, and its tax invoice is of type 02 or 21
 /// ([`nonresident_reason`](crate::invoices::documents::generator::nonresident_reason)).
-pub fn is_export(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<bool> {
+pub fn is_export(ctx: &dyn module_sdk_ledger::BoundedReads, key: ContractKey) -> Result<bool> {
     let Some(c) = key.contract else {
         return Ok(false);
     };
-    engine::core_catalogs::is_export_contract(ctx, &c)
+    module_sdk_ledger::core_catalogs::is_export_contract(ctx, &c)
 }
 
 /// The supply of a document in hryvnias, used as the base of the supplier's tax invoice or of the
@@ -734,7 +569,7 @@ pub fn is_export(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<boo
 /// hryvnia document gives its totals `gross`, `vat` (1 000 + 200 USD at 41,00 are 41 000 / 8 200
 /// «грн», not 1 000 / 200).
 pub fn supply_in_uah(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     direction: Direction,
 ) -> Result<(Amount, Amount)> {
@@ -776,13 +611,13 @@ pub fn supply_in_uah(
 
 /// The totals of a supply document of another module (a receipt, a return): the amount with VAT and
 /// the VAT, in the currency of its contract. This is the view of the core
-/// (`engine::vat::supply::supply_totals`).
+/// (`module_sdk_ledger::vat::supply::supply_totals`).
 pub fn supply_totals(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<(CurAmount, CurAmount)> {
     let currency = crate::invoices::documents::common::contract_currency_of(ctx, doc)?;
-    let t = engine::vat::supply::supply_totals(doc, currency)?;
+    let t = module_sdk_ledger::vat::supply::supply_totals(doc, currency)?;
     Ok((t.total, t.vat))
 }
 
@@ -800,7 +635,7 @@ pub fn customs_date(doc: &Document) -> Result<Date> {
 /// whatever advance was paid (п. 187.1 «б», п. 187.11 ПКУ). For UAH contracts it is the hryvnia
 /// value of the event.
 fn export_gross(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: ContractKey,
     doc: &Document,
     event: Amount,
@@ -820,7 +655,7 @@ fn export_gross(
         }
     }
     let in_currency = |a| CurAmount::new(a, currency);
-    let cur = engine::vat::supply::supply_totals(doc, currency)?
+    let cur = module_sdk_ledger::vat::supply::supply_totals(doc, currency)?
         .total
         .checked_sub(in_currency(not_object))
         .map_err(|e| Error::internal(e.to_string()))?;
@@ -845,10 +680,10 @@ pub fn load(
 ) -> Result<BTreeMap<ContractKey, Vec<Event>>> {
     let out = load_raw(ctx, org, direction, through, only)?;
     let side = match direction {
-        Direction::Out => engine::settlements::Side::Customer,
-        Direction::In => engine::settlements::Side::Supplier,
+        Direction::Out => module_sdk_ledger::settlements::Side::Customer,
+        Direction::In => module_sdk_ledger::settlements::Side::Supplier,
     };
-    let nets = engine::vat::cover::nettings(
+    let nets = module_sdk_ledger::vat::cover::nettings(
         ctx,
         org,
         side,
@@ -864,7 +699,7 @@ pub fn load(
 /// key without a counterparty has no bounded read and no events here (a document of the first event
 /// always names its counterparty).
 pub fn load_of_key(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     direction: Direction,
     through: MomentBound,
@@ -875,16 +710,16 @@ pub fn load_of_key(
     };
     let out = raw_of_key(ctx, org, direction, through, key)?;
     let side = match direction {
-        Direction::Out => engine::settlements::Side::Customer,
-        Direction::In => engine::settlements::Side::Supplier,
+        Direction::Out => module_sdk_ledger::settlements::Side::Customer,
+        Direction::In => module_sdk_ledger::settlements::Side::Supplier,
     };
-    let nets = engine::vat::cover::nettings_of_key(
+    let nets = module_sdk_ledger::vat::cover::nettings_of_key(
         ctx,
         org,
         side,
         through,
-        engine::typed::Ref::new(cp),
-        key.contract.map(engine::typed::Ref::new),
+        module_sdk_ledger::typed::Ref::new(cp),
+        key.contract.map(module_sdk_ledger::typed::Ref::new),
     )?;
     finish(ctx, org, direction, out, nets)
 }
@@ -895,7 +730,7 @@ pub fn load_of_key(
 /// counterparty (a sale to an anonymous buyer) has no bounded read of its other documents, so its
 /// events are those of `doc` alone: no advance and no netting is of an anonymous buyer.
 pub fn load_of_document(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     direction: Direction,
     through: MomentBound,
@@ -942,7 +777,7 @@ pub fn load_of_document(
 /// The register events of one contract key ([`load_raw`] with `only`, by the key of `vat_events`);
 /// a key without a counterparty has none ([`load_of_key`]).
 fn raw_of_key(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     direction: Direction,
     through: MomentBound,
@@ -954,180 +789,19 @@ fn raw_of_key(
     let movements = match preloaded(org, direction, through, Some(key)) {
         Some(m) => m,
         None => {
-            let mut k = RegKey::of(cp).eq(E.direction.name(), direction.code());
-            if let Some(c) = key.contract {
-                k = k.eq(E.contract.name(), c);
-            }
+            let of_supplier = RegKey::of(cp).eq(E.direction.name(), direction.code());
+            let k = match key.contract {
+                Some(c) => of_supplier.eq(E.contract.name(), c),
+                None => of_supplier.is_null(E.contract.name()),
+            };
             ctx.key_movements(EVENTS, org, &k, None, Some(through))?
         }
     };
     events_of(ctx, movements)
 }
 
-/// What [`load`] and [`load_of_key`] add to the events of the register: the refund-first rule of a
-/// return to a non-payer, the dates of an export, the decrease of the price held until the
-/// settlement, the nettings `nets` of the side, and an increase of the price before the payments of
-/// its date.
-fn finish(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    direction: Direction,
-    mut out: BTreeMap<ContractKey, Vec<Event>>,
-    nets: Vec<engine::vat::cover::Netting>,
-) -> Result<BTreeMap<ContractKey, Vec<Event>>> {
-    if direction == Direction::Out {
-        // п. 192.2 ПКУ: a return to a buyer who is not a VAT payer lowers the liabilities only
-        // with the refund of the money
-        for (key, events) in out.iter_mut() {
-            if !events.iter().any(|e| e.kind == EventKind::Return) {
-                continue;
-            }
-            let card = match key.counterparty {
-                Some(cp) => ctx.catalog_item_opt(&cp)?,
-                None => None,
-            };
-            for e in events.iter_mut().filter(|e| e.kind == EventKind::Return) {
-                e.refund_first = refund_first(card.as_ref().map(|c| &c.data), e.moment.date)?;
-            }
-        }
-        for (key, events) in out.iter_mut() {
-            if !is_export(ctx, *key)? {
-                continue;
-            }
-            events.retain(|e| e.kind != EventKind::Payment);
-            let mut docs: BTreeMap<Id, Option<Document>> = BTreeMap::new();
-            for e in events.iter_mut() {
-                let doc = match docs.get(&e.recorder) {
-                    Some(d) => d.clone(),
-                    None => {
-                        let d = ctx.document_opt(&e.recorder)?;
-                        docs.insert(e.recorder, d.clone());
-                        d
-                    }
-                };
-                let Some(doc) = doc else {
-                    continue;
-                };
-                if e.kind == EventKind::Shipment {
-                    // There is one event per rate, and an export document carries one zero rate.
-                    e.gross = export_gross(ctx, *key, &doc, e.gross)?;
-                }
-                let md = customs_date(&doc)?;
-                if md > e.moment.date {
-                    e.moment = Moment::new(md, e.moment.seq);
-                }
-            }
-            events.sort_by_key(|e| e.moment);
-        }
-        // By the policy on the date of the decrease, a decrease of the price waits for the
-        // settlement at the new price (not for an export: its payments are no first event and are
-        // left out of the timeline). The answer is about the price; a decrease of the volume of
-        // services (`QTY`, code 102) keeps its own date.
-        let held = |e: &Event| {
-            e.kind == EventKind::Return
-                && e.adjustment_reason == Some("PRICE")
-                && !e.credit_as_advance
-                && e.decrease_date == DecreaseDate::Own
-        };
-        let mut by_date: BTreeMap<Date, bool> = BTreeMap::new();
-        for (key, events) in out.iter_mut() {
-            if !events.iter().any(held) || is_export(ctx, *key)? {
-                continue;
-            }
-            for e in events.iter_mut().filter(|e| held(e)) {
-                let date = e.moment.date;
-                let settles = match by_date.get(&date) {
-                    Some(v) => *v,
-                    None => {
-                        let v = crate::model::policy::VatPolicy::load(ctx, org, date)?
-                            .price_decrease_date
-                            == crate::model::policy::PriceDecreaseDate::Settlement;
-                        by_date.insert(date, v);
-                        v
-                    }
-                };
-                if settles {
-                    e.decrease_date = DecreaseDate::UntilSettled;
-                }
-            }
-        }
-    }
-    // The nettings of the side's debts settle the shipments of the cover. This holds for the
-    // supplier side too: the money paid after a netting is an advance, the first event of the tax
-    // credit (п. 198.2 ПКУ), and a netting that settles the debt at the new price completes the
-    // settlement. It applies only where a payment is a first event
-    // (`engine::vat::cover::nettings`), not for an export (its payments are left out).
-    let mut touched = false;
-    let history = if nets.is_empty() {
-        None
-    } else {
-        Some(VatRateHistory::read(ctx)?)
-    };
-    for n in nets {
-        let key = ContractKey {
-            counterparty: n.counterparty,
-            contract: n.contract,
-        };
-        if direction == Direction::Out && is_export(ctx, key)? {
-            continue;
-        }
-        let (kind, vat, events) = match n.kind {
-            // A contract without events of the first event has nothing to settle.
-            NettingKind::Offset => match out.get_mut(&key) {
-                Some(events) => (EventKind::Netting, Amount::ZERO, events),
-                None => continue,
-            },
-            // A netting advance is kept even before the first shipment: the shipment that takes it
-            // is the first event of its whole amount.
-            NettingKind::IntoAdvance => (
-                EventKind::NettingAdvance,
-                Amount::ZERO,
-                out.entry(key).or_default(),
-            ),
-            // A contract that takes a balance over may have no event of its own yet.
-            NettingKind::Transfer => (EventKind::Transfer, n.vat, out.entry(key).or_default()),
-        };
-        touched = true;
-        // An offset carries no VAT; a transfer carries the VAT of the balance it takes over. The
-        // rate of either is the basic rate of its date.
-        let (rate, percent) = match &history {
-            Some(h) => {
-                let rates = h.on(n.moment.date)?;
-                let code = rates.standard()?.code();
-                (code, rates.percent_of(code))
-            }
-            None => continue,
-        };
-        events.push(Event {
-            recorder: n.recorder,
-            moment: n.moment,
-            kind,
-            gross: n.amount,
-            vat,
-            rate,
-            percent,
-            sale_date: None,
-            adjusts: None,
-            adjustment_reason: None,
-            credit_as_advance: false,
-            refund_first: false,
-            decrease_date: DecreaseDate::Own,
-            invoice: n.invoice,
-        });
-    }
-    if touched {
-        for events in out.values_mut() {
-            events.sort_by_key(|e| e.moment);
-        }
-    }
-    if direction == Direction::Out {
-        price_increase::before_payments(ctx, org, &mut out)?;
-    }
-    Ok(out)
-}
-
 fn load_raw(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     direction: Direction,
     through: MomentBound,
@@ -1136,15 +810,13 @@ fn load_raw(
     let movements = match preloaded(org, direction, through, only) {
         Some(m) => m,
         None => {
-            let mut filter = DimFilter::new().eq(E.direction.name(), direction.code());
-            if let Some(k) = only {
-                filter = filter
-                    .eq_opt(E.counterparty.name(), k.counterparty)
-                    .eq_opt(E.contract.name(), k.contract);
-            }
+            let of = match only {
+                Some(k) => k.rows(),
+                None => DimFilter::new(),
+            };
             ctx.movements(
                 &MovementQuery::new(EVENTS, *org)
-                    .filter(filter)
+                    .filter(of.eq(E.direction.name(), direction.code()))
                     .through(through),
             )?
         }
@@ -1154,7 +826,7 @@ fn load_raw(
 
 /// Turns movements of `vat_events` into events of the first event, grouped by contract.
 fn events_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     movements: Vec<StoredMovement>,
 ) -> Result<BTreeMap<ContractKey, Vec<Event>>> {
     let mut out: BTreeMap<ContractKey, Vec<Event>> = BTreeMap::new();
@@ -1170,6 +842,12 @@ fn events_of(
         };
         let price_increase = event == VatEventKind::PriceIncrease;
         let attrs = m.attrs_as::<VatEventAttrs>()?;
+        // The money of a return credited to another deal.
+        let kind = if kind == EventKind::Payment && attrs.credit_as_advance == Some(true) {
+            EventKind::Offset
+        } else {
+            kind
+        };
         let adjusts = if price_increase { attrs.sale } else { None };
         let amount = m.row.amount(E.amount_with_vat.name())?;
         let vat = m.row.amount(E.vat_amount.name())?;
@@ -1198,8 +876,7 @@ fn events_of(
         };
         let (gross, vat) = match kind {
             EventKind::Return => (-amount.abs(), -vat.abs()),
-            // An offset and a netting are not movements of `vat_events` (`EventKind::of` does not
-            // give them).
+            // A netting is not a movement of `vat_events` (`EventKind::of` does not give it).
             EventKind::Shipment
             | EventKind::Payment
             | EventKind::Offset
@@ -1264,7 +941,7 @@ pub fn cover_of(
 /// while the invoices issued against the earlier, higher cover stay valid until the adjustment is
 /// registered (пп. 192.1.1 ПКУ, the last paragraph). `cover = rises − falls`.
 pub fn cover_moves_of(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     direction: Direction,
     key: ContractKey,
@@ -1286,13 +963,21 @@ pub fn cover_moves_of(
     Ok(out)
 }
 
+mod apart;
+mod finish;
+mod misplaced;
 mod preload;
 mod price_increase;
 mod special;
+mod walk;
 
+pub use apart::steps;
+use finish::finish;
+pub use misplaced::{MisplacedReturns, misplaced_returns};
 pub(crate) use preload::Preload;
 use preload::preloaded;
 pub use special::{SpecialEvent, SpecialKind, load_special};
+pub use walk::{group_events, walk};
 
 #[cfg(test)]
 mod tests;

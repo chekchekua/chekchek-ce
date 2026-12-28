@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show immutable;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'dashboard_slots.dart';
+import '../../core/menu.dart';
 import '../../core/api/artifacts.dart';
 import '../../core/format/formatters.dart';
 import '../../core/format/period.dart';
@@ -10,19 +12,8 @@ import '../../core/json.dart';
 import '../../core/models/models.dart';
 import '../../core/providers.dart';
 import '../../core/reload_on_changes.dart';
-import '../../shell/routes.dart';
-import '../sections/sections_provider.dart';
+import '../../core/routes.dart';
 import '../../core/session_epoch.dart';
-
-/// Key of the dashboard providers: organization and working period.
-typedef DashboardKey = ({String org, Period period});
-
-/// A change that the dashboard figures follow: a document, a month closing or a
-/// period lock.
-bool dashboardChanged(ChangeNotification c) =>
-    c.isDocument ||
-    c.kind == AuditEntity.closing ||
-    c.kind == AuditEntity.period;
 
 // --- unposted documents ----------------------------------------------------
 
@@ -59,7 +50,9 @@ Future<List<String>?> postableDocTypes(Ref ref) async {
 const _noDocs = Paged<DocListItem>(items: [], total: 0);
 
 /// Draft documents dated within the working period (of the types that are
-/// posted: [postableDocTypes]).
+/// posted: [postableDocTypes]), without those marked for deletion: nobody is
+/// going to post them, and the closing and the signals of the sections do not
+/// count them either.
 final unpostedDocsProvider = FutureProvider.autoDispose
     .family<Paged<DocListItem>, DashboardKey>((ref, key) async {
       keepForSession(ref);
@@ -74,6 +67,7 @@ final unpostedDocsProvider = FutureProvider.autoDispose
             from: key.period.fromIso,
             to: key.period.toIso,
             status: DocStatus.draft,
+            includeDeleted: false,
             limit: unpostedPreviewLimit,
           );
     });
@@ -102,8 +96,8 @@ class OutsideDrafts {
   /// day before the period. `null` when there are none.
   ({String from, String to})? get beforeRange => before > 0
       ? (
-          from: earliest ?? shiftIsoDate(period.fromIso, -1),
-          to: shiftIsoDate(period.fromIso, -1),
+          from: earliest ?? Fmt.shiftIso(period.fromIso, -1),
+          to: Fmt.shiftIso(period.fromIso, -1),
         )
       : null;
 
@@ -111,16 +105,10 @@ class OutsideDrafts {
   /// to the latest one. `null` when there are none.
   ({String from, String to})? get afterRange => after > 0
       ? (
-          from: shiftIsoDate(period.toIso, 1),
-          to: latest ?? shiftIsoDate(period.toIso, 1),
+          from: Fmt.shiftIso(period.toIso, 1),
+          to: latest ?? Fmt.shiftIso(period.toIso, 1),
         )
       : null;
-}
-
-/// `YYYY-MM-DD` shifted by [days].
-String shiftIsoDate(String iso, int days) {
-  final d = Fmt.parseIso(iso)!;
-  return Fmt.iso(DateTime(d.year, d.month, d.day + days));
 }
 
 /// Drafts before and after the working period («Поза робочим періодом: N
@@ -142,16 +130,18 @@ final draftsOutsidePeriodProvider = FutureProvider.autoDispose
         api.docList(
           org: key.org,
           types: types,
-          to: shiftIsoDate(key.period.fromIso, -1),
+          to: Fmt.shiftIso(key.period.fromIso, -1),
           status: DocStatus.draft,
+          includeDeleted: false,
           limit: 1,
           ascending: true,
         ),
         api.docList(
           org: key.org,
           types: types,
-          from: shiftIsoDate(key.period.toIso, 1),
+          from: Fmt.shiftIso(key.period.toIso, 1),
           status: DocStatus.draft,
+          includeDeleted: false,
           limit: 1,
           ascending: false,
         ),
@@ -175,15 +165,15 @@ String draftsWord(int n) {
   return 'чернеток';
 }
 
-/// Journal location with a one-off filter (`?status=…&from=…&to=…`).
-String journalLocation({DocStatus? status, String? from, String? to}) => Uri(
-  path: AppRoutes.documents,
-  queryParameters: {
-    if (status != null) 'status': status.name,
-    'from': ?from,
-    'to': ?to,
-  },
-).toString();
+/// The journal of the unposted documents dated [from]–[to]: exactly what the
+/// dashboard counts, so without those marked for deletion.
+String unpostedJournalLocation({required String from, required String to}) =>
+    AppRoutes.documentJournal(
+      status: DocStatus.draft.name,
+      from: from,
+      to: to,
+      includeDeleted: false,
+    );
 
 // --- period lock -----------------------------------------------------------
 

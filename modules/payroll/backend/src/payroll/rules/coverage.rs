@@ -7,21 +7,29 @@
 //!   paid no later than seven days after the month ends (КЗпП ст. 115 ч. 1; Закон № 108/95-ВР
 //!   ст. 24 **(unverified)**). The event is the month, and its deadline is the seventh day of the
 //!   next month; the closing stops on it with an error.
-//! * `payroll.absences_accrued` (`Cl·Warn`): a sick leave closed in the month (the employer's days)
-//!   and a leave paid by the average in the month are accrued by that month's payroll (a row of a
+//! * `payroll.absences_accrued` (`Cl·Warn`): a sick leave whose benefit belongs to the month
+//!   ([`accrual_month`]) and a leave paid by the average in the month are accrued by that month's payroll (a row of a
 //!   monthly or first-half payroll names the absence document): КЗпП ст. 115; Закон «Про відпустки»
 //!   ст. 21 **(unverified)**. It is a warning with no deadline.
 
 use std::collections::BTreeSet;
 
-use engine::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
-use engine::prelude::*;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::{CoverageByDeadline, Deadline, Event, Uncovered};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
+use module_sdk_ledger::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use crate::hr::Employee;
 use crate::hr::{AbsenceKind, Absences, Timeline};
+use crate::payroll::calc::lighter_work;
+use crate::payroll::calc::sick::accrual_month;
 use crate::payroll::calc::{ACCRUAL_DOC, PayrollDocs, T_ACCRUALS, doc_period};
+use crate::payroll::documents::payroll_accrual::model::AccrualLine;
+use crate::payroll::documents::piece_work::trip::{is_paid_by_measures, trips_of};
+use crate::payroll::documents::sick_leave::sums_entered_by_hand;
+use crate::payroll::model::catalogs::accrual_kind::{Kinds, Method};
 use crate::payroll::rules::{SINCE, closing_months};
 
 /// Code of `payroll.month_accrued`.
@@ -113,7 +121,7 @@ fn months_with_staff(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Ev
             key: json!({"month": p}),
             date: p.last_day(),
             document: None,
-            amount: kernel::Exact::new(Decimal::ONE),
+            amount: Exact::new(Decimal::ONE),
             label: format!(
                 "У місяці працює працівників: {n}, а проведеного документа «Нарахування зарплати» немає"
             ),
@@ -173,20 +181,32 @@ pub const MONTH_ACCRUED: CoverageByDeadline = CoverageByDeadline::new(
         .legal_paths(&[ACCRUAL_DOC])
 });
 
-/// The absences of the closing months the payroll has to accrue: a sick leave closed in the
-/// month, a leave paid by the average overlapping it.
+/// The absences of the closing months the payroll has to accrue: a sick leave of the month
+/// ([`accrual_month`]), a leave paid by the average overlapping it. The benefit assigned after the
+/// month the leaf is closed in is due also to a person dismissed since.
 fn absences_due(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> {
     let months = closing_months(ctx, org, area)?;
     if months.is_empty() {
         return Ok(Vec::new());
     }
     let absences = Absences::load(&ctx.read, org, None)?;
+    let staff = staff(&ctx.read, org)?;
     let mut out = Vec::new();
     for p in months {
-        for (emp, _) in employed(ctx, org, p)? {
-            for a in absences.of(&emp.id) {
+        for (emp, tl) in &staff {
+            let is_employed = tl.employed_any(p.first_day(), p.last_day());
+            for a in absences.of(&emp.id).chain(absences.at_work_of(&emp.id)) {
+                let mut is_assigned_later = false;
                 let due = match a.kind {
-                    AbsenceKind::Sick => p.contains(a.to),
+                    AbsenceKind::Sick if a.is_at_work() => match ctx.read.document_opt(&a.doc)? {
+                        Some(d) => lighter_work::accrual_month(a.to, d.date) == p,
+                        None => false,
+                    },
+                    AbsenceKind::Sick => {
+                        let month = accrual_month(&ctx.read, org, a)?;
+                        is_assigned_later = month > Period::of(a.to);
+                        month == p
+                    }
                     // The days paid by the average: a leave, a business trip, the military service
                     // before 19.07.2022 (ч. 3 ст. 119 КЗпП).
                     AbsenceKind::AveragePaid | AbsenceKind::MilitaryAverage => {
@@ -200,14 +220,24 @@ fn absences_due(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>>
                     | AbsenceKind::Suspension
                     | AbsenceKind::Mobilization => false,
                 };
-                if !due {
+                if !due || !(is_employed || is_assigned_later) {
                     continue;
                 }
+                let mut key = json!({"employee": emp.id, "document": a.doc, "month": p});
+                if a.kind == AbsenceKind::Sick
+                    && !a.is_at_work()
+                    && sums_entered_by_hand(&ctx.read, &ctx.read.document(&a.doc)?, emp, a.from)?
+                {
+                    key[BY_HAND] = json!(true);
+                    if is_assigned_later {
+                        key[CLOSED_IN] = json!(Period::of(a.to));
+                    }
+                }
                 out.push(Event {
-                    key: json!({"employee": emp.id, "document": a.doc, "month": p}),
+                    key,
                     date: p.last_day(),
                     document: Some(a.doc),
-                    amount: kernel::Exact::new(Decimal::ONE),
+                    amount: Exact::new(Decimal::ONE),
                     label: format!(
                         "{}: {} {} не нараховано в зарплаті за {}",
                         emp.name,
@@ -223,33 +253,88 @@ fn absences_due(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>>
     Ok(out)
 }
 
-/// The absence document is the source of a row of a posted payroll (monthly or first-half).
+/// The mark of an event whose sums the program does not calculate: the payroll has them as a row
+/// entered by hand, which names no document.
+const BY_HAND: &str = "byHand";
+
+/// The month the leaf of a [`BY_HAND`] event is closed in, when the benefit was assigned later: the
+/// row may stand there too.
+const CLOSED_IN: &str = "closedIn";
+
+/// What the posted payrolls accrued for the absences.
+#[derive(Default)]
+struct AccruedAbsences {
+    /// The absence documents the rows name.
+    sources: BTreeSet<Id>,
+    /// The sick pay entered by hand: the employee and the month of the document or of the row.
+    by_hand: BTreeSet<(Id, Period)>,
+}
+
+impl AccruedAbsences {
+    /// Reads the rows of a posted payroll of month `p`.
+    fn add(&mut self, rows: &[Row], kinds: &Kinds, p: Option<Period>) -> Result<()> {
+        add_sources(rows, &mut self.sources)?;
+        for r in rows {
+            let sick = kinds
+                .of_row(r)?
+                .is_some_and(|k| matches!(k.method, Method::SickEmployer | Method::SickPfu));
+            let Some(employee) = r.read(AccrualLine::F.employee)? else {
+                continue;
+            };
+            if !sick || r.read(AccrualLine::F.source_doc)?.is_some() {
+                continue;
+            }
+            let action = r.read(AccrualLine::F.action_period)?;
+            for month in [p, action].into_iter().flatten() {
+                self.by_hand.insert((employee.id(), month));
+            }
+        }
+        Ok(())
+    }
+
+    fn covers(&self, absence: Id, e: &Event) -> bool {
+        let by_hand = e.key.get(BY_HAND).is_some();
+        let month = Period::of(e.date);
+        self.sources.contains(&absence)
+            || by_hand
+                && self.by_hand.iter().any(|(id, p)| {
+                    (*p == month || e.key.get(CLOSED_IN) == Some(&json!(p)))
+                        && e.key["employee"] == json!(id)
+                })
+    }
+}
+
+/// The absence document is the source of a row of a posted payroll (monthly or first-half), or its
+/// sum is entered there by hand ([`BY_HAND`]).
 fn absence_accrued(ctx: &CheckCtx<'_>, org: &Id, e: &Event, _deadline: Date) -> Result<Decimal> {
     let Some(absence) = e.document else {
         return Ok(Decimal::ONE);
     };
     // Reads the sources of the posted payroll rows once for the check; a failed read is an error of
     // the check, not «not accrued».
-    let sources = ctx.shared_typed(
+    let accrued = ctx.shared_typed(
         &format!("payroll.absence_sources:{org}"),
-        || -> Result<BTreeSet<Id>> {
+        || -> Result<AccruedAbsences> {
             let docs = PayrollDocs::load(&ctx.read, org, None)?;
-            let mut sources: BTreeSet<Id> = BTreeSet::new();
+            let kinds = Kinds::load(&ctx.read)?;
+            let mut accrued = AccruedAbsences::default();
             for id in &docs.ids {
-                add_sources(ctx.read.document(id)?.rows(T_ACCRUALS), &mut sources)?;
+                let doc = ctx.read.document(id)?;
+                accrued.add(doc.rows(T_ACCRUALS), &kinds, doc_period(&doc)?)?;
             }
-            Ok(sources)
+            // The orders of a trip pay its days.
+            let trips = trips_of(&ctx.read, &accrued.sources)?;
+            accrued.sources.extend(trips);
+            Ok(accrued)
         },
     );
-    let sources = match &*sources {
-        Ok(s) => s,
+    let accrued = match &*accrued {
+        Ok(a) => a,
         Err(e) => return Err(e.clone()),
     };
-    Ok(if sources.contains(&absence) {
-        Decimal::ONE
-    } else {
-        Decimal::ZERO
-    })
+    let is_paid = accrued.covers(absence, e)
+        || is_paid_by_measures(&ctx.read, Ref::new(*org), &absence, &accrued.sources)?;
+    Ok(if is_paid { Decimal::ONE } else { Decimal::ZERO })
 }
 
 /// Adds the source documents of a posted payroll's `rows` to `out`; a source that cannot be read is
@@ -268,9 +353,14 @@ fn absence_message(u: &Uncovered<'_>) -> String {
 }
 
 /// A warning with no deadline: the template's `until` would turn it into a closing error the next
-/// day.
-fn absence_finish(mut f: Finding, _: &Uncovered<'_>) -> Finding {
+/// day. A sick leave without sums ([`BY_HAND`]) has its own cause: another calculation would not
+/// accrue it either.
+fn absence_finish(mut f: Finding, u: &Uncovered<'_>) -> Finding {
     f.deadline = None;
+    if u.event.key.get(BY_HAND).is_some() {
+        f.cause = Some("У лікарняному немає суми: до хвороби працівник був у трудових відносинах менше календарного місяця, і допомоги за п. 27 Порядку № 1266 програма не рахує".into());
+        f.fix = Some("Визначте суму й додайте в «Нарахування зарплати» рядок з видом лікарняних — за рахунок роботодавця чи за рахунок ПФУ".into());
+    }
     f
 }
 
@@ -306,8 +396,7 @@ pub const ABSENCES_ACCRUED: CoverageByDeadline = CoverageByDeadline::new(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payroll::documents::payroll_accrual::model::AccrualLine;
-    use engine::typed::{Link, TypedRow};
+    use module_sdk_ledger::typed::Link;
     use rust_decimal_macros::dec;
 
     /// A payroll row with the fields that `fill` sets.

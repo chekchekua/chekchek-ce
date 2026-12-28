@@ -3,6 +3,8 @@
 //! `AppBuilder::closing_step`, and the core names the system document the steps write on behalf
 //! of with `AppBuilder::closing_recorder`.
 
+use std::sync::Arc;
+
 use chrono::NaiveDate;
 use kernel::{Id, Period};
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::ctx::{ReadCtx, WriteCtx};
 use crate::document::MovementSet;
 use crate::error::{Error, Result};
+use crate::platform::audit::CardHistory;
 use crate::platform::ledger::derived::{CalcScope, DerivedTx};
 use crate::platform::ledger::info::InfoSource;
 use crate::platform::ledger::registers::Recorder;
@@ -776,6 +779,17 @@ macro_rules! closing_step_kind {
     };
 }
 
+/// How a closing step computes the sum of its month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningTotal {
+    /// From the data of the month alone.
+    None,
+    /// The total since the beginning of the year less what the books of the year have.
+    OfYear,
+    /// The total on the last day of the month less what the books have.
+    OfBooks,
+}
+
 /// A step of month/year closing.
 #[engine_macros::scoped]
 pub trait ClosingStep: Send + Sync {
@@ -789,12 +803,27 @@ pub trait ClosingStep: Send + Sync {
     /// [`crate::accounting::closing::fingerprint::RecloseCause::StepVersion`]. There is no default:
     /// a new step starts at `1`, and a corrected step gets no «detector for the old bases».
     fn version(&self) -> u32;
+    /// The code of the changed rule ([`crate::rule_start`]) that a step added after a release starts
+    /// by in the databases of earlier releases. A month closed before the step existed then stays
+    /// current: the step does nothing for the months through the last day the rule keeps. `None`:
+    /// a new step makes the closed months «потребує перезакриття».
+    fn added_by_rule(&self) -> Option<&'static str> {
+        None
+    }
     /// Execution order: 10, 20, … (unique). With `0` (the default) the step has no fixed number and
     /// is placed by the steps it names in [`ClosingStep::after`], so a module states what it
     /// depends on rather than the step numbers of other modules: `build` gives it the first free
     /// number after the latest of them.
     fn order(&self) -> u32 {
         0
+    }
+
+    /// Whether the step takes off what the books already have from a running total, so that the
+    /// difference of a month closed by a former calculation of the step (an update corrected it,
+    /// and the month stays as it was closed) lands in the sum of `period` by itself. The closing of
+    /// `period` then says so (`engine.earlier_month_difference`).
+    fn running_total(&self, _period: Period) -> RunningTotal {
+        RunningTotal::None
     }
 
     /// Codes of the steps or milestones this step runs after (after a milestone means after every
@@ -825,6 +854,21 @@ pub trait ClosingStep: Send + Sync {
     /// [`StepCtx`].
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome>;
 
+    /// The cards this step computed the closed month `period` from that differ now in what it read
+    /// of them. The fingerprint of the closing holds the ledger and the registers, not the cards,
+    /// so a step that reads a card compares it itself: with the card as it was at the closing
+    /// (`history`), and only in the fields it reads, because a card is also saved for what no
+    /// closing uses (a bank account, a phone). Such a month «потребує перезакриття» with the cards
+    /// and the fields as its cause. By default the step reads no cards.
+    fn changed_cards(
+        &self,
+        _history: &CardHistory<'_, '_>,
+        _org: &Id,
+        _period: Period,
+    ) -> Result<ChangedCards> {
+        Ok(ChangedCards::default())
+    }
+
     /// Whether the step belongs to legal entity accounting (Закон № 996-XIV applies to legal
     /// entities, ст. 2 ч. 1). Such a step does not apply to a ФОП, and the closing screen and
     /// printout omit it while it has done nothing (`engine::closing::applicability`).
@@ -837,6 +881,15 @@ pub trait ClosingStep: Send + Sync {
     /// (`engine::closing::applicability::decide`). `None` means the step applies wherever its
     /// module does.
     fn applies(&self) -> Option<crate::platform::meta::sections::Visibility> {
+        None
+    }
+
+    /// The profile the step is about, with the reason shown when the organization is not such on
+    /// the last day of the month («єдиний податок»). Like [`ClosingStep::legal_entity_only`], it
+    /// only hides a step that did nothing: the step runs whatever it says, because a month after a
+    /// change of the tax system may still correct the tax of the months before it. `None` means the
+    /// step is shown wherever it applies.
+    fn concerns(&self) -> Option<(crate::platform::meta::sections::Visibility, &'static str)> {
         None
     }
 
@@ -887,6 +940,40 @@ pub trait ClosingStep: Send + Sync {
     }
 }
 
+/// What [`ClosingStep::changed_cards`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedCards {
+    pub cards: Vec<ChangedCard>,
+    /// The step could not tell what the cards were at the closing (the history has no such
+    /// versions), so the month counts as changed: `cards` then lists the cards changed since,
+    /// possibly none.
+    pub unknown: bool,
+}
+
+impl ChangedCards {
+    /// Nothing the step read has changed.
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty() && !self.unknown
+    }
+}
+
+/// A card that differs from what a closing step read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedCard {
+    /// The code of the catalog.
+    pub catalog: String,
+    pub id: Id,
+    pub title: String,
+    /// The labels of the fields that differ; empty for a card added since the closing, or for one
+    /// whose earlier version is not known ([`ChangedCards::unknown`]).
+    pub fields: Vec<String>,
+    /// The card was added since the closing.
+    pub added: bool,
+    /// Who changed it last, if the journal names the user, and when (UTC).
+    pub by: Option<String>,
+    pub at: String,
+}
+
 /// [`ClosingStep::skip_reason`] of a check that found nothing to report.
 pub const SKIP_CHECK_PASSED: &str = "Перевірку виконано: зауважень немає";
 /// [`ClosingStep::skip_reason`] of a step that writes, when the month has nothing for it.
@@ -906,6 +993,12 @@ impl<S: ClosingStep> ClosingStep for RegisteredStep<S> {
     }
     fn version(&self) -> u32 {
         self.0.version()
+    }
+    fn added_by_rule(&self) -> Option<&'static str> {
+        self.0.added_by_rule()
+    }
+    fn running_total(&self, period: Period) -> RunningTotal {
+        self.0.running_total(period)
     }
     fn order(&self) -> u32 {
         self.0.order()
@@ -931,6 +1024,14 @@ impl<S: ClosingStep> ClosingStep for RegisteredStep<S> {
             .collect();
         Ok(out)
     }
+    fn changed_cards(
+        &self,
+        history: &CardHistory<'_, '_>,
+        org: &Id,
+        period: Period,
+    ) -> Result<ChangedCards> {
+        self.0.changed_cards(history, org, period)
+    }
     fn posts_to(&self) -> &[&str] {
         self.0.posts_to()
     }
@@ -945,6 +1046,9 @@ impl<S: ClosingStep> ClosingStep for RegisteredStep<S> {
     }
     fn applies(&self) -> Option<crate::platform::meta::sections::Visibility> {
         self.0.applies()
+    }
+    fn concerns(&self) -> Option<(crate::platform::meta::sections::Visibility, &'static str)> {
+        self.0.concerns()
     }
     fn processors(&self) -> &[&str] {
         self.0.processors()
@@ -970,6 +1074,12 @@ impl ClosingStep for Placed {
     fn version(&self) -> u32 {
         self.step.version()
     }
+    fn added_by_rule(&self) -> Option<&'static str> {
+        self.step.added_by_rule()
+    }
+    fn running_total(&self, period: Period) -> RunningTotal {
+        self.step.running_total(period)
+    }
     fn order(&self) -> u32 {
         self.order
     }
@@ -988,6 +1098,14 @@ impl ClosingStep for Placed {
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         self.step.run(cx, org, period)
     }
+    fn changed_cards(
+        &self,
+        history: &CardHistory<'_, '_>,
+        org: &Id,
+        period: Period,
+    ) -> Result<ChangedCards> {
+        self.step.changed_cards(history, org, period)
+    }
     fn posts_to(&self) -> &[&str] {
         self.step.posts_to()
     }
@@ -1003,6 +1121,9 @@ impl ClosingStep for Placed {
     fn applies(&self) -> Option<crate::platform::meta::sections::Visibility> {
         self.step.applies()
     }
+    fn concerns(&self) -> Option<(crate::platform::meta::sections::Visibility, &'static str)> {
+        self.step.concerns()
+    }
     fn processors(&self) -> &[&str] {
         self.step.processors()
     }
@@ -1016,151 +1137,216 @@ impl ClosingStep for Placed {
 /// step), then checks `after` and `before` of every step. `modules` holds each step's module, for
 /// the error messages.
 pub(crate) fn place_steps(
-    steps: &mut [std::sync::Arc<dyn ClosingStep>],
+    steps: &mut [Arc<dyn ClosingStep>],
     modules: &[String],
     milestones: &[&str],
     errors: &mut Vec<String>,
 ) {
-    // saturate: a step without a module (an index out of the list) is named by an empty module in the message
-    let module = |i: usize| modules.get(i).map_or("", String::as_str);
-    let mut used: std::collections::BTreeSet<u32> = steps
+    let used = steps
         .iter()
         .map(|s| s.order())
         .filter(|o| *o != 0)
         .collect();
-    // A step's order, or that of the steps completing a milestone (the latest for `after`, the
-    // earliest for `before`); `Some(0)` means one of them is not placed yet.
-    let resolve =
-        |steps: &[std::sync::Arc<dyn ClosingStep>], name: &str, latest: bool| -> Option<u32> {
-            if let Some(s) = steps.iter().find(|s| s.code() == name) {
-                return Some(s.order());
-            }
-            let orders: Vec<u32> = steps
-                .iter()
-                .filter(|s| s.completes().contains(&name))
-                .map(|s| s.order())
-                .collect();
-            if orders.contains(&0) {
-                return Some(0);
-            }
-            // Also `None` for a declared milestone that no step completes: there is nothing to wait
-            // for.
-            if latest {
-                orders.into_iter().max()
-            } else {
-                orders.into_iter().min()
-            }
-        };
-    let order_of =
-        |steps: &[std::sync::Arc<dyn ClosingStep>], code: &str| resolve(steps, code, true);
-    let first_of =
-        |steps: &[std::sync::Arc<dyn ClosingStep>], code: &str| resolve(steps, code, false);
-    let exists = |steps: &[std::sync::Arc<dyn ClosingStep>], code: &str| {
-        milestones.contains(&code)
-            || steps
-                .iter()
-                .any(|s| s.code() == code || s.completes().contains(&code))
+    let mut order = StepOrder {
+        steps,
+        modules,
+        milestones,
+        used,
+        errors,
     };
-    let mut pending: Vec<usize> = (0..steps.len())
-        .filter(|i| steps[*i].order() == 0)
-        .collect();
-    loop {
-        let mut progress = false;
-        let mut left = Vec::new();
-        for i in pending {
-            let step = &steps[i];
-            if step.after().is_empty() {
-                errors.push(format!(
-                    "D05 [{}] крок закриття «{}» не має номера й не називає кроку, після якого \
-                     виконується (`order` або `after`)",
-                    module(i),
-                    step.code()
-                ));
-                continue;
-            }
-            if let Some(code) = step.after().iter().find(|c| !exists(steps, c)) {
-                errors.push(format!(
-                    "D05 [{}] крок закриття «{}»: крок чи віха «{code}» (after) не існує",
-                    module(i),
-                    step.code()
-                ));
-                continue;
-            }
-            let orders: Vec<u32> = step
-                .after()
-                .iter()
-                .filter_map(|c| order_of(steps, c))
-                .collect();
-            if orders.contains(&0) {
-                // After a step that is not placed yet.
-                left.push(i);
-                continue;
-            }
-            // saturate: the first order of a module without steps is 1
-            let mut n = orders.iter().max().copied().unwrap_or(0) + 1;
-            while used.contains(&n) {
-                n += 1;
-            }
-            used.insert(n);
-            steps[i] = std::sync::Arc::new(Placed {
-                step: steps[i].clone(),
-                order: n,
-            });
-            progress = true;
+    order.place_pending();
+    order.check();
+}
+
+/// The steps of the closing while they get their numbers ([`place_steps`]).
+struct StepOrder<'a> {
+    steps: &'a mut [Arc<dyn ClosingStep>],
+    modules: &'a [String],
+    milestones: &'a [&'a str],
+    used: std::collections::BTreeSet<u32>,
+    errors: &'a mut Vec<String>,
+}
+
+/// What came of placing one step.
+enum Placing {
+    Placed,
+    /// It follows a step that is not placed yet.
+    Waits,
+    /// Its declaration is wrong: reported.
+    Rejected,
+}
+
+impl StepOrder<'_> {
+    fn module(&self, i: usize) -> &str {
+        // saturate: a step without a module (an index out of the list) is named by an empty module in the message
+        self.modules.get(i).map_or("", String::as_str)
+    }
+
+    /// A step's order, or that of the steps completing a milestone (the latest for `after`, the
+    /// earliest for `before`); `Some(0)` means one of them is not placed yet.
+    fn resolve(&self, name: &str, latest: bool) -> Option<u32> {
+        if let Some(s) = self.steps.iter().find(|s| s.code() == name) {
+            return Some(s.order());
         }
-        pending = left;
-        if pending.is_empty() {
-            break;
+        let orders: Vec<u32> = self
+            .steps
+            .iter()
+            .filter(|s| s.completes().contains(&name))
+            .map(|s| s.order())
+            .collect();
+        if orders.contains(&0) {
+            return Some(0);
         }
-        if !progress {
-            let codes: Vec<String> = pending
-                .iter()
-                .map(|i| format!("«{}»", steps[*i].code()))
-                .collect();
-            errors.push(format!(
-                "D12 кроки закриття: {} виконуються один після одного по колу (after) — \
-                 приберіть одне з оголошень",
-                codes.join(", ")
-            ));
-            break;
+        // Also `None` for a declared milestone that no step completes: there is nothing to wait
+        // for.
+        if latest {
+            orders.into_iter().max()
+        } else {
+            orders.into_iter().min()
         }
     }
-    // The steps left without a number are reported above.
-    for (i, step) in steps.iter().enumerate().filter(|(_, s)| s.order() != 0) {
+
+    fn order_of(&self, code: &str) -> Option<u32> {
+        self.resolve(code, true)
+    }
+
+    fn first_of(&self, code: &str) -> Option<u32> {
+        self.resolve(code, false)
+    }
+
+    fn exists(&self, code: &str) -> bool {
+        self.milestones.contains(&code)
+            || self
+                .steps
+                .iter()
+                .any(|s| s.code() == code || s.completes().contains(&code))
+    }
+
+    /// Places the steps without a number until none is left, or those left wait for each other.
+    fn place_pending(&mut self) {
+        let mut pending: Vec<usize> = (0..self.steps.len())
+            .filter(|i| self.steps[*i].order() == 0)
+            .collect();
+        loop {
+            let mut progress = false;
+            let mut left = Vec::new();
+            for i in pending {
+                match self.place(i) {
+                    Placing::Placed => progress = true,
+                    Placing::Waits => left.push(i),
+                    Placing::Rejected => {}
+                }
+            }
+            pending = left;
+            if pending.is_empty() {
+                break;
+            }
+            if !progress {
+                let codes: Vec<String> = pending
+                    .iter()
+                    .map(|i| format!("«{}»", self.steps[*i].code()))
+                    .collect();
+                self.errors.push(format!(
+                    "D12 кроки закриття: {} виконуються один після одного по колу (after) — \
+                     приберіть одне з оголошень",
+                    codes.join(", ")
+                ));
+                break;
+            }
+        }
+    }
+
+    fn place(&mut self, i: usize) -> Placing {
+        let step = self.steps[i].clone();
+        if step.after().is_empty() {
+            self.errors.push(format!(
+                "D05 [{}] крок закриття «{}» не має номера й не називає кроку, після якого \
+                 виконується (`order` або `after`)",
+                self.module(i),
+                step.code()
+            ));
+            return Placing::Rejected;
+        }
+        if let Some(code) = step.after().iter().find(|c| !self.exists(c)) {
+            self.errors.push(format!(
+                "D05 [{}] крок закриття «{}»: крок чи віха «{code}» (after) не існує",
+                self.module(i),
+                step.code()
+            ));
+            return Placing::Rejected;
+        }
+        let orders: Vec<u32> = step
+            .after()
+            .iter()
+            .filter_map(|c| self.order_of(c))
+            .collect();
+        if orders.contains(&0) {
+            return Placing::Waits;
+        }
+        // saturate: the first order of a module without steps is 1
+        let mut n = orders.iter().max().copied().unwrap_or(0) + 1;
+        while self.used.contains(&n) {
+            n += 1;
+        }
+        self.used.insert(n);
+        self.steps[i] = Arc::new(Placed {
+            step: self.steps[i].clone(),
+            order: n,
+        });
+        Placing::Placed
+    }
+
+    /// Checks `after` and `before` of the placed steps; those left without a number are reported
+    /// already.
+    fn check(&mut self) {
+        for i in 0..self.steps.len() {
+            let step = self.steps[i].clone();
+            if step.order() == 0 {
+                continue;
+            }
+            self.check_after(i, step.as_ref());
+            self.check_before(i, step.as_ref());
+        }
+    }
+
+    fn check_after(&mut self, i: usize, step: &dyn ClosingStep) {
         for code in step.after() {
-            match order_of(steps, code) {
+            match self.order_of(code) {
                 None => {
-                    if !exists(steps, code) {
-                        errors.push(format!(
+                    if !self.exists(code) {
+                        self.errors.push(format!(
                             "D05 [{}] крок закриття «{}»: крок чи віха «{code}» (after) не існує",
-                            module(i),
+                            self.module(i),
                             step.code()
                         ));
                     }
                 }
-                Some(o) if o >= step.order() => errors.push(format!(
+                Some(o) if o >= step.order() => self.errors.push(format!(
                     "D05 [{}] крок закриття «{}» (номер {}) має виконуватися після «{code}» \
                      (номер {o})",
-                    module(i),
+                    self.module(i),
                     step.code(),
                     step.order()
                 )),
                 Some(_) => {}
             }
         }
+    }
+
+    fn check_before(&mut self, i: usize, step: &dyn ClosingStep) {
         for code in step.before() {
-            match first_of(steps, code) {
-                None if exists(steps, code) => {}
-                None => errors.push(format!(
+            match self.first_of(code) {
+                None if self.exists(code) => {}
+                None => self.errors.push(format!(
                     "D05 [{}] крок закриття «{}»: крок чи віха «{code}» (before) не існує",
-                    module(i),
+                    self.module(i),
                     step.code()
                 )),
-                Some(o) if o <= step.order() => errors.push(format!(
+                Some(o) if o <= step.order() => self.errors.push(format!(
                     "D05 [{}] крок закриття «{}» (номер {}) має виконуватися до «{code}» \
                      (номер {o}): між кроками, після яких він іде, і «{code}» немає вільного \
                      номера",
-                    module(i),
+                    self.module(i),
                     step.code(),
                     step.order()
                 )),

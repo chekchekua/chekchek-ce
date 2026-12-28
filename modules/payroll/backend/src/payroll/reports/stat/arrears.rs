@@ -50,9 +50,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_docs::opening_contributor::OPENING_BALANCE;
-use engine::prelude::*;
-use engine::typed::{RegisterRecord, TypedRow};
+use module_sdk_ledger::core_docs::opening_contributor::OPENING_BALANCE;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{RegisterRecord, TypedRow};
 
 use crate::payroll::calc::doc_period;
 use crate::payroll::documents::gph_act::{GPH_ACT, GphActHeader};
@@ -210,6 +210,7 @@ pub fn lots_at_by<K: Ord>(
     // not-a-norm: technical: the earliest month for the query of all months (01.2000)
     let first = Period::new(2000, 1).map_err(|e| Error::business(e.to_string()))?;
     let all = lines(ctx, org, &list, first, month, MonthBy::Registered)?;
+
     // The recorders that moved the settlements (an act on 685 by the policy does not).
     let movements = ctx.movements(&MovementQuery::new(SETTLEMENTS, *org).through(bound))?;
     let movers: BTreeSet<Id> = movements.iter().map(|m| m.recorder_id).collect();
@@ -217,81 +218,42 @@ pub fn lots_at_by<K: Ord>(
     // A civil-law fee on 685 by the policy: what its acts posted there is the payable of the act.
     let fees = Fees685::load(ctx, org, end)?;
     for (act, (emp, net)) in &fees.acts {
-        posted.insert((*act, *emp, GPH_OTHER.to_string()), *net);
+        posted.insert(
+            PostedKey {
+                doc: *act,
+                employee: *emp,
+                account: GPH_OTHER.to_string(),
+            },
+            *net,
+        );
     }
     // Deductions that a document withheld from a person.
-    let mut deductions: BTreeMap<(Id, Id), Amount> = BTreeMap::new();
-    for m in ctx.movements(&MovementQuery::new(DEDUCTIONS_REGISTER, *org).through(bound))? {
-        if let Some(e) = m.row.ref_id(DeductionMove::F.employee)? {
-            let a = m.row.amount(DeductionMove::F.withheld.name())?;
-            *deductions.entry((m.recorder_id, e)).or_insert(Amount::ZERO) +=
-                if m.sign < 0 { -a } else { a };
-        }
-    }
+    let deductions = withheld_by_doc(ctx, org, bound)?;
+
     // lots: (employee, account) → (doc, category) → net
     type Key = (Id, String);
     let mut lots: BTreeMap<Key, Vec<Lot>> = BTreeMap::new();
-    let mut by_doc: BTreeMap<(Id, Id), Vec<&FundLine>> = BTreeMap::new();
+    let mut by_doc: BTreeMap<DocPerson, Vec<&FundLine>> = BTreeMap::new();
     for l in &all {
         if l.tax_only || !(movers.contains(&l.doc) || fees.acts.contains_key(&l.doc)) {
             continue;
         }
-        by_doc.entry((l.doc, l.employee)).or_default().push(l);
+        let of = DocPerson {
+            doc: l.doc,
+            employee: l.employee,
+        };
+        by_doc.entry(of).or_default().push(l);
     }
-    for ((doc, emp), group) in by_doc {
+    for (of, group) in by_doc {
         // The document's deductions go to its wages on 661 in proportion to the amounts.
         // saturate: an absent key or an empty list adds nothing: zero is the total of nothing
-        let ded = deductions.get(&(doc, emp)).copied().unwrap_or(Amount::ZERO);
-        let on_661: Vec<Amount> = group
-            .iter()
-            .map(|l| {
-                if l.account == engine::acc::WAGES.code() {
-                    l.amount
-                } else {
-                    Amount::ZERO
-                }
-            })
-            .collect();
-        let ded_parts = if ded.is_zero() || on_661.iter().all(|a| a.is_zero()) {
-            vec![Amount::ZERO; group.len()]
-        } else {
-            crate::payroll::domain::rules::split_by_weights(ded, &on_661)
-        };
+        let ded = deductions.get(&of).copied().unwrap_or(Amount::ZERO);
         // The lines of an act on 685 carry the account of their kind (663): the act settles on 685.
-        let on_685 = fees.acts.contains_key(&doc);
-        let mut nets: BTreeMap<(String, Category), Amount> = BTreeMap::new();
-        for (i, l) in group.iter().enumerate() {
-            let account = if on_685 {
-                GPH_OTHER.to_string()
-            } else {
-                l.account.clone()
-            };
-            *nets
-                .entry((account, Category::of(l)))
-                .or_insert(Amount::ZERO) += l.amount - l.pdfo - l.military_levy - ded_parts[i];
-        }
-        let l0 = group[0];
-        for ((account, category), net) in to_posted(nets, |account| {
-            // The document has no movement on the account for this person, so it posted nothing
-            // there.
-            match posted.get(&(doc, emp, account.to_string())) {
-                Some(a) => *a,
-                None => Amount::ZERO,
-            }
-        }) {
-            lots.entry((emp, account.clone())).or_default().push(Lot {
-                employee: emp,
-                person: l0.person.clone(),
-                name: l0.name.clone(),
-                account,
-                doc: Some(doc),
-                doc_date: Some(l0.doc_date),
-                month: Some(l0.registered),
-                category,
-                net,
-                debt: Amount::ZERO,
-                opening: false,
-            });
+        let on_685 = fees.acts.contains_key(&of.doc);
+        for lot in document_lots(of, &group, ded, on_685, &posted) {
+            lots.entry((of.employee, lot.account.clone()))
+                .or_default()
+                .push(lot);
         }
     }
     for lot in opening_lots(ctx, org, &list, &posted)? {
@@ -299,9 +261,163 @@ pub fn lots_at_by<K: Ord>(
             .or_default()
             .push(lot);
     }
+
     let mut named = named_payments(ctx, org, &movements, &fees.payments)?;
     // The balances at the end of the month, laid over the lots from the newest: 661 / 663 of the
     // register, 685 of the fees.
+    let balances = balances_at(ctx, org, bound, &fees)?;
+    let mut out = Vec::new();
+    for (emp, account, mut remaining) in balances {
+        let lot_key = (emp, account.clone());
+        // The oldest first by `key`: a named payment pays the oldest lot it names first.
+        let mut keyed = Vec::new();
+        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
+        // nothing to the books
+        for l in lots.remove(&lot_key).unwrap_or_default() {
+            keyed.push((key(&l)?, l));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut person_lots: Vec<Lot> = keyed.into_iter().map(|(_, l)| l).collect();
+        // What payments naming a month or a document left unpaid in every lot.
+        let left = unpaid_by_named(&person_lots, named.remove(&lot_key));
+        // The balance over the rest, from the newest: the payments without a month and what the
+        // named ones paid beyond their month paid the oldest.
+        for (i, l) in person_lots.iter_mut().enumerate().rev() {
+            if !remaining.is_positive() || !left[i].is_positive() {
+                continue;
+            }
+            l.debt = remaining.min_of(left[i]);
+            remaining -= l.debt;
+        }
+        if remaining.is_positive() {
+            person_lots.push(lot_without_document(&list, emp, account, remaining));
+        }
+        out.extend(person_lots.into_iter().filter(|l| l.debt.is_positive()));
+    }
+
+    out.sort_by_cached_key(|l| {
+        (
+            module_sdk_ledger::catalog::uk_sort_key(&l.name),
+            l.month,
+            l.doc_date,
+        )
+    });
+    Ok(out)
+}
+
+/// A person in a document. The order is by the document, then by the person.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DocPerson {
+    doc: Id,
+    employee: Id,
+}
+
+/// The settlements of a person on an account in a document. The order is by the document, the
+/// person, then the account.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PostedKey {
+    doc: Id,
+    employee: Id,
+    account: String,
+}
+
+/// What every document withheld from a person.
+fn withheld_by_doc(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    bound: MomentBound,
+) -> Result<BTreeMap<DocPerson, Amount>> {
+    let mut deductions: BTreeMap<DocPerson, Amount> = BTreeMap::new();
+    for m in ctx.movements(&MovementQuery::new(DEDUCTIONS_REGISTER, *org).through(bound))? {
+        if let Some(e) = m.row.ref_id(DeductionMove::F.employee)? {
+            let a = m.row.amount(DeductionMove::F.withheld.name())?;
+            let of = DocPerson {
+                doc: m.recorder_id,
+                employee: e,
+            };
+            *deductions.entry(of).or_insert(Amount::ZERO) += if m.sign < 0 { -a } else { a };
+        }
+    }
+    Ok(deductions)
+}
+
+/// The lots of a person by one document: the net of its lines by account and category, brought to what
+/// it posted. The deductions `ded` go to its wages on 661 in proportion to the amounts.
+fn document_lots(
+    of: DocPerson,
+    group: &[&FundLine],
+    ded: Amount,
+    on_685: bool,
+    posted: &BTreeMap<PostedKey, Amount>,
+) -> Vec<Lot> {
+    let mut out = Vec::new();
+    let on_661: Vec<Amount> = group
+        .iter()
+        .map(|l| {
+            if l.account == module_sdk_ledger::acc::WAGES.code() {
+                l.amount
+            } else {
+                Amount::ZERO
+            }
+        })
+        .collect();
+
+    let ded_parts = if ded.is_zero() || on_661.iter().all(|a| a.is_zero()) {
+        vec![Amount::ZERO; group.len()]
+    } else {
+        crate::payroll::domain::rules::split_by_weights(ded, &on_661)
+    };
+
+    let mut nets: BTreeMap<(String, Category), Amount> = BTreeMap::new();
+    for (i, l) in group.iter().enumerate() {
+        let account = if on_685 {
+            GPH_OTHER.to_string()
+        } else {
+            l.account.clone()
+        };
+        *nets
+            .entry((account, Category::of(l)))
+            .or_insert(Amount::ZERO) += l.amount - l.pdfo - l.military_levy - ded_parts[i];
+    }
+
+    let l0 = group[0];
+    for ((account, category), net) in to_posted(nets, |account| {
+        // The document has no movement on the account for this person, so it posted nothing
+        // there.
+        let key = PostedKey {
+            doc: of.doc,
+            employee: of.employee,
+            account: account.to_string(),
+        };
+        match posted.get(&key) {
+            Some(a) => *a,
+            None => Amount::ZERO,
+        }
+    }) {
+        out.push(Lot {
+            employee: of.employee,
+            person: l0.person.clone(),
+            name: l0.name.clone(),
+            account,
+            doc: Some(of.doc),
+            doc_date: Some(l0.doc_date),
+            month: Some(l0.registered),
+            category,
+            net,
+            debt: Amount::ZERO,
+            opening: false,
+        });
+    }
+    out
+}
+
+/// The balances of the settlements: 661 / 663 of the register, 685 of the fees.
+fn balances_at(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    bound: MomentBound,
+    fees: &Fees685,
+) -> Result<Vec<(Id, String, Amount)>> {
     let mut balances: Vec<(Id, String, Amount)> = Vec::new();
     for row in ctx.balance(
         SETTLEMENTS,
@@ -324,70 +440,52 @@ pub fn lots_at_by<K: Ord>(
     for (emp, balance) in fees.balances() {
         balances.push((emp, GPH_OTHER.to_string(), balance));
     }
-    let mut out = Vec::new();
-    for (emp, account, mut remaining) in balances {
-        let lot_key = (emp, account.clone());
-        // The oldest first by `key`: a named payment pays the oldest lot it names first.
-        let mut keyed = Vec::new();
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
-        for l in lots.remove(&lot_key).unwrap_or_default() {
-            keyed.push((key(&l)?, l));
-        }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut person_lots: Vec<Lot> = keyed.into_iter().map(|(_, l)| l).collect();
-        // What payments naming a month or a document left unpaid in every lot.
-        let mut left: Vec<Amount> = person_lots
-            .iter()
-            .map(|l| l.net.max_of(Amount::ZERO))
-            .collect();
-        for (target, mut paid) in named.remove(&lot_key).into_iter().flatten() {
-            for (i, l) in person_lots.iter().enumerate() {
-                if !paid.is_positive() {
-                    break;
-                }
-                if l.doc.is_some() && target.names(l) {
-                    let take = paid.min_of(left[i]);
-                    left[i] -= take;
-                    paid -= take;
-                }
+    Ok(balances)
+}
+
+/// What the payments naming a month or a document left unpaid in every lot.
+fn unpaid_by_named(person_lots: &[Lot], named: Option<Vec<(Named, Amount)>>) -> Vec<Amount> {
+    let mut left: Vec<Amount> = person_lots
+        .iter()
+        .map(|l| l.net.max_of(Amount::ZERO))
+        .collect();
+    for (target, mut paid) in named.into_iter().flatten() {
+        for (i, l) in person_lots.iter().enumerate() {
+            if !paid.is_positive() {
+                break;
+            }
+            if l.doc.is_some() && target.names(l) {
+                let take = paid.min_of(left[i]);
+                left[i] -= take;
+                paid -= take;
             }
         }
-        // The balance over the rest, from the newest: the payments without a month and what the
-        // named ones paid beyond their month paid the oldest.
-        for (i, l) in person_lots.iter_mut().enumerate().rev() {
-            if !remaining.is_positive() || !left[i].is_positive() {
-                continue;
-            }
-            l.debt = remaining.min_of(left[i]);
-            remaining -= l.debt;
-        }
-        if remaining.is_positive() {
-            let (person, name) = who(&list, emp);
-            person_lots.push(Lot {
-                employee: emp,
-                person,
-                name,
-                account: account.clone(),
-                doc: None,
-                doc_date: None,
-                month: None,
-                // A debt without an accrual document (a manual operation) on 661 is a wage; on 663
-                // the kind is not known.
-                category: if account == engine::acc::WAGES.code() {
-                    Category::Wage
-                } else {
-                    Category::Outside
-                },
-                net: remaining,
-                debt: remaining,
-                opening: false,
-            });
-        }
-        out.extend(person_lots.into_iter().filter(|l| l.debt.is_positive()));
     }
-    out.sort_by_cached_key(|l| (engine::catalog::uk_sort_key(&l.name), l.month, l.doc_date));
-    Ok(out)
+    left
+}
+
+/// The balance that no document of the person explains.
+fn lot_without_document(list: &StatList, emp: Id, account: String, remaining: Amount) -> Lot {
+    let (person, name) = who(list, emp);
+    Lot {
+        employee: emp,
+        person,
+        name,
+        doc: None,
+        doc_date: None,
+        month: None,
+        // A debt without an accrual document (a manual operation) on 661 is a wage; on 663
+        // the kind is not known.
+        category: if account == module_sdk_ledger::acc::WAGES.code() {
+            Category::Wage
+        } else {
+            Category::Outside
+        },
+        net: remaining,
+        debt: remaining,
+        opening: false,
+        account,
+    }
 }
 
 /// The person key and the name of an employee of the list (empty for one not in it).
@@ -405,15 +503,16 @@ fn who(list: &StatList, emp: Id) -> (String, String) {
 /// The opening debts to the employees: what every posted «Введення залишків» put on 661 / 663 for a
 /// person (Кт − Дт, positive), as a lot accrued in the month of the balance date. The balances do
 /// not say the accrual month; the latest it can be is the month of their date, the month before the
-/// start of accounting ([`engine::closing::accounting_start`]), and usually the salary of that
-/// month is what is left to pay. So it is a debt in the reports on the 1st of the month after next,
-/// like any accrual of that month. The report names an older debt in the balances in its notice
-/// (`reports::stat_3borg`). On 663 the kind of the payment is not known, so it is not in the form.
+/// start of accounting ([`module_sdk_ledger::closing::accounting_start`]), and usually the salary
+/// of that month is what is left to pay. So it is a debt in the reports on the 1st of the month
+/// after next, like any accrual of that month. The report names an older debt in the balances in
+/// its notice (`reports::stat_3borg`). On 663 the kind of the payment is not known, so it is not in
+/// the form.
 fn opening_lots(
     ctx: &ReadCtx<'_>,
     org: &Id,
     list: &StatList,
-    posted: &BTreeMap<(Id, Id, String), Amount>,
+    posted: &BTreeMap<PostedKey, Amount>,
 ) -> Result<Vec<Lot>> {
     let dates: BTreeMap<Id, NaiveDate> = ctx
         .all_documents(&DocFilter {
@@ -426,23 +525,23 @@ fn opening_lots(
         .map(|d| (d.id, d.date))
         .collect();
     let mut out = Vec::new();
-    for ((doc, emp, account), amount) in posted {
-        let Some(date) = dates.get(doc).copied() else {
+    for (key, amount) in posted {
+        let Some(date) = dates.get(&key.doc).copied() else {
             continue;
         };
         if !amount.is_positive() {
             continue;
         }
-        let (person, name) = who(list, *emp);
+        let (person, name) = who(list, key.employee);
         out.push(Lot {
-            employee: *emp,
+            employee: key.employee,
             person,
             name,
-            account: account.clone(),
-            doc: Some(*doc),
+            account: key.account.clone(),
+            doc: Some(key.doc),
             doc_date: Some(date),
             month: Some(Period::of(date)),
-            category: if account == engine::acc::WAGES.code() {
+            category: if key.account == module_sdk_ledger::acc::WAGES.code() {
                 Category::Wage
             } else {
                 Category::Outside
@@ -603,15 +702,15 @@ impl Fees685 {
 /// What each document put on the settlements of a person: Кт − Дт of its own entries on 661 / 663
 /// by (document, employee, account). The register mirrors the ledger
 /// (`payroll.settlements_match_ledger`).
-fn posted_by_doc(movements: &[StoredMovement]) -> Result<BTreeMap<(Id, Id, String), Amount>> {
-    let mut out: BTreeMap<(Id, Id, String), Amount> = BTreeMap::new();
+fn posted_by_doc(movements: &[StoredMovement]) -> Result<BTreeMap<PostedKey, Amount>> {
+    let mut out: BTreeMap<PostedKey, Amount> = BTreeMap::new();
     for m in movements {
         let mv = EmployeeSettlementMove::from_reg_row(&m.row)?;
-        let key = (
-            m.recorder_id,
-            mv.employee.id(),
-            mv.account.code().to_string(),
-        );
+        let key = PostedKey {
+            doc: m.recorder_id,
+            employee: mv.employee.id(),
+            account: mv.account.code().to_string(),
+        };
         *out.entry(key).or_insert(Amount::ZERO) += if m.sign < 0 { -mv.amount } else { mv.amount };
     }
     Ok(out)
@@ -767,8 +866,8 @@ fn named_payments(
             };
             // saturate: a payment row without an account of its own pays the wages (661, the
             // typical account of the field)
-            let account =
-                pay::account_opt(row)?.unwrap_or_else(|| engine::acc::WAGES.code().into());
+            let account = pay::account_opt(row)?
+                .unwrap_or_else(|| module_sdk_ledger::acc::WAGES.code().into());
             let target = match row_act(ctx, pay_doc, row)? {
                 Some(act) => Some(Named::Doc(act)),
                 None => base.or(month),

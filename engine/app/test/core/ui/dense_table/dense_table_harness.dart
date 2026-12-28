@@ -19,9 +19,17 @@ Finder rowOfList(Finder list, int position) => find.descendant(
 );
 
 /// The first `Row` widget under [rowElement] and its child elements: the
-/// cells of a grid row.
+/// cells of a grid row (with the cells held in view in their columns,
+/// `GridStickyCells`).
 List<Element> cellsOfRow(Element rowElement) {
   for (final d in descendantsOf(rowElement)) {
+    if (d.widget case final GridStickyCells row) {
+      final byWidget = Map<Widget, Element>.identity();
+      for (final e in descendantsOf(d)) {
+        byWidget.putIfAbsent(e.widget, () => e);
+      }
+      return [for (final cell in row.cells) ?byWidget[cell]];
+    }
     if (d.widget is Row) return childrenOf(d);
   }
   return const [];

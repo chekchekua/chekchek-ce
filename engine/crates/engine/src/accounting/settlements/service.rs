@@ -640,29 +640,31 @@ pub fn split_valued(pay: Valued, open: CurAmount, rate: &FxRate) -> Result<Split
 
 /// Nets a receivable of a customer contract against a payable of a supplier contract (взаємозалік,
 /// ЦКУ ст. 601): Дт 631 Кт 361 (632 / 362 for a nonresident) on `amount` with the subconto of both
-/// deals and the `−` movements of both sides, in this order. For hryvnia contracts. `vat` is the
+/// deals and the `−` movements of both sides, in this order. `amount` is in the one currency of both
+/// contracts with its hryvnias on the date of the netting (for the hryvnia, the hryvnias). `vat` is the
 /// VAT inside the settled part of the receivable and of the payable ([`Balance::debt_vat_share`]):
 /// the netting settles the debts with the VAT they hold.
 pub fn net(
     accounts: &SettlementAccounts,
     customer: &Deal,
     supplier: &Deal,
-    amount: Amount,
+    amount: Valued,
     vat: [Amount; 2],
     content: impl Into<String>,
 ) -> (GlEntry, [RegMovement; 2]) {
     let entry = GlEntry::between(
         crate::typed::Account::stored(accounts.supplier_account(supplier.foreign_accounts())),
         crate::typed::Account::stored(accounts.customer_account(customer.foreign_accounts())),
-        amount,
+        amount.uah(),
     )
     .dr_subs(supplier.parties())
     .cr_subs(customer.parties())
     .content(content);
+    let entry = with_cur(with_cur(entry, true, amount.cur()), false, amount.cur());
     let settle = |deal: &Deal, side: Side, vat: Amount| {
         SettlementMove::of(deal, side)
             .sign(-1)
-            .valued(Valued::in_uah(amount))
+            .valued(amount)
             .vat(vat)
             .settles(Amount::ZERO)
             .movement()
@@ -987,9 +989,23 @@ mod tests {
         );
         let s = offset_advance_valued(Side::Supplier, &acc, &foreign, off, "x").unwrap();
         assert_eq!((s.dr.as_str(), s.cr.as_str()), ("632", "371"));
-        let (e, _) = net(&acc, &foreign, &foreign, a("50"), [a("0"), a("0")], "net");
+        let (e, _) = net(
+            &acc,
+            &foreign,
+            &foreign,
+            Valued::in_uah(a("50")),
+            [a("0"), a("0")],
+            "net",
+        );
         assert_eq!((e.dr.as_str(), e.cr.as_str()), ("632", "362"));
-        let (e, [m1, m2]) = net(&acc, &deal, &deal, a("50"), [a("5"), a("0")], "net");
+        let (e, [m1, m2]) = net(
+            &acc,
+            &deal,
+            &deal,
+            Valued::in_uah(a("50")),
+            [a("5"), a("0")],
+            "net",
+        );
         assert_eq!((e.dr.as_str(), e.cr.as_str()), ("631", "361"));
         assert_eq!((m1.sign, m2.sign), (-1, -1));
         let vat_of = |m: &RegMovement| {

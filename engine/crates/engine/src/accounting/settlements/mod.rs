@@ -13,6 +13,7 @@
 //! | [`queries`] | the balance of a contract before a document ([`balance`]), the ledger position of a contract ([`Position`]), the contracts of a counterparty |
 //! | [`fx`] | the arithmetic of the exchange difference on a settled foreign-currency debt, for payments, refunds and returns (the calculator `fx_settlement`, `crate::accounting::fx::debt`, books it) |
 //! | [`aging`] | the debt by how long it has been unpaid (FIFO over the latest increases) |
+//! | [`opening_debts`] | the dates of the debts entered with «Введення залишків»: the day a debt arose and «Оплатити до» |
 //! | [`balance`] | the balances per contract at the end of a day (`settlements.balance.list`) |
 //! | [`invariants`] | the rules of the books: the VAT of settlements = the VAT events (`engine.settlements_vat_matches_events`), the money paid under a contract = its `PAYMENT` events (`engine.contract_payments_have_vat_events`), the sign of the advance accounts by contract (`engine.advance_accounts_sign`), the debt / advance split = the register (`engine.settlements_debt_advance_split`) |
 //! | [`split`] | the calculator `settlement_split` «Уточнення розрахунків»: the debt/advance split of every document follows the register when documents are unposted, changed or back-dated |
@@ -24,6 +25,7 @@
 //! обліку тотожні синтетичному.
 
 pub mod accounts;
+pub mod advance_order;
 pub mod aging;
 pub mod allocation;
 pub mod balance;
@@ -33,6 +35,7 @@ pub mod invariants;
 pub mod invoice;
 pub mod kinds;
 pub mod main_contract;
+pub mod opening_debts;
 pub mod payments;
 pub mod queries;
 pub mod register;
@@ -43,16 +46,20 @@ use crate::acc;
 pub use accounts::{
     POLICY_KEY, SettlementAccounts, SideAccounts, foreign_accounts, is_nonresident,
 };
+pub use advance_order::supply_valuation;
 pub use deal::{DEAL_CONTRACT_FIELD, Deal, load_deal, load_document_deal};
-pub use invoice::{DealKey, KeyedBalances, invoice_key};
+pub use invoice::{
+    CREDIT_INVOICE_FIELD, DealKey, KeyedBalances, SUPPLIER_INVOICE_FIELD, credited_to, invoice_key,
+    invoice_key_of, settled_balances,
+};
 pub use kinds::{
     CUSTOMER_SIDE, ContractKind, ContractKindDecl, ContractKinds, PURCHASE_CONTRACTS,
     SALE_CONTRACTS, SUPPLIER_SIDE, SettlementsReadExt, SettlementsView,
 };
 pub use payments::{ContractSide, contract_side};
 pub use queries::{
-    EntrySide, Position, PositionPart, balance, balance_at, contracts_of, document_balance, filter,
-    key, with_ledger,
+    BuyerDeal, EntrySide, Position, PositionPart, SettlementKey, balance, balance_at, contracts_of,
+    document_balance, filter, key, with_ledger,
 };
 pub use register::SettlementRecord;
 pub use register::{

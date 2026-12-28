@@ -1,6 +1,6 @@
 //! `engine.year_checks`: the checks of the closing of a year, that is, what the contributions to
 //! `YearCloseChecks` find (the balance of the statements and the line 2350, from the module of the
-//! statements). They are computed when the period of the review ends on December 31. Nothing is
+//! statements; the counts before the annual statements, from the module of the closing). They are computed when the period of the review ends on December 31. Nothing is
 //! stored: the closing of the year computes them when it runs, and so does the review. An `ERROR`
 //! blocks the closing of the year.
 
@@ -65,7 +65,7 @@ impl Review for YearChecks {
         ReviewMeta::new(
             CODE,
             "Перевірка закриття року",
-            "Невідповідності, які знаходить закриття року: баланс фінансової звітності, рядок 2350 звіту про фінансові результати",
+            "Невідповідності, які знаходить закриття року: баланс фінансової звітності, рядок 2350 звіту про фінансові результати, непроведена інвентаризація",
             Identity::PerPeriod,
             MarkRule::Same,
             // The source is `closing.year.close`, which runs these checks

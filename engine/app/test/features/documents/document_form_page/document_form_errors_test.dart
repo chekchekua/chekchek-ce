@@ -133,8 +133,8 @@ void main() {
     expect(note.hasFocus, isTrue);
   });
 
-  testWidgets('a rule of the whole table part: the banner first, F8 into the '
-      'table (Ins adds a row there)', (tester) async {
+  testWidgets('a rule of the whole table part: the keyboard is in the table, '
+      'and Ins adds a row at once; F8 goes to the banner', (tester) async {
     final form = await _post(
       tester,
       _validation([
@@ -142,11 +142,31 @@ void main() {
       ], message: 'Додайте хоча б одну послугу'),
     );
     final note = form.errorNote;
-    expect(note.hasFocus, isTrue);
+    final services = form.table('services');
+    expect(services.hasFocus, isTrue);
+    expect(note.message, 'Додайте хоча б одну послугу');
     expect(note.counter, '1 помилка');
     expect(note.hasNext, isTrue);
     await form.nextError();
-    expect(form.table('services').hasFocus, isTrue);
+    expect(note.hasFocus, isTrue);
+    await form.nextError();
+    expect(services.hasFocus, isTrue);
+    final rows = services.rowCount;
+    await form.keys.insertRow();
+    expect(services.rowCount, rows + 1);
+  });
+
+  testWidgets('a phone: the banner of a rule of the whole table part is first, '
+      'in view', (tester) async {
+    final form = await _post(
+      tester,
+      _validation([
+        {'field': 'services', 'message': 'Додайте хоча б одну послугу'},
+      ], message: 'Додайте хоча б одну послугу'),
+      window: WindowSize.phone,
+    );
+    expect(form.errorNote.hasFocus, isTrue);
+    expect(form.errorNote.isVisible, isTrue);
   });
 
   testWidgets('a phone: the error of a row expands the card of the row with '

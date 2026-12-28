@@ -105,6 +105,62 @@ void main() {
     expect(_seen, [same(_post)]);
   });
 
+  testWidgets('the place in a report builder: the same key, the examples of '
+      'the action beside its button; the press gives the report', (
+    tester,
+  ) async {
+    final seen = <Map<String, Object?>>[];
+    final module = ClientModule(
+      'a',
+      label: 'a',
+      contributes: [
+        reportBuildPlace.add(
+          PlaceAction(
+            id: 'words',
+            label: 'Дія words',
+            icon: Icons.edit_note,
+            examples: const ['Продажі за місяцями'],
+            run: (ctx) => seen.add(ctx.place.toJson()),
+          ),
+        ),
+      ],
+    );
+    List<String>? examples;
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          theme: AppTheme.of(),
+          home: Scaffold(
+            body: Consumer(
+              builder: (context, ref, _) {
+                final buttons = Place.reportBuild.actionsOf(
+                  ActiveModules([module]),
+                  () => const ReportBuildPlace(
+                    source: 'gl.turnovers',
+                    phrase: 'Продажі за місяцями',
+                  ),
+                  context: context,
+                  ref: ref,
+                );
+                examples = buttons.single.examples;
+                return ActionHost(
+                  actions: [for (final b in buttons) b.action],
+                  child: PlaceActions(actions: buttons),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(_place(tester).labels, ['Дія words (Alt+Enter)']);
+    expect(examples, ['Продажі за місяцями']);
+    await _place(tester).button('build', 'words').tap();
+    expect(seen, [
+      {'source': 'gl.turnovers', 'phrase': 'Продажі за місяцями'},
+    ]);
+  });
+
   testWidgets('icons: the label and the key are the tooltip', (tester) async {
     await _pump(tester, [
       _module('a', ['one']),

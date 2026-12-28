@@ -5,14 +5,18 @@
 //! package of the return ([`crate::regforms::j0100130`]).
 
 use crate::rules::notices::ClosingFormNotice;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::Percent;
-use regforms::forms::{self as form, Dec0, Fixed};
-use regforms::{Check, FieldSpec, Filled, FormPackage};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::{Check, FieldSpec, Filled, FormPackage};
+use module_sdk_ledger::xml::{
+    forms as form,
+    forms::{Dec0, Fixed},
+};
 use serde::Serialize;
 
 use crate::extensions::dividend_payment::{Payment, not_computed};
+use crate::queries::dividends_received::dividend_offset;
 use crate::regforms::j0100130::{ReturnValues, rate_percent};
 use crate::registers::dividend_advance::{AdvanceOp, Turnovers, turnovers};
 
@@ -26,14 +30,19 @@ pub const J0111430: &str = "J0111430";
 /// The appendix АВ in whole hryvnias (наказ № 897, додаток АВ): line 1 — the dividends paid in the
 /// period (from 1 January), 1.1 — those of them paid to individuals (пп. 57.1-1.3), 4 — the excess
 /// of the dividends over the object of taxation of the year they are paid for (all the dividends
-/// when its tax is not paid, виноска 1), 5 = min(1 − 1.1; 4), 6 = 5 × the rate (into line 20 АВ).
-/// The program does not keep lines 1.2–1.5, 2, 3 (ІСІ, the exempt profit, the state enterprises, a
-/// parent company; `engine/docs/help/13-profit-tax.md`, «Обмеження»).
+/// when its tax is not paid, виноска 1), 5 = min(1 − 1.1 − 2 − 3; 4), 6 = 5 × the rate (into line
+/// 20 АВ). Of a parent company (пп. 57.1-1.3 абз. 2): 1.5 — the dividends it paid, 2 — received
+/// from 1 January, 3 — the received above the paid at the end of the previous year. The program
+/// does not keep lines 1.2–1.4 (ІСІ, the exempt profit, the state enterprises;
+/// `modules/closing/docs/help/13-profit-tax.md`, «Обмеження»).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvValues {
     pub r1: Dec0,
     pub r11: Dec0,
+    pub r15: Dec0,
+    pub r2: Dec0,
+    pub r3: Dec0,
     pub r4: Dec0,
     pub r5: Dec0,
     pub r6: Dec0,
@@ -64,7 +73,7 @@ pub struct ZpValues {
 /// The appendices АВ and ЗП of the return for the period ending with `period` (ПКУ пп. 57.1-1.2;
 /// наказ № 897): the dividends paid from 1 January, from the port `DividendPayments` (line 1, of
 /// them to individuals — 1.1), the excess and the base of the advances accrued by the payments (the
-/// register `closing.dividend_advance`, lines 4, 5 — not above 1 − 1.1), line 6 = 5 × the rate; ЗП:
+/// register `closing.dividend_advance`, lines 4, 5 — not above 1 − 1.1 − 2 − 3), line 6 = 5 × the rate; ЗП:
 /// 16.2 = 6 АВ, 16.3 — the advances accrued before the year less those credited (`CREDITED` of the
 /// closing of the previous years), 16.4.1 — not above `tax` (06 + 06.1 КІК). `None` for АВ if there
 /// are no dividends paid and no advance (the appendix АВ is not filed), for ЗП if there is no
@@ -80,7 +89,7 @@ pub fn dividend_advance_values(
     let to = period.last_day();
     let (mut paid, mut individuals) = (Amount::ZERO, Amount::ZERO);
     let mut without_object = Amount::ZERO;
-    if let Some(port) = ctx.port::<dyn engine::ports::DividendPayments>() {
+    if let Some(port) = ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() {
         let object = crate::extensions::dividend_payment::DividendAdvanceFields::F
             .profit_tax_object
             .name();
@@ -130,10 +139,17 @@ pub fn dividend_advance_values(
         let r1 = Dec0::round_uah(paid.decimal());
         let r11 = Dec0::round_uah(individuals.decimal());
         let r4 = Dec0::round_uah(excess.decimal());
-        let r5 = (r1 - r11).max(Dec0::ZERO).min(r4);
+        let offset = dividend_offset(ctx, org, to)?;
+        let r2 = Dec0::round_uah(offset.received.decimal());
+        let r3 = Dec0::round_uah(offset.carried.decimal());
+        let r15 = if (r2 + r3).is_zero() { Dec0::ZERO } else { r1 };
+        let r5 = (r1 - r11 - r2 - r3).max(Dec0::ZERO).min(r4);
         Some(AvValues {
             r1,
             r11,
+            r15,
+            r2,
+            r3,
             r4,
             r5,
             r6: Dec0::round_uah(r5.decimal() * rate.fraction()),
@@ -189,6 +205,9 @@ pub(crate) fn with_advance_annexes(mut filled: Filled, v: &ReturnValues, rate: P
         filled = filled.annex(form::J0111630 {
             R001G3: uah(a.r1),
             R011G3: uah(a.r11),
+            R015G3: uah(a.r15),
+            R002G3: uah(a.r2),
+            R003G3: uah(a.r3),
             R004G3: uah(a.r4),
             R005G3: uah(a.r5),
             R006G1: Fixed::exact(rate_percent(rate)),

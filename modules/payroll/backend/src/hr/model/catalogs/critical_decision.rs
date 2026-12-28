@@ -2,16 +2,16 @@
 //! as critical, for the reservation of its employees (Критерії постанови КМУ від 27.01.2023 № 76).
 
 use chrono::NaiveDate;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum};
 
 pub const CRITICAL_DECISION: &str = "hr.critical_decision";
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Рішення про критичність».
     pub CriticalDecision = CRITICAL_DECISION
 );
-engine::typed_catalog!(CriticalDecision => CriticalDecisionData);
+module_sdk_ledger::typed_catalog!(CriticalDecision => CriticalDecisionData);
 
 /// The kind of the decision (Порядок бронювання № 76, п. 1): an enterprise critical for the needs
 /// of the Armed Forces, or an institution critical for the economy and for the life of the

@@ -19,6 +19,7 @@ pub mod presence;
 pub mod server;
 pub mod session;
 pub mod system;
+pub mod webhook;
 
 use std::marker::PhantomData;
 use std::sync::LazyLock;
@@ -193,7 +194,7 @@ pub enum Queue {
     Server,
     /// A small separate queue ([`crate::HELP_JOBS`]): reading the embedded help is CPU work (the
     /// first search builds its index) that must not hold up the login. A message waits here when
-    /// any method in it belongs to this queue (`crate::rpc::queue_of`).
+    /// any method in it belongs to this queue (`crate::rpc::plan::queue_of`).
     Help,
 }
 
@@ -481,6 +482,11 @@ const METHODS: &[(&str, Make)] = &[
     entry::<help::page_list::HelpPageList>(),
     entry::<help::page_get::HelpPageGet>(),
     entry::<help::search::HelpSearch>(),
+    entry::<webhook::set::WebhookSet>(),
+    entry::<webhook::secret_create::WebhookSecretCreate>(),
+    entry::<webhook::check::WebhookCheck>(),
+    entry::<webhook::delivery_run::WebhookDeliveryRun>(),
+    entry::<webhook::action_run::WebhookActionRun>(),
 ];
 
 /// The names of [`METHODS`].

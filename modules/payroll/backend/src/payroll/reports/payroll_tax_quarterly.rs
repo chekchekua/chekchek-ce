@@ -4,11 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use engine::accounting::reports::PeriodParams;
-use engine::prelude::*;
-use engine::report::{period_subtitle, std_params};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::params;
+use module_sdk_ledger::report::{period_subtitle, std_params};
 
-use engine::typed::{FieldSet, ReportRow, ReportRowValues};
+use module_sdk_ledger::typed::{FieldSet, ReportRow, ReportRowValues};
 
 use crate::domain::count::Tally;
 use crate::payroll::reports::common::no_params;
@@ -72,7 +73,7 @@ impl Report for PayrollTaxQuarterly {
     }
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
-        let p: PeriodParams = engine::accounting::reports::params::read(params)?;
+        let p: PeriodParams = params::read(params)?;
         let org = p.org();
         let (from, to) = p.range()?;
         let mut result = ReportResult::new(
@@ -83,7 +84,7 @@ impl Report for PayrollTaxQuarterly {
         let mut tot = [Amount::ZERO; 8];
         for m in Period::of(from).through(Period::of(to)) {
             let calc = crate::payroll::regforms::tax_calc::tax_calc(ctx, &org, m)?;
-            let persons: BTreeSet<&str> = calc.df.iter().map(|r| r.rnokpp.as_str()).collect();
+            let persons: BTreeSet<&str> = calc.df.iter().map(|r| r.person.as_str()).collect();
             let vals = [
                 calc.df.iter().map(|r| r.accrued).sum::<Amount>(),
                 calc.df.iter().map(|r| r.paid).sum(),

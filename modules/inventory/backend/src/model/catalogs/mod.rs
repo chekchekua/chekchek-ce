@@ -7,7 +7,7 @@ pub use natural_loss_norm::{
     NATURAL_LOSS_NORM, NaturalLossNorm, NaturalLossNormCatalog, NaturalLossNormData,
 };
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the catalogs.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

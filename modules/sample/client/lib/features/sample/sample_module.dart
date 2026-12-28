@@ -5,7 +5,7 @@
 // slots. It is named here so that the client's composition matches the
 // server's; a build without the module (`lib/main.dart` of engine/app/) has no
 // trace of it.
-import 'package:oblik/core/modules/client_module.dart';
+import 'package:oblik/module_sdk.dart';
 
 /// The module code, as the server names it (`system.info.modules`).
 const sampleModuleCode = 'sample';

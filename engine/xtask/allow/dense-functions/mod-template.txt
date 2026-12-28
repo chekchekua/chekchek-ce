@@ -1,0 +1,5 @@
+# The zone `mod-template` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/template/backend/src/closing/template_closed_places.rs 1
+modules/template/backend/src/documents/template_operation/print/template_custody_act.rs 1

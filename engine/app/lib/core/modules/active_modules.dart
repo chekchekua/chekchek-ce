@@ -5,7 +5,7 @@ import 'client_module.dart';
 import 'slot.dart';
 
 /// The client modules that screens read their additions from: every compiled
-/// module, in `lib/modules.dart` order.
+/// module, in `edition/client/lib/modules.dart` order.
 final class ActiveModules {
   ActiveModules(List<ClientModule> modules)
     : modules = List.unmodifiable(modules);
@@ -37,9 +37,9 @@ final class ActiveModules {
 
 /// The compiled client modules. Empty by default: `runOblik` (`bootstrap.dart`)
 /// fills it with the list from its entry point (`main.dart` passes
-/// `clientModules` of `lib/modules.dart`), and a test provides the modules it
+/// `clientModules` of `edition/client/lib/modules.dart`), and a test provides the modules it
 /// needs (`clientModulesProvider.overrideWithValue([...])`). The core never
-/// imports `lib/modules.dart` (test/architecture/module_boundaries_test.dart).
+/// imports `edition/client/lib/modules.dart` (test/architecture/module_boundaries_test.dart).
 final clientModulesProvider = Provider<List<ClientModule>>((_) => const []);
 
 /// The registry that screens read their additions from: the compiled modules

@@ -1,0 +1,101 @@
+{
+  "method": "events.ack",
+  "examples": [
+    {
+      "name": "Сервіс починає читати стрічку подій під власним кодом",
+      "description": "Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 3 «Сервіс починає читати стрічку подій під власним кодом»",
+      "params": [
+        {
+          "name": "consumer",
+          "value": "bi"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "consumer": "bi"
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-rights",
+        "step": 3,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Підтвердити прочитане",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 55 «Підтвердити прочитане»",
+      "params": [
+        {
+          "name": "consumer",
+          "value": "crm"
+        },
+        {
+          "name": "cursor",
+          "value": "$id7:1"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "consumer": "crm",
+          "cursor": "$id7:1"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 55,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Чужого місця у стрічці подій сервіс не веде",
+      "description": "Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 7 «Чужого місця у стрічці подій сервіс не веде»",
+      "params": [
+        {
+          "name": "consumer",
+          "value": "other"
+        }
+      ],
+      "error": {
+        "code": 1007,
+        "message": "Немає права «Налаштування програми». Ваші ролі: Лише перегляд. Право дає роль «Адміністратор». Зверніться до адміністратора бази.",
+        "data": {
+          "reason": "NO_PERMISSION",
+          "permission": "special:settings",
+          "roles": [
+            {
+              "code": "viewer",
+              "label": "Лише перегляд"
+            }
+          ],
+          "grantedBy": [
+            {
+              "code": "administrator",
+              "label": "Адміністратор"
+            }
+          ],
+          "method": "events.ack",
+          "object": {
+            "kind": "special",
+            "code": "settings",
+            "label": "Налаштування програми"
+          },
+          "action": {
+            "code": null,
+            "label": "Налаштування програми"
+          },
+          "kind": "FORBIDDEN"
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-rights",
+        "step": 7,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

@@ -1,10 +1,11 @@
 //! The accounting price of goods in a store: the price of the balance, the retail price set in
 //! `retail.prices`, the default price of the item.
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{InfoRecordValue, Ref};
+use module_sdk_ledger::core_catalogs::{PriceTerms, PriceVat, item_price};
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{InfoRecordValue, Ref};
 
 use crate::domain::balance::Balance;
 use crate::registers::RetailPriceRecord;
@@ -12,7 +13,7 @@ use crate::registers::RetailPriceRecord;
 /// Retail price of an item of a store set on or before `date` (`retail.prices`): the record of
 /// the latest date, and of the latest document within a day.
 pub fn set_price(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -24,7 +25,7 @@ pub fn set_price(
 /// [`set_price`] on the date of `doc`, excluding what `doc` itself and the later documents of its
 /// day set, so that «Стара ціна» of a reposted document is the one it had at the first posting.
 fn latest_price(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -58,7 +59,7 @@ fn latest_price(
 /// The price an item is valued at in a store: the accounting price of the balance, else the
 /// price set in `retail.prices`, else the default price of the item.
 pub fn current_price(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -73,7 +74,7 @@ pub fn current_price(
 
 /// The price of an item without a positive balance: `retail.prices`, else `item.defaultPrice`.
 pub fn fallback_price(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -81,7 +82,7 @@ pub fn fallback_price(
 ) -> Result<Price> {
     match set_price(ctx, org, warehouse, item, date)? {
         Some(p) => Ok(p),
-        None => default_price(ctx, item),
+        None => default_price(ctx, org, item, date),
     }
 }
 
@@ -89,7 +90,7 @@ pub fn fallback_price(
 /// the accounting price of the balance, else the price set before the document, else the item's
 /// default price.
 pub fn price_before(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     warehouse: Ref<Warehouse>,
     item: Ref<Item>,
@@ -100,20 +101,26 @@ pub fn price_before(
     }
     match latest_price(ctx, &doc.org, warehouse, item, doc.date, Some(doc))? {
         Some(p) => Ok(p),
-        None => default_price(ctx, item),
+        None => default_price(ctx, &doc.org, item, doc.date),
     }
 }
 
-/// `item.defaultPrice`.
-fn default_price(ctx: &dyn engine::BoundedReads, item: Ref<Item>) -> Result<Price> {
-    Ok(match ctx.catalog_item_opt(&item.id())? {
-        Some(it) => it
-            .data_draft::<ItemData>()
-            .strict()?
-            .default_price
-            // saturate: a card without a default price gives zero, and the check of the row asks
-            // for a price
-            .unwrap_or_default(),
-        None => Price::ZERO,
-    })
+/// `item.defaultPrice` as a retail price: in hryvnias and, for a VAT payer, with VAT.
+fn default_price(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    item: Ref<Item>,
+    date: Date,
+) -> Result<Price> {
+    let Some(card) = ctx.catalog_item_opt(&item.id())? else {
+        return Ok(Price::ZERO);
+    };
+    let terms = PriceTerms {
+        date,
+        currency: Currency::UAH,
+        vat: ctx.is_vat_payer(org, date)?.then_some(PriceVat::Included),
+    };
+    // saturate: a card without a default price gives zero, and the check of the row asks for a
+    // price
+    Ok(item_price(ctx, &card, terms)?.unwrap_or_default())
 }

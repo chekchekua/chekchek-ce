@@ -3,8 +3,8 @@
 //!
 //! `livr::schema!` knows the values of `one_of` only as literals, so every object
 //! `{"one_of": <path>}` of the schema becomes the rule `"code_of_<list>"`, declared for the macro
-//! as `#[rule(code_of_<list> = ::engine::usecase::code_of::<path>, output =
-//! ::engine::usecase::OneOf<path>)]`: the built-in `one_of` of `<path as CodeEnum>::CODES`, whose
+//! as `#[rule(code_of_<list> = __engine::usecase::code_of::<path>, output =
+//! __engine::usecase::OneOf<path>)]`: the built-in `one_of` of `<path as CodeEnum>::CODES`, whose
 //! output is the value of the enum. The schema type gets `__LIVR_CODES` (the rule and the codes of
 //! each list), which `input!` passes to `Objects::CODES`, so the published schema says
 //! `{"one_of": [<codes>]}` again (`rpc_kit::with_codes`).
@@ -70,14 +70,14 @@ pub fn expand(input: SchemaInput) -> syn::Result<TokenStream> {
         let rule = format_ident!("{}", l.rule);
         let path = &l.path;
         quote! {
-            #[rule(#rule = ::engine::usecase::code_of::<#path>, output = ::engine::usecase::OneOf<#path>)]
+            #[rule(#rule = __engine::usecase::code_of::<#path>, output = __engine::usecase::OneOf<#path>)]
         }
     });
     let codes = lists.iter().map(|l| {
         let rule = &l.rule;
         let path = &l.path;
         quote! {
-            ::engine::usecase::CodeRule::new(#rule, <#path as ::engine::codes::CodeEnum>::CODES)
+            __engine::usecase::CodeRule::new(#rule, <#path as __engine::codes::CodeEnum>::CODES)
         }
     });
     Ok(quote! {
@@ -90,7 +90,7 @@ pub fn expand(input: SchemaInput) -> syn::Result<TokenStream> {
         impl #name {
             /// The rules for the code lists of the schema, with their codes.
             #[doc(hidden)]
-            pub const __LIVR_CODES: &'static [::engine::usecase::CodeRule] = &[#(#codes),*];
+            pub const __LIVR_CODES: &'static [__engine::usecase::CodeRule] = &[#(#codes),*];
         }
     })
 }

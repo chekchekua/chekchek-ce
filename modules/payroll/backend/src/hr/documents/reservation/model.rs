@@ -2,17 +2,17 @@
 //! reservation [`ReservationStatus`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Ref};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Ref};
 
 use super::Reservation;
 use crate::hr::documents::common::employed_on_doc_date;
 use crate::hr::model::catalogs::critical_decision::CriticalDecision;
 use crate::hr::model::catalogs::employee::{EmployeeJob, RESERVABLE_EMPLOYMENT};
 
-engine::typed_document!(Reservation => header = ReservationHeader);
+module_sdk_ledger::typed_document!(Reservation => header = ReservationHeader);
 
 /// The message for a person who may not be reserved ([`RESERVABLE_EMPLOYMENT`]).
 const RESERVABLE_MESSAGE: &str = "«{value}» працює за цивільно-правовим договором: бронюють військовозобов'язаних працівників підприємства (Порядок бронювання, постанова КМУ № 76)";
@@ -106,7 +106,7 @@ pub struct ReservationHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_states_their_codes() {

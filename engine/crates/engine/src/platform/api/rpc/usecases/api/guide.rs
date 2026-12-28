@@ -26,8 +26,7 @@ pub struct ApiGuide;
 impl Artifact for ApiGuide {
     const NAME: &'static str = "api.guide";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
-    const DESCRIPTION: &'static str =
-        "Рецепти типових завдань: перелік або кроки з викликами й шаблонами параметрів";
+    const DESCRIPTION: &'static str = "Рецепти типових завдань: перелік або кроки з викликами";
     const LABELS: &'static [(&'static str, &'static str)] = &[("topic", "Рецепт")];
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
     type Scope = OfCaller;

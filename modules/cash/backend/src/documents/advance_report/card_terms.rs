@@ -11,10 +11,11 @@
 //! and cleared for a trip ended on or after that day, and the term is the general one of the rule
 //! `cash.accountable_overdue_is_income`.
 
-use engine::norms::{NormOn, NormSource, gather};
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::WorkingDays;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::norms::{NormOn, NormSource, gather};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::model::AdvanceReportHeader;
 use super::model::ExpenseLine;
@@ -25,7 +26,10 @@ use crate::setup::norms::{
 
 /// Whether the card terms apply to the report: a trip with its end, ended on a day the norm of
 /// пп. 170.9.3 «а» has a version.
-pub fn in_force<C: engine::BoundedReads + ?Sized>(ctx: &C, doc: &Document) -> Result<bool> {
+pub fn in_force<C: module_sdk_ledger::BoundedReads + ?Sized>(
+    ctx: &C,
+    doc: &Document,
+) -> Result<bool> {
     match doc.header.read(AdvanceReportHeader::F.trip_to)? {
         Some(end) => Ok(REPORT_CARD_CASH_BANKING_DAYS.on(ctx, end)?.is_some()),
         None => Ok(false),
@@ -99,7 +103,10 @@ impl CardTerms {
 
 /// Clears the card terms of a report they do not apply to (a trip ended on or after
 /// 01.04.2023, or no trip end): the fields are hidden there ([`hide`]).
-pub fn clear_unused<C: engine::BoundedReads + ?Sized>(ctx: &C, doc: &mut Document) -> Result<()> {
+pub fn clear_unused<C: module_sdk_ledger::BoundedReads + ?Sized>(
+    ctx: &C,
+    doc: &mut Document,
+) -> Result<()> {
     if !in_force(ctx, doc)? {
         let h = AdvanceReportHeader::F;
         doc.header.unset(h.cash_from_card);
@@ -109,7 +116,7 @@ pub fn clear_unused<C: engine::BoundedReads + ?Sized>(ctx: &C, doc: &mut Documen
 }
 
 /// Hides the card terms of a report they do not apply to.
-pub fn hide<C: engine::BoundedReads + ?Sized>(
+pub fn hide<C: module_sdk_ledger::BoundedReads + ?Sized>(
     ctx: &C,
     doc: &Document,
     out: &mut DocView,
@@ -117,7 +124,7 @@ pub fn hide<C: engine::BoundedReads + ?Sized>(
     if !in_force(ctx, doc)? {
         let h = AdvanceReportHeader::F;
         for f in [h.cash_from_card.name(), h.deadline_extended_days.name()] {
-            out.state(f, engine::field_states::FieldState::hidden());
+            out.state(f, FieldState::hidden());
         }
     }
     Ok(())
@@ -126,7 +133,7 @@ pub fn hide<C: engine::BoundedReads + ?Sized>(
 /// Checks the extended term: it must be within the norm of пп. 170.9.3 «б» on the end of the trip,
 /// and it is allowed only for a trip paid with a card without cash (a row marked «Оплачено
 /// карткою»).
-pub fn check<C: engine::BoundedReads + ?Sized>(
+pub fn check<C: module_sdk_ledger::BoundedReads + ?Sized>(
     ctx: &C,
     doc: &Document,
     paid_by_card: bool,

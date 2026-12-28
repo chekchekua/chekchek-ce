@@ -41,8 +41,7 @@ impl Query for AttachmentList {
         crate::usecase::OwnerAction::Read,
         crate::usecase::Target::Id("owner"),
     );
-    const DESCRIPTION: &'static str =
-        "Файли документа чи елемента довідника (для документа — і файли його договору)";
+    const DESCRIPTION: &'static str = "Файли документа (і його договору) чи елемента довідника";
     const DETAILS: &'static str = super::DETAILS;
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];

@@ -1,12 +1,13 @@
-//! The invariants of a receipt, checked on its structure (`engine::typed::DocInvariants`): the
-//! rows, the warehouse, the expense account, the item and the product of every service, and the
-//! contract. The pipeline runs them on posting together with the generic checks and reports all
-//! errors at once (1001).
+//! The invariants of a receipt, checked on its structure
+//! (`module_sdk_ledger::typed::DocInvariants`): the rows, the warehouse, the expense account, the
+//! item and the product of every service, and the contract. The pipeline runs them on posting
+//! together with the generic checks and reports all errors at once (1001).
 
-use engine::core_catalogs::ItemKind;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::deferrals::Deferral;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, TableId};
 
 use super::is_service_account;
 use super::model::{
@@ -18,6 +19,29 @@ use crate::documents::common::{
 };
 
 line_draft!(ReceiptGoodsRowDraft, ReceiptServiceRowDraft);
+
+/// A service on 39 without the object of its distribution in time: the closing would have no
+/// schedule to write it off by (НП(С)БО 16 п. 8).
+fn deferral_missing(
+    table: TableId<ReceiptServiceRow, PurchaseReceiptTables>,
+    i: usize,
+    row: &ReceiptServiceRowDraft,
+) -> Option<FieldError> {
+    let address = row.expense.as_ref()?;
+    let deferred = address
+        .account
+        .code()
+        .starts_with(module_sdk_ledger::acc::PREPAID_EXPENSES.code());
+    if !deferred || address.analytics.get(Deferral::CODE).is_some() {
+        return None;
+    }
+    Some(table.row_part_error(
+        i,
+        ReceiptServiceRow::F.expense,
+        &module_sdk_ledger::meta::address_part_name(Deferral::CODE),
+        "оберіть об'єкт розподілу в часі: за його графіком закриття місяця спише витрати з рахунка 39",
+    ))
+}
 
 /// The hint for a goods row of a receipt priced at 0,00.
 pub const FREE_GOODS_HINT: &str = "запаси оприбутковують за первісною вартістю (НП(С)БО 9, п. 8, 9), тому надходження без ціни не проводиться: вкажіть ціну постачальника. Якщо товар отримано безоплатно, складіть документ «Безоплатне отримання запасів»: він оприбуткує товар за справедливою вартістю (НП(С)БО 9, п. 12) з доходом на субрахунку 718 (Інструкція № 291). Бонусний товар до поставки програма поки теж оформлює так, а не знижкою";
@@ -32,7 +56,7 @@ impl DocInvariants for PurchaseReceipt {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, t) = (PurchaseReceiptHeader::F, PurchaseReceiptTables::F);
@@ -50,12 +74,14 @@ impl DocInvariants for PurchaseReceipt {
         }
         let chart = ctx.chart()?;
         let s = ReceiptServiceRow::F;
-        let item_part = engine::meta::address_part_name(engine::kinds::Item::CODE);
+        let item_part =
+            module_sdk_ledger::meta::address_part_name(module_sdk_ledger::kinds::Item::CODE);
         for (i, row) in services.iter().enumerate() {
+            errors.extend(deferral_missing(t.services, i, row));
             let product = row
                 .expense
                 .as_ref()
-                .and_then(|a| a.analytics.get(engine::kinds::Item::CODE));
+                .and_then(|a| a.analytics.get(module_sdk_ledger::kinds::Item::CODE));
             if let Some(product) = product
                 && let Some(p) = ctx.catalog_item_opt(&product)?
                 && (p.is_group || ItemKind::of(&p)? == ItemKind::Service)
@@ -81,7 +107,7 @@ impl DocInvariants for PurchaseReceipt {
                         errors.push(t.services.row_part_error(
                             i,
                             s.expense,
-                            engine::meta::ADDRESS_ACCOUNT,
+                            module_sdk_ledger::meta::ADDRESS_ACCOUNT,
                             format!("рахунок {account} має субрахунки — оберіть субрахунок"),
                         ));
                     }
@@ -90,25 +116,24 @@ impl DocInvariants for PurchaseReceipt {
                 Some(_) | None => errors.push(t.services.row_part_error(
                     i,
                     s.expense,
-                    engine::meta::ADDRESS_ACCOUNT,
-                    "рахунок витрат має бути 23, 91, 92, 93 або субрахунком 94",
+                    module_sdk_ledger::meta::ADDRESS_ACCOUNT,
+                    "рахунок витрат має бути 23, 39, 91, 92, 93 або субрахунком 94",
                 )),
             }
         }
         // When a natural person sells, the check requires one object, a complete statement, the
         // РНОКПП (п. 173.2, 173.3 ПКУ) and a contract in hryvnias (the base and the taxes are in
         // hryvnias).
-        errors.extend(engine::movable_sale::check(
+        errors.extend(module_sdk_ledger::movable_sale::check(
             ctx,
-            &doc.doc.org,
-            doc.doc.date,
+            &doc.doc,
             (doc.header.counterparty, h.counterparty.name()),
-            &doc.doc.header,
             (goods.len() + services.len(), t.goods.name()),
         )?);
-        if engine::movable_sale::SaleStatement::of_header(&doc.doc.header)?.is_some()
+        if module_sdk_ledger::movable_sale::SaleStatement::of_header(&doc.doc.header)?.is_some()
             && let Some(contract) = doc.header.contract
-            && engine::fx::contract_currency(ctx, &contract.id())? != engine::info::UAH
+            && module_sdk_ledger::fx::contract_currency(ctx, &contract.id())?
+                != module_sdk_ledger::info::UAH
         {
             errors.push(h.contract.error(
                 "Придбання рухомого майна у фізичної особи з утриманням податків оформлюється за договором у гривні: дохід продавця і податки рахуються в гривнях (п. 173.1, 173.3 ПКУ)",

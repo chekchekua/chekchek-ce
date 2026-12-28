@@ -3,8 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/providers.dart';
-import 'package:oblik/features/print/print_actions.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/print/print_actions.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';

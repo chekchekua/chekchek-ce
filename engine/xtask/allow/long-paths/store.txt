@@ -1,0 +1,8 @@
+# The zone `store` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/store/src/codes.rs 1
+engine/crates/store/src/keys.rs 2
+engine/crates/store/src/lib.rs 6
+engine/crates/store/src/perf.rs 3
+engine/crates/store/src/table/ddl.rs 4

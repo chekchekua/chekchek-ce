@@ -12,9 +12,10 @@
 
 use crate::rules::notices::CashNotice;
 use base64::Engine as _;
-use engine::notice::{Notice, Notices};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, InfoRecordValue};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -32,7 +33,7 @@ use crate::registers::bank_payment_export::{
 /// The program that writes the file (`Отправитель` of `1CClientBankExchange`).
 const SENDER: &str = "chekchek";
 
-pub use engine::platform::encoding::FileEncoding;
+pub use module_sdk_ledger::files::FileEncoding;
 
 /// What to export.
 #[derive(Debug, Clone)]
@@ -149,11 +150,56 @@ pub fn export(read: ReadCtx<'_>, p: &ExportParams) -> Result<ExportedPayments> {
     if p.to < p.from {
         return Err(Error::field("to", "Кінець періоду раніший за початок"));
     }
-    let print = PrintCtx::new(read);
-    let mut orders = Vec::new();
-    let mut out = Vec::new();
-    let mut warnings = Notices::default();
+    let mut exported = Exported::default();
     for doc in documents(&read, p)? {
+        exported.add(read, p, &account, &doc)?;
+    }
+    let Some(first) = exported.orders.first() else {
+        return Err(Error::business(format!(
+            "З рахунку «{}» за {} – {} немає платіжних інструкцій для вивантаження",
+            account.name,
+            kernel::format_date_ua(p.from),
+            kernel::format_date_ua(p.to)
+        )));
+    };
+    let header = FileHeader {
+        sender: SENDER.to_string(),
+        created: today,
+        from: p.from,
+        to: p.to,
+        account: first.payer.iban.clone(),
+    };
+    let file = PaymentFile::write(p, &account, &header, &exported.orders)?;
+    Ok(ExportedPayments {
+        format: p.format.code().to_string(),
+        encoding: file.encoding.code().to_string(),
+        content: base64::engine::general_purpose::STANDARD.encode(file.bytes(p.format)?),
+        file_name: file.name,
+        text: file.text,
+        documents: exported.documents,
+        warnings: exported.warnings,
+    })
+}
+
+/// The payment instructions chosen for the file.
+#[derive(Default)]
+struct Exported {
+    orders: Vec<PaymentOrder>,
+    /// What the answer tells of each of the `orders`.
+    documents: Vec<ExportedPayment>,
+    warnings: Notices,
+}
+
+impl Exported {
+    /// Adds the payment instruction `doc` of `account`; one without an amount is left out with a
+    /// warning.
+    fn add(
+        &mut self,
+        read: ReadCtx<'_>,
+        p: &ExportParams,
+        account: &CatalogItem,
+        doc: &Document,
+    ) -> Result<()> {
         let Instruction {
             number,
             currency,
@@ -162,30 +208,28 @@ pub fn export(read: ReadCtx<'_>, p: &ExportParams) -> Result<ExportedPayments> {
             amount,
             purpose,
             ..
-        } = instruction(&print, &doc)?;
-        if currency != engine::info::UAH {
+        } = instruction(&PrintCtx::new(read), doc)?;
+        if currency != module_sdk_ledger::info::UAH {
             return Err(Error::business(format!(
                 "Рахунок «{}» у валюті {currency}: у клієнт-банк вивантажуються платіжні інструкції в гривні (платіжні інструкції у валюті — за Положенням НБУ № 216, друкованою формою)",
                 account.name
             )));
         }
-        let name = title(&read, &doc)?;
+        let name = title(&read, doc)?;
         if !amount.amount().is_positive() {
-            warnings.put(Notice::new(
+            self.warnings.put(Notice::new(
                 CashNotice::ExportAmountBlank,
                 format!("{name}: сума не заповнена — документ не вивантажено"),
             ));
-            continue;
+            return Ok(());
         }
         if payee.iban.trim().is_empty() {
-            warnings.put(
-                Notice::new(
-                    CashNotice::ExportPayeeIbanBlank,
-                    format!(
-                        "{name}: не заповнено рахунок отримувача (IBAN) — банк не прийме платіжну інструкцію"
-                    ),
+            self.warnings.put(Notice::new(
+                CashNotice::ExportPayeeIbanBlank,
+                format!(
+                    "{name}: не заповнено рахунок отримувача (IBAN) — банк не прийме платіжну інструкцію"
                 ),
-            );
+            ));
         }
         let before = last_export(&read, &p.org, AnyDocRef(doc.id))?;
         if let Some((day, format)) = before {
@@ -193,7 +237,7 @@ pub fn export(read: ReadCtx<'_>, p: &ExportParams) -> Result<ExportedPayments> {
                 Some(f) => format!(" ({})", f.label()),
                 None => String::new(),
             };
-            warnings.put(Notice::new(
+            self.warnings.put(Notice::new(
                 CashNotice::ExportAlreadyExported,
                 format!(
                     "{name}: вже вивантажено {}{how}",
@@ -209,77 +253,85 @@ pub fn export(read: ReadCtx<'_>, p: &ExportParams) -> Result<ExportedPayments> {
             payee: party(&payee),
             purpose,
         };
-        out.push(ExportedPayment {
-            document: doc.id,
-            section: SECTION.to_string(),
-            number: order.number.clone(),
-            date: order.date,
-            amount: order.amount,
-            payer_name: order.payer.name.clone(),
-            payer_edrpou: order.payer.code.clone(),
-            payer_iban: order.payer.iban.clone(),
-            payer_bank: order.payer.bank.clone(),
-            payee_name: order.payee.name.clone(),
-            payee_edrpou: order.payee.code.clone(),
-            payee_iban: order.payee.iban.clone(),
-            payee_bank: order.payee.bank.clone(),
-            purpose: order.purpose.clone(),
-            exported_before: before.map(|(day, _)| day),
-        });
-        orders.push(order);
+        self.documents
+            .push(exported_payment(doc.id, &order, before.map(|(day, _)| day)));
+        self.orders.push(order);
+        Ok(())
     }
-    let Some(first) = orders.first() else {
-        return Err(Error::business(format!(
-            "З рахунку «{}» за {} – {} немає платіжних інструкцій для вивантаження",
-            account.name,
-            kernel::format_date_ua(p.from),
-            kernel::format_date_ua(p.to)
-        )));
-    };
-    let account_iban = first.payer.iban.clone();
-    let (text, encoding, file_name) = match p.format {
-        ExportFormat::OneC => {
-            let header = FileHeader {
-                sender: SENDER.to_string(),
-                created: today,
-                from: p.from,
-                to: p.to,
-                account: account_iban,
-            };
-            (
-                client_bank::one_c(&header, &orders),
-                FileEncoding::Windows1251,
-                "1c_to_kl.txt".to_string(),
-            )
+}
+
+/// A payment instruction of the file for the answer.
+fn exported_payment(
+    document: Id,
+    order: &PaymentOrder,
+    exported_before: Option<Date>,
+) -> ExportedPayment {
+    ExportedPayment {
+        document,
+        section: SECTION.to_string(),
+        number: order.number.clone(),
+        date: order.date,
+        amount: order.amount,
+        payer_name: order.payer.name.clone(),
+        payer_edrpou: order.payer.code.clone(),
+        payer_iban: order.payer.iban.clone(),
+        payer_bank: order.payer.bank.clone(),
+        payee_name: order.payee.name.clone(),
+        payee_edrpou: order.payee.code.clone(),
+        payee_iban: order.payee.iban.clone(),
+        payee_bank: order.payee.bank.clone(),
+        purpose: order.purpose.clone(),
+        exported_before,
+    }
+}
+
+/// The text of the file with its encoding and name.
+struct PaymentFile {
+    text: String,
+    encoding: FileEncoding,
+    name: String,
+}
+
+impl PaymentFile {
+    fn write(
+        p: &ExportParams,
+        account: &CatalogItem,
+        header: &FileHeader,
+        orders: &[PaymentOrder],
+    ) -> Result<PaymentFile> {
+        Ok(match p.format {
+            ExportFormat::OneC => PaymentFile {
+                text: client_bank::one_c(header, orders),
+                encoding: FileEncoding::Windows1251,
+                name: "1c_to_kl.txt".to_string(),
+            },
+            ExportFormat::Csv => {
+                let columns = parse_template(&csv_template(account)?).map_err(|e| {
+                    Error::business(format!("Картка рахунку «{}»: {e}", account.name))
+                })?;
+                PaymentFile {
+                    text: client_bank::csv(&columns, orders),
+                    encoding: p.encoding,
+                    name: format!("payments_{}_{}.csv", p.from, p.to),
+                }
+            }
+        })
+    }
+
+    fn bytes(&self, format: ExportFormat) -> Result<Vec<u8>> {
+        match self.encoding {
+            FileEncoding::Windows1251 => windows_1251(&self.text).map_err(|c| {
+                let or_utf8 = match format {
+                    ExportFormat::Csv => " або оберіть для CSV кодування UTF-8",
+                    ExportFormat::OneC => "",
+                };
+                Error::business(format!(
+                    "Символ «{c}» не можна записати в кодуванні windows-1251: виправте призначення платежу чи назви в документах{or_utf8}"
+                ))
+            }),
+            FileEncoding::Utf8 => Ok(self.text.as_bytes().to_vec()),
         }
-        ExportFormat::Csv => {
-            let columns = parse_template(&csv_template(&account)?)
-                .map_err(|e| Error::business(format!("Картка рахунку «{}»: {e}", account.name)))?;
-            (
-                client_bank::csv(&columns, &orders),
-                p.encoding,
-                format!("payments_{}_{}.csv", p.from, p.to),
-            )
-        }
-    };
-    let bytes = match encoding {
-        FileEncoding::Windows1251 => windows_1251(&text).map_err(|c| {
-            Error::business(format!(
-                "Символ «{c}» не можна записати в кодуванні windows-1251: виправте призначення платежу чи назви в документах{}",
-                if p.format == ExportFormat::Csv { " або оберіть для CSV кодування UTF-8" } else { "" }
-            ))
-        })?,
-        FileEncoding::Utf8 => text.as_bytes().to_vec(),
-    };
-    Ok(ExportedPayments {
-        format: p.format.code().to_string(),
-        encoding: encoding.code().to_string(),
-        file_name,
-        content: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        text,
-        documents: out,
-        warnings,
-    })
+    }
 }
 
 /// Marks the organization's payment instructions `documents` as exported in `format` today

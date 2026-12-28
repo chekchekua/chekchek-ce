@@ -8,10 +8,14 @@
 //! amount and the signs of doubtfulness, the totals and the doubtful total in words), and the
 //! positions and names of the persons who drew it up (the commission) and approved it.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::DOUBTFUL_ASSESSMENT;
@@ -102,18 +106,10 @@ pub fn assessment_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<AssessmentD
     // saturate: the members of the commission come from the table of the act, and nothing is filled
     // in for them
     let commission = doc.table(AssessmentTables::F.commission)?;
-    let members = print::commission::members_of(ctx, &commission, doc.date)?;
-    let mut signatures = print::commission::signatures(&members);
-    signatures.push(data::signature(
-        "Затверджую",
-        "Керівник",
-        &org.director_name,
-    ));
-    signatures.push(data::signature(
-        "Головний бухгалтер",
-        "",
-        &org.accountant_name,
-    ));
+    let members = commission::members_of(ctx, &commission, doc.date)?;
+    let mut signatures = commission::signatures(&members);
+    signatures.push(data::head_signature("Затверджую", &org));
+    signatures.push(data::accountant_signature("", &org));
     let mut info = vec![["Дата оцінки".to_string(), format::date(doc.date)]];
     if !basis.is_empty() {
         info.push(["Підстава".to_string(), basis]);

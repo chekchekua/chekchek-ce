@@ -18,7 +18,7 @@ pub use planned_cost_fill::{PlannedCostFill, PlannedCostFillInput};
 pub use waste_fill::WasteFill;
 pub use wip_count_fill::WipCountFill;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
@@ -43,7 +43,8 @@ pub const DIVISION_SETTINGS: &str = "production.divisionSettings.get";
 
 /// The result of a fill command of a document form (`production.materials.fill`,
 /// `production.wipCount.fill`): the document recalculated and not saved, exactly as `doc.get`
-/// returns it (`engine::actions::document_response`: the stored shape, display values `field$`,
+/// returns it (`module_sdk_ledger::actions::document_response`: the stored shape, display values
+/// `field$`,
 /// `warnings`). The body of a document is described by the metadata of its type, not by this crate
 /// (the schemas of `doc.*` bodies come from `DocumentTypeMeta`), so this type keeps the JSON as is
 /// and serializes to it unchanged.
@@ -68,7 +69,7 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order, with the module's codes as the enumeration values.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::FilledDocument;
@@ -133,8 +134,8 @@ mod tests {
             DivisionSettings::defaults(Some(Id::new()), "Цех".into(), DivisionKind::Main);
         assert_eq!(keys(&settings), property_names::<DivisionSettings>());
         let proposal = PlanProposal {
-            item: engine::typed::Ref::new(Id::new()),
-            article: engine::typed::Ref::new(Id::new()),
+            item: module_sdk_ledger::typed::Ref::new(Id::new()),
+            article: module_sdk_ledger::typed::Ref::new(Id::new()),
             article_name: "Сировина й матеріали".into(),
             amount: Price::ZERO,
         };

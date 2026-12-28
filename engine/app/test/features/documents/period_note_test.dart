@@ -112,6 +112,46 @@ void main() {
     expect(events, ['dismiss']);
   });
 
+  testWidgets('a date of a closed month: the strip says why and where to '
+      'reopen it, and the strip of the working period keeps silent', (
+    tester,
+  ) async {
+    await pump(tester, date: '2025-11-29', lockDate: '2025-11-30');
+    expect(
+      ScreenHarness(tester)
+          .byKey(NoticeBannerHarness.kind, const Key('period-note')),
+      isNotShown,
+    );
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: ClosedDateNote(date: '2025-11-29', lockDate: '2025-11-30'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final note = ScreenHarness(tester)
+        .byKey(NoticeBannerHarness.kind, const Key('closed-date-note'));
+    expect(
+      note.message,
+      'Місяць закрито: дата заборони змін 30.11.2025, тому документ від '
+      '29.11.2025 не провести. Поставте пізнішу дату або відкрийте місяць.',
+    );
+    expect(
+      note.button(const Key('closed-date-note-open')).label,
+      'Перейти до закриття',
+    );
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: ClosedDateNote(date: '2025-12-01', lockDate: '2025-11-30'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(note, isNotShown);
+  });
+
   testWidgets('a date within the working period: nothing is shown', (
     tester,
   ) async {

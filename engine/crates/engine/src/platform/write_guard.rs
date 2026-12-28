@@ -89,6 +89,7 @@ use crate::platform::storage::tables;
 pub const CORE_TABLES: &[&str] = &[
     tables::DOCUMENTS.name(),
     tables::DOCUMENT_VERSIONS.name(),
+    crate::platform::document::requisites::TABLE.name(),
     tables::GL_ENTRIES.name(),
     tables::REG_MOVEMENTS.name(),
     tables::INFO_RECORDS.name(),
@@ -123,10 +124,14 @@ pub const CORE_TABLES: &[&str] = &[
     tables::DOC_EXPLANATION_SETS.name(),
     tables::DOC_EXPLANATIONS.name(),
     tables::CHANGE_FEED.name(),
+    tables::EVENTS.name(),
+    tables::EVENT_CONSUMERS.name(),
     tables::CHANGE_SEQ.name(),
     tables::CHANGE_MARKS.name(),
     tables::BASE_META.name(),
     tables::MODULES.name(),
+    crate::platform::ext::tables::SERVICES.name(),
+    crate::platform::ext::tables::EXT_DEFS.name(),
     tables::SETTINGS.name(),
     tables::ACCESS_ROLES.name(),
     tables::ACCESS_ROLE_GRANTS.name(),
@@ -151,16 +156,41 @@ thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
     /// The dated tables a write of the core opened ([`dated_write`]).
     static DATED_OPEN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-    /// Whether a statement over a module's own tables is being prepared
-    /// ([`own_statement_reading`]).
-    static OWN: Cell<u32> = const { Cell::new(0) };
+    /// The statements over a module's own tables that are being prepared
+    /// ([`own_statement_reading`]), the innermost last.
+    static OWN: RefCell<Vec<OwnUse>> = const { RefCell::new(Vec::new()) };
     /// The tables of the modules the statements prepared inside [`own_statement_reading`] read
     /// ([`own_statement_reading`]).
     static OWN_READ: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 fn own_preparing() -> bool {
-    OWN.with(|o| o.get() > 0)
+    OWN.with(|o| !o.borrow().is_empty())
+}
+
+/// What a statement over a module's own tables may do.
+#[derive(Debug)]
+pub(crate) enum OwnUse {
+    /// It only reads (`ReadCtx::own_tables`).
+    Read,
+    /// It may write (the handle of `WriteCtx::write_own`); its text in lower case.
+    Write(String),
+}
+
+impl OwnUse {
+    pub(crate) fn write(sql: &str) -> OwnUse {
+        OwnUse::Write(sql.to_ascii_lowercase())
+    }
+}
+
+/// Whether the read of a referenced key column of the core table `table` can be the lookup of the
+/// parent row of a foreign key. SQLite makes that lookup itself when a statement writes a row, so
+/// the text of the statement does not name the table; a statement that names it reads it.
+fn parent_lookup(table: &str) -> bool {
+    OWN.with(|o| match o.borrow().last() {
+        Some(OwnUse::Write(text)) => !text.contains(table),
+        Some(OwnUse::Read) | None => false,
+    })
 }
 
 /// Runs `f`, the preparation of a statement over a module's own tables (`ReadCtx::own_tables`, the
@@ -171,18 +201,20 @@ fn own_preparing() -> bool {
 /// read, as the authorizer saw them (what a calculator reads from the tables of a module,
 /// `platform::ledger::calc_reads`: `OwnTables`, `OwnConn`). The result is empty when nothing was
 /// prepared: a statement taken from the cache of the connection is not judged again.
-pub(crate) fn own_statement_reading<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+pub(crate) fn own_statement_reading<R>(own: OwnUse, f: impl FnOnce() -> R) -> (R, Vec<String>) {
     /// Closes the scope also by a panic: the depth, and the tables noted inside.
     #[repr(transparent)]
     struct Close(usize);
     impl Drop for Close {
         fn drop(&mut self) {
-            OWN.with(|o| o.set(o.get() - 1));
+            OWN.with(|o| {
+                o.borrow_mut().pop();
+            });
             OWN_READ.with(|r| r.borrow_mut().truncate(self.0));
         }
     }
     let start = OWN_READ.with(|r| r.borrow().len());
-    OWN.with(|o| o.set(o.get() + 1));
+    OWN.with(|o| o.borrow_mut().push(own));
     let close = Close(start);
     let out = f();
     let mut read = OWN_READ.with(|r| r.borrow_mut().split_off(start));
@@ -288,9 +320,9 @@ pub(crate) struct TableOwners {
     /// writes to no other.
     own: std::collections::HashSet<&'static str>,
     /// The key columns `(table, column)` of the core that module tables reference (`REFERENCES`).
-    /// SQLite authorizes the lookup of a foreign key's parent row as a read of these columns, so a
-    /// statement over a module's own tables that writes a row with a reference reads them, and
-    /// nothing else of the core.
+    /// SQLite authorizes the lookup of a foreign key's parent row as a read of these columns, so
+    /// a statement that writes a row with a reference is allowed them ([`parent_lookup`]), and
+    /// nothing else of the core. A statement that itself reads them is refused.
     referenced: std::collections::HashSet<(&'static str, &'static str)>,
 }
 
@@ -465,12 +497,14 @@ impl Guard {
                 table_name,
                 column_name,
             } => {
-                // The parent row lookup for a foreign key of a module's table.
                 if !own_preparing() {
                     return None;
                 }
                 match self.owner(table_name) {
-                    Owner::Core if !self.owners.referenced.contains(&(table_name, column_name)) => {
+                    Owner::Core
+                        if !self.owners.referenced.contains(&(table_name, column_name))
+                            || !parent_lookup(table_name) =>
+                    {
                         return Some(Refusal::OwnCore {
                             table: table_name.to_string(),
                         });

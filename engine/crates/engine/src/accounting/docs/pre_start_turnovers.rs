@@ -20,7 +20,11 @@
 //!   catalog «Статті руху грошових коштів»: the item gives the line of form № 3, as for a movement
 //!   of the program);
 //! - «Власний капітал» ([`EquityLine`], optional): the changes of equity by the lines and columns
-//!   of form № 4, except the net result (it comes from the turnovers).
+//!   of form № 4, except the net result (it comes from the turnovers);
+//! - «Податкові різниці» ([`TaxDifferenceLine`], optional): the figures of the appendices РІ and АМ
+//!   of the profit tax return, which are cumulative from 1 January too;
+//! - «Примітки (форма № 5)» ([`NoteLine`], optional): the movements of the year in form № 5 and the
+//!   state on 1 January.
 //!
 //! The forms № 3 and № 4 of the year do not follow from the turnovers of classes 7–9: form № 3
 //! takes the tab «Рух коштів» and form № 4 the tab «Власний капітал»; without them those forms
@@ -29,7 +33,12 @@
 //! The date of the document is the last day it covers (the day before the start of the books); the
 //! period is from 1 January of that year.
 
+mod annual;
+
+pub use annual::{NoteLine, TaxAssetGroup, TaxDifferenceKind, TaxDifferenceLine};
+
 use crate::InteractiveReads;
+use crate::accounting::closing::accounting_start;
 use kernel::Amount;
 
 use super::{path, row_msg};
@@ -39,13 +48,13 @@ use crate::accounting::year_frame::{
     PreStartCashFlow, PreStartData, PreStartEntry, PreStartEquity, PreStartPart, PreStartTurnover,
     YearFrame,
 };
-use crate::accounts::Chart;
+use crate::accounts::{AccountKind, Chart};
 use crate::document::{DocChecks, Document, DocumentType, MovementSet, Phase};
 use crate::error::{FieldError, Result};
 use crate::kinds::CashFlowItem;
 use crate::meta::DocumentTypeMeta;
 use crate::notice::Notice;
-use crate::posting::{PostingCtx, PostingReads};
+use crate::posting::{BoundedReads, PostingCtx, PostingReads};
 use crate::typed::{
     Account, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, Kind,
     NoFields, Ref, SubcontoValue, TableId, TableSet,
@@ -220,6 +229,10 @@ pub struct PreStartTurnoversTables {
     pub cash_flows: Vec<CashFlowLine>,
     #[table(label = "Власний капітал")]
     pub equity: Vec<EquityLine>,
+    #[table(label = "Податкові різниці")]
+    pub tax_differences: Vec<TaxDifferenceLine>,
+    #[table(label = "Примітки (форма № 5)")]
+    pub notes: Vec<NoteLine>,
 }
 
 /// The totals: the income, the expenses and the result of the months before the start.
@@ -296,6 +309,26 @@ impl DocumentType for PreStartTurnoversType {
         .tables_of::<PreStartTurnoversTables>()
     }
 
+    /// The date of a new document is the day before the start of the books: `check` accepts no day
+    /// from the start on. A base whose books start on 1 January or whose start is unknown keeps the
+    /// date proposed by the form.
+    fn new_draft(
+        &self,
+        ctx: &dyn InteractiveReads,
+        doc: &mut Document,
+        _based_on: Option<&Document>,
+    ) -> Result<()> {
+        let Some(start) = accounting_start(ctx, &doc.org)? else {
+            return Ok(());
+        };
+        if start != kernel::dates::first_day_of_year(start)
+            && let Some(before) = start.pred_opt()
+        {
+            doc.date = before;
+        }
+        Ok(())
+    }
+
     fn fill(&self, _ctx: &dyn InteractiveReads, doc: &mut Document) -> Result<()> {
         // Totals only for complete rows: a draft with a blank account or a malformed amount gets
         // none (its validation names the rows), not a total of whichever rows happen to read.
@@ -324,6 +357,35 @@ impl DocumentType for PreStartTurnoversType {
         // The rows of a posted document hold every required field (`read`).
         PreStartTurnoversTables::read(&doc.tables)?;
         Ok(MovementSet::new())
+    }
+
+    /// An income account with a debit turnover or an expense account with a credit one, on the form
+    /// and at the posting: the result of the year takes the amount with the opposite sign.
+    fn check(
+        &self,
+        ctx: &dyn BoundedReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase == Phase::Withdraw || !out.shows_warnings() {
+            return Ok(());
+        }
+        // Only complete rows are checked; for an incomplete draft, its validation reports the
+        // problems.
+        let Ok(lines) = doc.table(TURNOVERS) else {
+            return Ok(());
+        };
+        for (row, text) in unnatural_sides(&ctx.chart()?, &lines) {
+            out.notice(
+                Notice::new(
+                    EngineRecordNotice::PreStartUnnaturalSide,
+                    row_msg(TURNOVERS.label(), row, &text),
+                )
+                .at(path(TURNOVERS.name(), row, TurnoverLine::F.account.name())),
+            );
+        }
+        Ok(())
     }
 
     /// Checks the result: income minus expenses of the document is the result of the months before
@@ -371,6 +433,42 @@ pub fn year_reports_cover(year: i32, general_system: bool) -> String {
     } else {
         format!("фінансова звітність за {year} рік охопить")
     }
+}
+
+/// The accounts whose turnovers of `lines` add up to the side their kind does not have (an active
+/// account to a credit, a passive one to a debit): the index of the first row of the account and
+/// the text of the warning. The rows of one account are taken together: a debit of 701 for the VAT
+/// or a storno of an expense is a usual row beside the turnover it corrects.
+pub fn unnatural_sides(chart: &Chart, lines: &[TurnoverLine]) -> Vec<(usize, String)> {
+    let mut nets: Vec<(usize, &str, Amount)> = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        let (account, net) = (line.account.code(), line.dr - line.cr);
+        match nets.iter_mut().find(|(_, a, _)| *a == account) {
+            Some((_, _, total)) => *total += net,
+            None => nets.push((row, account, net)),
+        }
+    }
+
+    nets.into_iter()
+        .filter_map(|(row, code, net)| {
+            let account = chart.get(code)?;
+            let (natural, entered) = match account.kind {
+                AccountKind::Active if net.is_negative() => ("дебет", "кредит"),
+                AccountKind::Passive if net.is_positive() => ("кредит", "дебет"),
+                AccountKind::Active | AccountKind::Passive | AccountKind::ActivePassive => {
+                    return None;
+                }
+            };
+            Some((
+                row,
+                format!(
+                    "оборот рахунку {code} «{}» — {natural}, а внесено {entered} {}: ця сума змінить результат року в протилежний бік. Якщо це не сторно, виберіть {natural}",
+                    account.name,
+                    kernel::format_amount_ua(net.abs()),
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// Checks the result of the lines of «Обороти до початку обліку»: income minus expenses of `lines`
@@ -439,10 +537,13 @@ fn check_rows(ctx: &dyn PostingReads, doc: &Document, errors: &mut Vec<FieldErro
     let t = (TURNOVERS.name(), TURNOVERS.label());
     let rows = doc.rows(t.0);
     let ef = EquityLine::F;
-    if rows.is_empty()
-        && doc.rows(EQUITY.name()).is_empty()
-        && doc.rows(CASH_FLOWS.name()).is_empty()
-    {
+    let others = [
+        EQUITY.name(),
+        CASH_FLOWS.name(),
+        annual::TAX_DIFFERENCES.name(),
+        annual::NOTES.name(),
+    ];
+    if rows.is_empty() && others.iter().all(|t| doc.rows(t).is_empty()) {
         errors.push(FieldError::new("", "Документ не містить жодного рядка"));
     }
     for (i, row) in rows.iter().enumerate() {
@@ -491,6 +592,7 @@ fn check_rows(ctx: &dyn PostingReads, doc: &Document, errors: &mut Vec<FieldErro
         }
     }
     check_cash_flows(ctx, doc, errors)?;
+    annual::check_rows(doc, errors)?;
     for (i, row) in doc.rows(EQUITY.name()).iter().enumerate() {
         let line = EquityLine::read_draft(row).strict()?;
         if line.amount.is_none_or(|a| a.is_zero()) {
@@ -623,6 +725,15 @@ pub fn data(ctx: &dyn PostingReads, frame: &YearFrame) -> Result<PreStartData> {
         if !tables.equity.is_empty() {
             entry(PreStartPart::Equity, &mut out);
         }
+        if !tables.tax_differences.is_empty() {
+            entry(PreStartPart::TaxDifferences, &mut out);
+        }
+        if !tables.notes.is_empty() {
+            entry(PreStartPart::Notes, &mut out);
+        }
+        out.tax_differences
+            .extend(tables.tax_differences.into_iter().map(Into::into));
+        out.notes.extend(tables.notes.into_iter().map(Into::into));
         for l in tables.turnovers {
             out.turnovers.push(PreStartTurnover {
                 account: l.account.code().to_string(),
@@ -670,6 +781,40 @@ mod tests {
         let (income, expenses) = result_of(rows.iter().map(|(x, d, c)| (*x, *d, *c)));
         assert_eq!((income, expenses), (a(1_200_000), a(900_000)));
         assert_eq!(income - expenses, a(300_000));
+    }
+
+    fn line(account: &str, dr: i64, cr: i64) -> TurnoverLine {
+        TurnoverLine {
+            account: Account::stored(account),
+            sub1: None,
+            sub2: None,
+            sub3: None,
+            dr: a(dr),
+            cr: a(cr),
+            analytics: None,
+        }
+    }
+
+    #[test]
+    fn a_turnover_on_the_side_the_account_does_not_have_is_named() {
+        let chart = Chart::from_accounts(crate::accounting::chart::chart_291());
+        let rows = |lines: &[TurnoverLine]| {
+            unnatural_sides(&chart, lines)
+                .into_iter()
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>()
+        };
+
+        // an expense entered as a credit; the income and the deductions 704 stand on their sides
+        let wrong = [line("703", 0, 300), line("704", 10, 0), line("903", 0, 215)];
+        assert_eq!(rows(&wrong), [2]);
+
+        // the VAT of 701 in a row of its own: the net turnover is a credit
+        let vat = [line("701", 0, 120), line("701", 20, 0), line("901", 60, 0)];
+        assert!(rows(&vat).is_empty());
+
+        // an income entered as a debit
+        assert_eq!(rows(&[line("719", 5, 0)]), [0]);
     }
 
     #[test]

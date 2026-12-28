@@ -233,6 +233,14 @@ pub fn file_type_of(name: &str) -> Option<&'static FileType> {
 /// The MIME type of a file whose name or content is of no allowed type: a program only saves it.
 const UNKNOWN_TYPE: &str = "application/octet-stream";
 
+/// The MIME type a stored file is served with, by the extension of its name.
+fn served_type(name: &str) -> &'static str {
+    match file_type_of(name) {
+        Some(t) => t.mime,
+        None => UNKNOWN_TYPE,
+    }
+}
+
 /// A file name as it is stored: the last part of a path (`C:\Скани\договір.pdf` → `договір.pdf`),
 /// without control characters or invisible text-direction marks (`U+202E` would show
 /// `рахунок\u{202E}fdp.exe` as `рахунокexe.pdf`), with the characters Windows does not allow in a
@@ -522,10 +530,7 @@ impl ReadCtx<'_> {
             owner_type: r.owner_type,
             owner_id: r.owner_id,
             org: r.org,
-            mime: file_type_of(&r.name)
-                // saturate: a name of no allowed type is a file the program only saves
-                .map_or(UNKNOWN_TYPE, |t| t.mime)
-                .to_string(),
+            mime: served_type(&r.name).to_string(),
             name: clean_name(&r.name),
             size,
             size_label: size_label(size),

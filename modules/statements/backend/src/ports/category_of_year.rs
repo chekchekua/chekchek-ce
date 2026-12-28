@@ -1,7 +1,7 @@
-//! The provider of [`engine::year_frame::CategoryOfYear`]: the category of the enterprise and its
-//! set of statements for a year. This is the only place the readers (the vacation reserve, the
-//! deferred tax, the depreciation and the statements) take them from, instead of the undated fields
-//! of the card.
+//! The provider of [`module_sdk_ledger::year_frame::CategoryOfYear`]: the category of the
+//! enterprise and its set of statements for a year. This is the only place the readers (the
+//! vacation reserve, the deferred tax, the depreciation and the statements) take them from, instead
+//! of the undated fields of the card.
 //!
 //! The category, in this order:
 //! 1. the manual category of the card (`enterpriseCategory`), transitional while the wizard writes
@@ -16,11 +16,13 @@
 //! The set of statements is the card's `reportingFramework` (the accountant's choice, not simpler
 //! than the category allows, per the control X12), or else the simplest set of the category.
 
-use engine::core_catalogs::{EnterpriseCategory, OrgKind, OrganizationData, ReportingFramework};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::year_frame::{CategoryAnswer, CategoryOfYear, CategorySource};
+use module_sdk_ledger::core_catalogs::{
+    EnterpriseCategory, OrgKind, OrganizationData, ReportingFramework,
+};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::year_frame::{CategoryAnswer, CategoryOfYear, CategorySource};
 
 use crate::domain::category::Category;
 use crate::model::edition::Framework;
@@ -34,7 +36,7 @@ impl CategoryOfYear for StatementsCategory {
         &self,
         ctx: &dyn PostingReads,
         org: &Id,
-        year: kernel::Year,
+        year: module_sdk_ledger::kernel::Year,
     ) -> Result<CategoryAnswer> {
         category_of_year(ctx, org, year)
     }
@@ -65,7 +67,7 @@ fn engine_framework(f: Framework) -> ReportingFramework {
 pub fn category_of_year(
     ctx: &dyn PostingReads,
     org: &Id,
-    year: kernel::Year,
+    year: module_sdk_ledger::kernel::Year,
 ) -> Result<CategoryAnswer> {
     let item = ctx.catalog_item_of(Organization::CODE, org)?;
     let none = CategoryAnswer {
@@ -101,7 +103,7 @@ pub fn category_of_year(
 pub(crate) fn framework_of_year(
     ctx: &dyn PostingReads,
     org: &Id,
-    year: kernel::Year,
+    year: module_sdk_ledger::kernel::Year,
 ) -> Result<Option<ReportingFramework>> {
     let item = ctx.catalog_item_of(Organization::CODE, org)?;
     if OrgKind::of(&item)? != OrgKind::Fop {
@@ -115,7 +117,11 @@ pub(crate) fn framework_of_year(
 
 /// The category computed for `year` when every indicator of the previous year is known and the euro
 /// rate is set; otherwise `None` (not known).
-fn computed(ctx: &dyn PostingReads, org: &Id, year: kernel::Year) -> Result<Option<Category>> {
+fn computed(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    year: module_sdk_ledger::kernel::Year,
+) -> Result<Option<Category>> {
     let Some(prev) = year.prev() else {
         return Ok(None);
     };

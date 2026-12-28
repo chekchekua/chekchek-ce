@@ -115,13 +115,15 @@ mixin DecoratedField on Harness {
   }
 
   /// Replaces the text being typed (no commit: the field commits on Enter
-  /// or when it loses the focus).
-  Future<void> enterText(String text) async {
+  /// or when it loses the focus). Without [settle] only one frame follows: for a
+  /// text typed while something on the screen turns without end (a long save).
+  Future<void> enterText(String text, {bool settle = true}) async {
     if (fieldEditableUnder(element) == null) {
       throw HarnessFailure('$description: у полі не можна набирати текст.');
     }
     await tester.enterText(fieldEditableFinder(this), text);
-    await settle();
+    if (!settle) return pump();
+    await this.settle();
   }
 }
 

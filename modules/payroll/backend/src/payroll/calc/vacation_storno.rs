@@ -16,8 +16,10 @@
 //!   of 661 and is withheld from the final settlement within 20 % of the wages to pay (КЗпП ч. 1
 //!   ст. 128; [`crate::payroll::calc::taxes`]), with no posting of its own.
 
-use engine::prelude::*;
-use kernel::{FractionalDays, Rounding};
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::{FractionalDays, Rounding};
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::{AdvanceDismissal, Employee};
 use crate::payroll::calc::{AccrualRow, Env};
@@ -64,10 +66,9 @@ pub fn storno_rows(
             if !left.is_positive() {
                 break;
             }
-            let take = left.min_of(FractionalDays::from(kernel::Days::new(month.days)));
+            let take = left.min_of(FractionalDays::from(Days::new(month.days)));
             left -= take;
-            let amount =
-                (month.daily_exact * kernel::Exact::from(take.to_qty())).round(Rounding::Kopeck);
+            let amount = (month.daily_exact * Exact::from(take.to_qty())).round(Rounding::Kopeck);
             let whole = take
                 .ceil()
                 .whole_days()
@@ -84,12 +85,12 @@ pub fn storno_rows(
                 "{STORNO_NOTE} за невідпрацьовані дні відпустки, наданої авансом, — {} (документ «Відпустка» № {} від {}): {} × {} = {} — звільнення № {} від {} (п. 2 ч. 2 ст. 127 КЗпП, ч. 1 ст. 22 Закону «Про відпустки»; Порядок № 4, розд. II підрозд. 2 п. 1)",
                 take.format_ua(),
                 month.number,
-                kernel::format_date_ua(month.date),
+                module_sdk_ledger::kernel::format_date_ua(month.date),
                 crate::domain::text::fmt_exact(month.daily_exact.decimal()),
                 take.format_ua(),
                 crate::domain::text::fmt_amount(amount),
                 dis.number,
-                kernel::format_date_ua(dis.date),
+                module_sdk_ledger::kernel::format_date_ua(dis.date),
             );
             out.push(row);
         }

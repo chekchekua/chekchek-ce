@@ -2,19 +2,19 @@
 //! currency amount in the currency of that account, the bank's commercial rate and the amounts at
 //! the НБУ rate.
 
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::{BankAccount, ExpenseItem};
-use engine::prelude::*;
-use engine::typed::{DocFields, Ref};
-use kernel::CurAmount;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{BankAccount, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Ref};
 
 use crate::documents::currency_exchange::{currency_account_choices, uah_account_choices};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Купівля валюти».
     pub CurrencyPurchase = "cash.currency_purchase"
 );
-engine::typed_document!(CurrencyPurchase => header = CurrencyPurchaseHeader);
+module_sdk_ledger::typed_document!(CurrencyPurchase => header = CurrencyPurchaseHeader);
 
 /// The header of «Купівля валюти».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -92,14 +92,14 @@ pub struct CurrencyPurchaseHeader {
     pub fee_expense_item: Option<Ref<ExpenseItem>>,
     #[field(label = "Призначення платежу", ctor = text, facet = "Платіжна інструкція")]
     pub purpose: Option<String>,
-    /// A service key of the statement import (it guards against loading a line twice).
+    /// A service key of the statement import (it guards against loading a line twice): the
+    /// accountant neither fills nor reads it.
     #[field(
         key,
         label = "Ключ імпорту виписки",
         read_only,
-        computed,
-        hint = "Заповнюється під час імпорту банківської виписки; захищає від повторного завантаження рядка",
-        facet = "Платіжна інструкція"
+        hidden,
+        hint = "Заповнюється під час імпорту; захищає від повторного завантаження"
     )]
     pub import_key: Option<String>,
 }

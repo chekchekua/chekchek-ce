@@ -29,6 +29,7 @@
 
 pub mod documents;
 pub mod domain;
+mod help_pages;
 pub mod hr;
 pub mod model;
 pub mod payroll;
@@ -38,10 +39,11 @@ mod review;
 mod sections;
 pub mod setup;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use crate::hr::documents as hd;
-use crate::payroll::documents as pd;
+use crate::{hr::documents as hd, payroll::documents as pd};
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `payroll` module.
 pub struct PayrollModule;
@@ -51,27 +53,26 @@ impl Module for PayrollModule {
     fn manifest(&self) -> Manifest {
         Manifest::new(model::MODULE, "Зарплата і кадри")
             .version(env!("CARGO_PKG_VERSION"))
-            .unprinted("payroll.history", model::UNPRINTED)
-            .unprinted("hr.vacation_opening", model::UNPRINTED)
-            .unprinted("hr.reservation", model::UNPRINTED)
+            .unprinted("payroll.history", module_sdk_ledger::NoPrintForm::Setup)
+            .unprinted("hr.vacation_opening", module_sdk_ledger::NoPrintForm::Setup)
+            .unprinted("hr.reservation", module_sdk_ledger::NoPrintForm::NotPrimary)
             .summary("Нарахування, податки, ЄСВ, табель")
             // The salaries and personnel records of employees are personal data: every PDF and XLSX
             // of the module is recorded in the change journal (Типовий порядок обробки персональних
             // даних № 1/02-14, п. 3.11).
             .personal_data("зарплата і кадрові дані працівників")
             .report_group("Зарплата")
-            // The namespace `payroll.*` in the discovery of the API (`x-namespaces`).
-            .rpc_label(model::MODULE, "Зарплата: розрахунок, виплата, звіти")
-            // The area «Кадри» with its prefix `hr.*` and its section of the menu.
+            .rpc_label(model::MODULE, "Зарплата")
             .area("hr", "Кадри")
-            // Gathers the participants' dividends for annex 4ДФ (ознака 109) from every module that
-            // pays income to a natural person (`engine::ports::PersonIncome`, `Many`).
-            .gathers::<dyn engine::ports::PersonIncome>()
-            // Gathers the DPS forms in the build (`regforms::registry::find`): the hire notice
-            // (J3001005) and the warning about a payment made after the payroll return was exported
-            // check whether their form is registered. The extension point is `Many`, so the area's
-            // own contributions do not declare the reading.
-            .gathers::<regforms::RegForms>()
+            // Annex 4ДФ: the income paid by other modules, and which debts of a ФОП are loans.
+            .gathers::<dyn module_sdk_ledger::ports::PersonIncome>()
+            // The kilometres, the trips and the revenue the piece rates of the cards pay for.
+            .gathers::<dyn module_sdk_ledger::ports::MeasuredWorks>()
+            .uses::<dyn module_sdk_ledger::ports::DebtSettlement>()
+            // The DPS forms in the build: some notices check whether their form is registered.
+            .gathers::<module_sdk_ledger::xml::RegForms>()
+            .uses::<dyn module_sdk_ledger::ports::ReverseChargeStatus>()
+            .uses::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>()
             .applies(model::applies(), model::APPLIES_REASON)
             .guide(include_str!("../guides/payroll_month.yaml"))
             .guide(include_str!("../guides/payroll_summary.yaml"))
@@ -79,21 +80,17 @@ impl Module for PayrollModule {
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
-        // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group("Зарплата і кадри"));
-        m.contribute::<::print::samples::Samples>(setup::samples_on_demand::advance());
-        m.contribute::<::print::samples::Samples>(setup::samples_on_demand::timesheet());
+        help_pages::register(m);
+        setup::samples_on_demand::register(m);
         model::register(m);
         hr::registers::register_info(m);
         payroll::registers::register(m);
         payroll::model::register(m);
-        // The kind of activity of Дія Сіті on the core items and income items (ч. 4 ст. 5 Закону
-        // № 1667-IX; the quick card of a new item of a resident).
+        // The kind of activity of Дія Сіті on the core items and income items (Закон № 1667-IX ст. 5).
         payroll::extensions::register(m);
         hr::model::register(m);
         hr::registers::register(m);
         hr::ports::register(m);
-        // The fields that follow the document date.
         documents::follow::register(m);
         // The documents, each with its print forms, in the order of `meta.documentTypes`.
         pd::payroll_accrual::register(m);
@@ -109,6 +106,9 @@ impl Module for PayrollModule {
         pd::maternity_leave::register(m);
         pd::average_payment::register(m);
         pd::extra_work::register(m);
+        pd::piece_work::register(m);
+        pd::burial_aid::register(m);
+        pd::staff_insurance::register(m);
         hd::suspension::register(m);
         hd::suspension_renewal::register(m);
         hd::military_call_up::register(m);
@@ -129,6 +129,7 @@ impl Module for PayrollModule {
         hd::business_trip::register(m);
         hd::military_reconciliation::register(m);
         hd::reservation::register(m);
+        hd::time_allocation::register(m);
         pd::diia_limit_opening::register(m);
         payroll::closing::register(m);
         payroll::rules::register(m);

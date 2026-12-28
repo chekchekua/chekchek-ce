@@ -2,12 +2,13 @@
 //! is distributed over, the reason type of a generated invoice.
 
 use chrono::NaiveDate;
-use engine::caps::Cap;
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Kind, TypedRow};
-use engine::vat::VatRate;
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::typed::{AnyDocRef, Kind, RegisterRecord, TypedRow};
+use module_sdk_ledger::vat::VatRate;
 
 use super::templates::templates_of;
 
@@ -19,14 +20,14 @@ use crate::model::codes::Consolidated;
 use crate::model::reasons::ReasonType;
 
 /// The header of a tax invoice.
-const H: <TaxInvoiceHeader as engine::typed::FieldSet>::Ids = TaxInvoiceHeader::F;
+const H: <TaxInvoiceHeader as module_sdk_ledger::typed::FieldSet>::Ids = TaxInvoiceHeader::F;
 
 /// The non-deleted documents of a type created for a source document (through `sourceDocument`, or
 /// one of the `sourceDocuments` of a grouped invoice), posted or not, in book order. They are read
 /// through the link index (`documents_referring`), so the number of the organization's tax
 /// documents does not matter.
 pub(crate) fn existing_for(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     doc_type: &str,
     source: &AnyDocRef,
@@ -43,18 +44,76 @@ pub(crate) fn existing_for(
     Ok(out)
 }
 
+/// Those of [`existing_for`] that are made for the deal `key`. One document may raise or lower the
+/// first event of many buyers (a manual operation that moves their advances, a transfer from a
+/// payment agent), and every buyer has tax documents of its own (п. 201.1, 192.1 ПКУ).
+///
+/// A tax document counts for `key` unless it names another deal of the same source: one whose
+/// contract the accountant changed is still the document of its source.
+pub(crate) fn existing_of_deal(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    doc_type: &str,
+    source: &AnyDocRef,
+    key: ContractKey,
+) -> Result<Vec<Document>> {
+    let found = existing_for(ctx, org, doc_type, source)?;
+    let mut others: Vec<ContractKey> = Vec::new();
+    kept(found, |d| {
+        let named = named_deal(d)?;
+        if named == key {
+            return Ok(true);
+        }
+        if others.is_empty() {
+            others = deals_of_source(ctx, source)?;
+        }
+        Ok(!others.contains(&named))
+    })
+}
+
+/// The buyer and the contract that a tax invoice or an adjustment names.
+fn named_deal(d: &Document) -> Result<ContractKey> {
+    Ok(ContractKey {
+        counterparty: d.header.read(H.counterparty)?.map(|r| r.id()),
+        contract: d.header.read(H.contract)?.map(|r| r.id()),
+    })
+}
+
+/// The deals whose events of VAT the document `source` wrote.
+fn deals_of_source(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    source: &AnyDocRef,
+) -> Result<Vec<ContractKey>> {
+    let mut out = Vec::new();
+    for m in ctx.recorder_movements(&source.id())? {
+        if m.register == VatEventRecord::CODE {
+            let event = VatEventRecord::from_movement(&m)?;
+            out.push(ContractKey {
+                counterparty: event.counterparty.map(|r| r.id()),
+                contract: event.contract.map(|r| r.id()),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The tax invoices of the daily totals of `day` that are not posted yet: a run keeps one as a
 /// draft while the codes of its units are missing. A return of that day's goods adjusts this
 /// invoice, not the posted one of another day (п. 192.1 ПКУ). Found through the Z-reports with the
 /// checks of the day: of the day itself, and of the next one for a night shift.
 pub(super) fn daily_drafts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     day: NaiveDate,
 ) -> Result<Vec<Id>> {
     let mut out = Vec::new();
     for report in ctx.app().documents_with(Cap::RetailDailyReport) {
-        for z in ctx.documents_of_period(org, &report, day, kernel::dates::next_day(day))? {
+        for z in ctx.documents_of_period(
+            org,
+            &report,
+            day,
+            module_sdk_ledger::kernel::dates::next_day(day),
+        )? {
             for d in existing_for(ctx, org, TAX_INVOICE, &AnyDocRef(z.id))? {
                 if d.date == day && !d.is_posted() && !out.contains(&d.id) {
                     out.push(d.id);
@@ -81,10 +140,18 @@ pub(crate) fn tax_invoice_sources(
         include_deleted: Some(false),
         ..Default::default()
     })? {
-        let h = <TaxInvoiceHeader as engine::typed::FieldSet>::read_draft(&d.header).strict()?;
-        out.extend(h.source_document.map(|r| r.id()));
-        out.extend(h.source_documents.iter().flatten().map(|r| r.id()));
+        out.extend(sources_of(&d)?);
     }
+    Ok(out)
+}
+
+/// The source documents of a tax invoice: its `sourceDocument` and `sourceDocuments` (the Z-reports
+/// of an invoice on the daily totals).
+pub(super) fn sources_of(invoice: &Document) -> Result<Vec<Id>> {
+    let h = <TaxInvoiceHeader as module_sdk_ledger::typed::FieldSet>::read_draft(&invoice.header)
+        .strict()?;
+    let mut out: Vec<Id> = h.source_document.map(|r| r.id()).into_iter().collect();
+    out.extend(h.source_documents.iter().flatten().map(|r| r.id()));
     Ok(out)
 }
 
@@ -135,10 +202,7 @@ pub(crate) fn kept<T>(
 /// The total with VAT of a tax document of the module (zero if blank; a malformed stored total is
 /// an error naming the field).
 pub(super) fn total_of(d: &Document) -> Result<Amount> {
-    Ok(d.totals
-        .read(InvoiceTotals::F.total)?
-        // saturate: a blank document total is zero, as the form shows it
-        .unwrap_or(Amount::ZERO))
+    d.totals.read_or_default(InvoiceTotals::F.total)
 }
 
 /// The reason type of a tax invoice (`None` if blank; a malformed stored type is an error naming
@@ -156,7 +220,7 @@ pub(super) fn source_of(d: &Document) -> Result<Option<Id>> {
 /// Tax invoices of the special reason already made for a source document; for the partial use of
 /// ст. 199 ПКУ — of both its types, 08 and 09 with the code 2.
 pub(crate) fn special_invoices_for(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     kind: SpecialKind,
     source: &AnyDocRef,
@@ -191,7 +255,7 @@ pub(crate) fn special_invoices_for(
 /// tax invoice of its own; a consolidated one is drawn up not later than the last day of the month
 /// (п. 198.5, 199.1 ПКУ, Порядок № 1307 п. 11). A liquidation is one event.
 pub(crate) fn special_invoices_of_month(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     kind: SpecialKind,
     source: &AnyDocRef,
@@ -213,7 +277,7 @@ pub(crate) fn special_invoices_of_month(
 /// `vat.invoices` (its first dimension is the counterparty), in book order. A key without a
 /// counterparty has none.
 pub(crate) fn posted_of_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     key: ContractKey,
     doc_type: &str,
@@ -244,14 +308,19 @@ pub(crate) fn posted_of_contract(
     Ok(out)
 }
 
+/// The supply that a return or a change of the price names (`sale`).
+pub(crate) fn sale_of(source: &Document) -> Result<Option<Id>> {
+    source.header.get_id("sale")
+}
+
 /// Documents a return or refund refers to: its `sale` (customer return), `basedOn`, and the
 /// documents those were based on.
 pub(super) fn related_sources(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: &Document,
 ) -> Result<Vec<Id>> {
     let mut direct: Vec<Id> = Vec::new();
-    if let Some(sale) = source.header.get_id("sale")? {
+    if let Some(sale) = sale_of(source)? {
         direct.push(sale);
     }
     if let Some(b) = source.based_on {
@@ -274,7 +343,7 @@ pub(super) fn related_sources(
 /// invoices take part, and so do drafts created in the same generation run (`drafts`) and
 /// drafts issued for the original supply: the adjustment is posted after them.
 pub(super) fn invoices_for_decrease(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     key: ContractKey,
     source: &Document,
@@ -340,8 +409,8 @@ pub(super) fn invoices_for_decrease(
 /// a buyer who both keep their books in the program name the same tax invoice.
 ///
 /// Тимчасово — (unverified). Порядок № 1307 п. 21, 23 require adjusting the invoice whose rows hold
-/// the returned goods, within its rows; no norm gives the order between two invoices that both hold
-/// them (розд. 3 п. 3).
+/// the returned goods, within its rows, and both sides do so; no norm gives the order between two
+/// invoices that both hold them (розд. 3 п. 3).
 pub(crate) fn decrease_order<T, K: Ord>(
     items: &mut [T],
     related: impl Fn(&T) -> bool,
@@ -361,7 +430,7 @@ pub(crate) fn decrease_order<T, K: Ord>(
 ///
 /// The counterparty's status is the one on `date`, the date of the tax invoice.
 pub(super) fn reason_type_for(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     counterparty: Option<Id>,
     date: chrono::NaiveDate,
 ) -> Result<Option<ReasonType>> {
@@ -369,7 +438,7 @@ pub(super) fn reason_type_for(
         return Ok(Some(ReasonType::NonPayer));
     };
     let item = ctx.catalog_item_of(Counterparty::CODE, &cp)?;
-    if engine::vat::counterparty_vat_payer_on(&item.data, date)?
+    if module_sdk_ledger::vat::counterparty_vat_payer_on(&item.data, date)?
         || item.data.read(CounterpartyData::F.kind)? == Some(CounterpartyKind::Nonresident)
     {
         Ok(None)
@@ -378,7 +447,10 @@ pub(super) fn reason_type_for(
     }
 }
 
-pub(super) fn contract_name(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<String> {
+pub(super) fn contract_name(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: ContractKey,
+) -> Result<String> {
     Ok(match key.contract {
         Some(c) => format!("договором «{}»", ctx.repr(&c.to_string())?),
         None => match key.counterparty {
@@ -388,14 +460,15 @@ pub(super) fn contract_name(ctx: &dyn engine::BoundedReads, key: ContractKey) ->
     })
 }
 
-/// The first-event tax invoices of a source document, excluding the type 15 invoices of the minimum
-/// base (п. 188.1 ПКУ).
-pub(super) fn first_event_invoices(
-    ctx: &dyn engine::BoundedReads,
+/// The first-event tax invoices of a source document for the deal `key`
+/// ([`existing_of_deal`]), excluding the type 15 invoices of the minimum base (п. 188.1 ПКУ).
+pub(crate) fn first_event_invoices(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     source: &AnyDocRef,
+    key: ContractKey,
 ) -> Result<Vec<Document>> {
-    kept(existing_for(ctx, org, TAX_INVOICE, source)?, |d| {
+    kept(existing_of_deal(ctx, org, TAX_INVOICE, source, key)?, |d| {
         Ok(reason_of(d)? != Some(ReasonType::MinBase))
     })
 }
@@ -403,7 +476,7 @@ pub(super) fn first_event_invoices(
 /// Whether a document has rows exempt from VAT and rows taxed: its supplies need two tax
 /// invoices (п. 17 Порядку № 1307).
 pub(crate) fn has_mixed_exempt_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<bool> {
     let t = templates_of(ctx, doc, "20")?;
@@ -412,8 +485,14 @@ pub(crate) fn has_mixed_exempt_rows(
 
 /// Whether the exempt part of a mixed document still has no tax invoice: its invoices exist
 /// and none of them has exempt rows.
-pub(crate) fn exempt_part_pending(ctx: &dyn engine::BoundedReads, src: &Document) -> Result<bool> {
-    let existing = first_event_invoices(ctx, &src.org, &AnyDocRef(src.id))?;
+pub(crate) fn exempt_part_pending(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<bool> {
+    let existing = kept(
+        existing_for(ctx, &src.org, TAX_INVOICE, &AnyDocRef(src.id))?,
+        |d| Ok(reason_of(d)? != Some(ReasonType::MinBase)),
+    )?;
     let mut none_exempt = true;
     for r in existing.iter().flat_map(|d| d.rows(ROWS)) {
         if r.read(InvoiceRow::F.vat_rate)? == Some(VatRate::Exempt) {

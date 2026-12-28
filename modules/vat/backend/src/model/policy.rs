@@ -1,6 +1,7 @@
 //! Accounting policy options that the VAT module reads (every module keeps its options under its
 //! own key, here `vat`). The grouping of the retail tax invoices of type 11 is an option of the
-//! Z-report module, which reports the group of a Z-report (`engine::vat::daily_invoice`).
+//! Z-report module, which reports the group of a Z-report
+//! (`module_sdk_ledger::vat::daily_invoice`).
 //!
 //! | Key | Values | Default | Meaning |
 //! |---|---|---|---|
@@ -15,11 +16,11 @@
 //! | `vat.returnPastAdjustmentTerm` | `SUPPLY` / `LINE_15` | `SUPPLY` | a return to the supplier of goods whose tax invoice is older than 1095 days, so that no adjustment to it can be registered (п. 192.1 абз. 2 ПКУ): either the buyer's own supply, with his tax invoice on the supplier, line 1.1, Дт 631 Кт 641, and the credit not corrected (the position of the ДПС, ЗІР 101.15 № 44888, № 40043, a provisional decision), or line 15 as for a younger invoice; the law reads both ways ([`ReturnPastTerm`]) |
 //! | `vat.compensatingLiabilityTiming` | `CREDIT_RIGHT` / `USE_DATE` | `CREDIT_RIGHT` | the compensating liabilities of п. 198.5 ПКУ for goods used in an untaxed supply before the tax invoice of their purchase is registered: either in the period the right to the credit arose (the registration of the tax invoice; none while it is not registered; ЗІР 101.06 № 41102), or on the date of the use (the letter of абз. 9 п. 198.5) ([`COMPENSATING_TIMING_OPTION`]) |
 
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
-use kernel::VatCreditCoef;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::kernel::VatCreditCoef;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
 
 /// Period of the sequential numbers of tax invoices (п. 6 Порядку № 1307: the payer chooses
 /// the period). No default of the type: the default is in the metadata of the option.
@@ -154,8 +155,8 @@ pub enum InvoiceComposer {
 /// The period of the compensating liabilities of п. 198.5 ПКУ for goods used in an untaxed supply
 /// before the tax invoice of their purchase is registered (the option
 /// `vat.compensatingLiabilityTiming`, read through
-/// `engine::ports::PurchaseTaxInvoices::compensating_timing` as
-/// [`engine::ports::CompensatingTiming`]).
+/// `module_sdk_ledger::ports::PurchaseTaxInvoices::compensating_timing` as
+/// [`module_sdk_ledger::ports::CompensatingTiming`]).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiabilityTiming {
     #[value(code = "CREDIT_RIGHT", label = "У періоді реєстрації ПН")]
@@ -239,7 +240,7 @@ pub struct VatPolicy {
     #[option(org_setting)]
     pub previous_year_share_year: Option<i64>,
     // No hint: the discovery of `policy.set` has a budget of 24 KiB; the details are in
-    // engine/docs/help/03-sales.md.
+    // modules/trade/docs/help/03-sales.md.
     #[field(
         rename = "priceDecreaseAdjustmentDate",
         label = "Дата РК на знижку",
@@ -248,7 +249,7 @@ pub struct VatPolicy {
     #[option(tax_choice)]
     pub price_decrease_date: PriceDecreaseDate,
     // No hint: the discovery of `policy.set` has a budget of 24 KiB; the details are in
-    // engine/docs/help/12-vat.md and in the warning of the purchase.
+    // modules/vat/docs/help/12-vat.md and in the warning of the purchase.
     #[field(
         rename = "singleTaxNonresidentServices",
         label = "ПДВ на послуги нерезидента в платника єдиного податку",
@@ -256,7 +257,7 @@ pub struct VatPolicy {
     )]
     #[option(tax_choice)]
     pub nonresident_services: NonresidentServices,
-    // The details are in engine/docs/help/12-vat.md and in the warning of the return; the discovery
+    // The details are in modules/vat/docs/help/12-vat.md and in the warning of the return; the discovery
     // of `policy.set` has a budget of 24 KiB.
     #[field(
         rename = "returnPastAdjustmentTerm",
@@ -265,7 +266,7 @@ pub struct VatPolicy {
     )]
     #[option(tax_choice)]
     pub return_past_term: ReturnPastTerm,
-    // The details are in engine/docs/help/12-vat.md and in the warning of the refund; the discovery
+    // The details are in modules/vat/docs/help/12-vat.md and in the warning of the refund; the discovery
     // of `policy.set` has a budget of 24 KiB.
     #[field(
         rename = "refundPastAdjustmentTerm",
@@ -275,7 +276,7 @@ pub struct VatPolicy {
     #[option(tax_choice)]
     pub refund_past_term: RefundPastTerm,
     // No hint: the discovery of `policy.set` has a budget of 24 KiB; the details are in
-    // engine/docs/help/12-vat.md and in the warnings of the sale and the transfer.
+    // modules/vat/docs/help/12-vat.md and in the warnings of the sale and the transfer.
     #[field(
         rename = "compensatingLiabilityTiming",
         label = "ПЗ за п. 198.5 ПКУ до реєстрації ПН",
@@ -283,7 +284,7 @@ pub struct VatPolicy {
     )]
     #[option(tax_choice)]
     pub compensating_timing: LiabilityTiming,
-    // The details are in engine/docs/help/12-vat.md; the discovery of `policy.set` has a budget of
+    // The details are in modules/vat/docs/help/12-vat.md; the discovery of `policy.set` has a budget of
     // 24 KiB.
     #[field(
         rename = "payableWriteOffLiability",
@@ -302,7 +303,11 @@ impl VatPolicy {
     }
 
     /// The options of `org` on `date`.
-    pub fn load(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<VatPolicy> {
+    pub fn load(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: Date,
+    ) -> Result<VatPolicy> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 
@@ -325,10 +330,12 @@ impl VatPolicy {
     }
 
     /// The period of the compensating liabilities of п. 198.5 ПКУ.
-    pub fn compensating_timing(&self) -> engine::ports::CompensatingTiming {
+    pub fn compensating_timing(&self) -> module_sdk_ledger::ports::CompensatingTiming {
         match self.compensating_timing {
-            LiabilityTiming::CreditRight => engine::ports::CompensatingTiming::CreditRight,
-            LiabilityTiming::UseDate => engine::ports::CompensatingTiming::UseDate,
+            LiabilityTiming::CreditRight => {
+                module_sdk_ledger::ports::CompensatingTiming::CreditRight
+            }
+            LiabilityTiming::UseDate => module_sdk_ledger::ports::CompensatingTiming::UseDate,
         }
     }
 
@@ -392,7 +399,9 @@ pub const SHARE_YEAR_OPTION: &str = VatPolicy::F.previous_year_share_year.name()
 pub const COMPENSATING_TIMING_OPTION: &str = VatPolicy::F.compensating_timing.name();
 
 /// The option [`COMPENSATING_TIMING_OPTION`] of a policy.
-pub fn compensating_timing(policy: &AccountingPolicy) -> Result<engine::ports::CompensatingTiming> {
+pub fn compensating_timing(
+    policy: &AccountingPolicy,
+) -> Result<module_sdk_ledger::ports::CompensatingTiming> {
     Ok(VatPolicy::from_policy(policy)?.compensating_timing())
 }
 
@@ -404,11 +413,11 @@ pub const SECTION_LABEL: &str = "ПДВ";
 /// the reader of the section. 7.1–7.7 and 7.9–7.12 apply to a VAT payer; 7.8 — the VAT of the
 /// services of a nonresident — to a payer of the single tax of groups 1–3 that is
 /// not a VAT payer, so the section applies to both.
-pub fn register_options(m: &mut engine::ModuleBuilder<'_>) {
+pub fn register_options(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.policy(Policy::section(
-        engine::PolicyOrderSection::new(super::MODULE, 7, SECTION_LABEL).applies(
-            engine::Visibility::any(vec![
-                engine::Visibility::flag(engine::ProfileFlag::VatPayer),
+        module_sdk_ledger::PolicyOrderSection::new(super::MODULE, 7, SECTION_LABEL).applies(
+            module_sdk_ledger::Visibility::any(vec![
+                module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
                 single_tax_non_payer(),
             ]),
         ),
@@ -423,7 +432,7 @@ pub fn register_options(m: &mut engine::ModuleBuilder<'_>) {
             2,
             "untaxedPurchasesLine",
             UNTAXED_PURCHASES_CLAUSE,
-            Some(engine::Basis::verified(
+            Some(module_sdk_ledger::Basis::verified(
                 "Порядок заповнення і подання податкової звітності з ПДВ (наказ Мінфіну № 21)",
                 "розд. V п. 4 пп. 1",
                 2024,
@@ -444,7 +453,7 @@ pub const UNTAXED_PURCHASES_CLAUSE: &str = "Рядок 10.4 податкової
 /// 7.1, 7.5 and 7.8–7.12 are checked against the primary sources.
 pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
     let f = VatPolicy::F;
-    let payer = || engine::Visibility::flag(engine::ProfileFlag::VatPayer);
+    let payer = || module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer);
     let name = o.name.clone();
     if name == f.numbering.name() {
         o.clause(1)
@@ -542,17 +551,17 @@ pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
 
 /// A payer of the single tax of groups 1–3 that is not a VAT payer: the organizations the option
 /// [`NONRESIDENT_SERVICES_OPTION`] applies to (the profile fields `vatPayer`, `taxSystem`).
-fn single_tax_non_payer() -> engine::Visibility {
-    engine::Visibility::all(vec![
-        engine::Visibility::flag(engine::ProfileFlag::VatPayer).not(),
-        engine::Visibility::single_tax(),
+fn single_tax_non_payer() -> module_sdk_ledger::Visibility {
+    module_sdk_ledger::Visibility::all(vec![
+        module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer).not(),
+        module_sdk_ledger::Visibility::single_tax(),
     ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::{FieldSet, TypedRow};
+    use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
     fn policy(section: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();
@@ -576,13 +585,13 @@ mod tests {
         assert_eq!(uses.len(), VatPolicy::field_metas().len());
         let internal: Vec<String> = uses
             .iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Internal { .. }))
+            .filter(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Internal { .. }))
             .map(|(f, _)| f.name.clone())
             .collect();
         assert_eq!(internal, ["untaxedPurchasesLine"]);
         let numbered: Vec<(String, u16)> = uses
             .into_iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Form { .. }))
+            .filter(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Form { .. }))
             .map(|(f, _)| match clauses(None, f.clone()) {
                 PolicyEntry::Numbered(n) => (f.name, n.no),
                 PolicyEntry::Plain(_) => (f.name, 0),
@@ -626,7 +635,7 @@ mod tests {
         assert_eq!(d.refund_past_term, RefundPastTerm::SelfInvoice);
         assert_eq!(
             d.compensating_timing(),
-            engine::ports::CompensatingTiming::CreditRight
+            module_sdk_ledger::ports::CompensatingTiming::CreditRight
         );
         // The position of the ДПС by default.
         assert_eq!(d.payable_write_off, PayableWriteOff::SelfInvoice);
@@ -651,7 +660,7 @@ mod tests {
         assert_eq!(p.price_decrease_date, PriceDecreaseDate::PriceChange);
         assert_eq!(
             p.compensating_timing(),
-            engine::ports::CompensatingTiming::UseDate
+            module_sdk_ledger::ports::CompensatingTiming::UseDate
         );
         assert_eq!(p.erpn_mode(), ErpnMode::External);
         // An unknown value is an error of its field (no silent default).

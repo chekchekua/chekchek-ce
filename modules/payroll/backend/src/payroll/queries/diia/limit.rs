@@ -7,17 +7,19 @@
 //! name a specialist without such data, because the control of the year is then incomplete.
 //! «Початкові дані для середнього заробітку» are a different base and are not taken.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::payroll::model::norms as keys;
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use kernel::{CurAmount, FxRate};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{CurAmount, FxRate};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::text::fmt_amount;
-use engine::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 
-use crate::hr::{Employee, Timeline};
+use crate::hr::{Employee, EmploymentType, Timeline};
 use crate::payroll::documents::diia_limit_opening;
 use crate::payroll::queries::diia::compliance::eur_rate_on;
 use crate::payroll::queries::diia::{group, month_regime, preferential_pay, preferential_rate};
@@ -54,7 +56,7 @@ pub struct LimitControl {
 }
 
 /// The part of the year before accounting started in this database
-/// ([`engine::closing::accounting_start`]).
+/// ([`module_sdk_ledger::closing::accounting_start`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeforeStart {
     /// The first day of accounting.
@@ -79,8 +81,8 @@ pub fn limit_control(
     extra: &[(Id, Amount)],
 ) -> Result<Option<LimitControl>> {
     let year = through.year();
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
+    // saturate: calendar arithmetic on a date the program accepts
+    // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
     let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).unwrap_or(through);
     let Some(rate) = eur_rate_on(ctx, jan1)? else {
         return Ok(None);
@@ -127,16 +129,20 @@ pub fn limit_control(
             excess: (p.amount - limit).max_of(Amount::ZERO),
         })
         .collect();
-    lines.sort_by_cached_key(|l| engine::catalog::uk_sort_key(&l.name));
+    lines.sort_by_cached_key(|l| module_sdk_ledger::catalog::uk_sort_key(&l.name));
     let before_start = match before_start(ctx, org, through)? {
         Some((start, from, to)) => {
             let mut missing = Vec::new();
             for l in lines.iter().filter(|l| l.before_start.is_none()) {
                 // Engaged on the start or later: no income of this agent before it.
-                if engaged_before(ctx, org, &l.person_key, from, to)? {
+                // A person of unknown start is listed: the program cannot tell whether data is
+                // missing.
+                if engaged_before(ctx, org, &l.person_key, from, to)? != Some(false) {
                     missing.push(l.name.clone());
                 }
             }
+            missing.extend(without_line(ctx, org, &lines, &entered, (from, to))?);
+            missing.sort_by_cached_key(|name| module_sdk_ledger::catalog::uk_sort_key(name));
             Some(BeforeStart {
                 start,
                 from,
@@ -157,21 +163,45 @@ pub fn limit_control(
     }))
 }
 
+/// The specialists who worked for the resident before the start of accounting and have neither an
+/// accrual of the program nor opening income: until the first accrual they have no line of the
+/// limit, and their income before the start is missing all the same. Contractors under civil-law
+/// contracts are not specialists (пп. 170.14¹.2 ПКУ: the salary and the pay of gig contracts).
+fn without_line(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    lines: &[LimitLine],
+    entered: &BTreeMap<String, Amount>,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<Vec<String>> {
+    let mut seen: BTreeSet<String> = lines.iter().map(|l| l.person_key.clone()).collect();
+    seen.extend(entered.keys().cloned());
+    let mut out = Vec::new();
+    for e in Employee::list(ctx, org)? {
+        if e.employment == EmploymentType::Gph || !seen.insert(e.person_key()) {
+            continue;
+        }
+        if engaged_before(ctx, org, &e.person_key(), from, to)? == Some(true) {
+            out.push(e.name.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the resident had a relationship with the person `person_key` on any day of `from..=to`
-/// (the year before the start of accounting). This means the employment of any of the person's
-/// records by the timeline of the orders and the cards ([`Timeline`]), or a civil-law or gig
+/// (the year before the start of accounting); `None` if the program knows no start of it. This
+/// means the employment of any of the person's records by the timeline of the orders and the cards
+/// ([`Timeline`]), or a civil-law or gig
 /// contract in force then (its «Строк з»–«Строк по»). This is the one answer to when the
 /// relationship with a specialist started: a worker hired by an order after the start, or a gig
-/// specialist whose contract starts on it, had no income from this resident before it. An
-/// individual with no known start date (no employment, no contract) is listed, because the program
-/// cannot tell whether data is missing.
+/// specialist whose contract starts on it, had no income from this resident before it.
 fn engaged_before(
     ctx: &dyn PostingReads,
     org: &Id,
     person_key: &str,
     from: NaiveDate,
     to: NaiveDate,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let records: Vec<Employee> = Employee::list(ctx, org)?
         .into_iter()
         .filter(|e| e.person_key() == person_key)
@@ -180,9 +210,9 @@ fn engaged_before(
     for e in &records {
         let tl = Timeline::load(ctx, org, e)?;
         if tl.employed_any(from, to) {
-            return Ok(true);
+            return Ok(Some(true));
         }
-        known |= tl.employment_start(kernel::dates::OPEN_END).is_some();
+        known |= tl.employment_start(dates::OPEN_END).is_some();
     }
     if ctx.app().catalog_meta(GPH_CONTRACT).is_some() {
         let f = GphContractData::F;
@@ -200,16 +230,16 @@ fn engaged_before(
                 continue;
             };
             if c_from <= to && c_to >= from {
-                return Ok(true);
+                return Ok(Some(true));
             }
             known = true;
         }
     }
-    Ok(!known)
+    Ok(known.then_some(false))
 }
 
 /// The part of the year of `through` that precedes the start of accounting in this database
-/// ([`engine::closing::accounting_start`]). It returns
+/// ([`module_sdk_ledger::closing::accounting_start`]). It returns
 /// `(start, 1 January, the day before the start or `through`)` when the year began before the start
 /// and a month of it before the start was at 5 %. A resident that acquired the status in the month
 /// before the start or later had no preferential income before it (ПКУ пп. 170.14¹.2: 5 % applies
@@ -221,7 +251,8 @@ fn before_start(
 ) -> Result<Option<(NaiveDate, NaiveDate, NaiveDate)>> {
     // saturate: 1 January of the year of a date always exists
     let jan1 = NaiveDate::from_ymd_opt(through.year(), 1, 1).unwrap_or(through);
-    let Some(start) = engine::closing::accounting_start(ctx, org)?.filter(|s| *s > jan1) else {
+    let Some(start) = module_sdk_ledger::closing::accounting_start(ctx, org)?.filter(|s| *s > jan1)
+    else {
         return Ok(None);
     };
     // saturate: the start is after 1 January, so it has a day before
@@ -245,18 +276,18 @@ pub const OWN_INCOME_ONLY: &str = "Враховано лише дохід, на�
 
 /// The notice about the specialists without opening income ([`BeforeStart::missing`]), shared by
 /// the closing step and the limit report. `None` if nobody is missing.
-pub fn before_start_notice(b: &BeforeStart) -> Option<engine::notice::Notice> {
+pub fn before_start_notice(b: &BeforeStart) -> Option<module_sdk_ledger::notice::Notice> {
     if b.missing.is_empty() {
         return None;
     }
     let text = format!(
         "Облік у програмі ведеться з {}: дохід за {}–{} не враховано — {}. Ліміт річний (пп. 170.14¹.3 ПКУ), тож без цього доходу перевищення програма може не побачити. Внесіть документом «Дохід спеціалістів Дія Сіті до початку обліку» (Зарплата) дохід за ставкою 5 %, нарахований цим спеціалістам з 1 січня, — з додатка 4ДФ попередньої програми (ознаки 101 і 102 з податком 5 %); без доходу за ставкою 18 % за пп. 170.14¹.4–170.14¹.6. «Початкові дані для середнього заробітку» до ліміту не беруться: у них інша база й немає ставки ПДФО",
-        kernel::format_date_ua(b.start),
-        kernel::format_date_ua(b.from),
-        kernel::format_date_ua(b.to),
+        module_sdk_ledger::kernel::format_date_ua(b.start),
+        module_sdk_ledger::kernel::format_date_ua(b.from),
+        module_sdk_ledger::kernel::format_date_ua(b.to),
         b.missing.join(", "),
     );
-    Some(engine::notice::Notice::new(
+    Some(Notice::new(
         crate::payroll::rules::notices::PayrollNotice::DiiaLimitBeforeStart,
         text + ".",
     ))
@@ -290,7 +321,7 @@ pub fn limit_warnings(
     p: Period,
     rows: &[(Id, Amount)],
     field: &str,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     if rows.is_empty() || preferential_rate(ctx, &doc.org, p)?.is_none() {
         return Ok(Vec::new());
     }
@@ -313,7 +344,7 @@ pub fn limit_warnings(
         if persons.contains(&l.person_key) {
             // There is one rule for the limit: the month closing warns with the same code
             // (`payroll.diia_limit_exceeded`, ПКУ пп. 170.14¹.3).
-            out.push(engine::notice::Notice::on(
+            out.push(Notice::on(
                 crate::payroll::rules::notices::PayrollClosingNotice::DiiaLimitExceeded,
                 FieldError::new(field, limit_message(&c, l)),
             ));

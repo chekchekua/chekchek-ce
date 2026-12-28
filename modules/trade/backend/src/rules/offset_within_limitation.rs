@@ -5,7 +5,8 @@
 //! щодо яких спливла позовна давність»; under ст. 257 the general limitation period is three years
 //! (the parameter [`LIMITATION_YEARS`] with its date); under ст. 261 ч. 5, for an obligation with a
 //! term of performance the period runs from the end of that term (the due date of the debt:
-//! `dueDate` of the document, otherwise its date plus `paymentDays` of the contract). The periods
+//! `dueDate` of the document, otherwise the end of `paymentDays` of the contract, from a day off on
+//! the next working day: [`crate::documents::common::term_end`]). The periods
 //! «продовжуються на строк дії» quarantine (п. 12 Прикінцевих та перехідних положень, Закон
 //! № 540-IX from 02.04.2020; quarantine was lifted at 24:00 30.06.2023, ПКМУ № 651) and of martial
 //! law (п. 19, ред. Закону № 2120-IX; from 30.01.2024 «перебіг … зупиняється», Закон № 3450-IX;
@@ -23,34 +24,53 @@
 //!   from 30.01.2024 ([`SUSPENDED`], [`expiry_strict`]). The warning about a debt that has expired
 //!   only by this counting says that the Supreme Court counts otherwise.
 //!
+//! A last day that is a day off, a public holiday or another non-working day moves to the next
+//! working day (ст. 254 ч. 5; [`Limitation::end`]). Which days those are, labour law says (ст. 67,
+//! 73 КЗпП): under martial law the public holidays and the transfer of a day off do not apply
+//! (Закон № 2136-IX, ст. 6 ч. 6), so only the weekends move the day
+//! ([`module_sdk_ledger::calendar::NormCalendar`]).
+//!
 //! The limitation applies only at the request of a party (ст. 267 ч. 3), so this is a warning
 //! (`Cm·Warn`): the offset posts, and the accountant checks the basis.
 //!
 //! **What is judged.** For each side of the offset (the customer's debt to us, our debt to the
 //! supplier), the debt under the contract just before the document is split by the due dates of the
-//! movements that made it ([`engine::settlements::aging::age_balance`]: what was paid off is the
-//! oldest); the offset takes the oldest part first. The finding is the part taken whose limitation
-//! period ([`expiry`]) ended before the date of the document.
+//! movements that made it ([`module_sdk_ledger::settlements::aging::age_balance`]: what was paid
+//! off is the oldest); the offset takes the oldest part first. The finding is the part taken whose
+//! limitation period ([`expiry`]) ended before the date of the document. An acknowledgement of the
+//! debt whose legal ground is confirmed («Визнання боргу», ЦКУ ст. 264) begins the period anew
+//! ([`crate::domain::limitation`], [`confirmed_acknowledgements`]).
 
+use crate::documents::common;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::settlements::aging;
+use module_sdk_ledger::settlements::queries;
+use module_sdk_ledger::typed::Currencies;
 use std::collections::BTreeMap;
 
 use chrono::Days;
-use engine::core_catalogs::ContractData;
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::aging::{Debit, age_balance};
-use engine::settlements::{SettlementRecord, Side};
-use engine::typed::{FieldSet, Ref, TypedRow};
-use engine::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, CheckCtx};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::aging::{Debit, age_balance};
+use module_sdk_ledger::settlements::opening_debts::{Due, OpeningDebts};
+use module_sdk_ledger::settlements::{SettlementRecord, Side};
+use module_sdk_ledger::typed::{FieldSet, Ref, TypedRow};
+use module_sdk_ledger::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 
 use crate::documents::codes::DEBT_OFFSET;
+use crate::documents::debt_acknowledgement::confirmed_acknowledgements;
 use crate::documents::debt_offset::model::DebtOffsetHeader;
 use crate::documents::sales_invoice::SalesInvoiceHeader;
+use crate::domain::limitation::{Acknowledged, DebtPart, restarted};
 use crate::model::policy::LimitationCounting;
-use engine::norms::keys::{Norm, NotInForce, def};
-use engine::norms::{NormKind, NormOn};
+use module_sdk_ledger::norms::keys::{Norm, NotInForce, def};
+use module_sdk_ledger::norms::{NormKind, NormOn};
 
 /// Code of the rule.
 pub const CODE: &str = "trade.offset_within_limitation";
@@ -90,8 +110,8 @@ pub const SUSPENDED: Norm<u32, NotInForce> = Norm::whole(def(
 
 /// The norms of the limitation period, in the group «Торгівля» (`m.norms`: a whole number; a
 /// norm no module declares is not written).
-pub const NORM_DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
-    engine::norms::NormGroup::Trade,
+pub const NORM_DEFS: &[module_sdk_ledger::norms::NormDef] = &module_sdk_ledger::norms::in_group(
+    module_sdk_ledger::norms::NormGroup::Trade,
     [LIMITATION_YEARS.def(), NOT_RUNNING.def(), SUSPENDED.def()],
 );
 
@@ -100,7 +120,7 @@ pub const NORM_DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
 /// This is `trade.limitationCounting = SUSPENSION`.
 pub fn expiry(due: Date, years: u32, pauses: &[(Date, Date)]) -> Option<Date> {
     let mut start = due;
-    let mut end = kernel::dates::checked_add_years(due, years)?;
+    let mut end = dates::checked_add_years(due, years)?;
     for (from, to) in pauses {
         let after = to.checked_add_days(Days::new(1))?;
         if end < *from {
@@ -111,16 +131,12 @@ pub fn expiry(due: Date, years: u32, pauses: &[(Date, Date)]) -> Option<Date> {
         }
         if start < *from {
             // The period had not run out when the interval began, so it is extended by the length
-            // of the interval. `after` is the day after `to >= from`, so that length is at least
-            // one day and the fallback to zero is unreachable.
-            end = end.checked_add_days(Days::new(
-                // saturate: `after` is not before `from` here: a negative count does not occur
-                u64::try_from((after - *from).num_days()).unwrap_or(0),
-            ))?;
+            // of the interval.
+            end = end.checked_add_signed(after - *from)?;
         } else {
             // A debt due within the interval gets the whole period, its first day the day after the
             // interval (ЦКУ ст. 253, 254), as if it were due on the last day of the interval.
-            end = kernel::dates::checked_add_years(*to, years)?;
+            end = dates::checked_add_years(*to, years)?;
         }
         start = after;
     }
@@ -144,7 +160,7 @@ pub fn expiry_strict(
     suspended: &[(Date, Date)],
 ) -> Option<Date> {
     let mut start = due;
-    let mut end = kernel::dates::checked_add_years(due, years)?;
+    let mut end = dates::checked_add_years(due, years)?;
     for (from, to) in pauses {
         let after = to.checked_add_days(Days::new(1))?;
         if end < *from {
@@ -165,13 +181,11 @@ pub fn expiry_strict(
         if end < stop {
             end = *to;
         } else if first >= stop {
-            end = kernel::dates::checked_add_years(*to, years)?;
+            end = dates::checked_add_years(*to, years)?;
         } else {
-            // This branch has `end >= stop`: the days left are at least one, the fallback to zero
-            // is unreachable
-            // saturate: zero is unreachable (the comment above).
-            let left = u64::try_from((end - stop).num_days() + 1).unwrap_or(0);
-            end = to.checked_add_days(Days::new(left))?;
+            // The days left when the suspension began, its first day among them.
+            let left = end - stop.pred_opt()?;
+            end = to.checked_add_signed(left)?;
         }
         start = *to;
     }
@@ -180,7 +194,10 @@ pub fn expiry_strict(
 
 /// The intervals in which the norm ([`NOT_RUNNING`], [`SUSPENDED`]) is in force, ascending. Outside
 /// them the norm is «не діє», and the period runs by the general rule.
-fn pauses(read: &ReadCtx<'_>, norm: Norm<u32, NotInForce>) -> Result<Vec<(Date, Date)>> {
+fn pauses(
+    read: &dyn module_sdk_ledger::BoundedReads,
+    norm: Norm<u32, NotInForce>,
+) -> Result<Vec<(Date, Date)>> {
     let mut out: Vec<(Date, Date)> = norm
         .versions(read)?
         .into_iter()
@@ -191,110 +208,183 @@ fn pauses(read: &ReadCtx<'_>, norm: Norm<u32, NotInForce>) -> Result<Vec<(Date, 
     Ok(out)
 }
 
-/// The due date of a settlement debit, taken from the document that made it (ЦКУ ст. 261 ч. 5).
-fn due_of(
-    read: &dyn engine::BoundedReads,
-    recorder: &Id,
-    date: Date,
+/// The due dates of the settlement debits of one contract (ЦКУ ст. 261 ч. 5).
+struct DueDates<'a> {
+    read: &'a dyn module_sdk_ledger::BoundedReads,
     payment_days: PaymentDays,
-) -> Result<Date> {
-    let explicit = match read.document_opt(recorder)? {
-        // The due date of a trade document (`dueDate` of a sale, a receipt or an invoice; a damaged
-        // value is an error of the field). A document of another module has no such field and is
-        // due by the payment days of its contract.
-        Some(d)
-            if d.doc_type
-                .split_once('.')
-                .is_some_and(|(module, _)| module == crate::model::MODULE) =>
-        {
-            d.header.read(SalesInvoiceHeader::F.due_date)?
+    /// The documents «Введення залишків» read so far, with the rows no movement has taken yet.
+    opening: BTreeMap<Id, OpeningDebts>,
+}
+
+/// When a part of a debt or of an advance arose and since when its limitation period runs.
+struct Dates {
+    arose: Date,
+    due: Date,
+}
+
+impl<'a> DueDates<'a> {
+    fn of(read: &'a dyn module_sdk_ledger::BoundedReads, contract: &Id) -> Result<Self> {
+        Ok(DueDates {
+            read,
+            payment_days: PaymentDays::of(read, contract)?,
+            opening: BTreeMap::new(),
+        })
+    }
+
+    /// The dates of the movement `m` with the record `r`: those of its row in «Введення залишків»,
+    /// otherwise «Оплатити до» of the document, otherwise its date and the payment days of the
+    /// contract. An advance runs since the money: the term of the supply is not in the books.
+    fn on(&mut self, m: &StoredMovement, r: &SettlementRecord, advance: bool) -> Result<Dates> {
+        let date = m.moment.date;
+        let doc = if self.opening.contains_key(&m.recorder_id) {
+            None
+        } else {
+            self.read.document_opt(&m.recorder_id)?
+        };
+        if let Some(debts) = doc.as_ref().map(OpeningDebts::of).transpose()?.flatten() {
+            self.opening.insert(m.recorder_id, debts);
         }
-        Some(_) | None => None,
-    };
-    Ok(explicit.unwrap_or_else(|| payment_days.due(date)))
+
+        if let Some(debts) = self.opening.get_mut(&m.recorder_id) {
+            let row = debts.of_movement((r.side, advance), r.counterparty, r.contract, r.amount);
+            let arose = row.arose();
+            let due = match row.due(|from| self.payment_days.due(from)) {
+                Due::On(_) if advance => arose,
+                // Without either date the debt was there on the day of the balances: its period
+                // has run since that day at the latest.
+                Due::On(due) | Due::Unknown { since: due } => due,
+            };
+            return Ok(Dates { arose, due });
+        }
+
+        if advance {
+            return Ok(Dates {
+                arose: date,
+                due: date,
+            });
+        }
+        let entered = match &doc {
+            // The due date of a trade document (`dueDate` of a sale, a receipt or an invoice; a
+            // damaged value is an error of the field). A document of another module has no such
+            // field and is due by the payment days of its contract.
+            Some(d)
+                if d.doc_type
+                    .split_once('.')
+                    .is_some_and(|(module, _)| module == crate::model::MODULE) =>
+            {
+                d.header.read(SalesInvoiceHeader::F.due_date)?
+            }
+            Some(_) | None => None,
+        };
+        let due = entered.unwrap_or_else(|| self.payment_days.due(date));
+        Ok(Dates { arose: date, due })
+    }
 }
 
 /// The payment days of a contract (`paymentDays` of its card). They are never negative: the card
-/// rejects a negative number (`engine::core_catalogs` contract validation), so a negative one read
-/// from the books is a data error, not zero days.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-struct PaymentDays(u64);
+/// rejects a negative number (`module_sdk_ledger::core_catalogs` contract validation), so a
+/// negative one read from the books is a data error, not zero days.
+struct PaymentDays {
+    days: i64,
+    /// The working days, to which the end of the term moves from a day off.
+    calendar: NormCalendar,
+}
 
 impl PaymentDays {
     /// The payment days of the contract `contract`; zero if the card has none (due on the date of
     /// the document).
-    fn of(read: &dyn engine::BoundedReads, contract: &Id) -> Result<Self> {
+    fn of(read: &dyn module_sdk_ledger::BoundedReads, contract: &Id) -> Result<Self> {
         let card = read.catalog_item(contract)?;
         // saturate: a contract without days of payment is due on the day of the sale
         let days = card.data.read(ContractData::F.payment_days)?.unwrap_or(0);
         // An error of the card the accountant fixes: the runner of the rules makes it the finding
         // «Перевірку … не виконано».
-        u64::try_from(days).map(PaymentDays).map_err(|_| {
-            Error::business(format!(
+        if days < 0 {
+            return Err(Error::business(format!(
                 "Договір «{}»: від'ємна кількість днів оплати ({days}) — виправте картку договору",
                 card.name
-            ))
+            )));
+        }
+        Ok(PaymentDays {
+            days,
+            calendar: NormCalendar::load(read)?,
         })
     }
 
-    /// The due date of a debit made on `date` (ЦКУ ст. 261 ч. 5). A date beyond the calendar stays
-    /// [`Date::MAX`] (`kernel::dates::add_days`, unreachable for the days of a card).
-    fn due(self, date: Date) -> Date {
-        date.checked_add_days(Days::new(self.0))
-            // saturate: a date past the calendar never expires
-            .unwrap_or(Date::MAX)
+    /// The due date of a debit made on `date` (ЦКУ ст. 261 ч. 5).
+    fn due(&self, date: Date) -> Date {
+        common::term_end(&self.calendar, date, self.days)
     }
 }
 
+/// The debt whose parts [`debt_parts`] reads: of `side` with `counterparty` under `contract`, at
+/// `at`, without the movements of the document `exclude`. With `advance` it is the advance of that
+/// side, the opposite sign of the same settlements: the debt of the one who took the money.
+pub(crate) struct DebtOf {
+    pub org: Id,
+    pub counterparty: Ref<Counterparty>,
+    pub contract: Ref<Contract>,
+    pub side: Side,
+    pub advance: bool,
+    pub at: MomentBound,
+    pub exclude: Option<Id>,
+}
+
 /// The parts of the debt of `side` with `counterparty` under `contract` just before `doc` (its own
-/// movements left out), the oldest due first; what was paid off is the oldest debt. Each part has
-/// its due date (ЦКУ ст. 261 ч. 5: `dueDate` of the document that made it, otherwise its date plus
-/// the payment days of the contract). The unilateral offset reads it (ЦКУ ст. 601 ч. 1: only claims
-/// whose term of performance has come, `crate::documents::debt_offset`).
+/// movements left out): [`debt_parts`]. The unilateral offset reads it (ЦКУ ст. 601 ч. 1: only
+/// claims whose term of performance has come, `crate::documents::debt_offset`).
 pub(crate) fn due_parts(
-    read: &dyn engine::PostingReads,
+    read: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     counterparty: Ref<Counterparty>,
     contract: Ref<Contract>,
     side: Side,
 ) -> Result<Vec<(Date, Amount)>> {
-    let f = SettlementRecord::F;
-    let filter = DimFilter::new()
-        .eq(f.counterparty.name(), counterparty)
-        .eq(f.contract.name(), contract)
-        .eq(f.side.name(), side.code());
-    let at = MomentBound::Before(doc.moment());
-    let debt = read
-        .balance_total_excluding(
-            SettlementRecord::CODE,
-            &doc.org,
-            at,
-            &filter,
-            &Exclude::recorder(doc.id),
-        )?
-        .amount(f.amount.name())?;
-    let payment_days = PaymentDays::of(read, &contract.id())?;
+    debt_parts(
+        read,
+        &DebtOf {
+            org: doc.org,
+            counterparty,
+            contract,
+            side,
+            advance: false,
+            at: MomentBound::Before(doc.moment()),
+            exclude: Some(doc.id),
+        },
+    )
+}
+
+/// The parts of a debt, the oldest due first; what was paid off is the oldest debt. Each part has
+/// its due date (ЦКУ ст. 261 ч. 5: `dueDate` of the document that made it, otherwise its date plus
+/// the payment days of the contract; [`DueDates`]). The parts of an advance have the dates of the money: the term
+/// of the supply is not in the books.
+pub(crate) fn debt_parts(
+    read: &dyn module_sdk_ledger::BoundedReads,
+    of: &DebtOf,
+) -> Result<Vec<(Date, Amount)>> {
+    let key = queries::key(of.counterparty.id(), of.contract.id(), of.side);
+    let mut due_dates = DueDates::of(read, &of.contract.id())?;
+    let currencies = Currencies::of(read);
+    let mut debt = Amount::ZERO;
     let mut items = Vec::new();
-    let currencies = engine::typed::Currencies::of(read);
-    let moves = read.movements(
-        &MovementQuery::new(SettlementRecord::CODE, doc.org)
-            .filter(filter)
-            .through(at),
-    )?;
-    for m in moves {
-        let r =
-            <SettlementRecord as engine::typed::RegisterRecord>::from_movement_in(&m, &currencies)?;
-        if m.sign <= 0 || m.recorder_id == doc.id {
+    for m in read.key_movements(SettlementRecord::CODE, &of.org, &key, None, Some(of.at))? {
+        if Some(m.recorder_id) == of.exclude {
             continue;
         }
-        items.push((
-            (m.moment, m.id),
-            r.amount,
-            due_of(read, &m.recorder_id, m.moment.date, payment_days)?,
-        ));
+        let r = <SettlementRecord as module_sdk_ledger::typed::RegisterRecord>::from_movement_in(
+            &m,
+            &currencies,
+        )?;
+        if (m.sign <= 0) != of.advance {
+            debt -= r.amount;
+            continue;
+        }
+        debt += r.amount;
+        let dates = due_dates.on(&m, &r, of.advance)?;
+        let arose = Moment::new(dates.arose, m.moment.seq);
+        items.push(((arose, m.id), r.amount, dates.due));
     }
-    let mut parts = engine::settlements::aging::cover_latest(debt, items, doc.date);
+    let mut parts = aging::cover_latest(debt, items, of.at.moment().date);
     parts.sort_by_key(|p| p.0);
     Ok(parts)
 }
@@ -319,24 +409,7 @@ fn expired(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decima
         NormOn::InForce(v) => v.into_value(),
         NormOn::Unset(_) | NormOn::NotInForce(_) => return Ok(out),
     };
-    let pauses_all = pauses(read, NOT_RUNNING)?;
-    let strict =
-        LimitationCounting::of(&read.policy(&doc.org, doc.date)?)? == LimitationCounting::Strict;
-    let suspended = if strict {
-        pauses(read, SUSPENDED)?
-    } else {
-        Vec::new()
-    };
-    // Computes the last day of the period by the counting of the policy and by the Supreme Court's
-    // counting.
-    let court = |since: Date| expiry(since, years, &pauses_all);
-    let end_of = |since: Date| {
-        if strict {
-            expiry_strict(since, years, &pauses_all, &suspended)
-        } else {
-            court(since)
-        }
-    };
+    let period = Limitation::of(read, &doc.org, doc.date, years)?;
     let header = DebtOffsetHeader::read_draft(&document.header).strict()?;
     // saturate: a blank amount of a draft offsets nothing
     let amount = header.amount.unwrap_or_default();
@@ -356,72 +429,176 @@ fn expired(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decima
             .dim(f.contract, &contract)
             .dim(f.side, &side);
         let at = MomentBound::Before(document.moment());
-        let debt = read
-            .balance_total_excluding(
-                SettlementRecord::CODE,
-                &doc.org,
-                at,
-                &filter,
-                &Exclude::recorder(doc.id),
-            )?
-            .amount(f.amount.name())?;
+        let balance = read.balance_total_excluding(
+            SettlementRecord::CODE,
+            &doc.org,
+            at,
+            &filter,
+            &Exclude::recorder(doc.id),
+        )?;
+        let debt = balance.amount(f.amount.name())?;
         if !debt.is_positive() {
             continue;
         }
-        let payment_days = PaymentDays::of(read, &contract.id())?;
-        let mut debits: Vec<Debit> = Vec::new();
-        for (m, r) in read.movements_of::<SettlementRecord>(
-            MovementQuery::new(SettlementRecord::CODE, doc.org)
-                .filter(filter)
-                .through(at),
-        )? {
-            if m.sign <= 0 || m.recorder_id == doc.id {
-                continue;
+        let currency = module_sdk_ledger::fx::contract_currency_strict(read, contract)?;
+        let cur = CurAmount::new(balance.amount(f.cur_amount.name())?, currency);
+        let taken = in_hryvnias(amount, debt, cur)?;
+        let debits = debits(read, &document, filter, at, &contract)?;
+        let parts = age_balance(debt, &debits, doc.date)
+            .into_iter()
+            .map(|p| DebtPart::due(p.since, p.amount))
+            .collect();
+        let acks = confirmed_acknowledgements(read, &doc.org, side, cp, contract, doc.date)?;
+        let parts = period.restarted(parts, &acks);
+        if let Some(old) = period.expired_of(&parts, taken, doc.date) {
+            let mut key = vec![
+                side.code().to_string(),
+                contract.id().to_string(),
+                old.due.to_string(),
+                old.expired.to_string(),
+            ];
+            // Expired only by the strict counting: the Supreme Court's last day.
+            if let Some(c) = period
+                .court(old.since)
+                .filter(|c| period.strict && *c >= doc.date)
+            {
+                key.push(c.to_string());
             }
-            debits.push(Debit {
-                date: due_of(read, &m.recorder_id, m.moment.date, payment_days)?,
-                amount: r.amount,
-                cur: None,
-            });
+            out.insert(key, old.amount.decimal());
         }
-        let mut parts = age_balance(debt, &debits, doc.date);
-        parts.sort_by_key(|p| p.since);
-        // The offset takes the oldest part of the debt first.
+    }
+    Ok(out)
+}
+
+/// The part `amount` of a debt in the currency of `contract` at its value in the books: `debt`
+/// hryvnias of `cur` in that currency. A hryvnia amount is itself.
+fn in_hryvnias(amount: Amount, debt: Amount, cur: CurAmount) -> Result<Amount> {
+    let currency = cur.currency();
+    if currency.is_uah() {
+        return Ok(amount);
+    }
+    Ok(match CurAmount::new(amount, currency).ratio(cur)? {
+        Some(share) => debt.pro_rata(share, Rounding::Kopeck),
+        None => debt,
+    })
+}
+
+/// The debits of the debt in the scope of `filter` before `at`, each since its due date.
+fn debits(
+    read: &ReadCtx<'_>,
+    offset: &Document,
+    filter: DimFilter,
+    at: MomentBound,
+    contract: &Ref<Contract>,
+) -> Result<Vec<Debit>> {
+    let mut due_dates = DueDates::of(read, &contract.id())?;
+    let mut debits = Vec::new();
+    for (m, r) in read.movements_of::<SettlementRecord>(
+        MovementQuery::new(SettlementRecord::CODE, offset.org)
+            .filter(filter)
+            .through(at),
+    )? {
+        if m.sign <= 0 || m.recorder_id == offset.id {
+            continue;
+        }
+        debits.push(Debit {
+            date: due_dates.on(&m, &r, false)?.due,
+            amount: r.amount,
+            cur: None,
+            undated: false,
+        });
+    }
+    Ok(debits)
+}
+
+/// The limitation period of an offset: its years and the days it did not run, by the counting of
+/// the accounting policy.
+pub(crate) struct Limitation {
+    years: u32,
+    pauses: Vec<(Date, Date)>,
+    suspended: Vec<(Date, Date)>,
+    /// The policy counts strictly, not as the Supreme Court does.
+    strict: bool,
+    /// The working days, to which a last day moves from a day off (ЦКУ ст. 254 ч. 5).
+    calendar: NormCalendar,
+}
+
+/// The expired part of a debt in an offset.
+struct Expired {
+    amount: Amount,
+    /// The day the oldest part is due on, the day its period runs since (its last acknowledgement,
+    /// otherwise the due date) and the last day of the period.
+    due: Date,
+    since: Date,
+    expired: Date,
+}
+
+impl Limitation {
+    pub(crate) fn of(
+        read: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        on: Date,
+        years: u32,
+    ) -> Result<Self> {
+        let strict = LimitationCounting::of(&read.policy(org, on)?)? == LimitationCounting::Strict;
+        Ok(Limitation {
+            years,
+            pauses: pauses(read, NOT_RUNNING)?,
+            suspended: if strict {
+                pauses(read, SUSPENDED)?
+            } else {
+                Vec::new()
+            },
+            strict,
+            calendar: NormCalendar::load(read)?,
+        })
+    }
+
+    /// The last day of the period by the Supreme Court's counting; from a day off it moves to the
+    /// next working day (ЦКУ ст. 254 ч. 5).
+    fn court(&self, since: Date) -> Option<Date> {
+        let end = expiry(since, self.years, &self.pauses)?;
+        Some(self.calendar.next_working_day(end))
+    }
+
+    /// The last day of the period by the counting of the policy, moved as [`Limitation::court`].
+    pub(crate) fn end(&self, since: Date) -> Option<Date> {
+        if self.strict {
+            let end = expiry_strict(since, self.years, &self.pauses, &self.suspended)?;
+            Some(self.calendar.next_working_day(end))
+        } else {
+            self.court(since)
+        }
+    }
+
+    /// The parts of a debt with the period of each begun anew by the acknowledgements `acks`.
+    pub(crate) fn restarted(&self, parts: Vec<DebtPart>, acks: &[Acknowledged]) -> Vec<DebtPart> {
+        restarted(parts, acks, |since| self.end(since))
+    }
+
+    /// What an offset of `amount` on `on` takes of the expired parts of the debt; it takes the
+    /// oldest part first.
+    fn expired_of(&self, parts: &[DebtPart], amount: Amount, on: Date) -> Option<Expired> {
         let mut left = amount;
-        let mut old = Amount::ZERO;
-        let mut oldest: Option<Date> = None;
+        let mut old: Option<Expired> = None;
         for p in parts {
             if !left.is_positive() {
                 break;
             }
             let take = left.min_of(p.amount);
             left -= take;
-            if end_of(p.since).is_some_and(|e| e < doc.date) {
-                old += take;
-                // saturate: the first portion starts the oldest date
-                oldest = Some(oldest.map_or(p.since, |o: Date| o.min(p.since)));
+            if let Some(end) = self.end(p.since).filter(|end| *end < on) {
+                let old = old.get_or_insert(Expired {
+                    amount: Amount::ZERO,
+                    due: p.due,
+                    since: p.since,
+                    expired: end,
+                });
+                old.amount += take;
             }
         }
-        if let Some(since) = oldest
-            && old.is_positive()
-        {
-            // `oldest` is a `since` whose `end_of` was `Some`: the fallback is unreachable
-            // saturate: unreachable (the comment above)
-            let expired = end_of(since).unwrap_or(since);
-            let mut key = vec![
-                side.code().to_string(),
-                contract.id().to_string(),
-                since.to_string(),
-                expired.to_string(),
-            ];
-            // Expired only by the strict counting: the Supreme Court's last day.
-            if let Some(c) = court(since).filter(|c| strict && *c >= doc.date) {
-                key.push(c.to_string());
-            }
-            out.insert(key, old.decimal());
-        }
+        old.filter(|old| old.amount.is_positive())
     }
-    Ok(out)
 }
 
 /// Nothing older than the limitation period.
@@ -429,28 +606,32 @@ fn nothing(_ctx: &CheckCtx<'_>, _scope: &Scope<'_>) -> Result<BTreeMap<Key, Deci
     Ok(BTreeMap::new())
 }
 
+/// Part `i` of the key that [`expired`] builds: the side, the contract, two dates and maybe a third.
+/// A key without the part gives a blank one.
+fn part<'a>(b: &'a BoundBreach<'_>, i: usize) -> &'a str {
+    match b.key.get(i) {
+        Some(k) => &k.value,
+        None => "",
+    }
+}
+
 fn message(b: &BoundBreach<'_>) -> String {
-    // The key is built by `expired`: side, contract, two dates and maybe a third, so the empty
-    // fallbacks of its parts are unreachable.
-    // saturate: unreachable (the comment above): the key has its parts
-    let part = |i: usize| b.key.get(i).map(|k| k.value.clone()).unwrap_or_default();
-    let whose = if part(0) == Side::Supplier.code() {
+    let whose = if part(b, 0) == Side::Supplier.code() {
         "нашої заборгованості постачальнику"
     } else {
         "заборгованості покупця"
     };
-    // saturate: the key has its contract part; blank otherwise
-    let contract = b.key.get(1).map(|k| k.name.clone()).unwrap_or_default();
-    let date = |i: usize| {
-        part(i)
-            .parse::<Date>()
-            .map(kernel::format_date_ua)
-            // saturate: no date of expiry: the text names none
-            .unwrap_or_default()
+    let contract = match b.key.get(1) {
+        Some(k) => k.name.as_str(),
+        None => "",
+    };
+    let date = |i: usize| match part(b, i).parse::<Date>() {
+        Ok(date) => module_sdk_ledger::kernel::format_date_ua(date),
+        Err(_) => part(b, i).to_string(),
     };
     let text = format!(
         "Взаємозалік зараховує {} {whose} за договором «{contract}» зі строком оплати {}: позовна давність (три роки) могла сплинути {}",
-        engine::format::money(Amount::new(b.subject.decimal())),
+        module_sdk_ledger::format::money(Amount::new(b.subject.decimal())),
         date(2),
         date(3)
     );
@@ -467,17 +648,15 @@ fn message(b: &BoundBreach<'_>) -> String {
 
 /// Adds the key (сторона, договір) and the figures, by name, to the finding.
 fn finish(f: Finding, b: &BoundBreach<'_>) -> Finding {
-    // saturate: the key has its parts; blank otherwise
-    let part = |i: usize| b.key.get(i).map(|k| k.value.clone()).unwrap_or_default();
-    let key = json!({"side": part(0), "contract": part(1)});
+    let key = json!({"side": part(b, 0), "contract": part(b, 1)});
     let mut details = json!({
         "key": key,
-        "since": part(2),
-        "limitationEnd": part(3),
+        "since": part(b, 2),
+        "limitationEnd": part(b, 3),
         "expired": Amount::new(b.subject.decimal()),
     });
     if b.key.len() > 4 {
-        details["courtLimitationEnd"] = json!(part(4));
+        details["courtLimitationEnd"] = json!(part(b, 4));
     }
     f.key(key.clone()).details(details)
 }
@@ -492,7 +671,7 @@ fn meta(m: RuleMeta) -> RuleMeta {
     ))
     .also(Basis::new(
         "Цивільний кодекс України",
-        "ст. 261 ч. 5, ст. 267 ч. 3; п. 12, 19 Прикінцевих та перехідних положень",
+        "ст. 254 ч. 5, ст. 261 ч. 5, ст. 267 ч. 3; п. 12, 19 Прикінцевих та перехідних положень",
     ))
     .area("trade")
     .reads_norms(&[LIMITATION_YEARS.code()])
@@ -515,7 +694,7 @@ pub const OFFSET_WITHIN_LIMITATION: Bounded = Bounded::per_document(
     .named("заборгованість понад строк давності", "0")])
 .message(message)
 .cause("Зарахування зустрічних вимог не допускається за вимогами, щодо яких спливла позовна давність (ст. 602 ч. 1 п. 4 ЦКУ); загальна позовна давність — три роки від строку оплати (ст. 257, 261 ч. 5), з 02.04.2020 по 03.09.2025 вона не спливала (п. 12, 19 Прикінцевих та перехідних положень); її застосовують за заявою сторони (ст. 267 ч. 3)")
-.fix("Перевірте, чи переривався перебіг позовної давності (визнання боргу, акт звірки — ст. 264 ЦКУ); інакше зарахуйте лише вимоги в межах давності")
+.fix("Перевірте, чи переривався перебіг позовної давності (ст. 264 ЦКУ): якщо боржник визнав борг підписаним актом звірки чи листом, запишіть документ «Визнання боргу» і підтвердьте підставу; інакше зарахуйте лише вимоги в межах давності")
 .finish(finish)
 .meta(meta);
 

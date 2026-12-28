@@ -27,15 +27,15 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::caps::ChangeBasis;
-use engine::document::Phase;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::{Balance, Deal, Moved, SettlementRecord, SettlementsReadExt, Transfer};
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::caps::ChangeBasis;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{Balance, Deal, Moved, SettlementRecord, Transfer};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::codes::SUCCESSION;
-use super::common::party_change::{advance_vat, hryvnia_resident, validation_messages};
+use super::common::party_change::{advance_vat, hryvnia_resident, row_deal, validation_messages};
 use super::common::{Side, settlement_balance};
 use crate::model::accounts::TradeAccounts;
 pub use model::{
@@ -43,13 +43,13 @@ pub use model::{
 };
 
 /// The fields of the header, of a row and the table.
-const F: <SuccessionHeader as engine::typed::FieldSet>::Ids = SuccessionHeader::F;
-const R: <SuccessionRow as engine::typed::FieldSet>::Ids = SuccessionRow::F;
+const F: <SuccessionHeader as module_sdk_ledger::typed::FieldSet>::Ids = SuccessionHeader::F;
+const R: <SuccessionRow as module_sdk_ledger::typed::FieldSet>::Ids = SuccessionRow::F;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(SuccessionType)
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(module_sdk_ledger::settlements::register::RULES)
         .typed::<Succession>();
 }
 
@@ -59,13 +59,13 @@ pub struct SuccessionType;
 /// (a debt is positive, an advance negative). The counterparty is the first dimension of the
 /// register, so this reads its key (bounded).
 fn balances(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     predecessor: Id,
 ) -> Result<BTreeMap<(Id, Side), Amount>> {
     let s = SettlementRecord::F;
     let rows = ctx.key_balance(
-        engine::settlements::REGISTER,
+        module_sdk_ledger::settlements::REGISTER,
         &doc.org,
         MomentBound::Before(doc.moment()),
         &RegKey::of(predecessor),
@@ -87,65 +87,6 @@ fn balances(
     Ok(out)
 }
 
-/// The deal of a contract of a row: of the organization and of the counterparty, of a kind of
-/// the side (`engine::settlements::load_deal` for a row).
-fn row_deal(
-    ctx: &dyn PostingReads,
-    doc: &Document,
-    side: Side,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
-    path: String,
-    errors: &mut Vec<FieldError>,
-) -> Result<Option<Deal>> {
-    let item = ctx.catalog_item_of(
-        <engine::kinds::Contract as engine::typed::Kind>::CODE,
-        &contract.id(),
-    )?;
-    let c = engine::core_catalogs::ContractData::F;
-    let before = errors.len();
-    if item.org.is_some_and(|o| o != doc.org) {
-        errors.push(FieldError::new(
-            path.clone(),
-            format!(
-                "Договір «{}» укладено іншою організацією. Оберіть договір цієї організації.",
-                item.name
-            ),
-        ));
-    }
-    if item.data.read(c.counterparty)?.map(|r| r.id()) != Some(counterparty.id()) {
-        errors.push(FieldError::new(
-            path.clone(),
-            format!(
-                "Договір «{}» укладено з іншим контрагентом. Оберіть договір контрагента «{}».",
-                item.name,
-                ctx.repr(&counterparty.to_string())?
-            ),
-        ));
-    }
-    let kinds = ctx.settlements().contract_kinds(side);
-    if !item
-        .data
-        .read(c.kind)?
-        .is_some_and(|k| kinds.contains(&k.as_str()))
-    {
-        errors.push(FieldError::new(
-            path.clone(),
-            format!(
-                "Договір «{}» не підходить для розрахунків зі стороною «{}»",
-                item.name,
-                side.label()
-            ),
-        ));
-    }
-    if errors.len() > before {
-        return Ok(None);
-    }
-    let deal = engine::settlements::deal::deal_of(ctx, counterparty.id(), &item)?;
-    hryvnia_resident(&deal, &path, errors);
-    Ok((errors.len() == before).then_some(deal))
-}
-
 /// The path of a column of a row of the table (`rows[2].amount`).
 fn path(i: usize, field: &str) -> String {
     format!("{}[{i}].{field}", SuccessionTables::F.rows.name())
@@ -158,7 +99,7 @@ impl DocumentType for SuccessionType {
             "Правонаступництво контрагента",
             "Правонаступництво контрагентів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL])
         .moves(&["settlements"])
         .capability(Cap::PartyChange(ChangeBasis::Succession))
         .number_prefix("ПРН-")
@@ -170,7 +111,11 @@ impl DocumentType for SuccessionType {
 
     /// Fills the rows from the predecessor's settlements while the table is empty (every contract
     /// with a balance, the whole balance), then every row's balance and the total.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let predecessor = doc.header.read(F.counterparty)?.map(|c| c.id());
         let found = match predecessor {
             Some(p) => balances(ctx, doc, p)?,
@@ -180,7 +125,7 @@ impl DocumentType for SuccessionType {
             for ((contract, side), amount) in &found {
                 let mut row = Row::new();
                 row.write(R.side, *side);
-                row.write(R.contract, engine::typed::Ref::new(*contract));
+                row.write(R.contract, module_sdk_ledger::typed::Ref::new(*contract));
                 row.write(R.amount, amount.abs());
                 doc.rows_mut(SuccessionTables::F.rows.name()).push(row);
             }
@@ -234,17 +179,16 @@ impl DocumentType for SuccessionType {
         let mut set = MovementSet::new();
         let mut errors = Vec::new();
         // The balance each key had before the document, less what the rows above took.
-        let mut left: BTreeMap<(Id, Id, Side), Balance> = BTreeMap::new();
+        let mut left: BTreeMap<BalanceKey, Balance> = BTreeMap::new();
         for m in &moves {
-            let key = (m.from.counterparty, m.from.contract, m.side);
+            let key = BalanceKey {
+                counterparty: Ref::new(m.from.counterparty),
+                contract: Ref::new(m.from.contract),
+                side: m.side,
+            };
             let balance = match left.get(&key) {
                 Some(b) => *b,
-                None => settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(m.from.counterparty),
-                    engine::typed::Ref::new(m.from.contract),
-                    m.side,
-                )?,
+                None => settlement_balance(ctx, key.counterparty, key.contract, key.side)?,
             };
             let (moved, available, vat) = if balance.amount.is_positive() {
                 (
@@ -264,8 +208,8 @@ impl DocumentType for SuccessionType {
                     path(m.row, R.amount.name()),
                     format!(
                         "Сума {} більша за залишок розрахунків з попередником за договором на дату документа ({})",
-                        engine::format::amount(m.amount),
-                        engine::format::amount(available)
+                        module_sdk_ledger::format::amount(m.amount),
+                        module_sdk_ledger::format::amount(available)
                     ),
                 ));
                 continue;
@@ -284,7 +228,7 @@ impl DocumentType for SuccessionType {
                         },
                 ),
             );
-            let (entry, movements) = engine::settlements::transfer(
+            let (entry, movements) = module_sdk_ledger::settlements::transfer(
                 &acc.settlements,
                 &Transfer {
                     side: m.side,
@@ -307,6 +251,14 @@ impl DocumentType for SuccessionType {
         Error::check(errors)?;
         Ok(set)
     }
+}
+
+/// The settlements of one side under a contract of the predecessor.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BalanceKey {
+    counterparty: Ref<Counterparty>,
+    contract: Ref<Contract>,
+    side: Side,
 }
 
 /// One row to move: the deals of the predecessor and of the successor.
@@ -362,13 +314,17 @@ fn plan(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Move>> {
         ) else {
             continue;
         };
+        let (from_path, to_path) = (
+            path(i, R.contract.name()),
+            path(i, R.successor_contract.name()),
+        );
         let from = row_deal(
             ctx,
             doc,
             side,
             Ref::new(from_cp),
             contract,
-            path(i, R.contract.name()),
+            &from_path,
             &mut errors,
         )?;
         let to = row_deal(
@@ -377,9 +333,18 @@ fn plan(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Move>> {
             side,
             Ref::new(to_cp),
             succ_contract,
-            path(i, R.successor_contract.name()),
+            &to_path,
             &mut errors,
         )?;
+        let before = errors.len();
+        for (deal, path) in [(&from, &from_path), (&to, &to_path)] {
+            if let Some(deal) = deal {
+                hryvnia_resident(deal, path, &mut errors);
+            }
+        }
+        if errors.len() > before {
+            continue;
+        }
         if let (Some(from), Some(to)) = (from, to) {
             out.push(Move {
                 row: i,

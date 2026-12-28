@@ -17,14 +17,23 @@
 //! the norms is never marked; a waybill marks the unjustified consumption of fuel above the norm
 //! written off on 947. The record leaves 072 as the retail write-off does: through a manual
 //! operation Кт 072 when the culprit is found (with Дт 375 Кт 716) or the case is closed.
+//!
+//! A shortage beyond the stock is valued provisionally; the receipt that covers it corrects its
+//! cost at its own date, and 072 changes with 947 on that date with either sign
+//! (`module_sdk_ledger::stock::cost_steps`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::prelude::*;
-use engine::stock::COSTING;
-use engine::stock::register::StockRecord;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::calc::{CalcDifference, KeptRows};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::{ChangedRule, GivenIn, RULE_START};
+use module_sdk_ledger::stock::COSTING;
+use module_sdk_ledger::stock::cost_steps::{
+    self, FormerReversal, RowCosts, cost_steps, recorders_of_keys,
+};
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::stock_writeoff::{StockWriteoff, StockWriteoffHeader, WriteoffReason};
 
@@ -32,11 +41,20 @@ use crate::documents::stock_writeoff::{StockWriteoff, StockWriteoffHeader, Write
 pub const CODE: &str = "inventory.off_balance";
 /// Attribute of the costing requests whose cost goes to the off-balance account. The mark belongs
 /// to the engine, so a document of any module can mark its request
-/// ([`engine::stock::with_off_balance`]).
-pub const ATTR: &str = engine::stock::OFF_BALANCE;
+/// ([`module_sdk_ledger::stock::with_off_balance`]).
+pub const ATTR: &str = module_sdk_ledger::stock::OFF_BALANCE;
 /// The off-balance account of losses before the culprits are found (Інструкція № 291, субрах.
 /// 072 «Невідшкодовані нестачі і втрати від псування цінностей»).
 pub const ACCOUNT: &str = acc::UNCOMPENSATED_SHORTAGES.code();
+
+/// A later receipt that corrects the cost of a shortage beyond the stock changes 072 at its own date,
+/// as it changes 947. Formerly a dearer one rewrote the record of the write-off and a cheaper one
+/// changed nothing.
+pub const OFF_BALANCE_BY_COVER_DATE: ChangedRule = ChangedRule {
+    code: "inventory.off_balance_by_cover_date",
+    change: "нестачу на рахунку 072 виправляє дата надходження, яке закрило нестачу залишку",
+    given_in: &[GivenIn::Result],
+};
 
 fn marked(req: &CostingRequest) -> bool {
     req.attrs.as_ref().and_then(|a| a.get(ATTR)).is_some()
@@ -51,6 +69,14 @@ impl Calculator for OffBalanceCalculator {
 
     fn label(&self) -> Option<&str> {
         Some("Нестачі і втрати від псування до встановлення винних (072)")
+    }
+
+    /// What it reads besides the books (`Calculator::reads`).
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &[RULE_START],
+            ..module_sdk_ledger::Reads::NOTHING
+        }
     }
 
     fn watches(&self) -> &[&str] {
@@ -70,6 +96,17 @@ impl Calculator for OffBalanceCalculator {
         }
     }
 
+    fn before_repost(&self, ctx: &ReadCtx<'_>, recorder: &Id) -> Result<Option<KeptRows>> {
+        let lines = lines_of(ctx, recorder)?;
+        let amounts = |costs: &RowCosts| Ok(of_rows(&lines, costs));
+        let rule = &OFF_BALANCE_BY_COVER_DATE;
+        cost_steps::before_repost(ctx, CODE, recorder, StockRecord::CODE, rule, amounts)
+    }
+
+    fn verify(&self, tx: &mut DerivedTx<'_, '_>, org: &Id) -> Result<Vec<CalcDifference>> {
+        cost_steps::verify(self, tx, org, &OFF_BALANCE_BY_COVER_DATE)
+    }
+
     fn recalc(
         &self,
         tx: &mut DerivedTx<'_, '_>,
@@ -77,29 +114,9 @@ impl Calculator for OffBalanceCalculator {
         keys: &[DimKey],
         from: Moment,
     ) -> Result<()> {
-        let mut recorders: BTreeSet<Id> = BTreeSet::new();
-        let mut seen: BTreeSet<(Id, Id)> = BTreeSet::new();
-        for key in keys.iter().filter(|k| k.register == StockRecord::CODE) {
-            let (Some(wh), Some(item)) = (key.dim(0), key.dim(1)) else {
-                continue;
-            };
-            let (Ok(wh), Ok(item)) = (Id::parse(wh), Id::parse(item)) else {
-                continue;
-            };
-            if !seen.insert((wh, item)) {
-                continue;
-            }
-            for r in tx.costing_requests(
-                org,
-                Some(&engine::document::Loc::one(wh)),
-                Some(engine::typed::AnyItemRef(item)),
-                Some(MomentBound::Before(from)),
-            )? {
-                if marked(&r.request) {
-                    recorders.insert(r.recorder_id);
-                }
-            }
-        }
+        let recorders = recorders_of_keys(tx, org, keys, from, &[StockRecord::CODE], |req| {
+            Ok(marked(req))
+        })?;
         for id in recorders {
             rebuild(tx, &id)?;
         }
@@ -107,63 +124,62 @@ impl Calculator for OffBalanceCalculator {
     }
 }
 
-/// Rebuilds the off-balance record of one write-off.
-fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
-    tx.delete_gl_entries(id, None)?;
-    let Some(doc) = tx.document_opt(id)? else {
-        return Ok(());
-    };
-    // Collects the marked lines and the content of their requests. A document of another module
-    // (the unjustified consumption of fuel on 947) names its loss itself.
-    let lines: BTreeMap<i64, String> = tx
-        .recorder_costing_requests(id)?
+/// The marked lines of a document and the content of their requests. A document of another module
+/// (the unjustified consumption of fuel on 947) names its loss itself.
+fn lines_of(ctx: &ReadCtx<'_>, recorder: &Id) -> Result<BTreeMap<i64, String>> {
+    Ok(ctx
+        .recorder_costing_requests(recorder)?
         .into_iter()
         .map(|r| r.request)
         .filter(marked)
         .map(|r| (r.line_no, r.content))
-        .collect();
-    if lines.is_empty() {
+        .collect())
+}
+
+/// The costs of the marked rows.
+fn of_rows(lines: &BTreeMap<i64, String>, costs: &RowCosts) -> Vec<Amount> {
+    lines.keys().filter_map(|l| costs.get(l).copied()).collect()
+}
+
+/// Rebuilds the off-balance record of one write-off: its own cost with the document, and each
+/// correction of the cost at the date of the receipt that made it.
+fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
+    let Some(doc) = tx.document_opt(id)? else {
+        tx.delete_gl_entries(id, None)?;
         return Ok(());
-    }
-    let mut cost: BTreeMap<i64, Amount> = BTreeMap::new();
-    for m in tx.recorder_movements(id)? {
-        if m.register == StockRecord::CODE
-            && m.sign < 0
-            && m.source == COSTING
-            && lines.contains_key(&m.line_no)
-        {
-            *cost.entry(m.line_no).or_insert(Amount::ZERO) +=
-                m.row.amount(StockRecord::F.amount.name())?;
-        }
-    }
+    };
+    let lines = lines_of(&tx.read(), id)?;
+    let rule = (&OFF_BALANCE_BY_COVER_DATE, FormerReversal::LeftOut);
+    let steps = cost_steps(tx, &doc, StockRecord::CODE, rule, |costs| {
+        Ok(of_rows(&lines, costs))
+    })?;
+    tx.delete_gl_entries(id, None)?;
     let writeoff = if doc.doc_type == StockWriteoff::CODE {
         Some(content(doc.header.read(StockWriteoffHeader::F.reason)?))
     } else {
         None
     };
     let mut set = MovementSet::new();
-    for (line, amount) in cost {
-        if amount.is_zero() {
-            continue;
+    for step in &steps {
+        for (line, of_request) in &lines {
+            let amount = step.change_of(*line);
+            if amount.is_zero() {
+                continue;
+            }
+            let mut text = match writeoff {
+                Some(what) => format!("{what}, {}", doc.number),
+                None => format!("{of_request} — до встановлення винних"),
+            };
+            if step.correction {
+                text = format!("{text}: коригування собівартості списаного понад залишок");
+            }
+            set.entry(
+                GlEntry::debit_only(ACCOUNT, amount)
+                    .content(text)
+                    .line(*line)
+                    .at(step.at),
+            );
         }
-        let text = match writeoff {
-            Some(what) => format!("{what}, {}", doc.number),
-            // `cost` holds only marked lines, so each one has its content.
-            None => match lines.get(&line) {
-                Some(content) => format!("{content} — до встановлення винних"),
-                None => {
-                    return Err(Error::internal(format!(
-                        "072: рядок {line} документа {} без позначеного запиту списання",
-                        doc.number
-                    )));
-                }
-            },
-        };
-        set.entry(
-            GlEntry::debit_only(ACCOUNT, amount)
-                .content(text)
-                .line(line),
-        );
     }
     if set.is_empty() {
         return Ok(());
@@ -185,6 +201,8 @@ fn content(reason: Option<WriteoffReason>) -> &'static str {
             | WriteoffReason::Selling
             | WriteoffReason::Production
             | WriteoffReason::Overhead
+            | WriteoffReason::WarrantyRepair
+            | WriteoffReason::Capital
             | WriteoffReason::MartialDestruction
             | WriteoffReason::DefenseTransfer,
         )
@@ -198,17 +216,20 @@ mod tests {
 
     #[test]
     fn the_attribute_joins_the_others() {
-        let rate = engine::platform::ledger::attrs::with_attr(
+        let rate = module_sdk_ledger::registers::attrs::with_attr(
             None,
-            &crate::calculators::inventory_conditional::attrs(engine::vat::VatRate::Twenty, None),
+            &crate::calculators::inventory_conditional::attrs(
+                module_sdk_ledger::vat::VatRate::Twenty,
+                None,
+            ),
         );
         let req = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "947",
         )
-        .attrs(engine::stock::with_off_balance(Some(rate)));
+        .attrs(module_sdk_ledger::stock::with_off_balance(Some(rate)));
         assert!(marked(&req));
         assert!(
             req.attrs
@@ -218,8 +239,8 @@ mod tests {
                 .is_some()
         );
         let plain = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "947",
         );

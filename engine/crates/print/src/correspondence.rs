@@ -19,7 +19,7 @@
 use std::cell::RefCell;
 
 use engine::{PrintCtx, PrintEntry, Result};
-use kernel::{Amount, Id};
+use kernel::{Amount, Id, Qty};
 use serde::{Serialize, Serializer};
 
 use crate::format;
@@ -63,6 +63,24 @@ pub fn account(ctx: &PrintCtx<'_>, code: &str) -> Result<AccountName> {
     })
 }
 
+/// The quantity of an entry; the two quantities with their units when its sides move different
+/// things (a kit and its part). An entry without a quantity prints an empty cell.
+pub fn quantities(e: &PrintEntry) -> String {
+    let with_unit = |qty: Qty, unit: &Option<String>| match unit {
+        Some(unit) => format!("{} {unit}", format::qty_or_blank(qty)),
+        None => format::qty_or_blank(qty),
+    };
+    match (e.qty, e.cr_qty) {
+        (Some(dr), Some(cr)) => format!(
+            "Дт {} / Кт {}",
+            with_unit(dr, &e.qty_unit),
+            with_unit(cr, &e.cr_qty_unit)
+        ),
+        (Some(qty), None) => format::qty_or_blank(qty),
+        (None, _) => String::new(),
+    }
+}
+
 /// A pair of accounts with the total of its entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
@@ -90,14 +108,25 @@ impl Pair {
         self.dr.code == dr && self.cr.code == cr
     }
 
-    /// «Дт 282 Кт 285».
+    /// «Дт 282 Кт 285»; a one-sided entry of an account off the balance names its side alone:
+    /// «Дт 072».
     pub fn codes(&self) -> String {
-        format!("Дт {} Кт {}", self.dr.code, self.cr.code)
+        self.sides(&self.dr.code, &self.cr.code, " ")
+    }
+
+    fn sides(&self, dr: &str, cr: &str, between: &str) -> String {
+        if self.cr.code.is_empty() {
+            format!("Дт {dr}")
+        } else if self.dr.code.is_empty() {
+            format!("Кт {cr}")
+        } else {
+            format!("Дт {dr}{between}Кт {cr}")
+        }
     }
 
     /// «Дт 201 «Сировина й матеріали» — Кт 201 «Сировина й матеріали»».
     pub fn names(&self) -> String {
-        format!("Дт {} — Кт {}", self.dr.text(), self.cr.text())
+        self.sides(&self.dr.text(), &self.cr.text(), " — ")
     }
 }
 
@@ -344,6 +373,9 @@ mod tests {
             cr_subs: vec![],
             amount: amount.parse().unwrap(),
             qty: None,
+            cr_qty: None,
+            qty_unit: None,
+            cr_qty_unit: None,
             cur_amount: None,
             currency: None,
             content: String::new(),

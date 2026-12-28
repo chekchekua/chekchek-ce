@@ -3,21 +3,32 @@
 //! rows and the contract of a document, the assets of a base document («ввести на підставі»),
 //! the tax cost threshold of fixed assets on a date (ПКУ пп. 14.1.138).
 
-use engine::meta::Condition;
+use module_sdk_ledger::fx::activity;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::math;
+use module_sdk_ledger::vat::math::LinesBase;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use engine::assets::FixedAsset;
-use engine::core_catalogs::{CashFlowActivity, ContractData};
-use engine::fx::{DocumentValuation, document_valuation};
-use engine::kinds::{Contract, Counterparty, Currency as CurrencyItem};
-use engine::prelude::*;
-use engine::settlements::{self, Deal};
-use engine::typed::{DocDraft, DocFields, Ref, TypedDocument, TypedRow};
-use engine::vat::VatRate;
-use kernel::{CurAmount, Currency, FxRate, NetAmount};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::{CashFlowActivity, ContractData};
+use module_sdk_ledger::fx::DocumentValuation;
+use module_sdk_ledger::kernel::{CurAmount, Currency, FxRate, NetAmount};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Currency as CurrencyItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocFields, Ref, TypedDocument, TypedRow};
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::{settlements, settlements::Deal};
 
 use super::{ASSETS, ASSETS_LABEL};
 use crate::model::AssetCard;
+use crate::model::catalogs::fixed_asset::accelerated::commissioning_problem;
+use crate::model::catalogs::fixed_asset::validate::is_short_life;
+use crate::model::catalogs::fixed_asset::{
+    residual_error, residual_problem, tax_term_problem, term_error,
+};
 #[cfg(doc)]
 use crate::model::choice::asset_choices;
 
@@ -73,10 +84,17 @@ pub(crate) fn row_card(
     AssetCard::load(ctx, org, asset).map_err(|e| card_error(i, e))
 }
 
+/// The amount of a field of a draft row.
+pub(crate) fn entered(amount: Option<Amount>) -> Amount {
+    // saturate: a blank field counts as zero in the form and in the recalculation; the check of the
+    // document reports a blank field that is required
+    amount.unwrap_or(Amount::ZERO)
+}
+
 /// The asset card of a draft row (for the form and the recalculation): `None` while no asset is
 /// chosen, it is not found or its card is malformed.
 pub(crate) fn draft_card(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     asset: Option<Ref<FixedAsset>>,
 ) -> Result<Option<AssetCard>> {
     let Some(asset) = asset else {
@@ -126,10 +144,10 @@ pub(crate) fn display_bound(doc: &Document) -> MomentBound {
 }
 
 /// Whether the document's counterparty is a VAT payer on the document date (the core's dated
-/// status, `engine::vat::counterparty_vat_payer_on`; a nonresident never is); `true` while no
-/// counterparty is chosen.
+/// status, `module_sdk_ledger::vat::counterparty_vat_payer_on`; a nonresident never is); `true`
+/// while no counterparty is chosen.
 pub(crate) fn counterparty_is_vat_payer(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     counterparty: Option<Ref<Counterparty>>,
     on: Date,
 ) -> Result<bool> {
@@ -137,14 +155,18 @@ pub(crate) fn counterparty_is_vat_payer(
         return Ok(true);
     };
     Ok(match ctx.catalog_item_opt(&cp.id())? {
-        Some(c) => engine::vat::counterparty_vat_payer_on(&c.data, on)?,
+        Some(c) => module_sdk_ledger::vat::counterparty_vat_payer_on(&c.data, on)?,
         None => true,
     })
 }
 
 /// The VAT on a price without VAT at a row's rate (none for a blank rate or a rate without VAT:
 /// exempt, not an object, a non-payer).
-pub(crate) fn vat_on(rates: &engine::vat::VatRates, net: Amount, rate: Option<VatRate>) -> Amount {
+pub(crate) fn vat_on(
+    rates: &module_sdk_ledger::vat::VatRates,
+    net: Amount,
+    rate: Option<VatRate>,
+) -> Amount {
     // saturate: a blank VAT rate of a row means no VAT (see the doc comment above)
     rate.map_or(Amount::ZERO, |r| {
         rates.on_net(r, NetAmount::from_amount(net)).vat()
@@ -171,10 +193,10 @@ pub(crate) trait VatLine {
 
 /// The VAT of one document's rows, in row order. The VAT of each rate is computed on the total
 /// amount without VAT of the rows at that rate and distributed over them by the largest remainder
-/// ([`engine::vat::math::by_lines`]). Without `charged` there is none (a party that is not a VAT
-/// payer, ПКУ ст. 180, п. 198.6).
+/// ([`module_sdk_ledger::vat::math::by_lines`]). Without `charged` there is none (a party that is
+/// not a VAT payer, ПКУ ст. 180, п. 198.6).
 pub(crate) fn line_vats<L: VatLine>(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &[L],
     charged: bool,
 ) -> Vec<Amount> {
@@ -191,7 +213,7 @@ pub(crate) fn line_vats<L: VatLine>(
             lines.push((rate.code(), r.net()));
         }
     }
-    let vats = engine::vat::math::by_lines(rates, engine::vat::math::LinesBase::Net, &lines);
+    let vats = math::by_lines(rates, LinesBase::Net, &lines);
     for (i, vat) in idx.into_iter().zip(vats) {
         out[i] = vat;
     }
@@ -202,7 +224,7 @@ pub(crate) fn line_vats<L: VatLine>(
 /// and of VAT. Without `charged` the rows carry no VAT (a party that is not a VAT payer, ПКУ
 /// ст. 180, п. 198.6).
 pub(crate) fn recalc_vat_rows<L: VatLine>(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &mut [L],
     charged: bool,
 ) -> (Amount, Amount) {
@@ -220,7 +242,7 @@ pub(crate) fn recalc_vat_rows<L: VatLine>(
 /// VAT events of a receipt grouped by rate: `(rate code, gross, vat)`; rows without a percent
 /// (exempt, not an object, a non-payer) are skipped.
 pub(crate) fn vat_events_by_rate<L: VatLine>(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &[L],
 ) -> Vec<(String, Amount, Amount)> {
     events_by_rate(rates, rows, has_percent)
@@ -230,11 +252,11 @@ pub(crate) fn vat_events_by_rate<L: VatLine>(
 /// percentage (20 %, 14 %, 7 %, the zero rates of ст. 195 ПКУ), an exempt supply (ст. 197, підрозд.
 /// 2 розд. XX ПКУ: a tax invoice «Без ПДВ», code 903, lines 5 and 5.1 of the return) and a supply
 /// that is not an object of VAT (ст. 196, п. 185.1 ПКУ: no tax invoice, line 5 only; the event
-/// `NOT_OBJECT`, [`engine::vat::VAT_EVENT_NOT_OBJECT`]). The event carries the code of a rate
-/// without VAT ([`engine::vat::VatEvent::rate`]). Rows of a non-payer are skipped, as it draws up
-/// no tax invoice (п. 201.1 ПКУ).
+/// `NOT_OBJECT`, [`module_sdk_ledger::vat::VAT_EVENT_NOT_OBJECT`]). The event carries the code of a
+/// rate without VAT ([`module_sdk_ledger::vat::VatEvent::rate`]). Rows of a non-payer are skipped,
+/// as it draws up no tax invoice (п. 201.1 ПКУ).
 pub(crate) fn supply_events_by_rate<L: VatLine>(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &[L],
 ) -> Vec<(String, Amount, Amount)> {
     events_by_rate(rates, rows, |r| {
@@ -243,7 +265,7 @@ pub(crate) fn supply_events_by_rate<L: VatLine>(
 }
 
 fn events_by_rate<L: VatLine>(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     rows: &[L],
     takes: fn(Option<VatRate>) -> bool,
 ) -> Vec<(String, Amount, Amount)> {
@@ -270,7 +292,7 @@ fn events_by_rate<L: VatLine>(
 /// in when it is the only one. The organization goes first, as the chips read («Організація ·
 /// Контрагент · Вид»).
 pub(crate) fn asset_contract(name: &str, label: &str, cp_field: &str, kinds: &[&str]) -> FieldMeta {
-    let mut f = engine::core_catalogs::contract_ref(name, label, cp_field, kinds);
+    let mut f = module_sdk_ledger::core_catalogs::contract_ref(name, label, cp_field, kinds);
     f.choice.insert(
         0,
         ChoiceParam::context("$org", ChoiceContextKey::Org)
@@ -292,7 +314,7 @@ pub(crate) fn only_when(mut f: FieldMeta, field: &str, values: &[&str]) -> Field
 /// Checks that a contract belongs to the counterparty and the organization (errors bound to
 /// the field `contract_field` of the header).
 pub(crate) fn check_contract(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     counterparty: Ref<Counterparty>,
     contract: Ref<Contract>,
@@ -310,7 +332,7 @@ pub(crate) fn check_contract(
     {
         errors.push(FieldError::new(
             contract_field,
-            engine::choice::fill_placeholder(
+            module_sdk_ledger::choice::fill_placeholder(
                 "Договір «{value}» укладено з іншим контрагентом",
                 "value",
                 &item.name,
@@ -328,7 +350,7 @@ pub(crate) fn check_contract(
 }
 
 /// A module document that serves as the base of another one («ввести на підставі»): its rows name
-/// the assets the new document takes (`engine::typed::FromBasis`).
+/// the assets the new document takes (`module_sdk_ledger::typed::FromBasis`).
 pub trait AssetSource: TypedDocument + Sized {
     /// The assets in the rows of the base document, as entered (blank ones are skipped).
     fn row_assets(basis: &DocDraft<Self>) -> Vec<Option<Ref<FixedAsset>>>;
@@ -351,7 +373,7 @@ pub(crate) fn source_assets<B: AssetSource>(basis: &DocDraft<B>) -> Vec<Ref<Fixe
 /// document entered without the base document counts too. A second such document entered «на
 /// підставі» the same one offers only the assets the first one left.
 pub(crate) fn assets_left<B: AssetSource>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     basis: &DocDraft<B>,
     date: Date,
@@ -407,13 +429,13 @@ pub struct ContractCurrencyFields {
 
 /// The name of a document's contract when it is a foreign-currency contract of operating activity
 /// (its field «Вид діяльності» is «Операційна» or not set). The exchange differences of the debt
-/// for a non-current asset under it go to 714 / 945 (the shared core rule, `engine::fx::activity`),
-/// although buying and selling non-current assets is investing activity (НП(С)БО 1 розд. I п. 3),
-/// whose differences are other income and expenses, 744 / 974 (НП(С)БО 21 п. 8 абз. 3); the
-/// documents of the module warn about this. `None` if there is no contract, or it is in hryvnias or
-/// of investing or financing activity.
+/// for a non-current asset under it go to 714 / 945 (the shared core rule,
+/// `module_sdk_ledger::fx::activity`), although buying and selling non-current assets is investing
+/// activity (НП(С)БО 1 розд. I п. 3), whose differences are other income and expenses, 744 / 974
+/// (НП(С)БО 21 п. 8 абз. 3); the documents of the module warn about this. `None` if there is no
+/// contract, or it is in hryvnias or of investing or financing activity.
 pub(crate) fn operating_currency_contract(
-    ctx: &dyn engine::posting::BoundedReads,
+    ctx: &dyn module_sdk_ledger::posting::BoundedReads,
     contract: Option<Ref<Contract>>,
 ) -> Result<Option<String>> {
     let item = match contract {
@@ -423,15 +445,13 @@ pub(crate) fn operating_currency_contract(
     let Some(item) = item else {
         return Ok(None);
     };
-    if !engine::fx::is_foreign(&engine::fx::currency_of(ctx, &item)?) {
+    if !module_sdk_ledger::fx::is_foreign(&module_sdk_ledger::fx::currency_of(ctx, &item)?) {
         return Ok(None);
     }
-    Ok(
-        match engine::fx::activity::contract_activity(ctx, &item.id)? {
-            Some(CashFlowActivity::Investing | CashFlowActivity::Financing) => None,
-            Some(CashFlowActivity::Operating) | None => Some(item.name),
-        },
-    )
+    Ok(match activity::contract_activity(ctx, &item.id)? {
+        Some(CashFlowActivity::Investing | CashFlowActivity::Financing) => None,
+        Some(CashFlowActivity::Operating) | None => Some(item.name),
+    })
 }
 
 /// Fills a document's [`ContractCurrencyFields`] from its contract. For a contract in a foreign
@@ -439,7 +459,7 @@ pub(crate) fn operating_currency_contract(
 /// none is set; the posting is then rejected). For a contract in hryvnias, or none yet, it clears
 /// them. Returns `true` if the contract is in a foreign currency.
 pub(crate) fn put_contract_currency(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     contract: Option<Ref<Contract>>,
 ) -> Result<bool> {
@@ -453,11 +473,11 @@ pub(crate) fn put_contract_currency(
         None => None,
     };
     let code = match (&item, currency) {
-        (Some(c), Some(_)) => Some(engine::fx::currency_of(ctx, c)?),
+        (Some(c), Some(_)) => Some(module_sdk_ledger::fx::currency_of(ctx, c)?),
         _ => None,
     };
     match (currency, code) {
-        (Some(id), Some(code)) if engine::fx::is_foreign(&code) => {
+        (Some(id), Some(code)) if module_sdk_ledger::fx::is_foreign(&code) => {
             let parsed = Currency::parse(&code).map_err(|e| Error::validation(e.to_string()))?;
             doc.header.write(f.foreign_currency, true);
             doc.header.write(f.currency, id);
@@ -480,19 +500,31 @@ pub(crate) fn put_contract_currency(
 
 /// The hryvnia valuation of a document of `total` (in the currency of the contract of `deal`)
 /// against the balance of the contract before the document, by the core rule shared with trade
-/// (`engine::fx::document_valuation` at the rate of the document, `engine::fx::deal_rate`): the
-/// part covered by an advance under the contract is taken at the hryvnias of that advance (a
-/// non-monetary item, НП(С)БО 21 п. 6), the rest at the NBU rate of the date of recognition (п. 5).
+/// (`module_sdk_ledger::settlements::supply_valuation` at the rate of the document,
+/// `module_sdk_ledger::fx::deal_rate`): the part covered by an advance under the contract is taken
+/// at the hryvnias of that advance (a non-monetary item, НП(С)БО 21 п. 6), the rest at the NBU rate
+/// of the date of recognition (п. 5).
 /// `DocumentValuation::rows` holds the rows with the base and VAT of each in hryvnias. The form
 /// («Усього, грн»), the entries and the movement of `settlements` all take this one valuation.
 pub(crate) fn valuation_of(
     ctx: &PostingCtx<'_>,
-    deal: &Deal,
+    (deal, side): (&Deal, settlements::Side),
     balance: settlements::Balance,
     total: Amount,
 ) -> Result<DocumentValuation> {
     let rate = deal_rate_at(ctx, deal, ctx.date())?;
-    document_valuation(balance, CurAmount::new(total, rate.currency()), &rate)
+    settlements::supply_valuation(
+        ctx,
+        ctx.doc(),
+        settlements::SettlementKey {
+            counterparty: Ref::new(deal.counterparty),
+            contract: Ref::new(deal.contract),
+            side,
+        },
+        balance,
+        CurAmount::new(total, rate.currency()),
+        &rate,
+    )
 }
 
 /// [`valuation_of`] for a draft (`fill`: «Усього, грн» of a contract in a foreign currency): the
@@ -511,24 +543,31 @@ pub(crate) fn draft_valuation(
     let deal = settlements::deal::deal_of(
         ctx,
         counterparty.id(),
-        &ctx.catalog_item_of(<Contract as engine::typed::Kind>::CODE, &contract.id())?,
+        &ctx.catalog_item_of(
+            <Contract as module_sdk_ledger::typed::Kind>::CODE,
+            &contract.id(),
+        )?,
     )?;
+    let key = settlements::SettlementKey {
+        counterparty,
+        contract,
+        side,
+    };
     let balance = settlements::queries::balance_at(
         ctx,
         &doc.org,
         doc.date,
         MomentBound::Before(doc.moment()),
         &Exclude::recorder(doc.id),
-        counterparty,
-        contract,
-        side,
+        key,
     )?;
     let rate = deal_rate_at(ctx, &deal, doc.date)?;
-    document_valuation(balance, CurAmount::new(total, rate.currency()), &rate)
+    let total = CurAmount::new(total, rate.currency());
+    settlements::supply_valuation(ctx, doc, key, balance, total, &rate)
 }
 
-/// The rate for documents of `deal` on `date` (`engine::fx::deal_rate` of a posting on its document
-/// date): the NBU rate of the contract currency, 1 for the hryvnia.
+/// The rate for documents of `deal` on `date` (`module_sdk_ledger::fx::deal_rate` of a posting on
+/// its document date): the NBU rate of the contract currency, 1 for the hryvnia.
 fn deal_rate_at(ctx: &dyn BoundedReads, deal: &Deal, date: Date) -> Result<FxRate> {
     if !deal.foreign() {
         return Ok(FxRate::uah());
@@ -554,6 +593,37 @@ impl VatLine for UahLine {
         self.rate
     }
     fn set_vat(&mut self, _vat: Amount, _total: Amount) {}
+}
+
+/// Why the card cannot be put on the books as commissioned on `on`: the terms that the card itself
+/// refuses today, which a card written before a rule may still keep; `None` if they are lawful.
+pub(crate) fn unlawful_terms(
+    ctx: &dyn PostingReads,
+    card: &AssetCard,
+    on: Date,
+) -> Result<Option<String>> {
+    // The tax useful life must be lawful (ПКУ пп. 138.3.3: the accounting one, not less than the
+    // minimum of the group in force on the date of commissioning; п. 138.3.4). It is checked here
+    // because the card was checked on the day it was saved.
+    if let Some(problem) = tax_term_problem(ctx, card, on)? {
+        return Ok(Some(term_error(card, &problem, on)));
+    }
+    // The tax residual value is the accounting one (ПКУ пп. 138.3.1): the card fills it.
+    if let Some(problem) = residual_problem(card) {
+        return Ok(Some(residual_error(card, &problem)));
+    }
+    if let Some(problem) = commissioning_problem(ctx, card, on)? {
+        return Ok(Some(format!("{}: {problem}", card.title())));
+    }
+    // A fixed asset serves more than one year (НП(С)БО 7 п. 4).
+    if card.history.is_empty() && is_short_life(card.account.code(), i64::from(card.life.get())) {
+        return Ok(Some(format!(
+            "{}: строк корисного використання {} міс. не перевищує року — це не основний засіб (НП(С)БО 7 п. 4, пп. 14.1.138 ПКУ), а малоцінний та швидкозношуваний предмет (рахунок 22). Змініть строк у картці",
+            card.title(),
+            card.life
+        )));
+    }
+    Ok(None)
 }
 
 /// The problem with a card's tax group given the cost of the asset on the commissioning date: first
@@ -593,7 +663,7 @@ pub(crate) fn end_suspension(
     at: MomentBound,
     set: &mut MovementSet,
 ) -> Result<()> {
-    use engine::typed::RegisterRecord as _;
+    use module_sdk_ledger::typed::RegisterRecord as _;
     if crate::queries::state::suspension(ctx, org, asset, at)?.is_some() {
         set.movement(crate::registers::SuspendedRecord::one(asset).expense());
     }
@@ -601,19 +671,20 @@ pub(crate) fn end_suspension(
 }
 
 /// The rule for the VAT rate of a row in «Надходження необоротних активів» and «Вибуття необоротних
-/// активів» (`engine::meta::derived`): it sets the rate until the accountant changes it. A
+/// активів» (`module_sdk_ledger::meta::derived`): it sets the rate until the accountant changes it.
+/// A
 /// `default_value` of 20 would keep 20 % over the treatment of the operation.
 pub const LINE_RATE: &str = "assets.lineRate";
 
 /// The VAT rate of a row of an asset document ([`LINE_RATE`]). A purchase from a resident supplier,
 /// or a sale by an organization, that is not a VAT payer on the date gets «не є платником»
 /// (ст. 180, п. 198.6, 201.1 ПКУ; the same axis (а) as the rule of the lines
-/// `engine::vat::apply_line_rates`). Otherwise the row takes the rate the operation forces (a
+/// `apply_line_rates` of the platform). Otherwise the row takes the rate the operation forces (a
 /// contract without VAT, an export), else the basic rate on the date (пп. «а» п. 193.1 ПКУ; an
 /// asset card has no rate of its own).
 fn line_rate(
-    ctx: &dyn engine::BoundedReads,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (Some(org), Some(date)) = (s.org, s.date) else {
         return Ok(None);
@@ -626,17 +697,17 @@ fn line_rate(
         settlements::Side::Customer
     };
     if side == settlements::Side::Supplier
-        && let Some(t) = engine::vat::line_vat_treatment(ctx, &doc, side)?
+        && let Some(t) = module_sdk_ledger::vat::line_vat_treatment(ctx, &doc, side)?
     {
         return Ok(Some(Value::String(t.code)));
     }
     // A sale by an organization that is not a VAT payer on the date gets «не є платником» (ст. 180
     // ПКУ). The status of a nonresident supplier is not the rate of a purchase: the import is taxed
     // at customs (п. 187.8 ПКУ).
-    let t = engine::vat::vat_treatment(ctx, &doc, side, "contract")?;
+    let t = module_sdk_ledger::vat::vat_treatment(ctx, &doc, side, "contract")?;
     let rate = match VatRate::parse(&t.code) {
         Some(r) if t.forced && (side == settlements::Side::Customer || !t.is_non_payer()) => r,
-        _ => engine::vat::VatRates::on(ctx, date)?.standard()?,
+        _ => VatRates::on(ctx, date)?.standard()?,
     };
     Ok(Some(Value::String(rate.code().to_string())))
 }
@@ -644,24 +715,26 @@ fn line_rate(
 /// Registers the rules of the derived fields of the module's documents.
 pub(crate) fn register_derived(m: &mut ModuleBuilder<'_>) {
     use super::asset_disposal as d;
+    use super::asset_untaxed_use as u;
+    use d::compensating::no_share_of_another_choice;
     m.derive_rule(
         d::RESIDUAL_ACCOUNT_RULE,
-        engine::meta::derived::or_gone(d::derive_residual_account),
+        derived::or_gone(d::derive_residual_account),
     );
-    m.derive_rule(
-        d::INPUT_VAT_RULE,
-        engine::meta::derived::or_gone(d::derive_input_vat),
-    );
-    m.derive_rule(
-        super::asset_untaxed_use::INPUT_VAT_RULE,
-        engine::meta::derived::or_gone(super::asset_untaxed_use::derive_input_vat),
-    );
+    m.derive_rule(d::INPUT_VAT_RULE, derived::or_gone(d::derive_input_vat));
+    let row = d::DisposalLine::F;
+    let no_share = no_share_of_another_choice((row.input_vat, row.credit_share));
+    m.derive_force(d::INPUT_VAT_RULE, Arc::new(no_share));
+
+    m.derive_rule(u::INPUT_VAT_RULE, derived::or_gone(u::derive_input_vat));
+    let row = u::UntaxedUseLine::F;
+    let no_share = no_share_of_another_choice((row.input_vat, row.credit_share));
+    m.derive_force(u::INPUT_VAT_RULE, Arc::new(no_share));
+
     m.derive_rule(
         LINE_RATE,
-        engine::meta::derived::or_gone(
-            |ctx: &engine::ReadCtx<'_>, s: &engine::meta::derived::DeriveScope<'_>| {
-                line_rate(ctx, s)
-            },
+        derived::or_gone(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &derived::DeriveScope<'_>| line_rate(ctx, s),
         ),
     );
 }
@@ -675,7 +748,9 @@ mod tests {
         let a = |s: &str| -> Amount { s.parse().unwrap() };
         assert_eq!(
             vat_on(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 a("30000"),
                 Some(VatRate::Twenty)
             ),
@@ -683,7 +758,9 @@ mod tests {
         );
         assert_eq!(
             vat_on(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 a("100.05"),
                 Some(VatRate::Seven)
             ),
@@ -691,7 +768,9 @@ mod tests {
         );
         assert_eq!(
             vat_on(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 a("100"),
                 Some(VatRate::Exempt)
             ),
@@ -699,7 +778,9 @@ mod tests {
         );
         assert_eq!(
             vat_on(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 a("100"),
                 None
             ),

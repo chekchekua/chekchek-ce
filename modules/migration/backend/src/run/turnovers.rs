@@ -9,9 +9,9 @@
 //! the kind `turnovers` (`dict/columns.yaml`) supplies them: the account of classes 7–9 (not 79),
 //! its subconto, and the Дт and Кт turnovers of the period without the closing entries against 79.
 //! They become the tab «Доходи й витрати» of the core document «Обороти до початку обліку»
-//! (`engine::core_docs::PreStartTurnovers`), dated like the balances (the day before the start).
-//! They are data, not entries, so closing 79 does not double the result (the document itself checks
-//! Σ income − Σ expenses against the opening 79).
+//! (`module_sdk_ledger::core_docs::PreStartTurnovers`), dated like the balances (the day before the
+//! start). They are data, not entries, so closing 79 does not double the result (the document
+//! itself checks Σ income − Σ expenses against the opening 79).
 //!
 //! The accounts and the subconto go through the same account map and matching as the balances
 //! ([`Run::line`]), each side of a row separately, so a row with turnovers on both sides keeps
@@ -23,20 +23,21 @@
 //! income from 1 January goes into «Вступні дані єдиного податку» (`run/fop.rs`), and the sheet is
 //! not taken.
 
-use engine::acc;
-use std::collections::BTreeMap;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::Year;
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_docs::{PreStartTurnovers, TurnoverLine};
-use engine::prelude::*;
+use module_sdk_ledger::core_docs::{PreStartTurnovers, TurnoverLine};
+use module_sdk_ledger::prelude::*;
 
 use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{Account as AccountCode, Kind, SubcontoValue, TypedRow};
+use module_sdk_ledger::typed::{Account as AccountCode, Kind, SubcontoValue, TypedRow};
 
 use super::Run;
 use super::balances::Subs;
 use super::chart::Mapped;
 use super::documents::{DocRow, DocTable};
+use super::line::AccountMap;
 use crate::report::{Issue, Place};
 use crate::sheet::fields::SheetKind;
 use crate::sheet::{BalanceRow, Sheet};
@@ -66,10 +67,10 @@ impl Run<'_> {
                 self.report.notice(Noticed::of(N::MidYearTurnovers, Issue {
                     message: format!(
                         "Залишки на {}: обороти доходів і витрат з 1 січня {} року до цієї дати в залишках BAS не містяться — додайте аркуш «Обороти доходів і витрат з 1 січня» (рахунок, «Оборот Дт», «Оборот Кт») або введіть їх документом «Обороти до початку обліку», інакше {} лише місяці обліку в програмі",
-                        kernel::format_date_ua(date),
+                        module_sdk_ledger::kernel::format_date_ua(date),
                         date.year(),
                         // The profit tax return on the general system only (п. 297.1 ПКУ).
-                        engine::core_docs::year_reports_cover(date.year(), self.org_general)
+                        module_sdk_ledger::core_docs::year_reports_cover(date.year(), self.org_general)
                     ),
                     ..Default::default()
                 }));
@@ -87,15 +88,14 @@ impl Run<'_> {
             self.report.notice(Noticed::of(N::TurnoversYearEnd, Issue {
                 message: format!(
                     "Обороти доходів і витрат не перенесено: дата залишків {} — кінець року, рік закрито в BAS, оборотів з 1 січня наступного року ще немає",
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ),
                 ..Default::default()
             }));
             return Ok(Vec::new());
         }
         // The turnovers collect their own account map, separate from the one of the balances.
-        let mut map = BTreeMap::new();
-        let mut order = Vec::new();
+        let mut map = AccountMap::default();
         let mut sums: Vec<((String, Subs), Amount, Amount, Place)> = Vec::new();
         for row in &rows {
             if let Mapped::To(to, _) = self.map_account(&row.account)
@@ -125,7 +125,7 @@ impl Run<'_> {
                     cr,
                     ..row.clone()
                 };
-                let Some(line) = self.line(ctx, &side, date, &mut map, &mut order)? else {
+                let Some(line) = self.line(ctx, &side, date, &mut map)? else {
                     continue;
                 };
                 let key = (line.account.clone(), line.subs);
@@ -163,7 +163,7 @@ impl Run<'_> {
     /// Whether the organization already has «Обороти до початку обліку» for the year of `date`,
     /// dated up to `date` (entered by hand or by an earlier migration).
     pub(super) fn turnovers_entered(&self, ctx: &WriteCtx<'_>, date: NaiveDate) -> Result<bool> {
-        let from = kernel::Year::of(date).first_day();
+        let from = Year::of(date).first_day();
         Ok(!ctx
             .read()
             .all_documents(&DocFilter {

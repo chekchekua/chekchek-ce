@@ -8,28 +8,30 @@ pub mod print {
     pub mod surplus_act;
 }
 
-use engine::acc;
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::{Item, Warehouse};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::meta::total_labels;
 
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::StockMove;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{ItemMethods, StockMove};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind, Ref,
     Remainder, TableSet, Taken, TypedRow,
 };
 
 use super::common::{GOODS_LABEL, GoodsRow, check_goods_rows, stock_item};
-use super::inventory_count::{InventoryCount, count_lines};
+use super::inventory_count::{self, InventoryCount, count_lines};
 use crate::model::accounts::{StockAccounts, refuse_sale_store};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Оприбуткування лишків».
     pub StockSurplus = "inventory.stock_surplus"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     StockSurplus => header = StockSurplusHeader, tables = StockSurplusTables, totals = SurplusTotals
 );
 
@@ -57,7 +59,7 @@ pub struct SurplusLine {
     pub qty: Qty,
     #[field(
         label = "Ціна",
-        hint = "Облікова ціна одиниці; можна замінити чистою вартістю реалізації або оцінкою можливого використання (МР № 2, п. 2.14)"
+        hint = "Оцінка одиниці: на підставі інвентаризації підставляється облікова собівартість; замініть її чистою вартістю реалізації або оцінкою можливого використання (МР № 2, п. 2.14). Порожня — товар у складі не обліковувався: оцінку вкажіть самі"
     )]
     pub price: Price,
     #[field(label = "Сума", read_only)]
@@ -87,7 +89,7 @@ impl DocumentType for StockSurplusType {
             StockSurplus::CODE,
             "Оприбуткування лишків",
             "Оприбуткування лишків")
-.total_labels(&[engine::meta::total_labels::TOTAL])
+.total_labels(&[total_labels::TOTAL])
         .moves(&[StockRecord::CODE])
         .number_prefix("ОП-")
         .printable()
@@ -107,7 +109,11 @@ impl DocumentType for StockSurplusType {
         .tables_of::<StockSurplusTables>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let l = SurplusLine::F;
         let mut total = Amount::ZERO;
         let rows = doc
@@ -128,19 +134,20 @@ impl DocumentType for StockSurplusType {
     }
 
     /// The warnings under the goods rows that cover a negative balance of their item on the
-    /// receiving warehouse (`engine::stock::negative_cover_warnings`).
+    /// receiving warehouse (`stock::negative_cover_warnings`).
     fn check_books(
         &self,
         ctx: &dyn PostingReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
-        if phase == engine::document::Phase::Commit
-            && out.shows_warnings()
-            && let Some(warehouse) = doc.header.read(StockSurplusHeader::F.warehouse)?
-        {
-            out.notices(engine::stock::negative_cover_row_warnings(
+        if phase != Phase::Commit || !out.shows_warnings() {
+            return Ok(());
+        }
+        out.notices(inventory_count::results_warning(ctx, doc)?);
+        if let Some(warehouse) = doc.header.read(StockSurplusHeader::F.warehouse)? {
+            out.notices(module_sdk_ledger::stock::negative_cover_row_warnings(
                 ctx,
                 doc,
                 (
@@ -158,13 +165,14 @@ impl DocumentType for StockSurplusType {
         let h = StockSurplusHeader::read(&doc.header)?;
         let goods = StockSurplusTables::read(&doc.tables)?.goods;
         let warehouse = h.warehouse.id();
-        let fifo = ctx.policy()?.inventory_method == InventoryMethod::Fifo;
+        let methods = ItemMethods::of(&ctx.policy()?)?;
         let content = format!("Оприбуткування лишків {}", doc.number);
         let stock = StockAccounts::for_posting(ctx)?;
         let chart = ctx.chart()?;
         let mut set = MovementSet::new();
         for row in goods {
             let item = row.item.id();
+            let fifo = methods.of_item(ctx.reads(), row.item)? == InventoryMethod::Fifo;
             let qty = row.qty;
             let amount = row.price * qty;
             set.movement(
@@ -200,14 +208,14 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .based_on::<InventoryCount>();
 }
 
-/// The invariants of «Оприбуткування лишків» (`engine::typed::DocInvariants`): the
+/// The invariants of «Оприбуткування лишків» (`module_sdk_ledger::typed::DocInvariants`): the
 /// goods rows at a positive price, the warehouse not a shop at sale prices.
 impl DocInvariants for StockSurplus {
     type Reading = DocDraft<StockSurplus>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -218,8 +226,7 @@ impl DocInvariants for StockSurplus {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero here: `check_goods_rows` reports a quantity that is not positive
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         check_goods_rows(ctx, goods, (l.item, l.qty), &goods_rows, errors)?;
@@ -228,11 +235,31 @@ impl DocInvariants for StockSurplus {
         for (i, row) in rows.iter().enumerate() {
             // saturate: a blank price is zero here and is rejected right below as not positive
             if !row.price.unwrap_or_default().is_positive() {
-                errors.push(goods.row_error(i, l.price, "ціна має бути більшою за нуль"));
+                errors.push(goods.row_error(
+                    i,
+                    l.price,
+                    "ціна має бути більшою за нуль: оцініть лишок за чистою вартістю реалізації або в оцінці можливого використання (МР № 2, п. 2.14)",
+                ));
             }
         }
-        Ok(())
+        inventory_count::check_results(ctx, &doc.doc, errors)
     }
+}
+
+/// What the posted offsets of a regrading and the documents of surplus among `docs` took from the
+/// surpluses of their count, by item.
+pub(crate) fn recorded_in(
+    docs: &[Document],
+) -> Result<crate::documents::regrading_offset::Offsets> {
+    let (_, mut done) = crate::documents::regrading_offset::offsets_in(docs)?;
+    for d in docs.iter().filter(|d| d.doc_type == StockSurplus::CODE) {
+        for g in d.table_draft(StockSurplusTables::F.goods).strict()? {
+            if let (Some(item), Some(q)) = (g.item, g.qty) {
+                *done.entry(item).or_insert(Qty::ZERO) += q;
+            }
+        }
+    }
+    Ok(done)
 }
 
 /// «Оприбуткування лишків» на підставі «Інвентаризація товарів»: takes the surpluses of the count:
@@ -241,11 +268,12 @@ impl FromBasis<InventoryCount> for StockSurplus {
     fn from_basis(
         count: &DocDraft<InventoryCount>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // The lines read the count strictly (a count without a warehouse is an error).
         let lines = count_lines(ctx, &count.doc)?;
+        inventory_count::refuse_changed(ctx, &count.doc)?;
         let surpluses: Vec<_> = lines.iter().filter(|l| l.diff.is_positive()).collect();
         if surpluses.is_empty() {
             return Err(Error::business(format!(
@@ -268,14 +296,7 @@ impl FromBasis<InventoryCount> for StockSurplus {
         // (otherwise a second «на підставі» would offer the same surpluses).
         let left = taken.rest(|docs| {
             // What the offsets of the regrading and the other posted surpluses took, by item.
-            let (_, mut done) = crate::documents::regrading_offset::offsets_in(docs)?;
-            for d in docs.iter().filter(|d| d.doc_type == StockSurplus::CODE) {
-                for g in d.table_draft(StockSurplusTables::F.goods).strict()? {
-                    if let (Some(item), Some(q)) = (g.item, g.qty) {
-                        *done.entry(item).or_insert(Qty::ZERO) += q;
-                    }
-                }
-            }
+            let done = recorded_in(docs)?;
             Ok(surpluses
                 .iter()
                 .map(|c| {
@@ -292,7 +313,10 @@ impl FromBasis<InventoryCount> for StockSurplus {
             let mut row = Row::new();
             row.write(l.item, *item);
             row.write(l.qty, *qty);
-            row.write(l.price, *price);
+            // An item that never had a cost gets no price: the accountant values the surplus.
+            if price.is_positive() {
+                row.write(l.price, *price);
+            }
             rows.push(row);
         }
         Ok(left.map(|_| ()))

@@ -1,0 +1,3 @@
+# The zone `mod-finance` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats

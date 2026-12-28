@@ -1,15 +1,16 @@
 //! The module's sample documents made on demand for the print samples (`ledgerd print-samples`, the
-//! server test `every_print_form_prints_on_the_demo_year`, `print::samples::on_demand`). The demo
-//! year pays the salary once a month and keeps no timesheet, so the payroll sheet of the first half
-//! of a month and the timesheet П-5 would have nothing to print. When their forms are printed, the
-//! salary for the first half of December is calculated (`payroll.calculate {firstHalf}`) and
-//! December is filed as worked in full by everyone employed. Every call goes through the RPC
-//! methods the clients use, and the server runs the builders in a savepoint it rolls back, so the
-//! demo database never changes.
+//! server test `every_print_form_prints_on_the_demo_year`,
+//! `module_sdk_ledger::print::samples::on_demand`). The demo year pays the salary once a month and
+//! keeps no timesheet, so the payroll sheet of the first half of a month and the timesheet П-5
+//! would have nothing to print. When their forms are printed, the salary for the first half of
+//! December is calculated (`payroll.calculate {firstHalf}`) and December is filed as worked in full
+//! by everyone employed. Every call goes through the RPC methods the clients use, and the server
+//! runs the builders in a savepoint it rolls back, so the demo database never changes.
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
 use serde::Serialize;
 
 use crate::hr::documents::time_sheet::{
@@ -18,16 +19,23 @@ use crate::hr::documents::time_sheet::{
 use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::usecases::{Calculate, EmployeeList};
 
+pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
+    // The title of the module's forms in the print sample catalog.
+    m.contribute::<samples::SampleGroups>(samples::group("Зарплата і кадри"));
+    m.contribute::<samples::Samples>(advance());
+    m.contribute::<samples::Samples>(timesheet());
+}
+
 /// The sample builder for «Нарахування за першу половину місяця».
-pub(crate) fn advance() -> ::print::samples::SampleSet {
-    ::print::samples::on_demand(&[ADVANCE_DOC], |ctx, org, year| {
+fn advance() -> samples::SampleSet {
+    samples::on_demand(&[ADVANCE_DOC], |ctx, org, year| {
         Ok(BTreeMap::from([(ADVANCE_DOC, first_half(ctx, org, year)?)]))
     })
 }
 
 /// The sample builder for «Табель обліку використання робочого часу».
-pub(crate) fn timesheet() -> ::print::samples::SampleSet {
-    ::print::samples::on_demand(&[TIMESHEET_DOC], |ctx, org, year| {
+fn timesheet() -> samples::SampleSet {
+    samples::on_demand(&[TIMESHEET_DOC], |ctx, org, year| {
         Ok(BTreeMap::from([(
             TIMESHEET_DOC,
             worked_in_full(ctx, org, year)?,
@@ -58,7 +66,7 @@ fn first_half(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
         post: true,
     };
     let doc = ctx.call_method(<Calculate as Command>::NAME, serde_json::to_value(params)?)?;
-    ::print::samples::id_of(&doc)
+    samples::id_of(&doc)
 }
 
 /// The params of `payroll.employee.list`.
@@ -141,5 +149,5 @@ fn worked_in_full(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
             post: Some(true),
         })?,
     )?;
-    ::print::samples::id_of(&saved)
+    samples::id_of(&saved)
 }

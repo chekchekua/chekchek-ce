@@ -13,7 +13,7 @@ pub mod fixed_asset;
 pub mod tax;
 pub mod vehicle;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions.
 pub fn register(m: &mut ModuleBuilder<'_>) {

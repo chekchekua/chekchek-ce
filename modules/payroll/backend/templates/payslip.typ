@@ -35,7 +35,7 @@
     column-gutter: 6mm,
     {
       text(size: 7.5pt, val(d.org, "name"))
-      if present(val(d.org, "code")) { text(size: 7.5pt)[, #val(d.org, "codeLabel") #val(d.org, "code")] }
+      if present(val(d.org, "code")) { text(size: 7.5pt)[, #code-caption(d.org)#val(d.org, "code")] }
       linebreak()
       text(size: 11pt, weight: "bold", upper(d.title))
       h(2mm)

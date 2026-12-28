@@ -12,28 +12,18 @@ extension _DocumentLeave on _DocumentFormPageState {
   /// Returns whether the form may close. With unsaved changes it asks «Записати
   /// й закрити» / «Закрити без запису» / «Продовжити редагування», as BAS does
   /// (Так / Ні / Скасувати). It is synchronous if there is nothing to ask.
+  ///
+  /// The answer does not depend on how fast the user is: a form that is still
+  /// opening with an initial body asks too, as it does once it is open, and a
+  /// draft with nothing typed never asks.
   FutureOr<bool> _confirmLeave() {
     if (_leaving) return true;
+    if (_opensPrepared) return _leaveQuestion.ask(_askLeavePrepared);
     final e = _editor;
     if (e == null || e.meta.system) return true;
     if (!_commitPendingEdits()) return false;
     if (!e.dirty || !mounted) return true;
     return _leaveQuestion.ask(() => _askLeave(e));
-  }
-
-  /// `GoRoute.onExit` of the form's route ([LeaveGuards]). While «Закрити
-  /// документ?» is open, the navigation gets the answer to that dialog
-  /// ([_confirmLeave]).
-  FutureOr<bool> _onRouteExit() {
-    if (_closing) {
-      // The form's own close: already agreed.
-      _closing = false;
-      return _left(true);
-    }
-    _dropStaleLeave();
-    final answer = _confirmLeave();
-    if (answer is bool) return _left(answer);
-    return answer.then(_left);
   }
 
   bool _left(bool leave) {
@@ -53,6 +43,29 @@ extension _DocumentLeave on _DocumentFormPageState {
     _leaving = false;
     final e = _editor;
     _unloadGuard.active = e != null && e.dirty && !e.meta.system;
+  }
+
+  /// Whether the form is still opening with an initial body
+  /// ([DocumentFormPage.draft]).
+  bool get _opensPrepared =>
+      _editor == null &&
+      _initError == null &&
+      widget.id == null &&
+      widget.basedOn == null &&
+      !(_prepared?.saved ?? true);
+
+  /// The question of a form that has no document yet: there is nothing to save.
+  Future<bool> _askLeavePrepared() async {
+    final choice = await showUnsavedChangesDialog(
+      context,
+      title: 'Закрити документ?',
+      message:
+          'Підготовлений документ ще відкривається. '
+          'Якщо закрити без запису, його вміст буде втрачено.',
+      canSave: false,
+      keyPrefix: 'doc-leave',
+    );
+    return mounted && choice == UnsavedChoice.discard;
   }
 
   Future<bool> _askLeave(DocumentEditor e) async {

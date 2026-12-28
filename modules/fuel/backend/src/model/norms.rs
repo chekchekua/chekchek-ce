@@ -8,11 +8,13 @@
 //! `norms.versions.set` checks the value is a number, and a parameter nobody declares is not
 //! written (D11).
 
-use engine::core_catalogs::VehicleFuel;
-use engine::norms::NormDef;
-use engine::norms::keys::{Norm, NotInForce, def};
-use engine::prelude::*;
-use kernel::Exact;
+use module_sdk_ledger::core_catalogs::VehicleFuel;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::norms::NormDef;
+use module_sdk_ledger::norms::Origin;
+use module_sdk_ledger::norms::keys::{Norm, NotInForce, def};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::norms::PerHundredTkm;
 
@@ -51,8 +53,8 @@ impl HwLimit {
     }
 
     /// The descriptions of every limit, in the order of the seeding (`app.norm_defs`).
-    pub const DEFS: [NormDef; 4] = engine::norms::in_group(
-        engine::norms::NormGroup::Inventory,
+    pub const DEFS: [NormDef; 4] = module_sdk_ledger::norms::in_group(
+        module_sdk_ledger::norms::NormGroup::Inventory,
         [
             HwLimit::Petrol.def(),
             HwLimit::Diesel.def(),
@@ -100,20 +102,25 @@ impl HwLimit {
     /// рекомендації (17.11.2023). A value that is not a number is an error in the norm of the
     /// legislation rather than «not in force», because otherwise the norm of the trip would
     /// silently lose its limit.
-    pub fn on(self, ctx: &dyn engine::BoundedReads, date: Date) -> Result<Option<Limit>> {
+    pub fn on(
+        self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        date: Date,
+    ) -> Result<Option<Limit>> {
         Ok(self
             .key()
             .version(ctx, date)?
             .map(|(value, version)| Limit {
                 value: PerHundredTkm::new(value.decimal()),
                 source: match (version.origin, version.status) {
-                    (engine::norms::Origin::User, _) => LimitSource::Own,
-                    (engine::norms::Origin::Builtin, engine::BasisKind::Clarification) => {
+                    (Origin::User, _) => LimitSource::Own,
+                    (Origin::Builtin, module_sdk_ledger::BasisKind::Clarification) => {
                         LimitSource::Recommendations
                     }
                     (
-                        engine::norms::Origin::Builtin,
-                        engine::BasisKind::Enacted | engine::BasisKind::Proposed,
+                        Origin::Builtin,
+                        module_sdk_ledger::BasisKind::Enacted
+                        | module_sdk_ledger::BasisKind::Proposed,
                     ) => LimitSource::Act,
                 },
             }))
@@ -126,7 +133,7 @@ impl HwLimit {
     pub fn check_on(
         fuel: VehicleFuel,
         outside: bool,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         date: Date,
     ) -> Result<Option<Limit>> {
         let Some(limit) = HwLimit::of(fuel, outside) else {
@@ -176,7 +183,7 @@ pub struct Limit {
 /// A limit of the norm of transport work, l / 100 t·km: a number (no unit of the norms names litres
 /// per 100 t·km). On a date for which no document gives it, it is «не діє» ([`HwLimit::on`]).
 const fn limit(code: &'static str, label: &'static str) -> Norm<Exact, NotInForce> {
-    Norm::number(def(code, label, engine::norms::NUMBER, None)).or_not_in_force()
+    Norm::number(def(code, label, module_sdk_ledger::norms::NUMBER, None)).or_not_in_force()
 }
 
 const PETROL: Norm<Exact, NotInForce> = limit(
@@ -224,32 +231,32 @@ pub struct BoundRow {
     pub text: String,
 }
 
-impl engine::norms::NormRow for BoundRow {
-    const COLUMNS: &'static [engine::norms::NormColumn] = &[
-        engine::norms::NormColumn {
+impl module_sdk_ledger::norms::NormRow for BoundRow {
+    const COLUMNS: &'static [module_sdk_ledger::norms::NormColumn] = &[
+        module_sdk_ledger::norms::NormColumn {
             name: "code",
             label: "Код коефіцієнта",
-            unit: engine::norms::NormUnit::Code,
+            unit: module_sdk_ledger::norms::NormUnit::Code,
         },
-        engine::norms::NormColumn {
+        module_sdk_ledger::norms::NormColumn {
             name: "vehicles",
             label: "Транспортні засоби (ALL, CAR — легкові, OTHER — усі інші)",
-            unit: engine::norms::NormUnit::Code,
+            unit: module_sdk_ledger::norms::NormUnit::Code,
         },
-        engine::norms::NormColumn {
+        module_sdk_ledger::norms::NormColumn {
             name: "from",
             label: "Від, %",
-            unit: engine::norms::NormUnit::Percent,
+            unit: module_sdk_ledger::norms::NormUnit::Percent,
         },
-        engine::norms::NormColumn {
+        module_sdk_ledger::norms::NormColumn {
             name: "to",
             label: "До, %",
-            unit: engine::norms::NormUnit::Percent,
+            unit: module_sdk_ledger::norms::NormUnit::Percent,
         },
-        engine::norms::NormColumn {
+        module_sdk_ledger::norms::NormColumn {
             name: "text",
             label: "Рекомендовані значення (текст документа)",
-            unit: engine::norms::NormUnit::Code,
+            unit: module_sdk_ledger::norms::NormUnit::Code,
         },
     ];
 }
@@ -260,15 +267,16 @@ impl engine::norms::NormRow for BoundRow {
 /// so there are no limits; Методичні рекомендації ДП «ДержавтотрансНДІпроект», ред. 1, розд. 3,
 /// from 17.11.2023, a «роз'яснення», not a normative act). The limits are recommendations: a value
 /// outside them gives a warning of the order (п. 3.5.8).
-pub const COEFFICIENT_BOUNDS: engine::norms::NormList<BoundRow> = engine::norms::NormList::new(
-    def(
-        "fuel.coefficient_bounds",
-        "Межі коригувальних коефіцієнтів норм витрат палива",
-        engine::norms::NormKind::List,
-        None,
-    )
-    .group(engine::norms::NormGroup::Inventory),
-);
+pub const COEFFICIENT_BOUNDS: module_sdk_ledger::norms::NormList<BoundRow> =
+    module_sdk_ledger::norms::NormList::new(
+        def(
+            "fuel.coefficient_bounds",
+            "Межі коригувальних коефіцієнтів норм витрат палива",
+            module_sdk_ledger::norms::NormKind::List,
+            None,
+        )
+        .group(module_sdk_ledger::norms::NormGroup::Inventory),
+    );
 
 /// The description of [`COEFFICIENT_BOUNDS`] (registered by `setup::seed`).
 pub const BOUND_DEFS: [NormDef; 1] = [COEFFICIENT_BOUNDS.def()];

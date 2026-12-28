@@ -3,10 +3,10 @@
 // аналітики» formed for it.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:oblik/features/catalogs/catalog_item_page/object_entries_panel.dart';
+import 'package:oblik/core/ui/catalog_panels/object_entries_panel.dart';
 
 import '../../../harness_core/harness.dart';
-import '../../reports/embedded_report_harness.dart';
+import '../../../core/ui/report/embedded_report_harness.dart';
 
 class ObjectEntriesPanelHarness extends Harness {
   ObjectEntriesPanelHarness(super.tester, super.root, super.description);

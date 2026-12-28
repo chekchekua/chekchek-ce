@@ -1,16 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../core/json.dart';
-import '../../core/providers.dart';
-import '../../core/reload_on_changes.dart';
-import '../../core/rpc/rpc_client.dart';
-import '../../core/ui/ds/tokens/ds_tone.dart';
 import 'regforms_filing.dart';
-import '../../core/models/server_enums.g.dart';
 
 // The state of a calendar line is a generated enum.
-export '../../core/models/server_enums.g.dart' show RegformCalendarState;
-
 /// One line of the reporting calendar (`regforms.calendar.list`): a report to
 /// file or a tax to pay, with its deadline, state and sums.
 class RegCalendarLine {
@@ -23,6 +16,7 @@ class RegCalendarLine {
     required this.due,
     required this.state,
     required this.stateLabel,
+    this.own = false,
     this.note,
     this.filing,
     this.switchable = false,
@@ -30,6 +24,7 @@ class RegCalendarLine {
     this.accrued,
     this.paid,
     this.balance,
+    this.negativeValue,
   });
 
   factory RegCalendarLine.fromJson(JsonMap json) {
@@ -44,6 +39,7 @@ class RegCalendarLine {
       due: r.stringOr('due', ''),
       state: regformCalendarStateOf(r.requireString('state')),
       stateLabel: r.stringOr('stateLabel', ''),
+      own: json['own'] == true,
       note: json['note'] as String?,
       filing: switch (json['filing']) {
         final Map<String, Object?> f => RegFilingState.fromJson(f),
@@ -54,13 +50,15 @@ class RegCalendarLine {
       accrued: amount('accrued'),
       paid: amount('paid'),
       balance: amount('balance'),
+      negativeValue: amount('negativeValue'),
     );
   }
 
   /// `FILE` — подати звіт, `PAY` — сплатити податок.
   final String kind;
 
-  /// The form: the report, or the one that declares the tax.
+  /// The form: the report, or the one that declares the tax; empty when the
+  /// program has no such form.
   final String form;
   final String title;
 
@@ -74,6 +72,9 @@ class RegCalendarLine {
   /// The state the server judged (`RegformCalendarState`).
   final RegformCalendarState state;
   final String stateLabel;
+
+  /// A line of a module's own tax calendar (the taxes of a ФОП).
+  final bool own;
   final String? note;
 
   /// For a report: the state of its filing in the journal of submissions, the
@@ -96,13 +97,21 @@ class RegCalendarLine {
   final String? paid;
   final String? balance;
 
+  /// VAT: the negative value that the return of the ended period declares.
+  final String? negativeValue;
+
   bool get isReport => kind == 'FILE';
 
   /// Nothing more to do: filed, paid, not filed by the organization.
   bool get done => state.done;
 
-  /// Identifies the table row: one report or one tax of one period.
-  String get key => '$kind:$form:$period:${tax ?? ''}';
+  /// The package of [form] shows the line: a report with a form, or the return
+  /// that declares the tax. Another line opens the module's own calendar.
+  bool get hasPackage => form.isNotEmpty && (isReport || !own);
+
+  /// Identifies the table row: one report or one tax of one period. A period
+  /// of an own calendar may owe a tax twice (the debt of the opening balances).
+  String get key => '$kind:$form:$period:${tax ?? ''}${own ? ':$title' : ''}';
 }
 
 /// Parses a calendar line's state with [RegformCalendarState.parse]; an unknown
@@ -113,10 +122,12 @@ RegformCalendarState regformCalendarStateOf(String code) =>
 
 /// What the client derives from the state of a line of the calendar.
 extension RegformCalendarStateView on RegformCalendarState {
-  /// Nothing more to do: filed, paid, not filed by the organization.
+  /// Nothing more to do: filed, paid, nothing to pay, not filed by the
+  /// organization.
   bool get done => switch (this) {
     RegformCalendarState.filed ||
     RegformCalendarState.paid ||
+    RegformCalendarState.nothingToPay ||
     RegformCalendarState.notFiled => true,
     RegformCalendarState.notExported ||
     RegformCalendarState.exported ||
@@ -128,6 +139,7 @@ extension RegformCalendarStateView on RegformCalendarState {
     RegformCalendarState.filed ||
     RegformCalendarState.paid => StatusTone.success,
     RegformCalendarState.overdue => StatusTone.error,
+    RegformCalendarState.nothingToPay ||
     RegformCalendarState.notFiled => StatusTone.neutral,
     RegformCalendarState.exported => StatusTone.pending,
     RegformCalendarState.notExported ||

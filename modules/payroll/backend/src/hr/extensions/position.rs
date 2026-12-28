@@ -1,13 +1,15 @@
-//! Extends the core card `position` (`engine::people`) with the profession of classifier ДК
-//! 003:2010 before «Код за Класифікатором професій» ([`PositionProfession`]: the code is derived
+//! Extends the core card `position` (`module_sdk_ledger::people`) with the profession of classifier
+//! ДК 003:2010 before «Код за Класифікатором професій» ([`PositionProfession`]: the code is derived
 //! from the profession, `ModuleBuilder::derive_field`, and must match it, `GUARDS`), and with the
 //! personnel data of the staffing table at the end of the card ([`PositionHr`]). The fields and the
 //! rules are in `crate::hr::model::catalogs::position`.
 
-use engine::extension::{Anchor, Checks, Draft, ExtDecl, Extension, Of, Phase, Read, TargetField};
-use engine::people::position::{Position, PositionData};
-use engine::prelude::*;
-use engine::typed::NoTables;
+use module_sdk_ledger::extension::{
+    Anchor, Checks, Draft, ExtDecl, Extension, Of, Phase, Read, TargetField,
+};
+use module_sdk_ledger::people::position::{Position, PositionData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::NoTables;
 
 use crate::hr::model::catalogs::position::{
     PositionHr, PositionProfession, position_errors, position_warnings,
@@ -30,7 +32,7 @@ impl Extension for PositionProfession {
     }
 
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

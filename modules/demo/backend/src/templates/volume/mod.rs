@@ -1,7 +1,7 @@
 //! The master data of the volume layer: the profile of every template (how many customers,
 //! suppliers, goods, services, warehouses, divisions and people a full database has) and the setup
 //! parts that create them in the **core** catalogs and publish them to other modules through the
-//! session contract `engine::demo::vol` (appendix B):
+//! session contract `module_sdk_ledger::demo::vol` (appendix B):
 //!
 //! | Key | What |
 //! |---|---|
@@ -31,15 +31,27 @@ pub mod retail;
 pub mod trade;
 
 use chrono::NaiveDate;
-use engine::core_catalogs::{CounterpartyData, ItemData, ItemKind};
-use engine::demo::generators::{companies, people, requisites};
-use engine::demo::vol::{
-    self, CustomerKind, PayProfile, Payable, Receivable, StaffKind, SupplierKind, VolCustomer,
-    VolItem, VolService, VolStaff, VolSupplier,
+use module_sdk_ledger::core_catalogs::Division;
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, ItemData, ItemKind};
+use module_sdk_ledger::demo::generators::addresses;
+use module_sdk_ledger::demo::generators::{companies, people, requisites};
+use module_sdk_ledger::demo::{Demo, DemoRng, Volume, id_of};
+use module_sdk_ledger::demo::{
+    vol,
+    vol::{
+        CustomerKind, PayProfile, Payable, Receivable, StaffKind, SupplierKind, VolCustomer,
+        VolItem, VolService, VolStaff, VolSupplier,
+    },
 };
-use engine::demo::{Demo, DemoRng, Volume, id_of};
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::kernel::GrossAmount;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::translit;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::NumForm;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::cards::*;
 
@@ -214,7 +226,7 @@ pub struct Profile {
     /// The opening stock of an item: packs.
     pub stock_packs: (u32, u32),
     /// The VAT rate of the items (20 %; «Звільнено» for a non-payer).
-    pub vat_rate: engine::vat::VatRate,
+    pub vat_rate: module_sdk_ledger::vat::VatRate,
 }
 
 impl Profile {
@@ -283,9 +295,13 @@ pub fn seed(demo: &mut Demo<'_, '_>, profile: &Profile, org: &Org) -> Result<()>
     demo.vol_set(&customers)?;
     demo.vol_set(&suppliers)?;
     demo.vol_set(&staff)?;
-    opening_rows(
-        demo, profile, org, second, &items, &customers, &suppliers, opening,
-    )
+    let opened = Opened {
+        second_bank: second,
+        items: &items,
+        customers: &customers,
+        suppliers: &suppliers,
+    };
+    opening_rows(demo, profile, org, &opened, opening)
 }
 
 /// The next number of a generator counter (and the counter moved on).
@@ -318,7 +334,7 @@ fn bank_second(demo: &mut Demo<'_, '_>, profile: &Profile) -> Result<Option<Id>>
         return Ok(None);
     }
     let iban = requisites::iban(99_999);
-    let mfo = kernel::requisites::iban_bank_code(&iban)
+    let mfo = module_sdk_ledger::kernel::requisites::iban_bank_code(&iban)
         .ok_or_else(|| Error::internal(format!("демо: IBAN другого рахунку «{iban}» без МФО")))?;
     let org = demo.org;
     let id = demo.catalog(
@@ -351,9 +367,10 @@ fn uah(hryvnias: i64) -> Amount {
 
 /// `amount × per_mille / 1000`, rounded to kopecks.
 ///
-/// Computed in whole kopecks and rounded once, half away from zero (`kernel::ROUNDING`), as a
-/// decimal product would be: `kernel::Fraction` takes no share above one, and a mark-up or the
-/// reserve is more than a thousand per mille.
+/// Computed in whole kopecks and rounded once, half away from zero
+/// (`module_sdk_ledger::kernel::ROUNDING`), as a decimal product would be:
+/// `module_sdk_ledger::kernel::Fraction` takes no share above one, and a mark-up or the reserve is
+/// more than a thousand per mille.
 fn per_mille(amount: Amount, per_mille: u32) -> Result<Amount> {
     let product = i128::from(amount.to_scaled()) * i128::from(per_mille);
     let (q, r) = (product / 1000, product % 1000);
@@ -418,7 +435,7 @@ fn items(demo: &mut Demo<'_, '_>, profile: &Profile) -> Result<Vec<VolItem>> {
             .form(
                 f.default_price,
                 Price::new(price.decimal()),
-                engine::typed::NumForm::Fixed(2),
+                NumForm::Fixed(2),
             )
             .set(f.sku, sku);
         let item = demo.catalog(Item::CODE, &name, data.into())?;
@@ -449,7 +466,7 @@ fn services(demo: &mut Demo<'_, '_>, profile: &Profile) -> Result<Vec<VolService
         if s.price > 0 {
             // The price of the card as the amount it was written as (`"1200.00"`).
             let price = Price::new(uah(s.price).decimal());
-            data = data.form(f.default_price, price, engine::typed::NumForm::Fixed(2));
+            data = data.form(f.default_price, price, NumForm::Fixed(2));
         }
         let item = demo.catalog(Item::CODE, s.name, data.into())?;
         out.push(VolService {
@@ -520,7 +537,7 @@ fn party(demo: &mut Demo<'_, '_>, profile: &Profile, kind: PartyKind) -> Result<
             let on = demo.today_of_run();
             let p = people::person(t, n, sex, on, 25..=60);
             let mut rng = DemoRng::from_key(&[t, "demo.fop.address", &n.to_string()]);
-            let address = engine::demo::generators::addresses::address(&mut rng);
+            let address = addresses::address(&mut rng);
             let f = CounterpartyData::F;
             let id = demo.catalog(
                 Counterparty::CODE,
@@ -544,7 +561,7 @@ fn party(demo: &mut Demo<'_, '_>, profile: &Profile, kind: PartyKind) -> Result<
             let n = next(demo, COMPANIES_NEXT)?;
             let (country, city, form) =
                 ABROAD[usize::try_from(n).map_err(Error::internal)? % ABROAD.len()];
-            let coined = kernel::translit::latin(&companies::coined_name(t, n));
+            let coined = translit::latin(&companies::coined_name(t, n));
             let name = format!("{coined} {form}");
             let f = CounterpartyData::F;
             let address = format!("{} Example Street, {city}", n % 90 + 1);
@@ -770,7 +787,7 @@ fn staff(demo: &mut Demo<'_, '_>, profile: &Profile, opening: NaiveDate) -> Resu
     for (division, role_no) in profile.divisions.iter().zip(1u32..) {
         let df = DivisionData::F;
         let div = demo.catalog(
-            engine::core_catalogs::Division::CODE,
+            Division::CODE,
             division.name,
             Body::new()
                 .set(df.org, Ref::new(org))
@@ -788,13 +805,13 @@ fn staff(demo: &mut Demo<'_, '_>, profile: &Profile, opening: NaiveDate) -> Resu
             // module does not see.
             let position = match demo
                 .ctx
-                .catalog_by_code(engine::people::POSITION, spec.code)?
+                .catalog_by_code(module_sdk_ledger::people::POSITION, spec.code)?
             {
                 Some(p) => p.id,
                 None => id_of(&demo.call(
                     "catalog.save",
                     crate::rpc::catalog_save(
-                        engine::people::POSITION,
+                        module_sdk_ledger::people::POSITION,
                         Some(spec.code),
                         spec.name,
                         json!({"baseSalary": uah(spec.pay.0),
@@ -811,7 +828,8 @@ fn staff(demo: &mut Demo<'_, '_>, profile: &Profile, opening: NaiveDate) -> Resu
                 };
                 let hired = opening - chrono::Duration::days(rng.range(30, 3300));
                 let p = people::person(profile.template, n, sex, hired, 21..=55);
-                let person = demo.catalog(engine::people::PERSON, &p.full_name(), p.card())?;
+                let person =
+                    demo.catalog(module_sdk_ledger::people::PERSON, &p.full_name(), p.card())?;
                 let salary = rng.amount(uah(spec.pay.0), uah(spec.pay.1), uah(500));
                 let mut data = json!({"org": org, "rnokpp": p.rnokpp, "person": person,
                                       "division": div, "expense": {"account": spec.account},
@@ -825,7 +843,8 @@ fn staff(demo: &mut Demo<'_, '_>, profile: &Profile, opening: NaiveDate) -> Resu
                 // mod-payroll writes the card's kind of employment from the kind it takes (its card
                 // filler).
                 demo.leave(&spec.kind)?;
-                let employee = demo.catalog(engine::people::EMPLOYEE, &p.full_name(), data)?;
+                let employee =
+                    demo.catalog(module_sdk_ledger::people::EMPLOYEE, &p.full_name(), data)?;
                 out.push(VolStaff {
                     employee,
                     person,
@@ -842,143 +861,166 @@ fn staff(demo: &mut Demo<'_, '_>, profile: &Profile, opening: NaiveDate) -> Resu
     Ok(out)
 }
 
+/// The master data of the volume layer that the opening balances are about.
+struct Opened<'a> {
+    /// A second bank account, when the profile has one.
+    second_bank: Option<Id>,
+    items: &'a [VolItem],
+    customers: &'a [VolCustomer],
+    suppliers: &'a [VolSupplier],
+}
+
 /// The rows of the opening balances of the volume objects (`opening.stock`, `opening.cash`,
 /// `opening.settlements`) and the opening debts waiting for the opening document.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the separate inputs of one step, kept from before X1; grouping them is a separate refactor"
-)]
 fn opening_rows(
     demo: &mut Demo<'_, '_>,
     profile: &Profile,
     org: &Org,
-    second: Option<Id>,
-    items: &[VolItem],
-    customers: &[VolCustomer],
-    suppliers: &[VolSupplier],
+    opened: &Opened<'_>,
     opening: NaiveDate,
 ) -> Result<()> {
     let mut rng = demo.rng("demo.opening");
-    if !items.is_empty() && profile.stock_packs.1 > 0 {
-        let main = demo
-            .find_ref("wh.main")
-            .or_else(|| demo.find_ref("wh.raw"))
-            .or_else(|| demo.find_ref(&vol::role("wh", 1)));
-        if let Some(wh) = main {
-            for item in items {
-                let kind = demo
-                    .ctx
-                    .catalog_item_of(Item::CODE, &item.item)?
-                    .data
-                    .read(ItemData::F.kind)?;
-                // The products are baked every day, so there is no stock of them on the opening
-                // date.
-                if kind == Some(ItemKind::Product) {
-                    continue;
-                }
-                let packs = rng.range_u32(profile.stock_packs.0, profile.stock_packs.1);
-                let qty = Qty::from_scaled(item.pack.to_scaled() * i64::from(packs));
-                let amount = Amount::new(
-                    (qty.decimal() * item.cost.decimal())
-                        .round_dp_with_strategy(2, kernel::ROUNDING),
-                );
-                let st = StockLine::F;
-                let row = Body::new()
-                    .set(st.warehouse, Ref::new(wh))
-                    .set(st.item, Ref::new(item.item))
-                    .set(st.qty, qty)
-                    .set(st.amount, amount)
-                    .opt(
-                        st.account,
-                        (kind == Some(ItemKind::Material)).then(|| acc::RAW_MATERIALS.account()),
-                    );
-                demo.push(vol::OPENING_STOCK, row.into_value())?;
-            }
-        }
-    }
-    if let Some(bank) = second {
+    opening_stock(demo, &mut rng, profile, opened.items)?;
+    if let Some(bank) = opened.second_bank {
         demo.push(
             vol::OPENING_CASH,
             money_row(bank, uah(profile.money)).into_value(),
         )?;
     }
-    // The VAT within an amount that includes VAT at 20 %, by the shared rule of kernel::vat
-    // (vat-formula).
-    let vat_of = |amount: Amount, vat: bool| {
-        if vat {
-            kernel::GrossAmount::from_amount(amount)
-                .split_vat(kernel::Percent::from_int(20), kernel::Rounding::Kopeck)
-                .vat()
-        } else {
-            Amount::ZERO
-        }
-    };
     let mut dues = Vec::new();
-    for c in customers {
-        // The nonresidents (currency) and the prepaying customers owe nothing on the opening date.
-        if c.kind == CustomerKind::Nonresident
-            || c.pay_profile == PayProfile::Prepay
-            || !rng.chance(profile.debtors)
-        {
-            continue;
-        }
-        let amount = rng.amount(uah(profile.debt.0), uah(profile.debt.1), uah(10));
-        let vat = vat_of(amount, org.vat_payer);
-        demo.push(
-            vol::OPENING_SETTLEMENTS,
-            debt_row(
-                Ref::new(c.cp),
-                Ref::new(c.contract),
-                OpeningSide::Customer,
-                amount,
-                vat,
-            )
-            .into_value(),
-        )?;
-        let due = opening + chrono::Duration::days(rng.range(3, i64::from(c.pay_days.max(5))));
-        dues.push(OpeningDue {
-            side: DueSide::Customer,
-            cp: c.cp,
-            contract: c.contract,
-            amount,
-            due,
-            profile: Some(c.pay_profile),
-        });
+    for c in opened.customers {
+        dues.extend(customer_debt(demo, &mut rng, profile, org, c, opening)?);
     }
-    for s in suppliers {
-        if s.currency.is_some() || !rng.chance(profile.creditors) {
-            continue;
-        }
-        let amount = rng.amount(uah(profile.debt.0), uah(profile.debt.1), uah(10));
-        let card = demo.ctx.catalog_item_of(Counterparty::CODE, &s.cp)?;
-        let payer = card
-            .data
-            .read(CounterpartyData::F.vat_payer)?
-            // saturate: a card without the sign of a VAT payer is not one (the default of the field)
-            .unwrap_or(false);
-        let vat = vat_of(amount, org.vat_payer && payer);
-        demo.push(
-            vol::OPENING_SETTLEMENTS,
-            debt_row(
-                Ref::new(s.cp),
-                Ref::new(s.contract),
-                OpeningSide::Supplier,
-                amount,
-                vat,
-            )
-            .into_value(),
-        )?;
-        let due = opening + chrono::Duration::days(rng.range(3, i64::from(s.pay_days.max(5))));
-        dues.push(OpeningDue {
-            side: DueSide::Supplier,
-            cp: s.cp,
-            contract: s.contract,
-            amount,
-            due,
-            profile: None,
-        });
+    for s in opened.suppliers {
+        dues.extend(supplier_debt(demo, &mut rng, profile, org, s, opening)?);
     }
     demo.put(OPENING_DUES, dues)
+}
+
+/// The goods and materials in the main warehouse of the template.
+fn opening_stock(
+    demo: &mut Demo<'_, '_>,
+    rng: &mut DemoRng,
+    profile: &Profile,
+    items: &[VolItem],
+) -> Result<()> {
+    let main = demo
+        .find_ref("wh.main")
+        .or_else(|| demo.find_ref("wh.raw"))
+        .or_else(|| demo.find_ref(&vol::role("wh", 1)));
+    let Some(wh) = main.filter(|_| profile.stock_packs.1 > 0) else {
+        return Ok(());
+    };
+    for item in items {
+        let kind = demo
+            .ctx
+            .catalog_item_of(Item::CODE, &item.item)?
+            .data
+            .read(ItemData::F.kind)?;
+        // The products are baked every day, so there is no stock of them on the opening date.
+        if kind == Some(ItemKind::Product) {
+            continue;
+        }
+        let packs = rng.range_u32(profile.stock_packs.0, profile.stock_packs.1);
+        let qty = Qty::from_scaled(item.pack.to_scaled() * i64::from(packs));
+        let amount = Amount::new(
+            (qty.decimal() * item.cost.decimal())
+                .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING),
+        );
+        let st = StockLine::F;
+        let row = Body::new()
+            .set(st.warehouse, Ref::new(wh))
+            .set(st.item, Ref::new(item.item))
+            .set(st.qty, qty)
+            .set(st.amount, amount)
+            .opt(
+                st.account,
+                (kind == Some(ItemKind::Material)).then(|| acc::RAW_MATERIALS.account()),
+            );
+        demo.push(vol::OPENING_STOCK, row.into_value())?;
+    }
+    Ok(())
+}
+
+/// The debt of a customer. The nonresidents (currency) and the prepaying customers owe nothing on
+/// the opening date.
+fn customer_debt(
+    demo: &mut Demo<'_, '_>,
+    rng: &mut DemoRng,
+    profile: &Profile,
+    org: &Org,
+    c: &VolCustomer,
+    opening: NaiveDate,
+) -> Result<Option<OpeningDue>> {
+    if c.kind == CustomerKind::Nonresident
+        || c.pay_profile == PayProfile::Prepay
+        || !rng.chance(profile.debtors)
+    {
+        return Ok(None);
+    }
+    let amount = rng.amount(uah(profile.debt.0), uah(profile.debt.1), uah(10));
+    let row = debt_row(
+        Ref::new(c.cp),
+        Ref::new(c.contract),
+        OpeningSide::Customer,
+        amount,
+        vat_within(amount, org.vat_payer),
+    );
+    demo.push(vol::OPENING_SETTLEMENTS, row.into_value())?;
+    let due = opening + chrono::Duration::days(rng.range(3, i64::from(c.pay_days.max(5))));
+    Ok(Some(OpeningDue {
+        side: DueSide::Customer,
+        cp: c.cp,
+        contract: c.contract,
+        amount,
+        due,
+        profile: Some(c.pay_profile),
+    }))
+}
+
+/// The debt to a supplier in hryvnias.
+fn supplier_debt(
+    demo: &mut Demo<'_, '_>,
+    rng: &mut DemoRng,
+    profile: &Profile,
+    org: &Org,
+    s: &VolSupplier,
+    opening: NaiveDate,
+) -> Result<Option<OpeningDue>> {
+    if s.currency.is_some() || !rng.chance(profile.creditors) {
+        return Ok(None);
+    }
+    let amount = rng.amount(uah(profile.debt.0), uah(profile.debt.1), uah(10));
+    let card = demo.ctx.catalog_item_of(Counterparty::CODE, &s.cp)?;
+    let payer = card.data.read_or_default(CounterpartyData::F.vat_payer)?;
+    let row = debt_row(
+        Ref::new(s.cp),
+        Ref::new(s.contract),
+        OpeningSide::Supplier,
+        amount,
+        vat_within(amount, org.vat_payer && payer),
+    );
+    demo.push(vol::OPENING_SETTLEMENTS, row.into_value())?;
+    let due = opening + chrono::Duration::days(rng.range(3, i64::from(s.pay_days.max(5))));
+    Ok(Some(OpeningDue {
+        side: DueSide::Supplier,
+        cp: s.cp,
+        contract: s.contract,
+        amount,
+        due,
+        profile: None,
+    }))
+}
+
+/// The VAT within an amount that includes VAT at 20 %, by the shared rule of kernel::vat
+/// (vat-formula); zero without VAT.
+fn vat_within(amount: Amount, vat: bool) -> Amount {
+    if !vat {
+        return Amount::ZERO;
+    }
+    GrossAmount::from_amount(amount)
+        .split_vat(Percent::from_int(20), Rounding::Kopeck)
+        .vat()
 }
 
 /// A money row of the opening document: money on a bank account.
@@ -1036,7 +1078,7 @@ enum DueSide {
 pub fn append_opening(
     demo: &Demo<'_, '_>,
     tables: &mut Value,
-    equity: engine::typed::Account,
+    equity: module_sdk_ledger::typed::Account,
 ) -> Result<()> {
     if !demo.volume().is_on() {
         return Ok(());
@@ -1081,7 +1123,7 @@ pub fn append_opening(
 /// accounts (but class 0, off the balance), the stock, the money, the debts.
 fn opening_imbalance(tables: &Value) -> Result<Amount> {
     let amount = |row: &Value, key: &str| -> Result<Amount> {
-        engine::demo::amount_of(row, key).or_else(|_| match row.get(key) {
+        module_sdk_ledger::demo::amount_of(row, key).or_else(|_| match row.get(key) {
             Some(Value::Number(n)) => n
                 .to_string()
                 .parse()
@@ -1160,14 +1202,14 @@ pub fn publish_opening_dues(demo: &mut Demo<'_, '_>, opening: &Value) -> Result<
 /// The size of a template's organization in a volume mode: the category of ст. 2 ч. 2 Закону
 /// № 996-XIV, the set of statements and the number of employees on labour contracts.
 pub struct Size {
-    pub category: engine::core_catalogs::EnterpriseCategory,
-    pub framework: engine::core_catalogs::ReportingFramework,
+    pub category: module_sdk_ledger::core_catalogs::EnterpriseCategory,
+    pub framework: module_sdk_ledger::core_catalogs::ReportingFramework,
     pub employees: u32,
 }
 
 /// Puts `size` on the data of the organization card (a key the card has keeps its place).
 pub fn sized(data: Body, size: &Size) -> Body {
-    let f = engine::core_catalogs::OrganizationData::F;
+    let f = OrganizationData::F;
     data.set(f.enterprise_category, size.category)
         .set(f.reporting_framework, size.framework)
         .set(f.employees, i64::from(size.employees))
@@ -1218,7 +1260,7 @@ pub fn rates_of_month(demo: &mut Demo<'_, '_>, currency: &str, points: RatePoint
     for day in today.iter_days().take_while(|d| *d <= period.last_day()) {
         let at = pts.iter().rfind(|(d, _)| *d <= day).or(pts.first());
         if let Some((point, rate)) = at
-            && (*point == day || kernel::dates::is_weekday(day))
+            && (*point == day || dates::is_weekday(day))
         {
             demo.call(
                 "rates.set",

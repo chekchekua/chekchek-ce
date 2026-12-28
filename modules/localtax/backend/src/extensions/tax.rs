@@ -1,10 +1,10 @@
 //! The module's section in the core catalog `tax` (the extension `Of<Tax>`).
 
-use engine::core_catalogs::{TaxAccountRule, TaxData, TaxRoot};
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read, TargetField};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::core_catalogs::{TaxAccountRule, TaxData, TaxRoot};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read, TargetField};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 
 /// The module's field in the core catalog `tax`. A local tax is paid to the budget of the community
 /// where the object is (п. 266.9.1, 287.3, пп. 267.8.2 ПКУ), so its payment names the community.
@@ -39,7 +39,7 @@ impl Extension for LocalOfTax {
     const GUARDS: &'static [TargetField<Of<Tax>>] = &[TargetField::owner(TaxData::F.account)];
 
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

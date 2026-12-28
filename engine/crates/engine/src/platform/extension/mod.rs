@@ -291,6 +291,15 @@ impl<On: Target> TargetField<On> {
         }
     }
 
+    /// A table of the owner of the target that its metadata declares by name (the kinds of activity
+    /// of an organization): only an extension of the core names one.
+    pub(crate) const fn core_table(name: &'static str) -> Self {
+        TargetField {
+            name,
+            _on: PhantomData,
+        }
+    }
+
     /// The JSON key of the field (`code` for the standard code of a card).
     pub const fn name(self) -> &'static str {
         self.name

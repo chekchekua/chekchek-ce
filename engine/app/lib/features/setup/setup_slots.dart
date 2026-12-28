@@ -13,7 +13,7 @@ import 'setup_logic.dart';
 const setupPart = Slot<SetupPart>('setup.part');
 
 /// The parts the [modules] add to the wizard, in the order of the modules
-/// (`lib/modules.dart`) and, in a module, of its list.
+/// (`edition/client/lib/modules.dart`) and, in a module, of its list.
 SetupParts setupPartsOf(ActiveModules modules) =>
     SetupParts(modules.of(setupPart));
 

@@ -22,8 +22,9 @@
 //! The payments and their gross dividends come from the port `DividendPayments` (the finance
 //! module): without it there is nothing to judge.
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::kernel::dates::{FIRST_ACCEPTED, OPEN_END};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -31,8 +32,8 @@ use super::RPKU;
 use crate::documents::capital_withdrawal::WithdrawalHeader;
 use crate::domain::format::money;
 use crate::queries::capital_tax::CAPITAL_WITHDRAWAL;
-use engine::acc;
-use engine::typed::FieldSet;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 /// The key of a finding: the payment of dividends.
@@ -113,14 +114,14 @@ impl Invariant for DividendsPaidCapitalTax {
         out: &mut Vec<Finding>,
     ) -> Result<()> {
         let read = &ctx.read;
-        let Some(port) = read.port::<dyn engine::ports::DividendPayments>() else {
+        let Some(port) = read.port::<dyn module_sdk_ledger::ports::DividendPayments>() else {
             return Ok(());
         };
         // Uses bounded dates, because the queries compare ISO dates as text.
         // saturate: an area with an open start begins at the first accepted date
-        let from = area.from.unwrap_or(kernel::dates::FIRST_ACCEPTED);
+        let from = area.from.unwrap_or(FIRST_ACCEPTED);
         // saturate: an area open at its end runs to the last possible date
-        let to = area.to.unwrap_or(kernel::dates::OPEN_END);
+        let to = area.to.unwrap_or(OPEN_END);
         let pre = crate::queries::capital_tax::pre_transition(read, org)?;
         let mut by_payment: Vec<(Id, Date, Amount)> = Vec::new();
         for p in port.payments(read, org, from, to)? {

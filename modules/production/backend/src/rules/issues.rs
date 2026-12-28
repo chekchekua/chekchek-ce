@@ -10,14 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
-use engine::kinds::Item;
-use engine::typed::{Kind, RegisterRecord};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::typed::{Kind, RegisterRecord};
 use serde::Serialize;
 
 use super::json_of;
@@ -105,8 +105,8 @@ impl Invariant for IssuesMatchLedger {
         let mut ledger: BTreeMap<String, Qty> = BTreeMap::new();
         for e in &doc.entries {
             let g = &e.entry;
-            if !engine::invariants::is_stock_account(chart, &g.cr)
-                || engine::invariants::is_stock_account(chart, &g.dr)
+            if !module_sdk_ledger::invariants::is_stock_account(chart, &g.cr)
+                || module_sdk_ledger::invariants::is_stock_account(chart, &g.dr)
             {
                 continue;
             }
@@ -134,16 +134,16 @@ impl Invariant for IssuesMatchLedger {
                 Finding::new(format!(
                     "Матеріал «{}»: у регістрі «Витрати матеріалів у виробництво» {}, у проводках Кт рахунку запасів — {}",
                     ctx.name(&k),
-                    kernel::format_qty_ua(r),
-                    kernel::format_qty_ua(l),
+                    module_sdk_ledger::kernel::format_qty_ua(r),
+                    module_sdk_ledger::kernel::format_qty_ua(l),
                 ))
-                .key(json_of(&IssueKey { item: &k }))
+                .key(json_of(&IssueKey { item: &k })?)
                 .magnitude((r - l).decimal().abs())
                 .details(json_of(&IssueDetails {
                     item: &k,
                     register_qty: r,
                     ledger_qty: l,
-                })),
+                })?),
             );
         }
         Ok(())

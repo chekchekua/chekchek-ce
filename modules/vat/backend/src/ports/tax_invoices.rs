@@ -1,16 +1,16 @@
-//! The provider of `engine::ports::IssuedTaxInvoices` (the tax invoices of a period with their
-//! state in ЄРПН: the state lines of `vat.erpnStatus.list` of their months) and of
-//! `engine::ports::PurchaseTaxInvoices` (the supplier's tax invoices registered on a purchase, with
-//! the last day to register an adjustment to each, п. 192.1 абз. 2 ПКУ).
+//! The provider of `module_sdk_ledger::ports::IssuedTaxInvoices` (the tax invoices of a period with
+//! their state in ЄРПН: the state lines of `vat.erpnStatus.list` of their months) and of
+//! `module_sdk_ledger::ports::PurchaseTaxInvoices` (the supplier's tax invoices registered on a
+//! purchase, with the last day to register an adjustment to each, п. 192.1 абз. 2 ПКУ).
 
 use crate::rules::notices::VatNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 use std::collections::BTreeMap;
 
-use engine::kinds::{Contract, Counterparty};
-use engine::ports::{IssuedTaxInvoice, IssuedTaxInvoices, PurchaseTaxInvoices};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::ports::{IssuedTaxInvoice, IssuedTaxInvoices, PurchaseTaxInvoices};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::TAX_INVOICE;
@@ -18,7 +18,7 @@ use crate::invoices::documents::incoming_tax_invoice::{
     IncomingTaxInvoiceHeader, credit_right_date, drawn_on, purchase_id_of, registrations_of,
 };
 use crate::invoices::queries::first_event::ContractKey;
-use crate::invoices::registers::erpn::simulator::{issued_documents, status_line};
+use crate::invoices::registers::erpn::status_lines::{issued_documents, status_line};
 use crate::vat_return::queries::declaration::line15::{self, Decrease, InvoiceTerm};
 
 /// [`IssuedTaxInvoices`] over the tax invoices of the module.
@@ -27,7 +27,7 @@ pub struct TaxInvoices;
 impl IssuedTaxInvoices for TaxInvoices {
     fn adjustment_last_day(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         invoice_date: Date,
     ) -> Result<Date> {
         Ok(DeadlineRules::load(ctx, invoice_date)?.final_registration_day(invoice_date))
@@ -50,14 +50,12 @@ impl IssuedTaxInvoices for TaxInvoices {
         })?;
         // Reads the states of the issued documents for every month of the range.
         let today = ctx.app().today();
-        let mut statuses: BTreeMap<Id, String> = BTreeMap::new();
+        let mut states: BTreeMap<Id, &'static str> = BTreeMap::new();
         let mut month = Period::of(from);
         while month <= Period::of(to) {
             for d in issued_documents(ctx, org, month.first_day(), month.last_day())? {
                 let line = status_line(ctx, &d, today)?;
-                if let Some(code) = serde_json::to_value(line.status)?.as_str() {
-                    statuses.insert(line.doc_id, code.to_string());
-                }
+                states.insert(line.doc_id, line.status.label());
             }
             month = month.next();
         }
@@ -68,7 +66,7 @@ impl IssuedTaxInvoices for TaxInvoices {
                 date: d.date,
                 number: d.number.clone(),
                 counterparty: d.header.get_id("counterparty")?,
-                erpn_status: statuses.get(&d.id).cloned(),
+                erpn_state: states.get(&d.id).copied(),
             });
         }
         Ok(out)
@@ -222,9 +220,9 @@ impl PurchaseTaxInvoices for SupplierTaxInvoices {
         &self,
         ctx: &dyn PostingReads,
         purchase: &Id,
-    ) -> Result<engine::ports::PurchaseCredit> {
+    ) -> Result<module_sdk_ledger::ports::PurchaseCredit> {
         use crate::model::codes::CreditUsage;
-        use engine::ports::PurchaseCredit;
+        use module_sdk_ledger::ports::PurchaseCredit;
         let Some(purchase) = ctx.document_opt(purchase)? else {
             return Ok(PurchaseCredit::None);
         };
@@ -233,7 +231,9 @@ impl PurchaseTaxInvoices for SupplierTaxInvoices {
         };
         Ok(
             match crate::invoices::queries::compensating::usage_of(&d)? {
-                Some(CreditUsage::Exempt | CreditUsage::NotObject) => PurchaseCredit::Compensated,
+                Some(CreditUsage::Exempt | CreditUsage::NonBusiness | CreditUsage::NotObject) => {
+                    PurchaseCredit::Compensated
+                }
                 Some(CreditUsage::Mixed) => {
                     match crate::invoices::queries::compensating::taxable_share(
                         ctx, &d.org, d.date,
@@ -255,16 +255,16 @@ impl PurchaseTaxInvoices for SupplierTaxInvoices {
 
     fn compensating_timing(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         on: Date,
-    ) -> Result<engine::ports::CompensatingTiming> {
+    ) -> Result<module_sdk_ledger::ports::CompensatingTiming> {
         crate::model::policy::compensating_timing(&ctx.policy(org, on)?)
     }
 
     fn recipient_vat_on_nonresident_services(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         on: Date,
     ) -> Result<bool> {
@@ -276,7 +276,7 @@ impl PurchaseTaxInvoices for SupplierTaxInvoices {
 
     fn nonresident_services_without_vat(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         on: Date,
     ) -> Result<Option<Notice>> {

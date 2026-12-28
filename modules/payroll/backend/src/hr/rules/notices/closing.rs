@@ -1,11 +1,11 @@
 //! The notices of the personnel checks of the closing step `payroll.check`
 //! (`hr::queries::diagnostics`, `hr::queries::military`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 const ORDER_1487: &str = "Порядок військового обліку, постанова КМУ від 30.12.2022 № 1487";
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the closing's personnel checks.
     pub enum HrClosingNotice {
         /// A position occupied above the staffing table at the end of the month.
@@ -136,8 +136,8 @@ engine::notices! {
         TckReconciliationMissing = "hr.tck_reconciliation_missing" => NoticeSpec {
             label: "Не проведено звіряння військового обліку з ТЦК",
             kind: NoticeKind::Warning,
-            condition: "Організація веде військовий облік, а проведеного звіряння з ТЦК за рік \
-                        немає; після строку — помилка",
+            condition: "Організація веде військовий облік, а з ТЦК, де обліковуються її працівники, \
+                        за рік немає проведеного звіряння; закриття місяця це не зупиняє",
             norm: NoticeNorm::law(ORDER_1487, "абз. 13 п. 34, п. 45, 46"),
             fix: Fix::document(
                 "hr.military_reconciliation",

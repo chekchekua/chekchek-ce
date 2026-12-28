@@ -16,14 +16,15 @@ mod fill;
 
 pub use fill::{FILL_INVENTORY, fill_inventory};
 
-use engine::kinds::Item;
-use engine::links::Continues;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, Link};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::links::Continues;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Link};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
 
 use super::common::{
-    GOODS_LABEL, check_store_item, path, row_msg, store_field_name, store_for_recalc,
+    GOODS_LABEL, check_listed_once, path, row_msg, store_field_name, store_for_recalc,
     store_for_validation,
 };
 use super::fields::{StoreField, inventory_choices, store_item};
@@ -32,11 +33,11 @@ use crate::model::catalogs::{RetailStore, Store};
 use crate::queries::prices::current_price;
 use crate::queries::stock::{doc_moment, stock_balances, stock_total};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Інвентаризація товарів у магазині».
     pub RetailInventory = "retail.inventory"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailInventory => header = InventoryHeader, tables = InventoryTables, totals = InventoryTotals
 );
 
@@ -67,13 +68,13 @@ pub struct InventoryHeader {
 }
 
 /// The table parts: the counted goods and the commission that counts them (employee records of the
-/// organization, `engine::people::CommissionMember`).
+/// organization, `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct InventoryTables {
     #[table(label = GOODS_LABEL)]
     pub goods: Vec<InventoryLine>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// A row: the book balance and the counted one (АТТ: the quantity, НТТ: the amount).
@@ -138,21 +139,41 @@ pub struct CountRow {
 /// formalizes its results. Empty if there is no count or the count is gone, which leaves blank
 /// places.
 pub fn count_commission(
-    ctx: &engine::PrintCtx<'_>,
-    inventory: Option<kernel::Id>,
-) -> Result<Vec<engine::people::CommissionMember>> {
+    ctx: &module_sdk_ledger::PrintCtx<'_>,
+    inventory: Option<module_sdk_ledger::kernel::Id>,
+) -> Result<CountCommission> {
     let Some(id) = inventory else {
-        return Ok(Vec::new());
+        return Ok(CountCommission::default());
     };
     match ctx.document_opt(&id)? {
-        Some(count) => count.table(InventoryTables::F.commission),
-        None => Ok(Vec::new()),
+        Some(count) => CountCommission::of(&count),
+        None => Ok(CountCommission::default()),
+    }
+}
+
+/// The commission of a count and the order that appointed it.
+#[derive(Debug, Clone, Default)]
+pub struct CountCommission {
+    /// The members; if empty, the places are left blank.
+    pub members: Vec<module_sdk_ledger::people::CommissionMember>,
+    /// «наказом № 12 від 30.06.2026»; if empty, the place is left blank.
+    pub order: String,
+}
+
+impl CountCommission {
+    /// The commission of the count `count`.
+    pub fn of(count: &Document) -> Result<Self> {
+        let h = InventoryHeader::read_draft(&count.header).strict()?;
+        Ok(CountCommission {
+            members: count.table(InventoryTables::F.commission)?,
+            order: commission::order(h.order_number.as_deref(), h.order_date),
+        })
     }
 }
 
 /// The rows of a count with the book balances at its moment.
 pub fn count_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
 ) -> Result<Vec<CountRow>> {
@@ -219,7 +240,7 @@ pub fn count_rows(
 
 /// The latest count of a store before a document (its «previous inventory»).
 pub fn previous_inventory(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: Ref<RetailStore>,
 ) -> Result<Option<Document>> {
@@ -242,8 +263,8 @@ pub const PREVIOUS_INVENTORY: &str = "retail.previousInventory";
 
 /// [`PREVIOUS_INVENTORY`] for the form of `scope`.
 pub(crate) fn derive_previous_inventory(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     let (Some(org), Some(date), Some(store)) =
         (scope.org, scope.date, scope.id(store_field_name()))
@@ -273,7 +294,7 @@ impl DocumentType for RetailInventoryType {
             RETAIL_INVENTORY,
             "Інвентаризація товарів у магазині",
             "Інвентаризації товарів у магазинах")
-.total_labels(&[("saleBook", "За обліком (у цінах продажу)"), ("saleActual", "Фактично (у цінах продажу)"), ("shortage", "Нестача"), ("surplus", "Лишки"), engine::meta::total_labels::TOTAL])
+.total_labels(&[("saleBook", "За обліком (у цінах продажу)"), ("saleActual", "Фактично (у цінах продажу)"), ("shortage", "Нестача"), ("surplus", "Лишки"), module_sdk_ledger::meta::total_labels::TOTAL])
         .number_prefix("ІНР-")
         .not_postable()
         .command(
@@ -287,7 +308,7 @@ impl DocumentType for RetailInventoryType {
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -297,7 +318,11 @@ impl DocumentType for RetailInventoryType {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = InventoryHeader::read_draft(&doc.header).value;
@@ -351,15 +376,16 @@ impl DocumentType for RetailInventoryType {
     }
 }
 
-/// The invariants of «Інвентаризація товарів у магазині» (`engine::typed::DocInvariants`): the
-/// store keeps goods at sale prices; the rows (one per item, or one amount row for an amount-only
-/// store); the previous count is earlier and of the same store.
+/// The invariants of «Інвентаризація товарів у магазині»
+/// (`module_sdk_ledger::typed::DocInvariants`): the store keeps goods at sale prices; the rows (one
+/// per item, or one amount row for an amount-only store); the previous count is earlier and of the
+/// same store.
 impl DocInvariants for RetailInventory {
     type Reading = DocDraft<RetailInventory>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -368,7 +394,7 @@ impl DocInvariants for RetailInventory {
         let store = store_for_validation(ctx, doc, h.store.store, errors)?;
         // The store's materially responsible person signs separately, not as a member (Положення
         // № 879 розд. II п. 2.4).
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             InventoryTables::F.commission,
             &draft.tables.commission,
             store.as_ref().and_then(|s| s.responsible),
@@ -380,93 +406,93 @@ impl DocInvariants for RetailInventory {
             errors.extend(messages);
         }
         let itemised = store.as_ref().is_none_or(|s| s.item_accounting);
-        let goods = InventoryTables::F.goods;
-        let f = InventoryLine::F;
-        let rows = &draft.tables.goods;
-        if rows.is_empty() {
-            errors.push(FieldError::new(
-                goods.name(),
-                "Додайте хоча б один рядок товарів або заповніть інвентаризацію за залишками",
-            ));
-        }
-        if !itemised && rows.len() > 1 {
-            errors.push(FieldError::new(
-                goods.name(),
-                "Магазин без обліку за номенклатурою (НТТ): інвентаризація має один рядок із фактичною сумою",
-            ));
-        }
-        let mut seen: Vec<(Ref<Item>, usize)> = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let msg = |m: &str| row_msg(GOODS_LABEL, i, m);
-            if itemised {
-                match row.item {
-                    Some(item) => {
-                        check_store_item(ctx, item, path(goods, i, f.item), msg, errors)?;
-                        if let Some((_, first)) = seen.iter().find(|(id, _)| *id == item) {
-                            errors.push(FieldError::new(
-                                path(goods, i, f.item),
-                                msg(&format!(
-                                    "номенклатура «{}» уже є в рядку {}",
-                                    ctx.repr(&item.to_string())?,
-                                    first + 1
-                                )),
-                            ));
-                        } else {
-                            seen.push((item, i));
-                        }
-                    }
-                    None => errors.push(FieldError::new(
-                        path(goods, i, f.item),
-                        msg("не заповнено поле «Номенклатура»"),
-                    )),
-                }
-                match row.qty_actual {
-                    None => errors.push(FieldError::new(
-                        path(goods, i, f.qty_actual),
-                        msg("не заповнено фактичну кількість"),
-                    )),
-                    Some(q) if q.is_negative() => errors.push(FieldError::new(
-                        path(goods, i, f.qty_actual),
-                        msg("фактична кількість не може бути від'ємною"),
-                    )),
-                    Some(_) => {}
-                }
-            } else {
-                match row.sale_actual {
-                    None => errors.push(FieldError::new(
-                        path(goods, i, f.sale_actual),
-                        msg("не заповнено фактичну суму"),
-                    )),
-                    Some(a) if a.is_negative() => errors.push(FieldError::new(
-                        path(goods, i, f.sale_actual),
-                        msg("фактична сума не може бути від'ємною"),
-                    )),
-                    Some(_) => {}
-                }
-            }
-        }
-        let prev_field = InventoryHeader::F.previous_inventory.name();
-        if let Some(prev) = h.previous_inventory
-            && let Some(p) = ctx.document_opt(&prev.id())?
-        {
-            if p.date > doc.date || p.id == doc.id {
-                errors.push(FieldError::new(
-                    prev_field,
-                    "Попередня інвентаризація має бути раніше за цю",
-                ));
-            } else if store.as_ref().is_some_and(|s| {
-                // saturate(input): `check_reads` reads a form, a card or a draft before it is
-                // saved; the generic check on save reports a malformed field
-                InventoryHeader::read_draft(&p.header).value.store.store != Some(s.id)
-            }) {
-                errors.push(FieldError::new(
-                    prev_field,
-                    "Попередня інвентаризація проведена в іншому магазині",
-                ));
-            }
-        }
-        Ok(())
+        check_goods(ctx, &draft.tables.goods, itemised, errors)?;
+        check_previous(ctx, draft, store.as_ref(), errors)
     }
+}
+
+/// The rows of the goods: one per item, or one amount row for an amount-only store.
+fn check_goods(
+    ctx: &dyn PostingReads,
+    rows: &[<InventoryLine as FieldSet>::Draft],
+    itemised: bool,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let goods = InventoryTables::F.goods;
+    let f = InventoryLine::F;
+    if rows.is_empty() {
+        errors.push(FieldError::new(
+            goods.name(),
+            "Додайте хоча б один рядок товарів або заповніть інвентаризацію за залишками",
+        ));
+    }
+    if !itemised && rows.len() > 1 {
+        errors.push(FieldError::new(
+            goods.name(),
+            "Магазин без обліку за номенклатурою (НТТ): інвентаризація має один рядок із фактичною сумою",
+        ));
+    }
+    let mut seen: Vec<(Ref<Item>, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let (field, problem) = if itemised {
+            let item_path = path(goods, i, f.item);
+            check_listed_once(ctx, i, row.item, item_path, &mut seen, errors)?;
+            let problem = match row.qty_actual {
+                None => Some("не заповнено фактичну кількість"),
+                Some(qty) if qty.is_negative() => Some("фактична кількість не може бути від'ємною"),
+                Some(_) => None,
+            };
+            (f.qty_actual.name(), problem)
+        } else {
+            let problem = match row.sale_actual {
+                None => Some("не заповнено фактичну суму"),
+                Some(sale) if sale.is_negative() => Some("фактична сума не може бути від'ємною"),
+                Some(_) => None,
+            };
+            (f.sale_actual.name(), problem)
+        };
+        if let Some(problem) = problem {
+            errors.push(FieldError::new(
+                path(goods, i, field),
+                row_msg(GOODS_LABEL, i, problem),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The previous count is earlier and of the same store.
+fn check_previous(
+    ctx: &dyn PostingReads,
+    draft: &DocDraft<RetailInventory>,
+    store: Option<&Store>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let doc = &draft.doc;
+    let field = InventoryHeader::F.previous_inventory.name();
+    let Some(previous) = draft.header.previous_inventory else {
+        return Ok(());
+    };
+    let Some(previous) = ctx.document_opt(&previous.id())? else {
+        return Ok(());
+    };
+    if previous.date > doc.date || previous.id == doc.id {
+        errors.push(FieldError::new(
+            field,
+            "Попередня інвентаризація має бути раніше за цю",
+        ));
+    } else if store.is_some_and(|store| {
+        // saturate(input): `check_reads` reads a form, a card or a draft before it is saved; the
+        // generic check on save reports a malformed field
+        let previous = InventoryHeader::read_draft(&previous.header).value;
+        previous.store.store != Some(store.id)
+    }) {
+        errors.push(FieldError::new(
+            field,
+            "Попередня інвентаризація проведена в іншому магазині",
+        ));
+    }
+    Ok(())
 }
 
 /// Registers the document type.

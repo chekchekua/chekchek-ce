@@ -3,19 +3,25 @@
 //! the order, with the cause in the wording of the law, and the calculation of the compensation for
 //! unused vacation.
 
-use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format};
+use chrono::NaiveDate;
+use module_sdk_ledger::kernel::trace::Calc;
+use module_sdk_ledger::kernel::{Days, Exact};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::words;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
+use crate::domain::text::OrBlank;
 use crate::hr::documents::dismissal::{DismissalBasis, DismissalHeader};
+use crate::hr::model::catalogs::employee::Employee;
+use crate::hr::print::common::data_value;
 use crate::hr::queries::employment::{Timeline, doc_types};
 use crate::payroll::traced;
 use crate::payroll::{average_block, exact_daily};
 use crate::print::common::{
-    accountant_signatures, date_quoted, employee_of, expect_document, form_ref_489, head_signature,
-    hryvnias, org_block, person, source, terms_on,
+    accountant_signatures, date_quoted, division_name, employee_of, expect_document, form_ref_489,
+    head_signature, hryvnias, org_block, person, source, terms_on,
 };
 
 pub const DISMISSAL_ORDER: &str = "hr.dismissal_order";
@@ -35,6 +41,7 @@ struct DismissalOrderData {
     number: String,
     date: String,
     employee: Value,
+    division: String,
     dismissal_date: String,
     reason: String,
     compensation: String,
@@ -70,181 +77,29 @@ impl PrintForm for DismissalOrder {
         let org = ctx.organization(&doc.org, doc.date)?;
         let emp = employee_of(ctx, doc)?;
         let tl = Timeline::load(ctx, &doc.org, &emp)?;
+
         // A draft prints too: the fields are read one by one, only the date is required.
         let f = DismissalHeader::F;
         let date = doc.header.read_req(f.dismissal_date)?;
         let terms = terms_on(&tl, &emp, date);
-        let days = doc
-            .header
-            .read(f.unused_vacation_days)?
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            .map_or(0, kernel::Days::get);
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-        // was checked when posted)
-        let compensation = doc.header.read(f.compensation)?.unwrap_or_default();
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-        // was checked when posted)
-        let severance = doc.header.read(f.severance)?.unwrap_or_default();
-        let months = doc
-            .header
-            .read(f.severance_months)?
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            .unwrap_or_default()
-            .decimal()
-            .normalize();
-        // The compensation of unused vacation (ст. 83 КЗпП, ст. 24 Закону «Про відпустки») and the
-        // severance pay (ст. 44 КЗпП) are separate sections; the totals are of the whole document.
-        let compensation_calc = if days > 0 {
-            let pay = traced::field(ctx, doc, f.compensation.name())?;
-            let mut block = average_block(ctx, doc, &emp, &tl, date, &[pay])?;
-            // The unrounded daily average is used, so that the product gives the compensation
-            // («728,767123… × 5», not «728,77 × 5» = 3 643,85).
-            let daily = exact_daily(ctx, doc, &emp, date)?;
-            block["result"] = json!([[
-                format!(
-                    "Компенсація за {days} {} невикористаної відпустки: {} × {days}",
-                    calendar_days(days.unsigned_abs()),
-                    engine::format::amount_exact(daily)
-                ),
-                hryvnias(compensation)
-            ]]);
-            block
-        } else {
-            Value::Null
-        };
-        // п. 3 ст. 36 КЗпП: the severance in minimum wages of the dismissal date
-        let min_wages = doc.header.read(f.severance_min_wages)?;
-        let severance_calc = if let (true, Some(count), Some(min_wage)) = (
-            severance.is_positive(),
-            min_wages,
-            doc.header.read(f.min_wage)?,
-        ) {
-            data_value(&CalcSection {
-                text: String::new(),
-                base_period: String::new(),
-                months: Value::Null,
-                lines: json!([
-                    [
-                        format!(
-                            "Мінімальна заробітна плата на день звільнення, {}",
-                            format::date(date)
-                        ),
-                        hryvnias(min_wage)
-                    ],
-                    [
-                        format!("Вихідна допомога: {} × {}", format::amount(min_wage), count),
-                        hryvnias(severance)
-                    ],
-                ]),
-                norms: "ст. 44 КЗпП (п. 3 ст. 36 — у розмірі мінімальних заробітних плат)"
-                    .to_string(),
-            })
-        } else if severance.is_positive() {
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            let monthly = doc.header.read(f.avg_monthly)?.unwrap_or_default();
-            // The unrounded average monthly earnings are used, so that the product gives the
-            // severance.
-            // saturate: print: an absent or unreadable value prints as a blank cell of the form
-            // (the document was checked when posted)
-            let exact_monthly = exact_monthly(ctx, doc, &emp, date)?.unwrap_or(monthly.decimal());
-            let result = json!([
-                format!(
-                    "Вихідна допомога: {} × {}",
-                    engine::format::amount_exact(exact_monthly),
-                    format::decimal(months, 0, 2)
-                ),
-                hryvnias(severance)
-            ]);
-            match (
-                traced::field(ctx, doc, f.avg_monthly.name())?,
-                traced::field(ctx, doc, f.severance.name())?,
-            ) {
-                (Some(m), Some(sev)) => severance_block(ctx, doc, &m, &sev, result),
-                _ => data_value(&CalcSection {
-                    text: severance_explanation(ctx, doc)?,
-                    base_period: "".to_string(),
-                    months: Value::Null,
-                    lines: json!([
-                        [
-                            "Середній місячний заробіток (Порядок № 100, п. 2: два календарні місяці перед звільненням)",
-                            hryvnias(monthly)
-                        ],
-                        result,
-                    ]),
-                    norms: "".to_string(),
-                }),
-            }
-        } else {
-            Value::Null
-        };
-        let calc = if compensation_calc.is_null() && severance_calc.is_null() {
+        let pay = FinalPay::of(doc)?;
+
+        let compensation = pay.compensation_section(ctx, doc, &emp, &tl, date)?;
+        let severance = pay.severance_section(ctx, doc, &emp, date)?;
+        let calc = if compensation.is_null() && severance.is_null() {
             Value::Null
         } else {
-            let accrued: Amount = doc
-                .rows(crate::payroll::T_ACCRUALS)
-                .iter()
-                .map(|r| r.get_amount("amount"))
-                .sum::<Result<Amount>>()?;
             data_value(&CalcTotals {
-                compensation: compensation_calc,
-                severance: severance_calc,
-                totals: json!([
-                    ["Разом нараховано", hryvnias(accrued)],
-                    [
-                        "Утримано ПДФО",
-                        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                        // was checked when posted)
-                        hryvnias(doc.header.read(f.pdfo)?.unwrap_or_default())
-                    ],
-                    [
-                        "Утримано військовий збір",
-                        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                        // was checked when posted)
-                        hryvnias(doc.header.read(f.military_levy)?.unwrap_or_default())
-                    ],
-                    [
-                        "До виплати",
-                        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                        // was checked when posted)
-                        hryvnias(doc.header.read(f.to_pay)?.unwrap_or_default())
-                    ],
-                ]),
+                compensation,
+                severance,
+                totals: document_totals(doc)?,
                 signatures: accountant_signatures(&org),
             })
         };
-        // «Вихідна допомога ___ грн ___ коп.» of П-4: the amount the document accrued
-        let severance_text = if let (true, Some(count)) = (severance.is_positive(), min_wages) {
-            format!(
-                "{} ({} × мінімальна заробітна плата)",
-                hryvnias(severance),
-                count
-            )
-        } else if severance.is_positive() {
-            format!(
-                "{} ({} × середній місячний заробіток)",
-                hryvnias(severance),
-                format::decimal(months, 0, 2)
-            )
-        } else {
-            String::new()
-        };
-        let compensation_text = if days > 0 {
-            format!(
-                "за {days} {} невикористаної щорічної відпустки",
-                calendar_days(days.unsigned_abs())
-            )
-        } else {
-            "невикористаної щорічної відпустки немає".to_string()
-        };
         let (cause, basis) = dismissal_cause(
             doc.header.read(f.basis_code)?,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            &doc.header.read(f.reason)?.unwrap_or_default(),
-            &doc.comment,
+            &doc.header.read_or_default(f.reason)?,
+            &doc.header.read_or_default(f.basis_doc)?,
         );
         let data = data_value(&DismissalOrderData {
             frame: data::document_frame(ctx, doc, title),
@@ -253,10 +108,11 @@ impl PrintForm for DismissalOrder {
             number: doc.number.clone(),
             date: format::date(doc.date),
             employee: person(ctx, &emp, &terms)?,
+            division: division_name(ctx, &emp, &terms)?,
             dismissal_date: date_quoted(date),
             reason: cause,
-            compensation: compensation_text,
-            severance: severance_text,
+            compensation: pay.compensation_text(),
+            severance: pay.severance_text(),
             basis,
             head: head_signature(&org),
             calc,
@@ -269,6 +125,200 @@ impl PrintForm for DismissalOrder {
     }
 }
 
+/// The amounts of the order: the compensation of unused vacation (ст. 83 КЗпП, ст. 24 Закону «Про
+/// відпустки») and the severance pay (ст. 44 КЗпП) are separate sections of its calculation.
+struct FinalPay {
+    /// The days of unused vacation.
+    days: i64,
+    compensation: Amount,
+    severance: Amount,
+    /// The severance in average monthly earnings.
+    months: Exact,
+    /// The severance in minimum wages (п. 3 ст. 36 КЗпП).
+    min_wages: Option<i64>,
+}
+
+impl FinalPay {
+    fn of(doc: &Document) -> Result<Self> {
+        let (f, h) = (DismissalHeader::F, &doc.header);
+        Ok(FinalPay {
+            days: h
+                .read(f.unused_vacation_days)?
+                // saturate: an order without days of unused vacation prints a zero
+                .map_or(0, Days::get),
+            compensation: h.read_or_default(f.compensation)?,
+            severance: h.read_or_default(f.severance)?,
+            months: Exact::new(h.read_or_default(f.severance_months)?.decimal().normalize()),
+            min_wages: h.read(f.severance_min_wages)?,
+        })
+    }
+
+    fn compensation_section(
+        &self,
+        ctx: &PrintCtx<'_>,
+        doc: &Document,
+        emp: &Employee,
+        tl: &Timeline,
+        date: NaiveDate,
+    ) -> Result<Value> {
+        let days = self.days;
+        if days <= 0 {
+            return Ok(Value::Null);
+        }
+        let pay = traced::field(ctx, doc, DismissalHeader::F.compensation.name())?;
+        let mut block = average_block(ctx, doc, emp, tl, date, &[pay])?;
+        // The unrounded daily average is used, so that the product gives the compensation
+        // («728,767123… × 5», not «728,77 × 5» = 3 643,85).
+        let daily = exact_daily(ctx, doc, emp, date)?;
+        block["result"] = json!([[
+            format!(
+                "Компенсація за {days} {} невикористаної відпустки: {} × {days}",
+                calendar_days(days.unsigned_abs()),
+                module_sdk_ledger::format::amount_exact(daily)
+            ),
+            hryvnias(self.compensation)
+        ]]);
+        Ok(block)
+    }
+
+    fn severance_section(
+        &self,
+        ctx: &PrintCtx<'_>,
+        doc: &Document,
+        emp: &Employee,
+        date: NaiveDate,
+    ) -> Result<Value> {
+        if !self.severance.is_positive() {
+            return Ok(Value::Null);
+        }
+        let min_wage = doc.header.read(DismissalHeader::F.min_wage)?;
+        match (self.min_wages, min_wage) {
+            (Some(count), Some(min_wage)) => Ok(self.in_min_wages(count, min_wage, date)),
+            _ => self.in_average_months(ctx, doc, emp, date),
+        }
+    }
+
+    /// п. 3 ст. 36 КЗпП: the severance in minimum wages of the dismissal date.
+    fn in_min_wages(&self, count: i64, min_wage: Amount, date: NaiveDate) -> Value {
+        data_value(&CalcSection {
+            text: String::new(),
+            base_period: String::new(),
+            months: Value::Null,
+            lines: json!([
+                [
+                    format!(
+                        "Мінімальна заробітна плата на день звільнення, {}",
+                        format::date(date)
+                    ),
+                    hryvnias(min_wage)
+                ],
+                [
+                    format!("Вихідна допомога: {} × {}", format::amount(min_wage), count),
+                    hryvnias(self.severance)
+                ],
+            ]),
+            norms: "ст. 44 КЗпП (п. 3 ст. 36 — у розмірі мінімальних заробітних плат)".to_string(),
+        })
+    }
+
+    /// The severance in average monthly earnings, by the stored traces of the document; a document
+    /// without them is explained by the note of its accrual row.
+    fn in_average_months(
+        &self,
+        ctx: &PrintCtx<'_>,
+        doc: &Document,
+        emp: &Employee,
+        date: NaiveDate,
+    ) -> Result<Value> {
+        let f = DismissalHeader::F;
+        let monthly = doc.header.read_or_default(f.avg_monthly)?;
+
+        // The unrounded average monthly earnings are used, so that the product gives the severance;
+        // a document that no longer gives them shows its own rounded ones.
+        // saturate: without a stored explanation the average prints as the document keeps it
+        let exact = exact_monthly(ctx, doc, emp, date)?.unwrap_or(monthly.decimal());
+        let result = json!([
+            format!(
+                "Вихідна допомога: {} × {}",
+                module_sdk_ledger::format::amount_exact(exact),
+                format::decimal(self.months.decimal(), 0, 2)
+            ),
+            hryvnias(self.severance)
+        ]);
+        if let (Some(m), Some(sev)) = (
+            traced::field(ctx, doc, f.avg_monthly.name())?,
+            traced::field(ctx, doc, f.severance.name())?,
+        ) {
+            return Ok(severance_block(ctx, doc, &m, &sev, result));
+        }
+
+        Ok(data_value(&CalcSection {
+            text: severance_explanation(ctx, doc)?,
+            base_period: String::new(),
+            months: Value::Null,
+            lines: json!([
+                [
+                    "Середній місячний заробіток (Порядок № 100, п. 2: два календарні місяці перед звільненням)",
+                    hryvnias(monthly)
+                ],
+                result,
+            ]),
+            norms: String::new(),
+        }))
+    }
+
+    /// «Вихідна допомога ___ грн ___ коп.» of П-4: the amount the document accrued.
+    fn severance_text(&self) -> String {
+        if !self.severance.is_positive() {
+            return String::new();
+        }
+        let amount = hryvnias(self.severance);
+        match self.min_wages {
+            Some(count) => format!("{amount} ({count} × мінімальна заробітна плата)"),
+            None => format!(
+                "{amount} ({} × середній місячний заробіток)",
+                format::decimal(self.months.decimal(), 0, 2)
+            ),
+        }
+    }
+
+    fn compensation_text(&self) -> String {
+        if self.days <= 0 {
+            return "невикористаної щорічної відпустки немає".to_string();
+        }
+        format!(
+            "за {} {} невикористаної щорічної відпустки",
+            self.days,
+            calendar_days(self.days.unsigned_abs())
+        )
+    }
+}
+
+/// The totals of the whole document: accrued, withheld and to pay.
+fn document_totals(doc: &Document) -> Result<Value> {
+    let f = DismissalHeader::F;
+    let accrued: Amount = doc
+        .rows(crate::payroll::T_ACCRUALS)
+        .iter()
+        .map(|r| r.get_amount("amount"))
+        .sum::<Result<Amount>>()?;
+    let withheld = |field| doc.header.read_or_default(field).map(hryvnias);
+    let mut lines = Vec::new();
+    if let Some(month) = doc.header.read(f.month_pay)? {
+        lines.push(json!([
+            "Зарплата за дні місяця звільнення",
+            hryvnias(month)
+        ]));
+    }
+    lines.extend([
+        json!(["Разом нараховано", hryvnias(accrued)]),
+        json!(["Утримано ПДФО", withheld(f.pdfo)?]),
+        json!(["Утримано військовий збір", withheld(f.military_levy)?]),
+        json!(["До виплати", withheld(f.to_pay)?]),
+    ]);
+    Ok(Value::Array(lines))
+}
+
 /// The unrounded average monthly earnings for the severance pay, from the stored trace of
 /// `severance` of the printed version (its nested `monthly`), else of `avgMonthly`. A version
 /// without them is computed again if the result still gives the document's average monthly earnings
@@ -276,8 +326,8 @@ impl PrintForm for DismissalOrder {
 fn exact_monthly(
     ctx: &PrintCtx<'_>,
     doc: &Document,
-    emp: &crate::hr::model::catalogs::employee::Employee,
-    date: chrono::NaiveDate,
+    emp: &Employee,
+    date: NaiveDate,
 ) -> Result<Option<Decimal>> {
     let f = DismissalHeader::F;
     if let Some(sev) = traced::field(ctx, doc, f.severance.name())?
@@ -298,7 +348,7 @@ fn exact_monthly(
         i.order_100_other(reads, date)
             .map(|(avg, monthly)| (avg.preliminary(), monthly))
     })?;
-    let exact = avg.monthly_t(&mut kernel::trace::Calc::off()).decimal();
+    let exact = avg.monthly_t(&mut Calc::off()).decimal();
     let stored = doc.header.read(f.avg_monthly)?;
     Ok((stored == Some(monthly) && Amount::new(exact) == monthly).then_some(exact))
 }
@@ -320,14 +370,16 @@ struct CalcSection {
 fn severance_block(
     ctx: &PrintCtx<'_>,
     doc: &Document,
-    monthly: &kernel::trace::Trace,
-    severance: &kernel::trace::Trace,
+    monthly: &module_sdk_ledger::kernel::trace::Trace,
+    severance: &module_sdk_ledger::kernel::trace::Trace,
     result: Value,
 ) -> Value {
     let app = ctx.app();
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document
-    // was checked when posted)
-    let shown = format::amount(Amount::new(monthly.result().decimal().unwrap_or_default()));
+    let shown = monthly
+        .result()
+        .decimal()
+        .map(|d| format::amount(Amount::new(d)))
+        .or_blank();
     let mut norms = vec![monthly, severance];
     let (base, months, mut lines, text) = match monthly.child("average") {
         Some(avg) => {
@@ -339,8 +391,7 @@ fn severance_block(
             };
             (
                 traced::base_period(avg),
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                // was checked when posted)
+                // saturate: an average calculated from the salary has no table of months
                 traced::months_table(app, avg).unwrap_or(Value::Null),
                 lines,
                 traced::reasons_note(app, avg),
@@ -366,7 +417,7 @@ fn severance_block(
 }
 
 fn calendar_days(n: u64) -> &'static str {
-    print::words::plural(
+    words::plural(
         n,
         ["календарний день", "календарні дні", "календарних днів"],
     )
@@ -394,18 +445,22 @@ fn severance_explanation(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
 /// «Причина та підстава звільнення» of П-4: for a ground from the list, the wording of the law with
 /// the article (the same text as Д5 графа 17); otherwise the free text of the order. For a listed
 /// ground the free text names the basis document (заява, службова записка) and goes into «Підстава»
-/// together with the comment.
-fn dismissal_cause(code: Option<DismissalBasis>, reason: &str, comment: &str) -> (String, String) {
+/// together with «Документ-підстава».
+fn dismissal_cause(
+    code: Option<DismissalBasis>,
+    reason: &str,
+    basis_doc: &str,
+) -> (String, String) {
     let reason = reason.trim();
-    let comment = comment.trim();
+    let basis_doc = basis_doc.trim();
     let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
         (true, _) => b.to_string(),
         (_, true) => a.to_string(),
         _ => format!("{a}; {b}"),
     };
     match code.and_then(crate::payroll::termination_text) {
-        Some(t) => (capitalize(t), join(reason, comment)),
-        None => (reason.to_string(), comment.to_string()),
+        Some(t) => (capitalize(t), join(reason, basis_doc)),
+        None => (reason.to_string(), basis_doc.to_string()),
     }
 }
 

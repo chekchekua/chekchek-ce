@@ -4,9 +4,9 @@
 //! «Створити…» (Ins) menu of «Банк і каса», because the five actions of that page belong to the
 //! cash module. The places of the documents in the menu are registered with the types.
 
-use engine::app::Menu;
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Visibility};
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Visibility};
 
 use crate::documents::dividends_accrual::DividendsAccrual;
 

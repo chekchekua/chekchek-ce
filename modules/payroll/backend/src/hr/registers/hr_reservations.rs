@@ -3,9 +3,9 @@
 //! працівника» records its state from its date, and `hr::queries::military` reads the last one.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::Employee;
-use engine::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
 
 use crate::hr::documents::reservation::{RESERVATION_STATUSES, RESERVATIONS_REGISTER};
 use crate::hr::model::catalogs::critical_decision::CriticalDecision;

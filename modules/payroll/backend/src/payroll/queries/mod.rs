@@ -1,4 +1,9 @@
 pub mod diia;
 pub mod employees;
+pub mod labor_costs;
 pub mod pay_terms;
 pub mod payslip;
+pub mod piece_costs;
+pub(crate) mod wage_places;
+pub mod wages_beyond_basic;
+pub(crate) mod withheld_tax;

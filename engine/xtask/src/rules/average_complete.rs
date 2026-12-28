@@ -5,9 +5,13 @@
 //! outside `mod-payroll/src/payroll/calc/average/` is a violation if it names the struct `Average`,
 //! calls `daily_exact` or reads `.missing` of an average, and never names `Complete`.
 //!
+//! A document pays by a preliminary average too and warns of its gaps. It gets another type for
+//! that, `PaidAverage`, which only `AverageResult::preliminary` makes, so such a figure is never
+//! taken for a complete one.
+//!
 //! `InventoryMethod::Average` and the like (a variant after `::`) are other names.
 
-use super::{Gate, Pending, Rule, Violation, Z4, ident, is_path_sep};
+use super::{Gate, Rule, Violation, ident, is_path_sep};
 use crate::workspace::Input;
 
 pub const RULE: Rule = Rule {
@@ -17,10 +21,8 @@ pub const RULE: Rule = Rule {
             .missing of an average in a file that never names Complete — the average is read as \
             AverageResult::Complete.",
     run,
-    gate: Gate::AllBut(PENDING),
+    gate: Gate::Everywhere,
 };
-
-const PENDING: &[Pending] = &[Pending::zone("modules/payroll/backend/", Z4)];
 
 const OWNER: &str = "modules/payroll/backend/src/payroll/calc/average/";
 

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import '../../../core/api/assisted_edits.dart';
 import '../../../core/diagnostics/client_diagnostics.dart';
 import '../../../core/diagnostics/page_context_state.dart';
 import '../../../core/json.dart';
@@ -15,6 +16,7 @@ import '../../../core/modules/active_modules.dart';
 import '../../../core/prepared_forms.dart';
 import '../../../core/providers.dart';
 import '../../../core/reload_on_changes.dart';
+import '../../../core/row_shift.dart';
 import '../../../core/rpc/rpc_exception.dart';
 import '../../../core/screen_edits.dart';
 import '../../../core/session.dart';
@@ -22,8 +24,10 @@ import '../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../core/ui/actions/action_host/action_host.dart';
 import '../../../core/ui/actions/app_action.dart';
 import '../../../core/ui/actions/app_commands.dart';
+import '../../../core/ui/assisted_note/assisted_note.dart';
 import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/ds/ds.dart';
+import '../../../core/ui/editor_pause.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../../../core/ui/fields/field_editor/field_editor.dart';
 import '../../../core/ui/form_builder/form_builder.dart';
@@ -38,11 +42,12 @@ import '../../../core/validation/error_stops.dart';
 import '../../../core/validation/form_validation.dart';
 import '../../../core/validation/validation_errors.dart';
 import '../../../shell/place_actions/place_actions.dart';
-import '../../../shell/routes.dart';
+import '../../../shell/screen_context.dart' show ScreenObject;
+import '../../../core/routes.dart';
 import '../../attachments/attachments_panel/attachments_panel.dart';
 import '../../history/history_api.dart';
-import '../../print/print_actions.dart';
-import '../../print/print_button.dart';
+import '../../../core/print/print_actions.dart';
+import '../../../core/print/print_button.dart';
 import '../../users/others_changes.dart';
 import '../../users/presence.dart';
 import '../catalog_extensions.dart';
@@ -52,9 +57,10 @@ import 'catalog_item_actions.dart';
 import 'catalog_item_data.dart';
 import 'catalog_item_leave.dart';
 import 'catalog_item_page.dart';
+import 'catalog_screen_edits.dart';
 import 'catalog_tables.dart';
-import 'object_entries_panel.dart';
-import '../../documents/table_section_grid.dart';
+import '../../../core/ui/catalog_panels/object_entries_panel.dart';
+import '../../documents/table_section_grid/table_section_grid.dart';
 
 part 'catalog_item_view.dart';
 
@@ -199,6 +205,16 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
   /// → name), because the server names a block as a whole (`<field>$`).
   final _blockNames = <String, String>{};
 
+  /// The types the card's blocks show ([_cardBlocks]).
+  AnalyticsBlocks _blocks = AnalyticsBlocks.none;
+
+  /// The chart of accounts for a card with a field that reads it (a cost
+  /// address shows the analytics its account keeps); empty for any other card.
+  /// Loaded with the card ([_load]).
+  Map<String, AccountMeta> get _accounts => meta.fields.any((f) => f.readsChart)
+      ? (ref.read(accountsProvider).value ?? const {})
+      : const {};
+
   /// The server has no `choice.links.calculate` (older version): stop asking.
   bool _linksUnsupported = false;
 
@@ -208,6 +224,10 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
   /// Fields the server filled from the conditions of the field the item is
   /// created for: the quick card shows them.
   Set<String> _prefilled = const {};
+
+  /// The states a card created from a field of another form opened with
+  /// ([FieldStates.offeredWithin]); empty for any other card.
+  FieldStates _openedFromField = FieldStates.empty;
 
   /// The card's own scope, below its keys (Ctrl+S, Ctrl+Enter, Esc).
   final _scope = FocusScopeNode(debugLabel: 'catalog-item');
@@ -220,14 +240,37 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
   late final _tableSource = CatalogTableSource(
     meta: meta,
     item: () => _item!,
-    update: (next, {changed}) {
+    update: (next, {changed, shift}) {
       _editSeq++;
+      if (shift != null) _shiftRows(shift);
       _update(next);
-      if (changed != null) unawaited(_applyLinksAt(changed));
+      if (changed != null) {
+        unawaited(_applyLinksAt(changed));
+      } else if (shift != null && _unlinked.isNotEmpty) {
+        // The answer on its way is to the rows before this edit.
+        unawaited(_applyLinks());
+      }
     },
     errors: () => _errors.byKey(),
     choice: () => _choiceFor(''),
   );
+
+  /// Whether the user opened the empty table parts the card folds
+  /// ([CatalogExtension.foldedWhenEmpty]) or the item came with rows: they stay
+  /// open, also when the last row is removed.
+  bool _tablesOpened = false;
+
+  /// Whether the card shows [tables] as their tabs only: each one is of the
+  /// kind few items fill, and none has a row.
+  bool _tablesFolded(CatalogItem item, List<TableMeta> tables) {
+    if (_tablesOpened) return false;
+    final foldable = _extension.foldedWhenEmpty;
+    return tables.every(
+      (t) =>
+          foldable.contains(t.name) &&
+          catalogTableRows(item.data, t.name).isEmpty,
+    );
+  }
 
   /// The «Таблиця / Картки» layout of each table part, kept on the device as in
   /// document forms: the part's grid shows it, and a phone's body
@@ -244,6 +287,11 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
         choice.addListener(_onLayoutChosen);
         return choice;
       });
+
+  /// The user opened the folded table parts ([_tablesFolded]).
+  void _openTables() {
+    if (mounted) setState(() => _tablesOpened = true);
+  }
 
   /// Another layout or another table part shown: the body follows.
   void _onLayoutChosen() {
@@ -307,8 +355,149 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
         'deletionMark': item.deletionMark,
         'unsavedChanges': dirty,
       },
+      applyEdits: _applyScreenEdits,
+      notEditable: whyCatalogNotEditable(item),
       focusField: _focusScreenField,
     );
+  }
+
+  /// The paths a module put into the card since it was last saved or opened
+  /// (`edrpou`, `bankAccounts[0].iban`): the card marks them.
+  Set<String> _assistedPaths = const {};
+
+  /// The card before the last change of a module; `null` if there is none to
+  /// undo.
+  _AssistedUndo? _assistedUndo;
+
+  /// Whether «Повернути, як було» is offered: only while the last change of a
+  /// module is the last edit of the card.
+  bool get _canUndoAssisted =>
+      _item != null && identical(_assistedUndo?.after, _item);
+
+  void _forgetAssisted() {
+    _assistedPaths = const {};
+    _assistedUndo = null;
+  }
+
+  /// The rows of a table part have new numbers: the marks of a module's values,
+  /// the errors of the last save and the changes the server has not answered
+  /// follow them.
+  void _shiftRows(RowShift shift) {
+    _errors = _errors.following(shift);
+    _assistedPaths = shift.follow(_assistedPaths).toSet();
+    final pending = shift.follow(_unlinked);
+    _unlinked
+      ..clear()
+      ..addAll(pending);
+  }
+
+  /// «Повернути, як було» (Ctrl+Z): the card exactly as it was before the last
+  /// change of a module.
+  void _undoAssisted() {
+    final undo = _assistedUndo;
+    if (undo == null ||
+        !_canUndoAssisted ||
+        (_host.currentState?.busy ?? false)) {
+      return;
+    }
+    _editSeq++;
+    setState(() {
+      _item = undo.before;
+      _assistedPaths = undo.marks;
+      _assistedUndo = null;
+      markDirty(undo.dirty);
+    });
+  }
+
+  /// The text fields typed into and not left yet: such a field holds its text
+  /// and puts it into the card when left.
+  final _typing = <String>{};
+
+  /// The paths of the values being typed now, including a search typed into a
+  /// reference field and the cell that a grid is editing.
+  Set<String> _typingNow() => {
+    ..._typing,
+    ...?_form.currentState?.typingFields,
+    ...?_tablesKey.currentState?.editingPaths,
+  };
+
+  /// Whether a value of [edited] is being typed, or a cell of a table part that
+  /// loses a row (its text would land in another row).
+  bool _typedOver(EditedCatalogItem edited) => _typingNow().any(
+    (p) =>
+        edited.paths.contains(p) ||
+        edited.removed.any((r) => p.startsWith('${r.table}[')),
+  );
+
+  /// Puts a module's changes into this card as if typed
+  /// (`ScreenContextReader.applyEdits`): all or nothing, without saving.
+  Future<ScreenEditResult> _applyScreenEdits(ScreenEdits edits) async {
+    final item = _item;
+    ScreenEditResult changed(String why) =>
+        ScreenEditResult.whole(ScreenEditCode.changed, why);
+    if (item == null || !mounted) {
+      return ScreenEditResult.whole(
+        ScreenEditCode.otherForm,
+        'Картка ще відкривається — запитайте ще раз',
+      );
+    }
+    bool busy() => _host.currentState?.busy ?? false;
+    if (busy()) return changed('Картка саме записується — запитайте ще раз');
+    String? stamp() => switch (mounted ? pageContext : null) {
+      final page? => ScreenObject.ofPage(page)?.stamp,
+      null => null,
+    };
+    final seq = _editSeq;
+    final before = stamp();
+    final (:edited, :refused) = await catalogItemWithEdits(
+      ref.read(apiProvider),
+      meta,
+      item,
+      edits,
+      choiceOf: (item, field) => _choiceOf(item, field),
+      opened: _openedFromField,
+    );
+    if (edited == null) return refused!;
+    final count = edited.paths.length;
+    if (count == 0 && edited.removed.isEmpty) {
+      return const ScreenEditResult.applied([], message: 'Змін немає');
+    }
+    // The card must not have changed meanwhile: nothing is written over what
+    // the user typed, a save or a new version.
+    if (!mounted || _editSeq != seq || busy() || stamp() != before) {
+      return changed('Картка змінилася — запитайте ще раз');
+    }
+    if (_typedOver(edited)) {
+      return changed(
+        'У картці ще набирають значення — завершіть набір і запитайте ще раз',
+      );
+    }
+    _editSeq++;
+    setState(() {
+      _assistedUndo = (
+        before: item,
+        after: edited.item,
+        dirty: dirty,
+        marks: _assistedPaths,
+        count: count,
+        removed: edited.removed.length,
+        by: edits.by,
+      );
+      _assistedPaths = {
+        ...marksAfterRemovals(_assistedPaths, edited.removed),
+        ...edited.paths,
+        ...edited.followed,
+      };
+      _item = edited.item;
+      markDirty(true);
+    });
+    if (edited.notices.isNotEmpty) {
+      showInfoSnack(context, edited.notices.map((n) => n.message).join('\n'));
+    }
+    return ScreenEditResult.applied([
+      ...edited.paths,
+      for (final r in edited.removed) '${r.table}[${r.row}]',
+    ], message: assistedText(edits.by, count, removed: edited.removed.length));
   }
 
   /// The keyboard into the field at [path] (`data.edrpou`, `name`,
@@ -322,7 +511,7 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
       path,
       form: ValidationForm.catalogItem,
     );
-    final led = switch (ErrorStops.stopOf(place, FormOrder.ofCatalog(meta))) {
+    final led = switch (ErrorStops.stopOf(place, _fieldOrder)) {
       FieldStop(:final field) => _form.currentState?.showError(field),
       CellStop(:final table, :final row, :final column)
           when (place.column == null || column != null) &&
@@ -381,8 +570,15 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
 
   Future<void> _load() async {
     _tablesKey.currentState?.cancelPendingEdits();
-    setState(() => _loadError = null);
+    _typing.clear();
+    _forgetUnlinked();
+    setState(() {
+      _loadError = null;
+      _forgetAssisted();
+    });
     try {
+      if (meta.fields.any((f) => f.readsChart)) await loadChart(ref);
+      if (!mounted) return;
       final item = await loadCatalogItem(
         ref,
         meta,
@@ -411,6 +607,11 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
       final typed = (widget.initialName ?? '').trim().isNotEmpty;
       setState(() {
         _item = shown;
+        _tablesOpened =
+            _tablesOpened ||
+            meta.tables.any(
+              (t) => catalogTableRows(shown.data, t.name).isNotEmpty,
+            );
         _parentRepr = parentRepr;
         // A new card that starts with a typed or passed name already holds the
         // user's text, so Esc and «Скасувати» ask before discarding it (for a
@@ -423,6 +624,9 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
                   (item.name.trim().isNotEmpty ||
                       (meta.nameComputed && typed))),
         );
+        _openedFromField = widget.choice != null && item.isNew
+            ? item.fieldStates
+            : FieldStates.empty;
         _prefilled = widget.embedded && item.isNew
             ? prefilledFields(meta, item)
             : const {};
@@ -451,6 +655,34 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     }
   }
 
+  /// Shows [answer], the item the server wrote or read again after a call that
+  /// took the item [sent]. What the user typed meanwhile stays as a change of
+  /// it.
+  void _show(CatalogItem answer, {required CatalogItem sent}) {
+    JsonMap values(CatalogItem item) => {
+      ...item.data,
+      ':code': item.code,
+      ':name': item.name,
+      ':parent': item.parent,
+    };
+    final (values: next, :typed) = typedSince(
+      values(answer),
+      sent: values(sent),
+      now: values(_item!),
+    );
+    setState(() {
+      _item = typed.isEmpty
+          ? answer
+          : answer.copyWith(
+              code: '${next.remove(':code') ?? ''}',
+              name: '${next.remove(':name') ?? ''}',
+              parent: () => next.remove(':parent') as String?,
+              data: next,
+            );
+      markDirty(typed.isNotEmpty);
+    });
+  }
+
   void _update(CatalogItem item) {
     setState(() {
       _item = item;
@@ -465,6 +697,7 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     String? repr,
     bool commit = true,
   }) {
+    commit ? _typing.remove(name) : _typing.add(name);
     final item = _item!;
     switch (name) {
       case 'code':
@@ -484,8 +717,15 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
       default:
         // For a field of a type in the card's «Аналітика» block, the value goes
         // into the block.
-        if (AnalyticsBlocks.assign(item.data, meta.fields, name, value)
+        if (AnalyticsBlocks.assign(
+              item.data,
+              meta.fields,
+              name,
+              value,
+              accounts: _accounts,
+            )
             case final edit?) {
+          final before = item.data[edit.field];
           final data = deepCopyMap(item.data);
           data[edit.field] = edit.value;
           if (value is String && value.isNotEmpty) {
@@ -502,6 +742,12 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
               warnings: item.warningsWithout(edit.field),
             ),
           );
+          // The server derives the item of expenses from the new account.
+          if (commit) {
+            unawaited(
+              _applyLinksAt(edit.field, previous: {edit.field: ?before}),
+            );
+          }
           return;
         }
         final f = meta.fields.firstWhere((f) => f.name == name);
@@ -556,8 +802,9 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     return own == null || own.isEmpty ? active : own;
   }
 
-  ChoiceRequest _choiceFor(String field) {
-    final item = _item!;
+  ChoiceRequest _choiceFor(String field) => _choiceOf(_item!, field);
+
+  ChoiceRequest _choiceOf(CatalogItem item, String field) {
     return (
       form: ChoiceForm.catalog(meta.code),
       field: field,
@@ -581,12 +828,42 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
   /// also brings the read-only fields that the save computes («Рахунок зносу»
   /// of a fixed asset, «МФО банку»); a stored item sends its `id`, so its own
   /// `fill` reads it.
-  Future<void> _applyLinksAt(String path, {JsonMap previous = const {}}) async {
+  Future<void> _applyLinksAt(String path, {JsonMap previous = const {}}) {
+    _unlinked.add(path);
+    for (final MapEntry(:key, :value) in previous.entries) {
+      // Of two changes in a row, the value before the first one.
+      _beforeLinks.putIfAbsent(key, () => value);
+    }
+    return _applyLinks();
+  }
+
+  /// The paths changed by the user whose links are not applied yet, in the
+  /// order of the edits, and the values of the fields before the change. An
+  /// answer that a newer edit overtook is discarded, so its paths go with the
+  /// next request.
+  final _unlinked = <String>{};
+  final _beforeLinks = <String, Object?>{};
+
+  void _linked(Iterable<String> paths) {
+    _unlinked.removeAll(paths.toSet());
+    paths.forEach(_beforeLinks.remove);
+  }
+
+  /// Another card, or the one just saved: its values are not changed silently.
+  void _forgetUnlinked() => _linked(_unlinked.toList());
+
+  /// Requests the links of the [_unlinked] paths.
+  Future<void> _applyLinks() async {
     final item = _item;
-    if (item == null || item.isGroup || _linksUnsupported) return;
+    final changed = _unlinked.toList();
+    if (item == null || item.isGroup || _linksUnsupported) {
+      _linked(changed);
+      return;
+    }
+    if (changed.isEmpty) return;
     final seq = _editSeq;
     final ChoiceLinks links;
-    final choice = _choiceFor(path);
+    final choice = _choiceFor('');
     try {
       links = await ref
           .read(apiProvider)
@@ -600,42 +877,23 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
               values: {...item.data, 'code': item.code, 'name': item.name},
               row: choice.row,
             ),
-            [path],
-            previous: previous,
+            changed,
+            previous: Map.of(_beforeLinks),
             id: item.id,
           );
-    } on RpcException catch (e) {
-      if (e.code == RpcErrorCode.methodNotFound) _linksUnsupported = true;
-      return;
-    } on Object {
+    } on Object catch (e) {
       // Links are a convenience: saving checks the conditions again.
+      if (e is RpcException && e.code == RpcErrorCode.methodNotFound) {
+        _linksUnsupported = true;
+      }
+      if (seq == _editSeq) _linked(changed);
       return;
     }
-    if (!mounted || seq != _editSeq || links.isEmpty) return;
-    final current = _item!;
-    final standard = {
-      for (final c in links.changes)
-        if (c.path == 'code' || c.path == 'name') c.path: c.value,
-    };
-    final data = applyChoiceChanges(current.data, [
-      for (final c in links.changes)
-        if (!standard.containsKey(c.path)) c,
-    ]);
+    if (!mounted || seq != _editSeq) return;
+    _linked(changed);
+    if (links.isEmpty) return;
     if (links.changes.isNotEmpty || !links.fieldStates.isEmpty) {
-      _update(
-        current.copyWith(
-          data: data,
-          // Applies the states the links set for the new values (an employee's
-          // name is read-only while an individual is chosen).
-          fieldStates: current.fieldStates.withStates(links.fieldStates),
-          code: standard.containsKey('code')
-              ? standard['code']?.toString() ?? ''
-              : null,
-          name: standard.containsKey('name')
-              ? standard['name']?.toString() ?? ''
-              : null,
-        ),
-      );
+      _update(catalogItemWithLinks(_item!, links, opened: _openedFromField));
     }
     if (links.notices.isNotEmpty) {
       showInfoSnack(context, links.notices.map((n) => n.message).join('\n'));
@@ -667,9 +925,21 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     _stepError(forward: true);
   }
 
+  /// The fields of the card as it shows them, first to last: an error of the
+  /// server about the division of a cost address leads to its field.
+  FormOrder get _fieldOrder => FormOrder.ofCatalog(
+    meta,
+    blocks: _blocks,
+    data: _item?.data ?? const {},
+    accounts: _accounts,
+  );
+
   /// The error locations of the banner shown now ([ErrorStops]).
-  ErrorStops get _errorStops =>
-      ErrorStops.of(_errors, FormOrder.ofCatalog(meta));
+  ErrorStops get _errorStops => ErrorStops.of(
+    _errors,
+    _fieldOrder,
+    tablesFirst: !DsBreakpoint.isPhone(MediaQuery.sizeOf(context).width),
+  );
 
   /// Goes to the first error after a failed save, and on «Наступна помилка»
   /// (F8, the banner's button) or «Попередня помилка» (Shift+F8) to the next or
@@ -710,10 +980,37 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
 
   /// Where focus is in the card now: a form field, or `null` if elsewhere (a
   /// table part keeps its own focus; a button).
-  FormFocusPlace? _focusPlace() => switch (_form.currentState?.focusedField) {
-    final String name => FormFocusPlace.field(name),
-    null => null,
-  };
+  FormFocusPlace? _focusPlace() {
+    if (_form.currentState?.focusedField case final name?) {
+      return FormFocusPlace.field(name);
+    }
+    return switch (_tablesKey.currentState?.focusedCell) {
+      (final table, final row, final column) => FormFocusPlace.cell(
+        table,
+        row,
+        column,
+      ),
+      null => null,
+    };
+  }
+
+  /// The card at the address of its first save starts in the cell it was left
+  /// in ([CatalogItemForm.focus]; a field is taken by its autofocus).
+  bool _cellTaken = false;
+
+  void _takeCell() {
+    final place = widget.focus;
+    if (_cellTaken || place?.table == null) return;
+    _cellTaken = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _tablesKey.currentState?.focusError(
+        place!.table!,
+        row: place.row,
+        column: place.field,
+      );
+    });
+  }
 
   /// Puts the keyboard back to [place] after a save ([_focusPlace] before
   /// it): the save commits the field being edited by taking its focus.
@@ -732,7 +1029,11 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     // A cell being edited in a table part is first written into the item; an
     // invalid one stops the save and leaves the cell open.
     if (!(_tablesKey.currentState?.commitPendingEdits() ?? true)) return false;
-    // Commits the text field being edited. The card's own scope is not
+    // What is typed in the field with the keyboard goes into the item now: the
+    // loss of the focus below reaches the field only after this method has read
+    // the item. Text that cannot be a value stops the save.
+    if (!EditorPause.commitTyping()) return false;
+    // The field is left, as after any save. The card's own scope is not
     // unfocused, because that would move focus above its keys; nor is a table
     // grid, which keeps its cursor; nor are the buttons, which commit nothing
     // and give focus back to their button when the save ends (otherwise,
@@ -764,11 +1065,10 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     try {
       final saved = await ref.read(apiProvider).catalogSave(meta.code, item);
       if (!mounted) return true;
-      setState(() {
-        _item = saved;
-        _saved = saved;
-        markDirty(false);
-      });
+      _show(saved, sent: item);
+      _saved = saved;
+      if (!dirty) _forgetUnlinked();
+      setState(_forgetAssisted);
       _prepared?.report(PreparedFormSaved(body: saved.toJson(), id: saved.id));
       _extension.afterSave(_contextOf(saved));
       // A save warning (the check digit of a code) is part of the outcome and
@@ -784,7 +1084,10 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
           tone: StatusTone.warning,
         );
       }
+      // A new page would lose what was typed during the save: the next save
+      // gives the item its address.
       if (reopenCreated &&
+          !dirty &&
           !widget.embedded &&
           widget.id == null &&
           saved.id != null) {
@@ -877,7 +1180,7 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     final updated = await ref
         .read(apiProvider)
         .catalogMarkDeleted(meta.code, id, !item.deletionMark);
-    if (mounted) setState(() => _item = updated);
+    if (mounted) _show(updated, sent: item);
     return null;
   }
 
@@ -898,7 +1201,7 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     });
     if (!mounted) return null;
     final updated = await ref.read(apiProvider).catalogGet(meta.code, id);
-    if (mounted) setState(() => _item = updated);
+    if (mounted) _show(updated, sent: item);
     return null;
   }
 
@@ -1066,3 +1369,15 @@ class _CatalogItemFormState extends ConsumerState<CatalogItemForm>
     _update(_item!.copyWith(parent: () => id));
   }
 }
+
+/// The state of a card before the last change of a module, and the item that
+/// change made ([after]): another edit replaces it.
+typedef _AssistedUndo = ({
+  CatalogItem before,
+  CatalogItem after,
+  bool dirty,
+  Set<String> marks,
+  int count,
+  int removed,
+  String? by,
+});

@@ -66,6 +66,7 @@ pub const TREASURY_SET: ReferenceSetDef = ReferenceSetDef {
     target: SetTarget::Table,
     rows: RowType::of::<TreasuryRow>(),
     check: Some(check_accounts),
+    for_demo: true,
 };
 
 /// The rows of the set in a database.
@@ -256,6 +257,29 @@ pub fn is_kyiv_payee(accounts: &[TreasuryAccount], payee_code: &str, iban: &str)
     accounts
         .iter()
         .any(|a| (!code.is_empty() && a.payee_code == code) || (!iban.is_empty() && a.iban == iban))
+}
+
+/// Whether the organization `org` may owe the tax with the code `tax`, by its kind, system and VAT
+/// on the card. Only the taxes of [`is_kyiv_payee`] accounts that some payers never owe are judged:
+/// the ВЗ of another system or kind of payer (пп. 1.1, 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ) and
+/// the VAT of a non-payer; any other tax it may owe.
+pub fn may_owe(org: &crate::catalog::CatalogItem, tax: &str) -> crate::error::Result<bool> {
+    use crate::accounting::catalogs::{OrgKind, OrgTaxSystem, OrganizationData};
+    use crate::typed::TypedRow;
+    let f = OrganizationData::F;
+    // A card without the system is on the general one, without the mark no VAT payer.
+    let general = match org.data.read(f.tax_system)? {
+        Some(system) => system == OrgTaxSystem::General,
+        None => true,
+    };
+    let kind = OrgKind::of(org)?;
+    Ok(match tax {
+        "vat" => org.data.read(f.vat_payer)? == Some(true),
+        "military_levy_fop" => kind == OrgKind::Fop && !general,
+        "military_levy_fop_general" => kind == OrgKind::Fop && general,
+        "military_levy_legal" => kind == OrgKind::Legal && !general,
+        _ => true,
+    })
 }
 
 /// The КАТОТТГ code of the organization `org` (its card field «Код за КАТОТТГ», else the code from

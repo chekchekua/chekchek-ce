@@ -42,7 +42,9 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
+mod ports;
 mod print;
 pub mod queries;
 pub mod regforms;
@@ -54,7 +56,9 @@ mod sections;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `fop` module.
 pub struct FopModule;
@@ -64,23 +68,29 @@ impl Module for FopModule {
     /// (`api.guide`). It adds the single tax payer's part to the core's «Податковий статус»
     /// ([`extensions::tax_status`]) and reads the core register `cash`, the ledger and the core
     /// catalogs.
-    fn manifest(&self) -> engine::Manifest {
-        use engine::Visibility;
-        engine::Manifest::new(model::MODULE, "ФОП і єдиний податок")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        use module_sdk_ledger::Visibility;
+        module_sdk_ledger::Manifest::new(model::MODULE, "ФОП і єдиний податок")
             .version(env!("CARGO_PKG_VERSION"))
-            .unprinted("fop.income_entry", model::UNPRINTED)
-            .unprinted("fop.opening", model::UNPRINTED)
-            .unprinted("fop.tax_holiday", model::UNPRINTED)
-            .unprinted("fop.esv_base", model::UNPRINTED)
+            .unprinted(
+                "fop.income_entry",
+                module_sdk_ledger::NoPrintForm::NotPrimary,
+            )
+            .unprinted("fop.opening", module_sdk_ledger::NoPrintForm::Setup)
+            .unprinted(
+                "fop.tax_holiday",
+                module_sdk_ledger::NoPrintForm::NotPrimary,
+            )
+            .unprinted("fop.esv_base", module_sdk_ledger::NoPrintForm::Setup)
             .summary("Єдиний податок, книга доходів, декларація")
             // A ФОП or a payer of the single tax (a ТОВ of the 3rd group too): the groups of
             // `taxSystem` one by one, a condition of visibility has no prefix.
             .applies(
                 Visibility::any([
                     Visibility::fop(),
-                    Visibility::flag(engine::ProfileFlag::SingleTax1),
-                    Visibility::flag(engine::ProfileFlag::SingleTax2),
-                    Visibility::flag(engine::ProfileFlag::SingleTax3),
+                    Visibility::flag(module_sdk_ledger::ProfileFlag::SingleTax1),
+                    Visibility::flag(module_sdk_ledger::ProfileFlag::SingleTax2),
+                    Visibility::flag(module_sdk_ledger::ProfileFlag::SingleTax3),
                 ]),
                 "ФОП і єдиний податок",
             )
@@ -88,22 +98,28 @@ impl Module for FopModule {
             // Reads the employees of a ФОП employer and of a single tax payer (for the group staff
             // limits, п. 291.4 ПКУ) when the payroll module provides them; without it there are no
             // long absences to leave out (`queries::staff`).
-            .uses::<dyn engine::ports::Staffing>()
-            .uses::<dyn engine::ports::AssetUsage>()
-            .uses::<dyn engine::ports::LeasedAssets>()
+            .uses::<dyn module_sdk_ledger::ports::Staffing>()
+            .uses::<dyn module_sdk_ledger::ports::AssetUsage>()
+            .uses::<dyn module_sdk_ledger::ports::LeasedAssets>()
+            .uses::<dyn module_sdk_ledger::ports::MinimumTaxLiability>()
+            .uses::<dyn module_sdk_ledger::ports::InvoicePayments>()
+            .uses::<dyn module_sdk_ledger::ports::CommittentProceeds>()
+            .gathers::<dyn module_sdk_ledger::ports::GoodsPapers>()
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group(
-            "ФОП і єдиний податок",
-        ));
+        m.contribute::<::module_sdk_ledger::print::samples::SampleGroups>(
+            ::module_sdk_ledger::print::samples::group("ФОП і єдиний податок"),
+        );
         model::register(m);
         registers::register(m);
         // Register reports before documents so that the print forms keep their order (the income
         // book, then the declaration), which is the order of `print-samples`.
         reports::register(m);
         documents::register(m);
+        ports::register(m);
         calculators::register(m);
         closing::register(m);
         rules::register(m);

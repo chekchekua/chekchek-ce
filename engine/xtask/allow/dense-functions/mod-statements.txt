@@ -1,0 +1,34 @@
+# The zone `mod-statements` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/statements/backend/src/domain/table.rs 1
+modules/statements/backend/src/model/policy.rs 1
+modules/statements/backend/src/ports/prior_year.rs 1
+modules/statements/backend/src/print/common.rs 1
+modules/statements/backend/src/queries/category.rs 3
+modules/statements/backend/src/queries/compute.rs 2
+modules/statements/backend/src/queries/equity.rs 3
+modules/statements/backend/src/queries/notes.rs 3
+modules/statements/backend/src/queries/package.rs 2
+modules/statements/backend/src/queries/run.rs 2
+modules/statements/backend/src/queries/run/controls.rs 1
+modules/statements/backend/src/queries/store.rs 1
+modules/statements/backend/src/queries/survey/compute/ledger.rs 2
+modules/statements/backend/src/queries/survey/compute/social.rs 1
+modules/statements/backend/src/queries/survey/form/assets.rs 1
+modules/statements/backend/src/queries/survey/workers.rs 1
+modules/statements/backend/src/regforms/import.rs 2
+modules/statements/backend/src/regforms/mid_year.rs 1
+modules/statements/backend/src/regforms/mod.rs 1
+modules/statements/backend/src/regforms/s01.rs 1
+modules/statements/backend/src/regforms/s0400124.rs 1
+modules/statements/backend/src/reports/balance_sheet/mod.rs 1
+modules/statements/backend/src/reports/common.rs 2
+modules/statements/backend/src/reports/income_statement/mod.rs 1
+modules/statements/backend/src/review/mod.rs 1
+modules/statements/backend/src/review/signals.rs 1
+modules/statements/backend/src/rules/invariants/package_rules.rs 1
+modules/statements/backend/src/usecases/category_set.rs 1
+modules/statements/backend/src/usecases/comparatives_set.rs 1
+modules/statements/backend/src/usecases/manual_line_set.rs 1
+modules/statements/backend/src/usecases/rounding_adjustment_set.rs 1

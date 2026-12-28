@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::kinds::Kved;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::FormLine;
+use module_sdk_ledger::kernel::FormLine;
+use module_sdk_ledger::kinds::Kved;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 use serde::{Serialize, Serializer};
 
 use crate::model::declaration_rows::{
@@ -374,7 +374,11 @@ impl IncomeByRows {
                     | IncomeKind::Manual
                     | IncomeKind::Refund
                     | IncomeKind::Passive
-                    | IncomeKind::AgentFee => (&mut self.double_excess, &mut self.double_excess5),
+                    | IncomeKind::AgentFee
+                    | IncomeKind::Correction
+                    | IncomeKind::Committent
+                    | IncomeKind::EarlierAdvance
+                    | IncomeKind::OtherTaxes => (&mut self.double_excess, &mut self.double_excess5),
                 };
                 *all += v;
                 if five {
@@ -393,7 +397,8 @@ impl IncomeByRows {
     }
 }
 
-/// The rows 01–14.2 and 23–25 of F0103309 / F0103407 (a FOP). Rows 13 and 24 are rows 12 and 23 of
+/// The rows 01–14.2 and 23–25 of F0103309 / F0103407 (a FOP). Row 14.2 is 0 here:
+/// [`add_minimum_tax`] sets it in the annual declaration. Rows 13 and 24 are rows 12 and 23 of
 /// the previous period of the year (`prev`; `None` for the first one).
 pub fn fop_rows(inc: &IncomeByRows, rates: &YearRates, prev: Option<&FopRows>) -> FopRows {
     let mut rows = FopRows::new();
@@ -429,6 +434,28 @@ pub fn fop_rows(inc: &IncomeByRows, rates: &YearRates, prev: Option<&FopRows>) -
     rows.set(fop::R24, r24);
     rows.set(fop::R25, r23 - r24);
     rows
+}
+
+/// Row 14.2 of the annual declaration of a FOP: the positive difference of the minimum tax liability
+/// (рядок 04 розд. II of annex 2), which increases the tax to pay (п. 297-1.7 ПКУ). Row 14 =
+/// 14.1 + 14.2.
+pub fn add_minimum_tax(rows: &mut FopRows, increase: Amount) {
+    rows.set(fop::R14_2, increase);
+    rows.set(fop::R14, rows.get(&fop::R14_1) + increase);
+}
+
+/// Row 11 of the annual declaration of a legal entity: the same increase, in the column of the rate
+/// of the payer (`five` is графа 4). Row 12 = 10 + 11.
+pub fn add_minimum_tax_columns(columns: &mut Columns, increase: Amount, five: bool) {
+    let zero = Amount::ZERO;
+    let added = if five {
+        (zero, increase)
+    } else {
+        (increase, zero)
+    };
+    let before = columns.get(&legal::R10);
+    columns.set(legal::R11, added);
+    columns.set(legal::R12, (before.0 + added.0, before.1 + added.1));
 }
 
 /// The two columns of a J0103509 row: графа 3 is for the 3 % rate (a VAT payer), графа 4 for the 5
@@ -480,8 +507,8 @@ pub const COLUMN_ROWS: [FormLine<LegalDeclarationForm>; 15] = [
 /// Rows 01–12, 19–21 of J0103509 (a legal entity of the 3rd group) by the form of наказ № 578 у
 /// ред. наказу № 57: розд. II is income, розд. III the single tax, розд. V the military levy. Rows
 /// 13–18 and 22–25 belong only to a clarifying declaration. Row 11 (МПЗ) belongs only to owners and
-/// tenants of agricultural land (п. 297¹ ПКУ); it is not supported and is 0. Rows 09 and 20 are
-/// rows 08 and 19 of the previous period of the year (`prev`, which is `None` in the first period).
+/// tenants of agricultural land (ст. 297-1 ПКУ) and is 0 here: [`add_minimum_tax_columns`] sets it in
+/// the annual declaration. Rows 09 and 20 are rows 08 and 19 of the previous period of the year (`prev`, which is `None` in the first period).
 /// A row is the sum of its two columns ([`legal_columns`]).
 pub fn legal_rows(inc: &IncomeByRows, rates: &YearRates, prev: Option<&Columns>) -> LegalRows {
     legal_columns(inc, rates, prev).rows()
@@ -584,7 +611,7 @@ pub fn split_columns(
 
 #[cfg(test)]
 mod tests {
-    use kernel::Percent;
+    use module_sdk_ledger::kernel::Percent;
 
     use super::*;
 

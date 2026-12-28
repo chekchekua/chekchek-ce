@@ -3,9 +3,11 @@
 //! «(перевірити)» of the forms whose layout is not yet checked against the official form.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use print::data;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use serde::Serialize;
 
 use crate::hr::documents::common::PersonFields;
@@ -26,7 +28,7 @@ pub fn unverified(text: &str) -> String {
 /// user (CLI, samples) leaves the line empty, to be signed by hand.
 pub fn actor_name(ctx: &ReadCtx<'_>) -> String {
     let actor = ctx.actor();
-    if actor.user_id == engine::users::SYSTEM_USER {
+    if actor.user_id == module_sdk_ledger::users::SYSTEM_USER {
         String::new()
     } else {
         actor.user_name.clone()
@@ -35,11 +37,7 @@ pub fn actor_name(ctx: &ReadCtx<'_>) -> String {
 
 /// The signature «Виконавець» (the actor), with its role.
 pub fn executor(ctx: &ReadCtx<'_>, role: &str) -> Value {
-    data::signature(
-        role,
-        "",
-        &engine::kernel::SignatoryName::of_user(&actor_name(ctx)),
-    )
+    data::signature(role, "", &SignatoryName::of_user(&actor_name(ctx)))
 }
 
 /// Position name of an employee on a date (the HR orders, else the card).
@@ -54,18 +52,29 @@ pub fn position_on(ctx: &ReadCtx<'_>, org: &Id, emp: &Employee, date: NaiveDate)
 /// option, empty lines to be filled in by hand.
 pub fn hr_officer(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate, role: &str) -> Result<Value> {
     let policy = HrPolicy::for_org(ctx, org, date)?;
-    let officer = policy
-        .hr_officer
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .and_then(|r| Employee::load(ctx, &r.id()).ok());
+    officer_signature(ctx, org, date, role, policy.hr_officer)
+}
+
+/// The signature of the employee `officer` with the position on the date; empty lines to be filled
+/// in by hand if the policy names nobody or the card is gone.
+pub(crate) fn officer_signature(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    date: NaiveDate,
+    role: &str,
+    officer: Option<Ref<EmployeeKind>>,
+) -> Result<Value> {
+    let officer = match officer {
+        Some(r) => Employee::load_opt(ctx, &r.id())?,
+        None => None,
+    };
     Ok(match officer {
         Some(emp) => data::signature(
             role,
             &position_on(ctx, org, &emp, date)?,
-            &engine::kernel::SignatoryName::of(&emp.name),
+            &SignatoryName::of(&emp.name),
         ),
-        None => data::signature(role, "", &engine::kernel::SignatoryName::BLANK),
+        None => data::signature(role, "", &SignatoryName::BLANK),
     })
 }
 
@@ -73,33 +82,32 @@ pub fn hr_officer(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate, role: &str) -> R
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct Approve {
     pub position: String,
-    pub name: engine::kernel::SignatoryName,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
 }
 
 /// The head's «ЗАТВЕРДЖУЮ» of the organization (`approve-block`).
 pub fn approve(org: &Party) -> Value {
     data_value(&Approve {
-        position: print::data::head_position(org).to_string(),
+        position: data::head_position(org).to_string(),
         name: org.director_name.clone(),
     })
 }
 
 /// The data of a form as JSON (a structure with the keys its template reads).
 pub fn data_value<T: Serialize>(data: &T) -> Value {
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
+    // saturate: a structure of texts, numbers and JSON values with string keys always serializes;
+    // the fallback is never taken
     serde_json::to_value(data).unwrap_or(Value::Null)
 }
 
-/// Name of a catalog item (empty for none).
+/// Name of a catalog item (empty for none or for a card that is gone).
 pub fn item_name(ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<String> {
-    Ok(match id {
-        Some(id) => ctx
-            .catalog_item_opt(&id)?
-            .map(|i| i.name)
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            .unwrap_or_default(),
+    let item = match id {
+        Some(id) => ctx.catalog_item_opt(&id)?,
+        None => None,
+    };
+    Ok(match item {
+        Some(item) => item.name,
         None => String::new(),
     })
 }
@@ -114,10 +122,8 @@ pub fn schedule_name(ctx: &ReadCtx<'_>, org: &Id, id: Option<Ref<WorkSchedule>>)
 }
 
 /// Label of a value of a typed enumeration (empty for none).
-pub fn label_of<E: engine::typed::FieldEnum>(value: Option<E>) -> String {
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
-    value.map(|v| v.label().to_string()).unwrap_or_default()
+pub fn label_of<E: module_sdk_ledger::typed::FieldEnum>(value: Option<E>) -> String {
+    value.map_or_else(String::new, |v| v.label().to_string())
 }
 
 /// Label of an enumeration value.
@@ -130,10 +136,9 @@ pub fn enum_label(values: &[(&str, &str)], code: &str) -> String {
 
 /// `«01» січня 2027 р.` of an optional date (empty for none).
 pub fn date_quoted_opt(d: Option<NaiveDate>) -> String {
-    d.map(|d| crate::print::common::date_quoted(d).replace(' ', "\u{a0}"))
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .unwrap_or_default()
+    d.map_or_else(String::new, |d| {
+        crate::print::common::date_quoted(d).replace(' ', "\u{a0}")
+    })
 }
 
 pub(crate) const FREE_FORM: &str = "Довільна форма (ст. 9 Закону № 996-XIV, ДСТУ 4163:2020)";

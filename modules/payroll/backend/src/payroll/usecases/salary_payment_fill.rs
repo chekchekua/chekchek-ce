@@ -3,10 +3,10 @@
 //! monthly payroll that are still owed and the unpaid rest of the month's civil-law and gig acts.
 //! The document is returned recalculated, not saved.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::payroll::documents::salary_payment::{FILL, PAYMENT_DOC, fill};
 
@@ -40,9 +40,9 @@ impl Query for SalaryPaymentFill {
     const RULES: &'static [&'static str] = crate::payroll::explain::PAYMENT_RULES;
     /// The month is not given, or the payment is dated before its payroll; nothing to pay for the
     /// period (`NOTHING_TO_PAY`).
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::Business,
-        engine::usecase::ErrorCode::Refused("NOTHING_TO_PAY"),
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::Business,
+        module_sdk_ledger::usecase::ErrorCode::Refused("NOTHING_TO_PAY"),
     ];
     const DETAILS: &'static str = "Заповнити виплату зарплати всім до виплати за місяць: зарплата за проведеним нарахуванням і невиплачені акти за договорами ЦПХ і гіг-контрактами.";
     const LABELS: &'static [(&'static str, &'static str)] = &[];
@@ -62,7 +62,7 @@ impl Query for SalaryPaymentFill {
             }
             fill(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }

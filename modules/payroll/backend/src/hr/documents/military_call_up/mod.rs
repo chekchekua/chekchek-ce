@@ -20,13 +20,13 @@ pub mod print {
 
 pub use model::{CallUpEvent, MilitaryCallUpHeader, ServiceKind};
 
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
 
 use crate::hr::documents::common::check_absence;
 use crate::hr::queries::employment::{AbsenceKind, Absences, OPEN_END, doc_types};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Призов на військову службу» (ч. 3 ст. 119 КЗпП): the job and the position are kept, and the
     /// average earnings until 18.07.2022 (the norm `hr.military_service_keeps_average`).
     pub MilitaryCallUp = doc_types::MILITARY_CALL_UP
@@ -47,7 +47,11 @@ impl DocumentType for MilitaryCallUp {
     /// Fills «Середній заробіток зберігається по» with the last day of the first span of the
     /// service with the average kept (ч. 3 ст. 119 КЗпП before Закон № 2352-IX), and clears the end
     /// date of an event that is not a call-up.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = MilitaryCallUpHeader::F;
         doc.header.unset(f.average_kept_until);
         // «Дата закінчення» is a field of a call-up only (shown for it alone). A return has no end
@@ -122,7 +126,7 @@ fn check_return(
     Ok(())
 }
 
-/// The invariants of the call-up (`engine::typed::DocInvariants`): a return to work
+/// The invariants of the call-up (`module_sdk_ledger::typed::DocInvariants`): a return to work
 /// ends an open call-up; a call-up is an absence checked against the employment and the other
 /// absences.
 impl DocInvariants for MilitaryCallUp {

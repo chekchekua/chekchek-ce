@@ -2,9 +2,10 @@
 //! settlements with a budget add their movements as extensions of the payment) and bank fees
 //! (`BANK_FEE`: Дт the account of the expense item, 92 by default).
 
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::{Currencies, FieldSet, Kind, Ref};
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Currencies, FieldSet, Kind, Ref};
 
 use super::{BANK_FEES, Input, Plan, cash_flow, expense_account};
 use crate::documents::bank_payment::model::{BankPaymentHeader, BankPaymentOp};
@@ -45,9 +46,11 @@ fn tax_payment(i: &Input<'_>, plan: &mut Plan, tax: Ref<Tax>) -> Result<()> {
     let (ctx, doc, total) = (i.ctx, i.doc, i.total);
     let tax_id = tax.id();
     let tax = ctx.catalog_item_of(Tax::CODE, &tax_id)?;
-    // The settlement account from the card of the tax, read the same way by every module.
-    let account = engine::core_catalogs::tax_account(&tax)?;
-    let subs = engine::analytics::resolve::slots_of(i.chart, &account, &[("tax", Some(tax_id))])
+    // The settlement account from the card of the tax, read the same way by every module; every
+    // card of the ПДФО settles one debt.
+    let settled = module_sdk_ledger::core_catalogs::paid_settlement(ctx, &tax)?;
+    let account = settled.account().to_string();
+    let subs = resolve::slots_of(i.chart, &account, &[("tax", Some(settled.id()))])
         .map(Option::unwrap_or_default)
         .to_vec();
     // ЄСВ (65x) — line 3110, other taxes — 3115
@@ -73,10 +76,9 @@ fn bank_fee(i: &Input<'_>, plan: &mut Plan, expense_item: Option<Ref<ExpenseItem
     };
     let item = ctx.catalog_item_of(ExpenseItem::CODE, &item_id)?;
     let account = expense_account(&item)?;
-    let subs =
-        engine::analytics::resolve::slots_of(i.chart, &account, &[("expense_item", Some(item_id))])
-            .map(Option::unwrap_or_default)
-            .to_vec();
+    let subs = resolve::slots_of(i.chart, &account, &[("expense_item", Some(item_id))])
+        .map(Option::unwrap_or_default)
+        .to_vec();
     plan.leg(
         &account,
         subs,

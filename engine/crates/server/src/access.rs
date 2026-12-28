@@ -16,7 +16,7 @@ use crate::usecases::{Ctx, Method, Origin, Server, ServerAccess, server_password
 
 /// The permission of a server method in the database of the caller's session (`InBase` for that
 /// database, `Base`), checked on the same connection on which the dispatcher checks the token, in
-/// the same acquisition of the database (`crate::rpc::resolve_caller_then`), so the permission
+/// the same acquisition of the database (`crate::rpc::session::resolve_caller_then`), so the permission
 /// needs no acquisition of its own. `None` means there is nothing to check here: the build has no
 /// role store, the access is of another kind, or the `InBase` names a different database (then
 /// [`check`] rejects with `WRONG_BASE`).

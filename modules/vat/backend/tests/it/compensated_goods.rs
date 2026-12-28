@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use crate::common;
 
 use common::World;
-use engine::prelude::*;
 use mod_vat::invoices::queries::compensating::compensated_goods;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 /// A registered incoming tax invoice of `rows` `(item, qty)` at 100 net, on its purchase.
@@ -62,7 +62,7 @@ fn the_goods_of_some_items_are_those_of_every_invoice_cut_to_them() {
 
     let stranger = Id::new();
     for through in ["2026-03-04", "2026-03-31", "2026-04-02", "2026-06-30"] {
-        let through = engine::testing::date(through);
+        let through = module_sdk_ledger::testing::date(through);
         let all = w.t.read(|ctx| compensated_goods(ctx, &org, through, None));
         for items in [
             vec![sugar],
@@ -84,8 +84,14 @@ fn the_goods_of_some_items_are_those_of_every_invoice_cut_to_them() {
         }
     }
     // The whole read itself: sugar 10 (03.03) and 2 (04.02), coffee 5 and 3, the service 1.
-    let all =
-        w.t.read(|ctx| compensated_goods(ctx, &org, engine::testing::date("2026-06-30"), None));
+    let all = w.t.read(|ctx| {
+        compensated_goods(
+            ctx,
+            &org,
+            module_sdk_ledger::testing::date("2026-06-30"),
+            None,
+        )
+    });
     assert_eq!(all[&sugar].len(), 2, "{all:?}");
     assert_eq!(all[&coffee].len(), 2, "{all:?}");
     assert_eq!(all.get(&service).map(Vec::len), Some(1), "{all:?}");

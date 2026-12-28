@@ -13,14 +13,14 @@
 //!   register side of «Введення залишків» and «Ручна операція» (only a debit with a quantity,
 //!   [`AgentSide`]).
 
-use engine::core_catalogs::ContractData;
-use engine::core_docs::{ManualOperation, OpeningBalance};
-use engine::invariants::mirror::From;
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::prelude::*;
-use engine::stock::ValuedRegister;
-use engine::typed::{AnyDocRef, Kind, Ref, RegisterRecord, TypedRow};
-use engine::{
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::core_docs::{ManualOperation, OpeningBalance};
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::ValuedRegister;
+use module_sdk_ledger::typed::{AnyDocRef, Kind, Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::{
     Allow, Basis, Cost, EntryPolicy, Gate, Level, Measure, Mirror, Outcome, Place, RuleDecl,
     RuleMeta, SideInput, SideProblem, SideRules,
 };
@@ -254,7 +254,8 @@ impl SideRules for AgentSide {
             ));
         }
         let what = "аналітика «Договір» проводки";
-        let Some(contract) = engine::stored_id(input.value(Contract::CODE), what)? else {
+        let Some(contract) = module_sdk_ledger::stored_id(input.value(Contract::CODE), what)?
+        else {
             return Ok(());
         };
         let Some(c) = ctx.catalog_item_opt(&contract)? else {

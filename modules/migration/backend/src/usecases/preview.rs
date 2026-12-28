@@ -4,9 +4,9 @@
 //! the plan. Nothing is kept, so the call is not an operation in the change journal
 //! (`AUDIT = Skip`).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Trial};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Trial};
 
 use super::MigrationInput;
 use crate::access::PROCESSOR;
@@ -16,24 +16,26 @@ pub struct Preview;
 
 impl Trial for Preview {
     /// A whole file of an import: a computation (`x-holdsWriter`).
-    const CLASS: engine::usecase::TrialClass = engine::usecase::TrialClass::Computation;
+    const CLASS: module_sdk_ledger::usecase::TrialClass =
+        module_sdk_ledger::usecase::TrialClass::Computation;
     const NAME: &'static str = "migration.preview";
     const DESCRIPTION: &'static str = "Попередній перегляд перенесення без збереження";
     /// A read by the processor's screen (a dry run keeps nothing) takes its `VIEW`.
     const ACCESS: Access = Access::processor(PROCESSOR, ProcAction::View);
     /// An unknown organization or reference.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[engine::usecase::ErrorCode::NotFound];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] =
+        &[module_sdk_ledger::usecase::ErrorCode::NotFound];
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["migration.analyze"],
         next: &["migration.import"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
     type Input = crate::request::Files<MigrationInput>;
     type Output = MigrationReport;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(

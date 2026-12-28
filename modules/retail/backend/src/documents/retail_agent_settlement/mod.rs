@@ -13,9 +13,10 @@
 //! settled yet, on the date of the crediting and **of the whole contract value the buyer paid**.
 //! The fee withheld does not lower the base (п. 188.1), it is a netting of the agent's claim. The
 //! document writes the event `AGENT_CREDIT` per buyer's contract
-//! (`engine::vat::cover::Cover::credit`); «Сформувати ПН» makes the tax invoice on the advance. A
-//! shipment that came before the crediting was itself the first event, so there is nothing new
-//! then.
+//! (`module_sdk_ledger::vat::cover::Cover::credit`); «Сформувати ПН» makes the tax invoice on the
+//! advance. A shipment that came before the crediting was itself the first event, so there is
+//! nothing new then. The money for a supply exempt from VAT (a contract «без ПДВ») is a first event
+//! too, without VAT and without the entry (п. 201.7 ПКУ makes no exception for it).
 //!
 //! A payment that the shop confirmed by a fiscal receipt on its day (п. 187.5 ПКУ) was the first
 //! event on the date of the payment and is not money held: the crediting writes `AGENT_CREDIT` only
@@ -29,33 +30,36 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::cash::{Holder, HolderKind};
-use engine::document::Phase;
-use engine::kinds::{BankAccount, CashFlowItem, Contract, Counterparty, ExpenseItem};
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{
-    DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind, Ref,
-    RegisterRecord, Remainder, TableSet, Taken, TypedRow,
+use module_sdk_ledger::analytics::resolve::slots_of;
+use module_sdk_ledger::cash::{Holder, HolderKind, HolderRef, MoneyNature};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::{GrossAmount, Valued};
+use module_sdk_ledger::kinds::{BankAccount, CashFlowItem, Contract, Counterparty, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::settlements::invoice_key;
+use module_sdk_ledger::typed::{
+    Account, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind,
+    Ref, RegisterRecord, Remainder, TableSet, Taken, TypedRow,
 };
-use engine::vat::VatEvent;
-use kernel::GrossAmount;
+use module_sdk_ledger::vat::balance_kind::{kind_id, subs};
+use module_sdk_ledger::vat::payment::{BuyerMoney, buyer_money};
+use module_sdk_ledger::vat::{Kind643, OUT, VatEvent, VatRate, VatRates, liability};
 
 use super::retail_agent_payment::{
-    AGENT_CONTRACTS, AgentPaymentLine, PAYMENTS_LABEL, RetailAgentPayment, agent_side,
+    AGENT_CONTRACTS, AgentPaymentLine, Deal, PAYMENTS_LABEL, RetailAgentPayment, agent_side,
     check_payments,
 };
 use crate::model::items::{CUSTOMER_RECEIPTS, PAYMENT_AGENT_FEE_ITEM};
 use crate::model::policy::RetailPolicy;
 use crate::rules::notices::RetailNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Надходження від платіжного агента».
     pub RetailAgentSettlement = "retail.agent_settlement"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailAgentSettlement => header = AgentSettlementHeader, tables = AgentSettlementTables, totals = AgentSettlementTotals
 );
 
@@ -69,14 +73,14 @@ pub struct AgentSettlementHeader {
     pub bank_account: Ref<BankAccount>,
     #[field(
         label = "Платіжний агент",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.agent_contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.agent_contract.name()),
         hint = "Агрегатор платежів або служба доставки, що перерахувала кошти покупців",
         party(role = crate::model::roles::PAYMENT_AGENT, extra)
     )]
     pub agent: Ref<Counterparty>,
     #[field(
         label = "Договір з агентом",
-        ctor = engine::core_catalogs::contract_ref(Self::F.agent.name(), AGENT_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.agent.name(), AGENT_CONTRACTS)
     )]
     pub agent_contract: Ref<Contract>,
     #[field(
@@ -120,8 +124,7 @@ fn gross_of(doc: &Document) -> Amount {
         // typed; the generic check on save reports a malformed row amount
         .value
         .iter()
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
+        // saturate: a payment without an amount adds nothing to the total; its row is refused
         .map(|r| r.amount.unwrap_or_default())
         .sum()
 }
@@ -142,7 +145,7 @@ fn fee_expense(
             .catalog_item_opt(&r.id())?
             .map(|it| {
                 it.data
-                    .read(engine::core_catalogs::ExpenseItemData::F.account)
+                    .read(module_sdk_ledger::core_catalogs::ExpenseItemData::F.account)
             })
             .transpose()?
             .flatten()
@@ -152,7 +155,7 @@ fn fee_expense(
     };
     Ok((
         item,
-        account.unwrap_or_else(|| engine::acc::SELLING_EXPENSES.code().to_string()),
+        account.unwrap_or_else(|| module_sdk_ledger::acc::SELLING_EXPENSES.code().to_string()),
     ))
 }
 
@@ -165,13 +168,14 @@ impl DocumentType for RetailAgentSettlementType {
             "Надходження від платіжного агента",
             "Надходження від платіжних агентів",
         )
+        .keywords(&["еквайринг", "відшкодування еквайрингу", "комісія платіжної системи"])
         .total_labels(&[
             ("gross", "Оплати покупців"),
             ("fee", "Утримана комісія"),
             ("net", "Зараховано на рахунок"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[engine::cash::REGISTER, engine::vat::VAT_EVENTS])
+        .moves(&[module_sdk_ledger::cash::REGISTER, module_sdk_ledger::vat::VAT_EVENTS])
         .number_prefix("НПА-")
         .printable()
         .based_on_type::<RetailAgentPayment>()
@@ -183,20 +187,23 @@ impl DocumentType for RetailAgentSettlementType {
         .base_side_none("the register only fills the agent, its contract and the rows; the agent of the transfer is what the accounting reads")
         // The register only fills the agent and its contract: the money settles the balance of the
         // contract.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .header_of::<AgentSettlementHeader>()
         .tables_of::<AgentSettlementTables>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let gross = gross_of(doc);
         let fee = AgentSettlementHeader::read_draft(&doc.header)
             // saturate(input): `fill` reads a form, a card or a draft before it is saved; the
             // generic check on save reports a malformed field
             .value
             .withheld_fee
-            // saturate: a blank value reads as its default; the document invariants reject fields that
-            // must not be blank
+            // saturate: a transfer without a withheld fee has none
             .unwrap_or_default();
         let t = AgentSettlementTotals::F;
         doc.totals.write(t.gross, gross);
@@ -209,7 +216,7 @@ impl DocumentType for RetailAgentSettlementType {
     /// A transfer larger than what the buyers paid the agent by the registers: a warning.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -245,9 +252,9 @@ impl DocumentType for RetailAgentSettlementType {
                 AgentSettlementTables::F.buyer_payments.name(),
                 format!(
                     "Оплат у переказі {} більше, ніж обліковано за агентом на рахунку {} ({}): спершу введіть «Оплату через платіжного агента» за реєстром агента",
-                    kernel::format_amount_ua(gross),
+                    module_sdk_ledger::kernel::format_amount_ua(gross),
                     account,
-                    kernel::format_amount_ua(held)
+                    module_sdk_ledger::kernel::format_amount_ua(held)
                 ),
             )));
         }
@@ -255,153 +262,244 @@ impl DocumentType for RetailAgentSettlementType {
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let h = AgentSettlementHeader::read(&doc.header)?;
-        let rows = AgentSettlementTables::read(&doc.tables)?.buyer_payments;
+        let header = AgentSettlementHeader::read(&doc.header)?;
+        let payments = AgentSettlementTables::read(&doc.tables)?.buyer_payments;
         let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
         let account = policy.payment_agent_account();
-        let agent = agent_side(ctx, account, h.agent, h.agent_contract)?;
-        let holder = Holder::load(
-            ctx,
-            HolderKind::Bank,
-            &doc.org,
-            engine::cash::HolderRef::new(h.bank_account.id()),
-        )?;
         let chart = ctx.chart()?;
-        let receipts = ctx.require_catalog_by_code(CashFlowItem::CODE, CUSTOMER_RECEIPTS)?;
-        let gross: Amount = rows.iter().map(|r| r.amount).sum();
-        let net = gross - h.withheld_fee;
+        let vat = if ctx.is_vat_payer(&doc.org, doc.date)? {
+            let rates = VatRates::on(ctx, doc.date)?;
+            Some(PayerVat {
+                standard: rates.standard()?,
+                rates,
+            })
+        } else {
+            None
+        };
+        let settlement = Settlement {
+            ctx,
+            doc,
+            claim: Account::parse(account, &chart)?,
+            agent: agent_side(ctx, account, header.agent, header.agent_contract)?,
+            chart,
+        };
+
+        let gross: Amount = payments.iter().map(|payment| payment.amount).sum();
+        let credited = settlement.by_deal(&payments)?;
         let mut set = MovementSet::new();
-        let content = |what: &str| format!("{what}, {}", doc.number);
-        if !net.is_zero() {
-            let mut e = GlEntry::between(
-                engine::typed::Account::parse(&holder.gl, &chart)?,
-                engine::typed::Account::parse(account, &chart)?,
-                net,
-            )
-            .content(content("Зарахування коштів покупців від платіжного агента"));
-            e.dr_sub = engine::analytics::resolve::slots_of(
-                &chart,
-                &holder.gl,
-                &[
-                    (BankAccount::CODE, holder.id.to_string()),
-                    (CashFlowItem::CODE, receipts.id.to_string()),
-                ],
-            );
-            e.cr_sub = agent.clone();
-            set.entry(e);
-            // The buyers' money that the agent credits: the income is the whole sale on the date of
-            // the crediting, including the fee withheld (ЗІР № 42841). The VAT is the one the whole
-            // sale contains for a VAT payer, at the basic rate (as in the first event below): a
-            // single tax payer's income is without VAT (п. 292.1 ПКУ).
-            let vat = if ctx.is_vat_payer(&doc.org, doc.date)? {
-                let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-                rates
-                    .in_gross(rates.standard()?, GrossAmount::from_amount(gross))
-                    .vat()
-            } else {
-                Amount::ZERO
-            };
-            set.regs.extend(
-                holder.cash_movement(
-                    1,
-                    kernel::Valued::in_uah(net),
-                    engine::cash::MoneyNature::AgentCredit
-                        .facts()
-                        .gross(Some(gross))
-                        .vat(vat),
-                )?,
-            );
-        }
-        if h.withheld_fee.is_positive() {
-            let (item, fee_account) = fee_expense(ctx, h.fee_expense_item)?;
-            let mut e = GlEntry::between(
-                engine::typed::Account::parse(&fee_account, &chart)?,
-                engine::typed::Account::parse(account, &chart)?,
-                h.withheld_fee,
-            )
-            .content(content(
-                "Комісія, утримана платіжним агентом з переказу (ЦКУ ст. 601)",
-            ));
-            if let Some(item) = item {
-                e = e.dr_by_kind(&chart, [(ExpenseItem::CODE, item.id())]);
-            }
-            e.cr_sub = agent.clone();
-            set.entry(e);
-        }
-        // The first event of the money credited (п. 187.1 «а» ПКУ): by the buyer's contract, of the
-        // whole contract value paid.
-        if ctx.is_vat_payer(&doc.org, doc.date)? {
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-            let rate = rates.standard()?;
-            let tax = engine::vat::liability::vat_tax_id(ctx)?;
-            let mut by_contract: BTreeMap<(Id, Id), Amount> = BTreeMap::new();
-            for r in &rows {
-                *by_contract
-                    .entry((r.counterparty.id(), r.contract.id()))
-                    .or_default() += r.amount;
-            }
-            for ((cp, contract), transferred) in by_contract {
-                // A payment confirmed by a fiscal receipt on its day is no money held.
-                let held = held_not_credited(
-                    ctx,
-                    &doc.org,
-                    &Ref::new(cp),
-                    &Ref::new(contract),
-                    MomentBound::Before(doc.moment()),
-                )?;
-                let paid = transferred.min_of(held);
-                if !paid.is_positive()
-                    || engine::vat::payment::payment_direction(
-                        ctx,
-                        &doc.org,
-                        doc.date,
-                        Side::Customer,
-                        engine::typed::Ref::new(cp),
-                        engine::typed::Ref::new(contract),
-                    )?
-                    .is_none()
-                {
-                    continue;
-                }
-                let vat = rates.in_gross(rate, GrossAmount::from_amount(paid)).vat();
-                // The part that no shipment settled earlier is an advance; its VAT becomes a
-                // liability on the date of the crediting (Дт 643 Кт 641).
-                let new_part = engine::vat::liability::first_event_of_credit(
-                    ctx,
-                    &doc.org,
-                    (
-                        &cp,
-                        &contract,
-                        engine::settlements::invoice_key(ctx, doc, engine::typed::Ref::new(cp))?,
-                    ),
-                    MomentBound::Before(doc.moment()),
-                    paid,
-                )?;
-                // рядок 1 of the declaration: «ПДВ авансу»
-                if let Some(e) = engine::vat::liability::advance(
-                    engine::vat::balance_kind::subs(
-                        cp,
-                        contract,
-                        &engine::vat::balance_kind::kind_id(ctx, engine::vat::Kind643::Advance)?,
-                    ),
-                    engine::vat::liability::share(vat, new_part, paid),
-                    tax.as_deref(),
-                    content(
-                        "Податкові зобов'язання з ПДВ з авансу, зарахованого платіжним агентом",
-                    ),
-                ) {
-                    set.entry(e);
-                }
-                set.movement(
-                    VatEvent::new(engine::vat::OUT, "AGENT_CREDIT")
-                        .party(cp, contract)
-                        .amounts(paid, vat)
-                        .rate(&rates, rate.code())
-                        .movement(),
-                );
+        settlement.credited(&header, gross, sale_vat(vat.as_ref(), &credited), &mut set)?;
+        settlement.fee(&header, &mut set)?;
+        if let Some(vat) = &vat {
+            for of_deal in &credited {
+                settlement.first_event(of_deal, vat, &mut set)?;
             }
         }
         Ok(set)
+    }
+}
+
+/// The rates of a VAT payer on the date of the document.
+struct PayerVat {
+    rates: VatRates,
+    standard: VatRate,
+}
+
+impl PayerVat {
+    /// The VAT inside a sum at the basic rate.
+    fn in_gross(&self, sum: Amount) -> Amount {
+        self.rates
+            .in_gross(self.standard, GrossAmount::from_amount(sum))
+            .vat()
+    }
+}
+
+/// The money of one buyer's contract in a transfer.
+struct Credited {
+    deal: Deal,
+    transferred: Amount,
+    /// What it is for the first event.
+    money: Option<BuyerMoney>,
+}
+
+/// The VAT that the whole sale paid by the buyers contains for a VAT payer, at the basic rate (as in
+/// the first event): the money for exempt supplies and under export contracts contains none.
+fn sale_vat(vat: Option<&PayerVat>, credited: &[Credited]) -> Amount {
+    let taxed = credited
+        .iter()
+        .filter(|of_deal| of_deal.money == Some(BuyerMoney::Taxed))
+        .map(|of_deal| of_deal.transferred)
+        .sum();
+    // saturate: the sale of an organization that is no VAT payer contains no VAT
+    vat.map_or(Amount::ZERO, |vat| vat.in_gross(taxed))
+}
+
+/// A transfer from a payment agent being posted.
+struct Settlement<'a, 'c> {
+    ctx: &'a PostingCtx<'c>,
+    doc: &'a Document,
+    chart: Chart,
+    /// The account of the claim on the agent.
+    claim: Account,
+    /// The agent and the contract with it, the subconto of [`Self::claim`].
+    agent: [Option<String>; 3],
+}
+
+impl Settlement<'_, '_> {
+    /// The money of the buyers on the bank account, less the fee withheld.
+    fn credited(
+        &self,
+        header: &AgentSettlementHeader,
+        gross: Amount,
+        vat: Amount,
+        set: &mut MovementSet,
+    ) -> Result<()> {
+        let ctx = self.ctx;
+        let holder = Holder::load(
+            ctx,
+            HolderKind::Bank,
+            &self.doc.org,
+            HolderRef::new(header.bank_account.id()),
+        )?;
+        let receipts = ctx.require_catalog_by_code(CashFlowItem::CODE, CUSTOMER_RECEIPTS)?;
+        let net = gross - header.withheld_fee;
+        if net.is_zero() {
+            return Ok(());
+        }
+
+        let mut entry = GlEntry::between(
+            Account::parse(&holder.gl, &self.chart)?,
+            self.claim.clone(),
+            net,
+        )
+        .content(self.content("Зарахування коштів покупців від платіжного агента"));
+        entry.dr_sub = slots_of(
+            &self.chart,
+            &holder.gl,
+            &[
+                (BankAccount::CODE, holder.id.to_string()),
+                (CashFlowItem::CODE, receipts.id.to_string()),
+            ],
+        );
+        entry.cr_sub = self.agent.clone();
+        set.entry(entry);
+
+        // The buyers' money that the agent credits: the income is the whole sale on the date of the
+        // crediting, including the fee withheld (ЗІР № 42841). A single tax payer's income is
+        // without the VAT of the sale (п. 292.1 ПКУ).
+        set.regs.extend(holder.cash_movement(
+            1,
+            Valued::in_uah(net),
+            MoneyNature::AgentCredit.facts().gross(Some(gross)).vat(vat),
+        )?);
+        Ok(())
+    }
+
+    /// The fee that the agent withheld from the transfer.
+    fn fee(&self, header: &AgentSettlementHeader, set: &mut MovementSet) -> Result<()> {
+        if !header.withheld_fee.is_positive() {
+            return Ok(());
+        }
+        let (item, account) = fee_expense(self.ctx, header.fee_expense_item)?;
+        let mut entry = GlEntry::between(
+            Account::parse(&account, &self.chart)?,
+            self.claim.clone(),
+            header.withheld_fee,
+        )
+        .content(self.content("Комісія, утримана платіжним агентом з переказу (ЦКУ ст. 601)"));
+        if let Some(item) = item {
+            entry = entry.dr_by_kind(&self.chart, [(ExpenseItem::CODE, item.id())]);
+        }
+        entry.cr_sub = self.agent.clone();
+        set.entry(entry);
+        Ok(())
+    }
+
+    /// The money of the buyers by their contracts, of the whole contract value paid.
+    fn by_deal(&self, payments: &[AgentPaymentLine]) -> Result<Vec<Credited>> {
+        let mut by_deal: BTreeMap<Deal, Amount> = BTreeMap::new();
+        for payment in payments {
+            let deal = Deal {
+                counterparty: payment.counterparty,
+                contract: payment.contract,
+            };
+            *by_deal.entry(deal).or_default() += payment.amount;
+        }
+        let (org, date) = (&self.doc.org, self.doc.date);
+        by_deal
+            .into_iter()
+            .map(|(deal, transferred)| {
+                let money = buyer_money(self.ctx, org, date, deal.counterparty, deal.contract)?;
+                Ok(Credited {
+                    deal,
+                    transferred,
+                    money,
+                })
+            })
+            .collect()
+    }
+
+    /// The first event of the money credited (п. 187.1 «а» ПКУ) of one buyer's contract.
+    fn first_event(&self, of_deal: &Credited, vat: &PayerVat, set: &mut MovementSet) -> Result<()> {
+        let (ctx, doc) = (self.ctx, self.doc);
+        let Deal {
+            counterparty,
+            contract,
+        } = of_deal.deal;
+        let Some(money) = of_deal.money else {
+            return Ok(());
+        };
+        let before = MomentBound::Before(doc.moment());
+        // A payment confirmed by a fiscal receipt on its day is no money held.
+        let held = held_not_credited(ctx, &doc.org, &counterparty, &contract, before)?;
+        let paid = of_deal.transferred.min_of(held);
+        if !paid.is_positive() {
+            return Ok(());
+        }
+        let event = VatEvent::new(OUT, "AGENT_CREDIT").party(counterparty.id(), contract.id());
+        if money == BuyerMoney::Exempt {
+            let exempt = event
+                .amounts(paid, Amount::ZERO)
+                .rate(&vat.rates, VatRate::Exempt.code());
+            set.movement(exempt.movement());
+            return Ok(());
+        }
+
+        // The part that no shipment settled earlier is an advance; its VAT becomes a liability on
+        // the date of the crediting (Дт 643 Кт 641).
+        let paid_vat = vat.in_gross(paid);
+        let advance = liability::first_event_of_credit(
+            ctx,
+            &doc.org,
+            (
+                &counterparty.id(),
+                &contract.id(),
+                invoice_key(ctx, doc, counterparty)?,
+            ),
+            before,
+            paid,
+        )?;
+        // рядок 1 of the declaration: «ПДВ авансу»
+        let kind = kind_id(ctx, Kind643::Advance)?;
+        let liability = liability::advance(
+            subs(counterparty, contract, &kind),
+            liability::share(paid_vat, advance, paid),
+            liability::vat_tax_id(ctx)?.as_deref(),
+            self.content("Податкові зобов'язання з ПДВ з авансу, зарахованого платіжним агентом"),
+        );
+        if let Some(entry) = liability {
+            set.entry(entry);
+        }
+        set.movement(
+            event
+                .amounts(paid, paid_vat)
+                .rate(&vat.rates, vat.standard.code())
+                .movement(),
+        );
+        Ok(())
+    }
+
+    fn content(&self, what: &str) -> String {
+        format!("{what}, {}", self.doc.number)
     }
 }
 
@@ -480,9 +578,9 @@ impl DocInvariants for RetailAgentSettlement {
                 ctx,
                 HolderKind::Bank,
                 &draft.doc.org,
-                engine::cash::HolderRef::new(bank.id()),
+                module_sdk_ledger::cash::HolderRef::new(bank.id()),
             )?;
-            if holder.currency != kernel::Currency::UAH.as_str() {
+            if holder.currency != module_sdk_ledger::kernel::Currency::UAH.as_str() {
                 errors.push(FieldError::new(
                     AgentSettlementHeader::F.bank_account.name(),
                     format!(
@@ -494,11 +592,9 @@ impl DocInvariants for RetailAgentSettlement {
         }
         let rows = &draft.tables.buyer_payments;
         check_payments(rows, AgentSettlementTables::F.buyer_payments.name(), errors);
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
+        // saturate: a payment without an amount adds nothing to the total; its row is refused
         let gross: Amount = rows.iter().map(|r| r.amount.unwrap_or_default()).sum();
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
+        // saturate: a transfer without a withheld fee has none
         let fee = draft.header.withheld_fee.unwrap_or_default();
         let f = AgentSettlementHeader::F.withheld_fee.name();
         if fee.is_negative() {
@@ -508,8 +604,8 @@ impl DocInvariants for RetailAgentSettlement {
                 f,
                 format!(
                     "Комісія {} не може перевищувати суму оплат покупців у переказі {}",
-                    kernel::format_amount_ua(fee),
-                    kernel::format_amount_ua(gross)
+                    module_sdk_ledger::kernel::format_amount_ua(fee),
+                    module_sdk_ledger::kernel::format_amount_ua(gross)
                 ),
             ));
         }
@@ -518,35 +614,73 @@ impl DocInvariants for RetailAgentSettlement {
 }
 
 /// «Надходження від платіжного агента» на підставі «Оплати через платіжного агента»: the agent,
-/// its contract and the payments of the register.
+/// its contract and the payments of the register not transferred yet.
 impl FromBasis<RetailAgentPayment> for RetailAgentSettlement {
     fn from_basis(
         basis: &DocDraft<RetailAgentPayment>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let h = AgentSettlementHeader::F;
         doc.header.write_opt(h.agent, basis.header.agent);
         doc.header
             .write_opt(h.agent_contract, basis.header.agent_contract);
+        let left = taken.rest(|took| payments_left(&basis.tables.buyer_payments, took))?;
         let f = AgentPaymentLine::F;
         let rows: Vec<Row> = basis
             .tables
             .buyer_payments
             .iter()
-            .map(|r| {
+            .zip(left.get())
+            .filter(|(r, left)| r.amount.is_none() || left.is_positive())
+            .map(|(r, left)| {
                 let mut row = Row::new();
                 row.write_opt(f.counterparty, r.counterparty);
                 row.write_opt(f.contract, r.contract);
                 row.write_opt(f.order, r.order.clone());
-                row.write_opt(f.amount, r.amount);
+                row.write_opt(f.amount, r.amount.map(|_| *left));
                 row
             })
             .collect();
         *doc.rows_mut(AgentSettlementTables::F.buyer_payments.name()) = rows;
-        Ok(taken.whole())
+        Ok(left.map(|_| ()))
     }
+}
+
+/// What the agent has not transferred yet of every payment of the register `paid`: the payment less
+/// what the posted transfers on the register (`took`) credited for the same buyer, contract and
+/// order.
+fn payments_left(
+    paid: &[<AgentPaymentLine as FieldSet>::Draft],
+    took: &[Document],
+) -> Result<Vec<Amount>> {
+    let table = AgentSettlementTables::F.buyer_payments;
+    let mut credited: Vec<<AgentPaymentLine as FieldSet>::Draft> = Vec::new();
+    for doc in took
+        .iter()
+        .filter(|d| d.doc_type == RetailAgentSettlement::CODE)
+    {
+        credited.extend(doc.table_draft(table).strict()?);
+    }
+    Ok(paid
+        .iter()
+        .map(|payment| {
+            let Some(mut left) = payment.amount else {
+                return Amount::ZERO;
+            };
+            for c in credited.iter_mut().filter(|c| {
+                (c.counterparty, c.contract, &c.order)
+                    == (payment.counterparty, payment.contract, &payment.order)
+            }) {
+                let Some(had) = c.amount else { continue };
+                let used = had.min_of(left);
+                left -= used;
+                c.amount = Some(had - used);
+            }
+            left
+        })
+        .collect())
 }
 
 /// Registers the document type.
@@ -554,7 +688,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(RetailAgentSettlementType)
         .place(crate::model::MODULE, 81)
         // The money credited to the bank account.
-        .legal_paths(engine::cash::register::RULES)
+        .legal_paths(module_sdk_ledger::cash::register::RULES)
         .typed::<RetailAgentSettlement>()
         .invariants()
         .based_on::<RetailAgentPayment>();

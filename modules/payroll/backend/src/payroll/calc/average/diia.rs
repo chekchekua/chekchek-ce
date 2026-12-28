@@ -3,9 +3,9 @@
 //! of a month of the minimum contribution and the cap of the benefit.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::FractionalDays;
-use kernel::trace::Source;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::trace::Source;
+use module_sdk_ledger::prelude::*;
 
 use super::{AverageInputs, AverageMonth, Cap, CapKind, min_wage_src};
 
@@ -55,7 +55,7 @@ impl AverageInputs<'_> {
     /// ([`Self::months_1266_of`]).
     pub(super) fn diia_esv_paid(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         period: Period,
         earnings: Amount,
         rule: DiiaBase,
@@ -107,7 +107,7 @@ impl AverageInputs<'_> {
     /// unverified).
     pub(super) fn diia_benefit_cap(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
         months: &[AverageMonth],
         (avg_days, avg_days_src): &crate::payroll::model::rates::AvgMonthDays,

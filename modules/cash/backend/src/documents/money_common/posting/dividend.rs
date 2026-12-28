@@ -2,8 +2,8 @@
 //! «Витрачання на сплату дивідендів» (НП(С)БО 1, дод. 3, рядок 3355), not more than is left to
 //! pay to the participant before the document ([`crate::documents::money_common::dividends`]).
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::{Input, Plan, cash_flow};
 use crate::documents::money_common::dividends::{DIVIDENDS_ACCOUNT, due, excess_message};

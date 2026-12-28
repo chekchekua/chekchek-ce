@@ -39,6 +39,7 @@ pub mod json_sql;
 pub mod literal_codes;
 pub mod module_surface;
 pub mod newtype_transparent;
+pub mod orphan_tests;
 pub mod policy_readers;
 pub mod print_literals;
 pub mod raw_id_params;
@@ -228,6 +229,7 @@ pub const RULES: &[Rule] = &[
     empty_declarations::RULE,
     module_surface::RULE,
     dart_server_plan::LOCAL_BASED_ON,
+    orphan_tests::RULE,
 ];
 
 pub fn find(name: &str) -> Option<&'static Rule> {

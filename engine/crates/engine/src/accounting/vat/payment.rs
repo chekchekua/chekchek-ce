@@ -34,24 +34,48 @@
 //! same applies to a payment to a supplier «на підставі» its receipt and to a refund of an advance,
 //! which takes the rates of the advance refunded ([`advance_lines`]).
 
-use kernel::{Amount, Date, Decimal, Id, MomentBound};
+use std::rc::Rc;
+
+use kernel::{Amount, Date, Decimal, Id, Moment, MomentBound};
 
 use super::rates::VAT_NOT_OBJECT;
-use super::{IN, OUT};
+use super::{IN, OUT, prior_invoice};
 use crate::accounting::caps::Cap;
 use crate::accounting::catalogs::counterparty_vat_payer_on;
 use crate::accounting::chart::acc::Item;
-use crate::accounting::registers::vat_events::VatEventKind;
-use crate::accounting::settlements::{PositionPart, Side};
+use crate::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
+use crate::accounting::settlements::{self, DealKey, PositionPart, Side};
 use crate::document::Document;
 use crate::error::Result;
 use crate::fields::{Fields, Row};
 use crate::platform::catalog::CatalogItem;
 use crate::platform::ledger::registers::{Exclude, StoredMovement};
 use crate::posting::PostingReads;
+use crate::posting::memo::replayed;
 use crate::tax_profile::TaxProfileReadExt;
 use crate::typed::Kind;
-use crate::typed::TypedRow;
+use crate::typed::{RegisterRecord, TypedRow};
+
+/// The advance under a contract «без ПДВ» moved to another contract is a refund and a new payment
+/// too, and the new payment takes the rates of the invoice for payment under the contract that
+/// takes it. Formerly such an advance left its contract without an event, and the invoice was not
+/// read.
+pub const ADVANCE_MOVE_CHANGES_SUBJECT: crate::accounting::rule_start::ChangedRule =
+    crate::accounting::rule_start::ChangedRule {
+        code: "vat.advance_move_changes_subject",
+        change: "аванс за договором без ПДВ, перенесений на інший договір, – це повернення й нова оплата зі ставками її рахунка",
+        given_in: &[crate::rule_start::GivenIn::VatReturn],
+    };
+
+/// The money of returned goods that a «Ручна операція» credits to the next supply under the same
+/// contract is an advance, the first event on the date of the operation (п. 187.1 «а» ПКУ). Formerly
+/// the operation charged no VAT, and the whole VAT was charged by the date of the shipment.
+pub const OVERPAYMENT_CREDITED_BY_HAND: crate::accounting::rule_start::ChangedRule =
+    crate::accounting::rule_start::ChangedRule {
+        code: "vat.overpayment_credited_by_hand",
+        change: "переплата після повернення чи знижки, зарахована «Ручною операцією» в оплату майбутньої поставки, – це аванс, і ПДВ з нього нараховано датою операції",
+        given_in: &[crate::rule_start::GivenIn::VatReturn],
+    };
 
 /// What the money pays for, by rate: `(rate code, weight)` lines of the goods of a document, the
 /// open advance or the open debt of a contract ([`vat_by_rates`] splits an amount by them).
@@ -64,8 +88,9 @@ pub type RateLines = Vec<(String, Decimal)>;
 ///   filled «на підставі» or by the bank statement), or else the document the payment is entered
 ///   «на підставі», when it is an invoice for payment or a sale to a customer
 ///   (`Cap::Supply(Customer)`).
-/// * For a supplier (`Side::Supplier`): the receipt from the supplier that the payment is entered
-///   «на підставі» (`Cap::Supply(Supplier)`: «Надходження товарів», of fixed assets). The «У т.ч.
+/// * For a supplier (`Side::Supplier`): the supplier's invoice that the payment names
+///   (`Cap::SupplierInvoiceForPayment`), or else that invoice or the receipt that the payment is
+///   entered «на підставі» (`Cap::Supply(Supplier)`: «Надходження товарів», of fixed assets). The «У т.ч.
 ///   ПДВ» of the payment is the VAT of the goods paid for (п. 193.1, 198.3 ПКУ), while the tax
 ///   credit itself comes from the supplier's tax invoice (п. 198.6).
 ///
@@ -78,8 +103,12 @@ pub fn paid_base(
     counterparty: &Id,
 ) -> Result<Option<Document>> {
     let app = ctx.app();
-    let named = if side == Side::Customer {
-        let invoices = app.documents_with(Cap::InvoiceForPayment);
+    let invoice_cap = match side {
+        Side::Customer => Cap::InvoiceForPayment,
+        Side::Supplier => Cap::SupplierInvoiceForPayment,
+    };
+    let named = {
+        let invoices = app.documents_with(invoice_cap);
         app.document_meta(&payment.doc_type)
             .into_iter()
             .flat_map(|m| m.fields.iter())
@@ -91,20 +120,13 @@ pub fn paid_base(
             .map(|f| payment.header.get_id(&f.name))
             .find_map(|r| r.transpose())
             .transpose()?
-    } else {
-        None
     };
     for id in [named, payment.based_on].into_iter().flatten() {
         let Some(base) = ctx.document_opt(&id)? else {
             continue;
         };
-        let pays = match side {
-            Side::Customer => {
-                app.document_has(&base.doc_type, Cap::InvoiceForPayment)
-                    || app.document_has(&base.doc_type, Cap::Supply(Side::Customer))
-            }
-            Side::Supplier => app.document_has(&base.doc_type, Cap::Supply(Side::Supplier)),
-        };
+        let pays = app.document_has(&base.doc_type, invoice_cap)
+            || app.document_has(&base.doc_type, Cap::Supply(side));
         // Takes the deal party of a base from another module by its role.
         if pays && crate::document::party::deal_party_id(app, &base)? == Some(*counterparty) {
             return Ok(Some(base));
@@ -113,36 +135,88 @@ pub fn paid_base(
     Ok(None)
 }
 
-/// Returns the rate code of a `vat_events` movement: `attrs.vatRate` when the producer wrote a
-/// known code (it tells the zero rates and `EXEMPT` apart), or else by `rateBp`, or else from its
-/// amounts ([`super::VatRates::undeclared_code`]). This is how `mod-vat` decodes the first event.
-fn event_rate(rates: &super::VatRates, m: &StoredMovement) -> Result<String> {
-    let declared = m
-        .attrs_as::<super::attrs::VatEventAttrs>()?
-        .vat_rate
-        .filter(|r| super::rates::is_known_rate(r.code()));
-    if let Some(rate) = declared {
-        return Ok(rate.code().to_string());
+/// A `vat_events` movement of a contract as [`by_rate`] counts it.
+struct RateEvent {
+    moment: Moment,
+    recorder: Id,
+    /// The invoice for payment of the event.
+    invoice: Option<Id>,
+    /// `attrs.vatRate` when the producer wrote a known code (it tells the zero rates and `EXEMPT`
+    /// apart).
+    declared: Option<&'static str>,
+    rate_bp: i64,
+    amount_with_vat: Amount,
+    vat_amount: Amount,
+    /// What the event adds to the payments and to the shipments of its rate.
+    paid: Amount,
+    shipped: Amount,
+}
+
+impl RateEvent {
+    fn of(m: &StoredMovement) -> Result<RateEvent> {
+        let f = VatEventRecord::F;
+        let amount_with_vat = m.row.amount(f.amount_with_vat.name())?;
+        let value = amount_with_vat.abs();
+        let signed = if m.sign < 0 { -value } else { value };
+        let (paid, shipped) = match m.row.dim("event").and_then(VatEventKind::parse) {
+            // The money that a payment agent credited is the buyer's payment; what the agent still
+            // holds is not a payment yet.
+            Some(VatEventKind::Payment | VatEventKind::AgentCredit) => (signed, Amount::ZERO),
+            Some(VatEventKind::Shipment | VatEventKind::PriceIncrease) => (Amount::ZERO, signed),
+            Some(VatEventKind::Return) => (Amount::ZERO, -value),
+            // The special events and the codes the core does not know are no payment or shipment of
+            // the contract.
+            Some(
+                VatEventKind::MinBase
+                | VatEventKind::Conditional
+                | VatEventKind::NotObject
+                | VatEventKind::NotObjectUse
+                | VatEventKind::PartialUse
+                | VatEventKind::ExemptUse
+                | VatEventKind::AssetLiquidation
+                | VatEventKind::DocumentCredit
+                | VatEventKind::PayableWriteOff
+                | VatEventKind::AgentHeld,
+            )
+            | None => (Amount::ZERO, Amount::ZERO),
+        };
+        Ok(RateEvent {
+            moment: m.moment,
+            recorder: m.recorder_id,
+            invoice: m.row.dim_id(settlements::invoice::dim())?,
+            declared: m
+                .attrs_as::<super::attrs::VatEventAttrs>()?
+                .vat_rate
+                .filter(|r| super::rates::is_known_rate(r.code()))
+                .map(|r| r.code()),
+            rate_bp: m.row.int(f.rate_bp.name())?,
+            amount_with_vat,
+            vat_amount: m.row.amount(f.vat_amount.name())?,
+            paid,
+            shipped,
+        })
     }
-    rates
-        .undeclared_code(
-            m.row.int(
-                crate::accounting::registers::vat_events::VatEventRecord::F
-                    .rate_bp
-                    .name(),
-            )?,
-            m.row.amount(
-                crate::accounting::registers::vat_events::VatEventRecord::F
-                    .amount_with_vat
-                    .name(),
-            )?,
-            m.row.amount(
-                crate::accounting::registers::vat_events::VatEventRecord::F
-                    .vat_amount
-                    .name(),
-            )?,
-        )
-        .map(str::to_string)
+
+    /// Returns the rate code of the event: the declared one, or else by `rateBp`, or else from its
+    /// amounts ([`super::VatRates::undeclared_code`]). This is how `mod-vat` decodes the first
+    /// event.
+    fn rate(&self, rates: &super::VatRates) -> Result<String> {
+        if let Some(rate) = self.declared {
+            return Ok(rate.to_string());
+        }
+        rates
+            .undeclared_code(self.rate_bp, self.amount_with_vat, self.vat_amount)
+            .map(str::to_string)
+    }
+}
+
+/// The key of the events of a contract in the memo of a replay ([`replayed`]).
+#[derive(PartialEq, Eq, Hash)]
+struct OfContract {
+    org: Id,
+    direction: &'static str,
+    counterparty: Id,
+    contract: Id,
 }
 
 /// Returns the open advance of a contract by rate before `before`, as `(rate code, amount)` lines
@@ -216,81 +290,63 @@ fn by_rate(
     contract: &Id,
 ) -> Result<std::collections::BTreeMap<String, (Amount, Amount)>> {
     // The counterparty is the first dimension of `vat_events`: a bounded read of one key.
-    let movements = ctx.key_movements(
-        super::VAT_EVENTS,
-        &q.payment.org,
-        &crate::registers::RegKey::of(q.counterparty)
-            .eq("contract", contract)
-            .eq("direction", direction_of(q.side)),
-        None,
-        Some(q.before),
-    )?;
+    let direction = direction_of(q.side);
+    let read = |before: Option<MomentBound>| -> Result<Vec<RateEvent>> {
+        ctx.key_movements(
+            super::VAT_EVENTS,
+            &q.payment.org,
+            &crate::registers::RegKey::of(q.counterparty)
+                .eq("contract", contract)
+                .eq("direction", direction),
+            None,
+            before,
+        )?
+        .iter()
+        .map(RateEvent::of)
+        .collect()
+    };
+    // A replay of the documents of the contract reads its events once, all of them.
+    let of_contract = OfContract {
+        org: q.payment.org,
+        direction,
+        counterparty: q.counterparty,
+        contract: *contract,
+    };
+    let whole = || read(None).map(Rc::new);
+    let events = match replayed(ctx, of_contract, whole)? {
+        Some(events) => events,
+        None => Rc::new(read(Some(q.before))?),
+    };
+    let events = || events.iter().filter(|e| q.before.includes(e.moment));
     // Money referred to an invoice for payment settles the supplies of that invoice (a payment) or
     // returns the advance of the invoice and the money paid without one (a refund), so only their
-    // events count (`crate::accounting::settlements::invoice`).
-    let invoice = match q.side {
-        Side::Customer => crate::accounting::settlements::invoice_key(
-            ctx,
-            q.payment,
-            crate::typed::Ref::new(q.counterparty),
-        )?,
-        Side::Supplier => crate::accounting::settlements::DealKey::Contract,
-    };
-    let dim = crate::accounting::settlements::invoice::dim();
-    let movements: Vec<StoredMovement> = match invoice {
-        crate::accounting::settlements::DealKey::Contract => movements,
-        // The keys the money reaches: for a payment, its deal; for a refund, the advance of its
-        // deal and the money paid without an invoice.
-        key @ (crate::accounting::settlements::DealKey::Unassigned
-        | crate::accounting::settlements::DealKey::Invoice(_)) => {
-            let reached = key.reach(q.refund, std::iter::empty());
-            let mut kept = Vec::new();
-            for m in movements {
-                if reached.contains(&m.row.dim_id(dim)?) {
-                    kept.push(m);
-                }
-            }
-            kept
+    // events count (`settlements::invoice`).
+    let party = crate::typed::Ref::new(q.counterparty);
+    let mut invoice = settlements::invoice_key_of(ctx, q.payment, q.side, party)?;
+    // A supplier's contract without events by invoice is settled as a whole
+    // (`settlements::invoice::settled_key`).
+    if q.side == Side::Supplier
+        && invoice == DealKey::Unassigned
+        && events().all(|e| e.invoice.is_none())
+    {
+        invoice = DealKey::Contract;
+    }
+    // The keys the money reaches: for a payment, its deal; for a refund, the advance of its deal
+    // and the money paid without an invoice. `None`: every key of the contract.
+    let reached = match invoice {
+        DealKey::Contract => None,
+        key @ (DealKey::Unassigned | DealKey::Invoice(_)) => {
+            Some(key.reach(q.refund, std::iter::empty()))
         }
     };
     // Rate → (payments, shipments), signed amounts with VAT.
     let mut by_rate: std::collections::BTreeMap<String, (Amount, Amount)> = Default::default();
-    for m in movements
-        .into_iter()
-        .filter(|m| m.recorder_id != q.payment.id)
-    {
-        let value = m
-            .row
-            .amount(
-                crate::accounting::registers::vat_events::VatEventRecord::F
-                    .amount_with_vat
-                    .name(),
-            )?
-            .abs();
-        let signed = if m.sign < 0 { -value } else { value };
-        let entry = by_rate.entry(event_rate(rates, &m)?).or_default();
-        match m.row.dim("event").and_then(VatEventKind::parse) {
-            // The money that a payment agent credited is the buyer's payment; what the agent still
-            // holds is not a payment yet.
-            Some(VatEventKind::Payment | VatEventKind::AgentCredit) => entry.0 += signed,
-            Some(VatEventKind::Shipment | VatEventKind::PriceIncrease) => entry.1 += signed,
-            Some(VatEventKind::Return) => entry.1 -= value,
-            // The special events and the codes the core does not know are no payment or shipment of
-            // the contract.
-            Some(
-                VatEventKind::MinBase
-                | VatEventKind::Conditional
-                | VatEventKind::NotObject
-                | VatEventKind::NotObjectUse
-                | VatEventKind::PartialUse
-                | VatEventKind::ExemptUse
-                | VatEventKind::AssetLiquidation
-                | VatEventKind::DocumentCredit
-                | VatEventKind::PayableWriteOff
-                | VatEventKind::AgentHeld,
-            )
-            | None => {}
-        }
+    for e in events().filter(|e| {
+        e.recorder != q.payment.id && reached.as_ref().is_none_or(|r| r.contains(&e.invoice))
+    }) {
+        let entry = by_rate.entry(e.rate(rates)?).or_default();
+        entry.0 += e.paid;
+        entry.1 += e.shipped;
     }
     Ok(by_rate)
 }
@@ -346,6 +402,91 @@ pub fn row_rate(r: &Row, item: &CatalogItem, default: &str) -> Result<String> {
 /// that is not an object of VAT is left out (ст. 196, п. 201.1 ПКУ: no tax invoice, no first
 /// event).
 pub fn goods_lines(ctx: &dyn crate::posting::BoundedReads, doc: &Document) -> Result<RateLines> {
+    lines_of(ctx, doc, RowsVat::Own)
+}
+
+/// Whose rate «Звільнено» of the rows of a supply is. A document of an organization or of a seller
+/// that is not a VAT payer has it in every row, because the document singles out no VAT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowsVat {
+    /// The rate of the supply: both sides are VAT payers.
+    Own,
+    /// The seller is a VAT payer, the buyer is not. The price has the VAT of the seller (п. 188.1,
+    /// 193.1 ПКУ): the rate of the card of the item, or the basic one.
+    InPrice,
+    /// The seller was not a VAT payer: no VAT in the price (ст. 180, п. 201.1 ПКУ).
+    NonPayer,
+}
+
+impl PaymentQuery<'_> {
+    /// [`rows_vat`] between the parties of the payment.
+    pub(super) fn rows_vat(
+        &self,
+        ctx: &dyn crate::posting::BoundedReads,
+        date: Date,
+    ) -> Result<RowsVat> {
+        rows_vat(
+            ctx,
+            &self.payment.org,
+            (self.side, &self.counterparty),
+            date,
+        )
+    }
+}
+
+/// [`RowsVat`] of a supply between `org` and the counterparty on the side given, by their status on
+/// its `date`.
+pub(super) fn rows_vat(
+    ctx: &dyn crate::posting::BoundedReads,
+    org: &Id,
+    (side, counterparty): (Side, &Id),
+    date: Date,
+) -> Result<RowsVat> {
+    let organization = ctx.is_vat_payer(org, date)?;
+    Ok(match side {
+        Side::Customer if organization => RowsVat::Own,
+        Side::Customer => RowsVat::NonPayer,
+        Side::Supplier if !supplier_is_payer(ctx, counterparty, date)? => RowsVat::NonPayer,
+        Side::Supplier if organization => RowsVat::Own,
+        Side::Supplier => RowsVat::InPrice,
+    })
+}
+
+/// Whether the supplier was a VAT payer on `date`.
+fn supplier_is_payer(
+    ctx: &dyn crate::posting::BoundedReads,
+    supplier: &Id,
+    date: Date,
+) -> Result<bool> {
+    match ctx.catalog_item_opt(supplier)? {
+        Some(card) => counterparty_vat_payer_on(&card.data, date),
+        None => Ok(false),
+    }
+}
+
+/// The rate of a row: its own, else by the card of its item ([`row_rate`]); «Звільнено» is read by
+/// [`RowsVat`].
+fn line_rate(r: &Row, item: &CatalogItem, standard: &str, vat: RowsVat) -> Result<String> {
+    let own = row_rate(r, item, standard)?;
+    if own != super::treatment::VAT_EXEMPT {
+        return Ok(own);
+    }
+    Ok(match vat {
+        RowsVat::Own => own,
+        RowsVat::NonPayer => super::treatment::VAT_NON_PAYER.to_string(),
+        RowsVat::InPrice => match super::supply::card_rate(item)? {
+            Some(rate) => rate.code().to_string(),
+            None => standard.to_string(),
+        },
+    })
+}
+
+/// [`goods_lines`] with «Звільнено» of the rows read by `vat`.
+fn lines_of(
+    ctx: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    vat: RowsVat,
+) -> Result<RateLines> {
     // A row whose item has no rate takes the basic rate on the date of the document (пп. «а»
     // п. 193.1 ПКУ, [`super::item_rate`]).
     let rates = super::VatRates::on(ctx, doc.date)?;
@@ -365,10 +506,91 @@ pub fn goods_lines(ctx: &dyn crate::posting::BoundedReads, doc: &Document) -> Re
             if item.catalog_type != Item::CODE {
                 continue;
             }
-            out.push((row_rate(r, &item, standard)?, row_weight(r, None)?));
+            out.push((line_rate(r, &item, standard, vat)?, row_weight(r, None)?));
         }
     }
     Ok(out)
+}
+
+/// The lines `supplied` of the document `base` without the goods returned and with the prices
+/// changed before the payment `q`: what the payment pays for is what is kept, at its prices
+/// (п. 188.1, 192.1 ПКУ). After a discount of 2 268,00 on the goods at 20 % of a sale of 45 360,00
+/// at 20 % and 56 496,00 at 7 %, half of the rest holds 3 591,00 + 1 848,00 of VAT, not the shares
+/// of the sale. A supply returned in full keeps its own lines: a payment for it is an advance on
+/// the same goods.
+fn kept_lines(
+    ctx: &dyn crate::posting::BoundedReads,
+    q: &PaymentQuery<'_>,
+    base: &Document,
+    supplied: RateLines,
+) -> Result<RateLines> {
+    // One rate takes the whole payment, whatever was returned.
+    if supplied.iter().all(|(rate, _)| *rate == supplied[0].0) {
+        return Ok(supplied);
+    }
+
+    let mut kept = supplied.clone();
+    for doc in settlements::allocation::documents_of(ctx, base, q.side, &q.payment.id)? {
+        let changes = [Cap::SupplyReturn(q.side), Cap::SupplyPriceChange(q.side)];
+        if q.before.includes(doc.moment())
+            && changes
+                .iter()
+                .any(|c| ctx.app().document_has(&doc.doc_type, *c))
+        {
+            kept.extend(changed_lines(ctx, &doc)?);
+        }
+    }
+    if kept.len() == supplied.len() {
+        return Ok(supplied);
+    }
+
+    let mut by_rate: RateLines = Vec::new();
+    for (rate, weight) in kept {
+        match by_rate.iter_mut().find(|(r, _)| *r == rate) {
+            Some((_, sum)) => *sum += weight,
+            None => by_rate.push((rate, weight)),
+        }
+    }
+    by_rate.retain(|(_, weight)| weight.is_sign_positive() && !weight.is_zero());
+    Ok(if by_rate.is_empty() {
+        supplied
+    } else {
+        by_rate
+    })
+}
+
+/// What a return or a change of the price `doc` adds to the lines of its supply, by the rates of its
+/// events: a return and a decrease are negative. The events are in hryvnias and the lines in the
+/// currency of the contract, so the weights are taken at the rate of the document's settlements.
+fn changed_lines(ctx: &dyn crate::posting::BoundedReads, doc: &Document) -> Result<RateLines> {
+    let rates = super::VatRates::on(ctx, doc.date)?;
+    let settled = settlements::SettlementRecord::F;
+    let (mut uah, mut cur) = (Amount::ZERO, Amount::ZERO);
+    let mut events: RateLines = Vec::new();
+    for m in ctx.recorder_movements(&doc.id)? {
+        if m.register == settlements::REGISTER {
+            uah += m.row.amount(settled.amount.name())?.abs();
+            cur += m.row.amount(settled.cur_amount.name())?.abs();
+        } else if m.register == super::event::VAT_EVENTS {
+            let event = VatEventRecord::from_movement(&m)?;
+            let gross = event.amount_with_vat.abs().decimal();
+            let change = if event.event == VatEventKind::Return {
+                -gross
+            } else if event.event == VatEventKind::PriceIncrease {
+                gross
+            } else {
+                continue;
+            };
+            events.push((RateEvent::of(&m)?.rate(&rates)?, change));
+        }
+    }
+    if uah.is_zero() || cur.is_zero() {
+        return Ok(events);
+    }
+    Ok(events
+        .into_iter()
+        .map(|(rate, change)| (rate, change * cur.decimal() / uah.decimal()))
+        .collect())
 }
 
 /// One rate of a payment split by the goods it pays for: the part of the payment and its VAT.
@@ -475,16 +697,83 @@ pub struct PaidVat {
     source: PaidSource,
     /// `(rate, weight)` of what is paid for: the goods, the advance refunded, the debt by events.
     lines: RateLines,
-    /// [`PaidSource::Debt`]: the settlement debt of the contract that the payment settles first (gross), and its VAT.
+    /// [`PaidSource::Debt`]: the settlement debt of the contract that the payment settles first
+    /// (gross), and its VAT.
     debt: (Amount, Amount),
-    /// [`PaidSource::Debt`]: the part of [`Self::debt`] that the first event never saw, that is, the debt above the debt shown by the events (the shipment was before the organization became a VAT payer, п. 187.1, 201.1 ПКУ). It is paid first (it is the oldest), with the VAT the settlements hold for it, and it is no first event.
+    /// [`PaidSource::Debt`]: the part of [`Self::debt`] that the first event never saw, that is, the
+    /// debt above the debt shown by the events (the shipment was before the organization became a
+    /// VAT payer, п. 187.1, 201.1 ПКУ). It is paid first (it is the oldest), with the VAT the
+    /// settlements hold for it, and it is no first event.
     unseen: Amount,
     /// The rate of the payment: the rate of the part above the debt.
     rate: String,
     rates: super::VatRates,
+    /// The status of the parties at the supply. When the seller or the buyer was not a VAT payer,
+    /// the money is no first event (п. 187.1, 198.1, 198.2 ПКУ); a seller who was one has the VAT in
+    /// the price, which the purpose of the payment names.
+    supply: RowsVat,
 }
 
 impl PaidVat {
+    /// Whether the rates are only those of the item cards: the document paid for singles out no
+    /// VAT, though the seller has it in the price, so the accountant may know the rate better.
+    pub fn is_by_cards(&self) -> bool {
+        self.supply == RowsVat::InPrice && self.is_of_goods()
+    }
+
+    fn is_of_goods(&self) -> bool {
+        matches!(self.source, PaidSource::Goods(_))
+    }
+
+    /// Whether the goods paid for were supplied when the seller or the buyer was not a VAT payer.
+    fn is_of_untaxed_goods(&self) -> bool {
+        self.supply != RowsVat::Own && self.is_of_goods()
+    }
+
+    /// The VAT that the settlements hold for the part `paid` of the debt the first event never saw.
+    fn unseen_vat(&self, paid: Amount) -> Amount {
+        let (debt, debt_vat) = self.debt;
+        let events_vat: Amount = vat_by_rates(&self.rates, &self.lines, debt - self.unseen)
+            .iter()
+            .map(|p| p.vat)
+            .sum();
+        super::liability::share(
+            (debt_vat - events_vat).max_of(Amount::ZERO),
+            paid,
+            self.unseen,
+        )
+    }
+
+    /// The VAT of `amount` that the books of the organization know: without the VAT that is only in
+    /// the price of the seller.
+    pub fn booked_vat(&self, amount: Amount) -> Amount {
+        if self.is_of_untaxed_goods() {
+            return Amount::ZERO;
+        }
+        let only_in_price = match self.pieces(amount).0 {
+            Some(unseen) if self.supply == RowsVat::InPrice => {
+                unseen.vat - self.unseen_vat(unseen.gross).min_of(unseen.vat)
+            }
+            Some(_) | None => Amount::ZERO,
+        };
+        self.vat(amount) - only_in_price
+    }
+
+    /// The same money at the rate `rate` that the accountant took from the document of the
+    /// supplier; nothing changes unless [`Self::is_by_cards`].
+    pub fn at_supplier_rate(mut self, rate: &str) -> Self {
+        if self.is_by_cards() {
+            self.lines = vec![(rate.to_string(), 1.into())];
+        }
+        self
+    }
+
+    /// The rate of the largest part of what is paid for.
+    pub fn lines_rate(&self) -> Option<String> {
+        let whole = Amount::new(self.lines.iter().map(|(_, weight)| *weight).sum());
+        main_rate(&vat_by_rates(&self.rates, &self.lines, whole)).map(str::to_string)
+    }
+
     /// Where the lines come from.
     pub fn source(&self) -> PaidSource {
         self.source
@@ -507,21 +796,20 @@ impl PaidVat {
                 (None, vat_by_rates(&self.rates, &self.lines, amount), None)
             }
             PaidSource::Debt => {
-                let (debt, debt_vat) = self.debt;
+                let (debt, _) = self.debt;
                 let settled = amount.min_of(debt).max_of(Amount::ZERO);
                 let unseen_paid = settled.min_of(self.unseen);
                 let unseen = (!unseen_paid.is_zero()).then(|| {
-                    // The VAT the settlements hold for the debt the events do not know.
-                    let events_vat: Amount =
-                        vat_by_rates(&self.rates, &self.lines, debt - self.unseen)
-                            .iter()
-                            .map(|p| p.vat)
-                            .sum();
-                    let vat = super::liability::share(
-                        (debt_vat - events_vat).max_of(Amount::ZERO),
-                        unseen_paid,
-                        self.unseen,
-                    );
+                    let vat = self.unseen_vat(unseen_paid);
+                    // The price of a supplier who is a VAT payer has VAT, which the books of the
+                    // buyer do not hold.
+                    if vat.is_zero() && self.supply == RowsVat::InPrice {
+                        return RatePart {
+                            rate: self.rate.clone(),
+                            gross: unseen_paid,
+                            vat: super::math::in_gross(&self.rates, unseen_paid, &self.rate),
+                        };
+                    }
                     // Without VAT this is the shipment of a seller who was not a VAT payer (the
                     // debt from before the registration, ст. 180, п. 201.1 ПКУ): no first event.
                     let rate = if vat.is_zero() {
@@ -569,6 +857,9 @@ impl PaidVat {
     /// and the advance would rise on the event of the debt, giving a lot at 7 % with 392,52 of VAT
     /// instead of 1 000,00 at 20 %.
     pub fn first_event_parts(&self, amount: Amount) -> Vec<RatePart> {
+        if self.is_of_untaxed_goods() {
+            return Vec::new();
+        }
         let (_, seen, rest) = self.pieces(amount);
         let mut parts = merge(seen.into_iter());
         if let Some(rest) = rest {
@@ -592,6 +883,9 @@ impl PaidVat {
     /// supplies before the registration as a VAT payer). Its payment writes no `vat_events`
     /// movement.
     pub fn outside_first_event(&self, amount: Amount) -> Amount {
+        if self.is_of_untaxed_goods() {
+            return amount;
+        }
         // saturate: without a piece of the debt that the first event never saw, nothing is outside
         // the first event.
         self.pieces(amount).0.map_or(Amount::ZERO, |p| p.gross)
@@ -696,127 +990,144 @@ pub fn resolve(
         Some(code) => code,
         None => q.rate,
     };
-    let make = |source, lines, debt, unseen, rates| PaidVat {
+    let paid = |source, lines| PaidVat {
         source,
         lines,
-        debt,
-        unseen,
+        debt: (Amount::ZERO, Amount::ZERO),
+        unseen: Amount::ZERO,
         rate: tail_rate.to_string(),
-        rates,
+        rates: rates.clone(),
+        supply: RowsVat::Own,
     };
     // If nothing that the money pays for is found, it gets the rate of the payment, or no VAT if
     // the regime says so.
-    let nothing = |rates| {
-        untaxed.map(|code| PaidVat {
-            source: PaidSource::Untaxed,
-            lines: RateLines::new(),
-            debt: (Amount::ZERO, Amount::ZERO),
-            unseen: Amount::ZERO,
-            rate: code.to_string(),
-            rates,
-        })
-    };
+    let nothing = || untaxed.map(|_| paid(PaidSource::Untaxed, RateLines::new()));
     if q.refund {
         let Some(contract) = q.contract else {
-            return Ok(nothing(rates));
+            return Ok(nothing());
         };
         let lines = advance_lines(ctx, &rates, q, &contract)?;
         if lines.is_empty() {
-            return Ok(nothing(rates));
+            return Ok(nothing());
         }
-        return Ok(Some(make(
-            PaidSource::Advance,
-            lines,
-            (Amount::ZERO, Amount::ZERO),
-            Amount::ZERO,
-            rates,
-        )));
+        return Ok(Some(paid(PaidSource::Advance, lines)));
     }
     if let Some(base) = paid_base(ctx, doc, q.side, &q.counterparty)? {
-        let lines = goods_lines(ctx, &base)?;
-        if !lines.is_empty() {
-            return Ok(Some(make(
-                PaidSource::Goods(base.id),
-                lines,
-                (Amount::ZERO, Amount::ZERO),
-                Amount::ZERO,
-                rates,
-            )));
+        // `None`: the goods were supplied before the registration, so the debt says what is paid.
+        if let Some((base, supply)) = prior_invoice::goods_paid(ctx, q, base)? {
+            let lines = kept_lines(ctx, q, &base, lines_of(ctx, &base, supply)?)?;
+            if !lines.is_empty() {
+                return Ok(Some(PaidVat {
+                    supply,
+                    ..paid(PaidSource::Goods(base.id), lines)
+                }));
+            }
         }
     }
-    let Some(contract) = q.contract else {
-        return Ok(nothing(rates));
-    };
+    // The debt of a buyer who is not a VAT payer holds no VAT, which says nothing of the price of
+    // the supplier: the rate of the payment applies.
+    if q.side == Side::Supplier && !ctx.is_vat_payer(&doc.org, doc.date)? {
+        return Ok(nothing());
+    }
     // The debt of the settlements is in hryvnias, the amount of a payment of a currency holder in
     // its currency: it keeps the rate of the document.
-    if q.foreign_holder {
-        return Ok(nothing(rates));
-    }
+    let debt = match q.contract {
+        Some(contract) if !q.foreign_holder => open_debt(ctx, q, contract, &rates)?,
+        Some(_) | None => None,
+    };
+    Ok(match debt {
+        Some(open) => Some(PaidVat {
+            debt: open.debt,
+            unseen: open.unseen,
+            supply: open.supply,
+            ..paid(PaidSource::Debt, open.lines)
+        }),
+        None => nothing(),
+    })
+}
+
+/// The debt of a contract that a payment settles first ([`PaidSource::Debt`]).
+struct OpenDebt {
+    lines: RateLines,
+    /// The gross and the VAT.
+    debt: (Amount, Amount),
+    /// The part the first event never saw.
+    unseen: Amount,
+    /// The status of the parties when the debt arose.
+    supply: RowsVat,
+}
+
+/// The open debt of `contract` before the payment `q`; `None` when there is none, or when the
+/// events of a payer do not know it.
+fn open_debt(
+    ctx: &dyn crate::posting::BoundedReads,
+    q: &PaymentQuery<'_>,
+    contract: Id,
+    rates: &super::VatRates,
+) -> Result<Option<OpenDebt>> {
+    let doc = q.payment;
     // Leaves out the movements of the payment itself, as its posting (`PostingCtx::balance_total`)
     // and its preview (`mod-cash` `balance_excluding`) do when they read the contract. None of
     // those movements precedes the payment's own moment, so the balance is the same, and the SQL
     // statement is theirs: SQLite then prepares it again once per switch of `query_only`, not
     // twice.
-    let key = crate::accounting::settlements::queries::key(q.counterparty, contract, q.side);
+    let key = settlements::queries::key(q.counterparty, contract, q.side);
+    let without_payment = Exclude::recorder(doc.id);
     let row = ctx.key_balance_total_excluding(
-        crate::accounting::settlements::REGISTER,
+        settlements::REGISTER,
         &doc.org,
         q.before,
         &key,
-        &Exclude::recorder(doc.id),
+        &without_payment,
     )?;
-    let f = crate::accounting::settlements::SettlementRecord::F;
+    let f = settlements::SettlementRecord::F;
     let debt = row.amount(f.amount.name())?;
     if !debt.is_positive() {
-        return Ok(nothing(rates));
+        return Ok(None);
     }
     let debt_vat = row.amount(f.vat_amount.name())?;
-    let lines = debt_lines(ctx, &rates, q, &contract)?;
+    let lines = debt_lines(ctx, rates, q, &contract)?;
     let by_events: Amount = lines.iter().map(|(_, w)| Amount::new(*w)).sum();
     let unseen = (debt - by_events).max_of(Amount::ZERO);
-    // A debt that the events do not know is VAT-free only if it arose while the organization was
-    // not a VAT payer (judged by its first settlement under the contract). A payer's debt without
-    // events (data moved in past the documents) keeps the rate of the payment.
-    let first = ctx
-        .key_movements(
-            crate::accounting::settlements::REGISTER,
-            &doc.org,
-            &key,
-            None,
-            Some(q.before),
-        )?
-        .iter()
-        // Without the payment itself (a payment saved again with a later date).
-        .filter(|m| m.recorder_id != doc.id)
-        .map(|m| m.moment.date)
-        .min();
-    let before_registration = match first {
-        Some(d) if unseen.is_positive() => !ctx.is_vat_payer(&doc.org, d)?,
-        Some(_) | None => false,
+    // A debt that the events do not know is no first event only if it arose while the organization
+    // or the supplier was not a VAT payer (judged by its first settlement under the contract). A
+    // payer's debt without events (data moved in past the documents) keeps the rate of the payment.
+    let first = if unseen.is_positive() {
+        ctx.key_movements(settlements::REGISTER, &doc.org, &key, None, Some(q.before))?
+            .iter()
+            // Without the payment itself (a payment saved again with a later date).
+            .filter(|m| m.recorder_id != doc.id)
+            .map(|m| m.moment.date)
+            .min()
+    } else {
+        // The events know the whole debt.
+        None
     };
-    if before_registration {
-        return Ok(Some(make(
-            PaidSource::Debt,
+    let supply = match first {
+        Some(d) => q.rows_vat(ctx, d)?,
+        None => RowsVat::Own,
+    };
+    if supply != RowsVat::Own {
+        return Ok(Some(OpenDebt {
             lines,
-            (debt, debt_vat),
+            debt: (debt, debt_vat),
             unseen,
-            rates,
-        )));
+            supply,
+        }));
     }
     if !by_events.is_positive() {
-        return Ok(nothing(rates));
+        return Ok(None);
     }
-    let events_vat: Amount = vat_by_rates(&rates, &lines, by_events)
+    let events_vat: Amount = vat_by_rates(rates, &lines, by_events)
         .iter()
         .map(|p| p.vat)
         .sum();
-    Ok(Some(make(
-        PaidSource::Debt,
+    Ok(Some(OpenDebt {
         lines,
-        (by_events.min_of(debt), events_vat),
-        Amount::ZERO,
-        rates,
-    )))
+        debt: (by_events.min_of(debt), events_vat),
+        unseen: Amount::ZERO,
+        supply,
+    }))
 }
 
 /// The part of the money `amount` that is no first event of п. 187.1, 198.2 ПКУ, where a posted
@@ -884,7 +1195,7 @@ pub fn payments_outside_first_event(
     {
         return Ok(true);
     }
-    if !crate::accounting::settlements::accounts::is_nonresident(ctx, &counterparty)? {
+    if !settlements::accounts::is_nonresident(ctx, &counterparty)? {
         return Ok(false);
     }
     Ok(match side {
@@ -1030,13 +1341,38 @@ pub fn payment_direction(
     Ok(match side {
         Side::Customer => Some(OUT),
         Side::Supplier => {
-            let payer = match ctx.catalog_item_opt(counterparty)? {
-                Some(c) => counterparty_vat_payer_on(&c.data, date)?,
-                None => false,
-            };
+            let payer = supplier_is_payer(ctx, counterparty, date)?;
             payer.then_some(IN)
         }
     })
+}
+
+/// What the money of a buyer is for VAT when it reaches the seller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuyerMoney {
+    /// A first event of a taxed supply.
+    Taxed,
+    /// A first event of a supply exempt from VAT (a contract «без ПДВ»): the event has the rate
+    /// without VAT, and the tax invoice «Без ПДВ» is drawn up on the advance (п. 187.1 «а», 201.7
+    /// ПКУ make no exception for the exempt supplies; Порядок № 1307 п. 17, 18).
+    Exempt,
+}
+
+/// What the buyer's money under `contract` is for the first event of `org` on `date`; `None` when
+/// it is no first event (an organization that is not a VAT payer, an export contract, services
+/// supplied abroad). [`payment_direction`] answers for the taxed money only.
+pub fn buyer_money(
+    ctx: &dyn crate::posting::BoundedReads,
+    org: &Id,
+    date: Date,
+    counterparty: crate::typed::Ref<crate::kinds::Counterparty>,
+    contract: crate::typed::Ref<crate::kinds::Contract>,
+) -> Result<Option<BuyerMoney>> {
+    if ctx.is_vat_payer(org, date)? && contract_without_vat(ctx, &contract.id(), true)? {
+        return Ok(Some(BuyerMoney::Exempt));
+    }
+    let direction = payment_direction(ctx, org, date, Side::Customer, counterparty, contract)?;
+    Ok(direction.map(|_| BuyerMoney::Taxed))
 }
 
 #[cfg(test)]
@@ -1122,6 +1458,7 @@ mod tests {
             lines: ls,
             debt: (debt, vat),
             unseen: Amount::ZERO,
+            supply: RowsVat::Own,
             rate: rate.into(),
             rates: rates(),
         }

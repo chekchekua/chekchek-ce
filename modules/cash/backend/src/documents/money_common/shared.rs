@@ -9,24 +9,25 @@
 //! reference ([`tests`]), so a field renamed in a structure fails the test instead of reading
 //! blank.
 
-use engine::kinds::{
-    BankAccount, CashDesk, Contract, Counterparty, Employee, ExpenseItem, InvoiceForPayment, Tax,
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{
+    BankAccount, CashDesk, Contract, Counterparty, Employee, ExpenseItem, InvoiceForPayment,
+    SupplierInvoiceForPayment, Tax,
 };
-use engine::links::Pays;
-use engine::meta::FieldKind;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::meta::FieldKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Account, ByCap, CatalogKind, Currencies, DocFields, FieldId, FieldSet, FieldValue, Link, Ref,
     SubcontoValue, TypedRow,
 };
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::vat::PaymentVatRate;
 use serde_json::Value;
 
 use super::MoneyDocSpec;
 use super::model::MoneyTail;
 use crate::documents::cash_receipt::model::CashPurpose;
-use engine::cash::HolderKind;
+use module_sdk_ledger::cash::HolderKind;
 
 /// The shared fields of a money document (all may be blank, as in a draft).
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -37,6 +38,8 @@ pub(crate) struct MoneyShared {
     pub contract: Option<Ref<Contract>>,
     #[field(label = "Рахунок на оплату")]
     pub invoice: Option<Link<Pays, ByCap<InvoiceForPayment>>>,
+    #[field(label = "Рахунок постачальника")]
+    pub supplier_invoice: Option<Link<Pays, ByCap<SupplierInvoiceForPayment>>>,
     #[field(key, label = "Працівник")]
     pub employee: Option<Ref<Employee>>,
     #[field(label = "Ставка ПДВ")]
@@ -53,6 +56,9 @@ pub(crate) struct MoneyShared {
     pub target_bank_account: Option<Ref<BankAccount>>,
     #[field(label = "Стаття витрат")]
     pub expense_item: Option<Ref<ExpenseItem>>,
+    /// The commission an intermediary kept of the payment of a buyer ([`paid_in_full`]).
+    #[field(label = "Утримано посередником")]
+    pub withheld_amount: Option<Amount>,
     #[field(label = "Сума операцій за картками")]
     pub gross_amount: Option<Amount>,
     #[field(label = "Комісія банку (еквайринг)")]
@@ -96,11 +102,11 @@ pub(crate) struct MoneyShared {
 
 /// The VAT rate of a payment as its header keeps it (the field «Ставка ПДВ», `vatRate`): one rate
 /// of the law ([`PaymentVatRate`]), or several rates in one document, as in a payment for goods at
-/// 20 % and 7 % whose VAT is taken by every rate (`engine::vat::Treatment::code` `""`, and the hint
-/// of the field names the parts). «Кілька ставок» is stored as the blank code `""` that the field
-/// has always had, so a blank field reads as `None` (the treatment decides the rate again) and is
-/// never offered: whether the accountant gets a separate value for it is an open question. The
-/// metadata are those of [`PaymentVatRate`].
+/// 20 % and 7 % whose VAT is taken by every rate (`module_sdk_ledger::vat::Treatment::code` `""`,
+/// and the hint of the field names the parts). «Кілька ставок» is stored as the blank code `""`
+/// that the field has always had, so a blank field reads as `None` (the treatment decides the rate
+/// again) and is never offered: whether the accountant gets a separate value for it is an open
+/// question. The metadata are those of [`PaymentVatRate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaymentRate {
     /// One rate.
@@ -253,6 +259,7 @@ impl From<MoneySharedDraft> for MoneyShared {
             counterparty: d.counterparty,
             contract: d.contract,
             invoice: d.invoice,
+            supplier_invoice: d.supplier_invoice,
             employee: d.employee,
             vat_rate: d.vat_rate,
             advance_vat_rate: d.advance_vat_rate,
@@ -260,6 +267,7 @@ impl From<MoneySharedDraft> for MoneyShared {
             tax: d.tax,
             target_bank_account: d.target_bank_account,
             expense_item: d.expense_item,
+            withheld_amount: d.withheld_amount,
             gross_amount: d.gross_amount,
             fee: d.fee,
             period_from: d.period_from,
@@ -289,7 +297,7 @@ impl From<MoneySharedDraft> for MoneyShared {
 /// The amount of a money document in the currency of its holder, read by the structure of the
 /// holder of its type; `None` if blank.
 pub(crate) fn amount_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &MoneyDocSpec,
     doc: &Document,
 ) -> Result<Option<CurAmount>> {
@@ -305,6 +313,38 @@ pub(crate) fn amount_of(
                 .strict()?
                 .amount
         }
+    })
+}
+
+/// The amount of a draft in the currency of its holder: a blank amount is zero, as the form and its
+/// totals show it, and the check of the document reports it before the posting.
+pub(crate) fn draft_amount(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &MoneyDocSpec,
+    doc: &Document,
+) -> Result<Amount> {
+    Ok(match amount_of(ctx, s, doc)? {
+        Some(amount) => amount.amount(),
+        None => Amount::ZERO,
+    })
+}
+
+/// What the counterparty of the draft paid, in the currency of the holder: the amount of the document
+/// with the commission an intermediary withheld from it.
+pub(crate) fn paid_in_full(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &MoneyDocSpec,
+    doc: &Document,
+) -> Result<Amount> {
+    Ok(draft_amount(ctx, s, doc)? + draft_sum(doc, MoneyShared::F.withheld_amount)?)
+}
+
+/// A hryvnia amount of the header of a draft: a blank one is zero, as the form shows it, and a
+/// malformed one is the error of its field.
+pub(crate) fn draft_sum(doc: &Document, field: FieldId<Amount, impl Sized>) -> Result<Amount> {
+    Ok(match doc.header.read(field)? {
+        Some(amount) => amount,
+        None => Amount::ZERO,
     })
 }
 

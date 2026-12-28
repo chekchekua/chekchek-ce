@@ -9,11 +9,11 @@
 //! to debit and the account to credit, the bank commission, the signatures of the director and the
 //! chief accountant, and the bank's marks.
 
-use engine::cash::BankAccountData;
-use engine::core_catalogs::CurrencyData;
-use engine::kinds::BankAccount;
-use engine::prelude::*;
-use engine::typed::{Currencies, Kind, Ref, TypedRow};
+use module_sdk_ledger::cash::BankAccountData;
+use module_sdk_ledger::core_catalogs::CurrencyData;
+use module_sdk_ledger::kinds::BankAccount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Currencies, Kind, Ref, TypedRow};
 use serde::Serialize;
 
 /// The data of the application template.
@@ -42,16 +42,16 @@ struct ApplicationData<'a> {
     credit_iban: String,
     credit_bank: String,
     fee_iban: String,
-    signatures: [[&'a str; 2]; 2],
+    signatures: Vec<[String; 2]>,
 }
-use kernel::CurAmount;
-use print::{data, format, words};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::print::{data, format, words};
 
 use crate::documents::currency_exchange::Entered;
 use crate::documents::currency_purchase::model::CurrencyPurchase;
 use crate::documents::currency_sale::model::CurrencySale;
 
-use crate::print::common::{bank_account, date_quoted, expect_document};
+use crate::print::common::{account_signatures, bank_account, date_quoted, expect_document};
 
 /// Code of the form.
 pub const CURRENCY_APPLICATION: &str = "cash.currency_application";
@@ -80,7 +80,7 @@ fn account_text(ctx: &PrintCtx<'_>, account: Option<Ref<BankAccount>>) -> Result
 
 /// The payment purpose of the exchange; empty if blank.
 fn purpose_of(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
     let currencies = Currencies::of(ctx);
     let purpose = if doc.doc_type == CurrencySale::CODE {
         crate::documents::currency_sale::model::CurrencySaleHeader::read_draft_in(
@@ -163,8 +163,6 @@ impl PrintForm for CurrencyApplication {
         } else {
             ((cur_iban, cur_bank), (uah_iban, uah_bank))
         };
-        let director = org.director_name.to_string();
-        let accountant = org.accountant_name.to_string();
         let data = ApplicationData {
             frame: data::document_frame(ctx, doc, title),
             purchase,
@@ -188,7 +186,7 @@ impl PrintForm for CurrencyApplication {
             credit_iban: credit.0,
             credit_bank: credit.1,
             fee_iban,
-            signatures: [["Керівник", &director], ["Головний бухгалтер", &accountant]],
+            signatures: account_signatures(&org),
         };
         Ok(PrintSource::new(
             TEMPLATE,

@@ -1,26 +1,32 @@
 //! The minimum VAT base of a sale of a non-current asset (п. 188.1 ПКУ): not lower than its balance
 //! (residual) value at the start of the month of the sale. The VAT on the difference is a liability
 //! of the seller that is not charged to the buyer (Dt 949 Ct 643, whose credit
-//! `engine::vat::liability::direct` moves to the account of the scheme in force; `vat_events`
+//! `module_sdk_ledger::vat::liability::direct` moves to the account of the scheme in force;
+//! `vat_events`
 //! `MIN_BASE`; the tax invoice of type 15 of `mod-vat`). The expense item, the event and the switch
-//! of the control are those of the core service (`engine::vat::min_base`). The entry keeps its own
-//! text, because the base of an asset is its residual value, not a purchase price.
+//! of the control are those of the core service (`module_sdk_ledger::vat::min_base`). The entry
+//! keeps its own text, because the base of an asset is its residual value, not a purchase price.
 
-use std::collections::BTreeMap;
-
-use engine::acc;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::vat::{self, VatEvent, VatRate, min_base};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::vat::attrs;
+use module_sdk_ledger::{
+    vat,
+    vat::{VatEvent, VatRate, min_base},
+};
 
 use crate::documents::common::vat_on;
 use crate::model::AssetCard;
+use crate::queries::pending::balances_due;
 use crate::queries::state;
 
 /// What the minimum VAT base of a sale row needs: its rate, the minimum base, the price without VAT
-/// and the asset (for the text of the entry).
+/// and the asset.
 pub(crate) struct Floor {
+    pub asset: Ref<FixedAsset>,
     pub rate: Option<VatRate>,
     pub floor: Amount,
     pub net: Amount,
@@ -30,36 +36,43 @@ pub(crate) struct Floor {
 }
 
 /// The minimum base applies to an organization that is a VAT payer, as the service of the core
-/// decides (`engine::vat::min_base::enabled`; one reading for goods and assets). The accounting
-/// policy cannot switch it off (п. 188.1 абз. 2 ПКУ).
-pub(crate) fn min_base_applies(ctx: &dyn engine::BoundedReads, org: &Id, on: Date) -> Result<bool> {
+/// decides (`module_sdk_ledger::vat::min_base::enabled`; one reading for goods and assets). The
+/// accounting policy cannot switch it off (п. 188.1 абз. 2 ПКУ).
+pub(crate) fn min_base_applies(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    on: Date,
+) -> Result<bool> {
     min_base::enabled(ctx, org, on)
 }
 
 /// Minimum VAT base of an asset sale (п. 188.1 ПКУ): the asset's balance (residual) value by the
 /// accounting data at the start of the month of the sale or, for an asset that came on the balance
-/// during the month, its carrying amount at `now` (before the disposal).
+/// during the month, its carrying amount at `now` (before the disposal). The depreciation of the
+/// months before it that are not closed yet is in it ([`balances_due`]).
 pub(crate) fn vat_floor(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     card: &AssetCard,
     on: Date,
     now: MomentBound,
 ) -> Result<Amount> {
-    let start = MomentBound::start_of_day(Period::of(on).first_day());
+    let period = Period::of(on);
+    let start = MomentBound::start_of_day(period.first_day());
     let at = if state::usage(ctx, org, card.id, start)?.on_balance() {
         start
     } else {
         now
     };
-    Ok(state::balances(ctx, org, card, at)?
+    Ok(balances_due(ctx, org, card, (period, at))?
+        .0
         .carrying_amount()
         .max_of(Amount::ZERO))
 }
 
 /// Books the VAT on the difference between the minimum base and the price of a sale: Dt 949 Ct 643
-/// per asset, the credit moved to the account of the scheme in force (`liability::direct`), and
-/// `vat_events` (`min_base`) per rate.
+/// and `vat_events` (`min_base`) per asset, the credit moved to the account of the scheme in force
+/// (`liability::direct`). The event names its asset: the tax invoice of type 15 has a row for each.
 pub(crate) fn post_min_base(
     ctx: &dyn PostingReads,
     rates: &vat::VatRates,
@@ -71,8 +84,10 @@ pub(crate) fn post_min_base(
         .catalog_by_code(ExpenseItem::CODE, min_base::EXPENSE_ITEM)?
         .map(|i| i.id.to_string());
     let tax = vat::liability::vat_tax_id(ctx)?;
-    let mut by_rate: BTreeMap<VatRate, (Amount, Amount)> = BTreeMap::new();
+    let [cp, contract] = parties;
+    let mut total = Amount::ZERO;
     for Floor {
+        asset,
         rate,
         floor,
         net,
@@ -101,23 +116,17 @@ pub(crate) fn post_min_base(
                 ))),
             tax.as_deref(),
         ));
-        let e = by_rate.entry(taxed).or_default();
-        e.0 += base;
-        e.1 += vat;
-    }
-    let [cp, contract] = parties;
-    let mut total = Amount::ZERO;
-    for (rate, (base, vat)) in by_rate {
         total += vat;
         set.movement(
             VatEvent::out(min_base::EVENT)
                 .party(cp, contract)
                 .amounts(base + vat, vat)
-                .rate(rates, rate.code())
-                .attrs(engine::vat::attrs::VatEventAttrs {
-                    vat_rate: Some(rate),
+                .rate(rates, taxed.code())
+                .attrs(attrs::VatEventAttrs {
+                    vat_rate: Some(taxed),
                     doc_type: Some(doc_type.to_string()),
                     base: Some(base),
+                    asset: Some(asset.id()),
                     ..Default::default()
                 })
                 .movement(),

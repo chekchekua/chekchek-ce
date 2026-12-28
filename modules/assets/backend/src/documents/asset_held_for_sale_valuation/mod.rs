@@ -25,11 +25,11 @@ pub mod print {
     pub mod valuation_calc;
 }
 
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, Kind, NoFields, Ref, Remainder, Taken, TypedRow,
 };
 
@@ -41,13 +41,13 @@ use crate::model::accounts::HELD_ACCOUNT;
 use crate::model::choice::{AssetState, asset_choices};
 use crate::queries::state;
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Оцінка утримуваних для продажу».
     pub AssetHeldForSaleValuation = "assets.held_for_sale_valuation"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetHeldForSaleValuation => header = ValuationHeader, tables = ValuationTables, totals = NoFields
 );
 
@@ -147,7 +147,7 @@ pub fn valuation(book_value: Amount, net_realizable_value: Amount, markdowns: Am
 /// The markdowns of the asset held for sale through `at`: Dt 946 Ct 286 less Dt 286 Ct 719 of the
 /// asset (from the valuations of this document type and the accountant's own entries alike).
 pub fn markdowns(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     asset: Ref<FixedAsset>,
     at: MomentBound,
@@ -176,18 +176,24 @@ pub fn markdowns(
     Ok(out)
 }
 
-/// Values the asset of a card at `at` by the price and the costs of a row.
+/// The expected price less the costs to sell.
+fn net_of_costs(price: Amount, costs_to_sell: Option<Amount>) -> Amount {
+    // saturate: no costs to sell entered means none
+    price - costs_to_sell.unwrap_or(Amount::ZERO)
+}
+
+/// Values the asset of a card at `at` by the price of a row less the costs to sell.
 fn value_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     card: &AssetCard,
-    (price, costs): (Amount, Amount),
+    net_price: Amount,
     at: MomentBound,
 ) -> Result<Valuation> {
     let b = state::balances(ctx, org, card, at)?;
     Ok(valuation(
         b.held_for_sale,
-        price - costs,
+        net_price,
         markdowns(ctx, org, card.id, at)?,
     ))
 }
@@ -213,7 +219,11 @@ impl DocumentType for AssetHeldForSaleValuation {
         .tables_of::<ValuationTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let org = doc.org;
         let f = ValuationLine::F;
@@ -223,9 +233,8 @@ impl DocumentType for AssetHeldForSaleValuation {
             };
             // saturate: a draft row without the price or the costs values them at zero
             let price = row.read(f.expected_price)?.unwrap_or(Amount::ZERO);
-            // saturate: no costs to sell entered means none
-            let costs = row.read(f.costs_to_sell)?.unwrap_or(Amount::ZERO);
-            let v = value_of(ctx, &org, &card, (price, costs), at)?;
+            let net_price = net_of_costs(price, row.read(f.costs_to_sell)?);
+            let v = value_of(ctx, &org, &card, net_price, at)?;
             row.write(f.book_value, v.book_value);
             row.write(f.net_realizable_value, v.net_realizable_value);
             row.write(f.markdowns, v.markdowns);
@@ -238,7 +247,7 @@ impl DocumentType for AssetHeldForSaleValuation {
     /// recover, there is nothing to adjust (the document still records the valuation).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -259,9 +268,8 @@ impl DocumentType for AssetHeldForSaleValuation {
             else {
                 continue;
             };
-            // saturate: no costs to sell entered means none
-            let costs = row.costs_to_sell.unwrap_or(Amount::ZERO);
-            let v = value_of(ctx, &doc.org, &card, (price, costs), at)?;
+            let net_price = net_of_costs(price, row.costs_to_sell);
+            let v = value_of(ctx, &doc.org, &card, net_price, at)?;
             if v.adjustment.is_zero() && v.book_value.is_positive() {
                 out.notice(Notice::on(
                     AssetsNotice::HeldForSaleNoAdjustment,
@@ -303,9 +311,8 @@ impl DocumentType for AssetHeldForSaleValuation {
                     ),
                 ));
             }
-            // saturate: no costs to sell entered means none
-            let costs = line.costs_to_sell.unwrap_or(Amount::ZERO);
-            let v = value_of(ctx, &org, &card, (line.expected_price, costs), ctx.at())?;
+            let net_price = net_of_costs(line.expected_price, line.costs_to_sell);
+            let v = value_of(ctx, &org, &card, net_price, ctx.at())?;
             if v.adjustment.is_negative() {
                 set.entry(
                     GlEntry::between(
@@ -336,11 +343,11 @@ impl DocumentType for AssetHeldForSaleValuation {
 
 /// «Оцінка утримуваних для продажу» на підставі «Переведення до утримуваних для продажу»: its
 /// assets, each once.
-impl engine::typed::FromBasis<AssetHeldForSale> for AssetHeldForSaleValuation {
+impl module_sdk_ledger::typed::FromBasis<AssetHeldForSale> for AssetHeldForSaleValuation {
     fn from_basis(
         basis: &DocDraft<AssetHeldForSale>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let rows = doc.rows_mut(ValuationTables::F.assets.name());
@@ -353,8 +360,8 @@ impl engine::typed::FromBasis<AssetHeldForSale> for AssetHeldForSaleValuation {
     }
 }
 
-/// The invariants of «Оцінка утримуваних для продажу» (`engine::typed::DocInvariants`): the rows of
-/// assets, a price not below zero.
+/// The invariants of «Оцінка утримуваних для продажу» (`module_sdk_ledger::typed::DocInvariants`):
+/// the rows of assets, a price not below zero.
 impl DocInvariants for AssetHeldForSaleValuation {
     type Reading = DocDraft<AssetHeldForSaleValuation>;
 

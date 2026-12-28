@@ -3,9 +3,9 @@
 //! Expected values are computed by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{assert_text, document_source, render_document};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, document_source, render_document};
 
 /// The supplier's IBAN as entered in the document: МФО 322313 is АТ «Укрексімбанк».
 const PAYEE_IBAN: &str = "UA213223130000026007233566001";

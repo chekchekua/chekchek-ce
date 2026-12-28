@@ -12,14 +12,16 @@
 
 use chrono::NaiveDate;
 
-use engine::app::{Policy, PolicyEntry};
-use engine::kinds::Employee;
-use engine::policy::PolicySection;
-use engine::policy_checks::PolicyChecks;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Ref};
-use kernel::trace::{Calc, Source, Unit, Val};
-use kernel::{Hours, Months};
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::kernel::{Hours, Months};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::policy_checks::PolicyChecks;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Ref};
 
 /// Key of the section of the policy.
 pub const POLICY_KEY: &str = HrPolicy::KEY;
@@ -90,7 +92,7 @@ pub enum SummarizedRateMonth {
 /// [`HrPolicy`] nor [`SummarizedRateMonth`].
 pub fn summarized_rate_norm_t(
     c: &mut Calc,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     months: &[Period],
     p: Period,
@@ -216,7 +218,7 @@ impl HrPolicy {
     /// this on every read, so a stored policy out of the range is a read error rather than being
     /// clamped. The date arithmetic saturates.
     pub fn notify_by(&self, start: NaiveDate) -> NaiveDate {
-        kernel::dates::add_days(start, self.vacation_notice_days.saturating_neg())
+        dates::add_days(start, self.vacation_notice_days.saturating_neg())
     }
 }
 
@@ -237,7 +239,11 @@ impl HrPolicy {
         policy.section::<HrPolicy>()
     }
 
-    pub fn for_org(ctx: &dyn engine::BoundedReads, org: &Id, date: NaiveDate) -> Result<Self> {
+    pub fn for_org(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: NaiveDate,
+    ) -> Result<Self> {
         let parsed = Self::from_policy(&ctx.policy(org, date)?)?;
         parsed.check_notice(ctx, date)?;
         Ok(parsed)
@@ -245,7 +251,11 @@ impl HrPolicy {
 
     /// The notice of a vacation not shorter than the norm `hr.vacation_notice_min_days` on `date`
     /// (ст. 10 Закону «Про відпустки»: not later than two weeks).
-    fn check_notice(&self, ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<()> {
+    fn check_notice(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        date: NaiveDate,
+    ) -> Result<()> {
         let min = super::norms::keys::VACATION_NOTICE_MIN_DAYS
             .on(ctx, date)?
             .get();
@@ -361,7 +371,9 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     // it reads «не застосовується».
     m.policy(Policy::section(
         PolicyOrderSection::new(POLICY_KEY, 10, SECTION_LABEL)
-            .applies(Visibility::flag(engine::ProfileFlag::HasEmployees))
+            .applies(Visibility::flag(
+                module_sdk_ledger::ProfileFlag::HasEmployees,
+            ))
             .appendix()
             .note(ORDER_NOTE),
     ));
@@ -375,7 +387,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         // immediately.
         if p.summarized_rate_month == SummarizedRateMonth::Last {
             issues.notice(
-                engine::notice::Notice::new(
+                Notice::new(
                     crate::hr::rules::notices::HrCardNotice::SummarizedRateLastMonth,
                     LAST_MONTH_RATE_WARNING,
                 )
@@ -392,7 +404,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
 
     fn policy(v: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();

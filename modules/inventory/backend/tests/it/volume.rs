@@ -5,11 +5,11 @@
 use std::time::Instant;
 
 use crate::common::{a, fx, q};
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
 use mod_inventory::calculators::costing::CHECKPOINT_EVERY;
 use mod_inventory::domain::costing::StockKey;
 use mod_inventory::queries::costing_state::state_before;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 #[test]
 fn back_dated_receipt_before_ten_thousand_issues() {
@@ -56,7 +56,10 @@ fn back_dated_receipt_before_ten_thousand_issues() {
     assert_eq!(f.stock(wh, sugar, "2026-12-31"), (q("20000"), a("200000")));
     // The state restored from a checkpoint inside January equals the replay from scratch.
     let at = f.t.doc(sales[20]).moment();
-    let key = StockKey::new(engine::typed::Ref::new(wh), engine::typed::Ref::new(sugar));
+    let key = StockKey::new(
+        module_sdk_ledger::typed::Ref::new(wh),
+        module_sdk_ledger::typed::Ref::new(sugar),
+    );
     let (from_checkpoint, from_scratch) = f.t.read(|ctx| {
         let a = state_before(ctx, &f.org, &key, at, None)?;
         // Excluding a document dated before every checkpoint forces a replay from scratch.

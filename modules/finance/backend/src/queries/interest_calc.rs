@@ -7,8 +7,9 @@
 //! period and does not depend on the days the balance changed on.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -70,7 +71,7 @@ pub struct InterestCalc {
     pub from: NaiveDate,
     pub to: NaiveDate,
     /// The day-count convention of the contract (`dayCount`).
-    #[schemars(extend("enum" = <interest::DayCount as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <interest::DayCount as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub day_count: &'static str,
     /// The interest periods within the days: the amounts of the closing; they add up to
     /// `total`.
@@ -119,10 +120,10 @@ pub fn interest_calc(
             }
             None => {
                 segments.extend(daily_segments(&tl, &c.terms, part.from, part.to));
-                // The day a deposit is placed is in its first period but earns nothing.
+                // A day without a principal earns nothing, nor does the day a deposit is placed.
                 BaseDays(
                     kernel::dates::days_through(part.from, part.to)
-                        .filter(|d| !tl.deposit || tl.interest_base(*d).is_positive())
+                        .filter(|d| tl.interest_base(*d).is_positive())
                         .map(|d| dc.weight(d))
                         .sum(),
                 )

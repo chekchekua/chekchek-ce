@@ -1,9 +1,9 @@
 //! Register `assets.output` «Виробіток необоротних активів»: the output of assets depreciated by
 //! the production method (П(С)БО 7 п. 26).
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// Output of assets depreciated by the production method.
 pub const REG_OUTPUT: &str = OutputRecord::CODE;

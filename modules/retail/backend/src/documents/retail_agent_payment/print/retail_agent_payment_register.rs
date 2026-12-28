@@ -2,16 +2,21 @@
 //! `retail.agent_payment`: the buyers' payments that the agent received for the organization that
 //! day (Закон № 996-XIV, ст. 9 — the mandatory details of a primary document).
 
-use engine::prelude::*;
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_AGENT_PAYMENT;
 use crate::documents::retail_agent_payment::{AgentPaymentHeader, AgentPaymentTables};
 use crate::model::policy::RetailPolicy;
-use crate::print::common::{DOC_TEMPLATE, Form, Summary, document, info, line, section, source};
-use engine::typed::{FieldSet, TableSet};
+use crate::print::common::{
+    DOC_TEMPLATE, Form, Summary, document, info, line, section, shown, source,
+};
+use module_sdk_ledger::typed::{FieldSet, TableSet};
 
 /// Code of «Реєстр оплат через платіжного агента».
 pub const AGENT_PAYMENT_REGISTER: &str = "retail.agent_payment_register";
@@ -48,9 +53,7 @@ impl PrintForm for AgentPaymentRegister {
         t.numbers = true;
         let mut total = Amount::ZERO;
         for (i, r) in rows.iter().enumerate() {
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            let amount = r.amount.unwrap_or_default();
+            let amount = shown(r.amount);
             total += amount;
             let name = |id: Option<String>| -> Result<String> {
                 Ok(match id {
@@ -60,9 +63,7 @@ impl PrintForm for AgentPaymentRegister {
             };
             t.row(vec![
                 (i + 1).to_string(),
-                // saturate: a blank value reads as its default; the document invariants reject fields
-                // that must not be blank
-                r.order.clone().unwrap_or_default(),
+                shown(r.order.clone()),
                 name(r.counterparty.map(|c| c.to_string()))?,
                 name(r.contract.map(|c| c.to_string()))?,
                 format::amount(amount),
@@ -108,8 +109,8 @@ impl PrintForm for AgentPaymentRegister {
             )],
         )]);
         let org = form.org.clone();
-        if let Some(s) = print::lang::accountant_signature(
-            engine::PrintLanguage::Uk,
+        if let Some(s) = module_sdk_ledger::print::lang::accountant_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Склав",
             "Prepared by",
             &org,

@@ -1,20 +1,23 @@
 //! VAT paid at customs: line 11 of the VAT return and ΣМитн of the СЕА ПДВ limit.
 //!
-//! The source is the port `engine::ports::ImportVat` of the customs declarations (provider
+//! The source is the port `module_sdk_ledger::ports::ImportVat` of the customs declarations
+//! (provider
 //! `mod-trade`): one movement per declaration and VAT rate with the VAT base and VAT, whatever
 //! account the customs payments were prepaid on (377, 371 or 685). Entries Dt 641 (ПДВ) Ct 377
 //! made by other documents (manual operations of earlier periods) are added for continuity; the
 //! entries of customs declarations themselves (`Cap::CustomsImport`) are not counted twice.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::acc;
-use engine::ports::ImportVat;
-use engine::vat::VatRate;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::ports::ImportVat;
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::documents::vat_tax;
 use crate::model::sources::is_customs_import;
+use crate::vat_return::domain::lines::L11_4;
+use crate::vat_return::domain::lines::customs_line;
 
 /// Whether the import VAT of a rate is a tax credit (line 11 of the return): 20, 14 and 7 %.
 fn taxable(rate: VatRate) -> bool {
@@ -88,6 +91,29 @@ pub fn customs_by_rate(
         add(&mut by_rate, VatRate::Twenty).vat += vat;
     }
     Ok(by_rate.into_values().collect())
+}
+
+/// The goods imported in a period without VAT, `(recorder, base)`: line 11.4 of the return.
+pub fn untaxed_imports(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<Vec<(Id, Amount)>> {
+    let mut out = Vec::new();
+    for customs in ctx.app().contributions::<dyn ImportVat>() {
+        for m in customs
+            .item()
+            .movements(ctx, org, Some(period.first_day()), period.last_day())?
+        {
+            let untaxed = VatRate::parse(&m.rate)
+                .and_then(customs_line)
+                .is_some_and(|l| l == L11_4);
+            if untaxed && !m.base.is_zero() {
+                out.push((m.recorder, m.base));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Customs VAT booked without a customs declaration: entries Dt 641 (ПДВ) Ct 377 of other documents

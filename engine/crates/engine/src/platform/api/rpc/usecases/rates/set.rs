@@ -57,8 +57,7 @@ impl Command for RatesSet {
         crate::usecase::Access::special(&crate::platform::access::SETUP);
     // To see what a new rate changes (the rate it replaces, the closed periods), call `rates.check`
     // first; the summary stays short to fit the `api.module engine` budget (api_docs.rs).
-    const DESCRIPTION: &'static str =
-        "Встановлення курсу валюти; наявний курс на ту саму дату замінюється";
+    const DESCRIPTION: &'static str = "Курс валюти на дату; наявний на ту саму дату замінюється";
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
     type Input = RatesSetInput;
     type Output = RateWritten;

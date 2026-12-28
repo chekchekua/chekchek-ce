@@ -16,13 +16,14 @@
 //! reversal or a changed parameter. The step «Нарахування ПДФО і ВЗ ФОП на загальній системі» (67,
 //! after the accrual of 66) asks the registry for the month.
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::OrgKind;
 use std::collections::BTreeMap;
 
-use engine::invariants::templates::bounded::{Key, Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded};
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use super::SINCE;
@@ -43,17 +44,19 @@ fn months(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<Vec<(Id, Period)>> {
     let Scope::Moment { org, area, .. } = scope else {
         return Ok(Vec::new());
     };
-    Ok(engine::closing::closing_months_in(ctx, org, area)?
-        .into_iter()
-        .map(|(p, _)| (**org, p))
-        .collect())
+    Ok(
+        module_sdk_ledger::closing::closing_months_in(ctx, org, area)?
+            .into_iter()
+            .map(|(p, _)| (**org, p))
+            .collect(),
+    )
 }
 
 /// Кт − Дт of the account in the card «ЄСВ за себе» (651 as seeded) for every closing month,
 /// against any account except money accounts.
 fn accrued(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decimal>> {
     let mut out = BTreeMap::new();
-    let Some(esv) = engine::core_catalogs::tax_settlement(
+    let Some(esv) = module_sdk_ledger::core_catalogs::tax_settlement(
         &ctx.read,
         crate::model::taxes::FopTax::EsvSelf.code(),
     )?
@@ -106,7 +109,7 @@ fn minimum(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decima
     let Some((org, _)) = list.first().copied() else {
         return Ok(out);
     };
-    if crate::model::status::org_kind(&ctx.read, &org)? == engine::core_catalogs::OrgKind::Legal {
+    if crate::model::status::org_kind(&ctx.read, &org)? == OrgKind::Legal {
         return Ok(out);
     }
     let t = Timeline::load(&ctx.read, &org)?;
@@ -146,8 +149,8 @@ fn message(b: &BoundBreach<'_>) -> String {
         .map_or_else(String::new, |p| p.label_ua());
     format!(
         "ЄСВ за себе за {month} — {} грн, менше за мінімальний страховий внесок {} грн",
-        engine::format::amount(Amount::new(b.subject.decimal())),
-        engine::format::amount(Amount::new(b.limit.decimal())),
+        module_sdk_ledger::format::amount(Amount::new(b.subject.decimal())),
+        module_sdk_ledger::format::amount(Amount::new(b.limit.decimal())),
     )
 }
 
@@ -206,5 +209,5 @@ pub const ESV_MINIMUM: Bounded = Bounded::state(
         .outcome(Outcome::Warn)
         .since(SINCE)
         .cost(Cost::PerOrgPeriod)
-        .accounts(&engine::core_catalogs::tax_account_scope(&[]))
+        .accounts(&module_sdk_ledger::core_catalogs::tax_account_scope(&[]))
 });

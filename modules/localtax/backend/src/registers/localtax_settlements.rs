@@ -15,12 +15,13 @@
 //! 266.7.5, 267.6.4). «Інша операція» of a money document cannot pay a local tax, because the
 //! payment of a local tax names its community.
 
-use engine::acc;
-use engine::invariants::mirror::From;
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, RegisterRecord};
-use engine::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::profile_on;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
+use module_sdk_ledger::{
     Allow, Area, Basis, CheckCtx, Cost, EntryPolicy, Finding, Gate, Invariant, InvariantKind,
     Level, Measure, Mirror, Outcome, RuleDecl, RuleMeta,
 };
@@ -74,7 +75,7 @@ pub const AMOUNT_RULE: RuleDecl = RuleDecl {
 /// Whether a tax of the subconto is a local tax of the module (`local` of the catalog `tax`):
 /// only those are kept per community.
 fn is_local_tax(ctx: &ReadCtx<'_>, value: Option<&str>) -> Result<bool> {
-    let Some(id) = engine::stored_id(value, "аналітика «Податок» проводки")?
+    let Some(id) = module_sdk_ledger::stored_id(value, "аналітика «Податок» проводки")?
     else {
         return Ok(false);
     };
@@ -174,7 +175,7 @@ impl ObjectHeld {
     fn on(ctx: &ReadCtx<'_>, org: &Id, on: chrono::NaiveDate) -> Result<Vec<Finding>> {
         let at = MomentBound::end_of_day(on);
         let mut out = Vec::new();
-        let mut check = |asset: Option<Ref<engine::assets::FixedAsset>>,
+        let mut check = |asset: Option<Ref<module_sdk_ledger::assets::FixedAsset>>,
                          ended: bool,
                          catalog_type: &str,
                          id: Id,
@@ -191,7 +192,7 @@ impl ObjectHeld {
                 out.push(
                     Finding::new(format!(
                         "Основний засіб об'єкта «{name}» вибув {}, а дату припинення права в картці об'єкта не вказано: податок нараховується далі",
-                        kernel::format_date_ua(date)
+                        module_sdk_ledger::kernel::format_date_ua(date)
                     ))
                     .key(json_of(&HeldKey { object: id }))
                     .at(on)
@@ -210,7 +211,12 @@ impl ObjectHeld {
             }
             Ok(())
         };
+        // On the single tax no tax is accrued for the land of the business.
+        let single = !profile_on(ctx, org, on)?.tax_system().is_general();
         for p in objects::plots(ctx, org)? {
+            if single && p.free_on_single_tax() {
+                continue;
+            }
             check(
                 p.asset,
                 p.right_end.is_some(),

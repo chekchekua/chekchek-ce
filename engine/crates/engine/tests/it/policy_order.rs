@@ -129,6 +129,8 @@ fn the_core_declares_its_section_with_the_options_and_the_form_of_accounting() {
         // The non-operating accounts of the exchange differences: numbered, not printed.
         ("1.6", "core.fxNonOperatingAccounts"),
         ("1.7", "core.fxSoldAssetDebt"),
+        // НП(С)БО 9 п. 16: the groups of stock with their own method of valuing issues
+        ("1.8", "core.inventoryMethodByGroup"),
     ];
     assert_eq!(
         core,
@@ -212,8 +214,11 @@ fn the_options_of_the_core_are_published_on_request_with_their_clauses() {
         .iter()
         .filter(|o| o["module"] == "core")
         .collect();
-    // 1.1–1.3 and the options of the exchange differences (1.6, 1.7, top-level keys of `extra`)
-    assert_eq!(core.len(), 5);
+    // 1.1–1.3, the options of the exchange differences (1.6, 1.7, top-level keys of `extra`) and the
+    // groups of stock with their own method (1.8)
+    assert_eq!(core.len(), 6);
+    assert_eq!(core[5]["field"]["name"], "inventoryMethodByGroup");
+    assert_eq!(core[5]["clause"]["number"], "1.8");
     assert_eq!(core[4]["field"]["name"], "fxSoldAssetDebt");
     assert_eq!(core[4]["clause"]["number"], "1.7");
     assert_eq!(core[3]["field"]["name"], "fxNonOperatingAccounts");
@@ -253,7 +258,8 @@ fn the_options_of_the_core_are_published_on_request_with_their_clauses() {
             "allowNegativeStock",
             "close79Monthly",
             "fxNonOperatingAccounts",
-            "fxSoldAssetDebt"
+            "fxSoldAssetDebt",
+            "inventoryMethodByGroup"
         ]
     );
     // The metadata defaults match those of the typed policy. The exchange difference options are a
@@ -356,7 +362,9 @@ fn the_report_shows_the_edition_in_force_on_the_date() {
         .iter()
         .map(|r| r.cells["no"].as_str().unwrap())
         .collect();
-    assert_eq!(numbers, ["1.1", "1.3", "1.4", "1.5"]);
+    assert_eq!(numbers, ["1.1", "1.3", "1.4", "1.5", "1.8"]);
+    // No groups are named: the report says so, the order leaves the clause out.
+    assert_eq!(cells(&section.children[4])[2], "не встановлено");
     assert_eq!(
         cells(&section.children[1])[..3],
         ["1.3", "Закривати рахунок 79 щомісяця", "ні"].map(String::from)

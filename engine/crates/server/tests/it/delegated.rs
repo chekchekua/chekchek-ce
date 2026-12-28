@@ -271,6 +271,21 @@ fn digest(s: &AppState, base: &str, except: &[&str]) -> Vec<(String, i64, String
     .unwrap()
 }
 
+/// The service tables of the search index of the database `base`, which SQLite itself keeps for a
+/// virtual table. The index merges its segments when enough rows came, so the number of their rows
+/// tells nothing about what a call wrote.
+fn index_tables(s: &AppState, base: &str) -> Vec<String> {
+    s.with_base(base, |conn| {
+        Ok(conn
+            .prepare(
+                "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    })
+    .unwrap()
+}
+
 /// Whether any text in the database contains `needle`.
 fn base_holds(s: &AppState, base: &str, needle: &str) -> bool {
     digest_text(s, base).contains(needle)
@@ -654,7 +669,11 @@ async fn issuing_and_checking_leave_no_row() {
         }
     }
     assert_eq!(digest(&s, &base, &[]), before);
-    // A batch of an issue and a write adds only the rows of the write.
+    // A batch of an issue and a write adds only the rows of the write; the service tables of the
+    // search index are not rows of the books.
+    let index = index_tables(&s, &base);
+    assert!(!index.is_empty(), "the base has a search index");
+    let index: Vec<&str> = index.iter().map(String::as_str).collect();
     let counts = |d: &[(String, i64, String)]| -> Vec<(String, i64)> {
         d.iter().map(|(t, n, _)| (t.clone(), *n)).collect()
     };
@@ -665,9 +684,9 @@ async fn issuing_and_checking_leave_no_row() {
     // The first card of a type adds its change-mark row (`drv_core_change_marks`), and every later
     // save only raises it. The counts below therefore compare saves made after the first.
     result(send(&s, Some(&anna), save("ТОВ «Нуль»")).await);
-    let a = counts(&digest(&s, &base, &[]));
+    let a = counts(&digest(&s, &base, &index));
     result(send(&s, Some(&anna), save("ТОВ «Один»")).await);
-    let b = counts(&digest(&s, &base, &[]));
+    let b = counts(&digest(&s, &base, &index));
     let batch = json!([
         {"jsonrpc": "2.0", "id": 1, "method": "session.agentToken.create",
          "params": {"access": "READ", "label": "helper", "background": true}},
@@ -676,7 +695,7 @@ async fn issuing_and_checking_leave_no_row() {
     let answers = send(&s, Some(&anna), batch).await;
     assert!(answers[0].get("result").is_some(), "{answers}");
     assert!(answers[1].get("result").is_some(), "{answers}");
-    let c = counts(&digest(&s, &base, &[]));
+    let c = counts(&digest(&s, &base, &index));
     let delta = |x: &[(String, i64)], y: &[(String, i64)]| -> Vec<(String, i64)> {
         x.iter()
             .zip(y)
@@ -691,7 +710,7 @@ async fn issuing_and_checking_leave_no_row() {
     );
     // Issuing a WRITE token adds one journal operation.
     let w = delegate(&s, &anna, "WRITE").await;
-    let d = counts(&digest(&s, &base, &[]));
+    let d = counts(&digest(&s, &base, &index));
     let added = delta(&c, &d);
     assert!(
         added

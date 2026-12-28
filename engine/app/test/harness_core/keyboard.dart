@@ -197,6 +197,16 @@ class HarnessKeyboard {
     List<LogicalKeyboardKey> modifiers,
     LogicalKeyboardKey key,
   ) async {
+    await chordNow(modifiers, key);
+    await HarnessSettle.run(tester);
+  }
+
+  /// [chord] with one frame after it: the action it starts waits for the server
+  /// (a spinner turns), and the next key comes meanwhile.
+  Future<void> chordNow(
+    List<LogicalKeyboardKey> modifiers,
+    LogicalKeyboardKey key,
+  ) async {
     for (final m in modifiers) {
       await tester.sendKeyDownEvent(m);
     }
@@ -204,7 +214,7 @@ class HarnessKeyboard {
     for (final m in modifiers.reversed) {
       await tester.sendKeyUpEvent(m);
     }
-    await HarnessSettle.run(tester);
+    await tester.pump();
   }
 
   Future<void> ctrl(LogicalKeyboardKey key) =>

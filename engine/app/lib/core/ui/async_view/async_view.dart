@@ -96,9 +96,13 @@ class CompactAsync<T> extends StatelessWidget {
 /// loaded ([TypedWhileLoading]; e.g. a form opened by Ins and a date typed
 /// immediately). It gives the keys away as soon as the data replaces it.
 class LoadingIndicator extends StatefulWidget {
-  const LoadingIndicator({super.key, this.label});
+  const LoadingIndicator({super.key, this.label, this.performs});
 
   final String? label;
+
+  /// Does an action the page can do before it is shown and says whether it did
+  /// ([TypedWhileLoading.join]).
+  final bool Function(SingleActivator chord)? performs;
 
   @override
   State<LoadingIndicator> createState() => _LoadingIndicatorState();
@@ -113,7 +117,7 @@ class _LoadingIndicatorState extends State<LoadingIndicator> {
     super.didChangeDependencies();
     if (_joined) return;
     _joined = true;
-    _typed = TypedWhileLoading.join(context);
+    _typed = TypedWhileLoading.join(context, performs: widget.performs);
   }
 
   // The page has its data: what was typed goes to its field now.

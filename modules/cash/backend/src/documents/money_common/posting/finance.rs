@@ -1,15 +1,18 @@
 //! Loans (`LOAN`, `LOAN_REPAYMENT`) and the operations under a contract with financial terms. The
 //! finance module splits a payment under such a contract through the port
-//! `engine::ports::DebtSettlement` (interest first, ЦКУ ст. 534; the adapter is
+//! `module_sdk_ledger::ports::DebtSettlement` (interest first, ЦКУ ст. 534; the adapter is
 //! [`crate::ports::debt_settlement`]). Under an ordinary contract the loan stays on the account of
 //! class 50 or 60 chosen in the document (601 / 602 by default).
 
-use engine::kinds::{CashFlowItem, Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::typed::TypedRow;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::fx::debt::DebtValue;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::{CashFlowItem, Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::typed::TypedRow;
 
-use engine::cash::NatureFacts;
+use module_sdk_ledger::cash::NatureFacts;
 
 use super::{Input, Leg, Plan, cash_flow};
 use crate::documents::common::seeded_ref;
@@ -20,17 +23,17 @@ use crate::model::ops::Op;
 /// іноземній валюті» (Інструкція № 291, рахунок 60).
 fn loan_account(foreign: bool) -> &'static str {
     if foreign {
-        engine::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code()
+        module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code()
     } else {
-        engine::acc::SHORT_TERM_BANK_LOANS_UAH.code()
+        module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_UAH.code()
     }
 }
 
 /// The legs, movements and entries of a payment the finance module split.
 pub(super) fn split_by_port(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     plan: &mut Plan,
-    settled: &engine::ports::Settlement,
+    settled: &module_sdk_ledger::ports::Settlement,
     total: kernel::Valued,
     nature: NatureFacts,
 ) -> Result<()> {
@@ -68,7 +71,7 @@ pub(super) fn split_by_port(
     // of the finance module took them at book value, so the calculator `fx_settlement` books the
     // exchange difference of the settled parts (НП(С)БО 21 п. 8).
     regs.extend(if plan.holder.is_foreign() {
-        cash.settling(engine::fx::debt::DebtValue::Book)
+        cash.settling(DebtValue::Book)
     } else {
         cash
     });
@@ -89,16 +92,16 @@ pub(super) fn loan(i: &Input<'_>, plan: &mut Plan) -> Result<()> {
     );
     if !(i
         .chart
-        .is_under(&account, engine::acc::LONG_TERM_LOANS.code())
+        .is_under(&account, module_sdk_ledger::acc::LONG_TERM_LOANS.code())
         || i.chart
-            .is_under(&account, engine::acc::SHORT_TERM_LOANS.code()))
+            .is_under(&account, module_sdk_ledger::acc::SHORT_TERM_LOANS.code()))
     {
         return Err(Error::field(
             MoneyShared::F.corr_account.name(),
             format!("Для кредиту (позики) оберіть рахунок класу 50 або 60, а не {account}"),
         ));
     }
-    let subs = engine::analytics::resolve::slots_of(
+    let subs = resolve::slots_of(
         i.chart,
         &account,
         &[(Counterparty::CODE, Some(cp)), (Contract::CODE, contract)],

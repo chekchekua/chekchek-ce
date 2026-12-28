@@ -84,7 +84,8 @@ enum AfterUpdateDid implements ServerEnum {
   /// row: it is current again without being reopened.
   kept('KEPT'),
 
-  /// The stale months are left (`reason`).
+  /// A closed month is left as it was closed (`reason`: what the update changed
+  /// and by how much the entries would differ).
   left('LEFT'),
 
   /// A month did not close (`reason`): the later ones stay open.
@@ -161,7 +162,8 @@ enum AttachmentOwnerKind implements ServerEnum {
 enum AuditActorKind implements ServerEnum {
   system('SYSTEM'),
   person('PERSON'),
-  agent('AGENT');
+  agent('AGENT'),
+  service('SERVICE');
 
   const AuditActorKind(this.wire);
 
@@ -185,6 +187,7 @@ enum AuditEntity implements ServerEnum {
   period('PERIOD', 'Період'),
   closing('CLOSING', 'Закриття періоду'),
   user('USER', 'Користувач'),
+  service('SERVICE', 'Зовнішній сервіс'),
   role('ROLE', 'Роль'),
   access('ACCESS', 'Права доступу'),
   base('BASE', 'База'),
@@ -279,6 +282,43 @@ enum BankAccountKind implements ServerEnum {
 
   /// The value of the code [wire], else `null` (a code of a newer server).
   static BankAccountKind? parse(Object? wire) => parseWire(values, wire);
+}
+
+/// Operation of a payment from a bank account.
+///
+/// `rpc.discover`: `doc:cash.bank_payment header.operation` — an inline list
+/// the client names until the server does.
+enum BankPaymentOperation implements ServerEnum {
+  supplierPayment('SUPPLIER_PAYMENT', 'Оплата постачальнику'),
+  customerRefund('CUSTOMER_REFUND', 'Повернення коштів покупцю'),
+  taxPayment('TAX_PAYMENT', 'Сплата податків і зборів'),
+  salaryPayment('SALARY_PAYMENT', 'Виплата заробітної плати'),
+  bankFee('BANK_FEE', 'Банківська комісія'),
+  vatAccountTopup(
+    'VAT_ACCOUNT_TOPUP',
+    'Поповнення електронного рахунку в СЕА ПДВ',
+  ),
+  ownTransfer('OWN_TRANSFER', 'Переказ на власний рахунок'),
+  accountableIssue('ACCOUNTABLE_ISSUE', 'Видача під звіт'),
+  loanRepayment('LOAN_REPAYMENT', 'Погашення кредиту (позики)'),
+  cashWithdrawal('CASH_WITHDRAWAL', 'Зняття готівки в касу'),
+  loanFee('LOAN_FEE', 'Комісія за кредитом'),
+  loanIssue('LOAN_ISSUE', 'Видача позики'),
+  leasePayment('LEASE_PAYMENT', 'Орендний платіж'),
+  depositPlacement('DEPOSIT_PLACEMENT', 'Розміщення депозиту'),
+  dividendPayment('DIVIDEND_PAYMENT', 'Виплата дивідендів'),
+  other('OTHER', 'Інше списання');
+
+  const BankPaymentOperation(this.wire, this.label);
+
+  @override
+  final String wire;
+
+  /// `x-enumLabels` of the schema.
+  final String label;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static BankPaymentOperation? parse(Object? wire) => parseWire(values, wire);
 }
 
 /// Format of the file of payments for the bank.
@@ -795,14 +835,14 @@ enum ClosingTaxPeriod implements ServerEnum {
 ///
 /// `rpc.discover`: `components.schemas.ClosingTrialDid`.
 enum ClosingTrialDid implements ServerEnum {
-  /// No closed month to try (none is stale, or the first stale one was already
-  /// tried at its current state).
+  /// No closed month to try (none is stale, or those that are were already
+  /// tried at their current state).
   nothing('NOTHING'),
 
   /// The month closing came out the same: the month is current again.
   kept('KEPT'),
 
-  /// The month closing differs: the month needs a re-closing (`causes`).
+  /// The month closing differs (`causes`).
   differs('DIFFERS');
 
   const ClosingTrialDid(this.wire);
@@ -1195,6 +1235,23 @@ enum EnumSource implements ServerEnum {
 
   /// The value of the code [wire], else `null` (a code of a newer server).
   static EnumSource? parse(Object? wire) => parseWire(values, wire);
+}
+
+/// `rpc.discover`: `components.schemas.ExtTargetKind`.
+enum ExtTargetKind implements ServerEnum {
+  document('DOCUMENT', 'Документ'),
+  catalog('CATALOG', 'Довідник');
+
+  const ExtTargetKind(this.wire, this.label);
+
+  @override
+  final String wire;
+
+  /// `x-enumLabels` of the schema.
+  final String label;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static ExtTargetKind? parse(Object? wire) => parseWire(values, wire);
 }
 
 /// Check-digit validation of a field. A failed check is a **warning** in the
@@ -2338,6 +2395,10 @@ enum RegformCalendarState implements ServerEnum {
   /// made.
   overdue('OVERDUE'),
 
+  /// A payment: the return of the ended period declares a negative value, so
+  /// there is nothing to pay (п. 200.1, 200.4 ПКУ).
+  nothingToPay('NOTHING_TO_PAY'),
+
   /// A report of Держстат the organization does not file: not a respondent of
   /// its survey, the accountant switched the form off
   /// ([`crate::journal::set_form_filed`]).
@@ -2864,6 +2925,34 @@ enum ReturnState implements ServerEnum {
   static ReturnState? parse(Object? wire) => parseWire(values, wire);
 }
 
+/// The way the revenue of a cost object is recognized: a closed list.
+///
+/// `rpc.discover`: `components.schemas.RevenueMethod`.
+enum RevenueMethod implements ServerEnum {
+  /// The revenue comes with the documents only: the conditions of п. 10 are not
+  /// met, or an act closes the services of every period.
+  byActs('BY_ACTS'),
+
+  /// п. 10–11: the price × the share of the costs incurred in the expected
+  /// total costs.
+  stageOfCompletion('STAGE_OF_COMPLETION'),
+
+  /// п. 13: the revenue in the amount of the costs that the customer will
+  /// reimburse.
+  recoverableCosts('RECOVERABLE_COSTS'),
+
+  /// п. 10–11: the hours worked × the price of an hour of the contract.
+  hourly('HOURLY');
+
+  const RevenueMethod(this.wire);
+
+  @override
+  final String wire;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static RevenueMethod? parse(Object? wire) => parseWire(values, wire);
+}
+
 /// What to do by the date.
 ///
 /// `rpc.discover`: `components.schemas.ReviewDeadlineAction`.
@@ -3085,6 +3174,27 @@ enum ServerJournalAction implements ServerEnum {
 
   /// The value of the code [wire], else `null` (a code of a newer server).
   static ServerJournalAction? parse(Object? wire) => parseWire(values, wire);
+}
+
+/// `rpc.discover`: `components.schemas.ServiceDeliveryState`.
+enum ServiceDeliveryState implements ServerEnum {
+  off('OFF', 'Вимкнено'),
+  idle('IDLE', 'Подій не отримує'),
+  pull('PULL', 'Забирає сам'),
+  sending('SENDING', 'Доходять'),
+  retrying('RETRYING', 'Чекає повтору'),
+  stopped('STOPPED', 'Зупинено');
+
+  const ServiceDeliveryState(this.wire, this.label);
+
+  @override
+  final String wire;
+
+  /// `x-enumLabels` of the schema.
+  final String label;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static ServiceDeliveryState? parse(Object? wire) => parseWire(values, wire);
 }
 
 /// Why the server ended the session.
@@ -3411,6 +3521,38 @@ enum StatementsCategorySource implements ServerEnum {
   /// The value of the code [wire], else `null` (a code of a newer server).
   static StatementsCategorySource? parse(Object? wire) =>
       parseWire(values, wire);
+}
+
+/// Where the values of a column come from.
+///
+/// `rpc.discover`: `components.schemas.StatementsColumnSource`.
+enum StatementsColumnSource implements ServerEnum {
+  /// Computed from the general ledger.
+  ledger('LEDGER'),
+
+  /// Comparatives entered by hand.
+  manual('MANUAL'),
+
+  /// Comparatives imported from the XML of filed statements.
+  import('IMPORT'),
+
+  /// Presented values of the approved statements of the previous year (the
+  /// exact ones from the ledger).
+  snapshot('SNAPSHOT'),
+
+  /// The opening balances on the day before the start of the books, used in the
+  /// first year when the books do not start on 1 January and there are no
+  /// comparatives of the balance sheet at 1 January; the forms say so
+  /// (`year_start_from_opening`).
+  opening('OPENING');
+
+  const StatementsColumnSource(this.wire);
+
+  @override
+  final String wire;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static StatementsColumnSource? parse(Object? wire) => parseWire(values, wire);
 }
 
 /// Where a comparative comes from (`pri_statements_comparatives.source`; the
@@ -3757,7 +3899,8 @@ enum TargetKind implements ServerEnum {
   chartOfAccounts('CHART_OF_ACCOUNTS'),
   settings('SETTINGS'),
   helpPage('HELP_PAGE'),
-  auditJournal('AUDIT_JOURNAL');
+  auditJournal('AUDIT_JOURNAL'),
+  service('SERVICE');
 
   const TargetKind(this.wire);
 
@@ -4036,7 +4179,8 @@ enum UpgradeState implements ServerEnum {
 /// `rpc.discover`: `components.schemas.UserKind`.
 enum UserKind implements ServerEnum {
   system('SYSTEM', 'Система'),
-  person('PERSON', 'Людина');
+  person('PERSON', 'Людина'),
+  service('SERVICE', 'Сервіс');
 
   const UserKind(this.wire, this.label);
 
@@ -4259,6 +4403,39 @@ enum VatFiledStatus implements ServerEnum {
 
   /// The value of the code [wire], else `null` (a code of a newer server).
   static VatFiledStatus? parse(Object? wire) => parseWire(values, wire);
+}
+
+/// The way of the first period of a payer registered not on the first day of a
+/// month, as the accountant chooses it.
+///
+/// `rpc.discover`: `param vat.declarationSettings.set firstPeriod` — an inline
+/// list the client names until the server does.
+enum VatFirstPeriodChoice implements ServerEnum {
+  byRule('BY_RULE'),
+  whole('WHOLE'),
+  apart('APART');
+
+  const VatFirstPeriodChoice(this.wire);
+
+  @override
+  final String wire;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static VatFirstPeriodChoice? parse(Object? wire) => parseWire(values, wire);
+}
+
+/// `rpc.discover`: `components.schemas.VatFirstPeriodWay`.
+enum VatFirstPeriodWay implements ServerEnum {
+  whole('WHOLE'),
+  apart('APART');
+
+  const VatFirstPeriodWay(this.wire);
+
+  @override
+  final String wire;
+
+  /// The value of the code [wire], else `null` (a code of a newer server).
+  static VatFirstPeriodWay? parse(Object? wire) => parseWire(values, wire);
 }
 
 /// What the import does with a file (the check of `vat.incomingInvoice.check`).

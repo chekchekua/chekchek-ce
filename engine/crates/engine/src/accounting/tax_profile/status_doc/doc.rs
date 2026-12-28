@@ -3,14 +3,15 @@
 //! clients are told to read the organization again (its card and profile show the status on today).
 
 use crate::InteractiveReads;
+use crate::app::{ItemRef, Menu};
 use crate::ctx::WriteCtx;
 use crate::document::{Document, DocumentType, Event, MovementSet};
 use crate::error::Result;
-use crate::meta::DocumentTypeMeta;
+use crate::meta::{DocumentTypeMeta, Placement};
 use crate::posting::PostingCtx;
 use crate::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Kind, TypedRow};
 
-use super::model::{Group, StatusReason, System, TaxStatus, TaxStatusHeader, ThirdGroupRate};
+use super::model::{Group, System, TaxStatus, TaxStatusHeader, ThirdGroupRate};
 use super::{TAX_STATUS_CAP, TaxStatusRecord, check_header, header_warnings, timeline};
 use crate::accounting::tax_profile::rules::{FopTax, LegalTax, OrgTax, Rate3};
 use crate::document::{DocChecks, Phase};
@@ -37,7 +38,10 @@ impl DocumentType for TaxStatusDoc {
         let Some((_, last)) = t.versions().last() else {
             return Ok(());
         };
-        doc.header.write(f.reason, StatusReason::VatRegistration);
+        // What changed is known only to the accountant: the reason is blank, not the default of the
+        // first status.
+        doc.header
+            .insert(f.reason.name().into(), serde_json::Value::Null);
         let (system, group, rate) = parts_of(last.tax);
         doc.header.write(f.system, system);
         if let Some(g) = group {
@@ -73,6 +77,29 @@ impl DocumentType for TaxStatusDoc {
             );
         }
         continue_module_parts(ctx, doc, &last.doc)
+    }
+
+    /// The general system has no group, and only the 3rd group chooses a rate: a value left from the
+    /// former system or group would be hidden in the form and kept in the document.
+    fn fields_changed(
+        &self,
+        _r: &dyn InteractiveReads,
+        doc: &mut Document,
+        changed: &[String],
+    ) -> Result<()> {
+        let f = TaxStatusHeader::F;
+        let sources = [f.system.name(), f.group.name()];
+        if !changed.iter().any(|c| sources.contains(&c.as_str())) {
+            return Ok(());
+        }
+
+        if doc.header.read(f.system)? == Some(System::General) {
+            doc.header.shift_remove(f.group.name());
+        }
+        if doc.header.read(f.group)? != Some(Group::G3) {
+            doc.header.shift_remove(f.rate.name());
+        }
+        Ok(())
     }
 
     /// Shows the profile rule warnings in the form (the rate 3 % after the cancellation of the VAT:
@@ -216,8 +243,16 @@ pub(crate) fn register(app: &mut crate::app::CoreBuilder<'_>) {
     app.document(TaxStatusDoc).typed::<TaxStatus>().invariants();
     // Every organization keeps its tax status, so the document has its place among the documents of
     // the main section, for every profile.
-    app.menu(crate::app::Menu::place(
-        crate::app::ItemRef::of::<TaxStatus>(),
-        crate::meta::Placement::new("main", "documents", 60).label("Податковий статус"),
+    app.menu(Menu::place(
+        ItemRef::of::<TaxStatus>(),
+        Placement::new("main", "documents", 60).label("Податковий статус"),
+    ));
+    // A change of the tax system or of the rate is looked for among the taxes too. The permission on
+    // the document stays with the main section.
+    app.menu(Menu::place(
+        ItemRef::of::<TaxStatus>(),
+        Placement::new("reporting", "documents", 70)
+            .label("Податковий статус")
+            .without_grant(),
     ));
 }

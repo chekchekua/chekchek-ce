@@ -13,7 +13,9 @@
 //! * `NOT_OBJECT`: used only in supplies that are not an object (п. 198.5 «а»); the liabilities are
 //!   the whole VAT of the invoice;
 //! * `MIXED`: used in taxable supplies and in supplies that are not an object or are exempt
-//!   (ст. 199); the liabilities are VAT × (100 − share) / 100, the share by [`taxable_share`].
+//!   (ст. 199); the liabilities are VAT × (100 − share) / 100, the share by [`taxable_share`];
+//! * `EXEMPT`, `NON_BUSINESS`: used only in exempt supplies (п. 198.5 «б») or not in the business
+//!   activity (п. 198.5 «г»); the whole VAT, consolidated tax invoices of types 09 and 13.
 //!
 //! The liabilities of ст. 199 of a purchase of non-current assets are a part of their initial cost
 //! (НП(С)БО 7 п. 8, [`capitalized`]). Otherwise the posting books Dt 949 (expense item
@@ -36,23 +38,29 @@
 //! частки ПДВ» ([`crate::vat_return::share_recalc`]).
 
 pub mod capitalized;
+pub mod exempt_goods;
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::kinds::ExpenseItem;
-use engine::posting::memo::{CallMemo, remember};
-use engine::typed::{Kind, Ref, RegisterRecord, TypedRow};
-use engine::vat::VatRate;
-use kernel::{Percent, Rounding, VatCreditCoef, Year};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::{Percent, Rounding, VatCreditCoef, Year};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::posting::memo::{CallMemo, remember};
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::vat::{VatRate, VatRates};
 
+use crate::domain::rows::{RateSums, sums_by_rate};
 use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader;
+use crate::invoices::documents::rows::ROWS;
+use crate::model::changed_rules::ASSET_LIABILITY_IN_COST;
 use crate::model::codes::CreditUsage;
+use crate::model::rates::ua_date;
 use crate::vat_return::domain::lines::{
-    L1_1, L1_2, L1_3, L2_1, L2_2, L2_3_1, L2_3_2, L2_3_3, L3, L5, L5_1, L7_1, Line,
+    L1_1, L1_2, L1_3, L2_1, L2_2, L2_3_1, L2_3_2, L2_3_3, L3, L5, L5_1, L7_1, L7_2_1, L7_2_2,
+    L7_2_3, Line,
 };
 use crate::vat_return::queries::declaration;
 
@@ -70,7 +78,7 @@ pub const EXEMPT: &str = CreditUsage::Exempt.code();
 /// ПКУ cover every purchase whose VAT «був включений до складу податкового кредиту», regardless of
 /// the document that gave the credit (for example, the SaaS of a nonresident used for the export of
 /// services as much as the rent). The customs declarations of import (line 11, the module `trade`)
-/// do not have it yet; `engine/docs/help/12-vat.md` lists this limitation.
+/// do not have it yet; `modules/vat/docs/help/12-vat.md` lists this limitation.
 pub const CREDIT_DOCUMENTS: &[&str] = &[
     crate::invoices::documents::INCOMING,
     crate::invoices::documents::TAX_INVOICE,
@@ -80,7 +88,7 @@ pub const CREDIT_DOCUMENTS: &[&str] = &[
 /// [`CREDIT_DOCUMENTS`] (a [`CreditUsage`] in their headers).
 pub const USAGE_LABEL: &str = "Використання придбання";
 /// The hint of the field [`USAGE_FIELD`].
-pub const USAGE_HINT: &str = "Порожнє — лише в оподатковуваних операціях, податковий кредит повністю. Для операцій, що не є об'єктом оподаткування (послуги з місцем постачання за межами України, пп. «а» п. 198.5 ПКУ), або змішаного використання (оренда офісу, зв'язок, програмне забезпечення компанії з експортом послуг — ст. 199 ПКУ) нараховуються ПЗ за п. 198.5, 199.1 ПКУ: Дт 949 Кт 641 (ПДВ; за схемою витрат «Класи 8 і 9» — Дт 84 Кт 641 з подальшим списанням на 949), «Сформувати ПН» складає зведену ПН типу 08 (для звільнених операцій — 09; якщо є і ті, і ті — дві ПН) останнім днем місяця";
+pub const USAGE_HINT: &str = "Порожнє — лише в оподатковуваних операціях, податковий кредит повністю. Для операцій, що не є об'єктом оподаткування (послуги з місцем постачання за межами України, пп. «а» п. 198.5 ПКУ), або змішаного використання (оренда офісу, зв'язок, програмне забезпечення компанії з експортом послуг — ст. 199 ПКУ) нараховуються ПЗ за п. 198.5, 199.1 ПКУ: Дт 949 Кт 641 (ПДВ; за схемою витрат «Класи 8 і 9» — Дт 84 Кт 641 з подальшим списанням на 949), «Сформувати ПН» складає зведену ПН типу 08 (для звільнених операцій — 09, для використання не в господарській діяльності — 13) останнім днем місяця";
 
 /// Warns about a document of the tax credit without [`USAGE_FIELD`] in an organization with untaxed
 /// supplies: the share of ст. 199 ПКУ on its date is below 100 % (by the supplies of the previous
@@ -121,7 +129,7 @@ pub fn unmarked_use_warning(ctx: &dyn PostingReads, doc: &Document) -> Result<Op
 }
 
 /// Expense item of the compensating liabilities (account 949).
-pub const EXPENSE_ITEM: &str = engine::vat::conditional::COMPENSATING_ITEM;
+pub const EXPENSE_ITEM: &str = module_sdk_ledger::vat::conditional::COMPENSATING_ITEM;
 
 /// `vat_events` event of the use in supplies that are not an object (code 1).
 pub const EVENT_NOT_OBJECT: &str = VatEventKind::NotObjectUse.code();
@@ -131,9 +139,10 @@ pub const EVENT_PARTIAL: &str = VatEventKind::PartialUse.code();
 /// The lines of the return whose column A makes up the taxable volume of the share of ст. 199 ПКУ.
 /// This is column 5 of table 1 of Д5 (J0215726, наказ № 21 у ред. наказу № 400): «сума значень
 /// рядків 1.1, 1.2, 1.3, 2.1, 2.3.1, 2.3.2, 2.3.3, 3, 7.1, 7.2.1, 7.2.2 та 7.2.3 колонки А
-/// декларації». The program has no lines 7.2.x (the adjustments of the export of separate goods),
-/// so they are zero. The adjustments of line 7.1 count (by the form of Д5).
-pub const TAXABLE_LINES: &[Line] = &[L1_1, L1_2, L1_3, L2_1, L2_3_1, L2_3_2, L2_3_3, L3, L7_1];
+/// декларації». The adjustments of lines 7.1 and 7.2.x count (by the form of Д5).
+pub const TAXABLE_LINES: &[Line] = &[
+    L1_1, L1_2, L1_3, L2_1, L2_3_1, L2_3_2, L2_3_3, L3, L7_1, L7_2_1, L7_2_2, L7_2_3,
+];
 /// The lines that the total volume (column 4 of table 1 of Д5) adds to [`TAXABLE_LINES`]: line 2.2
 /// (the exempt export) and line 5 (exempt and not an object of VAT; the form names line 5 in the
 /// denominator).
@@ -160,8 +169,8 @@ struct VolumesKey(Id, Period);
 /// ([`declaration::supply_figures`], the same function the return builds its lines with, so the
 /// share and the return cannot differ). It does a bounded read of the month instead of an aggregate
 /// over the books, which a posting may not read (the share is written into the movements of the
-/// purchase). Computed once per pass of the memo of the call (`engine::posting::memo`), because the
-/// share of every purchase of a year reads the same twelve months.
+/// purchase). Computed once per pass of the memo of the call (`module_sdk_ledger::posting::memo`),
+/// because the share of every purchase of a year reads the same twelve months.
 fn month_volumes(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<(Amount, Amount)> {
     remember(ctx, VolumesKey(*org, p), || {
         let f = declaration::supply_figures(ctx, org, p)?;
@@ -221,8 +230,10 @@ impl UntaxedKinds {
         if self.total().is_zero() {
             return Amount::ZERO;
         }
-        kernel::Exact::new(vat.decimal() * self.exempt.decimal() / self.total().decimal())
-            .round(Rounding::Kopeck)
+        module_sdk_ledger::kernel::Exact::new(
+            vat.decimal() * self.exempt.decimal() / self.total().decimal(),
+        )
+        .round(Rounding::Kopeck)
     }
 
     /// [`Self::exempt_part`] of the VAT and of the base that goes with it: `(base, vat)`.
@@ -231,7 +242,7 @@ impl UntaxedKinds {
         let of_base = if vat.is_zero() {
             self.exempt_part(base)
         } else {
-            kernel::Exact::new(base.decimal() * part.decimal() / vat.decimal())
+            module_sdk_ledger::kernel::Exact::new(base.decimal() * part.decimal() / vat.decimal())
                 .round(Rounding::Kopeck)
         };
         (of_base, part)
@@ -352,8 +363,8 @@ fn ua_percent(p: impl Into<Percent>) -> String {
 /// календарний рік», not a part of it).
 ///
 /// Computed once per year and month of `on` and entered share in a pass of the call's memo
-/// (`engine::posting::memo`), because the warnings of one incoming tax invoice walk every purchase
-/// of ст. 199 ПКУ (566 in `demo_it_diia`), and each of them reads the same share.
+/// (`module_sdk_ledger::posting::memo`), because the warnings of one incoming tax invoice walk
+/// every purchase of ст. 199 ПКУ (566 in `demo_it_diia`), and each of them reads the same share.
 pub fn taxable_share(ctx: &dyn PostingReads, org: &Id, on: Date) -> Result<Option<Share>> {
     let _memo = CallMemo::enter(ctx);
     let entered = crate::model::policy::VatPolicy::load(ctx, org, on)?.entered_share();
@@ -422,7 +433,7 @@ fn share_of(
             notes.push((crate::rules::VatNotice::ShareYearIncomplete, format!(
                 "Дані за {} рік у базі неповні: облік у програмі ведеться з {}. Частку оподатковуваних операцій ({} %) пораховано з неповних даних, а п. 199.2 ПКУ бере показники за весь рік — введіть частку за {} рік в обліковій політиці (розділ «ПДВ»)",
                 previous,
-                crate::model::rates::ua_date(start),
+                ua_date(start),
                 ua_percent(base),
                 previous
             )));
@@ -544,13 +555,12 @@ fn excluded_of(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Vec<(Strin
     remember(ctx, ExcludedKey(*org, p), || {
         let mut out = Vec::new();
         // The list on the date of each supply and under its contract.
-        for (code, e) in crate::vat_return::regforms::j0200126::exempt_supplies_by_code(
+        for (code, e) in crate::vat_return::regforms::d4::exempt_supplies_by_code(
             // A compensating tax invoice belongs to a calendar month by its date (п. 198.5, 199.1,
             // 201.10 ПКУ), whatever the reporting period of the payer.
             ctx,
             org,
-            p.first_day(),
-            p.last_day(),
+            &[p],
         )? {
             if e.no_share.is_positive() {
                 out.push((code, e.no_share));
@@ -562,10 +572,10 @@ fn excluded_of(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Vec<(Strin
 
 /// The first day of accounting in the program (the core's rule, shared with `mod-closing`). `None`
 /// means it is not known, and the database is taken as complete.
-pub use engine::closing::accounting_start;
+pub use module_sdk_ledger::closing::accounting_start;
 
 /// The compensating liabilities of a VAT amount: the whole VAT for [`CreditUsage::NotObject`]
-/// (пп. «а» п. 198.5 ПКУ), VAT × (100 − share) / 100 for [`CreditUsage::Mixed`] (ст. 199 ПКУ;
+/// (пп. «а» п. 198.5 ПКУ) and its other subparagraphs, VAT × (100 − share) / 100 for [`CreditUsage::Mixed`] (ст. 199 ПКУ;
 /// rounded to kopecks by the general rule, `Rounding::Kopeck`), and none if the share is not known.
 pub fn liability_of(
     vat: Amount,
@@ -573,7 +583,7 @@ pub fn liability_of(
     share: Option<VatCreditCoef>,
 ) -> Amount {
     match usage {
-        Some(CreditUsage::NotObject | CreditUsage::Exempt) => vat,
+        Some(CreditUsage::NotObject | CreditUsage::Exempt | CreditUsage::NonBusiness) => vat,
         // saturate: a mixed use whose share of п. 199.1 is not known yet gives no liability (the
         // doc above: an unknown share gives none)
         Some(CreditUsage::Mixed) => share.map_or(Amount::ZERO, |s| {
@@ -591,10 +601,11 @@ pub fn usage_of(doc: &Document) -> Result<Option<CreditUsage>> {
 }
 
 /// The goods `org` bought through `through` whose input VAT the liabilities of п. 198.5 ПКУ
-/// compensated at the purchase (`engine::ports::PurchaseTaxInvoices::compensated_goods`). These are
-/// the rows with an item of the posted incoming tax invoices marked [`CreditUsage::Exempt`] or
-/// [`CreditUsage::NotObject`]: their liabilities are the whole VAT of the invoice on its date
-/// (пп. «а», «б» п. 198.5; a row at a rate without VAT had no credit either). Returns
+/// compensated at the purchase
+/// (`module_sdk_ledger::ports::PurchaseTaxInvoices::compensated_goods`). These are the rows with an
+/// item of the posted incoming tax invoices marked [`CreditUsage::Exempt`],
+/// [`CreditUsage::NonBusiness`] or [`CreditUsage::NotObject`]: their liabilities are the whole VAT of the invoice on its date
+/// (пп. «а», «б», «г» п. 198.5; a row at a rate without VAT had no credit either). Returns
 /// `(date of the invoice, quantity)` per item, in the order of the date. A [`CreditUsage::Mixed`]
 /// purchase compensates only the untaxed share (ст. 199) and is not included. `items` restricts the
 /// result to these goods (the document of a use: the invoices are found by the key of their rows
@@ -610,17 +621,17 @@ pub fn compensated_goods(
     if items.is_some_and(<[Id]>::is_empty) {
         return Ok(out);
     }
-    let mut where_ = vec![
-        IncomingTaxInvoiceHeader::K
-            .credit_usage
-            .one_of([&CreditUsage::Exempt, &CreditUsage::NotObject]),
-    ];
+    let mut where_ = vec![IncomingTaxInvoiceHeader::K.credit_usage.one_of([
+        &CreditUsage::Exempt,
+        &CreditUsage::NonBusiness,
+        &CreditUsage::NotObject,
+    ])];
     if let Some(items) = items {
         where_.push(
             crate::invoices::documents::rows::InvoiceRow::K
                 .item
                 .is_one_of(items.iter().copied())
-                .in_table(crate::invoices::documents::rows::ROWS),
+                .in_table(ROWS),
         );
     }
     for doc in ctx.all_documents(&DocFilter {
@@ -635,12 +646,12 @@ pub fn compensated_goods(
     })? {
         if !matches!(
             usage_of(&doc)?,
-            Some(CreditUsage::Exempt | CreditUsage::NotObject)
+            Some(CreditUsage::Exempt | CreditUsage::NonBusiness | CreditUsage::NotObject)
         ) || crate::invoices::documents::incoming_tax_invoice::awaits(&doc)?
         {
             continue;
         }
-        for row in doc.rows(crate::invoices::documents::rows::ROWS) {
+        for row in doc.rows(ROWS) {
             let Some(item) = row
                 .read(crate::invoices::documents::rows::InvoiceRow::F.item)?
                 .map(|r| r.id())
@@ -673,8 +684,6 @@ pub fn post_liabilities(
     what: &str,
     set: &mut MovementSet,
 ) -> Result<()> {
-    use crate::domain::rows::sums_by_rate;
-    use crate::invoices::documents::rows::ROWS;
     add_part_liabilities(
         ctx.reads(),
         doc,
@@ -699,59 +708,29 @@ pub fn post_liabilities(
 pub fn add_part_liabilities(
     ctx: &dyn PostingReads,
     doc: &Document,
-    sums: &std::collections::BTreeMap<String, crate::domain::rows::RateSums>,
+    sums: &BTreeMap<String, RateSums>,
     what: &str,
     (before, at): (MomentBound, Option<(Moment, i64)>),
     set: &mut MovementSet,
 ) -> Result<()> {
-    let Some(usage) = usage_of(doc)? else {
+    let Some(charge) = Charge::of(ctx, doc)? else {
         return Ok(());
     };
-    let share = if usage == CreditUsage::Mixed {
-        let share = taxable_share(ctx, &doc.org, doc.date)?;
-        if share.is_none() {
-            return Err(Error::field(
-                USAGE_FIELD,
-                "Частку оподатковуваних операцій за ст. 199 ПКУ не визначити: немає постачань ні за попередній календарний рік, ні за місяць документа. Якщо облік у програмі почато без даних попереднього року, введіть частку в обліковій політиці (розділ «ПДВ»)",
-            ));
-        }
-        share.map(|s| s.percent)
-    } else {
-        None
-    };
     let item = ctx.catalog_by_code(ExpenseItem::CODE, EXPENSE_ITEM)?;
-    let scheme_kind = engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?;
-    let (event, norm) = match usage {
-        CreditUsage::Mixed => (VatEventKind::PartialUse, "ст. 199 ПКУ".to_string()),
-        CreditUsage::NotObject => (
-            VatEventKind::NotObjectUse,
-            "пп. «а» п. 198.5 ПКУ".to_string(),
-        ),
-        // The event of the consolidated tax invoice of type 09, code 1, as of the goods and the
-        // non-current assets used in an exempt supply (`engine::vat::conditional::Use::Exempt`).
-        CreditUsage::Exempt => (VatEventKind::ExemptUse, "пп. «б» п. 198.5 ПКУ".to_string()),
-    };
-    let note = match share {
-        Some(s) => format!(
-            "{norm}, частка оподатковуваних операцій {}%",
-            s.value().normalize()
-        ),
-        None => norm,
-    };
-    let tax = engine::vat::liability::vat_tax_id(ctx)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let scheme_kind = module_sdk_ledger::vat::balance_kind::tax_invoice_scheme_kind(ctx)?;
+    let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
+    let rates = VatRates::on(ctx, doc.date)?;
     // An invoice of a month closed or filed before the update that brought the rule keeps its
     // liabilities on 949.
-    let in_cost = usage == CreditUsage::Mixed
-        && engine::rule_start::acts_on(
+    let in_cost = charge.usage == CreditUsage::Mixed
+        && module_sdk_ledger::rule_start::acts_on(
             ctx,
             &doc.org,
-            &crate::model::changed_rules::ASSET_LIABILITY_IN_COST,
+            &ASSET_LIABILITY_IN_COST,
             doc.date,
         )?;
     // The VAT of the invoice at every rate: a part of it is of its assets and other goods alike.
-    let whole =
-        crate::domain::rows::sums_by_rate(doc.rows(crate::invoices::documents::rows::ROWS))?;
+    let whole = sums_by_rate(doc.rows(ROWS))?;
     for (rate, sums) in sums {
         let Some(bp) = VatRate::parse(rate)
             .filter(|r| r.is_taxed())
@@ -759,26 +738,11 @@ pub fn add_part_liabilities(
         else {
             continue;
         };
-        let vat = liability_of(sums.vat, Some(usage), share);
+        let vat = liability_of(sums.vat, Some(charge.usage), charge.share);
         if vat.is_zero() {
             continue;
         }
-        let base = if sums.vat.is_zero() {
-            Amount::ZERO
-        } else {
-            Amount::new(sums.base.decimal() * vat.decimal() / sums.vat.decimal())
-        };
-        let words = match at {
-            None => format!("Податкові зобов'язання ({note}) {what}"),
-            Some((m, _)) if vat.is_negative() => format!(
-                "Податкові зобов'язання ({note}) {what} — перенесено на дату першої події (п. 198.5 ПКУ), {}",
-                crate::model::rates::ua_date(m.date)
-            ),
-            Some((m, _)) => format!(
-                "Податкові зобов'язання ({note}) {what}, перша подія {} (п. 198.5 ПКУ)",
-                crate::model::rates::ua_date(m.date)
-            ),
-        };
+        let words = charge.words(what, vat, at);
         let (capitalized, expense) = if in_cost {
             let whole = match whole.get(rate) {
                 Some(s) => s.vat,
@@ -788,8 +752,9 @@ pub fn add_part_liabilities(
         } else {
             (Vec::new(), vat)
         };
+
         // The event itself books the compensating liabilities on 641; the consolidated tax invoice
-        // of type 08 books nothing (`engine::vat::liability`).
+        // of type 08 books nothing (`module_sdk_ledger::vat::liability`).
         let mut entries = Vec::new();
         if !expense.is_zero() {
             entries.push(
@@ -816,32 +781,13 @@ pub fn add_part_liabilities(
                 set.extend(c.movements);
             }
         }
-        let record = VatEventRecord {
-            counterparty: None,
-            contract: None,
-            direction: VatDirection::Out,
-            event,
-            invoice: None,
-            amount_with_vat: (base + vat).abs(),
-            vat_amount: vat.abs(),
-            rate_bp: bp,
-        };
-        let mut movement = if vat.is_negative() {
-            record.expense()
-        } else {
-            record.receipt()
-        }
-        .attrs(match share {
-            // The share the liabilities were computed by. The warning of `policy.set`
-            // ([`share_change_warning`]) compares it with a newly entered share.
-            Some(sh) => json!({"vatRate": rate, "docType": doc.doc_type, "base": base.abs(), SHARE_ATTR: sh.value().normalize().to_string()}),
-            None => json!({"vatRate": rate, "docType": doc.doc_type, "base": base.abs()}),
-        });
+
+        let mut movement = charge.event_of(doc, rate, bp, sums, vat);
         if let Some((m, line)) = at {
             movement = movement.at(m).line(line);
         }
         for entry in entries {
-            let entry = engine::vat::liability::direct(entry, tax.as_deref());
+            let entry = module_sdk_ledger::vat::liability::direct(entry, tax.as_deref());
             set.entry(match at {
                 Some((m, line)) => entry.at(m).line(line),
                 None => entry,
@@ -850,6 +796,119 @@ pub fn add_part_liabilities(
         set.movement(movement);
     }
     Ok(())
+}
+
+/// Why a tax credit document charges compensating liabilities, and by what share.
+struct Charge {
+    usage: CreditUsage,
+    /// The share of the taxable supplies of ст. 199 ПКУ; none for a purchase used wholly in the
+    /// supplies that are not taxed.
+    share: Option<VatCreditCoef>,
+    event: VatEventKind,
+    /// The norm (and the share) named in the content of the entries.
+    note: String,
+}
+
+impl Charge {
+    /// `None` for a purchase used in taxable supplies only.
+    fn of(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Self>> {
+        let Some(usage) = usage_of(doc)? else {
+            return Ok(None);
+        };
+        let share = match usage {
+            CreditUsage::Mixed => Some(share_of_document(ctx, doc)?),
+            CreditUsage::NotObject | CreditUsage::Exempt | CreditUsage::NonBusiness => None,
+        };
+        let (event, norm) = match usage {
+            CreditUsage::Mixed => (VatEventKind::PartialUse, "ст. 199 ПКУ"),
+            CreditUsage::NotObject => (VatEventKind::NotObjectUse, "пп. «а» п. 198.5 ПКУ"),
+            // The event of the consolidated tax invoice of type 09, code 1, as of the goods and the
+            // non-current assets used in an exempt supply
+            // (`module_sdk_ledger::vat::conditional::Use::Exempt`).
+            CreditUsage::Exempt => (VatEventKind::ExemptUse, "пп. «б» п. 198.5 ПКУ"),
+            // The event of the consolidated tax invoice of type 13, as of a shortage or a write-off
+            // outside the business activity.
+            CreditUsage::NonBusiness => (VatEventKind::Conditional, "пп. «г» п. 198.5 ПКУ"),
+        };
+        let note = match share {
+            Some(s) => {
+                let percent = s.value().normalize();
+                format!("{norm}, частка оподатковуваних операцій {percent}%")
+            }
+            None => norm.to_string(),
+        };
+        Ok(Some(Charge {
+            usage,
+            share,
+            event,
+            note,
+        }))
+    }
+
+    /// The content of the entries of `vat` at `at`.
+    fn words(&self, what: &str, vat: Amount, at: Option<(Moment, i64)>) -> String {
+        let note = &self.note;
+        match at {
+            None => format!("Податкові зобов'язання ({note}) {what}"),
+            Some((m, _)) if vat.is_negative() => format!(
+                "Податкові зобов'язання ({note}) {what} — перенесено на дату першої події (п. 198.5 ПКУ), {}",
+                ua_date(m.date)
+            ),
+            Some((m, _)) => format!(
+                "Податкові зобов'язання ({note}) {what}, перша подія {} (п. 198.5 ПКУ)",
+                ua_date(m.date)
+            ),
+        }
+    }
+
+    /// The event of the liabilities `vat` on the credit `sums`: a receipt, or an expense for a part
+    /// taken back.
+    fn event_of(
+        &self,
+        doc: &Document,
+        rate: &str,
+        rate_bp: i64,
+        sums: &RateSums,
+        vat: Amount,
+    ) -> RegMovement {
+        let base = if sums.vat.is_zero() {
+            Amount::ZERO
+        } else {
+            Amount::new(sums.base.decimal() * vat.decimal() / sums.vat.decimal())
+        };
+        let record = VatEventRecord {
+            counterparty: None,
+            contract: None,
+            direction: VatDirection::Out,
+            event: self.event,
+            invoice: None,
+            amount_with_vat: (base + vat).abs(),
+            vat_amount: vat.abs(),
+            rate_bp,
+        };
+        let movement = if vat.is_negative() {
+            record.expense()
+        } else {
+            record.receipt()
+        };
+        movement.attrs(match self.share {
+            // The share the liabilities were computed by. The warning of `policy.set`
+            // ([`share_change_warning`]) compares it with a newly entered share.
+            Some(share) => json!({"vatRate": rate, "docType": doc.doc_type, "base": base.abs(), SHARE_ATTR: share.value().normalize().to_string()}),
+            None => json!({"vatRate": rate, "docType": doc.doc_type, "base": base.abs()}),
+        })
+    }
+}
+
+/// The share of ст. 199 ПКУ on the date of the document; an error when it cannot be found.
+fn share_of_document(ctx: &dyn PostingReads, doc: &Document) -> Result<VatCreditCoef> {
+    match taxable_share(ctx, &doc.org, doc.date)? {
+        Some(share) => Ok(share.percent),
+        None => Err(Error::field(
+            USAGE_FIELD,
+            "Частку оподатковуваних операцій за ст. 199 ПКУ не визначити: немає постачань ні за попередній календарний рік, ні за місяць документа. Якщо облік у програмі почато без даних попереднього року, введіть частку в обліковій політиці (розділ «ПДВ»)",
+        )),
+    }
 }
 
 /// The attribute of a `vat_events` movement `PARTIAL_USE`: the share of ст. 199 ПКУ (percent)
@@ -889,7 +948,10 @@ pub fn share_change_warning(
         let date = m.moment.date;
         // A movement without a recorded share takes the share of its year; a recorded value that is
         // not a share is error 1008.
-        let recorded = match m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?.share()? {
+        let recorded = match m
+            .attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?
+            .share()?
+        {
             Some(p) => Some(p),
             None => taxable_share(ctx, org, date)?.map(|s| s.percent),
         };
@@ -904,7 +966,7 @@ pub fn share_change_warning(
         found.push(format!(
             "№ {} від {} — {} %, за новою часткою {} %",
             doc.number,
-            crate::model::rates::ua_date(doc.date),
+            ua_date(doc.date),
             ua_percent(old),
             ua_percent(new)
         ));
@@ -925,7 +987,7 @@ pub fn share_change_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
 
     #[test]
     fn liabilities_by_usage() {

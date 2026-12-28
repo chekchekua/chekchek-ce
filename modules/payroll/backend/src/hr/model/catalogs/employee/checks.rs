@@ -2,6 +2,9 @@
 //! within the layout limit.
 
 use super::*;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::people::employee;
 
 use crate::hr::rules::notices::HrCardNotice as C;
 
@@ -17,9 +20,8 @@ pub(crate) fn employee_errors(
     if item.is_group {
         return Ok(());
     }
-    let (core, job, terms) = (EmployeeData::F, EmployeeJob::F, EmployeeTerms::F);
-    let text =
-        |r: &Row, f: engine::typed::FieldId<String>| -> Result<String> { r.read_or_default(f) };
+    let (core, terms) = (EmployeeData::F, EmployeeTerms::F);
+
     // A blank or unknown kind is reported by the field's own check (saving fills a blank one).
     let Some(employment) =
         EmploymentType::parse(&text(&item.data, EmploymentText::F.employment_type.any())?)
@@ -27,108 +29,21 @@ pub(crate) fn employee_errors(
         return Ok(());
     };
     let rnokpp = text(&item.data, core.rnokpp.any())?;
-    if employment == EmploymentType::Main && engine::people::employee::rnokpp_is_valid(&rnokpp) {
-        // Only one main place of work per person in an organization (the same person may have
-        // combined jobs and civil-law contracts here).
-        let dup = ctx
-            .catalog_list(&engine::CatalogFilter {
-                catalog_type: EMPLOYEE.into(),
-                org: item.org,
-                ids_not: [item.id].into_iter().collect(),
-                data_in: [
-                    (
-                        EmployeeData::K.rnokpp.name().to_string(),
-                        vec![json!(rnokpp)],
-                    ),
-                    (
-                        EmployeeJob::K.employment_type.name().to_string(),
-                        vec![json!(EmploymentType::Main.code())],
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                data_defaults: [(
-                    job.employment_type.name().to_string(),
-                    json!(EmploymentType::Main.code()),
-                )]
-                .into_iter()
-                .collect(),
-                ..Default::default()
-            })?
-            .0
-            .into_iter()
-            .next()
-            .map(|i| i.name);
-        if let Some(name) = dup {
-            out.error_on(
-                core.rnokpp,
-                format!(
-                    "Працівник з РНОКПП {rnokpp} уже має основне місце роботи в організації: «{name}». Для сумісництва оберіть відповідний вид зайнятості"
-                ),
-            );
-        }
+    if employment == EmploymentType::Main {
+        one_main_record(ctx, item, &rnokpp, out)?;
     }
-    // The PSP applies at one place that the payer chooses by application (ПКУ пп. 169.2.1,
-    // 169.2.2): the main place or an external part-time job. An internal part-time job is with the
-    // same employer, whose benefit goes through the main record (п. 169.1), and a civil-law or gig
-    // fee is not a wage (абз. 2 пп. 169.2.3).
-    if item.data.read(terms.psp)?.is_some_and(|b| b) {
-        let refusal = match employment {
-            EmploymentType::Main | EmploymentType::ExternalCombo => None,
-            EmploymentType::InternalCombo => Some(
-                "Податкову соціальну пільгу від одного роботодавця застосовують за одним місцем (п. 169.1, пп. 169.2.1 ПКУ): заяву про застосування пільги подають на записі основного місця роботи в цій організації",
-            ),
-            EmploymentType::Gph | EmploymentType::Gig => Some(
-                "Податкова соціальна пільга не застосовується до доходів, інших ніж заробітна плата (абз. 2 пп. 169.2.3 ПКУ)",
-            ),
-        };
-        if let Some(text) = refusal {
-            out.error(terms.psp, text);
-        }
-    }
+    psp_place(item, employment, out)?;
     if employment == EmploymentType::InternalCombo {
-        match item.data.read(job.main_record)? {
-            None => {
-                out.error_on(
-                    MAIN_RECORD,
-                    "Для внутрішнього сумісництва вкажіть запис основного місця роботи",
-                );
-            }
-            Some(main) => match ctx.catalog_item_opt(&main.id())? {
-                Some(m)
-                    if m.catalog_type == EMPLOYEE
-                        && m.org == item.org
-                        && EmploymentType::parse(&text(
-                            &m.data,
-                            EmploymentText::F.employment_type.any(),
-                        )?) == Some(EmploymentType::Main) =>
-                {
-                    if !rnokpp.is_empty() && text(&m.data, core.rnokpp.any())? != rnokpp {
-                        out.error_on(
-                            MAIN_RECORD,
-                            format!(
-                                "Основне місце роботи «{}» належить іншій особі (інший РНОКПП)",
-                                m.name
-                            ),
-                        );
-                    }
-                }
-                _ => {
-                    out.error_on(
-                        MAIN_RECORD,
-                        "Оберіть запис основного місця роботи цієї організації",
-                    );
-                }
-            },
-        }
+        main_record(ctx, item, &rnokpp, out)?;
     }
     if let Some(n) = item.data.read(terms.psp_children)?
         && n < 0
     {
         out.error(terms.psp_children, "Кількість дітей не може бути від'ємною");
     }
+
     // The platform checks the IBAN by the single IBAN policy of every field with the IBAN semantic
-    // (`kernel::requisites::check_iban`).
+    // (`module_sdk_ledger::kernel::requisites::check_iban`).
     if let Some(s) = item.data.read(terms.salary)?
         && s.is_negative()
     {
@@ -146,6 +61,135 @@ pub(crate) fn employee_errors(
             ),
         );
     }
+
+    if let Some(account) = super::wage_place::unknown_account(ctx, item)? {
+        out.error(
+            terms.expense,
+            EXPENSE_ACCOUNT_MESSAGE.replace("{value}", &account),
+        );
+    }
+    if let Some(n) = super::wage_place::closed_months_error(ctx, item)? {
+        out.notice(n);
+    }
+    if let Some(n) = super::wage_place::posted_elsewhere_warning(ctx, item)? {
+        out.notice(n);
+    }
+    Ok(())
+}
+
+/// A text of a card; empty if blank.
+fn text(card: &Row, field: module_sdk_ledger::typed::FieldId<String>) -> Result<String> {
+    card.read_or_default(field)
+}
+
+/// Only one main place of work per person in an organization (the same person may have combined
+/// jobs and civil-law contracts here).
+fn one_main_record(
+    ctx: &dyn PostingReads,
+    item: &CatalogItem,
+    rnokpp: &str,
+    out: &mut Checks<EmployeeTerms>,
+) -> Result<()> {
+    if !employee::rnokpp_is_valid(rnokpp) {
+        return Ok(());
+    }
+    let main = json!(EmploymentType::Main.code());
+    let employment = EmployeeJob::K.employment_type.name().to_string();
+    let (same_person, _) = ctx.catalog_list(&module_sdk_ledger::CatalogFilter {
+        catalog_type: EMPLOYEE.into(),
+        org: item.org,
+        ids_not: [item.id].into_iter().collect(),
+        data_in: [
+            (
+                EmployeeData::K.rnokpp.name().to_string(),
+                vec![json!(rnokpp)],
+            ),
+            (employment.clone(), vec![main.clone()]),
+        ]
+        .into_iter()
+        .collect(),
+        data_defaults: [(employment, main)].into_iter().collect(),
+        ..Default::default()
+    })?;
+    if let Some(other) = same_person.first() {
+        out.error_on(
+            EmployeeData::F.rnokpp,
+            format!(
+                "Працівник з РНОКПП {rnokpp} уже має основне місце роботи в організації: «{}». Для сумісництва оберіть відповідний вид зайнятості",
+                other.name
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The PSP applies at one place that the payer chooses by application (ПКУ пп. 169.2.1, 169.2.2):
+/// the main place or an external part-time job. An internal part-time job is with the same
+/// employer, whose benefit goes through the main record (п. 169.1), and a civil-law or gig fee is
+/// not a wage (абз. 2 пп. 169.2.3).
+fn psp_place(
+    item: &CatalogItem,
+    employment: EmploymentType,
+    out: &mut Checks<EmployeeTerms>,
+) -> Result<()> {
+    let terms = EmployeeTerms::F;
+    if item.data.read(terms.psp)? != Some(true) {
+        return Ok(());
+    }
+    let refusal = match employment {
+        EmploymentType::Main | EmploymentType::ExternalCombo => return Ok(()),
+        EmploymentType::InternalCombo => {
+            "Податкову соціальну пільгу від одного роботодавця застосовують за одним місцем (п. 169.1, пп. 169.2.1 ПКУ): заяву про застосування пільги подають на записі основного місця роботи в цій організації"
+        }
+        EmploymentType::Gph | EmploymentType::Gig => {
+            "Податкова соціальна пільга не застосовується до доходів, інших ніж заробітна плата (абз. 2 пп. 169.2.3 ПКУ)"
+        }
+    };
+    out.error(terms.psp, refusal);
+    Ok(())
+}
+
+/// An internal combined job names the main record of the same person in the organization.
+fn main_record(
+    ctx: &dyn PostingReads,
+    item: &CatalogItem,
+    rnokpp: &str,
+    out: &mut Checks<EmployeeTerms>,
+) -> Result<()> {
+    let Some(main) = item.data.read(EmployeeJob::F.main_record)? else {
+        out.error_on(
+            MAIN_RECORD,
+            "Для внутрішнього сумісництва вкажіть запис основного місця роботи",
+        );
+        return Ok(());
+    };
+    let own = ctx
+        .catalog_item_opt(&main.id())?
+        .filter(|m| m.catalog_type == EMPLOYEE && m.org == item.org);
+    let main = match own {
+        Some(m) => {
+            let employment = text(&m.data, EmploymentText::F.employment_type.any())?;
+            (EmploymentType::parse(&employment) == Some(EmploymentType::Main)).then_some(m)
+        }
+        None => None,
+    };
+    let Some(main) = main else {
+        out.error_on(
+            MAIN_RECORD,
+            "Оберіть запис основного місця роботи цієї організації",
+        );
+        return Ok(());
+    };
+    if !rnokpp.is_empty() && text(&main.data, EmployeeData::F.rnokpp.any())? != rnokpp {
+        out.error_on(
+            MAIN_RECORD,
+            format!(
+                "Основне місце роботи «{}» належить іншій особі (інший РНОКПП)",
+                main.name
+            ),
+        );
+    }
+
     Ok(())
 }
 
@@ -156,9 +200,9 @@ pub(crate) fn employee_errors(
 /// order in the personnel history and no document in Д5 (графа 16). In the program a hire comes
 /// from the order «Прийняття на роботу», and the card says so instead of rejecting the date.
 pub(crate) fn employee_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     if item.is_group {
         return Ok(Vec::new());
     }
@@ -171,17 +215,33 @@ pub(crate) fn employee_warnings(
 /// The «Типовий рахунок витрат» set in the division explicitly, when it is an account of the wages.
 pub(super) fn explicit_account(division: &CatalogItem) -> Result<Option<String>> {
     Ok(division
-        .data_draft::<engine::core_catalogs::DivisionData>()
+        .data_draft::<DivisionData>()
         .strict()?
         .default_cost_account
         .map(|a| a.code().trim().to_string())
         .filter(|a| EXPENSE_ACCOUNTS.iter().any(|e| a.starts_with(e))))
 }
 
+/// The account of the wages a division expects and why: the one set in its card, else 93 for the
+/// kind «Збут» (НП(С)БО 16 п. 19). The other kinds expect nothing: production is the kind of a new
+/// card, whether or not anybody chose it.
+fn expected_account(division: &CatalogItem) -> Result<Option<(String, &'static str)>> {
+    if let Some(account) = explicit_account(division)? {
+        return Ok(Some((account, "типовий рахунок витрат підрозділу")));
+    }
+    let kind = division.data.read(DivisionData::F.kind)?;
+    Ok((kind == Some(DivisionKind::Sales)).then(|| {
+        (
+            DivisionKind::Sales.cost_account().to_string(),
+            "рахунок підрозділу з видом «Збут»",
+        )
+    }))
+}
+
 /// The card's division (`None` if there is none or it is not found; a malformed value is the
 /// field's error).
 pub(super) fn division_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<CatalogItem>> {
     match item.data.read(EmployeeData::F.division)? {
@@ -194,9 +254,9 @@ pub(super) fn division_of(
 /// production worker on 92 «Адміністративні витрати»). It is a warning, not a rejection, because
 /// the accountant may charge the wages elsewhere on purpose (НП(С)БО 16 п. 11, 18).
 fn account_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let Some(division) = division_of(ctx, item)? else {
         return Ok(Vec::new());
     };
@@ -204,35 +264,50 @@ fn account_warning(
         return Ok(Vec::new());
     };
     let account = address.account.code().trim().to_string();
-    let Some(expected) = explicit_account(&division)? else {
+    let Some((expected, why)) = expected_account(&division)? else {
         return Ok(Vec::new());
     };
     if account.is_empty() || account.starts_with(&expected) || expected.starts_with(&account) {
         return Ok(Vec::new());
     }
-    Ok(vec![engine::notice::Notice::on(
+    Ok(vec![Notice::on(
         C::EmployeeAccountNotDivision,
         FieldError::new(
             format!(
                 "data.{}.{}",
                 EmployeeTerms::F.expense.name(),
-                engine::meta::ADDRESS_ACCOUNT
+                module_sdk_ledger::meta::ADDRESS_ACCOUNT
             ),
             format!(
-                "Рахунок витрат {account} не відповідає підрозділу «{}» (типовий рахунок витрат підрозділу — {expected}): перевірте, куди відносити зарплату працівника",
+                "Рахунок витрат {account} не відповідає підрозділу «{}» ({why} — {expected}): перевірте, куди відносити зарплату працівника",
                 division.name
             ),
         ),
     )])
 }
 
+/// A gig specialist without «Дата прийняття»: no order hires one, so without the date the documents
+/// do not offer the person, and say nothing why.
+fn gig_without_date(item: &CatalogItem) -> Result<Option<Notice>> {
+    if Employee::from_item(item)?.employment != EmploymentType::Gig {
+        return Ok(None);
+    }
+    Ok(Some(Notice::on(
+        C::GigHireDateMissing,
+        FieldError::new(
+            format!("data.{}", EmployeeData::F.hire_date.name()),
+            "Не вказано «Дату прийняття»: без неї документи не пропонують гіг-спеціаліста у виборі працівника",
+        ),
+    )))
+}
+
 /// The warning for a card hired by its date alone (see above).
 fn hire_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let Some(hire) = item.data.read(EmployeeData::F.hire_date)? else {
-        return Ok(Vec::new());
+        return Ok(gig_without_date(item)?.into_iter().collect());
     };
     let from_data = item.data.read(DataOrg::F.org)?.map(|r| r.id());
     let Some(org) = item.org.or(from_data) else {
@@ -242,7 +317,7 @@ fn hire_warnings(
     if emp.employment.is_contractor() {
         return Ok(Vec::new());
     }
-    let Some(start) = engine::closing::accounting_start(ctx, &org)? else {
+    let Some(start) = module_sdk_ledger::closing::accounting_start(ctx, &org)? else {
         return Ok(Vec::new());
     };
     if hire < start {
@@ -260,7 +335,7 @@ fn hire_warnings(
         return Ok(Vec::new());
     }
     let d = crate::domain::text::fmt_date(hire);
-    Ok(vec![engine::notice::Notice::on(
+    Ok(vec![Notice::on(
         C::EmployeeHiredByCardOnly,
         FieldError::new(
             format!("data.{}", EmployeeData::F.hire_date.name()),

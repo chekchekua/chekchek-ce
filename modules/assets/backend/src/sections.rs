@@ -4,10 +4,10 @@
 //! (`meta.sections` sorts by them), so they keep the standard layout wherever the module is
 //! registered.
 
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Placement};
 
 use crate::documents::{
     AssetCommissioning, AssetDisposal, AssetHeldForSale, AssetImprovement, AssetOpening,
@@ -19,7 +19,7 @@ use crate::reports::asset_list::ASSET_LIST;
 use crate::reports::depreciation_sheet::DEPRECIATION_SHEET;
 
 /// The processor of the preview of depreciation (it runs the method of the same name); the
-/// closing step `assets.depreciation` opens it too ([`engine::ClosingStep::processors`]).
+/// closing step `assets.depreciation` opens it too (`ClosingStep::processors`).
 pub(crate) const DEPRECIATION_PREVIEW: &str = "assets.depreciation.preview";
 
 /// Places the documents and reports of the module in the sections. The card of a fixed asset is an
@@ -45,7 +45,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         (
             ItemRef::of::<AssetReceipt>(),
             Placement::new("purchases", "documents", 35)
-                .visible(engine::assets::applies())
+                .visible(module_sdk_ledger::assets::applies())
                 .without_grant(),
         ),
     ] {
@@ -70,8 +70,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// page). The name of an action is the name of its document type; the line under it names the
 /// primary document or the account. The receipt is in «Закупівля» too (place 40). Every action of
 /// the module, like the section, is shown to the organizations it applies to
-/// (`engine::assets::applies`, the manifest). An action, like a placement, gives no right: whoever
-/// may create the receipt sees it.
+/// (`module_sdk_ledger::assets::applies`, the manifest). An action, like a placement, gives no
+/// right: whoever may create the receipt sees it.
 fn actions() -> [Action; 6] {
     [
         Action::create::<AssetReceipt>(Section::Assets, 10)
@@ -89,7 +89,7 @@ fn actions() -> [Action; 6] {
 #[cfg(test)]
 mod tests {
     use crate::AssetsModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module places every type of its own without a default layout of the core and keeps its
     /// processor.
@@ -115,12 +115,12 @@ mod tests {
         let t = TestApp::builder().module(AssetsModule).build();
         let receipt = t.app.document_meta("assets.receipt").unwrap();
         // The bricks of «Закупівля» get no permission from it: the roles keep their rights.
-        let places: Vec<(&str, Option<&engine::Visibility>, bool)> = receipt
+        let places: Vec<(&str, Option<&module_sdk_ledger::Visibility>, bool)> = receipt
             .placements()
             .iter()
             .map(|p| (p.section.as_str(), p.visible.as_ref(), p.gives_no_grant()))
             .collect();
-        let applies = engine::assets::applies();
+        let applies = module_sdk_ledger::assets::applies();
         assert_eq!(
             places,
             vec![

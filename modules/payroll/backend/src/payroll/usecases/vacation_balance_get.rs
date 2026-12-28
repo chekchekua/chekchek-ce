@@ -2,8 +2,8 @@
 //! on a date: days counted for the vacation, entitled, used and unused days (ст. 6, 9 Закону «Про
 //! відпустки»). The dismissal form proposes the unused days for the compensation.
 
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -12,7 +12,7 @@ use crate::hr::Timeline;
 use crate::payroll::calc::Env;
 use crate::payroll::closing::payroll_vacation_reserve::vacation_balance;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct VacationBalanceInput {
         org: ["required", "uuid"],
@@ -40,18 +40,18 @@ impl Query for VacationBalanceGet {
     const DESCRIPTION: &'static str = "Залишок щорічної основної відпустки працівника на дату: днів стажу для відпустки, належить, використано, не використано";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("employee", "Працівник"), ("date", "Дата")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = VacationBalanceInput;
     type Output = VacationBalanceOut;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: VacationBalanceInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<VacationBalanceOut> {
         let emp = Employee::load(ctx, &input.employee)
             .map_err(|_| Error::field("employee", "Працівника не знайдено"))?;

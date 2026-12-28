@@ -1,150 +1,231 @@
 //! Posting of «Додаткові витрати на придбання» (see the documentation of the type). Per row: Дт
-//! <the stock account of the item> [item, warehouse] Кт 631 (the supplier of the service) or Кт 377
-//! (the customs) for the share of the costs, which also goes into the amount of the batch of its
-//! receipt (`stock`). The VAT of the services: Дт 644 Кт 631, with the settlements with the
-//! supplier and the supply event of the tax credit (the first event of the supplier's tax invoice,
+//! <the stock account of the item> [item, warehouse] Кт 631 / 632 (the supplier of the service, in
+//! the currency of the contract) or Кт 377 (the customs) for the share of the costs, which also goes
+//! into the amount of the batch of its receipt (`stock`). The advance paid to the supplier by a
+//! contract in a currency is offset: Дт 632 Кт 371 (in hryvnias the core calculator does it). The VAT of the services: Дт 644 Кт 631, with the settlements with
+//! the supplier and the supply event of the tax credit (the first event of the supplier's tax invoice,
 //! п. 198.2 ПКУ). The VAT on import of a correction sheet of a declaration: Дт 641 Кт 377 and its
 //! row of `trade.customs_vat` (rows 11 of the VAT return, п. 187.8, 201.12 ПКУ). For the share of
 //! the goods of a batch already gone or moved, the core calculator «Частка ТЗВ вибулих запасів»
-//! writes rows ([`batch_cost_rows`], [`engine::stock::batch_split`]).
+//! writes rows ([`batch_cost_rows`], [`module_sdk_ledger::stock::batch_split`]).
 
-use engine::prelude::*;
-use engine::stock::StockMove;
-use engine::stock::batch_split::{self, BatchCostLine};
-use engine::typed::{Account, Currencies, Kind, Ref, RegisterRecord, TypedRow, doc_in};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::{CurAmount, Exact};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::StockMove;
+use module_sdk_ledger::stock::{batch_split, batch_split::BatchCostLine};
+use module_sdk_ledger::typed::{Account, Currencies, Kind, Ref, RegisterRecord, TypedRow, doc_in};
+use module_sdk_ledger::vat::VatRates;
 
-use super::model::{AdditionalCosts, AdditionalCostsTables, CostKind};
-use super::{R, vat_is_credit, writes_events};
+use super::model::{AdditionalCosts, AdditionalCostsHeader, AdditionalCostsTables, CostKind};
+use super::valuation::{self, Valuation};
+use super::{H, R, kind_of, vat_is_credit, writes_events};
 use crate::documents::codes::ADDITIONAL_COSTS;
-use crate::documents::common::{SettlementMove, Side, VatEvents, line_no, load_deal, valued};
+use crate::documents::common::{Deal, SettlementMove, Side, line_no, load_deal, with_cur};
 use crate::documents::customs_declaration::DEFAULT_CUSTOMS_ACCOUNT;
+use crate::model::accounts::TradeAccounts;
 use crate::model::items::Resolver;
 use crate::registers::customs_vat::CustomsVatMove;
-use engine::kinds::Tax;
+use module_sdk_ledger::kinds::Tax;
 
 /// Code of the VAT in the `tax` catalog (subconto of 641).
 const VAT_TAX: &str = "vat";
 
 pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-    let typed = doc_in::<AdditionalCosts>(doc.clone(), &Currencies::of(ctx))?;
-    let h = &typed.header;
-    let deal = load_deal(ctx, doc, Side::Supplier, "counterparty", "contract")?;
-    let res = Resolver::for_posting(ctx)?;
-    let acc = res.trade();
-    let parties = [deal.counterparty, deal.contract];
-    let credit = vat_is_credit(ctx, doc, h.kind)?;
-    let chart = ctx.chart()?;
-    let payable = match h.kind {
-        CostKind::Services => {
-            Account::parse(acc.supplier_account(deal.foreign_accounts()), &chart)?
-        }
-        CostKind::Customs => Account::parse(DEFAULT_CUSTOMS_ACCOUNT, &chart)?,
-    };
-    let what = match h.kind {
-        CostKind::Services => "Додаткові витрати на придбання (ТЗВ)",
-        CostKind::Customs => "Доплата ввізного мита за аркушем коригування МД",
-    };
+    match kind_of(doc)? {
+        CostKind::Services => services(ctx, doc),
+        CostKind::Customs => customs(ctx, doc),
+    }
+}
+
+/// The services of a supplier: the cost of the goods, the tax credit, the debt less the advance.
+fn services(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
+    let valued = valuation::of(ctx, doc)?;
+    let deal = &valued.deal;
+    let acc = TradeAccounts::from_policy(&ctx.policy()?)?;
+    let payable = Account::parse(acc.supplier_account(deal.foreign_accounts()), &ctx.chart()?)?;
+
     let mut set = MovementSet::new();
-    let lines = cost_lines(ctx, doc)?;
-    for (i, line) in &lines {
-        let e = GlEntry::between(
-            Account::parse(&line.stock, &chart)?,
-            payable.clone(),
-            line.amount,
+    goods_cost(
+        ctx,
+        doc,
+        "Додаткові витрати на придбання (ТЗВ)",
+        (&payable, deal, valued.cost_cur()),
+        &mut set,
+    )?;
+    if !valued.credit_uah().is_zero() {
+        set.entry(with_cur(
+            GlEntry::between(acc.vat_credit.clone(), payable, valued.credit_uah())
+                .dr_subs(deal.parties())
+                .cr_subs(deal.parties())
+                .content(format!("Податковий кредит з ПДВ, {}", doc.number)),
+            false,
+            valued.header.vat,
+        ));
+    }
+    // In hryvnias the core calculator «Уточнення розрахунків» offsets the advance; in a currency the
+    // part paid in advance has its own rate, so the document does.
+    if valuation::in_currency(ctx, doc)?
+        && let Some(e) = module_sdk_ledger::settlements::offset_advance_valued(
+            Side::Supplier,
+            &acc.settlements,
+            deal,
+            valued.v.offset,
+            format!("Залік авансу, виданого постачальнику, {}", doc.number),
         )
-        .cr_subs(parties)
-        .content(format!("{what}, {}", doc.number));
-        let mut e = e;
-        e.dr_sub = line.subs.clone();
+    {
         set.entry(e);
+    }
+    service_supply(ctx, doc, &valued, &mut set)?;
+    Ok(set)
+}
+
+/// The customs payments of a correction sheet, in hryvnias.
+fn customs(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
+    let costs = doc_in::<AdditionalCosts>(doc.clone(), &Currencies::of(ctx))?.header;
+    let deal = load_deal(
+        ctx,
+        doc,
+        Side::Supplier,
+        H.counterparty.name(),
+        H.contract.name(),
+    )?;
+    let payable = Account::parse(DEFAULT_CUSTOMS_ACCOUNT, &ctx.chart()?)?;
+    let credit = vat_is_credit(ctx, doc, costs.kind)?;
+
+    let mut set = MovementSet::new();
+    let cost = if credit {
+        costs.amount.amount()
+    } else {
+        costs.amount.amount() + costs.vat.amount()
+    };
+    goods_cost(
+        ctx,
+        doc,
+        "Доплата ввізного мита за аркушем коригування МД",
+        (&payable, &deal, CurAmount::uah(cost)),
+        &mut set,
+    )?;
+    if credit {
+        import_vat(ctx, &costs, &deal, &payable, &mut set)?;
+    }
+    Ok(set)
+}
+
+/// The share of the costs of every row in the cost of the goods and of the batch of its receipt.
+/// The debt is the account, the deal and the cost in the currency of the contract, which the rows
+/// share as they share its hryvnias.
+fn goods_cost(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    what: &str,
+    (payable, deal, cost): (&Account, &Deal, CurAmount),
+    set: &mut MovementSet,
+) -> Result<()> {
+    let chart = ctx.chart()?;
+    let lines = cost_lines(ctx, doc)?;
+    let weights: Vec<Exact> = lines.iter().map(|(_, l)| Exact::from(l.amount)).collect();
+    let in_cur = batch_split::allocate(&weights, cost.amount());
+    for ((i, line), cur) in lines.into_iter().zip(in_cur) {
+        let stock = Account::parse(&line.stock, &chart)?;
+        let mut entry = GlEntry::between(stock, payable.clone(), line.amount)
+            .cr_subs(deal.parties())
+            .content(format!("{what}, {}", doc.number));
+        entry.dr_sub = line.subs;
+        set.entry(with_cur(entry, false, CurAmount::new(cur, cost.currency())));
         set.movement(
             StockMove::receipt(line.warehouse, line.item)
                 .batch(line.batch)
                 .amount(line.amount)
                 .movement()
-                .line(line_no(*i)),
+                .line(line_no(i)),
         );
     }
-    let vat = h.vat;
-    match h.kind {
-        CostKind::Services => {
-            if credit && !vat.is_zero() {
-                set.entry(
-                    GlEntry::between(acc.vat_credit.clone(), payable.clone(), vat)
-                        .dr_subs(parties)
-                        .cr_subs(parties)
-                        .content(format!("Податковий кредит з ПДВ, {}", doc.number)),
-                );
-            }
-            let events = writes_events(ctx, doc)?;
-            let total = h.amount + vat;
-            if !total.is_zero() {
-                set.movement(
-                    SettlementMove::of(&deal, Side::Supplier)
-                        .sign(1)
-                        .valued(valued(CurAmount::uah(total), total))
-                        .vat(if events { vat } else { Amount::ZERO })
-                        .movement(),
-                );
-            }
-            if events && let Some(rate) = h.vat_rate {
-                let mut ev = VatEvents::default();
-                ev.add(rate.code(), h.amount, vat);
-                ev.emit(
-                    &engine::vat::VatRates::on(ctx, doc.date)?,
-                    &mut set,
-                    &deal,
-                    "IN",
-                    "SHIPMENT",
-                    ADDITIONAL_COSTS,
-                )?;
-            }
-        }
-        CostKind::Customs => {
-            if credit
-                && !vat.is_zero()
-                && let Some(rate) = h.vat_rate
-            {
-                // The checks of the commit require both for a correction sheet of a declaration
-                // with VAT.
-                let number = h
-                    .declaration_number
-                    .as_deref()
-                    .map(str::trim)
-                    .ok_or_else(|| {
-                        Error::field(
-                            "declarationNumber",
-                            "Вкажіть номер митної декларації, до якої складено аркуш коригування",
-                        )
-                    })?
-                    .to_string();
-                let vat_tax = ctx.require_catalog_by_code(Tax::CODE, VAT_TAX)?;
-                set.entry(
-                    GlEntry::between(engine::acc::TAXES.account(), payable.clone(), vat)
-                        .dr_subs([vat_tax.id])
-                        .cr_subs(parties)
-                        .content(format!("ПДВ при ввезенні товарів (доплата), МД {number}")),
-                );
-                let base = h.vat_base.ok_or_else(|| {
-                    Error::field("vatBase", "Вкажіть базу ПДВ доплати за аркушем коригування")
-                })?;
-                set.movement(
-                    CustomsVatMove {
-                        customs: Ref::new(deal.counterparty),
-                        declaration: number,
-                        rate: rate.code().to_string(),
-                        customs_value: base - h.amount,
-                        duty: h.amount,
-                        base,
-                        vat,
-                    }
-                    .receipt(),
-                );
-            }
-        }
+    Ok(())
+}
+
+/// The settlements with the supplier of the services and the supply event of the tax credit.
+fn service_supply(
+    ctx: &PostingCtx<'_>,
+    doc: &Document,
+    valued: &Valuation,
+    set: &mut MovementSet,
+) -> Result<()> {
+    let events = writes_events(ctx, doc)?;
+    if !valued.v.total.is_zero() {
+        set.movement(
+            SettlementMove::of(&valued.deal, Side::Supplier)
+                .sign(1)
+                .valued(valued.v.valued())
+                .vat(if events { valued.uah.vat } else { Amount::ZERO })
+                .movement(),
+        );
     }
-    Ok(set)
+    if events {
+        valuation::supply_event(valued).emit(
+            &VatRates::on(ctx, doc.date)?,
+            set,
+            &valued.deal,
+            "IN",
+            "SHIPMENT",
+            ADDITIONAL_COSTS,
+        )?;
+    }
+    Ok(())
+}
+
+/// The VAT on import of a correction sheet of a declaration: Дт 641 Кт 377 and its row of
+/// `trade.customs_vat`.
+fn import_vat(
+    ctx: &PostingCtx<'_>,
+    costs: &AdditionalCostsHeader,
+    deal: &Deal,
+    payable: &Account,
+    set: &mut MovementSet,
+) -> Result<()> {
+    let Some(rate) = costs.vat_rate.filter(|_| !costs.vat.is_zero()) else {
+        return Ok(());
+    };
+
+    // The checks of the commit require both the number and the base for a correction sheet of a
+    // declaration with VAT.
+    let number = costs
+        .declaration_number
+        .as_deref()
+        .map(str::trim)
+        .ok_or_else(|| {
+            Error::field(
+                "declarationNumber",
+                "Вкажіть номер митної декларації, до якої складено аркуш коригування",
+            )
+        })?;
+    let vat_tax = ctx.require_catalog_by_code(Tax::CODE, VAT_TAX)?;
+    set.entry(
+        GlEntry::between(
+            module_sdk_ledger::acc::TAXES.account(),
+            payable.clone(),
+            costs.vat.amount(),
+        )
+        .dr_subs([vat_tax.id])
+        .cr_subs(deal.parties())
+        .content(format!("ПДВ при ввезенні товарів (доплата), МД {number}")),
+    );
+
+    let base = costs.vat_base.ok_or_else(|| {
+        Error::field("vatBase", "Вкажіть базу ПДВ доплати за аркушем коригування")
+    })?;
+    set.movement(
+        CustomsVatMove {
+            customs: Ref::new(deal.counterparty),
+            declaration: number.to_string(),
+            rate: rate.code().to_string(),
+            customs_value: base - costs.amount.amount(),
+            duty: costs.amount.amount(),
+            base,
+            vat: costs.vat.amount(),
+        }
+        .receipt(),
+    );
+    Ok(())
 }
 
 /// The rows of the document as amounts entered against batches ([`BatchCostLine`]), each with its
@@ -180,7 +261,7 @@ pub(super) fn cost_lines(
             None => acc.goods_stock.clone(),
         };
         let stock = stock_account.to_string();
-        let subs = engine::analytics::resolve::slots_of(
+        let subs = module_sdk_ledger::analytics::resolve::slots_of(
             &chart,
             &stock,
             &[("item", item), ("warehouse", wh.id())],
@@ -201,26 +282,55 @@ pub(super) fn cost_lines(
     Ok(out)
 }
 
+/// Takes the shares that the posting has booked: the hryvnias of a document in a currency follow the
+/// advance it offsets, so while a posting runs again after the advance has changed, the stored rows
+/// still hold the shares of the previous one.
+fn as_booked(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+    lines: &mut [(usize, BatchCostLine)],
+) -> Result<()> {
+    let f = module_sdk_ledger::stock::register::StockRecord::F;
+    let booked = ctx.recorder_movements(&doc.id)?;
+    for (_, line) in lines {
+        let (batch, item) = (line.batch.to_string(), line.item.to_string());
+        let primary = booked.iter().find(|m| {
+            m.source.is_primary()
+                && m.register == module_sdk_ledger::stock::STOCK
+                && m.row.dim(f.batch.name()) == Some(batch.as_str())
+                && m.row.dim(f.item.name()) == Some(item.as_str())
+        });
+        if let Some(m) = primary {
+            line.amount = m.row.amount(f.amount.name())?;
+        }
+    }
+    Ok(())
+}
+
 /// The rows that the core calculator «Частка ТЗВ вибулих запасів» writes on behalf of the document
-/// (`engine::stock::batch_split::BatchCosts`): the share of every row whose goods are gone or moved
-/// goes where they went ([`batch_split::share_rows`]), and the batch of the row loses it. A share
-/// of services bought with VAT that left through a shortage bearing VAT liabilities (a conditional
-/// supply of пп. «г» п. 198.5 ПКУ) bears them too (the cost of such a delivery is in the base), on
-/// the date of the document (for a carrier's act of a later month, its share in the month of the
-/// act, unverified).
+/// (`module_sdk_ledger::stock::batch_split::BatchCosts`): the share of every row whose goods are
+/// gone or moved goes where they went ([`batch_split::share_rows`]), and the batch of the row loses
+/// it. A share of services bought with VAT that left through a shortage bearing VAT liabilities (a
+/// conditional supply of пп. «г» п. 198.5 ПКУ) bears them too (the cost of such a delivery is in
+/// the base), on the date of the document (for a carrier's act of a later month, its share in the
+/// month of the act, unverified).
 pub(super) fn batch_cost_rows(
     ctx: &dyn PostingReads,
     doc: &Document,
 ) -> Result<(Vec<GlEntry>, Vec<RegMovement>)> {
-    let accounts = engine::register_side::RegisterAccounts::load(ctx, &doc.org, doc.date)?;
-    let lines = cost_lines(ctx, doc)?;
+    let accounts =
+        module_sdk_ledger::register_side::RegisterAccounts::load(ctx, &doc.org, doc.date)?;
+    let mut lines = cost_lines(ctx, doc)?;
+    if valuation::in_currency(ctx, doc)? {
+        as_booked(ctx, doc, &mut lines)?;
+    }
     // The VAT of the services is a tax credit: their share gone by a shortage bears liabilities.
     let vat_tax = if writes_events(ctx, doc)? {
         Some(ctx.require_catalog_by_code(Tax::CODE, VAT_TAX)?.id)
     } else {
         None
     };
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = VatRates::on(ctx, doc.date)?;
     let chart = ctx.chart()?;
     let (mut entries, mut movements) = (Vec::new(), Vec::new());
     for (_, line) in &lines {
@@ -252,13 +362,15 @@ pub(super) fn batch_cost_rows(
 /// beyond the norms): Дт <the debit of the issue or of its mark> Кт 641 at the rate of the item on
 /// the share, and the event of the consolidated tax invoice.
 fn shortage_liabilities(
-    rates: &engine::vat::VatRates,
+    rates: &module_sdk_ledger::vat::VatRates,
     doc: &Document,
     parts: &[batch_split::Lies],
     vat_tax: Id,
-    chart: &engine::Chart,
+    chart: &module_sdk_ledger::Chart,
 ) -> Result<(Vec<GlEntry>, Vec<RegMovement>)> {
-    use engine::vat::conditional::{ConditionalLine, ConditionalTarget, event_of, liability};
+    use module_sdk_ledger::vat::conditional::{
+        ConditionalLine, ConditionalTarget, event_of, liability,
+    };
     let (mut entries, mut movements) = (Vec::new(), Vec::new());
     for part in parts {
         let batch_split::Lies::Account {
@@ -291,7 +403,7 @@ fn shortage_liabilities(
             }
             None => (account.clone(), sub.clone()),
         };
-        let mut e = GlEntry::between(Account::parse(&dr, chart)?, engine::acc::TAXES.account(), vat).cr_subs([vat_tax]).content(format!(
+        let mut e = GlEntry::between(Account::parse(&dr, chart)?, module_sdk_ledger::acc::TAXES.account(), vat).cr_subs([vat_tax]).content(format!(
             "ПЗ з частки доставки, придбаної з ПДВ, що припадає на нестачу (пп. «г» п. 198.5 ПКУ), {}",
             doc.number
         ));

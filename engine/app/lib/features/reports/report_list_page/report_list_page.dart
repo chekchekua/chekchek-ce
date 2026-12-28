@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/menu.dart';
 import '../../../core/format/search_text.dart';
+import '../../../core/json.dart';
 import '../../../core/models/models.dart';
 import '../../../core/modules/active_modules.dart';
 import '../../../core/providers.dart';
@@ -17,8 +19,7 @@ import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../core/ui_prefs.dart';
-import '../../sections/sections_provider.dart';
-import '../report_logic.dart';
+import '../../../core/ui/report/report_logic.dart';
 import '../report_prefs.dart';
 import '../report_slots.dart';
 
@@ -72,18 +73,20 @@ class _ReportListPageState extends ConsumerState<ReportListPage> {
     final listCtx = ReportListContext(context: context, ref: ref, search: q);
     // Read even when only favourites are shown, so that what they watch stays
     // loaded.
+    // The accountant's words of a report («борг», «маржа») are the server's: its
+    // search joins the names when it answers.
+    final byWords = {
+      for (final h
+          in ref.watch(reportWordsProvider(q)).value ?? const <String>[])
+        h,
+    };
     final leading = extensions.listLeading(listCtx);
     final trailing = extensions.listTrailing(listCtx);
     final moduleActions = extensions.listActions(listCtx);
-    // Codes only in the developer view.
-    final showCodes = ref.watch(
-      interfacePrefsProvider.select((p) => p.showTechCodes),
-    );
     // The groups are the modules' (`system.info.get`): the list waits for
     // them as for the reports.
     final info = ref.watch(systemInfoProvider);
     final modules = info.value?.modules ?? const <ModuleInfo>[];
-    String module(ReportMeta r) => reportGroupOf(r.module, modules);
     // Reports placed in the sections the organization uses; empty while
     // the sections load (then nothing is hidden).
     final used = <String>{
@@ -99,57 +102,21 @@ class _ReportListPageState extends ConsumerState<ReportListPage> {
       for (final r in reports.value ?? const <ReportMeta>[])
         if (shows((kind: MenuItemKind.report, code: r.code))) r,
     ];
-    final reportsRows =
-        [
-          for (final r in runnable)
-            if (!r.drillOnly &&
-                (!_onlyFavourites || prefs.isFavourite(r.code)) &&
-                (_showAll || isUsedReport(r, used, prefs)) &&
-                (q.isEmpty ||
-                    searchFold(r.label).contains(q) ||
-                    r.code.contains(q) ||
-                    searchFold(module(r)).contains(q)))
-              r,
-        ]..sort((a, b) {
-          final fa = prefs.isFavourite(a.code);
-          final fb = prefs.isFavourite(b.code);
-          if (fa != fb) return fa ? -1 : 1;
-          final m = compareUk(module(a), module(b));
-          return m != 0 ? m : compareUk(a.label, b.label);
-        });
     // Order: favourites, then module rows that go before the ready reports (the
     // user's own reports), the ready reports by module, and last the module
     // rows that go after them (the templates).
-    final favourites = [
-      for (final r in reportsRows)
-        if (prefs.isFavourite(r.code)) r,
-    ];
+    final shown = _shownReports(runnable, used, prefs, modules, byWords);
     final rows = <ReportEntry>[
-      for (final r in favourites) ReportEntry.report(r, group: module(r)),
+      for (final r in shown)
+        if (prefs.isFavourite(r.code))
+          ReportEntry.report(r, group: reportGroupOf(r.module, modules)),
       if (!_onlyFavourites) ...leading,
-      for (final r in reportsRows)
-        if (!prefs.isFavourite(r.code)) ReportEntry.report(r, group: module(r)),
+      for (final r in shown)
+        if (!prefs.isFavourite(r.code))
+          ReportEntry.report(r, group: reportGroupOf(r.module, modules)),
       if (!_onlyFavourites) ...trailing,
     ];
-    final current = rows.isEmpty
-        ? null
-        : rows[_selected.clamp(0, rows.length - 1)];
-    final markDeleted = current?.markDeleted;
-    final actions = [
-      ...moduleActions,
-      // Del on a row that a module allows marking (a saved variant): there is
-      // no button, only the table's key (the row asks and reports by itself).
-      AppAction(
-        id: 'markDeletion',
-        label: 'Позначити на вилучення',
-        shortcut: AppCommands.markDeletion,
-        enabled: markDeleted != null,
-        run: () async {
-          await markDeleted!(context, ref);
-          return null;
-        },
-      ),
-    ];
+    final actions = [...moduleActions, _markAction(rows)];
     return ActionHost(
       actions: actions,
       // Ctrl+F jumps from the table to the search.
@@ -166,34 +133,7 @@ class _ReportListPageState extends ConsumerState<ReportListPage> {
             // «Позначити на вилучення» (Del) for a row that a module allows
             // marking.
             const ActionMoreButton(),
-            if (hiddenCount(runnable, used, prefs) case final n
-                when n > 0 || _showAll)
-              DsCheckboxField.inline(
-                key: const Key('report-show-all'),
-                label: _showAll ? 'Показати всі' : 'Показати всі (+$n)',
-                tooltip:
-                    'Показати й звіти модулів, якими організація не '
-                    'користується',
-                value: _showAll,
-                onChanged: (v) => setState(() => _showAll = v),
-              ),
-            DsCheckboxField.inline(
-              key: const Key('report-only-favourites'),
-              label: 'Обране (${prefs.favourites.length})',
-              value: _onlyFavourites,
-              onChanged: (v) => setState(() => _onlyFavourites = v),
-            ),
-            SizedBox(
-              width: 280,
-              child: DsSearchField(
-                key: const Key('report-search'),
-                controller: _search,
-                focusNode: _searchFocus,
-                list: _table,
-                onChanged: (_) => setState(() {}),
-                hint: 'Пошук звіту',
-              ),
-            ),
+            ..._filters(prefs, hiddenCount(runnable, used, prefs)),
           ],
           child: AsyncView<List<ReportMeta>>(
             value: info.isLoading && !info.hasValue
@@ -201,139 +141,249 @@ class _ReportListPageState extends ConsumerState<ReportListPage> {
                 : reports,
             onRetry: () => ref.invalidate(reportsMetaProvider),
             data: (_) {
-              return Padding(
-                padding: DsPage.body,
-                child: Card(
-                  clipBehavior: Clip.antiAlias,
-                  child: DenseTable<ReportEntry>(
-                    semanticsId: 'reports',
-                    autofocus: true,
-                    focusNode: _table,
-                    rows: rows,
-                    emptyText: _onlyFavourites
-                        ? AppCommands.byInput(
-                            context,
-                            keys:
-                                'Обраних звітів немає. Позначте звіт '
-                                'зірочкою або '
-                                '${AppCommands.hint(const PrimaryActivator(LogicalKeyboardKey.keyD))}.',
-                            touch:
-                                'Обраних звітів немає. Позначте звіт '
-                                'зірочкою.',
-                          )
-                        : 'Звітів не знайдено',
-                    onActivate: (_, e) => context.go(e.location),
-                    onSelectionChanged: (i, _) {
-                      if (i != _selected) setState(() => _selected = i);
-                    },
-                    onKey: (event, selected) {
-                      if (event is! KeyDownEvent || selected < 0) {
-                        return KeyEventResult.ignored;
-                      }
-                      final e = rows[selected];
-                      final hw = HardwareKeyboard.instance;
-                      if (event.logicalKey == LogicalKeyboardKey.keyD &&
-                          AppCommands.primaryHeld &&
-                          e.report != null) {
-                        ref
-                            .read(reportPrefsProvider.notifier)
-                            .toggleFavourite(e.report!.code);
-                        return KeyEventResult.handled;
-                      }
-                      if (event.logicalKey == LogicalKeyboardKey.keyE &&
-                          AppCommands.primaryHeld &&
-                          hw.isShiftPressed &&
-                          e.editLocation != null) {
-                        context.go(e.editLocation!);
-                        return KeyEventResult.handled;
-                      }
-                      return KeyEventResult.ignored;
-                    },
-                    columns: [
-                      GridColumn(
-                        id: 'report',
-                        role: ColumnRole.mark,
-                        label: '',
-                        title: 'Обране',
-                        value: (e) =>
-                            e.report != null &&
-                                prefs.isFavourite(e.report!.code)
-                            ? '★'
-                            : '',
-                        builder: (context, e) {
-                          final r = e.report;
-                          if (r == null) {
-                            return Icon(e.icon, size: DsSize.iconSm);
-                          }
-                          final fav = prefs.isFavourite(r.code);
-                          // A separate node: merged into the row, the star's
-                          // tap would respond to a click anywhere on the row
-                          // (with accessibility on, any click would star the
-                          // report).
-                          return Semantics(
-                            container: true,
-                            button: true,
-                            child: InkWell(
-                              key: Key('fav-${r.code}'),
-                              onTap: () => ref
-                                  .read(reportPrefsProvider.notifier)
-                                  .toggleFavourite(r.code),
-                              child: Tooltip(
-                                message: AppCommands.withKey(
-                                  context,
-                                  fav
-                                      ? 'Вилучити з обраного'
-                                      : 'Додати до обраного',
-                                  const PrimaryActivator(
-                                    LogicalKeyboardKey.keyD,
-                                  ),
-                                ),
-                                child: Icon(
-                                  fav ? Icons.star : Icons.star_outline,
-                                  size: 18,
-                                  color: fav
-                                      ? Theme.of(context).colorScheme.favourite
-                                      : null,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                      GridColumn(
-                        id: 'label',
-                        label: 'Звіт',
-                        value: (e) => e.label,
-                        flex: 4,
-                        tooltip: (e) => [
-                          e.hint ?? e.label,
-                          ?_keysOf(context, e),
-                        ].join('\n'),
-                      ),
-                      GridColumn(
-                        id: 'group',
-                        label: 'Розділ',
-                        value: (e) => e.group,
-                        flex: 2,
-                      ),
-                      if (showCodes)
-                        GridColumn(
-                          id: 'code',
-                          label: 'Код',
-                          value: (e) => e.code,
-                          flex: 2,
-                        ),
-                    ],
-                  ),
-                ),
-              );
+              return _reportsTable(context, rows, prefs);
             },
           ),
         ),
       ),
     );
   }
+
+  /// The reports of the list by the search and the filters: favourites first,
+  /// then by module.
+  List<ReportMeta> _shownReports(
+    List<ReportMeta> runnable,
+    Set<String> used,
+    ReportPrefs prefs,
+    List<ModuleInfo> modules,
+    Set<String> byWords,
+  ) {
+    final q = searchFold(_search.text.trim());
+    String module(ReportMeta r) => reportGroupOf(r.module, modules);
+    return [
+      for (final r in runnable)
+        if (!r.drillOnly &&
+            (!_onlyFavourites || prefs.isFavourite(r.code)) &&
+            (_showAll || isUsedReport(r, used, prefs)) &&
+            (q.isEmpty ||
+                searchFold(r.label).contains(q) ||
+                r.code.contains(q) ||
+                byWords.contains(r.code) ||
+                searchFold(module(r)).contains(q)))
+          r,
+    ]..sort((a, b) {
+      final fa = prefs.isFavourite(a.code);
+      final fb = prefs.isFavourite(b.code);
+      if (fa != fb) return fa ? -1 : 1;
+      final m = compareUk(module(a), module(b));
+      return m != 0 ? m : compareUk(a.label, b.label);
+    });
+  }
+
+  /// Del on a row that a module allows marking (a saved variant): there is
+  /// no button, only the table's key (the row asks and reports by itself).
+  AppAction _markAction(List<ReportEntry> rows) {
+    final markDeleted = rows.isEmpty
+        ? null
+        : rows[_selected.clamp(0, rows.length - 1)].markDeleted;
+    return AppAction(
+      id: 'markDeletion',
+      label: 'Позначити на вилучення',
+      shortcut: AppCommands.markDeletion,
+      enabled: markDeleted != null,
+      run: () async {
+        await markDeleted!(context, ref);
+        return null;
+      },
+    );
+  }
+
+  /// «Показати всі» (with how many reports are [hidden]), «Обране», the search.
+  List<Widget> _filters(ReportPrefs prefs, int hidden) => [
+    if (hidden > 0 || _showAll)
+      DsCheckboxField.inline(
+        key: const Key('report-show-all'),
+        label: _showAll ? 'Показати всі' : 'Показати всі (+$hidden)',
+        tooltip:
+            'Показати й звіти модулів, якими організація не '
+            'користується',
+        value: _showAll,
+        onChanged: (v) => setState(() => _showAll = v),
+      ),
+    DsCheckboxField.inline(
+      key: const Key('report-only-favourites'),
+      label: 'Обране (${prefs.favourites.length})',
+      value: _onlyFavourites,
+      onChanged: (v) => setState(() => _onlyFavourites = v),
+    ),
+    SizedBox(
+      width: 280,
+      child: DsSearchField(
+        key: const Key('report-search'),
+        controller: _search,
+        focusNode: _searchFocus,
+        list: _table,
+        onChanged: (_) => setState(() {}),
+        hint: 'Пошук звіту',
+      ),
+    ),
+  ];
+
+  Widget _reportsTable(
+    BuildContext context,
+    List<ReportEntry> rows,
+    ReportPrefs prefs,
+  ) {
+    // Codes only in the developer view.
+    final showCodes = ref.watch(
+      interfacePrefsProvider.select((p) => p.showTechCodes),
+    );
+    return Padding(
+      padding: DsPage.body,
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        child: DenseTable<ReportEntry>(
+          semanticsId: 'reports',
+          autofocus: true,
+          focusNode: _table,
+          rows: rows,
+          emptyText: _onlyFavourites
+              ? AppCommands.byInput(
+                  context,
+                  keys:
+                      'Обраних звітів немає. Позначте звіт '
+                      'зірочкою або '
+                      '${AppCommands.hint(const PrimaryActivator(LogicalKeyboardKey.keyD))}.',
+                  touch:
+                      'Обраних звітів немає. Позначте звіт '
+                      'зірочкою.',
+                )
+              : 'Звітів не знайдено',
+          onActivate: (_, e) => context.go(e.location),
+          onSelectionChanged: (i, _) {
+            if (i != _selected) setState(() => _selected = i);
+          },
+          onKey: (event, selected) => _onRowKey(event, selected, rows),
+          columns: [
+            _favouriteColumn(prefs),
+            GridColumn(
+              id: 'label',
+              label: 'Звіт',
+              value: (e) => e.label,
+              flex: 4,
+              tooltip: (e) =>
+                  [e.hint ?? e.label, ?_keysOf(context, e)].join('\n'),
+            ),
+            GridColumn(
+              id: 'group',
+              label: 'Розділ',
+              value: (e) => e.group,
+              flex: 2,
+            ),
+            if (showCodes)
+              GridColumn(
+                id: 'code',
+                label: 'Код',
+                value: (e) => e.code,
+                flex: 2,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  KeyEventResult _onRowKey(
+    KeyEvent event,
+    int selected,
+    List<ReportEntry> rows,
+  ) {
+    if (event is! KeyDownEvent || selected < 0) {
+      return KeyEventResult.ignored;
+    }
+    final e = rows[selected];
+    final hw = HardwareKeyboard.instance;
+    if (event.logicalKey == LogicalKeyboardKey.keyD &&
+        AppCommands.primaryHeld &&
+        e.report != null) {
+      ref.read(reportPrefsProvider.notifier).toggleFavourite(e.report!.code);
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.keyE &&
+        AppCommands.primaryHeld &&
+        hw.isShiftPressed &&
+        e.editLocation != null) {
+      context.go(e.editLocation!);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  GridColumn<ReportEntry> _favouriteColumn(ReportPrefs prefs) => GridColumn(
+    id: 'report',
+    role: ColumnRole.mark,
+    label: '',
+    title: 'Обране',
+    value: (e) =>
+        e.report != null && prefs.isFavourite(e.report!.code) ? '★' : '',
+    builder: (context, e) {
+      final r = e.report;
+      if (r == null) {
+        return Icon(e.icon, size: DsSize.iconSm);
+      }
+      final fav = prefs.isFavourite(r.code);
+      // A separate node: merged into the row, the star's
+      // tap would respond to a click anywhere on the row
+      // (with accessibility on, any click would star the
+      // report).
+      return Semantics(
+        container: true,
+        button: true,
+        child: InkWell(
+          key: Key('fav-${r.code}'),
+          onTap: () =>
+              ref.read(reportPrefsProvider.notifier).toggleFavourite(r.code),
+          child: Tooltip(
+            message: AppCommands.withKey(
+              context,
+              fav ? 'Вилучити з обраного' : 'Додати до обраного',
+              const PrimaryActivator(LogicalKeyboardKey.keyD),
+            ),
+            child: Icon(
+              fav ? Icons.star : Icons.star_outline,
+              size: 18,
+              color: fav ? Theme.of(context).colorScheme.favourite : null,
+            ),
+          ),
+        ),
+      );
+    },
+  );
 }
+
+/// The codes of the reports that the server search finds by the accountant's
+/// words of a report (`api.search`: «борг» — «Стан розрахунків з
+/// контрагентами»), whole words only. Empty for a query of fewer than three
+/// letters and when the server does not answer.
+final reportWordsProvider = FutureProvider.autoDispose
+    .family<List<String>, String>((ref, query) async {
+      if (query.length < 3) return const [];
+      try {
+        final found = await ref.watch(rpcProvider).call('api.search', {
+          'query': query,
+          'limit': 20,
+          'kinds': [SearchItemKind.report.wire],
+        });
+        return [
+          for (final i in JsonReader(asJsonMap(found)).mapList('items'))
+            if (JsonReader(i).boolOr('whole', false))
+              // `report:<code>`
+              JsonReader(i).stringOr('ref', '').split(':').last,
+        ];
+      } on Object {
+        return const [];
+      }
+    });
 
 /// Whether the report belongs to a section the organization uses (or is a
 /// favourite); if no sections are known, every report counts as used.

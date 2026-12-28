@@ -203,6 +203,7 @@ class PageContext {
     this.title,
     this.data,
     this.applyEdits,
+    this.notEditable,
     this.focusField,
   });
 
@@ -213,9 +214,13 @@ class PageContext {
 
   /// Applies a module's set of changes to the form's fields
   /// (`core/screen_edits.dart`; `ScreenContextReader.applyEdits`). `null` if
-  /// the page does not support it (a report, and in the first version a catalog
-  /// card). Not included in a bug report.
+  /// the page does not support it (a report). Not included in a bug report.
   final ScreenEditsApply? applyEdits;
+
+  /// Why the form accepts no changes now, in the words the user sees (posted
+  /// in a closed period, no right to change it, marked for deletion); `null`
+  /// if it accepts them. Not included in a bug report.
+  final String? notEditable;
 
   /// Moves the keyboard focus to the field at a given path for a module
   /// (`core/screen_edits.dart`; `ScreenContextReader.focusField`); `null` if

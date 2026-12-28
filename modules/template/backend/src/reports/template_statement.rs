@@ -3,10 +3,10 @@
 //! of the sub-account 023 (Інструкція № 291, рах. 02), with a drill-down from a value to the
 //! account card of 023 for that owner and item.
 
-use engine::kinds::{Counterparty, Organization};
-use engine::prelude::*;
-use engine::report::{ColumnKey, std_params};
-use engine::typed::{FieldSet, Ref, ReportParams};
+use module_sdk_ledger::kinds::{Counterparty, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{ColumnKey, std_params};
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams};
 
 use crate::model::accounts::CUSTODY;
 use crate::queries::balances;
@@ -53,7 +53,7 @@ impl Report for TemplateStatement {
         let b = balances(ctx, &org, date, p.counterparty)?;
         let mut r = ReportResult::new(
             "Відомість цінностей на відповідальному зберіганні",
-            format!("на {}", kernel::format_date_ua(date)),
+            format!("на {}", module_sdk_ledger::kernel::format_date_ua(date)),
             vec![
                 OWNER.column("Поклажодавець"),
                 ITEM.column("Цінність"),

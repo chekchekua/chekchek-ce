@@ -3,12 +3,13 @@
 //! dismissal is checked against the terms of ст. 148 КЗпП.
 
 use chrono::NaiveDate;
-use engine::document::BasedOnCheck;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Link;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow, draft_of};
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow, draft_of};
 
 use super::{Dismissal, DismissalBasis, DismissalHeader};
 use crate::domain::text::fmt_date;
@@ -25,7 +26,7 @@ impl FromBasis<DisciplinaryAction> for Dismissal {
     fn from_basis(
         basis: &DocDraft<DisciplinaryAction>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = DismissalHeader::F;
@@ -36,10 +37,8 @@ impl FromBasis<DisciplinaryAction> for Dismissal {
         if let Some(b) = basis.header.dismissal_basis {
             doc.header.write(f.basis_code, b.basis());
         }
-        doc.header.write(
-            f.disciplinary_action,
-            engine::typed::Link::new(basis.doc.id),
-        );
+        doc.header
+            .write(f.disciplinary_action, Link::new(basis.doc.id));
         doc.header.write(
             f.reason,
             format!(
@@ -69,7 +68,7 @@ pub fn dismissal_based_on_check(src: &Document) -> Result<BasedOnCheck> {
 /// Validates the reference of a dismissal to its disciplinary action: the action must be posted, of
 /// the same employee, a dismissal and not later than the last working day.
 pub fn validate_dismissal(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &DocDraft<Dismissal>,
     emp: &Employee,
     date: NaiveDate,
@@ -79,7 +78,7 @@ pub fn validate_dismissal(
     let Some(a) = doc.header.disciplinary_action else {
         return Ok(());
     };
-    let Ok(src) = ctx.document(&a.id()) else {
+    let Some(src) = ctx.document_opt(&a.id())? else {
         errors.push(field.error("Стягнення не знайдено"));
         return Ok(());
     };
@@ -90,6 +89,7 @@ pub fn validate_dismissal(
         )));
         return Ok(());
     }
+
     // The action is a document of this module, read by its structure (a malformed value is blank).
     let action = draft_of::<DisciplinaryAction>(src);
     let (number, src_date) = (&action.doc.number, action.doc.date);
@@ -107,6 +107,7 @@ pub fn validate_dismissal(
             fmt_date(src_date)
         )));
     }
+
     Ok(())
 }
 

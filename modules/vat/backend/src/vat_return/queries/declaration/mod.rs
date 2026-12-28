@@ -25,7 +25,7 @@
 //! | 7.1 | other issued adjustments (increases; decreases registered in the month) |
 //! | 9 | total liabilities: 1.1Б + 1.2Б + 1.3Б + 4.xБ + 6.xБ + 7.1Б |
 //! | 10.1 / 10.2 / 10.3 | registered incoming tax invoices at 20 / 7 / 14 % and the credit without a tax invoice from the documents of п. 201.11 ПКУ ([`document_credit`]) (Д1 т. 2.1) |
-//! | 10.4 | purchases without VAT, column A: registered incoming tax invoices at 0 % and without VAT, and purchases from non-payers ([`untaxed_purchases`]; Порядок № 21, розд. V п. 4 пп. 1) |
+//! | 10.4 | purchases without VAT, column A, by the documents of the purchase, whether or not the supplier is a payer and its tax invoice is entered ([`untaxed_volumes`]; Порядок № 21, розд. V п. 4 пп. 1) |
 //! | 11.1 / 11.2 / 11.3 | customs declarations (п. 190.1, п. 198.2 ПКУ) |
 //! | 13.1 / 13.2 | tax credit from the registered type 14 tax invoices at 20 / 7 % and their adjustments (Порядок № 21, розд. V п. 4 пп. 1) |
 //! | 14 | registered incoming adjustments to suppliers' tax invoices (Д1 т. 2.2), minus those whose decrease line 15 of an earlier period already made |
@@ -48,10 +48,13 @@
 mod d2;
 pub mod document_credit;
 mod figures;
+mod first_return;
 pub mod line15;
 mod month;
 pub mod nomenclature;
+mod special_export;
 mod totals;
+mod untaxed;
 pub mod write_off;
 
 pub use crate::vat_return::domain::lines::{
@@ -59,34 +62,45 @@ pub use crate::vat_return::domain::lines::{
     in_line, leaves, out_line, round, xml_tag,
 };
 pub use figures::{
-    NotObjectOperation, decrease_deadline, decrease_declared_on, export_of, figures, filing_day,
-    first_period, incoming_adjustments, issued_adjustments, not_object_operations,
-    not_object_supplies, payables, reverse_charge_adjustments, reverse_charge_credit,
-    supply_figures, untaxed_purchases,
+    NotObjectOperation, decrease_deadline, decrease_declared_on, exempt_volumes, export_of,
+    figures, filing_day, first_period, incoming_adjustments, issued_adjustments,
+    not_object_operations, not_object_supplies, payables, reverse_charge_adjustments,
+    reverse_charge_credit, supply_figures,
 };
 pub use month::{
-    Month, MonthInput, RoutedCorrection, carried_in, carry_into, month, months_of,
-    routed_corrections, span_figures, span_of,
+    ClarifiedPeriod, Month, MonthInput, RoutedCorrection, carried_in, carry_into, month, months_of,
+    routed_corrections, span_figures, span_figures_but_10_4, span_of,
 };
+pub use special_export::{Ground, SpecialAdjustment, lines_act, table_1_3};
 pub use totals::{Totals, lines_of};
+pub use untaxed::untaxed_volumes;
 
 use std::io::Cursor;
 
-use engine::core_catalogs::OrganizationData;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::calendar::{NormCalendar, PaymentCount};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::VatPeriodKind;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::xml::forms::FormCode;
 use quick_xml::Writer;
 use quick_xml::events::{BytesDecl, BytesText, Event};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::invoices::documents::TAX_ADJUSTMENT;
+use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::registers::erpn::{self, Submitted};
 use crate::model::rates::{money, ua_date};
 use crate::rules::{VatNotice, VatReturnNotice};
+use crate::vat_return::complaint;
 use crate::vat_return::domain::layers::Layer;
-use crate::vat_return::queries::filed::Filed;
+use crate::vat_return::domain::lines::{L5, L5_1, L7_2_2, L7_2_3, L10_1, L10_2, L10_3, L14, L15};
+use crate::vat_return::queries::filed::{Filed, Revision};
+use crate::vat_return::regforms::j0200126;
 use crate::vat_return::registers::settings::ReturnSettings;
-use engine::notice::{Notice, Notices};
+use crate::vat_return::share_recalc::{self, D5};
+use module_sdk_ledger::notice::{Notice, Notices};
 
 /// A line of the return: volume (column A) and VAT (column B), whole hryvnias.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -122,11 +136,11 @@ pub struct Declaration {
     pub period_label: String,
     /// The period of the return file in «Регламентована звітність»: the month (`2027-03`) or, for a
     /// ФОП, the quarter (`2027-Q1`, п. 202.3 ПКУ).
-    pub report_period: regforms::ReportPeriod,
+    pub report_period: module_sdk_ledger::xml::ReportPeriod,
     /// The dates of the period ([`month::span_of`]).
     #[serde(skip)]
     #[schemars(skip)]
-    pub span: engine::tax_profile::VatReturnPeriod,
+    pub span: module_sdk_ledger::tax_profile::VatReturnPeriod,
     /// The last day of filing: 20 calendar days after a month, 40 after a quarter (пп. 49.18.1,
     /// 49.18.2 ПКУ), moved off a day off (п. 49.20).
     pub filing_deadline: Date,
@@ -161,7 +175,8 @@ pub struct Declaration {
     /// Notes for the accountant (excluded adjustments etc.) with catalogue codes: [`Self::remarks`]
     /// as the API returns them.
     pub notes: Notices,
-    /// The remarks as notices, for the package of the file (`regforms::Filled::notice`).
+    /// The remarks as notices, for the package of the file
+    /// (`module_sdk_ledger::xml::Filled::notice`).
     #[serde(skip)]
     #[schemars(skip)]
     pub remarks: Vec<Notice>,
@@ -182,6 +197,15 @@ pub struct Declaration {
     pub routed_corrections: Vec<RoutedCorrection>,
     /// The settings of the return (budget refund).
     pub settings: ReturnSettings,
+}
+
+/// The base and the VAT of a line among `lines`; a line missing from the return is zero, as the form
+/// leaves it blank.
+pub fn line_amounts(lines: &[DeclLine], line: &Line) -> (Amount, Amount) {
+    match lines.iter().find(|l| l.code == line.as_str()) {
+        Some(l) => (l.base, l.vat),
+        None => (Amount::ZERO, Amount::ZERO),
+    }
 }
 
 impl Declaration {
@@ -231,8 +255,8 @@ impl LineDiff {
 pub struct FiledInfo {
     pub source: crate::vat_return::queries::filed::Source,
     pub file_name: String,
-    #[schemars(with = "String", extend("enum" = <engine::platform::api::target::RegformState as engine::codes::CodeEnum>::CODES))]
-    pub state: regforms::DocState,
+    #[schemars(with = "String", extend("enum" = module_sdk_ledger::xml::FORM_STATE_CODES))]
+    pub state: module_sdk_ledger::xml::DocState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<Id>,
     pub filed_at: Date,
@@ -241,13 +265,10 @@ pub struct FiledInfo {
 }
 
 /// The differences of `lines` from the revision `rev`.
-pub fn diff_of(
-    rev: &crate::vat_return::queries::filed::Revision,
-    lines: &[DeclLine],
-) -> Result<Vec<LineDiff>> {
+pub fn diff_of(rev: &Revision, lines: &[DeclLine]) -> Result<Vec<LineDiff>> {
     let mut out = Vec::new();
     for l in lines {
-        let code = crate::vat_return::domain::lines::Line::parse(&l.code)
+        let code = Line::parse(&l.code)
             .map_err(|e| Error::internal(format!("рядок декларації з ПДВ «{}»: {e}", l.code)))?;
         let (b, v) = rev.line(&code);
         let base_after = if l.tag_base.is_some() {
@@ -297,159 +318,35 @@ pub fn build_with(
 ) -> Result<Declaration> {
     let org_item = ctx.catalog_item_of("organization", org)?;
     let filed = Filed::load(ctx, org, None)?;
-    let m = month(ctx, org, period, &filed, input)?;
-    let f = &m.figures;
-    let t = &m.totals;
-    let lines = lines_of(f, t);
-    let mut annexes = Vec::new();
-    // The return is filed today (`HFILL`). Table 1.1 of Д1 lists the tax invoices «не
-    // зареєстрованих в Єдиному реєстрі податкових накладних на дату подання декларації» (Порядок
-    // № 21, розд. V п. 3 пп. 2, the last paragraph) as of the filing day itself, not the return
-    // deadline: an invoice registered late but before the filing is not in table 1.1, the same
-    // state as in the ЄРПН registry.
-    let filed_on = ctx.app().today();
-    let span = m.span;
-    let months = month::months_of(&span);
-    let mut unregistered = Vec::new();
-    for p in &months {
-        unregistered.extend(unregistered_invoices(ctx, org, *p, filed_on)?);
-    }
-    use crate::vat_return::domain::lines::{L5, L5_1, L10_1, L10_2, L10_3, L14, L15};
-    // Д1 breaks down lines 10.1–10.3, 14, 15 and the adjustments of lines 13.1 / 13.2: the totals
-    // of its table 2.2 «переноситься до рядка 13.1 / 13.2», and the return form marks lines 13.1
-    // and 13.2 with the code of Д1.
-    let mut reverse_charge_adjusted = false;
-    for p in &months {
-        reverse_charge_adjusted |= reverse_charge_adjustments(ctx, org, *p)?
-            .iter()
-            .any(|(b, v)| !round(*b).is_zero() || !round(*v).is_zero());
-    }
-    if [L10_1, L10_2, L10_3, L14, L15]
-        .iter()
-        .any(|l| !f.rounded(l).0.is_zero() || !f.rounded(l).1.is_zero())
-        || reverse_charge_adjusted
-        || !unregistered.is_empty()
-    {
-        annexes.push("D1".to_string());
-    }
-    if t.r19.is_positive() {
-        annexes.push("D2".to_string());
-    }
-    if t.r20_2.is_positive() {
-        annexes.push("D3".to_string());
-    }
-    // Д4 breaks down line 5: the exempt supplies (код 903, line 5.1, т. 1.1 / т. 2) and the
-    // supplies that are not an object of VAT or are made outside the customs territory (т. 1.2).
-    // «Для платників податку, які заповнюють рядок 5 … обов'язковим є подання» (Порядок № 21,
-    // розд. V п. 3 пп. 6).
-    if !f.rounded(&L5).0.is_zero() || !f.rounded(&L5_1).0.is_zero() {
-        annexes.push("D4".to_string());
-    }
-    let mut notes: Vec<Notice> = f.notes.clone();
-    // For line 15 on a tax invoice whose adjustment can no longer be registered (п. 192.1 абз. 2
-    // ПКУ), the note names the invoice and the tax authority's position (тимчасово (б)).
-    for p in &months {
-        notes.extend(line15::late_invoice_notes(ctx, org, *p)?);
-        notes.extend(line15::former_rule_notes(ctx, org, *p)?);
-    }
-    // Д5 (the share of ст. 199 ПКУ) carries table 1 in December (and in the first period of
-    // п. 199.3) and table 2 for the annual recalculation (п. 199.4, 199.5). The quarter of a ФОП
-    // covers its months, so December and the first period are within it.
-    let mut d5_needed = false;
-    for p in &months {
-        if let Some(d5) = crate::vat_return::share_recalc::d5_of(ctx, org, *p)? {
-            d5_needed |= !d5.is_empty();
-            notes.extend(d5.notes);
-        }
-    }
-    if d5_needed {
-        annexes.push("D5".to_string());
-    }
-    // Д6: the applications with a complaint of п. 201.10 ПКУ dated in the period
-    let mut complaints = false;
-    for p in &months {
-        complaints |= !crate::vat_return::complaint::posted_in(ctx, org, *p)?.is_empty();
-    }
-    if complaints {
-        annexes.push("D6".to_string());
-    }
-    // The file of Д1 in the package: J0200526 of a legal entity, F0200426 of an individual (the
-    // note names the file, not «додаток 1» only: the package shows its files by code).
-    let d1_file = regforms::forms::FormCode::as_str(
-        if org_item
-            .data
-            .read(engine::core_catalogs::OrganizationData::F.kind)?
-            == Some(engine::core_catalogs::OrgKind::Fop)
-        {
-            crate::vat_return::regforms::j0200126::F.d1
-        } else {
-            crate::vat_return::regforms::j0200126::J.d1
-        },
-    );
-    for d in &unregistered {
-        notes.push(Notice::new(VatReturnNotice::InvoiceUnregisteredAtFiling, format!(
-            "{} від {} не зареєстровано в ЄРПН на дату подання декларації ({}): податкові зобов'язання включено до декларації, ПН наводиться в таблиці 1.1 додатка 1 (Д1, файл {d1_file} у пакеті декларації)",
-            d.number,
-            ua_date(d.date),
-            ua_date(filed_on)
-        )));
-    }
-    // Customs VAT from a manual entry has no volume, so column А of line 11.1 falls short by that
-    // volume (Порядок № 21, розд. V п. 4 пп. 1: the volumes of imported goods are declared).
-    for (id, vat) in
-        crate::queries::customs::manual_entries(ctx, org, Some(span.from()), span.to())?
-    {
-        notes.push(Notice::new(VatReturnNotice::CustomsWithoutDeclaration, format!(
-            "Рядок 11.1: ПДВ {} сплачено на митниці без митної декларації ({}), тому обсяг ввезених товарів (графа А) за ним не заповнено. Оформіть митну декларацію на підставі надходження імпортних товарів замість ручної операції (Порядок № 21, розд. V п. 4 пп. 1)",
-            money(vat).replace('\u{a0}', " "),
-            ctx.repr(&id.to_string())?
-        )));
-    }
-    if !t.r21.is_zero() {
-        notes.push(Notice::new(VatReturnNotice::NegativeValueCarried, format!(
-            "Від'ємне значення {} переноситься до складу податкового кредиту наступного періоду (рядок 21)",
-            money(t.r21)
-        )));
-    }
-    notes.extend(refund_notes(&m));
+    let month = month(ctx, org, period, &filed, input)?;
+    let t = &month.totals;
+    let span = month.span;
+    let lines = lines_of(&month.figures, t);
+    let breakdown = Breakdown::load(ctx, org, &month)?;
+    let annexes = breakdown.annexes(&month);
     let filed_info = match filed.latest(period) {
-        Some(rev) => {
-            let diff = diff_of(rev, &lines)?;
-            Some(FiledInfo {
-                source: rev.source,
-                file_name: rev.submission.file_name.clone(),
-                state: rev.submission.state,
-                document: rev.document,
-                filed_at: rev.submission.d_fill,
-                differs: !diff.is_empty(),
-                diff,
-            })
-        }
+        Some(rev) => Some(filed_info(rev, &lines)?),
         None => None,
     };
-    if let Some(fi) = &filed_info
-        && let Some(first) = fi.diff.first()
-    {
-        notes.push(Notice::new(VatNotice::FiledDiffers, format!(
-            "Дані обліку за {} відрізняються від поданої декларації ({}: подано {}, за даними {}). Складіть уточнюючий розрахунок (п. 50.1 ПКУ)",
-            span.label(),
-            first.code,
-            plain(first.vat_before),
-            plain(first.vat_after)
-        )));
+    let kind = org_item.data.read(OrganizationData::F.kind)?;
+    let d1_form = if kind == Some(OrgKind::Fop) {
+        j0200126::F.d1
+    } else {
+        j0200126::J.d1
     }
+    .as_str();
+    let notes = notes_of(ctx, org, &month, breakdown, d1_form, filed_info.as_ref())?;
     let deadlines = span.deadlines(
-        &engine::calendar::NormCalendar::load(ctx)?,
-        engine::calendar::PaymentCount::of_policy(&ctx.policy(org, span.to())?)?,
+        &NormCalendar::load(ctx)?,
+        PaymentCount::of_policy(&ctx.policy(org, span.to())?)?,
     )?;
+
     let mut decl = Declaration {
         period,
         period_label: span.label(),
         report_period: match span.kind() {
-            engine::tax_profile::VatPeriodKind::Month => regforms::ReportPeriod::month(period),
-            engine::tax_profile::VatPeriodKind::Quarter => {
-                regforms::ReportPeriod::quarter_of(period)
-            }
+            VatPeriodKind::Month => module_sdk_ledger::xml::ReportPeriod::month(period),
+            VatPeriodKind::Quarter => module_sdk_ledger::xml::ReportPeriod::quarter_of(period),
         },
         span,
         filing_deadline: deadlines.submit,
@@ -469,20 +366,205 @@ pub fn build_with(
         xml: String::new(),
         dps: None,
         filed: filed_info,
-        d2: m.layers.clone(),
-        routed_corrections: m.routed.clone(),
-        settings: m.settings.clone(),
+        d2: month.layers.clone(),
+        routed_corrections: month.routed.clone(),
+        settings: month.settings.clone(),
     };
     let f = OrganizationData::F;
     let codes = (
-        // saturate: a card without the code prints the tag blank
-        org_item.data.read(f.edrpou)?.unwrap_or_default(),
-        // saturate: a card without the ІПН prints the tag blank
-        org_item.data.read(f.ipn)?.unwrap_or_default(),
+        org_item.data.read_or_default(f.edrpou)?,
+        org_item.data.read_or_default(f.ipn)?,
     );
     decl.xml = render_view(&decl, &org_item, &codes)
         .map_err(|e| Error::internal(format!("формування перегляду декларації: {e}")))?;
     Ok(decl)
+}
+
+/// What the annexes of a return break down besides the lines of its figures.
+struct Breakdown {
+    /// The day of the filing (`HFILL`).
+    filed_on: Date,
+    /// Table 1.1 of Д1: the tax invoices «не зареєстрованих в Єдиному реєстрі податкових накладних
+    /// на дату подання декларації» (Порядок № 21, розд. V п. 3 пп. 2, the last paragraph), as of
+    /// the filing day itself, not the return deadline: an invoice registered late but before the
+    /// filing is not in it, the same state as in the ЄРПН registry.
+    unregistered: Vec<Document>,
+    /// Table 1.2 of Д1: the increasing adjustments not registered on the same day.
+    unregistered_increases: Vec<Document>,
+    /// The adjustments of lines 13.1 / 13.2 change them.
+    reverse_charge_adjusted: bool,
+    /// Д5: the share of ст. 199 ПКУ of the months.
+    shares: Vec<D5>,
+    /// Д6: the applications with a complaint of п. 201.10 ПКУ dated in the period.
+    complaints: bool,
+}
+
+impl Breakdown {
+    fn load(ctx: &dyn PostingReads, org: &Id, month: &Month) -> Result<Self> {
+        // The return is filed today.
+        let filed_on = ctx.app().today();
+        let mut out = Breakdown {
+            filed_on,
+            unregistered: Vec::new(),
+            unregistered_increases: Vec::new(),
+            reverse_charge_adjusted: false,
+            shares: Vec::new(),
+            complaints: false,
+        };
+        // The quarter of a ФОП covers its months.
+        for p in month::months_of(&month.span) {
+            out.unregistered
+                .extend(unregistered_invoices(ctx, org, p, filed_on)?);
+            out.unregistered_increases
+                .extend(unregistered_increases(ctx, org, p, filed_on)?);
+            out.reverse_charge_adjusted |= reverse_charge_adjustments(ctx, org, p)?
+                .iter()
+                .any(|(base, vat)| !round(*base).is_zero() || !round(*vat).is_zero());
+            out.shares.extend(share_recalc::d5_of(ctx, org, p)?);
+            out.complaints |= !complaint::posted_in(ctx, org, p)?.is_empty();
+        }
+        Ok(out)
+    }
+
+    /// The codes of the annexes the return carries.
+    fn annexes(&self, month: &Month) -> Vec<String> {
+        let (f, t) = (&month.figures, &month.totals);
+        let filled = |line: &Line| {
+            let (base, vat) = f.rounded(line);
+            !base.is_zero() || !vat.is_zero()
+        };
+        let volume = |line: &Line| !f.rounded(line).0.is_zero();
+        // Д1 breaks down lines 7.2.2, 7.2.3 (table 1.3; Порядок № 21, розд. V п. 3 пп. 8),
+        // 10.1–10.3, 14, 15 and the adjustments of lines 13.1 / 13.2: the
+        // totals of its table 2.2 «переноситься до рядка 13.1 / 13.2», and the return form marks
+        // lines 13.1 and 13.2 with the code of Д1.
+        let d1 = [L7_2_2, L7_2_3, L10_1, L10_2, L10_3, L14, L15]
+            .iter()
+            .any(filled)
+            || self.reverse_charge_adjusted
+            || !self.unregistered.is_empty()
+            || !self.unregistered_increases.is_empty();
+        // Д4 breaks down line 5: the exempt supplies (код 903, line 5.1, т. 1.1 / т. 2) and the
+        // supplies that are not an object of VAT or are made outside the customs territory
+        // (т. 1.2). «Для платників податку, які заповнюють рядок 5 … обов'язковим є подання»
+        // (Порядок № 21, розд. V п. 3 пп. 6).
+        let d4 = volume(&L5) || volume(&L5_1);
+        // Д5 (the share of ст. 199 ПКУ) carries table 1 in December (and in the first period of
+        // п. 199.3) and table 2 for the annual recalculation (п. 199.4, 199.5).
+        let d5 = self.shares.iter().any(|d5| !d5.is_empty());
+        [
+            ("D1", d1),
+            ("D2", t.r19.is_positive()),
+            (
+                "D3",
+                t.r20_2.is_positive() || month.settings.sea_application().is_some(),
+            ),
+            ("D4", d4),
+            ("D5", d5),
+            ("D6", self.complaints),
+        ]
+        .into_iter()
+        .filter(|(_, carried)| *carried)
+        .map(|(code, _)| code.to_string())
+        .collect()
+    }
+}
+
+/// The remarks of the return, in the order the form shows them. `d1_form` is the file of Д1 in the
+/// package (J0200526 of a legal entity, F0200426 of an individual): the note names the file, not
+/// «додаток 1» only, because the package shows its files by code.
+fn notes_of(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    month: &Month,
+    breakdown: Breakdown,
+    d1_form: &'static str,
+    filed: Option<&FiledInfo>,
+) -> Result<Vec<Notice>> {
+    let span = month.span;
+    let mut notes: Vec<Notice> = month.figures.notes.clone();
+    // For line 15 on a tax invoice whose adjustment can no longer be registered (п. 192.1 абз. 2
+    // ПКУ), the note names the invoice and the tax authority's position (тимчасово (б)).
+    for p in month::months_of(&span) {
+        let credits = line15::return_credit(ctx, org, p)?;
+        notes.extend(line15::late_invoice_notes(ctx, org, p, &credits)?);
+        notes.extend(line15::former_rule_notes(ctx, org, p)?);
+        // One return, one remark: the months of a quarter share the day of the filing.
+        if let Some(note) = line15::filing_day_note(ctx, org, p, &credits)?
+            && !notes.contains(&note)
+        {
+            notes.push(note);
+        }
+    }
+    notes.extend(first_return::partial_month_note(ctx, org, &span)?);
+    notes.extend(first_return::previous_balance_note(ctx, org, &span)?);
+    notes.extend(breakdown.shares.into_iter().flat_map(|d5| d5.notes));
+    for d in &breakdown.unregistered {
+        notes.push(Notice::new(VatReturnNotice::InvoiceUnregisteredAtFiling, format!(
+            "{} від {} не зареєстровано в ЄРПН на дату подання декларації ({}): податкові зобов'язання включено до декларації, ПН наводиться в таблиці 1.1 додатка 1 (Д1, файл {d1_form} у пакеті декларації)",
+            d.number,
+            ua_date(d.date),
+            ua_date(breakdown.filed_on)
+        )));
+    }
+    for d in &breakdown.unregistered_increases {
+        notes.push(Notice::new(VatReturnNotice::InvoiceUnregisteredAtFiling, format!(
+            "{} від {} не зареєстровано в ЄРПН на дату подання декларації ({}): збільшення податкових зобов'язань включено до декларації, розрахунок наводиться в таблиці 1.2 додатка 1 (Д1, файл {d1_form} у пакеті декларації)",
+            d.number,
+            ua_date(d.date),
+            ua_date(breakdown.filed_on)
+        )));
+    }
+    // Customs VAT from a manual entry has no volume, so column А of line 11.1 falls short by that
+    // volume (Порядок № 21, розд. V п. 4 пп. 1: the volumes of imported goods are declared).
+    for (id, vat) in
+        crate::queries::customs::manual_entries(ctx, org, Some(span.from()), span.to())?
+    {
+        notes.push(Notice::new(VatReturnNotice::CustomsWithoutDeclaration, format!(
+            "Рядок 11.1: ПДВ {} сплачено на митниці без митної декларації ({}), тому обсяг ввезених товарів (графа А) за ним не заповнено. Оформіть митну декларацію на підставі надходження імпортних товарів замість ручної операції (Порядок № 21, розд. V п. 4 пп. 1)",
+            money(vat).replace('\u{a0}', " "),
+            ctx.repr(&id.to_string())?
+        )));
+    }
+    // A filed return keeps the amount it was filed with.
+    if let (Some(sea), None) = (month.sea_by_books, filed) {
+        notes.push(Notice::new(
+            VatReturnNotice::SeaAmountByBooks,
+            sea.text(month.totals.r19, "у «Налаштування декларації»"),
+        ));
+    }
+    let carried = month.totals.r21;
+    if !carried.is_zero() {
+        notes.push(Notice::new(VatReturnNotice::NegativeValueCarried, format!(
+            "Від'ємне значення {} переноситься до складу податкового кредиту наступного періоду (рядок 21)",
+            money(carried)
+        )));
+    }
+    notes.extend(refund_notes(month));
+    if let Some(first) = filed.and_then(|f| f.diff.first()) {
+        notes.push(Notice::new(VatNotice::FiledDiffers, format!(
+            "Дані обліку за {} відрізняються від поданої декларації ({}: подано {}, за даними {}). Складіть уточнюючий розрахунок (п. 50.1 ПКУ)",
+            span.label(),
+            first.code,
+            plain(first.vat_before),
+            plain(first.vat_after)
+        )));
+    }
+    Ok(notes)
+}
+
+/// The latest filed revision of the period against the return by the books as they are now.
+fn filed_info(rev: &Revision, lines: &[DeclLine]) -> Result<FiledInfo> {
+    let diff = diff_of(rev, lines)?;
+    Ok(FiledInfo {
+        source: rev.source,
+        file_name: rev.submission.file_name.clone(),
+        state: rev.submission.state,
+        document: rev.document,
+        filed_at: rev.submission.d_fill,
+        differs: !diff.is_empty(),
+        diff,
+    })
 }
 
 /// A sum in whole hryvnias with plain spaces between the thousands («7 000»).
@@ -530,20 +612,80 @@ pub fn refund_notes(m: &Month) -> Vec<Notice> {
 /// the filing day of the return. Their liabilities are declared, and each invoice goes to table 1.1
 /// of Д1 (Порядок № 21, розд. V п. 3 пп. 2, the last paragraph: «не зареєстрованих … на дату
 /// подання декларації»).
+///
+/// The table is of the supplies at 20, 7 and 14 % on the customs territory and of the services of a
+/// nonresident (the headings of its two parts): an export (types 07, 22) and a tax invoice without
+/// VAT are not in it.
 pub fn unregistered_invoices(
     ctx: &dyn PostingReads,
     org: &Id,
     period: Period,
     on: Date,
 ) -> Result<Vec<Document>> {
+    use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
+    use crate::model::reasons::ReasonType;
     let mut out = Vec::new();
-    for d in crate::invoices::registers::erpn::simulator::issued_documents(
+    for d in unregistered(ctx, org, period, on, TAX_INVOICE)? {
+        let export = matches!(
+            d.header.read(TaxInvoiceHeader::F.reason_type)?,
+            Some(ReasonType::Export | ReasonType::ExportSpecial)
+        );
+        if !export && has_taxed_row(&d)? {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
+/// The period's issued adjustments that increase the liabilities and are not registered in ЄРПН on
+/// `on`: table 1.2 of Д1 (Порядок № 21, розд. V п. 3 пп. 8; the heading of the table). Those of a
+/// redundant tax invoice are not in the return.
+pub fn unregistered_increases(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    on: Date,
+) -> Result<Vec<Document>> {
+    use crate::invoices::documents::tax_adjustment::{is_increase, is_redundant};
+    let mut out = Vec::new();
+    for d in unregistered(ctx, org, period, on, TAX_ADJUSTMENT)? {
+        if is_increase(&d)? && !is_redundant(&d)? {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a document has a row at 20, 14 or 7 %.
+fn has_taxed_row(doc: &Document) -> Result<bool> {
+    use crate::invoices::documents::rows::{InvoiceRow, ROWS};
+    for r in doc.rows(ROWS) {
+        if r.read(InvoiceRow::F.vat_rate)?
+            .is_some_and(module_sdk_ledger::vat::VatRate::is_taxed)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The posted issued documents of the type `doc_type` dated in the period and not registered in
+/// ЄРПН by `on`.
+fn unregistered(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    on: Date,
+    doc_type: &str,
+) -> Result<Vec<Document>> {
+    let mut out = Vec::new();
+    for d in crate::invoices::registers::erpn::status_lines::issued_documents(
         ctx,
         org,
         period.first_day(),
         period.last_day(),
     )? {
-        if d.doc_type != crate::invoices::documents::TAX_INVOICE || !d.is_posted() {
+        if d.doc_type != doc_type || !d.is_posted() {
             continue;
         }
         let registered = erpn::submission(ctx, &d.id)?
@@ -607,7 +749,7 @@ fn render_view(
 #[cfg(test)]
 mod tests {
     use super::LineDiff;
-    use kernel::Amount;
+    use module_sdk_ledger::kernel::Amount;
 
     fn a(v: i64) -> Amount {
         Amount::from_int(v)

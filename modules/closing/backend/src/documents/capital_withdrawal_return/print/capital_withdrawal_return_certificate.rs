@@ -8,11 +8,14 @@
 //! accounting entry, and the positions and names of the persons responsible for the operation (the
 //! head and the chief accountant).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 use crate::documents::capital_withdrawal_return::{
     CapitalWithdrawalReturn, ReturnHeader, operation_of,

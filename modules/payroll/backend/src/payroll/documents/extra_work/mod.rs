@@ -22,12 +22,12 @@ pub mod print {
 use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, Timelike};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::rules::notices::PayrollDocNotice as N;
-use kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val};
 use rust_decimal_macros::dec;
 
 use crate::domain::text::fmt_date;
@@ -44,21 +44,21 @@ use crate::payroll::explain::salary as rule;
 use crate::payroll::model::catalogs::accrual_kind::kind_codes;
 use crate::payroll::model::norms as payroll_norms;
 use crate::print::common::terms_on;
-use engine::kinds;
-use engine::typed::{
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, Kind, Ref, TableId,
     TypedRow,
 };
 
-use engine::norms::Multiple;
-use kernel::{Hours, Percent};
+use module_sdk_ledger::kernel::{Exact, Hours, Percent};
+use module_sdk_ledger::norms::Multiple;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Робота понад норму».
     pub ExtraWork = "payroll.extra_work"
 );
 
-engine::typed_document!(ExtraWork => header = ExtraWorkHeader, tables = ExtraWorkTables);
+module_sdk_ledger::typed_document!(ExtraWork => header = ExtraWorkHeader, tables = ExtraWorkTables);
 
 pub const EXTRA_WORK_DOC: &str = ExtraWork::CODE;
 pub const T_ROWS: &str = ROWS.name();
@@ -167,7 +167,7 @@ pub struct ExtraRow {
 }
 
 pub fn posted_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employees: &[Id],
     from: NaiveDate,
@@ -255,7 +255,7 @@ struct PayMults {
 }
 
 impl PayMults {
-    fn on(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Self> {
+    fn on(ctx: &dyn module_sdk_ledger::BoundedReads, date: NaiveDate) -> Result<Self> {
         Ok(PayMults {
             overtime: payroll_norms::sourced_on(ctx, payroll_norms::OVERTIME_PAY_MULT, date)?,
             rest_day: payroll_norms::sourced_on(ctx, payroll_norms::REST_DAY_PAY_MULT, date)?,
@@ -315,13 +315,13 @@ type GroupKey = (
     Option<ExtraKind>,
     Option<Compensation>,
     Amount,
-    Option<Decimal>,
+    Option<Exact>,
     bool,
     Id,
 );
 /// Hours, numbers of the documents, the first document of a group and the first date (the terms
 /// of the salary).
-type GroupHours = (Decimal, Vec<String>, Option<Id>, NaiveDate);
+type GroupHours = (Exact, Vec<String>, Option<Id>, NaiveDate);
 
 /// The monthly payroll rows of month `p` for every employee: the posted «Робота понад норму» and
 /// the hours РН / НУ / РВ of the posted v2 timesheets that no such document covers. The hourly rate
@@ -345,6 +345,25 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
     // order is not paid if the posted timesheet of the month shows it without worked hours (the
     // warning is [`unconfirmed_weekend`]).
     rows.retain(|r| !is_unconfirmed_weekend(&sheets, p, r));
+    rows.extend(timesheet_rows(&sheets, p));
+    let summarized = summarized_rows(env, p, on)?;
+    if rows.is_empty() {
+        return Ok(summarized);
+    }
+    let policy = env.policy(p)?;
+    let mut employees: BTreeMap<Id, (Employee, Timeline)> = BTreeMap::new();
+    let groups = group_hours(env, p, &sheets, &rows, &mut employees)?;
+    let mut out = Vec::new();
+    for group in groups {
+        out.push(group_row_t(env, p, on, &policy, &employees, group)?);
+    }
+    out.extend(summarized);
+    Ok(out)
+}
+
+/// The hours of the month that the timesheets name by a code of their own.
+fn timesheet_rows(sheets: &MonthSheets, p: Period) -> Vec<ExtraRow> {
+    let mut rows = Vec::new();
     for ((employee, period), sh) in &sheets.hours {
         if *period != p {
             continue;
@@ -367,15 +386,20 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
             });
         }
     }
-    let summarized = summarized_rows(env, p, on)?;
-    if rows.is_empty() {
-        return Ok(summarized);
-    }
-    let policy = env.policy(p)?;
-    // Employee, kind, compensation, salary, norm, document → hours.
+    rows
+}
+
+/// The hours by employee, kind, compensation, salary, norm and document. `employees` gets the cards
+/// and the terms of the rows.
+fn group_hours(
+    env: &Env<'_>,
+    p: Period,
+    sheets: &MonthSheets,
+    rows: &[ExtraRow],
+    employees: &mut BTreeMap<Id, (Employee, Timeline)>,
+) -> Result<BTreeMap<GroupKey, GroupHours>> {
     let mut groups: BTreeMap<GroupKey, GroupHours> = BTreeMap::new();
-    let mut employees: BTreeMap<Id, (Employee, Timeline)> = BTreeMap::new();
-    for r in &rows {
+    for r in rows {
         if let std::collections::btree_map::Entry::Vacant(v) = employees.entry(r.employee) {
             let emp = Employee::load(env.ctx, &r.employee)?;
             let tl = Timeline::load(env.ctx, &env.org, &emp)?;
@@ -393,10 +417,10 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
         let norm = if hourly {
             None
         } else {
-            Some(
+            Some(Exact::new(
                 env.schedules(&emp.id)?
                     .month_hours(&env.cal, emp, tl, p, r.date)?,
-            )
+            ))
         };
         // An hourly employee is paid for the hours of the v2 timesheet, the РВ hours included
         // (`posted_hours`): the hours of a day off are then already paid once.
@@ -417,102 +441,123 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
                 in_hours,
                 r.doc,
             ))
-            .or_insert((Decimal::ZERO, Vec::new(), Some(r.doc), r.date));
-        e.0 += r.hours.value();
+            .or_insert((Exact::ZERO, Vec::new(), Some(r.doc), r.date));
+        e.0 += Exact::new(r.hours.value());
         if !e.1.contains(&r.number) {
             e.1.push(r.number.clone());
         }
     }
-    let mut out = Vec::new();
-    for (
-        (employee, kind, compensation, salary, norm, in_hours, _),
-        (hours, numbers, source, first),
-    ) in groups
-    {
-        let code = match kind {
-            Some(ExtraKind::Night) => kind_codes::NIGHT,
-            Some(ExtraKind::Weekend) => kind_codes::WEEKEND,
-            Some(ExtraKind::Overtime) | None => kind_codes::OVERTIME,
-        };
-        let k = env.kinds.by_code(code)?;
-        let mut c = calc_of(on);
-        let order = employees[&employee].1.source_on(first);
-        let salary_v = c.amount(
-            match norm {
-                None => "tariff",
-                Some(_) => "salary",
-            },
-            salary,
-            || match order {
-                Some(id) => doc_source(env.ctx, &id),
-                None => Source::catalog(engine::people::EMPLOYEE, employee, "salary"),
-            },
-        );
-        let hourly_v = match norm {
-            None => salary_v,
-            Some(norm) => {
-                let n = c.operand("normHours", norm, Unit::Hours, || {
-                    Source::calendar(p.first_day(), p.last_day())
-                });
-                let name = &employees[&employee].0.name;
-                hourly_of_salary_t(&mut c, &salary_v, &n, name, &p.label_ua())?
-            }
-        };
-        let hourly = hourly_v.decimal();
-        let (night, night_src) = policy.night_percent_on(env.ctx, &env.org, p.last_day())?;
-        let mults = PayMults::on(env.ctx, first)?;
-        let mut percent_v = percent_t(&mut c, kind, compensation, (night, &night_src), &mults);
-        // ст. 72, п. 2 ч. 1 ст. 107 КЗпП: an hourly employee's work on a day off is paid «у розмірі
-        // подвійної годинної … ставки» in total. If the hours of the day are already paid once by
-        // the timesheet hours, the surcharge is the single rate (with a day off as compensation,
-        // nothing more: the single pay is already there).
-        if in_hours {
-            let once = c.operand("paidOnce", dec!(100), Unit::Percent, Source::Constant);
-            let v = c.sub(&percent_v, &once);
-            let v = non_negative_percent(&mut c, &v);
-            percent_v = c.because(v, why::WEEKEND_HOURS_PAID);
+    Ok(groups)
+}
+
+/// The row of a group of hours with its trace.
+fn group_row_t(
+    env: &Env<'_>,
+    p: Period,
+    on: bool,
+    policy: &crate::model::policy::PayrollPolicy,
+    employees: &BTreeMap<Id, (Employee, Timeline)>,
+    ((employee, kind, compensation, salary, norm, in_hours, _), (hours, numbers, source, first)): (
+        GroupKey,
+        GroupHours,
+    ),
+) -> Result<(AccrualRow, RowTraces)> {
+    let code = match kind {
+        Some(ExtraKind::Night) => kind_codes::NIGHT,
+        Some(ExtraKind::Weekend) => kind_codes::WEEKEND,
+        Some(ExtraKind::Overtime) | None => kind_codes::OVERTIME,
+    };
+    let k = env.kinds.by_code(code)?;
+    let mut c = calc_of(on);
+    let order = employees[&employee].1.source_on(first);
+    let salary_v = c.amount(
+        match norm {
+            None => "tariff",
+            Some(_) => "salary",
+        },
+        salary,
+        || match order {
+            Some(id) => doc_source(env.ctx, &id),
+            None => Source::catalog(module_sdk_ledger::people::EMPLOYEE, employee, "salary"),
+        },
+    );
+    let hourly_v = match norm {
+        None => salary_v,
+        Some(norm) => {
+            let n = c.operand("normHours", norm.decimal(), Unit::Hours, || {
+                Source::calendar(p.first_day(), p.last_day())
+            });
+            let name = &employees[&employee].0.name;
+            hourly_of_salary_t(&mut c, &salary_v, &n, name, &p.label_ua())?
         }
-        let percent = percent_v.decimal();
-        let hours_v = c.operand("hours", hours, Unit::Hours, || match source {
-            Some(id) if id != employee => doc_source(env.ctx, &id),
-            _ => Source::Input,
-        });
-        let amount_v = rules::hours_pay_t(&mut c, &hourly_v, &hours_v, &percent_v);
-        let amount = amount_v.amount();
-        let mut row = AccrualRow::new(Ref::new(employee), k.reference(), p, amount);
-        row.hours = Some(Hours::new(hours));
-        row.percent = Some(Percent::new(percent));
-        row.base = Some(Amount::new(hourly));
-        row.source = source.filter(|s| *s != employee);
-        row.note = format!(
-            "{}: годинна ставка {} / {} год = {}; {} год × {} %{} (документи {})",
-            k.name,
-            crate::domain::text::fmt_amount(salary),
-            // Hourly pay: the tariff of one hour.
-            match norm {
-                None => Decimal::ONE,
-                Some(norm) => norm.normalize(),
-            },
-            crate::domain::text::fmt_amount(Amount::new(hourly)),
-            hours.normalize(),
-            percent.normalize(),
-            if compensation == Some(Compensation::DayOff) {
-                ", компенсація іншим днем відпочинку"
-            } else {
-                ""
-            },
-            numbers.join(", ")
-        );
-        let traces = c
-            .finish(rule::EXTRA_WORK, &amount_v)
-            .map(|t| vec![("amount", t)])
-            // saturate: an optional value that was not entered means none (0 / empty), as
-            // the form shows it
-            .unwrap_or_default();
-        out.push((row, traces));
+    };
+    let hourly = hourly_v.decimal();
+    let (night, night_src) = policy.night_percent_on(env.ctx, &env.org, p.last_day())?;
+    let mults = PayMults::on(env.ctx, first)?;
+    let mut percent_v = percent_t(&mut c, kind, compensation, (night, &night_src), &mults);
+    // ст. 72, п. 2 ч. 1 ст. 107 КЗпП: an hourly employee's work on a day off is paid «у розмірі
+    // подвійної годинної … ставки» in total. If the hours of the day are already paid once by
+    // the timesheet hours, the surcharge is the single rate (with a day off as compensation,
+    // nothing more: the single pay is already there).
+    if in_hours {
+        let once = c.operand("paidOnce", dec!(100), Unit::Percent, Source::Constant);
+        let v = c.sub(&percent_v, &once);
+        let v = non_negative_percent(&mut c, &v);
+        percent_v = c.because(v, why::WEEKEND_HOURS_PAID);
     }
-    out.extend(summarized);
-    Ok(out)
+    let percent = percent_v.decimal();
+    let hours_v = c.operand("hours", hours.decimal(), Unit::Hours, || match source {
+        Some(id) if id != employee => doc_source(env.ctx, &id),
+        _ => Source::Input,
+    });
+    let amount_v = rules::hours_pay_t(&mut c, &hourly_v, &hours_v, &percent_v);
+    let amount = amount_v.amount();
+    let mut row = AccrualRow::new(Ref::new(employee), k.reference(), p, amount);
+    row.hours = Some(Hours::new(hours.decimal()));
+    row.percent = Some(Percent::new(percent));
+    row.base = Some(Amount::new(hourly));
+    row.source = source.filter(|s| *s != employee);
+    row.note = group_note(
+        &k.name,
+        (compensation, salary, norm),
+        (hours, Amount::new(hourly), Percent::new(percent)),
+        &numbers,
+    );
+    let traces = c
+        .finish(rule::EXTRA_WORK, &amount_v)
+        .map(|t| vec![("amount", t)])
+        // saturate: an optional value that was not entered means none (0 / empty), as
+        // the form shows it
+        .unwrap_or_default();
+    Ok((row, traces))
+}
+
+/// The note of a row: the rate, the hours, the percent and the documents.
+fn group_note(
+    kind: &str,
+    (compensation, salary, norm): (Option<Compensation>, Amount, Option<Exact>),
+    (hours, hourly, percent): (Exact, Amount, Percent),
+    numbers: &[String],
+) -> String {
+    format!(
+        "{}: годинна ставка {} / {} год = {}; {} год × {} %{} (документи {})",
+        kind,
+        crate::domain::text::fmt_amount(salary),
+        // Hourly pay: the tariff of one hour.
+        match norm {
+            None => Decimal::ONE,
+            Some(norm) => norm.decimal().normalize(),
+        },
+        crate::domain::text::fmt_amount(hourly),
+        hours.decimal().normalize(),
+        percent.value().normalize(),
+        if compensation == Some(Compensation::DayOff) {
+            ", компенсація іншим днем відпочинку"
+        } else {
+            ""
+        },
+        numbers.join(", ")
+    )
 }
 
 /// Overtime under summarized accounting of working time (ст. 61, ч. 3 ст. 106 КЗпП), calculated in
@@ -526,7 +571,6 @@ pub fn month_rows_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRo
 /// `overtime × salary / norm hours of the period / its months × 2` (policy
 /// `hr.summarizedRateMonth = PERIOD_AVERAGE`), or uses the norm of the last month (`LAST`).
 pub fn summarized_rows(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRow, RowTraces)>> {
-    use crate::hr::{NormBasis, days};
     let mut out = Vec::new();
     // The employees with the hours of a posted v2 timesheet of a month of the year.
     let mut ids: Vec<Id> = Vec::new();
@@ -536,136 +580,179 @@ pub fn summarized_rows(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(Accrua
     ids.sort();
     ids.dedup();
     for id in ids {
-        let emp = Employee::load(env.ctx, &id)?;
-        let tl = Timeline::load(env.ctx, &env.org, &emp)?;
-        let sch = env.schedules(&id)?;
-        let absences = env.absences(&id)?;
-        let s = sch.of(&emp, &tl, p.last_day());
-        if !s.summarized || !s.accounting_period.is_last_month(p) {
-            continue;
-        }
-        let months = s.accounting_period.months_of(p);
-        // The norm of an employee hired within the accounting period counts from the hire date
-        // (п. 12 рекомендацій № 138): for an employee hired from 16.02 with a quarterly period, it
-        // is the norm of February from that day, 72 hours, and the norm of March. With the norm of
-        // the whole period, the hours above it would be lost.
-        let start = tl
-            .employment_start(p.last_day())
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            .unwrap_or(months[0].first_day());
-        let (from, to) = (months[0].first_day().max(start), p.last_day());
-        let absent = |d: NaiveDate| absences.of(&id).any(|a| a.from <= d && d <= a.to);
-        let norm = match s.norm_basis {
-            NormBasis::Calendar40 => {
-                // Takes the five-day week of normal working time (ч. 1 ст. 50 КЗпП, the norm
-                // `hr.week_hours_normal` at the start of the period), scaled by
-                // `weekly / its week`: the norm of the period (`Schedules::calendar40_hours`) less
-                // the days of the absences.
-                let day = sch
-                    .calendar40_day_hours(Hours::new(s.weekly_hours.value()), from)?
-                    .value();
-                let absent_hours: Decimal = days(from, to)
-                    .filter(|d| env.cal.is_working_day(*d) && absent(*d))
-                    .map(|_| day)
-                    .sum();
-                sch.calendar40_hours(&env.cal, s.weekly_hours.value(), from, to)? - absent_hours
-            }
-            NormBasis::Schedule => days(from, to)
-                .filter(|d| !absent(*d))
-                .map(|d| sch.day(&env.cal, &emp, &tl, d).hours.value())
-                .sum(),
-        };
-        let mut worked = Decimal::ZERO;
-        for m in &months {
-            if let Some(sh) = env.sheets(*m)?.hours.get(&(id, *m)) {
-                for h in sh.worked_by_date.values() {
-                    worked += *h;
-                }
-            }
-        }
-        let overtime = (worked - norm).max(Decimal::ZERO);
-        if overtime.is_zero() {
-            continue;
-        }
-        // Hours to pay without their kind (marked for deletion) are the error of the payroll.
-        let kind = env.kinds.by_code(kind_codes::OVERTIME_SUMMARIZED)?;
-        let tariff = terms_on(&tl, &emp, p.last_day()).salary;
-        let mut c = calc_of(on);
-        let order = tl.source_on(p.last_day());
-        let hourly = tl
-            .dims_on(&emp, p.last_day())
-            .into_value()
-            .pay_basis
-            .is_hourly();
-        let tariff = if hourly {
-            tariff
-        } else {
-            month_salary(env, &emp, &tl, p.last_day(), tariff)?.amount
-        };
-        let tariff_v = c.amount(
-            if hourly { "tariff" } else { "salary" },
-            tariff,
-            || match order {
-                Some(o) => doc_source(env.ctx, &o),
-                None => Source::catalog(engine::people::EMPLOYEE, id, "salary"),
-            },
-        );
-        let (hourly_v, percent_v) = if hourly {
-            (tariff_v, single_pay_t(&mut c))
-        } else {
-            // The rate is the salary / the average monthly norm of the whole accounting period of
-            // the schedule, unrounded, also for an employee hired within it (their overtime counts
-            // from their own norm above). `LAST` takes the norm of the last month instead, a choice
-            // of the enterprise (policy `hr.summarizedRateMonth`).
-            let n =
-                crate::hr::summarized_rate_norm_t(&mut c, env.ctx, &env.org, &months, p, |m| {
-                    sch.month_hours(&env.cal, &emp, &tl, m, m.last_day())
-                        .map(Hours::new)
-                })?;
-            let span = format!(
-                "період {}–{}",
-                fmt_date(months[0].first_day()),
-                fmt_date(to)
-            );
-            let hourly = hourly_of_salary_t(&mut c, &tariff_v, &n, &emp.name, &span)?;
-            // ч. 3 ст. 106 КЗпП: the overtime of the summarized accounting is paid as overtime
-            let overtime = PayMults::on(env.ctx, p.last_day())?.overtime;
-            (hourly, mult_percent_t(&mut c, &overtime))
-        };
-        let hourly = hourly_v.decimal();
-        let percent = percent_v.decimal();
-        let hours_v = c.operand("hours", overtime, Unit::Hours, || {
-            Source::calendar(from, to)
-        });
-        let amount_v = rules::hours_pay_t(&mut c, &hourly_v, &hours_v, &percent_v);
-        let amount = amount_v.amount();
-        let mut row = AccrualRow::new(Ref::new(id), kind.reference(), p, amount);
-        row.hours = Some(Hours::new(overtime));
-        row.percent = Some(Percent::new(percent));
-        row.base = Some(Amount::new(hourly));
-        row.from = Some(from);
-        row.to = Some(to);
-        row.note = format!(
-            "{}: обліковий період {}–{}, відпрацьовано {} год, норма {} год, понад норму {} год × {} × {} %",
-            kind.name,
-            fmt_date(from),
-            fmt_date(to),
-            worked.normalize(),
-            norm.normalize(),
-            overtime.normalize(),
-            crate::domain::text::fmt_amount(Amount::new(hourly)),
-            percent.normalize()
-        );
-        let traces = c
-            .finish(rule::EXTRA_WORK, &amount_v)
-            .map(|t| vec![("amount", t)])
-            // saturate: an optional value that was not entered means none (0 / empty), as
-            // the form shows it
-            .unwrap_or_default();
-        out.push((row, traces));
+        out.extend(summarized_row_t(env, p, on, id)?);
     }
     Ok(out)
+}
+
+/// The overtime of an employee's accounting period that ends with the month `p`.
+fn summarized_row_t(
+    env: &Env<'_>,
+    p: Period,
+    on: bool,
+    id: Id,
+) -> Result<Option<(AccrualRow, RowTraces)>> {
+    let emp = Employee::load(env.ctx, &id)?;
+    let tl = Timeline::load(env.ctx, &env.org, &emp)?;
+    let sch = env.schedules(&id)?;
+    let s = sch.of(&emp, &tl, p.last_day());
+    if !s.summarized || !s.accounting_period.is_last_month(p) {
+        return Ok(None);
+    }
+    let months = s.accounting_period.months_of(p);
+    // The norm of an employee hired within the accounting period counts from the hire date
+    // (п. 12 рекомендацій № 138): for an employee hired from 16.02 with a quarterly period, it
+    // is the norm of February from that day, 72 hours, and the norm of March. With the norm of
+    // the whole period, the hours above it would be lost.
+    let start = tl
+        .employment_start(p.last_day())
+        // saturate: calendar arithmetic on a date the program accepts
+        // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never
+        // taken
+        .unwrap_or(months[0].first_day());
+    let (from, to) = (months[0].first_day().max(start), p.last_day());
+    let norm = period_norm(env, &emp, &tl, (from, to))?;
+    let worked = worked_hours(env, id, &months)?;
+    let overtime = (worked - norm).max(Decimal::ZERO);
+    if overtime.is_zero() {
+        return Ok(None);
+    }
+    // Hours to pay whose kind the catalogue does not have are the error of the payroll.
+    let kind = env.kinds.by_code(kind_codes::OVERTIME_SUMMARIZED)?;
+    let tariff = terms_on(&tl, &emp, p.last_day()).salary;
+    let mut c = calc_of(on);
+    let order = tl.source_on(p.last_day());
+    let hourly = tl
+        .dims_on(&emp, p.last_day())
+        .into_value()
+        .pay_basis
+        .is_hourly();
+    let tariff = if hourly {
+        tariff
+    } else {
+        month_salary(env, &emp, &tl, p.last_day(), tariff)?.amount
+    };
+    let tariff_v = c.amount(
+        if hourly { "tariff" } else { "salary" },
+        tariff,
+        || match order {
+            Some(o) => doc_source(env.ctx, &o),
+            None => Source::catalog(module_sdk_ledger::people::EMPLOYEE, id, "salary"),
+        },
+    );
+    let (hourly_v, percent_v) = if hourly {
+        (tariff_v, single_pay_t(&mut c))
+    } else {
+        let hourly = summarized_rate_t(&mut c, env, &emp, &tl, &tariff_v, &months, p)?;
+        // ч. 3 ст. 106 КЗпП: the overtime of the summarized accounting is paid as overtime
+        let overtime = PayMults::on(env.ctx, p.last_day())?.overtime;
+        (hourly, mult_percent_t(&mut c, &overtime))
+    };
+    let hourly = hourly_v.decimal();
+    let percent = percent_v.decimal();
+    let hours_v = c.operand("hours", overtime, Unit::Hours, || {
+        Source::calendar(from, to)
+    });
+    let amount_v = rules::hours_pay_t(&mut c, &hourly_v, &hours_v, &percent_v);
+    let amount = amount_v.amount();
+    let mut row = AccrualRow::new(Ref::new(id), kind.reference(), p, amount);
+    row.hours = Some(Hours::new(overtime));
+    row.percent = Some(Percent::new(percent));
+    row.base = Some(Amount::new(hourly));
+    row.from = Some(from);
+    row.to = Some(to);
+    row.note = format!(
+        "{}: обліковий період {}–{}, відпрацьовано {} год, норма {} год, понад норму {} год × {} × {} %",
+        kind.name,
+        fmt_date(from),
+        fmt_date(to),
+        worked.normalize(),
+        norm.normalize(),
+        overtime.normalize(),
+        crate::domain::text::fmt_amount(Amount::new(hourly)),
+        percent.normalize()
+    );
+    let traces = c
+        .finish(rule::EXTRA_WORK, &amount_v)
+        .map(|t| vec![("amount", t)])
+        // saturate: an optional value that was not entered means none (0 / empty), as
+        // the form shows it
+        .unwrap_or_default();
+    Ok(Some((row, traces)))
+}
+
+/// The hours the posted timesheets of the months show as worked.
+fn worked_hours(env: &Env<'_>, id: Id, months: &[Period]) -> Result<Decimal> {
+    let mut worked = Decimal::ZERO;
+    for m in months {
+        if let Some(sh) = env.sheets(*m)?.hours.get(&(id, *m)) {
+            for h in sh.worked_by_date.values() {
+                worked += *h;
+            }
+        }
+    }
+    Ok(worked)
+}
+
+/// The norm of the hours of the accounting period without the days of the absences.
+fn period_norm(
+    env: &Env<'_>,
+    emp: &Employee,
+    tl: &Timeline,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<Decimal> {
+    use crate::hr::{NormBasis, days};
+    let sch = env.schedules(&emp.id)?;
+    let absences = env.absences(&emp.id)?;
+    let s = sch.of(emp, tl, to);
+    let absent = |d: NaiveDate| absences.of(&emp.id).any(|a| a.from <= d && d <= a.to);
+    Ok(match s.norm_basis {
+        NormBasis::Calendar40 => {
+            // Takes the five-day week of normal working time (ч. 1 ст. 50 КЗпП, the norm
+            // `hr.week_hours_normal` at the start of the period), scaled by
+            // `weekly / its week`: the norm of the period (`Schedules::calendar40_hours`) less
+            // the days of the absences.
+            let day = sch
+                .calendar40_day_hours(Hours::new(s.weekly_hours.value()), from)?
+                .value();
+            let absent_hours: Decimal = days(from, to)
+                .filter(|d| env.cal.is_working_day(*d) && absent(*d))
+                .map(|_| day)
+                .sum();
+            sch.calendar40_hours(&env.cal, s.weekly_hours.value(), from, to)? - absent_hours
+        }
+        NormBasis::Schedule => days(from, to)
+            .filter(|d| !absent(*d))
+            .map(|d| sch.day(&env.cal, emp, tl, d).hours.value())
+            .sum(),
+    })
+}
+
+/// The hourly rate of a salary under summarized accounting.
+fn summarized_rate_t(
+    c: &mut Calc,
+    env: &Env<'_>,
+    emp: &Employee,
+    tl: &Timeline,
+    tariff_v: &Val,
+    months: &[Period],
+    p: Period,
+) -> Result<Val> {
+    let sch = env.schedules(&emp.id)?;
+    // The rate is the salary / the average monthly norm of the whole accounting period of
+    // the schedule, unrounded, also for an employee hired within it (their overtime counts
+    // from their own norm above). `LAST` takes the norm of the last month instead, a choice
+    // of the enterprise (policy `hr.summarizedRateMonth`).
+    let n = crate::hr::summarized_rate_norm_t(c, env.ctx, &env.org, months, p, |m| {
+        sch.month_hours(&env.cal, emp, tl, m, m.last_day())
+            .map(Hours::new)
+    })?;
+    let span = format!(
+        "період {}–{}",
+        fmt_date(months[0].first_day()),
+        fmt_date(p.last_day())
+    );
+    hourly_of_salary_t(c, tariff_v, &n, &emp.name, &span)
 }
 
 /// `v`, or 0 % when `v` is negative (a node only when it changes the value).
@@ -738,7 +825,8 @@ impl DocumentType for ExtraWorkType {
                 .value();
             let year_from =
                 // saturate: calendar arithmetic on a date the program accepts
-                // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
+                // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never
+                // taken
                 NaiveDate::from_ymd_opt(chrono::Datelike::year(date), 1, 1).unwrap_or(*date);
             let mut all = posted_rows(
                 ctx,
@@ -796,17 +884,17 @@ impl DocumentType for ExtraWorkType {
     }
 }
 
-/// Invariants of work beyond the schedule (`engine::typed::DocInvariants`): at least one row; the
-/// hours of a day and of a night (ст. 54 КЗпП); a day off by the production calendar; an employee
-/// of the organization, employed on the date. The rows are read as a draft: a malformed kind reads
-/// as blank, while a malformed employee, date or hours is reported as that field's error and stops
-/// the document's own checks.
+/// Invariants of work beyond the schedule (`module_sdk_ledger::typed::DocInvariants`): at least one
+/// row; the hours of a day and of a night (ст. 54 КЗпП); a day off by the production calendar; an
+/// employee of the organization, employed on the date. The rows are read as a draft: a malformed
+/// kind reads as blank, while a malformed employee, date or hours is reported as that field's error
+/// and stops the document's own checks.
 impl DocInvariants for ExtraWork {
     type Reading = DocDraft<ExtraWork>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ExtraWorkLine::F;

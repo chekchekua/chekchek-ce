@@ -13,17 +13,18 @@
 //! proportion to their shares (Закон № 2275-VIII ст. 26 ч. 1), so money above the accrued amount is
 //! not a dividend (it would leave a debit balance of 671 with the participant).
 
-use engine::kinds::{Counterparty, Tax};
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::{Counterparty, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 /// The account of accrued dividends (Інструкція № 291).
-pub const DIVIDENDS_ACCOUNT: &str = engine::acc::DIVIDENDS_PAYABLE.code();
+pub const DIVIDENDS_ACCOUNT: &str = module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code();
 
 /// The dividends left to pay to `participant` at `at`: the credit balance of 671 by the
 /// participant (0 when there is none).
 pub fn due(
-    reads: &dyn engine::BoundedReads,
+    reads: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     participant: Ref<Counterparty>,
     at: MomentBound,
@@ -36,7 +37,7 @@ pub fn due(
 /// The error of a payment of `amount` to `participant` when `due` is left to pay: no balance at
 /// all, or less than the amount.
 pub fn excess_message(
-    reads: &dyn engine::BoundedReads,
+    reads: &dyn module_sdk_ledger::BoundedReads,
     participant: Ref<Counterparty>,
     amount: Amount,
     due: Amount,
@@ -65,12 +66,13 @@ pub fn excess_message(
 /// core). Computed on the date of the new payment, it would miss a payment dated after it and offer
 /// a participant who is already paid.
 pub fn first_due(
-    reads: &dyn engine::BoundedReads,
+    reads: &dyn module_sdk_ledger::BoundedReads,
     decision: &Document,
-    taken: &engine::typed::Taken,
-) -> Result<engine::typed::Remainder<Option<(Id, Amount)>>> {
-    let participant =
-        |sub: &Option<String>| engine::stored_id(sub.as_deref(), "аналітика «Учасник» проводки");
+    taken: &module_sdk_ledger::typed::Taken,
+) -> Result<module_sdk_ledger::typed::Remainder<Option<(Id, Amount)>>> {
+    let participant = |sub: &Option<String>| {
+        module_sdk_ledger::stored_id(sub.as_deref(), "аналітика «Учасник» проводки")
+    };
     let entries = reads.recorder_entries(&decision.id)?;
     let mut order: Vec<Id> = Vec::new();
     let mut left: std::collections::HashMap<Id, Amount> = std::collections::HashMap::new();
@@ -112,7 +114,7 @@ pub fn first_due(
 /// (`bank_payment::tax_payee::tax_period`). Dividends of a legal entity, from which nothing is
 /// withheld, do not count.
 pub fn paid_with_tax_withheld(
-    reads: &dyn engine::BoundedReads,
+    reads: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     tax: Ref<Tax>,
@@ -124,8 +126,10 @@ pub fn paid_with_tax_withheld(
         .iter()
         .filter(|e| e.entry.dr.starts_with(DIVIDENDS_ACCOUNT))
         .filter(|e| {
-            e.entry.cr.starts_with(engine::acc::CASH.code())
-                || e.entry.cr.starts_with(engine::acc::BANK_ACCOUNTS.code())
+            e.entry.cr.starts_with(module_sdk_ledger::acc::CASH.code())
+                || e.entry
+                    .cr
+                    .starts_with(module_sdk_ledger::acc::BANK_ACCOUNTS.code())
         })
         .filter_map(|e| e.entry.dr_sub[0].as_deref())
         .collect();
@@ -142,7 +146,9 @@ pub fn paid_with_tax_withheld(
         )?;
         if withheld.iter().any(|e| {
             e.entry.dr.starts_with(DIVIDENDS_ACCOUNT)
-                && e.entry.cr.starts_with(engine::acc::TAX_SETTLEMENTS.code())
+                && e.entry
+                    .cr
+                    .starts_with(module_sdk_ledger::acc::TAX_SETTLEMENTS.code())
                 && e.entry.cr_sub[0].as_deref() == Some(tax.as_str())
                 && e.entry.dr_sub[0].as_deref() == Some(p)
         }) {

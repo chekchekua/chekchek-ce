@@ -2,16 +2,16 @@
   "method": "catalog.markDeleted",
   "examples": [
     {
-      "name": "Олег позначає інспекцію на вилучення",
-      "description": "Сценарій «Перша зміна вбудованого елемента довідника — спершу версія «Початковий стан»», крок 4 «Олег позначає інспекцію на вилучення»",
+      "name": "«Основного складу» більше немає",
+      "description": "Сценарій «Новий документ товарів не підставляє складом бак автомобіля, талони чи паливну картку», крок 10 ««Основного складу» більше немає»",
       "params": [
         {
           "name": "type",
-          "value": "tax_office"
+          "value": "warehouse"
         },
         {
           "name": "id",
-          "value": "$office"
+          "value": "$wh"
         },
         {
           "name": "mark",
@@ -21,32 +21,29 @@
       "result": {
         "name": "result",
         "value": {
-          "id": "$office",
-          "type": "tax_office",
-          "code": "1036",
-          "name": "ГОЛОВНЕ УПРАВЛІННЯ ДПС У КИЇВСЬКІЙ ОБЛАСТІ",
+          "id": "$wh",
+          "type": "warehouse",
+          "code": "00004",
+          "name": "Основний склад",
           "parent": null,
           "parent$": null,
           "isGroup": false,
           "org": null,
           "deletionMark": true,
           "data": {
-            "cReg": 10,
-            "cRaj": 36,
-            "tSti": 1,
-            "regionName": "КИЇВСЬКА",
-            "districtName": "КИЇВСЬКА ОБЛАСТЬ"
+            "kind": "WHOLESALE",
+            "kind$": "Оптовий"
           },
-          "createdAt": "2026-03-31T10:00:00Z",
-          "updatedAt": "2026-03-31T10:00:00Z",
+          "createdAt": "2026-12-26T10:00:00Z",
+          "updatedAt": "2026-12-26T10:00:00Z",
           "version": 2,
           "createdBy": {
             "id": "$user:Система",
             "name": "Система"
           },
           "updatedBy": {
-            "id": "$oleg",
-            "name": "Олег Петренко"
+            "id": "$user:Система",
+            "name": "Система"
           },
           "availableActions": [
             {
@@ -62,12 +59,16 @@
               "enabled": true
             }
           ],
-          "fieldStates": {}
+          "fieldStates": {
+            "vehicle": {
+              "visible": false
+            }
+          }
         }
       },
       "x-source": {
-        "case": "audit/catalog-initial-version",
-        "step": 4,
+        "case": "trade/new-document-warehouse-not-fuel-place",
+        "step": 10,
         "implicit": false
       }
     }

@@ -3,27 +3,29 @@
 //! the land payment (ст. 274, 277 ПКУ) and the property tax (пп. 266.5.1 ПКУ).
 
 use chrono::NaiveDate;
-use engine::catalog::Phase;
-use engine::core_catalogs::TaxOfficeCatalog;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldSet, Ref};
-use kernel::{Katottg, Percent};
+use module_sdk_ledger::catalog::Phase;
+use module_sdk_ledger::core_catalogs::TaxOfficeCatalog;
+use module_sdk_ledger::kernel::{Katottg, Percent};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldSet, Ref,
+};
 
 use super::common::{CardTable, KATOTTG_PATTERN, typed_text};
-use super::land_plot::RightKind;
+use super::land_plot::{AGRICULTURAL_SECTION, LandUse, RightKind};
 use crate::domain::codes::{digits, purpose_ok};
 use crate::model::norms::{self, Key};
 use crate::rules::notices::LocaltaxNotice;
-use engine::norms::keys::NotInForce;
+use module_sdk_ledger::norms::keys::NotInForce;
 
 pub const COMMUNITY: &str = "localtax.territorial_community";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Територіальна громада».
     pub TerritorialCommunity = COMMUNITY
 );
-engine::typed_catalog!(TerritorialCommunity => CommunityData);
+module_sdk_ledger::typed_catalog!(TerritorialCommunity => CommunityData);
 
 /// The card of a community (`territorial_community.data`).
 #[derive(CatalogFields, Debug, Clone, PartialEq)]
@@ -50,7 +52,8 @@ pub struct CommunityData {
     // ЄДРПОУ, постанова КМУ № 118 (unverified)).
     //
     // The code and the IBAN stay text and go into the payment instruction as the accountant typed
-    // them (`kernel::Edrpou` / `Iban` would normalize them; the platform does not).
+    // them (`module_sdk_ledger::kernel::Edrpou` / `Iban` would normalize them; the platform does
+    // not).
     #[field(
         label = "Код отримувача (ЄДРПОУ)",
         semantic(FieldSemantic::Edrpou),
@@ -74,6 +77,11 @@ pub struct LandRateRow {
     pub purpose: String,
     #[field(label = "Вид права", hint = "Порожньо — для всіх видів права")]
     pub right_kind: Option<RightKind>,
+    #[field(
+        label = "Вид угідь",
+        hint = "Порожньо — для всіх земель цього призначення: для розділу 01 — у межах 0,3–1 % НГО. Вищу ставку для господарських дворів, шляхів і лісосмуг розділу 01 внесіть рядком «Інші землі»"
+    )]
+    pub land_use: Option<LandUse>,
     #[field(label = "НГО проведено", default_value(json!(true)))]
     pub with_ngo: Option<bool>,
     #[field(label = "Ставка, % НГО", ctor = decimal)]
@@ -124,7 +132,7 @@ impl CatalogType for CommunityCatalog {
     /// limit, because the Code set the rates then ([`norms::LAND_RATE_BEFORE_2015`]).
     fn check(
         &self,
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         item: &CatalogItem,
         phase: Phase,
         out: &mut CardChecks,
@@ -163,8 +171,8 @@ impl CatalogType for CommunityCatalog {
 }
 
 /// Invariants of the «Територіальна громада» card, checked on its structure
-/// (`engine::typed::CatalogInvariants`): the КАТОТТГ code, and the council's rates within the legal
-/// limits. `catalog.save` runs them with the generic checks (1001, `data.<поле>`).
+/// (`module_sdk_ledger::typed::CatalogInvariants`): the КАТОТТГ code, and the council's rates
+/// within the legal limits. `catalog.save` runs them with the generic checks (1001, `data.<поле>`).
 impl CatalogInvariants for TerritorialCommunity {
     type Reading = CardDraft<TerritorialCommunity>;
 
@@ -257,7 +265,7 @@ impl CatalogInvariants for TerritorialCommunity {
 /// council's limit is not in force on that date: before 01.01.2015 the Code set the rates itself
 /// ([`norms::LAND_RATE_BEFORE_2015`]), so the rate is not checked.
 fn land_rate_limits(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     purpose: &str,
     row: &<LandRateRow as FieldSet>::Draft,
     from: NaiveDate,
@@ -267,8 +275,8 @@ fn land_rate_limits(
     let section = purpose.get(..2).unwrap_or_default();
     let permanent = row.right_kind == Some(RightKind::PermanentUse);
     let lim = |limit: Key<Percent, NotInForce>| limit.on(ctx, from);
-    // КВЦПЗ: section 01 is agricultural land, 09 forestry land (постанова КМУ № 821) (unverified:
-    // угіддя within section 01).
+    // КВЦПЗ: section 01 is agricultural land, 09 forestry land (постанова КМУ № 821). The limits of
+    // «сільськогосподарські угіддя» do not bind the rest of section 01 ([`LandUse`]).
     Ok(if section == "09" {
         // The limit for forest lands is in force from 01.01.2019 (Закон № 2628-VIII); before, the
         // general limit of the article applies: п. 274.1 with the НГО, п. 277.1 without.
@@ -278,7 +286,7 @@ fn land_rate_limits(
             None => lim(norms::LAND_NO_NGO_MAX)?,
         };
         (Percent::ZERO, max, "п. 274.1, 277.1 ПКУ (лісові землі)")
-    } else if section == "01" {
+    } else if section == AGRICULTURAL_SECTION && row.land_use != Some(LandUse::NotAgricultural) {
         let max = if with_ngo {
             lim(norms::LAND_AGRI_MAX)?
         } else {

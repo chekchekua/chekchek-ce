@@ -23,6 +23,12 @@ import '../shell_keys.dart';
 import '../shell_slots.dart';
 import '../../../core/ui/actions/page_back_keys/back_layers.dart';
 
+part 'dock_focus.dart';
+part 'dock_layer.dart';
+part 'dock_over_dialog.dart';
+part 'dock_store.dart';
+part 'dock_width.dart';
+
 /// The body of the shell: [child] (the side menu, the top bar and the page)
 /// and, at its right edge, the open dock of a module ([ShellDock], slot
 /// `shell.dock`) over the full window height. The shell builds it only when a
@@ -508,229 +514,12 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
   ShellDock? _dockOf(String? id) =>
       id == null ? null : widget.docks.where((d) => d.id == id).firstOrNull;
 
-  String _key(String id) => UiPrefKeys.split(ShellDockArea.prefId(id));
-
-  /// How the dock [d] opens by itself now; `null` if it does not.
-  DockStart? _startOf(ShellDock d) => switch (d.start) {
-    final start? => ref.read(start),
-    null => null,
-  };
-
-  /// Restores the docks as the database (or, before it, the browser cache)
-  /// keeps them: the first one saved as open is opened; without one, the first
-  /// that opens by itself ([ShellDock.start]) and was not closed in this
-  /// browser.
-  void _restore() {
-    final prefs = ref.read(layoutPrefsProvider.notifier);
-    final store = ref.read(keyValueStoreProvider);
-    final server = ref.read(serverUrlProvider).toString();
-    String? open;
-    String? itself;
-    for (final d in widget.docks) {
-      final start = _startOf(d);
-      final stored = SplitPrefs.fromJson(
-        start == null
-            ? prefs.get(_key(d.id))
-            : _decoded(store.getString(ShellDockArea.browserKey(d.id, server))),
-      );
-      if (stored != null) _fractions[d.id] = stored.fraction;
-      if (start == null) {
-        if (stored != null && !stored.collapsed) open ??= d.id;
-        continue;
-      }
-      if (itself != null || !start.ready || (stored?.collapsed ?? false)) {
-        continue;
-      }
-      // If this browser has it saved as open, it opens wherever there is room
-      // beside the page; if nothing is saved, it follows the module, and never
-      // opens on a phone or a tablet.
-      if (stored == null && InputMode.initial == InputMode.touch) continue;
-      itself = d.id;
-      _itselfFrom = stored == null ? start.opensFrom : 0;
-    }
-    _open = open ?? itself;
-    _byItself = open == null && itself != null;
-  }
-
-  static Object? _decoded(String? raw) {
-    if (raw == null) return null;
-    try {
-      return jsonDecode(raw);
-    } on FormatException {
-      return null;
-    }
-  }
-
-  /// Whether the dock [_byItself] has no room in a window [window] wide.
-  bool _lacksRoom(double window, bool overlay) =>
-      overlay || window < _itselfFrom;
-
-  /// The module reports more about a self-opening dock (its service has
-  /// responded): the dock comes in, as by its key but without focus, unless a
-  /// panel is open or the user has already opened or closed one.
-  void _onStart(DockStart? _, DockStart? _) {
-    if (_touched || _open != null) return;
-    _restore();
-    if (_open == null) return;
-    final window = MediaQuery.sizeOf(context).width;
-    setState(() => _noRoom = _lacksRoom(window, _overlay));
-    if (_noRoom) {
-      _motion.value = 1;
-    } else {
-      _moveIn();
-    }
-  }
-
-  /// Saves the dock [id]. The share of a dock opened for the first time
-  /// ([ShellDockArea.initialWidth] of this area) is saved with it, so that the
-  /// panel keeps that share when the window changes, as after a reload.
-  ///
-  /// Written only when it differs from the saved value (pressing the key again
-  /// at the width limit writes nothing).
-  void _saveNow(String id) {
-    if (_pendingSave == id) {
-      _saveTimer?.cancel();
-      _saveTimer = null;
-      _pendingSave = null;
-    }
-    final fraction = _fractions[id] = fractionOf(id);
-    final value = SplitPrefs(
-      fraction: fraction,
-      collapsed: _open != id,
-    ).toJson();
-    _keeper()(id, value);
-  }
-
-  /// Saves the state of a dock if it differs from the saved one: in `ui.prefs`,
-  /// or, for a self-opening dock ([ShellDock.start]), in browser storage. The
-  /// returned function outlives the shell ([dispose]).
-  void Function(String id, Map<String, Object?> value) _keeper() {
-    final prefs = ref.read(layoutPrefsProvider.notifier);
-    final store = ref.read(keyValueStoreProvider);
-    final server = ref.read(serverUrlProvider).toString();
-    final inBrowser = {
-      for (final d in widget.docks)
-        if (_startOf(d) != null) d.id,
-    };
-    return (id, value) {
-      final text = jsonEncode(value);
-      if (inBrowser.contains(id)) {
-        final key = ShellDockArea.browserKey(id, server);
-        if (store.getString(key) != text) unawaited(store.setString(key, text));
-        return;
-      }
-      if (jsonEncode(prefs.get(_key(id))) != text) prefs.set(_key(id), value);
-    };
-  }
-
-  /// A width changed by the keys or the mouse: written once it has been
-  /// still for [ShellDockArea.saveDelay] (a key held down repeats).
-  void _saveLater(String id) {
-    _pendingSave = id;
-    _saveTimer?.cancel();
-    _saveTimer = Timer(ShellDockArea.saveDelay, () {
-      _saveTimer = null;
-      final pending = _pendingSave;
-      _pendingSave = null;
-      if (pending != null && mounted) _saveNow(pending);
-    });
-  }
-
   Timer? _saveTimer;
   String? _pendingSave;
 
   /// The [_keeper] from the last build; a width still waiting out its save
   /// delay when the shell is disposed is written with it.
   void Function(String id, Map<String, Object?> value)? _keep;
-
-  /// A value restored from the database after startup (the shell applies
-  /// `ui.prefs.get`) opens, closes or resizes the docks, unless the user
-  /// already has.
-  void _onPrefs(Map<String, Object?>? before, Map<String, Object?> next) {
-    if (_touched) return;
-    final changed = widget.docks.any(
-      (d) =>
-          _startOf(d) == null &&
-          jsonEncode(before?[_key(d.id)]) != jsonEncode(next[_key(d.id)]),
-    );
-    if (!changed) return;
-    setState(() {
-      _restore();
-      _leaving = null;
-    });
-    _motion.value = _open == null ? 0 : 1;
-  }
-
-  /// Whether [node] is still on screen, that is, its element is mounted (a node
-  /// that its owner keeps after its page is gone holds a dead context).
-  static bool _mounted(FocusNode node) {
-    final context = node.context;
-    return context is Element && context.mounted;
-  }
-
-  /// [node] is inside this shell (not in a dialog over it).
-  bool _inShell(FocusNode node) =>
-      node.context?.findAncestorStateOfType<ShellDockAreaState>() == this;
-
-  /// Whether the node is in the panel, or is the one that holds the keyboard
-  /// while the panel is built.
-  bool _inPanel(FocusNode node) =>
-      node == _catcher || node == _scope || node.ancestors.contains(_scope);
-
-  /// Whether the node belongs to the page that the shell shows (not the top
-  /// bar, the menu or a dialog): the focus goes back to it from the panel.
-  bool _inPage(FocusNode node) {
-    final pages = _pageNavigator()?.focusNode;
-    return pages != null && (node == pages || node.ancestors.contains(pages));
-  }
-
-  void _onFocus() {
-    final focus = FocusManager.instance.primaryFocus;
-    if (focus == null) return;
-    if (_inPanel(focus)) {
-      // The user is working in it, so from now on it is a panel they opened.
-      if (_byItself) {
-        _byItself = false;
-        _touched = true;
-        _shownOnce = true;
-      }
-      // Left by a click: the editor has already handled the loss of focus, so
-      // the way back is the one it offers now.
-      final last = _lastPage;
-      if (_comeBack == null && last != null) {
-        if (_mounted(last)) {
-          _comeBack = EditorPause.pause(last);
-        } else {
-          // The page it was on is gone (another address, a screen opened
-          // over it and closed): there is no way back to it.
-          _lastPage = null;
-        }
-      }
-      return;
-    }
-    // While the catcher holds the keyboard, focus that the program moves into
-    // the page does not show where the user is working ([_onCatcherFocus]).
-    if (!_holding && _inPage(focus)) {
-      _lastPage = focus;
-      final paused = _comeBack;
-      _comeBack = null;
-      // The user went to the page on their own, not through the panel.
-      paused?.giveUp?.call();
-    }
-  }
-
-  void _onPointer(PointerEvent event) {
-    if (event is PointerDownEvent) _personActed = true;
-  }
-
-  /// The page editor that the keyboard is leaving for the panel steps aside and
-  /// records how to come back ([EditorPause]).
-  void _rememberReturn() {
-    final focus = FocusManager.instance.primaryFocus;
-    if (focus == null || _inPanel(focus) || !_inPage(focus)) return;
-    _lastPage = focus;
-    _comeBack = EditorPause.pause(focus);
-  }
 
   /// Opens the dock [id] and focuses it, closing the one that was open. The
   /// panel gets the keyboard immediately ([_catchTyping]).
@@ -858,173 +647,6 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     }
   }
 
-  /// Shows the panel [dock] over the open dialogs, as a separate dialog at the
-  /// right edge ([ShellDockArea], «Over a dialog»).
-  ///
-  /// As when opened from the page, the panel gets the keyboard immediately (the
-  /// [_catcher] holds what is typed until the panel's holder and then its field
-  /// take it), and the dialog field that the keyboard left steps aside
-  /// ([EditorPause]) and comes back with its text, caret and selection when the
-  /// panel closes.
-  Future<void> _openOverDialog(ShellDock dock) async {
-    if (_closeOverDialog != null) return;
-    // The panel went away a moment ago and what was typed since waits: it
-    // is the dialog's, not the new panel's.
-    _settleLeaving?.call();
-    final focus = FocusManager.instance.primaryFocus;
-    final back = focus == null || _inShell(focus)
-        ? null
-        : EditorPause.pause(focus);
-    final kept = EditorPause.editableOf(focus)?.textEditingValue;
-    // What the page scope under the dialogs had focused (the field the dialog
-    // was opened from): when the dialog closes, it gives the keyboard back to
-    // that, not to the [_catcher] that held it for the panel.
-    final under = _catcher.enclosingScope?.focusedChild;
-    _typed.clear();
-    _overCatching = true;
-    _catcher.requestFocus();
-    ModalRoute<Object?>? panelRoute;
-    VoidCallback? closeThis;
-    // Whether the panel is up, so that the dock key closes it. A build of the
-    // route on its way out (it rebuilds while it leaves) must not set the
-    // closer again, or the next press of the dock key would open nothing.
-    var up = true;
-    var closed = false;
-
-    // Once the panel's route is gone, the dialog field has its caret back, and
-    // what was typed meanwhile goes into it.
-    var settledOnce = false;
-    void settled() {
-      if (!mounted || settledOnce) return;
-      settledOnce = true;
-      _settleLeaving = null;
-      _overLeaving = false;
-      _forgetCatcher(under);
-      _applyLeaving();
-      _leaveField = null;
-      _leaveKept = null;
-      _leaveRebase = false;
-    }
-
-    void comeBack() {
-      if (closed) return;
-      closed = true;
-      _overCatching = false;
-      _typed.clear();
-      _backTyped.clear();
-      _leaveField = focus;
-      _leaveKept = kept;
-      _leaveRebase = false;
-      _overLeaving = true;
-      _settleLeaving = settled;
-      back?.comeBack();
-      final motion = panelRoute?.animation;
-      void after() => WidgetsBinding.instance
-        ..addPostFrameCallback((_) => scheduleMicrotask(settled))
-        ..scheduleFrame();
-      if (motion == null || motion.isDismissed) {
-        after();
-        return;
-      }
-      void gone(AnimationStatus status) {
-        if (status != AnimationStatus.dismissed) return;
-        motion.removeStatusListener(gone);
-        after();
-      }
-
-      motion.addStatusListener(gone);
-    }
-
-    BackLayer? routeLayer;
-    try {
-      // The route of the panel is a layer in a browser (`showAppDialog`):
-      // the layers of its content are inside that one.
-      final before = BackLayers.last;
-      final shown = showAppDialog<void>(
-        context,
-        motion: (
-          open: DsMotion.of(context, DsDuration.dockOpen),
-          close: DsMotion.of(context, DsDuration.dockClose),
-        ),
-        builder: (dialog) {
-          panelRoute = ModalRoute.of(dialog);
-          // Only the panel itself: a dialog that it opened over it closes
-          // first.
-          void close() {
-            if (!dialog.mounted) return;
-            if (ModalRoute.of(dialog)?.isCurrent ?? false) {
-              // The next key of the dock opens the panel again, even before
-              // this one has gone.
-              up = false;
-              if (identical(_closeOverDialog, close)) _closeOverDialog = null;
-              Navigator.of(dialog).pop();
-              // Right away, not after the panel is gone: the next key belongs
-              // to the dialog.
-              comeBack();
-            }
-          }
-
-          closeThis = close;
-          if (up) _closeOverDialog = close;
-          return _DockOverDialog(
-            dock: dock,
-            onClose: close,
-            onKey: _onOverKey,
-            onHeld: () => _overCatching = false,
-            giveTyped: _giveTyped,
-          );
-        },
-      );
-      final layer = BackLayers.last;
-      if (!identical(layer, before)) {
-        routeLayer = _overDialogLayer = layer;
-        _syncInner();
-      }
-      await shown;
-    } finally {
-      if (routeLayer != null && identical(_overDialogLayer, routeLayer)) {
-        _overDialogLayer = null;
-        _syncInner();
-      }
-      // Not the closing of a panel opened again meanwhile.
-      up = false;
-      if (identical(_closeOverDialog, closeThis)) _closeOverDialog = null;
-      // Closed by Esc, «назад» or the scrim.
-      comeBack();
-    }
-  }
-
-  /// After holding the keyboard for a panel over a dialog, the [_catcher] is
-  /// now the last focus of the page scope. This puts [under], the node that the
-  /// scope had before, back in its place without moving the keyboard (a focus
-  /// request marks the scopes immediately, and only the last request moves the
-  /// keyboard), so that the dialog under it, on closing, gives the keyboard
-  /// back to the field it was opened from.
-  void _forgetCatcher(FocusNode? under) {
-    final scope = _catcher.enclosingScope;
-    final now = FocusManager.instance.primaryFocus;
-    if (scope == null ||
-        now == null ||
-        _catcher.hasFocus ||
-        !identical(scope.focusedChild, _catcher) ||
-        under == null ||
-        identical(under, _catcher) ||
-        under.context == null ||
-        !under.canRequestFocus) {
-      return;
-    }
-    under.requestFocus();
-    now.requestFocus();
-  }
-
-  /// A key that the holder of a panel over a dialog receives: a character goes
-  /// into [_typed]; other keys are not the panel's yet.
-  KeyEventResult _onOverKey(FocusNode node, KeyEvent event) =>
-      _collect(event) ? KeyEventResult.handled : KeyEventResult.ignored;
-
-  /// [event] typed a character or took one back: [_typed] has it.
-  bool _collect(KeyEvent event) => _collectInto(_typed, event);
-
   /// The keys that only modify another: they leave the edits kept.
   static final _modifiers = {
     LogicalKeyboardKey.shiftLeft,
@@ -1046,164 +668,6 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     LogicalKeyboardKey.home: TextEdit.home,
     LogicalKeyboardKey.end: TextEdit.end,
   };
-
-  /// [event] typed a character or is a key of editing ([_editKeys]): kept
-  /// in [_backTyped] while a panel over a dialog is going away.
-  bool _collectBack(KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
-    final keys = HardwareKeyboard.instance;
-    final plain =
-        !keys.isControlPressed && !keys.isAltPressed && !keys.isMetaPressed;
-    if (!plain) return false;
-    final edit = _editKeys[event.logicalKey];
-    final ch = event.character;
-    final typed =
-        edit == null &&
-        ch != null &&
-        ch.isNotEmpty &&
-        ch.codeUnitAt(0) >= 0x20 &&
-        ch.codeUnitAt(0) != 0x7f;
-    if (!typed && (edit == null || keys.isShiftPressed)) return false;
-    if (_leaveRebase) {
-      // After a key the edits do not know: from the field as it left it.
-      _leaveRebase = false;
-      _leaveField = FocusManager.instance.primaryFocus;
-      _leaveKept = EditorPause.editableOf(_leaveField)?.textEditingValue;
-    }
-    _backTyped.add(typed ? ch : edit!);
-    return true;
-  }
-
-  /// Applies the edits kept so far to the field ([afterLeaving]); keeping
-  /// continues from the field's resulting state.
-  void _applyLeaving() {
-    final edits = [..._backTyped];
-    _backTyped.clear();
-    final field = FocusManager.instance.primaryFocus;
-    // Nothing was typed since a key that the edits do not handle: leave the
-    // field as it is.
-    if (field == null || (edits.isEmpty && _leaveRebase)) return;
-    final edit = EditorPause.editableOf(field);
-    final kept = _leaveKept;
-    if (edit == null || kept == null) {
-      // No text field to compare with: the characters that were kept and
-      // not taken back go in as they are.
-      final typed = applyTyped('', edits);
-      if (typed.isEmpty) return;
-      _typed
-        ..clear()
-        ..write(typed);
-      _giveTyped(field);
-      return;
-    }
-    // One approach for every key. A browser gives an ordinary field its
-    // characters through a page input that comes back before the panel's route
-    // is gone, so that field took some of them itself, at its caret; the Ctrl+K
-    // search gets its input only afterwards and took none. Neither took editing
-    // keys (the area kept them). So the field becomes the result of applying
-    // all the keys to its state when they began.
-    final now = edit.textEditingValue;
-    final result = afterLeaving(kept: kept, now: now.text, edits: edits);
-    _leaveKept = result ?? now;
-    if (result == null || result == now) return;
-    if (result.text == now.text) {
-      edit.widget.controller.selection = result.selection;
-      return;
-    }
-    edit.userUpdateTextEditingValue(result, SelectionChangedCause.keyboard);
-  }
-
-  /// [event] typed a character or took one back: [into] has it.
-  bool _collectInto(StringBuffer into, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
-    final keys = HardwareKeyboard.instance;
-    final plain =
-        !keys.isControlPressed && !keys.isAltPressed && !keys.isMetaPressed;
-    final ch = event.character;
-    if (plain && ch != null && ch.isNotEmpty && ch.codeUnitAt(0) >= 0x20) {
-      if (ch.codeUnitAt(0) != 0x7f) {
-        into.write(ch);
-        return true;
-      }
-    }
-    if (plain && event.logicalKey == LogicalKeyboardKey.backspace) {
-      final text = into.toString();
-      into
-        ..clear()
-        ..write(text.isEmpty ? '' : text.substring(0, text.length - 1));
-      return true;
-    }
-    return false;
-  }
-
-  /// Handles a dock key while a dialog is open. The shell's keys do not reach
-  /// the focus in a dialog, so this keyboard handler takes the key: it opens
-  /// the panel over the dialog and, when pressed in a panel over a dialog,
-  /// closes it. As in the shell, a field that hides what is typed keeps the
-  /// key; the same goes for a dock already on screen (under the dialog).
-  bool _onKeyOverDialog(KeyEvent event) {
-    if (!mounted) return false;
-    // A panel over a dialog is going away: its characters are kept for the
-    // field of the dialog.
-    if (_overLeaving) {
-      if (_collectBack(event)) return true;
-      // A key that the edits do not handle (Tab, Enter, F-keys, with Ctrl or
-      // Alt, Shift with an arrow): apply what was kept now, let the key then do
-      // what it does in the field, and keep on from there, so that the
-      // characters after it are kept too.
-      if (event is KeyDownEvent && !_modifiers.contains(event.logicalKey)) {
-        _applyLeaving();
-        _leaveRebase = true;
-      }
-    }
-    if (event is! KeyDownEvent || DialogHost.openCount.value == 0) {
-      return false;
-    }
-    final keys = HardwareKeyboard.instance;
-    final dock = widget.docks
-        .where((d) => d.activator.accepts(event, keys))
-        .firstOrNull;
-    if (dock == null) return _onDockKeyOverDialog(event);
-    final focus = FocusManager.instance.primaryFocus;
-    // The focus is in the shell: the shell's own keys handle it.
-    if (focus?.context?.findAncestorStateOfType<ShellDockAreaState>() == this) {
-      return false;
-    }
-    if (_closeOverDialog case final close?) {
-      close();
-      return true;
-    }
-    if (EditorPause.hidesInput(focus) || dialogOfPanel) return false;
-    unawaited(_openOverDialog(dock));
-    return true;
-  }
-
-  /// Handles a dock action key ([DockKey]) while a dialog is open: the panel
-  /// opens over the dialog, as with the dock key, and the action runs. In a
-  /// panel over a dialog (or in a question of the panel) the key belongs to its
-  /// content; a field that hides what is typed keeps it.
-  bool _onDockKeyOverDialog(KeyEvent event) {
-    for (final dock in widget.docks) {
-      for (final key in dock.keys) {
-        if (!ShellKeys.acceptsByPlace(key.activator, event)) continue;
-        final focus = FocusManager.instance.primaryFocus;
-        // The focus is in the shell: the shell's own keys handle it.
-        if (focus?.context?.findAncestorStateOfType<ShellDockAreaState>() ==
-            this) {
-          return false;
-        }
-        if (_closeOverDialog != null ||
-            dialogOfPanel ||
-            EditorPause.hidesInput(focus)) {
-          return false;
-        }
-        unawaited(_openOverDialog(dock));
-        key.run(ref);
-        return true;
-      }
-    }
-    return false;
-  }
 
   /// Handles an action key ([DockKey]) of the dock [id] pressed in the shell:
   /// the panel opens as with its key (or, if already open, takes the keyboard,
@@ -1227,17 +691,6 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     key.run(ref);
   }
 
-  /// Gives the keyboard to the panel in its key handler, before the panel is
-  /// built: the [_catcher] takes it immediately and keeps what is typed
-  /// ([_typed]) until the first focus of the panel gets it.
-  void _catchTyping() {
-    _typed.clear();
-    _holding = true;
-    _personActed = false;
-    _reclaims = 0;
-    _catcher.requestFocus();
-  }
-
   /// Returns what was typed for the panel and not given to a text field.
   String takeTyped() {
     final text = _typed.toString();
@@ -1245,16 +698,77 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     return text;
   }
 
-  KeyEventResult _onCaughtKey(FocusNode node, KeyEvent event) {
-    if (_collect(event)) return KeyEventResult.handled;
-    // The keyboard is held for a panel over a dialog: no key is for the shell's
-    // own panel.
-    if (_overCatching) return KeyEventResult.ignored;
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      // Any other key is the user's own (Esc, Tab, a key of a page).
-      _personActed = true;
+  NavigatorState? _navigator;
+
+  /// The «назад» layer of a panel over the page ([BackLayers]). A press of
+  /// «назад» (the system one in a build with its own window, or the browser's
+  /// over the history entry that the layers keep) closes it as one of the
+  /// layers over the page, by the order they opened: a dialog over the panel
+  /// goes first, the «☰» drawer under it after. The panel keeps no separate
+  /// browser history entry: [PageBackKeys] keeps one for all the layers. `null`
+  /// if the panel is beside the page or closed.
+  BackLayer? _layer;
+
+  /// The layer of the panel over a dialog, while it is open: that panel's
+  /// route, which is a layer in a browser at any width (`showAppDialog`). The
+  /// layers of its content ([ShellDockArea.openLayer]) are inside it.
+  BackLayer? _overDialogLayer;
+
+  /// The layers the content of the panel laid over itself
+  /// ([ShellDockArea.openLayer]), in the order they opened.
+  final _inner = <DockLayer>[];
+
+  GoRouter? _router;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final router = GoRouter.maybeOf(context);
+    if (router == _router) return;
+    _router?.routeInformationProvider.removeListener(_onRoute);
+    _router = router?..routeInformationProvider.addListener(_onRoute);
+  }
+
+  // The listeners stay in the class: two tear-offs of a method of an extension
+  // are not equal, so `removeListener` would not find the one that was added.
+
+  void _onFocus() {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null) return;
+    if (_inPanel(focus)) {
+      // The user is working in it, so from now on it is a panel they opened.
+      if (_byItself) {
+        _byItself = false;
+        _touched = true;
+        _shownOnce = true;
+      }
+      // Left by a click: the editor has already handled the loss of focus, so
+      // the way back is the one it offers now.
+      final last = _lastPage;
+      if (_comeBack == null && last != null) {
+        if (_mounted(last)) {
+          _comeBack = EditorPause.pause(last);
+        } else {
+          // The page it was on is gone (another address, a screen opened
+          // over it and closed): there is no way back to it.
+          _lastPage = null;
+        }
+      }
+      return;
     }
-    return _onKey(node, event);
+    // While the catcher holds the keyboard, focus that the program moves into
+    // the page does not show where the user is working ([_onCatcherFocus]).
+    if (!_holding && _inPage(focus)) {
+      _lastPage = focus;
+      final paused = _comeBack;
+      _comeBack = null;
+      // The user went to the page on their own, not through the panel.
+      paused?.giveUp?.call();
+    }
+  }
+
+  void _onPointer(PointerEvent event) {
+    if (event is PointerDownEvent) _personActed = true;
   }
 
   /// The catcher gave the keyboard away. If it went to the panel, the typed
@@ -1291,315 +805,48 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     _typed.clear();
   }
 
-  void _giveTyped(FocusNode node) {
-    final edit = EditorPause.editableOf(node);
-    if (edit == null || !edit.mounted || _typed.isEmpty) return;
-    final typed = takeTyped();
-    final value = edit.textEditingValue;
-    final selection = value.selection.isValid
-        ? value.selection
-        : TextSelection.collapsed(offset: value.text.length);
-    edit.userUpdateTextEditingValue(
-      TextEditingValue(
-        text: value.text.replaceRange(selection.start, selection.end, typed),
-        selection: TextSelection.collapsed(
-          offset: selection.start + typed.length,
-        ),
-      ),
-      SelectionChangedCause.keyboard,
-    );
-  }
-
-  /// After the panel is built, moves the focus into it, unless its content has
-  /// taken it by itself (`autofocus`, applied after the frame, hence the
-  /// microtask) or the user has moved it elsewhere meanwhile (Esc, a click).
-  void _focusAfterFrame() {
-    // On its way in: once it is in place ([_onMotion]).
-    if (_motion.status == AnimationStatus.forward) {
-      _focusWhenIn = true;
-      return;
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      scheduleMicrotask(() {
-        if (mounted && isShown && _catcher.hasPrimaryFocus) _focusFirst();
-      });
-    });
-  }
-
-  void _focusFirst() {
-    if (_scope.context == null) return;
-    final first = OrderedTraversalPolicy().findFirstFocus(
-      _scope,
-      ignoreCurrentFocus: true,
-    );
-    (first ?? _scope).requestFocus();
-  }
-
-  /// Returns the focus to the screen: the page editor that the keyboard left
-  /// comes back as it was ([EditorPause]: a field with its caret and selection,
-  /// a table part cell, a reference field with its search). Whatever it does,
-  /// the keyboard does not stay in the panel: with no editor to return to, the
-  /// page that the shell shows gets it (its navigator gives it to the node that
-  /// its page had focused).
-  void _returnFocus() {
-    _holding = false;
-    _typed.clear();
-    final back = _comeBack;
-    _comeBack = null;
-    if (back != null) {
-      back.comeBack();
-    } else {
-      _focusPage();
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final focus = FocusManager.instance.primaryFocus;
-      if (mounted && (focus == null || _inPanel(focus))) _focusPage();
-    });
-    WidgetsBinding.instance.scheduleFrame();
-  }
-
-  void _focusPage() {
-    final navigator = _pageNavigator();
-    if (navigator != null) {
-      navigator.focusNode.requestFocus();
-    } else {
-      _scope.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
-    }
-  }
-
-  /// The navigator of the pages inside [ShellDockArea.child].
-  NavigatorState? _pageNavigator() {
-    final known = _navigator;
-    if (known != null && known.mounted) return known;
-    NavigatorState? found;
-    void visit(Element e) {
-      if (found != null) return;
-      if (e is StatefulElement && e.state is NavigatorState) {
-        found = e.state as NavigatorState;
-        return;
+  /// Handles a dock key while a dialog is open. The shell's keys do not reach
+  /// the focus in a dialog, so this keyboard handler takes the key: it opens
+  /// the panel over the dialog and, when pressed in a panel over a dialog,
+  /// closes it. As in the shell, a field that hides what is typed keeps the
+  /// key; the same goes for a dock already on screen (under the dialog).
+  bool _onKeyOverDialog(KeyEvent event) {
+    if (!mounted) return false;
+    // A panel over a dialog is going away: its characters are kept for the
+    // field of the dialog.
+    if (_overLeaving) {
+      if (_collectBack(event)) return true;
+      // A key that the edits do not handle (Tab, Enter, F-keys, with Ctrl or
+      // Alt, Shift with an arrow): apply what was kept now, let the key then do
+      // what it does in the field, and keep on from there, so that the
+      // characters after it are kept too.
+      if (event is KeyDownEvent &&
+          !ShellDockAreaState._modifiers.contains(event.logicalKey)) {
+        _applyLeaving();
+        _leaveRebase = true;
       }
-      e.visitChildElements(visit);
     }
-
-    if (mounted) context.visitChildElements(visit);
-    return _navigator = found;
-  }
-
-  NavigatorState? _navigator;
-
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
+    if (event is! KeyDownEvent || DialogHost.openCount.value == 0) {
+      return false;
     }
     final keys = HardwareKeyboard.instance;
-    if (ShellKeys.dockWider.accepts(event, keys)) {
-      _resizeBy(ShellDockArea.step);
-      return KeyEventResult.handled;
+    final dock = widget.docks
+        .where((d) => d.activator.accepts(event, keys))
+        .firstOrNull;
+    if (dock == null) return _onDockKeyOverDialog(event);
+    final focus = FocusManager.instance.primaryFocus;
+    // The focus is in the shell: the shell's own keys handle it.
+    if (focus?.context?.findAncestorStateOfType<ShellDockAreaState>() == this) {
+      return false;
     }
-    if (ShellKeys.dockNarrower.accepts(event, keys)) {
-      _resizeBy(-ShellDockArea.step);
-      return KeyEventResult.handled;
+    if (_closeOverDialog case final close?) {
+      close();
+      return true;
     }
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (AppCommands.back.accepts(event, keys)) {
-      // The focus returns to the screen; the form under the panel stays.
-      if (_overlay) {
-        close();
-      } else {
-        _returnFocus();
-      }
-      return KeyEventResult.handled;
-    }
-    // «Назад» and «Вперед» of the page are not the panel's.
-    if (AppCommands.backAlt.accepts(event, keys) ||
-        const SingleActivator(
-          LogicalKeyboardKey.arrowRight,
-          alt: true,
-        ).accepts(event, keys)) {
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    if (EditorPause.hidesInput(focus) || dialogOfPanel) return false;
+    unawaited(_openOverDialog(dock));
+    return true;
   }
-
-  /// Changes the share of the open dock beside the page by [delta].
-  void _resizeBy(double delta) {
-    final id = _open;
-    if (id == null || _overlay || _area <= 0) return;
-    final now = _sideWidth(id, _area);
-    final next = _clampWidth(now + delta * _area, _area);
-    // At the limit: nothing changes and nothing is written.
-    if ((next - now).abs() < 0.5) return;
-    setState(() {
-      _touched = true;
-      _fractions[id] = next / _area;
-    });
-    _saveLater(id);
-  }
-
-  double _clampWidth(double width, double area) => width.clamp(
-    ShellDockArea.minWidth,
-    math.max(
-      ShellDockArea.minWidth,
-      area - ShellDockArea.minMain - ShellDockArea.handleWidth,
-    ),
-  );
-
-  /// The width of the dock [id] beside the page, for an area [area] wide.
-  double _sideWidth(String id, double area) =>
-      _clampWidth(fractionOf(id) * area, area);
-
-  void _onDragStart(DragStartDetails d) {
-    final box = context.findRenderObject() as RenderBox?;
-    final id = _open;
-    if (box != null && id != null) {
-      final local = box.globalToLocal(d.globalPosition);
-      final edge =
-          box.size.width -
-          _sideWidth(id, _area) -
-          ShellDockArea.handleWidth / 2;
-      _grab = local.dx - edge;
-    } else {
-      _grab = 0;
-    }
-    setState(() {
-      _touched = true;
-      _dragging = true;
-    });
-    _handleFocus.requestFocus();
-  }
-
-  void _onDragUpdate(DragUpdateDetails d) {
-    final box = context.findRenderObject() as RenderBox?;
-    final id = _open;
-    if (box == null || id == null || _area <= 0) return;
-    final local = box.globalToLocal(d.globalPosition);
-    final width =
-        box.size.width - (local.dx - _grab) - ShellDockArea.handleWidth / 2;
-    setState(() => _fractions[id] = _clampWidth(width, _area) / _area);
-  }
-
-  void _onDragEnd([Object? _]) {
-    setState(() => _dragging = false);
-    if (_open case final id?) _saveLater(id);
-  }
-
-  KeyEventResult _onHandleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-      _resizeBy(ShellDockArea.step);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-      _resizeBy(-ShellDockArea.step);
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  /// The «назад» layer of a panel over the page ([BackLayers]). A press of
-  /// «назад» (the system one in a build with its own window, or the browser's
-  /// over the history entry that the layers keep) closes it as one of the
-  /// layers over the page, by the order they opened: a dialog over the panel
-  /// goes first, the «☰» drawer under it after. The panel keeps no separate
-  /// browser history entry: [PageBackKeys] keeps one for all the layers. `null`
-  /// if the panel is beside the page or closed.
-  BackLayer? _layer;
-
-  /// The layer of the panel over a dialog, while it is open: that panel's
-  /// route, which is a layer in a browser at any width (`showAppDialog`). The
-  /// layers of its content ([ShellDockArea.openLayer]) are inside it.
-  BackLayer? _overDialogLayer;
-
-  /// The layers the content of the panel laid over itself
-  /// ([ShellDockArea.openLayer]), in the order they opened.
-  final _inner = <DockLayer>[];
-
-  /// Opens or closes the panel's layer according to [want] (whether the panel
-  /// is over the page), along with the layers of its content.
-  void _syncLayer(bool want) {
-    final has = _layer?.isOpen ?? false;
-    if (want && !has) {
-      _layer = BackLayers.open(onBack: close);
-    } else if (!want && _layer != null) {
-      // The panel stays beside the page (the window widened): the layers give
-      // back their browser history entry, the router is notified of that
-      // «назад», and the page may take the focus. The panel field gets it back,
-      // along with what is typed meanwhile.
-      final keep = FocusManager.instance.primaryFocus;
-      if (has && isShown && keep != null && _scope.hasFocus) {
-        _holdForPanel(keep);
-      }
-      _layer?.close();
-      _layer = null;
-    }
-    _syncInner();
-  }
-
-  /// The layers of the content are open while the layer they are inside
-  /// is: the panel over the page, or over a dialog.
-  void _syncInner() {
-    for (final inner in [..._inner]) {
-      if (!inner._context.mounted) {
-        inner.close();
-        continue;
-      }
-      final within = inner._overDialog ? _overDialogLayer : _layer;
-      final want = within != null && within.isOpen;
-      final has = inner._layer?.isOpen ?? false;
-      if (want && !has) {
-        inner._layer = BackLayers.open(onBack: inner._back, within: within);
-      } else if (!want && inner._layer != null) {
-        inner._layer?.close();
-        inner._layer = null;
-      }
-    }
-  }
-
-  DockLayer _openLayer(BuildContext context, VoidCallback onBack) {
-    final overDialog =
-        context.findAncestorWidgetOfExactType<_DockOverDialog>() != null;
-    final layer = DockLayer._(this, context, onBack, overDialog);
-    _inner.add(layer);
-    _syncInner();
-    return layer;
-  }
-
-  /// The catcher holds the keyboard while the router is notified of the layers'
-  /// own «назад»; then [field] gets it back ([_releaseHold]).
-  void _holdForPanel(FocusNode field) {
-    _giveBackTo = field;
-    _giveBackValue = EditorPause.editableOf(field)?.textEditingValue;
-    _catchTyping();
-    _giveBackTimer?.cancel();
-    _giveBackTimer = Timer(const Duration(milliseconds: 600), _releaseHold);
-  }
-
-  /// After the router's news and the frames it brings.
-  void _releaseHold() {
-    _giveBackTimer?.cancel();
-    _giveBackTimer = null;
-    final field = _giveBackTo;
-    final kept = _giveBackValue;
-    _giveBackTo = null;
-    _giveBackValue = null;
-    if (field == null || !mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_catcher.hasPrimaryFocus) return;
-      if (field.context != null && field.canRequestFocus) {
-        field.requestFocus();
-        // After the focus is applied (and the field selected all), before
-        // what is typed meanwhile goes in ([_onCatcherFocus]).
-        scheduleMicrotask(() => EditorPause.restoreCaret(field, kept));
-      } else {
-        _focusFirst();
-      }
-    });
-    WidgetsBinding.instance.scheduleFrame();
-  }
-
-  GoRouter? _router;
 
   /// The router reported a new address while the keyboard is held for the panel
   /// ([_holdForPanel]): this is the news of the layers' own «назад», so the
@@ -1608,14 +855,9 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
     if (_giveBackTo != null) _releaseHold();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final router = GoRouter.maybeOf(context);
-    if (router == _router) return;
-    _router?.routeInformationProvider.removeListener(_onRoute);
-    _router = router?..routeInformationProvider.addListener(_onRoute);
-  }
+  /// Rebuilds after [change]; the parts of the state call it ([setState] is for
+  /// the class itself).
+  void _update(VoidCallback change) => setState(change);
 
   @override
   Widget build(BuildContext context) {
@@ -1701,23 +943,7 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
                 child: const SizedBox.shrink(),
               ),
             ),
-            if (drawn != null && overlay)
-              Positioned.fill(
-                child: IgnorePointer(
-                  ignoring: !shown,
-                  child: AnimatedBuilder(
-                    animation: _curve,
-                    builder: (context, _) => ModalBarrier(
-                      key: const Key('shell-dock-scrim'),
-                      color: Theme.of(context).colorScheme.scrim.withValues(
-                        alpha: 0.32 * _curve.value.clamp(0.0, 1.0),
-                      ),
-                      onDismiss: close,
-                      semanticsLabel: 'Закрити панель',
-                    ),
-                  ),
-                ),
-              ),
+            if (drawn != null && overlay) _scrim(shown),
             if (drawn != null)
               Positioned(
                 key: const ValueKey('shell-dock'),
@@ -1725,21 +951,10 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
                 bottom: 0,
                 right: 0,
                 width: width,
-                child: ClipRect(
-                  child: SlideTransition(
-                    position: _slide,
-                    child: IgnorePointer(
-                      ignoring: !shown,
-                      child: ExcludeFocus(
-                        excluding: !reachable,
-                        child: _panel(
-                          drawn,
-                          overlay,
-                          covers: overlay && width >= area,
-                        ),
-                      ),
-                    ),
-                  ),
+                child: _moving(
+                  _panel(drawn, overlay, covers: overlay && width >= area),
+                  shown: shown,
+                  reachable: reachable,
                 ),
               ),
           ],
@@ -1747,6 +962,39 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
       },
     );
   }
+
+  /// Darkens the page under a panel that lies over it; a press closes the panel.
+  Widget _scrim(bool shown) => Positioned.fill(
+    child: IgnorePointer(
+      ignoring: !shown,
+      child: AnimatedBuilder(
+        animation: _curve,
+        builder: (context, _) => ModalBarrier(
+          key: const Key('shell-dock-scrim'),
+          color: Theme.of(context).colorScheme.scrim
+              .withValues(alpha: 0.32 * _curve.value.clamp(0.0, 1.0)),
+          onDismiss: close,
+          semanticsLabel: 'Закрити панель',
+        ),
+      ),
+    ),
+  );
+
+  /// [panel] as it slides in and out: it takes the pointer while it is [shown]
+  /// and the keyboard once it is [reachable].
+  Widget _moving(
+    Widget panel, {
+    required bool shown,
+    required bool reachable,
+  }) => ClipRect(
+    child: SlideTransition(
+      position: _slide,
+      child: IgnorePointer(
+        ignoring: !shown,
+        child: ExcludeFocus(excluding: !reachable, child: panel),
+      ),
+    ),
+  );
 
   Widget _panel(ShellDock dock, bool overlay, {required bool covers}) {
     final scheme = Theme.of(context).colorScheme;
@@ -1787,73 +1035,6 @@ class ShellDockAreaState extends ConsumerState<ShellDockArea>
           ),
         ],
       ),
-    );
-  }
-
-  /// The edge of a panel beside the page: drag it, or click it and press ← →,
-  /// like a form divider ([SplitPane]).
-  Widget _edge() {
-    final scheme = Theme.of(context).colorScheme;
-    return ListenableBuilder(
-      listenable: _handleFocus,
-      builder: (context, _) {
-        final active = _hover || _dragging || _handleFocus.hasFocus;
-        return Semantics(
-          label: 'Роздільник: перетягніть, щоб змінити ширину',
-          child: Focus(
-            focusNode: _handleFocus,
-            onKeyEvent: _onHandleKey,
-            child: MouseRegion(
-              cursor: SystemMouseCursors.resizeColumn,
-              onEnter: (_) => setState(() => _hover = true),
-              onExit: (_) => setState(() => _hover = false),
-              child: Tooltip(
-                message:
-                    'Перетягніть роздільник; ширина також — '
-                    '${AppCommands.hint(ShellKeys.dockWider)} і '
-                    '${AppCommands.hint(ShellKeys.dockNarrower)}',
-                child: GestureDetector(
-                  key: const Key('shell-dock-edge'),
-                  behavior: HitTestBehavior.opaque,
-                  dragStartBehavior: DragStartBehavior.down,
-                  onTap: _handleFocus.requestFocus,
-                  onHorizontalDragStart: _onDragStart,
-                  onHorizontalDragUpdate: _onDragUpdate,
-                  onHorizontalDragEnd: _onDragEnd,
-                  onHorizontalDragCancel: _onDragEnd,
-                  child: Container(
-                    width: ShellDockArea.handleWidth,
-                    color: active
-                        ? scheme.primary.withValues(alpha: 0.10)
-                        : Colors.transparent,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Positioned.fill(
-                          child: Center(
-                            child: Container(
-                              width: 1,
-                              color: scheme.outlineVariant,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          width: 3,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: active ? scheme.primary : scheme.outline,
-                            borderRadius: BorderRadius.circular(DsRadius.bar),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }

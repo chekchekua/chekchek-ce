@@ -14,10 +14,11 @@
 //! Breaking the rules of the description is a problem of the package ([`description_problems`],
 //! part of [`crate::FormPackage::problems`]: D10, an error of the application build): a line
 //! without its code or name, a graph that is not a code of the official form, a column outside a
-//! table, a table column of the XSD described as a line. A test of the full registry checks which
-//! tags of a form are not described yet ([`undescribed_xsd`], [`undescribed_filled`]); the forms of
-//! the modules are not all described yet, and once they are, the test becomes a gate with no
-//! exceptions.
+//! table, a table column of the XSD described as a line. A form registered with a tag the package
+//! says nothing about ([`undescribed_xsd`]) is an error of the application build too, with no
+//! exceptions ([`crate::registry::RegForms`]): every cell is described, left empty for a reason
+//! ([`FormPackage::leaves_empty`]) or, if the form asks for a value the program does not give yet,
+//! open under its name on the form ([`FormPackage::open_cells`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +28,7 @@ use crate::document::{FieldSpec, FormData, Issue, IssueSource, Place, Required};
 use crate::package::FormPackage;
 use crate::schemas;
 use crate::xsd::body::slots;
+use kernel::values::form_line::is_line_code;
 
 /// The name of a graph (графа) of a form's lines, when the same name holds across the whole form
 /// (the months of a quarter in F0500111).
@@ -154,6 +156,39 @@ impl LineTag {
     }
 }
 
+/// The descriptions of a part of the form `code` that is a grid of rows and graphs: the rows
+/// `(line, name)` from the catalog the module already prints and computes by, and the tag of each
+/// cell from its row and graph (`("0190", "3")` → `R0190G3`). A tag the XSD does not have is a cell
+/// crossed out on the form («Х») or a heading, and has no description.
+///
+/// ```
+/// use regforms::blank::grid;
+/// let rows = [("1000", "Нематеріальні активи"), ("1001", "первісна вартість")];
+/// let cells = grid("J0900108", rows, &["3", "4"], |line, graph| format!("R{line}G{graph}"));
+/// assert_eq!(cells[0].tag, "R1000G3");
+/// assert_eq!(cells.len(), 4);
+/// ```
+pub fn grid<'a>(
+    code: &str,
+    rows: impl IntoIterator<Item = (&'a str, &'a str)>,
+    graphs: &[&str],
+    tag: impl Fn(&str, &str) -> String,
+) -> Vec<FieldSpec> {
+    let body = body_of(code);
+    let mut out = Vec::new();
+    for (line, label) in rows {
+        for graph in graphs {
+            let tag = tag(line, graph);
+            // An unknown schema crosses nothing out: the package reports it (`FormPackage::problems`).
+            let crossed_out = matches!(&body, Ok(b) if !b.contains_key(&tag));
+            if !crossed_out {
+                out.push(FieldSpec::new(&tag, line, label).graph(graph));
+            }
+        }
+    }
+    out
+}
+
 /// Whether `tag` is a header detail the program fills from the card and the request
 /// ([`crate::autofill`]); the program describes it, not the official form.
 pub fn is_header_requisite(tag: &str) -> bool {
@@ -201,6 +236,46 @@ const REQUISITES: &[(&str, &str)] = &[
     ("HLOC", "Адреса"),
     ("HZIP", "Поштовий індекс"),
     ("FIRM_ZIP", "Поштовий індекс"),
+    ("FIRM_OBL", "Місцезнаходження: назва області"),
+    ("FIRM_RAYON", "Місцезнаходження: назва району"),
+    (
+        "FIRM_TERGROM",
+        "Місцезнаходження: назва територіальної громади",
+    ),
+    ("FIRM_CITY", "Місцезнаходження: назва населеного пункту"),
+    ("FIRM_RAYGOR", "Місцезнаходження: назва району в місті"),
+    (
+        "FIRM_STREET",
+        "Місцезнаходження: назва вулиці/провулку, площі тощо",
+    ),
+    ("FIRM_DOM1", "Місцезнаходження: № будинку"),
+    ("FIRM_KORPUS", "Місцезнаходження: № корпусу"),
+    ("FIRM_KVART", "Місцезнаходження: № квартири/офісу"),
+    ("ZIP_FACT", "Адреса здійснення діяльності: поштовий індекс"),
+    ("OBL_FACT", "Адреса здійснення діяльності: назва області"),
+    ("RAYON_FACT", "Адреса здійснення діяльності: назва району"),
+    (
+        "TERGROM_FACT",
+        "Адреса здійснення діяльності: назва територіальної громади",
+    ),
+    (
+        "CITY_FACT",
+        "Адреса здійснення діяльності: назва населеного пункту",
+    ),
+    (
+        "RAYGOR_FACT",
+        "Адреса здійснення діяльності: назва району в місті",
+    ),
+    (
+        "STREET_FACT",
+        "Адреса здійснення діяльності: назва вулиці/провулку, площі тощо",
+    ),
+    ("DOM1_FACT", "Адреса здійснення діяльності: № будинку"),
+    ("KORPUS_FACT", "Адреса здійснення діяльності: № корпусу"),
+    (
+        "KVART_FACT",
+        "Адреса здійснення діяльності: № квартири/офісу",
+    ),
     ("HTEL", "Телефон"),
     ("VIK_TEL", "Телефон"),
     ("HEMAIL", "Електронна пошта"),
@@ -261,9 +336,40 @@ fn body_of(code: &str) -> Result<BTreeMap<String, bool>, String> {
 
 /// Problems in a package's description of the official form (part of [`FormPackage::problems`]).
 pub fn description_problems(p: &FormPackage) -> Vec<String> {
+    let mut out = required_undescribed(p);
+    let codes: BTreeSet<&String> = p
+        .fields
+        .keys()
+        .chain(p.tables.keys())
+        .chain(p.graphs.keys())
+        .chain(p.left_empty.keys())
+        .chain(p.open.keys())
+        .collect();
+    for code in codes {
+        let Ok(body) = body_of(code) else {
+            // An unknown schema is reported separately (FormPackage::problems).
+            continue;
+        };
+        field_problems(p, code, &body, &mut out);
+        table_problems(p, code, &mut out);
+        left_empty_problems(p, code, &body, &mut out);
+        open_problems(p, code, &body, &mut out);
+        for g in p.graphs_of(code) {
+            if !is_line_code(&g.code) || g.label.trim().is_empty() {
+                out.push(format!(
+                    "графа {code} «{}»: потрібні код і назва графи бланка",
+                    g.code
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Schema overlay: a field the form requires must be described (the package checks it and
+/// «Показники» show it by its line).
+fn required_undescribed(p: &FormPackage) -> Vec<String> {
     let mut out = Vec::new();
-    // Schema overlay: a field the form requires must be described (the package checks it and
-    // «Показники» show it by its line).
     for code in std::iter::once(&p.code).chain(&p.annexes) {
         for (_, tag, _) in crate::forms::BLANK_REQUIRED
             .iter()
@@ -276,106 +382,109 @@ pub fn description_problems(p: &FormPackage) -> Vec<String> {
             }
         }
     }
-    let codes: BTreeSet<&String> = p
-        .fields
-        .keys()
-        .chain(p.tables.keys())
-        .chain(p.graphs.keys())
-        .collect();
-    for code in codes {
-        let Ok(body) = body_of(code) else {
-            // An unknown schema is reported separately (FormPackage::problems).
-            continue;
-        };
-        let specs = p.specs(code);
-        let tables = p.tables_of(code);
-        let graphs = p.graphs_of(code);
-        let mut seen = BTreeSet::new();
-        for s in specs {
-            let at = format!("опис поля {code}.{}", s.tag);
-            if !seen.insert(s.tag.as_str()) {
-                out.push(format!("{at}: тег описано двічі"));
+    out
+}
+
+/// The problems of the fields described for the form `code`, whose tags are `body` (`true`: a
+/// column of a table).
+fn field_problems(
+    p: &FormPackage,
+    code: &str,
+    body: &BTreeMap<String, bool>,
+    out: &mut Vec<String>,
+) {
+    let mut seen = BTreeSet::new();
+    for s in p.specs(code) {
+        let at = format!("опис поля {code}.{}", s.tag);
+        if !seen.insert(s.tag.as_str()) {
+            out.push(format!("{at}: тег описано двічі"));
+        }
+        if s.label.trim().is_empty() {
+            out.push(format!("{at}: немає назви показника за бланком"));
+        }
+        // A requirement that applies to every document comes only from the schema overlay (a
+        // field of `<Form>Required`), so the structure and the check share one source.
+        if s.required.as_ref().is_some_and(|r| r.when.is_none())
+            && crate::forms::blank_required(code, &s.tag).is_none()
+        {
+            out.push(format!(
+                "{at}: обов'язковість у кожному документі задає накладка схем blank-required.tsv, а не опис поля"
+            ));
+        }
+        let column = body.get(&s.tag).copied();
+        out.extend(
+            place_problems(&s.place, column, p.tables_of(code))
+                .into_iter()
+                .map(|problem| format!("{at}: {problem}")),
+        );
+    }
+}
+
+/// The problems of the place of a field on the form; `column` — whether its tag is a column of a
+/// table in the XSD, `None` for a tag the XSD does not have.
+fn place_problems(place: &Place, column: Option<bool>, tables: &[TableSpec]) -> Vec<String> {
+    let mut out = Vec::new();
+    match place {
+        Place::Line { line, graph } => {
+            if !is_line_code(line) {
+                out.push(format!(
+                    "«{line}» — не код рядка бланка (графу задає .graph(), таблицю — TableSpec)"
+                ));
             }
-            if s.label.trim().is_empty() {
-                out.push(format!("{at}: немає назви показника за бланком"));
+            if column == Some(true) {
+                out.push(
+                    "тег — графа таблиці XSD, опишіть його колонкою таблиці бланка (TableSpec)"
+                        .to_string(),
+                );
             }
-            // A requirement that applies to every document comes only from the schema overlay (a
-            // field of `<Form>Required`), so the structure and the check share one source.
-            if s.required.as_ref().is_some_and(|r| r.when.is_none())
-                && crate::forms::blank_required(code, &s.tag).is_none()
+            if let Some(g) = graph
+                && !is_line_code(g)
             {
-                out.push(format!(
-                    "{at}: обов'язковість у кожному документі задає накладка схем blank-required.tsv, а не опис поля"
-                ));
-            }
-            let column = body.get(&s.tag).copied();
-            match &s.place {
-                Place::Line { line, graph } => {
-                    if !kernel::values::form_line::is_line_code(line) {
-                        out.push(format!(
-                            "{at}: «{line}» — не код рядка бланка (графу задає .graph(), таблицю — TableSpec)"
-                        ));
-                    }
-                    if column == Some(true) {
-                        out.push(format!(
-                            "{at}: тег — графа таблиці XSD, опишіть його колонкою таблиці бланка (TableSpec)"
-                        ));
-                    }
-                    if let Some(g) = graph
-                        && !kernel::values::form_line::is_line_code(g)
-                    {
-                        out.push(format!("{at}: «{g}» — не код графи бланка"));
-                    }
-                }
-                Place::Column { table, graph } => {
-                    if !tables.iter().any(|t| &t.id == table) {
-                        out.push(format!(
-                            "{at}: колонка поза описаною таблицею бланка (TableSpec::column)"
-                        ));
-                    }
-                    if !kernel::values::form_line::is_line_code(graph) {
-                        out.push(format!("{at}: «{graph}» — не код графи бланка"));
-                    }
-                    if column == Some(false) {
-                        out.push(format!(
-                            "{at}: тег — окреме поле XSD, а не графа таблиці: опишіть його рядком"
-                        ));
-                    }
-                }
+                out.push(format!("«{g}» — не код графи бланка"));
             }
         }
-        for t in tables {
-            let at = format!("таблиця {code} «{}»", t.id);
-            if t.title.trim().is_empty() {
-                out.push(format!("{at}: немає назви таблиці бланка"));
+        Place::Column { table, graph } => {
+            if !tables.iter().any(|t| &t.id == table) {
+                out.push("колонка поза описаною таблицею бланка (TableSpec::column)".to_string());
             }
-            if t.columns.is_empty() {
-                out.push(format!("{at}: немає граф"));
+            if !is_line_code(graph) {
+                out.push(format!("«{graph}» — не код графи бланка"));
             }
-            if tables.iter().filter(|x| x.id == t.id).count() > 1 {
-                out.push(format!("{at}: номер таблиці повторюється"));
-            }
-            for s in &t.sections {
-                if let SectionRule::ValueIn { tag, .. } = &s.rule
-                    && !t.columns.contains(tag)
-                {
-                    out.push(format!(
-                        "{at}: розділ «{}» відбирає рядки за {tag}, якого немає серед граф таблиці",
-                        s.title
-                    ));
-                }
-            }
-        }
-        for g in graphs {
-            if !kernel::values::form_line::is_line_code(&g.code) || g.label.trim().is_empty() {
-                out.push(format!(
-                    "графа {code} «{}»: потрібні код і назва графи бланка",
-                    g.code
-                ));
+            if column == Some(false) {
+                out.push(
+                    "тег — окреме поле XSD, а не графа таблиці: опишіть його рядком".to_string(),
+                );
             }
         }
     }
     out
+}
+
+/// The problems of the tables described for the form `code`.
+fn table_problems(p: &FormPackage, code: &str, out: &mut Vec<String>) {
+    let tables = p.tables_of(code);
+    for t in tables {
+        let at = format!("таблиця {code} «{}»", t.id);
+        if t.title.trim().is_empty() {
+            out.push(format!("{at}: немає назви таблиці бланка"));
+        }
+        if t.columns.is_empty() {
+            out.push(format!("{at}: немає граф"));
+        }
+        if tables.iter().filter(|x| x.id == t.id).count() > 1 {
+            out.push(format!("{at}: номер таблиці повторюється"));
+        }
+        for s in &t.sections {
+            if let SectionRule::ValueIn { tag, .. } = &s.rule
+                && !t.columns.contains(tag)
+            {
+                out.push(format!(
+                    "{at}: розділ «{}» відбирає рядки за {tag}, якого немає серед граф таблиці",
+                    s.title
+                ));
+            }
+        }
+    }
 }
 
 /// Errors for the requirements of the official form: fields that a note on the form requires (the
@@ -413,14 +522,271 @@ pub fn required_issues(p: &FormPackage, data: &FormData) -> Vec<Issue> {
         .collect()
 }
 
-/// The body tags of the XSD of form `code` in the package that are neither header details nor
-/// described on the official form: what is still missing from the form descriptions.
-pub fn undescribed_xsd(p: &FormPackage, code: &str) -> Result<Vec<String>, String> {
+/// How the program treats a cell of an official form (a tag in the body of its XSD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellState<'p> {
+    /// A header detail, filled from the card and the request ([`is_header_requisite`]).
+    Requisite,
+    /// Described on the form: the module fills it, and «Показники» shows it by its line.
+    Described,
+    /// Never filled, for the reason given ([`FormPackage::leaves_empty`]).
+    LeftEmpty { reason: &'p str },
+    /// The official form asks for the value and the program does not fill it yet: named as on the
+    /// form, with a note on what is missing ([`FormPackage::open_cells`]).
+    Open { note: &'p str },
+    /// None of these: a form registered with such a cell is an error of the application build.
+    Undescribed,
+}
+
+/// A cell of an official form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell<'p> {
+    /// A column of a table (`ROWNUM`).
+    pub column: bool,
+    pub state: CellState<'p>,
+}
+
+/// The cells of the head of many forms that no form of the program fills, and why: said once for all
+/// forms. The description of a form that does fill one overrides it.
+const LEFT_EMPTY_IN_EVERY_FORM: &[(&str, &str)] =
+    &[("HDDGV", NO_JOINT_ACTIVITY), ("HNDGV", NO_JOINT_ACTIVITY)];
+
+const NO_JOINT_ACTIVITY: &str = "дата й номер договору про спільну діяльність: окремого обліку спільної діяльності програма не веде, тож декларацій за таким договором не складає";
+
+fn left_empty_in_every_form(tag: &str) -> Option<&'static str> {
+    LEFT_EMPTY_IN_EVERY_FORM
+        .iter()
+        .find(|(of, _)| *of == tag)
+        .map(|(_, reason)| *reason)
+}
+
+/// The cells of the official form `code` by tag, generated from its XSD, each with its state in
+/// the package. A description that contradicts this list is a problem of the package
+/// ([`description_problems`]), and a filled cell that is declared empty is an error of the document
+/// ([`filled_though_left_empty`]).
+pub fn cells<'p>(p: &'p FormPackage, code: &str) -> Result<BTreeMap<String, Cell<'p>>, String> {
     let described: BTreeSet<&str> = p.specs(code).iter().map(|s| s.tag.as_str()).collect();
+    let state = |tag: &str| {
+        if is_header_requisite(tag) {
+            CellState::Requisite
+        } else if described.contains(tag) {
+            CellState::Described
+        } else if let Some(empty) = p.left_empty(code).iter().find(|e| e.covers(tag)) {
+            CellState::LeftEmpty {
+                reason: &empty.reason,
+            }
+        } else if let Some(reason) = left_empty_in_every_form(tag) {
+            CellState::LeftEmpty { reason }
+        } else if let Some(open) = p.open(code).iter().find(|o| o.names(tag)) {
+            CellState::Open { note: &open.note }
+        } else {
+            CellState::Undescribed
+        }
+    };
     Ok(body_of(code)?
-        .into_keys()
-        .filter(|t| !is_header_requisite(t) && !described.contains(t.as_str()))
+        .into_iter()
+        .map(|(tag, column)| {
+            let state = state(&tag);
+            (tag, Cell { column, state })
+        })
         .collect())
+}
+
+/// The cells of the official form `code` that the package says nothing about
+/// ([`CellState::Undescribed`]).
+pub fn undescribed_xsd(p: &FormPackage, code: &str) -> Result<Vec<String>, String> {
+    tags_in(p, code, |state| state == CellState::Undescribed)
+}
+
+/// The cells of the official form `code` that the form asks for and the program does not fill yet
+/// ([`CellState::Open`]).
+pub fn open_xsd(p: &FormPackage, code: &str) -> Result<Vec<String>, String> {
+    tags_in(p, code, |state| matches!(state, CellState::Open { .. }))
+}
+
+fn tags_in(
+    p: &FormPackage,
+    code: &str,
+    take: impl Fn(CellState<'_>) -> bool,
+) -> Result<Vec<String>, String> {
+    Ok(cells(p, code)?
+        .into_iter()
+        .filter(|(_, cell)| take(cell.state))
+        .map(|(tag, _)| tag)
+        .collect())
+}
+
+/// The problems of a registered form: the cells of the form and its annexes that the package says
+/// nothing about (D10, an error of the application build).
+pub fn undescribed_problems(p: &FormPackage) -> Vec<String> {
+    std::iter::once(&p.code)
+        .chain(&p.annexes)
+        .filter_map(|code| {
+            // An unknown schema is reported by `FormPackage::problems`.
+            let left = undescribed_xsd(p, code).ok()?;
+            (!left.is_empty()).then(|| {
+                format!(
+                    "клітинки {code} без опису бланка ({}): {} — опишіть їх, \
+                     назвіть причину, чому вони порожні, або, якщо бланк їх вимагає, \
+                     а програма ще не заповнює, внесіть до переліку відкритих",
+                    left.len(),
+                    left.join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
+/// Cells of a form that the official form asks for and the program does not fill yet
+/// ([`FormPackage::open_cells`]).
+#[derive(Debug, Clone)]
+pub struct OpenCells {
+    /// The cells by their places and names on the official form.
+    pub specs: Vec<FieldSpec>,
+    /// The table of the official form the cells are the columns of, if no described table has them.
+    pub table: Option<TableSpec>,
+    /// What the program does not do, as the accountant reads it.
+    pub note: String,
+}
+
+impl OpenCells {
+    fn names(&self, tag: &str) -> bool {
+        self.specs.iter().any(|s| s.tag == tag)
+    }
+}
+
+/// The problems of the open cells: the rules of a description, no note, a cell that is a header
+/// detail, described, left empty or open twice.
+fn open_problems(
+    p: &FormPackage,
+    code: &str,
+    body: &BTreeMap<String, bool>,
+    out: &mut Vec<String>,
+) {
+    let open = p.open(code);
+    let tables: Vec<TableSpec> = p
+        .tables_of(code)
+        .iter()
+        .chain(open.iter().filter_map(|o| o.table.as_ref()))
+        .cloned()
+        .collect();
+    let mut seen = BTreeSet::new();
+    for (note, s) in open
+        .iter()
+        .flat_map(|o| o.specs.iter().map(move |s| (&o.note, s)))
+    {
+        let at = format!("відкрита клітинка {code}.{}", s.tag);
+        if note.trim().is_empty() {
+            out.push(format!("{at}: не сказано, чого програма не робить"));
+        }
+        if !seen.insert(s.tag.as_str()) {
+            out.push(format!("{at}: названо двічі"));
+        }
+        if s.label.trim().is_empty() {
+            out.push(format!("{at}: немає назви показника за бланком"));
+        }
+        let Some(column) = body.get(&s.tag).copied() else {
+            out.push(format!("{at}: такого поля немає в XSD"));
+            continue;
+        };
+        out.extend(
+            place_problems(&s.place, Some(column), &tables)
+                .into_iter()
+                .map(|problem| format!("{at}: {problem}")),
+        );
+        if is_header_requisite(&s.tag)
+            || p.specs(code).iter().any(|d| d.tag == s.tag)
+            || p.left_empty(code).iter().any(|e| e.covers(&s.tag))
+        {
+            out.push(format!(
+                "{at}: клітинка вже описана або порожня з причиною — приберіть її з переліку відкритих"
+            ));
+        }
+    }
+}
+
+/// Cells of a form that the program never fills ([`FormPackage::leaves_empty`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftEmpty {
+    /// Tags of the XSD; `*` stands for any characters (`T2RXXXXG*`).
+    pub tags: Vec<String>,
+    /// Why, as the accountant reads it: «…, бо …».
+    pub reason: String,
+}
+
+impl LeftEmpty {
+    fn covers(&self, tag: &str) -> bool {
+        self.tags.iter().any(|pattern| matches_tag(pattern, tag))
+    }
+}
+
+/// Whether `tag` is one of the tags `pattern` stands for.
+fn matches_tag(pattern: &str, tag: &str) -> bool {
+    let Some((start, rest)) = pattern.split_once('*') else {
+        return pattern == tag;
+    };
+    let Some(tail) = tag.strip_prefix(start) else {
+        return false;
+    };
+    // The shortest text for `*` that lets the rest match.
+    tail.char_indices()
+        .map(|(at, _)| at)
+        .chain([tail.len()])
+        .any(|at| tail.get(at..).is_some_and(|t| matches_tag(rest, t)))
+}
+
+/// The problems of the cells the package leaves empty: no reason, tags the form does not have, or a
+/// cell that is filled after all (described, or a header detail).
+fn left_empty_problems(
+    p: &FormPackage,
+    code: &str,
+    body: &BTreeMap<String, bool>,
+    out: &mut Vec<String>,
+) {
+    for empty in p.left_empty(code) {
+        let at = format!("порожні клітинки {code} «{}»", empty.tags.join(", "));
+        if empty.reason.trim().is_empty() {
+            out.push(format!("{at}: немає причини, чому їх не заповнюємо"));
+        }
+        for pattern in &empty.tags {
+            if !body.keys().any(|tag| matches_tag(pattern, tag)) {
+                out.push(format!("{at}: у формі немає жодного поля {pattern}"));
+            }
+        }
+        for tag in body.keys().filter(|tag| empty.covers(tag)) {
+            if is_header_requisite(tag) || p.specs(code).iter().any(|s| &s.tag == tag) {
+                out.push(format!(
+                    "{at}: поле {tag} описане на бланку, тобто заповнюється"
+                ));
+            }
+        }
+    }
+}
+
+/// Errors for the cells that `data` fills although the package leaves them empty or open: the reason
+/// or the note given is not true.
+pub fn filled_though_left_empty(p: &FormPackage, data: &FormData) -> Vec<Issue> {
+    let empty = p.left_empty(&data.code);
+    let described = |tag: &str| p.specs(&data.code).iter().any(|s| s.tag == tag);
+    let open = p.open(&data.code);
+    let left_empty = |tag: &str| {
+        empty.iter().any(|e| e.covers(tag))
+            || open.iter().any(|o| o.names(tag))
+            || (left_empty_in_every_form(tag).is_some() && !described(tag))
+    };
+    let filled: BTreeSet<&String> = data.values.keys().chain(data.rows.keys()).collect();
+    filled
+        .into_iter()
+        .filter(|tag| left_empty(tag))
+        .map(|tag| {
+            Issue::error(
+                IssueSource::Data,
+                &data.code,
+                format!("Поле {tag} заповнено, хоча опис форми лишає його порожнім"),
+            )
+            .at(tag)
+        })
+        .collect()
 }
 
 /// The tags `data` fills that are neither header details nor described on the official form of the
@@ -594,6 +960,174 @@ mod tests {
             );
         }
         assert_eq!(requisite_label("R11GA"), None);
+    }
+
+    #[test]
+    fn a_cell_left_empty_with_a_reason_is_not_open() {
+        let p = base()
+            .field(FieldSpec::new("R11GB", "1.1", "ПДВ"))
+            .leaves_empty("J0200126", &["R12G*"], "ставки 7 % програма не веде");
+        assert!(description_problems(&p).is_empty(), "{:?}", p.problems());
+        let cells = cells(&p, "J0200126").unwrap();
+        assert_eq!(cells["R11GB"].state, CellState::Described);
+        assert_eq!(cells["HNAME"].state, CellState::Requisite);
+        assert_eq!(
+            cells["R12GB"].state,
+            CellState::LeftEmpty {
+                reason: "ставки 7 % програма не веде"
+            }
+        );
+        assert_eq!(cells["R21GA"].state, CellState::Undescribed);
+    }
+
+    #[test]
+    fn a_cell_left_empty_and_filled_is_an_error() {
+        let p = base().leaves_empty("J0200126", &["R12GB"], "ставки 7 % програма не веде");
+        let mut d = FormData::new("J0200126");
+        d.put(J0200126::R11GB, Dec0::from(1));
+        assert!(filled_though_left_empty(&p, &d).is_empty());
+        d.put(J0200126::R12GB, Dec0::from(2));
+        let issues = filled_though_left_empty(&p, &d);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].is_error());
+        assert_eq!(issues[0].field.as_deref(), Some("R12GB"));
+    }
+
+    #[test]
+    fn an_open_cell_has_its_name_on_the_form_and_a_note() {
+        let p = base()
+            .field(FieldSpec::new("R11GB", "1.1", "ПДВ"))
+            .open_cells(
+                "J0200126",
+                "рядка 1.2 програма не заповнює",
+                [FieldSpec::new("R12GB", "1.2", "ПДВ 7 %")],
+            );
+        assert!(description_problems(&p).is_empty(), "{:?}", p.problems());
+        assert_eq!(
+            cells(&p, "J0200126").unwrap()["R12GB"].state,
+            CellState::Open {
+                note: "рядка 1.2 програма не заповнює"
+            }
+        );
+        assert_eq!(open_xsd(&p, "J0200126").unwrap(), ["R12GB"]);
+        assert!(
+            !undescribed_xsd(&p, "J0200126")
+                .unwrap()
+                .contains(&"R12GB".to_string())
+        );
+        let mut d = FormData::new("J0200126");
+        d.put(J0200126::R12GB, Dec0::from(2));
+        assert_eq!(filled_though_left_empty(&p, &d).len(), 1);
+
+        // Once the module fills the cell, its description replaces the note.
+        let described = p.field(FieldSpec::new("R12GB", "1.2", "ПДВ 7 %"));
+        assert!(
+            description_problems(&described)
+                .iter()
+                .any(|x| x.contains("приберіть її з переліку відкритих"))
+        );
+    }
+
+    #[test]
+    fn open_columns_stand_in_a_table() {
+        let columns = || {
+            TableSpec::new("1.2", "Таблиця 1.2").column(FieldSpec::column(
+                "T121RXXXXG2",
+                "2",
+                "Найменування",
+            ))
+        };
+        let p = FormPackage::new("J0200526")
+            .periods(&[InYear::Month])
+            .open_table("J0200526", "таблиці немає", columns());
+        assert!(description_problems(&p).is_empty(), "{:?}", p.problems());
+        assert_eq!(open_xsd(&p, "J0200526").unwrap(), ["T121RXXXXG2"]);
+        let wrong = FormPackage::new("J0200526")
+            .periods(&[InYear::Month])
+            .open_cells(
+                "J0200526",
+                " ",
+                [
+                    FieldSpec::column("T121RXXXXG2", "2", "Найменування"),
+                    FieldSpec::new("R99", "9", "Немає"),
+                ],
+            );
+        let problems = description_problems(&wrong);
+        for expected in ["не сказано", "поза описаною таблицею", "немає в XSD"]
+        {
+            assert!(
+                problems.iter().any(|x| x.contains(expected)),
+                "{expected}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_nothing_is_said_about_is_a_problem_of_a_registered_form() {
+        let problems = undescribed_problems(&base().field(FieldSpec::new("R11GB", "1.1", "ПДВ")));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("R12GB") && !problems[0].contains("R11GB"));
+    }
+
+    #[test]
+    fn the_contract_of_a_joint_activity_is_left_empty_in_every_form() {
+        let p = base();
+        let cells = cells(&p, "J0200126").unwrap();
+        for tag in ["HDDGV", "HNDGV"] {
+            assert!(
+                matches!(cells[tag].state, CellState::LeftEmpty { .. }),
+                "{tag}"
+            );
+        }
+        let mut d = FormData::new("J0200126");
+        d.put(J0200126::HNDGV, "7".to_string());
+        assert_eq!(filled_though_left_empty(&p, &d).len(), 1);
+    }
+
+    #[test]
+    fn cells_left_empty_name_real_cells_that_nothing_fills_and_say_why() {
+        let p = base()
+            .field(FieldSpec::new("R11GB", "1.1", "ПДВ"))
+            .leaves_empty("J0200126", &["R11G*"], "не ведемо")
+            .leaves_empty("J0200126", &["R99*"], "не ведемо")
+            .leaves_empty("J0200126", &["R12GB"], " ");
+        let problems = description_problems(&p);
+        for expected in [
+            "поле R11GB описане",
+            "немає жодного поля R99*",
+            "немає причини",
+        ] {
+            assert!(
+                problems.iter().any(|x| x.contains(expected)),
+                "{expected}: {problems:?}"
+            );
+        }
+        assert_eq!(problems.len(), 3, "{problems:?}");
+    }
+
+    #[test]
+    fn a_grid_describes_the_cells_the_form_has() {
+        let rows = [("1000", "Нематеріальні активи"), ("9999", "Немає в формі")];
+        let cells = grid("J0900108", rows, &["3", "4", "9"], |line, graph| {
+            format!("R{line}G{graph}")
+        });
+        let tags: Vec<&str> = cells.iter().map(|s| s.tag.as_str()).collect();
+        assert_eq!(tags, ["R1000G3", "R1000G4"]);
+        assert_eq!(cells[1].place_text(), "рядок 1000, графа 4");
+    }
+
+    #[test]
+    fn an_asterisk_stands_for_any_characters() {
+        for (pattern, tag, expected) in [
+            ("T2RXXXXG*", "T2RXXXXG10", true),
+            ("T2RXXXXG*", "T2RXXXXG", true),
+            ("R*G3", "R012G3", true),
+            ("R*G3", "R012G31", false),
+            ("R01", "R011", false),
+            ("*", "R011", true),
+        ] {
+            assert_eq!(matches_tag(pattern, tag), expected, "{pattern} {tag}");
+        }
     }
 
     #[test]

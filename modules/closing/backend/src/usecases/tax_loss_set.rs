@@ -1,13 +1,13 @@
 //! `profitTax.taxLoss.set {org, year, amount}`: enters the negative object of taxation of previous
 //! years on January 1 (п. 140.4.4 ПКУ); `0` removes the entered value.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::{Access, DryRun};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, DryRun};
 
 use crate::queries::tax_losses::{TaxLossEntered, set_opening_tax_loss};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetTaxLossInput {
         org: ["required", "uuid"],
@@ -25,12 +25,13 @@ impl Command for TaxLossSet {
     const ACCESS: Access = Access::processor("closing.month", ProcAction::Run);
     const DESCRIPTION: &'static str = "Введення від'ємного значення об'єкта оподаткування минулих років на 1 січня року (0 — видалити)";
     /// Unknown organization, closed year, or a loss that contradicts the books.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::PeriodLocked,
-        engine::usecase::ErrorCode::Business,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::PeriodLocked,
+        module_sdk_ledger::usecase::ErrorCode::Business,
     ];
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Closing);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Closing);
     type Input = SetTaxLossInput;
     /// Changes an input of the year's closing (its fingerprint), so the closed months need
     /// re-closing.
@@ -40,7 +41,7 @@ impl Command for TaxLossSet {
     type Output = TaxLossEntered;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(&self, input: SetTaxLossInput, ctx: &mut WriteCtx<'_>) -> Result<TaxLossEntered> {

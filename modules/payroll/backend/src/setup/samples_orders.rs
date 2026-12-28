@@ -2,34 +2,45 @@
 //! `every_print_form_prints_on_the_demo_year`) of the payroll orders that the demo year has no
 //! documents of: work on a day off, a payment at the average earnings, a suspension and the early
 //! resumption of another one, a military call-up, a compensation of the vacation of a called-up
-//! employee, a base month of indexation, a deduction order, a maternity leave, an act under a
-//! civil-law contract, a regular allowance and the income of Дія Сіті specialists before the start of accounting, all in
+//! employee, a premium of the medical insurance, a change of the account of the wages, a base month of indexation, a deduction order, a maternity leave, an act under a
+//! civil-law contract, a regular allowance, the hours of a month by cost object and the income of Дія Сіті specialists before the start of accounting, all in
 //! December of the demo year on top of the demo organization. Each document has its own builder, so
 //! a failing one does not stop the others. Every call goes through the RPC methods the clients use
 //! (`catalog.list`, `catalog.save`, `doc.save`), with request bodies serialized from their structs.
 //! The server runs the builders inside a savepoint that it rolls back, so the database never
 //! changes. Catalog items the samples create get the suffix «зразок».
 
-use kernel::Exact;
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::typed::Link;
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate, Weekday};
-use engine::acc;
-use engine::accounting::people::employee::EmployeeData;
-use engine::kinds::{Counterparty, Employee};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use kernel::{Hours, Percent};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::{Hours, Percent, Price, Qty, format_date_ua};
+use module_sdk_ledger::kinds::{Counterparty, Employee, ExpenseItem};
+use module_sdk_ledger::people::employee::EmployeeData;
+use module_sdk_ledger::ports::LaborDirection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
 use crate::hr::documents::allowance_order::{
     AllowanceLine, AllowanceOperation, AllowanceOrder, AllowanceOrderHeader, AllowanceTables,
 };
+use crate::hr::documents::common::TermsFields;
+use crate::hr::documents::hr_transfer::{HrTransfer, HrTransferHeader, TransferKind};
 use crate::hr::documents::incentive_order::AccrualKindRef;
 use crate::hr::documents::military_call_up::{CallUpEvent, MilitaryCallUp, MilitaryCallUpHeader};
 use crate::hr::documents::suspension::{Suspension, SuspensionHeader, SuspensionInitiative};
 use crate::hr::documents::suspension_renewal::{SuspensionRenewal, SuspensionRenewalHeader};
+use crate::hr::documents::time_allocation::{
+    TimeAllocation, TimeAllocationHeader, TimeAllocationRow, TimeAllocationTables,
+};
 use crate::hr::documents::vacation_compensation::{
     CompensationBasis, VacationCompensation, VacationCompensationHeader,
 };
@@ -37,6 +48,7 @@ use crate::hr::model::catalogs::employee::{EmployeeJob, EmployeeTerms, Employmen
 use crate::payroll::documents::average_payment::{
     AveragePayment, AveragePaymentHeader, AverageReason,
 };
+use crate::payroll::documents::burial_aid::{BurialAid, BurialAidHeader};
 use crate::payroll::documents::deduction_order::{
     DeductionKind, DeductionMethod, DeductionOrder, DeductionOrderHeader,
 };
@@ -54,6 +66,12 @@ use crate::payroll::documents::indexation_base::{
 use crate::payroll::documents::maternity_leave::{
     MaternityDuration, MaternityLeave, MaternityLeaveHeader,
 };
+use crate::payroll::documents::piece_work::{
+    PieceWorkHeader, PieceWorkOrder, PieceWorkTables, WorkLine as PieceLine, WorkerLine,
+};
+use crate::payroll::documents::staff_insurance::{
+    InsuredLine, StaffInsurance, StaffInsuranceHeader, StaffInsuranceTables,
+};
 use crate::payroll::model::catalogs::accrual_kind::{AccrualKindItem, kind_codes};
 use crate::payroll::model::catalogs::gph_contract::{GphContract, GphContractData};
 
@@ -61,8 +79,12 @@ use crate::payroll::model::catalogs::gph_contract::{GphContract, GphContractData
 type Builder = fn(&mut WriteCtx<'_>, Id, i32) -> Result<Id>;
 
 /// The builders by document type, in the order they are registered.
-const BUILDERS: [(&str, Builder); 12] = [
+const BUILDERS: [(&str, Builder); 17] = [
     (ExtraWork::CODE, extra_work),
+    (PieceWorkOrder::CODE, piece_work_order),
+    (BurialAid::CODE, burial_aid),
+    (StaffInsurance::CODE, staff_insurance),
+    (HrTransfer::CODE, expense_account_change),
     (AveragePayment::CODE, average_payment),
     (Suspension::CODE, suspension),
     (SuspensionRenewal::CODE, suspension_renewal),
@@ -73,16 +95,16 @@ const BUILDERS: [(&str, Builder); 12] = [
     (MaternityLeave::CODE, maternity_leave),
     (GphAct::CODE, gph_act),
     (AllowanceOrder::CODE, allowance_order),
+    (TimeAllocation::CODE, time_allocation),
     (DiiaLimitOpening::CODE, diia_limit_opening),
 ];
 
 /// Registers the builders, one per document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     for (doc_type, build) in BUILDERS {
-        m.contribute::<::print::samples::Samples>(::print::samples::sample(
-            &[doc_type],
-            move |ctx, org, year| Ok(BTreeMap::from([(doc_type, build(ctx, org, year)?)])),
-        ));
+        m.contribute::<samples::Samples>(samples::sample(&[doc_type], move |ctx, org, year| {
+            Ok(BTreeMap::from([(doc_type, build(ctx, org, year)?)]))
+        }));
     }
 }
 
@@ -243,6 +265,36 @@ fn extra_work(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     )
 }
 
+/// A piece-rate order of a brigade of two.
+fn piece_work_order(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let header = Body::new().set(
+        PieceWorkHeader::F.basis,
+        "Колективний договір, додаток 3 «Розцінки»".to_string(),
+    );
+    let w = PieceLine::F;
+    let work = Body::new()
+        .set(w.work, "Пошиття робочого костюма".to_string())
+        .set(w.qty, Qty::from_int(120))
+        .set(w.piece_rate, Price::from_int(55));
+    let l = WorkerLine::F;
+    let mut worker = |name: &str, hours: i64| -> Result<Body> {
+        Ok(Body::new()
+            .set(l.employee, employee(ctx, name)?)
+            .set(l.hours, Hours::from_int(hours)))
+    };
+    let workers = [worker("Кравчук Денис", 40)?, worker("Ткаченко Андрій", 32)?];
+    let tables = Body::new()
+        .table(PieceWorkTables::F.piece_works, [work])
+        .table(PieceWorkTables::F.workers, workers);
+    post(
+        ctx,
+        PieceWorkOrder::CODE,
+        (org, december(year, 18)?),
+        header,
+        Some(tables),
+    )
+}
+
 /// A business trip paid at the average earnings (ст. 121 КЗпП).
 fn average_payment(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     let emp = employee(ctx, "Ткаченко Андрій")?;
@@ -307,10 +359,7 @@ fn suspension_renewal(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> 
             .set(EmployeeTerms::F.salary, Amount::from_int(15_000))
             .set(
                 EmployeeTerms::F.expense,
-                engine::analytics::CostAddress::new(
-                    acc::ADMINISTRATIVE_EXPENSES.account(),
-                    engine::analytics::Analytics::new(),
-                ),
+                CostAddress::new(acc::ADMINISTRATIVE_EXPENSES.account(), Analytics::new()),
             ),
     )?;
     let s = SuspensionHeader::F;
@@ -334,7 +383,7 @@ fn suspension_renewal(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> 
     let r = SuspensionRenewalHeader::F;
     let header = Body::new()
         .set(r.employee, Ref::<Employee>::new(emp))
-        .set(r.suspension, engine::typed::Link::new(order))
+        .set(r.suspension, Link::new(order))
         .set(r.resume_date, december(year, 17)?)
         .set(r.notice_date, december(year, 3)?)
         .set(r.notice_way, "Телефон працівника".to_string())
@@ -390,7 +439,7 @@ fn vacation_compensation(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<I
     let header = Body::new()
         .set(c.employee, emp)
         .set(c.basis, CompensationBasis::Conscription)
-        .set(c.base_document, engine::typed::Link::new(call_up))
+        .set(c.base_document, Link::new(call_up))
         .set(c.request_date, december(year, 23)?);
     post(
         ctx,
@@ -493,6 +542,45 @@ fn allowance_order(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     )
 }
 
+/// The hours of December by direction of a contractor: the demo year keeps no timesheet, which
+/// limits the hours of the employees.
+fn time_allocation(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let person = card::<Employee>(
+        ctx,
+        "Мельничук Олег Іванович (ЦПХ, зразок)",
+        Body::new()
+            .org(org)
+            .set(EmployeeData::F.rnokpp, "3000000402".to_string())
+            .set(EmployeeJob::F.employment_type, EmploymentType::Gph)
+            .set(
+                EmployeeTerms::F.expense,
+                CostAddress::new(acc::PRODUCTION.account(), Analytics::new()),
+            ),
+    )?;
+    let r = TimeAllocationRow::F;
+    let row = |direction: LaborDirection, hours: i64, note: &str| {
+        Body::new()
+            .set(r.employee, Ref::<Employee>::new(person))
+            .set(r.direction, direction)
+            .set(r.hours, Hours::from_int(hours))
+            .set(r.work_content, note.to_string())
+    };
+    let date = december(year, 31)?;
+    post(
+        ctx,
+        TimeAllocation::CODE,
+        (org, date),
+        Body::new().set(TimeAllocationHeader::F.period, Period::of(date)),
+        Some(Body::new().table(
+            TimeAllocationTables::F.rows,
+            [
+                row(LaborDirection::Research, 40, "Дослідження нового матеріалу"),
+                row(LaborDirection::Training, 16, "Курс з охорони праці"),
+            ],
+        )),
+    )
+}
+
 /// A maternity leave from 21 December (ст. 179 КЗпП).
 fn maternity_leave(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     let emp = employee(ctx, "Шевченко Марія")?;
@@ -510,6 +598,117 @@ fn maternity_leave(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     )
 }
 
+/// The aid to the relative who buried an employee, above the tax-free limit.
+fn burial_aid(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let deceased = employee(ctx, "Шевченко Марія")?;
+    let c = CounterpartyData::F;
+    let recipient = card::<Counterparty>(
+        ctx,
+        "Гончар Олег Петрович (отримувач допомоги, зразок)",
+        Body::new()
+            .set(c.kind, CounterpartyKind::Person)
+            .set(c.edrpou, "3000000102".to_string()),
+    )?;
+    let h = BurialAidHeader::F;
+    let header = Body::new()
+        .set(h.employee, deceased)
+        .set(h.counterparty, Ref::new(recipient))
+        .text(h.amount, Amount::from_int(10_000))
+        .set(
+            h.basis,
+            "Заява отримувача, копія свідоцтва про смерть".to_string(),
+        );
+    post(
+        ctx,
+        BurialAid::CODE,
+        (org, december(year, 22)?),
+        header,
+        None,
+    )
+}
+
+/// A monthly premium of the medical insurance of two employees.
+fn staff_insurance(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let c = CounterpartyData::F;
+    let insurer = card::<Counterparty>(
+        ctx,
+        "ТДВ «Страхова компанія Опора» (зразок)",
+        Body::new()
+            .set(c.kind, CounterpartyKind::Legal)
+            .set(c.edrpou, "30000020".to_string()),
+    )?;
+
+    let insured = ["Бондаренко Олег", "Ткаченко Андрій"]
+        .into_iter()
+        .map(|name| Ok(Body::new().set(InsuredLine::F.employee, employee(ctx, name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let item = ctx
+        .read()
+        .require_catalog_by_code(ExpenseItem::CODE, "other")?
+        .id;
+
+    let (first, last) = (december(year, 1)?, december(year, 31)?);
+    let h = StaffInsuranceHeader::F;
+    let header = Body::new()
+        .set(h.counterparty, Ref::new(insurer))
+        .set(h.policy, format!("ДМС-15 від {}", format_date_ua(first)))
+        .set(h.period_from, first)
+        .set(h.period_to, last)
+        .text(h.amount, Amount::from_int(3_000))
+        .set(
+            h.expense,
+            CostAddress::by_kind(
+                acc::ADMINISTRATIVE_EXPENSES.account(),
+                [(ExpenseItem::CODE, item)],
+            )?,
+        );
+    let tables = Body::new().table(StaffInsuranceTables::F.insured, insured);
+    post(
+        ctx,
+        StaffInsurance::CODE,
+        (org, first),
+        header,
+        Some(tables),
+    )
+}
+
+/// A change of the account of the wages of a separate employee, printed as an accounting note: the
+/// transfers of the demo year are personnel orders.
+fn expense_account_change(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
+    let hired = NaiveDate::from_ymd_opt(year, 1, 1)
+        .ok_or_else(|| Error::internal("зразок: некоректна дата"))?;
+    let salary = Amount::from_int(20_000);
+    let emp = card::<Employee>(
+        ctx,
+        "Гончар Галина Павлівна (зразок)",
+        Body::new()
+            .org(org)
+            .set(EmployeeData::F.rnokpp, "3000009045".to_string())
+            .set(EmployeeData::F.hire_date, hired)
+            .set(EmployeeTerms::F.salary, salary)
+            .set(
+                EmployeeTerms::F.expense,
+                CostAddress::new(acc::ADMINISTRATIVE_EXPENSES.account(), Analytics::new()),
+            ),
+    )?;
+    let first = december(year, 1)?;
+    let h = HrTransferHeader::F;
+    let header = Body::new()
+        .set(h.employee, Ref::<Employee>::new(emp))
+        .set(h.effective_date, first)
+        .set(h.kind, TransferKind::ExpenseAccount)
+        .set(TermsFields::F.salary, salary)
+        .set(
+            h.expense,
+            CostAddress::new(acc::SELLING_EXPENSES.account(), Analytics::new()),
+        )
+        .set(
+            h.basis,
+            "Працівниця з 1 грудня супроводжує замовлення покупців".to_string(),
+        );
+    post(ctx, HrTransfer::CODE, (org, first), header, None)
+}
+
 /// An act of services under a civil-law contract with an individual (ЦПХ).
 fn gph_act(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     let person = card::<Employee>(
@@ -521,12 +720,10 @@ fn gph_act(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
             .set(EmployeeJob::F.employment_type, EmploymentType::Gph)
             .set(
                 EmployeeTerms::F.expense,
-                engine::analytics::CostAddress::new(
-                    acc::ADMINISTRATIVE_EXPENSES.account(),
-                    engine::analytics::Analytics::new(),
-                ),
+                CostAddress::new(acc::ADMINISTRATIVE_EXPENSES.account(), Analytics::new()),
             ),
     )?;
+
     let (first, last) = (december(year, 1)?, december(year, 31)?);
     let c = GphContractData::F;
     let contract = card::<GphContract>(
@@ -542,12 +739,10 @@ fn gph_act(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
             .set(c.to, last)
             .set(
                 c.expense,
-                engine::analytics::CostAddress::new(
-                    acc::ADMINISTRATIVE_EXPENSES.account(),
-                    engine::analytics::Analytics::new(),
-                ),
+                CostAddress::new(acc::ADMINISTRATIVE_EXPENSES.account(), Analytics::new()),
             ),
     )?;
+
     let h = GphActHeader::F;
     let header = Body::new()
         .set(h.contract, Ref::new(contract))

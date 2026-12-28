@@ -42,7 +42,7 @@
 //! it on the last day of the month. The rate is that of the purchase (`inputVat`, required for a
 //! row with a positive base: the program does not know how the asset came).
 
-use engine::vat::conditional::Use;
+use module_sdk_ledger::vat::conditional::Use;
 
 use super::{VatExemption, liquidation_vat};
 use crate::model::AssetCard;
@@ -120,8 +120,8 @@ pub fn ground(
 /// The write-off warns about it ([`PRODUCTION_TEXT`]).
 pub fn in_production_cost(card: &AssetCard) -> bool {
     let account = card.expense.account.code();
-    account.starts_with(engine::acc::PRODUCTION.code())
-        || account.starts_with(engine::acc::OVERHEADS.code())
+    account.starts_with(module_sdk_ledger::acc::PRODUCTION.code())
+        || account.starts_with(module_sdk_ledger::acc::OVERHEADS.code())
 }
 
 /// The warning of a low-value asset of the production written off ([`in_production_cost`]).

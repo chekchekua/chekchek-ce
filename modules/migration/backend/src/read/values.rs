@@ -3,7 +3,7 @@
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
-use kernel::{Amount, Qty};
+use module_sdk_ledger::kernel::{Amount, Qty, dates, requisites};
 use regex::Regex;
 use rust_decimal::Decimal;
 
@@ -28,7 +28,7 @@ fn number(cell: &Cell, scale: u32) -> Option<Decimal> {
                 // saturate: a text that is not a number is none: the caller reports the cell
                 .or_else(|| Decimal::from_scientific(s.trim()).ok())?;
             // A value on a half of the last digit is not noise, so the rule never decides here.
-            let r = v.round_dp_with_strategy(scale, kernel::ROUNDING);
+            let r = v.round_dp_with_strategy(scale, module_sdk_ledger::kernel::ROUNDING);
             // not-a-norm: technical: the noise bound of a binary fraction read from a file
             ((v - r).abs() < Decimal::new(1, 6)).then_some(r)
         }
@@ -102,18 +102,11 @@ pub fn date(cell: &Cell) -> Result<Option<NaiveDate>, BadValue> {
             // «01.03.2025 0:00:00» is a date with time from BAS.
             // saturate: a one-word cell is that word
             let s = s.split_whitespace().next().unwrap_or(s);
-            NaiveDate::parse_from_str(s, "%d.%m.%Y")
-                // saturate: a text that is not a date is none: the caller reports the cell
-                .ok()
-                .filter(|_| s.len() >= 10)
-                // saturate: a text that is not a date is none: the caller reports the cell
-                .or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                // saturate: a text that is not a date is none: the caller reports the cell
-                .or_else(|| NaiveDate::parse_from_str(s, "%d.%m.%y").ok())
+            dates::parse_written(s)
         }
         Cell::Bool(_) => None,
     };
-    d.filter(|d| kernel::date_in_range(*d))
+    d.filter(|d| module_sdk_ledger::kernel::date_in_range(*d))
         .map(Some)
         .ok_or(BadValue)
 }
@@ -144,7 +137,7 @@ pub fn iban(text: &str) -> Option<String> {
     static RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)UA\d{2}(?:\s?[0-9A-Za-z]){25}").expect("valid regex"));
     RE.find(text)
-        .map(|m| kernel::requisites::normalize_iban(m.as_str()))
+        .map(|m| requisites::normalize_iban(m.as_str()))
 }
 
 /// The last four characters of a text (of an IBAN in the name of a bank account: «*0102»).

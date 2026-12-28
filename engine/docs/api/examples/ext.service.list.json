@@ -1,0 +1,58 @@
+{
+  "method": "ext.service.list",
+  "examples": [
+    {
+      "name": "Зареєстровані сервіси",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 65 «Зареєстровані сервіси»",
+      "params": [],
+      "result": {
+        "name": "result",
+        "value": {
+          "items": [
+            {
+              "code": "wms",
+              "user": {
+                "id": "$user:Склад WMS",
+                "name": "Склад WMS",
+                "kind": "SERVICE",
+                "position": "",
+                "hasPassword": false,
+                "mustChangePassword": false,
+                "disabled": false,
+                "version": 1,
+                "createdAt": "2026-11-02T10:00:00Z",
+                "lastLoginAt": null
+              },
+              "contract": "1.0",
+              "webhook": {
+                "url": "https://wms.example.com/hook"
+              },
+              "createdAt": "2026-11-02T10:00:00Z",
+              "key": {
+                "hint": "4f2a",
+                "createdAt": "2026-11-02T10:00:00Z"
+              },
+              "roles": [
+                {
+                  "code": "accountant",
+                  "name": "Бухгалтер"
+                }
+              ],
+              "delivery": {
+                "state": "SENDING",
+                "resync": true
+              }
+            }
+          ],
+          "keepDays": 90
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 65,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": []
+}

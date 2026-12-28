@@ -3,18 +3,19 @@
 //! waybill form).
 
 use crate::documents::waybill::Waybill;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
-use kernel::{Hours, Percent};
+use module_sdk_ledger::kernel::{Hours, Percent};
 
 use crate::domain::coefficients::CoefficientCode;
 use crate::domain::norms::{Km, SegmentKind, Tkm};
 use crate::queries::norm_calc::{self, NormCalcResult, RouteInput};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct NormCalcInput {
         org: ["required", "uuid"],
@@ -53,15 +54,19 @@ impl Query for NormCalculate {
     ];
     /// No such vehicle in the organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = NormCalcInput;
     type Output = NormCalcResult;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: NormCalcInput, ctx: &engine::ReadCtx<'_>) -> Result<NormCalcResult> {
+    fn execute(
+        &self,
+        input: NormCalcInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<NormCalcResult> {
         let routes: Vec<RouteInput> = input
             .routes
             // saturate: a request without routes has none
@@ -78,7 +83,7 @@ impl Query for NormCalculate {
             ctx,
             &input.org,
             &norm_calc::NormCalcRequest {
-                vehicle: engine::typed::Ref::new(*input.vehicle),
+                vehicle: Ref::new(*input.vehicle),
                 date: *input.date,
                 routes,
                 equipment_hours: input.equipment_hours.map(|h| Hours::new(h.into_inner())),

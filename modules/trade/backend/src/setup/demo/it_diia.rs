@@ -8,12 +8,12 @@
 //! calendar month ([`Demo::calendar_index`], which with the volume off is the same as the index of
 //! the story).
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::demo::{Demo, DemoPart, DemoRun, id_of};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::demo::{Demo, DemoPart, DemoRun, id_of};
+use module_sdk_ledger::kinds::{Contract, Counterparty, ExpenseItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 
 use super::{one, price_of, service_row};
 use crate::documents::model::{PricesFields, VatMode};
@@ -111,8 +111,16 @@ fn rent(demo: &mut Demo<'_, '_>) -> Result<()> {
     let receipt = service_receipt(
         demo,
         d1,
-        (cp, contract, format!("ОР-{m:02}")),
-        (item, RENT, expense),
+        SupplierDeal {
+            counterparty: Ref::new(cp),
+            contract: Ref::new(contract),
+            number: format!("ОР-{m:02}"),
+        },
+        Service {
+            item,
+            price: RENT,
+            expense,
+        },
     )?;
     let id = id_of(&receipt)?;
     demo.put(
@@ -132,8 +140,16 @@ fn subscription(demo: &mut Demo<'_, '_>) -> Result<()> {
     let receipt = service_receipt(
         demo,
         d3,
-        (cp, contract, format!("INV-CC-{m:02}")),
-        (item, SAAS_USD, expense),
+        SupplierDeal {
+            counterparty: Ref::new(cp),
+            contract: Ref::new(contract),
+            number: format!("INV-CC-{m:02}"),
+        },
+        Service {
+            item,
+            price: SAAS_USD,
+            expense,
+        },
     )?;
     let id = id_of(&receipt)?;
     // The amount as text (`"600"`): the cash part pays it in the form it is left in.
@@ -141,7 +157,7 @@ fn subscription(demo: &mut Demo<'_, '_>) -> Result<()> {
         "payable.saas",
         json!({"doc": id, "amount": SAAS_USD.to_string()}),
     )?;
-    demo.leave(&engine::demo::ReverseChargeReceipt(id))
+    demo.leave(&module_sdk_ledger::demo::ReverseChargeReceipt(id))
 }
 
 /// 25th — the act to the Ukrainian customer 100 000.00 + VAT 20 000.00 (the VAT part issues its tax
@@ -157,7 +173,7 @@ fn domestic_act(demo: &mut Demo<'_, '_>) -> Result<()> {
     let row = service_row(item, one(), price_of(DOMESTIC)?);
     let tables = Body::new().table(SalesInvoiceTables::F.services, [row]);
     let act = demo.post(SalesInvoice::CODE, d25, header.into(), tables.into())?;
-    demo.leave(&engine::demo::InvoiceOfAct(id_of(&act)?))?;
+    demo.leave(&module_sdk_ledger::demo::InvoiceOfAct(id_of(&act)?))?;
     demo.put("receivable.domestic", json!({"amount": DOMESTIC_WITH_VAT}))
 }
 
@@ -178,8 +194,16 @@ fn subcontractor(demo: &mut Demo<'_, '_>) -> Result<()> {
     let receipt = service_receipt_of(
         demo,
         d26,
-        (cp, contract, format!("А-{m:02}")),
-        (item, SUBCONTRACTOR, expense),
+        SupplierDeal {
+            counterparty: Ref::new(cp),
+            contract: Ref::new(contract),
+            number: format!("А-{m:02}"),
+        },
+        Service {
+            item,
+            price: SUBCONTRACTOR,
+            expense,
+        },
         project,
     )?;
     demo.put(
@@ -209,14 +233,27 @@ fn export_act(demo: &mut Demo<'_, '_>) -> Result<()> {
     demo.put("receivable.export", json!({"amount": EXPORT_USD[i]}))
 }
 
-/// Posts a receipt of one unit of a service to administrative expenses (92) at `price`. Takes the
-/// supplier, its contract and the incoming number `(cp, contract, number)` (the incoming date is
-/// the date) and the service `(item, price, expense item)`.
+/// The supplier of a service, its contract and its incoming number.
+struct SupplierDeal {
+    counterparty: Ref<Counterparty>,
+    contract: Ref<Contract>,
+    number: String,
+}
+
+/// A service bought: the item, its price and the expense item.
+struct Service {
+    item: Id,
+    price: i64,
+    expense: Id,
+}
+
+/// Posts a receipt of one unit of a service to administrative expenses (92); the incoming date is
+/// `date`.
 fn service_receipt(
     demo: &mut Demo<'_, '_>,
     date: Date,
-    deal: (Id, Id, String),
-    service: (Id, i64, Id),
+    deal: SupplierDeal,
+    service: Service,
 ) -> Result<Value> {
     service_receipt_of(demo, date, deal, service, None)
 }
@@ -226,25 +263,27 @@ fn service_receipt(
 fn service_receipt_of(
     demo: &mut Demo<'_, '_>,
     date: Date,
-    (cp, contract, number): (Id, Id, String),
-    (item, price, expense): (Id, i64, Id),
+    deal: SupplierDeal,
+    service: Service,
     analytics: Option<(String, Id)>,
 ) -> Result<Value> {
     let f = PurchaseReceiptHeader::F;
     let header = Body::new()
-        .set(f.counterparty, Ref::new(cp))
-        .set(f.contract, Ref::new(contract))
-        .set(f.supplier_number, number)
+        .set(f.counterparty, deal.counterparty)
+        .set(f.contract, deal.contract)
+        .set(f.supplier_number, deal.number)
         .set(f.supplier_date, date);
-    let row = service_row(item, one(), Price::from_int(price)).set(
+    let row = service_row(service.item, one(), Price::from_int(service.price)).set(
         ReceiptServiceRow::F.expense,
         CostAddress::by_kind(
             acc::ADMINISTRATIVE_EXPENSES.account(),
-            [(ExpenseItem::CODE, Some(expense))].into_iter().chain(
-                analytics
-                    .as_ref()
-                    .map(|(code, id)| (code.as_str(), Some(*id))),
-            ),
+            [(ExpenseItem::CODE, Some(service.expense))]
+                .into_iter()
+                .chain(
+                    analytics
+                        .as_ref()
+                        .map(|(code, id)| (code.as_str(), Some(*id))),
+                ),
         )?,
     );
     demo.post(

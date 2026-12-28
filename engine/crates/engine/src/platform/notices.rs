@@ -11,6 +11,20 @@ use crate::platform::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeS
 
 crate::notices! {
     pub enum PlatformNotice {
+        /// A message that a module over the books puts above the table of its own report
+        /// (`module_sdk::report::ReportTable::notices`). The contract carries only its text, so the
+        /// notice has one code for all such modules and names the module.
+        ModuleReportNote = "engine.module_report_note" => NoticeSpec {
+            label: "Примітка модуля до звіту",
+            kind: NoticeKind::Info,
+            condition: "Звіт модуля над обліком додав до таблиці примітку (наприклад, за період \
+                        немає даних, з яких він рахує)",
+            norm: NoticeNorm::Program {
+                reason: "Зміст примітки визначає модуль, тому програма показує його разом з \
+                         назвою модуля",
+            },
+            fix: Fix::Informational,
+        },
         /// A step had nothing to do and says why (no silent skip).
         StepSkipped = "engine.step_skipped" => NoticeSpec {
             label: "Крок закриття пропущено",

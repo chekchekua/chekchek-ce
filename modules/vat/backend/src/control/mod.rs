@@ -25,7 +25,7 @@ pub mod queries;
 pub mod reports;
 pub mod rules;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the closing step `vat.control` and the reports of the controls (`vat.control`,
 /// `vat.first_event`).

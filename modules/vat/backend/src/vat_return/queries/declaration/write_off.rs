@@ -19,17 +19,16 @@
 //! the debt before the write-off is of its latest ones; the write-off takes the oldest of them —
 //! their limitation period passes first (unverified: the norm names no order). The credit is that
 //! of the tax invoices of these supplies alone ([`supplies`]): a supply without a registered tax
-//! invoice bore none, whatever the other invoices of the contract are (п. 198.6 ПКУ). Of the VAT of
-//! the part of an invoice the liabilities of п. 198.5, 199.1 ПКУ charged on it at the
+//! invoice bore none, whatever the other invoices of the contract are (п. 198.6 ПКУ). Of the VAT of the part of an invoice the liabilities of п. 198.5, 199.1 ПКУ charged on it at the
 //! purchase are left out: the credit was compensated already (Порядок № 1307 п. 11 — goods «за
 //! якими не були нараховані податкові зобов'язання»; unverified). A part of the debt without a
 //! registered tax invoice bore no credit.
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::prelude::*;
-use engine::rule_start::acts_on;
-use engine::settlements::Side;
-use engine::typed::{AnyDocRef, Ref, RegisterRecord};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::rule_start::acts_on;
+use module_sdk_ledger::settlements::{SettlementKey, Side};
+use module_sdk_ledger::typed::{AnyDocRef, Ref, RegisterRecord};
 
 use self::supplies::{Credit, Invoice};
 use super::line15::SelfInvoiced;
@@ -214,15 +213,18 @@ fn parts(
     let (Some(counterparty), Some(contract)) = (key.counterparty, key.contract) else {
         return Ok(Vec::new());
     };
-    let debt = engine::settlements::balance_at(
+    let settled = SettlementKey {
+        counterparty: Ref::new(counterparty),
+        contract: Ref::new(contract),
+        side: Side::Supplier,
+    };
+    let debt = module_sdk_ledger::settlements::balance_at(
         ctx,
         org,
         moment.date,
         MomentBound::Before(moment),
-        &engine::registers::Exclude::none(),
-        Ref::new(counterparty),
-        Ref::new(contract),
-        Side::Supplier,
+        &module_sdk_ledger::registers::Exclude::none(),
+        settled,
     )?
     .debt();
     let mut invoices: Vec<Invoice> = Vec::new();
@@ -238,23 +240,30 @@ fn parts(
     }
     invoices.sort_by_key(|i| (i.drawn, i.doc.moment()));
     let credits = if acts_on(ctx, org, &WRITE_OFF_BY_SUPPLIES, moment.date)? {
-        supplies::credits(ctx, org, (counterparty, contract), moment, invoices)?
+        supplies::credits(ctx, org, settled, moment, &invoices)?
     } else {
         invoices
-            .into_iter()
-            .map(|i| Credit {
+            .iter()
+            .enumerate()
+            .map(|(at, i)| Credit {
                 left: i.left,
-                invoice: Some(i.doc),
+                invoice: Some(at),
             })
             .collect()
     };
     let lefts: Vec<Amount> = credits.iter().map(|c| c.left).collect();
-    let unpaid = unpaid_written_off(&lefts, debt, gross);
+    // An invoice of several supplies has one part of the credit.
+    let mut unpaid = vec![Amount::ZERO; invoices.len()];
+    for (credit, part) in credits.iter().zip(unpaid_written_off(&lefts, debt, gross)) {
+        if let Some(at) = credit.invoice {
+            unpaid[at] += part;
+        }
+    }
     let mut out = Vec::new();
-    for (credit, part) in credits.iter().zip(unpaid) {
-        let Some(doc) = credit.invoice.as_ref().filter(|_| part.is_positive()) else {
+    for (Invoice { doc, .. }, part) in invoices.iter().zip(unpaid) {
+        if !part.is_positive() {
             continue;
-        };
+        }
         let (mut base, mut vat) = (Amount::ZERO, Amount::ZERO);
         for s in sums_by_rate(doc.rows(ROWS))?.values() {
             base += s.base;

@@ -2,8 +2,9 @@
 //! of a month that does not comply with the requirements, posted by the closing step
 //! `payroll.diia_city_check`.
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DataClass;
 
 /// Information register of the surcharges of a month that does not comply, by person. The step
 /// `payroll.diia_city_check` writes it whenever it accrues them, even when the month's compliance
@@ -15,8 +16,8 @@ pub fn def() -> InfoRegisterDef {
     InfoRegisterDef::new(
         SURCHARGES,
         "Дія Сіті: донарахування за місяць невідповідності",
-        engine::Overlap::Exclusive,
-        engine::typed::DataClass::ClosingInput,
+        module_sdk_ledger::Overlap::Exclusive,
+        DataClass::ClosingInput,
     )
     .org_scoped()
     .value(FieldMeta::amount(

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../format/shared_start.dart';
 import '../../providers.dart';
 import '../../storage/key_value_store.dart';
 import '../../ui_prefs.dart';
@@ -17,6 +18,7 @@ import '../input_mode/menu_click/menu_click.dart';
 import '../input_mode/finger_tap/finger_tap.dart';
 import '../input_mode/input_mode.dart';
 import '../overflow_text/overflow_text.dart';
+import '../actions/action_host/action_host.dart';
 import '../actions/action_menu/action_menu.dart';
 import '../actions/app_commands.dart';
 import '../columns_dialog/columns_dialog.dart';
@@ -210,58 +212,129 @@ class GridColumn<T> {
 /// minimum while the long ones kept theirs (that would cut «Вид документа» and
 /// «Контрагент» of a journal to a few letters at 1280×700). All grids use this
 /// rule: lists, document tables and reports.
+///
+/// [needs] is the width each flexible column needs to show its values whole
+/// (`null` or no entry: unknown, no limit). No column gets more than it needs
+/// while another one is cut: what a short column would leave empty goes to the
+/// cut ones, and only what is left when every value is whole is shared by flex
+/// again. So a text is never cut beside free room («Стан ЄРПН» of the registry
+/// at 1920×1080).
 List<double> layoutColumns(
   List<({double? width, int flex, double minWidth})> cols,
-  double available,
-) {
+  double available, {
+  List<double?> needs = const [],
+}) {
+  double? needOf(int i) => i < needs.length && needs[i] != null
+      ? math.max(needs[i]!, cols[i].minWidth)
+      : null;
   final widths = [for (final c in cols) c.width];
-  var free = [
+  final stretching = [
     for (var i = 0; i < cols.length; i++)
       if (cols[i].width == null) i,
   ];
+  var free = stretching;
   while (free.isNotEmpty) {
-    final used = widths.fold<double>(0, (s, w) => s + (w ?? 0));
-    final remaining = available - used;
-    final flexSum = free.fold<int>(0, (s, i) => s + cols[i].flex);
-    final short = [
+    final shares = _sharesOf(cols, widths, free, available);
+    final whole = [
       for (final i in free)
+        if (needOf(i) case final need? when shares[i]! > need) i,
+    ];
+    if (whole.isEmpty) {
+      shares.forEach((i, w) => widths[i] = w);
+      break;
+    }
+    for (final i in whole) {
+      widths[i] = needOf(i);
+    }
+    free = [
+      for (final i in free)
+        if (!whole.contains(i)) i,
+    ];
+  }
+  // Every value is whole and room is left: it is shared as without the needs.
+  final spare = available - widths.fold<double>(0, (s, w) => s + (w ?? 0));
+  final flexSum = stretching.fold<int>(0, (s, i) => s + cols[i].flex);
+  if (spare > 0 && flexSum > 0) {
+    for (final i in stretching) {
+      widths[i] = widths[i]! + spare * cols[i].flex / flexSum;
+    }
+  }
+  return [for (final w in widths) w ?? 0];
+}
+
+/// The widths of the columns [free] of [cols] in the room that the [widths]
+/// already set leave in [available]: by flex, none below its minimum.
+Map<int, double> _sharesOf(
+  List<({double? width, int flex, double minWidth})> cols,
+  List<double?> widths,
+  List<int> free,
+  double available,
+) {
+  final shares = <int, double>{};
+  var rest = free;
+  final taken = widths.fold<double>(0, (s, w) => s + (w ?? 0));
+  while (rest.isNotEmpty) {
+    final remaining =
+        available - taken - shares.values.fold<double>(0, (s, w) => s + w);
+    final flexSum = rest.fold<int>(0, (s, i) => s + cols[i].flex);
+    final short = [
+      for (final i in rest)
         if (flexSum == 0 ||
             remaining * cols[i].flex / flexSum < cols[i].minWidth)
           i,
     ];
     if (short.isEmpty) {
-      for (final i in free) {
-        widths[i] = remaining * cols[i].flex / flexSum;
+      for (final i in rest) {
+        shares[i] = remaining * cols[i].flex / flexSum;
       }
       break;
     }
     for (final i in short) {
-      widths[i] = cols[i].minWidth;
+      shares[i] = cols[i].minWidth;
     }
-    free = [
-      for (final i in free)
+    rest = [
+      for (final i in rest)
         if (!short.contains(i)) i,
     ];
   }
-  return [for (final w in widths) w ?? 0];
+  return shares;
 }
+
+/// [cols] whose minimum widths are no wider than what they need ([needs], as in
+/// [layoutColumns]). A minimum is for a column with more to show than fits in
+/// it: a short one («Автор» of a journal with no names) holds no room that a cut
+/// text beside it could use.
+List<({double? width, int flex, double minWidth})> withinNeeds(
+  List<({double? width, int flex, double minWidth})> cols,
+  List<double?> needs,
+) => [
+  for (var i = 0; i < cols.length; i++)
+    if (cols[i].width == null &&
+        i < needs.length &&
+        needs[i] != null &&
+        needs[i]! < cols[i].minWidth)
+      (width: null, flex: cols[i].flex, minWidth: needs[i]!)
+    else
+      cols[i],
+];
 
 /// [cols] widened toward [oneLine], the widths of their labels on one line,
 /// while the table has room: a measured column by its width, a text column by
-/// its minimum width. The room that the fixed widths and the minimums of the
-/// stretching columns leave in [available] goes to the labels first, in column
-/// order, and the rest to the stretching columns. A one-line header keeps one
-/// more table row in view than a two-line one (a document at 1280×700,
-/// `DsForm.tableBudgetRows`). A narrow window keeps the labels in two lines,
-/// never cut.
+/// its minimum width. The room is what the fixed widths and the [needs] of the
+/// stretching columns (their minimums, if a need is not known) leave in
+/// [available]: a label takes a second line before a text of the table is cut.
+/// A one-line header keeps one more table row in view than a two-line one (a
+/// document at 1280×700, `DsForm.tableBudgetRows`).
 List<({double? width, int flex, double minWidth})> widenToLabels(
   List<({double? width, int flex, double minWidth})> cols,
   List<double> oneLine,
-  double available,
-) {
+  double available, {
+  List<double?> needs = const [],
+}) {
   var spare = available;
-  for (final c in cols) {
-    spare -= c.width ?? c.minWidth;
+  for (final (i, c) in cols.indexed) {
+    final need = i < needs.length ? needs[i] ?? 0.0 : 0.0;
+    spare -= c.width ?? math.max(c.minWidth, need);
   }
   if (spare <= 0) return cols;
   return [
@@ -344,13 +417,14 @@ List<({double? width, int flex, double minWidth})> giveEmptyRoom(
 List<double> layoutColumnsWithGutter(
   List<({double? width, int flex, double minWidth})> cols,
   double available,
-  double gutter,
-) {
+  double gutter, {
+  List<double?> needs = const [],
+}) {
   final place = math.max(0.0, available - gutter);
-  final widths = layoutColumns(cols, place);
+  final widths = layoutColumns(cols, place, needs: needs);
   final total = widths.fold<double>(0, (a, b) => a + b);
   if (gutter <= 0 || total <= place) return widths;
-  final full = layoutColumns(cols, available);
+  final full = layoutColumns(cols, available, needs: needs);
   final fullTotal = full.fold<double>(0, (a, b) => a + b);
   if (fullTotal > available) return widths; // too wide either way: scroll
   final excess = fullTotal - place;
@@ -1194,7 +1268,7 @@ class DenseTableState<T> extends State<DenseTable<T>>
   ({int pointer, int row, Offset where})? _finger;
 
   void _onRowPointerDown(PointerDownEvent event, int i) {
-    focusNode.requestFocus();
+    takeKeyboard(focusNode);
     if (_shiftPress) {
       // Shift+click extends the copy range ([_onCellPointerDown]): the cursor
       // row stays and no double click is counted.
@@ -1898,6 +1972,8 @@ class DenseTableState<T> extends State<DenseTable<T>>
           // Ctrl+Enter (⌘↵ on a Mac) belongs to the page: «Провести».
           !keyboard.isControlPressed &&
           !AppCommands.primaryHeld &&
+          // Alt+Enter too, where the page has an action with that key.
+          !(keyboard.isAltPressed && ActionHost.takesKey(context, event)) &&
           widget.onActivate != null) {
         _activate(selected);
         return KeyEventResult.handled;
@@ -2373,9 +2449,15 @@ class DenseTableState<T> extends State<DenseTable<T>>
     final words = columns.any((c) => c.role.words);
     final specs = [for (final c in columns) _specOf(c, words: words)];
     final place = math.max(0.0, available - gutter);
+    final needs = [for (final c in columns) c.role.words ? _need(c) : null];
     return layoutColumnsWithGutter(
       widenToLabels(
-        giveEmptyRoom(specs, [for (final c in columns) _emptyFloor(c)], place),
+        withinNeeds(
+          giveEmptyRoom(specs, [
+            for (final c in columns) _emptyFloor(c),
+          ], place),
+          needs,
+        ),
         [
           for (final c in columns)
             c.role != ColumnRole.mark && !_widths.containsKey(_widthKey(c))
@@ -2387,23 +2469,45 @@ class DenseTableState<T> extends State<DenseTable<T>>
                 : 0,
         ],
         place,
+        needs: needs,
       ),
       available,
       gutter,
+      needs: needs,
     );
   }
+
+  /// The room that the icon and the padding of a badge or a pill take beside
+  /// its text.
+  static final double _statusChrome =
+      DsStatus.icon + DsSpace.xs + DsStatus.pillPadding.horizontal;
+
+  /// The width at which a column of words [c] shows its widest value whole (a
+  /// column with its own cell may draw a pill). Grows only, as a measured
+  /// width.
+  double _need(GridColumn<T> c) => _rowsNow()['\u0002${c.id}'] ??= () {
+    final kept = _measuredWidths['\u0002${c.id}'] ?? 0;
+    final widest = _widest(c) + (c.builder == null ? 0 : _statusChrome);
+    return _measuredWidths['\u0002${c.id}'] = math.max(
+      math.max(widest, _labelWidth(c)),
+      kept,
+    );
+  }();
 
   /// The least width that a measured column [c], empty in every row, may shrink
   /// to when it gives up room: its label in two lines ([giveEmptyRoom]). `null`
   /// if it has values or the user set its width.
   double? _emptyFloor(GridColumn<T> c) {
     if (!c.role.measured || _widths.containsKey(_widthKey(c))) return null;
-    // 1 means empty in every row, 0 means it has a value (computed once per set
-    // of rows)
-    final empty = _rowsNow()['\u0001${c.id}'] ??=
-        widget.rows.any((r) => c.value(r).isNotEmpty) ? 0 : 1;
-    return empty == 1 ? _labelWidth(c) : null;
+    return _isEmpty(c) ? _labelWidth(c) : null;
   }
+
+  /// Whether [c] is empty in every row (computed once per set of rows: 1 means
+  /// empty, 0 means it has a value).
+  bool _isEmpty(GridColumn<T> c) =>
+      (_rowsNow()['\u0001${c.id}'] ??=
+          widget.rows.any((r) => c.value(r).isNotEmpty) ? 0 : 1) ==
+      1;
 
   /// The width the layout gives [c] ([ColumnRole]): the user's own (a dragged
   /// edge), the width of a measured column (fixed while the table has [words]
@@ -2416,10 +2520,13 @@ class DenseTableState<T> extends State<DenseTable<T>>
       return (width: own, flex: c.flex, minWidth: 0);
     }
     return switch (c.role) {
+      // Empty in every row, it takes no more than its label.
       ColumnRole.text => (
         width: null,
         flex: c.flex,
-        minWidth: math.max(DsGrid.textColumnMinWidth, _labelWidth(c)),
+        minWidth: _isEmpty(c)
+            ? _labelWidth(c)
+            : math.max(DsGrid.textColumnMinWidth, _labelWidth(c)),
       ),
       // The text that identifies a row stays whole up to its readable words.
       ColumnRole.name => (
@@ -2476,9 +2583,7 @@ class DenseTableState<T> extends State<DenseTable<T>>
   /// number is never narrower).
   double _measured(GridColumn<T> c) => _rowsNow()[c.id] ??= () {
     var w = _widest(c, sample: c.sample);
-    if (c.role == ColumnRole.status && w > 0) {
-      w += DsStatus.icon + DsSpace.xs;
-    }
+    if (c.role == ColumnRole.status && w > 0) w += _statusChrome;
     final now = math.max(w, _labelWidth(c));
     final kept = _measuredWidths[c.id] ?? 0;
     return _measuredWidths[c.id] = math.max(now, kept);
@@ -2500,6 +2605,18 @@ class DenseTableState<T> extends State<DenseTable<T>>
     return _measuredWidths[c.id] = math.max(now, kept);
   }();
 
+  /// The beginnings the values of a column of words share ([sharedStarts]) by
+  /// [GridColumn.id], for the current rows.
+  final Map<String, Map<String, int>> _shared = {};
+
+  Map<String, int> _sharedOf(GridColumn<T> c) {
+    if (!c.role.words) return const {};
+    _rowsNow();
+    return _shared[c.id] ??= sharedStarts([
+      for (final r in widget.rows) c.value(r),
+    ]);
+  }
+
   /// The widths measured for the current rows ([_measuredNow]) by
   /// [GridColumn.id]; cleared when the rows change.
   Map<String, double> _rowsNow() {
@@ -2507,6 +2624,7 @@ class DenseTableState<T> extends State<DenseTable<T>>
     if (_measuredRows != rows) {
       _measuredRows = rows;
       _measuredNow.clear();
+      _shared.clear();
     }
     return _measuredNow;
   }
@@ -3014,6 +3132,10 @@ class DenseTableState<T> extends State<DenseTable<T>>
                                     columns[c].builder?.call(context, row) ??
                                     OverflowText(
                                       columns[c].value(row),
+                                      sharedStart:
+                                          _sharedOf(columns[c])[columns[c]
+                                              .value(row)] ??
+                                          0,
                                       tooltip: columns[c].tooltip?.call(row),
                                       style: style
                                           .cellText(numeric: columns[c].numeric)

@@ -2,10 +2,10 @@
 //! `fuel.norms` [vehicle] that «Наказ про норми витрат палива» writes (from its date, a row
 //! of a vehicle replaces the whole set of norms and coefficients of that vehicle).
 
-use engine::core_catalogs::Vehicle;
-use engine::prelude::*;
-use engine::typed::{InfoRecordValue, Ref};
-use kernel::Percent;
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{InfoRecordValue, Ref};
 
 use crate::domain::coefficients::CoefficientCode;
 use crate::domain::norms::{Coefficient, VehicleNorm};
@@ -39,7 +39,7 @@ impl NormsInForce {
 
 /// The norms of `vehicle` in force on `date` (the latest order up to that date).
 pub fn norms_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     vehicle: Ref<Vehicle>,
     date: Date,
@@ -48,10 +48,13 @@ pub fn norms_on(
         return Ok(None);
     };
     let r = NormsRecord::from_record(&rec)?;
+    // The order rejects a blank base norm. A record without it is damaged: with a zero norm the
+    // whole consumption of the vehicle would be above the norm.
+    let base = r.base_norm.ok_or_else(|| {
+        Error::internal("Норми витрати палива: у записі регістра немає базової норми")
+    })?;
     let norm = VehicleNorm {
-        // saturate: a blank base norm in a stored record counts as none; the order rejects a blank
-        // one
-        base: r.base_norm.unwrap_or_default(),
+        base,
         transport: r.transport_norm,
         transport_outside: r.transport_norm_outside,
         trailer_mass: r.trailer_mass,

@@ -3,6 +3,9 @@
 // back into the block; «Адреса витрат» shows each type once (a type that is a
 // subconto of the account is its subconto field); the default of a type says
 // where it came from.
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/api/ledger_api.dart';
 import 'package:oblik/core/json.dart';
@@ -16,6 +19,7 @@ AnalyticsField _type(
   String code,
   String label, {
   List<(String, Presence)> accounts = const [],
+  Set<String> costObjectOn = const {},
 }) => AnalyticsField.fromJson({
   'analyticType': code,
   'label': label,
@@ -27,7 +31,12 @@ AnalyticsField _type(
   },
   'accounts': [
     for (final (mask, p) in accounts)
-      {'mask': mask, 'presence': p.wire, 'role': 'DIMENSION'},
+      {
+        'mask': mask,
+        'presence': p.wire,
+        'role': (costObjectOn.contains(mask) ? Role.costObject : Role.dimension)
+            .wire,
+      },
   ],
   // As the server decides it: each account of the chart goes by the most
   // specific mask that covers it.
@@ -148,6 +157,18 @@ void main() {
       expect(_blocks.expandColumns([dr]).first.label, 'Проєкт');
     });
 
+    test('the condition of the block goes to the columns of its types', () {
+      const block = FieldMeta(
+        name: 'analytics',
+        label: 'Аналітика',
+        kind: FieldKind.analytics,
+        visibleWhen: Condition.fieldNotIn('direction', ['']),
+      );
+      final project = _blocks.expandColumns([block]).first;
+      expect(project.isVisibleIn({'direction': 'IDLE'}), isTrue);
+      expect(project.isVisibleIn({}), isFalse);
+    });
+
     test('the choice of a field of a type names its block', () {
       expect(
         AnalyticsBlocks.fieldOfChoice([
@@ -166,6 +187,29 @@ void main() {
         AnalyticsBlocks.fieldOfChoice([_counterparty, _block], 'counterparty'),
         'counterparty',
       );
+    });
+
+    test('the choice of a part the address declares names the part', () {
+      const address = FieldMeta(
+        name: 'expense',
+        label: 'Рахунок витрат',
+        kind: FieldKind.costAddress,
+        parts: [
+          FieldMeta(name: 'account', label: 'Рахунок', kind: FieldKind.account),
+          FieldMeta(
+            name: 'analytics.item',
+            label: 'Продукція',
+            kind: FieldKind.ref,
+            refType: 'item',
+          ),
+        ],
+      );
+      String field(String name) =>
+          AnalyticsBlocks.fieldOfChoice(const [_counterparty, address], name);
+      expect(field('expense.account'), 'expense.account');
+      expect(field('expense.analytics.item'), 'expense.analytics.item');
+      // A kind the address does not declare: a type of the organization.
+      expect(field('expense.analytics.projects.project'), 'expense');
     });
 
     test('no type — no field', () {
@@ -337,6 +381,29 @@ void main() {
       );
       expect(columns[1].label, 'Підрозділ');
       expect(columns[1].visibleWhen, isNull);
+    });
+
+    test('a row on 91 of the advance report has a division, a row on 92 has '
+        'none', () {
+      final report = (asJsonList(
+        jsonDecode(
+          File('test/support/meta/document_types.json').readAsStringSync(),
+        ),
+      )).map(asJsonMap).firstWhere((d) => d['code'] == 'cash.advance_report');
+      final table = asJsonList(report['tables'])
+          .map(asJsonMap)
+          .firstWhere((t) => t['name'] == 'expenses');
+      final address = asJsonList(table['fields'])
+          .map((f) => FieldMeta.fromJson(asJsonMap(f)))
+          .firstWhere((f) => f.name == 'expense');
+
+      final division = AnalyticsBlocks.none
+          .expandColumns([address], accounts: _accounts)
+          .singleWhere((c) => c.name == 'expense.analytics.division');
+
+      expect(division.label, 'Підрозділ');
+      expect(division.visibleWhen!.holdsIn({'expense.account': '91'}), isTrue);
+      expect(division.visibleWhen!.holdsIn({'expense.account': '92'}), isFalse);
     });
 
     test('without an account — the account only', () {
@@ -516,6 +583,38 @@ void main() {
       // The rules keep «Підрозділ» on 9…, «Проєкт» on 92.
       expect(names('92'), isNot(contains('expense.analytics.division')));
       expect(names('92'), contains('expense.analytics.projects.project'));
+    });
+
+    test('an address without a cost object shows no field for a type that is '
+        'one on the account and keeps it where it is a dimension', () {
+      final blocks = AnalyticsBlocks([
+        _type(
+          'projects.project',
+          'Проєкт',
+          accounts: [('23', Presence.allowed), ('92', Presence.allowed)],
+          costObjectOn: {'23'},
+        ),
+      ]);
+      String names(FieldMeta address, String account) => [
+        for (final f in blocks.expand(
+          [address],
+          values: {
+            address.name: {'account': account},
+          },
+          accounts: _accounts,
+          kinds: _kinds,
+        ))
+          f.name,
+      ].join(' ');
+      final wages = FieldMeta.fromJson({
+        ...wage.toJson(),
+        'noCostObject': true,
+      });
+
+      expect(names(wages, '23'), isNot(contains('projects.project')));
+      expect(names(wages, '92'), contains('projects.project'));
+      // the address of other expenses takes the cost object
+      expect(names(wage, '23'), contains('projects.project'));
     });
 
     test('a kind the address hides is no column of a row', () {

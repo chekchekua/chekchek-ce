@@ -1,6 +1,6 @@
 // This is how the client of a build is composed. The shell knows no module, so
 // the rule for removing modules lives here, and the modules and their
-// requirements come from the entry point of an edition (`lib/modules.dart` of
+// requirements come from the entry point of an edition (`edition/client/lib/modules.dart` of
 // the open program).
 import 'client_module.dart';
 

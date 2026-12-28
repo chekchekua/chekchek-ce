@@ -1,20 +1,26 @@
-//! The tax credit of a period by document (lines 10.1–10.3, 11.x, 13.1, 14 of the return): the
+//! The tax credit of a period by document (lines 10.1–10.3, 11.x, 13.1, 14 of the return), with a
+//! tax invoice or by a document of п. 201.11 ПКУ: the
 //! items the layers of table 1 of Д2 are built from (`crate::vat_return::domain::layers`).
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::Kind as _;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind as _;
+use module_sdk_ledger::typed::TypedRow;
 
+use crate::invoices::documents::incoming_tax_invoice::drawn_on;
 use crate::registers::vat_invoices::REGISTER;
 use crate::vat_return::domain::layers::{CreditItem, IPN_NONRESIDENT};
+use crate::vat_return::queries::declaration::document_credit::document_credits;
 
-fn ipn_of(ctx: &dyn engine::BoundedReads, id: Option<Id>) -> Result<String> {
+fn ipn_of(ctx: &dyn module_sdk_ledger::BoundedReads, id: Option<Id>) -> Result<String> {
     Ok(match id {
         Some(id) => ctx
             .catalog_item_opt(&id)?
-            .map(|i| i.data.read(engine::core_catalogs::CounterpartyData::F.ipn))
+            .map(|i| {
+                i.data
+                    .read(module_sdk_ledger::core_catalogs::CounterpartyData::F.ipn)
+            })
             .transpose()?
             .flatten()
             .map(|s| s.trim().to_string())
@@ -26,16 +32,14 @@ fn ipn_of(ctx: &dyn engine::BoundedReads, id: Option<Id>) -> Result<String> {
 
 /// The tax credit of a period by document (lines 10.1–10.3, 11.x, 13.1, 14).
 pub(super) fn credit_items(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     period: Period,
 ) -> Result<Vec<CreditItem>> {
     let own_ipn = ctx
-        .catalog_item_of(engine::kinds::Organization::CODE, org)?
+        .catalog_item_of(module_sdk_ledger::kinds::Organization::CODE, org)?
         .data
-        .read(engine::core_catalogs::OrganizationData::F.ipn)?
-        // saturate: an organization without the ІПН has none
-        .unwrap_or_default()
+        .read_or_default(module_sdk_ledger::core_catalogs::OrganizationData::F.ipn)?
         .trim()
         .to_string();
     let mut by_recorder: BTreeMap<(Moment, Id), CreditItem> = BTreeMap::new();
@@ -79,8 +83,7 @@ pub(super) fn credit_items(
             )?
         };
         let drawn = match ctx.document_opt(&m.recorder_id)? {
-            // saturate: an invoice without the supplier's date counts as drawn up on its own date
-            Some(d) => Period::of(d.header.get_date("supplierDate")?.unwrap_or(d.date)),
+            Some(d) => Period::of(drawn_on(&d)?),
             None => period,
         };
         by_recorder.insert(
@@ -94,6 +97,17 @@ pub(super) fn credit_items(
         );
     }
     let mut out: Vec<CreditItem> = by_recorder.into_values().collect();
+    // The credit without a tax invoice (п. 201.11 ПКУ) is in lines 10.1–10.3 too: by the seller's
+    // ІПН and the month of the ticket, the bill or the receipt, as in table 2.1 of Д1.
+    for credit in document_credits(ctx, org, period)? {
+        let ipn = ipn_of(ctx, credit.counterparty)?;
+        out.push(CreditItem {
+            moment: credit.moment,
+            ipn: if ipn.is_empty() { own_ipn.clone() } else { ipn },
+            drawn: Period::of(credit.drawn_on),
+            vat: credit.vat,
+        });
+    }
     // Customs VAT of the month (lines 11.x) goes under the payer's own ІПН (unverified), as one
     // layer dated on the last day of the month.
     let customs: Amount = crate::queries::customs::customs_by_rate(

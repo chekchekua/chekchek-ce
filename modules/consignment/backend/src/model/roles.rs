@@ -2,7 +2,7 @@
 //! `counterparty` field, and the role is data. The labels and norms come from the glossary of the
 //! program.
 
-use engine::meta::{PartyRole, PartySide};
+use module_sdk_ledger::meta::{PartyRole, PartySide};
 
 /// Комісіонер: the party that sells our goods in its own name on our behalf for a fee (ЦКУ
 /// ст. 1011); it owes us the proceeds and we owe it the fee, so the role has no single side of
@@ -34,3 +34,21 @@ pub const AGENT_OR_PROCESSOR: PartyRole = PartyRole::new(
     "Комісіонер (переробник)",
     "ЦКУ, ст. 1021 ч. 1 (комісіонер відповідає за втрату, нестачу або пошкодження майна комітента); ст. 840 ч. 1, ст. 841 (переробник — підрядник: неправильне використання матеріалу замовника, втрата чи пошкодження майна); ст. 842 (ризик випадкового знищення матеріалу до строку здачі роботи — на замовникові)",
 );
+
+/// Замовник переробки: the owner of the raw materials that we process (ЦКУ ст. 837, 840; пп.
+/// 14.1.41 ПКУ). It owes us the fee for the service.
+pub const TOLLING_CUSTOMER: PartyRole = PartyRole::new(
+    "TOLLING_CUSTOMER",
+    "Замовник переробки",
+    "ЦКУ, ст. 837 (договір підряду), ст. 840 (робота з матеріалу замовника); пп. 14.1.41 ПКУ (давальницька сировина)",
+)
+.on(PartySide::Customer);
+
+/// Комітент: the owner of the goods that we sell in our own name for a fee (ЦКУ ст. 1011). We owe
+/// it the proceeds less our fee.
+pub const COMMITTENT: PartyRole = PartyRole::new(
+    "COMMITTENT",
+    "Комітент",
+    "ЦКУ, ст. 1011 (договір комісії), ст. 1022 (передача комітентові одержаного за договором)",
+)
+.on(PartySide::Supplier);

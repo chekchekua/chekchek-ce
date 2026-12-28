@@ -1,18 +1,19 @@
-//! The invariants of «Виплата зарплати» on its structure (`engine::typed::DocInvariants`).
+//! The invariants of «Виплата зарплати» on its structure
+//! (`module_sdk_ledger::typed::DocInvariants`).
 //!
 
-use engine::cash::{BankAccountData, BankAccountKind};
-use engine::kinds::{BankAccount, CashDesk};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Kind, TypedRow};
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind};
+use module_sdk_ledger::kinds::{BankAccount, CashDesk};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, Kind, TypedRow};
 
 use super::{
     PAYMENTS, PaymentAccount, PaymentLine, PaymentMethod, SalaryPayment, SalaryPaymentHeader,
     T_PAYMENTS, act_of_row, acts,
 };
 
-/// Invariants of the payment (`engine::typed::DocInvariants`): a payment by an act pays no more
-/// than is left of it ([`acts::act_errors`]); the month, the holder of the method (of the
+/// Invariants of the payment (`module_sdk_ledger::typed::DocInvariants`): a payment by an act pays
+/// no more than is left of it ([`acts::act_errors`]); the month, the holder of the method (of the
 /// organization, not a VAT or deposit account, in hryvnias: Закон «Про оплату праці», ст. 23 ч. 1);
 /// at least one row; the taxes of a row are not negative and only for an advance of a fee before
 /// the act; positive amounts; employees of the organization. The payment is read as a draft: a
@@ -24,7 +25,7 @@ impl DocInvariants for SalaryPayment {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let h = SalaryPaymentHeader::F;
@@ -50,62 +51,7 @@ impl DocInvariants for SalaryPayment {
         if doc.malformed(h.period) {
             errors.push(h.period.error("Місяць має формат РРРР-ММ"));
         }
-        let (field, label, holder_type, id) = if cash {
-            let f = h.cash_desk;
-            (
-                f.name(),
-                f.label(),
-                CashDesk::CODE,
-                doc.header.cash_desk.map(|r| r.id()),
-            )
-        } else {
-            let f = h.bank_account;
-            (
-                f.name(),
-                f.label(),
-                BankAccount::CODE,
-                doc.header.bank_account.map(|r| r.id()),
-            )
-        };
-        match id {
-            None => errors.push(FieldError::new(
-                field,
-                format!("Не заповнено поле «{label}»"),
-            )),
-            Some(id) => {
-                let holder = ctx.catalog_item_of(holder_type, &id)?;
-                if holder.org.is_some_and(|o| o != doc.doc.org) {
-                    errors.push(FieldError::new(
-                        field,
-                        format!("«{}» належить іншій організації", holder.name),
-                    ));
-                }
-                // A cash desk has no kind of account.
-                if matches!(
-                    holder.data.read(<BankAccountData as FieldSet>::F.kind)?,
-                    Some(BankAccountKind::Vat | BankAccountKind::Deposit)
-                ) {
-                    errors.push(FieldError::new(
-                        field,
-                        format!(
-                            "З рахунку «{}» (СЕА ПДВ або депозитного) зарплату не виплачують: оберіть поточний рахунок",
-                            holder.name
-                        ),
-                    ));
-                }
-                // The currency of the bank account or cash desk (the core service «Валюта»).
-                let currency = engine::fx::currency_of(ctx, &holder)?;
-                if currency != "UAH" {
-                    errors.push(FieldError::new(
-                        field,
-                        format!(
-                            "Зарплата виплачується в гривнях, а «{}» — у валюті {currency}",
-                            holder.name
-                        ),
-                    ));
-                }
-            }
-        }
+        check_holder(doc, ctx, errors)?;
         let rows = &doc.tables.payments;
         if rows.is_empty() {
             errors.push(FieldError::new(T_PAYMENTS, "Додайте хоча б одну виплату"));
@@ -166,4 +112,72 @@ impl DocInvariants for SalaryPayment {
         }
         Ok(())
     }
+}
+
+/// The bank account or the cash desk: entered, of the organization, current, in hryvnias.
+fn check_holder(
+    doc: &DocDraft<SalaryPayment>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let h = SalaryPaymentHeader::F;
+    let cash = doc.header.method == Some(PaymentMethod::Cash);
+    let (field, label, holder_type, id) = if cash {
+        let f = h.cash_desk;
+        (
+            f.name(),
+            f.label(),
+            CashDesk::CODE,
+            doc.header.cash_desk.map(|r| r.id()),
+        )
+    } else {
+        let f = h.bank_account;
+        (
+            f.name(),
+            f.label(),
+            BankAccount::CODE,
+            doc.header.bank_account.map(|r| r.id()),
+        )
+    };
+
+    match id {
+        None => errors.push(FieldError::new(
+            field,
+            format!("Не заповнено поле «{label}»"),
+        )),
+        Some(id) => {
+            let holder = ctx.catalog_item_of(holder_type, &id)?;
+            if holder.org.is_some_and(|o| o != doc.doc.org) {
+                errors.push(FieldError::new(
+                    field,
+                    format!("«{}» належить іншій організації", holder.name),
+                ));
+            }
+            // A cash desk has no kind of account.
+            if matches!(
+                holder.data.read(<BankAccountData as FieldSet>::F.kind)?,
+                Some(BankAccountKind::Vat | BankAccountKind::Deposit)
+            ) {
+                errors.push(FieldError::new(
+                        field,
+                        format!(
+                            "З рахунку «{}» (СЕА ПДВ або депозитного) зарплату не виплачують: оберіть поточний рахунок",
+                            holder.name
+                        ),
+                    ));
+            }
+            // The currency of the bank account or cash desk (the core service «Валюта»).
+            let currency = module_sdk_ledger::fx::currency_of(ctx, &holder)?;
+            if currency != "UAH" {
+                errors.push(FieldError::new(
+                    field,
+                    format!(
+                        "Зарплата виплачується в гривнях, а «{}» — у валюті {currency}",
+                        holder.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }

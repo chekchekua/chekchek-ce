@@ -10,41 +10,43 @@
 //! * VAT: a transfer under a contract with a commission fee is a supply (пп. «е» пп. 14.1.191 ПКУ):
 //!   the seller's first event is on the date of the transfer (`Cap::VatFirstEvent`, `vat_events`
 //!   OUT SHIPMENT, п. 187.1 «б», 188.1, 189.4 ПКУ). The document books the liability ahead of the
-//!   revenue, Дт 643 [комісіонер; договір] Кт 641 (ПДВ) (`engine::vat::liability`), and the agent's
-//!   report closes it (Дт 70х Кт 643); the tax invoice books nothing.
+//!   revenue, Дт 643 [комісіонер; договір] Кт 641 (ПДВ) (`module_sdk_ledger::vat::liability`), and
+//!   the agent's report closes it (Дт 70х Кт 643); the tax invoice books nothing.
 //! * The base is not lower than the purchase price (п. 188.1 абз. 2 ПКУ): a line transferred below
 //!   the cost written off gets the liabilities on the difference, Дт 949 Кт 641 (ПДВ) and the event
 //!   `MIN_BASE` of the type 15 tax invoice. The core calculator
-//!   `engine::vat::min_base::MinBaseSupply` does this (`consignment.min_base`, with the same rules
-//!   as a sale of trade).
+//!   `module_sdk_ledger::vat::min_base::MinBaseSupply` does this (`consignment.min_base`, with the
+//!   same rules as a sale of trade).
 
 /// Print forms of the document.
 pub mod print {
     pub mod consignment_waybill;
 }
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventRecord};
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventRecord};
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldId, FieldSet, Kind, Ref,
     TableId, TableSet, TypedRow,
 };
-use engine::vat::min_base;
+use module_sdk_ledger::vat::min_base;
 
 use super::codes::ConsignmentTransfer;
 use super::common::{
     A, DealDraft, G, GoodsItem, PricedAmounts, SHIPMENT, VatEvents, check_agent, check_goods,
     load_agent, priced_lines, prices, prices_of_doc, recalc_priced,
 };
+use super::remainder::{self, TakingRows};
 use crate::model::AgentKind;
+use crate::queries::agent_stock;
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ConsignmentTransfer => header = ConsignmentTransferHeader, tables = ConsignmentTransferTables, totals = ConsignmentTransferTotals
 );
 
@@ -54,7 +56,7 @@ pub struct ConsignmentTransferHeader {
     /// The commission agent, filled from the contract while blank: the deal party.
     #[field(
         label = "Комісіонер",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::COMMISSION_AGENT, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -76,7 +78,7 @@ pub struct TransferLine {
     #[field(
         label = "Ціна за договором комісії",
         hint = "Ціна, за якою комісіонер продає товар (ЦКУ ст. 1012 ч. 3); з ПДВ чи без — за полем договору «Ціни»",
-        derived(crate::documents::derived::ITEM_PRICE, &["item"])
+        derived(crate::documents::derived::ITEM_PRICE, &["item", "contract"])
     )]
     pub price: Option<Price>,
     #[field(flatten)]
@@ -111,6 +113,7 @@ impl DocumentType for ConsignmentTransferType {
             "Передача на комісію",
             "Передачі на комісію",
         )
+        .keywords(&["комісійна торгівля", "товари на реалізацію", "консигнація"])
         .moves(&[
             StockRecord::CODE,
             AgentStockRecord::CODE,
@@ -126,7 +129,11 @@ impl DocumentType for ConsignmentTransferType {
         .totals_of::<ConsignmentTransferTotals>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let goods = ConsignmentTransferTables::F.goods;
         // The price of the contract is a derived field: the price of the item
         // (`documents::derived`).
@@ -151,7 +158,7 @@ impl DocumentType for ConsignmentTransferType {
         let mut vat_total = Amount::ZERO;
         let mut events_gross = Amount::ZERO;
         let prices = prices(ctx, &doc.org, doc.date, Some(h.contract))?;
-        let vat_rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let vat_rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         for l in priced_lines(ctx, &vat_rates, prices, &goods)? {
             let account = stock.of(ctx, &l.item.id())?;
             set.value(
@@ -186,29 +193,30 @@ impl DocumentType for ConsignmentTransferType {
             // from the agent earlier was the first event of its part (п. 187.1 ПКУ) and has already
             // booked its liability.
             let gross_total: Amount = events_gross;
-            let new_part = engine::vat::liability::first_event_part(
+            let new_part = module_sdk_ledger::vat::liability::first_event_part(
                 ctx,
                 &doc.org,
                 (
                     &agent.counterparty.id(),
                     &agent.contract.id(),
-                    engine::settlements::invoice_key(ctx, doc, agent.counterparty)?,
+                    module_sdk_ledger::settlements::invoice_key(ctx, doc, agent.counterparty)?,
                 ),
                 MomentBound::Before(doc.moment()),
                 gross_total,
             )?;
-            use engine::vat::{Kind643, balance_kind};
+            use module_sdk_ledger::vat::{Kind643, balance_kind};
             let [cp, contract] = agent.parties();
-            let new_vat = engine::vat::liability::share(vat_total, new_part, gross_total);
+            let new_vat =
+                module_sdk_ledger::vat::liability::share(vat_total, new_part, gross_total);
             // рядок 13 of the declaration: the liability of the transfer is «товари в комісіонера»
-            if let Some(e) = engine::vat::liability::advance(
+            if let Some(e) = module_sdk_ledger::vat::liability::advance(
                 balance_kind::subs(
                     cp,
                     contract,
                     &balance_kind::kind_id(ctx, Kind643::Consignment)?,
                 ),
                 new_vat,
-                engine::vat::liability::vat_tax_id(ctx)?.as_deref(),
+                module_sdk_ledger::vat::liability::vat_tax_id(ctx)?.as_deref(),
                 format!(
                     "Податкові зобов'язання з ПДВ на передачу на комісію, {}",
                     doc.number
@@ -258,15 +266,15 @@ impl DocumentType for ConsignmentTransferType {
     }
 }
 
-/// Invariants of a transfer on its structure (`engine::typed::DocInvariants`): the agent's
-/// commission contract and goods of the kind that a commission agent takes. The document is read as
-/// a draft, so these errors come together with the generic ones.
+/// Invariants of a transfer on its structure (`module_sdk_ledger::typed::DocInvariants`): the
+/// agent's commission contract and goods of the kind that a commission agent takes. The document is
+/// read as a draft, so these errors come together with the generic ones.
 impl DocInvariants for ConsignmentTransfer {
     type Reading = DocDraft<ConsignmentTransfer>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ConsignmentTransferHeader::F;
@@ -293,7 +301,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ConsignmentTransferType)
         .print(print::consignment_waybill::ConsignmentWaybill)
         .typed::<ConsignmentTransfer>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         // The stock of the core leaves for the agent (or returns from it), so this is a legal
         // operation of the stock mirror.
@@ -332,79 +340,44 @@ pub(crate) fn copy_warehouse(
 
 /// Returns what is left at the agent of each goods row of the transfer `src` on `date`: its
 /// quantity minus what the agent's posted reports and returns on the transfer took of the item
-/// (`took`: the documents of `engine::typed::Taken`, of any date, apart from the document being
-/// entered). The taken quantity is deducted from the rows of the item starting with the first. A
-/// row gets no more than the agent holds of the item under the contract on `date` (a shortage
-/// written off at the agent names no transfer). A row that the agent sold, returned or lost in full
-/// is left with zero.
+/// (`took`: the documents of `module_sdk_ledger::typed::Taken`, of any date, apart from the
+/// document being entered). The taken quantity is deducted from the rows of the item starting with
+/// the first. A row gets no more than the agent holds of the item under the contract on `date` (a
+/// shortage written off at the agent names no transfer). A row that the agent sold, returned or
+/// lost in full is left with zero.
 pub(crate) fn goods_left(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &TransferDraft,
     date: Date,
     took: &[Document],
 ) -> Result<Vec<Qty>> {
     use super::codes::{ConsignmentReport, ConsignmentReturn};
-    let mut taken: Vec<(Ref<Item>, Qty)> = Vec::new();
-    for d in took {
-        let table = if d.doc_type == ConsignmentReport::CODE {
-            super::consignment_report::ConsignmentReportTables::F
-                .goods
-                .name()
-        } else if d.doc_type == ConsignmentReturn::CODE {
-            super::consignment_return::ConsignmentReturnTables::F
-                .goods
-                .name()
-        } else {
-            continue;
-        };
-        for r in d.rows(table) {
-            if let (Some(item), Some(q)) = (r.read(G.item)?, r.read(G.qty)?) {
-                match taken.iter_mut().find(|(i, _)| *i == item) {
-                    Some(t) => t.1 += q,
-                    None => taken.push((item, q)),
-                }
-            }
-        }
-    }
-    // What the agent holds under the contract, per item.
-    let mut held: Option<Vec<(Ref<Item>, Qty)>> = None;
-    if let (Some(counterparty), Some(contract)) = (src.header.counterparty, src.header.contract) {
-        let agent = super::common::load_agent(ctx, counterparty, contract, date)?;
-        let items = crate::queries::agent_stock::agent_items(
-            ctx,
-            &src.doc.org,
-            &agent,
-            MomentBound::end_of_day(date),
-        )?;
-        held = Some(items.into_iter().map(|i| (i.item, i.qty)).collect());
-    }
-    let mut out = Vec::with_capacity(src.tables.goods.len());
-    for r in &src.tables.goods {
-        let (Some(item), Some(qty)) = (r.goods.item, r.goods.qty) else {
-            out.push(Qty::ZERO);
-            continue;
-        };
-        let mut left = match taken.iter_mut().find(|(i, _)| *i == item) {
-            Some(t) => {
-                let used = t.1.min_of(qty);
-                t.1 -= used;
-                qty - used
-            }
-            None => qty,
-        };
-        if let Some(held) = held.as_mut() {
-            match held.iter_mut().find(|(i, _)| *i == item) {
-                Some(h) => {
-                    left = left.min_of(h.1);
-                    h.1 -= left;
-                }
-                // The agent holds none of the item under the contract.
-                None => left = Qty::ZERO,
-            }
-        }
-        out.push(left);
-    }
-    Ok(out)
+    use super::consignment_report::ConsignmentReportTables;
+    use super::consignment_return::ConsignmentReturnTables;
+    let taken = remainder::taken_items(
+        took,
+        &[
+            TakingRows {
+                doc_type: ConsignmentReport::CODE,
+                table: ConsignmentReportTables::F.goods.name(),
+                item: G.item.any(),
+                qty: &[G.qty.any()],
+            },
+            TakingRows {
+                doc_type: ConsignmentReturn::CODE,
+                table: ConsignmentReturnTables::F.goods.name(),
+                item: G.item.any(),
+                qty: &[G.qty.any()],
+            },
+        ],
+    )?;
+    let deal = (src.header.counterparty, src.header.contract);
+    let held = agent_stock::held_by_agent(ctx, &src.doc.org, deal, date)?;
+    Ok(remainder::left_of_rows(
+        src.tables.goods.iter().map(|r| (r.goods.item, r.goods.qty)),
+        taken,
+        held,
+    ))
 }
 
 /// «На підставі» a transfer: copies its goods (the item, the quantity, the price of the transfer
@@ -417,35 +390,28 @@ pub(crate) fn copy_goods_left<R>(
     table: TableId<R, impl Sized>,
     price: FieldId<Price, impl Sized>,
 ) {
-    let rows: Vec<Row> = src
-        .tables
-        .goods
-        .iter()
-        .zip(left)
-        .filter(|(_, q)| q.is_positive())
-        .map(|(r, q)| {
-            let mut row = Row::new();
-            row.write_opt(G.item, r.goods.item);
-            row.write(G.qty, *q);
-            row.write_opt(price, r.price);
-            // Copies the rate of the base document on purpose: it becomes the row's own.
-            if let Some(rate) = r.amounts.vat_rate {
-                row.write(A.vat_rate, rate);
-                engine::meta::derived::set_manual(&mut row, A.vat_rate.name(), true);
-            }
-            row
-        })
-        .collect();
+    let rows = remainder::rows_left(&src.tables.goods, left, |r, qty| {
+        let mut row = Row::new();
+        row.write_opt(G.item, r.goods.item);
+        row.write(G.qty, qty);
+        row.write_opt(price, r.price);
+        // Copies the rate of the base document on purpose: it becomes the row's own.
+        if let Some(rate) = r.amounts.vat_rate {
+            row.write(A.vat_rate, rate);
+            module_sdk_ledger::meta::derived::take(&mut row, A.vat_rate.name());
+        }
+        row
+    });
     *doc.rows_mut(table.name()) = rows;
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): the goods handed over
-/// to the agent (п. 187.1, пп. «е» пп. 14.1.191 ПКУ).
-impl engine::vat::supply::SupplyLines for ConsignmentTransfer {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): the goods
+/// handed over to the agent (п. 187.1, пп. «е» пп. 14.1.191 ПКУ).
+impl module_sdk_ledger::vat::supply::SupplyLines for ConsignmentTransfer {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
 }

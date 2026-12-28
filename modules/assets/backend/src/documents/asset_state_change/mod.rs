@@ -21,9 +21,9 @@ pub mod print {
     pub mod state_change_act;
 }
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, FieldSet, Kind, NoFields, Ref,
     RegisterRecord, Remainder, Taken, TypedRow,
 };
@@ -32,13 +32,13 @@ use super::common::{check_rows, row_card, row_error};
 use super::{ASSETS_LABEL, AssetCommissioning, AssetOpening};
 use crate::model::choice::{AssetState, asset_choices};
 use crate::queries::state;
-use crate::registers::{SuspendedAttrs, SuspendedRecord};
+use crate::registers::{SuspendedRecord, SuspensionKind};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Зміна стану необоротного активу».
     pub AssetStateChange = "assets.state_change"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetStateChange => header = StateChangeHeader, tables = StateChangeTables, totals = NoFields
 );
 
@@ -157,7 +157,7 @@ impl DocumentType for AssetStateChange {
             let suspended = state::suspension(ctx, &org, card.id, ctx.at())?;
             match (h.kind.suspends(), suspended) {
                 (true, None) => {
-                    set.movement(SuspendedAttrs::receipt(card.id, h.kind.code()));
+                    set.movement(SuspensionKind::receipt(card.id, h.kind.code()));
                 }
                 (true, Some(s)) => {
                     return Err(row_error(
@@ -167,7 +167,7 @@ impl DocumentType for AssetStateChange {
                             "{} уже {} {}: амортизацію призупинено",
                             card.title(),
                             suspended_text(&s.kind),
-                            kernel::format_date_ua(s.from)
+                            module_sdk_ledger::kernel::format_date_ua(s.from)
                         ),
                     ));
                 }
@@ -191,15 +191,15 @@ impl DocumentType for AssetStateChange {
 }
 
 /// «Зміна стану необоротного активу» на підставі a document that put the assets into use: the
-/// assets of its rows, each once (`engine::typed::FromBasis`).
-impl<B> engine::typed::FromBasis<B> for AssetStateChange
+/// assets of its rows, each once (`module_sdk_ledger::typed::FromBasis`).
+impl<B> module_sdk_ledger::typed::FromBasis<B> for AssetStateChange
 where
-    B: super::common::AssetSource + engine::typed::Basis<Read = DocDraft<B>>,
+    B: super::common::AssetSource + module_sdk_ledger::typed::Basis<Read = DocDraft<B>>,
 {
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let rows = doc.rows_mut(StateChangeTables::F.assets.name());
@@ -212,8 +212,8 @@ where
     }
 }
 
-/// The invariants of «Зміна стану необоротного активу» (`engine::typed::DocInvariants`): the rows
-/// of assets.
+/// The invariants of «Зміна стану необоротного активу» (`module_sdk_ledger::typed::DocInvariants`):
+/// the rows of assets.
 impl DocInvariants for AssetStateChange {
     type Reading = DocDraft<AssetStateChange>;
 

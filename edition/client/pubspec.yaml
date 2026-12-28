@@ -1,0 +1,58 @@
+# The composition of Community: the shell and every module of Community, the entry point of the client (lib/main.dart).
+name: oblik_community
+description: "chekchek: склад Community — оболонка й усі модулі Community (вхід клієнта)."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.5
+  flutter: ">=3.47.0"
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  oblik:
+    path: ../../engine/app
+  oblik_assets:
+    path: ../../modules/assets/client
+  oblik_cash:
+    path: ../../modules/cash/client
+  oblik_closing:
+    path: ../../modules/closing/client
+  oblik_finance:
+    path: ../../modules/finance/client
+  oblik_fop:
+    path: ../../modules/fop/client
+  oblik_fuel:
+    path: ../../modules/fuel/client
+  oblik_inventory:
+    path: ../../modules/inventory/client
+  oblik_localtax:
+    path: ../../modules/localtax/client
+  oblik_migration:
+    path: ../../modules/migration/client
+  oblik_payroll:
+    path: ../../modules/payroll/client
+  oblik_production:
+    path: ../../modules/production/client
+  oblik_retail:
+    path: ../../modules/retail/client
+  oblik_statements:
+    path: ../../modules/statements/client
+  oblik_trade:
+    path: ../../modules/trade/client
+  oblik_vat:
+    path: ../../modules/vat/client
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  go_router: ^18.2.1
+  http: ^1.7.0
+  intl: ^0.20.2
+  material_ui: ^1.14.0
+
+flutter:
+  uses-material-design: true

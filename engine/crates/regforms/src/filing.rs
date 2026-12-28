@@ -7,7 +7,8 @@
 //!
 //! A report is filed by one of three facts in the journal ([`Origin`]):
 //! * the receipt «прийнято» of an exported file (`regforms.submission.setStatus`; пп. 49.9.1 ПКУ: a
-//!   declaration sent electronically is filed by the receipt of its acceptance);
+//!   declaration sent electronically is filed by the receipt of its acceptance), which marks the
+//!   declaration document with the amounts of the file too ([`FiledDocument::figures`]);
 //! * the accountant's mark (`regforms.filing.set`): the program files nothing itself, so this mark
 //!   makes a report «подано» when it was filed through filing software, in the cabinet or on paper.
 //!   The mark is on the report (the calendar, the grid) or on the declaration document that is the
@@ -18,12 +19,19 @@
 //! The mark can be removed ([`unmark`]); a receipt and a fact of the opening data are changed where
 //! they were entered.
 
+mod document_file;
+
+pub(crate) use document_file::confirm_document;
+pub use document_file::{Figure, FiguresOfFn};
+
 use std::sync::Arc;
 
 use chrono::NaiveDate;
 use engine::app::{BuildView, Contribution, Many, Point};
+use engine::closing::GivenReport;
 use engine::platform::acting::ModuleScope;
 use engine::platform::declare::{Check, Findings};
+use engine::rule_start::GivenIn;
 use engine::{Document, Error, Result, WriteCtx};
 use kernel::Id;
 use schemars::JsonSchema;
@@ -300,6 +308,31 @@ impl FilingBook {
     /// document is filed by the second receipt of its acceptance), so the same declaration formed
     /// again keeps its number.
     pub fn filed_in_year(&self, form: &str, year: kernel::Year) -> usize {
+        self.filings_of_year(form, year).len()
+    }
+
+    /// «Порядковий № за рік» of the declaration of `period` in the state `state`: its place among
+    /// the filings of the year once it is filed, otherwise the number after them. A print of a filed
+    /// declaration keeps the number it was filed with, whatever is filed later.
+    pub fn number_in_year(&self, form: &str, period: &ReportPeriod, state: DocState) -> usize {
+        let filed = self.filings_of_year(form, period.year_of());
+        let own = filed
+            .iter()
+            .position(|(_, of, (_, _, filed_as, _))| of == period && *filed_as == state);
+
+        match own {
+            Some(place) => place + 1,
+            None => filed.len() + 1,
+        }
+    }
+
+    /// The documents filed for the periods of `year` across the forms of the family of `form`, each
+    /// once, in the order of filing.
+    fn filings_of_year(
+        &self,
+        form: &str,
+        year: kernel::Year,
+    ) -> Vec<(&str, ReportPeriod, Identity<'_>)> {
         let family = form.get(..6);
         let mut ids: Vec<(&str, ReportPeriod, Identity<'_>)> = Vec::new();
         for f in self
@@ -312,7 +345,7 @@ impl FilingBook {
                 ids.push(id);
             }
         }
-        ids.len()
+        ids
     }
 
     /// Exported files waiting for a receipt whose report is not filed otherwise: an accountant's
@@ -360,6 +393,24 @@ pub fn document_submission(
     .find(|s| s.status != Status::Rejected))
 }
 
+/// The day the return of the period that ends with `month` was filed: the day of the latest receipt
+/// «прийнято» or mark «подано» of one of the `forms` (пп. 49.9.1 ПКУ). `None` while nobody gave it:
+/// the day of an exported file is no day of the filing. A clarifying calculation does not move the
+/// day of the return it corrects.
+pub fn filed_day(
+    reads: &dyn engine::BoundedReads,
+    org: &Id,
+    forms: &[&str],
+    month: kernel::Period,
+) -> Result<Option<NaiveDate>> {
+    Ok(journal::facts(reads, org)?
+        .iter()
+        .filter(|f| files(f) && f.state != DocState::Clarifying)
+        .filter(|f| f.period.end() == month && forms.contains(&f.form.as_str()))
+        .filter_map(|f| f.filed_on)
+        .next_back())
+}
+
 /// The day the return of the period that ends with `month` was drawn up as filed, by its files of
 /// the `forms`, a rejected one left out (`None`: the return is still being drawn up):
 ///
@@ -400,25 +451,91 @@ pub fn drawn_up_as_filed(
     }))
 }
 
-/// The last day of the latest period for which one of the `forms` was given to the DPS (an exported
-/// file or the accountant's mark, a rejected one left out).
-pub fn last_period_given(
-    reads: &dyn engine::BoundedReads,
-    org: &Id,
-    forms: &[&str],
-) -> Result<Option<NaiveDate>> {
-    Ok(journal::list(
-        reads,
-        &journal::Filter {
-            org: Some(*org),
-            main_only: true,
-            ..journal::Filter::default()
-        },
-    )?
-    .into_iter()
-    .filter(|s| s.status != Status::Rejected && forms.contains(&s.form.as_str()))
-    .map(|s| s.period.end().last_day())
-    .max())
+/// The VAT return of a legal entity and of a ФОП.
+pub const VAT_RETURNS: &[&str] = &["J0200126", "F0200126"];
+
+/// The tax calculations of the income of individuals and the ЄСВ (a legal entity, with the edition
+/// for the periods before July 2026, and a ФОП employer).
+const TAX_CALCULATIONS: &[&str] = &["J0500110", "J0500111", "F0500111"];
+
+/// The reports drawn up from the financial result: the profit tax return and the balance sheet and
+/// the income statement of every kind of statements (small, micro, full).
+const RESULT_REPORTS: &[&str] = &["J0100130", "J0901107", "J0901205", "J0900108", "J0900207"];
+
+/// The codes of the forms of the reports of `kind`.
+pub fn forms_of(kind: &GivenIn) -> &[&'static str] {
+    match kind {
+        GivenIn::Result => RESULT_REPORTS,
+        GivenIn::VatReturn => VAT_RETURNS,
+        GivenIn::TaxCalculation => TAX_CALCULATIONS,
+        GivenIn::Form(code) => std::slice::from_ref(code),
+    }
+}
+
+/// The name of the form `code`.
+fn title_of(reads: &dyn engine::BoundedReads, code: &str) -> String {
+    match crate::registry::find(reads, code) {
+        Some(form) => form.package.title.clone(),
+        None => code.to_string(),
+    }
+}
+
+/// The provider of [`engine::closing::FiledReports`]: the reports the journal holds as filed (by a
+/// receipt or by the mark of the accountant), under the names of their forms.
+pub(crate) struct FiledSince;
+
+impl engine::closing::FiledReports for FiledSince {
+    fn filed_since(
+        &self,
+        ctx: &dyn engine::PostingReads,
+        org: &Id,
+        from: kernel::Period,
+    ) -> Result<Vec<engine::closing::FiledReport>> {
+        let mut filed: Vec<journal::Fact> = journal::facts(ctx, org)?
+            .into_iter()
+            .filter(|f| f.status == Status::Accepted && f.period.end() >= from)
+            .collect();
+        filed.sort_by_key(|f| (f.period.end(), f.seq));
+        Ok(filed
+            .into_iter()
+            .map(|f| engine::closing::FiledReport {
+                title: title_of(ctx, &f.form),
+                period: f.period.label(),
+            })
+            .collect())
+    }
+
+    fn given(
+        &self,
+        ctx: &dyn engine::BoundedReads,
+        org: &Id,
+        kinds: &[GivenIn],
+    ) -> Result<Vec<GivenReport>> {
+        let book = book(ctx, org)?;
+        let mut seen: Vec<(&str, ReportPeriod)> = Vec::new();
+        for f in &book.facts {
+            let asked = kinds.iter().any(|k| forms_of(k).contains(&f.form.as_str()));
+            if asked && f.status != Status::Rejected && !seen.contains(&(&f.form, f.period)) {
+                seen.push((&f.form, f.period));
+            }
+        }
+        seen.sort_by_key(|(_, period)| period.end());
+
+        Ok(seen
+            .into_iter()
+            .map(|(form, period)| {
+                let state = book.state(form, &period, None);
+                GivenReport {
+                    form: form.to_string(),
+                    title: title_of(ctx, form),
+                    period: period.label(),
+                    end: period.end().last_day(),
+                    filed: state.is_filed(),
+                    exported_on: state.exported_on(),
+                }
+            })
+            .collect())
+    }
 }
 
 /// The filing state of a declaration document, as a module maps it to its report
@@ -440,6 +557,8 @@ pub type FiledOfFn =
 pub struct FiledDocument {
     pub doc_type: &'static str,
     pub of: FiledOfFn,
+    /// What tells the exported file of the document from the file of other amounts.
+    pub figures: FiguresOfFn,
 }
 
 /// The extension point for [`FiledDocument`] (`Many`); a type contributed twice is D02.
@@ -457,9 +576,12 @@ impl Point for FiledDocuments {
     /// The mapping runs as the module that contributed it (it reads its document).
     fn scoped(item: Arc<FiledDocument>, scope: ModuleScope) -> Arc<FiledDocument> {
         let of = Arc::clone(&item.of);
+        let figures = Arc::clone(&item.figures);
+        let own = scope;
         Arc::new(FiledDocument {
             doc_type: item.doc_type,
             of: Arc::new(move |r, d| scope.run(|| of(r, d))),
+            figures: Arc::new(move |d| own.run(|| figures(d))),
         })
     }
 
@@ -591,6 +713,17 @@ pub fn mark_all(ctx: &mut WriteCtx<'_>, marks: &[Mark<'_>]) -> Result<()> {
     Ok(())
 }
 
+/// The number of the document the mark is for: its key keeps the number, a new key takes the next.
+fn count_of(ctx: &WriteCtx<'_>, m: &Mark<'_>) -> Result<u32> {
+    let Some(key) = m.key else {
+        return Ok(1);
+    };
+    match journal::key_doc_count(ctx, &m.org, m.form, &m.period, key)? {
+        Some(n) => Ok(n),
+        None => Ok(journal::max_doc_count(ctx, &m.org, m.form, &m.period)? + 1),
+    }
+}
+
 /// Writes one mark of [`mark_all`], checked against the journal `book` read beforehand.
 fn write_mark(ctx: &mut WriteCtx<'_>, book: &FilingBook, m: &Mark<'_>) -> Result<()> {
     let form = crate::registry::find(ctx, m.form).ok_or_else(|| {
@@ -616,13 +749,7 @@ fn write_mark(ctx: &mut WriteCtx<'_>, book: &FilingBook, m: &Mark<'_>) -> Result
             doc: m.doc.as_ref(),
         },
     )?;
-    let cnt = match m.key {
-        Some(k) => match journal::key_doc_count(ctx, &m.org, m.form, &m.period, k)? {
-            Some(n) => n,
-            None => journal::max_doc_count(ctx, &m.org, m.form, &m.period)? + 1,
-        },
-        None => 1,
-    };
+    let cnt = count_of(ctx, m)?;
     // The mark this one replaces (just removed) is not an earlier filing of the report.
     let replaced =
         |f: &Fact| f.origin == Origin::Mark && f.doc_id == m.doc && f.key.as_deref() == m.key;
@@ -630,10 +757,23 @@ fn write_mark(ctx: &mut WriteCtx<'_>, book: &FilingBook, m: &Mark<'_>) -> Result
         .of(m.form, &m.period, m.key)
         .filter(|f| f.c_doc_cnt == cnt && f.status != Status::Rejected && !replaced(f))
         .collect();
-    let confirms = same
-        .iter()
-        .rev()
-        .find(|f| f.origin == Origin::Export && f.status == Status::Exported && f.state == m.state);
+    // The file the mark confirms: one that waits for its receipt, or for the mark of a document
+    // the accepted file that no document has marked yet.
+    let unmarked = |f: &Fact| {
+        !same
+            .iter()
+            .any(|g| g.origin == Origin::Mark && identity(g) == identity(f))
+    };
+    let confirms = same.iter().rev().find(|f| {
+        f.origin == Origin::Export
+            && f.state == m.state
+            && (f.status == Status::Exported || (m.doc.is_some() && files(f) && unmarked(f)))
+    });
+    if let (Some(doc), Some(file)) = (m.doc, confirms)
+        && let Some(why) = document_file::differs(ctx, &ctx.document(&doc)?, file)?
+    {
+        return Err(Error::business(document_file::other_amounts(file, &why)));
+    }
     let c_doc_type = match (m.state, confirms) {
         (_, Some(f)) => f.c_doc_type,
         (DocState::Original, None) => {
@@ -910,6 +1050,14 @@ mod tests {
             facts,
         };
         assert_eq!(book.filed_in_year("J0103509", year), 4);
+        // A filed declaration keeps its number; the next one takes the number after the filed.
+        let number = |period: &str, state: DocState| {
+            let period = ReportPeriod::parse(period).unwrap();
+            book.number_in_year("J0103509", &period, state)
+        };
+        assert_eq!(number("2026-H1", DocState::Original), 2);
+        assert_eq!(number("2026-Y", DocState::Original), 4);
+        assert_eq!(number("2026-Y", DocState::Clarifying), 5);
         // An exported file without its receipt is not filed: formed again, the declaration keeps
         // its number (наказ № 557 розд. II п. 12).
         let mut waiting = fact(13, Origin::Export, Status::Exported, DocState::New, 1);

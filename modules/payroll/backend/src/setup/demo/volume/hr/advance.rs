@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::demo::{Demo, id_of};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TypedRow};
-use kernel::{Days, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::demo::{Demo, TaxDue, id_of};
+use module_sdk_ledger::kernel::{Days, Rounding};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TypedRow};
 use serde::Serialize;
 
 use super::{
@@ -29,7 +29,7 @@ use crate::payroll::documents::salary_payment::{
     PaymentAccount, PaymentLine, SalaryPayment, SalaryPaymentTables,
 };
 use crate::setup::demo::volume::Profile;
-use crate::setup::demo::{dismissal_header, get_doc, stored, tax, tax_rows};
+use crate::setup::demo::{WithheldRow, dismissal_header, get_doc, stored, tax, tax_rows};
 
 /// The last working day of `p` not after its day `day` (the day itself, when it is a working day).
 fn working_day_by(p: Period, day: u32) -> Result<NaiveDate> {
@@ -97,6 +97,7 @@ pub(super) fn advance(
         orders.push((employee, id_of(&order)?));
         crate::setup::demo::hand_over_warehouses(demo, employee, today)?;
     }
+
     // Notifies the ТЦК of the dismissals of the employees on the military registration.
     crate::setup::demo::military::notify_tck(demo, today)?;
     let gone: Vec<Id> = orders.iter().map(|(e, _)| *e).collect();
@@ -142,6 +143,7 @@ pub(super) fn advance(
             });
         }
     }
+
     Ok(())
 }
 
@@ -312,6 +314,7 @@ pub(super) fn kept_back(
             out.push((employee, more));
         }
     }
+
     Ok(out)
 }
 
@@ -358,100 +361,121 @@ pub(in crate::setup::demo::volume) fn advance_taxes(demo: &mut Demo<'_, '_>) -> 
     if paid_by.is_empty() {
         return Ok(());
     }
-    let skip: Vec<Id> = payments.iter().map(|p| p.id).collect();
-    let (pdfo_item, levy_item) = (
-        tax(demo, Tax::PDFO)?.to_string(),
-        tax(demo, Tax::MILITARY_LEVY)?.to_string(),
-    );
-    // Per employee: the net of the month, its ПДФО and ВЗ.
-    let mut month_of: BTreeMap<String, (Amount, Amount, Amount)> = BTreeMap::new();
-    for e in read.gl_entries(&EntryQuery {
+    let withheld_by_month = {
+        let skip: Vec<Id> = payments.iter().map(|p| p.id).collect();
+        month_wages(demo, (first, last), &skip)?
+    };
+    let withheld = tax_rows(&advance)?;
+    let bank = demo.r("bank.current")?;
+    for payment in paid_by {
+        let taxes = payout_taxes(payment, &withheld_by_month, &withheld)?;
+        for (tax_of, amount) in [(Tax::PDFO, taxes.pdfo), (Tax::MILITARY_LEVY, taxes.levy)] {
+            if amount.is_positive() {
+                let tax = tax(demo, tax_of)?;
+                demo.owe(TaxDue::new(payment.date, bank, tax, amount)?);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The wages of an employee for the month: the net and the taxes withheld from them.
+#[derive(Default)]
+struct MonthWages {
+    net: Amount,
+    pdfo: Amount,
+    levy: Amount,
+}
+
+/// The entries of the month on 661 by employee, without those of the documents of `skip`.
+fn month_wages(
+    demo: &Demo<'_, '_>,
+    (first, last): (NaiveDate, NaiveDate),
+    skip: &[Id],
+) -> Result<BTreeMap<String, MonthWages>> {
+    let pdfo = tax(demo, Tax::PDFO)?.to_string();
+    let levy = tax(demo, Tax::MILITARY_LEVY)?.to_string();
+    let wages = acc::WAGES.code();
+    let entries = demo.ctx.read().gl_entries(&EntryQuery {
         org: Some(demo.org),
         from: Some(first),
         to: Some(last),
-        account: Some(acc::WAGES.code().to_string()),
+        account: Some(wages.to_string()),
         ..Default::default()
-    })? {
-        if skip.contains(&e.recorder_id) {
-            continue;
-        }
+    })?;
+    let mut out: BTreeMap<String, MonthWages> = BTreeMap::new();
+    for e in entries.iter().filter(|e| !skip.contains(&e.recorder_id)) {
         let g = &e.entry;
-        let wages = acc::WAGES.code();
         if g.cr.starts_with(wages)
-            && let Some(emp) = g.cr_sub[0].clone()
+            && let Some(employee) = g.cr_sub[0].clone()
         {
-            month_of.entry(emp).or_default().0 += g.amount;
+            out.entry(employee).or_default().net += g.amount;
         }
         if g.dr.starts_with(wages)
-            && let Some(emp) = g.dr_sub[0].clone()
+            && let Some(employee) = g.dr_sub[0].clone()
         {
-            let m = month_of.entry(emp).or_default();
-            m.0 -= g.amount;
-            if g.cr_sub[0].as_deref() == Some(pdfo_item.as_str()) {
-                m.1 += g.amount;
-            } else if g.cr_sub[0].as_deref() == Some(levy_item.as_str()) {
-                m.2 += g.amount;
+            let month = out.entry(employee).or_default();
+            month.net -= g.amount;
+            if g.cr_sub[0].as_ref() == Some(&pdfo) {
+                month.pdfo += g.amount;
+            } else if g.cr_sub[0].as_ref() == Some(&levy) {
+                month.levy += g.amount;
             }
         }
     }
-    let withheld = tax_rows(&advance)?;
+    Ok(out)
+}
+
+/// The taxes that a payout of the advance leaves due: the part of the month's tax that its net
+/// carries, above what the accrual of the first half withheld.
+struct PayoutTaxes {
+    pdfo: Amount,
+    levy: Amount,
+}
+
+fn payout_taxes(
+    payment: &Document,
+    month: &BTreeMap<String, MonthWages>,
+    withheld: &[WithheldRow],
+) -> Result<PayoutTaxes> {
     let f = PaymentLine::F;
-    let mut dues = Vec::new();
-    for payment in paid_by {
-        let (mut pdfo, mut levy) = (Amount::ZERO, Amount::ZERO);
-        for row in payment.rows(SalaryPaymentTables::F.payments.name()) {
-            let (Some(employee), Some(PaymentAccount::Wages)) =
-                (row.read(f.employee)?.map(|e| e.id()), row.read(f.account)?)
-            else {
-                continue;
-            };
-            let Some(&(net, t_pdfo, t_levy)) = month_of.get(&employee.to_string()) else {
-                continue;
-            };
-            if !net.is_positive() {
-                continue;
-            }
-            // The part of the net that this row paid, capped at the whole net.
-            let paid = row.read_req(f.amount)?.min_of(net);
-            let own = withheld
+    let mut taxes = PayoutTaxes {
+        pdfo: Amount::ZERO,
+        levy: Amount::ZERO,
+    };
+    for row in payment.rows(SalaryPaymentTables::F.payments.name()) {
+        let (Some(employee), Some(PaymentAccount::Wages)) =
+            (row.read(f.employee)?.map(|e| e.id()), row.read(f.account)?)
+        else {
+            continue;
+        };
+        let Some(wages) = month
+            .get(&employee.to_string())
+            .filter(|wages| wages.net.is_positive())
+        else {
+            continue;
+        };
+        // The part of the net that this row paid, capped at the whole net.
+        let paid = row.read_req(f.amount)?.min_of(wages.net);
+        let share = |tax: Amount| -> Result<Amount> {
+            (tax.exact() * paid.exact())
+                .checked_div(wages.net.exact())
+                .map(|x| x.round(Rounding::Kopeck))
+                .ok_or_else(|| Error::internal("частка виплати: ділення на нуль"))
+        };
+        let own = |of: fn(&WithheldRow) -> Amount| -> Amount {
+            withheld
                 .iter()
                 .filter(|w| w.employee.map(|e| e.id()) == Some(employee))
-                .fold((Amount::ZERO, Amount::ZERO), |(p, l), w| {
-                    (p + w.pdfo, l + w.military_levy)
-                });
-            let attributed = |t: Amount| -> Result<Amount> {
-                (t.exact() * paid.exact())
-                    .checked_div(net.exact())
-                    .map(|x| x.round(Rounding::Kopeck))
-                    .ok_or_else(|| Error::internal("частка виплати: ділення на нуль"))
-            };
-            pdfo += (attributed(t_pdfo)? - own.0).max_of(Amount::ZERO);
-            levy += (attributed(t_levy)? - own.1).max_of(Amount::ZERO);
-        }
-        if pdfo.is_positive() || levy.is_positive() {
-            dues.push((payment.date, pdfo, levy));
-        }
+                .map(of)
+                .sum()
+        };
+        taxes.pdfo += (share(wages.pdfo)? - own(|w| w.pdfo)).max_of(Amount::ZERO);
+        taxes.levy += (share(wages.levy)? - own(|w| w.military_levy)).max_of(Amount::ZERO);
     }
-    let bank = demo.r("bank.current")?;
-    for (date, pdfo, levy) in dues {
-        if pdfo.is_positive() {
-            demo.owe(engine::demo::TaxDue::new(
-                date,
-                bank,
-                tax(demo, Tax::PDFO)?,
-                pdfo,
-            )?);
-        }
-        if levy.is_positive() {
-            demo.owe(engine::demo::TaxDue::new(
-                date,
-                bank,
-                tax(demo, Tax::MILITARY_LEVY)?,
-                levy,
-            )?);
-        }
-    }
-    Ok(())
+
+    Ok(taxes)
 }
 
 /// Pays the kopecks that the final settlements kept back from the salary of `period` ([`advance`],

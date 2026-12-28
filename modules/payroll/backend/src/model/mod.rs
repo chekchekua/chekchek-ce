@@ -1,12 +1,14 @@
-//! The parts of the model shared by the areas: the module code, the section `payroll` of the
+//! The parts of the model shared by the areas: the module code, the party roles ([`roles`]), the section `payroll` of the
 //! accounting policy and who files the regulated forms of both areas.
 
 pub mod changed_rules;
 pub mod policy;
+pub mod roles;
 pub mod settings;
 
-use engine::{ModuleBuilder, Visibility};
-use regforms::FormPackage;
+use module_sdk_ledger::xml::FormPackage;
+use module_sdk_ledger::xml::PayerKind;
+use module_sdk_ledger::{ModuleBuilder, Visibility};
 
 /// The code of the module (`payroll`, «Зарплата і кадри»).
 pub const MODULE: &str = "payroll";
@@ -33,11 +35,11 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 /// its code implies. A legal entity files the J-forms monthly and the forms of Держстат (S…); a
 /// ФОП-роботодавець files the individual's form F0500111 quarterly, with the months (пп. «б»
 /// п. 176.2 ПКУ; наказ № 4 у ред. наказу № 243). This is declared for `regforms`
-/// ([`regforms::audience`]).
+/// ([`module_sdk_ledger::xml::audience`]).
 pub fn filed_by_employers(package: FormPackage) -> FormPackage {
-    let kind = regforms::PayerKind::of_code(&package.code);
+    let kind = PayerKind::of_code(&package.code);
     package.for_payer(kind).filed_when(
-        Visibility::flag(engine::ProfileFlag::HasEmployees),
+        Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
         "Організація не має найманих працівників (профіль організації)",
     )
 }
@@ -46,15 +48,10 @@ pub fn filed_by_employers(package: FormPackage) -> FormPackage {
 /// (пп. 1 п. 291.4 ПКУ), so «Є наймані працівники» switches nothing on for it.
 pub fn applies() -> Visibility {
     Visibility::all([
-        Visibility::flag(engine::ProfileFlag::HasEmployees),
-        Visibility::flag(engine::ProfileFlag::SingleTax1).not(),
+        Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
+        Visibility::flag(module_sdk_ledger::ProfileFlag::SingleTax1).not(),
     ])
 }
 
 /// The reason of [`applies`] shown to the accountant.
 pub const APPLIES_REASON: &str = "наймані працівники";
-
-/// The finding that records the module's document types without their own print form
-/// (`Manifest::unprinted`, checked by `App::build`). It is a gap of the product, and the list only
-/// shrinks (`server/tests/it/d13_exceptions.txt`).
-pub(crate) const UNPRINTED: &str = "the document type has no print form of its own yet";

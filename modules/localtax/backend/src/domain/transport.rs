@@ -9,9 +9,10 @@
 //!
 //! This is pure arithmetic: the rate comes as an argument, and `queries::transport` reads it.
 
-use engine::prelude::*;
-use kernel::Rounding;
-use kernel::{Month, Year};
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Month, Year};
+use module_sdk_ledger::prelude::*;
 
 use super::quarterly::{months_of, owned_months, period, quarter_months, quarters_of};
 use super::units::{exact_div, int};
@@ -39,10 +40,7 @@ pub struct CarYear {
 pub fn age_limit_month(car: &Car, age_years: u32) -> Period {
     // saturate: a norm of years is far below i32::MAX
     let years = i32::try_from(age_years).unwrap_or(i32::MAX);
-    Period::of(kernel::dates::add_years(
-        car.manufactured.first_day(),
-        years,
-    ))
+    Period::of(dates::add_years(car.manufactured.first_day(), years))
 }
 
 /// The months of the year in which the car is an object of the tax, ignoring the Ministry's list;
@@ -137,8 +135,8 @@ mod tests {
         Year::new(2026).unwrap()
     }
     use crate::model::expense::Expense;
-    use engine::core_catalogs::VehicleFuel;
-    use engine::typed::Ref;
+    use module_sdk_ledger::core_catalogs::VehicleFuel;
+    use module_sdk_ledger::typed::Ref;
 
     fn a(s: &str) -> Amount {
         s.parse().unwrap()
@@ -158,8 +156,8 @@ mod tests {
             deregistered_on: None,
             community: Ref::new(Id::new()),
             expense: Expense {
-                account: engine::acc::ADMINISTRATIVE_EXPENSES.account(),
-                analytics: engine::analytics::Analytics::default(),
+                account: module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.account(),
+                analytics: module_sdk_ledger::analytics::Analytics::default(),
             },
             listed: listed.map(|l| vec![(2026, l)]).unwrap_or_default(),
             asset: None,

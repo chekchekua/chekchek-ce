@@ -2,11 +2,11 @@
 //! the import of the Z-reports of a PRRO. The document types, catalogs and reports place themselves
 //! through their metadata (`section("retail", order)`).
 
-use engine::access::{Level, Part, RoleSeed, RoleSeeds};
-use engine::accounting::sections::Section;
-use engine::app::Menu;
-use engine::sections::{Action, SectionRef};
-use engine::{AccountingArea, ModuleBuilder, ProcessorMeta, SectionMeta, Visibility};
+use module_sdk_ledger::access::{Level, Part, RoleSeed, RoleSeeds};
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::sections::{Action, SectionRef};
+use module_sdk_ledger::{AccountingArea, ModuleBuilder, ProcessorMeta, SectionMeta, Visibility};
 
 use crate::documents::retail_inventory::RetailInventory;
 use crate::documents::retail_price_setting::RetailPriceSetting;
@@ -68,6 +68,6 @@ pub(crate) fn section() -> SectionMeta {
         AccountingArea::Stock,
         "Магазини: передача товарів у магазин, роздрібні ціни, звіти про роздрібні продажі (Z-звіти)",
     )
-    .visible(Visibility::flag(engine::ProfileFlag::HasRetail))
+    .visible(Visibility::flag(module_sdk_ledger::ProfileFlag::HasRetail))
     .hidden_hint("організація не веде роздрібну торгівлю")
 }

@@ -1,4 +1,4 @@
-//! The notices of the module `assets` (the frame is `engine::notice`), registered by
+//! The notices of the module `assets` (the frame is `module_sdk_ledger::notice`), registered by
 //! [`super::register`]: the diagnostics of the closing step `assets.depreciation` and the warnings
 //! of the setup wizard and of the opening balances of non-current assets.
 //!
@@ -7,7 +7,7 @@
 //! assets), until the core counts the opening amounts of a module itself (this needs a change of
 //! the core).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// What fixes a warning of a card: the card itself.
 const CARD_FIX: Fix = Fix::catalog(
@@ -44,7 +44,7 @@ const OPENING_FIX: Fix = Fix::document(
     "Якщо знос у залишках введено помилково — виправте документ «Введення залишків необоротних активів» і повторіть закриття",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `assets`.
     pub enum AssetsNotice {
         /// Depreciation closing: a card in use that fails the card check, because it was written
@@ -61,6 +61,43 @@ engine::notices! {
             fix: Fix::catalog(
                 "fixed_asset",
                 "Відкрийте картку, виправте її і повторіть закриття місяця",
+            ),
+        },
+        /// Depreciation closing: the card breaches the conditions of the accelerated tax
+        /// depreciation in the month.
+        AccelerationEnded = "assets.acceleration_ended" => NoticeSpec {
+            label: "Порушено умови прискореної податкової амортизації",
+            kind: NoticeKind::Info,
+            condition: "Дата порушення умов у картці об'єкта з прискореною податковою амортизацією \
+                        або дата, з якої він невиробничий, припадає на місяць закриття, а строк \
+                        прискореної амортизації ще не минув",
+            norm: NoticeNorm::law("ПКУ", "п. 43-1 підрозд. 4 розд. XX"),
+            fix: CARD_FIX,
+        },
+        /// Depreciation closing: a revaluation or an impairment not made on the last day of a
+        /// month.
+        ValueChangedWithinMonth = "assets.value_changed_within_month" => NoticeSpec {
+            label: "Переоцінку або зменшення корисності проведено не останнім днем місяця",
+            kind: NoticeKind::Warning,
+            condition: "Проводка переоцінки (411, 975, 746), зменшення чи відновлення корисності \
+                        (972, 742) на об'єкт датована не останнім днем місяця закриття",
+            norm: NoticeNorm::law("НП(С)БО 7", "п. 16"),
+            fix: Fix::document(
+                "manual_operation",
+                "Якщо переоцінка — на кінець попереднього місяця, проведіть її останнім днем того місяця й повторіть закриття",
+            ),
+        },
+        /// Depreciation closing, the first month after an update: an impairment in a month closed
+        /// by the former rule.
+        ImpairedBeforeUpdate = "assets.impaired_before_update" => NoticeSpec {
+            label: "Амортизація після зменшення корисності до оновлення програми",
+            kind: NoticeKind::Warning,
+            condition: "Перший місяць, закритий новою версією, а зменшення чи відновлення \
+                        корисності (972, 742) проведено в місяці, закритому попередньою",
+            norm: NoticeNorm::law("НП(С)БО 7", "п. 29"),
+            fix: Fix::document(
+                "manual_operation",
+                "Звірте амортизацію місяців після зменшення корисності; суттєву різницю виправте бухгалтерською довідкою",
             ),
         },
         /// Depreciation closing: a card that was stored in a database before the rules of the
@@ -131,6 +168,29 @@ engine::notices! {
             norm: NoticeNorm::law("НП(С)БО 7 «Основні засоби»", "п. 26"),
             fix: Fix::Informational,
         },
+        /// «Інвентаризація необоротних активів»: one list for the assets of several persons.
+        CountOfSeveralPersons = "assets.count_of_several_persons" => NoticeSpec {
+            label: "Один опис на кількох матеріально відповідальних осіб",
+            kind: NoticeKind::Warning,
+            condition: "В інвентаризації без відповідальної особи є активи, що обліковуються за різними особами",
+            norm: NoticeNorm::law("Положення про інвентаризацію, наказ Мінфіну від 02.09.2014 № 879", "розд. III п. 1.2"),
+            fix: Fix::field(
+                "assets.count",
+                "responsible",
+                "Оберіть відповідальну особу і складіть окремий опис на кожну",
+            ),
+        },
+        /// The preview of a month after unclosed ones.
+        DepreciationOfUnclosedMonths = "assets.depreciation_of_unclosed_months" => NoticeSpec {
+            label: "У суми входить амортизація незакритих місяців",
+            kind: NoticeKind::Info,
+            condition: "Попередній перегляд амортизації показує місяць, перед яким є незакриті місяці",
+            norm: NoticeNorm::law("НП(С)БО 7 «Основні засоби»", "п. 29"),
+            fix: Fix::method(
+                "closing.month.close",
+                "Закрийте попередні місяці — тоді перегляд покаже лише вибраний",
+            ),
+        },
         /// An asset held for sale without the valuation at the balance sheet date.
         HeldForSaleNotValued = "assets.held_for_sale_not_valued" => NoticeSpec {
             label: "Утримуваний для продажу актив не оцінено на дату балансу",
@@ -197,10 +257,10 @@ engine::notices! {
         /// them.
         OpeningAssetsHint = "assets.opening_assets_hint" => NoticeSpec {
             label: "Різниця залишків — можливо, залишкова вартість ОЗ і НМА",
-            kind: NoticeKind::Info,
-            condition: "Майстер налаштування організації з ознакою «Основні засоби»: кредит \
-                        вступних залишків більший за дебет, а залишків необоротних активів у \
-                        чернетці немає",
+            kind: NoticeKind::Warning,
+            condition: "Майстер налаштування організації з ознакою «Основні засоби»: пасивів \
+                        уведено більше, ніж активів, а залишків необоротних активів у чернетці \
+                        немає (замість «Вступні залишки не збалансовані»)",
             norm: OPENING_00,
             fix: Fix::document(
                 "assets.opening",
@@ -303,7 +363,7 @@ engine::notices! {
             norm: NoticeNorm::law("Закон № 996-XIV", "ч. 1 ст. 9"),
             fix: Fix::catalog(
                 "fixed_asset",
-                "Щоб виправити адресу закритого місяця, відкрийте цей місяць і запишіть картку знову: зміна діятиме з першого відкритого місяця",
+                "Щоб виправити адресу закритого місяця, відкрийте цей місяць, запишіть картку з попередньою адресою, а потім — з новою: зміна діятиме з першого відкритого місяця",
             ),
         },
         /// The card: a useful life of a year or less let through.
@@ -362,7 +422,7 @@ engine::notices! {
             condition: "Організація — платник ПДВ отримує від нерезидента нематеріальний актив",
             norm: NoticeNorm::law("ПКУ", "п. 180.2, 187.8, 208.2"),
             fix: Fix::document_with(
-                engine::caps::Cap::TaxInvoice(engine::settlements::Side::Customer).code(),
+                module_sdk_ledger::caps::Cap::TaxInvoice(module_sdk_ledger::settlements::Side::Customer).code(),
                 "Складіть «Податкову накладну» з видом «14 — Складена отримувачем (покупцем) послуг від нерезидента» окремим документом",
             ),
         },
@@ -373,7 +433,7 @@ engine::notices! {
             condition: "Надходження від нерезидента має матеріальний необоротний актив",
             norm: NoticeNorm::law("ПКУ", "п. 187.8, 190.1"),
             fix: Fix::document_with(
-                engine::caps::Cap::CustomsImport.code(),
+                module_sdk_ledger::caps::Cap::CustomsImport.code(),
                 "Відобразіть ПДВ і мито окремим документом за митною декларацією",
             ),
         },
@@ -513,7 +573,7 @@ engine::notices! {
                         балансову (залишкову) вартість об'єкта на початок місяця",
             norm: NoticeNorm::law("ПКУ", "п. 188.1"),
             fix: Fix::document_with(
-                engine::caps::Cap::TaxInvoice(engine::settlements::Side::Customer).code(),
+                module_sdk_ledger::caps::Cap::TaxInvoice(module_sdk_ledger::settlements::Side::Customer).code(),
                 "Складіть податкову накладну на різницю з типом причини 15",
             ),
         },

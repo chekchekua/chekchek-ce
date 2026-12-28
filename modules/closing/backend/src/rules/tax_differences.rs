@@ -5,11 +5,14 @@
 //! module). The step «Нарахування податку на прибуток» asks the registry about the quarter it
 //! closes.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level};
-use engine::{Outcome, RuleMeta};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::{
+    Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level,
+};
+use module_sdk_ledger::{Outcome, RuleMeta};
 
 use super::{RPKU, SINCE};
 use crate::queries::profit_tax_regime::regime;
@@ -51,7 +54,7 @@ impl Invariant for TaxDifferencesWhenRequired {
             .outcome(Outcome::Business)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
             .violation_test(
                 "modules/closing/backend/src/rules/tax_differences.rs::a_payer_above_the_limit_without_the_assets_module_does_not_close_the_quarter",
             )
@@ -66,15 +69,17 @@ impl Invariant for TaxDifferencesWhenRequired {
     ) -> Result<()> {
         let read = ctx.read;
         // The differences come from the module of the assets (the port of the core).
-        if read.port::<dyn engine::ports::AssetTaxes>().is_some() {
-            return Ok(());
-        }
-        let organization = read.catalog_item_of(Organization::CODE, org)?;
-        if engine::core_catalogs::OrgKind::of(&organization)? == engine::core_catalogs::OrgKind::Fop
+        if read
+            .port::<dyn module_sdk_ledger::ports::AssetTaxes>()
+            .is_some()
         {
             return Ok(());
         }
-        for (period, doc) in engine::closing::closing_months_in(ctx, org, area)? {
+        let organization = read.catalog_item_of(Organization::CODE, org)?;
+        if OrgKind::of(&organization)? == OrgKind::Fop {
+            return Ok(());
+        }
+        for (period, doc) in module_sdk_ledger::closing::closing_months_in(ctx, org, area)? {
             // The tax system at the end of the quarter (the dated tax profile).
             if !period.is_quarter_end()
                 || !read
@@ -91,16 +96,15 @@ impl Invariant for TaxDifferencesWhenRequired {
             if !(regime.over_limit && regime.apply_differences) {
                 continue;
             }
+            let key = serde_json::to_value(PeriodKey { period })?;
             let mut f = Finding::new(
                 "Платник з доходом понад 40 млн грн зобов'язаний застосовувати різниці (пп. 134.1.1 ПКУ), але даних різниць за необоротними активами немає",
             )
             .cause("Модуль обліку необоротних активів, що веде податкову амортизацію, не підключено")
             .fix("Підключіть модуль ОЗ і НМА, введіть податкові дані активів і повторіть закриття")
-            // saturate: a key made of plain fields always serializes
-            .key(serde_json::to_value(PeriodKey { period }).unwrap_or(Value::Null))
+            .key(key.clone())
             .at(period.last_day())
-            // saturate: a key made of plain fields always serializes
-            .details(serde_json::to_value(PeriodKey { period }).unwrap_or(Value::Null));
+            .details(key);
             if let Some(d) = doc {
                 f = f.document(d);
             }
@@ -123,7 +127,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use crate::ClosingModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
     use serde_json::json;
 
     /// The violation case of `closing.tax_differences_when_required`: the income of 2025 is
@@ -134,7 +138,7 @@ mod tests {
     #[test]
     fn a_payer_above_the_limit_without_the_assets_module_does_not_close_the_quarter() {
         let mut t = TestApp::builder()
-            .platform(regforms::RegformsModule)
+            .platform(module_sdk_ledger::xml::RegformsModule)
             .module(crate::ports::income_statement::stub::Statements)
             .module(ClosingModule)
             .build();

@@ -38,27 +38,32 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
-use engine::acc;
-use engine::demo::generators::people::Sex;
-use engine::demo::vol::{StaffKind, VolStaff};
-use engine::demo::{Demo, id_of};
-use engine::kinds::{Employee, Tax};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TypedRow};
-use kernel::{Percent, Rounding};
+use chrono::{Datelike, Duration, NaiveDate};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::demo::TaxDue;
+use module_sdk_ledger::demo::generators::people::Sex;
+use module_sdk_ledger::demo::vol::{StaffKind, VolStaff};
+use module_sdk_ledger::demo::{Demo, id_of};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::{Employee, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TypedRow};
 use serde::{Deserialize, Serialize};
 
 mod advance;
+mod plan;
 
 use super::staff::{self, Card, OPENING, OpeningWages, PEOPLE_NEXT};
 use super::{Profile, profile, round_to};
 use crate::domain::count::Tally;
 use crate::hr::documents::hire::Hire;
 use crate::hr::documents::hr_transfer::HrTransfer;
-use crate::hr::documents::vacation::{Vacation, VacationHeader, VacationKind};
+use crate::hr::documents::vacation::Vacation;
 use crate::hr::model::catalogs::employee::EmployeeTerms;
-use crate::hr::queries::staffing::vacancies;
+use crate::hr::queries::staffing::{Place, VacancyRow, vacancies};
+use crate::hr::regforms::j3001005::hire_notice_form;
 use crate::payroll::documents::gph_act::GphActHeader;
 use crate::payroll::documents::salary_payment::{PaymentLine, SalaryPayment, SalaryPaymentTables};
 use crate::payroll::documents::sick_leave::{SickCause, SickLeave, SickLeaveHeader};
@@ -70,28 +75,10 @@ use crate::setup::demo::{
 pub(in crate::setup::demo::volume) use advance::advance_taxes;
 pub(crate) use advance::pay_kept;
 use advance::{advance, advance_day, advance_pay_day, kept_back, pay_advance};
+use plan::plan;
 
 /// The state that the volume people keep between days.
 pub const STATE: &str = "payroll.vol.hr";
-
-/// Hires by month, per mille of the mean.
-const HIRE_SEASON: [u32; 12] = [
-    900, 1100, 1250, 1100, 1000, 900, 750, 900, 1300, 1100, 1000, 700,
-];
-/// The parts of the annual vacation by month, per mille of the year (45 % in June–August).
-const VACATION_SEASON: [u32; 12] = [50, 40, 50, 60, 90, 150, 170, 130, 70, 60, 50, 80];
-/// The vacation parts a year of an employee, per mille (one or two parts).
-const VACATION_PARTS: u32 = 1600;
-/// September, the first month of the year that catches up with the vacations ([`plan`]).
-const AUTUMN: usize = 8;
-/// The indivisible part of the annual vacation (ч. 1 ст. 12 Закону «Про відпустки»).
-const MAIN_PART: u32 = 14;
-/// The annual main vacation of a working year (ч. 1 ст. 6 Закону «Про відпустки»).
-const ANNUAL_DAYS: u32 = 24;
-/// The chance of a vacation in a month of the autumn of a person who has not had the main part.
-const AUTUMN_CHANCE: u32 = 600;
-/// The employees that fall ill in a month, per mille.
-const SICK_SEASON: [u32; 12] = [90, 90, 75, 60, 45, 35, 35, 35, 50, 60, 75, 80];
 
 /// What happens on a day of the month.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,7 +257,7 @@ pub(super) fn day(demo: &mut Demo<'_, '_>) -> Result<()> {
         let staff: Vec<VolStaff> = demo.vol()?;
         staff::contracts(demo, &staff, today)?;
     }
-    if kernel::dates::is_weekday(today) {
+    if dates::is_weekday(today) {
         opening_wages(demo, profile, &mut state, today)?;
         pay_due(demo, &mut state, today)?;
         let (now, later): (Vec<Event>, Vec<Event>) = std::mem::take(&mut state.events)
@@ -312,7 +299,7 @@ pub(super) fn day(demo: &mut Demo<'_, '_>) -> Result<()> {
 fn working_days(from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
     from.iter_days()
         .take_while(|d| *d <= to)
-        .filter(|d| kernel::dates::is_weekday(*d))
+        .filter(|d| dates::is_weekday(*d))
         .collect()
 }
 
@@ -326,20 +313,10 @@ fn last_working_day(date: NaiveDate) -> NaiveDate {
 
 fn next_working_day(date: NaiveDate) -> NaiveDate {
     let mut d = date + Duration::days(1);
-    while !kernel::dates::is_weekday(d) {
+    while !dates::is_weekday(d) {
         d += Duration::days(1);
     }
     d
-}
-
-/// `per_mille × factor / 1000` events, the fraction by chance.
-fn count(rng: &mut engine::demo::DemoRng, milli: u64) -> u32 {
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    let whole = u32::try_from(milli / 1000).unwrap_or(0);
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    whole + u32::from(rng.chance(u32::try_from(milli % 1000).unwrap_or(0)))
 }
 
 /// The people on the staff on `date` (hired, not dismissed), in the order of the list.
@@ -348,209 +325,6 @@ fn on_staff(staff: &[VolStaff], date: NaiveDate) -> Vec<&VolStaff> {
         .iter()
         .filter(|s| s.kind == StaffKind::Staff && s.hired <= date && s.dismissed.is_none())
         .collect()
-}
-
-fn plan(
-    demo: &mut Demo<'_, '_>,
-    profile: &Profile,
-    state: &mut State,
-    today: NaiveDate,
-) -> Result<()> {
-    let period = Period::of(today);
-    state.period = Some(period);
-    state.events.clear();
-    let staff: Vec<VolStaff> = demo.vol()?;
-    let active = on_staff(&staff, today);
-    if active.is_empty() {
-        return Ok(());
-    }
-    let mut rng = demo.rng("payroll.plan");
-    let m = usize::from(period.month_of().index0());
-    let last = period.last_day();
-    let days = working_days(today, last);
-    let mondays: Vec<NaiveDate> = days
-        .iter()
-        .copied()
-        .filter(|d| d.weekday() == Weekday::Mon)
-        .collect();
-    let headcount = active.iter().count_in::<u64>();
-    // What is planned for an employee this month: (from, to).
-    let mut taken: BTreeMap<Id, Vec<(NaiveDate, NaiveDate)>> = BTreeMap::new();
-    let free = |taken: &BTreeMap<Id, Vec<(NaiveDate, NaiveDate)>>,
-                state: &State,
-                e: Id,
-                from: NaiveDate,
-                to: NaiveDate| {
-        state.free_from(e, from)
-            && taken
-                .get(&e)
-                .is_none_or(|v| v.iter().all(|(f, t)| to < *f || from > *t))
-    };
-
-    // hires: the order on the Friday before a Monday of the month
-    let hires = count(
-        &mut rng,
-        headcount * u64::from(profile.hires) * u64::from(HIRE_SEASON[m]) / 12_000,
-    );
-    let starts: Vec<NaiveDate> = mondays
-        .iter()
-        .copied()
-        .filter(|d| *d - Duration::days(3) >= today)
-        .collect();
-    for _ in 0..hires {
-        if let Some(start) = rng.pick(&starts).copied() {
-            state.events.push(Event::Hire {
-                date: start - Duration::days(3),
-                start,
-            });
-        }
-    }
-
-    // Vacations from a Monday at least a week after today, the order a week before.
-    let vac_starts: Vec<NaiveDate> = mondays
-        .iter()
-        .copied()
-        .filter(|d| *d - Duration::days(7) >= today)
-        .collect();
-    let chance = VACATION_PARTS * VACATION_SEASON[m] / 1000;
-    let granted = granted_days(demo)?;
-    for s in &active {
-        let behind = m >= AUTUMN && state.used_in(s.employee, period.year()) < MAIN_PART;
-        let chance = if behind { AUTUMN_CHANCE } else { chance };
-        if s.hired + Duration::days(183) > today || !rng.chance(chance) {
-            continue;
-        }
-        let Some(start) = rng.pick(&vac_starts).copied() else {
-            continue;
-        };
-        let left = 24u32.saturating_sub(state.used_in(s.employee, start.year()));
-        let wanted = if rng.chance(250) {
-            24
-        } else if behind {
-            MAIN_PART
-        } else {
-            // saturate: demo data: the generator of a fictional company fills in what its own data leave
-            // empty
-            *rng.pick(&[14u32, 14, 10, 7]).unwrap_or(&14)
-        };
-        // Never beyond the working years begun: a person hired in February has one working year both in
-        // December and in the January after it (ст. 6, 10 Закону «Про відпустки»).
-        let had = match granted.get(&s.employee) {
-            Some(days) => *days,
-            None => 0,
-        };
-        let of_years = annual_right(s.hired, start).saturating_sub(had);
-        let days = wanted.min(left).min(of_years);
-        if days < 3 {
-            continue;
-        }
-        let end = start + Duration::days(i64::from(days) - 1);
-        if !free(&taken, state, s.employee, start - Duration::days(7), end) {
-            continue;
-        }
-        taken
-            .entry(s.employee)
-            .or_default()
-            .push((start - Duration::days(7), end));
-        state.events.push(Event::Vacation {
-            date: start - Duration::days(7),
-            employee: s.employee,
-            start,
-            days,
-        });
-    }
-
-    // Sick leaves of 3–5 days within the month; the document is entered on the next working day.
-    let sick_starts: Vec<NaiveDate> = days
-        .iter()
-        .copied()
-        .filter(|d| *d + Duration::days(8) <= last)
-        .collect();
-    for s in &active {
-        if !rng.chance(SICK_SEASON[m]) {
-            continue;
-        }
-        let Some(start) = rng.pick(&sick_starts).copied() else {
-            continue;
-        };
-        // п. 27 Порядку № 1266: the benefit of a person employed for less than a calendar month is
-        // entered by hand, so the demo database makes no such sick leave.
-        if start
-            .checked_sub_months(chrono::Months::new(1))
-            .is_none_or(|month_before| s.hired > month_before)
-        {
-            continue;
-        }
-        let end = start + Duration::days(rng.range(2, 4));
-        let date = next_working_day(end);
-        if date > last || !free(&taken, state, s.employee, start, date) {
-            continue;
-        }
-        taken.entry(s.employee).or_default().push((start, date));
-        state.events.push(Event::Sick {
-            date,
-            employee: s.employee,
-            start,
-            end,
-        });
-    }
-
-    // March: the yearly raise on the first working day
-    if period.month() == 3
-        && let Some(first) = days.first().copied()
-    {
-        for s in &active {
-            if s.hired + Duration::days(183) <= first && rng.chance(600) {
-                let per_mille = rng.range_u32(1050, 1120);
-                state.events.push(Event::Raise {
-                    date: first,
-                    employee: s.employee,
-                    per_mille,
-                });
-            }
-        }
-    }
-
-    // Dismissals come after four months of work, on the day of the advance: the final salary for
-    // the days of the month is the person's row in the accrual of the first half ([`advance`]), and
-    // the program accepts only one such accrual a month.
-    let dismissals = count(&mut rng, headcount * u64::from(profile.dismissals) / 12)
-        // saturate: demo data: the generator of a fictional company fills in what its own data leave
-        // empty
-        .min(u32::try_from(headcount).unwrap_or(0).saturating_sub(1));
-    let day = Some(advance_day(period)?).filter(|d| *d >= today);
-    let mut leaving: Vec<Id> = Vec::new();
-    for _ in 0..dismissals {
-        let Some(date) = day else {
-            break;
-        };
-        // Nobody away in the month: the final salary is that of the working days; nobody who took
-        // more vacation days than earned by the day ([`unused_days`]) — the payroll of the month
-        // would take the pay of the unearned days back (ст. 127 КЗпП) after the final settlement
-        // paid the month in full (`payroll.no_overpayment`).
-        let mut candidates: Vec<Id> = active
-            .iter()
-            .filter(|s| {
-                s.hired + Duration::days(120) <= date
-                    && !leaving.contains(&s.employee)
-                    && free(&taken, state, s.employee, period.first_day(), last)
-            })
-            .map(|s| s.employee)
-            .collect();
-        while let Some(employee) = rng.pick(&candidates).copied() {
-            candidates.retain(|e| *e != employee);
-            if unused_days(demo, employee, date)? < 1 {
-                continue;
-            }
-            leaving.push(employee);
-            taken.entry(employee).or_default().push((date, last));
-            state.events.push(Event::Dismissal { date, employee });
-            break;
-        }
-    }
-    // Ordered by date; events of one day stay in the order they were planned.
-    state.events.sort_by_key(Event::date);
-    Ok(())
 }
 
 // ---- the events -----------------------------------------------------------------------------
@@ -615,19 +389,20 @@ fn hire(
 ) -> Result<()> {
     let staff: Vec<VolStaff> = demo.vol()?;
     let (_, units) = vacancies(&demo.ctx.read(), &demo.org, start)?;
-    let free: Vec<(Option<Id>, Option<Id>)> = units
+    let free: Vec<Place> = units
         .iter()
         .filter(|u| u.vacant >= crate::setup::demo::one_unit())
-        .map(|u| (u.division, u.position))
+        .map(VacancyRow::place)
         .collect();
     let colleagues: Vec<&VolStaff> = on_staff(&staff, today)
         .into_iter()
-        .filter(|s| free.contains(&(Some(s.division), Some(s.position))))
+        .filter(|s| free.contains(&Place::of(Ref::new(s.division), Ref::new(s.position))))
         .collect();
     if colleagues.is_empty() {
         return Ok(());
     }
     let n = staff::next(demo, PEOPLE_NEXT)?;
+
     // A separate stream for each person, so that two hires on one day differ.
     let mut rng = demo.rng("payroll.hire").fork(&n.to_string());
     let Some(like) = rng.pick(&colleagues).map(|s| (*s).clone()) else {
@@ -646,7 +421,7 @@ fn hire(
     } else {
         Sex::Male
     };
-    let (employee, person) = staff::card(
+    let staff::NewPerson { employee, person } = staff::card(
         demo,
         Card {
             n,
@@ -666,15 +441,19 @@ fn hire(
         hire_header(Ref::new(employee), start, Ref::new(like.position), salary).into(),
         Body::new().into(),
     )?;
-    // Files the notice of the hire to the tax office before the work starts (J3001005).
+
+    // Files the notice of the hire to the tax office before the work starts (J3001005, of
+    // a sole proprietor F3001005).
     let org = demo.org;
+    let kind = OrgKind::of(&demo.ctx.catalog_item(&org)?)?;
     let params = RegformExport {
         org,
-        form: HIRE_NOTICE_FORM,
+        form: hire_notice_form(kind),
         period: Period::of(start),
         document: id_of(&order)?,
     };
     demo.call("regforms.export", serde_json::to_value(params)?)?;
+
     // The notice of the hire to the ТЦК of a man on the military registration (a woman needs none).
     if sex == Sex::Male {
         crate::setup::demo::military::notify_tck(demo, today)?;
@@ -690,9 +469,6 @@ fn hire(
         dismissed: None,
     })
 }
-
-/// The notice of a hire to the tax office (the form is defined in `crate::hr::regforms`).
-const HIRE_NOTICE_FORM: &str = "J3001005";
 
 /// The parameters of `regforms.export` for a document's form.
 #[derive(Serialize)]
@@ -753,9 +529,9 @@ fn sick(
         .catalog_item_of(Employee::CODE, &employee)?
         .data
         .read(EmployeeTerms::F.sick_pay_percent)?
-        // saturate: demo data: the generator of a fictional company fills in what its own data leave
-        // empty
+        // saturate: the generated cards without a percent have the whole benefit
         .unwrap_or_else(|| "100".to_string());
+
     // The number of the electronic certificate: the date and a random serial number.
     let serial = demo
         .rng("payroll.sick")
@@ -807,46 +583,6 @@ fn raise(
         Body::new().into(),
     )?;
     update(demo, employee, |s| s.salary = salary)
-}
-
-/// The calendar days of the annual vacations posted so far, by employee. The public holidays within
-/// a vacation are counted too, so the sum is never below the days the program counts as used.
-fn granted_days(demo: &Demo<'_, '_>) -> Result<BTreeMap<Id, u32>> {
-    let f = VacationHeader::F;
-    let docs = demo.ctx.read().all_documents(&DocFilter {
-        org: Some(demo.org),
-        types: Some(vec![Vacation::CODE.into()]),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ..Default::default()
-    })?;
-    let mut granted: BTreeMap<Id, u32> = BTreeMap::new();
-    for d in &docs {
-        if d.header.read(f.vacation_kind)? != Some(VacationKind::Annual) {
-            continue;
-        }
-        if let (Some(employee), Some(from), Some(to)) = (
-            d.header.read(f.employee)?,
-            d.header.read(f.start_date)?,
-            d.header.read(f.end_date)?,
-        ) {
-            let days = u32::try_from((to - from).num_days() + 1)
-                .map_err(|_| Error::internal("відпустка закінчується до початку"))?;
-            *granted.entry(employee.id()).or_default() += days;
-        }
-    }
-    Ok(granted)
-}
-
-/// The days of the annual vacation of the working years begun by `start` of a person hired on
-/// `hired`: the vacation of the running working year may be given in advance (ст. 6, 10 Закону «Про
-/// відпустки»).
-fn annual_right(hired: NaiveDate, start: NaiveDate) -> u32 {
-    let mut years = 1u32;
-    while kernel::dates::checked_add_years(hired, years).is_some_and(|a| a <= start) {
-        years += 1;
-    }
-    years * ANNUAL_DAYS
 }
 
 /// Returns `employee`'s annual vacation days earned by `date` minus the days used, as the program
@@ -1007,9 +743,7 @@ fn pay(
         .filter_map(Value::as_object_mut)
     {
         let employee = row.read(f.employee)?.map(|e| e.id());
-        // saturate: demo data: the generator of a fictional company fills in what its own data leave
-        // empty
-        let mut amount = row.read(f.amount)?.unwrap_or(Amount::ZERO);
+        let mut amount = row.read_or_default(f.amount)?;
         if let Some((_, l)) = less.iter().find(|(e, _)| Some(*e) == employee) {
             amount -= *l;
             row.write(f.amount, amount);
@@ -1019,14 +753,13 @@ fn pay(
     if !total.is_positive() {
         return Ok(true);
     }
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    let rows = payment["tables"][payments].as_array().map_or(0, Vec::len);
+    let rows = payment["tables"][payments]
+        .as_array()
+        // saturate: a payment without the table has no rows
+        .map_or(0, |rows| rows.iter().tally());
     let source = get_doc(demo, doc)?;
     let (pdfo, levy) = withheld(&source, who)?;
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    let kopecks = Amount::from_scaled(i64::try_from(rows).unwrap_or(0));
+    let kopecks = Amount::from_scaled(rows);
     let slack = |tax: Amount| {
         if tax.is_positive() {
             kopecks
@@ -1035,10 +768,12 @@ fn pay(
         }
     };
     let (sp, sl) = (slack(pdfo), slack(levy));
+
     // Works out the ЄСВ of the payout before the money is spent (below).
     let diia = crate::setup::demo::diia_ahead_mark(demo);
     let ahead = crate::setup::demo::esv_ahead(demo, &source, &|e| who.pays(e))?
         .map(|(period, esv, minimum)| (period, esv + slack(esv) + minimum));
+
     // The payout is made only together with its taxes of the day (ПДФО, ВЗ: пп. 168.1.2 ПКУ; ЄСВ:
     // абз. 2 ч. 8 ст. 9 Закону № 2464-VI). The story pays the taxes left due later but dates the
     // payment today, so the account's money less the taxes left due by today (`Demo::money_on`)
@@ -1047,6 +782,7 @@ fn pay(
     // paid its taxes at the end of June.
     let esv = crate::setup::demo::esv_due(demo, today, ahead, Amount::ZERO)?;
     let needed = total + pdfo + sp + levy + sl + esv.max(Amount::ZERO);
+
     // Tries the volume layer's second account first and the current one when the second is short.
     // The current account holds the story's money, from which the story pays the rest of the wages
     // on the 5th (`mod-cash` `volume::free_money`: «the second account and the others belong to the
@@ -1072,6 +808,7 @@ fn pay(
     crate::setup::demo::by_bank(&mut payment, Ref::new(bank));
     demo.post_json(payment)?;
     owe_withheld(demo, today, bank, pdfo + sp, levy + sl)?;
+
     // ЄСВ is paid with the payout (абз. 2 ч. 8 ст. 9 Закону № 2464-VI): what 651 holds (an act has
     // charged its own) and the ЄСВ of an order paid before the payroll of its month. The latter is
     // an estimate that the monthly payroll may exceed by a kopeck, since it splits the month's ЄСВ
@@ -1089,12 +826,9 @@ fn withheld(doc: &Document, who: &Who) -> Result<(Amount, Amount)> {
         return crate::setup::demo::withheld(doc, &|e| who.pays(e));
     }
     let f = GphActHeader::F;
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    let get = |r: Result<Option<Amount>>| r.ok().flatten().unwrap_or(Amount::ZERO);
     Ok((
-        get(doc.header.read(f.pdfo)),
-        get(doc.header.read(f.military_levy)),
+        doc.header.read_or_default(f.pdfo)?,
+        doc.header.read_or_default(f.military_levy)?,
     ))
 }
 
@@ -1148,25 +882,8 @@ fn opening_wages(
     if esv.is_positive() {
         let date = demo.day(profile.esv_day)?.max(today);
         let tax = tax(demo, Tax::ESV)?;
-        demo.owe(engine::demo::TaxDue::new(date, bank, tax, esv)?);
+        demo.owe(TaxDue::new(date, bank, tax, esv)?);
     }
     state.opening_paid = true;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A person hired on 24.02.2025 begins the second working year on 24.02.2026, not in January:
-    /// 24 days for a vacation from 09.02.2026, 48 for one from 02.03.2026.
-    #[test]
-    fn the_annual_right_grows_on_the_anniversary_of_the_hire() {
-        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("a date");
-        let hired = d(2025, 2, 24);
-        assert_eq!(annual_right(hired, d(2025, 12, 1)), 24);
-        assert_eq!(annual_right(hired, d(2026, 2, 9)), 24);
-        assert_eq!(annual_right(hired, d(2026, 2, 24)), 48);
-        assert_eq!(annual_right(hired, d(2026, 3, 2)), 48);
-    }
 }

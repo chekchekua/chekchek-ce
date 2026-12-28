@@ -1,8 +1,8 @@
 //! Typed reads of a «Виплати» row by the fields of [`PaymentLine`] (a blank amount is zero, a blank
 //! account is empty, as the getters read them).
 
-use engine::prelude::*;
-use engine::typed::{FieldId, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldId, TypedRow};
 
 use super::{PaymentAccount, PaymentLine};
 

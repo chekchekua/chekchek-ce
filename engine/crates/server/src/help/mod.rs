@@ -1,6 +1,6 @@
-//! «Можливості програми»: the help pages of `engine/docs/help/`.
+//! «Можливості програми»: the help pages of the engine (`engine/docs/help/`) and of the modules.
 //!
-//! `index.yaml` lists the pages in table-of-contents order with their owners; each page
+//! `index.yaml` lists the pages of the engine in table-of-contents order; each page
 //! `NN-<id>.md` starts with a YAML front matter (`id`, `title`, `section`, `order`, `status`,
 //! `modules`, `orgKinds`, `keywords`, `updated`). `GET /help/index.json` returns the pages with
 //! their headings (for the client's table of contents and search); a page listed in `index.yaml`
@@ -15,13 +15,13 @@
 //! modules bring whole, such as the Enterprise book of accounting rules ([`library`], [`search`]).
 //!
 //! **The pages of the modules.** A module brings its pages itself (`ModuleBuilder::help_page`,
-//! `App::module_help_pages`), not in `engine/docs/help/` of the open build: [`install`] takes them
-//! from the application, and they are listed, served, searched and edited (the markers `{cmd:…}`)
+//! `App::module_help_pages`) from its own folder `docs/help/`, in no list of the engine: [`install`]
+//! takes them from the application, and they are listed, served, searched and edited (the markers `{cmd:…}`)
 //! like the pages from files. A module page is Markdown, with or without its own front matter: the
 //! address and the title are the ones it registered, its module is that module, and a page without
 //! `order` comes after the program's pages ([`MODULE_PAGE_ORDER`]). A page whose address a page of
-//! `engine/docs/help/` already has is left out (with a warning). A build without modules (the open
-//! one) serves exactly the files.
+//! `engine/docs/help/` already has is left out (with a warning). A build without modules serves
+//! exactly the files.
 
 pub mod library;
 pub mod limits;
@@ -58,7 +58,12 @@ struct IndexFile {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrontMatter {
+    /// Mandatory in a page of the engine ([`parse_page`]); a page of a module has it from its
+    /// registration.
+    #[serde(default)]
     pub id: String,
+    /// Like `id`.
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub section: Option<String>,
@@ -106,7 +111,8 @@ pub struct PageInfo {
     pub org_kinds: Vec<String>,
     pub keywords: Vec<String>,
     pub updated: Option<String>,
-    /// File name in `engine/docs/help/` (`null` for a planned page without a file yet).
+    /// File name in `engine/docs/help/` (`null` for a page of a module and for a planned page
+    /// without a file yet).
     pub file: Option<String>,
     pub headings: Vec<Heading>,
 }
@@ -135,6 +141,11 @@ pub fn parse_page(text: &str) -> Result<(FrontMatter, &str), String> {
     let (yaml, body) =
         split_front_matter(text).ok_or_else(|| "немає YAML-шапки (---)".to_string())?;
     let fm: FrontMatter = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
+    for (field, value) in [("id", &fm.id), ("title", &fm.title)] {
+        if value.is_empty() {
+            return Err(format!("missing field `{field}`"));
+        }
+    }
     Ok((fm, body))
 }
 
@@ -156,7 +167,7 @@ pub fn anchor_of(text: &str) -> String {
 /// explicit `{#anchor}`, otherwise [`anchor_of`] the text, with `-2`, `-3` for repeats on the page.
 /// A repeated heading of a «Можливості програми» page has its `{#…-2}` in the file, so the anchors
 /// the client has for these pages do not change (the test
-/// `the_anchors_of_the_pages_did_not_change`).
+/// `help_pages::the_anchors_of_the_pages_did_not_change`).
 pub fn headings(body: &str) -> Vec<Heading> {
     library::outline(body)
         .into_iter()
@@ -213,7 +224,7 @@ pub fn index_of(modules: &[HelpPage]) -> Vec<PageInfo> {
     for entry in &listed {
         seen_files.push(entry.file.clone());
         match read_text(&entry.file) {
-            Some(text) => pages.push(page_info(&entry.file, &text, Some(entry))),
+            Some(text) => pages.push(page_info(modules, &entry.file, &text, Some(entry))),
             None => pages.push(PageInfo {
                 id: entry.id.clone(),
                 title: entry.title.clone(),
@@ -233,7 +244,7 @@ pub fn index_of(modules: &[HelpPage]) -> Vec<PageInfo> {
         if !seen_files.contains(&file)
             && let Some(text) = read_text(&file)
         {
-            pages.push(page_info(&file, &text, None));
+            pages.push(page_info(modules, &file, &text, None));
         }
     }
     for page in modules {
@@ -247,7 +258,7 @@ pub fn index_of(modules: &[HelpPage]) -> Vec<PageInfo> {
         }
         let (fm, body) = module_page(page);
         pages.push(PageInfo {
-            headings: headings(&edition(&fm.id, body)),
+            headings: headings(&edition_of(modules, &fm.id, body)),
             id: fm.id,
             title: fm.title,
             section: fm.section,
@@ -265,11 +276,16 @@ pub fn index_of(modules: &[HelpPage]) -> Vec<PageInfo> {
     pages
 }
 
-fn page_info(file: &str, text: &str, listed: Option<&IndexEntry>) -> PageInfo {
+fn page_info(
+    modules: &[HelpPage],
+    file: &str,
+    text: &str,
+    listed: Option<&IndexEntry>,
+) -> PageInfo {
     match parse_page(text) {
         Ok((fm, body)) => PageInfo {
             // The headings of the page as served, with the summary of the limitations assembled.
-            headings: headings(&edition(&fm.id, body)),
+            headings: headings(&edition_of(modules, &fm.id, body)),
             id: fm.id,
             title: fm.title,
             section: fm.section,
@@ -321,26 +337,21 @@ pub const MODULE_PAGE_ORDER: i64 = 800;
 /// fields of the registration alone ([`MODULE_PAGE_ORDER`], `ready`).
 pub fn module_page(page: &HelpPage) -> (FrontMatter, &str) {
     let (mut fm, body) = match split_front_matter(&page.markdown) {
-        // The address and the title are the registration's: a front matter of a module needs
-        // neither.
-        Some((yaml, body)) => {
-            match serde_yaml::from_str::<serde_yaml::Mapping>(yaml).and_then(|mut front| {
-                front.insert("id".into(), page.slug.clone().into());
-                front.insert("title".into(), page.title.clone().into());
-                serde_yaml::from_value::<FrontMatter>(front.into())
-            }) {
-                Ok(fm) => (fm, body),
-                Err(e) => {
-                    tracing::warn!(
-                        "сторінка довідки «{}» модуля «{}»: {e}",
-                        page.slug,
-                        page.module
-                    );
-                    // A page with a broken front matter is shown by its registration, like a file.
-                    (FrontMatter::default(), body)
-                }
+        // The address and the title are the registration's (below): a front matter of a module
+        // needs neither. It is read from the text, not through a YAML value, where a keyword that
+        // is an account (`641`) is a number and not a string.
+        Some((yaml, body)) => match serde_yaml::from_str::<FrontMatter>(yaml) {
+            Ok(fm) => (fm, body),
+            Err(e) => {
+                tracing::warn!(
+                    "сторінка довідки «{}» модуля «{}»: {e}",
+                    page.slug,
+                    page.module
+                );
+                // A page with a broken front matter is shown by its registration, like a file.
+                (FrontMatter::default(), body)
             }
-        }
+        },
         None => (FrontMatter::default(), page.markdown.as_str()),
     };
     fm.id.clone_from(&page.slug);
@@ -425,9 +436,9 @@ pub fn module_parts() -> &'static [&'static dyn HelpPart] {
     MODULE_PARTS.get().map_or(&[], Vec::as_slice)
 }
 
-/// The pages of the modules [`install`] gave; none before it (and in the open build).
+/// The pages of the modules [`install`] gave; none before it.
 pub fn module_pages() -> &'static [HelpPage] {
-    // saturate: before `install` and in the open build no module brought a page
+    // saturate: before `install` no module brought a page
     MODULE_PAGES.get().map_or(&[], Vec::as_slice)
 }
 
@@ -459,12 +470,30 @@ fn expand_commands(text: &str) -> String {
     out
 }
 
-/// The pages whose «Обмеження» sections make up the summary, in table-of-contents order
-/// (`index.yaml`), without the summary itself.
+/// The pages whose «Обмеження» sections make up the summary, in table-of-contents order, without
+/// the summary itself: `(id, title, file, section)`; the file of a page of a module is `<id>.md`, a
+/// link to its address.
 pub fn limitation_sources() -> Vec<(String, String, String, limits::Section)> {
-    let mut listed = listed();
-    listed.sort_by_key(|e| e.order);
+    limitation_sources_of(module_pages())
+}
+
+/// [`limitation_sources`] with the pages of the modules `modules` (`App::module_help_pages`).
+pub fn limitation_sources_of(
+    modules: &[HelpPage],
+) -> Vec<(String, String, String, limits::Section)> {
+    let listed = listed();
     let mut out = Vec::new();
+    for page in modules {
+        // left out of the table of contents too ([`index_of`])
+        if listed.iter().any(|e| e.id == page.slug) {
+            continue;
+        }
+        let (fm, body) = module_page(page);
+        if let Some(section) = limits::section(body) {
+            let file = format!("{}.md", fm.id);
+            out.push((fm.order, (fm.id, fm.title, file, section)));
+        }
+    }
     for e in listed.into_iter().filter(|e| e.id != limits::SUMMARY_PAGE) {
         let Some(text) = read_text(&e.file) else {
             continue;
@@ -479,18 +508,24 @@ pub fn limitation_sources() -> Vec<(String, String, String, limits::Section)> {
             }
         };
         if let Some(section) = limits::section(body) {
-            out.push((e.id, e.title, e.file, section));
+            out.push((e.order, (e.id, e.title, e.file, section)));
         }
     }
-    out
+    out.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.0.cmp(&y.0)));
+    out.into_iter().map(|(_, source)| source).collect()
 }
 
 /// A «Можливості програми» page as the program serves it: the summary «Відомі обмеження і
 /// спрощення» assembled from the «Обмеження» sections of the pages, command markers shown as their
 /// labels, and the «Обмеження» item marks removed.
 pub fn edition(id: &str, text: &str) -> String {
+    edition_of(module_pages(), id, text)
+}
+
+/// [`edition`] with the pages of the modules `modules` (`App::module_help_pages`).
+fn edition_of(modules: &[HelpPage], id: &str, text: &str) -> String {
     let text = if id == limits::SUMMARY_PAGE {
-        let sources = limitation_sources();
+        let sources = limitation_sources_of(modules);
         let sources: Vec<limits::Source<'_>> = sources
             .iter()
             .map(|(id, title, file, section)| limits::Source {
@@ -524,11 +559,11 @@ pub fn page(id: &str) -> Option<String> {
 pub fn page_of(modules: &[HelpPage], id: &str) -> Option<String> {
     let info = index_of(modules).into_iter().find(|p| p.id == id)?;
     match info.file {
-        Some(file) => read_text(&file).map(|t| edition(id, &t)),
+        Some(file) => read_text(&file).map(|t| edition_of(modules, id, &t)),
         None => modules
             .iter()
             .find(|p| p.slug == id)
-            .map(|p| edition(id, &module_text(p))),
+            .map(|p| edition_of(modules, id, &module_text(p))),
     }
 }
 
@@ -566,71 +601,24 @@ mod tests {
             ]
         );
         assert!(parse_page("# no front matter").is_err());
+        assert!(parse_page("---\nid: sales\n---\n").is_err(), "no title");
     }
 
-    /// The headings by the old rule of `/help/index.json`, which did not number repeated anchors:
-    /// the oracle of [`the_anchors_of_the_pages_did_not_change`].
-    fn legacy_headings(body: &str) -> Vec<Heading> {
-        let mut out = Vec::new();
-        let mut fenced = false;
-        for line in body.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                fenced = !fenced;
-                continue;
-            }
-            if fenced {
-                continue;
-            }
-            let after = trimmed.trim_start_matches('#');
-            let Ok(level) = u8::try_from(trimmed.len() - after.len()) else {
-                continue;
-            };
-            if level == 0 || level > 6 || !after.starts_with(' ') {
-                continue;
-            }
-            let raw = after.trim().trim_end_matches('#').trim();
-            let (text, anchor) = match raw.rsplit_once("{#") {
-                Some((t, a)) if a.ends_with('}') => {
-                    (t.trim().to_string(), a.trim_end_matches('}').to_string())
-                }
-                _ => (raw.to_string(), anchor_of(raw)),
-            };
-            out.push(Heading {
-                level,
-                text,
-                anchor,
-            });
-        }
-        out
-    }
-
-    /// Every «Можливості програми» page gets the same anchors from the old rule and the current
-    /// one: a repeated heading has its explicit `{#…-2}`, so no two headings of a page share an
-    /// anchor, and the old rule (no numbering of repeats) gives the same anchors as the current
-    /// one.
+    /// Keywords are often accounts, which YAML reads as numbers: the front matter of a module page
+    /// keeps them, its order and its section.
     #[test]
-    fn the_anchors_of_the_pages_did_not_change() {
-        let mut pages = 0;
-        for p in index() {
-            let Some(file) = &p.file else { continue };
-            let text = read_text(file).unwrap();
-            let body = parse_page(&text).map_or(text.as_str(), |(_, b)| b);
-            let legacy = legacy_headings(body);
-            let mut anchors: Vec<&str> = legacy.iter().map(|h| h.anchor.as_str()).collect();
-            anchors.sort_unstable();
-            let count = anchors.len();
-            anchors.dedup();
-            assert_eq!(
-                anchors.len(),
-                count,
-                "{}: a repeated heading without its {{#…-2}}",
-                p.id
-            );
-            assert_eq!(headings(body), legacy, "{}", p.id);
-            pages += 1;
-        }
-        assert!(pages > 20, "{pages}");
+    fn the_keywords_of_a_module_page_may_be_accounts() {
+        let page = HelpPage {
+            module: "vat".into(),
+            slug: "vat".into(),
+            title: "ПДВ".into(),
+            markdown: "---\norder: 120\nsection: vat\nkeywords: [ПДВ, 641, 189.9]\n---\n\n## Призначення\n"
+                .into(),
+        };
+        let (fm, _) = module_page(&page);
+        assert_eq!((fm.id.as_str(), fm.title.as_str()), ("vat", "ПДВ"));
+        assert_eq!((fm.order, fm.section.as_deref()), (120, Some("vat")));
+        assert_eq!(fm.keywords, ["ПДВ", "641", "189.9"]);
     }
 
     /// A module that brings a page of help with itself, as a module over the

@@ -363,14 +363,49 @@ pub fn updated_with_rule(
     rule: &str,
     last: NaiveDate,
 ) -> Result<()> {
-    let mut ctx = write_ctx(app, conn);
-    crate::rule_start::record(
-        &mut ctx,
+    record_rule_start(
+        app,
+        conn,
         org,
         rule,
-        kernel::dates::next_day(last),
-        Some(last),
-    )?;
+        (kernel::dates::next_day(last), Some(last)),
+    )
+}
+
+/// The database of an earlier release updated by this one with nothing closed or filed: the new
+/// `rule` acts from the first movement of the books (`first`).
+pub fn updated_with_rule_whole(
+    app: &App,
+    conn: &Connection,
+    org: &Id,
+    rule: &str,
+    first: NaiveDate,
+) -> Result<()> {
+    record_rule_start(app, conn, org, rule, (first, None))
+}
+
+/// Runs the seeder `name` of the application on the books as they are now, as the first opening of
+/// a database of an earlier release does.
+pub fn run_seeder(ctx: &mut WriteCtx<'_>, name: &str) -> Result<()> {
+    let run = ctx
+        .app()
+        .seeders
+        .iter()
+        .find(|s| s.name == name)
+        .map(|s| s.run.clone())
+        .ok_or_else(|| crate::Error::business(format!("Немає початкового заповнення «{name}»")))?;
+    run(ctx)
+}
+
+fn record_rule_start(
+    app: &App,
+    conn: &Connection,
+    org: &Id,
+    rule: &str,
+    (start, fixed_through): (NaiveDate, Option<NaiveDate>),
+) -> Result<()> {
+    let mut ctx = write_ctx(app, conn);
+    crate::rule_start::record(&mut ctx, org, rule, start, fixed_through)?;
     ctx.run_calculators()?;
     ctx.check_invariants()
 }
@@ -396,7 +431,7 @@ pub fn generated_migration(
 /// A recorder built from its parts (`Recorder::of` takes a document), for tests of the write API
 /// that write rows of made-up recorders. Only with the test features.
 pub fn recorder(doc: crate::typed::AnyDocRef, org: Id, moment: kernel::Moment) -> crate::Recorder {
-    crate::Recorder::new(doc.id(), org, moment)
+    crate::Recorder::new(doc, org, moment)
 }
 
 /// The raw write API of the books ([`raw`]), with methods named like those of `WriteCtx`.

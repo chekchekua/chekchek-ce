@@ -4,14 +4,14 @@
 //! consent of the creditor (ст. 520 ч. 1), with the mandatory details of ст. 9 Закону № 996-XIV
 //! (`crate::print::party_change`).
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{Col, Table};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::codes::DEBT_TRANSFER;
 use crate::documents::debt_transfer::{DebtTransferHeader, DebtTransferRole};
-use crate::print::common::{contract_text, under_contract};
+use crate::print::common::{contract_text, printed_amount, printed_text, under_contract};
 use crate::print::party_change::{Act, ActParty, build, full_name};
 
 /// Code of the form.
@@ -34,47 +34,15 @@ impl PrintForm for DebtTransferAct {
             ));
         };
         let f = DebtTransferHeader::F;
-        let role = doc
-            .header
-            .read(f.role)?
-            // saturate: a blank field of a draft prints blank (zero)
-            .unwrap_or(DebtTransferRole::Creditor);
-        let cp = doc.header.read_req(f.counterparty)?.id();
-        let new = doc.header.read_req(f.new_counterparty)?.id();
-        // saturate: a blank field of a draft prints blank (zero)
-        let amount = doc.header.read(f.amount)?.unwrap_or(Amount::ZERO);
+        let amount = printed_amount(doc, f.amount)?;
+        let agreement = printed_text(doc, f.transfer_agreement)?;
         let contract = contract_text(ctx, doc, f.contract.name())?;
-        let (creditor, original, new_debtor) = match role {
-            DebtTransferRole::Creditor => (
-                ActParty::Org("Кредитор"),
-                ActParty::Counterparty("Первісний боржник", cp),
-                ActParty::Counterparty("Новий боржник", new),
-            ),
-            DebtTransferRole::OriginalDebtor => (
-                ActParty::Counterparty("Кредитор", cp),
-                ActParty::Org("Первісний боржник"),
-                ActParty::Counterparty("Новий боржник", new),
-            ),
-            DebtTransferRole::NewDebtor => (
-                ActParty::Counterparty("Кредитор", cp),
-                ActParty::Counterparty("Первісний боржник", new),
-                ActParty::Org("Новий боржник"),
-            ),
-        };
-        let names = [
-            full_name(ctx, doc, &creditor)?,
-            full_name(ctx, doc, &original)?,
-            full_name(ctx, doc, &new_debtor)?,
-        ];
-        // saturate: a blank field of a draft prints blank (zero)
-        let agreement = doc.header.read(f.transfer_agreement)?.unwrap_or_default();
-        // saturate: a blank field of a draft prints blank (zero)
-        let consent = doc.header.read(f.creditor_consent)?.unwrap_or_default();
-        let obligation = if contract.is_empty() {
-            "(договір не вказано)".to_string()
-        } else {
-            under_contract(&contract)
-        };
+        let parties = parties(doc)?;
+        let mut names = Vec::new();
+        for party in &parties {
+            names.push(full_name(ctx, doc, party)?);
+        }
+
         let mut table = Table::new(vec![
             Col::center("№"),
             Col::text("Зобов'язання", 3),
@@ -88,54 +56,94 @@ impl PrintForm for DebtTransferAct {
             contract.clone(),
             format::amount(amount),
         ]);
-        let mut points = vec![
-            format!(
-                "Первісний боржник має перед Кредитором заборгованість {obligation} у сумі {} грн.",
-                format::amount(amount)
-            ),
-            format!(
-                "Відповідно до статей 520–523 Цивільного кодексу України{} Первісний боржник переводить, а Новий боржник приймає борг перед Кредитором у сумі {} грн ({}).",
-                if agreement.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(" та договору про переведення боргу {}", agreement.trim())
-                },
-                format::amount(amount),
-                words::words_uah_lower(amount)
-            ),
-        ];
-        if !consent.trim().is_empty() {
-            points.push(format!(
-                "Кредитор надав згоду на переведення боргу: {} (стаття 520 Цивільного кодексу України).",
-                consent.trim()
-            ));
-        }
-        points.push(
-            "Борг переходить до Нового боржника в обсязі й на умовах, що існували на момент переведення (стаття 522 Цивільного кодексу України); заміна боржника не змінює порядку обчислення та перебігу позовної давності (стаття 262)."
-                .to_string(),
-        );
-        points.push(
-            "Акт складено у трьох примірниках, що мають однакову юридичну силу, по одному для кожної зі Сторін."
-                .to_string(),
-        );
-        let preamble = format!(
-            "{} (далі — Кредитор), {} (далі — Первісний боржник) і {} (далі — Новий боржник) склали цей акт про таке:",
-            names[0], names[1], names[2]
-        );
+
         build(
             ctx,
             doc,
             Act {
                 title: "Акт переведення боргу",
                 subtitle: "(заміна боржника у зобов'язанні)",
-                parties: vec![creditor, original, new_debtor],
-                basis: agreement.trim().to_string(),
-                preamble,
-                points,
+                parties,
+                points: points(doc, amount, &agreement, &contract)?,
+                basis: agreement,
+                preamble: format!(
+                    "{} (далі — Кредитор), {} (далі — Первісний боржник) і {} (далі — Новий боржник) склали цей акт про таке:",
+                    names[0], names[1], names[2]
+                ),
                 table,
                 total: ("Сума боргу".to_string(), amount),
                 words_label: "Сума боргу",
             },
         )
     }
+}
+
+/// The creditor, the original debtor and the new debtor.
+fn parties(doc: &Document) -> Result<Vec<ActParty>> {
+    let f = DebtTransferHeader::F;
+    let role = match doc.header.read(f.role)? {
+        Some(role) => role,
+        // The default of the field.
+        None => DebtTransferRole::Creditor,
+    };
+    let cp = doc.header.read_req(f.counterparty)?.id();
+    let new = doc.header.read_req(f.new_counterparty)?.id();
+    Ok(match role {
+        DebtTransferRole::Creditor => vec![
+            ActParty::Org("Кредитор"),
+            ActParty::Counterparty("Первісний боржник", cp),
+            ActParty::Counterparty("Новий боржник", new),
+        ],
+        DebtTransferRole::OriginalDebtor => vec![
+            ActParty::Counterparty("Кредитор", cp),
+            ActParty::Org("Первісний боржник"),
+            ActParty::Counterparty("Новий боржник", new),
+        ],
+        DebtTransferRole::NewDebtor => vec![
+            ActParty::Counterparty("Кредитор", cp),
+            ActParty::Counterparty("Первісний боржник", new),
+            ActParty::Org("Новий боржник"),
+        ],
+    })
+}
+
+/// The points of the act: the debt, its transfer, the consent of the creditor, the terms.
+fn points(doc: &Document, amount: Amount, agreement: &str, contract: &str) -> Result<Vec<String>> {
+    let consent = printed_text(doc, DebtTransferHeader::F.creditor_consent)?;
+    let obligation = if contract.is_empty() {
+        "(договір не вказано)".to_string()
+    } else {
+        under_contract(contract)
+    };
+    let under_agreement = if agreement.is_empty() {
+        String::new()
+    } else {
+        format!(" та договору про переведення боргу {agreement}")
+    };
+
+    let mut points = vec![
+        format!(
+            "Первісний боржник має перед Кредитором заборгованість {obligation} у сумі {} грн.",
+            format::amount(amount)
+        ),
+        format!(
+            "Відповідно до статей 520–523 Цивільного кодексу України{under_agreement} Первісний боржник переводить, а Новий боржник приймає борг перед Кредитором у сумі {} грн ({}).",
+            format::amount(amount),
+            words::words_uah_lower(amount)
+        ),
+    ];
+    if !consent.is_empty() {
+        points.push(format!(
+            "Кредитор надав згоду на переведення боргу: {consent} (стаття 520 Цивільного кодексу України)."
+        ));
+    }
+    points.push(
+        "Борг переходить до Нового боржника в обсязі й на умовах, що існували на момент переведення (стаття 522 Цивільного кодексу України); заміна боржника не змінює порядку обчислення та перебігу позовної давності (стаття 262)."
+            .to_string(),
+    );
+    points.push(
+        "Акт складено у трьох примірниках, що мають однакову юридичну силу, по одному для кожної зі Сторін."
+            .to_string(),
+    );
+    Ok(points)
 }

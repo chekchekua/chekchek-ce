@@ -35,8 +35,7 @@ impl Command for DocVersionRestore {
         crate::usecase::Target::Id("id"),
     )
     .rule(crate::usecase::Rule::Repost);
-    const DESCRIPTION: &'static str =
-        "Відновлення вмісту попередньої версії документа як нової версії";
+    const DESCRIPTION: &'static str = "Відновлення вмісту попередньої версії документа як нової";
     const WORKFLOW: crate::usecase::Workflow = crate::usecase::Workflow {
         requires: &["doc.version.list"],
         preview: Some("doc.version.diff"),

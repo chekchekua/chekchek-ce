@@ -6,16 +6,16 @@
 //! The object is a reference in the header of the act ([`Through::Header`]); the direction comes
 //! from the movements of `template.balance` the act writes (a receipt +1, a return −1).
 
-use engine::invariants::{CheckCtx, Lifecycle, Moved, Permit, State, Through};
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::{CheckCtx, Lifecycle, Moved, Permit, State, Through};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::SINCE;
 use crate::documents::template_operation::{OperationHeader, TEMPLATE_OPERATION};
 use crate::model::MODULE;
 use crate::model::catalogs::{TEMPLATE_ITEM, TemplateItemData};
 use crate::registers::TEMPLATE_BALANCE;
-use engine::typed::TypedRow;
+use module_sdk_ledger::typed::TypedRow;
 
 /// Code of the rule.
 pub const CODE: &str = "template.place_open_for_receipts";
@@ -24,7 +24,7 @@ pub const CODE: &str = "template.place_open_for_receipts";
 const PLACE: &str = OperationHeader::F.place.name();
 
 /// The state of a place of storage for the rule: closed from «Закрито з» on, open before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 enum PlaceState {
     #[value(code = "OPEN", label = "відкрито")]
@@ -45,7 +45,7 @@ fn state(ctx: &CheckCtx<'_>, place: &Id, date: Date) -> Result<Option<State>> {
                 label: format!(
                     "{} з {}",
                     PlaceState::Closed.label(),
-                    kernel::format_date_ua(closed)
+                    module_sdk_ledger::kernel::format_date_ua(closed)
                 ),
             },
             _ => State {

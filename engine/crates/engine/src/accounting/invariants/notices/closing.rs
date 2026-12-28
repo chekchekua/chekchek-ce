@@ -22,6 +22,11 @@ const RESULT_291: NoticeNorm = NoticeNorm::law(
     "Інструкція про застосування Плану рахунків, наказ Мінфіну від 30.11.1999 № 291",
     "рахунки 79, 44",
 );
+/// Положення № 88: a correction is entered in the period in which the error is found.
+const CORRECTION_88: NoticeNorm = NoticeNorm::law(
+    "Положення про документальне забезпечення записів у бухгалтерському обліку, наказ Мінфіну від 24.05.1995 № 88",
+    "п. 4.6, 4.11",
+);
 /// НП(С)БО 9: what is written off is what was received.
 const NPSBO9: NoticeNorm = NoticeNorm::law("НП(С)БО 9 «Запаси»", "п. 16");
 /// Money cannot go below zero (a bank account with an overdraft may go down to its limit).
@@ -93,6 +98,17 @@ crate::notices! {
                 "Увімкніть ділянку в картці організації або перевірте, чи дані ділянки введено правильно",
             ),
         },
+        /// A step that takes a running total off the books has in its entries the difference of a
+        /// month that an update of the program left as it was closed.
+        EarlierMonthDifference = "engine.earlier_month_difference" => NoticeSpec {
+            label: "У проводках кроку є різниця за попередній місяць",
+            kind: NoticeKind::Info,
+            condition: "Після оновлення програми розрахунок кроку в закритому місяці інший, місяць \
+                        лишився закритим, а крок рахує наростаючим підсумком: віднімає те, що вже \
+                        є в обліку",
+            norm: CORRECTION_88,
+            fix: Fix::Informational,
+        },
         /// A month of the year failed, so the year closing stops there.
         YearMonthFailed = "engine.year_month_failed" => NoticeSpec {
             label: "Рік не закрито: місяць не закрився",
@@ -105,6 +121,18 @@ crate::notices! {
             fix: Fix::method(
                 "closing.year.close",
                 "Перегляньте діагностику кроків цього місяця, виправте причини й повторіть закриття року",
+            ),
+        },
+        /// The closings begin in a year while the past one, with entries, is not closed.
+        PastYearLeftOpen = "engine.past_year_left_open" => NoticeSpec {
+            label: "Закриття почато, а минулий рік не закрито",
+            kind: NoticeKind::Warning,
+            condition: "Перший закритий місяць — уже нового року, а в минулому є проводки: \
+                        фінансовий результат і податок минулого року залишаються в новому",
+            norm: RESULT_291,
+            fix: Fix::method(
+                "closing.plan.get",
+                "Виберіть найраніший незакритий місяць минулого року і натисніть «Закрити місяць»: план відкриє закриті місяці й закриє всі по черзі",
             ),
         },
         /// The accounting of the year starts after January.
@@ -187,7 +215,7 @@ crate::notices! {
         Class8WrittenOff = "engine.class8_written_off" => NoticeSpec {
             label: "Витрати за елементами списано",
             kind: NoticeKind::Info,
-            condition: "Крок списав залишки рахунків класу 8 на 23, 91–94",
+            condition: "Крок списав залишки рахунків класу 8 на 23, 24, 91–94",
             norm: NoticeNorm::Reading,
             fix: Fix::Informational,
         },

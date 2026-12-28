@@ -5,15 +5,15 @@
 //! the print form lies in `print/`.
 
 use chrono::Datelike;
-use engine::analytics::CostAddress;
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Account, DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Ref, TypedRow,
 };
-use kernel::Exact;
 
 use super::common::check_quarter_date;
 use crate::domain::units::{CubicMeters, WaterRate};
@@ -36,11 +36,11 @@ pub mod print {
 
 use calc::{has_permit_on, water_calc, water_pricing};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Розрахунок рентної плати за воду».
     pub WaterRentCalc = "localtax.water_rent_calc"
 );
-engine::typed_document!(WaterRentCalc => header = WaterRentHeader, totals = WaterRentTotals);
+module_sdk_ledger::typed_document!(WaterRentCalc => header = WaterRentHeader, totals = WaterRentTotals);
 
 pub const WATER_DOC: &str = WaterRentCalc::CODE;
 
@@ -56,7 +56,7 @@ pub struct WaterRentHeader {
     /// over the limit the rent goes to the profit account, with no address.
     #[field(
         label = "Рахунок витрат (у межах ліміту)",
-        default_value(engine::meta::address_default(accounts::DEFAULT_EXPENSE.code())),
+        default_value(module_sdk_ledger::meta::address_default(accounts::DEFAULT_EXPENSE.code())),
         meta = |f| crate::model::catalogs::common::expense_address(f, "Порожньо — стаття рентної плати")
     )]
     pub expense: Option<CostAddress>,
@@ -64,7 +64,7 @@ pub struct WaterRentHeader {
         label = "Рахунок (понад ліміт)",
         default_value(json!(accounts::OVER_LIMIT.code())),
         hint = "Понад ліміт рентна плата справляється з прибутку, що залишається в розпорядженні (пп. 255.11.20 ПКУ)",
-        choice(ChoiceParam::value(engine::meta::LEAF_PARAM, Value::Bool(true)))
+        choice(ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, Value::Bool(true)))
     )]
     pub over_limit_account: Option<Account>,
     #[field(
@@ -153,15 +153,15 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 }
 
 /// The invariants of «Розрахунок рентної плати за воду» on its structure
-/// (`engine::typed::DocInvariants`): the date of the quarter, the volume, the rate of the region
-/// and the limit of the permit for the year. The pipeline runs them on posting together with the
-/// generic checks and reports every error at once (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): the date of the quarter, the volume, the rate of
+/// the region and the limit of the permit for the year. The pipeline runs them on posting together
+/// with the generic checks and reports every error at once (1001).
 impl DocInvariants for WaterRentCalc {
     type Reading = DocDraft<WaterRentCalc>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -237,7 +237,11 @@ impl DocumentType for WaterRentDoc {
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = WaterRentHeader::F;
         let calc = water_calc(ctx, doc)?;
         let h = &mut doc.header;
@@ -275,7 +279,7 @@ impl DocumentType for WaterRentDoc {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -343,7 +347,7 @@ impl DocumentType for WaterRentDoc {
                     LocaltaxNotice::WaterIntegratedPermitNotInForce,
                     format!(
                         "{name}: інтегрований довкіллєвий дозвіл як підстава ліміту діє з 08.08.2025 (пп. 255.11.15 ПКУ в ред. Закону № 4536-IX): на {} увесь обсяг — як за понадлімітне використання",
-                        kernel::format_date_ua(doc.date)
+                        module_sdk_ledger::kernel::format_date_ua(doc.date)
                     ),
                 )
                 .at(f.water_source.name()),

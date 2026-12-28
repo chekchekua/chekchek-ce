@@ -9,14 +9,16 @@
 //! between the steps. The stop falls between two parts and is never a cutoff, so a database
 //! extended in any number of steps is the same as one seeded at once.
 
-use engine::access::ADMIN_BASES;
-use engine::prelude::*;
-use engine::usecase::{Access, Budget, Consent, Hold, Job, Next, Plan, Scope, StopReason};
+use module_sdk_ledger::access::ADMIN_BASES;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{
+    Access, Budget, Consent, Hold, Job, Next, Plan, Scope, StopReason,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::scenario::calendar::Limit;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DemoExtendInput {
         through: ["trim", "string"],
@@ -65,7 +67,8 @@ impl Job for DemoExtend {
     /// The next months of the volume database: the same action on the database as `demo.seed`.
     const ACCESS: Access = Access::special(&ADMIN_BASES);
     /// The database has no volume seeding, or one from another generator version.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[engine::usecase::ErrorCode::Business];
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] =
+        &[module_sdk_ledger::usecase::ErrorCode::Business];
     const DETAILS: &'static str = "Довга операція: продовжує базу з обсягом від курсора до through (типово — вчора) кроками — частинами днів і кінця місяця, закриттями, кожен крок — окрема транзакція; між кроками інші люди бази працюють. До months місяців, до days кроків; після budgetMs мс задачі новий крок не починається. complete: false — викликати ще. Стан і поступ — job.get, скасування — job.cancel (зроблені кроки лишаються).";
     const TITLE: Option<&'static str> = Some("Продовження демо-даних");
     const LABELS: &'static [(&'static str, &'static str)] = &[
@@ -76,7 +79,8 @@ impl Job for DemoExtend {
     ];
     const CONSENT: Consent = Consent::Ask("Дозаповнити демо-базу до вказаної дати");
     /// The next steps of the seeding are operations of «База» in the journal of changes.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Base);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Base);
     /// Thousands of documents of a fictional company: an action on the database.
     const EFFECT: WriteEffect = WriteEffect::Admin;
     /// A step, like that of `demo.seed` (see its doc): the engine widens a step that ran a part of
@@ -89,7 +93,7 @@ impl Job for DemoExtend {
     type Output = crate::Seeded;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<crate::SeedSummary>()
+        module_sdk_ledger::usecase::result_schema_of::<crate::SeedSummary>()
     }
 
     /// A summary of the seeded database, built from the receipt (the counts come from a scan of the

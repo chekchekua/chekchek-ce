@@ -109,7 +109,7 @@ class _ServerJournalDialogState extends ConsumerState<ServerJournalDialog> {
       value: (r) => r.actionLabel,
     ),
     GridColumn(
-      role: ColumnRole.code,
+      role: ColumnRole.status,
       id: 'outcome',
       label: 'Результат',
       value: (r) => r.outcomeLabel,

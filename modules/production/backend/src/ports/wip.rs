@@ -1,14 +1,15 @@
-//! The provider of `engine::ports::WipCount`: the work in progress by product from the month's
-//! posted «Інвентаризація незавершеного виробництва», namely the amounts of its table «Ручна оцінка
-//! за статтями» (the method `manual`). The other methods value the work in progress at this
-//! module's closing (МР 373 п. 578), whose steps keep 23 themselves: the closing module's step
+//! The provider of `module_sdk_ledger::ports::WipCount`: the work in progress by product from the
+//! month's posted «Інвентаризація незавершеного виробництва», namely the amounts of its table
+//! «Ручна оцінка за статтями» (the method `manual`). The other methods value the work in progress
+//! at this module's closing (МР 373 п. 578), whose steps keep 23 themselves: the closing module's
+//! step
 //! `closing.services_cost` stands aside for such an organization (the port `OverheadDistributor`),
 //! so only a count of an organization for which the production module does not run reaches it.
 
 use std::collections::BTreeMap;
 
-use engine::ports::{CostObjectKey, CountedWip, WipCount, counted_object_key};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{CostObjectKey, CountedWip, WipCount, counted_object_key};
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::wip_count::{MANUAL, WIP_COUNT};
 
@@ -45,6 +46,7 @@ impl WipCount for ProductionWipCounts {
             for (key, amount) in by_product {
                 out.entry(key.clone()).or_insert(CountedWip {
                     key,
+                    date: doc.date,
                     amount,
                     write_off: None,
                 });

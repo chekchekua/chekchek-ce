@@ -5,16 +5,17 @@
 //! `App::build`); until then the field uses the typed id [`AccrualKindRef`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::meta::{FieldKind, FieldMeta};
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, FieldValue, Ref};
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, FieldValue, Ref};
 
 use super::IncentiveOrder;
 use crate::hr::documents::common::employed_on_doc_date;
 use crate::payroll::ACCRUAL_KIND;
 
-engine::typed_document!(IncentiveOrder => header = IncentiveOrderHeader, tables = IncentiveTables, totals = IncentiveTotals);
+module_sdk_ledger::typed_document!(IncentiveOrder => header = IncentiveOrderHeader, tables = IncentiveTables, totals = IncentiveTotals);
 
 /// A reference to «Вид нарахування» (`payroll.accrual_kind`, a catalog of the payroll): its id, apart
 /// from the other ids; `Ref<AccrualKind>` once the payroll declares the marker of its catalog.
@@ -28,7 +29,7 @@ impl FieldValue for AccrualKindRef {
         FieldMeta::reference(name, label, ACCRUAL_KIND)
     }
     fn read_value(key: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        Ok(engine::fields::value::get_id(key, v)?.map(AccrualKindRef))
+        Ok(value::get_id(key, v)?.map(AccrualKindRef))
     }
     fn write_value(&self) -> Value {
         Value::String(self.0.to_string())
@@ -114,6 +115,13 @@ pub struct IncentiveOrderHeader {
         hint = "ст. 144 КЗпП: заохочення застосовуються разом або за погодженням з виборним органом профспілки (за наявності)"
     )]
     pub union_agreement: Option<String>,
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ-підстава: подання керівника підрозділу, положення про преміювання. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
+    pub basis: Option<String>,
 }
 
 /// The totals of «Заохочення» (`fill`): the bonuses of the rows.
@@ -126,11 +134,14 @@ pub struct IncentiveTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_kinds_their_codes() {
-        assert_eq!(IncentiveOrderHeader::key_list(), ["unionAgreement"]);
+        assert_eq!(
+            IncentiveOrderHeader::key_list(),
+            ["unionAgreement", "basis"]
+        );
         assert_eq!(IncentiveTables::F.rows.name(), super::super::T_ROWS);
         assert_eq!(
             IncentiveLine::key_list(),

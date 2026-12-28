@@ -5,9 +5,9 @@
 //! document was exported already, and the journal shows the state «Вивантажено в клієнт-банк»
 //! (`DocumentType::business_state` of the type).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldEnum, InfoRecordValue, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, InfoRecordValue, RegisterRecord};
 
 /// The format of the client-bank file.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,7 +45,7 @@ pub fn def() -> InfoRegisterDef {
 /// The day and format of the last export of the document `doc`; `None` if it has never been
 /// exported.
 pub fn last_export(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     doc: AnyDocRef,
 ) -> Result<Option<(Date, Option<ExportFormat>)>> {

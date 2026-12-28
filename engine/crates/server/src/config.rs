@@ -276,7 +276,7 @@ pub const VARS: &[Var] = &[
         names::RECLOSE_AFTER_UPDATE,
         Some("--reclose-after-update"),
         Scope::Both,
-        "`on` або `off`: після оновлення програми сервер сам у фоні перезакриває закриті місяці баз, у яких змінилися лише вбудовані норми (місяці, змінені бухгалтером, лишає з причиною; `ledgerd bases reclose-after-update` — те саме з консолі). Типово `on` в `app`, `off` у `serve`",
+        "`on` або `off`: після оновлення програми сервер сам у фоні перевіряє закриті місяці баз, чи не змінило оновлення їхнього закриття. Місяців не відкриває: де проводки були б інші, місяць лишається закритим із причиною й різницею сум (`ledgerd bases reclose-after-update` — те саме з консолі). Типово `on` в `app`, `off` у `serve`",
     ),
     active(
         names::LOG_FORMAT,
@@ -1754,11 +1754,6 @@ mod tests {
                 && !extensions.contains(&ext.as_str())
                 && !extensions.contains(&name.as_str())
             {
-                continue;
-            }
-            // The words the check of the editions refuses in ce/ (`SITE_MARKERS`): the variables of
-            // an extension of another build, which no tool of this tree sets.
-            if path.ends_with("xtask/src/checks/edition.rs") {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&path) else {

@@ -6,14 +6,14 @@
 //! chekchek does not book the penalty: the tax authority decides it in an audit act (ст. 13 ч. 8).
 
 use chrono::NaiveDate;
-use engine::kinds::Organization;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
 
-use crate::model::norms::{FX_TERM_COUNT, FX_TERMS_BEFORE_2019};
-use crate::queries::fx_supervision::{self, FxKind, open_operations};
+use crate::model::norms::{FX_MIN_AMOUNT, FX_TERM_COUNT, FX_TERMS_BEFORE_2019};
+use crate::queries::fx_supervision::{self, FxKind, unmarked_advances, unmarked_notice};
 use crate::rules::TradeNotice;
 
 /// Report code.
@@ -86,16 +86,18 @@ impl Report for FxSettlementTermsReport {
     }
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
-        let p = TermsParams::read(&engine::report::params_object(params)?)?;
+        let p = TermsParams::read(&module_sdk_ledger::report::params_object(params)?)?;
         let (org, at) = (p.org.id(), p.date);
         let names = ctx.names();
         let mut result = ReportResult::new(
             "Контроль граничних строків розрахунків ЗЕД",
-            format!("на {}", engine::format::date(at)),
+            format!("на {}", module_sdk_ledger::format::date(at)),
             TermRow::columns(),
         );
-        for op in open_operations(ctx, org, MomentBound::end_of_day(at), None)? {
-            if p.kind.is_some_and(|k| k != op.kind) {
+        let asked = |kind: FxKind| p.kind.is_none_or(|k| k == kind);
+        let supervised = fx_supervision::supervised(ctx, org, MomentBound::end_of_day(at), None)?;
+        for op in supervised.operations {
+            if !asked(op.kind) {
                 continue;
             }
             let pen = fx_supervision::penalty(ctx, &op, at)?;
@@ -122,12 +124,29 @@ impl Report for FxSettlementTermsReport {
                     .drill(TermRow::F.title.name(), Drill::document(op.document)),
             );
         }
+        let minor = supervised.minor.iter().filter(|k| asked(**k)).count();
+        if minor > 0
+            && let Some(min) = FX_MIN_AMOUNT.on(ctx, at)?
+        {
+            result.notice(Notice::new(
+                TradeNotice::FxMinorOperations,
+                format!(
+                    "Не показано операцій, менших за {} або з меншим залишком: {minor}. Граничні строки на них не поширюються.",
+                    module_sdk_ledger::format::money(min)
+                ),
+            ));
+        }
+        if p.kind != Some(FxKind::Export) {
+            for op in unmarked_advances(ctx, org, MomentBound::end_of_day(at))? {
+                result.notice(unmarked_notice(&names, &op));
+            }
+        }
         // The books reach before 07.02.2019 (the start of the accounting, else the date): the
         // operations of Закон № 185/94-ВР are not under the control of the program.
         let start = match ctx
             .catalog_item(&org)?
             .data
-            .read(engine::core_catalogs::OrganizationData::F.accounting_start_date)?
+            .read(module_sdk_ledger::core_catalogs::OrganizationData::F.accounting_start_date)?
         {
             Some(start) => start.min(at),
             // A card without the start of the accounting: the books reach the report date.

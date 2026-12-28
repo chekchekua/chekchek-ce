@@ -1,17 +1,19 @@
 //! Report `hr.sick_register` «Реєстр листків непрацездатності (ЕЛН)».
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{FieldSet, ReportRowValues, TypedRow};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::count;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, ReportRowValues, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
+use crate::hr::print::common::enum_label;
 use crate::hr::queries::employment::doc_types;
-use crate::hr::reports::common::{RangeParams, order_text, read_params};
-use crate::payroll::{MaternityLeaveHeader, SickLeaveHeader};
+use crate::hr::reports::common::{RangeParams, order_text, read_params, repr};
+use crate::payroll::{MaternityLeaveHeader, SICK_CAUSES, SickLeaveHeader};
 
 /// A register row: a sick-leave or maternity certificate (ЕЛН). A zero amount is left blank.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct SickRegisterRow {
     #[column(label = "№ з/п")]
     pub n: i64,
@@ -46,7 +48,7 @@ pub struct SickRegisterRow {
 }
 
 /// The register totals (zeros included).
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 struct SickRegisterTotals {
     #[column(label = "Сума роботодавця")]
     employer_amount: Amount,
@@ -57,6 +59,46 @@ struct SickRegisterTotals {
 /// A money cell of a flow column: a zero is left blank (`ReportRow::amount`).
 fn flow(a: Amount) -> Option<Amount> {
     (!a.is_zero()).then_some(a)
+}
+
+/// The calendar days of `start..=end`.
+fn calendar_days(start: NaiveDate, end: NaiveDate) -> Days {
+    Days::new((end - start).num_days() + 1)
+}
+
+/// The cause of a leave and what the employer and the PFU pay for it.
+struct LeavePay {
+    cause: String,
+    certificate: String,
+    employer_days: Days,
+    employer: Amount,
+    pfu_days: Days,
+    pfu: Amount,
+}
+
+impl LeavePay {
+    fn of(d: &Document, start: NaiveDate, end: NaiveDate) -> Result<Self> {
+        if d.doc_type != doc_types::SICK_LEAVE {
+            let f = MaternityLeaveHeader::F;
+            return Ok(LeavePay {
+                cause: "Вагітність і пологи".into(),
+                certificate: d.header.read_or_default(f.certificate)?,
+                employer_days: Days::new(0),
+                employer: Amount::ZERO,
+                pfu_days: calendar_days(start, end),
+                pfu: d.header.read_or_default(f.amount)?,
+            });
+        }
+        let f = SickLeaveHeader::F;
+        Ok(LeavePay {
+            cause: enum_label(SICK_CAUSES, &d.header.text_at(f.cause)?),
+            certificate: d.header.read_or_default(f.certificate)?,
+            employer_days: d.header.read_or_default(f.employer_days)?,
+            employer: d.header.read_or_default(f.employer_amount)?,
+            pfu_days: d.header.read_or_default(f.pfu_days)?,
+            pfu: d.header.read_or_default(f.pfu_amount)?,
+        })
+    }
 }
 
 /// `hr.sick_register` «Реєстр листків непрацездатності (ЕЛН)».
@@ -93,92 +135,49 @@ impl Report for SickRegister {
             ascending: true,
             ..Default::default()
         })?;
-        let mut list: Vec<(NaiveDate, String, Document)> = Vec::new();
+        let mut list = Vec::new();
         for d in docs {
-            let (Some(s), Some(e)) = (
+            let dates = (
                 d.header.get_date("startDate")?,
                 d.header.get_date("endDate")?,
-            ) else {
+            );
+            let (Some(start), Some(end)) = dates else {
                 continue;
             };
-            if e < from || s > to {
+            if end < from || start > to {
                 continue;
             }
-            let name = d
-                .header
-                .get_id("employee")?
-                .map(|id| ctx.repr(&id.to_string()))
-                .transpose()?
-                // saturate: a report or a read method shows a missing value as empty (0 / blank);
-                // it writes nothing to the books
-                .unwrap_or_default();
-            list.push((s, name, d));
+            let name = repr(ctx, d.header.get_id("employee")?)?;
+            list.push((start, end, name, d));
         }
-        list.sort_by_cached_key(|(start, name, _)| (*start, engine::catalog::uk_sort_key(name)));
+        list.sort_by_cached_key(|(start, _, name, _)| {
+            (*start, module_sdk_ledger::catalog::uk_sort_key(name))
+        });
+
         let (mut te, mut tp) = (Amount::ZERO, Amount::ZERO);
-        for (n, (s, name, d)) in list.into_iter().enumerate() {
-            let sick = d.doc_type == doc_types::SICK_LEAVE;
-            // saturate: a report or a read method shows a missing value as empty (0 / blank);
-            // it writes nothing to the books
-            let e = d.header.get_date("endDate")?.unwrap_or(s);
-            let tab = match d.header.get_id("employee")? {
-                Some(id) => ctx
-                    .catalog_item_opt(&id)?
-                    .map(|i| i.code)
-                    // saturate: a report or a read method shows a missing value as empty (0 / blank);
-                    // it writes nothing to the books
-                    .unwrap_or_default(),
+        for (n, (start, end, name, d)) in list.into_iter().enumerate() {
+            let pay = LeavePay::of(&d, start, end)?;
+            te += pay.employer;
+            tp += pay.pfu;
+            let tab_number = match d.header.get_id("employee")? {
+                Some(id) => ctx.catalog_item_opt(&id)?.map(|i| i.code).or_blank(),
                 None => String::new(),
             };
-            let cause = if sick {
-                crate::hr::print::common::enum_label(
-                    crate::payroll::SICK_CAUSES,
-                    &d.header.text_at(SickLeaveHeader::F.cause)?,
-                )
-            } else {
-                "Вагітність і пологи".into()
-            };
-            let (employer_days, employer, pfu_days, pfu, certificate) = if sick {
-                let f = SickLeaveHeader::F;
-                (
-                    // saturate: blank days count as none (0), as the form shows them
-                    d.header.read(f.employer_days)?.map_or(0, Days::get),
-                    // saturate: a blank amount means none (0), as the form shows it
-                    d.header.read(f.employer_amount)?.unwrap_or(Amount::ZERO),
-                    // saturate: blank days count as none (0), as the form shows them
-                    d.header.read(f.pfu_days)?.map_or(0, Days::get),
-                    // saturate: a blank amount means none (0), as the form shows it
-                    d.header.read(f.pfu_amount)?.unwrap_or(Amount::ZERO),
-                    d.header.read_or_default(f.certificate)?,
-                )
-            } else {
-                let f = MaternityLeaveHeader::F;
-                (
-                    0,
-                    Amount::ZERO,
-                    (e - s).num_days() + 1,
-                    // saturate: a blank amount means none (0), as the form shows it
-                    d.header.read(f.amount)?.unwrap_or(Amount::ZERO),
-                    d.header.read_or_default(f.certificate)?,
-                )
-            };
-            te += employer;
-            tp += pfu;
             // The payroll documents «Тимчасова непрацездатність» and «Відпустка у зв'язку з
             // вагітністю та пологами» (m-pay): read by their keys.
             let row = SickRegisterRow {
-                n: kernel::count::line_no(n),
+                n: count::line_no(n),
                 name,
-                tab_number: tab,
-                certificate,
-                cause,
-                from: s,
-                to: e,
-                days: Days::new((e - s).num_days() + 1),
-                employer_days: Days::new(employer_days),
-                employer_amount: flow(employer),
-                pfu_days: Days::new(pfu_days),
-                pfu_amount: flow(pfu),
+                tab_number,
+                certificate: pay.certificate,
+                cause: pay.cause,
+                from: start,
+                to: end,
+                days: calendar_days(start, end),
+                employer_days: pay.employer_days,
+                employer_amount: flow(pay.employer),
+                pfu_days: pay.pfu_days,
+                pfu_amount: flow(pay.pfu),
                 eln_formed_on: d.header.get_date("elnFormedOn")?,
                 claim_date: d.header.get_date("claimDate")?,
                 document: order_text(&d),

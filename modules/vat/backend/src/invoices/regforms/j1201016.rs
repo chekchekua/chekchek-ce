@@ -8,7 +8,7 @@
 //! | `HORIG1`, `HTYPR` | the invoice is not given to the buyer, reason type |
 //! | `R001G1D`, `R001G2S`, `R002G1D`, `R002G2S` | export: date and number of the contract and of the customs declaration |
 //! | `HFILL`, `HNUM` | date of drawing up, sequential number ([`crate::invoices::documents::numbering`]) |
-//! | `HNAMESEL`, `HKSEL`, `HTINSEL`, `HKS`, `HNAMEBUY`, `HKBUY`, `HTINBUY`, `HKB` | the parties ([`super::parties`]) |
+//! | `HNAMESEL`, `HKSEL`, `HTINSEL`, `HKS`, `HNAMEBUY`, `HKBUY`, `HTINBUY`, `HKB` | the parties ([`super::parties_of`]) |
 //! | `R04G11`, `R03G11`, `R03G7`, `R03G109`, `R03G14`, `R01G7`, `R01G109`, `R01G14`, `R01G9`, `R01G8`, `R01G10` | розділ А: totals by rate code |
 //! | `RXXXXG3S` … `RXXXXG11_10` | розділ Б: one row per row of the document |
 //! | `HBOS`, `HKBOS` | the person who drew up the invoice and the РНОКПП, as on the printed copy ([`super::put_composer`]) |
@@ -18,25 +18,30 @@
 
 use std::collections::BTreeMap;
 
-use engine::ModuleBuilder;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use regforms::forms::{Dec2, Int, J1201016 as J, J1201016Code, J1201016Required, Number};
-use regforms::{Check, FillRequest, Filled, FormPackage};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::xml::forms::{
+    Dec2, Int, J1201016 as J, J1201016Code, J1201016Required, Number,
+};
+use module_sdk_ledger::xml::{Check, FillRequest, Filled, FormPackage};
 
 use super::{
-    BlankValues, InvoiceBlank, Parties, Purpose, RowGraphs, codes_of, exempt_only, form_code,
-    imported, parties_of, row_table, serial_box, signatory, source_document, unit_of,
+    BlankValues, InvoiceBlank, Purpose, codes_of, consolidated_code, exempt_only, export_contract,
+    form_code, form_serial, imported, number_code, serial_box, source_document, unit_of,
 };
-use crate::invoices::documents::TAX_INVOICE;
-use crate::invoices::documents::numbering;
-use crate::invoices::documents::rows::{InvoiceRow, ROWS};
+use crate::invoices::documents::rows::{
+    InvoicePrice, InvoiceRow, ROWS, benefit_code_of, exemption_norm, goods_columns,
+    names_exemption_norm, of_excess, row_amount, row_qty, row_vat,
+};
+use crate::invoices::documents::separate_goods::separate_goods_warnings;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
+use crate::invoices::documents::{TAX_INVOICE, numbering};
+use crate::invoices::registers::erpn::requisites::Requisites;
 use crate::model::rates::invoice_rate_code;
 use crate::model::reasons::{self, ReasonType};
 use crate::rules::VatNotice;
-use engine::core_catalogs::ContractData;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Code of the form.
 pub const FORM: &str = "J1201016";
@@ -48,15 +53,10 @@ pub fn package_of(code: &str) -> FormPackage {
     let package = FormPackage::new(code)
             .title("Податкова накладна")
             .norm("Наказ Мінфіну від 31.12.2015 № 1307 (форма і Порядок заповнення ПН); п. 201.1, 201.10 ПКУ")
-            .periods(&[regforms::InYear::Month])
+            .periods(&[module_sdk_ledger::xml::InYear::Month])
             .per_document(TAX_INVOICE)
             // The ZIP of a month for M.E.Doc (`regforms.documents.export`).
             .monthly_batch()
-            .table(row_table(RowGraphs {
-                quantity: "6",
-                price: "7",
-                vat: "11",
-            }))
     .check(Check::new(
         "R04G11 = R03G11 + R01G7 + R01G109 + R01G14 + R01G9 + R01G8 + R01G10",
         "Розділ А, рядок I: загальна сума з ПДВ = сума ПДВ + обсяги постачання за всіма ставками (п. 7 Порядку № 1307)",
@@ -65,7 +65,7 @@ pub fn package_of(code: &str) -> FormPackage {
         "R03G11 = R03G7 + R03G109 + R03G14",
         "Розділ А, рядок II: загальна сума ПДВ = ПДВ за ставками 20, 7 і 14 %",
     ));
-    super::filed_by_vat_payers(package, code)
+    super::cells::of_invoice(super::filed_by_vat_payers(package, code))
 }
 
 /// The form package of a legal entity.
@@ -74,8 +74,14 @@ pub fn package() -> FormPackage {
 }
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package_of(FORM), fill));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package_of(FORM_F), fill));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(module_sdk_ledger::xml::registry::form(
+        package_of(FORM),
+        fill,
+    ));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(module_sdk_ledger::xml::registry::form(
+        package_of(FORM_F),
+        fill,
+    ));
 }
 
 /// Sums of base and VAT by the rate code of the form (`20`, `7`, `14`, `901`, `902`, `903`).
@@ -161,58 +167,17 @@ pub fn values(
 ) -> Result<BlankValues<J>> {
     let code: J1201016Code = form_code(form)?;
     let h = TaxInvoiceHeader::F;
-    let reason = doc.header.read(h.reason_type)?;
-    let consolidated = doc.header.read(h.consolidated)?;
-    let serial = numbering::serial_of(doc)
-        .filter(|n| (1..=numbering::MAX_SERIAL).contains(n))
-        // saturate: a number out of 1..9 999 999 is none: refused right below for the XML
-        .and_then(|n| u32::try_from(n).ok());
+    let serial = form_serial(doc);
     if serial.is_none() && purpose == Purpose::Xml {
         return Err(Error::field(
             numbering::SERIAL,
             "Порядковий номер ПН має бути цілим числом від 1 до 9 999 999",
         ));
     }
-    let export = reason == Some(ReasonType::Export);
+    let reason = doc.header.read(h.reason_type)?;
     let rows = doc.rows(ROWS);
-    let mut warnings = Vec::new();
-    // Порядок № 1307 п. 16: a consolidated invoice of п. 11 other than type 13 states the dates and
-    // numbers of the invoices (the rows of the document) in графа 2 and «грн» in графа 4, and
-    // leaves графи 3.1, 3.2.1, 3.2.2, 3.3 and 5–9 blank («нулі, прочерки та інші знаки чи символи
-    // не проставляються»). The base and the VAT go to графи 10 and 11.
-    let by_invoices = reasons::by_invoices(consolidated, reason);
-    // The export block: the date and the number of the contract and of the customs declaration.
-    let (mut contract_date, mut contract_number) = (None, None);
-    let (mut customs_date, mut customs_number) = (None, None);
-    if export {
-        if let Some(c) = doc.header.read(h.contract)?
-            && let Some(contract) = ctx.catalog_item_opt(&c.id())?
-        {
-            let cf = ContractData::F;
-            contract_date = contract.data.read(cf.date)?;
-            let number = contract
-                .data
-                .read(cf.number)?
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| contract.name.trim().to_string());
-            contract_number = Some(number);
-        }
-        customs_date = doc.header.read(h.customs_declaration_date)?;
-        customs_number = doc
-            .header
-            .read(h.customs_declaration_number)?
-            .map(|n| n.trim().to_string());
-    }
-    let (seller, buyer) = parties_of(
-        ctx,
-        &doc.org,
-        doc.header.read(h.counterparty)?,
-        reason,
-        doc.date,
-        purpose,
-    )?;
-    let parties = Parties { seller, buyer };
+    let Requisites { parties, signatory } = super::requisites(ctx, doc, purpose)?;
+
     let mut f = J::new(J1201016Required {
         HNUM: serial_box(serial),
         HNAMESEL: parties.seller.name.clone(),
@@ -220,108 +185,144 @@ pub fn values(
         HKSEL: parties.seller_ipn(),
         HKBUY: parties.buyer_ipn(),
     });
-    f.put_kind(
-        // saturate: the codes of the consolidated invoices are numbers (1, 2, 4); a code that is not one is no code
-        consolidated.and_then(|c| c.code().parse::<u32>().ok()),
-        exempt_only(rows)?,
-    );
+    f.put_kind(consolidated_code(doc)?, exempt_only(rows)?);
     f.put_reason(reason);
-    (f.R001G1D, f.R001G2S) = (contract_date, contract_number);
-    (f.R002G1D, f.R002G2S) = (customs_date, customs_number);
+    if matches!(reason, Some(ReasonType::Export | ReasonType::ExportSpecial)) {
+        put_export(&mut f, ctx, doc)?;
+    }
+    f.HNUM1 = number_code(reason, rows)?.map(Int::from);
     f.HFILL = Some(doc.date);
     f.put_parties(&parties);
-    f.put_signatory(signatory(ctx, doc, purpose)?);
+    f.put_signatory(signatory);
     put_section_a(&mut f, &sums_by_code(rows)?);
-    let r = InvoiceRow::F;
+
+    let mut warnings = Vec::new();
+    let by_invoices = reasons::by_invoices(doc.header.read(h.consolidated)?, reason);
     for (n, row) in (1u32..).zip(rows.iter()) {
-        // saturate: a row without a description has none
-        let description = row.read(r.description)?.unwrap_or_default();
-        // графа 2: the description and the VIN codes or IMEI of the units
-        let codes = crate::invoices::documents::unit_codes::codes_of(row)?;
-        // Only non-standard codes: the label of the kind the goods need.
-        let kind = if !codes.is_empty() && codes.first_kind().is_none() {
-            crate::invoices::documents::unit_codes::required_kind(ctx, doc, row)?
-        } else {
-            None
-        };
-        f.RXXXXG3S.set(
-            n,
-            crate::invoices::documents::unit_codes::describe(&description, &codes, kind).as_str(),
-        );
-        let base = crate::invoices::documents::rows::row_amount(row)?;
-        let vat = crate::invoices::documents::rows::row_vat(row)?;
-        let rate = rate_of(row)?;
+        // Графа 2.
+        f.RXXXXG3S
+            .set(n, row.read_or_default(InvoiceRow::F.description)?.trim());
         if by_invoices {
-            f.RXXXXG4S.set(n, reasons::CONSOLIDATED_UNIT);
-            f.RXXXXG010.set(n, base);
-            if engine::vat::is_taxed(&rate) {
-                f.RXXXXG11_10.set(n, vat);
-            }
-            continue;
+            put_row_by_invoices(&mut f, n, row)?;
+        } else {
+            warnings.extend(put_row(&mut f, n, ctx, doc, row)?);
         }
-        let (uktzed, dkpp) = codes_of(ctx, row)?;
-        if !uktzed.is_empty() {
-            f.RXXXXG4.set(n, uktzed);
-        }
-        if imported(ctx, row)? {
-            f.RXXXXG32.set(n, true);
-        }
-        if !dkpp.is_empty() {
-            f.RXXXXG33.set(n, dkpp);
-        }
-        let (unit, kspovo) = unit_of(ctx, row)?;
-        if !unit.is_empty() {
-            f.RXXXXG4S.set(n, unit);
-        }
-        if !kspovo.is_empty() {
-            f.RXXXXG105_2S.set(n, kspovo);
-        }
-        // Write графа 6 with up to 12 decimals (a share of a supply).
-        let qty = crate::invoices::documents::rows::row_qty(row)?;
-        if qty.is_positive() {
-            f.RXXXXG5.set(n, Number::from(qty.value()));
-        }
-        // For графа 7, takes the price of the row, or the one that gives its volume (up to 12
-        // decimals).
-        let price = row.read(r.price)?.filter(|p| p.is_positive()).or_else(|| {
-            crate::invoices::documents::rows::InvoicePrice::fit(base, qty.value(), None)
-        });
-        if let Some(p) = price {
-            f.RXXXXG6.set(n, Number::from(p.value()));
-        }
-        let code = invoice_rate_code(&rate);
-        f.RXXXXG008.set(n, Int::code(code));
-        if code == "903" {
-            // Takes the benefit code of the row, else of the contract, else of the item card.
-            if let Some(benefit) = crate::invoices::documents::rows::benefit_code_of(ctx, doc, row)?
-            {
-                f.RXXXXG009.set(n, Int::code(benefit.as_str()));
-            } else {
-                warnings.push(Notice::new(
-                    VatNotice::FileBenefitCodeMissing,
-                    format!(
-                        "Рядок {n}: для операції, звільненої від оподаткування, не вказано код пільги (графа 9, Довідник податкових пільг)"
-                    ),
-                ));
-            }
-        }
-        f.RXXXXG010.set(n, base);
-        if engine::vat::is_taxed(&rate) {
-            // The VAT of the row is its volume × the rate within 1 kopeck (п. 7 Порядку № 1307, the
-            // logic of ЄРПН). Saving the document keeps it so (`rows::recalc_row`), so the file
-            // does not check it again.
-            f.RXXXXG11_10.set(n, vat);
-        }
+    }
+    if names_exemption_norm(ctx, doc)? {
+        f.R003G10S = exemption_norm(ctx, doc)?;
     }
     // Warns about the obligatory details without which ЄРПН rejects the invoice: the same list as
     // the warnings of the document and the simulator of ЄРПН.
     warnings.extend(requisite_warnings(ctx, doc)?);
+    warnings.extend(super::changed_party_warnings(ctx, doc)?);
     Ok(BlankValues {
         form: f,
         code,
         doc_count: serial,
+        blank_table: false,
         warnings,
     })
+}
+
+/// The export block: the date and the number of the contract and of the customs declaration.
+fn put_export(f: &mut J, ctx: &ReadCtx<'_>, doc: &Document) -> Result<()> {
+    let h = TaxInvoiceHeader::F;
+    if let Some((date, number)) = export_contract(ctx, doc.header.read(h.contract)?)? {
+        f.R001G1D = date;
+        f.R001G2S = Some(number);
+    }
+    f.R002G1D = doc.header.read(h.customs_declaration_date)?;
+    f.R002G2S = doc
+        .header
+        .read(h.customs_declaration_number)?
+        .map(|n| n.trim().to_string());
+    Ok(())
+}
+
+/// A row of a consolidated invoice of п. 11 Порядку № 1307 other than type 13 (п. 16): the dates and
+/// numbers of the invoices (the rows of the document) in графа 2 and «грн» in графа 4; графи 3.1,
+/// 3.2.1, 3.2.2, 3.3 and 5–9 are blank («нулі, прочерки та інші знаки чи символи не
+/// проставляються»). The base and the VAT go to графи 10 and 11.
+fn put_row_by_invoices(f: &mut J, n: u32, row: &Row) -> Result<()> {
+    f.RXXXXG4S.set(n, reasons::CONSOLIDATED_UNIT);
+    put_base_and_vat(f, n, row)
+}
+
+/// Графи 10 and 11. The VAT of the row is its volume × the rate within 1 kopeck (п. 7 Порядку
+/// № 1307, the logic of ЄРПН). Saving the document keeps it so (`rows::recalc_row`), so the file
+/// does not check it again.
+fn put_base_and_vat(f: &mut J, n: u32, row: &Row) -> Result<()> {
+    f.RXXXXG010.set(n, row_amount(row)?);
+    if module_sdk_ledger::vat::is_taxed(&rate_of(row)?) {
+        f.RXXXXG11_10.set(n, row_vat(row)?);
+    }
+    Ok(())
+}
+
+/// Графи 3–11 of a row of goods or services; returns the warning on a missing benefit code.
+fn put_row(
+    f: &mut J,
+    n: u32,
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    row: &Row,
+) -> Result<Option<Notice>> {
+    let goods = goods_columns(of_excess(ctx, &doc.header)?, row);
+    let (uktzed, dkpp) = codes_of(ctx, &goods)?;
+    if !uktzed.is_empty() {
+        f.RXXXXG4.set(n, uktzed);
+    }
+    if imported(ctx, &goods)? {
+        f.RXXXXG32.set(n, true);
+    }
+    if !dkpp.is_empty() {
+        f.RXXXXG33.set(n, dkpp);
+    }
+    let (unit, kspovo) = unit_of(ctx, &goods)?;
+    if !unit.is_empty() {
+        f.RXXXXG4S.set(n, unit);
+    }
+    if !kspovo.is_empty() {
+        f.RXXXXG105_2S.set(n, kspovo);
+    }
+
+    // Write графа 6 with up to 12 decimals (a share of a supply).
+    let qty = row_qty(row)?;
+    if qty.is_positive() {
+        f.RXXXXG5.set(n, Number::from(qty.value()));
+    }
+    // For графа 7, takes the price of the row, or the one that gives its volume (up to 12
+    // decimals).
+    let base = row_amount(row)?;
+    let price = row
+        .read(InvoiceRow::F.price)?
+        .filter(|p| p.is_positive())
+        .or_else(|| InvoicePrice::fit(base, qty.value(), None));
+    if let Some(p) = price {
+        f.RXXXXG6.set(n, Number::from(p.value()));
+    }
+
+    let code = invoice_rate_code(&rate_of(row)?);
+    f.RXXXXG008.set(n, Int::code(code));
+    let mut warning = None;
+    if code == "903" {
+        // Takes the benefit code of the row, else of the contract, else of the item card.
+        match benefit_code_of(ctx, doc, row)? {
+            Some(benefit) => {
+                f.RXXXXG009.set(n, Int::code(benefit.as_str()));
+            }
+            None => {
+                warning = Some(Notice::new(
+                    VatNotice::FileBenefitCodeMissing,
+                    format!(
+                        "Рядок {n}: для операції, звільненої від оподаткування, не вказано код пільги (графа 9, Довідник податкових пільг)"
+                    ),
+                ))
+            }
+        }
+    }
+    put_base_and_vat(f, n, row)?;
+    Ok(warning)
 }
 
 /// The messages of the check of a file for ЄРПН (J1201016, J1201216) about the obligatory details
@@ -331,10 +332,7 @@ pub fn requisite_warnings(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Vec<Notic
         .into_iter()
         .map(|m| Notice::new(m.requisite.notice(), m.message()))
         .collect();
-    // The IMEI of a phone that the item card expects and the row does not name.
-    out.extend(crate::invoices::documents::unit_codes::imei_warnings(
-        ctx, doc,
-    )?);
+    out.extend(separate_goods_warnings(ctx, doc)?);
     Ok(out)
 }
 

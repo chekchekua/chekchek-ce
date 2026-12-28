@@ -1,10 +1,10 @@
 //! Rows of a generated document from its templates: the gross amount is distributed over them, VAT
 //! is split from every share and reconciled to the VAT of the event by moving kopecks between rows.
 
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::vat::VatRate;
-use kernel::{Exact, NetAmount};
+use module_sdk_ledger::kernel::{Exact, NetAmount};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::vat::VatRate;
 
 use super::templates::Template;
 
@@ -14,7 +14,7 @@ use crate::invoices::documents::rows::{
 };
 use crate::invoices::queries::first_event::Step;
 use crate::model::rates::vat_on;
-use engine::vat::VatRates;
+use module_sdk_ledger::vat::VatRates;
 
 /// Moves kopecks between VAT and net amount of rows (gross unchanged) so that the rows' VAT
 /// adds up to `target`. A row only takes a change that keeps its VAT within the rounding
@@ -35,7 +35,7 @@ pub(super) fn reconcile_vat(
             }
             let step = if diff.is_positive() { kopeck } else { -kopeck };
             let (rate, net, vat) = &mut lines[i];
-            if !engine::vat::is_taxed(rate) {
+            if !module_sdk_ledger::vat::is_taxed(rate) {
                 continue;
             }
             let (new_net, new_vat) = (*net - step, *vat + step);
@@ -58,9 +58,9 @@ pub(super) struct Plan {
 
 /// Distributes `gross` over the templates. The VAT of every rate is split from the combined shares
 /// of that rate and distributed over them by the largest remainder
-/// ([`engine::vat::math::by_lines`]): for a sale at (а), the rows 12,04 + 12,04 + 12,03 give 36,11
-/// / 6 = 6,02 and the bases of the sale, 10,03 each (splitting each share on its own would give
-/// 2,01 × 3 and a base of 10,02).
+/// ([`module_sdk_ledger::vat::math::by_lines`]): for a sale at (а), the rows 12,04 + 12,04 + 12,03
+/// give 36,11 / 6 = 6,02 and the bases of the sale, 10,03 each (splitting each share on its own
+/// would give 2,01 × 3 and a base of 10,02).
 pub(super) fn plan_rows(rates: &VatRates, templates: Vec<Template>, gross: Amount) -> Result<Plan> {
     let weights: Vec<Decimal> = templates.iter().map(|t| t.weight.decimal()).collect();
     let shares = Amount::allocate(gross, &weights).map_err(|e| Error::internal(e.to_string()))?;
@@ -69,7 +69,11 @@ pub(super) fn plan_rows(rates: &VatRates, templates: Vec<Template>, gross: Amoun
         .zip(&shares)
         .map(|(t, share)| (t.rate.as_str(), *share))
         .collect();
-    let vats = engine::vat::math::by_lines(rates, engine::vat::math::LinesBase::Gross, &by_rate);
+    let vats = module_sdk_ledger::vat::math::by_lines(
+        rates,
+        module_sdk_ledger::vat::math::LinesBase::Gross,
+        &by_rate,
+    );
     let lines = templates
         .iter()
         .zip(&shares)
@@ -130,7 +134,12 @@ pub(super) fn finish_rows_share(plan: Plan, qty_share: Option<Decimal>) -> Vec<R
         if let Some(u) = t.unit {
             doc_rows::set_taken(&mut row, f.unit, Ref::new(u));
         }
-        match qty_share {
+        // The part of the row itself, within the share of the document.
+        let row_share = qty_share.map(|share| match t.part {
+            Some(part) => share * part.decimal(),
+            None => share,
+        });
+        match row_share {
             Some(share) if share == Decimal::ONE => {
                 if t.qty > Exact::ZERO {
                     let qty = InvoiceQty::of(t.qty.decimal());
@@ -157,12 +166,6 @@ pub(super) fn finish_rows_share(plan: Plan, qty_share: Option<Decimal>) -> Vec<R
             None => {}
         }
         set_sums(&mut row, &rate, net, vat);
-        if !t.unit_codes.is_empty() {
-            doc_rows::set(&mut row, f.unit_codes, t.unit_codes.clone());
-            if t.unit_codes_confirmed {
-                doc_rows::set(&mut row, f.unit_codes_confirmed, true);
-            }
-        }
         rows.push(row);
     }
     rows
@@ -213,9 +216,10 @@ pub(super) fn share_qty_price(
     // is the volume of the share per unit, rounded to kopecks (the kopecks moved by the
     // reconciliation of VAT may shift it by a kopeck).
     let price = match unit_price.filter(|p| *p > Decimal::ZERO) {
-        Some(p) => doc_rows::InvoicePrice::of(
-            p.round_dp_with_strategy(doc_rows::PRICE_MAX_SCALE, kernel::ROUNDING),
-        ),
+        Some(p) => doc_rows::InvoicePrice::of(p.round_dp_with_strategy(
+            doc_rows::PRICE_MAX_SCALE,
+            module_sdk_ledger::kernel::ROUNDING,
+        )),
         None => doc_rows::InvoicePrice::of(Amount::new(net.decimal() / (qty * share)).decimal()),
     };
     if !price.is_positive() {
@@ -223,11 +227,11 @@ pub(super) fn share_qty_price(
     }
     // A candidate quantity is taken when it gives the net to the kopeck. On a half of its last
     // digit both neighbours may pass the check, so the rule of quantities decides: half away from
-    // zero (`kernel::ROUNDING`; 3 583,33 / 400,00 = 8,958325 → 8,95833, scenario
+    // zero (`module_sdk_ledger::kernel::ROUNDING`; 3 583,33 / 400,00 = 8,958325 → 8,95833, scenario
     // `vat/rest-invoice-share-qty-half-away-from-zero`).
     (0..=QTY_MAX_SCALE).find_map(|scale| {
         let q = (net.decimal() / price.value())
-            .round_dp_with_strategy(scale, kernel::ROUNDING)
+            .round_dp_with_strategy(scale, module_sdk_ledger::kernel::ROUNDING)
             .normalize();
         (q > Decimal::ZERO && price_times(price, InvoiceQty::of(q)) == net).then_some((q, price))
     })

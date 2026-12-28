@@ -1,8 +1,8 @@
 //! The form command `retail.inventory.fill` of the store count.
 
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, TypedRow};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, TypedRow};
 
 use super::{InventoryHeader, InventoryLine, InventoryTables};
 use crate::documents::common::store_field_name;
@@ -15,7 +15,7 @@ pub const FILL_INVENTORY: &str = "retail.inventory.fill";
 /// Fills a count with every item in the store's book balance (`retail.inventory.fill`): existing
 /// rows keep their counted quantity, and new rows get the book quantity as the counted one. A store
 /// without item accounting gets one row with the book amount.
-pub fn fill_inventory(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn fill_inventory(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let store_id = InventoryHeader::read_draft(&doc.header)
         .strict()?
         .store

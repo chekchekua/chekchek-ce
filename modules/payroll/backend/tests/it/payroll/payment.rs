@@ -1,6 +1,6 @@
 //! `payroll.salary_payment`: based on the payroll, Dt 661/663 Ct 311/301, cash register control.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -24,7 +24,7 @@ fn payment_based_on_payroll_closes_settlements() {
     let mut rows = pay["tables"]["payments"].clone();
     let origin = rows[0]
         .as_object_mut()
-        .and_then(|r| r.remove(engine::document::fill::ORIGIN))
+        .and_then(|r| r.remove(module_sdk_ledger::document::fill::ORIGIN))
         .expect("a generated row carries its origin");
     assert_eq!(origin["rule"], "payroll.payment_due");
     assert_eq!(
@@ -56,7 +56,7 @@ fn payment_based_on_payroll_closes_settlements() {
         ctx.balance_total(
             "cash",
             &org,
-            MomentBound::end_of_day(engine::testing::date("2026-04-30")),
+            MomentBound::end_of_day(module_sdk_ledger::testing::date("2026-04-30")),
             &DimFilter::new().eq("account", bank),
         )
     });

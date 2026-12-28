@@ -264,6 +264,28 @@ pub(crate) fn value_in_set(
     )
 }
 
+/// The value in the set `set_key` of a type that may be a cost object (its card, «Може бути об'єктом
+/// витрат»): a project on 92 is a dimension of the entry, not its cost object. The accounts of the
+/// expenses of the period may carry several such types; the first by its code is read, so an amount
+/// is never counted under two objects.
+pub(crate) fn cost_object_in_set(
+    set_key: &crate::platform::sql::Sql,
+    p: &mut crate::platform::sql::SqlParams,
+) -> crate::platform::sql::Sql {
+    use super::regulated::{ANALYTIC_TYPE, MAY_BE_COST_OBJECT};
+    use crate::platform::sql::{Sql, plan_value};
+
+    let catalog = p.push(ANALYTIC_TYPE.to_string());
+    let mark = plan_value(&Sql::lit("y.data"), format!("$.{MAY_BE_COST_OBJECT}"), p);
+    crate::sql!(
+        "(SELECT i.value FROM led_core_dim_set_items i WHERE i.set_key = {} AND i.type IN \
+         (SELECT y.code FROM pri_core_catalog_items y WHERE y.type = {catalog} AND {} = 1) \
+         ORDER BY i.type LIMIT 1)",
+        set_key.sql_text(),
+        mark.sql_text()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

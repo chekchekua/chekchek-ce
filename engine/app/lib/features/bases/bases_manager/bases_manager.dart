@@ -528,13 +528,13 @@ Widget? baseUpgradeNotice(BaseInfo b, {required String whatToDo}) {
     icon: Icons.event_busy_outlined,
     text:
         'Після оновлення програми частину місяців лишено бухгалтерові: '
-        'програма не перезакриває місяці, дані чи норми яких міг змінити '
-        'бухгалтер',
+        'їхні проводки за новим розрахунком були б інші, а сама програма '
+        'закритих місяців не змінює',
     details: [
       ...b.upgradeLeft,
       if (b.seedingUnfinished)
         'Демо-база: «Дозаповнити демо-дані» в «Адміністрування → Ця база» '
-            'закриє ці місяці сама.'
+            'перезакриє ці місяці.'
       else
         whatToDo,
     ],
@@ -736,7 +736,7 @@ String describeBase(BaseInfo b, {DateTime? now, bool filling = false}) {
     if (b.upgrading)
       'оновлюється після оновлення програми'
     else if (b.upgradeState == UpgradeState.reclosing)
-      'перезакриває місяці після оновлення'
+      'перевіряє місяці після оновлення'
     else if (b.monthsLeft)
       'місяці лишено бухгалтерові'
     else if (seeding != null && !seeding.complete)

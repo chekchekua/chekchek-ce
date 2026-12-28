@@ -2,11 +2,11 @@
 //! ([`crate::model::norms`]).
 
 use chrono::NaiveDate;
-use engine::norms::{Gather, Halt, NormOn, NormSource, gather};
-use engine::prelude::*;
+use module_sdk_ledger::norms::{Gather, Halt, NormOn, NormSource, gather};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::rules::{DeadlineBases, DeadlineRules, PenaltySchedule, Regime, citation};
-use engine::NormVersion;
+use module_sdk_ledger::NormVersion;
 
 /// The article of a version, for the texts shown to the accountant ([`citation`]).
 fn article<T>(v: Option<(T, NormVersion)>) -> Option<String> {
@@ -14,16 +14,16 @@ fn article<T>(v: Option<(T, NormVersion)>) -> Option<String> {
 }
 use crate::model::norms::{
     BUYER_DAYS_GENERAL, BUYER_DAYS_MARTIAL, CONSOLIDATED_DAYS, CREDIT_DAYS,
-    CREDIT_LAST_DAY_TRANSITIONAL, GENERAL_SECOND, MARTIAL_FIRST, MARTIAL_SECOND, MAX_DAYS,
-    PENALTY_GENERAL, PENALTY_GENERAL_END_DAYS, PENALTY_MARTIAL, PENALTY_ZERO_CAP,
-    PENALTY_ZERO_RATE, REGIME,
+    CREDIT_DAYS_TRANSITIONAL, CREDIT_LAST_DAY_TRANSITIONAL, GENERAL_SECOND, MARTIAL_FIRST,
+    MARTIAL_SECOND, MAX_DAYS, PENALTY_GENERAL, PENALTY_GENERAL_END_DAYS, PENALTY_MARTIAL,
+    PENALTY_ZERO_CAP, PENALTY_ZERO_RATE, REGIME,
 };
 
 impl DeadlineRules {
     /// The codes of the deadline norms read through the check, which covers both «не задано» and
     /// «не діє» (what a rule that reads the rules declares, `RuleMeta::reads_norms`); the others
     /// are read as versions.
-    pub const NORMS: [&'static str; 13] = [
+    pub const NORMS: [&'static str; 14] = [
         REGIME.code(),
         GENERAL_SECOND.code(),
         PENALTY_GENERAL_END_DAYS.code(),
@@ -36,11 +36,12 @@ impl DeadlineRules {
         CONSOLIDATED_DAYS.code(),
         PENALTY_ZERO_RATE.code(),
         PENALTY_ZERO_CAP.code(),
+        CREDIT_DAYS_TRANSITIONAL.code(),
         CREDIT_LAST_DAY_TRANSITIONAL.code(),
     ];
 
     /// The rules for a document dated `on`; a norm without a version gives «Норму … не задано».
-    pub fn load(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, on: NaiveDate) -> Result<Self> {
         Ok(Self::read(ctx, on)?.required()?.into_value())
     }
 
@@ -105,7 +106,10 @@ impl DeadlineRules {
             later_scales,
             max_days: g.maybe_on(MAX_DAYS, on)?,
             // A whole number of days, checked when written (`NORM_DEFS`): no fallback.
-            credit_days: g.get_on(CREDIT_DAYS, on)?,
+            credit_days: match g.maybe_on(CREDIT_DAYS_TRANSITIONAL, on)? {
+                Some(days) => days,
+                None => g.get_on(CREDIT_DAYS, on)?,
+            },
             // The cap of п. 80 підрозд. 2 розд. XX is a norm for the documents of
             // 03.12.2017–31.12.2021 only; on another date it does not apply («не діє», not «не
             // задано»).
@@ -162,7 +166,7 @@ impl DeadlineRules {
 /// is read on its first day (the version in force then, the accountant's taking precedence over the
 /// built-in one).
 fn later_general_scales(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     on: NaiveDate,
 ) -> Result<Vec<(NaiveDate, PenaltySchedule)>> {
     let mut starts: Vec<NaiveDate> = PENALTY_GENERAL

@@ -24,10 +24,16 @@
 //! employees, `OBL` / `RAY` / `KATOTTG` the territory by КАТОТТГ.
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use regforms::forms::{Dec0, Int, S0110014, S0111007, Tag};
-use regforms::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::derzhstat;
+use module_sdk_ledger::xml::document;
+use module_sdk_ledger::xml::forms::{Dec0, Int, S0110014, S0111007, Tag};
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::schemas;
+use module_sdk_ledger::xml::{FillRequest, Filled, FormData, FormPackage, TaxPeriodKind, Term};
 
+use super::filed::FiledFor;
 use super::{ANNUAL_NOTE, require_xml, xml_value};
 use crate::model::edition::{FormKind, LineFill, LineKind};
 use crate::model::norms::ANNUAL_DEADLINE;
@@ -44,6 +50,17 @@ pub struct SForm {
     pub title: &'static str,
     pub norm: &'static str,
     header: HeaderTags,
+    /// The periods the organization files the form for ([`super::filed`]).
+    filed_for: FiledFor,
+}
+
+/// The rule of an S form with the statements `$forms`.
+macro_rules! filed_for {
+    ($forms:expr) => {
+        |ctx, org, period| {
+            super::filed::files_period(ctx, org, period, super::filed::Format::Derzhstat, &$forms)
+        }
+    };
 }
 
 /// The header tags of an S form `$f` (both XSD use the same names).
@@ -78,6 +95,7 @@ pub const FORMS: &[SForm] = &[
         title: "Фінансова звітність малого підприємства (форми № 1-м, № 2-м), формат Держстату",
         norm: "НП(С)БО 25, наказ Мінфіну від 25.02.2000 № 39, додаток 1; Порядок № 419 п. 2, 5; ЗІР 102.20.02 № 42153 (ідентифікатор форми на «S»)",
         header: header_tags!(S0110014),
+        filed_for: filed_for!(["1-м", "2-м"]),
     },
     SForm {
         code: "S0111007",
@@ -86,6 +104,7 @@ pub const FORMS: &[SForm] = &[
         title: "Фінансова звітність мікропідприємства (форми № 1-мс, № 2-мс), формат Держстату",
         norm: "НП(С)БО 25, наказ Мінфіну від 25.02.2000 № 39, додаток 2; Порядок № 419 п. 2, 5; ЗІР 102.20.02 № 42153 (ідентифікатор форми на «S»)",
         header: header_tags!(S0111007),
+        filed_for: filed_for!(["1-мс", "2-мс"]),
     },
 ];
 
@@ -121,7 +140,7 @@ pub fn single_tax_refusal(
 /// Writes the lines of a form: `<letter><line>_3`, `<letter><line>_4`.
 fn put_lines(
     d: &mut FormData,
-    schema: &regforms::xsd::Schema,
+    schema: &module_sdk_ledger::xml::xsd::Schema,
     run: &crate::queries::run::FormRun,
     letter: char,
     columns: [&str; 2],
@@ -133,7 +152,7 @@ fn put_lines(
         }
         for (i, key) in columns.iter().enumerate() {
             let tag = format!("{letter}{}_{}", v.code, i + 3);
-            if !regforms::document::has_body_tag(schema, &tag) {
+            if !document::has_body_tag(schema, &tag) {
                 continue;
             }
             let units = v.units(run, key);
@@ -190,8 +209,7 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
             ),
         ));
     }
-    let schema =
-        regforms::schemas::schema(code).map_err(|e| Error::internal(format!("XSD {code}: {e}")))?;
+    let schema = schemas::schema(code).map_err(|e| Error::internal(format!("XSD {code}: {e}")))?;
     let mut b = Builder::new(ctx, &req.org)?;
     let mut d = FormData::new(code);
     let mut warnings = Vec::new();
@@ -212,6 +230,7 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
             | FormKind::Notes => {}
         }
         warnings.extend(super::form_remarks(&run));
+        warnings.extend(super::column_remarks(&run));
     }
     // The books started after 1 January: the turnovers of the year are not all there.
     if let Some(w) = super::mid_year::warning(ctx, req, &kinds)? {
@@ -219,10 +238,7 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
     }
     // «1. Баланс на MY_DATE р.», «2. Звіт про фінансові результати за REP_PERNM р.»
     d.put(tags.my_date, to);
-    d.put(
-        tags.rep_pernm,
-        regforms::derzhstat::period_name(&req.period),
-    );
+    d.put(tags.rep_pernm, derzhstat::period_name(&req.period));
     // «Дата (рік, місяць, число)» is the first day after the period (unverified).
     if let Some(next) = to.succ_opt() {
         d.put(tags.n13, next.year().to_string());
@@ -248,27 +264,27 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest, code: &str) -> Result<Filled> 
     for n in warnings {
         filled = filled.notice(n);
     }
-    Ok(filled)
+    super::without_micro_interim(ctx, req, filled)
 }
 
 /// Registers S0110014 and S0111007 with the deadlines of the statements filed on their own
 /// (Порядок № 419 п. 5 абз. 1, 5, п. 10; a micro enterprise files the annual ones only,
 /// п. 2 абз. 16).
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    for &SForm {
-        code, title, norm, ..
-    } in FORMS
-    {
+    for form in FORMS {
+        let &SForm {
+            code, title, norm, ..
+        } = form;
         let pkg = FormPackage::new(code)
             .title(title)
             .norm(norm)
-            .valid_from(kernel::period!(2021, 1))
+            .valid_from(module_sdk_ledger::kernel::period!(2021, 1))
             .from_year_start(&[
                 TaxPeriodKind::Quarter,
                 TaxPeriodKind::HalfYear,
                 TaxPeriodKind::NineMonths,
                 TaxPeriodKind::Year,
-            ], regforms::PreStart::Include /* forms 1-мс and 2-мс take the year through the frame; without the turnovers the fill says so (mid_year.rs) */);
+            ], PreStart::Include /* forms 1-мс and 2-мс take the year through the frame; without the turnovers the fill says so (mid_year.rs) */);
         let pkg = match code {
             "S0111007" => super::micro_interim(pkg),
             _ => super::interim_deadline(pkg),
@@ -278,8 +294,9 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
             Term::DayOfNextYear(ANNUAL_DEADLINE),
             ANNUAL_NOTE,
         );
-        let pkg = super::filed_by_legal_entities(pkg);
-        m.contribute::<regforms::RegForms>(regforms::registry::form(pkg, move |ctx, req| {
+        let pkg = super::cells::with_s_cells(super::filed_by_legal_entities(pkg), form)
+            .filed_for(form.filed_for);
+        m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(pkg, move |ctx, req| {
             fill(ctx, req, code)
         }));
     }
@@ -294,7 +311,7 @@ mod tests {
         for SForm { code, j_code, .. } in FORMS {
             assert_eq!(s_form_of(j_code), Some(*code));
             let p = FormPackage::new(code)
-                .from_year_start(&[TaxPeriodKind::Year], regforms::WarnedByFill /* the fill names the statements of turnovers of the package (mid_year.rs, FOP-L10) */)
+                .from_year_start(&[TaxPeriodKind::Year], module_sdk_ledger::xml::WarnedByFill /* the fill names the statements of turnovers of the package (mid_year.rs, FOP-L10) */)
                 .deadline_moved(
                     &[TaxPeriodKind::Year],
                     Term::DayOfNextYear(ANNUAL_DEADLINE),

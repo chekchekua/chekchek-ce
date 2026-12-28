@@ -3,20 +3,20 @@
   "examples": [
     {
       "name": "Нові версії програми: перша перевірка ще триває",
-      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 60 «Нові версії програми: перша перевірка ще триває»",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 84 «Нові версії програми: перша перевірка ще триває»",
       "params": [],
       "result": {
         "name": "result",
         "value": {
           "status": "WAITING",
-          "currentVersion": "0.24.3",
+          "currentVersion": "0.24.4",
           "postponed": false,
           "mayChange": true
         }
       },
       "x-source": {
         "case": "server_examples",
-        "step": 60,
+        "step": 84,
         "implicit": false
       }
     }

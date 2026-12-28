@@ -29,9 +29,10 @@ pub mod print {
 
 use crate::domain::method::MnmaMethod;
 use crate::model::policy::AssetsPolicy;
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Basis, DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, FromBasis, Kind, Ref,
     RegisterRecord, Remainder, Taken, TypedRow,
 };
@@ -48,11 +49,11 @@ use crate::model::groups::MNMA_HALF_SHARE;
 use crate::queries::state;
 use crate::registers::{SuspendedRecord, TaxOp, TaxRecord};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Поліпшення (модернізація) необоротних активів».
     pub AssetImprovement = "assets.improvement"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetImprovement => header = ImprovementHeader, tables = ImprovementTables, totals = CostTotal
 );
 
@@ -125,7 +126,7 @@ impl DocumentType for AssetImprovement {
             IMPROVEMENT,
             "Поліпшення (модернізація) необоротних активів",
             "Поліпшення (модернізація) необоротних активів",)
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[TaxRecord::CODE, SuspendedRecord::CODE])
+.total_labels(&[total_labels::TOTAL]).moves(&[TaxRecord::CODE, SuspendedRecord::CODE])
         .number_prefix("ПНА-")
         .based_on_type::<AssetReceipt>()
         .based_on_type::<AssetCommissioning>()
@@ -139,7 +140,11 @@ impl DocumentType for AssetImprovement {
         .tables_of::<ImprovementTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let org = doc.org;
         let f = ImprovementLine::F;
@@ -255,7 +260,7 @@ pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
 }
 
 /// «Поліпшення (модернізація) необоротних активів» на підставі a document of the module: the assets of
-/// its rows, each once (`engine::typed::FromBasis`).
+/// its rows, each once (`module_sdk_ledger::typed::FromBasis`).
 impl<B> FromBasis<B> for AssetImprovement
 where
     B: AssetSource + Basis<Read = DocDraft<B>>,
@@ -263,7 +268,7 @@ where
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let rows = doc.rows_mut(ImprovementTables::F.assets.name());
@@ -276,14 +281,14 @@ where
     }
 }
 
-/// The invariants of «Поліпшення (модернізація) необоротних активів» (`engine::typed::DocInvariants`):
-/// the rows of assets.
+/// The invariants of «Поліпшення (модернізація) необоротних активів»
+/// (`module_sdk_ledger::typed::DocInvariants`): the rows of assets.
 impl DocInvariants for AssetImprovement {
     type Reading = DocDraft<AssetImprovement>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;

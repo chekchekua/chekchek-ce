@@ -3,12 +3,16 @@
 //! No standard form: details of ст. 9 Закону № 996-XIV and ДСТУ 4163:2020; the layout carries
 //! «(перевірити)» in its subtitle.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
+use crate::domain::text::OrBlank;
 use crate::hr::documents::allowance_order::{
     ALLOWANCE_ORDER, AllowanceLine, AllowanceOperation, AllowanceOrderHeader, T_ROWS,
 };
@@ -78,9 +82,7 @@ impl PrintForm for AllowanceOrderPrint {
             let (size, term) = match operation {
                 Some(AllowanceOperation::Stop) => (
                     String::new(),
-                    from.map(|d| format!("з {}", format::date(d)))
-                        // saturate: print: an absent or unreadable value prints as a blank cell of the form (the document was checked when posted)
-                        .unwrap_or_default(),
+                    from.map(|d| format!("з {}", format::date(d))).or_blank(),
                 ),
                 Some(AllowanceOperation::Assign) | None => {
                     // The terms of an incomplete month are of the row: the accrual follows them.
@@ -114,7 +116,7 @@ impl PrintForm for AllowanceOrderPrint {
                 emp.name.clone(),
                 emp.code.clone(),
                 position_on(ctx, &doc.org, &emp, doc.date)?,
-                // saturate: print: an absent or unreadable value prints as a blank cell of the form (the document was checked when posted)
+                // saturate: a row of a draft without an operation prints blank
                 operation.map_or("", AllowanceOperation::label).to_string(),
                 kind,
                 size,
@@ -129,11 +131,7 @@ impl PrintForm for AllowanceOrderPrint {
             date: format::date(doc.date),
             subtitle: unverified(FREE_FORM),
             rows: t.to_json(),
-            basis: doc
-                .header
-                .read(AllowanceOrderHeader::F.basis)?
-                // saturate: print: an absent or unreadable value prints as a blank cell of the form (the document was checked when posted)
-                .unwrap_or_default(),
+            basis: doc.header.read_or_default(AllowanceOrderHeader::F.basis)?,
             head: head_signature(&org),
             signatures: [
                 executor(ctx, "Виконавець"),

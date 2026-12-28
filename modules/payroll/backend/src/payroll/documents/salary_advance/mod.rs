@@ -4,6 +4,10 @@
 //! `payroll.calculate {firstHalf: true}`; manual rows (e.g. a bonus paid with the first half) may
 //! be added. For postings and registers, see [`crate::payroll::documents::interim`].
 //!
+//! The salary for the worked time is the minimum of ст. 115 КЗпП. When the policy sets a percentage
+//! of the salary or a sum of the card, what is above that minimum is one more row
+//! ([`method::Method`]).
+//!
 //! The monthly payroll accrues the salary of the whole month and cancels the first-half salary with
 //! a negative row («Зараховано нарахування за першу половину місяця»). The PSP and the month's PDFO
 //! and military levy are corrected there.
@@ -13,27 +17,37 @@
 //! № 1404-VIII), as from the other separate payments. The monthly payroll withholds the rest of the
 //! month's amount within the limits of what it pays itself.
 
+pub(crate) mod above_month;
+mod method;
+mod not_accrued;
+pub(crate) mod piece_rows;
+
 use chrono::{Datelike, NaiveDate};
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::explain::Subject;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::Employee;
 use crate::hr::Timeline;
-use crate::payroll::calc::salary::{RowTraces, salary_in_range};
-use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS, accrual_rows, doc_period};
+use crate::payroll::calc::salary::{RowTraces, salary_in_range, typed_amount};
+use crate::payroll::calc::{
+    AccrualRow, Env, PayrollDocs, T_ACCRUALS, accrual_rows, doc_period, final_month,
+};
 use crate::payroll::documents::interim::{self, ADVANCE_DOC};
 use crate::payroll::documents::interim::{InterimTaxLine, InterimTotals};
 use crate::payroll::documents::payroll_accrual::model::{ACCRUAL_EMPLOYEES, AccrualLine, WorkRate};
 use crate::payroll::model::catalogs::accrual_kind::{AccrualKindItem, Method, kind_codes};
-use engine::kinds;
-use engine::links::Source;
-use engine::typed::{
+use module_sdk_ledger::kernel::{FractionalDays, Hours, Percent};
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::links::Source;
+use module_sdk_ledger::typed::{
     AnyDoc, DocDraft, DocFields, DocInvariants, DocTables, Link, Ref, TableId, TypedRow,
 };
-use kernel::{Hours, Percent};
 
-engine::document_kind!(
+use self::piece_rows::PieceRows;
+
+module_sdk_ledger::document_kind!(
     /// «Нарахування за першу половину місяця».
     pub SalaryAdvance = crate::payroll::documents::interim::ADVANCE_DOC
 );
@@ -62,10 +76,17 @@ pub fn generate(env: &Env<'_>, p: Period) -> Result<Vec<AccrualRow>> {
 /// the filled values ([`crate::payroll::explain::salary::explain_advance_filled`]).
 pub fn generate_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRow, RowTraces)>> {
     let salary_kind = env.kinds.by_code(kind_codes::SALARY)?.id;
+    // A dismissal that paid its month has these days.
+    let docs = PayrollDocs::load_from(env.ctx, &env.org, p, None)?;
+    let accrued = final_month::dismissal_rows(env, &docs, p)?;
+
+    let piece = PieceRows::read_t(env, &docs, p, on)?.rows;
+
+    let method = method::Method::read(env, p)?;
     let mut out = Vec::new();
     for emp in Employee::list(env.ctx, &env.org)? {
         let tl = Timeline::load(env.ctx, &env.org, &emp)?;
-        let calc = salary_in_range(
+        let mut calc = salary_in_range(
             env,
             salary_kind,
             &emp,
@@ -75,17 +96,33 @@ pub fn generate_t(env: &Env<'_>, p: Period, on: bool) -> Result<Vec<(AccrualRow,
             None,
             on,
         )?;
+        let above = match &method {
+            Some(m) => m.apply((&emp, &tl), &mut calc, on)?,
+            None => None,
+        };
+
+        // What is above the pay for the worked days goes with them: a dismissal paid these days.
+        let settled = calc
+            .rows
+            .iter()
+            .any(|row| accrued.iter().any(|a| final_month::covers(a, row)));
         let mut traces = calc.traces.into_iter();
         for mut row in calc.rows {
-            row.note.push_str(" — перша половина місяця");
             // saturate: a missing key or an empty list adds nothing, so the total is zero
-            out.push((row, traces.next().unwrap_or_default()));
+            let traces = traces.next().unwrap_or_default();
+            if accrued.iter().any(|a| final_month::covers(a, &row)) {
+                continue;
+            }
+            row.note.push_str(" — перша половина місяця");
+            out.push((row, traces));
         }
+        out.extend(above.filter(|_| !settled));
+        out.extend(piece.iter().filter(|(r, _)| r.employee == emp.id).cloned());
     }
     Ok(out)
 }
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     SalaryAdvance => header = SalaryAdvanceHeader, tables = SalaryAdvanceTables, totals = InterimTotals
 );
 
@@ -95,7 +132,8 @@ pub struct SalaryAdvanceHeader {
     #[field(
         key,
         label = "Місяць",
-        hint = "Заповнюється розрахунком за першу половину місяця"
+        hint = "Береться з дати документа, доки його не змінено вручну; заповнюється розрахунком за першу половину місяця",
+        derived(crate::documents::follow::MONTH_OF_DATE_RULE, &["date"])
     )]
     pub period: Period,
 }
@@ -146,6 +184,10 @@ pub struct AdvanceAccrualLine {
     #[field(no_meta)]
     pub exempt: Option<Amount>,
     #[field(no_meta)]
+    pub short_days: Option<FractionalDays>,
+    #[field(no_meta)]
+    pub amount_manual: Option<bool>,
+    #[field(no_meta)]
     pub esv_period: Option<Period>,
     #[field(no_meta)]
     pub alimony_base: Option<bool>,
@@ -173,7 +215,7 @@ impl DocumentType for SalaryAdvanceType {
             "Нарахування за першу половину місяця",
             "Нарахування за першу половину місяця",
         )
-.total_labels(&[engine::meta::total_labels::TOTAL, ("accrued", "Нараховано"), ("pdfo", "ПДФО"), ("militaryLevy", "Військовий збір"), ("toPay", "До виплати")])
+.total_labels(&[total_labels::TOTAL, ("accrued", "Нараховано"), ("pdfo", "ПДФО"), ("militaryLevy", "Військовий збір"), ("toPay", "До виплати")])
         .moves(&["payroll.accruals", "payroll.taxes", "payroll.deductions", "payroll.settlements"])
         .number_prefix("НПМ-")
         // There is a row per person of the staff, and the posting computes the taxes of each. With
@@ -195,19 +237,17 @@ impl DocumentType for SalaryAdvanceType {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
-        // Takes the month of the document date: the working period of the client (`doc.new {date}`,
-        // the end of the working month), else today, not the server's month.
-        let p = Period::of(doc.date);
-        doc.header.write(SalaryAdvanceHeader::F.period, p);
-        doc.date = first_half_end(p);
+        // The end of the first half of the month asked for (`doc.new {date}`), else of today's. The
+        // rule of «Місяць» gives the month, and it follows the date.
+        doc.date = first_half_end(Period::of(doc.date));
         Ok(())
     }
 
-    fn filled_tables(&self) -> &'static [engine::document::fill::FilledTable] {
+    fn filled_tables(&self) -> &'static [module_sdk_ledger::document::fill::FilledTable] {
         &[crate::payroll::calc::fill::ACCRUALS_FILLED]
     }
 
@@ -215,7 +255,11 @@ impl DocumentType for SalaryAdvanceType {
         Some(crate::payroll::documents::payroll_accrual::FILL)
     }
 
-    fn fill_check(&self, ctx: &dyn engine::InteractiveReads, doc: &Document) -> Result<()> {
+    fn fill_check(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &Document,
+    ) -> Result<()> {
         crate::payroll::calc::fill::fill_check(ctx, doc, true)
     }
 
@@ -227,7 +271,21 @@ impl DocumentType for SalaryAdvanceType {
         crate::payroll::explain::salary::explain_advance_filled(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    /// The amount of a salary row typed by hand stays ([`typed_amount`]).
+    fn fields_changed(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+        changed: &[String],
+    ) -> Result<()> {
+        typed_amount::follow_changes(ctx, doc, changed)
+    }
+
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let Some(p) = doc_period(doc)? else {
             interim::write(doc, &[], &[]);
             return Ok(());
@@ -251,8 +309,9 @@ impl DocumentType for SalaryAdvanceType {
             // same rule as for the month (an hourly row is not rewritten as «тариф × дні / норма»).
             let basis = bases.of(row)?;
             let mut c = ex.calc();
-            if let Some(v) = crate::payroll::calc::salary::salary_row_t(&mut c, row, i, basis) {
-                row.write(f.amount, v.amount());
+            if let Some(v) = crate::payroll::calc::salary::salary_row_t(&mut c, row, i, basis)
+                && typed_amount::settle(row, v.amount())?
+            {
                 ex.put(
                     || Subject::cell(T_ACCRUALS, i, f.amount.name()),
                     c.finish(crate::payroll::explain::salary::SALARY_BY_DAYS, &v),
@@ -267,10 +326,11 @@ impl DocumentType for SalaryAdvanceType {
         Ok(())
     }
 
-    /// [`Phase::Edit`]: warns that the stored withholdings are behind the rows, exactly as posting would reject them ([`interim::stale_warning`]).
+    /// [`Phase::Edit`]: warns that the stored withholdings are behind the rows, exactly as posting
+    /// would reject them ([`interim::stale_warning`]), and names those who worked and have no row.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -280,6 +340,36 @@ impl DocumentType for SalaryAdvanceType {
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
         out.notices(interim::stale_warning(ctx, doc)?);
+        let Some(p) = doc_period(doc)? else {
+            return Ok(());
+        };
+        let env = Env::load(ctx, doc.org)?;
+        if typed_amount::has_typed(doc)? {
+            out.notices(typed_amount::notices(&env, doc, p)?);
+        }
+        // A document without rows is not filled yet: neither warning is about it.
+        if doc.rows(T_ACCRUALS).is_empty() {
+            return Ok(());
+        }
+        let docs = PayrollDocs::load_from(ctx, &doc.org, p, None)?;
+        let piece = PieceRows::read_t(&env, &docs, p, false)?;
+        out.notices(piece_rows::waiting_notices(&env, doc, p, &piece)?);
+        out.notices(not_accrued::notice(&env, doc, p, (&docs, &piece))?);
+        Ok(())
+    }
+
+    /// The percent of the revenue without a timesheet ([`piece_rows`]).
+    fn check_books(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase != Phase::Commit || !out.shows_warnings() {
+            return Ok(());
+        }
+        out.notices(piece_rows::notices(ctx, doc)?);
         Ok(())
     }
 
@@ -290,17 +380,17 @@ impl DocumentType for SalaryAdvanceType {
     }
 }
 
-/// Invariants of the first-half accrual (`engine::typed::DocInvariants`): the month and the date in
-/// it, at least one row, employees of the organization, only the salary and the manual kinds,
-/// positive amounts, days not negative; then one posted accrual of the first half per month. The
-/// document is read as a draft, every field leniently: a malformed month is «no month», and a
+/// Invariants of the first-half accrual (`module_sdk_ledger::typed::DocInvariants`): the month and
+/// the date in it, at least one row, employees of the organization, only the salary and the manual
+/// kinds, positive amounts, days not negative; then one posted accrual of the first half per month.
+/// The document is read as a draft, every field leniently: a malformed month is «no month», and a
 /// malformed amount or days is not checked here (the generic checks report it).
 impl DocInvariants for SalaryAdvance {
     type Reading = DocDraft<SalaryAdvance>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = AdvanceAccrualLine::F;
@@ -339,13 +429,16 @@ impl DocInvariants for SalaryAdvance {
                 ));
             }
             if let Some(k) = row.kind.and_then(|k| env.kinds.get(&k.id()))
-                && !matches!(k.method, Method::Salary | Method::Manual)
+                && !matches!(
+                    k.method,
+                    Method::Salary | Method::PieceWork | Method::Manual
+                )
             {
                 errors.push(ACCRUALS.row_error(
                     i,
                     f.kind,
                     format!(
-                        "«{}» не нараховується за першу половину місяця — лише оплата за окладом і види, що вводяться вручну",
+                        "«{}» не нараховується за першу половину місяця — лише оплата за окладом, відрядна оплата і види, що вводяться вручну",
                         k.name
                     ),
                 ));
@@ -363,6 +456,7 @@ impl DocInvariants for SalaryAdvance {
                 errors.push(ACCRUALS.row_error(i, f.days, "кількість днів не може бути від'ємною"));
             }
         }
+        errors.extend(final_month::twice(&env, &doc.doc, p)?);
         Error::check(std::mem::take(errors))?;
         let mut filter = DocFilter {
             org: Some(doc.doc.org),

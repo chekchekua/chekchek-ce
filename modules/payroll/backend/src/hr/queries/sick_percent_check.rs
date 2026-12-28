@@ -4,9 +4,9 @@
 //! of them. The accountant answers with the tenure in the person card or with the ground in the
 //! card of the employee.
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::employee::{EMPLOYEE, Employee, EmployeeTerms, SickPayGround};
@@ -87,6 +87,7 @@ pub(super) fn diagnostics(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result
             .into(),
         );
     }
+
     Ok(out)
 }
 

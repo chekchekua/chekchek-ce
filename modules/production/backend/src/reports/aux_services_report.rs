@@ -6,18 +6,17 @@
 
 use std::collections::BTreeMap;
 
-use engine::assets::FixedAsset;
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, Kind, RegisterRecord};
+use module_sdk_ledger::Names;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, RegisterRecord};
 
 use super::{RangeParams, card, name_of, org_range, read_params};
 use crate::domain::calc::Sub;
 use crate::model::divisions;
-use crate::queries::month_data::AuxKey;
+use crate::queries::month_data::Consumer;
 use crate::registers::AuxRecord;
-use engine::acc;
+use module_sdk_ledger::acc;
 
 static NAME: ColumnKey<String> = ColumnKey::flow("name");
 static ACCOUNT: ColumnKey<String> = ColumnKey::flow("account");
@@ -28,6 +27,101 @@ static AMOUNT: ColumnKey<Amount> = ColumnKey::flow("amount");
 static TARIFF: ColumnKey<Price> = ColumnKey::flow("tariff");
 
 pub struct AuxServicesReport;
+
+/// A service of an auxiliary division.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Rendered {
+    division: Sub,
+    service: String,
+}
+
+/// What a consumer took of a service.
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    qty: Qty,
+    amount: Amount,
+}
+
+/// The services of the period by their consumers.
+type Services = BTreeMap<Rendered, BTreeMap<Consumer, Taken>>;
+
+/// The quantities by the register and the amounts credited to the consumers from 23.
+fn services(ctx: &ReadCtx<'_>, org: Id, from: Date, to: Date) -> Result<Services> {
+    let mut services = Services::new();
+    for movement in ctx.movements(
+        &MovementQuery::new(AuxRecord::CODE, org)
+            .after(MomentBound::start_of_day(from))
+            .through(MomentBound::end_of_day(to)),
+    )? {
+        let record = AuxRecord::from_movement(&movement)?;
+        let Some(service) = record.service else {
+            continue;
+        };
+        let rendered = Rendered {
+            division: record.aux_division.map(|x| x.to_string()),
+            service: service.to_string(),
+        };
+        services
+            .entry(rendered)
+            .or_default()
+            .entry(Consumer::of_record(&record))
+            .or_default()
+            .qty += record.qty;
+    }
+
+    let chart = ctx.chart()?;
+    for entry in ctx.gl_entries(&EntryQuery {
+        org: Some(org),
+        from: Some(from),
+        to: Some(to),
+        cr: Some(acc::PRODUCTION.to_string()),
+        ..Default::default()
+    })? {
+        let g = &entry.entry;
+        let Some(service) = g.cr_sub[2].clone() else {
+            continue;
+        };
+        let rendered = Rendered {
+            division: g.cr_sub[1].clone(),
+            service,
+        };
+        let taken = services
+            .get_mut(&rendered)
+            .and_then(|consumers| consumers.get_mut(&Consumer::of_debit(&chart, g)));
+        if let Some(taken) = taken {
+            taken.amount += g.amount;
+        }
+    }
+    Ok(services)
+}
+
+impl Taken {
+    /// The quantity, the amount and the tariff per unit.
+    fn put(&self, row: ReportRow) -> ReportRow {
+        let row = row.put(&QTY, &self.qty).put(&AMOUNT, &self.amount);
+        let tariff = self.amount.unit_price(self.qty);
+        match tariff.filter(|_| self.qty.is_positive()) {
+            Some(tariff) => row.put(&TARIFF, &tariff),
+            None => row,
+        }
+    }
+}
+
+fn consumer_row(names: &Names<'_>, consumer: &Consumer, taken: &Taken) -> ReportRow {
+    // The name is the object of capital investments (151–153) if there is one, otherwise the
+    // expense item.
+    let title = match &consumer.asset {
+        Some(_) => name_of(names, &consumer.asset, ""),
+        None => name_of(names, &consumer.article, "Без статті"),
+    };
+    taken.put(
+        ReportRow::new(1)
+            .put(&NAME, &title)
+            .put(&ACCOUNT, &consumer.account)
+            .put(&DIVISION, &name_of(names, &consumer.division, ""))
+            .put(&PRODUCT, &name_of(names, &consumer.product, "")),
+    )
+}
 
 impl Report for AuxServicesReport {
     fn meta(&self) -> ReportMeta {
@@ -40,72 +134,11 @@ impl Report for AuxServicesReport {
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let (org, from, to) = org_range(&read_params(params)?)?;
-        let chart = ctx.chart()?;
-        // Quantities by (division, service) → consumer.
-        let mut qty: BTreeMap<(Sub, String), BTreeMap<AuxKey, Qty>> = BTreeMap::new();
-        for m in ctx.movements(
-            &MovementQuery::new(AuxRecord::CODE, org)
-                .after(MomentBound::start_of_day(from))
-                .through(MomentBound::end_of_day(to)),
-        )? {
-            let r = AuxRecord::from_movement(&m)?;
-            let Some(service) = r.service else {
-                continue;
-            };
-            let key: AuxKey = (
-                // saturate: a consumer's blank account shows as blank
-                r.consumer_account.unwrap_or_default(),
-                r.consumer_division.map(|d| d.to_string()),
-                r.consumer_product.map(|p| p.to_string()),
-                r.expense_item.map(|e| e.to_string()),
-                r.asset.map(|a| a.to_string()),
-            );
-            *qty.entry((r.aux_division.map(|d| d.to_string()), service.to_string()))
-                .or_default()
-                .entry(key)
-                .or_default() += r.qty;
-        }
-        // Amounts credited from 23 of the service to each consumer account.
-        let mut amounts: BTreeMap<(Sub, String), BTreeMap<AuxKey, Amount>> = BTreeMap::new();
-        for e in ctx.gl_entries(&EntryQuery {
-            org: Some(org),
-            from: Some(from),
-            to: Some(to),
-            cr: Some(acc::PRODUCTION.to_string()),
-            ..Default::default()
-        })? {
-            let g = &e.entry;
-            let (Some(service), d) = (g.cr_sub[2].clone(), g.cr_sub[1].clone()) else {
-                continue;
-            };
-            let Some(consumers) = qty.get(&(d.clone(), service.clone())) else {
-                continue;
-            };
-            let acc_dr = chart.get(&g.dr);
-            let at = |kind: &str| -> Sub {
-                acc_dr
-                    .and_then(|x| x.subconto_index(kind))
-                    .and_then(|i| g.dr_sub[i].clone())
-            };
-            let key: AuxKey = (
-                g.dr.to_string(),
-                at(Division::CODE),
-                at(Item::CODE),
-                at(ExpenseItem::CODE),
-                at(FixedAsset::CODE),
-            );
-            if consumers.contains_key(&key) {
-                *amounts
-                    .entry((d, service))
-                    .or_default()
-                    .entry(key)
-                    .or_default() += g.amount;
-            }
-        }
+        let services = services(ctx, org, from, to)?;
         let names = ctx.names();
         let mut r = ReportResult::new(
             "Розподіл послуг допоміжних виробництв",
-            engine::report::period_subtitle(from, to),
+            module_sdk_ledger::report::period_subtitle(from, to),
             vec![
                 NAME.column("Підрозділ · послуга / споживач"),
                 ACCOUNT.column("Рахунок"),
@@ -117,62 +150,27 @@ impl Report for AuxServicesReport {
             ],
         );
         let mut total = Amount::ZERO;
-        for ((d, service), consumers) in &qty {
-            let empty = BTreeMap::new();
-            // saturate: a key without amounts shows none
-            let am = amounts.get(&(d.clone(), service.clone())).unwrap_or(&empty);
-            let sq: Qty = consumers.values().copied().sum();
-            let sa: Amount = am.values().copied().sum();
-            let mut row = ReportRow::new(0)
-                .style(RowStyle::Group)
-                .put(
-                    &NAME,
-                    &format!(
-                        "{} · {}",
-                        name_of(&names, d, divisions::NO_DIVISION),
-                        names.get(service)
-                    ),
-                )
-                .put(&QTY, &sq)
-                .put(&AMOUNT, &sa)
-                .drill(
-                    &AMOUNT,
-                    card(
-                        &org,
-                        from,
-                        to,
-                        acc::PRODUCTION.code(),
-                        &[&None, d, &Some(service.clone())],
-                    ),
-                );
-            if let Some(t) = sa.unit_price(sq).filter(|_| sq.is_positive()) {
-                row = row.put(&TARIFF, &t);
+        for (rendered, consumers) in &services {
+            let sum = Taken {
+                qty: consumers.values().map(|taken| taken.qty).sum(),
+                amount: consumers.values().map(|taken| taken.amount).sum(),
+            };
+            let title = format!(
+                "{} · {}",
+                name_of(&names, &rendered.division, divisions::NO_DIVISION),
+                names.get(&rendered.service)
+            );
+            let subs = [&None, &rendered.division, &Some(rendered.service.clone())];
+            let group = ReportRow::new(0).style(RowStyle::Group).put(&NAME, &title);
+            let mut group = sum.put(group).drill(
+                &AMOUNT,
+                card(&org, from, to, acc::PRODUCTION.code(), &subs)?,
+            );
+            for (consumer, taken) in consumers {
+                group = group.child(consumer_row(&names, consumer, taken));
             }
-            for (key, q) in consumers {
-                // saturate: a key without movements has a zero balance
-                let a = am.get(key).copied().unwrap_or(Amount::ZERO);
-                let mut c = ReportRow::new(1)
-                    // The name is the object of capital investments (151–153) if there is one,
-                    // otherwise the expense item.
-                    .put(
-                        &NAME,
-                        &match &key.4 {
-                            Some(_) => name_of(&names, &key.4, ""),
-                            None => name_of(&names, &key.3, "Без статті"),
-                        },
-                    )
-                    .put(&ACCOUNT, &key.0)
-                    .put(&DIVISION, &name_of(&names, &key.1, ""))
-                    .put(&PRODUCT, &name_of(&names, &key.2, ""))
-                    .put(&QTY, q)
-                    .put(&AMOUNT, &a);
-                if let Some(t) = a.unit_price(*q).filter(|_| q.is_positive()) {
-                    c = c.put(&TARIFF, &t);
-                }
-                row = row.child(c);
-            }
-            total += sa;
-            r.rows.push(row);
+            total += sum.amount;
+            r.rows.push(group);
         }
         r.totals.put(AMOUNT.key(), total);
         Ok(r)

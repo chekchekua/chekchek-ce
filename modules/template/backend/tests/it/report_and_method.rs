@@ -3,7 +3,7 @@
 //! method checks its input with LIVR (1001, all fields together), returns a typed result whose JSON
 //! matches its schema, and is listed in discovery with its schemas.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{a, post, receipt, world};
@@ -117,7 +117,8 @@ fn the_method_checks_its_input() {
 fn the_json_of_the_result_is_what_its_schema_says() {
     let mut w = after_the_return();
     let v = w.t.ok("template.balance.get", json!({"org": w.org}));
-    let schema = engine::usecase::result_schema_of::<mod_template::queries::Balance>().unwrap();
+    let schema =
+        module_sdk_ledger::usecase::result_schema_of::<mod_template::queries::Balance>().unwrap();
     let keys = |o: &Value| -> Vec<String> { o.as_object().unwrap().keys().cloned().collect() };
     assert_eq!(keys(&v), keys(&schema["properties"]));
     // The shared types are `$ref`s to `#/components/schemas/<Name>` of the OpenRPC document.
@@ -146,7 +147,10 @@ fn the_method_is_discovered_with_the_module_and_the_schemas() {
     let errors: Vec<_> = info
         .errors
         .iter()
-        .filter_map(|d| engine::usecase::ErrorCode::of(*d))
+        .filter_map(|d| module_sdk_ledger::usecase::ErrorCode::of(*d))
         .collect();
-    assert_eq!(errors, vec![engine::usecase::ErrorCode::NotFound]);
+    assert_eq!(
+        errors,
+        vec![module_sdk_ledger::usecase::ErrorCode::NotFound]
+    );
 }

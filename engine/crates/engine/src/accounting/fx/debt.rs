@@ -33,6 +33,8 @@
 //!     ([`settlements::fx::settled_difference`]);
 //!   - a refund of an advance (money ↔ the advance account, Дт 681 Кт 31 / Дт 31 Кт 371): the
 //!     refunded advance at its historical value ([`settlements::fx::advance_refund_difference`]);
+//!   - a payment taken wholly into an advance beside a debt that it does not settle (Дт 31 Кт 681
+//!     / Дт 371 Кт 31): no difference, since the advance is a non-monetary item (п. 6);
 //!   - a return or a price decrease (no money): the part of the debt it settles is taken against
 //!     its book value, and the part above the debt is an advance at the rate of the document, with
 //!     no difference ([`settlements::fx::return_difference`]).
@@ -72,12 +74,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use kernel::{Amount, CurAmount, Currency, Id, Moment, MomentBound, Valued};
 use serde::{Deserialize, Serialize};
 
-use crate::accounting::cash::{CashRecord, HolderKind};
+use crate::MovementSource;
+use crate::accounting::cash::{CashRecord, HolderKind, REGISTER as CASH_REGISTER};
+use crate::accounting::fx::revaluation::ADVANCE_BESIDE_DEBT;
+use crate::accounting::rule_start::acts_on;
 use crate::accounting::settlements::{
-    self, Balance, LedgerParts, Position, SettlementRecord, Side, accounts::SideAccounts,
+    self, Balance, LedgerParts, Position, SettlementKey, SettlementRecord, Side,
+    accounts::SideAccounts,
 };
 use crate::document::MovementSet;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gl::{AccBalanceRow, AccountQuery, EntryQuery, GlEntry, StoredGlEntry};
 use crate::kinds::Contract;
 use crate::platform::ledger::calc::{Calculator, DimKey, Span, Writes};
@@ -152,6 +158,17 @@ const ACCOUNTS: &[&str] = &[
     crate::acc::OPERATING_EXCHANGE_LOSSES.code(),
     crate::acc::NON_OPERATING_EXCHANGE_GAINS.code(),
     crate::acc::NON_OPERATING_EXCHANGE_LOSSES.code(),
+];
+
+/// The accounts of the items outside the settlements of a contract.
+const ITEMS: &[&str] = &[
+    crate::acc::OTHER_DEBTORS_GROUP.code(),
+    crate::acc::LONG_TERM_LOANS.code(),
+    crate::acc::LONG_TERM_LEASE_LIABILITIES.code(),
+    crate::acc::OTHER_LONG_TERM_LIABILITIES.code(),
+    crate::acc::SHORT_TERM_LOANS.code(),
+    crate::acc::CURRENT_PORTION_OF_LONG_TERM_DEBT.code(),
+    crate::acc::OTHER_SETTLEMENTS.code(),
 ];
 
 /// The registers of the items that the difference moves with the entry ([`DebtValue::Rate`]).
@@ -334,7 +351,7 @@ struct Step {
     own_lines: Vec<i64>,
 }
 
-/// The settlement a marked recorder of a contract makes ([`DebtDifference::contract_difference`]).
+/// The settlement a marked recorder of a contract makes ([`KeyReplay::difference`]).
 #[derive(Debug, Clone, Copy)]
 struct Settled {
     uah: Amount,
@@ -349,46 +366,24 @@ impl Settled {
             cur: CurAmount::zero(currency),
         }
     }
+
+    /// Adds a sum. A money side without a currency amount is a hryvnia holder, which settles nothing in
+    /// the currency; a currency other than the contract's is an error.
+    fn add(&mut self, uah: Amount, cur: Option<CurAmount>) -> Result<()> {
+        self.uah += uah;
+        if let Some(cur) = cur {
+            self.cur = self.cur.checked_add(cur)?;
+        }
+        Ok(())
+    }
 }
 
-/// The register balance of a contract key just before a step: the balance before the first replayed
-/// step (read once, when a step needs it) plus what the earlier steps moved it by.
+/// The register balance of a contract key: the balance before the first replayed step (read once,
+/// when a step needs it) plus what the steps moved it by.
 struct RegisterBefore {
     start: Option<(Amount, Amount)>,
     /// What the replayed steps moved the key by so far (with the differences just booked).
     moved: (Amount, Amount),
-}
-
-impl RegisterBefore {
-    /// The balance just before the step whose predecessors moved the key by `moved_before`.
-    fn before(
-        &mut self,
-        tx: &DerivedTx<'_, '_>,
-        org: &Id,
-        filter: &DimFilter,
-        from: Moment,
-        moved_before: (Amount, Amount),
-    ) -> Result<(Amount, Amount)> {
-        let start = match self.start {
-            Some(s) => s,
-            None => {
-                let f = SettlementRecord::F;
-                let row = tx.balance_total(
-                    SettlementRecord::CODE,
-                    org,
-                    MomentBound::Before(from),
-                    filter,
-                )?;
-                let s = (
-                    row.amount(f.amount.name())?,
-                    row.amount(f.cur_amount.name())?,
-                );
-                self.start = Some(s);
-                s
-            }
-        };
-        Ok((start.0 + moved_before.0, start.1 + moved_before.1))
-    }
 }
 
 /// A currency item outside the settlements of a contract: the account, its subconto, the
@@ -624,7 +619,7 @@ impl ItemLedgers {
     fn mark_of(tx: &DerivedTx<'_, '_>, recorder: &Id) -> Result<Option<Marked>> {
         for m in tx.recorder_movements(recorder)? {
             if m.source == "primary"
-                && m.register == crate::accounting::cash::REGISTER
+                && m.register == CASH_REGISTER
                 && let Some(value) = DebtValue::of(&m)?
             {
                 return Ok(Some(((m.moment, m.recorder_id), (m.recorder(), value))));
@@ -679,196 +674,171 @@ fn bounded(query: MovementQuery, span: Span) -> MovementQuery {
     }
 }
 
-impl DebtDifference {
-    /// Replays the key `(counterparty, contract, side)` from `from` (inclusive).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parts of one key of the register and the run"
-    )]
-    fn rebuild_contract(
-        tx: &mut DerivedTx<'_, '_>,
-        org: &Id,
-        counterparty: crate::typed::Ref<crate::kinds::Counterparty>,
-        contract: crate::typed::Ref<crate::kinds::Contract>,
-        side: Side,
-        span: Span,
-        refs: &mut Refs,
-        items: &mut BTreeMap<Item, Moment>,
-    ) -> Result<()> {
+/// The movements of a contract key joined by recorder in moment order, and whether any of them keeps
+/// a currency amount: a hryvnia contract keeps `curAmount` = `amount` in the register, and such a
+/// key is not read further (the contract currency is a read of the catalog).
+fn steps_of(movements: &[StoredMovement], own: &str) -> Result<(Vec<Step>, bool)> {
+    let f = SettlementRecord::F;
+    let mut steps: BTreeMap<(Moment, Id), Step> = BTreeMap::new();
+    let mut in_currency = false;
+    for m in movements {
+        let step = steps
+            .entry((m.moment, m.recorder_id))
+            .or_insert_with(|| Step {
+                recorder: m.recorder(),
+                primary: (Amount::ZERO, Amount::ZERO),
+                moved: (Amount::ZERO, Amount::ZERO),
+                settles: false,
+                moves_item: false,
+                line: i64::MAX,
+                own_lines: Vec::new(),
+            });
+        if m.source == own {
+            step.own_lines.push(m.line_no);
+            continue;
+        }
+        let (uah, cur) = (
+            m.row.amount(f.amount.name())?,
+            m.row.amount(f.cur_amount.name())?,
+        );
+        let (uah, cur) = if m.sign < 0 { (-uah, -cur) } else { (uah, cur) };
+        in_currency |= uah != cur;
+        step.moved = (step.moved.0 + uah, step.moved.1 + cur);
+        if m.source == "primary" {
+            step.primary = (step.primary.0 + uah, step.primary.1 + cur);
+            step.line = step.line.min(m.line_no);
+            match DebtValue::of(m)? {
+                Some(DebtValue::Rate) => step.settles = true,
+                Some(DebtValue::Book) => step.moves_item = true,
+                None => {}
+            }
+        }
+    }
+    Ok((steps.into_values().collect(), in_currency))
+}
+
+/// The replay of one contract key: its accounts and its register balance just before the next step.
+struct KeyReplay<'a> {
+    org: &'a Id,
+    key: SettlementKey,
+    currency: Currency,
+    /// The moment of the change.
+    from: Moment,
+    accounts: SideAccounts,
+    chart: crate::Chart,
+    register: RegisterBefore,
+}
+
+impl KeyReplay<'_> {
+    /// Books the difference of a step that settles at the rate of its date, with the hryvnia-only
+    /// movement of the register.
+    fn settle(&mut self, tx: &mut DerivedTx<'_, '_>, step: &Step, refs: &mut Refs) -> Result<()> {
+        let Some(d) = self.difference(tx, step)?.filter(|d| !d.debit.is_zero()) else {
+            return Ok(());
+        };
+        let line = step.line;
+        let mut set = MovementSet::new();
+        let date = step.recorder.moment.date;
+        book_difference(tx, &mut set, self.org, date, refs, &d, line)?;
+        // The register mirrors the hryvnias of the item: «нам винні» (customer) grows with a debit
+        // of the receivable, «ми винні» (supplier) with a credit of the payable.
+        let grows = match self.key.side {
+            Side::Customer => d.debit.is_positive(),
+            Side::Supplier => d.debit.is_negative(),
+        };
+        let delta = d.debit.abs();
         let f = SettlementRecord::F;
-        let from = span.from;
-        let filter = settlements::filter(counterparty, contract, side);
-        let movements = tx.movements(&bounded(
-            MovementQuery::new(SettlementRecord::CODE, *org)
-                .filter(filter.clone())
-                .after(MomentBound::Before(from)),
-            span,
-        ))?;
-        let own = tx.code().to_string();
-        let signed = |m: &StoredMovement| -> Result<(Amount, Amount)> {
-            let (uah, cur) = (
-                m.row.amount(f.amount.name())?,
-                m.row.amount(f.cur_amount.name())?,
-            );
-            Ok(if m.sign < 0 { (-uah, -cur) } else { (uah, cur) })
-        };
-        let mut steps: BTreeMap<(Moment, Id), Step> = BTreeMap::new();
-        // A hryvnia contract keeps `curAmount` = `amount` in the register: such a key is not read
-        // further (the contract currency is a read of the catalog).
-        let mut in_currency = false;
-        for m in &movements {
-            let step = steps
-                .entry((m.moment, m.recorder_id))
-                .or_insert_with(|| Step {
-                    recorder: m.recorder(),
-                    primary: (Amount::ZERO, Amount::ZERO),
-                    moved: (Amount::ZERO, Amount::ZERO),
-                    settles: false,
-                    moves_item: false,
-                    line: i64::MAX,
-                    own_lines: Vec::new(),
-                });
-            if m.source == own {
-                step.own_lines.push(m.line_no);
-                continue;
-            }
-            let (uah, cur) = signed(m)?;
-            in_currency |= uah != cur;
-            step.moved = (step.moved.0 + uah, step.moved.1 + cur);
-            if m.source == "primary" {
-                step.primary = (step.primary.0 + uah, step.primary.1 + cur);
-                step.line = step.line.min(m.line_no);
-                match DebtValue::of(m)? {
-                    Some(DebtValue::Rate) => step.settles = true,
-                    Some(DebtValue::Book) => step.moves_item = true,
-                    None => {}
-                }
-            }
+        set.movement(
+            RegMovement::new(SettlementRecord::CODE, if grows { 1 } else { -1 })
+                .dim(f.counterparty.name(), self.key.counterparty)
+                .dim(f.contract.name(), self.key.contract)
+                .dim(f.side.name(), self.key.side.code())
+                .amount(f.amount.name(), delta)
+                .amount(f.cur_amount.name(), Amount::ZERO)
+                .amount(f.vat_amount.name(), Amount::ZERO)
+                .line(line),
+        );
+        self.register.moved.0 += if grows { delta } else { -delta };
+        for e in &set.gl {
+            tx.insert_gl_entry(&step.recorder, e, &self.chart)?;
         }
-        if !in_currency && steps.values().all(|s| s.own_lines.is_empty()) {
-            return Ok(());
-        }
-        // The overpayment the buyer demanded back is on the contract's 685, so its refunds follow a
-        // back-dated change of the demand.
-        let currency = super::contract_currency_of(tx, &contract.id())?;
-        if side == Side::Customer && currency.is_foreign() && steps.values().any(|s| s.moves_item) {
-            let subs = [
-                Some(counterparty.to_string()),
-                Some(contract.to_string()),
-                None,
-            ];
-            let item = (
-                crate::accounting::chart::acc::OTHER_CREDITORS
-                    .code()
-                    .to_string(),
-                subs,
-                currency,
-            );
-            let at = items.entry(item).or_insert(from);
-            *at = (*at).min(from);
-        }
-        if steps.values().all(|s| !s.settles && s.own_lines.is_empty()) {
-            return Ok(());
-        }
-        let foreign = currency.is_foreign();
-        // The party's settlement accounts: a nonresident is on 362 / 632, a domestic party (even
-        // under a contract in a currency) on 361 / 631 (`settlements::foreign_accounts`); all four
-        // are currency accounts of the chart.
-        let party = crate::accounting::settlements::foreign_accounts(tx, &counterparty.id())?;
-        let accounts = SideAccounts::resolve(tx, org, from.date, side, party)?;
-        let chart = refs.chart(tx)?;
-        let debt_in_currency = chart.get(&accounts.debt).is_some_and(|a| a.currency);
-        // The register balance just before `from`: read when a refund or a return needs it (a
-        // payment reads the ledger only).
-        let mut register = RegisterBefore {
-            start: None,
-            moved: (Amount::ZERO, Amount::ZERO),
-        };
-        let (cp_s, contract_s) = (counterparty.to_string(), contract.to_string());
-        for step in steps.into_values() {
-            for line in &step.own_lines {
-                tx.delete_movements(&step.recorder.id, Some(*line))?;
-                tx.delete_gl_entries(&step.recorder.id, Some(*line))?;
-            }
-            let moved_before = register.moved;
-            register.moved = (moved_before.0 + step.moved.0, moved_before.1 + step.moved.1);
-            if !step.settles || !foreign || !debt_in_currency {
-                continue;
-            }
-            let Some(d) = Self::contract_difference(
-                tx,
-                org,
-                &step,
-                (&mut register, moved_before, &filter, from),
-                (&cp_s, &contract_s),
-                (side, currency, &accounts),
-            )?
-            else {
-                continue;
-            };
-            if d.debit.is_zero() {
-                continue;
-            }
-            let line = step.line;
-            let mut set = MovementSet::new();
-            book_difference(tx, &mut set, org, step.recorder.moment.date, refs, &d, line)?;
-            // The register mirrors the hryvnias of the item: «нам винні» (customer) grows with a
-            // debit of the receivable, «ми винні» (supplier) with a credit of the payable.
-            let grows = match side {
-                Side::Customer => d.debit.is_positive(),
-                Side::Supplier => d.debit.is_negative(),
-            };
-            let delta = d.debit.abs();
-            set.movement(
-                RegMovement::new(SettlementRecord::CODE, if grows { 1 } else { -1 })
-                    .dim(f.counterparty.name(), counterparty)
-                    .dim(f.contract.name(), contract)
-                    .dim(f.side.name(), side.code())
-                    .amount(f.amount.name(), delta)
-                    .amount(f.cur_amount.name(), Amount::ZERO)
-                    .amount(f.vat_amount.name(), Amount::ZERO)
-                    .line(line),
-            );
-            register.moved.0 += if grows { delta } else { -delta };
-            for e in &set.gl {
-                tx.insert_gl_entry(&step.recorder, e, &chart)?;
-            }
-            for m in &set.regs {
-                tx.insert_movement(&step.recorder, m)?;
-            }
+        for m in &set.regs {
+            tx.insert_movement(&step.recorder, m)?;
         }
         Ok(())
     }
 
-    /// The difference for a contract's recorder that settles at the rate of its date, from its own
-    /// entries (the split `settlement_split` left) and the balance just before it.
-    fn contract_difference(
-        tx: &mut DerivedTx<'_, '_>,
-        org: &Id,
-        step: &Step,
-        (register, moved_before, filter, from): (
-            &mut RegisterBefore,
-            (Amount, Amount),
-            &DimFilter,
-            Moment,
-        ),
-        (cp, contract): (&str, &str),
-        (side, currency, accounts): (Side, Currency, &SideAccounts),
-    ) -> Result<Option<Difference>> {
-        let chart = tx.chart()?;
+    /// The register balance (hryvnias, contract currency) just before the current step.
+    fn register_before(&mut self, tx: &DerivedTx<'_, '_>) -> Result<(Amount, CurAmount)> {
+        let start = match self.register.start {
+            Some(s) => s,
+            None => {
+                let f = SettlementRecord::F;
+                let row = tx.balance_total(
+                    SettlementRecord::CODE,
+                    self.org,
+                    MomentBound::Before(self.from),
+                    &self.key.filter(),
+                )?;
+                let s = (
+                    row.amount(f.amount.name())?,
+                    row.amount(f.cur_amount.name())?,
+                );
+                self.register.start = Some(s);
+                s
+            }
+        };
+        let moved = self.register.moved;
+        Ok((start.0 + moved.0, self.in_currency(start.1 + moved.1)))
+    }
+
+    fn in_currency(&self, number: Amount) -> CurAmount {
+        CurAmount::new(number, self.currency)
+    }
+
+    /// The difference of a step that settles at the rate of its date, from its own entries (the
+    /// split `settlement_split` left) and the balance just before it.
+    fn difference(&mut self, tx: &DerivedTx<'_, '_>, step: &Step) -> Result<Option<Difference>> {
         let ledger = Position::at(
             tx,
-            org,
-            accounts,
-            side,
-            crate::typed::Ref::new(Id::parse(cp)?),
-            crate::typed::Ref::new(Id::parse(contract)?),
+            self.org,
+            &self.accounts,
+            self.key,
             MomentBound::Before(step.recorder.moment),
         )?;
-        // The money of the document against the debt and the advance accounts of the key, in the
-        // direction that settles them.
-        let (mut debt, mut advance) = (Settled::zero(currency), Settled::zero(currency));
-        for s in tx.recorder_entries(&step.recorder.id)? {
+        let (debt, advance, into_advance) = self.settled_by_money(tx, &step.recorder.id)?;
+        if debt.cur.is_positive() {
+            self.of_debt(ledger, debt).map(Some)
+        } else if advance.uah.is_positive() {
+            self.of_advance_refund(tx, ledger, advance)
+        } else if into_advance
+            && debt.uah.is_zero()
+            && acts_on(
+                tx,
+                self.org,
+                &ADVANCE_BESIDE_DEBT,
+                step.recorder.moment.date,
+            )?
+        {
+            Ok(None)
+        } else {
+            self.of_return(tx, ledger, step)
+        }
+    }
+
+    /// The money of the document against the debt and the advance accounts of the key, in the
+    /// direction that settles them, and whether any of it made a new advance instead. A commission
+    /// that an intermediary kept of the payment settles the debt with the money: the buyer paid the
+    /// whole sum ([`Self::commission_kept`]).
+    fn settled_by_money(
+        &self,
+        tx: &DerivedTx<'_, '_>,
+        recorder: &Id,
+    ) -> Result<(Settled, Settled, bool)> {
+        let contract = self.key.subs();
+        let (mut into_advance, mut by_money) = (false, false);
+        let (mut debt, mut advance) = (Settled::zero(self.currency), Settled::zero(self.currency));
+        for s in tx.recorder_entries(recorder)? {
             if s.source != "primary" {
                 continue;
             }
@@ -878,165 +848,257 @@ impl DebtDifference {
                 (false, &e.dr, &e.dr_sub, e.cr_cur),
             ] {
                 let money = if money_dr { &e.dr } else { &e.cr };
-                if !is_holder_money(&chart, money) || !accounts.is_key(item, subs, cp, contract) {
+                if !is_holder_money(&self.chart, money)
+                    || !self.accounts.is_key(item, subs, &contract)
+                {
                     continue;
                 }
-                // A money side without a currency amount is a hryvnia holder, which settles nothing
-                // in the currency; a currency other than the contract's is an error (added below).
-                // saturate: a hryvnia holder settles nothing in the currency
-                let cur = money_cur.unwrap_or(CurAmount::zero(currency));
-                let is_debt = accounts.debt_accounts.contains(item.as_str());
-                // For customers, money in settles the debt and money out settles the advance; for
-                // suppliers it is the reverse.
-                let settles = match (side, is_debt) {
-                    (Side::Customer, true) | (Side::Supplier, false) => money_dr,
-                    (Side::Customer, false) | (Side::Supplier, true) => !money_dr,
-                };
-                if !settles {
+                by_money = true;
+                let is_debt = self.accounts.debt_accounts.contains(item.as_str());
+                if self.money_in_settles(is_debt) != money_dr {
+                    into_advance |= !is_debt;
                     continue;
                 }
                 let part = if is_debt { &mut debt } else { &mut advance };
-                part.uah += e.amount;
-                part.cur = part.cur.checked_add(cur)?;
+                part.add(e.amount, money_cur)?;
             }
         }
-        let code = currency.as_str();
-        if debt.cur.is_positive() {
-            // П(С)БО 21 п. 8: the settled part against its book value
-            let diff = settlements::fx::settled_difference(
-                ledger.debt_uah,
-                ledger.debt_cur,
-                debt.uah,
-                debt.cur,
-            )?;
-            let note = debt.cur.checked_cmp(ledger.debt_cur)?.is_lt().then(|| {
-                format!(
-                    ": погашено {} {code} з {} {code} боргу; балансова оцінка погашеної частини {} = {} × {} / {} (середня оцінка боргу за договором), за курсом дня {}",
-                    kernel::format_amount_ua(debt.cur.amount()),
-                    kernel::format_amount_ua(ledger.debt_cur.amount()),
-                    kernel::format_amount_ua(debt.uah - diff),
-                    kernel::format_amount_ua(ledger.debt_uah),
-                    kernel::format_amount_ua(debt.cur.amount()),
-                    kernel::format_amount_ua(ledger.debt_cur.amount()),
-                    kernel::format_amount_ua(debt.uah),
-                )
-            });
-            return Ok(Some(Self::of_contract(
-                accounts.debt.clone(),
-                side,
-                (cp, contract),
-                currency,
-                diff,
-                match note {
-                    Some(note) => format!(
-                        "Курсова різниця при погашенні заборгованості в {code} на дату розрахунку{note}"
-                    ),
-                    None => format!(
-                        "Курсова різниця при погашенні заборгованості в {code} на дату розрахунку"
-                    ),
-                },
-            )?));
+        if by_money {
+            let commission = self.commission_kept(tx, recorder)?;
+            debt.add(commission.uah, Some(commission.cur))?;
         }
-        if advance.uah.is_positive() {
-            // The advance at its historical value (П(С)БО 21 п. 6); its currency amount is implied
-            // by the register (the advance accounts keep none).
-            let before = register.before(tx, org, filter, from, moved_before)?;
-            let open = ledger
-                .debt_cur
-                .checked_sub(CurAmount::new(before.1, currency))?;
-            let Some(d) = settlements::fx::advance_refund_difference(
-                side,
-                &accounts.advance,
-                ledger.advance_uah,
-                open,
-                Valued::new(advance.cur, advance.uah).ok_or_else(|| {
-                    crate::error::Error::internal(
-                        "аванс у гривнях: курсова різниця не обчислюється",
-                    )
-                })?,
-            )?
-            else {
-                return Ok(None);
-            };
-            let diff = match side {
+        Ok((debt, advance, into_advance))
+    }
+
+    /// Whether money in settles the debt (`is_debt`) or the advance, and money out the other one: for
+    /// customers, money in settles the debt; for suppliers, the advance.
+    fn money_in_settles(&self, is_debt: bool) -> bool {
+        match self.key.side {
+            Side::Customer => is_debt,
+            Side::Supplier => !is_debt,
+        }
+    }
+
+    /// The part of the debt of a buyer that `recorder` settles with an expense: the commission kept of
+    /// the payment. It counts only beside money, for a return has an expense and no money.
+    fn commission_kept(&self, tx: &DerivedTx<'_, '_>, recorder: &Id) -> Result<Settled> {
+        let mut kept = Settled::zero(self.currency);
+        if self.key.side != Side::Customer {
+            return Ok(kept);
+        }
+
+        let contract = self.key.subs();
+        for s in tx.recorder_entries(recorder)? {
+            let e = &s.entry;
+            let of_debt = s.source == "primary"
+                && self.accounts.debt_accounts.contains(e.cr.as_str())
+                && self.accounts.is_key(&e.cr, &e.cr_sub, &contract);
+            let expense = !is_holder_money(&self.chart, &e.dr)
+                && !self.accounts.debt_accounts.contains(e.dr.as_str())
+                && !self.accounts.advance_accounts.contains(e.dr.as_str());
+            if let Some(cur) = e.cr_cur.filter(|_| of_debt && expense) {
+                kept.add(e.amount, Some(cur))?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// A payment of the debt: the settled part against its book value (П(С)БО 21 п. 8).
+    fn of_debt(&self, ledger: Position, paid: Settled) -> Result<Difference> {
+        let code = self.currency.as_str();
+        let diff = settlements::fx::settled_difference(
+            ledger.debt_uah,
+            ledger.debt_cur,
+            paid.uah,
+            paid.cur,
+        )?;
+        let mut content =
+            format!("Курсова різниця при погашенні заборгованості в {code} на дату розрахунку");
+        if paid.cur.checked_cmp(ledger.debt_cur)?.is_lt() {
+            content.push_str(&format!(
+                ": погашено {} {code} з {} {code} боргу; балансова оцінка погашеної частини {} = {} × {} / {} (середня оцінка боргу за договором), за курсом дня {}",
+                kernel::format_amount_ua(paid.cur.amount()),
+                kernel::format_amount_ua(ledger.debt_cur.amount()),
+                kernel::format_amount_ua(paid.uah - diff),
+                kernel::format_amount_ua(ledger.debt_uah),
+                kernel::format_amount_ua(paid.cur.amount()),
+                kernel::format_amount_ua(ledger.debt_cur.amount()),
+                kernel::format_amount_ua(paid.uah),
+            ));
+        }
+        Ok(self.on(&self.accounts.debt, diff, content))
+    }
+
+    /// A refund of an advance: the advance leaves at its historical value (П(С)БО 21 п. 6). Its
+    /// currency amount is implied by the register (the advance accounts keep none).
+    fn of_advance_refund(
+        &mut self,
+        tx: &DerivedTx<'_, '_>,
+        ledger: Position,
+        refunded: Settled,
+    ) -> Result<Option<Difference>> {
+        let (_, register_cur) = self.register_before(tx)?;
+        let refunded = Valued::new(refunded.cur, refunded.uah)
+            .ok_or_else(|| Error::internal("аванс у гривнях: курсова різниця не обчислюється"))?;
+        let d = settlements::fx::advance_refund_difference(
+            self.key.side,
+            &self.accounts.advance,
+            ledger.advance_uah,
+            ledger.debt_cur.checked_sub(register_cur)?,
+            refunded,
+        )?;
+        let code = self.currency.as_str();
+        Ok(d.map(|d| {
+            let diff = match self.key.side {
                 Side::Customer => d.amount,
                 Side::Supplier => -d.amount,
             };
-            return Ok(Some(Self::of_contract(
-                accounts.advance.clone(),
-                side,
-                (cp, contract),
-                currency,
-                diff,
-                format!(
-                    "Курсова різниця при поверненні авансу в {code} (аванс — за курсом дати отримання)"
-                ),
-            )?));
-        }
-        // A return or a decrease of the price: the movement of the register settles the debt; its
-        // part above the debt is an advance (a claim) at the rate of the document.
-        let moved = Valued::new(CurAmount::new(-step.primary.1, currency), -step.primary.0);
+            let content = format!(
+                "Курсова різниця при поверненні авансу в {code} (аванс — за курсом дати отримання)"
+            );
+            self.on(&self.accounts.advance, diff, content)
+        }))
+    }
+
+    /// A return or a decrease of the price: the movement of the register settles the debt; its part
+    /// above the debt is an advance (a claim) at the rate of the document.
+    fn of_return(
+        &mut self,
+        tx: &DerivedTx<'_, '_>,
+        ledger: Position,
+        step: &Step,
+    ) -> Result<Option<Difference>> {
+        let moved = Valued::new(self.in_currency(-step.primary.1), -step.primary.0);
         let Some(moved) = moved.filter(|t| t.cur().is_positive()) else {
             return Ok(None);
         };
-        let before = register.before(tx, org, filter, from, moved_before)?;
-        let date = step.recorder.moment.date;
-        let rate = kernel::FxRate::entered(currency, tx.rate(code, date)?)
-            .map_err(|e| crate::error::Error::validation(e.to_string()))?;
-        let at_rate = Valued::new(moved.cur(), rate.convert(moved.cur())?)
-            .unwrap_or_else(|| Valued::zero(currency));
+        let (register_uah, register_cur) = self.register_before(tx)?;
+        let code = self.currency.as_str();
+        let rate = tx.rate(code, step.recorder.moment.date)?;
+        let rate = kernel::FxRate::entered(self.currency, rate)
+            .map_err(|e| Error::validation(e.to_string()))?;
+        let at_rate = Valued::new(moved.cur(), rate.convert(moved.cur())?).ok_or_else(|| {
+            Error::internal("повернення у гривнях: курсова різниця не обчислюється")
+        })?;
         let balance = Balance {
             ledger: Some(LedgerParts {
                 debt_uah: ledger.debt_uah,
                 debt_cur: ledger.debt_cur,
                 advance_uah: ledger.advance_uah,
-                advance_cur: ledger
-                    .debt_cur
-                    .checked_sub(CurAmount::new(before.1, currency))?,
+                advance_cur: ledger.debt_cur.checked_sub(register_cur)?,
             }),
-            ..Balance::of_register(before.0, CurAmount::new(before.1, currency))
+            ..Balance::of_register(register_uah, register_cur)
         };
         let excess = settlements::return_excess_in(balance, at_rate)?;
         let diff = settlements::fx::return_difference(balance, moved, excess)?;
         let settled = moved.checked_sub(excess)?;
-        Ok(Some(Self::of_contract(
-            accounts.debt.clone(),
-            side,
-            (cp, contract),
-            currency,
-            diff,
-            format!(
-                "Курсова різниця погашеної документом частини боргу в {code} на дату документа: {} {code} з балансовою оцінкою {}, у документі {}",
-                kernel::format_amount_ua(settled.cur().amount()),
-                kernel::format_amount_ua(settled.uah() - diff),
-                kernel::format_amount_ua(settled.uah()),
-            ),
-        )?))
+        let content = format!(
+            "Курсова різниця погашеної документом частини боргу в {code} на дату документа: {} {code} з балансовою оцінкою {}, у документі {}",
+            kernel::format_amount_ua(settled.cur().amount()),
+            kernel::format_amount_ua(settled.uah() - diff),
+            kernel::format_amount_ua(settled.uah()),
+        );
+        Ok(Some(self.on(&self.accounts.debt, diff, content)))
     }
 
-    /// The difference `diff` in a contract's register (the change of its hryvnias: debt − advance)
-    /// on `account`.
-    fn of_contract(
-        account: String,
-        side: Side,
-        (cp, contract): (&str, &str),
-        currency: Currency,
-        diff: Amount,
-        content: String,
-    ) -> Result<Difference> {
+    /// The difference `diff` in the register of the key (the change of its hryvnias: debt −
+    /// advance) on `account`.
+    fn on(&self, account: &str, diff: Amount, content: String) -> Difference {
         // For customers the register is the debit of the accounts, for suppliers their credit.
-        let debit = match side {
+        let debit = match self.key.side {
             Side::Customer => diff,
             Side::Supplier => -diff,
         };
-        Ok(Difference {
-            account,
-            subs: [Some(cp.to_string()), Some(contract.to_string()), None],
-            contract: Some(Id::parse(contract)?),
-            currency,
+        Difference {
+            account: account.to_string(),
+            subs: [
+                Some(self.key.counterparty.to_string()),
+                Some(self.key.contract.to_string()),
+                None,
+            ],
+            contract: Some(self.key.contract.id()),
+            currency: self.currency,
             debit,
             content,
-        })
+        }
+    }
+}
+
+impl DebtDifference {
+    /// Replays a contract key over `span`. The items of its counterparty's 685 that the documents of
+    /// the key moved join `items`.
+    fn rebuild_contract(
+        tx: &mut DerivedTx<'_, '_>,
+        org: &Id,
+        key: SettlementKey,
+        span: Span,
+        refs: &mut Refs,
+        items: &mut BTreeMap<Item, Moment>,
+    ) -> Result<()> {
+        let from = span.from;
+        let movements = tx.movements(&bounded(
+            MovementQuery::new(SettlementRecord::CODE, *org)
+                .filter(key.filter())
+                .after(MomentBound::Before(from)),
+            span,
+        ))?;
+        let own = tx.code().to_string();
+        let (steps, in_currency) = steps_of(&movements, &own)?;
+        if !in_currency && steps.iter().all(|s| s.own_lines.is_empty()) {
+            return Ok(());
+        }
+        // The overpayment the buyer demanded back is on the contract's 685, so its refunds follow a
+        // back-dated change of the demand.
+        let currency = super::contract_currency_of(tx, &key.contract.id())?;
+        if key.side == Side::Customer && currency.is_foreign() && steps.iter().any(|s| s.moves_item)
+        {
+            let subs = [
+                Some(key.counterparty.to_string()),
+                Some(key.contract.to_string()),
+                None,
+            ];
+            let account = crate::accounting::chart::acc::OTHER_CREDITORS.code();
+            let at = items
+                .entry((account.to_string(), subs, currency))
+                .or_insert(from);
+            *at = (*at).min(from);
+        }
+        if steps.iter().all(|s| !s.settles && s.own_lines.is_empty()) {
+            return Ok(());
+        }
+
+        // The party's settlement accounts: a nonresident is on 362 / 632, a domestic party (even
+        // under a contract in a currency) on 361 / 631 (`settlements::foreign_accounts`); all four
+        // are currency accounts of the chart.
+        let party = settlements::foreign_accounts(tx, &key.counterparty.id())?;
+        let accounts = SideAccounts::resolve(tx, org, from.date, key.side, party)?;
+        let chart = refs.chart(tx)?;
+        let differs =
+            currency.is_foreign() && chart.get(&accounts.debt).is_some_and(|a| a.currency);
+        let mut replay = KeyReplay {
+            org,
+            key,
+            currency,
+            from,
+            accounts,
+            chart,
+            register: RegisterBefore {
+                start: None,
+                moved: (Amount::ZERO, Amount::ZERO),
+            },
+        };
+        for step in &steps {
+            for line in &step.own_lines {
+                tx.delete_movements(&step.recorder.id, Some(*line))?;
+                tx.delete_gl_entries(&step.recorder.id, Some(*line))?;
+            }
+            if step.settles && differs {
+                replay.settle(tx, step, refs)?;
+            }
+            let moved = &mut replay.register.moved;
+            *moved = (moved.0 + step.moved.0, moved.1 + step.moved.1);
+        }
+        Ok(())
     }
 
     /// The marked recorders of a money holder in a foreign currency from `from`: what their money
@@ -1065,7 +1127,7 @@ impl DebtDifference {
             .eq(f.account.name(), account)
             .eq(f.currency.name(), code);
         for m in tx.movements(&bounded(
-            MovementQuery::new(crate::accounting::cash::REGISTER, *org)
+            MovementQuery::new(CASH_REGISTER, *org)
                 .filter(filter)
                 .after(MomentBound::Before(span.from)),
             span,
@@ -1099,157 +1161,46 @@ impl DebtDifference {
             .into_iter()
             .filter(|e| e.source == "primary")
             .collect();
-        // Per item: the money that settles it (hryvnias and currency, and whether the money goes
-        // out, that is, a liability is settled) and the document's other entries on it.
-        let mut settled: BTreeMap<Item, (Amount, Amount, bool)> = BTreeMap::new();
-        for s in &entries {
-            let e = &s.entry;
-            for (money_dr, item, subs, cur) in [
-                (true, &e.cr, &e.cr_sub, e.dr_cur),
-                (false, &e.dr, &e.dr_sub, e.cr_cur),
-            ] {
-                let money = if money_dr { &e.dr } else { &e.cr };
-                if !is_holder_money(&chart, money)
-                    || super::activity::is_money(&chart, item)
-                    || !chart.get(item).is_some_and(|a| a.currency)
-                {
-                    continue;
-                }
-                let Some(cur) = cur.filter(|c| c.currency().is_foreign()) else {
-                    continue;
-                };
-                let entry = settled
-                    .entry((item.to_string(), subs.clone(), cur.currency()))
-                    .or_insert((Amount::ZERO, Amount::ZERO, !money_dr));
-                entry.0 += e.amount;
-                entry.1 += cur.amount();
-            }
-        }
         let mut out = Vec::new();
-        for (line, (item, (paid_uah, paid_cur, expense))) in (1_i64..).zip(settled) {
-            let (account, subs, currency) = &item;
-            // The balance of the item just before the document ([`ItemLedgers`]).
-            let (mut net_uah, mut net_cur) =
-                ledgers.before(tx, org, &chart, &item, recorder.moment)?;
-            // What the document itself added to the item before its money settles it (the interest
-            // a repayment accrues up to its date, ЦКУ ст. 534).
-            for s in &entries {
-                let e = &s.entry;
-                if is_holder_money(&chart, &e.dr) || is_holder_money(&chart, &e.cr) {
-                    continue;
-                }
-                for (dr, acc, side_subs, cur) in [
-                    (true, &e.dr, &e.dr_sub, e.dr_cur),
-                    (false, &e.cr, &e.cr_sub, e.cr_cur),
-                ] {
-                    if acc != account || side_subs != subs {
-                        continue;
-                    }
-                    // A side without the currency of the item adds hryvnias only.
-                    let cur = match cur.filter(|c| c.currency() == *currency) {
-                        Some(c) => c.amount(),
-                        None => Amount::ZERO,
-                    };
-                    if dr {
-                        net_uah += e.amount;
-                        net_cur += cur;
-                    } else {
-                        net_uah -= e.amount;
-                        net_cur -= cur;
-                    }
-                }
-            }
+        for (line, (item, paid)) in (1_i64..).zip(paid_items(&chart, &entries)?) {
+            // The balance of the item just before the document ([`ItemLedgers`]), with what the
+            // document itself added to it.
+            let before = ledgers.before(tx, org, &chart, &item, recorder.moment)?;
+            let added = added_by_document(&chart, &entries, &item)?;
+            let net = (
+                before.0 + added.0,
+                CurAmount::new(before.1, item.2).checked_add(added.1)?,
+            );
             // The debt the money settles: a credit balance for an expense, a debit one for an
             // income.
-            let (debt_uah, debt_cur) = if expense {
-                (-net_uah, -net_cur)
-            } else {
-                (net_uah, net_cur)
-            };
-            let in_currency = |n: Amount| CurAmount::new(n, *currency);
-            let mut diff = settlements::fx::settled_difference(
-                debt_uah,
-                in_currency(debt_cur),
-                paid_uah,
-                in_currency(paid_cur),
-            )?;
+            let debt = if paid.expense { (-net.0, -net.1) } else { net };
+            let mut diff = settlements::fx::settled_difference(debt.0, debt.1, paid.uah, paid.cur)?;
             // The register of the item took its book value already (a financial contract), so the
             // item's ledger follows what the document moved the register by, the book value it
             // settled (the register is not replayed: the two stay equal even when an earlier
             // month-end revaluation is undone).
             if value == DebtValue::Book
-                && let Some(target) =
-                    Self::register_debit(tx, org, recorder, (account, subs), refs)?
+                && let Some(target) = Self::register_debit(tx, org, recorder, &item, refs)?
             {
-                let posted: Amount = entries
-                    .iter()
-                    .map(|s| {
-                        let e = &s.entry;
-                        let mut d = Amount::ZERO;
-                        if e.dr == *account && e.dr_sub == *subs {
-                            d += e.amount;
-                        }
-                        if e.cr == *account && e.cr_sub == *subs {
-                            d -= e.amount;
-                        }
-                        d
-                    })
-                    .sum();
-                let debit = target - posted;
-                diff = if expense { -debit } else { debit };
+                let debit = target - posted_debit(&entries, &item);
+                diff = if paid.expense { -debit } else { debit };
             }
-            out.push(item.clone());
-            if diff.is_zero() {
-                continue;
+            if !diff.is_zero() {
+                let d = item_difference(&chart, &item, &paid, debt, diff)?;
+                let mut set = MovementSet::new();
+                book_difference(tx, &mut set, org, recorder.moment.date, refs, &d, line)?;
+                if value == DebtValue::Rate {
+                    Self::register_side(tx, org, recorder, &d, line, refs, &mut set)?;
+                }
+                for e in &set.gl {
+                    tx.insert_gl_entry(recorder, e, &chart)?;
+                    ledgers.add_own(&chart, &recorder.id, recorder.moment, e);
+                }
+                for m in &set.regs {
+                    tx.insert_movement(recorder, m)?;
+                }
             }
-            // The item keeps `diff` too much on the side of the money (an expense debited it, an
-            // income credited it): the difference moves it back.
-            let debit = if expense { -diff } else { diff };
-            let contract = match chart
-                .get(account)
-                .and_then(|a| a.subconto.iter().position(|k| k == Contract::CODE))
-                .and_then(|n| subs.get(n)?.as_deref())
-                .filter(|s| !s.is_empty())
-            {
-                Some(s) => Some(Id::parse(s)?),
-                None => None,
-            };
-            let code = currency.as_str();
-            let partial = paid_cur < debt_cur;
-            let d = Difference {
-                account: account.clone(),
-                subs: subs.clone(),
-                contract,
-                currency: *currency,
-                debit,
-                content: format!(
-                    "Курсова різниця при погашенні заборгованості в {code} на дату розрахунку (рах. {account}): погашено {} {code}{} з балансовою оцінкою {}, за курсом дня {}",
-                    kernel::format_amount_ua(paid_cur.min(debt_cur)),
-                    if partial {
-                        format!(
-                            " з {} {code} (середня оцінка {})",
-                            kernel::format_amount_ua(debt_cur),
-                            kernel::format_amount_ua(debt_uah)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    kernel::format_amount_ua(paid_uah - diff),
-                    kernel::format_amount_ua(paid_uah),
-                ),
-            };
-            let mut set = MovementSet::new();
-            book_difference(tx, &mut set, org, recorder.moment.date, refs, &d, line)?;
-            if value == DebtValue::Rate {
-                Self::register_side(tx, org, recorder, &d, line, refs, &mut set)?;
-            }
-            for e in &set.gl {
-                tx.insert_gl_entry(recorder, e, &chart)?;
-                ledgers.add_own(&chart, &recorder.id, recorder.moment, e);
-            }
-            for m in &set.regs {
-                tx.insert_movement(recorder, m)?;
-            }
+            out.push(item);
         }
         Ok(out)
     }
@@ -1260,7 +1211,7 @@ impl DebtDifference {
         tx: &DerivedTx<'_, '_>,
         org: &Id,
         recorder: &Recorder,
-        (account, subs): (&str, &[Option<String>; 3]),
+        (account, subs, _): &Item,
         refs: &mut Refs,
     ) -> Result<Option<Amount>> {
         if refs.registers.is_none() {
@@ -1368,6 +1319,182 @@ impl DebtDifference {
     }
 }
 
+/// The money of a document that settles one item.
+struct PaidItem {
+    uah: Amount,
+    /// In the currency of the item.
+    cur: CurAmount,
+    /// The money goes out, that is, a liability is settled.
+    expense: bool,
+}
+
+/// The currency items that the document's money is posted against.
+fn paid_items(chart: &crate::Chart, entries: &[StoredGlEntry]) -> Result<BTreeMap<Item, PaidItem>> {
+    let mut paid: BTreeMap<Item, PaidItem> = BTreeMap::new();
+    for s in entries {
+        let e = &s.entry;
+        for (money_dr, item, subs, cur) in [
+            (true, &e.cr, &e.cr_sub, e.dr_cur),
+            (false, &e.dr, &e.dr_sub, e.cr_cur),
+        ] {
+            let money = if money_dr { &e.dr } else { &e.cr };
+            if !is_holder_money(chart, money)
+                || super::activity::is_money(chart, item)
+                || !chart.get(item).is_some_and(|a| a.currency)
+            {
+                continue;
+            }
+            let Some(cur) = cur.filter(|c| c.currency().is_foreign()) else {
+                continue;
+            };
+            let entry = paid
+                .entry((item.to_string(), subs.clone(), cur.currency()))
+                .or_insert(PaidItem {
+                    uah: Amount::ZERO,
+                    cur: CurAmount::zero(cur.currency()),
+                    expense: !money_dr,
+                });
+            entry.uah += e.amount;
+            entry.cur = entry.cur.checked_add(cur)?;
+        }
+    }
+    Ok(paid)
+}
+
+/// What the document itself added to `item` (debit − credit, in hryvnias and in the currency)
+/// before its money settles it: the interest a repayment accrues up to its date, ЦКУ ст. 534.
+fn added_by_document(
+    chart: &crate::Chart,
+    entries: &[StoredGlEntry],
+    (account, subs, currency): &Item,
+) -> Result<(Amount, CurAmount)> {
+    let (mut uah, mut cur) = (Amount::ZERO, CurAmount::zero(*currency));
+    for s in entries {
+        let e = &s.entry;
+        if is_holder_money(chart, &e.dr) || is_holder_money(chart, &e.cr) {
+            continue;
+        }
+        for (dr, acc, side_subs, side_cur) in [
+            (true, &e.dr, &e.dr_sub, e.dr_cur),
+            (false, &e.cr, &e.cr_sub, e.cr_cur),
+        ] {
+            if acc != account || side_subs != subs {
+                continue;
+            }
+            // A side without the currency of the item adds hryvnias only.
+            let side_cur = match side_cur.filter(|c| c.currency() == *currency) {
+                Some(c) => c,
+                None => CurAmount::zero(*currency),
+            };
+            if dr {
+                uah += e.amount;
+                cur = cur.checked_add(side_cur)?;
+            } else {
+                uah -= e.amount;
+                cur = cur.checked_sub(side_cur)?;
+            }
+        }
+    }
+    Ok((uah, cur))
+}
+
+/// What the document's entries moved the debit of `item` by.
+fn posted_debit(entries: &[StoredGlEntry], (account, subs, _): &Item) -> Amount {
+    let mut debit = Amount::ZERO;
+    for s in entries {
+        let e = &s.entry;
+        if e.dr == *account && e.dr_sub == *subs {
+            debit += e.amount;
+        }
+        if e.cr == *account && e.cr_sub == *subs {
+            debit -= e.amount;
+        }
+    }
+    debit
+}
+
+/// The difference `diff` of an item of which the money `paid` settled a part; `debt` is the item
+/// just before the money (hryvnias, currency).
+fn item_difference(
+    chart: &crate::Chart,
+    (account, subs, currency): &Item,
+    paid: &PaidItem,
+    debt: (Amount, CurAmount),
+    diff: Amount,
+) -> Result<Difference> {
+    let contract = match chart
+        .get(account)
+        .and_then(|a| a.subconto.iter().position(|k| k == Contract::CODE))
+        .and_then(|n| subs.get(n)?.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => Some(Id::parse(s)?),
+        None => None,
+    };
+    let code = currency.as_str();
+    let (settled, partial) = if paid.cur.checked_cmp(debt.1)?.is_lt() {
+        let of_debt = format!(
+            " з {} {code} (середня оцінка {})",
+            kernel::format_amount_ua(debt.1.amount()),
+            kernel::format_amount_ua(debt.0)
+        );
+        (paid.cur, of_debt)
+    } else {
+        (debt.1, String::new())
+    };
+    Ok(Difference {
+        account: account.clone(),
+        subs: subs.clone(),
+        contract,
+        currency: *currency,
+        // The item keeps `diff` too much on the side of the money (an expense debited it, an income
+        // credited it): the difference moves it back.
+        debit: if paid.expense { -diff } else { diff },
+        content: format!(
+            "Курсова різниця при погашенні заборгованості в {code} на дату розрахунку (рах. {account}): погашено {} {code}{partial} з балансовою оцінкою {}, за курсом дня {}",
+            kernel::format_amount_ua(settled.amount()),
+            kernel::format_amount_ua(paid.uah - diff),
+            kernel::format_amount_ua(paid.uah),
+        ),
+    })
+}
+
+/// The first document after the change of `item` whose money settles it ([`FX_DEBT`] on its `cash`
+/// movement).
+fn first_settlement(
+    read: &crate::ctx::ReadCtx<'_>,
+    item: &crate::ctx::ItemTouch,
+) -> Result<Option<Id>> {
+    let chart = read.chart()?;
+    let of_item = |c: Option<CurAmount>| {
+        c.is_some_and(|c| c.currency().as_str() == item.currency && !c.is_zero())
+    };
+    let mut entries = read.gl_entries(&EntryQuery {
+        org: Some(item.org),
+        from: Some(item.moment.date),
+        account: Some(item.account.clone()),
+        sub_filter: item.subs.clone(),
+        source: Some(MovementSource::PRIMARY),
+        ..EntryQuery::default()
+    })?;
+    entries.retain(|e| {
+        let g = &e.entry;
+        e.moment > item.moment
+            && ((is_holder_money(&chart, &g.dr) && of_item(g.cr_cur))
+                || (is_holder_money(&chart, &g.cr) && of_item(g.dr_cur)))
+    });
+    entries.sort_by_key(|e| (e.moment, e.id));
+    for e in entries {
+        for m in read.recorder_movements(&e.recorder_id)? {
+            if m.register == CASH_REGISTER && m.source == "primary" && DebtValue::of(&m)?.is_some()
+            {
+                return Ok(Some(e.recorder_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Whether an account holds a money holder's money: cash (30) or bank accounts (31).
 fn is_holder_money(chart: &crate::Chart, account: &str) -> bool {
     [
@@ -1404,7 +1531,23 @@ impl Calculator for DebtDifference {
     }
 
     fn watches(&self) -> &[&str] {
-        &[SettlementRecord::CODE, crate::accounting::cash::REGISTER]
+        &[SettlementRecord::CODE, CASH_REGISTER]
+    }
+
+    /// The currency items it settles from a money holder that no watched register keeps: an accrual
+    /// on 685 or 377 entered back-dated changes the book value before the later payments.
+    fn watches_items(&self) -> &[&'static str] {
+        ITEMS
+    }
+
+    /// The first document from the change on whose money settles the item: its replay brings the
+    /// later ones ([`ItemLedgers::later`]).
+    fn item_recorder(
+        &self,
+        read: &crate::ctx::ReadCtx<'_>,
+        item: &crate::ctx::ItemTouch,
+    ) -> Result<Option<Id>> {
+        first_settlement(read, item)
     }
 
     /// `settlement_split` splits a payment into the debt and the advance: it rewrites the entries
@@ -1486,23 +1629,10 @@ impl Calculator for DebtDifference {
         let mut recorders: BTreeMap<(Moment, Id), (Recorder, DebtValue)> = BTreeMap::new();
         for (key, span) in keys {
             if key.register == SettlementRecord::CODE {
-                let (Some(cp), Some(contract), Some(side)) = (
-                    crate::stored_id(key.dim(0), "вимір «Контрагент» регістра")?,
-                    crate::stored_id(key.dim(1), "вимір «Договір» регістра")?,
-                    key.dim(2).and_then(Side::parse),
-                ) else {
+                let Some(key) = SettlementKey::of(key)? else {
                     continue;
                 };
-                Self::rebuild_contract(
-                    tx,
-                    org,
-                    crate::typed::Ref::new(cp),
-                    crate::typed::Ref::new(contract),
-                    side,
-                    *span,
-                    &mut refs,
-                    &mut items,
-                )?;
+                Self::rebuild_contract(tx, org, key, *span, &mut refs, &mut items)?;
             } else {
                 Self::holder_recorders(tx, org, key, *span, &mut recorders)?;
             }

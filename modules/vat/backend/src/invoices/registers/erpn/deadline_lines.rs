@@ -1,19 +1,22 @@
 //! Registration deadlines of the tax invoices and adjustments in a date window, kept as a
-//! remembered read (`engine::verdict::memo`). The dashboard card «Терміни ПДВ» (`vat.deadline.list`
-//! for the previous and the working month), the screen «Строки реєстрації» and its totals
-//! (`vat.deadlineTotals.get`) read ready lines: while no class of their input (the documents, the
-//! ЄРПН records, the counterparty cards, the deadline and penalty norms) has changed, a read only
-//! compares the counters and returns the lines as stored. The lines are for the business date:
-//! «днів залишилось» and the penalty forecast change with it, so the date is an argument of the
-//! unit, and the first read of a day computes them once.
+//! remembered read (`module_sdk_ledger::verdict::memo`). The dashboard card «Терміни ПДВ»
+//! (`vat.deadline.list` for the previous and the working month), the screen «Строки реєстрації» and
+//! its totals (`vat.deadlineTotals.get`) read ready lines: while no class of their input (the
+//! documents, the ЄРПН records, the counterparty cards, the deadline and penalty norms) has
+//! changed, a read only compares the counters and returns the lines as stored. The lines are for
+//! the business date: «днів залишилось» and the penalty forecast change with it, so the date is an
+//! argument of the unit, and the first read of a day computes them once.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::verdict::memo::{self, MemoKind, Miss, OfDay, Unit};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::verdict::{
+    memo,
+    memo::{MemoKind, Miss, OfDay, Unit},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::simulator::{StatusLine, issued_documents, status_line};
+use super::status_lines::{StatusLine, issued_documents, status_line};
 
 /// The kind of the remembered lines (`slot`: the window of dates; `args`: the business date).
 pub const DEADLINE_LINES: &str = "vat.deadline_lines";

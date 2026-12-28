@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/ui/form_builder/form_focus_place.dart';
 import '../../core/ui/unload_guard.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'catalog_item_page/catalog_item_page.dart';
 import 'catalog_list_page/catalog_list_page.dart';
 import 'catalog_types_page/catalog_types_page.dart';

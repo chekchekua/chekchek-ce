@@ -14,21 +14,30 @@
 //! п. 4). The amounts are the cost the costing calculator wrote for a posted document (an estimate
 //! for a draft, which is printed with the «НЕ ПРОВЕДЕНО» watermark).
 
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Table};
-use print::{format, words};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::people::CommissionMember;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::commission;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::calculators::inventory_conditional as conditional;
 use crate::documents::reason_label;
-use crate::documents::stock_writeoff::{StockWriteoff, StockWriteoffHeader, StockWriteoffTables};
+use crate::documents::stock_writeoff::{
+    StockWriteoff, StockWriteoffHeader, StockWriteoffTables, WriteoffLine,
+};
 use crate::print::common::{
-    Approval, act_responsible, approval, count_basis, document, item_text, source, unit_price,
-    warehouse_text,
+    Approval, CountBasis, act_approval, act_responsible, conclusion_label, count_basis, document,
+    item_text, source, unit_price, warehouse_text,
 };
 
 /// Code of the form.
@@ -49,7 +58,7 @@ struct WriteoffActData<'a> {
     number: &'a str,
     date: String,
     org: &'a Party,
-    approval: Approval,
+    approval: Option<Approval>,
     warehouse: String,
     responsible: PersonLine,
     reason: &'static str,
@@ -61,8 +70,11 @@ struct WriteoffActData<'a> {
     count: usize,
     totals: Vec<(&'static str, String)>,
     words: String,
+    /// «Кореспонденція рахунків»: every entry of the document, the pair and its amount.
+    entries: Vec<(String, String)>,
     recovery: Option<Recovery>,
     conditional: Option<ConditionalVat>,
+    conclusion_label: &'static str,
     conclusion: &'a str,
     signatures: Vec<Value>,
 }
@@ -72,8 +84,6 @@ struct WriteoffActData<'a> {
 struct Recovery {
     person: String,
     amount: String,
-    /// The entries for the repayment by the culpable person (Дт 375 Кт 716).
-    accounts: Correspondence,
 }
 
 /// The VAT liabilities of a conditional supply (п. 198.5 ПКУ).
@@ -81,8 +91,6 @@ struct Recovery {
 struct ConditionalVat {
     base: String,
     vat: String,
-    /// The VAT entries of the conditional supply.
-    accounts: Correspondence,
     invoice: &'static str,
 }
 
@@ -100,52 +108,11 @@ impl PrintForm for WriteoffAct {
         let warehouse = warehouse_text(ctx, h.warehouse, doc.date)?;
         let basis = count_basis(ctx, doc)?;
         let responsible = act_responsible(ctx, &basis, &warehouse, doc.date)?;
-        let members = print::commission::members_of(ctx, &basis.commission, doc.date)?;
+        let (drew_up, order) = drew_up(doc, &basis)?;
+        let members = commission::members_of(ctx, &drew_up, doc.date)?;
+        let signers = ActSigners::of(&org, members, responsible).appointed_by(order);
         let rows = doc.table_draft(StockWriteoffTables::F.goods).strict()?;
-        let costs = rows
-            .iter()
-            // The cost column of the type: the rows of a posted document are read with the cost of
-            // its entries, those of a draft with the estimate of its fill.
-            // saturate: a blank estimate of a draft prints as zero, as the form shows it
-            .map(|r| r.amount.unwrap_or_default())
-            .collect::<Vec<Amount>>();
-
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Найменування", 2),
-            Col::center("Номенкл. номер"),
-            Col::center("Од. вим."),
-            Col::number("Кількість"),
-            Col::number("Ціна, грн"),
-            Col::number("Сума, грн"),
-            Col::center("Дебет рахунку"),
-            Col::text("Стаття витрат", 1),
-        ]);
-        let mut total = Amount::ZERO;
-        for (i, (row, cost)) in rows.iter().zip(costs).enumerate() {
-            let item = item_text(ctx, row.item)?;
-            // saturate: a blank quantity of a draft prints as zero, as the form shows it
-            let qty = row.qty.unwrap_or_default();
-            let address = row.expense.as_ref();
-            let expense = match address.and_then(|a| a.analytics.get(ExpenseItem::CODE)) {
-                Some(e) => ctx.repr(&e.to_string())?,
-                None => String::new(),
-            };
-            total += cost;
-            table.row(vec![
-                (i + 1).to_string(),
-                item.name,
-                item.code,
-                item.unit,
-                format::qty(qty),
-                format::price(unit_price(cost, qty)),
-                format::amount(cost),
-                // saturate: a draft without an address prints a blank account, as the form shows it
-                address.map_or("", |a| a.account.code()).to_string(),
-                expense,
-            ]);
-        }
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        let (table, total) = goods_table(ctx, &rows)?;
 
         let recovery = match h.culpable_person {
             Some(p) => {
@@ -159,20 +126,12 @@ impl PrintForm for WriteoffAct {
                         format::amount(amount),
                         words::words_uah(amount)
                     ),
-                    accounts: Correspondence::document_selected(ctx, doc, |e| {
-                        e.dr == engine::acc::DAMAGES_RECEIVABLE.code()
-                    })?,
                 })
             }
             None => None,
         };
         let natural_loss = natural_loss_table(ctx, doc)?;
         let conditional = conditional_vat(ctx, doc)?;
-        let mut signatures = print::commission::signatures(&members);
-        signatures.push(data::signatory_signature(
-            "Матеріально відповідальна особа",
-            responsible.as_ref(),
-        ));
 
         let data = WriteoffActData {
             frame: Frame::document(ctx, doc, TITLE),
@@ -180,13 +139,10 @@ impl PrintForm for WriteoffAct {
             number: &doc.number,
             date: format::date_long(doc.date),
             org: &org,
-            approval: approval(&org),
+            approval: act_approval(&org, &signers),
             warehouse: warehouse.with_address(),
-            opening: format!(
-                "{} склала цей акт про те, що наведені нижче запаси підлягають списанню.",
-                print::commission::opening(&members, responsible.as_ref(), "")
-            ),
-            responsible: PersonLine::of(responsible.as_ref()),
+            opening: signers.statement("наведені нижче запаси підлягають списанню."),
+            responsible: PersonLine::of(signers.responsible()),
             reason: reason_label(h.reason),
             basis: basis.text,
             lines: table,
@@ -194,13 +150,27 @@ impl PrintForm for WriteoffAct {
             count: rows.len(),
             totals: vec![("Усього", format::amount(total))],
             words: words::words_uah(total),
+            entries: Correspondence::document(ctx, doc)?.rows(),
             recovery,
             conditional,
+            conclusion_label: conclusion_label(&signers),
             conclusion: &doc.comment,
-            signatures,
+            signatures: signers.signatures("Матеріально відповідальна особа"),
         };
         source(TEMPLATE, &data, data::document_file_name(TITLE, doc))
     }
+}
+
+/// The commission of the act and the order that appointed it. An act without a commission of its
+/// own takes the count's. The order of the count appointed only the commission of the count: for
+/// another one the place of the order is left blank.
+fn drew_up(doc: &Document, basis: &CountBasis) -> Result<(Vec<CommissionMember>, String)> {
+    let own = doc.table(StockWriteoffTables::F.commission)?;
+    Ok(if own.is_empty() || own == basis.commission {
+        (basis.commission.clone(), basis.order.clone())
+    } else {
+        (own, String::new())
+    })
 }
 
 /// The document's table «Розрахунок природного убутку» (`None` if the table is empty).
@@ -211,12 +181,13 @@ fn natural_loss_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Table
     if calc.is_empty() {
         return Ok(None);
     }
+
     let mut t = Table::new(vec![
-        Col::text("Норма (група товарів)", 2),
+        Col::text("Товар (норма)", 2),
         Col::number("Норма, %"),
         Col::number("Відпущено між інвентаризаціями"),
         Col::number("Природний убуток за нормою"),
-        Col::number("Нестача групи"),
+        Col::number("Нестача"),
         Col::number("Списано раніше за цією інвентаризацією"),
         Col::number("У межах норми"),
         Col::number("Понад норму"),
@@ -226,10 +197,15 @@ fn natural_loss_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Table
             Some(id) => ctx.repr(&id.id().to_string())?,
             None => String::new(),
         };
+        let name = match r.item {
+            Some(item) => format!("{} ({norm})", ctx.repr(&item.id().to_string())?),
+            // A document of an earlier version: the norm of the whole group.
+            None => norm,
+        };
         // saturate: the columns of a computed row; a blank one prints as zero
         let qty = |q: Option<Qty>| q.unwrap_or_default();
         t.row(vec![
-            norm,
+            name,
             // saturate: the percent of a computed row
             format::decimal(r.percent.unwrap_or_default().value(), 3, 4),
             format::qty(qty(r.issued)),
@@ -245,14 +221,14 @@ fn natural_loss_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Table
 }
 
 /// The VAT liabilities of a conditional supply that the posted write-off charged (п. 198.5 ПКУ,
-/// [`crate::calculators::inventory_conditional`]): the base, the VAT and the accounts; `null` if
+/// [`crate::calculators::inventory_conditional`]): the base and the VAT; `null` if
 /// there are none.
 fn conditional_vat(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<ConditionalVat>> {
     if doc.status != DocStatus::Posted {
         return Ok(None);
     }
-    let accounts = Correspondence::document_selected(ctx, doc, |e| e.writer == conditional::CODE)?;
-    let vat = accounts.total();
+    let vat =
+        Correspondence::document_selected(ctx, doc, |e| e.writer == conditional::CODE)?.total();
     if vat.is_zero() {
         return Ok(None);
     }
@@ -266,7 +242,77 @@ fn conditional_vat(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Conditio
     Ok(Some(ConditionalVat {
         base: format!("{} грн", format::amount(base)),
         vat: format!("{} грн ({})", format::amount(vat), words::words_uah(vat)),
-        accounts,
         invoice: "зведена податкова накладна з типом причини 13 останнім днем місяця (п. 198.5 ПКУ)",
     }))
+}
+
+/// The table of the goods written off and its total.
+fn goods_table(
+    ctx: &PrintCtx<'_>,
+    rows: &[<WriteoffLine as FieldSet>::Draft],
+) -> Result<(Table, Amount)> {
+    let costs = rows
+        .iter()
+        // The cost column of the type: the rows of a posted document are read with the cost of
+        // its entries, those of a draft with the estimate of its fill.
+        // saturate: a blank estimate of a draft prints as zero, as the form shows it
+        .map(|r| r.amount.unwrap_or_default())
+        .collect::<Vec<Amount>>();
+
+    // The object a non-current asset is built, made or improved for is the content of the
+    // operation (ст. 9 Закону 996-XIV).
+    let has_object = rows.iter().any(|r| {
+        r.expense
+            .as_ref()
+            .is_some_and(|a| a.analytics.get(FixedAsset::CODE).is_some())
+    });
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text("Найменування", 2),
+        Col::center("Номенкл. номер"),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number("Ціна, грн"),
+        Col::number("Сума, грн"),
+        Col::center("Дебет рахунку"),
+        Col::text(
+            if has_object {
+                "Стаття витрат чи об'єкт"
+            } else {
+                "Стаття витрат"
+            },
+            1,
+        ),
+    ]);
+    let mut total = Amount::ZERO;
+    for (i, (row, cost)) in rows.iter().zip(costs).enumerate() {
+        let item = item_text(ctx, row.item)?;
+        // saturate: a blank quantity of a draft prints as zero, as the form shows it
+        let qty = row.qty.unwrap_or_default();
+        let address = row.expense.as_ref();
+        let expense = match address.and_then(|a| {
+            a.analytics
+                .get(ExpenseItem::CODE)
+                .or_else(|| a.analytics.get(FixedAsset::CODE))
+        }) {
+            Some(e) => ctx.repr(&e.to_string())?,
+            None => String::new(),
+        };
+        total += cost;
+        table.row(vec![
+            (i + 1).to_string(),
+            item.name,
+            item.code,
+            item.unit,
+            format::qty(qty),
+            format::price(unit_price(cost, qty)),
+            format::amount(cost),
+            // saturate: a draft without an address prints a blank account, as the form shows it
+            address.map_or("", |a| a.account.code()).to_string(),
+            expense,
+        ]);
+    }
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+
+    Ok((table, total))
 }

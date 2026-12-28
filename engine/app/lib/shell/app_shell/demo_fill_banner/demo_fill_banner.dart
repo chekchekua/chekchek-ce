@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/ui/ds/ds.dart';
+import '../../../features/bases/bases_api.dart';
 import '../../../features/bases/demo_fill.dart';
 
 /// A banner across the top of the window while a database with bulk demo data
@@ -11,15 +12,45 @@ import '../../../features/bases/demo_fill.dart';
 /// progress, a bar of the months and «Зупинити». Work in the database continues
 /// meanwhile. When the filling ends, the banner reports the outcome (complete,
 /// stopped, failed) until «Закрити».
-class DemoFillBanner extends ConsumerWidget {
+///
+/// A page loaded again while the server fills the database shows the banner
+/// again ([DemoFillController.pickUp]).
+class DemoFillBanner extends ConsumerStatefulWidget {
   const DemoFillBanner({super.key});
+
+  @override
+  ConsumerState<DemoFillBanner> createState() => _DemoFillBannerState();
+}
+
+class _DemoFillBannerState extends ConsumerState<DemoFillBanner> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_pickUp());
+    });
+  }
+
+  Future<void> _pickUp() async {
+    final fill = ref.read(demoFillProvider.notifier);
+    final api = ref.read(basesApiProvider);
+    final id = ref.read(clientBaseIdProvider);
+    if (id == null) return;
+    final BaseRegistry? registry;
+    try {
+      registry = await ref.read(basesRegistryProvider.future);
+    } on Object {
+      return;
+    }
+    final base = registry?.bases.where((b) => b.id == id).firstOrNull;
+    if (base != null && mounted) await fill.pickUp(api, base);
+  }
 
   /// The banner appears and disappears smoothly ([DsAppear]).
   @override
-  Widget build(BuildContext context, WidgetRef ref) =>
-      DsAppear(child: _strip(ref));
+  Widget build(BuildContext context) => DsAppear(child: _strip());
 
-  Widget? _strip(WidgetRef ref) {
+  Widget? _strip() {
     final fill = ref.watch(demoFillProvider);
     if (fill == null) return null;
     final controller = ref.read(demoFillProvider.notifier);

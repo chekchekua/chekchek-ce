@@ -17,8 +17,10 @@
 use crate::codes::CodeEnum;
 use crate::ctx::ReadCtx;
 use crate::error::Result;
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 use crate::platform::document::posting::BoundedReads;
 use crate::platform::document::posting::reads::reads_of;
+use crate::platform::modules_seen;
 
 /// The reads of an interactive read use case (see the module docs). The methods have the same names
 /// and signatures as those of [`ReadCtx`], so the body of a use case moves from `&ReadCtx` to
@@ -137,6 +139,24 @@ impl<'r> dyn InteractiveReads + 'r {
         reads_of(self).agent_tokens(user, include_revoked)
     }
 
+    /// The registered external services with their state ([`ReadCtx::service_views`]).
+    pub fn service_views(&self) -> Result<Vec<crate::platform::ext::state::ServiceView>> {
+        reads_of(self).service_views()
+    }
+
+    /// A registered external service by its code, 1004 when unknown ([`ReadCtx::service`]).
+    pub fn ext_service(&self, code: &str) -> Result<crate::platform::ext::service::Service> {
+        reads_of(self).ext_service(code)
+    }
+
+    /// The fields and buttons the external services declared ([`ReadCtx::ext_definitions`]).
+    pub fn ext_definitions(
+        &self,
+        service: Option<&str>,
+    ) -> Result<Vec<crate::platform::ext::defs::Definition>> {
+        reads_of(self).ext_definitions(service)
+    }
+
     /// The caller's interface preferences ([`ReadCtx::ui_prefs`]).
     pub fn ui_prefs(
         &self,
@@ -219,6 +239,14 @@ impl<'r> dyn InteractiveReads + 'r {
         reads_of(self).enrich_row(fields, row)
     }
 
+    /// The requisites of a document against the cards ([`ReadCtx::document_requisites`]).
+    pub fn document_requisites(
+        &self,
+        doc: &crate::Document,
+    ) -> Result<crate::platform::document::requisites::DocumentRequisites> {
+        reads_of(self).document_requisites(doc)
+    }
+
     /// The API JSON of a document ([`ReadCtx::document_json`]).
     pub fn document_json(&self, doc: &crate::Document) -> Result<serde_json::Value> {
         reads_of(self).document_json(doc)
@@ -240,9 +268,9 @@ impl<'r> dyn InteractiveReads + 'r {
         doc_type: &str,
         org: &kernel::Id,
         based_on: Option<crate::platform::typed::AnyDocRef>,
-        date: Option<chrono::NaiveDate>,
+        day: crate::platform::document::posting::DraftDay,
     ) -> Result<crate::platform::document::posting::NewDraft> {
-        reads_of(self).draft_new(doc_type, org, based_on, date)
+        reads_of(self).draft_new(doc_type, org, based_on, day)
     }
 
     /// Recomputes a form's document without saving, after applying the field links of the paths the
@@ -274,7 +302,7 @@ impl<'r> dyn InteractiveReads + 'r {
     ) -> Result<serde_json::Value> {
         let mut v = crate::actions::document_response(self, doc)?;
         if !notices.is_empty() {
-            v["choiceNotices"] = serde_json::to_value(notices)?;
+            DocumentKey::ChoiceNotices.set(&mut v, serde_json::to_value(notices)?);
         }
         Ok(v)
     }
@@ -532,6 +560,21 @@ impl<'r> dyn InteractiveReads + 'r {
         crate::platform::change_feed::since(reads_of(self).conn(), cursor, limit)
     }
 
+    /// The next events of the caller's consumer (engine only, `events.since`).
+    pub(crate) fn events_of(
+        &self,
+        code: &str,
+        from: Option<crate::platform::events::EventCursor>,
+        limit: usize,
+    ) -> Result<crate::platform::events::log::Page> {
+        reads_of(self).events_of(code, from, limit)
+    }
+
+    /// The caller's consumer of the event log (engine only, `events.ack`).
+    pub(crate) fn event_consumer(&self, code: &str) -> Result<crate::platform::events::Consumer> {
+        reads_of(self).event_consumer(code)
+    }
+
     /// Who has the watched objects open (engine only).
     pub(crate) fn presence_of(
         &self,
@@ -614,12 +657,19 @@ pub(crate) fn platform_reads<'r>(reads: &'r (dyn InteractiveReads + 'r)) -> &'r 
     reads_of(reads)
 }
 
-/// Whether `code` is a card or document type of an over-ledger module missing from the build
+/// Whether the build lacks a module the database has seen
+/// ([`crate::platform::modules_seen::any_absent`]).
+pub(crate) fn lacks_a_module(reads: &dyn InteractiveReads) -> Result<bool> {
+    let ctx = reads_of(reads);
+    modules_seen::any_absent(ctx.conn(), ctx.app())
+}
+
+/// Whether `code` is a card or document type of a module missing from the build
 /// ([`crate::platform::modules_seen::is_absent_type`]): `catalog.get` reads such a card as stored,
 /// without checking its type code.
 pub(crate) fn absent_module_type(reads: &dyn InteractiveReads, code: &str) -> Result<bool> {
     let ctx = reads_of(reads);
-    crate::platform::modules_seen::is_absent_type(ctx.conn(), ctx.app(), code)
+    modules_seen::is_absent_type(ctx.conn(), ctx.app(), code)
 }
 
 /// Platform reads that a computation (`&ReadCtx`) makes through methods, not through the connection

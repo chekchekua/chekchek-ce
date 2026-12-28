@@ -437,16 +437,13 @@ fn base_fills(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta) -> Result<bo
     Ok(false)
 }
 
-/// Decides what the rule does with the blank header field `field` of `doc`. The counterparty and
-/// side come from the strict choice conditions of the field (`counterparty ← …`, `kind ∈ …`), so
-/// the rule follows the operation of a money document and the side of a return as the picker does.
-/// A field whose conditions name no counterparty, or no kind of a single side, is skipped. The main
-/// contract it puts must satisfy every strict condition of the field (the currency of a bank
-/// account): one that does not is skipped; one still to be created is checked by [`fill`].
-fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> Result<Decision> {
-    if no_counterparty(doc, field) || base_fills(ctx, doc, field)? {
-        return Ok(Decision::Skip);
-    }
+/// The counterparty and the side the strict choice conditions of the field name, if they name one of
+/// each.
+fn asked_party(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    field: &FieldMeta,
+) -> Result<Option<(Ref<Counterparty>, Side)>> {
     let req = ChoiceRequest {
         form: ChoiceForm::Document(doc.doc_type.clone()),
         field: field.name.clone(),
@@ -458,7 +455,7 @@ fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> R
     };
     let conds = crate::choice::list_conds(ctx, &req, false)?;
     if conds.nothing {
-        return Ok(Decision::Skip);
+        return Ok(None);
     }
     // The strict conditions of the list name the fields of the contract card (`data_in` is keyed by
     // the field name, as the condition is a `json_extract` of the card).
@@ -472,7 +469,7 @@ fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> R
     // One counterparty (the field is filled), not a list of them.
     let cp = match allowed(cf.counterparty.name()) {
         [Value::String(one)] => Ref::<Counterparty>::new(Id::parse(one)?),
-        _ => return Ok(Decision::Skip),
+        _ => return Ok(None),
     };
     let kinds: Vec<&str> = allowed(cf.kind.name())
         .iter()
@@ -484,7 +481,29 @@ fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> R
     ) {
         (true, false) => Side::Customer,
         (false, true) => Side::Supplier,
-        _ => return Ok(Decision::Skip),
+        _ => return Ok(None),
+    };
+    Ok(Some((cp, side)))
+}
+
+fn may_create(ctx: &ReadCtx<'_>) -> bool {
+    use crate::platform::access::{CatAction, PermCode};
+    ctx.access()
+        .can_code(&PermCode::catalog(Contract::CODE, CatAction::Create))
+}
+
+/// Decides what the rule does with the blank header field `field` of `doc`. The counterparty and
+/// side come from the strict choice conditions of the field (`counterparty ← …`, `kind ∈ …`), so
+/// the rule follows the operation of a money document and the side of a return as the picker does.
+/// A field whose conditions name no counterparty, or no kind of a single side, is skipped. The main
+/// contract it puts must satisfy every strict condition of the field (the currency of a bank
+/// account): one that does not is skipped; one still to be created is checked by [`fill`].
+fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> Result<Decision> {
+    if no_counterparty(doc, field) || base_fills(ctx, doc, field)? {
+        return Ok(Decision::Skip);
+    }
+    let Some((cp, side)) = asked_party(ctx, doc, field)? else {
+        return Ok(Decision::Skip);
     };
     let org = doc.org;
     let found = find(ctx, &org, cp, side)?;
@@ -556,19 +575,12 @@ fn decide(ctx: &ReadCtx<'_>, doc: &Document, field: &FieldMeta, mode: Mode) -> R
                 "Оберіть договір: {cp_name} — нерезидент, а валюту розрахунків задає договір, тому гривневий «{main_name}» програма не створює (Закон № 996-XIV, ст. 9 ч. 3)"
             )));
         }
-        None => {
-            let may_create = ctx
-                .access()
-                .can_code(&crate::platform::access::PermCode::catalog(
-                    Contract::CODE,
-                    crate::platform::access::CatAction::Create,
-                ));
-            if !may_create {
-                return Ok(Decision::Refuse(format!(
-                    "Оберіть договір: «{main_name}» у {cp_name} ще немає, а створювати договори вам не дозволено. Оберіть наявний договір або попросіть того, хто має право, створити «{main_name}»"
-                )));
-            }
+        None if !may_create(ctx) => {
+            return Ok(Decision::Refuse(format!(
+                "Оберіть договір: «{main_name}» у {cp_name} ще немає, а створювати договори вам не дозволено. Оберіть наявний договір або попросіть того, хто має право, створити «{main_name}»"
+            )));
         }
+        None => {}
     }
     Ok(Decision::Put {
         cp,

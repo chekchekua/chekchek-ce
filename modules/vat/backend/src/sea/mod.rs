@@ -46,9 +46,11 @@
 use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::cash::CashRecord;
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -98,32 +100,51 @@ pub fn sea_accounts(ctx: &dyn PostingReads, org: &Id) -> Result<HashSet<String>>
     Ok(out)
 }
 
+/// The money on the СЕА accounts of `org` in the books at the end of `date`.
+pub fn money_on_account(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Amount> {
+    let f = CashRecord::F;
+    let mut total = Amount::ZERO;
+    for account in sea_accounts(ctx, org)? {
+        total += ctx
+            .balance_total(
+                module_sdk_ledger::cash::REGISTER,
+                org,
+                MomentBound::end_of_day(date),
+                &DimFilter::new().eq(f.account.name(), account),
+            )?
+            .amount(f.amount.name())?;
+    }
+    Ok(total)
+}
+
 /// Whether the bank account card data describes an account of СЕА ПДВ (its kind is one of
 /// [`SEA_KINDS`]; a malformed stored kind is an error naming the field).
 pub fn is_sea_account(data: &Row) -> Result<bool> {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     Ok(data
-        .read(engine::cash::BankAccountData::F.kind)?
+        .read(module_sdk_ledger::cash::BankAccountData::F.kind)?
         .is_some_and(|k| SEA_KINDS.contains(&k.code())))
 }
 
 /// The issued documents of `org` registered in the ЄРПН on or before `date` (from the module's own
 /// table `pri_vat_erpn_statuses`, by the index `(org_id, registered_at)`: it reads the
 /// organization's documents up to the date, not every registered document in the database).
-fn registered_by(ctx: &dyn engine::BoundedReads, org: &Id, date: NaiveDate) -> Result<HashSet<Id>> {
-    let mut stmt = ctx.own_tables().prepare_cached(
+fn registered_by(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    date: NaiveDate,
+) -> Result<HashSet<Id>> {
+    let ids: Vec<Id> = ctx.own_tables().rows(
         "SELECT doc_id FROM pri_vat_erpn_statuses
           WHERE org_id = ?1 AND registered_at <= ?2 AND status = ?3",
-    )?;
-    let ids = stmt.query_map(
-        rusqlite::params![
+        own::params![
             org,
             date,
             crate::invoices::registers::erpn::Submitted::Registered.code()
         ],
-        |r| r.get::<_, Id>(0),
+        |r| r.get(0),
     )?;
-    Ok(ids.collect::<rusqlite::Result<_>>()?)
+    Ok(ids.into_iter().collect())
 }
 
 /// A header field as text compares with `text` like `COALESCE(json_extract(…), '') = text` of
@@ -138,7 +159,7 @@ fn header_text_is(doc: &Document, field: &str, text: &str) -> bool {
 
 /// A tax invoice for services of a nonresident (type 14, п. 208.2 ПКУ) or an adjustment of
 /// one: its VAT is not issued by the organization itself.
-fn of_type_14(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+fn of_type_14(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     let reason = TaxInvoiceHeader::F.reason_type.name();
     let type_14 = ReasonType::NonresidentServices.code();
     if header_text_is(doc, reason, type_14) {
@@ -320,44 +341,42 @@ fn balance_of(
 
 /// The opening ΣНакл of the wizard counted on `date` (zero before its date or without it).
 pub fn opening_through(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: NaiveDate,
 ) -> Result<Amount> {
-    use rusqlite::OptionalExtension;
     Ok(ctx
         .own_tables()
-        .prepare_cached(
+        .first(
             "SELECT amount FROM pri_vat_sea_openings WHERE org_id = ?1 AND on_date <= ?2",
+            own::params![org, date],
+            |r| r.get(0),
         )?
-        .query_row(rusqlite::params![org, date], |r| r.get::<_, Amount>(0))
-        .optional()?
         // saturate: no opening ΣНакл entered by the wizard: zero
         .unwrap_or(Amount::ZERO))
 }
 
 /// Stores the opening ΣНакл of an organization at the date of its opening balances.
 pub fn save_opening(ctx: &mut WriteCtx<'_>, org: &Id, on: NaiveDate, amount: Amount) -> Result<()> {
-    use rusqlite::OptionalExtension;
     // The day of the opening, and the day it replaces: the closings that read either.
-    let before: Option<NaiveDate> = ctx
-        .own_tables()
-        .prepare_cached("SELECT on_date FROM pri_vat_sea_openings WHERE org_id = ?1")?
-        .query_row(rusqlite::params![org], |r| r.get(0))
-        .optional()?;
+    let before: Option<NaiveDate> = ctx.own_tables().first(
+        "SELECT on_date FROM pri_vat_sea_openings WHERE org_id = ?1",
+        own::params![org],
+        |r| r.get(0),
+    )?;
     let from = match before {
         Some(b) => b.min(on),
         None => on,
     };
-    ctx.write_own(
+    ctx.write_rows(
         crate::model::schema::SEA_OPENINGS,
         Some(org),
         ChangeFrom::Date(from),
-        |conn| {
-        conn.execute(
+        |table| {
+        table.execute(
             "INSERT INTO pri_vat_sea_openings (org_id, on_date, amount) VALUES (?1, ?2, ?3)
              ON CONFLICT (org_id) DO UPDATE SET on_date = excluded.on_date, amount = excluded.amount",
-            rusqlite::params![org, on, amount],
+            own::params![org, on, amount],
         )
         },
     )?;
@@ -372,7 +391,11 @@ fn quarter_start(date: NaiveDate) -> NaiveDate {
 }
 
 /// VAT paid to the budget through a date: entries Dt 641 «ПДВ» Ct 30x / 31x.
-pub fn paid_to_budget(ctx: &dyn engine::PostingReads, org: &Id, date: NaiveDate) -> Result<Amount> {
+pub fn paid_to_budget(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &Id,
+    date: NaiveDate,
+) -> Result<Amount> {
     let tax = crate::invoices::documents::vat_tax(ctx)?.to_string();
     let mut paid = Amount::ZERO;
     for e in ctx.gl_entries(&EntryQuery {
@@ -440,11 +463,11 @@ pub fn overdraft_from(registered: NaiveDate, months: u32) -> Result<NaiveDate> {
 /// The date of an organization's registration as a VAT payer in force on `date`, if known. The core
 /// «Податковий статус» is its only source.
 pub fn registration_date(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: NaiveDate,
 ) -> Result<Option<NaiveDate>> {
-    engine::tax_profile::status_doc::vat_registered_on(ctx, org, date)
+    module_sdk_ledger::tax_profile::status_doc::vat_registered_on(ctx, org, date)
 }
 
 /// ΣОвердрафт on a date (see the module documentation).
@@ -469,7 +492,7 @@ pub fn overdraft(ctx: &dyn PostingReads, org: &Id, date: NaiveDate) -> Result<Am
     // quarter of a ФОП 40 days, пп. 49.18.1, 49.18.2 ПКУ), up to the last return due by the day, as
     // the core's only reader finds it. The window counts months (п. 200¹.3 ПКУ: «за останні 12
     // звітних (податкових) місяців»; the same window for a квартальник).
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
+    let cal = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
     let window_last = start
         .prev()
         .min(last_declared(ctx, org, &cal, day)?.key_month());
@@ -496,14 +519,14 @@ pub fn overdraft(ctx: &dyn PostingReads, org: &Id, date: NaiveDate) -> Result<Am
 
 /// The last VAT return period of `org` whose return is due by `date` (п. 200¹.3 ПКУ speaks of the
 /// returns «зазначені платником у поданих податкових деклараціях»): a month, or the quarter of a
-/// ФОП (п. 202.3 ПКУ; [`engine::tax_profile::last_declared_period`]).
+/// ФОП (п. 202.3 ПКУ; [`module_sdk_ledger::tax_profile::last_declared_period`]).
 pub fn last_declared(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
-    cal: &engine::calendar::NormCalendar,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
     date: NaiveDate,
-) -> Result<engine::tax_profile::VatReturnPeriod> {
-    engine::tax_profile::last_declared_period(ctx, org, cal, date)
+) -> Result<module_sdk_ledger::tax_profile::VatReturnPeriod> {
+    module_sdk_ledger::tax_profile::last_declared_period(ctx, org, cal, date)
 }
 
 /// Whether the VAT of an issued document is already part of ΣПеревищ on `date` because its
@@ -511,7 +534,7 @@ pub fn last_declared(
 /// the limit (ΣНаклВид grows and ΣПеревищ falls by the same amount).
 pub fn counted_in_excess(
     ctx: &dyn PostingReads,
-    cal: &engine::calendar::NormCalendar,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
     doc: &Document,
     date: NaiveDate,
 ) -> Result<bool> {
@@ -535,7 +558,12 @@ fn excess_of(
     date: NaiveDate,
     registered: HashSet<Id>,
 ) -> Result<Amount> {
-    let due_last = last_declared(ctx, org, &engine::calendar::NormCalendar::load(ctx)?, date)?;
+    let due_last = last_declared(
+        ctx,
+        org,
+        &module_sdk_ledger::calendar::NormCalendar::load(ctx)?,
+        date,
+    )?;
     let docs = ctx.all_document_heads(&DocFilter {
         org: Some(*org),
         types: Some(vec![TAX_INVOICE.into(), TAX_ADJUSTMENT.into()]),

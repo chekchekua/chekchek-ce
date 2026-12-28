@@ -3,8 +3,11 @@
 //! caller rounds the sum of a period once.
 
 use chrono::{Datelike, NaiveDate};
-use engine::typed::FieldEnum;
-use kernel::{Amount, Exact, Percent};
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Amount, Exact, Percent};
+use module_sdk_ledger::meta::FieldMeta;
+use module_sdk_ledger::typed::FieldEnum;
 
 use super::dates::{is_last_day, is_leap};
 
@@ -124,23 +127,27 @@ impl schemars::JsonSchema for BaseDays {
     }
 }
 
-impl engine::typed::FieldValue for BaseDays {
-    const KINDS: &'static [engine::meta::FieldKind] = &[engine::meta::FieldKind::Decimal];
+impl module_sdk_ledger::typed::FieldValue for BaseDays {
+    const KINDS: &'static [module_sdk_ledger::meta::FieldKind] =
+        &[module_sdk_ledger::meta::FieldKind::Decimal];
 
-    fn field_meta(name: &str, label: &str) -> engine::meta::FieldMeta {
-        engine::meta::FieldMeta::decimal(name, label)
+    fn field_meta(name: &str, label: &str) -> module_sdk_ledger::meta::FieldMeta {
+        FieldMeta::decimal(name, label)
     }
 
     /// A whole number of days; a fraction or a number beyond the days of any term is an error
     /// of the field, not a truncated or zero count.
-    fn read_value(key: &str, v: Option<&serde_json::Value>) -> engine::Result<Option<Self>> {
+    fn read_value(
+        key: &str,
+        v: Option<&serde_json::Value>,
+    ) -> module_sdk_ledger::Result<Option<Self>> {
         use rust_decimal::prelude::ToPrimitive;
-        let Some(d) = engine::fields::value::opt_decimal(key, v)? else {
+        let Some(d) = value::opt_decimal(key, v)? else {
             return Ok(None);
         };
         match d.fract().is_zero().then(|| d.to_i64()).flatten() {
             Some(n) => Ok(Some(BaseDays(n))),
-            None => Err(engine::Error::field(
+            None => Err(module_sdk_ledger::Error::field(
                 key,
                 format!("Кількість днів має бути цілим числом, а не «{d}»"),
             )),
@@ -153,7 +160,7 @@ impl engine::typed::FieldValue for BaseDays {
 }
 
 /// A report column of days («Днів», «Днів у році»): a decimal number.
-impl engine::typed::ColumnValue for BaseDays {
+impl module_sdk_ledger::typed::ColumnValue for BaseDays {
     const COL_TYPE: &'static str = "decimal";
 }
 
@@ -208,7 +215,7 @@ pub fn monthly_rate(rate: Percent) -> Exact {
 mod tests {
     use super::*;
     use crate::domain::test_util::{a, d};
-    use kernel::Rounding;
+    use module_sdk_ledger::kernel::Rounding;
     use proptest::prelude::*;
 
     fn pct(n: i64) -> Percent {

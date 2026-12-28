@@ -11,12 +11,15 @@
 //! still held. The deadline is the term of the event ([`Deadline::Own`]), with no shift to a
 //! working day (the norm names none).
 
-use engine::invariants::{CheckCtx, CoverageByDeadline, Deadline, Event, ReportFrom, Uncovered};
-use engine::prelude::*;
-use engine::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::{
+    CheckCtx, CoverageByDeadline, Deadline, Event, ReportFrom, Uncovered,
+};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::{SINCE, posted_operations};
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::documents::template_operation::{
     GoodsLine, OperationHeader, OperationTables, TEMPLATE_OPERATION,
@@ -47,11 +50,11 @@ fn acceptances(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Event>> 
                 key: json!({"document": doc.id, "line": i + 1, OWNER: owner, ITEM: item}),
                 date: doc.date,
                 document: Some(doc.id),
-                amount: kernel::Exact::new(l.qty.decimal()),
+                amount: Exact::new(l.qty.decimal()),
                 label: format!(
                     "Акт {} від {}, {}",
                     doc.number,
-                    kernel::format_date_ua(doc.date),
+                    module_sdk_ledger::kernel::format_date_ua(doc.date),
                     ctx.name(&item.to_string())
                 ),
                 deadline: Some(term),
@@ -103,7 +106,7 @@ fn message(u: &Uncovered<'_>) -> String {
     format!(
         "{}: строк зберігання закінчився {}, а поклажодавцю не повернуто {} з {} од.",
         u.event.label,
-        kernel::format_date_ua(u.deadline),
+        module_sdk_ledger::kernel::format_date_ua(u.deadline),
         u.missing.decimal().normalize(),
         u.event.amount.decimal().normalize()
     )

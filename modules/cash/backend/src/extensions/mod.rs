@@ -7,6 +7,6 @@
 pub mod bank_account;
 
 /// Registers the extensions.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.extend::<bank_account::ExportOnBankAccount>();
 }

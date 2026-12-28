@@ -231,99 +231,127 @@ fn validate(
             }
             continue;
         };
-        // A list of values (`FieldMeta::multiple`): each element is checked by the field kind, with
-        // one error per message under the field path (a single value is a list of one, as the typed
-        // `Vec<T>` reads it).
         if f.multiple
             && let Value::Array(items) = v
         {
-            let mut single = f.clone();
-            single.multiple = false;
-            let mut own = Vec::new();
-            for item in items {
-                let mut one = Row::new();
-                one.insert(f.name.clone(), item.clone());
-                validate(
-                    base,
-                    std::slice::from_ref(&single),
-                    &one,
-                    prefix,
-                    row_label,
-                    false,
-                    &mut own,
-                )?;
-            }
-            for e in own {
-                if !errors
-                    .iter()
-                    .any(|x| x.field == e.field && x.message == e.message)
-                {
-                    errors.push(e);
-                }
-            }
+            validate_items(base, f, items, prefix, row_label, errors)?;
             continue;
         }
-        let bad = |what: &str| {
-            FieldError::new(
-                p.clone(),
-                message(row_label, format!("Поле «{}»: {what}", f.label)),
-            )
-        };
-        match f.kind {
-            FieldKind::String | FieldKind::Text => {
-                if !matches!(v, Value::String(_) | Value::Number(_)) {
-                    errors.push(bad("очікується текст"));
-                } else if f.semantic == Some(crate::meta::FieldSemantic::Iban)
-                    && let Some(problem) =
-                        kernel::requisites::iban_problem(&values.text_of(&f.name, &f.label)?)
-                {
-                    // The single IBAN policy (ISO 13616): every field with this semantic gets the
-                    // same error, with the same text as the API's LIVR rule `iban`.
-                    errors.push(
-                        bad(&problem)
-                            .with_code("WRONG_IBAN")
-                            .with_rule("iban", Value::Null),
-                    );
-                }
-            }
+        FieldCheck {
+            base,
+            f,
+            values,
+            value: v,
+            path: &p,
+            row_label,
+            required: check_required,
+        }
+        .run(errors)?;
+    }
+    Ok(())
+}
+
+/// Checks a list of values ([`FieldMeta::multiple`]): each element is checked by the field kind,
+/// with one error per message under the field path (a single value is a list of one, as the typed
+/// `Vec<T>` reads it).
+fn validate_items(
+    base: Option<&ReadCtx<'_>>,
+    f: &FieldMeta,
+    items: &[Value],
+    prefix: &str,
+    row_label: Option<&str>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let mut single = f.clone();
+    single.multiple = false;
+    let mut own = Vec::new();
+    for item in items {
+        let mut one = Row::new();
+        one.insert(f.name.clone(), item.clone());
+        validate(
+            base,
+            std::slice::from_ref(&single),
+            &one,
+            prefix,
+            row_label,
+            false,
+            &mut own,
+        )?;
+    }
+    for e in own {
+        if !errors
+            .iter()
+            .any(|x| x.field == e.field && x.message == e.message)
+        {
+            errors.push(e);
+        }
+    }
+    Ok(())
+}
+
+/// The check of one filled field ([`validate`]).
+struct FieldCheck<'a, 'c> {
+    base: Option<&'a ReadCtx<'c>>,
+    f: &'a FieldMeta,
+    values: &'a Row,
+    value: &'a Value,
+    path: &'a str,
+    row_label: Option<&'a str>,
+    /// Whether the required parts of a cost address are checked.
+    required: bool,
+}
+
+impl FieldCheck<'_, '_> {
+    fn bad(&self, what: &str) -> FieldError {
+        FieldError::new(
+            self.path.to_string(),
+            message(self.row_label, format!("Поле «{}»: {what}", self.f.label)),
+        )
+    }
+
+    fn run(&self, errors: &mut Vec<FieldError>) -> Result<()> {
+        match self.f.kind {
+            FieldKind::String | FieldKind::Text => self.text(errors)?,
             FieldKind::Int => {
-                if values.opt_i64(&f.name).is_err() {
-                    errors.push(bad("очікується ціле число").with_code("NOT_INTEGER"));
+                if self.values.opt_i64(&self.f.name).is_err() {
+                    errors.push(self.bad("очікується ціле число").with_code("NOT_INTEGER"));
                 }
             }
             FieldKind::Decimal => {
-                if values.opt_decimal(&f.name).is_err() {
-                    errors.push(bad("некоректне число"));
+                if self.values.opt_decimal(&self.f.name).is_err() {
+                    errors.push(self.bad("некоректне число"));
                 }
             }
             FieldKind::Amount | FieldKind::Qty | FieldKind::Price | FieldKind::Rate => {
-                if let Some(problem) = number_problem(f.kind, v) {
-                    errors.push(bad(&problem));
+                if let Some(problem) = number_problem(self.f.kind, self.value) {
+                    errors.push(self.bad(&problem));
                 }
             }
             FieldKind::Date => {
-                if values.get_date(&f.name).is_err() {
+                if self.values.get_date(&self.f.name).is_err() {
                     errors.push(
-                        bad("некоректна дата (очікується РРРР-ММ-ДД)").with_code("WRONG_DATE"),
+                        self.bad("некоректна дата (очікується РРРР-ММ-ДД)")
+                            .with_code("WRONG_DATE"),
                     );
                 }
             }
             FieldKind::Period => {
-                if values.get_period(&f.name).is_err() {
+                if self.values.get_period(&self.f.name).is_err() {
                     errors.push(
-                        bad("некоректний місяць (очікується РРРР-ММ)").with_code("WRONG_PERIOD"),
+                        self.bad("некоректний місяць (очікується РРРР-ММ)")
+                            .with_code("WRONG_PERIOD"),
                     );
                 }
             }
             FieldKind::Bool => {
-                if !matches!(v, Value::Bool(_)) {
-                    errors.push(bad("очікується так/ні"));
+                if !matches!(self.value, Value::Bool(_)) {
+                    errors.push(self.bad("очікується так/ні"));
                 }
             }
             // The parts are checked when the value is normalized (`engine::typed::composite`).
             FieldKind::Composite => {
-                if !matches!(v, Value::String(_) | Value::Object(_)) {
-                    errors.push(bad("очікується текст або об'єкт частин"));
+                if !matches!(self.value, Value::String(_) | Value::Object(_)) {
+                    errors.push(self.bad("очікується текст або об'єкт частин"));
                 }
             }
             // The block «Аналітика» and «Адреса витрат»: their shape here, the values by the rules
@@ -331,85 +359,121 @@ fn validate(
             FieldKind::Analytics => {
                 if let Err(e) =
                     <crate::analytics::Analytics as crate::typed::FieldValue>::read_value(
-                        &p,
-                        Some(v),
+                        self.path,
+                        Some(self.value),
                     )
                 {
-                    errors.extend(shape_errors(e, &bad));
+                    errors.extend(shape_errors(e, &|what| self.bad(what)));
                 }
             }
             // The parts of «Розподілити рядок» are checked with their target: the metadata of the
             // target checks the place of each part (`analytics::split::errors`).
             FieldKind::AnalyticsSplit => {}
-            FieldKind::CostAddress => {
-                // A shape check only: the account may still be blank (a document rule sets it);
-                // required parts are checked for an address with its account.
-                if let Err(e) = crate::analytics::CostAddress::check_shape(&p, v) {
-                    errors.extend(shape_errors(e, &bad));
-                } else if check_required
-                    && let Some(ctx) = base
-                    && let Ok(Some(address)) =
-                        <crate::analytics::CostAddress as crate::typed::FieldValue>::read_value(
-                            &p,
-                            Some(v),
-                        )
+            FieldKind::CostAddress => self.cost_address(errors)?,
+            FieldKind::Enum => self.option(errors),
+            FieldKind::Ref => self.reference(errors)?,
+            FieldKind::Account => self.account(errors)?,
+        }
+        Ok(())
+    }
+
+    fn text(&self, errors: &mut Vec<FieldError>) -> Result<()> {
+        if !matches!(self.value, Value::String(_) | Value::Number(_)) {
+            errors.push(self.bad("очікується текст"));
+        } else if self.f.semantic == Some(crate::meta::FieldSemantic::Iban)
+            && let Some(problem) =
+                kernel::requisites::iban_problem(&self.values.text_of(&self.f.name, &self.f.label)?)
+        {
+            // The single IBAN policy (ISO 13616): every field with this semantic gets the
+            // same error, with the same text as the API's LIVR rule `iban`.
+            errors.push(
+                self.bad(&problem)
+                    .with_code("WRONG_IBAN")
+                    .with_rule("iban", Value::Null),
+            );
+        }
+        Ok(())
+    }
+
+    fn cost_address(&self, errors: &mut Vec<FieldError>) -> Result<()> {
+        // A shape check only: the account may still be blank (a document rule sets it);
+        // required parts are checked for an address with its account.
+        if let Err(e) = crate::analytics::CostAddress::check_shape(self.path, self.value) {
+            errors.extend(shape_errors(e, &|what| self.bad(what)));
+        } else if self.required
+            && let Some(ctx) = self.base
+            && let Ok(Some(address)) =
+                <crate::analytics::CostAddress as crate::typed::FieldValue>::read_value(
+                    self.path,
+                    Some(self.value),
+                )
+        {
+            required_parts(ctx, self.f, &address, self.path, self.row_label, errors)?;
+        }
+        Ok(())
+    }
+
+    fn option(&self, errors: &mut Vec<FieldError>) {
+        // saturate(reported): a damaged value (no text) is reported as the error of the field below
+        let Ok(s) = self.values.text_of(&self.f.name, &self.f.label) else {
+            errors.push(self.bad("очікується текст"));
+            return;
+        };
+        let ok = self
+            .f
+            .enum_values
+            .as_ref()
+            .is_none_or(|vals| vals.iter().any(|e| e.value == s));
+        if !ok {
+            errors.push(
+                self.bad(&format!("недопустиме значення «{s}»"))
+                    .with_code("NOT_ALLOWED_VALUE")
+                    .with_rule(
+                        "one_of",
+                        Value::from_iter(
+                            self.f
+                                .enum_values
+                                .iter()
+                                .flatten()
+                                .map(|e| Value::String(e.value.clone())),
+                        ),
+                    ),
+            );
+        }
+    }
+
+    fn reference(&self, errors: &mut Vec<FieldError>) -> Result<()> {
+        match self.values.get_id(&self.f.name) {
+            // saturate(reported): a damaged reference is this error of the field (the validation)
+            Err(_) => errors.push(self.bad("некоректне посилання")),
+            Ok(Some(id)) => {
+                if let Some(ctx) = self.base
+                    && !reference_exists(ctx, self.f.ref_type.as_deref(), &id)?
                 {
-                    required_parts(ctx, f, &address, &p, row_label, errors)?;
-                }
-            }
-            FieldKind::Enum => {
-                // saturate(reported): a damaged value (no text) is reported as the error of the field below
-                let Ok(s) = values.text_of(&f.name, &f.label) else {
-                    errors.push(bad("очікується текст"));
-                    continue;
-                };
-                let ok = f
-                    .enum_values
-                    .as_ref()
-                    .is_none_or(|vals| vals.iter().any(|e| e.value == s));
-                if !ok {
                     errors.push(
-                        bad(&format!("недопустиме значення «{s}»"))
-                            .with_code("NOT_ALLOWED_VALUE")
-                            .with_rule(
-                                "one_of",
-                                Value::from_iter(
-                                    f.enum_values
-                                        .iter()
-                                        .flatten()
-                                        .map(|e| Value::String(e.value.clone())),
-                                ),
-                            ),
+                        self.bad("обраний елемент не знайдено")
+                            .with_code("NOT_FOUND"),
                     );
                 }
             }
-            FieldKind::Ref => match values.get_id(&f.name) {
-                // saturate(reported): a damaged reference is this error of the field (the validation)
-                Err(_) => errors.push(bad("некоректне посилання")),
-                Ok(Some(id)) => {
-                    if let Some(ctx) = base
-                        && !reference_exists(ctx, f.ref_type.as_deref(), &id)?
-                    {
-                        errors.push(bad("обраний елемент не знайдено").with_code("NOT_FOUND"));
-                    }
-                }
-                Ok(None) => {}
-            },
-            FieldKind::Account => {
-                // saturate(reported): a damaged value (no text) is reported as the error of the field below
-                let Ok(code) = values.text_of(&f.name, &f.label) else {
-                    errors.push(bad("очікується код рахунку"));
-                    continue;
-                };
-                if let Some(ctx) = base
-                    && ctx.account(code.trim())?.is_none()
-                {
-                    errors.push(bad(&format!("рахунок «{code}» відсутній у плані рахунків")));
-                }
-            }
+            Ok(None) => {}
         }
+        Ok(())
     }
-    Ok(())
+
+    fn account(&self, errors: &mut Vec<FieldError>) -> Result<()> {
+        // saturate(reported): a damaged value (no text) is reported as the error of the field below
+        let Ok(code) = self.values.text_of(&self.f.name, &self.f.label) else {
+            errors.push(self.bad("очікується код рахунку"));
+            return Ok(());
+        };
+        if let Some(ctx) = self.base
+            && ctx.account(code.trim())?.is_none()
+        {
+            errors.push(self.bad(&format!("рахунок «{code}» відсутній у плані рахунків")));
+        }
+        Ok(())
+    }
 }
 
 /// Warnings for fields with check-digit validation ([`FieldMeta::check`]). Values are not changed

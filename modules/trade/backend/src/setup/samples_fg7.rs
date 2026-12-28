@@ -1,16 +1,17 @@
 //! The sample «Коригування надходження» and «Товарно-транспортна накладна» documents for the print
-//! samples (`ledgerd print-samples`), made on demand (`print::samples::on_demand`) when a demo year
-//! has none: a discount of 10 % on the first goods row of the latest receipt of goods in hryvnias,
-//! and a consignment note for the latest sale of goods, carried by the organization's own vehicle.
-//! Every call goes through the RPC methods the clients use; the server runs the builder in a
-//! savepoint it rolls back, so the demo database is never changed.
+//! samples (`ledgerd print-samples`), made on demand
+//! (`module_sdk_ledger::print::samples::on_demand`) when a demo year has none: a discount of 10 %
+//! on the first goods row of the latest receipt of goods in hryvnias, and a consignment note for
+//! the latest sale of goods, carried by the organization's own vehicle. Every call goes through the
+//! RPC methods the clients use; the server runs the builder in a savepoint it rolls back, so the
+//! demo database is never changed.
 
 use std::collections::BTreeMap;
 
-use engine::people::person::Person;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
-use kernel::{Exact, Percent};
+use module_sdk_ledger::kernel::{Exact, Percent};
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 use serde::Serialize;
 
 use crate::documents::codes::{
@@ -21,18 +22,21 @@ use crate::documents::purchase_adjustment::{AdjustmentRow, PurchaseAdjustmentHea
 use crate::documents::purchase_receipt::PurchaseReceiptHeader;
 use crate::documents::transport_note::TransportNoteHeader;
 
-/// The builder (to `print::samples::Samples`, on demand).
-pub(crate) fn sample() -> print::samples::SampleSet {
-    print::samples::on_demand(&[PURCHASE_ADJUSTMENT, TRANSPORT_NOTE], |ctx, org, year| {
-        let mut out = BTreeMap::new();
-        if let Some(id) = adjustment(ctx, org, year)? {
-            out.insert(PURCHASE_ADJUSTMENT, id);
-        }
-        if let Some(id) = transport_note(ctx, org, year)? {
-            out.insert(TRANSPORT_NOTE, id);
-        }
-        Ok(out)
-    })
+/// The builder (to `module_sdk_ledger::print::samples::Samples`, on demand).
+pub(crate) fn sample() -> module_sdk_ledger::print::samples::SampleSet {
+    module_sdk_ledger::print::samples::on_demand(
+        &[PURCHASE_ADJUSTMENT, TRANSPORT_NOTE],
+        |ctx, org, year| {
+            let mut out = BTreeMap::new();
+            if let Some(id) = adjustment(ctx, org, year)? {
+                out.insert(PURCHASE_ADJUSTMENT, id);
+            }
+            if let Some(id) = transport_note(ctx, org, year)? {
+                out.insert(TRANSPORT_NOTE, id);
+            }
+            Ok(out)
+        },
+    )
 }
 
 /// The params of `doc.new` «на підставі».
@@ -119,9 +123,9 @@ fn adjustment(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Option<Id>> 
             return Ok(false);
         };
         let card = ctx.catalog_item(&contract.id())?;
-        Ok(!engine::fx::is_foreign(&engine::fx::currency_of(
-            ctx, &card,
-        )?))
+        Ok(!module_sdk_ledger::fx::is_foreign(
+            &module_sdk_ledger::fx::currency_of(ctx, &card)?,
+        ))
     })?
     else {
         return Ok(None);
@@ -164,15 +168,15 @@ fn transport_note(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Option<I
         return Ok(None);
     };
     // The driver is a fictional person card.
-    let p = engine::accounting::people::person::PersonData::F;
-    let card = engine::typed::Body::new()
+    let p = module_sdk_ledger::people::person::PersonData::F;
+    let card = module_sdk_ledger::typed::Body::new()
         .set(p.last_name, "Петренко".to_string())
         .set(p.first_name, "Іван".to_string())
         .set(p.middle_name, "Іванович".to_string())
         .set(p.rnokpp, "3100000452".to_string());
     let driver: Ref<Person> = Ref::new(
         ctx.create_catalog_item(
-            engine::people::PERSON,
+            module_sdk_ledger::people::PERSON,
             "",
             "Петренко Іван Іванович",
             card.into(),

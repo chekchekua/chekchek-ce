@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
+use module_sdk_ledger::Error;
 use serde::{Deserialize, Serialize};
 
 /// Kind of a form.
@@ -51,7 +52,7 @@ pub enum FormKind {
     Deserialize,
     Hash,
     schemars::JsonSchema,
-    engine::CodeEnum,
+    module_sdk_ledger::CodeEnum,
 )]
 #[schemars(rename = "StatementsFramework")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -75,8 +76,8 @@ pub enum Framework {
 
 impl Framework {
     /// The set of statements chosen in the card of the organization (`reportingFramework`).
-    pub fn of(f: engine::core_catalogs::ReportingFramework) -> Framework {
-        use engine::core_catalogs::ReportingFramework as R;
+    pub fn of(f: module_sdk_ledger::core_catalogs::ReportingFramework) -> Framework {
+        use module_sdk_ledger::core_catalogs::ReportingFramework as R;
         match f {
             R::Micro => Framework::Micro,
             R::Small => Framework::Small,
@@ -218,6 +219,9 @@ pub enum Rule {
         /// Not against these corresponding accounts (79 is always excluded).
         #[serde(default)]
         exclude_corr: Vec<String>,
+        /// Not the movements with these subconto values: another line takes them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_sub: Option<SubFilter>,
     },
     /// Element of operating expenses (section II of 2-м, section III of Ф2).
     #[serde(rename_all = "camelCase")]
@@ -256,7 +260,8 @@ pub struct LineDef {
     pub bracket: bool,
     /// Formula of a `formula` or `result` line: `1001-1002`, `1000+1005+1010`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formula: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub formula: Option<Formula>,
     /// The «інші» components of the formula, which take the rounding difference first («різниця
     /// переноситься на один із рядків-складових, бажано на рядок "інших" доходів або витрат
     /// відповідної формули»): 2190 → 2120, 2180.
@@ -359,7 +364,7 @@ pub struct MapRule {
     Copy,
     PartialEq,
     Eq,
-    engine::CodeEnum,
+    module_sdk_ledger::CodeEnum,
     Serialize,
     Deserialize,
     schemars::JsonSchema,
@@ -397,7 +402,8 @@ pub struct ColumnDef {
     pub label: String,
     /// Formula over the other columns of the same row (`3+4+5+6+7-8-9`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub formula: Option<String>,
+    #[schemars(with = "Option<String>")]
+    pub formula: Option<Formula>,
     #[serde(default)]
     pub bracket: bool,
 }
@@ -489,6 +495,36 @@ pub struct Edition {
 /// One term of a formula: sign and line code.
 pub type Term = (i64, String);
 
+/// The formula of a line or a column. It is parsed when the edition is read, so a file with a wrong
+/// formula is not an edition; the API shows its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Formula {
+    text: String,
+    terms: Vec<Term>,
+}
+
+impl Formula {
+    pub fn terms(&self) -> &[Term] {
+        &self.terms
+    }
+}
+
+impl TryFrom<String> for Formula {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Formula, String> {
+        let terms = parse_formula(&text)?;
+        Ok(Formula { text, terms })
+    }
+}
+
+impl From<Formula> for String {
+    fn from(formula: Formula) -> String {
+        formula.text
+    }
+}
+
 /// Parses a formula: `1001-1002`, `+2000+2120`, `3+4+5-8-9`. Codes are digits and dots.
 pub fn parse_formula(text: &str) -> Result<Vec<Term>, String> {
     let mut out = Vec::new();
@@ -550,17 +586,24 @@ impl Edition {
         self.lines.iter().find(|l| l.code == code)
     }
 
+    /// The normal side of a line that a mapping rule names. An edition without that line is a program
+    /// error (`problems`, checked by the tests).
+    pub fn normal_side(&self, line: &str) -> module_sdk_ledger::Result<Side> {
+        self.line(line).map(|l| l.normal).ok_or_else(|| {
+            Error::internal(format!(
+                "{}: правило веде на невідомий рядок {line}",
+                self.id()
+            ))
+        })
+    }
+
     /// Lines with values in form order.
     pub fn value_lines(&self) -> impl Iterator<Item = &LineDef> {
         self.lines.iter().filter(|l| l.has_value())
     }
 
-    pub fn formula(&self, code: &str) -> Option<Vec<Term>> {
-        self.line(code)
-            .and_then(|l| l.formula.as_deref())
-            // saturate: a formula of the edition parses (the editions are checked by their tests);
-            // none means no formula
-            .and_then(|f| parse_formula(f).ok())
+    pub fn formula(&self, code: &str) -> Option<&[Term]> {
+        self.line(code)?.formula.as_ref().map(Formula::terms)
     }
 
     pub fn table(&self, code: &str) -> Option<&TableDef> {
@@ -642,6 +685,24 @@ impl Edition {
             ));
         }
         let codes = check_lines(&id, &self.lines, "", &mut out);
+        self.check_map(&id, &mut out);
+        for code in self.roots.iter().chain(&self.protected) {
+            if !codes.contains(code.as_str()) {
+                out.push(format!(
+                    "{id}: рядок {code} (корінь або захищений) невідомий"
+                ));
+            }
+        }
+        for c in &self.controls {
+            check_control(&id, c, &codes, &mut out);
+        }
+        for t in &self.tables {
+            check_table(&id, t, &mut out);
+        }
+        out
+    }
+
+    fn check_map(&self, id: &str, out: &mut Vec<String>) {
         for r in &self.map {
             for code in [&r.dr_line, &r.cr_line].into_iter().chain(&r.non_current) {
                 match self.line(code) {
@@ -657,56 +718,48 @@ impl Edition {
                 }
             }
         }
-        for code in self.roots.iter().chain(&self.protected) {
-            if !codes.contains(code.as_str()) {
+    }
+}
+
+fn check_control(id: &str, control: &ControlDef, codes: &BTreeSet<&str>, out: &mut Vec<String>) {
+    let (l, r) = match parse_control(&control.expr) {
+        Ok((l, _, r)) => (l, r),
+        Err(e) => {
+            out.push(format!("{id}: контроль {}: {e}", control.id));
+            return;
+        }
+    };
+    for (_, code) in l.iter().chain(&r) {
+        if !codes.contains(code.as_str()) {
+            out.push(format!(
+                "{id}: контроль {} посилається на невідомий рядок {code}",
+                control.id
+            ));
+        }
+    }
+}
+
+fn check_table(id: &str, t: &TableDef, out: &mut Vec<String>) {
+    let scope = format!(", таблиця {}", t.code);
+    let rows = check_lines(id, &t.rows, &scope, out);
+    let keys: BTreeSet<&str> = t.columns.iter().map(|c| c.key.as_str()).collect();
+    for c in &t.columns {
+        let Some(f) = &c.formula else {
+            continue;
+        };
+        for (_, k) in f.terms() {
+            if !keys.contains(k.as_str()) {
                 out.push(format!(
-                    "{id}: рядок {code} (корінь або захищений) невідомий"
+                    "{id}{scope}: формула графи {} посилається на невідому графу {k}",
+                    c.key
                 ));
             }
         }
-        for c in &self.controls {
-            match parse_control(&c.expr) {
-                Ok((l, _, r)) => {
-                    for (_, code) in l.iter().chain(&r) {
-                        if !codes.contains(code.as_str()) {
-                            out.push(format!(
-                                "{id}: контроль {} посилається на невідомий рядок {code}",
-                                c.id
-                            ));
-                        }
-                    }
-                }
-                Err(e) => out.push(format!("{id}: контроль {}: {e}", c.id)),
-            }
+    }
+    for code in t.roots.iter().chain(&t.protected) {
+        if !rows.contains(code.as_str()) {
+            out.push(format!("{id}{scope}: рядок {code} невідомий"));
         }
-        for t in &self.tables {
-            let scope = format!(", таблиця {}", t.code);
-            let rows = check_lines(&id, &t.rows, &scope, &mut out);
-            let keys: BTreeSet<&str> = t.columns.iter().map(|c| c.key.as_str()).collect();
-            for c in &t.columns {
-                if let Some(f) = &c.formula {
-                    match parse_formula(f) {
-                        Ok(terms) => {
-                            for (_, k) in terms {
-                                if !keys.contains(k.as_str()) {
-                                    out.push(format!(
-                                        "{id}{scope}: формула графи {} посилається на невідому графу {k}",
-                                        c.key
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => out.push(format!("{id}{scope}: графа {}: {e}", c.key)),
-                    }
-                }
-            }
-            for code in t.roots.iter().chain(&t.protected) {
-                if !rows.contains(code.as_str()) {
-                    out.push(format!("{id}{scope}: рядок {code} невідомий"));
-                }
-            }
-        }
-        out
     }
 }
 
@@ -728,37 +781,7 @@ fn check_lines<'a>(
         }
     }
     for l in lines.iter().filter(|l| l.has_value()) {
-        match (&l.kind, &l.formula) {
-            (LineKind::Formula | LineKind::Result, None) => {
-                out.push(format!("{id}{scope}: рядок {} без формули", l.code))
-            }
-            (_, Some(f)) => match parse_formula(f) {
-                Ok(terms) => {
-                    for (_, c) in &terms {
-                        if !codes.contains(c.as_str()) {
-                            out.push(format!(
-                                "{id}{scope}: формула рядка {} посилається на невідомий рядок {c}",
-                                l.code
-                            ));
-                        }
-                    }
-                    for o in l.others.iter().chain(&l.last) {
-                        if !terms.iter().any(|(_, c)| c == o) {
-                            out.push(format!(
-                                "{id}{scope}: рядок {o} (бере різницю округлення) не є складовою формули рядка {}",
-                                l.code
-                            ));
-                        }
-                    }
-                }
-                Err(e) => out.push(format!("{id}{scope}: рядок {}: {e}", l.code)),
-            },
-            (_, None) if !l.others.is_empty() || !l.last.is_empty() => out.push(format!(
-                "{id}{scope}: рядок {} має рядки, що беруть різницю округлення, але не має формули",
-                l.code
-            )),
-            _ => {}
-        }
+        check_formula(id, l, scope, &codes, out);
         if l.kind == LineKind::Result && l.loss.is_none() {
             out.push(format!("{id}{scope}: рядок {} без рядка збитку", l.code));
         }
@@ -772,6 +795,45 @@ fn check_lines<'a>(
         }
     }
     codes
+}
+
+/// The formula of a line: every line that computes has one, and the lines that take the rounding
+/// difference are among its components.
+fn check_formula(
+    id: &str,
+    l: &LineDef,
+    scope: &str,
+    codes: &BTreeSet<&str>,
+    out: &mut Vec<String>,
+) {
+    let Some(f) = &l.formula else {
+        if matches!(l.kind, LineKind::Formula | LineKind::Result) {
+            out.push(format!("{id}{scope}: рядок {} без формули", l.code));
+        } else if !l.others.is_empty() || !l.last.is_empty() {
+            out.push(format!(
+                "{id}{scope}: рядок {} має рядки, що беруть різницю округлення, але не має формули",
+                l.code
+            ));
+        }
+        return;
+    };
+    let terms = f.terms();
+    for (_, c) in terms {
+        if !codes.contains(c.as_str()) {
+            out.push(format!(
+                "{id}{scope}: формула рядка {} посилається на невідомий рядок {c}",
+                l.code
+            ));
+        }
+    }
+    for o in l.others.iter().chain(&l.last) {
+        if !terms.iter().any(|(_, c)| c == o) {
+            out.push(format!(
+                "{id}{scope}: рядок {o} (бере різницю округлення) не є складовою формули рядка {}",
+                l.code
+            ));
+        }
+    }
 }
 
 macro_rules! editions {
@@ -883,7 +945,7 @@ pub fn select(
         .ok_or_else(|| {
             format!(
                 "Для форми № {form} немає видання, чинного на {}",
-                kernel::format_date_ua(period_end)
+                module_sdk_ledger::kernel::format_date_ua(period_end)
             )
         })
 }
@@ -907,7 +969,7 @@ mod tests {
     use super::*;
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     #[test]
@@ -970,6 +1032,23 @@ mod tests {
         assert!(parse_formula("1000+").is_err());
         assert!(parse_formula("").is_err());
         assert!(parse_formula("1000*2").is_err());
+        // An edition with a wrong formula is not read; a right one keeps its text for the API.
+        let line = |formula: &str| {
+            serde_json::from_str::<LineDef>(&format!(
+                r#"{{"code": "1000", "label": "Разом", "kind": "FORMULA", "formula": "{formula}"}}"#
+            ))
+        };
+        assert!(
+            line("1001+")
+                .unwrap_err()
+                .to_string()
+                .contains("закінчується знаком")
+        );
+        let read = line("1001 - 1002").unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap()["formula"],
+            "1001 - 1002"
+        );
         let (l, op, r) = parse_control("1165 >= 1166 + 1167").unwrap();
         assert_eq!(op, Op::Ge);
         assert_eq!(l.len(), 1);

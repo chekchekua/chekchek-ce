@@ -5,15 +5,15 @@
 //! ст. 601), but for the bank the part it settles stays unpaid, and the term and the penalty run on
 //! (the report `trade.fx_settlement_terms`).
 
-use engine::format;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldSet};
+use module_sdk_ledger::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldSet};
 
 use super::F;
 use crate::model::norms::{FX_OFFSET_KEEPS_SUPERVISION, FX_PENALTY_RATE};
 use crate::queries::fx_supervision::{FxKind, open_operations};
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// The warning of the offset, if it settles a debt for an export of goods under the supervision.
 pub(super) fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
@@ -26,7 +26,7 @@ pub(super) fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Not
         return Ok(out);
     };
     if !FX_OFFSET_KEEPS_SUPERVISION.in_force(ctx, doc.date)?
-        || !engine::settlements::accounts::is_nonresident(ctx, &cp.id())?
+        || !module_sdk_ledger::settlements::accounts::is_nonresident(ctx, &cp.id())?
     {
         return Ok(out);
     }
@@ -70,10 +70,11 @@ pub(super) fn warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Not
     out.push(Notice::on(TradeNotice::OffsetKeepsFxSupervision, FieldError::new(
         F.customer_contract.name(),
         format!(
-            "{} — нерезидент, а залік погашає борг за експортом товарів за {}. Зарахування зустрічних вимог не завершує валютного нагляду за граничними строками розрахунків (п. 14-6 Постанови НБУ № 18): для банку {} грн лишаються неоплаченими, граничний строк — {}{rate}",
+            "{} — нерезидент, а залік погашає борг за експортом товарів за {}. Зарахування зустрічних вимог не завершує валютного нагляду за граничними строками розрахунків (п. 14-6 Постанови НБУ № 18): для банку {} {} лишаються неоплаченими, граничний строк — {}{rate}",
             ctx.repr(&cp.id().to_string())?,
             op.title,
             format::amount(settled),
+            if op.currency.is_uah() { "грн" } else { op.currency.as_str() },
             format::date(op.deadline),
         ),
     )));

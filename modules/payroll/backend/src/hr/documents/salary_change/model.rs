@@ -3,19 +3,19 @@
 //! [`SalaryChangeFillParams`] with their codes ([`FillScope`], [`FillMethod`], [`FillRounding`]).
 
 use chrono::NaiveDate;
-use engine::kinds::{Division, Employee};
-use engine::meta::Condition;
-use engine::people::position::Position;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
-use kernel::Exact;
-use kernel::Rounding;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::people::position::Position;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use super::SalaryChange;
 use crate::hr::model::choice::works_on;
 use crate::hr::model::work_rate::WorkRate;
 
-engine::typed_document!(SalaryChange => header = SalaryChangeHeader, tables = SalaryChangeTables, totals = SalaryChangeTotals);
+module_sdk_ledger::typed_document!(SalaryChange => header = SalaryChangeHeader, tables = SalaryChangeTables, totals = SalaryChangeTotals);
 
 /// The header of «Зміна окладів».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -32,7 +32,11 @@ pub struct SalaryChangeHeader {
         hint = "п. 5 Порядку № 1078"
     )]
     pub indexation_raise: bool,
-    #[field(label = "Підстава", hint = "Рішення, колективний договір")]
+    #[field(
+        label = "Підстава",
+        was_comment,
+        hint = "Документ-підстава: рішення, колективний договір. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
     pub basis: Option<String>,
     /// ст. 103, ч. 3 ст. 32 КЗпП; ч. 2 ст. 3 Закону № 2136-IX: the day the employees were told of
     /// the change of the pay for the worse (the norm `hr.working_conditions_notice`).
@@ -116,7 +120,8 @@ pub enum FillRounding {
 }
 
 impl FillRounding {
-    /// The rounding rule (half away from zero), one of the rules of [`kernel::Rounding`].
+    /// The rounding rule (half away from zero), one of the rules of
+    /// [`module_sdk_ledger::kernel::Rounding`].
     pub fn rule(self) -> Rounding {
         match self {
             FillRounding::Kopeck => Rounding::Kopeck,
@@ -159,7 +164,7 @@ pub struct SalaryChangeFillParams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_codes() {

@@ -18,7 +18,7 @@
     {
       text(weight: "bold", val(d.org, "name"))
       linebreak()
-      text(size: small-size, val(d.org, "codeLabel") + " " + val(d.org, "code"))
+      text(size: small-size, capitalized(code-caption(d.org)) + val(d.org, "code"))
       if present(d.orgAddress) { linebreak(); text(size: small-size, d.orgAddress) }
     },
     {

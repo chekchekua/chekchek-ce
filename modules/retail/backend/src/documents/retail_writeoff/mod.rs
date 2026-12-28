@@ -16,7 +16,7 @@
 //! 9), and not to piece or packaged goods (п. 7); it is written off at cost, with the rest charged
 //! to the markup (п. 5). The norm is a percentage of the item group's turnover (a card of the
 //! «Склад» catalog `inventory.natural_loss_norm` with the base «% до товарообороту», read through
-//! the port `engine::ports::NaturalLossNorms` and referred to by the capability
+//! the port `module_sdk_ledger::ports::NaturalLossNorms` and referred to by the capability
 //! `Cap::NaturalLossNorms`); the allowed loss is `round2(turnover × percent / 100)` and never
 //! exceeds the group's actual shortage. The norm is one for the whole count: the group's natural
 //! loss already written off by other posted write-offs of the same count is subtracted from what is
@@ -25,61 +25,70 @@
 //! `retail.writeoff.fillNaturalLoss` fills the calculation and splits the rows at the boundary.
 //!
 //! VAT of a conditional supply (п. 198.5 ПКУ): the flag is a row property ([`CONDITIONAL_FIELD`])
-//! set by the row kind ([`ShortageVat::marks`]). A shortage without culprits is use outside the
+//! derived from the row kind ([`loss_kind::vat_mark`]). A shortage without culprits is use outside the
 //! business activity (пп. «г» п. 198.5, пп. 14.1.36 ПКУ; абз. 10 п. 198.5 by analogy) and is
 //! flagged; a shortage charged to a culpable person is flagged like one without (a provisional
 //! decision); spoilage is not flagged (a warning states the tax service's position, ЗІР 101.04
 //! № 31344); natural loss within the norms never is. The accountant may change the flag on any row
-//! except natural loss. Posting reads the stored flag: Dt 949 Ct 641 = cost × the item's rate, and
+//! except natural loss. Posting reads the stored flag: Dt 947 Ct 641 = the purchase cost of the missing
+//! units bought with VAT ([`super::shortage_vat`]) × the item's rate, and
 //! the event of the consolidated tax invoice of type 13, whose rows are the flagged rows
 //! ([`conditional_rows`]).
+//!
+//! Beer and alcohol that count as sold (ПКУ пп. 14.1.212) bear the retail excise: Dt 949 Ct 641
+//! (`excise.rs`).
 
 /// Print forms of the document.
 pub mod print {
     pub mod retail_writeoff_act;
 }
 
+mod excise;
+pub(super) mod loss_kind;
 mod natural_loss;
 mod posting;
 mod validate;
 
+pub use excise::lacks_excise;
 pub use natural_loss::{NormCalc, apply_natural_loss, natural_loss};
 
 use std::collections::BTreeMap;
 
-use engine::document::Phase;
-use engine::kinds::{Counterparty, Item};
-use engine::links::Executes;
-use engine::meta::PartyRole;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Counterparty, Item};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::meta::PartyRole;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocTables, DocTotals, FieldEnum, FieldId, FieldSet, FromBasis, Kind, Link,
     Ref, Remainder, Taken, TypedRow,
 };
-use kernel::Percent;
 
 use super::common::{GOODS_LABEL, rate_before, scope_of, store_field_name, store_for_recalc};
 use super::fields::{StoreField, inventory_choices, store_item};
-use super::retail_inventory::{InventoryHeader, RetailInventory, count_rows};
+use super::retail_inventory::{InventoryHeader, InventoryTables, RetailInventory, count_rows};
+use super::shortage_vat::{ShortageGoods, reduced_rate_warnings};
 use crate::domain::markup::no_rate_error;
 use crate::model::catalogs::Store;
 use crate::model::policy::{RetailPolicy, ShortageVat};
 use crate::model::scope::Scope;
 use crate::queries::prices::fallback_price;
 use crate::queries::stock::{doc_moment, stock_balances};
-use crate::registers::RetailStockRecord;
+use crate::registers::{RetailExciseRecord, RetailStockRecord};
 use crate::rules::notices::RetailNotice;
-use engine::caps::refs::NaturalLossNorm;
-use engine::notice::Notice;
-use engine::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM;
-use engine::typed::CapRef;
+use module_sdk_ledger::caps::refs::NaturalLossNorm;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::natural_loss::LOSS_NORM_OF_ITEM_PARAM;
+use module_sdk_ledger::typed::CapRef;
+use module_sdk_ledger::vat::compensated::LossRow;
 use natural_loss::fill_calc_table;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Списання товарів у роздробі».
     pub RetailWriteoff = "retail.writeoff"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailWriteoff => header = WriteoffHeader, tables = WriteoffTables, totals = WriteoffTotals
 );
 
@@ -163,6 +172,9 @@ pub struct WriteoffHeader {
     pub inventory: Option<Link<Executes, RetailInventory>>,
     #[field(label = "Причина", default_value(json!(Reason::Shortage.code())))]
     pub reason: Reason,
+    /// The write-off is kept by the rule of the retail excise (`excise::write_mark`).
+    #[field(label = "Роздрібний акциз враховано", read_only, hidden)]
+    pub retail_excise: bool,
 }
 
 /// The table parts: the goods written off and the calculation of the natural loss.
@@ -172,11 +184,14 @@ pub struct WriteoffTables {
     pub goods: Vec<WriteoffLine>,
     #[table(label = NATURAL_LOSS_LABEL)]
     pub natural_loss: Vec<NaturalLossLine>,
+    /// The commission that draws the act up and signs it; on the basis of a count, the count's.
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// The person who covers a shortage: a natural person or an entrepreneur (soft).
 fn culpable_person(f: FieldMeta) -> FieldMeta {
-    let kind = <engine::core_catalogs::CounterpartyData as FieldSet>::F
+    let kind = <module_sdk_ledger::core_catalogs::CounterpartyData as FieldSet>::F
         .kind
         .name();
     f.choice(
@@ -203,14 +218,19 @@ pub struct WriteoffLine {
         default
     )]
     pub sale: Amount,
-    #[field(label = "Вид списання", default_value(json!(LossKind::Unknown.code())))]
+    /// Taken from the reason of the header (`loss_kind::of_reason`).
+    #[field(
+        label = "Вид списання",
+        hint = "Береться з причини в шапці, доки не виберете інший",
+        derived(crate::documents::derived::LOSS_KIND, &["reason"])
+    )]
     pub kind: LossKind,
     /// An additional party of the document: «винна особа», the role of the core
     /// shared by the write-offs of the modules; the field keeps its name.
     #[field(
         label = "Винна особа",
         meta = culpable_person,
-        hint = "Контрагент виду «Фізична особа» — працівник, з якого стягується збиток",
+        hint = "Контрагент виду «Фізична особа»; на працівника створіть таку картку в довіднику «Контрагенти». З цієї особи стягують збиток (Дт 375)",
         party(role = PartyRole::CULPABLE_PERSON, extra)
     )]
     pub culpable_person: Option<Ref<Counterparty>>,
@@ -223,9 +243,17 @@ pub struct WriteoffLine {
     /// The flag for the VAT liabilities of a conditional supply (п. 198.5 ПКУ).
     #[field(
         label = "ПЗ з ПДВ (п. 198.5 ПКУ)",
-        hint = "П. 198.5 ПКУ: ПЗ з ПДВ від собівартості рядка (Дт 949 Кт 641) і зведена ПН типу 13 останнім днем місяця. Нестача без винних і з винною особою — позначка стоїть сама, її можна зняти; псування — без позначки (поставте, якщо дотримуєтеся позиції ДПС); природний убуток у межах норм — без ПЗ"
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
+        hint = "П. 198.5 ПКУ: ПЗ з ПДВ (Дт 947 Кт 641) від вартості придбання товару, купленого з ПДВ; на куплений без ПДВ — не нараховуються; у магазині без обліку за номенклатурою — від собівартості рядка; і зведена ПН типу 13 останнім днем місяця. Нестача без винних і з винною особою — позначка стоїть сама, її можна зняти; псування — без позначки (поставте, якщо дотримуєтеся позиції ДПС); природний убуток у межах норм — без ПЗ",
+        derived(crate::documents::derived::LOSS_VAT_MARK, &["kind"])
     )]
     pub conditional_supply: bool,
+    /// The goods do not count as sold (п. 216.3 ПКУ).
+    #[field(
+        label = "Без акцизу (п. 216.3 ПКУ)",
+        hint = "Пиво й алкоголь, втрачені через аварію, пожежу, повінь чи інші форс-мажорні обставини з документальним підтвердженням: акцизний податок з роздрібного продажу не нараховується. Інші зіпсовані, знищені й відсутні пиво й алкоголь вважаються проданими (пп. 14.1.212 ПКУ)"
+    )]
+    pub no_excise: bool,
     #[field(
         label = "Норма природного убутку",
         choice(
@@ -240,6 +268,9 @@ pub struct WriteoffLine {
     pub markup: Amount,
     #[field(label = "Собівартість", read_only, default)]
     pub cost: Amount,
+    /// The retail excise of beer and alcohol that count as sold.
+    #[field(label = "Акцизний податок", read_only)]
+    pub excise: Option<Amount>,
 }
 
 /// A row of «Розрахунок природного убутку» (`fill`, the form command).
@@ -274,17 +305,13 @@ pub struct WriteoffTotals {
     #[field(no_meta)]
     pub cost: Option<Amount>,
     #[field(no_meta)]
+    pub excise: Option<Amount>,
+    #[field(no_meta)]
     pub total: Option<Amount>,
 }
 
 /// Row field: the flag for the VAT liabilities of a conditional supply (п. 198.5 ПКУ).
 pub const CONDITIONAL_FIELD: FieldId<bool, WriteoffLine> = WriteoffLine::F.conditional_supply;
-
-/// Writes a row's flag as it is stored, including `false`: typed writing of a boolean leaves a
-/// blank key blank, but stored write-off rows keep `false`.
-fn put_mark(row: &mut Row, mark: bool) {
-    row.insert(CONDITIONAL_FIELD.name().to_string(), Value::Bool(mark));
-}
 
 /// A row as it is written off.
 #[derive(Debug, Clone, PartialEq)]
@@ -305,7 +332,7 @@ pub struct OffLine {
 
 /// The rows with sale value, markup and cost at the document's moment.
 pub fn off_lines(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
     policy: &RetailPolicy,
@@ -389,8 +416,8 @@ impl DocumentType for RetailWriteoffType {
             RETAIL_WRITEOFF,
             "Списання товарів у роздробі",
             "Списання товарів у роздробі")
-.total_labels(&[("sale", "У цінах продажу"), ("markup", "Торгова націнка"), ("cost", "Собівартість"), engine::meta::total_labels::TOTAL])
-        .moves(&[engine::vat::VAT_EVENTS, RetailStockRecord::CODE])
+.total_labels(&[("sale", "У цінах продажу"), ("markup", "Торгова націнка"), ("cost", "Собівартість"), ("excise", "Акцизний податок"), module_sdk_ledger::meta::total_labels::TOTAL])
+        .moves(&[module_sdk_ledger::vat::VAT_EVENTS, RetailStockRecord::CODE, RetailExciseRecord::CODE])
         .number_prefix("СПР-")
         .based_on_type::<RetailInventory>()
         // The shortage and the natural loss are written off after the count found them. The error
@@ -404,7 +431,7 @@ impl DocumentType for RetailWriteoffType {
         // checked against the store and is what the accounting reads, not the base.
         .base_side_none("the count only fills the store, the field «Інвентаризація» and the rows; that field is checked against the store and is what the accounting reads")
         // The count only fills the store: it names no deal.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .command(
             DocumentCommand::new(CALC_NATURAL_LOSS, "Розрахувати природний убуток")
                 .hint("Розраховує природний убуток за нормами від товарообороту між інвентаризаціями і ділить нестачу на природний убуток у межах норм і решту")
@@ -414,11 +441,11 @@ impl DocumentType for RetailWriteoffType {
         .tables_of::<WriteoffTables>()
     }
 
-    /// Changing a row's kind refills its conditional supply flag: the next [`DocumentType::fill`]
-    /// sets the kind's flag.
+    /// Changing a row's kind clears its conditional supply flag, also one set by hand: it is derived
+    /// from the new kind.
     fn fields_changed(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -442,8 +469,11 @@ impl DocumentType for RetailWriteoffType {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        fill_marks(ctx, doc)?;
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = WriteoffHeader::read_draft(&doc.header).value;
@@ -461,6 +491,8 @@ impl DocumentType for RetailWriteoffType {
             Err(e) if super::common::is_data_error(&e) => return Ok(()),
             Err(e) => return Err(e),
         };
+        excise::write_mark(ctx, doc, &lines)?;
+        let excises = excise::of_lines(ctx, doc, &lines)?;
         let (mut sale, mut markup, mut cost) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
         let f = WriteoffLine::F;
         let goods = WriteoffTables::F.goods.name();
@@ -471,6 +503,8 @@ impl DocumentType for RetailWriteoffType {
                 }
                 row.write(f.markup, l.markup);
                 row.write(f.cost, l.cost);
+                let of_row = excises.iter().find(|excise| excise.row == l.row);
+                row.write_opt(f.excise, of_row.map(|of_row| of_row.excise));
             }
             sale += l.sale;
             markup += l.markup;
@@ -480,6 +514,9 @@ impl DocumentType for RetailWriteoffType {
         doc.totals.write(t.sale, sale);
         doc.totals.write(t.markup, markup);
         doc.totals.write(t.cost, cost);
+        let excise = excises.iter().map(|of_row| of_row.excise).sum();
+        doc.totals
+            .write_opt(t.excise, (!excises.is_empty()).then_some(excise));
         doc.totals.write(t.total, sale);
         // The natural loss calculation is shown whenever the write-off has a count.
         match natural_loss(ctx, doc, &store, &lines)? {
@@ -493,7 +530,7 @@ impl DocumentType for RetailWriteoffType {
     /// it reads only the document's rows.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -502,7 +539,25 @@ impl DocumentType for RetailWriteoffType {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
+        out.notices(loss_kind::warnings(doc)?);
         out.notices(mark_warnings(ctx, doc)?);
+        Ok(())
+    }
+
+    /// The rates of the purchases are in the documents that brought the goods, so their warning comes
+    /// with the posting.
+    fn check_books(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase == Phase::Commit && out.shows_warnings() && ctx.is_vat_payer(&doc.org, doc.date)? {
+            let lost = lost_rows(ctx, doc)?;
+            let goods = WriteoffTables::F.goods.name();
+            out.notices(reduced_rate_warnings(ctx, doc, &lost, goods)?);
+        }
         Ok(())
     }
 
@@ -512,7 +567,11 @@ impl DocumentType for RetailWriteoffType {
 
     /// The refusal of the rows (the average markup of the store without its sale value): the
     /// form of the stored document warns with it by the verdict of the document.
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         let h = WriteoffHeader::read_draft(&doc.header).strict()?;
         let refusal = match store_for_recalc(ctx, doc, h.store.store)? {
             Some(store) if store.at_sale_prices => {
@@ -521,7 +580,7 @@ impl DocumentType for RetailWriteoffType {
             }
             _ => None,
         };
-        Ok(engine::DocJudgement {
+        Ok(module_sdk_ledger::DocJudgement {
             posting_refusal: refusal,
             ..Default::default()
         })
@@ -533,7 +592,7 @@ impl DocumentType for RetailWriteoffType {
 }
 
 /// Warns about a shortage or spoilage row without the conditional supply flag.
-fn mark_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn mark_warnings(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     if !ctx.is_vat_payer(&doc.org, doc.date)? {
         return Ok(out);
@@ -567,29 +626,6 @@ fn mark_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
     Ok(out)
 }
 
-/// Sets the conditional supply flags that rows do not have yet, by row kind and the policy option
-/// `shortageVat`. Each is set once, so what the accountant sets afterwards stays. Natural loss
-/// within the norms is never flagged; for a non-VAT payer nothing is flagged automatically.
-fn fill_marks(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
-    let goods = WriteoffTables::F.goods.name();
-    if doc.rows(goods).is_empty() {
-        return Ok(());
-    }
-    let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-    // A stored policy always reads (`policy.set` refuses what does not).
-    let option = RetailPolicy::for_org(ctx, &doc.org, doc.date)?.shortage_vat;
-    let f = WriteoffLine::F;
-    for row in doc.rows_mut(goods) {
-        let kind = LossKind::of(row.read(f.kind)?);
-        if kind == LossKind::NaturalLoss {
-            put_mark(row, false);
-        } else if row.blank_at(CONDITIONAL_FIELD) {
-            put_mark(row, payer && kind.marked_by(option));
-        }
-    }
-    Ok(())
-}
-
 /// The warning for a row without the flag: for a shortage, that the accountant removed the flag;
 /// for spoilage, the tax service's position (ЗІР, категорія 101.04, № 31344: liabilities on spoiled
 /// goods too).
@@ -602,27 +638,39 @@ fn unmarked_warning(shortage: bool) -> &'static str {
 }
 
 /// The goods of a write-off's consolidated tax invoice of type 13: its flagged rows other than
-/// natural loss (`engine::vat::conditional::supply_rows`), not every row of the table.
-fn conditional_rows(doc: &Document) -> Result<Vec<Row>> {
+/// natural loss (`module_sdk_ledger::vat::conditional::supply_rows`), not every row of the table.
+/// A row has the units bought with VAT and their purchase cost, which is what it is charged on; the
+/// tax invoice shares the liabilities in proportion to it (графа 10, п. 16 Порядку № 1307), and a row
+/// for each rate it was bought at.
+fn conditional_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Row>> {
+    let lost = lost_rows(ctx, doc)?;
+    Ok(lost.iter().flat_map(LossRow::supply_rows).collect())
+}
+
+/// The rows of a write-off that charge the liabilities.
+fn lost_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<LossRow>> {
+    let header = WriteoffHeader::read_draft(&doc.header).strict()?;
+    let Some(store) = store_for_recalc(ctx, doc, header.store.store)? else {
+        return Ok(Vec::new());
+    };
+    let mut missing = ShortageGoods::new(ctx, doc, &store)?;
     let mut out = Vec::new();
-    for r in doc.rows(WriteoffTables::F.goods.name()) {
-        let d = WriteoffLine::read_draft(r).strict()?;
+    for row in doc.rows(WriteoffTables::F.goods.name()) {
+        let line = WriteoffLine::read_draft(row).strict()?;
+        let item = line.item.filter(|_| store.item_accounting);
+        let qty = row.read_or_default(WriteoffLine::F.qty)?;
+        let cost = row.read_or_default(WriteoffLine::F.cost)?;
+        let bought = missing.take(item, qty, cost)?;
         // saturate: a blank flag is no conditional supply
-        if !d.conditional_supply.unwrap_or(false) || d.kind == Some(LossKind::NaturalLoss) {
+        let marked = line.conditional_supply.unwrap_or(false);
+        if !marked || line.kind == Some(LossKind::NaturalLoss) || !bought.base.is_positive() {
             continue;
         }
-        // A row's base under п. 198.5 is its written-off cost
-        // (`engine::vat::conditional::SupplyRows`): so the consolidated tax invoice row gets
-        // liabilities in proportion to it rather than an equal share (e.g. горілка 139,02, сигарети
-        // 138,49, not 138,75 each).
-        let mut row = r.clone();
-        if let Some(cost) = d.cost.filter(|c| c.is_positive()) {
-            row.insert(
-                "amount".to_string(),
-                engine::typed::FieldValue::write_value(&cost),
-            );
+        // A store that keeps its goods by the sum names no item for the tax invoice.
+        if let Some(item) = item {
+            let parts = missing.by_rate(Some(item), bought)?;
+            out.push(LossRow { item, parts });
         }
-        out.push(row);
     }
     Ok(out)
 }
@@ -635,7 +683,7 @@ impl FromBasis<RetailInventory> for RetailWriteoff {
     fn from_basis(
         basis: &DocDraft<RetailInventory>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // The header of the count is read strictly: its store is the store of the document.
@@ -656,6 +704,9 @@ impl FromBasis<RetailInventory> for RetailWriteoff {
         doc.header.write(StoreField::F.store, store.id);
         doc.header.write(h.inventory, Link::new(basis.doc.id));
         doc.header.write(h.reason, Reason::Shortage);
+        // The commission of the count draws up the act of its shortages.
+        let commission = basis.doc.table(InventoryTables::F.commission)?;
+        doc.set_table(WriteoffTables::F.commission, &commission);
         let f = WriteoffLine::F;
         // Computes what the regrading offsets of the count left.
         let left = taken.rest(|took| {
@@ -695,10 +746,10 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .based_on::<RetailInventory>();
     // The goods of the conditional supply of a write-off (its rows over the norm), for the VAT
     // module.
-    let rows: engine::vat::conditional::SupplyRows = conditional_rows;
-    m.contribute::<engine::vat::conditional::ConditionalSupplyRows>(engine::app::ByDocType::of::<
-        RetailWriteoff,
-    >(rows));
+    let rows: module_sdk_ledger::vat::conditional::SupplyRows = conditional_rows;
+    m.contribute::<module_sdk_ledger::vat::conditional::ConditionalSupplyRows>(
+        module_sdk_ledger::app::ByDocType::of::<RetailWriteoff>(rows),
+    );
 }
 
 /// Registers the print forms of the document.

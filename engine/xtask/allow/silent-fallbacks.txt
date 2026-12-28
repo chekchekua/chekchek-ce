@@ -16,14 +16,3 @@
 # occurs or whose count changed. Rewrite from the tree (keeps the reasons):
 # cargo xtask check-deps --write-allowlists
 # Line: <key> [count]  [# reason]
-engine/crates/engine/src/platform/ledger/accounts.rs 1
-engine/crates/engine/src/platform/ledger/derived.rs 3
-engine/crates/engine/src/platform/ledger/gl.rs 18
-engine/crates/engine/src/platform/ledger/info.rs 5
-engine/crates/engine/src/platform/ledger/journal.rs 3
-engine/crates/engine/src/platform/ledger/negative.rs 2
-engine/crates/engine/src/platform/ledger/norms.rs 4
-engine/crates/engine/src/platform/ledger/saldo.rs 1
-engine/crates/engine/src/platform/ledger/seal.rs 1
-engine/crates/engine/src/platform/ledger/totals.rs 1
-engine/crates/engine/src/platform/ledger/writer/costing.rs 1  # moved from document/mod.rs with the writer of the costing requests: a request without its own moment is at the moment of its recorder (the definition of the moment, not a fallback)

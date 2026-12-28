@@ -1,14 +1,16 @@
 //! Personnel data used by the calculation: employment timeline (hire, transfers, dismissal) and
 //! absences (vacations, sick leaves) from posted HR documents.
 
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::posting::memo;
 use std::collections::BTreeSet;
 
 use chrono::{Days, NaiveDate};
-use engine::info::InfoRecord;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldSet, InfoRecordValue, TypedRow};
-use kernel::OnDate;
+use module_sdk_ledger::info::InfoRecord;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldSet, InfoRecordValue, TypedRow};
 
 use crate::domain::count::Tally;
 use crate::hr::documents::common::PersonFields;
@@ -18,9 +20,11 @@ use crate::hr::model::calendar::{Calendar, days};
 use crate::hr::model::catalogs::employee::{Employee, wage_dims_of};
 use crate::hr::model::work_rate::WorkRate;
 use crate::hr::registers::payroll_hr::{HR_REGISTER, HrTermsRecord, TermsEvent};
-use engine::analytics::{Analytics, CostAddress};
-use engine::kinds::ExpenseItem;
-use engine::typed::Kind as _;
+use crate::hr::registers::record_value;
+use crate::payroll::{SickCause, SickLeaveHeader};
+use module_sdk_ledger::analytics::{Analytics, CostAddress};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::typed::Kind as _;
 
 /// Document type codes of the HR documents.
 pub mod doc_types {
@@ -78,6 +82,23 @@ impl Terms {
             expense_item: emp.expense_item,
             dims: emp.expense_dims.clone(),
         }
+    }
+
+    /// The terms of a transfer over those in force. It changes only the terms it names (КЗпП ст.
+    /// 32): the position, the division, the schedule and the account it leaves blank stay as they
+    /// are in force, not as on the card.
+    fn over(mut self, in_force: &Terms) -> Self {
+        self.position = self.position.or(in_force.position);
+        self.division = self.division.or(in_force.division);
+        self.schedule = self.schedule.or(in_force.schedule);
+        // The address of the wages: the transfer without one keeps the address in force whole (the
+        // account, the item, the types of R).
+        if self.expense_account.is_none() {
+            self.expense_account = in_force.expense_account.clone();
+            self.expense_item = in_force.expense_item;
+            self.dims = in_force.dims.clone();
+        }
+        self
     }
 
     /// Fills what the order leaves blank from the card of `emp`, which is its first version: the
@@ -146,6 +167,20 @@ fn close(open: &mut Option<Segment>, segments: &mut Vec<Segment>, at: NaiveDate)
 }
 
 impl Timeline {
+    /// The timeline of an employment that ends after `last`: the terms of an order of dismissal
+    /// that is not posted yet.
+    pub fn ending_on(mut self, last: NaiveDate) -> Self {
+        self.segments.retain(|s| s.from <= last);
+        for s in &mut self.segments {
+            // An open segment ends on the last working day too.
+            s.to = Some(match s.to {
+                Some(to) => to.min(last),
+                None => last,
+            });
+        }
+        self
+    }
+
     /// Builds the timeline from events (any order).
     pub fn from_events(events: Vec<(NaiveDate, Event)>) -> Self {
         Self::from_sourced_events(events.into_iter().map(|(d, e)| (d, e, None)).collect())
@@ -167,27 +202,10 @@ impl Timeline {
                         source,
                     });
                 }
-                Event::Transfer(mut terms) => {
+                // A transfer of a person who is not employed changes nothing.
+                Event::Transfer(terms) => {
                     if let Some(prev) = &open {
-                        // A transfer changes only the terms it names (КЗпП ст. 32): the position,
-                        // the division, the schedule and the account it leaves blank stay as they
-                        // are in force, not as on the card.
-                        if terms.position.is_none() {
-                            terms.position = prev.terms.position;
-                        }
-                        if terms.division.is_none() {
-                            terms.division = prev.terms.division;
-                        }
-                        if terms.schedule.is_none() {
-                            terms.schedule = prev.terms.schedule;
-                        }
-                        // The address of the wages: the transfer without one keeps the address in
-                        // force whole (the account, the item, the types of R).
-                        if terms.expense_account.is_none() {
-                            terms.expense_account = prev.terms.expense_account.clone();
-                            terms.expense_item = prev.terms.expense_item;
-                            terms.dims = prev.terms.dims.clone();
-                        }
+                        let terms = terms.over(&prev.terms);
                         close(&mut open, &mut segments, date);
                         open = Some(Segment {
                             from: date,
@@ -211,7 +229,11 @@ impl Timeline {
     /// (a hire without an order, [`card_hire_applies`]). It backs the declared rejection of the
     /// payroll «Заповнити»: `false` means there is nobody to calculate; `true` does not promise
     /// rows (everybody may be dismissed before the month).
-    pub fn hired_by(ctx: &dyn engine::BoundedReads, org: &Id, until: NaiveDate) -> Result<bool> {
+    pub fn hired_by(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        until: NaiveDate,
+    ) -> Result<bool> {
         if ctx
             .slice_last(HR_REGISTER, Some(org), until, &[])?
             .is_some()
@@ -227,14 +249,17 @@ impl Timeline {
     /// register and no «Дата прийняття» in the card (cards made by the setup wizard for the salary
     /// debts), sorted by name. It reads each one's card and records by their keys, with no
     /// calculation.
-    pub fn never_hired(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Vec<Employee>> {
+    pub fn never_hired(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+    ) -> Result<Vec<Employee>> {
         let mut out = Vec::new();
         for e in Employee::list(ctx, org)? {
             if !e.employment.is_contractor() && Timeline::load(ctx, org, &e)?.segments.is_empty() {
                 out.push(e);
             }
         }
-        out.sort_by_cached_key(|e| engine::catalog::uk_sort_key(&e.name));
+        out.sort_by_cached_key(|e| module_sdk_ledger::catalog::uk_sort_key(&e.name));
         Ok(out)
     }
 
@@ -243,13 +268,17 @@ impl Timeline {
     /// starts on or before the card's hire date ([`card_hire_applies`]); transfer and dismissal
     /// orders modify it. So an employee taken over with the card, then dismissed and hired again by
     /// orders, keeps the first employment.
-    pub fn load(ctx: &dyn engine::BoundedReads, org: &Id, emp: &Employee) -> Result<Self> {
+    pub fn load(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        emp: &Employee,
+    ) -> Result<Self> {
         Self::load_excluding(ctx, org, emp, None)
     }
 
     /// Like [`load`](Self::load) without the orders recorded by one document.
     pub fn load_excluding(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         emp: &Employee,
         exclude: Option<AnyDocRef>,
@@ -263,7 +292,7 @@ impl Timeline {
     /// [`card_hire_applies`] once the order is posted. Otherwise, with «Дата прийняття» 16.11 in
     /// the card, the order from 16.11 would be rejected with «уже працює з 16.11».
     pub fn load_for_hire(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         emp: &Employee,
         doc: AnyDocRef,
@@ -273,7 +302,7 @@ impl Timeline {
     }
 
     fn load_inner(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         emp: &Employee,
         exclude: Option<AnyDocRef>,
@@ -336,7 +365,9 @@ impl Timeline {
             .segments
             .iter()
             .find(|s| s.from <= d && s.to.is_none_or(|t| d <= t))?;
-        kernel::Timeline::new([(s.from, &s.terms)]).ok()?.into_on(d)
+        module_sdk_ledger::kernel::Timeline::new([(s.from, &s.terms)])
+            .ok()?
+            .into_on(d)
     }
 
     pub fn is_employed_on(&self, d: NaiveDate) -> bool {
@@ -349,7 +380,7 @@ impl Timeline {
             .iter()
             .filter_map(|s| {
                 let a = s.from.max(from);
-                // saturate: an open end (no «по» date) is treated as the date it is compared with
+                // saturate: an employment without an end lasts to the end of the range
                 let b = s.to.map_or(to, |t| t.min(to));
                 (a <= b).then(|| (a, b, s.terms.clone()))
             })
@@ -367,7 +398,7 @@ impl Timeline {
             .iter()
             .filter_map(|s| {
                 let a = s.from.max(from);
-                // saturate: an open end (no «по» date) is treated as the date it is compared with
+                // saturate: an employment without an end lasts to the end of the range
                 let b = s.to.map_or(to, |t| t.min(to));
                 (a <= b).then(|| (a, b, s.terms.clone(), s.source))
             })
@@ -437,7 +468,9 @@ impl Timeline {
     /// Terms of the last segment that starts on or before `d` (also after dismissal).
     pub fn last_terms(&self, d: NaiveDate) -> Option<OnDate<&Terms>> {
         let s = self.segments.iter().rev().find(|s| s.from <= d)?;
-        kernel::Timeline::new([(s.from, &s.terms)]).ok()?.into_on(d)
+        module_sdk_ledger::kernel::Timeline::new([(s.from, &s.terms)])
+            .ok()?
+            .into_on(d)
     }
 }
 
@@ -460,7 +493,7 @@ pub fn card_hire_applies(emp: &Employee, records: &[&InfoRecord]) -> Result<bool
 /// The cost address of the wages a transfer writes to its record of `payroll.hr`,
 /// a key the definition of the register does not describe
 /// (`documents::common::terms_record`).
-#[derive(engine::typed::DocFields, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::DocFields, Debug, Clone, PartialEq)]
 struct RecordAccount {
     #[field(label = "Рахунок витрат зарплати")]
     expense: Option<CostAddress>,
@@ -469,21 +502,13 @@ struct RecordAccount {
 /// The event of a `payroll.hr` record: none for a blank code; an unknown code is an error of the
 /// field.
 pub fn record_event(r: &InfoRecord) -> Result<Option<TermsEvent>> {
-    let Some(v) = r.value.as_object() else {
-        return Ok(None);
-    };
-    v.read(HrTermsRecord::F.event)
+    record_value(r)?.read(HrTermsRecord::F.event)
 }
 
 /// The employment terms of a record of `payroll.hr` (a hire or a transfer).
 pub fn record_terms(r: &InfoRecord) -> Result<Terms> {
     let rec = HrTermsRecord::from_record(r)?;
-    let address = r
-        .value
-        .as_object()
-        .map(|v| v.read(RecordAccount::F.expense))
-        .transpose()?
-        .flatten();
+    let address = record_value(r)?.read(RecordAccount::F.expense)?;
     let item = address
         .as_ref()
         .and_then(|a| a.analytics.get(ExpenseItem::CODE));
@@ -491,8 +516,7 @@ pub fn record_terms(r: &InfoRecord) -> Result<Terms> {
         .as_ref()
         .map_or_else(Analytics::new, |a| wage_dims_of(&a.analytics));
     Ok(Terms {
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
+        // saturate: every order writes the salary; the end of an employment has no pay
         salary: rec.salary.unwrap_or_default(),
         // saturate: with no terms in force, the full rate (1) applies, the rate of a card without
         // its own value
@@ -611,6 +635,8 @@ pub struct Absence {
     pub short_tenure: bool,
     /// Cause of the temporary disability (`SICK_CAUSES`; sick leaves only, empty otherwise).
     pub cause: String,
+    /// The day of the decision on the benefit (sick leaves only).
+    pub assigned: Option<NaiveDate>,
     /// The end is not known (a mobilization without «Дата закінчення»):
     /// `to` is [`OPEN_END`] until a later «Повернення до роботи» of the employee ends it.
     pub open_end: bool,
@@ -638,6 +664,11 @@ impl Absence {
     /// A sick leave (paid by the average of Порядок № 1266).
     pub fn is_sick(&self) -> bool {
         self.kind == AbsenceKind::Sick
+    }
+
+    /// A sick leave of a lighter work: the employee works.
+    pub fn is_at_work(&self) -> bool {
+        self.is_sick() && self.cause == SickCause::LighterWork.code()
     }
 
     /// The period for messages: «з 09.02.2026 по 31.12.2026» / «з 09.02.2026, без дати закінчення».
@@ -683,6 +714,13 @@ const ENDING_TYPES: [&str; 6] = [
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Absences {
     pub list: Vec<Absence>,
+    /// The sick leaves of a lighter work (п. 8 ч. 1 ст. 15 Закону № 1105-XIV): the employee works on
+    /// these days, so they are not among the absences.
+    pub at_work: Vec<Absence>,
+    /// The business trips whose days a worker without a salary worked by the piece-rate orders of
+    /// the trip, whole: their days are not in `list`. Only the absences the pay reads have them
+    /// (`crate::payroll::documents::piece_work::trip::pay_absences`).
+    pub worked_trips: Vec<Absence>,
 }
 
 impl Absences {
@@ -691,14 +729,12 @@ impl Absences {
     /// for the reports and the checks of a posting.
     pub fn load(ctx: &dyn PostingReads, org: &Id, exclude: Option<AnyDocRef>) -> Result<Self> {
         // The absences of every employee, read once per memo pass and shared by the signals of
-        // «Кадри» (`engine::posting::memo`).
+        // «Кадри» (`module_sdk_ledger::posting::memo`).
         #[derive(Hash, PartialEq, Eq)]
         #[repr(transparent)]
         struct AllOf(Id);
         match exclude {
-            None => engine::posting::memo::remember(ctx, AllOf(*org), || {
-                Self::load_inner(ctx, org, None)
-            }),
+            None => memo::remember(ctx, AllOf(*org), || Self::load_inner(ctx, org, None)),
             Some(_) => Self::load_inner(ctx, org, exclude),
         }
     }
@@ -734,10 +770,10 @@ impl Absences {
         from: NaiveDate,
         to: Option<NaiveDate>,
     ) -> Result<Self> {
-        // The signals of «Кадри» share one window (`engine::posting::memo`, as `load`).
+        // The signals of «Кадри» share one window (`module_sdk_ledger::posting::memo`, as `load`).
         #[derive(Hash, PartialEq, Eq)]
         struct Window(Id, NaiveDate, Option<NaiveDate>);
-        engine::posting::memo::remember(ctx, Window(*org, from, to), || {
+        memo::remember(ctx, Window(*org, from, to), || {
             Self::window_inner(ctx, org, from, to)
         })
     }
@@ -749,32 +785,34 @@ impl Absences {
         to: Option<NaiveDate>,
     ) -> Result<Self> {
         use crate::hr::documents::business_trip::{BUSINESS_TRIP, model as trip};
-        let posted =
-            |types: &[&str], cond: Option<engine::typed::KeyFilter>| -> Result<Vec<Document>> {
-                let types: Vec<String> = types
-                    .iter()
-                    .filter(|t| ctx.app().document_meta(t).is_some())
-                    .map(|t| t.to_string())
-                    .collect();
-                if types.is_empty() {
-                    return Ok(Vec::new());
-                }
-                ctx.all_documents(&DocFilter {
-                    org: Some(*org),
-                    types: Some(types),
-                    status: Some(DocStatus::Posted),
-                    include_deleted: Some(false),
-                    ascending: true,
-                    where_: cond.into_iter().collect(),
-                    ..Default::default()
-                })
-            };
+        let posted = |types: &[&str],
+                      cond: Option<module_sdk_ledger::typed::KeyFilter>|
+         -> Result<Vec<Document>> {
+            let types: Vec<String> = types
+                .iter()
+                .filter(|t| ctx.app().document_meta(t).is_some())
+                .map(|t| t.to_string())
+                .collect();
+            if types.is_empty() {
+                return Ok(Vec::new());
+            }
+            ctx.all_documents(&DocFilter {
+                org: Some(*org),
+                types: Some(types),
+                status: Some(DocStatus::Posted),
+                include_deleted: Some(false),
+                ascending: true,
+                where_: cond.into_iter().collect(),
+                ..Default::default()
+            })
+        };
         let end = VacationHeader::K.end_date;
         let ending: Vec<&str> = ENDING_TYPES
             .into_iter()
             .filter(|t| *t != doc_types::MILITARY_CALL_UP)
             .collect();
         let mut docs = posted(&ending, Some(end.at_least(&from)))?;
+
         // Every call-up and return of the organization. A call-up without an end lasts until a
         // return, and a return has no end: «Дата закінчення» is shown for a call-up only but may
         // stay in the body. A return with a stale end before the window is read too, so that the
@@ -789,6 +827,7 @@ impl Absences {
                     .in_table(trip::BusinessTripTables::F.travellers.name()),
             ),
         )?);
+
         // The term of a suspension counts the employee's earlier orders (`suspension::term`).
         let mut suspended: Vec<Id> = Vec::new();
         for d in docs.iter().filter(|d| d.doc_type == doc_types::SUSPENSION) {
@@ -809,6 +848,7 @@ impl Absences {
                 None,
             )?);
         }
+
         // Puts the documents in the order of the books, each one once.
         docs.sort_by_key(|d| (d.date, d.seq, d.id));
         docs.dedup_by_key(|d| d.id);
@@ -822,7 +862,7 @@ impl Absences {
     /// party index, so it is bounded by these employees. It serves the forms of the documents and
     /// the calculations of one employee.
     pub fn load_of(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         employees: &[Id],
         exclude: Option<AnyDocRef>,
@@ -842,15 +882,17 @@ impl Absences {
     /// `only` keeps the absences of these employees only, because a document of another employee
     /// may name one of them in another party field.
     fn of_docs(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         docs: Vec<Document>,
         exclude: Option<AnyDocRef>,
         only: Option<&[Id]>,
     ) -> Result<Self> {
         let mut list = Vec::new();
+
         // «Повернення до роботи» (`hr.military_call_up` with the event RETURN): the first day
         // back of an employee ends the open call-up before it
         let mut returns: Vec<(Id, NaiveDate)> = Vec::new();
+
         // The suspensions end on the day the law gives (`suspension::term`): their terms depend on
         // the employee's other orders.
         let mut suspensions: Vec<(crate::hr::documents::suspension::term::Order, Absence)> =
@@ -891,9 +933,7 @@ impl Absences {
                 .map(|(_, on)| *on)
                 .min()
             {
-                // saturate: calendar arithmetic on a date the program accepts
-                // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-                a.to = back.pred_opt().unwrap_or(back);
+                a.to = dates::prev_day(back);
                 a.open_end = false;
             }
         }
@@ -902,7 +942,19 @@ impl Absences {
         if let Some(only) = only {
             list.retain(|a| only.contains(&a.employee));
         }
-        Ok(Absences { list })
+
+        let (at_work, list) = list.into_iter().partition(Absence::is_at_work);
+        Ok(Absences {
+            list,
+            at_work,
+            worked_trips: Vec::new(),
+        })
+    }
+
+    /// The sick leaves of a lighter work of `employee`.
+    pub fn at_work_of(&self, employee: &Id) -> impl Iterator<Item = &Absence> {
+        let e = *employee;
+        self.at_work.iter().filter(move |a| a.employee == e)
     }
 
     pub fn of(&self, employee: &Id) -> impl Iterator<Item = &Absence> {
@@ -990,8 +1042,7 @@ impl Absences {
 
 /// Vacation kinds and the absence they make; an unknown code counts as a paid vacation.
 pub fn vacation_absence_kind(code: &str) -> AbsenceKind {
-    // saturate: an optional value that was not entered means none (0 / empty), as the form
-    // shows it
+    // saturate: an unknown code counts as a paid vacation, as the doc comment says
     VacationKind::parse(code).map_or(AbsenceKind::PaidVacation, vacation_kind_absence)
 }
 
@@ -1037,7 +1088,7 @@ fn is_return(d: &Document) -> Result<bool> {
 /// order of their starts. An order that suspends nothing (it starts after the limit is used up) is
 /// not an absence.
 fn suspension_absences(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     mut orders: Vec<(crate::hr::documents::suspension::term::Order, Absence)>,
 ) -> Result<Vec<Absence>> {
     if !orders.is_empty() {
@@ -1074,7 +1125,7 @@ fn suspension_absences(
 /// [`AbsenceKind::Mobilization`]; an open end stays with the last span. It runs after the returns
 /// are applied, so a return within the kept span ends it.
 fn split_military_average(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     list: Vec<Absence>,
 ) -> Result<Vec<Absence>> {
     let mut out = Vec::with_capacity(list.len());
@@ -1109,7 +1160,8 @@ pub fn absence_of(d: &Document) -> Result<Option<Absence>> {
         doc_types::VACATION => d
             .header
             .read(VacationHeader::F.vacation_kind)?
-            // saturate: a blank vacation kind means the annual paid one, as the form shows it
+            // The default kind of the document is the annual paid vacation.
+            // saturate: the default kind of the document is the annual paid vacation
             .map_or(AbsenceKind::PaidVacation, vacation_kind_absence),
         doc_types::MATERNITY_LEAVE => AbsenceKind::Maternity,
         doc_types::SUSPENSION => AbsenceKind::Suspension,
@@ -1127,6 +1179,7 @@ pub fn absence_of(d: &Document) -> Result<Option<Absence>> {
         return Ok(None);
     };
     let employee = employee.id();
+
     // ст. 119 ч. 3 КЗпП: the job of a mobilized employee is kept «на строк до його закінчення
     // [особливого періоду] або до дня фактичного звільнення», so the end is not a calendar date.
     let (to, open_end) = match d.header.read(f.end_date)? {
@@ -1134,6 +1187,7 @@ pub fn absence_of(d: &Document) -> Result<Option<Absence>> {
         None if kind == AbsenceKind::Mobilization => (OPEN_END, true),
         None => return Ok(None),
     };
+
     Ok(Some(Absence {
         doc: d.id,
         number: d.number.clone(),
@@ -1152,9 +1206,14 @@ pub fn absence_of(d: &Document) -> Result<Option<Absence>> {
                 "Страховий стаж менше 6 місяців за останні 12 місяців",
             )?,
         cause: if kind == AbsenceKind::Sick {
-            d.header.text_at(crate::payroll::SickLeaveHeader::F.cause)?
+            d.header.text_at(SickLeaveHeader::F.cause)?
         } else {
             String::new()
+        },
+        assigned: if kind == AbsenceKind::Sick {
+            d.header.read(SickLeaveHeader::F.commission_date)?
+        } else {
+            None
         },
         open_end,
     }))
@@ -1164,7 +1223,7 @@ pub fn absence_of(d: &Document) -> Result<Option<Absence>> {
 /// (`newWorkplaceDate`, not later than the hire). The employee's orders are the recorders of his
 /// records in the staff register (`payroll.hr`, by his key), each read by its id.
 pub fn new_workplace_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
@@ -1205,7 +1264,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     fn terms(salary: i64) -> Terms {
@@ -1298,6 +1357,8 @@ mod tests {
     fn absence_day_counts() {
         let e = Id::new();
         let abs = Absences {
+            at_work: Vec::new(),
+            worked_trips: Vec::new(),
             list: vec![
                 Absence {
                     doc: Id::new(),
@@ -1309,6 +1370,7 @@ mod tests {
                     percent: None,
                     short_tenure: false,
                     cause: String::new(),
+                    assigned: None,
                     open_end: false,
                 },
                 Absence {
@@ -1321,17 +1383,20 @@ mod tests {
                     percent: None,
                     short_tenure: false,
                     cause: String::new(),
+                    assigned: None,
                     open_end: false,
                 },
             ],
         };
         let cal = Calendar::martial();
+
         // Sick 5–11 March: Thu 5, Fri 6, Mon 9, Tue 10, Wed 11 → 5 working days; vacation 23–31
         // March: Mon 23 … Fri 27, Mon 30, Tue 31 → 7 working days.
         assert_eq!(
             abs.absent_working_days(&e, d("2026-03-01"), d("2026-03-31"), &cal),
             12
         );
+
         // Order 1266: sick days are excluded (7 calendar days); Order 100 excludes nothing.
         assert_eq!(
             abs.excluded_days_1266(&e, d("2026-03-01"), d("2026-03-31")),

@@ -10,12 +10,12 @@
 //! Everything about the option is here: its declaration and typed reading (one structure,
 //! [`TemplatePolicy`], is both the metadata of the form and what the module reads) and its check.
 
-use engine::app::Policy;
-use engine::notice::Notice;
-use engine::policy::PolicySection;
-use engine::policy_checks::{PolicyCheckRequest, PolicyChecks, PolicyIssues};
-use engine::prelude::*;
-use engine::typed::DocFields;
+use module_sdk_ledger::app::Policy;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::policy_checks::{PolicyCheckRequest, PolicyChecks, PolicyIssues};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DocFields;
 
 use crate::model::MODULE;
 use crate::model::catalogs::TEMPLATE_ITEM;

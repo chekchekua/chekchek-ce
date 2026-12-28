@@ -10,24 +10,26 @@ use chrono::NaiveDate;
 
 use crate::payroll::documents::payroll_accrual::model::AccrualLine;
 use crate::payroll::registers::payroll_settlements::SettlementAccount;
-use engine::acc;
-use engine::notice::Notice;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::notice::Notice;
 
 use crate::payroll::rules::notices::PayrollCardNotice as C;
-use engine::catalog::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::catalog::Phase;
+use module_sdk_ledger::meta::derived::{self, DeriveScope};
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::model::income_feature::IncomeFeature;
-use engine::typed::{
+use module_sdk_ledger::kernel::PayPercent;
+use module_sdk_ledger::typed::{
     Account, CardDraft, CatalogFields, CatalogInvariants, FieldEnum, FieldSet, Ref, TypedRow,
 };
-use kernel::PayPercent;
 
 use crate::hr::digits;
 
 pub const ACCRUAL_KIND: &str = "payroll.accrual_kind";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Вид нарахування» (the marker of the catalog: `Ref<AccrualKindItem>`; [`AccrualKind`] is
     /// the read view of an item).
     pub AccrualKindItem = ACCRUAL_KIND
@@ -55,6 +57,13 @@ pub mod kind_codes {
     pub const NIGHT: &str = "night";
     pub const EVENING: &str = "evening";
     pub const ALLOWANCE: &str = "allowance";
+    /// The extra pay for unfavourable conditions of work (ст. 100 КЗпП): not counted towards the
+    /// minimum wage (ст. 3¹ Закону № 108/95-ВР).
+    pub const WORK_CONDITIONS: &str = "work_conditions";
+    pub const PIECE_WORK: &str = "piece_work";
+    /// The percent of the revenue of a shop next to a salary
+    /// ([`crate::payroll::documents::piece_work`]).
+    pub const SALES_COMMISSION: &str = "sales_commission";
     pub const WEEKEND: &str = "weekend";
     pub const BONUS_QUARTER: &str = "bonus_quarter";
     pub const BONUS_YEAR: &str = "bonus_year";
@@ -75,11 +84,26 @@ pub mod kind_codes {
     /// The pay for the annual break of a gig specialist the contract sets apart from the fee
     /// (ст. 21 Закону № 1667-IX; accrued by the act `payroll.gph_act`).
     pub const GIG_BREAK: &str = "gig_break";
+    /// The pay for the right to use a work (ПКУ пп. 14.1.225; accrued by the act
+    /// `payroll.gph_act` of an author's contract).
+    pub const ROYALTY: &str = "royalty";
+    /// The premium of a voluntary medical insurance the employer paid for an employee (ПКУ
+    /// пп. 164.2.16 «в»; the document `payroll.staff_insurance`).
+    pub const INSURANCE: &str = "insurance";
+    /// The same for a gig specialist (пп. 164.2.16 «г»; accrued by the act `payroll.gph_act`).
+    pub const GIG_INSURANCE: &str = "gig_insurance";
+    /// The same for the performer of a civil-law contract: taxed whole (accrued by the act
+    /// `payroll.gph_act`).
+    pub const CONTRACTOR_INSURANCE: &str = "contractor_insurance";
     /// Compensation for the loss of part of the wages due to delayed payment (Закон № 2050-III,
     /// Порядок № 159).
     pub const DELAY_COMPENSATION: &str = "delay_compensation";
     /// The average for the forced absence (ст. 235 КЗпП).
     pub const FORCED_ABSENCE: &str = "forced_absence";
+    /// Допомога на поховання of an employee at the employer's expense (пп. 165.1.22 «б» ПКУ).
+    pub const BURIAL_AID: &str = "burial_aid";
+    /// A gift to an employee not in money (пп. 165.1.39 ПКУ).
+    pub const GIFT: &str = "gift";
     /// The difference in the earnings for a lower-paid work (ст. 114 КЗпП).
     pub const LOWER_PAID_DIFFERENCE: &str = "lower_paid_difference";
 }
@@ -116,6 +140,45 @@ impl BonusPeriod {
 
 /// Periods a bonus is accrued for ([`BonusPeriod`]).
 pub const BONUS_PERIODS: &[(&str, &str)] = BonusPeriod::OPTIONS;
+
+/// The tax-free limit of a payment by its purpose (`exemptLimit`), besides the annual limit of the
+/// non-targeted aid ([`AccrualKindData::annual_exempt_limit`]).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PurposeLimit {
+    #[value(
+        code = "BURIAL_AID",
+        label = "Допомога на поховання працівника — подвійний граничний дохід для ПСП"
+    )]
+    BurialAid,
+    #[value(
+        code = "MONTHLY_GIFTS",
+        label = "Подарунки за місяць — 25 % мінімальної зарплати"
+    )]
+    MonthlyGifts,
+    #[value(
+        code = "INSURANCE",
+        label = "Страхові платежі за місяць — 30 % нарахованої зарплати"
+    )]
+    Insurance,
+}
+
+/// How a part of the income is freed from PDFO and the military levy (the levy follows PDFO: пп.
+/// 1.7 п. 16¹ підрозд. 10 розд. XX ПКУ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExemptRule {
+    /// Нецільова матеріальна допомога: a total for the tax year of no more than the income limit
+    /// of пп. 169.4.1 (пп. 170.7.3). 4ДФ: 169 within the limit, the kind's code above it.
+    AnnualAid,
+    /// Допомога на поховання by the employer of the deceased (пп. 165.1.22 «б»): the limit is for
+    /// one deceased, so for one row. 4ДФ: the kind's code (146) for the whole amount.
+    BurialAid,
+    /// Подарунки: the total of a month (пп. 165.1.39). 4ДФ: 160 within the limit, the kind's code
+    /// (126, п. 174.6 абз. 2) above it.
+    MonthlyGifts,
+    /// Добровільне медичне страхування: the premiums of a month within a share of the wage (пп.
+    /// 164.2.16 «в», «г»). 4ДФ: the kind's code (125, 204) for the whole amount.
+    Insurance,
+}
 
 /// The row of section I of J0500111 that an income subject to ESV goes to (наказ № 4 у ред. № 243).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -161,7 +224,7 @@ impl SickPercent {
     /// `payroll.sick_pay_scale`). The choice names the band; the law sets the percentage.
     pub fn pay_percent(
         self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         date: NaiveDate,
     ) -> Result<PayPercent> {
         let scale = crate::payroll::model::norms::SICK_PAY_SCALE;
@@ -172,7 +235,7 @@ impl SickPercent {
             return Err(Error::business(format!(
                 "Норма «{}» на {} не має рядка для вибору «{code}»",
                 scale.code(),
-                kernel::format_date_ua(date)
+                module_sdk_ledger::kernel::format_date_ua(date)
             )));
         };
         Ok(band.percent)
@@ -183,12 +246,12 @@ impl SickPercent {
 /// sick leave). For a choice of [`SickPercent`], it is the percentage of its band in the scale in
 /// force on `date` ([`SickPercent::pay_percent`]); any other number is taken as entered.
 pub fn sick_pay_percent_of(
-    ctx: &dyn engine::BoundedReads,
-    chosen: kernel::Exact,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    chosen: module_sdk_ledger::kernel::Exact,
     date: NaiveDate,
-) -> Result<kernel::Exact> {
+) -> Result<module_sdk_ledger::kernel::Exact> {
     match SickPercent::parse(&chosen.decimal().normalize().to_string()) {
-        Some(band) => Ok(kernel::Exact::new(band.pay_percent(ctx, date)?.value())),
+        Some(band) => Ok(Exact::new(band.pay_percent(ctx, date)?.value())),
         None => Ok(chosen),
     }
 }
@@ -306,7 +369,7 @@ impl WageFund {
 /// type; the form proposes one by the method, [`LaborAccount::default_for`]). Інструкція № 291,
 /// рахунок 81 «Витрати на оплату праці», has sub-accounts by the nature of the payment (names
 /// verbatim, `engine/crates/engine/data/chart-291.yaml`); НП(С)БО 16 п. 23. The posting names it on
-/// the entry ([`engine::costs::Class8Element`], `GlEntry::element`).
+/// the entry ([`module_sdk_ledger::costs::Class8Element`], `GlEntry::element`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LaborAccount {
     #[value(code = "811", label = "811 «Виплати за окладами й тарифами»")]
@@ -325,8 +388,8 @@ pub enum LaborAccount {
 
 impl LaborAccount {
     /// The class 8 sub-account of the core the posting names.
-    pub fn element(self) -> engine::costs::Class8Element {
-        use engine::costs::Class8Element as E;
+    pub fn element(self) -> module_sdk_ledger::costs::Class8Element {
+        use module_sdk_ledger::costs::Class8Element as E;
         match self {
             LaborAccount::Salaries => E::Salaries,
             LaborAccount::Bonuses => E::Bonuses,
@@ -358,6 +421,7 @@ impl LaborAccount {
             | Method::Evening
             | Method::Weekend
             | Method::Allowance
+            | Method::PieceWork
             | Method::Gph
             | Method::LowerPaidDifference => LaborAccount::Salaries,
             Method::Vacation | Method::Compensation => LaborAccount::Vacations,
@@ -418,10 +482,11 @@ pub enum Method {
     /// Retroactive recalculation of past periods.
     #[value(code = "RETRO", label = "Перерахунок минулих періодів")]
     Retro,
-    /// Additional benefit from posted advance reports (per diem above the tax-free norm).
+    /// Income given outside the payroll, which withholds the taxes only: the per diem above the
+    /// tax-free norm from posted advance reports, a gift not in money typed in by hand.
     #[value(
         code = "BENEFIT",
-        label = "Добові понад норму з авансових звітів (надміру витрачені кошти на відрядження, пп. 164.2.11 ПКУ)"
+        label = "Дохід, виплачений поза зарплатою: лише податки (добові понад норму з авансових звітів, подарунок не грошима)"
     )]
     Benefit,
     /// Month-end offset of the salary accrued for the first half of the month (negative row of
@@ -479,6 +544,13 @@ pub enum Method {
         label = "Постійна доплата чи надбавка за наказом (ст. 97 КЗпП)"
     )]
     Allowance,
+    /// Piece-rate pay by the orders of the month (ст. 97 КЗпП;
+    /// [`crate::payroll::documents::piece_work`]).
+    #[value(
+        code = "PIECE_WORK",
+        label = "Відрядна оплата за нарядами й показниками (ст. 97 КЗпП)"
+    )]
+    PieceWork,
     /// Entered by the user (bonus, other).
     #[value(code = "MANUAL", label = "Вводиться вручну")]
     Manual,
@@ -645,10 +717,9 @@ pub struct AccrualKind {
     pub psp_income: bool,
     /// Row of section I of J0500111 (`1.1`…`1.5`).
     pub esv_row: String,
-    /// Exempt from PDFO and the military levy within the annual limit (нецільова матеріальна
-    /// допомога, ПКУ пп. 170.7.3: a total for the tax year of no more than the income limit of
-    /// пп. 169.4.1, `payroll.psp_income_limit`). The exempt part goes to 4ДФ under code 169.
-    pub annual_exempt: bool,
+    /// The limit within which the income is exempt from PDFO and the military levy; `None` if it
+    /// is taxed whole.
+    pub exempt: Option<ExemptRule>,
     /// Income of a Дія Сіті resident's specialist that is taxed at the preferential rates (ПДФО 5
     /// %, the minimum ESV): wages from the wage fund (Інструкція № 5) and the gig fee (ПКУ
     /// пп. 170.14¹.1–170.14¹.2; ч. 14¹ ст. 8 Закону № 2464-VI). Sick pay, material aid and other
@@ -687,6 +758,20 @@ impl AccrualKind {
             (false, _) => Receipt::Payroll,
             (true, kind_codes::PER_DIEM_EXCESS) => Receipt::OnApproval,
             (true, _) => Receipt::InKind,
+        }
+    }
+
+    /// The account of the value the ESV is charged on; `None` for the expense account of the
+    /// employee. The account named on the card goes first. The payroll has no entry of the value of
+    /// income in kind: «Безоплатна передача запасів» writes it off to 949. The per diem above the
+    /// norm is on the expense account of the expense report.
+    pub fn cost_account(&self) -> Option<&str> {
+        match self.debit_account.as_deref() {
+            Some(account) if !account.is_empty() => Some(account),
+            _ if self.receipt() == Receipt::InKind => {
+                Some(acc::OTHER_OPERATING_EXPENSE_ITEMS.code())
+            }
+            _ => None,
         }
     }
 
@@ -771,7 +856,12 @@ impl AccrualKind {
             psp_income: d.psp_income.is_none_or(|b| b),
             // saturate: the default choice of the field when it is not set (the default of its declaration)
             esv_row: d.esv_row.unwrap_or(EsvRow::Wages).code().to_string(),
-            annual_exempt: flag(d.annual_exempt_limit),
+            exempt: match d.exempt_limit {
+                Some(PurposeLimit::BurialAid) => Some(ExemptRule::BurialAid),
+                Some(PurposeLimit::MonthlyGifts) => Some(ExemptRule::MonthlyGifts),
+                Some(PurposeLimit::Insurance) => Some(ExemptRule::Insurance),
+                None => flag(d.annual_exempt_limit).then_some(ExemptRule::AnnualAid),
+            },
             diia_preferential: flag(d.diia_preferential),
             military_pay: flag(d.military_pay),
             wage_fund,
@@ -784,7 +874,7 @@ impl AccrualKind {
     }
 }
 
-engine::typed_catalog!(AccrualKindItem => AccrualKindData);
+module_sdk_ledger::typed_catalog!(AccrualKindItem => AccrualKindData);
 
 /// The card of an accrual kind (`accrual_kind.data`).
 #[derive(CatalogFields, Debug, Clone, PartialEq)]
@@ -809,7 +899,8 @@ pub struct AccrualKindData {
         )
     )]
     pub credit_account: Account,
-    /// Required, with no default in the type; the form proposes the one for the method.
+    /// Every stored kind has it: the save gives a blank one the value for the method
+    /// ([`LaborAccount::default_for`]), so the form lets the accountant leave it blank.
     #[field(
         label = "Субрахунок витрат на оплату праці",
         hint = "Рахунок 81 за природою виплати (Інструкція № 291): 811 — оклади, тарифи, доплати; 812 — премії; 813 — компенсаційні виплати; 814 — оплата відпусток; 815 — інший невідпрацьований час (перші 5 днів непрацездатності, простій); 816 — інші. Для схеми «класи 8 і 9»; порожньо — за способом розрахунку"
@@ -817,7 +908,7 @@ pub struct AccrualKindData {
     pub class8_account: LaborAccount,
     #[field(
         label = "Рахунок дебету",
-        hint = "Порожньо — рахунок витрат працівника; 378 — за рахунок ПФУ",
+        hint = "Порожньо — рахунок витрат працівника (дохід не грошима — 949); 378 — за рахунок ПФУ",
         choice(
             ChoiceParam::value("$leaf", json!(true))
                 .message("Рахунок {value} має субрахунки — оберіть субрахунок")
@@ -840,7 +931,11 @@ pub struct AccrualKindData {
         default_value(json!(true))
     )]
     pub avg1266: bool,
-    #[field(label = "Порівнюється з мінімальною зарплатою", default_value(json!(false)))]
+    #[field(
+        label = "Порівнюється з мінімальною зарплатою",
+        derived(MIN_WAGE_COMPARE_RULE, &["method"]),
+        hint = "Надбавки й доплати за наказом — так. Не порівнюються лише доплати за несприятливі умови праці, нічний і надурочний час, роз'їзний характер робіт і премії до святкових і ювілейних дат (ст. 3-1 Закону № 108/95-ВР)"
+    )]
     pub min_wage_compare: bool,
     #[field(
         label = "Лише для оподаткування (дохід уже отримано)",
@@ -910,6 +1005,11 @@ pub struct AccrualKindData {
     )]
     pub annual_exempt_limit: bool,
     #[field(
+        label = "Неоподатковувана межа за призначенням",
+        hint = "ПКУ пп. 165.1.22 «б»: допомога на поховання — на одного померлого, у 4ДФ одна ознака 146; пп. 165.1.39: подарунки не грошима — разом за місяць, у 4ДФ ознака 160, перевищення — ознака виду"
+    )]
+    pub exempt_limit: Option<PurposeLimit>,
+    #[field(
         label = "Дія Сіті: пільгове оподаткування (ПДФО 5 %, мінімальний ЄСВ)",
         default_value(json!(false)),
         hint = "Резидент Дія Сіті: заробітна плата фонду оплати праці (Інструкція № 5) і винагорода за гіг-контрактом — ПДФО 5 % (пп. 170.14¹.2 ПКУ), ЄСВ — мінімальний внесок (ч. 14¹ ст. 8 Закону № 2464-VI); лікарняні, матеріальна допомога — ні"
@@ -951,16 +1051,16 @@ pub struct Kinds {
 }
 
 impl Kinds {
-    pub fn load(ctx: &dyn engine::BoundedReads) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Self> {
         Self::of_items(&Self::items(ctx)?)
     }
 
     /// The cards of all accrual kinds, as [`Kinds::load`] reads them, including deleted kinds:
     /// stored documents still refer to them.
-    pub fn items(ctx: &dyn engine::BoundedReads) -> Result<Vec<CatalogItem>> {
+    pub fn items(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Vec<CatalogItem>> {
         crate::queries::page::catalog_whole(
             ctx,
-            engine::CatalogFilter {
+            module_sdk_ledger::CatalogFilter {
                 catalog_type: ACCRUAL_KIND.into(),
                 include_deleted: true,
                 is_group: Some(false),
@@ -972,7 +1072,7 @@ impl Kinds {
     /// Only the kinds listed in `ids`, each read by its id: a bounded read for the form, which
     /// needs the kinds of one document's rows. Deleted kinds are read too.
     pub fn of_ids<'a>(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         ids: impl IntoIterator<Item = &'a Id>,
     ) -> Result<Self> {
         let mut by_id = HashMap::new();
@@ -1019,14 +1119,12 @@ impl Kinds {
             .ok_or_else(|| Error::business(format!("Вид нарахування {id} не знайдено")))
     }
 
-    /// Seeded kind by code (a kind marked for deletion is not used for new accruals).
+    /// The kind the calculation knows by its code. The mark for deletion hides a kind from the
+    /// choice of the user and does not change what is calculated, so a marked kind is found too (an
+    /// unmarked one of the same code goes first).
     pub fn by_code(&self, code: &str) -> Result<&AccrualKind> {
-        let mut found: Vec<&AccrualKind> = self
-            .by_id
-            .values()
-            .filter(|k| k.code == code && !k.deleted)
-            .collect();
-        found.sort_by_key(|k| k.id.to_string());
+        let mut found: Vec<&AccrualKind> = self.by_id.values().filter(|k| k.code == code).collect();
+        found.sort_by_key(|k| (k.deleted, k.id.to_string()));
         found.into_iter().next().ok_or_else(|| {
             Error::business(format!(
                 "У довіднику «Види нарахувань» немає елемента з кодом «{code}». Відновіть стандартні види нарахувань."
@@ -1043,9 +1141,20 @@ impl Kinds {
     }
 }
 
-/// 4ДФ income code of the tax-free part of нецільова матеріальна допомога (ПКУ пп. 170.7.3;
-/// Довідник ознак доходів).
-pub const EXEMPT_AID_CODE: IncomeFeature = IncomeFeature::EXEMPT_AID;
+/// The rule of «Порівнюється з мінімальною зарплатою» of a card ([`min_wage_compare`]).
+const MIN_WAGE_COMPARE_RULE: &str = "payroll.minWageCompare";
+
+/// A permanent allowance is compared with the minimum wage unless the accountant says otherwise:
+/// ч. 2 ст. 3¹ Закону № 108/95-ВР lists all the payments that are not. The program names no value
+/// for the other methods: a blank mark means «no». A stored card keeps its value, because its
+/// months are calculated with it.
+fn min_wage_compare(s: &DeriveScope<'_>) -> Result<Option<serde_json::Value>> {
+    // Read as text: an unknown method is named by the check of its field, together with the other
+    // errors of the card.
+    let method = s.header.text_at(<AccrualKindData as FieldSet>::F.method)?;
+    Ok((method == Method::Allowance.code())
+        .then(|| json!(s.code != Some(kind_codes::WORK_CONDITIONS))))
+}
 
 /// Catalog type `payroll.accrual_kind`.
 pub struct AccrualKindCatalog;
@@ -1053,7 +1162,7 @@ pub struct AccrualKindCatalog;
 impl CatalogType for AccrualKindCatalog {
     fn meta(&self) -> CatalogTypeMeta {
         let f = <AccrualKindData as FieldSet>::F;
-        CatalogTypeMeta::of(ACCRUAL_KIND, "Вид нарахування", "Види нарахувань")
+        let mut meta = CatalogTypeMeta::of(ACCRUAL_KIND, "Вид нарахування", "Види нарахувань")
             // `salary`, `vacation`…: codes of the program, not shown
             .internal_codes()
             .search_by(&["code", "name"])
@@ -1075,9 +1184,15 @@ impl CatalogType for AccrualKindCatalog {
                     f.esv.name(),
                     f.tax_only.name(),
                     f.natural_coefficient.name(),
+                    f.diia_preferential.name(),
+                ],
+            )
+            .facet(
+                "Пільги і звільнення",
+                &[
                     f.psp_income.name(),
                     f.annual_exempt_limit.name(),
-                    f.diia_preferential.name(),
+                    f.exempt_limit.name(),
                 ],
             )
             .facet(
@@ -1110,7 +1225,15 @@ impl CatalogType for AccrualKindCatalog {
                     f.wage_fund_row.name(),
                     f.unworked_time.name(),
                 ],
-            )
+            );
+        // The save fills a blank sub-account ([`Self::fill`]), and a blank comparison with the
+        // minimum wage means «no», so the form does not ask for them.
+        for m in &mut meta.fields {
+            if m.name == f.class8_account.name() || m.name == f.min_wage_compare.name() {
+                m.required = false;
+            }
+        }
+        meta
     }
 
     /// Gives a card without a sub-account of 81 the default for its method
@@ -1135,7 +1258,7 @@ impl CatalogType for AccrualKindCatalog {
 
     fn check(
         &self,
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         item: &CatalogItem,
         phase: Phase,
         checks: &mut CardChecks,
@@ -1191,10 +1314,11 @@ impl CatalogType for AccrualKindCatalog {
     }
 }
 
-/// The invariants of an accrual kind (`engine::typed::CatalogInvariants`): the settlement account
-/// is 661 or 663, the debit account is a leaf, the report codes consist of digits, the wage fund
-/// row matches its component, and unworked time is only for additional or incentive pay (Інструкція
-/// № 5). The card is read as a draft, so a malformed value reads as blank.
+/// The invariants of an accrual kind (`module_sdk_ledger::typed::CatalogInvariants`): the
+/// settlement account is 661 or 663, the debit account is a leaf, the report codes consist of
+/// digits, the wage fund row matches its component, and unworked time is only for additional or
+/// incentive pay (Інструкція № 5). The card is read as a draft, so a malformed value reads as
+/// blank.
 impl CatalogInvariants for AccrualKindItem {
     type Reading = CardDraft<AccrualKindItem>;
 
@@ -1287,6 +1411,12 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     m.catalog(AccrualKindCatalog)
         .typed::<AccrualKindItem>()
         .invariants();
+    m.derive_rule(
+        MIN_WAGE_COMPARE_RULE,
+        derived::or_undecided(
+            |_ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| min_wage_compare(s),
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -1320,7 +1450,7 @@ mod tests {
             alimony_base: true,
             psp_income: true,
             esv_row: "1.1".into(),
-            annual_exempt: false,
+            exempt: None,
             diia_preferential: false,
             military_pay: false,
             wage_fund: WageFund::Basic,

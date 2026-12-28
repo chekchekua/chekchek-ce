@@ -37,6 +37,24 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Why nothing can be sent with the token `kind`, which GitHub would never see
+    /// ([`GithubConfig::unsendable_token`]), and where to fix it.
+    pub fn unsendable(&self, kind: TokenKind) -> String {
+        let source = match kind {
+            TokenKind::Issues => self.issues,
+            TokenKind::Files => self.files,
+        };
+        let place = match source {
+            TokenSource::User => {
+                "вставте його ще раз у «Налаштування → Повідомлення про проблему»".to_string()
+            }
+            TokenSource::BuiltIn | TokenSource::None => {
+                format!("виправте змінну {} цього сервера", kind.variable())
+            }
+        };
+        format!("«{}» {}: {place}", kind.label(), super::github::UNSENDABLE)
+    }
+
     /// Why a delivery failed: GitHub's message and, if it rejected the user's own token, where to
     /// fix it.
     pub fn explain(&self, e: &ApiError) -> String {

@@ -3,12 +3,11 @@
 //! (п. 198.6 ПКУ). The month that takes this credit reduces it by the returned part (пп. «б»
 //! пп. 192.1.1 ПКУ); the law names no month for it directly (unverified).
 
-use std::collections::VecDeque;
+use module_sdk_ledger::prelude::*;
 
-use engine::prelude::*;
-
-use super::first_event::Step;
-use super::{Books, ReturnCredit, is_decrease, moves_of};
+use super::ReturnCredit;
+use super::months::{Books, excess_credit, is_decrease, moves_of};
+use crate::invoices::queries::first_event::Step;
 
 /// The decrease of a month for the returns and the refunds of the earlier ones.
 pub(super) struct Late<'a> {
@@ -24,13 +23,12 @@ pub(super) struct Late<'a> {
 
 impl<'a> Books<'a> {
     /// What `month` reduces for the returns of the earlier months whose invoice it registers, added
-    /// to what line 15 has `reduced`, the returns of the month included; `excess` — the credit above
-    /// the first event. A month under the former rule reduces nothing.
+    /// to what line 15 has `reduced`, the returns of the month included. A month under the former
+    /// rule reduces nothing.
     pub(super) fn late(
         &self,
         month: Period,
-        excess: Amount,
-        reduced: &mut VecDeque<(Period, Amount)>,
+        reduced: &mut Vec<(Period, Amount)>,
     ) -> Option<Late<'a>> {
         let day = month.last_day();
         let supplies = self.supplies.as_ref()?;
@@ -45,7 +43,8 @@ impl<'a> Books<'a> {
         let before = month.prev().last_day();
         let (late, by) = supplies.late(before, day);
         let done: Amount = reduced.iter().map(|(_, gross)| *gross).sum();
-        let left = excess.max_of(supplies.excess(day, None)) - done;
+        let whole = excess_credit(self.steps, self.registered, day);
+        let left = whole.max_of(supplies.excess(day, None)) - done;
         let gross = late.min_of(left);
 
         let steps: Vec<&Step> = self
@@ -66,9 +65,9 @@ impl<'a> Books<'a> {
             .filter(|(p, _)| *p != month)
             .copied()
             .collect();
-        match reduced.back_mut().filter(|(p, _)| *p == month) {
+        match reduced.last_mut().filter(|(p, _)| *p == month) {
             Some((_, own)) => *own += gross,
-            None => reduced.push_back((month, gross)),
+            None => reduced.push((month, gross)),
         }
         Some(Late {
             base: gross - vat,

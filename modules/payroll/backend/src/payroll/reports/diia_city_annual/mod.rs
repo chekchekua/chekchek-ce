@@ -5,20 +5,22 @@
 //! requirements; the notices give the period's share of qualified income and the deadline
 //! ([`crate::payroll::queries::diia::annual`]). The print form is [`print`].
 
+pub mod notices;
 pub mod print;
 
-use engine::app::{ItemRef, Menu};
-use engine::prelude::*;
-use engine::report::{Params, params_object};
-use engine::typed::{ReportRow, ReportRowValues};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{Params, params_object};
+use module_sdk_ledger::typed::{ReportRow, ReportRowValues};
 
-use crate::domain::text::fmt_amount;
 use crate::payroll::queries::diia::annual::{
-    ComplianceReport, REPORT_KINDS, ReportKind, compliance_report,
+    ComplianceReport, REPORT_KINDS, ReportKind, ReportMonth, compliance_report,
 };
-use crate::payroll::queries::diia::qualified::QualifiedShare;
-use crate::payroll::rules::notices::{PayrollCardNotice, PayrollFormNotice, PayrollReportNotice};
-use engine::notice::Notice;
+use crate::payroll::reports::diia_city_annual::notices::{
+    before_books_notice, months_before_books_notice, share_notice, unmarked_notice,
+};
+use crate::payroll::rules::notices::{PayrollFormNotice, PayrollReportNotice};
+use module_sdk_ledger::notice::Notice;
 
 /// Code of the report.
 pub const ANNUAL_REPORT: &str = "payroll.diia_city_annual";
@@ -29,14 +31,17 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     m.menu(Menu::place(
         ItemRef::report(ANNUAL_REPORT),
         // Shown only to a Дія Сіті resident, as on the forms tab.
-        Placement::new("payroll", "reports", 96)
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        Placement::new("payroll", "reports", 96).visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::DiiaCityResident,
+        )),
     ));
     m.menu(Menu::place(
         ItemRef::report(ANNUAL_REPORT),
         Placement::new("reporting", "regulatory", 25)
             .label("Дія Сіті: звіт про відповідність (Мінцифри)")
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+            .visible(Visibility::flag(
+                module_sdk_ledger::ProfileFlag::DiiaCityResident,
+            )),
     ));
     print::register(m);
 }
@@ -50,7 +55,7 @@ pub struct AnnualRow {
     /// The currency rate, shown like every rate column (`ColumnKind::Rate`: «44,2000» on screen, in
     /// print and XLSX).
     #[column(label = "Курс € НБУ на 1-ше число")]
-    pub eur_rate: Option<kernel::Rate>,
+    pub eur_rate: Option<module_sdk_ledger::kernel::Rate>,
     #[column(label = "1 200 € у гривнях")]
     pub threshold: Option<Amount>,
     #[column(label = "Виплачено винагороди, грн")]
@@ -104,56 +109,6 @@ pub(crate) fn report_of(
     Ok((org, year, compliance_report(ctx, &org, kind, year)?))
 }
 
-/// The notice of the share, for the report and (its text) the print form: the requirement met,
-/// not met, or the share not defined (no total income).
-pub(crate) fn share_notice(s: &QualifiedShare) -> Notice {
-    match (s.share, s.ok) {
-        (Some(share), Some(ok)) => Notice::new(
-            if ok {
-                PayrollReportNotice::DiiaShareMet
-            } else {
-                PayrollReportNotice::DiiaShareNotMet
-            },
-            format!(
-                "Частка кваліфікованого доходу за {}–{}: {} % ({} грн з {} грн загального доходу) — вимогу п. 4 ч. 1 ст. 5 Закону № 1667-IX (не менше {} %) {}",
-                kernel::format_date_ua(s.from),
-                kernel::format_date_ua(s.to),
-                fmt_amount(Amount::new(share.value())),
-                fmt_amount(s.qualified),
-                fmt_amount(s.total),
-                ::print::format::decimal(s.min_share.percent_value(), 0, 4),
-                if ok {
-                    "виконано"
-                } else {
-                    "не виконано"
-                }
-            ),
-        ),
-        _ => Notice::new(
-            PayrollReportNotice::DiiaShareUndefined,
-            format!(
-                "За {}–{} загального доходу (чистий дохід від реалізації, роялті) немає: частку кваліфікованого доходу не визначено",
-                kernel::format_date_ua(s.from),
-                kernel::format_date_ua(s.to)
-            ),
-        ),
-    }
-}
-
-/// The notice about items without a Дія Сіті kind of activity: their income does not count as
-/// qualified (the same question as on the item's card, `payroll.item_diia_activity_missing`).
-pub(crate) fn unmarked_notice(s: &QualifiedShare) -> Option<Notice> {
-    (!s.unmarked.is_empty()).then(|| {
-        Notice::new(
-            PayrollCardNotice::ItemDiiaActivityMissing,
-            format!(
-                "Без ознаки «Дія Сіті: вид діяльності» у номенклатурі: {} — дохід від них вважається не кваліфікованим. Заповніть ознаку в картці номенклатури",
-                s.unmarked.join(", ")
-            ),
-        )
-    })
-}
-
 impl Report for AnnualReport {
     fn meta(&self) -> ReportMeta {
         ReportMeta::of(
@@ -191,60 +146,18 @@ impl Report for AnnualReport {
             title,
             format!(
                 "звітний період {}–{} (ст. 13 Закону № 1667-IX); подати до Мінцифри не пізніше {}",
-                kernel::format_date_ua(r.from),
-                kernel::format_date_ua(r.to),
-                kernel::format_date_ua(r.deadline)
+                module_sdk_ledger::kernel::format_date_ua(r.from),
+                module_sdk_ledger::kernel::format_date_ua(r.to),
+                module_sdk_ledger::kernel::format_date_ua(r.deadline)
             ),
             columns(),
         );
         for m in &r.months {
-            let c = &m.c;
-            let mut row = ReportRow::new(0)
-                .cell(C.period.name(), m.period)
-                .cell(
-                    C.specialists.name(),
-                    c.specialists.hundredths().normalize().to_string(),
-                )
-                .cell(C.specialists_whole.name(), c.headcount.whole_total())
-                .cell(
-                    C.headcount_ok.name(),
-                    if m.headcount_ok { "так" } else { "ні" },
-                )
-                .cell(C.avg_pay_ok.name(), m.avg_mark())
-                .cell(C.state.name(), m.state.label())
-                .amount(C.pay_total.name(), c.pay_total)
-                .amount(C.accrued_total.name(), c.accrued_total);
-            if let Some(rate) = c.rate {
-                row = row.cell(C.eur_rate.name(), rate.rate());
-            }
-            if let Some(t) = c.threshold_uah {
-                row = row.amount(C.threshold.name(), t);
-            }
-            if c.paid_specialists > 0 {
-                row = row
-                    .cell(C.paid_specialists.name(), c.paid_specialists)
-                    .amount(C.avg_paid.name(), c.avg_pay);
-            }
-            if let Some(e) = c.avg_pay_eur {
-                row = row.cell(
-                    C.avg_paid_eur.name(),
-                    e.amount().decimal().normalize().to_string(),
-                );
-            }
-            if c.accrued_specialists > 0 {
-                row = row
-                    .cell(C.accrued_specialists.name(), c.accrued_specialists)
-                    .amount(C.avg_accrued.name(), c.avg_accrued);
-            }
-            if let Some(e) = c.avg_accrued_eur {
-                row = row.cell(
-                    C.avg_accrued_eur.name(),
-                    e.amount().decimal().normalize().to_string(),
-                );
-            }
-            result.rows.push(row);
+            result.rows.push(month_row(m));
         }
         result.notice(share_notice(&r.share));
+        result.notices(before_books_notice(&r.share));
+        result.notices(months_before_books_notice(&r));
         result.notices(unmarked_notice(&r.share));
         // Warns about salary of opening balances paid in a month of the report.
         for m in &r.months {
@@ -260,8 +173,8 @@ impl Report for AnnualReport {
                 // Raises the same question as 4ДФ, under the same code, about opening-balance
                 // salary paid without an accrual.
                 result.notice(Notice::new(PayrollFormNotice::OpeningWagesPaid, format!(
-                    "{month}: виплачено {} грн (до видачі) {} спеціалістам за вступними залишками розрахунків з оплати праці (рахунок 661), без документа нарахування в програмі. Суми до утримання податків програма не знає, тому цих виплат немає в «Виплачено винагороди» і в середній за виплатами за цей місяць (п. 12 ч. 1 ст. 1 Закону № 1667-IX: виплати до утримання податків) — середня за виплатами занижена. Перевірте її за даними попередньої облікової програми й урахуйте ці виплати у звіті до Мінцифри",
-                    kernel::format_amount_ua(m.c.unsourced_paid),
+                    "{month}: виплачено {} грн (до видачі) {} спеціалістам за вступними залишками розрахунків з оплати праці й за гіг-контрактами (рахунки 661, 663), без документа нарахування в програмі. Суми до утримання податків програма не знає, тому цих виплат немає в «Виплачено винагороди» і в середній за виплатами за цей місяць (п. 12 ч. 1 ст. 1 Закону № 1667-IX: виплати до утримання податків) — середня за виплатами занижена. Перевірте її за даними попередньої облікової програми й урахуйте ці виплати у звіті до Мінцифри",
+                    module_sdk_ledger::kernel::format_amount_ua(m.c.unsourced_paid),
                     m.c.unsourced_persons
                 )));
             }
@@ -292,11 +205,65 @@ impl Report for AnnualReport {
             PayrollReportNotice::ReportMethodNote,
             format!(
                 "Звіт подається державною мовою разом з незалежним висновком аудитора (ч. 2, 3 ст. 13 Закону № 1667-IX); висновок аудитора програма не формує. Статус резидента — з {}",
-                kernel::format_date_ua(r.status_date)
+                module_sdk_ledger::kernel::format_date_ua(r.status_date)
             ),
         ));
         Ok(result)
     }
+}
+
+/// The row of a month.
+fn month_row(m: &ReportMonth) -> ReportRow {
+    let c = &m.c;
+    let mut row = ReportRow::new(0)
+        .cell(C.period.name(), m.period)
+        .cell(C.headcount_ok.name(), m.headcount_mark())
+        .cell(C.avg_pay_ok.name(), m.avg_mark())
+        .cell(C.state.name(), m.state.label());
+
+    // The numbers of a month before the books are not zeros but unknown.
+    if !m.before_books {
+        row = row
+            .cell(
+                C.specialists.name(),
+                c.specialists.hundredths().normalize().to_string(),
+            )
+            .cell(C.specialists_whole.name(), c.headcount.whole_total())
+            .amount(C.pay_total.name(), c.pay_total)
+            .amount(C.accrued_total.name(), c.accrued_total);
+    }
+
+    if let Some(rate) = c.rate {
+        row = row.cell(C.eur_rate.name(), rate.rate());
+    }
+    if let Some(t) = c.threshold_uah {
+        row = row.amount(C.threshold.name(), t);
+    }
+
+    if c.paid_specialists > 0 {
+        row = row
+            .cell(C.paid_specialists.name(), c.paid_specialists)
+            .amount(C.avg_paid.name(), c.avg_pay);
+    }
+    if let Some(e) = c.avg_pay_eur {
+        row = row.cell(
+            C.avg_paid_eur.name(),
+            e.amount().decimal().normalize().to_string(),
+        );
+    }
+
+    if c.accrued_specialists > 0 {
+        row = row
+            .cell(C.accrued_specialists.name(), c.accrued_specialists)
+            .amount(C.avg_accrued.name(), c.avg_accrued);
+    }
+    if let Some(e) = c.avg_accrued_eur {
+        row = row.cell(
+            C.avg_accrued_eur.name(),
+            e.amount().decimal().normalize().to_string(),
+        );
+    }
+    row
 }
 
 /// The report's columns (also used for a year without the report).

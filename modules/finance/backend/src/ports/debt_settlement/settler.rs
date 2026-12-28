@@ -1,10 +1,10 @@
 //! One payment under a financial contract: receiving or issuing a loan within its limit, a fee, a
 //! lease payment, placing or returning a deposit, or a repayment with interest. A repayment accrues
-//! interest up to the payment date first, then covers the interest, then the principal (ЦКУ
+//! interest up to the payment date first (less the taxes withheld from an individual), then covers the interest, then the principal (ЦКУ
 //! ст. 534) from 605/606, 611/612 and the contract's account. A settled currency part leaves the
 //! contract's register at its book value, while the money moves at the rate of its date. The core's
-//! `fx_settlement` calculator (`engine::fx::debt`) books the exchange difference (НП(С)БО 21
-//! п. 7–8) from the item's ledger.
+//! `fx_settlement` calculator (`module_sdk_ledger::fx::debt`) books the exchange difference
+//! (НП(С)БО 21 п. 7–8) from the item's ledger.
 //!
 //! Amounts are typed. The payment and each of its parts are a [`CurAmount`] in the contract
 //! currency (the holder currency, checked by the provider). A balance it settles is a [`Carried`]
@@ -14,24 +14,34 @@
 use std::cmp::Ordering;
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::format;
-use engine::kinds::ExpenseItem;
-use engine::ports::{Settlement, SettlementLeg, SettlementRequest};
-use engine::prelude::*;
-use engine::typed::Kind;
-use kernel::{CurAmount, Valued};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Valued};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::ports::{Settlement, SettlementLeg, SettlementRequest};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::acts_on;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::vat::balance_kind::{self, Kind643};
+use module_sdk_ledger::vat::liability;
 
 use super::FinanceOp;
 use crate::domain::book_value::Carried;
+use crate::domain::lessor_income::above_debt;
 use crate::model::accounts::{accrual_accounts, is_long_term_account};
 use crate::model::at::At;
+use crate::model::changed_rules::LEASE_INCOME_ONCE;
 use crate::model::contract::FinContract;
 use crate::model::fin_kind::FinKind;
 use crate::model::items::LOAN_FEES_ITEM;
 use crate::model::policy::FeeRecognition;
 use crate::queries::accrual;
 use crate::queries::balances::{debt, gl_net};
+use crate::queries::interest_tax;
+use crate::queries::lease_vat::LeaseVat;
+use crate::queries::lessor_books::LessorBooks;
 use crate::queries::timeline::Timeline;
 use crate::registers::{DebtPart, debt_movement};
 
@@ -109,114 +119,33 @@ impl Settler<'_> {
             super::natures::LESSOR_REWARD,
         );
         let mut out = Settlement::empty(amount.currency(), natures);
-        let account = c.account();
         match (self.op, c.kind) {
-            (FinanceOp::Loan | FinanceOp::LoanIssue, _) => {
-                // A credit line: the principal outstanding never exceeds the amount of the contract
-                // (the limit); what was repaid may be drawn again.
-                if c.terms.principal.is_positive() {
-                    let p = debt(self.ctx, c, DebtPart::Principal, self.at)?.owed();
-                    let o = debt(self.ctx, c, DebtPart::Overdue, self.at)?.owed();
-                    let owed = p.checked_add(o)?;
-                    let rest = c.terms.principal_cur().checked_sub(owed)?;
-                    if amount.checked_cmp(rest)? == Ordering::Greater {
-                        return Err(Error::field(
-                            AMOUNT,
-                            format!(
-                                "Сума {} перевищує ліміт за договором {}: заборгованість {}, залишок ліміту {}",
-                                format::amount(amount.amount()),
-                                format::amount(c.terms.principal),
-                                format::amount(owed.amount()),
-                                format::amount(rest.amount().max_of(Amount::ZERO))
-                            ),
-                        ));
-                    }
-                }
-                let (code, text) = if self.op == FinanceOp::Loan {
-                    ("borrowings_received", "Отримання кредиту (позики)")
-                } else {
-                    ("loans_given", "Видача позики")
-                };
-                out.legs.push(self.leg(
-                    &account,
-                    amount,
-                    code,
-                    format!("{text} за договором {}", c.title()),
-                )?);
-                out.movements.push(debt_movement(
-                    c,
-                    DebtPart::Principal,
-                    1,
-                    Carried::new(amount, self.uah(amount)?),
-                ));
-                out.principal = amount;
-            }
+            (FinanceOp::Loan | FinanceOp::LoanIssue, _) => self.loan(&mut out)?,
             // With the default `finance.feeRecognition = AMORTIZED` the fee is part of the first
-            // measurement of the liability (НП(С)БО 13 п. 29): Дт 50/60 Кт 311. The closing step
-            // `finance.interest` amortises it at the effective rate (п. 31). The contract's
-            // principal does not change (`curAmount` 0): the register keeps the carrying amount in
-            // hryvnias. A currency loan is not amortised, because its hryvnias are revalued from
-            // the currency amount (П(С)БО 21), so its fee is expensed immediately.
+            // measurement of the liability. A currency loan is not amortised, because its hryvnias
+            // are revalued from the currency amount (П(С)БО 21), so its fee is expensed
+            // immediately, as with `finance.feeRecognition = IMMEDIATE`.
             (FinanceOp::LoanFee, _)
                 if !c.is_foreign()
                     && FeeRecognition::of(&self.ctx.policy(&c.org, self.date())?)?
                         == FeeRecognition::Amortized =>
             {
-                out.legs.push(self.leg(
-                    &account,
-                    amount,
-                    // інші платежі фінансової діяльності (3390) (unverified)
-                    "other_financing_out",
-                    format!(
-                        "Комісія за кредитним договором {} — у первісну оцінку зобов'язання",
-                        c.title()
-                    ),
-                )?);
-                // The nominal owed does not change, the hryvnias carried go down by the fee.
-                out.movements.push(debt_movement(
-                    c,
-                    DebtPart::Principal,
-                    -1,
-                    Carried::new(c.cur(Amount::ZERO), amount.amount()),
-                ));
+                self.fee_in_the_liability(&mut out)?;
             }
-            // `finance.feeRecognition = IMMEDIATE`: the fee is expensed immediately.
-            (FinanceOp::LoanFee, _) => {
-                let item = self
-                    .ctx
-                    .catalog_by_code(ExpenseItem::CODE, LOAN_FEES_ITEM)?
-                    .map(|i| i.id);
-                let fees = acc::OTHER_FINANCIAL_EXPENSES.code();
-                out.legs.push(SettlementLeg {
-                    account: fees.into(),
-                    subs: engine::analytics::resolve::slots_of(
-                        &self.chart,
-                        fees,
-                        &[(ExpenseItem::CODE, item)],
-                    )
-                    .map(Option::unwrap_or_default)
-                    .to_vec(),
-                    money: Valued::at(amount, &self.req.rate)?,
-                    // інші платежі фінансової діяльності (3390) (unverified)
-                    cash_flow: "other_financing_out",
-                    content: format!("Комісія за кредитним договором {}", c.title()),
-                });
-            }
+            (FinanceOp::LoanFee, _) => self.fee_expensed(&mut out)?,
             (FinanceOp::LeasePayment, FinKind::LeaseInOperating) => {
                 out.legs.push(self.leg(
-                    &account,
+                    &c.account(),
                     amount,
                     "supplier_payments",
                     format!("Орендна плата за договором {}", c.title()),
                 )?);
+                if let Some(vat) = LeaseVat::of(self.ctx, c, self.date())? {
+                    out.movements.push(vat.payment(c, amount.amount()));
+                }
             }
             (FinanceOp::LeaseReceipt, FinKind::LeaseOutOperating) => {
-                out.legs.push(self.leg(
-                    &account,
-                    amount,
-                    "operating_lease_receipts",
-                    format!("Орендна плата від орендаря за договором {}", c.title()),
-                )?);
+                self.rent_received(&mut out)?;
             }
             (FinanceOp::DepositPlacement | FinanceOp::DepositReturn, _) => {
                 if c.deposit_account().is_some() {
@@ -226,53 +155,10 @@ impl Settler<'_> {
                     ));
                 }
                 if self.op == FinanceOp::DepositPlacement {
-                    out.legs.push(self.leg(
-                        &account,
-                        amount,
-                        "fin_investments_purchase",
-                        format!("Розміщення депозиту за договором {}", c.title()),
-                    )?);
-                    out.movements.push(debt_movement(
-                        c,
-                        DebtPart::Principal,
-                        1,
-                        Carried::new(amount, self.uah(amount)?),
-                    ));
+                    self.deposit_placed(&mut out)?;
                 } else {
-                    let placed = debt(self.ctx, c, DebtPart::Principal, self.at)?;
-                    if amount.checked_cmp(placed.owed())? == Ordering::Greater {
-                        return Err(Error::field(
-                            AMOUNT,
-                            format!(
-                                "Сума {} перевищує суму депозиту за договором {}",
-                                format::amount(amount.amount()),
-                                format::amount(placed.owed().amount())
-                            ),
-                        ));
-                    }
-                    let book = placed.book_of(amount)?;
-                    out.legs.push(SettlementLeg {
-                        account: account.clone(),
-                        subs: c.subs(&self.chart, &account),
-                        money: Valued::new(amount, book).ok_or_else(|| {
-                            Error::internal(format!(
-                                "депозит у гривні за договором {}: гривні {} не дорівнюють сумі {}",
-                                c.title(),
-                                book,
-                                amount.amount()
-                            ))
-                        })?,
-                        cash_flow: "fin_investments_sale",
-                        content: format!("Повернення депозиту за договором {}", c.title()),
-                    });
-                    out.movements.push(debt_movement(
-                        c,
-                        DebtPart::Principal,
-                        -1,
-                        Carried::new(amount, book),
-                    ));
+                    self.deposit_returned(&mut out)?;
                 }
-                out.principal = amount;
             }
             // The repayments with interest: the loan, a finance lease, a loan issued, the interest
             // of a deposit or a loan issued.
@@ -288,6 +174,270 @@ impl Settler<'_> {
         Ok(out)
     }
 
+    /// Whether an earlier version of the program posted this receipt: it is posted already and its
+    /// entries hold no VAT. The checks read the entries of the version posted before; when the new
+    /// ones are built the former are gone, and a receipt with VAT has been refused by then.
+    fn posted_without_vat(&self) -> Result<bool> {
+        let id = &self.req.doc.id;
+        let posted = self.ctx.document_opt(id)?.is_some_and(|d| d.is_posted());
+        let (chart, entries) = (self.ctx.chart()?, self.ctx.recorder_entries(id)?);
+        let charged = |e: &StoredGlEntry| chart.is_under(&e.entry.cr, acc::TAXES.code());
+        Ok(posted && !entries.iter().any(charged))
+    }
+
+    /// The rent from the tenant: Дт 311 Кт 377. Of a lessor that is a VAT payer it is the first event
+    /// (п. 187.1 «а» ПКУ): Дт 643 Кт 641 and the event of the payment, on the part above the debt of
+    /// the earlier periods, whose liabilities belong to them. A contract with acts keeps the debt of
+    /// the tenant on 361, so its payment is the one from a buyer; one that an earlier version of the
+    /// program posted stays as it was.
+    fn rent_received(&self, out: &mut Settlement) -> Result<()> {
+        let (c, amount, date) = (self.c, self.req.amount, self.date());
+        let books = LessorBooks::of(self.ctx, c)?;
+        let rent = self.leg(
+            &c.account(),
+            amount,
+            "operating_lease_receipts",
+            format!("Орендна плата від орендаря за договором {}", c.title()),
+        )?;
+        if acts_on(self.ctx, &c.org, &LEASE_INCOME_ONCE, date)?
+            && let Some(act) = books.first_act()?
+        {
+            if self.posted_without_vat()? {
+                // The acts charge the VAT, as when the receipt was posted.
+                out.legs.push(rent);
+                return Ok(());
+            }
+            return Err(Error::field(
+                "operation",
+                format!(
+                    "За договором {} проведено акт за оренду ({}): борг орендаря — на рахунку 361. Оберіть вид операції «Оплата від покупця»",
+                    c.title(),
+                    format::date(act.date)
+                ),
+            ));
+        }
+
+        out.legs.push(rent);
+        let Some(vat) = LeaseVat::of(self.ctx, c, date)? else {
+            return Ok(());
+        };
+
+        let moment = self.req.doc.moment();
+        let before: Amount = books
+            .receipts(
+                books.vat_counted_after()?,
+                Some(date),
+                Some(&self.req.doc.id),
+            )?
+            .iter()
+            .filter(|r| r.moment < moment)
+            .map(|r| r.paid)
+            .sum();
+        let new = above_debt(amount.amount(), before, books.brought_forward()?);
+        if !new.is_positive() {
+            return Ok(());
+        }
+
+        let liability = liability::advance(
+            balance_kind::subs(
+                c.counterparty,
+                c.id,
+                &balance_kind::kind_id(self.ctx, Kind643::Advance)?,
+            ),
+            vat.in_money(new),
+            liability::vat_tax_id(self.ctx)?.as_deref(),
+            format!(
+                "Податкові зобов'язання з ПДВ з орендної плати за договором {}",
+                c.title()
+            ),
+        );
+        out.entries.extend(liability);
+        out.movements.push(vat.payment(c, new));
+        Ok(())
+    }
+
+    /// The money of a loan received or issued: Дт 311 Кт 50/60 or Дт 183/377 Кт 311.
+    fn loan(&self, out: &mut Settlement) -> Result<()> {
+        self.check_limit()?;
+        let (code, text) = if self.op == FinanceOp::Loan {
+            ("borrowings_received", "Отримання кредиту (позики)")
+        } else {
+            ("loans_given", "Видача позики")
+        };
+        self.principal_grows(out, code, text)
+    }
+
+    /// The money lent moves to the account of the contract at the rate of its date.
+    fn principal_grows(
+        &self,
+        out: &mut Settlement,
+        cash_flow: &'static str,
+        text: &str,
+    ) -> Result<()> {
+        let (c, amount) = (self.c, self.req.amount);
+        out.legs.push(self.leg(
+            &c.account(),
+            amount,
+            cash_flow,
+            format!("{text} за договором {}", c.title()),
+        )?);
+        out.movements.push(debt_movement(
+            c,
+            DebtPart::Principal,
+            1,
+            Carried::new(amount, self.uah(amount)?),
+        ));
+        out.principal = amount;
+        Ok(())
+    }
+
+    /// A credit line: the principal outstanding never exceeds the amount of the contract (the
+    /// limit); what was repaid may be drawn again.
+    fn check_limit(&self) -> Result<()> {
+        let (c, amount) = (self.c, self.req.amount);
+        if !c.terms.principal.is_positive() {
+            return Ok(());
+        }
+        let not_due = debt(self.ctx, c, DebtPart::Principal, self.at)?.owed();
+        let overdue = debt(self.ctx, c, DebtPart::Overdue, self.at)?.owed();
+        let owed = not_due.checked_add(overdue)?;
+        let rest = c.terms.principal_cur().checked_sub(owed)?;
+        if amount.checked_cmp(rest)? != Ordering::Greater {
+            return Ok(());
+        }
+        Err(Error::field(
+            AMOUNT,
+            format!(
+                "Сума {} перевищує ліміт за договором {}: заборгованість {}, залишок ліміту {}",
+                format::amount(amount.amount()),
+                format::amount(c.terms.principal),
+                format::amount(owed.amount()),
+                format::amount(rest.amount().max_of(Amount::ZERO))
+            ),
+        ))
+    }
+
+    /// The fee in the first measurement of the liability (НП(С)БО 13 п. 29): Дт 50/60 Кт 311. The
+    /// closing step `finance.interest` amortises it at the effective rate (п. 31). The contract's
+    /// principal does not change (`curAmount` 0): the register keeps the carrying amount in
+    /// hryvnias.
+    fn fee_in_the_liability(&self, out: &mut Settlement) -> Result<()> {
+        let (c, amount) = (self.c, self.req.amount);
+        out.legs.push(self.leg(
+            &c.account(),
+            amount,
+            // інші платежі фінансової діяльності (3390) (unverified)
+            "other_financing_out",
+            format!(
+                "Комісія за кредитним договором {} — у первісну оцінку зобов'язання",
+                c.title()
+            ),
+        )?);
+        // The nominal owed does not change, the hryvnias carried go down by the fee.
+        out.movements.push(debt_movement(
+            c,
+            DebtPart::Principal,
+            -1,
+            Carried::new(c.cur(Amount::ZERO), amount.amount()),
+        ));
+        Ok(())
+    }
+
+    /// The fee as an expense of the day: Дт 952 Кт 311.
+    fn fee_expensed(&self, out: &mut Settlement) -> Result<()> {
+        let item = self
+            .ctx
+            .catalog_by_code(ExpenseItem::CODE, LOAN_FEES_ITEM)?
+            .map(|i| i.id);
+        let fees = acc::OTHER_FINANCIAL_EXPENSES.code();
+        let subs = resolve::slots_of(&self.chart, fees, &[(ExpenseItem::CODE, item)]);
+        out.legs.push(SettlementLeg {
+            account: fees.into(),
+            subs: subs.map(Option::unwrap_or_default).to_vec(),
+            money: Valued::at(self.req.amount, &self.req.rate)?,
+            // інші платежі фінансової діяльності (3390) (unverified)
+            cash_flow: "other_financing_out",
+            content: format!("Комісія за кредитним договором {}", self.c.title()),
+        });
+        Ok(())
+    }
+
+    fn deposit_placed(&self, out: &mut Settlement) -> Result<()> {
+        self.principal_grows(out, "fin_investments_purchase", "Розміщення депозиту")
+    }
+
+    /// The return of a deposit, no more than was placed, at its book value.
+    fn deposit_returned(&self, out: &mut Settlement) -> Result<()> {
+        let (c, amount) = (self.c, self.req.amount);
+        let placed = debt(self.ctx, c, DebtPart::Principal, self.at)?;
+        if amount.checked_cmp(placed.owed())? == Ordering::Greater {
+            return Err(Error::field(
+                AMOUNT,
+                format!(
+                    "Сума {} перевищує суму депозиту за договором {}",
+                    format::amount(amount.amount()),
+                    format::amount(placed.owed().amount())
+                ),
+            ));
+        }
+        let book = placed.book_of(amount)?;
+        let money = Valued::new(amount, book).ok_or_else(|| {
+            Error::internal(format!(
+                "депозит у гривні за договором {}: гривні {} не дорівнюють сумі {}",
+                c.title(),
+                book,
+                amount.amount()
+            ))
+        })?;
+        let account = c.account();
+        out.legs.push(SettlementLeg {
+            subs: c.subs(&self.chart, &account),
+            account,
+            money,
+            cash_flow: "fin_investments_sale",
+            content: format!("Повернення депозиту за договором {}", c.title()),
+        });
+        out.movements.push(debt_movement(
+            c,
+            DebtPart::Principal,
+            -1,
+            Carried::new(amount, book),
+        ));
+        out.principal = amount;
+        Ok(())
+    }
+
+    /// The interest due on the date of the payment: accrues it up to that day and withholds the taxes
+    /// of a lender who is an individual.
+    fn interest_due(&self, tl: &Timeline, out: &mut Settlement) -> Result<Carried> {
+        let (c, ctx, date) = (self.c, self.ctx, self.date());
+        let through = accrual::accrue_through(c, date);
+        let pending = accrual::pending(ctx, c, tl, through, self.at)?;
+        let accrued = accrual::post_accruals(
+            ctx,
+            c,
+            &pending,
+            self.req.rate,
+            &mut out.entries,
+            &mut out.movements,
+        )?;
+
+        // The lender who is an individual is due the interest less the taxes withheld from it.
+        let taxes = interest_tax::withhold(
+            ctx,
+            c,
+            accrued,
+            date,
+            self.at,
+            &mut out.entries,
+            &mut out.movements,
+        )?;
+
+        Ok(debt(ctx, c, DebtPart::Interest, self.at)?
+            .checked_add(Carried::new(accrued.cur(), accrued.uah()))?
+            .checked_add(taxes.negated())?)
+    }
+
     /// Repayments with interest: `loan_repayment`, `lease_payment` of a finance lease,
     /// `loan_collection`, `interest_received`.
     fn repayment(&self, out: &mut Settlement) -> Result<()> {
@@ -297,19 +447,7 @@ impl Settler<'_> {
         let amount = self.req.amount;
         let zero = c.cur(Amount::ZERO);
         let tl = Timeline::load(ctx, c, self.at)?;
-        // 1. interest up to the payment date
-        let through = accrual::accrue_through(c, date);
-        let pending = accrual::pending(ctx, c, &tl, through, self.at)?;
-        let accrued = accrual::post_accruals(
-            ctx,
-            c,
-            &pending,
-            self.req.rate,
-            &mut out.entries,
-            &mut out.movements,
-        )?;
-        let due = debt(ctx, c, DebtPart::Interest, self.at)?
-            .checked_add(Carried::new(accrued.cur(), accrued.uah()))?;
+        let due = self.interest_due(&tl, out)?;
         let due_cur = due.owed().max_of(zero)?;
         let interest_only = self.op == FinanceOp::InterestReceived;
         if interest_only && amount.checked_cmp(due.owed())? == Ordering::Greater {
@@ -325,7 +463,8 @@ impl Settler<'_> {
         }
         let interest = amount.min_of(due_cur)?;
         let principal = amount.checked_sub(interest)?;
-        // 2. the principal outstanding by account: 605/606 → 611/612 → the contract account
+
+        // The principal outstanding by account: 605/606 → 611/612 → the contract account
         let not_due = debt(ctx, c, DebtPart::Principal, self.at)?;
         let overdue = debt(ctx, c, DebtPart::Overdue, self.at)?;
         let outstanding = not_due.owed().checked_add(overdue.owed())?;

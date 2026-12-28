@@ -3,14 +3,14 @@
 
 use base64::Engine as _;
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::read::limits;
 use crate::sheet::SheetOverride;
 
 /// The update policy of existing catalog items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, module_sdk_ledger::CodeEnum)]
 pub enum Policy {
     #[default]
     #[value(code = "FILL_EMPTY")]
@@ -26,6 +26,8 @@ pub struct Options {
     pub update: Policy,
     pub create_missing: bool,
     pub replace_balances: bool,
+    /// The file is of the simplified chart of accounts (Наказ Мінфіну № 186).
+    pub simplified_chart: bool,
 }
 
 impl Default for Options {
@@ -34,6 +36,7 @@ impl Default for Options {
             update: Policy::FillEmpty,
             create_missing: true,
             replace_balances: false,
+            simplified_chart: false,
         }
     }
 }
@@ -42,6 +45,9 @@ impl Default for Options {
 #[derive(Debug, Clone)]
 pub struct AccountMapping {
     pub from: String,
+    /// The analytics of the rows it is for, as the account map shows them; `None` means the whole
+    /// account.
+    pub value: Option<String>,
     pub to: Option<String>,
     pub skip: bool,
     /// `{tax: "pdfo"}`
@@ -90,7 +96,7 @@ pub const EMPTY_CONTENT: &str = "data:,";
 #[derive(Debug)]
 pub struct Files<T>(pub T);
 
-impl<T: livr::Schema + engine::usecase::Objects> Validate for Files<T> {
+impl<T: livr::Schema + module_sdk_ledger::usecase::Objects> Validate for Files<T> {
     fn validate(mut data: Value, ctx: &InputCtx<'_>) -> Result<Self> {
         if let Some(files) = data.get_mut("files").and_then(Value::as_array_mut) {
             for f in files {
@@ -108,7 +114,7 @@ impl<T: livr::Schema + engine::usecase::Objects> Validate for Files<T> {
         <T as Validate>::schema()
     }
 
-    fn objects() -> &'static [engine::usecase::ObjectParam] {
+    fn objects() -> &'static [module_sdk_ledger::usecase::ObjectParam] {
         <T as Validate>::objects()
     }
 }
@@ -167,7 +173,7 @@ pub fn decode_files(files: &[(String, String)]) -> Result<Vec<InputFile>> {
 /// The JSON Schema of `sheets[].columns`: a field of the sheet → its column.
 pub struct ColumnMap;
 
-impl engine::usecase::SchemaByMetadata for ColumnMap {
+impl module_sdk_ledger::usecase::SchemaByMetadata for ColumnMap {
     const WHY: &'static str = "ключі — поля аркуша за видом аркуша (migration.analyze)";
 }
 
@@ -201,4 +207,4 @@ pub struct SubcontoMapping {
     pub tax: Option<String>,
 }
 
-impl engine::usecase::ParsedObject for SubcontoMapping {}
+impl module_sdk_ledger::usecase::ParsedObject for SubcontoMapping {}

@@ -21,15 +21,14 @@ pub mod output;
 pub mod overhead;
 pub mod wip;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::prelude::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-/// The JSON of the key or the details of a finding (a plain structure: its `Serialize` does not
-/// fail).
-fn json_of(value: &impl Serialize) -> Value {
-    // saturate: a structure of ids, dates and texts always serializes
-    serde_json::to_value(value).unwrap_or(Value::Null)
+/// The JSON of the key or the details of a finding.
+fn json_of(value: &impl Serialize) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
 }
 
 /// Registers the rules of the module.

@@ -2,10 +2,11 @@
 //! (п. 295.5 ПКУ) and row 9 / `HNACTL` of the declaration.
 //!
 //! The employment periods come from the personnel records through the port
-//! `engine::ports::Staffing` (provider: the payroll module; this module does not depend on the
-//! crate): the hire and dismissal orders (a dismissal ends the employment the day before) and,
-//! without orders, the hire and dismissal dates of the employee card (the base card `employee` of
-//! the core, `engine::people`), which is the only source in an application without payroll.
+//! `module_sdk_ledger::ports::Staffing` (provider: the payroll module; this module does not depend
+//! on the crate): the hire and dismissal orders (a dismissal ends the employment the day before)
+//! and, without orders, the hire and dismissal dates of the employee card (the base card `employee`
+//! of the core, `module_sdk_ledger::people`), which is the only source in an application without
+//! payroll.
 //!
 //! The count of persons in labour relations leaves out employees on maternity leave, on leave to
 //! care for a child and those called up for military service during mobilization (п. 291.4 ПКУ,
@@ -13,13 +14,13 @@
 //! on every single day («одночасно»), which the limits of groups 1–2 need, so the module keeps its
 //! own day-by-day reader.
 
-use engine::accounting::people::EmployeeData;
-use engine::kinds::Employee;
-use engine::people::EMPLOYEE;
-use engine::ports::{AbsenceKind, HrEvent, Staffing};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use kernel::dates;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::people::EMPLOYEE;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::ports::{AbsenceKind, HrEvent, Staffing};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 /// An employee's employment interval (inclusive; `to = None` means it is open).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +58,7 @@ const NOT_COUNTED: &[AbsenceKind] = &[
 /// The periods of `employee` not counted that overlap the days `from..=to` (the port reads the
 /// absences of one employee).
 fn not_counted(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Ref<Employee>,
     (from, to): (Date, Date),
@@ -76,7 +77,7 @@ fn not_counted(
 /// The employment intervals of an organization's employees, with the uncounted periods that overlap
 /// the days `from..=to` (the window the count is for).
 pub fn employments(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -90,7 +91,7 @@ pub fn employments(
         let not_counted = not_counted(ctx, org, Ref::new(emp.id), (from, to))?;
         let mut events: Vec<(Date, u8)> = Vec::new(); // 0 dismissal, 1 hire
         if let Some(staffing) = ctx.port::<dyn Staffing>() {
-            for (date, event) in staffing.hr_events(ctx, org, engine::typed::Ref::new(emp.id))? {
+            for (date, event) in staffing.hr_events(ctx, org, Ref::new(emp.id))? {
                 events.push((
                     date,
                     match event {
@@ -107,7 +108,7 @@ pub fn employments(
             if !events.iter().any(|(_, e)| *e == 0)
                 && let Some(d) = emp.data.read(EmployeeData::F.dismissal_date)?
             {
-                events.push((kernel::dates::next_day(d), 0));
+                events.push((dates::next_day(d), 0));
             }
         }
         events.sort();

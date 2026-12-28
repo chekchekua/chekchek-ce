@@ -340,10 +340,16 @@ fn on_trace(event: TraceEvent<'_>) {
             // A statement's counters only grow while it runs; a reset statement (a negative
             // difference) is profiled as zero steps: this is a diagnostic, not a number of the
             // books.
-            let steps = u64::try_from(stmt.get_status(StatementStatus::VmStep) - steps0)
-                .unwrap_or_default();
-            let scans = u64::try_from(stmt.get_status(StatementStatus::FullscanStep) - scans0)
-                .unwrap_or_default();
+            let steps = u64::try_from(
+                stmt.get_status(StatementStatus::VmStep)
+                    .wrapping_sub(steps0),
+            )
+            .unwrap_or_default();
+            let scans = u64::try_from(
+                stmt.get_status(StatementStatus::FullscanStep)
+                    .wrapping_sub(scans0),
+            )
+            .unwrap_or_default();
             THREAD.with(|t| {
                 if let Some(frame) = t.borrow_mut().stack.last_mut() {
                     frame.sql += took;
@@ -442,9 +448,11 @@ fn counter(conn: &mut Connection, counting: Counting) -> rusqlite::Result<Counte
                 TraceEvent::Profile(stmt, _) => {
                     if let Some(steps0) = c.running.remove(&stmt_key(&stmt)) {
                         // A reset statement (a negative difference) did no steps.
-                        let steps =
-                            u64::try_from(stmt.get_status(StatementStatus::VmStep) - steps0)
-                                .unwrap_or_default();
+                        let steps = u64::try_from(
+                            stmt.get_status(StatementStatus::VmStep)
+                                .wrapping_sub(steps0),
+                        )
+                        .unwrap_or_default();
                         c.counted.statements += 1;
                         if let Some(texts) = &mut c.texts {
                             texts.push(stmt.sql().to_string());

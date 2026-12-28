@@ -4,13 +4,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/models/catalog_codes.dart';
 import '../../core/models/models.dart';
 import '../../core/session.dart';
 import '../../core/ui/actions/app_action.dart';
 import '../../core/validation/validation_errors.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'catalog_item_page/counterparty_contracts_panel.dart';
-import 'catalog_item_page/party_documents_panel.dart';
+import 'cost_object_terms_panel/cost_object_terms_panel.dart';
+import '../../core/ui/catalog_panels/party_documents_panel.dart';
 import '../../core/ui/column_policy.dart';
 
 /// What an extension of a catalog card sees of the card
@@ -77,13 +79,26 @@ class CatalogExtension {
     this.wrap,
     this.afterSave,
     this.sideMin,
+    this.sideTitleOnly,
+    this.foldedWhenEmpty = const {},
   });
+
+  /// The table parts few items of the type fill (the composition of a goods
+  /// set on an item card): while the card has only such tables and none has a
+  /// row, it shows their tabs without the grid, so the fields and the panel
+  /// keep the height (Ins, → or a click on a tab opens them).
+  final Set<String> foldedWhenEmpty;
 
   /// The minimum height of the [side] panel under the fields when it needs less
   /// than a panel with tabs and controls (`DsForm.panelInSight`), such as a
   /// panel with a title and a few rows (`DsForm.statusPanelInSight`); `null`
   /// means the same as for a panel with tabs and controls.
   final double? sideMin;
+
+  /// Whether the [side] panel has nothing but its title line for this item now
+  /// (no records yet): it then takes the height of that line, and the fields
+  /// have the rest.
+  final bool Function(CatalogFormContext ctx)? sideTitleOnly;
 
   /// The card's right panel; `null` if there is none for this item. A type has
   /// only one: two extensions with a side panel for the same type, or a side
@@ -106,18 +121,26 @@ class CatalogExtension {
 
 /// A tab of a catalog card's right panel ([CatalogExtension.tabs]).
 class CatalogSideTab {
-  const CatalogSideTab(this.label, this.child, {this.key});
+  const CatalogSideTab(
+    this.label,
+    this.child, {
+    this.key,
+    this.afterEntries = false,
+  });
 
   final String label;
   final Widget child;
 
   /// The key of the tab (`counterparty-tab-contracts`).
   final Key? key;
+
+  /// The tab follows «Проводки», so the card still opens on the entries.
+  final bool afterEntries;
 }
 
 /// What the core and every module add to the card of one catalog type, merged
 /// ([CatalogExtensions.merge]) in order: the core's extensions first, then the
-/// modules' in the order of `lib/modules.dart` (`catalogExtensionsOf`,
+/// modules' in the order of `edition/client/lib/modules.dart` (`catalogExtensionsOf`,
 /// `catalog_slots.dart`).
 final class CatalogExtensions {
   /// The extensions in [all], in their order. Two of them with a side panel are
@@ -158,6 +181,16 @@ final class CatalogExtensions {
   /// [CatalogExtension.sideMin] of the addition with the side panel.
   double? get sideMin => _all.where((e) => e.side != null).firstOrNull?.sideMin;
 
+  /// [CatalogExtension.sideTitleOnly] of the addition with the side panel.
+  bool sideTitleOnly(CatalogFormContext ctx) =>
+      _all.where((e) => e.side != null).firstOrNull?.sideTitleOnly?.call(ctx) ??
+      false;
+
+  /// [CatalogExtension.foldedWhenEmpty] of every extension.
+  Set<String> get foldedWhenEmpty => {
+    for (final e in _all) ...e.foldedWhenEmpty,
+  };
+
   /// The right panel tabs of every extension, one after another.
   List<CatalogSideTab> tabs(CatalogFormContext ctx) => [
     for (final e in _all) ...?e.tabs?.call(ctx),
@@ -185,13 +218,6 @@ final class CatalogExtensions {
   }
 }
 
-/// The catalog of currencies.
-const currencyCatalog = 'currency';
-
-/// The catalog of fixed assets (of the core; `assets` and `localtax` add
-/// to its card).
-const fixedAssetCatalog = 'fixed_asset';
-
 /// What the core adds to the cards of its own catalogs, by catalog type
 /// code; the modules add theirs through `catalogCard`.
 final coreCatalogExtensions = <String, CatalogExtension>{
@@ -199,6 +225,25 @@ final coreCatalogExtensions = <String, CatalogExtension>{
   // a save refreshes the list of organizations.
   organizationCatalog: CatalogExtension(
     afterSave: (ctx) => ctx.ref.invalidate(organizationsProvider),
+    // «Система оподаткування» and «Платник ПДВ» of the card come from the
+    // documents «Податковий статус»: the way to them.
+    actions: (ctx) => [
+      if (ctx.item.id != null)
+        AppAction(
+          id: 'tax-status',
+          label: 'Податковий статус',
+          icon: Icons.account_balance_outlined,
+          hint:
+              'Документи, якими змінюють систему оподаткування, групу, '
+              'ставку й реєстрацію платником ПДВ',
+          run: () async {
+            unawaited(
+              ctx.context.push(AppRoutes.documentJournal(type: 'tax_status')),
+            );
+            return null;
+          },
+        ),
+    ],
   ),
   // The counterparty's «Договори» and «Документи», like the navigation panel of
   // its card in BAS (every document it is a party to, with its role).
@@ -221,6 +266,26 @@ final coreCatalogExtensions = <String, CatalogExtension>{
           dealFallback: true,
         ),
       ),
+    ],
+  ),
+  // The price, the revenue recognition method and the expected costs of a cost
+  // object act from their dates, so they are records, not fields of the card.
+  // An object of a type that may not be a cost object has none: the server hides
+  // its mode of the closing too.
+  analyticObjectCatalog: CatalogExtension(
+    tabs: (ctx) => [
+      if (ctx.org case final org?
+          when !ctx.item.fieldStates['closingMode'].isHidden)
+        CatalogSideTab(
+          'Ціна й дохід',
+          key: const Key('cost-object-tab-terms'),
+          afterEntries: true,
+          CostObjectTermsPanel(
+            key: ValueKey('terms:${ctx.item.id}'),
+            org: org,
+            object: ctx.item.id!,
+          ),
+        ),
     ],
   ),
   // An accountant coming from BAS looks for rates in the currency card; they

@@ -20,9 +20,12 @@
 //! before the start («Якщо підприємство працювало до …»).
 
 use chrono::{Datelike, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
-use regforms::{FillRequest, TaxPeriodKind};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::{FillRequest, TaxPeriodKind};
+use module_sdk_ledger::year_frame::PreStartPart;
+use module_sdk_ledger::year_frame::YearFrame;
 
 use crate::model::edition::FormKind;
 use crate::rules::notices::StatementsNotice;
@@ -36,19 +39,19 @@ pub(crate) fn warning(
     kinds: &[FormKind],
 ) -> Result<Option<Notice>> {
     let to = req.period.last_day();
-    let Some(start) = engine::closing::accounting_start(ctx, &req.org)? else {
+    let Some(start) = module_sdk_ledger::closing::accounting_start(ctx, &req.org)? else {
         return Ok(None);
     };
-    let year_start = kernel::dates::first_day_of_year(to);
+    let year_start = dates::first_day_of_year(to);
     if start <= year_start || start > to {
         return Ok(None);
     }
     // The turnovers «до початку обліку» make the income statement and the result of form № 4 whole,
     // and the cash flows make form № 3 of the direct method whole.
-    let frame = engine::year_frame::YearFrame::of_date(ctx, &req.org, to)?;
+    let frame = YearFrame::of_date(ctx, &req.org, to)?;
     let pre = frame.pre_start(ctx)?;
-    let turnovers = pre.has(&engine::year_frame::PreStartPart::Turnovers);
-    let cash_flows = pre.has(&engine::year_frame::PreStartPart::CashFlows);
+    let turnovers = pre.has(&PreStartPart::Turnovers);
+    let cash_flows = pre.has(&PreStartPart::CashFlows);
     let kinds: Vec<FormKind> = kinds
         .iter()
         .copied()
@@ -95,14 +98,17 @@ fn text(
         TaxPeriodKind::NineMonths => format!("9 місяців {year} року"),
         TaxPeriodKind::HalfYear => format!("I півріччя {year} року"),
         TaxPeriodKind::Quarter => format!("I квартал {year} року"),
-        TaxPeriodKind::Month => format!("{year} рік до {}", kernel::format_date_ua(to)),
+        TaxPeriodKind::Month => format!(
+            "{year} рік до {}",
+            module_sdk_ledger::kernel::format_date_ua(to)
+        ),
     };
-    let year_start = kernel::dates::first_day_of_year(to);
+    let year_start = dates::first_day_of_year(to);
     let direct = has(&[FormKind::CashFlow]);
     let indirect = has(&[FormKind::CashFlowIndirect]);
     let (start_text, from) = (
-        kernel::format_date_ua(start),
-        kernel::format_date_ua(year_start),
+        module_sdk_ledger::kernel::format_date_ua(start),
+        module_sdk_ledger::kernel::format_date_ua(year_start),
     );
     // What the document «Обороти до початку обліку» would make whole.
     let what = match (income, direct) {
@@ -131,8 +137,8 @@ fn text(
     }
     Some(format!(
         "Облік у програмі ведеться з {start}: {subject} за {period} {verb} лише {start}–{end}, а звітний період фінансової звітності — календарний рік (ч. 1 ст. 13 Закону № 996-XIV). {advice}",
-        start = kernel::format_date_ua(start),
-        end = kernel::format_date_ua(to),
+        start = module_sdk_ledger::kernel::format_date_ua(start),
+        end = module_sdk_ledger::kernel::format_date_ua(to),
     ))
 }
 

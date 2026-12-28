@@ -26,16 +26,19 @@
 //! paragraph): the registration writes its entry Dt 641 Ct 643 dated with the registration date
 //! (see [`crate::invoices::documents::decrease_entry`]).
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::domain::rules::DeadlineRules;
-use engine::core_catalogs::CounterpartyData;
-use engine::kinds::Counterparty;
-use engine::notice::{Notice, Notices};
-use engine::typed::{AnyDocRef, Kind, TypedRow};
+use crate::invoices::documents::tax_adjustment::earlier_of_redundant;
+use module_sdk_ledger::core_catalogs::CounterpartyData;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::typed::{AnyDocRef, Kind, TypedRow};
 
 use crate::invoices::documents::rows::{InvoiceRow, InvoiceTotals, ROWS};
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
@@ -44,7 +47,7 @@ use crate::invoices::documents::{self as docs, TAX_ADJUSTMENT, TAX_INVOICE};
 use crate::invoices::registers::erpn::data_table;
 use crate::invoices::registers::erpn::penalty::{late_notice, late_penalty};
 use crate::invoices::registers::erpn::{self, ErpnStatus, Submission, Submitted};
-use crate::model::codes::{AdjustmentKind, Consolidated};
+use crate::model::codes::Consolidated;
 use crate::model::rates::{money, ua_date};
 use crate::model::reasons::ReasonType;
 use crate::rules::VatRunNotice;
@@ -52,7 +55,7 @@ use crate::sea;
 
 /// What was done with a document in the ЄРПН: the action of a receipt
 /// (`pri_vat_erpn_log_entries.action`, `vat.erpnReceipt.list`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum ErpnAction {
     /// Sent for registration (`vat.erpn.submit`).
     #[value(code = "SUBMIT")]
@@ -124,7 +127,7 @@ pub(super) fn adjusted_id(doc: &Document) -> Result<Option<Id>> {
 }
 
 /// The recipient of an issued tax invoice or adjustment (one name in both headers).
-fn counterparty_of(doc: &Document) -> Result<Option<Id>> {
+pub(super) fn counterparty_of(doc: &Document) -> Result<Option<Id>> {
     Ok(doc
         .header
         .read(TaxInvoiceHeader::F.counterparty)?
@@ -147,10 +150,9 @@ pub(super) fn consolidated_of(ti: &Document) -> Result<Option<Consolidated>> {
 /// blank.
 pub(super) fn sum_of(
     doc: &Document,
-    field: engine::typed::FieldId<Amount, impl Sized>,
+    field: module_sdk_ledger::typed::FieldId<Amount, impl Sized>,
 ) -> Result<Amount> {
-    // saturate: a blank total is zero (see the doc comment above)
-    Ok(doc.totals.read(field)?.unwrap_or(Amount::ZERO))
+    doc.totals.read_or_default(field)
 }
 
 /// The operations of п. 198.5 ПКУ (пп. «а»–«г»): types 04, 08, 09, 13.
@@ -182,11 +184,15 @@ pub fn is_decrease(doc: &Document) -> Result<bool> {
 /// supplier registers (п. 192.1 абз. 6 ПКУ) an adjustment of a tax invoice «які не підлягали
 /// наданню отримувачу (покупцю) — платнику податку»: one with a reason type (02 to a non-payer, 11
 /// of the daily totals, 14, 15, …) or drawn up for a non-payer.
-pub fn buyer_registers(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn buyer_registers(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     // A decrease of rows without VAT (a tax invoice «Без ПДВ») is registered by the supplier
     // ([`crate::invoices::documents::tax_adjustment::decreases_credit`]). That check reads the
     // rows, so a document loaded with its heading only is read in full.
     if !is_decrease(doc)? {
+        return Ok(false);
+    }
+    // An adjustment of type 20 to an invoice adjusted before (Порядок № 1307 п. 25 абз. 7).
+    if earlier_of_redundant(ctx, doc)?.is_some() {
         return Ok(false);
     }
     // A heading with VAT means a taxed decrease. One without it (a few kopecks at 20 % or rows «Без
@@ -213,15 +219,9 @@ pub fn buyer_registers(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
 /// Whether the recipient of the tax invoice that a decreasing adjustment adjusts registers the
 /// adjustment: the invoice was given to the recipient (no reason type), and the recipient was a VAT
 /// payer on the invoice date (п. 192.1 абз. 5 ПКУ).
-fn recipient_payer(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
-    let invoice = match adjusted_id(doc)? {
-        Some(id) => ctx.document_opt(&id)?,
-        None => None,
-    };
-    let given = invoice
-        .as_ref()
-        .is_none_or(|i| i.header.blank_at(TaxInvoiceHeader::F.reason_type));
-    if !given {
+fn recipient_payer(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
+    let invoice = adjusted_invoice(ctx, doc)?;
+    if !invoice.as_ref().is_none_or(given_to_recipient) {
         return Ok(false);
     }
     // Checks that the buyer was a VAT payer when the tax invoice was given to it.
@@ -229,7 +229,7 @@ fn recipient_payer(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<boo
     // own date
     let on = invoice.as_ref().map_or(doc.date, |i| i.date);
     Ok(match counterparty_of(doc)? {
-        Some(id) => engine::vat::counterparty_vat_payer_on(
+        Some(id) => module_sdk_ledger::vat::counterparty_vat_payer_on(
             &ctx.catalog_item_of(Counterparty::CODE, &id)?.data,
             on,
         )?,
@@ -237,9 +237,29 @@ fn recipient_payer(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<boo
     })
 }
 
+/// The tax invoice that an adjustment names, if it is in the books.
+fn adjusted_invoice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
+    match adjusted_id(doc)? {
+        Some(id) => ctx.document_opt(&id),
+        None => Ok(None),
+    }
+}
+
+/// Whether a tax invoice is given to the recipient: one with a reason type (02, 11, 13, 14, 15 …)
+/// stays with the supplier (Порядок № 1307 п. 8).
+fn given_to_recipient(invoice: &Document) -> bool {
+    invoice.header.blank_at(TaxInvoiceHeader::F.reason_type)
+}
+
 /// Whether the supplier is liable for the registration of a document: everything except the
 /// decreasing adjustments the buyer registers ([`buyer_registers`]).
-pub fn supplier_registers(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn supplier_registers(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<bool> {
     Ok(!buyer_registers(ctx, doc)?)
 }
 
@@ -272,7 +292,7 @@ pub fn final_registration_day(
 /// operations of пп. «а»–«г» п. 198.5 and ст. 199), or an adjustment of one. Its registration
 /// deadline is 20 calendar days after the month (п. 201.10 ПКУ).
 pub fn is_consolidated_compensating(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<bool> {
     let of = |d: &Document| -> Result<bool> {
@@ -295,7 +315,10 @@ pub fn is_consolidated_compensating(
 
 /// The deadline rules of an issued document on its date: those of a consolidated tax invoice of
 /// п. 198.5 / п. 199.1 ПКУ for it and its adjustments ([`is_consolidated_compensating`]).
-pub fn rules_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<DeadlineRules> {
+pub fn rules_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<DeadlineRules> {
     Ok(DeadlineRules::load(ctx, doc.date)?.consolidated(is_consolidated_compensating(ctx, doc)?))
 }
 
@@ -309,7 +332,7 @@ pub fn rules_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Deadli
 /// `today` (not «07.09 — залишилось −66 дн.» for an adjustment of 20.08 that is still with the
 /// supplier).
 pub fn deadline_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     rules: &DeadlineRules,
     doc: &Document,
     rec: Option<&Submission>,
@@ -335,7 +358,7 @@ fn load_issued(ctx: &ReadCtx<'_>, doc_id: &Id) -> Result<Document> {
     Ok(doc)
 }
 
-fn doc_label(doc: &Document) -> &'static str {
+pub(super) fn doc_label(doc: &Document) -> &'static str {
     if doc.doc_type == TAX_INVOICE {
         "Податкова накладна"
     } else {
@@ -420,27 +443,83 @@ fn unregistered_basis(ctx: &ReadCtx<'_>, doc: &Document, on: NaiveDate) -> Resul
     )))
 }
 
-/// Outcome of the deterministic rules.
+/// Outcome of the deterministic rules: the first rule that does not register the document decides.
 fn evaluate(ctx: &ReadCtx<'_>, doc: &Document, on: NaiveDate) -> Result<Verdict> {
-    let (last_day, max_days) = final_registration_day(ctx, doc)?;
-    if let Some(max_days) = max_days
-        && on > last_day
-    {
-        let from = if doc.doc_type == TAX_ADJUSTMENT {
-            "з дати складання податкової накладної, до якої складено РК (п. 192.1 ПКУ)"
-        } else {
-            "з дати складання"
-        };
-        return Ok(Verdict::new(
-            Submitted::Rejected,
-            format!(
-                "Пропущено граничний строк реєстрації: {max_days} днів {from} (останній день — {})",
-                ua_date(last_day)
-            ),
-        ));
+    let mut refused: Vec<Verdict> = [
+        past_last_day(ctx, doc, on)?,
+        refused_for_content(ctx, doc, on)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let buyer_registers = buyer_registers(ctx, doc)?;
+    // The limit is that of the party that registers the document.
+    if !buyer_registers {
+        refused.extend(beyond_sea_limit(ctx, doc, on)?);
     }
-    // A rejection receipt names all the reasons of rules 2 and 3 together, so a document fixed for
-    // one reason only is not rejected again for the other.
+    if let Some(verdict) = rejection(refused) {
+        return Ok(verdict);
+    }
+    let buyer = match counterparty_of(doc)? {
+        Some(id) => Some(ctx.catalog_item_of(Counterparty::CODE, &id)?),
+        None => None,
+    };
+    if buyer_registers {
+        return Ok(sent_to_buyer(buyer.as_ref()));
+    }
+    // Registered without monitoring (Порядок № 1165 п. 3 пп. 1, unverified against the text).
+    let monitored = invoice_given_out(ctx, doc)?;
+    if monitored && let Some(suspended) = suspended_for_risk(buyer.as_ref())? {
+        return Ok(suspended);
+    }
+    if monitored && let Some(suspended) = suspended_for_volume(ctx, doc)? {
+        return Ok(suspended);
+    }
+    Ok(Verdict::new(
+        Submitted::Registered,
+        "Зареєстровано в ЄРПН".to_string(),
+    ))
+}
+
+/// One rejection with every reason of `refused`: the receipt names all the mistakes the checks of
+/// п. 12 Порядку № 1246 found, so a document fixed for one of them is not rejected again for
+/// another.
+fn rejection(refused: Vec<Verdict>) -> Option<Verdict> {
+    let sea_shortage = refused.iter().find_map(|v| v.sea_shortage);
+    let reasons: Vec<String> = refused.into_iter().map(|v| v.reason).collect();
+    (!reasons.is_empty()).then(|| Verdict {
+        status: Submitted::Rejected,
+        reason: reasons.join(". "),
+        sea_shortage,
+    })
+}
+
+fn past_last_day(ctx: &ReadCtx<'_>, doc: &Document, on: NaiveDate) -> Result<Option<Verdict>> {
+    let (last_day, max_days) = final_registration_day(ctx, doc)?;
+    let Some(max_days) = max_days.filter(|_| on > last_day) else {
+        return Ok(None);
+    };
+    let from = if doc.doc_type == TAX_ADJUSTMENT {
+        "з дати складання податкової накладної, до якої складено РК (п. 192.1 ПКУ)"
+    } else {
+        "з дати складання"
+    };
+    Ok(Some(Verdict::new(
+        Submitted::Rejected,
+        format!(
+            "Пропущено граничний строк реєстрації: {max_days} днів {from} (останній день — {})",
+            ua_date(last_day)
+        ),
+    )))
+}
+
+/// The unregistered basis of an adjustment and the rows without their codes. A rejection receipt
+/// names these reasons together ([`rejection`]).
+fn refused_for_content(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    on: NaiveDate,
+) -> Result<Option<Verdict>> {
     let mut refusals = Vec::new();
     if let Some(reason) = unregistered_basis(ctx, doc, on)? {
         refusals.push(reason);
@@ -458,108 +537,121 @@ fn evaluate(ctx: &ReadCtx<'_>, doc: &Document, on: NaiveDate) -> Result<Verdict>
             missing.join(", ")
         ));
     }
-    if !refusals.is_empty() {
-        return Ok(Verdict::new(Submitted::Rejected, refusals.join(". ")));
+
+    Ok((!refusals.is_empty()).then(|| Verdict::new(Submitted::Rejected, refusals.join(". "))))
+}
+
+/// The supplier registers an adjustment of a tax invoice that was not given to the buyer (a reason
+/// type: 02, 11, 15 …; п. 192.1 абз. 6 ПКУ, Порядок № 1307 п. 26 абз. 3); the others wait for the
+/// buyer.
+fn sent_to_buyer(buyer: Option<&CatalogItem>) -> Verdict {
+    // saturate: a missing counterparty gets an empty name
+    let name = buyer.map(|c| c.name.as_str()).unwrap_or_default();
+    Verdict::new(
+        Submitted::AwaitingBuyer,
+        format!("РК на зменшення надіслано покупцю «{name}» для реєстрації в ЄРПН"),
+    )
+}
+
+/// Whether registering the document uses the limit of СЕА ПДВ (п. 200¹.3 ПКУ). A decrease does not.
+/// A tax invoice of the recipient of a nonresident's services (and an adjustment of it) gives the
+/// same amount of tax credit when registered: it is in both ΣНаклОтр and ΣНаклВид and does not use
+/// the limit either.
+fn uses_sea_limit(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool> {
+    let reverse_charge = docs::is_reverse_charge(doc)? || docs::adjusts_reverse_charge(ctx, doc)?;
+    Ok(!is_decrease(doc)? && !reverse_charge)
+}
+
+fn beyond_sea_limit(ctx: &ReadCtx<'_>, doc: &Document, on: NaiveDate) -> Result<Option<Verdict>> {
+    if !uses_sea_limit(ctx, doc)? {
+        return Ok(None);
     }
-    let cp = match counterparty_of(doc)? {
-        Some(id) => Some(ctx.catalog_item_of(Counterparty::CODE, &id)?),
-        None => None,
+    let vat = sum_of(doc, InvoiceTotals::F.vat)?;
+    // Already declared: ΣПеревищ holds its VAT, so registering it is neutral.
+    let calendar = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
+    let neutral = if sea::counted_in_excess(ctx, &calendar, doc, on)? {
+        vat
+    } else {
+        Amount::ZERO
     };
-    // The supplier registers an adjustment of a tax invoice that was not given to the buyer (a
-    // reason type: 02, 11, 15 …; п. 192.1 абз. 6 ПКУ, Порядок № 1307 п. 26 абз. 3).
-    if buyer_registers(ctx, doc)? {
-        // saturate: a missing counterparty gets an empty name
-        let cp_name = cp.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-        return Ok(Verdict::new(
-            Submitted::AwaitingBuyer,
-            format!("РК на зменшення надіслано покупцю «{cp_name}» для реєстрації в ЄРПН"),
-        ));
+    let fits = |limit: Amount| !vat.is_positive() || limit + neutral >= vat;
+
+    // ΣНакл without ΣОвердрафт first: when the VAT fits it, it fits ΣНакл (ΣОвердрафт is not
+    // negative) and the returns of the history behind ΣОвердрафт are not computed.
+    if fits(sea::balance_before_overdraft(ctx, &doc.org, on)?) {
+        return Ok(None);
     }
-    // A tax invoice of the recipient of a nonresident's services (and an adjustment of it) gives
-    // the same amount of tax credit when registered: it is in both ΣНаклОтр and ΣНаклВид and does
-    // not use the limit (п. 200¹.3 ПКУ).
-    let reverse_charge = crate::invoices::documents::is_reverse_charge(doc)?
-        || crate::invoices::documents::adjusts_reverse_charge(ctx, doc)?;
-    if !is_decrease(doc)? && !reverse_charge {
-        let vat = sum_of(doc, InvoiceTotals::F.vat)?;
-        // Already declared: ΣПеревищ holds its VAT, so registering it is neutral.
-        let cal = engine::calendar::NormCalendar::load(ctx)?;
-        let neutral = if sea::counted_in_excess(ctx, &cal, doc, on)? {
-            vat
-        } else {
-            Amount::ZERO
-        };
-        // ΣНакл without ΣОвердрафт first: when the VAT fits it, it fits ΣНакл (ΣОвердрафт is
-        // not negative) and the returns of the history behind ΣОвердрафт are not computed
-        let fits = |limit: Amount| !vat.is_positive() || limit + neutral >= vat;
-        let limit = if fits(sea::balance_before_overdraft(ctx, &doc.org, on)?) {
-            None
-        } else {
-            Some(sea::balance(ctx, &doc.org, on)?.balance + neutral)
-        };
-        if let Some(limit) = limit.filter(|l| !fits(*l - neutral)) {
-            let shortage = vat - limit;
-            return Ok(Verdict {
-                status: Submitted::Rejected,
-                reason: format!(
-                    "Недостатня сума ліміту реєстрації в СЕА ПДВ: ΣНакл {} на {}, ПДВ документа {}, не вистачає {}. Поповніть електронний рахунок ПДВ і подайте документ повторно",
-                    money(limit),
-                    ua_date(on),
-                    money(vat),
-                    money(shortage)
-                ),
-                sea_shortage: Some(shortage),
-            });
-        }
+    let balance = sea::balance(ctx, &doc.org, on)?.balance;
+    if fits(balance) {
+        return Ok(None);
     }
-    let risky = match cp.as_ref() {
-        Some(c) => c.data.read(CounterpartyData::F.risky)? == Some(true),
-        None => false,
+
+    let limit = balance + neutral;
+    let shortage = vat - limit;
+    Ok(Some(Verdict {
+        status: Submitted::Rejected,
+        reason: format!(
+            "Недостатня сума ліміту реєстрації в СЕА ПДВ: ΣНакл {} на {}, ПДВ документа {}, не вистачає {}. Поповніть електронний рахунок ПДВ і подайте документ повторно",
+            money(limit),
+            ua_date(on),
+            money(vat),
+            money(shortage)
+        ),
+        sea_shortage: Some(shortage),
+    }))
+}
+
+fn suspended_for_risk(buyer: Option<&CatalogItem>) -> Result<Option<Verdict>> {
+    let Some(buyer) = buyer else {
+        return Ok(None);
     };
-    if let Some(cp) = cp.as_ref().filter(|_| risky) {
-        return Ok(Verdict::new(
-            Submitted::Suspended,
-            format!(
-                "Реєстрацію зупинено: контрагент «{}» має ознаку ризиковості (Порядок КМУ № 1165). Подайте пояснення та документи",
-                cp.name
-            ),
-        ));
+    if buyer.data.read(CounterpartyData::F.risky)? != Some(true) {
+        return Ok(None);
     }
-    let sim = super::demo_model::simulator_model();
-    let (avg, count) = history_average(ctx, &doc.org, doc.date, sim.months, &AnyDocRef(doc.id))?;
+    Ok(Some(Verdict::new(
+        Submitted::Suspended,
+        format!(
+            "Реєстрацію зупинено: контрагент «{}» має ознаку ризиковості (Порядок КМУ № 1165). Подайте пояснення та документи",
+            buyer.name
+        ),
+    )))
+}
+
+/// A document far above the average of the registered ones, with goods the data table of the payer
+/// does not name.
+fn suspended_for_volume(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Option<Verdict>> {
+    let model = super::demo_model::simulator_model();
+    let (average, count) =
+        history_average(ctx, &doc.org, doc.date, model.months, &AnyDocRef(doc.id))?;
     let total = sum_of(doc, InvoiceTotals::F.total)?;
-    let threshold = avg.mul_dec(sim.ratio.fraction());
-    if count > 0 && total > threshold {
-        let table = data_table::load(ctx, &doc.org)?;
-        let mut uncovered: Vec<String> = Vec::new();
-        for r in doc.rows(ROWS) {
-            // saturate: a row without УКТ ЗЕД has none
-            let code = r.read(InvoiceRow::F.uktzed)?.unwrap_or_default();
-            let code = code.trim();
-            if !table.covers(code) {
-                uncovered.push(code.to_string());
-            }
-        }
-        uncovered.sort();
-        uncovered.dedup();
-        if !uncovered.is_empty() {
-            return Ok(Verdict::new(
-                Submitted::Suspended,
-                format!(
-                    "Реєстрацію зупинено: сума {} перевищує {} × середню суму зареєстрованих ПН за {} попередні місяці ({}), а коди {} відсутні в таблиці даних платника. Подайте пояснення або оновіть таблицю даних",
-                    money(total),
-                    sim.ratio.fraction().normalize(),
-                    sim.months,
-                    money(avg),
-                    uncovered.join(", ")
-                ),
-            ));
+    if count == 0 || total <= average.mul_dec(model.ratio.fraction()) {
+        return Ok(None);
+    }
+
+    let table = data_table::load(ctx, &doc.org)?;
+    let mut uncovered: BTreeSet<String> = BTreeSet::new();
+    for row in doc.rows(ROWS) {
+        let code = row.read_or_default(InvoiceRow::F.uktzed)?;
+        let code = code.trim();
+        if !table.covers(code) {
+            uncovered.insert(code.to_string());
         }
     }
-    Ok(Verdict::new(
-        Submitted::Registered,
-        "Зареєстровано в ЄРПН".to_string(),
-    ))
+    if uncovered.is_empty() {
+        return Ok(None);
+    }
+    let uncovered: Vec<String> = uncovered.into_iter().collect();
+    Ok(Some(Verdict::new(
+        Submitted::Suspended,
+        format!(
+            "Реєстрацію зупинено: сума {} перевищує {} × середню суму зареєстрованих ПН за {} попередні місяці ({}), а коди {} відсутні в таблиці даних платника. Подайте пояснення або оновіть таблицю даних",
+            money(total),
+            model.ratio.fraction().normalize(),
+            model.months,
+            money(average),
+            uncovered.join(", ")
+        ),
+    )))
 }
 
 /// The registration date `on` of `doc` must be in an open period if the registration books entries
@@ -618,7 +710,7 @@ fn next_reg_number(ctx: &mut WriteCtx<'_>) -> Result<String> {
 }
 
 fn result_of(
-    ctx: &dyn engine::InteractiveReads,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
     doc: &Document,
     rec: &Submission,
     sea_shortage: Option<Amount>,
@@ -650,7 +742,7 @@ fn result_of(
     })
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What a ЄРПН action wrote (the record of the document's state) and what the call computed
     /// while holding the writer: the warnings (the late registration with its penalty, the СЕА ПДВ
     /// limit after it) and, for a rejection, the missing СЕА ПДВ limit (a scan of the VAT account
@@ -658,7 +750,7 @@ engine::receipt! {
     /// commit.
     pub struct Registration {
         pub doc_id: Id,
-        pub warnings: engine::usecase::Notices,
+        pub warnings: module_sdk_ledger::usecase::Notices,
         pub sea_shortage: Option<Amount>,
     }
 }
@@ -675,7 +767,10 @@ impl Registration {
 
 /// Builds the response of a ЄРПН action from its receipt: the document's record as the database
 /// holds it now, its deadline and penalty, and the call's warnings.
-pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Registration) -> Result<SubmitResult> {
+pub fn answer(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    done: &Registration,
+) -> Result<SubmitResult> {
     let doc = ctx.document(&done.doc_id)?;
     let rec = erpn::submission(ctx, &doc.id)?
         .ok_or_else(|| Error::internal(format!("немає стану в ЄРПН документа {}", doc.id)))?;
@@ -685,7 +780,7 @@ pub fn answer(ctx: &dyn engine::InteractiveReads, done: &Registration) -> Result
 
 /// Whether the issued documents of the organization are registered in ЄРПН outside the
 /// program (M.E.Doc) by the accounting policy on the date of `doc` (`vat.erpnExternal`).
-pub fn external(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn external(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     Ok(
         crate::model::policy::VatPolicy::load(ctx, &doc.org, doc.date)?.erpn_mode()
             == crate::model::policy::ErpnMode::External,
@@ -722,8 +817,98 @@ pub struct Recorded {
 /// state can be corrected by recording it again.
 pub fn record(ctx: &mut WriteCtx<'_>, doc_id: &Id, r: &Recorded) -> Result<Registration> {
     let doc = load_issued(ctx, doc_id)?;
-    let label = doc_label(&doc);
-    if !external(&ctx.read(), &doc)? {
+    check_recorded_document(ctx, &doc)?;
+    check_recorded(ctx, &doc, r)?;
+    let registered = r.status == Submitted::Registered;
+    if registered && (is_decrease(&doc)? || docs::is_reverse_charge(&doc)?) {
+        registration_period_open(&ctx.read(), &doc, r.on)?;
+    }
+
+    // A document registered after a suspension: the timeliness is judged by the first submission
+    // (as `explain` of the simulator).
+    let submitted_at = match erpn::submission(ctx, &doc.id)? {
+        Some(prior) if prior.status == Submitted::Suspended && registered => {
+            prior.submitted_at.min(r.on)
+        }
+        Some(_) | None => r.on,
+    };
+    let rec = Submission {
+        doc_id: doc.id,
+        status: r.status,
+        reason: r.reason_text(),
+        submitted_at,
+        registered_at: registered.then_some(r.on),
+        reg_number: registered.then(|| r.number().to_string()),
+        explanation: None,
+        snapshot: erpn::snapshot(&doc, &erpn::requisites::for_submission(&ctx.read(), &doc)?)?,
+    };
+    erpn::store(ctx, &doc.org, &rec, ErpnAction::Record.code())?;
+    book_registration(ctx, &doc, &rec)?;
+
+    let warnings = if registered {
+        warnings_of_recorded(ctx, &doc, r.on, submitted_at)?
+    } else {
+        unmonitored_suspended(ctx, &doc, r.status)?
+            .into_iter()
+            .collect()
+    };
+    Ok(Registration::of(&doc, warnings))
+}
+
+/// Whether the tax invoice is given to the buyer; for an adjustment, the invoice it adjusts.
+fn invoice_given_out(ctx: &ReadCtx<'_>, doc: &Document) -> Result<bool> {
+    Ok(match adjusted_invoice(ctx, doc)? {
+        Some(invoice) => given_to_recipient(&invoice),
+        None => given_to_recipient(doc),
+    })
+}
+
+/// The hint on a suspension recorded for an invoice that is not given to the buyer (or for its
+/// adjustment): those are not monitored, so the receipt is worth another look. The state comes from
+/// the DPS, and the program takes it.
+fn unmonitored_suspended(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    status: Submitted,
+) -> Result<Option<Notice>> {
+    if status != Submitted::Suspended || invoice_given_out(ctx, doc)? {
+        return Ok(None);
+    }
+    Ok(Some(Notice::new(
+        VatRunNotice::UnmonitoredInvoiceSuspended,
+        "Накладну, яку не видають покупцю, реєструють без моніторингу ризиковості (Порядок № 1165, п. 3): звірте стан з квитанцією ДПС",
+    )))
+}
+
+impl Recorded {
+    /// The registration number as entered, without the spaces around it.
+    fn number(&self) -> &str {
+        // saturate: a record without the registration number has none
+        self.reg_number.as_deref().map_or("", str::trim)
+    }
+
+    /// The reason the accountant entered, else the state itself.
+    fn reason_text(&self) -> String {
+        let entered = self.reason.as_deref().map(str::trim);
+        if let Some(reason) = entered.filter(|text| !text.is_empty()) {
+            return reason.to_string();
+        }
+        let state = match self.status {
+            Submitted::Registered => "Зареєстровано в ЄРПН (дані M.E.Doc)",
+            Submitted::Suspended => "Реєстрацію зупинено (дані M.E.Doc)",
+            // The input of `vat.erpn.record` accepts only REGISTERED, SUSPENDED and REJECTED.
+            Submitted::Rejected | Submitted::AwaitingBuyer => {
+                "Не прийнято до реєстрації (дані M.E.Doc)"
+            }
+        };
+        state.to_string()
+    }
+}
+
+/// Refuses the state of M.E.Doc in the mode of the simulator and for a document not posted.
+fn check_recorded_document(ctx: &ReadCtx<'_>, doc: &Document) -> Result<()> {
+    let label = doc_label(doc);
+    if !external(ctx, doc)? {
         return Err(Error::business(format!(
             "Реєстраційні дані з M.E.Doc вводять, коли за обліковою політикою ПН і РК реєструють через M.E.Doc (прапорець «ПН і РК реєструють через M.E.Doc»). Зараз діє навчальний симулятор: надішліть {} {} у ЄРПН дією «Надіслати в ЄРПН» («ПДВ» → «Реєстр ПН», F7)",
             label.to_lowercase(),
@@ -736,6 +921,11 @@ pub fn record(ctx: &mut WriteCtx<'_>, doc_id: &Id, r: &Recorded) -> Result<Regis
             doc.number
         )));
     }
+    Ok(())
+}
+
+/// Checks the date and the registration number of the receipt; every error is told at once.
+fn check_recorded(ctx: &ReadCtx<'_>, doc: &Document, r: &Recorded) -> Result<()> {
     let mut errors = Vec::new();
     if r.on < doc.date {
         errors.push(FieldError::new(
@@ -747,7 +937,7 @@ pub fn record(ctx: &mut WriteCtx<'_>, doc_id: &Id, r: &Recorded) -> Result<Regis
             ),
         ));
     }
-    let (last_day, max_days) = final_registration_day(ctx, &doc)?;
+    let (last_day, max_days) = final_registration_day(ctx, doc)?;
     if let Some(max_days) = max_days
         && r.status == Submitted::Registered
         && r.on > last_day
@@ -760,8 +950,7 @@ pub fn record(ctx: &mut WriteCtx<'_>, doc_id: &Id, r: &Recorded) -> Result<Regis
             ),
         ));
     }
-    // saturate: a record without the registration number has none
-    let number = r.reg_number.as_deref().map(str::trim).unwrap_or_default();
+    let number = r.number();
     if r.status == Submitted::Registered {
         if number.is_empty() {
             errors.push(FieldError::new(
@@ -775,94 +964,129 @@ pub fn record(ctx: &mut WriteCtx<'_>, doc_id: &Id, r: &Recorded) -> Result<Regis
             ));
         }
     }
-    Error::check(errors)?;
-    if r.status == Submitted::Registered && (is_decrease(&doc)? || docs::is_reverse_charge(&doc)?) {
-        registration_period_open(&ctx.read(), &doc, r.on)?;
-    }
-    let prior = erpn::submission(ctx, &doc.id)?;
-    // A document registered after a suspension: the timeliness is judged by the first submission
-    // (as `explain` of the simulator).
-    let submitted_at = match &prior {
-        Some(p) if p.status == Submitted::Suspended && r.status == Submitted::Registered => {
-            p.submitted_at.min(r.on)
-        }
-        _ => r.on,
-    };
-    let reason = r
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| match r.status {
-            Submitted::Registered => "Зареєстровано в ЄРПН (дані M.E.Doc)".to_string(),
-            Submitted::Suspended => "Реєстрацію зупинено (дані M.E.Doc)".to_string(),
-            // The input of `vat.erpn.record` accepts only REGISTERED, SUSPENDED and REJECTED.
-            Submitted::Rejected | Submitted::AwaitingBuyer => {
-                "Не прийнято до реєстрації (дані M.E.Doc)".to_string()
-            }
-        });
-    let rec = Submission {
-        doc_id: doc.id,
-        status: r.status,
-        reason,
-        submitted_at,
-        registered_at: (r.status == Submitted::Registered).then_some(r.on),
-        reg_number: (r.status == Submitted::Registered).then(|| number.to_string()),
-        explanation: None,
-        snapshot: erpn::snapshot(&doc),
-    };
-    erpn::store(ctx, &doc.org, &rec, ErpnAction::Record.code())?;
-    book_registration(ctx, &doc, &rec)?;
-    let rules = rules_of(ctx, &doc)?;
+    Error::check(errors)
+}
+
+/// The warnings on a registration that M.E.Doc shows on `on`: the late submission with its penalty,
+/// the adjustment to an unregistered tax invoice, the negative limit of СЕА ПДВ.
+fn warnings_of_recorded(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    on: NaiveDate,
+    submitted_at: NaiveDate,
+) -> Result<Vec<Notice>> {
     let mut warnings = Vec::new();
-    if r.status == Submitted::Registered {
-        let late = late_penalty(ctx, &rules, &doc, submitted_at)?;
-        if !rules.supported() {
-            warnings.push(Notice::new(
-                VatRunNotice::RegistrationPenaltyTransitional,
-                crate::domain::rules::TRANSITIONAL_NOTE,
-            ));
-        } else if rules.beyond_scale(doc.date, submitted_at) {
-            warnings.push(Notice::new(
-                VatRunNotice::RegistrationLate,
-                format!(
-                    "Порушено строк реєстрації ({}) на {} дн. {}",
-                    ua_date(rules.deadline(doc.date)),
-                    late.days_late,
-                    crate::domain::rules::SCALE_END_NOTE
-                ),
-            ));
-        } else if late.days_late > 0 {
-            warnings.push(late_notice(&rules, &doc, &late));
-        }
-        if let Some(w) = unregistered_basis(ctx, &doc, r.on)? {
-            warnings.push(Notice::new(VatRunNotice::AdjustmentInvoiceUnregistered, w));
-        }
-        // ЄРПН registered it, so the limit of СЕА ПДВ was enough (п. 200¹.3 ПКУ): a shortfall
-        // in the books means the movements of the VAT account are not all entered
-        let reverse_charge =
-            docs::is_reverse_charge(&doc)? || docs::adjusts_reverse_charge(ctx, &doc)?;
-        if !is_decrease(&doc)? && !reverse_charge {
-            let vat = sum_of(&doc, InvoiceTotals::F.vat)?;
-            let limit = sea::balance(ctx, &doc.org, r.on)?.balance;
-            if vat.is_positive() && limit.is_negative() {
-                warnings.push(Notice::new(VatRunNotice::SeaLimitNegative, format!(
+    warnings.extend(late_warning(ctx, &rules_of(ctx, doc)?, doc, submitted_at)?);
+    if let Some(reason) = unregistered_basis(ctx, doc, on)? {
+        warnings.push(Notice::new(
+            VatRunNotice::AdjustmentInvoiceUnregistered,
+            reason,
+        ));
+    }
+    // ЄРПН registered it, so the limit of СЕА ПДВ was enough (п. 200¹.3 ПКУ): a shortfall in the
+    // books means the movements of the VAT account are not all entered.
+    if uses_sea_limit(ctx, doc)? {
+        let vat = sum_of(doc, InvoiceTotals::F.vat)?;
+        let limit = sea::balance(ctx, &doc.org, on)?.balance;
+        if vat.is_positive() && limit.is_negative() {
+            warnings.push(Notice::new(VatRunNotice::SeaLimitNegative, format!(
                     "За даними програми ΣНакл на {} після реєстрації — {}: внесіть поповнення електронного рахунку ПДВ і залишок ΣНакл, щоб ліміт реєстрації в програмі збігався з Електронним кабінетом (п. 200¹.3 ПКУ)",
-                    ua_date(r.on),
+                    ua_date(on),
                     money(limit)
                 )));
-            }
         }
     }
-    Ok(Registration::of(&doc, warnings))
+    Ok(warnings)
+}
+
+/// The warning on a submission after the deadline: the penalty by the scale, the days without a sum
+/// past the end of the scale, the note of the transitional rules.
+fn late_warning(
+    ctx: &ReadCtx<'_>,
+    rules: &DeadlineRules,
+    doc: &Document,
+    submitted_at: NaiveDate,
+) -> Result<Option<Notice>> {
+    let late = late_penalty(ctx, rules, doc, submitted_at)?;
+    Ok(if !rules.supported() {
+        Some(Notice::new(
+            VatRunNotice::RegistrationPenaltyTransitional,
+            crate::domain::rules::TRANSITIONAL_NOTE,
+        ))
+    } else if rules.beyond_scale(doc.date, submitted_at) {
+        Some(Notice::new(
+            VatRunNotice::RegistrationLate,
+            format!(
+                "Порушено строк реєстрації ({}) на {} дн. {}",
+                ua_date(rules.deadline(doc.date)),
+                late.days_late,
+                crate::domain::rules::SCALE_END_NOTE
+            ),
+        ))
+    } else if late.days_late > 0 {
+        Some(late_notice(rules, doc, &late))
+    } else {
+        None
+    })
 }
 
 /// `vat.erpn.submit`: sends a posted tax invoice or adjustment to the (simulated) ERPN.
 pub fn submit(ctx: &mut WriteCtx<'_>, doc_id: &Id, on: Option<NaiveDate>) -> Result<Registration> {
     let doc = load_issued(ctx, doc_id)?;
-    let label = doc_label(&doc);
-    refuse_external(ctx, &doc, "надсилання в навчальний симулятор ЄРПН")?;
+    check_submittable(ctx, &doc)?;
+    let on = on.unwrap_or_else(|| ctx.today());
+    if on < doc.date {
+        return Err(Error::field(
+            "date",
+            format!(
+                "Дата подання {} раніша за дату документа {}",
+                ua_date(on),
+                ua_date(doc.date)
+            ),
+        ));
+    }
+
+    let verdict = evaluate(ctx, &doc, on)?;
+    let status = verdict.status;
+    if status == Submitted::Registered && is_decrease(&doc)? {
+        registration_period_open(&ctx.read(), &doc, on)?;
+    }
+    let (reg_number, registered_at) = if status == Submitted::Registered {
+        (Some(next_reg_number(ctx)?), Some(on))
+    } else {
+        (None, None)
+    };
+    let rec = Submission {
+        doc_id: doc.id,
+        status,
+        reason: verdict.reason,
+        submitted_at: on,
+        registered_at,
+        reg_number,
+        explanation: None,
+        snapshot: erpn::snapshot(&doc, &erpn::requisites::for_submission(&ctx.read(), &doc)?)?,
+    };
+    erpn::store(ctx, &doc.org, &rec, ErpnAction::Submit.code())?;
+    book_registration(ctx, &doc, &rec)?;
+
+    let mut warnings = Vec::new();
+    // A rejected document is submitted again, and its lateness is judged then; that the penalty is
+    // transitional is told in any case.
+    let rules = rules_of(ctx, &doc)?;
+    if status != Submitted::Rejected || !rules.supported() {
+        warnings.extend(late_warning(ctx, &rules, &doc, on)?);
+    }
+    Ok(Registration {
+        sea_shortage: verdict.sea_shortage,
+        ..Registration::of(&doc, warnings)
+    })
+}
+
+/// Refuses a document that cannot be sent: the external mode, a draft, a document that ЄРПН already
+/// holds, an adjustment that does not name its tax invoice.
+fn check_submittable(ctx: &ReadCtx<'_>, doc: &Document) -> Result<()> {
+    let label = doc_label(doc);
+    refuse_external(ctx, doc, "надсилання в навчальний симулятор ЄРПН")?;
     if doc.deletion_mark {
         return Err(Error::business(format!(
             "{label} {}: документ позначено на вилучення, реєструвати його не можна",
@@ -884,7 +1108,7 @@ pub fn submit(ctx: &mut WriteCtx<'_>, doc_id: &Id, on: Option<NaiveDate>) -> Res
                 rec.reg_number.unwrap_or_default()
             )),
             Submitted::Suspended => Some(format!(
-                "Реєстрацію документа {} зупинено: подайте пояснення (vat.erpn.explain)",
+                "Реєстрацію документа {} зупинено: подайте пояснення й копії документів",
                 doc.number
             )),
             Submitted::AwaitingBuyer => Some(format!(
@@ -901,7 +1125,7 @@ pub fn submit(ctx: &mut WriteCtx<'_>, doc_id: &Id, on: Option<NaiveDate>) -> Res
     // adjustment of a tax invoice of the previous program is not registered until the accountant
     // gives that invoice's number and date.
     if doc.doc_type == TAX_ADJUSTMENT
-        && crate::invoices::documents::tax_adjustment::adjusted(&ctx.read(), &doc)?.is_none()
+        && crate::invoices::documents::tax_adjustment::adjusted(ctx, doc)?.is_none()
     {
         return Err(Error::field(
             TaxAdjustmentHeader::F.previous_invoice_number.name(),
@@ -911,69 +1135,7 @@ pub fn submit(ctx: &mut WriteCtx<'_>, doc_id: &Id, on: Option<NaiveDate>) -> Res
             ),
         ));
     }
-    let on = on.unwrap_or_else(|| ctx.today());
-    if on < doc.date {
-        return Err(Error::field(
-            "date",
-            format!(
-                "Дата подання {} раніша за дату документа {}",
-                ua_date(on),
-                ua_date(doc.date)
-            ),
-        ));
-    }
-    let verdict = evaluate(ctx, &doc, on)?;
-    let status = verdict.status;
-    if status == Submitted::Registered && is_decrease(&doc)? {
-        registration_period_open(&ctx.read(), &doc, on)?;
-    }
-    let (reg_number, registered_at) = if status == Submitted::Registered {
-        (Some(next_reg_number(ctx)?), Some(on))
-    } else {
-        (None, None)
-    };
-    let rec = Submission {
-        doc_id: doc.id,
-        status,
-        reason: verdict.reason,
-        submitted_at: on,
-        registered_at,
-        reg_number,
-        explanation: None,
-        snapshot: erpn::snapshot(&doc),
-    };
-    erpn::store(ctx, &doc.org, &rec, ErpnAction::Submit.code())?;
-    book_registration(ctx, &doc, &rec)?;
-    let mut warnings = Vec::new();
-    let rules = rules_of(ctx, &doc)?;
-    let late = late_penalty(ctx, &rules, &doc, on)?;
-    if !rules.supported() {
-        warnings.push(Notice::new(
-            VatRunNotice::RegistrationPenaltyTransitional,
-            crate::domain::rules::TRANSITIONAL_NOTE,
-        ));
-    } else if status != Submitted::Rejected && rules.beyond_scale(doc.date, on) {
-        warnings.push(Notice::new(
-            VatRunNotice::RegistrationLate,
-            format!(
-                "Порушено строк реєстрації ({}) на {} дн. {}",
-                ua_date(rules.deadline(doc.date)),
-                late.days_late,
-                crate::domain::rules::SCALE_END_NOTE
-            ),
-        ));
-    } else if late.days_late > 0 && status != Submitted::Rejected {
-        warnings.push(late_notice(&rules, &doc, &late));
-    }
-    // The IMEI of a phone that its item card expects and the document does not name: the document is
-    // sent, and the accountant sees it again.
-    warnings.extend(crate::invoices::documents::unit_codes::imei_warnings(
-        ctx, &doc,
-    )?);
-    Ok(Registration {
-        sea_shortage: verdict.sea_shortage,
-        ..Registration::of(&doc, warnings)
-    })
+    Ok(())
 }
 
 /// `vat.erpn.explain`: explanation of a suspended document → registered by the commission. The
@@ -1048,266 +1210,4 @@ pub fn buyer_register(
     erpn::store(ctx, &doc.org, &rec, ErpnAction::BuyerRegister.code())?;
     book_registration(ctx, &doc, &rec)?;
     Ok(Registration::of(&doc, Vec::new()))
-}
-
-/// One line of `vat.erpnStatus.list` / `vat.deadline.list`.
-#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "VatErpnStatusLine")]
-pub struct StatusLine {
-    pub doc_id: Id,
-    #[serde(rename = "type")]
-    pub doc_type: String,
-    pub type_label: String,
-    /// Kind of an adjustment (absent for a tax invoice).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<AdjustmentKind>,
-    pub number: String,
-    pub date: NaiveDate,
-    pub posted: bool,
-    pub counterparty: Option<Id>,
-    #[serde(rename = "counterparty$")]
-    pub counterparty_repr: String,
-    pub total: Amount,
-    pub vat: Amount,
-    /// `total` signed by the change of the liabilities, as the list totals add it up
-    /// ([`PeriodTotals`]): «+» for a tax invoice and an increasing adjustment, «−» for a decreasing
-    /// one, the sign of its rows for a change of the nomenclature, and 0 for a correction that does
-    /// not change the amount (п. 192.1 ПКУ; `tax_adjustment::signed_change`).
-    pub signed_total: Amount,
-    /// `vat` with the same sign.
-    pub signed_vat: Amount,
-    pub status: ErpnStatus,
-    pub status_label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub deadline: NaiveDate,
-    /// A decreasing adjustment that the buyer registers (п. 192.1 абз. 5 ПКУ): its deadline runs
-    /// from when the buyer receives it, and it carries no supplier penalty.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub buyer_registers: bool,
-    /// Days left until the deadline (negative = overdue); `None` once registered.
-    pub days_left: Option<i64>,
-    pub days_late: i64,
-    /// Penalty for a registered document, or a forecast as of today for a pending one.
-    pub penalty: Amount,
-    /// The penalty by the general scale from the VAT, for a document that the tax authority may fine
-    /// by it instead of `penalty` ([`super::penalty::ScaleRisk`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub penalty_by_scale: Option<Amount>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reg_number: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub registered_at: Option<NaiveDate>,
-    /// The document is registered in ЄРПН through M.E.Doc (`vat.erpnExternal = true`): the
-    /// registration number and date are entered by `vat.erpn.record`, the simulator actions are
-    /// not offered.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub external: bool,
-    /// The norm of the deadline (the article of the version it is read from), for the texts of
-    /// the panel «Потребує уваги»; not a column of the list.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub deadline_basis: Option<String>,
-    /// The legal paragraph of the penalty ([`super::penalty::LatePenalty::basis`]), or `None` if there is no
-    /// penalty.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub penalty_basis: Option<String>,
-    /// The article of the scale behind `penalty_by_scale`.
-    #[serde(skip)]
-    #[schemars(skip)]
-    pub scale_basis: Option<String>,
-}
-
-/// The recipient of an issued document that has no counterparty, named as on its form: the payer
-/// itself for the tax invoices of п. 198.5 / 199.1 ПКУ and of the other [`reasons::own_recipient`]
-/// types (п. 11, 12 Порядку № 1307) and for their adjustments; «Неплатник» for the consolidated
-/// invoice to non-payers. So the registry column «Контрагент» is not empty for a consolidated
-/// invoice and its adjustment.
-fn recipient_without_counterparty(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-) -> Result<String> {
-    let reason = if doc.doc_type == TAX_INVOICE {
-        reason_of(doc)?
-    } else {
-        match adjusted_id(doc)? {
-            Some(id) => match ctx.document_opt(&id)? {
-                Some(ti) => reason_of(&ti)?,
-                None => None,
-            },
-            None => None,
-        }
-    };
-    if reason.is_some_and(ReasonType::own_recipient) {
-        return Ok(crate::invoices::regforms::own_party(ctx, &doc.org)?.name);
-    }
-    if reason == Some(ReasonType::NonPayer) {
-        return Ok(crate::invoices::print::common::NON_PAYER.to_string());
-    }
-    Ok(String::new())
-}
-
-/// Status line of an issued document as of `today`.
-pub fn status_line(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-    today: NaiveDate,
-) -> Result<StatusLine> {
-    let rules = rules_of(ctx, doc)?;
-    let rec = erpn::submission_in(ctx, &doc.org, engine::typed::AnyDocRef(doc.id))?;
-    let status = rec
-        .as_ref()
-        .map(|r| r.status.status())
-        // saturate: a document never submitted has no record: «не подано»
-        .unwrap_or(ErpnStatus::NotSubmitted);
-    let deadline = deadline_of(ctx, &rules, doc, rec.as_ref(), today)?;
-    let penalty_date = match (&rec, status) {
-        (Some(r), ErpnStatus::Registered | ErpnStatus::Suspended | ErpnStatus::AwaitingBuyer) => {
-            r.submitted_at
-        }
-        _ => today,
-    };
-    let late = late_penalty(ctx, &rules, doc, penalty_date)?;
-    let (penalty_by_scale, scale_basis) = late.by_scale.map(|r| (r.amount, r.basis)).unzip();
-    let buyer_registers = !supplier_registers(ctx, doc)?;
-    let cp = counterparty_of(doc)?;
-    let (signed_vat, signed_total) = signed_amounts(doc)?;
-    Ok(StatusLine {
-        doc_id: doc.id,
-        doc_type: doc.doc_type.clone(),
-        type_label: doc_label(doc).to_string(),
-        kind: if doc.doc_type == TAX_ADJUSTMENT {
-            // A blank kind is a decrease, as in the form's default.
-            Some(match doc.header.read(TaxAdjustmentHeader::F.kind)? {
-                Some(k) => k,
-                None => AdjustmentKind::Decrease,
-            })
-        } else {
-            None
-        },
-        number: doc.number.clone(),
-        date: doc.date,
-        posted: doc.is_posted(),
-        counterparty: cp,
-        counterparty_repr: match cp {
-            Some(c) => ctx.repr(&c.to_string())?,
-            None => recipient_without_counterparty(ctx, doc)?,
-        },
-        total: sum_of(doc, InvoiceTotals::F.total)?,
-        vat: sum_of(doc, InvoiceTotals::F.vat)?,
-        signed_total,
-        signed_vat,
-        status,
-        status_label: status.label().to_string(),
-        reason: rec
-            .as_ref()
-            .map(|r| r.reason.clone())
-            .filter(|r| !r.is_empty()),
-        deadline,
-        buyer_registers,
-        days_left: if status == ErpnStatus::Registered {
-            None
-        } else {
-            Some((deadline - today).num_days())
-        },
-        days_late: late.days_late,
-        penalty: late.amount,
-        penalty_by_scale,
-        reg_number: rec.as_ref().and_then(|r| r.reg_number.clone()),
-        registered_at: rec.as_ref().and_then(|r| r.registered_at),
-        external: external(ctx, doc)?,
-        deadline_basis: rules
-            .deadline_basis(doc.date, buyer_registers)
-            .map(str::to_string),
-        penalty_basis: late.basis,
-        scale_basis,
-    })
-}
-
-/// Totals of the tax invoices and adjustments in a list of the registry or of the deadlines
-/// (`vat.erpnStatusTotals.get`, `vat.deadlineTotals.get`). The client only shows them: it neither
-/// adds up the lines nor gives an adjustment its sign.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "VatErpnTotals")]
-pub struct PeriodTotals {
-    /// The number of documents in the list.
-    pub count: usize,
-    /// The amount with VAT: tax invoices and increasing adjustments count with «+», decreasing ones
-    /// with «−», a change of the nomenclature by the sign of its rows, and a correction that does
-    /// not change the amount as zero (п. 192.1 ПКУ; [`docs::tax_adjustment::signed_change`]).
-    pub total: Amount,
-    /// The VAT, with the same signs.
-    pub vat: Amount,
-    /// Σ `penalty` of the lines: the penalties for a late registration, charged or a forecast as
-    /// of today ([`StatusLine::penalty`]).
-    pub penalties: Amount,
-}
-
-/// [`PeriodTotals`] of the documents `documents` as their lines ([`status_line`]) show them on
-/// `today`.
-pub fn period_totals(
-    ctx: &dyn engine::BoundedReads,
-    documents: &[Document],
-    today: NaiveDate,
-) -> Result<PeriodTotals> {
-    let lines = documents
-        .iter()
-        .map(|doc| status_line(ctx, doc, today))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(PeriodTotals::of_lines(&lines))
-}
-
-impl PeriodTotals {
-    /// Adds up the lines of a list (the [`status_line`] of each of its documents).
-    pub fn of_lines(lines: &[StatusLine]) -> PeriodTotals {
-        let mut out = PeriodTotals {
-            count: lines.len(),
-            total: Amount::ZERO,
-            vat: Amount::ZERO,
-            penalties: Amount::ZERO,
-        };
-        for line in lines {
-            out.total += line.signed_total;
-            out.vat += line.signed_vat;
-            out.penalties += line.penalty;
-        }
-        out
-    }
-}
-
-/// A document's `(vat, total)` signed by the change of the liabilities
-/// ([`StatusLine::signed_total`]); also used for the documents of `vat.taxInvoice.generate`.
-pub(crate) fn signed_amounts(doc: &Document) -> Result<(Amount, Amount)> {
-    if doc.doc_type == TAX_ADJUSTMENT {
-        let (vat, _, total) = docs::tax_adjustment::signed_change(doc)?;
-        Ok((vat, total))
-    } else {
-        Ok((
-            sum_of(doc, InvoiceTotals::F.vat)?,
-            sum_of(doc, InvoiceTotals::F.total)?,
-        ))
-    }
-}
-
-/// Issued documents (tax invoices and adjustments, not marked for deletion) dated in a range,
-/// in date order.
-pub fn issued_documents(
-    ctx: &dyn PostingReads,
-    org: &Id,
-    from: NaiveDate,
-    to: NaiveDate,
-) -> Result<Vec<Document>> {
-    let docs = ctx.all_documents(&DocFilter {
-        org: Some(*org),
-        types: Some(vec![TAX_INVOICE.into(), TAX_ADJUSTMENT.into()]),
-        from: Some(from),
-        to: Some(to),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    })?;
-    Ok(docs)
 }

@@ -19,7 +19,7 @@
 //! }
 //! ```
 
-use kernel::{Amount, Date, Period};
+use module_sdk_ledger::kernel::{Amount, Date, Period};
 
 use super::status::{FopStatus, StatusReason};
 

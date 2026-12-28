@@ -8,10 +8,14 @@
 //! compensating liabilities, and the signatures of the commission, the materially responsible
 //! person and the chief accountant.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Align, Col, Signature, Table};
-use print::format;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::UNTAXED_USE;
@@ -26,7 +30,7 @@ use crate::print::common::{
 #[serde(rename_all = "camelCase")]
 struct UntaxedUseData {
     frame: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     number: String,
     date: String,
@@ -144,16 +148,11 @@ impl PrintForm for UntaxedUseAct {
             responsible: [Signature::new(
                 "Матеріально відповідальна особа",
                 "",
-                &engine::kernel::SignatoryName::BLANK,
+                &SignatoryName::BLANK,
             )
             .to_json()],
             accounting_note: "Відмітка бухгалтерії: податкові зобов'язання за п. 198.5 ПКУ нараховано.",
-            chief_accountant: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            chief_accountant: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

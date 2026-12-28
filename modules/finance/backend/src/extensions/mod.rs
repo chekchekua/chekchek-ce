@@ -8,7 +8,7 @@
 pub mod contract;
 pub mod debt_on_bank;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions; keep the order of the extensions of one target.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -16,8 +16,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .extend::<debt_on_bank::DebtOnBankReceipt>()
         .extend::<debt_on_bank::DebtOnBankPayment>();
     // «Вид договору» and «Вид діяльності» of a contract derived from «Вид фінансового договору»
-    m.contribute::<engine::core_catalogs::ContractTermSources>(
-        engine::core_catalogs::ContractTermSource {
+    m.contribute::<module_sdk_ledger::core_catalogs::ContractTermSources>(
+        module_sdk_ledger::core_catalogs::ContractTermSource {
             field: contract::ContractTerms::F.fin_kind.name(),
             hint: contract::terms_of,
         },

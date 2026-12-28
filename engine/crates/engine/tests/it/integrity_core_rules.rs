@@ -140,6 +140,29 @@ fn app() -> TestApp {
                                         .dr_subs([bank.to_string()]),
                                 );
                             }
+                            // The money of a currency account in hryvnias on 311: an earlier
+                            // «Введення залишків» posted a row without a currency so.
+                            "currencyOn311" => {
+                                let bank = id("bank").unwrap();
+                                let amount = Amount::from_int(4100);
+                                set.regs.extend(
+                                    engine::cash::CashMove::of(
+                                        engine::cash::HolderKind::Bank,
+                                        Some(engine::cash::HolderRef::new(bank)),
+                                        kernel::Currency::UAH,
+                                        engine::cash::MoneyNature::OtherIncome,
+                                    )
+                                    .valued(
+                                        kernel::Valued::new(kernel::CurAmount::uah(amount), amount)
+                                            .unwrap(),
+                                    )
+                                    .unwrap()
+                                    .movements(),
+                                );
+                                set.entry(
+                                    GlEntry::new("311", "719", amount).dr_subs([bank.to_string()]),
+                                );
+                            }
                             // A module document that moves the auxiliary account 00 of the opening
                             // balances without being declared an opening.
                             "on00" => {
@@ -332,6 +355,44 @@ fn an_entry_of_another_organization_on_a_document_is_rolled_back() {
     };
     assert_eq!(violations[0].code, "engine.entry_org_is_recorder_org");
     assert_eq!(violations[0].details["org"], json!(other));
+}
+
+/// The balance of a currency account on 311 has no amount in the currency: the full check names the
+/// account, the currency and the sum. A hryvnia account on 311 is right. The rule warns, so its row
+/// is among the `findings`, not the `violations` that block a commit or a closing.
+#[test]
+fn a_currency_bank_account_with_a_balance_on_311_is_reported() {
+    const RULE: &str = "engine.currency_money_on_hryvnia_account";
+    fn reported(f: &mut Fx) -> Vec<Value> {
+        let r = f.t.ok("integrity.start", json!({}));
+        assert_eq!(r["violations"], json!([]));
+        // The answer has no `findings` when there are none.
+        r["findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["rule"] == RULE)
+            .cloned()
+            .collect()
+    }
+
+    let mut f = fx();
+    let uah =
+        f.t.bank_account(f.org, "Поточний рахунок", "UAH", json!({}));
+    f.posted("2026-03-10", json!({"case": "currencyOn311", "bank": uah}));
+    assert_eq!(reported(&mut f), Vec::<Value>::new());
+
+    let usd =
+        f.t.bank_account(f.org, "Валютний рахунок USD", "USD", json!({}));
+    f.posted("2026-03-11", json!({"case": "currencyOn311", "bank": usd}));
+    let rows = reported(&mut f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let v = &rows[0];
+    assert_eq!(v["outcome"], "WARN");
+    assert_eq!(v["details"]["account"], "311");
+    assert_eq!(v["details"]["holder"], json!(usd));
+    assert_eq!(v["details"]["currency"], "USD");
+    assert_eq!(v["details"]["balance"], "4100.00");
 }
 
 #[test]

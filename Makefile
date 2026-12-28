@@ -41,9 +41,13 @@ WEB_BUILD_FLAGS ?= --wasm
 SAMPLES_DIR ?= $(ROOT)/print-samples
 
 APP := $(ROOT)/engine/app
-# the client packages of the modules over the books (modules/<code>/client): each a package over
-# the client of engine/app, tested on the versions of engine/app/pubspec.lock
-MODULE_CLIENTS := $(patsubst %/pubspec.yaml,%,$(wildcard $(ROOT)/modules/*/client/pubspec.yaml))
+# the client is a pub workspace (pubspec.yaml): the shell engine/app, a package per module
+# (modules/<code>/client), the composition with the entry point (edition/client)
+APP_PACKAGES := $(APP)/tool/packages.sh
+APP_ENTRY := $(ROOT)/edition/client/lib/main.dart
+# the module clients outside the workspace (extensions, as modules/sample/client): each a package
+# with a resolution of its own over the client, tested on the versions of pubspec.lock
+MODULE_CLIENTS = $(filter-out $(addprefix $(ROOT)/,$(shell "$(APP_PACKAGES)" list)),$(patsubst %/pubspec.yaml,%,$(wildcard $(ROOT)/modules/*/client/pubspec.yaml)))
 TARGET := $(or $(CARGO_TARGET_DIR),$(ROOT)/target)
 LEDGERD_RELEASE := $(TARGET)/release/ledgerd
 LEDGERD_DEBUG := $(TARGET)/debug/ledgerd
@@ -54,7 +58,7 @@ TEST_PACKS := $(if $(OBLIK_DATA_PACKS),,OBLIK_DATA_PACKS="$(ROOT)/engine/crates/
 BUILD_MARK := $(shell git -C "$(ROOT)" describe --always --dirty 2>/dev/null || echo source)
 
 .PHONY: help build build-web build-desktop smoke test rust-test app-deps app-test app-lint app-unit-test \
-	modules-client-test lint rust-lint rust-style arch check audit licenses api-docs print-samples \
+	app-modules-test modules-client-test lint rust-lint rust-style arch check audit licenses api-docs print-samples \
 	module-check module-new-check
 
 help: ## Every target with its description
@@ -71,13 +75,13 @@ build: build-web ## ledgerd (release) with the web client embedded: target/relea
 # The web client ledgerd embeds (server/build.rs reads engine/app/build/web): no CDN, so it works
 # offline, and the API on the page's own origin.
 build-web: app-deps ## The web client for ledgerd into engine/app/build/web
-	cd "$(APP)" && $(FLUTTER) build web --release $(WEB_BUILD_FLAGS) --no-web-resources-cdn \
+	cd "$(APP)" && $(FLUTTER) build web --release -t $(APP_ENTRY) $(WEB_BUILD_FLAGS) --no-web-resources-cdn \
 	  --dart-define=OBLIK_EMBEDDED=true --dart-define=OBLIK_BUILD=$(BUILD_MARK)
 
 # The desktop window starts the ledgerd next to its executable (core/local_backend), so the
 # release ledgerd of `make build` is copied into the bundle.
 build-desktop: build ## Linux desktop client (GTK 3) with ledgerd beside it: engine/app/build/linux/x64/release/bundle
-	cd "$(APP)" && $(FLUTTER) build linux --release \
+	cd "$(APP)" && $(FLUTTER) build linux --release -t $(APP_ENTRY) \
 	  --dart-define=OBLIK_DESKTOP=true --dart-define=OBLIK_BUILD=$(BUILD_MARK)
 	cp "$(LEDGERD_RELEASE)" "$(APP)/build/linux/x64/release/bundle/"
 	@echo "==> $(APP)/build/linux/x64/release/bundle/chekchek"
@@ -87,7 +91,7 @@ build-desktop: build ## Linux desktop client (GTK 3) with ledgerd beside it: eng
 # server is set from this computer, a base is created, the server stops on request.
 smoke: ## After make build: start ledgerd app on a fresh data folder, check /health, the client, the help, a new base, shutdown
 	@[[ -x "$(LEDGERD_RELEASE)" ]] || { echo "no $(LEDGERD_RELEASE): make build first" >&2; exit 2; }
-	@dir="$$(mktemp -d)"; out="$$dir/stdout.log"; \
+	@set -euo pipefail; dir="$$(mktemp -d)"; out="$$dir/stdout.log"; \
 	"$(LEDGERD_RELEASE)" app --data-dir "$$dir/data" --port 0 --no-browser >"$$out" 2>"$$dir/stderr.log" & pid=$$!; \
 	trap 'kill $$pid 2>/dev/null || true; rm -rf "$$dir"' EXIT; \
 	url=""; for _ in $$(seq 1 300); do \
@@ -118,22 +122,25 @@ rust-test: ## Rust: build every test binary, then run all the tests without stop
 	$(CARGO) test --locked --workspace --no-run
 	$(CARGO) test --locked --workspace --no-fail-fast
 
-app-deps: ## flutter pub get of the client, on the versions of pubspec.lock
+app-deps: ## flutter pub get of the client (the whole workspace), on the versions of pubspec.lock
 	cd "$(APP)" && $(FLUTTER) pub get --enforce-lockfile
 
-app-test: app-lint app-unit-test modules-client-test ## Flutter: dart format, flutter analyze, then the tests of the client and of the module clients
+app-test: app-lint app-unit-test app-modules-test modules-client-test ## Flutter: dart format, flutter analyze, then the tests of every package of the client
 
-app-lint: app-deps ## Flutter: dart format check and flutter analyze of the client
-	cd "$(APP)" && $(DART) format --output=none --set-exit-if-changed lib test integration_api
-	cd "$(APP)" && $(FLUTTER_ANALYZE) --no-pub
+app-lint: app-deps ## Flutter: dart format check and flutter analyze of every package of the client
+	cd "$(ROOT)" && $(DART) format --output=none --set-exit-if-changed $$("$(APP_PACKAGES)" sources)
+	cd "$(ROOT)" && $(FLUTTER_ANALYZE) --no-pub $$("$(APP_PACKAGES)" list)
 
-app-unit-test: app-deps ## Flutter: the unit and widget tests of the client (no server needed)
-	cd "$(APP)" && $(FLUTTER_TEST) --no-pub $(FLUTTER_TEST_ARGS)
+app-unit-test: app-deps ## Flutter: the unit and widget tests of the shell and of the composition (no server needed)
+	FLUTTER_TEST='$(FLUTTER_TEST)' "$(APP_PACKAGES)" test-shell $(FLUTTER_TEST_ARGS)
 
-modules-client-test: app-deps ## Flutter: each module client (modules/*/client): format, analyze, tests on engine/app/pubspec.lock
+app-modules-test: app-deps ## Flutter: the unit and widget tests of the module packages of the workspace
+	FLUTTER_TEST='$(FLUTTER_TEST)' "$(APP_PACKAGES)" test-modules $(FLUTTER_TEST_ARGS)
+
+modules-client-test: app-deps ## Flutter: each module client outside the workspace: format, analyze, tests on pubspec.lock
 	@for c in $(MODULE_CLIENTS); do \
 	  echo "==> $${c#$(ROOT)/}"; \
-	  (cd "$$c" && cp "$(APP)/pubspec.lock" pubspec.lock && \
+	  (cd "$$c" && cp "$(ROOT)/pubspec.lock" pubspec.lock && \
 	    $(FLUTTER) pub get >/dev/null && \
 	    $(DART) format --output=none --set-exit-if-changed lib test && \
 	    $(FLUTTER_ANALYZE) --no-pub && $(FLUTTER_TEST) --no-pub $(FLUTTER_TEST_ARGS)); \

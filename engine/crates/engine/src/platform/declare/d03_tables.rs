@@ -377,19 +377,44 @@ fn migration_ids(b: &AppBuilder, out: &mut Vec<Finding>) {
     }
 }
 
+fn report(out: &mut Vec<Finding>, module: &str, table: &str, body: String) {
+    out.push(finding(
+        Check::D03,
+        MODE,
+        module,
+        format!("table:{table}"),
+        body,
+    ));
+}
+
 pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
     migration_ids(b, out);
+    owners_of_tables(b, out);
     let declared = declared(b);
-    let mut push = |module: &str, table: &str, body: String| {
-        out.push(finding(
-            Check::D03,
-            MODE,
-            module,
-            format!("table:{table}"),
-            body,
-        ));
-    };
-    // The declarations: the owner of a table is the module that declares it.
+    for m in &b.migrations {
+        let Some(module) = owner(b, m.id).filter(|o| !o.is_empty()) else {
+            continue;
+        };
+        let sql = m.sql_text();
+        foreign_tables(&declared, module, m, &sql, out);
+        for table in derived_unique(&sql) {
+            report(
+                out,
+                module,
+                &table,
+                format!(
+                    "похідна таблиця «{table}» з ключем UNIQUE (міграція «{}»): унікальність, що \
+                     відмовляє в записі, — ключ первинної таблиці; похідний рядок запису не вирішує",
+                    m.id
+                ),
+            );
+        }
+        object_names(module, m, &sql, out);
+    }
+}
+
+/// The owner of a table is the module that declares it.
+fn owners_of_tables(b: &AppBuilder, out: &mut Vec<Finding>) {
     for t in &b.tables {
         let module = t.module.as_str();
         let want = owner_segment(module);
@@ -399,7 +424,8 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
         if !one_segment {
-            push(
+            report(
+                out,
                 module,
                 t.table.name(),
                 format!(
@@ -409,7 +435,8 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
                 ),
             );
         } else if t.table.owner() != want {
-            push(
+            report(
+                out,
                 module,
                 t.table.name(),
                 format!(
@@ -421,84 +448,81 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             );
         }
     }
-    // Checks migration DDL: it may use only the module's own declared tables, with objects named
-    // after them.
-    for m in &b.migrations {
-        let Some(module) = owner(b, m.id).filter(|o| !o.is_empty()) else {
+}
+
+/// The DDL of a migration uses only the module's own declared tables.
+fn foreign_tables(
+    declared: &std::collections::HashMap<&'static str, &str>,
+    module: &str,
+    m: &store::Migration,
+    sql: &str,
+    out: &mut Vec<Finding>,
+) {
+    let mut seen: Vec<String> = Vec::new();
+    for (_, table) in ddl_tables(sql) {
+        if seen.contains(&table) {
             continue;
-        };
-        let mut seen: Vec<String> = Vec::new();
-        let sql = m.sql_text();
-        for (_, table) in ddl_tables(&sql) {
-            if seen.contains(&table) {
-                continue;
-            }
-            seen.push(table.clone());
-            let why = match declared.get(table.as_str()) {
-                Some(d) if *d == module => None,
-                Some(d) if *d == CORE_MODULE => Some(format!(
-                    "таблиця «{table}» поза простором модуля ({}): це таблиця ядра (міграція «{}»)",
-                    owner_segment(module),
-                    m.id
-                )),
-                Some(d) => Some(format!(
-                    "таблиця «{table}» поза простором модуля ({}): її оголосив модуль «{d}» \
-                     (міграція «{}»)",
-                    owner_segment(module),
-                    m.id
-                )),
-                None => Some(format!(
-                    "таблиця «{table}» не оголошена: кожна таблиця — оголошення table!{{tier, \
-                     owner, entity}} модуля, що її створює (ModuleBuilder::tables; міграція «{}»)",
-                    m.id
-                )),
-            };
-            if let Some(body) = why {
-                push(module, &table, body);
-            }
         }
-        for table in derived_unique(&sql) {
-            push(
+        seen.push(table.clone());
+        let why = match declared.get(table.as_str()) {
+            Some(d) if *d == module => None,
+            Some(d) if *d == CORE_MODULE => Some(format!(
+                "таблиця «{table}» поза простором модуля ({}): це таблиця ядра (міграція «{}»)",
+                owner_segment(module),
+                m.id
+            )),
+            Some(d) => Some(format!(
+                "таблиця «{table}» поза простором модуля ({}): її оголосив модуль «{d}» \
+                 (міграція «{}»)",
+                owner_segment(module),
+                m.id
+            )),
+            None => Some(format!(
+                "таблиця «{table}» не оголошена: кожна таблиця — оголошення table!{{tier, \
+                 owner, entity}} модуля, що її створює (ModuleBuilder::tables; міграція «{}»)",
+                m.id
+            )),
+        };
+        if let Some(body) = why {
+            report(out, module, &table, body);
+        }
+    }
+}
+
+/// The objects of a migration are named after their tables.
+fn object_names(module: &str, m: &store::Migration, sql: &str, out: &mut Vec<Finding>) {
+    for (kind, object, table) in ddl_objects(sql) {
+        // The guard triggers are generated from the mutability of the declarations and set by
+        // the frame of the opening: no module writes a trigger.
+        if kind == store::table::Object::Trigger {
+            report(
+                out,
                 module,
                 &table,
                 format!(
-                    "похідна таблиця «{table}» з ключем UNIQUE (міграція «{}»): унікальність, що \
-                     відмовляє в записі, — ключ первинної таблиці; похідний рядок запису не вирішує",
+                    "тригер «{object}» таблиці «{table}» у DDL модуля: тригери будує рамка з \
+                     оголошення table!{{mutability}} (міграція «{}»)",
                     m.id
                 ),
             );
+            continue;
         }
-        for (kind, object, table) in ddl_objects(&sql) {
-            // The guard triggers are generated from the mutability of the declarations and set by
-            // the frame of the opening: no module writes a trigger.
-            if kind == store::table::Object::Trigger {
-                push(
-                    module,
-                    &table,
-                    format!(
-                        "тригер «{object}» таблиці «{table}» у DDL модуля: тригери будує рамка з \
-                         оголошення table!{{mutability}} (міграція «{}»)",
-                        m.id
-                    ),
-                );
-                continue;
-            }
-            let named = store::table::object_table(&object, kind).map(|(t, _)| t);
-            if named != Some(table.as_str()) {
-                let (what, rule) = match kind {
-                    store::table::Object::Index => ("індекс", "__ix_"),
-                    store::table::Object::Trigger => ("тригер", "__trg_"),
-                };
-                push(
-                    module,
-                    &table,
-                    format!(
-                        "{what} «{object}» таблиці «{table}» названо не за правилом \
-                         <таблиця>{rule}<що> (міграція «{}»)",
-                        m.id
-                    ),
-                );
-            }
+        let named = store::table::object_table(&object, kind).map(|(t, _)| t);
+        if named != Some(table.as_str()) {
+            let (what, rule) = match kind {
+                store::table::Object::Index => ("індекс", "__ix_"),
+                store::table::Object::Trigger => ("тригер", "__trg_"),
+            };
+            report(
+                out,
+                module,
+                &table,
+                format!(
+                    "{what} «{object}» таблиці «{table}» названо не за правилом \
+                     <таблиця>{rule}<що> (міграція «{}»)",
+                    m.id
+                ),
+            );
         }
     }
 }

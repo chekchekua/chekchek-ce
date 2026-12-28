@@ -28,18 +28,17 @@ pub mod print {
 
 use std::collections::HashMap;
 
-use engine::acc;
-use engine::core_catalogs::IncomeItem;
-use engine::document::Phase;
-use engine::kinds::{ExpenseItem, Item};
-use engine::links::Executes;
-use engine::ports::NaturalLossNorms;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::ports::NaturalLossNorms;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, FromBasis, Kind,
     Link, Ref, Remainder, Taken, TypedRow,
 };
-use kernel::Rounding;
 
 use super::common::{
     path, rate_before, row_msg, s282, s285, scope_of, store_field_name, store_for_recalc,
@@ -47,7 +46,8 @@ use super::common::{
 };
 use super::fields::{StoreField, inventory_choices, store_item};
 use super::retail_inventory::{InventoryHeader, RetailInventory, count_rows};
-use crate::domain::markup::no_rate_error;
+use super::shortage_vat::{ConditionalVat, ShortageGoods, reduced_rate_warnings};
+use crate::domain::markup::{MarkupRate, no_rate_error};
 use crate::model::catalogs::Store;
 use crate::model::items::{SHORTAGE_ITEM, SURPLUS_ITEM};
 use crate::model::policy::RetailPolicy;
@@ -55,13 +55,14 @@ use crate::queries::prices::{current_price, fallback_price};
 use crate::queries::stock::{doc_moment, stock_balances};
 use crate::registers::{RetailStockRecord, stock_movement};
 use crate::rules::notices::RetailNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::vat::compensated::{LossPart, LossRow};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Залік пересортиці в магазині».
     pub RetailRegradingOffset = "retail.regrading_offset"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailRegradingOffset => header = OffsetHeader, tables = OffsetTables, totals = OffsetTotals
 );
 
@@ -90,6 +91,7 @@ pub struct OffsetHeader {
     /// ПКУ; set by the program for a VAT payer).
     #[field(
         label = "Нараховувати ПЗ з ПДВ (п. 198.5 ПКУ)",
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
         hint = "Сумова різниця нестачі без винних — як нестача понад норми природного убутку (Положення № 879, розд. IV п. 5): ПЗ з ПДВ від собівартості різниці і зведена ПН типу 13. Позначка стоїть сама, її можна зняти — тоді попередження",
         derived(crate::documents::derived::PAYER_MARK, &["date"])
     )]
@@ -182,7 +184,7 @@ impl OffsetLine {
 
 /// The pairs with their values and the markup of their difference at the document's moment.
 pub fn offset_lines(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
     policy: &RetailPolicy,
@@ -220,10 +222,9 @@ pub fn offset_lines(
         };
         let offset = shortage_sale.min_of(surplus_sale);
         let moved_markup = if policy.per_item(store.item_accounting) && !offset.is_zero() {
-            let rate = rate_before(ctx, doc, policy, &scope_of(store, policy, Some(a)))?
-                .rate
-                .ok_or_else(|| no_rate_error(&store.name))?;
-            rate.markup_of(offset)
+            offset_markup(ctx, doc, store, policy, a)?
+                .ok_or_else(|| no_rate_error(&store.name))?
+                .markup_of(offset)
         } else {
             Amount::ZERO
         };
@@ -240,6 +241,35 @@ pub fn offset_lines(
         });
     }
     Ok(out)
+}
+
+/// The average markup percentage of the missing goods of a pair at the moment of the document.
+/// `None` when nothing in its scope has a sale value.
+fn offset_markup(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    store: &Store,
+    policy: &RetailPolicy,
+    missing: Ref<Item>,
+) -> Result<Option<MarkupRate>> {
+    Ok(rate_before(ctx, doc, policy, &scope_of(store, policy, Some(missing)))?.rate)
+}
+
+/// The purchase cost of `offset`, the sale value at which the posted offset `doc` put the found goods
+/// in the place of the goods `missing` on 282: less the markup in it. A markup kept for the whole
+/// store does not move with the goods, so no entry names it.
+pub(crate) fn offset_at_cost(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    missing: Ref<Item>,
+    offset: Amount,
+) -> Result<Amount> {
+    let header = OffsetHeader::read(&doc.header)?;
+    let store = store_of(ctx, doc, header.store.store)?;
+    let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
+    let rate = offset_markup(ctx, doc, &store, &policy, missing)?
+        .ok_or_else(|| no_rate_error(&store.name))?;
+    Ok(offset - rate.markup_of(offset))
 }
 
 /// The count of an offset (its field «Інвентаризація»).
@@ -281,7 +311,7 @@ pub fn offsets_of(
 
 /// What the posted offsets among `docs` took: for each item, the quantity of its shortage offset
 /// and the quantity of its surplus offset. [`offsets_of`] and the remainder of a count (the
-/// documents that took from it, `engine::typed::Taken`) use this one count.
+/// documents that took from it, `module_sdk_ledger::typed::Taken`) use this one count.
 pub fn offsets_in(docs: &[Document]) -> Result<(Offsets, Offsets)> {
     let mut short: Offsets = HashMap::new();
     let mut surplus: Offsets = HashMap::new();
@@ -302,7 +332,7 @@ pub fn offsets_in(docs: &[Document]) -> Result<(Offsets, Offsets)> {
 
 /// A count's item shortages (as positive quantities) and surpluses.
 fn count_diffs(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     count: &Document,
     store: &Store,
 ) -> Result<(Offsets, Offsets)> {
@@ -353,11 +383,11 @@ pub struct ShortageLeft {
 
 /// For each item, the shortage that a count found and the part of it that the documents which took
 /// from the count did not take: its regrading offsets and the write-offs already posted on it, of
-/// any date (`took` holds the documents of [`engine::typed::Taken`]; the write-off being filled or
-/// checked is left out). Otherwise a second write-off «на підставі» would be offered the same
-/// shortages.
+/// any date (`took` holds the documents of [`module_sdk_ledger::typed::Taken`]; the write-off being
+/// filled or checked is left out). Otherwise a second write-off «на підставі» would be offered the
+/// same shortages.
 pub fn shortage_left(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     count: &Document,
     store: &Store,
     took: &[Document],
@@ -398,7 +428,7 @@ pub fn shortage_left(
 /// from the count did not take: its regrading offsets and the surpluses already posted on it
 /// (`took`, as in [`shortage_left`]).
 pub fn surplus_left(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     count: &Document,
     store: &Store,
     took: &[Document],
@@ -439,9 +469,9 @@ impl DocumentType for RetailRegradingOffsetType {
             ("offset", "Зараховано (у цінах продажу)"),
             ("shortageDifference", "Нестача понад вартість лишку"),
             ("surplusDifference", "Лишок понад вартість нестачі"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
-        .moves(&[engine::vat::VAT_EVENTS, RetailStockRecord::CODE])
+        .moves(&[module_sdk_ledger::vat::VAT_EVENTS, RetailStockRecord::CODE])
         .number_prefix("ЗПР-")
         .based_on_type::<RetailInventory>()
         .base_date(
@@ -453,14 +483,14 @@ impl DocumentType for RetailRegradingOffsetType {
         // «Інвентаризація»; that field is checked against the store and read by the posting.
         .base_side_none("the count only fills the store and the field «Інвентаризація»; that field is checked against the store and is what the accounting reads")
         // The count only fills the store: it names no deal.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .header_of::<OffsetHeader>()
         .tables_of::<OffsetTables>()
     }
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -471,7 +501,11 @@ impl DocumentType for RetailRegradingOffsetType {
     }
 
     /// Computes the values of the pairs (the VAT flag is a derived field, `documents::derived`).
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = OffsetHeader::read_draft(&doc.header).value;
@@ -514,7 +548,7 @@ impl DocumentType for RetailRegradingOffsetType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -536,6 +570,27 @@ impl DocumentType for RetailRegradingOffsetType {
         Ok(())
     }
 
+    /// The rates of the purchases are in the documents that brought the goods, so their warning comes
+    /// with the posting.
+    fn check_books(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        let mark = OffsetHeader::F.conditional_supply;
+        if phase == Phase::Commit
+            && out.shows_warnings()
+            && doc.header.read(mark)? == Some(true)
+            && ctx.is_vat_payer(&doc.org, doc.date)?
+        {
+            let lost = lost_rows(ctx, doc)?;
+            out.notices(reduced_rate_warnings(ctx, doc, &lost, mark.name())?);
+        }
+        Ok(())
+    }
+
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         post(ctx, doc)
     }
@@ -543,151 +598,186 @@ impl DocumentType for RetailRegradingOffsetType {
 
 /// The movements of an offset (the table of the entries is in the documentation of the module).
 fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-    let h = OffsetHeader::read(&doc.header)?;
-    let store = store_of(ctx, doc, h.store.store)?;
+    let header = OffsetHeader::read(&doc.header)?;
+    let store = store_of(ctx, doc, header.store.store)?;
     store.require_sale_prices(store_field_name())?;
     let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
-    let shortage: Ref<ExpenseItem> = Ref::new(
-        ctx.require_catalog_by_code(ExpenseItem::CODE, SHORTAGE_ITEM)?
-            .id,
-    );
-    let income: Ref<IncomeItem> = Ref::new(
-        ctx.require_catalog_by_code(IncomeItem::CODE, SURPLUS_ITEM)?
-            .id,
-    );
+    let shortage = ctx.require_catalog_by_code(ExpenseItem::CODE, SHORTAGE_ITEM)?;
+    let income = ctx.require_catalog_by_code(IncomeItem::CODE, SURPLUS_ITEM)?;
+    let offset = Offset {
+        doc,
+        store,
+        policy,
+        shortage: Ref::new(shortage.id),
+        income: Ref::new(income.id),
+    };
     // saturate: a blank flag is off (the fill sets it)
-    let conditional_vat =
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        h.conditional_supply.unwrap_or(false) && ctx.is_vat_payer(&doc.org, doc.date)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-    let mut conditional: std::collections::BTreeMap<engine::vat::VatRate, (Amount, Amount)> =
-        std::collections::BTreeMap::new();
+    let conditional = header.conditional_supply.unwrap_or(false);
+    let conditional = conditional && ctx.is_vat_payer(&doc.org, doc.date)?;
+    let mut vat = ConditionalVat::new(ctx, doc, offset.shortage)?;
+    let mut missing = ShortageGoods::new(ctx, doc, &offset.store)?;
+
     let mut set = MovementSet::new();
-    for l in offset_lines(ctx, doc, &store, &policy)? {
-        let (a, b) = (Some(l.shortage_item), Some(l.surplus_item));
-        let mut offset = acc::entry(s282(&store, b), s282(&store, a), l.offset)
-            .content(format!("Залік пересортиці, {}", doc.number));
-        if !l.qty.is_zero() {
-            offset = offset.dr_qty(l.qty).cr_qty(l.qty);
+    for line in offset_lines(ctx, doc, &offset.store, &offset.policy)? {
+        offset.goods(&line, &mut set);
+        let difference = line.difference();
+        let bought = difference_base(&mut missing, &line)?;
+        if difference.is_negative() {
+            offset.shortage_left(&line, &mut set);
+            if conditional {
+                let content = "ПДВ на нестачу від пересортиці (п. 198.5 ПКУ)";
+                let lost = missing.by_rate(Some(line.shortage_item), bought)?;
+                vat.accrue(&lost, content, &mut set)?;
+            }
+        } else if difference.is_positive() {
+            offset.surplus_left(&line, &mut set);
+        }
+        offset.stock(&line, &mut set);
+    }
+    vat.events(&mut set);
+    Ok(set)
+}
+
+/// What the uncovered part of the shortage of a pair charges the VAT on: its share by sale value of
+/// the purchase cost of the missing goods. Every pair takes its missing goods from the store.
+fn difference_base(missing: &mut ShortageGoods<'_>, line: &OffsetLine) -> Result<LossPart> {
+    if missing.charges_cost() {
+        return Ok(LossPart {
+            qty: line.qty,
+            base: line.rest(),
+        });
+    }
+    let shortage = line.shortage_sale.decimal();
+    // saturate: goods without a sale value leave no difference
+    let uncovered = (-line.difference()).max_of(Amount::ZERO).decimal();
+    let (Some(share), Some(whole)) = (
+        uncovered.checked_div(shortage),
+        shortage.checked_div(uncovered),
+    ) else {
+        return missing.take(Some(line.shortage_item), line.qty, Amount::ZERO);
+    };
+    let cost = Amount::new(line.rest().decimal() * whole);
+    let all = missing.take(Some(line.shortage_item), line.qty, cost)?;
+    Ok(LossPart {
+        qty: all.qty,
+        base: Amount::new(all.base.decimal() * share),
+    })
+}
+
+/// An offset being posted.
+struct Offset<'a> {
+    doc: &'a Document,
+    store: Store,
+    policy: RetailPolicy,
+    shortage: Ref<ExpenseItem>,
+    income: Ref<IncomeItem>,
+}
+
+impl Offset<'_> {
+    /// The surplus goods take the place of the missing ones on 282, with their markup.
+    fn goods(&self, line: &OffsetLine, set: &mut MovementSet) {
+        let (store, number) = (&self.store, &self.doc.number);
+        let (missing, found) = (Some(line.shortage_item), Some(line.surplus_item));
+        let mut offset = acc::entry(s282(store, found), s282(store, missing), line.offset)
+            .content(format!("Залік пересортиці, {number}"));
+        if !line.qty.is_zero() {
+            offset = offset.dr_qty(line.qty).cr_qty(line.qty);
         }
         set.entry(offset);
-        if !l.moved_markup.is_zero() {
+        if !line.moved_markup.is_zero() {
             // 285 kept per item: the markup inside the value offset moves with the goods
             set.entry(
                 acc::entry(
-                    s285(&store, &policy, a),
-                    s285(&store, &policy, b),
-                    l.moved_markup,
+                    s285(store, &self.policy, missing),
+                    s285(store, &self.policy, found),
+                    line.moved_markup,
                 )
-                .content(format!(
-                    "Торгова націнка зарахованих товарів, {}",
-                    doc.number
-                )),
+                .content(format!("Торгова націнка зарахованих товарів, {number}")),
             );
         }
-        let d = l.difference();
-        if d.is_negative() {
-            // Положення № 879, розд. IV п. 5: «сумові різниці … віднесено на винних осіб. Якщо
-            // винних не встановлено, то ці різниці відносяться до нестач понад норми природного
-            // убутку», so the difference is written off as a shortage without culprits.
-            let cost = l.rest();
-            set.entry(
-                acc::entry(
-                    acc::SHORTAGES_AND_SPOILAGE.with(Some(shortage)),
-                    s282(&store, a),
-                    cost,
-                )
-                .content(format!(
-                    "Нестача від пересортиці понад вартість лишку, {}",
-                    doc.number
-                )),
-            );
-            set.entry(
-                acc::entry(s285(&store, &policy, a), s282(&store, a), l.markup).content(format!(
-                    "Списання торгової націнки на нестачу від пересортиці, {}",
-                    doc.number
-                )),
-            );
-            // Under П(С)БО 9 п. 27 it is kept off-balance on 072 until the culprits are found.
-            set.entry(
-                GlEntry::debit_only(acc::UNCOMPENSATED_SHORTAGES.code(), cost)
-                    .content(format!("Нестача до встановлення винних, {}", doc.number)),
-            );
-            if conditional_vat {
-                let rate = engine::vat::item_rate_of(ctx, l.shortage_item, &rates)?;
-                if let Some(percent) = rates.percent(rate)
-                    && !percent.is_zero()
-                {
-                    // Under п. 198.5 «г» ПКУ the event's liability is on 641; the VAT on the cost
-                    // is calculated to the kopeck (п. 4 абз. 2 Порядку № 1307).
-                    let vat = cost.percent(percent, Rounding::Kopeck);
-                    set.entry(engine::vat::liability::direct(
-                        acc::entry(
-                            acc::OTHER_OPERATING_EXPENSE_ITEMS.with(Some(shortage)),
-                            acc::TAX_LIABILITIES.with((
-                                None,
-                                None,
-                                engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
-                            )),
-                            vat,
-                        )
-                        .content(format!(
-                            "ПДВ на нестачу від пересортиці (п. 198.5 ПКУ), {}",
-                            doc.number
-                        )),
-                        engine::vat::liability::vat_tax_id(ctx)?.as_deref(),
-                    ));
-                    let e = conditional
-                        .entry(rate)
-                        .or_insert((Amount::ZERO, Amount::ZERO));
-                    e.0 += cost;
-                    e.1 += vat;
-                }
-            }
-        } else if d.is_positive() {
-            // п. 5: «у разі, коли вартість лишків … перевищує вартість нестач, ця різниця
-            // відноситься на збільшення даних обліку відповідних запасів та доходів»
-            set.entry(
-                acc::entry(
-                    s282(&store, b),
-                    acc::OTHER_OPERATING_INCOME_ITEMS.with(Some(income)),
-                    l.rest(),
-                )
-                .content(format!(
-                    "Лишок від пересортиці понад вартість нестачі, {}",
-                    doc.number
-                )),
-            );
-            set.entry(
-                acc::entry(s282(&store, b), s285(&store, &policy, b), l.markup).content(format!(
-                    "Торгова націнка на лишок від пересортиці, {}",
-                    doc.number
-                )),
-            );
-        }
+    }
+
+    /// The missing goods were worth more.
+    ///
+    /// Положення № 879, розд. IV п. 5: «сумові різниці … віднесено на винних осіб. Якщо винних не
+    /// встановлено, то ці різниці відносяться до нестач понад норми природного убутку», so the
+    /// difference is written off as a shortage without culprits.
+    fn shortage_left(&self, line: &OffsetLine, set: &mut MovementSet) {
+        let (store, number) = (&self.store, &self.doc.number);
+        let missing = Some(line.shortage_item);
+        let cost = line.rest();
+        set.entry(
+            acc::entry(
+                acc::SHORTAGES_AND_SPOILAGE.with(Some(self.shortage)),
+                s282(store, missing),
+                cost,
+            )
+            .content(format!(
+                "Нестача від пересортиці понад вартість лишку, {number}"
+            )),
+        );
+        set.entry(
+            acc::entry(
+                s285(store, &self.policy, missing),
+                s282(store, missing),
+                line.markup,
+            )
+            .content(format!(
+                "Списання торгової націнки на нестачу від пересортиці, {number}"
+            )),
+        );
+        // Under П(С)БО 9 п. 27 it is kept off-balance on 072 until the culprits are found.
+        set.entry(
+            GlEntry::debit_only(acc::UNCOMPENSATED_SHORTAGES.code(), cost)
+                .content(format!("Нестача до встановлення винних, {number}")),
+        );
+    }
+
+    /// The goods found were worth more. Положення № 879, розд. IV п. 5: «у разі, коли вартість
+    /// лишків … перевищує вартість нестач, ця різниця відноситься на збільшення даних обліку
+    /// відповідних запасів та доходів».
+    fn surplus_left(&self, line: &OffsetLine, set: &mut MovementSet) {
+        let (store, number) = (&self.store, &self.doc.number);
+        let found = Some(line.surplus_item);
+        set.entry(
+            acc::entry(
+                s282(store, found),
+                acc::OTHER_OPERATING_INCOME_ITEMS.with(Some(self.income)),
+                line.rest(),
+            )
+            .content(format!(
+                "Лишок від пересортиці понад вартість нестачі, {number}"
+            )),
+        );
+        set.entry(
+            acc::entry(
+                s282(store, found),
+                s285(store, &self.policy, found),
+                line.markup,
+            )
+            .content(format!(
+                "Торгова націнка на лишок від пересортиці, {number}"
+            )),
+        );
+    }
+
+    fn stock(&self, line: &OffsetLine, set: &mut MovementSet) {
+        let warehouse = self.store.warehouse;
         set.movement(stock_movement(
-            store.warehouse,
-            a,
+            warehouse,
+            Some(line.shortage_item),
             -1,
-            l.qty,
-            l.shortage_sale,
+            line.qty,
+            line.shortage_sale,
         ));
-        set.movement(stock_movement(store.warehouse, b, 1, l.qty, l.surplus_sale));
-    }
-    for (rate, (base, vat)) in conditional {
-        if vat.is_zero() {
-            continue;
-        }
-        set.movement(engine::vat::conditional::event(
-            &rates,
-            rate,
-            base,
-            vat,
-            &doc.doc_type,
+        set.movement(stock_movement(
+            warehouse,
+            Some(line.surplus_item),
+            1,
+            line.qty,
+            line.surplus_sale,
         ));
     }
-    Ok(set)
 }
 
 /// The invariants: a store at sale prices with item accounting; a count of the same store; every
@@ -703,130 +793,212 @@ impl DocInvariants for RetailRegradingOffset {
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
-        let doc = &draft.doc;
-        let table = OffsetTables::F.pairs;
-        let l = OffsetPair::F;
-        let Some(store) = store_for_validation(ctx, doc, draft.header.store.store, errors)? else {
+        let Some(found) = check_count(draft, ctx, errors)? else {
             return Ok(());
         };
-        if let Err(Error::Validation { messages }) = store.require_sale_prices(store_field_name()) {
-            errors.extend(messages);
-            return Ok(());
-        }
-        if !store.item_accounting {
+        let pairs = &draft.tables.pairs;
+        if pairs.is_empty() {
             errors.push(FieldError::new(
-                store_field_name(),
-                "Магазин без обліку за номенклатурою (НТТ): лишки й нестачі окремих товарів не виявляються, пересортицю не зараховують",
-            ));
-            return Ok(());
-        }
-        let inv_field = OffsetHeader::F.inventory.name();
-        let Some(count) = count_of(ctx, doc)? else {
-            errors.push(FieldError::new(inv_field, NO_COUNT));
-            return Ok(());
-        };
-        // saturate(input): `check_reads` reads a form, a card or a draft before it is saved; the
-        // generic check on save reports a malformed field
-        if InventoryHeader::read_draft(&count.header).value.store.store != Some(store.id) {
-            errors.push(FieldError::new(
-                inv_field,
-                "Інвентаризацію проведено в іншому магазині: пересортицю зараховують лише в однієї матеріально відповідальної особи (Положення № 879, розд. IV п. 5)",
-            ));
-            return Ok(());
-        }
-        if draft.tables.pairs.is_empty() {
-            errors.push(FieldError::new(
-                table.name(),
+                OffsetTables::F.pairs.name(),
                 "Додайте хоча б одну пару заліку",
             ));
             return Ok(());
         }
-        let norms = ctx.service::<dyn NaturalLossNorms>()?;
-        let (short, over) = count_diffs(ctx, &count, &store)?;
-        let (mut short_used, mut surplus_used) =
-            offsets_of(ctx, &doc.org, &AnyDocRef(count.id), Some(AnyDocRef(doc.id)))?;
-        for (i, p) in draft.tables.pairs.iter().enumerate() {
-            let at = |field: &str| path(table, i, field);
-            let msg = |m: &str| row_msg(PAIRS_LABEL, i, m);
-            let (Some(a), Some(b)) = (p.shortage_item, p.surplus_item) else {
-                let field = if p.shortage_item.is_none() {
-                    l.shortage_item.name()
-                } else {
-                    l.surplus_item.name()
-                };
-                errors.push(FieldError::new(at(field), msg("не заповнено номенклатуру")));
-                continue;
-            };
-            // saturate: a blank quantity is zero, rejected below
-            let qty = p.qty.unwrap_or_default();
-            if !qty.is_positive() {
-                errors.push(FieldError::new(
-                    at(l.qty.name()),
-                    msg("кількість заліку має бути більшою за нуль"),
-                ));
-                continue;
+
+        let (short, over) = count_diffs(ctx, &found.count, &found.store)?;
+        let (short_used, surplus_used) = offsets_of(
+            ctx,
+            &draft.doc.org,
+            &AnyDocRef(found.count.id),
+            Some(AnyDocRef(draft.doc.id)),
+        )?;
+        let mut remaining = CountDifferences {
+            count: &found.count.number,
+            short,
+            short_used,
+            over,
+            surplus_used,
+        };
+        for (i, pair) in pairs.iter().enumerate() {
+            if let Some(pair) = check_pair(ctx, i, pair, errors)? {
+                remaining.take(ctx, i, &pair, errors)?;
             }
-            if a == b {
-                errors.push(FieldError::new(
-                    at(l.surplus_item.name()),
-                    msg("нестачу й надлишок того самого товару не зараховують — це не пересортиця"),
-                ));
-                continue;
-            }
-            match (
-                norms.regrading_group(ctx, &a.id())?,
-                norms.regrading_group(ctx, &b.id())?,
-            ) {
-                (Some(ga), Some(gb)) if ga == gb => {}
-                (ga, gb) => {
-                    errors.push(FieldError::new(
-                        at(l.surplus_item.name()),
-                        msg(&format!(
-                            "«{}» і «{}» не належать до однієї групи заліку пересортиці (Положення № 879, розд. IV п. 5 — запаси однакового найменування): {}",
-                            ctx.repr(&a.id().to_string())?,
-                            ctx.repr(&b.id().to_string())?,
-                            match (ga, gb) {
-                                (None, _) | (_, None) => "у товару не вказано групи заліку".to_string(),
-                                (Some(x), Some(y)) => format!("групи заліку «{x}» і «{y}»"),
-                            }
-                        )),
-                    ));
-                    continue;
-                }
-            }
-            // saturate: an item the count did not find short (or in surplus) has none
-            let found_short = short.get(&a).copied().unwrap_or_default();
-            // saturate: a blank value reads as its default; the document invariants reject fields that
-            // must not be blank
-            let found_over = over.get(&b).copied().unwrap_or_default();
-            let used_a = short_used.entry(a).or_insert(Qty::ZERO);
-            let used_b = surplus_used.entry(b).or_insert(Qty::ZERO);
-            if qty > found_short - *used_a {
-                errors.push(FieldError::new(
-                    at(l.qty.name()),
-                    msg(&format!(
-                        "інвентаризація {} виявила нестачу «{}» {}, з неї вже зараховано {}",
-                        count.number,
-                        ctx.repr(&a.id().to_string())?,
-                        engine::format::qty(found_short),
-                        engine::format::qty(*used_a)
-                    )),
-                ));
-            } else if qty > found_over - *used_b {
-                errors.push(FieldError::new(
-                    at(l.qty.name()),
-                    msg(&format!(
-                        "інвентаризація {} виявила надлишок «{}» {}, з нього вже зараховано {}",
-                        count.number,
-                        ctx.repr(&b.id().to_string())?,
-                        engine::format::qty(found_over),
-                        engine::format::qty(*used_b)
-                    )),
-                ));
-            }
-            *used_a += qty;
-            *used_b += qty;
         }
+        Ok(())
+    }
+}
+
+/// The store and the count that an offset is based on.
+struct Counted {
+    store: Store,
+    count: Document,
+}
+
+/// The store keeps items at sale prices, and the count was made in it.
+fn check_count(
+    draft: &DocDraft<RetailRegradingOffset>,
+    ctx: &dyn PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<Option<Counted>> {
+    let doc = &draft.doc;
+    let Some(store) = store_for_validation(ctx, doc, draft.header.store.store, errors)? else {
+        return Ok(None);
+    };
+    if let Err(Error::Validation { messages }) = store.require_sale_prices(store_field_name()) {
+        errors.extend(messages);
+        return Ok(None);
+    }
+    if !store.item_accounting {
+        errors.push(FieldError::new(
+            store_field_name(),
+            "Магазин без обліку за номенклатурою (НТТ): лишки й нестачі окремих товарів не виявляються, пересортицю не зараховують",
+        ));
+        return Ok(None);
+    }
+    let field = OffsetHeader::F.inventory.name();
+    let Some(count) = count_of(ctx, doc)? else {
+        errors.push(FieldError::new(field, NO_COUNT));
+        return Ok(None);
+    };
+    // saturate(input): `check_reads` reads a form, a card or a draft before it is saved; the
+    // generic check on save reports a malformed field
+    if InventoryHeader::read_draft(&count.header).value.store.store != Some(store.id) {
+        errors.push(FieldError::new(
+            field,
+            "Інвентаризацію проведено в іншому магазині: пересортицю зараховують лише в однієї матеріально відповідальної особи (Положення № 879, розд. IV п. 5)",
+        ));
+        return Ok(None);
+    }
+    Ok(Some(Counted { store, count }))
+}
+
+/// A filled pair of an offset.
+struct Pair {
+    shortage: Ref<Item>,
+    surplus: Ref<Item>,
+    qty: Qty,
+}
+
+fn pair_error(row: usize, field: impl AsRef<str>, message: &str) -> FieldError {
+    FieldError::new(
+        path(OffsetTables::F.pairs, row, field),
+        row_msg(PAIRS_LABEL, row, message),
+    )
+}
+
+/// The pair of a row, when it is two different items of one offset group with a quantity.
+fn check_pair(
+    ctx: &dyn PostingReads,
+    i: usize,
+    row: &<OffsetPair as FieldSet>::Draft,
+    errors: &mut Vec<FieldError>,
+) -> Result<Option<Pair>> {
+    let f = OffsetPair::F;
+    let (shortage, surplus) = match (row.shortage_item, row.surplus_item) {
+        (Some(shortage), Some(surplus)) => (shortage, surplus),
+        (None, _) => {
+            errors.push(pair_error(i, f.shortage_item, "не заповнено номенклатуру"));
+            return Ok(None);
+        }
+        (Some(_), None) => {
+            errors.push(pair_error(i, f.surplus_item, "не заповнено номенклатуру"));
+            return Ok(None);
+        }
+    };
+    let Some(qty) = row.qty.filter(|qty| qty.is_positive()) else {
+        errors.push(pair_error(
+            i,
+            f.qty,
+            "кількість заліку має бути більшою за нуль",
+        ));
+        return Ok(None);
+    };
+    if shortage == surplus {
+        errors.push(pair_error(
+            i,
+            f.surplus_item,
+            "нестачу й надлишок того самого товару не зараховують — це не пересортиця",
+        ));
+        return Ok(None);
+    }
+
+    let norms = ctx.service::<dyn NaturalLossNorms>()?;
+    let of_shortage = norms.regrading_group(ctx, &shortage.id())?;
+    let of_surplus = norms.regrading_group(ctx, &surplus.id())?;
+    let groups = match (of_shortage, of_surplus) {
+        (Some(a), Some(b)) if a == b => {
+            return Ok(Some(Pair {
+                shortage,
+                surplus,
+                qty,
+            }));
+        }
+        (Some(a), Some(b)) => format!("групи заліку «{a}» і «{b}»"),
+        (None, _) | (_, None) => "у товару не вказано групи заліку".to_string(),
+    };
+    errors.push(pair_error(
+        i,
+        f.surplus_item,
+        &format!(
+            "«{}» і «{}» не належать до однієї групи заліку пересортиці (Положення № 879, розд. IV п. 5 — запаси однакового найменування): {groups}",
+            ctx.repr(&shortage.id().to_string())?,
+            ctx.repr(&surplus.id().to_string())?,
+        ),
+    ));
+    Ok(None)
+}
+
+/// What a count found short and in surplus, and what its offsets took of it.
+struct CountDifferences<'a> {
+    /// The number of the count.
+    count: &'a str,
+    short: Offsets,
+    short_used: Offsets,
+    over: Offsets,
+    surplus_used: Offsets,
+}
+
+impl CountDifferences<'_> {
+    /// Takes the quantity of a pair of row `i`; more than the count found is an error.
+    fn take(
+        &mut self,
+        ctx: &dyn PostingReads,
+        i: usize,
+        pair: &Pair,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<()> {
+        // saturate: an item the count did not find short (or in surplus) has none
+        let short = self.short.get(&pair.shortage).copied().unwrap_or_default();
+        // saturate: an item the count did not find short (or in surplus) has none
+        let over = self.over.get(&pair.surplus).copied().unwrap_or_default();
+        let short_used = self.short_used.entry(pair.shortage).or_default();
+        let surplus_used = self.surplus_used.entry(pair.surplus).or_default();
+        let count = self.count;
+        if pair.qty > short - *short_used {
+            errors.push(pair_error(
+                i,
+                OffsetPair::F.qty,
+                &format!(
+                    "інвентаризація {count} виявила нестачу «{}» {}, з неї вже зараховано {}",
+                    ctx.repr(&pair.shortage.id().to_string())?,
+                    module_sdk_ledger::format::qty(short),
+                    module_sdk_ledger::format::qty(*short_used)
+                ),
+            ));
+        } else if pair.qty > over - *surplus_used {
+            errors.push(pair_error(
+                i,
+                OffsetPair::F.qty,
+                &format!(
+                    "інвентаризація {count} виявила надлишок «{}» {}, з нього вже зараховано {}",
+                    ctx.repr(&pair.surplus.id().to_string())?,
+                    module_sdk_ledger::format::qty(over),
+                    module_sdk_ledger::format::qty(*surplus_used)
+                ),
+            ));
+        }
+        *short_used += pair.qty;
+        *surplus_used += pair.qty;
         Ok(())
     }
 }
@@ -838,7 +1010,7 @@ impl FromBasis<RetailInventory> for RetailRegradingOffset {
     fn from_basis(
         basis: &DocDraft<RetailInventory>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let Some(store) = basis.header.store.store else {
@@ -853,33 +1025,30 @@ impl FromBasis<RetailInventory> for RetailRegradingOffset {
     }
 }
 
-/// A goods row of a conditional supply (`engine::vat::conditional::SupplyRows`: `item` and `qty`).
-#[derive(DocFields, Debug, Clone, PartialEq)]
-struct SupplyRow {
-    #[field(no_meta)]
-    item: Option<Ref<Item>>,
-    #[field(no_meta, default)]
-    qty: Qty,
+/// The goods of an offset's conditional supply: the shortage items of the pairs whose shortage is
+/// worth more than the surplus, with what each is charged on.
+fn supply_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Row>> {
+    let lost = lost_rows(ctx, doc)?;
+    Ok(lost.iter().flat_map(LossRow::supply_rows).collect())
 }
 
-/// The goods of an offset's conditional supply: the shortage items of the pairs whose shortage is
-/// worth more than the surplus.
-fn supply_rows(doc: &Document) -> Result<Vec<Row>> {
+/// The shortages of an offset left uncovered.
+fn lost_rows(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<LossRow>> {
+    let header = OffsetHeader::read_draft(&doc.header).strict()?;
+    let Some(store) = store_for_recalc(ctx, doc, header.store.store)? else {
+        return Ok(Vec::new());
+    };
+    let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
+    let mut missing = ShortageGoods::new(ctx, doc, &store)?;
     let mut out = Vec::new();
-    for p in doc.table_draft(OffsetTables::F.pairs).strict()? {
-        // saturate: a blank value reads as its default; the document invariants reject fields that
-        // must not be blank
-        if !p.offset_difference.unwrap_or_default().is_negative() {
+    for line in offset_lines(ctx, doc, &store, &policy)? {
+        let bought = difference_base(&mut missing, &line)?;
+        if !line.difference().is_negative() || !bought.base.is_positive() {
             continue;
         }
-        let mut row = Row::new();
-        SupplyRow {
-            item: p.shortage_item,
-            // saturate: a blank quantity is zero
-            qty: p.qty.unwrap_or(Qty::ZERO),
-        }
-        .write(&mut row);
-        out.push(row);
+        let item = line.shortage_item;
+        let parts = missing.by_rate(Some(item), bought)?;
+        out.push(LossRow { item, parts });
     }
     Ok(out)
 }
@@ -891,10 +1060,10 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<RetailRegradingOffset>()
         .invariants()
         .based_on::<RetailInventory>();
-    let rows: engine::vat::conditional::SupplyRows = supply_rows;
-    m.contribute::<engine::vat::conditional::ConditionalSupplyRows>(engine::app::ByDocType::of::<
-        RetailRegradingOffset,
-    >(rows));
+    let rows: module_sdk_ledger::vat::conditional::SupplyRows = supply_rows;
+    m.contribute::<module_sdk_ledger::vat::conditional::ConditionalSupplyRows>(
+        module_sdk_ledger::app::ByDocType::of::<RetailRegradingOffset>(rows),
+    );
 }
 
 /// Registers the print forms of the document.

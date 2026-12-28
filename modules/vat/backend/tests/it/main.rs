@@ -12,6 +12,7 @@
               the production code"
 )]
 
+mod buyer_supply;
 mod common;
 mod compensated_goods;
 mod control;
@@ -24,6 +25,7 @@ mod golden_xml;
 mod incoming_adjustment;
 mod invariants;
 mod outputs;
+mod posting;
 mod print_forms;
 mod retail;
 mod rules;

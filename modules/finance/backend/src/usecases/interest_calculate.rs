@@ -2,14 +2,14 @@
 //! days `[from, to]` by segments of equal balance and rate, the basis of «Довідка-розрахунок
 //! відсотків».
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::model::contract;
 use crate::queries::interest_calc::{InterestCalc, interest_calc};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct InterestCalcInput {
         contract: ["required", "uuid"],
@@ -34,15 +34,19 @@ impl Query for InterestCalculate {
     ];
     /// No such contract (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = InterestCalcInput;
     type Output = InterestCalc;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: InterestCalcInput, ctx: &engine::ReadCtx<'_>) -> Result<InterestCalc> {
+    fn execute(
+        &self,
+        input: InterestCalcInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<InterestCalc> {
         let (from, to) = (*input.from, *input.to);
         if to < from {
             return Err(Error::field("to", "Кінець періоду раніший за початок"));

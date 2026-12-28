@@ -4,10 +4,11 @@
 //! operation itself.
 
 use crate::documents::money_common::shared::MoneyShared;
-use engine::cash::Holder;
-use engine::ports::DebtSettlement;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::cash::Holder;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::ports::DebtSettlement;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::common::preview_bound;
 use crate::model::ops::{Op, OpNature};
@@ -24,17 +25,17 @@ pub(crate) fn is_financial_contract(ctx: &dyn PostingReads, doc: &Document) -> R
 }
 
 /// The split of a payment under a financial contract by the finance module (the port
-/// `engine::ports::DebtSettlement`); `None` without the module, without a contract or for a
-/// contract without financial terms.
+/// `module_sdk_ledger::ports::DebtSettlement`); `None` without the module, without a contract or
+/// for a contract without financial terms.
 pub(crate) fn finance_settlement(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     op: Op,
     amount: Amount,
     holder: &Holder,
     rate: Rate,
     at: Option<MomentBound>,
-) -> Result<Option<engine::ports::Settlement>> {
+) -> Result<Option<module_sdk_ledger::ports::Settlement>> {
     let Some(service) = ctx.port::<dyn DebtSettlement>() else {
         return Ok(None);
     };
@@ -56,7 +57,7 @@ pub(crate) fn finance_settlement(
     } else {
         kernel::FxRate::entered(currency, rate).map_err(|e| Error::validation(e.to_string()))?
     };
-    let req = engine::ports::SettlementRequest {
+    let req = module_sdk_ledger::ports::SettlementRequest {
         doc,
         bound: at.unwrap_or_else(|| preview_bound(doc)),
         operation: op.finance_operation(),

@@ -4,14 +4,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::{Percent, Rounding};
+use module_sdk_ledger::analytics::AnalyticTypeCode;
+use module_sdk_ledger::explain::Explain;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind as _, Ref};
 
 use crate::hr::{Employee, EmploymentType};
 use crate::payroll::domain::diia_decisions;
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
-use crate::payroll::model::catalogs::gph_contract::GphContractData;
 use crate::payroll::model::rates::Rates;
 use crate::payroll::queries::diia::compliance::{has_tax_debt, stored_result};
 use crate::payroll::queries::diia::{PersonPay, is_specialist, month_regime};
@@ -45,9 +47,10 @@ pub(crate) fn pdfo_surcharges(
         if Period::of(f.moment.date) != p || !employees.contains_key(&f.employee) {
             continue;
         }
-        let Some(k) = kinds.get(&f.kind).filter(|k| k.pdfo) else {
+        let k = kinds.require(&f.kind)?;
+        if !k.pdfo {
             continue;
-        };
+        }
         let e = by_record.entry(f.employee).or_default();
         if k.diia_preferential {
             e.0 += f.amount;
@@ -63,14 +66,16 @@ pub(crate) fn pdfo_surcharges(
             e.2 += t.amount;
         }
     }
-    // saturate: a rate not set for the regime: the general rate of PDFO
-    let diia_rate = rates.diia_pdfo_rate.unwrap_or(rates.pdfo_rate);
     // Person → (pay, base, surcharge).
     let mut out: BTreeMap<String, (PersonPay, Amount, Amount)> = BTreeMap::new();
     for (id, (pref, general, psp)) in by_record {
         if !pref.is_positive() {
             continue;
         }
+        let emp = &employees[&id];
+        let rates = rates.of_person(ctx, emp, p)?;
+        // saturate: a rate not set for the regime: the general rate of PDFO
+        let diia_rate = rates.diia_pdfo_rate.unwrap_or(rates.pdfo_rate);
         let base = pref
             - (psp - crate::payroll::domain::rules::psp_on_general(general, pref, psp))
                 .min_of(pref);
@@ -80,7 +85,6 @@ pub(crate) fn pdfo_surcharges(
         } else {
             pref.percent(rates.pdfo_rate, Rounding::Kopeck) - withheld
         };
-        let emp = &employees[&id];
         let e = out.entry(emp.person_key()).or_insert_with(|| {
             (
                 PersonPay {
@@ -119,7 +123,7 @@ pub fn esv_covered_by_minimum(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<
 /// e.g. before the start of accounting, counts as meeting п. 2, 3. In a month without the minimum,
 /// the closing brings the ESV up to the ordinary one ([`esv_surcharge`]).
 pub fn minimum_contribution_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<bool> {
@@ -147,7 +151,7 @@ pub fn minimum_contribution_month(
 /// ([`crate::payroll::calc::taxes::esv_minimum_applies`]: the main place of work, a full month, no
 /// disability; by абз. 3, not for a job that is not at the main place); the civil-law fee of the
 /// same person in the person's base; the effective base spread over the records by their accruals.
-/// Each record has its own rate ([`surcharge_rate`]: the wages of a person with a disability — 8,41
+/// Each record has its own rate ([`Rates::esv_percent_for`]: the wages of a person with a disability — 8,41
 /// %, the gig fee — 22 %, код 82). The result is the difference from the ESV that the documents
 /// charged for the month, as the place of the wages ([`EsvPlace`]) → the amount (negative for a
 /// storno), and the lines per person for the register:
@@ -164,38 +168,14 @@ pub(crate) fn esv_surcharge(
     p: Period,
     storno: bool,
 ) -> Result<(EsvEntries, BTreeMap<String, EsvLine>)> {
-    use crate::payroll::calc::esv::{EsvPart, EsvPrev, esv_person_month};
+    use crate::payroll::calc::esv::esv_person_month;
     let env = crate::payroll::calc::Env::load(ctx, *org)?;
     let rates = Rates::on(ctx, p.first_day())?;
     let employees: HashMap<Id, Employee> = Employee::list(ctx, org)?
         .into_iter()
         .map(|e| (e.id, e))
         .collect();
-    let bound = MomentBound::end_of_day(p.last_day());
-    let none = None;
-    // Record → (base, charged ESV, effective base charged).
-    let mut by_record: BTreeMap<Id, (Amount, Amount, Amount)> = BTreeMap::new();
-    for f in accrual_moves(ctx, org, None, bound, none)? {
-        // This is the month of the accrual's ESV base, as the payroll and Д1 take it. For a
-        // back-dated accrual it is the month in which it is accrued, so a bonus for October accrued
-        // in a November that does not comply is taxed by the regime of November.
-        if f.esv_period() != p || !env.kinds.get(&f.kind).is_some_and(|k| k.esv) {
-            continue;
-        }
-        if employees.contains_key(&f.employee) {
-            by_record.entry(f.employee).or_default().0 += f.amount;
-        }
-    }
-    for t in crate::payroll::registers::payroll_taxes::tax_facts(ctx, org, None, bound, none)? {
-        if t.tax != crate::payroll::registers::payroll_taxes::tax::ESV || t.action != p {
-            continue;
-        }
-        if employees.contains_key(&t.employee) {
-            let e = by_record.entry(t.employee).or_default();
-            e.1 += t.amount;
-            e.2 += t.base;
-        }
-    }
+    let by_record = esv_by_record(ctx, org, p, &env.kinds, &employees)?;
     // Person → (specialist records, the civil-law records' base and effective base).
     type Person = (Vec<(Id, Amount, Amount)>, Amount, Amount);
     let mut persons: BTreeMap<String, Person> = BTreeMap::new();
@@ -216,30 +196,7 @@ pub(crate) fn esv_surcharge(
         if records.is_empty() || !total.is_positive() {
             continue;
         }
-        let mut parts = Vec::with_capacity(records.len());
-        let mut disabled = Vec::with_capacity(records.len());
-        for (id, base, _) in &records {
-            let emp = &employees[id];
-            let person = crate::hr::PersonInfo::of(ctx, emp)?;
-            let tl = crate::hr::Timeline::load(ctx, org, emp)?;
-            let d = person.disabled_on(emp, p.last_day());
-            disabled.push(d);
-            let min_refusal =
-                crate::payroll::calc::taxes::esv_minimum_refusal(&env, emp, &person, &tl, p)?;
-            parts.push(EsvPart {
-                emp,
-                base: *base,
-                base_own: *base,
-                own_rows: 0,
-                base_interim: Amount::ZERO,
-                row: None,
-                prev: EsvPrev::default(),
-                min_applies: min_refusal.is_none(),
-                min_refusal,
-                disabled: d,
-                pref_base: Amount::ZERO,
-            });
-        }
+        let parts = record_parts(&env, p, &employees, &records)?;
         // The ordinary ESV of ч. 5 / ч. 13 ст. 8 for every record.
         let ordinary = esv_person_month(
             &parts,
@@ -247,7 +204,7 @@ pub(crate) fn esv_surcharge(
             &rates,
             fixed_eff,
             fixed_base,
-            engine::explain::Explain::OFF,
+            Explain::OFF,
             crate::payroll::explain::taxes::ESV,
         );
         let mut adds = Vec::with_capacity(records.len());
@@ -255,7 +212,10 @@ pub(crate) fn esv_surcharge(
             let emp = &employees[id];
             // saturate: a missing key or an empty list adds nothing, so the total is zero
             let eff = ordinary.get(i).map_or(Amount::ZERO, |l| l.total_base);
-            let due = eff.percent(surcharge_rate(&rates, emp, disabled[i]), Rounding::Kopeck);
+            let due = eff.percent(
+                rates.esv_percent_for(emp, parts[i].disabled),
+                Rounding::Kopeck,
+            );
             adds.push((emp, due - *charged));
         }
         let mut add: Amount = adds.iter().map(|(_, a)| *a).sum();
@@ -296,6 +256,76 @@ pub(crate) fn esv_surcharge(
     Ok((entries, lines))
 }
 
+/// The base of the month, the charged ESV and its effective base, by record.
+fn esv_by_record(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    p: Period,
+    kinds: &Kinds,
+    employees: &HashMap<Id, Employee>,
+) -> Result<BTreeMap<Id, (Amount, Amount, Amount)>> {
+    let bound = MomentBound::end_of_day(p.last_day());
+    let none = None;
+    // Record → (base, charged ESV, effective base charged).
+    let mut by_record: BTreeMap<Id, (Amount, Amount, Amount)> = BTreeMap::new();
+    for f in accrual_moves(ctx, org, None, bound, none)? {
+        // This is the month of the accrual's ESV base, as the payroll and Д1 take it. For a
+        // back-dated accrual it is the month in which it is accrued, so a bonus for October accrued
+        // in a November that does not comply is taxed by the regime of November.
+        if f.esv_period() != p || !kinds.get(&f.kind).is_some_and(|k| k.esv) {
+            continue;
+        }
+        if employees.contains_key(&f.employee) {
+            by_record.entry(f.employee).or_default().0 += f.amount;
+        }
+    }
+    for t in crate::payroll::registers::payroll_taxes::tax_facts(ctx, org, None, bound, none)? {
+        if t.tax != crate::payroll::registers::payroll_taxes::tax::ESV || t.action != p {
+            continue;
+        }
+        if employees.contains_key(&t.employee) {
+            let e = by_record.entry(t.employee).or_default();
+            e.1 += t.amount;
+            e.2 += t.base;
+        }
+    }
+    Ok(by_record)
+}
+
+/// The records of a person as the ordinary ESV takes them.
+fn record_parts<'a>(
+    env: &crate::payroll::calc::Env<'_>,
+    p: Period,
+    employees: &'a HashMap<Id, Employee>,
+    records: &[(Id, Amount, Amount)],
+) -> Result<Vec<crate::payroll::calc::esv::EsvPart<'a>>> {
+    use crate::payroll::calc::esv::{EsvPart, EsvPrev};
+    let (ctx, org) = (env.ctx, &env.org);
+    let mut parts = Vec::with_capacity(records.len());
+    for (id, base, _) in records {
+        let emp = &employees[id];
+        let person = crate::hr::PersonInfo::of(ctx, emp)?;
+        let tl = crate::hr::Timeline::load(ctx, org, emp)?;
+        let d = person.disabled_on(emp, p.last_day());
+        let min_refusal =
+            crate::payroll::calc::taxes::esv_minimum_refusal(env, emp, &person, &tl, p)?;
+        parts.push(EsvPart {
+            emp,
+            base: *base,
+            base_own: *base,
+            own_rows: 0,
+            base_interim: Amount::ZERO,
+            row: None,
+            prev: EsvPrev::default(),
+            min_applies: min_refusal.is_none(),
+            min_refusal,
+            disabled: d,
+            pref_base: Amount::ZERO,
+        });
+    }
+    Ok(parts)
+}
+
 /// Where the ESV surcharge of a record is charged, on the same accounts and cost objects as the
 /// original accrual: the expense account, the division and the values of the types of R in the cost
 /// address of that accrual (the wages of an employee, or the gig contract of an act).
@@ -303,18 +333,20 @@ pub(crate) fn esv_surcharge(
 pub(crate) struct EsvPlace {
     pub(crate) account: String,
     pub(crate) division: Option<Id>,
-    pub(crate) dims: engine::analytics::Analytics,
+    pub(crate) dims: module_sdk_ledger::analytics::Analytics,
 }
 
 /// Puts the ESV surcharge of a record for a month on the expense accounts of its original accrual:
 /// the debit is the expense account that the wages of the employee or the fee of the gig specialist
 /// were charged to, with the same accounts and cost objects. For an employee these are the expense
 /// accounts of the wages on the days of the month (a provisional decision): one account unless a
-/// transfer changes it. For a gig specialist they are the accounts of the gig contracts of the
-/// month's acts (the act posts the fee and its minimum contribution there, [`gig_fee_accounts`]),
-/// in the shares of their fees; the card is used only when there are no such acts. The division
-/// comes from the terms on those days, and for a gig specialist from the last day of the month (the
-/// card is the only version of a person who is not on the staff).
+/// transfer changes it. For a gig specialist they are the places the posted acts of the month
+/// charged the fee to ([`gig_fee_places`]), in the shares of their fees. The cards of the contract
+/// and of the person have no date, so a change of a card does not move the surcharge of a month
+/// whose acts are posted. The card is used only when there are no such acts (the opening
+/// balances), and for the division of a fee on an account without «Підрозділ», such as 92: the
+/// entry of the act names no division there. An employee of the same division then has one entry
+/// with the gig specialist.
 fn month_accounts(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -324,22 +356,14 @@ fn month_accounts(
 ) -> Result<Vec<(EsvPlace, Amount)>> {
     let tl = crate::hr::Timeline::load(ctx, org, emp)?;
     if emp.employment == EmploymentType::Gig {
-        let fees = gig_fee_accounts(ctx, org, emp, p)?;
+        let division = tl.dims_on(emp, p.last_day()).into_value().division;
+        let division = division.map(Ref::new);
+        let fees = gig_fee_places(ctx, org, emp, p, division)?;
         if !fees.is_empty() {
-            let division = tl.dims_on(emp, p.last_day()).into_value().division;
-            // The regulated place of a gig fee is its account (there is one division for the
-            // record).
-            let rows = fees.into_iter().map(|((account, dims), fee)| {
-                let regulated = account.clone();
-                (
-                    EsvPlace {
-                        account,
-                        division,
-                        dims,
-                    },
-                    regulated,
-                    fee,
-                )
+            // The regulated place of a gig fee is its account and division.
+            let rows = fees.into_iter().map(|(place, fee)| {
+                let regulated = (place.account.clone(), place.division);
+                (place, regulated, fee)
             });
             return split_regulated(amount, rows);
         }
@@ -372,31 +396,30 @@ fn month_accounts(
 /// levels. First it splits over the regulated places by the sums of their weights, in the order of
 /// their first row, then each share between the rows of that place by the largest remainder
 /// ([`crate::payroll::domain::rules::split_by_weights`]). This is the one split of the core
-/// (`engine::gl::split_regulated`). Without the types of R the rows of one regulated place are one
-/// row (the places of the days and of the gig fees are summed by equal places), so the accounts and
-/// the divisions get, to the kopeck, what they get without them. A split over all the rows at once
-/// could move a kopeck between accounts. The parts come in the order of `rows`.
+/// (`module_sdk_ledger::gl::split_regulated`). Without the types of R the rows of one regulated
+/// place are one row (the places of the days and of the gig fees are summed by equal places), so
+/// the accounts and the divisions get, to the kopeck, what they get without them. A split over all
+/// the rows at once could move a kopeck between accounts. The parts come in the order of `rows`.
 fn split_regulated<K, R: PartialEq + Clone>(
     amount: Amount,
     rows: impl IntoIterator<Item = (K, R, Amount)>,
 ) -> Result<Vec<(K, Amount)>> {
-    engine::gl::split_regulated(amount, rows.into_iter().collect(), |a, w| {
+    module_sdk_ledger::gl::split_regulated(amount, rows.into_iter().collect(), |a, w| {
         Ok(crate::payroll::domain::rules::split_by_weights(a, w))
     })
 }
 
-/// The expense accounts of the gig fee of a record whose ESV base falls in month `p`. For each
-/// posted act they give the account and the values of R of the cost address of its gig contract,
-/// with the fee the act accrued. The address is the contract's `expense`, or «92» without values if
-/// that is empty, which is how the act posts it (`crate::payroll::documents::gph_act`). The places
-/// are in the order of their first act, and the fees of one place are summed. Only positive totals
-/// are returned.
-fn gig_fee_accounts(
+/// The places the gig fee of a record whose ESV base falls in month `p` was charged to: for each
+/// posted act of the month, the places of its own entries ([`act_places`]) with the fee of the
+/// month, in the order of their first act; the fees of one place are summed. `division` is that of
+/// the person, for the accounts without «Підрозділ». Only positive totals are returned.
+fn gig_fee_places(
     ctx: &ReadCtx<'_>,
     org: &Id,
     emp: &Employee,
     p: Period,
-) -> Result<Vec<((String, engine::analytics::Analytics), Amount)>> {
+    division: Option<Ref<Division>>,
+) -> Result<Vec<(EsvPlace, Amount)>> {
     let kinds = Kinds::load(ctx)?;
     let bound = MomentBound::end_of_day(p.last_day());
     let none = None;
@@ -410,65 +433,92 @@ fn gig_fee_accounts(
             None => by_recorder.push((f.recorder, f.amount)),
         }
     }
-    let mut out: Vec<((String, engine::analytics::Analytics), Amount)> = Vec::new();
+    let chart = ctx.chart()?;
+    let mut out: Vec<(EsvPlace, Amount)> = Vec::new();
     for (recorder, fee) in by_recorder {
-        let Some(doc) = ctx.document_opt(&recorder)? else {
-            continue;
-        };
-        if doc.doc_type != crate::payroll::documents::gph_act::GPH_ACT {
+        let act = ctx.document_type_of(&recorder)?;
+        if act.as_deref() != Some(crate::payroll::documents::gph_act::GPH_ACT) {
             continue;
         }
-        let Some(contract) = doc
-            .header
-            .get_id("contract")?
-            // saturate: a deleted or missing card reads as none, and the row shows it blank
-            .and_then(|id| ctx.catalog_item_opt(&id).ok().flatten())
-        else {
-            continue;
-        };
-        let place = contract
-            .data
-            .read(GphContractData::F.expense)?
-            .map(|a| {
-                (
-                    a.account.code().to_string(),
-                    crate::hr::wage_dims_of(&a.analytics),
-                )
-            })
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
-            .unwrap_or_else(|| {
-                (
-                    engine::acc::ADMINISTRATIVE_EXPENSES.code().into(),
-                    engine::analytics::Analytics::new(),
-                )
-            });
-        match out.iter_mut().find(|(a, _)| *a == place) {
-            Some((_, a)) => *a += fee,
-            None => out.push((place, fee)),
+        // An act may cover several months, so the fee of the month takes the shares of its places.
+        let charged = act_places(ctx, &chart, &recorder, division)?;
+        let weights: Vec<Amount> = charged.iter().map(|(_, a)| *a).collect();
+        let parts = crate::payroll::domain::rules::split_by_weights(fee, &weights);
+        for ((place, _), part) in charged.into_iter().zip(parts) {
+            match out.iter_mut().find(|(known, _)| *known == place) {
+                Some((_, a)) => *a += part,
+                None => out.push((place, part)),
+            }
         }
     }
     out.retain(|(_, a)| a.is_positive());
     Ok(out)
 }
 
-/// The ESV rate of a record in a month that does not comply. A gig specialist has `esv_rate` (22
-/// %), even with a disability (Порядок № 4, дод. 1 у ред. № 243, код 82: база — «сума винагороди …
-/// у разі невідповідності», розмір 22). An employee with a disability has
-/// `payroll.esv_rate_disabled` (8,41 %, ч. 13 ст. 8 Закону № 2464-VI). Everybody else has 22 %.
-pub fn surcharge_rate(rates: &Rates, emp: &Employee, disabled: bool) -> Percent {
-    if emp.employment == EmploymentType::Gig {
-        rates.esv_rate
-    } else {
-        rates.esv_percent_for(disabled)
+/// What the posted act `act` charged its fee and the pay of the breaks to: the expense account, the
+/// division and the values of R of its own entries, with their amounts. The entries on the
+/// settlements with the budget (the contribution, the withheld taxes) are not the fee. Under the
+/// scheme «Класи 8 і 9» the place is that of the function account the entry keeps. The division is
+/// that of the entry, empty or not, when the account keeps «Підрозділ»; otherwise it is `division`.
+fn act_places(
+    ctx: &ReadCtx<'_>,
+    chart: &Chart,
+    act: &Id,
+    division: Option<Ref<Division>>,
+) -> Result<Vec<(EsvPlace, Amount)>> {
+    use module_sdk_ledger::acc;
+    let mut out: Vec<(EsvPlace, Amount)> = Vec::new();
+    for e in ctx.recorder_entries(act)? {
+        let budget = [
+            acc::TAX_SETTLEMENTS.code(),
+            acc::INSURANCE_SETTLEMENTS.code(),
+        ];
+        if e.source != "primary" || budget.iter().any(|a| e.entry.cr.code().starts_with(a)) {
+            continue;
+        }
+        let sides = ctx.entry_sides(&e.entry)?;
+        let (account, subs, view) = match &e.entry.origin {
+            Some(o) => (o.account.code(), &o.sub, sides.origin),
+            None => (e.entry.dr.code(), &e.entry.dr_sub, sides.dr),
+        };
+        let mut dims = view.analytics;
+        if let Some(object) = view.cost_object
+            && let Some(kind) = ctx.catalog_item(&object)?.subtype
+        {
+            dims.set(
+                AnalyticTypeCode::parse(&kind).map_err(Error::internal)?,
+                object,
+            );
+        }
+        let kept = chart
+            .get(account)
+            .and_then(|a| a.subconto_index(Division::CODE));
+        let division = match kept {
+            Some(i) => subs
+                .get(i)
+                .and_then(Option::as_deref)
+                .map(str::parse::<Id>)
+                .transpose()?,
+            None => division.map(|d| d.id()),
+        };
+        let place = EsvPlace {
+            account: account.to_string(),
+            division,
+            dims,
+        };
+        match out.iter_mut().find(|(known, _)| *known == place) {
+            Some((_, a)) => *a += e.entry.amount,
+            None => out.push((place, e.entry.amount)),
+        }
     }
+    Ok(out)
 }
 
 /// The ESV line of a person: `(difference, ordinary effective base)` ([`esv_surcharge`]).
-type EsvLine = (Amount, Amount);
+pub(crate) type EsvLine = (Amount, Amount);
 
 /// ESV surcharge entries by their place ([`EsvPlace`]).
-type EsvEntries = BTreeMap<EsvPlace, Amount>;
+pub(crate) type EsvEntries = BTreeMap<EsvPlace, Amount>;
 
 #[cfg(test)]
 mod tests {

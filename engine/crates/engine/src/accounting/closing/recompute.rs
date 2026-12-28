@@ -92,9 +92,9 @@ fn recomputed(
         differs.sort();
         Ok(links::value(&Recomputed { differs, failure }))
     })?;
-    // saturate: a stored value of another shape is no list of the recomputed: none (recompute
-    // again)
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    // The shared value was written just above; one that does not read back must not pass for a
+    // closing without differences.
+    Ok(serde_json::from_value(value)?)
 }
 
 /// The key of a closed month whose dry run fails.
@@ -132,8 +132,8 @@ pub fn months_to_recompute(
     let mut months = current_months_in(ctx, org, area)?;
     // A month whose analytics alone changed (`ANALYTICS_ONLY`) is current for the gates, because
     // its regulated figures stand. But the steps carry the sides of the analytics, so its dry run
-    // is its re-closing, not the closing it was closed with, and the month's «потребує
-    // перезакриття» cause already names it.
+    // is its re-closing, not the closing it was closed with, and the month's cause already names
+    // it.
     if !months.is_empty() {
         let rows = super::orchestrator::load_rows(&ctx.read, org)?;
         let picked: Vec<&super::orchestrator::PeriodRow> = rows
@@ -149,6 +149,14 @@ pub fn months_to_recompute(
             .collect();
         months.retain(|(p, _)| !analytics_only.contains(p));
     }
+    // A month with rows of a module the build lacks is not closed here, not even in a dry run.
+    let mut closable = Vec::with_capacity(months.len());
+    for (p, doc) in months {
+        if ctx.read.absent_author_of_month(org, p)?.is_none() {
+            closable.push((p, doc));
+        }
+    }
+    let mut months = closable;
     if area.from.is_none() && area.to.is_none() {
         months.sort_by_key(|(p, _)| *p);
         months = months.pop().into_iter().collect();

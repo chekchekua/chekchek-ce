@@ -24,6 +24,23 @@ crate::notices! {
                 "Перевірте обороти доходів і витрат документа та вступне сальдо рахунку 79",
             ),
         },
+        /// «Обороти до початку обліку»: the turnover of an account stands on the side its kind does
+        /// not have (an expense as a credit), so the result of the year takes it with the opposite
+        /// sign.
+        PreStartUnnaturalSide = "engine.pre_start_unnatural_side" => NoticeSpec {
+            label: "Оборот рахунку до початку обліку — не на властивому йому боці",
+            kind: NoticeKind::Warning,
+            condition: "Обороти рахунку доходів у документі «Обороти до початку обліку» (чи на \
+                        вкладці «Обороти з 1 січня» майстра) разом дають дебет, а рахунку витрат \
+                        чи вирахувань з доходу — кредит",
+            norm: NoticeNorm::law("Інструкція № 291", "клас 7, клас 9"),
+            fix: Fix::field(
+                "pre_start_turnovers",
+                "turnovers.account",
+                "Перенесіть суму на властивий рахунку бік; сторно внесіть поряд з оборотом, який \
+                 воно зменшує",
+            ),
+        },
         /// An entry side typed by the accountant (a manual operation, an opening row, «Інша
         /// операція») lacks the analytics that the law names for its account
         /// (`engine.entry_required_subconto`): posting is rejected with the field error, and the
@@ -88,6 +105,21 @@ crate::notices! {
                 "manual_operation",
                 "entries.batch",
                 "За потреби перенесіть частку з рахунку 949 ручною операцією",
+            ),
+        },
+        /// A posted act or count list whose commission has no chairman marked.
+        CommissionWithoutChairman = "engine.commission_without_chairman" => NoticeSpec {
+            label: "Не позначено голову комісії",
+            kind: NoticeKind::Warning,
+            condition: "Документ зі складом комісії проведено, а жоден її член не має позначки \
+                        «Голова комісії»: друкована форма поставить головою першого в таблиці",
+            norm: NoticeNorm::law(
+                "Положення про інвентаризацію, наказ Мінфіну від 02.09.2014 № 879",
+                "розд. II п. 1",
+            ),
+            fix: Fix::method(
+                "doc.post",
+                "Поставте позначку «Голова комісії» в рядку голови і перепроведіть документ",
             ),
         },
         /// The first five digits of a РНОКПП are the date of birth.
@@ -319,6 +351,20 @@ crate::notices! {
                 "Перевірте статус платника ПДВ у картці контрагента",
             ),
         },
+        /// «Введення залишків»: a debt has neither the day it arose nor «Оплатити до», so its age is
+        /// counted from the day of the balances.
+        OpeningDebtWithoutDate = "engine.opening_debt_without_date" => NoticeSpec {
+            label: "Борг у вступних залишках без дати",
+            kind: NoticeKind::Warning,
+            condition: "У рядку «Розрахунки з контрагентами» документа «Введення залишків» є борг, а \
+                        «Дата виникнення» й «Оплатити до» порожні",
+            norm: NoticeNorm::law("Цивільний кодекс України", "ст. 530, ст. 261 ч. 5"),
+            fix: Fix::field(
+                "opening_balance",
+                "settlements.aroseOn",
+                "Вкажіть дату накладної чи акта, за яким виник борг, або «Оплатити до»",
+            ),
+        },
         /// «Введення залишків»: the account in a goods row differs from the account of the item's
         /// card (set by the item kind or the item's account), while the movements of the item go
         /// from the card account.
@@ -426,6 +472,19 @@ crate::notices! {
                  кварталу",
             ),
         },
+        /// «Податковий статус»: a move to the single tax after the single tax earlier in the year.
+        SecondMoveToSingleTax = "engine.second_move_to_single_tax" => NoticeSpec {
+            label: "Повторний перехід на спрощену систему в тому самому році",
+            kind: NoticeKind::Warning,
+            condition: "Організація переходить із загальної системи на спрощену, а в цьому \
+                        календарному році вже була платником єдиного податку",
+            norm: NoticeNorm::law("ПКУ", "пп. 298.1.4, пп. 3 п. 299.6"),
+            fix: Fix::document(
+                "tax_status",
+                "Перевірте реєстрацію в реєстрі платників єдиного податку: якщо в ній відмовлено, \
+                 перехід можливий з 1 січня наступного року",
+            ),
+        },
         /// «Податковий статус»: the VAT registration of a 3 % payer is cancelled: 3 % without VAT
         /// until the end of the quarter, and the application for 5 % by its deadline.
         VatCancelledRate3Window = "engine.vat_cancelled_rate3_window" => NoticeSpec {
@@ -451,6 +510,20 @@ crate::notices! {
                 "tax_status",
                 "rate",
                 "Проводьте статус, лише якщо так записано в реєстрі платників єдиного податку",
+            ),
+        },
+        /// «Податковий статус» entered later than its date: the documents posted since that date
+        /// under the former status, with the VAT of each.
+        DocumentsOfFormerStatus = "engine.documents_of_former_status" => NoticeSpec {
+            label: "Документи, проведені за попереднім податковим статусом",
+            kind: NoticeKind::Warning,
+            condition: "Статус (реєстрацію платником ПДВ, її анулювання, зміну системи) проведено \
+                        пізніше, ніж документи від дати його дії, і перепроведення змінює їхні \
+                        проводки",
+            norm: NoticeNorm::law("ПКУ", "п. 183.9, 184.2, 187.1"),
+            fix: Fix::method(
+                "doc.repost",
+                "Перепроведіть документи від дати статусу: «Журнал документів» → «Перепровести за період…»",
             ),
         },
         /// An accounting policy record keeps a value of an already written edition that a later

@@ -4,20 +4,20 @@
 //! checked. `outdated` means the computed result no longer matches the documents of the month
 //! ([`crate::payroll::queries::diia::compliance::computed_outdated`]). `accountingStart` is the
 //! organization's first day of accounting by the rule of the core
-//! ([`engine::closing::accounting_start`]): the screen shows the months before it as «до початку
-//! обліку», as the closing does, without calling `closing.month.list`, a method of another screen
-//! whose permission the payroll accountant does not have. `taxDebtMark` is the accountant's mark of
-//! the month's tax debt (п. 10 ч. 2 ст. 5 Закону № 1667-IX), if entered.
+//! ([`module_sdk_ledger::closing::accounting_start`]): the screen shows the months before it as «до
+//! початку обліку», as the closing does, without calling `closing.month.list`, a method of another
+//! screen whose permission the payroll accountant does not have. `taxDebtMark` is the accountant's
+//! mark of the month's tax debt (п. 10 ч. 2 ст. 5 Закону № 1667-IX), if entered.
 
 use std::borrow::Cow;
 
 use chrono::NaiveDate;
 
-use engine::access::ProcAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::Access;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Serialize;
 use serde_json::Map;
@@ -49,12 +49,7 @@ impl JsonSchema for ComplianceRecord {
         let mut props: Map<String, Value> = diia_city_compliance::def()
             .values
             .iter()
-            .map(|f| {
-                (
-                    f.name.clone(),
-                    engine::platform::api::openrpc::bodies::field(f),
-                )
-            })
+            .map(|f| (f.name.clone(), module_sdk_ledger::schema::field(f)))
             .collect();
         props.insert(
             "noPayments".into(),
@@ -135,7 +130,7 @@ struct MonthMarks {
     tax_debt_mark: Option<TaxDebtRecord>,
 }
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ComplianceGetInput {
         org: ["required", "uuid"],
@@ -145,7 +140,7 @@ engine::input! {
 
 /// Adds `employee$` to the persons of a record, so the client does not have to list the employees
 /// to name them.
-fn name_persons(ctx: &engine::ReadCtx<'_>, values: &mut Map<String, Value>) {
+fn name_persons(ctx: &module_sdk_ledger::ReadCtx<'_>, values: &mut Map<String, Value>) {
     let names = ctx.names();
     if let Some(Value::Array(persons)) = values.get_mut("persons") {
         for p in persons.iter_mut() {
@@ -170,24 +165,24 @@ impl Query for DiiaCityComplianceGet {
         "Відповідність вимогам Дія Сіті за місяць (ст. 5 Закону № 1667-IX)";
     const DETAILS: &'static str = "Дія Сіті: відповідність вимогам ст. 5 Закону № 1667-IX за місяць — пільгові нарахування, кількість спеціалістів, середньомісячна винагорода в євро, ознаки, донарахування ПДФО.";
     const LABELS: &'static [(&'static str, &'static str)] = &[("period", "Місяць")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ComplianceGetInput;
     type Output = ComplianceMonth;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: ComplianceGetInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<ComplianceMonth> {
         let p: Period = *input.period;
         let org = ctx
             .catalog_item_of(Organization::CODE, &input.org)
             .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
-        let accounting_start = engine::closing::accounting_start(ctx, &org.id)?;
+        let accounting_start = module_sdk_ledger::closing::accounting_start(ctx, &org.id)?;
         let values = ctx
             .slice_last(COMPLIANCE, Some(&input.org), p.first_day(), &[])?
             .filter(|r| r.period == p.first_day())

@@ -484,6 +484,9 @@ final class TypedWhileLoading {
   final _presses = <_Key>[];
   int _loaders = 0;
 
+  /// What the page does itself while it loads ([join]).
+  bool Function(SingleActivator chord)? _performs;
+
   /// Set once nothing more is kept (after an action or a shortcut, or at the
   /// limit).
   bool _closed = false;
@@ -494,7 +497,12 @@ final class TypedWhileLoading {
   /// A spinner of [route] has started: returns the collection of the page,
   /// either the one already running for it (a catalog card loads its type, then
   /// the item) or a new one.
-  static TypedWhileLoading? join(BuildContext context) {
+  /// [performs] does an action the page can do before it is shown (Ctrl+P of
+  /// the page of a document just saved) and says whether it did.
+  static TypedWhileLoading? join(
+    BuildContext context, {
+    bool Function(SingleActivator chord)? performs,
+  }) {
     final route = ModalRoute.of(context);
     final scope = routeScopeOf(context);
     // A page under another one (the journal an address builds under its
@@ -503,11 +511,14 @@ final class TypedWhileLoading {
     final running = _current;
     if (running != null && !running._done && identical(running.route, route)) {
       running._loaders++;
+      running._performs ??= performs;
       running._stopWaiting();
       return running;
     }
     running?._drop();
-    final typed = _current = TypedWhileLoading._(route, scope).._loaders = 1;
+    final typed = _current = TypedWhileLoading._(route, scope)
+      .._loaders = 1
+      .._performs = performs;
     // What the door held since the key that opened this page, what was
     // typed for the dialog it loads in ([TypedIntoField.dialog]).
     _Door.claim(typed);
@@ -617,6 +628,11 @@ final class TypedWhileLoading {
       case _Kind.action:
         if (section && key.alone && !_closed) {
           _keep(key);
+          return true;
+        }
+        if (!_closed &&
+            _presses.isEmpty &&
+            _performs?.call(key.chord) == true) {
           return true;
         }
         _closed = true;
@@ -1603,11 +1619,13 @@ abstract final class _Door {
       // that opens may be the one it was typed for. While a command runs
       // ([holdWhile]), an action (Ctrl+S, Ctrl+Enter, an F-key) is not kept to
       // be performed after it: it goes on now, as it would have, and what was
-      // held before it goes first.
+      // held before it goes first. So does a chord right after the command
+      // ([_chordAfterCommand]).
       if (_stillThere() &&
           key.kind != _Kind.shortcut &&
           key.kind != _Kind.escape &&
-          !(_running && key.kind == _Kind.action)) {
+          !(_running && key.kind == _Kind.action) &&
+          !_chordAfterCommand(key, held)) {
         held.add(key);
         return true;
       }
@@ -1628,6 +1646,18 @@ abstract final class _Door {
     // frames for the page it may open.
     if (_opensPage(event)) _hold(FocusManager.instance.primaryFocus);
     return false;
+  }
+
+  /// [key] is a chord (Ctrl+P) pressed in the frames after a command that
+  /// opened no page over the one with the keyboard, and nothing was typed for
+  /// such a page. Kept for a few frames, it would come after its Ctrl is up and
+  /// do nothing: Ctrl+P right after «Провести» from a table part was lost.
+  static bool _chordAfterCommand(_Key key, List<_Key> held) {
+    if (!_ofCommand || key.kind != _Kind.action || key.alone) return false;
+    if (held.any((k) => k.kind == _Kind.typed)) return false;
+    final at = FocusManager.instance.primaryFocus?.context;
+    final route = at == null ? null : ModalRoute.of(at);
+    return route == null || route.isCurrent || !route.isActive;
   }
 
   /// Gives [event] to the focus tree as the focus manager does: from the
@@ -1764,6 +1794,7 @@ abstract final class _Door {
     _frames = 0;
     _claimed = null;
     _running = false;
+    _ofCommand = false;
     _anywhere = false;
     _holds++;
     WidgetsBinding.instance.addPostFrameCallback(_tick);
@@ -1799,6 +1830,10 @@ abstract final class _Door {
   /// do not count.
   static bool _running = false;
 
+  /// The hold is of a command ([holdWhile]): while it runs and in the frames
+  /// after it.
+  static bool _ofCommand = false;
+
   /// [TypedWhileLoading.openingWhile]: the keys wait while [running] runs (at most [TypedWhileLoading.settle]), then a few frames more, as after a key that may open a page; a dialog that opens meanwhile takes them ([takeHeld]). A hold begun by the key of the command continues this way too.
   static void holdWhile(Future<void> running, {bool inField = false}) {
     if (_held == null) {
@@ -1815,6 +1850,7 @@ abstract final class _Door {
     if (inField) _inField = true;
     final hold = _holds;
     _running = true;
+    _ofCommand = !inField;
     _runningSince = Stopwatch()..start();
     unawaited(
       running.catchError((Object _) {}).whenComplete(() {

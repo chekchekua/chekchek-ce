@@ -10,9 +10,9 @@
 //! «Працівники» sits among the subconto of the account), not by their order: 685 keeps the
 //! counterparty first and the contract second, 663 keeps the employee.
 
-use engine::kinds::{Counterparty, Employee};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::kinds::{Counterparty, Employee};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::documents::money_common::shared::MoneyShared;
 
@@ -27,7 +27,7 @@ pub(crate) enum AnalyticsPayee {
 /// counterparty if the account keeps counterparties, otherwise the employee if it keeps employees.
 /// `None` if the account keeps neither or the analytics are blank.
 pub(crate) fn analytics_payee(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<AnalyticsPayee>> {
     let shared = MoneyShared::of(doc)?;

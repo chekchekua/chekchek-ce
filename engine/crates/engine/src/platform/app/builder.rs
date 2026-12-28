@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::platform::acting::Scoped;
+use crate::platform::document::next_steps;
 use crate::platform::manifest::ModuleId;
+use crate::platform::meta::derived;
 
 /// See [`AppBuilder::negative_floor`]: `(ctx, org, control dimensions by name)` → the lowest
 /// allowed balance of the key, scaled like the control resource.
@@ -38,6 +40,8 @@ pub struct AppBuilder {
     /// ([`AppBuilder::card_field_classes`]).
     pub(crate) card_field_classes: Vec<super::CardFieldClass>,
     pub(crate) seeders: Vec<Seeder>,
+    /// [`App::retired_fields`].
+    pub(crate) retired_fields: Vec<RetiredFields>,
     pub(crate) catalogs: IndexMap<String, CatalogEntry>,
     pub(crate) documents: IndexMap<String, DocEntry>,
     pub(crate) registers: IndexMap<String, RegisterDef>,
@@ -816,30 +820,24 @@ impl AppBuilder {
     /// cannot be compared by (a decimal, a text, a list), a field that one type keys as a reference
     /// and another as a value, and a row key of any other kind.
     fn resolve_keys(&mut self, errors: &mut Vec<String>) {
-        use crate::meta::FieldKind as K;
+        self.resolve_header_keys(errors);
+        self.resolve_card_keys(errors);
+        self.check_searched_references(errors);
+    }
+
+    /// The keys of the headers and of the rows of the documents.
+    fn resolve_header_keys(&mut self, errors: &mut Vec<String>) {
         // Header field → (is it a reference?, the types).
         let mut header: std::collections::BTreeMap<String, (bool, Vec<String>)> =
             std::collections::BTreeMap::new();
         for (code, entry) in self.documents.iter_mut() {
             for f in entry.meta.fields.iter().filter(|f| f.key) {
-                let reference = f.kind == K::Ref;
-                let comparable = matches!(
-                    f.kind,
-                    K::Ref
-                        | K::Enum
-                        | K::Date
-                        | K::Period
-                        | K::String
-                        | K::Int
-                        | K::Bool
-                        | K::Account
-                );
-                if !comparable || f.multiple {
+                let reference = f.kind == FieldKind::Ref;
+                if !is_comparable(f) {
                     errors.push(format!(
-                        "key `{}` of `{code}`: a key of search compares one stored value — a reference, a code, a date, a month, a string, an integer, a yes/no or an account, not a {:?}{}",
+                        "key `{}` of `{code}`: {}",
                         f.name,
-                        f.kind,
-                        if f.multiple { " list" } else { "" }
+                        not_comparable(f)
                     ));
                     continue;
                 }
@@ -856,27 +854,7 @@ impl AppBuilder {
                 }
                 e.1.push(code.clone());
             }
-            let (mut rows, mut values): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-            for t in &entry.meta.tables {
-                for f in t.fields.iter().filter(|f| f.key) {
-                    let path = format!("{}.{}", t.name, f.name);
-                    let catalog = (f.kind == K::Ref)
-                        .then_some(f.ref_type.as_deref())
-                        .flatten()
-                        .filter(|r| self.catalogs.contains_key(*r));
-                    if catalog.is_some() && !f.multiple {
-                        rows.push(path);
-                    } else if matches!(f.kind, K::Date | K::Period | K::Enum | K::String)
-                        && !f.multiple
-                    {
-                        values.push(path);
-                    } else {
-                        errors.push(format!(
-                            "key `{path}` of `{code}`: a key of a row is a reference to a catalog (the index of the references of the documents) or a date, a month, a code or a string (the index of the keys of the rows)"
-                        ));
-                    }
-                }
-            }
+            let (rows, values) = row_keys(code, &entry.meta, &self.catalogs, errors);
             entry.row_keys = rows;
             entry.row_value_keys = values;
         }
@@ -894,28 +872,19 @@ impl AppBuilder {
                 )),
             }
         }
-        // Keys on card data: one index per field across the catalogs that declare it.
+    }
+
+    /// Keys on card data: one index per field across the catalogs that declare it.
+    fn resolve_card_keys(&mut self, errors: &mut Vec<String>) {
         let mut cards: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for (code, entry) in &self.catalogs {
             for f in entry.meta.fields.iter().filter(|f| f.key) {
-                let comparable = matches!(
-                    f.kind,
-                    K::Ref
-                        | K::Enum
-                        | K::Date
-                        | K::Period
-                        | K::String
-                        | K::Int
-                        | K::Bool
-                        | K::Account
-                );
-                if !comparable || f.multiple {
+                if !is_comparable(f) {
                     errors.push(format!(
-                        "key `{}` of the catalog `{code}`: a key of search compares one stored value — a reference, a code, a date, a month, a string, an integer, a yes/no or an account, not a {:?}{}",
+                        "key `{}` of the catalog `{code}`: {}",
                         f.name,
-                        f.kind,
-                        if f.multiple { " list" } else { "" }
+                        not_comparable(f)
                     ));
                     continue;
                 }
@@ -946,8 +915,11 @@ impl AppBuilder {
                 )),
             }
         }
-        // A `searchBy` reference is found through the card it names and then by the field's key
-        // (`catalog::texts`), never by reading the data of every card of the type.
+    }
+
+    /// A `searchBy` reference is found through the card it names and then by the field's key
+    /// (`catalog::texts`), never by reading the data of every card of the type.
+    fn check_searched_references(&self, errors: &mut Vec<String>) {
         for (code, entry) in &self.catalogs {
             for (field, _) in crate::platform::catalog::texts::referenced_requisites(&entry.meta) {
                 let keyed = entry.meta.fields.iter().any(|f| f.name == field && f.key);
@@ -1318,6 +1290,7 @@ impl AppBuilder {
         let marks = [
             crate::platform::meta::derived::MANUAL.to_string(),
             crate::platform::meta::derived::DERIVED.to_string(),
+            derived::BASIS.to_string(),
         ];
         let add = |keys: &mut Vec<String>| {
             for k in &marks {
@@ -1385,8 +1358,14 @@ impl AppBuilder {
     }
 
     fn resolve_choice(&mut self, errors: &mut Vec<String>) {
-        use crate::choice::{TargetFields, TypeInfo, add_implicit_rules, choice_errors};
         self.apply_field_choices(errors);
+        self.add_implicit_choices();
+        self.check_choices(errors);
+    }
+
+    /// Adds the implicit rules of the choice to the fields of every form.
+    fn add_implicit_choices(&mut self) {
+        use crate::choice::{TypeInfo, add_implicit_rules};
         let org_scoped: std::collections::HashSet<String> = self
             .catalogs
             .iter()
@@ -1423,31 +1402,17 @@ impl AppBuilder {
         for o in &mut self.policy_options {
             add_implicit_rules(std::slice::from_mut(&mut o.field), &types);
         }
-        // The fields of a hand-entered information register record: a dimension with a reference
-        // becomes a reference field, followed by the value keys.
         for (code, def) in &self.info_registers {
-            let mut fields: Vec<FieldMeta> = def
-                .dims
-                .iter()
-                .map(|d| match d.ref_type.as_deref() {
-                    Some(t)
-                        if !matches!(
-                            t,
-                            crate::platform::ledger::registers::ANY_CATALOG
-                                | crate::platform::ledger::registers::ANY_DOCUMENT
-                        ) =>
-                    {
-                        let mut f = FieldMeta::reference(&d.name, &d.label, t);
-                        f.choice = d.choice.clone();
-                        f
-                    }
-                    _ => FieldMeta::string(&d.name, &d.label),
-                })
-                .chain(def.values.iter().cloned())
-                .collect();
+            let mut fields = register_form(def);
             add_implicit_rules(&mut fields, &types);
             self.register_forms.insert(code.clone(), fields);
         }
+    }
+
+    /// The conditions of the choice name known fields, params and predicates.
+    fn check_choices(&self, errors: &mut Vec<String>) {
+        use crate::choice::{TargetFields, choice_errors};
+
         let catalog = |t: &str| self.catalogs.get(t).map(|e| e.meta.fields.as_slice());
         let document = |t: &str| self.documents.get(t).map(|e| e.meta.fields.as_slice());
         let predicate = |c: &str| self.choice_predicates.get(c).map(|p| p.target);
@@ -1492,47 +1457,7 @@ impl AppBuilder {
                 &targets,
                 errors,
             );
-            // `code` and `name` are the standard fields of an item: a data field of that name
-            // would share the key of the form (`choice.links.calculate`) and of the messages
-            for f in e
-                .meta
-                .fields
-                .iter()
-                .filter(|f| matches!(f.name.as_str(), "code" | "name"))
-            {
-                errors.push(format!(
-                    "catalog `{code}`: data field `{}` has the name of a standard field of an item",
-                    f.name
-                ));
-            }
-            // The name is filled from a reference of the card: its `name`, `code` or a field.
-            for r in &e.meta.name_fill_from {
-                let source = e
-                    .meta
-                    .fields
-                    .iter()
-                    .find(|f| f.name == r.field && f.kind == crate::meta::FieldKind::Ref);
-                match source {
-                    None => errors.push(format!(
-                        "catalog `{code}`: nameFillFrom reads `{}`, which is not a reference field of the type",
-                        r.field
-                    )),
-                    Some(f) => {
-                        let attr_known = matches!(r.attr.as_str(), "code" | "name")
-                            || f.ref_type.as_deref().and_then(catalog).is_some_and(|fields| {
-                                fields.iter().any(|x| x.name == r.attr)
-                            });
-                        if !attr_known {
-                            errors.push(format!(
-                                "catalog `{code}`: nameFillFrom attribute `{}` is not a field of `{}`",
-                                r.attr,
-                                // saturate: a message of a wrong attribute names an empty type for a field that is not a reference
-                                f.ref_type.as_deref().unwrap_or_default()
-                            ));
-                        }
-                    }
-                }
-            }
+            self.check_standard_names(code, &e.meta, errors);
             for t in &e.meta.tables {
                 choice_errors(
                     &format!("catalog `{code}`, table `{}`", t.name),
@@ -1569,6 +1494,48 @@ impl AppBuilder {
                 &targets,
                 errors,
             );
+        }
+    }
+
+    /// `code` and `name` are the standard fields of an item: a data field of that name would share
+    /// the key of the form (`choice.links.calculate`) and of the messages. The name may be filled
+    /// from a reference of the card: its `name`, `code` or a field.
+    fn check_standard_names(&self, code: &str, meta: &CatalogTypeMeta, errors: &mut Vec<String>) {
+        for f in meta
+            .fields
+            .iter()
+            .filter(|f| matches!(f.name.as_str(), "code" | "name"))
+        {
+            errors.push(format!(
+                "catalog `{code}`: data field `{}` has the name of a standard field of an item",
+                f.name
+            ));
+        }
+        for r in &meta.name_fill_from {
+            let source = meta
+                .fields
+                .iter()
+                .find(|f| f.name == r.field && f.kind == crate::meta::FieldKind::Ref);
+            match source {
+                None => errors.push(format!(
+                    "catalog `{code}`: nameFillFrom reads `{}`, which is not a reference field of the type",
+                    r.field
+                )),
+                Some(f) => {
+                    let attr_known = matches!(r.attr.as_str(), "code" | "name")
+                        || f.ref_type.as_deref().and_then(|t| self.catalogs.get(t)).is_some_and(|e| {
+                            e.meta.fields.iter().any(|x| x.name == r.attr)
+                        });
+                    if !attr_known {
+                        errors.push(format!(
+                            "catalog `{code}`: nameFillFrom attribute `{}` is not a field of `{}`",
+                            r.attr,
+                            // saturate: a message of a wrong attribute names an empty type for a field that is not a reference
+                            f.ref_type.as_deref().unwrap_or_default()
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1648,6 +1615,8 @@ impl AppBuilder {
         }
     }
 
+    /// Settles every declaration of the modules into an application. Every problem found on the way
+    /// is collected, and an application with one is refused with all of them at once.
     pub fn build(mut self) -> Result<App> {
         // The points: declared, contributions to undeclared ones dropped (D05), the registries of
         // the platform resolved from theirs.
@@ -1658,18 +1627,75 @@ impl AppBuilder {
         let mut errors = std::mem::take(&mut self.errors);
         // An over-ledger module declares nothing for the ledger (the second line of defense).
         errors.extend(crate::platform::extension_module::findings(&self));
-        // «Розподілити рядок»: the platform adds the parts field next to a row's split target; the
-        // module declares only `#[field(split)]` on the target
+
+        self.add_row_splits(&mut errors);
+        self.check_negative_policy_flags(&mut errors);
+        self.settle_builtin_norms(&mut errors);
+        let extensions_by_type = self.apply_catalog_extensions(&mut errors);
+        self.apply_document_extensions(&mut errors);
+        self.complete_cards(&mut errors);
+        for step in self.hooks.build_steps.clone() {
+            step(&mut self, &mut errors);
+        }
+        self.check_registers_and_tables(&mut errors);
+        // The checks the modules contribute (the point `BuildChecks`), after those of the core.
+        self.run_build_checks(&mut errors);
+        crate::typed::checks::check(&self, &mut errors);
+
+        self.resolve_declarations(&mut errors);
+        self.check_document_commands(&mut errors);
+        next_steps::check(&self, &mut errors);
+        self.check_migrations(&mut errors);
+        self.check_visibility(&mut errors);
+        self.check_hook_targets(&mut errors);
+        self.place_catalog_entries(&mut errors);
+        self.resolve_print_forms(&mut errors);
+        self.resolve_sections(&mut errors);
+        // After the print forms (`printable`) and the processors are resolved.
+        crate::actions::resolve(&mut self, &mut errors);
+        // Expands the `{cmd:…}` markers in hints, once every command has its label
+        crate::meta::command_marks::expand_hints(&mut self, &mut errors);
+
+        self.order_calculators(&mut errors);
+        self.check_calculators(&mut errors);
+        self.settle_closing_steps(&mut errors);
+        let calc_prefixes = self.add_calculator_rules();
+        let rule_registry = self.build_rule_registry(&calc_prefixes, &mut errors);
+        self.check_mirrors(&rule_registry, &mut errors);
+
+        // The catalog of permissions: from the resolved registries, before the checks of the
+        // declarations report its findings.
+        crate::platform::access::catalog::build(&mut self);
+        crate::platform::api::access::build(&mut self);
+        declare::run(&mut self, &mut errors);
+        // Every `drv_*` table is covered by one declaration of its module.
+        errors.extend(crate::platform::storage::tiers::declaration_errors(
+            &self.tables,
+            &self.derived,
+        ));
+
+        if !errors.is_empty() {
+            return Err(Error::internal(format!(
+                "некоректна конфігурація застосунку: {}",
+                errors.join("; ")
+            )));
+        }
+        Ok(self.into_app(extensions_by_type, rule_registry))
+    }
+
+    /// «Розподілити рядок»: the platform adds the parts field next to a row's split target (the module
+    /// declares only `#[field(split)]` on the target), and the appendix «Розподіл рядків» prints every
+    /// type whose rows are split.
+    fn add_row_splits(&mut self, errors: &mut Vec<String>) {
         for (code, e) in self.documents.iter_mut() {
             crate::platform::analytics::split::add_fields(
                 &format!("document `{code}`"),
                 &e.meta.fields,
                 &mut e.meta.tables,
-                &mut errors,
+                errors,
             );
         }
-        // The appendix «Розподіл рядків» prints every type whose rows are split (the same
-        // declaration: a split target in a table).
+
         let split_types: Vec<String> = self
             .documents
             .iter()
@@ -1690,9 +1716,11 @@ impl AppBuilder {
                     .push(crate::platform::print::PrintTarget::Document(code.clone()));
             }
         }
-        // The flag that turns off a register's negative balance control is a boolean option of the
-        // flat core section: the ledger reads it from the record by its key
-        // (`Policy::negative_allowed`).
+    }
+
+    /// The flag that turns off a register's negative balance control is a boolean option of the flat
+    /// core section: the ledger reads it from the record by its key (`Policy::negative_allowed`).
+    fn check_negative_policy_flags(&self, errors: &mut Vec<String>) {
         for def in self.registers.values() {
             if let Some(flag) = &def.negative_policy_flag
                 && !self.policy_options.iter().any(|o| {
@@ -1705,14 +1733,25 @@ impl AppBuilder {
                 ));
             }
         }
-        // Built-in norm versions: each belongs to a norm its module declares and is valid for the
-        // norm's form, and every «не задано» norm has a version.
+    }
+
+    /// Built-in norm versions: each belongs to a norm its module declares and is valid for the norm's
+    /// form, and every «не задано» norm has a version.
+    fn settle_builtin_norms(&mut self, errors: &mut Vec<String>) {
         self.hooks.norm_builtin = crate::platform::ledger::norm_data::settle(
             &self.hooks.norm_data,
             &self.hooks,
             &self.hooks.norm_defs,
-            &mut errors,
+            errors,
         );
+    }
+
+    /// Applies the fields and tables that modules add to the cards of other layers and returns them by
+    /// the catalog type.
+    fn apply_catalog_extensions(
+        &mut self,
+        errors: &mut Vec<String>,
+    ) -> IndexMap<String, Vec<CatalogExtension>> {
         let mut extensions_by_type: IndexMap<String, Vec<CatalogExtension>> = IndexMap::new();
         for pending in std::mem::take(&mut self.catalog_extensions) {
             let PendingExtension {
@@ -1720,22 +1759,7 @@ impl AppBuilder {
                 anchor,
                 mut ext,
             } = pending;
-            // A field a module adds to another module's card takes that module's applicability
-            // (production fields on the cost item card apply only where production applies); the
-            // field's own condition only narrows it
-            if let Some(owner) = self.catalogs.get(&ty).map(|e| e.meta.module.clone())
-                && owner != ext.module
-                && let Some(when) = self.module_condition(&ext.module)
-            {
-                for f in ext.fields.iter_mut() {
-                    f.inherit_applies(&when);
-                }
-                for t in ext.tables.iter_mut() {
-                    for f in t.fields.iter_mut() {
-                        f.inherit_applies(&when);
-                    }
-                }
-            }
+            self.narrow_extension(&ty, &mut ext);
             let Some(entry) = self.catalogs.get_mut(&ty) else {
                 errors.push(format!(
                     "module `{}`: catalog extension of unknown catalog type `{ty}`",
@@ -1743,69 +1767,51 @@ impl AppBuilder {
                 ));
                 continue;
             };
-            let taken = |meta: &CatalogTypeMeta, name: &str| {
-                meta.fields.iter().any(|f| f.name == name)
-                    || meta.tables.iter().any(|t| t.name == name)
-            };
-            // The position of the first field: after / before the anchor, else the end.
-            let mut at = match &anchor {
-                None => entry.meta.fields.len(),
-                Some(FieldAnchor::After(name) | FieldAnchor::Before(name)) => {
-                    match entry.meta.fields.iter().position(|f| &f.name == name) {
-                        Some(i) if matches!(anchor, Some(FieldAnchor::After(_))) => i + 1,
-                        Some(i) => i,
-                        None => {
-                            errors.push(format!(
-                                "module `{}`: catalog extension of `{ty}` is placed next to unknown field `{name}`",
-                                ext.module
-                            ));
-                            entry.meta.fields.len()
-                        }
-                    }
-                }
-            };
-            for f in &ext.fields {
-                if taken(&entry.meta, &f.name) {
-                    errors.push(format!(
-                        "module `{}`: catalog extension of `{ty}` adds field `{}` that the type already has",
-                        ext.module, f.name
-                    ));
-                } else {
-                    entry.meta.fields.insert(at, f.clone());
-                    at += 1;
-                }
-            }
-            entry
-                .meta
-                .data_checks
-                .extend(ext.data_checks.iter().copied());
-            for t in &ext.tables {
-                if taken(&entry.meta, &t.name) {
-                    errors.push(format!(
-                        "module `{}`: catalog extension of `{ty}` adds table `{}` that the type already has",
-                        ext.module, t.name
-                    ));
-                } else {
-                    entry.meta.tables.push(t.clone());
-                }
-            }
+            extend_card(&ty, &mut entry.meta, anchor.as_ref(), &ext, errors);
             extensions_by_type.entry(ty).or_default().push(ext);
         }
-        self.apply_document_extensions(&mut errors);
+        extensions_by_type
+    }
+
+    /// A field a module adds to another module's card takes that module's applicability (production
+    /// fields on the cost item card apply only where production applies); the field's own condition only
+    /// narrows it.
+    fn narrow_extension(&self, ty: &str, ext: &mut CatalogExtension) {
+        if let Some(owner) = self.catalogs.get(ty).map(|e| e.meta.module.clone())
+            && owner != ext.module
+            && let Some(when) = self.module_condition(&ext.module)
+        {
+            for f in ext.fields.iter_mut() {
+                f.inherit_applies(&when);
+            }
+            for t in ext.tables.iter_mut() {
+                for f in t.fields.iter_mut() {
+                    f.inherit_applies(&when);
+                }
+            }
+        }
+    }
+
+    /// Completes the cards after the extensions: the cost columns of the documents, the derived fields
+    /// that modules declared on other layers' cards, the quick card of every catalog type (the server
+    /// declares it, so the client does not guess).
+    fn complete_cards(&mut self, errors: &mut Vec<String>) {
         // A cost column is an amount column of a table of its type, its total a labelled total, one
         // cost table per type.
         for e in self.documents.values() {
             errors.extend(crate::platform::document::cost_columns::declaration_problems(&e.meta));
         }
+
         // Applies the derived fields that modules declared on other layers' cards, now that the
         // extension fields are in place.
         for d in std::mem::take(&mut self.hooks.derive_fields) {
             crate::platform::meta::derived::apply_derive_field(
                 self.catalogs.get_mut(d.catalog).map(|e| &mut e.meta.fields),
                 &d,
-                &mut errors,
+                errors,
             );
         }
+
         // Composes the quick card of every catalog type, including extension fields (the server
         // declares it, so the client does not guess).
         for entry in self.catalogs.values_mut() {
@@ -1813,15 +1819,15 @@ impl AppBuilder {
                 errors.push(e);
             }
         }
-        for step in self.hooks.build_steps.clone() {
-            step(&mut self, &mut errors);
-        }
-        // Checks that every register's negative balance control names only what the register
-        // declares.
+    }
+
+    /// A register's negative balance control names only what the register declares, and a dated table is
+    /// one of the tables its module declares.
+    fn check_registers_and_tables(&self, errors: &mut Vec<String>) {
         for def in self.registers.values() {
             errors.extend(def.control_problems());
         }
-        // A dated table must be one of the tables its module declares.
+
         for (t, module) in &self.dated_tables {
             if !self
                 .tables
@@ -1834,29 +1840,38 @@ impl AppBuilder {
                 ));
             }
         }
-        // The checks the modules contribute (the point `BuildChecks`), after those of the core.
-        self.run_build_checks(&mut errors);
-        crate::typed::checks::check(&self, &mut errors);
+    }
+
+    /// Resolves what the declarations name in each other: capabilities, links, enumerations, choices,
+    /// keys, relations, movements and the states of fields. The order matters: each step reads what the
+    /// ones before it settled.
+    fn resolve_declarations(&mut self, errors: &mut Vec<String>) {
         self.resolve_optional_sources();
+        self.resolve_bases();
         self.resolve_capability_refs();
         self.resolve_document_links();
         // D21 and `meta.documentTypes[].links` (after the references are resolved)
-        crate::platform::links::meta::resolve(&mut self);
+        crate::platform::links::meta::resolve(self);
         self.resolve_enum_sources();
-        self.resolve_descriptive(&mut errors);
-        crate::meta::party::resolve(&mut self, &mut errors);
-        self.resolve_choice(&mut errors);
-        self.resolve_derived(&mut errors);
+        self.resolve_descriptive(errors);
+        crate::meta::party::resolve(self, errors);
+        self.resolve_choice(errors);
+        self.resolve_derived(errors);
         // Relations, commands, conditions of the field states.
         // Before the relations get their labels: the closing recorder moves the registers of
         // the steps.
-        self.resolve_closing_recorder(&mut errors);
-        self.resolve_typed_sides(&mut errors);
-        self.resolve_keys(&mut errors);
+        self.resolve_closing_recorder(errors);
+        self.resolve_typed_sides(errors);
+        self.resolve_keys(errors);
         self.resolve_register_followers();
-        crate::relations::resolve(&mut self, &mut errors);
-        self.resolve_movements(&mut errors);
-        crate::field_states::resolve(&mut self, &mut errors);
+        crate::relations::resolve(self, errors);
+        self.resolve_movements(errors);
+        crate::field_states::resolve(self, errors);
+    }
+
+    /// The types a document is based on are registered, and its commands name registered methods and
+    /// known header fields.
+    fn check_document_commands(&self, errors: &mut Vec<String>) {
         for (code, entry) in &self.documents {
             for src in &entry.meta.based_on {
                 if !self.documents.contains_key(src) {
@@ -1866,61 +1881,79 @@ impl AppBuilder {
                 }
             }
             for cmd in &entry.meta.commands {
-                if !self.rpc.contains(&cmd.method) {
-                    errors.push(format!(
-                        "document `{code}`: command method `{}` is not registered",
-                        cmd.method
-                    ));
-                }
-                for field in &cmd.needs {
-                    if entry.meta.header_field(field).is_none() {
-                        errors.push(format!(
-                            "document `{code}`: command `{}` needs unknown header field `{field}`",
-                            cmd.method
-                        ));
-                    }
-                }
-                for field in &cmd.on_change {
-                    if field != "date" && entry.meta.header_field(field).is_none() {
-                        errors.push(format!(
-                            "document `{code}`: command `{}` runs on a change of unknown header field `{field}`",
-                            cmd.method
-                        ));
-                    }
-                }
-                // What the form runs by itself only builds the draft: it never writes.
-                if cmd.runs_by_itself()
-                    && self
-                        .rpc
-                        .get(&cmd.method)
-                        .is_some_and(|m| !m.info().ext.read_only)
-                {
-                    errors.push(format!(
-                        "document `{code}`: command `{}` the form runs by itself (onNew, onChange) writes",
-                        cmd.method
-                    ));
-                }
+                self.check_command(code, &entry.meta, cmd, errors);
             }
         }
-        // No module migration writes into the journal or the history or drops their triggers.
+    }
+
+    /// One command of the document `code` ([`Self::check_document_commands`]).
+    fn check_command(
+        &self,
+        code: &str,
+        meta: &DocumentTypeMeta,
+        cmd: &crate::meta::DocumentCommand,
+        errors: &mut Vec<String>,
+    ) {
+        if !self.rpc.contains(&cmd.method) {
+            errors.push(format!(
+                "document `{code}`: command method `{}` is not registered",
+                cmd.method
+            ));
+        }
+        for field in &cmd.needs {
+            if meta.header_field(field).is_none() {
+                errors.push(format!(
+                    "document `{code}`: command `{}` needs unknown header field `{field}`",
+                    cmd.method
+                ));
+            }
+        }
+        for field in &cmd.on_change {
+            if field != "date" && meta.header_field(field).is_none() {
+                errors.push(format!(
+                    "document `{code}`: command `{}` runs on a change of unknown header field `{field}`",
+                    cmd.method
+                ));
+            }
+        }
+        // What the form runs by itself only builds the draft: it never writes.
+        if cmd.runs_by_itself()
+            && self
+                .rpc
+                .get(&cmd.method)
+                .is_some_and(|m| !m.info().ext.read_only)
+        {
+            errors.push(format!(
+                "document `{code}`: command `{}` the form runs by itself (onNew, onChange) writes",
+                cmd.method
+            ));
+        }
+    }
+
+    /// No module migration writes into the journal or the history or drops their triggers.
+    fn check_migrations(&self, errors: &mut Vec<String>) {
         for m in &self.migrations {
             if let Some(problem) = crate::platform::schema::guard_violation(m) {
                 errors.push(problem);
             }
         }
+    }
+
+    /// The visibility conditions of the fields of documents and catalogs, with their tables.
+    fn check_visibility(&self, errors: &mut Vec<String>) {
         for (code, entry) in &self.documents {
             visibility_errors(
                 &format!("document `{code}`"),
                 &entry.meta.fields,
                 &[],
-                &mut errors,
+                errors,
             );
             for t in &entry.meta.tables {
                 visibility_errors(
                     &format!("document `{code}`, table `{}`", t.name),
                     &t.fields,
                     &entry.meta.fields,
-                    &mut errors,
+                    errors,
                 );
             }
         }
@@ -1929,17 +1962,21 @@ impl AppBuilder {
                 &format!("catalog `{code}`"),
                 &entry.meta.fields,
                 &[],
-                &mut errors,
+                errors,
             );
             for t in &entry.meta.tables {
                 visibility_errors(
                     &format!("catalog `{code}`, table `{}`", t.name),
                     &t.fields,
                     &entry.meta.fields,
-                    &mut errors,
+                    errors,
                 );
             }
         }
+    }
+
+    /// The warnings, hooks and labels that modules contribute name registered types.
+    fn check_hook_targets(&self, errors: &mut Vec<String>) {
         for code in self.choice_predicate_values.keys() {
             if !self.choice_predicates.contains_key(code) {
                 errors.push(format!(
@@ -1985,6 +2022,10 @@ impl AppBuilder {
                 ));
             }
         }
+    }
+
+    /// Puts the placements and commands that modules contribute onto the cards of the catalogs.
+    fn place_catalog_entries(&mut self, errors: &mut Vec<String>) {
         for (ty, p) in std::mem::take(&mut self.catalog_placements) {
             match self.catalogs.get_mut(&ty) {
                 Some(e) => e.meta.placements.push(p),
@@ -1997,23 +2038,21 @@ impl AppBuilder {
                 None => errors.push(format!("catalog command for unknown catalog type `{ty}`")),
             }
         }
-        self.resolve_print_forms(&mut errors);
-        self.resolve_sections(&mut errors);
-        // After the print forms (`printable`) and the processors are resolved.
-        crate::actions::resolve(&mut self, &mut errors);
-        // Expands the `{cmd:…}` markers in hints, once every command has its label
-        crate::meta::command_marks::expand_hints(&mut self, &mut errors);
-        // The order of the calculators: stable topological by their `after` (D12),
-        // so it does not depend on the order of the modules.
-        let (order, order_errors) = {
-            let calculators: Vec<(&dyn Calculator, &str)> = self
-                .calculators
-                .iter()
-                .zip(&self.calculator_modules)
-                .map(|(c, m)| (c.as_ref(), m.as_str()))
-                .collect();
-            crate::calc::run_order(&calculators)
-        };
+    }
+
+    /// Every calculator with the module that registered it.
+    fn calculators_with_modules(&self) -> Vec<(&dyn Calculator, &str)> {
+        self.calculators
+            .iter()
+            .zip(&self.calculator_modules)
+            .map(|(c, m)| (c.as_ref(), m.as_str()))
+            .collect()
+    }
+
+    /// The order of the calculators: stable topological by their `after` (D12), so it does not depend on
+    /// the order of the modules.
+    fn order_calculators(&mut self, errors: &mut Vec<String>) {
+        let (order, order_errors) = crate::calc::run_order(&self.calculators_with_modules());
         errors.extend(order_errors);
         let (sorted, sorted_modules): (Vec<_>, Vec<_>) = order
             .iter()
@@ -2026,80 +2065,24 @@ impl AppBuilder {
             .unzip();
         self.calculators = sorted;
         self.calculator_modules = sorted_modules;
-        let calculators: Vec<(&dyn Calculator, &str)> = self
-            .calculators
-            .iter()
-            .zip(&self.calculator_modules)
-            .map(|(c, m)| (c.as_ref(), m.as_str()))
-            .collect();
+    }
+
+    /// The scopes, sources, reads and writes of the calculators name what the application has.
+    fn check_calculators(&self, errors: &mut Vec<String>) {
+        let calculators = self.calculators_with_modules();
         let register_modules = &self.register_modules;
         errors.extend(crate::calc::scope_errors(&calculators, &|r| {
             register_modules.get(r).cloned()
         }));
         let step_codes: Vec<&str> = self.closing_steps.iter().map(|s| s.code()).collect();
         errors.extend(crate::calc::source_errors(&calculators, &step_codes));
-        // Checks that each catalog a calculator reads is in the right list of `Reads`
-        // (`calc_reads::placement_errors`).
         let valued = self
             .slot_ref::<crate::calc::CostingRegisters>()
             .map(|v| v.0.clone())
-            .unwrap_or_default(); // saturate: no provider of the valuation — no valued register
+            // saturate: no provider of the valuation — no valued register
+            .unwrap_or_default();
         for (c, module) in &calculators {
-            let mut watched: Vec<&str> = c.watches().to_vec();
-            if c.values_costing_requests() {
-                watched.extend(valued.iter().copied());
-            }
-            let key_catalogs: Vec<&str> = watched
-                .iter()
-                .filter_map(|r| self.registers.get(*r))
-                .flat_map(|d| d.dims.iter().filter_map(|d| d.ref_type.as_deref()))
-                .collect();
-            let classified = |k: &str| self.card_field_classes.iter().any(|x| x.catalog == k);
-            // A card the closing reads (a field `closing_input`: the organization, the contract).
-            let closing_card = |k: &str| {
-                self.card_field_classes.iter().any(|x| {
-                    x.catalog == k
-                        && x.class == crate::platform::ledger::columns::DataClass::ClosingInput
-                })
-            };
-            // An input table of a module: the tiers `pri` and `led`, written by `write_own`; a
-            // table of a module not in this build (`pri_<module>_…`) is written by none here.
-            let input_table = |name: &str| match self.tables.iter().find(|t| t.table.name() == name)
-            {
-                Some(t) => {
-                    t.table.owner() != store::table::CORE
-                        && matches!(
-                            t.table.tier(),
-                            crate::platform::storage::Tier::Primary
-                                | crate::platform::storage::Tier::Ledger
-                        )
-                }
-                None => {
-                    let mut parts = name.splitn(3, '_');
-                    matches!(parts.next(), Some("pri" | "led"))
-                        && parts.next().is_some_and(|m| m != store::table::CORE)
-                        && parts.next().is_some_and(|e| !e.is_empty())
-                }
-            };
-            // A table keyed by a document (`write_own_of`); nothing here writes a table of a module
-            // that is not in this build.
-            let document_table = |name: &str| {
-                self.tables
-                    .iter()
-                    .find(|t| t.table.name() == name)
-                    .is_none_or(|t| crate::platform::ledger::writer::keyed_by_documents(t.table))
-            };
-            errors.extend(crate::platform::ledger::calc_reads::placement_errors(
-                c.code(),
-                module,
-                c.reads(),
-                c.writes().reposts,
-                &key_catalogs,
-                &classified,
-                &closing_card,
-                &input_table,
-                &document_table,
-            ));
+            errors.extend(self.reads_placement_errors(*c, module, &valued));
         }
         // A field a posting finds a card by is read by the postings (D05, PERF-REPOST).
         errors.extend(crate::platform::ledger::calc_reads::found_by_errors(
@@ -2127,13 +2110,80 @@ impl AppBuilder {
                 }
             }
         }
-        // Closing steps: the steps without a number placed by `after`, `after` / `before`
-        // checked, then unique orders and the order rules of `posts_to`.
+    }
+
+    /// Checks that each catalog a calculator reads is in the right list of `Reads`
+    /// (`calc_reads::placement_errors`); `valued` are the registers the provider of the valuation watches.
+    fn reads_placement_errors(
+        &self,
+        c: &dyn Calculator,
+        module: &str,
+        valued: &[&'static str],
+    ) -> Vec<String> {
+        let mut watched: Vec<&str> = c.watches().to_vec();
+        if c.values_costing_requests() {
+            watched.extend(valued.iter().copied());
+        }
+        let key_catalogs: Vec<&str> = watched
+            .iter()
+            .filter_map(|r| self.registers.get(*r))
+            .flat_map(|d| d.dims.iter().filter_map(|d| d.ref_type.as_deref()))
+            .collect();
+        let classified = |k: &str| self.card_field_classes.iter().any(|x| x.catalog == k);
+        // A card the closing reads (a field `closing_input`: the organization, the contract).
+        let closing_card = |k: &str| {
+            self.card_field_classes.iter().any(|x| {
+                x.catalog == k
+                    && x.class == crate::platform::ledger::columns::DataClass::ClosingInput
+            })
+        };
+        // An input table of a module: the tiers `pri` and `led`, written by `write_own`; a
+        // table of a module not in this build (`pri_<module>_…`) is written by none here.
+        let input_table = |name: &str| match self.tables.iter().find(|t| t.table.name() == name) {
+            Some(t) => {
+                t.table.owner() != store::table::CORE
+                    && matches!(
+                        t.table.tier(),
+                        crate::platform::storage::Tier::Primary
+                            | crate::platform::storage::Tier::Ledger
+                    )
+            }
+            None => {
+                let mut parts = name.splitn(3, '_');
+                matches!(parts.next(), Some("pri" | "led"))
+                    && parts.next().is_some_and(|m| m != store::table::CORE)
+                    && parts.next().is_some_and(|e| !e.is_empty())
+            }
+        };
+        // A table keyed by a document (`write_own_of`); nothing here writes a table of a module
+        // that is not in this build.
+        let document_table = |name: &str| {
+            self.tables
+                .iter()
+                .find(|t| t.table.name() == name)
+                .is_none_or(|t| crate::platform::ledger::writer::keyed_by_documents(t.table))
+        };
+        crate::platform::ledger::calc_reads::placement_errors(
+            c.code(),
+            module,
+            c.reads(),
+            c.writes().reposts,
+            &key_catalogs,
+            &classified,
+            &closing_card,
+            &input_table,
+            &document_table,
+        )
+    }
+
+    /// Closing steps: the steps without a number are placed by `after`, `after` / `before` are checked,
+    /// then unique orders and the order rules of `posts_to`.
+    fn settle_closing_steps(&mut self, errors: &mut Vec<String>) {
         crate::platform::closing::place_steps(
             &mut self.closing_steps,
             &self.closing_step_modules,
             &self.hooks.closing_milestones,
-            &mut errors,
+            errors,
         );
         let steps: Vec<(&dyn ClosingStep, &str)> = self
             .closing_steps
@@ -2149,9 +2199,12 @@ impl AppBuilder {
         errors.extend(crate::platform::closing::processor_errors(&steps, &|c| {
             processors.contains_key(c)
         }));
-        // Every calculator gets the rule `<code>.incremental_equals_full` from its module
-        // (Calculator::verify): the module owns the prefix of its code. A core calculator has no
-        // namespace, so its rule is `engine.<code>.…`.
+    }
+
+    /// Every calculator gets the rule `<code>.incremental_equals_full` from its module
+    /// (Calculator::verify): the module owns the prefix of its code. A core calculator has no namespace,
+    /// so its rule is `engine.<code>.…`. Returns the prefixes given: `(module, calculator)`.
+    fn add_calculator_rules(&mut self) -> Vec<(String, String)> {
         let mut calc_prefixes: Vec<(String, String)> = Vec::new();
         for (c, module) in self.calculators.iter().zip(&self.calculator_modules) {
             let space = (module == crate::platform::declare::ENGINE).then_some(module.as_str());
@@ -2170,8 +2223,16 @@ impl AppBuilder {
                 m.rule_prefixes.push(prefix.clone());
             }
         }
-        // The ledger rules: metadata, owners, the index. Legal operations named by a capability
-        // apply to the documents that declare it now.
+        calc_prefixes
+    }
+
+    /// The ledger rules: metadata, owners, the index. Legal operations named by a capability apply to the
+    /// documents that declare it now.
+    fn build_rule_registry(
+        &self,
+        calc_prefixes: &[(String, String)],
+        errors: &mut Vec<String>,
+    ) -> crate::platform::integrity::Registry {
         let mut legal_paths = self.legal_paths.clone();
         for (rule, cap, module) in &self.legal_path_caps {
             legal_paths.push((
@@ -2181,7 +2242,7 @@ impl AppBuilder {
             ));
         }
         let manifests = &self.manifests;
-        let rule_registry = crate::platform::integrity::Registry::build(
+        crate::platform::integrity::Registry::build(
             &self.invariants,
             &legal_paths,
             &|module, prefix| {
@@ -2196,51 +2257,48 @@ impl AppBuilder {
                         m == module && p.split('.').next().is_some_and(|s| s == prefix)
                     })
             },
-            &mut errors,
-        );
-        // The ledger mirrors: accounts, keys, documents, rules.
-        {
-            let patches = self
-                .extensions
-                .get(&TypeId::of::<crate::platform::ledger::accounts::ChartPatches>())
-                .and_then(|b| b.downcast_ref::<crate::platform::ledger::accounts::ChartPatches>());
-            if let (Some(p), Some(f)) = (patches, self.standard_chart) {
-                errors.extend(p.errors(&f()));
+            errors,
+        )
+    }
+
+    /// The ledger mirrors: accounts, keys, documents, rules.
+    fn check_mirrors(
+        &self,
+        rule_registry: &crate::platform::integrity::Registry,
+        errors: &mut Vec<String>,
+    ) {
+        let patches = self
+            .extensions
+            .get(&TypeId::of::<crate::platform::ledger::accounts::ChartPatches>())
+            .and_then(|b| b.downcast_ref::<crate::platform::ledger::accounts::ChartPatches>());
+        if let (Some(p), Some(f)) = (patches, self.standard_chart) {
+            errors.extend(p.errors(&f()));
+        }
+        let chart = self.standard_chart.map(|f| {
+            let mut accounts = f();
+            if let Some(p) = patches {
+                p.apply(&mut accounts);
             }
-            let chart = self.standard_chart.map(|f| {
-                let mut accounts = f();
-                if let Some(p) = patches {
-                    p.apply(&mut accounts);
-                }
-                crate::platform::ledger::accounts::Chart::from_accounts(accounts)
-            });
-            let registers = &self.registers;
-            let documents = &self.documents;
-            errors.extend(crate::platform::integrity::mirror::declaration_errors(
-                &self.mirrors,
-                &|code| registers.get(code).cloned(),
-                &|code| documents.contains_key(code),
-                &|code| rule_registry.position(code).is_some(),
-                chart.as_ref(),
-            ));
-        }
-        // The catalog of permissions: from the resolved registries, before the checks of the
-        // declarations report its findings.
-        crate::platform::access::catalog::build(&mut self);
-        crate::platform::api::access::build(&mut self);
-        declare::run(&mut self, &mut errors);
-        // Every `drv_*` table is covered by one declaration of its module.
-        errors.extend(crate::platform::storage::tiers::declaration_errors(
-            &self.tables,
-            &self.derived,
+            crate::platform::ledger::accounts::Chart::from_accounts(accounts)
+        });
+        let registers = &self.registers;
+        let documents = &self.documents;
+        errors.extend(crate::platform::integrity::mirror::declaration_errors(
+            &self.mirrors,
+            &|code| registers.get(code).cloned(),
+            &|code| documents.contains_key(code),
+            &|code| rule_registry.position(code).is_some(),
+            chart.as_ref(),
         ));
+    }
+
+    /// The application from the settled declarations.
+    fn into_app(
+        self,
+        extensions_by_type: IndexMap<String, Vec<CatalogExtension>>,
+        rule_registry: crate::platform::integrity::Registry,
+    ) -> App {
         let table_owners = Arc::new(declare::d03_tables::table_owners(&self));
-        if !errors.is_empty() {
-            return Err(Error::internal(format!(
-                "некоректна конфігурація застосунку: {}",
-                errors.join("; ")
-            )));
-        }
         // Step orders are unique (checked above), so registration order decides nothing.
         let mut closing: Vec<(Arc<dyn ClosingStep>, String)> = self
             .closing_steps
@@ -2275,6 +2333,7 @@ impl AppBuilder {
             document_marks: self.document_marks,
             card_field_classes: self.card_field_classes,
             seeders: self.seeders,
+            retired_fields: self.retired_fields,
             catalogs: self.catalogs,
             documents: self.documents,
             doc_header_keys: self.doc_header_keys,
@@ -2347,7 +2406,7 @@ impl AppBuilder {
             .reference_packs
             .unwrap_or_else(crate::platform::reference::PackStore::fallback);
         app.set_reference_packs(packs);
-        Ok(app)
+        app
     }
 
     /// Applies the default layout to types without placements, checks that placements name
@@ -2495,6 +2554,132 @@ fn visibility_errors(
             }
         }
     }
+}
+
+/// Adds the fields, checks and tables of the extension `ext` to the card `meta` of the type `ty`, the
+/// fields next to `anchor` (at the end without one).
+fn extend_card(
+    ty: &str,
+    meta: &mut CatalogTypeMeta,
+    anchor: Option<&FieldAnchor>,
+    ext: &CatalogExtension,
+    errors: &mut Vec<String>,
+) {
+    let taken = |meta: &CatalogTypeMeta, name: &str| {
+        meta.fields.iter().any(|f| f.name == name) || meta.tables.iter().any(|t| t.name == name)
+    };
+    // The position of the first field: after / before the anchor, else the end.
+    let mut at = match anchor {
+        None => meta.fields.len(),
+        Some(FieldAnchor::After(name) | FieldAnchor::Before(name)) => {
+            match meta.fields.iter().position(|f| &f.name == name) {
+                Some(i) if matches!(anchor, Some(FieldAnchor::After(_))) => i + 1,
+                Some(i) => i,
+                None => {
+                    errors.push(format!(
+                        "module `{}`: catalog extension of `{ty}` is placed next to unknown field `{name}`",
+                        ext.module
+                    ));
+                    meta.fields.len()
+                }
+            }
+        }
+    };
+    for f in &ext.fields {
+        if taken(meta, &f.name) {
+            errors.push(format!(
+                "module `{}`: catalog extension of `{ty}` adds field `{}` that the type already has",
+                ext.module, f.name
+            ));
+        } else {
+            meta.fields.insert(at, f.clone());
+            at += 1;
+        }
+    }
+    meta.data_checks.extend(ext.data_checks.iter().copied());
+    for t in &ext.tables {
+        if taken(meta, &t.name) {
+            errors.push(format!(
+                "module `{}`: catalog extension of `{ty}` adds table `{}` that the type already has",
+                ext.module, t.name
+            ));
+        } else {
+            meta.tables.push(t.clone());
+        }
+    }
+}
+
+/// Whether a stored value of the field can be compared by a key of search.
+fn is_comparable(f: &FieldMeta) -> bool {
+    use crate::meta::FieldKind as K;
+    !f.multiple
+        && matches!(
+            f.kind,
+            K::Ref | K::Enum | K::Date | K::Period | K::String | K::Int | K::Bool | K::Account
+        )
+}
+
+/// Why the field cannot be a key ([`is_comparable`]).
+fn not_comparable(f: &FieldMeta) -> String {
+    format!(
+        "a key of search compares one stored value — a reference, a code, a date, a month, a string, an integer, a yes/no or an account, not a {:?}{}",
+        f.kind,
+        if f.multiple { " list" } else { "" }
+    )
+}
+
+/// The keys of the rows of the document type `code`: the references to the catalogs and the plain
+/// values, as paths `<table>.<field>`.
+fn row_keys(
+    code: &str,
+    meta: &DocumentTypeMeta,
+    catalogs: &IndexMap<String, CatalogEntry>,
+    errors: &mut Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    use crate::meta::FieldKind as K;
+    let (mut rows, mut values): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for t in &meta.tables {
+        for f in t.fields.iter().filter(|f| f.key) {
+            let path = format!("{}.{}", t.name, f.name);
+            let catalog = (f.kind == K::Ref)
+                .then_some(f.ref_type.as_deref())
+                .flatten()
+                .filter(|r| catalogs.contains_key(*r));
+            if catalog.is_some() && !f.multiple {
+                rows.push(path);
+            } else if matches!(f.kind, K::Date | K::Period | K::Enum | K::String) && !f.multiple {
+                values.push(path);
+            } else {
+                errors.push(format!(
+                    "key `{path}` of `{code}`: a key of a row is a reference to a catalog (the index of the references of the documents) or a date, a month, a code or a string (the index of the keys of the rows)"
+                ));
+            }
+        }
+    }
+    (rows, values)
+}
+
+/// The fields of a hand-entered record of an information register: a dimension with a reference
+/// becomes a reference field, followed by the value keys.
+fn register_form(def: &InfoRegisterDef) -> Vec<FieldMeta> {
+    def.dims
+        .iter()
+        .map(|d| match d.ref_type.as_deref() {
+            Some(t)
+                if !matches!(
+                    t,
+                    crate::platform::ledger::registers::ANY_CATALOG
+                        | crate::platform::ledger::registers::ANY_DOCUMENT
+                ) =>
+            {
+                let mut f = FieldMeta::reference(&d.name, &d.label, t);
+                f.choice = d.choice.clone();
+                f
+            }
+            _ => FieldMeta::string(&d.name, &d.label),
+        })
+        .chain(def.values.iter().cloned())
+        .collect()
 }
 
 #[cfg(test)]

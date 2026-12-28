@@ -7,40 +7,14 @@ import 'package:oblik/core/json.dart';
 import 'package:oblik/core/rpc/rpc_client.dart';
 
 import '../../../../harness_core/harness.dart';
-import '../../../../support/fake_rpc.dart';
 import '../../../../support/fixtures.dart';
 import '../../../../support/fixtures_auth.dart';
 import '../../../../support/fixtures_history.dart';
 import '../../../../support/test_app.dart';
 import '../../../history/compare_dialog/compare_dialog_harness.dart';
 import '../../../history/conflict_dialog/conflict_dialog_harness.dart';
+import 'document_history_fixtures.dart';
 import 'document_history_harness.dart';
-
-/// The form holds version 5 (Анна saved after the re-posting).
-final _versions = <JsonMap>[
-  ...historyVersionsJson,
-  {
-    'version': 5,
-    'action': 'SAVE',
-    'actionLabel': 'Записано',
-    'status': 'POSTED',
-    'changedAt': '2026-04-01T10:00:00Z',
-    'user': {'id': annaId, 'name': 'Анна Коваль'},
-    'summary': {'fields': 1},
-  },
-];
-
-FakeRpc _rpc({int version = 5}) => standardRpc()
-  ..onValue('doc.get', {...invoiceJson(status: 'POSTED'), 'version': version})
-  ..onValue('doc.movements.get', movementsJson)
-  ..onValue('links.get', relatedJson)
-  ..onValue('doc.version.list', _versions)
-  ..onValue('doc.version.get', invoiceJson())
-  ..onValue('doc.version.diff', docDiffJson())
-  ..on('doc.save', (p) {
-    final doc = recalcInvoice(asJsonMap(p['doc']));
-    return {...doc, 'version': ((doc['version'] as int?) ?? 0) + 1};
-  });
 
 /// Changes «Кількість» of the first goods row to 7 («7⏎» in one frame).
 Future<void> _typeQty7(DocumentFormHarness form) async {
@@ -52,89 +26,11 @@ Future<void> _typeQty7(DocumentFormHarness form) async {
 }
 
 void main() {
-  testWidgets('versions show the user and the changes; re-postings '
-      'without changes are hidden until asked', (tester) async {
-    final rpc = _rpc();
-    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
-    final versions = await app.documentForm.openVersions();
-    expect(app.screen, showsText('Користувач'));
-    expect(app.screen, showsText('Олег Петренко', times: 2));
-    expect(
-      app.screen,
-      showsText('Ціна; Товари: додано 1 рядок, змінено 1 рядок'),
-    );
-    expect(app.screen, hidesText('Перепроведено (без змін)'));
-    expect(app.screen, hidesText('Система'));
-
-    await versions.hideUnchanged.toggle();
-    expect(app.screen, showsText('Перепроведено (без змін)'));
-    expect(app.screen, showsText('Система'));
-  });
-
-  testWidgets('«Відновити» is disabled for the current version; compare and '
-      'restore an older one', (tester) async {
-    final rpc = _rpc()
-      ..on(
-        'doc.version.restore',
-        (p) => {...invoiceJson(status: 'POSTED'), 'version': 6},
-      );
-    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
-    final versions = await app.documentForm.openVersions();
-
-    // The newest (current) version is selected first.
-    expect(versions.restoreButton.isEnabled, isFalse);
-
-    await versions.selectVersion(
-      'Ціна; Товари: додано 1 рядок, змінено 1 рядок',
-    );
-    expect(versions.restoreButton.isEnabled, isTrue);
-
-    await versions.compareWithCurrent();
-    final compare = app.screen.compareDialog;
-    expect(compare, isShown);
-    expect(rpc.lastParams('doc.version.diff'), {'id': invoiceId, 'from': 2});
-    expect(app.screen, showsText('ТОВ «Бета»'));
-    await compare.closeCompare();
-
-    await versions.restore();
-    final confirm = app.screen.restoreDialog;
-    expect(confirm, isShown);
-    expect(app.screen, showsTextContaining('нову версію 6'));
-    expect(app.screen, showsTextContaining('перепроведено'));
-    await confirm.confirm();
-    expect(rpc.lastParams('doc.version.restore'), {
-      'id': invoiceId,
-      'version': 2,
-      'expectedVersion': 5,
-    });
-    expect(app.screen, showsTextContaining('нова версія 6'));
-  });
-
-  testWidgets('a version opens read-only with «Що змінилося»', (tester) async {
-    final rpc = _rpc();
-    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
-    final versions = await app.documentForm.openVersions();
-    await versions.selectVersion(
-      'Ціна; Товари: додано 1 рядок, змінено 1 рядок',
-    );
-    await app.screen.keys.enter();
-    final snapshot = app.screen.first(VersionSnapshotDialogHarness.kind);
-    expect(snapshot, isShown);
-    expect(app.screen, showsTextContaining('Олег Петренко (лише перегляд)'));
-    await snapshot.showDiff();
-    expect(rpc.lastParams('doc.version.diff'), {
-      'id': invoiceId,
-      'from': 1,
-      'to': 2,
-    });
-    expect(app.screen, showsText('Ціна: 600,00 → 650,00'));
-  });
-
   testWidgets('1005 opens the conflict dialog; «Порівняти» asks both '
       'diffs, «Повернутися» keeps the form, «Оновити» reloads it', (
     tester,
   ) async {
-    final rpc = _rpc(version: 3)
+    final rpc = versionedRpc(version: 3)
       ..onError(
         'doc.save',
         RpcException(
@@ -190,7 +86,7 @@ void main() {
 
   testWidgets('a change by another user while the form is dirty shows '
       'who changed it, with «Порівняти» and «Оновити»', (tester) async {
-    final rpc = _rpc(version: 3);
+    final rpc = versionedRpc(version: 3);
     final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
     final form = app.documentForm;
     await _typeQty7(form);

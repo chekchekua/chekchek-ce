@@ -11,11 +11,11 @@
 //! операція» reject 282 and the opening balance of 285, and warn about 285 in a manual operation
 //! ([`RetailSide`]).
 
-use engine::invariants::mirror::From;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, RegisterRecord};
-use engine::{
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
+use module_sdk_ledger::{
     Allow, Basis, Cost, EntryPolicy, Gate, Level, Measure, Mirror, Outcome, Place, RuleDecl,
     RuleMeta, SideInput, SideProblem, SideRules,
 };
@@ -24,9 +24,9 @@ use engine::{
 pub const RETAIL_STOCK: &str = RetailStockRecord::CODE;
 
 /// 282 «Товари в торгівлі»: goods of a store at sale prices (Інструкція № 291, субрах. 282).
-const GOODS: &str = engine::stock::RETAIL_GOODS;
+const GOODS: &str = module_sdk_ledger::stock::RETAIL_GOODS;
 /// 285 «Торгова націнка» (Інструкція № 291, субрах. 285).
-const MARKUP: &str = engine::stock::MARKUP;
+const MARKUP: &str = module_sdk_ledger::stock::MARKUP;
 
 /// A record of `retail.stock`: goods of a store at sale prices, as the quantity and the sale value
 /// (with VAT) per store warehouse and item (no item for a store without item accounting, НТТ). The
@@ -208,7 +208,7 @@ impl SideRules for RetailSide {
                     input.side.account, input.account.name
                 ),
                 |m| {
-                    engine::notice::Notice::new(
+                    module_sdk_ledger::notice::Notice::new(
                         crate::rules::notices::RetailNotice::Markup285Manual,
                         m,
                     )
@@ -258,7 +258,7 @@ pub fn revaluation(mv: RegMovement) -> RegMovement {
 /// Whether the attributes of a stored movement mark a revaluation of returned goods (blank means
 /// no; a value that is not a mark gives the error of the mark).
 pub fn is_revaluation(attrs: Option<&Value>) -> Result<bool> {
-    Ok(engine::fields::value::boolean(
+    Ok(module_sdk_ledger::fields::value::boolean(
         REVALUATION,
         REVALUATION_LABEL,
         attrs.and_then(|a| a.get(REVALUATION)),

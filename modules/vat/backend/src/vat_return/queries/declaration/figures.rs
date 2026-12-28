@@ -4,9 +4,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::ReturnOfMonth;
 
+use super::special_export::AdjustmentLines;
 use crate::invoices::registers::erpn::{self, Submitted};
 use crate::model::rates::ua_date;
 use crate::queries::customs;
@@ -15,13 +17,12 @@ use crate::registers::vat_invoices::{
 };
 use crate::rules::{VatNotice, VatReturnNotice};
 use crate::vat_return::domain::lines::{
-    Export, Figures, L2_1, L2_2, L2_3_1, L3, L5, L5_1, L10_4, L13_1, L13_2, L14, L15, Line,
-    adjustment_in_line, adjustment_lines, adjustment_out_line, customs_line, export_line, in_line,
-    out_line,
+    Export, Figures, L2_1, L2_2, L2_3_1, L3, L5, L5_1, L5_1_1, L10_4, L11_4, L13_1, L13_2, L14,
+    L15, Line, adjustment_in_line, adjustment_lines, customs_line, export_line, in_line, out_line,
 };
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::typed::{DimValue, FieldId, RegisterRecord};
-use engine::vat::VatRate;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::{DimValue, FieldId, RegisterRecord};
+use module_sdk_ledger::vat::VatRate;
 
 /// A dimension of a turnover row grouped by it (a blank one is a register error).
 fn dim_of<T: DimValue>(r: &TurnoverRow, f: FieldId<T, impl Sized>) -> Result<T> {
@@ -129,7 +130,7 @@ pub fn not_object_operations(
     )? {
         let amount = VatEventRecord::from_movement(&m)?.amount_with_vat;
         let amount = if m.sign < 0 { -amount } else { amount };
-        let named = m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?;
+        let named = m.attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?;
         let clean = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let (operation, norm) = (
             clean(named.not_object_operation),
@@ -147,75 +148,6 @@ pub fn not_object_operations(
                 operation,
                 norm,
             }),
-        }
-    }
-    Ok(out)
-}
-
-/// A period's purchases on the customs territory of Ukraine from suppliers that are not VAT payers,
-/// `(recorder, volume)`: line 10.4 of the VAT return, column A.
-///
-/// Порядок № 21, розд. V п. 4 пп. 1: «до розділу II … включаються обсяги придбання … з податком на
-/// додану вартість (рядки 10.1, 10.2 та 10.3) або без податку на додану вартість (рядок 10.4)
-/// товарів/послуг, необоротних активів на митній території України»; the line of the form reads «з
-/// нульовою ставкою та/або без податку на додану вартість». A non-payer issues no tax invoice
-/// (п. 201.1 ПКУ), so the source is the purchase itself (`Cap::Supply(Supplier)`, found by its
-/// capability, not by another module's type). It is a posted purchase whose supplier (the deal
-/// party by the role of its field, not a field named `counterparty`) is not a VAT payer on its
-/// date; its volume is the debt to the supplier that it raised (`settlements`, side `SUPPLIER`). A
-/// nonresident is left out: imported goods go to line 11 (ЗІР 101.24 № 42594: ввезені без ПДВ — р.
-/// 11.4), and its services in Ukraine go to the type 14 tax invoice (lines 13.x). Returns and
-/// adjustments of such purchases are not shown (ЗІР 101.24 № 42456). Purchases from VAT payers
-/// without VAT (exempt, 0 %) come from the registered incoming tax invoices ([`in_line`]).
-pub fn untaxed_purchases(
-    ctx: &dyn PostingReads,
-    org: &Id,
-    period: Period,
-) -> Result<Vec<(Id, Amount)>> {
-    let types = ctx.app().documents_with(crate::model::sources::PURCHASE);
-    if types.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    // The header is enough (the counterparty); the volume comes from the movements.
-    for d in ctx.all_document_heads(&DocFilter {
-        org: Some(*org),
-        types: Some(types),
-        from: Some(period.first_day()),
-        to: Some(period.last_day()),
-        status: Some(DocStatus::Posted),
-        include_deleted: Some(false),
-        ascending: true,
-        ..Default::default()
-    })? {
-        if engine::vat::treatment::counterparty_vat_payer(ctx, &d)? != Some(false) {
-            continue;
-        }
-        // The supplier is taken by the role of its field (`party(…, settles)`), as
-        // `counterparty_vat_payer` above reads it, not from another module's literal field
-        // `counterparty`: its blank would read as a nonresident and drop the purchase from line
-        // 10.4. A non-payer was found above, so the deal party exists.
-        let Some(cp) = engine::document::party::deal_party_id(ctx.app(), &d)? else {
-            continue;
-        };
-        if engine::settlements::is_nonresident(ctx, &cp)? {
-            continue;
-        }
-        let volume: Amount = ctx
-            .recorder_movements(&d.id)?
-            .iter()
-            .filter(|m| {
-                m.register == engine::settlements::REGISTER
-                    && m.row.dim("side") == Some("SUPPLIER")
-                    && m.sign > 0
-            })
-            .map(|m| {
-                m.row
-                    .amount(engine::settlements::SettlementRecord::F.amount.name())
-            })
-            .sum::<Result<Amount>>()?;
-        if volume.is_positive() {
-            out.push((d.id, volume));
         }
     }
     Ok(out)
@@ -283,19 +215,47 @@ pub fn reverse_charge_credit(
 /// is, the day it was sent (`submitted_at` of ЄРПН, else its date) (п. 192.1 абз. 5, п. 201.10 ПКУ,
 /// п. 89 підрозд. 2 розд. XX). When the supplier registers it, it is the supplier's п. 201.10
 /// deadline for its date (п. 192.1 абз. 6).
-pub fn decrease_deadline(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Date> {
+pub fn decrease_deadline(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Date> {
     let rules = crate::invoices::registers::erpn::simulator::rules_of(ctx, doc)?;
     Ok(
         if crate::invoices::registers::erpn::simulator::buyer_registers(ctx, doc)? {
-            let received = erpn::submission_in(ctx, &doc.org, engine::typed::AnyDocRef(doc.id))?
-                .map(|r| r.submitted_at)
-                // saturate: a document not submitted to ЄРПН yet is dated by itself
-                .unwrap_or(doc.date);
+            let received =
+                erpn::submission_in(ctx, &doc.org, module_sdk_ledger::typed::AnyDocRef(doc.id))?
+                    .map(|r| r.submitted_at)
+                    // saturate: a document not submitted to ЄРПН yet is dated by itself
+                    .unwrap_or(doc.date);
             rules.buyer_deadline(received)
         } else {
             rules.deadline(doc.date)
         },
     )
+}
+
+/// The term of [`decrease_deadline`] in the words of the note on an adjustment not registered yet:
+/// its last day, or the days of the buyer while the adjustment is not sent, because they run from
+/// the day the buyer receives it. `None` when the rules of its date give the buyer no days.
+fn decrease_term(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<String>> {
+    use crate::invoices::registers::erpn::simulator;
+    let waits_for_buyer = simulator::buyer_registers(ctx, doc)?
+        && erpn::submission_in(ctx, &doc.org, module_sdk_ledger::typed::AnyDocRef(doc.id))?
+            .is_none();
+    if waits_for_buyer {
+        let days = simulator::rules_of(ctx, doc)?.buyer_days;
+        return Ok(days.map(|days| {
+            format!(
+                "протягом {} календарних днів з дня, коли покупець його отримає",
+                days.get()
+            )
+        }));
+    }
+    let last = ua_date(decrease_deadline(ctx, doc)?);
+    Ok(Some(format!("до {last} (граничний строк)")))
 }
 
 /// The date whose period in the VAT return takes the decrease of the liabilities from a decreasing
@@ -306,7 +266,7 @@ pub fn decrease_deadline(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resu
 /// entry Дт 641 Кт 643 stays dated with the registration, so a closed month is not reopened; the
 /// rule `vat.declaration_matches_ledger` dates it the same way.
 pub fn decrease_declared_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     registered: Date,
 ) -> Result<Date> {
@@ -327,23 +287,15 @@ enum Special {
     Redundant,
 }
 
-/// Issued adjustments counted in a period: increases dated in the period, and decreases whose
-/// period is this one ([`decrease_declared_on`]: registered in time, the period of the adjustment;
-/// late, that of the registration), `(recorder, line, base, vat)` signed ([`adjustment_out_line`]).
-/// Also the decreases dated in the period that wait for registration or are registered late after
-/// it.
-#[expect(
-    clippy::type_complexity,
-    reason = "the tuple is the documented result (recorder, line, base, vat), kept from before X1"
-)]
-pub fn issued_adjustments(
+/// The movements of the issued adjustments that a return of the period counts or notes
+/// ([`issued_adjustments`]), in book order: those dated in the period and those registered in it,
+/// not every adjustment of the history. The decreases of an earlier month registered in this one
+/// are found by their registration date.
+fn adjustments_read_for(
     ctx: &dyn PostingReads,
     org: &Id,
     period: Period,
-) -> Result<(Vec<(Id, Line, Amount, Amount)>, Vec<(Id, Option<Date>)>)> {
-    // Reads what a return of the period counts or notes (below): the adjustments dated in the
-    // period and those registered in it, not every adjustment of the history. Decreases of an
-    // earlier month registered in this one are found by their registration date.
+) -> Result<Vec<StoredMovement>> {
     let mut adjustments = ctx.movements(
         &MovementQuery::new(REGISTER, *org)
             .filter(filter(InvoiceDirection::Out, InvoiceKind::Adjustment))
@@ -363,6 +315,25 @@ pub fn issued_adjustments(
         adjustments.append(&mut earlier);
     }
     adjustments.sort_by_key(|a| (a.moment, a.id));
+    Ok(adjustments)
+}
+
+/// Issued adjustments counted in a period: increases dated in the period, and decreases whose
+/// period is this one ([`decrease_declared_on`]: registered in time, the period of the adjustment;
+/// late, that of the registration), `(recorder, line, base, vat)` signed
+/// ([`crate::vat_return::domain::lines::adjustment_out_line`]).
+/// Also the decreases dated in the period that wait for registration or are registered late after
+/// it.
+#[expect(
+    clippy::type_complexity,
+    reason = "the tuple is the documented result (recorder, line, base, vat), kept from before X1"
+)]
+pub fn issued_adjustments(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<(Vec<(Id, Line, Amount, Amount)>, Vec<(Id, Option<Date>)>)> {
+    let adjustments = adjustments_read_for(ctx, org, period)?;
     let mut counted = Vec::new();
     let mut pending: Vec<(Id, Option<Date>)> = Vec::new();
     // Per adjustment (a document has a movement per row): whether it is the annual recalculation of
@@ -370,10 +341,13 @@ pub fn issued_adjustments(
     let mut recalc: HashMap<Id, Special> = HashMap::new();
     let mut registration: HashMap<Id, Option<Date>> = HashMap::new();
     let mut declared: HashMap<Id, Option<Date>> = HashMap::new();
+    let mut lines = AdjustmentLines::of_period(ctx, org, period)?;
     for m in adjustments {
         let rec = VatInvoiceRecord::from_movement(&m)?;
-        let (base, vat) = (rec.base, rec.vat);
-        let line = adjustment_out_line(rec.basis, rec.rate);
+        let Some((line, base)) = lines.line_of(&m.recorder_id, &rec)? else {
+            continue;
+        };
+        let vat = rec.vat;
         if m.sign > 0 {
             if period.contains(m.moment.date) {
                 counted.push((m.recorder_id, line.clone(), base, vat));
@@ -385,9 +359,13 @@ pub fn issued_adjustments(
             None => {
                 // The record of a movement's recorder is looked up in the movement's own
                 // organization.
-                let r = erpn::submission_in(ctx, &m.org, engine::typed::AnyDocRef(m.recorder_id))?
-                    .filter(|r| r.status == Submitted::Registered)
-                    .and_then(|r| r.registered_at);
+                let r = erpn::submission_in(
+                    ctx,
+                    &m.org,
+                    module_sdk_ledger::typed::AnyDocRef(m.recorder_id),
+                )?
+                .filter(|r| r.status == Submitted::Registered)
+                .and_then(|r| r.registered_at);
                 registration.insert(m.recorder_id, r);
                 r
             }
@@ -506,27 +484,12 @@ pub fn reverse_charge_adjustments(
     Ok(out)
 }
 
-/// The line of an issued tax invoice movement outside the export lines 2.2 / 2.3.x, by basis and
-/// rate ([`out_line`]); an exempt supply goes to line 5 and, within it, line 5.1.
-fn add_out(f: &mut Figures, basis: InvoiceBasis, rate: VatRate, base: Amount, vat: Amount) {
-    match out_line(basis, rate) {
-        Some(line) if line == L5 => {
-            // Exempt (ст. 197 ПКУ): line 5 and, of it, line 5.1.
-            f.add(L5, base, Amount::ZERO);
-            f.add(L5_1, base, Amount::ZERO);
-        }
-        Some(line) if line == L2_1 || line == L3 => f.add(line, base, Amount::ZERO),
-        Some(line) => f.add(line, base, vat),
-        None => {}
-    }
-}
-
 /// The export that a tax invoice covers ([`Export`]): its reason type 07 or 22 (Порядок № 1307,
 /// п. 8); `None` for another type or another document.
-pub fn export_of(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Option<Export>> {
+pub fn export_of(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Option<Export>> {
     use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
     use crate::model::reasons::ReasonType;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
     let Some(doc) = ctx.document_opt(id)? else {
         return Ok(None);
     };
@@ -575,8 +538,10 @@ fn redundant_invoices(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
     let mut invoices: Vec<Id> = Vec::new();
     for d in ctx.all_documents(&filter)? {
         if is_redundant(&d)?
-            && let Some(ti) =
-                engine::typed::TypedRow::read(&d.header, TaxAdjustmentHeader::F.tax_invoice)?
+            && let Some(ti) = module_sdk_ledger::typed::TypedRow::read(
+                &d.header,
+                TaxAdjustmentHeader::F.tax_invoice,
+            )?
             && !invoices.contains(&ti.id())
         {
             invoices.push(ti.id());
@@ -585,19 +550,28 @@ fn redundant_invoices(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
     Ok(invoices)
 }
 
-/// The supply side of a period's return (the lines of issued tax invoices, supplies that are not an
-/// object of VAT and issued adjustments, with notes on adjustments awaiting registration): what the
-/// share of ст. 199 ПКУ reads for a month (`invoices::queries::compensating`, columns A of the
-/// supply lines) and the start of [`figures`]. It reads the month: the month's movements via the
-/// date index, the type 20 adjustments from that month on, and the adjustments registered in the
-/// month.
-pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figures> {
-    let mut f = Figures::default();
+/// A movement of an issued tax invoice in the return of its period.
+struct CountedInvoice {
+    invoice: Id,
+    /// The line of its volume ([`export_line`], else [`out_line`]); `None` for a volume that the
+    /// return does not show by tax invoices.
+    line: Option<Line>,
+    base: Amount,
+    vat: Amount,
+}
+
+/// The issued tax invoices that the return of `period` counts, by movement.
+fn counted_invoices(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<Vec<CountedInvoice>> {
     // Redundant tax invoices are left out of the return of their period.
     let redundant = redundant_invoices(ctx, org, period)?;
     // The export lines 2.2 and 2.3.x are chosen by the reason type of the tax invoice (07 gives 2.2
     // for an exempt export, 22 gives 2.3.x), the other lines by the basis and the rate.
     let mut exports: HashMap<Id, Option<Export>> = HashMap::new();
+    let mut out = Vec::new();
     for m in ctx.movements(
         &MovementQuery::new(REGISTER, *org)
             .filter(filter(InvoiceDirection::Out, InvoiceKind::Invoice))
@@ -621,11 +595,68 @@ pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
                 e
             }
         };
-        match export.and_then(|e| export_line(e, rec.rate)) {
+        out.push(CountedInvoice {
+            invoice: m.recorder_id,
+            line: export
+                .and_then(|e| export_line(e, rec.rate))
+                .or_else(|| out_line(rec.basis, rec.rate)),
+            base,
+            vat,
+        });
+    }
+    Ok(out)
+}
+
+/// What line 5.1 of the return of `period` consists of, by document: the exempt volume of every tax
+/// invoice it counts and of every adjustment of line 5.1.1, signed («обсяги операцій (з урахуванням
+/// коригування), які звільнені від оподаткування», Порядок № 21 розд. V п. 3 пп. 6). Table 2 of Д4
+/// breaks the same volume down by benefit.
+pub fn exempt_volumes(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<Vec<(Id, Amount)>> {
+    let invoices = counted_invoices(ctx, org, period)?
+        .into_iter()
+        .filter(|i| i.line == Some(L5))
+        .map(|i| (i.invoice, i.base));
+    let (adjustments, _) = issued_adjustments(ctx, org, period)?;
+    let adjustments = adjustments
+        .into_iter()
+        .filter(|(_, line, _, _)| *line == L5_1_1)
+        .map(|(id, _, base, _)| (id, base));
+
+    let mut out: Vec<(Id, Amount)> = Vec::new();
+    for (id, base) in invoices.chain(adjustments) {
+        match out.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, sum)) => *sum += base,
+            None => out.push((id, base)),
+        }
+    }
+    Ok(out)
+}
+
+/// The supply side of a period's return (the lines of issued tax invoices, supplies that are not an
+/// object of VAT and issued adjustments, with notes on adjustments awaiting registration): what the
+/// share of ст. 199 ПКУ reads for a month (`invoices::queries::compensating`, columns A of the
+/// supply lines) and the start of [`figures`]. It reads the month: the month's movements via the
+/// date index, the type 20 adjustments from that month on, and the adjustments registered in the
+/// month.
+pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figures> {
+    let mut f = Figures::default();
+    for i in counted_invoices(ctx, org, period)? {
+        match i.line {
             // Volumes without VAT (графа Б «х» / «0»).
-            Some(line) if line == L2_2 || line == L2_3_1 => f.add(line, base, Amount::ZERO),
-            Some(line) => f.add(line, base, vat),
-            None => add_out(&mut f, rec.basis, rec.rate, base, vat),
+            Some(line) if line == L2_1 || line == L2_2 || line == L2_3_1 || line == L3 => {
+                f.add(line, i.base, Amount::ZERO)
+            }
+            Some(line) if line == L5 => {
+                // Exempt (ст. 197 ПКУ): line 5 and, of it, line 5.1.
+                f.add(L5, i.base, Amount::ZERO);
+                f.add(L5_1, i.base, Amount::ZERO);
+            }
+            Some(line) => f.add(line, i.base, i.vat),
+            None => {}
         }
     }
     // Not an object of VAT (ст. 196, п. 186.2–186.3 ПКУ): line 5, not 5.1.
@@ -653,7 +684,7 @@ pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
             " в ЄРПН"
         };
         let deadline = match ctx.document_opt(&id)? {
-            Some(d) => Some(decrease_deadline(ctx, &d)?),
+            Some(d) => decrease_term(ctx, &d)?,
             None => None,
         };
         f.notes.push(match (registered, deadline) {
@@ -669,8 +700,7 @@ pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
             (None, Some(deadline)) => Notice::new(
                 VatReturnNotice::DecreaseNotRegistered,
                 format!(
-                    "{name} не зареєстровано{who}: зменшення податкових зобов'язань не включено до декларації. Якщо його зареєструють до {} (граничний строк), воно належить до декларації за {}: подайте декларацію після реєстрації або виправте її уточнюючим розрахунком (п. 50.1 ПКУ)",
-                    ua_date(deadline),
+                    "{name} не зареєстровано{who}: зменшення податкових зобов'язань не включено до декларації. Якщо його зареєструють {deadline}, воно належить до декларації за {}: подайте декларацію після реєстрації або виправте її уточнюючим розрахунком (п. 50.1 ПКУ)",
                     period.label_ua()
                 ),
             ),
@@ -687,6 +717,20 @@ pub fn supply_figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Resul
 
 /// The unrounded leaf lines of a period.
 pub fn figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figures> {
+    let mut f = figures_but_10_4(ctx, org, period)?;
+    for (_, volume) in super::untaxed::untaxed_volumes(ctx, org, period)? {
+        f.add(L10_4, volume, Amount::ZERO);
+    }
+    Ok(f)
+}
+
+/// [`figures`] without line 10.4: a volume with no VAT (column A only), read from the documents of
+/// the purchases. The liabilities and the credit of a period do not need it.
+pub(super) fn figures_but_10_4(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<Figures> {
     let mut f = supply_figures(ctx, org, period)?;
     let mut incoming = turnovers(ctx, org, period, InvoiceDirection::In)?;
     // The credit of type 14 belongs to the period the invoice is drawn up in, not to the period of
@@ -715,14 +759,11 @@ pub fn figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figur
     }
     for (rate, basis, base, vat) in incoming {
         match in_line(basis, rate) {
-            Some(line) if line == L10_4 => f.add(L10_4, base, Amount::ZERO),
+            // The purchases without VAT are added by `figures`, by their receipts.
+            Some(line) if line == L10_4 => {}
             Some(line) => f.add(line, base, vat),
             None => {}
         }
-    }
-    // The purchases from non-payers: line 10.4, always (Порядок № 21 розд. V п. 4 пп. 1).
-    for (_, volume) in untaxed_purchases(ctx, org, period)? {
-        f.add(L10_4, volume, Amount::ZERO);
     }
     for (_, line, base, vat) in incoming_adjustments(ctx, org, period)? {
         f.add(line, base, vat);
@@ -756,7 +797,7 @@ pub fn figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figur
         if nomenclature.is_positive() {
             f.add(L15, Amount::ZERO, -nomenclature);
             f.notes.push(Notice::new(VatReturnNotice::Line15Nomenclature, format!(
-                "Рядок 15: {name} — зміна номенклатури після авансу (товар надійшов за іншою ставкою, ніж ПН на аванс) без зареєстрованого розрахунку коригування постачальника; податковий кредит зменшено на {} у цьому періоді на підставі бухгалтерської довідки, колонка А не заповнюється — сума компенсації не змінилась (пп. «б» пп. 192.1.1 ПКУ; ЗІР 101.13 № 36163; тимчасове рішення, правило уточнюється). Розрахунок коригування, зареєстрований пізніше, у декларацію повторно не включається",
+                "Рядок 15: {name} — зміна номенклатури після авансу (товар надійшов за іншою ставкою, ніж ПН на аванс) без зареєстрованого розрахунку коригування постачальника; податковий кредит зменшено на {} у цьому періоді на підставі бухгалтерської довідки, колонка А не заповнюється — сума компенсації не змінилась (пп. «б» пп. 192.1.1 ПКУ; ЗІР 101.13 № 36163). Рядок заповнено автоматично, але ДПС прямо не роз'яснила, як показати таке зменшення в декларації: перевірте рядок 15 і таблицю 2.2 додатка 1 перед поданням. Розрахунок коригування, зареєстрований пізніше, у декларацію повторно не включається",
                 crate::model::rates::money(nomenclature)
             )));
         }
@@ -786,6 +827,13 @@ pub fn figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figur
             crate::model::rates::money(vat)
         )));
     }
+    add_customs(ctx, org, period, &mut f)?;
+    Ok(f)
+}
+
+/// The VAT of the import (lines 11.1–11.3) and, from the start of the rule, the import without VAT
+/// (line 11.4).
+fn add_customs(ctx: &dyn PostingReads, org: &Id, period: Period, f: &mut Figures) -> Result<()> {
     for (rate, v) in
         customs::customs_by_rate(ctx, org, Some(period.first_day()), period.last_day())?
     {
@@ -793,7 +841,12 @@ pub fn figures(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Figur
             f.add(line, v.base, v.vat);
         }
     }
-    Ok(f)
+    if super::special_export::lines_act(ctx, org, period)? {
+        for (_, base) in customs::untaxed_imports(ctx, org, period)? {
+            f.add(L11_4, base, Amount::ZERO);
+        }
+    }
+    Ok(())
 }
 
 /// First period with VAT data of an organization (register movements or customs entries).
@@ -816,15 +869,19 @@ pub fn payables(ctx: &dyn PostingReads, org: &Id, last: Period) -> Result<Vec<(P
     let mut carry = Amount::ZERO;
     let mut p = first;
     while p <= last {
-        let span = match engine::tax_profile::vat_return_of_month(ctx, org, p)? {
-            engine::tax_profile::ReturnOfMonth::Return(s) => s,
-            // A month inside the quarter: its events are in the return of the quarter.
-            engine::tax_profile::ReturnOfMonth::InsideOf(_) => {
+        let span = match module_sdk_ledger::tax_profile::vat_return_of_month(ctx, org, p)? {
+            ReturnOfMonth::Return(s) => s,
+            // A month inside the quarter or the first period: its events are in the return of that
+            // period.
+            ReturnOfMonth::InsideOf(_) | ReturnOfMonth::TakenIn { .. } => {
                 p = p.next();
                 continue;
             }
         };
-        let f = super::month::span_figures(ctx, org, &span)?;
+        if module_sdk_ledger::tax_profile::vat_first_return(ctx, org, &span)?.is_some() {
+            carry = Amount::ZERO;
+        }
+        let f = super::month::span_figures_but_10_4(ctx, org, &span)?;
         let credit = f.credit_without_carry() + carry;
         let liabilities = f.liabilities();
         out.push((p, (liabilities - credit).max_of(Amount::ZERO)));
@@ -837,10 +894,10 @@ pub fn payables(ctx: &dyn PostingReads, org: &Id, last: Period) -> Result<Vec<(P
 /// The day as of which the п. 200¹.3 ПКУ amount is taken: the filing day `today`, but no later than
 /// the deadline of the return of `span` (a month: пп. 49.18.1; the quarter of a ФОП: пп. 49.18.2
 /// ПКУ; not moved: «не пізніше граничного строку») and no earlier than the day its deadlines count
-/// from ([`engine::tax_profile::VatReturnPeriod::deadline_base`]).
+/// from ([`module_sdk_ledger::tax_profile::VatReturnPeriod::deadline_base`]).
 pub fn filing_day(
-    cal: &engine::calendar::NormCalendar,
-    span: &engine::tax_profile::VatReturnPeriod,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
+    span: &module_sdk_ledger::tax_profile::VatReturnPeriod,
     today: Date,
 ) -> Result<Date> {
     let base = span.deadline_base();
@@ -854,9 +911,9 @@ mod tests {
 
     #[test]
     fn filing_day_is_within_the_month_after() {
-        let cal = engine::calendar::NormCalendar::builtin();
+        let cal = module_sdk_ledger::calendar::NormCalendar::builtin();
         let filing_day = |p: Period, d| {
-            let span = engine::tax_profile::VatReturnPeriod::month_for_test(p);
+            let span = module_sdk_ledger::tax_profile::VatReturnPeriod::month_for_test(p);
             filing_day(&cal, &span, d).unwrap()
         };
         let p = Period::new(2026, 10).unwrap();

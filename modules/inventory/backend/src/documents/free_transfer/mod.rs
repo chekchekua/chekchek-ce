@@ -19,7 +19,7 @@
 //!     ПКУ, абз. 4, 5; from 17.03.2022, the norm [`norms::DEFENSE_TRANSFER`]).
 //!
 //!   The liabilities follow the final cost of the layers: the costing request carries the core's
-//!   mark of a conditional supply (`engine::vat::conditional`, the calculator
+//!   mark of a conditional supply (`module_sdk_ledger::vat::conditional`, the calculator
 //!   `inventory.conditional`), which books Дт 949 Кт 641 and the tax invoice event according to its
 //!   target. For the ordinary recipient, a state body or a community it is the event of the minimum
 //!   base with the recipient (`mod-vat` draws up the tax invoice of type 15 and the recipient's at
@@ -33,25 +33,32 @@ pub mod print {
 }
 
 use crate::rules::notices::InventoryNotice;
-use engine::acc;
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::caps::refs::GoodsSale;
-use engine::core_catalogs::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::caps::refs::GoodsSale;
+use module_sdk_ledger::core_catalogs::{
     CounterpartyData, CounterpartyTaxSystem, ExpenseItemData, Predefined, Warehouse,
 };
-use engine::document::Phase;
-use engine::kinds::{Counterparty, ExpenseItem, Item};
-use engine::links::Mentions;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::document::cost_columns;
+use module_sdk_ledger::kinds::{Counterparty, ExpenseItem, Item};
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     Account, ByCap, DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, FieldSet, Kind, Link,
     Ref, TableSet, TypedRow,
 };
-use engine::vat::compensated::DocParts;
-use engine::vat::conditional::{self, ConditionalTarget, Use};
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::compensated;
+use module_sdk_ledger::vat::compensated::DocParts;
+use module_sdk_ledger::vat::{
+    conditional,
+    conditional::{ConditionalTarget, Use},
+};
 
 use crate::documents::common::{
     GOODS_LABEL, GoodsRow, IssueTotals, check_goods_rows, estimate_issue_amounts, stock_item,
@@ -60,16 +67,16 @@ use crate::model::accounts::{StockAccounts, refuse_sale_store};
 use crate::model::{items, norms};
 
 /// The system attribute of a document in a choice condition: its state.
-const STATUS_PARAM: &str = "$status";
+pub(super) const STATUS_PARAM: &str = "$status";
 /// The buyer of a document with the capability «Реалізація» ([`GoodsSale`]): the field the sales
 /// invoice names its deal party by (another module's document, so no typed field of it here).
 const SALE_PARTY: &str = "counterparty";
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Безоплатна передача запасів».
     pub FreeTransfer = "inventory.free_transfer"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     FreeTransfer => header = FreeTransferHeader, tables = FreeTransferTables, totals = IssueTotals
 );
 
@@ -303,7 +310,7 @@ pub const NON_PROFIT_TAX_PAYER_WARNING: &str = "Одержувач — плат�
 
 /// Whether the recipient is a payer of the single tax by its card (any group).
 fn recipient_on_single_tax(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     recipient: Ref<Counterparty>,
 ) -> Result<bool> {
     let Some(card) = ctx.catalog_item_opt(&recipient.id())? else {
@@ -324,7 +331,7 @@ fn recipient_on_single_tax(
 
 /// Whether the organization pays the profit tax on the document date: a legal entity on the general
 /// system outside the special conditions of Дія Сіті.
-fn profit_tax_payer(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+fn profit_tax_payer(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     let profile = ctx.tax_profile(&doc.org, doc.date)?;
     Ok(
         !profile.is_fop()
@@ -343,7 +350,7 @@ impl DocumentType for FreeTransferType {
             "Безоплатна передача запасів",
             "Безоплатні передачі запасів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .moves(&[StockRecord::CODE, VatEventRecord::CODE])
         .number_prefix("БП-")
         .printable()
@@ -354,13 +361,17 @@ impl DocumentType for FreeTransferType {
             FreeTransferTables::F.goods.name(),
             FreeTransferLine::F.amount.name(),
             IssueTotals::F.total.name(),
-            engine::stock::COSTING,
+            module_sdk_ledger::stock::COSTING,
         )
     }
 
     /// Fills the expense item for the recipient kind while it is blank, and the estimated cost of
     /// the rows.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = FreeTransferHeader::F;
         // A blank purpose means a gift (the default of the field); an unknown code is a read error,
         // just as the save rejects it.
@@ -399,7 +410,7 @@ impl DocumentType for FreeTransferType {
     /// A new kind of the recipient or a new purpose suggests its expense item again.
     fn fields_changed(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -415,7 +426,7 @@ impl DocumentType for FreeTransferType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -478,7 +489,8 @@ impl DocumentType for FreeTransferType {
             return Ok(());
         }
         let f = FreeTransferHeader::F;
-        // A charity: the liabilities of п. 198.5 ПКУ of its goods (`engine::vat::compensated`).
+        // A charity: the liabilities of п. 198.5 ПКУ of its goods
+        // (`module_sdk_ledger::vat::compensated`).
         if doc.header.read(f.recipient_kind)? == Some(RecipientKind::Charity)
             && ctx.is_vat_payer(&doc.org, doc.date)?
         {
@@ -490,13 +502,11 @@ impl DocumentType for FreeTransferType {
             }
             // Warns about goods bought with VAT that is not yet in the tax credit, and tells when
             // their liabilities are charged (the option `vat.compensatingLiabilityTiming`).
-            if let Some(n) = engine::vat::compensated::pending_credit_warning(ctx, doc, &items)? {
+            if let Some(n) = compensated::pending_credit_warning(ctx, doc, &items)? {
                 out.notice(n.at(FreeTransferTables::F.goods.name()));
             }
             // Goods bought with VAT before the registration as a VAT payer.
-            if let Some(n) =
-                engine::vat::compensated::before_registration_warning(ctx, doc, &items)?
-            {
+            if let Some(n) = compensated::before_registration_warning(ctx, doc, &items)? {
                 out.notice(n.at(FreeTransferTables::F.goods.name()));
             }
         }
@@ -529,7 +539,7 @@ impl DocumentType for FreeTransferType {
         };
         let vat = h.recipient_kind.bears_vat() && ctx.is_vat_payer(&doc.org, doc.date)?;
         // The rate of an item without one on its card: the basic rate on the date of the transfer.
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = VatRates::on(ctx, doc.date)?;
         let content = format!(
             "Безоплатна передача запасів {}: {}",
             doc.number,
@@ -538,8 +548,8 @@ impl DocumentType for FreeTransferType {
         let mut set = MovementSet::new();
         // For a charity, goods whose input VAT was compensated at the purchase, or that were bought
         // without VAT, carry no liabilities of п. 198.5 ПКУ at the transfer
-        // (`engine::vat::compensated`). This is read at the first row, together with what the
-        // earlier rows took.
+        // (`module_sdk_ledger::vat::compensated`). This is read at the first row, together with
+        // what the earlier rows took.
         let mut compensated = DocParts::new(doc, goods.iter().map(|r| r.item.id()));
         for (i, row) in goods.iter().enumerate() {
             let mut request =
@@ -547,11 +557,7 @@ impl DocumentType for FreeTransferType {
                     .dr_by_kind(&chart, [(ExpenseItem::CODE, expense.id())])
                     .cr_account(&stock.of(ctx, &row.item.id())?)
                     .content(content.clone())
-                    .line(engine::document::cost_columns::cost_line(
-                        goods.len(),
-                        i,
-                        0,
-                    )?);
+                    .line(cost_columns::cost_line(goods.len(), i, 0)?);
             if vat {
                 // The price of a free transfer is zero, so the base is the cost written off, the
                 // purchase price of the goods (п. 188.1, 189.1 ПКУ). A supply to the recipient gets
@@ -566,9 +572,9 @@ impl DocumentType for FreeTransferType {
                     // Not a supply, п. 198.5 does not apply (`bears_vat`).
                     RecipientKind::Defense => ConditionalTarget::Use(Use::NonBusiness),
                 };
-                // Uses the shared rule for the rate of an item (`engine::vat::item_rate`, пп. «а»
-                // п. 193.1 ПКУ).
-                let rate = engine::vat::item_rate_of(ctx, row.item, &rates)?;
+                // Uses the shared rule for the rate of an item
+                // (`module_sdk_ledger::vat::item_rate`, пп. «а» п. 193.1 ПКУ).
+                let rate = module_sdk_ledger::vat::item_rate_of(ctx, row.item, &rates)?;
                 let mut mark = conditional::attrs_for(rate, None, target);
                 if target == ConditionalTarget::Use(Use::Exempt) {
                     mark = compensated.mark_at(ctx, Some(h.warehouse), row.item, row.qty, mark)?;
@@ -620,8 +626,7 @@ impl DocInvariants for FreeTransfer {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero, which the row check rejects
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         check_goods_rows(
@@ -656,8 +661,8 @@ impl DocInvariants for FreeTransfer {
             errors.push(f.recipient_kind.error(&match since {
                 Some(d) => format!(
                     "Безоплатна передача Силам оборони не є постачанням з {} (п. 32-1 підрозд. 2 розд. XX ПКУ, абз. 4): на {} оберіть інший вид отримувача",
-                    kernel::format_date_ua(d),
-                    kernel::format_date_ua(doc.doc.date)
+                    module_sdk_ledger::kernel::format_date_ua(d),
+                    module_sdk_ledger::kernel::format_date_ua(doc.doc.date)
                 ),
                 None => "Норма п. 32-1 підрозд. 2 розд. XX ПКУ на цю дату не діє".to_string(),
             }));

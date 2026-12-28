@@ -6,7 +6,8 @@
 //   `lib/modules.dart`, which only `main.dart` imports);
 // * MOD2MOD: a module folder imports another module's folder or names the
 //   location of its page (the folders of one module, `hr/` and `payroll/`,
-//   import each other freely; the platform `regforms/` is open to all);
+//   import each other freely); what a module takes from the program goes
+//   through `lib/module_sdk.dart` (module_sdk_test.dart);
 // * MODRPC: a string in generic code starts with a module's method prefix
 //   (`'vat.`, `'hr.`, `'profitTax.`);
 // * MODCODE: a string in generic code is the code of a module's document type,
@@ -118,52 +119,6 @@ List<ApiPage> readApiPages() => [
   for (final f in Directory('../docs/api').listSync().whereType<File>())
     if (f.path.endsWith('.md')) ?parseApiPage(f.readAsStringSync()),
 ];
-
-/// The files of `lib/` that [path] (relative to `engine/app/lib/`) imports,
-/// exports or includes, relative to `engine/app/lib/`; other packages and
-/// `dart:` are left out. Every URI of a conditional import counts.
-List<({String target, int line})> importsOf(String path, String source) {
-  final code = blankComments(source);
-  final dir = path.contains('/')
-      ? path.substring(0, path.lastIndexOf('/'))
-      : '';
-  final out = <({String target, int line})>[];
-  final directive = RegExp(
-    r'^\s*(?:import|export|part)\b([^;]*);',
-    multiLine: true,
-  );
-  for (final d in directive.allMatches(code)) {
-    // The URIs lie in group 1, which ends just before the `;`.
-    final uris = d.start + d[0]!.length - 1 - d[1]!.length;
-    for (final u in RegExp(r'''['"]([^'"]+)['"]''').allMatches(d[1]!)) {
-      final uri = u[1]!;
-      final String target;
-      if (uri.startsWith('package:oblik/')) {
-        target = uri.substring('package:oblik/'.length);
-      } else if (uri.contains(':')) {
-        continue;
-      } else {
-        target = normalizePath(dir.isEmpty ? uri : '$dir/$uri');
-      }
-      out.add((target: target, line: lineOf(code, uris + u.start)));
-    }
-  }
-  return out;
-}
-
-/// `a/b/../c/./d.dart` → `a/c/d.dart`.
-String normalizePath(String path) {
-  final parts = <String>[];
-  for (final p in path.split('/')) {
-    if (p == '.' || p.isEmpty) continue;
-    if (p == '..') {
-      if (parts.isNotEmpty) parts.removeLast();
-      continue;
-    }
-    parts.add(p);
-  }
-  return parts.join('/');
-}
 
 /// The locations of module pages: location → module. A location is a string
 /// `/<segment>[/<segment>…]` in a `*_routes.dart` of a module folder (`'/vat'`,
@@ -348,7 +303,7 @@ void main() {
       expect(rules('features/dashboard/d.dart', "context.go('/vat');"), [
         'MODROUTE',
       ]);
-      expect(rules('shell/routes.dart', "static const vat = '/vat';"), [
+      expect(rules('core/routes.dart', "static const vat = '/vat';"), [
         'MODROUTE',
       ]);
       expect(rules('core/x.dart', "go('/vat?tab=registry');"), ['MODROUTE']);

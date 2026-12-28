@@ -6,10 +6,10 @@
 //! credit a line without an account.
 
 use base64::Engine as _;
-use engine::access::DocAction;
-use engine::platform::encoding::FileEncoding;
-use engine::prelude::*;
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::files::FileEncoding;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -17,7 +17,7 @@ use crate::payroll::documents::salary_payment::register::bank_register;
 use crate::payroll::documents::salary_payment::{PAYMENT_DOC, SalaryPayment};
 use crate::payroll::domain::salary_register::{csv, parse_template, windows_1251};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct BankRegisterExportInput {
         doc: ["required", "uuid"],
@@ -69,18 +69,18 @@ impl Query for BankRegisterExport {
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::Business, ErrorCode::NotFound];
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("doc", "Виплата зарплати"), ("encoding", "Кодування файла")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = BankRegisterExportInput;
     type Output = BankRegisterFile;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: BankRegisterExportInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<BankRegisterFile> {
         let doc = ctx.document(&input.doc)?;
         if doc.doc_type != PAYMENT_DOC {

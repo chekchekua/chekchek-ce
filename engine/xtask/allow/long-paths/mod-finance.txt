@@ -1,0 +1,13 @@
+# The zone `mod-finance` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/finance/backend/src/closing/finance_interest.rs 2
+modules/finance/backend/src/closing/finance_overdue.rs 1
+modules/finance/backend/src/documents/finance_schedule/compute.rs 1
+modules/finance/backend/src/documents/lease_recognition/mod.rs 1
+modules/finance/backend/src/documents/lease_return/mod.rs 1
+modules/finance/backend/src/domain/interest.rs 1
+modules/finance/backend/src/extensions/contract.rs 2
+modules/finance/backend/src/model/fin_kind.rs 2
+modules/finance/backend/src/ports/person_income.rs 1
+modules/finance/backend/src/registers/finance_debt.rs 3

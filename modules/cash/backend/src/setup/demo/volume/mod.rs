@@ -1,6 +1,6 @@
 //! The volume layer of the bank and the cash desk: the Day parts that pay what the other modules'
-//! volume parts leave in the session contract (`engine::demo::vol`), and the cash routine of a
-//! company of the template's size.
+//! volume parts leave in the session contract (`module_sdk_ledger::demo::vol`), and the cash
+//! routine of a company of the template's size.
 //!
 //! | Order | Part | What it does |
 //! |---:|---|---|
@@ -30,16 +30,17 @@ mod fees;
 mod retail;
 mod suppliers;
 
+use module_sdk_ledger::kernel;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::cash::CashRecord;
-use engine::core_catalogs::ContractData;
-use engine::demo::{Demo, DemoDay, DemoPart, vol};
-use engine::kinds::{Contract, Currency};
-use engine::prelude::*;
-use engine::typed::Body;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::cash::CashRecord;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::demo::{Demo, DemoDay, DemoPart, vol};
+use module_sdk_ledger::kinds::{Contract, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Body;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::cash_expense::model::{CashExpense, CashExpenseHeader};
 use crate::documents::cash_receipt::model::{CashReceipt, CashReceiptHeader};
@@ -362,7 +363,7 @@ fn nbu_rate(demo: &Demo<'_, '_>, code: &str) -> Result<Option<Rate>> {
 /// buys): the NBU rate times the ratio (1000 + ‰) / 1000.
 fn commercial_rate(nbu: Rate, per_mille: i64) -> Result<Rate> {
     // In the units of a rate (10^-8): the product rounded once, half away from zero
-    // (`kernel::ROUNDING`), as `Rate::mul_dec` rounded it.
+    // (`module_sdk_ledger::kernel::ROUNDING`), as `Rate::mul_dec` rounded it.
     let product = i128::from(nbu.to_scaled()) * i128::from(1000 + per_mille);
     let (q, r) = (product / 1000, product % 1000);
     let q = if r.abs() * 2 >= 1000 {

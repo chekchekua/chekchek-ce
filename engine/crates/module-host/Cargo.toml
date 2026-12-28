@@ -15,8 +15,16 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 
+[features]
+# The harness `testing` for the tests of a module over the books. Only tests enable it (through
+# their `[dev-dependencies]`), so a release `ledgerd` builds neither it nor the engine's harness
+# (`cargo xtask check-deps deps`).
+test-stubs = ["engine/test-stubs"]
+
 [lints]
 workspace = true
 
 [dev-dependencies]
 engine = { workspace = true, features = ["test-stubs"] }
+# the harness `testing`, for this crate's own tests
+module-host = { path = ".", features = ["test-stubs"] }

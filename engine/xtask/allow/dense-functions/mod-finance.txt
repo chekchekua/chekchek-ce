@@ -1,0 +1,34 @@
+# The zone `mod-finance` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/finance/backend/src/closing/finance_interest.rs 1
+modules/finance/backend/src/closing/finance_overdue.rs 1
+modules/finance/backend/src/closing/lease_straight_line.rs 2
+modules/finance/backend/src/documents/dividends_accrual/mod.rs 3
+modules/finance/backend/src/documents/finance_opening/mod.rs 1
+modules/finance/backend/src/documents/finance_schedule/compute.rs 3
+modules/finance/backend/src/documents/finance_schedule/mod.rs 1
+modules/finance/backend/src/documents/finance_schedule/print/finance_schedule_print.rs 1
+modules/finance/backend/src/documents/finance_schedule/validate.rs 1
+modules/finance/backend/src/documents/lease_recognition/mod.rs 1
+modules/finance/backend/src/documents/lease_recognition/print/lease_present_value.rs 1
+modules/finance/backend/src/documents/lease_return/mod.rs 1
+modules/finance/backend/src/domain/schedule.rs 1
+modules/finance/backend/src/extensions/contract.rs 1
+modules/finance/backend/src/model/terms.rs 1
+modules/finance/backend/src/ports/debt_settlement/current_portions.rs 1
+modules/finance/backend/src/ports/debt_settlement/mod.rs 1
+modules/finance/backend/src/ports/debt_settlement/settler.rs 2
+modules/finance/backend/src/queries/accrual.rs 1
+modules/finance/backend/src/queries/contract_state.rs 1
+modules/finance/backend/src/queries/dividends.rs 1
+modules/finance/backend/src/queries/fee.rs 1
+modules/finance/backend/src/queries/interest_calc.rs 1
+modules/finance/backend/src/queries/lease_measure.rs 1
+modules/finance/backend/src/queries/lease_settlement.rs 1
+modules/finance/backend/src/registers/finance_debt.rs 1
+modules/finance/backend/src/reports/finance_interest_statement/mod.rs 1
+modules/finance/backend/src/reports/finance_interest_statement/print/finance_interest_statement_print.rs 1
+modules/finance/backend/src/reports/lease_disclosure.rs 1
+modules/finance/backend/src/rules/dividends_taxed.rs 1
+modules/finance/backend/src/setup/demo.rs 1

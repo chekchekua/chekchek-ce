@@ -36,6 +36,9 @@ fn result(v: Value) -> Value {
     v["result"].clone()
 }
 
+/// The user of the tests: the administrator of the databases they create.
+pub const FIRST_USER: &str = "Тестувальник";
+
 /// An app mode client: the server and the token of the database it works in.
 pub struct Client {
     state: AppState,
@@ -69,7 +72,8 @@ impl Client {
     }
 
     /// Switches to database `id`: logs out of the previous database (leaving no session behind) and
-    /// logs into `id` as its first user (created if the database has none).
+    /// logs into `id` as [`FIRST_USER`] (created if the database has no user; the people of a demo
+    /// template stand beside it), else as its first user.
     pub async fn enter(&self, id: &str) {
         if self.token().is_some() {
             call(self, "auth.logout", json!({})).await;
@@ -80,11 +84,13 @@ impl Client {
             call(
                 self,
                 "auth.firstUser.create",
-                json!({"serverPassword": crate::app_client::ADMIN_PASSWORD, "baseId": id, "name": "Тестувальник", "password": crate::app_client::PASSWORD}),
+                json!({"serverPassword": crate::app_client::ADMIN_PASSWORD, "baseId": id, "name": FIRST_USER, "password": crate::app_client::PASSWORD}),
             )
             .await
         } else {
-            let user = users["users"][0]["id"].clone();
+            let users = users["users"].as_array().unwrap();
+            let user = users.iter().find(|u| u["name"] == FIRST_USER);
+            let user = user.unwrap_or(&users[0])["id"].clone();
             call(
                 self,
                 "auth.login",

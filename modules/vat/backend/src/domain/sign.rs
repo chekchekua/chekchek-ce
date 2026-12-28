@@ -2,7 +2,7 @@
 //! decreasing adjustment, a register movement in or out. It replaces the bare `±1` multiplier (one
 //! and minus one), so a direction cannot be mixed up with an amount.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// An increase or a decrease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

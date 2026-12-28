@@ -58,7 +58,6 @@ use crate::platform::app::{
 use crate::platform::declare::Findings;
 use crate::platform::typed::TypedDocument;
 use crate::typed::{Kind, TypedRow};
-use kernel::values::unit_codes::{CodedUnit, UnitCodes};
 use kernel::{Exact, Id, Price, Qty};
 
 /// What the line of the primary document says about the quantity it supplies.
@@ -106,13 +105,6 @@ pub struct SupplyLine {
     pub weight: Exact,
     /// Графа 8: the code of the rate (`engine::vat::VAT_RATES`).
     pub rate: String,
-    /// The VIN codes or IMEI of the units (пп. «е» п. 201.1 ПКУ).
-    pub unit_codes: UnitCodes,
-    /// The codes of the units taken back the same day whose sale this document does not hold (sold
-    /// by another Z-report of the day). Blank everywhere but in a retail day.
-    pub returned_codes: UnitCodes,
-    /// The accountant confirmed the non-standard codes of the units.
-    pub unit_codes_confirmed: bool,
     /// What the line says about the quantity.
     pub change: LineChange,
     /// The line is supplied free of charge (a service of a sale marked «Безоплатно»): the tax
@@ -127,32 +119,6 @@ pub struct SupplyLine {
     /// `engine::vat::daily_invoice::day_invoice_lines`). The tax invoice takes it unchanged, so its
     /// VAT equals the VAT the document booked, to the kopeck.
     pub vat: Option<Amount>,
-}
-
-/// The units that stayed sold over the lines of a retail day (`unit_codes`, `returned_codes` of
-/// each): a unit sold, taken back and sold again counts by its sales less its returns; a return may
-/// name a phone by one of its IMEI. In the order of the lines, each once.
-pub fn units_of_day<'a>(
-    lines: impl IntoIterator<Item = (&'a UnitCodes, &'a UnitCodes)>,
-) -> UnitCodes {
-    let mut left: Vec<(CodedUnit, i64)> = Vec::new();
-    for (sold, returned) in lines {
-        for (units, by) in [(sold, 1), (returned, -1)] {
-            for u in units.iter() {
-                match left.iter_mut().find(|(x, _)| x.shares_code(u)) {
-                    Some((x, n)) => {
-                        *n += by;
-                        // A return before its sale may have named one IMEI of several.
-                        if u.codes().len() > x.codes().len() {
-                            *x = u.clone();
-                        }
-                    }
-                    None => left.push((u.clone(), by)),
-                }
-            }
-        }
-    }
-    UnitCodes::distinct(left.into_iter().filter(|(_, n)| *n > 0).map(|(u, _)| u))
 }
 
 /// A core port: the supply lines of a document type that writes the events `SHIPMENT`, `RETURN` or
@@ -365,21 +331,11 @@ pub fn asset_code(card: &crate::catalog::CatalogItem) -> Result<String> {
     )
 }
 
-/// The unit codes of a row (`unitCodes`); blank means none.
-fn unit_codes_of(row: &crate::fields::Row) -> Result<UnitCodes> {
-    match row.get("unitCodes") {
-        None | Some(serde_json::Value::Null) => Ok(UnitCodes::EMPTY),
-        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(UnitCodes::EMPTY),
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| crate::error::Error::business(format!("Коди одиниць рядка: {e}"))),
-    }
-}
-
 /// The item row fields that the port reads in the tables of the trade and consignment documents.
 /// Each of those tables uses the same names (as [`SupplyTotalsView`] does for the totals), and the
 /// core reads the fields through this structure, never by keys (`no_string_fields`).
 #[derive(DocFields, Debug, Clone, PartialEq)]
-struct ItemRowView {
+pub(super) struct ItemRowView {
     #[field(label = "Номенклатура")]
     pub item: Option<crate::typed::Ref<crate::kinds::Item>>,
     #[field(label = "Кількість", default)]
@@ -398,9 +354,6 @@ struct ItemRowView {
     /// A row supplied free of charge.
     #[field(label = "Безоплатно", default)]
     pub free_of_charge: bool,
-    /// The accountant confirmed the non-standard codes of the units.
-    #[field(label = "Нестандартні коди підтверджено", default)]
-    pub unit_codes_confirmed: bool,
 }
 
 /// The header field of a document of a supply the port reads: its contract.
@@ -512,9 +465,6 @@ pub fn item_lines(
                 net_price,
                 weight,
                 rate,
-                unit_codes: unit_codes_of(r)?,
-                returned_codes: UnitCodes::EMPTY,
-                unit_codes_confirmed: view.unit_codes_confirmed,
                 change,
                 free,
                 date: None,

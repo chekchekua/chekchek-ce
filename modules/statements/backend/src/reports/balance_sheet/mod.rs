@@ -6,16 +6,17 @@ pub mod print {
 }
 
 use chrono::{Datelike, NaiveDate};
-use engine::app::{ItemRef, Menu};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams};
 use serde::Serialize;
 
 use crate::model::edition::FormKind;
 use crate::model::forms::bs;
 use crate::queries::run::{Builder, StatementPeriod};
-use engine::format::money;
+use module_sdk_ledger::format::money;
 
 use super::common::*;
 
@@ -145,7 +146,7 @@ impl Report for BalanceSheetReport {
             format!(
                 "{} на {}{}",
                 organization_name(ctx, &fp.org)?,
-                kernel::format_date_ua(fp.period.to),
+                module_sdk_ledger::kernel::format_date_ua(fp.period.to),
                 if fp.view == ViewMode::Presented {
                     format!(", {}", ed.unit)
                 } else {
@@ -155,9 +156,8 @@ impl Report for BalanceSheetReport {
             columns_of(&run, fp.view),
         );
         let org = fp.org;
-        let drill = |a: &str, _key: &str, from: NaiveDate, to: NaiveDate| {
-            // saturate: 1 January of a year of the books exists
-            let start = NaiveDate::from_ymd_opt(to.year(), 1, 1).unwrap_or(from);
+        let drill = |a: &str, _key: &str, _from: NaiveDate, to: NaiveDate| {
+            let start = dates::first_day_of_year(to);
             account_drill(&chart, ed, &org, start, to, a)
         };
         r.rows = line_rows(ctx, &run, fp.view, &drill)?;
@@ -191,7 +191,10 @@ impl Report for BalanceSheetReport {
         if !opening("begin").is_zero() || !opening("end").is_zero() {
             r.rows.push(
                 ReportRow::new(0)
-                    .put(&LINE, &engine::acc::OPENING_BALANCES.code().to_string())
+                    .put(
+                        &LINE,
+                        &module_sdk_ledger::acc::OPENING_BALANCES.code().to_string(),
+                    )
                     .put(
                         &LABEL,
                         &"Сальдо допоміжного рахунку 00 (незбалансоване введення залишків)"
@@ -205,7 +208,7 @@ impl Report for BalanceSheetReport {
                             &fp.org,
                             fp.period.from,
                             fp.period.to,
-                            &engine::acc::OPENING_BALANCES.account(),
+                            &module_sdk_ledger::acc::OPENING_BALANCES.account(),
                         ),
                     ),
             );

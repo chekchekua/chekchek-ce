@@ -1,17 +1,17 @@
 //! Helpers shared by several print forms of the module: the Typst blocks and layouts, the heading
 //! of a document form, items, the store and its materially responsible person, signatures (the
-//! commission of a count uses the shared `print::commission`) and the cells of a report form. The
-//! forms themselves are in the folders of their documents (`documents/<code>/print/`) and reports
-//! (`reports/<code>/print/`).
+//! commission of a count uses the shared `module_sdk_ledger::print::commission`) and the cells of a
+//! report form. The forms themselves are in the folders of their documents
+//! (`documents/<code>/print/`) and reports (`reports/<code>/print/`).
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::Item;
-use engine::people::Signatory;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use print::correspondence::Correspondence;
-use print::data::{self, Table};
-use print::format;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::people::Signatory;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{data, data::Table};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use serde::Serialize;
 
 use crate::documents::fields::StoreField;
@@ -33,6 +33,13 @@ pub(crate) fn source(
 ) -> Result<PrintSource> {
     let data = serde_json::to_value(data)?;
     Ok(PrintSource::new(template, data, file_name).with_file("/retail.typ", RETAIL_TYP))
+}
+
+/// A field of a draft as its form shows it: a blank number prints as zero, a blank text prints blank,
+/// to be filled in by hand.
+pub(crate) fn shown<T: Default>(value: Option<T>) -> T {
+    // saturate: a printed draft shows its blank fields the way the form on the screen does
+    value.unwrap_or_default()
 }
 
 /// The document a form prints.
@@ -172,8 +179,8 @@ impl Form {
 /// «ЗАТВЕРДЖУЮ» block of the director of the organization.
 #[derive(Serialize, Debug, Clone)]
 pub(crate) struct Approval {
-    pub position: &'static str,
-    pub name: engine::kernel::SignatoryName,
+    pub position: String,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
     pub org: String,
 }
 
@@ -282,15 +289,20 @@ pub(crate) fn store_text(store: &Store) -> String {
 /// The store's materially responsible person on the date `on`, from the employee record on the
 /// card: the name from the person card and the position on that date.
 pub(crate) fn store_mvo(ctx: &PrintCtx<'_>, store: &Store, on: Date) -> Result<Option<Signatory>> {
-    engine::people::signatory_of(ctx, store.responsible, on)
+    module_sdk_ledger::people::signatory_of(ctx, store.responsible, on)
 }
 
-/// «ЗАТВЕРДЖУЮ» block of the director of the organization.
+/// «ЗАТВЕРДЖУЮ» block of the head of the organization. An entrepreneur approves in person, so the
+/// organization («ФОП …») is not repeated after the position.
 pub(crate) fn approval(org: &Party) -> Approval {
     Approval {
-        position: "Директор",
+        position: data::head_position(org).to_string(),
         name: org.director_name.clone(),
-        org: org.name.clone(),
+        org: if data::is_entrepreneur(org) {
+            String::new()
+        } else {
+            org.name.clone()
+        },
     }
 }
 

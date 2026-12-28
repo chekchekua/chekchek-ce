@@ -2,25 +2,27 @@
 //! п. 292.3 ПКУ: дата доходу — дата акта; non-monetary income, п. 291.6, 293.4 ПКУ: 15 %, and for a
 //! legal entity the double rate, п. 293.5), refunds and corrections.
 
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::kinds::{Counterparty, Kved};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Counterparty, Kved};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTotals, FieldEnum, FieldSet, Kind, Ref, RegisterRecord,
     TypedRow,
 };
 
 use crate::model::choice::KVED_OF_STATUS;
-use crate::model::visibility::for_single_tax;
+use crate::model::visibility::for_payers;
+use crate::queries::{activity, limit};
 use crate::registers::fop_income::IncomeKind;
 use crate::registers::fop_income_src::{IncomeSrcRecord, ViolationMark};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Запис книги обліку доходів».
     pub IncomeEntry = "fop.income_entry"
 );
-engine::typed_document!(IncomeEntry => header = IncomeEntryHeader, totals = IncomeEntryTotals);
+module_sdk_ledger::typed_document!(IncomeEntry => header = IncomeEntryHeader, totals = IncomeEntryTotals);
 
 /// The kind of a manual record of the income book.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +43,14 @@ pub enum IncomeEntryKind {
     ManualRefund,
     #[value(code = "CORRECTION", label = "Коригування (сума зі знаком)")]
     Correction,
+    /// The income a ФОП received through digital platforms as a natural person (п. 292.17 ПКУ from
+    /// 01.01.2027): it counts toward the income limit only, so it is not in the book and is not
+    /// taxed ([`crate::queries::limit`]).
+    #[value(
+        code = "PLATFORM_LIMIT",
+        label = "Через цифрову платформу, не як підприємець (лише для ліміту доходу)"
+    )]
+    PlatformLimit,
 }
 
 /// The kinds of a manual record ([`IncomeEntryKind`]).
@@ -67,7 +77,7 @@ pub struct IncomeEntryHeader {
     pub counterparty: Option<Ref<Counterparty>>,
     #[field(
         label = "Сума доходу, грн",
-        hint = "Без ПДВ для платника ПДВ; для коригування — зі знаком"
+        hint = "Без ПДВ для платника ПДВ; для коригування — зі знаком. Дохід через цифрову платформу — уся сума, до утримання комісії й податку"
     )]
     pub amount: Amount,
     #[field(label = "ПДВ, грн", hint = "Лише для платника ПДВ (3 %)", default)]
@@ -82,7 +92,7 @@ pub struct IncomeEntryHeader {
     /// entity (п. 293.5 ПКУ).
     #[field(
         label = "Порушення умов: підвищена ставка",
-        meta = |f: engine::meta::FieldMeta| f
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f
             .worded(
                 crate::model::visibility::for_fop(),
                 Some("Порушення умов: ставка 15 % (п. 293.4 ПКУ)"),
@@ -120,7 +130,7 @@ impl DocumentType for IncomeEntryDoc {
             "Запис доходу (вручну)",
             "Записи доходу (вручну)",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .moves(&[
             crate::registers::fop_income::IncomeRecord::CODE,
             IncomeSrcRecord::CODE,
@@ -133,7 +143,7 @@ impl DocumentType for IncomeEntryDoc {
     /// warns as a money receipt does (`crate::queries::activity`).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -142,13 +152,28 @@ impl DocumentType for IncomeEntryDoc {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
-        out.notices(crate::queries::activity::outside_register_warnings(
-            ctx, doc,
-        )?);
+        out.notices(activity::outside_register_warnings(ctx, doc)?);
         Ok(())
     }
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    /// The income through digital platforms counts toward the limit only: the record warns of the
+    /// limit as a money receipt does.
+    fn check_books(
+        &self,
+        r: &dyn module_sdk_ledger::PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase == Phase::Commit
+            && IncomeEntryHeader::read(&doc.header)?.kind == IncomeEntryKind::PlatformLimit
+        {
+            out.notices(limit::receipt_warnings(r, doc)?);
+        }
+        Ok(())
+    }
+
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let amount = doc
             .header
             .read(IncomeEntryHeader::F.amount)?
@@ -162,6 +187,8 @@ impl DocumentType for IncomeEntryDoc {
     fn post(&self, _ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         let h = IncomeEntryHeader::read(&doc.header)?;
         let refund = match h.kind {
+            // Outside the book of income: the limit reads the document itself (п. 292.17 ПКУ).
+            IncomeEntryKind::PlatformLimit => return Ok(MovementSet::new()),
             IncomeEntryKind::ManualRefund => true,
             IncomeEntryKind::Correction => h.amount.is_negative(),
             IncomeEntryKind::ManualIncome
@@ -172,7 +199,9 @@ impl DocumentType for IncomeEntryDoc {
             IncomeEntryKind::FreeGoods => IncomeKind::FreeGoods,
             IncomeEntryKind::NonMonetary => IncomeKind::NonMonetary,
             IncomeEntryKind::ManualRefund => IncomeKind::Refund,
-            IncomeEntryKind::ManualIncome | IncomeEntryKind::Correction => IncomeKind::Manual,
+            IncomeEntryKind::ManualIncome
+            | IncomeEntryKind::Correction
+            | IncomeEntryKind::PlatformLimit => IncomeKind::Manual,
         };
         // негрошова форма — порушення п. 291.6 ПКУ: ставка 15 % (п. 293.4) або подвійна ставка
         // юрособи (п. 293.5)
@@ -195,27 +224,34 @@ impl DocumentType for IncomeEntryDoc {
     }
 }
 
-/// The structural invariants of «Запис книги обліку доходів» (`engine::typed::DocInvariants`): the
-/// amount (a correction takes either sign, but not zero) and the VAT. The pipeline runs them on
-/// posting with the generic checks, all errors at once (1001).
+/// The structural invariants of «Запис книги обліку доходів»
+/// (`module_sdk_ledger::typed::DocInvariants`): the amount (a correction takes either sign, but not
+/// zero) and the VAT. The pipeline runs them on posting with the generic checks, all errors at once
+/// (1001).
 impl DocInvariants for IncomeEntry {
     type Reading = DocDraft<IncomeEntry>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         e: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         let f = IncomeEntryHeader::F;
         let h = &doc.header;
+        if h.kind == Some(IncomeEntryKind::PlatformLimit) {
+            platform_errors(doc, ctx, e)?;
+        }
         // saturate: a blank field of a draft is zero here; the check reports the blank field itself
         let amount = h.amount.unwrap_or_default();
-        if h.kind == Some(IncomeEntryKind::Correction) {
+        if matches!(
+            h.kind,
+            Some(IncomeEntryKind::Correction | IncomeEntryKind::PlatformLimit)
+        ) {
             if amount.is_zero() {
                 e.push(FieldError::new(
                     f.amount.name(),
-                    "Сума коригування не може бути нульовою",
+                    "Сума не може бути нульовою",
                 ));
             }
         } else if !amount.is_positive() {
@@ -234,6 +270,42 @@ impl DocInvariants for IncomeEntry {
     }
 }
 
+/// The income through digital platforms for the limit: only of a natural person entrepreneur and
+/// only from the day п. 292.17 ПКУ is in force; the book's own fields do not apply to it.
+fn platform_errors(
+    doc: &DocDraft<IncomeEntry>,
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    e: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = IncomeEntryHeader::F;
+    let h = &doc.header;
+    if !limit::counts_platform_income(ctx, &doc.doc.org, doc.doc.date)? {
+        e.push(FieldError::new(
+            f.kind.name(),
+            "Дохід через цифрові платформи, отриманий не як підприємець, входить у ліміт доходу лише з 01.01.2027 і лише для фізичної особи — підприємця (п. 292.17 ПКУ)",
+        ));
+    }
+    if h.vat_amount.is_some_and(|v| !v.is_zero()) {
+        e.push(FieldError::new(
+            f.vat_amount.name(),
+            "Дохід, отриманий не як підприємець, записують без ПДВ",
+        ));
+    }
+    if h.kved.is_some() {
+        e.push(FieldError::new(
+            f.kved.name(),
+            "Дохід, отриманий не як підприємець, не має виду діяльності: очистіть поле",
+        ));
+    }
+    if h.violation == Some(true) {
+        e.push(FieldError::new(
+            f.violation.name(),
+            "Цей дохід єдиним податком не оподатковується, підвищена ставка до нього не діє",
+        ));
+    }
+    Ok(())
+}
+
 /// Registers the document type with its invariants.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(IncomeEntryDoc)
@@ -243,6 +315,6 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         ItemRef::of::<IncomeEntry>(),
         Placement::new("reporting", "documents", 60)
             .label("Записи доходу (вручну)")
-            .visible(for_single_tax()),
+            .visible(for_payers()),
     ));
 }

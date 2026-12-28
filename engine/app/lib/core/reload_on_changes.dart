@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'models/notification.dart';
 import 'providers.dart';
+import 'rpc/change_poller.dart';
 
 /// Reloads the provider it is called in when the poll brings a change
 /// ([changesProvider], `changes.since`) that [when] accepts. This is the one
@@ -93,4 +94,30 @@ void followChanges(
     window?.cancel();
     window = null;
   });
+}
+
+/// Calls [again] at the pace of the change poller while the provider lives:
+/// every [ChangePoller.activeInterval] in the foreground, every
+/// [ChangePoller.backgroundInterval] behind other windows, and never while the
+/// OS has the app put away. It is for what the feed does not carry: what people
+/// have open, how the events reach a connected service. The provider that calls
+/// it is watched only while the data is shown.
+void repeatAtPollPace(Ref ref, void Function() again) {
+  final poller = ref.watch(changePollerProvider);
+  final backgroundTicks =
+      ChangePoller.backgroundInterval.inMilliseconds ~/
+      ChangePoller.activeInterval.inMilliseconds;
+  var ticks = 0;
+  final timer = Timer.periodic(ChangePoller.activeInterval, (_) {
+    ticks++;
+    final due = switch (poller.pace) {
+      PollPace.active => true,
+      PollPace.background || PollPace.hidden => ticks >= backgroundTicks,
+      PollPace.stopped => false,
+    };
+    if (!due) return;
+    ticks = 0;
+    again();
+  });
+  ref.onDispose(timer.cancel);
 }

@@ -34,7 +34,7 @@
 
 #align(center, block(below: 7pt, text(size: 11pt, weight: "bold", d.org.name)))
 #if present(d.org.code) {
-  align(center, block(below: 12pt)[Код за #d.org.codeLabel #d.org.code])
+  align(center, block(below: 12pt)[#capitalized(code-caption(d.org))#d.org.code])
 }
 #align(center, block(above: 10pt, below: 10pt, text(size: 14pt, weight: "bold", tracking: 3pt)[НАКАЗ]))
 
@@ -82,12 +82,15 @@
   v(4pt)
   blank-date
 
-  v(6mm)
-  text(weight: "bold")[З наказом ознайомлений(а)]
-  v(5pt)
-  sign-lines(d.accountant)
-  v(4pt)
-  blank-date
+  // an entrepreneur without an accountant has nobody to acquaint
+  if present(d.accountant) {
+    v(6mm)
+    text(weight: "bold")[З наказом ознайомлений(а)]
+    v(5pt)
+    sign-lines(d.accountant)
+    v(4pt)
+    blank-date
+  }
 })
 
 // The policy the order approves: a page of its own with the stamp «ЗАТВЕРДЖЕНО» in the upper right

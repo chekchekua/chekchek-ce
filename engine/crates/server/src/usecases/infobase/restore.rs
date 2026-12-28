@@ -1,24 +1,27 @@
 //! `infobase.restore {id, backup, confirm}` → `{backup, restored}`: replaces a database with one of
 //! its backups. The current state is backed up first (`…_before-restore.db`), so the restore itself
-//! can be undone. A backup made by an older version is upgraded when the database is opened (with
+//! can be undone. The backup restored from stays, whether the restore succeeds or not
+//! ([`InUse`]). A backup made by an older version is upgraded when the database is opened (with
 //! its own `before-upgrade` copy). The restored file is made ready beside the database and takes its
 //! place only then ([`Staged`]): until that moment the database is the previous one, whatever fails
 //! or stops. The database is closed in the pool for the whole restore: its requests wait and then open
 //! the restored file, so no connection ever sees the file replaced under it. All sessions in the
-//! restored copy are ended except the restorer's. The database's users keep the rights they have
-//! today: a revoked agent token stays revoked, a disabled user stays disabled, and the roles are as
-//! they are now (`engine::users::keep_withdrawn`).
+//! restored copy are ended except the restorer's. The database's users and external services keep the
+//! rights they have today: a revoked token stays revoked, a disabled user or service stays disabled,
+//! the roles are as they are now, and events go only where they go now
+//! (`engine::users::keep_withdrawn`).
 
 use std::path::{Path, PathBuf};
 
 use engine::Error;
+use engine::ext::standing;
 use engine::usecase::{Consent, Irreversibility};
 use serde::Serialize;
 use serde_json::json;
 
 use super::check_confirm;
-use crate::backups::{self, Reason};
-use crate::directory::io_error;
+use crate::backups::{self, InUse, Reason};
+use crate::directory::{CatalogDirectory, io_error};
 use crate::pool::close;
 use crate::usecases::{Ctx, ServerUseCase};
 
@@ -80,10 +83,9 @@ impl ServerUseCase for Restore {
         let dir = services.bases()?;
         check_confirm(&dir.entry(&input.id)?, &input.confirm)?;
         let force = input.force == Some(true);
-        let me = ctx.who().cloned();
-        let actor = ctx.actor();
         let layout = dir.layout().clone();
-        let Some(source) = backups::path_of(&layout, &input.id, &input.backup) else {
+        // Held to the end of the restore: the copies it makes remove the expired ones of their kinds.
+        let Some(source) = InUse::hold(&layout, &input.id, &input.backup) else {
             return Err(Error::field(
                 "backup",
                 format!("Резервну копію «{}» не знайдено", input.backup),
@@ -99,86 +101,20 @@ impl ServerUseCase for Restore {
         let before = services.pool.with_closed(&input.id, || {
             let entry = dir.entry(&input.id)?;
             let target = layout.resolve(&entry.file);
-            // The state before the restore, read from the closed (checkpointed) file without
-            // migrating it: check that the restorer's session is still open, reject or end other
-            // users' sessions (nobody can log in meanwhile), export its users (the restorer stays a
-            // user of the restored copy) and back it up.
-            let (mut conn, current) = dir.open_closed(app, &input.id)?;
-            let checked = (|| {
-                if let Some(s) = &me {
-                    services
-                        .auth
-                        .resolve_hash(&mut conn, &input.id, &s.token_hash, false)?;
-                }
-                super::end_others_on(
-                    ctx_ref,
-                    &mut conn,
-                    &input.id,
-                    force,
-                    "BASE_RESTORE",
-                    current,
-                )
-            })();
-            if let Err(e) = checked {
-                close(conn);
-                return Err(e);
-            }
-            let users = engine::users::export_users(&conn).unwrap_or_else(|e| {
-                tracing::warn!(base = %input.id, "користувачів бази не прочитано: {e}");
-                Vec::new()
-            });
-            // Restore exists for damaged databases: if the roles cannot be read, those of the copy
-            // are used, and the log says so.
-            let access = match engine::platform::access::store::export(&conn) {
-                Ok(access) => Some(access),
-                Err(e) => {
-                    tracing::warn!(base = %input.id, "ролей бази не прочитано, лишаються ролі з копії: {e}");
-                    None
-                }
-            };
-            let made = backups::create(&target, &layout, &input.id, &Reason::BeforeRestore);
-            close(conn);
-            let before = made.map_err(|e| {
-                Error::business(format!(
-                    "Резервну копію поточного стану не створено ({e}); базу не відновлено"
-                ))
-            })?;
+            let State {
+                backup: before,
+                rights,
+            } = state_before(ctx_ref, dir, &input.id, &target, force)?;
             // The file may have been changed or brought from elsewhere: its triggers and views go
             // before the first write. Opening the copy then sets the guards of the program and
             // checks its schema (and upgrades an older one).
-            let staged = Staged::copy(&source, &target)?;
+            let staged = Staged::copy(source.path(), &target)?;
             let mut conn = staged
                 .clean()
                 .and_then(|()| dir.open_file(app, &entry, &staged.file))
                 .map_err(failed)?;
-            let me_user = me.as_ref().map(|s| s.user_id);
             let event = json!({"backup": input.backup, "before": before});
-            // Writes the users, the sessions and their presence marks, the journal, and the new
-            // generation with «*» for the clients polling the database in one transaction.
-            let done = services.auth.write(&mut conn, |tx| {
-                let mine: Vec<_> = users
-                    .iter()
-                    .filter(|u| Some(u.id) == me_user)
-                    .cloned()
-                    .collect();
-                engine::users::import_users(tx.conn(), &mine)?;
-                tx.end_all("BASE_RESTORE")?;
-                if let Some(s) = &me {
-                    tx.reinsert(s)?;
-                }
-                let conn = tx.conn();
-                let withdrawn = engine::users::keep_withdrawn(
-                    app,
-                    conn,
-                    &users,
-                    access.as_ref(),
-                    &actor.user_id,
-                )?;
-                engine::platform::presence::remove_ended(conn)?;
-                app.write_base_event(conn, &actor, "infobase.restore", "RESTORE", event)?;
-                app.record_base_replaced(conn, &actor, "RESTORED")?;
-                Ok::<_, Error>(withdrawn)
-            });
+            let done = carry_over(ctx_ref, &mut conn, &rights, event);
             close(conn);
             // Whatever the process remembers of the copy belongs to its temporary name.
             app.forget_base(&staged.file.to_string_lossy());
@@ -201,7 +137,9 @@ impl ServerUseCase for Restore {
             tokens = withdrawn.tokens,
             people = withdrawn.people,
             roles = withdrawn.roles,
-            "базу відновлено з резервної копії; ролі людей, вимкнені користувачі й відкликані токени агентів лишилися сьогоднішні"
+            services = withdrawn.services,
+            webhooks = withdrawn.webhooks,
+            "базу відновлено з резервної копії; ролі, вимкнені користувачі й сервіси, відкликані токени й адреси вебхуків лишилися сьогоднішні"
         );
         if let Ok(entry) = dir.entry(&input.id) {
             dir.record(&super::event(
@@ -303,4 +241,103 @@ fn remove_wal(file: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// What the current state leaves to the restored copy.
+struct State {
+    /// The copy of the current state (`before-restore`).
+    backup: String,
+    rights: engine::users::Rights,
+}
+
+/// The state of database `id` before the restore, read from its closed (checkpointed) file `target`
+/// without migrating it: checks that the restorer's session is still open, rejects or ends other
+/// users' sessions (nobody can log in meanwhile), exports its users and services (the restorer stays
+/// a user of the restored copy) and backs it up.
+fn state_before(
+    ctx: &Ctx<'_>,
+    dir: &CatalogDirectory,
+    id: &str,
+    target: &Path,
+    force: bool,
+) -> Result<State, Error> {
+    let (mut conn, current) = dir.open_closed(ctx.app(), id)?;
+    let checked = (|| {
+        if let Some(s) = ctx.who() {
+            ctx.services()
+                .auth
+                .resolve_hash(&mut conn, id, &s.token_hash, false)?;
+        }
+        super::end_others_on(ctx, &mut conn, id, force, "BASE_RESTORE", current)
+    })();
+    if let Err(e) = checked {
+        close(conn);
+        return Err(e);
+    }
+    let people = engine::users::export_users(&conn).unwrap_or_else(|e| {
+        tracing::warn!(base = %id, "користувачів бази не прочитано: {e}");
+        Vec::new()
+    });
+    // Unread services have neither a token nor an address in the copy: an administrator gives both
+    // again.
+    let services = standing::export(&conn).unwrap_or_else(|e| {
+        tracing::warn!(base = %id, "зовнішні сервіси бази не прочитано: {e}");
+        Vec::new()
+    });
+    // Restore exists for damaged databases: if the roles cannot be read, those of the copy are used,
+    // and the log says so.
+    let access = match engine::platform::access::store::export(&conn) {
+        Ok(access) => Some(access),
+        Err(e) => {
+            tracing::warn!(base = %id, "ролей бази не прочитано, лишаються ролі з копії: {e}");
+            None
+        }
+    };
+
+    let made = backups::create(target, dir.layout(), id, &Reason::BeforeRestore);
+    close(conn);
+    let backup = made.map_err(|e| {
+        Error::business(format!(
+            "Резервну копію поточного стану не створено ({e}); базу не відновлено"
+        ))
+    })?;
+    Ok(State {
+        backup,
+        rights: engine::users::Rights {
+            people,
+            services,
+            access,
+        },
+    })
+}
+
+/// Writes into the restored copy, in one transaction, the restorer, the sessions and their presence
+/// marks, what was withdrawn since the copy was made, the journal row `event`, and the new
+/// generation with «*» for the clients polling the database.
+fn carry_over(
+    ctx: &Ctx<'_>,
+    conn: &mut rusqlite::Connection,
+    rights: &engine::users::Rights,
+    event: serde_json::Value,
+) -> Result<engine::users::Withdrawn, Error> {
+    let (app, actor, me) = (ctx.app(), ctx.actor(), ctx.who());
+    ctx.services().auth.write(conn, |tx| {
+        let mine: Vec<_> = rights
+            .people
+            .iter()
+            .filter(|u| Some(u.id) == me.map(|s| s.user_id))
+            .cloned()
+            .collect();
+        engine::users::import_users(tx.conn(), &mine)?;
+        tx.end_all("BASE_RESTORE")?;
+        if let Some(s) = me {
+            tx.reinsert(s)?;
+        }
+        let conn = tx.conn();
+        let withdrawn = engine::users::keep_withdrawn(app, conn, rights, &actor)?;
+        engine::platform::presence::remove_ended(conn)?;
+        app.write_base_event(conn, &actor, "infobase.restore", "RESTORE", event)?;
+        app.record_base_replaced(conn, &actor, "RESTORED")?;
+        Ok(withdrawn)
+    })
 }

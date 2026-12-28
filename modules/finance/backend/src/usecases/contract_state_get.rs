@@ -2,14 +2,14 @@
 //! that is the principal (current, long-term, overdue), the accrued interest, the next payment and
 //! the schedule in force.
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::model::contract;
 use crate::queries::contract_state::{ContractState, contract_state};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ContractStateInput {
         contract: ["required", "uuid"],
@@ -30,18 +30,18 @@ impl Query for ContractStateGet {
         &[("contract", "Договір"), ("date", "Дата")];
     /// No such contract (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ContractStateInput;
     type Output = ContractState;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: ContractStateInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<ContractState> {
         let c = contract::required(ctx, &input.contract)?;
         let date = input

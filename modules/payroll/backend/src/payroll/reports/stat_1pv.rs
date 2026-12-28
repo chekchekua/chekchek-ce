@@ -22,8 +22,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::domain::text::fmt_date;
 use crate::payroll::reports::common::{
@@ -107,7 +109,7 @@ impl Report for Stat1PvMonthly {
             format!(
                 "Сума облікової кількості за календарні дні ÷ {} днів = {} (округлення за правилом парної цифри)",
                 period.days(),
-                crate::payroll::reports::stat::even_digit(kernel::Exact::new(m.average.decimal()), 3)
+                crate::payroll::reports::stat::even_digit(Exact::new(m.average.decimal()), 3)
             ),
         )));
         let mut r1060 = row("1060");
@@ -117,23 +119,7 @@ impl Report for Stat1PvMonthly {
             ));
         }
         r.rows.push(r1060);
-        let mut r1070 = row("1070");
-        for (name, (sum, _)) in by_person(&m.lines, FundLine::in_staff_fund, |l| l.amount) {
-            let emp = m
-                .lines
-                .iter()
-                .find(|l| l.name == name)
-                .map(|l| l.employee.to_string())
-                // saturate: a report or a read method shows a missing value as empty (0 / blank);
-                // it writes nothing to the books
-                .unwrap_or_default();
-            r1070 = r1070.child(
-                ReportRow::new(1)
-                    .cell(c.label.name(), &name)
-                    .amount(c.amount.name(), sum)
-                    .drill(c.amount.name(), payslip_drill(&org, period, &emp)),
-            );
-        }
+        let r1070 = staff_row(row("1070"), &m.lines, &org, period);
         r.rows.push(r1070);
         if f.no_data {
             r.rows.push(ReportRow::new(0).cell(
@@ -142,12 +128,33 @@ impl Report for Stat1PvMonthly {
             ));
         }
         r.notices(f.notices);
-        r.notice(engine::notice::Notice::new(
+        r.notice(Notice::new(
             crate::payroll::rules::notices::PayrollReportNotice::ReportMethodNote,
             "Подають респонденти, включені Держстатом до вибірки (перевірте на stat.gov.ua, «Моя звітність»). Гроші — у тис. грн з одним знаком, кількість і години — у цілих числах, округлення за правилом парної цифри",
         ));
         Ok(r)
     }
+}
+
+/// The row 1070 broken down by the staff.
+fn staff_row(mut r1070: ReportRow, lines: &[FundLine], org: &Id, period: Period) -> ReportRow {
+    let c = StatRow::F;
+    for (name, (sum, _)) in by_person(lines, FundLine::in_staff_fund, |l| l.amount) {
+        let emp = lines
+            .iter()
+            .find(|l| l.name == name)
+            .map(|l| l.employee.to_string())
+            // saturate: a report or a read method shows a missing value as empty (0 / blank);
+            // it writes nothing to the books
+            .unwrap_or_default();
+        r1070 = r1070.child(
+            ReportRow::new(1)
+                .cell(c.label.name(), &name)
+                .amount(c.amount.name(), sum)
+                .drill(c.amount.name(), payslip_drill(org, period, &emp)),
+        );
+    }
+    r1070
 }
 
 /// Sums of the lines that pass `pick` by person name: `(sum, staff)`.
@@ -174,7 +181,7 @@ pub(crate) fn placements() -> [Placement; 1] {
     [Placement::new("reporting", "regulatory", 60)
         .label("1-ПВ (місячна): звіт із праці")
         .visible(Visibility::all([
-            Visibility::flag(engine::ProfileFlag::HasEmployees),
+            Visibility::flag(module_sdk_ledger::ProfileFlag::HasEmployees),
             Visibility::legal_entity(),
         ]))]
 }

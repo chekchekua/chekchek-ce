@@ -4,7 +4,7 @@
 // line numbers stay), so a call named in a comment or a message is never
 // reported. Calls are found by name and their argument lists by balanced
 // brackets, so a rule looks only at the named arguments of that very call.
-import 'dart:io';
+import 'workspace_sources.dart';
 
 final class Violation {
   Violation(this.file, this.line, this.message);
@@ -207,12 +207,52 @@ Iterable<(int, int)> callsOf(String src, String name) sync* {
 int lineOf(String src, int offset) =>
     '\n'.allMatches(src.substring(0, offset)).length + 1;
 
-/// Every Dart file under `lib/` as (path relative to `engine/app/`, source).
-Iterable<(String, String)> libSources() sync* {
-  for (final f in Directory(
-    'lib',
-  ).listSync(recursive: true).whereType<File>()) {
-    if (!f.path.endsWith('.dart')) continue;
-    yield (f.path.replaceAll(r'\', '/'), f.readAsStringSync());
+/// Every Dart file under `lib/` of every client package of the workspace as
+/// (path inside its package, source): workspace_sources.dart.
+Iterable<(String, String)> libSources() => workspaceDartSources('lib');
+
+/// [path] without its `.` and `..` parts.
+String normalizePath(String path) {
+  final parts = <String>[];
+  for (final p in path.split('/')) {
+    if (p == '.' || p.isEmpty) continue;
+    if (p == '..') {
+      if (parts.isNotEmpty) parts.removeLast();
+      continue;
+    }
+    parts.add(p);
   }
+  return parts.join('/');
+}
+
+/// The files of `lib/` that [path] (relative to `engine/app/lib/`) imports,
+/// exports or includes, relative to `engine/app/lib/`; other packages and
+/// `dart:` are left out. Every URI of a conditional import counts.
+List<({String target, int line})> importsOf(String path, String source) {
+  final code = blankComments(source);
+  final dir = path.contains('/')
+      ? path.substring(0, path.lastIndexOf('/'))
+      : '';
+  final out = <({String target, int line})>[];
+  final directive = RegExp(
+    r'^\s*(?:import|export|part)\b([^;]*);',
+    multiLine: true,
+  );
+  for (final d in directive.allMatches(code)) {
+    // The URIs lie in group 1, which ends just before the `;`.
+    final uris = d.start + d[0]!.length - 1 - d[1]!.length;
+    for (final u in RegExp(r'''['"]([^'"]+)['"]''').allMatches(d[1]!)) {
+      final uri = u[1]!;
+      final String target;
+      if (RegExp(r'^package:oblik(_\w+)?/').hasMatch(uri)) {
+        target = uri.substring(uri.indexOf('/') + 1);
+      } else if (uri.contains(':')) {
+        continue;
+      } else {
+        target = normalizePath(dir.isEmpty ? uri : '$dir/$uri');
+      }
+      out.add((target: target, line: lineOf(code, uris + u.start)));
+    }
+  }
+  return out;
 }

@@ -7,8 +7,8 @@
 //! section III) or to several (1:n, n:m: the respondent chooses the classes and estimates the
 //! split).
 
-use engine::platform::reference::{RefSet, ReferenceSetDef, RowType, SetRow, SetTarget};
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::reference::{RefSet, ReferenceSetDef, RowType, SetRow, SetTarget};
 
 /// The data of a row of the set `statements.kved_nace` (schema 1): the key is `<КВЕД>/<NACE>`.
 #[derive(
@@ -35,6 +35,7 @@ pub const KVED_NACE_SET: ReferenceSetDef = ReferenceSetDef {
     target: SetTarget::Table,
     rows: RowType::of::<KvedNaceRow>(),
     check: Some(check_rows),
+    for_demo: true,
 };
 
 /// The rows of the set in a database.

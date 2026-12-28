@@ -13,8 +13,9 @@
 //! if posted, planned for a draft): a payment split into debt and advance prints two rows (e.g. 361
 //! and 681).
 
-use engine::prelude::*;
-use print::{format, words};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
 
 use super::common::{amount_parts, cashier, employee, first_of};
 use crate::documents::cash_expense::model::CashExpenseHeader;
@@ -23,9 +24,9 @@ use crate::documents::money_common::shared::{MoneyShared, amount_of};
 use crate::documents::money_common::vat_in_amount;
 use crate::documents::{CASH_EXPENSE, CASH_RECEIPT};
 use crate::model::ops::Direction;
-use engine::cash::{Holder, HolderKind, default_cash_gl};
-use engine::typed::{Currencies, FieldSet};
-use kernel::{CurAmount, Currency, FxRate};
+use module_sdk_ledger::cash::{Holder, HolderKind, default_cash_gl};
+use module_sdk_ledger::kernel::{CurAmount, Currency, FxRate};
+use module_sdk_ledger::typed::{Currencies, FieldSet};
 
 /// One correspondence of the cash account.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,14 +40,14 @@ pub(crate) struct Leg {
 pub(crate) struct Desk {
     pub gl: String,
     pub currency: Currency,
-    pub cashier: engine::kernel::SignatoryName,
+    pub cashier: kernel::SignatoryName,
 }
 
 fn desk(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Desk> {
     // The amount is in the currency of the desk: read with the currencies.
     let desk = crate::documents::money_common::shared::CashAmount::read_draft_in(
         &doc.header,
-        &engine::typed::Currencies::of(ctx),
+        &Currencies::of(ctx),
     )
     .strict()?
     .cash_desk;
@@ -63,7 +64,7 @@ fn desk(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Desk> {
         None => Ok(Desk {
             gl: default_cash_gl(false).to_string(),
             currency: Currency::UAH,
-            cashier: engine::kernel::SignatoryName::BLANK,
+            cashier: kernel::SignatoryName::BLANK,
         }),
     }
 }
@@ -190,7 +191,6 @@ pub(crate) fn order(ctx: &PrintCtx<'_>, doc: &Document, direction: Direction) ->
     let basis = first_of([
         // saturate: a blank text field of a draft prints blank, to be filled in by hand
         m.basis.clone().unwrap_or_default(),
-        doc.comment.clone(),
         op_label,
     ]);
     // The VAT inside the order amount, in the cash desk currency. `vatAmount` is the tax in

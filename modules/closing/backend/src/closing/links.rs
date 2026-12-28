@@ -2,7 +2,8 @@
 //! report «Картка рахунку» (`account_card`): its parameters as a typed record, with the keys in a
 //! fixed order (`org`, `from`, `to`, `account`).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::AccountCard;
 use serde::Serialize;
 
 /// The parameters of «Картка рахунку» a diagnostic links to.
@@ -23,7 +24,7 @@ pub fn account_card(
     account: &str,
 ) -> Link {
     Link::Report {
-        code: engine::accounting::reports::AccountCard::CODE.into(),
+        code: AccountCard::CODE.into(),
         params: serde_json::to_value(CardParams {
             org,
             from: from.into(),

@@ -22,37 +22,52 @@
 //! warning. Other operating income for the goods sold in the year (`OTHER_INCOME`, a retired
 //! option) is not recognised («а не визнання іншого операційного доходу»).
 //!
+//! **A price in the equivalent of a foreign currency** ([`equivalent`]): the difference between the
+//! receipt and the payment is no change of the cost of the goods but other operating expenses or
+//! income of the payment date (949 / 719).
+//!
+//! **An item in several rows of the receipt** ([`receipt_lines`]): every row of the adjustment
+//! changes a row of the receipt from its own price.
+//!
 //! **Limits** (the errors of [`commit_errors`]): a contract in a foreign currency is rejected (the
 //! exchange differences need a separate decision), and so is a receipt into a shop at sale prices
 //! (its value is changed by «Переоцінка» of «Роздріб»).
 
+mod equivalent;
 pub mod model;
 mod posting;
+mod receipt_lines;
 pub mod split;
 
 pub mod print {
     pub mod adjustment_note;
 }
 
+use crate::ports::retail_pricing;
 use chrono::Datelike;
-use engine::document::Phase;
-use engine::format;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FieldSet, FromBasis, Link, Remainder, Taken, TypedRow};
-use engine::vat::VatRate;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::caps::VatSide;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::register_side::RegisterAccounts;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::stock::ItemMethods;
+use module_sdk_ledger::typed::{DocDraft, FieldSet, FromBasis, Link, Remainder, Taken, TypedRow};
+use module_sdk_ledger::vat::VatRates;
 
 use super::codes::{PURCHASE_ADJUSTMENT, PURCHASE_RECEIPT};
-use super::common::{
-    VatMode, compute_line, counterparty_vat_payer, doc_vat_mode, effective_rate_of,
-};
-use super::model::LineFields;
-use super::purchase_receipt::{PurchaseReceipt, ReceiptGoodsRow};
+use super::common::{VatMode, counterparty_vat_payer, doc_vat_mode};
+use super::purchase_receipt::PurchaseReceipt;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{
     AdjustmentRow, PriceChange, PurchaseAdjustment, PurchaseAdjustmentHeader,
     PurchaseAdjustmentTables, PurchaseAdjustmentTotals,
 };
+use module_sdk_ledger::notice::Notice;
+use receipt_lines::ReceiptLines;
 
 pub(super) const H: <PurchaseAdjustmentHeader as FieldSet>::Ids = PurchaseAdjustmentHeader::F;
 pub(super) const R: <AdjustmentRow as FieldSet>::Ids = AdjustmentRow::F;
@@ -61,7 +76,7 @@ const GOODS: &str = "goods";
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     use crate::documents::legal;
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(PurchaseAdjustmentType)
         .legal_paths(legal::DEAL)
         .moves_stock()
@@ -75,7 +90,7 @@ impl FromBasis<PurchaseReceipt> for PurchaseAdjustment {
     fn from_basis(
         basis: &DocDraft<PurchaseReceipt>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -126,86 +141,6 @@ pub(super) fn vat_events_apply(ctx: &dyn PostingReads, doc: &Document) -> Result
     Ok(ctx.is_vat_payer(&doc.org, doc.date)? && counterparty_vat_payer(ctx, doc)? != Some(false))
 }
 
-/// A row of the receipt: its price and the code of its VAT rate under the mode of the receipt.
-struct ReceiptRow {
-    qty: Qty,
-    price: Price,
-    rate: String,
-}
-
-/// The receipt's rows of `item`: the first one gives the price and the rate, and the quantity is
-/// that of all of them.
-fn receipt_row(
-    ctx: &dyn engine::BoundedReads,
-    receipt: &Document,
-    item: Id,
-) -> Result<Option<ReceiptRow>> {
-    let mode = doc_vat_mode(ctx, receipt)?;
-    let mut out: Option<ReceiptRow> = None;
-    for row in receipt.rows(GOODS) {
-        if row.read(ReceiptGoodsRow::F.item)?.map(|i| i.id()) != Some(item) {
-            continue;
-        }
-        // The receipt is posted, so every row has its quantity and price.
-        let qty = row.read_req(LineFields::F.qty)?;
-        match out.as_mut() {
-            Some(r) => r.qty += qty,
-            None => {
-                out = Some(ReceiptRow {
-                    qty,
-                    price: row.read_req(LineFields::F.price)?,
-                    rate: effective_rate_of(row.read(LineFields::F.vat_rate)?, mode),
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The VAT rate code of `item` in the receipt.
-pub(super) fn row_rate(
-    ctx: &dyn engine::BoundedReads,
-    receipt: &Document,
-    item: Id,
-) -> Result<String> {
-    Ok(receipt_row(ctx, receipt, item)?
-        .map(|r| r.rate)
-        .unwrap_or_else(|| VatRate::Twenty.code().to_string()))
-}
-
-/// The price of `item` before the adjustment: the price of the receipt, or the new price of the
-/// last posted adjustment of the same receipt before this one (a second adjustment changes the
-/// already changed price).
-fn price_before(
-    ctx: &dyn engine::BoundedReads,
-    doc: &Document,
-    receipt: &Document,
-    item: Id,
-) -> Result<Option<Price>> {
-    let Some(base) = receipt_row(ctx, receipt, item)? else {
-        return Ok(None);
-    };
-    let mut price = base.price;
-    // Reads the posted adjustments of the receipt from the link index (bounded), in the order of
-    // the books; a posted document is never marked for deletion.
-    for other in ctx.documents_referring(&receipt.id, PURCHASE_ADJUSTMENT, H.receipt.name())? {
-        if other.status != DocStatus::Posted || other.org != doc.org {
-            continue;
-        }
-        if other.id == doc.id || (other.date, other.seq) >= (doc.date, doc.seq) {
-            continue;
-        }
-        for row in other.rows(GOODS) {
-            if row.read(R.item)?.map(|i| i.id()) == Some(item)
-                && let Some(p) = row.read(R.new_price)?
-            {
-                price = p;
-            }
-        }
-    }
-    Ok(Some(price))
-}
-
 /// «Коригування надходження» — see the module documentation.
 pub struct PurchaseAdjustmentType;
 
@@ -216,15 +151,15 @@ impl DocumentType for PurchaseAdjustmentType {
             "Коригування надходження",
             "Коригування надходжень",
         )
-        .total_labels(&engine::meta::total_labels::WITH_VAT)
+        .total_labels(&total_labels::WITH_VAT)
         .moves(&["stock", "settlements", "vat_events"])
-        .capability(Cap::SupplyPriceChange(engine::settlements::Side::Supplier))
-        .capability(Cap::VatSide(engine::caps::VatSide::SUPPLIER))
+        .capability(Cap::SupplyPriceChange(Side::Supplier))
+        .capability(Cap::VatSide(VatSide::SUPPLIER))
         .number_prefix("КН-")
         .printable()
         .based_on(&[PURCHASE_RECEIPT])
         // An adjustment changes the deal price of its receipt.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(BasisDeal::Sets))
         // The adjustment changes the price of the goods the receipt brought: not before them.
         .base_date(
             BaseDate::consumes("змінюють ціну товарів, отриманих цим надходженням")
@@ -251,7 +186,11 @@ impl DocumentType for PurchaseAdjustmentType {
     /// Fills the price before (from the receipt or from its last adjustment) and, for each row, the
     /// change without VAT, its VAT and total by the VAT mode of the receipt (negative for a
     /// decrease). The totals are the sizes of the change (the journal shows a decrease with «−»).
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let receipt = match doc.header.read(H.receipt)? {
             Some(r) => ctx.document_opt(&r.id())?,
             None => None,
@@ -260,29 +199,55 @@ impl DocumentType for PurchaseAdjustmentType {
             Some(r) => doc_vat_mode(ctx, r)?,
             None => VatMode::Excluded,
         };
+        // The price after and the direction of a difference of the equivalent follow its rates.
+        let difference = match &receipt {
+            Some(r) if equivalent::is_difference(&doc.header)? => {
+                equivalent::difference(ctx, doc, r)?
+            }
+            Some(_) | None => None,
+        };
+        if let Some(d) = &difference {
+            let kind = if d.raises {
+                PriceChange::Increase
+            } else {
+                PriceChange::Decrease
+            };
+            doc.header.write(H.kind, kind);
+        }
         let snapshot = doc.clone();
         // The percent of a rate code comes from the `vat_rates` norm on the date of the adjustment.
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = VatRates::on(ctx, doc.date)?;
         let (mut amount, mut vat, mut total) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
-        for row in doc.rows_mut(GOODS).iter_mut() {
-            let (Some(receipt), Some(item)) = (&receipt, row.read(R.item)?) else {
+        let lines = match &receipt {
+            Some(r) => Some(ReceiptLines::before(ctx, &snapshot, r)?),
+            None => None,
+        };
+        let matched = match &lines {
+            Some(lines) => lines.matched(&snapshot)?,
+            None => Vec::new(),
+        };
+        for (row, matched) in doc.rows_mut(GOODS).iter_mut().zip(matched) {
+            let (Some(lines), Some(item), Some(matched)) = (&lines, row.read(R.item)?, matched)
+            else {
                 continue;
             };
-            let Some(old) = price_before(ctx, &snapshot, receipt, item.id())? else {
+            let old = matched.price();
+            if let Some(d) = &difference {
+                row.write(R.new_price, (Exact::from(old) * d.factor).to_price());
+            }
+            // The new price tells which row of the receipt a new row changes, so the price before
+            // stays blank until it is entered.
+            if row.read(R.new_price)?.is_none() && lines.several_prices(item.id()) {
                 continue;
-            };
+            }
             row.write(R.old_price, old);
-            let rate = row_rate(ctx, receipt, item.id())?;
             // A draft row without its quantity or new price has no change yet.
-            let (Some(qty), Some(new)) = (row.read(R.qty)?, row.read(R.new_price)?) else {
+            let (Some(_), Some(new)) = (row.read(R.qty)?, row.read(R.new_price)?) else {
                 continue;
             };
-            let (before, after) = (
-                compute_line(&rates, qty, old, &rate, mode),
-                compute_line(&rates, qty, new, &rate, mode),
-            );
-            let net = after.net() - before.net();
-            let v = after.vat - before.vat;
+            let changes = matched.change(&rates, new, mode);
+            let net: Amount = changes.iter().map(|c| c.net).sum();
+            let v: Amount = changes.iter().map(|c| c.vat).sum();
             row.write(R.amount, net);
             row.write(R.vat, v);
             row.write(R.total, net + v);
@@ -309,6 +274,10 @@ impl DocumentType for PurchaseAdjustmentType {
         out: &mut DocChecks,
     ) -> Result<()> {
         match phase {
+            // The cost of the goods does not move with the equivalent of the price.
+            Phase::Commit if out.shows_warnings() && equivalent::is_difference(&doc.header)? => {
+                Ok(())
+            }
             Phase::Commit if out.shows_warnings() => posting_warnings(ctx, doc, out),
             Phase::Commit => commit_errors(ctx, doc, out),
             Phase::Edit | Phase::Withdraw => Ok(()),
@@ -333,18 +302,25 @@ fn commit_errors(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks) ->
     let receipt = ctx.document(&receipt_ref.id())?;
     if let Some(c) = doc.header.read(H.contract)? {
         let card = ctx.catalog_item(&c.id())?;
-        if engine::fx::is_foreign(&engine::fx::currency_of(ctx, &card)?) {
+        if module_sdk_ledger::fx::is_foreign(&module_sdk_ledger::fx::currency_of(ctx, &card)?) {
             out.error(H.contract.error(
                 "Коригування надходження за договором у валюті поки не підтримується (курсові різниці — окреме рішення)",
             ));
         }
     }
     if let Some(w) = doc.header.read(H.warehouse)?
-        && crate::ports::retail_pricing::sale_store(ctx, &doc.org, &w)?.is_some()
+        && retail_pricing::sale_store(ctx, &doc.org, &w)?.is_some()
     {
         out.error(H.warehouse.error(
             "Коригування надходження в магазин у цінах продажу не підтримується: змініть вартість через «Переоцінку» (модуль «Роздріб») і ручною операцією",
         ));
+    }
+    if equivalent::is_difference(&doc.header)? {
+        let errors = equivalent::check(ctx, doc, &receipt)?;
+        if !errors.is_empty() {
+            out.errors(errors);
+            return Ok(());
+        }
     }
     let rows = doc.rows(GOODS);
     if rows.is_empty() {
@@ -355,67 +331,131 @@ fn commit_errors(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks) ->
     }
     let increase = is_increase(doc)?;
     let t = PurchaseAdjustmentTables::F;
+    let lines = ReceiptLines::before(ctx, doc, &receipt)?;
+    let changes = price_changes(&lines, doc)?;
+    // A row left as «на підставі» filled it, beside one with a new price, changes nothing.
+    let changed = changes.iter().flatten().any(|(old, new)| old != new);
     for (i, row) in rows.iter().enumerate() {
-        let n = i + 1;
         let Some(item) = row.read(R.item)? else {
             continue;
         };
-        let Some(base) = receipt_row(ctx, &receipt, item.id())? else {
+        if lines.of_item(item.id()).is_empty() {
             out.error(t.goods.row_error(
                 i,
                 R.item,
                 format!(
-                    "Рядок {n}: товару немає в надходженні «{}»",
+                    "Товару немає в надходженні «{}»",
                     ctx.repr(&receipt.id.to_string())?
                 ),
             ));
             continue;
-        };
+        }
         let Some(qty) = row.read(R.qty)? else {
             continue;
         };
-        if !qty.is_positive() || qty > base.qty {
+        let received = lines.qty(item.id());
+        if !qty.is_positive() || qty > received {
             out.error(t.goods.row_error(
                 i,
                 R.qty,
                 format!(
-                    "Рядок {n}: кількість має бути більшою за нуль і не більшою за кількість у надходженні ({})",
-                    format::qty(base.qty)
+                    "Кількість має бути більшою за нуль і не більшою за кількість у надходженні ({})",
+                    format::qty(received)
                 ),
             ));
         }
-        let (Some(old), Some(new)) = (
-            price_before(ctx, doc, &receipt, item.id())?,
-            row.read(R.new_price)?,
-        ) else {
+        let Some((old, new)) = changes[i] else {
             continue;
         };
-        if new.is_negative() {
-            let before = old * qty;
-            out.error(t.goods.row_error(
-                i,
-                R.new_price,
-                format!(
-                    "Рядок {n}: нова сума не може бути від'ємною (було {}, зміна {})",
-                    format::amount(before),
-                    format::amount(new * qty - before)
-                ),
-            ));
-        } else if increase && new <= old {
-            out.error(t.goods.row_error(
-                i,
-                R.new_price,
-                format!("Рядок {n}: для збільшення ціни нова ціна має бути більшою за ціну до коригування ({})", format::price(old)),
-            ));
-        } else if !increase && new >= old {
-            out.error(t.goods.row_error(
-                i,
-                R.new_price,
-                format!("Рядок {n}: для зменшення ціни нова ціна має бути меншою за ціну до коригування ({})", format::price(old)),
-            ));
+        if old == new && changed {
+            continue;
+        }
+        if let Some(refusal) = price_refusal(increase, old, new, qty) {
+            out.error(t.goods.row_error(i, R.new_price, refusal));
         }
     }
     Ok(())
+}
+
+/// The change of the price of an adjustment, without VAT and its VAT, with the sign of the change.
+pub(crate) struct OwnPriceChange {
+    /// As stored in the rows, and posted.
+    pub stored: (Amount, Amount),
+    /// By the price of the rows of the receipt that the document changes.
+    pub own: (Amount, Amount),
+}
+
+/// The change of the price of `doc` as stored and as its rows of the receipt give it; `None`
+/// without the receipt.
+pub(crate) fn own_price_change(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<OwnPriceChange>> {
+    let Some(receipt) = doc.header.read(H.receipt)? else {
+        return Ok(None);
+    };
+    let Some(receipt) = ctx.document_opt(&receipt.id())? else {
+        return Ok(None);
+    };
+    let mode = doc_vat_mode(ctx, &receipt)?;
+    let rates = VatRates::on(ctx, doc.date)?;
+    let matched = ReceiptLines::before(ctx, doc, &receipt)?.matched(doc)?;
+    let mut out = OwnPriceChange {
+        stored: (Amount::ZERO, Amount::ZERO),
+        own: (Amount::ZERO, Amount::ZERO),
+    };
+    for (row, matched) in doc.rows(GOODS).iter().zip(matched) {
+        let (Some(new), Some(matched)) = (row.read(R.new_price)?, matched) else {
+            continue;
+        };
+        out.stored.0 += row.read_or_default(R.amount)?;
+        out.stored.1 += row.read_or_default(R.vat)?;
+        for change in matched.change(&rates, new, mode) {
+            out.own.0 += change.net;
+            out.own.1 += change.vat;
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The price before and after of every goods row. The price before is the one the row was saved
+/// with, so a document posted earlier reposts by its own rows.
+fn price_changes(lines: &ReceiptLines, doc: &Document) -> Result<Vec<Option<(Price, Price)>>> {
+    let matched = lines.matched(doc)?;
+    let mut out = Vec::with_capacity(matched.len());
+    for (row, matched) in doc.rows(GOODS).iter().zip(matched) {
+        let old = match row.read(R.old_price)? {
+            Some(old) => Some(old),
+            None => matched.map(|m| m.price()),
+        };
+        out.push(old.zip(row.read(R.new_price)?));
+    }
+    Ok(out)
+}
+
+/// Why the new price of a row is refused: a negative one, or a change against the kind of the
+/// adjustment.
+fn price_refusal(increase: bool, old: Price, new: Price, qty: Qty) -> Option<String> {
+    if new.is_negative() {
+        let before = old * qty;
+        Some(format!(
+            "Нова сума не може бути від'ємною (було {}, зміна {})",
+            format::amount(before),
+            format::amount(new * qty - before)
+        ))
+    } else if increase && new <= old {
+        Some(format!(
+            "Для збільшення ціни нова ціна має бути більшою за ціну до коригування ({})",
+            format::price(old)
+        ))
+    } else if !increase && new >= old {
+        Some(format!(
+            "Для зменшення ціни нова ціна має бути меншою за ціну до коригування ({})",
+            format::price(old)
+        ))
+    } else {
+        None
+    }
 }
 
 /// Warnings on posting about goods already gone: in an earlier year (other income, a possible event
@@ -429,9 +469,8 @@ fn posting_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks)
     let Some(receipt) = ctx.document_opt(&receipt_ref.id())? else {
         return Ok(());
     };
-    let policy = ctx.policy(&doc.org, doc.date)?;
-    let method = policy.inventory_method;
-    let registers = engine::register_side::RegisterAccounts::load(ctx, &doc.org, doc.date)?;
+    let methods = ItemMethods::on(ctx, &doc.org, doc.date)?;
+    let registers = RegisterAccounts::load(ctx, &doc.org, doc.date)?;
     let increase = is_increase(doc)?;
     let (account, side) = if increase {
         ("інші операційні витрати (949)", "збільшення ціни")
@@ -447,6 +486,7 @@ fn posting_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks)
         let (Some(qty), Some(change)) = (row.read(R.qty)?, row.read(R.amount)?) else {
             continue;
         };
+        let method = methods.of_item(ctx, item)?;
         let parts = split::follow(
             ctx, &registers, doc, &receipt, method, warehouse, item, qty, change,
         )?;
@@ -455,8 +495,9 @@ fn posting_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks)
             match p {
                 split::Lies::Earlier(a) => earlier += *a,
                 split::Lies::Other(a) => other += *a,
-                split::Lies::Stock { .. } | split::Lies::Sales(_) | split::Lies::Account { .. } => {
-                }
+                split::Lies::Stock { .. }
+                | split::Lies::Sales { .. }
+                | split::Lies::Account { .. } => {}
             }
         }
         let name = ctx.repr(&item.id().to_string())?;

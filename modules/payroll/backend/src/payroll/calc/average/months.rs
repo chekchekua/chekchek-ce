@@ -2,12 +2,13 @@
 //! yet, or unknown before the start of accounting. These are the months an average names as missing
 //! ([`super::Missing`]) and those its document waits for.
 
+use crate::hr::Timeline;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
 
 use super::{AverageInputs, Base, BaseView};
 use crate::payroll::model::catalogs::accrual_kind::BonusPeriod;
@@ -71,7 +72,7 @@ impl AverageInputs<'_> {
     pub fn stands(
         ctx: &dyn PostingReads,
         org: &Id,
-        employee: Ref<engine::kinds::Employee>,
+        employee: Ref<module_sdk_ledger::kinds::Employee>,
         bound: MomentBound,
         exclude: Option<AnyDocRef>,
         prints: &[serde_json::Value],
@@ -150,7 +151,7 @@ impl AverageInputs<'_> {
     /// The months of `org` whose monthly payroll is posted within `bound`, read for the months the
     /// averages ask about ([`PayrollMonths`]).
     pub fn payroll_months<'r>(
-        ctx: &'r dyn engine::BoundedReads,
+        ctx: &'r dyn module_sdk_ledger::BoundedReads,
         org: Id,
         bound: MomentBound,
     ) -> PayrollMonths<'r> {
@@ -165,10 +166,16 @@ impl AverageInputs<'_> {
     /// compute that base yet, so the benefit is not assigned: the sick leave posts with zero sums
     /// and keeps the days, and the maternity leave is rejected.
     pub fn under_a_month(&self, at: NaiveDate) -> Option<NaiveDate> {
-        let hired = self.timeline.employment_start(at)?;
-        let month_before = at.checked_sub_months(chrono::Months::new(1))?;
-        (hired > month_before && hired < at).then_some(hired)
+        under_a_month(self.timeline, at)
     }
+}
+
+/// [`AverageInputs::under_a_month`] by the personnel history alone, for a form that does not read
+/// the accruals.
+pub(crate) fn under_a_month(timeline: &Timeline, at: NaiveDate) -> Option<NaiveDate> {
+    let hired = timeline.employment_start(at)?;
+    let month_before = at.checked_sub_months(chrono::Months::new(1))?;
+    (hired > month_before && hired < at).then_some(hired)
 }
 
 impl BaseView<'_> {
@@ -310,7 +317,7 @@ impl BasePrint {
 /// every month. A failed read is kept and returned by [`Self::finish`] at the end of the
 /// calculation, never taken as «not accrued».
 pub struct PayrollMonths<'r> {
-    ctx: &'r dyn engine::BoundedReads,
+    ctx: &'r dyn module_sdk_ledger::BoundedReads,
     org: Id,
     bound: MomentBound,
     known: RefCell<BTreeMap<Period, bool>>,
@@ -322,7 +329,7 @@ impl<'r> PayrollMonths<'r> {
     /// and the year of its bonuses (Порядок № 100, п. 3 абз. 3).
     const WINDOW: i32 = 23;
 
-    pub fn new(ctx: &'r dyn engine::BoundedReads, org: Id, bound: MomentBound) -> Self {
+    pub fn new(ctx: &'r dyn module_sdk_ledger::BoundedReads, org: Id, bound: MomentBound) -> Self {
         PayrollMonths {
             ctx,
             org,

@@ -17,15 +17,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::{Params, params_object};
-use engine::typed::TypedRow;
-use print::{data, format};
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::report::{Params, params_object};
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::Employee;
 use crate::hr::Timeline;
 use crate::payroll::calc::{ACCRUAL_DOC, T_ACCRUALS, T_DEDUCTIONS, T_ESV, T_TAXES};
+use crate::payroll::documents::interim::ADVANCE_DOC;
 use crate::payroll::documents::payroll_accrual::model::{AccrualLine, DeductionLineRow, EsvLine};
+use crate::payroll::documents::piece_work::ORDER_NOTE;
 use crate::payroll::model::catalogs::accrual_kind::{Kinds, Method};
 use crate::payroll::print::traced;
 use crate::payroll::reports::common::posted_payrolls;
@@ -39,13 +42,45 @@ pub const PAYSLIP: &str = "payroll.payslip";
 
 const TEMPLATE: &str = include_str!("../../../../../templates/payslip.typ");
 
-/// Accrual lines as printed on a payslip: the salary rows of a month of action are merged (several
-/// terms within the month, the first-half salary) and the first-half offset is netted against them,
-/// so the month's salary appears once with the days worked.
-pub fn payslip_lines(kinds: &Kinds, lines: &[Line]) -> Vec<Line> {
+/// The lines of a month without those of its first half that the monthly payroll took back: it
+/// accrues the salary and the orders of the whole month and offsets the first half with one
+/// negative row, so each of them stands in the documents twice and once with the minus.
+///
+/// Where the offset is not the sum of the first half (the first half was posted again after the
+/// month), both stay.
+fn without_offset_first_half<'l>(
+    kinds: &Kinds,
+    lines: &'l [Line],
+    first_half: &BTreeSet<Id>,
+) -> Vec<&'l Line> {
+    let kind = |l: &Line| kinds.get(&l.kind);
+    let is_offset = |l: &Line| kind(l).is_some_and(|k| k.method == Method::AdvanceOffset);
+    let is_first_half = |l: &Line| {
+        l.rows.iter().all(|(doc, _)| first_half.contains(doc))
+            && kind(l).is_some_and(|k| !k.tax_only)
+    };
+    let mut balance: BTreeMap<Period, Amount> = BTreeMap::new();
+    for l in lines.iter().filter(|l| is_offset(l) || is_first_half(l)) {
+        *balance.entry(l.action).or_default() += l.amount;
+    }
+
+    lines
+        .iter()
+        .filter(|l| {
+            let taken_back = balance.get(&l.action).is_some_and(|sum| sum.is_zero());
+            !(taken_back && (is_offset(l) || is_first_half(l)))
+        })
+        .collect()
+}
+
+/// Accrual lines as printed on a payslip: the first half of the month that the monthly payroll took
+/// back is left out ([`without_offset_first_half`]), the salary rows of a month of action are
+/// merged (several terms within the month) and an offset that is left is netted against them, so
+/// every payment of the month appears once.
+fn payslip_lines(kinds: &Kinds, lines: &[Line], first_half: &BTreeSet<Id>) -> Vec<Line> {
     let method = |l: &Line| kinds.get(&l.kind).map(|k| k.method);
     let mut out: Vec<Line> = Vec::new();
-    for l in lines {
+    for l in without_offset_first_half(kinds, lines, first_half) {
         if method(l) == Some(Method::Salary)
             && let Some(m) = out
                 .iter_mut()
@@ -159,48 +194,23 @@ fn one(
     let mut accrued_rows = Vec::new();
     let mut accrued = Amount::ZERO;
     let mut benefit = Amount::ZERO;
-    for l in payslip_lines(kinds, &sums.lines) {
+    let first_half: BTreeSet<Id> = m
+        .docs
+        .iter()
+        .filter(|d| d.doc_type == ADVANCE_DOC)
+        .map(|d| d.id)
+        .collect();
+    for l in payslip_lines(kinds, &sums.lines, &first_half) {
         if kinds.get(&l.kind).is_some_and(|k| k.tax_only) {
             benefit += l.amount;
             continue;
         }
         accrued += l.amount;
-        let salary = kinds
-            .get(&l.kind)
-            .is_some_and(|k| k.method == Method::Salary);
-        let mut name = if hourly && salary {
-            // The hours of the monthly payroll rows (the first half is offset there).
-            let mut hours = kernel::Hours::ZERO;
-            for (id, i) in &l.rows {
-                let Some(d) = docs.get(id).filter(|d| d.doc_type == ACCRUAL_DOC) else {
-                    continue;
-                };
-                // A row without hours adds none.
-                if let Some(r) = d.rows(T_ACCRUALS).get(*i)
-                    && let Some(h) = r.read(AccrualLine::F.hours)?
-                {
-                    hours += h;
-                }
-            }
-            if hours.is_zero() {
-                "Погодинна оплата".to_string()
-            } else {
-                format!(
-                    "Погодинна оплата, {} год",
-                    format::decimal(hours.value(), 0, 2)
-                )
-            }
-        } else {
-            l.kind_name.clone()
+        let name = accrued_name(kinds, m, &docs, hourly, &l)?;
+        let f = match order_formula(kinds, &docs, &l)? {
+            Some(f) => f,
+            None => traced::rows_formula(ctx, &docs, &l.rows, T_ACCRUALS, "amount")?,
         };
-        if l.action != m.period {
-            name.push_str(&format!(" за {}", format::period(l.action)));
-        } else if let (Some(a), Some(b)) = (l.from, l.to)
-            && (a != m.period.first_day() || b != m.period.last_day())
-        {
-            name.push_str(&format!(" ({})", format::date_range(a, b)));
-        }
-        let f = traced::rows_formula(ctx, &docs, &l.rows, T_ACCRUALS, "amount")?;
         accrued_rows.push(json!([
             name,
             days_text(l.days),
@@ -216,39 +226,13 @@ fn one(
         MomentBound::start_of_day(from),
     )?;
     let closing = owed(ctx, &m.org, emp.reference(), MomentBound::end_of_day(to))? + draft_to_pay;
-    let emp_s = emp.id.to_string();
-    let mut paid_rows = Vec::new();
-    let mut paid = Amount::ZERO;
-    for account in [
-        engine::acc::WAGES.code(),
-        engine::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
-    ] {
-        let entries = ctx.gl_entries(&EntryQuery {
-            org: Some(m.org),
-            from: Some(from),
-            to: Some(to),
-            dr: Some(account.into()),
-            ..Default::default()
-        })?;
-        for e in entries {
-            if e.entry.dr_sub[0].as_deref() != Some(emp_s.as_str())
-                || payroll_ids.contains(&e.recorder_id)
-            {
-                continue;
-            }
-            paid += e.entry.amount;
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            let title = ctx.document_title(&e.recorder_id)?.unwrap_or_default();
-            paid_rows.push(json!([title, format::amount(e.entry.amount)]));
-        }
-    }
+    let (paid_rows, paid) = paid_rows(ctx, m, emp, payroll_ids, (from, to))?;
     // Credits of 661/663 by other documents (manual operations, opening balances in the month).
     let other = closing - (opening + accrued - withheld - paid);
     let mut info = vec![json!([
         "Податкова соціальна пільга",
-        format::amount(sums.psp),
-        traced::rows_formula(ctx, &docs, &sums.tax_rows, T_TAXES, "psp")?
+        format::amount(sums.psp.amount),
+        traced::rows_formula(ctx, &docs, &sums.psp.rows, T_TAXES, "psp")?
     ])];
     if !benefit.is_zero() {
         info.push(json!([
@@ -276,26 +260,7 @@ fn one(
             format::amount(other)
         ]));
     }
-    let mut withheld_rows = vec![
-        json!([
-            "ПДФО",
-            format::amount(sums.pdfo),
-            traced::rows_formula(ctx, &docs, &sums.tax_rows, T_TAXES, "pdfo")?
-        ]),
-        json!([
-            "Військовий збір",
-            format::amount(sums.military_levy),
-            traced::rows_formula(ctx, &docs, &sums.tax_rows, T_TAXES, "militaryLevy")?
-        ]),
-    ];
-    for (k, (_, amount)) in sums.deductions.iter().enumerate() {
-        let rows: Vec<(Id, usize)> = sums.deduction_rows.get(k).copied().into_iter().collect();
-        withheld_rows.push(json!([
-            deduction_label(ctx, &docs, sums, k)?,
-            format::amount(*amount),
-            traced::rows_formula(ctx, &docs, &rows, T_DEDUCTIONS, "withheld")?
-        ]));
-    }
+    let withheld_rows = withheld_rows(ctx, &docs, sums)?;
     Ok(json!({
         "employee": person(ctx, emp, &terms)?,
         "hourly": hourly,
@@ -309,6 +274,142 @@ fn one(
         "closing": format::amount(closing),
         "info": info,
     }))
+}
+
+/// The calculation of a piece-rate row: the order with its quantity and rate («за нарядом № 1 від
+/// 10.11.2026: 200 × 35,00»), as the payroll keeps it in the note of the row; the explanation of the
+/// row holds only the amount of the order. `None` for the other rows and a row without the note.
+fn order_formula(
+    kinds: &Kinds,
+    docs: &BTreeMap<Id, &Document>,
+    l: &Line,
+) -> Result<Option<String>> {
+    let kind = kinds.get(&l.kind);
+    let (Some(kind), [(id, i)]) = (kind, l.rows.as_slice()) else {
+        return Ok(None);
+    };
+    if kind.method != Method::PieceWork {
+        return Ok(None);
+    }
+    let Some(row) = docs.get(id).and_then(|d| d.rows(T_ACCRUALS).get(*i)) else {
+        return Ok(None);
+    };
+    Ok(row
+        .read(AccrualLine::F.note)?
+        .and_then(|note| note.strip_prefix(ORDER_NOTE).map(|f| traced::shorten(f, f))))
+}
+
+/// The name of an accrual: the kind, the hours of an hourly pay, the month or the dates.
+fn accrued_name(
+    kinds: &Kinds,
+    m: &Month,
+    docs: &BTreeMap<Id, &Document>,
+    hourly: bool,
+    l: &Line,
+) -> Result<String> {
+    let salary = kinds
+        .get(&l.kind)
+        .is_some_and(|k| k.method == Method::Salary);
+    let mut name = if hourly && salary {
+        // The hours of the monthly payroll rows (the first half is offset there).
+        let mut hours = Hours::ZERO;
+        for (id, i) in &l.rows {
+            let Some(d) = docs.get(id).filter(|d| d.doc_type == ACCRUAL_DOC) else {
+                continue;
+            };
+            // A row without hours adds none.
+            if let Some(r) = d.rows(T_ACCRUALS).get(*i)
+                && let Some(h) = r.read(AccrualLine::F.hours)?
+            {
+                hours += h;
+            }
+        }
+        if hours.is_zero() {
+            "Погодинна оплата".to_string()
+        } else {
+            format!(
+                "Погодинна оплата, {} год",
+                format::decimal(hours.value(), 0, 2)
+            )
+        }
+    } else {
+        l.kind_name.clone()
+    };
+    if l.action != m.period {
+        name.push_str(&format!(" за {}", format::period(l.action)));
+    } else if let (Some(a), Some(b)) = (l.from, l.to)
+        && (a != m.period.first_day() || b != m.period.last_day())
+    {
+        name.push_str(&format!(" ({})", format::date_range(a, b)));
+    }
+    Ok(name)
+}
+
+/// What was paid to the employee in the month, by document.
+fn paid_rows(
+    ctx: &PrintCtx<'_>,
+    m: &Month,
+    emp: &Employee,
+    payroll_ids: &BTreeSet<Id>,
+    (from, to): (NaiveDate, NaiveDate),
+) -> Result<(Vec<Value>, Amount)> {
+    let emp_s = emp.id.to_string();
+    let mut paid_rows = Vec::new();
+    let mut paid = Amount::ZERO;
+    for account in [
+        module_sdk_ledger::acc::WAGES.code(),
+        module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
+    ] {
+        let entries = ctx.gl_entries(&EntryQuery {
+            org: Some(m.org),
+            from: Some(from),
+            to: Some(to),
+            dr: Some(account.into()),
+            ..Default::default()
+        })?;
+        for e in entries {
+            if e.entry.dr_sub[0].as_deref() != Some(emp_s.as_str())
+                || payroll_ids.contains(&e.recorder_id)
+            {
+                continue;
+            }
+            paid += e.entry.amount;
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document
+            // was checked when posted)
+            let title = ctx.document_title(&e.recorder_id)?.unwrap_or_default();
+            paid_rows.push(json!([title, format::amount(e.entry.amount)]));
+        }
+    }
+    Ok((paid_rows, paid))
+}
+
+/// The taxes and the deductions of the month.
+fn withheld_rows(
+    ctx: &PrintCtx<'_>,
+    docs: &BTreeMap<Id, &Document>,
+    sums: &EmployeeSums,
+) -> Result<Vec<Value>> {
+    let mut withheld_rows = vec![
+        json!([
+            "ПДФО",
+            format::amount(sums.pdfo),
+            traced::rows_formula(ctx, docs, &sums.tax_rows, T_TAXES, "pdfo")?
+        ]),
+        json!([
+            "Військовий збір",
+            format::amount(sums.military_levy),
+            traced::rows_formula(ctx, docs, &sums.tax_rows, T_TAXES, "militaryLevy")?
+        ]),
+    ];
+    for (k, (_, amount)) in sums.deductions.iter().enumerate() {
+        let rows: Vec<(Id, usize)> = sums.deduction_rows.get(k).copied().into_iter().collect();
+        withheld_rows.push(json!([
+            deduction_label(ctx, docs, sums, k)?,
+            format::amount(*amount),
+            traced::rows_formula(ctx, docs, &rows, T_DEDUCTIONS, "withheld")?
+        ]));
+    }
+    Ok(withheld_rows)
 }
 
 /// The title of deduction `k` of `sums` with its basis ([`deduction_title`]): the kind from the

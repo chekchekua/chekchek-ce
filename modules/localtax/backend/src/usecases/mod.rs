@@ -5,6 +5,7 @@ mod calculate;
 mod calendar_get;
 mod luxury_car_import;
 mod luxury_car_list;
+mod minimum_tax_calc_fill;
 mod minimum_tax_liability_get;
 mod tax_object_new;
 
@@ -12,17 +13,20 @@ pub use calculate::{Calculate, CalculateInput};
 pub use calendar_get::{CalendarGet, CalendarInput};
 pub use luxury_car_import::{LuxuryCarImport, LuxuryImportInput};
 pub use luxury_car_list::{LuxuryCarList, LuxuryMatchInput};
+pub use minimum_tax_calc_fill::MinimumTaxCalcFill;
 pub use minimum_tax_liability_get::{MinimumTaxLiabilityGet, MpzInput};
 pub use tax_object_new::{ObjectFromAssetInput, TaxObjectNew};
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(CalendarGet)
         .usecase(Calculate)
         .usecase(MinimumTaxLiabilityGet)
+        .usecase(MinimumTaxCalcFill)
         .usecase(TaxObjectNew)
         .usecase(LuxuryCarImport)
         .usecase(LuxuryCarList);
@@ -34,13 +38,13 @@ fn require_org(ctx: &ReadCtx<'_>, org: &Id) -> Result<()> {
 }
 
 /// A year from the input (error 1001 if out of range).
-fn year(y: i64) -> Result<kernel::Year> {
+fn year(y: i64) -> Result<module_sdk_ledger::kernel::Year> {
     let wrong = || Error::field("year", "Вкажіть рік від 2000 до 2100");
     let y = i32::try_from(y).map_err(|_| wrong())?;
     if !(2000..=2100).contains(&y) {
         return Err(wrong());
     }
-    kernel::Year::new(y).map_err(|_| wrong())
+    Year::new(y).map_err(|_| wrong())
 }
 
 #[cfg(test)]
@@ -49,7 +53,7 @@ mod tests {
     //! order (every optional field filled), the enumeration values are the codes of the module.
 
     use chrono::NaiveDate;
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::calculate::{CalcOutput, CalcRow};
@@ -137,7 +141,7 @@ mod tests {
             cadastral_number: Some("8000000000:91:123:0045".into()),
             registry_number: Some("123".into()),
             vin: Some("WDD0000000000T001".into()),
-            ngo: Some(kernel::Exact::new(Decimal::ONE)),
+            ngo: Some(module_sdk_ledger::kernel::Exact::new(Decimal::ONE)),
             ngo_source: Some("index".into()),
             annual: a("12.00"),
             months: vec![a("1.00"); 12],
@@ -148,7 +152,7 @@ mod tests {
         let calc = CalcOutput {
             rows: vec![row],
             total: a("12.00"),
-            problems: engine::notice::Notice::new(
+            problems: module_sdk_ledger::notice::Notice::new(
                 crate::rules::notices::LocaltaxNotice::ObjectRateMissing,
                 "немає ставки",
             )
@@ -171,7 +175,7 @@ mod tests {
             rows: vec![line],
             total: a("5000.00"),
             land_tax: a("1000.00"),
-            problems: engine::notice::Notice::new(
+            problems: module_sdk_ledger::notice::Notice::new(
                 crate::rules::notices::LocaltaxNotice::NgoMissing,
                 "немає НГО",
             )

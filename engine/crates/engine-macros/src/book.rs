@@ -71,10 +71,10 @@ impl Class {
 
     fn path(self) -> TokenStream {
         match self {
-            Class::ClosingInput => quote! { ::engine::typed::DataClass::ClosingInput },
-            Class::Analytic => quote! { ::engine::typed::DataClass::Analytic },
-            Class::Protected => quote! { ::engine::typed::DataClass::Protected },
-            Class::Technical => quote! { ::engine::typed::DataClass::Technical },
+            Class::ClosingInput => quote! { __engine::typed::DataClass::ClosingInput },
+            Class::Analytic => quote! { __engine::typed::DataClass::Analytic },
+            Class::Protected => quote! { __engine::typed::DataClass::Protected },
+            Class::Technical => quote! { __engine::typed::DataClass::Technical },
         }
     }
 

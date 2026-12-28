@@ -15,9 +15,9 @@ pub use finance_contracts::{CONTRACTS, ContractsReport};
 pub use finance_interest_statement::{INTEREST_STATEMENT, InterestStatement};
 pub use lease_disclosure::{LEASE_DISCLOSURE, LeaseDisclosure};
 
-use engine::app::{ItemRef, Menu};
-use engine::prelude::*;
-use engine::typed::ReportParams;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::ReportParams;
 
 /// Registers the reports with their print forms.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -31,5 +31,5 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 
 /// Reads a report's parameters into its structure (`ReportParams`).
 pub(crate) fn read_params<P: ReportParams>(params: &Value) -> Result<P> {
-    P::read(&engine::report::params_object(params)?)
+    P::read(&module_sdk_ledger::report::params_object(params)?)
 }

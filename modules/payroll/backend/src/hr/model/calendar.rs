@@ -1,10 +1,10 @@
 //! The production calendar of the payroll module. It builds on the core calendar
-//! ([`engine::calendar::NormCalendar`]): public holidays by the version of ст. 73 КЗпП in force on
-//! their day (the norm-list `holidays`), the move of the day off when a holiday falls on a weekend
-//! (ч. 3 ст. 67), and their suspension under martial law once Закон № 2136-IX is in force (ч. 6
-//! ст. 6, from 24.03.2022: the switch `holidays_suspended` with `martial_law`). To it is added the
-//! shortening of the day before a holiday (ст. 53 КЗпП), which does not apply under martial law
-//! (the switch `hr.pre_holiday_shortening_suspended`).
+//! ([`module_sdk_ledger::calendar::NormCalendar`]): public holidays by the version of ст. 73 КЗпП
+//! in force on their day (the norm-list `holidays`), the move of the day off when a holiday falls
+//! on a weekend (ч. 3 ст. 67), and their suspension under martial law once Закон № 2136-IX is in
+//! force (ч. 6 ст. 6, from 24.03.2022: the switch `holidays_suspended` with `martial_law`). To it
+//! is added the shortening of the day before a holiday (ст. 53 КЗпП), which does not apply under
+//! martial law (the switch `hr.pre_holiday_shortening_suspended`).
 //!
 //! * While the holidays apply, a holiday is a day off; it is not counted in the length of annual
 //!   vacations (Закон «Про відпустки», ст. 5) and is excluded from the days of the Order 100
@@ -13,14 +13,17 @@
 //!   are not extended and no days are excluded from the average.
 
 use chrono::NaiveDate;
-use engine::calendar::NormCalendar;
-use engine::prelude::*;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::count::Tally;
 use crate::hr::model::norms::keys::PRE_HOLIDAY_SHORTENING_SUSPENDED;
 
 /// Norm of the legislation: `1` while martial law is in force.
-pub const MARTIAL_LAW_NORM: &str = engine::norms::keys::MARTIAL_LAW.code();
+pub const MARTIAL_LAW_NORM: &str = module_sdk_ledger::norms::keys::MARTIAL_LAW.code();
 
 /// One version of a switch: in force from `from` to `to` (both included).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +43,7 @@ pub struct Calendar {
 
 impl Calendar {
     /// The calendar built from the norms of the database.
-    pub fn load(ctx: &dyn engine::BoundedReads) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<Self> {
         let mut spans: Vec<SwitchSpan> = PRE_HOLIDAY_SHORTENING_SUSPENDED
             .versions(ctx)?
             .into_iter()
@@ -113,15 +116,19 @@ impl Calendar {
     }
 
     /// Working days of a month (the monthly norm of a five-day week).
-    /// [`Calendar::working_days`] as working days of the calendar ([`kernel::WorkingDays`]: not to be
-    /// added to calendar days).
-    pub fn working(&self, from: NaiveDate, to: NaiveDate) -> kernel::WorkingDays {
-        kernel::WorkingDays::new(i64::from(self.working_days(from, to)))
+    /// [`Calendar::working_days`] as working days of the calendar
+    /// ([`module_sdk_ledger::kernel::WorkingDays`]: not to be added to calendar days).
+    pub fn working(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> module_sdk_ledger::kernel::WorkingDays {
+        WorkingDays::new(i64::from(self.working_days(from, to)))
     }
 
     /// [`Calendar::month_norm`] as working days of the calendar.
-    pub fn month_working(&self, period: Period) -> kernel::WorkingDays {
-        kernel::WorkingDays::new(i64::from(self.month_norm(period)))
+    pub fn month_working(&self, period: Period) -> module_sdk_ledger::kernel::WorkingDays {
+        WorkingDays::new(i64::from(self.month_norm(period)))
     }
 
     pub fn month_norm(&self, period: Period) -> u32 {
@@ -176,19 +183,19 @@ pub fn days(from: NaiveDate, to: NaiveDate) -> impl Iterator<Item = NaiveDate> {
 
 /// Calendar days in `from..=to` (0 when `to < from`) as `u32`, the type that the average earnings,
 /// the vacation and the sick leave use; [`calendar_span`] returns the same count as
-/// [`kernel::Days`].
+/// [`module_sdk_ledger::kernel::Days`].
 #[expect(
     clippy::expect_used,
     reason = "the days of a range of dates are 0..2^28 (chrono's whole calendar), within u32"
 )]
 pub fn calendar_days(from: NaiveDate, to: NaiveDate) -> u32 {
-    u32::try_from(kernel::Days::between(from, to).get())
-        .expect("the days of a range of dates fit u32")
+    u32::try_from(Days::between(from, to).get()).expect("the days of a range of dates fit u32")
 }
 
-/// [`calendar_days`] as calendar days ([`kernel::Days`]: not to be added to working days).
-pub fn calendar_span(from: NaiveDate, to: NaiveDate) -> kernel::Days {
-    kernel::Days::between(from, to)
+/// [`calendar_days`] as calendar days ([`module_sdk_ledger::kernel::Days`]: not to be added to
+/// working days).
+pub fn calendar_span(from: NaiveDate, to: NaiveDate) -> module_sdk_ledger::kernel::Days {
+    Days::between(from, to)
 }
 
 /// Splits `from..=to` into month parts: `(period, part_from, part_to)`.
@@ -205,7 +212,7 @@ pub fn split_by_month(from: NaiveDate, to: NaiveDate) -> Vec<(Period, NaiveDate,
         if end >= to {
             break;
         }
-        start = kernel::dates::next_day(end);
+        start = dates::next_day(end);
     }
     out
 }
@@ -216,7 +223,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     #[test]

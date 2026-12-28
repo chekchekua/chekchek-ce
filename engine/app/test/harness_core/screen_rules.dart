@@ -7,13 +7,21 @@
 // A harness never asserts (test/architecture/a4_rules.dart): these are lookups,
 // and the checks are in the tests.
 
+import 'dart:math' as math;
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart'
     show Card, Dialog, FilledButton, Material;
-import 'package:oblik/core/ui/ds/semantics_id.dart' show keyName;
-import 'package:oblik/core/ui/ds/dialogs/app_dialog/app_dialog.dart';
+import 'package:oblik/core/format/formatters.dart' show Fmt;
+import 'package:oblik/core/models/models.dart' show ReportRow;
+import 'package:oblik/core/ui/catalog_columns.dart'
+    show columnSampleOf, roleOfField;
+import 'package:oblik/core/ui/dense_table/dense_table.dart' show DenseTable;
+import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/form_grid/form_body.dart' show FormUnit;
+import 'package:oblik/core/ui/report/report_table/report_table.dart'
+    show ReportTable;
 
 import 'harness.dart';
 
@@ -40,6 +48,14 @@ enum ScreenRule {
   /// entry (a name in a table cell may end with «…», because the cell shows it
   /// whole on hover and in the card).
   textCut('UX-R2', 'підпис обрізано'),
+
+  /// No text of a table is cut while another column of the table has free room
+  /// («Не по…» of «Не подано» beside an empty strip of «Контрагент»).
+  cellCut('UX-R2', 'текст клітинки обрізано поруч із вільним місцем'),
+
+  /// The words a row is known by and its main amount are in sight in a table
+  /// part wider than the window («Сума» of a payroll at 1280×700).
+  mainColumn('UX-R1', 'головна колонка за краєм таблиці'),
 
   /// UX-R1 and «Увесь інтерфейс займає всю площу вікна»: a
   /// journal, a table part, a report does not leave an empty strip under it
@@ -96,6 +112,8 @@ enum ScreenRule {
     sumCut ||
     headerCut ||
     textCut ||
+    cellCut ||
+    mainColumn ||
     emptyStrip ||
     overflow ||
     tableBudget ||
@@ -179,6 +197,104 @@ extension ScreenRules on ScreenHarness {
     }
     return out;
   }
+
+  /// The [ScreenRule.cellCut] breaches: a table with a cut text whose other
+  /// columns leave more than [slack] pixels each beyond what their cells (in
+  /// every row) and their labels take.
+  List<ScreenBreach> cellBreaches({double slack = 48}) {
+    final byTable = <String, List<ColumnRoom>>{};
+    for (final r in columnRooms()) {
+      byTable.putIfAbsent(r.table, () => []).add(r);
+    }
+    final needs = _columnNeeds();
+    return [
+      for (final MapEntry(key: table, value: columns) in byTable.entries)
+        for (final c in columns)
+          if (c.cut case final text?)
+            for (final o in columns)
+              if (o.cut == null)
+                if (math.min(o.spare, o.width - (needs[(table, o.column)] ?? 0))
+                    case final free when free > slack)
+                  ScreenBreach(
+                    ScreenRule.cellCut,
+                    '$table/*/${c.column}',
+                    '«$text» обрізано, а «${o.column}» має '
+                        '${free.round()} px вільних',
+                  ),
+    ];
+  }
+
+  /// The width each column of the tables of the screen takes: its label in two
+  /// lines, the sample its kind keeps room for (a number about to be typed) and,
+  /// in a list and a report, its values in every row, those below the window too.
+  Map<(String, String), double> _columnNeeds() {
+    final out = <(String, String), double>{};
+    for (final e in descendantsOf(element)) {
+      void add(String table, String column, String label, Set<String> texts) {
+        final longest = texts.toList()
+          ..sort((a, b) => b.length.compareTo(a.length));
+        out[(table, column)] = math.max(
+          GridStyle.labelWidth(e, label),
+          GridStyle.cellWidth(e, longest.take(40), emphasis: true),
+        );
+      }
+
+      switch (e.widget) {
+        case final DenseTable<Object?> t:
+          final id = t.sortPrefsId ?? t.semanticsId ?? '';
+          final grid = id.startsWith('grid:') ? id : 'grid:$id';
+          for (final c in t.columns) {
+            add(grid, c.id, c.label, {
+              if (c.role.measured) ?c.sample,
+              for (final r in t.rows) c.textOf(r),
+            });
+          }
+        case final ReportTable t:
+          Iterable<ReportRow> all(List<ReportRow> rows) sync* {
+            for (final r in rows) {
+              yield r;
+              yield* all(r.children);
+            }
+          }
+          for (final c in t.result.columns) {
+            add('grid:${t.semanticsId}', c.key, c.label, {
+              for (final r in all(t.result.rows))
+                if (r.cells[c.key] case final v?) Fmt.byKind(c.type, v),
+              if (t.result.totals[c.key] case final v?) Fmt.byKind(c.type, v),
+            });
+          }
+      }
+    }
+    for (final t in all(TableSectionGridHarness.kind)) {
+      if (!t.exists || t.showsCards) continue;
+      final labels = t.columns;
+      for (final (c, name) in t.columnNames.indexed) {
+        final f = t.fieldOf(name);
+        out[('table:${t.tableName}', name)] = math.max(
+          GridStyle.labelWidth(t.element, labels[c]),
+          roleOfField(f).measured
+              ? GridStyle.cellWidth(t.element, [?columnSampleOf(f)])
+              : 0,
+        );
+      }
+    }
+    return out;
+  }
+
+  /// The [ScreenRule.mainColumn] breaches of the table parts of a document or a
+  /// card laid out as tables.
+  List<ScreenBreach> mainColumnBreaches() => [
+    for (final t in all(TableSectionGridHarness.kind))
+      if (t.exists && !t.showsCards && t.builtRows.isNotEmpty)
+        for (final (name, rect) in t.mainCells(t.builtRows.first))
+          if (rect.left < t.rect.left - 1 || rect.right > t.rect.right + 1)
+            ScreenBreach(
+              ScreenRule.mainColumn,
+              'table:${t.tableName}/*/$name',
+              '${rect.left.round()}–${rect.right.round()} у таблиці '
+                  '${t.rect.left.round()}–${t.rect.right.round()}',
+            ),
+  ];
 
   /// The texts, fields and pictures of the screen: what makes a part of the
   /// window not empty.
@@ -659,6 +775,8 @@ extension ScreenRules on ScreenHarness {
     int mainRows = 0,
   }) async => [
     ...cutBreaches(),
+    ...cellBreaches(),
+    ...mainColumnBreaches(),
     ...stripBreaches(),
     if (mainTable != null) ...budgetBreaches(mainTable, mainRows),
     ...headerBreaches(),

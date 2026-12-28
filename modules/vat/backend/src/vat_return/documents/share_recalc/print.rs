@@ -4,12 +4,17 @@
 //! (table 1 of Д5) and the recalculation by consolidated tax invoices (table 2 of Д5). The return
 //! carries the same figures in annex Д5 (J0215726).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
 
-use engine::typed::FieldSet;
-use kernel::VatCreditCoef;
+use module_sdk_ledger::kernel::VatCreditCoef;
+use module_sdk_ledger::typed::FieldSet;
+
+use crate::vat_return::documents::shown;
 
 use super::{RECALC_ROWS, SHARE_RECALC, ShareRecalcHeader};
 
@@ -67,8 +72,7 @@ impl PrintForm for ShareRecalculationForm {
             };
             t.row(vec![
                 invoice,
-                // saturate: a row without a rate prints blank
-                format!("{} %", r.vat_rate.unwrap_or_default()),
+                format!("{} %", shown::text(r.vat_rate)),
                 format::amount(r.purchase_vat),
                 percent(r.applied_share),
                 format::amount(r.charged_vat),
@@ -95,13 +99,11 @@ impl PrintForm for ShareRecalculationForm {
         let share = vec![
             json!([
                 "Загальний обсяг постачання (графа 4)",
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                format::amount(h.total_volume.unwrap_or(Amount::ZERO))
+                shown::amount(h.total_volume)
             ]),
             json!([
                 "Оподатковувані операції (графа 5)",
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                format::amount(h.taxable_volume.unwrap_or(Amount::ZERO))
+                shown::amount(h.taxable_volume)
             ]),
             json!([
                 "Частка в оподатковуваних операціях, % (графа 6)",
@@ -114,8 +116,7 @@ impl PrintForm for ShareRecalculationForm {
         ];
         let summary = vec![json!([
             "Разом коригування податкових зобов'язань (р. 4.1.1–4.3.1 декларації за грудень)",
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            format::amount(h.vat_delta.unwrap_or(Amount::ZERO))
+            shown::amount(h.vat_delta)
         ])];
         let frame = data::document_frame(ctx, doc, title);
         let data = json!({
@@ -125,7 +126,7 @@ impl PrintForm for ShareRecalculationForm {
             "share": share,
             "rows": t.to_json(),
             "summary": summary,
-            "signatures": print::generic::responsible_signatures(&org),
+            "signatures": module_sdk_ledger::print::generic::responsible_signatures(&org),
             "note": "Проводки: Дт 949 Кт 641 (ПДВ) на суму коригування; зменшення — червоним сторно. Розрахунки коригування до зведених ПН реєструються в ЄРПН; результат перерахунку — у рядках 4.1.1–4.3.1 і додатку 5 (Д5) декларації за останній період року (п. 199.5 ПКУ).",
         });
         Ok(PrintSource::new(

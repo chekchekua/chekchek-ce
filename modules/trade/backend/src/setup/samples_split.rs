@@ -9,19 +9,19 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::accounting::analytics::object::ANALYTIC_OBJECT;
-use engine::accounting::analytics::types::ANALYTIC_TYPE;
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::object::ANALYTIC_OBJECT;
+use module_sdk_ledger::analytics::types::ANALYTIC_TYPE;
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::documents::codes::{PURCHASE_RECEIPT, SALES_INVOICE};
 use crate::documents::common::SERVICES;
 
-/// The builder (to `print::samples::Samples`, on demand).
-pub(crate) fn sample() -> print::samples::SampleSet {
-    print::samples::on_demand(&[SALES_INVOICE, PURCHASE_RECEIPT], split_samples)
+/// The builder (to `module_sdk_ledger::print::samples::Samples`, on demand).
+pub(crate) fn sample() -> module_sdk_ledger::print::samples::SampleSet {
+    module_sdk_ledger::print::samples::on_demand(&[SALES_INVOICE, PURCHASE_RECEIPT], split_samples)
 }
 
 /// `catalog.save {type, item}`.
@@ -144,8 +144,8 @@ fn with_service_row(
     doc_type: &str,
     fits: impl Fn(&Value) -> bool,
 ) -> Result<Option<(Value, usize)>> {
-    for item in print::samples::posted(ctx, org, doc_type, Some(true), 1000)? {
-        let doc = print::samples::document(ctx, &item["id"])?;
+    for item in module_sdk_ledger::print::samples::posted(ctx, org, doc_type, Some(true), 1000)? {
+        let doc = module_sdk_ledger::print::samples::document(ctx, &item["id"])?;
         let rows = doc["tables"][SERVICES]
             .as_array()
             .cloned()
@@ -172,85 +172,13 @@ fn split_samples(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<
     // The copies are dated in the last month of the year, which is open for changes, as in the
     // other samples (`samples_party_change`). The month of the posted document may be closed
     // already (the demo database forbids changes up to its closed months).
-    let date = Date::from_ymd_opt(year, 12, 30)
-        .ok_or_else(|| engine::Error::internal("зразок розподілу рядка: некоректна дата"))?;
+    let date = Date::from_ymd_opt(year, 12, 30).ok_or_else(|| {
+        module_sdk_ledger::Error::internal("зразок розподілу рядка: некоректна дата")
+    })?;
     let from = serde_json::to_value(date)?;
 
-    // The type, its two values, and the rule of the organization from the date.
-    let kind = ctx.call_method(
-        "catalog.save",
-        serde_json::to_value(SaveItem {
-            catalog_type: ANALYTIC_TYPE,
-            item: TypeItem {
-                name: "Напрям (зразок друку)",
-                data: TypeData {
-                    name_one: "Напрям",
-                    name_many: "Напрями",
-                    values: "OWN_LIST",
-                    may_be_cost_object: false,
-                },
-            },
-        })?,
-    )?;
-    let Some(code) = kind["code"].as_str().map(str::to_string) else {
-        return Err(engine::Error::internal("зразок: вид аналітики без коду"));
-    };
-    let mut values = Vec::new();
-    for name in ["Мобільні застосунки", "Веб-сервіси"] {
-        let saved = ctx.call_method(
-            "catalog.save",
-            serde_json::to_value(SaveItem {
-                catalog_type: ANALYTIC_OBJECT,
-                item: ObjectItem {
-                    name,
-                    subtype: &code,
-                    data: OfOrg { org },
-                },
-            })?,
-        )?;
-        values.push(print::samples::id_of(&saved)?);
-    }
-    let in_force = ctx.call_method(
-        "analytics.rule.list",
-        serde_json::to_value(RuleList { org, date: &from })?,
-    )?;
-    // Keeps the rules in force as they are, because a type that is not passed is switched off from
-    // the date.
-    let mut rules: Vec<Value> = in_force["rules"]
-        .as_array()
-        .cloned()
-        // saturate: an organization without rules in force gives an empty list
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut r| {
-            if let Some(o) = r.as_object_mut() {
-                o.remove("name");
-                o.remove("validFrom");
-            }
-            r
-        })
-        .collect();
-    let mut accounts = vec![Mask {
-        mask: acc::REVENUE_SERVICES.code(),
-        presence: "ALLOWED",
-    }];
-    accounts.extend(EXPENSE_ACCOUNTS.map(|mask| Mask {
-        mask,
-        presence: "ALLOWED",
-    }));
-    rules.push(serde_json::to_value(Rule {
-        analytic_type: code.clone(),
-        enabled: true,
-        accounts,
-    })?);
-    ctx.call_method(
-        "analytics.rule.set",
-        serde_json::to_value(RuleSet {
-            org,
-            valid_from: &from,
-            rules,
-        })?,
-    )?;
+    let (code, values) = create_direction(ctx, org)?;
+    allow_direction(ctx, org, &from, &code)?;
 
     let mut out = BTreeMap::new();
     if let Some((doc, i)) = sale {
@@ -282,6 +210,93 @@ fn split_samples(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<
     Ok(out)
 }
 
+/// Creates the sample type of analytics with two values; returns its code and the values.
+fn create_direction(ctx: &mut WriteCtx<'_>, org: Id) -> Result<(String, Vec<Id>)> {
+    let kind = ctx.call_method(
+        "catalog.save",
+        serde_json::to_value(SaveItem {
+            catalog_type: ANALYTIC_TYPE,
+            item: TypeItem {
+                name: "Напрям (зразок друку)",
+                data: TypeData {
+                    name_one: "Напрям",
+                    name_many: "Напрями",
+                    values: "OWN_LIST",
+                    may_be_cost_object: false,
+                },
+            },
+        })?,
+    )?;
+    let Some(code) = kind["code"].as_str().map(str::to_string) else {
+        return Err(module_sdk_ledger::Error::internal(
+            "зразок: вид аналітики без коду",
+        ));
+    };
+    let mut values = Vec::new();
+    for name in ["Мобільні застосунки", "Веб-сервіси"] {
+        let saved = ctx.call_method(
+            "catalog.save",
+            serde_json::to_value(SaveItem {
+                catalog_type: ANALYTIC_OBJECT,
+                item: ObjectItem {
+                    name,
+                    subtype: &code,
+                    data: OfOrg { org },
+                },
+            })?,
+        )?;
+        values.push(module_sdk_ledger::print::samples::id_of(&saved)?);
+    }
+    Ok((code, values))
+}
+
+/// Allows the type `code` from the date `from` on the revenue from services and on the expense
+/// accounts, next to the rules in force.
+fn allow_direction(ctx: &mut WriteCtx<'_>, org: Id, from: &Value, code: &str) -> Result<()> {
+    let in_force = ctx.call_method(
+        "analytics.rule.list",
+        serde_json::to_value(RuleList { org, date: from })?,
+    )?;
+    // Keeps the rules in force as they are, because a type that is not passed is switched off from
+    // the date.
+    let mut rules: Vec<Value> = in_force["rules"]
+        .as_array()
+        .cloned()
+        // saturate: an organization without rules in force gives an empty list
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut r| {
+            if let Some(o) = r.as_object_mut() {
+                o.remove("name");
+                o.remove("validFrom");
+            }
+            r
+        })
+        .collect();
+    let mut accounts = vec![Mask {
+        mask: acc::REVENUE_SERVICES.code(),
+        presence: "ALLOWED",
+    }];
+    accounts.extend(EXPENSE_ACCOUNTS.map(|mask| Mask {
+        mask,
+        presence: "ALLOWED",
+    }));
+    rules.push(serde_json::to_value(Rule {
+        analytic_type: code.to_string(),
+        enabled: true,
+        accounts,
+    })?);
+    ctx.call_method(
+        "analytics.rule.set",
+        serde_json::to_value(RuleSet {
+            org,
+            valid_from: from,
+            rules,
+        })?,
+    )?;
+    Ok(())
+}
+
 /// A draft copy of `doc` on `date` with its service row `i` alone, split into `parts` by weights.
 fn split_copy(
     ctx: &mut WriteCtx<'_>,
@@ -305,5 +320,5 @@ fn split_copy(
             post: false,
         })?,
     )?;
-    print::samples::id_of(&saved)
+    module_sdk_ledger::print::samples::id_of(&saved)
 }

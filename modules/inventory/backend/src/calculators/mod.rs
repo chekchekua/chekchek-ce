@@ -2,7 +2,7 @@
 //!
 //! * [`inventory.costing`]: the cost of goods, by FIFO batches or the moving weighted average
 //!   according to the accounting policy (НП(С)БО 9 п. 16); it writes under the core's code
-//!   `engine::stock::COSTING`;
+//!   `module_sdk_ledger::stock::COSTING`;
 //! * [`inventory.conditional`]: the VAT liabilities of a conditional supply of written-off stock
 //!   (п. 198.5 ПКУ); runs after `inventory.costing` in the same round;
 //! * [`inventory.off_balance`]: Dt 072 of the cost of a shortage or spoilage written off with no
@@ -15,11 +15,11 @@ pub mod inventory_conditional;
 pub mod inventory_off_balance;
 pub mod inventory_regrading;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the calculators (`inventory.costing` first: the conditional supply and the off-balance record read its cost).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.calculator(costing::CostingCalculator)
+    m.calculator(costing::CostingCalculator::default())
         .calculator(inventory_conditional::CALCULATOR)
         .calculator(inventory_off_balance::OffBalanceCalculator)
         .calculator(inventory_regrading::RegradingCalculator);

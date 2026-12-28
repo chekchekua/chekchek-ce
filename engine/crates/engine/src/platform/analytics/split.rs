@@ -316,6 +316,35 @@ fn read_into(
             ));
         }
     }
+    let share = read_share(key, map, errors);
+    let raw_parts = match map.get(PARTS) {
+        Some(Value::Array(parts)) => parts.as_slice(),
+        None | Some(Value::Null) => &[],
+        Some(_) => {
+            errors.push(FieldError::new(
+                format!("{key}.{PARTS}"),
+                "частини розподілу — перелік",
+            ));
+            &[]
+        }
+    };
+    let mut parts = Vec::with_capacity(raw_parts.len());
+    for (i, raw) in raw_parts.iter().enumerate() {
+        let path = part_path(key, i);
+        if let Some(part) = read_part(target, kind, &path, raw, share.as_ref(), errors) {
+            parts.push(part);
+        }
+    }
+    let share = share?;
+    (parts.len() == raw_parts.len()).then_some(AnalyticsSplit { share, parts })
+}
+
+/// Reads how the shares are given, with the measure of a base.
+fn read_share(
+    key: &str,
+    map: &serde_json::Map<String, Value>,
+    errors: &mut Vec<FieldError>,
+) -> Option<SplitShare> {
     let measure = match map.get(MEASURE) {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.trim().to_string()),
@@ -359,94 +388,107 @@ fn read_into(
             "вимірник задають лише для розподілу за базою поділу",
         ));
     }
-    let raw_parts = match map.get(PARTS) {
-        Some(Value::Array(parts)) => parts.as_slice(),
-        None | Some(Value::Null) => &[],
-        Some(_) => {
-            errors.push(FieldError::new(
-                format!("{key}.{PARTS}"),
-                "частини розподілу — перелік",
-            ));
-            &[]
-        }
+    share
+}
+
+/// Reads one part at `path`; `share` is how the shares are given, if that is readable.
+fn read_part(
+    target: &str,
+    kind: TargetKind,
+    path: &str,
+    raw: &Value,
+    share: Option<&SplitShare>,
+    errors: &mut Vec<FieldError>,
+) -> Option<SplitPart> {
+    let Value::Object(part) = raw else {
+        errors.push(FieldError::new(path, "частина розподілу — місце й частка"));
+        return None;
     };
-    let mut parts = Vec::with_capacity(raw_parts.len());
-    for (i, raw) in raw_parts.iter().enumerate() {
-        let path = part_path(key, i);
-        let Value::Object(part) = raw else {
-            errors.push(FieldError::new(&path, "частина розподілу — місце й частка"));
-            continue;
-        };
-        for k in part.keys() {
-            if k != target && k != VALUE {
-                errors.push(FieldError::new(
-                    format!("{path}.{k}"),
-                    format!("Невідоме поле «{k}» частини розподілу"),
-                ));
-            }
-        }
-        let place_path = format!("{path}.{target}");
-        let place = match kind {
-            TargetKind::Address => match CostAddress::read_value(&place_path, part.get(target)) {
-                Ok(Some(a)) => Some(PartPlace::Address(a)),
-                Ok(None) => {
-                    errors.push(FieldError::new(
-                        format!("{place_path}.{}", crate::meta::ADDRESS_ACCOUNT),
-                        "вкажіть рахунок частини",
-                    ));
-                    None
-                }
-                Err(e) => {
-                    errors.extend(e.field_errors());
-                    None
-                }
-            },
-            TargetKind::Block => match Analytics::read_block(&place_path, part.get(target)) {
-                Ok(b) => Some(PartPlace::Block(b)),
-                Err(e) => {
-                    errors.extend(e.field_errors());
-                    None
-                }
-            },
-        };
-        let value_path = format!("{path}.{VALUE}");
-        let text = match part.get(VALUE) {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            Some(Value::Number(n)) => Some(n.to_string()),
-            None | Some(Value::Null) | Some(Value::String(_)) => None,
-            Some(_) => Some(String::new()),
-        };
-        let parsed = text.map(|t| t.parse::<Decimal>());
-        if let Some(Err(_)) = parsed {
+    for k in part.keys() {
+        if k != target && k != VALUE {
             errors.push(FieldError::new(
-                &value_path,
-                "частка частини — не число: вкажіть число, більше за нуль",
+                format!("{path}.{k}"),
+                format!("Невідоме поле «{k}» частини розподілу"),
             ));
-            continue;
         }
-        let value = match parsed {
-            Some(Ok(v)) => Some(v),
-            Some(Err(_)) | None => None,
-        };
-        let value = match (value, &share) {
-            // The prices of the stages are filled by the server ([`fill_stage_prices`]): a part
-            // without its price yet is reported by [`errors`] with the object named.
-            (None, Some(SplitShare::StagePrice)) => Some(Decimal::ZERO),
-            (None, _) => {
+    }
+    let place_path = format!("{path}.{target}");
+    let place = read_place(kind, &place_path, part.get(target), errors);
+    let value = read_value(&format!("{path}.{VALUE}"), part.get(VALUE), share, errors);
+    Some(SplitPart {
+        place: place?,
+        value: value?,
+    })
+}
+
+fn read_place(
+    kind: TargetKind,
+    path: &str,
+    raw: Option<&Value>,
+    errors: &mut Vec<FieldError>,
+) -> Option<PartPlace> {
+    match kind {
+        TargetKind::Address => match CostAddress::read_value(path, raw) {
+            Ok(Some(a)) => Some(PartPlace::Address(a)),
+            Ok(None) => {
                 errors.push(FieldError::new(
-                    &value_path,
-                    "вкажіть частку частини — число, більше за нуль",
+                    format!("{path}.{}", crate::meta::ADDRESS_ACCOUNT),
+                    "вкажіть рахунок частини",
                 ));
                 None
             }
-            (Some(v), _) => Some(v),
-        };
-        if let (Some(place), Some(value)) = (place, value) {
-            parts.push(SplitPart { place, value });
-        }
+            Err(e) => {
+                errors.extend(e.field_errors());
+                None
+            }
+        },
+        TargetKind::Block => match Analytics::read_block(path, raw) {
+            Ok(b) => Some(PartPlace::Block(b)),
+            Err(e) => {
+                errors.extend(e.field_errors());
+                None
+            }
+        },
     }
-    let share = share?;
-    (parts.len() == raw_parts.len()).then_some(AnalyticsSplit { share, parts })
+}
+
+fn read_value(
+    path: &str,
+    raw: Option<&Value>,
+    share: Option<&SplitShare>,
+    errors: &mut Vec<FieldError>,
+) -> Option<Decimal> {
+    let text = match raw {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        None | Some(Value::Null) | Some(Value::String(_)) => None,
+        Some(_) => Some(String::new()),
+    };
+    let parsed = text.map(|t| t.parse::<Decimal>());
+    if let Some(Err(_)) = parsed {
+        errors.push(FieldError::new(
+            path,
+            "частка частини — не число: вкажіть число, більше за нуль",
+        ));
+        return None;
+    }
+    let value = match parsed {
+        Some(Ok(v)) => Some(v),
+        Some(Err(_)) | None => None,
+    };
+    match (value, share) {
+        // The prices of the stages are filled by the server ([`fill_stage_prices`]): a part
+        // without its price yet is reported by [`errors`] with the object named.
+        (None, Some(SplitShare::StagePrice)) => Some(Decimal::ZERO),
+        (None, _) => {
+            errors.push(FieldError::new(
+                path,
+                "вкажіть частку частини — число, більше за нуль",
+            ));
+            None
+        }
+        (Some(v), _) => Some(v),
+    }
 }
 
 /// What a field error reads for its paths (an error of a field, or the messages of a validation).
@@ -532,7 +574,7 @@ pub(crate) fn add_fields(
         }
         t.fields.push(
             FieldMeta::new(SPLIT, "Розподіл", FieldKind::AnalyticsSplit)
-                .hint("Частини рядка з місцем витрат і часткою. На екрані рядок ще не ділиться: частини задають через API"),
+                .hint("Частини рядка: місце витрат і частка кожної"),
         );
     }
 }
@@ -647,53 +689,15 @@ pub(crate) fn errors(
             let Some(split) = split else {
                 continue;
             };
-            let n = split.parts.len();
-            if !(MIN_PARTS..=MAX_PARTS).contains(&n) {
-                out.push(FieldError::new(
-                    format!("{key}.{PARTS}"),
-                    format!("розподіл рядка — від {MIN_PARTS} до {MAX_PARTS} частин, а не {n}"),
-                ));
-            }
-            let scale = split.share.scale();
-            for (p, part) in split.parts.iter().enumerate() {
-                let path = format!("{}.{VALUE}", part_path(&key, p));
-                if split.share == SplitShare::StagePrice {
-                    // Filled by the server; a part without its price is named below.
-                    continue;
-                }
-                if !part.value.is_sign_positive() || part.value.is_zero() {
-                    out.push(FieldError::new(
-                        &path,
-                        "частка частини — число, більше за нуль",
-                    ));
-                } else if part.value.normalize().scale() > scale {
-                    out.push(FieldError::new(
-                        &path,
-                        format!("частка частини — не більше {scale} знаків після коми"),
-                    ));
-                }
-            }
-            if split.share == SplitShare::Percent {
-                let sum: Decimal = split.parts.iter().map(|p| p.value).sum();
-                if sum != Decimal::ONE_HUNDRED {
-                    out.push(FieldError::new(
-                        format!("{key}.{PARTS}"),
-                        format!(
-                            "відсотки частин у сумі — рівно 100 %, а тут {} %",
-                            sum.normalize()
-                        ),
-                    ));
-                }
-            }
-            // A cost address part: the target field's own checks.
+            share_errors(&key, &split, &mut out);
             if target.kind == TargetKind::Address {
-                for p in 0..n {
-                    let Some(place) = row
+                // A cost address part: the target field's own checks.
+                for p in 0..split.parts.len() {
+                    let part = row
                         .get(SPLIT)
                         .and_then(|s| s.get(PARTS))
-                        .and_then(|ps| ps.get(p))
-                        .and_then(|part| part.get(&target.field.name))
-                    else {
+                        .and_then(|ps| ps.get(p));
+                    let Some(place) = part.and_then(|part| part.get(&target.field.name)) else {
                         continue;
                     };
                     let mut values = crate::fields::Row::new();
@@ -719,44 +723,102 @@ pub(crate) fn errors(
                 )?);
             }
             let Some(org) = org.as_ref() else { continue };
-            let objects: Vec<Option<Id>> = split
-                .parts
-                .iter()
-                .map(|p| org.cost_object_of(p.place.analytics()))
-                .collect();
-            let differ = objects.windows(2).any(|w| w[0] != w[1]);
-            if split.share == SplitShare::StagePrice {
-                for (p, object) in objects.iter().enumerate() {
-                    let path = format!("{}.{VALUE}", part_path(&key, p));
-                    match object {
-                        None => out.push(FieldError::new(
-                            &path,
-                            "за цінами етапів ділять між об'єктами витрат: вкажіть об'єкт витрат частини",
-                        )),
-                        Some(o) => {
-                            if stage_price(ctx, &doc.org, crate::typed::AnyItemRef(*o), doc.date)?.is_none() {
-                                let name = ctx.repr(&o.to_string())?;
-                                out.push(FieldError::new(
-                                    &path,
-                                    format!(
-                                        "для об'єкта витрат «{name}» на дату документа ціну не задано: ціну об'єкта витрат поки задають лише через API (analytics.price.set)"
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            } else if target.kind == TargetKind::Block && differ {
-                // A revenue row split between cost objects changes the revenue of each, so it uses
-                // the prices of the contract stages, not an arbitrary share.
-                out.push(FieldError::new(
-                    format!("{key}.{SHARE}"),
-                    "дохід рядка між об'єктами витрат ділиться лише за цінами етапів (ціна об'єкта витрат на дату документа), а не довільною часткою",
-                ));
-            }
+            object_errors(ctx, doc, org, &key, target.kind, &split, &mut out)?;
         }
     }
     Ok(out)
+}
+
+/// The number of the parts and their shares.
+fn share_errors(key: &str, split: &AnalyticsSplit, out: &mut Vec<FieldError>) {
+    let n = split.parts.len();
+    if !(MIN_PARTS..=MAX_PARTS).contains(&n) {
+        out.push(FieldError::new(
+            format!("{key}.{PARTS}"),
+            format!("розподіл рядка — від {MIN_PARTS} до {MAX_PARTS} частин, а не {n}"),
+        ));
+    }
+    let scale = split.share.scale();
+    for (p, part) in split.parts.iter().enumerate() {
+        let path = format!("{}.{VALUE}", part_path(key, p));
+        if split.share == SplitShare::StagePrice {
+            // Filled by the server; a part without its price is named below.
+            continue;
+        }
+        if !part.value.is_sign_positive() || part.value.is_zero() {
+            out.push(FieldError::new(
+                &path,
+                "частка частини — число, більше за нуль",
+            ));
+        } else if part.value.normalize().scale() > scale {
+            out.push(FieldError::new(
+                &path,
+                format!("частка частини — не більше {scale} знаків після коми"),
+            ));
+        }
+    }
+    if split.share == SplitShare::Percent {
+        let sum: Decimal = split.parts.iter().map(|p| p.value).sum();
+        if sum != Decimal::ONE_HUNDRED {
+            out.push(FieldError::new(
+                format!("{key}.{PARTS}"),
+                format!(
+                    "відсотки частин у сумі — рівно 100 %, а тут {} %",
+                    sum.normalize()
+                ),
+            ));
+        }
+    }
+}
+
+/// The cost objects of the parts: a split by stage prices needs the price of each, and a revenue
+/// row is split between cost objects by nothing else.
+fn object_errors(
+    ctx: &crate::ctx::ReadCtx<'_>,
+    doc: &crate::document::Document,
+    org: &super::resolve::OrgAnalytics,
+    key: &str,
+    target: TargetKind,
+    split: &AnalyticsSplit,
+    out: &mut Vec<FieldError>,
+) -> Result<()> {
+    let objects: Vec<Option<Id>> = split
+        .parts
+        .iter()
+        .map(|p| org.cost_object_of(p.place.analytics()))
+        .collect();
+    let differ = objects.windows(2).any(|w| w[0] != w[1]);
+    if split.share == SplitShare::StagePrice {
+        for (p, object) in objects.iter().enumerate() {
+            let path = format!("{}.{VALUE}", part_path(key, p));
+            match object {
+                None => out.push(FieldError::new(
+                    &path,
+                    "за цінами етапів ділять між об'єктами витрат: вкажіть об'єкт витрат частини",
+                )),
+                Some(o) => {
+                    if stage_price(ctx, &doc.org, crate::typed::AnyItemRef(*o), doc.date)?.is_none()
+                    {
+                        let name = ctx.repr(&o.to_string())?;
+                        out.push(FieldError::new(
+                            &path,
+                            format!(
+                                "для об'єкта витрат «{name}» на дату документа ціну не задано: задайте її в картці об'єкта витрат на вкладці «Ціна й дохід»"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if target == TargetKind::Block && differ {
+        // A revenue row split between cost objects changes the revenue of each, so it uses
+        // the prices of the contract stages, not an arbitrary share.
+        out.push(FieldError::new(
+            format!("{key}.{SHARE}"),
+            "дохід рядка між об'єктами витрат ділиться лише за цінами етапів (ціна об'єкта витрат на дату документа), а не довільною часткою",
+        ));
+    }
+    Ok(())
 }
 
 /// The warnings of the splits of `doc` (`warnings` of `doc.get`, `doc.save`, `doc.recalculate`;

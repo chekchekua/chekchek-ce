@@ -5,14 +5,14 @@
 //!   by shipments; the VAT of the decreases of the first event that have no decreasing adjustment
 //!   yet (a legal balance, the reminder of the adjustment is `vat.adjustments_cover_decreases`);
 //!   the VAT of the decreasing adjustments that wait for the buyer; and the VAT a module explains
-//!   on the debit of 643 (the port `engine::ports::VatLiabilityExplainer`: the goods at a
-//!   commission agent, the tax invoice of whose transfer charged the VAT before the revenue). Under
-//!   the scheme in force the tax invoices of type 14 that wait for their registration and the
+//!   on the debit of 643 (the port `module_sdk_ledger::ports::VatLiabilityExplainer`: the goods at
+//!   a commission agent, the tax invoice of whose transfer charged the VAT before the revenue).
+//!   Under the scheme in force the tax invoices of type 14 that wait for their registration and the
 //!   compensating liabilities that wait for their consolidated tax invoice are not on 643
-//!   (`engine::vat::liability`). Norms: Інструкція № 291, субрах. 643, ПДВ з одержаних авансів; ПКУ
-//!   п. 187.1, the first event; пп. 192.1.1, останній абзац, the liabilities decrease only after
-//!   the registration of the adjustment; п. 208.2, 198.6, type 14. The step «Контроль ПДВ» shows it
-//!   with the same texts through `check_rules`;
+//!   (`module_sdk_ledger::vat::liability`). Norms: Інструкція № 291, субрах. 643, ПДВ з одержаних
+//!   авансів; ПКУ п. 187.1, the first event; пп. 192.1.1, останній абзац, the liabilities decrease
+//!   only after the registration of the adjustment; п. 208.2, 198.6, type 14. The step «Контроль
+//!   ПДВ» shows it with the same texts through `check_rules`;
 //! * `vat.unconfirmed_credit_matches_644`: at the end of a month the balance of 644 «Податковий
 //!   кредит» of a contract is the VAT of the goods and services received (the supply events of
 //!   purchases, less the returns to the supplier) less the tax credit of the registered incoming
@@ -24,37 +24,43 @@
 //!   confirmed yet, and a credit balance is the credit registered for a prepayment before the goods
 //!   came. The credit of a tax invoice of type 14 waits on the debit of 644 from the invoice (Дт
 //!   644 Кт 641) to its registration (Дт 641 Кт 644,
-//!   `engine::vat::liability::reverse_charge_on_644`). Інструкція № 291 names 644 «ПДВ, на яку
-//!   підприємство набуло право зменшити податкове зобов'язання»; keeping the unconfirmed credit on
-//!   it is the method of BAS and of chekchek, not the text of the Instruction **(unverified)**.
+//!   `module_sdk_ledger::vat::liability::reverse_charge_on_644`). Інструкція № 291 names 644 «ПДВ,
+//!   на яку підприємство набуло право зменшити податкове зобов'язання»; keeping the unconfirmed
+//!   credit on it is the method of BAS and of chekchek, not the text of the Instruction
+//!   **(unverified)**.
 //!
 //! The rest of the rules, built on the templates of the core: [`coverage`] (Т6), [`special`] (Т6,
-//! Т10), [`credit_term`] (Т4 per document), [`state`] (Т4, Т12 and two rules by hand).
+//! Т10), [`credit_term`] (Т4 per document), [`state`] (Т4, Т12 and two rules by hand),
+//! [`advance_supply`] and [`by_hand`] (by hand).
 
+pub mod advance_supply;
+pub mod by_hand;
 pub mod coverage;
 pub mod credit_term;
 pub mod special;
 pub mod state;
-pub mod unit_codes;
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
 };
-use engine::{RuleMeta, report::std_params};
+use module_sdk_ledger::{RuleMeta, report::std_params};
 
-use crate::control::queries::ratios::{compute, key_label};
+use crate::control::queries::ratios::{ContractControl, awaiting_registration, compute, key_label};
+use crate::domain::dates::DATA_START;
 use crate::invoices::queries::first_event::{self, ContractKey, EVENTS};
 use crate::model::rates::money;
 use crate::registers::vat_invoices::{InvoiceBasis, InvoiceDirection, REGISTER, VatInvoiceRecord};
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
-use engine::accounting::vat::role::{RoleSource, VatPostingRole};
-use engine::typed::RegisterRecord;
-use engine::vat::Kind643;
+use crate::vat_return::queries::declaration::line15::open_vat_by_month;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::vat::Kind643;
+use module_sdk_ledger::vat::attrs::VatEventAttrs;
+use module_sdk_ledger::vat::role::{RoleReader, RoleSource, VatPostingRole};
 
 /// The code of the rule on the balance of 643.
 pub const PENDING_LIABILITIES_643: &str = "vat.pending_liabilities_match_643";
@@ -66,7 +72,7 @@ const PKU: &str = "Податковий кодекс України";
 
 /// The last day of the month of `date`.
 fn month_end(date: NaiveDate) -> NaiveDate {
-    kernel::dates::last_day_of_month(date)
+    module_sdk_ledger::kernel::dates::last_day_of_month(date)
 }
 
 /// The months of an area that have VAT data for the organization: from the month of its first entry
@@ -169,141 +175,173 @@ impl Invariant for PendingLiabilitiesMatch643 {
         out: &mut Vec<Finding>,
     ) -> Result<()> {
         for period in months(ctx, org, area)? {
-            let label = period.label_ua();
             let unnamed = unnamed_on_643(ctx, org, period.last_day())?;
             for c in compute(&ctx.read, org, period)? {
-                let bdiff = c.balance_difference();
                 let kinds = c.kind_differences();
-                if bdiff.is_zero() && kinds.is_empty() {
-                    continue;
-                }
-                let name = key_label(&ctx.read, c.key)?;
-                if bdiff.is_zero() {
+                if !c.balance_difference().is_zero() {
+                    let without_role = unnamed.get(&c.key).copied().filter(|a| !a.is_zero());
+                    out.push(balance_finding(ctx, org, period, &c, without_role)?);
+                } else if !kinds.is_empty() {
+                    let name = key_label(&ctx.read, c.key)?;
                     out.push(kinds_finding(org, period, &name, &c, &kinds)?);
-                    continue;
                 }
-                // The part a module explains is named only when there is one.
-                let explained = if c.explained.is_zero() {
-                    String::new()
-                } else {
-                    format!(
-                        " + ПДВ товарів, переданих на комісію і ще не проданих, {}",
-                        money(c.explained)
-                    )
-                };
-                let mut details = json!({
-                    "key": {"counterparty": c.key.counterparty, "contract": c.key.contract},
-                    "balance643": c.vat643,
-                    "expected643": c.expected643,
-                    "awaitingBuyer": c.awaiting_buyer,
-                    "awaitingRegistration": c.awaiting_registration,
-                    "compensating": c.compensating,
-                    "difference": bdiff,
-                    "date": period.last_day(),
-                });
-                if !c.explained.is_zero() {
-                    details["explained"] = json!(c.explained);
-                }
-                if !c.uncovered_decrease.is_zero() {
-                    details["uncoveredDecrease"] = json!(c.uncovered_decrease);
-                }
-                // Under the scheme of the first event (`engine::vat::liability`), the compensating
-                // liabilities and the tax invoices of type 14 are not on 643; the scheme «через
-                // податкову накладну» counts them in the expected balance.
-                let compensating = if engine::vat::liability::pending_on_643() {
-                    c.compensating
-                } else {
-                    Amount::ZERO
-                };
-                let type14 = if engine::vat::liability::reverse_charge_on_644() {
-                    Amount::ZERO
-                } else {
-                    c.awaiting_registration
-                };
-                let advances = c.expected643 - c.uncovered_decrease - c.awaiting_buyer - type14
-                    + compensating
-                    - c.explained;
-                let mut parts = format!("ПДВ з незакритих авансів {}", money(advances));
-                // The decrease of the liabilities waits for its adjustment (пп. 192.1.1 ПКУ,
-                // останній абзац): named only when there is one.
-                if !c.uncovered_decrease.is_zero() {
-                    parts.push_str(&format!(
-                        " + зменшення, на яке РК ще не складено, {}",
-                        money(c.uncovered_decrease)
-                    ));
-                }
-                parts.push_str(&format!(
-                    " + РК, що очікують реєстрації покупцем, {}",
-                    money(c.awaiting_buyer)
-                ));
-                if !type14.is_zero() {
-                    parts.push_str(&format!(
-                        " + ПН типу 14, що очікують реєстрації, {}",
-                        money(type14)
-                    ));
-                }
-                if !compensating.is_zero() {
-                    parts.push_str(&format!(
-                        " − ПЗ за п. 198.5, 199.1 ПКУ, що чекають зведеної ПН, {}",
-                        money(compensating)
-                    ));
-                }
-                parts.push_str(&explained);
-                // A decreasing adjustment past its term (1095 days from the tax invoice) can no
-                // longer decrease the liabilities, so its balance is written off Дт 949 Кт 643.
-                let expired = if c.expired_decrease.is_zero() {
-                    String::new()
-                } else {
-                    format!(
-                        ". РК на зменшення на ПДВ {} уже не можна зареєструвати (минуло 1095 днів з дати ПН) — спишіть залишок ручною операцією Дт 949 Кт 643, вид «{}»",
-                        money(c.expired_decrease),
-                        Kind643::PendingAdjustment.label()
-                    )
-                };
-                if !c.expired_decrease.is_zero() {
-                    details["expiredDecrease"] = json!(c.expired_decrease);
-                }
-                details["kinds"] = serde_json::to_value(kinds_map(&c.vat643_kinds))?;
-                details["expectedKinds"] = serde_json::to_value(kinds_map(&c.expected643_kinds))?;
-                let mut without_role = String::new();
-                if let Some(a) = unnamed.get(&c.key).filter(|a| !a.is_zero()) {
-                    details["withoutRole"] = json!(a);
-                    without_role = format!(
-                        "; роль ПДВ не вказана в рядках ручних операцій на 643 на суму {} — вкажіть у рядку ручної операції «Роль ПДВ»",
-                        money(*a)
-                    );
-                }
-                out.push(
-                    Finding::new(format!(
-                        "ПДВ, {label}: сальдо рахунку 643 за {name} — {}, а очікується {} ({parts}){expired}{without_role}",
-                        money(c.vat643),
-                        money(c.expected643),
-                    ))
-                    .org(*org)
-                    .at(period.last_day())
-                    .key(json!({"counterparty": c.key.counterparty, "contract": c.key.contract, "month": period.last_day()}))
-                    .magnitude(bdiff.abs().decimal())
-                    .details(details)
-                    .cause("Податкові накладні не відповідають першій події або ПДВ реалізації відображено не на 643")
-                    .fix(if c.expired_decrease.is_zero() {
-                        "Звірте податкові накладні з першою подією та проводки ПДВ документів реалізації (Дт 70x Кт 641, закриття ПДВ авансу Дт 70x Кт 643)"
-                    } else {
-                        "РК, строк реєстрації якого минув, ПЗ вже не зменшить: спишіть залишок 643 ручною операцією Дт 949 Кт 643, вид «Зменшення, що чекає реєстрації РК»"
-                    })
-                    .link(Link::Report {
-                        code: "account_card".into(),
-                        params: std_params(
-                            org,
-                            period.first_day(),
-                            period.last_day(),
-                            json!({"account": acc::TAX_LIABILITIES.code(), "sub1": c.key.counterparty, "sub2": c.key.contract}),
-                        ),
-                    }),
-                );
             }
         }
         Ok(())
     }
+}
+
+/// The finding of a contract whose balance of 643 is not the expected one. `without_role` is the
+/// net of the manual operation rows on 643 that name no role.
+fn balance_finding(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    period: Period,
+    c: &ContractControl,
+    without_role: Option<Amount>,
+) -> Result<Finding> {
+    let end = period.last_day();
+    let name = key_label(&ctx.read, c.key)?;
+    // A decreasing adjustment past its term (1095 days from the tax invoice) can no longer decrease
+    // the liabilities, so its balance is written off Дт 949 Кт 643.
+    let expired = if c.expired_decrease.is_zero() {
+        String::new()
+    } else {
+        format!(
+            ". РК на зменшення на ПДВ {} уже не можна зареєструвати (минуло 1095 днів з дати ПН) — спишіть залишок ручною операцією Дт 949 Кт 643, вид «{}»",
+            money(c.expired_decrease),
+            Kind643::PendingAdjustment.label()
+        )
+    };
+    let role = match without_role {
+        Some(a) => format!(
+            "; роль ПДВ не вказана в рядках ручних операцій на 643 на суму {} — вкажіть у рядку ручної операції «Роль ПДВ»",
+            money(a)
+        ),
+        None => String::new(),
+    };
+    let fix = if c.expired_decrease.is_zero() {
+        "Звірте податкові накладні з першою подією та проводки ПДВ документів реалізації (Дт 70x Кт 641, закриття ПДВ авансу Дт 70x Кт 643)"
+    } else {
+        "РК, строк реєстрації якого минув, ПЗ вже не зменшить: спишіть залишок 643 ручною операцією Дт 949 Кт 643, вид «Зменшення, що чекає реєстрації РК»"
+    };
+    let ContractKey {
+        counterparty,
+        contract,
+    } = c.key;
+    let account = acc::TAX_LIABILITIES.code();
+    let card = json!({"account": account, "sub1": counterparty, "sub2": contract});
+    Ok(Finding::new(format!(
+        "ПДВ, {}: сальдо рахунку 643 за {name} — {}, а очікується {} ({}){expired}{role}",
+        period.label_ua(),
+        money(c.vat643),
+        money(c.expected643),
+        expected_parts(c),
+    ))
+    .org(*org)
+    .at(end)
+    .key(json!({"counterparty": counterparty, "contract": contract, "month": end}))
+    .magnitude(c.balance_difference().abs().decimal())
+    .details(balance_details(c, end, without_role)?)
+    .cause(
+        "Податкові накладні не відповідають першій події або ПДВ реалізації відображено не на 643",
+    )
+    .fix(fix)
+    .link(Link::Report {
+        code: "account_card".into(),
+        params: std_params(org, period.first_day(), end, card),
+    }))
+}
+
+/// What the expected balance of 643 consists of, as the finding says it.
+fn expected_parts(c: &ContractControl) -> String {
+    // Under the scheme of the first event (`module_sdk_ledger::vat::liability`), the compensating
+    // liabilities and the tax invoices of type 14 are not on 643; the scheme «через податкову
+    // накладну» counts them in the expected balance.
+    let compensating = if module_sdk_ledger::vat::liability::pending_on_643() {
+        c.compensating
+    } else {
+        Amount::ZERO
+    };
+    let type14 = if module_sdk_ledger::vat::liability::reverse_charge_on_644() {
+        Amount::ZERO
+    } else {
+        c.awaiting_registration
+    };
+    let advances =
+        c.expected643 - c.uncovered_decrease - c.awaiting_settlement - c.awaiting_buyer - type14
+            + compensating
+            - c.explained;
+
+    let mut parts = format!("ПДВ з незакритих авансів {}", money(advances));
+    // The decrease of the liabilities waits for its adjustment (пп. 192.1.1 ПКУ, останній абзац):
+    // named only when there is one.
+    if !c.uncovered_decrease.is_zero() {
+        parts.push_str(&format!(
+            " + зменшення, на яке РК ще не складено, {}",
+            money(c.uncovered_decrease)
+        ));
+    }
+    if !c.awaiting_settlement.is_zero() {
+        parts.push_str(&format!(
+            " + знижки, РК на які складають після розрахунку з покупцем, {}",
+            money(c.awaiting_settlement)
+        ));
+    }
+    parts.push_str(&format!(
+        " + РК, що очікують реєстрації, {}",
+        money(c.awaiting_buyer)
+    ));
+    if !type14.is_zero() {
+        parts.push_str(&format!(
+            " + ПН типу 14, що очікують реєстрації, {}",
+            money(type14)
+        ));
+    }
+    if !compensating.is_zero() {
+        parts.push_str(&format!(
+            " − ПЗ за п. 198.5, 199.1 ПКУ, що чекають зведеної ПН, {}",
+            money(compensating)
+        ));
+    }
+    // The part a module explains is named only when there is one.
+    if !c.explained.is_zero() {
+        parts.push_str(&format!(
+            " + ПДВ товарів, переданих на комісію і ще не проданих, {}",
+            money(c.explained)
+        ));
+    }
+    parts
+}
+
+fn balance_details(c: &ContractControl, end: Date, without_role: Option<Amount>) -> Result<Value> {
+    let mut details = json!({
+        "key": {"counterparty": c.key.counterparty, "contract": c.key.contract},
+        "balance643": c.vat643,
+        "expected643": c.expected643,
+        "awaitingBuyer": c.awaiting_buyer,
+        "awaitingRegistration": c.awaiting_registration,
+        "compensating": c.compensating,
+        "difference": c.balance_difference(),
+        "date": end,
+    });
+    let named_when_any = [
+        ("explained", c.explained),
+        ("uncoveredDecrease", c.uncovered_decrease),
+        ("awaitingSettlement", c.awaiting_settlement),
+        ("expiredDecrease", c.expired_decrease),
+    ];
+    for (key, amount) in named_when_any {
+        if !amount.is_zero() {
+            details[key] = json!(amount);
+        }
+    }
+    details["kinds"] = serde_json::to_value(kinds_map(&c.vat643_kinds))?;
+    details["expectedKinds"] = serde_json::to_value(kinds_map(&c.expected643_kinds))?;
+    if let Some(amount) = without_role {
+        details["withoutRole"] = json!(amount);
+    }
+    Ok(details)
 }
 
 /// The contract of a 643 finding (its key and its details).
@@ -426,72 +464,100 @@ fn kinds_finding(
 
 // --- vat.unconfirmed_credit_matches_644 ----------------------------------------------------------
 
-/// Per contract at the end of a day: the VAT of the supplies received less the returns (the `IN`
-/// events `SHIPMENT` and `RETURN`), and the registered credit (the `IN` movements of
-/// `vat.invoices`, with the credit of type 14 kept apart). The events of the opening balances are
-/// first-event history from before the books of the program (the credit for an opening debt was
-/// taken before them, so 644 has no balance for it): they are not supplies received. The balance of
-/// 644 entered by the opening balances is taken as it is.
-///
-/// The third amount is the net of the entries on 644 from manual operation rows that name no role
-/// (the field «Роль ПДВ» is empty). They are not counted (the role of a manual entry is not guessed
-/// from its correspondence), and the warning names the missing role.
-fn expected_644(
+/// The VAT of the purchases of a contract that account 644 has to hold, at the end of a day.
+#[derive(Default)]
+struct Expected644 {
+    /// The VAT of the supplies received less the returns: the `IN` events `SHIPMENT` and `RETURN`.
+    /// The events of the opening balances are first-event history from before the books of the
+    /// program (the credit for an opening debt was taken before them, so 644 has no balance for
+    /// it): they are not supplies received. The balance of 644 entered by the opening balances is
+    /// taken as it is.
+    received: Amount,
+    /// The registered credit: the `IN` movements of `vat.invoices`, with the credit of type 14 kept
+    /// apart.
+    registered: Amount,
+    /// The net of the entries on 644 from manual operation rows that name no role (the field «Роль
+    /// ПДВ» is empty). They are not counted (the role of a manual entry is not guessed from its
+    /// correspondence), and the warning names the missing role.
+    without_role: Amount,
+}
+
+type ExpectedByContract = BTreeMap<ContractKey, Expected644>;
+
+fn expected_644(ctx: &CheckCtx<'_>, org: &Id, end: NaiveDate) -> Result<ExpectedByContract> {
+    let mut out = ExpectedByContract::new();
+    add_received(ctx, org, end, &mut out)?;
+    add_registered(ctx, org, end, &mut out)?;
+    // The credit of a tax invoice of type 14 waits on the debit of 644 until it is registered (Дт
+    // 644 Кт 641 on the date of the invoice, Дт 641 Кт 644 on the registration).
+    if module_sdk_ledger::vat::liability::reverse_charge_on_644() {
+        for (key, vat) in awaiting_registration(&ctx.read, org, end)? {
+            out.entry(key).or_default().received += vat;
+        }
+    }
+    add_entries_by_role(ctx, org, end, &mut out)?;
+    Ok(out)
+}
+
+fn add_received(
     ctx: &CheckCtx<'_>,
     org: &Id,
     end: NaiveDate,
-) -> Result<BTreeMap<ContractKey, (Amount, Amount, Amount)>> {
-    // Reads every event of VAT, from the earliest date the program accepts.
-    // saturate: the start of all data: 1 January of the earliest year the program accepts
-    let since = NaiveDate::from_ymd_opt(kernel::MIN_YEAR, 1, 1).unwrap_or(NaiveDate::MIN);
-    let mut out: BTreeMap<ContractKey, (Amount, Amount, Amount)> = BTreeMap::new();
-    for m in ctx.read.movements(
-        &MovementQuery::new(EVENTS, *org)
-            .filter(
-                DimFilter::new()
-                    .dim(VatEventRecord::F.direction, &VatDirection::In)
-                    .is_in(
-                        VatEventRecord::F.event.name(),
-                        [VatEventKind::Shipment.code(), VatEventKind::Return.code()],
-                    ),
-            )
-            .through(MomentBound::end_of_day(end)),
-    )? {
+    out: &mut ExpectedByContract,
+) -> Result<()> {
+    // An increase of the price of a purchase is VAT received like the purchase itself: its adjustment
+    // is in the credit (пп. 192.1.2 ПКУ).
+    let supplies = [
+        VatEventKind::Shipment.code(),
+        VatEventKind::PriceIncrease.code(),
+        VatEventKind::Return.code(),
+    ];
+    let filter = DimFilter::new()
+        .dim(VatEventRecord::F.direction, &VatDirection::In)
+        .is_in(VatEventRecord::F.event.name(), supplies);
+    let query = MovementQuery::new(EVENTS, *org)
+        .filter(filter)
+        .through(MomentBound::end_of_day(end));
+    for m in ctx.read.movements(&query)? {
         if first_event::moved_by_opening(&m)? {
+            continue;
+        }
+        // A committent's supply to its commission agent: 644 is debited by the sales of the goods,
+        // whose entries `add_entries_by_role` reads.
+        if on_commission(&m)? {
             continue;
         }
         let e = VatEventRecord::from_movement(&m)?;
         let vat = e.vat_amount;
-        let vat = if m.sign < 0 { -vat } else { vat };
         // A return lowers the VAT received regardless of the sign it is written with.
-        let signed = match e.event {
-            VatEventKind::Return => -vat.abs(),
-            VatEventKind::Shipment
-            | VatEventKind::Payment
-            | VatEventKind::MinBase
-            | VatEventKind::Conditional
-            | VatEventKind::NotObject
-            | VatEventKind::NotObjectUse
-            | VatEventKind::PartialUse
-            | VatEventKind::ExemptUse
-            | VatEventKind::PriceIncrease
-            | VatEventKind::AssetLiquidation
-            | VatEventKind::PayableWriteOff
-            | VatEventKind::DocumentCredit
-            | VatEventKind::AgentHeld
-            | VatEventKind::AgentCredit => vat,
+        let signed = if e.event == VatEventKind::Return {
+            -vat.abs()
+        } else if m.sign < 0 {
+            -vat
+        } else {
+            vat
         };
         let key = ContractKey {
             counterparty: e.counterparty.map(|r| r.id()),
             contract: e.contract.map(|r| r.id()),
         };
-        out.entry(key).or_default().0 += signed;
+        out.entry(key).or_default().received += signed;
     }
+    Ok(())
+}
+
+fn add_registered(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    end: NaiveDate,
+    out: &mut ExpectedByContract,
+) -> Result<()> {
     let v = VatInvoiceRecord::F;
     for r in ctx.read.turnovers(
         REGISTER,
         org,
-        since,
+        // Reads every event of VAT, from the earliest date the program accepts.
+        DATA_START,
         end,
         &DimFilter::new().dim(v.direction, &InvoiceDirection::In),
         &[v.counterparty.name(), v.contract.name(), v.basis.name()],
@@ -501,29 +567,25 @@ fn expected_644(
             continue;
         }
         let vat = r.net_amount(v.vat.name())?;
-        out.entry(ContractKey::stored(
-            r.dim(v.counterparty.name()),
-            r.dim(v.contract.name()),
-        )?)
-        .or_default()
-        .1 += vat;
+        let key = ContractKey::stored(r.dim(v.counterparty.name()), r.dim(v.contract.name()))?;
+        out.entry(key).or_default().registered += vat;
     }
-    // The credit of a tax invoice of type 14 waits on the debit of 644 until it is registered (Дт
-    // 644 Кт 641 on the date of the invoice, Дт 641 Кт 644 on the registration).
-    if engine::vat::liability::reverse_charge_on_644() {
-        for (key, vat) in
-            crate::control::queries::ratios::awaiting_registration(&ctx.read, org, end)?
-        {
-            out.entry(key).or_default().0 += vat;
-        }
-    }
-    // Entries on 644 are counted by their roles (`engine::vat::role`). A balance that an opening
-    // balance enters or a technical transfer moves is taken as it is. VAT waiting on 644 that is
-    // booked by a document of a module without events of the first event is VAT received, since its
-    // documents have no `IN` events to count it by. A manual operation (Дт 644 Кт 631) counts only
-    // when its row names the role «ПДВ, що чекає».
-    let mut roles = engine::accounting::vat::role::RoleReader::new(&ctx.read)?;
-    let mut has_events: std::collections::HashMap<Id, bool> = Default::default();
+    Ok(())
+}
+
+/// Counts the entries on 644 by their roles (`module_sdk_ledger::vat::role`). A balance that an
+/// opening balance enters or a technical transfer moves is taken as it is. VAT waiting on 644 that
+/// is booked by a document of a module without events of the first event is VAT received, since its
+/// documents have no `IN` events to count it by. A manual operation (Дт 644 Кт 631) counts only
+/// when its row names the role «ПДВ, що чекає».
+fn add_entries_by_role(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    end: NaiveDate,
+    out: &mut ExpectedByContract,
+) -> Result<()> {
+    let mut roles = RoleReader::new(&ctx.read)?;
+    let mut has_events: BTreeMap<Id, bool> = BTreeMap::new();
     for e in ctx.read.gl_entries(&EntryQuery {
         org: Some(*org),
         to: Some(end),
@@ -538,25 +600,17 @@ fn expected_644(
             VatPostingRole::Pending if posting.source == RoleSource::Named => true,
             VatPostingRole::Pending if posting.source == RoleSource::Unnamed => {
                 if let Some((key, net)) = on_644(&e.entry)? {
-                    out.entry(key).or_default().2 += net;
+                    out.entry(key).or_default().without_role += net;
                 }
                 false
             }
             VatPostingRole::Pending => {
                 let events = match has_events.get(&e.recorder_id) {
-                    Some(v) => *v,
+                    Some(known) => *known,
                     None => {
-                        let v = ctx
-                            .read
-                            .recorder_movements(&e.recorder_id)?
-                            .iter()
-                            .any(|m| {
-                                m.register == EVENTS
-                                    && m.row.dim(VatEventRecord::F.direction.name())
-                                        == Some(VatDirection::In.code())
-                            });
-                        has_events.insert(e.recorder_id, v);
-                        v
+                        let found = has_purchase_events(ctx, &e.recorder_id)?;
+                        has_events.insert(e.recorder_id, found);
+                        found
                     }
                 };
                 !events
@@ -571,14 +625,32 @@ fn expected_644(
             | VatPostingRole::Refund
             | VatPostingRole::Offset => false,
         };
-        if !counted {
-            continue;
-        }
-        if let Some((key, net)) = on_644(&e.entry)? {
-            out.entry(key).or_default().0 += net;
+        if counted && let Some((key, net)) = on_644(&e.entry)? {
+            out.entry(key).or_default().received += net;
         }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Whether a document writes events of purchases.
+fn has_purchase_events(ctx: &CheckCtx<'_>, recorder: &Id) -> Result<bool> {
+    let direction = VatEventRecord::F.direction.name();
+    let movements = ctx.read.recorder_movements(recorder)?;
+    for m in &movements {
+        if m.register == EVENTS
+            && m.row.dim(direction) == Some(VatDirection::In.code())
+            && !on_commission(m)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an event is a committent's supply to us, its commission agent.
+fn on_commission(m: &StoredMovement) -> Result<bool> {
+    let attrs = m.attrs_as::<VatEventAttrs>()?;
+    Ok(attrs.on_commission == Some(true))
 }
 
 /// Per contract at the end of a day: the net (debit +) on 643 of the manual operation rows that
@@ -590,7 +662,7 @@ fn unnamed_on_643(
     end: NaiveDate,
 ) -> Result<BTreeMap<ContractKey, Amount>> {
     let account = &acc::TAX_LIABILITIES;
-    let mut roles = engine::accounting::vat::role::RoleReader::new(&ctx.read)?;
+    let mut roles = RoleReader::new(&ctx.read)?;
     let mut out: BTreeMap<ContractKey, Amount> = BTreeMap::new();
     for e in ctx.read.gl_entries(&EntryQuery {
         org: Some(*org),
@@ -618,7 +690,7 @@ fn unnamed_on_643(
 
 /// The contract of the 644 side of an entry and the entry's effect on the debit balance of 644;
 /// `None` if 644 is on both sides or on neither.
-fn on_644(g: &engine::gl::GlEntry) -> Result<Option<(ContractKey, Amount)>> {
+fn on_644(g: &module_sdk_ledger::gl::GlEntry) -> Result<Option<(ContractKey, Amount)>> {
     let (dr, cr) = (acc::TAX_CREDIT.covers(&g.dr), acc::TAX_CREDIT.covers(&g.cr));
     let (sub, net) = match (dr, cr) {
         (true, false) => (&g.dr_sub, g.amount),
@@ -674,11 +746,9 @@ impl Invariant for UnconfirmedCreditMatches644 {
     ) -> Result<()> {
         // The credit line 15 reduced by the accountant's statement (Дт 644 Кт 641) that no
         // registered adjustment has taken up yet (the calculator `vat.line15`).
-        let opens =
-            crate::vat_return::queries::declaration::line15::open_vat_by_month(&ctx.read, org)?;
+        let opens = open_vat_by_month(&ctx.read, org)?;
         for period in months(ctx, org, area)? {
-            let end = period.last_day();
-            let mut expected = expected_644(ctx, org, end)?;
+            let mut expected = expected_644(ctx, org, period.last_day())?;
             for (key, months) in &opens {
                 let open: Amount = months
                     .iter()
@@ -686,89 +756,114 @@ impl Invariant for UnconfirmedCreditMatches644 {
                     .map(|(_, a)| *a)
                     .sum();
                 if !open.is_zero() {
-                    expected.entry(*key).or_default().1 -= open;
+                    expected.entry(*key).or_default().registered -= open;
                 }
             }
-            let mut balances: BTreeMap<ContractKey, Amount> = BTreeMap::new();
-            for b in ctx.read.account_balance(
-                org,
-                &AccountQuery::new(acc::TAX_CREDIT.code()).by_subconto(2),
-                MomentBound::end_of_day(end),
-            )? {
-                *balances
-                    .entry(ContractKey::stored(
-                        b.sub[0].as_deref(),
-                        b.sub[1].as_deref(),
-                    )?)
-                    .or_default() += b.net();
-            }
+            let balances = balances_644(ctx, org, period.last_day())?;
             for key in balances.keys() {
                 expected.entry(*key).or_default();
             }
-            for (key, (received, registered, without_role)) in expected {
-                // saturate: a key with no balance of 643/644 in the books: zero, compared right below
-                let balance = balances.get(&key).copied().unwrap_or_default();
-                let want = received - registered;
-                if balance == want {
-                    continue;
-                }
-                let difference = balance - want;
-                let name = key_label(&ctx.read, key)?;
-                let mut text = format!(
-                    "ПДВ, {}: сальдо рахунку 644 за {name} — {}, а очікується {} (ПДВ отриманих товарів і послуг {} − податковий кредит за зареєстрованими вхідними ПН і РК без зменшеного рядком 15 {})",
-                    period.label_ua(),
-                    money(balance),
-                    money(want),
-                    money(received),
-                    money(registered),
-                );
-                let (cause, fix) = if without_role.is_zero() {
-                    (
-                        "ПДВ закупівель на 644 не відповідає податковому кредиту: вхідну ПН зареєстровано за іншим договором, ПДВ закупівлі відображено не на 644 або залишок 644 введено без документа",
-                        "Звірте вхідні податкові накладні з надходженнями за договором і проводки рахунку 644",
-                    )
-                } else {
-                    text.push_str(&format!(
-                        "; роль ПДВ не вказана в рядках ручних операцій на 644 на суму {}",
-                        money(without_role)
-                    ));
-                    (
-                        "Ручна операція провела суму на рахунок 644 без ролі ПДВ: програма не знає, чи це ПДВ отриманих товарів і послуг, що чекає на ПН постачальника",
-                        "Вкажіть у рядку ручної операції «Роль ПДВ» (для ПДВ отриманих товарів і послуг, що чекає на ПН, — «ПДВ, що чекає на 643, 644») або оформіть надходження документом",
-                    )
+            for (key, of_contract) in expected {
+                let balance = match balances.get(&key) {
+                    Some(balance) => *balance,
+                    None => Amount::ZERO,
                 };
-                out.push(
-                    Finding::new(text)
-                    .org(*org)
-                    .at(end)
-                    .key(json!({"counterparty": key.counterparty, "contract": key.contract, "month": end}))
-                    .magnitude(difference.abs().decimal())
-                    .details(json!({
-                        "key": {"counterparty": key.counterparty, "contract": key.contract},
-                        "balance644": balance,
-                        "received": received,
-                        "registered": registered,
-                        "expected644": want,
-                        "difference": difference,
-                        "withoutRole": without_role,
-                        "date": end,
-                    }))
-                    .cause(cause)
-                    .fix(fix)
-                    .link(Link::Report {
-                        code: "account_card".into(),
-                        params: std_params(
-                            org,
-                            period.first_day(),
-                            end,
-                            json!({"account": acc::TAX_CREDIT.code(), "sub1": key.counterparty, "sub2": key.contract}),
-                        ),
-                    }),
-                );
+                if balance != of_contract.balance() {
+                    out.push(finding_644(ctx, org, period, key, balance, &of_contract)?);
+                }
             }
         }
         Ok(())
     }
+}
+
+impl Expected644 {
+    fn balance(&self) -> Amount {
+        self.received - self.registered
+    }
+}
+
+fn balances_644(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    end: NaiveDate,
+) -> Result<BTreeMap<ContractKey, Amount>> {
+    let query = AccountQuery::new(acc::TAX_CREDIT.code()).by_subconto(2);
+    let mut balances: BTreeMap<ContractKey, Amount> = BTreeMap::new();
+    for b in ctx
+        .read
+        .account_balance(org, &query, MomentBound::end_of_day(end))?
+    {
+        let key = ContractKey::stored(b.sub[0].as_deref(), b.sub[1].as_deref())?;
+        *balances.entry(key).or_default() += b.net();
+    }
+    Ok(balances)
+}
+
+/// The finding of a contract whose balance of 644 is not the expected one.
+fn finding_644(
+    ctx: &CheckCtx<'_>,
+    org: &Id,
+    period: Period,
+    key: ContractKey,
+    balance: Amount,
+    expected: &Expected644,
+) -> Result<Finding> {
+    let end = period.last_day();
+    let want = expected.balance();
+    let difference = balance - want;
+    let (received, registered) = (expected.received, expected.registered);
+    let without_role = expected.without_role;
+    let name = key_label(&ctx.read, key)?;
+    let mut text = format!(
+        "ПДВ, {}: сальдо рахунку 644 за {name} — {}, а очікується {} (ПДВ отриманих товарів і послуг {} − податковий кредит за зареєстрованими вхідними ПН і РК без зменшеного рядком 15 {})",
+        period.label_ua(),
+        money(balance),
+        money(want),
+        money(received),
+        money(registered),
+    );
+    let (cause, fix) = if without_role.is_zero() {
+        (
+            "ПДВ закупівель на 644 не відповідає податковому кредиту: вхідну ПН зареєстровано за іншим договором, ПДВ закупівлі відображено не на 644 або залишок 644 введено без документа",
+            "Звірте вхідні податкові накладні з надходженнями за договором і проводки рахунку 644",
+        )
+    } else {
+        text.push_str(&format!(
+            "; роль ПДВ не вказана в рядках ручних операцій на 644 на суму {}",
+            money(without_role)
+        ));
+        (
+            "Ручна операція провела суму на рахунок 644 без ролі ПДВ: програма не знає, чи це ПДВ отриманих товарів і послуг, що чекає на ПН постачальника",
+            "Вкажіть у рядку ручної операції «Роль ПДВ» (для ПДВ отриманих товарів і послуг, що чекає на ПН, — «ПДВ, що чекає на 643, 644») або оформіть надходження документом",
+        )
+    };
+    let ContractKey {
+        counterparty,
+        contract,
+    } = key;
+    let card = json!({"account": acc::TAX_CREDIT.code(), "sub1": counterparty, "sub2": contract});
+    Ok(Finding::new(text)
+        .org(*org)
+        .at(end)
+        .key(json!({"counterparty": counterparty, "contract": contract, "month": end}))
+        .magnitude(difference.abs().decimal())
+        .details(json!({
+            "key": {"counterparty": counterparty, "contract": contract},
+            "balance644": balance,
+            "received": received,
+            "registered": registered,
+            "expected644": want,
+            "difference": difference,
+            "withoutRole": without_role,
+            "date": end,
+        }))
+        .cause(cause)
+        .fix(fix)
+        .link(Link::Report {
+            code: "account_card".into(),
+            params: std_params(org, period.first_day(), end, card),
+        }))
 }
 
 /// The rules the step «Контроль ПДВ» asks the registry for (`check_rules`), in the order of
@@ -781,9 +876,11 @@ pub const CLOSING_RULES: &[&str] = &[
     coverage::RETAIL_DAILY_INVOICE,
     special::MIN_BASE_RESPECTED,
     special::COMPENSATING_LIABILITIES,
+    by_hand::MANUAL_LIABILITIES_HAVE_INVOICE,
     special::SHARE_RECALCULATED,
     coverage::REVERSE_CHARGE_NONRESIDENT,
     state::PAID_FROM_SEA,
+    advance_supply::ADVANCE_SUPPLY_RECORDED,
     PENDING_LIABILITIES_643,
 ];
 
@@ -799,9 +896,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.rule(coverage::RETAIL_DAILY_INVOICE_RULE);
     m.rule(special::MIN_BASE_RESPECTED_RULE);
     m.rule(special::CompensatingLiabilities);
+    m.rule(by_hand::ManualLiabilitiesHaveInvoice);
     m.rule(special::ShareRecalculated);
     m.rule(coverage::REVERSE_CHARGE_NONRESIDENT_RULE);
     m.rule(state::PaidFromSea);
+    m.rule(advance_supply::AdvanceSupplyRecorded);
     m.rule(state::INPUT_WITHIN_FIRST_EVENT_RULE);
     m.rule(state::SEA_LIMIT_NONNEGATIVE_RULE);
     // The legal operations (a purchase from a seller that is not a VAT payer on the date, «Без
@@ -811,11 +910,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // order, keep the documents of the rule in the order of their registration (`meta.invariants`,
     // `legalPaths`).
     m.rule(state::NO_CREDIT_FROM_NON_PAYER_RULE)
-        .legal_path_of(engine::Cap::GoodsReceipt)
-        .legal_path_of(engine::Cap::AdvanceReport)
-        .legal_path_of(engine::Cap::AssetAcquisition)
-        .legal_path_of(engine::Cap::VatInput);
+        .legal_path_of(module_sdk_ledger::Cap::GoodsReceipt)
+        .legal_path_of(module_sdk_ledger::Cap::AdvanceReport)
+        .legal_path_of(module_sdk_ledger::Cap::AssetAcquisition)
+        .legal_path_of(module_sdk_ledger::Cap::VatInput);
     m.rule(credit_term::RULE);
-    // The VIN codes and IMEI of a tax invoice are those of its sale.
-    m.rule(unit_codes::InvoiceUnitCodesMatchSource);
 }

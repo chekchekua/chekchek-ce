@@ -27,7 +27,7 @@ impl Artifact for ApiMethod {
     const NAME: &'static str = "api.method";
     const ACCESS: crate::usecase::Access = crate::usecase::Access::Anonymous;
     const DESCRIPTION: &'static str =
-        "Повний опис методу: параметри, результат, помилки з підказками, пов'язані методи";
+        "Повний опис методу: параметри, результат, помилки, пов'язані методи";
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("name", "Назва методу"),
         ("exampleFrom", "Приклади з номера"),

@@ -195,7 +195,7 @@ impl<'a> ModuleBuilder<'a> {
                     // not know is read as `closing_input`, so a database's regulated fingerprint is
                     // the same with and without a module (a register of an over-ledger module is
                     // `protected`, that is, not read, either way: `extension_module::findings`,
-                    // `modules_seen::is_of_absent`).
+                    // `modules_seen::is_of_absent_extension`).
                     if def.class == crate::typed::DataClass::Analytic
                         && app.registering_module().is_some()
                     {
@@ -1230,6 +1230,7 @@ fn push_policy_option(
         group: at.group,
         group_label: at.group_label,
         profile_default: at.profile_default,
+        value_of_new: at.value_of_new,
         amounts: at.amounts,
     });
 }
@@ -1239,6 +1240,8 @@ fn push_policy_option(
 struct OptionAt {
     /// The typical value by the profile of a new organization.
     profile_default: Option<crate::platform::policy::ProfileDefault>,
+    /// The value the first policy of a new organization names.
+    value_of_new: Option<serde_json::Value>,
     class: OptionClass,
     setup: bool,
     group: Option<String>,
@@ -1252,6 +1255,7 @@ impl OptionAt {
     fn plain(class: OptionClass) -> Self {
         OptionAt {
             profile_default: None,
+            value_of_new: None,
             class,
             setup: false,
             group: None,
@@ -1319,6 +1323,7 @@ fn policy_typed(app: &mut AppBuilder, t: TypedSection) {
                 for (g, field) in entries {
                     let at = OptionAt {
                         profile_default: None,
+                        value_of_new: None,
                         class,
                         setup,
                         group: g.clone(),
@@ -1430,14 +1435,17 @@ fn policy_clause_in(
         order_text,
         applies,
         describe,
+        applied,
         setup,
         printed_in_appendix,
         profile_default,
+        value_of_new,
         amounts,
     } = option;
     let at = OptionAt {
         setup: at.setup || setup,
         profile_default: profile_default.or(at.profile_default),
+        value_of_new: value_of_new.or(at.value_of_new),
         amounts: amounts.or(at.amounts),
         ..at
     };
@@ -1480,6 +1488,7 @@ fn policy_clause_in(
             applies,
             tax_decision: at.class == OptionClass::TaxChoice,
             describe,
+            applied,
         };
         push_policy_option(app, section, label, field, Some(clause), at);
     }

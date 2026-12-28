@@ -1,4 +1,4 @@
-//! `catalog.get {type, id}` — one item.
+//! `catalog.get {id, type?}` — one item.
 
 use serde_json::Value;
 
@@ -8,7 +8,7 @@ use crate::usecase::Query;
 crate::input! {
     #[derive(Debug)]
     pub struct CatalogGetInput {
-        "type": ["required", "string"],
+        "type": "string",
         id: ["required", "uuid"],
     }
 }
@@ -35,17 +35,24 @@ impl Query for CatalogGet {
     }
 
     fn execute(&self, input: CatalogGetInput, ctx: &dyn crate::InteractiveReads) -> Result<Value> {
+        // The identifier alone names the card; a type, if given, must be the type of the card.
+        let Some(catalog_type) = &input.r#type else {
+            let item = ctx.catalog_item(&input.id)?;
+            return crate::actions::catalog_item_response(ctx, &item);
+        };
+
         // If the build lacks the module over the books that owns this type, the card is read as
         // stored.
-        if !crate::platform::api::interactive::absent_module_type(ctx, &input.r#type)? {
+        if !crate::platform::api::interactive::absent_module_type(ctx, catalog_type)? {
             crate::usecase::codes::check(
                 ctx.app(),
                 crate::usecase::codes::CodeKind::CatalogType,
                 "type",
-                &input.r#type,
+                catalog_type,
             )?;
         }
-        let item = ctx.catalog_item_of(&input.r#type, &input.id)?;
+
+        let item = ctx.catalog_item_of(catalog_type, &input.id)?;
         crate::actions::catalog_item_response(ctx, &item)
     }
 }

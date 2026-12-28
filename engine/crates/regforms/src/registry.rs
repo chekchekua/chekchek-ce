@@ -28,7 +28,8 @@ pub struct FormDecl {
 }
 
 /// The extension point for the forms of the DPS and Derzhstat (`Many`), declared by
-/// [`crate::RegformsModule`]: problems of a package are D10, a code given twice is D02.
+/// [`crate::RegformsModule`]: problems of a package and cells of its forms without a description
+/// are D10, a code given twice is D02.
 pub struct RegForms;
 
 // surface: the point RegForms: the extension point for the forms of the DPS and Derzhstat (`Many`),
@@ -56,7 +57,9 @@ impl Point for RegForms {
     fn verify(items: &[Contribution<FormDecl>], _view: &BuildView<'_>, out: &mut Findings) {
         for (i, c) in items.iter().enumerate() {
             let code = &c.item().package.code;
-            for p in c.item().package.problems() {
+            let package = &c.item().package;
+            let undescribed = crate::blank::undescribed_problems(package);
+            for p in package.problems().into_iter().chain(undescribed) {
                 out.add(
                     Check::D10,
                     c.module(),

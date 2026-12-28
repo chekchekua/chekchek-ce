@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/providers.dart';
-import 'package:oblik/features/print/print_actions.dart';
+import 'package:oblik/core/print/print_actions.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';

@@ -19,13 +19,16 @@
 //! to their currency, as the settlements report does.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use kernel::{Amount, CurAmount, Currency, Date, Decimal, Id, MomentBound};
 
+use super::opening_debts::{OpeningDates, OpeningDebts};
+use crate::acc;
 use crate::accounting::kinds::{Counterparty, Employee};
 use crate::ctx::ReadCtx;
 use crate::error::{Error, Result};
-use crate::gl::{AccBalanceRow, AccountQuery, EntryQuery};
+use crate::gl::{AccBalanceRow, AccountQuery, EntryQuery, GlEntry};
 use crate::typed::{Kind, Ref};
 
 /// Covers a debt `balance` with the latest positive increases first. `items` are
@@ -96,14 +99,40 @@ pub struct Debit {
     /// Amount in foreign currency of an entry on a currency account (`Some(0 USD)` for a
     /// revaluation or an exchange difference); `None` for a hryvnia entry.
     pub cur: Option<CurAmount>,
+    /// An opening debt nobody entered the dates of: it was there on `date` already
+    /// ([`super::opening_debts`]).
+    pub undated: bool,
 }
 
 /// A part of a balance with its age in days.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgedPart {
     pub since: Date,
+    /// The part is older than `since` says, by how much is unknown ([`Debit::undated`]).
+    pub undated: bool,
     pub days: i64,
     pub amount: Amount,
+}
+
+/// Whether the day of a debit is the day the debt arose. Of one day, an undated debt is the older.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Dated {
+    Unknown,
+    Entered,
+}
+
+/// The debits of one day are one item of the balance.
+type Day = (Date, Dated);
+
+impl Debit {
+    fn day(&self) -> Day {
+        let dated = if self.undated {
+            Dated::Unknown
+        } else {
+            Dated::Entered
+        };
+        (self.date, dated)
+    }
 }
 
 /// Splits a debit `balance` at `at` into parts by age: the balance is covered by the most
@@ -111,15 +140,16 @@ pub struct AgedPart {
 /// remainder not covered by any debit (data entered without entries) gets the date of the
 /// oldest debit, or `at` when there is none.
 pub fn age_balance(balance: Amount, debits: &[Debit], at: Date) -> Vec<AgedPart> {
-    let mut by_day: BTreeMap<Date, Amount> = BTreeMap::new();
+    let mut by_day: BTreeMap<Day, Amount> = BTreeMap::new();
     for d in debits.iter().filter(|d| d.date <= at) {
-        *by_day.entry(d.date).or_default() += d.amount;
+        *by_day.entry(d.day()).or_default() += d.amount;
     }
     let items = by_day.into_iter().map(|(d, a)| (d, a, d)).collect();
-    cover_latest(balance, items, at)
+    cover_latest(balance, items, (at, Dated::Entered))
         .into_iter()
-        .map(|(since, amount)| AgedPart {
+        .map(|((since, dated), amount)| AgedPart {
             since,
+            undated: dated == Dated::Unknown,
             days: (at - since).num_days(),
             amount,
         })
@@ -145,10 +175,10 @@ pub fn age_currency_balance(
         return Ok(age_balance(balance, debits, at));
     }
     let currency = cur_balance.currency();
-    let mut by_day: BTreeMap<Date, CurAmount> = BTreeMap::new();
+    let mut by_day: BTreeMap<Day, CurAmount> = BTreeMap::new();
     for d in debits.iter().filter(|d| d.date <= at) {
         if let Some(cur) = d.cur.filter(|c| c.currency() == currency) {
-            let day = by_day.entry(d.date).or_insert(CurAmount::zero(currency));
+            let day = by_day.entry(d.day()).or_insert(CurAmount::zero(currency));
             *day = day.checked_add(cur)?;
         }
     }
@@ -156,14 +186,18 @@ pub fn age_currency_balance(
         .into_iter()
         .map(|(d, a)| (d, a.amount(), d))
         .collect();
-    Ok(cover_latest_in_currency(balance, cur_balance, items, at)?
-        .into_iter()
-        .map(|(since, amount)| AgedPart {
-            since,
-            days: (at - since).num_days(),
-            amount,
-        })
-        .collect())
+    let fallback = (at, Dated::Entered);
+    Ok(
+        cover_latest_in_currency(balance, cur_balance, items, fallback)?
+            .into_iter()
+            .map(|((since, dated), amount)| AgedPart {
+                since,
+                undated: dated == Dated::Unknown,
+                days: (at - since).num_days(),
+                amount,
+            })
+            .collect(),
+    )
 }
 
 /// The debtor of a receivable: the first subconto of its account, typed by the kind of analytics
@@ -323,6 +357,31 @@ fn aged_key(
     Ok(out)
 }
 
+/// The documents «Введення залишків» of the entries read so far, by id; `None` for a document of
+/// another type on the account 00.
+#[derive(Default)]
+struct OpeningDocuments(BTreeMap<Id, Option<OpeningDebts>>);
+
+impl OpeningDocuments {
+    /// The dates of the debt that `entry` of the document `recorder` opened.
+    fn dates_of(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        recorder: &Id,
+        entry: &GlEntry,
+    ) -> Result<Option<OpeningDates>> {
+        let debts = match self.0.entry(*recorder) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let doc = ctx.document_opt(recorder)?;
+                let debts = doc.as_ref().map(OpeningDebts::of).transpose()?;
+                new.insert(debts.flatten())
+            }
+        };
+        Ok(debts.as_mut().map(|debts| debts.of_receivable(entry)))
+    }
+}
+
 /// Debit balances of the receivable accounts at the end of `at` with their aging.
 pub fn aged_receivables(
     ctx: &ReadCtx<'_>,
@@ -359,12 +418,22 @@ pub fn aged_receivables(
             continue;
         }
         let mut debits: BTreeMap<Key, Vec<Debit>> = BTreeMap::new();
+        let mut opening = OpeningDocuments::default();
         for e in ctx.gl_entries(&EntryQuery {
             org: Some(*org),
             to: Some(at),
             dr: Some(account.clone()),
             ..Default::default()
         })? {
+            // An opening debt is as old as its row says, not as the day of the balances.
+            let dates = match e.entry.cr.code() == acc::OPENING_BALANCES.code() {
+                true => opening.dates_of(ctx, &e.recorder_id, &e.entry)?,
+                false => None,
+            };
+            let (date, undated) = match &dates {
+                Some(dates) => (dates.arose(), dates.is_unknown()),
+                None => (e.moment.date, false),
+            };
             debits
                 .entry((
                     e.entry.dr.to_string(),
@@ -373,7 +442,8 @@ pub fn aged_receivables(
                 ))
                 .or_default()
                 .push(Debit {
-                    date: e.moment.date,
+                    date,
+                    undated,
                     amount: e.entry.amount,
                     // The amount in a foreign currency of the debit, when it has one.
                     cur: e.entry.dr_cur.filter(|c| c.currency().is_foreign()),
@@ -432,16 +502,19 @@ mod tests {
                 date: d("2026-01-10"),
                 amount: amount("1000"),
                 cur: None,
+                undated: false,
             },
             Debit {
                 date: d("2026-06-15"),
                 amount: amount("2000"),
                 cur: None,
+                undated: false,
             },
             Debit {
                 date: d("2026-11-20"),
                 amount: amount("500"),
                 cur: None,
+                undated: false,
             },
         ];
         // Paid 1 500 → balance 2 000 = 500 (Nov) + 1 500 (of June).
@@ -452,11 +525,13 @@ mod tests {
                 AgedPart {
                     since: d("2026-11-20"),
                     days: 41,
+                    undated: false,
                     amount: amount("500")
                 },
                 AgedPart {
                     since: d("2026-06-15"),
                     days: 199,
+                    undated: false,
                     amount: amount("1500")
                 },
             ]
@@ -470,16 +545,19 @@ mod tests {
                 date: d("2026-03-01"),
                 amount: amount("300"),
                 cur: None,
+                undated: false,
             },
             Debit {
                 date: d("2026-09-01"),
                 amount: amount("800"),
                 cur: None,
+                undated: false,
             },
             Debit {
                 date: d("2026-09-01"),
                 amount: amount("-800"),
                 cur: None,
+                undated: false,
             },
         ];
         let parts = age_balance(amount("500"), &debits, d("2026-12-31"));
@@ -497,6 +575,7 @@ mod tests {
             date: d(date),
             amount: amount(uah),
             cur: Some(CurAmount::new(amount(cur), Currency::USD)),
+            undated: false,
         };
         // Follows an accounting scenario: 2 000 USD on 10.03, revaluations on 31.03, 30.11 and
         // 31.12 and the exchange difference of 15.12 (0 USD), and 1 000 USD on 20.11; 500 USD is
@@ -517,11 +596,13 @@ mod tests {
                 AgedPart {
                     since: d("2026-11-20"),
                     days: 41,
+                    undated: false,
                     amount: amount("42500")
                 },
                 AgedPart {
                     since: d("2026-03-10"),
                     days: 296,
+                    undated: false,
                     amount: amount("63750")
                 },
             ]

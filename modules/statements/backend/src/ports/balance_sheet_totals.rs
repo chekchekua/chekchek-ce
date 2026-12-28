@@ -2,8 +2,8 @@
 //! the last day of a month, for the step `final_checks` of the core's closing.
 
 use chrono::NaiveDate;
-use engine::closing::{BalanceSheetTotals, BalanceTotals};
-use engine::prelude::*;
+use module_sdk_ledger::closing::{BalanceSheetTotals, BalanceTotals};
+use module_sdk_ledger::prelude::*;
 
 use crate::queries::totals::balance_sheet_totals;
 

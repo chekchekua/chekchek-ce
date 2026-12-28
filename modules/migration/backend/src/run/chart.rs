@@ -5,11 +5,11 @@
 //! folded into the parent leaf. A synthetic account (36), an unknown account and the auxiliary
 //! account 00 are errors, which the accountant resolves with a mapping or an exclusion.
 
-use engine::kinds::Tax;
-use engine::prelude::*;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
 
 use crate::report::MigrationNotice as N;
-use engine::typed::Kind;
+use module_sdk_ledger::typed::Kind;
 
 use super::Run;
 use crate::model::SubcontoKind;
@@ -18,9 +18,11 @@ use crate::report::Place;
 /// How an account of the file maps.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mapped {
-    /// Our leaf account and the rule (`user`, `same`, `parent`).
+    /// Our leaf account and the rule (`user`, `same`, `parent`, `analytics`).
     To(String, &'static str),
     Skip,
+    /// The analytics of the row does not say which of these accounts is ours.
+    Choose(Vec<String>),
     /// An error: its code and text (without the file / row prefix).
     Error(&'static str, String),
 }
@@ -28,7 +30,12 @@ pub enum Mapped {
 impl Run<'_> {
     /// Maps the file's account `code` to our account (rules 1–6).
     pub(super) fn map_account(&self, code: &str) -> Mapped {
-        if let Some(m) = self.req.accounts.iter().find(|m| m.from == code) {
+        if let Some(m) = self
+            .req
+            .accounts
+            .iter()
+            .find(|m| m.from == code && m.value.is_none())
+        {
             if m.skip {
                 return Mapped::Skip;
             }
@@ -49,7 +56,12 @@ impl Run<'_> {
             return Mapped::Error(
                 "synthetic_account",
                 format!(
-                    "рахунок {code} має субрахунки — сформуйте в BAS відомість із деталізацією «По субрахунках» або вкажіть відповідність рахунку"
+                    "рахунок {code} має субрахунки — сформуйте в BAS відомість із деталізацією «По субрахунках» або вкажіть відповідність рахунку{}",
+                    if super::simplified::is_united(code) {
+                        "; якщо облік вели за спрощеним планом рахунків (наказ Мінфіну № 186), увімкніть «Спрощений план рахунків»"
+                    } else {
+                        ""
+                    }
                 ),
             );
         }
@@ -81,7 +93,7 @@ impl Run<'_> {
         let code = crate::read::values::account_code(code)?;
         match self.map_account(&code) {
             Mapped::To(a, _) => Some(a),
-            Mapped::Skip | Mapped::Error(..) => None,
+            Mapped::Skip | Mapped::Choose(_) | Mapped::Error(..) => None,
         }
     }
 
@@ -99,8 +111,9 @@ impl Run<'_> {
             .req
             .accounts
             .iter()
-            .find(|m| m.from == from)
-            .and_then(|m| m.sub.tax.as_deref())
+            .filter(|m| m.from == from)
+            .filter(|m| m.value.is_none() || value.is_some_and(|v| m.is_for(v)))
+            .find_map(|m| m.sub.tax.as_deref())
         {
             return Some(crate::dict::TaxFound {
                 code: t.to_string(),
@@ -122,7 +135,7 @@ impl Run<'_> {
     /// `ref_tax` found; a malformed account on its card is an error, not a balance left on `to`.
     pub(super) fn tax_settlement(&self, tax: &Id, to: &str) -> Result<Option<Settlement>> {
         let item = self.tax_card(tax)?;
-        let card = engine::core_catalogs::tax_account(item)?;
+        let card = module_sdk_ledger::core_catalogs::tax_account(item)?;
         Ok(
             settlement_account(&self.chart, &card, to).map(|account| Settlement {
                 account: account.code.clone(),
@@ -233,7 +246,11 @@ pub(super) struct Settlement {
 /// Returns the tax's settlement account `card` to use instead of the mapped account `to`
 /// ([`Run::tax_settlement`]). It does so only if `card` is a different leaf of `chart` with the
 /// same subconto, so the values placed for `to` stay valid.
-fn settlement_account<'c>(chart: &'c engine::Chart, card: &str, to: &str) -> Option<&'c Account> {
+fn settlement_account<'c>(
+    chart: &'c module_sdk_ledger::Chart,
+    card: &str,
+    to: &str,
+) -> Option<&'c Account> {
     if card == to {
         return None;
     }
@@ -263,7 +280,8 @@ mod tests {
     /// no subconto «Податки») and a group stay where the mapping put them.
     #[test]
     fn a_tax_moves_to_the_account_of_its_settlements() {
-        let chart = engine::Chart::from_accounts(engine::accounts::chart_291());
+        let chart =
+            module_sdk_ledger::Chart::from_accounts(module_sdk_ledger::accounts::chart_291());
         let to = |card: &str, mapped: &str| {
             settlement_account(&chart, card, mapped).map(|a| a.code.as_str())
         };
@@ -276,11 +294,11 @@ mod tests {
         assert_eq!(to("999", "641"), None);
         // 641 with the second analytics «Місце торгівлі» of mod-retail: the levy folded
         // into it still moves to 642, ПДФО of 642 to it
-        let mut accounts = engine::accounts::chart_291();
+        let mut accounts = module_sdk_ledger::accounts::chart_291();
         for a in accounts.iter_mut().filter(|a| a.code == "641") {
             a.subconto.push("warehouse".to_string());
         }
-        let chart = engine::Chart::from_accounts(accounts);
+        let chart = module_sdk_ledger::Chart::from_accounts(accounts);
         let to = |card: &str, mapped: &str| {
             settlement_account(&chart, card, mapped).map(|a| a.code.as_str())
         };

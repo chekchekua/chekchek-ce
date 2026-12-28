@@ -17,6 +17,9 @@ use serde_json::{Map, Value, json};
 
 use super::livr::component;
 
+pub(crate) mod document_keys;
+use document_keys::DocumentKey;
+
 /// The reasons of the business error `NO_EXPLANATION` (`reason`): the codes of
 /// `NoExplanationReason` of the module of the explanations of Enterprise (`ee-explanations`, its
 /// tests compare them), which presents the explanations; the open build names them for the
@@ -204,7 +207,7 @@ fn not_logged_in_kinds() -> Vec<&'static str> {
 /// The `Document` envelope a method returns (`doc.get`, `doc.save`, form commands): the details of
 /// every type, `header` and `tables` by the type (`x-bodyRef`).
 fn document() -> Value {
-    json!({
+    let mut v = json!({
         "type": "object",
         "title": "Документ",
         "description": "Документ, як його повертає сервер: тіло — api.schema {ref: \"doc:<type>\"}; поруч із посиланням — його текст «<поле>$»",
@@ -212,7 +215,6 @@ fn document() -> Value {
         "properties": {
             "id": component("Id"),
             "type": {"type": "string", "description": "Код типу документа (meta.documentTypes)", (Ext::Ref.key()): {"kind": "DOCUMENT_TYPE"}},
-            "typeLabel": {"type": "string"},
             "org": component("Id"),
             "number": {"type": "string"},
             "date": component("Date"),
@@ -226,40 +228,13 @@ fn document() -> Value {
             "tables": {"type": "object", (Ext::BodyRef.key()): "doc:{type}",
                        "additionalProperties": {"type": "array", "items": {"type": "object", "patternProperties": document_companions()}}},
             "totals": {"type": ["object", "null"]},
-            "currency": {"type": "string", "readOnly": true,
-                         "description": "Іноземна валюта сум і підсумків документа; немає — гривня"},
-            "availableActions": {"type": "array", "items": {"type": "object",
-                "required": ["id", "enabled"],
-                "properties": {"id": {"type": "string"}, "enabled": {"type": "boolean"}, "reason": {"type": "string"}}}},
-            "fieldStates": {"type": "object"},
-            "analyticsDefaults": {"type": "object", "description": "Шлях типового значення «Аналітики» → {source: RULE | FIELD | COST_OBJECT, label}"},
-            // The numbers of the grid of the MATRIX tables by the table code.
-            "matrixInfo": {"type": "object"},
-            // The parts of the split rows by the table («Розподілити рядок»), as the server splits
-            // them.
-            "splitAmounts": {"type": "object"},
-            // The notices of the catalogues (`engine::notice`): the warnings of the document; what
-            // the links of the choice parameters cleared or filled (`doc.save` does not take it).
-            "warnings": {"type": "array", "items": component("FieldWarning")},
-            "choiceNotices": {"type": "array", "items": component("FieldWarning")},
-            "parties": doc_parties(),
-            // What the answers give besides (the known keys of the envelope a client sends back are
-            // the properties here, `Envelope`): the access of the references of the form, the state
-            // in the books, the data of a module beyond the fields (`extra`), what `doc.new` took
-            // of its base, the summary of a command «Заповнити» (`fill`), the authors; bare — the
-            // budgets of `api.module` and `api.method` (a command answers with the whole envelope).
-            "refAccess": {},
-            "businessState": {},
-            // The damaged stored values `doc.get` names (`crate::document::damage`).
-            "damaged": {},
-            "extra": {},
-            "basedOnTake": {},
-            "fill": {},
-            "createdBy": {},
-            "updatedBy": {},
         },
         "patternProperties": display_companions(),
-    })
+    });
+    for key in DocumentKey::ALL {
+        v["properties"][key.key()] = key.schema();
+    }
+    v
 }
 
 /// `parties` of the `Document` envelope: the filled parties of the document — the

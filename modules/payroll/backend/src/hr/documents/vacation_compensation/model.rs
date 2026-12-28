@@ -4,19 +4,19 @@
 //! vacation [`ReplacedKind`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::links::Executes;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Link, Ref};
-use kernel::{Days, FractionalDays};
+use module_sdk_ledger::kernel::{Days, FractionalDays};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Link, Ref};
 
 use super::VacationCompensation;
 use crate::hr::documents::common::{PersonFields, STATUS_PARAM};
 use crate::hr::documents::military_call_up::MilitaryCallUp;
 use crate::hr::model::choice::works_on;
 
-engine::typed_document!(VacationCompensation => header = VacationCompensationHeader);
+module_sdk_ledger::typed_document!(VacationCompensation => header = VacationCompensationHeader);
 
 /// Why the unused vacation is compensated without a dismissal (Закон «Про відпустки», ст. 24).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,7 +168,7 @@ pub struct VacationCompensationHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_bases_their_codes() {

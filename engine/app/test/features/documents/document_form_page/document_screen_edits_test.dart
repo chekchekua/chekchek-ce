@@ -106,12 +106,16 @@ JsonMap _recalc(JsonMap params) {
   };
 }
 
-FakeRpc _rpc({String status = 'DRAFT'}) {
+FakeRpc _rpc({String status = 'DRAFT', String? locked}) {
   final rpc = standardRpc()
     ..onValue('meta.documentTypes', [_meta, ...documentTypes.skip(1)])
     ..onValue('doc.get', {
       ...invoiceJson(status: status),
       'header': {...asJsonMap(invoiceJson()['header']), 'contract': null},
+      if (locked != null)
+        'fieldStates': {
+          '': {'readOnly': true, 'hint': locked},
+        },
     })
     ..on('doc.recalculate', _recalc);
   final lists = rpc.handlerOf('catalog.list')!;
@@ -132,9 +136,10 @@ FakeRpc _rpc({String status = 'DRAFT'}) {
 Future<(TestApp, DocumentFormHarness, FakeRpc)> _open(
   WidgetTester tester, {
   String status = 'DRAFT',
+  String? locked,
   bool panel = false,
 }) async {
-  final rpc = _rpc(status: status);
+  final rpc = _rpc(status: status, locked: locked);
   if (panel) testPanelText.clear();
   final app = await pumpApp(
     tester,
@@ -471,15 +476,32 @@ void main() {
     );
   });
 
-  testWidgets('a posted document is refused whole', (tester) async {
-    final (app, form, rpc) = await _open(tester, status: 'POSTED');
+  testWidgets('a posted document the user may change takes the changes and '
+      'is not posted again', (tester) async {
+    final (app, _, rpc) = await _open(tester, status: 'POSTED');
+    expect(_object(app).editable, isTrue);
+    final result = await _apply(
+      app,
+      _edits(app, [const ScreenEdit.set('contract', _contractAlpha)]),
+    );
+    expect(result.code, ScreenEditCode.applied);
+    expect(_object(app).unsaved, isTrue);
+    expect(rpc.count('doc.post') + rpc.count('doc.save'), 0);
+  });
+
+  testWidgets('a document of a closed period is refused whole, in the words '
+      'of the server', (tester) async {
+    const why = 'Період до 31.03.2026 закрито';
+    final (app, _, rpc) = await _open(tester, status: 'POSTED', locked: why);
+    expect(_object(app).editable, isFalse);
+    expect(_object(app).notEditable, endsWith(why));
     final before = _state(app);
     final result = await _apply(
       app,
       _edits(app, [const ScreenEdit.set('contract', _contractAlpha)]),
     );
     expect(result.code, ScreenEditCode.notEditable);
-    expect(result.message, startsWith('Документ проведено'));
+    expect(result.message, endsWith(why));
     expect(_state(app), before);
     expect(rpc.count('doc.recalculate'), 0);
   });
@@ -510,36 +532,125 @@ void main() {
     expect((await goods.marksOf(0, 'Кількість')).assisted, isFalse);
   });
 
-  testWidgets('unknown paths, a calculated field, a removed row, a value of '
-      'the wrong shape: every one refused and listed, nothing changes', (
+  testWidgets('a recalculation adds a row above: the mark goes with its row', (
     tester,
   ) async {
-    final (app, _, rpc) = await _open(tester);
+    final (app, form, rpc) = await _open(tester);
+    await _apply(
+      app,
+      _edits(app, [
+        ScreenEdit.addRow('goods', {
+          'item': itemTableId,
+          'qty': '3',
+          'price': '100.00',
+        }),
+      ]),
+    );
+    final goods = form.table('goods');
+    expect((await goods.marksOf(1, 'Кількість')).assisted, isTrue);
+
+    rpc.on('doc.recalculate', (p) {
+      final doc = asJsonMap(_recalc(p));
+      final rows = asJsonList(asJsonMap(doc['tables'])['goods']);
+      rows.insert(1, {...asJsonMap(rows.first), 'qty': '9.000'});
+      return doc;
+    });
+    await goods.typeInto(0, 'Кількість', '5');
+
+    expect(goods.rowData, hasLength(3));
+    expect((await goods.marksOf(1, 'Кількість')).assisted, isFalse);
+    expect((await goods.marksOf(2, 'Кількість')).assisted, isTrue);
+  });
+
+  testWidgets('a row removed: the rows below move up with their marks, the '
+      'server sums the rest, «Повернути» brings the row back', (tester) async {
+    final (app, form, rpc) = await _open(tester);
+    await _apply(
+      app,
+      _edits(app, [
+        ScreenEdit.addRow('goods', {
+          'item': itemTableId,
+          'qty': '1',
+          'price': '100.00',
+        }),
+      ]),
+    );
     final before = _state(app);
     final result = await _apply(
       app,
       _edits(app, [
-        const ScreenEdit.set('discount', '5'),
-        const ScreenEdit.set('goods[5].qty', '1'),
-        const ScreenEdit.set('goods[0].amount', '1.00'),
+        const ScreenEdit.set('goods[1].qty', '3'),
         ScreenEdit.removeRow('goods', 0),
-        const ScreenEdit.set('warehouse', {'id': warehouseId}),
       ]),
     );
-    expect(
-      [for (final r in result.refusals) r.code],
-      [
-        ScreenEditCode.unknownPath,
-        ScreenEditCode.unknownPath,
-        ScreenEditCode.readOnlyField,
-        ScreenEditCode.rowDeleteUnsupported,
-        ScreenEditCode.invalidValue,
-      ],
-    );
-    expect(result.code, ScreenEditCode.unknownPath);
+    expect(result.code, ScreenEditCode.applied, reason: '$result');
+    expect(result.applied, ['goods[0].qty', 'goods[0]']);
+    expect(result.message, 'Помічник заповнив 1 поле й прибрав 1 рядок');
+    // The server gets the paths of the rows as they are after the removal.
+    expect(rpc.lastParams('doc.recalculate')['changed'], ['goods[0].qty']);
+    final goods = form.table('goods');
+    expect(goods.rowCount, 1);
+    expect(goods.cell(0, 'Номенклатура').text, 'Стіл письмовий');
+    // 3 × 100 + 20 %
+    expect(_spaced(form.total('total')), '360,00');
+    for (final column in ['Номенклатура', 'Кількість', 'Ціна']) {
+      expect((await goods.marksOf(0, column)).assisted, isTrue, reason: column);
+    }
+    expect(rpc.count('doc.save'), 0);
+    await form.assistedUndoButton.tap();
+    await tester.pumpAndSettle();
     expect(_state(app), before);
-    expect(rpc.count('doc.recalculate'), 0);
+    expect(form.table('goods').rowCount, 2);
   });
+
+  testWidgets('a row removed while a cell of its table part is being typed: '
+      'the text would land in another row, so nothing changes', (tester) async {
+    final (app, form, _) = await _open(tester, panel: true);
+    final goods = form.table('goods');
+    await goods.select(0, 'Кількість');
+    await app.shell.keys.typeKeys('7');
+    expect(goods.isEditing, isTrue);
+    await _toPanel(app);
+    final before = _state(app);
+    final result = await _apply(
+      app,
+      _edits(app, [ScreenEdit.removeRow('goods', 0)]),
+    );
+    expect(result.code, ScreenEditCode.changed);
+    expect(_state(app), before);
+  });
+
+  testWidgets(
+    'unknown paths, a calculated field, a row that is not there, a '
+    'value of the wrong shape: every one refused and listed, nothing changes',
+    (tester) async {
+      final (app, _, rpc) = await _open(tester);
+      final before = _state(app);
+      final result = await _apply(
+        app,
+        _edits(app, [
+          const ScreenEdit.set('discount', '5'),
+          const ScreenEdit.set('goods[5].qty', '1'),
+          const ScreenEdit.set('goods[0].amount', '1.00'),
+          ScreenEdit.removeRow('goods', 5),
+          const ScreenEdit.set('warehouse', {'id': warehouseId}),
+        ]),
+      );
+      expect(
+        [for (final r in result.refusals) r.code],
+        [
+          ScreenEditCode.unknownPath,
+          ScreenEditCode.unknownPath,
+          ScreenEditCode.readOnlyField,
+          ScreenEditCode.unknownPath,
+          ScreenEditCode.invalidValue,
+        ],
+      );
+      expect(result.code, ScreenEditCode.unknownPath);
+      expect(_state(app), before);
+      expect(rpc.count('doc.recalculate'), 0);
+    },
+  );
 
   testWidgets('changes for another document or with the JSON of a service', (
     tester,

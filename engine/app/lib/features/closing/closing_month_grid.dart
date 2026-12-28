@@ -21,18 +21,24 @@ const shortMonthNames = [
   'Гру',
 ];
 
-IconData monthStatusIcon(ClosingMonthStatus s) => switch (s) {
+IconData monthStatusIcon(ClosingMonth month) => switch (month.status) {
   ClosingMonthStatus.open => Icons.lock_open_outlined,
   ClosingMonthStatus.closed => Icons.lock_outline,
-  ClosingMonthStatus.needsReclose => Icons.sync_problem_outlined,
+  ClosingMonthStatus.needsReclose =>
+    month.checking
+        ? Icons.sync
+        : month.left
+        ? Icons.lock_outline
+        : Icons.sync_problem_outlined,
   ClosingMonthStatus.beforeStart => Icons.history_toggle_off,
 };
 
-StatusTone monthStatusTone(ClosingMonthStatus s) => switch (s) {
+StatusTone monthStatusTone(ClosingMonth month) => switch (month.status) {
   ClosingMonthStatus.open ||
   ClosingMonthStatus.beforeStart => StatusTone.neutral,
   ClosingMonthStatus.closed => StatusTone.success,
-  ClosingMonthStatus.needsReclose => StatusTone.warning,
+  ClosingMonthStatus.needsReclose =>
+    month.needsReclose ? StatusTone.warning : StatusTone.neutral,
 };
 
 /// Twelve month tiles of a year with their closing status. The parent owns
@@ -121,9 +127,10 @@ class _MonthTile extends StatelessWidget {
       return counted(counts.errors, 'помилка', 'помилки', 'помилок');
     }
     // What changed, or why the program left the month.
-    final note = month.note?.short;
+    // the status itself says that the program checks the month or left it
+    final note = month.checking || month.left ? null : month.note?.short;
     if (note != null && note.isNotEmpty) return note;
-    if (month.status == ClosingMonthStatus.needsReclose) {
+    if (month.needsReclose) {
       return 'Є зміни після закриття';
     }
     final lock = month.lockDate;
@@ -146,7 +153,7 @@ class _MonthTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final tone = monthStatusTone(month.status);
+    final tone = monthStatusTone(month);
     final color = scheme.toneColor(tone);
     final errors = month.hasErrors;
     // An open month is a plain tile; the others take their tone.
@@ -156,7 +163,7 @@ class _MonthTile extends StatelessWidget {
     final name = Period.monthNames[month.period.month - 1];
     final noteText = month.note?.text ?? '';
     final tooltip =
-        '${month.period.label}: ${month.status.label}'
+        '${month.period.label}: ${month.statusLabel}'
         '${_detail.isEmpty ? '' : ' · $_detail'}'
         '${noteText.isEmpty ? '' : '\n$noteText'}';
     final border = selected
@@ -174,7 +181,7 @@ class _MonthTile extends StatelessWidget {
                 style: const TextStyle(fontSize: DsFontSize.caption),
               ),
               Icon(
-                errors ? Icons.error_outline : monthStatusIcon(month.status),
+                errors ? Icons.error_outline : monthStatusIcon(month),
                 size: DsStatus.icon,
                 color: errors ? scheme.toneColor(StatusTone.error) : color,
               ),
@@ -195,8 +202,8 @@ class _MonthTile extends StatelessWidget {
               // 1100–1280 px.
               StatusBadge(
                 tone: tone,
-                icon: monthStatusIcon(month.status),
-                label: month.status.label,
+                icon: monthStatusIcon(month),
+                label: month.tileLabel,
                 maxLines: 2,
               ),
               Text(

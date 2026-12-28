@@ -3,12 +3,12 @@
 //! leave, the dismissal, and the wages paid in the next month with ПДФО and ВЗ (left due for the
 //! cash module, `TaxDue`). The timeline is in `mod-demo/src/templates/trade.rs`.
 
-use engine::acc;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TypedRow};
-use kernel::{Days, Percent, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kernel::{Days, Percent, Rounding};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TypedRow};
 
 use super::{in_story_year, opening_cr, push_opening, stored, tax};
 use crate::hr::documents::dismissal::Dismissal;
@@ -22,7 +22,7 @@ use crate::payroll::documents::payroll_history::{
 use crate::payroll::documents::salary_payment::{PaymentLine, SalaryPayment, SalaryPaymentTables};
 use crate::payroll::documents::sick_leave::{SickCause, SickLeave, SickLeaveHeader};
 use crate::payroll::model::catalogs::accrual_kind::{AccrualKindItem, SickPercent, kind_codes};
-use engine::people::EmployeeData;
+use module_sdk_ledger::people::EmployeeData;
 
 const BOTH: [&str; 2] = ["demo_trade", "demo_trade_retail"];
 
@@ -32,6 +32,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
             m.demo(DemoPart { template, ..part });
         }
     };
+
     // The Month parts handle the later years themselves: `once` for the events of the story, the
     // routine every month.
     let routine = |m: &mut ModuleBuilder<'_>, part: DemoPart| {
@@ -171,7 +172,7 @@ fn vacation_opening(demo: &mut Demo<'_, '_>) -> Result<()> {
         let employee = employee(demo, role)?;
         let card = demo
             .ctx
-            .catalog_item_of(engine::people::EMPLOYEE, &employee)?;
+            .catalog_item_of(module_sdk_ledger::people::EMPLOYEE, &employee)?;
         let Some(hired) = card.data.read(EmployeeData::F.hire_date)? else {
             continue;
         };
@@ -198,7 +199,7 @@ fn history(demo: &mut Demo<'_, '_>) -> Result<()> {
         // February).
         let hired = demo
             .ctx
-            .catalog_item_of(engine::people::EMPLOYEE, &s.employee)?
+            .catalog_item_of(module_sdk_ledger::people::EMPLOYEE, &s.employee)?
             .data
             .read(EmployeeData::F.hire_date)?
             .map(Period::of);
@@ -281,9 +282,7 @@ fn pay_wages(
     let payments = SalaryPaymentTables::F.payments.name();
     let mut rows: Vec<Value> = Vec::new();
     let all = pay["tables"][payments].as_array().cloned();
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    for r in all.unwrap_or_default() {
+    for r in all.into_iter().flatten() {
         let employee = match r.as_object() {
             Some(row) => row.read(PaymentLine::F.employee)?,
             None => None,
@@ -460,6 +459,7 @@ fn wages(demo: &mut Demo<'_, '_>) -> Result<()> {
         // The ЄСВ of the month with its wages (абз. 2 ч. 8 ст. 9 Закону № 2464-VI).
         super::owe_esv(demo, d5, bank, None, Amount::ZERO)?;
     }
+
     Ok(())
 }
 
@@ -528,11 +528,9 @@ fn sick_leave(demo: &mut Demo<'_, '_>) -> Result<()> {
         Value::Object(header),
         Value::Object(Row::new()),
     )?)?;
-    // saturate: demo data: the generator of a fictional company fills in what its own data leave
-    // empty
-    let amount = sick.header.read(f.pfu_amount)?.unwrap_or(Amount::ZERO);
+    let amount = sick.header.read_or_default(f.pfu_amount)?;
     if amount.is_positive() {
-        demo.leave(&engine::demo::PfuClaim { date, amount })?;
+        demo.leave(&module_sdk_ledger::demo::PfuClaim { date, amount })?;
     }
     Ok(())
 }

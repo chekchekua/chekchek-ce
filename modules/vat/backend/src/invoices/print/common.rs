@@ -3,11 +3,12 @@
 //! ЄРПН state, the person who drew up the document with their position, the contract, and the buyer
 //! as kept in the books when the form shows a conditional buyer.
 
-use engine::prelude::*;
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
 use serde_json::Value;
 
 use crate::invoices::registers::erpn::{self, ErpnStatus, Submitted};
+use crate::model::reasons::{IPN_DIPLOMATIC, without_tax_number};
 
 /// Shared blocks of the VAT forms (`#import "/vat.typ": *`).
 pub const VAT_TYP: &str = include_str!("../../../templates/vat.typ");
@@ -53,7 +54,7 @@ pub fn composer(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Value> {
 pub fn contract_text(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
     // Reads the contract of a tax invoice or an adjustment (the field has the same name in both
     // headers).
-    let Some(id) = engine::typed::TypedRow::read(
+    let Some(id) = module_sdk_ledger::typed::TypedRow::read(
         &doc.header,
         crate::invoices::documents::tax_invoice::TaxInvoiceHeader::F.contract,
     )?
@@ -64,7 +65,7 @@ pub fn contract_text(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
         return Ok(String::new());
     };
     // By its number and date (`engine::core_catalogs::contract_caption`).
-    engine::core_catalogs::contract_caption_of(&item)
+    module_sdk_ledger::core_catalogs::contract_caption_of(&item)
 }
 
 /// The counterparty as kept in the books («Товариство «Б», код за ЄДРПОУ 41111111»), printed
@@ -80,7 +81,8 @@ pub fn party_in_books(
         return Ok(String::new());
     };
     let p = ctx.party(&id, date)?;
-    if !p.ipn.is_empty() && p.ipn == blank_ipn {
+    // The own ІПН on the blank names the party itself, also when the card has another one now.
+    if !blank_ipn.is_empty() && !without_tax_number(blank_ipn) && blank_ipn != IPN_DIPLOMATIC {
         return Ok(String::new());
     }
     let mut out = p.full_name.clone();

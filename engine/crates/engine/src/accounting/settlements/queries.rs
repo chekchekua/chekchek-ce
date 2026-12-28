@@ -17,8 +17,9 @@ use crate::document::posting::PostingCtx;
 use crate::error::Result;
 use crate::fields::Fields;
 use crate::gl::{AccBalanceRow, AccountQuery, GlEntry, StoredGlEntry};
+use crate::platform::ledger::calc::DimKey;
 use crate::posting::PostingReads;
-use crate::registers::DimFilter;
+use crate::registers::{DimFilter, Exclude};
 
 /// Filter of the register `settlements` for a contract of a counterparty and a side.
 pub fn filter(counterparty: impl ToString, contract: impl ToString, side: Side) -> DimFilter {
@@ -42,6 +43,82 @@ pub fn key(
         .eq(f.side.name(), side.code())
 }
 
+/// One key of the register `settlements`: a contract of a counterparty and the side of settlements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SettlementKey {
+    pub counterparty: Ref<Counterparty>,
+    pub contract: Ref<Contract>,
+    pub side: Side,
+}
+
+impl SettlementKey {
+    /// Parses the key of a dirty settlements entry. A key of another register or an incomplete key
+    /// gives `None`; a counterparty or contract that is not an id means a damaged database and
+    /// returns an error that names it.
+    pub(crate) fn of(key: &DimKey) -> Result<Option<SettlementKey>> {
+        if key.register != SettlementRecord::CODE {
+            return Ok(None);
+        }
+        let (Some(counterparty), Some(contract), Some(side)) = (
+            crate::stored_id(key.dim(0), "вимір «Контрагент» регістра")?,
+            crate::stored_id(key.dim(1), "вимір «Договір» регістра")?,
+            key.dim(2).and_then(Side::parse),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(SettlementKey {
+            counterparty: Ref::new(counterparty),
+            contract: Ref::new(contract),
+            side,
+        }))
+    }
+
+    /// [`filter`] of the key.
+    pub(crate) fn filter(self) -> DimFilter {
+        filter(self.counterparty, self.contract, self.side)
+    }
+
+    /// [`key`]: the key as a bounded read.
+    pub(crate) fn reg_key(self) -> crate::registers::RegKey {
+        key(self.counterparty, self.contract, self.side)
+    }
+
+    /// The contract as the entries on its settlement accounts keep it.
+    pub(crate) fn subs(self) -> ContractSubs {
+        ContractSubs {
+            counterparty: self.counterparty.to_string(),
+            contract: self.contract.to_string(),
+        }
+    }
+}
+
+/// The settlements of a buyer under a contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuyerDeal {
+    pub counterparty: Ref<Counterparty>,
+    pub contract: Ref<Contract>,
+}
+
+/// The first two subconto of a settlement account: the counterparty and the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContractSubs {
+    counterparty: String,
+    contract: String,
+}
+
+impl ContractSubs {
+    /// Whether the side of an entry with `subs` names the contract.
+    fn are_in(&self, subs: &[Option<String>; 3]) -> bool {
+        subs[0].as_deref() == Some(self.counterparty.as_str())
+            && subs[1].as_deref() == Some(self.contract.as_str())
+    }
+
+    /// The subconto of an entry on the contract.
+    pub(crate) fn values(&self) -> [&str; 2] {
+        [&self.counterparty, &self.contract]
+    }
+}
+
 /// The register balance that the document being posted settles ([`document_balance`]).
 pub fn balance(
     ctx: &PostingCtx<'_>,
@@ -49,119 +126,80 @@ pub fn balance(
     contract: Ref<Contract>,
     side: Side,
 ) -> Result<Balance> {
-    document_balance(ctx, ctx.doc(), counterparty, contract, side)
+    let key = SettlementKey {
+        counterparty,
+        contract,
+        side,
+    };
+    document_balance(ctx, ctx.doc(), key)
 }
 
 /// The register balance that `doc` settles just before it, without its own movements, with the
 /// parts of it on the debt and the advance accounts in the ledger ([`with_ledger`]): the balance of
-/// the contract, or, for a buyer's document with an invoice for payment, the balance of that
-/// invoice (`super::invoice`; the rest of the contract stays). The form of a document and its
-/// posting read it here through bounded reads.
+/// the contract, or, for a document with an invoice for payment, the balance of that invoice
+/// (`super::invoice`; the rest of the contract stays). The form of a document and its posting read
+/// it here through bounded reads.
 pub fn document_balance(
     reads: &dyn crate::posting::BoundedReads,
     doc: &crate::document::Document,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
-    side: Side,
+    key: SettlementKey,
 ) -> Result<Balance> {
     let before = MomentBound::Before(doc.moment());
-    let deal = match side {
-        Side::Customer => super::invoice::invoice_key(reads, doc, counterparty)?,
-        Side::Supplier => super::invoice::DealKey::Contract,
-    };
-    if deal == super::invoice::DealKey::Contract {
-        let own = crate::registers::Exclude::recorder(doc.id);
-        return balance_at(
-            reads,
-            &doc.org,
-            doc.date,
-            before,
-            &own,
-            counterparty,
-            contract,
-            side,
-        );
+    match super::invoice::settled_deal(reads, doc, key, before)? {
+        Some((deal, balances)) => {
+            let credit = super::invoice::credited_to(reads, doc, key.side, key.counterparty)?;
+            balances.settled_crediting(deal, credit, |whole| {
+                with_ledger(reads, &doc.org, doc.date, key, whole, before)
+            })
+        }
+        None => {
+            let own = Exclude::recorder(doc.id);
+            balance_at(reads, &doc.org, doc.date, before, &own, key)
+        }
     }
-    let keyed = super::invoice::KeyedBalances::read(
-        reads,
-        &doc.org,
-        (counterparty, contract, side),
-        before,
-        Some(crate::typed::AnyDocRef(doc.id)),
-    )?;
-    keyed.settled(deal, |whole| {
-        with_ledger(
-            reads,
-            &doc.org,
-            doc.date,
-            side,
-            counterparty,
-            contract,
-            whole,
-            before,
-        )
-    })
 }
 
 /// Like [`balance`], for an organization at a bound (`date` picks the policy of the accounts), with
 /// the register read without the movements of `exclude` (the document itself). Both reads are
 /// bounded, for a document form before posting: one register key's balance (the counterparty is its
 /// first dimension) and the contract's ledger by its key.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the key of the settlements and the moment of one reading, as in `with_ledger`"
-)]
 pub fn balance_at(
     ctx: &dyn crate::posting::BoundedReads,
     org: &Id,
     date: kernel::Date,
     at: MomentBound,
-    exclude: &crate::registers::Exclude,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
-    side: Side,
+    exclude: &Exclude,
+    key: SettlementKey,
 ) -> Result<Balance> {
-    let row = ctx.key_balance_total_excluding(
-        super::REGISTER,
-        org,
-        at,
-        &key(counterparty, contract, side),
-        exclude,
-    )?;
+    let row = ctx.key_balance_total_excluding(super::REGISTER, org, at, &key.reg_key(), exclude)?;
     let f = SettlementRecord::F;
-    let currency = fx::contract_currency_strict(ctx, contract)?;
+    let currency = fx::contract_currency_strict(ctx, key.contract)?;
     let register = Balance::of_register(
         row.amount(f.amount.name())?,
         CurAmount::new(row.amount(f.cur_amount.name())?, currency),
     )
     .with_vat(row.amount(f.vat_amount.name())?);
-    with_ledger(ctx, org, date, side, counterparty, contract, register, at)
+    with_ledger(ctx, org, date, key, register, at)
 }
 
 /// Returns `register` (the register balance of a contract at `at`) with its parts on the debt and
 /// advance accounts of the contract in the ledger at `at` ([`LedgerParts`]: an overpayment entered
 /// on the debt account stays there and is settled by its turnover). The accounts are those of the
 /// policy on `date`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the separate inputs of one step; grouping them is a separate refactor"
-)]
 pub fn with_ledger(
     ctx: &dyn crate::posting::BoundedReads,
     org: &Id,
     date: kernel::Date,
-    side: Side,
-    counterparty: Ref<Counterparty>,
-    contract: Ref<Contract>,
+    key: SettlementKey,
     register: Balance,
     at: MomentBound,
 ) -> Result<Balance> {
     let currency = register.currency();
     // Both debt accounts, 361 / 362 (631 / 632), are measured whatever the party: a debt posted
     // earlier to the other sub-account still counts.
-    let party = super::accounts::foreign_accounts(ctx, &counterparty.id())?;
-    let accounts = SideAccounts::resolve(ctx, org, date, side, party)?;
-    let p = Position::at(ctx, org, &accounts, side, counterparty, contract, at)?;
+    let party = super::accounts::foreign_accounts(ctx, &key.counterparty.id())?;
+    let accounts = SideAccounts::resolve(ctx, org, date, key.side, party)?;
+    let p = Position::at(ctx, org, &accounts, key, at)?;
     let ledger = if currency.is_foreign() {
         LedgerParts {
             debt_uah: p.debt_uah,
@@ -268,17 +306,15 @@ impl Position {
         ctx: &dyn crate::posting::BoundedReads,
         org: &Id,
         accounts: &SideAccounts,
-        side: Side,
-        counterparty: Ref<Counterparty>,
-        contract: Ref<Contract>,
+        key: SettlementKey,
         at: MomentBound,
     ) -> Result<Position> {
-        let currency = fx::contract_currency_strict(ctx, contract)?;
+        let currency = fx::contract_currency_strict(ctx, key.contract)?;
         // Every query of `at_by` names the counterparty as the first subconto, so each one is a
         // read by key.
-        Position::at_by(accounts, side, counterparty, contract, currency, |q| {
-            let key = crate::SubcontoKey::new(&q.account, counterparty).sub2(contract);
-            ctx.account_balance_of(org, &key, q.by_currency, at)
+        Position::at_by(accounts, key, currency, |q| {
+            let subs = crate::SubcontoKey::new(&q.account, key.counterparty).sub2(key.contract);
+            ctx.account_balance_of(org, &subs, q.by_currency, at)
         })
     }
 
@@ -290,12 +326,15 @@ impl Position {
     /// contract has no currency amount (`debt_cur` 0: its callers read the hryvnias).
     pub(crate) fn at_by(
         accounts: &SideAccounts,
-        side: Side,
-        counterparty: Ref<Counterparty>,
-        contract: Ref<Contract>,
+        key: SettlementKey,
         currency: Currency,
         balance: impl Fn(&AccountQuery) -> Result<Vec<AccBalanceRow>>,
     ) -> Result<Position> {
+        let SettlementKey {
+            counterparty,
+            contract,
+            side,
+        } = key;
         let foreign = currency.is_foreign();
         let mut p = Position::zero(currency);
         for (accs, part) in [
@@ -333,7 +372,7 @@ impl Position {
         skip_source: &str,
         accounts: &SideAccounts,
         side: Side,
-        (counterparty, contract): (&str, &str),
+        contract: &ContractSubs,
         currency: Currency,
     ) -> Result<Position> {
         Position::of_gl(
@@ -343,7 +382,7 @@ impl Position {
                 .map(|e| &e.entry),
             accounts,
             side,
-            (counterparty, contract),
+            contract,
             currency,
         )
     }
@@ -355,7 +394,7 @@ impl Position {
         entries: impl IntoIterator<Item = &'e GlEntry>,
         accounts: &SideAccounts,
         side: Side,
-        (counterparty, contract): (&str, &str),
+        contract: &ContractSubs,
         currency: Currency,
     ) -> Result<Position> {
         let mut p = Position::zero(currency);
@@ -364,7 +403,7 @@ impl Position {
                 (EntrySide::Debit, &e.dr, &e.dr_sub, e.dr_cur),
                 (EntrySide::Credit, &e.cr, &e.cr_sub, e.cr_cur),
             ] {
-                if !accounts.is_key(account, subs, counterparty, contract) {
+                if !accounts.is_key(account, subs, contract) {
                     continue;
                 }
                 let part = if accounts.debt_accounts.contains(account.as_str()) {
@@ -391,18 +430,15 @@ impl SideAccounts {
         &self,
         account: &str,
         subs: &[Option<String>; 3],
-        counterparty: &str,
-        contract: &str,
+        contract: &ContractSubs,
     ) -> bool {
         (self.debt_accounts.contains(account) || self.advance_accounts.contains(account))
-            && subs[0].as_deref() == Some(counterparty)
-            && subs[1].as_deref() == Some(contract)
+            && contract.are_in(subs)
     }
 
     /// Whether an entry touches a settlement account of the contract.
-    pub(crate) fn touches(&self, e: &GlEntry, counterparty: &str, contract: &str) -> bool {
-        self.is_key(&e.dr, &e.dr_sub, counterparty, contract)
-            || self.is_key(&e.cr, &e.cr_sub, counterparty, contract)
+    pub(crate) fn touches(&self, e: &GlEntry, contract: &ContractSubs) -> bool {
+        self.is_key(&e.dr, &e.dr_sub, contract) || self.is_key(&e.cr, &e.cr_sub, contract)
     }
 }
 

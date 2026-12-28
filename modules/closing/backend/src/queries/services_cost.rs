@@ -1,25 +1,29 @@
 //! What the step `closing.services_cost` and the document «Інвентаризація незавершених послуг»
 //! read: the costs on 23, the revenue on 70x and the counts of work in progress, by cost object
 //! ([`CostObjectKey`]: the cost object of the side, else the item, else the pool). Every read is a
-//! turnover or a balance grouped by side (the slots, the cost object, the set); the entries are
-//! never read one by one.
+//! turnover or a balance grouped by side (the slots, the cost object, the set).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::core_catalogs::ContractData;
-use engine::gl::{SideBalanceRow, SideRead};
-use engine::kinds::Contract;
-use engine::ports::{CostObjectKey, KeyRef, WipCount, cost_object_key, revenue_object_key};
-use engine::prelude::*;
-use engine::typed::{AnyItemRef, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::prices;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::gl::{CarriedSide, SideBalanceRow, SideRead};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::ports::{
+    CostObjectKey, KeyRef, WipCount, cost_object_key, revenue_object_key,
+};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyItemRef, Kind};
 
+use crate::domain::earned_revenue::Corrections;
 use crate::domain::services_cost::{ContractTerms, Counted};
+use crate::domain::services_cost_former::Turnovers;
 
 /// The first day the turnovers «from the start» are read from (any date before the accounting).
-fn beginning() -> NaiveDate {
-    match NaiveDate::from_ymd_opt(kernel::MIN_YEAR, 1, 1) {
+pub(crate) fn beginning() -> NaiveDate {
+    match NaiveDate::from_ymd_opt(module_sdk_ledger::kernel::MIN_YEAR, 1, 1) {
         Some(d) => d,
         None => NaiveDate::MIN,
     }
@@ -28,7 +32,7 @@ fn beginning() -> NaiveDate {
 /// The balance rows of 23 at `at` by side (the slots, the cost object, the set), by object; rows
 /// with a zero net are left out.
 pub fn balances(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     at: MomentBound,
 ) -> Result<BTreeMap<CostObjectKey, Vec<SideBalanceRow>>> {
@@ -56,16 +60,26 @@ fn side_of(row: &CorrDetailRow) -> SideRead<'_> {
 }
 
 /// The movements of 23 of an object from the start up to the end of the month being closed.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObjectMovements {
-    /// The debit turnover (the costs; a transfer within 23 is not a cost).
-    pub costs: Amount,
-    /// The credit turnover against 903 (the cost of the services written off).
-    pub written: Amount,
+    /// The costs by month: the debit less the credit against other accounts than 90 (a transfer
+    /// between two objects moves the costs).
+    pub costs: BTreeMap<NaiveDate, Amount>,
+    /// The credit against 90 by month (the cost of the services written off).
+    pub written: BTreeMap<NaiveDate, Amount>,
+    /// The same credit by row of 23: the weights of a storno.
+    pub written_rows: BTreeMap<CarriedSide, Amount>,
     /// The first day of the last month with a movement of the object.
     pub last_month: Option<NaiveDate>,
     /// The output of the object as a product (Кт 23 Дт 25, 26): the object is a product.
     pub product_output: Amount,
+    /// The turnovers as the rule before the cost objects counted them.
+    pub former: Turnovers,
+}
+
+/// The sum of the amounts by month up to `to`.
+pub fn up_to(by_month: &BTreeMap<NaiveDate, Amount>, to: NaiveDate) -> Amount {
+    by_month.range(..=to).map(|(_, a)| *a).sum()
 }
 
 /// The movements of 23 from the start to `to`: by object, and the output of products from 23 (Кт 23
@@ -86,28 +100,80 @@ pub fn movements(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Move
         .periodicity(Periodicity::Month);
     let mut out = Movements23::default();
     for row in ctx.corr_turnovers_by_subconto(org, &q)? {
-        if row.corr.starts_with(acc::PRODUCTION.code()) {
-            continue;
-        }
-        if row.corr.starts_with(acc::SEMI_FINISHED_PRODUCTS.code())
-            || row.corr.starts_with(acc::FINISHED_GOODS.code())
-        {
-            out.product_output += row.cr;
-            out.by_key
-                .entry(cost_object_key(&side_of(&row)))
-                .or_default()
-                .product_output += row.cr;
-        }
         let m = out
             .by_key
             .entry(cost_object_key(&side_of(&row)))
             .or_default();
-        m.costs += row.dr;
+        if row.corr.starts_with(acc::SEMI_FINISHED_PRODUCTS.code())
+            || row.corr.starts_with(acc::FINISHED_GOODS.code())
+        {
+            out.product_output += row.cr;
+            m.product_output += row.cr;
+        }
+        let Some(month) = row.period else {
+            return Err(Error::internal("оборот рахунку 23 без місяця"));
+        };
+        let costs = m.costs.entry(month).or_default();
+        *costs += row.dr;
+        if row.corr.starts_with(acc::COST_OF_SALES.code()) {
+            *m.written.entry(month).or_default() += row.cr;
+            *m.written_rows.entry(row.side()).or_default() += row.cr;
+        } else {
+            *costs -= row.cr;
+        }
+        if row.corr.starts_with(acc::PRODUCTION.code()) {
+            continue;
+        }
+        m.former.costs += row.dr;
         if row.corr == acc::COST_OF_SERVICES.code() {
-            m.written += row.cr;
+            m.former.written += row.cr;
         }
         if !(row.dr.is_zero() && row.cr.is_zero()) {
             m.last_month = m.last_month.max(row.period);
+        }
+    }
+    Ok(out)
+}
+
+/// What the step `closing.accrued_revenue` posted for an object, by month: the revenue over the acts
+/// (Дт 361, 362 Кт 703) and the acts over the revenue (Дт 703 Кт 681).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OwnCorrections {
+    pub accrued: BTreeMap<NaiveDate, Amount>,
+    pub deferred: BTreeMap<NaiveDate, Amount>,
+}
+
+impl OwnCorrections {
+    pub fn total(&self) -> Corrections {
+        Corrections {
+            accrued: self.accrued.values().copied().sum(),
+            deferred: self.deferred.values().copied().sum(),
+        }
+    }
+}
+
+/// The corrections of the revenue by the step `step` from the start to `to`, by object.
+pub fn corrections(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    to: NaiveDate,
+    step: &str,
+) -> Result<BTreeMap<CostObjectKey, OwnCorrections>> {
+    let q = CorrQuery::new(acc::REVENUE_SERVICES.code(), beginning(), to)
+        .by_subconto(1)
+        .by_side()
+        .only_source(step)
+        .periodicity(Periodicity::Month);
+    let mut out: BTreeMap<CostObjectKey, OwnCorrections> = BTreeMap::new();
+    for row in ctx.corr_turnovers_by_subconto(org, &q)? {
+        let Some(month) = row.period else {
+            return Err(Error::internal("оборот рахунку 703 без місяця"));
+        };
+        let own = out.entry(revenue_object_key(&side_of(&row))).or_default();
+        if row.corr.starts_with(acc::CUSTOMERS.code()) {
+            *own.accrued.entry(month).or_default() += row.cr - row.dr;
+        } else {
+            *own.deferred.entry(month).or_default() += row.dr - row.cr;
         }
     }
     Ok(out)
@@ -121,11 +187,27 @@ pub fn movements(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Move
 pub struct ObjectRevenue {
     pub month: Amount,
     pub to_date: Amount,
+    /// The revenue by month.
+    pub by_month: BTreeMap<NaiveDate, Amount>,
     /// The contracts on the side of the customer (36x) of the revenue from the start.
     pub contracts: BTreeSet<Option<String>>,
     /// The contracts of the month's revenue (a sale under two contracts long ago does not make
     /// every later month «several contracts»).
     pub month_contracts: BTreeSet<Option<String>>,
+}
+
+impl ObjectRevenue {
+    /// Adds the revenue of a stage to that of its project.
+    pub fn add(&mut self, stage: &ObjectRevenue) {
+        self.month += stage.month;
+        self.to_date += stage.to_date;
+        for (month, amount) in &stage.by_month {
+            *self.by_month.entry(*month).or_default() += *amount;
+        }
+        self.contracts.extend(stage.contracts.iter().cloned());
+        self.month_contracts
+            .extend(stage.month_contracts.iter().cloned());
+    }
 }
 
 /// The revenue from services (703) by object from the start to the end of `period`, and the month's
@@ -149,6 +231,9 @@ pub fn revenue(
         let net = row.cr - row.dr;
         let r = out.entry(revenue_object_key(&side_of(&row))).or_default();
         r.to_date += net;
+        if let Some(month) = row.period {
+            *r.by_month.entry(month).or_default() += net;
+        }
         let in_month = row.period == Some(period.first_day());
         if in_month {
             r.month += net;
@@ -164,12 +249,52 @@ pub fn revenue(
     Ok((out, services))
 }
 
+/// The month's income from services without VAT on 713 «Дохід від операційної оренди активів» and 719
+/// «Інші доходи від операційної діяльності». The accounts have neither the service nor a cost object
+/// (the ceiling «Dimensions» of the analytics), so the amount does not tell whose costs it covers.
+/// Surpluses and other income are on 719 too, so there it is only what the customers (36) owe, less
+/// its VAT.
+pub fn other_income(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Amount> {
+    let mut rent = Amount::ZERO;
+    for row in month_turnovers(ctx, org, period, acc::OPERATING_LEASE_INCOME.code())? {
+        if !row.corr.starts_with(acc::FINANCIAL_RESULTS.code()) {
+            rent += row.cr - row.dr;
+        }
+    }
+
+    let (mut owed, mut vat) = (Amount::ZERO, Amount::ZERO);
+    for row in month_turnovers(ctx, org, period, acc::OTHER_OPERATING_INCOME_ITEMS.code())? {
+        if row.corr.starts_with(acc::CUSTOMERS.code()) {
+            owed += row.cr - row.dr;
+        } else if row.corr.starts_with(acc::TAX_SETTLEMENTS.code()) {
+            // The credit from 64 is the kopecks of the VAT of an advance, not a service.
+            vat += row.dr;
+        }
+    }
+    if owed.is_positive() {
+        Ok(rent + owed - vat)
+    } else {
+        Ok(rent)
+    }
+}
+
+/// The turnovers of `account` in `period`, by corresponding account.
+fn month_turnovers(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    account: &str,
+) -> Result<Vec<CorrDetailRow>> {
+    let q = CorrQuery::new(account, period.first_day(), period.last_day());
+    ctx.corr_turnovers_by_subconto(org, &q)
+}
+
 /// What the price of an object says (the share of the revenue in the price). Its source depends on
 /// the kind of the object's key, and both sources are in this one place:
 /// * **a cost object**: its own dated price, `cost_object_prices` at the end of the month
-///   ([`engine::analytics::prices::price_at`], the only reading of the price) («закриття читає лише
-///   її»; the prices of several contracts of one object are never added up, and it has no
-///   «several»);
+///   ([`module_sdk_ledger::analytics::prices::price_at`], the only reading of the price) («закриття
+///   читає лише її»; the prices of several contracts of one object are never added up, and it has
+///   no «several»);
 /// * **an item** (an organization without a cost object on 23): the contract of the revenue of 703
 ///   ([`contract_terms`]), «several contracts» when the revenue of the service from the start falls
 ///   under more than one (the key «Номенклатура» cannot tell their costs apart).
@@ -182,7 +307,7 @@ pub fn object_terms(
 ) -> Result<ContractTerms> {
     match key.of() {
         KeyRef::CostObject(object) => Ok(
-            match engine::analytics::prices::price_at(ctx, org, AnyItemRef(*object), month_end)? {
+            match prices::price_at(ctx, org, AnyItemRef(*object), month_end)? {
                 Some(price) => ContractTerms::Priced(price),
                 None => ContractTerms::WithoutPrice,
             },
@@ -223,14 +348,16 @@ pub fn contract_terms(
             // The contract of the revenue is a subconto: a text that is not an id means a damaged
             // database, reported by its analytics, and never a contract without a price (that would
             // give another share of the cost).
-            let Some(id) = engine::stored_subconto(ctx.app(), "contract", None, Some(one))? else {
+            let Some(id) =
+                module_sdk_ledger::stored_subconto(ctx.app(), "contract", None, Some(one))?
+            else {
                 return Ok(ContractTerms::WithoutPrice);
             };
             let data = ctx
                 .catalog_item_of(Contract::CODE, &id)?
                 .data_draft::<ContractData>()
                 .strict()?;
-            let in_hryvnias = engine::fx::contract_currency_of(ctx, &id)?.is_uah();
+            let in_hryvnias = module_sdk_ledger::fx::contract_currency_of(ctx, &id)?.is_uah();
             Ok(match data.contract_price {
                 Some(price) if in_hryvnias => ContractTerms::Priced(price.amount()),
                 _ => ContractTerms::WithoutPrice,
@@ -260,6 +387,27 @@ pub fn counts(
             });
             e.amount += c.amount;
             e.write_off = e.write_off.or(c.write_off);
+        }
+    }
+    Ok(out)
+}
+
+/// The last day of the month of the last count of every object before `period`: from it on, the
+/// share of the cost goes anew.
+pub fn last_counts(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+) -> Result<BTreeMap<CostObjectKey, NaiveDate>> {
+    let mut out: BTreeMap<CostObjectKey, NaiveDate> = BTreeMap::new();
+    let Some(before) = period.first_day().pred_opt() else {
+        return Ok(out);
+    };
+    for source in ctx.app().contributions::<dyn WipCount>() {
+        for c in source.item().counted(ctx, org, beginning(), before)? {
+            let month_end = Period::of(c.date).last_day();
+            let e = out.entry(c.key).or_insert(month_end);
+            *e = month_end.max(*e);
         }
     }
     Ok(out)

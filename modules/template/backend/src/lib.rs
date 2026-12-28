@@ -22,13 +22,13 @@
 //!   and seeded role, and its additions to a core brick and a core role.
 //!
 //! The module is not registered in `server::app_builder()`. Its tests run on
-//! `engine::testing::TestApp` with the module added (`tests/it/`), its accounting scenarios on the
-//! full application plus the module.
+//! `module_sdk_ledger::testing::TestApp` with the module added (`tests/it/`), its accounting
+//! scenarios on the full application plus the module.
 //!
 //! **Types, not strings**: documents, cards, register records and report parameters are structs, a
 //! reference is `Ref<T>`, an enumeration is a `FieldEnum`, an account is a typed constant of the
-//! chart (`engine::acc`). **Compiler-enforced rules**: production code has no `unwrap` / `expect`,
-//! no `as` and no `_ =>` on an accounting enum; an exception is
+//! chart (`module_sdk_ledger::acc`). **Compiler-enforced rules**: production code has no `unwrap` /
+//! `expect`, no `as` and no `_ =>` on an accounting enum; an exception is
 //! `#[expect(clippy::…, reason = "…")]`.
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
@@ -58,10 +58,12 @@ pub mod rules;
 mod sections;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// The version of the module (`Manifest::version`, `meta.modules`).
 pub const VERSION: &str = "0.1.0";
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `template` module.
 pub struct TemplateModule;
@@ -73,19 +75,19 @@ impl Module for TemplateModule {
     /// not compile:
     ///
     /// ```
-    /// use engine::Manifest;
+    /// use module_sdk_ledger::Manifest;
     /// Manifest::new("custody", "Відповідальне зберігання")
     ///     // a service the module cannot work without (`One`): `build` fails without the module
     ///     // that contributes it, `r.service::<P>()` (mod-production)
-    ///     .requires::<dyn engine::stock::CostingProvider>()
+    ///     .requires::<dyn module_sdk_ledger::stock::CostingProvider>()
     ///     // an optional point (`Optional`): `r.port::<P>()` is `None` without a contribution
-    ///     .uses::<dyn engine::WorkCalendar>()
+    ///     .uses::<dyn module_sdk_ledger::WorkCalendar>()
     ///     // a point of many contributions (`Many`), `r.contributions::<P>()`
-    ///     .gathers::<engine::policy_checks::PolicyChecks>();
+    ///     .gathers::<module_sdk_ledger::policy_checks::PolicyChecks>();
     /// ```
     /// ```compile_fail
     /// // the work calendar is optional: a module cannot require it
-    /// engine::Manifest::new("custody", "").requires::<dyn engine::WorkCalendar>();
+    /// module_sdk_ledger::Manifest::new("custody", "").requires::<dyn module_sdk_ledger::WorkCalendar>();
     /// ```
     fn manifest(&self) -> Manifest {
         Manifest::new(model::MODULE, "Відповідальне зберігання (шаблон модуля)")
@@ -100,7 +102,7 @@ impl Module for TemplateModule {
             // ч. 5): by the production calendar if the application has one, otherwise by the
             // calendar of the norms (`documents::template_operation`). Not `requires`, because the
             // template builds alone on the core (`tests/it/checklist.rs`).
-            .uses::<dyn engine::WorkCalendar>()
+            .uses::<dyn module_sdk_ledger::WorkCalendar>()
     }
 
     /// Only builder verbs, folder by folder: each object is owned by the module that declares it,

@@ -2,9 +2,9 @@
 //! kind card (`CardChecks::notice`), on the Дія Сіті activity of an item (`Checks::notice` of its
 //! extension) and on the «Зарплата» section of the accounting policy (`PolicyIssues::notice`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the payroll cards and the payroll policy.
     pub enum PayrollCardNotice {
         /// A kind of the user with the default component «основна заробітна плата».

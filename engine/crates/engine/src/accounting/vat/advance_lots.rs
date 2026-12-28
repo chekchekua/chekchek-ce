@@ -322,6 +322,65 @@ pub fn rate_change_vat(rates: &VatRates, taken: &[Taken]) -> Result<Amount> {
     Ok(out)
 }
 
+/// An increase of the price of goods already supplied takes the money received after the supply and
+/// before the day of the increase back from the tax invoices on that money: the whole growth raises the liabilities (п. 192.1 ПКУ), and
+/// the VAT of the money waits for the buyer to register the decreasing adjustment (пп. 192.1.1).
+/// Formerly such money closed its VAT as an advance does for a shipment.
+pub const PRICE_INCREASE_TWO_ADJUSTMENTS: crate::accounting::rule_start::ChangedRule =
+    crate::accounting::rule_start::ChangedRule {
+        code: "vat.price_increase_two_adjustments",
+        change: "збільшення ціни збільшує податкові зобов'язання на всю різницю, а ПДВ оплати, отриманої після постачання, зменшує коригування, яке реєструє покупець (п. 192.1 ПКУ)",
+        given_in: &[crate::rule_start::GivenIn::VatReturn],
+    };
+
+/// The parts of the advance that an increase of the price takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncreaseParts {
+    /// The money received after the supply and before the day of the increase, whose tax invoices
+    /// lose their subject and are decreased ([`PRICE_INCREASE_TWO_ADJUSTMENTS`]).
+    pub before: Vec<Taken>,
+    /// The rest, which the increase closes as a shipment does: the money of the day itself, an
+    /// advance without VAT or of an unknown rate, and the money received before the supply, whose
+    /// tax invoice already bears the compensation the increase brings the supply to (п. 187.1 «а»
+    /// ПКУ), so nothing of it is adjusted.
+    pub offset: Vec<Taken>,
+}
+
+impl IncreaseParts {
+    /// The amount with VAT of [`Self::before`].
+    pub fn before_gross(&self) -> Amount {
+        self.before.iter().map(|t| t.gross).sum()
+    }
+
+    /// The VAT of [`Self::before`], as the tax invoices on the money bear it.
+    pub fn before_vat(&self) -> Amount {
+        self.before.iter().map(|t| t.vat).sum()
+    }
+
+    /// Splits what an increase of `date` in the price of the supply made at `supplied` took of the
+    /// advance. The entries of the increase and the
+    /// generator of its adjustments read the one split.
+    pub fn split(
+        ctx: &dyn crate::posting::BoundedReads,
+        taken: Vec<Taken>,
+        supplied: Moment,
+        date: chrono::NaiveDate,
+    ) -> Result<IncreaseParts> {
+        let mut out = IncreaseParts::default();
+        for t in taken {
+            let taxed = t.to.is_taxed() && t.from.known().is_some_and(VatRate::is_taxed);
+            let payment = ctx.document(&t.recorder)?;
+            let surcharge = payment.moment() > supplied && payment.date < date;
+            if taxed && surcharge {
+                out.before.push(t);
+            } else {
+                out.offset.push(t);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// The rates of the lines of a supply from their codes (`(rate code, amount with VAT)`): an error
 /// for a code that is not a rate.
 pub fn supply_lines<'a>(
@@ -355,11 +414,10 @@ pub fn replay(
     rates: &VatRates,
 ) -> Result<Lots> {
     let loaded = cover::Loaded::read(ctx, org, direction, (counterparty, contract), before)?;
-    let keys = invoice.reach(true, loaded.keys()?);
+    let keys = invoice.reach(true, loaded.keys());
     let mut all = Lots::default();
     for key in keys {
-        all.0
-            .extend(replay_key(ctx, &loaded, key, rates, |_, _| {})?.0);
+        all.0.extend(replay_key(&loaded, key, rates, |_, _| {})?.0);
     }
     Ok(all)
 }
@@ -389,9 +447,9 @@ pub fn replay_before_each(
         MomentBound::Before(last),
     )?;
     let mut out: Vec<Lots> = vec![Lots::default(); points.len()];
-    for key in invoice.reach(true, loaded.keys()?) {
+    for key in invoice.reach(true, loaded.keys()) {
         let mut snapshots = Snapshots::new(points);
-        let lots = replay_key(ctx, &loaded, key, rates, |moment, lots| {
+        let lots = replay_key(&loaded, key, rates, |moment, lots| {
             snapshots.before(moment, lots)
         })?;
         for (all, of_key) in out.iter_mut().zip(snapshots.finish(&lots)?) {
@@ -459,7 +517,6 @@ impl<'p> Snapshots<'p> {
 /// The lots of one first-event key ([`replay`]): `before_event` sees the lots before every event
 /// and netting, with its moment ([`replay_before_each`]).
 fn replay_key(
-    ctx: &dyn PostingReads,
     loaded: &cover::Loaded,
     invoice: Option<Id>,
     rates: &VatRates,
@@ -467,7 +524,7 @@ fn replay_key(
 ) -> Result<Lots> {
     let mut lots = Lots::default();
     let mut failed: Option<Error> = None;
-    loaded.walk(ctx, invoice, |moment, was, now, moved: Option<&Moved>| {
+    loaded.walk(invoice, |moment, was, now, moved: Option<&Moved>| {
         before_event(moment, &lots);
         let rise = now.advance() - was.advance();
         let rate = match moved.map(|m| AdvanceRate::of_event(rates, m.rate, m.rate_bp)) {
@@ -494,7 +551,7 @@ fn replay_key(
             Some(_) | None if rise.is_negative() => lots.take_back(rate, -rise),
             Some(_) | None => {}
         }
-    })?;
+    });
     match failed {
         Some(e) => Err(e),
         None => Ok(lots),

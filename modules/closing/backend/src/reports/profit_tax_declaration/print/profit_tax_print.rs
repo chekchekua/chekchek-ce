@@ -12,13 +12,16 @@
 //! ЗІР 102.20.02 № 29725; the form of наказ № 897 names only the unit «грн»). The date of filling
 //! is left blank, because it is the day the return is signed, not the day it is printed.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use print::data::{self, Align, Col, Frame, Table};
-use print::format;
-use print::words::{self, Gender};
-use regforms::forms::Dec0;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{words, words::Gender};
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::xml::forms::Dec0;
 use serde::Serialize;
 
 use crate::print::common::{BLANK_FILLING_DATE, CLOSING_TYP, CLOSING_TYP_PATH, head_signatures};
@@ -183,7 +186,7 @@ pub struct ProfitTaxData {
     words: String,
     notes: Vec<String>,
     filled: &'static str,
-    signatures: Value,
+    signatures: Vec<Signature>,
 }
 
 /// A row of the header: label and value.

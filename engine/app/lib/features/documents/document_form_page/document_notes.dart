@@ -47,6 +47,14 @@ extension _DocumentNotes on _DocumentFormPageState {
     return [
       // The working period and the lock date build the strip only, not
       // the form.
+      if (doc.isNew)
+        Consumer(
+          key: const ValueKey('closed-date-note-strip'),
+          builder: (context, ref, _) => ClosedDateNote(
+            date: doc.date,
+            lockDate: ref.watch(lockDateProvider(doc.org)).value,
+          ),
+        ),
       if (doc.isNew && !_periodNoteDismissed)
         Consumer(
           key: const ValueKey('period-note-strip'),
@@ -83,8 +91,12 @@ extension _DocumentNotes on _DocumentFormPageState {
       // The values a module put into the form: how many, and the only way to
       // undo them while they are the last edit.
       if (e.canUndoAssisted)
-        _AssistedNote(
-          text: assistedText(e.assistedBy, e.assistedCount),
+        AssistedNote(
+          text: assistedText(
+            e.assistedBy,
+            e.assistedCount,
+            removed: e.assistedRemoved,
+          ),
           onUndo: e.undoAssisted,
         ),
       // The parts of the initial body that the type does not have are shown,
@@ -117,7 +129,32 @@ extension _DocumentNotes on _DocumentFormPageState {
       // the last `doc.recalculate` answer (VAT 0,00 from a
       // nonresident must be explained as it is filled in).
       else if (doc.warnings.isNotEmpty)
-        _WarningsNote(warnings: doc.warnings),
+        FoldedNotices(
+          doc.warnings,
+          noticesKey: 'doc-warnings',
+          keep: 1,
+          strip: true,
+        ),
+      // The cards of the parties changed after the document was drawn up: it
+      // prints as it was.
+      if (doc.changedRequisites case [final first, ...final others])
+        NoticeBanner(
+          key: const Key('document-requisites-changed'),
+          tone: StatusTone.info,
+          strip: true,
+          dense: true,
+          text:
+              'Після оформлення документа в картці «${first.cardName}» '
+              'змінено «${first.label}»${others.isEmpty ? '' : ' та інше'}: '
+              'документ друкується з попередніми реквізитами',
+          actions: [
+            TextButton(
+              key: const Key('document-requisites-open'),
+              onPressed: () => unawaited(_openRequisites()),
+              child: const Text('Реквізити сторін'),
+            ),
+          ],
+        ),
       // A damaged stored value: the fields are marked and the banner says what
       // to do; posting and printing wait until it is fixed.
       if (doc.damaged.isNotEmpty)
@@ -130,39 +167,6 @@ extension _DocumentNotes on _DocumentFormPageState {
         ),
     ];
   }
-}
-
-/// «Помічник заповнив 2 поля · Повернути, як було (Ctrl+Z)»: a module put
-/// values into the form, and the button or Ctrl+Z outside a text field restores
-/// the form exactly as it was before them. The marked fields stay marked until
-/// the save.
-class _AssistedNote extends StatelessWidget {
-  const _AssistedNote({required this.text, required this.onUndo});
-
-  final String text;
-  final VoidCallback onUndo;
-
-  static const undoKey = PrimaryActivator(LogicalKeyboardKey.keyZ);
-
-  @override
-  Widget build(BuildContext context) => NoticeBanner(
-    key: const Key('assisted-note'),
-    tone: StatusTone.info,
-    icon: Icons.edit_note,
-    strip: true,
-    dense: true,
-    text: text,
-    actions: [
-      TextButton.icon(
-        key: const Key('assisted-undo'),
-        onPressed: onUndo,
-        icon: const Icon(Icons.undo),
-        label: Text(
-          AppCommands.withKey(context, 'Повернути, як було', undoKey),
-        ),
-      ),
-    ],
-  );
 }
 
 /// «Пояснення розрахунків — після запису (Ctrl+S)»: the form was changed
@@ -181,84 +185,6 @@ class _ExplainAfterSaveNote extends StatelessWidget {
     strip: true,
     text: withHostKey(context, text, AppCommands.save),
   );
-}
-
-/// Document warnings (`warnings` of `doc.get` / `doc.save` and, while the form
-/// is edited, of the last `doc.recalculate`). They do not block saving or
-/// posting, but the accountant should see them, e.g. a draft with another
-/// counterparty's contract, or VAT not singled out for a nonresident. They are
-/// shown like every server notice ([ServerNotices]): the message, why and what
-/// to do.
-///
-/// The strip never takes over the form (otherwise eight warnings of four lines
-/// each fill a 1280×700 window and put the fields, the table and the totals out
-/// of reach). A repeated notice is said once with the number of times it came
-/// («… (×3)»). Of several notices the first is shown with «Ще N»; pressing it
-/// shows all of them in a separately scrolling box no taller than
-/// [_warningsShare] of the window.
-class _WarningsNote extends StatefulWidget {
-  const _WarningsNote({required this.warnings});
-
-  final List<ServerNotice> warnings;
-
-  @override
-  State<_WarningsNote> createState() => _WarningsNoteState();
-}
-
-/// The largest share of the window height that the open warning list takes; it
-/// scrolls inside.
-const double _warningsShare = 0.25;
-
-/// Returns [warnings] with repeats merged into one notice with the message
-/// «текст (×N)», in the order in which they first appear. A repeat has the same
-/// message, why and what to do.
-List<ServerNotice> groupedWarnings(Iterable<ServerNotice> warnings) {
-  final counts = <String, (ServerNotice, int)>{};
-  for (final w in warnings) {
-    counts.update(w.line, (e) => (e.$1, e.$2 + 1), ifAbsent: () => (w, 1));
-  }
-  return [
-    for (final (w, n) in counts.values)
-      n == 1
-          ? w
-          : ServerNotice(
-              message: '${w.message} (×$n)',
-              field: w.field,
-              code: w.code,
-              cause: w.cause,
-              how: w.how,
-            ),
-  ];
-}
-
-class _WarningsNoteState extends State<_WarningsNote> {
-  bool _open = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final grouped = groupedWarnings(widget.warnings);
-    final more = grouped.length - 1;
-    final notices = ServerNotices(
-      _open || more == 0 ? grouped : grouped.take(1).toList(),
-      key: const Key('doc-warnings'),
-      strip: true,
-      actions: [
-        if (more > 0)
-          TextButton(
-            key: const Key('doc-warnings-more'),
-            onPressed: () => setState(() => _open = !_open),
-            child: Text(_open ? 'Згорнути' : 'Ще $more'),
-          ),
-      ],
-    );
-    if (!_open) return notices;
-    return ConstrainedBox(
-      constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * _warningsShare,
-      ),
-      child: SingleChildScrollView(child: notices),
-    );
-  }
 }
 
 /// Explains why the whole document is read-only (the server's reason: a

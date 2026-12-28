@@ -35,17 +35,18 @@
           "header": {
             "operation": "OTHER",
             "cashDesk": "$desk",
-            "vatRate": "20",
+            "vatRate": "NOT_OBJECT",
             "derivedValues": {
-              "vatRate": "20"
+              "vatRate": "NOT_OBJECT"
             },
+            "basis": "",
             "foreignHolder": false,
             "amountUah": "500.00",
             "amount": "500.00",
             "corrAccount": "719",
             "cashDesk$": "Основна каса",
             "operation$": "Інше надходження",
-            "vatRate$": "20%",
+            "vatRate$": "Не є об'єктом оподаткування (ст. 196, п. 186.2–186.3 ПКУ)",
             "corrAccount$": "Інші доходи від операційної діяльності",
             "counterparty$role": null,
             "counterparty$role$": null,
@@ -93,10 +94,11 @@
               "visible": false
             },
             "vatRate": {
-              "visible": false
+              "visible": true
             },
             "vatAmount": {
-              "visible": false
+              "visible": true,
+              "readOnly": true
             },
             "employee": {
               "visible": false

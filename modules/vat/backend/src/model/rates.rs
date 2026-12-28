@@ -1,12 +1,13 @@
 //! Small helpers shared by the module: the rate codes of tax invoices and returns. Formatting
-//! amounts in messages and calculating the VAT of an amount belong to the core (`engine::format`,
-//! `engine::vat`); they are re-exported here under the names the module uses.
+//! amounts in messages and calculating the VAT of an amount belong to the core
+//! (`module_sdk_ledger::format`,
+//! `module_sdk_ledger::vat`); they are re-exported here under the names the module uses.
 
-use engine::core_catalogs::{VAT_ZERO_DOMESTIC, VAT_ZERO_EXPORT};
+use module_sdk_ledger::core_catalogs::{VAT_ZERO_DOMESTIC, VAT_ZERO_EXPORT};
 
 /// Formats an amount the way Ukrainian accountants read it, with no-break spaces: `1 200,50 грн`;
-/// a date as `DD.MM.YYYY` (the core's format of messages, `engine::format`).
-pub use engine::format::{date as ua_date, money_nbsp as money};
+/// a date as `DD.MM.YYYY` (the core's format of messages, `module_sdk_ledger::format`).
+pub use module_sdk_ledger::format::{date as ua_date, money_nbsp as money};
 
 /// VAT rate codes used in document rows (same as the `item.vatRate` enum of the engine):
 /// `0_export` (код 901), `0_domestic` (902), `EXEMPT` (903).
@@ -24,7 +25,7 @@ pub const TAXED_RATES: [&str; 3] = ["20", "7", "14"];
 
 /// Whether a rate code is a zero rate (`0_export`, `0_domestic`).
 pub fn is_zero_rate(code: &str) -> bool {
-    engine::core_catalogs::is_zero_vat_rate(code)
+    module_sdk_ledger::core_catalogs::is_zero_vat_rate(code)
 }
 
 /// The code of a rate in the tax invoice and the adjustment (графа 8, Порядок заповнення ПН, наказ
@@ -44,9 +45,9 @@ pub fn invoice_rate_code(code: &str) -> &'static str {
 }
 
 /// VAT included in a gross amount and VAT on top of a net amount, for a rate code at the percentage
-/// in the list of rates on a date (the core's VAT math, `engine::vat`, over
-/// [`engine::vat::VatRates`]).
-pub use engine::vat::{in_gross as vat_in_gross, on_net as vat_on};
+/// in the list of rates on a date (the core's VAT math, `module_sdk_ledger::vat`, over
+/// [`module_sdk_ledger::vat::VatRates`]).
+pub use module_sdk_ledger::vat::{in_gross as vat_in_gross, on_net as vat_on};
 
 /// Human label of a rate code.
 pub fn rate_label(code: &str) -> &'static str {
@@ -56,7 +57,7 @@ pub fn rate_label(code: &str) -> &'static str {
         "7" => "7%",
         VAT_ZERO_EXPORT => "0% (експорт)",
         VAT_ZERO_DOMESTIC => "0% (митна територія)",
-        engine::core_catalogs::VAT_NOT_OBJECT => "Не є об'єктом",
+        module_sdk_ledger::core_catalogs::VAT_NOT_OBJECT => "Не є об'єктом",
         _ => "Без ПДВ",
     }
 }
@@ -64,8 +65,8 @@ pub fn rate_label(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::amount;
-    use kernel::Amount;
+    use module_sdk_ledger::kernel::Amount;
+    use module_sdk_ledger::testing::amount;
 
     #[test]
     fn money_is_grouped_with_comma() {
@@ -80,7 +81,8 @@ mod tests {
 
     #[test]
     fn rate_codes() {
-        let r = engine::testing::vat_rates_on(kernel::date!(2026, 1, 1));
+        let r =
+            module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1));
         assert_eq!(r.code_from_bp(2000), Some("20"));
         assert_eq!(r.code_from_bp(700), Some("7"));
         assert_eq!(r.code_from_bp(1400), Some("14"));
@@ -114,7 +116,7 @@ mod tests {
         assert!(!is_zero_rate("0") && !is_zero_rate("EXEMPT"));
         for code in RATE_CODES {
             assert!(
-                engine::core_catalogs::VAT_RATES
+                module_sdk_ledger::core_catalogs::VAT_RATES
                     .iter()
                     .any(|(c, _)| *c == code),
                 "{code}"

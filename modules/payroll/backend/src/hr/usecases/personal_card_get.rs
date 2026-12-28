@@ -2,14 +2,14 @@
 //! card, the terms on the date, the personnel history, vacations by working years, the absences of
 //! the year, military registration on the date, tenure and deadlines.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::card::{PersonalCard, personal_card};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct PersonalCardInput {
         org: ["required", "uuid"],
@@ -28,17 +28,21 @@ impl Query for PersonalCardGet {
     const DETAILS: &'static str = "Особова справа працівника на дату: картка, умови, кадрова історія, відпустки за робочими роками, відсутності року, військовий облік, стаж, строки.";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("employee", "Працівник"), ("date", "Дата")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = PersonalCardInput;
     type Output = PersonalCard;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: PersonalCardInput, ctx: &engine::ReadCtx<'_>) -> Result<PersonalCard> {
-        let emp = Employee::load(ctx, &input.employee)
-            .map_err(|_| Error::field("employee", "Працівника не знайдено"))?;
+    fn execute(
+        &self,
+        input: PersonalCardInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<PersonalCard> {
+        let emp = Employee::load_opt(ctx, &input.employee)?
+            .ok_or_else(|| Error::field("employee", "Працівника не знайдено"))?;
         if emp.org != Some(*input.org) {
             return Err(Error::field(
                 "employee",

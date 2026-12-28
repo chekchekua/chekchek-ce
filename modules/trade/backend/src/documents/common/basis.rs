@@ -12,5 +12,5 @@
 //! * on its own, when the user chooses the base document in the field while the tables have no
 //!   filled rows (`doc.recalculate {changed}`), so nothing the user entered is replaced;
 //! * on the form's command «Заповнити за …» (Alt+F, `trade.basis.fill`,
-//!   [`crate::usecases::BasisFill`], `engine::typed::fill_from_basis_field`): the rows are replaced
-//!   by those of the base document.
+//!   [`crate::usecases::BasisFill`], `module_sdk_ledger::typed::fill_from_basis_field`): the rows
+//!   are replaced by those of the base document.

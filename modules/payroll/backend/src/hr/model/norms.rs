@@ -39,12 +39,13 @@ pub const MILITARY_AGE_LIMIT: &str = "hr.military_reserve_age_limit";
 /// The typed keys of the HR parameters: the type of each value and the description that
 /// `norms.list` shows and `norms.versions.set` checks (a whole number, a decimal or a code).
 pub mod keys {
-    use engine::norms::keys::{Norm, def};
-    use engine::norms::{
+    use module_sdk_ledger::kernel::{Days, Hours, Percent};
+    use module_sdk_ledger::norms::keys::{Norm, def};
+    use module_sdk_ledger::norms::{
         Multiple, NormChoice, NormColumn, NormKind, NormList, NormRow, NormSwitch, NormUnit,
         NormVariant, NormVariants, NotInForce,
     };
-    use kernel::{Days, Hours, Percent};
+    use module_sdk_ledger::prelude::{Error, Result};
 
     /// A number of calendar days.
     const fn days(code: &'static str, label: &'static str) -> Norm<Days> {
@@ -168,7 +169,7 @@ pub mod keys {
     pub const RESERVATION_SALARY_MULT: Norm<Multiple, NotInForce> = Norm::multiple(def(
         "hr.reservation_salary_mult",
         "Бронювання: мінімальна зарплата працівника, кількість МЗП",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ))
     .or_not_in_force();
@@ -177,7 +178,7 @@ pub mod keys {
     pub const RESERVATION_AVG_SALARY_MULT: Norm<Multiple, NotInForce> = Norm::multiple(def(
         "hr.reservation_avg_salary_mult",
         "Бронювання: середня зарплата підприємства, кількість МЗП",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ))
     .or_not_in_force();
@@ -250,7 +251,7 @@ pub mod keys {
     pub const REST_BETWEEN_SHIFTS_MULT: Norm<Multiple> = Norm::multiple(def(
         "hr.rest_between_shifts_mult",
         "Перерва між змінами — не менше, кратність тривалості попередньої зміни (ч. 1 ст. 59 КЗпП)",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ));
 
@@ -509,7 +510,7 @@ pub mod keys {
     pub const RESERVATION_QUOTA_PERCENT: Norm<Percent, NotInForce> = Norm::percent(def(
         "hr.reservation_quota_percent",
         "Бронювання: квота — не більше, відсотків військовозобов'язаних працівників (п. 8 Порядку № 76)",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ))
     .or_not_in_force();
@@ -697,7 +698,7 @@ pub mod keys {
     pub struct ReservationMultException {
         pub exception: ReservationException,
         pub criterion: ReservationCriterion,
-        pub mult: kernel::Exact,
+        pub mult: module_sdk_ledger::kernel::Exact,
     }
     impl NormRow for ReservationMultException {
         const COLUMNS: &'static [NormColumn] = &[
@@ -734,11 +735,11 @@ pub mod keys {
     /// The multiple that the exception sets for the criterion on `date`; `None` if the general one
     /// applies.
     pub fn reservation_mult_exception(
-        ctx: &(impl engine::BoundedReads + ?Sized),
+        ctx: &(impl module_sdk_ledger::BoundedReads + ?Sized),
         date: chrono::NaiveDate,
         exception: ReservationException,
         criterion: ReservationCriterion,
-    ) -> engine::prelude::Result<Option<kernel::Exact>> {
+    ) -> Result<Option<module_sdk_ledger::kernel::Exact>> {
         // Before 31.01.2023 the norm is not in force: no exceptions, as an empty list.
         Ok(RESERVATION_MULT_EXCEPTIONS
             .on(ctx, date)?
@@ -813,11 +814,11 @@ pub mod keys {
         .or_not_in_force();
     /// Whether an enterprise of this kind is exempt from the criterion on `date`.
     pub fn reservation_exempt(
-        ctx: &(impl engine::BoundedReads + ?Sized),
+        ctx: &(impl module_sdk_ledger::BoundedReads + ?Sized),
         date: chrono::NaiveDate,
         exemption: ReservationExemption,
         criterion: ReservationCriterion,
-    ) -> engine::prelude::Result<bool> {
+    ) -> Result<bool> {
         // Before 31.01.2023 the norm is not in force: no exemptions, as an empty list.
         Ok(RESERVATION_SALARY_EXEMPTIONS
             .on(ctx, date)?
@@ -899,14 +900,14 @@ pub mod keys {
     /// The last day of the rights compensated from the payments of its year, on `date` (the norm
     /// [`COMPENSATION_BASE_2023`]); `None` if the rule is not in force.
     pub fn compensation_base_last_day(
-        ctx: &(impl engine::BoundedReads + ?Sized),
+        ctx: &(impl module_sdk_ledger::BoundedReads + ?Sized),
         date: chrono::NaiveDate,
-    ) -> engine::prelude::Result<Option<chrono::NaiveDate>> {
+    ) -> Result<Option<chrono::NaiveDate>> {
         match COMPENSATION_BASE_2023.on(ctx, date)? {
             Some(text) => chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
                 .map(Some)
                 .map_err(|e| {
-                    engine::prelude::Error::internal(format!(
+                    Error::internal(format!(
                         "норма «{}»: дата «{text}» не читається ({e})",
                         COMPENSATION_BASE_2023.code()
                     ))
@@ -933,8 +934,8 @@ pub mod keys {
     .or_not_in_force();
 
     /// The descriptions of the norms of the HR records (`m.norms`).
-    pub const DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
-        engine::norms::NormGroup::Payroll,
+    pub const DEFS: &[module_sdk_ledger::norms::NormDef] = &module_sdk_ledger::norms::in_group(
+        module_sdk_ledger::norms::NormGroup::Payroll,
         [
             ANNUAL_LEAVE_DAYS.def(),
             ANNUAL_LEAVE_DAYS_MINOR.def(),
@@ -1026,10 +1027,10 @@ pub mod keys {
     /// № 2136-IX apply while martial law lasts (the production calendar, the norm `martial_law`);
     /// outside it, two months.
     pub fn working_conditions_notice(
-        ctx: &(impl engine::BoundedReads + ?Sized),
+        ctx: &(impl module_sdk_ledger::BoundedReads + ?Sized),
         cal: &crate::hr::Calendar,
         date: chrono::NaiveDate,
-    ) -> engine::prelude::Result<WorkingConditionsNotice> {
+    ) -> Result<WorkingConditionsNotice> {
         let v = WORKING_CONDITIONS_NOTICE.on(ctx, date)?;
         Ok(if cal.is_martial(date) {
             v

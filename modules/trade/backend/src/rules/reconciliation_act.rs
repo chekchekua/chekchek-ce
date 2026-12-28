@@ -24,14 +24,14 @@
 //! ([`crate::reports::reconciliation_act::demanded_balances`]), so it is not a debt outside the
 //! act.
 
-use engine::acc;
+use module_sdk_ledger::acc;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::format;
-use engine::prelude::*;
-use engine::settlements::{SettlementRecord, Side};
-use engine::{
+use module_sdk_ledger::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{SettlementRecord, Side};
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -43,14 +43,14 @@ pub const CODE: &str = "trade.reconciliation_act_equals_ledger";
 /// The settlement accounts with a counterparty in their analytics that a reconciliation covers
 /// (Інструкція № 291: 36, 371, 374, 375, 377, 63, 681, 685).
 pub const ACCOUNTS: &[&str] = &[
-    engine::acc::CUSTOMERS.code(),
-    engine::acc::ADVANCES_ISSUED.code(),
-    engine::acc::CLAIMS.code(),
-    engine::acc::DAMAGES_RECEIVABLE.code(),
-    engine::acc::OTHER_DEBTORS.code(),
-    engine::acc::SUPPLIERS_GROUP.code(),
-    engine::acc::ADVANCES_RECEIVED.code(),
-    engine::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::acc::CUSTOMERS.code(),
+    module_sdk_ledger::acc::ADVANCES_ISSUED.code(),
+    module_sdk_ledger::acc::CLAIMS.code(),
+    module_sdk_ledger::acc::DAMAGES_RECEIVABLE.code(),
+    module_sdk_ledger::acc::OTHER_DEBTORS.code(),
+    module_sdk_ledger::acc::SUPPLIERS_GROUP.code(),
+    module_sdk_ledger::acc::ADVANCES_RECEIVED.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
 ];
 
 /// See the module documentation.
@@ -82,7 +82,7 @@ fn act_balances(
 
 /// The accounts of the settlements outside the register `settlements` (Інструкція № 291:
 /// претензії 374, відшкодування збитків 375, інші дебітори 377, інші кредитори 685).
-const OUTSIDE: &[&str] = &[
+pub const OUTSIDE: &[&str] = &[
     acc::CLAIMS.code(),
     acc::DAMAGES_RECEIVABLE.code(),
     acc::OTHER_DEBTORS.code(),
@@ -233,7 +233,7 @@ impl Invariant for ReconciliationActEqualsLedger {
             out.push(
                 Finding::new(format!(
                     "Акт звірки з {name} на {}: сальдо за актом {}, сальдо рахунків розрахунків з контрагентом {}{}",
-                    kernel::format_date_ua(to),
+                    module_sdk_ledger::kernel::format_date_ua(to),
                     shown(a),
                     shown(l),
                     if listed.is_empty() {

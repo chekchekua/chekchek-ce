@@ -62,6 +62,7 @@
               "Qty": "…",
               "Price": "…",
               "Amount": "…",
+              "Account": "…",
               "AnalyticTypeCode": "…"
             },
             "errors": {}
@@ -74,7 +75,7 @@
             },
             {
               "name": "doc.recalculate",
-              "summary": "Перерахунок сум документа без збереження (зі зв'язками змінених полів)",
+              "summary": "Перерахунок сум документа без збереження",
               "kind": "QUERY"
             },
             {
@@ -88,6 +89,7 @@
         "x-truncated": {
           "/related": 2,
           "/schema/x-printForms": 2,
+          "/components/schemas/Account": 6,
           "/components/schemas/Amount": 7,
           "/components/schemas/AnalyticTypeCode": 5,
           "/components/schemas/Analytics": 6,
@@ -97,8 +99,7 @@
           "/components/schemas/Qty": 7,
           "/components/schemas/Rate": 7,
           "/schema/properties/basedOn": 1,
-          "/schema/properties/comment": 2,
-          "…": 8
+          "…": 9
         }
       },
       "x-source": {

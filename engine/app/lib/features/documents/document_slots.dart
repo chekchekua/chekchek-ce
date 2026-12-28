@@ -11,7 +11,7 @@ import 'document_extensions.dart';
 const documentForm = Slot<DocumentExtension>('documents.form');
 
 /// What [modules] add to the form of a [type] document: the additions for every
-/// type, then those for [type], each in module order (`lib/modules.dart`).
+/// type, then those for [type], each in module order (`edition/client/lib/modules.dart`).
 DocumentExtensions documentExtensionsOf(ActiveModules modules, String type) =>
     DocumentExtensions.merge([
       ...modules.of(documentForm),

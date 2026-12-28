@@ -1,10 +1,10 @@
 //! The periods for which the organization files the profit tax return J0100130: the rule of the
-//! reporting calendar (`regforms::FormPackage::filed_for`), the same one that `j0100130::fill`
-//! applies.
+//! reporting calendar (`module_sdk_ledger::xml::FormPackage::filed_for`), the same one that
+//! `j0100130::fill` applies.
 
 use chrono::Datelike;
-use engine::prelude::*;
-use regforms::TaxPeriodKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::TaxPeriodKind;
 
 use crate::queries::profit_tax_regime::regime;
 
@@ -16,7 +16,7 @@ use crate::queries::profit_tax_regime::regime;
 pub(super) fn files_period(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    period: &regforms::ReportPeriod,
+    period: &module_sdk_ledger::xml::ReportPeriod,
 ) -> Result<bool> {
     if period.kind() == TaxPeriodKind::Year {
         return Ok(true);

@@ -20,7 +20,7 @@
 //!   carries a `CHECK` (an open list, which grows with the modules, has none; see `store::codes`).
 //!
 //! The enum gets `ALL`, `const fn code`, `const fn label`, `parse` and the trait
-//! `store::codes::CodeEnum` (re-exported as `engine::codes::CodeEnum`). `FieldEnum` implements the
+//! `kernel::CodeEnum` (re-exported as `engine::codes::CodeEnum`). `FieldEnum` implements the
 //! trait as well ([`code_enum_impl`]), so a value of a field is a list of codes of the same kind.
 
 use proc_macro2::TokenStream;
@@ -55,7 +55,7 @@ pub fn closed(attrs: &[Attribute]) -> syn::Result<bool> {
 pub fn code_enum_impl(ty: &Ident, idents: &[&Ident], codes: &[&Expr], closed: bool) -> TokenStream {
     let msg = format!("two values of `{ty}` have one code");
     quote! {
-        impl ::engine::codes::CodeEnum for #ty {
+        impl __engine::codes::CodeEnum for #ty {
             const CODES: &'static [&'static str] = &[#(#codes),*];
             const CLOSED: bool = #closed;
             fn code(self) -> &'static str {
@@ -63,12 +63,12 @@ pub fn code_enum_impl(ty: &Ident, idents: &[&Ident], codes: &[&Expr], closed: bo
             }
             fn parse(code: &str) -> ::core::option::Option<Self> {
                 const ALL: &[#ty] = &[#(#ty::#idents,)*];
-                ALL.iter().copied().find(|v| ::engine::codes::CodeEnum::code(*v) == code)
+                ALL.iter().copied().find(|v| __engine::codes::CodeEnum::code(*v) == code)
             }
         }
 
         const _: () = ::core::assert!(
-            ::engine::codes::unique_codes(<#ty as ::engine::codes::CodeEnum>::CODES),
+            __engine::codes::unique_codes(<#ty as __engine::codes::CodeEnum>::CODES),
             #msg
         );
     }

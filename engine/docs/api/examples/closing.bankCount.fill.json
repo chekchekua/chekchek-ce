@@ -1,0 +1,131 @@
+{
+  "method": "closing.bankCount.fill",
+  "examples": [
+    {
+      "name": "Заповнити рахунками — обидва рахунки із залишком за обліком",
+      "description": "Сценарій «Інвентаризація коштів у банку: залишок за випискою менший за обліковий на 50,00 і більший на 1 USD — розбіжності в акті й попередження», крок 3 «Заповнити рахунками — обидва рахунки із залишком за обліком»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$closing.bank_count:ІБ-000001:2026-12-29",
+            "type": "closing.bank_count",
+            "org": "$org",
+            "number": "",
+            "date": "2026-12-29",
+            "seq": 0,
+            "status": "DRAFT",
+            "deletionMark": false,
+            "version": 0,
+            "basedOn": null,
+            "comment": "",
+            "header": {},
+            "tables": {
+              "bankAccounts": [],
+              "commission": []
+            },
+            "totals": {
+              "aboveBooks": "0.00",
+              "belowBooks": "0.00"
+            },
+            "parties": [],
+            "typeLabel": "Інвентаризація коштів у банку",
+            "org$": "ТОВ «Тестова організація»",
+            "availableActions": [
+              {
+                "id": "create",
+                "enabled": true
+              },
+              {
+                "id": "copy",
+                "enabled": false,
+                "reason": "Документ ще не записано"
+              },
+              {
+                "id": "edit",
+                "enabled": true
+              }
+            ],
+            "fieldStates": {
+              "number": {
+                "readOnly": true
+              }
+            }
+          },
+          "x-truncated": {
+            "/availableActions": 5
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$closing.bank_count:ІБ-000001:2026-12-29",
+          "type": "closing.bank_count",
+          "org": "$org",
+          "number": "",
+          "date": "2026-12-29",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {},
+          "tables": {
+            "bankAccounts": [
+              {
+                "bankAccount": "$bank",
+                "bookBalance": "20000.00",
+                "bankAccount$": "Поточний рахунок"
+              },
+              {
+                "bankAccount": "$usd_acc",
+                "bookBalance": "100.00",
+                "bankAccount$": "Валютний рахунок USD"
+              }
+            ],
+            "commission": []
+          },
+          "totals": {
+            "aboveBooks": "0.00",
+            "belowBooks": "0.00"
+          },
+          "parties": [],
+          "typeLabel": "Інвентаризація коштів у банку",
+          "org$": "ТОВ «Тестова організація»",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "closing/bank-count-statement-difference",
+        "step": 3,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

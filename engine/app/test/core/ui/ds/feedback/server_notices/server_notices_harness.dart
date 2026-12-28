@@ -21,6 +21,10 @@ class ServerNoticesHarness extends Harness {
   /// The messages of the notices, as shown.
   List<String> get messages => [for (final b in banners) b.message];
 
+  /// «Показати всіх» / «Згорнути» of the banner at [position].
+  ButtonHarness subjectsButton(int position) =>
+      button(Key('notice-subjects-$position'));
+
   /// The catalogue codes of the notices shown, in order.
   List<String> get codes => [
     for (final n in widgetAs<ServerNotices>().notices) n.code ?? '',

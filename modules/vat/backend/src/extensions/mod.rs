@@ -9,7 +9,7 @@ pub mod contract;
 pub mod item;
 pub mod purchase;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions of `contract`, `item` and the purchases (in this order).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

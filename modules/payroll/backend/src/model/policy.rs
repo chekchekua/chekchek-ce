@@ -10,14 +10,18 @@
 //! (`AccountingPolicy::section`).
 
 use chrono::NaiveDate;
-use engine::meta::Condition;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::year_frame::category;
 
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::policy_checks::PolicyChecks;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
-use kernel::Percent;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::policy_checks::PolicyChecks;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
+
+use crate::payroll::model::rates::ReliefKind;
 
 /// Key of the module's section of the policy.
 pub const POLICY_KEY: &str = PayrollPolicy::KEY;
@@ -32,12 +36,15 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     // reserve, the account of civil contracts), and section 13 is a reference appendix with the
     // conditions of pay the enterprise adopted. Without employees both are «не застосовується».
     m.policy(Policy::section(
-        PolicyOrderSection::new(POLICY_KEY, 9, SECTION_LABEL)
-            .applies(Visibility::flag(engine::ProfileFlag::HasEmployees)),
+        PolicyOrderSection::new(POLICY_KEY, 9, SECTION_LABEL).applies(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::HasEmployees,
+        )),
     ));
     m.policy(Policy::section(
         PolicyOrderSection::new(PAY_TERMS_SECTION, 13, PAY_TERMS_LABEL)
-            .applies(Visibility::flag(engine::ProfileFlag::HasEmployees))
+            .applies(Visibility::flag(
+                module_sdk_ledger::ProfileFlag::HasEmployees,
+            ))
             .appendix()
             .note(PAY_TERMS_NOTE)
             .printed(PAY_TERMS_IN_ORDER),
@@ -52,6 +59,21 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         // month of the policy.
         if let Some(e) = p.night_percent_error(ctx, req.valid_from)? {
             issues.errors.push(e);
+            return Ok(());
+        }
+        // The rates of ч. 14 ст. 8 Закону № 2464-VI are for the enterprises of organizations of
+        // persons with disabilities.
+        if p.esv_disabled_share_met
+            && ReliefKind::of_org(&ctx.catalog_item(&req.org)?)?
+                .is_none()
+        {
+            issues.errors.push(FieldError::new(
+                format!(
+                    "policy.{POLICY_KEY}.{}",
+                    PayrollPolicy::F.esv_disabled_share_met.name()
+                ),
+                "Ставки ЄСВ 5,3 % і 5,5 % — лише для підприємств громадських організацій осіб з інвалідністю (ч. 14 ст. 8 Закону № 2464-VI): спершу вкажіть «Ознаку платника ЄСВ» у картці організації",
+            ));
             return Ok(());
         }
         // «не створювати» is legal only for a micro-enterprise and a non-entrepreneurial society
@@ -69,7 +91,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
                 kept |= !PayrollPolicy::from_policy(&w)?.vacation_reserve;
             }
             use crate::payroll::rules::notices::PayrollCardNotice as C;
-            use engine::notice::Notice;
+            use module_sdk_ledger::notice::Notice;
             if kept {
                 issues.notice(
                     Notice::new(
@@ -98,10 +120,10 @@ pub const NO_RESERVE_WARNING: &str = "Забезпечення виплат ві
 /// non-entrepreneurial societies, the ones that compile «Фінансова звітність мікропідприємства»)
 /// «не створювати забезпечення наступних витрат і платежів (на виплату наступних відпусток
 /// працівникам…)»; a small enterprise (підпункт 1) has no such right. The category of the year
-/// comes from the single provider (`engine::year_frame::category`: recorded, computed from the
-/// previous year or taken from the card), not from the undated card: an enterprise that became
-/// micro on 1 January stops creating the reserve from that year. An unknown category is not treated
-/// as «мікро».
+/// comes from the single provider (`module_sdk_ledger::year_frame::category`: recorded, computed
+/// from the previous year or taken from the card), not from the undated card: an enterprise that
+/// became micro on 1 January stops creating the reserve from that year. An unknown category is not
+/// treated as «мікро».
 pub fn reserve_required(ctx: &dyn PostingReads, org: &Id, date: NaiveDate) -> Result<bool> {
     let Some(profile) = ctx.org_profile(org)? else {
         return Ok(false);
@@ -109,7 +131,7 @@ pub fn reserve_required(ctx: &dyn PostingReads, org: &Id, date: NaiveDate) -> Re
     if profile.is_fop() || !profile.flag("hasEmployees") {
         return Ok(false);
     }
-    if engine::year_frame::category::of_year(ctx, org, kernel::Year::of(date))?.micro() {
+    if category::of_year(ctx, org, Year::of(date))?.micro() {
         return Ok(false);
     }
     Ok(
@@ -193,14 +215,36 @@ pub enum AnnualBonusMethod {
     Months,
 }
 
+/// How the pay for the first half of the month is set (ст. 115 ч. 3 КЗпП: by the collective
+/// agreement or an act of the employer, not less than the pay for the time worked).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstHalfMethod {
+    /// The default: the salary for the days worked, the minimum of the law.
+    #[value(code = "WORKED_TIME", label = "За відпрацьований час")]
+    WorkedTime,
+    #[value(code = "SALARY_PERCENT", label = "Відсоток окладу")]
+    SalaryPercent,
+    /// The sum of the card of the employee, before the withholdings.
+    #[value(code = "FIXED_SUM", label = "Фіксована сума з картки працівника")]
+    FixedSum,
+    /// The sum of the card is what the employee gets on hand.
+    #[value(
+        code = "FIXED_NET_SUM",
+        label = "Фіксована сума з картки працівника «на руки»"
+    )]
+    FixedNetSum,
+}
+
 /// The retired values of the section, which are not legal choices: `MONTHS` of
 /// `annualBonusAvgMethod` contradicts Порядок № 100 п. 3 абз. 3.
-const RETIRED: &[engine::policy::RetiredValue] = &[engine::policy::RetiredValue {
-    path: "annualBonusAvgMethod",
-    from: "MONTHS",
-    to: "WORKED_DAYS",
-    why: "премія за період у середньому — лише за відпрацьованими робочими днями (Порядок № 100 п. 3 абз. 3)",
-}];
+const RETIRED: &[module_sdk_ledger::policy::RetiredValue] = &[
+    module_sdk_ledger::policy::RetiredValue {
+        path: "annualBonusAvgMethod",
+        from: "MONTHS",
+        to: "WORKED_DAYS",
+        why: "премія за період у середньому — лише за відпрацьованими робочими днями (Порядок № 100 п. 3 абз. 3)",
+    },
+];
 
 /// The `annualBonusAvgMethod` metadata without the retired value `MONTHS` (for the form, the
 /// `policy.set` check and the catalogue of the options). The enum keeps the variant for the
@@ -239,9 +283,9 @@ pub enum GphCostAccount {
 }
 
 impl GphCostAccount {
-    /// The account as the element of the entry ([`engine::costs::Class8Element`]).
-    pub fn element(self) -> engine::costs::Class8Element {
-        use engine::costs::Class8Element as E;
+    /// The account as the element of the entry ([`module_sdk_ledger::costs::Class8Element`]).
+    pub fn element(self) -> module_sdk_ledger::costs::Class8Element {
+        use module_sdk_ledger::costs::Class8Element as E;
         match self {
             GphCostAccount::Salaries => E::Salaries,
             GphCostAccount::OtherLabor => E::OtherLabor,
@@ -314,12 +358,12 @@ pub struct PayrollPolicy {
     )]
     #[option(element)]
     pub gph_settlement_account: GphSettlementAccount,
-    /// The account of class 8 of the fees under civil-law contracts ([`GphCostAccount`]); a gig
-    /// contract does not read it.
+    /// The account of class 8 of the fees under civil-law contracts ([`GphCostAccount`]); the fee
+    /// of a gig contract is always on 816.
     #[field(
         label = "Клас 8 для винагород за ЦПД",
         default_value(json!(GphCostAccount::Salaries.code())),
-        hint = "За схеми «Класи 8 і 9». 84 — лише якщо договір є придбанням послуг, а не оплатою праці: рядок 2520 ф. № 2 замість 2505"
+        hint = "За схеми «Класи 8 і 9». Винагорода за гіг-контрактом — завжди 816. 84 — лише якщо договір є придбанням послуг, а не оплатою праці: рядок 2520 ф. № 2 замість 2505"
     )]
     #[option(element)]
     pub gph_cost_account: GphCostAccount,
@@ -388,6 +432,38 @@ pub struct PayrollPolicy {
     )]
     #[option(org_setting)]
     pub idle_pay_percent: Option<Percent>,
+    /// The enterprise of an organization of persons with disabilities meets the conditions of ч. 14
+    /// ст. 8 Закону № 2464-VI, so its ESV is at 5,3 % or 5,5 %. The accountant says so: the law does
+    /// not name the period over which the shares are measured. The program shows the shares of the
+    /// month ([`crate::payroll::rules::disabled_share`]).
+    #[field(
+        label = "ЄСВ 5,3 % / 5,5 %: умови виконано",
+        default_value(json!(false)),
+        hint = "Лише для підприємств громадських організацій осіб з інвалідністю (ознака платника ЄСВ у картці організації): осіб з інвалідністю не менш як 50 % працюючих, їхній фонд оплати праці — не менш як 25 % витрат на оплату праці (ч. 14 ст. 8 Закону № 2464-VI)"
+    )]
+    #[option(org_setting, amounts)]
+    pub esv_disabled_share_met: bool,
+    /// The method of the pay for the first half of the month. A condition of pay, printed in the
+    /// appendix.
+    #[field(
+        label = "Зарплата за першу половину місяця",
+        default_value(json!(FirstHalfMethod::WorkedTime.code())),
+        hint = "Розмір установлює колективний договір або наказ. Менше за оплату відпрацьованого часу програма не нараховує (ст. 115 КЗпП)"
+    )]
+    #[option(org_setting, amounts)]
+    pub first_half_method: FirstHalfMethod,
+    #[field(
+        label = "Перша половина місяця, % окладу",
+        ctor = decimal,
+        range(0, 100),
+        hint = "До утримання податків",
+        visible_when(Condition::field_in(
+            Self::F.first_half_method,
+            &[FirstHalfMethod::SalaryPercent.code()]
+        ))
+    )]
+    #[option(org_setting, amounts)]
+    pub first_half_percent: Option<Percent>,
 }
 
 /// The clauses of the section: the elements of the accounting policy are clauses 9.1–9.4 of the
@@ -409,9 +485,9 @@ pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
             // On by default for a new employer that is not a micro-enterprise: the wizard asks for
             // the percentage and does not finish without it (by design). A micro-enterprise and an
             // organization without employees get the default of the metadata.
-            .default_by(engine::ProfileDefault(|p| {
-                (!p.holds(engine::ProfileFlag::Fop)
-                    && p.holds(engine::ProfileFlag::HasEmployees)
+            .default_by(module_sdk_ledger::ProfileDefault(|p| {
+                (!p.holds(module_sdk_ledger::ProfileFlag::Fop)
+                    && p.holds(module_sdk_ledger::ProfileFlag::HasEmployees)
                     && p.micro() == Some(false))
                 .then(|| json!(true))
             }))
@@ -473,6 +549,23 @@ pub fn clauses(_group: Option<&str>, o: FieldMeta) -> PolicyEntry {
             .printed_in_appendix()
             .norm_verified("Закон № 1045-XIV", "ст. 42 ч. 3", 2023, 12, 24)
             .into()
+    } else if name == f.esv_disabled_share_met.name() {
+        o.clause(9)
+            .of_section(PAY_TERMS_SECTION)
+            .norm_verified("Закон № 2464-VI", "ст. 8 ч. 14", 2026, 1, 26)
+            .into()
+    } else if name == f.first_half_method.name() {
+        o.clause(10)
+            .of_section(PAY_TERMS_SECTION)
+            .printed_in_appendix()
+            .norm_verified("КЗпП", "ст. 115 ч. 3", 2026, 11, 4)
+            .into()
+    } else if name == f.first_half_percent.name() {
+        o.clause(11)
+            .of_section(PAY_TERMS_SECTION)
+            .printed_in_appendix()
+            .norm_verified("КЗпП", "ст. 115 ч. 3", 2026, 11, 4)
+            .into()
     } else {
         // `idlePayPercent`
         o.clause(2)
@@ -502,7 +595,11 @@ impl PayrollPolicy {
     }
 
     /// Options of an organization on a date.
-    pub fn for_org(ctx: &dyn engine::BoundedReads, org: &Id, date: NaiveDate) -> Result<Self> {
+    pub fn for_org(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: NaiveDate,
+    ) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 
@@ -520,10 +617,10 @@ impl PayrollPolicy {
     /// `payroll.night_pay_min_percent`).
     pub fn night_percent_on(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         date: NaiveDate,
-    ) -> Result<(Percent, kernel::trace::Source)> {
+    ) -> Result<(Percent, module_sdk_ledger::kernel::trace::Source)> {
         match self.night_percent {
             Some(p) => Ok((
                 p,
@@ -579,6 +676,14 @@ impl PayrollPolicy {
                 "Для забезпечення виплат відпусток задайте відсоток від фонду оплати праці",
             ));
         }
+        if self.first_half_method == FirstHalfMethod::SalaryPercent
+            && self.first_half_percent.is_none_or(|p| p.is_zero())
+        {
+            errors.push(FieldError::new(
+                PayrollPolicy::F.first_half_percent.name(),
+                "Для зарплати за першу половину місяця у відсотках окладу задайте відсоток",
+            ));
+        }
         errors
     }
 }
@@ -586,7 +691,7 @@ impl PayrollPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::{FieldSet, TypedRow};
+    use module_sdk_ledger::typed::{FieldSet, TypedRow};
     use pretty_assertions::assert_eq;
     use rust_decimal_macros::dec;
 
@@ -609,6 +714,7 @@ mod tests {
         let p = PayrollPolicy::from_policy(&AccountingPolicy::default()).unwrap();
         assert!(!p.vacation_reserve);
         assert_eq!(p.reserve_percent(), None);
+
         // The default of the form (ст. 108 КЗпП: not less than 20 %).
         assert_eq!(p.night_percent, Some(Percent::from_int(20)));
         assert_eq!(
@@ -640,6 +746,7 @@ mod tests {
             p.gph_settlement_account,
             GphSettlementAccount::OtherPayments
         );
+
         // Form values come as strings; a blank one is not set.
         let p = PayrollPolicy::from_policy(&policy(
             json!({"vacationReserve": true, "vacationReservePercent": "20", "idlePayPercent": "", "nightPercent": null}),
@@ -677,13 +784,18 @@ mod tests {
         assert_eq!(uses.len(), PayrollPolicy::field_metas().len());
         let setup: Vec<&str> = uses
             .iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Form { setup: true, .. }))
+            .filter(|(_, u)| {
+                matches!(
+                    u,
+                    module_sdk_ledger::policy::OptionUse::Form { setup: true, .. }
+                )
+            })
             .map(|(f, _)| f.name.as_str())
             .collect();
         assert_eq!(setup, ["vacationReserve", "vacationReservePercent"]);
         assert!(
             uses.iter()
-                .all(|(_, u)| matches!(u, engine::policy::OptionUse::Form { .. }))
+                .all(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Form { .. }))
         );
     }
 }

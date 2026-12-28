@@ -6,7 +6,7 @@
 //! (Держстат also wants the district of Київ), so the program does not change it; it warns when the
 //! code is of a level the ДПС does not expect.
 
-use kernel::Katottg;
+use module_sdk_ledger::kernel::Katottg;
 
 /// The settlement Кривий Ріг (категорія «М»; Кодифікатор, редакції 14.01.2025 і 07.07.2026) is
 /// oblast 12, district 06, community 017, settlement 001: the first 10 digits of its own code and

@@ -9,28 +9,35 @@ pub mod print {
 
 mod checks;
 pub(crate) mod full_pay;
+pub(crate) mod lighter;
 mod pay;
+mod preview;
 use checks::*;
 pub(crate) use checks::{
-    cause_label, check_tenure, short_tenure_warning, sick_case_of, unaccrued_base_error,
+    assignment_late_warning, cause_label, check_tenure, short_tenure_warning, unaccrued_base_error,
     under_a_month_text,
 };
-use pay::{SickPay, diia_min_wage_warning, sum_t};
 
-use chrono::{Days, NaiveDate};
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::meta::derived::Derived;
-use engine::prelude::*;
-use kernel::trace::{Calc, Reason, Source, Unit, Val, Value};
+use chrono::NaiveDate;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::explain::text;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Unit, Val, Value};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::derived::Derived;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldValue;
 
 use crate::domain::average_stamp::{self, CalcWarnings};
+use crate::hr::calendar_days;
 use crate::hr::offered_sick_percent;
-use crate::hr::{Preview, average_gap_warning, check_absence, load_employee_opt, preview_inputs};
 use crate::hr::{Timeline, doc_types};
-use crate::hr::{calendar_days, split_by_month};
-use crate::payroll::calc::average::{Average, AverageInputs, AverageResult};
+use crate::hr::{average_gap_warning, check_absence, load_employee_opt, preview_inputs};
+use crate::payroll::calc::average::{AverageInputs, AverageResult, PaidAverage};
 use crate::payroll::calc::sick::month_part_t;
+pub(crate) use crate::payroll::calc::sick::sick_case_of;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::average::avg_reasons as r;
 use crate::payroll::domain::rules::average::benefit_params as bp;
@@ -38,17 +45,19 @@ use crate::payroll::explain::average as rule;
 use crate::payroll::model::catalogs::accrual_kind::SickPercent;
 use crate::payroll::model::rates;
 use crate::payroll::registers::payroll_accruals::history_bound;
+use crate::payroll::rules::benefit_month;
 use crate::payroll::rules::notices::PayrollDocNotice as N;
 use crate::payroll::rules::notices::PayrollNotice;
-use engine::kinds::Employee;
-use engine::notice::Notice;
-use engine::typed::{
-    AnyDocRef, DocDraft, DocFields, DocInvariants, DocTotals, FieldEnum, FieldId, Ref, TypedRow,
+use module_sdk_ledger::kernel::Days as DayCount;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::notice::{Notice, NoticeCatalog};
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldId, Ref,
+    TypedRow,
 };
-use kernel::Days as DayCount;
-use kernel::Percent;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Тимчасова непрацездатність».
     pub SickLeave = crate::hr::doc_types::SICK_LEAVE
 );
@@ -56,7 +65,50 @@ engine::document_kind!(
 /// «Тимчасова непрацездатність» (листок непрацездатності).
 pub struct SickLeaveType;
 
-engine::typed_document!(SickLeave => header = SickLeaveHeader, totals = SickLeaveTotals);
+module_sdk_ledger::typed_document!(
+    SickLeave => header = SickLeaveHeader, tables = SickLeaveTables, totals = SickLeaveTotals
+);
+
+/// The table parts of «Тимчасова непрацездатність».
+#[derive(DocTables, Debug, Clone, PartialEq)]
+pub struct SickLeaveTables {
+    #[table(label = "Легша робота за місяцями")]
+    pub lighter_work: Vec<LighterWorkLine>,
+}
+
+/// The benefit of a month of the lighter work (ч. 8 ст. 15 Закону № 1105-XIV), computed by the
+/// fill ([`lighter`]).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct LighterWorkLine {
+    #[field(label = "Місяць", read_only)]
+    pub month: Period,
+    #[field(label = "З", read_only)]
+    pub from: NaiveDate,
+    #[field(label = "По", read_only)]
+    pub to: NaiveDate,
+    #[field(label = "Днів", read_only)]
+    pub days: i64,
+    #[field(
+        label = "За загальними правилами",
+        read_only,
+        hint = "Середньоденна × відсоток стажу × календарні дні легшої роботи"
+    )]
+    pub benefit_by_rules: Amount,
+    #[field(
+        label = "Зарплата за легшу роботу",
+        read_only,
+        hint = "З проведених розрахунків зарплати: за дні легшої роботи цього місяця, з преміями й індексацією"
+    )]
+    pub wages: Amount,
+    #[field(
+        label = "Не більше ніж",
+        read_only,
+        hint = "Середньоденна × календарні дні мінус зарплата за легшу роботу: разом із нею допомога не перевищує попередньої зарплати (ч. 8 ст. 15 Закону № 1105-XIV)"
+    )]
+    pub benefit_max: Amount,
+    #[field(label = "Сума допомоги", read_only)]
+    pub amount: Amount,
+}
 
 /// The cause of a temporary disability: who pays the first days (ст. 15, 22 Закону № 1105-XIV).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +129,29 @@ pub enum SickCause {
         label = "Догляд за дитиною до 3 років (з інвалідністю — до 18) у разі хвороби матері"
     )]
     ChildUnder3Care,
+    /// П. 5 ч. 1, ч. 10 ст. 15 Закону № 1105-XIV: care of a child under 14, or of a child with a
+    /// disability under 18, while the child gets rehabilitation. The Fund pays from the first day
+    /// for the whole period, without the 14 days of ч. 3.
+    #[value(
+        code = "CHILD_REHABILITATION_CARE",
+        label = "Догляд за дитиною на період реабілітаційної допомоги"
+    )]
+    ChildRehabilitationCare,
+    /// П. 9 ч. 1, ч. 9 ст. 15 Закону № 1105-XIV: prosthetics and orthotics in an in-patient
+    /// hospital. The Fund pays from the first day for the whole stay.
+    #[value(
+        code = "PROSTHETICS_INPATIENT",
+        label = "Протезування з поміщенням у стаціонар протезно-ортопедичного підприємства"
+    )]
+    ProstheticsInpatient,
+    /// П. 8 ч. 1, ч. 8 ст. 15 Закону № 1105-XIV: a temporary transfer by a medical certificate to a
+    /// lighter, lower-paid work. The employee works; the Fund tops the wages up from the first day
+    /// for at most two months ([`crate::payroll::calc::lighter_work`]).
+    #[value(
+        code = "LIGHTER_WORK",
+        label = "Переведення на легшу, нижчеоплачувану роботу"
+    )]
+    LighterWork,
     /// П. 7 ч. 1 ст. 15 Закону № 1105-XIV: the employer pays the first 5 days.
     #[value(
         code = "QUARANTINE",
@@ -116,7 +191,8 @@ impl SickCause {
     /// частини першої цієї статті, здійснюється за рахунок коштів роботодавця», where п. 1 is
     /// «захворювання або травма, не пов'язана з нещасним випадком на виробництві» and п. 7 is
     /// «самоізоляція, обсервація під час карантину». The Fund pays from the first day for care of a
-    /// sick child (ч. 3 ст. 15) or of a sick family member and «карантин (протиепідемічні заходи)»;
+    /// sick child (ч. 3 ст. 15) or of a sick family member, «карантин (протиепідемічні заходи)»,
+    /// prosthetics in an in-patient hospital (ч. 9) and care of a child in rehabilitation (ч. 10);
     /// an accident at work and an occupational disease have their own days
     /// ([`Self::is_work_injury`]).
     pub fn employer_pays_first_days(self) -> bool {
@@ -125,6 +201,9 @@ impl SickCause {
             Self::Care
             | Self::ChildCare
             | Self::ChildUnder3Care
+            | Self::ChildRehabilitationCare
+            | Self::ProstheticsInpatient
+            | Self::LighterWork
             | Self::Epidemic
             | Self::Occupational
             | Self::WorkAccident => false,
@@ -133,9 +212,14 @@ impl SickCause {
 
     /// The cause code in the Електронний реєстр листків непрацездатності (Порядок № 28-1, дод. 1,
     /// примітки 3, 5, 8): 1 is «захворювання або травма, не пов'язані з нещасним випадком на
-    /// виробництві».
+    /// виробництві». Примітка 3 names no code for the care of a child in rehabilitation, so it is
+    /// empty: the accountant copies it from the certificate.
     pub fn eln_code(self) -> &'static str {
         match self {
+            Self::ChildRehabilitationCare => "",
+            Self::ProstheticsInpatient => "10",
+            // Known from a retelling of the list, not from its official text.
+            Self::LighterWork => "8",
             Self::Illness | Self::Injury => "1",
             Self::ChildCare => "3",
             Self::ChildUnder3Care => "4",
@@ -171,7 +255,7 @@ pub enum IsolationPay {
     /// Cabinet of Ministers is in force on that day (the text of the law in force does not require
     /// one).
     Percent {
-        percent: kernel::Percent,
+        percent: module_sdk_ledger::kernel::Percent,
         source: Source,
         warning: Option<String>,
     },
@@ -191,7 +275,7 @@ pub enum IsolationPay {
 /// resident is paid as for any other cause, that is, the salary the contributions were paid from
 /// (the end of the same ч. 2, Закон № 1667-IX), with or without a quarantine.
 pub fn isolation_pay(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     emp: Option<&crate::hr::Employee>,
     start: NaiveDate,
     cause: &str,
@@ -229,7 +313,7 @@ pub fn isolation_pay(
         return Ok(IsolationPay::Tenure);
     };
     let pct = percent.value().normalize().to_string().replace('.', ",");
-    let day = kernel::format_date_ua(start);
+    let day = module_sdk_ledger::kernel::format_date_ua(start);
     match (rule, quarantine) {
         (_, true) => Ok(IsolationPay::Percent {
             percent,
@@ -239,7 +323,7 @@ pub fn isolation_pay(
         (IsolationRule::QuarantineOnly, false) => Ok(IsolationPay::NoQuarantine {
             warning: format!(
                 "З {} допомога за самоізоляцію, обсервацію в розмірі {pct} % середньої заробітної плати незалежно від стажу виплачується лише на період карантину, встановленого Кабінетом Міністрів України (ч. 2 ст. 17 Закону № 1105-XIV у ред. {}); на {day} карантину немає — відсоток за страховим стажем. Перевірте причину в ЕЛН",
-                kernel::format_date_ua(rule_v.valid_from),
+                module_sdk_ledger::kernel::format_date_ua(rule_v.valid_from),
                 rule_v.act,
             ),
         }),
@@ -256,7 +340,7 @@ pub fn isolation_pay(
             let lead = match ended {
                 Some(to) => format!(
                     "Карантин COVID-19 відмінено з 24:00 {}",
-                    kernel::format_date_ua(to)
+                    module_sdk_ledger::kernel::format_date_ua(to)
                 ),
                 None => {
                     format!("Карантину, встановленого Кабінетом Міністрів України, на {day} немає")
@@ -306,24 +390,30 @@ pub struct SickLeaveHeader {
         hint = "Графа 9 заяви-розрахунку до ПФУ: первинний листок — 1, продовження — 2"
     )]
     pub continuation: bool,
+    /// П. 25 Порядку № 1266: the base period of the case is that of its primary leave. Read only
+    /// when the leaves before this continuation are not in the program
+    /// ([`crate::payroll::calc::sick::OutsideCase`]).
+    #[field(
+        label = "Середньоденна за первинним листком",
+        visible_when(Condition::field_in(Self::F.continuation, &["true"])),
+        hint = "Лише коли попереднього листка випадку немає в програмі (його оплачено в іншій програмі): середньоденна, з якої нараховано первинний листок, з усіма знаками. Розрахунковий період випадку — перед місяцем первинного листка (п. 25 Порядку № 1266)"
+    )]
+    pub case_avg_daily: Option<Exact>,
+    /// Ч. 2, 3, 4 ст. 15 Закону № 1105-XIV: the employer's first days and the limits of a care are
+    /// counted for the case.
+    #[field(
+        label = "Уже оплачено днів за попередніми листками",
+        visible_when(Condition::field_in(Self::F.continuation, &["true"])),
+        hint = "Лише коли попереднього листка випадку немає в програмі: скільки календарних днів випадку вже оплачено. На них зменшуються перші дні коштом роботодавця, а для догляду — межа днів допомоги (дні стаціонару з дитиною не рахуйте) (ст. 15 Закону № 1105-XIV)"
+    )]
+    pub case_paid_days: Option<i64>,
     #[field(
         label = "Причина непрацездатності",
         default_value(json!(SickCause::Illness.code()))
     )]
     pub cause: Option<SickCause>,
-    #[field(label = "Дата початку", derived(crate::documents::follow::DOCUMENT_DATE_RULE, &["date"]))]
-    pub start_date: NaiveDate,
-    #[field(label = "Дата закінчення", key)]
-    pub end_date: NaiveDate,
-    #[field(
-        label = "Відсоток оплати за стажем",
-        hint = "Типово — з картки працівника; коли там порожньо — за страховим стажем, унесеним у картку фізичної особи. Незалежно від стажу 100 % — працівникам резидента Дія Сіті й пільговим категоріям (п. 5, 6 ч. 1 ст. 17 Закону № 1105-XIV)",
-        derived(
-            "payroll.sickPercent",
-            &["employee", "cause", "childChernobyl", "isolationProfession", "startDate"]
-        )
-    )]
-    pub percent: Option<SickPercent>,
+    // The conditions stand before the dates: the form shows the groups in the order of their first
+    // fields, and the percent and the days depend on the conditions.
     /// The full benefit of a self-isolation regardless of the tenure ([`isolation_pay`]).
     #[field(
         label = "Самоізоляція: медичний працівник або фахівець з реабілітації",
@@ -355,6 +445,19 @@ pub struct SickLeaveHeader {
         hint = "Лише для причини «Догляд за хворим членом сім'ї»: з урахуванням тяжкості хвороби члена сім'ї та побутових обставин допомога — не більш як за 7 календарних днів, інакше — за 3 (ч. 4 ст. 15 Закону № 1105-XIV)"
     )]
     pub care_exceptional: bool,
+    #[field(label = "Дата початку", derived(crate::documents::follow::DOCUMENT_DATE_RULE, &["date"]))]
+    pub start_date: NaiveDate,
+    #[field(label = "Дата закінчення", key)]
+    pub end_date: NaiveDate,
+    #[field(
+        label = "Відсоток оплати за стажем",
+        hint = "Типово — з картки працівника; коли там порожньо — за страховим стажем, унесеним у картку фізичної особи. Незалежно від стажу 100 % — працівникам резидента Дія Сіті й пільговим категоріям (п. 5, 6 ч. 1 ст. 17 Закону № 1105-XIV)",
+        derived(
+            "payroll.sickPercent",
+            &["employee", "cause", "childChernobyl", "isolationProfession", "startDate"]
+        )
+    )]
+    pub percent: Option<SickPercent>,
     /// Ч. 4 ст. 12, ч. 2 ст. 14 Закону № 1105-XIV: the tenure is taken from the register of
     /// insured persons, never from the months kept in this program.
     #[field(
@@ -456,7 +559,7 @@ pub struct SickLeaveHeader {
     /// окремий рахунок».
     #[field(
         label = "Дата рішення про призначення допомоги",
-        hint = "Рішення комісії із соцстрахування (уповноваженого). Заява-розрахунок до ПФУ — не пізніше 5 робочих днів після нього (п. 4 Порядку № 28-1)"
+        hint = "Рішення комісії із соцстрахування (уповноваженого). Лікарняні (крім переведення на легшу роботу) нараховує зарплата місяця рішення; поки дати немає — місяця, у якому листок закрито. Заява-розрахунок до ПФУ — не пізніше 5 робочих днів після нього (п. 4 Порядку № 28-1). Саме рішення — не пізніше 10 робочих днів з дня, коли листок вважається виданим: через 7 днів після закриття (ч. 1 ст. 24 Закону № 1105-XIV, наказ МОЗ № 1234)"
     )]
     pub commission_date: Option<NaiveDate>,
     #[field(label = "Заяву-розрахунок подано до ПФУ")]
@@ -484,7 +587,7 @@ pub struct SickLeaveTotals {
 }
 
 fn employer_days_after_dismissal_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     start: NaiveDate,
 ) -> Result<Option<Notice>> {
@@ -502,7 +605,7 @@ fn employer_days_after_dismissal_warning(
     if employer == 0 {
         return Ok(None);
     }
-    let employer_to = kernel::dates::add_days(start, employer - 1).min(end);
+    let employer_to = dates::add_days(start, employer - 1).min(end);
     let tl = Timeline::load(ctx, &doc.org, &emp)?;
     if !tl.is_employed_on(start) || tl.employed_throughout(start, employer_to) {
         return Ok(None);
@@ -529,322 +632,10 @@ pub fn paid_after_dismissal(cause: &str) -> bool {
     PAID_AFTER_DISMISSAL.contains(&cause)
 }
 
-impl SickLeaveType {
-    /// The fill calculation, with the warnings about the sum at the expense of the Pension Fund
-    /// (the reasons with tone «warning» in its explanation:
-    /// [`crate::payroll::calc::average::pfu_daily_rounded`], [`diia_min_wage_warning`]) and with
-    /// what the calculation stamp keeps of its average ([`Based`]).
-    fn preview_warned(
-        ctx: &dyn engine::BoundedReads,
-        doc: &mut Document,
-    ) -> Result<Option<(Preview, Vec<Reason>, Based)>> {
-        let f = SickLeaveHeader::F;
-        let (Ok(Some(start)), Ok(Some(end))) =
-            (doc.header.read(f.start_date), doc.header.read(f.end_date))
-        else {
-            return Ok(None);
-        };
-        if end < start {
-            return Ok(None);
-        }
-        let Some(emp) = load_employee_opt(ctx, doc)? else {
-            return Ok(None);
-        };
-        let cause = cause_code(doc)?;
-        let profession = doc.header.read(f.isolation_profession)?;
-        // Self-isolation is paid at the percentage set by law regardless of the tenure (ч. 2 ст. 17
-        // Закону № 1105-XIV), so the percentage by tenure is not asked for.
-        let isolation = match isolation_pay(ctx, Some(&emp), start, &cause, profession)? {
-            IsolationPay::Percent {
-                percent, source, ..
-            } => Some((percent.value(), source)),
-            IsolationPay::Tenure | IsolationPay::NoQuarantine { .. } => None,
-        };
-        // The percentage by tenure is derived ([`derive_percent`]). The cases of [`full_by_cause`]
-        // get 100 % regardless of the tenure, which also overrides a percentage chosen by hand
-        // before the cause or the flag was set.
-        if isolation.is_none()
-            && full_by_cause(doc)?
-            && engine::meta::derived::is_manual(&doc.header, f.percent.name())
-            && doc.header.read(f.percent)? != Some(SickPercent::Full)
-        {
-            let full = engine::typed::FieldValue::write_value(&SickPercent::Full);
-            engine::meta::derived::set_manual_value(&mut doc.header, f.percent.name(), full);
-        }
-        let percent = match (&isolation, doc.header.read(f.percent)?) {
-            (Some((p, _)), _) => Some(*p),
-            (None, Some(p)) => Some(p.pay_percent(ctx, start)?.value()),
-            (None, None) if full_pay::full_pay(ctx, &emp, start)? => {
-                Some(SickPercent::Full.pay_percent(ctx, start)?.value())
-            }
-            (None, None) => None,
-        };
-        let short_tenure = doc.header.read(f.short_tenure)?.is_some_and(|b| b);
-        // A continuation belongs to the case of its primary leave: it uses the base period of the
-        // case (Порядок № 1266, п. 25) and the employer's first days of the case minus those the
-        // leaves before it had (абз. 2 ч. 2 ст. 15 Закону № 1105-XIV). Under ч. 3, 4 ст. 15 Закону
-        // № 1105-XIV care is paid for at most the days set by law, and a continuation gets the rest
-        // of them. Until 2023, seasonal or temporary work had the limit of 75 days a year
-        // (`calc::sick::sick_terms`).
-        let terms =
-            crate::payroll::calc::sick::sick_terms_of(ctx, doc, &emp, ((start, end), &cause))?;
-        let case = terms.case;
-        // Reads the history once: whether the employee had been employed for less than a calendar
-        // month before the insured case, and the average of the base period of the case with the
-        // gaps in its base. These give the warnings of the document and its refusal to post. The
-        // same pass takes the fingerprint of the base (the calculation stamp).
-        let date = doc.date;
-        let (hired, result, based) = preview_inputs(ctx, doc, &emp, |i| {
-            let result = i.order_1266(ctx, case.start, short_tenure)?;
-            let hired = i.under_a_month(case.start);
-            let based = Based {
-                prints: i.base_print(result.average())?.into_iter().collect(),
-                warnings: base_warnings(ctx, &result, hired, case.start, date)?,
-                refusal: refusal(ctx, &result, hired, date)?,
-            };
-            Ok((hired, result, based))
-        })?;
-        // With less than a calendar month of employment (п. 27) no benefit is assigned: the sums
-        // are zero, the absence is kept (the days are not paid as salary), and the warning says
-        // where to enter the sum determined outside the program.
-        if let Some(hired) = hired {
-            doc.header.write(f.avg_daily, Amount::ZERO);
-            doc.header.write(f.employer_amount, Amount::ZERO);
-            doc.header.write(f.pfu_amount, Amount::ZERO);
-            doc.totals.write(SickLeaveTotals::F.total, Amount::ZERO);
-            return Ok(Some((
-                Preview {
-                    daily: Amount::ZERO,
-                    note: under_a_month_text(ctx, hired, case.start, doc.date, false)?,
-                },
-                Vec::new(),
-                based,
-            )));
-        }
-        let avg = result.preliminary();
-        let employer_days = terms.employer_days;
-        let total = i64::from(calendar_days(start, end));
-        let paid_to = terms.paid_to;
-        // If no day is paid, the paid period is empty: it ends before the start.
-        let (paid, paid_to) = match paid_to {
-            Some(t) => (i64::from(calendar_days(start, t)), t),
-            None => (0, start - Days::new(1)),
-        };
-        let employer = paid.min(employer_days);
-        let pfu = paid - employer;
-        // No percent — no sums: the days and the average are known ([`percent_missing`] refuses the
-        // posting); any percent of no earnings is nothing.
-        let percent = match percent {
-            Some(p) => p,
-            None if avg.daily.is_zero() => kernel::Percent::ZERO.value(),
-            None => {
-                let h = &mut doc.header;
-                h.write(f.total_days, DayCount::new(total));
-                h.write(f.employer_days, DayCount::new(employer));
-                h.write(f.pfu_days, DayCount::new(pfu));
-                h.write(f.benefit_unpaid_days, DayCount::new(total - paid));
-                h.write(f.seasonal_year_limit, terms.year_limited);
-                doc.totals.write(SickLeaveTotals::F.total, Amount::ZERO);
-                let ex = ctx.explain();
-                if ex.is_on() {
-                    ex.put(|| Subject::field(f.avg_daily.name()), avg.shown_trace());
-                }
-                return Ok(Some((
-                    Preview {
-                        daily: avg.daily,
-                        note: avg.explain(),
-                    },
-                    Vec::new(),
-                    based,
-                )));
-            }
-        };
-        let employer_to = kernel::dates::add_days(start, employer.max(1) - 1);
-        // Computes the amounts with their traces (rule `payroll.sick_pay`). Each month part is
-        // `average × days × percent / 100`, rounded once; a part without days pays nothing and is
-        // left out.
-        let ex = ctx.explain();
-        let percent_src = match &isolation {
-            Some((_, src)) => Some(src.clone()),
-            None if !doc.header.blank_at(f.percent) => {
-                Some(Source::field(SickLeaveHeader::F.percent.name()))
-            }
-            None => None,
-        };
-        let (mut ce, mut cp) = (ex.calc(), ex.calc());
-        // Splits the paid days of each payer by month. A part without days pays nothing and is left
-        // out; nobody pays the days after `paid_to`.
-        let (mut employer_months, mut pfu_months) = (Vec::new(), Vec::new());
-        for (period, f, t) in split_by_month(start, paid_to) {
-            let part_employer = if employer > 0 && f <= employer_to {
-                i64::from(calendar_days(f, t.min(employer_to)))
-            } else {
-                0
-            };
-            if part_employer > 0 {
-                employer_months.push((period, f, t.min(employer_to)));
-            }
-            if i64::from(calendar_days(f, t)) > part_employer {
-                let from = if part_employer > 0 {
-                    employer_to + Days::new(1)
-                } else {
-                    f
-                };
-                pfu_months.push((period, from, t));
-            }
-        }
-        // Under ч. 3 ст. 17 Закону № 1105-XIV the benefit «в розрахунку на місяць» does not exceed
-        // the maximum ESV base.
-        let month_cap = crate::payroll::calc::average::benefit_month_cap(ctx, start)?;
-        let pay = SickPay {
-            percent: Percent::new(percent),
-            percent_src: percent_src.as_ref(),
-            month_cap: month_cap.as_ref(),
-            paid: (start, paid_to),
-        };
-        let employer_parts = pay.employer_parts_t(&mut ce, &avg, &employer_months);
-        let employer_by_month: Vec<(Period, Amount)> = employer_months
-            .iter()
-            .zip(&employer_parts)
-            .map(|((p, _, _), v)| (*p, v.amount()))
-            .collect();
-        let fund = pay.pfu_parts_t(&mut cp, &avg, &pfu_months, &employer_by_month);
-        let (pfu_parts, pfu_capped) = (fund.parts, fund.capped);
-        // The part of the Pension Fund benefit that the monthly cap cut only because the employer's
-        // days count towards it.
-        let mut cc = ex.calc();
-        let cut_parts: Vec<Val> = fund
-            .employer_cut
-            .iter()
-            .map(|(within, after)| {
-                let w = cc.amount("fundWithinCap", *within, Source::Input);
-                let a = cc.amount("fundAfterCap", *after, Source::Input);
-                cc.sub(&w, &a)
-            })
-            .collect();
-        let employer_cut: Amount = fund.employer_cut.iter().map(|(w, a)| *w - *a).sum();
-        let label = cause_label(&cause);
-        let employer_v = sum_t(&mut ce, &employer_parts);
-        let employer_v = if employer > 0 {
-            ce.because(employer_v, || {
-                Reason::new(r::SICK_EMPLOYER_DAYS)
-                    .param("days", Value::days(employer))
-                    .param("cause", Value::text(label))
-            })
-        } else {
-            ce.note(|| Reason::new(r::SICK_FUND_FROM_FIRST_DAY).param("cause", Value::text(label)));
-            employer_v
-        };
-        let pfu_v = sum_t(&mut cp, &pfu_parts);
-        if employer > 0 {
-            cp.note(|| Reason::new(r::SICK_FUND_DAYS).param("days", Value::days(pfu)));
-        } else {
-            cp.note(|| Reason::new(r::SICK_FUND_FROM_FIRST_DAY).param("cause", Value::text(label)));
-        }
-        if paid < total {
-            cp.note(|| {
-                crate::payroll::calc::sick::care_days_limit_reason(paid, label, total - paid)
-            });
-        }
-        // Records the explanations of «Днів без оплати» and of the cut by the monthly cap.
-        if paid < total {
-            let mut cd = ex.calc();
-            let all = cd.days("leaveDays", total, || Source::calendar(start, end));
-            let paid_v = cd.days("paidDays", paid, || Source::calendar(start, paid_to));
-            let unpaid = cd.sub(&all, &paid_v);
-            let unpaid = cd.because(unpaid, || {
-                crate::payroll::calc::sick::care_days_limit_reason(paid, label, total - paid)
-            });
-            ex.put(
-                || Subject::field(f.benefit_unpaid_days.name()),
-                cd.finish(rule::SICK_PAY, &unpaid),
-            );
-        }
-        if !cut_parts.is_empty() {
-            let cut_v = sum_t(&mut cc, &cut_parts);
-            ex.put(
-                || Subject::field(f.month_cap_employer_cut.name()),
-                cc.finish(rule::SICK_PAY, &cut_v),
-            );
-        }
-        let employer_amount = employer_v.amount();
-        let pfu_amount = pfu_v.amount();
-        // Collects the warnings about the sum of the заява-розрахунок. They appear in the
-        // explanation of `pfuAmount`, the warnings of the document, the print form and «Дані для
-        // заяви-розрахунку до ПФУ».
-        let mut warnings = Vec::new();
-        if !pfu_capped {
-            // Not for a part that a cap reduced: the cap has its own warning
-            // (`SICK_DIIA_CAP_SHARE_ROUNDED`).
-            warnings.extend(crate::payroll::calc::average::pfu_daily_rounded(
-                kernel::Exact::new(avg.daily_exact()),
-                avg.daily,
-                kernel::Percent::new(percent),
-                pfu,
-                pfu_amount,
-            ));
-        }
-        if let Some(w) = diia_min_wage_warning(
-            &avg,
-            pfu_amount,
-            || {
-                preview_inputs(ctx, doc, &emp, |i| {
-                    i.order_1266_diia_accrued(ctx, case.start, short_tenure)
-                        .map(AverageResult::preliminary)
-                })
-            },
-            |c, alt| {
-                pay.pfu_parts_t(c, alt, &pfu_months, &employer_by_month)
-                    .parts
-            },
-        )? {
-            warnings.push(w);
-        }
-        for w in &warnings {
-            let w = w.clone();
-            cp.note(move || w);
-        }
-        let h = &mut doc.header;
-        h.write(f.total_days, DayCount::new(total));
-        h.write(f.employer_days, DayCount::new(employer));
-        h.write(f.pfu_days, DayCount::new(pfu));
-        h.write(f.benefit_unpaid_days, DayCount::new(total - paid));
-        h.write(f.seasonal_year_limit, terms.year_limited);
-        if employer_cut.is_positive() {
-            h.write(f.month_cap_employer_cut, employer_cut);
-        } else {
-            h.unset(f.month_cap_employer_cut);
-        }
-        h.write(f.employer_amount, employer_amount);
-        h.write(f.pfu_amount, pfu_amount);
-        doc.totals
-            .write(SickLeaveTotals::F.total, employer_amount + pfu_amount);
-        ex.put(
-            || Subject::field(f.employer_amount.name()),
-            ce.finish(rule::SICK_PAY, &employer_v),
-        );
-        ex.put(
-            || Subject::field(f.pfu_amount.name()),
-            cp.finish(rule::SICK_PAY, &pfu_v),
-        );
-        if ex.is_on() {
-            ex.put(|| Subject::field(f.avg_daily.name()), avg.shown_trace());
-        }
-        Ok(Some((
-            Preview {
-                daily: avg.daily,
-                note: avg.explain(),
-            },
-            warnings,
-            based,
-        )))
-    }
-}
-
 /// The fill of the form ([`DocumentType::fill`]) and the computation the check of a document paid
 /// by an average repeats (`average_check`, `payroll.average_up_to_date`): one body over the
 /// bounded reads.
-pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub(crate) fn compute(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let f = SickLeaveHeader::F;
     let h = &mut doc.header;
     h.unset(f.total_days);
@@ -857,7 +648,13 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     h.unset(f.employer_amount);
     h.unset(f.pfu_amount);
     h.unset(f.calculation);
-    match SickLeaveType::preview_warned(ctx, doc)? {
+    // Empty, not absent: a document holds every table of its type. The fill of a lighter work writes
+    // the months.
+    doc.tables.insert(
+        SickLeaveTables::F.lighter_work.name().to_string(),
+        Vec::new(),
+    );
+    match preview::preview_warned(ctx, doc)? {
         Some((p, warnings, based)) => {
             doc.header.write(f.avg_daily, p.daily);
             doc.header.write(f.calculation, p.note);
@@ -891,7 +688,7 @@ struct Based {
 /// Why the sick leave is not posted: a month of its base is worked but not accrued yet. With less
 /// than a calendar month of employment it is posted, without the benefit.
 fn refusal(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     result: &AverageResult,
     hired: Option<NaiveDate>,
     date: NaiveDate,
@@ -903,33 +700,55 @@ fn refusal(
         .map(|text| FieldError::new(SickLeaveHeader::F.avg_daily.name(), text)))
 }
 
-/// The warnings on `avgDaily` about the base period of the average of a sick leave: its gaps and
-/// employment of less than a calendar month. The open document and the stamp of its fill report the
-/// same ones.
-fn base_warnings(
-    ctx: &dyn engine::BoundedReads,
-    result: &AverageResult,
-    hired: Option<NaiveDate>,
+/// The warnings on `avgDaily` about the gaps in the base period of the average of a sick leave. The
+/// open document and the stamp of its fill report the same ones.
+fn base_warnings(result: &AverageResult) -> Vec<FieldError> {
+    result.gap_warnings(SickLeaveHeader::F.avg_daily.name())
+}
+
+/// Why the sums of the leave are zero: less than a calendar month of employment before the case
+/// ([`under_a_month_text`]). It reads the personnel history only, so the form gives it too, and it
+/// comes before every other warning of the document: they are about sums it does not have.
+fn under_a_month_notice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    emp: Option<&crate::hr::Employee>,
     start: NaiveDate,
-    date: NaiveDate,
-) -> Result<Vec<FieldError>> {
-    let field = SickLeaveHeader::F.avg_daily.name();
-    let mut w = result.gap_warnings(field);
-    if let Some(hired) = hired {
-        w.push(
-            Notice::on(
-                PayrollNotice::EmployedUnderAMonth,
-                FieldError::new(field, under_a_month_text(ctx, hired, start, date, false)?),
-            )
-            .into_field_error(),
-        );
-    }
-    Ok(w)
+) -> Result<Option<Notice>> {
+    let Some(emp) = emp else {
+        return Ok(None);
+    };
+    let case = sick_case_of(ctx, doc, &emp.id, (start, &cause_code(doc)?))?;
+    let timeline = Timeline::load(ctx, &doc.org, emp)?;
+    let Some(hired) = case.hired_under_a_month(&timeline) else {
+        return Ok(None);
+    };
+    Ok(Some(Notice::on(
+        PayrollNotice::EmployedUnderAMonth,
+        FieldError::new(
+            SickLeaveHeader::F.avg_daily.name(),
+            under_a_month_text(ctx, hired, case.start, doc.date, false)?,
+        ),
+    )))
+}
+
+/// Whether the sums of a sick leave are determined outside the program: the document has none, and
+/// the accountant enters them as a row of «Нарахування зарплати» ([`under_a_month_notice`]).
+pub(crate) fn sums_entered_by_hand(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    emp: &crate::hr::Employee,
+    start: NaiveDate,
+) -> Result<bool> {
+    Ok(under_a_month_notice(ctx, doc, Some(emp), start)?.is_some())
 }
 
 /// The warnings on `pfuAmount` about the sum at the expense of the Pension Fund, as the explanation
 /// gives them: the catalogue notices for their reasons.
-fn pfu_notices(ctx: &dyn engine::BoundedReads, warnings: &[Reason]) -> Result<Vec<Notice>> {
+fn pfu_notices(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    warnings: &[Reason],
+) -> Result<Vec<Notice>> {
     let rule = ctx.app().calc_rule(rule::SICK_PAY);
     warnings
         .iter()
@@ -938,7 +757,7 @@ fn pfu_notices(ctx: &dyn engine::BoundedReads, warnings: &[Reason]) -> Result<Ve
                 PayrollNotice::of_benefit_reason(w.code())?,
                 FieldError::new(
                     SickLeaveHeader::F.pfu_amount.name(),
-                    engine::explain::text::reason_text(w, rule),
+                    text::reason_text(w, rule),
                 ),
             ))
         })
@@ -953,10 +772,11 @@ impl DocumentType for SickLeaveType {
             "Тимчасова непрацездатність",
             "Тимчасова непрацездатність",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ЛН-")
         .printable()
         .header_of::<SickLeaveHeader>()
+        .tables_of::<SickLeaveTables>()
         // Field groups. The employee and the cause are the sick leave itself and stay outside them;
         // the claim to ПФУ is filed after the payment, so its group comes last.
         .facet(
@@ -965,6 +785,13 @@ impl DocumentType for SickLeaveType {
                 f.certificate.name(),
                 f.eln_formed_on.name(),
                 f.continuation.name(),
+                f.case_avg_daily.name(),
+                f.case_paid_days.name(),
+            ],
+        )
+        .facet(
+            "Умови",
+            &[
                 f.isolation_profession.name(),
                 f.child_inpatient.name(),
                 f.child_chernobyl.name(),
@@ -1007,25 +834,38 @@ impl DocumentType for SickLeaveType {
         )
     }
 
-    fn new_draft(
+    fn fill(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
-        _b: Option<&Document>,
     ) -> Result<()> {
-        doc.header.write(SickLeaveHeader::F.start_date, doc.date);
-        Ok(())
+        compute(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        compute(ctx, doc)
+    /// The table of the months of a lighter work is shown only for that cause.
+    fn view(
+        &self,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+        out: &mut DocView,
+    ) -> Result<()> {
+        if !lighter::is_lighter(doc)? {
+            out.state(
+                SickLeaveTables::F.lighter_work.name(),
+                FieldState {
+                    visible: Some(false),
+                    ..FieldState::default()
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Warnings about the leave itself (bounded reads); [`Self::check_books`] checks the average
     /// and the other documents.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -1038,12 +878,19 @@ impl DocumentType for SickLeaveType {
         let Some(start) = doc.header.read(f.start_date)? else {
             return Ok(());
         };
+        let emp = load_employee_opt(ctx, doc)?;
+        out.notices(under_a_month_notice(ctx, doc, emp.as_ref(), start)?);
         out.notices(short_tenure_warning(doc)?);
         out.notices(employer_days_after_dismissal_warning(ctx, doc, start)?);
         out.notices(care_days_limit_warning(ctx, doc, start)?);
         out.notices(month_cap_employer_warning(doc)?);
+        out.notices(outside_case_warnings(ctx, doc, start)?);
+        if let Some(end) = doc.header.read(f.end_date)? {
+            let decided = doc.header.read(f.commission_date)?;
+            out.notices(assignment_late_warning(ctx, (end, decided), false)?);
+        }
+
         let profession = doc.header.read(f.isolation_profession)?;
-        let emp = load_employee_opt(ctx, doc)?;
         out.notices(tenure_percent_notice(ctx, doc, emp.as_ref(), start)?);
         match isolation_pay(ctx, emp.as_ref(), start, &cause_code(doc)?, profession)? {
             IsolationPay::Percent {
@@ -1095,11 +942,11 @@ impl DocumentType for SickLeaveType {
                         return Ok(());
                     };
                     // The base period of the case (for a continuation, that of its primary leave).
-                    let case = sick_case_of(ctx, doc, &emp.id, start, &cause_code(doc)?)?.start;
+                    let case = sick_case_of(ctx, doc, &emp.id, (start, &cause_code(doc)?))?;
                     let (result, hired) = preview_inputs(ctx, doc, &emp, |i| {
                         Ok((
-                            i.order_1266(ctx, case, short_tenure)?,
-                            i.under_a_month(case),
+                            case.average(ctx, i, short_tenure)?,
+                            case.hired_under_a_month(i.timeline),
                         ))
                     })?;
                     refusal(ctx, &result, hired, doc.date)?
@@ -1110,34 +957,33 @@ impl DocumentType for SickLeaveType {
             }
             return Ok(());
         }
+        out.notices(benefit_month::document_notices(ctx, doc)?);
         // While the stamp of the fill stands, its warnings are shown as catalogue notices.
         match stamped.and_then(|w| PayrollNotice::of_messages(&[w.base, w.sums].concat())) {
+            // A stamp of an earlier version also keeps the warning that the form gives itself.
             Some(notices) => {
-                out.notices(notices);
+                let own = PayrollNotice::EmployedUnderAMonth;
+                out.notices(notices.into_iter().filter(|n| n.code() != own.code()));
             }
             None => {
                 // The base period of the case (for a continuation, that of its primary leave).
-                let case = match load_employee_opt(ctx, doc)? {
-                    Some(emp) => sick_case_of(ctx, doc, &emp.id, start, &cause_code(doc)?)?.start,
-                    None => start,
-                };
-                out.notices(crate::payroll::PayrollNotice::kept(average_gap_warning(
-                    ctx,
-                    doc,
-                    f.avg_daily.name(),
-                    |i| {
-                        let result = i.order_1266(ctx, case, short_tenure)?;
-                        base_warnings(ctx, &result, i.under_a_month(case), case, doc.date)
-                    },
-                )?)?);
+                if let Some(emp) = load_employee_opt(ctx, doc)? {
+                    let case = sick_case_of(ctx, doc, &emp.id, (start, &cause_code(doc)?))?;
+                    out.notices(crate::payroll::PayrollNotice::kept(average_gap_warning(
+                        ctx,
+                        doc,
+                        f.avg_daily.name(),
+                        |i| Ok(base_warnings(&case.average(ctx, i, short_tenure)?)),
+                    )?)?);
+                }
                 out.notices(pfu_warnings(ctx, doc)?);
             }
         }
         Ok(())
     }
 
-    /// No movements: the monthly payroll of the month in which the leave is closed accrues the sick
-    /// pay, with Дт 92… Кт 663 for the employer's days and Дт 378 Кт 663 for the rest, at the
+    /// No movements: the monthly payroll accrues the sick pay
+    /// ([`crate::payroll::calc::sick::accrual_month`]), with Дт 92… Кт 663 for the employer's days and Дт 378 Кт 663 for the rest, at the
     /// expense of the Pension Fund (ч. 1 і 3 ст. 22, ст. 26 Закону № 1105-XIV). `pfuAmount` is also
     /// the sum of the заява-розрахунок to the Fund.
     fn post(&self, _ctx: &PostingCtx<'_>, _doc: &Document) -> Result<MovementSet> {
@@ -1167,7 +1013,7 @@ pub(crate) const PERCENT_NEEDED: &str =
 /// Whether the sick leave lacks the percent of the tenure its sums need: a self-isolation has the
 /// percent of the law ([`isolation_pay`]); the calculation without earnings (or with less than a
 /// month of employment) gives nothing at any percent.
-fn percent_missing(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+fn percent_missing(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     let f = SickLeaveHeader::F;
     let h = &doc.header;
     if h.read(f.percent)?.is_some() || h.read(f.avg_daily)?.is_some_and(Amount::is_zero) {
@@ -1190,7 +1036,7 @@ fn percent_missing(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<boo
 /// The notice of a percent below the full pay with a blank card: it is of the tenure entered, and
 /// the categories of п. 5 ч. 1 ст. 17 Закону № 1105-XIV the base does not keep are paid in full.
 fn tenure_percent_notice(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: Option<&crate::hr::Employee>,
     start: NaiveDate,
@@ -1228,8 +1074,8 @@ fn tenure_percent_notice(
 /// The percentage from the card is an offer: the tenure is that of the first day of the incapacity
 /// (ч. 1 ст. 17), so a saved leave keeps the percentage it took even when the card changes.
 pub(crate) fn derive_percent(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Derived> {
     let f = SickLeaveHeader::F;
     let (Some(org), Some(date)) = (scope.org, scope.date) else {
@@ -1240,7 +1086,7 @@ pub(crate) fn derive_percent(
         view.id = id;
     }
     view.header = scope.header.clone();
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     // saturate(input): a blank or malformed date in a draft derives nothing; the field check
     // reports it
     let start = view.header.read(f.start_date).ok().flatten();
@@ -1254,7 +1100,7 @@ pub(crate) fn derive_percent(
             return Ok(Derived::Value(serde_json::Value::Null));
         }
     }
-    let value = |p: SickPercent| engine::typed::FieldValue::write_value(&p);
+    let value = |p: SickPercent| FieldValue::write_value(&p);
     if full_by_cause(&view)? {
         return Ok(Derived::Value(value(SickPercent::Full)));
     }
@@ -1277,20 +1123,22 @@ pub(crate) fn derive_percent(
     })
 }
 
-/// The invariants of the sick leave (`engine::typed::DocInvariants`): the absence checked against
-/// the employment and the other absences, the insurance tenure, and the days after dismissal. The
-/// shared checks (`check_absence` and [`check_tenure`]; the maternity leave has the same tenure
-/// fields) read the document itself, with the start and end dates strictly.
+/// The invariants of the sick leave (`module_sdk_ledger::typed::DocInvariants`): the absence
+/// checked against the employment and the other absences, the insurance tenure, and the days after
+/// dismissal. The shared checks (`check_absence` and [`check_tenure`]; the maternity leave has the
+/// same tenure fields) read the document itself, with the start and end dates strictly.
 impl DocInvariants for SickLeave {
     type Reading = DocDraft<SickLeave>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         check_absence(ctx, &doc.doc, errors, false)?;
         check_tenure(&doc.doc, errors)?;
+        check_outside_case(&doc.header, errors);
+        lighter::check(ctx, &doc.doc, errors)?;
         let f = SickLeaveHeader::F;
         if percent_missing(ctx, &doc.doc)? {
             errors.push(f.percent.error(PERCENT_NEEDED));
@@ -1326,18 +1174,19 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         // Legally posted without records (a source document of the payroll calculation: the accrual
         // writes its records): `engine.posted_has_movements`.
         .legal_path("engine.posted_has_movements");
-    m.contribute::<engine::access::Grants>(SICK_LEAVE_TO_PAYROLL_ACCOUNTANT);
+    m.contribute::<module_sdk_ledger::access::Grants>(SICK_LEAVE_TO_PAYROLL_ACCOUNTANT);
 }
 
 /// «Тимчасова непрацездатність» is in «Кадри», but the payroll accountant enters it, as in BAS: by
 /// design, the role «Бухгалтер із зарплати» (`payroll_work` + `hr_view`) creates, posts and prints
 /// it.
-const SICK_LEAVE_TO_PAYROLL_ACCOUNTANT: engine::access::Grant = engine::access::Grant::into_role(
-    engine::access::roles::PAYROLL_ACCOUNTANT,
-    &[engine::access::Part::doc::<SickLeave>(
-        engine::access::Level::Work,
-    )],
-);
+const SICK_LEAVE_TO_PAYROLL_ACCOUNTANT: module_sdk_ledger::access::Grant =
+    module_sdk_ledger::access::Grant::into_role(
+        module_sdk_ledger::access::roles::PAYROLL_ACCOUNTANT,
+        &[module_sdk_ledger::access::Part::doc::<SickLeave>(
+            module_sdk_ledger::access::Level::Work,
+        )],
+    );
 
 /// Whether the fingerprints in the document's stamp still match the current data of its employee
 /// ([`AverageInputs::stands`]; [`history_bound`] sets the history the document reads). A

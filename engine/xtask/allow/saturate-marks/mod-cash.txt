@@ -1,0 +1,44 @@
+# The zone `mod-cash` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/cash/backend/src/documents/advance_report/mod.rs 6
+modules/cash/backend/src/documents/advance_report/per_diem.rs 6
+modules/cash/backend/src/documents/advance_report/posting.rs 1
+modules/cash/backend/src/documents/advance_report/print/advance_report.rs 3
+modules/cash/backend/src/documents/bank_payment/print/payment_instruction.rs 10
+modules/cash/backend/src/documents/bank_payment/purpose.rs 7
+modules/cash/backend/src/documents/bank_payment/tax_payee.rs 5
+modules/cash/backend/src/documents/cash_expense/print/cash_payment_order.rs 1
+modules/cash/backend/src/documents/currency_exchange.rs 8
+modules/cash/backend/src/documents/currency_purchase/print/currency_application.rs 2
+modules/cash/backend/src/documents/money_common/controls.rs 1
+modules/cash/backend/src/documents/money_common/mod.rs 1
+modules/cash/backend/src/documents/money_common/posting/settlement.rs 2
+modules/cash/backend/src/documents/money_common/recalc.rs 2
+modules/cash/backend/src/documents/money_common/validate.rs 3
+modules/cash/backend/src/domain/limits.rs 3
+modules/cash/backend/src/extensions/bank_account.rs 1
+modules/cash/backend/src/model/ops.rs 1
+modules/cash/backend/src/print/cash_order.rs 10
+modules/cash/backend/src/print/common.rs 6
+modules/cash/backend/src/queries/advance_deadlines.rs 1
+modules/cash/backend/src/queries/excess_per_diem.rs 1
+modules/cash/backend/src/queries/limits.rs 4
+modules/cash/backend/src/reports/book.rs 1
+modules/cash/backend/src/reports/cash_book/print/cash_book_sheet.rs 1
+modules/cash/backend/src/review/signals.rs 1
+modules/cash/backend/src/rules/accountable_overdue.rs 2
+modules/cash/backend/src/rules/desk_limit.rs 10
+modules/cash/backend/src/setup/demo/mod.rs 1
+modules/cash/backend/src/setup/demo/trade.rs 2
+modules/cash/backend/src/setup/demo/volume/customers.rs 1
+modules/cash/backend/src/setup/demo/volume/desk.rs 2
+modules/cash/backend/src/setup/demo/volume/mod.rs 1
+modules/cash/backend/src/setup/demo/volume/retail.rs 1
+modules/cash/backend/src/setup/demo/volume/suppliers.rs 1
+modules/cash/backend/src/setup/seed.rs 2
+modules/cash/backend/src/statement/documents/import.rs 2
+modules/cash/backend/src/statement/domain/parser.rs 3
+modules/cash/backend/src/statement/queries/entered.rs 2
+modules/cash/backend/src/statement/queries/matcher.rs 5
+modules/cash/backend/src/usecases/bank_payments_export.rs 2

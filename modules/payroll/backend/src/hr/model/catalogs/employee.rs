@@ -1,41 +1,48 @@
-//! The core card `employee` (`engine::people`) extended with the employment, the pay, the work
-//! schedule and the vacation rights of the payroll and the personnel records, and its typed view
-//! [`Employee`].
+//! The core card `employee` (`module_sdk_ledger::people`) extended with the employment, the pay,
+//! the work schedule and the vacation rights of the payroll and the personnel records, and its
+//! typed view [`Employee`].
 
 /// The code of the core card.
-pub use engine::people::EMPLOYEE;
+pub use module_sdk_ledger::people::EMPLOYEE;
 
 use chrono::NaiveDate;
-use engine::analytics::{Analytics, CostAddress};
-use engine::extension::{Checks, ExtRow, Of, TargetField};
-use engine::kinds::{Employee as EmployeeKind, ExpenseItem, Organization};
-use engine::meta::Condition;
-use engine::meta::FieldKind;
-use engine::people::EmployeeData;
-use engine::people::person::Person;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::analytics::{Analytics, CostAddress};
+use module_sdk_ledger::extension::{Checks, ExtRow, Of, TargetField};
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Employee as EmployeeKind, ExpenseItem, Organization};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::FieldKind;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::__private;
+use module_sdk_ledger::typed::{
     CatalogFields, DocFields, DocTables, FieldEnum, FieldSet, FieldValue, Kind, Ref, TypedRow,
 };
-use kernel::Days;
-use kernel::Percent;
 
+use crate::hr::model::catalogs::table_rows;
 use crate::hr::model::catalogs::work_schedule::WorkSchedule;
+use crate::hr::model::policy::HrPolicy;
 use crate::hr::model::work_rate::WorkRate;
+use crate::hr::rules::notices::HrCardNotice;
 use crate::model::settings::WORK_RATE_MAX;
 use crate::payroll::{SICK_PERCENTS, SickPercent};
 
 mod checks;
+mod wage_place;
 use checks::explicit_account;
 pub(crate) use checks::{employee_errors, employee_warnings};
 
 /// Accounts an employee's labour costs may be charged to (24 — брак у виробництві).
 pub const EXPENSE_ACCOUNTS: &[&str] = &[
-    engine::acc::PRODUCTION.code(),
-    engine::acc::PRODUCTION_DEFECTS.code(),
-    engine::acc::OVERHEADS.code(),
-    engine::acc::ADMINISTRATIVE_EXPENSES.code(),
-    engine::acc::SELLING_EXPENSES.code(),
+    module_sdk_ledger::acc::PRODUCTION.code(),
+    module_sdk_ledger::acc::PRODUCTION_DEFECTS.code(),
+    module_sdk_ledger::acc::OVERHEADS.code(),
+    module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.code(),
+    module_sdk_ledger::acc::SELLING_EXPENSES.code(),
 ];
 
 /// Kinds of employment of an employee record: the values of [`EmploymentType`].
@@ -109,7 +116,7 @@ impl EmploymentType {
         EMPLOYMENT_TYPES
             .iter()
             .find(|(c, _)| *c == self.code())
-            // saturate: text for the user: a missing value shows as empty text
+            // saturate: every kind of the enumeration is in the list
             .map_or("", |(_, l)| l)
     }
 
@@ -222,10 +229,10 @@ impl FieldValue for EmploymentType {
         FieldMeta::enumeration(name, label, EMPLOYMENT_TYPES)
     }
     fn read_value(key: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        engine::typed::__private::read_enum::<Self>(key, key, v)
+        __private::read_enum::<Self>(key, key, v)
     }
     fn read_labeled(key: &str, label: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        engine::typed::__private::read_enum::<Self>(key, label, v)
+        __private::read_enum::<Self>(key, label, v)
     }
     fn write_value(&self) -> Value {
         Value::String(self.code().to_string())
@@ -362,7 +369,12 @@ impl VacationRightKind {
     /// `hr.hazard_leave_max_days`; п. 1 ч. 1 ст. 8: `hr.special_leave_max_days`; п. 2 ч. 1 ст. 8:
     /// `hr.irregular_leave_max_days`). `None` if no legal maximum applies here (the act or the
     /// agreement sets it, or another check enforces it).
-    pub fn law_max_days(self) -> Option<(engine::norms::Norm<kernel::Days>, &'static str)> {
+    pub fn law_max_days(
+        self,
+    ) -> Option<(
+        module_sdk_ledger::norms::Norm<module_sdk_ledger::kernel::Days>,
+        &'static str,
+    )> {
         use crate::hr::model::norms::keys;
         match self {
             VacationRightKind::AdditionalHazard => Some((keys::HAZARD_LEAVE_MAX_DAYS, "ст. 7")),
@@ -446,8 +458,8 @@ pub struct Employee {
     /// The other values of the address — the types of R of the organization.
     pub expense_dims: Analytics,
     pub psp: bool,
-    /// Kind of social tax benefit (`engine::core_catalogs::PSP_KINDS`), used when the person card
-    /// has no dated benefits; empty means `basic`.
+    /// Kind of social tax benefit (`module_sdk_ledger::core_catalogs::PSP_KINDS`), used when the
+    /// person card has no dated benefits; empty means `basic`.
     pub psp_kind: String,
     /// Number of children under 18 for the benefits per child (пп. 169.1.2, 169.1.3).
     pub psp_children: i64,
@@ -465,6 +477,9 @@ pub struct Employee {
     pub employment: EmploymentType,
     /// The main record of an internal combined job.
     pub main_record: Option<Id>,
+    /// The sum of the pay for the first half of the month, for the methods of the policy that take
+    /// it from the card ([`crate::model::policy::FirstHalfMethod`]).
+    pub first_half_sum: Option<Amount>,
     /// The minimum ESV base does not apply (ч. 5 ст. 8 Закону № 2464-VI, exemptions).
     pub esv_min_exempt: bool,
     /// Part-time work (Д1, графа 22).
@@ -494,12 +509,14 @@ impl Employee {
     pub fn from_item(item: &CatalogItem) -> Result<Self> {
         let d = &item.data;
         let (core, job, terms) = (EmployeeData::F, EmployeeJob::F, EmployeeTerms::F);
-        // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
+
+        // saturate: a card that names no rate is for the full one
         let rate = d.read(terms.work_rate)?.unwrap_or(WorkRate::FULL);
-        let percent = engine::fields::value::opt_decimal(
+        let percent = value::opt_decimal(
             terms.sick_pay_percent.name(),
             d.read(terms.sick_pay_percent)?.map(Value::String).as_ref(),
         )?;
+
         // saturate: an optional value that was not entered means none (0 / empty), as the form
         // shows it
         let text = |v: Option<String>| v.unwrap_or_default();
@@ -512,12 +529,15 @@ impl Employee {
             rnokpp: text(d.read(core.rnokpp)?),
             iban: text(d.read(terms.iban)?),
             position: d.read(core.position)?.map(|r| r.id()),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
-            salary: d.read(terms.salary)?.unwrap_or_default(),
+            salary: d.read_or_default(terms.salary)?,
             work_rate: WorkRate::new(rate.value()),
             expense_account: expense.as_ref().map_or_else(
                 // A blank wage address means 92, which is what the card proposes (terms_fill).
-                || engine::acc::ADMINISTRATIVE_EXPENSES.code().into(),
+                || {
+                    module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES
+                        .code()
+                        .into()
+                },
                 |a| a.account.code().to_string(),
             ),
             expense_item: expense
@@ -528,7 +548,7 @@ impl Employee {
                 .map_or_else(Analytics::new, |a| wage_dims_of(&a.analytics)),
             psp: d.read(terms.psp)?.is_some_and(|b| b),
             psp_kind: text(d.read(terms.psp_kind)?),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
+            // saturate: a card without a number of children has none for the benefit
             psp_children: d.read(terms.psp_children)?.unwrap_or(0),
             disabled: d.read(terms.disabled)?.is_some_and(|b| b),
             sick_percent: percent.map(Percent::new),
@@ -551,6 +571,7 @@ impl Employee {
                 })?
             },
             main_record: d.read(job.main_record)?.map(|r| r.id()),
+            first_half_sum: d.read(terms.first_half_sum)?,
             esv_min_exempt: d.read(terms.esv_min_exempt)?.is_some_and(|b| b),
             part_time: d.read(terms.part_time)?.is_some_and(|b| b),
             indexation_base_month: d.read(terms.indexation_base_month)?,
@@ -565,8 +586,7 @@ impl Employee {
             contract_end: d.read(terms.contract_end)?,
             replaces_employee: d.read(terms.replaces_employee)?,
             main_job_indexed_income: if d.read(terms.main_job_certificate)?.is_some_and(|b| b) {
-                // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
-                Some(d.read(terms.main_job_indexed_income)?.unwrap_or_default())
+                Some(d.read_or_default(terms.main_job_indexed_income)?)
             } else {
                 None
             },
@@ -598,13 +618,24 @@ impl Employee {
         )
     }
 
-    /// Loads an employee and checks it belongs to the organization.
-    pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Self> {
+    /// The employee `id`; `NotFound` if there is no such card.
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Self> {
         Self::from_item(&ctx.catalog_item_of(EMPLOYEE, id)?)
     }
 
+    /// The employee `id`, `None` if there is no such card (a document may name a card that was never
+    /// there or a card of another catalog; the check of its field reports it). A card that does not
+    /// read, or a failure of the base, is an error, never a missing employee.
+    pub fn load_opt(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Option<Self>> {
+        match Self::load(ctx, id) {
+            Ok(employee) => Ok(Some(employee)),
+            Err(Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// All non-deleted employees of an organization, by name.
-    pub fn list(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Vec<Self>> {
+    pub fn list(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Vec<Self>> {
         ctx.catalog_items_page(EMPLOYEE, Some(org))?
             .iter()
             .map(Self::from_item)
@@ -623,8 +654,8 @@ impl Employee {
     }
 
     /// The card of the natural person of the record ([`Self::person`]).
-    pub fn person_card(&self, ctx: &dyn engine::BoundedReads) -> Result<CatalogItem> {
-        ctx.catalog_item_of(engine::people::PERSON, &self.person.id())
+    pub fn person_card(&self, ctx: &dyn module_sdk_ledger::BoundedReads) -> Result<CatalogItem> {
+        ctx.catalog_item_of(module_sdk_ledger::people::PERSON, &self.person.id())
     }
 
     /// The record is the main place of work (the ESV minimum and the PSP apply only there).
@@ -707,6 +738,7 @@ pub(crate) const MAIN_RECORD: TargetField<Of<EmployeeKind>> =
 const F_DATES: &str = "Строки";
 const F_TERMS: &str = "Умови";
 const F_PAY: &str = "Оплата праці";
+const F_INDEXATION: &str = "Індексація";
 const F_SETTLEMENTS: &str = "Розрахунки";
 const F_TAXES: &str = "Податки";
 const F_ACCOUNTING: &str = "Облік";
@@ -813,6 +845,12 @@ pub struct EmployeeTerms {
         facet = F_PAY
     )]
     pub pay_type: Option<PayType>,
+    #[field(
+        label = "Зарплата за першу половину місяця, сума",
+        hint = "Діє, якщо в обліковій політиці вибрано фіксовану суму. Менше за оплату відпрацьованого часу програма не нараховує (ст. 115 КЗпП)",
+        facet = F_PAY
+    )]
+    pub first_half_sum: Option<Amount>,
     /// The percentage of sick pay by tenure (codes from `SICK_PERCENTS`). Blank until the accountant
     /// knows the tenure: 100 % is only for a tenure of more than eight years (ч. 1 ст. 17 Закону
     /// № 1105-XIV).
@@ -832,8 +870,8 @@ pub struct EmployeeTerms {
     pub sick_pay_ground: Option<SickPayGround>,
     #[field(
         label = "Базовий місяць індексації",
-        hint = "Порожньо — індексація автоматично не нараховується (Порядок № 1078)",
-        facet = F_PAY
+        hint = "Порожньо — програма бере місяць установлення окладу посади, місяць прийняття на нову посаду або місяць закону про бюджет і називає його в «Нарахуванні зарплати» (Порядок № 1078)",
+        facet = F_INDEXATION
     )]
     pub indexation_base_month: Option<Period>,
     /// п. 7 Порядку № 1078 (version of 09.11.2021): «На підставі цієї довідки провадиться
@@ -845,14 +883,14 @@ pub struct EmployeeTerms {
         default_value(json!(false)),
         hint = "Довідка з основного місця роботи для індексації: без неї індексація за зовнішнім сумісництвом не нараховується (п. 7 Порядку № 1078)",
         visible_when(Condition::field_in(EmployeeJob::F.employment_type, &[EmploymentType::ExternalCombo.code()])),
-        facet = F_PAY
+        facet = F_INDEXATION
     )]
     pub main_job_certificate: bool,
     #[field(
         label = "Дохід з довідки",
         hint = "Дохід, що підлягає індексації, за основним місцем роботи — місячна сума з довідки; сумісництво індексується в межах прожиткового мінімуму за вирахуванням цієї суми",
         visible_when(Condition::field_in(Self::F.main_job_certificate, &["true"])),
-        facet = F_PAY
+        facet = F_INDEXATION
     )]
     pub main_job_indexed_income: Option<Amount>,
     // «Розрахунки»
@@ -869,10 +907,11 @@ pub struct EmployeeTerms {
         facet = F_TAXES
     )]
     pub psp: bool,
-    /// The kind of the social tax benefit (the codes of `engine::core_catalogs::PSP_KINDS`).
+    /// The kind of the social tax benefit (the codes of
+    /// `module_sdk_ledger::core_catalogs::PSP_KINDS`).
     #[field(
         label = "Вид податкової соціальної пільги",
-        ctor = enumeration(engine::core_catalogs::PSP_KINDS),
+        ctor = enumeration(module_sdk_ledger::core_catalogs::PSP_KINDS),
         hint = "Порожньо — базова 100 %; пільги з датами в картці фізичної особи мають перевагу",
         facet = F_TAXES
     )]
@@ -929,9 +968,9 @@ pub fn wage_dims_of(analytics: &Analytics) -> Analytics {
 /// object (`FieldMeta::no_cost_object`). The division is not part of it ([`wage_hidden_parts`]),
 /// since wages take the «Підрозділ» of the card and its orders; neither is the product.
 pub(crate) fn wage_address(
-    f: engine::meta::FieldMeta,
+    f: module_sdk_ledger::meta::FieldMeta,
     account_hint: &str,
-) -> engine::meta::FieldMeta {
+) -> module_sdk_ledger::meta::FieldMeta {
     let f = f
         .address_account(|a| {
             a.hint(account_hint)
@@ -949,7 +988,8 @@ pub(crate) fn wage_address(
 }
 
 /// Declares hidden the parts of a wage cost address that the address does not take: the form shows
-/// no field for them, and the server rejects values for them (`engine::analytics` `judge`).
+/// no field for them, and the server rejects values for them (`module_sdk_ledger::analytics`
+/// `judge`).
 /// * «Підрозділ»: the posting puts the personnel record's division over the address values
 ///   (`SubValues::analytics`), even where the organization keeps «Підрозділ» as a type of R on the
 ///   account (92) or the account has it as a subconto (23, 91). A second «Підрозділ» would be a
@@ -957,17 +997,19 @@ pub(crate) fn wage_address(
 /// * «Продукція» (the product of 23, 24): wages reach a product or a cost object only through the
 ///   step that allocates them by time worked. If this part were not hidden, the form would show it
 ///   as a subconto of 23, and the posting would carry it to Дт 23.
-pub(crate) fn wage_hidden_parts(f: engine::meta::FieldMeta) -> engine::meta::FieldMeta {
-    f.address_part::<engine::kinds::Division>("Підрозділ", |p| {
+pub(crate) fn wage_hidden_parts(
+    f: module_sdk_ledger::meta::FieldMeta,
+) -> module_sdk_ledger::meta::FieldMeta {
+    f.address_part::<module_sdk_ledger::kinds::Division>("Підрозділ", |p| {
         p.hint("З кадрових даних").hidden()
     })
-    .address_part::<engine::kinds::Item>("Продукція", |p| {
+    .address_part::<module_sdk_ledger::kinds::Item>("Продукція", |p| {
         p.hint("Лише розподілом за відпрацьованим часом").hidden()
     })
 }
 
 /// [`wage_address`] of the card.
-fn card_wage_address(f: engine::meta::FieldMeta) -> engine::meta::FieldMeta {
+fn card_wage_address(f: module_sdk_ledger::meta::FieldMeta) -> module_sdk_ledger::meta::FieldMeta {
     wage_address(
         f,
         "23, 24, 91, 92 або 93; порожньо — «Типовий рахунок витрат» підрозділу, без нього — 92",
@@ -1002,12 +1044,7 @@ pub const VACATION_RIGHTS: &str = "vacationRights";
 /// A card's rows of «Права на щорічні додаткові відпустки», each as a draft (a blank or malformed
 /// value is `None`).
 pub fn vacation_right_rows(item: &CatalogItem) -> Result<Vec<VacationRightRowDraft>> {
-    item.data
-        .get(VACATION_RIGHTS)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
+    table_rows(&item.data, VACATION_RIGHTS)
         .map(|r| VacationRightRow::read_draft(r).strict())
         .collect()
 }
@@ -1035,13 +1072,14 @@ pub const WAGE_ADDRESS_RULE: &str = "payroll.employeeWageAddress";
 /// make it manual. A change of the division derives the account again, but an account the
 /// accountant chose stays.
 pub(crate) fn derive_wage_address(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let division = match s.id(EmployeeData::F.division.name()) {
-        Some(id) => ctx
-            .catalog_item_opt(&id)?
-            .filter(|d| d.catalog_type == <engine::kinds::Division as engine::typed::Kind>::CODE),
+        Some(id) => ctx.catalog_item_opt(&id)?.filter(|d| {
+            d.catalog_type
+                == <module_sdk_ledger::kinds::Division as module_sdk_ledger::typed::Kind>::CODE
+        }),
         None => None,
     };
     let account = match &division {
@@ -1050,7 +1088,11 @@ pub(crate) fn derive_wage_address(
     }
     // A division without its account (or none): the administrative expenses, as the card proposed
     // before the division.
-    .unwrap_or_else(|| engine::acc::ADMINISTRATIVE_EXPENSES.code().to_string());
+    .unwrap_or_else(|| {
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES
+            .code()
+            .to_string()
+    });
     // The part «account» of the address (`derived_part`): the item and the types of R are typed.
     Ok(Some(Value::String(account)))
 }
@@ -1086,11 +1128,9 @@ pub(crate) fn tab_number(ctx: &dyn PostingReads, item: &CatalogItem) -> Result<O
     let Some(org) = item.data.read(DataOrg::F.org)?.map(|r| r.id()) else {
         return Ok(None);
     };
-    let auto = crate::hr::model::policy::HrPolicy::for_org(ctx, &org, ctx.app().today())
-        .map(|p| p.tab_number_auto)
-        // saturate: an unreadable policy numbers the tab number automatically, the default option
-        .unwrap_or(true);
-    if !auto {
+    // now: a new card has no date, so it is numbered by the policy of the day it is saved.
+    let policy = HrPolicy::for_org(ctx, &org, ctx.app().today())?;
+    if !policy.tab_number_auto {
         return Ok(None);
     }
     Ok(Some(next_tab_number(ctx, &org)?))
@@ -1102,7 +1142,7 @@ pub(crate) fn tab_number(ctx: &dyn PostingReads, item: &CatalogItem) -> Result<O
 /// ст. 5; Порядок № 936 п. 4 пп. 9). The leave of ст. 16-2 takes the parameter
 /// `hr.veteran_leave_days` (14).
 fn law_days(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     kind: VacationRightKind,
     on: NaiveDate,
 ) -> Result<Option<i64>> {
@@ -1172,132 +1212,145 @@ fn default_chornobyl_days(
 ///   Lists, mostly of the mining works; unverified) changes only how the additional days add up.
 ///   The collective agreement is not counted: ст. 9-1 КЗпП.
 fn vacation_rights_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     let today = ctx.app().today();
-    let days_path = |i: usize| {
-        format!(
-            "data.{VACATION_RIGHTS}[{i}].{}",
-            VacationRightRow::F.days.name()
-        )
-    };
     let rows = vacation_right_rows(item)?;
     for (i, r) in rows.iter().enumerate() {
-        let (Some(kind), Some(days)) = (r.kind, r.days) else {
-            continue;
-        };
-        let on = match r.from {
-            Some(from) => from,
-            None => today,
-        };
-        if let Some(norm) = law_days(ctx, kind, on)?
-            && days.get() != norm
-        {
-            let message = if kind == VacationRightKind::Veteran {
-                format!(
-                    "Додаткова відпустка учасникам бойових дій та іншим категоріям — {norm} календарних днів на рік (ст. 16-2 Закону «Про відпустки»): у праві {}",
-                    days.get()
-                )
-            } else {
-                format!(
-                    "Додаткова відпустка постраждалим від Чорнобильської катастрофи — 14 робочих днів на рік, тобто {norm} календарних днів (Закон № 796-XII; ч. 1 ст. 5 Закону «Про відпустки»; Порядок № 936 п. 4 пп. 9): у праві {}",
-                    days.get()
-                )
+        if let (Some(kind), Some(days)) = (r.kind, r.days) {
+            let on = match r.from {
+                Some(from) => from,
+                None => today,
             };
-            out.push(engine::notice::Notice::on(
-                crate::hr::rules::notices::HrCardNotice::EmployeeRightDaysNotLaw,
-                FieldError::new(days_path(i), message),
-            ));
-        }
-        if let Some((key, article)) = kind.law_max_days() {
-            let max = key.on(ctx, on)?.get();
-            if days.get() > max {
-                out.push(engine::notice::Notice::on(crate::hr::rules::notices::HrCardNotice::EmployeeAdditionalRightOverMax, FieldError::new(
-                    days_path(i),
-                    format!(
-                        "Щорічна додаткова відпустка — до {max} календарних днів ({article} Закону «Про відпустки»): у праві {}. Більшу тривалість за колективним чи трудовим договором (ст. 9-1 КЗпП) заведіть окремим правом «За колективним або трудовим договором»",
-                        days.get()
-                    ),
-                )));
-            }
+            right_days_warnings(ctx, i, kind, days.get(), on, &mut out)?;
         }
     }
-    // Rights in force today, for ч. 3 ст. 10 (a right without dates is always in force).
-    let in_force = |r: &&VacationRightRowDraft| {
-        r.from.is_none_or(|f| f <= today) && r.to.is_none_or(|t| t >= today)
-    };
-    let several = several_grounds(item)?;
-    let rights: Vec<(VacationRightKind, i64)> = rows
-        .iter()
-        .filter(in_force)
-        .filter_map(|r| Some((r.kind?, r.days?.get())))
-        .collect();
-    // The alternative grounds under the rule of ч. 1 ст. 10 (the rights in force count for the
-    // whole year).
-    let alternative: Vec<AlternativeRight> = rights
-        .iter()
-        .filter(|(k, _)| k.is_alternative_ground())
-        .map(|&(kind, days)| AlternativeRight {
-            kind,
-            days,
-            weight: days,
-        })
-        .collect();
-    // The annual vacations of ч. 3 ст. 10: the main one, the alternative grounds and the other
-    // additional ones set by law. They leave out leave under the collective agreement (ч. 2 ст. 4:
-    // another kind), ст. 19 (ч. 7 ст. 20: granted above the annual ones), ст. 16-2 and the
-    // Chornobyl leave.
-    let additional = additional_year_days(&alternative, several)
-        + rights
-            .iter()
-            .filter(|(k, _)| *k == VacationRightKind::Other)
-            .map(|(_, d)| d)
-            .sum::<i64>();
+    let additional = additional_days_today(&rows, several_grounds(item)?, today);
     if additional > 0 {
-        let base = crate::hr::model::norms::keys::ANNUAL_LEAVE_DAYS
-            .on(ctx, today)?
-            .get();
-        let annual = match item.data.read(EmployeeTerms::F.annual_days)? {
-            Some(d) => d.get().max(base),
-            None => base,
-        };
-        use crate::hr::model::norms::keys::{
-            ANNUAL_LEAVE_TOTAL_MAX_DAYS, ANNUAL_LEAVE_TOTAL_MAX_DAYS_UNDERGROUND,
-        };
-        let general = ANNUAL_LEAVE_TOTAL_MAX_DAYS.on(ctx, today)?.get();
-        let underground = ANNUAL_LEAVE_TOTAL_MAX_DAYS_UNDERGROUND
-            .on(ctx, today)?
-            .get();
-        // Under ч. 3 ст. 10 the 69 days apply to underground mining work: the card flag decides
-        // this, not the several grounds of the additional vacations (ч. 1 ст. 10).
-        let mining = matches!(
-            item.data.read(EmployeeTerms::F.underground_mining)?,
-            Some(true)
-        );
-        let total = annual + additional;
-        let message = if mining && total > underground {
-            Some(format!(
-                "Загальна тривалість щорічних основної та додаткових відпусток працівника, зайнятого на підземних гірничих роботах, — не більше {underground} календарних днів (ч. 3 ст. 10 Закону «Про відпустки»): {annual} + {additional} = {total}"
-            ))
-        } else if !mining && total > general {
-            Some(format!(
-                "Загальна тривалість щорічних основної та додаткових відпусток — не більше {general} календарних днів (ч. 3 ст. 10 Закону «Про відпустки»): {annual} + {additional} = {total}; для зайнятих на підземних гірничих роботах — {underground} (позначка «Зайнятий на підземних гірничих роботах»)"
-            ))
-        } else {
-            None
-        };
-        if let Some(m) = message {
-            out.push(engine::notice::Notice::on(crate::hr::rules::notices::HrCardNotice::EmployeeAnnualTotalOverMax, FieldError::new(
-                format!("data.{VACATION_RIGHTS}"),
-                format!(
-                    "{m}. Понад закон — лише за колективним чи трудовим договором (ст. 9-1 КЗпП), окремим правом"
-                ),
-            )));
-        }
+        out.extend(annual_total_warning(ctx, item, additional, today)?);
     }
     Ok(out)
+}
+
+/// The days of the right in row `i` against the number of days of the law, and against its limit.
+fn right_days_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    i: usize,
+    kind: VacationRightKind,
+    days: i64,
+    on: NaiveDate,
+    out: &mut Vec<Notice>,
+) -> Result<()> {
+    let path = format!(
+        "data.{VACATION_RIGHTS}[{i}].{}",
+        VacationRightRow::F.days.name()
+    );
+    if let Some(norm) = law_days(ctx, kind, on)?
+        && days != norm
+    {
+        let message = if kind == VacationRightKind::Veteran {
+            format!(
+                "Додаткова відпустка учасникам бойових дій та іншим категоріям — {norm} календарних днів на рік (ст. 16-2 Закону «Про відпустки»): у праві {days}"
+            )
+        } else {
+            format!(
+                "Додаткова відпустка постраждалим від Чорнобильської катастрофи — 14 робочих днів на рік, тобто {norm} календарних днів (Закон № 796-XII; ч. 1 ст. 5 Закону «Про відпустки»; Порядок № 936 п. 4 пп. 9): у праві {days}"
+            )
+        };
+        out.push(Notice::on(
+            HrCardNotice::EmployeeRightDaysNotLaw,
+            FieldError::new(path.clone(), message),
+        ));
+    }
+    if let Some((key, article)) = kind.law_max_days() {
+        let max = key.on(ctx, on)?.get();
+        if days > max {
+            out.push(Notice::on(
+                HrCardNotice::EmployeeAdditionalRightOverMax,
+                FieldError::new(
+                    path,
+                    format!(
+                        "Щорічна додаткова відпустка — до {max} календарних днів ({article} Закону «Про відпустки»): у праві {days}. Більшу тривалість за колективним чи трудовим договором (ст. 9-1 КЗпП) заведіть окремим правом «За колективним або трудовим договором»"
+                    ),
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// The days of the annual additional vacations that ч. 3 ст. 10 limits, by the rights in force
+/// today (a right without dates is always in force): the alternative grounds under the rule of ч. 1
+/// ст. 10 and the other additional ones set by law. They leave out leave under the collective
+/// agreement (ч. 2 ст. 4: another kind), ст. 19 (ч. 7 ст. 20: granted above the annual ones),
+/// ст. 16-2 and the Chornobyl leave.
+fn additional_days_today(rows: &[VacationRightRowDraft], several: bool, today: NaiveDate) -> i64 {
+    let mut alternative = Vec::new();
+    let mut other = 0;
+    for r in rows {
+        let in_force = r.from.is_none_or(|from| from <= today) && r.to.is_none_or(|to| to >= today);
+        let (true, Some(kind), Some(days)) = (in_force, r.kind, r.days) else {
+            continue;
+        };
+        let days = days.get();
+        if kind.is_alternative_ground() {
+            // The rights in force count for the whole year.
+            alternative.push(AlternativeRight {
+                kind,
+                days,
+                weight: days,
+            });
+        } else if kind == VacationRightKind::Other {
+            other += days;
+        }
+    }
+    additional_year_days(&alternative, several) + other
+}
+
+/// The main and the additional annual vacations together above the limit of ч. 3 ст. 10. The 69 days
+/// apply to underground mining work: the card flag decides this, not the several grounds of the
+/// additional vacations (ч. 1 ст. 10).
+fn annual_total_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &CatalogItem,
+    additional: i64,
+    today: NaiveDate,
+) -> Result<Option<Notice>> {
+    use crate::hr::model::norms::keys;
+    let base = keys::ANNUAL_LEAVE_DAYS.on(ctx, today)?.get();
+    let annual = match item.data.read(EmployeeTerms::F.annual_days)? {
+        Some(d) => d.get().max(base),
+        None => base,
+    };
+    let general = keys::ANNUAL_LEAVE_TOTAL_MAX_DAYS.on(ctx, today)?.get();
+    let underground = keys::ANNUAL_LEAVE_TOTAL_MAX_DAYS_UNDERGROUND
+        .on(ctx, today)?
+        .get();
+    let mining = item.data.read(EmployeeTerms::F.underground_mining)? == Some(true);
+    let total = annual + additional;
+    let message = if mining && total > underground {
+        format!(
+            "Загальна тривалість щорічних основної та додаткових відпусток працівника, зайнятого на підземних гірничих роботах, — не більше {underground} календарних днів (ч. 3 ст. 10 Закону «Про відпустки»): {annual} + {additional} = {total}"
+        )
+    } else if !mining && total > general {
+        format!(
+            "Загальна тривалість щорічних основної та додаткових відпусток — не більше {general} календарних днів (ч. 3 ст. 10 Закону «Про відпустки»): {annual} + {additional} = {total}; для зайнятих на підземних гірничих роботах — {underground} (позначка «Зайнятий на підземних гірничих роботах»)"
+        )
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Notice::on(
+        HrCardNotice::EmployeeAnnualTotalOverMax,
+        FieldError::new(
+            format!("data.{VACATION_RIGHTS}"),
+            format!(
+                "{message}. Понад закон — лише за колективним чи трудовим договором (ст. 9-1 КЗпП), окремим правом"
+            ),
+        ),
+    )))
 }
 
 /// A right on an alternative ground of ч. 1 ст. 10 (ст. 7, п. 1 і п. 2 ч. 1 ст. 8) for a working
@@ -1355,11 +1408,10 @@ pub fn next_tab_number(ctx: &dyn PostingReads, org: &Id) -> Result<String> {
         .catalog_items(EMPLOYEE, Some(org))?
         .iter()
         .filter(|e| (1..=6).contains(&e.code.len()) && digits(&e.code))
-        // saturate: the program wrote this value itself (an id, a date, a code in its own JSON); an
-        // unreadable one is treated as missing
+        // saturate: the filter above leaves codes of 1–6 digits, which always parse
         .filter_map(|e| e.code.parse::<u32>().ok())
         .max()
-        // saturate: a missing key or an empty list adds nothing, so the total is zero
+        // saturate: the first employee has the number 0001
         .unwrap_or(0);
     Ok(format!("{:04}", max + 1))
 }
@@ -1436,25 +1488,4 @@ mod pay_and_contract_tests {
 }
 
 #[cfg(test)]
-mod reservable_tests {
-    use super::*;
-
-    /// The condition of «Бронювання працівника» lists exactly the reservable kinds.
-    #[test]
-    fn the_reservable_codes_are_the_reservable_kinds() {
-        let all = [
-            EmploymentType::Main,
-            EmploymentType::InternalCombo,
-            EmploymentType::ExternalCombo,
-            EmploymentType::Gph,
-            EmploymentType::Gig,
-        ];
-        assert_eq!(all.len(), EMPLOYMENT_TYPES.len());
-        let codes: Vec<&str> = all
-            .iter()
-            .filter(|t| t.reservable())
-            .map(|t| t.code())
-            .collect();
-        assert_eq!(codes, RESERVABLE_EMPLOYMENT);
-    }
-}
+mod reservable_tests;

@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Ref;
-use rusqlite::params;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 /// The id of a batch of the migration journal: the batch that made a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,22 +15,23 @@ pub struct BatchId(pub Id);
 
 /// All links of an organization: (type, key) → object.
 pub fn load(ctx: &ReadCtx<'_>, org: &Id) -> Result<HashMap<(String, String), Id>> {
-    let mut stmt = ctx
-        .own_tables()
-        .prepare_cached("SELECT type, key, object_id FROM pri_migration_links WHERE org = ?1")?;
-    let rows = stmt.query_map(params![org], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
+    let rows = ctx.own_tables().rows(
+        "SELECT type, key, object_id FROM pri_migration_links WHERE org = ?1",
+        own::params![org],
+        |r| {
+            Ok((
+                r.get::<String>(0)?,
+                r.get::<String>(1)?,
+                r.get::<String>(2)?,
+            ))
+        },
+    )?;
     let mut out = HashMap::new();
-    for row in rows {
-        let (t, k, id) = row?;
+    for (t, k, id) in rows {
         // The error names a link that cannot be read; it is never left out, or the next import
         // would enter its object a second time.
-        if let Some(id) = engine::stored_id(Some(&id), "зв'язок з імпортованим об'єктом")?
+        if let Some(id) =
+            module_sdk_ledger::stored_id(Some(&id), "зв'язок з імпортованим об'єктом")?
         {
             out.insert((t, k), id);
         }
@@ -48,11 +49,11 @@ pub fn save(
     batch: BatchId,
 ) -> Result<()> {
     let org = org.id();
-    ctx.write_own(crate::schema::LINKS, Some(&org), ChangeFrom::Start, |own| {
+    ctx.write_rows(crate::schema::LINKS, Some(&org), ChangeFrom::Start, |own| {
         own.execute(
             "INSERT INTO pri_migration_links (org, type, key, object_id, batch_id) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (org, type, key) DO UPDATE SET object_id = excluded.object_id, batch_id = excluded.batch_id",
-            params![org, ty, key, id, batch.0],
+            own::params![org, ty, key, id, batch.0],
         )
     })?;
     Ok(())

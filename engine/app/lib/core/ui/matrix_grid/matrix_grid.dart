@@ -251,6 +251,11 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
   FocusNode? _ownFocus;
 
   int _row = 0;
+
+  /// The value of `rowsBy` in the current row once the user chose it. The order
+  /// of the rows may change under the cursor (they are sorted by a total that
+  /// the server recalculates), and the cursor and the edit stay on their row.
+  String? _rowValue;
   int _col = 0;
   bool _editing = false;
   bool _busy = false;
@@ -572,9 +577,21 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
     if (rows == 0 || cols == 0) return;
     setState(() {
       _row = row.clamp(0, rows - 1);
+      _rowValue = rowKeys[_row].value;
       _col = col.clamp(0, cols - 1);
     });
     _ensureVisible();
+  }
+
+  /// Puts the cursor where its row is among [rows], the rows of now.
+  void _followRow(List<MatrixKey> rows) {
+    final at = rows.indexWhere((r) => r.value == _rowValue);
+    if (at < 0 || at == _row) return;
+    _row = at;
+    if (!focusNode.hasFocus && !_editFocus.hasFocus) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureVisible();
+    });
   }
 
   void _ensureVisible() {
@@ -843,7 +860,10 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
     final r = currentRow;
     final c = currentCol;
     if (r == null || c == null || !_editable(r.value, c.value)) return;
-    setState(() => _editing = true);
+    setState(() {
+      _editing = true;
+      _rowValue = r.value;
+    });
     _editController.value = TextEditingValue(
       text: initial,
       selection: TextSelection.collapsed(offset: initial.length),
@@ -1335,7 +1355,7 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
       if (!TableKeys.isMousePress(event)) return;
       if (_editing && !_commitEdit()) return;
       final shift = TableKeys.shift;
-      focusNode.requestFocus();
+      takeKeyboard(focusNode);
       setState(() => _range.rows(p, extend: shift, cursorRow: _row));
       if (!shift) select(p, _col);
     },
@@ -1393,6 +1413,7 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
     }
     final style = GridStyle.of(context);
     final rows = rowKeys;
+    _followRow(rows);
     final cols = colKeys;
     // A range over different rows or columns (another month) is dropped,
     // because a typed value goes into every cell of the range.
@@ -1932,7 +1953,7 @@ class MatrixGridState extends ConsumerState<MatrixGrid> {
       behavior: HitTestBehavior.opaque,
       onPointerDown: (event) {
         if (_editing && !_commitEdit()) return;
-        focusNode.requestFocus();
+        takeKeyboard(focusNode);
         if (_rangePress(event, row, col)) return;
         select(row, col);
       },

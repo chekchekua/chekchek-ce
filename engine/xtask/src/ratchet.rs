@@ -62,6 +62,20 @@ pub const ZERO_TOLERANCE_LATER: &[(&str, &str)] = &[
     ("report-builder/src/filter.rs", "platform, second step"),
 ];
 
+/// Checks whose list is a schedule of its own over the converted crates: the way of the modules to
+/// their contract. Such a list only shrinks, without an environment variable to raise it.
+pub const SCHEDULES: &[&str] = &[crate::checks::contract::NAME];
+
+/// [`zero_zone`] of a key in the list of `check`: none in a list of [`SCHEDULES`] and in a list cut
+/// by zone, which holds the debt of the converted crates too.
+pub fn zero_zone_of(check: &str, key: &str) -> Option<&'static str> {
+    let zoned = crate::checks::find(check).is_some_and(|c| c.zoned());
+    if zoned || SCHEDULES.contains(&check) {
+        return None;
+    }
+    zero_zone(key)
+}
+
 /// The zone of [`ZERO_TOLERANCE`] that owns an allowlist key. It is decided by the file of the key
 /// (`modules/cash/backend/src/…`; under a path prefix such as
 /// `engine/crates/engine/src/accounting/…`, the zone of that prefix; a file in a folder of
@@ -242,6 +256,40 @@ pub fn shrink_only(
     (out, old, held)
 }
 
+/// [`shrink_only`] zone by zone ([`crate::zones`]). A zone whose total did not grow is written as
+/// the tree is: there a file was renamed or cut in two, or a function of 450 lines became three of
+/// 150. In a zone that grew, only the entries that fell are written.
+pub fn shrink_zones(
+    findings: Findings,
+    old: Allowlist,
+    growth: Option<&str>,
+) -> (Findings, Allowlist, Vec<String>) {
+    let mut zones: BTreeMap<String, (Findings, Allowlist)> = BTreeMap::new();
+    for (key, finding) in findings {
+        let zone = zones.entry(crate::zones::of_key(&key)).or_default();
+        zone.0.insert(key, finding);
+    }
+    for (key, entry) in old {
+        let zone = zones.entry(crate::zones::of_key(&key)).or_default();
+        zone.1.insert(key, entry);
+    }
+
+    let (mut out, mut reasons, mut held) = (Findings::new(), Allowlist::new(), Vec::new());
+    for (found, accepted) in zones.into_values() {
+        let now: u64 = found.values().filter_map(|f| f.count).sum();
+        let before: u64 = accepted.values().filter_map(|e| e.count).sum();
+        let (found, accepted, grown) = if now <= before {
+            (found, accepted, Vec::new())
+        } else {
+            shrink_only(found, accepted, growth)
+        };
+        out.extend(found);
+        reasons.extend(accepted);
+        held.extend(grown);
+    }
+    (out, reasons, held)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
     /// A violation that is not in the allowlist.
@@ -256,6 +304,17 @@ pub enum Problem {
     Lowered { key: String, allowed: u64, now: u64 },
     /// An entry that no longer occurs: remove it.
     Stale { key: String },
+}
+
+impl Problem {
+    pub fn key(&self) -> &str {
+        match self {
+            Problem::New { key, .. }
+            | Problem::Grew { key, .. }
+            | Problem::Lowered { key, .. }
+            | Problem::Stale { key } => key,
+        }
+    }
 }
 
 pub fn compare(findings: &Findings, allow: &Allowlist) -> Vec<Problem> {
@@ -530,6 +589,32 @@ mod tests {
         assert_eq!(
             render("h", &kept, &reasons),
             "# h\na.rs 3  # data\nb.rs 4  # growth: a new form\nnew.rs 1  # growth: a new form\n"
+        );
+    }
+
+    #[test]
+    fn a_zone_that_did_not_grow_is_written_as_the_tree_is() {
+        const LONG: &str = "modules/vat/backend/src/long.rs";
+        const PART: &str = "modules/vat/backend/src/long/part.rs";
+        const OTHER: &str = "modules/cash/backend/src/a.rs";
+        let old = parse(&format!("{LONG} 3\n{OTHER} 1\n")).unwrap();
+
+        // mod-vat moved two of its places to a new file; mod-cash has one more.
+        let found = findings(&[(LONG, Some(1)), (PART, Some(2)), (OTHER, Some(2))]);
+        let (kept, reasons, held) = shrink_zones(found, old.clone(), None);
+        assert_eq!(held, [OTHER]);
+        assert_eq!(
+            render("h", &kept, &reasons),
+            format!("# h\n{OTHER} 1\n{LONG} 1\n{PART} 2\n")
+        );
+
+        // A zone that grew keeps out the new file, and lowers what fell.
+        let found = findings(&[(LONG, Some(2)), (PART, Some(2)), (OTHER, Some(1))]);
+        let (kept, reasons, held) = shrink_zones(found, old, None);
+        assert_eq!(held, [PART]);
+        assert_eq!(
+            render("h", &kept, &reasons),
+            format!("# h\n{OTHER} 1\n{LONG} 2\n")
         );
     }
 

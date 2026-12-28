@@ -1,18 +1,38 @@
-//! The notice catalogue of the module `production` (the framework is `engine::notice`), registered
-//! by [`super::register`]: the diagnostics of the closing steps `production.checks`,
+//! The notice catalogue of the module `production` (the framework is `module_sdk_ledger::notice`),
+//! registered by [`super::register`]: the diagnostics of the closing steps `production.checks`,
 //! `production.level_<N>`, `production.defects` and `production.final_check`.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// НП(С)БО 16: the actual cost of the production and the overhead.
 const NPSBO16: NoticeNorm = NoticeNorm::law("НП(С)БО 16 «Витрати»", "п. 11–16");
+/// НП(С)БО 9: the work in progress is a stock at its initial cost; НП(С)БО 16: what the cost of the
+/// output consists of.
+const WIP_VALUATION: NoticeNorm = NoticeNorm::law(
+    "НП(С)БО 9 «Запаси»; НП(С)БО 16 «Витрати»",
+    "п. 6, 10, 24; п. 11",
+);
 /// НП(С)БО 16 п. 16: the overhead by the normal capacity.
 const NPSBO16_CAPACITY: NoticeNorm = NoticeNorm::law("НП(С)БО 16 «Витрати»", "п. 16");
+/// КЗпП ст. 133, 135-3: the employee is liable for the damage, by the actual losses.
+const DAMAGE: NoticeNorm = NoticeNorm::law("КЗпП", "ст. 133, 135-3");
+/// п. 189.1 ПКУ: the base is the purchase cost.
+const PURCHASE_BASE: NoticeNorm = NoticeNorm::law("Податковий кодекс", "п. 189.1, 198.5");
 /// The closing of the production reads the posted documents and the settings of the divisions.
 const PROGRAM: NoticeNorm = NoticeNorm::Program {
     reason: "Собівартість продукції калькулює закриття місяця: воно бере лише проведені \
              документи й налаштування виробничих підрозділів",
 };
+/// Положення № 879: what a count of the WIP states.
+const COUNT_NORM: NoticeNorm = NoticeNorm::law(
+    "Положення про інвентаризацію, наказ Мінфіну від 02.09.2014 № 879",
+    "розд. III п. 4.6",
+);
+/// What gives «Витрати матеріалів проти норм» the products in progress.
+const COUNT_FIX: Fix = Fix::document(
+    "production.wip_count",
+    "Якщо вироби ще в роботі, проведіть «Інвентаризацію незавершеного виробництва» на кінець місяця і сформуйте звіт знову",
+);
 /// What fixes a setting of a division.
 const SETUP_FIX: Fix = Fix::document(
     "production.division_setup",
@@ -30,7 +50,7 @@ const DEFECT_FIX: Fix = Fix::document(
     "Задайте планову собівартість продукту і перепроведіть акт про брак, або проведіть звіт виробництва чи інвентаризацію НЗВ за місяць",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `production`.
     pub enum ProductionNotice {
         /// A production document of the month is a draft: the closing is refused.
@@ -143,6 +163,32 @@ engine::notices! {
                 "Складіть «Акт про брак» з ознакою «У межах норм», якщо втрати технологічні, і перезакрийте місяць",
             ),
         },
+        /// The costs of the repairs without an act, divided by the quantity of the repaired units.
+        RepairsByQuantity = "production.repairs_by_quantity" => NoticeSpec {
+            label: "Витрати на виправлення браку поділено за кількістю",
+            kind: NoticeKind::Warning,
+            condition: "У місяці є акти на виправний брак продукту і в межах норм, і понад норми, а \
+                        документ витрат на рахунку 24 не називає акта: поділ — розрахунковий",
+            norm: NPSBO16,
+            fix: Fix::field(
+                "production.material_issue",
+                "defectAct",
+                "Укажіть «Акт про брак» у вимогах на виправлення й закрийте місяць знову; зарплату й інші витрати, документ яких такого поля не має, програма ділить за кількістю",
+            ),
+        },
+        /// A recovery for a defect whose costs of the repairs are only estimated.
+        RecoveryByQuantity = "production.recovery_by_quantity" => NoticeSpec {
+            label: "Шкоду за актом про брак підтверджено лише розрахунково",
+            kind: NoticeKind::Warning,
+            condition: "За актом на виправний брак понад норми є утримання з винного чи претензія, а \
+                        витрати на виправлення припадають на акт лише за кількістю виробів",
+            norm: DAMAGE,
+            fix: Fix::field(
+                "production.material_issue",
+                "defectAct",
+                "Укажіть «Акт про брак» у вимогах на виправлення: шкоду визначають за фактичними втратами за даними обліку. Зарплату й інші витрати без такого поля програма ділить за кількістю",
+            ),
+        },
         /// Recoveries for a defect exceed its cost.
         DefectNegative = "production.defect_negative" => NoticeSpec {
             label: "Утримання, претензії й відходи більші за вартість браку",
@@ -163,6 +209,19 @@ engine::notices! {
             norm: NPSBO16,
             fix: Fix::Informational,
         },
+        /// The output of the month took the materials of an order that is not finished.
+        OrderCostsInOutput = "production.order_costs_in_output" => NoticeSpec {
+            label: "Витрати незавершеного замовлення увійшли в собівартість випуску",
+            kind: NoticeKind::Warning,
+            condition: "Підрозділ не оцінює незавершеного виробництва, за відкритим виробничим \
+                        замовленням видано матеріали, його виконано не повністю, а такий самий \
+                        виріб у місяці випущено",
+            norm: NPSBO16,
+            fix: Fix::document(
+                "production.division_setup",
+                "Задайте підрозділу метод оцінки незавершеного виробництва, проведіть «Інвентаризацію незавершеного виробництва» на кінець місяця і перезакрийте місяць",
+            ),
+        },
         /// The WIP valuation exceeds the costs of the product.
         WipExceedsCosts = "production.wip_exceeds_costs" => NoticeSpec {
             label: "Оцінка незавершеного виробництва більша за витрати",
@@ -175,6 +234,19 @@ engine::notices! {
                 "Перевірте кількість і ступінь готовності в інвентаризації НЗВ та планову калькуляцію",
             ),
         },
+        /// The materials of the WIP at the planned price, not at the actual one.
+        WipMaterialsAtPlan = "production.wip_materials_at_plan" => NoticeSpec {
+            label: "Матеріали в НЗВ оцінено за плановою ціною",
+            kind: NoticeKind::Warning,
+            condition: "НЗВ підрозділу оцінено за плановою калькуляцією, а матеріали, комплектуючі \
+                        чи напівфабрикати відпущено на вироби в місяці за іншою, фактичною ціною: \
+                        різниця залишається в собівартості випуску",
+            norm: WIP_VALUATION,
+            fix: Fix::document(
+                "production.planned_cost_setting",
+                "Перегляньте планову собівартість напівфабрикатів і виробів за всіма матеріальними статтями і перезакрийте місяць",
+            ),
+        },
         /// A negative actual cost of a product.
         NegativeActualCost = "production.negative_actual_cost" => NoticeSpec {
             label: "Фактична собівартість продукту від'ємна",
@@ -185,6 +257,30 @@ engine::notices! {
             fix: Fix::document(
                 "production.output",
                 "Перевірте ціну відходів і вартість супутньої продукції у звітах виробництва, акти про брак, а також вимоги й нарахування",
+            ),
+        },
+        /// Costs of a work without a cost object, while the work has costs of several.
+        CostsWithoutObject = "production.costs_without_object" => NoticeSpec {
+            label: "Витрати роботи проведено без об'єкта витрат",
+            kind: NoticeKind::Warning,
+            condition: "Витрати роботи чи послуги ведуть за кількома об'єктами витрат, а частина \
+                        витрат на рахунку 23 об'єкта не має",
+            norm: NPSBO16,
+            fix: Fix::report(
+                "wip_by_cost_object",
+                "Вкажіть об'єкт витрат у документах, якими проведено ці витрати (рядок «Без об'єкта витрат» звіту), і закрийте місяць знову",
+            ),
+        },
+        /// A work handed over without its cost object, while the service has costs of several.
+        WorkObjectMissing = "production.work_object_missing" => NoticeSpec {
+            label: "Не вказано, роботу за яким об'єктом витрат здано",
+            kind: NoticeKind::Error,
+            condition: "Витрати роботи чи послуги на рахунку 23 ведуть за кількома об'єктами \
+                        витрат, а рядок звіту виробництва об'єкта не називає",
+            norm: NPSBO16,
+            fix: Fix::document(
+                "production.output",
+                "Відкрийте звіт виробництва, вкажіть «Об'єкт витрат» у рядку роботи й проведіть звіт знову",
             ),
         },
         /// A defect found at the warehouse within the norms in the cost of the output.
@@ -209,10 +305,62 @@ engine::notices! {
         DefectValuedAtActual = "production.defect_valued_at_actual" => NoticeSpec {
             label: "Брак оцінено за фактичною собівартістю одиниці",
             kind: NoticeKind::Info,
-            condition: "Брак продукту без планової собівартості оцінено закриттям за фактичною \
-                        собівартістю одиниці випуску місяця",
+            condition: "Остаточний брак, виявлений у цеху, закриття довело до фактичної \
+                        собівартості одиниці випуску місяця",
             norm: NPSBO16,
             fix: Fix::Informational,
+        },
+        /// The act withheld less than the damage at the actual cost.
+        DefectRecoveryBelowDamage = "production.defect_recovery_below_damage" => NoticeSpec {
+            label: "Утримано менше, ніж шкода за фактичною собівартістю",
+            kind: NoticeKind::Warning,
+            condition: "Закриття довело брак до фактичної собівартості, і шкода вийшла більшою, ніж \
+                        утримано з винного за актом",
+            norm: DAMAGE,
+            fix: Fix::field(
+                "production.defect_act",
+                "recoveryAmount",
+                "Якщо працівник відповідає за всю шкоду, збільште утримання в акті й закрийте місяць знову; за відповідальності в межах середнього заробітку різниця лишається витратами",
+            ),
+        },
+        /// The act took off the loss more than the damage at the actual cost.
+        DefectOverCompensated = "production.defect_over_compensated" => NoticeSpec {
+            label: "Утримано більше, ніж шкода за фактичною собівартістю",
+            kind: NoticeKind::Warning,
+            condition: "Закриття довело брак до фактичної собівартості, і вона вийшла меншою, ніж \
+                        відходи, утримання й претензії за актом: брак оцінено на рівні цих сум",
+            norm: DAMAGE,
+            fix: Fix::field(
+                "production.defect_act",
+                "recoveryAmount",
+                "Зменште утримання новим розпорядженням на суму різниці; якщо утримання немає, перевірте претензію й оцінку відходів",
+            ),
+        },
+        /// The act charged the liabilities on less than the materials of the actual cost.
+        DefectVatBaseLow = "production.defect_vat_base_low" => NoticeSpec {
+            label: "ПЗ з ПДВ на брак занижено проти фактичних матеріалів",
+            kind: NoticeKind::Warning,
+            condition: "Акт нарахував ПЗ від планових матеріалів, а за фактичною собівартістю \
+                        матеріалів у браку більше",
+            norm: PURCHASE_BASE,
+            fix: Fix::field(
+                "production.defect_act",
+                "conditionalBase",
+                "Зведену накладну ще не зареєстровано — впишіть фактичну базу в акт, переформуйте накладну останнім днем місяця й закрийте місяць знову; уже зареєстровано — складіть розрахунок коригування",
+            ),
+        },
+        /// The act charged the liabilities on more than the materials of the actual cost.
+        DefectVatBaseHigh = "production.defect_vat_base_high" => NoticeSpec {
+            label: "ПЗ з ПДВ на брак завищено проти фактичних матеріалів",
+            kind: NoticeKind::Info,
+            condition: "Акт нарахував ПЗ від планових матеріалів, а за фактичною собівартістю \
+                        матеріалів у браку менше",
+            norm: PURCHASE_BASE,
+            fix: Fix::field(
+                "production.defect_act",
+                "conditionalBase",
+                "Щоб не переплатити, впишіть фактичну базу в акт і переформуйте зведену накладну; якщо її зареєстровано — складіть розрахунок коригування",
+            ),
         },
         /// Direct costs without a product stay in the WIP.
         DirectUnassignedWip = "production.direct_unassigned_wip" => NoticeSpec {
@@ -247,12 +395,30 @@ engine::notices! {
             norm: NPSBO16_CAPACITY,
             fix: SETUP_FIX,
         },
+        /// A division that serves workshops closes no earlier than one of them.
+        ServiceLevelOrder = "production.service_level_order" => NoticeSpec {
+            label: "Підрозділ закривається пізніше за цех, який обслуговує",
+            kind: NoticeKind::Error,
+            condition: "Рівень закриття підрозділу з заповненою таблицею «Обслуговує цехи» не \
+                        нижчий за рівень одного з цих цехів",
+            norm: PROGRAM,
+            fix: SETUP_FIX,
+        },
+        /// A served workshop stood idle and its base at the normal capacity is not entered.
+        ServiceNormalBaseMissing = "production.service_normal_base_missing" => NoticeSpec {
+            label: "Для цеху, що простояв, не задано базу при нормальній потужності",
+            kind: NoticeKind::Warning,
+            condition: "Цех, який обслуговує підрозділ, не має в місяці бази розподілу, а базу при \
+                        нормальній потужності в налаштуванні підрозділу не вказано",
+            norm: NPSBO16_CAPACITY,
+            fix: SETUP_FIX,
+        },
         /// The actual capacity counted in pieces of different products.
         CapacityMixedProducts = "production.capacity_mixed_products" => NoticeSpec {
             label: "Потужність пораховано в штуках різних виробів",
             kind: NoticeKind::Info,
             condition: "Вимірник потужності підрозділу — кількість випуску, а в місяці випущено \
-                        кілька різних виробів",
+                        кілька різних виробів чи послуг",
             norm: NPSBO16_CAPACITY,
             fix: SETUP_FIX,
         },
@@ -316,6 +482,41 @@ engine::notices! {
                 "production.planned_cost_setting",
                 "Задайте планову собівартість продукту або змініть метод оцінки НЗВ підрозділу",
             ),
+        },
+        /// «Витрати матеріалів проти норм»: the work in progress is not known, the deviation is not
+        /// shown.
+        NormsWipUnknown = "production.norms_wip_unknown" => NoticeSpec {
+            label: "Відхилення від норм не показано: немає опису незавершеного виробництва",
+            kind: NoticeKind::Warning,
+            condition: "Метод оцінки НЗВ підрозділу потребує інвентаризації, а опису на початок чи \
+                        кінець періоду немає або після нього в підрозділі був рух: видача чи \
+                        повернення матеріалів, випуск, брак, переміщення; на початок періоду є сальдо 23 за продуктом, а опису з кількістю \
+                        немає; виробництво розпочато, а випуску й опису НЗВ немає",
+            norm: COUNT_NORM,
+            fix: Fix::document(
+                "production.wip_count",
+                "Проведіть «Інвентаризацію незавершеного виробництва» підрозділу на дату із \
+                 зауваження і сформуйте звіт знову",
+            ),
+        },
+        /// «Витрати матеріалів проти норм»: the materials of the products in progress are an
+        /// assumption.
+        NormsWipFull = "production.norms_wip_full" => NoticeSpec {
+            label: "Матеріали виробів у роботі — за повною нормою",
+            kind: NoticeKind::Info,
+            condition: "На початок чи кінець періоду за описом НЗВ є вироби в роботі: ступеня \
+                        готовності за матеріалами опис не має",
+            norm: COUNT_NORM,
+            fix: Fix::Informational,
+        },
+        /// «Витрати матеріалів проти норм»: an overuse of a division without a count.
+        NormsWipNotCounted = "production.norms_wip_not_counted" => NoticeSpec {
+            label: "Перевитрата може бути матеріалами виробів у роботі",
+            kind: NoticeKind::Info,
+            condition: "Списано більше за норму, а опису НЗВ підрозділу за місяць, на який припадає \
+                        кінець періоду, немає",
+            norm: COUNT_NORM,
+            fix: COUNT_FIX,
         },
         /// The losses of a defect from the warehouse stay in the WIP: the product has no output.
         DefectWarehouseWip = "production.defect_warehouse_wip" => NoticeSpec {
@@ -381,8 +582,8 @@ engine::notices! {
         DefectAboveNormNoVat = "production.defect_above_norm_no_vat" => NoticeSpec {
             label: "Брак понад норми без податкових зобов'язань",
             kind: NoticeKind::Warning,
-            condition: "Остаточний брак цеху понад норми в платника ПДВ, а позначку «Нараховувати \
-                        ПЗ з ПДВ» знято",
+            condition: "Остаточний брак понад норми, виявлений у цеху чи на складі, у платника ПДВ, \
+                        а позначку «Нараховувати ПЗ з ПДВ» знято",
             norm: NoticeNorm::Reading,
             fix: CONDITIONAL_FIX,
         },
@@ -395,29 +596,70 @@ engine::notices! {
             norm: NoticeNorm::law("ПКУ", "пп. «г» п. 198.5"),
             fix: CONDITIONAL_FIX,
         },
-        /// «Акт про брак»: the liabilities of a defect without the planned cost of the product.
+        /// «Акт про брак»: the liabilities of a defect whose materials nothing tells: neither the
+        /// planned cost of the product nor the materials issued by its specification.
         DefectVatNoPlanned = "production.defect_vat_no_planned_cost" => NoticeSpec {
-            label: "ПЗ з браку не нараховано — немає планової собівартості",
+            label: "ПЗ з браку не нараховано — вартість матеріалів невідома",
             kind: NoticeKind::Warning,
             condition: "Акт про брак з позначкою «Нараховувати ПЗ з ПДВ», а продукт не має \
-                        планової собівартості на дату акта",
+                        планової собівартості на дату акта і програма не знає вартості матеріалів \
+                        за його специфікацією",
             norm: NoticeNorm::law("ПКУ", "п. 189.1, 198.5"),
             fix: Fix::document(
                 "production.planned_cost_setting",
-                "Задайте планову собівартість продукту документом «Встановлення планової собівартості» і перепроведіть акт",
+                "Складіть специфікацію і проведіть вимоги на її матеріали, або задайте планову собівартість продукту документом «Встановлення планової собівартості», і перепроведіть акт. Або впишіть суму в поле «База ПЗ з ПДВ»",
             ),
         },
-        /// «Накладна-вимога»: a material lost above the norms, for a VAT payer.
-        AboveNormMaterialVat = "production.above_norm_material_vat" => NoticeSpec {
-            label: "Матеріал втрачено понад норму — перевірте ПЗ з ПДВ",
+        /// A lost product: its own semi-finished products are in the base whole.
+        LossSemisWhole = "production.loss_semis_whole" => NoticeSpec {
+            label: "Напівфабрикати в базі ПЗ узято цілою статтею",
             kind: NoticeKind::Warning,
-            condition: "Рядок накладної-вимоги платника ПДВ має позначку «понад норму» з причиною \
-                        «Брак», «Псування» чи «Аварія»",
+            condition: "ПЗ з ПДВ на брак чи нестачу НЗВ рахуються за плановою калькуляцією, у ній є \
+                        стаття «Напівфабрикати власного виробництва», а специфікація не називає \
+                        напівфабрикатів з плановою собівартістю",
+            norm: NoticeNorm::law("ПКУ", "п. 189.1, 198.5"),
+            fix: Fix::catalog(
+                "production.bom",
+                "Складіть специфікацію продукту з його напівфабрикатами і перепроведіть документ, або впишіть суму в поле «База ПЗ з ПДВ»",
+            ),
+        },
+        /// A lost product: the base is that of the planned cost.
+        LossBaseByPlan = "production.loss_base_by_plan" => NoticeSpec {
+            label: "База ПЗ на брак чи нестачу — за плановою калькуляцією",
+            kind: NoticeKind::Info,
+            condition: "ПЗ з ПДВ на брак чи нестачу НЗВ нараховано, а матеріалів, витрачених на \
+                        випуск продукту, в обліку ще немає: куплене без ПДВ не відокремлено",
+            norm: NoticeNorm::law("ПКУ", "п. 189.1, 198.5"),
+            fix: Fix::method(
+                "doc.post",
+                "Проведіть вимоги й випуск продукту і перепроведіть документ, або впишіть суму в поле «База ПЗ з ПДВ»",
+            ),
+        },
+        /// A lost product: materials bought at a reduced rate are in the base.
+        LossReducedRate = "production.loss_reduced_rate" => NoticeSpec {
+            label: "ПЗ на брак чи нестачу за зниженою ставкою",
+            kind: NoticeKind::Warning,
+            condition: "У базі ПЗ з ПДВ на брак чи нестачу НЗВ є матеріали, куплені за ставкою 7 \
+                        або 14 %",
+            norm: NoticeNorm::Reading,
+            fix: Fix::field(
+                "production.defect_act",
+                "conditionalSupply",
+                "Якщо керуєтеся роз'ясненням ДПС, зніміть позначку «Нараховувати ПЗ з ПДВ» і нарахуйте ПЗ за основною ставкою самі",
+            ),
+        },
+        /// «Накладна-вимога»: a material used above the norms, for a VAT payer. Any reason may have
+        /// spoiled it: an operator's error and a breach of the technology no less than a defect.
+        AboveNormMaterialVat = "production.above_norm_material_vat" => NoticeSpec {
+            label: "Матеріал витрачено понад норму — перевірте ПЗ з ПДВ",
+            kind: NoticeKind::Warning,
+            condition: "Рядок накладної-вимоги платника ПДВ має позначку «понад норму» з будь-якою \
+                        причиною",
             norm: NoticeNorm::law("ПКУ", "п. 189.1, пп. «г» п. 198.5"),
             fix: Fix::field(
                 "production.material_issue",
                 "materials.aboveNormReason",
-                "Якщо матеріал придбано з податковим кредитом і його втрата — не господарська діяльність, нарахуйте ПЗ зведеною податковою накладною типу 13",
+                "Якщо матеріал придбано з податковим кредитом, він зіпсований чи втрачений і це не господарська діяльність, нарахуйте ПЗ зведеною податковою накладною типу 13",
             ),
         },
         /// «Інвентаризація НЗВ» dated before the end of the month.

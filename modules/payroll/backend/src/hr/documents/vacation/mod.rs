@@ -12,12 +12,15 @@ pub mod print {
 }
 
 use chrono::NaiveDate;
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, TypedRow};
-use kernel::Percent;
-use kernel::trace::{Calc, Reason, Source, Unit, Val};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::explain::{Explain, Subject};
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Trace, Unit, Val};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, Ref, TypedRow};
 use rust_decimal_macros::dec;
 
 pub use model::{AdditionalGround, VacationHeader, VacationKind, VacationTables};
@@ -36,17 +39,19 @@ use crate::hr::rules::notices::HrDocNotice as N;
 use crate::payroll::PayrollNotice;
 use crate::payroll::explain_average as rule;
 use crate::payroll::interim;
+use crate::payroll::{AccrualKindItem, AverageResult, Kinds, kind_codes};
 use crate::payroll::{AccrualRow, T_ACCRUALS};
-use crate::payroll::{Average, Kinds, kind_codes};
 use crate::payroll::{average_pay_t, split_by_days_t, zero_t};
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// The vacation pay of month `i` of a vacation spread over the months of `parts` (their days), with
 /// its trace (rule `payroll.vacation_pay`). Порядок № 100, п. 7: the unrounded daily average × the
 /// days of the vacation is the vacation pay, rounded once; every month but the last is
 /// `round2(average × days of the month)` and the last one the rest, so that the months add up to
 /// the pay of all the days.
-fn vacation_part_t(c: &mut Calc, avg: &Average, parts: &[u32], i: usize) -> Val {
+fn vacation_part_t(c: &mut Calc, result: &AverageResult, parts: &[u32], i: usize) -> Val {
+    // A preliminary average pays too: its gaps are the warnings of the document.
+    let avg = result.average();
     let hundred = c.operand("percent", dec!(100), Unit::Percent, Source::Constant);
     if parts.len() == 1 {
         let n = c.days("days", i64::from(parts[0]), || {
@@ -74,7 +79,7 @@ fn vacation_part_t(c: &mut Calc, avg: &Average, parts: &[u32], i: usize) -> Val 
         let t = total.amount();
         c.note(|| Reason::new(crate::payroll::AVG_LAST_PART_REST).param("total", t));
     }
-    // saturate: an optional value that was not entered means none (0 / empty), as the form shows it
+    // saturate: the split gives a part for each of `parts`, so the `i`-th one always exists
     list.into_iter().nth(i).unwrap_or(total)
 }
 
@@ -82,18 +87,18 @@ fn vacation_part_t(c: &mut Calc, avg: &Average, parts: &[u32], i: usize) -> Val 
 /// calendar months before the month of the vacation, regardless of the date of the document), with
 /// the accrual history read through the eve of the vacation ([`event_bound`]). A vacation posted on
 /// 25.05 for June before the May payroll has a preliminary average without May (for its warning see
-/// [`crate::payroll::Average::unaccrued_warning`]); posted again after that payroll, it has the
+/// [`crate::payroll::AverageResult`]); posted again after that payroll, it has the
 /// final one with May (п. 3 абз. 2, п. 7 абз. 1). The document, its warnings, the vacation granted
-/// in advance and the print read the same average.
+/// in advance and the print read the same average. The gaps of the result are the warnings of the
+/// document ([`average_gap_warning_through`]).
 pub(crate) fn vacation_average(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     start: NaiveDate,
-) -> Result<Average> {
-    // The gaps are the warnings of the document (`average_gap_warning_through`).
+) -> Result<AverageResult> {
     preview_inputs_through(ctx, doc, emp, event_bound(doc, start), |i| {
-        i.order_100(ctx, start).map(|r| r.preliminary())
+        i.order_100(ctx, start)
     })
 }
 
@@ -101,24 +106,20 @@ pub(crate) fn vacation_average(
 /// ([`crate::domain::average_stamp`]): the warnings about gaps in its base on `avgDaily` (those of
 /// the open document) and the fingerprint of the base.
 fn vacation_average_stamped(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     start: NaiveDate,
-) -> Result<(Average, Vec<FieldError>, Vec<serde_json::Value>)> {
+) -> Result<(AverageResult, Vec<FieldError>, Vec<serde_json::Value>)> {
     preview_inputs_through(ctx, doc, emp, event_bound(doc, start), |i| {
         let r = i.order_100(ctx, start)?;
         let prints = i.base_print(r.average())?.into_iter().collect();
-        Ok((
-            r.gap_warnings(VacationHeader::F.avg_daily.name()),
-            prints,
-            r,
-        ))
+        let gaps = r.gap_warnings(VacationHeader::F.avg_daily.name());
+        Ok((r, gaps, prints))
     })
-    .map(|(gaps, prints, r)| (r.preliminary(), gaps, prints))
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Відпустка».
     pub Vacation = doc_types::VACATION
 );
@@ -152,7 +153,11 @@ impl DocumentType for Vacation {
         true
     }
 
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         crate::hr::documents::average_check::judge(ctx, doc)
     }
 
@@ -160,7 +165,7 @@ impl DocumentType for Vacation {
         interim::with_tables(
             DocumentTypeMeta::of(doc_types::VACATION, "Відпустка", "Відпустки")
                 .total_labels(&[
-                    engine::meta::total_labels::TOTAL,
+                    total_labels::TOTAL,
                     ("accrued", "Нараховано"),
                     ("pdfo", "ПДФО"),
                     ("militaryLevy", "Військовий збір"),
@@ -181,7 +186,11 @@ impl DocumentType for Vacation {
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         compute(ctx, doc)
     }
 
@@ -197,7 +206,7 @@ impl DocumentType for Vacation {
     /// [`Phase::Edit`]: warns that the withholdings stored behind the rows of a paid vacation no longer match them, with the same text posting rejects with ([`interim::stale_warning`]), by a bounded read.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -234,6 +243,7 @@ impl DocumentType for Vacation {
         out.notices(crate::hr::documents::vacation::rights::vacation_warnings(
             ctx, doc,
         )?);
+
         // The base period reaches months before the start of accounting with no earnings (Порядок
         // № 100, п. 2) or months not accrued yet, so the average is preliminary (п. 7 абз. 1).
         let f = VacationHeader::F;
@@ -301,13 +311,14 @@ impl DocumentType for Vacation {
                 ),
             )));
         }
+
         Ok(())
     }
 }
 
 /// The fill of the form ([`DocumentType::fill`]) and the computation the check of a posted
 /// document repeats (`average_check`): one body over the bounded reads.
-pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub(crate) fn compute(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     // A decided overpayment keeps the sums.
     if crate::hr::documents::average_check::fill_decided(ctx, doc, |c| compute(ctx, c))?.is_some() {
         return Ok(());
@@ -322,8 +333,10 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     doc.header.unset(f.to_pay);
     doc.header.unset(f.calculation);
     interim::clear(doc);
+
     // A fill that computes no average leaves no calculation stamp.
     crate::domain::average_stamp::clear(doc);
+
     // The ground of the annual additional vacation is by default the longest right.
     crate::hr::documents::vacation::rights::fill_additional_ground(ctx, doc)?;
     let (Some(start), Some(end)) = (doc.header.read(f.start_date)?, doc.header.read(f.end_date)?)
@@ -335,6 +348,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     }
     let cal = Calendar::load(ctx)?;
     let unpaid = !doc_is_paid(doc)?;
+
     // An unpaid leave counts every calendar day; a paid vacation does not count the public holidays
     // (ст. 5 Закону «Про відпустки»).
     let days = if unpaid {
@@ -342,7 +356,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     } else {
         cal.days_without_holidays(start, end)
     };
-    doc.header.write(f.days, kernel::Days::new(i64::from(days)));
+    doc.header.write(f.days, Days::new(i64::from(days)));
     if unpaid {
         return Ok(());
     }
@@ -351,56 +365,12 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     };
     let kinds = Kinds::load(ctx)?;
     let kind = kinds.by_code(kind_codes::VACATION)?;
-    let (avg, gaps, prints) = vacation_average_stamped(ctx, doc, &emp, start)?;
+    let (result, gaps, prints) = vacation_average_stamped(ctx, doc, &emp, start)?;
+    let avg = result.average();
     let ex = ctx.explain();
-    let mut rows = Vec::new();
-    let mut traces = Vec::new();
-    let months: Vec<_> = split_by_month(start, end)
-        .into_iter()
-        .map(|(action, f, t)| (action, f, t, cal.days_without_holidays(f, t)))
-        .filter(|m| m.3 > 0)
-        .collect();
-    let parts: Vec<u32> = months.iter().map(|m| m.3).collect();
-    for (i, &(action, f, t, days)) in months.iter().enumerate() {
-        // The vacation pay of the month with its trace (rule `payroll.vacation_pay`):
-        // `average × days × 100 / 100` (Порядок № 100, п. 7). The last of several months gets the
-        // rest of the pay of all the days.
-        let mut c = ex.calc();
-        let v = vacation_part_t(&mut c, &avg, &parts, i);
-        let mut row = AccrualRow::new(emp.reference(), kind.reference(), action, v.amount());
-        row.from = Some(f);
-        row.to = Some(t);
-        row.days = i64::from(days);
-        row.base = Some(avg.daily);
-        row.percent = Some(Percent::new(dec!(100)));
-        row.note = format!(
-            "Відпустка {}–{}: {}",
-            fmt_date(f),
-            fmt_date(t),
-            avg.explain()
-        );
-        rows.push(row);
-        traces.push(c.finish(rule::VACATION_PAY, &v));
-    }
-    // The vacation pay of the document: the sum of its months.
+    let (rows, traces) = accrue_by_month(&ex, &cal, &emp, kind.reference(), &result, (start, end));
     let mut c = ex.calc();
-    let parts: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            c.amount("amount", r.amount, move || {
-                Source::field(format!("{T_ACCRUALS}/{i}/amount"))
-            })
-        })
-        .collect();
-    let total = match parts.as_slice() {
-        [] => zero_t(&mut c),
-        [one] => one.clone(),
-        many => {
-            let s = c.sum(many);
-            c.as_unit(s, Unit::Money)
-        }
-    };
+    let total = total_t(&mut c, &rows);
     let amount = total.amount();
     interim::retax(ctx, doc, &rows)?;
     put_withholdings(doc);
@@ -417,6 +387,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
     if ex.is_on() {
         ex.put(|| Subject::field(f.avg_daily.name()), avg.shown_trace());
     }
+
     // The last write: the stamp is of the document filled.
     crate::domain::average_stamp::put(
         doc,
@@ -426,6 +397,68 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
             ..Default::default()
         },
     )
+}
+
+/// The vacation pay by month, each with its trace (rule `payroll.vacation_pay`): `average × days ×
+/// 100 / 100` (Порядок № 100, п. 7). The last of several months gets the rest of the pay of all the
+/// days; a month with holidays alone has no pay.
+fn accrue_by_month(
+    ex: &Explain<'_>,
+    cal: &Calendar,
+    emp: &Employee,
+    kind: Ref<AccrualKindItem>,
+    result: &AverageResult,
+    (start, end): (NaiveDate, NaiveDate),
+) -> (Vec<AccrualRow>, Vec<Option<Trace>>) {
+    let avg = result.average();
+    let months: Vec<_> = split_by_month(start, end)
+        .into_iter()
+        .map(|(action, f, t)| (action, f, t, cal.days_without_holidays(f, t)))
+        .filter(|m| m.3 > 0)
+        .collect();
+    let parts: Vec<u32> = months.iter().map(|m| m.3).collect();
+    let mut rows = Vec::new();
+    let mut traces = Vec::new();
+    for (i, &(action, f, t, days)) in months.iter().enumerate() {
+        let mut c = ex.calc();
+        let pay = vacation_part_t(&mut c, result, &parts, i);
+        let mut row = AccrualRow::new(emp.reference(), kind, action, pay.amount());
+        row.from = Some(f);
+        row.to = Some(t);
+        row.days = i64::from(days);
+        row.base = Some(avg.daily);
+        row.percent = Some(Percent::new(dec!(100)));
+        row.note = format!(
+            "Відпустка {}–{}: {}",
+            fmt_date(f),
+            fmt_date(t),
+            avg.explain()
+        );
+        rows.push(row);
+        traces.push(c.finish(rule::VACATION_PAY, &pay));
+    }
+    (rows, traces)
+}
+
+/// The vacation pay of the document: the sum of its months.
+fn total_t(c: &mut Calc, rows: &[AccrualRow]) -> Val {
+    let parts: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            c.amount("amount", r.amount, move || {
+                Source::field(format!("{T_ACCRUALS}/{i}/amount"))
+            })
+        })
+        .collect();
+    match parts.as_slice() {
+        [] => zero_t(c),
+        [one] => one.clone(),
+        many => {
+            let sum = c.sum(many);
+            c.as_unit(sum, Unit::Money)
+        }
+    }
 }
 
 /// The days of a document's annual main vacation beyond the days of the working years begun by its
@@ -445,7 +478,7 @@ pub(crate) struct AnnualExcess {
 /// posted vacation by the right on its start, while the rejection of a new document counts every
 /// posted vacation.
 pub(crate) fn annual_excess(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     chronological: bool,
 ) -> Result<Option<AnnualExcess>> {
@@ -532,13 +565,14 @@ impl AnnualUsage {
                 used += i64::from(cal.days_without_holidays(from, to));
             }
         }
+
         // Working years begun on the start: the n-th year starts on the anniversary of the
         // employment start.
         let mut years = 1u32;
-        while kernel::dates::checked_add_years(employment_start, years).is_some_and(|a| a <= start)
-        {
+        while dates::checked_add_years(employment_start, years).is_some_and(|a| a <= start) {
             years += 1;
         }
+
         // The days of the working years begun (ст. 6: 24, 26, 30, 31 or by the collective
         // agreement; working years shifted by ст. 9).
         let subject = crate::hr::queries::vacation_rights::Subject::load(
@@ -557,6 +591,7 @@ impl AnnualUsage {
         }
         let begun = wy.iter().tally();
         let years = begun.max(i64::from(years));
+
         // ч. 1 ст. 6 Закону «Про відпустки»: the annual main vacation in force on the start
         let annual_days = || -> Result<i64> {
             Ok(crate::hr::model::norms::keys::ANNUAL_LEAVE_DAYS
@@ -595,9 +630,8 @@ impl AnnualUsage {
     fn six_months(&self) -> NaiveDate {
         self.employment_start
             .checked_add_months(chrono::Months::new(self.first_year_months))
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            .unwrap_or(self.employment_start)
+            // saturate: beyond the calendar of `chrono`, far from the dates of the books
+            .unwrap_or(NaiveDate::MAX)
     }
 
     fn years_text(&self) -> String {
@@ -609,16 +643,16 @@ impl AnnualUsage {
     }
 }
 
-/// Invariants of the vacation (`engine::typed::DocInvariants`): the absence checked against the
-/// employment and the other absences, the annual days, the rights ([`rights`]) and the date of the
-/// vacation pay. The document is read as a draft; a malformed value is an error on its field and
-/// stops the document's own checks.
+/// Invariants of the vacation (`module_sdk_ledger::typed::DocInvariants`): the absence checked
+/// against the employment and the other absences, the annual days, the rights ([`rights`]) and the
+/// date of the vacation pay. The document is read as a draft; a malformed value is an error on its
+/// field and stops the document's own checks.
 impl DocInvariants for Vacation {
     type Reading = DocDraft<Vacation>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;

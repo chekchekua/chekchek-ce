@@ -93,7 +93,7 @@ pub fn authorize(who: Option<&SessionInfo>, m: &Method) -> Result<(), Error> {
     )
 }
 
-/// Puts the database id in front of the `token` in the response of `user.agentToken.create`, which
+/// Puts the database id in front of the `token` in the response of a method that issues one, which
 /// makes it the value of `Authorization: Bearer`.
 pub fn with_base(response: &mut Value, base: &str) {
     let Some(token) = response.get_mut("result").and_then(|r| r.get_mut("token")) else {

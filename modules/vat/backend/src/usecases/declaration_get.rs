@@ -6,17 +6,17 @@
 //! of submissions). `dps: false` omits the file preview and returns only the lines and the amount
 //! to pay, for a caller that asks «how much VAT is due» and does not read XML.
 
-use engine::access::ProcAction;
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::vat_return::queries::declaration::{self, Declaration};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct VatDeclarationInput {
         org: ["required", "uuid"],
@@ -39,7 +39,7 @@ const LABELS: &[(&str, &str)] = &[
 fn dps_preview(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    period: regforms::ReportPeriod,
+    period: module_sdk_ledger::xml::ReportPeriod,
     sea: Option<&str>,
 ) -> Result<Value> {
     // The form of the kind of the payer: J0200126 for a legal entity, F0200126 for an individual —
@@ -54,23 +54,23 @@ fn dps_preview(
     } else {
         crate::vat_return::regforms::j0200126::J
     };
-    let form = regforms::forms::FormCode::as_str(codes.form);
-    if regforms::registry::find(ctx, form).is_none() {
+    let form = module_sdk_ledger::xml::forms::FormCode::as_str(codes.form);
+    if module_sdk_ledger::xml::registry::find(ctx, form).is_none() {
         return Ok(Value::Null);
     }
     let mut params = serde_json::Map::new();
     if let Some(s) = sea {
         params.insert("seaAmount".into(), json!(s));
     }
-    let p = regforms::service::BuildParams {
+    let p = module_sdk_ledger::xml::service::BuildParams {
         org: *org,
         form: form.into(),
         period,
-        state: regforms::DocState::Original,
+        state: module_sdk_ledger::xml::DocState::Original,
         doc_id: None,
         params,
     };
-    Ok(match regforms::service::build(ctx, &p) {
+    Ok(match module_sdk_ledger::xml::service::build(ctx, &p) {
         Ok(b) => json!({
             "ok": b.ok,
             "files": b.assembled.files.iter().map(|f| json!({
@@ -91,9 +91,9 @@ impl Query for DeclarationGet {
     /// A method of the processor «Декларація з ПДВ»: `VIEW`.
     const ACCESS: Access = Access::processor("vat.declaration.get", ProcAction::View);
     const DESCRIPTION: &'static str = "Декларація з ПДВ за наказом № 21 у ред. наказу № 400 (рядки, додатки, перегляд файлу J0200126)";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["regforms.preview"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = LABELS;
     const HINTS: &'static [(&'static str, &'static str)] = &[(
@@ -102,18 +102,18 @@ impl Query for DeclarationGet {
     )];
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = VatDeclarationInput;
     type Output = Declaration;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: VatDeclarationInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<Declaration> {
         let sea = input.sea_amount.map(|a| *a);
         let mut decl = declaration::build(ctx, &input.org, *input.period, sea)?;

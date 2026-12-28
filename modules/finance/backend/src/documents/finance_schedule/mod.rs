@@ -20,24 +20,27 @@ mod validate;
 pub use compute::{compute, preview_at, totals};
 
 use chrono::NaiveDate;
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Currencies, DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref, TypedRow,
 };
-use kernel::CurAmount;
 
 use crate::domain::interest::BaseDays;
 use crate::domain::schedule::ScheduleMethod;
 use crate::extensions::contract::ContractTerms;
+use crate::model::draft::{header_in, number_or_zero};
 use crate::model::fin_kind::contract_kind_codes;
 use crate::model::{SECTION, contract};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Графік платежів».
     pub ScheduleDoc = "finance.schedule"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ScheduleDoc => header = ScheduleHeader, tables = ScheduleTables, totals = ScheduleTotals
 );
 
@@ -149,7 +152,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 impl DocumentType for ScheduleDoc {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(SCHEDULE_DOC, "Графік платежів", "Графіки платежів")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[total_labels::TOTAL])
             .number_prefix("ГФ-")
             .totals_of::<ScheduleTotals>()
             .printable()
@@ -163,7 +166,7 @@ impl DocumentType for ScheduleDoc {
     /// [`compute::generate`]). A schedule after an early repayment keeps its own date.
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -196,11 +199,13 @@ impl DocumentType for ScheduleDoc {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let currencies = Currencies::of(ctx);
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = ScheduleHeader::read_draft_in(&doc.header, &currencies).value;
+        let h = header_in::<ScheduleHeader>(&doc.header, &currencies);
         let contract = match h.contract {
             Some(r) => contract::load(ctx, &r.id())?,
             None => None,
@@ -208,7 +213,7 @@ impl DocumentType for ScheduleDoc {
         let table = ScheduleTables::F.rows;
         let currency = match (&contract, h.contract) {
             (Some(c), _) => c.currency(),
-            (None, Some(r)) => engine::fx::contract_currency_of(ctx, &r.id())?,
+            (None, Some(r)) => module_sdk_ledger::fx::contract_currency_of(ctx, &r.id())?,
             (None, None) => kernel::Currency::UAH,
         };
         if let Some(c) = contract {
@@ -218,9 +223,7 @@ impl DocumentType for ScheduleDoc {
                 .iter()
                 .filter_map(|r| {
                     let date = r.date?;
-                    // saturate: a blank field of a draft counts as zero, as in the form and in the
-                    // recalculation
-                    let principal = r.principal.map_or(Amount::ZERO, |a| a.amount());
+                    let principal = number_or_zero(r.principal);
                     let interest = r.interest.map(|a| a.amount());
                     Some((date, principal, interest))
                 })
@@ -242,12 +245,8 @@ impl DocumentType for ScheduleDoc {
         }
         let (mut p, mut i) = (Amount::ZERO, Amount::ZERO);
         for r in doc.table_draft_in(table, &currencies).value {
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
-            p += r.principal.map_or(Amount::ZERO, |a| a.amount());
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
-            i += r.interest.map_or(Amount::ZERO, |a| a.amount());
+            p += number_or_zero(r.principal);
+            i += number_or_zero(r.interest);
         }
         let cur = |a: Amount| Some(CurAmount::new(a, currency));
         doc.totals = Row::new();

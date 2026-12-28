@@ -4,27 +4,27 @@
 //! in the same order, with the codes and labels of the shared [`Op`].
 
 use crate::documents::money_common::shared::MoneyShared;
-use engine::cash::HolderKind;
-use engine::cash::PaidDealView;
-use engine::kinds::{
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::cash::PaidDealView;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{
     BankAccount, Contract, Counterparty, Employee, ExpenseItem, InvoiceForPayment, Kved,
 };
-use engine::links::Pays;
-use engine::prelude::*;
-use engine::typed::{Account, ByCap, DocFields, DocOperation, Link, Ref, SubcontoValue};
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, ByCap, DocFields, DocOperation, Link, Ref, SubcontoValue};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::BANK_RECEIPT;
 use crate::documents::money_common::model::{BankRequisites, MoneyTail, MoneyTotals};
 use crate::documents::money_common::{INVOICE_FIELD, contract_choices, corr_account_choices};
 use crate::model::ops::Op;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Надходження на банківський рахунок».
     pub BankReceipt = "cash.bank_receipt"
 );
-engine::typed_document!(BankReceipt => header = BankReceiptHeader, totals = MoneyTotals);
+module_sdk_ledger::typed_document!(BankReceipt => header = BankReceiptHeader, totals = MoneyTotals);
 
 /// The header of «Надходження на банківський рахунок».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -59,6 +59,7 @@ pub struct BankReceiptHeader {
         counterparty,
         contract,
         invoice,
+        withheld_amount,
         gross_amount,
         fee,
         period_from,
@@ -85,7 +86,7 @@ pub enum BankReceiptOp {
         /// from the contract and from the paid invoice while blank.
         #[field(
             label = "Контрагент",
-            ctor = engine::core_catalogs::counterparty_ref("contract"),
+            ctor = module_sdk_ledger::core_catalogs::counterparty_ref("contract"),
             meta = |f: FieldMeta| f.fill_from(INVOICE_FIELD, "counterparty"),
             party(role = BUYER, settles)
         )]
@@ -100,6 +101,14 @@ pub enum BankReceiptOp {
             meta = invoice_choices
         )]
         invoice: Option<Link<Pays, ByCap<InvoiceForPayment>>>,
+        /// The commission an intermediary (a platform, an agent) kept of what the buyer paid. The
+        /// buyer paid the amount credited together with it.
+        #[field(
+            label = "Утримано посередником",
+            hint = "Комісія, яку платформа чи інший посередник утримали з оплати покупця, у валюті рахунку. Покупець сплатив «Суму» разом з нею: дохід — уся оплата, комісія — витрата",
+            facet = "Сума"
+        )]
+        withheld_amount: Option<Amount>,
         #[field(
             label = "Ставка ПДВ",
             derived("cash.paymentVatRate", &["operation", "counterparty", "contract", "invoice", "corrAccount"]),
@@ -258,7 +267,7 @@ pub(crate) fn invoice_choices(f: FieldMeta) -> FieldMeta {
 }
 
 impl crate::documents::money_common::MoneyOpKind for BankReceiptOpKind {
-    const FIELD: engine::typed::FieldId<Self> = BankReceiptHeader::F.operation.any();
+    const FIELD: module_sdk_ledger::typed::FieldId<Self> = BankReceiptHeader::F.operation.any();
     fn op(self) -> Op {
         BankReceiptOpKind::op(self)
     }

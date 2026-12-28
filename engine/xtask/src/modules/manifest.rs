@@ -9,11 +9,12 @@
 //! type = "ProductionModule"    # the struct of the crate root that is the module
 //! order = 120                  # ledger: its place in the editions, the order of every registry
 //! requires = ["inventory"]     # the modules it cannot work without
-//! # sdk = "1.x"                # the version of the contract module-sdk (required for an extension)
+//! # sdk = "2.x"                # the version of the contract; an extension names it, and so does a
+//!                              # ledger module that is written on the contract (check `contract`)
 //! # example = true             # a template or a sample: checked, never composed into an edition
 //!
 //! [[client]]                   # its client modules, in their order
-//! file = "../../engine/app/lib/features/production/production_module.dart"
+//! file = "../../modules/production/client/lib/features/production/production_module.dart"
 //! name = "productionModule"
 //! ```
 //!
@@ -38,7 +39,7 @@ const CODE_MAX: usize = 32;
 /// What a module may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// Posts to the books: written on the API of the engine (later `module-sdk-ledger`).
+    /// Posts to the books: written on `module-sdk-ledger`.
     Ledger,
     /// Reads the books, keeps its own data and posts nothing; written on `module-sdk`.
     Extension,
@@ -234,7 +235,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Manifest, Vec<String>> {
     let sdk = string(&table, "sdk", &mut problems);
     match (tier, &sdk) {
         (Some(Tier::Extension), None) => problems.push(
-            "no `sdk`: an extension names the version of module-sdk it is written on (\"1.x\")"
+            "no `sdk`: an extension names the version of module-sdk it is written on (\"2.x\")"
                 .to_string(),
         ),
         (_, Some(s)) if !is_sdk_requirement(s) => problems.push(format!(

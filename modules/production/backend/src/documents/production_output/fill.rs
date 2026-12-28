@@ -12,9 +12,9 @@
 //! The waste of a specification: `qty = norm × output / qtyBase` (0,001), valued at the price of
 //! possible use (НП(С)БО 16 «Витрати», п. 12).
 
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::model::{BackflushLine, ProductionOutputHeader, WasteLine};
 use super::{MATERIALS, PRODUCTS, WASTE};
@@ -56,8 +56,7 @@ fn main_products(doc: &Document) -> Result<Vec<MainProduct>> {
         let Some(product) = row.item else {
             continue;
         };
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
+        // saturate: a quantity not typed yet counts as zero in the fill
         out.push((product, row.qty.unwrap_or(Qty::ZERO), row.bom));
     }
     Ok(out)
@@ -71,7 +70,7 @@ pub(crate) fn makes(doc: &Document, product: Id) -> Result<bool> {
 /// Returns the specification waste of the document's main products, in the order of the products
 /// and of the rows of each specification, and the products without a specification.
 pub(crate) fn spec_waste(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<(Vec<SpecWaste>, Vec<Ref<Item>>)> {
     let mut out = Vec::new();
@@ -167,7 +166,7 @@ pub(crate) fn fill_waste_by_spec(ctx: &ReadCtx<'_>, doc: &mut Document) -> Resul
 /// A row without a product whose item two products give is left to the accountant (or to the
 /// command, which makes a row per product).
 pub(crate) fn complete_waste_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
 ) -> Result<()> {
     let w = WasteLine::F;

@@ -1,9 +1,10 @@
-//! The invariants of «Рахунок покупцю», checked on its structure (`engine::typed::DocInvariants`):
-//! the rows, their amounts and items, and the buyer's contract. The pipeline runs them on posting
-//! together with the generic checks and reports all errors at once (1001).
+//! The invariants of «Рахунок покупцю», checked on its structure
+//! (`module_sdk_ledger::typed::DocInvariants`): the rows, their amounts and items, and the buyer's
+//! contract. The pipeline runs them on posting together with the generic checks and reports all
+//! errors at once (1001).
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::model::{CustomerInvoice, CustomerInvoiceHeader, CustomerInvoiceTables};
 use crate::documents::common::{Side, check_lines, collect, load_deal, no_rows};
@@ -15,7 +16,7 @@ impl DocInvariants for CustomerInvoice {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (t, date) = (CustomerInvoiceTables::F, doc.doc.date);

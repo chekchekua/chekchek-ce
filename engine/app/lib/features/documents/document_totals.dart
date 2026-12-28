@@ -25,7 +25,7 @@ bool orgIsNotVatPayer(Document doc) {
 /// after the labels that depend on the state of the document (prices with VAT,
 /// an organization that is not a VAT payer), the label the type declares for
 /// every total it fills ([DocumentTypeMeta.totalLabelList]: what a shared key
-/// means in this type, such as «Курсова різниця» of a currency purchase). A key
+/// means in this type, such as «Різниця від купівлі» of a currency). A key
 /// the server does not label takes the name of the same-named column in a table
 /// of the document's model; failing both, it is shown as is.
 String totalLabel(String key, {Document? doc, DocumentTypeMeta? meta}) {

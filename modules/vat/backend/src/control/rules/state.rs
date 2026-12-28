@@ -32,26 +32,27 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::core_catalogs::CounterpartyKind;
-use engine::invariants::templates::balance_sign::SignMoment;
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::CounterpartyKind;
+use module_sdk_ledger::invariants::templates::balance_sign::SignMoment;
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{
     Aggregate, Bound, BoundBreach, Bounded, Compare, DocTotalsMirror, Total, TotalsBreach,
 };
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
 use super::coverage::PKU;
+use crate::domain::dates::{DATA_END, DATA_START};
 use crate::invoices::documents::{INCOMING, TAX_INVOICE};
 use crate::invoices::queries::first_event::EVENTS;
 use crate::invoices::queries::input_credit::schedule;
 use crate::invoices::registers::erpn;
-use crate::invoices::registers::erpn::simulator::issued_documents;
+use crate::invoices::registers::erpn::status_lines::issued_documents;
 use crate::model::rates::{money, ua_date};
 
 pub const REGISTERED_IS_POSTED: &str = "vat.registered_is_posted";
@@ -66,12 +67,8 @@ const LAW_996: &str = "Закон № 996-XIV";
 /// The dates of an area; an open end is the first or the last day the engine accepts (the dates
 /// are compared as text in the queries of the documents).
 pub(super) fn bounds_of(area: &Area) -> (NaiveDate, NaiveDate) {
-    // saturate: the start of all data: 1 January of the earliest year the program accepts
-    let first = NaiveDate::from_ymd_opt(kernel::MIN_YEAR, 1, 1).unwrap_or_default();
-    // saturate: the end of all data is the last day of the last year the program supports
-    let last = kernel::dates::year_last_day(kernel::MAX_YEAR).unwrap_or_default();
     // saturate: an area without bounds spans all data
-    (area.from.unwrap_or(first), area.to.unwrap_or(last))
+    (area.from.unwrap_or(DATA_START), area.to.unwrap_or(DATA_END))
 }
 
 // --- vat.registered_is_posted --------------------------------------------------------------------
@@ -103,7 +100,7 @@ impl Invariant for RegisteredIsPosted {
             .gate(Gate::Close)
             .outcome(Outcome::Business)
             .since("0.8.0")
-            .cost(engine::Cost::PerOrgPeriod)
+            .cost(module_sdk_ledger::Cost::PerOrgPeriod)
             .legal_paths(&[TAX_INVOICE, crate::invoices::documents::TAX_ADJUSTMENT])
             .violation_test("modules/vat/backend/tests/it/control.rs::document_state_diagnostics")
     }
@@ -177,7 +174,7 @@ impl Invariant for ErpnStateFollowsPosting {
             .gate(Gate::Integrity)
             .outcome(Outcome::Bug)
             .since("0.22.0")
-            .cost(engine::Cost::PerOrgPeriod)
+            .cost(module_sdk_ledger::Cost::PerOrgPeriod)
             .legal_paths(&[TAX_INVOICE, crate::invoices::documents::TAX_ADJUSTMENT])
             .violation_test(
                 "modules/vat/backend/tests/it/erpn.rs::a_lost_or_stale_state_of_erpn_is_a_defect",
@@ -292,7 +289,7 @@ impl Invariant for PaidFromSea {
             .gate(Gate::Close)
             .outcome(Outcome::Warn)
             .since("0.8.0")
-            .cost(engine::Cost::PerOrgPeriod)
+            .cost(module_sdk_ledger::Cost::PerOrgPeriod)
             .accounts(&[acc::TAXES.code()])
     }
 
@@ -340,7 +337,7 @@ impl Invariant for PaidFromSea {
                 .key(json!({"entry": e.id}))
                 .magnitude(e.entry.amount.decimal())
                 .cause("Суму ПДВ до сплати перераховують до бюджету з рахунку платника в СЕА ПДВ (п. 200¹.5 ПКУ)")
-                .fix("Поповніть рахунок СЕА ПДВ з поточного рахунку (операція «Поповнення СЕА ПДВ») і сплатіть ПДВ з рахунку виду «Електронний рахунок у СЕА ПДВ»")
+                .fix("Поповніть рахунок СЕА ПДВ з поточного рахунку (операція «Поповнення електронного рахунку в СЕА ПДВ») і сплатіть ПДВ з рахунку виду «Електронний рахунок у СЕА ПДВ»")
                 .link(Link::Document { id: e.recorder_id }),
             );
         }
@@ -485,7 +482,7 @@ pub const INPUT_WITHIN_FIRST_EVENT_RULE: Bounded = Bounded::state(
 fn registration_days(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<SignMoment>> {
     let (from, to) = bounds_of(area);
     let mut days: BTreeMap<NaiveDate, Id> = BTreeMap::new();
-    let cal = engine::calendar::NormCalendar::load(&ctx.read)?;
+    let cal = module_sdk_ledger::calendar::NormCalendar::load(&ctx.read)?;
     for d in issued_documents(&ctx.read, org, bounds_of(&Area::default()).0, to)? {
         let Some(rec) = erpn::submission(&ctx.read, &d.id)? else {
             continue;
@@ -571,26 +568,25 @@ pub const SEA_LIMIT_NONNEGATIVE_RULE: Bounded = Bounded::state(
 // --- vat.no_credit_from_non_payer (Т12) ----------------------------------------------------------
 
 /// Whether this is a purchase from a resident supplier who is not a VAT payer on the date of the
-/// document (dated card data, `engine::vat::counterparty_vat_payer_on`). A document, a counterparty
-/// or a kind of a card that cannot be read is an error of the check (a damaged database), not «the
-/// rule does not apply».
+/// document (dated card data, `module_sdk_ledger::vat::counterparty_vat_payer_on`). A document, a
+/// counterparty or a kind of a card that cannot be read is an error of the check (a damaged
+/// database), not «the rule does not apply».
 fn from_non_payer(ctx: &CheckCtx<'_>, doc: &RecorderData) -> Result<bool> {
     let Some(d) = ctx.read.document_opt(&doc.id)? else {
         return Ok(false);
     };
     // The supplier of another module's document is its deal party, found by the role of the field,
     // not by the literal field `counterparty`.
-    let Some(cp) = engine::document::party::deal_party_id(ctx.read.app(), &d)? else {
+    let Some(cp) = module_sdk_ledger::document::party::deal_party_id(ctx.read.app(), &d)? else {
         return Ok(false);
     };
     let Some(c) = ctx.read.catalog_item_opt(&cp)? else {
         return Ok(false);
     };
-    Ok(
-        c.catalog_type == <engine::kinds::Counterparty as engine::typed::Kind>::CODE
-            && !CounterpartyKind::nonresident(&c)?
-            && !engine::vat::counterparty_vat_payer_on(&c.data, d.date)?,
-    )
+    Ok(c.catalog_type
+        == <module_sdk_ledger::kinds::Counterparty as module_sdk_ledger::typed::Kind>::CODE
+        && !CounterpartyKind::nonresident(&c)?
+        && !module_sdk_ledger::vat::counterparty_vat_payer_on(&c.data, d.date)?)
 }
 
 fn nothing(_: &Document) -> Result<Option<Amount>> {

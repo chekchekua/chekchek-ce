@@ -10,24 +10,40 @@
 //! * `trade.fx_settlement_term` (warning): the limit term for the settlements of an export or of an
 //!   import advance has run out by the end of the month and the bank still sees it unpaid (Закон
 //!   № 2473-VIII ст. 13 ч. 5, Постанова НБУ № 18 п. 14-2; [`fx_term_diagnostics`]);
+//! * `trade.fx_import_unmarked` (warning): an import advance under a contract whose card does not
+//!   say whether it is under the limit term ([`fx_unmarked_diagnostics`]);
 //! * `trade.fx_overpayment_idle` (warning): a buyer's advance in a foreign currency has not moved
 //!   since before the month. If the parties agreed to return it in money, «Вимога про повернення
-//!   переплати» makes it a monetary item from its date ([`idle_overpayments`]).
+//!   переплати» makes it a monetary item from its date ([`idle_overpayments`]);
+//! * `trade.recipient_vat_not_charged` (warning): in the first month under the rule
+//!   [`RECIPIENT_VAT_OF_NON_PAYER`], the VAT on the services of nonresidents that the months closed
+//!   by an earlier release do not have ([`recipient_vat_of_closed_months`]); in every month, the
+//!   VAT that the receipts have not booked ([`receipts_without_recipient_vat`]).
 
 use std::collections::BTreeMap;
 
-use engine::format;
-use engine::prelude::*;
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::norms::keys::TAX_LIMITATION_DAYS;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::fixed_through;
+use module_sdk_ledger::{Gate, RuleScope};
 
 use crate::documents::codes::{
     CUSTOMER_RETURN, DEBT_OFFSET, PURCHASE_RECEIPT, SALES_ADJUSTMENT, SALES_INVOICE,
     SUPPLIER_RETURN,
 };
-use crate::documents::common::{UAH, contract_currency};
+use crate::documents::common::{
+    NO_RECIPIENT_VAT, RecipientOfServices, UAH, charges_recipient_vat, contract_currency,
+    recipient_of_services,
+};
+use crate::documents::purchase_receipt::posting::{
+    RecipientVat, booked_recipient_vat, recipient_vat_of_receipt,
+};
+use crate::model::changed_rules::RECIPIENT_VAT_OF_NON_PAYER;
 use crate::reports::RECONCILIATION_ACT;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Code of the step.
 pub const CODE: &str = "trade.settlements_check";
@@ -35,11 +51,17 @@ pub const CODE: &str = "trade.settlements_check";
 /// See the module documentation.
 pub struct SettlementsCheck;
 
+/// The balance of one contract in hryvnias.
+struct ContractBalance {
+    contract: Id,
+    amount: Amount,
+}
+
 /// Balances of one counterparty: per side, per contract.
 #[derive(Default)]
 struct CounterpartyBalances {
-    customer: Vec<(Id, Amount, bool)>,
-    supplier: Vec<(Id, Amount, bool)>,
+    customer: Vec<ContractBalance>,
+    supplier: Vec<ContractBalance>,
 }
 
 impl ClosingStep for SettlementsCheck {
@@ -64,135 +86,332 @@ impl ClosingStep for SettlementsCheck {
 
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         let mut out = StepOutcome::default();
-        let drafts = cx.all_documents(&DocFilter {
-            org: Some(*org),
-            types: Some(
-                [
-                    SALES_INVOICE,
-                    CUSTOMER_RETURN,
-                    SALES_ADJUSTMENT,
-                    PURCHASE_RECEIPT,
-                    SUPPLIER_RETURN,
-                    DEBT_OFFSET,
-                ]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            ),
-            from: Some(period.first_day()),
-            to: Some(period.last_day()),
-            status: Some(DocStatus::Draft),
-            include_deleted: Some(false),
-            ascending: true,
-            ..Default::default()
-        })?;
-        for d in drafts {
-            let title = cx
-                .document_title(&d.id)?
-                .unwrap_or_else(|| d.number.clone());
-            out.diagnostics.push(Diagnostic::from(
-                Notice::new(
-                    TradeNotice::UnpostedDocument,
-                    format!("«{title}» не проведено"),
-                )
-                .cause(
-                    "Документ збережено як чернетку: його суми не потрапили в облік і розрахунки",
-                )
-                .link(Link::Document { id: d.id }),
-            ));
-        }
+        out.diagnostics.extend(unposted_documents(cx, org, period)?);
 
-        let at = MomentBound::end_of_day(period.last_day());
-        let rows = cx.balance(
-            "settlements",
-            org,
-            at,
-            &DimFilter::new(),
-            &["counterparty", "contract", "side"],
-        )?;
-        let mut by_cp: BTreeMap<Id, CounterpartyBalances> = BTreeMap::new();
-        // buyers' advances in a foreign currency for `trade.fx_overpayment_idle`, taken from the
-        // same balances without reading the register again
-        let mut overpaid = Vec::new();
-        let f = engine::settlements::SettlementRecord::F;
-        for r in rows {
-            let (Some(cp), Some(contract)) = (r.ref_id(f.counterparty)?, r.ref_id(f.contract)?)
-            else {
-                continue;
-            };
-            let currency = match cx.catalog_item_opt(&contract)? {
-                Some(c) => Some(contract_currency(&cx.read(), &c)?),
-                None => None,
-            };
-            let uah = currency.as_deref() == Some(UAH);
-            let entry = by_cp.entry(cp).or_default();
-            let amount = r.amount(engine::settlements::SettlementRecord::F.amount.name())?;
-            let item = (contract, amount, uah);
-            if r.dim("side") == Some("SUPPLIER") {
-                entry.supplier.push(item);
-            } else {
-                entry.customer.push(item);
-                let cur = r.amount(engine::settlements::SettlementRecord::F.cur_amount.name())?;
-                if let Some(currency) = currency.filter(|c| c != UAH)
-                    && cur.is_negative()
-                    && amount.is_negative()
-                {
-                    let currency = kernel::Currency::parse(&currency)
-                        .map_err(|e| Error::validation(e.to_string()))?;
-                    overpaid.push(Overpaid {
-                        counterparty: cp,
-                        contract,
-                        cur: kernel::CurAmount::new(cur, currency),
-                    });
-                }
-            }
-        }
-        let names = cx.names();
-        let from = period.first_day();
-        let to = period.last_day();
-        for (cp, b) in &by_cp {
-            let cp_name = names.get(&cp.to_string());
-            let act = Link::Report {
-                code: RECONCILIATION_ACT.to_string(),
-                params: json!({"org": org, "from": from, "to": to, "counterparty": cp}),
-            };
-            for (side, rows) in [("покупцем", &b.customer), ("постачальником", &b.supplier)]
-            {
-                let advance = rows.iter().find(|(_, a, _)| a.is_negative());
-                let debt = rows.iter().find(|(_, a, _)| a.is_positive());
-                if let (Some((adv_contract, adv, _)), Some((debt_contract, owed, _))) =
-                    (advance, debt)
-                {
-                    out.diagnostics.push(
-                        Diagnostic::from(Notice::new(TradeNotice::AdvanceAndDebt, format!(
-                                "{cp_name}: аванс {} за договором «{}» і борг {} за договором «{}»",
-                                format::amount(-*adv),
-                                names.get(&adv_contract.to_string()),
-                                format::amount(*owed),
-                                names.get(&debt_contract.to_string())
-                            ),
-                        )
-                        .cause(format!(
-                            "Розрахунки з {side} ведуться за договорами: аванс одного договору не зараховується в борг іншого"
-                        ))
-                        .link(act.clone())),
-                    );
-                }
-            }
-        }
+        let (by_counterparty, overpaid) = balances(cx, org, period.last_day())?;
+        out.diagnostics
+            .extend(advances_and_debts(cx, org, period, &by_counterparty));
         out.diagnostics
             .extend(fx_term_diagnostics(&cx.read(), org, period.last_day())?);
         out.diagnostics
+            .extend(fx_unmarked_diagnostics(&cx.read(), org, period.last_day())?);
+        out.diagnostics
             .extend(idle_overpayments(&cx.read(), org, period, overpaid)?);
+        out.diagnostics
+            .extend(recipient_vat_of_closed_months(cx, org, period)?);
+        out.diagnostics
+            .extend(receipts_without_recipient_vat(cx, org, period)?);
         out.diagnostics.extend(cx.check_rules(
             org,
             period,
             &RuleScope::rules(&[crate::rules::mutual_debts::CODE]),
             Gate::Close,
         )?);
+
         out.skipped = out.diagnostics.is_empty();
         Ok(out)
     }
+}
+
+/// A warning for each trade document of the month that is still a draft.
+fn unposted_documents(cx: &StepCtx<'_, '_>, org: &Id, period: Period) -> Result<Vec<Diagnostic>> {
+    let types = [
+        SALES_INVOICE,
+        CUSTOMER_RETURN,
+        SALES_ADJUSTMENT,
+        PURCHASE_RECEIPT,
+        SUPPLIER_RETURN,
+        DEBT_OFFSET,
+    ];
+    let drafts = cx.all_documents(&DocFilter {
+        org: Some(*org),
+        types: Some(types.iter().map(|s| s.to_string()).collect()),
+        from: Some(period.first_day()),
+        to: Some(period.last_day()),
+        status: Some(DocStatus::Draft),
+        include_deleted: Some(false),
+        ascending: true,
+        ..Default::default()
+    })?;
+
+    let mut out = Vec::new();
+    for d in drafts {
+        let title = cx
+            .document_title(&d.id)?
+            .unwrap_or_else(|| d.number.clone());
+        let notice = Notice::new(
+            TradeNotice::UnpostedDocument,
+            format!("«{title}» не проведено"),
+        )
+        .cause("Документ збережено як чернетку: його суми не потрапили в облік і розрахунки")
+        .link(Link::Document { id: d.id });
+        out.push(Diagnostic::from(notice));
+    }
+    Ok(out)
+}
+
+/// The recipient's VAT (п. 208.2 ПКУ) on the services of nonresidents received in the months that an
+/// earlier release closed, for the days in which the tax may be assessed (п. 102.1 ПКУ).
+fn recipient_vat_of_closed_months(
+    cx: &StepCtx<'_, '_>,
+    org: &Id,
+    period: Period,
+) -> Result<Option<Diagnostic>> {
+    let read = cx.read();
+    let before = dates::prev_day(period.first_day());
+    if fixed_through(&read, org, &RECIPIENT_VAT_OF_NON_PAYER)? != Some(before) {
+        return Ok(None);
+    }
+    let days = TAX_LIMITATION_DAYS.on(&read, before)?;
+    let from = before - chrono::Duration::days(days.get());
+    let mut total = Amount::ZERO;
+    let mut titles = Vec::new();
+    for (doc, vat) in recipient_vat_of_receipts(cx, org, (from, before))? {
+        let owed = vat.of_month() + vat.of_earlier_months();
+        total += owed;
+        titles.push(format!(
+            "{} — {}",
+            receipt_title(&doc),
+            format::amount(owed)
+        ));
+    }
+    if !total.is_positive() {
+        return Ok(None);
+    }
+    Ok(Some(Diagnostic::from(
+        Notice::new(
+            TradeNotice::RecipientVatNotCharged,
+            format!(
+                "На послуги нерезидентів у закритих місяцях програма не нарахувала ПДВ отримувача {} грн: {}",
+                format::amount(total),
+                titles.join("; ")
+            ),
+        )
+        .cause(format!("Юридична особа — неплатник ПДВ сама нараховує ПДВ на послуги нерезидента з місцем постачання в Україні (п. 208.2 ПКУ). Програма робить це з цього місяця, а закритих місяців не змінює. Якщо ви не нарахували цей ПДВ самі, подайте розрахунок податкових зобов'язань за місяць послуг або їх оплати, якщо вона була раніше (п. 187.8, 208.4 ПКУ), і проведіть його ручною операцією: за цей рік — Дт рахунка послуг Кт 641, за минулі роки — Дт 44 Кт 641 (НП(С)БО 6 п. 4). {NO_RECIPIENT_VAT}")),
+    )))
+}
+
+/// The recipient's VAT of the month's receipts that their entries do not have: of the receipts an
+/// earlier release posted, which posting again charges, and of the payments of the earlier months,
+/// which the accountant charges by their dates (п. 187.8 ПКУ).
+fn receipts_without_recipient_vat(
+    cx: &StepCtx<'_, '_>,
+    org: &Id,
+    period: Period,
+) -> Result<Vec<Diagnostic>> {
+    let read = cx.read();
+    let days = (period.first_day(), period.last_day());
+    if read.is_vat_payer(org, days.0)? && read.is_vat_payer(org, days.1)? {
+        return Ok(Vec::new());
+    }
+    let mut to_repost = (Amount::ZERO, Vec::new());
+    let mut paid_earlier = (Amount::ZERO, Vec::new());
+    for (doc, vat) in recipient_vat_of_receipts(cx, org, days)? {
+        if !charges_recipient_vat(&read, &doc)? {
+            continue;
+        }
+        let of_month = vat.of_month();
+        let booked = booked_recipient_vat(&read, &doc)?;
+        if booked < of_month {
+            to_repost.0 += of_month - booked;
+            to_repost.1.push(format!(
+                "{} — {}",
+                receipt_title(&doc),
+                format::amount(of_month - booked)
+            ));
+        }
+        if vat.of_earlier_months().is_positive() {
+            paid_earlier.0 += vat.of_earlier_months();
+            let extra = if booked > of_month {
+                " (документ нарахував і цей ПДВ: перепроведіть його)"
+            } else {
+                ""
+            };
+            paid_earlier.1.push(format!(
+                "{} — оплачено раніше: {}{extra}",
+                receipt_title(&doc),
+                vat.earlier_text()
+            ));
+        }
+    }
+
+    let mut out = Vec::new();
+    if to_repost.0.is_positive() {
+        out.push(Diagnostic::from(
+            Notice::new(
+                TradeNotice::RecipientVatNotCharged,
+                format!(
+                    "Надходження послуг нерезидентів не мають ПДВ отримувача {} грн: {}. Відкрийте місяць і перепроведіть їх: програма нарахує податок",
+                    format::amount(to_repost.0),
+                    to_repost.1.join("; ")
+                ),
+            )
+            .cause(format!(
+                "Документи проведено до оновлення програми або до зміни договору чи оплати. Якщо ви вже провели цей ПДВ ручною операцією, скасуйте її. {NO_RECIPIENT_VAT}"
+            )),
+        ));
+    }
+    if paid_earlier.0.is_positive() {
+        out.push(Diagnostic::from(
+            Notice::new(
+                TradeNotice::RecipientVatNotCharged,
+                format!(
+                    "ПДВ отримувача {} грн виник датою оплати послуг у попередніх місяцях, надходження його не нараховують: {}",
+                    format::amount(paid_earlier.0),
+                    paid_earlier.1.join("; ")
+                ),
+            )
+            .cause(format!(
+                "Податок виникає датою оплати або акта — що раніше (п. 187.8 ПКУ). Якщо ви не нарахували цей ПДВ самі, проведіть його ручною операцією датою оплати, а якщо місяць закрито — датою акта (Дт рахунка послуг Кт 641) і подайте розрахунок податкових зобов'язань за місяць кожної оплати (п. 208.4 ПКУ). {NO_RECIPIENT_VAT}"
+            )),
+        ));
+    }
+    Ok(out)
+}
+
+/// «№ 5 від 10.12.2026».
+fn receipt_title(doc: &Document) -> String {
+    format!(
+        "№ {} від {}",
+        doc.number,
+        module_sdk_ledger::kernel::format_date_ua(doc.date)
+    )
+}
+
+/// The posted receipts of a legal entity with the recipient's VAT from the first to the last of
+/// `days`, and that VAT.
+fn recipient_vat_of_receipts(
+    cx: &StepCtx<'_, '_>,
+    org: &Id,
+    days: (Date, Date),
+) -> Result<Vec<(Document, RecipientVat)>> {
+    let read = cx.read();
+    let receipts = cx.all_documents(&DocFilter {
+        org: Some(*org),
+        types: Some(vec![PURCHASE_RECEIPT.to_string()]),
+        from: Some(days.0),
+        to: Some(days.1),
+        status: Some(DocStatus::Posted),
+        include_deleted: Some(false),
+        ascending: true,
+        ..Default::default()
+    })?;
+
+    let mut out = Vec::new();
+    for d in receipts {
+        let doc = read.document(&d.id)?;
+        if recipient_of_services(&read, &doc)? != Some(RecipientOfServices::LegalEntity) {
+            continue;
+        }
+        // A receipt the program cannot value any more has its own refusal.
+        let vat = module_sdk_ledger::unless_refused(recipient_vat_of_receipt(&read, &doc))?;
+        if let Some(vat) = vat {
+            out.push((doc, vat));
+        }
+    }
+    Ok(out)
+}
+
+/// The settlements at the end of `on` by counterparty and, from the same balances without reading
+/// the register again, the buyers' advances in a foreign currency.
+fn balances(
+    cx: &StepCtx<'_, '_>,
+    org: &Id,
+    on: Date,
+) -> Result<(BTreeMap<Id, CounterpartyBalances>, Vec<Overpaid>)> {
+    let f = module_sdk_ledger::settlements::SettlementRecord::F;
+    let mut by_counterparty: BTreeMap<Id, CounterpartyBalances> = BTreeMap::new();
+    let mut overpaid = Vec::new();
+    for r in cx.balance(
+        "settlements",
+        org,
+        MomentBound::end_of_day(on),
+        &DimFilter::new(),
+        &["counterparty", "contract", "side"],
+    )? {
+        let (Some(counterparty), Some(contract)) =
+            (r.ref_id(f.counterparty)?, r.ref_id(f.contract)?)
+        else {
+            continue;
+        };
+        let currency = match cx.catalog_item_opt(&contract)? {
+            Some(c) => Some(contract_currency(&cx.read(), &c)?),
+            None => None,
+        };
+        let entry = by_counterparty.entry(counterparty).or_default();
+        let amount = r.amount(f.amount.name())?;
+        let balance = ContractBalance { contract, amount };
+        if r.dim("side") == Some("SUPPLIER") {
+            entry.supplier.push(balance);
+            continue;
+        }
+
+        entry.customer.push(balance);
+        let cur = r.amount(f.cur_amount.name())?;
+        if let Some(currency) = currency.filter(|c| c != UAH)
+            && cur.is_negative()
+            && amount.is_negative()
+        {
+            let currency = module_sdk_ledger::kernel::Currency::parse(&currency)
+                .map_err(|e| Error::validation(e.to_string()))?;
+            overpaid.push(Overpaid {
+                counterparty,
+                contract,
+                cur: module_sdk_ledger::kernel::CurAmount::new(cur, currency),
+            });
+        }
+    }
+    Ok((by_counterparty, overpaid))
+}
+
+/// A notice for each side of a counterparty with an advance under one contract and a debt under
+/// another.
+fn advances_and_debts(
+    cx: &StepCtx<'_, '_>,
+    org: &Id,
+    period: Period,
+    by_counterparty: &BTreeMap<Id, CounterpartyBalances>,
+) -> Vec<Diagnostic> {
+    let names = cx.names();
+    let mut out = Vec::new();
+    for (cp, balances) in by_counterparty {
+        let sides = [
+            ("покупцем", &balances.customer),
+            ("постачальником", &balances.supplier),
+        ];
+        for (side, rows) in sides {
+            let advance = rows.iter().find(|b| b.amount.is_negative());
+            let debt = rows.iter().find(|b| b.amount.is_positive());
+            let (Some(advance), Some(debt)) = (advance, debt) else {
+                continue;
+            };
+            let notice = Notice::new(
+                TradeNotice::AdvanceAndDebt,
+                format!(
+                    "{}: аванс {} за договором «{}» і борг {} за договором «{}»",
+                    names.get(&cp.to_string()),
+                    format::amount(-advance.amount),
+                    names.get(&advance.contract.to_string()),
+                    format::amount(debt.amount),
+                    names.get(&debt.contract.to_string())
+                ),
+            )
+            .cause(format!(
+                "Розрахунки з {side} ведуться за договорами: аванс одного договору не зараховується в борг іншого"
+            ))
+            .link(Link::Report {
+                code: RECONCILIATION_ACT.to_string(),
+                params: json!({
+                    "org": org,
+                    "from": period.first_day(),
+                    "to": period.last_day(),
+                    "counterparty": cp,
+                }),
+            });
+            out.push(Diagnostic::from(notice));
+        }
+    }
+    out
 }
 
 /// A warning for each operation under currency supervision whose limit term has run out by `at`
@@ -244,6 +463,17 @@ fn fx_term_diagnostics(ctx: &ReadCtx<'_>, org: &Id, at: Date) -> Result<Vec<Diag
     Ok(out)
 }
 
+/// A warning for each import advance at `at` whose contract does not say whether the limit term
+/// applies: without the mark nothing watches its term.
+fn fx_unmarked_diagnostics(ctx: &ReadCtx<'_>, org: &Id, at: Date) -> Result<Vec<Diagnostic>> {
+    use crate::queries::fx_supervision::{unmarked_advances, unmarked_notice};
+    let names = ctx.names();
+    Ok(unmarked_advances(ctx, *org, MomentBound::end_of_day(at))?
+        .iter()
+        .map(|op| Diagnostic::from(unmarked_notice(&names, op)))
+        .collect())
+}
+
 /// Parameters of a warning's link to the report of the limit terms.
 #[derive(serde::Serialize)]
 struct TermsLink {
@@ -257,7 +487,7 @@ struct Overpaid {
     counterparty: Id,
     contract: Id,
     /// The balance in the currency of the contract (negative).
-    cur: kernel::CurAmount,
+    cur: module_sdk_ledger::kernel::CurAmount,
 }
 
 /// Warns about buyers' advances under contracts in a foreign currency (`overpaid`, from the
@@ -274,7 +504,7 @@ fn idle_overpayments(
     period: Period,
     overpaid: Vec<Overpaid>,
 ) -> Result<Vec<Diagnostic>> {
-    use engine::settlements::{REGISTER, SettlementRecord, Side, filter};
+    use module_sdk_ledger::settlements::{REGISTER, SettlementRecord, Side, filter};
     let f = SettlementRecord::F;
     let at = MomentBound::end_of_day(period.last_day());
     let names = ctx.names();
@@ -287,7 +517,7 @@ fn idle_overpayments(
     {
         // Finds the last movement of the contract in the currency (a revaluation of its hryvnias
         // moves no currency).
-        let q = engine::registers::MovementQuery::new(REGISTER, *org)
+        let q = module_sdk_ledger::registers::MovementQuery::new(REGISTER, *org)
             .filter(filter(cp, contract, Side::Customer))
             .through(at);
         let mut last: Option<Date> = None;

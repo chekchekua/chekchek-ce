@@ -1,9 +1,9 @@
-//! The payee of a local tax payment (the extension point `engine::ports::BudgetPayee`): the
-//! Treasury account of the payment's community, which is the field of the module's bank payment
+//! The payee of a local tax payment (the extension point `module_sdk_ledger::ports::BudgetPayee`):
+//! the Treasury account of the payment's community, which is the field of the module's bank payment
 //! extension (`crate::extensions::bank_payment`).
 
-use engine::ports::{BudgetPayee, TaxPayee};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{BudgetPayee, TaxPayee};
+use module_sdk_ledger::prelude::*;
 
 use crate::extensions::bank_payment::community;
 use crate::extensions::tax::is_local;

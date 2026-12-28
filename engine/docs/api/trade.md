@@ -3,7 +3,7 @@
 
 Закупівля, продаж, повернення, розрахунки
 
-[← Зміст](README.md). Методів: 4; типів документів: 15; звітів: 8. Для агента те саме дає `api.module {code: "trade"}`.
+[← Зміст](README.md). Методів: 4; типів документів: 19; звітів: 9. Для агента те саме дає `api.module {code: "trade"}`.
 
 ## Типи документів
 
@@ -13,6 +13,7 @@
 | `doc:trade.sales_invoice` | Реалізація товарів і послуг | так |  |
 | `doc:trade.customer_return` | Повернення товарів від покупця | так | `trade.basis.fill` |
 | `doc:trade.sales_adjustment` | Коригування реалізації | так | `trade.basis.fill` |
+| `doc:trade.supplier_invoice` | Рахунок постачальника | ні |  |
 | `doc:trade.purchase_receipt` | Надходження товарів і послуг | так |  |
 | `doc:trade.supplier_return` | Повернення товарів постачальнику | так | `trade.basis.fill` |
 | `doc:trade.purchase_adjustment` | Коригування надходження | так |  |
@@ -22,6 +23,9 @@
 | `doc:trade.debt_transfer` | Переведення боргу | так |  |
 | `doc:trade.claim_assignment` | Відступлення права вимоги | так |  |
 | `doc:trade.succession` | Правонаступництво контрагента | так |  |
+| `doc:trade.debt_adjustment` | Коригування боргу | так |  |
+| `doc:trade.debt_acknowledgement` | Визнання боргу | так |  |
+| `doc:trade.payable_write_off` | Списання кредиторської заборгованості | так |  |
 | `doc:trade.customs_declaration` | Митна декларація (імпорт) | так | `trade.customsDeclaration.fill` |
 | `doc:trade.transport_note` | Товарно-транспортна накладна | так |  |
 
@@ -35,6 +39,7 @@
 | `report:trade.customs_declarations` | Реєстр митних декларацій |
 | `report:trade.fx_settlement_terms` | Контроль граничних строків розрахунків ЗЕД |
 | `report:trade.unpaid_invoices` | Рахунки покупцям без оплати |
+| `report:trade.supplier_invoices_to_pay` | Рахунки постачальників до оплати |
 | `report:trade.min_base` | Продажі нижче ціни придбання (п. 188.1 ПКУ) |
 | `report:trade.stat_9zez` | № 9-ЗЕЗ «Звіт про експорт-імпорт послуг» (квартальна) |
 
@@ -67,7 +72,7 @@
 
 ```json
 {"doc":{"header":{"sale":"$s1"},"tables":{"goods":[{"item":"$sugar","qty":1,"price":1}]},"type":"trade.customer_return","org":"$org","date":"2026-03-10"}}
-→ {"id":"$id6","type":"trade.customer_return","org":"$org","number":"","date":"2026-03-10","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"sale":"$s1","counterparty":"$customer","contract":"$c1","vatMode":"INCLUDED","manualFields":["vatMode"],"derivedValues":{"warehouse":"$wh"},"warehouse":"$wh","orgVatPayer":true,"counterparty$":"ТОВ «Покупець»","contract$":"Договір продажу №1","warehouse$":"Основний склад","sale$":"Реалізація товарів і послуг РН-000001 від 05.03.2026","vatMode$":"Ціни включають ПДВ","counterparty$role":"BUYER","counterparty$role…
+→ {"id":"$id6","type":"trade.customer_return","org":"$org","number":"","date":"2026-03-10","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"sale":"$s1","counterparty":"$customer","contract":"$c1","vatMode":"INCLUDED","basisValues":{"vatMode":{"value":"INCLUDED","from":{"counterparty":"$customer","contract":"$c1"}}},"derivedValues":{"warehouse":"$wh"},"warehouse":"$wh","orgVatPayer":true,"counterparty$":"ТОВ «Покупець»","contract$":"Договір продажу №1","warehouse$":"Основний склад","sale$":"Реалізація товарів і послуг РН-000001 від 05.03.2026","vatM…
 ```
 
 ### trade.customsDeclaration.fill
@@ -98,7 +103,7 @@
 
 Помилки з випадків:
 
-- `1001` «Не заповнено поле «Надходження товарів»» — Сценарій «Митна декларація — рядки з надходження за вибором у рядку й командою «Заповнити»», крок 8
+- `1001` «Не заповнено поле «Надходження товарів»» — Сценарій «Митна декларація — рядки з надходження за вибором у рядку й командою «Заповнити»», крок 9
 
 ### trade.debtOffset.calculate
 

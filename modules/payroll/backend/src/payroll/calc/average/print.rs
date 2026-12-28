@@ -7,8 +7,8 @@
 //! the tests).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{Account, Ref};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Ref};
 
 use crate::hr::{Absence, AbsenceKind, Terms, WorkRate};
 
@@ -171,7 +171,7 @@ mod tests {
             expense_account: Some("92".to_string()),
             hourly: false,
             expense_item: Some(id(3)),
-            dims: engine::analytics::Analytics::new(),
+            dims: module_sdk_ledger::analytics::Analytics::new(),
         }
     }
 
@@ -190,6 +190,7 @@ mod tests {
             percent: None,
             short_tenure: false,
             cause: String::new(),
+            assigned: None,
             open_end: false,
         };
         let text = context_text(&[(d("2026-01-01"), d("2026-03-31"), terms())], [&absence]);
@@ -204,10 +205,10 @@ mod tests {
     #[test]
     fn typing_a_field_of_the_terms_leaves_the_fingerprint() {
         let raw = Some(id(7));
-        let typed: Option<Ref<engine::kinds::Employee>> = Some(Ref::new(id(7)));
+        let typed: Option<Ref<module_sdk_ledger::kinds::Employee>> = Some(Ref::new(id(7)));
         assert_eq!(opt(raw.as_ref()), opt(typed.as_ref()));
         let text = Some("661".to_string());
-        let account = Some(engine::acc::WAGES.account());
+        let account = Some(module_sdk_ledger::acc::WAGES.account());
         assert_eq!(opt(text.as_ref()), opt(account.as_ref()));
         assert_eq!(
             WorkRate::new(dec!(1.00)).print_text(),

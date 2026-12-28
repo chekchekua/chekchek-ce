@@ -20,8 +20,8 @@ pub mod equity_statement;
 pub mod income_statement;
 pub mod statement_notes;
 
-use engine::ModuleBuilder;
-use engine::app::{ItemRef, Menu};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::{ItemRef, Menu};
 
 /// Registers the reports in their order, each with its print form.
 pub fn register(m: &mut ModuleBuilder<'_>) {

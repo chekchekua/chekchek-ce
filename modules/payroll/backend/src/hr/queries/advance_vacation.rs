@@ -5,16 +5,17 @@
 //!
 //! * КЗпП п. 2 ч. 2 ст. 127, Закон «Про відпустки» ч. 1 ст. 22: the deduction «за дні відпустки, що
 //!   були надані в рахунок невідпрацьованої частини робочого року». There is none for the grounds
-//!   of ч. 2, 3 ст. 22 ([`DismissalBasis::keeps_advance_vacation`]) and for the mark «Без сторно
+//!   of ч. 2, 3 ст. 22 ([`crate::hr::documents::dismissal::DismissalBasis::keeps_advance_vacation`]) and for the mark «Без сторно
 //!   оплати відпустки» (study, retirement).
 
 use crate::payroll::AccrualKindItem;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
-use crate::hr::documents::dismissal::{DismissalBasis, DismissalHeader};
+use crate::hr::documents::dismissal::DismissalHeader;
 use crate::hr::documents::vacation::{VacationHeader, VacationKind};
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::doc_types;
@@ -33,7 +34,7 @@ pub struct AdvanceDismissal {
 /// granted in advance for which the deduction is made (the order may be dated before the month, so
 /// only the end of the month bounds it).
 pub fn advance_dismissals(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employees: &[Id],
     p: Period,
@@ -58,11 +59,7 @@ pub fn advance_dismissals(
         if !p.contains(date) {
             continue;
         }
-        if d.header
-            .read(f.basis_code)?
-            .is_some_and(DismissalBasis::keeps_advance_vacation)
-            || d.header.read(f.no_advance_storno)? == Some(true)
-        {
+        if !DismissalHeader::reverses_advance_vacation(&d.header)? {
             continue;
         }
         let Some(days) = d.header.read(f.advance_vacation_days)? else {
@@ -78,6 +75,7 @@ pub fn advance_dismissals(
             });
         }
     }
+
     Ok(out)
 }
 
@@ -87,7 +85,7 @@ pub struct VacationMonth {
     pub action: Period,
     pub to: Option<NaiveDate>,
     pub days: i64,
-    pub daily_exact: kernel::Exact,
+    pub daily_exact: module_sdk_ledger::kernel::Exact,
     pub number: String,
     pub date: NaiveDate,
 }
@@ -97,7 +95,7 @@ pub struct VacationMonth {
 /// the accrual kind of the vacation pay. The daily average is read as the vacation document read it
 /// (Порядок № 100, п. 7).
 pub fn vacation_months(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     on: NaiveDate,
@@ -133,8 +131,10 @@ pub fn vacation_months(
     list.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
     let mut out = Vec::new();
     for (start, vac) in list {
-        let avg = crate::hr::documents::vacation::vacation_average(ctx, vac, emp, start)?;
-        let daily_exact = kernel::Exact::new(avg.daily_exact());
+        // The vacation paid by this average, even a preliminary one.
+        let avg =
+            crate::hr::documents::vacation::vacation_average(ctx, vac, emp, start)?.preliminary();
+        let daily_exact = Exact::new(avg.daily_exact());
         let mut months: Vec<VacationMonth> = Vec::new();
         for r in vac.rows(crate::payroll::T_ACCRUALS) {
             let Some(row) = crate::payroll::AccrualRow::from_row(r, Period::of(start))? else {
@@ -154,5 +154,6 @@ pub fn vacation_months(
         months.sort_by_key(|m| std::cmp::Reverse(m.action));
         out.extend(months);
     }
+
     Ok(out)
 }

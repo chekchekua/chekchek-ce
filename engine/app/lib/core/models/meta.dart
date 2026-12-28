@@ -110,6 +110,7 @@ class EnumValue {
     this.outcome,
     this.hiddenHint,
     this.sets = const {},
+    this.when,
   });
 
   factory EnumValue.fromJson(JsonMap json) {
@@ -122,6 +123,7 @@ class EnumValue {
       outcome: ValueOutcome.parse(json['outcome']),
       hiddenHint: r.optString('hiddenHint'),
       sets: r.mapOr('sets'),
+      when: Condition.optFrom(r, 'when'),
     );
   }
 
@@ -147,6 +149,12 @@ class EnumValue {
   /// `doc.recalculate {changed}` and `catalog.new`.
   final JsonMap sets;
 
+  /// The value is offered and accepted only while this condition over the other
+  /// fields of the same form holds (the tax groups of intangible assets, only
+  /// for an account 12x). The form follows it as soon as a field changes
+  /// (`FieldStates.viewOf`); the server checks it on save.
+  final Condition? when;
+
   JsonMap toJson() => {
     'value': value,
     'label': label,
@@ -154,6 +162,7 @@ class EnumValue {
     if (outcome != null) 'outcome': outcome!.wire,
     'hiddenHint': ?hiddenHint,
     if (sets.isNotEmpty) 'sets': sets,
+    'when': ?when?.toJson(),
   };
 }
 
@@ -296,6 +305,7 @@ class FieldMeta {
     this.requiredWhen,
     this.readOnlyWhen,
     this.parts = const [],
+    this.noCostObject = false,
     this.party,
     this.applies,
     this.wordings = const [],
@@ -363,6 +373,7 @@ class FieldMeta {
       requiredWhen: Condition.optFrom(r, 'requiredWhen'),
       readOnlyWhen: Condition.optFrom(r, 'readOnlyWhen'),
       parts: _fields(r, 'parts'),
+      noCostObject: r.boolOr('noCostObject', false),
       party: PartyMeta.optFrom(json),
       applies: ProfileCondition.optFrom(r, 'applies'),
       wordings: [
@@ -506,6 +517,10 @@ class FieldMeta {
   /// region… the apartment). Empty for every other kind.
   final List<FieldMeta> parts;
 
+  /// A cost address of wages: the server takes no cost object in it, so the
+  /// form shows no field for a type that is one on the account.
+  final bool noCostObject;
+
   /// The field holds a party of the document and its role (`x-party` /
   /// `party`); `null` if it is not a party, or with an older server.
   final PartyMeta? party;
@@ -593,6 +608,11 @@ class FieldMeta {
   /// The reference type depends on other values of the form.
   bool get isDependent => subcontoOf != null || refTypeOf != null;
 
+  /// Whether a form needs the chart of accounts for the field: a subconto takes
+  /// its kind from the account, a cost address its analytics and the name of
+  /// its account.
+  bool get readsChart => subcontoOf != null || kind == FieldKind.costAddress;
+
   /// Whether the form shows the field for its current [values] (header, table
   /// row, catalog `data` or report params): it is not [hidden] and the
   /// [visibleWhen] condition holds.
@@ -621,6 +641,19 @@ class FieldMeta {
         !c.negate &&
         switch (c.value) {
           final List<Object?> values => values.contains(true),
+          final Object? value => value == true,
+        },
+  );
+
+  /// Whether the field holds nothing but a group (`$isGroup = true`), so a new
+  /// element created from the field is a group.
+  bool get choosesOnlyGroups => choice.any(
+    (c) =>
+        c.param == r'$isGroup' &&
+        !c.negate &&
+        switch (c.value) {
+          final List<Object?> values =>
+            values.isNotEmpty && values.every((v) => v == true),
           final Object? value => value == true,
         },
   );
@@ -682,6 +715,7 @@ class FieldMeta {
     requiredWhen: requiredWhen,
     readOnlyWhen: readOnlyWhen,
     parts: parts,
+    noCostObject: noCostObject,
     party: party,
     applies: applies,
     wordings: wordings,
@@ -821,6 +855,7 @@ class FieldMeta {
     if (requiredWhen != null) 'requiredWhen': requiredWhen!.toJson(),
     if (readOnlyWhen != null) 'readOnlyWhen': readOnlyWhen!.toJson(),
     if (parts.isNotEmpty) 'parts': [for (final p in parts) p.toJson()],
+    if (noCostObject) 'noCostObject': true,
     if (party != null) 'party': party!.toJson(),
   };
 }
@@ -954,6 +989,38 @@ class CatalogTypeMeta {
   /// The default label of the standard field `name`, used when the type gives
   /// none.
   static const defaultNameLabel = 'Назва';
+
+  /// The same catalog with [fields] in place of its own
+  /// (`ExtDefinitionsOf.extendCatalog`).
+  CatalogTypeMeta withFields(List<FieldMeta> fields) => CatalogTypeMeta(
+    code: code,
+    label: label,
+    labelPlural: labelPlural,
+    hierarchical: hierarchical,
+    subtyped: subtyped,
+    orgScoped: orgScoped,
+    module: module,
+    fields: fields,
+    livrItem: livrItem,
+    livrGroup: livrGroup,
+    creatable: creatable,
+    nameComputed: nameComputed,
+    nameOptional: nameOptional,
+    nameHint: nameHint,
+    nameFillFrom: nameFillFrom,
+    tables: tables,
+    searchBy: searchBy,
+    quick: quick,
+    presentation: presentation,
+    owner: owner,
+    related: related,
+    actions: actions,
+    internalCodes: internalCodes,
+    attachments: attachments,
+    capabilities: capabilities,
+    codeLabel: codeLabel,
+    nameLabel: nameLabel,
+  );
 
   factory CatalogTypeMeta.fromJson(JsonMap json) {
     final r = JsonReader(json);
@@ -1285,6 +1352,16 @@ class TableMeta {
     this.skipsBlankRows = false,
   });
 
+  /// The same table part with [fields] in place of its own (the fields of the
+  /// external services are added, `ext_definition.dart`).
+  TableMeta withFields(List<FieldMeta> fields) => TableMeta(
+    name: name,
+    label: label,
+    fields: fields,
+    shape: shape,
+    applies: applies,
+  );
+
   factory TableMeta.fromJson(JsonMap json) {
     final r = JsonReader(json);
     final name = r.requireString('name');
@@ -1314,12 +1391,25 @@ class TableMeta {
   /// are not checked either.
   final bool skipsBlankRows;
 
+  /// The server fills every column (the withholdings of a payroll, the history
+  /// of a fixed asset's depreciation parameters): there is nothing to enter.
+  bool get isComputed => fields.every((f) => f.readOnly || f.hidden);
+
   FieldMeta? field(String name) {
     for (final f in fields) {
       if (f.name == name) return f;
     }
     return null;
   }
+
+  /// The columns that tell what a row is about (the employee, the accrual, the
+  /// month), its subject first: everything but figures and check boxes. By them
+  /// a row is found again after an answer of the server (`matchRows`).
+  List<String> get namingFields => [
+    for (final f in fields)
+      if (!f.kind.isNumeric && !f.kind.isShownOnly && f.kind != FieldKind.bool_)
+        f.name,
+  ];
 }
 
 /// A module-specific command of a document form (`DocumentTypeMeta.commands`),
@@ -1382,6 +1472,7 @@ class DocumentTypeMeta {
     this.fields = const [],
     this.tables = const [],
     this.basedOn = const [],
+    this.isBasis = false,
     this.postable = true,
     this.movements = TypeMovements.records,
     this.printable = false,
@@ -1401,7 +1492,44 @@ class DocumentTypeMeta {
     this.attachments,
     this.totalLabelList = const [],
     this.costColumns = const [],
+    this.head = const [],
   });
+
+  /// The same type with [fields] and [tables] in place of its own
+  /// (`ExtDefinitionsOf.extendDocument`).
+  DocumentTypeMeta withFields({
+    required List<FieldMeta> fields,
+    required List<TableMeta> tables,
+  }) => DocumentTypeMeta(
+    code: code,
+    label: label,
+    labelPlural: labelPlural,
+    module: module,
+    fields: fields,
+    tables: tables,
+    basedOn: basedOn,
+    isBasis: isBasis,
+    postable: postable,
+    movements: movements,
+    printable: printable,
+    system: system,
+    numberPrefix: numberPrefix,
+    totalLabels: totalLabels,
+    commands: commands,
+    printForms: printForms,
+    livrSave: livrSave,
+    livrPost: livrPost,
+    standardFields: standardFields,
+    related: related,
+    actions: actions,
+    capabilities: capabilities,
+    hryvniaOnly: hryvniaOnly,
+    datedByBase: datedByBase,
+    attachments: attachments,
+    totalLabelList: totalLabelList,
+    costColumns: costColumns,
+    head: head,
+  );
 
   factory DocumentTypeMeta.fromJson(JsonMap json) {
     final r = JsonReader(json);
@@ -1415,6 +1543,7 @@ class DocumentTypeMeta {
       fields: _fields(r, 'fields'),
       tables: [for (final t in r.mapList('tables')) TableMeta.fromJson(t)],
       basedOn: r.stringList('basedOn'),
+      isBasis: r.boolOr('isBasis', false),
       postable: r.boolOr('postable', true),
       movements:
           TypeMovements.parse(json['movements']) ?? TypeMovements.records,
@@ -1446,6 +1575,7 @@ class DocumentTypeMeta {
       costColumns: [
         for (final c in r.mapList('costColumns')) CostColumnMeta.fromJson(c),
       ],
+      head: r.stringList('head'),
     );
   }
 
@@ -1466,6 +1596,10 @@ class DocumentTypeMeta {
   /// The documents can have attached files (the tab «Файли»), and show those of
   /// the items in [AttachmentsMeta.fromFields] (the contract); `null` if none.
   final AttachmentsMeta? attachments;
+
+  /// The header fields that a low window shows first, in this order (`FormBuilder
+  /// .head`); empty for a type that names none.
+  final List<String> head;
 
   final String code;
   final String label;
@@ -1566,6 +1700,10 @@ class DocumentTypeMeta {
 
   /// Source document types this type can be "entered on the basis of".
   final List<String> basedOn;
+
+  /// Whether another type can be entered on this one, as the server says. The
+  /// kinds for a stored document come from `doc.basedOnOption.list`.
+  final bool isBasis;
   final bool postable;
 
   /// What a posted document of this type leaves in the books: a type with
@@ -2779,6 +2917,12 @@ class AnalyticsField {
   /// The presence the rule sets for the type on [account], as the server
   /// resolved it; `null` if the rule does not name the account.
   Presence? presenceOn(String account) => presenceByAccount[account];
+
+  /// The type is the cost object of a side on [account] (23, 24), not a
+  /// dimension of it.
+  bool isCostObjectOn(String account) => accounts.any(
+    (a) => a.role == Role.costObject && account.startsWith(a.mask),
+  );
 
   /// The reference field for choosing a value of the type: its catalog, the
   /// type within the catalog ([FieldMeta.subtype], for the objects of an own

@@ -4,8 +4,9 @@
 //! «Розрахунок теперішньої вартості орендних платежів» shows it.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -58,10 +59,10 @@ pub struct LeasePaymentPv {
 pub struct DiscountFactor(Decimal);
 
 impl DiscountFactor {
-    /// The displayed factor for an exact one: 6 decimals, half away from zero (`kernel::ROUNDING`;
-    /// not «до парного»: a factor `1 / (1 + r)ⁿ` is almost never exactly on a half of the 6th
-    /// decimal). It is a figure of the calculation shown, not an amount: the present value is
-    /// computed from the exact factor, `Rounding::Kopeck`.
+    /// The displayed factor for an exact one: 6 decimals, half away from zero
+    /// (`module_sdk_ledger::kernel::ROUNDING`; not «до парного»: a factor `1 / (1 + r)ⁿ` is almost
+    /// never exactly on a half of the 6th decimal). It is a figure of the calculation shown, not an
+    /// amount: the present value is computed from the exact factor, `Rounding::Kopeck`.
     pub fn shown(exact: Exact) -> DiscountFactor {
         DiscountFactor(exact.decimal().round_dp_with_strategy(6, kernel::ROUNDING))
     }
@@ -103,10 +104,8 @@ pub fn lease_measure(t: &Terms) -> Result<LeaseMeasure> {
             "Оцінка за теперішньою вартістю застосовується до фінансової оренди (лізингу) в орендаря",
         ));
     }
-    // saturate: a blank lease payment counts as none; the contract check rejects it
-    let payment = t.payment_amount.unwrap_or(Amount::ZERO);
-    // saturate: a blank payment count gives no payments; the contract check rejects it
-    let n = t.payments_count.unwrap_or(0);
+    let payment = t.lease_payment();
+    let n = t.number_of_payments();
     let i = monthly_rate(t.rate);
     let one = Exact::from(Amount::from_int(1));
     let mut factor = one;

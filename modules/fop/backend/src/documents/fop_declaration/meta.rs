@@ -1,15 +1,15 @@
 //! The fields, tables and the form command of the declaration: one description for both types, the
 //! form and the labels of the payable rows follow `legal`.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, TableId};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, TableId};
 
 use super::model::{
     DeclDocType, DeclForm, DeclarationHeader, DeclarationTables, DeclarationTotals,
 };
 use super::{DeclarationDoc, FILL_COMMAND};
 use crate::model::declaration_rows::{DeclarationBlank, FopDeclarationForm, LegalDeclarationForm};
-use crate::model::visibility::{for_fop, for_legal_single};
+use crate::model::visibility::{for_fop_single_tax, for_legal_single};
 
 /// The types of a declaration ([`DeclDocType`]).
 pub const DOC_TYPES: &[(&str, &str)] = DeclDocType::OPTIONS;
@@ -24,7 +24,7 @@ pub(super) fn placement(legal: bool) -> Placement {
     } else {
         Placement::new("reporting", "regulatory", 40)
             .label("Декларація платника єдиного податку")
-            .visible(for_fop())
+            .visible(for_fop_single_tax())
     }
 }
 
@@ -66,7 +66,12 @@ pub(super) fn meta(legal: bool) -> DocumentTypeMeta {
     // J0103509 has no marks 8.1 «припинення» / 8.2 «перехід на сплату інших податків»; they are of
     // the ФОП form.
     if legal {
-        fields.retain(|f| f.name != h.termination.name() && f.name != h.to_general.name());
+        let of_fop = [
+            h.termination.name(),
+            h.to_general.name(),
+            h.to_general_computed.name(),
+        ];
+        fields.retain(|f| !of_fop.contains(&f.name.as_str()));
     }
     for f in &mut fields {
         if f.name == h.form.name() {
@@ -94,11 +99,12 @@ pub(super) fn meta(legal: bool) -> DocumentTypeMeta {
     // picking a КВЕД (an activity carried on without income yet) or marks one «Не включати»; both
     // survive «Заповнити за даними обліку».
     meta = meta.table_of(t.kveds, texts.kveds);
-    // Annex 1 «ЄСВ за себе» is only in the ФОП declaration.
+    // Розд. II–III (groups 1–2) and annex 1 «ЄСВ за себе» are only in the ФОП declaration.
     if legal {
         meta
     } else {
-        meta.table_of(t.esv_annex, label_of(t.esv_annex))
+        meta.table_of(t.advances, label_of(t.advances))
+            .table_of(t.esv_annex, label_of(t.esv_annex))
     }
 }
 

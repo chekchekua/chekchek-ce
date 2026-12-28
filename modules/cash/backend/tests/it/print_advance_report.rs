@@ -4,9 +4,9 @@
 //! reports, drafts. Expected values are computed by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{assert_text, count, document_source, render_document};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, count, document_source, render_document};
 
 /// The trip of 02–04.03.2026: 6 000,00 issued, 5 100,00 spent, 900,00 returned.
 fn trip(f: &mut Fx, post: bool) -> Id {

@@ -10,24 +10,28 @@
 //! metadata is generated from them.
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, Kind, NoFields, Ref,
     TableId, TypedRow,
 };
-use kernel::Days;
 
-use engine::year_frame::{PreStartData, PreStartEntry, PreStartPart, PreStartSource, YearFrame};
+use module_sdk_ledger::year_frame::{
+    PreStartData, PreStartEntry, PreStartPart, PreStartSource, YearFrame,
+};
 
 use crate::payroll::model::catalogs::accrual_kind::AccrualKindItem;
 use crate::payroll::registers::payroll_accruals::AccrualFact;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Початкові дані для середнього заробітку».
     pub PayrollHistory = "payroll.history"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     PayrollHistory => header = NoFields, tables = PayrollHistoryTables, totals = PayrollHistoryTotals
 );
 
@@ -99,12 +103,16 @@ impl DocumentType for PayrollHistoryType {
             "Початкові дані для середнього заробітку",
             "Початкові дані для середнього заробітку",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ПД-")
         .tables_of::<PayrollHistoryTables>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = HistoryLine::F;
         let mut total = Amount::ZERO;
         for r in doc.rows(ROWS.name()) {
@@ -153,7 +161,7 @@ impl InitialData {
     /// row, found by the index of parties. It is a bounded read, for both a draft hook and a
     /// calculation of one employee ([`Self::facts`] keeps only the employee's rows).
     pub fn load_of(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         employee: Ref<Employee>,
     ) -> Result<Self> {
@@ -264,17 +272,17 @@ impl PreStartSource for HistoryPreStart {
     }
 }
 
-/// Invariants of the initial data (`engine::typed::DocInvariants`): at least one row; a month
-/// before the month of the document, with the days within it; an amount or days; days not negative;
-/// an employee of the organization. The rows are read as a draft: a malformed month is reported
-/// with its own text, and a malformed amount, days or employee is reported as the error of its
-/// field and stops the document's own checks.
+/// Invariants of the initial data (`module_sdk_ledger::typed::DocInvariants`): at least one row; a
+/// month before the month of the document, with the days within it; an amount or days; days not
+/// negative; an employee of the organization. The rows are read as a draft: a malformed month is
+/// reported with its own text, and a malformed amount, days or employee is reported as the error of
+/// its field and stops the document's own checks.
 impl DocInvariants for PayrollHistory {
     type Reading = DocDraft<PayrollHistory>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = HistoryLine::F;
@@ -315,7 +323,7 @@ impl DocInvariants for PayrollHistory {
                             format!(
                                 "у місяці {} лише {}",
                                 p.label_ua(),
-                                kernel::words::counted(
+                                words::counted(
                                     u64::from(p.days()),
                                     ["календарний день", "календарні дні", "календарних днів"]
                                 )
@@ -358,16 +366,17 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<PayrollHistory>()
         .restricted()
         .invariants();
-    m.contribute::<engine::access::Grants>(HISTORY_TO_MANUAL_ENTRIES);
+    m.contribute::<module_sdk_ledger::access::Grants>(HISTORY_TO_MANUAL_ENTRIES);
     m.contribute::<dyn PreStartSource>(HistoryPreStart);
 }
 
 /// The earnings before the start of accounting open the books, like the opening balances. So this
 /// is a restricted type that the brick `manual_entries` grants: the chief accountant enters them,
 /// not the payroll accountant (by design).
-const HISTORY_TO_MANUAL_ENTRIES: engine::access::Grant = engine::access::Grant::into_brick(
-    engine::access::bricks::MANUAL_ENTRIES,
-    &[engine::access::Part::doc::<PayrollHistory>(
-        engine::access::Level::Work,
-    )],
-);
+const HISTORY_TO_MANUAL_ENTRIES: module_sdk_ledger::access::Grant =
+    module_sdk_ledger::access::Grant::into_brick(
+        module_sdk_ledger::access::bricks::MANUAL_ENTRIES,
+        &[module_sdk_ledger::access::Part::doc::<PayrollHistory>(
+            module_sdk_ledger::access::Level::Work,
+        )],
+    );

@@ -16,15 +16,16 @@
 //! month as the bound; Закон № 996-XIV gives no term of a month). No amount is shown, because the
 //! sale value of a negative balance is not the valuation of a shortage. The signal only reads.
 
-use engine::Visibility;
-use engine::access::Perm;
-use engine::closing::Severity;
-use engine::core_catalogs::ItemData;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::SectionRef;
-use engine::typed::TypedRow;
+use module_sdk_ledger::Visibility;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::closing::Severity;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
+    ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue, target,
+};
+use module_sdk_ledger::sections::SectionRef;
+use module_sdk_ledger::typed::TypedRow;
 use serde_json::json;
 
 use crate::model::MODULE;
@@ -58,8 +59,8 @@ impl SignalSource for NegativeStock {
         )
         .place(SectionRef::own(MODULE), 30)
         .visible(Visibility::all([
-            Visibility::flag(engine::ProfileFlag::HasRetail),
-            Visibility::flag(engine::ProfileFlag::NegativeStockAllowed),
+            Visibility::flag(module_sdk_ledger::ProfileFlag::HasRetail),
+            Visibility::flag(module_sdk_ledger::ProfileFlag::NegativeStockAllowed),
         ]))
         .today()
     }
@@ -82,8 +83,8 @@ impl SignalSource for NegativeStock {
         let mut now = negative_positions(&read, &scope.org, scope.today)?;
         now.sort_by_cached_key(|p| {
             (
-                engine::catalog::uk_sort_key(&item_of(p)),
-                engine::catalog::uk_sort_key(&store_of(p)),
+                module_sdk_ledger::catalog::uk_sort_key(&item_of(p)),
+                module_sdk_ledger::catalog::uk_sort_key(&store_of(p)),
             )
         });
         // The end of the month before today: the position negative then too has passed a month.
@@ -103,7 +104,7 @@ impl SignalSource for NegativeStock {
                 if first.item.is_some() && first.balance.qty.is_negative() {
                     t.push_str(&format!(
                         ": {} {}",
-                        print::format::qty(first.balance.qty),
+                        module_sdk_ledger::print::format::qty(first.balance.qty),
                         unit_of(&read, first)?
                     ));
                 }
@@ -113,7 +114,7 @@ impl SignalSource for NegativeStock {
                 if carried > 0 {
                     t.push_str(&format!(
                         "; від'ємних і на {} — {carried}",
-                        kernel::format_date_ua(month_end)
+                        module_sdk_ledger::kernel::format_date_ua(month_end)
                     ));
                 }
                 t
@@ -128,17 +129,13 @@ impl SignalSource for NegativeStock {
             count,
             text,
             severity,
-            Target::Report {
-                code: STOCK_BALANCE.to_string(),
-                params: Some(
-                    [
-                        ("date".to_string(), json!(scope.today)),
-                        ("negativeOnly".to_string(), json!(true)),
-                    ]
-                    .into(),
-                ),
-                run: true,
-            },
+            target::formed_report(
+                STOCK_BALANCE,
+                vec![
+                    ("date".to_string(), json!(scope.today)),
+                    ("negativeOnly".to_string(), json!(true)),
+                ],
+            ),
         ))
     }
 }

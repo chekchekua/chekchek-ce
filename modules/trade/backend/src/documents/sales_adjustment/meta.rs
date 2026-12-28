@@ -1,7 +1,7 @@
 //! Metadata of «Коригування реалізації»: the header (the sale, the kind, the basis) and the tables
 //! of the sale's rows with their quantities and prices before and after.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::SALE;
 use super::model::{SalesAdjustmentHeader, SalesAdjustmentTables};
@@ -20,10 +20,10 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .printable()
     .based_on(&[SALES_INVOICE])
     // An adjustment changes the price of its sale's deal.
-    .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+    .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
     // A price change of a sale agreed after the supply (п. 192.1 ПКУ) is the source of the seller's
     // adjustment calculation.
-    .capability(engine::Cap::SupplyPriceChange(engine::settlements::Side::Customer))
+    .capability(module_sdk_ledger::Cap::SupplyPriceChange(module_sdk_ledger::settlements::Side::Customer))
     // An adjustment changes the amounts of its sale, so it cannot be dated before the sale (ПКУ
     // п. 192.1: the adjustment of a supply made).
     .base_date(

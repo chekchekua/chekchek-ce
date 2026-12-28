@@ -164,7 +164,7 @@ void main() {
         'type': 'vat.incoming_tax_invoice',
         'org': orgId,
         'basedOn': invoiceId,
-        'date': '2026-03-20',
+        'workDate': '2026-03-20',
       });
       expect(
         app.location,
@@ -172,10 +172,46 @@ void main() {
       );
       // The new form uses the received draft: no second doc.new.
       expect(rpc.count('doc.new'), 1);
-      expect(app.screen, showsText('Вхідна податкова накладна *'));
+      // Nothing is typed into it yet: no « *» of changes.
+      expect(app.screen, showsText('Вхідна податкова накладна'));
       expect(app.screen, showsText('(новий) від 20.03.2026'));
     },
   );
+
+  // «Операція з виведення капіталу» on a payment of dividends: the amounts come
+  // from the books by the command of a new draft, not from `doc.new`.
+  testWidgets('the draft entered on a basis is filled by the command of a new '
+      'draft, as a draft opened from the journal', (tester) async {
+    const type = 'vat.incoming_tax_invoice';
+    const fill = 'closing.capitalWithdrawal.fill';
+    final draft = {
+      ..._draft(type),
+      'availableActions': [
+        {'id': fill, 'enabled': true, 'reason': null},
+      ],
+    };
+    final rpc = _rpc()
+      ..onValue('meta.documentTypes', [
+        ...documentTypes,
+        {
+          ..._type(type, 'Вхідна податкова накладна'),
+          'commands': [
+            {'method': fill, 'label': 'Заповнити', 'onNew': true},
+          ],
+        },
+      ])
+      ..onValue('doc.new', draft)
+      ..onValue(fill, {
+        ...draft,
+        'header': {'counterparty': betaId, r'counterparty$': 'ТОВ «Бета»'},
+      });
+    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+    final menu = await app.documentForm.openBasedOn();
+    await menu.chooseOption(type);
+    expect(rpc.count('doc.new'), 1);
+    expect(rpc.count(fill), 1);
+    expect(app.documentForm.field('counterparty').text, 'ТОВ «Бета»');
+  });
 
   group('the incoming ПН of this receipt is already registered', () {
     const vpnId = '0192f000-0000-7000-8000-0000000000f5';
@@ -622,22 +658,65 @@ void main() {
     expect(app.location, '/documents');
   });
 
-  testWidgets('an older server without doc.basedOnOption.list: static list', (
+  testWidgets('the kinds the server did not give are not made up: the button '
+      'and the entry wait with the reason', (tester) async {
+    final rpc = _rpc()
+      ..onError(
+        'doc.basedOnOption.list',
+        const RpcException(
+          code: RpcErrorCode.internalError,
+          message: 'Внутрішня помилка',
+        ),
+      );
+    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+    final form = app.documentForm;
+    const reason =
+        'Не вдалося отримати перелік видів. Відкрийте документ ще раз';
+    expect(form.basedOnButton.isEnabled, isFalse);
+    expect(form.basedOnButton.tooltip, reason);
+
+    final menu = BasedOnMenuHarness(tester);
+    await form.openMore();
+    expect(menu.submenu.isEnabled, isFalse);
+    expect(menu.option('cash.bank_receipt'), isNotShown);
+  });
+
+  testWidgets('Alt+B before the kinds have come opens them when they come', (
     tester,
   ) async {
-    final rpc = _rpc();
-    rpc.on(
-      'doc.basedOnOption.list',
-      (_) => throw const RpcException(
-        code: RpcErrorCode.methodNotFound,
-        message: 'Метод не підтримується',
-      ),
-    );
+    final answer = Completer<Object?>();
+    final rpc = _rpc()..on('doc.basedOnOption.list', (_) => answer.future);
     final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
-    final menu = await app.documentForm.openBasedOn();
-    expect(menu.option('cash.bank_receipt'), isShown);
-    expect(menu.option('vat.tax_invoice'), isShown);
-    expect(menu.unavailableMarks, 0);
+    final form = app.documentForm;
+    expect(form.basedOnButton.tooltip, 'Перелік видів ще завантажується');
+    final menu = await form.openBasedOnByKey();
+    expect(menu.option('vat.incoming_tax_invoice'), isNotShown);
+
+    answer.complete(_asServer(_options));
+    await tester.pumpAndSettle();
+    expect(menu.option('vat.incoming_tax_invoice'), isShown);
+  });
+
+  testWidgets('the kinds stay on the button while they are read again after '
+      'a save', (tester) async {
+    final again = Completer<Object?>();
+    var asked = 0;
+    final rpc = _rpc(status: 'DRAFT')
+      ..on(
+        'doc.basedOnOption.list',
+        (_) => asked++ == 0 ? _asServer(_options) : again.future,
+      )
+      ..on('doc.save', (p) => {...asJsonMap(p['doc']), 'version': 4});
+    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+    final form = app.documentForm;
+    await form.comment.enterText('Доставка у вівторок');
+    await form.keys.save();
+    expect(asked, 2);
+    expect(form.basedOnButton.isEnabled, isTrue);
+
+    again.complete(<Object?>[]);
+    await tester.pumpAndSettle();
+    expect(form.hasBasedOnButton, isFalse);
   });
 
   // The source reads its state again when a document created from it closes.
@@ -658,60 +737,66 @@ void main() {
 
     final form = app.documentForm;
     await form.close();
-    await form.leaveDialog.discard();
     expect(app.location, '/documents/$invoiceId');
     expect(rpc.count('doc.get'), greaterThan(reads));
   });
 
-  group('the date of the new document', () {
-    // The working period of the fixtures is March 2026 (server date
-    // 20.03.2026); the source is dated 15.03.2026.
-    Future<FakeRpc> enter(WidgetTester tester, {required bool byBase}) async {
-      final rpc =
-          _rpc(
-              options: [
-                {
-                  'type': 'vat.incoming_tax_invoice',
-                  'label': 'Вхідна податкова накладна',
-                  'available': true,
-                  'needsPost': false,
-                },
-              ],
-            )
-            ..onValue('meta.documentTypes', [
-              ...documentTypes,
-              {
-                ..._type(
-                  'vat.incoming_tax_invoice',
-                  'Вхідна податкова накладна',
-                ),
-                if (byBase) 'datedByBase': true,
-              },
-            ])
-            ..onValue('doc.new', _draft('vat.incoming_tax_invoice'));
+  // The server dates the draft: no earlier than the source, not in the closed
+  // period, on the date of the source for a type dated by it. The form only says
+  // which period the user works in.
+  group('the working day the server dates the draft from', () {
+    Future<FakeRpc> enter(
+      WidgetTester tester, {
+      required String period,
+      String? lockDate,
+    }) async {
+      final rpc = _rpc()
+        ..onValue('period.lock.get', {'org': orgId, 'lockDate': lockDate})
+        ..onValue('doc.new', _draft('vat.incoming_tax_invoice'));
       final app = await pumpApp(
         tester,
         rpc,
         location: '/documents/$invoiceId',
-        store: {'session.period': '2026-03'},
+        store: {'session.period': period},
       );
       final menu = await app.documentForm.openBasedOn();
       await menu.chooseOption('vat.incoming_tax_invoice');
       return rpc;
     }
 
-    testWidgets('a type dated by its base takes the date of the base', (
-      tester,
-    ) async {
-      final rpc = await enter(tester, byBase: true);
-      expect(rpc.lastParams('doc.new')['date'], '2026-03-15');
+    // The server date of the fixtures is 20.03.2026.
+    testWidgets('today in the current period', (tester) async {
+      final params = (await enter(
+        tester,
+        period: '2026-03',
+      )).lastParams('doc.new');
+      expect(params['workDate'], '2026-03-20');
+      expect(params.containsKey('date'), isFalse);
     });
 
-    testWidgets('another type — the working date, not before the base', (
+    testWidgets('the last day of a past period, closed or not', (tester) async {
+      final rpc = await enter(
+        tester,
+        period: '2026-02',
+        lockDate: '2026-02-28',
+      );
+      expect(rpc.lastParams('doc.new')['workDate'], '2026-02-28');
+    });
+
+    testWidgets('the same day from the address of a new document', (
       tester,
     ) async {
-      final rpc = await enter(tester, byBase: false);
-      expect(rpc.lastParams('doc.new')['date'], '2026-03-20');
+      final rpc = _rpc()
+        ..onValue('doc.new', _draft('vat.incoming_tax_invoice'));
+      await pumpApp(
+        tester,
+        rpc,
+        location: '/documents/new/vat.incoming_tax_invoice?basedOn=$invoiceId',
+        store: {'session.period': '2026-02'},
+      );
+      final params = rpc.lastParams('doc.new');
+      expect(params['workDate'], '2026-02-28');
+      expect(params.containsKey('date'), isFalse);
     });
   });
 
@@ -825,5 +910,33 @@ void main() {
       final menu = await form.openBasedOnByKey();
       expect(menu.option('vat.incoming_tax_invoice'), isShown);
     });
+
+    // A phone has no keyboard, so the submenu that only → opens would make
+    // «Ввести на підставі» impossible there; a tablet has the cascade.
+    for (final (device, window) in [
+      ('a phone', WindowSize.phone),
+      ('a phone on its side', WindowSize.phoneLandscape),
+      ('a tablet', WindowSize.tablet),
+    ]) {
+      testWidgets('$device: a finger opens «⋮», then «Ввести на підставі», '
+          'then the new document', (tester) async {
+        final rpc = _rpc()
+          ..onValue('doc.new', _draft('vat.incoming_tax_invoice'));
+        final app = await pumpApp(
+          tester,
+          rpc,
+          location: '/documents/$invoiceId',
+          window: window,
+        );
+        final menu = await app.documentForm.touchMore();
+        await menu.touchSubmenu();
+        await menu.touchOption('vat.incoming_tax_invoice');
+        expect(
+          app.location,
+          '/documents/new/vat.incoming_tax_invoice?basedOn=$invoiceId',
+        );
+        expect(rpc.count('doc.new'), 1);
+      });
+    }
   });
 }

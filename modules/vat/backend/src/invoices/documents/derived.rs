@@ -1,10 +1,10 @@
-//! The derived fields of the tax documents (`engine::meta::derived`). In a row of a tax invoice, an
-//! adjustment calculation or their incoming registrations, the description, the code УКТЗЕД / ДКПП,
-//! the unit, the VAT rate and the VAT benefit code come from the item card, the contract and the
-//! seller's VAT status on the date, until the accountant changes them by hand. The dates of the
-//! registration of an incoming tax invoice are derived too. The platform derives all of these
-//! (`doc.new`, `doc.recalculate`, `doc.save`); recalculating the rows only computes the amounts
-//! from them (`rows::recalc_row`).
+//! The derived fields of the tax documents (`module_sdk_ledger::meta::derived`). In a row of a tax
+//! invoice, an adjustment calculation or their incoming registrations, the description, the code
+//! УКТЗЕД / ДКПП, the unit, the VAT rate and the VAT benefit code come from the item card, the
+//! contract and the seller's VAT status on the date, until the accountant changes them by hand. The
+//! dates of the registration of an incoming tax invoice are derived too. The platform derives all
+//! of these (`doc.new`, `doc.recalculate`, `doc.save`); recalculating the rows only computes the
+//! amounts from them (`rows::recalc_row`).
 //!
 //! The cards have no dates, but a tax invoice has one: what it took from them is as of its date.
 //! The rate of a written document stays (the liability is dated by the first event, п. 187.1, 193.1
@@ -17,19 +17,21 @@
 //! «not blank» and keep 20 % instead of the 7 % of the item (a tax credit of 6 000,00 instead of
 //! 2 100,00).
 
-use engine::core_catalogs::ItemData;
-use engine::meta::derived::{DeriveFn, DeriveScope, Derived};
-use engine::prelude::*;
-use engine::typed::{FieldValue, TypedRow};
-use engine::vat::{Treatment, VatRate};
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::meta::derived::{DeriveFn, DeriveScope, Derived};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldValue, TypedRow};
+use module_sdk_ledger::vat::{Treatment, VatRate};
 
 use super::rows::InvoiceRow;
 use super::{INCOMING, INCOMING_ADJUSTMENT};
 use crate::invoices::registers::erpn;
 
-/// The rule for a row's description: the name of the item.
+/// The rule for a row's description: the name of the item, in a tax invoice of type 15 with the
+/// words of the excess ([`super::rows::excess_description`]).
 pub const ROW_DESCRIPTION: &str = "vat.rowDescription";
-/// The rule for a row's code: УКТЗЕД for goods, ДКПП for services (п. 16 Порядку № 1307).
+/// The rule for a row's code: УКТЗЕД for goods, ДКПП for services (п. 16 Порядку № 1307). A tax
+/// invoice of type 15 has neither codes nor units ([`super::rows::of_excess`]).
 pub const ROW_CODE: &str = "vat.rowCode";
 /// The rule for a row's unit: the unit of the item.
 pub const ROW_UNIT: &str = "vat.rowUnit";
@@ -40,8 +42,6 @@ pub const ROW_BENEFIT_CODE: &str = "vat.rowBenefitCode";
 /// The rule for the type of a tax invoice that is not given to the buyer
 /// ([`super::based_on::auto_reason_type`]).
 pub const REASON_TYPE: &str = "vat.reasonType";
-/// The rule for a registration date of an incoming adjustment: the date of the document.
-pub const REGISTRATION_DATE: &str = "vat.registrationDate";
 /// The rule for the state of a supplier's tax invoice in ЄРПН: by its date of the registration.
 pub const REGISTRATION_STATE: &str = "vat.registrationState";
 /// The rule for the date of the supplier's tax invoice: the date of the purchase (`purchase`) that
@@ -53,7 +53,10 @@ pub const RECEIVED_DATE: &str = "vat.receivedDate";
 
 /// The item card of the row in the scope (`None` if the row has no item or the card no longer
 /// exists).
-fn item_of(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<CatalogItem>> {
+fn item_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<Option<CatalogItem>> {
     match s.id(InvoiceRow::F.item.name()) {
         Some(id) => ctx.catalog_item_opt(&id),
         None => Ok(None),
@@ -62,29 +65,35 @@ fn item_of(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option
 
 /// Which side is the seller of a tax document: the organization for an issued one, the supplier for
 /// an incoming one.
-fn side_of(form: &str) -> engine::settlements::Side {
+fn side_of(form: &str) -> module_sdk_ledger::settlements::Side {
     if form == INCOMING || form == INCOMING_ADJUSTMENT {
-        engine::settlements::Side::Supplier
+        module_sdk_ledger::settlements::Side::Supplier
     } else {
-        engine::settlements::Side::Customer
+        module_sdk_ledger::settlements::Side::Customer
     }
 }
 
-/// The VAT treatment of the operation in the form (`engine::vat::vat_treatment`: the seller's
-/// status on the date, the mode of the contract); `None` if the organization or the date is
-/// missing.
-fn treatment_of(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<Treatment>> {
+/// The VAT treatment of the operation in the form (`module_sdk_ledger::vat::vat_treatment`: the
+/// seller's status on the date, the mode of the contract); `None` if the organization or the date
+/// is missing.
+fn treatment_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<Option<Treatment>> {
     let (Some(org), Some(date)) = (s.org, s.date) else {
         return Ok(None);
     };
     let mut doc = Document::new(s.form, org, date);
     doc.header = s.header.clone();
-    engine::vat::vat_treatment(ctx, &doc, side_of(s.form), "contract").map(Some)
+    module_sdk_ledger::vat::vat_treatment(ctx, &doc, side_of(s.form), "contract").map(Some)
 }
 
 /// Whether the form is a type 14 tax invoice, drawn up by the recipient of a nonresident's services
 /// (п. 208.2 ПКУ), or an adjustment of one (`taxInvoice`).
-fn is_reverse_charge(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<bool> {
+fn is_reverse_charge(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<bool> {
     let type14 = |h: &Row| {
         h.get("reasonType").and_then(Value::as_str)
             == Some(crate::model::reasons::ReasonType::NonresidentServices.code())
@@ -102,7 +111,10 @@ fn is_reverse_charge(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Res
 /// rate on the date (пп. «а» п. 193.1). Only a VAT payer draws up a tax invoice (п. 201.1 ПКУ), so
 /// the seller's status «не є платником» does not set the rate of the rows (the check of the
 /// document reports such an invoice), and the rows keep the rate of the item.
-pub fn row_rate(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<VatRate>> {
+pub fn row_rate(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<Option<VatRate>> {
     // The rate of a tax invoice of type 14 is the rate of the service, never the treatment of the
     // contract with the nonresident (services supplied abroad, an exempt or export mode).
     let treatment = if is_reverse_charge(ctx, s)? {
@@ -118,13 +130,15 @@ pub fn row_rate(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<O
         return Ok(Some(rate));
     }
     if let Some(item) = item_of(ctx, s)?
-        && let Some(rate) = engine::vat::supply::card_rate(&item)?
+        && let Some(rate) = module_sdk_ledger::vat::supply::card_rate(&item)?
         && rate != VatRate::NonPayer
     {
         return Ok(Some(rate));
     }
     match (s.org, s.date) {
-        (Some(_), Some(date)) => Ok(Some(engine::vat::VatRates::on(ctx, date)?.standard()?)),
+        (Some(_), Some(date)) => Ok(Some(
+            module_sdk_ledger::vat::VatRates::on(ctx, date)?.standard()?,
+        )),
         _ => Ok(None),
     }
 }
@@ -133,7 +147,7 @@ pub fn row_rate(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<O
 /// contract (`contract.vatBenefitCode`), else of the item card (`item.vatBenefitCode`). A row that
 /// is not exempt has none.
 pub fn row_benefit_code(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let exempt = s
@@ -145,41 +159,49 @@ pub fn row_benefit_code(
         return Ok(Some(Value::Null));
     }
     let contract = s.id("contract");
-    if let Some(code) = engine::vat::benefits::contract_benefit_code(ctx, contract.as_ref())? {
+    if let Some(code) =
+        module_sdk_ledger::vat::benefits::contract_benefit_code(ctx, contract.as_ref())?
+    {
         return Ok(Some(Value::String(code)));
     }
     Ok(match s.id(InvoiceRow::F.item.name()) {
-        Some(item) => engine::vat::benefits::item_benefit_code(ctx, &item)?.map(Value::String),
+        Some(item) => {
+            module_sdk_ledger::vat::benefits::item_benefit_code(ctx, &item)?.map(Value::String)
+        }
         None => None,
     })
 }
 
 /// A rule that reads the cards: what a card lacks today a written document does not lose.
-fn rule(f: fn(&dyn engine::BoundedReads, &DeriveScope<'_>) -> Result<Option<Value>>) -> DeriveFn {
-    engine::meta::derived::or_undecided(move |ctx, s| f(ctx, s))
+fn rule(
+    f: fn(&dyn module_sdk_ledger::BoundedReads, &DeriveScope<'_>) -> Result<Option<Value>>,
+) -> DeriveFn {
+    module_sdk_ledger::meta::derived::or_undecided(move |ctx, s| f(ctx, s))
 }
 
 /// A rule for a row detail that a card holds (the description, the code, the unit, the benefit):
 /// the document follows the card until it is in ЄРПН, then keeps what it was registered with.
 fn requisite(
-    f: fn(&dyn engine::BoundedReads, &DeriveScope<'_>) -> Result<Option<Value>>,
+    f: fn(&dyn module_sdk_ledger::BoundedReads, &DeriveScope<'_>) -> Result<Option<Value>>,
 ) -> DeriveFn {
-    std::sync::Arc::new(move |ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-        let Some(v) = f(ctx, s)? else {
-            return Ok(Derived::Undecided);
-        };
-        Ok(if in_register(ctx, s)? {
-            Derived::Offer(v)
-        } else {
-            Derived::Value(v)
-        })
-    })
+    std::sync::Arc::new(
+        move |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+            let Some(v) = f(ctx, s)? else {
+                return Ok(Derived::Undecided);
+            };
+            Ok(if in_register(ctx, s)? {
+                Derived::Offer(v)
+            } else {
+                Derived::Value(v)
+            })
+        },
+    )
 }
 
 /// Whether ЄРПН has the document of the form: the supplier's one always, an issued one while its
 /// state freezes it ([`erpn::ErpnStatus::freezes_document`]).
-fn in_register(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<bool> {
-    if side_of(s.form) == engine::settlements::Side::Supplier {
+fn in_register(ctx: &dyn module_sdk_ledger::BoundedReads, s: &DeriveScope<'_>) -> Result<bool> {
+    if side_of(s.form) == module_sdk_ledger::settlements::Side::Supplier {
         return Ok(true);
     }
     match s.id {
@@ -188,38 +210,29 @@ fn in_register(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<bo
     }
 }
 
-/// The date on which an incoming adjustment was registered in ЄРПН ([`REGISTRATION_DATE`]). While
-/// no value is stored yet, it is the date of the document, because the accountant registers the
-/// document on the day the supplier's one is registered. Once stored, the registration is a fact of
-/// the past, and the rule returns the stored date. A later change of the document date means moving
-/// the tax credit to a later period (п. 198.6 ПКУ: the credit is included within 365 days after the
-/// date of the tax invoice). It does not move the registration, and the registration limit
-/// (ΣНаклОтр, п. 200¹.3 ПКУ) counts incoming tax invoices by the date of their registration, not of
-/// the credit (scenario `vat/derived/tax-credit-registration-months`).
-fn registration_date(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<Value>> {
-    if let Some(id) = s.id
-        && let Some(stored) = ctx.document_opt(&id)?
-        && let Some(v) = stored
-            .header
-            .get(s.field)
-            .filter(|v| !engine::meta::derived::blank(v))
-    {
-        return Ok(Some(v.clone()));
-    }
-    Ok(s.date.map(|d| d.write_value()))
-}
-
 /// Registers the rules of the derived fields of the tax documents.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.derive_rule(
         ROW_DESCRIPTION,
-        requisite(|ctx, s| Ok(item_of(ctx, s)?.map(|i| Value::String(i.name)))),
+        requisite(|ctx, s| {
+            let Some(item) = item_of(ctx, s)? else {
+                return Ok(None);
+            };
+            let of_excess = super::rows::of_excess(ctx, s.header)?;
+            Ok(Some(Value::String(match of_excess {
+                true => super::rows::excess_description(&item.name),
+                false => item.name,
+            })))
+        }),
     );
     m.derive_rule(
         ROW_CODE,
         requisite(|ctx, s| {
+            if super::rows::of_excess(ctx, s.header)? {
+                return Ok(Some(Value::Null));
+            }
             Ok(match item_of(ctx, s)? {
-                Some(item) => Some(engine::vat::supply::item_code(&item)?)
+                Some(item) => Some(module_sdk_ledger::vat::supply::item_code(&item)?)
                     .filter(|c| !c.is_empty())
                     .map(Value::String),
                 None => None,
@@ -229,6 +242,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.derive_rule(
         ROW_UNIT,
         requisite(|ctx, s| {
+            if super::rows::of_excess(ctx, s.header)? {
+                return Ok(Some(Value::Null));
+            }
             Ok(match item_of(ctx, s)? {
                 Some(item) => item.data.read(ItemData::F.unit)?.map(|u| u.write_value()),
                 None => None,
@@ -237,23 +253,24 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     );
     m.derive_rule(
         ROW_RATE,
-        std::sync::Arc::new(|ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            let Some(rate) = row_rate(ctx, s)? else {
-                return Ok(Derived::Undecided);
-            };
-            // Choosing type 14 in a written form removes the contract's rate from its rows: the
-            // type is not a source of the field, and incoming documents have none.
-            let follows = is_reverse_charge(ctx, s)? && !in_register(ctx, s)?;
-            let rate = rate.write_value();
-            Ok(if follows {
-                Derived::Value(rate)
-            } else {
-                Derived::Offer(rate)
-            })
-        }),
+        std::sync::Arc::new(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+                let Some(rate) = row_rate(ctx, s)? else {
+                    return Ok(Derived::Undecided);
+                };
+                // Choosing type 14 in a written form removes the contract's rate from its rows: the
+                // type is not a source of the field, and incoming documents have none.
+                let follows = is_reverse_charge(ctx, s)? && !in_register(ctx, s)?;
+                let rate = rate.write_value();
+                Ok(if follows {
+                    Derived::Value(rate)
+                } else {
+                    Derived::Offer(rate)
+                })
+            },
+        ),
     );
     m.derive_rule(ROW_BENEFIT_CODE, requisite(row_benefit_code));
-    m.derive_rule(REGISTRATION_DATE, rule(registration_date));
     m.derive_rule(
         REGISTRATION_STATE,
         rule(super::incoming_tax_invoice::derive_registration_state),
@@ -263,7 +280,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // 12, 14 …) are manual (`rows::set_taken`).
     m.derive_rule(
         REASON_TYPE,
-        engine::meta::derived::or_gone(|ctx, s| {
+        module_sdk_ledger::meta::derived::or_gone(|ctx, s| {
             let (Some(org), Some(date), Some(tables)) = (s.org, s.date, s.tables) else {
                 return Ok(None);
             };

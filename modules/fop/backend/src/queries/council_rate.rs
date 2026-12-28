@@ -1,16 +1,16 @@
 //! The monthly rate of groups 1–2 that was set in an earlier year. The council sets it in percent of
 //! the subsistence minimum (group 1) or of the minimum wage (group 2) on 1 January of the tax year
 //! (п. 293.2 ПКУ), and «Податковий статус» holds the amount in hryvnias, so a new year with another
-//! minimum makes the amount doubtful. The program does not change it: the council may have decided
-//! anew. It names the amount by the usual percent, if the amount of the earlier year is one.
+//! minimum makes the amount doubtful, unless the status has the percent. The program does not change
+//! it: the council may have decided anew. It names the amount by the usual percent, if the amount of the earlier year is one.
 
-use engine::closing::accounting_start;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::{OnDate, Percent, Rounding, Share, Year, format_amount_ua};
+use module_sdk_ledger::closing::accounting_start;
+use module_sdk_ledger::kernel::{OnDate, Percent, Rounding, Share, Year, format_amount_ua};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::rates::YearRates;
-use crate::model::status::{Group, Timeline};
+use crate::model::status::{FopStatus, Group, StatusReason, Timeline};
 use crate::rules::notices::FopNotice;
 
 /// The rate of a year that was set in an earlier one, when the minimum it is a share of was
@@ -33,7 +33,7 @@ impl EarlierRate {
     /// The rate in force in the month, if it was set in an earlier year by another minimum. A rate
     /// entered before the books began was right on their first day.
     pub fn of_month(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         timeline: &Timeline,
         month: Period,
@@ -42,32 +42,35 @@ impl EarlierRate {
         let Some((status, group)) = status.and_then(|s| Some((s, s.group?))) else {
             return Ok(None);
         };
-        if !group.is_fixed() || !status.fixed_rate.is_positive() {
+        if !group.is_fixed() {
             return Ok(None);
         }
+        // A percent follows the minimum of every year by itself.
+        let Some(rate) = status.council_rate.only_amount() else {
+            return Ok(None);
+        };
 
         let year = month.year_of();
         let entered = match accounting_start(ctx, org)? {
-            Some(start) => start.max(status.valid_from),
-            None => status.valid_from,
+            Some(start) => start.max(entered_on(timeline, status)),
+            None => entered_on(timeline, status),
         };
         let set_in = Year::of(entered);
         if set_in >= year {
             return Ok(None);
         }
 
-        let index = usize::from(group.number() - 1);
         let then = YearRates::load(ctx, set_in)?;
         let now = YearRates::load(ctx, year)?;
-        let (base_then, base_now) = (then.fixed_rate_base[index], now.fixed_rate_base[index]);
+        let (base_then, base_now) = (then.monthly_base(group), now.monthly_base(group));
         if base_then == base_now {
             return Ok(None);
         }
-        let by_percent = usual_percent(status.fixed_rate, base_then, then.max_fixed_rate[index])
+        let by_percent = usual_percent(rate, base_then, then.max_monthly_rate(group))
             .map(|share| (share.as_percent(), base_now.part(share, Rounding::Kopeck)));
         Ok(Some(EarlierRate {
             group,
-            rate: status.fixed_rate,
+            rate,
             set_in,
             base_then,
             year,
@@ -101,25 +104,41 @@ impl EarlierRate {
         )
     }
 
-    /// The same in the row of the calendar.
+    /// The same in the row of the calendar: the amount first, as the end of a long name is cut in a
+    /// narrow window.
     pub fn hint(&self) -> String {
         match &self.by_percent {
-            Some((percent, amount)) => format!(
-                " (ставка {} року; якщо рішення ради — {}, має бути {})",
-                self.set_in,
-                percent.format_ua(),
-                format_amount_ua(*amount)
-            ),
-            None => format!(
-                " (ставка {} року: звірте з рішенням ради на {} рік)",
-                self.set_in, self.year
-            ),
+            Some((percent, amount)) => {
+                format!("за {} — {}", percent.format_ua(), format_amount_ua(*amount))
+            }
+            None => format!("ставка {} року", self.set_in),
         }
     }
 
     pub fn notice(&self) -> Notice {
         Notice::new(FopNotice::CouncilRateOfEarlierYear, self.what())
     }
+}
+
+/// The day the rate of `status` was entered. A status about something else (an exemption, the kinds
+/// of activity) starts as a copy of the one before it, so the same amount for the same group stands
+/// since the earlier one. «Зміна ставки» or another decision of the council enters the rate anew.
+fn entered_on(timeline: &Timeline, status: &FopStatus) -> Date {
+    let mut entered = status;
+    for earlier in timeline.records.iter().rev() {
+        if earlier.valid_from >= entered.valid_from {
+            continue;
+        }
+        let copied = entered.reason != Some(StatusReason::RateChange)
+            && earlier.group == entered.group
+            && earlier.council_rate == entered.council_rate
+            && earlier.council_decision == entered.council_decision;
+        if !copied {
+            break;
+        }
+        entered = earlier;
+    }
+    entered.valid_from
 }
 
 /// The percent of `base` that `rate` is exactly: a multiple of 0,5 % not over the limit `max`.
@@ -135,7 +154,7 @@ fn usual_percent(rate: Amount, base: Amount, max: Amount) -> Option<Share> {
 #[cfg(test)]
 mod tests {
     use super::usual_percent;
-    use engine::prelude::Amount;
+    use module_sdk_ledger::prelude::Amount;
 
     fn a(s: &str) -> Amount {
         s.parse().unwrap()

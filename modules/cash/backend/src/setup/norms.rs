@@ -3,11 +3,11 @@
 //! numbers of days for the salary cash and for accountable advances (Положення НБУ № 148, ПКУ
 //! пп. 170.9.2–170.9.4). Their built-in versions are in the data file `norms/cash.yaml`.
 
-use engine::norms::keys::{Norm, NotInForce, def};
-use engine::norms::{
+use module_sdk_ledger::kernel::{Amount, CurAmount, PerDay};
+use module_sdk_ledger::norms::keys::{Norm, NotInForce, def};
+use module_sdk_ledger::norms::{
     NUMBER as KD, NormChoice, NormDef, NormGroup, NormKind, NormVariant, NormVariants, in_group,
 };
-use kernel::{Amount, CurAmount, PerDay};
 
 /// Добові в межах України (неоподатковувані): 0,1 мінімальної зарплати на 1 січня (пп. 170.9.1
 /// ПКУ).
@@ -237,8 +237,11 @@ mod tests {
     /// kopeck.
     #[test]
     fn the_norms_of_cash_and_their_versions() {
-        let rows = engine::norms::parse_norm_data(&engine::norm_data!("norms/cash.yaml"), "cash")
-            .expect("the data file of the norms of cash");
+        let rows = module_sdk_ledger::norms::parse_norm_data(
+            &module_sdk_ledger::norm_data!("norms/cash.yaml"),
+            "cash",
+        )
+        .expect("the data file of the norms of cash");
         let per_diem: Vec<_> = rows
             .iter()
             .filter(|b| b.version.code == PER_DIEM_UA.code())

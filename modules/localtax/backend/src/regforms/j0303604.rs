@@ -7,33 +7,44 @@
 //! its XSD, so the file is still J0303604, with a warning.
 
 use crate::model::norms::PROPERTY_TRANSPORT_DECLARATION_DEADLINE;
-use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use regforms::Term;
-use regforms::{Check, DocState, FillRequest, Filled, FormPackage, TaxPeriodKind};
+use chrono::Datelike;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::PayerKind;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::Term;
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::{Check, DocState, FillRequest, Filled, FormPackage, TaxPeriodKind};
 
-use regforms::forms::{J0303604, J0303604Required};
+use module_sdk_ledger::xml::PreviousForm;
+use module_sdk_ledger::xml::forms::{Dec2, J0303604, J0303604Required};
 
+use super::cells;
 use super::common::{
-    self, ClarifyColumn, ClarifyYears, NEW_BLANK_XSD_CHECKED, ObjectPart, SelfCorrectionFine,
-    clarify, community_of, date_param, month_of, to_office_of,
+    self, ClarifyYears, CommunityRequest, NEW_BLANK_XSD_CHECKED, ObjectPart, SelfCorrectionFine,
+    clarify, clarify_column, month_of, nonzero, put, put_amount, to_office_of,
 };
+use crate::domain::transport::CarYear;
+use crate::model::objects::Car;
 use crate::queries::calendar::quarter_advance_dues;
 use crate::queries::transport::transport_rows;
 use crate::reports::localtax_transport_calc::TRANSPORT;
+use crate::rules::notices::LocaltaxNotice;
 
 pub const FORM: &str = "J0303604";
 
 pub fn package() -> FormPackage {
-    FormPackage::new(FORM).own_calendar()
+    let package = FormPackage::new(FORM).own_calendar()
+        .for_payer(PayerKind::of_code(FORM))
         .norm("наказ Мінфіну від 10.04.2015 № 415 у ред. наказу від 30.11.2022 № 401, зі змінами наказу № 527; ПКУ ст. 267")
-        .from_year_start(&[TaxPeriodKind::Year], regforms::PreStart::Include /* the tax is of the objects (land, cars, real estate) for the whole year, not of the turnovers of the books */)
-        .valid_from(kernel::period!(2024, 12))
+        .from_year_start(&[TaxPeriodKind::Year], PreStart::Include /* the tax is of the objects (land, cars, real estate) for the whole year, not of the turnovers of the books */)
+        .valid_from(module_sdk_ledger::kernel::period!(2024, 12))
         // The form of наказ № 313 (from the year 2027) has no XSD.
-        .pending_edition(regforms::PendingEdition {
+        .pending_edition(module_sdk_ledger::xml::PendingEdition {
             act: "наказ Мінфіну від 12.06.2026 № 313 (Офіційний вісник України від 21.07.2026)".into(),
-            published: kernel::date!(2026, 7, 21),
-            first_period: Period::of(kernel::date!(2027, 12, 1)),
+            published: module_sdk_ledger::kernel::date!(2026, 7, 21),
+            first_period: Period::of(module_sdk_ledger::kernel::date!(2027, 12, 1)),
             changes: "У новому бланку розділ I має графи податкової пільги (11–16: код і розмір пільги, сума пільги, дати початку й закінчення користування, сума пільги, використана за цільовим призначенням), а суми до сплати перенесено в графи 17–21 (річна сума = графа 10 − графа 13); у J0303604 граф пільги немає, суми стоять у графах 10–14.".into(),
             checked: NEW_BLANK_XSD_CHECKED.into(),
         })
@@ -56,186 +67,210 @@ pub fn package() -> FormPackage {
         .check(Check::new(
             "R002G10 = R002G11 + R002G12 + R002G13 + R002G14",
             "Рядок 2: графа 10 = сума граф 11–14",
-        ))
+        ));
+    cells::j0303604::describe(package)
 }
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package(), fill));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(
+        // Filed by legal entities: the transport tax of a natural person is computed by the tax authority (пп. 267.6.1, 267.6.4 ПКУ).
+        package().for_payer(PayerKind::Legal),
+        fill,
+    ));
 }
 
 fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
-    let mut errors = Vec::new();
-    let community = community_of(ctx, req, &mut errors)?;
-    let from = date_param(req, "from", &mut errors);
-    let changes = date_param(req, "changesFrom", &mut errors);
-    Error::check(errors)?;
-    let Some(community) = community else {
-        return Err(Error::internal("громаду не прочитано"));
-    };
-    let year = req.period.year_of().get();
-    let (cars, notices) = transport_rows(ctx, &req.org, req.period.year_of(), Some(community.id))?;
+    let asked = CommunityRequest::read(ctx, req)?;
+    let year = req.period.year_of();
+    let (cars, notices) = transport_rows(ctx, &req.org, year, Some(asked.community.id))?;
     // A year before 2015: no transport tax, no declaration.
     if let Some(notice) = notices.into_iter().next() {
         return Err(Error::business(notice.message()));
     }
     if cars.is_empty() {
         return Err(Error::business(format!(
-            "У громаді «{}» немає легкових автомобілів організації з переліку Мінекономіки, що оподатковуються у {year} році: декларацію не подають",
-            community.name
+            "У громаді «{}» немає легкових автомобілів організації з переліку Мінекономіки, що оподатковуються у {} році: декларацію не подають",
+            asked.community.name,
+            year.get()
         )));
     }
-    let mut f = J0303604::new(J0303604Required {
+
+    let mut form = J0303604::new(J0303604Required {
         HNY: req.sequence.into(),
     });
     // Resident (примітка до форми: HJ is a resident legal entity, HNR a non-resident).
-    f.HJ = true;
-    f.HKATOTTG = Some(community.katottg.as_str().to_string());
-    let mut totals = [Amount::ZERO; 5];
+    form.HJ = true;
+    form.HNUM_U = req.corrected_number();
+    form.HKATOTTG = Some(asked.community.katottg.as_str().to_string());
+    fill_cars(&mut form, &cars, year.get());
+    fill_months(&mut form, req, &asked, &cars);
+    let cautious = fill_clarification(&mut form, ctx, req, &cars)?;
+
+    let mut filled = to_office_of(ctx, &asked.community, Filled::new(form));
+    for notice in cautious.into_iter().chain(common::no_number_notice(req)) {
+        filled = filled.notice(notice);
+    }
+    Ok(filled)
+}
+
+/// Розділ I: a row for every car, and рядок 2 with the totals of the year and its quarters.
+fn fill_cars(form: &mut J0303604, cars: &[CarYear], year: i32) {
+    let mut annual = Amount::ZERO;
+    let mut quarters = [Amount::ZERO; 4];
     // The table rows are numbered from 1.
-    for (r, y) in (1u32..).zip(&cars) {
-        let c = &y.car;
-        f.T1RXXXXG2S.set(r, c.vin.as_str());
-        f.T1RXXXXG3S.set(r, c.brand.as_str());
-        f.T1RXXXXG4S.set(r, c.model.as_str());
-        f.T1RXXXXG5D.set(
-            r,
-            format!("{:02}{}", c.manufactured.month(), c.manufactured.year()),
-        );
-        if let Some(code) = c.fuel_code() {
-            f.T1RXXXXG6.set(r, code);
-        }
-        if let Some(cc) = c.engine_cc {
-            f.T1RXXXXG7.set(r, cc);
-        }
-        // In графа 8: the date of registration (or re-registration); after deregistration, the date
-        // of deregistration.
-        let date8 = c
-            .deregistered_on
-            .filter(|t| t.year() == year)
-            // saturate: a vehicle not deregistered in the year: the date of its registration (the comment above)
-            .unwrap_or(c.registered_on);
-        f.T1RXXXXG8D.set(r, date8);
-        let months: u32 = y.quarter_months.iter().sum();
-        f.T1RXXXXG9.set(r, months);
-        if !y.annual.is_zero() {
-            f.T1RXXXXG10.set(r, y.annual);
-        }
-        totals[0] += y.annual;
-        let quarter_cols = [
-            &mut f.T1RXXXXG11,
-            &mut f.T1RXXXXG12,
-            &mut f.T1RXXXXG13,
-            &mut f.T1RXXXXG14,
+    for (row, car_year) in (1u32..).zip(cars) {
+        fill_car(form, row, &car_year.car, year);
+        form.T1RXXXXG9
+            .set(row, car_year.quarter_months.iter().sum::<u32>());
+
+        put_amount(&mut form.T1RXXXXG10, row, car_year.annual);
+        annual += car_year.annual;
+        let cells = [
+            &mut form.T1RXXXXG11,
+            &mut form.T1RXXXXG12,
+            &mut form.T1RXXXXG13,
+            &mut form.T1RXXXXG14,
         ];
-        for (q, col) in quarter_cols.into_iter().enumerate() {
-            if !y.quarters[q].is_zero() {
-                col.set(r, y.quarters[q]);
-            }
-            totals[q + 1] += y.quarters[q];
+        for ((cell, total), sum) in cells.into_iter().zip(&mut quarters).zip(car_year.quarters) {
+            put_amount(cell, row, sum);
+            *total += sum;
         }
     }
-    f.R002G2 = Some(year.into());
-    let nonzero = |a: Amount| (!a.is_zero()).then(|| a.into());
-    f.R002G10 = nonzero(totals[0]);
-    f.R002G11 = nonzero(totals[1]);
-    f.R002G12 = nonzero(totals[2]);
-    f.R002G13 = nonzero(totals[3]);
-    f.R002G14 = nonzero(totals[4]);
-    // The month of «придбано протягом року — починаючи з».
-    let from = from.or_else(|| {
-        let dates: Vec<NaiveDate> = cars.iter().map(|y| y.car.registered_on).collect();
-        (!dates.iter().any(|d| d.year() < year))
-            .then(|| dates.into_iter().min())
-            .flatten()
-    });
-    f.HMONTH2 = month_of(from);
+
+    form.R002G2 = Some(year.into());
+    form.R002G10 = nonzero(annual);
+    [form.R002G11, form.R002G12, form.R002G13, form.R002G14] = quarters.map(nonzero);
+}
+
+/// Графи 2–8: the car itself.
+fn fill_car(form: &mut J0303604, row: u32, car: &Car, year: i32) {
+    form.T1RXXXXG2S.set(row, car.vin.as_str());
+    form.T1RXXXXG3S.set(row, car.brand.as_str());
+    form.T1RXXXXG4S.set(row, car.model.as_str());
+    form.T1RXXXXG5D.set(
+        row,
+        format!("{:02}{}", car.manufactured.month(), car.manufactured.year()),
+    );
+    put(&mut form.T1RXXXXG6, row, car.fuel_code());
+    put(&mut form.T1RXXXXG7, row, car.engine_cc);
+
+    // In графа 8: the date of registration (or re-registration); after deregistration in the year,
+    // the date of deregistration.
+    let registration = match car.deregistered_on {
+        Some(end) if end.year() == year => end,
+        Some(_) | None => car.registered_on,
+    };
+    form.T1RXXXXG8D.set(row, registration);
+}
+
+/// The months «придбано протягом року — починаючи з» and «з урахуванням уточнень з».
+fn fill_months(form: &mut J0303604, req: &FillRequest, asked: &CommunityRequest, cars: &[CarYear]) {
+    let registered = || cars.iter().map(|y| y.car.registered_on);
+    let from = asked
+        .from
+        .or_else(|| common::all_new_since(registered(), req.period.year_of().get()));
+    form.HMONTH2 = month_of(from);
+
     // The «з урахуванням уточнень з» of a clarifying return, if left empty, takes the month in
     // which a car was registered after the filed return (ЗІР 110.05 № 40617). A sale is not taken:
     // for it ЗІР 110.01 № 41437 names the month before the month of the sale, and the accountant
     // enters it.
-    let changes = changes
-        .or_else(|| common::changes_after_filed(req, cars.iter().map(|y| y.car.registered_on)));
-    f.HMONTH1 = month_of(changes);
-    if req.state == DocState::Clarifying
-        && let Some(filing) = req.previous.as_ref()
-        && let Some(prev) = filing.form(FORM)
-    {
-        // The form has no line «у зв'язку зі зміною об'єкта», and п. 50.4 ПКУ does not name the
-        // transport tax. So the п. 50.1 fine is «від такої суми» of the underpayment: the whole
-        // increase of a quarter whose advance (пп. 267.8.1 «б» ПКУ) was due before the
-        // clarification, and nothing for a quarter not due yet. There is no underpayment there,
-        // whether the increase corrects an error or adds a car bought during the year (ЗІР 110.01
-        // № 41437: «лише за періоди, за якими на момент подання Декларації минув термін сплати»). A
-        // car declared after its quarter's deadline is fined with the quarter (the cautious
-        // reading).
-        let cal = engine::calendar::NormCalendar::load(ctx)?;
-        let dues = quarter_advance_dues(ctx, &cal, req.period.year_of())?;
-        // The columns 10–14 of рядок 2 (графа 10 has no fine).
-        let columns = vec![
-            ClarifyColumn {
-                current: f.R002G10,
-                filed: J0303604::R002G10,
-                previous: &mut f.R003G10,
-                increase: &mut f.R004G10,
-                split: None,
-                decrease: &mut f.R005G10,
-                fine: None,
-                object: ObjectPart::SumOfColumns,
-                due: None,
-            },
-            ClarifyColumn {
-                current: f.R002G11,
-                filed: J0303604::R002G11,
-                previous: &mut f.R003G11,
-                increase: &mut f.R004G11,
-                split: None,
-                decrease: &mut f.R005G11,
-                fine: Some(&mut f.R006G11),
-                object: ObjectPart::Nothing,
-                due: dues[0],
-            },
-            ClarifyColumn {
-                current: f.R002G12,
-                filed: J0303604::R002G12,
-                previous: &mut f.R003G12,
-                increase: &mut f.R004G12,
-                split: None,
-                decrease: &mut f.R005G12,
-                fine: Some(&mut f.R006G12),
-                object: ObjectPart::Nothing,
-                due: dues[1],
-            },
-            ClarifyColumn {
-                current: f.R002G13,
-                filed: J0303604::R002G13,
-                previous: &mut f.R003G13,
-                increase: &mut f.R004G13,
-                split: None,
-                decrease: &mut f.R005G13,
-                fine: Some(&mut f.R006G13),
-                object: ObjectPart::Nothing,
-                due: dues[2],
-            },
-            ClarifyColumn {
-                current: f.R002G14,
-                filed: J0303604::R002G14,
-                previous: &mut f.R003G14,
-                increase: &mut f.R004G14,
-                split: None,
-                decrease: &mut f.R005G14,
-                fine: Some(&mut f.R006G14),
-                object: ObjectPart::Nothing,
-                due: dues[3],
-            },
-        ];
-        let years = ClarifyYears {
-            previous: Some(&mut f.R003G2),
-            increase: Some(&mut f.R004G2),
-            increase_other: None,
-            decrease: Some(&mut f.R005G2),
-        };
-        let fine = SelfCorrectionFine::of(ctx, req.state, req.today)?;
-        clarify(columns, years, prev, &fine, year)?;
+    let changes = asked
+        .changes
+        .or_else(|| common::changes_after_filed(req, registered()));
+    form.HMONTH1 = month_of(changes);
+}
+
+/// Рядки 3–6 of a clarifying return: рядок 2 against the return filed before. Without a filed
+/// J0303604 there is nothing to compare with.
+///
+/// The form has no line «у зв'язку зі зміною об'єкта», and п. 50.4 ПКУ does not name the transport
+/// tax. So the п. 50.1 fine is «від такої суми» of the underpayment of a quarter whose advance
+/// (пп. 267.8.1 «б» ПКУ) was due before the clarification, and nothing for a quarter not due yet.
+/// The part of a car bought during the year ([`bought_after`]) is never fined, however late the car
+/// is declared: the annual return is made «станом на 1 січня» (пп. 267.6.4 ПКУ), so without that car
+/// it understated nothing. Returns the notice of the cautious reading, which fines that
+/// part too (ЗІР 110.01 № 41437), when it gives a sum.
+fn fill_clarification(
+    form: &mut J0303604,
+    ctx: &ReadCtx<'_>,
+    req: &FillRequest,
+    cars: &[CarYear],
+) -> Result<Option<Notice>> {
+    if req.state != DocState::Clarifying {
+        return Ok(None);
     }
-    Ok(to_office_of(ctx, &community, Filled::new(f)))
+    let Some(previous) = req.previous.as_ref().and_then(|filing| filing.form(FORM)) else {
+        return Ok(None);
+    };
+    let year = req.period.year_of();
+    let cal = NormCalendar::load(ctx)?;
+    let dues = quarter_advance_dues(ctx, &cal, year)?;
+    let bought = bought_after(previous, cars, year.get());
+    let total = |cell: &Option<Dec2>| match cell {
+        Some(v) => Amount::new(v.decimal()),
+        // The form does not write a zero.
+        None => Amount::ZERO,
+    };
+    // The tax of each quarter without the cars bought during the year.
+    let own = [
+        total(&form.R002G11) - bought[0],
+        total(&form.R002G12) - bought[1],
+        total(&form.R002G13) - bought[2],
+        total(&form.R002G14) - bought[3],
+    ];
+
+    // The columns 10–14 of рядок 2 (графа 10 has no fine).
+    #[rustfmt::skip]
+    let columns = vec![
+        clarify_column!(form: J0303604, R002G10, R003G10, R004G10, [], R005G10, [],        ObjectPart::SumOfColumns, None),
+        clarify_column!(form: J0303604, R002G11, R003G11, R004G11, [], R005G11, [R006G11], ObjectPart::AsFiled(own[0]), dues[0]),
+        clarify_column!(form: J0303604, R002G12, R003G12, R004G12, [], R005G12, [R006G12], ObjectPart::AsFiled(own[1]), dues[1]),
+        clarify_column!(form: J0303604, R002G13, R003G13, R004G13, [], R005G13, [R006G13], ObjectPart::AsFiled(own[2]), dues[2]),
+        clarify_column!(form: J0303604, R002G14, R003G14, R004G14, [], R005G14, [R006G14], ObjectPart::AsFiled(own[3]), dues[3]),
+    ];
+    let years = ClarifyYears {
+        previous: Some(&mut form.R003G2),
+        increase: Some(&mut form.R004G2),
+        increase_other: None,
+        decrease: Some(&mut form.R005G2),
+    };
+    let fine = SelfCorrectionFine::of(ctx, req.state, req.today)?;
+    clarify(columns, years, previous, &fine, year.get())?;
+
+    let overdue: Amount = bought
+        .into_iter()
+        .zip(dues)
+        .filter(|(_, due)| fine.falls_on(*due))
+        .map(|(sum, _)| sum)
+        .sum();
+    Ok(cautious_notice(fine.amount_of(overdue)))
+}
+
+/// The tax by quarters of the cars bought during `year` and absent from the return being clarified
+/// (by the VIN of графа 2): the change of the objects, not an error of that return.
+fn bought_after(previous: &PreviousForm, cars: &[CarYear], year: i32) -> [Amount; 4] {
+    let declared = previous.column(J0303604::T1RXXXXG2S.name());
+    let mut out = [Amount::ZERO; 4];
+    for car_year in cars.iter().filter(|c| {
+        c.car.registered_on.year() == year && !declared.iter().any(|(_, vin)| *vin == c.car.vin)
+    }) {
+        for (sum, quarter) in out.iter_mut().zip(car_year.quarters) {
+            *sum += quarter;
+        }
+    }
+    out
+}
+
+/// What the cautious reading would fine for the cars bought during the year (`fine`, 3 %).
+fn cautious_notice(fine: Amount) -> Option<Notice> {
+    fine.is_positive().then(|| {
+        Notice::new(
+            LocaltaxNotice::BoughtCarNotFined,
+            format!(
+                "У рядку 6 немає штрафу за автомобіль, придбаний протягом року: подана річна декларація обчислена станом на 1 січня і зобов'язання не занижувала (п. 50.1, пп. 267.6.4 ПКУ). За позицією ДПС (ЗІР 110.01 № 41437) штраф можуть рахувати і з його податку за квартали, строк сплати яких минув, — {} грн. Окремо можливий штраф за несвоєчасну сплату авансових внесків (п. 124.1 ПКУ)",
+                module_sdk_ledger::format::amount(fine)
+            ),
+        )
+    })
 }

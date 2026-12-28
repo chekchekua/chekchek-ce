@@ -6,8 +6,8 @@
 //! on the debit, the lessor the other way round.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::Valued;
+use module_sdk_ledger::kernel::Valued;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::book_value::Carried;
 use crate::model::contract::FinContract;
@@ -81,6 +81,15 @@ pub fn position(
     })
 }
 
+/// The filter of the entries of contract `c` on `account`.
+pub fn sub_filter(c: &FinContract, chart: &Chart, account: &str) -> [Option<String>; 3] {
+    let mut filter: [Option<String>; 3] = Default::default();
+    for (slot, sub) in filter.iter_mut().zip(c.subs(chart, account)) {
+        *slot = Some(sub).filter(|s| !s.is_empty());
+    }
+    filter
+}
+
 /// The parts that paid the contract's advance up to the end of `date`, newest first: the payments
 /// (and an opening balance) on the advance side (the lessee's debit, the lessor's credit), in the
 /// contract currency with their hryvnias. Exchange differences (no amount in the currency) and red
@@ -93,13 +102,7 @@ pub fn advance_layers(
 ) -> Result<Vec<Valued>> {
     let chart = ctx.chart()?;
     let account = c.account();
-    let subs = c.subs(&chart, &account);
-    let mut sub_filter: [Option<String>; 3] = Default::default();
-    for (i, s) in subs.iter().enumerate().take(3) {
-        if !s.is_empty() {
-            sub_filter[i] = Some(s.clone());
-        }
-    }
+    let sub_filter = sub_filter(c, &chart, &account);
     let q = EntryQuery {
         org: Some(c.org),
         to: Some(date),

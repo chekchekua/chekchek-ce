@@ -1,5 +1,5 @@
 //! Settlements under a contract whose debt and advance are not netted as the register says: the
-//! core rule `engine.settlements_debt_advance_split` (`engine::settlements::invariants`,
+//! core rule `engine.settlements_debt_advance_split` (`module_sdk_ledger::settlements::invariants`,
 //! `Cl·Warn`), which the step calls through the registry (one check, one rule). What remains after
 //! `engine::settlements::split`, which keeps documents consistent, comes from a debt and an advance
 //! left under one contract by the opening balances or a manual operation, or from settlement
@@ -14,9 +14,11 @@
 //! (Закон № 996-XIV ст. 9 ч. 3 абз. 2) reports it, and the step «Контрольні перевірки» calls it
 //! through the registry.
 
-use engine::prelude::*;
-use engine::settlements::invariants::{SETTLEMENTS_DEBT_ADVANCE_SPLIT, SETTLEMENTS_PARTY_ACCOUNT};
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::invariants::{
+    SETTLEMENTS_DEBT_ADVANCE_SPLIT, SETTLEMENTS_PARTY_ACCOUNT,
+};
+use module_sdk_ledger::{Gate, RuleScope};
 
 /// The findings of `engine.settlements_debt_advance_split` and `engine.settlements_party_account`
 /// for the month, as diagnostics of the step. They are warnings: НП(С)БО 1 розд. IV п. 3 (a debt

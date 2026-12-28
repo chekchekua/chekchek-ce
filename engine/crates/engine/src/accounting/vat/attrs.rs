@@ -122,6 +122,11 @@ pub struct VatEventAttrs {
     /// A decrease of the price (commission).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_decrease: Option<bool>,
+    /// The supply of a committent to its commission agent (пп. 14.1.191 «е» ПКУ): the credit is
+    /// booked by its tax invoice alone, and the debit of 644 comes with the sales of the goods, not
+    /// with the receipt, so the control of 644 does not wait for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_commission: Option<bool>,
     /// A return of goods paid in advance: the credit goes to the advance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_as_advance: Option<bool>,

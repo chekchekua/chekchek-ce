@@ -167,28 +167,32 @@ extension _CatalogItemView on _CatalogItemFormState {
     return whole.isReadOnly ? whole.hint ?? '' : null;
   }
 
-  /// The types in the card's «Аналітика» block (those of organization [org]
-  /// today, [analyticsFieldsProvider]) and the names of its values: the ones
-  /// chosen in the form, and the others read once by id. A catalog without a
-  /// block reads nothing.
+  /// The types in the card's «Аналітика» and cost address blocks (those of
+  /// organization [org] today, [analyticsFieldsProvider]) and the names of the
+  /// values: the ones chosen in the form, and the others read once by id. A
+  /// catalog without a block reads nothing. Until the types load, a cost address
+  /// shows the analytics of its account.
   (AnalyticsBlocks, Map<String, String>) _cardBlocks(
     CatalogItem item,
     String? org,
   ) {
-    if (org == null || !AnalyticsBlocks.anyIn(meta.fields)) {
+    if (!AnalyticsBlocks.anyIn(meta.fields)) {
       return (AnalyticsBlocks.none, const {});
     }
-    final fields = ref
-        .watch(
-          analyticsFieldsProvider((
-            org: org,
-            date: Fmt.iso(DateTime.now()),
-            docType: null,
-          )),
-        )
-        .value;
-    if (fields == null) return (AnalyticsBlocks.none, const {});
-    final blocks = AnalyticsBlocks(fields);
+    final fields = org == null
+        ? null
+        : ref
+              .watch(
+                analyticsFieldsProvider((
+                  org: org,
+                  date: Fmt.iso(DateTime.now()),
+                  docType: null,
+                )),
+              )
+              .value;
+    final blocks = fields == null
+        ? AnalyticsBlocks.none
+        : AnalyticsBlocks(fields);
     final names = {..._blockNames};
     for (final u in blocks.unnamed(item.data, meta.fields)) {
       if (names.containsKey(u.id)) continue;
@@ -207,6 +211,7 @@ extension _CatalogItemView on _CatalogItemFormState {
     List<PlaceButton> refusal = const [],
   }) {
     ref.watch(activeOrgIdProvider);
+    _takeCell();
     final org = _orgOf(item);
     final readOnlyReason = _readOnlyReason(item);
     final readOnly = readOnlyReason != null;
@@ -214,6 +219,11 @@ extension _CatalogItemView on _CatalogItemFormState {
     // The quick form showing everything after «Усі реквізити».
     final compact = quick && !_allFields;
     final (blocks, names) = _cardBlocks(item, org);
+    _blocks = blocks;
+    // Loaded with the card ([loadChart]): the watch only follows a change of
+    // the chart.
+    if (meta.fields.any((f) => f.readsChart)) ref.watch(accountsProvider);
+    final accounts = _accounts;
     Widget form = FormBuilder(
       key: _form,
       onAllFieldsChanged: _onAllFields,
@@ -223,12 +233,19 @@ extension _CatalogItemView on _CatalogItemFormState {
         if (!item.internalCode) _codeField(item),
         if (nameComputed) _computedName else _nameField,
         // The «Аналітика» block holds the fields of the types the organization
-        // keeps.
-        if (!item.isGroup) ...blocks.expand(meta.fields, values: item.data),
+        // keeps; a cost address, its account and the analytics on it.
+        if (!item.isGroup)
+          ...blocks.expand(
+            meta.fields,
+            values: item.data,
+            accounts: accounts,
+            kinds: ref.read(subcontoKindsProvider).value ?? const {},
+          ),
       ],
       values: blocks.flatten(
         {...item.data, 'code': item.code, 'name': item.name},
         meta.fields,
+        accounts: accounts,
         names: (id) => names[id],
       ),
       onChanged: _onField,
@@ -239,7 +256,11 @@ extension _CatalogItemView on _CatalogItemFormState {
       errors: _errors,
       quick: quick,
       quickFields: meta.quick,
-      prefilled: _prefilled,
+      // A field a module filled is seen in the quick card too.
+      prefilled: _assistedPaths.isEmpty
+          ? _prefilled
+          : {..._prefilled, ..._assistedPaths},
+      marked: _assistedPaths,
       org: org,
       choice: (f) =>
           _choiceFor(AnalyticsBlocks.fieldOfChoice(meta.fields, f.name)),
@@ -247,11 +268,12 @@ extension _CatalogItemView on _CatalogItemFormState {
       // address is a new page), otherwise to the first field to fill (a name
       // the server keeps read-only, taken from the chosen individual, is not a
       // stop either).
-      autofocus:
-          widget.focus?.field ??
-          (nameComputed || item.fieldStates.stateOf('name').isReadOnly
-              ? _firstEditable(item, quick)
-              : 'name'),
+      autofocus: widget.focus?.table != null
+          ? null
+          : widget.focus?.field ??
+                (nameComputed || item.fieldStates.stateOf('name').isReadOnly
+                    ? _firstEditable(item, quick)
+                    : 'name'),
     );
     // «Група» of a hierarchical catalog is chosen among the groups, not by
     // a field of the model.
@@ -280,95 +302,114 @@ extension _CatalogItemView on _CatalogItemFormState {
         quick: compact,
       ),
     );
-    // Steps through the last save's error locations one by one.
-    return CallbackShortcuts(
-      bindings: {
-        FormErrorNote.nextKey: () => _stepError(forward: true),
-        FormErrorNote.previousKey: () => _stepError(forward: false),
-      },
-      child: Column(
-        // [fit]: a card as high as its fields (no table part to fill it).
-        mainAxisSize: fit ? MainAxisSize.min : MainAxisSize.max,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // The strips over the fields come and go smoothly.
-          DsBannerStack(
-            children: [
-              // The whole card is read-only: the reason once, over the fields
-              // (as the strip of a document of a closed period).
-              if (readOnlyReason != null && readOnlyReason.isNotEmpty)
-                NoticeBanner(
-                  key: const Key('catalog-read-only-note'),
-                  tone: StatusTone.info,
-                  icon: Icons.lock_outline,
-                  strip: true,
-                  text: readOnlyReason,
-                ),
-              // Who else has the item open.
-              ObjectPresence(
-                object: item.id == null ? null : catalogPresence(item.id!),
-                editing: dirty,
-              ),
-              // Says what of the initial body the card did not take, so it is
-              // not lost: the same strip as over a document form.
-              if (_notAccepted.isNotEmpty)
-                NoticeBanner(
-                  key: const Key('prepared-not-accepted'),
-                  tone: StatusTone.warning,
-                  strip: true,
-                  text: 'Не все з підготовленого вмісту прийнято',
-                  details: _notAccepted,
-                  onClose: _closeNotAccepted,
-                ),
-              if (_saveError case final error?)
-                KeyedSubtree(
-                  key: _errorNoteKey,
-                  child: FormErrorNote(
-                    error: error,
-                    errors: _errors,
-                    // The card lists every message, including those under the
-                    // fields, because a cell shows its message only on hover.
-                    unshown: _errors.all,
-                    stops: _errorStops,
-                    onNext: () => _stepError(forward: true),
-                    onClose: _closeBanner,
-                    focusNode: _errorNoteFocus,
-                    pulse: _errorNotePulse,
-                    // Shows what the modules put next to the error.
-                    actions: refusal.isEmpty
-                        ? null
-                        : PlaceActions(actions: refusal),
+    // Steps through the last save's error locations one by one; Ctrl+Z restores
+    // the card as it was before a module's change.
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: (_, event) =>
+          undoAssistedOnKey(event, _canUndoAssisted ? _undoAssisted : null),
+      child: CallbackShortcuts(
+        bindings: {
+          FormErrorNote.nextKey: () => _stepError(forward: true),
+          FormErrorNote.previousKey: () => _stepError(forward: false),
+        },
+        child: Column(
+          // [fit]: a card as high as its fields (no table part to fill it).
+          mainAxisSize: fit ? MainAxisSize.min : MainAxisSize.max,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // The strips over the fields come and go smoothly.
+            DsBannerStack(
+              children: [
+                // The whole card is read-only: the reason once, over the fields
+                // (as the strip of a document of a closed period).
+                if (readOnlyReason != null && readOnlyReason.isNotEmpty)
+                  NoticeBanner(
+                    key: const Key('catalog-read-only-note'),
+                    tone: StatusTone.info,
+                    icon: Icons.lock_outline,
+                    strip: true,
+                    text: readOnlyReason,
                   ),
+                // Who else has the item open.
+                ObjectPresence(
+                  object: item.id == null ? null : catalogPresence(item.id!),
+                  editing: dirty,
                 ),
-              // Warnings that name no field of the card (a row of a table part,
-              // the whole item): over the fields, as in a document.
-              if (_otherWarnings(item) case final other when other.isNotEmpty)
-                ServerNotices(
-                  other,
-                  key: const Key('catalog-warnings'),
-                  strip: true,
-                ),
-            ],
-          ),
-          // An action at work; not one that waits for the dialog it opened.
-          ValueListenableBuilder<int>(
-            valueListenable: DialogHost.openCount,
-            builder: (context, _, _) {
-              final host = ActionHost.of(context);
-              return BusyBar(busy: host.busy && !host.waitsForDialog);
-            },
-          ),
-          // The kinds of objects the reference fields name that the user cannot
-          // open or create (`refAccess`).
-          if (fit)
-            Flexible(
-              child: RefAccessScope(access: item.refAccess, child: fields),
-            )
-          else
-            Expanded(
-              child: RefAccessScope(access: item.refAccess, child: fields),
+                // The values a module put into the card: how many, and the way to
+                // undo them while they are the last edit.
+                if (_assistedUndo case final undo? when _canUndoAssisted)
+                  AssistedNote(
+                    text: assistedText(
+                      undo.by,
+                      undo.count,
+                      removed: undo.removed,
+                    ),
+                    onUndo: _undoAssisted,
+                  ),
+                // Says what of the initial body the card did not take, so it is
+                // not lost: the same strip as over a document form.
+                if (_notAccepted.isNotEmpty)
+                  NoticeBanner(
+                    key: const Key('prepared-not-accepted'),
+                    tone: StatusTone.warning,
+                    strip: true,
+                    text: 'Не все з підготовленого вмісту прийнято',
+                    details: _notAccepted,
+                    onClose: _closeNotAccepted,
+                  ),
+                if (_saveError case final error?)
+                  KeyedSubtree(
+                    key: _errorNoteKey,
+                    child: FormErrorNote(
+                      error: error,
+                      errors: _errors,
+                      // The card lists every message, including those under the
+                      // fields, because a cell shows its message only on hover.
+                      unshown: _errors.all,
+                      stops: _errorStops,
+                      onNext: () => _stepError(forward: true),
+                      onClose: _closeBanner,
+                      focusNode: _errorNoteFocus,
+                      pulse: _errorNotePulse,
+                      // Shows what the modules put next to the error.
+                      actions: refusal.isEmpty
+                          ? null
+                          : PlaceActions(actions: refusal),
+                    ),
+                  ),
+                // Warnings that name no field of the card (a row of a table part,
+                // the whole item) and long ones: over the fields, as in a
+                // document.
+                if (_otherWarnings(item) case final other when other.isNotEmpty)
+                  FoldedNotices(
+                    other,
+                    noticesKey: 'catalog-warnings',
+                    strip: true,
+                  ),
+              ],
             ),
-        ],
+            // An action at work; not one that waits for the dialog it opened.
+            ValueListenableBuilder<int>(
+              valueListenable: DialogHost.openCount,
+              builder: (context, _, _) {
+                final host = ActionHost.of(context);
+                return BusyBar(busy: host.busy && !host.waitsForDialog);
+              },
+            ),
+            // The kinds of objects the reference fields name that the user cannot
+            // open or create (`refAccess`).
+            if (fit)
+              Flexible(
+                child: RefAccessScope(access: item.refAccess, child: fields),
+              )
+            else
+              Expanded(
+                child: RefAccessScope(access: item.refAccess, child: fields),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -388,17 +429,27 @@ extension _CatalogItemView on _CatalogItemFormState {
   Map<String, String> _fieldWarnings(CatalogItem item) {
     final out = <String, String>{};
     for (final w in item.warnings) {
-      final f = _warningField(item, w.field);
+      final f = _fieldOfNote(item, w);
       if (f == null) continue;
       out[f] = out[f] == null ? w.line : '${out[f]}\n${w.line}';
     }
     return out;
   }
 
-  /// The warnings that name no field of the card.
+  /// The longest warning shown under its field. A longer one would stand there
+  /// as a narrow column of tens of lines and push the next fields off the
+  /// screen, so it is shown over the fields in the whole width.
+  static const _fieldNoteLength = 240;
+
+  /// The field under which the warning is shown; `null` if it is shown over
+  /// the fields.
+  String? _fieldOfNote(CatalogItem item, ServerNotice w) =>
+      w.line.length > _fieldNoteLength ? null : _warningField(item, w.field);
+
+  /// The warnings that name no field of the card, and the long ones.
   List<ServerNotice> _otherWarnings(CatalogItem item) => [
     for (final w in item.warnings)
-      if (_warningField(item, w.field) == null) w,
+      if (_fieldOfNote(item, w) == null) w,
   ];
 
   /// «Група»: a read-only card shows it without the buttons that move it.
@@ -408,6 +459,10 @@ extension _CatalogItemView on _CatalogItemFormState {
         text: item.parent == null
             ? '— (верхній рівень)'
             : (_parentRepr ?? item.parent!),
+        onChoose: readOnly ? null : () => unawaited(_pickParent()),
+        onClear: readOnly || item.parent == null
+            ? null
+            : () => _setParent(null, null),
         actions: [
           if (item.parent != null && !readOnly)
             DsFieldButton(
@@ -442,32 +497,45 @@ extension _CatalogItemView on _CatalogItemFormState {
     if (tables.isEmpty) return FormBody(fields: fields);
     final shown = _tablesKey.currentState?.selectedTable;
     final table = tables.where((t) => t.name == shown).followedBy(tables).first;
+    final folded = _tablesFolded(item, tables);
     final grows =
         FormBody.flowsIn(context) &&
-        _layoutChoice(table.name).resolve(MediaQuery.sizeOf(context).width) ==
-            GridLayout.cards;
-    return FormBody(
-      fields: fields,
-      restMinHeight: DsForm.tableMinHeight,
-      // The main table keeps its rows in sight under fields taller than the
-      // pane, as the table parts of a document.
-      restInSight: _tablesInSight(item, tables),
-      restGrows: grows,
-      rest: CatalogTablesPanel(
-        key: _tablesKey,
-        tables: tables,
-        source: _tableSource,
-        org: _orgOf(item),
-        layoutChoiceOf: _layoutChoice,
-        grows: grows,
-        onShown: (_) => _onLayoutChosen(),
-        // A two-line header keeps the eight rows in view too.
-        onHeaderHeight: (h) {
-          if (mounted &&
-              h != (_gridHeader ?? GridStyle.headerHeightOf(context, 1))) {
-            setState(() => _gridHeader = h);
-          }
-        },
+        (folded ||
+            _layoutChoice(table.name)
+                    .resolve(MediaQuery.sizeOf(context).width) ==
+                GridLayout.cards);
+    // Ins in a field of the card adds a row to the table part shown, as Ins in
+    // the table area does.
+    return TableAreaKeys(
+      onInsert: () => _tablesKey.currentState?.insertRow() ?? false,
+      child: FormBody(
+        fields: fields,
+        restMinHeight: folded
+            ? CatalogTablesPanel.foldedHeight
+            : DsForm.tableMinHeight,
+        // The main table keeps its rows in sight under fields taller than the
+        // pane, as the table parts of a document.
+        restInSight: _tablesInSight(item, tables),
+        restGrows: grows,
+        rest: CatalogTablesPanel(
+          key: _tablesKey,
+          tables: tables,
+          source: _tableSource,
+          marked: _assistedPaths,
+          org: _orgOf(item),
+          layoutChoiceOf: _layoutChoice,
+          grows: grows,
+          folded: folded,
+          onUnfold: _openTables,
+          onShown: (_) => _onLayoutChosen(),
+          // A two-line header keeps the eight rows in view too.
+          onHeaderHeight: (h) {
+            if (mounted &&
+                h != (_gridHeader ?? GridStyle.headerHeightOf(context, 1))) {
+              setState(() => _gridHeader = h);
+            }
+          },
+        ),
       ),
     );
   }
@@ -475,6 +543,7 @@ extension _CatalogItemView on _CatalogItemFormState {
   /// The height the table parts of [item] keep in sight
   /// ([DsForm.tableInSightFor] of their most rows).
   double _tablesInSight(CatalogItem item, List<TableMeta> tables) {
+    if (_tablesFolded(item, tables)) return CatalogTablesPanel.foldedHeight;
     var most = 0;
     for (final t in tables) {
       final n = catalogTableRows(item.data, t.name).length;
@@ -491,29 +560,39 @@ extension _CatalogItemView on _CatalogItemFormState {
 
   /// The right panel of a saved element: an extension's
   /// [CatalogExtension.side], otherwise the extensions' tabs followed, for an
-  /// item that is analytics, by «Проводки»; a single tab is shown without the
-  /// tab strip. `null` if there is nothing to show.
-  Widget? _sidePanel(CatalogFormContext ctx, String id) {
+  /// item that is analytics, by «Проводки» (a tab with
+  /// [CatalogSideTab.afterEntries] stands after them); [files] is the last tab,
+  /// as in the panel of a document, so each gets the whole height of the panel.
+  /// A single tab is shown without the tab strip. `null` if there is nothing to
+  /// show.
+  Widget? _sidePanel(CatalogFormContext ctx, String id, Widget? files) {
     final ext = _extension;
-    if (ext.hasSide) return ext.side(ctx);
+    final added = ext.hasSide ? const <CatalogSideTab>[] : ext.tabs(ctx);
     final tabs = [
-      ...ext.tabs(ctx),
-      if (objectEntriesShown(
-        meta,
-        ref.watch(reportsMetaProvider).value,
-        runnable: menuReportsRunnable(ref),
-      ))
-        CatalogSideTab(
-          'Проводки',
-          key: const Key('catalog-tab-entries'),
-          ObjectEntriesPanel(
-            key: ValueKey('entries:$id'),
-            type: meta.code,
-            item: id,
-            subtype: ctx.item.subtype,
-            org: ctx.org,
+      if (ext.side(ctx) case final own?)
+        CatalogSideTab(meta.label, own)
+      else if (!ext.hasSide) ...[
+        ...added.where((t) => !t.afterEntries),
+        if (objectEntriesShown(
+          meta,
+          ref.watch(reportsMetaProvider).value,
+          runnable: menuReportsRunnable(ref),
+        ))
+          CatalogSideTab(
+            'Проводки',
+            key: const Key('catalog-tab-entries'),
+            ObjectEntriesPanel(
+              key: ValueKey('entries:$id'),
+              type: meta.code,
+              item: id,
+              subtype: ctx.item.subtype,
+              org: ctx.org,
+            ),
           ),
-        ),
+        ...added.where((t) => t.afterEntries),
+      ],
+      if (files != null)
+        CatalogSideTab('Файли', key: const Key('catalog-tab-files'), files),
     ];
     return switch (tabs) {
       [] => null,
@@ -544,7 +623,6 @@ extension _CatalogItemView on _CatalogItemFormState {
     final ctx = _contextOf(item);
     fields = ext.wrap(ctx, fields);
     final id = item.id;
-    final own = id == null ? null : _sidePanel(ctx, id);
     final files = meta.attachments == null
         ? null
         : AttachmentsPanel(
@@ -553,20 +631,20 @@ extension _CatalogItemView on _CatalogItemFormState {
             readOnly: _readOnlyReason(item) != null,
             ensureOwner: () async => await _save() ? _item?.id : null,
           );
-    final side = switch ((own, files)) {
-      (final o?, final f?) => Column(
+    final side = id == null ? files : _sidePanel(ctx, id, files);
+    if (side == null) return fields;
+    if (id != null && files == null && ext.sideTitleOnly(ctx)) {
+      return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(child: o),
+          Expanded(
+            child: Material(type: MaterialType.transparency, child: fields),
+          ),
           const Divider(height: 1),
-          Expanded(child: f),
+          side,
         ],
-      ),
-      (final o?, null) => o,
-      (null, final f?) => f,
-      (null, null) => null,
-    };
-    if (side == null) return fields;
+      );
+    }
     final tables = catalogTablesShown(meta, item.data, item.fieldStates);
     return SplitPane(
       id: 'catalogCard.${meta.code}',
@@ -578,8 +656,11 @@ extension _CatalogItemView on _CatalogItemFormState {
           : FormBody.fieldsInSight + _tablesInSight(item, tables),
       // On a short window or a phone the panel keeps its tabs, controls and
       // three rows of its table in view; a panel with a title and a few rows
-      // asks for less and leaves the space to the fields.
-      minSecond: (own != null ? ext.sideMin : null) ?? DsForm.panelInSight,
+      // asks for less and leaves the space to the fields, as do the files of a
+      // new element.
+      minSecond: id == null
+          ? DsForm.statusPanelInSight
+          : ext.sideMin ?? DsForm.panelInSight,
       // The pane paints its own background, and the checkboxes' ink needs a
       // Material above them and below that background.
       first: Material(type: MaterialType.transparency, child: fields),

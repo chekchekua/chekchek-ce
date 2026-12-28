@@ -9,11 +9,13 @@
 //! A row names a cost object (the service or project of the subconto «Номенклатура» of 23, or
 //! nothing for the pool «без об'єкта») and the amount that stays on 23. The step
 //! `closing.services_cost` of the document's month reads it through the port
-//! `engine::ports::WipCount`: the counted amount takes priority over the step's calculation, even
-//! when it is 0,00; in a month with revenue the rest of the object goes to 903. A row may instead
-//! write off the whole work in progress of the object, regardless of revenue: the contract is
-//! completed and its revenue was recognized earlier (НП(С)БО 16 п. 7), or recovery of the costs is
-//! not probable (НП(С)БО 15 п. 14).
+//! `module_sdk_ledger::ports::WipCount`: the counted amount takes priority over the step's
+//! calculation, even when it is 0,00, and the rest of the object goes to 903, in a month without
+//! revenue too (Положення № 879, розд. IV п. 3: the results belong to the period in which the count
+//! is finished). A
+//! row may instead write off the whole work in progress of the object, regardless of revenue: the
+//! contract is completed and its revenue was recognized earlier (НП(С)БО 16 п. 7), or recovery of
+//! the costs is not probable (НП(С)БО 15 п. 14).
 //!
 //! The document posts no entries: the closing step moves the costs.
 
@@ -24,23 +26,26 @@ pub mod print {
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::accounting::analytics::object::AnalyticObject;
-use engine::core_catalogs::{ItemData, ItemKind};
-use engine::kinds::Item;
-use engine::ports::{CostObjectKey, CountedWip, WipCount, WipWriteOff, counted_object_key};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::object::AnalyticObject;
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::ports::{
+    CostObjectKey, CountedWip, WipCount, WipWriteOff, counted_object_key,
+};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyItemRef;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, Kind, Ref, TypedRow,
 };
 
-use crate::model::MODULE;
+use super::common::form_rows;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Інвентаризація незавершених послуг».
     pub ServiceWipCount = "closing.service_wip_count"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ServiceWipCount => header = ServiceWipHeader, tables = ServiceWipTables, totals = ServiceWipTotals
 );
 
@@ -92,7 +97,7 @@ pub struct ServiceWipHeader {
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct ServiceWipRow {
     /// The row's cost object. The row key is taken from it first, then from the item
-    /// ([`engine::ports::counted_object_key`]).
+    /// ([`module_sdk_ledger::ports::counted_object_key`]).
     #[field(
         label = "Об'єкт витрат",
         hint = "Проєкт, замовлення — об'єкт витрат аналітики. Порожньо — за продукцією чи послугою рядка"
@@ -122,13 +127,13 @@ pub struct ServiceWipRow {
 }
 
 /// The table parts of the count: the services in progress and the commission that signs it (the
-/// organization's employee records, `engine::people::CommissionMember`).
+/// organization's employee records, `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct ServiceWipTables {
     #[table(label = SERVICES_LABEL)]
     pub wip_services: Vec<ServiceWipRow>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// The totals of `recalc`.
@@ -187,7 +192,7 @@ fn costs_of(
     let (dr, cr) = r.account_turnover_by_third(
         org,
         acc::PRODUCTION.code(),
-        item.map(engine::typed::AnyItemRef::from),
+        item.map(AnyItemRef::from),
         None,
         MomentBound::end_of_day(date),
     )?;
@@ -210,11 +215,9 @@ impl DocumentType for ServiceWipCount {
     /// Fills the costs on 23 of every row at the end of the count day, and the totals of the rows.
     /// The read is bounded by the object of the row ([`costs_of`]), so the costs are live in the
     /// form.
-    fn fill(&self, r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let table = ServiceWipTables::F.wip_services;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let rows = doc.table_draft(table).value;
+        let rows = form_rows(doc, table);
         let (org, date) = (doc.org, doc.date);
         let (mut balance, mut total) = (Amount::ZERO, Amount::ZERO);
         for (row, d) in doc.rows_mut(table.name()).iter_mut().zip(&rows) {
@@ -246,7 +249,7 @@ impl DocInvariants for ServiceWipCount {
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             ServiceWipTables::F.commission,
             &doc.tables.commission,
             // The document has no materially responsible person.
@@ -307,8 +310,8 @@ impl DocInvariants for ServiceWipCount {
                     f.wip_amount,
                     format!(
                         "незавершене виробництво {} більше за витрати об'єкта на рахунку 23 {} на дату інвентаризації (НП(С)БО 9 п. 6)",
-                        kernel::format_amount_ua(amount),
-                        kernel::format_amount_ua(balance)
+                        module_sdk_ledger::kernel::format_amount_ua(amount),
+                        module_sdk_ledger::kernel::format_amount_ua(balance)
                     ),
                 ));
             }
@@ -317,8 +320,8 @@ impl DocInvariants for ServiceWipCount {
     }
 }
 
-/// The closing module's source of counts (`engine::ports::WipCount`): for each object, the latest
-/// posted count of the period that names it.
+/// The closing module's source of counts (`module_sdk_ledger::ports::WipCount`): for each object,
+/// the latest posted count of the period that names it.
 pub struct ServiceWipCounts;
 
 impl WipCount for ServiceWipCounts {
@@ -346,6 +349,7 @@ impl WipCount for ServiceWipCounts {
                 let key = key_of((row.cost_object, row.item));
                 out.entry(key.clone()).or_insert(CountedWip {
                     key,
+                    date: doc.date,
                     amount: row.wip_amount,
                     write_off: row.wip_write_off.map(ServiceWipWriteOff::port),
                 });
@@ -359,7 +363,6 @@ impl WipCount for ServiceWipCounts {
 /// source of the port `WipCount`.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ServiceWipCount)
-        .place(MODULE, 35)
         .print(print::service_wip_list::ServiceWipList)
         .typed::<ServiceWipCount>()
         .invariants();

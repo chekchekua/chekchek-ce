@@ -10,18 +10,74 @@ use chrono::NaiveDate;
 use engine::error::Error;
 use engine::platform::extension_module::{HostRead, HostWrite};
 use module_sdk::SdkError;
-use module_sdk::decl::{FieldKind, RegisterDecl};
+use module_sdk::decl::{FieldDecl, FieldKind, RegisterDecl};
 use module_sdk::error::{FieldError, SdkErrorKind};
 use module_sdk::host::{CommandCall, Host, ReadCall, ReadHost, RegisterRead, RegisterWrite};
 use serde_json::{Map, Value, json};
 
 use crate::errors::Origins;
+use crate::translate::Input;
 
-/// What the host knows about the module: its code, registers and catalogs.
+/// What the host knows about the module: its code, name, registers and catalogs.
 pub struct Owned {
     pub module: String,
-    pub registers: Vec<RegisterDecl>,
+    pub label: String,
+    pub registers: Vec<Arc<OwnRegister>>,
     pub catalogs: Vec<String>,
+}
+
+/// A register of the module: its declaration and the checks of the values of a record.
+pub struct OwnRegister {
+    decl: RegisterDecl,
+    /// The dimensions of a record: every one of them is required.
+    dimensions: Input,
+    resources: Input,
+}
+
+impl OwnRegister {
+    pub fn of(decl: RegisterDecl) -> Arc<Self> {
+        Arc::new(OwnRegister {
+            dimensions: Input::of(&required(&decl.dimensions)),
+            resources: Input::of(&decl.resources),
+            decl,
+        })
+    }
+}
+
+/// The fields, every one of them required.
+fn required<'f>(fields: impl IntoIterator<Item = &'f FieldDecl>) -> Vec<FieldDecl> {
+    fields
+        .into_iter()
+        .cloned()
+        .map(|f| FieldDecl {
+            required: true,
+            ..f
+        })
+        .collect()
+}
+
+/// The group of values of a record that an error names in its path.
+#[derive(Clone, Copy)]
+enum Group {
+    Dimensions,
+    Resources,
+}
+
+impl Group {
+    const fn path(self) -> &'static str {
+        match self {
+            Group::Dimensions => "dimensions",
+            Group::Resources => "resources",
+        }
+    }
+
+    /// The word of a message about a key the register does not have.
+    const fn absent(self) -> &'static str {
+        match self {
+            Group::Dimensions => "виміру",
+            Group::Resources => "ресурсу",
+        }
+    }
 }
 
 /// The date of every record in a register without periods (`periodic: false`): one record per set
@@ -81,11 +137,11 @@ impl<'x, 'c, 'a> Bridge<'x, 'c, 'a> {
     }
 
     /// The declaration of a register of this module; any other register is rejected.
-    fn register(&self, code: &str) -> Result<RegisterDecl, SdkError> {
+    fn register(&self, code: &str) -> Result<Arc<OwnRegister>, SdkError> {
         self.owned
             .registers
             .iter()
-            .find(|r| r.code.as_str() == code)
+            .find(|r| r.decl.code.as_str() == code)
             .cloned()
             .ok_or_else(|| {
                 SdkError::new(
@@ -98,48 +154,96 @@ impl<'x, 'c, 'a> Bridge<'x, 'c, 'a> {
             })
     }
 
-    fn register_read(&mut self, q: RegisterRead) -> Result<Value, SdkError> {
-        let decl = self.register(q.register.as_str())?;
-        let records = self
-            .reader()
-            .info_history(q.register.as_str(), None, &[])
-            .map_err(|e| self.origins.refused(e))?;
-        let mut unknown: Vec<FieldError> = Vec::new();
-        for key in q.dimensions.keys() {
-            if !decl.dimensions.iter().any(|d| d.code.as_str() == key) {
-                unknown.push(FieldError {
-                    path: format!("dimensions.{key}"),
-                    message: format!("регістр «{}» не має виміру «{key}»", decl.code),
+    /// The values of a record or of a reading, cleaned by the rules of their fields. The errors
+    /// (a key that is no field, a value that does not fit its kind) go to `errors`.
+    fn values(
+        &mut self,
+        register: &OwnRegister,
+        group: Group,
+        (fields, input): (&[FieldDecl], &Input),
+        given: Map<String, Value>,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<Map<String, Value>, SdkError> {
+        for key in given.keys() {
+            if !fields.iter().any(|f| f.code.as_str() == key) {
+                errors.push(FieldError {
+                    path: format!("{}.{key}", group.path()),
+                    message: format!(
+                        "регістр «{}» не має {} «{key}»",
+                        register.decl.label,
+                        group.absent()
+                    ),
                 });
             }
         }
-        if !unknown.is_empty() {
-            return Err(SdkError::invalid(unknown));
+
+        match input.check(self.reader(), Value::Object(given)) {
+            Ok(Value::Object(clean)) => Ok(clean),
+            Ok(_) => Ok(Map::new()),
+            Err(Error::Validation { messages }) => {
+                errors.extend(messages.into_iter().map(|m| FieldError {
+                    path: format!("{}.{}", group.path(), m.field),
+                    message: m.message,
+                }));
+                Ok(Map::new())
+            }
+            Err(e) => Err(self.origins.refused(e)),
         }
+    }
+
+    fn register_read(&mut self, q: RegisterRead) -> Result<Value, SdkError> {
+        let register = self.register(q.register.as_str())?;
+        let decl = &register.decl;
+
+        // A dimension the reading names needs a value, like one of a record.
+        let named = decl
+            .dimensions
+            .iter()
+            .filter(|d| q.dimensions.contains_key(d.code.as_str()));
+        let named = Input::of(&required(named));
+
+        let mut errors: Vec<FieldError> = Vec::new();
+        let asked = self.values(
+            &register,
+            Group::Dimensions,
+            (&decl.dimensions, &named),
+            q.dimensions,
+            &mut errors,
+        )?;
+        if !errors.is_empty() {
+            return Err(SdkError::invalid(errors));
+        }
+
+        // Only the records with the dimensions asked for; an empty place names no value.
+        let asked: Vec<String> = decl
+            .dimensions
+            .iter()
+            .map(|d| {
+                let value = asked.get(d.code.as_str()).and_then(stored);
+                // saturate: a dimension the reading does not name matches every record
+                value.unwrap_or_default()
+            })
+            .collect();
+        let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+        let records = self
+            .reader()
+            .info_history(decl.code.as_str(), None, &asked)
+            .map_err(|e| self.origins.refused(e))?;
+
         let mut out: Vec<(Vec<Option<String>>, NaiveDate, Value)> = Vec::new();
         for r in records {
-            let matches = decl.dimensions.iter().enumerate().all(|(i, d)| {
-                match q.dimensions.get(d.code.as_str()) {
-                    Some(v) => r.dims.get(i).and_then(|x| x.clone()) == stored(v),
-                    None => true,
-                }
-            });
-            if !matches {
-                continue;
-            }
             let dims: Vec<Option<String>> = r.dims.to_vec();
-            match q.on {
-                Some(on) if decl.periodic => {
-                    if r.period > on {
-                        continue;
-                    }
-                    // The value on a date is the last record with the same dimensions not later
-                    // than that date.
-                    out.retain(|(d, _, _)| *d != dims);
-                    out.push((dims, r.period, r.value));
+            if let Some(on) = q.on
+                && decl.periodic
+            {
+                if r.period > on {
+                    continue;
                 }
-                Some(_) | None => out.push((dims, r.period, r.value)),
+                // The value on a date is the last record with the same dimensions not later than
+                // that date.
+                out.retain(|(d, _, _)| *d != dims);
             }
+            out.push((dims, r.period, r.value));
         }
         let rows: Vec<Value> = out
             .into_iter()
@@ -160,7 +264,9 @@ impl<'x, 'c, 'a> Bridge<'x, 'c, 'a> {
     }
 
     fn register_write(&mut self, w: RegisterWrite) -> Result<Value, SdkError> {
-        let decl = self.register(w.register.as_str())?;
+        let register = self.register(w.register.as_str())?;
+        let decl = &register.decl;
+
         let mut errors: Vec<FieldError> = Vec::new();
         let period = match (decl.periodic, w.date) {
             (true, Some(d)) => d,
@@ -171,55 +277,48 @@ impl<'x, 'c, 'a> Bridge<'x, 'c, 'a> {
                 });
                 timeless()
             }
-            (false, _) => timeless(),
+            (false, None) => timeless(),
+            (false, Some(_)) => {
+                errors.push(FieldError {
+                    path: "date".to_string(),
+                    message: format!("регістр «{}» не періодичний: запис не має дати", decl.label),
+                });
+                timeless()
+            }
         };
-        let mut dims: Vec<String> = Vec::new();
-        for d in &decl.dimensions {
-            match w.dimensions.get(d.code.as_str()).and_then(stored) {
-                Some(v) => dims.push(v),
-                None => errors.push(FieldError {
-                    path: format!("dimensions.{}", d.code),
-                    message: format!("потрібне значення виміру «{}»", d.label),
-                }),
-            }
-        }
-        for key in w.dimensions.keys() {
-            if !decl.dimensions.iter().any(|d| d.code.as_str() == key) {
-                errors.push(FieldError {
-                    path: format!("dimensions.{key}"),
-                    message: format!("регістр «{}» не має виміру «{key}»", decl.label),
-                });
-            }
-        }
-        for key in w.resources.keys() {
-            if !decl.resources.iter().any(|r| r.code.as_str() == key) {
-                errors.push(FieldError {
-                    path: format!("resources.{key}"),
-                    message: format!("регістр «{}» не має ресурсу «{key}»", decl.label),
-                });
-            }
-        }
-        for r in decl.resources.iter().filter(|r| r.required) {
-            if w.resources.get(r.code.as_str()).is_none_or(Value::is_null) {
-                errors.push(FieldError {
-                    path: format!("resources.{}", r.code),
-                    message: format!("потрібне значення «{}»", r.label),
-                });
-            }
-        }
+        let dimensions = self.values(
+            &register,
+            Group::Dimensions,
+            (&decl.dimensions, &register.dimensions),
+            w.dimensions,
+            &mut errors,
+        )?;
+        let resources = self.values(
+            &register,
+            Group::Resources,
+            (&decl.resources, &register.resources),
+            w.resources,
+            &mut errors,
+        )?;
         if !errors.is_empty() {
             return Err(SdkError::invalid(errors));
         }
+
+        let dims: Vec<String> = decl
+            .dimensions
+            .iter()
+            .filter_map(|d| dimensions.get(d.code.as_str()).and_then(stored))
+            .collect();
         let Ctx::Write(h) = &mut self.ctx else {
             return Err(SdkError::internal("запис регістру поза методом-командою"));
         };
         let dims: Vec<&str> = dims.iter().map(String::as_str).collect();
         let written = h.ctx().set_info(
-            w.register.as_str(),
+            decl.code.as_str(),
             None,
             period,
             &dims,
-            Value::Object(w.resources),
+            Value::Object(resources),
             None,
         );
         self.core(written.map(|()| json!({"written": true})))
@@ -296,8 +395,10 @@ fn shown(kind: &FieldKind, text: Option<String>) -> Value {
         | FieldKind::Date
         | FieldKind::Amount
         | FieldKind::Qty
+        | FieldKind::Price
         | FieldKind::Ref { .. }
-        | FieldKind::Enum { .. } => Value::String(text),
+        | FieldKind::Enum { .. }
+        | FieldKind::Table { .. } => Value::String(text),
     }
 }
 
@@ -316,7 +417,8 @@ impl ReadHost for Bridge<'_, '_, '_> {
                 | ReadCall::CatalogList(_)
                 | ReadCall::CatalogGet(_)
                 | ReadCall::DocumentGet(_)
-                | ReadCall::Rate(_) => Err(SdkError::internal("виклик без методу ядра")),
+                | ReadCall::Rate(_)
+                | ReadCall::CostObjectHours(_) => Err(SdkError::internal("виклик без методу ядра")),
             };
         };
         let params = params_of(&call)?;

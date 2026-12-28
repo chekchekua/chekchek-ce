@@ -1,0 +1,87 @@
+{
+  "method": "webhook.set",
+  "examples": [
+    {
+      "name": "Прибрати адресу: програма нічого не надсилає",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 68 «Прибрати адресу: програма нічого не надсилає»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "wms",
+            "user": {
+              "id": "$user:Склад WMS",
+              "name": "Склад WMS",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2026-11-02T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "1.0",
+            "createdAt": "2026-11-02T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 68,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Змінити адресу сервісу",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 66 «Змінити адресу сервісу»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        },
+        {
+          "name": "url",
+          "value": "https://localhost:9/"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "wms",
+            "user": {
+              "id": "$user:Склад WMS",
+              "name": "Склад WMS",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2026-11-02T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "1.0",
+            "webhook": {
+              "url": "https://localhost:9/"
+            },
+            "createdAt": "2026-11-02T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 66,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": []
+}

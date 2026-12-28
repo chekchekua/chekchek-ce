@@ -7,7 +7,7 @@ pub mod samples_share;
 pub mod seed;
 pub mod wizard;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // п. 200¹.3 ПКУ: the opening ΣНакл of the wizard «Нове підприємство»

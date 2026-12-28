@@ -34,12 +34,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use kernel::Percent;
-use kernel::trace::{Calc, Cell, DocRef, Reason, Source, TraceTable, Unit, Val};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::trace::{Calc, Cell, DocRef, Reason, Source, TraceTable, Unit, Val};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use crate::domain::text::{fmt_amount, fmt_date};
+use crate::hr::Employee;
 use crate::payroll::calc::salary::{RowTraces, calc_of};
 use crate::payroll::calc::{ACCRUAL_DOC, AccrualRow, Env};
 use crate::payroll::documents::salary_payment::{
@@ -133,11 +134,11 @@ fn paid_of(docs: Vec<Document>) -> Result<Paid> {
 
 /// The indexation of past months that the payroll of month `m` accrued to `employee` (rows of the
 /// indexation kind with a month of action before `m`), net of the ПДФО and the military levy at the
-/// general rates of `m`, by month of action in order (only the positive ones).
+/// rates of `m` for him, by month of action in order (only the positive ones).
 fn late_indexation(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     m: Period,
     kinds: &Kinds,
     recorded: &mut RecorderFacts,
@@ -166,7 +167,9 @@ fn late_indexation(
     if gross.values().all(|g| !g.is_positive()) {
         return Ok(Vec::new());
     }
+    let emp = Employee::load(ctx, &employee.id())?;
     let rates = Rates::of_month(ctx, org, m)?;
+    let rates = rates.of_person(ctx, &emp, m)?;
     Ok(gross
         .into_iter()
         .filter(|(_, g)| g.is_positive())
@@ -208,7 +211,7 @@ impl RecorderFacts {
     /// The posted monthly payrolls of `org` of the month `m`.
     fn payrolls_of(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         m: Period,
     ) -> Result<BTreeSet<Id>> {
@@ -228,8 +231,8 @@ impl RecorderFacts {
     /// movements (the date, the position, the row).
     fn of(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
-        employee: Ref<engine::kinds::Employee>,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        employee: Ref<module_sdk_ledger::kinds::Employee>,
         recorders: &BTreeSet<Id>,
         bound: MomentBound,
     ) -> Result<Vec<AccrualFact>> {
@@ -258,7 +261,7 @@ impl RecorderFacts {
 /// income of the month of action of the indexation. Without a version of the norm on the last day
 /// of `p`, there are none.
 pub fn late_payments(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Vec<LatePayment>> {
@@ -340,7 +343,11 @@ pub fn late_payments(
 /// The monthly CPI of the period of non-payment for the income of month `income` paid in month `p`:
 /// the months after `income` up to the month before `p` (п. 4 Порядку № 159 і додаток до нього:
 /// neither the month of the income nor the month of the payment is counted).
-pub fn period_cpi(ctx: &dyn engine::BoundedReads, income: Period, p: Period) -> Result<PeriodCpi> {
+pub fn period_cpi(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    income: Period,
+    p: Period,
+) -> Result<PeriodCpi> {
     let mut months = Vec::new();
     for m in income.next().through(p.prev()) {
         let Some(v) = CPI_MONTHLY.month(ctx, m)? else {

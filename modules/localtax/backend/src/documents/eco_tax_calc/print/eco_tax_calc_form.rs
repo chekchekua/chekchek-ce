@@ -3,10 +3,13 @@
 //! і обсяг операції з одиницями виміру, посади й підписи відповідальних осіб) and the entries of
 //! the document.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref};
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Ref};
 
 use crate::documents::eco_tax_calc::{ECO_DOC, EcoTaxHeader, EcoTaxTables, EcoTaxTotals};
 use crate::model::catalogs::{EmissionSource, EmissionSourceData};
@@ -29,8 +32,8 @@ impl PrintForm for EcoForm {
         };
         let title = "Розрахунок екологічного податку";
         let org = ctx.organization(&doc.org, doc.date)?;
-        let h = EcoTaxHeader::read_draft(&doc.header).strict()?;
-        let source = match h.source.map(|r: Ref<EmissionSource>| r.id()) {
+        let header = EcoTaxHeader::read_draft(&doc.header).strict()?;
+        let source = match header.source.map(|r: Ref<EmissionSource>| r.id()) {
             Some(id) => ctx.catalog_item(&id)?,
             None => {
                 return Err(Error::field(
@@ -40,106 +43,18 @@ impl PrintForm for EcoForm {
             }
         };
         let card = source.data_draft::<EmissionSourceData>().strict()?;
-        let mut t = Table::new(vec![
-            Col::center("№"),
-            Col::center("Код речовини"),
-            Col::text("Забруднююча речовина", 2),
-            Col::number("Обсяг викидів, т"),
-            Col::number("Ставка, грн/т"),
-            Col::number("Сума податку, грн"),
-        ])
-        .numbers();
-        let mut notes = Vec::new();
-        let lines = doc.table_draft(EcoTaxTables::F.emissions).strict()?;
-        for (i, row) in lines.iter().enumerate() {
-            let (code, name) = match row.pollutant {
-                Some(p) => {
-                    let item = ctx.catalog_item(&p.id())?;
-                    (item.code, item.name)
-                }
-                None => (String::new(), String::new()),
-            };
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let amount = row.amount.unwrap_or_default();
-            t.row(vec![
-                (i + 1).to_string(),
-                code,
-                name.clone(),
-                // saturate: a blank field of a draft prints as zero, as the form shows it
-                format::decimal(row.volume.unwrap_or_default().value().decimal(), 0, 6),
-                row.rate
-                    .map(|r| format::decimal(r.value().decimal(), 2, 2))
-                    // saturate: a blank field of a draft prints as zero, as the form shows it
-                    .unwrap_or_default(),
-                format::amount(amount),
-            ]);
-            if amount.is_zero() {
-                notes.push(format!(
-                    "Рядок {}: «{name}» — не оподатковується (викиди двоокису вуглецю не більше 500 т за рік, п. 240.7, 242.4 ПКУ)",
-                    i + 1
-                ));
-            }
-        }
-        // Discharges, waste and sources of ionizing radiation go into rows of the same table; a
-        // blank field of a draft prints blank.
-        let mut n = lines.len();
-        for row in doc.table_draft(EcoTaxTables::F.discharges).strict()? {
-            n += 1;
-            let (code, name) = item_of(ctx, row.pollutant.map(|p| p.id()))?;
-            t.row(vec![
-                n.to_string(),
-                code,
-                format!(
-                    "Скид: {name} (Кос {})",
-                    blank(row.pond_coefficient, |k| format::decimal(k.decimal(), 0, 2))
-                ),
-                blank(row.volume, |v| format::decimal(v.value().decimal(), 0, 6)),
-                blank(row.rate, |r| format::decimal(r.value().decimal(), 2, 3)),
-                blank(row.amount, format::amount),
-            ]);
-        }
-        for row in doc.table_draft(EcoTaxTables::F.waste_placement).strict()? {
-            n += 1;
-            let (code, name) = item_of(ctx, row.waste_kind.map(|k| k.id()))?;
-            t.row(vec![
-                n.to_string(),
-                code,
-                format!(
-                    "Відходи: {name} (Кт × Ко {})",
-                    blank(row.place_coefficient, |k| format::decimal(
-                        k.decimal(),
-                        0,
-                        2
-                    ))
-                ),
-                blank(row.quantity, |q| format::decimal(q.decimal(), 0, 6)),
-                blank(row.rate, |r| format::decimal(r.decimal(), 2, 2)),
-                blank(row.amount, format::amount),
-            ]);
-        }
-        for row in doc
-            .table_draft(EcoTaxTables::F.radiation_sources)
-            .strict()?
-        {
-            n += 1;
-            t.row(vec![
-                n.to_string(),
-                String::new(),
-                format!(
-                    "Джерело іонізуючого випромінювання: {}, придбано {} (п. 249.7 ПКУ)",
-                    blank(row.name, |n| n),
-                    blank(row.acquired_on, format::date)
-                ),
-                blank(row.cost_without_vat, format::amount),
-                String::new(),
-                blank(row.amount, format::amount),
-            ]);
-        }
-        t.fit_width(data::PORTRAIT_WIDTH_MM);
+
+        let mut lines = Lines::new();
+        lines.emissions(ctx, doc)?;
+        lines.discharges(ctx, doc)?;
+        lines.waste(ctx, doc)?;
+        lines.radiation(doc)?;
+        lines.table.fit_width(data::PORTRAIT_WIDTH_MM);
+
         let total = EcoTaxTotals::read_draft(&doc.totals)
             .strict()?
             .total
-            // saturate: a blank field of a draft prints as zero, as the form shows it
+            // saturate: a draft without its total prints zero, as the form shows it
             .unwrap_or_default();
         let data = CalcFormData {
             frame: Frame::document(ctx, doc, title),
@@ -150,22 +65,138 @@ impl PrintForm for EcoForm {
             subtitle: format!("{} (ПКУ ст. 243–249; форма J0320106)", quarter_text(doc)),
             info: vec![
                 ["Стаціонарне джерело".into(), source.name.clone()],
-                // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                ["Дозвіл на викиди".into(), card.permit.unwrap_or_default()],
+                ["Дозвіл на викиди".into(), blank(card.permit, |p| p)],
                 [
                     "Код АТО за КАТОТТГ".into(),
-                    // saturate: a blank text field of a draft prints blank, to be filled in by hand
-                    card.katottg.map(|k| k.to_string()).unwrap_or_default(),
+                    blank(card.katottg, |k| k.to_string()),
                 ],
             ],
-            lines: t.to_json(),
+            lines: lines.table.to_json(),
             totals: vec![["Усього податку".into(), format::amount(total)]],
             words: words::words_uah(total),
-            notes,
+            notes: lines.notes,
             entries: entries(ctx, doc)?,
             signatures: signatures(ctx, doc)?,
         };
         data::source(TEMPLATE, &data, data::document_file_name(title, doc))
+    }
+}
+
+/// The rows of the form, numbered through all the tables of the document, and the notes under them.
+/// A blank field of a draft prints blank.
+struct Lines {
+    table: Table,
+    count: usize,
+    notes: Vec<String>,
+}
+
+impl Lines {
+    fn new() -> Self {
+        let table = Table::new(vec![
+            Col::center("№"),
+            Col::center("Код речовини"),
+            Col::text("Забруднююча речовина", 2),
+            Col::number("Обсяг викидів, т"),
+            Col::number("Ставка, грн/т"),
+            Col::number("Сума податку, грн"),
+        ])
+        .numbers();
+        Lines {
+            table,
+            count: 0,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Adds a row: the code, the name, the volume, the rate and the amount.
+    fn row(&mut self, [code, name, volume, rate, amount]: [String; 5]) {
+        self.count += 1;
+        self.table.row(vec![
+            self.count.to_string(),
+            code,
+            name,
+            volume,
+            rate,
+            amount,
+        ]);
+    }
+
+    fn emissions(&mut self, ctx: &PrintCtx<'_>, doc: &Document) -> Result<()> {
+        for line in doc.table_draft(EcoTaxTables::F.emissions).strict()? {
+            let (code, name) = item_of(ctx, line.pollutant.map(|p| p.id()))?;
+            // saturate: a row of a draft not calculated yet prints zeros, as the form shows it
+            let volume = line.volume.unwrap_or_default();
+            // saturate: the amount of such a row is zero too
+            let amount = line.amount.unwrap_or_default();
+            self.row([
+                code,
+                name.clone(),
+                format::decimal(volume.value().decimal(), 0, 6),
+                blank(line.rate, |r| format::decimal(r.value().decimal(), 2, 2)),
+                format::amount(amount),
+            ]);
+            if amount.is_zero() {
+                self.notes.push(format!(
+                    "Рядок {}: «{name}» — не оподатковується (викиди двоокису вуглецю не більше 500 т за рік, п. 240.7, 242.4 ПКУ)",
+                    self.count
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn discharges(&mut self, ctx: &PrintCtx<'_>, doc: &Document) -> Result<()> {
+        for line in doc.table_draft(EcoTaxTables::F.discharges).strict()? {
+            let (code, name) = item_of(ctx, line.pollutant.map(|p| p.id()))?;
+            let coefficient = blank(line.pond_coefficient, |k| {
+                format::decimal(k.decimal(), 0, 2)
+            });
+            self.row([
+                code,
+                format!("Скид: {name} (Кос {coefficient})"),
+                blank(line.volume, |v| format::decimal(v.value().decimal(), 0, 6)),
+                blank(line.rate, |r| format::decimal(r.value().decimal(), 2, 3)),
+                blank(line.amount, format::amount),
+            ]);
+        }
+        Ok(())
+    }
+
+    fn waste(&mut self, ctx: &PrintCtx<'_>, doc: &Document) -> Result<()> {
+        for line in doc.table_draft(EcoTaxTables::F.waste_placement).strict()? {
+            let (code, name) = item_of(ctx, line.waste_kind.map(|k| k.id()))?;
+            let coefficient = blank(line.place_coefficient, |k| {
+                format::decimal(k.decimal(), 0, 2)
+            });
+            self.row([
+                code,
+                format!("Відходи: {name} (Кт × Ко {coefficient})"),
+                blank(line.quantity, |q| format::decimal(q.decimal(), 0, 6)),
+                blank(line.rate, |r| format::decimal(r.decimal(), 2, 2)),
+                blank(line.amount, format::amount),
+            ]);
+        }
+        Ok(())
+    }
+
+    fn radiation(&mut self, doc: &Document) -> Result<()> {
+        for line in doc
+            .table_draft(EcoTaxTables::F.radiation_sources)
+            .strict()?
+        {
+            self.row([
+                String::new(),
+                format!(
+                    "Джерело іонізуючого випромінювання: {}, придбано {} (п. 249.7 ПКУ)",
+                    blank(line.name, |n| n),
+                    blank(line.acquired_on, format::date)
+                ),
+                blank(line.cost_without_vat, format::amount),
+                String::new(),
+                blank(line.amount, format::amount),
+            ]);
+        }
+        Ok(())
     }
 }
 

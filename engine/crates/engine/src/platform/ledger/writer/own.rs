@@ -20,7 +20,8 @@ use super::changes::{ChangeFrom, InputClass, Scope};
 use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
 use crate::platform::storage::{Table, Tier};
-use crate::platform::write_guard::own_statement_reading;
+use crate::platform::write_guard::{OwnUse, own_statement_reading};
+use crate::typed::AnyDocRef;
 
 /// The handle of [`WriteCtx::write_own`]: statements over the module's own tables, prepared while
 /// the table it was opened for accepts writes. It is not a connection: nothing from it outlives the
@@ -38,26 +39,26 @@ impl<'c> OwnConn<'c> {
 }
 
 impl OwnConn<'_> {
-    /// Prepares through `f` a statement over the module's own tables
+    /// Prepares through `f` the statement `sql` over the module's own tables
     /// (`write_guard::own_statement_reading`) and records the module input tables it read in the
     /// judgement being captured on the connection (`verdict::capture::note_tables_read`). So a
     /// calculator that reads a table of a module inside the opening of its derived table
     /// (`DerivedTx::write_own_derived`) is checked against its declaration, as it is through
     /// `own_tables()` (`Calculator::reads`, `platform::ledger::calc_reads`).
-    fn own<R>(&self, f: impl FnOnce() -> R) -> R {
-        let (out, read) = own_statement_reading(f);
+    fn own<R>(&self, sql: &str, f: impl FnOnce() -> R) -> R {
+        let (out, read) = own_statement_reading(OwnUse::write(sql), f);
         crate::platform::verdict::capture::note_tables_read(self.conn, read);
         out
     }
 
     /// `Connection::execute`: prepares, runs and drops one statement.
     pub fn execute<P: rusqlite::Params>(&self, sql: &str, params: P) -> rusqlite::Result<usize> {
-        self.own(|| self.conn.execute(sql, params))
+        self.own(sql, || self.conn.execute(sql, params))
     }
 
     /// `Connection::prepare`: a statement to run for several rows inside the closure.
     pub fn prepare(&self, sql: &str) -> rusqlite::Result<rusqlite::Statement<'_>> {
-        self.own(|| self.conn.prepare(sql))
+        self.own(sql, || self.conn.prepare(sql))
     }
 
     /// `Connection::query_row`: the first row of a query mapped by `f`.
@@ -66,7 +67,7 @@ impl OwnConn<'_> {
         P: rusqlite::Params,
         F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     {
-        self.own(|| self.conn.query_row(sql, params, f))
+        self.own(sql, || self.conn.query_row(sql, params, f))
     }
 }
 
@@ -229,7 +230,7 @@ impl WriteCtx<'_> {
         // `platform::ledger::calc_reads`): of the document, or all.
         match rows {
             Rows::Document { org, doc, seen } => {
-                self.dirty_document_table_readers(table.name(), org, doc, from, seen)?;
+                self.dirty_document_table_readers(table.name(), org, AnyDocRef(*doc), from, seen)?;
             }
             Rows::Table => self.dirty_table_readers(table.name(), org, from)?,
         }

@@ -9,13 +9,13 @@
 //! them gets the conditional «99999999». Порядок № 21, розд. V-1 п. 2: «У разі відсутності коду
 //! пільги у довідниках податкових пільг станом на дату подання декларації» графа 3 of table 2 of Д4
 //! bears «99999999». Before the first built-in handbook (31.12.2024) only the format is checked
-//! (`engine::vat::is_vat_benefit_code`). A newer ДПС handbook is a new version of the list, the
-//! accountant's own until a release ships it. The п. 198.5 / ст. 199 exclusions by the same codes
-//! remain the core's (`engine::vat::benefits`).
+//! (`module_sdk_ledger::vat::is_vat_benefit_code`). A newer ДПС handbook is a new version of the
+//! list, the accountant's own until a release ships it. The п. 198.5 / ст. 199 exclusions by the
+//! same codes remain the core's (`module_sdk_ledger::vat::benefits`).
 
-use engine::norms::keys::{NormList, NormRow, NotInForce, def};
-use engine::norms::{NormColumn, NormKind, NormUnit};
-use engine::prelude::*;
+use module_sdk_ledger::norms::keys::{NormList, NormRow, NotInForce, def};
+use module_sdk_ledger::norms::{NormColumn, NormKind, NormUnit};
+use module_sdk_ledger::prelude::*;
 
 /// VAT codes of the ДПС handbooks of tax benefits, one version per handbook from its «станом на»
 /// date (Порядок № 1307, п. 16 пп. 7; Порядок № 21, розд. V-1 п. 2).
@@ -106,13 +106,13 @@ pub enum HandbookCheck {
 
 /// The ДПС handbooks in force on `date` and what they say about `code` (Порядок № 1307, п. 16
 /// пп. 7; Порядок № 21, розд. V-1 п. 2). A handbook is named by the act of the list version.
-pub fn handbook_check<C: engine::BoundedReads + ?Sized>(
+pub fn handbook_check<C: module_sdk_ledger::BoundedReads + ?Sized>(
     ctx: &C,
     date: Date,
     code: &str,
 ) -> Result<HandbookCheck> {
     let code = code.trim();
-    if code == engine::vat::VAT_BENEFIT_CONDITIONAL {
+    if code == module_sdk_ledger::vat::VAT_BENEFIT_CONDITIONAL {
         return Ok(HandbookCheck::Conditional);
     }
     let Some((rows, version)) = BENEFIT_CODES.version(ctx, date)? else {
@@ -135,12 +135,12 @@ pub fn handbook_check<C: engine::BoundedReads + ?Sized>(
 /// The warning for a VAT benefit code that the handbooks in force on `date` do not accept
 /// ([`handbook_check`]; `None` if the code is fine or there is no handbook to check it against).
 /// The tax invoice and Д4 share this text.
-pub fn handbook_warning<C: engine::BoundedReads + ?Sized>(
+pub fn handbook_warning<C: module_sdk_ledger::BoundedReads + ?Sized>(
     ctx: &C,
     date: Date,
     code: &str,
 ) -> Result<Option<String>> {
-    let on = kernel::format_date_ua(date);
+    let on = module_sdk_ledger::kernel::format_date_ua(date);
     let code = code.trim();
     Ok(match handbook_check(ctx, date, code)? {
         HandbookCheck::NoHandbook | HandbookCheck::Conditional | HandbookCheck::Listed => None,
@@ -150,9 +150,9 @@ pub fn handbook_warning<C: engine::BoundedReads + ?Sized>(
         HandbookCheck::NotInForce { handbook, from, to } => {
             let when = match (from, to) {
                 (Some(f), _) if f > date => {
-                    format!("діє з {}", kernel::format_date_ua(f))
+                    format!("діє з {}", module_sdk_ledger::kernel::format_date_ua(f))
                 }
-                (_, Some(t)) => format!("діє по {}", kernel::format_date_ua(t)),
+                (_, Some(t)) => format!("діє по {}", module_sdk_ledger::kernel::format_date_ua(t)),
                 (_, None) => "не діє на цю дату".to_string(),
             };
             Some(format!(

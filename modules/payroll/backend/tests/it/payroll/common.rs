@@ -2,9 +2,9 @@
 
 use std::cell::Cell;
 
-use engine::prelude::*;
-pub use engine::testing::{TestApp, amount, date};
 use mod_payroll::PayrollModule;
+use module_sdk_ledger::prelude::*;
+pub use module_sdk_ledger::testing::{TestApp, amount, date};
 
 thread_local! {
     static RNOKPP: Cell<u64> = const { Cell::new(0) };
@@ -24,12 +24,12 @@ pub fn app_on(today: &str) -> TestApp {
 
 /// The builder of [`app_on`], for a test that builds the same application again: another build of
 /// the program over the same database.
-pub fn builder_on(today: &str) -> engine::testing::TestAppBuilder {
+pub fn builder_on(today: &str) -> module_sdk_ledger::testing::TestAppBuilder {
     TestApp::builder()
         .module(PayrollModule)
         .today(date(today))
         .configure_core(|c| {
-            c.explain_policy(engine::explain::ExplainPolicy::Fail);
+            c.explain_policy(module_sdk_ledger::explain::ExplainPolicy::Fail);
         })
 }
 

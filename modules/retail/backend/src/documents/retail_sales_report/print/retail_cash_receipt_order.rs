@@ -1,19 +1,23 @@
 //! The cash order of a Z-report, `retail.cash_receipt_order` of `retail.sales_report`: «Прибутковий
-//! касовий ордер» (КО-1) for the net cash proceeds, or «Видатковий касовий ордер» (КО-2) when the
-//! cash refunds exceed the cash sales (додатки 2 і 3 до Положення НБУ № 148).
+//! касовий ордер» (КО-1) for the cash of the ПРРО handed to the desk, or «Видатковий касовий ордер»
+//! (КО-2) for the cash issued to its cashier for refunds (додатки 2 і 3 до Положення НБУ № 148).
 
 use chrono::Datelike;
-use engine::prelude::*;
-use print::correspondence::{Correspondence, Leg};
-use print::data;
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::{Correspondence, Leg};
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_SALES_REPORT;
-use crate::documents::retail_sales_report::{LineKind, Payments, ZReportHeader, compute};
+use crate::documents::retail_sales_report::meta::desk_of;
+use crate::documents::retail_sales_report::{
+    Handover, LineKind, Payments, ZReportHeader, compute, handover_of,
+};
 use crate::model::catalogs::Store;
-use crate::print::common::{document, source, store_mvo};
-use engine::kernel::{PrescribedBlank, SignatoryName};
-use engine::typed::FieldSet;
+use crate::print::common::{document, shown, source, store_mvo};
+use module_sdk_ledger::kernel::{PrescribedBlank, SignatoryName};
+use module_sdk_ledger::kinds::CashDesk;
+use module_sdk_ledger::typed::{FieldSet, Ref, TypedRow};
 use serde::Serialize;
 
 /// Code of the Z-report's cash order. The code says «receipt», but the form also prints the order
@@ -22,12 +26,16 @@ pub const Z_CASH_ORDER: &str = "retail.cash_receipt_order";
 
 const KO1_TEMPLATE: &str = include_str!("../../../../templates/retail_ko1.typ");
 
-/// The cash order of a Z-report for its net cash `salesCash − returnsCash` (Положення НБУ № 148,
-/// п. 11 розд. II: cash proceeds are received for the amount of the fiscal report):
-/// * net proceeds: «Прибутковий касовий ордер» (типова форма № КО-1, додаток 2, п. 25 розд. III),
-///   «Роздрібна виручка за Z-звітом № … ПРРО …»;
-/// * cash refunds over the shift's cash sales: «Видатковий касовий ордер» (типова форма № КО-2,
-///   додаток 3, п. 26 розд. III), as cash leaves the desk.
+/// The cash order of a Z-report for the cash that passed between the ПРРО and the cash desk
+/// ([`Handover`]):
+/// * handed in: «Прибутковий касовий ордер» (типова форма № КО-1, додаток 2, п. 25 розд. III
+///   Положення НБУ № 148), «Роздрібна виручка за Z-звітом № … ПРРО …»;
+/// * issued to the cashier of the ПРРО for refunds: «Видатковий касовий ордер» (типова форма № КО-2,
+///   додаток 3, п. 26, 27 розд. III). The buyers sign no order: their refund is a fiscal check
+///   (п. 24 розд. III).
+///
+/// The correspondence is that of the entries: 308. A report posted before the cash of the ПРРО went
+/// to 308 prints the accounts of its own entries, with the VAT in them.
 ///
 /// The number is the cash order number reserved from the cash desk's continuous numbering
 /// (`cashOrderNumber`, `retail.salesReport.reserveCashOrderNumber` → mod-cash
@@ -54,7 +62,7 @@ struct CashOrder {
     #[serde(skip_serializing_if = "Option::is_none")]
     received_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    issued_to: Option<&'static str>,
+    issued_to: Option<String>,
     basis: String,
     words: String,
     vat_words: String,
@@ -77,11 +85,11 @@ fn ko(name: &str) -> SignatoryName {
 /// is no cash desk or cashier.
 fn desk_cashier(
     ctx: &PrintCtx<'_>,
-    desk: Option<&engine::catalog::CatalogItem>,
+    desk: Option<&module_sdk_ledger::catalog::CatalogItem>,
     on: chrono::NaiveDate,
 ) -> Result<SignatoryName> {
     Ok(match desk {
-        Some(d) => match engine::cash::desk_cashier(ctx, d, on)? {
+        Some(d) => match module_sdk_ledger::cash::desk_cashier(ctx, d, on)? {
             Some(s) => ko(&s.full()),
             None => SignatoryName::BLANK,
         },
@@ -117,35 +125,39 @@ impl PrintForm for ZCashOrder {
         .landscape()
     }
 
-    fn applies(&self, _ctx: &PrintCtx<'_>, doc: &Document) -> Result<bool> {
-        Ok(!Payments::of(doc)?.net_cash().is_zero())
+    fn applies(&self, ctx: &PrintCtx<'_>, doc: &Document) -> Result<bool> {
+        Ok(handover_of(ctx, doc)?.is_some())
     }
 
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = document(input, "Касовий ордер")?;
-        if Payments::of(doc)?.net_cash().is_negative() {
-            payment_order(ctx, doc)
-        } else {
-            receipt_order(ctx, doc)
+        match handover_of(ctx, doc)? {
+            Some(Handover::HandedIn(amount)) => receipt_order(ctx, doc, amount),
+            Some(Handover::Issued(amount)) => payment_order(ctx, doc, amount),
+            None => Err(Error::business(
+                "Готівки Z-звіту до каси не здано й з каси не видано: касовий ордер не складається",
+            )),
         }
     }
 }
 
-/// «Прибутковий касовий ордер» (КО-1) with its receipt on the net cash proceeds.
-fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
+/// The desk of the Z-report.
+fn report_desk(doc: &Document, store: &Store) -> Result<Option<Ref<CashDesk>>> {
+    Ok(desk_of(doc.header.read(ZReportHeader::F.cash_desk)?, store))
+}
+
+/// «Прибутковий касовий ордер» (КО-1) with its receipt on the cash handed in.
+fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document, net: Amount) -> Result<PrintSource> {
     let title = "Прибутковий касовий ордер";
     let store = crate::print::common::store_of(ctx, doc)?;
     let org = ctx.organization(&doc.org, doc.date)?;
-    let net = Payments::of(doc)?.net_cash();
-    let desk = match store.cash_desk {
+    let desk = match report_desk(doc, &store)? {
         Some(d) => Some(ctx.catalog_item(&d.id())?),
         None => None,
     };
     let cashier = desk_cashier(ctx, desk.as_ref(), doc.date)?;
-    // The order is drawn up on the report's net cash proceeds (sales − cash refunds), with a row
-    // per account that the document's entries credit against the cash desk: 703 for services, 702
-    // for goods.
-    let lines: Vec<Vec<String>> = cash_legs(ctx, doc)?
+    let legs = cash_legs(ctx, doc)?;
+    let lines: Vec<Vec<String>> = legs
         .iter()
         .enumerate()
         .map(|(i, leg)| {
@@ -159,11 +171,10 @@ fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
             ]
         })
         .collect();
-    let vat = cash_vat(ctx, doc, &store)?;
+    let vat = cash_vat(ctx, doc, &store, &legs)?;
     let (units, cents) = units_cents(net);
     let h = ZReportHeader::read_draft(&doc.header).strict()?;
-    // saturate: a draft without the order number prints blank
-    let number = h.cash_order_number.clone().unwrap_or_default();
+    let number = shown(h.cash_order_number.clone());
     let mut frame = order_frame(ctx, doc, title, &number);
     frame["landscape"] = Value::Bool(true);
     let mvo = store_mvo(ctx, &store, doc.date)?;
@@ -190,10 +201,8 @@ fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
         issued_to: None,
         basis: format!(
             "Роздрібна виручка за Z-звітом № {} ПРРО {} ({})",
-            // saturate: a draft without a fiscal number prints blank
-            h.z_fiscal_number.clone().unwrap_or_default(),
-            // saturate: a draft without a fiscal number prints blank
-            h.prro_fiscal_number.clone().unwrap_or_default(),
+            shown(h.z_fiscal_number.clone()),
+            shown(h.prro_fiscal_number.clone()),
             store.name
         ),
         words: words::words_uah(net),
@@ -205,8 +214,7 @@ fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
         figures: format!("{units} грн {cents} коп."),
         attachment: format!(
             "фіскальний звітний чек (Z-звіт) № {}",
-            // saturate: a draft without a fiscal number prints blank
-            h.z_fiscal_number.clone().unwrap_or_default()
+            shown(h.z_fiscal_number.clone())
         ),
         director: None,
         accountant: ko(&org.accountant),
@@ -224,15 +232,21 @@ fn receipt_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
 /// entries; Положення НБУ № 148, додатки 2 і 3; Закон № 996-XIV ст. 9 ч. 2). Their sum is the
 /// order's net cash.
 fn cash_legs(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<Leg>> {
-    Ok(Correspondence::document(ctx, doc)?.against(engine::acc::CASH_UAH.code()))
+    Ok(Correspondence::document(ctx, doc)?.against(module_sdk_ledger::acc::CASH_UAH.code()))
 }
 
-/// VAT of a Z-report's net cash (with the sign of `salesCash − returnsCash`): the sales VAT in
-/// proportion to the cash part of sales, minus the VAT of cash returns. Zero for an organization
+/// VAT of the cash order: a handover of cash (308) is no sale and has none. A report posted before
+/// 308 has the VAT of its net cash (with the sign of `salesCash − returnsCash`): the sales VAT in
+/// proportion to the cash part of sales, minus the VAT of cash returns; zero for an organization
 /// that is not a VAT payer. Printed under the amount in words on the cash orders (п. 25, 26
 /// розд. III Положення НБУ № 148: «у тому числі ПДВ»).
-fn cash_vat(ctx: &PrintCtx<'_>, doc: &Document, store: &Store) -> Result<Amount> {
-    if !ctx.is_vat_payer(&doc.org, doc.date)? {
+fn cash_vat(ctx: &PrintCtx<'_>, doc: &Document, store: &Store, legs: &[Leg]) -> Result<Amount> {
+    let handover = legs.iter().all(|leg| {
+        leg.account
+            .code()
+            .starts_with(module_sdk_ledger::acc::CASH.code())
+    });
+    if handover || !ctx.is_vat_payer(&doc.org, doc.date)? {
         return Ok(Amount::ZERO);
     }
     let lines = compute(ctx, doc, Some(store), true)?;
@@ -288,37 +302,30 @@ fn units_cents(a: Amount) -> (String, String) {
 const KO2_TEMPLATE: &str = include_str!("../../../../templates/retail_ko2.typ");
 
 /// «Видатковий касовий ордер» (типова форма № КО-2, додаток 3 до Положення НБУ № 148, п. 26
-/// розд. III) for a Z-report's cash refunds when they exceed the shift's cash sales
-/// (`returnsCash − salesCash`). The cash leaves the desk, so it is issued by an expense order
-/// numbered in the cash desk's continuous numbering (`cashOrderNumber`, reserved by
-/// `retail.salesReport.reserveCashOrderNumber` with the kind «expense»). The correspondence follows
-/// the report's posting ([`cash_legs`]): refunds of goods sold on earlier days are Dt 704, and
-/// same-day refunds are the revenue account (storno of Dt 301 Ct 702).
-fn payment_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
+/// розд. III) for the cash the desk issued to the cashier of the ПРРО, because the shift's cash
+/// sales did not cover the refunds. It is numbered in the cash desk's continuous numbering
+/// (`cashOrderNumber`, reserved by `retail.salesReport.reserveCashOrderNumber` with the kind
+/// «expense») and signed by the cashier who received the cash (п. 27 розд. III).
+fn payment_order(ctx: &PrintCtx<'_>, doc: &Document, refund: Amount) -> Result<PrintSource> {
     let title = "Видатковий касовий ордер";
     let store = crate::print::common::store_of(ctx, doc)?;
     let org = ctx.organization(&doc.org, doc.date)?;
-    let refund = -Payments::of(doc)?.net_cash();
-    if !refund.is_positive() {
-        return Err(Error::business(
-            "Повернення готівкою за Z-звітом не перевищують продажів готівкою: видатковий касовий ордер не складається",
-        ));
-    }
-    let desk = match store.cash_desk {
+    let desk = match report_desk(doc, &store)? {
         Some(d) => Some(ctx.catalog_item(&d.id())?),
         None => None,
     };
     let cashier = desk_cashier(ctx, desk.as_ref(), doc.date)?;
-    // One row per account that the document's entries debit against the cash desk: 704 for refunds
-    // of goods sold on earlier days, the revenue account for the storno of the day's sales.
-    let rows: Vec<Vec<String>> = cash_legs(ctx, doc)?
+    let legs = cash_legs(ctx, doc)?;
+    let h = ZReportHeader::read_draft(&doc.header).strict()?;
+    let number = shown(h.cash_order_number.clone());
+    let rows: Vec<Vec<String>> = legs
         .iter()
         .enumerate()
         .map(|(i, leg)| {
             vec![
                 (i + 1).to_string(),
-                String::new(),
-                String::new(),
+                number.clone(),
+                format::date(doc.date),
                 leg.account.code().to_string(),
                 String::new(),
                 format::amount(-leg.amount),
@@ -326,13 +333,13 @@ fn payment_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
             ]
         })
         .collect();
-    let vat = -cash_vat(ctx, doc, &store)?;
+    let vat = -cash_vat(ctx, doc, &store, &legs)?;
+    let issued_to = match store_mvo(ctx, &store, doc.date)? {
+        Some(seller) => ko(&seller.full()).to_string(),
+        None => cashier.to_string(),
+    };
     let (units, cents) = units_cents(refund);
-    let h = ZReportHeader::read_draft(&doc.header).strict()?;
-    // saturate: a draft without the order number prints blank
-    let number = h.cash_order_number.clone().unwrap_or_default();
-    // saturate: a draft without a fiscal number prints blank
-    let z = h.z_fiscal_number.clone().unwrap_or_default();
+    let z = shown(h.z_fiscal_number.clone());
     let order = CashOrder {
         frame: order_frame(ctx, doc, title, &number),
         form_ref: [
@@ -349,11 +356,10 @@ fn payment_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
         date: date_quoted(doc.date),
         lines: rows,
         received_from: None,
-        issued_to: Some("Покупцям за розрахунковими документами на повернення товарів"),
+        issued_to: Some(issued_to),
         basis: format!(
-            "Повернення коштів покупцям за повернені товари за Z-звітом № {z} ПРРО {} ({})",
-            // saturate: a draft without a fiscal number prints blank
-            h.prro_fiscal_number.clone().unwrap_or_default(),
+            "Готівка касирові ПРРО на повернення коштів покупцям за Z-звітом № {z} ПРРО {} ({})",
+            shown(h.prro_fiscal_number.clone()),
             store.name
         ),
         words: words::words_uah(refund),
@@ -363,9 +369,7 @@ fn payment_order(ctx: &PrintCtx<'_>, doc: &Document) -> Result<PrintSource> {
             String::new()
         },
         figures: format!("{units} грн {cents} коп."),
-        attachment: format!(
-            "фіскальний звітний чек (Z-звіт) № {z}; розрахункові документи на повернення товарів"
-        ),
+        attachment: format!("фіскальний звітний чек (Z-звіт) № {z}"),
         director: Some(ko(&org.director)),
         accountant: ko(&org.accountant),
         cashier,

@@ -10,7 +10,7 @@
 pub mod contract;
 pub mod item;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

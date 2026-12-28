@@ -141,7 +141,7 @@ splitApplicableSteps(
   return (shown: shown, hidden: hidden);
 }
 
-/// «Не застосовуються до організації: 12 кроків (ФОП і єдиний податок,
+/// «Не застосовуються до організації: 12 кроків (потрібно: ФОП і єдиний податок,
 /// виробництво)»: the server's reasons, the same line as in the print form.
 String notApplicableSummary(List<ClosingStepState> hidden) {
   final reasons = <String>[
@@ -151,7 +151,7 @@ String notApplicableSummary(List<ClosingStepState> hidden) {
   final distinct = reasons.toSet().join(', ');
   final n = counted(hidden.length, 'крок', 'кроки', 'кроків');
   return 'Не застосовуються до організації: $n'
-      '${distinct.isEmpty ? '' : ' ($distinct)'}';
+      '${distinct.isEmpty ? '' : ' (потрібно: $distinct)'}';
 }
 
 /// Counts of diagnostics by severity.
@@ -289,6 +289,8 @@ class ClosingEntry {
     required this.amount,
     this.drName = '',
     this.crName = '',
+    this.drSubNames = const [],
+    this.crSubNames = const [],
     this.content = '',
   });
 
@@ -299,6 +301,8 @@ class ClosingEntry {
       drName: r.optString(r'dr$') ?? '',
       cr: r.optString('cr') ?? '',
       crName: r.optString(r'cr$') ?? '',
+      drSubNames: r.stringList(r'drSub$'),
+      crSubNames: r.stringList(r'crSub$'),
       amount: r.optDecimal('amount') ?? '0',
       content: r.optString('content') ?? '',
     );
@@ -308,6 +312,10 @@ class ClosingEntry {
   final String drName;
   final String cr;
   final String crName;
+
+  /// The names of the subconto of each side, in the order of the account.
+  final List<String> drSubNames;
+  final List<String> crSubNames;
 
   /// Decimal string (`800.00`).
   final String amount;
@@ -355,6 +363,47 @@ class StepSummary {
 
 /// One month of `closing.month.list` (without its steps) or of
 /// `closing.month.get` (with them).
+/// Why an open month goes on by the calculation of the former version of the
+/// program (`heldBack`): a report for its period is exported and not marked as
+/// filed.
+class HeldMonth {
+  const HeldMonth({
+    required this.text,
+    required this.from,
+    required this.through,
+    this.reports = const [],
+  });
+
+  factory HeldMonth.fromJson(JsonMap json) {
+    final r = JsonReader(json);
+    return HeldMonth(
+      text: r.stringOr('text', ''),
+      from: Period.parse(r.requireString('from')),
+      through: Period.parse(r.requireString('through')),
+      reports: [
+        for (final x in r.mapList('reports'))
+          '«${JsonReader(x).stringOr('title', '')}» '
+              '(${JsonReader(x).stringOr('period', '')})',
+      ],
+    );
+  }
+
+  /// The notice of the server: the reports, what does not act, what to do.
+  final String text;
+
+  /// The earliest open month the reports keep, and the last one.
+  final Period from;
+  final Period through;
+
+  /// The exported reports, as they are named to the accountant.
+  final List<String> reports;
+
+  /// The months the new rules may start from.
+  List<Period> get months => [
+    for (var p = from; p.compareTo(through) <= 0; p = p.next()) p,
+  ];
+}
+
 class ClosingMonth {
   const ClosingMonth({
     required this.period,
@@ -367,12 +416,17 @@ class ClosingMonth {
     this.note,
     this.docId,
     this.failed = false,
+    this.checking = false,
+    this.left = false,
+    this.kept = false,
+    this.held,
   });
 
   factory ClosingMonth.fromJson(JsonMap json) {
     final r = JsonReader(json);
     final summary = r.optMap('summary');
     final note = r.optMap('note');
+    final held = r.optMap('heldBack');
     return ClosingMonth(
       period: Period.parse(r.requireString('period')),
       status: closingMonthStatusOf(r.optString('status')),
@@ -384,6 +438,10 @@ class ClosingMonth {
       note: note == null ? null : MonthNote.fromJson(note),
       docId: r.optString('docId'),
       failed: json['failed'] == true,
+      checking: json['checking'] == true,
+      left: json['left'] == true,
+      kept: json['kept'] == true,
+      held: held == null ? null : HeldMonth.fromJson(held),
     );
   }
 
@@ -396,6 +454,38 @@ class ClosingMonth {
   /// The last attempt to close the month failed and its steps are those of
   /// the attempt (`failed`; the month is open).
   final bool failed;
+
+  /// Only an update of the program changed what closes the month, and the
+  /// program is still checking whether the closing would differ (`checking`).
+  /// The month asks nothing of the accountant until the check ends.
+  final bool checking;
+
+  /// An update of the program changed what closes the month, and the month
+  /// stays as it was closed (`left`): [note] says what changed and by how much
+  /// the entries would differ. Closing it again is the accountant's choice.
+  final bool left;
+
+  /// The accountant decided to leave such a month as it is (`kept`).
+  final bool kept;
+
+  /// Why the open month goes on by the former calculation, if it does
+  /// (`heldBack`).
+  final HeldMonth? held;
+
+  /// The accountant has to close the month again.
+  bool get needsReclose =>
+      status == ClosingMonthStatus.needsReclose && !checking && !left;
+
+  /// The state of the month for the screens.
+  String get statusLabel => checking
+      ? 'Перевіряється після оновлення'
+      : left
+      ? 'Закрито за попереднім розрахунком'
+      : status.label;
+
+  /// [statusLabel] for a month tile, whose icon already says «закрито».
+  String get tileLabel =>
+      left && !checking ? 'За попереднім розрахунком' : statusLabel;
 
   /// Why the month needs the accountant (`note`): what changed in a month
   /// «Потребує перезакриття», or why the program left an open month after
@@ -456,6 +546,8 @@ class YearCounts {
     this.accounting = 0,
     this.closed = 0,
     this.needsReclose = 0,
+    this.checking = 0,
+    this.left = 0,
     this.open = 0,
     this.beforeStart = 0,
   });
@@ -467,6 +559,8 @@ class YearCounts {
       accounting: r.intOr('accounting', 0),
       closed: r.intOr('closed', 0),
       needsReclose: r.intOr('needsReclose', 0),
+      checking: r.intOr('checking', 0),
+      left: r.intOr('left', 0),
       open: r.intOr('open', 0),
       beforeStart: r.intOr('beforeStart', 0),
     );
@@ -478,6 +572,12 @@ class YearCounts {
   /// Closed and current.
   final int closed;
   final int needsReclose;
+
+  /// Checked by the program after its update ([ClosingMonth.checking]).
+  final int checking;
+
+  /// Left as they were closed after an update ([ClosingMonth.left]).
+  final int left;
   final int open;
   final int beforeStart;
 }
@@ -680,11 +780,55 @@ List<Diagnostic> integrityViolations(Object? error) {
   final r = JsonReader(asJsonMap(data));
   return [
     for (final v in r.mapList('violations'))
-      _violation(JsonReader(v), v['document']),
+      _violation(
+        v,
+        fix:
+            // The text names the button, not a key: a model has no input mode
+            // and a phone has no Ctrl+Shift+B, while the top bar's button is
+            // there on both.
+            'Операцію скасовано, дані не змінено. Це помилка програми — '
+            'повідомте про неї кнопкою «Повідомити про проблему» вгорі',
+      ),
   ];
 }
 
-Diagnostic _violation(JsonReader v, Object? document) {
+/// What the full check of the books found (`integrity.start`) as diagnostics:
+/// the violated rules, then the findings that block nothing. Empty: the books
+/// are in order.
+List<Diagnostic> integrityCheckOf(JsonMap json) {
+  final r = JsonReader(json);
+  return [
+    for (final v in r.mapList('violations')) _violation(v),
+    for (final f in r.mapList('findings')) _finding(f),
+  ];
+}
+
+/// A finding of the check: what the rule says about the data, with its own
+/// advice and link, or else the document it is about.
+Diagnostic _finding(JsonMap json) {
+  final f = JsonReader(json);
+  return Diagnostic(
+    severity: switch (Outcome.parse(f.optString('outcome'))) {
+      Outcome.bug || Outcome.business => DiagnosticSeverity.error,
+      Outcome.info => DiagnosticSeverity.info,
+      Outcome.warn || null => DiagnosticSeverity.warning,
+    },
+    code: f.stringOr('rule', ''),
+    message: f.stringOr('message', ''),
+    cause: f.optString('cause'),
+    fix: f.optString('fix'),
+    link: DrillTarget.fromJson(json['link']) ?? _documentOf(json),
+  );
+}
+
+/// The document a rule names, to open it.
+DrillTarget? _documentOf(JsonMap json) => switch (json['document']) {
+  final String id when id.isNotEmpty => DocumentDrill(id: id),
+  _ => null,
+};
+
+Diagnostic _violation(JsonMap json, {String? fix}) {
+  final v = JsonReader(json);
   final label = v.optString('label') ?? '';
   final norm = v.optString('norm');
   return Diagnostic(
@@ -695,15 +839,8 @@ Diagnostic _violation(JsonReader v, Object? document) {
       if (label.isNotEmpty) 'Правило «$label»',
       if (norm != null && norm.isNotEmpty) norm,
     ].join(': '),
-    fix:
-        // The text names the button, not a key: a model has no input mode and a
-        // phone has no Ctrl+Shift+B, while the top bar's button is there on
-        // both.
-        'Операцію скасовано, дані не змінено. Це помилка програми — '
-        'повідомте про неї кнопкою «Повідомити про проблему» вгорі',
-    link: document is String && document.isNotEmpty
-        ? DocumentDrill(id: document)
-        : null,
+    fix: fix,
+    link: _documentOf(json),
   );
 }
 

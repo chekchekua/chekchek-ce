@@ -3,16 +3,16 @@
 //! identifiers of the fields and the table part.
 
 use chrono::NaiveDate;
-use engine::kinds::{Counterparty, Employee};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
-use kernel::{Days, WorkingDays};
+use module_sdk_ledger::kernel::{Days, WorkingDays};
+use module_sdk_ledger::kinds::{Counterparty, Employee};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use super::BusinessTrip;
 use crate::hr::model::choice::{EMPLOYED_ON, works_on};
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     BusinessTrip => header = BusinessTripHeader,
     tables = BusinessTripTables,
     totals = BusinessTripTotals
@@ -48,6 +48,13 @@ pub struct BusinessTripHeader {
         default_value(json!("за рахунок коштів підприємства"))
     )]
     pub financing: Option<String>,
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ-підстава: службова записка, запрошення, договір. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
+    pub basis: Option<String>,
 }
 
 /// The table parts of «Відрядження».
@@ -127,13 +134,20 @@ pub struct BusinessTripTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::{FieldSet, TableSet};
+    use module_sdk_ledger::typed::{FieldSet, TableSet};
 
     #[test]
     fn the_fields_keep_their_names() {
         assert_eq!(
             BusinessTripHeader::key_list(),
-            ["tripKind", "destination", "host", "purpose", "financing"]
+            [
+                "tripKind",
+                "destination",
+                "host",
+                "purpose",
+                "financing",
+                "basis"
+            ]
         );
         assert_eq!(
             BusinessTripTables::F.travellers.name(),

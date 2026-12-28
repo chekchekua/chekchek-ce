@@ -27,19 +27,20 @@ pub use model::{SuspensionHeader, SuspensionInitiative};
 
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::NaiveDate;
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
-use kernel::Days;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::common::check_absence;
 // Martial law is a norm of the core (several areas read it).
 use crate::hr::queries::employment::doc_types;
-use engine::norms::keys::MARTIAL_LAW;
+use module_sdk_ledger::norms::keys::MARTIAL_LAW;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Призупинення дії трудового договору» (ст. 13 Закону № 2136-IX): the days are not paid and
     /// have no ESV, and they are excluded from the averages. The employment continues, so the month
     /// stays complete for the ESV minimum. The timesheet shows the days as ІН. They end on «Діє по
@@ -68,7 +69,11 @@ impl DocumentType for Suspension {
 
     /// «Використано днів з ініціативи однієї сторони» and «Діє по (за законом)» among the posted
     /// orders of the employee ([`term::term_of`]).
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = SuspensionHeader::F;
         doc.header.unset(f.used_days);
         doc.header.unset(f.effective_end);
@@ -126,6 +131,7 @@ impl DocumentType for Suspension {
         let Some(limit) = t.limit.filter(|_| t.lapses(&order)) else {
             return Ok(());
         };
+
         // Three points on their fields: the rule, the days used, the day the order lapses.
         let f = SuspensionHeader::F;
         out.notice(Notice::on(N::SuspensionUnilateralLimit, FieldError::new(
@@ -155,7 +161,7 @@ impl DocumentType for Suspension {
             format!(
                 "Наказ діє по {}, з {} він утрачає чинність і дія трудового договору відновлюється (абз. 2 ч. 2 ст. 13 Закону № 2136-IX). Щоб призупинити довше, позначте «Продовжено за згодою сторін»",
                 fmt_date(t.end),
-                fmt_date(kernel::dates::next_day(t.end))
+                fmt_date(dates::next_day(t.end))
             ),
         )));
         Ok(())
@@ -183,7 +189,7 @@ fn martial_bound(ctx: &dyn PostingReads, start: NaiveDate, end: NaiveDate) -> Re
     match MARTIAL_LAW.version(ctx, start)? {
         Some((true, _)) => {}
         Some((false, v)) => {
-            let before = kernel::dates::prev_day(v.valid_from);
+            let before = dates::prev_day(v.valid_from);
             let was = MARTIAL_LAW.version(ctx, before)?.is_some_and(|(on, _)| on);
             return Ok(MartialBound::StartOutside(was.then_some(before)));
         }
@@ -198,7 +204,7 @@ fn martial_bound(ctx: &dyn PostingReads, start: NaiveDate, end: NaiveDate) -> Re
     starts.sort();
     for from in starts {
         if MARTIAL_LAW.version(ctx, from)?.is_some_and(|(on, _)| !on) {
-            return Ok(MartialBound::EndsOn(kernel::dates::prev_day(from)));
+            return Ok(MartialBound::EndsOn(dates::prev_day(from)));
         }
     }
     Ok(MartialBound::Inside)
@@ -246,6 +252,7 @@ fn check_law(
         ));
         return Ok(false);
     }
+
     // A draft without the end date: its error is that of the required field.
     let end = match h.end_date {
         Some(e) => e,
@@ -274,6 +281,18 @@ fn check_law(
             ),
         )),
     }
+    order_content(ctx, doc, errors)?;
+    one_party_term(ctx, doc, end, errors)?;
+    Ok(true)
+}
+
+/// What the order must say by ч. 2 ст. 13.
+fn order_content(
+    ctx: &dyn PostingReads,
+    doc: &DocDraft<Suspension>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let (f, h) = (SuspensionHeader::F, &doc.header);
     // ч. 2 ст. 13: what the order must say depends on the date of the order. Before 24.03.2022 the
     // norm is not in force, so nothing is required (there is no suspension then:
     // `SUSPENSION_ALLOWED` rejects it).
@@ -302,6 +321,18 @@ fn check_law(
             }
         }
     }
+    Ok(())
+}
+
+/// The term of a suspension at the initiative of one party, and what the agreement of the parties
+/// to a longer one is by.
+fn one_party_term(
+    ctx: &dyn PostingReads,
+    doc: &DocDraft<Suspension>,
+    end: NaiveDate,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let (f, h) = (SuspensionHeader::F, &doc.header);
     let limit = term::limit_on(ctx, end)?;
     let agreed = h.agreement_extended == Some(true);
     if let Some(l) = limit
@@ -341,10 +372,11 @@ fn check_law(
             ),
         ));
     }
-    Ok(true)
+
+    Ok(())
 }
 
-/// The invariants of the suspension (`engine::typed::DocInvariants`): the rules of
+/// The invariants of the suspension (`module_sdk_ledger::typed::DocInvariants`): the rules of
 /// ст. 13 Закону № 2136-IX ([`check_law`]), then the absence checked against the employment and
 /// the other absences.
 impl DocInvariants for Suspension {

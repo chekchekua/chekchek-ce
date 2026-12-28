@@ -13,8 +13,8 @@ enum ZoneKind {
   generic,
 
   /// A part of the platform (a backend crate every build has, such as
-  /// `regforms`): bound by the same rules as the generic code, and the
-  /// modules may import it.
+  /// `regforms`): bound by the same rules as the generic code. The modules
+  /// reach it, like the rest of the program, through `module_sdk.dart`.
   platform,
 
   /// The client part of the backend module [Zone.module].
@@ -66,6 +66,9 @@ const moduleZones = <String, Zone>{
   'bootstrap.dart': Zone.generic(),
   'main.dart': Zone.generic(),
   'modules.dart': Zone.registry(),
+  // The contract of the modules: the one library a module imports from the
+  // program (module_sdk_test.dart).
+  'module_sdk.dart': Zone.generic(),
   'core/': Zone.generic(),
   'shell/': Zone.generic(),
 
@@ -86,18 +89,17 @@ const moduleZones = <String, Zone>{
   'features/documents/': Zone.generic(),
   'features/help/': Zone.generic(),
   'features/history/': Zone.generic(),
-  'features/print/': Zone.generic(),
   // The consent of the first start and the new versions of a build for download
   // (`server.consent.*`, `server.updateCheck.*`).
   'features/program_updates/': Zone.generic(),
   'features/reports/': Zone.generic(),
   'features/sections/': Zone.generic(),
+  'features/services/': Zone.generic(),
   'features/settings/': Zone.generic(),
   'features/setup/': Zone.generic(),
   'features/users/': Zone.generic(),
 
-  // Platform: regulated forms are a crate that every build has, and `vat`
-  // imports it. Its `ClientModule` has no pages (they stay in the router) and
+  // Platform: regulated forms are a crate that every build has. Its `ClientModule` has no pages (they stay in the router) and
   // adds the menu «XML для ДПС» to a document's form
   // (`regforms_contributions.dart`).
   'features/regforms/': Zone.platform(module: 'regforms'),

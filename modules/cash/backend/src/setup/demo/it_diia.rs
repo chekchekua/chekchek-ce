@@ -1,11 +1,13 @@
 //! `demo_it_diia`: the payments of the IT company (the timeline is in
 //! `mod-demo/src/templates/it_diia.rs`).
 
-use engine::demo::{Demo, DemoPart, amount_of, id_in, id_of};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use engine::vat::PaymentVatRate;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::core_catalogs::IncomeTaxBudget;
+use module_sdk_ledger::demo::{Demo, DemoPart, amount_of, id_in, id_of};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::{
     bank_payment, bank_receipt, customer_purpose, pay_dues, pay_payable, pay_payable_in, uah,
@@ -180,8 +182,18 @@ fn dividends(demo: &mut Demo<'_, '_>) -> Result<()> {
         let payment = bank_payment(demo, d23, bank, h)?;
         demo.push("payment.dividends", id_of(&payment)?)?;
     }
-    // The ПДФО and the military levy withheld from the dividends are paid when the dividends are
-    // (ПКУ пп. 168.1.2).
+
+    dividend_taxes(demo)
+}
+
+/// The ПДФО and the military levy withheld from the dividends, paid when the dividends are (ПКУ пп.
+/// 168.1.2): the ПДФО to the account of the income other than wages.
+fn dividend_taxes(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let bank = demo.r("bank.current")?;
+    let d23 = demo.day(23)?;
+    let pdfo = demo.by_code(Tax::CODE, Tax::PDFO.code())?;
+    let of_dividends = super::payees::income_tax(demo, IncomeTaxBudget::Other)?;
+
     for t in demo
         .take("payable.dividend_taxes")
         .as_ref()
@@ -189,9 +201,16 @@ fn dividends(demo: &mut Demo<'_, '_>) -> Result<()> {
         .into_iter()
         .flatten()
     {
+        let withheld = id_in(&t["tax"])?;
+        let tax = if withheld == pdfo {
+            of_dividends
+        } else {
+            withheld
+        };
+
         let h = Body::new()
             .set(Bp::F.operation, BpKind::TaxPayment)
-            .set(BpOp::F.tax, Ref::new(id_in(&t["tax"])?))
+            .set(BpOp::F.tax, Ref::new(tax))
             .cur(Bp::F.amount, CurAmount::uah(amount_of(t, "amount")?));
         bank_payment(demo, d23, bank, h)?;
     }

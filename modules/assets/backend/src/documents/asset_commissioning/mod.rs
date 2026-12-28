@@ -16,37 +16,36 @@ pub mod print {
 
 use crate::domain::method::{Method, MnmaMethod};
 use crate::model::policy::AssetsPolicy;
-use engine::assets::FixedAsset;
-use engine::kinds::{Division, Employee};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Basis, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FromBasis, Kind, Ref,
     RegisterRecord, Remainder, Taken, TypedRow,
 };
 
 use super::common::{
-    AssetSource, check_rows, display_bound, draft_card, row_card, row_error, tax_group_cost_problem,
+    AssetSource, check_rows, display_bound, draft_card, row_card, row_error,
+    tax_group_cost_problem, unlawful_terms,
 };
 use super::{ASSETS_LABEL, AssetReceipt};
 use crate::closing::depreciation::accrual::{depreciation_address, push_accrual};
 use crate::domain::accrual::one_off_first;
 use crate::domain::text::fmt_uah;
-use crate::model::catalogs::fixed_asset::validate::is_short_life;
-use crate::model::catalogs::fixed_asset::{
-    residual_error, residual_problem, tax_term_problem, term_error,
-};
+use crate::model::AssetCard;
 use crate::model::choice::{AssetState, asset_choices};
 use crate::model::groups::MNMA_HALF_SHARE;
 use crate::model::groups::Threshold;
 use crate::model::norms;
-use crate::queries::state;
-use crate::registers::{InUseAttrs, InUseRecord, TaxOp, TaxRecord};
+use crate::queries::state::{self, Usage};
+use crate::registers::{CommissionedOn, InUseRecord, TaxOp, TaxRecord};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Введення в експлуатацію необоротних активів».
     pub AssetCommissioning = "assets.commissioning"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetCommissioning => header = CommissioningHeader, tables = CommissioningTables, totals = CostTotal
 );
 
@@ -55,14 +54,14 @@ pub const COMMISSIONING: &str = AssetCommissioning::CODE;
 
 /// The header of «Введення в експлуатацію»: where the asset is used and who is responsible for it
 /// (the forms ОЗ-1, НА-1). Both are references: the division of the organization and an employee
-/// working on the date (`engine::people::mvo`). They are the first location of the asset (the
-/// register of the location of non-current assets starts from them).
+/// working on the date (`module_sdk_ledger::people::mvo`). They are the first location of the asset
+/// (`crate::queries::location`).
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct CommissioningHeader {
     /// A division of the document's organization (the catalog is per organization).
     #[field(label = "Місце експлуатації (підрозділ)")]
     pub location: Option<Ref<Division>>,
-    #[field(label = "Матеріально відповідальна особа", meta = engine::people::mvo)]
+    #[field(label = "Матеріально відповідальна особа", meta = module_sdk_ledger::people::mvo)]
     pub responsible: Option<Ref<Employee>>,
 }
 
@@ -107,7 +106,7 @@ impl DocumentType for AssetCommissioning {
             COMMISSIONING,
             "Введення в експлуатацію необоротних активів",
             "Введення в експлуатацію необоротних активів",)
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[InUseRecord::CODE, TaxRecord::CODE])
+.total_labels(&[total_labels::TOTAL]).moves(&[InUseRecord::CODE, TaxRecord::CODE])
         .number_prefix("ВЕ-")
         .based_on_type::<AssetReceipt>()
         // The asset put into operation is the one received, so it cannot be put into operation
@@ -120,7 +119,11 @@ impl DocumentType for AssetCommissioning {
         .tables_of::<CommissioningTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let org = doc.org;
         let f = CommissioningLine::F;
@@ -143,148 +146,23 @@ impl DocumentType for AssetCommissioning {
         let threshold = policy.threshold_on(ctx, doc.date)?;
         let half = MNMA_HALF_SHARE.on(ctx, doc.date)?;
         let chart = ctx.chart()?;
-        let asset_field = CommissioningLine::F.asset.name();
+
         let mut set = MovementSet::new();
         for (i, line) in doc.table(CommissioningTables::F.assets)?.iter().enumerate() {
+            let refuse = |message| row_error(i, CommissioningLine::F.asset.name(), message);
             let card = row_card(ctx, &org, i, line.asset)?;
             let usage = state::usage(ctx, &org, card.id, ctx.at())?;
-            if usage.in_use {
-                let when = usage
-                    .commissioned_on
-                    .map(|d| format!(" {}", kernel::format_date_ua(d)))
-                    // saturate: the text of a message: a blank part is left out
-                    .unwrap_or_default();
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "{} уже введено в експлуатацію{when}; витрати на поліпшення включіть до первісної вартості документом «Поліпшення (модернізація) необоротних активів»",
-                        card.title()
-                    ),
-                ));
+            if let Some(message) = used_already(&card, &usage) {
+                return Err(refuse(message));
             }
-            if let Some((on, _)) = usage.held_for_sale {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "{} з {} утримується для продажу; повернення до експлуатації не підтримується — скасуйте проведення документа переведення",
-                        card.title(),
-                        kernel::format_date_ua(on)
-                    ),
-                ));
+            let cost = state::balances(ctx, &org, &card, ctx.at())?.capital;
+            if let Some(message) = unfit_cost(&card, cost, threshold) {
+                return Err(refuse(message));
             }
-            let b = state::balances(ctx, &org, &card, ctx.at())?;
-            let cost = b.capital;
-            if !cost.is_positive() {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "на рахунку {} немає вартості {}. Спершу проведіть «Надходження необоротних активів»",
-                        card.class.capital_account,
-                        card.title()
-                    ),
-                ));
+            if let Some(message) = unlawful_card(ctx, &card, cost, doc.date)? {
+                return Err(refuse(message));
             }
-            match card.class.threshold {
-                Threshold::Above if cost <= threshold => {
-                    return Err(row_error(
-                        i,
-                        asset_field,
-                        format!(
-                            "первісна вартість {} ({}) не перевищує вартісної межі {} з облікової політики; облікуйте об'єкт як МНМА на рахунку 112",
-                            card.title(),
-                            fmt_uah(cost),
-                            fmt_uah(threshold)
-                        ),
-                    ));
-                }
-                Threshold::NotAbove if cost > threshold => {
-                    return Err(row_error(
-                        i,
-                        asset_field,
-                        format!(
-                            "первісна вартість {} ({}) перевищує вартісну межу МНМА {} з облікової політики; облікуйте об'єкт як основний засіб (рахунки 103–109)",
-                            card.title(),
-                            fmt_uah(cost),
-                            fmt_uah(threshold)
-                        ),
-                    ));
-                }
-                // Within the threshold of its class, or a class without one.
-                Threshold::Above | Threshold::NotAbove | Threshold::None => {}
-            }
-            // The tax group by the cost on the date of commissioning: a fixed asset of пп. 14.1.138
-            // and the row of group 4 for computers (пп. 138.3.3).
-            if let Some(problem) = tax_group_cost_problem(ctx, &card, cost, doc.date)? {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "{}: {problem}. Змініть податкову групу в картці",
-                        card.title()
-                    ),
-                ));
-            }
-            // The production method in tax accounting is allowed only for a depreciation that
-            // starts after the switch `assets.tax_production_method` (ПКУ пп. 138.3.1 абз. 1); the
-            // depreciation starts on the day after the commissioning (НП(С)БО 7 п. 29 абз. 3).
-            if card.tax_method == Method::Production && !card.tax_one_off() {
-                let start = norms::production_start(doc.date);
-                if let Some(problem) = norms::tax_production_problem(ctx, start)? {
-                    return Err(row_error(
-                        i,
-                        asset_field,
-                        format!(
-                            "{}: {problem}; амортизація цього об'єкта починається {} — оберіть у картці інший податковий метод. Перехід наявних об'єктів на виробничий метод з II–IV кварталу 2020 року (п. 52 підрозд. 4 розд. XX ПКУ) програма не веде",
-                            card.title(),
-                            kernel::format_date_ua(start)
-                        ),
-                    ));
-                }
-            }
-            // The tax useful life must be lawful (ПКУ пп. 138.3.3: the accounting one, not less
-            // than the minimum of the group in force on the date of commissioning; п. 138.3.4). It
-            // is checked here because the card was checked on the day it was saved.
-            if let Some(problem) = tax_term_problem(ctx, &card, doc.date)? {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    term_error(&card, &problem, doc.date),
-                ));
-            }
-            // The tax residual value is the accounting one (ПКУ пп. 138.3.1): the card fills it, a
-            // card written before the rule may keep another.
-            if let Some(problem) = residual_problem(&card) {
-                return Err(row_error(i, asset_field, residual_error(&card, &problem)));
-            }
-            // A fixed asset serves more than one year (НП(С)БО 7 п. 4): the card refuses such a
-            // term, a card written before the rule may keep it.
-            if card.history.is_empty()
-                && is_short_life(card.account.code(), i64::from(card.life.get()))
-            {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "{}: строк корисного використання {} міс. не перевищує року — це не основний засіб (НП(С)БО 7 п. 4, пп. 14.1.138 ПКУ), а малоцінний та швидкозношуваний предмет (рахунок 22). Змініть строк у картці",
-                        card.title(),
-                        card.life
-                    ),
-                ));
-            }
-            if card.residual > cost || card.tax_residual > cost {
-                return Err(row_error(
-                    i,
-                    asset_field,
-                    format!(
-                        "ліквідаційна вартість {} перевищує первісну вартість {}",
-                        card.title(),
-                        fmt_uah(cost)
-                    ),
-                ));
-            }
+
             set.entry(
                 GlEntry::between(
                     card.account.clone(),
@@ -295,41 +173,143 @@ impl DocumentType for AssetCommissioning {
                 .cr_subs([card.id])
                 .content(format!("Введення в експлуатацію {}", card.title())),
             );
-            set.movement(InUseAttrs::receipt(card.id, doc.date));
+            set.movement(CommissionedOn(doc.date).receipt(card.id));
             set.movement(TaxRecord::cost(card.id, TaxOp::Commissioning, cost).receipt());
-            // 100 % or 50 % by the policy in force on the date of the document (НП(С)БО 7 п. 27
-            // абз. 2). A change of the method applies from the month after the decision, and the
-            // wear of earlier commissionings is not recalculated (НП(С)БО 7 п. 28; a change of an
-            // accounting estimate: НП(С)БО 6 п. 6–8, п. 14); the rule `assets.mnma_policy` checks
-            // that reposting reproduces it. The tax register of the groups 10, 11 follows the same
-            // method.
-            let accounting_first = if card.accounting_one_off() {
-                one_off_first(cost, policy.mnma_method, half)
-            } else {
-                Amount::ZERO
+            let part = LowValuePart {
+                first: one_off_first(cost, policy.mnma_method, half),
+                method: policy.mnma_method,
+                date: doc.date,
             };
-            let tax_first = if card.tax_one_off() {
-                one_off_first(cost, policy.mnma_method, half)
-            } else {
-                Amount::ZERO
-            };
-            if !(accounting_first.is_zero() && tax_first.is_zero()) {
-                let what = match policy.mnma_method {
-                    MnmaMethod::Full => "100% вартості",
-                    MnmaMethod::Half => "50% вартості при введенні в експлуатацію",
-                };
-                push_accrual(
-                    &mut set,
-                    &chart,
-                    &card,
-                    &depreciation_address(ctx, &card, Period::of(doc.date))?,
-                    accounting_first,
-                    tax_first,
-                    &format!("Амортизація {} ({what})", card.title()),
-                );
-            }
+            part.write_off(ctx, &mut set, &chart, &card)?;
         }
         Ok(set)
+    }
+}
+
+/// Why an asset in use or held for sale cannot be commissioned.
+fn used_already(card: &AssetCard, usage: &Usage) -> Option<String> {
+    if usage.in_use {
+        let when = match usage.commissioned_on {
+            Some(on) => format!(" {}", module_sdk_ledger::kernel::format_date_ua(on)),
+            None => String::new(),
+        };
+        return Some(format!(
+            "{} уже введено в експлуатацію{when}; витрати на поліпшення включіть до первісної вартості документом «Поліпшення (модернізація) необоротних активів»",
+            card.title()
+        ));
+    }
+    usage.held_for_sale.map(|(on, _)| {
+        format!(
+            "{} з {} утримується для продажу; повернення до експлуатації не підтримується — скасуйте проведення документа переведення",
+            card.title(),
+            module_sdk_ledger::kernel::format_date_ua(on)
+        )
+    })
+}
+
+/// Why the class of the asset does not fit its initial `cost`: there is none, or it is on the other
+/// side of the `threshold` of the accounting policy.
+fn unfit_cost(card: &AssetCard, cost: Amount, threshold: Amount) -> Option<String> {
+    if !cost.is_positive() {
+        return Some(format!(
+            "на рахунку {} немає вартості {}. Спершу проведіть «Надходження необоротних активів»",
+            card.class.capital_account,
+            card.title()
+        ));
+    }
+    match card.class.threshold {
+        Threshold::Above if cost <= threshold => Some(format!(
+            "первісна вартість {} ({}) не перевищує вартісної межі {} з облікової політики; облікуйте об'єкт як МНМА на рахунку 112",
+            card.title(),
+            fmt_uah(cost),
+            fmt_uah(threshold)
+        )),
+        Threshold::NotAbove if cost > threshold => Some(format!(
+            "первісна вартість {} ({}) перевищує вартісну межу МНМА {} з облікової політики; облікуйте об'єкт як основний засіб (рахунки 103–109)",
+            card.title(),
+            fmt_uah(cost),
+            fmt_uah(threshold)
+        )),
+        // Within the threshold of its class, or a class without one.
+        Threshold::Above | Threshold::NotAbove | Threshold::None => None,
+    }
+}
+
+/// Why the terms of the card are not lawful for an asset of `cost` commissioned on `date`.
+fn unlawful_card(
+    ctx: &PostingCtx<'_>,
+    card: &AssetCard,
+    cost: Amount,
+    date: Date,
+) -> Result<Option<String>> {
+    // The tax group by the cost on the date of commissioning: a fixed asset of пп. 14.1.138 and the
+    // row of group 4 for computers (пп. 138.3.3).
+    if let Some(problem) = tax_group_cost_problem(ctx, card, cost, date)? {
+        return Ok(Some(format!(
+            "{}: {problem}. Змініть податкову групу в картці",
+            card.title()
+        )));
+    }
+    // The production method in tax accounting is allowed only for a depreciation that starts after
+    // the switch `assets.tax_production_method` (ПКУ пп. 138.3.1 абз. 1); the depreciation starts on
+    // the day after the commissioning (НП(С)БО 7 п. 29 абз. 3).
+    if card.tax_method == Method::Production && !card.tax_one_off() {
+        let start = norms::production_start(date);
+        if let Some(problem) = norms::tax_production_problem(ctx, start)? {
+            return Ok(Some(format!(
+                "{}: {problem}; амортизація цього об'єкта починається {} — оберіть у картці інший податковий метод. Перехід наявних об'єктів на виробничий метод з II–IV кварталу 2020 року (п. 52 підрозд. 4 розд. XX ПКУ) програма не веде",
+                card.title(),
+                module_sdk_ledger::kernel::format_date_ua(start)
+            )));
+        }
+    }
+    if let Some(message) = unlawful_terms(ctx, card, date)? {
+        return Ok(Some(message));
+    }
+    Ok((card.residual > cost || card.tax_residual > cost).then(|| {
+        format!(
+            "ліквідаційна вартість {} перевищує первісну вартість {}",
+            card.title(),
+            fmt_uah(cost)
+        )
+    }))
+}
+
+/// The part of the cost of a low-value asset written off at its commissioning: 100 % or 50 % by the
+/// policy in force on the date of the document (НП(С)БО 7 п. 27 абз. 2). A change of the method
+/// applies from the month after the decision, and the wear of earlier commissionings is not
+/// recalculated (НП(С)БО 7 п. 28; a change of an accounting estimate: НП(С)БО 6 п. 6–8, п. 14); the
+/// rule `assets.mnma_policy` checks that reposting reproduces it. The tax register of the groups 10,
+/// 11 follows the same method.
+struct LowValuePart {
+    first: Amount,
+    method: MnmaMethod,
+    date: Date,
+}
+
+impl LowValuePart {
+    /// Posts the part for an asset that either accounting writes off at once.
+    fn write_off(
+        &self,
+        ctx: &PostingCtx<'_>,
+        set: &mut MovementSet,
+        chart: &Chart,
+        card: &AssetCard,
+    ) -> Result<()> {
+        let part = |one_off| if one_off { self.first } else { Amount::ZERO };
+        let (accounting, tax) = (part(card.accounting_one_off()), part(card.tax_one_off()));
+        if accounting.is_zero() && tax.is_zero() {
+            return Ok(());
+        }
+
+        let what = match self.method {
+            MnmaMethod::Full => "100% вартості",
+            MnmaMethod::Half => "50% вартості при введенні в експлуатацію",
+        };
+        let address = depreciation_address(ctx, card, Period::of(self.date))?;
+        let content = format!("Амортизація {} ({what})", card.title());
+        push_accrual(set, chart, card, &address, accounting, tax, &content);
+        Ok(())
     }
 }
 
@@ -340,7 +320,7 @@ pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
 }
 
 /// «Введення в експлуатацію необоротних активів» на підставі a document of the module: the assets of
-/// its rows, each once (`engine::typed::FromBasis`).
+/// its rows, each once (`module_sdk_ledger::typed::FromBasis`).
 impl<B> FromBasis<B> for AssetCommissioning
 where
     B: AssetSource + Basis<Read = DocDraft<B>>,
@@ -348,7 +328,7 @@ where
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let (org, date) = (doc.org, doc.date);
@@ -367,14 +347,14 @@ where
     }
 }
 
-/// The invariants of «Введення в експлуатацію необоротних активів» (`engine::typed::DocInvariants`):
-/// the rows of assets.
+/// The invariants of «Введення в експлуатацію необоротних активів»
+/// (`module_sdk_ledger::typed::DocInvariants`): the rows of assets.
 impl DocInvariants for AssetCommissioning {
     type Reading = DocDraft<AssetCommissioning>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;

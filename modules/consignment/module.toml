@@ -2,5 +2,6 @@ code = "consignment"
 name = "Комісія і переробка"
 tier = "ledger"
 type = "ConsignmentModule"
+sdk = "2.x"
 order = 220
 requires = ["inventory"]

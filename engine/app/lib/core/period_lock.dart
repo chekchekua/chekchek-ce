@@ -108,29 +108,6 @@ DraftDate draftDateFor(Period period, String today, String? lockDate) {
   );
 }
 
-/// The date of a document entered «на підставі» a document dated [sourceDate]
-/// (the same rule for every type): the date of a new draft ([draftDate] of
-/// [draftDateFor]), but no earlier than the base document, so a return is no
-/// earlier than its sale, and a customs declaration no earlier than its
-/// receipt. If the working period is locked ([draftDate] is `null`), it is the
-/// base document's date, and a locked day is replaced by the first open one,
-/// `lockDate + 1`. The server keeps the same lower bound (`doc.new {basedOn}`).
-String? basedOnDraftDate(
-  String? draftDate,
-  String sourceDate,
-  String? lockDate,
-) {
-  if (sourceDate.isEmpty) return draftDate;
-  var date = draftDate ?? sourceDate;
-  if (date.compareTo(sourceDate) < 0) date = sourceDate;
-  if (isDateLocked(date, lockDate)) {
-    final lock = Fmt.parseIso(lockDate);
-    if (lock == null) return draftDate;
-    date = Fmt.iso(DateTime(lock.year, lock.month, lock.day + 1));
-  }
-  return date;
-}
-
 /// The last day of the month before [start], the usual date of the balances
 /// (the day before accounting starts). It dates the opening balances of
 /// «Перенесення з BAS / 1С» and of a new «Введення залишків необоротних

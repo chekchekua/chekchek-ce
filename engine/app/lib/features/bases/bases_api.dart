@@ -630,6 +630,19 @@ class BasesApi {
     );
   }
 
+  /// Whether the server fills the demo data of the database now (`job.list`):
+  /// its steps continue when no client asks, so a page loaded again finds the
+  /// filling under way.
+  Future<bool> demoFills() async {
+    final jobs = await rpc.call('job.list', const <String, Object?>{});
+    if (jobs is! List) return false;
+    return jobs.whereType<Map<Object?, Object?>>().any((job) {
+      final r = JsonReader(job.cast<String, Object?>());
+      return r.optString('method') == 'demo.extend' &&
+          JobState.parse(r.optString('state')) == JobState.running;
+    });
+  }
+
   Future<void> rename(String id, String name) =>
       rpc.call('infobase.rename', {'id': id, 'name': name});
 

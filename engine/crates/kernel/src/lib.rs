@@ -17,6 +17,8 @@
 //! [`dates`] provides total operations on dates (the first and last day of a month, quarter or
 //! year; steps by days and months) and [`date!`], a constant date checked by the compiler.
 //!
+//! [`code_enum`] is a list of codes: an `enum` whose values are stored and sent as codes.
+//!
 //! [`count`] converts lengths, line numbers, page bounds and iterator counts without `as`.
 //!
 //! [`requisites`] holds the check-digit rules of ЄДРПОУ, РНОКПП and IBAN.
@@ -65,6 +67,7 @@
 )]
 
 pub mod business_time;
+pub mod code_enum;
 pub mod count;
 pub mod dates;
 mod error;
@@ -87,6 +90,7 @@ pub mod values;
 pub use uk_words as words;
 
 pub use chrono::NaiveDate as Date;
+pub use code_enum::CodeEnum;
 pub use error::KernelError;
 pub use id::Id;
 pub use moment::{Moment, MomentBound};

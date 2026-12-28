@@ -1,0 +1,42 @@
+# The zone `mod-fop` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/fop/backend/src/closing/fop_income_check.rs 2
+modules/fop/backend/src/closing/fop_military_levy.rs 1
+modules/fop/backend/src/closing/fop_single_tax.rs 1
+modules/fop/backend/src/documents/fop_declaration/fill.rs 4
+modules/fop/backend/src/documents/fop_declaration/mod.rs 3
+modules/fop/backend/src/documents/fop_declaration/print/fop_declaration_form.rs 6
+modules/fop/backend/src/documents/fop_esv_base/mod.rs 4
+modules/fop/backend/src/documents/fop_income_entry/mod.rs 2
+modules/fop/backend/src/documents/fop_opening/mod.rs 9
+modules/fop/backend/src/documents/fop_tax_status/mod.rs 2
+modules/fop/backend/src/documents/mod.rs 1
+modules/fop/backend/src/domain/calendar.rs 1
+modules/fop/backend/src/domain/declaration.rs 5
+modules/fop/backend/src/domain/esv.rs 1
+modules/fop/backend/src/domain/income_split.rs 2
+modules/fop/backend/src/domain/lease_depreciation.rs 1
+modules/fop/backend/src/model/choice.rs 2
+modules/fop/backend/src/model/status.rs 6
+modules/fop/backend/src/print/common.rs 1
+modules/fop/backend/src/queries/activity.rs 1
+modules/fop/backend/src/queries/commission_twice.rs 1
+modules/fop/backend/src/queries/esv.rs 1
+modules/fop/backend/src/queries/fixed_month.rs 2
+modules/fop/backend/src/queries/income.rs 1
+modules/fop/backend/src/queries/limit.rs 4
+modules/fop/backend/src/queries/obligations.rs 1
+modules/fop/backend/src/queries/opening.rs 12
+modules/fop/backend/src/queries/prior_refunds.rs 1
+modules/fop/backend/src/registers/fop_income.rs 3
+modules/fop/backend/src/reports/fop_budget_settlements.rs 2
+modules/fop/backend/src/reports/fop_declaration_preview.rs 1
+modules/fop/backend/src/reports/fop_income_book/mod.rs 3
+modules/fop/backend/src/reports/fop_income_expense_book.rs 6
+modules/fop/backend/src/reports/fop_limit_monitor.rs 3
+modules/fop/backend/src/reports/mod.rs 2
+modules/fop/backend/src/rules/esv_minimum.rs 2
+modules/fop/backend/src/setup/samples.rs 3
+modules/fop/backend/src/setup/wizard.rs 6
+modules/fop/backend/src/usecases/kept.rs 1

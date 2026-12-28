@@ -35,18 +35,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-/// The zone of the query layer (its relations are being rewritten; the report builder reads
-/// through them): converted there to the generator of the keys, by name.
-const QUERY_LAYER: &str = "the query layer: its relations (Relation::Docs, Raw::Json) and the \
-                     report builder read the bodies by JSON until they are rewritten, the keys of \
-                     the generator come with it";
-
-/// The folder of the query layer is a zone of another package, not a file of a planned
-/// change: `Pending::zone`.
-const PENDING: &[Pending] = &[Pending::zone(
-    "engine/crates/engine/src/platform/ledger/query/",
-    QUERY_LAYER,
-)];
+const PENDING: &[Pending] = &[];
 
 /// The JSON functions of SQL that read a JSON value.
 const FUNCTIONS: &[&str] = &[

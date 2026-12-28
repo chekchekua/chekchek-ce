@@ -3,7 +3,7 @@
 
 Передача комісіонеру, його звіт і повернення, давальницька сировина, запаси в агентів
 
-[← Зміст](README.md). Методів: 1; типів документів: 7; звітів: 1. Для агента те саме дає `api.module {code: "consignment"}`.
+[← Зміст](README.md). Методів: 1; типів документів: 13; звітів: 1. Для агента те саме дає `api.module {code: "consignment"}`.
 
 ## Типи документів
 
@@ -16,6 +16,12 @@
 | `doc:consignment.processing_receipt` | Надходження з переробки | так |  |
 | `doc:consignment.processing_return` | Повернення матеріалів з переробки | так | `consignment.goods.fill` |
 | `doc:consignment.agent_stock_writeoff` | Списання запасів у комісіонера (переробника) | так | `consignment.goods.fill` |
+| `doc:consignment.tolling_receipt` | Прийняття сировини в переробку | так |  |
+| `doc:consignment.tolling_report` | Звіт переробника | так |  |
+| `doc:consignment.goods_receipt` | Прийняття товарів на комісію | так |  |
+| `doc:consignment.goods_sale` | Продаж товарів комітента | так |  |
+| `doc:consignment.committent_report` | Звіт комітентові | так | `consignment.goods.fill` |
+| `doc:consignment.goods_return` | Повернення товарів комітентові | так | `consignment.goods.fill` |
 
 ## Звіти
 
@@ -25,15 +31,15 @@
 
 ## Методи
 
-- [`consignment.goods.fill`](#consignmentgoodsfill) — Рядки документа із залишку запасів у комісіонера (переробника) за договором на дату документа, без запису
+- [`consignment.goods.fill`](#consignmentgoodsfill) — Рядки документа із залишку за договором на дату документа, без запису
 
 ### consignment.goods.fill
 
-Рядки документа із залишку запасів у комісіонера (переробника) за договором на дату документа, без запису
+Рядки документа із залишку за договором на дату документа, без запису
 
-> Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
+> Запаси в комісіонера (переробника), продані й не показані у звіті товари комітента або товари комітента на 024.  Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
 
-вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `consignment.report`, `consignment.return`, `consignment.processing_return`, `consignment.agent_stock_writeoff`.
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `consignment.report`, `consignment.return`, `consignment.processing_return`, `consignment.agent_stock_writeoff`, `consignment.committent_report`, `consignment.goods_return`.
 
 | Параметр | Тип | Обов'язковий | Назва | LIVR |
 |---|---|---|---|---|

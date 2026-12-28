@@ -9,12 +9,13 @@ pub mod print {
     pub mod processing_return_waybill;
 }
 
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::{StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldSet, FromBasis, Kind, NoFields, Ref,
     Remainder, TableSet, Taken,
 };
@@ -24,7 +25,7 @@ use super::common::{DealDraft, GoodsItem, check_agent, check_goods, line_no, loa
 use crate::model::AgentKind;
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ProcessingReturn => header = ProcessingReturnHeader, tables = ProcessingReturnTables, totals = NoFields
 );
 
@@ -34,7 +35,7 @@ pub struct ProcessingReturnHeader {
     /// The processor, the deal party; filled from the contract while blank.
     #[field(
         label = "Переробник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::PROCESSOR, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -87,6 +88,21 @@ impl DocumentType for ProcessingReturnType {
         .tables_of::<ProcessingReturnTables>()
     }
 
+    /// «На підставі» a posted transfer: the rows are what is left of it in the books.
+    fn based_on_check(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        src: &Document,
+    ) -> Result<BasedOnCheck> {
+        Ok(if src.is_posted() {
+            BasedOnCheck::available()
+        } else {
+            BasedOnCheck::available()
+                .needs_post()
+                .reason("Повернення матеріалів складається за проведеною передачею в переробку")
+        })
+    }
+
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         let h = ProcessingReturnHeader::read(&doc.header)?;
         let goods = ProcessingReturnTables::read(&doc.tables)?.goods;
@@ -125,15 +141,16 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .moves_stock();
 }
 
-/// Invariants of a return from processing on its structure (`engine::typed::DocInvariants`): the
-/// processing contract and the production stock that a processor keeps. The document is read as a
-/// draft, so these errors come together with the generic ones.
+/// Invariants of a return from processing on its structure
+/// (`module_sdk_ledger::typed::DocInvariants`): the processing contract and the production stock
+/// that a processor keeps. The document is read as a draft, so these errors come together with the
+/// generic ones.
 impl DocInvariants for ProcessingReturn {
     type Reading = DocDraft<ProcessingReturn>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = ProcessingReturnHeader::F;
@@ -156,22 +173,23 @@ impl DocInvariants for ProcessingReturn {
 }
 
 /// «Повернення матеріалів з переробки» на підставі «Передачі в переробку»: the processor, the
-/// contract, the warehouse and the materials of the transfer.
+/// contract, the warehouse and what the processor still has of the materials.
 impl FromBasis<ProcessingTransfer> for ProcessingReturn {
     fn from_basis(
         basis: &DocDraft<ProcessingTransfer>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = ProcessingReturnHeader::F;
         super::processing_transfer::copy_deal(basis, doc, f.counterparty, f.contract, f.warehouse);
-        super::processing_transfer::copy_materials(
+        super::processing_transfer::copy_materials_left(
+            ctx,
             basis,
+            taken,
             doc,
             ProcessingReturnTables::F.goods,
             |_| {},
-        );
-        Ok(taken.whole())
+        )
     }
 }

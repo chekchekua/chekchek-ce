@@ -3,7 +3,7 @@
 //! lag (`payroll.indexation_lag_months`).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::model::norms as payroll_norms;
 
@@ -15,7 +15,10 @@ use crate::payroll::model::norms as payroll_norms;
 /// from that month: п. 1-1 Порядку № 1078 continues the count from the base month and does not go
 /// back to the employee's base month from before the law. So a date after the end of the last
 /// version reads the last version that started before it.
-pub(crate) fn reset_month(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Result<Option<Period>> {
+pub(crate) fn reset_month(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    on: NaiveDate,
+) -> Result<Option<Period>> {
     let norm = payroll_norms::INDEXATION_RESET_MONTH;
     if let Some(month) = norm.on(ctx, on)? {
         return Ok(Some(month));
@@ -33,7 +36,7 @@ pub(crate) fn reset_month(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Resu
 }
 
 /// The indexation lag on a date (`payroll.indexation_lag_months`), as a shift in months.
-pub(super) fn lag_months(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Result<i32> {
+pub(super) fn lag_months(ctx: &dyn module_sdk_ledger::BoundedReads, on: NaiveDate) -> Result<i32> {
     let n = payroll_norms::INDEXATION_LAG_MONTHS.on(ctx, on)?;
     i32::try_from(n).map_err(|_| {
         Error::business(format!(

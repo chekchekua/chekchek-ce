@@ -1,0 +1,65 @@
+# The zone `server` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/server/src/access.rs 1
+engine/crates/server/src/api_docs.rs 12
+engine/crates/server/src/app_mode.rs 3
+engine/crates/server/src/auth.rs 4
+engine/crates/server/src/auth_agents.rs 1
+engine/crates/server/src/auth_delegated.rs 5
+engine/crates/server/src/backups.rs 13
+engine/crates/server/src/body.rs 3
+engine/crates/server/src/bug_report/body.rs 9
+engine/crates/server/src/bug_report/github.rs 12
+engine/crates/server/src/bug_report/mod.rs 4
+engine/crates/server/src/bug_report/relay.rs 11
+engine/crates/server/src/cli.rs 17
+engine/crates/server/src/compress.rs 1
+engine/crates/server/src/config.rs 20  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/consent.rs 1
+engine/crates/server/src/ctx.rs 1
+engine/crates/server/src/demo_image.rs 8
+engine/crates/server/src/desktop.rs 1
+engine/crates/server/src/directory.rs 2
+engine/crates/server/src/dispatch.rs 1  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/help/library.rs 6
+engine/crates/server/src/help/mod.rs 10
+engine/crates/server/src/help/search.rs 31
+engine/crates/server/src/instance.rs 2
+engine/crates/server/src/jobs/heavy.rs 1
+engine/crates/server/src/jobs/maintenance.rs 9
+engine/crates/server/src/jobs/mod.rs 19
+engine/crates/server/src/jobs/service_writes.rs 1
+engine/crates/server/src/lib.rs 9
+engine/crates/server/src/local_token.rs 1
+engine/crates/server/src/logging.rs 5
+engine/crates/server/src/modules.rs 1
+engine/crates/server/src/paths.rs 1
+engine/crates/server/src/pool.rs 8
+engine/crates/server/src/portable.rs 1
+engine/crates/server/src/profile.rs 5  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/reference_data.rs 1
+engine/crates/server/src/rpc/completion.rs 4  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/rpc/engine_path.rs 1  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/rpc/hide.rs 2  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/rpc/token.rs 2  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/samples.rs 7
+engine/crates/server/src/secrets.rs 3
+engine/crates/server/src/serve.rs 3  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/services.rs 6
+engine/crates/server/src/slug.rs 2
+engine/crates/server/src/steps.rs 4
+engine/crates/server/src/templates.rs 9
+engine/crates/server/src/update_check.rs 4
+engine/crates/server/src/usecases/auth/first_user_create.rs 1
+engine/crates/server/src/usecases/auth/login.rs 1
+engine/crates/server/src/usecases/auth/mod.rs 1
+engine/crates/server/src/usecases/bug/mod.rs 1
+engine/crates/server/src/usecases/bug/report.rs 10
+engine/crates/server/src/usecases/bug/token_reset.rs 1
+engine/crates/server/src/usecases/help/page_get.rs 3
+engine/crates/server/src/usecases/infobase/derived_rebuild.rs 1
+engine/crates/server/src/usecases/infobase/restore.rs 1  # growth: update after 0.23.0: written before the rule
+engine/crates/server/src/usecases/presence/mod.rs 1
+engine/crates/server/src/usecases/server/agent_setup_get.rs 2
+engine/crates/server/src/usecases/session/mod.rs 1

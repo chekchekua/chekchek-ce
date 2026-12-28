@@ -17,26 +17,7 @@
 //! that ties a column of an open list to another column names the values it speaks of and says
 //! nothing about values to come.
 
-/// A list of codes: the values of an `enum` without fields and the code each is stored as.
-pub trait CodeEnum: Sized + Copy + 'static {
-    /// All codes, in the order of the enum.
-    const CODES: &'static [&'static str];
-    /// Whether the list is closed, that is, fixed by the law or the model, so that its column has a
-    /// `CHECK` of [`CodeEnum::CODES`].
-    const CLOSED: bool;
-
-    /// The code the value is stored as.
-    fn code(self) -> &'static str;
-
-    /// The value for a code; `None` if the code is not on the list.
-    fn parse(code: &str) -> Option<Self>;
-
-    /// The code as a parameter of SQL (`DocStatus::Posted.sql()`), never a literal in the text
-    /// of a query (the lint `literal-codes`).
-    fn sql(self) -> &'static str {
-        self.code()
-    }
-}
+pub use kernel::code_enum::{CodeEnum, unique_codes};
 
 /// Reads the value of the code stored in column `idx` of `row`. A code not on the list is a read
 /// error, never a default value: the `CHECK` of a closed list keeps such a code out of the
@@ -54,32 +35,9 @@ pub fn read<T: CodeEnum>(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Resul
 
 pub use crate::table::{are_value_codes, is_value_code};
 
-/// Whether `codes` has no code twice (the derives check it in a `const`).
-#[doc(hidden)]
-pub const fn unique_codes(codes: &[&str]) -> bool {
-    let mut i = 0;
-    while i < codes.len() {
-        let mut j = i + 1;
-        while j < codes.len() {
-            if crate::table::same_str(codes[i], codes[j]) {
-                return false;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn codes_are_unique_or_not() {
-        assert!(unique_codes(&["A", "P", "AP"]));
-        assert!(!unique_codes(&["A", "P", "A"]));
-    }
 
     #[test]
     fn a_value_code_is_upper_snake() {

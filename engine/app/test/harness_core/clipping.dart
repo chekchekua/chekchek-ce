@@ -5,10 +5,12 @@
 // A harness never asserts (test/architecture/a4_rules.dart): these are lookups,
 // and the checks are in the tests.
 
+import 'dart:math' as math;
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' show Tooltip;
-import 'package:oblik/core/ui/ds/grid/grid_header_label/grid_header_label.dart';
+import 'package:oblik/core/ui/ds/ds.dart';
 
 import 'core.dart';
 
@@ -119,6 +121,71 @@ extension Clipping on Harness {
     for (final c in clippedTexts())
       if (c.inCell && c.ellipsis) c,
   ];
+}
+
+/// The room a column of a table leaves beside its widest text now shown.
+class ColumnRoom {
+  const ColumnRoom({
+    required this.table,
+    required this.column,
+    required this.width,
+    required this.spare,
+    required this.cut,
+  });
+
+  /// The identifier of the table (`grid:sales`, `table:goods`).
+  final String table;
+  final String column;
+
+  final double width;
+
+  /// Pixels that no cell of the column now built uses.
+  final double spare;
+
+  /// A text of the column that is not shown whole; `null` if all are.
+  final String? cut;
+}
+
+/// The columns of the tables under a component, by their cells.
+extension ColumnRooms on Harness {
+  static final _cell = RegExp(
+    r'^(grid:.+|table:[^/]+)/(\d+)/(?:field:)?([^/]+)$',
+  );
+
+  List<ColumnRoom> columnRooms() {
+    final spare = <(String, String), double>{};
+    final cut = <(String, String), String>{};
+    final widths = <(String, String), double>{};
+    for (final e in descendantsOf(element)) {
+      if (e.widget case Semantics(:final properties)) {
+        final m = _cell.firstMatch(properties.identifier ?? '');
+        final box = e.findRenderObject();
+        if (m == null || box is! RenderBox || !box.hasSize) continue;
+        final key = (m[1]!, m[3]!);
+        var used = 0.0;
+        for (final d in descendantsOf(e)) {
+          if (d is! RenderObjectElement) continue;
+          final p = d.renderObject;
+          if (p is! RenderParagraph || !p.attached || !p.hasSize) continue;
+          used += p.getMaxIntrinsicWidth(double.infinity);
+          if (_clipOf(p) != null) cut[key] = p.text.toPlainText();
+        }
+        final left = box.size.width - 2 * DsGrid.cellPaddingX - used;
+        widths[key] = box.size.width;
+        spare[key] = math.min(spare[key] ?? double.infinity, left);
+      }
+    }
+    return [
+      for (final MapEntry(key: (table, column), :value) in spare.entries)
+        ColumnRoom(
+          table: table,
+          column: column,
+          width: widths[(table, column)]!,
+          spare: math.max(0, value),
+          cut: cut[(table, column)],
+        ),
+    ];
+  }
 }
 
 /// How a paragraph is cut; `null` if it is shown in full.

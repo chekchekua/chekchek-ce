@@ -2,13 +2,15 @@
 //! reconciliation of registers with their accounts and the posting purity check.
 
 mod reconciliation_get;
+mod repost_changes;
 mod repost_start;
 mod start;
 
 pub use reconciliation_get::{
     IntegrityReconciliationGet, ReconcileInput, ReconcileOutput, ReconcileRow,
-    reconcile as reconcile_mirrors,
+    reconcile as reconcile_mirrors, reconcile_all,
 };
+pub use repost_changes::RepostChange;
 pub(crate) use repost_start::repost_check;
 pub use repost_start::{
     IntegrityRepostStart, RepostCheckInput, RepostCheckOutput, RepostCursor, RepostDifference,

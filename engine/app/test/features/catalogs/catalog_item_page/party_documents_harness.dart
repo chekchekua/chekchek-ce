@@ -1,7 +1,7 @@
 // Harness of a party's documents in its card (`PartyDocumentsPanel`):
 // «Документи» of a counterparty and of an employee.
 import 'package:material_ui/material_ui.dart';
-import 'package:oblik/features/catalogs/catalog_item_page/party_documents_panel.dart';
+import 'package:oblik/core/ui/catalog_panels/party_documents_panel.dart';
 
 import '../../../harness_core/harness.dart';
 

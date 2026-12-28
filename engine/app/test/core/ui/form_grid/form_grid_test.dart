@@ -260,6 +260,8 @@ void main() {
       expect(body.rest.rect.bottom, 550);
       // The fields scroll: 700 in 400.
       expect(body.scrollExtent, 300);
+      // They know it, so a form can fold those that are not its main ones.
+      expect(body.first(FormRoomHarness.kind).height, 400);
     });
 
     // «Роботи виконано з / по» of an act of a civil contract at

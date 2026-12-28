@@ -4,19 +4,19 @@
 //! `0` for a switch, a variant code for a choice, rows by their columns for a list) is rejected
 //! with code 1001.
 
-use engine::kernel::{Amount, Days};
 use mod_template::model::norms::{
     FEE_CAP, NOTICE_DAYS, RETURN_ORDER, ReturnOrder, TERM_MOVES, VALUE_CLASSES, ValueClass,
 };
+use module_sdk_ledger::kernel::{Amount, Days};
 use serde_json::json;
 
 use super::support::app;
 
-fn date(s: &str) -> kernel::Date {
+fn date(s: &str) -> module_sdk_ledger::kernel::Date {
     s.parse().unwrap()
 }
 
-fn set(t: &mut engine::testing::TestApp, code: &str, from: &str, value: &str) {
+fn set(t: &mut module_sdk_ledger::testing::TestApp, code: &str, from: &str, value: &str) {
     t.ok(
         "norms.versions.set",
         json!({"code": code, "validFrom": from, "value": value, "legalRef": "Приклад шаблону"}),
@@ -182,7 +182,7 @@ fn each_form_is_read_by_its_key_as_its_type() {
 #[test]
 fn a_value_not_of_the_form_is_refused() {
     let mut t = app();
-    let refused = |t: &mut engine::testing::TestApp, code: &str, value: &str| {
+    let refused = |t: &mut module_sdk_ledger::testing::TestApp, code: &str, value: &str| {
         let e = t.err(
             "norms.versions.set",
             json!({"code": code, "validFrom": "2026-01-01", "value": value, "legalRef": "Приклад"}),

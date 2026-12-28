@@ -16,6 +16,10 @@
 //! * `engine.off_balance_not_negative`: an off-balance account (class 0, the simple system:
 //!   receipts and disposals on one account, Інструкція № 291 клас 0) has no negative balance; 04
 //!   «Непередбачені активи й зобов'язання» holds assets and liabilities and is left out;
+//! * `engine.currency_money_on_hryvnia_account`: a bank account or a cash desk in a currency has no
+//!   balance on a hryvnia sub-account (301, 311; Інструкція № 291 рах. 30, 31; Закон № 996-XIV
+//!   ст. 9 ч. 3): there the balance has no amount in the currency, so nothing revalues it. «Введення
+//!   залишків» posted such a balance when the currency of its row was blank;
 //! * `engine.contra_not_exceeding_base`: a contra account is not larger than its base per key: the
 //!   wear of a fixed asset (13) not larger than its cost (10, 11, 12; НП(С)БО 7 п. 4 — сума, яка
 //!   амортизується, не більша за первісну вартість), the reserve of doubtful debts (38) of a
@@ -42,6 +46,8 @@ use super::links::value;
 
 use super::books::balances_at;
 use super::{REDACTION_996, SINCE};
+use crate::accounting::format::money;
+use crate::accounting::fx;
 use crate::accounts::AccountKind;
 use crate::error::Result;
 use crate::fields::Fields;
@@ -168,6 +174,15 @@ struct SideFigures<'a, K: Serialize> {
 struct BalanceFigures<'a, K: Serialize> {
     account: &'a str,
     key: K,
+    balance: Amount,
+}
+
+/// The details of an `engine.currency_money_on_hryvnia_account` finding.
+#[derive(Serialize)]
+struct CurrencyMoneyFigures<'a> {
+    account: &'a str,
+    holder: Id,
+    currency: String,
     balance: Amount,
 }
 
@@ -325,7 +340,7 @@ impl Invariant for BalanceSideByKind {
             out.push(
                 Finding::new(format!(
                     "{side} сальдо {} на {kind} рахунку {account} «{}»{place}",
-                    crate::accounting::format::money(net.abs()),
+                    money(net.abs()),
                     acc.name
                 ))
                 .key(value(&AccountKey {
@@ -340,6 +355,105 @@ impl Invariant for BalanceSideByKind {
                     account: &account,
                     key: &key,
                     kind: acc.kind.code(),
+                    balance: net,
+                })),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `engine.currency_money_on_hryvnia_account`.
+pub struct CurrencyMoneyOnHryvniaAccount;
+
+impl Invariant for CurrencyMoneyOnHryvniaAccount {
+    fn code(&self) -> &str {
+        "engine.currency_money_on_hryvnia_account"
+    }
+
+    fn label(&self) -> &str {
+        "Залишок валютного рахунку чи каси — на валютному субрахунку"
+    }
+
+    fn norm(&self) -> &str {
+        "Інструкція № 291 рах. 30, 31 (302, 312 — кошти в іноземній валюті); Закон № 996-XIV ст. 9 ч. 3 (операції в іноземній валюті — також у валюті розрахунків); НП(С)БО 21 п. 7 а), 8"
+    }
+
+    fn kind(&self) -> InvariantKind {
+        InvariantKind::State
+    }
+
+    fn meta(&self) -> RuleMeta {
+        let (y, m, d) = REDACTION_996;
+        RuleMeta::of(self)
+            .norm(Basis::verified("Закон № 996-XIV", "ст. 9 ч. 3", y, m, d))
+            .also(Basis::verified(
+                "Інструкція № 291",
+                "рах. 30, 31",
+                2025,
+                12,
+                23,
+            ))
+            .area("cash")
+            .level(Level::L3)
+            // The documents refuse such a balance; the one of an earlier version is reported, and
+            // its closed months stay as they are.
+            .gate(Gate::Integrity)
+            .outcome(Outcome::Warn)
+            .since("0.24.4")
+            .cost(Cost::PerOrgPeriod)
+            .accounts(&[acc::CASH.code(), acc::BANK_ACCOUNTS.code()])
+            .violation_test("engine/crates/engine/tests/it/integrity_core_rules.rs::a_currency_bank_account_with_a_balance_on_311_is_reported")
+    }
+
+    fn check_state(
+        &self,
+        ctx: &CheckCtx<'_>,
+        org: &Id,
+        area: &Area,
+        out: &mut Vec<Finding>,
+    ) -> Result<()> {
+        for ((account, key), net) in holder_balances(ctx, org, area)? {
+            let Some(acc) = ctx.chart.get(&account).filter(|a| !a.currency) else {
+                continue;
+            };
+            let kinds = [acc::CASH.code(), acc::BANK_ACCOUNTS.code()];
+            if !kinds.iter().any(|a| ctx.chart.is_under(&account, a)) {
+                continue;
+            }
+            let holder = key.first().and_then(|v| v.as_deref());
+            let what = "аналітика «Каса / банківський рахунок» проводки";
+            let Some(holder) = crate::stored_id(holder, what)? else {
+                continue;
+            };
+            let Some(currency) = fx::foreign_currency(&ctx.read, &holder)? else {
+                continue;
+            };
+
+            let own = if ctx.chart.is_under(&account, acc::CASH.code()) {
+                acc::CASH_FOREIGN.code()
+            } else {
+                "312"
+            };
+            out.push(
+                Finding::new(format!(
+                    "«{}» — у валюті {currency}, а залишок {} стоїть на гривневому рахунку {account} «{}»: суми у валюті він не має, тож переоцінка його не бачить",
+                    ctx.name(&holder.to_string()),
+                    money(net),
+                    acc.name
+                ))
+                .key(value(&AccountKey {
+                    account: &account,
+                    key: &key,
+                }))
+                .magnitude(net.decimal().abs())
+                .cause("«Введення залишків» проводило рядок «Грошові кошти» без валюти в гривні, хоча рахунок чи каса — у валюті")
+                .fix(format!("Відкрийте «Введення залишків», скасуйте проведення, вкажіть у рядку валюту {currency} і суму у валюті й проведіть документ знову: залишок стане на {own}. Якщо період закрито — спершу відкрийте його"))
+                .link(card(org, &account, area))
+                .details(value(&CurrencyMoneyFigures {
+                    account: &account,
+                    holder,
+                    currency,
                     balance: net,
                 })),
             );
@@ -407,7 +521,7 @@ impl Invariant for OffBalanceNotNegative {
             out.push(
                 Finding::new(format!(
                     "Від'ємний залишок {} на позабалансовому рахунку {account} «{}»{place}",
-                    crate::accounting::format::money(net),
+                    money(net),
                     acc.name
                 ))
                 .key(value(&AccountKey {
@@ -493,9 +607,9 @@ fn contra_message(b: &BoundBreach<'_>) -> String {
     format!(
         "Сальдо рахунку {} ({label}: {shown}) {} більше за сальдо рахунків {} {}",
         b.bound.name,
-        crate::accounting::format::money(Amount::new(b.subject.decimal())),
+        money(Amount::new(b.subject.decimal())),
         b.bound.limit_name,
-        crate::accounting::format::money(Amount::new(b.limit.decimal()))
+        money(Amount::new(b.limit.decimal()))
     )
 }
 
@@ -620,7 +734,6 @@ impl Invariant for OpeningAccountZero {
             .transpose()?
             == Some(crate::core_catalogs::OrgKind::Fop);
         if fop {
-            let money = crate::accounting::format::money;
             out.push(
                 Finding::new(format!(
                     "Допоміжний рахунок 00 має сальдо {}: різницю вступних залишків не записано як власні кошти підприємця",
@@ -653,7 +766,7 @@ impl Invariant for OpeningAccountZero {
         out.push(
             Finding::new(format!(
                 "Допоміжний рахунок 00 має сальдо {}: введені залишки не збалансовані",
-                crate::accounting::format::money(net)
+                money(net)
             ))
             .key(value(&OpeningKey {
                     account: OPENING_ACCOUNT,
@@ -663,12 +776,12 @@ impl Invariant for OpeningAccountZero {
             .fix(if net.is_negative() {
                 format!(
                     "Додайте у «Введення залишків» рядок капіталу Кт 40х «Зареєстрований (пайовий) капітал» або Кт 441 «Прибуток нерозподілений» на {} чи виправте помилковий залишок: місяць закриється, коли сальдо рахунку 00 стане нульовим",
-                    crate::accounting::format::money(-net)
+                    money(-net)
                 )
             } else {
                 format!(
                     "Додайте у «Введення залишків» рядок Дт 442 «Непокриті збитки» на {} (або зменшіть капітал 40х) чи виправте помилковий залишок: місяць закриється, коли сальдо рахунку 00 стане нульовим",
-                    crate::accounting::format::money(net)
+                    money(net)
                 )
             })
             .link(card(org, OPENING_ACCOUNT, area))

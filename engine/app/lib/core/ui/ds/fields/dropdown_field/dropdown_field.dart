@@ -58,6 +58,7 @@ class DsDropdownField<T> extends StatefulWidget {
     this.focusNode,
     this.autofocus = false,
     this.optionHint,
+    this.valueLines = 1,
   });
 
   /// The variants; the text of an item (its `Text` child) is what typing
@@ -85,6 +86,10 @@ class DsDropdownField<T> extends StatefulWidget {
   /// The explanation of a variant (none if `null` or empty); see the class
   /// docs.
   final String? Function(T? value)? optionHint;
+
+  /// How many lines the chosen value may take in the field: a field that grows
+  /// shows a long name whole where the row has no place for it on one line.
+  final int valueLines;
 
   /// Key of the open list (tests find its variants under it).
   static const listKey = Key('ds-dropdown-list');
@@ -516,7 +521,11 @@ class _DsDropdownFieldState<T> extends State<DsDropdownField<T>> {
       // A plain label too long for the field is whole on hover («Не є об'єктом
       // оподаткування (ст. 196, п. 186.2–186.3 ПКУ)»).
       content = switch (_items[selected].child) {
-        Text(:final data?, :final style) => OverflowText(data, style: style),
+        Text(:final data?, :final style) => OverflowText(
+          data,
+          style: style,
+          maxLines: widget.valueLines,
+        ),
         final child => child,
       };
     } else if (!_enabled && widget.disabledHint != null) {
@@ -555,9 +564,9 @@ class _DsDropdownFieldState<T> extends State<DsDropdownField<T>> {
         style: _enabled
             ? style
             : style.copyWith(color: scheme.onSurface.withValues(alpha: 0.38)),
-        maxLines: 1,
+        maxLines: widget.valueLines,
         overflow: TextOverflow.ellipsis,
-        softWrap: false,
+        softWrap: widget.valueLines > 1,
         child: content,
       ),
     );

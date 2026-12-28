@@ -19,7 +19,7 @@
 //! Example: object 600 000,00; payments 400 000,00, 400 000,00, 200 000,00 → bases 0,00,
 //! 200 000,00, 200 000,00; reductions 400 000,00, 200 000,00, 0,00.
 
-use kernel::Amount;
+use module_sdk_ledger::kernel::Amount;
 
 use super::capital_tax::CapitalTaxBase;
 

@@ -1,8 +1,8 @@
 //! Register `production.bases` «Бази розподілу витрат».
 
-use engine::kinds::{Division, Item};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::{Division, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::documents::allocation_base_input::BasePurpose;
 

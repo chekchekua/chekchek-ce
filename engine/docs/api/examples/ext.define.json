@@ -1,0 +1,115 @@
+{
+  "method": "ext.define",
+  "examples": [
+    {
+      "name": "Оголосити поле й кнопку в реалізації",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 60 «Оголосити поле й кнопку в реалізації»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        },
+        {
+          "name": "targetKind",
+          "value": "DOCUMENT"
+        },
+        {
+          "name": "target",
+          "value": "trade.sales_invoice"
+        },
+        {
+          "name": "definition",
+          "value": {
+            "fields": [
+              {
+                "code": "shipment",
+                "label": "Номер відвантаження",
+                "kind": {
+                  "type": "STRING"
+                }
+              }
+            ],
+            "actions": [
+              {
+                "code": "reserve",
+                "label": "Зарезервувати на складі"
+              }
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": "wms",
+          "version": 1
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 60,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Сервіс оголошує свої поля",
+      "description": "Сценарій «Поля зовнішнього сервісу в реалізації — проводки ті самі із сервісом і без нього», крок 3 «Сервіс оголошує свої поля»",
+      "params": [
+        {
+          "name": "targetKind",
+          "value": "DOCUMENT"
+        },
+        {
+          "name": "target",
+          "value": "trade.sales_invoice"
+        },
+        {
+          "name": "definition",
+          "value": {
+            "fields": [
+              {
+                "code": "dealId",
+                "label": "Номер угоди",
+                "kind": {
+                  "type": "STRING"
+                }
+              },
+              {
+                "code": "stage",
+                "label": "Етап угоди",
+                "table": "services",
+                "kind": {
+                  "type": "ENUM",
+                  "values": [
+                    {
+                      "code": "WON",
+                      "label": "Виграно"
+                    },
+                    {
+                      "code": "LOST",
+                      "label": "Програно"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": "crm",
+          "version": 1
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-fields",
+        "step": 3,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": true
+}

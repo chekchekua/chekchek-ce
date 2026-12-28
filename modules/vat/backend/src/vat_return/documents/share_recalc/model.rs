@@ -3,20 +3,20 @@
 //! ПКУ are [`VatCreditCoef`] (0–100 %, two decimals, column 6 of table 1 of Д5). The form metadata
 //! is generated from them.
 
-use engine::links::Mentions;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldName, Link};
-use kernel::{VatCreditCoef, Year};
+use module_sdk_ledger::kernel::{VatCreditCoef, Year};
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldName, Link};
 
 use crate::invoices::documents::tax_invoice::TaxInvoice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Річний перерахунок частки ПДВ (п. 199.4 ПКУ)» (`vat.share_recalculation`). Posting books Дт
     /// 949 Кт 641 (ПДВ) by every row (a decrease as a red storno). The fill command computes the
     /// rows from the books of the year; saving does not.
     pub ShareRecalculation = "vat.share_recalculation"
 );
-engine::typed_document!(ShareRecalculation => header = ShareRecalcHeader, tables = ShareRecalcTables);
+module_sdk_ledger::typed_document!(ShareRecalculation => header = ShareRecalcHeader, tables = ShareRecalcTables);
 
 /// The header of the recalculation.
 #[derive(DocFields, Debug, Clone, PartialEq)]

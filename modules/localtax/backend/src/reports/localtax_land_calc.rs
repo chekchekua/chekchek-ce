@@ -2,12 +2,12 @@
 //! plot for a year — the lines of section I/II and the months of section III of J0602008
 //! (ПКУ ст. 269–289).
 
-use engine::acc;
-use engine::accounting::reports::AccountCard;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams};
-use kernel::Percent;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::AccountCard;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 use super::{CommunityYearParams, Figure, NAME, OBJECT, place};
 use crate::domain::land::NgoSource;

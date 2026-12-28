@@ -10,6 +10,7 @@ import 'package:oblik/core/models/field_states.dart';
 import 'package:oblik/core/models/meta.dart';
 import 'package:oblik/core/rpc/rpc_exception.dart';
 import 'package:oblik/core/ui/form_builder/form_builder.dart';
+import 'package:oblik/core/ui/form_grid/form_grid.dart';
 import 'package:oblik/core/validation/form_validation.dart';
 import 'package:oblik/core/validation/validation_errors.dart';
 
@@ -596,6 +597,184 @@ void main() {
       await form.field('from').commitText('2кв2026');
       expect(commits, ['from=2026-04-01', 'to=2026-06-30']);
       expect(form.periodField.text, '01.04.2026 — 30.06.2026');
+    });
+  });
+
+  // A low window: a sale shows whom the goods go to, not the number and the bank
+  // account.
+  group('the main fields in a low window', () {
+    final fields = [
+      _text('number'),
+      _text('date'),
+      _text('buyer'),
+      _text('contract'),
+      _text('warehouse'),
+      _text('account', facet: 'Розрахунки'),
+      _text('due', facet: 'Розрахунки'),
+      _text('mode', facet: 'Податки'),
+      _text('note', facet: 'Податки'),
+    ];
+
+    Future<FormBuilderHarness> pumpLow(
+      WidgetTester tester, {
+      double room = 110,
+      double width = 1000,
+      List<FieldMeta>? of,
+      ValidationErrors? errors,
+      Map<String, Object?> values = const {},
+    }) async {
+      await pumpHost(
+        tester,
+        Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: width,
+            child: FormRoom(
+              height: room,
+              child: FormBuilder(
+                fields: of ?? fields,
+                values: values,
+                errors: errors,
+                head: const ['date', 'buyer', 'contract', 'warehouse'],
+                onChanged: (_, _, {repr, required commit}) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      return ScreenHarness(tester).first(FormBuilderHarness.kind);
+    }
+
+    testWidgets('they fit the room in their order, and the rest is named', (
+      tester,
+    ) async {
+      final form = await pumpLow(tester);
+      expect(form.fieldNames, ['date', 'buyer', 'contract', 'warehouse']);
+      final tops = {
+        for (final n in form.fieldNames) form.field(n).rect.top.round(),
+      };
+      expect(tops.length, lessThanOrEqualTo(2));
+      expect(
+        form.allFieldsButton.text,
+        'Ще 5 полів: поле number, поле account, поле due, поле mode, поле note',
+      );
+    });
+
+    testWidgets('a narrow line names whole fields and says there are others', (
+      tester,
+    ) async {
+      final form = await pumpLow(tester, width: 640);
+      expect(
+        form.allFieldsButton.text,
+        matches(RegExp(r'^Ще 5 полів: поле number(, поле \w+){0,3} та інші$')),
+      );
+    });
+
+    testWidgets('with room for all of them the form is as it was', (
+      tester,
+    ) async {
+      final form = await pumpLow(tester, room: 600);
+      expect(form.fieldNames, hasLength(fields.length));
+      expect(form.allFieldsButton.exists, isFalse);
+    });
+
+    testWidgets('a required empty field and a field with an error stay', (
+      tester,
+    ) async {
+      final form = await pumpLow(
+        tester,
+        of: [
+          ...fields,
+          _text('rate', facet: 'Податки', required: true),
+          _text('basis', facet: 'Податки', required: true),
+        ],
+        values: const {'basis': 'є'},
+        errors: _errors({'note': 'Заповніть поле'}),
+      );
+      expect(form.fieldNames, [
+        'date',
+        'buyer',
+        'contract',
+        'warehouse',
+        'note',
+        'rate',
+      ]);
+    });
+
+    testWidgets('a field shown for its error or as a blank required one stays '
+        'under the cursor once it is corrected', (tester) async {
+      final values = <String, Object?>{'note': 'x'};
+      ValidationErrors? errors = _errors({'note': 'Хибне значення'});
+      late StateSetter update;
+      await pumpHost(
+        tester,
+        Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 1000,
+            child: FormRoom(
+              height: 110,
+              child: StatefulBuilder(
+                builder: (_, setState) {
+                  update = setState;
+                  return FormBuilder(
+                    fields: [
+                      ...fields,
+                      _text('rate', facet: 'Податки', required: true),
+                    ],
+                    values: {...values},
+                    errors: errors,
+                    head: const ['date', 'buyer', 'contract', 'warehouse'],
+                    onChanged: (f, v, {repr, required commit}) =>
+                        setState(() => values[f] = v),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+      final form = ScreenHarness(tester).first(FormBuilderHarness.kind);
+
+      await form.field('rate').tap();
+      await form.typeText('5');
+      await tester.pumpAndSettle();
+      expect(form.fieldNames, contains('rate'));
+      expect(form.field('rate').hasFocus, isTrue);
+      await form.typeText('56');
+      expect(values['rate'], '56');
+
+      // Ctrl+S from the field drops the errors of the last save.
+      await form.field('note').tap();
+      update(() => errors = null);
+      await tester.pumpAndSettle();
+      expect(form.fieldNames, contains('note'));
+      expect(form.field('note').hasFocus, isTrue);
+    });
+
+    testWidgets(
+      'Tab goes from the last main field into the first one left out, '
+      'which opens the rest; Alt+A folds them back',
+      (tester) async {
+        final form = await pumpLow(tester);
+        await form.field('warehouse').tap();
+        await form.keys.tab();
+        await tester.pumpAndSettle();
+        expect(form.fieldNames, hasLength(fields.length));
+        expect(form.field('number').hasFocus, isTrue);
+        await form.toggleAllFields();
+        await tester.pumpAndSettle();
+        expect(form.fieldNames, ['date', 'buyer', 'contract', 'warehouse']);
+        expect(form.field('date').hasFocus, isTrue);
+      },
+    );
+
+    testWidgets('a click opens the rest', (tester) async {
+      final form = await pumpLow(tester);
+      await form.allFieldsButton.tap();
+      await tester.pumpAndSettle();
+      expect(form.fieldNames, hasLength(fields.length));
+      expect(form.allFieldsButton.text, 'Лише головні');
     });
   });
 }

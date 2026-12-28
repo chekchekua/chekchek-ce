@@ -9,7 +9,7 @@
 //! (`platform::declare::cap_view`). So a module that declares the capability on a document without
 //! them, or renames a field, gets a build error, not a blank read.
 
-use kernel::Amount;
+use kernel::{Amount, CurAmount};
 
 use super::{HolderKind, HolderRef};
 use crate::accounting::caps::Cap;
@@ -78,6 +78,17 @@ pub struct BankHolderView {
 pub struct CashHolderView {
     #[field(label = HolderKind::Cash.label())]
     pub cash_desk: Option<Ref<CashDesk>>,
+}
+
+/// The result of the count of a cash desk (`Cap::CashCount`), in the currency of the desk.
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct CashCountView {
+    #[field(label = HolderKind::Cash.label())]
+    pub cash_desk: Option<Ref<CashDesk>>,
+    #[field(label = "Лишок", currency_of = Self::F.cash_desk)]
+    pub surplus: Option<CurAmount>,
+    #[field(label = "Нестача", currency_of = Self::F.cash_desk)]
+    pub shortage: Option<CurAmount>,
 }
 
 /// A money document read through its view: its kind of holder, the holder and the fields of

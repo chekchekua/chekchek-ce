@@ -8,10 +8,11 @@
 //! `ctx.port::<dyn AccountableDeadlines>()`. Without a provider there are no deadlines, and the
 //! consumer counts by its own fallback.
 
-use kernel::{Date, Id};
+use kernel::{Amount, CurAmount, Date, Id};
 
 use crate::ReadCtx;
 use crate::error::Result;
+use crate::typed::AnyDocRef;
 
 /// The report deadline of one advance to an accountable person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,17 @@ pub struct AdvanceDeadline {
     pub deadline: Date,
 }
 
+/// An advance report on a business trip abroad.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TripAbroad {
+    pub report: AnyDocRef,
+    /// The expenses of the report with the per diem, in hryvnias; `None` in a report saved before
+    /// the totals were kept.
+    pub amount: Option<Amount>,
+    /// The part of them entered in foreign currencies, a sum for each currency.
+    pub in_currency: Vec<CurAmount>,
+}
+
 /// The deadlines of an organization's advance reports.
 #[engine_macros::scoped]
 pub trait AccountableDeadlines: Send + Sync {
@@ -32,4 +44,14 @@ pub trait AccountableDeadlines: Send + Sync {
     /// term of the report is counted from the end of the trip of the report that first covers an
     /// advance, otherwise from the end of the term of the cash for the economic needs.
     fn deadlines(&self, ctx: &ReadCtx<'_>, org: &Id, to: Date) -> Result<Vec<AdvanceDeadline>>;
+
+    /// The posted advance reports of `org` dated `from`..=`to` on business trips abroad: their
+    /// expenses are services of nonresidents (form № 9-ЗЕЗ, section IV).
+    fn trips_abroad(
+        &self,
+        ctx: &ReadCtx<'_>,
+        org: &Id,
+        from: Date,
+        to: Date,
+    ) -> Result<Vec<TripAbroad>>;
 }

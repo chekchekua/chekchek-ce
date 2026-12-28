@@ -42,6 +42,8 @@
 //! so does a clause that is hidden by its condition or does not apply to the organization
 //! (`NumberedOption::applies`).
 
+use std::collections::BTreeMap;
+
 use chrono::{Datelike, NaiveDate};
 use kernel::Id;
 use serde::Serialize;
@@ -51,6 +53,7 @@ use super::params::read;
 use super::{Report, ReportResult, ReportRow, RowStyle, typed_row};
 use crate::accounting::catalogs::OrgKind;
 use crate::accounting::policy::{OrderRequisites, PolicyReadExt};
+use crate::accounting::policy_scope::{clause_applies, section_applies};
 use crate::ctx::ReadCtx;
 use crate::error::Result;
 use crate::fields::Fields;
@@ -260,6 +263,21 @@ fn value_text(ctx: &ReadCtx<'_>, field: &FieldMeta, value: &Value) -> Result<Str
             }
         }
         FieldKind::Enum => field.enum_label(&raw).to_string(),
+        // A table (a list of groups of options): the rows one after another, the parts of a row
+        // joined by a dash («Сипучі — ФІФО; Крупи — …»).
+        FieldKind::Composite if field.multiple => {
+            let mut rows = Vec::new();
+            for row in value.as_array().into_iter().flatten() {
+                let mut parts = Vec::new();
+                for part in &field.parts {
+                    if let Some(v) = row.get(&part.name).filter(|v| !v.is_null()) {
+                        parts.push(value_text(ctx, part, v)?);
+                    }
+                }
+                rows.push(parts.join(" — "));
+            }
+            rows.join("; ")
+        }
         // A value object with parts: its presentation (engine::typed::composite).
         FieldKind::Composite => value
             .get(engine::typed::composite::PRESENTATION)
@@ -349,6 +367,13 @@ fn section_object<'o>(
     out
 }
 
+/// Whether the value is a table without rows: the same as a table that is not set.
+fn is_blank_table(field: &FieldMeta, value: &Value) -> bool {
+    field.multiple
+        && field.kind == FieldKind::Composite
+        && value.as_array().is_some_and(Vec::is_empty)
+}
+
 fn option_clause(
     ctx: &ReadCtx<'_>,
     option: &PolicyOption,
@@ -366,12 +391,7 @@ fn option_clause(
         .visible_when
         .as_ref()
         .is_some_and(|c| !c.holds(&|name: &str| values.get(name)))
-        || match (clause.applies.as_ref(), profile) {
-            // A clause with its own condition is decided by it.
-            (Some(w), Some(p)) => !w.holds(p),
-            // A clause without one: by the section (its module).
-            (None, _) | (Some(_), None) => !inherited,
-        };
+        || !clause_applies(clause, profile, inherited);
     let value = if hidden {
         NOT_APPLICABLE.to_string()
     } else if let Some(describe) = clause.describe {
@@ -379,7 +399,7 @@ fn option_clause(
         (describe.0)(section)
     } else {
         match values.get(&option.field.name).filter(|v| !v.is_null()) {
-            Some(v) if v.as_str() != Some("") => {
+            Some(v) if v.as_str() != Some("") && !is_blank_table(&option.field, v) => {
                 let text = value_text(ctx, &option.field, v)?;
                 // Appends the ground the law gives for this choice.
                 match clause.value_note(v) {
@@ -435,6 +455,207 @@ fn approval(
     ))
 }
 
+/// The order that approved the edition in force the day before the edition from `from` starts.
+fn previous_order(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    from: Option<NaiveDate>,
+) -> Result<Option<PreviousOrder>> {
+    Ok(match from.and_then(|d| d.pred_opt()) {
+        Some(before) if ctx.policy_record(org, before)?.valid_from.is_some() => {
+            match approval(&ctx.policy(org, before)?)? {
+                (n, Some(d)) if !n.is_empty() => Some(PreviousOrder { number: n, date: d }),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// The sections of the order of one edition, with what their clauses read.
+struct OrderSections<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: &'a Id,
+    /// The date of the order.
+    date: NaiveDate,
+    profile: Option<crate::accounting::tax_profile::on::ProfileOn>,
+    /// The form rows of the holders the options keep their values in (a section, a group).
+    values: BTreeMap<String, Map<String, Value>>,
+    /// The sections as their owners read them (a clause in words).
+    objects: BTreeMap<String, Map<String, Value>>,
+    empty: Map<String, Value>,
+}
+
+impl<'a, 'c> OrderSections<'a, 'c> {
+    fn open(
+        ctx: &'a ReadCtx<'c>,
+        org: &'a Id,
+        date: NaiveDate,
+        profile: Option<crate::accounting::tax_profile::on::ProfileOn>,
+        stored: &Map<String, Value>,
+    ) -> Self {
+        let app = ctx.app();
+        let mut values: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        let mut objects: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        for o in app.policy_options() {
+            if let std::collections::btree_map::Entry::Vacant(e) = values.entry(o.form_key()) {
+                let row = section_values(
+                    app.policy_options().filter(|x| x.form_key() == *e.key()),
+                    stored,
+                );
+                e.insert(row);
+            }
+            if !objects.contains_key(o.module.as_str()) {
+                let options = app.policy_options().filter(|x| x.module == o.module);
+                objects.insert(o.module.clone(), section_object(options, stored));
+            }
+        }
+        OrderSections {
+            ctx,
+            org,
+            date,
+            profile,
+            values,
+            objects,
+            empty: Map::new(),
+        }
+    }
+
+    /// The printed sections in their order, and the block of the tax decisions after them.
+    fn build(&self) -> Result<Vec<OrderSection>> {
+        let app = self.ctx.app();
+        let mut sections = Vec::new();
+        // Collects the taxpayer's decisions of every section, in the order of their numbers.
+        let mut tax = Vec::new();
+        for section in app.policy_sections().filter(|s| s.printed) {
+            let inherited = self.is_of_a_module_in_use(section)?;
+            // An option the order does not print keeps its number and is left out.
+            let printed: Vec<ClauseRef<'_>> = app
+                .policy_clauses(&section.key)
+                .into_iter()
+                .filter(ClauseRef::is_printed)
+                .collect();
+            // A clause the module declares with its own condition is decided by that
+            // condition: the VAT on a nonresident's services to a single tax payer who is not a VAT
+            // payer (п. 208.2 ПКУ) is a clause of the «ПДВ» section of a non-payer.
+            let explicit_holds = self.profile.as_ref().is_some_and(|p| {
+                printed.iter().any(|c| match c {
+                    ClauseRef::Option(_, cl) => cl.applies.as_ref().is_some_and(|w| w.holds(p)),
+                    ClauseRef::Statement(_) => false,
+                })
+            });
+            let applies = inherited || explicit_holds;
+            // If the section prints clauses and every one of them is a tax decision, nothing of it
+            // is left among the sections of the policy (for a payer of VAT and a non-payer alike).
+            let only_tax = !printed.is_empty() && printed.iter().all(is_tax_decision);
+            let mut clauses = Vec::new();
+            for clause in printed.into_iter().filter(|_| applies) {
+                let tax_decision = is_tax_decision(&clause);
+                let Some(built) = self.clause(clause, inherited)? else {
+                    continue;
+                };
+                if !tax_decision {
+                    clauses.push(built);
+                } else if built.value.as_deref() != Some(NOT_APPLICABLE) {
+                    // A decision that does not apply to the organization is left out of the block.
+                    tax.push(built);
+                }
+            }
+            if only_tax {
+                continue;
+            }
+            sections.push(OrderSection {
+                no: section.no,
+                key: section.key.clone(),
+                title: section.title.clone(),
+                applies,
+                note: if applies {
+                    section.note.clone()
+                } else {
+                    String::new()
+                },
+                appendix: section.appendix,
+                tax_decisions: false,
+                clauses,
+            });
+        }
+        if !tax.is_empty() {
+            // The last block of the policy: after its last section, before the reference appendices.
+            let at = match sections.iter().rposition(|s| !s.appendix) {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            sections.insert(
+                at,
+                OrderSection {
+                    no: 0,
+                    key: TAX_DECISIONS.to_string(),
+                    title: TAX_DECISIONS_TITLE.to_string(),
+                    applies: true,
+                    note: TAX_DECISIONS_NOTE.to_string(),
+                    appendix: false,
+                    tax_decisions: true,
+                    clauses: tax,
+                },
+            );
+        }
+        Ok(sections)
+    }
+
+    fn is_of_a_module_in_use(
+        &self,
+        section: &crate::platform::policy::PolicyOrderSection,
+    ) -> Result<bool> {
+        match self.profile.as_ref() {
+            None => Ok(true),
+            Some(p) => section_applies(self.ctx, self.org, self.date, p, section),
+        }
+    }
+
+    /// The clause as the order prints it; `None` if it is not the organization's.
+    fn clause(&self, clause: ClauseRef<'_>, inherited: bool) -> Result<Option<OrderClause>> {
+        Ok(Some(match clause {
+            ClauseRef::Option(o, cl) => {
+                let mut printed = option_clause(
+                    self.ctx,
+                    o,
+                    cl,
+                    // saturate: a holder without values has none to print
+                    self.values.get(&o.form_key()).unwrap_or(&self.empty),
+                    // saturate: a module without objects has none to print
+                    self.objects.get(o.module.as_str()).unwrap_or(&self.empty),
+                    self.profile.as_ref(),
+                    inherited,
+                )?;
+
+                // The order states what the program applies, also where another module decides it.
+                if printed.value.as_deref() != Some(NOT_APPLICABLE)
+                    && let Some(applied) = cl.applied
+                    && let Some(method) = (applied.0)(self.ctx, self.org, self.date)?
+                {
+                    printed.value = Some(method);
+                }
+                printed
+            }
+            // If the module does not apply to a section, its statements are not the
+            // organization's, even when the section is printed for a clause with its own
+            // condition.
+            ClauseRef::Statement(_) if !inherited => return Ok(None),
+            ClauseRef::Statement(s) => OrderClause {
+                number: s.number.clone(),
+                key: format!("{}.{}", s.section, s.name),
+                kind: match s.kind {
+                    StatementKind::Fixed => OrderClauseKind::Fixed,
+                },
+                text: s.text.clone(),
+                value: None,
+                norm: s.norm.as_ref().map(norm_text),
+                norm_verified: s.norm.as_ref().is_some_and(|n| n.verified),
+            },
+        }))
+    }
+}
+
 /// Builds an organization's order on the accounting policy as of a date: the edition in force then,
 /// with the details of its approval. Without an edition in force (`valid_from: None`), the clauses
 /// show the program's defaults.
@@ -457,16 +678,7 @@ pub fn policy_order(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Poli
         // saturate: an option without a value is printed blank
         |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().to_string();
     let (number, order_date) = approval(&policy)?;
-    // The edition in force the day before this one starts, when an order approved it.
-    let previous = match record.valid_from.and_then(|d| d.pred_opt()) {
-        Some(before) if ctx.policy_record(org, before)?.valid_from.is_some() => {
-            match approval(&ctx.policy(org, before)?)? {
-                (n, Some(d)) if !n.is_empty() => Some(PreviousOrder { number: n, date: d }),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
+    let previous = previous_order(ctx, org, record.valid_from)?;
     // Applicability is taken on the first day of the edition, not today: an edition of 01.01.2026
     // of a company that became a single tax payer on 01.04.2026 prints its clauses of the profit
     // tax. Without an edition, it is taken on the date of the order.
@@ -479,147 +691,7 @@ pub fn policy_order(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Poli
             None => date,
         },
     )?;
-    // The form rows of the holders the options keep their values in (a section, a group), and the
-    // sections as their owners read them (a clause in words).
-    let mut values: std::collections::BTreeMap<String, Map<String, Value>> = Default::default();
-    let mut objects: std::collections::BTreeMap<&str, Map<String, Value>> = Default::default();
-    for o in app.policy_options() {
-        if let std::collections::btree_map::Entry::Vacant(e) = values.entry(o.form_key()) {
-            let row = section_values(
-                app.policy_options().filter(|x| x.form_key() == *e.key()),
-                &stored,
-            );
-            e.insert(row);
-        }
-        if !objects.contains_key(o.module.as_str()) {
-            let options = app.policy_options().filter(|x| x.module == o.module);
-            objects.insert(o.module.as_str(), section_object(options, &stored));
-        }
-    }
-    let empty = Map::new();
-    let mut sections = Vec::new();
-    // Collects the taxpayer's decisions of every section, in the order of their numbers.
-    let mut tax = Vec::new();
-    for section in app.policy_sections().filter(|s| s.printed) {
-        // A section takes the applicability of the module that owns it as the run reads it: a flag
-        // of the card means «the flag, or the module has data», so a module whose steps run by its
-        // documents prints the clauses they read …
-        let inherited = match profile.as_ref() {
-            None => true,
-            Some(p) => {
-                let has_data = match app.policy_section_module(&section.key) {
-                    Some(module) => crate::accounting::closing::applicability::module_has_data(
-                        ctx, module, org,
-                        // Looks at the data of the area up to the date of the order.
-                        date,
-                    )?,
-                    None => false,
-                };
-                let run = crate::accounting::closing::applicability::RunProfile::new(p, has_data);
-                app.policy_section_applies(&section.key, section.applies.as_ref(), &run)
-            }
-        };
-        let mut clauses = Vec::new();
-        // If the section prints clauses and every one of them is a tax decision, nothing of it is
-        // left among the sections of the policy (for a payer of VAT and a non-payer alike).
-        let printed_clauses: Vec<ClauseRef<'_>> = app
-            .policy_clauses(&section.key)
-            .into_iter()
-            .filter(ClauseRef::is_printed)
-            .collect();
-        // … and a clause the module declares with its own condition is decided by that condition:
-        // the VAT on a nonresident's services to a single tax payer who is not a VAT payer
-        // (п. 208.2 ПКУ) is a clause of the «ПДВ» section of a non-payer.
-        let explicit_holds = profile.as_ref().is_some_and(|p| {
-            printed_clauses.iter().any(|c| match c {
-                ClauseRef::Option(_, cl) => cl.applies.as_ref().is_some_and(|w| w.holds(p)),
-                ClauseRef::Statement(_) => false,
-            })
-        });
-        let applies = inherited || explicit_holds;
-        let only_tax = !printed_clauses.is_empty() && printed_clauses.iter().all(is_tax_decision);
-        if applies {
-            // An option the order does not print keeps its number and is left out.
-            let printed = app
-                .policy_clauses(&section.key)
-                .into_iter()
-                .filter(ClauseRef::is_printed);
-            for clause in printed {
-                let tax_decision = is_tax_decision(&clause);
-                let built = match clause {
-                    ClauseRef::Option(o, cl) => option_clause(
-                        ctx,
-                        o,
-                        cl,
-                        // saturate: a holder without values has none to print
-                        values.get(&o.form_key()).unwrap_or(&empty),
-                        // saturate: a module without objects has none to print
-                        objects.get(o.module.as_str()).unwrap_or(&empty),
-                        profile.as_ref(),
-                        inherited,
-                    )?,
-                    // If the module does not apply to a section, its statements are not the
-                    // organization's, even when the section is printed for a clause with its own
-                    // condition.
-                    ClauseRef::Statement(_) if !inherited => continue,
-                    ClauseRef::Statement(s) => OrderClause {
-                        number: s.number.clone(),
-                        key: format!("{}.{}", s.section, s.name),
-                        kind: match s.kind {
-                            StatementKind::Fixed => OrderClauseKind::Fixed,
-                        },
-                        text: s.text.clone(),
-                        value: None,
-                        norm: s.norm.as_ref().map(norm_text),
-                        norm_verified: s.norm.as_ref().is_some_and(|n| n.verified),
-                    },
-                };
-                if !tax_decision {
-                    clauses.push(built);
-                } else if built.value.as_deref() != Some(NOT_APPLICABLE) {
-                    // A decision that does not apply to the organization is left out of the block.
-                    tax.push(built);
-                }
-            }
-        }
-        if only_tax {
-            continue;
-        }
-        sections.push(OrderSection {
-            no: section.no,
-            key: section.key.clone(),
-            title: section.title.clone(),
-            applies,
-            note: if applies {
-                section.note.clone()
-            } else {
-                String::new()
-            },
-            appendix: section.appendix,
-            tax_decisions: false,
-            clauses,
-        });
-    }
-    if !tax.is_empty() {
-        // The last block of the policy: after its last section, before the reference appendices.
-        let at = match sections.iter().rposition(|s| !s.appendix) {
-            Some(i) => i + 1,
-            None => 0,
-        };
-        sections.insert(
-            at,
-            OrderSection {
-                no: 0,
-                key: TAX_DECISIONS.to_string(),
-                title: TAX_DECISIONS_TITLE.to_string(),
-                applies: true,
-                note: TAX_DECISIONS_NOTE.to_string(),
-                appendix: false,
-                tax_decisions: true,
-                clauses: tax,
-            },
-        );
-    }
+    let sections = OrderSections::open(ctx, org, date, profile, &stored).build()?;
     Ok(PolicyOrder {
         org: *org,
         date,

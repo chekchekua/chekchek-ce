@@ -10,6 +10,7 @@ use super::declarative::{
     IncomeItemData, RECEIVABLE_ITEM, RECEIVABLE_ITEMS, TERM, TERMS, TaxData, UNIT, Unit, UnitData,
 };
 use super::equity_movement::{EQUITY_MOVEMENT, EQUITY_MOVEMENTS, EquityMovementData};
+use super::income_tax::IncomeTaxBudget;
 use crate::acc;
 use crate::accounting::chart::{AnyAccount, ChartAccount};
 use crate::ctx::WriteCtx;
@@ -127,6 +128,10 @@ impl Unit {
 /// The predefined taxes and levies.
 impl Tax {
     pub const PDFO: Predefined<Tax> = Predefined::new("pdfo");
+    /// The cards of the other budget accounts of the ПДФО ([`super::IncomeTaxBudget`]).
+    pub const PDFO_OTHER: Predefined<Tax> = Predefined::new("pdfo_other");
+    pub const PDFO_INTEREST: Predefined<Tax> = Predefined::new("pdfo_interest");
+    pub const PDFO_DIIA: Predefined<Tax> = Predefined::new("pdfo_diia");
     pub const MILITARY_LEVY: Predefined<Tax> = Predefined::new("military_levy");
     pub const ESV: Predefined<Tax> = Predefined::new("esv");
     pub const VAT: Predefined<Tax> = Predefined::new("vat");
@@ -240,6 +245,11 @@ fn tax(
     )
 }
 
+/// The card of the ПДФО of one kind of income.
+fn income_tax(b: IncomeTaxBudget) -> SeedRow {
+    tax(b.tax(), b.card_name(), acc::TAXES, b.budget_code())
+}
+
 fn expense(
     e: Predefined<ExpenseItem>,
     name: &'static str,
@@ -297,7 +307,7 @@ fn core_items() -> Vec<(&'static str, Vec<SeedRow>)> {
         (
             <Tax as Kind>::CODE,
             vec![
-                tax(Tax::PDFO, "ПДФО", acc::TAXES, "11010100"),
+                income_tax(IncomeTaxBudget::Wages),
                 // Named by its payer, like the other three military levy items (`mod-fop`): the tax
                 // agent withholds it from the income of individuals (п. 16¹ підрозд. 10 розд. XX
                 // ПКУ, пп. 1.2, 1.4; 11011000 for the payers not on the simplified system).
@@ -320,6 +330,9 @@ fn core_items() -> Vec<(&'static str, Vec<SeedRow>)> {
                     acc::TAXES,
                     "11021000",
                 ),
+                income_tax(IncomeTaxBudget::Other),
+                income_tax(IncomeTaxBudget::Interest),
+                income_tax(IncomeTaxBudget::DiiaCity),
             ],
         ),
         (
@@ -544,4 +557,13 @@ pub(crate) fn seed_catalogs(ctx: &mut WriteCtx<'_>) -> Result<()> {
     // «Вид залишку ПДВ», the third analytics of 643
     crate::accounting::vat::balance_kind::ensure_items(ctx)?;
     Ok(())
+}
+
+/// The seeder of the cards of the ПДФО by the kind of income, run once over an existing database:
+/// a card that is already there is kept.
+pub(crate) const INCOME_TAX_BUDGETS: &str = "engine.income_tax_budgets";
+
+pub(crate) fn seed_income_tax_budgets(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    let rows = IncomeTaxBudget::ALL.map(income_tax);
+    seed(ctx, <Tax as Kind>::CODE, &rows)
 }

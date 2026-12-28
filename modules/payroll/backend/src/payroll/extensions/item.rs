@@ -3,10 +3,10 @@
 //! a resident organization, the warning about a saved item that lacks it
 //! (`crate::payroll::model::catalogs::item_diia`).
 
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read, States};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::NoTables;
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read, States};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::NoTables;
 
 use crate::payroll::model::catalogs::item_diia;
 use crate::payroll::queries::diia::qualified::DiiaActivityOfItem;
@@ -20,7 +20,7 @@ impl Extension for DiiaActivityOfItem {
     /// The warning about an item without the kind of activity when the database has a resident (the
     /// organizations of the database are a bounded read).
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,
@@ -33,7 +33,7 @@ impl Extension for DiiaActivityOfItem {
     }
 
     fn states(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         out: &mut States<Self>,

@@ -70,4 +70,8 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     rates::register(app);
     // «Пов'язані документи» comes after every older group; it is a separate namespace of the core.
     platform::links::register(app);
+    // The event log for outside services comes after every older group.
+    platform::events::register(app);
+    // The external services come after every older group.
+    platform::ext::register(app);
 }

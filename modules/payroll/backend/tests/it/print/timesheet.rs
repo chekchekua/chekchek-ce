@@ -1,8 +1,8 @@
 //! «Табель обліку використання робочого часу» (типова форма № П-5).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{assert_text, count, document_source, render_document};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, count, document_source, render_document};
 
 use super::common::*;
 

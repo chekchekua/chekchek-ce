@@ -7,12 +7,15 @@
 //! of the persons responsible, and their signatures. Rust prepares the data,
 //! `templates/template_custody_act.typ` lays it out.
 
-use engine::core_catalogs::ItemData;
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
-use kernel::{Price, Qty};
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kernel::{Price, Qty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::documents::template_operation::{OperationHeader, OperationTables, TEMPLATE_OPERATION};
 use crate::domain::{Operation, line_amount};
@@ -58,7 +61,10 @@ impl PrintForm for TemplateCustodyAct {
         };
         // The place and the person materially responsible for it (the core card `employee`).
         let mut info: Vec<(String, String)> = Vec::new();
-        let mut responsible = (String::new(), engine::kernel::SignatoryName::BLANK);
+        let mut responsible = (
+            String::new(),
+            module_sdk_ledger::kernel::SignatoryName::BLANK,
+        );
         if let Some(place) = h.place {
             // The typed card of the place: `ctx.load(r)?` returns the item and its data.
             let place = read.load(place)?;
@@ -71,8 +77,8 @@ impl PrintForm for TemplateCustodyAct {
                 responsible = (
                     // saturate: if the card has no position, the print form leaves it blank to be
                     // filled in by hand
-                    engine::people::position_of(&read, &employee)?.unwrap_or_default(),
-                    engine::kernel::SignatoryName::of(&employee.name),
+                    module_sdk_ledger::people::position_of(&read, &employee)?.unwrap_or_default(),
+                    module_sdk_ledger::kernel::SignatoryName::of(&employee.name),
                 );
             }
         }
@@ -124,7 +130,7 @@ impl PrintForm for TemplateCustodyAct {
                 data::signature(
                     "Здав (поклажодавець)",
                     "",
-                    &engine::kernel::SignatoryName::BLANK
+                    &module_sdk_ledger::kernel::SignatoryName::BLANK
                 ),
                 data::signature("Прийняв (зберігач)", position, name),
             ]),
@@ -133,7 +139,7 @@ impl PrintForm for TemplateCustodyAct {
                 data::signature(
                     "Отримав (поклажодавець)",
                     "",
-                    &engine::kernel::SignatoryName::BLANK
+                    &module_sdk_ledger::kernel::SignatoryName::BLANK
                 ),
             ]),
         };

@@ -7,6 +7,7 @@
 //! print form, «Платіжна інструкція» (`cash.payment_instruction`).
 
 pub(crate) mod analytics_payee;
+pub(crate) mod income_tax;
 mod invariants;
 pub mod model;
 pub mod purpose;
@@ -16,10 +17,12 @@ pub mod print {
     pub mod payment_instruction;
 }
 
-use engine::cash::{BankAccountData, BankAccountKind, HolderKind};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind, HolderKind};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::ValueOutcome;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::documents::money_common::shared::BankAmount;
 use crate::documents::money_common::{MONEY_MOVES, MoneyDocSpec, OP_KEY, OpAccess};
@@ -77,7 +80,7 @@ fn header_fields() -> Vec<FieldMeta> {
     let operation = model::BankPaymentHeader::F.operation.name();
     let mut fields = <model::BankPaymentHeader as FieldSet>::field_metas();
     for f in fields.iter_mut().filter(|f| f.name == purpose) {
-        f.required_when = Some(engine::meta::Condition::field_not_in(operation, &[""]));
+        f.required_when = Some(Condition::field_not_in(operation, &[""]));
     }
     fields
 }
@@ -85,11 +88,14 @@ fn header_fields() -> Vec<FieldMeta> {
 /// The state «Вивантажено в клієнт-банк» of a payment instruction exported to the client-bank
 /// (the register `cash.bank_payment_export`): the day and the format of the last
 /// export.
-fn exported_state(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<BusinessState>> {
+fn exported_state(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<BusinessState>> {
     let Some((day, format)) = crate::registers::bank_payment_export::last_export(
         ctx,
         &doc.org,
-        engine::typed::AnyDocRef(doc.id),
+        module_sdk_ledger::typed::AnyDocRef(doc.id),
     )?
     else {
         return Ok(None);
@@ -101,13 +107,13 @@ fn exported_state(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opti
     Ok(Some(BusinessState {
         code: "EXPORTED".to_string(),
         label: "Вивантажено в клієнт-банк".to_string(),
-        outcome: engine::meta::ValueOutcome::Done,
+        outcome: ValueOutcome::Done,
         hint: Some(format!("{}{how}", kernel::format_date_ua(day))),
     }))
 }
 
 /// The choice links of the target account: not the account paid from, the VAT account (СЕА) for
-/// a top-up, the currency of the account paid from.
+/// a top-up, the currency of the account paid from; filled in when it is the only one.
 pub(crate) fn target_account_choices(f: FieldMeta) -> FieldMeta {
     let transfers = [Op::VatAccountTopup.code(), Op::OwnTransfer.code()];
     f.choice(
@@ -125,5 +131,5 @@ pub(crate) fn target_account_choices(f: FieldMeta) -> FieldMeta {
             ChoiceParam::attr("$currencyCode", BankAmount::F.bank_account, "$currencyCode")
                 .when(Condition::field_in(OP_KEY, &transfers))
                 .message("Валюта рахунку зарахування ({actual}) відрізняється від валюти рахунку списання ({expected}); для обміну валют використайте документ «Купівля валюти»"),
-        )
+        )        .auto_fill()
 }

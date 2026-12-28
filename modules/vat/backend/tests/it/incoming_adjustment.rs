@@ -6,11 +6,11 @@
 use crate::common;
 
 use common::{World, amt, id, triples};
-use engine::caps::refs::SupplyReturnSupplierDeal;
-use engine::prelude::*;
-use engine::testing::{TestFields, amount};
-use engine::typed::{Basis, ByCap, FromBasis, Taken};
 use mod_vat::invoices::documents::IncomingTaxAdjustment;
+use module_sdk_ledger::caps::refs::SupplyReturnSupplierDeal;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{TestFields, amount};
+use module_sdk_ledger::typed::{Basis, ByCap, FromBasis, Taken};
 use pretty_assertions::assert_eq;
 
 fn run_step(w: &mut World, period: &str) -> StepOutcome {
@@ -19,7 +19,7 @@ fn run_step(w: &mut World, period: &str) -> StepOutcome {
     w.t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "vat.control").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, period)
+        module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, period)
     })
 }
 
@@ -65,7 +65,7 @@ fn adjustment(
         w.org,
         on,
         json!({"taxInvoice": invoice["id"], "kind": kind, "reason": "RETURN",
-               "supplierNumber": number, "supplierDate": on}),
+               "supplierNumber": number, "supplierDate": on, "registrationDate": on}),
         json!({"goods": [{"item": w.sugar, "qty": qty, "price": "100"}]}),
     )
 }
@@ -350,8 +350,11 @@ fn imports_and_non_payers_give_no_credit_at_risk() {
         "Saigon Coffee Co.",
         json!({"kind": "NONRESIDENT"}),
     );
-    let import =
-        w.t.contract(w.org, engine::typed::Ref::new(nonresident), "PURCHASE");
+    let import = w.t.contract(
+        w.org,
+        module_sdk_ledger::typed::Ref::new(nonresident),
+        "PURCHASE",
+    );
     w.t.post_doc(
         "test_purchase",
         w.org,
@@ -365,7 +368,7 @@ fn imports_and_non_payers_give_no_credit_at_risk() {
         json!({"kind": "FOP", "edrpou": "3012345678"}),
     );
     let fop_contract =
-        w.t.contract(w.org, engine::typed::Ref::new(fop), "PURCHASE");
+        w.t.contract(w.org, module_sdk_ledger::typed::Ref::new(fop), "PURCHASE");
     w.t.post_doc(
         "test_purchase",
         w.org,

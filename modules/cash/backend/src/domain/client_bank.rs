@@ -7,7 +7,7 @@
 //!
 //! This module is pure: `crate::queries::client_bank` reads the documents into [`PaymentOrder`].
 
-use kernel::{Amount, Date};
+use module_sdk_ledger::kernel::{Amount, Date};
 
 /// The signature of the first line of a `1CClientBankExchange` file.
 pub const SIGNATURE: &str = "1CClientBankExchange";

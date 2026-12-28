@@ -30,8 +30,9 @@
 //!   `assets.depreciationSchedule.get`, `assets.taxDifferences.get`, `assets.taxBase.list`).
 //! * [`reports`]: `assets.list`, `assets.depreciation_sheet`, `assets.card` (ОЗ-6 / НА-2),
 //!   `assets.movement` (form № 5, sections I–II).
-//! * [`ports`]: provides `engine::ports::AssetUsage`. `sections` holds the menu. [`setup`]: the
-//!   wizard step `assets.opening`, the seeder of the minimum useful lives, the print samples.
+//! * [`ports`]: provides `module_sdk_ledger::ports::AssetUsage`. `sections` holds the menu.
+//!   [`setup`]: the wizard step `assets.opening`, the seeder of the minimum useful lives, the print
+//!   samples.
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
 #![cfg_attr(
@@ -50,6 +51,7 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 mod print;
@@ -62,33 +64,34 @@ mod sections;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `assets` module.
 pub struct AssetsModule;
 
 impl Module for AssetsModule {
     /// The recipe of `api.guide`: a fixed asset from the purchase to the depreciation.
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(model::MODULE, "Необоротні активи")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(model::MODULE, "Необоротні активи")
             .version(env!("CARGO_PKG_VERSION"))
-            .unprinted("assets.receipt", model::UNPRINTED)
-            .unprinted("assets.held_for_sale", model::UNPRINTED)
-            .unprinted("assets.output", model::UNPRINTED)
-            .unprinted("assets.opening", model::UNPRINTED)
             .summary("Введення, амортизація, вибуття")
             // Applies to whoever has fixed assets, a ФОП included (the area is declared in one
             // place, the core).
-            .applies(engine::assets::applies(), "необоротні активи")
+            .applies(module_sdk_ledger::assets::applies(), "необоротні активи")
             .guide(include_str!("../guides/fixed_asset.yaml"))
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         // The title of its forms in the print sample catalog.
-        m.contribute::<::print::samples::SampleGroups>(::print::samples::group(
-            "Необоротні активи",
-        ));
-        m.contribute::<::print::samples::Samples>(setup::samples::disposal_sample());
+        m.contribute::<::module_sdk_ledger::print::samples::SampleGroups>(
+            ::module_sdk_ledger::print::samples::group("Необоротні активи"),
+        );
+        m.contribute::<::module_sdk_ledger::print::samples::Samples>(
+            setup::samples::disposal_sample(),
+        );
         model::register(m);
         extensions::fixed_asset::register_derived(m);
         registers::register(m);
@@ -107,7 +110,7 @@ impl Module for AssetsModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
     use serde_json::json;
 
     #[test]
@@ -120,7 +123,7 @@ mod tests {
         let steps = t.ok("meta.closingSteps", json!({}));
         assert!(steps.as_array().unwrap().contains(
             &json!({"code": "assets.depreciation", "label": "Нарахування амортизації", "order": 20, "scope": "EVERY_MONTH",
-                    "module": "assets", "postsTo": ["13", "23", "91", "92", "93", "949"],
+                    "module": "assets", "postsTo": ["13", "23", "91", "92", "93", "949", "69", "745"],
                     "processors": ["assets.depreciation.preview"]})
         ));
     }

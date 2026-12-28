@@ -1,18 +1,18 @@
-//! Extends the core card `employee` (`engine::people`) with the employment, the pay, the work
-//! schedule and the vacation rights of the payroll and the personnel records: two parts in their
-//! places on the card ([`EmployeeJob`] after «РНОКПП», and [`EmployeeTerms`] at the end with the
-//! table of the vacation rights), the normalization and the checks of the card, its places in
+//! Extends the core card `employee` (`module_sdk_ledger::people`) with the employment, the pay, the
+//! work schedule and the vacation rights of the payroll and the personnel records: two parts in
+//! their places on the card ([`EmployeeJob`] after «РНОКПП», and [`EmployeeTerms`] at the end with
+//! the table of the vacation rights), the normalization and the checks of the card, its places in
 //! «Кадри» and «Зарплата», and the documents and the contracts of its «Кадрова історія». The fields
 //! and the rules are in `crate::hr::model::catalogs::employee`.
 
-use engine::extension::{
+use module_sdk_ledger::extension::{
     Anchor, Checks, Draft, ExtDecl, ExtRow, Extension, Of, Phase, Read, TargetField,
 };
-use engine::kinds::Employee;
-use engine::meta::RelatedMeta;
-use engine::people::EmployeeData;
-use engine::prelude::*;
-use engine::typed::NoTables;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::RelatedMeta;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::NoTables;
 
 use crate::hr::documents::common::PersonFields;
 use crate::hr::model::catalogs::employee::{
@@ -33,10 +33,14 @@ impl Extension for EmployeeTerms {
     type On = Of<Employee>;
     type Fields = Self;
     type Tables = EmployeeTables;
-    /// The core card's РНОКПП (one main place of work per person) and «Основне місце роботи» of
-    /// [`EmployeeJob`]: the errors of the payroll rules come in the order of the rules.
-    const GUARDS: &'static [TargetField<Of<Employee>>] =
-        &[TargetField::owner(EmployeeData::F.rnokpp), MAIN_RECORD];
+    /// The core card's РНОКПП (one main place of work per person) and «Підрозділ» (the wages of
+    /// closed months), and «Основне місце роботи» of [`EmployeeJob`]: the errors of the payroll
+    /// rules come in the order of the rules.
+    const GUARDS: &'static [TargetField<Of<Employee>>] = &[
+        TargetField::owner(EmployeeData::F.rnokpp),
+        TargetField::owner(EmployeeData::F.division),
+        MAIN_RECORD,
+    ];
 
     /// Places the card in «Кадри» and «Зарплата» and shows the employee's personnel documents and
     /// civil-law contracts on the card.
@@ -60,7 +64,7 @@ impl Extension for EmployeeTerms {
     /// Warnings about the vacation rights and about a hire made by the card alone, in every
     /// response.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

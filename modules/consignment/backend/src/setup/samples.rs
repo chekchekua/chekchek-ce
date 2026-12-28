@@ -7,22 +7,27 @@
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::core_catalogs::Unit;
-use engine::core_catalogs::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::Unit;
+use module_sdk_ledger::core_catalogs::{
     ContractData, ContractVatMode, CounterpartyData, CounterpartyKind, ItemData, ItemKind,
     WarehouseData, WarehouseKind,
 };
-use engine::core_docs::{OpeningBalance, OpeningBalanceTables, StockLine};
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref, TableSet, TypedRow};
-use kernel::Percent;
+use module_sdk_ledger::core_docs::{OpeningBalance, OpeningBalanceTables, StockLine};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::SALE_CONTRACTS;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, TableSet, TypedRow};
 
 use crate::documents::agent_stock_writeoff::{AgentStockWriteoffHeader, AgentStockWriteoffTables};
 use crate::documents::codes::{
-    AgentStockWriteoff, ConsignmentReport, ConsignmentReturn, ConsignmentTransfer,
-    ProcessingReceipt, ProcessingReturn, ProcessingTransfer,
+    AgentStockWriteoff, CommittentReport, ConsignmentReport, ConsignmentReturn,
+    ConsignmentTransfer, GoodsReceipt, GoodsReturn, GoodsSale, ProcessingReceipt, ProcessingReturn,
+    ProcessingTransfer, TollingReceipt, TollingReport,
+};
+use crate::documents::committent_report::{
+    CommittentReportHeader, CommittentReportLine, CommittentReportTables,
 };
 use crate::documents::common::{GoodsItem, PricedAmounts};
 use crate::documents::consignment_report::{
@@ -34,14 +39,23 @@ use crate::documents::consignment_return::{
 use crate::documents::consignment_transfer::{
     ConsignmentTransferHeader, ConsignmentTransferTables, TransferLine,
 };
+use crate::documents::goods_receipt::{GoodsReceiptHeader, GoodsReceiptLine, GoodsReceiptTables};
+use crate::documents::goods_return::{GoodsReturnHeader, GoodsReturnLine, GoodsReturnTables};
+use crate::documents::goods_sale::{GoodsSaleHeader, GoodsSaleLine, GoodsSaleTables};
 use crate::documents::processing_receipt::{
     MaterialLine, ProcessingReceiptHeader, ProcessingReceiptTables, ProductLine, ServiceLine,
     WasteLine,
 };
 use crate::documents::processing_return::{ProcessingReturnHeader, ProcessingReturnTables};
 use crate::documents::processing_transfer::{ProcessingTransferHeader, ProcessingTransferTables};
+use crate::documents::tolling_receipt::{
+    TollingReceiptHeader, TollingReceiptLine, TollingReceiptTables,
+};
+use crate::documents::tolling_report::{
+    TollingMaterialLine, TollingReportHeader, TollingReportTables,
+};
 use crate::model::contract::AgentContractData;
-use crate::model::{COMMISSION_AGENT, PROCESSOR};
+use crate::model::{COMMISSION_AGENT, COMMITTENT, PROCESSOR};
 
 /// Recalculates and posts a document of `K` of `org` on `date` with the header and the tables
 /// the structures wrote.
@@ -65,12 +79,12 @@ fn item(ctx: &mut WriteCtx<'_>, name: &str, data: Row) -> Result<Ref<Item>> {
 }
 
 /// An item card: its kind, unit and VAT rate (`stock` is its stock account).
-fn item_data(kind: ItemKind, unit: Id, stock: Option<engine::typed::Account>) -> Row {
+fn item_data(kind: ItemKind, unit: Id, stock: Option<module_sdk_ledger::typed::Account>) -> Row {
     let f = ItemData::F;
     let mut d = Row::new();
     d.write(f.kind, kind);
     d.write(f.unit, Ref::new(unit));
-    d.write(f.vat_rate, engine::vat::VatRate::Twenty);
+    d.write(f.vat_rate, module_sdk_ledger::vat::VatRate::Twenty);
     d.write_opt(f.stock_account, stock);
     d
 }
@@ -390,5 +404,236 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             );
         })?,
     );
+    let farmer = party(ctx, "ФГ «Замовник» (зразок)", "44700039")?;
+    let tolling = contract(
+        ctx,
+        "Договір на помел № Д-1 (зразок)",
+        farmer,
+        SALE_CONTRACTS[0],
+        "Д-1",
+        &|_| {},
+    )?;
+    tolling_samples(
+        ctx,
+        org,
+        (d(4)?, d(17)?),
+        (farmer, tolling),
+        (grain, flour),
+        &mut out,
+    )?;
+    let committent = party(ctx, "ТОВ «Комітент» (зразок)", "44700044")?;
+    let commission = contract(
+        ctx,
+        "Договір комісії № К-7 (зразок)",
+        committent,
+        COMMITTENT,
+        "К-7",
+        &|data| {
+            data.write(
+                AgentContractData::F.commission_fee_percent,
+                Percent::from_int(10),
+            )
+        },
+    )?;
+    let buyer = party(ctx, "ТОВ «Покупець» (зразок)", "44700050")?;
+    let sale = contract(
+        ctx,
+        "Договір продажу № 21 (зразок)",
+        buyer,
+        SALE_CONTRACTS[0],
+        "21",
+        &|_| {},
+    )?;
+    let washer = item(
+        ctx,
+        "Машина пральна (зразок)",
+        item_data(ItemKind::Goods, pcs, None),
+    )?;
+    let fee = item(
+        ctx,
+        "Комісійні послуги (зразок)",
+        item_data(ItemKind::Service, pcs, None),
+    )?;
+    committent_samples(
+        ctx,
+        org,
+        &d,
+        CommittentDeals {
+            committent,
+            commission,
+            buyer,
+            sale,
+        },
+        (washer, fee),
+        &mut out,
+    )?;
     Ok(out)
+}
+
+/// The parties and the contracts of the samples of a commission agent.
+struct CommittentDeals {
+    committent: Ref<Counterparty>,
+    commission: Ref<Contract>,
+    buyer: Ref<Counterparty>,
+    sale: Ref<Contract>,
+}
+
+/// The four documents of a commission agent: the goods of a committent taken in, sold, reported and
+/// returned.
+fn committent_samples(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    day: &dyn Fn(u32) -> Result<Date>,
+    deals: CommittentDeals,
+    (washer, fee_service): (Ref<Item>, Ref<Item>),
+    out: &mut BTreeMap<&'static str, Id>,
+) -> Result<()> {
+    let received = day(4)?;
+    out.insert(
+        GoodsReceipt::CODE,
+        save::<GoodsReceipt>(ctx, org, received, |doc| {
+            GoodsReceiptHeader {
+                counterparty: deals.committent,
+                contract: deals.commission,
+                waybill_number: Some("15".into()),
+                waybill_date: Some(received),
+            }
+            .write(&mut doc.header);
+            let (goods, price, amounts) = priced(washer, 10, 1200);
+            doc.set_table(
+                GoodsReceiptTables::F.goods,
+                &[GoodsReceiptLine {
+                    goods,
+                    price,
+                    amounts,
+                    used: false,
+                }],
+            );
+        })?,
+    );
+    out.insert(
+        GoodsSale::CODE,
+        save::<GoodsSale>(ctx, org, day(10)?, |doc| {
+            GoodsSaleHeader {
+                counterparty: deals.buyer,
+                contract: deals.sale,
+                committent: deals.committent,
+                committent_contract: deals.commission,
+            }
+            .write(&mut doc.header);
+            let (goods, price, amounts) = priced(washer, 6, 1200);
+            doc.set_table(
+                GoodsSaleTables::F.goods,
+                &[GoodsSaleLine {
+                    goods,
+                    price,
+                    amounts,
+                    used: false,
+                }],
+            );
+        })?,
+    );
+
+    let reported = day(15)?;
+    out.insert(
+        CommittentReport::CODE,
+        save::<CommittentReport>(ctx, org, reported, |doc| {
+            CommittentReportHeader {
+                counterparty: deals.committent,
+                contract: deals.commission,
+                period_from: Some(received),
+                period_to: Some(reported),
+                fee_percent: Some(Percent::from_int(10)),
+                fee_amount: Amount::ZERO,
+                fee_manual: false,
+                fee_service,
+                fee_paid_separately: false,
+            }
+            .write(&mut doc.header);
+            doc.set_table(
+                CommittentReportTables::F.goods,
+                &[CommittentReportLine {
+                    goods: priced(washer, 6, 0).0,
+                    amount: Amount::ZERO,
+                    withheld_vat: Amount::ZERO,
+                }],
+            );
+        })?,
+    );
+
+    out.insert(
+        GoodsReturn::CODE,
+        save::<GoodsReturn>(ctx, org, day(18)?, |doc| {
+            GoodsReturnHeader {
+                counterparty: deals.committent,
+                contract: deals.commission,
+            }
+            .write(&mut doc.header);
+            let (goods, _, amounts) = priced(washer, 4, 0);
+            doc.set_table(
+                GoodsReturnTables::F.goods,
+                &[GoodsReturnLine { goods, amounts }],
+            );
+        })?,
+    );
+    Ok(())
+}
+
+/// The two documents of a processor: the raw materials of a customer taken in and the report on
+/// them (`days`).
+fn tolling_samples(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    days: (Date, Date),
+    (counterparty, contract): (Ref<Counterparty>, Ref<Contract>),
+    (grain, flour): (Ref<Item>, Ref<Item>),
+    out: &mut BTreeMap<&'static str, Id>,
+) -> Result<()> {
+    out.insert(
+        TollingReceipt::CODE,
+        save::<TollingReceipt>(ctx, org, days.0, |doc| {
+            TollingReceiptHeader {
+                counterparty,
+                contract,
+                customer_waybill_number: Some("12".into()),
+                customer_waybill_date: Some(days.0),
+            }
+            .write(&mut doc.header);
+            doc.set_table(
+                TollingReceiptTables::F.goods,
+                &[TollingReceiptLine {
+                    goods: GoodsItem {
+                        item: grain,
+                        qty: Qty::from_int(500),
+                    },
+                    price: Price::from_int(8),
+                    amount: Amount::ZERO,
+                }],
+            );
+        })?,
+    );
+    out.insert(
+        TollingReport::CODE,
+        save::<TollingReport>(ctx, org, days.1, |doc| {
+            TollingReportHeader {
+                counterparty,
+                contract,
+            }
+            .write(&mut doc.header);
+            TollingReportTables {
+                products: vec![GoodsItem {
+                    item: flour,
+                    qty: Qty::from_int(370),
+                }],
+                materials: vec![TollingMaterialLine {
+                    item: grain,
+                    qty_by_norm: Some(Qty::from_int(480)),
+                    used_qty: Qty::from_int(475),
+                    returned_qty: Qty::from_int(25),
+                }],
+            }
+            .write(&mut doc.tables);
+        })?,
+    );
+    Ok(())
 }

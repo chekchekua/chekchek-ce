@@ -30,6 +30,10 @@
 //! after the writers in a round, even when a writer changes its result only in a later round, which
 //! an `after` declaration cannot express.
 //!
+//! **Items.** A balance in a currency that no register keeps (685, 377) is moved by entries alone.
+//! A calculator that reads such balances names their accounts in [`Calculator::watches_items`] and
+//! the first later document that depends on a changed item in [`Calculator::item_recorder`].
+//!
 //! **Limits and idempotence.** A running calculator writes only what [`Writes`] declares and reads
 //! no `today()` (`platform::ledger::derived`). [`Calculator::verify`], by default [`verify_full`]
 //! (a full recalculation of the history in a dry run), gives the rule
@@ -221,7 +225,7 @@ pub trait Calculator: Send + Sync {
     fn code(&self) -> &str;
     /// The name shown to the accountant for the source of its movements («Джерело» in the register
     /// reports and the report builder, e.g. «Собівартість списання»). Without one, the source is
-    /// shown as «Розрахунок «code»».
+    /// shown as «Розрахунок програми».
     fn label(&self) -> Option<&str> {
         None
     }
@@ -255,6 +259,26 @@ pub trait Calculator: Send + Sync {
     /// moments (see the module documentation). Empty by default.
     fn watches_entries(&self) -> &[&'static str] {
         &[]
+    }
+
+    /// Account codes or prefixes of the items in a foreign currency whose ledger balance this
+    /// calculator reads although no register it watches keeps them (685, 377). An entry on such an
+    /// account in a currency, written or deleted by a document or a closing step, asks
+    /// [`Calculator::item_recorder`] from which document to replay. Empty by default.
+    fn watches_items(&self) -> &[&'static str] {
+        &[]
+    }
+
+    /// The document from which the change of `item` ([`Calculator::watches_items`]) must be
+    /// replayed, if any: the keys of its movements in the watched registers become dirty for this
+    /// calculator.
+    fn item_recorder(
+        &self,
+        read: &ReadCtx<'_>,
+        item: &crate::ctx::ItemTouch,
+    ) -> Result<Option<Id>> {
+        let _ = (read, item);
+        Ok(None)
     }
 
     /// What the calculator writes (declarative, see [`Writes`]).
@@ -293,6 +317,14 @@ pub trait Calculator: Send + Sync {
     /// equivalent check.
     fn verify(&self, tx: &mut DerivedTx<'_, '_>, org: &Id) -> Result<Vec<CalcDifference>> {
         verify_full(self, tx, org)
+    }
+
+    /// What the calculator keeps of its rows of `recorder`: the document is posted again, and its
+    /// rows are about to be removed. The recalculation reads it back with
+    /// [`DerivedTx::kept_before_repost`]. `None` by default. A calculator whose stored rows have two
+    /// forms that say the same needs it to write them as they were.
+    fn before_repost(&self, _ctx: &ReadCtx<'_>, _recorder: &Id) -> Result<Option<KeptRows>> {
+        Ok(None)
     }
 
     /// The last day whose rows a full recalculation is not compared with: a release changed a rule
@@ -343,6 +375,9 @@ pub trait Calculator: Send + Sync {
         self.recalc_keys(tx, org, &keys)
     }
 }
+
+/// What a calculator keeps of the rows that a repost removes ([`Calculator::before_repost`]).
+pub type KeptRows = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
 /// The moments of a dirty key a calculator replays ([`Calculator::recalc_spans`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

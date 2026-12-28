@@ -1,9 +1,9 @@
 //! Annex Д5 of the VAT return: the share of the taxable supplies of ст. 199 ПКУ and its annual
 //! recalculation.
 
-use engine::prelude::*;
-use regforms::FormData;
-use regforms::forms::{Dec2, J0215726, J0215726Code};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::FormData;
+use module_sdk_ledger::xml::forms::{Dec2, J0215726, J0215726Code};
 
 use super::j0200126::{put_amount, rounded_cell, uah};
 use crate::invoices::documents::numbering;
@@ -20,9 +20,9 @@ pub(super) fn annex_d5(
 ) -> Result<FormData> {
     let mut f = J0215726::new();
     // The share and the rest to 100 %, two decimals (column 6 of table 1, `VatCreditCoef`).
-    let percent = |share: kernel::VatCreditCoef, rest: bool| {
+    let percent = |share: module_sdk_ledger::kernel::VatCreditCoef, rest: bool| {
         let v = if rest {
-            kernel::VatCreditCoef::HUNDRED.value() - share.value()
+            module_sdk_ledger::kernel::VatCreditCoef::HUNDRED.value() - share.value()
         } else {
             share.value()
         };

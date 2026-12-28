@@ -7,7 +7,7 @@
 //! | Value | Scheme | Closing class 8 |
 //! |---|---|---|
 //! | `CLASS9` | expenses on 23 and class 9 only | a manual entry on 80–84 is still written off (by the mapping) and reported as a departure from the policy |
-//! | `CLASS8_AND_9` | expenses by elements on 80–84 first, then by functions on 23 and 91–94 | monthly 80–84 → 23 / 91–94 (Інструкція № 291 клас 8 абз. 5) |
+//! | `CLASS8_AND_9` | expenses by elements on 80–84 first, then by functions on 23, 24 and 91–94 | monthly 80–84 → 23 / 24 / 91–94 (Інструкція № 291 клас 8 абз. 5) |
 //!
 //! The former redaction of class 8 also had the scheme «лише клас 8 зі списанням на 79»; order
 //! № 226 of 31.05.2019 excluded it, and it is not offered (it survives only in the simplified chart
@@ -56,7 +56,7 @@ pub enum CostScheme {
     /// 23 and class 9 only.
     #[value(code = "CLASS9", label = "Лише клас 9 «Витрати діяльності»")]
     Class9,
-    /// Class 8 by elements, written off monthly to 23 and 91–94.
+    /// Class 8 by elements, written off monthly to 23, 24 and 91–94.
     #[value(
         code = "CLASS8_AND_9",
         label = "Класи 8 і 9: витрати за елементами (80–84) зі списанням на 23, 91–94"
@@ -84,7 +84,7 @@ pub struct CostOptions {
     #[field(
         label = "Рахунки обліку витрат",
         default_value(json!("CLASS9")),
-        hint = "Інструкція № 291, клас 8: витрата спершу на 80–84, закриття місяця списує її на 23, 91–94 (рахунок витрат документа чи відповідність); 80–84 без сальдо"
+        hint = "Інструкція № 291, клас 8: витрата спершу на 80–84, закриття місяця списує її на 23, 24, 91–94 (рахунок витрат документа чи відповідність); 80–84 без сальдо"
     )]
     // The use of classes 8 and 9 is an element of the policy (МР № 635 п. 2.1 абз. 8).
     #[option(element, setup)]
@@ -92,7 +92,7 @@ pub struct CostOptions {
     #[field(
         label = "Клас 8 — через рахунок 899",
         default_value(json!(DEFAULT_TRANSIT)),
-        hint = "Дт 899 Кт 80–84, Дт 23/91–94 Кт 899; інакше напряму"
+        hint = "Дт 899 Кт 80–84, Дт 23/24/91–94 Кт 899; інакше напряму"
     )]
     // Not an element of the accounting policy: it is processing technology and an additional system
     // of accounts (Закон № 996-XIV ст. 8 ч. 5 абз. 5), not a method (абз. 2). The balances and the

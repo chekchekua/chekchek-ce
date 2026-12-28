@@ -16,8 +16,9 @@
 //! effective rate cannot be computed (unverified).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::{Exact, Rounding};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Exact, Rounding};
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::book_value::Carried;
 use crate::domain::effective_rate::{Flow, daily_rate, present_value};

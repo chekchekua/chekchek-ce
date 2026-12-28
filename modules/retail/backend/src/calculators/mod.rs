@@ -5,7 +5,7 @@ pub mod retail_transfer_markup;
 
 pub use retail_transfer_markup::{TRANSFER_MARKUP, TransferMarkup};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the calculators.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

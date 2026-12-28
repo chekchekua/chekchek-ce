@@ -9,11 +9,28 @@ import 'package:oblik/features/documents/document_form_page/document_panels/docu
 
 import '../../../../core/ui/tree_table/tree_table_harness.dart';
 import '../../../../harness_core/harness.dart';
+import 'gl_entries_table/gl_entries_table_harness.dart';
+import 'postings_header/postings_header_harness.dart';
+import 'register_movements_table/register_movements_table_harness.dart';
+import 'related_view/related_view_harness.dart';
 
 /// The postings panel of a document form: its tab strip (`panel-gl`,
 /// `panel-reg-<register>`, `panel-related`, `panel-versions`) and content.
 class DocumentPanelsHarness extends Harness {
   DocumentPanelsHarness(super.tester, super.root, super.description);
+
+  /// The strip over the panel.
+  PostingsHeaderHarness get header => first(PostingsHeaderHarness.kind);
+
+  /// «Дт/Кт», the tab shown.
+  GlEntriesTableHarness get gl => first(GlEntriesTableHarness.kind);
+
+  /// The register shown.
+  RegisterMovementsTableHarness get register =>
+      first(RegisterMovementsTableHarness.kind);
+
+  /// «Пов'язані документи», the tab shown.
+  RelatedViewHarness get related => first(RelatedViewHarness.kind);
 
   /// The header strip of the panel.
   AppTabBarHarness get tabs =>
@@ -27,8 +44,12 @@ class DocumentPanelsHarness extends Harness {
   Future<void> showVersions() => tab('panel-versions').tap();
 
   /// Shows the tab of the register [register].
-  Future<void> showRegister(String register) =>
-      tab('panel-reg-$register').tap();
+  Future<void> showRegister(String register) async {
+    final it = tab('panel-reg-$register');
+    // On a phone the strip of the tabs is wider than the window.
+    await it.ensureVisible();
+    await it.tap();
+  }
 
   /// The panel content (`DocumentPanels`).
   WidgetHarness get content => first(WidgetHarness.ofType<DocumentPanels>());

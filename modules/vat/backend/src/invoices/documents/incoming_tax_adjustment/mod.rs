@@ -9,16 +9,16 @@ pub use model::{IncomingTaxAdjustment, IncomingTaxAdjustmentHeader};
 
 pub use deadline::{IncomingDeadline, incoming_deadline};
 
-use engine::ModuleBuilder;
-use engine::acc;
-use engine::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
-use engine::caps::refs::{SupplyPriceChangeSupplierDeal, SupplyReturnSupplierDeal};
-use engine::cash::DealView;
-use engine::core_catalogs::{ContractData, SUPPLIER_SIDE};
-use engine::document::{BasedOnCheck, Phase};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::caps::refs::{SupplyPriceChangeSupplierDeal, SupplyReturnSupplierDeal};
+use module_sdk_ledger::cash::DealView;
+use module_sdk_ledger::core_catalogs::{ContractData, SUPPLIER_SIDE};
+use module_sdk_ledger::document::{BasedOnCheck, Phase};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatEventKind, VatEventRecord};
+use module_sdk_ledger::typed::{
     AnyDocRef, ByCap, CapSource, DocDraft, FieldSet, FromBasis, RegisterRecord, Remainder, Taken,
     TypedRow,
 };
@@ -26,7 +26,7 @@ use engine::typed::{
 use crate::invoices::documents::common::{
     adjusted_invoice, adjustment_contract, number_notices, vat_tax_ref,
 };
-use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoice;
+use crate::invoices::documents::incoming_tax_invoice::{IncomingTaxInvoice, lengthened_term_note};
 use crate::invoices::documents::rows::{self, InvoiceRow, InvoiceTables, InvoiceTotals, ROWS};
 use crate::invoices::documents::tax_adjustment::{self, Effect};
 use crate::invoices::documents::{INCOMING, INCOMING_ADJUSTMENT};
@@ -82,7 +82,12 @@ fn credit_sums(
     doc: &Document,
     kind: AdjustmentKind,
     increase: bool,
-) -> Result<Vec<(engine::vat::VatRate, crate::domain::rows::RateSums)>> {
+) -> Result<
+    Vec<(
+        module_sdk_ledger::vat::VatRate,
+        crate::domain::rows::RateSums,
+    )>,
+> {
     let mut sums = rows::rate_sums(doc.rows(ROWS))?;
     if kind.signed_rows() && !increase {
         for (_, s) in sums.iter_mut() {
@@ -109,8 +114,9 @@ pub use crate::model::codes::ADJUSTMENT_KINDS_IN;
 /// contract (the supplier's adjustment of a purchase, п. 192.1, 198.6 ПКУ).
 fn incoming_adjustment_contract(f: FieldMeta) -> FieldMeta {
     adjustment_contract(f).choice(
-        ChoiceParam::values(ContractData::F.kind.name(), SUPPLIER_SIDE)
-            .message(&engine::core_catalogs::contract_kind_message(SUPPLIER_SIDE)),
+        ChoiceParam::values(ContractData::F.kind.name(), SUPPLIER_SIDE).message(
+            &module_sdk_ledger::core_catalogs::contract_kind_message(SUPPLIER_SIDE),
+        ),
     )
 }
 
@@ -146,7 +152,7 @@ pub fn returned_purchases(src: &Document) -> Result<Vec<Id>> {
 /// the rows of the tax invoices it corrects (Порядок № 1307 п. 21, 23: the adjustment of the tax
 /// invoice row with the returned goods).
 pub fn returned_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     ret: &Document,
     gross: Amount,
     vat: Amount,
@@ -154,13 +160,7 @@ pub fn returned_rows(
     let mut out: Vec<(Option<Id>, Amount)> = Vec::new();
     for r in crate::invoices::documents::generator::rows_for_document(ctx, ret, gross, vat)? {
         let item = r.read(InvoiceRow::F.item)?.map(|i| i.id());
-        let part = r
-            .read(InvoiceRow::F.amount)?
-            .map(kernel::NetAmount::amount)
-            // saturate: a blank amount in a row is zero, as the form shows it
-            .unwrap_or_default()
-            // saturate: a row without VAT (exempt, not an object) is zero
-            + r.read(InvoiceRow::F.vat)?.unwrap_or_default();
+        let part = rows::row_gross(&r)?;
         match out.iter_mut().find(|(i, _)| *i == item) {
             Some((_, a)) => *a += part,
             None => out.push((item, part)),
@@ -184,9 +184,9 @@ pub fn returned_rows(
 }
 
 /// The day an incoming adjustment was registered in ЄРПН: its «Дата реєстрації», else the date of
-/// the document (the default of the field, `fill`).
+/// the document (one posted before the date was required).
 pub fn registered_on(doc: &Document) -> Result<Date> {
-    // saturate: a blank date of the registration is the date of the document (`fill`)
+    // saturate: a blank date of the registration is the date of the document (posted before it was required)
     Ok(doc.header.read(H.registration_date)?.unwrap_or(doc.date))
 }
 
@@ -218,7 +218,7 @@ pub fn adjustments_of(
 /// supplier). If so, the decrease of that return belongs to the adjustment (line 14), not to line
 /// 15.
 pub fn adjusted_source(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     source: &AnyDocRef,
     through: Date,
@@ -247,7 +247,7 @@ pub fn adjusted_source(
 impl IncomingTaxAdjustment {
     /// Incoming tax invoice of the purchase a supplier return refers to.
     fn invoice_for_return(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         src: &Document,
     ) -> Result<Option<Document>> {
         for source in returned_purchases(src)? {
@@ -268,6 +268,38 @@ impl IncomingTaxAdjustment {
     }
 }
 
+/// The rows of an adjustment of the change `(gross, vat)` that the document `src` made: the change
+/// less the adjustments already registered for it (a return of the goods of two purchases gets two
+/// adjustments, п. 192.1 ПКУ). A change registered in full is refused with the number of its
+/// adjustment.
+fn rows_left(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+    docs: &[Document],
+    (gross, vat): (Amount, Amount),
+) -> Result<Vec<Row>> {
+    let mut left = (gross, vat);
+    let mut numbers = Vec::new();
+    for d in docs {
+        if d.doc_type != INCOMING_ADJUSTMENT
+            || d.header.read(H.source_document)?.map(|s| s.id()) != Some(src.id)
+        {
+            continue;
+        }
+        left.0 -= d.totals.read_or_default(InvoiceTotals::F.total)?.abs();
+        left.1 -= d.totals.read_or_default(InvoiceTotals::F.vat)?.abs();
+        numbers.push(d.number.clone());
+    }
+    if !numbers.is_empty() && !left.0.is_positive() {
+        return Err(Error::business(format!(
+            "За документом «{}» уже введено вхідний розрахунок коригування {}: відкрийте його",
+            ctx.repr(&src.id.to_string())?,
+            numbers.join(", ")
+        )));
+    }
+    crate::invoices::documents::generator::rows_for_part(ctx, src, left.0, left.1, gross)
+}
+
 /// Fills a received decreasing adjustment «на підставі» a return to the supplier
 /// (`Cap::SupplyReturn(Supplier)`, п. 192.1 ПКУ): the deal party and the contract of the return,
 /// read through the core's view ([`DealView`]), the tax invoice of the purchase whose goods it
@@ -276,7 +308,7 @@ impl FromBasis<ByCap<SupplyReturnSupplierDeal>> for IncomingTaxAdjustment {
     fn from_basis(
         basis: &CapSource<DealView>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let src = &basis.doc;
@@ -295,7 +327,7 @@ impl FromBasis<ByCap<SupplyReturnSupplierDeal>> for IncomingTaxAdjustment {
         rows::set(
             &mut doc.header,
             H.source_document,
-            engine::typed::Link::new(src.id),
+            module_sdk_ledger::typed::Link::new(src.id),
         );
         // A return under a contract in a foreign currency: the hryvnias of its event, not its
         // totals in the currency (п. 188.1, 192.1 ПКУ).
@@ -304,17 +336,17 @@ impl FromBasis<ByCap<SupplyReturnSupplierDeal>> for IncomingTaxAdjustment {
             src,
             crate::invoices::queries::first_event::Direction::In,
         )?;
-        *doc.rows_mut(ROWS) =
-            crate::invoices::documents::generator::rows_for_document(ctx, src, gross, vat)?;
+        let rows = taken.rest(|docs| rows_left(ctx, src, docs, (gross, vat)))?;
+        *doc.rows_mut(ROWS) = rows.get().clone();
         doc.comment = format!("За документом {}", ctx.repr(&src.id.to_string())?);
         if let Some(ti) = invoice {
             rows::set(
                 &mut doc.header,
                 H.tax_invoice,
-                engine::typed::Link::new(ti.id),
+                module_sdk_ledger::typed::Link::new(ti.id),
             );
         }
-        Ok(taken.whole())
+        Ok(rows.map(|_| ()))
     }
 }
 
@@ -326,7 +358,7 @@ impl FromBasis<ByCap<SupplyPriceChangeSupplierDeal>> for IncomingTaxAdjustment {
     fn from_basis(
         basis: &CapSource<DealView>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let src = &basis.doc;
@@ -352,22 +384,22 @@ impl FromBasis<ByCap<SupplyPriceChangeSupplierDeal>> for IncomingTaxAdjustment {
         rows::set(
             &mut doc.header,
             H.source_document,
-            engine::typed::Link::new(src.id),
+            module_sdk_ledger::typed::Link::new(src.id),
         );
         // The totals of the change are its sizes (a decrease is shown with «−» by its kind).
-        let totals = engine::vat::supply::SupplyTotalsView::of(src)?;
+        let totals = module_sdk_ledger::vat::supply::SupplyTotalsView::of(src)?;
         let (gross, vat) = (totals.total.abs(), totals.vat.abs());
-        *doc.rows_mut(ROWS) =
-            crate::invoices::documents::generator::rows_for_document(ctx, src, gross, vat)?;
+        let rows = taken.rest(|docs| rows_left(ctx, src, docs, (gross, vat)))?;
+        *doc.rows_mut(ROWS) = rows.get().clone();
         doc.comment = format!("За документом {}", ctx.repr(&src.id.to_string())?);
         if let Some(ti) = invoice {
             rows::set(
                 &mut doc.header,
                 H.tax_invoice,
-                engine::typed::Link::new(ti.id),
+                module_sdk_ledger::typed::Link::new(ti.id),
             );
         }
-        Ok(taken.whole())
+        Ok(rows.map(|_| ()))
     }
 }
 
@@ -378,7 +410,7 @@ impl FromBasis<IncomingTaxInvoice> for IncomingTaxAdjustment {
     fn from_basis(
         basis: &DocDraft<IncomingTaxInvoice>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // Copies the deal party and the contract of the invoice (the same keys).
@@ -412,8 +444,10 @@ impl FromBasis<IncomingTaxInvoice> for IncomingTaxAdjustment {
             })
             .collect();
         *doc.rows_mut(ROWS) = rows;
-        doc.header
-            .write(H.tax_invoice, engine::typed::Link::new(basis.doc.id));
+        doc.header.write(
+            H.tax_invoice,
+            module_sdk_ledger::typed::Link::new(basis.doc.id),
+        );
         Ok(taken.whole())
     }
 }
@@ -426,6 +460,7 @@ impl DocumentType for IncomingTaxAdjustment {
             "Вхідні розрахунки коригування")
 .total_labels(&crate::invoices::documents::rows::InvoiceTotals::LABELS).moves(&["vat.invoices"])
         .number_prefix("ВРК-")
+        .capability(module_sdk_ledger::Cap::VatAdjustment(module_sdk_ledger::settlements::Side::Supplier))
         .hryvnia_only()
         .based_on_optional(&[INCOMING])
         .based_on_capability(SUPPLIER_RETURN)
@@ -467,7 +502,11 @@ impl DocumentType for IncomingTaxAdjustment {
     /// Fills the document «на підставі» a supplier return (the rows and VAT of the return against
     /// the incoming tax invoice of the returned purchase). «На підставі» an incoming tax invoice,
     /// the typed factory fills it (`FromBasis<IncomingTaxInvoice>`).
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         if let Some(ti) = doc.header.read(H.tax_invoice)?
             && let Some(src) = ctx.document_opt(&ti.id())?
         {
@@ -475,7 +514,7 @@ impl DocumentType for IncomingTaxAdjustment {
                 rows::fill_field(&src.header, &mut doc.header, key);
             }
         }
-        // The dates of the registration and of the receipt are derived
+        // The date of the receipt is derived
         // ([`crate::invoices::documents::derived`]).
         rows::recalc_document_rows(ctx, doc)
     }
@@ -483,7 +522,7 @@ impl DocumentType for IncomingTaxAdjustment {
     /// Only a registered (posted) incoming tax invoice is adjusted.
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         crate::invoices::documents::based_on::adjustment(ctx, src)
@@ -496,7 +535,11 @@ impl DocumentType for IncomingTaxAdjustment {
         Ok(if is_increase(doc)? { 1 } else { -1 })
     }
 
-    fn extra_json(&self, ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Value>> {
+    fn extra_json(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+    ) -> Result<Option<Value>> {
         Ok(incoming_deadline(ctx, doc)?.map(|d| {
             json!({"erpn": {
                 "deadline": d.deadline,
@@ -522,6 +565,16 @@ impl DocumentType for IncomingTaxAdjustment {
             return Ok(());
         }
         number_notices(ctx, doc, "РК", out)?;
+
+        if is_increase(doc)?
+            && let Some(w) = lengthened_term_note(ctx, doc, "РК")?
+        {
+            out.notice(Notice::on(
+                VatNotice::CreditTermLengthened,
+                FieldError::new(IncomingTaxAdjustmentHeader::F.supplier_date.name(), w),
+            ));
+        }
+
         if !doc.is_posted() || is_increase(doc)? {
             return Ok(());
         }

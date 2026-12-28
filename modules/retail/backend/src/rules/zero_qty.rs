@@ -11,12 +11,12 @@
 //! the sale value); a policy that allows negative stock on the date.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::typed::RegisterRecord;
 
 use crate::registers::{RETAIL_STOCK, RetailStockRecord};
 
@@ -79,9 +79,11 @@ impl Invariant for ZeroQtyZeroSale {
         let at = match area.to {
             Some(d) => MomentBound::end_of_day(d),
             None => MomentBound::end_of_day(
-                // saturate: the end of all data is the last day of the last year the program
-                // supports
-                kernel::dates::year_last_day(kernel::MAX_YEAR).unwrap_or(NaiveDate::MAX),
+                module_sdk_ledger::kernel::dates::year_last_day(
+                    module_sdk_ledger::kernel::MAX_YEAR,
+                )
+                // saturate: the end of all data is the last day of the last year supported
+                .unwrap_or(NaiveDate::MAX),
             ),
         };
         let policy_date = area.to.unwrap_or_else(|| ctx.read.today());
@@ -111,7 +113,7 @@ impl Invariant for ZeroQtyZeroSale {
                     "Магазин «{}», товар «{}»: кількість 0, а продажна вартість {}",
                     ctx.name(&wh),
                     ctx.name(&item),
-                    kernel::format_amount_ua(sale),
+                    module_sdk_ledger::kernel::format_amount_ua(sale),
                 ))
                 .cause("Товар продано чи списано за іншою обліковою ціною, ніж та, за якою він надійшов у магазин, без переоцінки")
                 .fix("Перевірте акти переоцінки (встановлення цін) і Z-звіти товару: залишок без кількості має бути нульовим")

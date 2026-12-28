@@ -9,9 +9,9 @@
 //! law prints the lines it has.
 
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::suspension::norms::RESUME_NOTICE_DAYS;
@@ -48,9 +48,11 @@ impl PrintForm for SuspensionOrder {
 
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, "Наказ про призупинення дії трудового договору")?;
+
         // A draft prints too: the fields are read one by one, only the start date is required.
         let f = SuspensionHeader::F;
         let start = doc.header.read_req(f.start_date)?;
+
         // No amounts, so no «Розрахунок склав» (`OrderData::calc`).
         let mut d = OrderData::new("Наказ про призупинення дії трудового договору", true);
         d.subject = "про призупинення дії трудового договору".into();

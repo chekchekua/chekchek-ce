@@ -11,7 +11,7 @@
           "system": {
             "name": "chekchek",
             "summary": "Бухгалтерський і податковий облік за законодавством України (заміна BAS/1С): документи з проводками, ПДВ, зарплата, ОЗ, закриття періодів, звітність і XML для ДПС.",
-            "version": "0.24.3",
+            "version": "0.24.4",
             "openrpc": "1.4.1",
             "transport": "…"
           },
@@ -51,10 +51,10 @@
             "…"
           ],
           "methods": {
-            "total": 366,
-            "public": 355,
+            "total": 402,
+            "public": 391,
             "client": 11,
-            "text": "355 публічних методів з 366: ще 11 — службові методи інтерфейсу (x-audience CLIENT), їх називає api.module у clientMethods"
+            "text": "391 публічний метод з 402: ще 11 — службові методи інтерфейсу (x-audience CLIENT), їх називає api.module у clientMethods"
           },
           "references": [
             "…"
@@ -65,8 +65,8 @@
           "/conventions": 7,
           "/errors": 13,
           "/guides": 15,
-          "/modules": 18,
-          "/namespaces": 37,
+          "/modules": 19,
+          "/namespaces": 40,
           "/start": 1,
           "/concepts/0": 3,
           "/concepts/1": 3,

@@ -5,7 +5,7 @@
 // gives `CLOSED`.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/screen_edits.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 import 'package:oblik/shell/screen_context.dart';
 
 import '../../../harness_core/harness.dart';

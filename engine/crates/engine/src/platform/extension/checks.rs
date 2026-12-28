@@ -155,7 +155,9 @@ impl<E: Extension> Checks<E> {
     /// Adds a catalogue notice on any path of the object. The notice path is the full one
     /// (`data.vin` of a card: `Notice::on(code, err)` or `.at(path)`). The notice kind in the
     /// catalogue decides what it does: an information or a warning is a form warning, while an
-    /// error or a notice to confirm rejects the action (as [`crate::DocChecks::notice`]).
+    /// error or a notice to confirm rejects the action (as [`crate::DocChecks::notice`]). A warning
+    /// may stand on any path; a refusal only on a field or a table of the extension or of
+    /// `E::GUARDS`, like every other refusal of its hooks.
     // surface: A notice of a catalogue on a path of the object, its kind deciding whether it warns
     // or refuses
     pub fn notice(&mut self, n: crate::notice::Notice) -> &mut Self {

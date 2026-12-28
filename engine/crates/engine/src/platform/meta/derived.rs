@@ -39,7 +39,8 @@
 //! * **Only the declaration writes it**: a recalculation of a type (`DocumentType::fill`,
 //!   `CatalogType::fill`) that changes a derived field without the manual mark is an error
 //!   ([`guard_unchanged`]). A module that copies a value of a base on purpose uses
-//!   [`set_manual_value`], which marks it.
+//!   [`set_taken_value`], which records it as taken ([`basis`]); only the accountant makes a value
+//!   manual.
 //! * **A part of a composite value**: with [`Derive::part`] (`FieldMeta::derived_part`) the rule
 //!   derives one part (`account`, `analytics.<kind>` of a cost address) and the accountant types
 //!   the others: the wage account from the division with the item typed, or the item «Амортизація»
@@ -47,6 +48,8 @@
 //!   (`manualFields: ["expense.account"]`, `derivedValues: {"expense.account": "23"}`), while the
 //!   value written is the whole field with the part set, so typing another part does not make the
 //!   field manual.
+
+pub mod basis;
 
 use std::sync::Arc;
 
@@ -60,6 +63,8 @@ use crate::ctx::ReadCtx;
 use crate::error::{Error, Result};
 use crate::fields::Row;
 use crate::meta::{FieldMeta, TableMeta};
+
+pub use basis::{BASIS, is_kept, is_kept_slot, release, set_taken_value, take};
 
 /// The key of a map (header, row, card data) that lists its derived fields set by hand.
 pub const MANUAL: &str = "manualFields";
@@ -104,7 +109,7 @@ pub(crate) fn write_derived(map: &mut Row, f: &FieldMeta, value: Value) {
     let key = mark_key(f);
     set_stamp(map, &key, Some(&value));
     put_slot(map, f, Some(value));
-    set_manual(map, &key, false);
+    release(map, &key);
 }
 
 /// The declaration of a derived field ([`crate::meta::FieldMeta::derived`]).
@@ -140,12 +145,18 @@ fn part_of(f: &FieldMeta) -> Option<&str> {
     f.derive.as_ref().and_then(|d| d.part.as_deref())
 }
 
+/// The keys of a derived part in the composite value: `account`, or `analytics` and the kind. A kind
+/// of a module has a dot of its own (`production.order`), so only the first dot separates.
+fn part_keys(part: &str) -> Vec<&str> {
+    part.splitn(2, '.').collect()
+}
+
 /// The non-blank value in the derived slot of `f` in the map (the field or its part).
 pub(crate) fn slot_value<'m>(map: &'m Row, f: &FieldMeta) -> Option<&'m Value> {
     let v = map.get(&f.name)?;
     let v = match part_of(f) {
         None => v,
-        Some(part) => part.split('.').try_fold(v, |v, k| v.get(k))?,
+        Some(part) => part_keys(part).into_iter().try_fold(v, |v, k| v.get(k))?,
     };
     Some(v).filter(|v| !blank(v))
 }
@@ -171,7 +182,7 @@ fn put_slot(map: &mut Row, f: &FieldMeta, value: Option<Value>) {
         // malformed one)
         _ => serde_json::Map::new(),
     };
-    let keys: Vec<&str> = part.split('.').collect();
+    let keys = part_keys(part);
     let mut at = &mut whole;
     for k in &keys[..keys.len() - 1] {
         let next = at
@@ -514,14 +525,6 @@ pub fn set_manual(map: &mut Row, field: &str, on: bool) {
     }
 }
 
-/// Writes a value of a derived field that a module takes on purpose (a copy from a base, a value
-/// the accountant confirmed in a command) and marks it manual, so no recalculation derives it
-/// again.
-pub fn set_manual_value(map: &mut Row, field: &str, value: Value) {
-    map.insert(field.to_string(), value);
-    set_manual(map, field, true);
-}
-
 /// Whether the form (its header or a table) has a derived field.
 pub fn has_derived(header: &[FieldMeta], tables: &[TableMeta]) -> bool {
     header.iter().any(|f| f.derive.is_some())
@@ -666,6 +669,8 @@ enum Decision {
     /// ([`Derived::Gone`], or [`Derived::Undecided`] with other sources), so it is removed and the
     /// accountant chooses (the VAT mode of a contract with a nonresident buyer).
     Clear,
+    /// The value a base proposed is not the one of the rule: take it ([`basis::propose`]).
+    Take,
     /// Leave the field as it is.
     Keep,
 }
@@ -713,12 +718,13 @@ pub(crate) fn clear_derived(map: &mut Row, f: &FieldMeta) {
     let key = mark_key(f);
     put_slot(map, f, None);
     set_stamp(map, &key, None);
-    set_manual(map, &key, false);
+    release(map, &key);
 }
 
 /// Marks a value typed by hand: manual, no stamp.
 pub(crate) fn mark_typed(map: &mut Row, f: &FieldMeta) {
     let key = mark_key(f);
+    basis::drop_record(map, &key);
     set_manual(map, &key, true);
     set_stamp(map, &key, None);
 }
@@ -744,19 +750,22 @@ fn derive_in(
         }
         return Ok(Decision::Derive(v));
     }
-    if is_manual(map, &key) && current.is_some() {
+    let proposed = basis::is_proposed(map, &key);
+    if is_kept(map, &key) && !proposed && current.is_some() {
         return Ok(Decision::Keep);
     }
     let took = || untouched(map, f) && stored.is_some_and(|s| s.took(f, d, &scope));
     let v = match rule(ctx, &d.rule)?(ctx, &scope)? {
         Derived::Offer(_) | Derived::Undecided if took() => return Ok(Decision::Keep),
         Derived::Value(v) | Derived::Offer(v) => v,
+        Derived::Undecided | Derived::Gone if proposed => return Ok(Decision::Take),
         Derived::Undecided | Derived::Gone if untouched(map, f) => return Ok(Decision::Clear),
         Derived::Undecided | Derived::Gone => return Ok(Decision::Keep),
     };
     Ok(match judge(map, f, &v) {
         Judgement::Same => Decision::Stamp(v),
         Judgement::Follow => Decision::Derive(v),
+        Judgement::Typed if proposed => Decision::Take,
         Judgement::Typed => Decision::Manual,
     })
 }
@@ -773,6 +782,8 @@ fn keep_stored_marks(fields: &[FieldMeta], map: &mut Row, stored: Option<&Row>) 
         let key = mark_key(f);
         if is_manual(stored, &key) && kept {
             set_manual(map, &key, true);
+        } else if kept {
+            basis::keep_stored(f, map, stored);
         }
     }
 }
@@ -790,7 +801,15 @@ fn apply(map: &mut Row, f: &FieldMeta, d: Decision, path: String) -> Option<Deri
             })
         }
         Decision::Stamp(v) => {
-            set_stamp(map, &mark_key(f), Some(&v));
+            let key = mark_key(f);
+            basis::drop_record(map, &key);
+            set_stamp(map, &key, Some(&v));
+            None
+        }
+        Decision::Take => {
+            if let Some(v) = slot_value(map, f).cloned() {
+                basis::take_slot(map, &mark_key(f), v);
+            }
             None
         }
         Decision::Clear => {
@@ -826,6 +845,7 @@ pub fn derive_form(
     }
     let mut out = Vec::new();
     keep_stored_marks(header_fields, header, stored.map(|s| s.header));
+    basis::settle(header_fields, header);
     for f in header_fields.iter().filter(|f| f.derive.is_some()) {
         let snapshot = header.clone();
         let scope = DeriveScope {
@@ -859,6 +879,7 @@ pub fn derive_form(
         for (i, row) in rows.iter_mut().enumerate() {
             let stored_row = stored_rows.and_then(|r| r.get(i));
             keep_stored_marks(&t.fields, row, stored_row);
+            basis::settle(&t.fields, row);
             for f in &derived {
                 let row_snapshot = row.clone();
                 let scope = DeriveScope {
@@ -933,11 +954,27 @@ fn mark_changed_slot(map: &mut Row, f: &FieldMeta) {
     let current = slot_value(map, f).cloned();
     match current {
         None => {
-            set_manual(map, &key, false);
+            release(map, &key);
             set_stamp(map, &key, None);
         }
         Some(c) if part_of(f).is_some() && stamp(map, &key).is_some_and(|s| same(Some(&c), s)) => {}
         Some(_) => mark_typed(map, f),
+    }
+}
+
+/// Ends the values taken from a base whose sources the accountant has changed ([`basis`]). Called
+/// after [`mark_changed`], before the links ask the rules.
+pub(crate) fn settle_taken(
+    header_fields: &[FieldMeta],
+    table_fields: &[TableMeta],
+    header: &mut Row,
+    tables: &mut IndexMap<String, Vec<Row>>,
+) {
+    basis::settle(header_fields, header);
+    for t in table_fields {
+        for row in tables.get_mut(&t.name).into_iter().flatten() {
+            basis::settle(&t.fields, row);
+        }
     }
 }
 
@@ -952,7 +989,7 @@ fn split_path(path: &str) -> Option<(Option<(&str, usize)>, &str)> {
     }
 }
 
-/// The values of the derived fields of a form (header and rows) with their manual marks, to
+/// The values of the derived fields of a form (header and rows) with whether each is kept, to
 /// compare before and after the recalculation of a type ([`guard_unchanged`]).
 pub fn snapshot(
     header_fields: &[FieldMeta],
@@ -965,7 +1002,7 @@ pub fn snapshot(
         out.push((
             mark_key(f),
             slot_value(header, f).cloned(),
-            is_manual_slot(header, f),
+            is_kept_slot(header, f),
         ));
     }
     for t in table_fields {
@@ -981,7 +1018,7 @@ pub fn snapshot(
                 out.push((
                     format!("{}[{i}].{}", t.name, mark_key(f)),
                     slot_value(row, f).cloned(),
-                    is_manual_slot(row, f),
+                    is_kept_slot(row, f),
                 ));
             }
         }
@@ -990,7 +1027,7 @@ pub fn snapshot(
 }
 
 /// Enforces «only the declaration writes a derived field»: if the recalculation of a type (`what`)
-/// changed a derived field that is not manual after it, this is an error that names the type and
+/// changed a derived field that is not kept after it ([`is_kept`]), this is an error that names the type and
 /// the field, so the scan of every test finds a module that fills a derived field by code. A row
 /// added or removed by the type is not compared (its fields are new).
 pub fn guard_unchanged(
@@ -998,8 +1035,8 @@ pub fn guard_unchanged(
     before: &[(String, Option<Value>, bool)],
     after: &[(String, Option<Value>, bool)],
 ) -> Result<()> {
-    for (path, value, manual) in after {
-        if *manual {
+    for (path, value, kept) in after {
+        if *kept {
             continue;
         }
         let Some((_, old, _)) = before.iter().find(|(p, ..)| p == path) else {
@@ -1025,7 +1062,7 @@ pub fn guard_unchanged(
             return Err(Error::Internal(format!(
                 "{what}: the derived field `{path}` was written by the recalculation of the type \
                  ({old:?} → {value:?}); a derived field is written only by its rule \
-                 (FieldMeta::derived) or with the manual mark (derived::set_manual_value)"
+                 (FieldMeta::derived) or taken on purpose (derived::set_taken_value)"
             )));
         }
     }
@@ -1202,6 +1239,18 @@ mod stamp_tests {
         );
         mark_changed_slot(&mut r, &f);
         assert_eq!(r[MANUAL], json!(["expense.account"]));
+        // The accountant goes back to the account the rule gave at first: still typed, so the rule
+        // does not replace it with another account.
+        r.insert(
+            "expense".into(),
+            json!({"account": "23", "analytics": {"item": "x"}}),
+        );
+        mark_changed_slot(&mut r, &f);
+        assert!(is_manual_slot(&r, &f));
+        // Without the hint `changed` of the form: the pass that saw 91 took the stamp off.
+        set_manual(&mut r, "expense.account", false);
+        assert!(matches!(judge(&r, &f, &json!("92")), Judgement::Typed));
+
         // a nested part
         let g = FieldMeta::text("expense", "Стаття").derived_part(
             "r",
@@ -1219,6 +1268,18 @@ mod stamp_tests {
         );
         clear_derived(&mut r, &g);
         assert_eq!(r["expense"], json!({"account": "92", "analytics": {}}));
+        // A kind of a module has a dot of its own: it is one key.
+        let h = FieldMeta::text("expense", "Об'єкт витрат").derived_part(
+            "r",
+            "analytics.production.order",
+            &["order"],
+        );
+        write_derived(&mut r, &h, json!("id-2"));
+        assert_eq!(
+            r["expense"],
+            json!({"account": "92", "analytics": {"production.order": "id-2"}})
+        );
+        assert_eq!(slot_value(&r, &h), Some(&json!("id-2")));
         // The default of a part-derived field gives the other parts, not the part.
         let lint = |f: FieldMeta| {
             let mut e = Vec::new();

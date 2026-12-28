@@ -51,11 +51,32 @@
                   {
                     "item": "$sugar",
                     "description": "Цукор",
-                    "manualFields": [
-                      "description",
-                      "uktzed",
-                      "unit"
-                    ],
+                    "basisValues": {
+                      "description": {
+                        "value": "Цукор",
+                        "from": {
+                          "item": "$sugar"
+                        }
+                      },
+                      "uktzed": {
+                        "value": "1701",
+                        "from": {
+                          "item": "$sugar"
+                        }
+                      },
+                      "unit": {
+                        "value": "$unit:pcs",
+                        "from": {
+                          "item": "$sugar"
+                        }
+                      },
+                      "vatRate": {
+                        "value": "20",
+                        "from": {
+                          "item": "$sugar"
+                        }
+                      }
+                    },
                     "uktzed": "1701",
                     "unit": "$unit:pcs",
                     "qty": "10.000",
@@ -125,9 +146,6 @@
           ],
           "skipped": [],
           "warnings": []
-        },
-        "x-truncated": {
-          "/created/0/tables/goods/0/manualFields": 1
         }
       },
       "x-source": {
@@ -240,6 +258,172 @@
       "x-source": {
         "case": "_examples/vat-first-event-partial-prepayment",
         "step": 5,
+        "implicit": false
+      }
+    },
+    {
+      "name": "«Сформувати ПН» за березень — на вибрані позиції",
+      "description": "Сценарій «Часткова передоплата за рахунком: податкова накладна — на вибрані позиції рахунку, накладна на решту відвантаження — на те, що лишилося», крок 8 ««Сформувати ПН» за березень — на вибрані позиції»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "period",
+          "value": "2026-03"
+        },
+        {
+          "name": "post",
+          "value": true
+        },
+        {
+          "name": "advanceRows",
+          "value": [
+            {
+              "source": "$p1",
+              "line": 2,
+              "amount": 3600
+            },
+            {
+              "source": "$p1",
+              "line": 3,
+              "amount": 1200
+            },
+            {
+              "source": "$p2",
+              "line": 1
+            }
+          ],
+          "x-truncated": {
+            "": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "created": [
+            {
+              "id": "$vat.tax_invoice:ПН-000001:2026-03-03",
+              "type": "vat.tax_invoice",
+              "org": "$org",
+              "number": "ПН-000001",
+              "date": "2026-03-03",
+              "seq": 6,
+              "status": "POSTED",
+              "deletionMark": false,
+              "version": 1,
+              "basedOn": "$p1",
+              "comment": "Сформовано за першою подією: Надходження на банківський рахунок НР-000001 від 03.03.2026",
+              "header": {
+                "counterparty": "$buyer",
+                "contract": "$k1",
+                "firstEvent": "PAYMENT",
+                "sourceDocument": "$p1",
+                "counterparty$": "ТОВ «Малятко»",
+                "contract$": "Договір № 1",
+                "firstEvent$": "Оплата (передоплата)",
+                "sourceDocument$": "Надходження на банківський рахунок НР-000001 від 03.03.2026",
+                "counterparty$role": "BUYER",
+                "counterparty$role$": "Покупець"
+              },
+              "tables": {
+                "goods": "…"
+              },
+              "totals": {
+                "amount": "4000.00",
+                "vat": "800.00",
+                "total": "4800.00"
+              },
+              "parties": [
+                "…"
+              ],
+              "typeLabel": "Податкова накладна",
+              "org$": "ТОВ «Тестова організація»",
+              "basedOn$": "Надходження на банківський рахунок НР-000001 від 03.03.2026",
+              "extra": {
+                "erpn": "…"
+              },
+              "createdBy": {
+                "id": "$user:Система",
+                "name": "Система"
+              },
+              "updatedBy": {
+                "id": "$user:Система",
+                "name": "Система"
+              },
+              "signedTotal": "4800.00",
+              "signedVat": "800.00"
+            },
+            {
+              "id": "$vat.tax_invoice:ПН-000002:2026-03-04",
+              "type": "vat.tax_invoice",
+              "org": "$org",
+              "number": "ПН-000002",
+              "date": "2026-03-04",
+              "seq": 7,
+              "status": "POSTED",
+              "deletionMark": false,
+              "version": 1,
+              "basedOn": "$p2",
+              "comment": "Сформовано за першою подією: Надходження на банківський рахунок НР-000002 від 04.03.2026",
+              "header": {
+                "counterparty": "$buyer",
+                "contract": "$k2",
+                "firstEvent": "PAYMENT",
+                "sourceDocument": "$p2",
+                "counterparty$": "ТОВ «Малятко»",
+                "contract$": "Договір № 2",
+                "firstEvent$": "Оплата (передоплата)",
+                "sourceDocument$": "Надходження на банківський рахунок НР-000002 від 04.03.2026",
+                "counterparty$role": "BUYER",
+                "counterparty$role$": "Покупець"
+              },
+              "tables": {
+                "goods": "…"
+              },
+              "totals": {
+                "amount": "4000.00",
+                "vat": "800.00",
+                "total": "4800.00"
+              },
+              "parties": [
+                "…"
+              ],
+              "typeLabel": "Податкова накладна",
+              "org$": "ТОВ «Тестова організація»",
+              "basedOn$": "Надходження на банківський рахунок НР-000002 від 04.03.2026",
+              "extra": {
+                "erpn": "…"
+              },
+              "createdBy": {
+                "id": "$user:Система",
+                "name": "Система"
+              },
+              "updatedBy": {
+                "id": "$user:Система",
+                "name": "Система"
+              },
+              "signedTotal": "4800.00",
+              "signedVat": "800.00"
+            }
+          ],
+          "skipped": [],
+          "warnings": []
+        },
+        "x-truncated": {
+          "/created/0/tables/goods": 2,
+          "/created/0/parties/0": 9,
+          "/created/0/extra/erpn": 12,
+          "/created/1/tables/goods": 2,
+          "/created/1/parties/0": 9,
+          "/created/1/extra/erpn": 12
+        }
+      },
+      "x-source": {
+        "case": "vat/advance-invoice-partial-payment-pick-rows",
+        "step": 8,
         "implicit": false
       }
     }

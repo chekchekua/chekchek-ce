@@ -7,8 +7,8 @@
 use crate::common;
 
 use common::{World, amt, id, triples};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 struct Shop {
@@ -102,10 +102,16 @@ fn one_invoice_of_type_11_per_day_and_a_separate_exempt_one() {
     // The ПЗ of 40,00 is already on 641 from the Z-reports (retail: Дт 702 Кт 641), so the ПН makes
     // no entries.
     assert_eq!(triples(&s.w.t, id(&taxed["id"])), vec![]);
-    // A second run issues nothing.
+    // A second run issues nothing: both Z-reports of the day have the same two invoices, which is
+    // said once.
     let again = s.w.generate("2026-11");
     assert_eq!(again["created"], json!([]), "{again:#}");
-    assert_eq!(again["skipped"].as_array().unwrap().len(), 2);
+    let skipped = again["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{again:#}");
+    let text = skipped[0].to_string();
+    for d in created {
+        assert!(text.contains(d["number"].as_str().unwrap()), "{text}");
+    }
 }
 
 #[test]
@@ -200,8 +206,8 @@ fn grouping_by_store_and_the_control_of_z_reports_without_invoice() {
             let d = ctx.check_rules(
                 &org,
                 "2026-11".parse().unwrap(),
-                &engine::RuleScope::rules(&["vat.retail_daily_invoice"]),
-                engine::Gate::Close,
+                &module_sdk_ledger::RuleScope::rules(&["vat.retail_daily_invoice"]),
+                module_sdk_ledger::Gate::Close,
             )?;
             Ok(d.iter()
                 .filter(|d| d.code() == "vat.retail_daily_invoice")

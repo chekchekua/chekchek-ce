@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::info::InfoRecord;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, InfoRecordValue};
-use kernel::Percent;
+use module_sdk_ledger::info::InfoRecord;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue};
 
 use crate::hr::registers::hr_allowances::{ALLOWANCES_REGISTER, AllowanceRecord};
 use crate::hr::{Employee, Timeline};
@@ -38,7 +39,7 @@ pub(crate) struct AllowanceSpan {
 /// it was set in (`tl`): its terms are of that employment contract (ч. 2 ст. 97 КЗпП), so a rehired
 /// employee has none until a new order.
 pub(crate) fn allowances(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     tl: &Timeline,
@@ -48,7 +49,7 @@ pub(crate) fn allowances(
 
 /// [`allowances`] without the records of one document.
 pub(crate) fn allowances_excluding(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     tl: &Timeline,
@@ -88,7 +89,7 @@ fn spans(records: &[InfoRecord]) -> Result<Vec<AllowanceSpan>> {
         if let Some(last) = list.last_mut()
             && last.to.is_none_or(|t| t >= r.period)
         {
-            last.to = Some(kernel::dates::prev_day(r.period));
+            last.to = Some(dates::prev_day(r.period));
         }
         let size = match (v.percent, v.amount) {
             (Some(p), _) if v.active => AllowanceSize::Percent(p),
@@ -111,7 +112,7 @@ fn spans(records: &[InfoRecord]) -> Result<Vec<AllowanceSpan>> {
 mod tests {
     use super::*;
     use crate::hr::registers::DocId;
-    use engine::typed::Ref;
+    use module_sdk_ledger::typed::Ref;
     use pretty_assertions::assert_eq;
 
     fn d(m: u32, day: u32) -> NaiveDate {

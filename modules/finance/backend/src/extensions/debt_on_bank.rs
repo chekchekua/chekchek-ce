@@ -5,9 +5,9 @@
 //! join the `related` of the bank documents, and the documents may move them
 //! (`engine.movement_register_granted`).
 
-use engine::caps::refs::{MoneyPaymentBank, MoneyReceiptBank};
-use engine::extension::{Extension, RegisterKey};
-use engine::typed::{ByCap, NoFields, NoTables};
+use module_sdk_ledger::caps::refs::{MoneyPaymentBank, MoneyReceiptBank};
+use module_sdk_ledger::extension::{Extension, RegisterKey};
+use module_sdk_ledger::typed::{ByCap, NoFields, NoTables};
 
 use crate::registers::{AccrualRecord, DebtRecord};
 

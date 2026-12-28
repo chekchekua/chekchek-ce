@@ -22,22 +22,28 @@
 //! суми») or the payout of the overspending (ВКО / списання «Видача під звіт») is looked up among
 //! the posted documents of the employee on or after the report date.
 
-use engine::kernel::{PrescribedBlank, SignatoryName};
-use engine::prelude::*;
-use print::{data, format, words};
+use module_sdk_ledger::core_docs::OpeningBalance;
+use module_sdk_ledger::kernel::{PrescribedBlank, SignatoryName};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format, words};
+use module_sdk_ledger::typed::KeyCond;
+use module_sdk_ledger::typed::KeyFilter;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
-use engine::acc;
-use engine::accountable::AccountableRecord;
-use engine::cash::HolderKind;
-use engine::kinds::Employee;
-use engine::typed::{Currencies, FieldSet, Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::accountable::AccountableRecord;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{Currencies, FieldSet, Kind, Ref};
 
+use crate::documents::advance_report::currency as report_currency;
 use crate::documents::advance_report::model::{
-    AdvanceReportHeader, AdvanceReportKind, AdvanceReportTables, ExpenseLine,
+    AdvanceReportHeader, AdvanceReportHeaderDraft, AdvanceReportKind, ExpenseLine,
 };
-use crate::documents::advance_report::per_diem;
+use crate::documents::advance_report::per_diem::{PerDiem, per_diem};
 use crate::documents::common::preview_bound;
+use crate::documents::money_common::model::BankRequisites;
 use crate::documents::money_common::shared::MoneyShared;
 use crate::documents::money_common::{MoneyDocSpec, OP_KEY};
 use crate::documents::{BANK_PAYMENT, BANK_RECEIPT, CASH_EXPENSE, CASH_RECEIPT};
@@ -90,7 +96,8 @@ struct AdvanceReportData<'a> {
     purpose: String,
     previous: String,
     previous_overspent: String,
-    /// The advances received: the document and the amount.
+    /// The advances received: the document and the amount (negative for a reversed exchange
+    /// difference).
     received: Vec<[String; 2]>,
     received_total: String,
     spent: String,
@@ -160,7 +167,8 @@ pub(crate) struct Advance {
 }
 
 /// «з каси, видатковий касовий ордер № ВКО-000004 від 01.09.2026».
-fn received_text(ctx: &PrintCtx<'_>, doc: &Document) -> String {
+fn received_text(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
+    let number = printed_number(doc)?;
     let what = match doc.doc_type.as_str() {
         "cash.expense" => "з каси, видатковий касовий ордер".to_string(),
         "cash.bank_payment" => "з поточного рахунку, платіжна інструкція".to_string(),
@@ -170,12 +178,26 @@ fn received_text(ctx: &PrintCtx<'_>, doc: &Document) -> String {
             .map(|m| m.label.clone())
             .unwrap_or_else(|| other.to_string()),
     };
-    format!("{what} № {} від {}", doc.number, format::date(doc.date))
+    Ok(format!("{what} № {number} від {}", format::date(doc.date)))
+}
+
+/// The number the paper of a money document bears: the one the bank gave the payment
+/// («Номер платіжного документа»), so that the report names the document of the bank statement;
+/// the number of the program if it is not entered, and always for a cash order.
+fn printed_number(doc: &Document) -> Result<String> {
+    if ![BANK_PAYMENT.code, BANK_RECEIPT.code].contains(&doc.doc_type.as_str()) {
+        return Ok(doc.number.clone());
+    }
+    let external = doc.header.read_or_default(BankRequisites::F.ext_number)?;
+    Ok(match external.trim() {
+        "" => doc.number.clone(),
+        number => number.to_string(),
+    })
 }
 
 pub(crate) fn advance(ctx: &PrintCtx<'_>, doc: &Document, emp: Id) -> Result<Advance> {
     let r = AccountableRecord::F;
-    let q = MovementQuery::new(engine::accountable::REGISTER, doc.org)
+    let q = MovementQuery::new(module_sdk_ledger::accountable::REGISTER, doc.org)
         .filter(DimFilter::new().dim(r.employee, &Ref::<Employee>::new(emp)))
         .through(preview_bound(doc))
         .exclude_recorder(doc.id);
@@ -197,11 +219,20 @@ pub(crate) fn advance(ctx: &PrintCtx<'_>, doc: &Document, emp: Id) -> Result<Adv
     for m in &moves[start..] {
         let amount = m.row.amount(r.amount.name())?;
         let source = ctx.document(&m.recorder_id)?;
-        if source.doc_type == engine::core_docs::OpeningBalance::CODE {
+        if source.doc_type == OpeningBalance::CODE {
             previous += amount;
         } else {
-            received.push((received_text(ctx, &source), amount));
+            received.push((received_text(ctx, &source)?, amount));
         }
+    }
+    // The report reverses the differences of the former rule in the advance it spends.
+    if let Some(outcome) = report_currency::outcome(ctx, doc)?
+        && !outcome.reversed.is_zero()
+    {
+        received.push((
+            "сторно курсової різниці (витрати — за курсом дня видачі)".to_string(),
+            -outcome.reversed,
+        ));
     }
     Ok(Advance { previous, received })
 }
@@ -231,10 +262,8 @@ fn settlement(
     f.where_.push(MoneyShared::K.employee.is(emp));
     // The operation of a cash document and of a bank document: each has its own kind, under one
     // key, «operation».
-    f.where_.push(engine::typed::KeyFilter::named(
-        OP_KEY,
-        engine::typed::KeyCond::Eq(json!(op.code())),
-    ));
+    f.where_
+        .push(KeyFilter::named(OP_KEY, KeyCond::Eq(json!(op.code()))));
     for d in ctx.all_documents(&f)? {
         let Some(spec) = specs.iter().find(|s| s.code == d.doc_type) else {
             continue;
@@ -246,7 +275,7 @@ fn settlement(
             };
             return Ok(Some((
                 kind.to_string(),
-                d.number.clone(),
+                printed_number(&d)?,
                 format::date(d.date),
             )));
         }
@@ -262,6 +291,13 @@ fn expense_text(ctx: &PrintCtx<'_>, row: &ExpenseLine) -> Result<String> {
     }
     if let Some(number) = row.doc_number.as_deref().filter(|n| !n.is_empty()) {
         parts.push(format!("документ № {number}"));
+    }
+    if let Some(cur) = row.amount_cur {
+        parts.push(format!(
+            "{} {}",
+            format::amount(cur.amount()),
+            cur.currency()
+        ));
     }
     // saturate: a blank field of a draft prints as zero, as the form shows it
     let vat = row.vat_amount.unwrap_or(Amount::ZERO);
@@ -286,61 +322,14 @@ impl PrintForm for AdvanceReportForm {
         let short = "Авансовий звіт";
         let doc = expect_document(input, short)?;
         let org = ctx.organization(&doc.org, doc.date)?;
-        // The accountable person of the report.
-        let h = AdvanceReportHeader::read_draft_in(&doc.header, &Currencies::of(ctx)).strict()?;
-        let accountable = h.employee.map(|r| r.id());
-        let person = employee(ctx, h.employee)?;
+        let header =
+            AdvanceReportHeader::read_draft_in(&doc.header, &Currencies::of(ctx)).strict()?;
+        let accountable = header.employee.map(|r| r.id());
+        let person = employee(ctx, header.employee)?;
 
-        // Back side: the expenses with VAT, then the per diem.
-        let mut lines: Vec<Value> = Vec::new();
-        let mut spent = Amount::ZERO;
-        let rows = doc.table(AdvanceReportTables::F.expenses)?;
-        for row in &rows {
-            let amount = row.amount;
-            spent += amount;
-            lines.push(json!([
-                (lines.len() + 1).to_string(),
-                // saturate: a blank date in a draft prints blank
-                row.doc_date.map(format::date).unwrap_or_default(),
-                expense_text(ctx, row)?,
-                format::amount(amount),
-                row.expense.account.code(),
-            ]));
-        }
-        let pd = per_diem(ctx, doc)?;
-        if pd.amount.is_positive() {
-            spent += pd.amount;
-            let trip = match (h.trip_from, h.trip_to) {
-                (Some(f), Some(t)) => format!(" за період {}", format::date_range(f, t)),
-                _ => String::new(),
-            };
-            lines.push(json!([
-                (lines.len() + 1).to_string(),
-                // saturate: a blank date in a draft prints blank
-                h.trip_to.map(format::date).unwrap_or_default(),
-                match &pd.abroad {
-                    Some(a) => format!(
-                        "Добові (відрядження за кордон){trip}: {} дн. × {} {} за курсом НБУ {} = {} грн за день",
-                        pd.days.get(),
-                        format::amount(a.rate_cur.amount()),
-                        a.currency,
-                        // saturate: a row in hryvnias prints no rate
-                        a.fx_rate.map(|r| format::rate(r.rate())).unwrap_or_default(),
-                        format::amount(pd.rate)
-                    ),
-                    None => format!(
-                        "Добові{trip}: {} дн. × {} грн",
-                        pd.days.get(),
-                        format::amount(pd.rate)
-                    ),
-                },
-                format::amount(pd.amount),
-                h.per_diem_expense.as_ref().map_or_else(
-                    || acc::ADMINISTRATIVE_EXPENSES.code().to_string(),
-                    |a| a.account.code().to_string(),
-                ),
-            ]));
-        }
+        let rows = report_currency::lines(ctx, doc)?;
+        let entries = merged_entries(ctx, doc)?;
+        let back = back_side(ctx, doc, &header, &rows, &Debits::of(&entries))?;
 
         // The redaction of the form on the report date: before 13.07.2023 it says «коштів,
         // виданих…» instead of «коштів / електронних грошей» of наказ № 239. The issue and return
@@ -349,84 +338,17 @@ impl PrintForm for AdvanceReportForm {
         let redaction = ADVANCE_REPORT_REDACTION.on(ctx, doc.date)?;
         let earlier = !redaction.is_some_and(AdvanceReportFormRedaction::is_2023);
 
-        // front side: the advance
-        let adv = match accountable {
-            Some(emp) => advance(ctx, doc, emp)?,
+        let advance = match accountable {
+            Some(employee) => advance(ctx, doc, employee)?,
             None => Advance {
                 previous: Amount::ZERO,
                 received: Vec::new(),
             },
         };
-        let received_total = adv.received.iter().fold(Amount::ZERO, |s, (_, a)| s + *a);
-        let balance = adv.previous + received_total - spent;
+        let received_total: Amount = advance.received.iter().map(|(_, amount)| *amount).sum();
+        let balance = advance.previous + received_total - back.spent;
         let remainder = balance.max_of(Amount::ZERO);
         let overspent = (-balance).max_of(Amount::ZERO);
-        let mut received: Vec<[String; 2]> = adv
-            .received
-            .iter()
-            .map(|(t, a)| [t.to_string(), format::amount(*a)])
-            .collect();
-        while received.len() < RECEIVED_ROWS {
-            received.push([String::new(), String::new()]);
-        }
-
-        // entries: debit, credit, sum merged per pair of accounts
-        let mut entries: Vec<(String, String, Amount)> = Vec::new();
-        for e in ctx.document_entries(doc)? {
-            match entries
-                .iter_mut()
-                .find(|(dr, cr, _)| *dr == e.dr && *cr == e.cr)
-            {
-                Some(x) => x.2 += e.amount,
-                None => entries.push((e.dr.clone(), e.cr.clone(), e.amount)),
-            }
-        }
-        let entries: Vec<[String; 3]> = entries
-            .into_iter()
-            .map(|(dr, cr, a)| [dr, cr, format::amount(a)])
-            .collect();
-
-        let settled = match (
-            accountable,
-            remainder.is_positive(),
-            overspent.is_positive(),
-        ) {
-            (Some(emp), true, _) => settlement(ctx, doc, emp, remainder, true)?,
-            (Some(emp), _, true) => settlement(ctx, doc, emp, overspent, false)?,
-            _ => None,
-        };
-        let settle_amount = if remainder.is_positive() {
-            remainder
-        } else {
-            overspent
-        };
-        let settle = Settle {
-            kind: if overspent.is_positive() {
-                "overspent"
-            } else {
-                "remainder"
-            },
-            amount: if settle_amount.is_zero() {
-                String::new()
-            } else {
-                format::amount(settle_amount)
-            },
-            // saturate: an unsettled advance prints a blank settlement line
-            document: settled.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
-            // saturate: an unsettled advance prints a blank settlement line
-            number: settled.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
-            // saturate: an unsettled advance prints a blank settlement line
-            date: settled.as_ref().map(|s| s.2.clone()).unwrap_or_default(),
-        };
-        let n = rows.len();
-        let attachments = if n == 0 {
-            String::new()
-        } else {
-            format!(
-                "{n} {}",
-                words::plural(n, ["документ", "документи", "документів"])
-            )
-        };
         let blank = |a: Amount| format::amount_or_blank(a);
         let data = AdvanceReportData {
             frame: data::document_frame(ctx, doc, short),
@@ -443,26 +365,26 @@ impl PrintForm for AdvanceReportForm {
             person_code: &person.rnokpp,
             position: &person.position,
             // saturate: a report with no advance purpose prints that line blank
-            purpose: h.purpose.clone().unwrap_or_default(),
-            previous: blank(adv.previous.max_of(Amount::ZERO)),
-            previous_overspent: blank((-adv.previous).max_of(Amount::ZERO)),
-            received,
+            purpose: header.purpose.clone().unwrap_or_default(),
+            previous: blank(advance.previous.max_of(Amount::ZERO)),
+            previous_overspent: blank((-advance.previous).max_of(Amount::ZERO)),
+            received: received_rows(&advance),
             received_total: blank(received_total),
-            spent: format::amount(spent),
+            spent: format::amount(back.spent),
             remainder: blank(remainder),
             overspent: blank(overspent),
             entries,
-            attachments,
-            approved: format::amount(spent),
-            approved_words: words::words_uah(spent),
-            settle,
+            attachments: attachments(rows.len()),
+            approved: format::amount(back.spent),
+            approved_words: words::words_uah(back.spent),
+            settle: settle(ctx, doc, accountable, remainder, overspent)?,
             // The front of the blank captions the names «(прізвище, ім'я, по батькові (за
             // наявності))», so they are full names (the norm of the form); the back has only the
             // signature.
             director: SignatoryName::on_blank(&org.director, PrescribedBlank::AdvanceReport),
             accountant: SignatoryName::on_blank(&org.accountant, PrescribedBlank::AdvanceReport),
-            lines,
-            total: format::amount(spent),
+            lines: back.lines,
+            total: format::amount(back.spent),
             footnotes: FOOTNOTES,
             // The wording of the earlier redactions (the data of a report in the redaction of наказ
             // № 239 stay unchanged).
@@ -474,4 +396,197 @@ impl PrintForm for AdvanceReportForm {
                 .with_file("/cash.typ", crate::print::common::CASH_TYP),
         )
     }
+}
+
+/// The back side of the form: the lines of the expenses and their total.
+struct BackSide {
+    lines: Vec<Value>,
+    spent: Amount,
+}
+
+/// The accounts that the entries of the report debit, each once.
+struct Debits(Vec<String>);
+
+impl Debits {
+    /// Of the merged entries of the front: debit, credit, amount.
+    fn of(entries: &[[String; 3]]) -> Self {
+        let mut codes: Vec<String> = Vec::new();
+        for [debit, ..] in entries {
+            if !codes.contains(debit) {
+                codes.push(debit.clone());
+            }
+        }
+        Debits(codes)
+    }
+
+    /// «Дебет рахунка» of a row whose expense account is `account`. Under the policy «Класи 8 і 9»
+    /// the entry debits 84, and the closing of the month writes it off to the account of the row
+    /// (Інструкція № 291, клас 8): «84 → 93», so that the back names the debit of the front.
+    fn row(&self, account: &str) -> String {
+        let elements: Vec<&str> = self
+            .0
+            .iter()
+            .map(String::as_str)
+            .filter(|a| a.starts_with('8'))
+            .collect();
+        if elements.is_empty() || self.0.iter().any(|a| a == account) {
+            return account.to_string();
+        }
+        format!("{} → {account}", elements.join(", "))
+    }
+}
+
+/// The expenses with VAT, then the per diem.
+fn back_side(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    header: &AdvanceReportHeaderDraft,
+    rows: &[ExpenseLine],
+    debits: &Debits,
+) -> Result<BackSide> {
+    let mut lines: Vec<Value> = Vec::new();
+    let mut spent = Amount::ZERO;
+    for row in rows {
+        spent += row.amount;
+        lines.push(json!([
+            (lines.len() + 1).to_string(),
+            date_or_blank(row.doc_date),
+            expense_text(ctx, row)?,
+            format::amount(row.amount),
+            debits.row(row.expense.account.code()),
+        ]));
+    }
+
+    let mut per_diem = per_diem(ctx, doc)?;
+    // The per diem of a report in the currency of the advance is the one its posting took.
+    let of_advance = header.currency.is_some();
+    if of_advance && let Some(amount) = header.per_diem_amount {
+        per_diem.amount = amount;
+    }
+    if per_diem.amount.is_positive() {
+        spent += per_diem.amount;
+        let account = match &header.per_diem_expense {
+            Some(address) => address.account.code(),
+            None => acc::ADMINISTRATIVE_EXPENSES.code(),
+        };
+        lines.push(json!([
+            (lines.len() + 1).to_string(),
+            date_or_blank(header.trip_to),
+            per_diem_text(header, &per_diem),
+            format::amount(per_diem.amount),
+            debits.row(account),
+        ]));
+    }
+    Ok(BackSide { lines, spent })
+}
+
+/// A date of the form; a blank one is left to be filled in by hand.
+fn date_or_blank(date: Option<Date>) -> String {
+    match date {
+        Some(date) => format::date(date),
+        None => String::new(),
+    }
+}
+
+/// The line of the per diem: the dates of the trip, the days and the rate of a day.
+fn per_diem_text(header: &AdvanceReportHeaderDraft, per_diem: &PerDiem) -> String {
+    let trip = match (header.trip_from, header.trip_to) {
+        (Some(from), Some(to)) => format!(" за період {}", format::date_range(from, to)),
+        _ => String::new(),
+    };
+    let days = per_diem.days.get();
+    let rate = format::amount(per_diem.rate);
+    let Some(abroad) = &per_diem.abroad else {
+        return format!("Добові{trip}: {days} дн. × {rate} грн");
+    };
+    if header.currency.is_some() {
+        return format!(
+            "Добові (відрядження за кордон){trip}: {days} дн. × {} {} за курсом дня видачі авансу",
+            format::amount(abroad.rate_cur.amount()),
+            abroad.currency,
+        );
+    }
+    let fx_rate = match abroad.fx_rate {
+        Some(fx) => format::rate(fx.rate()),
+        // The check of the report refuses a trip without the rate; a draft prints it blank.
+        None => String::new(),
+    };
+    format!(
+        "Добові (відрядження за кордон){trip}: {days} дн. × {} {} за курсом НБУ {fx_rate} = {rate} грн за день",
+        format::amount(abroad.rate_cur.amount()),
+        abroad.currency,
+    )
+}
+
+/// The sums received, with blank rows up to [`RECEIVED_ROWS`].
+fn received_rows(advance: &Advance) -> Vec<[String; 2]> {
+    let mut rows: Vec<[String; 2]> = advance
+        .received
+        .iter()
+        .map(|(source, amount)| [source.clone(), format::amount(*amount)])
+        .collect();
+    while rows.len() < RECEIVED_ROWS {
+        rows.push([String::new(), String::new()]);
+    }
+    rows
+}
+
+/// The entries of the report, merged per pair of accounts: debit, credit, amount.
+fn merged_entries(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Vec<[String; 3]>> {
+    let mut merged: Vec<(String, String, Amount)> = Vec::new();
+    for entry in ctx.document_entries(doc)? {
+        let same = merged
+            .iter_mut()
+            .find(|(dr, cr, _)| *dr == entry.dr && *cr == entry.cr);
+        match same {
+            Some((_, _, amount)) => *amount += entry.amount,
+            None => merged.push((entry.dr.clone(), entry.cr.clone(), entry.amount)),
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(dr, cr, amount)| [dr, cr, format::amount(amount)])
+        .collect())
+}
+
+/// «3 документи»; blank for a report without rows.
+fn attachments(count: usize) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    format!(
+        "{count} {}",
+        words::plural(count, ["документ", "документи", "документів"])
+    )
+}
+
+/// The line «Залишок унесений / Перевитрата видана» with the document that settled it; its details
+/// are blank while there is none.
+fn settle(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    accountable: Option<Id>,
+    remainder: Amount,
+    overspent: Amount,
+) -> Result<Settle> {
+    let (kind, amount) = if overspent.is_positive() {
+        ("overspent", overspent)
+    } else {
+        ("remainder", remainder)
+    };
+    let settled = match accountable {
+        Some(employee) if amount.is_positive() => {
+            settlement(ctx, doc, employee, amount, remainder.is_positive())?
+        }
+        _ => None,
+    };
+    let (document, number, date) =
+        settled.unwrap_or_else(|| (String::new(), String::new(), String::new()));
+    Ok(Settle {
+        kind,
+        amount: format::amount_or_blank(amount),
+        document,
+        number,
+        date,
+    })
 }

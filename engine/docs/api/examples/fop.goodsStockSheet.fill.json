@@ -1,0 +1,181 @@
+{
+  "method": "fop.goodsStockSheet.fill",
+  "examples": [
+    {
+      "name": "За всією діяльністю — своя нумерація версій",
+      "description": "Сценарій «Форма обліку товарних запасів ФОП: після виправлення накладної версія 1 лишається 1 000,00, версія 2 — 1 200,00; скасована версія не звільняє номер», крок 5 «За всією діяльністю — своя нумерація версій»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$fop.goods_stock_sheet:ФТЗ-000002:2026-03-31",
+            "type": "fop.goods_stock_sheet",
+            "org": "$org",
+            "number": "",
+            "date": "2026-03-31",
+            "seq": 0,
+            "status": "DRAFT",
+            "deletionMark": false,
+            "version": 0,
+            "basedOn": null,
+            "comment": "",
+            "header": {
+              "periodFrom": "2026-03-01",
+              "periodTo": "2026-03-31"
+            },
+            "tables": {
+              "records": []
+            },
+            "totals": {
+              "receivedTotal": "0.00",
+              "issuedTotal": "0.00"
+            },
+            "parties": [],
+            "typeLabel": "Форма обліку товарних запасів",
+            "org$": "ФОП Складний С. С.",
+            "availableActions": [
+              {
+                "id": "create",
+                "enabled": true
+              },
+              {
+                "id": "copy",
+                "enabled": false,
+                "reason": "Документ ще не записано"
+              },
+              {
+                "id": "edit",
+                "enabled": true
+              }
+            ],
+            "fieldStates": {
+              "number": {
+                "readOnly": true
+              }
+            }
+          },
+          "x-truncated": {
+            "/availableActions": 5
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$fop.goods_stock_sheet:ФТЗ-000002:2026-03-31",
+          "type": "fop.goods_stock_sheet",
+          "org": "$org",
+          "number": "",
+          "date": "2026-03-31",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "periodFrom": "2026-03-01",
+            "periodTo": "2026-03-31"
+          },
+          "tables": {
+            "records": [
+              {
+                "recordNumber": 1,
+                "recordDate": "2026-03-05",
+                "paperKind": "Накладна постачальника",
+                "paperDate": "2026-03-05",
+                "paperNumber": "РН-15",
+                "party": "ТОВ «Постачальник», 42000015",
+                "receivedValue": "1000.00",
+                "document": "$buy",
+                "document$": "Надходження товарів і послуг НТ-000001 від 05.03.2026"
+              },
+              {
+                "recordNumber": 2,
+                "recordDate": "2026-03-10",
+                "paperKind": "Видаткова накладна",
+                "paperDate": "2026-03-10",
+                "paperNumber": "РН-000001",
+                "party": "ТОВ «Покупець», 41000021",
+                "issuedValue": "450.00",
+                "document": "$trade.sales_invoice:РН-000001:2026-03-10",
+                "document$": "Реалізація товарів і послуг РН-000001 від 10.03.2026"
+              }
+            ]
+          },
+          "totals": {
+            "receivedTotal": "1000.00",
+            "issuedTotal": "450.00"
+          },
+          "parties": [],
+          "typeLabel": "Форма обліку товарних запасів",
+          "org$": "ФОП Складний С. С.",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "fop/goods-stock-sheet-versions",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Сформовану версію не заповнити знову",
+      "description": "Сценарій «Форма обліку товарних запасів ФОП: після виправлення накладної версія 1 лишається 1 000,00, версія 2 — 1 200,00; скасована версія не звільняє номер», крок 13 «Сформовану версію не заповнити знову»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "id": "$v1",
+            "type": "fop.goods_stock_sheet",
+            "org": "$org",
+            "date": "2026-03-31",
+            "header": {
+              "periodFrom": "2026-03-01",
+              "periodTo": "2026-03-31",
+              "warehouse": "$shop"
+            },
+            "tables": {}
+          }
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Форму вже сформовано як версію 1: її період, місце продажу, дата й записи не змінюються. Щоб показати поточні дані обліку, створіть нову форму за той самий період — вона отримає наступний номер версії",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "fop/goods-stock-sheet-versions",
+        "step": 13,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": false
+}

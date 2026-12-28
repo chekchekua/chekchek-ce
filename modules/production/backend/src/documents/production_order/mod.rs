@@ -4,11 +4,11 @@
 //! the report «Виконання виробничих замовлень» compares the plan with the output.
 
 use chrono::NaiveDate;
-use engine::accounting::analytics::object::AnalyticObject;
-use engine::kinds::{Division, Item};
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::typed::{
+use module_sdk_ledger::analytics::object::AnalyticObject;
+use module_sdk_ledger::kinds::{Division, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTotals, FieldEnum, FieldSet, Kind, Ref, TypedRow,
 };
 
@@ -18,11 +18,11 @@ use crate::model::catalogs::prod_bom::{Bom, BomData};
 use crate::model::fields;
 use crate::registers::OrderRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Виробниче замовлення».
     pub ProductionOrder = "production.order"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ProductionOrder => header = ProductionOrderHeader, totals = ProductionOrderTotals
 );
 
@@ -110,7 +110,7 @@ impl DocumentType for ProductionOrderType {
             "Виробниче замовлення",
             "Виробничі замовлення",
         )
-        .total_labels(&[engine::meta::total_labels::QTY])
+        .total_labels(&[module_sdk_ledger::meta::total_labels::QTY])
         .moves(&[OrderRecord::CODE])
         .number_prefix("ЗВ-")
         .header_of::<ProductionOrderHeader>()
@@ -118,7 +118,7 @@ impl DocumentType for ProductionOrderType {
 
     // The division is a derived field (`documents::derived::DIVISION`).
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         // A blank state takes the default of the field, open (`OrderStatus::default`).
         // saturate: a blank field of a draft is zero, as the form and the recalculation show it
         let qty = doc.header.read(F.qty)?.unwrap_or(Qty::ZERO);
@@ -142,7 +142,7 @@ impl DocumentType for ProductionOrderType {
     }
 }
 
-/// The invariants of «Виробниче замовлення» (`engine::typed::DocInvariants`): the
+/// The invariants of «Виробниче замовлення» (`module_sdk_ledger::typed::DocInvariants`): the
 /// division, a product of production, a positive quantity, the due date, the specification of
 /// the product.
 impl DocInvariants for ProductionOrder {
@@ -150,7 +150,7 @@ impl DocInvariants for ProductionOrder {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;

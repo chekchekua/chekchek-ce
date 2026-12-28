@@ -154,6 +154,8 @@ pub enum WipWriteOff {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CountedWip {
     pub key: CostObjectKey,
+    /// The date of the count: from it on, the share of the cost is reckoned anew.
+    pub date: Date,
     /// The amount that stays on 23 (not negative). In a month with revenue the step writes off the
     /// rest of the object.
     pub amount: Amount,
@@ -165,7 +167,7 @@ pub struct CountedWip {
 #[engine_macros::scoped]
 pub trait WipCount: Send + Sync {
     /// The work in progress of `org` by the counts posted within `from..=to` (the month being
-    /// closed): for each object, the latest posted count of the period that names it.
+    /// closed, or the months before it): for each object, the latest posted count of the period that names it.
     fn counted(
         &self,
         ctx: &dyn PostingReads,

@@ -176,7 +176,7 @@ fn the_order_prints_its_requisites_and_the_numbered_clauses() {
     assert_eq!(src.data["policy"]["approvedBy"], "Наказ");
     assert_eq!(
         src.data["org"],
-        json!({"name": "Товариство з обмеженою відповідальністю «Наказ»", "code": "12345678", "codeLabel": "ЄДРПОУ"})
+        json!({"name": "Товариство з обмеженою відповідальністю «Наказ»", "code": "12345678", "codeCaption": "код за ЄДРПОУ"})
     );
     // Sections by their numbers; the section the order does not print is left out, the appendix
     // goes after the signatures. The block of the tax decisions comes last and has no number.

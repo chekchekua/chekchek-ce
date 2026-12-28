@@ -1,6 +1,6 @@
 //! Closing step `payroll.check`.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -12,10 +12,10 @@ fn run_check(t: &mut TestApp, org: Id, period: &str) -> StepOutcome {
     t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "payroll.check").unwrap();
-        engine::testing::with_period_key(
+        module_sdk_ledger::testing::with_period_key(
             ctx,
-            engine::PeriodKey::closing_run(org, p.first_day()),
-            |ctx| engine::testing::run_closing_step(ctx, step.as_ref(), &org, p),
+            module_sdk_ledger::PeriodKey::closing_run(org, p.first_day()),
+            |ctx| module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, p),
         )
     })
 }
@@ -31,7 +31,8 @@ fn codes(out: &StepOutcome) -> Vec<String> {
 fn step_is_registered_with_order_60() {
     let mut t = app();
     let steps = t.ok("meta.closingSteps", json!({}));
-    // The steps of the module (the core adds the revaluation of monetary items, `engine::fx`).
+    // The steps of the module (the core adds the revaluation of monetary items,
+    // `module_sdk_ledger::fx`).
     let steps: Vec<Value> = steps
         .as_array()
         .unwrap()
@@ -40,18 +41,18 @@ fn step_is_registered_with_order_60() {
         .cloned()
         .collect();
     let steps = json!(steps);
-    // The vacation reserve is a payroll step with order 31: before the cost calculation (32–40) and
-    // before 60.
+    // The vacation reserve is a payroll step with order 27: before the allocation of the labour
+    // costs (31), the cost calculation (32–40) and 60.
     assert_eq!(
         steps,
         json!([
+            {"code": "payroll.vacation_reserve", "label": "Забезпечення виплат відпусток", "order": 27,
+             "scope": "EVERY_MONTH", "module": "payroll", "postsTo": ["23", "91", "92", "93", "441", "471", "65", "661", "663"]},
             // The PDFO surcharge Дт 949 Кт 641 and the ESV surcharge Дт 23/91/92/93 Кт 651 come
             // before the cost calculation 32–40
             {"code": "payroll.diia_city_check", "label": "Перевірка вимог Дія Сіті", "order": 28,
              "scope": "EVERY_MONTH", "module": "payroll",
              "postsTo": ["949", "64", "23", "91", "92", "93", "65"]},
-            {"code": "payroll.vacation_reserve", "label": "Забезпечення виплат відпусток", "order": 31,
-             "scope": "EVERY_MONTH", "module": "payroll", "postsTo": ["23", "91", "92", "93", "441", "471", "65", "661", "663"]},
             {"code": "payroll.check", "label": "Перевірка зарплати", "order": 60, "scope": "EVERY_MONTH",
              "module": "payroll", "postsTo": []}
         ])

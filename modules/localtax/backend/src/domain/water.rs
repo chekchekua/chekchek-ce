@@ -12,8 +12,8 @@
 //! у межах ліміту (витрати) = round2((у межах − у межах до кварталу) × ставка × коефіцієнт / V)
 //! ```
 
-use engine::prelude::*;
-use kernel::{Exact, Rounding};
+use module_sdk_ledger::kernel::{Exact, Rounding};
+use module_sdk_ledger::prelude::*;
 
 use super::units::{CubicMeters, WaterRate, int};
 

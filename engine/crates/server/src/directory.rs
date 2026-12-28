@@ -428,7 +428,7 @@ fn open_checked(app: &App, path: &Path, name: &str) -> Result<Connection, Error>
         close(conn);
         return Err(Error::business(format!("«{name}»: {e}")));
     }
-    // The migrations this build does not know, apart from those of an over-ledger module it lacks,
+    // The migrations this build does not know, apart from those of a module it lacks,
     // which the database keeps (`engine::platform::modules_seen`): a newer schema.
     let unknown = engine::platform::modules_seen::opening(&conn, app)?.newer;
     if !unknown.is_empty() {

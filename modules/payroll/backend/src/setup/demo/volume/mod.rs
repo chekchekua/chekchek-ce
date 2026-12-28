@@ -31,11 +31,14 @@
 mod hr;
 mod staff;
 
-use engine::demo::{Demo, DemoPart};
-use engine::prelude::*;
+use module_sdk_ledger::demo::{Demo, DemoPart};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Body;
+use module_sdk_ledger::year_frame::category;
 
 pub(crate) use hr::{SLACK, pay_kept};
-pub(crate) use staff::schedule_units;
+pub(crate) use staff::{DemoUnit, schedule_units};
 
 /// The order of the Day part in every template.
 pub const DAY_ORDER: u32 = 560;
@@ -85,10 +88,10 @@ pub struct Spec {
     pub count: u32,
     /// The monthly salary (the monthly rate of a gig specialist, a contractor), hryvnias.
     pub pay: (i64, i64),
-    pub account: engine::acc::AnyAccount,
+    pub account: module_sdk_ledger::acc::AnyAccount,
     /// Per mille of women.
     pub female: u32,
-    pub kind: engine::demo::vol::StaffKind,
+    pub kind: module_sdk_ledger::demo::vol::StaffKind,
     /// The role of the story's division (`division.sales`, …); if empty, the volume people's
     /// division.
     pub division: &'static str,
@@ -105,7 +108,7 @@ pub struct Profile {
     pub esv_day: u32,
     /// The account the opening rows are balanced through (the result of the years before; the
     /// proprietor's capital of a sole proprietor).
-    pub equity: engine::acc::AnyAccount,
+    pub equity: module_sdk_ledger::acc::AnyAccount,
     /// Hires and dismissals a year, per mille of the headcount.
     pub hires: u32,
     pub dismissals: u32,
@@ -114,7 +117,7 @@ pub struct Profile {
     pub fallback: &'static [Spec],
 }
 
-use engine::demo::vol::StaffKind::{Contractor, Gig, Staff};
+use module_sdk_ledger::demo::vol::StaffKind::{Contractor, Gig, Staff};
 
 #[expect(
     clippy::too_many_arguments,
@@ -126,7 +129,7 @@ const fn spec(
     classifier: &'static str,
     count: u32,
     pay: (i64, i64),
-    account: engine::acc::AnyAccount,
+    account: module_sdk_ledger::acc::AnyAccount,
     female: u32,
     division: &'static str,
 ) -> Spec {
@@ -150,7 +153,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "3422",
         10,
         (15_000, 28_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         500,
         "division.sales",
     ),
@@ -160,7 +163,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "4131",
         4,
         (13_000, 17_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         300,
         "division.store",
     ),
@@ -170,7 +173,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "9333",
         6,
         (9_000, 12_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         0,
         "division.store",
     ),
@@ -180,7 +183,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "8322",
         4,
         (14_000, 18_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         0,
         "division.store",
     ),
@@ -190,7 +193,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "3433",
         3,
         (18_000, 25_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.admin",
     ),
@@ -200,7 +203,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "4113",
         2,
         (11_000, 14_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         800,
         "division.admin",
     ),
@@ -210,7 +213,7 @@ const TRADE_PEOPLE: &[Spec] = &[
         "2419.2",
         2,
         (20_000, 30_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         600,
         "division.sales",
     ),
@@ -223,7 +226,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "3422",
         6,
         (15_000, 28_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         500,
         "division.sales",
     ),
@@ -233,7 +236,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "4131",
         3,
         (13_000, 17_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         300,
         "division.store",
     ),
@@ -243,7 +246,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "9333",
         3,
         (9_000, 12_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         0,
         "division.store",
     ),
@@ -253,7 +256,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "3433",
         2,
         (18_000, 25_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.admin",
     ),
@@ -263,7 +266,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "5220",
         8,
         (11_000, 14_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         800,
         "division.sales",
     ),
@@ -273,7 +276,7 @@ const RETAIL_PEOPLE: &[Spec] = &[
         "4211",
         4,
         (11_000, 13_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         900,
         "division.sales",
     ),
@@ -286,7 +289,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "7412",
         26,
         (13_000, 19_000),
-        engine::acc::OVERHEADS.any(),
+        module_sdk_ledger::acc::OVERHEADS.any(),
         400,
         "division.shop",
     ),
@@ -296,7 +299,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "9322",
         8,
         (10_000, 12_500),
-        engine::acc::OVERHEADS.any(),
+        module_sdk_ledger::acc::OVERHEADS.any(),
         700,
         "division.shop",
     ),
@@ -306,7 +309,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "8322",
         10,
         (14_000, 18_000),
-        engine::acc::SELLING_EXPENSES.any(),
+        module_sdk_ledger::acc::SELLING_EXPENSES.any(),
         0,
         "division.admin",
     ),
@@ -316,7 +319,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "2149.2",
         2,
         (22_000, 30_000),
-        engine::acc::OVERHEADS.any(),
+        module_sdk_ledger::acc::OVERHEADS.any(),
         600,
         "division.shop",
     ),
@@ -326,7 +329,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "4131",
         4,
         (13_000, 16_000),
-        engine::acc::OVERHEADS.any(),
+        module_sdk_ledger::acc::OVERHEADS.any(),
         300,
         "division.shop",
     ),
@@ -336,7 +339,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "9132",
         3,
         (9_000, 10_500),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.admin",
     ),
@@ -346,7 +349,7 @@ const PRODUCTION_PEOPLE: &[Spec] = &[
         "3433",
         2,
         (18_000, 24_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.admin",
     ),
@@ -359,7 +362,7 @@ const FOP3_PEOPLE: &[Spec] = &[
         "3471",
         3,
         (16_000, 26_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         600,
         "",
     ),
@@ -369,7 +372,7 @@ const FOP3_PEOPLE: &[Spec] = &[
         "1475.4",
         1,
         (22_000, 30_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         500,
         "",
     ),
@@ -379,7 +382,7 @@ const FOP3_PEOPLE: &[Spec] = &[
         "4113",
         1,
         (11_000, 14_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         800,
         "",
     ),
@@ -392,7 +395,7 @@ const IT_PEOPLE: &[Spec] = &[
         "2132.2",
         80,
         (60_000, 140_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         250,
         "division.office",
     ),
@@ -402,7 +405,7 @@ const IT_PEOPLE: &[Spec] = &[
         "2139.2",
         16,
         (45_000, 90_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         450,
         "division.office",
     ),
@@ -412,7 +415,7 @@ const IT_PEOPLE: &[Spec] = &[
         "2131.2",
         8,
         (60_000, 110_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         500,
         "division.office",
     ),
@@ -422,7 +425,7 @@ const IT_PEOPLE: &[Spec] = &[
         "1475.4",
         8,
         (70_000, 120_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         500,
         "division.office",
     ),
@@ -432,7 +435,7 @@ const IT_PEOPLE: &[Spec] = &[
         "1232",
         4,
         (40_000, 60_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.office",
     ),
@@ -442,7 +445,7 @@ const IT_PEOPLE: &[Spec] = &[
         "3433",
         4,
         (35_000, 50_000),
-        engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+        module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
         900,
         "division.office",
     ),
@@ -454,7 +457,7 @@ const IT_PEOPLE: &[Spec] = &[
             "",
             60,
             (50_000, 120_000),
-            engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+            module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
             250,
             "division.office",
         )
@@ -467,7 +470,7 @@ const IT_PEOPLE: &[Spec] = &[
             "",
             7,
             (30_000, 70_000),
-            engine::acc::ADMINISTRATIVE_EXPENSES.any(),
+            module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.any(),
             500,
             "division.office",
         )
@@ -481,7 +484,7 @@ pub const PROFILES: [Profile; 5] = [
         setup_order: 105,
         taxes: Taxes::General,
         esv_day: 15,
-        equity: engine::acc::RETAINED_PROFIT.any(),
+        equity: module_sdk_ledger::acc::RETAINED_PROFIT.any(),
         hires: 260,
         dismissals: 150,
         round: 100,
@@ -492,7 +495,7 @@ pub const PROFILES: [Profile; 5] = [
         setup_order: 105,
         taxes: Taxes::General,
         esv_day: 15,
-        equity: engine::acc::RETAINED_PROFIT.any(),
+        equity: module_sdk_ledger::acc::RETAINED_PROFIT.any(),
         hires: 300,
         dismissals: 180,
         round: 100,
@@ -503,7 +506,7 @@ pub const PROFILES: [Profile; 5] = [
         setup_order: 105,
         taxes: Taxes::General,
         esv_day: 15,
-        equity: engine::acc::RETAINED_PROFIT.any(),
+        equity: module_sdk_ledger::acc::RETAINED_PROFIT.any(),
         hires: 320,
         dismissals: 240,
         round: 100,
@@ -514,7 +517,7 @@ pub const PROFILES: [Profile; 5] = [
         setup_order: 45,
         taxes: Taxes::General,
         esv_day: 15,
-        equity: engine::acc::SHARE_CAPITAL.any(),
+        equity: module_sdk_ledger::acc::SHARE_CAPITAL.any(),
         hires: 200,
         dismissals: 100,
         round: 100,
@@ -525,7 +528,7 @@ pub const PROFILES: [Profile; 5] = [
         setup_order: 85,
         taxes: Taxes::DiiaCity,
         esv_day: 20,
-        equity: engine::acc::RETAINED_PROFIT.any(),
+        equity: module_sdk_ledger::acc::RETAINED_PROFIT.any(),
         hires: 440,
         dismissals: 220,
         round: 1000,
@@ -596,21 +599,17 @@ fn vacation_reserve_policy(demo: &mut Demo<'_, '_>) -> Result<()> {
     let from = demo.policy_from()?;
     // The templates are legal entities with employees ([`RESERVE_TEMPLATES`]): the category of the
     // year decides.
-    let micro =
-        engine::year_frame::category::of_year(&demo.ctx.read(), &demo.org, kernel::Year::of(from))?
-            .micro();
+    let micro = category::of_year(&demo.ctx.read(), &demo.org, Year::of(from))?.micro();
     if micro {
         return Ok(());
     }
     let f = crate::model::policy::PayrollPolicy::F;
-    let value = engine::typed::Body::new()
-        .set(f.vacation_reserve, true)
-        .set(
-            f.vacation_reserve_percent,
-            RESERVE_PERCENT
-                .parse::<kernel::Percent>()
-                .map_err(|e| Error::internal(format!("відсоток забезпечення відпусток: {e}")))?,
-        );
+    let value = Body::new().set(f.vacation_reserve, true).set(
+        f.vacation_reserve_percent,
+        RESERVE_PERCENT
+            .parse::<module_sdk_ledger::kernel::Percent>()
+            .map_err(|e| Error::internal(format!("відсоток забезпечення відпусток: {e}")))?,
+    );
     demo.push(
         "policy.sections",
         ReserveSection {
@@ -636,5 +635,8 @@ pub fn per_mille(amount: Amount, per_mille: u32) -> Amount {
 /// `amount` rounded to whole `step` hryvnias.
 pub fn round_to(amount: Amount, step: i64) -> Amount {
     let step = Decimal::from(step.max(1));
-    Amount::new((amount.decimal() / step).round_dp_with_strategy(0, kernel::ROUNDING) * step)
+    Amount::new(
+        (amount.decimal() / step).round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING)
+            * step,
+    )
 }

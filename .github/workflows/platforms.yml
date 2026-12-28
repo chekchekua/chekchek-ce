@@ -1,0 +1,232 @@
+# Windows and macOS: the program is built and tested there too (ci.yml does it on Linux, with the
+# checks that do not depend on the system: format, clippy, the architecture, audit, licenses).
+#
+#   check    pull requests that touch Rust: cargo check of everything, with the tests; minutes
+#   rust     main, weekly: all the Rust tests
+#   build    main, weekly: make build (the web client embedded in a release ledgerd), make smoke, then
+#            the window of the program for that system (not signed, not packed: only that it builds)
+#   client   weekly: the tests of the Flutter client, in three shards (on Linux they run on every change)
+#
+# The rules of the workflow files are at the top of ci.yml; its job `policy` checks this file too.
+# The job names here are not required status checks.
+#
+# What the caches keep is only the compiled dependencies: the caches of one repository share 10 GB,
+# and the crates of the workspace are compiled anew after every checkout anyway (cargo goes by the
+# times of the files). The Flutter SDK is not cached here for the same reason.
+name: Platforms
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - .cargo/**
+      - .github/workflows/platforms.yml
+  schedule:
+    # Mondays, 02:23 UTC: a new image of the runners shows up without a change of the code
+    - cron: "23 2 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: platforms-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git Bash on Windows
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # the same versions as in ci.yml
+  RUST_TOOLCHAIN: "1.99.1"
+  FLUTTER_VERSION: "3.47.7"
+  # https://storage.googleapis.com/flutter_infra_release/releases/releases_macos.json (arm64)
+  FLUTTER_SHA256_MACOS: dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e
+  # https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json
+  FLUTTER_SHA256_WINDOWS: c2c875da25a1a1448d18ee4e8f398b2f6fce888b4775d8f9130538e16d826cb4
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    steps:
+      # The text files as they are in the repository: tests compare bytes, and Git for Windows would
+      # write CRLF.
+      - name: Line ends and long paths of Git on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Restore the cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: deps-test-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-test-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - run: cargo check --locked --workspace --all-targets
+
+  rust:
+    name: rust tests (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    steps:
+      - name: Line ends and long paths of Git on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Restore the cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: deps-test-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-test-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - run: make rust-test
+      - name: Only the dependencies stay in the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - name: Save the cargo cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  build:
+    name: build, smoke, window (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            desktop: windows
+          - os: macos-15
+            desktop: macos
+    steps:
+      - name: Line ends and long paths of Git on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Restore the cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: deps-release-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: deps-release-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Flutter
+        run: .github/scripts/install-flutter.sh
+      - run: make build
+      - run: make smoke
+      - name: The window of the program
+        env:
+          DESKTOP: ${{ matrix.desktop }}
+        run: |
+          cd engine/app
+          flutter build "$DESKTOP" --release --dart-define=OBLIK_DESKTOP=true
+      - name: Only the dependencies stay in the cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean --workspace
+      - name: Save the cargo cache
+        if: github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  client:
+    name: client tests ${{ matrix.shard }} (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+        shard: [0, 1, 2]
+    steps:
+      - name: Line ends and long paths of Git on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Flutter
+        run: .github/scripts/install-flutter.sh
+      - run: make app-unit-test FLUTTER_TEST_ARGS="--total-shards=3 --shard-index=${{ matrix.shard }}"

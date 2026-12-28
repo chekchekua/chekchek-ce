@@ -2,34 +2,18 @@
 //! `OverheadDistributor`, through which the closing module learns that the production steps
 //! distribute 91, without naming the module.
 
-use engine::ports::OverheadDistributor;
-use engine::prelude::*;
-use engine::stock::{CostingProvider, StockKey};
-use engine::testing::{TestApp, date};
+use crate::common::costing_stand_in;
 use mod_production::ProductionModule;
+use module_sdk_ledger::ports::OverheadDistributor;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{TestApp, date};
 use serde_json::json;
-
-/// A provider of the costing protocol, which the module requires (the tests post nothing).
-struct NoCosting;
-
-impl CostingProvider for NoCosting {
-    fn preview_issues(
-        &self,
-        _: &dyn engine::BoundedReads,
-        _: &Id,
-        _: Moment,
-        lines: &[(StockKey, Qty)],
-        _: Option<&engine::typed::AnyDocRef>,
-    ) -> Result<Vec<Amount>> {
-        Ok(vec![Amount::ZERO; lines.len()])
-    }
-}
 
 fn app() -> TestApp {
     TestApp::builder()
         .module(ProductionModule)
         .configure(|m| {
-            m.contribute::<dyn CostingProvider>(NoCosting);
+            costing_stand_in(m);
         })
         .build()
 }

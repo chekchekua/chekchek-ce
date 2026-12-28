@@ -30,7 +30,9 @@
 //!
 //! **The keys of the stored JSON are only added** after the freeze (`schema/e9.keys.txt`, the
 //! edition's test `the_keys_of_the_stored_json_are_only_added`). A version of a document or a card
-//! is never rewritten, so a key or a list value that a release has written is read for good.
+//! is never rewritten, so a key or a list value that a release has written is read as long as this
+//! epoch of the format lives. A key leaves the declarations only by a line of `schema/e9.retired-keys.txt`, with the seeder that
+//! moves what it held ([`crate::platform::retired_fields`]).
 //!
 //! A table that is newer than the freeze is never in a base migration (`Migration::base` takes only
 //! what the snapshot holds), so a module added after the freeze also creates its tables with a
@@ -88,13 +90,34 @@ pub const GENERATED: &str = include_str!("../../schema/e9.generated.sql");
 /// [`GENERATED`] as a path relative to `ce/` (the test of the schema writes a missing text).
 pub const GENERATED_PATH: &str = "engine/crates/engine/schema/e9.generated.sql";
 
-/// The base schema of the core.
-pub const MIGRATIONS: &[Migration] = &[Migration::base(
-    BASE,
-    SNAPSHOT,
-    tables::BASE_SCHEMA,
-    BASE_ROWS,
-)];
+/// The base schema of the core and the migrations after the release of [`SNAPSHOT`].
+pub const MIGRATIONS: &[Migration] = &[
+    Migration::base(BASE, SNAPSHOT, tables::BASE_SCHEMA, BASE_ROWS),
+    // The event log and its consumers (`platform::events`).
+    Migration::generated(
+        "engine_e9_002",
+        GENERATED,
+        GENERATED_PATH,
+        &[tables::EVENTS, tables::EVENT_CONSUMERS],
+    ),
+    // The external services and the fields they declare (`platform::ext`).
+    Migration::generated(
+        "engine_e9_003",
+        GENERATED,
+        GENERATED_PATH,
+        &[
+            crate::platform::ext::tables::SERVICES,
+            crate::platform::ext::tables::EXT_DEFS,
+        ],
+    ),
+    // The refreshes of the requisites a document prints with (`platform::document::requisites`).
+    Migration::generated(
+        "engine_e9_004",
+        GENERATED,
+        GENERATED_PATH,
+        &[crate::platform::document::requisites::TABLE],
+    ),
+];
 
 /// Journal and history tables: a module migration must not update or delete their rows or drop
 /// their triggers. They include the movement journal (`led_core_journal`) and the explanations of
@@ -103,6 +126,7 @@ pub const GUARDED_TABLES: &[&str] = &[
     "pri_core_audit_entries",
     "pri_core_audit_operations",
     "pri_core_document_versions",
+    "pri_core_document_requisites",
     "pri_core_catalog_versions",
     "led_core_journal",
     "led_core_explanation_bodies",

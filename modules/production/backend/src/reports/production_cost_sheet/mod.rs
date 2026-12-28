@@ -7,7 +7,9 @@
 //!
 //! Everything comes from the ledger: `actual = planned credits + corrections of the closing`,
 //! `reductions = credits − planned − corrections`, `WIP end = start + costs − credits`. Before the
-//! month is closed, the actual cost equals the planned one.
+//! month is closed, the actual cost equals the planned one. A product without a planned cost has
+//! nothing to deviate from: its planned unit cost and deviation are blank, and the deviation of its
+//! division leaves it out.
 //!
 //! The closing moves a division's direct costs without a product (wages of workers who work on
 //! several products) to the products (Дт 23 «продукт» Кт 23 «без продукту», НП(С)БО 16 п. 11: a
@@ -23,19 +25,21 @@ pub mod print {
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::print::format;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams};
-use kernel::Exact;
+use module_sdk_ledger::Names;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 use serde::Serialize;
 
-use super::{DivisionProductFilter, MonthParams, card, matches, name_of, read_params};
+use super::production_output_report::OUTPUT_REPORT;
+use super::{
+    DivisionProductFilter, MonthParams, card, closed_months, matches, name_of, percent, read_params,
+};
 use crate::domain::calc::Sub;
 use crate::model::SECTION;
-use crate::queries::month_data::MonthData;
-use crate::registers::CalcRecord;
-use engine::acc;
+use crate::model::divisions::NO_DIVISION;
+use crate::queries::month_data::{Key23, Ledger, MonthData};
+use module_sdk_ledger::acc;
 
 pub const COST_SHEET: &str = "production.cost_sheet";
 
@@ -82,6 +86,8 @@ struct Line {
     close: Amount,
     actual: Amount,
     planned: Amount,
+    /// The actual cost less the planned one; `None` for a product without a planned cost.
+    deviation: Option<Amount>,
 }
 
 impl Line {
@@ -93,26 +99,187 @@ impl Line {
         self.close += o.close;
         self.actual += o.actual;
         self.planned += o.planned;
+        self.deviation = match (self.deviation, o.deviation) {
+            (Some(sum), Some(part)) => Some(sum + part),
+            (known, None) | (None, known) => known,
+        };
+    }
+
+    /// The line of a product or of its article, by whether the product has a planned cost.
+    fn against_plan(mut self, planned: bool) -> Line {
+        if !planned {
+            self.deviation = None;
+        }
+        self
     }
 }
 
-/// «12,50 %» of a deviation against the planned amount.
-pub(crate) fn percent(deviation: Amount, base: Amount) -> String {
-    if base.is_zero() {
-        return String::new();
+/// The lines of the sheet: division → product → article.
+type Tree = BTreeMap<Sub, BTreeMap<Sub, BTreeMap<Sub, Line>>>;
+
+impl Line {
+    /// The line of a position on 23.
+    fn of(ledger: &Ledger, key: &Key23) -> Line {
+        let at = |amounts: &BTreeMap<Key23, Amount>| {
+            // saturate: a key without movements has a zero balance
+            amounts.get(key).copied().unwrap_or(Amount::ZERO)
+        };
+        let of_documents: Amount = ledger
+            .output_credits
+            .get(key)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .sum();
+        let to_consumers: Amount = ledger
+            .aux_credits
+            .get(key)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .sum();
+        let planned = of_documents + to_consumers;
+        let open = at(&ledger.open23);
+        let allocated = at(&ledger.transfer23);
+        let debit = at(&ledger.debit23);
+        let credit = at(&ledger.credit23);
+        let closing = at(&ledger.closing_credit23);
+        // The allocation of step A is neither a cost of the product nor a reduction of the line
+        // without a product.
+        let (_, product, _) = key;
+        let (costs, reductions, actual) = if product.is_none() {
+            (debit, credit + allocated, Amount::ZERO)
+        } else {
+            (
+                debit - allocated,
+                credit - planned - closing,
+                planned + closing,
+            )
+        };
+        Line {
+            open,
+            costs,
+            allocated,
+            reductions,
+            close: open + debit - credit,
+            actual,
+            planned,
+            deviation: Some(actual - planned),
+        }
     }
-    let p = (Exact::from(deviation) * Exact::from(Qty::from_int(100)))
-        .checked_div(Exact::from(base))
-        // saturate: a zero planned cost has no percent of deviation
-        .unwrap_or(Exact::ZERO);
-    format!(
-        "{} %",
-        format::decimal(
-            p.decimal().round_dp_with_strategy(2, kernel::ROUNDING),
-            2,
-            2
+}
+
+/// The lines of the ledger that the filter admits.
+fn tree_of(ledger: &Ledger, filter: &DivisionProductFilter) -> Tree {
+    let keys: BTreeSet<&Key23> = ledger
+        .open23
+        .keys()
+        .chain(ledger.debit23.keys())
+        .chain(ledger.credit23.keys())
+        .collect();
+    let mut tree = Tree::new();
+    for key in keys {
+        let (division, product, article) = key;
+        if !matches(&filter.division, division) || !matches(&filter.product, product) {
+            continue;
+        }
+        tree.entry(division.clone())
+            .or_default()
+            .entry(product.clone())
+            .or_default()
+            .insert(article.clone(), Line::of(ledger, key));
+    }
+    tree
+}
+
+/// The rows of the sheet.
+struct Sheet<'a> {
+    org: Id,
+    period: Period,
+    data: &'a MonthData,
+    names: Names<'a>,
+}
+
+impl Sheet<'_> {
+    fn article_row(
+        &self,
+        division: &Sub,
+        product: &Sub,
+        article: &Sub,
+        line: &Line,
+    ) -> Result<ReportRow> {
+        Ok(ReportRow::new(2)
+            .put(&NAME, &name_of(&self.names, article, "Без статті"))
+            .put(&OPEN_WIP, &line.open)
+            .put(&COSTS, &line.costs)
+            .put(&ALLOCATED, &line.allocated)
+            .put(&REDUCTIONS, &line.reductions)
+            .put(&CLOSE_WIP, &line.close)
+            .put(&ACTUAL, &line.actual)
+            .put_opt(&DEVIATION, line.deviation.as_ref())
+            .drill_cells(
+                &[
+                    OPEN_WIP.key(),
+                    COSTS.key(),
+                    ALLOCATED.key(),
+                    REDUCTIONS.key(),
+                    CLOSE_WIP.key(),
+                    ACTUAL.key(),
+                ],
+                &self.card_23(&[article, division, product])?,
+            ))
+    }
+
+    /// The row of a product with its `articles` and their `sum`.
+    fn product_row(
+        &self,
+        division: &Sub,
+        product: &Sub,
+        articles: Vec<ReportRow>,
+        sum: &Line,
+    ) -> Result<ReportRow> {
+        let title = name_of(
+            &self.names,
+            product,
+            "Витрати без продукту (розподіляються на продукцію)",
+        );
+        let mut row = ReportRow::new(1).style(RowStyle::Group).put(&NAME, &title);
+        for article in articles {
+            row = row.child(article);
+        }
+        let qty = match product {
+            Some(product) => self.data.output_qty(division, product),
+            None => Qty::ZERO,
+        };
+        row = fill(row, sum, qty).drill_cells(
+            &[OPEN_WIP.key(), COSTS.key(), CLOSE_WIP.key()],
+            &self.card_23(&[&None, division, product])?,
+        );
+        if let Some(product) = product {
+            let output = OutputDrill {
+                org: &self.org,
+                from: self.period.first_day(),
+                to: self.period.last_day(),
+                division,
+                product,
+            };
+            row = row.drill(
+                &QTY,
+                Drill::report(OUTPUT_REPORT, serde_json::to_value(output)?),
+            );
+        }
+        Ok(row)
+    }
+
+    fn card_23(&self, subs: &[&Sub]) -> Result<Drill> {
+        card(
+            &self.org,
+            self.period.first_day(),
+            self.period.last_day(),
+            acc::PRODUCTION.code(),
+            subs,
         )
-    )
+    }
 }
 
 impl Report for CostSheet {
@@ -124,74 +291,10 @@ impl Report for CostSheet {
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: CostSheetParams = read_params(params)?;
         let (org, period) = (p.month.org.id(), p.month.period);
-        let (division, product) = (p.filter.division, p.filter.product);
         let data = MonthData::load(ctx, &org, period, &[])?;
-        let names = ctx.names();
-        let (from, to) = (period.first_day(), period.last_day());
-        let l = &data.ledger;
-        let mut keys: BTreeSet<(Sub, Sub, Sub)> = BTreeSet::new();
-        keys.extend(l.open23.keys().cloned());
-        keys.extend(l.debit23.keys().cloned());
-        keys.extend(l.credit23.keys().cloned());
-        let mut tree: BTreeMap<Sub, BTreeMap<Sub, BTreeMap<Sub, Line>>> = BTreeMap::new();
-        let get = |m: &BTreeMap<(Sub, Sub, Sub), Amount>, k: &(Sub, Sub, Sub)| {
-            // saturate: a key without movements has a zero balance
-            m.get(k).copied().unwrap_or(Amount::ZERO)
-        };
-        for k in keys {
-            if !matches(&division, &k.0) || !matches(&product, &k.1) {
-                continue;
-            }
-            let planned: Amount = l
-                .output_credits
-                .get(&k)
-                .map(|m| m.values().copied().sum())
-                // saturate: a line without a planned cost has none
-                .unwrap_or(Amount::ZERO)
-                + l.aux_credits
-                    .get(&k)
-                    .map(|m| m.values().copied().sum())
-                    // saturate: a line without auxiliary credits has none
-                    .unwrap_or(Amount::ZERO);
-            let open = get(&l.open23, &k);
-            let allocated = get(&l.transfer23, &k);
-            let debit = get(&l.debit23, &k);
-            let credit = get(&l.credit23, &k);
-            let closing = get(&l.closing_credit23, &k);
-            // The allocation of step A is neither a cost of the product nor a reduction of the line
-            // without a product.
-            let (costs, reductions, actual) = if k.1.is_none() {
-                (debit, credit + allocated, Amount::ZERO)
-            } else {
-                (
-                    debit - allocated,
-                    credit - planned - closing,
-                    planned + closing,
-                )
-            };
-            let line = Line {
-                open,
-                costs,
-                allocated,
-                reductions,
-                close: open + debit - credit,
-                actual,
-                planned,
-            };
-            tree.entry(k.0.clone())
-                .or_default()
-                .entry(k.1.clone())
-                .or_default()
-                .insert(k.2.clone(), line);
-        }
-        let closed = !ctx
-            .movements(
-                &MovementQuery::new(CalcRecord::CODE, org)
-                    .after(MomentBound::start_of_day(from))
-                    .through(MomentBound::end_of_day(to)),
-            )?
-            .is_empty();
-        let subtitle = if closed {
+        let tree = tree_of(&data.ledger, &p.filter);
+        let closed = closed_months(ctx, org, period.first_day(), period.last_day())?;
+        let subtitle = if closed.contains(&period) {
             period.label_ua()
         } else {
             format!(
@@ -217,76 +320,34 @@ impl Report for CostSheet {
                 DEVIATION_PCT.column("Відхилення, %"),
             ],
         );
+        let sheet = Sheet {
+            org,
+            period,
+            data: &data,
+            names: ctx.names(),
+        };
         let mut grand = Line::default();
-        for (d, products) in &tree {
-            let mut drow = ReportRow::new(0).style(RowStyle::Group).put(
-                &NAME,
-                &name_of(&names, d, crate::model::divisions::NO_DIVISION),
-            );
-            let mut dsum = Line::default();
-            for (prod, articles) in products {
-                let mut psum = Line::default();
-                let mut prow = ReportRow::new(1).style(RowStyle::Group).put(
-                    &NAME,
-                    &name_of(
-                        &names,
-                        prod,
-                        "Витрати без продукту (розподіляються на продукцію)",
-                    ),
-                );
+        for (division, products) in &tree {
+            let title = name_of(&sheet.names, division, NO_DIVISION);
+            let mut row = ReportRow::new(0).style(RowStyle::Group).put(&NAME, &title);
+            let mut of_division = Line::default();
+            for (product, articles) in products {
+                let mut of_product = Line::default();
+                for line in articles.values() {
+                    of_product.add(line);
+                }
+                let has_plan = !of_product.planned.is_zero() || of_product.actual.is_zero();
+                let of_product = of_product.against_plan(has_plan);
+                let mut rows = Vec::new();
                 for (article, line) in articles {
-                    psum.add(line);
-                    let row = ReportRow::new(2)
-                        .put(&NAME, &name_of(&names, article, "Без статті"))
-                        .put(&OPEN_WIP, &line.open)
-                        .put(&COSTS, &line.costs)
-                        .put(&ALLOCATED, &line.allocated)
-                        .put(&REDUCTIONS, &line.reductions)
-                        .put(&CLOSE_WIP, &line.close)
-                        .put(&ACTUAL, &line.actual)
-                        .put(&DEVIATION, &(line.actual - line.planned))
-                        .drill_cells(
-                            &[
-                                OPEN_WIP.key(),
-                                COSTS.key(),
-                                ALLOCATED.key(),
-                                REDUCTIONS.key(),
-                                CLOSE_WIP.key(),
-                                ACTUAL.key(),
-                            ],
-                            &card(&org, from, to, acc::PRODUCTION.code(), &[article, d, prod]),
-                        );
-                    prow = prow.child(row);
+                    let line = line.against_plan(has_plan);
+                    rows.push(sheet.article_row(division, product, article, &line)?);
                 }
-                let qty = match prod {
-                    Some(x) => data.output_qty(d, x),
-                    None => Qty::ZERO,
-                };
-                prow = fill(prow, &psum, qty).drill_cells(
-                    &[OPEN_WIP.key(), COSTS.key(), CLOSE_WIP.key()],
-                    &card(&org, from, to, acc::PRODUCTION.code(), &[&None, d, prod]),
-                );
-                if let Some(x) = prod {
-                    let params = OutputDrill {
-                        org: &org,
-                        from,
-                        to,
-                        division: d,
-                        product: x,
-                    };
-                    let output = Drill::report(
-                        super::production_output_report::OUTPUT_REPORT,
-                        // saturate: a structure of ids, dates and texts always serializes
-                        serde_json::to_value(params).unwrap_or(Value::Null),
-                    );
-                    prow = prow.drill(&QTY, output);
-                }
-                dsum.add(&psum);
-                drow = drow.child(prow);
+                row = row.child(sheet.product_row(division, product, rows, &of_product)?);
+                of_division.add(&of_product);
             }
-            drow = fill(drow, &dsum, Qty::ZERO);
-            grand.add(&dsum);
-            r.rows.push(drow);
+            grand.add(&of_division);
+            r.rows.push(fill(row, &of_division, Qty::ZERO));
         }
         r.totals.put(OPEN_WIP.key(), grand.open);
         r.totals.put(COSTS.key(), grand.costs);
@@ -294,12 +355,15 @@ impl Report for CostSheet {
         r.totals.put(REDUCTIONS.key(), grand.reductions);
         r.totals.put(CLOSE_WIP.key(), grand.close);
         r.totals.put(ACTUAL.key(), grand.actual);
-        r.totals.put(DEVIATION.key(), grand.actual - grand.planned);
+        if let Some(deviation) = grand.deviation {
+            r.totals.put(DEVIATION.key(), deviation);
+        }
         Ok(r)
     }
 }
 
 fn fill(row: ReportRow, s: &Line, qty: Qty) -> ReportRow {
+    let share = s.deviation.map(|deviation| percent(deviation, s.planned));
     let mut row = row
         .put(&OPEN_WIP, &s.open)
         .put(&COSTS, &s.costs)
@@ -307,13 +371,16 @@ fn fill(row: ReportRow, s: &Line, qty: Qty) -> ReportRow {
         .put(&REDUCTIONS, &s.reductions)
         .put(&CLOSE_WIP, &s.close)
         .put(&ACTUAL, &s.actual)
-        .put(&DEVIATION, &(s.actual - s.planned))
-        .put(&DEVIATION_PCT, &percent(s.actual - s.planned, s.planned));
+        .put_opt(&DEVIATION, s.deviation.as_ref())
+        .put_opt(&DEVIATION_PCT, share.as_ref());
     if qty.is_positive() {
         row = row
             .put(&QTY, &qty)
             .put_opt(&UNIT_COST, s.actual.unit_price(qty).as_ref())
-            .put_opt(&PLANNED_UNIT, s.planned.unit_price(qty).as_ref());
+            .put_opt(
+                &PLANNED_UNIT,
+                s.deviation.and_then(|_| s.planned.unit_price(qty)).as_ref(),
+            );
     }
     row
 }

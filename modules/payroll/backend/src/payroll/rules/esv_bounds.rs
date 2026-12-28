@@ -20,10 +20,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::invariants::templates::bounded::{Key, Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, Factor};
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, Factor};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use crate::domain::text::fmt_amount;
@@ -40,7 +40,7 @@ pub const ESV_BASE_MAX_CODE: &str = "payroll.esv_base_max";
 /// Code of `payroll.esv_minimum`.
 pub const ESV_MINIMUM_CODE: &str = "payroll.esv_minimum";
 
-fn area_of<'a>(scope: &'a Scope<'a>) -> Option<(&'a Id, &'a engine::Area)> {
+fn area_of<'a>(scope: &'a Scope<'a>) -> Option<(&'a Id, &'a module_sdk_ledger::Area)> {
     match scope {
         Scope::Moment { org, area, .. } => Some((org, area)),
         Scope::Document { .. } => None,
@@ -240,7 +240,7 @@ pub const ESV_BASE_MAX: Bounded = Bounded::state(
         .since(SINCE)
         .cost(Cost::PerOrgPeriod)
         .registers(&[TAXES])
-        .accounts(&engine::core_catalogs::tax_account_scope(&[]))
+        .accounts(&module_sdk_ledger::core_catalogs::tax_account_scope(&[]))
 });
 
 /// `payroll.esv_minimum` (Т4 with the exceptions of the calculation): Σ base ≥ the minimum wage.

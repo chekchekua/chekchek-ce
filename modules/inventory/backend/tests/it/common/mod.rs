@@ -5,9 +5,9 @@
     reason = "shared by the files of this test binary; each uses a part of it"
 )]
 
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, TestAppBuilder, TestFields, date};
 use mod_inventory::InventoryModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, TestAppBuilder, TestFields, date};
 use serde_json::Value;
 
 /// Stock receipts at document prices (like a purchase): rows `item, qty, amount`,
@@ -86,8 +86,8 @@ fn test_sale() -> FnDocument {
                 let item = row.req_id("item", "Номенклатура")?;
                 set.cost(
                     CostingRequest::new(
-                        engine::typed::Ref::new(wh),
-                        engine::typed::Ref::new(item),
+                        module_sdk_ledger::typed::Ref::new(wh),
+                        module_sdk_ledger::typed::Ref::new(item),
                         row.get_qty("qty")?,
                         "902",
                     )
@@ -124,8 +124,8 @@ fn test_swap() -> FnDocument {
                 let item = row.req_id("item", "Номенклатура")?;
                 set.cost(
                     CostingRequest::new(
-                        engine::typed::Ref::new(from),
-                        engine::typed::Ref::new(item),
+                        module_sdk_ledger::typed::Ref::new(from),
+                        module_sdk_ledger::typed::Ref::new(item),
                         row.get_qty("qty")?,
                         "281",
                     )
@@ -168,8 +168,8 @@ fn test_customer_return() -> FnDocument {
                 let item = row.req_id("item", "Номенклатура")?;
                 set.cost(
                     CostingRequest::new(
-                        engine::typed::Ref::new(wh),
-                        engine::typed::Ref::new(item),
+                        module_sdk_ledger::typed::Ref::new(wh),
+                        module_sdk_ledger::typed::Ref::new(item),
                         row.get_qty("qty")?,
                         "281",
                     )
@@ -334,7 +334,7 @@ impl Fx {
         wh: Id,
         item: Id,
         qty: &str,
-    ) -> Result<Value, engine::testing::RpcError> {
+    ) -> Result<Value, module_sdk_ledger::testing::RpcError> {
         let doc = self.t.doc_json(
             "test_sale",
             self.org,
@@ -453,8 +453,11 @@ impl Fx {
                 "SELECT date FROM drv_inventory_cost_checkpoints
                  WHERE org_id = ?1 AND warehouse = ?2 AND item = ?3 ORDER BY date, seq",
             )?;
-            let rows = stmt.query_map(rusqlite::params![self.org, wh, item], |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+            let rows = stmt.query_map(
+                module_sdk_ledger::testing::sql::params![self.org, wh, item],
+                |r| r.get(0),
+            )?;
+            Ok(rows.collect::<module_sdk_ledger::testing::sql::Result<Vec<String>>>()?)
         })
     }
 }

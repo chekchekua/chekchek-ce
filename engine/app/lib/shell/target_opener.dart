@@ -9,7 +9,7 @@ import '../core/prepared_forms.dart';
 import '../core/rpc/rpc_client.dart';
 import '../core/validation/validation_errors.dart';
 import 'router.dart';
-import 'routes.dart';
+import '../core/routes.dart';
 import '../core/ui/error_view/error_view.dart';
 
 export '../core/models/target.dart';

@@ -1,13 +1,15 @@
 //! The deadlines of a single tax payer: the norms of the core applied through the production
-//! calendar ([`engine::calendar::NormCalendar`]): the days of filing and payment (пп. 49.18.2,
-//! 49.18.3, п. 57.1 ПКУ), the advance day of groups 1–2 (п. 295.1) and the day of the ЄСВ for
-//! himself (ч. 8 ст. 9 Закону № 2464-VI). The advance day of the general system's ПДФО (п. 177.5.1)
-//! is the module's norm `fop.general_advance_day`.
+//! calendar ([`module_sdk_ledger::calendar::NormCalendar`]): the days of filing and payment (пп.
+//! 49.18.2, 49.18.3, п. 57.1 ПКУ), the advance day of groups 1–2 (п. 295.1) and the day of the ЄСВ
+//! for himself (ч. 8 ст. 9 Закону № 2464-VI). The advance day of the general system's ПДФО (п.
+//! 177.5.1) is the module's norm `fop.general_advance_day`.
 
 use chrono::Datelike;
-use engine::calendar::{FilingPeriod, NormCalendar};
-use engine::prelude::*;
-use kernel::Year;
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
 
 /// A year of a book from an integer in the input, a report or a document (the `year` of a
 /// declaration): 1–9999 ([`Year`]). Anything else is the error `message` of the field, never a date
@@ -37,8 +39,8 @@ pub fn jan1(year: Year) -> Date {
 /// ПКУ), and that day is itself moved off a day off while абз. 13 п. 57.1 is in force. The policy
 /// option `tax.paymentDueFromMovedDeadline` sets the day from which the days of payment count: (а)
 /// from the unmoved day, as the DPS calendar counts (the default); (б) from the moved one.
-pub type DeclarationDeadlines = engine::calendar::FilingDeadlines;
-pub use engine::calendar::PaymentCount;
+pub type DeclarationDeadlines = module_sdk_ledger::calendar::FilingDeadlines;
+pub use module_sdk_ledger::calendar::PaymentCount;
 
 /// A quarterly declaration (40 days, пп. 49.18.2 ПКУ): F0103309 and the declaration of a legal
 /// entity.
@@ -65,7 +67,7 @@ pub fn monthly_advance(cal: &NormCalendar, period: Period) -> Result<Date> {
 /// The ЄСВ за себе for a quarter is due «до 20 числа» of the month following the quarter, that is,
 /// no later than the 19th (ч. 8 ст. 9 Закону № 2464-VI, the norm `esv_self_quarter_day`); a day off
 /// moves it to the next working day. Before 13.10.2012 the law had no quarterly term (the norm is
-/// not in force): the error is [`engine::norms::keys::ESV_SELF_QUARTER_BEFORE`].
+/// not in force): the error is [`module_sdk_ledger::norms::keys::ESV_SELF_QUARTER_BEFORE`].
 pub fn esv_quarter(cal: &NormCalendar, quarter_end: Period) -> Result<Date> {
     esv_due(cal, quarter_end.next())
 }
@@ -74,7 +76,7 @@ pub fn esv_quarter(cal: &NormCalendar, quarter_end: Period) -> Result<Date> {
 /// of that date had no quarterly term, the error of [`esv_quarter`].
 pub fn esv_due(cal: &NormCalendar, month: Period) -> Result<Date> {
     cal.esv_self_due(month)?
-        .ok_or_else(|| Error::business(engine::norms::keys::ESV_SELF_QUARTER_BEFORE))
+        .ok_or_else(|| Error::business(keys::ESV_SELF_QUARTER_BEFORE))
 }
 
 /// The advance of ПДФО and ВЗ of a FOP on the general system for quarters I–III: «до 20 числа
@@ -90,7 +92,7 @@ pub fn general_advance(cal: &NormCalendar, advance_day: u32, quarter_end: Period
             month.label_ua()
         ))
     })?;
-    Ok(cal.next_working_day(kernel::dates::prev_day(until)))
+    Ok(cal.next_working_day(dates::prev_day(until)))
 }
 
 /// The annual declaration of property status and income is due until 1 May (пп. 49.18.4 ПКУ), that
@@ -110,6 +112,16 @@ pub fn general_annual(
 /// (п. 298.2.3 ПКУ: from the first day of the month after the quarter of the excess).
 pub fn next_quarter_start(d: Date) -> Date {
     Period::of(d).next_quarter_start().first_day()
+}
+
+/// The Roman numeral of a section or a quarter of a form («III»).
+pub fn roman(number: impl Into<u32>) -> String {
+    let number = number.into();
+    let numeral = u8::try_from(number)
+        // saturate: a number beyond the Roman numerals prints as it is
+        .ok()
+        .and_then(module_sdk_ledger::format::roman);
+    numeral.map_or_else(|| number.to_string(), str::to_string)
 }
 
 #[cfg(test)]

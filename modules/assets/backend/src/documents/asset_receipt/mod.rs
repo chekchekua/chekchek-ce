@@ -1,59 +1,65 @@
 //! «Надходження необоротних активів»: Dt 152/153/154 Ct 631 (cost without VAT), Dt 644 Ct 631
 //! (VAT), the offset of the advance paid (Dt 631 Ct 371) and the registers `settlements` (+,
 //! supplier) and `vat_events` (in, shipment). The supplier and advance accounts, the advance offset
-//! and the settlements movement come from the core settlements service (`engine::settlements`).
+//! and the settlements movement come from the core settlements service
+//! (`module_sdk_ledger::settlements`).
 //!
 //! **A contract in a foreign currency**: row amounts are in the contract currency. The initial cost
 //! in hryvnias (НП(С)БО 21 п. 5, 6; НП(С)БО 7 п. 8, НП(С)БО 8 п. 10) is valued the same way as in
-//! trade (`engine::fx::document_valuation`): the part covered by an earlier advance (371) at the
-//! hryvnias of that advance, the rest at the NBU rate of the date of recognition. For a nonresident
-//! the debt goes to 632 (the side, not the currency, decides) with the currency amount, the advance
-//! is offset Дт 632 Кт 371 with that amount, and the movement of `settlements` carries both. A
-//! nonresident charges no Ukrainian VAT. The VAT on imported equipment is charged on the date the
-//! customs declaration is filed for customs clearance (п. 187.8 ПКУ). The VAT on a licence or
-//! another intangible asset, a service with the place of supply in Ukraine (пп. «а» п. 186.3 ПКУ),
-//! is charged by the recipient with its own tax invoice of type 14 on the earlier of the payment
-//! and the supply document (абзац третій п. 187.8, п. 208.2 ПКУ; a royalty is not an object of VAT,
-//! пп. 196.1.6). Both are separate documents, and the receipt warns about them.
+//! trade (`module_sdk_ledger::settlements::supply_valuation`): the part covered by an earlier advance
+//! (371) at the hryvnias of that advance, the rest at the NBU rate of the date of recognition. For
+//! a nonresident the debt goes to 632 (the side, not the currency, decides) with the currency
+//! amount, the advance is offset Дт 632 Кт 371 with that amount, and the movement of `settlements`
+//! carries both. A nonresident charges no Ukrainian VAT. The VAT on imported equipment is charged
+//! on the date the customs declaration is filed for customs clearance (п. 187.8 ПКУ). The VAT on a
+//! licence or another intangible asset, a service with the place of supply in Ukraine (пп. «а» п.
+//! 186.3 ПКУ), is charged by the recipient with its own tax invoice of type 14 on the earlier of
+//! the payment and the supply document (абзац третій п. 187.8, п. 208.2 ПКУ; a royalty is not an
+//! object of VAT, пп. 196.1.6). Both are separate documents, and the receipt warns about them.
 //!
 //! **A supplier who is a natural person**: the buyer of movable property (a passenger car, a
 //! motorcycle, a moped or another vehicle) is the seller's tax agent (п. 173.3 ПКУ). The core
-//! fields «Майно фізичної особи» … ([`engine::movable_sale::PersonSaleFields`]) compute the ПДФО
-//! and the military levy at the rates of п. 173.1, 173.2 ПКУ, and the posting withholds them with
-//! Дт 631 Кт 641 / 642. The debt to the seller (631, `settlements`) is the price less the taxes,
-//! and the 4ДФ shows the income from the purchase (ознака 105).
+//! fields «Майно фізичної особи» … ([`module_sdk_ledger::movable_sale::PersonSaleFields`]) compute
+//! the ПДФО and the military levy at the rates of п. 173.1, 173.2 ПКУ, and the posting withholds
+//! them with Дт 631 Кт 641 / 642. The debt to the seller (631, `settlements`) is the price less the
+//! taxes, and the 4ДФ shows the income from the purchase (ознака 105).
 
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::core_catalogs::PURCHASE_CONTRACTS;
-use engine::document::Phase;
-use engine::fx::RowCur;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::{self, SettlementAccounts, SettlementMove, Side, with_cur};
-use engine::typed::{
+pub mod print {
+    pub mod receipt_note;
+}
+
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::caps::VatSide;
+use module_sdk_ledger::core_catalogs::PURCHASE_CONTRACTS;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::movable_sale::Purchase;
+use module_sdk_ledger::movable_sale::SaleStatement;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow,
 };
-use engine::vat::math::LinesBase;
-use engine::vat::{VatEvent, VatRate};
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::{settlements, settlements::Side};
 
 use super::common::{
-    AssetSource, ContractCurrencyFields, UahLine, VatLine, check_contract, check_rows,
-    counterparty_is_vat_payer, draft_card, draft_valuation, line_vats, operating_currency_contract,
-    path, put_contract_currency, recalc_vat_rows, row_card, row_error, row_msg, valuation_of,
-    vat_events_by_rate,
+    AssetSource, ContractCurrencyFields, VatLine, check_contract, check_rows,
+    counterparty_is_vat_payer, draft_card, draft_valuation, operating_currency_contract, path,
+    put_contract_currency, recalc_vat_rows, row_msg,
 };
 use super::{ASSETS, ASSETS_LABEL};
 use crate::model::choice::{AssetState, asset_choices};
-use crate::queries::state;
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+mod posting;
+
+module_sdk_ledger::document_kind!(
     /// «Надходження необоротних активів».
     pub AssetReceipt = "assets.receipt"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetReceipt => header = ReceiptHeader, tables = ReceiptTables, totals = ReceiptTotals
 );
 
@@ -66,14 +72,14 @@ pub struct ReceiptHeader {
     /// The supplier: the deal party of the purchase, filled from the contract.
     #[field(
         label = "Постачальник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = SUPPLIER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
     #[field(
         label = "Договір",
         ctor = super::common::asset_contract(Self::F.counterparty.name(), PURCHASE_CONTRACTS),
-        meta = engine::settlements::main_contract::deal_field
+        meta = module_sdk_ledger::settlements::main_contract::deal_field
     )]
     pub contract: Ref<Contract>,
     #[field(label = "Номер документа постачальника")]
@@ -81,9 +87,9 @@ pub struct ReceiptHeader {
     #[field(label = "Дата документа постачальника")]
     pub incoming_date: Option<Date>,
     /// The movable property of a supplier who is a natural person and the taxes withheld from their
-    /// income (п. 173.3 ПКУ; the core service `engine::movable_sale`).
+    /// income (п. 173.3 ПКУ; the core service `module_sdk_ledger::movable_sale`).
     #[field(flatten)]
-    pub person_sale: engine::movable_sale::PersonSaleFields,
+    pub person_sale: module_sdk_ledger::movable_sale::PersonSaleFields,
     /// The currency of a contract in a foreign currency and its NBU rate.
     #[field(flatten)]
     pub currency: ContractCurrencyFields,
@@ -166,9 +172,9 @@ pub struct ReceiptTotals {
 
 /// The labels of the totals: in the currency of the contract and the debt in hryvnias.
 const TOTAL_LABELS: [(&str, &str); 4] = [
-    engine::meta::total_labels::AMOUNT,
-    engine::meta::total_labels::VAT,
-    engine::meta::total_labels::TOTAL,
+    module_sdk_ledger::meta::total_labels::AMOUNT,
+    module_sdk_ledger::meta::total_labels::VAT,
+    module_sdk_ledger::meta::total_labels::TOTAL,
     ("totalUah", "Усього, грн"),
 ];
 
@@ -181,13 +187,13 @@ impl DocumentType for AssetReceipt {
             "Надходження необоротних активів",
         )
         .total_labels(&TOTAL_LABELS)
-        .moves(&[settlements::REGISTER, engine::vat::VAT_EVENTS])
+        .moves(&[settlements::REGISTER, module_sdk_ledger::vat::VAT_EVENTS])
         // The supplier sells: the rate of the lines follows its status.
-        .capability(Cap::VatSide(engine::caps::VatSide::SUPPLIER))
+        .capability(Cap::VatSide(VatSide::SUPPLIER))
         // A purchase: the supplier's tax invoice for the asset is registered from it («Ввести на
         // підставі», the field «Документ надходження» of the incoming tax invoice), and the payment
         // to the supplier is entered from it (п. 198.2, 198.6 ПКУ).
-        .capability(Cap::Supply(engine::settlements::Side::Supplier))
+        .capability(Cap::Supply(Side::Supplier))
         // A purchase of non-current assets: the VAT module marks its tax invoice with «+» in Д1
         // (table 2.1 графа 5, table 2.2 графа 3.2 of the form, наказ Мінфіну № 21).
         .capability(Cap::AssetAcquisition)
@@ -205,11 +211,15 @@ impl DocumentType for AssetReceipt {
         .facet("Підстава", &["incomingNumber", "incomingDate"])
         .facet(
             "Продавець — фізична особа",
-            engine::movable_sale::STATEMENT_FACET,
+            module_sdk_ledger::movable_sale::STATEMENT_FACET,
+        )
+        .facet(
+            "Міжнародний договір",
+            module_sdk_ledger::movable_sale::TREATY_FACET,
         )
         .facet(
             "Продавець сплатив податки",
-            engine::movable_sale::PAID_HIMSELF_FACET,
+            module_sdk_ledger::movable_sale::PAID_HIMSELF_FACET,
         )
         .facet(
             "Податки",
@@ -224,7 +234,11 @@ impl DocumentType for AssetReceipt {
         .tables_of::<ReceiptTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = ReceiptHeader::read_draft(&doc.header).value;
@@ -232,7 +246,7 @@ impl DocumentType for AssetReceipt {
         let charged = counterparty_is_vat_payer(ctx, h.counterparty, doc.date)?;
         let table = ReceiptTables::F.assets;
         let mut lines = doc.table_draft(table).strict()?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = VatRates::on(ctx, doc.date)?;
         let (net, vat) = recalc_vat_rows(&rates, &mut lines, charged);
         let (line, totals) = (ReceiptLine::F, ReceiptTotals::F);
         for (row, l) in doc.rows_mut(table.name()).iter_mut().zip(&lines) {
@@ -245,7 +259,7 @@ impl DocumentType for AssetReceipt {
         // The taxes of a seller who is a natural person (п. 173.3 ПКУ) are computed on the price
         // with VAT.
         let org = doc.org;
-        engine::movable_sale::fill(
+        module_sdk_ledger::movable_sale::fill(
             ctx,
             &org,
             doc.date,
@@ -260,7 +274,7 @@ impl DocumentType for AssetReceipt {
         {
             // A draft the posting refuses (no rate of the date yet) has no hryvnias.
             let v = draft_valuation(ctx, doc, cp, contract, Side::Supplier, net + vat);
-            if let Some(v) = engine::unless_refused(v)? {
+            if let Some(v) = module_sdk_ledger::unless_refused(v)? {
                 doc.totals.write(totals.total_uah, v.total_uah);
             }
         }
@@ -269,7 +283,7 @@ impl DocumentType for AssetReceipt {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -286,11 +300,11 @@ impl DocumentType for AssetReceipt {
         let lines = doc.table_draft(ReceiptTables::F.assets).value;
         // A natural person sells the asset, so the buyer is the tax agent (п. 173.3 ПКУ). A
         // nonresident person and a ФОП selling a vehicle get their notices.
-        let purchase = engine::movable_sale::Purchase::of_rows(&lines, |l| match l.asset {
-            Some(asset) => engine::movable_sale::is_vehicle_asset(ctx, asset.id()),
+        let purchase = Purchase::of_rows(&lines, |l| match l.asset {
+            Some(asset) => module_sdk_ledger::movable_sale::is_vehicle_asset(ctx, asset.id()),
             None => Ok(false),
         })?;
-        out.notices(engine::movable_sale::seller_warnings(
+        out.notices(module_sdk_ledger::movable_sale::seller_warnings(
             ctx,
             &doc.org,
             doc.date,
@@ -299,7 +313,7 @@ impl DocumentType for AssetReceipt {
             purchase,
         )?);
         // A line of a supplier who is not a VAT payer bears `NON_PAYER`
-        // (`engine::vat::apply_line_rates`).
+        // (`apply_line_rates` of the platform).
         let with_vat = lines.iter().any(|l| {
             l.vat_rate
                 .is_some_and(|r| r == VatRate::NonPayer || r.is_taxed())
@@ -373,181 +387,7 @@ impl DocumentType for AssetReceipt {
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let org = ctx.org();
-        let h = ReceiptHeader::read(&doc.header)?;
-        let lines = doc.table(ReceiptTables::F.assets)?;
-        // A supplier who is not a VAT payer puts no VAT into the price (п. 198.6 ПКУ; a nonresident
-        // never is one, п. 201.1). Only an organization that is a VAT payer gets a tax credit
-        // (п. 198.1 ПКУ); otherwise the VAT cannot be recovered and is part of the initial cost
-        // (П(С)БО 7 п. 8).
-        let charged = counterparty_is_vat_payer(ctx, Some(h.counterparty), doc.date)?;
-        let credit = charged && ctx.is_vat_payer(&org, doc.date)?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-        let (cp, contract) = (h.counterparty.id(), h.contract.id());
-        let parties = [cp, contract];
-        let accounts = SettlementAccounts::for_org(ctx, &org, doc.date)?;
-        let deal =
-            settlements::deal::deal_of(ctx, cp, &ctx.catalog_item_of(Contract::CODE, &contract)?)?;
-        // 632 for a nonresident supplier (Інструкція № 291, рах. 63)
-        let payable = accounts.supplier_account(deal.foreign_accounts());
-        let mut set = MovementSet::new();
-        // The VAT of each rate is computed on the total cost without VAT at that rate (in the
-        // contract currency; the VAT in hryvnias on the base in hryvnias,
-        // `engine::fx::DocumentValuation::rows`).
-        let vats = line_vats(&rates, &lines, charged);
-        let mut cards = Vec::with_capacity(lines.len());
-        let mut rows = Vec::with_capacity(lines.len());
-        let mut total = Amount::ZERO;
-        for ((i, line), vat) in lines.iter().enumerate().zip(vats) {
-            let card = row_card(ctx, &org, i, line.asset)?;
-            let usage = state::usage(ctx, &org, card.id, ctx.at())?;
-            // An asset in use may receive capital investments of its improvement (П(С)БО 7 п. 14):
-            // they are added to its cost by «Поліпшення (модернізація) необоротних активів».
-            if usage.held_for_sale.is_some() {
-                return Err(row_error(
-                    i,
-                    ReceiptLine::F.asset.name(),
-                    format!("{} утримується для продажу", card.title()),
-                ));
-            }
-            if let (false, Some((on, _))) = (usage.in_use, usage.disposed) {
-                return Err(row_error(
-                    i,
-                    ReceiptLine::F.asset.name(),
-                    format!(
-                        "{} вибув {}; оприбуткуйте новий об'єкт окремою карткою",
-                        card.title(),
-                        kernel::format_date_ua(on)
-                    ),
-                ));
-            }
-            rows.push(RowCur {
-                total: line.amount + vat,
-                vat,
-                rate: Some(line.vat_rate),
-            });
-            cards.push(card);
-            total += line.amount + vat;
-        }
-        // The ПДФО and the military levy of a seller who is a natural person (п. 173.3 ПКУ): Дт 631
-        // (632 for a nonresident) Кт 641 / 642 on the date of the purchase. The debt to the seller is the price less these
-        // taxes (the contract is in hryvnias: the invariants reject a foreign-currency one).
-        let mut withheld = Amount::ZERO;
-        let mut withholding = Vec::new();
-        match engine::movable_sale::withholding(
-            ctx,
-            &org,
-            doc.date,
-            Some(h.counterparty),
-            &doc.header,
-            total,
-        )? {
-            None => {}
-            Some(Err(e)) => {
-                let (field, message) = e.field_message();
-                return Err(Error::field(field, message));
-            }
-            Some(Ok(w)) => {
-                let property = engine::movable_sale::SaleStatement::of_header(&doc.header)?
-                    .map(|s| s.property)
-                    .ok_or_else(|| Error::internal("the statement of the seller is gone"))?;
-                withholding = engine::movable_sale::entries(
-                    ctx,
-                    &w,
-                    payable,
-                    parties,
-                    property,
-                    &doc.number,
-                )?;
-                withheld = w.pdfo + w.military_levy;
-            }
-        }
-        let due = total - withheld;
-        // The debt in hryvnias: the part covered by an advance paid is at the hryvnias of that
-        // advance, the rest at the NBU rate of the date (НП(С)БО 21 п. 5, 6).
-        let balance = settlements::balance(
-            ctx,
-            engine::typed::Ref::new(cp),
-            engine::typed::Ref::new(contract),
-            Side::Supplier,
-        )?;
-        let v = valuation_of(ctx, &deal, balance, due)?;
-        let uah = v.rows(&rates, &rows, charged.then_some(LinesBase::Net))?;
-        let mut total_vat = Amount::ZERO;
-        let mut bases = Vec::with_capacity(rows.len());
-        for ((card, row), u) in cards.iter().zip(&rows).zip(&uah) {
-            let (cost, cost_cur) = if credit {
-                (u.net(), row.net())
-            } else {
-                (u.total, row.total)
-            };
-            set.entry(with_cur(
-                GlEntry::between(
-                    card.class.capital_account.account(),
-                    engine::typed::Account::parse(payable, &ctx.chart()?)?,
-                    cost,
-                )
-                .dr_subs([card.id])
-                .cr_subs(parties)
-                .content(format!("Надходження {}", card.title())),
-                false,
-                v.cur(cost_cur),
-            ));
-            if credit && !u.vat.is_zero() {
-                set.entry(with_cur(
-                    GlEntry::between(
-                        acc::TAX_CREDIT.account(),
-                        engine::typed::Account::parse(payable, &ctx.chart()?)?,
-                        u.vat,
-                    )
-                    .dr_subs(parties)
-                    .cr_subs(parties)
-                    .content(format!("ПДВ (податковий кредит) за {}", card.title())),
-                    false,
-                    v.cur(row.vat),
-                ));
-            }
-            total_vat += u.vat;
-            bases.push(UahLine {
-                net: u.base,
-                rate: row.rate,
-            });
-        }
-        for e in withholding {
-            set.entry(e);
-        }
-        // Offsets an advance paid to the supplier earlier: Dt 631 (632) Ct 371 for min(advance,
-        // amount due) at the hryvnias of the advance.
-        if let Some(e) = settlements::offset_advance_valued(
-            Side::Supplier,
-            &accounts,
-            &deal,
-            v.offset,
-            "Залік авансу, виданого постачальнику",
-        ) {
-            set.entry(e);
-        }
-        set.movement(
-            SettlementMove::new(Side::Supplier, cp, contract)
-                .valued(v.valued())
-                .vat(total_vat)
-                .movement(),
-        );
-        let events = if credit {
-            vat_events_by_rate(&rates, &bases)
-        } else {
-            Vec::new()
-        };
-        for (rate, gross, vat) in events {
-            set.movement(
-                VatEvent::credit("SHIPMENT")
-                    .party(cp, contract)
-                    .amounts(gross, vat)
-                    .rate(&rates, &rate)
-                    .movement(),
-            );
-        }
-        Ok(set)
+        posting::post(ctx, doc)
     }
 }
 
@@ -558,15 +398,15 @@ const NONRESIDENT_INTANGIBLE_VAT: &str = "Постачальник — нере�
 /// The warning of an import of a tangible asset from a nonresident (п. 187.8 ПКУ).
 const NONRESIDENT_IMPORT_VAT: &str = "Постачальник — нерезидент: ПДВ у документі не нараховується, податкової накладної нерезидент не складає. Ввезення обладнання чи іншого матеріального активу оподатковується під час митного оформлення: податкові зобов'язання виникають на дату подання митної декларації для митного оформлення (п. 187.8 ПКУ), база — договірна вартість, але не нижче митної, з митом і акцизним податком (п. 190.1 ПКУ); податковий кредит — на дату сплати податку за митною декларацією (п. 198.2, 201.12 ПКУ). ПДВ і мито відобразіть окремим документом за митною декларацією; ввізне мито входить до первісної вартості активу (НП(С)БО 7 п. 8)";
 
-/// The invariants of «Надходження необоротних активів» (`engine::typed::DocInvariants`): rows of
-/// assets with a positive amount and a contract of the supplier (in hryvnias if the seller is a
-/// natural person).
+/// The invariants of «Надходження необоротних активів» (`module_sdk_ledger::typed::DocInvariants`):
+/// rows of assets with a positive amount and a contract of the supplier (in hryvnias if the seller
+/// is a natural person).
 impl DocInvariants for AssetReceipt {
     type Reading = DocDraft<AssetReceipt>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -582,12 +422,10 @@ impl DocInvariants for AssetReceipt {
         }
         // A natural person selling the asset needs one asset, a complete statement and the РНОКПП
         // (п. 173.2, 173.3 ПКУ).
-        errors.extend(engine::movable_sale::check(
+        errors.extend(module_sdk_ledger::movable_sale::check(
             ctx,
-            &doc.doc.org,
-            doc.doc.date,
+            &doc.doc,
             (h.counterparty, ReceiptHeader::F.counterparty.name()),
-            &doc.doc.header,
             (lines.len(), ASSETS),
         )?);
         if let (Some(cp), Some(contract)) = (h.counterparty, h.contract) {
@@ -595,8 +433,8 @@ impl DocInvariants for AssetReceipt {
             check_contract(ctx, &doc.doc.org, cp, contract, contract_field, errors)?;
             // A natural person sells for hryvnias: their income and the taxes withheld are in
             // hryvnias (п. 173.1, 173.3 ПКУ), as in a purchase of goods.
-            if engine::movable_sale::SaleStatement::of_header(&doc.doc.header)?.is_some()
-                && engine::fx::contract_is_foreign(ctx, &contract.id())?
+            if SaleStatement::of_header(&doc.doc.header)?.is_some()
+                && module_sdk_ledger::fx::contract_is_foreign(ctx, &contract.id())?
             {
                 errors.push(FieldError::new(
                     contract_field,
@@ -613,4 +451,9 @@ impl AssetSource for AssetReceipt {
     fn row_assets(basis: &DocDraft<Self>) -> Vec<Option<Ref<FixedAsset>>> {
         basis.tables.assets.iter().map(|l| l.asset).collect()
     }
+}
+
+/// Registers the print form of the document.
+pub(crate) fn register_print_forms(m: &mut ModuleBuilder<'_>) {
+    m.print_form(print::receipt_note::ReceiptNote);
 }

@@ -1,9 +1,9 @@
 //! The posted waybills of an organization or of one vehicle in moment order: the chain a waybill
 //! looks at, read by the act, the reports, the closing check and the reposting.
 
-use engine::core_catalogs::Vehicle;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -57,7 +57,7 @@ pub fn posted_waybills(
 
 /// Posted waybills of a vehicle in moment order (`except` is the waybill being edited).
 pub fn vehicle_waybills(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     vehicle: Ref<Vehicle>,
     except: Option<AnyDocRef>,
@@ -88,7 +88,7 @@ pub fn in_writeoff_acts(
     from: Date,
 ) -> Result<std::collections::BTreeSet<Id>> {
     use crate::documents::fuel_writeoff_act::{ActLine, FuelWriteoffAct, LINES};
-    use engine::typed::{Kind, TypedRow};
+    use module_sdk_ledger::typed::{Kind, TypedRow};
     let f = DocFilter {
         org: Some(*org),
         types: Some(vec![FuelWriteoffAct::CODE.into()]),
@@ -115,7 +115,7 @@ pub fn in_writeoff_acts(
 /// «Подорожні листи без акта списання ПММ» says nothing.
 pub fn writeoff_acts_since(ctx: &dyn PostingReads, org: &Id) -> Result<Option<Date>> {
     use crate::documents::fuel_writeoff_act::{FuelWriteoffAct, period};
-    use engine::typed::Kind;
+    use module_sdk_ledger::typed::Kind;
     let f = DocFilter {
         org: Some(*org),
         types: Some(vec![FuelWriteoffAct::CODE.into()]),

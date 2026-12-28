@@ -70,10 +70,16 @@ extension _RequisitesStep on _SetupWizardPageState {
               box.maxHeight - _SetupWizardPageState._tablesMinHeight,
             ),
           ),
-          child: SingleChildScrollView(
-            // Room for the floating label of the first row.
-            padding: const EdgeInsets.only(top: DsForm.labelRoom),
-            child: _requisiteFields(code, codeWarning),
+          // The thumb shows that there are more fields below the edge.
+          child: Scrollbar(
+            controller: _requisitesScroll,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: _requisitesScroll,
+              // Room for the floating label of the first row.
+              padding: const EdgeInsets.only(top: DsForm.labelRoom),
+              child: _requisiteFields(code, codeWarning),
+            ),
           ),
         ),
         const SizedBox(height: DsSpace.sm),
@@ -327,7 +333,7 @@ extension _RequisitesStep on _SetupWizardPageState {
           activitiesTable: activityRows(d),
         },
       ),
-      update: (next, {changed}) {
+      update: (next, {changed, shift}) {
         d
           ..setRows('requisites.$bankAccountsTable', [
             for (final r in catalogTableRows(next.data, bankAccountsTable))

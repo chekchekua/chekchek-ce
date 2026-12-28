@@ -1,8 +1,8 @@
 //! HR record seeders: run twice on a database with an organization that has employees, they create
 //! `5x40` / `6x40` once and the 30 codes of П-5 once.
 
-use engine::prelude::*;
 use mod_payroll::hr::model::catalogs::{time_code as time_codes, work_schedule};
+use module_sdk_ledger::prelude::*;
 
 use super::common::{app, employee};
 

@@ -466,13 +466,7 @@ impl Report for GeneralLedger {
         }
         // A month's credit turnover opens the account's journal-order for that month.
         for row in &mut result.rows {
-            let Some(start) = row
-                .cells
-                .get("period")
-                .and_then(Value::as_str)
-                // saturate: a drill date that does not parse counts as not given
-                .and_then(|s| kernel::parse_date(s).ok())
-            else {
+            let Some(start) = super::journal::period_of(row)? else {
                 continue;
             };
             if row.sum_of(&col::CR_TOTAL).is_zero() {

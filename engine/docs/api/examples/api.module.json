@@ -19,6 +19,11 @@
           "summary": "Нарахування, податки, ЄСВ, табель",
           "methods": [
             {
+              "name": "hr.costObjectHours.get",
+              "summary": "Години працівників за об'єктами витрат і напрямами за період, на вимогу — і за табелем",
+              "kind": "QUERY"
+            },
+            {
               "name": "hr.disciplinaryAction.list",
               "summary": "Чинні на дату дисциплінарні стягнення працівника (не зняті, строк дії не минув)",
               "kind": "QUERY"
@@ -26,11 +31,6 @@
             {
               "name": "hr.event.list",
               "summary": "Кадрові події за період: документ, тип, дата дії, працівник, зміст змін",
-              "kind": "QUERY"
-            },
-            {
-              "name": "hr.militaryReconciliation.fill",
-              "summary": "Рядки звіряння військового обліку з розбіжностей у картках осіб на обліку, без запису",
               "kind": "QUERY"
             }
           ],
@@ -98,23 +98,23 @@
             {
               "code": "hr",
               "label": "Кадри",
-              "methods": 15
+              "methods": 17
             },
             {
               "code": "payroll",
-              "label": "Зарплата: розрахунок, виплата, звіти",
+              "label": "Зарплата",
               "methods": 13
             }
           ]
         },
         "x-truncated": {
           "/guides": 1,
-          "/methods": 25,
+          "/methods": 27,
           "/model/catalogTypes": 4,
-          "/model/documentTypes": 31,
+          "/model/documentTypes": 35,
           "/model/processors": 4,
-          "/model/regforms": 4,
-          "/model/registers": 4,
+          "/model/regforms": 5,
+          "/model/registers": 5,
           "/model/reports": 26,
           "/model/settings": 3,
           "/model/catalogTypes/0": 2,

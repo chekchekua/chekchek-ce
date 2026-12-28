@@ -2,16 +2,117 @@
   "method": "choice.links.calculate",
   "examples": [
     {
-      "name": "Той самий рахунок зносу — змін немає",
-      "description": "Сценарій «Картка ОЗ — рахунок зносу видно одразу після вибору рахунку обліку, до запису», крок 6 «Той самий рахунок зносу — змін немає»",
+      "name": "У новому рядку специфікації — одиниця виміру матеріалу",
+      "description": "Сценарій «Планова собівартість: рама й стіл в одному документі — стіл бере раму за 100,00, разом на одиницю 480,00», крок 1 «У новому рядку специфікації — одиниця виміру матеріалу»",
+      "params": [
+        {
+          "name": "form",
+          "value": "catalog:production.bom"
+        },
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "values",
+          "value": {
+            "org": "$org",
+            "product": "$table",
+            "qtyBase": 1,
+            "materials": [
+              {
+                "item": "$bolt",
+                "qty": 4
+              }
+            ]
+          }
+        },
+        {
+          "name": "changed",
+          "value": [
+            "materials[0].item"
+          ]
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "changes": [
+            {
+              "path": "materials[0].unit",
+              "value": "$unit:pcs",
+              "repr": "шт"
+            }
+          ],
+          "notices": []
+        }
+      },
+      "x-source": {
+        "case": "production/planned-cost-fill-semi-of-the-same-form",
+        "step": 1,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Інший спосіб — позначку знято",
+      "description": "Сценарій «Оклад 8 000,00 і власна надбавка за класність 1 000,00: доплати до мінімальної зарплати немає, нараховано 9 000,00», крок 2 «Інший спосіб — позначку знято»",
+      "params": [
+        {
+          "name": "form",
+          "value": "catalog:payroll.accrual_kind"
+        },
+        {
+          "name": "values",
+          "value": {
+            "method": "MANUAL",
+            "minWageCompare": true,
+            "derivedValues": {
+              "minWageCompare": true
+            }
+          }
+        },
+        {
+          "name": "changed",
+          "value": [
+            "method"
+          ]
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "changes": [
+            {
+              "path": "minWageCompare",
+              "value": null
+            },
+            {
+              "path": "derivedValues",
+              "value": null
+            }
+          ],
+          "notices": [],
+          "fieldStates": {
+            "minWageCompare": {}
+          }
+        }
+      },
+      "x-source": {
+        "case": "payroll/salary/own-allowance-counts-towards-minimum-wage",
+        "step": 2,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Рахунок очищено — група лишається, доки не обрано інший",
+      "description": "Сценарій «Картка НМА (127): «Податкова група» пропонує лише групи НМА 1–6; група ОЗ на рахунку 127 — помилка запису з переліком рахунків групи», крок 9 «Рахунок очищено — група лишається, доки не обрано інший»",
       "params": [
         {
           "name": "values",
           "value": {
             "org": "$org",
-            "name": "Принтер",
-            "account": "104",
-            "depreciationAccount": "131"
+            "name": "Стіл",
+            "taxGroup": "4"
           }
         },
         {
@@ -27,6 +128,12 @@
           "value": [
             "account"
           ]
+        },
+        {
+          "name": "previous",
+          "value": {
+            "account": "104"
+          }
         }
       ],
       "result": {
@@ -36,6 +143,11 @@
           "notices": [],
           "fieldStates": {
             "expense": {},
+            "taxGroup": {
+              "options": [
+                "4"
+              ]
+            },
             "taxMethod": {},
             "taxUsefulLife": {},
             "taxResidualValue": {}
@@ -43,125 +155,8 @@
         }
       },
       "x-source": {
-        "case": "assets/card-depreciation-account-before-save",
-        "step": 6,
-        "implicit": false
-      }
-    },
-    {
-      "name": "IBAN очищено — МФО лишається таким, як запише програма (без IBAN його не обчислити)",
-      "description": "Сценарій «Банківський рахунок — МФО банку видно одразу після введення IBAN, до запису», крок 2 «IBAN очищено — МФО лишається таким, як запише програма (без IBAN його не обчислити)»",
-      "params": [
-        {
-          "name": "form",
-          "value": "catalog:bank_account"
-        },
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "values",
-          "value": {
-            "org": "$org",
-            "name": "Поточний рахунок",
-            "iban": "",
-            "bankCode": "322313",
-            "currency": "$currency:UAH"
-          }
-        },
-        {
-          "name": "changed",
-          "value": [
-            "iban"
-          ]
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "changes": [
-            {
-              "path": "derivedValues",
-              "value": {
-                "currency": "$currency:UAH"
-              }
-            }
-          ],
-          "notices": [],
-          "fieldStates": {
-            "currency": {}
-          }
-        }
-      },
-      "x-source": {
-        "case": "cash/bank-account-mfo-before-save",
-        "step": 2,
-        "implicit": false
-      }
-    },
-    {
-      "name": "Фізособу очищено — ПІБ лишається і знову редагується",
-      "description": "Сценарій «Працівник — ПІБ з картки фізичної особи лише для читання, поки її вибрано», крок 2 «Фізособу очищено — ПІБ лишається і знову редагується»",
-      "params": [
-        {
-          "name": "form",
-          "value": "catalog:employee"
-        },
-        {
-          "name": "org",
-          "value": "$org"
-        },
-        {
-          "name": "values",
-          "value": {
-            "org": "$org",
-            "name": "Гончаренко Віталій Петрович",
-            "person": null
-          }
-        },
-        {
-          "name": "changed",
-          "value": [
-            "person"
-          ]
-        },
-        {
-          "name": "previous",
-          "value": {
-            "person": "$vitalii"
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "changes": [
-            {
-              "path": "expense",
-              "value": {
-                "account": "92"
-              }
-            },
-            {
-              "path": "derivedValues",
-              "value": {
-                "expense.account": "92"
-              }
-            }
-          ],
-          "notices": [],
-          "fieldStates": {
-            "expense": {},
-            "name": {
-              "readOnly": false
-            }
-          }
-        }
-      },
-      "x-source": {
-        "case": "hr/employee-name-from-person",
-        "step": 2,
+        "case": "assets/intangible-tax-group-options-follow-account",
+        "step": 9,
         "implicit": false
       }
     }

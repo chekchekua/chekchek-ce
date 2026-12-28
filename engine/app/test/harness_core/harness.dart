@@ -15,6 +15,7 @@ export '../core/ui/actions/entry_menu_button/entry_menu_button_harness.dart';
 export '../core/ui/actions/action_host/action_host_harness.dart'
     show ActionHostHarness;
 export '../core/ui/app_dialog/app_dialog_harness.dart';
+export '../core/ui/assisted_note/assisted_note_harness.dart';
 export '../core/ui/async_view/async_view_harness.dart';
 export '../core/ui/date_picker/date_picker_harness.dart';
 export '../core/ui/dense_table/dense_table_harness.dart';
@@ -56,9 +57,9 @@ export '../features/program_updates/community_links_line/community_links_line_ha
 export '../features/program_updates/consent_page/consent_page_harness.dart';
 export '../features/program_updates/update_notice/update_notice_harness.dart';
 export '../features/sections/processor_page/processor_page_harness.dart';
-export '../features/reports/report_table_harness.dart';
+export '../core/ui/report/report_table/report_table_harness.dart';
 export '../features/reports/report_viewer_page/report_viewer_page_harness.dart';
-export '../features/documents/table_section_grid_harness.dart';
+export '../features/documents/table_section_grid/table_section_grid_harness.dart';
 export 'builds.dart';
 export 'clipping.dart';
 export 'core.dart';

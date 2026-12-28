@@ -11,8 +11,9 @@
 //! so the mark does not affect it. It is kept apart from the record of
 //! `payroll.diia_city_compliance`, whose manual flags (data of Мінцифри) change both taxes.
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DataClass;
 
 /// Information register of the monthly mark of the tax debt.
 pub const TAX_DEBT: &str = "payroll.diia_city_tax_debt";
@@ -23,8 +24,8 @@ pub fn def() -> InfoRegisterDef {
     InfoRegisterDef::new(
         TAX_DEBT,
         "Дія Сіті: податковий борг за місяць",
-        engine::Overlap::Exclusive,
-        engine::typed::DataClass::ClosingInput,
+        module_sdk_ledger::Overlap::Exclusive,
+        DataClass::ClosingInput,
     )
     .org_scoped()
     .value(FieldMeta::boolean(

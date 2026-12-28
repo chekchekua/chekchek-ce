@@ -24,14 +24,15 @@
 
 use std::collections::BTreeMap;
 
-use engine::format;
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use engine::{
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind};
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
-use kernel::Rounding;
 use serde::Serialize;
 
 /// Code of the rule.
@@ -81,9 +82,10 @@ struct Month {
 /// Accrued and withheld amounts over the area, by month and participant.
 fn months(read: &ReadCtx<'_>, org: &Id, area: &Area) -> Result<BTreeMap<(Period, String), Month>> {
     // The taxes and the accounts of their settlements from their cards.
-    let pdfo_tax = engine::core_catalogs::tax_settlement(read, Tax::PDFO.code())?;
-    let levy_tax = engine::core_catalogs::tax_settlement(read, Tax::MILITARY_LEVY.code())?;
-    let on = |account: &str, t: &Option<engine::core_catalogs::TaxSettlement>| {
+    let pdfo_tax = module_sdk_ledger::core_catalogs::tax_settlement(read, Tax::PDFO.code())?;
+    let levy_tax =
+        module_sdk_ledger::core_catalogs::tax_settlement(read, Tax::MILITARY_LEVY.code())?;
+    let on = |account: &str, t: &Option<module_sdk_ledger::core_catalogs::TaxSettlement>| {
         t.as_ref().is_some_and(|t| account.starts_with(t.account()))
     };
     let pdfo = pdfo_tax.as_ref().map(|t| t.id().to_string());
@@ -98,7 +100,10 @@ fn months(read: &ReadCtx<'_>, org: &Id, area: &Area) -> Result<BTreeMap<(Period,
     })? {
         let g = &e.entry;
         let period = Period::of(e.moment.date);
-        if g.cr.starts_with(DIVIDENDS) && g.dr.starts_with(engine::acc::RETAINED_EARNINGS.code()) {
+        if g.cr.starts_with(DIVIDENDS)
+            && g.dr
+                .starts_with(module_sdk_ledger::acc::RETAINED_EARNINGS.code())
+        {
             let Some(cp) = g.cr_sub[0].clone().filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -173,7 +178,7 @@ impl Invariant for DividendsTaxedOnAccrual {
             if !m.accrued.is_positive() {
                 continue;
             }
-            let Some(item) = engine::stored_id(Some(&cp), "вимір «Учасник» регістра")?
+            let Some(item) = module_sdk_ledger::stored_id(Some(&cp), "вимір «Учасник» регістра")?
                 .map(|id| read.catalog_item_opt(&id))
                 .transpose()?
                 .flatten()

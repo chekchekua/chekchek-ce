@@ -5,19 +5,22 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::accounting::people::position::PositionData;
-use engine::kinds;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocFields, FieldSet, Ref, TypedRow};
-use kernel::OnDate;
-use print::{data, format};
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::people::position::PositionData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::{AnyDocRef, DocFields, FieldSet, Ref, TypedRow};
 use serde::Serialize;
 
+use crate::domain::text::OrBlank;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::{Terms, Timeline};
 use crate::payroll::calc::{ACCRUAL_DOC, AccrualRow, T_TAXES, doc_period};
 use crate::payroll::documents::deduction_order::DeductionOrderHeader;
-use crate::payroll::documents::interim::INTERIM_TYPES;
+use crate::payroll::documents::interim::{ADVANCE_DOC, INTERIM_TYPES};
+use crate::payroll::domain::rules::split_by_weights;
 use crate::payroll::model::catalogs::accrual_kind::{BonusPeriod, Kinds, Method};
 
 /// Shared Typst blocks of the module (`#import "/payroll.typ": *`).
@@ -74,7 +77,7 @@ pub struct OrgBlock {
     pub name: String,
     pub short: String,
     pub code: String,
-    pub code_label: engine::print::PartyCode,
+    pub code_label: module_sdk_ledger::print::PartyCode,
     /// The caption of the code in a text: «код за ЄДРПОУ» for a legal entity, «РНОКПП» for a ФОП
     /// ([`Party::code_caption`]).
     pub code_caption: String,
@@ -109,9 +112,8 @@ impl OrgBlock {
 
 /// The JSON of a block whose `Serialize` cannot fail (plain structs of strings); `null` if it does
 /// fail.
-fn json_of(value: &impl Serialize) -> Value {
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
+pub(crate) fn json_of(value: &impl Serialize) -> Value {
+    // saturate: a structure of texts always serializes
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
@@ -145,6 +147,18 @@ pub fn hryvnias(a: Amount) -> String {
     format!("{} грн", format::amount(a))
 }
 
+/// The salary of an order: zero means that the pay is by piece rates (КЗпП ст. 97), and the tariff
+/// of an hourly employee is for an hour, not for a month.
+pub fn salary_text(a: Amount, hourly: bool) -> String {
+    if a.is_zero() {
+        "без окладу, оплата праці відрядна".to_string()
+    } else if hourly {
+        format!("{} за годину", hryvnias(a))
+    } else {
+        hryvnias(a)
+    }
+}
+
 /// Name and classifier code (Класифікатор професій ДК 003) of a position.
 pub fn position_text(ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<(String, String)> {
     let Some(id) = id else {
@@ -152,12 +166,7 @@ pub fn position_text(ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<(String, Strin
     };
     match ctx.catalog_item_opt(&id)? {
         Some(item) => {
-            let code = item
-                .data
-                .read(PositionData::F.classifier_code)?
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default();
+            let code = item.data.read_or_default(PositionData::F.classifier_code)?;
             Ok((item.name, code))
         }
         None => Ok((String::new(), String::new())),
@@ -172,6 +181,18 @@ pub fn terms_on(tl: &Timeline, emp: &Employee, d: NaiveDate) -> Terms {
         .or_else(|| tl.last_terms(d).map(OnDate::into_value))
         .cloned()
         .unwrap_or_else(|| Terms::of_card(emp))
+}
+
+/// The structural division of the terms, else of the card, by name; empty when there is none.
+pub fn division_name(ctx: &ReadCtx<'_>, emp: &Employee, terms: &Terms) -> Result<String> {
+    let Some(division) = terms.division.or(emp.division) else {
+        return Ok(String::new());
+    };
+    Ok(match ctx.catalog_item_opt(&division)? {
+        Some(card) => card.name,
+        // The card is gone: the cell is blank, as for an employee without a division.
+        None => String::new(),
+    })
 }
 
 /// An employee's details on a form: full name, personnel (табельний) number, РНОКПП, position with
@@ -220,18 +241,18 @@ pub fn rate_text(rate: Decimal) -> String {
 }
 
 /// The organization's head who signs HR orders: the name, with «Директор» or, for an individual
-/// entrepreneur, «Фізична особа — підприємець» (`print::data::head_position`).
+/// entrepreneur, «Фізична особа — підприємець» (`module_sdk_ledger::print::data::head_position`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadSigner {
     pub position: String,
-    pub name: engine::kernel::SignatoryName,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
 }
 
 impl HeadSigner {
     /// The head of `org`.
     pub fn of(org: &Party) -> Self {
         HeadSigner {
-            position: print::data::head_position(org).to_string(),
+            position: data::head_position(org).to_string(),
             name: org.director_name.clone(),
         }
     }
@@ -254,8 +275,10 @@ pub fn head_signature(org: &Party) -> Value {
 /// [`WageFund`]: crate::payroll::model::catalogs::accrual_kind::WageFund
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Category {
-    /// «Оплата за окладом»: salary for the time worked and its corrections (top-up to the minimum
-    /// wage, indexation, recalculation, the offset of the first-half salary).
+    /// «Оплата за окладом»: the salary for the time worked and its recalculation (Інструкція зі
+    /// статистики заробітної плати № 5 п. 2.1.1). The indexation and the top-up to the minimum
+    /// wage are supplements to it (п. 2.2.1, 2.2.7), so they are in [`Category::Other`]. The offset
+    /// of the first-half salary is taken back from the columns of that salary ([`gather`]).
     Basic,
     /// «Премії»: every kind with a bonus period.
     Bonus,
@@ -281,20 +304,19 @@ impl Category {
             return Category::Bonus;
         }
         match method {
-            Method::Salary
-            | Method::AdvanceOffset
-            | Method::Retro
-            | Method::Topup
-            | Method::Indexation => Category::Basic,
+            Method::Salary | Method::AdvanceOffset | Method::Retro => Category::Basic,
             Method::Vacation | Method::Compensation => Category::Vacation,
             Method::SickEmployer | Method::SickPfu => Category::Sick,
-            Method::Maternity
+            Method::Topup
+            | Method::Indexation
+            | Method::Maternity
             | Method::Gph
             | Method::Overtime
             | Method::Night
             | Method::Evening
             | Method::Weekend
             | Method::Allowance
+            | Method::PieceWork
             | Method::AverageOther
             | Method::Severance
             | Method::Idle
@@ -342,7 +364,7 @@ pub struct EmployeeSums {
     pub worked_days: i64,
     pub pdfo: Amount,
     pub military_levy: Amount,
-    pub psp: Amount,
+    pub psp: MonthPsp<(Id, usize)>,
     pub esv: Amount,
     /// Net amount of the separate accrual documents (first-half salary, vacation pay, compensation
     /// of unused vacation), which are paid by their own deadlines.
@@ -365,8 +387,7 @@ pub struct EmployeeSums {
 
 impl EmployeeSums {
     pub fn get(&self, c: Category) -> Amount {
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
+        // saturate: a category without accruals has no sum
         self.by_category.get(&c).copied().unwrap_or(Amount::ZERO)
     }
 
@@ -402,14 +423,14 @@ pub fn deduction_title(ctx: &ReadCtx<'_>, kind: &str, order: &Id) -> Result<Stri
         .iter()
         .find(|(c, _)| *c == kind)
         .map(|(_, n)| n.to_string())
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
+        // saturate: the name of a deduction whose kind has none
         .unwrap_or_else(|| "Утримання".to_string());
     let Some(d) = ctx.document_opt(order)? else {
         return Ok(title);
     };
     let h = &d.header;
     let f = DeductionOrderHeader::F;
+
     // A blank field prints as empty text.
     let mut basis = h.read_or_default(f.basis)?.trim().to_string();
     let number = h.read_or_default(f.basis_number)?.trim().to_string();
@@ -423,7 +444,10 @@ pub fn deduction_title(ctx: &ReadCtx<'_>, kind: &str, order: &Id) -> Result<Stri
         if !basis.is_empty() {
             basis.push(' ');
         }
-        basis.push_str(&format!("від {}", kernel::format_date_ua(date)));
+        basis.push_str(&format!(
+            "від {}",
+            module_sdk_ledger::kernel::format_date_ua(date)
+        ));
     }
     let issued = h.read_or_default(f.issued_by)?.trim().to_string();
     if !issued.is_empty() {
@@ -439,7 +463,7 @@ pub fn deduction_title(ctx: &ReadCtx<'_>, kind: &str, order: &Id) -> Result<Stri
     title.push_str(&format!(
         " ({} від {})",
         d.number,
-        kernel::format_date_ua(d.date)
+        module_sdk_ledger::kernel::format_date_ua(d.date)
     ));
     Ok(title)
 }
@@ -449,12 +473,77 @@ pub fn month_of(doc: &Document) -> Result<Period> {
     Ok(doc_period(doc)?.unwrap_or_else(|| Period::of(doc.date)))
 }
 
+/// The social tax benefit of a month from the tax rows of its documents. The row of the monthly
+/// payroll holds the whole benefit of the month, the part a dismissal has applied included, so the
+/// rows of the separate documents count only while there is no payroll row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonthPsp<R> {
+    pub amount: Amount,
+    /// The rows that make the amount.
+    pub rows: Vec<R>,
+    of_payroll: bool,
+}
+
+impl<R> Default for MonthPsp<R> {
+    fn default() -> Self {
+        MonthPsp {
+            amount: Amount::ZERO,
+            rows: Vec::new(),
+            of_payroll: false,
+        }
+    }
+}
+
+impl<R> MonthPsp<R> {
+    /// Adds a tax row of the monthly payroll (`monthly`) or of a separate document.
+    pub fn add(&mut self, monthly: bool, amount: Amount, row: R) {
+        if monthly && !self.of_payroll {
+            *self = MonthPsp {
+                of_payroll: true,
+                ..Default::default()
+            };
+        }
+        if monthly == self.of_payroll {
+            self.amount += amount;
+            self.rows.push(row);
+        }
+    }
+}
+
+/// The first-half salary by column, and what the monthly payroll takes back of it.
+#[derive(Default)]
+struct FirstHalf {
+    accrued: BTreeMap<Category, Amount>,
+    offset: Amount,
+}
+
+impl FirstHalf {
+    /// Moves the offset from the column of its kind to the columns of the salary it takes back:
+    /// the piecework of the first half is not a part of «Оплата за окладом».
+    fn spread(&self, by_category: &mut BTreeMap<Category, Amount>) {
+        let columns: Vec<Category> = self.accrued.keys().copied().collect();
+        let weights: Vec<Amount> = self.accrued.values().copied().collect();
+        if weights.iter().all(|w| !w.is_positive()) {
+            return;
+        }
+        *by_category.entry(Category::Basic).or_default() -= self.offset;
+        for (c, part) in columns
+            .into_iter()
+            .zip(split_by_weights(-self.offset, &weights))
+        {
+            *by_category.entry(c).or_default() -= part;
+        }
+    }
+}
+
 /// Accruals and withholdings by employee of the documents (monthly payrolls and separate
 /// accrual documents).
 pub fn gather(kinds: &Kinds, docs: &[Document]) -> Result<BTreeMap<Id, EmployeeSums>> {
     let mut out: BTreeMap<Id, EmployeeSums> = BTreeMap::new();
+    let mut halves: BTreeMap<(Id, Period), FirstHalf> = BTreeMap::new();
     for doc in docs {
         let month = month_of(doc)?;
+        let first_half = doc.doc_type == ADVANCE_DOC;
         for (i, row) in doc
             .rows(crate::payroll::calc::T_ACCRUALS)
             .iter()
@@ -467,18 +556,20 @@ pub fn gather(kinds: &Kinds, docs: &[Document]) -> Result<BTreeMap<Id, EmployeeS
             let c = category(kinds, &r.kind);
             *e.by_category.entry(c).or_insert(Amount::ZERO) += r.amount;
             match kinds.get(&r.kind).map(|k| k.method) {
-                Some(Method::Salary) => e.worked_days += r.days,
-                Some(Method::AdvanceOffset) => e.worked_days -= r.days,
+                Some(Method::Salary | Method::PieceWork) => e.worked_days += r.days,
+                Some(Method::AdvanceOffset) => {
+                    e.worked_days -= r.days;
+                    halves.entry((r.employee, r.action)).or_default().offset += r.amount;
+                }
                 _ => {}
+            }
+            if first_half {
+                let half = halves.entry((r.employee, r.action)).or_default();
+                *half.accrued.entry(c).or_default() += r.amount;
             }
             e.lines.push(Line {
                 kind: r.kind,
-                kind_name: kinds
-                    .get(&r.kind)
-                    .map(|k| k.name.clone())
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    .unwrap_or_default(),
+                kind_name: kinds.get(&r.kind).map(|k| k.name.clone()).or_blank(),
                 category: c,
                 action: r.action,
                 from: r.from,
@@ -500,13 +591,7 @@ pub fn gather(kinds: &Kinds, docs: &[Document]) -> Result<BTreeMap<Id, EmployeeS
             if l.withheld.is_zero() {
                 continue;
             }
-            let label = crate::payroll::documents::deduction_order::DEDUCTION_KINDS
-                .iter()
-                .find(|(c, _)| *c == l.kind)
-                .map(|(_, n)| n.to_string())
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_else(|| "Утримання".to_string());
+            let label = l.kind.label().to_string();
             let e = out.entry(l.employee).or_default();
             e.deductions.push((label, l.withheld));
             e.deduction_rows.push((doc.id, i));
@@ -521,7 +606,7 @@ pub fn gather(kinds: &Kinds, docs: &[Document]) -> Result<BTreeMap<Id, EmployeeS
             e.tax_rows.push((doc.id, i));
             e.pdfo += t.pdfo;
             e.military_levy += t.military_levy;
-            e.psp += t.psp;
+            e.psp.add(monthly, t.psp, (doc.id, i));
             e.esv += t.esv;
             if monthly {
                 e.month_to_pay += t.to_pay;
@@ -530,6 +615,12 @@ pub fn gather(kinds: &Kinds, docs: &[Document]) -> Result<BTreeMap<Id, EmployeeS
             }
         }
     }
+    for ((employee, _), half) in halves.iter().filter(|(_, h)| h.offset.is_negative()) {
+        if let Some(e) = out.get_mut(employee) {
+            half.spread(&mut e.by_category);
+        }
+    }
+
     Ok(out)
 }
 
@@ -611,7 +702,7 @@ pub fn employees_by_name(
     let mut list = ids
         .map(|id| Employee::load(ctx, &id))
         .collect::<Result<Vec<_>>>()?;
-    list.sort_by_cached_key(|a| (engine::catalog::uk_sort_key(&a.name), a.id));
+    list.sort_by_cached_key(|a| (module_sdk_ledger::catalog::uk_sort_key(&a.name), a.id));
     Ok(list)
 }
 
@@ -633,12 +724,8 @@ pub(crate) fn employee_of(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Employee>
 /// Signatures under a calculation of the accounting department.
 pub(crate) fn accountant_signatures(org: &Party) -> Value {
     json!([
-        data::signature(
-            "Розрахунок склав",
-            "Бухгалтер",
-            &engine::kernel::SignatoryName::BLANK
-        ),
-        data::signature("Перевірив", "Головний бухгалтер", &org.accountant_name),
+        data::signature("Розрахунок склав", "Бухгалтер", &SignatoryName::BLANK),
+        data::accountant_signature("Перевірив", org),
     ])
 }
 
@@ -656,20 +743,20 @@ mod tests {
     #[test]
     fn an_entrepreneur_signs_hr_orders_without_the_position_of_a_director() {
         let org = |signatory: &str| Party {
-            kind: engine::print::PartyKind::Organization,
+            kind: module_sdk_ledger::print::PartyKind::Organization,
             person: Some(if signatory.starts_with("ФОП") {
-                engine::print::PartyPerson::Entrepreneur
+                module_sdk_ledger::print::PartyPerson::Entrepreneur
             } else {
-                engine::print::PartyPerson::Legal
+                module_sdk_ledger::print::PartyPerson::Legal
             }),
             director: "Тестова Олена Іванівна".into(),
-            director_name: engine::kernel::SignatoryName::of("Олена ТЕСТОВА"),
+            director_name: module_sdk_ledger::kernel::SignatoryName::of("Олена ТЕСТОВА"),
             signatory: signatory.into(),
             ..Default::default()
         };
         let signer = |position: &str| HeadSigner {
             position: position.into(),
-            name: engine::kernel::SignatoryName::of("Олена ТЕСТОВА"),
+            name: module_sdk_ledger::kernel::SignatoryName::of("Олена ТЕСТОВА"),
         };
         assert_eq!(
             HeadSigner::of(&org("ФОП Олена ТЕСТОВА")),
@@ -699,21 +786,23 @@ mod tests {
                 .unwrap()
         };
         let own = |m: Method| Category::of(m, None, false);
+
         // The pairs: a standard and an own indexation; a quarterly and an own quarterly bonus.
-        assert_eq!(seed(c::INDEXATION), Category::Basic);
-        assert_eq!(own(Method::Indexation), Category::Basic);
+        assert_eq!(seed(c::INDEXATION), Category::Other);
+        assert_eq!(own(Method::Indexation), Category::Other);
         assert_eq!(seed(c::BONUS_QUARTER), Category::Bonus);
         assert_eq!(
             Category::of(Method::Manual, Some(BonusPeriod::Quarter), false),
             Category::Bonus
         );
+
         // Covers every standard kind.
         let expected = [
             (c::SALARY, Category::Basic),
             (c::ADVANCE_OFFSET, Category::Basic),
-            (c::MIN_WAGE_TOPUP, Category::Basic),
+            (c::MIN_WAGE_TOPUP, Category::Other),
             (c::RECALC, Category::Basic),
-            (c::INDEXATION, Category::Basic),
+            (c::INDEXATION, Category::Other),
             (c::BONUS, Category::Bonus),
             (c::BONUS_QUARTER, Category::Bonus),
             (c::BONUS_YEAR, Category::Bonus),
@@ -725,6 +814,7 @@ mod tests {
             (c::MATERNITY, Category::Other),
             (c::GPH_FEE, Category::Other),
             (c::GIG_FEE, Category::Other),
+            (c::ROYALTY, Category::Other),
             (c::OVERTIME, Category::Other),
             (c::NIGHT, Category::Other),
             (c::WEEKEND, Category::Other),
@@ -737,9 +827,10 @@ mod tests {
         for (code, column) in expected {
             assert_eq!(seed(code), column, "{code}");
         }
+
         // An own kind of every method prints like the standard one.
         assert_eq!(own(Method::Salary), Category::Basic);
-        assert_eq!(own(Method::Topup), Category::Basic);
+        assert_eq!(own(Method::Topup), Category::Other);
         assert_eq!(own(Method::Vacation), Category::Vacation);
         assert_eq!(own(Method::SickPfu), Category::Sick);
         assert_eq!(own(Method::Maternity), seed(c::MATERNITY));

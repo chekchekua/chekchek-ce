@@ -12,7 +12,7 @@ import 'package:oblik/bootstrap.dart';
 import 'package:oblik/core/modules/active_modules.dart';
 import 'package:oblik/core/storage/key_value_store.dart';
 import 'package:oblik/core/providers.dart';
-import 'package:oblik/modules.dart';
+import 'package:oblik_community/modules.dart';
 import 'package:oblik/shell/router.dart';
 import 'package:oblik/core/ui/input_mode/input_mode.dart';
 
@@ -143,7 +143,7 @@ Future<LiveApp> pumpLiveApp(
   InputModeScope.fingersSwitchMode = false;
   Intl.defaultLocale = 'uk_UA';
   await initializeDateFormatting('uk_UA');
-  // The client modules of `lib/modules.dart`, as in main.dart.
+  // The client modules of `edition/client/lib/modules.dart`, as in main.dart.
   final router = createRouter(
     initialLocation: location,
     modules: ActiveModules(clientModules),

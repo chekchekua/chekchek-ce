@@ -1,7 +1,9 @@
 //! The core steps of `org.create` (order): 10 organization, 15 Дія Сіті, 20 policy, 30 bank
-//! accounts and cash desk, 40 warehouse, 50 sub-accounts, 70 opening document, then the turnovers
+//! accounts and cash desk, 40 warehouse, 50 sub-accounts, 65 main warehouse, 70 opening document, then the turnovers
 //! before the start and the tax status, 90 period lock, 95 preferences; 60 balances is
 //! [`super::balances`].
+
+use std::collections::BTreeSet;
 
 use chrono::Datelike;
 use kernel::Id;
@@ -11,6 +13,8 @@ use super::draft::{blank_balance, diia_city_of, diia_city_special_from};
 use super::{obj, register_gl_mismatches, remap, rows};
 use crate::accounting::cash::BankAccountData;
 use crate::accounting::catalogs::OrganizationData;
+use crate::accounting::docs::StockLine;
+use crate::accounting::docs::pre_start_turnovers::{result_mismatch, unnatural_sides};
 use crate::accounting::policy::PolicyWriteExt;
 use crate::accounting::tax_profile::diia_city::DiiaCityWriteExt;
 use crate::accounts::Account;
@@ -24,7 +28,7 @@ use crate::info::AccountingPolicy;
 use crate::meta::FieldCheck;
 use crate::notice::{EngineRecordNotice, Notice};
 use crate::platform::setup::{DraftPlace, SetupDraft, SetupState, SetupStep, opening_error};
-use crate::typed::TypedRow;
+use crate::typed::{Ref, TypedRow};
 
 use super::labels;
 
@@ -165,10 +169,12 @@ impl SetupStep for DiiaCityStep {
             // Uses the transition date the wizard asks for («Особливі умови з»), else the first day
             // of the quarter after the entry.
             let special_from = diia_city_special_from(&draft.raw)
-                // saturate: a wizard value that does not parse counts as none (the step asks for it
-                // again)
-                .ok()
-                .flatten()
+                .map_err(|()| {
+                    Error::field(
+                        "draft.diiaCity.specialFrom",
+                        "Дата переходу на особливі умови — у форматі РРРР-ММ-ДД",
+                    )
+                })?
                 .unwrap_or_else(|| crate::diia_city::after_quarter_of(from));
             ctx.set_diia_city_status(&org, special_from, &status)
                 .map_err(|e| remap(e, "draft.diiaCity"))?;
@@ -333,7 +339,10 @@ impl SetupStep for PolicyStep {
             }
         };
         let profile = super::defaults::DraftProfile::of_setup(ctx.app(), draft)?;
-        for o in ctx.app().policy_options().filter(|o| o.setup) {
+        for o in ctx.app().policy_options() {
+            if !o.setup && o.value_of_new.is_none() {
+                continue;
+            }
             let Some(value) = o.default_for(&profile) else {
                 continue;
             };
@@ -371,7 +380,6 @@ impl SetupStep for MoneyStep {
         draft: &SetupDraft,
         state: &mut SetupState,
     ) -> Result<()> {
-        let org = state.org()?;
         let banks = rows(draft.part("bankAccounts"));
         let cash_rows = rows(draft.part("balances").and_then(|b| b.get("cash")));
         let has_bank_type = ctx.app().catalog_meta("bank_account").is_some();
@@ -393,74 +401,7 @@ impl SetupStep for MoneyStep {
         };
         let repeated = |iban: &str| banks.iter().filter(|&b| iban_of(b) == iban).count() > 1;
         for (i, b) in banks.iter().enumerate() {
-            // saturate: a wizard value that is not an object has no fields (the check of the step
-            // reports it)
-            let b = b.as_object().cloned().unwrap_or_default();
-            let iban = kernel::requisites::normalize_iban(&b.text_at(BankAccountData::F.iban)?);
-            let kind = match b.text_at(BankAccountData::F.kind)?.as_str() {
-                "" => "CURRENT".to_string(),
-                k => k.to_string(),
-            };
-            let mut data: Row = b.clone();
-            data.remove("name");
-            data.insert("org".into(), json!(org));
-            data.insert("iban".into(), json!(iban));
-            data.insert("kind".into(), json!(kind));
-            if let Some(code) = b.opt_text_at(BankAccountData::F.currency)?
-                && Id::parse(&code).is_err()
-            {
-                let cur = ctx
-                    .require_catalog_by_code("currency", &code)
-                    .map_err(|_| {
-                        Error::field(
-                            format!("draft.bankAccounts[{i}].currency"),
-                            format!("Невідома валюта «{code}»"),
-                        )
-                    })?;
-                data.insert("currency".into(), json!(cur.id));
-            }
-            let name = match b.text_of("name", crate::meta::NAME_LABEL)?.trim() {
-                "" if kind == "VAT" => {
-                    "Рахунок у системі електронного адміністрування ПДВ".to_string()
-                }
-                "" if repeated(&iban) => {
-                    let code = match data.get("currency").and_then(Value::as_str) {
-                        Some(id) => match Id::parse(id) {
-                            Ok(id) => {
-                                ctx.read()
-                                    .catalog_item_of(crate::accounting::catalogs::CURRENCY, &id)?
-                                    .code
-                            }
-                            // A code the step did not turn into an id is the code itself.
-                            Err(_) => id.to_string(),
-                        },
-                        None => crate::info::UAH.to_string(),
-                    };
-                    format!("Поточний рахунок {iban} ({code})")
-                }
-                "" => format!("Поточний рахунок {iban}"),
-                n => n.to_string(),
-            };
-            let item = ctx
-                .save_catalog_item(
-                    "bank_account",
-                    CatalogItemInput {
-                        name: Some(name),
-                        data: Some(data),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| remap(e, &format!("draft.bankAccounts[{i}]")))?;
-            let currency = match item.data.get_id("currency")? {
-                Some(id) => ctx.read().catalog_item_of("currency", &id)?.code,
-                None => crate::info::UAH.to_string(),
-            };
-            state
-                .refs
-                .insert(format!("bank:{iban}:{currency}"), item.id);
-            state.refs.entry(format!("bank:{iban}")).or_insert(item.id);
-            state.refs.insert(format!("bank#{i}"), item.id);
-            state.record("catalog", "bank_account", item.id, &item.name);
+            save_bank_account(ctx, state, i, b, &repeated)?;
         }
         let wants_cash = cash_rows.iter().any(|r| {
             r.as_object().is_some_and(|r| !blank_balance("cash", r))
@@ -468,29 +409,7 @@ impl SetupStep for MoneyStep {
                 && r.get("cashDesk").is_none_or(Value::is_null)
         });
         if has_cash_type {
-            // «Основна каса» is always created.
-            // saturate: a wizard without the «cashDesk» part has none of its fields (the step asks
-            // for them)
-            let src = obj(draft.part("cashDesk")).cloned().unwrap_or_default();
-            let name = match src.text_of("name", crate::meta::NAME_LABEL)?.trim() {
-                "" => "Основна каса".to_string(),
-                n => n.to_string(),
-            };
-            let mut data = src.clone();
-            data.remove("name");
-            data.insert("org".into(), json!(org));
-            let item = ctx
-                .save_catalog_item(
-                    "cash_desk",
-                    CatalogItemInput {
-                        name: Some(name),
-                        data: Some(data),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| remap(e, "draft.cashDesk"))?;
-            state.refs.insert("cashDesk".into(), item.id);
-            state.record("catalog", "cash_desk", item.id, &item.name);
+            save_main_cash_desk(ctx, draft, state)?;
         } else if wants_cash {
             return Err(Error::field(
                 "draft.balances.cash",
@@ -499,6 +418,115 @@ impl SetupStep for MoneyStep {
         }
         Ok(())
     }
+}
+
+/// Creates the bank account of row `i`. `repeated` tells an IBAN with several currencies (a
+/// multicurrency account).
+fn save_bank_account(
+    ctx: &mut WriteCtx<'_>,
+    state: &mut SetupState,
+    i: usize,
+    row: &Value,
+    repeated: &dyn Fn(&str) -> bool,
+) -> Result<()> {
+    // saturate: a wizard value that is not an object has no fields (the check of the step
+    // reports it)
+    let b = row.as_object().cloned().unwrap_or_default();
+    let iban = kernel::requisites::normalize_iban(&b.text_at(BankAccountData::F.iban)?);
+    let kind = match b.text_at(BankAccountData::F.kind)?.as_str() {
+        "" => "CURRENT".to_string(),
+        k => k.to_string(),
+    };
+    let mut data: Row = b.clone();
+    data.remove("name");
+    data.insert("org".into(), json!(state.org()?));
+    data.insert("iban".into(), json!(iban));
+    data.insert("kind".into(), json!(kind));
+    if let Some(code) = b.opt_text_at(BankAccountData::F.currency)?
+        && Id::parse(&code).is_err()
+    {
+        let cur = ctx
+            .require_catalog_by_code("currency", &code)
+            .map_err(|_| {
+                Error::field(
+                    format!("draft.bankAccounts[{i}].currency"),
+                    format!("Невідома валюта «{code}»"),
+                )
+            })?;
+        data.insert("currency".into(), json!(cur.id));
+    }
+    let name = match b.text_of("name", crate::meta::NAME_LABEL)?.trim() {
+        "" if kind == "VAT" => "Рахунок у системі електронного адміністрування ПДВ".to_string(),
+        "" if repeated(&iban) => {
+            let code = match data.get("currency").and_then(Value::as_str) {
+                Some(id) => match Id::parse(id) {
+                    Ok(id) => {
+                        ctx.read()
+                            .catalog_item_of(crate::accounting::catalogs::CURRENCY, &id)?
+                            .code
+                    }
+                    // A code the step did not turn into an id is the code itself.
+                    Err(_) => id.to_string(),
+                },
+                None => crate::info::UAH.to_string(),
+            };
+            format!("Поточний рахунок {iban} ({code})")
+        }
+        "" => format!("Поточний рахунок {iban}"),
+        n => n.to_string(),
+    };
+    let item = ctx
+        .save_catalog_item(
+            "bank_account",
+            CatalogItemInput {
+                name: Some(name),
+                data: Some(data),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| remap(e, &format!("draft.bankAccounts[{i}]")))?;
+    let currency = match item.data.get_id("currency")? {
+        Some(id) => ctx.read().catalog_item_of("currency", &id)?.code,
+        None => crate::info::UAH.to_string(),
+    };
+    state
+        .refs
+        .insert(format!("bank:{iban}:{currency}"), item.id);
+    state.refs.entry(format!("bank:{iban}")).or_insert(item.id);
+    state.refs.insert(format!("bank#{i}"), item.id);
+    state.record("catalog", "bank_account", item.id, &item.name);
+    Ok(())
+}
+
+/// Creates «Основна каса»: every organization has it.
+fn save_main_cash_desk(
+    ctx: &mut WriteCtx<'_>,
+    draft: &SetupDraft,
+    state: &mut SetupState,
+) -> Result<()> {
+    // saturate: a wizard without the «cashDesk» part has none of its fields (the step asks
+    // for them)
+    let src = obj(draft.part("cashDesk")).cloned().unwrap_or_default();
+    let name = match src.text_of("name", crate::meta::NAME_LABEL)?.trim() {
+        "" => "Основна каса".to_string(),
+        n => n.to_string(),
+    };
+    let mut data = src.clone();
+    data.remove("name");
+    data.insert("org".into(), json!(state.org()?));
+    let item = ctx
+        .save_catalog_item(
+            "cash_desk",
+            CatalogItemInput {
+                name: Some(name),
+                data: Some(data),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| remap(e, "draft.cashDesk"))?;
+    state.refs.insert("cashDesk".into(), item.id);
+    state.record("catalog", "cash_desk", item.id, &item.name);
+    Ok(())
 }
 
 /// Step 40: the main warehouse, when the organization keeps inventory.
@@ -518,16 +546,21 @@ impl SetupStep for WarehouseStep {
         state: &mut SetupState,
     ) -> Result<()> {
         let stock = rows(draft.part("balances").and_then(|b| b.get("stock")));
-        let needs_default = stock
+        let entered: Vec<&Value> = stock
             .iter()
             .filter(|r| r.as_object().is_some_and(|r| !blank_balance("stock", r)))
-            .any(|r| r.get("warehouse").is_none_or(Value::is_null));
-        if !(draft.flag(OrganizationData::F.has_inventory, !draft.is_fop())? || needs_default) {
-            return Ok(());
-        }
+            .collect();
+        let needs_default = (entered.iter()).any(|r| r.get("warehouse").is_none_or(Value::is_null));
         // saturate: a wizard without the «warehouse» part has none of its fields (the step asks for
         // them)
         let src = obj(draft.part("warehouse")).cloned().unwrap_or_default();
+        // The balances name their own warehouses: a second one, never asked for, would only stand
+        // beside them in the list of every document.
+        let named = !entered.is_empty() && !needs_default && src.is_empty();
+        let keeps_stock = draft.flag(OrganizationData::F.has_inventory, !draft.is_fop())?;
+        if named || !(keeps_stock || needs_default) {
+            return Ok(());
+        }
         let name = match src.text_of("name", crate::meta::NAME_LABEL)?.trim() {
             "" => "Основний склад".to_string(),
             n => n.to_string(),
@@ -546,6 +579,51 @@ impl SetupStep for WarehouseStep {
             .map_err(|e| remap(e, "draft.warehouse"))?;
         state.refs.insert("warehouse".into(), item.id);
         state.record("catalog", "warehouse", item.id, &item.name);
+        Ok(())
+    }
+}
+
+/// Step 65: the warehouse of the opening stock becomes the one the new documents take, so a second
+/// warehouse, added later, does not leave them without any. Stock in several warehouses names none.
+pub(super) struct MainWarehouseStep;
+
+impl SetupStep for MainWarehouseStep {
+    fn code(&self) -> &str {
+        "main_warehouse"
+    }
+    fn order(&self) -> u32 {
+        65
+    }
+    fn run(
+        &self,
+        ctx: &mut WriteCtx<'_>,
+        _draft: &SetupDraft,
+        state: &mut SetupState,
+    ) -> Result<()> {
+        let mut of_stock: BTreeSet<Id> = BTreeSet::new();
+        for row in &state.opening.stock {
+            of_stock.extend(row.row.read(StockLine::F.warehouse)?.map(|w| w.id()));
+        }
+        let main = match of_stock.first() {
+            None => state.refs.get("warehouse").copied(),
+            Some(only) => (of_stock.len() == 1).then_some(*only),
+        };
+        let Some(main) = main else {
+            return Ok(());
+        };
+
+        let org = state.org()?;
+        let mut data = ctx.catalog_item(&org)?.data;
+        data.write(OrganizationData::F.receipt_warehouse, Ref::new(main));
+        data.write(OrganizationData::F.sales_warehouse, Ref::new(main));
+        ctx.save_catalog_item(
+            "organization",
+            CatalogItemInput {
+                id: Some(org),
+                data: Some(data),
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 }
@@ -671,8 +749,7 @@ impl SetupStep for OpeningStep {
             total(doc.totals.read(totals.dr)?)?,
             total(doc.totals.read(totals.cr)?)?,
         );
-        let closed = close_rule.filter(|_| !(dr - cr).is_zero());
-        if let Some(close) = &closed {
+        if let Some(close) = close_rule.filter(|_| !(dr - cr).is_zero()) {
             let diff = dr - cr;
             let line = AccountLine::F;
             let mut row = Row::new();
@@ -688,58 +765,89 @@ impl SetupStep for OpeningStep {
                 .entry(t.accounts.name().to_string())
                 .or_default()
                 .push(row);
-            state.notice(
-                Notice::new(
-                    EngineRecordNotice::OpeningDifferenceClosed,
-                    format!(
-                        "Різницю вступних залишків {} записано як {} ({} {}): {}",
-                        kernel::format_amount_ua(diff.abs()),
-                        close.what,
-                        if diff.is_positive() { "Кт" } else { "Дт" },
-                        close.account,
-                        close.why
-                    ),
-                )
-                .at("draft.balances"),
-            );
+            state.notice(difference_closed(&close, diff));
         }
         let saved = ctx
             .save_document(doc, true)
             .map_err(|e| opening_error(&places, e))?;
-        let diff = dr - cr;
-        if !diff.is_zero() {
-            let (side, saldo) = if diff.is_positive() {
-                ("дебет", "Кт")
-            } else {
-                ("кредит", "Дт")
-            };
-            let a = kernel::format_amount_ua(diff.abs());
-            state.notice(
-                Notice::new(
-                    EngineRecordNotice::OpeningUnbalanced,
-                    format!(
-                        "Залишки не збалансовані: {side} більше на {a}. Перевірте капітал (40, 44)"
-                    ),
-                )
-                .at("draft.balances"),
-            );
-            state.notice(
-                Notice::new(
-                    EngineRecordNotice::Opening00Balance,
-                    format!("Сальдо рахунку 00 — {a} ({saldo})"),
-                )
-                .at("draft.balances"),
-            );
+        for notice in unbalanced(dr - cr) {
+            state.notice(notice);
         }
         for m in register_gl_mismatches(&ctx.read(), &org, draft.opening)? {
             state.notice(
                 Notice::new(EngineRecordNotice::OpeningRegisterMismatch, m).at("draft.balances"),
             );
         }
-        state.balance = Some((dr, cr, diff));
+        state.balance = Some((dr, cr, dr - cr));
         state.documents.push(saved.id);
         state.record("document", "opening_balance", saved.id, &saved.number);
         Ok(())
+    }
+}
+
+/// What the wizard did with the difference `diff` (Дт − Кт) of the opening balances.
+fn difference_closed(close: &crate::setup::OpeningClose, diff: kernel::Amount) -> Notice {
+    let side = if diff.is_positive() { "Кт" } else { "Дт" };
+    Notice::new(
+        EngineRecordNotice::OpeningDifferenceClosed,
+        format!(
+            "Різницю вступних залишків {} записано як {} ({side} {}): {}",
+            kernel::format_amount_ua(diff.abs()),
+            close.what,
+            close.account,
+            close.why
+        ),
+    )
+    .at("draft.balances")
+}
+
+/// The notices about opening balances whose totals differ by `diff` (Дт − Кт).
+fn unbalanced(diff: kernel::Amount) -> Vec<Notice> {
+    let Some(words) = OpeningDifference::of(diff) else {
+        return Vec::new();
+    };
+
+    vec![
+        Notice::new(EngineRecordNotice::OpeningUnbalanced, words.check_capital())
+            .at("draft.balances"),
+        Notice::new(EngineRecordNotice::Opening00Balance, words.left_on_00).at("draft.balances"),
+    ]
+}
+
+/// The difference of the opening balances in the words of the accountant: which side was entered
+/// for more and by how much. The wizard says it here and in the step of a module that counts its
+/// own balances, by one text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningDifference {
+    /// «Пасивів уведено на 48 000,00 більше, ніж активів».
+    pub excess: String,
+    /// What account 00 keeps: the detail for those who look at the entries.
+    pub left_on_00: String,
+}
+
+impl OpeningDifference {
+    /// The words of `diff` (Дт − Кт); `None` when the balances are equal.
+    pub fn of(diff: kernel::Amount) -> Option<Self> {
+        if diff.is_zero() {
+            return None;
+        }
+
+        let (more, less, saldo) = if diff.is_positive() {
+            ("Активів", "пасивів", "кредитове")
+        } else {
+            ("Пасивів", "активів", "дебетове")
+        };
+        let sum = kernel::format_amount_ua(diff.abs());
+
+        Some(Self {
+            excess: format!("{more} уведено на {sum} більше, ніж {less}"),
+            left_on_00: format!("Різниця лишиться на рахунку 00: {saldo} сальдо {sum}"),
+        })
+    }
+
+    /// The difference with what is checked first.
+    pub fn check_capital(&self) -> String {
+        format!("{}. Перевірте капітал (40, 44)", self.excess)
     }
 }
 
@@ -769,7 +877,7 @@ impl SetupStep for PreStartStep {
         draft: &SetupDraft,
         state: &mut SetupState,
     ) -> Result<()> {
-        use crate::core_docs::{PreStartTurnovers, PreStartTurnoversTables, TurnoverLine};
+        use crate::core_docs::{PreStartTurnovers, PreStartTurnoversTables};
         use crate::typed::Kind;
         let src = rows(obj(draft.part("balances")).and_then(|b| b.get("preStart")));
         let mid_year = !(draft.start.month() == 1 && draft.start.day() == 1);
@@ -791,77 +899,11 @@ impl SetupStep for PreStartStep {
             None => true,
         };
         if !src.iter().any(given) {
-            // The profit tax return applies only on the general system (`year_reports_cover`).
-            let system =
-                <crate::accounting::catalogs::OrganizationData as crate::typed::FieldSet>::F
-                    .tax_system
-                    .name();
-            let profit_tax = match draft
-                .part("organization")
-                .and_then(|o| o.get(system))
-                .filter(|v| !v.is_null())
-            {
-                // The declared default of the card field, as the step of the tax status.
-                None => true,
-                Some(v) => {
-                    v.as_str()
-                        .and_then(crate::accounting::catalogs::OrgTaxSystem::parse)
-                        == Some(crate::accounting::catalogs::OrgTaxSystem::General)
-                }
-            };
-            state.notice(
-                Notice::new(
-                    EngineRecordNotice::PreStartTurnoversMissing,
-                    format!(
-                    "Облік у програмі ведеться з {}: без оборотів доходів і витрат з {} {} лише місяці обліку в програмі. Якщо підприємство працювало до {}, внесіть їх на вкладці «Обороти з 1 січня» або пізніше документом «Обороти до початку обліку» (розділ «Головне»)",
-                    kernel::format_date_ua(draft.start),
-                    kernel::format_date_ua(year_start),
-                    crate::core_docs::year_reports_cover(draft.start.year(), profit_tax),
-                    kernel::format_date_ua(draft.start),
-                ),
-                )
-                .at(PRE_START_PATH),
-            );
+            state.notice(turnovers_missing(draft, year_start));
             return Ok(());
         }
         let org = state.org()?;
-        let f = TurnoverLine::F;
-        let mut lines = Vec::new();
-        let mut places = Vec::new();
-        for (i, raw) in src.iter().enumerate() {
-            let Some(raw) = raw.as_object() else {
-                return Err(Error::field(
-                    format!("{PRE_START_PATH}[{i}]"),
-                    "Рядок оборотів має бути записом: рахунок, оборот Дт, оборот Кт",
-                ));
-            };
-            // Copies the fields of the document row; the wizard's own keys (uid) are left out.
-            let mut row = Row::new();
-            for name in [
-                f.account.name(),
-                f.sub1.name(),
-                f.sub2.name(),
-                f.sub3.name(),
-                f.dr.name(),
-                f.cr.name(),
-            ] {
-                if let Some(v) = raw.get(name).filter(|v| !v.is_null()) {
-                    row.insert(name.into(), v.clone());
-                }
-            }
-            // A row with nothing entered and one with a turnover of zero are left out.
-            let entered = [row.read(f.dr)?, row.read(f.cr)?];
-            let zero = entered.iter().flatten().all(|a| a.is_zero());
-            if blank_balance("preStart", raw) || (zero && entered.iter().any(Option::is_some)) {
-                continue;
-            }
-            lines.push(row);
-            places.push(DraftPlace {
-                path: format!("{PRE_START_PATH}[{i}]"),
-                label: format!("Обороти з 1 січня, рядок {}", i + 1),
-                fields: &[],
-            });
-        }
+        let (lines, places) = turnover_lines(src)?;
         // Every turnover is zero: there is nothing to bring over.
         if lines.is_empty() {
             return Ok(());
@@ -879,23 +921,99 @@ impl SetupStep for PreStartStep {
             .map_err(|e| pre_start_paths(e, table, &places))?;
         // The document is posted: its rows read.
         let lines = saved.table(PreStartTurnoversTables::F.turnovers)?;
-        if let Some(message) = crate::accounting::docs::pre_start_turnovers::result_mismatch(
-            &ctx.read(),
-            &saved,
-            &lines,
-        )? {
+        for (row, text) in unnatural_sides(&ctx.read().chart()?, &lines) {
+            let place = &places[row];
             state.notice(
-                crate::notice::Notice::new(
-                    crate::accounting::invariants::notices::records::EngineRecordNotice::PreStartResultMismatch,
-                    message,
+                Notice::new(
+                    EngineRecordNotice::PreStartUnnaturalSide,
+                    format!("{}: {text}", place.label),
                 )
-                .at(PRE_START_PATH),
+                .at(place.path.clone()),
+            );
+        }
+        if let Some(message) = result_mismatch(&ctx.read(), &saved, &lines)? {
+            state.notice(
+                Notice::new(EngineRecordNotice::PreStartResultMismatch, message).at(PRE_START_PATH),
             );
         }
         state.documents.push(saved.id);
         state.record("document", PreStartTurnovers::CODE, saved.id, &saved.number);
         Ok(())
     }
+}
+
+/// The notice that the reports of the first year will cover only the months kept in the program.
+fn turnovers_missing(draft: &SetupDraft, year_start: kernel::Date) -> Notice {
+    // The profit tax return applies only on the general system (`year_reports_cover`).
+    let system = <crate::accounting::catalogs::OrganizationData as crate::typed::FieldSet>::F
+        .tax_system
+        .name();
+    let profit_tax = match draft
+        .part("organization")
+        .and_then(|o| o.get(system))
+        .filter(|v| !v.is_null())
+    {
+        // The declared default of the card field, as the step of the tax status.
+        None => true,
+        Some(v) => {
+            v.as_str()
+                .and_then(crate::accounting::catalogs::OrgTaxSystem::parse)
+                == Some(crate::accounting::catalogs::OrgTaxSystem::General)
+        }
+    };
+    Notice::new(
+        EngineRecordNotice::PreStartTurnoversMissing,
+        format!(
+            "Облік у програмі ведеться з {}: без оборотів доходів і витрат з {} {} лише місяці обліку в програмі. Якщо підприємство працювало до {}, внесіть їх на вкладці «Обороти з 1 січня» або пізніше документом «Обороти до початку обліку» (розділ «Головне»)",
+            kernel::format_date_ua(draft.start),
+            kernel::format_date_ua(year_start),
+            crate::core_docs::year_reports_cover(draft.start.year(), profit_tax),
+            kernel::format_date_ua(draft.start),
+        ),
+    )
+    .at(PRE_START_PATH)
+}
+
+/// The rows of the document from the rows of the wizard, each with its place in the draft. A row with
+/// nothing entered and one with a turnover of zero are left out.
+fn turnover_lines(src: &[Value]) -> Result<(Vec<Row>, Vec<DraftPlace>)> {
+    let f = crate::core_docs::TurnoverLine::F;
+    let mut lines = Vec::new();
+    let mut places = Vec::new();
+    for (i, raw) in src.iter().enumerate() {
+        let Some(raw) = raw.as_object() else {
+            return Err(Error::field(
+                format!("{PRE_START_PATH}[{i}]"),
+                "Рядок оборотів має бути записом: рахунок, оборот Дт, оборот Кт",
+            ));
+        };
+        // Copies the fields of the document row; the wizard's own keys (uid) are left out.
+        let mut row = Row::new();
+        for name in [
+            f.account.name(),
+            f.sub1.name(),
+            f.sub2.name(),
+            f.sub3.name(),
+            f.dr.name(),
+            f.cr.name(),
+        ] {
+            if let Some(v) = raw.get(name).filter(|v| !v.is_null()) {
+                row.insert(name.into(), v.clone());
+            }
+        }
+        let entered = [row.read(f.dr)?, row.read(f.cr)?];
+        let zero = entered.iter().flatten().all(|a| a.is_zero());
+        if blank_balance("preStart", raw) || (zero && entered.iter().any(Option::is_some)) {
+            continue;
+        }
+        lines.push(row);
+        places.push(DraftPlace {
+            path: format!("{PRE_START_PATH}[{i}]"),
+            label: format!("Обороти з 1 січня, рядок {}", i + 1),
+            fields: &[],
+        });
+    }
+    Ok((lines, places))
 }
 
 /// Maps the error paths of «Обороти до початку обліку» to draft paths: `turnovers[1].account` → the

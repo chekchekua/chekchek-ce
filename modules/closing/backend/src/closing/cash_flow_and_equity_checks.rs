@@ -16,16 +16,17 @@
 //!
 //! Opening balances (entries against 00) are not movements of the year and are not checked.
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::words;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::rules::notices::ClosingNotice;
-use engine::core_catalogs::{CashFlowItemData, CashFlowKind};
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{CashFlowItemData, CashFlowKind};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::format::money;
-use engine::platform::closing::StepKind;
+use module_sdk_ledger::closing::StepKind;
 
 /// Subconto kind of the cash flow items.
 const CASH_FLOW_ITEM: &str = "cash_flow_item";
@@ -48,7 +49,7 @@ const MAX_LISTED: usize = 10;
 
 pub struct CashFlowAndEquityChecks;
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// The step `closing.cash_flow_and_equity_checks` (96).
     pub CashFlowAndEquityChecksStep = "closing.cash_flow_and_equity_checks"
 );
@@ -87,154 +88,23 @@ impl ClosingStep for CashFlowAndEquityChecks {
         StepScope::YearEnd
     }
 
+    /// The items make the forms № 3 and № 4, the financial statements of a legal entity (Закон
+    /// № 996-XIV ст. 2 ч. 1, ст. 11): a ФОП files none.
+    fn applies(&self) -> Option<module_sdk_ledger::Visibility> {
+        Some(module_sdk_ledger::Visibility::legal_entity())
+    }
+
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         let read = cx.read();
-        let chart = read.chart()?;
-        let from = period.year_start().first_day();
-        let to = period.last_day();
-        let mut out = StepOutcome::default();
-
-        // Cash accounts are the leaf accounts with the cash flow item subconto.
-        let cash: BTreeMap<String, usize> = chart
-            .all()
-            .filter(|a| chart.is_leaf(&a.code))
-            .filter_map(|a| {
-                a.subconto_index(CASH_FLOW_ITEM)
-                    .map(|i| (a.code.clone(), i))
-            })
-            .collect();
-        let mut internal: BTreeSet<String> = BTreeSet::new();
-        for i in read.catalog_items(CASH_FLOW_ITEM, None)? {
-            if i.data_draft::<CashFlowItemData>().strict()?.kind == Some(CashFlowKind::Internal) {
-                internal.insert(i.id.to_string());
-            }
-        }
-        let mut missing: BTreeMap<String, Tally> = BTreeMap::new();
-        let mut misused: BTreeMap<String, Tally> = BTreeMap::new();
-        let mut seen: BTreeSet<i64> = BTreeSet::new();
-        for account in cash.keys() {
-            for e in read.gl_entries(&EntryQuery {
-                org: Some(*org),
-                from: Some(from),
-                to: Some(to),
-                account: Some(account.clone()),
-                ..Default::default()
-            })? {
-                if e.source == FX_SOURCE || !seen.insert(e.id) || is_opening(&e) {
-                    continue;
-                }
-                let dr_cash = cash.get(e.entry.dr.as_str());
-                let cr_cash = cash.get(e.entry.cr.as_str());
-                if dr_cash.is_some() && cr_cash.is_some() {
-                    continue; // a transfer between cash accounts
-                }
-                let (cash_account, item) = match (dr_cash, cr_cash) {
-                    (Some(i), _) => (&e.entry.dr, e.entry.dr_sub[*i].clone()),
-                    (_, Some(i)) => (&e.entry.cr, e.entry.cr_sub[*i].clone()),
-                    _ => continue,
-                };
-                let target = match item {
-                    None => &mut missing,
-                    Some(ref id) if internal.contains(id) => &mut misused,
-                    Some(_) => continue,
-                };
-                let t = target.entry(cash_account.to_string()).or_default();
-                t.count += 1;
-                t.amount += e.entry.amount;
-            }
-        }
-        let list = |m: &BTreeMap<String, Tally>| -> String {
-            m.iter()
-                .take(MAX_LISTED)
-                .map(|(a, t)| {
-                    format!(
-                        "{a} — {} ({})",
-                        money(t.amount),
-                        kernel::words::counted(t.count, ["проводка", "проводки", "проводок"])
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
+        let year = Year {
+            read: &read,
+            org,
+            chart: read.chart()?,
+            period,
         };
-        if !missing.is_empty() {
-            out.diagnostics.push(
-                Diagnostic::from(Notice::new(ClosingNotice::CashFlowItemMissing,
-                    format!(
-                        "Рух грошових коштів за {} рік без статті руху коштів: {}",
-                        period.year(),
-                        list(&missing)
-                    )))
-                .cause("Звіт про рух грошових коштів (форма № 3) складається за статтями; без статті рядок визначається за кореспондуючим рахунком автоматично")
-                .link(super::links::account_card(
-                    org,
-                    from,
-                    to,
-                    // saturate: the text names the first missing key; an empty name if there is
-                    // none
-                    missing.keys().next().map(String::as_str).unwrap_or_default(),
-                )),
-            );
-        }
-        if !misused.is_empty() {
-            out.diagnostics.push(
-                Diagnostic::from(Notice::new(ClosingNotice::CashFlowInternalMisused,
-                    format!(
-                        "Стаття «внутрішнє переміщення» використана в розрахунках з негрошовими рахунками: {}",
-                        list(&misused)
-                    )))
-                .cause("Внутрішнє переміщення між власними рахунками не потрапляє у форму № 3; оплата постачальнику чи надходження від покупця з такою статтею зникне зі звіту"),
-            );
-        }
-
-        // Equity movements.
-        let mut unclassified: BTreeMap<String, Tally> = BTreeMap::new();
-        let mut seen: BTreeSet<i64> = BTreeSet::new();
-        for root in EQUITY_ROOTS {
-            if chart.get(root).is_none() {
-                continue;
-            }
-            for e in read.gl_entries(&EntryQuery {
-                org: Some(*org),
-                from: Some(from),
-                to: Some(to),
-                account: Some(root.to_string()),
-                ..Default::default()
-            })? {
-                if !seen.insert(e.id) || is_opening(&e) {
-                    continue;
-                }
-                for (account, sub) in [
-                    (&e.entry.dr, &e.entry.dr_sub),
-                    (&e.entry.cr, &e.entry.cr_sub),
-                ] {
-                    if !EQUITY_ROOTS.iter().any(|r| account.starts_with(r)) {
-                        continue;
-                    }
-                    let Some(index) = chart
-                        .get(account)
-                        .and_then(|a| a.subconto_index(EQUITY_MOVEMENT))
-                    else {
-                        continue;
-                    };
-                    if sub[index].is_none() {
-                        let t = unclassified.entry(account.to_string()).or_default();
-                        t.count += 1;
-                        t.amount += e.entry.amount;
-                    }
-                }
-            }
-        }
-        if !unclassified.is_empty() {
-            out.diagnostics.push(
-                Diagnostic::from(Notice::new(ClosingNotice::EquityMovementUnclassified,
-                    format!(
-                        "Зміни власного капіталу за {} рік без статті руху капіталу: {}",
-                        period.year(),
-                        list(&unclassified)
-                    )))
-                .cause("Звіт про власний капітал (форма № 4) розподіляє зміни за статтями; некласифіковані зміни потрапляють у рядок 4290 «Інші зміни в капіталі»"),
-            );
-        }
+        let mut out = StepOutcome::skipped();
+        year.cash_flow(&mut out)?;
+        year.equity(&mut out)?;
         if out.diagnostics.is_empty() {
             out.diagnostics.push(Diagnostic::from(Notice::new(
                 ClosingNotice::YearClassificationOk,
@@ -244,7 +114,184 @@ impl ClosingStep for CashFlowAndEquityChecks {
                 ),
             )));
         }
-        out.skipped = true;
         Ok(out)
+    }
+}
+
+/// The entries without an item, by account.
+#[derive(Default)]
+struct ByAccount(BTreeMap<String, Tally>);
+
+impl ByAccount {
+    fn add(&mut self, account: &str, amount: Amount) {
+        let t = self.0.entry(account.to_string()).or_default();
+        t.count += 1;
+        t.amount += amount;
+    }
+
+    fn list(&self) -> String {
+        self.0
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(a, t)| {
+                format!(
+                    "{a} — {} ({})",
+                    money(t.amount),
+                    words::counted(t.count, ["проводка", "проводки", "проводок"])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// The year whose entries the step reads.
+struct Year<'a, 'c> {
+    read: &'a ReadCtx<'c>,
+    org: &'a Id,
+    chart: Chart,
+    period: Period,
+}
+
+impl Year<'_, '_> {
+    /// The movements of the year on the accounts, each entry once.
+    fn movements<'q>(
+        &self,
+        accounts: impl IntoIterator<Item = &'q str>,
+    ) -> Result<Vec<StoredGlEntry>> {
+        let mut seen: BTreeSet<i64> = BTreeSet::new();
+        let mut movements = Vec::new();
+        for account in accounts {
+            let entries = self.read.gl_entries(&EntryQuery {
+                org: Some(*self.org),
+                from: Some(self.period.year_start().first_day()),
+                to: Some(self.period.last_day()),
+                account: Some(account.to_string()),
+                ..Default::default()
+            })?;
+            movements.extend(
+                entries
+                    .into_iter()
+                    .filter(|e| seen.insert(e.id) && !is_opening(e)),
+            );
+        }
+        Ok(movements)
+    }
+
+    /// The cash accounts: the leaf accounts with the cash flow item, and the place of the item.
+    fn cash_accounts(&self) -> BTreeMap<String, usize> {
+        self.chart
+            .all()
+            .filter(|a| self.chart.is_leaf(&a.code))
+            .filter_map(|a| {
+                a.subconto_index(CASH_FLOW_ITEM)
+                    .map(|i| (a.code.clone(), i))
+            })
+            .collect()
+    }
+
+    /// The items of the movements between own cash accounts.
+    fn internal_items(&self) -> Result<BTreeSet<String>> {
+        let mut internal = BTreeSet::new();
+        for i in self.read.catalog_items(CASH_FLOW_ITEM, None)? {
+            if i.data_draft::<CashFlowItemData>().strict()?.kind == Some(CashFlowKind::Internal) {
+                internal.insert(i.id.to_string());
+            }
+        }
+        Ok(internal)
+    }
+
+    /// The entries of cash without an item, or with the item of an internal movement against
+    /// another account.
+    fn cash_flow(&self, out: &mut StepOutcome) -> Result<()> {
+        let cash = self.cash_accounts();
+        let internal = self.internal_items()?;
+        let mut missing = ByAccount::default();
+        let mut misused = ByAccount::default();
+        for e in self.movements(cash.keys().map(String::as_str))? {
+            if e.source == FX_SOURCE {
+                continue;
+            }
+            let e = &e.entry;
+            let (account, item) = match (cash.get(e.dr.as_str()), cash.get(e.cr.as_str())) {
+                (Some(i), None) => (&e.dr, &e.dr_sub[*i]),
+                (None, Some(i)) => (&e.cr, &e.cr_sub[*i]),
+                // A transfer between cash accounts.
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            match item {
+                None => missing.add(account, e.amount),
+                Some(id) if internal.contains(id) => misused.add(account, e.amount),
+                Some(_) => {}
+            }
+        }
+
+        if let Some(first) = missing.0.keys().next() {
+            out.diagnostics.push(
+                Diagnostic::from(Notice::new(ClosingNotice::CashFlowItemMissing,
+                    format!(
+                        "Рух грошових коштів за {} рік без статті руху коштів: {}",
+                        self.period.year(),
+                        missing.list()
+                    )))
+                .cause("Звіт про рух грошових коштів (форма № 3) складається за статтями; без статті рядок визначається за кореспондуючим рахунком автоматично")
+                .link(super::links::account_card(
+                    self.org,
+                    self.period.year_start().first_day(),
+                    self.period.last_day(),
+                    first,
+                )),
+            );
+        }
+        if !misused.0.is_empty() {
+            out.diagnostics.push(
+                Diagnostic::from(Notice::new(ClosingNotice::CashFlowInternalMisused,
+                    format!(
+                        "Стаття «внутрішнє переміщення» використана в розрахунках з негрошовими рахунками: {}",
+                        misused.list()
+                    )))
+                .cause("Внутрішнє переміщення між власними рахунками не потрапляє у форму № 3; оплата постачальнику чи надходження від покупця з такою статтею зникне зі звіту"),
+            );
+        }
+        Ok(())
+    }
+
+    /// The entries of the equity without the item of the equity movement.
+    fn equity(&self, out: &mut StepOutcome) -> Result<()> {
+        let roots = EQUITY_ROOTS
+            .iter()
+            .copied()
+            .filter(|root| self.chart.get(root).is_some());
+        let mut unclassified = ByAccount::default();
+        for e in self.movements(roots)? {
+            for (account, sub) in [
+                (&e.entry.dr, &e.entry.dr_sub),
+                (&e.entry.cr, &e.entry.cr_sub),
+            ] {
+                if !EQUITY_ROOTS.iter().any(|r| account.starts_with(r)) {
+                    continue;
+                }
+                let index = self
+                    .chart
+                    .get(account)
+                    .and_then(|a| a.subconto_index(EQUITY_MOVEMENT));
+                if index.is_some_and(|index| sub[index].is_none()) {
+                    unclassified.add(account, e.entry.amount);
+                }
+            }
+        }
+
+        if !unclassified.0.is_empty() {
+            out.diagnostics.push(
+                Diagnostic::from(Notice::new(ClosingNotice::EquityMovementUnclassified,
+                    format!(
+                        "Зміни власного капіталу за {} рік без статті руху капіталу: {}",
+                        self.period.year(),
+                        unclassified.list()
+                    )))
+                .cause("Звіт про власний капітал (форма № 4) розподіляє зміни за статтями; некласифіковані зміни потрапляють у рядок 4290 «Інші зміни в капіталі»"),
+            );
+        }
+        Ok(())
     }
 }

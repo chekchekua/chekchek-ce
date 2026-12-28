@@ -40,6 +40,10 @@ impl OverheadDistributor for OwnerPort {
             .query_row([], |row| row.get(0))?;
         Ok(n > 0)
     }
+
+    fn allocation_method(&self, _: &dyn PostingReads, _: &Id, _: Date) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 engine::input! {

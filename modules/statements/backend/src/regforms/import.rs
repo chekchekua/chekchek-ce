@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::tree;
 use rust_decimal::Decimal;
 
 use crate::model::edition::{self, LineKind};
@@ -48,6 +49,36 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The largest XML that the import reads. The longest form of the statements with every cell filled is
+/// well under 100 KB, so a larger file is not one of them.
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+/// The bytes of the file in the parameter `base64` of the import. The size is checked on the text,
+/// before anything is decoded or parsed.
+pub fn file_of(base64: &str) -> Result<Vec<u8>> {
+    // Four characters of Base64 hold three bytes; line breaks (RFC 2045: two characters after 76)
+    // fit in the margin.
+    if base64.len() > MAX_FILE_BYTES / 3 * 4 + MAX_FILE_BYTES / 16 {
+        return Err(too_large());
+    }
+    let bytes = decode_base64(base64)
+        .ok_or_else(|| Error::field("base64", "Вміст файлу не є коректним Base64"))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn too_large() -> Error {
+    Error::field(
+        "base64",
+        format!(
+            "Файл завеликий: XML фінансової звітності — до {} МБ",
+            MAX_FILE_BYTES / (1024 * 1024)
+        ),
+    )
+}
+
 /// Comparatives read from a filed XML.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
@@ -57,52 +88,155 @@ pub struct Imported {
     pub comparatives: Vec<Comparative>,
 }
 
+/// The cells of the body of a filed form: `(line, column)` → value in thousands.
+type FiledCells = BTreeMap<(String, String), Decimal>;
+
+/// The form and the period of a filed XML with its cells.
+struct FiledForm {
+    code: String,
+    forms: &'static [&'static str],
+    year: i32,
+    month: u32,
+    cells: FiledCells,
+}
+
 /// Reads a filed XML of the statements (J0901107, J0901205, J0900108, J0900207, J0900904) of
 /// the previous year: the end-of-period balance (G4) becomes the column «на початок звітного
 /// року» of the next year, the income statement and the cash flow of the reporting period (G3)
 /// become the column «за аналогічний період попереднього року».
 pub fn read_filed(bytes: &[u8]) -> Result<Imported> {
-    let (text, _) = regforms::xml::decode(bytes)
-        .map_err(|e| Error::field("base64", format!("Файл не є XML: {e}")))?;
-    let doc = regforms::xml::parse(&text)
-        .map_err(|e| Error::field("base64", format!("Файл не є коректним XML: {e}")))?;
-    let head = doc.root.child("DECLARHEAD").ok_or_else(|| {
-        Error::field(
-            "base64",
-            "У файлі немає DECLARHEAD: це не файл звітності ДПС",
-        )
-    })?;
-    let text_of = |n: &regforms::xml::Node, tag: &str| {
-        n.child(tag)
-            .map(|c| c.text.trim().to_string())
-            // saturate: a tag missing from the file is an empty text
-            .unwrap_or_default()
-    };
-    let code = format!(
-        "{}{}{:0>2}",
-        text_of(head, "C_DOC"),
-        text_of(head, "C_DOC_SUB"),
-        text_of(head, "C_DOC_VER")
-    );
-    let Some(forms) = StatementsXml::parse(&code).map(StatementsXml::forms) else {
-        return Err(Error::field(
-            "base64",
-            format!(
-                "Форма {code} не є фінансовою звітністю, яку можна імпортувати (J0901107, J0901205, J0900108, J0900207, J0900904)"
-            ),
-        ));
-    };
-    let year: i32 = text_of(head, "PERIOD_YEAR")
-        .parse()
-        .map_err(|_| Error::field("base64", "Некоректний PERIOD_YEAR"))?;
-    let month: u32 = text_of(head, "PERIOD_MONTH")
-        .parse()
-        .map_err(|_| Error::field("base64", "Некоректний PERIOD_MONTH"))?;
-    let body = doc
-        .root
-        .child("DECLARBODY")
-        .ok_or_else(|| Error::field("base64", "У файлі немає DECLARBODY"))?;
-    let mut values: BTreeMap<(String, String), Decimal> = BTreeMap::new();
+    let filed = FiledForm::read(bytes)?;
+    let to = NaiveDate::from_ymd_opt(filed.year, filed.month, 1)
+        .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
+        .and_then(|d| d.pred_opt())
+        .ok_or_else(|| Error::field("base64", "Некоректний звітний період"))?;
+    let mut comparatives = Vec::new();
+    for form in filed.forms {
+        let ed = edition::select(form, to, None).map_err(Error::business)?;
+        // A quarterly balance sheet is not a beginning of a year.
+        if ed.kind != edition::FormKind::Balance || filed.month == 12 {
+            comparatives.extend(filed.comparatives(form, ed));
+        }
+    }
+    Ok(Imported {
+        code: filed.code,
+        period_year: filed.year,
+        period_month: filed.month,
+        comparatives,
+    })
+}
+
+/// The text of the element `tag` of `n`.
+fn text_of(n: &module_sdk_ledger::xml::tree::Node, tag: &str) -> String {
+    n.child(tag)
+        .map(|c| c.text.trim().to_string())
+        // saturate: a tag missing from the file is an empty text
+        .unwrap_or_default()
+}
+
+impl FiledForm {
+    fn read(bytes: &[u8]) -> Result<FiledForm> {
+        let (text, _) = tree::decode(bytes)
+            .map_err(|e| Error::field("base64", format!("Файл не є XML: {e}")))?;
+        let doc = tree::parse(&text)
+            .map_err(|e| Error::field("base64", format!("Файл не є коректним XML: {e}")))?;
+        let head = doc.root.child("DECLARHEAD").ok_or_else(|| {
+            Error::field(
+                "base64",
+                "У файлі немає DECLARHEAD: це не файл звітності ДПС",
+            )
+        })?;
+        let code = format!(
+            "{}{}{:0>2}",
+            text_of(head, "C_DOC"),
+            text_of(head, "C_DOC_SUB"),
+            text_of(head, "C_DOC_VER")
+        );
+        let Some(forms) = StatementsXml::parse(&code).map(StatementsXml::forms) else {
+            return Err(Error::field(
+                "base64",
+                format!(
+                    "Форма {code} не є фінансовою звітністю, яку можна імпортувати (J0901107, J0901205, J0900108, J0900207, J0900904)"
+                ),
+            ));
+        };
+        let year: i32 = text_of(head, "PERIOD_YEAR")
+            .parse()
+            .map_err(|_| Error::field("base64", "Некоректний PERIOD_YEAR"))?;
+        let month: u32 = text_of(head, "PERIOD_MONTH")
+            .parse()
+            .map_err(|_| Error::field("base64", "Некоректний PERIOD_MONTH"))?;
+        let body = doc
+            .root
+            .child("DECLARBODY")
+            .ok_or_else(|| Error::field("base64", "У файлі немає DECLARBODY"))?;
+        Ok(FiledForm {
+            code,
+            forms,
+            year,
+            month,
+            cells: filed_cells(body)?,
+        })
+    }
+
+    /// The comparatives of the next year for the statement `form`.
+    fn comparatives(&self, form: &str, ed: &edition::Edition) -> Vec<Comparative> {
+        let (column, month, xml_col) = match ed.kind {
+            edition::FormKind::Balance => ("begin", 0, "4"),
+            edition::FormKind::Income
+            | edition::FormKind::CashFlow
+            | edition::FormKind::CashFlowIndirect
+            | edition::FormKind::Equity
+            | edition::FormKind::Notes => ("previous", self.month, "3"),
+        };
+        let cell = |line: &str| {
+            self.cells
+                .get(&(line.to_string(), xml_col.to_string()))
+                .copied()
+        };
+        let comparative = |line: &str, value| Comparative {
+            form: form.to_string(),
+            edition: ed.edition.clone(),
+            year: self.year + 1,
+            month,
+            column: column.to_string(),
+            line: line.to_string(),
+            exact: None,
+            presented: Some(Thousands::as_filed(value)),
+            source: store::ComparativeSource::Import,
+            comment: format!("Імпорт {} за {} рік", self.code, self.year),
+        };
+        let values = ed
+            .value_lines()
+            .filter(|l| {
+                matches!(
+                    l.kind,
+                    LineKind::Accounts | LineKind::Formula | LineKind::Memo
+                )
+            })
+            .filter_map(|l| Some(comparative(&l.code, cell(&l.code)?)));
+        // Result pairs of form 2: profit − loss into the signed line. For a pair with only one side
+        // filed, the other side is zero (left blank on the form).
+        let results = ed
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Result)
+            .filter_map(|l| {
+                let signed = match (cell(&l.code), l.loss.as_deref().and_then(cell)) {
+                    (Some(profit), Some(loss)) => profit - loss,
+                    (Some(profit), None) => profit,
+                    (None, Some(loss)) => -loss,
+                    (None, None) => return None,
+                };
+                Some(comparative(&l.code, signed))
+            });
+        values.chain(results).collect()
+    }
+}
+
+/// The cells `R<line>G<column>` of the body.
+fn filed_cells(body: &module_sdk_ledger::xml::tree::Node) -> Result<FiledCells> {
+    let mut cells = FiledCells::new();
     for n in &body.children {
         let name = n.name.as_str();
         let Some(rest) = name.strip_prefix('R') else {
@@ -123,83 +257,25 @@ pub fn read_filed(bytes: &[u8]) -> Result<Imported> {
                 format!("Рядок {line}, графа {col}: «{text}» — не число"),
             )
         })?;
-        values.insert((line.to_string(), col.to_string()), value);
+        cells.insert((line.to_string(), col.to_string()), value);
     }
-    let to = NaiveDate::from_ymd_opt(year, month, 1)
-        .and_then(|d| d.checked_add_months(chrono::Months::new(1)))
-        .and_then(|d| d.pred_opt())
-        .ok_or_else(|| Error::field("base64", "Некоректний звітний період"))?;
-    let mut out = Vec::new();
-    for form in forms {
-        let ed = edition::select(form, to, None).map_err(Error::business)?;
-        let (col, cmp_month, xml_col) = match ed.kind {
-            edition::FormKind::Balance => ("begin", 0, "4"),
-            edition::FormKind::Income
-            | edition::FormKind::CashFlow
-            | edition::FormKind::CashFlowIndirect
-            | edition::FormKind::Equity
-            | edition::FormKind::Notes => ("previous", month, "3"),
-        };
-        if ed.kind == edition::FormKind::Balance && month != 12 {
-            // A quarterly balance sheet is not a beginning of a year.
-            continue;
-        }
-        for l in ed.value_lines() {
-            if l.kind != LineKind::Accounts
-                && l.kind != LineKind::Formula
-                && l.kind != LineKind::Memo
-            {
-                continue;
-            }
-            if let Some(v) = values.get(&(l.code.clone(), xml_col.to_string())) {
-                out.push(Comparative {
-                    form: (*form).to_string(),
-                    edition: ed.edition.clone(),
-                    year: year + 1,
-                    month: cmp_month,
-                    column: col.to_string(),
-                    line: l.code.clone(),
-                    exact: None,
-                    presented: Some(Thousands::as_filed(*v)),
-                    source: store::ComparativeSource::Import,
-                    comment: format!("Імпорт {code} за {year} рік"),
-                });
-            }
-        }
-        // Result pairs of form 2: profit − loss into the signed line.
-        for l in ed.lines.iter().filter(|l| l.kind == LineKind::Result) {
-            let profit = values.get(&(l.code.clone(), xml_col.to_string())).copied();
-            let loss = l
-                .loss
-                .as_ref()
-                .and_then(|x| values.get(&(x.clone(), xml_col.to_string())).copied());
-            if profit.is_some() || loss.is_some() {
-                out.push(Comparative {
-                    form: (*form).to_string(),
-                    edition: ed.edition.clone(),
-                    year: year + 1,
-                    month: cmp_month,
-                    column: col.to_string(),
-                    line: l.code.clone(),
-                    exact: None,
-                    // For a pair with only one side filed, the other side is zero (left blank on
-                    // the form).
-                    presented: Some(Thousands::as_filed(
-                        // saturate: a tag the file does not have counts as zero
-                        profit.unwrap_or_default() - loss.unwrap_or_default(),
-                    )),
-                    source: store::ComparativeSource::Import,
-                    comment: format!("Імпорт {code} за {year} рік"),
-                });
-            }
-        }
-    }
-    Ok(Imported {
-        code,
-        period_year: year,
-        period_month: month,
-        comparatives: out,
-    })
+    Ok(cells)
+}
+
+/// The comparatives entered by hand in the columns that the import fills: it replaces them.
+pub fn entered_before(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    imp: &Imported,
+) -> Result<Vec<Comparative>> {
+    let fills = |c: &Comparative| {
+        imp.comparatives
+            .iter()
+            .any(|i| i.form == c.form && i.month == c.month && i.column == c.column)
+    };
+    let mut stored = store::comparatives(ctx, org, None, imp.period_year + 1)?;
+    stored.retain(|c| c.source == store::ComparativeSource::Manual && fills(c));
+    Ok(stored)
 }
 
 /// Stores the imported comparatives (replacing the earlier ones of the same columns).
@@ -221,7 +297,14 @@ pub fn store_imported(ctx: &mut WriteCtx<'_>, org: &Id, imp: &Imported) -> Resul
     let mut n = 0;
     for ((form, ed, year, month, col), lines) in groups {
         n += lines.len();
-        store::set_comparatives(ctx, org, (&form, &ed, year, month, &col), &lines)?;
+        let key = store::ComparativesKey {
+            form: &form,
+            edition: &ed,
+            year,
+            month,
+            column: &col,
+        };
+        store::set_comparatives(ctx, org, &key, &lines)?;
     }
     Ok(n)
 }
@@ -236,6 +319,30 @@ mod tests {
         assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
         assert_eq!(decode_base64("TQ==\n").unwrap(), b"M");
         assert!(decode_base64("@@@").is_none());
+    }
+
+    /// The limit itself is read, one byte more is refused by the length of the text; the message
+    /// names the limit.
+    #[test]
+    fn a_file_over_the_limit_is_refused() {
+        // Three zero bytes are «AAAA», one zero byte is «AA==».
+        let text = |bytes: usize| {
+            let rest = ["", "AA==", "AAA="][bytes % 3];
+            format!("{}{rest}", "AAAA".repeat(bytes / 3))
+        };
+        assert_eq!(
+            file_of(&text(MAX_FILE_BYTES)).unwrap().len(),
+            MAX_FILE_BYTES
+        );
+        for bytes in [MAX_FILE_BYTES + 1, 2 * MAX_FILE_BYTES] {
+            let err = file_of(&text(bytes)).expect_err("over the limit");
+            assert!(
+                err.data()
+                    .to_string()
+                    .contains("Файл завеликий: XML фінансової звітності — до 1 МБ"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

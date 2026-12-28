@@ -3,16 +3,17 @@
 //! Treasury accounts. So a database without the packs is rejected **before** seeding, with what to
 //! do, rather than failing on the first missing code somewhere in the middle.
 //!
-//! The sets needed are all the sets declared by the modules of the build ([`App::reference_sets`]):
-//! the parts of the templates and of their volume layer read different ones in different months,
-//! and a list kept beside the declarations would lag behind them.
+//! The sets needed are the sets the modules of the build declare as needed
+//! ([`ReferenceSetDef::for_demo`]): the parts of the templates and of their volume layer read
+//! different ones in different months, and a list kept beside the declarations would lag behind
+//! them.
 
 use std::collections::BTreeSet;
 
 use crate::app::App;
 use crate::error::Result;
 use crate::platform::document::posting::BoundedReads;
-use crate::platform::reference::{Outcome, apply};
+use crate::platform::reference::{Outcome, ReferenceSetDef, apply};
 
 /// What to do when the packs are missing.
 const WHAT_TO_DO: &str = "Покладіть пакет довідкових даних (файл .oblikdata з архіву програми) у \
@@ -45,16 +46,22 @@ impl App {
 
     /// The refusal when only the sets `have` are there.
     fn demo_refusal_without(&self, have: &BTreeSet<String>) -> Option<String> {
-        let missing: Vec<&str> = self
+        let needed: Vec<&ReferenceSetDef> = self
             .reference_sets()
             .iter()
-            .filter(|(def, _)| !have.contains(def.code))
-            .map(|(def, _)| def.label)
+            .map(|(def, _)| def)
+            .filter(|def| def.for_demo)
+            .collect();
+        let missing: Vec<&str> = needed
+            .iter()
+            .filter(|def| !have.contains(def.code))
+            .map(|def| def.label)
             .collect();
         if missing.is_empty() {
             return None;
         }
-        let what = if missing.len() == self.reference_sets().len() {
+
+        let what = if missing.len() == needed.len() {
             "Для демо-бази потрібні довідкові дані (КВЕД, країни, податкові інспекції, рахунки \
              казначейства), а їх не завантажено"
                 .to_string()
@@ -64,6 +71,7 @@ impl App {
                 missing.join(", ")
             )
         };
+
         // A file that is there but was not accepted: the user has already put it there.
         let state = self.reference_state();
         let refused: String = state

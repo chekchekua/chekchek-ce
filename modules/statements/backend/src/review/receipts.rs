@@ -13,30 +13,38 @@
 //! and not marked (a package is marked as a whole) whose report is not filed by another fact (a
 //! declaration marked filed in its document waits for nothing), by the date of its filling
 //! (`D_FILL`, the business date of the export). Only the tax invoices and the adjustments are left
-//! out ([`regforms::FormPackage::monthly_batch`]): the VAT module follows their registration in
-//! ЄРПН, not a receipt in this journal. The other forms made for a document (the clarifying VAT
-//! calculation J0217026, п. 50.1 ПКУ; the hiring notice J3001005, постанова КМУ № 413) are filed on
-//! their own and wait for their receipt like a declaration, so they count. The right to one form
-//! does not open another: only the packages whose main form the caller may view.
+//! out ([`module_sdk_ledger::xml::FormPackage::monthly_batch`]): the VAT module follows their
+//! registration in ЄРПН, not a receipt in this journal. The other forms made for a document (the
+//! clarifying VAT calculation J0217026, п. 50.1 ПКУ; the hiring notice J3001005, постанова КМУ №
+//! 413) are filed on their own and wait for their receipt like a declaration, so they count. The
+//! right to one form does not open another: only the packages whose main form the caller may view.
 //!
 //! The signal lives in this module, not in the crate `regforms`: a reporting form reads no setting
 //! of the program (`settings-scope`), and the signal is a reminder of the display, not a form. The
 //! journal and the registry of the forms are read through the public API of `regforms`; the module
-//! gathers the point [`regforms::RegForms`]. The module does not require `regforms`: a build
-//! without it has no journal and no right of its screen, so the signal is counted only with that
-//! point (`SignalMeta::with_point`).
+//! gathers the point [`module_sdk_ledger::xml::RegForms`]. The module does not require `regforms`:
+//! a build without it has no journal and no right of its screen, so the signal is counted only with
+//! that point (`SignalMeta::with_point`).
 
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::norms::NormGroup;
-use engine::platform::api::target::Target;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use engine::{Error, ModuleBuilder, Result};
-use kernel::Days;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::TaxPeriodKind;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
+use module_sdk_ledger::xml::access;
+use module_sdk_ledger::xml::filing;
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::{Error, ModuleBuilder, Result};
 
-use regforms::journal::{self, Filter, Submission};
+use module_sdk_ledger::xml::{
+    journal,
+    journal::{Filter, Submission},
+};
 
 /// The code of the signal.
 pub const EXPORTED_WITHOUT_RECEIPT: &str = "statements.exported_without_receipt";
@@ -66,7 +74,7 @@ pub const SETTING_DEFS: &[SettingDef] = &[RECEIPT_WAIT_DAYS.def()];
 /// Who sees it: those with access to the screen of all the forms in «Звітність»; each package
 /// additionally requires the right to view its main form.
 const SUBJECTS: &[Perm] = &[Perm::processor(
-    regforms::ALL_FORMS_SCREEN,
+    module_sdk_ledger::xml::ALL_FORMS_SCREEN,
     ProcAction::View,
 )];
 
@@ -90,7 +98,7 @@ fn text(waiting: &[Submission]) -> String {
         None => String::new(),
         Some(oldest) if waiting.len() > NAMED => format!(
             "{} без квитанції, найдавніший — {}",
-            kernel::words::counted(waiting.len(), ["звіт", "звіти", "звітів"]),
+            words::counted(waiting.len(), ["звіт", "звіти", "звітів"]),
             named(oldest)
         ),
         Some(_) => waiting.iter().map(named).collect::<Vec<_>>().join("; "),
@@ -117,7 +125,7 @@ impl SignalSource for ExportedWithoutReceipt {
         .today()
         // The journal and the screen of all the forms are of `regforms`, which the module only
         // gathers: without it in the build there is no signal.
-        .with_point::<regforms::RegForms>()
+        .with_point::<module_sdk_ledger::xml::RegForms>()
     }
 
     fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
@@ -130,43 +138,31 @@ impl SignalSource for ExportedWithoutReceipt {
         };
         // A report marked filed (in its declaration document or in the calendar) no longer waits
         // for a receipt of its file: the journal holds the filing state.
-        let waiting_ids = regforms::filing::book(&read, &scope.org)?.waiting_for_receipt();
+        let waiting_ids = filing::book(&read, &scope.org)?.waiting_for_receipt();
         let mut waiting: Vec<Submission> = journal::list(&read, &filter)?
             .into_iter()
             .filter(|s| waiting_ids.contains(&s.id))
             // The tax invoices and the adjustments: their registration in ЄРПН is the VAT module's,
             // not a receipt of this journal.
             .filter(|s| {
-                !regforms::registry::find(&read, &s.package_form)
-                    .is_some_and(|f| f.package.monthly_batch)
+                !registry::find(&read, &s.package_form).is_some_and(|f| f.package.monthly_batch)
             })
             .filter(|s| (scope.today - s.d_fill).num_days() > wait)
-            .filter(|s| {
-                scope.caller_can(&regforms::access::perm(
-                    &s.package_form,
-                    regforms::access::VIEW,
-                ))
-            })
+            .filter(|s| scope.caller_can(&access::perm(&s.package_form, access::VIEW)))
             .collect();
         waiting.sort_by(|a, b| a.d_fill.cmp(&b.d_fill).then_with(|| a.form.cmp(&b.form)));
         let count = u32::try_from(waiting.len()).map_err(Error::internal)?;
         // For one report, the target is its package (with the period when it is a month, because
         // the target names only a month), where its journal and the receipt mark are; for more, the
         // screen of all the forms.
-        let target = match waiting.as_slice() {
-            [one] => Target::Regform {
-                form: one.package_form.clone(),
-                period: (one.period.kind() == kernel::TaxPeriodKind::Month)
-                    .then(|| one.period.end()),
-                state: None,
-                document: None,
-            },
-            _ => Target::Processor {
-                code: regforms::ALL_FORMS_SCREEN.to_string(),
-                period: None,
-            },
+        let screen = match waiting.as_slice() {
+            [one] => target::form(
+                &one.package_form,
+                (one.period.kind() == TaxPeriodKind::Month).then(|| one.period.end()),
+            ),
+            _ => target::processor(module_sdk_ledger::xml::ALL_FORMS_SCREEN),
         };
-        let mut v = SignalValue::new(count, text(&waiting), Severity::Warning, target);
+        let mut v = SignalValue::new(count, text(&waiting), Severity::Warning, screen);
         if let Some(oldest) = waiting.first() {
             v = v.date(oldest.d_fill);
         }

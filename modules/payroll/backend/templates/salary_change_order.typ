@@ -15,7 +15,6 @@
 #v(2mm)
 #data-table(d.rows)
 #if present(d.indexation) { note(d.indexation) }
-#if present(d.comment) { par(d.comment) }
 #labeled([Підстава], d.basis, caption: "рішення власника, колективний договір, положення про оплату праці тощо")
 
 #head-sign(d.head)

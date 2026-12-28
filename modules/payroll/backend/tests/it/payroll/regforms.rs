@@ -5,14 +5,14 @@
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::assemble::{Numbering, assemble};
+use module_sdk_ledger::xml::document::DocState;
+use module_sdk_ledger::xml::period::ReportPeriod;
+use module_sdk_ledger::xml::tax_office::TaxOffice;
+use module_sdk_ledger::xml::taxpayer::{Taxpayer, TaxpayerKind};
+use module_sdk_ledger::xml::{FillRequest, tree as xml};
 use pretty_assertions::assert_eq;
-use regforms::assemble::{Numbering, assemble};
-use regforms::document::DocState;
-use regforms::period::ReportPeriod;
-use regforms::tax_office::TaxOffice;
-use regforms::taxpayer::{Taxpayer, TaxpayerKind};
-use regforms::{FillRequest, xml};
 
 use super::common::*;
 
@@ -33,6 +33,7 @@ fn taxpayer(org: Id) -> Taxpayer {
         name: "ТОВАРИСТВО З ОБМЕЖЕНОЮ ВІДПОВІДАЛЬНІСТЮ \"ПРИКЛАД ТРЕЙД\"".into(),
         ipn: "123456789012".into(),
         address: "м. Київ, вул. Прикладна, буд. 1".into(),
+        stat_address: Default::default(),
         zip: "01001".into(),
         phone: String::new(),
         email: String::new(),
@@ -44,9 +45,9 @@ fn taxpayer(org: Id) -> Taxpayer {
         kopfg: String::new(),
         legal_form: String::new(),
         employees: None,
-        director_name: engine::kernel::SignatoryName::of("Іван ПЕТРЕНКО"),
+        director_name: module_sdk_ledger::kernel::SignatoryName::of("Іван ПЕТРЕНКО"),
         director_rnokpp: "1234567890".into(),
-        accountant_name: engine::kernel::SignatoryName::of("Олена ШЕВЧУК"),
+        accountant_name: module_sdk_ledger::kernel::SignatoryName::of("Олена ШЕВЧУК"),
         accountant_rnokpp: "2345678901".into(),
         // The office of Kyiv as the set `engine.tax_offices` gives it (SPR_STI).
         tax_office: TaxOffice {
@@ -74,13 +75,14 @@ fn request(org: Id, form: &str, month: u32, today: &str, doc_id: Option<Id>) -> 
         sequence: 1,
         submission_key: None,
         previous: None,
+        corrected_receipt: None,
         linked_to: None,
     }
 }
 
 fn regforms_app(today: &str) -> TestApp {
     TestApp::builder()
-        .platform(regforms::RegformsModule)
+        .platform(module_sdk_ledger::xml::RegformsModule)
         .module(mod_payroll::PayrollModule)
         .today(date(today))
         .build()
@@ -137,6 +139,9 @@ fn xml4_j0500111_with_d1_and_4df_equals_the_samples() {
     assert!(a.passed(), "{:?}", a.issues);
     assert_eq!(a.files.len(), 3);
     assert_eq!(a.files[0].xml, sample("J0500111", "sample.xml"));
+    // Графа 26 is «0» for an ordinary contract: «ознака «0» — якщо до працівника не застосовуються
+    // умови статті 21-1 … Кодексу законів про працю України» (Порядок № 4 у ред. № 243, розд. II,
+    // підрозд. 2, п. 1, опис графи 26; zakon.rada.gov.ua z0111-15).
     assert_eq!(a.files[1].xml, sample("J0500111", "sample-J0510111.xml"));
     assert_eq!(a.files[2].xml, sample("J0500111", "sample-J0510411.xml"));
     assert_eq!(
@@ -191,7 +196,11 @@ fn xml4_j0500110_for_june_2026_equals_the_samples() {
     assert!(a.passed(), "{:?}", a.issues);
     assert_eq!(a.files.len(), 3);
     assert_eq!(a.files[0].xml, sample("J0500110", "sample.xml"));
+    // Графа 26 is «0» as in the edition in force (Порядок № 4, розд. II, підрозд. 2, п. 1). The form
+    // of наказ № 39 has the same column; the wording of its description in that edition is not read
+    // (unverified).
     assert_eq!(a.files[1].xml, sample("J0500110", "sample-J0510110.xml"));
+    // The footer of 4ДФ in the edition of наказ № 39 counts its rows and its persons: one of each.
     assert_eq!(a.files[2].xml, sample("J0500110", "sample-J0510410.xml"));
     assert_eq!(
         a.files[0].file_name,

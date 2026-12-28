@@ -37,6 +37,43 @@ typedef CatalogCardOpener = Future<CatalogItem?> Function(
 /// not offer «Створити» (a picker shown on its own, as in some tests).
 final catalogCardOpenerProvider = Provider<CatalogCardOpener?>((ref) => null);
 
+/// Opens the card of the item [id] of catalog [type] over the page, for a
+/// screen of a module that refers to the item; completes when it is closed.
+/// Nothing opens where there is no card ([catalogCardOpenerProvider]).
+Future<void> openCatalogItem(
+  BuildContext context,
+  WidgetRef ref, {
+  required String type,
+  required String id,
+}) async {
+  await ref.read(catalogCardOpenerProvider)?.call(context, (
+    type: type,
+    id: id,
+    org: null,
+    choice: null,
+    initialName: null,
+    isGroup: false,
+    subtype: null,
+  ));
+}
+
+/// Opens «Історія змін» of the item [id] of catalog [type] over the page and
+/// completes when it is closed: with the item if an earlier version was
+/// restored. [title] names the item («Працівник: …»).
+typedef CatalogHistoryOpener = Future<CatalogItem?> Function(
+  BuildContext context, {
+  required String type,
+  required String id,
+  required String title,
+});
+
+/// The history dialog of `features/history`, passed to the screens of the
+/// modules (which import only the core). `null` where there is no history (a
+/// screen shown on its own, as in some tests).
+final catalogHistoryOpenerProvider = Provider<CatalogHistoryOpener?>(
+  (ref) => null,
+);
+
 /// Opens the document [id] (its form, over the current page) and completes when
 /// it is closed. Runs on Ctrl+Shift+F4 (and on F4 in a read-only field) of a
 /// field that references a document.

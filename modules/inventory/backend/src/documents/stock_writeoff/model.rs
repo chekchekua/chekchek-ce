@@ -3,25 +3,27 @@
 //! [`WriteoffLine`] with the write-off account and its subconto. The reason [`WriteoffReason`] and
 //! the account of a row [`WriteoffAccount`] are enums of codes.
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind, IncomeItem, Item, Warehouse};
-use engine::kinds::Counterparty;
-use engine::meta::PartyRole;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldEnum, Ref};
-use kernel::Percent;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{
+    CounterpartyData, CounterpartyKind, IncomeItem, Item, Warehouse,
+};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::meta::PartyRole;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum, Ref};
 
 use crate::documents::common::{GOODS_LABEL, not_group, stock_item};
 use crate::model::catalogs::NaturalLossNorm;
 
 pub use crate::documents::common::IssueTotals;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Списання товарів».
     pub StockWriteoff = "inventory.stock_writeoff"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     StockWriteoff => header = StockWriteoffHeader, tables = StockWriteoffTables, totals = IssueTotals
 );
 
@@ -45,6 +47,17 @@ pub enum WriteoffReason {
     Production,
     #[value(code = "OVERHEAD", label = "Загальновиробничі потреби")]
     Overhead,
+    /// The repair of sold goods under a warranty: at the expense of the provision for warranty
+    /// obligations (473, НП(С)БО 11 п. 16), or a selling expense if there is none (93, НП(С)БО 16
+    /// п. 19).
+    #[value(code = "WARRANTY_REPAIR", label = "Гарантійний ремонт")]
+    WarrantyRepair,
+    /// The stock used to build, make or improve a non-current asset (151–153, НП(С)БО 7 п. 8).
+    #[value(
+        code = "CAPITAL",
+        label = "Будівництво, виготовлення чи поліпшення необоротного активу"
+    )]
+    Capital,
     /// Goods destroyed (lost) by hostilities during martial law (947 «Втрати внаслідок воєнних
     /// дій»). This is not use outside the business activity, so there are no VAT liabilities; nor
     /// is it a shortage awaiting culprits, so there is no 072 (п. 32-1 підрозд. 2 розд. XX ПКУ,
@@ -75,8 +88,8 @@ pub enum WriteoffReason {
 /// «Уцінка запасів»), 375 (damages owed by a culpable person: the header of this document). The
 /// value of the issue follows the method of НП(С)БО 9 п. 16 (the calculator `inventory.costing`).
 ///
-/// The codes are those of the chart of accounts (`engine::acc`): an account the chart does not have
-/// cannot be written here.
+/// The codes are those of the chart of accounts (`module_sdk_ledger::acc`): an account the chart
+/// does not have cannot be written here.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WriteoffAccount {
     #[value(
@@ -256,7 +269,7 @@ pub struct StockWriteoffHeader {
     #[field(
         label = "Нараховувати ПЗ з ПДВ (п. 198.5 ПКУ)",
         // A VAT payer's on the document date.
-        applies = engine::Visibility::flag(engine::ProfileFlag::VatPayer),
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
         hint = "Використання не в господарській діяльності (п. 198.5 ПКУ): нестача понад норми природного убутку без документів про знищення, крадіжку чи форс-мажор — позначка стоїть сама, її можна зняти; псування за актом — без позначки (поставте, якщо дотримуєтеся позиції ДПС). ПЗ на ПДВ від собівартості списання (не нижче ціни придбання, п. 189.1 ПКУ) — Дт рахунку витрат Кт 641 (ПДВ) і зведена податкова накладна типу 13 останнім днем місяця",
         derived(
             crate::documents::derived::WRITEOFF_CONDITIONAL_SUPPLY,
@@ -275,7 +288,7 @@ pub struct StockWriteoffHeader {
                 .soft()
                 .message("Винна особа «{value}» — не фізична особа: нестачу зазвичай відшкодовує працівник чи інша фізична особа")
         ),
-        hint = "Особа, яка відшкодовує нестачу чи псування понад норми природного убутку: сума до відшкодування проводиться Дт 375 Кт 716",
+        hint = "Контрагент виду «Фізична особа»; на працівника створіть таку картку в довіднику «Контрагенти». Ця особа відшкодовує нестачу чи псування понад норми природного убутку: сума до відшкодування проводиться Дт 375 Кт 716",
         party(role = PartyRole::CULPABLE_PERSON, extra)
     )]
     pub culpable_person: Option<Ref<Counterparty>>,
@@ -333,7 +346,7 @@ pub struct WriteoffLine {
     /// The VAT base of a conditional supply (the purchase price).
     #[field(
         label = "База ПДВ (ціна придбання)",
-        applies = engine::Visibility::flag(engine::ProfileFlag::VatPayer),
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
         hint = "Лише для ПЗ за п. 198.5 ПКУ. Порожнє — собівартість списання; для уцінених запасів вкажіть ціну їх придбання: база не нижча за неї (п. 189.1 ПКУ)"
     )]
     pub vat_base: Option<Amount>,
@@ -348,13 +361,17 @@ impl WriteoffLine {
 }
 
 /// A row of «Розрахунок природного убутку» of a write-off with the reason «Природний убуток у межах
-/// норм» (computed on save): one norm from the catalog, the quantity issued from the warehouse
-/// between the previous count and the count of the write-off (наказ № 88, дод. 4 п. 4), and how
-/// much of the shortage of its group fits within the norm (Положення № 879, розд. IV п. 4).
+/// норм» (computed on save): an item short with its norm from the catalog, the quantity of it
+/// issued from the warehouse between its previous count and the count of the write-off (наказ № 88,
+/// дод. 4 п. 4, 8), and how much of its shortage fits within the norm (Положення № 879, розд. IV п. 4).
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct NaturalLossLine {
     #[field(label = "Норма", read_only)]
     pub norm: Option<Ref<NaturalLossNorm>>,
+    /// The item the norm is computed for (наказ № 88, дод. 4 п. 8); blank in a document of an
+    /// earlier version, which computed a norm for its whole group.
+    #[field(label = "Номенклатура", read_only)]
+    pub item: Option<Ref<Item>>,
     #[field(label = "Відпущено між інвентаризаціями", read_only)]
     pub issued: Option<Qty>,
     /// Petroleum products: the quantity received between the counts (постанова КМУ № 686).
@@ -373,7 +390,7 @@ pub struct NaturalLossLine {
     pub percent: Option<Percent>,
     #[field(label = "Природний убуток за нормою", read_only)]
     pub allowed: Option<Qty>,
-    #[field(label = "Нестача групи", read_only)]
+    #[field(label = "Нестача", read_only)]
     pub shortage: Option<Qty>,
     #[field(
         label = "Списано іншими документами за цією інвентаризацією",
@@ -394,4 +411,7 @@ pub struct StockWriteoffTables {
     pub goods: Vec<WriteoffLine>,
     #[table(label = NATURAL_LOSS_LABEL)]
     pub natural_loss: Vec<NaturalLossLine>,
+    /// The commission that draws the act up and signs it; on the basis of a count, the count's.
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }

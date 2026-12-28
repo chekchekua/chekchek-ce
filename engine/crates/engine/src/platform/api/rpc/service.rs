@@ -18,9 +18,11 @@ use super::plan::Lock;
 use super::tx::Inner;
 use crate::app::App;
 use crate::audit::export::{self, Export};
-use crate::audit::{AuditEntry, OpScope};
+use crate::audit::kinds::action_label;
+use crate::audit::{AuditEntity, AuditEntry, AuditKind, OpScope};
 use crate::ctx::{Actor, WriteCtx};
 use crate::error::Result;
+use crate::platform::ext::outbound;
 
 /// The receipt of a read that returned a file of personal data (`Receipt::File`): what
 /// [`App::record_export`] writes to the journal before the file is handed over. Made only by the
@@ -60,6 +62,7 @@ impl ServiceTx<'_> {
         conn: &mut Connection,
         body: impl for<'id> FnOnce(&ServiceTx<'id>) -> Result<ServiceEnd<'id, R>>,
     ) -> Result<R> {
+        let _in_transaction = outbound::enter();
         let tx = ServiceTx {
             inner: Inner::begin(conn, Lock::Write)?,
             brand: PhantomData,
@@ -109,11 +112,8 @@ impl App {
             let mut ctx = tx.ctx(self, actor);
             ctx.begin_op(OpScope {
                 method: method.to_string(),
-                kind: crate::audit::AuditKind::Base,
-                title: Some(crate::audit::kinds::action_label(
-                    crate::audit::AuditEntity::Base.code(),
-                    action,
-                )),
+                kind: AuditKind::Base,
+                title: Some(action_label(AuditEntity::Base.code(), action)),
                 params: crate::audit::redact::redact(
                     method,
                     &details,
@@ -126,15 +126,12 @@ impl App {
                     &self.hooks.audit_files,
                 )
                 .to_string(),
-                description: crate::audit::kinds::action_label(
-                    crate::audit::AuditEntity::Base.code(),
-                    action,
-                ),
+                description: action_label(AuditEntity::Base.code(), action),
                 request_id: None,
             });
             ctx.audit_entry(AuditEntry {
                 action,
-                entity: crate::audit::AuditEntity::Base.into(),
+                entity: AuditEntity::Base.into(),
                 entity_id: String::new(),
                 object_type: String::new(),
                 label: "База".into(),
@@ -229,18 +226,42 @@ impl App {
             let mut ctx = tx.ctx(self, actor);
             ctx.begin_op(OpScope {
                 method: method.to_string(),
-                kind: crate::audit::AuditKind::Users,
+                kind: AuditKind::Users,
                 title: Some(reason.to_string()),
                 params: "{}".into(),
-                description: crate::audit::kinds::action_label(
-                    crate::audit::AuditEntity::User.code(),
-                    "PASSWORD_SET",
-                ),
+                description: action_label(AuditEntity::User.code(), "PASSWORD_SET"),
                 request_id: None,
             });
             let user = ctx.set_password_with_reason(user_id, password, reason, only_unset)?;
             ctx.finish_audit()?;
             Ok(tx.commit(tx.written(), user))
+        })
+    }
+
+    /// Changes the webhook of an external service as `actor` (the server: `webhook.*`), in its own
+    /// journaled transaction under the write lock.
+    pub fn change_service_webhook(
+        &self,
+        conn: &mut Connection,
+        actor: &Actor,
+        method: &str,
+        code: &crate::ext::service::ServiceCode,
+        change: crate::ext::service::WebhookChange<'_>,
+    ) -> Result<crate::ext::service::Service> {
+        ServiceTx::scope(conn, |tx| {
+            let mut ctx = tx.ctx(self, actor);
+            let label = action_label(AuditEntity::Service.code(), change.action());
+            ctx.begin_op(OpScope {
+                method: method.to_string(),
+                kind: AuditKind::Users,
+                title: None,
+                params: "{}".into(),
+                description: label,
+                request_id: None,
+            });
+            let service = ctx.change_service_webhook(code, change)?;
+            ctx.finish_audit()?;
+            Ok(tx.commit(tx.written(), service))
         })
     }
 
@@ -260,13 +281,10 @@ impl App {
             let mut ctx = tx.ctx(self, actor);
             ctx.begin_op(OpScope {
                 method: method.to_string(),
-                kind: crate::audit::AuditKind::Users,
+                kind: AuditKind::Users,
                 title: None,
                 params: "{}".into(),
-                description: crate::audit::kinds::action_label(
-                    crate::audit::AuditEntity::User.code(),
-                    action,
-                ),
+                description: action_label(AuditEntity::User.code(), action),
                 request_id: None,
             });
             ctx.record_session_event(user_id, action, details)?;

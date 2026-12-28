@@ -55,6 +55,7 @@ fn surface() -> Vec<String> {
         data::<host::CatalogList>(),
         data::<host::ById>(),
         data::<host::RateOnDate>(),
+        data::<host::CostObjectHours>(),
         data::<host::RegisterRead>(),
         data::<host::RegisterWrite>(),
         data::<host::DraftDocument>(),

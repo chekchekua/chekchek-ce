@@ -25,32 +25,36 @@ pub mod print {
 }
 
 use crate::rules::notices::InventoryNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::app::ByDocType;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::registers::attrs;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::conditional;
 use std::collections::HashMap;
 
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::core_catalogs::{IncomeItem, Warehouse};
-use engine::document::Phase;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::{IncomeItem, Warehouse};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldSet, FromBasis, Kind, NoFields, Ref,
     Remainder, TableSet, Taken, TypedRow,
 };
 
-use super::inventory_count::{InventoryCount, InventoryCountHeader};
-use crate::documents::common::stock_moment;
+use super::inventory_count::{self, InventoryCount, InventoryCountHeader};
 use crate::extensions::item::group_of;
 use crate::model::accounts::StockAccounts;
-use crate::queries::book_balances::{book_balances, unit_cost};
+use crate::queries::book_balances::WarehouseBooks;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Залік пересортиці».
     pub RegradingOffset = "inventory.regrading_offset"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RegradingOffset => header = RegradingOffsetHeader, tables = RegradingOffsetTables, totals = NoFields
 );
 
@@ -64,7 +68,7 @@ pub struct RegradingOffsetHeader {
     #[field(
         label = "Нараховувати ПЗ з ПДВ (п. 198.5 ПКУ)",
         // A VAT payer's on the document date.
-        applies = engine::Visibility::flag(engine::ProfileFlag::VatPayer),
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
         hint = "Сумова різниця нестачі без винних — як нестача понад норми природного убутку (Положення № 879, розд. IV п. 5): ПЗ з ПДВ і зведена податкова накладна типу 13. Позначка стоїть сама, її можна зняти — тоді попередження",
         derived(crate::documents::derived::REGRADING_CONDITIONAL_SUPPLY, &["date"])
     )]
@@ -110,7 +114,7 @@ impl DocumentType for RegradingOffsetType {
         .printable()
         .based_on_type::<InventoryCount>()
         // The count only fills the warehouse and the rows: it names no deal.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(BasisDeal::Fills))
         .base_date(BaseDate::consumes(
             "зараховують лишки й нестачі, виявлені цією інвентаризацією",
         ))
@@ -125,7 +129,7 @@ impl DocumentType for RegradingOffsetType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -147,6 +151,20 @@ impl DocumentType for RegradingOffsetType {
         Ok(())
     }
 
+    /// The warning of an offset whose count no longer matches the books.
+    fn check_books(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        if phase == Phase::Commit && out.shows_warnings() {
+            out.notices(inventory_count::results_warning(ctx, doc)?);
+        }
+        Ok(())
+    }
+
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
         let h = RegradingOffsetHeader::read(&doc.header)?;
         let pairs = RegradingOffsetTables::read(&doc.tables)?.pairs;
@@ -158,7 +176,7 @@ impl DocumentType for RegradingOffsetType {
         // saturate: a blank mark is off (the fill sets it)
         let vat = h.conditional_supply.unwrap_or(false) && ctx.is_vat_payer(&doc.org, doc.date)?;
         // The rate of an item without one on its card: the basic rate on the date of the offset.
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = VatRates::on(ctx, doc.date)?;
         let mut set = MovementSet::new();
         for (i, pair) in pairs.iter().enumerate() {
             let price = lines
@@ -169,8 +187,8 @@ impl DocumentType for RegradingOffsetType {
             let surplus = price * pair.qty;
             let received = stock.of(ctx, &pair.surplus_item.id())?.into_account();
             let location = [h.warehouse.to_string()];
-            let mut place = engine::stock::ReceiveAttr {
-                place: engine::stock::PlaceAttr {
+            let mut place = module_sdk_ledger::stock::ReceiveAttr {
+                place: module_sdk_ledger::stock::PlaceAttr {
                     register: StockRecord::CODE,
                     location: &location,
                 },
@@ -179,29 +197,31 @@ impl DocumentType for RegradingOffsetType {
                 plus: Amount::ZERO,
             }
             .value();
-            let fixed = engine::stock::FixedAttr {
+            let fixed = module_sdk_ledger::stock::FixedAttr {
                 amount: surplus,
-                loss_account: engine::acc::SHORTAGES_AND_SPOILAGE.code(),
+                loss_account: module_sdk_ledger::acc::SHORTAGES_AND_SPOILAGE.code(),
                 loss_sub: &[shortage],
-                income_account: engine::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
+                income_account: module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
                 income_sub: &[income],
             }
             .value();
             if let Some(obj) = place.as_object_mut() {
-                obj.insert(engine::stock::FIXED.to_string(), fixed);
+                obj.insert(module_sdk_ledger::stock::FIXED.to_string(), fixed);
             }
             let mut attrs = serde_json::Map::new();
-            attrs.insert(engine::stock::RECEIVE_AS.to_string(), place);
+            attrs.insert(module_sdk_ledger::stock::RECEIVE_AS.to_string(), place);
             if vat {
                 attrs.insert(
                     crate::calculators::inventory_regrading::ATTR.to_string(),
-                    engine::platform::ledger::attrs::to_value(
-                        &crate::calculators::inventory_regrading::VatMark {
-                            // Uses the shared rule for the rate of an item
-                            // (`engine::vat::item_rate`).
-                            rate: engine::vat::item_rate_of(ctx, pair.shortage_item, &rates)?,
-                        },
-                    ),
+                    attrs::to_value(&crate::calculators::inventory_regrading::VatMark {
+                        // Uses the shared rule for the rate of an item
+                        // (`module_sdk_ledger::vat::item_rate`).
+                        rate: module_sdk_ledger::vat::item_rate_of(
+                            ctx,
+                            pair.shortage_item,
+                            &rates,
+                        )?,
+                    }),
                 );
             }
             let request =
@@ -245,7 +265,8 @@ pub fn count_figures(
     let Some(warehouse) = count.header.read(InventoryCountHeader::F.warehouse)? else {
         return Ok(HashMap::new());
     };
-    let books = book_balances(ctx, &count.org, warehouse, stock_moment(count))?;
+    let stock = WarehouseBooks::of(count, warehouse);
+    let books = stock.balances(ctx)?;
     let mut out = HashMap::new();
     for row in count
         .table_draft(super::inventory_count::InventoryCountTables::F.goods)
@@ -255,12 +276,19 @@ pub fn count_figures(
             continue;
         };
         // saturate: an item without a book balance has none
-        let (book_qty, book_amount) = books.get(&item).copied().unwrap_or_default();
+        let book = books.get(&item).copied().unwrap_or_default();
+        let price = stock.unit_cost(ctx, item, book)?;
         out.insert(
             item,
             CountFigure {
-                diff: actual - book_qty,
-                price: unit_cost(ctx, item, book_qty, book_amount)?,
+                diff: actual - book.0,
+                // An item without a cost in the warehouse has the value the count was saved with: a
+                // new count keeps zero (the check refuses the pair), and a count of an earlier
+                // version keeps its value, so a repost of its offset changes nothing.
+                price: match row.price {
+                    Some(kept) if price.is_zero() => kept,
+                    Some(_) | None => price,
+                },
             },
         );
     }
@@ -295,7 +323,7 @@ pub fn offsets_of(
 
 /// What the posted offsets among `docs` took: per item, the quantity offset from its shortage and
 /// the quantity offset from its surplus. [`offsets_of`] and the remainder of a count «на підставі»
-/// (the documents that took from it, `engine::typed::Taken`) share this one calculation.
+/// (the documents that took from it, `module_sdk_ledger::typed::Taken`) share this one calculation.
 pub fn offsets_in(docs: &[Document]) -> Result<(Offsets, Offsets)> {
     let mut short: HashMap<Ref<Item>, Qty> = HashMap::new();
     let mut surplus: HashMap<Ref<Item>, Qty> = HashMap::new();
@@ -320,13 +348,12 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .invariants()
         .based_on::<InventoryCount>();
     // The consolidated tax invoice of type 13 takes the shortage items of the pairs.
-    let rows: engine::vat::conditional::SupplyRows = supply_rows;
-    m.contribute::<engine::vat::conditional::ConditionalSupplyRows>(engine::app::ByDocType::of::<
-        RegradingOffset,
-    >(rows));
+    let rows: conditional::SupplyRows = supply_rows;
+    m.contribute::<conditional::ConditionalSupplyRows>(ByDocType::of::<RegradingOffset>(rows));
 }
 
-/// A goods row of a conditional supply (`engine::vat::conditional::SupplyRows`: `item` and `qty`).
+/// A goods row of a conditional supply (`module_sdk_ledger::vat::conditional::SupplyRows`: `item`
+/// and `qty`).
 #[derive(DocFields, Debug, Clone, PartialEq)]
 struct SupplyRow {
     #[field(no_meta)]
@@ -336,7 +363,7 @@ struct SupplyRow {
 }
 
 /// The goods of the conditional supply of an offset: the shortage items of its pairs.
-fn supply_rows(doc: &Document) -> Result<Vec<Row>> {
+fn supply_rows(_ctx: &dyn module_sdk_ledger::PostingReads, doc: &Document) -> Result<Vec<Row>> {
     let mut out = Vec::new();
     for p in doc.table_draft(RegradingOffsetTables::F.pairs).strict()? {
         let mut row = Row::new();
@@ -358,15 +385,37 @@ impl FromBasis<InventoryCount> for RegradingOffset {
     fn from_basis(
         count: &DocDraft<InventoryCount>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
+        inventory_count::refuse_changed(ctx, &count.doc)?;
         doc.date = count.doc.date;
         doc.header
             .write_opt(RegradingOffsetHeader::F.warehouse, count.header.warehouse);
         doc.comment = format!("Залік пересортиці за інвентаризацією {}", count.doc.number);
         Ok(taken.whole())
     }
+}
+
+/// Why the shortage of `a` and the surplus of `b` cannot be offset: they are not of one offset
+/// group (`None` if they are).
+fn different_groups(ctx: &dyn PostingReads, a: Ref<Item>, b: Ref<Item>) -> Result<Option<String>> {
+    let group = |item: Ref<Item>| -> Result<Option<String>> {
+        match ctx.catalog_item_opt(&item.id())? {
+            Some(c) => group_of(&c),
+            None => Ok(None),
+        }
+    };
+    let why = match (group(a)?, group(b)?) {
+        (Some(ga), Some(gb)) if ga == gb => return Ok(None),
+        (None, _) | (_, None) => "у товару не вказано групи заліку".to_string(),
+        (Some(x), Some(y)) => format!("групи заліку «{x}» і «{y}»"),
+    };
+    Ok(Some(format!(
+        "«{}» і «{}» не належать до однієї групи заліку пересортиці (Положення № 879, розд. IV п. 5 — запаси однакового найменування): {why}",
+        ctx.repr(&a.id().to_string())?,
+        ctx.repr(&b.id().to_string())?,
+    )))
 }
 
 /// Invariants of «Залік пересортиці»: it is entered «на підставі» a count; every pair has two
@@ -395,6 +444,7 @@ impl DocInvariants for RegradingOffset {
             ));
             return Ok(());
         }
+        inventory_count::check_results(ctx, &doc.doc, errors)?;
         let figures = count_figures(reads, &count)?;
         let (mut short_used, mut surplus_used) = offsets_of(reads, &count, Some(doc.doc.id))?;
         let path = |i: usize, field: &str| format!("{}[{i}].{field}", table.name());
@@ -419,29 +469,12 @@ impl DocInvariants for RegradingOffset {
                 ));
                 continue;
             }
-            let group = |item: Ref<Item>| -> Result<Option<String>> {
-                match ctx.catalog_item_opt(&item.id())? {
-                    Some(c) => group_of(&c),
-                    None => Ok(None),
-                }
-            };
-            match (group(a)?, group(b)?) {
-                (Some(ga), Some(gb)) if ga == gb => {}
-                (ga, gb) => {
-                    errors.push(FieldError::new(
-                        path(i, l.surplus_item.name()),
-                        row(&format!(
-                            "«{}» і «{}» не належать до однієї групи заліку пересортиці (Положення № 879, розд. IV п. 5 — запаси однакового найменування): {}",
-                            ctx.repr(&a.id().to_string())?,
-                            ctx.repr(&b.id().to_string())?,
-                            match (ga, gb) {
-                                (None, _) | (_, None) => "у товару не вказано групи заліку".to_string(),
-                                (Some(x), Some(y)) => format!("групи заліку «{x}» і «{y}»"),
-                            }
-                        )),
-                    ));
-                    continue;
-                }
+            if let Some(problem) = different_groups(ctx, a, b)? {
+                errors.push(FieldError::new(
+                    path(i, l.surplus_item.name()),
+                    row(&problem),
+                ));
+                continue;
             }
             let short = figures
                 .get(&a)
@@ -462,8 +495,8 @@ impl DocInvariants for RegradingOffset {
                         "інвентаризація {} виявила нестачу «{}» {}, з неї вже зараховано {}",
                         count.number,
                         ctx.repr(&a.id().to_string())?,
-                        engine::format::qty(short),
-                        engine::format::qty(*used_a)
+                        module_sdk_ledger::format::qty(short),
+                        module_sdk_ledger::format::qty(*used_a)
                     )),
                 ));
             } else if qty > over - *used_b {
@@ -473,13 +506,23 @@ impl DocInvariants for RegradingOffset {
                         "інвентаризація {} виявила надлишок «{}» {}, з нього вже зараховано {}",
                         count.number,
                         ctx.repr(&b.id().to_string())?,
-                        engine::format::qty(over),
-                        engine::format::qty(*used_b)
+                        module_sdk_ledger::format::qty(over),
+                        module_sdk_ledger::format::qty(*used_b)
                     )),
                 ));
             }
             *used_a += qty;
             *used_b += qty;
+            // An item missing from the count is refused above.
+            if figures.get(&b).is_some_and(|f| !f.price.is_positive()) {
+                errors.push(FieldError::new(
+                    path(i, l.surplus_item.name()),
+                    row(&format!(
+                        "надлишок «{}» не має облікової оцінки — на цьому складі товар ще не обліковувався. Спишіть нестачу документом «Списання товарів», а надлишок оприбуткуйте документом «Оприбуткування лишків» за оцінкою комісії",
+                        ctx.repr(&b.id().to_string())?
+                    )),
+                ));
+            }
         }
         Ok(())
     }

@@ -7,7 +7,7 @@ import '../../../core/format/period.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../closing_api.dart';
 import '../closing_impact.dart';
-import '../diagnostic_view.dart';
+import '../../../core/ui/diagnostic_view/diagnostic_view.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../../../core/ui/job_progress/job_progress.dart';
 
@@ -40,13 +40,19 @@ String impactBalanceDelta(String delta) {
   return '${v > 0 ? 'Дт' : 'Кт'} +${Fmt.amount(abs)}';
 }
 
-/// What differs after a repost, worded for the accountant: `primary` is the
-/// document's own entries and movements; another source is what a calculator or
-/// a closing step derives from it.
-String repostSource(String source) => switch (source) {
-  'primary' => 'проводки й рухи документа',
-  _ => 'розрахунок «$source»',
-};
+/// A figure of a trial repost by the kind of its resource; a difference
+/// ([signed]) shows its sign.
+String repostFigure(ResourceKind kind, String value, {bool signed = false}) {
+  final negative = value.startsWith('-');
+  final abs = negative ? value.substring(1) : value;
+  final text = switch (kind) {
+    ResourceKind.amount => Fmt.amount(abs),
+    ResourceKind.qty => Fmt.qty(abs),
+    ResourceKind.int_ => abs,
+  };
+  if (negative) return '−$text';
+  return signed ? '+$text' : text;
+}
 
 /// The impact of re-closing one month (`closing.impact.start`): the changed
 /// lines of the trial balance (balance before, after and the difference, and
@@ -62,9 +68,10 @@ String repostSource(String source) => switch (source) {
 ///
 /// With [onRepostCheck] the view also lists, on demand, the documents of the
 /// month that would give different entries after a repost because the program's
-/// rules changed since they were posted (`integrity.repost.start`, a dry run):
-/// «Перевірити документи», then the table `grid:closing.impact.repost` or a
-/// note that there are none.
+/// rules or a card changed since they were posted (`integrity.repost.start`, a
+/// dry run): «Перевірити документи», then the table `grid:closing.impact.repost`
+/// (what each figure is and what it becomes, the document opens with
+/// [onOpenDocument]) or a note that there are none.
 class ClosingImpactView extends StatefulWidget {
   const ClosingImpactView({
     super.key,
@@ -73,6 +80,7 @@ class ClosingImpactView extends StatefulWidget {
     this.autofocus = false,
     this.takeFocus = false,
     this.onRepostCheck,
+    this.onOpenDocument,
   });
 
   final MonthImpact impact;
@@ -91,6 +99,10 @@ class ClosingImpactView extends StatefulWidget {
   /// passes a control to the call and shows its progress with «Скасувати»
   /// ([JobProgressView]).
   final Future<RepostCheck> Function(JobControl control)? onRepostCheck;
+
+  /// Opens a document of the trial repost by its id; `null` shows its name as
+  /// plain text.
+  final void Function(String id)? onOpenDocument;
 
   @override
   State<ClosingImpactView> createState() => _ClosingImpactViewState();
@@ -351,10 +363,15 @@ class _ClosingImpactViewState extends State<ClosingImpactView> {
       const SectionTitle.minor('Документи, що зміняться після перепроведення'),
       const SizedBox(height: DsSpace.sm),
       Text(
-        'Документи, проведені до оновлення програми, мають проводки за '
-        'тодішніми правилами. Перевірка перепроводить документи за '
-        '$period без збереження і називає ті, що дадуть інші проводки чи '
-        'рухи. Перепроведіть їх перед перезакриттям.',
+        'Перевірка перепроводить документи за $period без збереження і '
+        'показує ті, що дадуть інші проводки чи рухи: що є зараз і що стане; '
+        'документи пізніших місяців у переліку — ті, чий розрахунок '
+        'спирається на цей місяць. '
+        'Якщо причина — '
+        'оновлення програми, перепроведіть їх перед перезакриттям. Якщо '
+        'змінили рахунок чи підрозділ у картці працівника або договору, не '
+        'перепроводьте: витрати місяця перейдуть на нове місце. Поверніть '
+        'у картці попереднє значення.',
         style: muted,
       ),
       const SizedBox(height: DsSpace.sm),
@@ -399,31 +416,7 @@ class _ClosingImpactViewState extends State<ClosingImpactView> {
             ),
           )
         else ...[
-          if (r.differences.isNotEmpty)
-            _wide(
-              SimpleTable(
-                key: const Key('closing-impact-repost'),
-                semanticsId: 'closing.impact.repost',
-                columns: const [
-                  SimpleColumn('Документ', id: 'document'),
-                  SimpleColumn(
-                    'Дата',
-                    id: 'date',
-                    width: IntrinsicColumnWidth(),
-                  ),
-                  SimpleColumn('Що зміниться', id: 'sources'),
-                ],
-                rows: [
-                  for (final d in r.differences)
-                    [
-                      SimpleCell(d.title),
-                      SimpleCell(Fmt.date(d.date)),
-                      SimpleCell(d.sources.map(repostSource).join(', ')),
-                    ],
-                ],
-              ),
-              minWidth: 640,
-            ),
+          if (r.differences.isNotEmpty) _repostTable(r.differences),
           if (r.errors.isNotEmpty) ...[
             const SizedBox(height: DsSpace.sm),
             NoticeBanner(
@@ -437,6 +430,86 @@ class _ClosingImpactViewState extends State<ClosingImpactView> {
         ],
       ],
     ];
+  }
+
+  /// What the repost of each document changes, a row per figure; the document
+  /// and its date are on its first row.
+  Widget _repostTable(List<RepostDifference> differences) => _wide(
+    SimpleTable(
+      key: const Key('closing-impact-repost'),
+      semanticsId: 'closing.impact.repost',
+      columns: const [
+        SimpleColumn('Документ', id: 'document'),
+        SimpleColumn('Дата', id: 'date', width: IntrinsicColumnWidth()),
+        SimpleColumn('Проводка чи регістр', id: 'place'),
+        SimpleColumn('Аналітика', id: 'analytics'),
+        SimpleColumn('Показник', id: 'measure', width: IntrinsicColumnWidth()),
+        SimpleColumn(
+          'Було',
+          id: 'before',
+          numeric: true,
+          width: IntrinsicColumnWidth(),
+        ),
+        SimpleColumn(
+          'Стане',
+          id: 'after',
+          numeric: true,
+          width: IntrinsicColumnWidth(),
+        ),
+        SimpleColumn(
+          'Різниця',
+          id: 'delta',
+          numeric: true,
+          width: IntrinsicColumnWidth(),
+        ),
+      ],
+      rows: [
+        for (final d in differences) ...[
+          if (d.changes.isEmpty)
+            [
+              _repostDocument(d),
+              SimpleCell(Fmt.date(d.date)),
+              SimpleCell(
+                'Суми й рахунки ті самі, зміниться опис або ознаки: '
+                '${d.what}',
+              ),
+              for (var i = 0; i < 5; i++) const SimpleCell(''),
+            ],
+          for (final (i, c) in d.changes.indexed)
+            [
+              i == 0 ? _repostDocument(d) : const SimpleCell(''),
+              SimpleCell(i == 0 ? Fmt.date(d.date) : ''),
+              SimpleCell(c.place),
+              SimpleCell(c.analytics),
+              SimpleCell(c.measure),
+              SimpleCell(repostFigure(c.kind, c.before)),
+              SimpleCell(repostFigure(c.kind, c.after)),
+              SimpleCell(repostFigure(c.kind, c.delta, signed: true)),
+            ],
+          if (d.changes.isNotEmpty && d.changesTotal > d.changes.length)
+            [
+              const SimpleCell(''),
+              const SimpleCell(''),
+              SimpleCell('Ще змін: ${d.changesTotal - d.changes.length}'),
+              for (var i = 0; i < 5; i++) const SimpleCell(''),
+            ],
+        ],
+      ],
+    ),
+    minWidth: 1100,
+  );
+
+  /// The name of the document: a button that opens it.
+  Widget _repostDocument(RepostDifference d) {
+    final open = widget.onOpenDocument;
+    if (open == null || d.document.isEmpty) return SimpleCell(d.title);
+    return keyedAction(
+      TextButton(
+        key: Key('closing-impact-repost-open-${d.document}'),
+        onPressed: () => open(d.document),
+        child: Text(d.title),
+      ),
+    );
   }
 
   /// [table] at least [minWidth] wide: a narrow box (a dialog, a small

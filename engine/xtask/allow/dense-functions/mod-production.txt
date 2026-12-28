@@ -1,0 +1,42 @@
+# The zone `mod-production` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/production/backend/src/closing/production_checks.rs 1
+modules/production/backend/src/closing/production_defects.rs 2
+modules/production/backend/src/closing/production_final_check.rs 1
+modules/production/backend/src/closing/production_level/defects.rs 1
+modules/production/backend/src/closing/production_level/division.rs 1
+modules/production/backend/src/closing/production_level/mod.rs 1
+modules/production/backend/src/closing/production_level/overhead.rs 1
+modules/production/backend/src/documents/allocation_base_input/mod.rs 1
+modules/production/backend/src/documents/aux_service_report/mod.rs 2
+modules/production/backend/src/documents/aux_service_report/print/aux_service_report_print.rs 2
+modules/production/backend/src/documents/common.rs 2
+modules/production/backend/src/documents/defect_act/print/defect_act_form.rs 1
+modules/production/backend/src/documents/material_issue/fill.rs 1
+modules/production/backend/src/documents/material_issue/mod.rs 1
+modules/production/backend/src/documents/material_issue/print/material_requisition.rs 2
+modules/production/backend/src/documents/planned_cost_setting/from_bom.rs 2
+modules/production/backend/src/documents/prod_division_setup/mod.rs 1
+modules/production/backend/src/documents/production_order/mod.rs 1
+modules/production/backend/src/documents/production_output/mod.rs 1
+modules/production/backend/src/documents/production_output/print/production_report_form.rs 3
+modules/production/backend/src/documents/wip_count/differences.rs 1
+modules/production/backend/src/documents/wip_count/fill.rs 1
+modules/production/backend/src/documents/wip_count/mod.rs 2
+modules/production/backend/src/documents/wip_count/print/wip_inventory_list.rs 2
+modules/production/backend/src/domain/calc.rs 2
+modules/production/backend/src/model/articles.rs 1
+modules/production/backend/src/model/catalogs/prod_bom.rs 1
+modules/production/backend/src/model/divisions.rs 1
+modules/production/backend/src/print/common.rs 1
+modules/production/backend/src/queries/month_data.rs 1
+modules/production/backend/src/reports/aux_services_report.rs 1
+modules/production/backend/src/reports/orders_progress.rs 2
+modules/production/backend/src/reports/overhead_allocation_sheet/mod.rs 1
+modules/production/backend/src/reports/production_cost_sheet/mod.rs 2
+modules/production/backend/src/reports/production_output_report.rs 1
+modules/production/backend/src/reports/wip_statement.rs 1
+modules/production/backend/src/rules/issues.rs 1
+modules/production/backend/src/setup/demo.rs 4
+modules/production/backend/src/setup/samples.rs 1

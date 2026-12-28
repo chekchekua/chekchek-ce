@@ -3,17 +3,18 @@
 //! in м. Київ). The kinds of activity are the classes of the core classifier `kved` (ДК 009:2010,
 //! all 615 classes).
 
-use engine::core_catalogs::{ExpenseItemData, TaxData};
-use engine::kinds::{ExpenseItem, Tax};
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, TaxData};
+use module_sdk_ledger::kinds::{ExpenseItem, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
-use engine::accounting::cash::treasury;
+use module_sdk_ledger::cash::treasury;
 
 use crate::model::taxes::{FopExpense, FopTax};
 
 /// The Treasury account in м. Київ (for the city as a whole) that the tax is paid to on `date`
-/// (`engine::accounting::cash::treasury`). It covers the military levy of a FOP and of a legal
+/// (`module_sdk_ledger::cash::treasury`). It covers the military levy of a FOP and of a legal
 /// entity on the single tax, and the military levy of a FOP on the general system; the last one
 /// goes to the account of the row 11011001 (річне декларування) in the list of ГУ ДПС у м. Києві,
 /// while its item keeps the code 11011000 of the classification (the classification has no
@@ -62,7 +63,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
             // The sub-account of the kind of the payment (Інструкція № 291, рах. 64, 65).
             data.write(
                 TaxData::F.account,
-                engine::typed::Account::parse(t.root().code(), &ctx.chart()?)?,
+                Account::parse(t.root().code(), &ctx.chart()?)?,
             );
             data.write(TaxData::F.budget_code, t.budget_code().to_string());
             if let Some(a) = kyiv_account(&accounts, t, today) {
@@ -72,7 +73,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
                 data.write(TaxData::F.payee_code, a.payee_code);
                 data.write(TaxData::F.payee_iban, a.iban);
             }
-            engine::seeding::ensure_catalog_item(
+            module_sdk_ledger::seeding::ensure_catalog_item(
                 ctx,
                 Tax::CODE,
                 t.code(),
@@ -91,9 +92,9 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
             // The accruals of the taxes of the payer go to 949 (the technical ledger of a FOP).
             data.write(
                 ExpenseItemData::F.account,
-                engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+                module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
             );
-            engine::seeding::ensure_catalog_item(
+            module_sdk_ledger::seeding::ensure_catalog_item(
                 ctx,
                 ExpenseItem::CODE,
                 e.code(),

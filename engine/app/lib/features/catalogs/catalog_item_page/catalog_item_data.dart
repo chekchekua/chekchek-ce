@@ -12,6 +12,7 @@ import '../../../core/ui/form_builder/form_focus_place.dart';
 import '../../../core/rpc/rpc_exception.dart';
 import '../../../core/session.dart';
 import '../../../core/validation/form_validation.dart';
+import 'catalog_screen_edits.dart' show catalogItemWithLinks;
 import 'catalog_tables.dart';
 
 /// What a card of a catalog item opens on.
@@ -58,7 +59,7 @@ class CatalogItemSource {
 }
 
 /// The item a card shows: the saved one, a copy (F9: the source's data with its
-/// own code and version) or a new one. A new element always starts from
+/// own code and version, without the values of the external services) or a new one. A new element always starts from
 /// `catalog.new`, which gives the values offered to its organization
 /// (`fieldStates.options`). A card opened from a field also passes the field's
 /// conditions and the typed text, which the server puts in the name or, if it
@@ -77,7 +78,7 @@ Future<CatalogItem> loadCatalogItem(
       name: src.name,
       parent: src.parent,
       isGroup: src.isGroup,
-      data: deepCopyMap(src.data),
+      data: withoutServiceValues(deepCopyMap(src.data)),
       subtype: src.subtype,
       subtypeRepr: src.subtypeRepr,
     );
@@ -88,7 +89,7 @@ Future<CatalogItem> loadCatalogItem(
       ? await _template(ref, meta, s)
       : null;
   final typedName = meta.nameComputed ? null : s.initialName;
-  return CatalogItem(
+  final item = CatalogItem(
     name: template?.name ?? typedName ?? '',
     parent: template?.parent ?? s.parent,
     isGroup: s.group,
@@ -99,6 +100,37 @@ Future<CatalogItem> loadCatalogItem(
     subtype: template?.subtype ?? s.subtype,
     subtypeRepr: template?.subtypeRepr,
   );
+  return s.group || s.prefill.isEmpty
+      ? item
+      : _withPrefillLinks(api, meta, item, s);
+}
+
+/// The new [item] with what follows from the values its address filled
+/// ([CatalogItemSource.prefill]): the currency of the settlements of the
+/// counterparty a new contract is opened for. The server derives them as after
+/// the same choice in the card (`choice.links.calculate`), so the card shows
+/// them at once, not after the next change. Without an answer the card opens as
+/// it is: the save derives the same.
+Future<CatalogItem> _withPrefillLinks(
+  LedgerApi api,
+  CatalogTypeMeta meta,
+  CatalogItem item,
+  CatalogItemSource s,
+) async {
+  try {
+    final links = await api.choiceLinks((
+      form: ChoiceForm.catalog(meta.code),
+      field: '',
+      table: null,
+      org: item.data['org']?.toString() ?? s.org,
+      date: null,
+      values: {...item.data, 'code': item.code, 'name': item.name},
+      row: null,
+    ), s.prefill.keys.toList());
+    return catalogItemWithLinks(item, links, opened: FieldStates.empty);
+  } on Object {
+    return item;
+  }
 }
 
 /// The `extra` of the address a new item gets on its first save, if its card
@@ -358,6 +390,9 @@ List<FieldMessage> validateCatalogCard(CatalogTypeMeta meta, CatalogItem item) {
         continue;
       }
     }
+    // A blank cell of a table part: the check of the table parts below names it
+    // once, by the state of its row.
+    if (_blankCell(item.data, name)) continue;
     seen.add(name);
     out.add(m);
   }
@@ -394,10 +429,21 @@ List<FieldMessage> validateCatalogCard(CatalogTypeMeta meta, CatalogItem item) {
   return out;
 }
 
+/// Whether [path] is a cell of a table part of [data] left blank
+/// (`materials[0].item`).
+bool _blankCell(JsonMap data, String path) {
+  final m = _rowPath.firstMatch(path);
+  if (m == null) return false;
+  final rows = catalogTableRows(data, m.group(1)!);
+  final i = int.parse(m.group(2)!);
+  return i < rows.length && _empty(rows[i][m.group(3)!]);
+}
+
 /// Applies the `choice.links.calculate` [changes] to the catalog item [data]. A
 /// path is a data field (`division`, also written `data.division`) or a field
 /// in a row of a data table (`materials[2].item`); a reference gets its
-/// `<name>$`.
+/// `<name>$`. A new cost address drops the names of the values of the old one
+/// (`expense.analytics.expense_item$`).
 JsonMap applyChoiceChanges(JsonMap data, List<ChoiceChange> changes) {
   final out = deepCopyMap(data);
   for (final c in changes) {
@@ -415,7 +461,9 @@ JsonMap applyChoiceChanges(JsonMap data, List<ChoiceChange> changes) {
       rows[i] = target;
       name = m.group(3)!;
     }
-    target[name] = c.value;
+    target
+      ..removeWhere((k, _) => k.startsWith('$name.') && k.endsWith(r'$'))
+      ..[name] = c.value;
     final reprKey = '$name\$';
     if (c.repr != null || target.containsKey(reprKey)) target[reprKey] = c.repr;
   }

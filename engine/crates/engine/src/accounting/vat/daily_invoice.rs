@@ -143,6 +143,10 @@ pub struct DayInvoiceLine<K> {
 /// scale of a price: 259,00 / 1,2 = 215,8333). `vat` is the VAT of the net total of the rate
 /// ([`day_vat`]); [`line_vats`] distributes it over the lines, so they add up to it. Fully returned
 /// goods give no line.
+///
+/// A check without a quantity (a kiosk that keeps its goods by the sum) makes the quantity of its
+/// line unknown: the line stays, with its amount and its VAT, and its `qty` is zero. Only the Z-report
+/// can tell the quantity, and графа 6 of a tax invoice may not be blank, so no invoice is made of it.
 pub fn day_invoice_lines<K: Clone + PartialEq>(
     rates: &VatRates,
     rate: VatRate,
@@ -153,14 +157,14 @@ pub fn day_invoice_lines<K: Clone + PartialEq>(
     // Takes the sales first, then the returns. A return goes to the line of the same goods at the
     // same price, or else to a line of the same goods (a price rounded differently in the check).
     let (sales, returns): (Vec<usize>, Vec<usize>) =
-        (0..checks.len()).partition(|&n| checks[n].qty.is_positive());
+        (0..checks.len()).partition(|&n| checks[n].gross.is_positive());
     for n in sales.into_iter().chain(returns) {
         let c = &checks[n];
         let exact = lines
             .iter()
             .position(|l| l.key == c.key && l.net_price == c.price);
         let found = exact.or_else(|| {
-            (!c.qty.is_positive())
+            (!c.gross.is_positive())
                 .then(|| lines.iter().position(|l| l.key == c.key))
                 .flatten()
         });
@@ -181,7 +185,12 @@ pub fn day_invoice_lines<K: Clone + PartialEq>(
             }),
         }
     }
-    lines.retain(|l| l.gross.is_positive() && l.qty.is_positive());
+    for l in &mut lines {
+        if l.checks.iter().any(|&n| checks[n].qty.is_zero()) {
+            l.qty = Qty::ZERO;
+        }
+    }
+    lines.retain(|l| l.gross.is_positive());
     let grosses: Vec<Amount> = lines.iter().map(|l| l.gross).collect();
     let vats = line_vats(rates, rate, &grosses, vat);
     // The price with VAT / (1 + rate); a rate that bears no VAT: the price of the check.
@@ -287,6 +296,41 @@ mod tests {
                 a("1075"),
                 Price::new("107.5".parse().unwrap())
             )
+        );
+    }
+
+    #[test]
+    fn a_check_without_a_quantity_keeps_its_line_and_its_vat() {
+        // Квіти 10 × 120,00 і листівки 600,00 без кількості: 1 800,00, ПДВ 300,00
+        let rates = crate::accounting::testing::vat_rates_on(kernel::date!(2026, 11, 10));
+        let check = |key, price, qty, gross: &str| DayCheck {
+            key,
+            price: Price::from_int(price),
+            qty: Qty::from_int(qty),
+            gross: a(gross),
+        };
+        let sold = [
+            check("flowers", 120, 10, "1200"),
+            check("cards", 0, 0, "600"),
+        ];
+        let lines = day_invoice_lines(&rates, VatRate::Twenty, &sold, a("300"));
+        let of = |l: &DayInvoiceLine<&'static str>| (l.key, l.qty, l.gross, l.vat);
+        assert_eq!(
+            lines.iter().map(of).collect::<Vec<_>>(),
+            vec![
+                ("flowers", Qty::from_int(10), a("1200"), a("200")),
+                ("cards", Qty::ZERO, a("600"), a("100")),
+            ]
+        );
+        // Повернення квітів на 240,00 без кількості: скільки штук лишилося продано, невідомо
+        let returned = [
+            check("flowers", 120, 10, "1200"),
+            check("flowers", 0, 0, "-240"),
+        ];
+        let lines = day_invoice_lines(&rates, VatRate::Twenty, &returned, a("160"));
+        assert_eq!(
+            lines.iter().map(of).collect::<Vec<_>>(),
+            vec![("flowers", Qty::ZERO, a("960"), a("160"))]
         );
     }
 

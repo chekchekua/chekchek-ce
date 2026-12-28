@@ -8,22 +8,18 @@
 //! the units carried. Lines with an exemption chosen in the row are listed with the exemption and
 //! no liability, so the accountant sees every sale below cost.
 
-use std::collections::BTreeMap;
-
-use engine::accounting::reports::PeriodParams;
-use engine::accounting::reports::params::read;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::stock::COSTING;
-use engine::stock::register::{STOCK, StockRecord};
-use engine::typed::{
-    FieldSet, Ref, RegisterRecord, ReportParams, ReportRow, ReportRowValues, ReportTotals,
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::params::read;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::{
+    FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, ReportTotals,
 };
 
 use crate::documents::codes::SALES_INVOICE;
-use engine::vat::min_base::{
-    EXEMPT_REASONS, carried_writedown, line_liability, line_of as sale_line,
+use module_sdk_ledger::vat::min_base::{
+    EXEMPT_REASONS, line_liability, line_of as sale_line, row_prices,
 };
 
 pub const MIN_BASE_REPORT: &str = "trade.min_base";
@@ -97,92 +93,30 @@ impl Report for MinBaseReport {
             ascending: true,
             ..Default::default()
         })?;
-        let names = ctx.names();
         let mut result = ReportResult::new(
             "Продажі нижче ціни придбання (п. 188.1 ПКУ)",
             period_subtitle(from, to),
             MinBaseRow::columns(),
         );
-        let f = MinBaseRow::F;
-        // A document row leads to its document from these cells too, but only the name looks like a
-        // link.
-        let drilled = [f.diff.name(), f.vat.name()];
         let (mut total_diff, mut total_vat) = (Amount::ZERO, Amount::ZERO);
         for doc in docs {
-            let requests = ctx.recorder_costing_requests(&doc.id)?;
-            let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-            let mut cost_by_line: BTreeMap<i64, Amount> = BTreeMap::new();
-            for m in ctx.recorder_movements(&doc.id)? {
-                if m.register == STOCK && m.sign < 0 && m.source == COSTING {
-                    // The purchase price: the cost plus the write-down to NRV carried.
-                    *cost_by_line.entry(m.line_no).or_insert(Amount::ZERO) +=
-                        StockRecord::from_movement(&m)?.amount
-                            + carried_writedown(m.attrs.as_ref())?;
-                }
-            }
-            let mut children = Vec::new();
-            let (mut doc_diff, mut doc_vat) = (Amount::ZERO, Amount::ZERO);
-            for r in requests {
-                let Some(line) = sale_line(&r.request)? else {
-                    continue;
-                };
-                let Some(cost) = cost_by_line.get(&r.request.line_no).copied() else {
-                    continue;
-                };
-                let diff = cost - line.net;
-                if !diff.is_positive() || !line.rate.is_taxed() {
-                    continue;
-                }
-                let vat = line_liability(&rates, &line, cost)
-                    .map(|(_, v)| v)
-                    // saturate: no liability above the minimum base for the line (`line_liability` gives none): zero
-                    .unwrap_or_default();
-                let exempt = EXEMPT_REASONS
-                    .iter()
-                    .find(|(c, _)| *c == line.exempt)
-                    .map(|(_, l)| (*l).to_string())
-                    // saturate: a code that is not an exemption reason means no exemption (blank)
-                    .unwrap_or_default();
-                if exempt.is_empty() {
-                    doc_diff += diff;
-                    doc_vat += vat;
-                }
-                let row = MinBaseRow {
-                    name: names.get(&r.request.item.to_string()),
-                    qty: (!r.request.qty.is_zero()).then_some(r.request.qty),
-                    base: flow(line.net),
-                    cost: flow(cost),
-                    diff: flow(diff),
-                    rate: Some(format!("{} %", line.rate.code())),
-                    vat: flow(vat),
-                    exempt: Some(exempt),
-                };
-                children.push(ReportRow::of(1, &row).drill_row(
-                    f.name.name(),
-                    &drilled,
-                    &Drill::document(doc.id),
-                ));
-            }
-            if children.is_empty() {
+            let below = BelowCost::of(ctx, &doc)?;
+            if below.rows.is_empty() {
                 continue;
             }
-            total_diff += doc_diff;
-            total_vat += doc_vat;
+            total_diff += below.diff;
+            total_vat += below.vat;
             let title = ctx
                 .document_title(&doc.id)?
                 .unwrap_or_else(|| doc.number.clone());
             let group = MinBaseRow {
                 name: title,
-                diff: flow(doc_diff),
-                vat: flow(doc_vat),
+                diff: flow(below.diff),
+                vat: flow(below.vat),
                 ..MinBaseRow::default()
             };
-            let mut row = ReportRow::of(0, &group).style(RowStyle::Group).drill_row(
-                f.name.name(),
-                &drilled,
-                &Drill::document(doc.id),
-            );
-            row.children = children;
+            let mut row = drilled(ReportRow::of(0, &group).style(RowStyle::Group), &doc);
+            row.children = below.rows;
             result.rows.push(row);
         }
         // The report totals keep their zeros.
@@ -194,13 +128,83 @@ impl Report for MinBaseReport {
     }
 }
 
+/// Makes a row lead to its document: from the amounts too, but only the name looks like a link.
+fn drilled(row: ReportRow, doc: &Document) -> ReportRow {
+    let f = MinBaseRow::F;
+    row.drill_row(
+        f.name.name(),
+        &[f.diff.name(), f.vat.name()],
+        &Drill::document(doc.id),
+    )
+}
+
+/// The lines of a sale below the purchase price, and the totals of those with no exemption.
+struct BelowCost {
+    rows: Vec<ReportRow>,
+    diff: Amount,
+    vat: Amount,
+}
+
+impl BelowCost {
+    fn of(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Self> {
+        let names = ctx.names();
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
+        let requests = ctx.recorder_costing_requests(&doc.id)?;
+        let prices = row_prices(ctx, &doc.id, &requests)?;
+        let mut out = BelowCost {
+            rows: Vec::new(),
+            diff: Amount::ZERO,
+            vat: Amount::ZERO,
+        };
+        for r in requests {
+            let Some(line) = sale_line(&r.request)? else {
+                continue;
+            };
+            let goods = r.request.row_goods()?;
+            let Some(cost) = prices.get(&goods.line).copied() else {
+                continue;
+            };
+            let diff = cost - line.net;
+            if !diff.is_positive() || !line.rate.is_taxed() {
+                continue;
+            }
+
+            let vat = match line_liability(&rates, &line, cost) {
+                Some((_, vat)) => vat,
+                // No liability above the minimum base for the line.
+                None => Amount::ZERO,
+            };
+            let exempt = match EXEMPT_REASONS.iter().find(|(c, _)| *c == line.exempt) {
+                Some((_, label)) => (*label).to_string(),
+                None => String::new(),
+            };
+            if exempt.is_empty() {
+                out.diff += diff;
+                out.vat += vat;
+            }
+            let row = MinBaseRow {
+                name: names.get(&goods.item.to_string()),
+                qty: (!goods.qty.is_zero()).then_some(goods.qty),
+                base: flow(line.net),
+                cost: flow(cost),
+                diff: flow(diff),
+                rate: Some(format!("{} %", line.rate.code())),
+                vat: flow(vat),
+                exempt: Some(exempt),
+            };
+            out.rows.push(drilled(ReportRow::of(1, &row), doc));
+        }
+        Ok(out)
+    }
+}
+
 /// The places of the report in the menu, in order, registered with it as `Menu::place` (the
 /// metadata do not place the type). The tax base of п. 188.1 ПКУ concerns a VAT payer, so in
 /// «Продаж» only a payer sees the report, as with the section «ПДВ».
 pub(crate) fn placements() -> [Placement; 2] {
     [
         Placement::new("sales", "reports", 40)
-            .visible(Visibility::flag(engine::ProfileFlag::VatPayer)),
+            .visible(Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer)),
         Placement::new("vat", "reports", 90),
     ]
 }

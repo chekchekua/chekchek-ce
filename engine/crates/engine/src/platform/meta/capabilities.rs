@@ -427,6 +427,20 @@ impl AppBuilder {
             }
         }
     }
+
+    /// Marks the types another type is entered on (`DocumentTypeMeta::is_basis`), after the optional
+    /// sources are resolved. A system type does not count: a person never enters it.
+    pub(crate) fn resolve_bases(&mut self) {
+        let bases: std::collections::BTreeSet<String> = self
+            .documents
+            .values()
+            .filter(|e| !e.meta.system)
+            .flat_map(|e| e.meta.based_on.iter().cloned())
+            .collect();
+        for e in self.documents.values_mut() {
+            e.meta.is_basis = bases.contains(&e.meta.code);
+        }
+    }
 }
 
 #[cfg(test)]

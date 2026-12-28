@@ -6,6 +6,7 @@ use kernel::{Amount, Date, Id, Percent, Rounding};
 use super::{NOT_WITHHELD_FINE_RATE, PersonSaleFields, SaleStatement, Seller, seller_of};
 use crate::Row;
 use crate::accounting::policy::NonresidentMovableSale;
+use crate::accounting::tax_treaty::LEVY_IS_WITHHELD;
 use crate::core_catalogs::{CounterpartyData, CounterpartyKind};
 use crate::error::Result;
 use crate::format::amount as format_amount;
@@ -159,11 +160,16 @@ fn nonresident_notice(
             relief_risk(ctx, date, statement, taxes)?.at(counterparty_field),
         ));
     }
-    if statement.treaty {
+    if let Some(treaty) = statement.treaty {
+        let of_code = super::general_rate(ctx, date)?;
+        let rates = (treaty.applied(of_code), of_code);
+        let due = statement.certificate.remarks(date, rates);
         return Ok(Some(
             Notice::new(
                 EngineSettlementNotice::MovableSaleTreatyExemption,
-                "Звільнення діє, лише якщо договір з країною продавця віддає право оподатковувати дохід від продажу рухомого майна країні резидентства, і лише за наявності довідки (п. 103.4 ПКУ). Військовий збір програма утримує: податкова вважає, що договори на нього не поширюються (ЗІР 103.02 № 43401)",
+                format!(
+                    "Звільнення діє, лише якщо договір з країною продавця віддає право оподатковувати дохід від продажу рухомого майна країні резидентства, і лише за наявності довідки (п. 103.4 ПКУ). {LEVY_IS_WITHHELD}{due}"
+                ),
             )
             .at(PersonSaleFields::F.treaty_exemption.name()),
         ));
@@ -203,7 +209,7 @@ fn nonresident_notice(
 }
 
 /// The relief of п. 173.2 ПКУ applied to a nonresident: what the enterprise pays if an audit reads
-/// п. 173.6 otherwise. Under a treaty that is the military levy alone.
+/// п. 173.6 otherwise. Under a treaty that exempts the income it is the military levy alone.
 fn relief_risk(
     ctx: &dyn crate::posting::BoundedReads,
     date: Date,
@@ -222,7 +228,7 @@ fn relief_risk(
         ),
         None => String::new(),
     };
-    let otherwise = if statement.treaty {
+    let otherwise = if statement.treaty.is_some() && pdfo.is_zero() {
         format!(
             "нерезидент платить податки з кожного продажу, від ПДФО звільнить міжнародний договір, а військовий збір {} підприємство сплатить своїм коштом",
             format_amount(due)

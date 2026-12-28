@@ -7,24 +7,31 @@
 //! The operations are those of [`super::OPS`], in its order, with the codes and labels of the
 //! shared [`Op`] (the four money documents are posted by `Op`): [`BankPaymentOpKind::op`].
 
-use engine::cash::HolderKind;
-use engine::kinds::{BankAccount, Contract, Counterparty, Employee, ExpenseItem, Tax};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{Account, DocFields, DocOperation, FieldEnum, Ref, SubcontoValue};
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{
+    BankAccount, Contract, Counterparty, Employee, ExpenseItem, SupplierInvoiceForPayment, Tax,
+};
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    Account, ByCap, DocFields, DocOperation, FieldEnum, Link, Ref, SubcontoValue,
+};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::BANK_PAYMENT;
 use crate::documents::money_common::model::{BankRequisites, MoneyTail, MoneyTotals};
-use crate::documents::money_common::{contract_choices, corr_account_choices};
+use crate::documents::money_common::{
+    SUPPLIER_INVOICE_FIELD, contract_choices, corr_account_choices, supplier_invoice_choices,
+};
 use crate::model::ops::Op;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Списання з банківського рахунку».
     pub BankPayment = "cash.bank_payment"
 );
-engine::typed_document!(BankPayment => header = BankPaymentHeader, totals = MoneyTotals);
+module_sdk_ledger::typed_document!(BankPayment => header = BankPaymentHeader, totals = MoneyTotals);
 
 /// The header of «Списання з банківського рахунку».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -81,6 +88,7 @@ pub enum PaymentCharges {
     order(
         counterparty,
         contract,
+        supplier_invoice,
         vat_rate,
         advance_vat_rate,
         vat_amount,
@@ -105,13 +113,22 @@ pub enum BankPaymentOp {
         /// its role depends on the operation (`Op::counterparty_role`).
         #[field(
             label = "Контрагент",
-            ctor = engine::core_catalogs::counterparty_ref("contract"),
+            ctor = module_sdk_ledger::core_catalogs::counterparty_ref("contract"),
+            meta = |f: FieldMeta| f.fill_from(SUPPLIER_INVOICE_FIELD, "counterparty"),
             party(role = SUPPLIER, settles)
         )]
         counterparty: Ref<Counterparty>,
         /// A contract with this counterparty, of the operation's kind, in the account's currency.
         #[field(label = "Договір", meta = |f| contract_choices(f, &BANK_PAYMENT))]
         contract: Ref<Contract>,
+        /// The invoice for payment of the supplier (a document of another module, by its
+        /// capability): the payment settles this invoice, not an older debt of the contract.
+        #[field(
+            label = "Рахунок постачальника",
+            hint = "Рахунок, який оплачується: сума гасить борг за ним або стає авансом за ним, а не погашає старіший борг за договором",
+            meta = supplier_invoice_choices
+        )]
+        supplier_invoice: Option<Link<Pays, ByCap<SupplierInvoiceForPayment>>>,
         /// The VAT is singled out only in settlements with counterparties.
         #[field(
             label = "Ставка ПДВ",
@@ -279,7 +296,7 @@ pub enum BankPaymentOp {
 }
 
 impl crate::documents::money_common::MoneyOpKind for BankPaymentOpKind {
-    const FIELD: engine::typed::FieldId<Self> = BankPaymentHeader::F.operation.any();
+    const FIELD: module_sdk_ledger::typed::FieldId<Self> = BankPaymentHeader::F.operation.any();
     fn op(self) -> Op {
         BankPaymentOpKind::op(self)
     }

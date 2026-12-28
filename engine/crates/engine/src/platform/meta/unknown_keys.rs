@@ -32,9 +32,13 @@
 //! **Previously saved bodies** (an earlier program version stored any key): saving a stored
 //! document or card drops the unknown keys it already holds with the same value, since the client
 //! sends back what it read and such a key is not a new input mistake ([`drop_document_keys`],
-//! [`drop_catalog_keys`]); a copy and a restored version drop every unknown key. The integrity rule
+//! [`drop_catalog_keys`]); a copy and a restored version drop every unknown key. In a build without a
+//! module that the database has seen (`crate::platform::modules_seen`), such keys may be the fields
+//! of its extensions, so the save puts the stored ones back after its checks
+//! ([`keep_document_keys`], [`keep_catalog_keys`]). The integrity rule
 //! «тіло відповідає структурі» names the unknown keys in stored bodies (`typed::bodies`).
 
+use crate::platform::meta::derived;
 use serde_json::Value;
 
 use crate::app::App;
@@ -42,6 +46,7 @@ use crate::document::Document;
 use crate::error::FieldError;
 use crate::fields::Row;
 use crate::meta::{CatalogTypeMeta, DocumentTypeMeta, FieldMeta, TableMeta};
+use crate::platform::ext::values;
 
 /// The error code for an unknown key.
 pub const UNKNOWN_FIELD: &str = "UNKNOWN_FIELD";
@@ -53,8 +58,9 @@ pub fn is_service_key(key: &str) -> bool {
     key.ends_with('$')
         || key.ends_with(crate::document::party::ROLE_SUFFIX)
         // The marks of derived fields, including those of fields that an extension adds.
-        || key == crate::platform::meta::derived::MANUAL
-        || key == crate::platform::meta::derived::DERIVED
+        || key == derived::MANUAL
+        || key == derived::DERIVED
+        || key == derived::BASIS
 }
 
 fn error(path: String, pointer: String, row_label: Option<&str>, key: &str) -> FieldError {
@@ -87,6 +93,9 @@ impl<'a> Known<'a> {
 
     fn contains(&self, key: &str) -> bool {
         is_service_key(key)
+            // A value of an external service has its own check (`ext::values`): against the
+            // declaration in the database, which this check does not read.
+            || values::is_key(key)
             || self.fields.iter().any(|f| f.name == key)
             || self.extra.iter().any(|k| k == key)
             || self.tables.iter().any(|t| t.name == key)
@@ -290,5 +299,115 @@ pub fn drop_catalog_keys(meta: &CatalogTypeMeta, data: &mut Row, old: Option<&Ro
                 );
             }
         }
+    }
+}
+
+/// The keys of `row` that are not known.
+fn unknown_part(known: Known<'_>, row: &Row) -> Row {
+    row.iter()
+        .filter(|(k, _)| !known.contains(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Puts back into `row` the unknown keys of its stored version.
+fn keep_row(known: Known<'_>, row: &mut Row, stored: &Row) {
+    for (k, v) in unknown_part(known, stored) {
+        row.entry(k).or_insert(v);
+    }
+}
+
+/// [`keep_row`] for the rows of a table part. A row has no identity, so its stored version is the
+/// one with the same known values; failing that, and if no row was added or removed, the one in the
+/// same place.
+fn keep_rows(known: Known<'_>, rows: &mut [&mut Row], stored: &[&Row]) {
+    if stored.iter().all(|s| unknown_part(known, s).is_empty()) {
+        return;
+    }
+    let same = |row: &Row, stored: &Row| {
+        let of = |r: &Row| -> Row {
+            r.iter()
+                .filter(|(k, v)| known.contains(k) && !is_service_key(k) && !v.is_null())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        of(row) == of(stored)
+    };
+    let unchanged_count = rows.len() == stored.len();
+    let mut free: Vec<bool> = vec![true; stored.len()];
+    let mut changed = Vec::new();
+    for (i, row) in rows.iter_mut().enumerate() {
+        match (0..stored.len()).find(|&j| free[j] && same(row, stored[j])) {
+            Some(j) => {
+                free[j] = false;
+                keep_row(known, row, stored[j]);
+            }
+            None => changed.push(i),
+        }
+    }
+    if !unchanged_count {
+        return;
+    }
+    for i in changed {
+        if free[i] {
+            keep_row(known, rows[i], stored[i]);
+        }
+    }
+}
+
+/// Puts back into the document being saved what its stored version `old` holds under keys that are
+/// not fields of this build: the fields and table parts that a module the build lacks added to the
+/// type. They stay as stored until a build with the module opens the document again.
+pub fn keep_document_keys(app: &App, meta: &DocumentTypeMeta, doc: &mut Document, old: &Document) {
+    let header = header_keys(app, meta);
+    keep_row(
+        Known::of(&meta.fields, &header),
+        &mut doc.header,
+        &old.header,
+    );
+    for (name, stored) in &old.tables {
+        let Some(t) = meta.table_meta(name) else {
+            doc.tables
+                .entry(name.clone())
+                .or_insert_with(|| stored.clone());
+            continue;
+        };
+        let Some(rows) = doc.tables.get_mut(name) else {
+            continue;
+        };
+        let keys = table_keys(app, &doc.doc_type, t);
+        keep_rows(
+            Known::of(&t.fields, &keys),
+            &mut rows.iter_mut().collect::<Vec<_>>(),
+            &stored.iter().collect::<Vec<_>>(),
+        );
+    }
+}
+
+/// [`keep_document_keys`] for a card's data.
+pub fn keep_catalog_keys(meta: &CatalogTypeMeta, data: &mut Row, old: &Row) {
+    let card = Known {
+        fields: &meta.fields,
+        tables: &meta.tables,
+        extra: &meta.service_keys,
+    };
+    keep_row(card, data, old);
+    for t in &meta.tables {
+        let (Some(Value::Array(rows)), Some(Value::Array(stored))) =
+            (data.get_mut(&t.name), old.get(&t.name))
+        else {
+            continue;
+        };
+        keep_rows(
+            Known::of(&t.fields, &t.service_keys),
+            &mut rows
+                .iter_mut()
+                .filter_map(Value::as_object_mut)
+                .collect::<Vec<_>>(),
+            &stored
+                .iter()
+                .filter_map(Value::as_object)
+                .collect::<Vec<_>>(),
+        );
     }
 }

@@ -3,14 +3,15 @@
 //! waybill up to that day.
 
 use crate::documents::waybill::Waybill;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::queries::tank_state::{self, TankState};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TankBalanceInput {
         org: ["required", "uuid"],
@@ -34,23 +35,27 @@ impl Query for TankBalanceGet {
     ];
     /// No such vehicle in the organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = TankBalanceInput;
     type Output = TankState;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: TankBalanceInput, ctx: &engine::ReadCtx<'_>) -> Result<TankState> {
+    fn execute(
+        &self,
+        input: TankBalanceInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<TankState> {
         tank_state::tank_state(
             ctx,
             &input.org,
-            engine::typed::Ref::new(*input.vehicle),
+            Ref::new(*input.vehicle),
             *input.date,
             input
                 .exclude_doc
-                .map(|d| engine::typed::AnyDocRef(Valid::into_inner(d))),
+                .map(|d| module_sdk_ledger::typed::AnyDocRef(Valid::into_inner(d))),
         )
     }
 }

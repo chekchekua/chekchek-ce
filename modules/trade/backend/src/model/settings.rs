@@ -1,9 +1,9 @@
 //! The settings of «Торгівля» in the program: habits of the program with no law behind them, each
 //! with the module's default.
 
-use engine::norms::NormGroup;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 /// The overdue-day intervals of the report «Стан розрахунків з контрагентами»: the upper bounds of
 /// the aging columns in ascending order; the last column is «понад» the last bound. The law names
@@ -42,6 +42,6 @@ pub const INVOICE_PAYMENT_DAYS: Setting<Days> = Setting::days(
 pub const DEFS: &[SettingDef] = &[AGING_INTERVALS_DAYS.def(), INVOICE_PAYMENT_DAYS.def()];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

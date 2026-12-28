@@ -18,11 +18,12 @@ use crate::accounting::tax_profile::{
     ProfileDraft, ProfileField, ProfileNorms, ProfileRules, TaxSystem,
 };
 use crate::catalog::{CardChecks, CatalogItem, CatalogType, Phase};
+use crate::document::requisites::PartyRequisites;
 use crate::error::{FieldError, Result};
 use crate::fields::Row;
-use crate::kinds::{Kved, Organization};
+use crate::kinds::{Kved, Organization, Warehouse};
 use crate::meta::sections::Visibility;
-use crate::meta::{CatalogTypeMeta, FieldCheck, FieldSemantic, TableMeta};
+use crate::meta::{CatalogTypeMeta, Condition, FieldCheck, FieldSemantic, TableMeta};
 use crate::notice::{EngineNotice, EngineRecordNotice, Notice};
 use crate::posting::PostingReads;
 use crate::typed::{
@@ -81,7 +82,7 @@ pub enum EsvPayerKind {
     Budget,
     #[value(
         code = "UTOG_UTOS",
-        label = "Підприємство УТОГ або УТОС (ч. 13 ст. 8 Закону № 2464-VI)"
+        label = "Підприємство УТОГ або УТОС (ч. 14 ст. 8 Закону № 2464-VI)"
     )]
     UtogUtos,
     #[value(
@@ -342,10 +343,16 @@ pub struct OrganizationData {
     #[field(
         closing_input,
         label = "Категорія підприємства (ручне визначення)",
+        applies = crate::Visibility::legal_entity(),
         hint = "Порожньо — категорія розраховується за показниками попереднього року"
     )]
     pub enterprise_category: Option<EnterpriseCategory>,
-    #[field(closing_input, label = "Склад фінансової звітності")]
+    #[field(
+        closing_input,
+        label = "Склад фінансової звітності",
+        // The statements are of a legal entity (Закон № 996-XIV ст. 2 ч. 1, ст. 11).
+        applies = crate::Visibility::legal_entity()
+    )]
     pub reporting_framework: Option<ReportingFramework>,
     #[field(protected, label = "Ознака платника ЄСВ", default_value(json!("EMPLOYER")))]
     pub esv_payer_kind: Option<EsvPayerKind>,
@@ -362,7 +369,9 @@ pub struct OrganizationData {
     #[field(
         closing_input,
         label = "Дата державної реєстрації",
-        hint = "Дата запису в ЄДР. Для резидента Дія Сіті, зареєстрованого в поточному році, межу 20 % для придбань у платників єдиного податку програма рахує від витрат поточного року (пп. 140.5.17, пп. 135.2.1.15 ПКУ)"
+        hint = "Дата запису в ЄДР. Для резидента Дія Сіті, зареєстрованого в поточному році, межу 20 % для придбань у платників єдиного податку програма рахує від витрат поточного року (пп. 140.5.17, пп. 135.2.1.15 ПКУ)",
+        // The date of a ФОП is in «Податковий статус», the only place that reads it.
+        visible_when(crate::meta::Condition::field_in(Self::F.kind, &[OrgKind::Legal.code()]))
     )]
     pub state_registration_date: Option<NaiveDate>,
     /// Details for the forms printed in English (an invoice, an act, a reconciliation act for a
@@ -395,6 +404,22 @@ pub struct OrganizationData {
     /// The profile flags ([`ORG_PROFILE_FLAGS`]).
     #[field(protected, label = "Є запаси і товари", default_value(json!(true)))]
     pub has_inventory: bool,
+    /// The warehouses of new documents ([`crate::stock::default_warehouse`]): one of them alone
+    /// serves both sides.
+    #[field(
+        protected,
+        label = "Склад для надходження",
+        hint = "Його бере нове надходження від постачальника й повернення постачальнику. Порожньо — діє склад для продажу; якщо немає обох, а складів кілька, склад обирають у документі",
+        visible_when(Condition::field_in(Self::F.has_inventory, &["true"]))
+    )]
+    pub receipt_warehouse: Option<Ref<Warehouse>>,
+    #[field(
+        protected,
+        label = "Склад для продажу",
+        hint = "Його беруть новий рахунок покупцю, реалізація й повернення від покупця. Порожньо — діє склад для надходження; якщо немає обох, а складів кілька, склад обирають у документі",
+        visible_when(Condition::field_in(Self::F.has_inventory, &["true"]))
+    )]
+    pub sales_warehouse: Option<Ref<Warehouse>>,
     #[field(closing_input, label = "Є власне виробництво", default_value(json!(false)))]
     pub has_production: bool,
     #[field(protected, label = "Є роздрібна торгівля", default_value(json!(false)))]
@@ -517,6 +542,38 @@ impl OrgKind {
 
 crate::typed_catalog!(Organization => OrganizationData);
 
+/// The details of the card that a document prints (Закон № 996-XIV ст. 9 ч. 2, 7): the
+/// document keeps those of the moment it was drawn up. Its bank account is not one of them: a
+/// reprinted invoice asks to pay to the account that is open now.
+pub(crate) fn register_requisites(app: &mut crate::app::AppBuilder) {
+    let f = OrganizationData::F;
+    app.party_requisites(PartyRequisites {
+        catalog: <Organization as crate::typed::Kind>::CODE,
+        fixed: vec![
+            f.kind.name(),
+            f.full_name.name(),
+            f.name_en.name(),
+            f.edrpou.name(),
+            f.ipn.name(),
+            f.branch_code.name(),
+            f.director.name(),
+            f.director_name.name(),
+            f.director_name_en.name(),
+            f.director_rnokpp.name(),
+            f.accountant.name(),
+            f.accountant_name.name(),
+            f.accountant_name_en.name(),
+            f.accountant_rnokpp.name(),
+        ],
+        dated: vec![f.vat_payer.name(), f.tax_system.name()],
+        fillable: vec![
+            vec![f.address.name(), f.zip.name(), f.address_en.name()],
+            vec![f.phone.name()],
+            vec![f.email.name()],
+        ],
+    });
+}
+
 /// Registers the field classes of the card. The closing fingerprint reads the `closing_input`
 /// fields of the card and of its extensions ([`crate::App::card_field_classes`]); changing the
 /// others leaves closed months as they are.
@@ -604,7 +661,7 @@ pub(crate) fn infer_org_kind(edrpou: &str) -> &'static str {
 pub const ACTIVITIES: &str = "activities";
 
 /// A card's kinds of activity as drafts (a malformed value is blank).
-fn activity_rows(data: &Row) -> Vec<<ActivityRow as FieldSet>::Draft> {
+pub(crate) fn activity_rows(data: &Row) -> Vec<<ActivityRow as FieldSet>::Draft> {
     data_rows(data, ACTIVITIES)
         .iter()
         // saturate(input): reads the kinds of activity of the card being saved before it is
@@ -620,7 +677,7 @@ fn activity_rows(data: &Row) -> Vec<<ActivityRow as FieldSet>::Draft> {
 /// * the only row of the table is the main one;
 /// * `kved` / `kvedName` are the code and the name of the main row's class.
 ///
-/// A code outside the classifier stays as it is, and [`activity_errors`] reports it.
+/// A code outside the classifier stays as it is, without a name, and [`activity_errors`] reports it.
 fn derive_main_activity(ctx: &dyn PostingReads, item: &mut CatalogItem) -> Result<()> {
     let f = FIELDS;
     let row = <ActivityRow as FieldSet>::F;
@@ -636,6 +693,7 @@ fn derive_main_activity(ctx: &dyn PostingReads, item: &mut CatalogItem) -> Resul
         .unwrap_or_default();
     if !item.data.contains_key(ACTIVITIES) && !code.is_empty() {
         let Some(class) = ctx.catalog_by_code(KVED, &code)? else {
+            item.data.unset(f.kved_name);
             return Ok(());
         };
         let mut r = Row::new();
@@ -696,7 +754,9 @@ fn activity_errors(item: &CatalogItem, errors: &mut Vec<FieldError>) {
     if rows.is_empty() {
         // saturate(input): `activity_errors` reads the input of a form, card or draft before it is
         // saved; the generic save check names a malformed field
-        if let Some(code) = item.data_draft::<OrganizationData>().value.kved {
+        let card = item.data_draft::<OrganizationData>().value;
+        // A code with a name is of the classifier: its table was refused by another check.
+        if let Some(code) = card.kved.filter(|_| card.kved_name.is_none()) {
             errors.push(data_error(
                 FIELDS.kved,
                 format!(
@@ -838,7 +898,8 @@ pub(super) fn organization_warnings(
 /// the accounts follow the payer's tax address is unverified). The program does not substitute the
 /// accounts of another community, because a Treasury account is a setting of a tax card and must
 /// not be invented; it names the cards instead. `None` if the organization is in Київ, its code by
-/// КАТОТТГ is unknown, or no card holds an account of Київ.
+/// КАТОТТГ is unknown, or no card of a tax it may owe ([`treasury::may_owe`]) holds an account of
+/// Київ.
 fn kyiv_tax_payees(ctx: &crate::ctx::ReadCtx<'_>, item: &CatalogItem) -> Result<Option<Notice>> {
     use crate::accounting::cash::treasury;
     let Some(katottg) = treasury::community_outside_kyiv(item)? else {
@@ -848,6 +909,9 @@ fn kyiv_tax_payees(ctx: &crate::ctx::ReadCtx<'_>, item: &CatalogItem) -> Result<
     let accounts = treasury::accounts(ctx)?;
     let mut cards: Vec<String> = Vec::new();
     for tax in ctx.catalog_items(<crate::kinds::Tax as crate::typed::Kind>::CODE, None)? {
+        if !treasury::may_owe(item, &tax.code)? {
+            continue;
+        }
         let card = tax.data_draft::<super::TaxData>().strict()?;
         // saturate: an unfilled detail is blank, so it is not an account of Київ
         let code = card.payee_code.unwrap_or_default();
@@ -981,6 +1045,8 @@ impl CatalogType for OrganizationCatalog {
                 &[
                     f.accounting_start_date.name(),
                     f.has_foreign_currency.name(),
+                    f.receipt_warehouse.name(),
+                    f.sales_warehouse.name(),
                 ],
             )
             // Flags for the areas of accounting: what the organization does.
@@ -1121,87 +1187,8 @@ impl CatalogInvariants for Organization {
         let f = FIELDS;
         let d = &card.data;
         let kind = OrgKind::of(item)?;
-        // The code by the kind: the types parse it (`kernel::Edrpou`, `kernel::Rnokpp`).
-        if let Some(edrpou) = d.edrpou.as_deref() {
-            match kind {
-                OrgKind::Legal if Edrpou::parse(edrpou).is_err() => errors.push(data_error(
-                    f.edrpou,
-                    "Код ЄДРПОУ юридичної особи має містити 8 цифр",
-                )),
-                OrgKind::Fop if Rnokpp::parse(edrpou).is_err() => errors.push(data_error(
-                    f.edrpou,
-                    "РНОКПП фізичної особи — підприємця має містити 10 цифр",
-                )),
-                OrgKind::Legal | OrgKind::Fop => {}
-            }
-        }
-        // saturate: a blank «Платник ПДВ» on the card means not a payer
-        let vat_payer = d.vat_payer.unwrap_or(false);
-        if vat_payer && d.ipn.is_none() {
-            errors.push(data_error(f.ipn, "Для платника ПДВ потрібно вказати ІПН"));
-        }
-        if let Some(ipn) = d.ipn.as_deref() {
-            // `kernel::IpnVat`: 12 digits for a legal entity, the РНОКПП (10) for a ФОП
-            // saturate: an ІПН that does not parse counts as missing (the field check reports it)
-            let parsed = IpnVat::parse(ipn).ok();
-            match kind {
-                OrgKind::Legal if !parsed.is_some_and(|p| !p.is_fop()) => errors.push(data_error(
-                    f.ipn,
-                    "ІПН платника ПДВ — юридичної особи має містити 12 цифр",
-                )),
-                OrgKind::Fop if parsed.is_none_or(|p| !p.is_fop()) => errors.push(data_error(
-                    f.ipn,
-                    "ІПН платника ПДВ — ФОП має містити 10 цифр (РНОКПП)",
-                )),
-                OrgKind::Fop if d.edrpou.as_deref().is_some_and(|code| ipn != code) => errors.push(
-                    data_error(f.ipn, "ІПН платника ПДВ — ФОП збігається з його РНОКПП"),
-                ),
-                OrgKind::Legal | OrgKind::Fop => {}
-            }
-        }
-        // Checks the legal combinations of the profile and the lower bound of the accounting: the
-        // single check that every surface uses (`tax_profile::rules`).
-        let verdict = ProfileRules::check(
-            &ProfileDraft {
-                kind,
-                // saturate: a blank system means the general one (the field's default)
-                system: d.tax_system.unwrap_or(OrgTaxSystem::General),
-                rate: None,
-                vat_payer,
-                // saturate: saving derives a blank flag from the kind (`ORG_FLAG_BY_KIND`); the
-                // rule reads it as «no»
-                has_employees: d.has_employees.unwrap_or(false),
-                diia: None,
-                date: d.accounting_start_date,
-                previous: None,
-                // The card has no state registration: the document «Податковий статус» has it.
-                at_state_registration: false,
-                forced_transition: false,
-                previous_registered_on: None,
-            },
-            &ProfileNorms {
-                floors: Some(crate::accounting::tax_profile::AccountingFloors::load(ctx)?),
-                ..ProfileNorms::default()
-            },
-        );
-        for p in verdict.errors() {
-            let field = match p.fields.first() {
-                Some(ProfileField::VatPayer) => f.vat_payer.name(),
-                Some(ProfileField::HasEmployees) => f.has_employees.name(),
-                Some(ProfileField::Date) => f.accounting_start_date.name(),
-                Some(
-                    ProfileField::TaxSystem
-                    | ProfileField::Kind
-                    | ProfileField::Rate
-                    | ProfileField::DiiaResident
-                    | ProfileField::DiiaStatusDate
-                    | ProfileField::DiiaSpecialFrom
-                    | ProfileField::Kveds,
-                )
-                | None => f.tax_system.name(),
-            };
-            errors.push(FieldError::new(format!("data.{field}"), p.message.clone()));
-        }
+        code_errors(d, kind, errors);
+        profile_errors(d, kind, ctx, errors)?;
         if let Some(koatuu) = d.koatuu.as_deref()
             && !(digits(koatuu) && (9..=10).contains(&koatuu.len()))
         {
@@ -1214,39 +1201,7 @@ impl CatalogInvariants for Organization {
             errors.push(data_error(f.kopfg, "Код за КОПФГ має містити 3 цифри"));
         }
         activity_errors(item, errors);
-        if let Some(zip) = d.zip.as_deref()
-            && let Err(e) = PostalCode::parse(zip)
-        {
-            // The type provides the message «Поштовий індекс має містити 5 цифр».
-            errors.push(data_error(f.zip, e.message()));
-        }
-        if let Some(phone) = d.phone.as_deref()
-            && !phone_ok(phone.trim())
-        {
-            errors.push(data_error(
-                f.phone,
-                "Телефон має містити від 7 до 15 цифр (дозволено «+», пробіли, дужки, дефіси)",
-            ));
-        }
-        if let Some(email) = d.email.as_deref()
-            && !email_ok(email.trim())
-        {
-            errors.push(data_error(f.email, "Некоректна адреса електронної пошти"));
-        }
-        for (field, value, label) in [
-            (f.director_rnokpp, &d.director_rnokpp, "РНОКПП керівника"),
-            (
-                f.accountant_rnokpp,
-                &d.accountant_rnokpp,
-                "РНОКПП головного бухгалтера",
-            ),
-        ] {
-            if let Some(v) = value
-                && Rnokpp::parse(v).is_err()
-            {
-                errors.push(data_error(field, format!("{label} має містити 10 цифр")));
-            }
-        }
+        contact_errors(d, errors);
         if d.employees.is_some_and(|n| n < 0) {
             errors.push(data_error(
                 f.employees,
@@ -1276,6 +1231,143 @@ impl CatalogInvariants for Organization {
         }
         branch_code_errors(item, errors);
         Ok(())
+    }
+}
+
+/// The codes of the organization by its kind: ЄДРПОУ or РНОКПП, and the ІПН of a VAT payer.
+fn code_errors(
+    d: &<OrganizationData as FieldSet>::Draft,
+    kind: OrgKind,
+    errors: &mut Vec<FieldError>,
+) {
+    let f = FIELDS;
+    // The code by the kind: the types parse it (`kernel::Edrpou`, `kernel::Rnokpp`).
+    if let Some(edrpou) = d.edrpou.as_deref() {
+        match kind {
+            OrgKind::Legal if Edrpou::parse(edrpou).is_err() => errors.push(data_error(
+                f.edrpou,
+                "Код ЄДРПОУ юридичної особи має містити 8 цифр",
+            )),
+            OrgKind::Fop if Rnokpp::parse(edrpou).is_err() => errors.push(data_error(
+                f.edrpou,
+                "РНОКПП фізичної особи — підприємця має містити 10 цифр",
+            )),
+            OrgKind::Legal | OrgKind::Fop => {}
+        }
+    }
+    if d.vat_payer == Some(true) && d.ipn.is_none() {
+        errors.push(data_error(f.ipn, "Для платника ПДВ потрібно вказати ІПН"));
+    }
+    if let Some(ipn) = d.ipn.as_deref() {
+        // `kernel::IpnVat`: 12 digits for a legal entity, the РНОКПП (10) for a ФОП
+        // saturate: an ІПН that does not parse counts as missing (the field check reports it)
+        let parsed = IpnVat::parse(ipn).ok();
+        match kind {
+            OrgKind::Legal if !parsed.is_some_and(|p| !p.is_fop()) => errors.push(data_error(
+                f.ipn,
+                "ІПН платника ПДВ — юридичної особи має містити 12 цифр",
+            )),
+            OrgKind::Fop if parsed.is_none_or(|p| !p.is_fop()) => errors.push(data_error(
+                f.ipn,
+                "ІПН платника ПДВ — ФОП має містити 10 цифр (РНОКПП)",
+            )),
+            OrgKind::Fop if d.edrpou.as_deref().is_some_and(|code| ipn != code) => errors.push(
+                data_error(f.ipn, "ІПН платника ПДВ — ФОП збігається з його РНОКПП"),
+            ),
+            OrgKind::Legal | OrgKind::Fop => {}
+        }
+    }
+}
+
+/// The legal combinations of the profile and the lower bound of the accounting: the single check
+/// that every surface uses (`tax_profile::rules`).
+fn profile_errors(
+    d: &<OrganizationData as FieldSet>::Draft,
+    kind: OrgKind,
+    ctx: &dyn PostingReads,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = FIELDS;
+    let verdict = ProfileRules::check(
+        &ProfileDraft {
+            kind,
+            // saturate: a blank system means the general one (the field's default)
+            system: d.tax_system.unwrap_or(OrgTaxSystem::General),
+            rate: None,
+            // saturate: a blank «Платник ПДВ» on the card means not a payer
+            vat_payer: d.vat_payer.unwrap_or(false),
+            // saturate: saving derives a blank flag from the kind (`ORG_FLAG_BY_KIND`); the
+            // rule reads it as «no»
+            has_employees: d.has_employees.unwrap_or(false),
+            diia: None,
+            date: d.accounting_start_date,
+            previous: None,
+            // The card has no state registration: the document «Податковий статус» has it.
+            at_state_registration: false,
+            forced_transition: false,
+            previous_registered_on: None,
+        },
+        &ProfileNorms {
+            floors: Some(crate::accounting::tax_profile::AccountingFloors::load(ctx)?),
+            ..ProfileNorms::default()
+        },
+    );
+    for p in verdict.errors() {
+        let field = match p.fields.first() {
+            Some(ProfileField::VatPayer) => f.vat_payer.name(),
+            Some(ProfileField::HasEmployees) => f.has_employees.name(),
+            Some(ProfileField::Date) => f.accounting_start_date.name(),
+            Some(
+                ProfileField::TaxSystem
+                | ProfileField::Kind
+                | ProfileField::Rate
+                | ProfileField::DiiaResident
+                | ProfileField::DiiaStatusDate
+                | ProfileField::DiiaSpecialFrom
+                | ProfileField::Kveds,
+            )
+            | None => f.tax_system.name(),
+        };
+        errors.push(FieldError::new(format!("data.{field}"), p.message.clone()));
+    }
+    Ok(())
+}
+
+/// The address, the contacts and the РНОКПП of the signatures.
+fn contact_errors(d: &<OrganizationData as FieldSet>::Draft, errors: &mut Vec<FieldError>) {
+    let f = FIELDS;
+    if let Some(zip) = d.zip.as_deref()
+        && let Err(e) = PostalCode::parse(zip)
+    {
+        // The type provides the message «Поштовий індекс має містити 5 цифр».
+        errors.push(data_error(f.zip, e.message()));
+    }
+    if let Some(phone) = d.phone.as_deref()
+        && !phone_ok(phone.trim())
+    {
+        errors.push(data_error(
+            f.phone,
+            "Телефон має містити від 7 до 15 цифр (дозволено «+», пробіли, дужки, дефіси)",
+        ));
+    }
+    if let Some(email) = d.email.as_deref()
+        && !email_ok(email.trim())
+    {
+        errors.push(data_error(f.email, "Некоректна адреса електронної пошти"));
+    }
+    for (field, value, label) in [
+        (f.director_rnokpp, &d.director_rnokpp, "РНОКПП керівника"),
+        (
+            f.accountant_rnokpp,
+            &d.accountant_rnokpp,
+            "РНОКПП головного бухгалтера",
+        ),
+    ] {
+        if let Some(v) = value
+            && Rnokpp::parse(v).is_err()
+        {
+            errors.push(data_error(field, format!("{label} має містити 10 цифр")));
+        }
     }
 }
 

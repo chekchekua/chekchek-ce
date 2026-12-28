@@ -11,19 +11,25 @@
 //!
 //! **What is checked.** For every tank of a vehicle (a place «Бак транспортного засобу» of a
 //! vehicle with «Місткість бака») whose fuel a document moves: the running quantity of each fuel in
-//! the tank over all its movements, after every moment, ≤ the capacity.
+//! the tank over all its movements ≤ the capacity, on the date of the document and later. An excess
+//! is the fault of the document only if the document itself leaves more fuel in the tank by that
+//! moment: a waybill that burns fuel is posted whatever refuels are entered after it. Later dates
+//! are checked up to the last issue from the tank: the refuels of a month are entered from the
+//! report of the filling stations before the waybills, and after the last waybill the balance still
+//! lacks the consumption.
 
+use module_sdk_ledger::kernel;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
-use engine::stock::register::StockRecord;
-use engine::typed::{Ref, ResourceValue};
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Ref, ResourceValue};
 
 use crate::documents::waybill::DOC_TYPE;
 use crate::model::catalogs::warehouse::fuel_place_of;
@@ -50,6 +56,59 @@ fn is_tank(ctx: &CheckCtx<'_>, place: &Id) -> Result<bool> {
     };
     memo.borrow_mut().insert(*place, tank);
     Ok(tank)
+}
+
+/// More fuel in the tank than it holds: the moment and the quantity in the tank.
+struct Excess {
+    moment: Moment,
+    qty: Qty,
+}
+
+/// What a moment changes in the tank.
+#[derive(Default)]
+struct Change {
+    /// All the movements of the moment.
+    all: Qty,
+    /// Those of the document being judged.
+    own: Qty,
+}
+
+/// The first excess over `capacity` that the document with the movements `own` answers for (see the
+/// module documentation); `others` are the movements of the other documents.
+fn first_excess<'m>(
+    others: &[StoredMovement],
+    own: impl Iterator<Item = &'m StoredMovement>,
+    capacity: Qty,
+) -> Result<Option<Excess>> {
+    let name = StockRecord::F.qty.name();
+    let mut changes: BTreeMap<Moment, Change> = BTreeMap::new();
+    // The last moment through which the balance of the tank is entered.
+    let mut entered: Option<Moment> = None;
+    for (m, is_own) in others
+        .iter()
+        .map(|m| (m, false))
+        .chain(own.map(|m| (m, true)))
+    {
+        let q = <Qty as ResourceValue>::get(&m.row, name)?;
+        let change = changes.entry(m.moment).or_default();
+        let signed = if m.sign < 0 { -q } else { q };
+        change.all += signed;
+        if is_own {
+            change.own += signed;
+        }
+        if m.sign < 0 || is_own {
+            entered = entered.max(Some(m.moment));
+        }
+    }
+    let (mut qty, mut added) = (Qty::ZERO, Qty::ZERO);
+    for (moment, change) in changes {
+        qty += change.all;
+        added += change.own;
+        if qty > capacity && added.is_positive() && Some(moment) <= entered {
+            return Ok(Some(Excess { moment, qty }));
+        }
+    }
+    Ok(None)
 }
 
 impl Invariant for TankBounds {
@@ -116,7 +175,7 @@ impl Invariant for TankBounds {
             tanks.insert((wh.to_string(), item.to_string()));
         }
         for (wh, item) in tanks {
-            let Some(tank) = engine::stored_id(Some(&wh), "склад регістру запасів")?
+            let Some(tank) = module_sdk_ledger::stored_id(Some(&wh), "склад регістру запасів")?
             else {
                 continue;
             };
@@ -135,21 +194,12 @@ impl Invariant for TankBounds {
                     .filter(DimFilter::new().eq(warehouse, &wh).eq(item_dim, &item))
                     .exclude_recorder(doc.id),
             )?;
-            let mut by_moment: BTreeMap<Moment, Qty> = BTreeMap::new();
-            for m in others.iter().chain(doc.movements.iter().filter(|m| {
+            let own = doc.movements.iter().filter(|m| {
                 m.register == StockRecord::CODE
                     && m.row.dim(warehouse) == Some(wh.as_str())
                     && m.row.dim(item_dim) == Some(item.as_str())
-            })) {
-                let q = <Qty as ResourceValue>::get(&m.row, s.qty.name())?;
-                *by_moment.entry(m.moment).or_insert(Qty::ZERO) += if m.sign < 0 { -q } else { q };
-            }
-            let mut qty = Qty::ZERO;
-            for (moment, delta) in by_moment {
-                qty += delta;
-                if qty <= capacity {
-                    continue;
-                }
+            });
+            if let Some(Excess { moment, qty }) = first_excess(&others, own, capacity)? {
                 out.push(
                     Finding::new(format!(
                         "Бак «{}» ТЗ «{}»: на {} у баку {} л пального «{}» — більше за місткість бака {} л",
@@ -172,7 +222,6 @@ impl Invariant for TankBounds {
                         "at": moment.date,
                     })),
                 );
-                break;
             }
         }
         Ok(())

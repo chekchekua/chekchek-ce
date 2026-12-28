@@ -7,30 +7,31 @@
 //! form places the VAT flag among them), and the posting reads them as one value with its fields
 //! ([`super::posting`], `OverNorm`).
 
-use engine::core_catalogs::{
+use module_sdk_ledger::core_catalogs::{
     CounterpartyData, CounterpartyKind, IncomeItem, ItemData, STOCK_ITEM_KINDS,
 };
-use engine::kinds::{Counterparty, Employee, Item, Warehouse};
-use engine::meta::Condition;
-use engine::people::EMPLOYED_ON;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldEnum, Ref, TableSet};
-use kernel::{Hours, Percent};
+use module_sdk_ledger::kernel::{Hours, Percent};
+use module_sdk_ledger::kinds::{Counterparty, Employee, Item, Warehouse};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::people::EMPLOYED_ON;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum, Ref, TableSet};
 
 use crate::domain::coefficients::CoefficientCode;
 use crate::domain::norms::{Celsius, Km, Odometer, Part, PerHundredKm, SegmentKind, Tkm};
 use crate::model::catalogs::{
     FUEL_ACCOUNTING, FUEL_PLACE, FuelCard, FuelCardData, REFUEL_PLACES, Vehicle,
 };
+use crate::model::driver::driver_field;
 use crate::model::fields::expense_address;
 use crate::model::roles;
-use engine::analytics::CostAddress;
+use module_sdk_ledger::analytics::CostAddress;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Подорожній лист».
     pub Waybill = "fuel.waybill"
 );
-engine::typed_document!(Waybill => header = WaybillHeader, tables = WaybillTables);
+module_sdk_ledger::typed_document!(Waybill => header = WaybillHeader, tables = WaybillTables);
 
 /// The decision on a consumption above the norm (`overNormReason`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -38,10 +39,7 @@ pub enum OverNormReason {
     /// Not justified: other expenses (949 or 947 by the policy) and the VAT of a conditional
     /// supply (п. 198.5 «г» ПКУ).
     #[default]
-    #[value(
-        code = "UNJUSTIFIED",
-        label = "Не обґрунтовано — інші витрати, ПЗ з ПДВ"
-    )]
+    #[value(code = "UNJUSTIFIED", label = "Не обґрунтовано — інші витрати")]
     Unjustified,
     /// Justified by an order of the head: the expenses of the activity, without the VAT.
     #[value(
@@ -78,9 +76,11 @@ pub struct WaybillHeader {
         ),
         // The main person of the waybill: the driver it is issued to.
         party(role = roles::DRIVER),
+        // Blank for a ФОП who drives himself ([`crate::model::driver`]).
+        meta = driver_field,
         derived("fuel.vehicleDriver", &["vehicle"])
     )]
-    pub driver: Ref<Employee>,
+    pub driver: Option<Ref<Employee>>,
     #[field(
         label = "Дата повернення",
         hint = "Типово — того самого дня",
@@ -130,6 +130,13 @@ pub struct WaybillHeader {
         hint = "Рахується: одометр при поверненні мінус одометр при виїзді"
     )]
     pub mileage: Option<Km>,
+    /// What the driver is paid by trips for (the port
+    /// [`module_sdk_ledger::ports::MeasuredWorks`]); required when the driver has a rate for a trip.
+    #[field(
+        label = "Кількість рейсів",
+        hint = "Для оплати водія за рейси. Обов'язково, коли в картці водія є розцінка за рейс"
+    )]
+    pub trips: Option<i64>,
     // Filled from the vehicle card; shown by the norm panel of the form, kept off the Enter path of
     // the fields.
     #[field(label = "Пальне", read_only, hidden)]
@@ -198,12 +205,14 @@ pub struct WaybillHeader {
     pub over_norm_basis: Option<String>,
     #[field(
         label = "Нараховувати ПЗ з ПДВ (п. 198.5 ПКУ)",
+        applies = module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer),
         hint = "Позиція ДПС: необґрунтована перевитрата палива — використання не в господарській діяльності (п. 198.5 «г» ПКУ). ПЗ від собівартості перевитрати, не нижче ціни придбання (п. 189.1 ПКУ), зведена ПН типу 13",
         derived("fuel.conditionalSupply", &["overNormReason"])
     )]
     pub conditional_supply: bool,
     #[field(
         label = "Винна особа",
+        hint = "Контрагент виду «Фізична особа»; на працівника створіть таку картку в довіднику «Контрагенти». Ця особа відшкодовує перевитрату палива (Дт 375)",
         visible_when(Condition::field_in(Self::F.over_norm_reason, &[OverNormReason::Driver.code()])),
         choice(
             ChoiceParam::values(
@@ -345,6 +354,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
                 f.odometer_out.name(),
                 f.odometer_in.name(),
                 f.mileage.name(),
+                f.trips.name(),
                 f.tkm.name(),
             ],
         )

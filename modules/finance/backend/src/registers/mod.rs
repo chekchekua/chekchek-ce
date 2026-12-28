@@ -14,11 +14,14 @@ pub mod finance_debt;
 pub use finance_accrual::{ACCRUAL, AccrualRecord, accrual_movement};
 pub use finance_debt::{DEBT, DebtPart, DebtRecord, DebtSide, debt_movement};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::accounts::ChartPatch;
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::cash::HolderKind;
 
 /// Registers the accumulation registers.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    let bank = engine::cash::HolderKind::Bank;
+    let bank = HolderKind::Bank;
     // Declares the ledger mirrors of the loans received and issued; `finance.accrual` is the
     // interest of the calculation periods, not a balance of 684.
     m.register(finance_debt::def())
@@ -26,20 +29,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .mirror(finance_debt::lender_mirror())
         // A loan is received and repaid by bank account (50, 60, 684) with documents of another
         // module, so they are named by their capabilities.
-        .legal_path_of(
-            finance_debt::AMOUNT_RULE.code,
-            engine::caps::Cap::MoneyReceipt(bank),
-        )
-        .legal_path_of(
-            finance_debt::AMOUNT_RULE.code,
-            engine::caps::Cap::MoneyPayment(bank),
-        );
+        .legal_path_of(finance_debt::AMOUNT_RULE.code, Cap::MoneyReceipt(bank))
+        .legal_path_of(finance_debt::AMOUNT_RULE.code, Cap::MoneyPayment(bank));
     m.register(finance_accrual::def());
     // Adds the contract key to the lender's accounts (377 already has the subconto).
     for account in finance_debt::LENDER_CONTRACT_ACCOUNTS {
-        m.contribute::<engine::app::ChartPatches>(engine::accounts::ChartPatch::add_subconto(
+        m.contribute::<module_sdk_ledger::app::ChartPatches>(ChartPatch::add_subconto(
             account,
-            <engine::kinds::Contract as engine::typed::Kind>::CODE,
+            <module_sdk_ledger::kinds::Contract as module_sdk_ledger::typed::Kind>::CODE,
         ));
     }
     // The principal is not negative after any document.

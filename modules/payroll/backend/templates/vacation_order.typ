@@ -10,7 +10,7 @@
 #official-head(d.org, d.formRef)
 #order-title("про надання відпустки", d.number, d.date)
 
-#employee-lines(d.employee)
+#employee-lines(d.employee, department: d.division)
 // no extra gap before «Надати» (the lines keep their own 5 pt): with a calculation of 12 months,
 // a cause of excluded days and the note on the unrounded average the order still fits one page
 // (scenario `payroll/explain/print-vacation-100`)

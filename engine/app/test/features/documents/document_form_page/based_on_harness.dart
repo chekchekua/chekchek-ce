@@ -36,6 +36,12 @@ extension BasedOnFormActions on DocumentFormHarness {
     await menu.choose(const Key('doc-based-on'));
     return BasedOnMenuHarness(tester);
   }
+
+  /// «⋮» opened with a finger.
+  Future<BasedOnMenuHarness> touchMore() async {
+    await moreButton.touch();
+    return BasedOnMenuHarness(tester);
+  }
 }
 
 /// The open menu of «⋮» with the submenu «Ввести на підставі».
@@ -59,6 +65,17 @@ class BasedOnMenuHarness extends MenuHarness {
 
   /// Clicks the entry [type].
   Future<void> chooseOption(String type) => option(type).tap();
+
+  /// Touches «Ввести на підставі», after scrolling a long menu to it.
+  Future<void> touchSubmenu() => _touch(submenu);
+
+  /// Touches the entry [type], after scrolling a long menu to it.
+  Future<void> touchOption(String type) => _touch(option(type));
+
+  Future<void> _touch(ButtonHarness entry) async {
+    await entry.ensureVisible();
+    await entry.touch();
+  }
 }
 
 /// A dialog of an entry of «Ввести на підставі» (on the screen, over the

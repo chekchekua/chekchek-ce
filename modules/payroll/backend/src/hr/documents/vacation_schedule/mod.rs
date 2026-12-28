@@ -19,12 +19,13 @@ pub mod print {
 
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::NaiveDate;
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, Ref, TypedRow};
-use kernel::FractionalDays;
-use kernel::Year;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Ref, TypedRow};
 
 pub use model::{
     PlannedKind, ScheduleRow, VacationScheduleHeader, VacationScheduleTables,
@@ -36,7 +37,7 @@ use crate::hr::model::calendar::Calendar;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::policy::HrPolicy;
 use crate::hr::queries::employment::Timeline;
-use crate::hr::queries::vacation_rights;
+use crate::hr::queries::vacation_rights::{self, Rights, whole_days};
 
 pub const VACATION_SCHEDULE: &str = "hr.vacation_schedule";
 /// The table part of the planned vacations ([`VacationScheduleTables::F`]`.rows`).
@@ -62,14 +63,14 @@ pub fn planned_end(cal: &Calendar, start: NaiveDate, days: i64) -> NaiveDate {
     }
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub VacationSchedule = VACATION_SCHEDULE
 );
 
 impl DocumentType for VacationSchedule {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(VACATION_SCHEDULE, "Графік відпусток", "Графіки відпусток")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[total_labels::TOTAL])
             .number_prefix("ГВ-")
             .printable()
             .header_of::<VacationScheduleHeader>()
@@ -83,24 +84,27 @@ impl DocumentType for VacationSchedule {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _b: Option<&Document>,
     ) -> Result<()> {
         // The year after the document date (the client's working period), not the year after the
         // server's.
-        // saturate: calendar arithmetic of a date the program accepts (kernel::MIN_YEAR…MAX_YEAR):
-        // it cannot fail; the fallback is never taken
+        // saturate: the last year of the calendar has no next one
         let next = Year::of(doc.date).next().unwrap_or(Year::of(doc.date));
         doc.header.write(VacationScheduleHeader::F.year, next);
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let cal = Calendar::load(ctx)?;
         let policy = HrPolicy::for_org(ctx, &doc.org, doc.date)?;
         let f = ScheduleRow::F;
-        let mut total = kernel::Days::ZERO;
+        let mut total = Days::ZERO;
         for r in doc.rows_mut(T_ROWS) {
             r.unset(f.planned_end);
             r.unset(f.notify_by);
@@ -126,7 +130,7 @@ impl DocumentType for VacationSchedule {
     /// and planned days above the balance.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -135,6 +139,7 @@ impl DocumentType for VacationSchedule {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
+
         // The norms apply as of 1 January of the year of the schedule. The year is required: a
         // draft without it has no rows to check yet.
         let Some(year) = doc.header.read(VacationScheduleHeader::F.year)? else {
@@ -143,6 +148,7 @@ impl DocumentType for VacationSchedule {
         let year_start = year.first_day();
         let f = ScheduleRow::F;
         let rows = doc.rows(T_ROWS);
+
         // A blank kind is not the annual vacation.
         let annual =
             |r: &Row| -> Result<bool> { Ok(r.read(f.vacation_kind)? == Some(PlannedKind::Annual)) };
@@ -153,7 +159,7 @@ impl DocumentType for VacationSchedule {
             if !annual(r)? {
                 continue;
             }
-            let mut parts: Vec<kernel::Days> = Vec::new();
+            let mut parts: Vec<module_sdk_ledger::kernel::Days> = Vec::new();
             for o in rows {
                 if o.read(f.employee)? == Some(e)
                     && annual(o)?
@@ -173,8 +179,64 @@ impl DocumentType for VacationSchedule {
                 )));
             }
         }
+
         Ok(())
     }
+}
+
+/// The days of a kind that the schedule proposes for an employee.
+struct PlannedDays {
+    kind: String,
+    days: i64,
+}
+
+/// The annual main vacation: what is left of the earlier working years, up to a whole day, and
+/// the right of the year.
+fn annual_plan(r: &Rights, year_right: i64) -> Result<PlannedDays> {
+    let code = PlannedKind::Annual.code();
+    // saturate: no total means that no annual vacation is earned yet
+    let annual = r.total(code).map(|t| t.balance).unwrap_or_default();
+    let annual_now = r
+        .current_work_year()
+        .and_then(|y| y.kinds.iter().find(|k| k.kind == code))
+        .map(|k| k.accrued)
+        // saturate: nothing accrues in a working year without the annual vacation
+        .unwrap_or_default();
+    let carry = whole_days((annual - annual_now).positive_part().ceil())?;
+    Ok(PlannedDays {
+        kind: code.into(),
+        days: carry + year_right,
+    })
+}
+
+/// The additional kinds the employee has a right to: the balance or, if it is more, the right of
+/// the year. The leave of ст. 19 is for the calendar year and the rest are for the working year
+/// (the Chornobyl leave and the leave of ст. 16-2 go by their balance).
+fn additional_plan(r: &Rights) -> Result<Vec<PlannedDays>> {
+    let annual_code = PlannedKind::Annual.code();
+    let children_code = PlannedKind::Children.code();
+    let mut out = Vec::new();
+    for t in r.totals.iter().filter(|t| t.kind != annual_code) {
+        let balance = whole_days(t.balance.positive_part().ceil())?;
+        let year = if t.kind == children_code {
+            r.children_years().next_back()
+        } else {
+            r.current_work_year()
+        };
+        let of_year = year.and_then(|y| y.kinds.iter().find(|k| k.kind == t.kind));
+        let entitled = match of_year {
+            Some(kind) => whole_days(kind.entitled)?,
+            None => 0,
+        };
+        let days = balance.max(entitled);
+        if days > 0 {
+            out.push(PlannedDays {
+                kind: t.kind.clone(),
+                days,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// `hr.vacationSchedule.fill`: one row per employee working on 1 January of the year (or hired
@@ -207,45 +269,12 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, include_rights: bool) -> Resu
         let r = vacation_rights::rights(ctx, &doc.org, &emp, &tl, on, None)?;
         let s = vacation_rights::Subject::load(ctx, &doc.org, &emp, &tl, None, on)?;
         let year_right = vacation_rights::annual_days(ctx, &s, on)?.0;
-        let mut kinds: Vec<(String, i64)> = Vec::new();
-        let (annual_code, children_code) =
-            (PlannedKind::Annual.code(), PlannedKind::Children.code());
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        let annual = r.total(annual_code).map(|t| t.balance).unwrap_or_default();
-        let annual_now = r
-            .current_work_year()
-            .and_then(|y| y.kinds.iter().find(|k| k.kind == annual_code))
-            .map(|k| k.accrued)
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
-            .unwrap_or_default();
-        // Whole days after `ceil`, far within `i64`.
-        let carry = whole_days((annual - annual_now).positive_part().ceil());
-        kinds.push((annual_code.into(), carry + year_right));
+        let mut kinds = vec![annual_plan(&r, year_right)?];
         if include_rights {
-            for t in r.totals.iter().filter(|t| t.kind != annual_code) {
-                let d = whole_days(t.balance.positive_part().ceil());
-                // The leave of ст. 19 is for the calendar year and the rest are for the working
-                // year (the Chornobyl leave and the leave of ст. 16-2 go by their balance).
-                let year = if t.kind == children_code {
-                    r.children_years().next_back()
-                } else {
-                    r.current_work_year()
-                };
-                let entitled = year
-                    .and_then(|y| y.kinds.iter().find(|k| k.kind == t.kind))
-                    .map(|k| whole_days(k.entitled))
-                    // saturate: an optional value that was not entered means none (0 / empty), as the form
-                    // shows it
-                    .unwrap_or(0);
-                if d.max(entitled) > 0 {
-                    kinds.push((t.kind.clone(), d.max(entitled)));
-                }
-            }
+            kinds.extend(additional_plan(&r)?);
         }
         let f = ScheduleRow::F;
-        for (kind, days) in kinds {
+        for PlannedDays { kind, days } in kinds {
             if days <= 0 {
                 continue;
             }
@@ -259,7 +288,7 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, include_rights: bool) -> Resu
                     row.insert(f.vacation_kind.name().to_string(), Value::String(kind));
                 }
             }
-            row.write(f.days, kernel::Days::new(days));
+            row.write(f.days, Days::new(days));
             rows.push(row);
         }
     }
@@ -285,7 +314,7 @@ pub struct PlanRow {
 /// The «Вид відпустки» code of a row as stored. «Заповнити» writes the kinds of the rights that the
 /// schedule does not offer under their own names, so the code is read as text, not as
 /// [`PlannedKind`].
-fn stored_kind(r: &Row) -> engine::Result<String> {
+fn stored_kind(r: &Row) -> module_sdk_ledger::Result<String> {
     let f = ScheduleRow::F.vacation_kind;
     r.text_of(f.name(), f.label())
 }
@@ -336,34 +365,31 @@ pub fn posted_rows(ctx: &ReadCtx<'_>, org: &Id, year: i32) -> Result<Vec<PlanRow
             });
         }
     }
+
     Ok(out)
 }
 
-/// The whole days of a day count that may have a fraction (after `ceil`, or an entitlement of whole
-/// days). A fraction or a number out of `i64` counts as none.
-fn whole_days(d: FractionalDays) -> i64 {
-    // saturate: an optional value that was not entered means none (0 / empty), as the form
-    // shows it
-    d.whole_days().map_or(0, kernel::Days::get)
-}
-
-/// Invariants of the vacation schedule (`engine::typed::DocInvariants`): the days of a row are
-/// positive, the start is in the year of the schedule, and the periods of one employee do not
-/// overlap. The schedule is read as a draft; a malformed value is an error on its field and stops
-/// the document's own checks.
+/// Invariants of the vacation schedule (`module_sdk_ledger::typed::DocInvariants`): the days of a
+/// row are positive, the start is in the year of the schedule, and the periods of one employee do
+/// not overlap. The schedule is read as a draft; a malformed value is an error on its field and
+/// stops the document's own checks.
 impl DocInvariants for VacationSchedule {
     type Reading = DocDraft<VacationSchedule>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         let (rows, f) = (VacationScheduleTables::F.rows, ScheduleRow::F);
         let year = doc.header.year;
-        let mut spans: Vec<(usize, Ref<engine::kinds::Employee>, NaiveDate, NaiveDate)> =
-            Vec::new();
+        let mut spans: Vec<(
+            usize,
+            Ref<module_sdk_ledger::kinds::Employee>,
+            NaiveDate,
+            NaiveDate,
+        )> = Vec::new();
         for (i, r) in doc.tables.rows.iter().enumerate() {
             if let Some(d) = r.days
                 && !d.is_positive()
@@ -399,6 +425,7 @@ impl DocInvariants for VacationSchedule {
             }
             spans.push((i, e, start, end));
         }
+
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/core/format/formatters.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/storage/key_value_store.dart';
 import 'package:oblik/features/auth/auth_controller.dart';
@@ -141,12 +142,15 @@ void main() {
   });
 
   test('journal location of the dashboard links', () {
+    // Without the documents marked for deletion: exactly what the dashboard
+    // counts.
     expect(
-      journalLocation(from: '2026-03-01', to: '2026-03-31'),
-      '/documents?from=2026-03-01&to=2026-03-31',
+      unpostedJournalLocation(from: '2026-03-01', to: '2026-03-31'),
+      '/documents?status=draft&from=2026-03-01&to=2026-03-31'
+      '&includeDeleted=false',
     );
-    expect(shiftIsoDate('2026-03-01', -1), '2026-02-28');
-    expect(shiftIsoDate('2025-12-31', 1), '2026-01-01');
+    expect(Fmt.shiftIso('2026-03-01', -1), '2026-02-28');
+    expect(Fmt.shiftIso('2025-12-31', 1), '2026-01-01');
   });
 
   testWidgets('1440×900: the top panels have one height, the key balances '
@@ -188,6 +192,13 @@ void main() {
     expect(app.location, '/catalogs/organization/$orgId');
   });
 
+  testWidgets('«Усе в розділі» leads to the page of the section «Головне», '
+      'which the menu does not open', (tester) async {
+    final app = await pumpApp(tester, _rpc());
+    await app.harness(DashboardPageHarness.kind).mainSectionButton.tap();
+    expect(app.location, '/section/main');
+  });
+
   testWidgets('«Усі (N) →» of the unposted documents opens the journal of '
       'the period with drafts', (tester) async {
     final app = await pumpApp(
@@ -211,7 +222,8 @@ void main() {
     await all.tap();
     expect(
       app.location,
-      '/documents?status=draft&from=2026-03-01&to=2026-03-31',
+      '/documents?status=draft&from=2026-03-01&to=2026-03-31'
+      '&includeDeleted=false',
     );
   });
 
@@ -247,6 +259,7 @@ void main() {
           'org': orgId,
           'to': '2025-11-30',
           'status': 'DRAFT',
+          'includeDeleted': false,
           'limit': 1,
           'offset': 0,
           'ascending': true,
@@ -255,6 +268,7 @@ void main() {
           'org': orgId,
           'from': '2026-01-01',
           'status': 'DRAFT',
+          'includeDeleted': false,
           'limit': 1,
           'offset': 0,
           'ascending': false,
@@ -271,15 +285,31 @@ void main() {
     await dash.outsideDraftsBefore.tap();
     expect(
       app.location,
-      '/documents?status=draft&from=2025-11-03&to=2025-11-30',
+      '/documents?status=draft&from=2025-11-03&to=2025-11-30'
+      '&includeDeleted=false',
     );
     app.router.go('/');
     await tester.pumpAndSettle();
     await dash.outsideDraftsAfter.tap();
     expect(
       app.location,
-      '/documents?status=draft&from=2026-01-01&to=2026-10-30',
+      '/documents?status=draft&from=2026-01-01&to=2026-10-30'
+      '&includeDeleted=false',
     );
+  });
+
+  // A document marked for deletion is nobody's to post: the number of the
+  // period, the list and the number outside it leave it out alike.
+  testWidgets('every request for unposted documents is without those marked '
+      'for deletion', (tester) async {
+    final rpc = _rpc(docList: (p) => {'items': <Object?>[], 'total': 0});
+    await pumpApp(tester, rpc);
+    final drafts = [
+      for (final p in rpc.paramsOf('doc.list'))
+        if (p['status'] == 'DRAFT') p['includeDeleted'],
+    ];
+    expect(drafts, hasLength(greaterThanOrEqualTo(3)));
+    expect(drafts, everyElement(isFalse));
   });
 
   testWidgets('drafts only before the working period: the link ends the day '
@@ -315,7 +345,8 @@ void main() {
     await dash.outsideDrafts.tap();
     expect(
       app.location,
-      '/documents?status=draft&from=2025-01-02&to=2025-11-30',
+      '/documents?status=draft&from=2025-01-02&to=2025-11-30'
+      '&includeDeleted=false',
     );
     // The journal asks for exactly that range.
     expect(rpc.paramsOf('doc.list').last, containsPair('to', '2025-11-30'));

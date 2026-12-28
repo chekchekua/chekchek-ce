@@ -6,20 +6,19 @@
 //! п. 200¹.3 ПКУ) is not here: the tax status of the core holds it. The base schema is
 //! `vat_e9_001`, generated from the declarations.
 
-use engine::Migration;
+use module_sdk_ledger::Migration;
 
 use crate::invoices::registers::erpn::ErpnStored;
 use crate::invoices::registers::erpn::data_table::DataCodeKind;
 
-pub const MIGRATIONS: &[Migration] = &[Migration::base(
+pub const MIGRATIONS: &[Migration] = &[module_sdk_ledger::own::base_schema(
     "vat_e9_001",
-    engine::platform::schema::SNAPSHOT,
     TABLES,
     "",
 )];
 
 /// The module's tables: every table that its migrations create.
-pub const TABLES: &[engine::storage::Table] = &[
+pub const TABLES: &[module_sdk_ledger::own::Table] = &[
     DATA_TABLE_CODES,
     DATA_TABLES,
     ERPN_LOG_ENTRIES,
@@ -28,7 +27,7 @@ pub const TABLES: &[engine::storage::Table] = &[
     SEA_OPENINGS,
 ];
 /// A table of the module `vat`.
-pub const DATA_TABLE_CODES: engine::storage::Table = engine::table! {
+pub const DATA_TABLE_CODES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: data_table_codes,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -38,7 +37,7 @@ pub const DATA_TABLE_CODES: engine::storage::Table = engine::table! {
     primary_key: [org_id, kind, code],
 };
 /// A table of the module `vat`.
-pub const DATA_TABLES: engine::storage::Table = engine::table! {
+pub const DATA_TABLES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: data_tables,
     columns: {
         org_id: Text [pk references(pri_core_catalog_items(id))],
@@ -46,7 +45,7 @@ pub const DATA_TABLES: engine::storage::Table = engine::table! {
     },
 };
 /// A table of the module `vat`.
-pub const ERPN_LOG_ENTRIES: engine::storage::Table = engine::table! {
+pub const ERPN_LOG_ENTRIES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: erpn_log_entries,
     columns: {
         id: Integer [pk],
@@ -62,7 +61,7 @@ pub const ERPN_LOG_ENTRIES: engine::storage::Table = engine::table! {
     ],
 };
 /// A table of the module `vat`.
-pub const ERPN_STATUSES: engine::storage::Table = engine::table! {
+pub const ERPN_STATUSES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: erpn_statuses,
     columns: {
         doc_id: Text [pk references(pri_core_documents(id))],
@@ -90,7 +89,7 @@ pub const ERPN_STATUSES: engine::storage::Table = engine::table! {
     ],
 };
 /// A table of the module `vat`.
-pub const RETURN_SETTINGS: engine::storage::Table = engine::table! {
+pub const RETURN_SETTINGS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: return_settings,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -101,7 +100,7 @@ pub const RETURN_SETTINGS: engine::storage::Table = engine::table! {
     primary_key: [org_id, period],
 };
 /// A table of the module `vat`.
-pub const SEA_OPENINGS: engine::storage::Table = engine::table! {
+pub const SEA_OPENINGS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: vat, entity: sea_openings,
     columns: {
         org_id: Text [pk references(pri_core_catalog_items(id))],
@@ -114,7 +113,7 @@ pub const SEA_OPENINGS: engine::storage::Table = engine::table! {
 /// through `WriteCtx::write_own`, which applies the period lock of the core. The date of the
 /// registration as a VAT payer is a fact of the core «Податковий статус», a dated document under
 /// the same lock.
-pub const DATED: &[engine::storage::DatedTable] = &[DATED_SEA_OPENINGS];
+pub const DATED: &[module_sdk_ledger::own::DatedTable] = &[DATED_SEA_OPENINGS];
 /// [`SEA_OPENINGS`], dated by the day of the opening balances.
-pub const DATED_SEA_OPENINGS: engine::storage::DatedTable =
-    engine::storage::DatedTable::new(SEA_OPENINGS);
+pub const DATED_SEA_OPENINGS: module_sdk_ledger::own::DatedTable =
+    module_sdk_ledger::own::DatedTable::new(SEA_OPENINGS);

@@ -2,11 +2,14 @@
 //! core declares none of them), its data file holds their built-in versions, and they are read as
 //! the types of their keys.
 
-use engine::kernel::{self as kernel, Amount, Currency, Days, Hours, Percent};
-use engine::norms::BasisKind;
-use engine::prelude::*;
 use mod_payroll::hr::model::norms::keys as hr;
 use mod_payroll::payroll::model::norms as payroll;
+use module_sdk_ledger::norms::BasisKind;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    kernel,
+    kernel::{Amount, Currency, Days, Hours, Percent},
+};
 use rust_decimal_macros::dec;
 
 use super::common::{TestApp, app, date};
@@ -56,7 +59,9 @@ fn the_module_owns_the_norms_of_the_wages() {
             .unwrap_or_else(|| panic!("{code} is declared"));
         assert_eq!(item["owner"], "payroll", "{code}");
         assert!(
-            engine::norms::NORM_DEFS.iter().all(|d| d.code != code),
+            module_sdk_ledger::norms::NORM_DEFS
+                .iter()
+                .all(|d| d.code != code),
             "the core declares {code}"
         );
     }

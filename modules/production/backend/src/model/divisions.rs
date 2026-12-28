@@ -8,16 +8,18 @@
 //! valuation; direct costs are allocated by materials and overhead by direct wages; capacity is
 //! measured in units of output.
 
-use engine::acc;
-use engine::core_catalogs::{DivisionData, DivisionKind as CoreDivisionKind};
-use engine::kinds::{Division, Warehouse};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Kind, Ref, TypedRow};
-use kernel::Exact;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind as CoreDivisionKind};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Division, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DataTables, FieldEnum, FieldSet, Kind, Ref, TypedRow};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::documents::prod_division_setup::DivisionSetupHeader;
+use crate::documents::prod_division_setup::{
+    DivisionSetupHeader, DivisionSetupTables, ServedWorkshopRow,
+};
 use crate::domain::calc::Capacity;
 use crate::registers::DIVISION_SETTINGS;
 
@@ -129,6 +131,18 @@ pub const OVERHEAD_BASES: &[(&str, &str)] = OverheadBase::OPTIONS;
 pub const CAPACITY_MEASURES: &[(&str, &str)] = CapacityMeasure::OPTIONS;
 pub const OUTPUT_KINDS: &[(&str, &str)] = OutputKind::OPTIONS;
 
+/// A workshop whose products bear the overhead of the division.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServedWorkshop {
+    #[schemars(with = "String")]
+    pub division: Ref<Division>,
+    /// The base of the workshop at its normal capacity; none when the actual base and the load of
+    /// the workshop give it.
+    #[schemars(with = "Option<String>")]
+    pub normal_base: Option<Amount>,
+}
+
 /// Effective production settings of a division on a date.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +169,9 @@ pub struct DivisionSettings {
     #[schemars(with = "Option<String>")]
     pub fixed_overhead_norm: Option<Amount>,
     pub output_kind: OutputKind,
+    /// The workshops whose products bear the overhead of the division; empty for a division whose
+    /// overhead stays with its own products.
+    pub serves: Vec<ServedWorkshop>,
     /// The document that set the values; `None` for defaults.
     #[schemars(with = "Option<String>")]
     pub source: Option<Id>,
@@ -176,13 +193,15 @@ pub struct SettingsValue {
     pub normal_capacity: Option<String>,
     pub fixed_overhead_norm: Option<Amount>,
     pub output_kind: OutputKind,
+    /// Left out when empty, as in the records written before the setting existed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub serves: Vec<ServedWorkshop>,
 }
 
 impl SettingsValue {
     /// The JSON stored in the register.
-    pub fn to_value(&self) -> Value {
-        // saturate: a structure of ids, dates and texts always serializes
-        serde_json::to_value(self).unwrap_or(Value::Null)
+    pub fn to_value(&self) -> Result<Value> {
+        Ok(serde_json::to_value(self)?)
     }
 
     /// The text of a normal capacity in the register.
@@ -207,6 +226,7 @@ impl DivisionSettings {
             normal_capacity: None,
             fixed_overhead_norm: None,
             output_kind: OutputKind::Products,
+            serves: Vec::new(),
             source: None,
         }
     }
@@ -231,6 +251,7 @@ impl DivisionSettings {
             normal_capacity: self.normal_capacity.map(SettingsValue::capacity_text),
             fixed_overhead_norm: self.fixed_overhead_norm,
             output_kind: self.output_kind,
+            serves: self.serves.clone(),
         }
     }
 
@@ -293,6 +314,17 @@ impl DivisionSettings {
         if let Some(k) = self.stored(&text, OutputKind::parse)? {
             self.output_kind = k;
         }
+        self.serves = o
+            .table_rows(DivisionSetupTables::F.serves)
+            .into_iter()
+            .map(|row| {
+                let row = ServedWorkshopRow::read(row)?;
+                Ok(ServedWorkshop {
+                    division: row.division,
+                    normal_base: row.normal_base,
+                })
+            })
+            .collect::<Result<_>>()?;
         Ok(())
     }
 }
@@ -317,7 +349,7 @@ pub const NO_DIVISION: &str = "Без підрозділу";
 
 /// Settings of a division (or of the entries without one) on a date.
 pub fn settings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     division: Option<Ref<Division>>,
     date: Date,
@@ -341,26 +373,86 @@ pub fn settings(
     Ok(s)
 }
 
-/// Settings of every division of an organization on a date (`production.divisionSettings.get`),
-/// ordered by closing level and name.
-pub fn all_settings(
-    ctx: &engine::ReadCtx<'_>,
-    org: &Id,
-    date: Date,
-) -> Result<Vec<DivisionSettings>> {
+/// The text with a lowercase first letter: a label inside a sentence.
+fn lowercase_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The bases of the overhead of the divisions with settings, in words: «основна заробітна плата —
+/// «Розкрійний цех» (нормальна потужність на місяць: кількість випуску — 420); прямі витрати —
+/// «Складальний цех»». Without a division with settings the closing takes the default base.
+pub fn overhead_method(settings: &[DivisionSettings]) -> String {
+    let mut by_base: Vec<(OverheadBase, Vec<String>)> = Vec::new();
+    for s in settings.iter().filter(|s| s.source.is_some()) {
+        let division = match s.normal_capacity.filter(|c| c.is_positive()) {
+            Some(capacity) => format!(
+                "«{}» (нормальна потужність на місяць: {} — {})",
+                s.name,
+                lowercase_first(s.capacity_measure.label()),
+                SettingsValue::capacity_text(capacity).replace('.', ",")
+            ),
+            None => format!("«{}»", s.name),
+        };
+        match by_base
+            .iter_mut()
+            .find(|(base, _)| *base == s.overhead_base)
+        {
+            Some((_, divisions)) => divisions.push(division),
+            None => by_base.push((s.overhead_base, vec![division])),
+        }
+    }
+
+    if by_base.is_empty() {
+        let default = DivisionSettings::defaults(None, String::new(), DivisionKind::Main);
+        return lowercase_first(default.overhead_base.label());
+    }
+    by_base
+        .iter()
+        .map(|(base, divisions)| {
+            format!(
+                "{} — {}",
+                lowercase_first(base.label()),
+                divisions.join(", ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether the card of a division names it a division of production: a main or an auxiliary one. A
+/// card without a kind is a main division (the default of the card).
+fn produces(division: &CatalogItem) -> Result<bool> {
+    Ok(match division.data_draft::<DivisionData>().strict()?.kind {
+        Some(CoreDivisionKind::Main | CoreDivisionKind::Auxiliary) | None => true,
+        Some(CoreDivisionKind::Admin | CoreDivisionKind::Sales | CoreDivisionKind::Other) => false,
+    })
+}
+
+/// Settings of the divisions of production of an organization on a date
+/// (`production.divisionSettings.get`), ordered by closing level and name. The costs of an
+/// administration and of a sales office are not a cost of production (НП(С)БО 16 п. 18, 19): such a
+/// division is in the list only when a document has given it settings of production.
+pub fn all_settings(ctx: &dyn PostingReads, org: &Id, date: Date) -> Result<Vec<DivisionSettings>> {
     let mut out = Vec::new();
     for d in ctx.catalog_items(Division::CODE, Some(org))? {
         if d.is_group {
             continue;
         }
-        out.push(settings(
-            ctx,
-            org,
-            Some(engine::typed::Ref::new(d.id)),
-            date,
-        )?);
+        let effective = settings(ctx, org, Some(Ref::new(d.id)), date)?;
+        if effective.source.is_some() || produces(&d)? {
+            out.push(effective);
+        }
     }
-    out.sort_by_cached_key(|d| (d.closing_level, engine::catalog::uk_sort_key(&d.name)));
+    out.sort_by_cached_key(|d| {
+        (
+            d.closing_level,
+            module_sdk_ledger::catalog::uk_sort_key(&d.name),
+        )
+    });
     Ok(out)
 }
 
@@ -383,8 +475,12 @@ mod tests {
         s.normal_capacity = Some(Capacity::new(Exact::from(Qty::from_int(25))));
         s.fixed_overhead_norm = Some(Amount::from_int(12_000));
         s.output_kind = OutputKind::Services;
+        s.serves = vec![ServedWorkshop {
+            division: Ref::new(Id::new()),
+            normal_base: Some(Amount::from_int(250_000)),
+        }];
         let mut back = main.clone();
-        back.apply(&s.value().to_value()).unwrap();
+        back.apply(&s.value().to_value().unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(s.cost_of_sales_account("901"), "903");
         assert_eq!(main.cost_of_sales_account("901"), "901");
@@ -395,6 +491,9 @@ mod tests {
     /// 16 п. 16).
     #[test]
     fn a_stored_setting_that_does_not_read_is_an_error() {
+        let setting = |field: &str, value: &str| {
+            serde_json::Value::Object([(field.to_string(), value.into())].into_iter().collect())
+        };
         let main = DivisionSettings::defaults(None, "Цех".into(), DivisionKind::Main);
         for field in [
             "wipMethod",
@@ -406,11 +505,11 @@ mod tests {
             "outputKind",
         ] {
             let mut blank = main.clone();
-            blank.apply(&serde_json::json!({field: ""})).unwrap();
+            blank.apply(&setting(field, "")).unwrap();
             assert_eq!(blank, main, "{field}: a blank value keeps the default");
             let e = main
                 .clone()
-                .apply(&serde_json::json!({field: "зіпсовано"}))
+                .apply(&setting(field, "зіпсовано"))
                 .expect_err(field);
             let text = e.to_string();
             assert!(

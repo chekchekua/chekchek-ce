@@ -42,8 +42,31 @@ pub const VAT_EVENT_NOT_OBJECT: &str = "NOT_OBJECT";
 /// customs territory of Ukraine (п. 186.2–186.3 ПКУ).
 pub const SUPPLY_PLACE_ABROAD: &str = "supplyPlaceAbroad";
 
-/// Whether the services of a document are supplied outside Ukraine: the contract in
-/// `contract_field` has [`SUPPLY_PLACE_ABROAD`] and the document's counterparty is a nonresident.
+/// The header of a document that is a purchase of one service ([`crate::caps::Cap`]
+/// `ServicesOnGoods`), with the place of supply of the service named by the document: one contract
+/// (a carrier who also forwards) may bring services of different kinds, whose places of supply
+/// differ (пп. «ж» п. 186.3, п. 186.4 ПКУ). Read only: the document declares the field in its own
+/// header with its own label.
+#[derive(crate::typed::DocFields, Debug, Clone, PartialEq, Default)]
+pub struct ServiceHeader {
+    /// The kind of the service, an enumeration of the document; its label names the service.
+    #[field(no_meta)]
+    pub service_kind: Option<String>,
+    /// The place of supply is outside Ukraine; the same key as the flag of the contract, which says
+    /// when the document names none ([`SUPPLY_PLACE_ABROAD`]).
+    #[field(no_meta)]
+    pub supply_place_abroad: Option<bool>,
+    /// The service itself, when the document names its card.
+    #[field(no_meta)]
+    pub service_item: Option<crate::typed::Ref<crate::kinds::Item>>,
+    /// The VAT rate of the service, from the supplier's tax invoice.
+    #[field(no_meta)]
+    pub vat_rate: Option<VatRate>,
+}
+
+/// Whether the services of a document are supplied outside Ukraine: its counterparty is a
+/// nonresident, and the place of supply that the document names itself ([`ServiceHeader`]) is
+/// abroad or, when it names none, the contract in `contract_field` has [`SUPPLY_PLACE_ABROAD`].
 ///
 /// For the services of п. 186.3 ПКУ (software development, consulting, engineering, data
 /// processing, …) the place of supply is where the recipient is registered. For a nonresident
@@ -60,23 +83,37 @@ pub fn services_supplied_abroad(
     doc: &crate::document::Document,
     contract_field: &str,
 ) -> Result<bool> {
-    let Some(contract) = doc.header.get_id(contract_field)? else {
-        return Ok(false);
+    let abroad = match doc.header.read(ServiceHeader::F.supply_place_abroad)? {
+        Some(abroad) => abroad,
+        None => contract_services_abroad(ctx, doc, contract_field)?,
     };
-    let flagged = match ctx.catalog_item_opt(&contract)? {
-        Some(c) if c.catalog_type == Contract::CODE => c
-            .data
-            .read_or_default(crate::core_catalogs::ContractData::F.supply_place_abroad)?,
-        Some(_) | None => false,
-    };
-    if !flagged {
+    if !abroad {
         return Ok(false);
     }
+
     // Takes the deal party of the document by its role.
     let Some(cp) = crate::document::party::deal_party_id(ctx.app(), doc)? else {
         return Ok(false);
     };
     crate::accounting::settlements::accounts::is_nonresident(ctx, &cp)
+}
+
+/// Whether the contract of the document says its services are supplied outside Ukraine
+/// ([`SUPPLY_PLACE_ABROAD`]).
+pub fn contract_services_abroad(
+    ctx: &dyn crate::posting::BoundedReads,
+    doc: &crate::document::Document,
+    contract_field: &str,
+) -> Result<bool> {
+    let Some(contract) = doc.header.get_id(contract_field)? else {
+        return Ok(false);
+    };
+    match ctx.catalog_item_opt(&contract)? {
+        Some(c) if c.catalog_type == Contract::CODE => c
+            .data
+            .read_or_default(crate::core_catalogs::ContractData::F.supply_place_abroad),
+        Some(_) | None => Ok(false),
+    }
 }
 
 /// VAT rate options of items and document rows (the rate of a supply by a VAT payer): a zero rate

@@ -8,23 +8,29 @@ mod catalog;
 mod chart;
 mod documents;
 mod fop;
+mod line;
 mod lists;
+mod people;
+mod plan;
 mod pre_start;
-pub(crate) use lists::ext;
 mod refs;
+mod simplified;
+mod stock_accounts;
+mod stock_batches;
 mod turnovers;
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use indexmap::IndexMap;
+use module_sdk_ledger::prelude::*;
 
 use crate::report::{MigrationNotice as N, Noticed};
 use serde::Serialize;
 
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::kinds::Organization;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::batches::BatchDocument;
 use crate::dict::normalize_name;
@@ -134,7 +140,7 @@ pub struct Run<'r> {
     pub org_kind: OrgKind,
     /// The profile of the organization card, with defaults that depend on the kind of person: the
     /// flags of the areas that a migration fills (`balances::HiddenArea`).
-    pub org_profile: engine::OrgProfile,
+    pub org_profile: module_sdk_ledger::OrgProfile,
     /// The organization is on the general system of taxation on the date of the balances
     /// (a ФОП on the single tax pays no ПДФО on his business income, `taxes.yaml`).
     pub org_general: bool,
@@ -145,7 +151,12 @@ pub struct Run<'r> {
     cache: HashMap<String, Vec<CatalogItem>>,
     links: HashMap<(String, String), Id>,
     created: HashSet<Id>,
-    assets: HashMap<Id, AssetInfo>,
+    /// The item cards created with the default kind: the file does not say it.
+    kind_unknown: HashSet<Id>,
+    /// The assets of the lists, in the order of the files (as [`documents::Plan::assets`]).
+    assets: IndexMap<Id, AssetInfo>,
+    /// The names and the inventory numbers of the rows of the lists that have an error.
+    refused_assets: HashSet<String>,
     /// Documents written by the run (for the journal).
     pub documents: Vec<BatchDocument>,
     expense_default_warned: bool,
@@ -169,7 +180,7 @@ pub struct Outcome {
 }
 
 /// The organization or 1004 «Організацію не знайдено».
-pub fn organization(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<CatalogItem> {
+pub fn organization(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<CatalogItem> {
     ctx.catalog_item_of(Organization::CODE, org)
         .map_err(|_| Error::not_found("catalog", org, "Організацію не знайдено"))
 }
@@ -183,7 +194,6 @@ pub fn run(ctx: &mut WriteCtx<'_>, req: &Request) -> Result<Outcome> {
     let has_balances = sheets.iter().any(Sheet::is_balances);
     // The data from 1 January (`run/turnovers.rs`, `run/pre_start.rs`) are dated as the balances.
     let has_pre_start = sheets.iter().any(|s| {
-        use crate::sheet::fields::SheetKind;
         matches!(
             s.kind,
             Some(SheetKind::Turnovers | SheetKind::CashFlows | SheetKind::Equity)
@@ -192,105 +202,9 @@ pub fn run(ctx: &mut WriteCtx<'_>, req: &Request) -> Result<Outcome> {
     if (has_balances || has_pre_start) && req.date.is_none() {
         return Err(Error::field("date", "Вкажіть дату залишків"));
     }
-    // A ФОП gets the same documents, plus the entrepreneur's own funds (run/fop.rs).
-    let org_kind = OrgKind::of(&org)?;
-    let Some(org_profile) = ctx.read().org_profile(&org.id)? else {
-        return Err(Error::not_found(
-            "catalog",
-            org.id,
-            "Організацію не знайдено",
-        ));
-    };
-    // The VAT payer status and the tax system on the date of the balances (the dated history of the
-    // tax profile, else the card), not the card «на сьогодні».
-    let (org_vat_payer, org_general) = match req.date {
-        Some(date) => (
-            ctx.read().is_vat_payer(&org.id, date)?,
-            ctx.read()
-                .tax_profile(&org.id, date)?
-                .tax_system
-                .is_general(),
-        ),
-        None => {
-            let f = OrganizationData::F;
-            // A blank value means the general system, as in `TaxSystem::parse`; a damaged value is
-            // an error of the field.
-            let system = match org.data.read(f.tax_system)? {
-                Some(t) => t.tax_system(),
-                None => engine::TaxSystem::parse(""),
-            };
-            (org.data.read_or_default(f.vat_payer)?, system.is_general())
-        }
-    };
-    let mut r = Run {
-        req,
-        org_id: org.id,
-        org_kind,
-        org_profile,
-        org_general,
-        org_vat_payer,
-        batch: Id::new(),
-        report: Report::new(),
-        chart: ctx.chart()?,
-        cache: HashMap::new(),
-        links: crate::links::load(&ctx.read(), &org.id)?,
-        created: HashSet::new(),
-        assets: HashMap::new(),
-        documents: Vec::new(),
-        expense_default_warned: false,
-        fop_file_own_funds: None,
-        org,
-    };
-    r.report.date = req.date;
-    for f in &files {
-        for e in &f.errors {
-            r.report.error(e.clone());
-        }
-        for w in &f.warnings {
-            r.report.notice(w.clone());
-        }
-    }
-    for s in &sheets {
-        for e in &s.errors {
-            r.report.error(e.clone());
-        }
-        for w in &s.warnings {
-            r.report.notice(w.clone());
-        }
-        if let (Some(osv), Some(d)) = (&s.osv, req.date) {
-            if let Some(p) = osv.period
-                && p.to != d
-            {
-                r.report.error(Issue {
-                    code: "period_mismatch".into(),
-                    file: Some(s.file_name.clone()),
-                    sheet: Some(s.sheet),
-                    message: format!(
-                        "{}: відомість містить сальдо на {}, а дата залишків — {}",
-                        s.file_name,
-                        kernel::format_date_ua(p.to),
-                        kernel::format_date_ua(d)
-                    ),
-                    ..Default::default()
-                });
-            }
-            if let Some(name) = &osv.org_name
-                && normalize_name(name) != normalize_name(&r.org.name)
-            {
-                r.report.notice(Noticed::of(
-                    N::OrgNameMismatch,
-                    Issue {
-                        file: Some(s.file_name.clone()),
-                        message: format!(
-                            "{}: відомість сформовано для «{name}», а поточна організація — «{}»",
-                            s.file_name, r.org.name
-                        ),
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
-    }
+
+    let mut r = Run::start(ctx, req, org)?;
+    r.report_reading(&files, &sheets);
     r.lists(ctx, &sheets)?;
     if let Some(d) = req.date {
         r.balances(ctx, &sheets, d)?;
@@ -305,6 +219,117 @@ pub fn run(ctx: &mut WriteCtx<'_>, req: &Request) -> Result<Outcome> {
         batch: r.batch,
         report: r.report,
     })
+}
+
+impl<'r> Run<'r> {
+    /// A run for the organization with nothing done yet.
+    fn start(ctx: &WriteCtx<'_>, req: &'r Request, org: CatalogItem) -> Result<Self> {
+        // A ФОП gets the same documents, plus the entrepreneur's own funds (run/fop.rs).
+        let org_kind = OrgKind::of(&org)?;
+        let Some(org_profile) = ctx.read().org_profile(&org.id)? else {
+            return Err(Error::not_found(
+                "catalog",
+                org.id,
+                "Організацію не знайдено",
+            ));
+        };
+        let (org_vat_payer, org_general) = taxation(&ctx.read(), &org, req.date)?;
+        Ok(Run {
+            req,
+            org_id: org.id,
+            org_kind,
+            org_profile,
+            org_general,
+            org_vat_payer,
+            batch: Id::new(),
+            report: Report::new(),
+            chart: ctx.chart()?,
+            cache: HashMap::new(),
+            links: crate::links::load(&ctx.read(), &org.id)?,
+            created: HashSet::new(),
+            kind_unknown: HashSet::new(),
+            assets: IndexMap::new(),
+            refused_assets: HashSet::new(),
+            documents: Vec::new(),
+            expense_default_warned: false,
+            fop_file_own_funds: None,
+            org,
+        })
+    }
+
+    /// The errors and the warnings of the files and the sheets, and what does not agree between an
+    /// ОСВ and the choice of the accountant: the date of the balances and the organization.
+    fn report_reading(&mut self, files: &[FileResult], sheets: &[Sheet]) {
+        self.report.date = self.req.date;
+        for f in files {
+            for e in &f.errors {
+                self.report.error(e.clone());
+            }
+            for w in &f.warnings {
+                self.report.notice(w.clone());
+            }
+        }
+        for s in sheets {
+            for e in &s.errors {
+                self.report.error(e.clone());
+            }
+            for w in &s.warnings {
+                self.report.notice(w.clone());
+            }
+            if let (Some(osv), Some(date)) = (&s.osv, self.req.date) {
+                self.check_osv(s, osv, date);
+            }
+        }
+    }
+
+    fn check_osv(&mut self, s: &Sheet, osv: &sheet::OsvInfo, date: NaiveDate) {
+        if let Some(period) = osv.period.filter(|p| p.to != date) {
+            self.report.error(Issue {
+                code: "period_mismatch".into(),
+                file: Some(s.file_name.clone()),
+                sheet: Some(s.sheet),
+                message: format!(
+                    "{}: відомість містить сальдо на {}, а дата залишків — {}",
+                    s.file_name,
+                    module_sdk_ledger::kernel::format_date_ua(period.to),
+                    module_sdk_ledger::kernel::format_date_ua(date)
+                ),
+                ..Default::default()
+            });
+        }
+        if let Some(name) = &osv.org_name
+            && normalize_name(name) != normalize_name(&self.org.name)
+        {
+            self.report.notice(Noticed::of(
+                N::OrgNameMismatch,
+                Issue {
+                    file: Some(s.file_name.clone()),
+                    message: format!(
+                        "{}: відомість сформовано для «{name}», а поточна організація — «{}»",
+                        s.file_name, self.org.name
+                    ),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+}
+
+/// Whether the organization is a VAT payer and whether it is on the general system: on the date of
+/// the balances by the dated history of the tax profile (else the card), without a date by the card.
+fn taxation(ctx: &ReadCtx<'_>, org: &CatalogItem, date: Option<NaiveDate>) -> Result<(bool, bool)> {
+    if let Some(date) = date {
+        let system = ctx.tax_profile(&org.id, date)?.tax_system;
+        return Ok((ctx.is_vat_payer(&org.id, date)?, system.is_general()));
+    }
+    let f = OrganizationData::F;
+    // A blank value means the general system, as in `TaxSystem::parse`; a damaged value is an error
+    // of the field.
+    let system = match org.data.read(f.tax_system)? {
+        Some(t) => t.tax_system(),
+        None => module_sdk_ledger::TaxSystem::parse(""),
+    };
+    Ok((org.data.read_or_default(f.vat_payer)?, system.is_general()))
 }
 
 /// A field of a kind of table, offered when choosing the field for a column.
@@ -430,11 +455,8 @@ pub fn analyze(req: &Request) -> Analysis {
                     }
                 })
                 .collect();
-            let unread = f.format.is_some()
-                && !f.errors.is_empty()
-                && f.sheets
-                    .iter()
-                    .all(|s| s.rows.is_empty() && s.balances.is_empty());
+            let unread =
+                f.format.is_some() && !f.errors.is_empty() && f.sheets.iter().all(Sheet::is_unread);
             FileAnalysis {
                 name: f.name,
                 format: f.format,

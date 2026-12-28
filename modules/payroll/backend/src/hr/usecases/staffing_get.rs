@@ -3,16 +3,16 @@
 //! the hiring form («вільно 0,5») and the «Штатний розпис і розстановка» screen.
 
 use chrono::NaiveDate;
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::usecase::Access;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::hr::queries::staffing::{Holder, vacancies};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct VacanciesInput {
         org: ["required", "uuid"],
@@ -97,14 +97,18 @@ impl Query for StaffingGet {
         ("division", "Підрозділ"),
         ("position", "Посада"),
     ];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = VacanciesInput;
     type Output = Staffing;
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: VacanciesInput, ctx: &engine::ReadCtx<'_>) -> Result<Staffing> {
+    fn execute(
+        &self,
+        input: VacanciesInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Staffing> {
         let (doc, rows) = vacancies(ctx, &input.org, *input.date)?;
         let division = input.division.map(|d| *d);
         let position = input.position.map(|p| *p);
@@ -119,8 +123,8 @@ impl Query for StaffingGet {
             Amount::ZERO,
         );
         for r in rows {
-            if division.is_some() && r.division != division
-                || position.is_some() && r.position != position
+            if division.is_some() && r.division.map(|d| d.id()) != division
+                || position.is_some() && r.position.map(|p| p.id()) != position
             {
                 continue;
             }
@@ -130,10 +134,10 @@ impl Query for StaffingGet {
             vacant += crate::hr::queries::staffing::free_units(&r);
             fund += r.monthly_fund;
             out.push(StaffingRow {
-                division: r.division,
-                division_name: name(r.division),
-                position: r.position,
-                position_name: name(r.position),
+                division: r.division.map(|d| d.id()),
+                division_name: name(r.division.map(|d| d.id())),
+                position: r.position.map(|p| p.id()),
+                position_name: name(r.position.map(|p| p.id())),
                 classifier_code: r.classifier_code,
                 units: dec(r.units.value()),
                 salary: r.salary,

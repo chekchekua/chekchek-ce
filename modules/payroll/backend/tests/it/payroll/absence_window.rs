@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
 
-use engine::prelude::*;
 use mod_payroll::hr::queries::employment::{Absence, Absences};
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -136,12 +136,13 @@ fn the_window_of_the_absences_is_the_whole_history_cut_to_it() {
     let mut stored = t.ok("doc.get", json!({"id": trip}));
     stored["tables"]["travellers"][1]["to"] = json!("2026-07-20");
     t.save_doc(stored, true);
-    let unsound: Vec<String> = engine::storage::tiers::check_replays_base(&t.app, &t.conn)
-        .unwrap()
-        .into_iter()
-        .filter(|d| !d.is_sound())
-        .map(|d| format!("{}: {:?}", d.name, d.problems))
-        .collect();
+    let unsound: Vec<String> =
+        module_sdk_ledger::testing::derived::check_replays_base(&t.app, &t.conn)
+            .unwrap()
+            .into_iter()
+            .filter(|d| !d.is_sound())
+            .map(|d| format!("{}: {:?}", d.name, d.problems))
+            .collect();
     assert!(unsound.is_empty(), "{unsound:#?}");
 
     let all = t.read(|ctx| Absences::load(ctx, &org, None)).list;

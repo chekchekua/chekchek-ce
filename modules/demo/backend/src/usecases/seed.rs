@@ -16,8 +16,8 @@
 //!   volume database starts in January of the template's first year).
 //! * `analytics: false` gives the same database without the parts that write the labels of
 //!   management accounting (the types of R with their values and rules where they are sets, not
-//!   cost objects, `engine::demo::DemoPart::labels`; `demo_it_diia`: «Проєкти»): the run B of the
-//!   gate A/B of a case on a demo database (the same regulated numbers without the module
+//!   cost objects, `module_sdk_ledger::demo::DemoPart::labels`; `demo_it_diia`: «Проєкти»): the run
+//!   B of the gate A/B of a case on a demo database (the same regulated numbers without the module
 //!   «Проєкти»). If absent, it is `true`.
 
 //!
@@ -28,16 +28,18 @@
 //! month of the closing does). The users of the database work between the steps. Invalid parameters
 //! and a second seeding are rejected before the task starts. When called from code
 //! (`system.reset {seedDemo}`), the steps are savepoints of the caller's transaction.
-use engine::access::ADMIN_BASES;
-use engine::demo::{Cutoff, Volume};
-use engine::prelude::*;
-use engine::usecase::{Access, Budget, Consent, Hold, Job, Next, Plan, Scope, StopReason};
+use module_sdk_ledger::access::ADMIN_BASES;
+use module_sdk_ledger::demo::{Cutoff, Volume};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{
+    Access, Budget, Consent, Hold, Job, Next, Plan, Scope, StopReason,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::scenario::{self, Ran, Session};
 use crate::templates::{self, DemoTemplate, Start};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DemoSeedInput {
         template: ["trim", {"one_of": DemoTemplate}],
@@ -198,7 +200,8 @@ impl Job for DemoSeed {
     /// like `system.reset`, which calls it (`special:admin_bases`).
     const ACCESS: Access = Access::special(&ADMIN_BASES);
     /// The demo data exist already (or the template is unknown).
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[engine::usecase::ErrorCode::Business];
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] =
+        &[module_sdk_ledger::usecase::ErrorCode::Business];
     const DETAILS: &'static str = "Рік операцій вигаданого підприємства шаблону (назви й роки — demo.template.list) із закриттям місяців і року (поточний рік — до останнього завершеного місяця, без закриття року); through (РРРР-ММ) — останній місяць операцій, будь-який завершений місяць: та сама база в будь-який наступний день; рік закривається лише з межею грудня. З обсягом (smoke — удесятеро менше, full — повний): та сама історія й сотні згенерованих документів кожного виду від першого року шаблону до through (типово — вчора), місяць межі відкритий; months — місяців за виклик, далі — demo.extend. accountingStart: YEAR_START — облік з 1 січня (типово), MID_YEAR — з 1 липня року демо-даних (лише без обсягу): вступні залишки на 30 червня, місяці з липня, перший рік у програмі неповний. analytics: false — та сама база без частин, що заводять аналітику управлінського обліку (у demo_it_diia — вид «Проєкт», його значення й правило): документи проводяться без неї, регламентовані числа ті самі; типово true. Довга операція: кроками — частинами шаблону, закриттями місяців, кожен крок — окрема транзакція; між кроками інші люди бази працюють. Стан і поступ — job.get, скасування — job.cancel (зроблені кроки лишаються).";
     const TITLE: Option<&'static str> = Some("Заповнення демо-даними");
     const LABELS: &'static [(&'static str, &'static str)] = &[
@@ -212,11 +215,12 @@ impl Job for DemoSeed {
     ];
     const CONSENT: Consent = Consent::Ask("Заповнити базу демонстраційними даними за рік");
     /// The seeding is an operation of «База» in the journal of changes.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Base);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Base);
     /// Thousands of documents of a fictional company: an action on the database.
     const EFFECT: WriteEffect = WriteEffect::Admin;
     /// A step: the parts of the template share its budget. The engine widens a step that ran a part
-    /// to `LONG_DEMO_PART` (`engine::platform::demo::Demo::run_part`: one part that no cursor
+    /// to `LONG_DEMO_PART` (`module_sdk_ledger::demo::Demo::run_part`: one part that no cursor
     /// divides holds the writer up to the measured budget of that class; over it, a warning names
     /// the part), and a closing of a month inside it to the class of `closing.month.close`
     /// (`engine::platform::steps::note_nested`); `x-hold` is derived from the same
@@ -228,7 +232,7 @@ impl Job for DemoSeed {
     type Output = crate::Seeded;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<crate::SeedSummary>()
+        module_sdk_ledger::usecase::result_schema_of::<crate::SeedSummary>()
     }
 
     /// A summary of the seeded database, built from the receipt (the counts come from a scan of the

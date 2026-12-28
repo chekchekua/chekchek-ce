@@ -17,12 +17,17 @@
 //! 1.1 of the return). The inventories received from the liquidation give no liabilities
 //! (п. 189.10).
 
-use engine::acc;
-use engine::accounting::registers::vat_events::VatEventKind;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::vat::{self, VatEvent, VatRate, VatRates};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventKind;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::vat::attrs;
+use module_sdk_ledger::{
+    vat,
+    vat::{VatEvent, VatRate, VatRates},
+};
 
 use super::{DISPOSAL, DisposalLine, VatExemption};
 use crate::documents::common::vat_on;
@@ -97,7 +102,7 @@ pub fn post(
     let tax = vat::liability::vat_tax_id(ctx)?;
     set.entry(vat::liability::direct(
         GlEntry::between(
-            engine::typed::Account::parse(account, &ctx.chart()?)?,
+            Account::parse(account, &ctx.chart()?)?,
             acc::TAX_LIABILITIES.account(),
             vat,
         )
@@ -110,7 +115,7 @@ pub fn post(
     ));
     // Records the rate, the document, the base and the details of the type 05 tax invoice, which
     // `mod-vat` reads.
-    let attrs = engine::vat::attrs::VatEventAttrs {
+    let attrs = attrs::VatEventAttrs {
         vat_rate: Some(rate),
         doc_type: Some(DISPOSAL.to_string()),
         base: Some(base),

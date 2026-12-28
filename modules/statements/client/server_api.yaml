@@ -1,0 +1,18 @@
+# The methods of the server that the client of the module calls: the typed calls
+# and the models of the answers are generated from the description of the API
+# (engine/app/tool/server_api.dart; cd engine/app && dart run tool/server_api.dart).
+out: lib/features/statements/statements_server.g.dart
+prefix: Statements
+methods:
+  - statements.package.get
+  - statements.approval.list
+  - statements.comparatives.get
+  - statements.comparatives.set
+  - statements.comparatives.import
+  - statements.category.get
+# commands whose answer the client does not read: it reads the package again
+commands:
+  - statements.approve
+  - statements.approval.setStatus
+  - statements.roundingAdjustment.set
+  - statements.category.set

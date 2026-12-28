@@ -2,12 +2,13 @@
 //! or tank, the tank of a vehicle, coupons at a supplier, a litre fuel card — the structure
 //! [`WarehouseFuelData`] of the card.
 
-use engine::core_catalogs::Vehicle;
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::Warehouse;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum, NoTables, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::kinds::Warehouse;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::SpecialPlace;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum, NoTables, Ref, TypedRow};
 
 /// Kinds of a place of fuel (`warehouse.fuelPlace`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +58,17 @@ pub struct WarehouseFuelData {
     pub vehicle: Option<Ref<Vehicle>>,
 }
 
+/// The places of fuel that are no warehouse of goods: a document of goods never takes one of them by
+/// itself. A fuel store is an ordinary warehouse.
+pub const NO_WAREHOUSE_OF_GOODS: SpecialPlace = SpecialPlace {
+    field: WarehouseFuelData::F.fuel_place.erased(),
+    values: &[
+        FuelPlace::Tank.code(),
+        FuelPlace::Coupons.code(),
+        FuelPlace::Card.code(),
+    ],
+};
+
 /// Field of the warehouse extension: the kind of place.
 pub const FUEL_PLACE: &str = WarehouseFuelData::F.fuel_place.name();
 
@@ -84,7 +96,7 @@ impl Extension for FuelOnWarehouse {
 
     /// The vehicle of a tank only on a place of the kind «Бак ТЗ» (on saving the card).
     fn check(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

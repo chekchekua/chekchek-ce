@@ -21,9 +21,14 @@ pub fn read_form(code: &str, bytes: &[u8]) -> Result<FormData, String> {
     let mut data = FormData::new(code);
     for el in &body.children {
         let value = FieldValue::Text(el.text.clone());
-        // saturate: a value without a numeric ROWNUM is a field of the body, not a row of a table
-        match el.attr("ROWNUM").and_then(|r| r.trim().parse::<u32>().ok()) {
+        match el.attr("ROWNUM") {
             Some(row) => {
+                let row = row.trim().parse().map_err(|_| {
+                    format!(
+                        "у файлі {code} в полі {} ROWNUM не є номером рядка: «{row}»",
+                        el.name
+                    )
+                })?;
                 data.cell(&el.name, row, value);
             }
             None => {

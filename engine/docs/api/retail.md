@@ -3,7 +3,7 @@
 
 Z-звіти, торгова націнка
 
-[← Зміст](README.md). Методів: 4; типів документів: 14; звітів: 5. Для агента те саме дає `api.module {code: "retail"}`.
+[← Зміст](README.md). Методів: 4; типів документів: 14; звітів: 6. Для агента те саме дає `api.module {code: "retail"}`.
 
 ## Типи документів
 
@@ -39,6 +39,7 @@ Z-звіти, торгова націнка
 | `report:retail.z_journal` | Журнал Z-звітів |
 | `report:retail.sales_analysis` | Роздрібні продажі за товарами |
 | `report:retail.stock_balance` | Залишки в магазинах |
+| `report:retail.excise_calc` | Акцизний податок з роздрібного продажу |
 
 ## Методи
 
@@ -123,7 +124,7 @@ Z-звіти, торгова націнка
 
 ```json
 {"doc":{"type":"retail.writeoff","org":"$org","date":"2026-11-30","header":{"store":"$store","inventory":"$count","reason":"SHORTAGE"},"tables":{"goods":[{"item":"$sugar","qty":"0.8","kind":"UNKNOWN"}]}}}
-→ {"id":"$id6","type":"retail.writeoff","org":"$org","number":"","date":"2026-11-30","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"store":"$store","inventory":"$count","reason":"SHORTAGE","store$":"Магазин","inventory$":"Інвентаризація товарів у магазині ІНР-000001 від 30.11.2026","reason$":"Нестача"},"tables":{"goods":[{"item":"$sugar","qty":"0.800","kind":"UNKNOWN","conditionalSupply":true,"sale":"20.00","markup":"4.00","cost":"16.00","item$":"Цукор","kind$":"Нестача, винних не встановлено","culpablePerson$role":"CULPABLE_PERSON","culpablePers…
+→ {"id":"$id6","type":"retail.writeoff","org":"$org","number":"","date":"2026-11-30","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"store":"$store","inventory":"$count","reason":"SHORTAGE","store$":"Магазин","inventory$":"Інвентаризація товарів у магазині ІНР-000001 від 30.11.2026","reason$":"Нестача"},"tables":{"goods":[{"item":"$sugar","qty":"0.800","kind":"UNKNOWN","derivedValues":{"kind":"UNKNOWN","conditionalSupply":true},"conditionalSupply":true,"sale":"20.00","markup":"4.00","cost":"16.00","item$":"Цукор","kind$":"Нестача, винних не встано…
 ```
 
 ### retail.zReport.import

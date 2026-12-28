@@ -4,12 +4,12 @@
 //! document state, determinism. Expected values are computed by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
-use pretty_assertions::assert_eq;
-use print::testing::{
-    assert_text, count, document_source, render_checked, render_document, render_report,
-    report_source,
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{
+    RenderedForm, assert_text, count, document_source, render_checked, render_document,
+    render_report, report_source,
 };
+use pretty_assertions::assert_eq;
 
 /// Card data: «Сервер Dell PowerEdge T150», account 104, straight line 36 months, tax group 4
 /// with 60 months (the defaults of `card_data`), serial number SN-48213.
@@ -228,6 +228,48 @@ fn oz1_data_has_requisites_objects_tax_data_totals_and_words() {
     );
     assert_eq!(server["chiefAccountant"][0]["name"], "Марія ШЕВЧЕНКО");
     assert_eq!(server["commission"].as_array().unwrap().len(), 3);
+}
+
+/// П. 43-1 підрозд. 4 розд. XX ПКУ: group 4 is depreciated over 2 years, «незалежно від строків
+/// амортизації, визначених у бухгалтерському обліку». The act, the inventory card and the state of
+/// the card show the term the depreciation is counted by, 24 months, not the 60 of the card by
+/// пп. 138.3.3; after the month of a breach they show the 60 again.
+#[test]
+fn the_accelerated_tax_term_is_the_one_printed_and_shown() {
+    let mut f = print_fx();
+    let kept = f.asset("Верстат", json!({"accelerated": true}));
+    let ended = f.asset(
+        "Прес",
+        json!({"accelerated": true, "acceleratedEndedOn": "2026-03-10"}),
+    );
+    f.receive(
+        "2026-01-10",
+        &[(kept, "48000", "20"), (ended, "48000", "20")],
+    );
+    let id = commission(&mut f, "2026-01-15", &[kept, ended], true);
+    let accelerated = "Прямолінійний (прискорена: п. 43-1 підрозд. 4 розд. XX ПКУ)";
+
+    let act = document_source(&f.t, id, None).data;
+    let row = act["acts"][0]["tax"]["rows"][0].as_array().unwrap();
+    assert_eq!(row[3..5], [json!(accelerated), json!("24")]);
+
+    for (asset, date, method, term) in [
+        (kept, "2026-04-30", accelerated, 24),
+        (ended, "2026-03-31", accelerated, 24),
+        (ended, "2026-04-30", "Прямолінійний", 60),
+    ] {
+        let params = json!({"org": f.org, "asset": asset, "date": date});
+        let card = report_source(&f.t, "assets.card", params, None).data;
+        assert_eq!(
+            card["tax"][1],
+            json!(["Метод амортизації", method]),
+            "{date}"
+        );
+        assert_eq!(card["tax"][2][1], term.to_string(), "{date}");
+        let state =
+            f.t.ok("assets.card.get", json!({"asset": asset, "date": date}));
+        assert_eq!(state["tax"]["usefulLife"], term, "{date}");
+    }
 }
 
 #[test]
@@ -1245,4 +1287,45 @@ fn inventory_card_of_a_long_history_takes_several_pages_with_the_header_repeated
         form.source.data["values"]["rows"][2],
         json!(["Залишкова вартість", "0,00", "0,00"])
     );
+}
+
+/// The count list of the server on `on`, for the reason `reason`.
+fn count_list(on: &str, reason: &str) -> RenderedForm {
+    let (mut f, _, s, _) = commissioned(true);
+    let koval = card(&mut f, "employee", "Коваленко Ігор Петрович", json!({}));
+    let doc = f.t.doc_json(
+        "assets.count",
+        f.org,
+        on,
+        json!({"responsible": koval, "reason": reason}),
+        json!({"assets": [{"asset": s, "checkResult": "PRESENT"}]}),
+    );
+    let id = id_of(&f.t.save_doc(doc, false)["id"]);
+    render_document(&f.t, id, Some("assets.count_list"))
+}
+
+#[test]
+fn the_count_list_has_one_receipt_or_two_when_the_responsible_person_changes() {
+    // Положення № 879 розд. II п. 18: the person takes the assets into custody; when the person
+    // changes, the former one signs for the handover and the new one for the receipt.
+    let yearly = count_list("2026-01-20", "Наказ № 5 про річну інвентаризацію");
+    let receipts = yearly.source.data["receiptsAfter"].as_array().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["signatures"][0]["name"], "Ігор КОВАЛЕНКО");
+    assert_text(&yearly.text, &["приймаю на відповідальне зберігання"]);
+
+    let change = count_list(
+        "2026-01-21",
+        "Наказ № 6 про зміну матеріально відповідальної особи",
+    );
+    let receipts = change.source.data["receiptsAfter"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["signatures"][0]["name"], "Ігор КОВАЛЕНКО");
+    // Nobody is named as the one who takes the assets over: the line is signed by hand.
+    assert_eq!(receipts[1]["signatures"][0]["name"], "");
+    assert_text(
+        &change.text,
+        &["активи мною передано", "активи мною отримано"],
+    );
+    assert!(!change.text.contains("приймаю на відповідальне зберігання"));
 }

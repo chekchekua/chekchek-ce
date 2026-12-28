@@ -45,9 +45,15 @@
             "counterparty": "$customer",
             "contract": "$c1",
             "vatMode": "INCLUDED",
-            "manualFields": [
-              "vatMode"
-            ],
+            "basisValues": {
+              "vatMode": {
+                "value": "INCLUDED",
+                "from": {
+                  "counterparty": "$customer",
+                  "contract": "$c1"
+                }
+              }
+            },
             "derivedValues": {
               "warehouse": "$wh"
             },
@@ -67,10 +73,20 @@
                 "item": "$sugar",
                 "qty": "10.000",
                 "price": "120.0000",
-                "manualFields": [
-                  "price",
-                  "vatRate"
-                ],
+                "basisValues": {
+                  "price": {
+                    "value": "120.0000",
+                    "from": {
+                      "item": "$sugar"
+                    }
+                  },
+                  "vatRate": {
+                    "value": "20",
+                    "from": {
+                      "item": "$sugar"
+                    }
+                  }
+                },
                 "vatRate": "20",
                 "amount": "1200.00",
                 "vat": "200.00",
@@ -123,17 +139,11 @@
             "currencyRate": {
               "visible": false
             },
+            "creditInvoice": {
+              "visible": false
+            },
             "number": {
               "readOnly": true
-            },
-            "vatMode": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/price": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/vatRate": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
             }
           }
         },

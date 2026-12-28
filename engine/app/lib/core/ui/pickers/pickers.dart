@@ -35,6 +35,9 @@ typedef RefChoice = ({String id, String display});
 /// opens on it (its page, with the cursor on its row), so pressing Enter
 /// without moving keeps the value, as in BAS. The caller compares the result
 /// with [current] ([isSameChoice]) and changes nothing if it is the same.
+///
+/// [showAll] opens a list of a catalog with «Показати всі» already on: the
+/// caller knows that the value sought is outside the typical filter.
 Future<RefChoice?> pickReference(
   BuildContext context, {
   required String refType,
@@ -46,7 +49,9 @@ Future<RefChoice?> pickReference(
   String? current,
   String? openRefused,
   bool withGroups = false,
+  bool createsGroup = false,
   String? subtype,
+  bool showAll = false,
 }) async {
   final typeAhead = PickerTypeAhead.start();
   try {
@@ -62,6 +67,8 @@ Future<RefChoice?> pickReference(
       current: current,
       openRefused: openRefused,
       withGroups: withGroups,
+      createsGroup: createsGroup,
+      showAll: showAll,
     );
   } finally {
     typeAhead.stop();
@@ -79,7 +86,9 @@ Future<RefChoice?> _pickReference(
   String? current,
   String? openRefused,
   bool withGroups = false,
+  bool createsGroup = false,
   String? subtype,
+  bool showAll = false,
 }) async {
   final container = ProviderScope.containerOf(context, listen: false);
   List<DocumentTypeMeta> docTypes;
@@ -120,7 +129,9 @@ Future<RefChoice?> _pickReference(
     current: current,
     openRefused: openRefused,
     withGroups: withGroups,
+    createsGroup: createsGroup,
     subtype: subtype,
+    showAll: showAll,
   );
   final id = item?.id;
   if (id == null) return null;
@@ -165,13 +176,16 @@ Future<CatalogItem?> pickCatalogItem(
   String? currentCode,
   String? openRefused,
   bool withGroups = false,
+  bool createsGroup = false,
   String? subtype,
+  bool showAll = false,
 }) {
   final typeAhead = PickerTypeAhead.start();
   return showPageBoundDialog<CatalogItem>(
     context,
     builder: (_) => CatalogPickerDialog(
       withGroups: withGroups,
+      createsGroup: createsGroup,
       type: type,
       org: org,
       initialSearch: initialSearch,
@@ -182,6 +196,7 @@ Future<CatalogItem?> pickCatalogItem(
       currentCode: currentCode,
       openRefused: openRefused,
       subtype: subtype,
+      showAll: showAll,
     ),
   ).whenComplete(typeAhead.stop);
 }
@@ -405,6 +420,7 @@ class PickerScaffold<T> extends StatefulWidget {
     this.onEdit,
     this.editRefused,
     this.createLabel = 'Створити',
+    this.showAll = false,
   });
 
   final String title;
@@ -460,6 +476,9 @@ class PickerScaffold<T> extends StatefulWidget {
   /// edited here and F2 chooses, like Enter.
   final Future<T?> Function(T row)? onEdit;
 
+  /// The list opens with «Показати всі» on (the typical filter lifted).
+  final bool showAll;
+
   /// Why F2 does not open the card of a row (the user may not view the items):
   /// F2 tells it under the list, as Ins tells why it does not create.
   final String? editRefused;
@@ -487,7 +506,7 @@ class _PickerScaffoldState<T> extends State<PickerScaffold<T>> {
   /// The last response holds every matching row (no server paging).
   bool _complete = false;
   List<ChoiceApplied> _applied = const [];
-  bool _all = false;
+  late bool _all = widget.showAll;
 
   /// Why «Створити» cannot run here: the reason the last response gave for
   /// `create` among the list's commands (`catalog.list … availableActions`: a
@@ -1159,10 +1178,15 @@ class CatalogPickerDialog extends ConsumerWidget {
     this.currentCode,
     this.openRefused,
     this.withGroups = false,
+    this.createsGroup = false,
     this.subtype,
+    this.showAll = false,
   });
 
   final String type;
+
+  /// Opens with «Показати всі» on ([pickReference]).
+  final bool showAll;
   final String? org;
   final String initialSearch;
   final bool groupsOnly;
@@ -1175,6 +1199,10 @@ class CatalogPickerDialog extends ConsumerWidget {
   /// a group ([FieldMeta.choosesGroups]). The server's choice parameters of the
   /// field decide what is listed.
   final bool withGroups;
+
+  /// A new element is a group: for a field that accepts nothing else
+  /// ([FieldMeta.choosesOnlyGroups]).
+  final bool createsGroup;
 
   /// Why the cards of [type] do not open for the user: F2 tells it.
   final String? openRefused;
@@ -1218,7 +1246,7 @@ class CatalogPickerDialog extends ConsumerWidget {
         open != null &&
         meta != null &&
         meta.creatable &&
-        (!groupsOnly || meta.hierarchical);
+        (!(groupsOnly || createsGroup) || meta.hierarchical);
     // Only these keys go to the server's `orderBy`; the table sorts by the
     // others itself (a stored client sort, e.g. «Вид», is not sent).
     final serverKeys = {
@@ -1228,6 +1256,7 @@ class CatalogPickerDialog extends ConsumerWidget {
     return PickerScaffold<CatalogItem>(
       title: title,
       initialSearch: initialSearch,
+      showAll: showAll,
       searchHint: catalogSearchHint(meta),
       emptyFiltered: 'елементів довідника «${meta?.labelPlural ?? type}»',
       serverSort: true,
@@ -1269,7 +1298,7 @@ class CatalogPickerDialog extends ConsumerWidget {
       },
       columns: columns,
       isExact: (i, search) => i.code.toLowerCase() == search.toLowerCase(),
-      createLabel: groupsOnly ? 'Створити групу' : 'Створити',
+      createLabel: groupsOnly || createsGroup ? 'Створити групу' : 'Створити',
       onCreate: canCreate
           ? (search) => open(context, (
               type: type,
@@ -1277,7 +1306,7 @@ class CatalogPickerDialog extends ConsumerWidget {
               org: choice?.org ?? org,
               choice: groupsOnly ? null : choice,
               initialName: search,
-              isGroup: groupsOnly,
+              isGroup: groupsOnly || createsGroup,
               subtype: subtype,
             ))
           : null,

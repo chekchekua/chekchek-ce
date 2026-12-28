@@ -35,6 +35,12 @@ extension _KindStep on _SetupWizardPageState {
               d.set('profile.$f', null);
             }
             _profileOfNewKind = true;
+            // «Загальна система» of a ТОВ is not the choice of an
+            // entrepreneur: the single tax is offered first, and he may choose
+            // the general system on its step.
+            if (d.isFop && onGeneralSystem(d)) {
+              d.set('tax.taxSystem', OrgTaxSystem.single3.wire);
+            }
           }
           // The systems of the new kind are the server's:
           // [SetupDraft.normalize] keeps one it offers
@@ -46,7 +52,8 @@ extension _KindStep on _SetupWizardPageState {
         'ФОП не веде бухгалтерський облік за Законом № 996-XIV (закон '
         'поширюється на юридичних осіб, ст. 2): для ФОП програма не питає '
         'облікову політику й план рахунків, а фінансову звітність '
-        'приховує. Облік доходів ФОП — за ПКУ ст. 296.',
+        'приховує. Облік доходів ФОП — за ПКУ ст. 296 (єдиний податок) чи '
+        'доходів і витрат — за ст. 177 (загальна система).',
       ),
     ],
   );

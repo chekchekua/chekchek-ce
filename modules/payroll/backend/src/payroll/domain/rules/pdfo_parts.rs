@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use kernel::{Amount, Exact, Percent};
+use module_sdk_ledger::kernel::{Amount, Exact, Percent};
 
 use crate::payroll::model::income_feature::IncomeFeature;
 

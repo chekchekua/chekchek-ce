@@ -16,7 +16,7 @@ use super::{
 use crate::catalog::uk_sort_key;
 use crate::ctx::ReadCtx;
 use crate::error::{Error, Result};
-use crate::fields::Fields;
+use crate::fields::{Fields, Row};
 use crate::meta::{FieldMeta, ReportMeta};
 use crate::platform::ledger::registers::{
     DimDef, DimFilter, MovementQuery, Periodicity, RegRow, RegisterDef, RegisterKind, ResourceKind,
@@ -215,7 +215,7 @@ struct Ctx<'a, 'c> {
     state: StateKeys,
 }
 
-impl Ctx<'_, '_> {
+impl<'a> Ctx<'a, '_> {
     fn dim_text(&mut self, dim: &DimDef, value: Option<&str>) -> Result<String> {
         let Some(v) = value.filter(|v| !v.is_empty()) else {
             return Ok(crate::catalog::NOT_SPECIFIED.to_string());
@@ -310,7 +310,7 @@ impl Ctx<'_, '_> {
 
     /// The summed resources: the amounts in a currency first («Сума у валюті → Сума, грн»),
     /// otherwise in the order of the register.
-    fn summable(&self) -> Vec<(&str, &str, ResourceKind)> {
+    fn summable(&self) -> Vec<(&'a str, &'a str, ResourceKind)> {
         let mut res: Vec<&crate::platform::ledger::registers::ResourceDef> = self
             .def
             .resources
@@ -471,6 +471,139 @@ impl Ctx<'_, '_> {
         }
         Ok(out)
     }
+
+    /// The columns of the report and the keys of its sums; the columns of states are noted in
+    /// `state`.
+    fn columns(&mut self, periodicity: Periodicity) -> (Vec<Column>, Vec<String>) {
+        let groups = self
+            .groups
+            .iter()
+            .map(|d| d.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let first = if periodicity == Periodicity::None {
+            groups
+        } else {
+            format!("Період / {groups}")
+        };
+        let mut columns = vec![Column::new("row", &first, "string")];
+        let mut keys: Vec<String> = Vec::new();
+        for (name, label, kind) in self.summable() {
+            let col_type = if kind == ResourceKind::Qty {
+                "qty"
+            } else {
+                "amount"
+            };
+            for (k, l) in self.sums_of(name, label) {
+                let mut col = Column::new(&k, l, col_type);
+                if self.mode != Mode::Balances {
+                    col = col.group(label);
+                }
+                if self.is_state(&k) {
+                    col = col.state();
+                    self.state.insert(k.clone(), kind);
+                }
+                keys.push(k);
+                columns.push(col);
+            }
+        }
+        (columns, keys)
+    }
+
+    /// The sums shown of the resource `name` with their labels.
+    fn sums_of<'l>(&self, name: &str, label: &'l str) -> Vec<(String, &'l str)> {
+        let own = |label: &'l str| (name.to_string(), label);
+        let received = (format!("{name}In"), "Надходження");
+        let spent = (format!("{name}Out"), "Вибуття");
+        match self.mode {
+            Mode::BalanceTurnovers => vec![
+                (format!("{name}Open"), "На початок"),
+                received,
+                spent,
+                (format!("{name}Close"), "На кінець"),
+            ],
+            Mode::Balances => vec![own(label)],
+            Mode::Turnovers | Mode::Movements if self.def.kind == RegisterKind::Turnover => {
+                vec![own("Оборот"), received, spent]
+            }
+            Mode::Turnovers | Mode::Movements => vec![received, spent],
+        }
+    }
+
+    /// The balances at the bounds and the balances of a balance register are states.
+    fn is_state(&self, key: &str) -> bool {
+        match self.mode {
+            Mode::BalanceTurnovers => key.ends_with("Open") || key.ends_with("Close"),
+            Mode::Balances => self.def.kind != RegisterKind::Turnover,
+            Mode::Turnovers | Mode::Movements => false,
+        }
+    }
+
+    /// The rows with a «Період» level above the groups, with balances at the bounds of every
+    /// period. Returns the sums of the whole range.
+    fn period_rows(
+        &mut self,
+        periodicity: Periodicity,
+        keys: &[String],
+        rows: &mut Vec<ReportRow>,
+    ) -> Result<Sums> {
+        let (from, to) = (self.from, self.to);
+        let mut total = Sums::default();
+        let mut d = match periodicity {
+            Periodicity::Month => Period::of(from).first_day(),
+            // `None` has no level of periods
+            Periodicity::Day | Periodicity::None => from,
+        };
+        let mut first = true;
+        while d <= to {
+            let (start, end, next, label) = match periodicity {
+                Periodicity::Month => {
+                    let p = Period::of(d);
+                    (
+                        p.first_day().max(from),
+                        p.last_day().min(to),
+                        p.next().first_day(),
+                        month_label(d),
+                    )
+                }
+                Periodicity::Day | Periodicity::None => {
+                    (d, d, kernel::dates::next_day(d), kernel::format_date_ua(d))
+                }
+            };
+            let root = self.tree(start, end)?;
+            for (k, v) in &root.sums.0 {
+                // Balances of the range: the opening of the first period, the closing of the last.
+                let keep = match k {
+                    k if k.ends_with("Open") => first,
+                    k if k.ends_with("Close") => next > to,
+                    _ => true,
+                };
+                if keep {
+                    total.add(k.clone(), *v);
+                }
+            }
+            if !root.sums.is_zero() {
+                let mut row = ReportRow::new(0)
+                    .style(RowStyle::Group)
+                    .cell("row", &label)
+                    .cell("period", start);
+                for k in keys {
+                    row = put_cell(row, &root.sums, k, &self.state);
+                }
+                row.children = self.rows(&root, 0, &mut Vec::new(), keys, (start, end))?;
+                for ch in &mut row.children {
+                    shift(ch, 1);
+                }
+                rows.push(row);
+            }
+            first = false;
+            if next <= d {
+                break;
+            }
+            d = next;
+        }
+        Ok(total)
+    }
 }
 
 fn dims_list(def: &RegisterDef) -> String {
@@ -531,101 +664,10 @@ impl Report for RegisterReport {
             .find(|d| d.code == code)
             .ok_or_else(|| Error::field("register", format!("Невідомий регістр «{code}»")))?
             .clone();
-        let mode = match p.opt_text_of("mode", "Вид")? {
-            Some(m) => Mode::parse(&m)
-                .ok_or_else(|| Error::field("mode", format!("Невідомий вид звіту «{m}»")))?,
-            None if def.kind == RegisterKind::Turnover => Mode::Turnovers,
-            None => Mode::BalanceTurnovers,
-        };
-        if def.kind == RegisterKind::Turnover && mode.has_balances() {
-            return Err(Error::field(
-                "mode",
-                format!(
-                    "Регістр «{}» — регістр оборотів, у нього немає залишків: оберіть «Обороти» або «Рухи»",
-                    def.label
-                ),
-            ));
-        }
-        let periodicity = match p.opt_text_of("periodicity", "Періодичність")?.as_deref()
-        {
-            None | Some("NONE") => Periodicity::None,
-            Some("DAY") => Periodicity::Day,
-            Some("MONTH") => Periodicity::Month,
-            Some(other) => {
-                return Err(Error::field(
-                    "periodicity",
-                    format!("Невідома періодичність «{other}»"),
-                ));
-            }
-        };
-        // The groups and the values of the filter: every dimension must belong to the register.
-        let mut errors = Vec::new();
-        let mut groups: Vec<&DimDef> = Vec::new();
-        let mut values: Vec<(String, String)> = Vec::new();
-        let mut path_values: Vec<(usize, String)> = Vec::new();
-        for n in 1..=3 {
-            let key = format!("group{n}");
-            let Some(name) = p.opt_text_of(&key, &format!("Групування {n}"))? else {
-                continue;
-            };
-            match def.dims.iter().find(|d| d.name == name) {
-                None => errors.push(crate::error::FieldError::new(
-                    &key,
-                    format!(
-                        "Регістр «{}» не має виміру «{name}». Допустимі виміри: {}",
-                        def.label,
-                        dims_list(&def)
-                    ),
-                )),
-                Some(d) if groups.iter().any(|g| g.name == d.name) => {
-                    errors.push(crate::error::FieldError::new(
-                        &key,
-                        format!("Вимір «{}» уже вибрано в іншому групуванні", d.label),
-                    ))
-                }
-                Some(d) => {
-                    if let Some(v) =
-                        p.opt_text_of(&format!("value{n}"), &format!("Значення групування {n}"))?
-                    {
-                        path_values.push((groups.len(), v));
-                    }
-                    groups.push(d);
-                }
-            }
-        }
-        if !errors.is_empty() {
-            return Err(Error::Validation { messages: errors });
-        }
-        if groups.is_empty()
-            && mode != Mode::Movements
-            && let Some(first) = def.dims.first()
-        {
-            groups.push(first);
-        }
-        // A group with a value acts as a filter; the grouping continues below it.
-        let mut kept: Vec<&DimDef> = Vec::new();
-        for (i, g) in groups.iter().enumerate() {
-            match path_values.iter().find(|(gi, _)| *gi == i) {
-                Some((_, v)) => values.push((g.name.clone(), v.clone())),
-                None => kept.push(g),
-            }
-        }
-        if kept.is_empty() && mode != Mode::Movements {
-            // Filtered by every group: show the next dimension (or the filtered value itself).
-            match def
-                .dims
-                .iter()
-                .find(|d| !values.iter().any(|(n, _)| n == &d.name))
-            {
-                Some(next) => kept.push(next),
-                None => {
-                    if let Some(last) = groups.last() {
-                        values.retain(|(n, _)| n != &last.name);
-                        kept.push(last);
-                    }
-                }
-            }
-        }
+        let mode = mode_of(&p, &def)?;
+        let periodicity = periodicity_of(&p)?;
+        let (groups, values) = grouping(&p, &def, mode)?;
+
         let names = ctx.names();
         let mut c = Ctx {
             ctx,
@@ -634,7 +676,7 @@ impl Report for RegisterReport {
             from,
             to,
             mode,
-            groups: kept,
+            groups,
             values,
             names,
             titles: BTreeMap::new(),
@@ -664,134 +706,16 @@ impl Report for RegisterReport {
         if mode == Mode::Movements {
             return movements(&mut c, title, subtitle.join("; "));
         }
-        let res = c.summable();
-        let mut columns = vec![Column::new(
-            "row",
-            &c.groups
-                .iter()
-                .map(|d| d.label.as_str())
-                .collect::<Vec<_>>()
-                .join(" / "),
-            "string",
-        )];
-        if periodicity != Periodicity::None {
-            columns[0].label = format!("Період / {}", columns[0].label);
-        }
-        let col_type = |k: ResourceKind| {
-            if k == ResourceKind::Qty {
-                "qty"
-            } else {
-                "amount"
-            }
-        };
-        let mut keys: Vec<String> = Vec::new();
-        let mut state_keys: Vec<(String, ResourceKind)> = Vec::new();
-        let turnover_kind = def.kind == RegisterKind::Turnover;
-        for (name, label, kind) in &res {
-            let t = col_type(*kind);
-            let cols: Vec<(String, &str)> = match mode {
-                Mode::BalanceTurnovers => vec![
-                    (format!("{name}Open"), "На початок"),
-                    (format!("{name}In"), "Надходження"),
-                    (format!("{name}Out"), "Вибуття"),
-                    (format!("{name}Close"), "На кінець"),
-                ],
-                Mode::Balances => vec![(name.to_string(), *label)],
-                Mode::Turnovers | Mode::Movements if turnover_kind => vec![
-                    (name.to_string(), "Оборот"),
-                    (format!("{name}In"), "Надходження"),
-                    (format!("{name}Out"), "Вибуття"),
-                ],
-                Mode::Turnovers | Mode::Movements => vec![
-                    (format!("{name}In"), "Надходження"),
-                    (format!("{name}Out"), "Вибуття"),
-                ],
-            };
-            for (k, l) in cols {
-                let mut col = Column::new(&k, l, t);
-                if mode != Mode::Balances {
-                    col = col.group(*label);
-                }
-                // The balances at the bounds and the balances of a balance register are states.
-                let state = match mode {
-                    Mode::BalanceTurnovers => k.ends_with("Open") || k.ends_with("Close"),
-                    Mode::Balances => !turnover_kind,
-                    Mode::Turnovers | Mode::Movements => false,
-                };
-                if state {
-                    col = col.state();
-                    state_keys.push((k.clone(), *kind));
-                }
-                keys.push(k);
-                columns.push(col);
-            }
-        }
-        c.state.extend(state_keys);
+
+        let (columns, keys) = c.columns(periodicity);
         let mut result = ReportResult::new(title, subtitle.join("; "), columns);
-        let mut total = Sums::default();
-        if periodicity == Periodicity::None {
+        let total = if periodicity == Periodicity::None {
             let root = c.tree(from, to)?;
-            total = root.sums.clone();
             result.rows = c.rows(&root, 0, &mut Vec::new(), &keys, (from, to))?;
+            root.sums
         } else {
-            // A «Період» level above the groups, with balances at the bounds of every period.
-            let mut d = match periodicity {
-                Periodicity::Month => Period::of(from).first_day(),
-                // `None` takes the other branch above
-                Periodicity::Day | Periodicity::None => from,
-            };
-            let mut first = true;
-            while d <= to {
-                let (start, end, next, label) = match periodicity {
-                    Periodicity::Month => {
-                        let p = Period::of(d);
-                        (
-                            p.first_day().max(from),
-                            p.last_day().min(to),
-                            p.next().first_day(),
-                            month_label(d),
-                        )
-                    }
-                    // `None` takes the other branch above
-                    Periodicity::Day | Periodicity::None => {
-                        (d, d, kernel::dates::next_day(d), kernel::format_date_ua(d))
-                    }
-                };
-                let root = c.tree(start, end)?;
-                for (k, v) in &root.sums.0 {
-                    // Balances of the range: the opening of the first period, the closing of the
-                    // last.
-                    let keep = match k {
-                        k if k.ends_with("Open") => first,
-                        k if k.ends_with("Close") => next > to,
-                        _ => true,
-                    };
-                    if keep {
-                        total.add(k.clone(), *v);
-                    }
-                }
-                if !root.sums.is_zero() {
-                    let mut row = ReportRow::new(0)
-                        .style(RowStyle::Group)
-                        .cell("row", &label)
-                        .cell("period", start);
-                    for k in &keys {
-                        row = put_cell(row, &root.sums, k, &c.state);
-                    }
-                    let mut children = c.rows(&root, 0, &mut Vec::new(), &keys, (start, end))?;
-                    for ch in &mut children {
-                        shift(ch, 1);
-                    }
-                    row.children = children;
-                    result.rows.push(row);
-                }
-                first = false;
-                if next <= d {
-                    break;
-                }
-                d = next;
-            }
-        }
+            c.period_rows(periodicity, &keys, &mut result.rows)?
+        };
         for k in &keys {
             match (total.0.get(k), c.state.get(k)) {
                 (Some(v), Some(_)) => v.put_total_state(&mut result.totals, k),
@@ -804,6 +728,124 @@ impl Report for RegisterReport {
     }
 }
 
+/// The kind of the report asked for; a register of turnovers has no balances to show.
+fn mode_of(p: &Row, def: &RegisterDef) -> Result<Mode> {
+    let mode = match p.opt_text_of("mode", "Вид")? {
+        Some(m) => Mode::parse(&m)
+            .ok_or_else(|| Error::field("mode", format!("Невідомий вид звіту «{m}»")))?,
+        None if def.kind == RegisterKind::Turnover => Mode::Turnovers,
+        None => Mode::BalanceTurnovers,
+    };
+    if def.kind == RegisterKind::Turnover && mode.has_balances() {
+        return Err(Error::field(
+            "mode",
+            format!(
+                "Регістр «{}» — регістр оборотів, у нього немає залишків: оберіть «Обороти» або «Рухи»",
+                def.label
+            ),
+        ));
+    }
+    Ok(mode)
+}
+
+fn periodicity_of(p: &Row) -> Result<Periodicity> {
+    Ok(
+        match p.opt_text_of("periodicity", "Періодичність")?.as_deref() {
+            None | Some("NONE") => Periodicity::None,
+            Some("DAY") => Periodicity::Day,
+            Some("MONTH") => Periodicity::Month,
+            Some(other) => {
+                return Err(Error::field(
+                    "periodicity",
+                    format!("Невідома періодичність «{other}»"),
+                ));
+            }
+        },
+    )
+}
+
+/// A dimension of the register and its value that the report is filtered by.
+type DimValue = (String, String);
+
+/// The dimensions that the report is grouped by and the values that it is filtered by: a group with
+/// a value acts as a filter, and the grouping continues below it.
+fn grouping<'d>(
+    p: &Row,
+    def: &'d RegisterDef,
+    mode: Mode,
+) -> Result<(Vec<&'d DimDef>, Vec<DimValue>)> {
+    let mut asked = asked_groups(p, def)?;
+    if asked.is_empty()
+        && mode != Mode::Movements
+        && let Some(first) = def.dims.first()
+    {
+        asked.push((first, None));
+    }
+
+    let mut groups: Vec<&DimDef> = Vec::new();
+    let mut values: Vec<DimValue> = Vec::new();
+    for (dim, value) in &asked {
+        match value {
+            Some(v) => values.push((dim.name.clone(), v.clone())),
+            None => groups.push(dim),
+        }
+    }
+    if !groups.is_empty() || mode == Mode::Movements {
+        return Ok((groups, values));
+    }
+
+    // Filtered by every group: show the next dimension (or the filtered value itself).
+    let next = def
+        .dims
+        .iter()
+        .find(|d| !values.iter().any(|(n, _)| n == &d.name));
+    if let Some(next) = next {
+        groups.push(next);
+    } else if let Some((last, _)) = asked.last() {
+        values.retain(|(n, _)| n != &last.name);
+        groups.push(last);
+    }
+    Ok((groups, values))
+}
+
+/// The groups of the params with their values: every dimension must belong to the register and be
+/// chosen once.
+fn asked_groups<'d>(p: &Row, def: &'d RegisterDef) -> Result<Vec<(&'d DimDef, Option<String>)>> {
+    let mut errors = Vec::new();
+    let mut groups: Vec<(&DimDef, Option<String>)> = Vec::new();
+    for n in 1..=3 {
+        let key = format!("group{n}");
+        let Some(name) = p.opt_text_of(&key, &format!("Групування {n}"))? else {
+            continue;
+        };
+        match def.dims.iter().find(|d| d.name == name) {
+            None => errors.push(crate::error::FieldError::new(
+                &key,
+                format!(
+                    "Регістр «{}» не має виміру «{name}». Допустимі виміри: {}",
+                    def.label,
+                    dims_list(def)
+                ),
+            )),
+            Some(d) if groups.iter().any(|(g, _)| g.name == d.name) => {
+                errors.push(crate::error::FieldError::new(
+                    &key,
+                    format!("Вимір «{}» уже вибрано в іншому групуванні", d.label),
+                ))
+            }
+            Some(d) => {
+                let value =
+                    p.opt_text_of(&format!("value{n}"), &format!("Значення групування {n}"))?;
+                groups.push((d, value));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(Error::Validation { messages: errors });
+    }
+    Ok(groups)
+}
+
 fn shift(row: &mut ReportRow, by: u32) {
     row.level += by;
     for ch in &mut row.children {
@@ -812,18 +854,29 @@ fn shift(row: &mut ReportRow, by: u32) {
 }
 
 impl crate::App {
-    /// The «Джерело» of a movement: written by the document itself (`primary`) or computed by a
-    /// calculator of a module and named by the calculator ([`crate::Calculator::label`]); a source
-    /// without a name is shown with its code.
+    /// The «Джерело» of a movement: written by the document itself (`primary`), computed by a
+    /// calculator of a module ([`crate::Calculator::label`]) or written by a step of the closing
+    /// ([`crate::closing::ClosingStep::label`]). A code is never shown to the accountant: a source
+    /// this build does not have (a module that is gone) is «Розрахунок програми».
     pub fn movement_source_label(&self, source: &str) -> String {
         if source == "primary" {
             return "Документ".to_string();
         }
-        self.calculators()
+        let named = self
+            .calculators()
             .iter()
             .find(|c| c.code() == source)
-            .and_then(|c| c.label().map(str::to_string))
-            .unwrap_or_else(|| format!("Розрахунок «{source}»"))
+            .and_then(|c| c.label())
+            .or_else(|| {
+                self.closing_steps()
+                    .iter()
+                    .find(|s| s.code() == source)
+                    .map(|s| s.label())
+            });
+        match named {
+            Some(label) => label.to_string(),
+            None => "Розрахунок програми".to_string(),
+        }
     }
 
     /// The «Джерело» of an entry or a movement in the panels of a document (`sourceLabel` of

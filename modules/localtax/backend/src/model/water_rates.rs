@@ -4,11 +4,11 @@
 //! `norms/localtax.yaml` (five versions: 2015, 2016, 2017, 2018–2021, from 2022); the accountant
 //! adds a version in «Норми законодавства».
 
-use engine::norms::NUMBER as KD;
-use engine::norms::keys::def;
-use engine::norms::{NormChoice, NormSwitch, NormVariant, NormVariants};
-use engine::norms::{NormColumn, NormKind, NormList, NormRow, NormUnit};
-use kernel::{Amount, Exact};
+use module_sdk_ledger::kernel::{Amount, Exact};
+use module_sdk_ledger::norms::NUMBER as KD;
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{NormChoice, NormSwitch, NormVariant, NormVariants};
+use module_sdk_ledger::norms::{NormColumn, NormKind, NormList, NormRow, NormUnit};
 
 use crate::model::norms::Key;
 
@@ -28,7 +28,7 @@ pub struct UndergroundRow {
 
 /// The part of a row of [`UNDERGROUND_RATES`] that is the whole region (the parts of a split
 /// region before 2022 are the codes of the card, `RegionPart`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 pub enum RatesPart {
     #[value(code = "WHOLE", label = "Уся область")]

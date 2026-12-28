@@ -18,7 +18,7 @@ import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/fields/field_editor/field_editor.dart';
 import 'package:oblik/core/ui/page_frame/page_frame.dart';
 import 'package:oblik/core/ui/split_pane/split_pane.dart';
-import 'package:oblik/features/documents/document_status.dart';
+import 'package:oblik/core/ui/document_status.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fixtures.dart';

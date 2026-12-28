@@ -1,7 +1,7 @@
 //! The form command «Заповнити за подорожніми листами» of the write-off act (`fuel.writeoffAct.fill`).
 
-use engine::prelude::*;
-use engine::typed::{Link, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Link, TypedRow};
 
 use super::{ActHeader, ActLine, T, period};
 use crate::queries::waybills::posted_waybills;

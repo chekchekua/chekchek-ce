@@ -6,9 +6,9 @@
 //! Expected numbers are computed by hand in the comments.
 
 use crate::common::*;
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, date};
 use mod_cash::CashModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, date};
 use pretty_assertions::assert_eq;
 
 /// A stand-in for the mod-retail Z-report: the day's cash proceeds at the shop's cash desk (Дт 301
@@ -234,7 +234,12 @@ fn supplier_payment_books_the_exchange_difference_of_the_settled_debt() {
     let out = u.f.t.write(|ctx| {
         let steps = ctx.app().closing_steps().to_vec();
         let step = steps.iter().find(|s| s.code() == "cash.control").unwrap();
-        engine::testing::run_closing_step(ctx, step.as_ref(), &org, "2026-05".parse().unwrap())
+        module_sdk_ledger::testing::run_closing_step(
+            ctx,
+            step.as_ref(),
+            &org,
+            "2026-05".parse().unwrap(),
+        )
     });
     assert!(
         out.diagnostics

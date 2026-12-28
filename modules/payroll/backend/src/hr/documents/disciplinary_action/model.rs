@@ -3,16 +3,16 @@
 //! the basis of a dismissal as an action [`DisciplinaryBasis`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Ref};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Ref};
 
 use super::{DisciplinaryAction, employee_on_doc_date};
 use crate::hr::documents::dismissal::DismissalBasis;
 
-engine::typed_document!(DisciplinaryAction => header = DisciplinaryActionHeader);
+module_sdk_ledger::typed_document!(DisciplinaryAction => header = DisciplinaryActionHeader);
 
 /// The kind of a disciplinary action (ст. 147 КЗпП): the values of
 /// `crate::hr::queries::discipline::KINDS`, in its order.
@@ -163,12 +163,19 @@ pub struct DisciplinaryActionHeader {
         facet = "Строки"
     )]
     pub valid_to: Option<NaiveDate>,
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ-підстава: доповідна записка, акт, пояснення працівника. Друкується в наказі; коментар документа в наказ не потрапляє"
+    )]
+    pub basis: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_enums_their_codes() {
@@ -188,6 +195,7 @@ mod tests {
                 "excludedDays",
                 "applyDeadline",
                 "validTo",
+                "basis",
             ]
         );
         assert_eq!(

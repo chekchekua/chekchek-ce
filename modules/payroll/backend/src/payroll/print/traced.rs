@@ -11,16 +11,19 @@
 //! `to`, `calendarDays`, `holidays`, `excludedDays`, `excludedWhy`, `days`, `earnings`, `maxBase`,
 //! `normDays`, `counted`); a column missing from the trace is not printed.
 
-use kernel::{FractionalDays, Percent};
+use module_sdk_ledger::kernel::{Exact, FractionalDays, Hours, Percent, Rounding};
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::App;
-use engine::explain::{CalcRule, Subject, text};
-use engine::prelude::*;
-use kernel::trace::{Node, NodeKind, Op, Source, Trace, TraceTable};
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::App;
+use module_sdk_ledger::explain::{CalcRule, Subject, text};
+use module_sdk_ledger::kernel::trace::{Node, NodeKind, Op, Source, Trace, TraceTable};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
 
 use crate::payroll::calc::average::{CapKind, Order};
 use crate::payroll::domain::rules::average::avg_reasons as r;
@@ -374,45 +377,15 @@ pub(crate) fn months_table(app: &App, trace: &Trace) -> Option<Value> {
     let holidays = has_column(t, "holidays");
 
     // (header, width, cell of a month, total)
-    type Cell = Box<dyn Fn(usize, &TracedMonth) -> String>;
-    let mut cols: Vec<(Col, Cell, String)> = Vec::new();
-    let sum = |f: fn(&TracedMonth) -> Decimal| -> Decimal { months.iter().map(f).sum() };
+    let mut cols: Vec<TracedColumn> = Vec::new();
+    let sum = |f| total(&months, f);
     let sum_amount = |f: fn(&TracedMonth) -> Amount| -> Amount { months.iter().map(f).sum() };
     cols.push((
         Col::text(&name("period"), 2),
         Box::new(|_, m: &TracedMonth| m.label()),
         "Разом".to_string(),
     ));
-    if two_months {
-        cols.push((
-            Col::fixed(&name("normDays"), 20, Align::Right),
-            Box::new(|_, m: &TracedMonth| days_text(m.norm_days.decimal())),
-            days_text(sum(|m| m.norm_days.decimal())),
-        ));
-        cols.push((
-            Col::fixed(&name("days"), 22, Align::Right),
-            Box::new(|_, m: &TracedMonth| days_text(m.days.decimal())),
-            days_text(sum(|m| m.days.decimal())),
-        ));
-    } else {
-        cols.push((
-            Col::fixed(&name("calendarDays"), 18, Align::Right),
-            Box::new(|_, m: &TracedMonth| days_text(m.calendar_days.decimal())),
-            days_text(sum(|m| m.calendar_days.decimal())),
-        ));
-        if holidays {
-            cols.push((
-                Col::fixed(&name("holidays"), 18, Align::Right),
-                Box::new(|_, m: &TracedMonth| days_text(m.holidays.decimal())),
-                days_text(sum(|m| m.holidays.decimal())),
-            ));
-        }
-        cols.push((
-            Col::fixed(&name("excludedDays"), 18, Align::Right),
-            Box::new(|_, m: &TracedMonth| days_text(m.excluded_days.decimal())),
-            days_text(sum(|m| m.excluded_days.decimal())),
-        ));
-    }
+    day_columns(&mut cols, &months, &name, (two_months, holidays));
     if with_causes {
         let causes = causes.clone();
         cols.push((
@@ -455,6 +428,55 @@ pub(crate) fn months_table(app: &App, trace: &Trace) -> Option<Value> {
     table.bold_row(cols.iter().map(|(_, _, total)| total.clone()).collect());
     table.fit_width(data::PORTRAIT_WIDTH_MM);
     Some(table.to_json())
+}
+
+type Cell = Box<dyn Fn(usize, &TracedMonth) -> String>;
+/// A column of the month table: its header, the cell of a month, the total.
+type TracedColumn = (Col, Cell, String);
+
+/// The total of a column of days.
+fn total(months: &[TracedMonth], f: fn(&TracedMonth) -> Decimal) -> Decimal {
+    months.iter().map(f).sum()
+}
+
+/// The columns of the days the average is not divided by.
+fn day_columns(
+    cols: &mut Vec<TracedColumn>,
+    months: &[TracedMonth],
+    name: &dyn Fn(&str) -> String,
+    (two_months, holidays): (bool, bool),
+) {
+    let sum = |f| total(months, f);
+    if two_months {
+        cols.push((
+            Col::fixed(&name("normDays"), 20, Align::Right),
+            Box::new(|_, m: &TracedMonth| days_text(m.norm_days.decimal())),
+            days_text(sum(|m| m.norm_days.decimal())),
+        ));
+        cols.push((
+            Col::fixed(&name("days"), 22, Align::Right),
+            Box::new(|_, m: &TracedMonth| days_text(m.days.decimal())),
+            days_text(sum(|m| m.days.decimal())),
+        ));
+    } else {
+        cols.push((
+            Col::fixed(&name("calendarDays"), 18, Align::Right),
+            Box::new(|_, m: &TracedMonth| days_text(m.calendar_days.decimal())),
+            days_text(sum(|m| m.calendar_days.decimal())),
+        ));
+        if holidays {
+            cols.push((
+                Col::fixed(&name("holidays"), 18, Align::Right),
+                Box::new(|_, m: &TracedMonth| days_text(m.holidays.decimal())),
+                days_text(sum(|m| m.holidays.decimal())),
+            ));
+        }
+        cols.push((
+            Col::fixed(&name("excludedDays"), 18, Align::Right),
+            Box::new(|_, m: &TracedMonth| days_text(m.excluded_days.decimal())),
+            days_text(sum(|m| m.excluded_days.decimal())),
+        ));
+    }
 }
 
 /// The base period from an average's trace: `з 01.02.2025 по 31.01.2026` (from the first day of the
@@ -547,6 +569,7 @@ fn shown_elsewhere(code: &str) -> bool {
     code.starts_with("AVG_EXCLUDED_")
         || CapKind::of_reason(code).is_some()
         || code == r::AVG_BY_SALARY
+        || code == r::AVG_FROM_PRIMARY
 }
 
 fn sentence(s: &str) -> String {
@@ -574,25 +597,45 @@ pub(crate) fn reasons_note(app: &App, trace: &Trace) -> String {
         .join(" ")
 }
 
+/// The line of a daily average entered from a primary sick leave outside the program.
+pub(crate) const FROM_PRIMARY: &str =
+    "Середньоденна заробітна плата за первинним листком цього випадку";
+
 /// The lines of a daily average: the earnings and days of the base period and the daily average
 /// (with its cap), or the calculation from the salary if there were no earnings.
 pub(crate) fn average_lines(app: &App, trace: &Trace) -> Value {
     let daily = money(trace);
+    if trace.reason(r::AVG_FROM_PRIMARY).is_some() {
+        return json!([[FROM_PRIMARY, hryvnias(daily)]]);
+    }
     if trace.reason(r::AVG_BY_SALARY).is_some() {
         let mut lines = Vec::new();
-        if let Some(s) = operand(trace, "salary") {
-            lines.push(json!(["Оклад", hryvnias(Amount::new(s))]));
+        let not_set = trace.reason(r::AVG_SALARY_NOT_SET).is_some();
+        if let Some(s) = operand(trace, "salary").filter(|_| !not_set) {
+            let hours = operand(trace, "normHours");
+            let label = match hours {
+                Some(_) => "Тарифна ставка за годину",
+                None => "Оклад",
+            };
+            lines.push(json!([label, hryvnias(Amount::new(s))]));
+            if let Some(hours) = hours {
+                lines.push(monthly_tariff_line(
+                    Exact::new(s),
+                    Hours::new(hours),
+                    operand(trace, "normMonths").map(Exact::new),
+                ));
+            }
         }
         if let Some(rate) = operand(trace, "rate") {
             lines.push(json!(["Ставка", format::decimal(rate.normalize(), 0, 4)]));
         }
-        if trace.reason(r::AVG_SALARY_BELOW_MIN_WAGE).is_some()
-            && let Some(mw) = operand(trace, "minWage")
-        {
-            lines.push(json!([
-                "Мінімальна заробітна плата (оклад менший за неї)",
-                hryvnias(Amount::new(mw))
-            ]));
+        if let Some(mw) = operand(trace, "minWage") {
+            let label = if not_set {
+                "Мінімальна заробітна плата (оклад не встановлено)"
+            } else {
+                "Мінімальна заробітна плата (оклад менший за неї)"
+            };
+            lines.push(json!([label, hryvnias(Amount::new(mw))]));
         }
         lines.push(json!([
             format!(
@@ -643,6 +686,28 @@ pub(crate) fn average_lines(app: &App, trace: &Trace) -> Value {
     Value::Array(lines)
 }
 
+/// The line of an hourly tariff turned into a monthly pay: `92,00 × 2 088 год : 12 міс.`, or
+/// `92,00 × 184 год` by the norm of one month (no `months`).
+pub(crate) fn monthly_tariff_line(tariff: Exact, hours: Hours, months: Option<Exact>) -> Value {
+    let of_norm = tariff * Exact::new(hours.value());
+    let (divisor, monthly) = match months.and_then(|m| Some((m, of_norm.checked_div(m)?))) {
+        Some((m, monthly)) => (
+            format!(" : {} міс.", format::decimal(m.decimal(), 0, 2)),
+            monthly,
+        ),
+        None => (String::new(), of_norm),
+    };
+
+    json!([
+        format!(
+            "Місячна тарифна ставка: {} × {} год норми{divisor}",
+            format::amount(tariff.round(Rounding::Kopeck)),
+            format::decimal(hours.value(), 0, 2)
+        ),
+        hryvnias(monthly.round(Rounding::Kopeck))
+    ])
+}
+
 /// The block of an average for the templates (`basePeriod`, `months`, `lines`, `text`, `norms`,
 /// `recomputed`), built from its trace. `norms` holds the traces whose norms are printed under it
 /// (the average and the payments by it).
@@ -651,7 +716,7 @@ pub(crate) fn average_block(app: &App, trace: &Trace, norms: &[&Trace], date: Na
         "basePeriod": base_period(trace),
         // saturate: print: a missing or unreadable value prints as a blank cell (the document was
         // checked when posted)
-        "months": if trace.reason(r::AVG_BY_SALARY).is_some() { Value::Null } else { months_table(app, trace).unwrap_or(Value::Null) },
+        "months": if trace.reason(r::AVG_BY_SALARY).is_some() || trace.reason(r::AVG_FROM_PRIMARY).is_some() { Value::Null } else { months_table(app, trace).unwrap_or(Value::Null) },
         "lines": average_lines(app, trace),
         "text": reasons_note(app, trace),
         "norms": norms_text(app, norms, date),
@@ -759,12 +824,12 @@ mod tests {
         let rule = CalcRule::new("payroll.average_1266", "Середня")
             .reason(
                 r::AVG_EXCLUDED_SICK,
-                engine::explain::Tone::Info,
+                module_sdk_ledger::explain::Tone::Info,
                 "виключено дні тимчасової непрацездатності",
             )
             .reason(
                 r::AVG_EXCLUDED_WHOLE_MONTH,
-                engine::explain::Tone::Info,
+                module_sdk_ledger::explain::Tone::Info,
                 "місяць виключено повністю: усі його робочі дні не відпрацьовано з поважних причин",
             );
         assert_eq!(

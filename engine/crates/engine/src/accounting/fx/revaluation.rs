@@ -20,6 +20,9 @@
 //! purchase and a loss on the payment item of the same account (correct net, but inflated 714 and
 //! 945). [`revaluation_levels`] gives the subconto levels of an account.
 //!
+//! Currency issued to an accountable person (372) is an advance for future expenses, not revalued
+//! until a report is approved; then only the rest to return is ([`ACCOUNTABLE_ADVANCE`]).
+//!
 //! Advances (371, 681) are non-monetary and are not currency accounts in the chart, so they are
 //! never revalued. Two currency accounts keep a monetary debt and an advance of one contract on the
 //! two sides of the same account ([`is_advance_balance`]): the debit balance of 685 (an advance
@@ -38,16 +41,23 @@ pub use super::activity::{
 };
 use super::activity::{contract_activity, item_activity};
 use super::{BalanceRate, RateOn, UAH, parse_currency};
+use crate::accounting::accountable::CurrencyAdvances;
+use crate::accounting::accountable::register as accountable_register;
+use crate::accounting::catalogs::CashFlowActivity;
 use crate::accounting::format::{amount as num, money, rate as fmt_rate};
 use crate::accounting::invariants::notices::EngineClosingNotice;
 use crate::accounting::policy::{AccountingPolicy, PolicyReadExt};
-use crate::accounting::rule_start::{self, ChangedRule};
-use crate::catalog::CatalogItem;
+use crate::accounting::rule_start::{self, ChangedRule, GivenIn};
+use crate::accounting::settlements::advance_order::ADVANCES_IN_ORDER;
+use crate::ctx::ReadCtx;
 use crate::error::{Error, Result};
-use crate::gl::{AccountQuery, GlEntry};
+use crate::gl::{AccBalanceRow, AccountQuery, GlEntry};
 use crate::notice::Notice;
-use crate::platform::closing::{ClosingStep, Diagnostic, StepCtx, StepOutcome, StepScope};
+use crate::platform::closing::{
+    ClosingStep, Diagnostic, Link, RunningTotal, StepCtx, StepOutcome, StepScope,
+};
 use crate::posting::BoundedReads;
+use crate::register_side::RegisterAccounts;
 use crate::registers::RegMovement;
 
 /// Code of the step (and the source of its entries and movements).
@@ -134,11 +144,35 @@ impl FxPolicy {
 /// exchange difference followed the activity of the contract.
 pub const SOLD_ASSET_DEBT: ChangedRule = ChangedRule {
     code: "engine.fx_sold_asset_debt",
+    change: "курсові різниці боргу за проданий необоротний актив – операційні",
+    given_in: &[GivenIn::Result],
 };
 
-/// Records the start of the rule in a database of an earlier release.
-pub(crate) fn seed_rule_start(ctx: &mut crate::ctx::WriteCtx<'_>) -> Result<()> {
-    rule_start::adopt(ctx, &SOLD_ASSET_DEBT, |_, _| Ok(None))
+/// Currency issued to an accountable person is an advance: only what an approved report leaves to
+/// return is revalued ([`crate::accountable::currency`]). Formerly the whole balance of 372 in the
+/// currency was.
+pub const ACCOUNTABLE_ADVANCE: ChangedRule = ChangedRule {
+    code: "engine.fx_accountable_advance",
+    change: "валюта, видана підзвітній особі, переоцінюється лише в сумі, яку треба повернути",
+    given_in: &[GivenIn::Result],
+};
+
+/// Money taken wholly into an advance settles no debt, so it has no exchange difference
+/// ([`super::debt`]). Formerly it was read as a return of goods and reduced the debt beside it.
+pub const ADVANCE_BESIDE_DEBT: ChangedRule = ChangedRule {
+    code: "engine.fx_advance_beside_debt",
+    change: "гроші, повністю зараховані в аванс, не зменшують валютного боргу за тим самим договором і не дають курсової різниці",
+    given_in: &[GivenIn::Result],
+};
+
+/// Registers the rules of the revaluation that a release changed. Every rule has a seeder of its
+/// own: a seeder runs once per database, so a rule added to the seeder of an earlier release would
+/// have no start there and would change the closed months.
+pub(crate) fn register_changed_rules(m: &mut crate::app::ModuleBuilder<'_>) {
+    rule_start::changed(m, &SOLD_ASSET_DEBT);
+    rule_start::changed(m, &ACCOUNTABLE_ADVANCE);
+    rule_start::changed(m, &ADVANCE_BESIDE_DEBT);
+    rule_start::changed(m, &ADVANCES_IN_ORDER);
 }
 
 /// Policy key of [`FxOptions::fx_sold_asset_debt`].
@@ -245,8 +279,10 @@ fn mirror_movement(
 }
 
 impl ClosingStep for FxRevaluation {
+    /// 2: the advances of accountable persons are not revalued. A month closed by an earlier release
+    /// gets the same rows ([`ACCOUNTABLE_ADVANCE`]), so its closing is kept.
     fn version(&self) -> u32 {
-        1
+        2
     }
     fn code(&self) -> &str {
         REVALUATION
@@ -287,11 +323,17 @@ impl ClosingStep for FxRevaluation {
         &[
             crate::accounting::settlements::register::REGISTER,
             crate::accounting::cash::register::REGISTER,
+            accountable_register::REGISTER,
         ]
     }
 
     fn scope(&self) -> StepScope {
         StepScope::EveryMonth
+    }
+
+    /// The step brings the hryvnias of a balance to the rate of the last day of the month.
+    fn running_total(&self, _period: Period) -> RunningTotal {
+        RunningTotal::OfBooks
     }
 
     fn skip_reason(&self) -> &str {
@@ -303,226 +345,357 @@ impl ClosingStep for FxRevaluation {
         let date = period.last_day();
         // This moment is after every document and closing movement of the last day.
         let at = MomentBound::end_of_day(date);
-        let chart = read.chart()?;
-        let accounts: Vec<String> = chart
+        let mut run = Revaluation::open(&read, org, date)?;
+        let accounts: Vec<String> = run
+            .chart
             .all()
-            .filter(|a| a.currency && !a.off_balance && chart.is_leaf(&a.code))
+            .filter(|a| a.currency && !a.off_balance && run.chart.is_leaf(&a.code))
             .map(|a| a.code.clone())
             .collect();
-        let policy = FxPolicy::on(&read, org, date)?;
-        let mirrored = crate::register_side::RegisterAccounts::load(&read, org, date)?;
-        let mut out = StepOutcome::default();
-        let mut rates: BTreeMap<String, Option<RateOn>> = BTreeMap::new();
-        // Read on the first rate the calendar decides ([`BalanceRate::for_balance_lazy`]): an
-        // organization without currency balances reads none.
-        let mut cal = None;
-        let (mut gain, mut loss, mut count) = (Amount::ZERO, Amount::ZERO, 0usize);
-        let (mut gain_non_op, mut loss_non_op) = (Amount::ZERO, Amount::ZERO);
-        let mut items: BTreeMap<&'static str, CatalogItem> = BTreeMap::new();
-        let mut item = |code: &'static str| -> Result<CatalogItem> {
-            if let Some(i) = items.get(code) {
-                return Ok(i.clone());
-            }
-            let i = read.require_catalog_by_code(
-                if code.starts_with("fx_gain") {
-                    "income_item"
-                } else {
-                    "expense_item"
-                },
-                code,
-            )?;
-            items.insert(code, i.clone());
-            Ok(i)
-        };
-        let mut activities: BTreeMap<
-            String,
-            Option<crate::accounting::catalogs::CashFlowActivity>,
-        > = BTreeMap::new();
         for account in &accounts {
-            let levels = chart
+            let levels = run
+                .chart
                 .get(account)
                 // saturate: an account the chart has not keeps the three levels of its subconto
                 .map_or(3, |a| revaluation_levels(&a.subconto));
-            let contract_pos = contract_position(&chart, account, levels);
             let q = AccountQuery::new(account).by_subconto(levels).by_currency();
             for row in read.account_balance(org, &q, at)? {
-                let Some(currency) = row.currency.clone().filter(|c| c != UAH) else {
-                    continue;
-                };
-                if !rates.contains_key(&currency) {
-                    // The rate of the balance date under the freshness rule of the operations: a
-                    // rate older than the last working day before the date is not the rate «на
-                    // кінець дня дати балансу» (НП(С)БО 21 п. 7 а)).
-                    let found = BalanceRate::for_balance_lazy(&read, &mut cal, &currency, date)?;
-                    match &found {
-                        BalanceRate::Missing => out.diagnostics.push(
-                            Diagnostic::from(Notice::new(
-                                EngineClosingNotice::FxRateMissing,
-                                format!(
-                                    "Немає курсу {currency} на {}: валютні залишки не переоцінено",
-                                    kernel::format_date_ua(date)
-                                ),
-                            )
-                            .cause(format!(
-                                "Для валюти {currency} не встановлено жодного курсу НБУ на дату переоцінки або раніше"
-                            )))
-                            // The action of the catalogue, with the currency and the day.
-                            .fix(format!(
-                                "Задайте курс {currency} на {} у розділі «Курси валют» і повторіть закриття",
-                                kernel::format_date_ua(date)
-                            )),
-                        ),
-                        BalanceRate::Stale { rate, from } => out.diagnostics.push(
-                            Diagnostic::from(Notice::new(
-                                EngineClosingNotice::FxRateStale,
-                                format!(
-                                    "Курс {currency} на {} взято від {}: {}",
-                                    kernel::format_date_ua(date),
-                                    kernel::format_date_ua(*from),
-                                    fmt_rate(rate.rate)
-                                ),
-                            )
-                            .cause(format!(
-                                "Курсу НБУ на дату балансу {} немає, тому використано останній відомий курс — від {} (НП(С)БО 21 п. 7 а): монетарні статті — за курсом на кінець дня дати балансу)",
-                                kernel::format_date_ua(date),
-                                kernel::format_date_ua(*from)
-                            )))
-                            // The action of the catalogue, with the currency and the day.
-                            .fix(format!(
-                                "Перевірте курс {currency} на {} і за потреби додайте його, потім перезакрийте місяць",
-                                kernel::format_date_ua(date)
-                            )),
-                        ),
-                        BalanceRate::Fresh(_) => {}
-                    }
-                    let info = found.rate().cloned();
-                    rates.insert(currency.clone(), info);
-                }
-                let Some(info) = rates.get(&currency).cloned().flatten() else {
-                    continue;
-                };
-                let old = row.net();
-                // The rate from the record for the currency of the balance (a code that is not in
-                // ISO 4217 has no NBU rate; the step has reported it above).
-                let Some(rate) = parse_currency(&currency)
-                    .map(|c| info.fx_rate(c))
-                    .transpose()?
-                else {
-                    continue;
-                };
-                let Some(cur) = row.cur() else {
-                    continue;
-                };
-                // An advance on the account of its settlements (685 debit, 377 credit).
-                if is_advance_balance(&chart, account, cur) {
-                    continue;
-                }
-                // Money is operating, the policy list is non-operating, and the rest follow the
-                // activity of the balance's contract (НП(С)БО 21 п. 8 абз. 2–3).
-                let mut contract = None;
-                if let Some(id) = contract_pos
-                    .and_then(|i| row.sub[i].as_deref())
-                    .filter(|s| !s.is_empty())
-                {
-                    if !activities.contains_key(id) {
-                        // A subconto that is not an id means a damaged database, reported with its
-                        // analytics and account rather than the bare text of the parser.
-                        let found = match crate::document::stored_subconto(
-                            read.app(),
-                            "contract",
-                            Some(account),
-                            Some(id),
-                        )? {
-                            Some(c) => contract_activity(&read, &c)?,
-                            None => None,
-                        };
-                        activities.insert(id.to_string(), found);
-                    }
-                    contract = activities.get(id).copied().flatten();
-                }
-                let activity = item_activity(&chart, account, &policy, contract);
-                let targets = activity.targets();
-                if chart.get(targets.gain).is_none() || chart.get(targets.loss).is_none() {
-                    return Err(Error::business(format!(
-                        "У плані рахунків немає рахунку {} або {} для курсових різниць рахунку {account}",
-                        targets.gain, targets.loss
-                    )));
-                }
-                let new = FxRate::convert(rate, cur)?;
-                let diff = new - old;
-                if diff.is_zero() {
-                    continue;
-                }
-                let content = format!(
-                    "Курсова різниця: {} {currency} за курсом {} на {} ({} → {})",
-                    num(cur.amount()),
-                    fmt_rate(info.rate),
-                    kernel::format_date_ua(date),
-                    money(old),
-                    money(new)
-                );
-                let non_op = activity == FxActivity::NonOperating;
-                let entry = if diff.is_positive() {
-                    let item = item(targets.gain_item)?;
-                    if non_op {
-                        gain_non_op += diff;
-                    } else {
-                        gain += diff;
-                    }
-                    GlEntry::between(
-                        crate::typed::Account::stored(account),
-                        crate::typed::Account::stored(targets.gain),
-                        diff,
-                    )
-                    .dr_subs(subs(&row.sub))
-                    .dr_cur(CurAmount::zero(rate.currency()))
-                    .cr_subs([item.id])
-                } else {
-                    let item = item(targets.loss_item)?;
-                    if non_op {
-                        loss_non_op += -diff;
-                    } else {
-                        loss += -diff;
-                    }
-                    GlEntry::between(
-                        crate::typed::Account::stored(targets.loss),
-                        crate::typed::Account::stored(account),
-                        -diff,
-                    )
-                    .dr_subs([item.id])
-                    .cr_subs(subs(&row.sub))
-                    .cr_cur(CurAmount::zero(rate.currency()))
-                };
-                out.movements.entry(entry.content(content));
-                // A currency account is never a stock account: the batch is not used.
-                for m in mirror_movement(&read, &mirrored, account, &row.sub, diff, *org)? {
-                    out.movements.movement(m);
-                }
-                count += 1;
+                run.revalue(account, levels, &row)?;
             }
         }
-        if count == 0 && out.diagnostics.is_empty() {
-            return Ok(StepOutcome::skipped());
-        }
-        if count > 0 {
-            let mut message = format!(
-                "Переоцінено валютних залишків: {count}; курсові доходи {}, курсові втрати {}",
-                money(gain),
-                money(loss)
-            );
-            if !(gain_non_op.is_zero() && loss_non_op.is_zero()) {
-                message.push_str(&format!(
-                    "; неопераційні курсові доходи (744) {}, неопераційні курсові втрати (974) {}",
-                    money(gain_non_op),
-                    money(loss_non_op)
-                ));
+        Ok(run.finish())
+    }
+}
+
+/// The monetary part of a balance `cur` of `account` on `date` and its hryvnias in the books: the
+/// whole balance, except for currency issued to an accountable person, where it is what an approved
+/// report leaves to return (НП(С)БО 21 п. 6, 7); `None` if there is no such part. The step revalues
+/// this part and the rule `engine.fx_monetary_revalued` checks it.
+pub(super) fn monetary_part(
+    read: &ReadCtx<'_>,
+    chart: &crate::Chart,
+    org: &Id,
+    date: Date,
+    account: &str,
+    row: &AccBalanceRow,
+    cur: CurAmount,
+) -> Result<Option<(CurAmount, Amount)>> {
+    let whole = Some((cur, row.net()));
+    if !cur.is_positive()
+        || !chart.is_under(account, crate::acc::ACCOUNTABLE_PERSONS.code())
+        || !rule_start::acts_on(read, org, &ACCOUNTABLE_ADVANCE, date)?
+    {
+        return Ok(whole);
+    }
+    let Some(person) = row.sub[0].as_deref() else {
+        return Ok(whole);
+    };
+    let advances = CurrencyAdvances::read(
+        read,
+        org,
+        person,
+        cur.currency(),
+        MomentBound::end_of_day(date),
+        None,
+    )?;
+    let (part, book) = advances.to_return()?;
+    Ok((!part.is_zero()).then_some((part, book)))
+}
+
+/// What the revaluation gave: the gains and the losses of the month by activity.
+#[derive(Default)]
+struct Differences {
+    count: usize,
+    gain: Amount,
+    loss: Amount,
+    gain_non_operating: Amount,
+    loss_non_operating: Amount,
+}
+
+impl Differences {
+    fn add(&mut self, activity: FxActivity, diff: Amount) {
+        let (gain, loss) = match activity {
+            FxActivity::Operating => (&mut self.gain, &mut self.loss),
+            FxActivity::NonOperating => {
+                (&mut self.gain_non_operating, &mut self.loss_non_operating)
             }
-            out.diagnostics
-                .push(Notice::new(EngineClosingNotice::FxRevalued, message).into());
+        };
+        if diff.is_positive() {
+            *gain += diff;
+        } else {
+            *loss += -diff;
+        }
+        self.count += 1;
+    }
+
+    fn message(&self) -> String {
+        let mut message = format!(
+            "Переоцінено валютних залишків: {}; курсові доходи {}, курсові втрати {}",
+            self.count,
+            money(self.gain),
+            money(self.loss)
+        );
+        if !(self.gain_non_operating.is_zero() && self.loss_non_operating.is_zero()) {
+            message.push_str(&format!(
+                "; неопераційні курсові доходи (744) {}, неопераційні курсові втрати (974) {}",
+                money(self.gain_non_operating),
+                money(self.loss_non_operating)
+            ));
+        }
+        message
+    }
+}
+
+/// One run of the step, with what it reads once for all the balances.
+struct Revaluation<'a> {
+    read: &'a ReadCtx<'a>,
+    org: &'a Id,
+    /// The date of the balance sheet.
+    date: Date,
+    chart: crate::Chart,
+    policy: FxPolicy,
+    mirrored: RegisterAccounts,
+    /// Read on the first rate the calendar decides ([`BalanceRate::for_balance_lazy`]): an
+    /// organization without currency balances reads none.
+    calendar: Option<crate::calendar::NormCalendar>,
+    /// The rate of each currency met (`None` if none is set: its balances stay as they are).
+    rates: BTreeMap<String, Option<RateOn>>,
+    /// The income and expense items of the differences by code.
+    items: BTreeMap<&'static str, Id>,
+    /// «Вид діяльності» of each contract met.
+    activities: BTreeMap<String, Option<CashFlowActivity>>,
+    differences: Differences,
+    out: StepOutcome,
+}
+
+impl<'a> Revaluation<'a> {
+    fn open(read: &'a ReadCtx<'a>, org: &'a Id, date: Date) -> Result<Self> {
+        Ok(Revaluation {
+            read,
+            org,
+            date,
+            chart: read.chart()?,
+            policy: FxPolicy::on(read, org, date)?,
+            mirrored: RegisterAccounts::load(read, org, date)?,
+            calendar: None,
+            rates: BTreeMap::new(),
+            items: BTreeMap::new(),
+            activities: BTreeMap::new(),
+            differences: Differences::default(),
+            out: StepOutcome::default(),
+        })
+    }
+
+    /// Revalues one balance of `account` (its first `levels` subconto, one currency).
+    fn revalue(&mut self, account: &str, levels: usize, row: &AccBalanceRow) -> Result<()> {
+        let Some(currency) = row.currency.as_deref().filter(|c| *c != UAH) else {
+            return Ok(());
+        };
+        let Some(info) = self.rate_of(currency)? else {
+            return Ok(());
+        };
+        // The rate from the record for the currency of the balance (a code that is not in ISO 4217
+        // has no NBU rate; the step has reported it above).
+        let Some(rate) = parse_currency(currency)
+            .map(|c| info.fx_rate(c))
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        let Some(cur) = row.cur() else {
+            return Ok(());
+        };
+        // An advance on the account of its settlements (685 debit, 377 credit).
+        if is_advance_balance(&self.chart, account, cur) {
+            return Ok(());
+        }
+        let Some((cur, old)) = monetary_part(
+            self.read,
+            &self.chart,
+            self.org,
+            self.date,
+            account,
+            row,
+            cur,
+        )?
+        else {
+            return Ok(());
+        };
+
+        // Money is operating, the policy list is non-operating, and the rest follow the activity of
+        // the balance's contract (НП(С)БО 21 п. 8 абз. 2–3).
+        let contract = self.activity_of_contract(account, levels, row)?;
+        let activity = item_activity(&self.chart, account, &self.policy, contract);
+        let targets = activity.targets();
+        if self.chart.get(targets.gain).is_none() || self.chart.get(targets.loss).is_none() {
+            return Err(Error::business(format!(
+                "У плані рахунків немає рахунку {} або {} для курсових різниць рахунку {account}",
+                targets.gain, targets.loss
+            )));
+        }
+
+        let new = FxRate::convert(rate, cur)?;
+        let diff = new - old;
+        if diff.is_zero() {
+            return Ok(());
+        }
+        let own = crate::typed::Account::stored(account);
+        let no_currency = CurAmount::zero(rate.currency());
+        let entry = if diff.is_positive() {
+            let item = self.item(targets.gain_item)?;
+            GlEntry::between(own, crate::typed::Account::stored(targets.gain), diff)
+                .dr_subs(subs(&row.sub))
+                .dr_cur(no_currency)
+                .cr_subs([item])
+        } else {
+            let item = self.item(targets.loss_item)?;
+            GlEntry::between(crate::typed::Account::stored(targets.loss), own, -diff)
+                .dr_subs([item])
+                .cr_subs(subs(&row.sub))
+                .cr_cur(no_currency)
+        };
+        self.out.movements.entry(entry.content(format!(
+            "Курсова різниця: {} {currency} за курсом {} на {} ({} → {})",
+            num(cur.amount()),
+            fmt_rate(info.rate),
+            kernel::format_date_ua(self.date),
+            money(old),
+            money(new)
+        )));
+        // A currency account is never a stock account: the batch is not used.
+        for m in mirror_movement(
+            self.read,
+            &self.mirrored,
+            account,
+            &row.sub,
+            diff,
+            *self.org,
+        )? {
+            self.out.movements.movement(m);
+        }
+        self.differences.add(activity, diff);
+        Ok(())
+    }
+
+    /// The rate of the balance date under the freshness rule of the operations: a rate older than
+    /// the last working day before the date is not the rate «на кінець дня дати балансу» (НП(С)БО
+    /// 21 п. 7 а)). A missing or an old rate is reported once per currency.
+    fn rate_of(&mut self, currency: &str) -> Result<Option<RateOn>> {
+        if let Some(known) = self.rates.get(currency) {
+            return Ok(*known);
+        }
+        let found =
+            BalanceRate::for_balance_lazy(self.read, &mut self.calendar, currency, self.date)?;
+        if let Some(mut notice) = rate_notice(currency, self.date, &found) {
+            // The card of the currency leads to its rates.
+            if let Some(card) = self.read.catalog_by_code("currency", currency)? {
+                notice = notice.link(Link::Catalog {
+                    catalog_type: card.catalog_type.clone(),
+                    id: card.id,
+                });
+            }
+            self.out.diagnostics.push(notice);
+        }
+        let rate = found.rate().copied();
+        self.rates.insert(currency.to_string(), rate);
+        Ok(rate)
+    }
+
+    /// «Вид діяльності» of the contract in the subconto of the balance.
+    fn activity_of_contract(
+        &mut self,
+        account: &str,
+        levels: usize,
+        row: &AccBalanceRow,
+    ) -> Result<Option<CashFlowActivity>> {
+        let Some(id) = contract_position(&self.chart, account, levels)
+            .and_then(|i| row.sub[i].as_deref())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        if let Some(known) = self.activities.get(id) {
+            return Ok(*known);
+        }
+        // A subconto that is not an id means a damaged database, reported with its analytics and
+        // account rather than the bare text of the parser.
+        let contract =
+            crate::document::stored_subconto(self.read.app(), "contract", Some(account), Some(id))?;
+        let activity = match contract {
+            Some(c) => contract_activity(self.read, &c)?,
+            None => None,
+        };
+        self.activities.insert(id.to_string(), activity);
+        Ok(activity)
+    }
+
+    /// The income or expense item of the differences.
+    fn item(&mut self, code: &'static str) -> Result<Id> {
+        if let Some(item) = self.items.get(code) {
+            return Ok(*item);
+        }
+        let catalog = if code.starts_with("fx_gain") {
+            "income_item"
+        } else {
+            "expense_item"
+        };
+        let item = self.read.require_catalog_by_code(catalog, code)?.id;
+        self.items.insert(code, item);
+        Ok(item)
+    }
+
+    fn finish(self) -> StepOutcome {
+        let Revaluation {
+            differences,
+            mut out,
+            ..
+        } = self;
+        if differences.count > 0 {
+            let notice = Notice::new(EngineClosingNotice::FxRevalued, differences.message());
+            out.diagnostics.push(notice.into());
+        } else if out.diagnostics.is_empty() {
+            return StepOutcome::skipped();
         } else {
             out.skipped = true;
         }
-        Ok(out)
+        out
+    }
+}
+
+/// What the accountant is told about the rate of `currency` on `date` (`None` for a fresh one).
+fn rate_notice(currency: &str, date: Date, found: &BalanceRate) -> Option<Diagnostic> {
+    let on = kernel::format_date_ua(date);
+    // The actions are those of the catalogue, with the currency and the day.
+    match found {
+        BalanceRate::Fresh(_) => None,
+        BalanceRate::Missing => {
+            let notice = Notice::new(
+                EngineClosingNotice::FxRateMissing,
+                format!("Немає курсу {currency} на {on}: валютні залишки не переоцінено"),
+            )
+            .cause(format!(
+                "Для валюти {currency} не встановлено жодного курсу НБУ на дату переоцінки або раніше"
+            ));
+            Some(Diagnostic::from(notice).fix(format!(
+                "Задайте курс {currency} на {on} («Налаштування» → «Курси валют», або кнопка «Курси валют» у картці валюти) і повторіть закриття"
+            )))
+        }
+        BalanceRate::Stale { rate, from } => {
+            let from = kernel::format_date_ua(*from);
+            let notice = Notice::new(
+                EngineClosingNotice::FxRateStale,
+                format!(
+                    "Курс {currency} на {on} взято від {from}: {}",
+                    fmt_rate(rate.rate)
+                ),
+            )
+            .cause(format!(
+                "Курсу НБУ на дату балансу {on} немає, тому використано останній відомий курс — від {from} (НП(С)БО 21 п. 7 а): монетарні статті — за курсом на кінець дня дати балансу)"
+            ));
+            Some(Diagnostic::from(notice).fix(format!(
+                "Перевірте курс {currency} на {on} («Налаштування» → «Курси валют», або кнопка «Курси валют» у картці валюти) і за потреби додайте його, потім перезакрийте місяць"
+            )))
+        }
     }
 }
 

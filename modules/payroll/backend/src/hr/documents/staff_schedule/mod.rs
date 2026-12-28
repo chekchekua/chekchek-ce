@@ -13,14 +13,16 @@ pub mod print {
 }
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::people::position::PositionData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocInvariants, FieldSet, FromBasis, Ref, Remainder, Taken, TypedRow,
 };
-use kernel::Percent;
 
 pub use model::{
     FillParams, FillSource, StaffScheduleHeader, StaffScheduleKind, StaffScheduleTables,
@@ -29,7 +31,7 @@ pub use model::{
 
 use crate::domain::text::fmt_date;
 use crate::hr::queries::staffing::{
-    StaffRow, current_excluding, dec_text, name_of, occupancy, read_rows,
+    Place, StaffRow, current_excluding, dec_text, name_of, occupancy, read_rows,
 };
 use crate::hr::registers::hr_staff_schedule::{STAFF_REGISTER, StaffScheduleRecord, StaffScope};
 use crate::hr::registers::{DocId, info_write};
@@ -44,7 +46,7 @@ pub const SOURCES: &[(&str, &str)] = FillSource::OPTIONS;
 
 pub const KINDS: &[(&str, &str)] = StaffScheduleKind::OPTIONS;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub StaffSchedule = STAFF_SCHEDULE
 );
 
@@ -55,7 +57,7 @@ impl DocumentType for StaffSchedule {
             "Штатний розпис",
             "Штатні розписи",
         )
-.total_labels(&[engine::meta::total_labels::TOTAL])
+.total_labels(&[total_labels::TOTAL])
         .number_prefix("ШР-")
         // The label of the total of `fill`, so that no raw key is shown.
         .totals_of::<StaffScheduleTotals>()
@@ -80,7 +82,7 @@ impl DocumentType for StaffSchedule {
     /// employees (the organization's first table).
     fn command_params(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         method: &str,
     ) -> Result<Option<Value>> {
@@ -90,9 +92,7 @@ impl DocumentType for StaffSchedule {
         let Some(date) = doc.header.read(StaffScheduleHeader::F.effective_date)? else {
             return Ok(None);
         };
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
-        let prev = date.pred_opt().unwrap_or(date);
+        let prev = dates::prev_day(date);
         let source = match current_excluding(ctx, &doc.org, prev, Some(AnyDocRef(doc.id)))? {
             Some(_) => FillSource::Previous,
             None => FillSource::Employees,
@@ -102,7 +102,11 @@ impl DocumentType for StaffSchedule {
         Ok(Some(Value::Object(params)))
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = StaffUnitRow::F;
         let mut units = StaffUnits::ZERO;
         let mut fund = Amount::ZERO;
@@ -118,8 +122,8 @@ impl DocumentType for StaffSchedule {
             }
             let row_units = r.read_or_default(f.units)?;
             let row = StaffRow {
-                division: Id::new(),
-                position: Id::new(),
+                division: Ref::new(Id::new()),
+                position: Ref::new(Id::new()),
                 units: StaffUnits::new(row_units.value()),
                 salary: r.read_or_default(f.salary)?,
                 allowance: r.read_or_default(f.allowance)?,
@@ -152,7 +156,7 @@ impl DocumentType for StaffSchedule {
     /// [`DocumentType::check_books`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -178,9 +182,7 @@ impl DocumentType for StaffSchedule {
                     format!(
                         "Є штатний розпис з {}: цей діятиме лише до {}",
                         fmt_date(l.period),
-                        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-                        // cannot fail; the fallback is never taken
-                        fmt_date(l.period.pred_opt().unwrap_or(l.period))
+                        fmt_date(dates::prev_day(l.period))
                     ),
                 ),
             ));
@@ -206,14 +208,14 @@ impl DocumentType for StaffSchedule {
         };
         let occ = occupancy(ctx, &doc.org, date, None)?;
         for (i, r) in read_rows(doc)?.iter().enumerate() {
-            let busy = occ.occupied(Some(Ref::new(r.division)), Some(Ref::new(r.position)));
+            let busy = occ.occupied(Place::of(r.division, r.position));
             if busy > r.units.value() {
                 out.notice(Notice::on(N::StaffScheduleUnitsOccupied, FieldError::new(
                     format!("{T_UNITS}[{i}].{}", StaffUnitRow::F.units.name()),
                     format!(
                         "Посада «{}» у підрозділі «{}» з {}: одиниць {}, зайнято {} — потрібне переведення або звільнення (ст. 49-2 КЗпП: попередження за 2 місяці)",
-                        name_of(ctx, Some(r.position)),
-                        name_of(ctx, Some(r.division)),
+                        name_of(ctx, r.position.id())?,
+                        name_of(ctx, r.division.id())?,
                         fmt_date(date),
                         dec_text(r.units.value()),
                         dec_text(busy)
@@ -237,9 +239,7 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, source: FillSource) -> Result
         )
     })?;
     let rows: Vec<Row> = if source == FillSource::Previous {
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
-        let prev = date.pred_opt().unwrap_or(date);
+        let prev = dates::prev_day(date);
         match current_excluding(ctx, &doc.org, prev, Some(AnyDocRef(doc.id)))? {
             Some((src, _)) => src.rows(T_UNITS).to_vec(),
             None => {
@@ -253,8 +253,10 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, source: FillSource) -> Result
         let f = StaffUnitRow::F;
         let occ = occupancy(ctx, &doc.org, date, None)?;
         let mut out = Vec::new();
-        for ((d, p), holders) in &occ.by_position {
-            let Some(p) = p else { continue };
+        for (place, holders) in &occ.by_position {
+            let Some(position) = place.position else {
+                continue;
+            };
             let units = StaffUnits::ceil_quarter(
                 holders
                     .iter()
@@ -262,16 +264,16 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, source: FillSource) -> Result
                     .map(|h| h.rate.value())
                     .sum(),
             );
-            // saturate: a missing key or an empty list adds nothing, so the total is zero
+            // saturate: each group of the holders has at least one
             let salary = holders.iter().map(|h| h.salary).max().unwrap_or_default();
             let mut r = Row::new();
             // An employee whose card and orders name no division (as in the demo database) still
             // gives a row to «Заповнити»: the position stands with an empty division, which the
             // accountant chooses (the field is required).
-            if let Some(d) = d {
-                r.write(f.division, engine::typed::Ref::new(*d));
+            if let Some(division) = place.division {
+                r.write(f.division, division);
             }
-            r.write(f.position, engine::typed::Ref::new(*p));
+            r.write(f.position, position);
             r.write(f.units, units);
             r.write(f.salary, salary);
             out.push(r);
@@ -282,21 +284,21 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document, source: FillSource) -> Result
     Ok(())
 }
 
-/// The number of staff units of a position (`kernel::StaffUnits`, Z1-d): a decimal with the step
-/// 0,25, not a rate of an employee and not a quantity of goods; JSON `"1.5"`.
-pub use kernel::StaffUnits;
+/// The number of staff units of a position (`module_sdk_ledger::kernel::StaffUnits`, Z1-d): a
+/// decimal with the step 0,25, not a rate of an employee and not a quantity of goods; JSON `"1.5"`.
+pub use module_sdk_ledger::kernel::StaffUnits;
 
-/// The invariants of the staff schedule (`engine::typed::DocInvariants`): at least one unit; the
-/// units are a positive multiple of 0,25, the salary is positive and the allowances are not
-/// negative; a position appears once per division; only one schedule starts on a date. The schedule
-/// is read as a draft; a malformed value is an error of its field and stops the document's own
-/// checks.
+/// The invariants of the staff schedule (`module_sdk_ledger::typed::DocInvariants`): at least one
+/// unit; the units are a positive multiple of 0,25, the salary is positive and the allowances are
+/// not negative; a position appears once per division; only one schedule starts on a date. The
+/// schedule is read as a draft; a malformed value is an error of its field and stops the document's
+/// own checks.
 impl DocInvariants for StaffSchedule {
     type Reading = DocDraft<StaffSchedule>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -338,8 +340,8 @@ impl DocInvariants for StaffSchedule {
                         f.position,
                         format!(
                             "посада «{}» у підрозділі «{}» уже є в розписі",
-                            name_of(ctx, Some(p)),
-                            name_of(ctx, Some(d))
+                            name_of(ctx, p)?,
+                            name_of(ctx, d)?
                         ),
                     ));
                 }
@@ -365,6 +367,7 @@ impl DocInvariants for StaffSchedule {
                 )));
             }
         }
+
         Ok(())
     }
 }
@@ -375,7 +378,7 @@ impl FromBasis<StaffSchedule> for StaffSchedule {
     fn from_basis(
         basis: &DocDraft<StaffSchedule>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         doc.header

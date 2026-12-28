@@ -18,23 +18,29 @@
 use std::collections::HashMap;
 
 use chrono::{Datelike, NaiveDate, Weekday};
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::ROUNDING;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     CardDraft, CatalogFields, CatalogInvariants, DocFields, FieldEnum, FieldSet, TypedRow,
 };
-use kernel::Hours;
-use kernel::OnDate;
 use rust_decimal_macros::dec;
 
 use crate::domain::count::Tally;
 use crate::hr::documents::shift_roster::{Shift, posted_shifts, posted_shifts_of};
 use crate::hr::model::calendar::{Calendar, days};
 use crate::hr::model::catalogs::employee::Employee;
+use crate::hr::model::catalogs::table_rows;
 use crate::hr::model::norms::keys as norms;
 use crate::hr::queries::employment::Timeline;
+use crate::hr::rules::notices::HrCardNotice;
 
 pub const WORK_SCHEDULE: &str = "hr.work_schedule";
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Графік роботи».
     pub WorkSchedule = WORK_SCHEDULE
 );
@@ -91,8 +97,7 @@ impl AccountingPeriod {
         let n = self.months();
         let first = (p.month() - 1) / n * n + 1;
         (first..first + n)
-            // saturate: the program wrote this value itself (an id, a date, a code in its own
-            // JSON); an unreadable one is treated as missing
+            // saturate: the months of the period are within the year of `p`
             .filter_map(|m| Period::new(p.year(), m).ok())
             .collect()
     }
@@ -120,7 +125,26 @@ pub enum NormBasis {
 /// The norm bases: the values of [`NormBasis`].
 pub const NORM_BASES: &[(&str, &str)] = NormBasis::OPTIONS;
 
-engine::typed_catalog!(WorkSchedule => WorkScheduleData);
+/// The week the salaries of the employees of a longer schedule are set for (ч. 7 ст. 6 Закону
+/// № 2136-IX: «оплата праці здійснюється у розмірі, збільшеному пропорційно до збільшення норми
+/// праці»). Only the employer knows it, so the program does not assume it.
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SalaryWeek {
+    /// The normal working time of ч. 1 ст. 50 КЗпП: the payroll raises the salary.
+    #[value(
+        code = "NORMAL",
+        label = "Звичайний тиждень (40 год) — програма збільшує оклад"
+    )]
+    Normal,
+    /// The hours of the schedule: the salary is paid as set.
+    #[value(
+        code = "SCHEDULE",
+        label = "Увесь тиждень графіка — оклад уже збільшено"
+    )]
+    Schedule,
+}
+
+module_sdk_ledger::typed_catalog!(WorkSchedule => WorkScheduleData);
 
 /// The card of a work schedule (`work_schedule.data`; [`CycleRow`] holds the shift cycle).
 #[derive(CatalogFields, Debug, Clone, PartialEq)]
@@ -149,14 +173,24 @@ pub struct WorkScheduleData {
     )]
     pub critical_infrastructure: bool,
     /// ч. 7 ст. 6 Закону № 2136-IX: the pay of a longer week grows in proportion to the working
-    /// time. The mark says that the salaries of the cards and orders already have it.
+    /// time, when the salary is set for the normal week. Blank: not stated, the payroll warns.
     #[field(
-        label = "Оклади вже збільшено за нормою понад 40 год",
-        default_value(json!(false)),
-        hint = "Без позначки оклад у картці — за 40 год, і програма збільшує його пропорційно нормі: 20 000,00 × 60 / 40 = 30 000,00 (ч. 7 ст. 6 Закону № 2136-IX). З позначкою оклад нараховується, як у картці",
+        label = "Оклад установлено за",
+        visible_when(Condition::field_in(Self::F.critical_infrastructure, &["true"])),
+        hint = "За яку тривалість тижня в наказах установлено оклади працівників цього графіка. За звичайний тиждень — програма збільшує оклад пропорційно нормі: 20 000,00 × 60 / 40 = 30 000,00 (ч. 7 ст. 6 Закону № 2136-IX); за тиждень графіка — нараховує, як у картці",
         facet = F_TERMS
     )]
-    pub salary_covers_week: bool,
+    pub salary_week: Option<SalaryWeek>,
+    /// The former mark that [`WorkScheduleData::salary_week`] replaced. The release that had it
+    /// stored `false` in every card without asking, so `false` is not a statement of the
+    /// accountant ([`Schedule::salary_week`]).
+    #[field(
+        label = "Оклади вже збільшено за нормою понад 40 год",
+        read_only,
+        hidden,
+        facet = F_TERMS
+    )]
+    pub salary_covers_week: Option<bool>,
     #[field(
         label = "Годин у робочий день",
         hint = "П'ятиденка — годин на тиждень / 5; шестиденка — 7",
@@ -217,19 +251,12 @@ pub const CYCLE: &str = "cycle";
 
 /// The rows of the cycle of a card (a row that is not an object is skipped).
 fn cycle_rows(item: &CatalogItem) -> Vec<&Row> {
-    item.data
-        .get(CYCLE)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .collect()
+    table_rows(&item.data, CYCLE).collect()
 }
 
 /// The hours in a field of a cycle row (0 if blank); a malformed value is the field's error.
-fn row_hours(r: &Row, f: engine::typed::FieldId<Hours, impl Sized>) -> Result<Hours> {
-    // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
-    Ok(r.read(f)?.unwrap_or(Hours::from_int(0)))
+fn row_hours(r: &Row, f: module_sdk_ledger::typed::FieldId<Hours, impl Sized>) -> Result<Hours> {
+    r.read_or_default(f)
 }
 
 /// One day of a shift cycle.
@@ -250,7 +277,7 @@ pub struct DayPlan {
 
 impl DayPlan {
     pub fn is_working(&self) -> bool {
-        self.hours > Hours::new(Decimal::ZERO)
+        self.hours.is_positive()
     }
 }
 
@@ -278,8 +305,10 @@ pub struct Schedule {
     pub norm_basis: NormBasis,
     /// Workers at a critical infrastructure object (ч. 1 ст. 6 Закону № 2136-IX).
     pub critical_infrastructure: bool,
-    /// The salaries already have the increase of ч. 7 ст. 6 Закону № 2136-IX.
-    pub salary_covers_week: bool,
+    /// The week the salaries are set for, when the accountant has stated it.
+    pub salary_week: Option<SalaryWeek>,
+    /// The former mark: `Some(false)` in a card saved without a statement.
+    pub salary_covers_week: Option<bool>,
 }
 
 impl Schedule {
@@ -300,12 +329,17 @@ impl Schedule {
             accounting_period: AccountingPeriod::Month,
             norm_basis: NormBasis::Calendar40,
             critical_infrastructure: false,
-            salary_covers_week: false,
+            salary_week: None,
+            salary_covers_week: None,
         }
     }
 
-    pub fn from_item(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Self> {
+    pub fn from_item(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        item: &CatalogItem,
+    ) -> Result<Self> {
         let (d, f) = (&item.data, WorkScheduleData::F);
+
         // The kind and the weekly hours are required (saving fills their defaults on a new card),
         // and saving rejects an unknown code. A card without them or with another code is an error,
         // not a five-day 40-hour week.
@@ -313,9 +347,10 @@ impl Schedule {
         let weekly = d.read_req(f.weekly_hours)?.value();
         let day_hours = match d.read(f.day_hours)? {
             Some(h) => h.value(),
-            // Under ч. 2 ст. 52 КЗпП a six-day week of 40 hours has 7 hours a day. A card is not
-            // dated, so the norm in force today applies.
+            // Under ч. 2 ст. 52 КЗпП a six-day week of 40 hours has 7 hours a day.
             None if kind == ScheduleKind::SixDay => norms::SIX_DAY_WEEK_DAY_HOURS_MAX
+                // now: a card has no date, so a blank day length takes the norm in force today; the
+                // norm has had one version since 1993.
                 .on(ctx, ctx.app().today())?
                 .value(),
             None => five_day_hours(Hours::new(weekly)).value(),
@@ -337,6 +372,11 @@ impl Schedule {
                 evening: Hours::new(row_hours(r, c.evening_hours)?.value()),
             });
         }
+
+        // The former mark was set by the accountant: a statement.
+        let covered = d.read(f.salary_covers_week)?;
+        let covers = covered == Some(true);
+
         Ok(Schedule {
             id: Some(item.id),
             code: item.code.clone(),
@@ -351,24 +391,29 @@ impl Schedule {
             summarized: d.read(f.summarized)?.is_some_and(|b| b),
             accounting_period: d
                 .read(f.accounting_period)?
-                // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
+                // saturate: the default period of the field is a month
                 .unwrap_or(AccountingPeriod::Month),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form shows it
+            // saturate: the default norm of the field is the 40-hour week
             norm_basis: d.read(f.norm_basis)?.unwrap_or(NormBasis::Calendar40),
             critical_infrastructure: d.read(f.critical_infrastructure)?.is_some_and(|b| b),
-            salary_covers_week: d.read(f.salary_covers_week)?.is_some_and(|b| b),
+            salary_week: d
+                .read(f.salary_week)?
+                .or(covers.then_some(SalaryWeek::Schedule)),
+            salary_covers_week: covered,
         })
     }
 
-    pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Self> {
         Self::from_item(ctx, &ctx.catalog_item_of(WORK_SCHEDULE, id)?)
     }
 
     /// The organization's «П'ятиденка 40 год»: its `5x40` item, or else the built-in one with the
     /// normal working time in force today ([`Schedule::five_day`]).
-    pub fn org_default(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Self> {
+    pub fn org_default(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Self> {
         let builtin = || -> Result<Self> {
             Ok(Self::five_day(
+                // now: the built-in week belongs to no document, so it takes the norm in force
+                // today; the norm hours of a period take the dated one (`Schedules::week_normal`).
                 norms::WEEK_HOURS_NORMAL.on(ctx, ctx.app().today())?,
             ))
         };
@@ -457,11 +502,7 @@ impl Schedule {
                 out.hours += Hours::new(p.hours.value() * rate);
             }
         }
-        out.hours = Hours::new(
-            out.hours
-                .value()
-                .round_dp_with_strategy(2, kernel::ROUNDING),
-        );
+        out.hours = Hours::new(out.hours.value().round_dp_with_strategy(2, ROUNDING));
         out
     }
 
@@ -486,14 +527,14 @@ pub struct Schedules {
     rostered: std::collections::HashSet<(Id, Period)>,
     /// The versions of the normal working time `hr.week_hours_normal` (ч. 1 ст. 50 КЗпП): the
     /// week of the norm basis `calendar40` on the date of a period.
-    week_normal: Vec<engine::NormVersion>,
+    week_normal: Vec<module_sdk_ledger::NormVersion>,
 }
 
 /// Whether the longer week of martial law on `d` is that of the workers at critical infrastructure
 /// objects (ч. 2 ст. 6 Закону № 2136-IX as amended by Закон № 2352-IX, which also added the pay in
 /// proportion of ч. 7).
 pub(crate) fn critical_infrastructure_week(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     d: NaiveDate,
 ) -> Result<bool> {
     Ok(norms::MARTIAL_WEEK_HOURS_SCOPE.on(ctx, d)?
@@ -503,20 +544,24 @@ pub(crate) fn critical_infrastructure_week(
 impl Schedules {
     /// The schedules of the organization with the shifts of all its posted rosters: the whole
     /// organization, for the reports.
-    pub fn load(ctx: &dyn engine::PostingReads, org: &Id) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::PostingReads, org: &Id) -> Result<Self> {
         let shifts = posted_shifts(ctx, org)?;
         Self::with_shifts(ctx, org, shifts)
     }
 
     /// The schedules of the organization with the shifts of the employees `employees` only (by
     /// the index of the parties): the forms and the calculations of these employees.
-    pub fn load_of(ctx: &dyn engine::BoundedReads, org: &Id, employees: &[Id]) -> Result<Self> {
+    pub fn load_of(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        employees: &[Id],
+    ) -> Result<Self> {
         let shifts = posted_shifts_of(ctx, org, employees)?;
         Self::with_shifts(ctx, org, shifts)
     }
 
     fn with_shifts(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         shifts: HashMap<(Id, NaiveDate), Shift>,
     ) -> Result<Self> {
@@ -541,10 +586,10 @@ impl Schedules {
     /// returns the error that the norm is not set.
     pub fn week_normal(&self, d: NaiveDate) -> Result<Hours> {
         let code = norms::WEEK_HOURS_NORMAL.code();
-        let v = engine::norms::in_force_on(&self.week_normal, d).ok_or_else(|| {
+        let v = module_sdk_ledger::norms::in_force_on(&self.week_normal, d).ok_or_else(|| {
             Error::business(format!(
                 "Норму «{code}» на {} не задано",
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ))
         })?;
         v.value.trim().parse().map(Hours::new).map_err(|_| {
@@ -578,7 +623,7 @@ impl Schedules {
         let five = Schedule::five_day(normal);
         Ok(
             (five.norm(cal, from, to, Decimal::ONE).hours.value() * weekly / normal.value())
-                .round_dp_with_strategy(2, kernel::ROUNDING),
+                .round_dp_with_strategy(2, ROUNDING),
         )
     }
 
@@ -588,8 +633,7 @@ impl Schedules {
 
     /// A schedule by id (the organization's default if `None` or unknown).
     pub fn get(&self, id: Option<Id>) -> &Schedule {
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
+        // saturate: an employee without a schedule of their own works by the default one
         id.and_then(|i| self.by_id.get(&i)).unwrap_or(&self.default)
     }
 
@@ -659,8 +703,7 @@ impl Schedules {
                     night: sh.night,
                     evening: sh.evening,
                 })
-                // saturate: an optional value that was not entered means none (0 / empty), as the form
-                // shows it
+                // saturate: a day without a shift in the roster is a day off
                 .unwrap_or_default();
         }
         s.day(cal, d)
@@ -692,11 +735,7 @@ impl Schedules {
                 out.hours += Hours::new(p.hours.value() * terms.rate.value());
             }
         }
-        out.hours = Hours::new(
-            out.hours
-                .value()
-                .round_dp_with_strategy(2, kernel::ROUNDING),
-        );
+        out.hours = Hours::new(out.hours.value().round_dp_with_strategy(2, ROUNDING));
         out
     }
 
@@ -725,10 +764,36 @@ impl Schedules {
     }
 }
 
+impl Schedules {
+    /// Norm hours of the months `first..=last` at the full rate, by the schedule in force on `at`:
+    /// what an hourly tariff is turned into a monthly pay by. A month that a roster does not plan
+    /// (the months before the employment have none) takes the norm of the five-day week of the same
+    /// weekly hours.
+    pub fn norm_hours(
+        &self,
+        cal: &Calendar,
+        (emp, tl): (&Employee, &Timeline),
+        (first, last): (Period, Period),
+        at: NaiveDate,
+    ) -> Result<Hours> {
+        let mut out = Decimal::ZERO;
+        for p in first.through(last) {
+            let planned = self.month_hours(cal, emp, tl, p, at)?;
+            out += if planned.is_zero() {
+                let weekly = self.of(emp, tl, at).weekly_hours.value();
+                self.calendar40_hours(cal, weekly, p.first_day(), p.last_day())?
+            } else {
+                planned
+            };
+        }
+        Ok(Hours::new(out))
+    }
+}
+
 /// The day of a five-day week of `weekly` hours: a fifth of the week, to the hundredth.
 pub fn five_day_hours(weekly: Hours) -> Hours {
     // not-a-norm: technical: five working days of a five-day week and five full days of a six-day week (ст. 52 КЗпП names the week, not the number): the definition of the kind of a schedule
-    Hours::new((weekly.value() / dec!(5)).round_dp_with_strategy(2, kernel::ROUNDING))
+    Hours::new((weekly.value() / dec!(5)).round_dp_with_strategy(2, ROUNDING))
 }
 
 /// Catalog type `hr.work_schedule`.
@@ -742,6 +807,47 @@ impl CatalogType for WorkScheduleCatalog {
             .data_of::<WorkScheduleData>()
             .table(TableMeta::new(CYCLE, "Цикл змін", CycleRow::field_metas()))
     }
+
+    fn check(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        item: &CatalogItem,
+        phase: Phase,
+        out: &mut CardChecks,
+    ) -> Result<()> {
+        if phase != Phase::Withdraw && !item.is_group {
+            out.notices(salary_week_notice(ctx, item)?);
+        }
+        Ok(())
+    }
+}
+
+/// The warning of a longer schedule that does not say what week the salaries are set for.
+fn salary_week_notice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &CatalogItem,
+) -> Result<Option<Notice>> {
+    let f = WorkScheduleData::F;
+    let d = WorkScheduleData::read_draft(&item.data).strict()?;
+    // now: a card has no date, so its week is compared with the norm in force today.
+    let normal = norms::WEEK_HOURS_NORMAL.on(ctx, ctx.app().today())?;
+    if d.critical_infrastructure != Some(true)
+        || d.weekly_hours.is_none_or(|weekly| weekly <= normal)
+        || d.salary_week.is_some()
+        || d.salary_covers_week == Some(true)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Notice::on(
+        HrCardNotice::ScheduleSalaryWeekNotStated,
+        FieldError::new(
+            data_key(f.salary_week.name()),
+            format!(
+                "Тиждень графіка довший за {} год: вкажіть, за яку тривалість тижня встановлено оклади його працівників. Якщо за звичайний тиждень, програма збільшить їх пропорційно нормі (ч. 7 ст. 6 Закону № 2136-IX)",
+                normal.value().normalize()
+            ),
+        ),
+    )))
 }
 
 /// Seeder `payroll.work_schedules_default`: creates `5x40` and `6x40` for every organization that
@@ -749,7 +855,7 @@ impl CatalogType for WorkScheduleCatalog {
 pub fn seed_defaults(ctx: &mut WriteCtx<'_>) -> Result<()> {
     let orgs: Vec<Id> = ctx
         .catalog_items(
-            <engine::kinds::Organization as engine::typed::Kind>::CODE,
+            <module_sdk_ledger::kinds::Organization as module_sdk_ledger::typed::Kind>::CODE,
             None,
         )?
         .into_iter()
@@ -778,6 +884,7 @@ pub fn ensure_defaults(ctx: &mut WriteCtx<'_>, org: &Id) -> Result<()> {
         .map(|i| i.code)
         .collect();
     let f = WorkScheduleData::F;
+
     // The standard cards are computed from the norms in force on the seeding day. The week comes
     // from ч. 1 ст. 50 КЗпП. A day of a five-day week is a fifth of the week (ч. 1 ст. 52 names no
     // number: the rules of the enterprise do). A day of a six-day week comes from ч. 2 ст. 52, and
@@ -791,6 +898,7 @@ pub fn ensure_defaults(ctx: &mut WriteCtx<'_>, org: &Id) -> Result<()> {
     let six_day = SIX_DAY_WEEK_DAY_HOURS_MAX.on(ctx, today)?;
     let saturday = SIX_DAY_WEEK_PRE_REST_DAY_HOURS_MAX.on(ctx, today)?;
     let text = |h: Hours| json!(h.value().normalize().to_string());
+
     // The input of a new card names its organization by `org`, then the fields of the card.
     let (org_key, org) = (ORG_KEY, json!(org));
     if !have.iter().any(|c| c == FIVE_DAY_CODE) {
@@ -820,13 +928,14 @@ pub fn ensure_defaults(ctx: &mut WriteCtx<'_>, org: &Id) -> Result<()> {
             ]),
         )?;
     }
+
     Ok(())
 }
 
-/// The invariants of a work schedule (`engine::typed::CatalogInvariants`): the hours a week (ст. 50
-/// КЗпП, ст. 6 Закону № 2136-IX), the six-day week (ст. 52 КЗпП) and the cycle of a shift schedule.
-/// A malformed number of hours or cycle start rejects the card with an error on that field; the
-/// errors are returned together.
+/// The invariants of a work schedule (`module_sdk_ledger::typed::CatalogInvariants`): the hours a
+/// week (ст. 50 КЗпП, ст. 6 Закону № 2136-IX), the six-day week (ст. 52 КЗпП) and the cycle of a
+/// shift schedule. A malformed number of hours or cycle start rejects the card with an error on
+/// that field; the errors are returned together.
 impl CatalogInvariants for WorkSchedule {
     type Reading = CardDraft<WorkSchedule>;
 
@@ -835,12 +944,9 @@ impl CatalogInvariants for WorkSchedule {
         ctx: &dyn PostingReads,
         _errors: &mut Vec<FieldError>,
     ) -> Result<()> {
-        let (d, f, c) = (&card.data, WorkScheduleData::F, CycleRow::F);
-        let key = |name: &str| format!("data.{name}");
+        let (d, f) = (&card.data, WorkScheduleData::F);
         let mut errors = Vec::new();
-        // A malformed kind or flag is the default, as the lenient reads were
-        // saturate: the default choice of the field when it is not set (the default of its
-        // declaration).
+        // saturate: the default kind of a schedule is a five-day week
         let kind = d.kind.unwrap_or(ScheduleKind::FiveDay);
         card.strict_fields(&[f.weekly_hours.erased()])?;
         // ч. 1 ст. 50 КЗпП: the week may not exceed the normal working time
@@ -850,127 +956,168 @@ impl CatalogInvariants for WorkSchedule {
         // objects, which the schedule has a flag for). The check uses the working date; the
         // timesheet warns for months outside martial law.
         let today = ctx.app().today();
-        let normal = norms::WEEK_HOURS_NORMAL.on(ctx, today)?.value();
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        let weekly = d.weekly_hours.map_or(normal, Hours::value);
-        let critical = d.critical_infrastructure.is_some_and(|b| b);
-        let martial = crate::hr::model::calendar::Calendar::load(ctx)?.is_martial(today);
-        // The longer week that martial law allows on the date, and whether it covers this schedule.
-        // Before 24.03.2022 neither norm is in force, so nobody has a longer week (Закон
-        // № 2136-IX).
-        let increased = match (
-            norms::MARTIAL_WEEK_HOURS_MAX.on(ctx, today)?,
-            norms::MARTIAL_WEEK_HOURS_SCOPE.on(ctx, today)?,
-        ) {
-            (Some(max), Some(scope)) if martial => {
-                let all = match scope {
-                    norms::MartialWeekHoursScope::All => true,
-                    norms::MartialWeekHoursScope::CriticalInfrastructure => false,
-                };
-                Some((max.value(), all))
-            }
-            (Some(_) | None, _) => None,
-        };
-        let n = normal.normalize();
-        if weekly <= Decimal::ZERO {
-            errors.push(FieldError::new(
-                key(f.weekly_hours.name()),
-                "Годин на тиждень — більше 0",
-            ));
-        } else if weekly > normal
-            && !increased.is_some_and(|(max, all)| (all || critical) && weekly <= max)
-        {
-            let msg = match (increased, critical) {
-                (Some((max, true)), _) => format!(
-                    "Годин на тиждень — не більше {} під час воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)",
-                    max.normalize()
-                ),
-                (Some((max, false)), true) => format!(
-                    "Годин на тиждень — не більше {} для працівників об'єктів критичної інфраструктури під час воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)",
-                    max.normalize()
-                ),
-                (None, true) => format!(
-                    "Годин на тиждень — не більше {n} (ч. 1 ст. 50 КЗпП): збільшення до 60 годин для об'єктів критичної інфраструктури діє лише в період воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)"
-                ),
-                (Some((_, false)) | None, false) => format!(
-                    "Годин на тиждень — не більше {n} (ч. 1 ст. 50 КЗпП); до 60 — лише під час воєнного стану для працівників об'єктів критичної інфраструктури: позначте «Об'єкт критичної інфраструктури» (ч. 1 ст. 6 Закону № 2136-IX)"
-                ),
-            };
-            errors.push(FieldError::new(key(f.weekly_hours.name()), msg));
-        }
+        let normal = norms::WEEK_HOURS_NORMAL.on(ctx, today)?;
+        // saturate: a card without the hours of a week has the normal working time
+        let weekly = d.weekly_hours.unwrap_or(normal);
+        errors.extend(weekly_error(ctx, d, weekly, normal, today)?);
         if kind == ScheduleKind::SixDay {
             card.strict_fields(&[f.day_hours.erased()])?;
-            let day = match d.day_hours {
-                Some(h) => h.value(),
-                None => norms::SIX_DAY_WEEK_DAY_HOURS_MAX.on(ctx, today)?.value(),
-            };
             card.strict_fields(&[f.saturday_hours.erased()])?;
-            let sat = d
-                .saturday_hours
-                // not-a-norm: technical: by the definition of the schedule kind, a five-day week
-                // has five working days and a six-day week five full days (ст. 52 КЗпП names the
-                // week, not the number)
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                .map_or(weekly - day * dec!(5), Hours::value);
-            // not-a-norm: technical: five working days of a five-day week and five full days of a six-day week (ст. 52 КЗпП names the week, not the number): the definition of the kind of a schedule
-            if day * dec!(5) + sat != weekly {
-                errors.push(FieldError::new(
-                    key(f.saturday_hours.name()),
-                    format!(
-                        "Шестиденний тиждень: {} год × 5 днів + {} год суботи = {} год, а годин на тиждень — {} (ст. 52 КЗпП)",
-                        day.normalize(),
-                        sat.normalize(),
-                        // not-a-norm: technical: five working days of a five-day week and five full days of a six-day week (ст. 52 КЗпП names the week, not the number): the definition of the kind of a schedule
-                        (day * dec!(5) + sat).normalize(),
-                        weekly.normalize()
-                    ),
-                ));
-            }
+            errors.extend(six_day_error(ctx, d, weekly, today)?);
         }
         if kind == ScheduleKind::Cycle {
             card.strict_fields(&[f.cycle_start.erased()])?;
-            if d.cycle_start.is_none() {
-                errors.push(FieldError::new(
-                    key(f.cycle_start.name()),
-                    "Для змінного графіка вкажіть початок циклу",
-                ));
-            }
-            // The cycle is a table of the card (`TableMeta`), not a field of the data.
-            let rows = card.item.data.get(CYCLE).and_then(Value::as_array);
-            if rows.is_none_or(|r| r.is_empty()) {
-                errors.push(FieldError::new(
-                    key(CYCLE),
-                    "Для змінного графіка заповніть цикл змін: хоча б один день",
-                ));
-            }
-            for (i, r) in rows.into_iter().flatten().enumerate() {
-                let Some(r) = r.as_object() else { continue };
-                let hours = row_hours(r, c.hours)?;
-                let night = row_hours(r, c.night_hours)?;
-                let evening = row_hours(r, c.evening_hours)?;
-                // A shift is within a day.
-                // not-a-norm: technical: a day has 24 hours (the upper bound on the hours of a day)
-                if hours < Hours::from_int(0) || hours > Hours::from_int(24) {
-                    errors.push(FieldError::new(
-                        format!("data.{CYCLE}[{i}].{}", c.hours.name()),
-                        format!("Цикл змін, рядок {}: годин — від 0 до 24", i + 1),
-                    ));
-                }
-                if night > hours || evening > hours {
-                    errors.push(FieldError::new(
-                        format!("data.{CYCLE}[{i}].{}", c.night_hours.name()),
-                        format!(
-                            "Цикл змін, рядок {}: нічних і вечірніх годин не більше, ніж годин зміни",
-                            i + 1
-                        ),
-                    ));
-                }
-            }
+            cycle_errors(d, &card.item, &mut errors)?;
         }
         Error::check(errors)
     }
+}
+
+/// The path of a field of the card in an error.
+fn data_key(field: &str) -> String {
+    format!("data.{field}")
+}
+
+/// The week must be above zero and within the normal working time, or within the longer one that
+/// martial law allows on the date.
+fn weekly_error(
+    ctx: &dyn PostingReads,
+    d: &WorkScheduleDataDraft,
+    weekly: Hours,
+    normal: Hours,
+    today: NaiveDate,
+) -> Result<Option<FieldError>> {
+    let error = |text: String| {
+        Some(FieldError::new(
+            data_key(WorkScheduleData::F.weekly_hours.name()),
+            text,
+        ))
+    };
+    if !weekly.is_positive() {
+        return Ok(error("Годин на тиждень — більше 0".to_string()));
+    }
+
+    // The longer week and whether it covers this schedule. Before 24.03.2022 neither norm is in
+    // force, so nobody has a longer week (Закон № 2136-IX).
+    let martial = Calendar::load(ctx)?.is_martial(today);
+    let increased = match (
+        norms::MARTIAL_WEEK_HOURS_MAX.on(ctx, today)?,
+        norms::MARTIAL_WEEK_HOURS_SCOPE.on(ctx, today)?,
+    ) {
+        (Some(max), Some(scope)) if martial => {
+            let all = match scope {
+                norms::MartialWeekHoursScope::All => true,
+                norms::MartialWeekHoursScope::CriticalInfrastructure => false,
+            };
+            Some((max, all))
+        }
+        (Some(_) | None, _) => None,
+    };
+    let critical = d.critical_infrastructure == Some(true);
+    if weekly <= normal || increased.is_some_and(|(max, all)| (all || critical) && weekly <= max) {
+        return Ok(None);
+    }
+    let n = normal.value().normalize();
+    let msg = match (increased, critical) {
+        (Some((max, true)), _) => format!(
+            "Годин на тиждень — не більше {} під час воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)",
+            max.value().normalize()
+        ),
+        (Some((max, false)), true) => format!(
+            "Годин на тиждень — не більше {} для працівників об'єктів критичної інфраструктури під час воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)",
+            max.value().normalize()
+        ),
+        (None, true) => format!(
+            "Годин на тиждень — не більше {n} (ч. 1 ст. 50 КЗпП): збільшення до 60 годин для об'єктів критичної інфраструктури діє лише в період воєнного стану (ч. 1 ст. 6 Закону № 2136-IX)"
+        ),
+        (Some((_, false)) | None, false) => format!(
+            "Годин на тиждень — не більше {n} (ч. 1 ст. 50 КЗпП); до 60 — лише під час воєнного стану для працівників об'єктів критичної інфраструктури: позначте «Об'єкт критичної інфраструктури» (ч. 1 ст. 6 Закону № 2136-IX)"
+        ),
+    };
+
+    Ok(error(msg))
+}
+
+/// Five full days and the day before the day off make the week (ст. 52 КЗпП).
+fn six_day_error(
+    ctx: &dyn PostingReads,
+    d: &WorkScheduleDataDraft,
+    weekly: Hours,
+    today: NaiveDate,
+) -> Result<Option<FieldError>> {
+    let day = match d.day_hours {
+        Some(h) => h.value(),
+        None => norms::SIX_DAY_WEEK_DAY_HOURS_MAX.on(ctx, today)?.value(),
+    };
+    // not-a-norm: technical: a six-day week has five full days (ст. 52 КЗпП names the week, not the
+    // number): the definition of the kind of a schedule
+    let full_days = day * dec!(5);
+    // The hours of Saturday that are not entered are the rest of the week.
+    let Some(saturday) = d.saturday_hours.map(Hours::value) else {
+        return Ok(None);
+    };
+    if full_days + saturday == weekly.value() {
+        return Ok(None);
+    }
+    Ok(Some(FieldError::new(
+        data_key(WorkScheduleData::F.saturday_hours.name()),
+        format!(
+            "Шестиденний тиждень: {} год × 5 днів + {} год суботи = {} год, а годин на тиждень — {} (ст. 52 КЗпП)",
+            day.normalize(),
+            saturday.normalize(),
+            (full_days + saturday).normalize(),
+            weekly.value().normalize()
+        ),
+    )))
+}
+
+/// A shift schedule has the start of its cycle and its days, each shift within a day.
+fn cycle_errors(
+    d: &WorkScheduleDataDraft,
+    item: &CatalogItem,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    if d.cycle_start.is_none() {
+        errors.push(FieldError::new(
+            data_key(WorkScheduleData::F.cycle_start.name()),
+            "Для змінного графіка вкажіть початок циклу",
+        ));
+    }
+
+    // The cycle is a table of the card (`TableMeta`), not a field of the data.
+    let rows = item.data.get(CYCLE).and_then(Value::as_array);
+    if rows.is_none_or(|r| r.is_empty()) {
+        errors.push(FieldError::new(
+            data_key(CYCLE),
+            "Для змінного графіка заповніть цикл змін: хоча б один день",
+        ));
+    }
+    let c = CycleRow::F;
+    for (i, r) in rows.into_iter().flatten().enumerate() {
+        let Some(r) = r.as_object() else { continue };
+        let hours = row_hours(r, c.hours)?;
+        let night = row_hours(r, c.night_hours)?;
+        let evening = row_hours(r, c.evening_hours)?;
+        // A shift is within a day.
+        // not-a-norm: technical: a day has 24 hours (the upper bound on the hours of a day)
+        if hours < Hours::from_int(0) || hours > Hours::from_int(24) {
+            errors.push(FieldError::new(
+                format!("data.{CYCLE}[{i}].{}", c.hours.name()),
+                format!("Цикл змін, рядок {}: годин — від 0 до 24", i + 1),
+            ));
+        }
+        if night > hours || evening > hours {
+            errors.push(FieldError::new(
+                format!("data.{CYCLE}[{i}].{}", c.night_hours.name()),
+                format!(
+                    "Цикл змін, рядок {}: нічних і вечірніх годин не більше, ніж годин зміни",
+                    i + 1
+                ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Registers the catalog.

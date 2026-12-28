@@ -2,15 +2,15 @@
 //! (`inventory.costing.recalculate`, the closing step `inventory.costing_check`): every key is
 //! replayed from scratch.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 
 use super::run::{CostingRun, Mode};
-use engine::stock::store::{self, Layouts};
+use module_sdk_ledger::stock::{store, store::Layouts};
 
 use crate::queries::costing_checkpoints as checkpoints;
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// Result of a full recalculation: the receipt of `inventory.costing.recalculate`.
     #[derive(Copy, PartialEq, Eq, Default, JsonSchema)]
     #[schemars(rename = "InventoryRecalcSummary")]
@@ -25,7 +25,7 @@ engine::receipt! {
 /// Full recalculation of an organization from `from`: every key is replayed from scratch,
 /// checkpoints are rebuilt and the derived rows from `from` on are rewritten where they differ.
 ///
-/// `tx` is the context of the calculator `inventory.costing` ([`engine::DerivedTx`]): a use case gets it
+/// `tx` is the context of the calculator `inventory.costing` ([`DerivedTx`]): a use case gets it
 /// through `WriteCtx::derived`.
 pub fn recalculate(tx: &mut DerivedTx<'_, '_>, org: &Id, from: Moment) -> Result<RecalcSummary> {
     let read = tx.read();

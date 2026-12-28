@@ -6,7 +6,8 @@
 //!   keeping the article;
 //! * **B**: the division's overhead (91) is allocated: variable in full, fixed within the normal
 //!   capacity, the rest to the cost of sales (НП(С)БО 16 п. 16; Дт 23
-//!   [ЗВВ змінні / постійні, division, product] Кт 91, Дт 901 (903) Кт 91);
+//!   [ЗВВ змінні / постійні, division, product] Кт 91, Дт 901 (903) Кт 91); a division that serves
+//!   workshops hands its overhead over to their products (`overhead_service`);
 //! * **C**: the WIP is valued by the method of the division (МР 373 п. 578), the actual cost of the
 //!   output is `Pool − WIP` by articles, and the output received at the planned cost is corrected
 //!   to it: Дт 26 / 25 Кт 23 (a negative correction is a red storno). The batches of the output
@@ -20,19 +21,29 @@
 //! closed.
 
 mod actual_cost;
+mod cost_objects;
+mod defect_notices;
 mod defects;
+mod delivered_works;
 mod division;
+mod materials_at_plan;
+mod output;
 mod overhead;
+mod overhead_final;
+mod overhead_service;
 mod rows23;
+mod wip;
 
-use engine::acc;
+use module_sdk_ledger::acc;
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
 
+use self::cost_objects::ObjectCosts;
 use self::division::Division;
-use super::{Articles, level_code, level_codes_from};
+use self::rows23::Credits;
+use super::{Articles, codes_from_final_check, level_code, level_codes_from};
 use crate::domain::calc::Sub;
 use crate::model::articles::Attrs;
 use crate::queries::month_data::MonthData;
@@ -44,8 +55,12 @@ pub struct LevelStep {
 }
 
 impl ClosingStep for LevelStep {
+    /// 2: the load of a division counts its works beside its products; the final defects valued at
+    /// the planned cost are brought to the actual one; the overhead of a serving division follows
+    /// the final base of the workshop; the work of one cost object takes the costs of that object
+    /// only, and the overhead goes to the objects of its base.
     fn version(&self) -> u32 {
-        1
+        2
     }
     fn code(&self) -> &str {
         level_code(self.level)
@@ -90,7 +105,7 @@ impl ClosingStep for LevelStep {
     /// of the divisions (the closing document declares them, `ClosingStep::registers`).
     fn registers(&self) -> &[&str] {
         &[
-            engine::stock::STOCK,
+            module_sdk_ledger::stock::STOCK,
             registers::CALC,
             registers::OVERHEAD_CALC,
             registers::CAPACITY,
@@ -191,7 +206,8 @@ fn next_within(last: &(Within, Within), previous: Option<&(Within, Within)>) -> 
                 let step = g1 * (x1 - x0).decimal() / (g1 - g0);
                 // An intermediate guess of the search, to the kopeck (the loss written off is f(N),
                 // computed from it).
-                guess = kernel::Rounding::Kopeck.round(kernel::Exact::new(x1.decimal() - step));
+                guess = module_sdk_ledger::kernel::Rounding::Kopeck
+                    .round(module_sdk_ledger::kernel::Exact::new(x1.decimal() - step));
             }
         }
         if !guess.is_zero() {
@@ -209,7 +225,7 @@ fn warehouse_defect_act(data: &MonthData, level: u8) -> Result<Option<Recorder>>
         if !data.defects_from_warehouse(key) || data.defect_level(key)? != level {
             continue;
         }
-        if let Some(a) = acts.iter().find(|a| a.from_warehouse) {
+        if let Some(a) = acts.iter().find(|a| a.from_warehouse()) {
             return Ok(Some(a.recorder));
         }
     }
@@ -260,7 +276,8 @@ impl LevelStep {
     /// The month's data for this level, excluding the movements of this level and the later ones
     /// and the provisional movements of a trial pass.
     fn month_data(&self, read: &ReadCtx<'_>, org: &Id, period: Period) -> Result<MonthData> {
-        let mut exclude = level_codes_from(self.level);
+        let mut exclude = codes_from_final_check(read.app());
+        exclude.extend(level_codes_from(self.level));
         exclude.push(PROVISIONAL);
         MonthData::load(read, org, period, &exclude)
     }
@@ -280,7 +297,12 @@ impl LevelStep {
         assumed: &Within,
         warehouse_defects: Option<bool>,
     ) -> Result<(StepOutcome, Within)> {
-        if !engine::closing::applicability::module_runs(read, crate::model::MODULE, org, period)? {
+        if !module_sdk_ledger::closing::applicability::module_runs(
+            read,
+            crate::model::MODULE,
+            org,
+            period,
+        )? {
             return Ok((StepOutcome::skipped(), Within::new()));
         }
         let divisions = data.divisions_of_level(self.level);
@@ -290,16 +312,18 @@ impl LevelStep {
         let articles = Articles::load(read)?;
         let mut out = StepOutcome::default();
         let mut attrs = Attrs::new(read);
+        let mut objects = ObjectCosts::new(data);
         for d in &divisions {
             let s = data.settings(d)?;
             let mut div = Division::new(data, d, &s);
             for ((dd, p), n) in assumed {
                 if dd == d {
                     div.move23(p, &Some(articles.defects.to_string()), *n, true);
+                    div.assumed.insert(p.clone(), *n);
                 }
             }
-            div.above_norm_to_sales(read, &mut out)?;
-            div.run(read, &articles, &mut attrs, &mut out)?;
+            div.above_norm_to_sales(read, &mut objects, &mut out)?;
+            div.run(read, &articles, &mut attrs, &mut objects, &mut out)?;
         }
         let mut written = Within::new();
         if let Some(force) = warehouse_defects {
@@ -307,7 +331,15 @@ impl LevelStep {
                 self.close_warehouse_defects(read, data, &articles, assumed, force, &mut out)?;
         }
         // Кт 23 by the balance rows as read: the default division stood in only for the key
-        out.movements.gl = rows23::credit23_by_rows(data, std::mem::take(&mut out.movements.gl))?;
+        out.movements.gl = rows23::credit23_by_rows(
+            data,
+            &objects,
+            Credits::OfProducts,
+            std::mem::take(&mut out.movements.gl),
+        )?;
+        out.movements
+            .gl
+            .splice(0..0, objects.transfers().iter().cloned());
         if out.movements.gl.is_empty()
             && out.movements.regs.is_empty()
             && out.diagnostics.is_empty()

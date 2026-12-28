@@ -30,7 +30,7 @@
               "code": "cash.kyiv_payees",
               "title": "Отримувачі податків районів м. Києва (демо)",
               "version": "2026.12.2",
-              "rows": 7
+              "rows": 10
             },
             {
               "code": "engine.banks",
@@ -47,7 +47,7 @@
           ]
         },
         "x-truncated": {
-          "/sets": 6
+          "/sets": 7
         }
       },
       "x-source": {

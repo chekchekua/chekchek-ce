@@ -1,8 +1,8 @@
 //! Accounts of the module (Інструкція до Плану рахунків, наказ Мінфіну від 30.11.1999 № 291):
-//! constants of the core chart (`engine::acc`), so a code that is not an account of the chart does
-//! not compile.
+//! constants of the core chart (`module_sdk_ledger::acc`), so a code that is not an account of the
+//! chart does not compile.
 
-use engine::acc;
+use module_sdk_ledger::acc;
 
 /// Expense accounts of fuel (П(С)БО 16, пп. 11–20): 23 — виробництво, 91 — загальновиробничі,
 /// 92 — адміністративні, 93 — збут.

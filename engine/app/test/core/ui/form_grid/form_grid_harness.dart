@@ -81,6 +81,21 @@ class FormGridHarness extends Harness {
       byKey(WidgetHarness.kind, FormGrid.groupKey(title));
 }
 
+/// The height a form body leaves to the fields above its table parts.
+class FormRoomHarness extends Harness {
+  FormRoomHarness(super.tester, super.root, super.description);
+
+  static const kind = HarnessKind<FormRoomHarness>(
+    'місце для полів шапки',
+    _isRoom,
+    FormRoomHarness.new,
+  );
+
+  static bool _isRoom(Widget w) => w is FormRoom;
+
+  double get height => widgetAs<FormRoom>().height;
+}
+
 /// Drives `FormBody`: the fields of a form and what is under them (table parts)
 /// in one vertical scroll, with the footer below the scroll.
 class FormBodyHarness extends Harness {

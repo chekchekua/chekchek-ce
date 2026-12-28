@@ -24,6 +24,7 @@ use crate::auth::{AuthService, SINGLE_BASE};
 use crate::directory::{CatalogDirectory, Directory};
 use crate::jobs::{JobEnv, JobKind, JobQueue, Progress, ServiceJob, ServiceWrite, ServiceWrites};
 use crate::pool::BasePool;
+use crate::webhooks::Webhooks;
 
 /// How the server listens.
 #[derive(Debug, Clone, Default)]
@@ -113,6 +114,8 @@ pub struct Services {
     pub delegations: crate::auth_delegated::IssueLog,
     /// The limits of the dry runs of agent tokens (`crate::dry_runs`).
     pub dry_runs: crate::dry_runs::DryRunLimit,
+    /// The way out to the external services and the key of their secrets (`crate::webhooks`).
+    pub webhooks: Webhooks,
     /// Messages the server is running now, for bug reports (`crate::running`).
     pub running: crate::running::Running,
     /// Seconds added to the delegated token clock ([`Services::now`]): a test of a lifetime moves
@@ -183,6 +186,7 @@ impl Services {
             binding: RwLock::new(crate::auth_delegated::BindingSecret::from_env()),
             delegations: crate::auth_delegated::IssueLog::default(),
             dry_runs: crate::dry_runs::DryRunLimit::of_environment(),
+            webhooks: Webhooks::default(),
             running: crate::running::Running::default(),
             #[cfg(feature = "test-clock")]
             clock_offset: std::sync::atomic::AtomicI64::new(0),

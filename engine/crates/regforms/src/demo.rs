@@ -16,8 +16,8 @@
 //!
 //! The mark is written directly, not through `regforms.filing.set`: the method dates it with the
 //! business date of the call (today) unless told otherwise, and a report due on 20.10 filed «05.12»
-//! would be late. A ФОП has its own tax calendar (`fop.calendar`), and the reporting calendar has
-//! no line for it, so the sole proprietor template gets no such demo part.
+//! would be late. A ФОП has here only its reports of an employer and of a VAT payer: its own ones
+//! are in the tax calendar of its module (`fop.calendar`).
 
 use chrono::NaiveDate;
 use engine::demo::{Demo, DemoPart};
@@ -25,12 +25,13 @@ use engine::prelude::*;
 
 use crate::calendar::{LineKind, LineState, lines};
 
-/// The templates of a legal entity (`mod-demo`, `templates::TEMPLATES`).
-const TEMPLATES: [&str; 4] = [
+/// The templates whose accountant files the reports (`mod-demo`, `templates::TEMPLATES`).
+const TEMPLATES: [&str; 5] = [
     "demo_trade",
     "demo_trade_retail",
     "demo_production",
     "demo_it_diia",
+    "demo_fop3",
 ];
 
 /// The last part of the month: after its documents and the taxes paid (`cash`, 990).

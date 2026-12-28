@@ -363,6 +363,33 @@ fn allowed_values(rules: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// What a value of a wrong shape should have been.
+fn expected_shape(p: &Problem<'_>) -> &'static str {
+    let names: Vec<&str> = rules_of(p.rules).into_iter().map(|(n, _)| n).collect();
+    if names.contains(&"string") || p.hint == Some(FieldHint::Text) {
+        "очікується текст"
+    } else if names
+        .iter()
+        .any(|n| matches!(*n, "any_object" | "nested_object" | "variable_object"))
+    {
+        "очікується об'єкт"
+    } else if names.iter().any(|n| {
+        matches!(
+            *n,
+            "list_of"
+                | "list_of_objects"
+                | "list_of_different_objects"
+                | "not_empty_list"
+                | "list_length"
+                | "unique"
+        )
+    }) {
+        "очікується список"
+    } else {
+        "некоректний формат значення"
+    }
+}
+
 /// The kit's text of a standard code (lowercase, after «Поле «…»: »). `None` if the code is not of
 /// a standard rule or has no text here (`REQUIRED`, `CANNOT_BE_EMPTY`, `LIST_EXPECTED`).
 fn standard_text(p: &Problem<'_>) -> Option<String> {
@@ -370,31 +397,7 @@ fn standard_text(p: &Problem<'_>) -> Option<String> {
     let rules = p.rules;
     let code = p.livr()?;
     Some(match code {
-        LivrCode::FormatError => {
-            let names: Vec<&str> = rules_of(rules).into_iter().map(|(n, _)| n).collect();
-            if names.contains(&"string") || p.hint == Some(FieldHint::Text) {
-                "очікується текст".into()
-            } else if names
-                .iter()
-                .any(|n| matches!(*n, "any_object" | "nested_object" | "variable_object"))
-            {
-                "очікується об'єкт".into()
-            } else if names.iter().any(|n| {
-                matches!(
-                    *n,
-                    "list_of"
-                        | "list_of_objects"
-                        | "list_of_different_objects"
-                        | "not_empty_list"
-                        | "list_length"
-                        | "unique"
-                )
-            }) {
-                "очікується список".into()
-            } else {
-                "некоректний формат значення".into()
-            }
-        }
+        LivrCode::FormatError => expected_shape(p).into(),
         LivrCode::NotInteger => "очікується ціле число".into(),
         LivrCode::NotPositiveInteger => "очікується ціле додатне число".into(),
         LivrCode::NotDecimal | LivrCode::NotNumber => "очікується число".into(),

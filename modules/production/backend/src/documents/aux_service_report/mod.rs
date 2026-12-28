@@ -22,13 +22,13 @@ pub mod print {
     pub mod aux_service_report_print;
 }
 
-use engine::analytics::{Analytics, CostAddress, DraftAddress, LineRef};
-use engine::assets::FixedAsset;
-use engine::core_catalogs::{DivisionData, DivisionKind as CoreDivisionKind, ItemKind};
-use engine::kinds::{Division, Employee, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::typed::{
+use module_sdk_ledger::analytics::{Analytics, CostAddress, DraftAddress, LineRef};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind as CoreDivisionKind, ItemKind};
+use module_sdk_ledger::kinds::{Division, Employee, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref,
     TypedRow,
 };
@@ -40,13 +40,13 @@ use crate::model::divisions::{self, DivisionKind};
 use crate::model::fields;
 use crate::model::plan::planned;
 use crate::registers::AuxRecord;
-use engine::acc;
+use module_sdk_ledger::acc;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звіт допоміжного виробництва».
     pub AuxServiceReport = "production.aux_service_report"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AuxServiceReport => header = AuxServiceHeader, tables = AuxServiceTables,
     totals = AuxServiceTotals
 );
@@ -87,7 +87,7 @@ pub enum ConsumerAccount {
 }
 
 impl ConsumerAccount {
-    pub fn account(self) -> engine::typed::Account {
+    pub fn account(self) -> module_sdk_ledger::typed::Account {
         match self {
             ConsumerAccount::Production => acc::PRODUCTION.account(),
             ConsumerAccount::Overhead => acc::OVERHEADS.account(),
@@ -156,7 +156,7 @@ pub struct AuxServiceHeader {
         label = "Здав",
         hint = "Зазвичай керівник допоміжного підрозділу — працівник, який працює на дату звіту; друк бере ім'я й посаду з його картки",
         facet = "Керівництво",
-        meta = engine::people::signer
+        meta = module_sdk_ledger::people::signer
     )]
     pub handed_by: Option<Ref<Employee>>,
 }
@@ -169,7 +169,7 @@ pub struct AcceptorLine {
     #[field(
         label = "Працівник",
         hint = "Керівник підрозділу-споживача або відповідальна особа — працівник, який працює на дату звіту",
-        meta = engine::people::signer
+        meta = module_sdk_ledger::people::signer
     )]
     pub employee: Ref<Employee>,
 }
@@ -213,7 +213,7 @@ impl ConsumerLine {
 fn consumer_address(f: FieldMeta) -> FieldMeta {
     let accounts: Vec<&str> = ConsumerAccount::ALL.iter().map(|a| a.code()).collect();
     f.address_account(|a| {
-        a.choice(ChoiceParam::values(engine::meta::ACCOUNT_PARAM, &accounts).message(
+        a.choice(ChoiceParam::values(module_sdk_ledger::meta::ACCOUNT_PARAM, &accounts).message(
             "Рахунок {value} не споживає послуг допоміжного виробництва: оберіть 23, 24, 91, 92, 93, 151–153 або 949",
         ))
     })
@@ -247,10 +247,10 @@ pub const CONSUMER_ITEM: &str = "production.auxConsumerItem";
 
 /// [`CONSUMER_ITEM`] for the row of `scope`.
 pub(crate) fn derive_consumer_item(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
-    use engine::analytics::DraftAddress;
+    use module_sdk_ledger::analytics::DraftAddress;
     let Some(row) = s.row else {
         return Ok(None);
     };
@@ -296,14 +296,18 @@ impl DocumentType for AuxServiceReportType {
             "Звіт допоміжного виробництва",
             "Звіти допоміжного виробництва",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL])
         .moves(&[AuxRecord::CODE])
         .number_prefix("ДП-")
         .header_of::<AuxServiceHeader>()
         .tables_of::<AuxServiceTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let plan = match doc.header.read(H.service)? {
             Some(s) => planned(ctx, &doc.org, s, doc.date)?,
             None => None,
@@ -320,14 +324,12 @@ impl DocumentType for AuxServiceReportType {
                 // ([`CONSUMER_ITEM`]).
                 row.set_address_value(C.expense, ExpenseItem::CODE, None);
             }
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: a quantity not typed yet counts as zero in the fill
             let qty = row.read(C.qty)?.unwrap_or(Qty::ZERO);
             let amount: Amount = plan
                 .as_ref()
                 .map(|p| p.amounts(qty).iter().map(|(_, a)| *a).sum())
-                // saturate: a blank field of a draft counts as zero, as in the form and in the
-                // recalculation
+                // saturate: a service without a planned cost has no amount at the plan
                 .unwrap_or(Amount::ZERO);
             row.write(C.planned_amount, amount);
             total += amount;
@@ -425,7 +427,7 @@ impl DocumentType for AuxServiceReportType {
     }
 }
 
-/// The invariants of «Звіт допоміжного виробництва» (`engine::typed::DocInvariants`):
+/// The invariants of «Звіт допоміжного виробництва» (`module_sdk_ledger::typed::DocInvariants`):
 /// an auxiliary division, a service, the consumers with the analytics of their accounts, closed
 /// on a later level than the auxiliary division.
 impl DocInvariants for AuxServiceReport {
@@ -433,7 +435,7 @@ impl DocInvariants for AuxServiceReport {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -471,68 +473,15 @@ impl DocInvariants for AuxServiceReport {
             }
             None => None,
         };
+        let supplier = Supplier {
+            doc: &doc.doc,
+            division,
+            // saturate: a division without a card is refused above; its name shows blank
+            name: aux.as_ref().map_or("", |card| card.name.as_str()),
+            level: aux_level,
+        };
         for (i, row) in rows.iter().enumerate() {
-            // The platform reports a missing division on 23, 24, 91, a missing object on 151–153
-            // and values the account does not carry as errors of the address parts.
-            let address = row.expense.as_ref();
-            let account = address.and_then(|a| ConsumerAccount::parse(a.account.code()));
-            let value = |kind: &str| address.and_then(|a| a.analytics.get(kind));
-            let consumer = value(Division::CODE).map(Ref::<Division>::new);
-            let product = value(Item::CODE).map(Ref::<Item>::new);
-            let part = |kind: &str| {
-                path(
-                    name,
-                    i,
-                    &format!(
-                        "{}.{}",
-                        C.expense.name(),
-                        engine::meta::address_part_name(kind)
-                    ),
-                )
-            };
-            let at_division = part(Division::CODE);
-            let at_product = part(Item::CODE);
-            if account == Some(ConsumerAccount::Defects) && product.is_none() {
-                errors.push(FieldError::new(
-                    &at_product,
-                    row_msg(label, i, "для рахунку 24 вкажіть продукт"),
-                ));
-            }
-            check_product(
-                ctx,
-                &at_product,
-                Some((label, i)),
-                product,
-                fields::OUTPUT_KINDS,
-                errors,
-            )?;
-            if let Some(c) = check_division(ctx, &doc.doc, &at_division, consumer, errors)? {
-                if Some(c.id) == division.map(|d| d.id()) {
-                    errors.push(FieldError::new(
-                        &at_division,
-                        row_msg(label, i, "допоміжний підрозділ не споживає власну послугу: взаємні послуги не підтримуються"),
-                    ));
-                } else if let Some(al) = aux_level {
-                    let cl =
-                        divisions::settings(ctx, &doc.doc.org, Some(Ref::new(c.id)), doc.doc.date)?
-                            .closing_level;
-                    if cl <= al {
-                        errors.push(FieldError::new(
-                            &at_division,
-                            row_msg(
-                                label,
-                                i,
-                                &format!(
-                                    "підрозділ «{}» закривається на рівні {cl}, а допоміжний «{}» — на рівні {al}. Споживач має закриватися пізніше: встановіть йому рівень більший за {al} (документ «Налаштування виробничого підрозділу»)",
-                                    c.name,
-                                    // saturate: a division without a name shows blank
-                                    aux.as_ref().map(|a| a.name.as_str()).unwrap_or("")
-                                ),
-                            ),
-                        ));
-                    }
-                }
-            }
+            supplier.check_consumer(ctx, i, row, errors)?;
             if !row.qty.is_some_and(|v| v.is_positive()) {
                 errors.push(FieldError::new(
                     path(name, i, C.qty.name()),
@@ -544,11 +493,92 @@ impl DocInvariants for AuxServiceReport {
     }
 }
 
+/// The auxiliary division of a report, as the checks of its consumers see it.
+struct Supplier<'a> {
+    doc: &'a Document,
+    division: Option<Ref<Division>>,
+    name: &'a str,
+    /// The closing level; none without a division.
+    level: Option<u8>,
+}
+
+impl Supplier<'_> {
+    /// The product and the division that consume the service. The platform reports a missing
+    /// division on 23, 24, 91, a missing object on 151–153 and values the account does not carry as
+    /// errors of the address parts.
+    fn check_consumer(
+        &self,
+        ctx: &dyn PostingReads,
+        i: usize,
+        row: &<ConsumerLine as FieldSet>::Draft,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<()> {
+        let table = AuxServiceTables::F.consumers;
+        let label = table.label();
+        let address = row.expense.as_ref();
+        let account = address.and_then(|a| ConsumerAccount::parse(a.account.code()));
+        let value = |kind: &str| address.and_then(|a| a.analytics.get(kind));
+        let part = |kind: &str| {
+            let part = module_sdk_ledger::meta::address_part_name(kind);
+            path(table.name(), i, &format!("{}.{part}", C.expense.name()))
+        };
+
+        let product = value(Item::CODE).map(Ref::<Item>::new);
+        let at_product = part(Item::CODE);
+        if account == Some(ConsumerAccount::Defects) && product.is_none() {
+            errors.push(FieldError::new(
+                &at_product,
+                row_msg(label, i, "для рахунку 24 вкажіть продукт"),
+            ));
+        }
+        check_product(
+            ctx,
+            &at_product,
+            Some((label, i)),
+            product,
+            fields::OUTPUT_KINDS,
+            errors,
+        )?;
+
+        let consumer = value(Division::CODE).map(Ref::<Division>::new);
+        let at_division = part(Division::CODE);
+        let Some(card) = check_division(ctx, self.doc, &at_division, consumer, errors)? else {
+            return Ok(());
+        };
+        if let Some(problem) = self.refuses(ctx, &card)? {
+            errors.push(FieldError::new(&at_division, row_msg(label, i, &problem)));
+        }
+        Ok(())
+    }
+
+    /// Why a division cannot consume the service: it is the supplier, or it closes no later.
+    fn refuses(&self, ctx: &dyn PostingReads, consumer: &CatalogItem) -> Result<Option<String>> {
+        if Some(consumer.id) == self.division.map(|division| division.id()) {
+            return Ok(Some(
+                "допоміжний підрозділ не споживає власну послугу: взаємні послуги не підтримуються"
+                    .to_string(),
+            ));
+        }
+        let Some(own) = self.level else {
+            return Ok(None);
+        };
+        let consumer_ref = Some(Ref::new(consumer.id));
+        let level =
+            divisions::settings(ctx, &self.doc.org, consumer_ref, self.doc.date)?.closing_level;
+        Ok((level <= own).then(|| {
+            format!(
+                "підрозділ «{}» закривається на рівні {level}, а допоміжний «{}» — на рівні {own}. Споживач має закриватися пізніше: встановіть йому рівень більший за {own} (документ «Налаштування виробничого підрозділу»)",
+                consumer.name, self.name
+            )
+        }))
+    }
+}
+
 /// Registers the document type with its print form and invariants.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
     m.derive_rule(
         CONSUMER_ITEM,
-        engine::meta::derived::or_undecided(derive_consumer_item),
+        module_sdk_ledger::meta::derived::or_undecided(derive_consumer_item),
     );
     m.document(AuxServiceReportType)
         .place(SECTION, 30)

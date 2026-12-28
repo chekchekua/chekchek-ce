@@ -9,14 +9,12 @@
 //! * Частина, погашена взаємозаліком, — дохід датою взаємозаліку за ставкою 15 % (п. 291.6, пп. 3
 //!   п. 293.4 ПКУ).
 //!
-//! The rule follows the answer of an accounting expert.
-//!
 //! The debts of the contract are paid in the order they arise. A row depends only on the events
 //! before it, so a recalculation from any moment gives the same rows as a full one.
 
 use std::collections::VecDeque;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::income_split::vat_part;
 

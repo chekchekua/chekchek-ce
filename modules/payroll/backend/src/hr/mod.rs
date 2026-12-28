@@ -40,7 +40,7 @@ pub mod usecases;
 
 // The card of the employee with its personnel fields, the positions, the work schedules.
 pub(crate) use model::catalogs::employee::{
-    EMPLOYEE, EXPENSE_ACCOUNTS, Employee, EmployeeJob, EmploymentType, digits,
+    EMPLOYEE, EXPENSE_ACCOUNTS, Employee, EmployeeJob, EmployeeTerms, EmploymentType, digits,
 };
 // These give the values of the analytic types of a cost address that the wage side takes (from an
 // employee card and from a contract of a contractor).
@@ -49,19 +49,25 @@ pub(crate) use model::catalogs::employee::{wage_dims_of, wage_hidden_parts};
 // regardless of the tenure (п. 5 ч. 1 ст. 17 Закону № 1105-XIV) is known from them.
 pub(crate) use model::catalogs::employee::{VacationRightKind, vacation_right_rows};
 pub(crate) use model::catalogs::position::{POSITION, SEEDED_POSITIONS};
+// The rows of a table of a card, for the tax statuses «Зарплата» adds to the person.
+pub(crate) use model::catalogs::table_rows;
 pub(crate) use model::catalogs::work_schedule::{
-    NormBasis, ScheduleKind, Schedules, critical_infrastructure_week,
+    NormBasis, SalaryWeek, ScheduleKind, Schedules, critical_infrastructure_week,
 };
 // The night window in force on a date and its length (ст. 54 КЗпП): the most night hours of a day
 // of «Робота понад норму».
 pub(crate) use documents::shift_roster::night_of_day;
+// The hours by cost object: the ground of the hourly fee of a gig specialist.
+pub(crate) use documents::time_allocation::{day_of as labor_day, posted_rows as labor_rows};
 // The production calendar and day arithmetic over a span.
 pub(crate) use model::calendar::{Calendar, calendar_days, days, split_by_month};
 // The person behind the card: the data of the natural person and the right to the social tax
 // benefit.
-pub(crate) use model::person::{PersonInfo, PspDecision, age_on};
+pub(crate) use model::person::{PersonInfo, PspDecision, PspGrant, age_on};
 // The employee choice predicates for a month, and the `hr` policy section.
-pub(crate) use model::choice::{paid_in_month, worked_in_month, worked_in_range, works_on};
+pub(crate) use model::choice::{
+    TRIP_OF, by_field, paid_in_month, worked_in_month, worked_in_range, works_on,
+};
 pub(crate) use model::policy::{HrPolicy, VacationDaysRounding};
 // The hour norm behind the hourly overtime rate under summarized time accounting, by the policy
 // `hr.summarizedRateMonth`.
@@ -83,7 +89,7 @@ pub(crate) use queries::allowances::{AllowanceSize, AllowanceSpan, allowances};
 pub(crate) use queries::diagnostics::collect as collect_diagnostics;
 pub(crate) use queries::headcount::{Headcount, headcount, leaves_list_on};
 pub(crate) use queries::vacation_rights::{
-    Rights as VacationRights, rights as vacation_rights, round_days,
+    KindBalance, Rights as VacationRights, YearBalance, rights as vacation_rights, round_days,
 };
 // The registers of the area that the calculation reads.
 pub(crate) use model::work_rate::WorkRate;
@@ -95,18 +101,22 @@ pub(crate) use registers::payroll_hr::{HR_REGISTER, TermsEvent};
 // preview of a document that pays by the average (the decision on an overpayment is the one of the
 // documents paid by the average and of the row of the timesheet with idle days).
 pub(crate) use documents::average_check::OverpaymentDecision;
-pub(crate) use documents::business_trip::BUSINESS_TRIP;
+pub(crate) use documents::business_trip::{
+    BUSINESS_TRIP, BusinessTrip, absences as business_trip_absences,
+};
 pub(crate) use documents::common::{
     Preview, average_gap_warning, check_absence, document_average_100, load_employee_opt,
     preview_inputs,
 };
-pub(crate) use documents::dismissal::{Dismissal, DismissalBasis};
+pub(crate) use documents::dismissal::{Dismissal, DismissalBasis, accrues_month_pay};
 pub(crate) use documents::incentive_order::payroll_rows_t as incentive_payroll_rows_t;
 pub(crate) use documents::staff_schedule::{STAFF_SCHEDULE, T_UNITS as T_STAFF_UNITS};
 pub(crate) use documents::time_sheet::cells::{Planner, SheetHours, posted_hours_of_months};
 pub(crate) use documents::time_sheet::{TIMESHEET_DOC, Timesheets};
 pub(crate) use documents::vacation::{Vacation, VacationHeader, annual_excess};
 pub(crate) use rules::hire_notice::HIRE_NOTICE_SUBMITTED;
+// The position of a worker on a date, for the primary documents of the pay.
+pub(crate) use print::common::position_on;
 // The typed fields of «Кадри» that «Зарплата» reads with their declared labels (strict reads named
 // by the declaration, not by a key).
 pub(crate) use documents::dismissal::DismissalHeader;

@@ -2,19 +2,18 @@
 //! objects they created or matched. `migration_e9_001`, generated from the declarations, is the
 //! base schema of epoch 9.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-pub const MIGRATIONS: &[Migration] = &[Migration::base(
+pub const MIGRATIONS: &[Migration] = &[module_sdk_ledger::own::base_schema(
     "migration_e9_001",
-    engine::platform::schema::SNAPSHOT,
     TABLES,
     "",
 )];
 
 /// The module's tables: every table that its migrations create.
-pub const TABLES: &[engine::storage::Table] = &[BATCHES, LINKS];
+pub const TABLES: &[module_sdk_ledger::own::Table] = &[BATCHES, LINKS];
 /// A table of the module `migration`.
-pub const BATCHES: engine::storage::Table = engine::table! {
+pub const BATCHES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: migration, entity: batches,
     columns: {
         id: Text [pk],
@@ -36,7 +35,7 @@ pub const BATCHES: engine::storage::Table = engine::table! {
     refusal: "Журнал перенесень не можна змінювати або видаляти",
 };
 /// A table of the module `migration`.
-pub const LINKS: engine::storage::Table = engine::table! {
+pub const LINKS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: migration, entity: links,
     columns: {
         org: Text,

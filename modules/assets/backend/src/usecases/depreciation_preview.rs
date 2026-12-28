@@ -1,12 +1,12 @@
 //! `assets.depreciation.preview {org, period}` — the depreciation of a month as the closing step
 //! would accrue it (П(С)БО 7, пп. 138.3 ПКУ), without saving.
 
-use engine::access::ProcAction;
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::{Account, DocFields, FieldSet, Ref};
-use engine::usecase::Access;
-use engine::usecase::{ErrorCode, OutputSchema};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, DocFields, FieldSet, Ref};
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{ErrorCode, OutputSchema};
 
 use crate::domain::method::Method;
 use crate::queries::depreciation_preview::{DepreciationMonth, depreciation_preview};
@@ -39,7 +39,7 @@ pub struct PreviewColumns {
     pub tax: Option<Amount>,
 }
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct DepreciationPreviewInput {
         org: ["required", "uuid"],
@@ -55,18 +55,18 @@ impl Query for DepreciationPreview {
     /// nothing, so it needs `VIEW`.
     const ACCESS: Access = Access::processor("assets.depreciation.preview", ProcAction::View);
     const DESCRIPTION: &'static str = "Попередній розрахунок амортизації за місяць без запису";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["closing.month.close"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = DepreciationPreviewInput;
     type Output = DepreciationMonth;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn output() -> Option<OutputSchema> {
@@ -80,7 +80,7 @@ impl Query for DepreciationPreview {
     fn execute(
         &self,
         input: DepreciationPreviewInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<DepreciationMonth> {
         depreciation_preview(ctx, &input.org, *input.period)
     }

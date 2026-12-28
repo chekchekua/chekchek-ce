@@ -4,10 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use engine::kinds::{Division, Item};
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use engine::typed::{
+use module_sdk_ledger::kinds::{Division, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, Kind, Ref,
 };
 
@@ -16,11 +16,11 @@ use crate::model::SECTION;
 use crate::model::fields;
 use crate::registers::BaseRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Дані для розподілу витрат».
     pub AllocationBaseInput = "production.allocation_base_input"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AllocationBaseInput => header = AllocationBaseHeader, tables = AllocationBaseTables,
     totals = AllocationBaseTotals
 );
@@ -117,7 +117,7 @@ impl DocumentType for AllocationBaseInputType {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -126,7 +126,7 @@ impl DocumentType for AllocationBaseInputType {
         Ok(())
     }
 
-    fn fill(&self, _r: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(&self, _r: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<()> {
         let rows = doc.table_draft(AllocationBaseTables::F.rows).strict()?;
         let total = rows
             .iter()
@@ -155,14 +155,14 @@ impl DocumentType for AllocationBaseInputType {
     }
 }
 
-/// The invariants of «Дані для розподілу витрат» (`engine::typed::DocInvariants`): the
+/// The invariants of «Дані для розподілу витрат» (`module_sdk_ledger::typed::DocInvariants`): the
 /// division, a product per row (none for the capacity), one row per product, no negative value.
 impl DocInvariants for AllocationBaseInput {
     type Reading = DocDraft<AllocationBaseInput>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;

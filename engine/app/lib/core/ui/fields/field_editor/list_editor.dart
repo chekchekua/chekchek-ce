@@ -102,6 +102,12 @@ class _AccountListEditorState extends State<_AccountListEditor>
   void onLeave() => _onFocus();
 
   @override
+  bool commitTyped() {
+    if (_dirty) _commit();
+    return true;
+  }
+
+  @override
   bool get holdsTyping => _dirty;
 
   void _onFocus() {

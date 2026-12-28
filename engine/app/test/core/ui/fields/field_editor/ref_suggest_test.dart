@@ -92,6 +92,73 @@ void main() {
     );
   });
 
+  testWidgets('a card hidden by the typical condition: the list names it, '
+      'Enter shows it and does not start a second card of it', (tester) async {
+    const applied = [
+      {
+        'param': '@employed',
+        'label': 'Працює на дату',
+        'value': '19.12.2026',
+        'strict': false,
+      },
+    ];
+    final rpc = _rpc()
+      ..on('catalog.list', (p) {
+        final all = p['choiceAll'] == true;
+        return {
+          'items': [if (all) counterparties.first],
+          'total': all ? 1 : 0,
+          'applied': all ? const <Object?>[] : applied,
+          'relaxed': all,
+        };
+      });
+    final app = await _open(tester, rpc);
+    await app.documentForm.field('counterparty').clear();
+    await app.screen.keys.typeText('альф');
+    await app.screen.awaitRefSuggest();
+    final list = app.screen.refSuggest('counterparty');
+    expect(list.status, startsWith('ТОВ «Альфа» — поза відбором: '));
+    expect(list.openListLabel, 'Показати поза відбором · 1');
+    expect(list.canCreate, isTrue);
+    expect(list.cursorOnOpenList, isTrue);
+
+    await app.screen.keys.enter();
+    expect(rpc.count('catalog.new'), 0);
+    expect(rpc.lastParams('catalog.list')['choiceAll'], isTrue);
+    expect(app.screen.catalogPicker.hasTextContaining('Альфа'), isTrue);
+  });
+
+  testWidgets('nothing found because of the typical condition of the field: '
+      'the list names the condition, not the strict ones', (tester) async {
+    final rpc = _rpc()
+      ..onValue('catalog.list', {
+        'items': <Object?>[],
+        'total': 0,
+        'applied': [
+          {
+            'param': r'$org',
+            'label': 'Організація',
+            'value': 'ТОВ «Наша»',
+            'strict': true,
+          },
+          {
+            'param': 'kind',
+            'label': 'Вид',
+            'value': 'Юридична особа',
+            'strict': false,
+          },
+        ],
+      });
+    final app = await _open(tester, rpc);
+    await app.documentForm.field('counterparty').clear();
+    await app.screen.keys.typeText('цех');
+    await app.screen.awaitRefSuggest();
+    expect(
+      app.screen.refSuggest('counterparty').status,
+      'Нічого за відбором: Вид = Юридична особа',
+    );
+  });
+
   testWidgets('Alt+↓ opens the list; Esc closes it and keeps the value; F4 '
       'opens the full picker with the typed text', (tester) async {
     final app = await _open(tester, _rpc());
@@ -174,6 +241,41 @@ void main() {
     expect(field.text, 'Нова Фірма');
     expect(_sentHeader(rpc)['counterparty'], _newCpId);
     expect(app.documentForm.field('warehouse').hasFocus, isTrue);
+  });
+
+  testWidgets('a field that takes only groups creates a group from its list', (
+    tester,
+  ) async {
+    final rpc = _rpc()
+      ..onValue('meta.documentTypes', [
+        for (final t in documentTypes)
+          if (t['code'] == 'trade.sales_invoice')
+            {
+              ...t,
+              'fields': [
+                for (final f in asJsonList(t['fields']).map(asJsonMap))
+                  if (f['name'] == 'counterparty')
+                    {
+                      ...f,
+                      'choice': [
+                        {'param': r'$isGroup', 'value': true},
+                      ],
+                    }
+                  else
+                    f,
+              ],
+            }
+          else
+            t,
+      ]);
+    final app = await _open(tester, rpc);
+    await app.documentForm.field('counterparty').clear();
+    await app.screen.keys.typeText('Мережа');
+    await app.screen.awaitRefSuggest();
+    expect(app.screen.refSuggest().createLabel, 'Створити групу «Мережа»');
+
+    await app.screen.keys.enter();
+    expect(rpc.lastParams('catalog.new')['isGroup'], isTrue);
   });
 
   testWidgets('«Скасувати» of the card asks too; «Закрити без запису» comes '

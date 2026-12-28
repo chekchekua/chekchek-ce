@@ -871,10 +871,7 @@ void main() {
     await tester.pump(basesUpgradePollPause);
     await list.settle();
     expect(calls, before + 1, reason: 'asked again after the pause');
-    expect(
-      list.rowSays(demoBase, 'перезакриває місяці після оновлення'),
-      isTrue,
-    );
+    expect(list.rowSays(demoBase, 'перевіряє місяці після оновлення'), isTrue);
     expect(list.upgradeNotice.message, contains('(2 з 19)'));
     await tester.pump(basesUpgradePollPause);
     await list.settle();

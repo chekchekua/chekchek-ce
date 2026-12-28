@@ -1,13 +1,16 @@
 //! The workers of № 1-підприємництво (річна): гр. 1 of section 3 and section 6 (ряд. 600, 601)
-//! from the personnel records (the port `engine::ports::Staffing`), the average number by the
-//! instruction of Держстат.
+//! from the personnel records (the port `module_sdk_ledger::ports::Staffing`), the average number
+//! by the instruction of Держстат.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::notice::Notice;
-use engine::ports::{Staffing, WorkerKind, WorkerMonth};
-use engine::prelude::*;
-use kernel::Exact;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Month;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{Staffing, WorkerKind, WorkerMonth};
+use module_sdk_ledger::prelude::*;
 
 use super::attrs::Attrs;
 use super::compute::Survey;
@@ -29,7 +32,7 @@ pub(super) fn workers(
         return Ok(());
     };
     s.workers.available = true;
-    let year = kernel::Year::new(year).map_err(|e| Error::field("year", e.to_string()))?;
+    let year = Year::new(year).map_err(|e| Error::field("year", e.to_string()))?;
     // The allocation base for the workers shared by several activities (Роз'яснення, розд. IV.2:
     // «пропорційно витратам»): the cost of the products and goods sold, of the products for own use
     // and of the non-current assets made by the enterprise.
@@ -67,28 +70,6 @@ pub(super) fn workers(
         *s.activity(kved).worker_days.entry(w.kind).or_default() += share;
         Ok(())
     })?;
-    // The hours worked in the months before the start of the books are not in the program: the row
-    // holds the months that the program keeps, not an estimate from the calendar (Роз'яснення,
-    // розд. VII п. 2: «фактично відпрацьованих»).
-    let frame = engine::year_frame::YearFrame::of(ctx, org, year)?;
-    let start = frame.books_from();
-    if frame.mid_year()
-        && let Some(before) = start.pred_opt()
-    {
-        s.notices.push(Notice::new(SurveyNotice::Remark, format!(
-            "Кількість відпрацьованих годин (ряд. 601): години штатних працівників і зовнішніх сумісників — лише з {}, з початку обліку в програмі; за {}–{} їх у програмі немає. Додайте їх до рядка з попередніх облікових даних (табелів)",
-            kernel::format_date_ua(start),
-            kernel::format_date_ua(year.first_day()),
-            kernel::format_date_ua(before),
-        )));
-        // The balances «на початок року» are the opening balances of the day before the start: they
-        // are the state at 1 January only when nothing moved before the start.
-        s.notices.push(Notice::new(SurveyNotice::Remark, format!(
-            "Показники «на початок року» (розділ III гр. 11, 13, 15; розділ VII ряд. 700 гр. 1; розділ VIII первісна й залишкова вартість на початок року) взято з вступних залишків на {} — це стан на день перед початком обліку в програмі, а не на {}. Якщо до початку обліку був рух, виправте їх за даними попередньої програми",
-            kernel::format_date_ua(before),
-            kernel::format_date_ua(year.first_day()),
-        )));
-    }
     s.workers.average = annual.averages();
     s.workers.fte = annual.ftes();
     s.workers.hours = annual.hours;
@@ -174,11 +155,11 @@ pub fn annual_workers(
     ctx: &dyn PostingReads,
     staffing: &dyn Staffing,
     org: &Id,
-    year: kernel::Year,
+    year: module_sdk_ledger::kernel::Year,
     mut each: impl FnMut(&WorkerMonth, Exact) -> Result<()>,
 ) -> Result<AnnualWorkers> {
     let mut out = AnnualWorkers::default();
-    for month in kernel::Month::all() {
+    for month in Month::all() {
         let p = Period::from_parts(year, month);
         let days = Exact::new(p.days().into());
         let mut listed: BTreeMap<WorkerKind, i64> = BTreeMap::new();
@@ -219,7 +200,7 @@ fn per_day(person_days: i64, days: Exact) -> Exact {
 /// значуща цифра "5", то … збільшується на одиницю, якщо вона непарна, а парна залишається без
 /// змін»; 2,5 → 2, 3,5 → 4).
 pub fn even(v: Exact) -> i64 {
-    kernel::Rounding::even_digit(v.decimal(), 0)
+    Rounding::even_digit(v.decimal(), 0)
         .try_into()
         // saturate: a whole number of persons fits i64
         .unwrap_or(0)

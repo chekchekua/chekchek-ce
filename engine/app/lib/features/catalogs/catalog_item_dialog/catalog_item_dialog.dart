@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/models.dart';
+import '../../../core/ext_definitions.dart';
 import '../../../core/providers.dart';
 import '../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../core/ui/app_dialog/app_dialog.dart';
@@ -100,7 +101,7 @@ class CatalogItemDialog extends ConsumerWidget {
     // whether it is the quick card or the full one. Until the metadata arrives
     // (as a rule, the field or picker that opened the card has already read
     // it), the card waits in its own container.
-    final meta = ref.watch(catalogTypeProvider(type));
+    final meta = ref.watch(catalogCardMetaProvider(type));
     if (meta.value case final m?) {
       return CatalogItemForm(
         meta: m,

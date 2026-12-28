@@ -8,19 +8,20 @@
 
 use crate::rules::notices::InventoryNotice;
 use chrono::NaiveDate;
-use engine::closing::StepKind;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::Kind;
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::{Gate, RuleScope};
 
 use crate::calculators::costing;
+use crate::documents::inventory_count;
 use crate::documents::{InventoryCount, MOVING_TYPES, StockSurplus, StockWriteoff};
 
 pub struct CostingCheck;
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// The step «Собівартість і перевірка залишків».
     pub CostingCheckStep = "inventory.costing_check"
 );
@@ -112,6 +113,14 @@ impl CostingCheck {
                     continue;
                 }
             };
+            if let Some(n) = inventory_count::changed_notice(tx, &c)? {
+                out.diagnostics
+                    .push(n.link(Link::Document { id: c.id }).into());
+            }
+            if let Some(n) = inventory_count::excess_notice(tx, &c, None)? {
+                out.diagnostics
+                    .push(n.link(Link::Document { id: c.id }).into());
+            }
             let followers = tx.documents_based_on(&c.id)?;
             let posted = |t: &str| {
                 followers
@@ -189,7 +198,7 @@ impl ClosingStep for CostingCheck {
     /// The cost of the month is final after the step (the milestone of the costing protocol a
     /// step of another module may run after).
     fn completes(&self) -> &[&str] {
-        &[engine::stock::COSTING_CLOSED]
+        &[module_sdk_ledger::stock::COSTING_CLOSED]
     }
 
     fn scope(&self) -> StepScope {
@@ -207,7 +216,7 @@ impl ClosingStep for CostingCheck {
             // `inventory.costing.incremental_equals_full` checks the stored cost against a full
             // recalculation. So a cost that this step still finds stale is a defect of the program,
             // not a notice for the accountant: the step only writes the final cost of the month.
-            cx.derived(engine::stock::COSTING, org, |d| {
+            cx.derived(module_sdk_ledger::stock::COSTING, org, |d| {
                 costing::recalculate(d, org, Moment::start_of(from))
             })?;
         }

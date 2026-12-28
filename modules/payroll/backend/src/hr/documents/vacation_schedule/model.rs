@@ -3,14 +3,14 @@
 //! the only source of the fields of the form, their typed reading and their identifiers.
 
 use chrono::NaiveDate;
-use engine::kinds::{Division, Employee};
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
-use kernel::{Days, Year};
+use module_sdk_ledger::kernel::{Days, Year};
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use super::VacationSchedule;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     VacationSchedule => header = VacationScheduleHeader,
     tables = VacationScheduleTables,
     totals = VacationScheduleTotals
@@ -89,7 +89,7 @@ pub struct VacationScheduleTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {

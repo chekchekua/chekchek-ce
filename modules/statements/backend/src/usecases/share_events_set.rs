@@ -3,15 +3,15 @@
 //! cancellation, split, consolidation), as well as the potential ordinary shares and the dividends
 //! on preferred shares of `year`, for section IV of form 2 (П(С)БО 24).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::domain::eps::{ShareEvent, ShareEventKind};
 use crate::queries::store::{self, ShareEventRow, ShareSettings};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetShareEventsInput {
         org: ["required", "uuid"],
@@ -58,7 +58,8 @@ impl Command for ShareEventsSet {
         ("preferred", "Дивіденди за привілейованими акціями"),
     ];
     /// The journal group: a setting of the statements.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     /// It replaces the events of the share capital (and the data of section IV of a year).
     const EFFECT: WriteEffect = WriteEffect::Reporting;
     type Input = SetShareEventsInput;
@@ -66,7 +67,7 @@ impl Command for ShareEventsSet {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<SetShareEventsOutput>()
+        module_sdk_ledger::usecase::result_schema_of::<SetShareEventsOutput>()
     }
 
     fn respond(&self, org: &Id, ctx: &dyn InteractiveReads) -> Result<Value> {

@@ -11,15 +11,16 @@ pub use sales_report_reserve_cash_order_number::SalesReportReserveCashOrderNumbe
 pub use writeoff_fill_natural_loss::WriteoffFillNaturalLoss;
 pub use z_report_import::{IMPORT_Z_REPORTS, ImportZReportsInput, ZReportImport};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 /// The result of a command of a document form (`retail.inventory.fill`,
 /// `retail.writeoff.fillNaturalLoss`): the document recalculated and not saved, exactly as
-/// `doc.get` returns it (`engine::actions::document_response`). The body of a document is described
-/// by the metadata of its type (the schemas of `doc.*` bodies come from `DocumentTypeMeta`; the
-/// OpenRPC result of a form command is `Document`), so the type keeps the JSON as is.
+/// `doc.get` returns it (`module_sdk_ledger::actions::document_response`). The body of a document
+/// is described by the metadata of its type (the schemas of `doc.*` bodies come from
+/// `DocumentTypeMeta`; the OpenRPC result of a form command is `Document`), so the type keeps the
+/// JSON as is.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
 #[schemars(rename = "RetailFilledDocument")]
@@ -38,7 +39,7 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order; ids and dates are strings; the schema names are those of the module.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::FilledDocument;
@@ -90,7 +91,7 @@ mod tests {
             prro_fiscal_number: "4000123456".into(),
             z_fiscal_number: "Z-1234".into(),
             status: "DRAFT".into(),
-            problems: engine::notice::Notice::new(
+            problems: module_sdk_ledger::notice::Notice::new(
                 crate::rules::notices::RetailNotice::ZReportGoodsUnrecognized,
                 "Не розпізнано товари: Товар Б (код B-2)",
             )
@@ -119,7 +120,7 @@ mod tests {
         assert_eq!(keys(&result), property_names::<ImportResult>());
         // Optional parts are omitted when empty.
         let bare = Imported {
-            problems: engine::notice::Notices::default(),
+            problems: module_sdk_ledger::notice::Notices::default(),
             ..result.created[0].clone()
         };
         assert!(

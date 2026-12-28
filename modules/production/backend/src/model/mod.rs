@@ -4,14 +4,15 @@
 
 pub mod articles;
 pub mod catalogs;
+pub mod changed_rules;
 pub mod divisions;
 pub mod fields;
 pub mod plan;
 pub mod policy;
 
-use engine::ModuleBuilder;
-use engine::app::Policy;
-use engine::policy_checks::PolicyChecks;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Policy;
+use module_sdk_ledger::policy_checks::PolicyChecks;
 
 /// Code of the module (`ModuleInfo.code`, `DocumentTypeMeta.module`).
 pub const MODULE: &str = "production";
@@ -29,8 +30,8 @@ pub const ORDER_TYPE: &str = "production.order";
 /// (`ClosingStep::legal_entity_only`). This is the one declaration of the area: the manifest and
 /// the «Виробництво» section read it; the section of the order on the accounting policy inherits
 /// the module.
-pub fn applies() -> engine::Visibility {
-    engine::Visibility::flag(engine::ProfileFlag::HasProduction)
+pub fn applies() -> module_sdk_ledger::Visibility {
+    module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::HasProduction)
 }
 
 /// Registers the policy section and the catalogs (the module has no separate table).
@@ -41,9 +42,5 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     policy::register_options(m);
     m.contribute::<PolicyChecks>(policy::check);
     catalogs::register(m);
+    changed_rules::register(m);
 }
-
-/// Records the module's document types that have no print form of their own (`Manifest::unprinted`,
-/// D13 of `App::build`). These are gaps in the product, and the list may only shrink
-/// (`server/tests/it/d13_exceptions.txt`).
-pub(crate) const UNPRINTED: &str = "the document type has no print form of its own yet";

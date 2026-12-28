@@ -5,10 +5,11 @@
 //! «0» without a permit: Роз'яснення Держстату щодо форми № 9-ЗЕЗ від 09.06.2025, розд. ІІ п. 6–7).
 //! The extension `Of<Contract>`.
 
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum, NoTables};
+use module_sdk_ledger::core_catalogs::RULE_IMPORT_DEADLINE;
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum, NoTables};
 
 /// The modes of supply (бланк № 203), each with the code of the form ([`SupplyMode::form_code`]).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,11 +91,13 @@ pub struct ContractStats {
     /// `crate::queries::fx_supervision`. The field keeps the name `importGoods` in code: «goods» in
     /// the sense of the law. The program does not know whether an advance falls under an exception
     /// of Постанова НБУ № 67 п. 1 (the purchases of МОЗ, the treatment abroad of rare diseases, the
-    /// tourist products, the defence purchases …), so the contract states it.
+    /// tourist products, the defence purchases …), so the contract with a nonresident supplier
+    /// gets the mark ([`RULE_IMPORT_DEADLINE`]) and the accountant removes it for an exception.
     #[field(
         closing_input,
+        derived(RULE_IMPORT_DEADLINE, &["counterparty", "kind"]),
         label = "Імпорт: аванс під граничним строком",
-        hint = "Імпорт товарів, робіт чи послуг від нерезидента: аванс без поставки (МД ІМ-40, акта) контролюється граничним строком (п. 14-2 Постанови НБУ № 18). Не ставте для винятків п. 1 Постанови НБУ № 67",
+        hint = "Імпорт товарів, робіт чи послуг від нерезидента: аванс без поставки (МД ІМ-40, акта) контролюється граничним строком (п. 14-2 Постанови НБУ № 18). Для винятків п. 1 Постанови НБУ № 67 зніміть позначку",
         facet = "Умови"
     )]
     pub import_goods: bool,
@@ -123,7 +126,7 @@ impl Extension for ContractStats {
     /// Гр. Ж «0» ⇔ гр. К «0» (Роз'яснення, розд. ІІ п. 7: «немає дозволу без постанови і
     /// навпаки»).
     fn check(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         _on: &Read<Self>,
         ext: &Draft<Self>,
         phase: Phase,

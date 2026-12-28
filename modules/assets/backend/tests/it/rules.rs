@@ -2,7 +2,7 @@
 //! a defect of a document is imitated by a row written on its behalf through the write API.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 /// The violations and findings of `integrity.start` of a rule.
@@ -38,9 +38,13 @@ fn a_disposal_that_leaves_the_cost_of_the_asset_is_reported() {
     let org = f.org;
     f.t.write(|ctx| {
         let doc = ctx.document(&id)?;
-        let recorder = engine::testing::recorder(engine::typed::AnyDocRef(id), org, doc.moment());
+        let recorder = module_sdk_ledger::testing::recorder(
+            module_sdk_ledger::typed::AnyDocRef(id),
+            org,
+            doc.moment(),
+        );
         let chart = ctx.read().chart()?;
-        engine::testing::raw(ctx).insert_gl_entry(
+        module_sdk_ledger::testing::raw(ctx).insert_gl_entry(
             &recorder,
             "test_defect",
             &GlEntry::new("104", "976", Amount::from_int(1000)).dr_subs([asset]),
@@ -66,8 +70,8 @@ fn a_disposal_that_leaves_the_cost_of_the_asset_is_reported() {
 /// written for it (a program defect: closing depreciates only assets in use) is a violation.
 #[test]
 fn a_tax_depreciation_of_an_asset_held_for_sale_is_reported() {
-    use engine::typed::RegisterRecord;
     use mod_assets::registers::{TaxOp, TaxRecord};
+    use module_sdk_ledger::typed::RegisterRecord;
     let mut f = fx();
     let asset = f.acquire("Сервер", json!({}), "36000", "2026-01-05", "2026-01-15");
     f.close_range("2026-02", "2026-03");
@@ -82,17 +86,17 @@ fn a_tax_depreciation_of_an_asset_held_for_sale_is_reported() {
     assert!(of_rule(&mut f, "assets.held_for_sale_tax_frozen").is_empty());
     let org = f.org;
     f.t.write(|ctx| {
-        let on = kernel::parse_date("2026-05-31").unwrap();
-        let recorder = engine::testing::recorder(
-            engine::typed::AnyDocRef(id),
+        let on = module_sdk_ledger::kernel::parse_date("2026-05-31").unwrap();
+        let recorder = module_sdk_ledger::testing::recorder(
+            module_sdk_ledger::typed::AnyDocRef(id),
             org,
-            kernel::Moment::end_of(on),
+            module_sdk_ledger::kernel::Moment::end_of(on),
         );
-        engine::testing::raw(ctx).insert_movement(
+        module_sdk_ledger::testing::raw(ctx).insert_movement(
             &recorder,
             "test_defect",
             &TaxRecord::accrual(
-                engine::typed::Ref::new(asset),
+                module_sdk_ledger::typed::Ref::new(asset),
                 TaxOp::Accrual,
                 Amount::from_int(600),
             )

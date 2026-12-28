@@ -26,10 +26,13 @@
 //! * The appendix ДІЯ maps the kinds to its rows ([`dia_rows`]).
 
 use chrono::{Datelike, NaiveDate};
-use engine::notice::{Notice, Notices};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, FieldSet, Kind};
-use kernel::Percent;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::calendar::PaymentCount;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::{Notice, Notices};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::capital_withdrawal::{
@@ -37,9 +40,12 @@ use crate::documents::capital_withdrawal::{
 };
 use crate::documents::capital_withdrawal_return::CapitalWithdrawalReturn;
 pub use crate::domain::withdrawal::{Deduction, WithdrawalKind};
-use crate::model::norms::{DIIA_CAPITAL_TAX_RATE, DIIA_CAPITAL_TAX_RATE_HIGH};
 use crate::registers::capital_withdrawal_tax::CapitalTaxRecord;
 use crate::rules::notices::{ClosingDeclarationNotice, ClosingFormNotice, ClosingNotice};
+
+mod dia;
+
+pub use dia::{DiaRates, DiaRow, dia_row, dia_rows};
 
 pub use crate::domain::capital_tax::{
     CapitalTaxBase, CapitalTaxPeriod, deadlines, loss_of_status_deadlines, tax_of, used_credit,
@@ -58,7 +64,7 @@ pub const PERIOD_NORM: &str = crate::model::norms::CAPITAL_TAX_PERIOD.code();
 /// The rate of the tax on withdrawn capital for a kind of operation on a date (the dated norm of
 /// [`WithdrawalKind::rate_norm`]: 9 %, п. 136.8 ПКУ, or 18 %, п. 136.1).
 pub fn rate_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     kind: WithdrawalKind,
     date: NaiveDate,
 ) -> Result<Percent> {
@@ -69,7 +75,7 @@ pub fn rate_of(
 
 /// The first day of the month following the quarter of `date`: 15.08.2026 → 01.10.2026.
 pub fn after_quarter_of(date: NaiveDate) -> NaiveDate {
-    engine::diia_city::after_quarter_of(date)
+    module_sdk_ledger::diia_city::after_quarter_of(date)
 }
 
 /// When the status is lost in the year of `date`, the last day of the special conditions in that
@@ -97,7 +103,7 @@ pub fn loss_of_status_end(
         if !ctx.tax_regime(org, before)?.special_resident() {
             continue;
         }
-        let end = kernel::dates::prev_day(after_quarter_of(from));
+        let end = dates::prev_day(after_quarter_of(from));
         if end.month() != 12 {
             return Ok(Some(end));
         }
@@ -109,7 +115,7 @@ pub fn loss_of_status_end(
 pub fn loss_of_status_declaration(end: NaiveDate) -> String {
     format!(
         "річної декларації за період, що закінчується {} (пп. 137.10.8 «б» ПКУ)",
-        kernel::format_date_ua(end)
+        module_sdk_ledger::kernel::format_date_ua(end)
     )
 }
 
@@ -183,7 +189,7 @@ pub const ANNUAL_RETURN_COMBINES_PARTS: bool = true;
 /// quarter has the regime in force on its last day (`ctx.tax_regime(org, date)`: after the record
 /// of the loss the special conditions last to the end of its quarter).
 pub fn regime_periods(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: i32,
 ) -> Result<Vec<RegimePeriod>> {
@@ -192,7 +198,7 @@ pub fn regime_periods(
         let from = NaiveDate::from_ymd_opt(year, q * 3 + 1, 1).ok_or_else(|| {
             Error::field("year", format!("Рік {year} поза допустимим діапазоном"))
         })?;
-        let to = kernel::dates::prev_day(after_quarter_of(from));
+        let to = dates::prev_day(after_quarter_of(from));
         let special = ctx.tax_regime(org, to)?.special_conditions();
         match out.last_mut() {
             Some(last) if last.special == special => last.to = to,
@@ -204,7 +210,7 @@ pub fn regime_periods(
 
 /// The part of the year that contains `date`.
 pub fn regime_period_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: NaiveDate,
 ) -> Result<RegimePeriod> {
@@ -246,7 +252,7 @@ pub fn regime_year_text(ctx: &dyn PostingReads, org: &Id, year: i32) -> Result<O
 /// combines the general part before the transition with the special one
 /// ([`ANNUAL_RETURN_COMBINES_PARTS`]).
 pub fn regime_change_text(year: i32, periods: &[RegimePeriod], combined: bool) -> String {
-    let d = kernel::format_date_ua;
+    let d = module_sdk_ledger::kernel::format_date_ua;
     let parts = periods
         .iter()
         .map(|p| {
@@ -292,8 +298,8 @@ pub fn regime_change_text(year: i32, periods: &[RegimePeriod], combined: bool) -
 pub fn period_text(from: NaiveDate, to: NaiveDate) -> String {
     format!(
         "з {} по {}",
-        kernel::format_date_ua(from),
-        kernel::format_date_ua(to)
+        module_sdk_ledger::kernel::format_date_ua(from),
+        module_sdk_ledger::kernel::format_date_ua(to)
     )
 }
 
@@ -332,11 +338,11 @@ impl CapitalTaxCharge {
     /// tax of every other operation (financial aid, interest, royalties, payments above the limits)
     /// arises from no operation on the equity accounts and is a profit tax expense, Дт 981 (НП(С)БО
     /// 17 п. 4 абз. 1, 4; whether Дт 443 is legal for the dividends is an open reading).
-    pub fn account_for(self, kind: WithdrawalKind) -> engine::acc::AnyAccount {
+    pub fn account_for(self, kind: WithdrawalKind) -> module_sdk_ledger::acc::AnyAccount {
         if self.equity_for(kind) {
-            engine::acc::PROFIT_USED.any()
+            module_sdk_ledger::acc::PROFIT_USED.any()
         } else {
-            engine::acc::INCOME_TAX_ORDINARY.any()
+            module_sdk_ledger::acc::INCOME_TAX_ORDINARY.any()
         }
     }
 
@@ -399,7 +405,7 @@ pub struct KindDeduction {
 
 /// Turnovers of the register by kind for `from..=to`, in the order of the list of kinds.
 pub fn kind_totals(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -478,7 +484,10 @@ pub fn kind_totals(
 }
 
 /// The reporting period in force on a date; `YEAR` without the parameter.
-pub fn tax_period(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<CapitalTaxPeriod> {
+pub fn tax_period(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    date: NaiveDate,
+) -> Result<CapitalTaxPeriod> {
     Ok(
         match crate::model::norms::CAPITAL_TAX_PERIOD.version(ctx, date)? {
             Some((period, _)) => period,
@@ -518,11 +527,11 @@ pub struct CapitalTaxSummary {
 
 /// The liability from 1 January to `to`.
 pub fn summary(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<CapitalTaxSummary> {
-    let from = kernel::dates::first_day_of_year(to);
+    let from = dates::first_day_of_year(to);
     let kinds = kind_totals(ctx, org, from, to)?;
     let period = tax_period(ctx, to)?;
     let period_end = match period {
-        CapitalTaxPeriod::Year => kernel::dates::last_day_of_year(to),
+        CapitalTaxPeriod::Year => dates::last_day_of_year(to),
         CapitalTaxPeriod::Quarter => {
             let q_last = (to.month() - 1) / 3 * 3 + 3;
             Period::new(to.year(), q_last)
@@ -532,8 +541,8 @@ pub fn summary(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Capita
     };
     let loss_end = loss_of_status_end(ctx, org, to)?;
     // The 10 days for payment count from the unmoved deadline unless the policy says otherwise.
-    let count = engine::calendar::PaymentCount::of_policy(&ctx.policy(org, to)?)?;
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
+    let count = PaymentCount::of_policy(&ctx.policy(org, to)?)?;
+    let cal = NormCalendar::load(ctx)?;
     let (period_end, (filing_deadline, payment_deadline)) = match loss_end {
         Some(end) => (end, loss_of_status_deadlines(&cal, end, count)?),
         None => (period_end, deadlines(&cal, period_end, period, count)?),
@@ -543,9 +552,9 @@ pub fn summary(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Capita
     if let Some(end) = loss_end {
         notes.put(Notice::new(ClosingFormNotice::LossOfStatusDeadline, format!(
             "Статус резидента Дія Сіті втрачено: особливі умови діють до {end_text}, податок на виведений капітал {year} року декларується в річній декларації за період, що закінчується {end_text} (пп. 137.10.8 «б» ПКУ); подання — до {}, сплата — до {} (60 днів від останнього дня кварталу запису, пп. 49.18.3, п. 49.20, п. 57.1 ПКУ)",
-            kernel::format_date_ua(filing_deadline),
-            kernel::format_date_ua(payment_deadline),
-            end_text = kernel::format_date_ua(end),
+            module_sdk_ledger::kernel::format_date_ua(filing_deadline),
+            module_sdk_ledger::kernel::format_date_ua(payment_deadline),
+            end_text = module_sdk_ledger::kernel::format_date_ua(end),
             year = to.year(),
         )));
     }
@@ -554,7 +563,7 @@ pub fn summary(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Capita
             ClosingDeclarationNotice::CapitalTaxNotSpecial,
             format!(
                 "На {} організація не є резидентом Дія Сіті на особливих умовах: податок на виведений капітал не нараховується (п. 141.10 ПКУ)",
-                kernel::format_date_ua(to)
+                module_sdk_ledger::kernel::format_date_ua(to)
             ),
         ));
     }
@@ -581,406 +590,6 @@ pub fn summary(ctx: &dyn PostingReads, org: &Id, to: NaiveDate) -> Result<Capita
         loss_of_status_end: loss_end,
         notes,
     })
-}
-
-/// The rows of the appendix ДІЯ (J0115030) that receive a kind of operation: the total row (column
-/// 3; `None` when the taxable row is the only one, rows 37–40), the «у тому числі» row that names
-/// the kind (if any), and the taxable row with the rate of column 4 (columns 3, 5, 6; rows 39 and
-/// 40 have no column 5 in the XSD).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiaRow {
-    pub kind: WithdrawalKind,
-    /// Row code of the form («1», «14», …).
-    pub total: Option<&'static str>,
-    pub detail: Option<&'static str>,
-    /// Taxable row («2», «15», …).
-    pub taxable: &'static str,
-    /// The taxable row has column 5 (the tax on the income of a non-resident).
-    pub credit_column: bool,
-    /// The rows the form subtracts from the total row («позитивне значення (рядок 3 – рядок 3.1 –
-    /// рядок 3.2 – рядок 4 – рядок 5)»), each with the field of the document and of the register
-    /// that holds its amount ([`Deduction`]). Empty if the document holds the base only.
-    pub deductions: &'static [(Deduction, &'static str)],
-}
-
-/// The rates of the tax on withdrawn capital on a date, for column 4 of the taxable rows of the
-/// appendix ДІЯ and the decrease in row 41. They come from the norms
-/// `closing.diia_capital_tax_rate` (п. 136.8 ПКУ, 9 %) and `closing.diia_capital_tax_rate_high`
-/// (п. 136.1, 18 %), never from numbers of the form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DiaRates {
-    pub standard: Percent,
-    pub high: Percent,
-}
-
-impl DiaRates {
-    /// The rates in force on `date` (the end of the tax period).
-    pub fn on(ctx: &dyn PostingReads, date: Date) -> Result<Self> {
-        let not_yet = || crate::domain::withdrawal::before_capital_tax(date);
-        Ok(DiaRates {
-            standard: DIIA_CAPITAL_TAX_RATE.on(ctx, date)?.ok_or_else(not_yet)?,
-            high: DIIA_CAPITAL_TAX_RATE_HIGH
-                .on(ctx, date)?
-                .ok_or_else(not_yet)?,
-        })
-    }
-
-    /// The rate of `kind` ([`WithdrawalKind::high_rate`]).
-    pub fn of(&self, kind: WithdrawalKind) -> Percent {
-        if kind.high_rate() {
-            self.high
-        } else {
-            self.standard
-        }
-    }
-
-    /// The rate of row 41 (the decrease of the tax for returns of funds (property), пп. 137.10.5
-    /// ПКУ) is that of п. 136.8 (form J0115030, примітка 3).
-    pub fn of_returns(&self) -> Percent {
-        self.standard
-    }
-}
-
-impl DiaRow {
-    /// The rate of column 4 of the taxable row on the date of `rates`.
-    pub fn rate(&self, rates: &DiaRates) -> Percent {
-        rates.of(self.kind)
-    }
-
-    /// XSD element of a row and column: `("14.4", 3)` → `R0144G3`.
-    pub fn element(row: &str, column: u8) -> String {
-        let mut parts = row.split('.');
-        // saturate: the rows of the appendix are numbers (constants of the form)
-        let head: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-        let tail: String = parts.collect();
-        format!("R{head:03}{tail}G{column}")
-    }
-}
-
-/// The rows of the appendix ДІЯ by kind (the form J0115030, наказ Мінфіну № 897 у ред. 2024–2025;
-/// the subparagraphs of п. 135.2.1 ПКУ are those printed in the form; rows 30–40 checked against
-/// J0115030.pdf of the archive `j0100130.arj`). `CFC_ADJUSTED_PROFIT` has no row
-/// (the form has none; its tax is line 06.1 КІК of the return — [`CFC_KIND`]) and `OTHER` has
-/// none either: the declaration warns and the accountant chooses the row.
-pub fn dia_rows() -> &'static [DiaRow] {
-    &[
-        // 1 «Сума виплачених у звітному періоді дивідендів, у тому числі»; 2 — оподатковувана
-        // «позитивне значення (рядок 1 – рядок 1.1 – рядок 1.2 – рядок 1.3)» (пп. 135.2.1.1). The
-        // total rows show every payment of the kind, the non-taxable ones in their «у тому числі»
-        // rows; here and in rows 14, 16, 18, 24, 28 the total row is the taxable sum plus the rows
-        // that the formula of the form subtracts. It is never «every payment of the kind» where the
-        // formula would tax a non-taxable one (interest to an ordinary non-resident, aid within 12
-        // months, royalty within the limit).
-        DiaRow {
-            kind: WithdrawalKind::Dividends,
-            total: Some("1"),
-            detail: None,
-            taxable: "2",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "1.1"),
-                (Deduction::DividendShares, "1.2"),
-                (Deduction::DeemedDividends, "1.3"),
-            ],
-        },
-        // Per the form of the appendix itself, the total row is the whole payment (field
-        // `payment`), the deduction rows hold their amounts, and the taxable row is the difference
-        // «позитивне значення (рядок 3 − 3.1 − 3.2 − 4 − 5)» etc. A document without `payment` has
-        // its base in both rows. 3 — paid to an owner of corporate rights on exit, liquidation,
-        // buyback; 6 — taxable (пп. 135.2.1.2, 141.9¹.2.2)
-        DiaRow {
-            kind: WithdrawalKind::ParticipantExit,
-            total: Some("3"),
-            detail: None,
-            taxable: "6",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "3.1"),
-                (Deduction::Person, "3.2"),
-                (Deduction::Contribution, "4"),
-                (Deduction::Acquisition, "5"),
-            ],
-        },
-        // 7 — redemption of own securities other than shares; 10 — taxable (пп. 135.2.1.2¹,
-        // 141.9¹.2.2¹)
-        DiaRow {
-            kind: WithdrawalKind::OwnSecuritiesRedemption,
-            total: Some("7"),
-            detail: None,
-            taxable: "10",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "7.1"),
-                (Deduction::Person, "7.2"),
-                (Deduction::Acquisition, "8"),
-                (Deduction::AcquisitionAbroad, "9"),
-            ],
-        },
-        // 11 — paid within joint activity; 13 — taxable (пп. 135.2.1.3, 141.9¹.2.3)
-        DiaRow {
-            kind: WithdrawalKind::JointActivityPayment,
-            total: Some("11"),
-            detail: None,
-            taxable: "13",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "11.1"),
-                (Deduction::Contribution, "12"),
-            ],
-        },
-        // 22 «кошти … сплачені нерезиденту», 22.1 «переказом … за кредитами (позиками), що не
-        // зараховані на рахунки в українських банках»; 23 = 22.1 + 22.2 + … (пп. 135.2.1.9.1,
-        // 141.9¹.2.7 «а»)
-        DiaRow {
-            kind: WithdrawalKind::LoanNotCreditedNonresident,
-            total: Some("22"),
-            detail: Some("22.1"),
-            taxable: "23",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 22.2 «погашенням визнаних штрафів, пені, неустойки … на користь нерезидентів» (пов'язані
-        // особи, переліки КМУ; пп. 135.2.1.9.2, 141.9¹.2.7 «б»)
-        DiaRow {
-            kind: WithdrawalKind::PenaltiesNonresident,
-            total: Some("22"),
-            detail: Some("22.2"),
-            taxable: "23",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 22.4 «придбанням робіт (послуг)»; 23 = 22.1 + 22.2 + … + (22.4 − 22.4.1 − 22.4.2 − 22.4.3)
-        // (пп. 135.2.1.9.4, 141.9¹.2.7 «г»). The document states the taxed purchases only, so the
-        // rows of the exclusions 22.4.1–22.4.3 stay blank.
-        DiaRow {
-            kind: WithdrawalKind::ServicesNonresident,
-            total: Some("22"),
-            detail: Some("22.4"),
-            taxable: "23",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 26 — transferred to a non-resident under a commission or agency contract; 27 — taxable
-        // «позитивне значення (рядок 26 − 26.1 − 26.2 − 26.3 − 26.4)» (пп. 135.2.1.11, 141.9¹.2.9)
-        DiaRow {
-            kind: WithdrawalKind::CommissionNonresident,
-            total: Some("26"),
-            detail: None,
-            taxable: "27",
-            credit_column: true,
-            deductions: &[
-                (Deduction::NonresidentFunds, "26.1"),
-                (Deduction::Purchases, "26.2"),
-                (Deduction::Sales, "26.3"),
-                (Deduction::Securities, "26.4"),
-            ],
-        },
-        // 14 «проценти … за борговими зобов'язаннями», 14.4 «на користь пов'язаної особи –
-        // нерезидента»; 15 — оподатковувана «позитивне значення (рядок 14 – 14.1 – рядок 14.3)»
-        // (пп. 135.2.1.4, 135.2.1.5); 14.1, 14.3 — the rows the formula subtracts
-        DiaRow {
-            kind: WithdrawalKind::InterestNonresidentRelated,
-            total: Some("14"),
-            detail: Some("14.4"),
-            taxable: "15",
-            credit_column: true,
-            deductions: &[(Deduction::Resident, "14.1"), (Deduction::Banks, "14.3")],
-        },
-        // The interest of the same rows 14 and 15 without 14.4, which is for a related non-resident
-        // only (пп. 135.2.1.4, 135.2.1.5 «б», «в»).
-        DiaRow {
-            kind: WithdrawalKind::InterestOther,
-            total: Some("14"),
-            detail: None,
-            taxable: "15",
-            credit_column: true,
-            deductions: &[(Deduction::Resident, "14.1"), (Deduction::Banks, "14.3")],
-        },
-        // 18 «Сума наданої фінансової допомоги, у тому числі»; 19 — оподатковувана «позитивне
-        // значення (рядок 18 – 18.1 – 18.4 – 18.5 – 18.6 – 18.7 – 18.8 – 18.9)» (пп. 135.2.1.7);
-        // not 18.3 — the aid to an unrelated person within 12 months is not in the
-        // base, and the formula would tax it
-        DiaRow {
-            kind: WithdrawalKind::FinAidNonresident,
-            total: Some("18"),
-            detail: None,
-            taxable: "19",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "18.1"),
-                (Deduction::Nonprofit, "18.4"),
-                (Deduction::SpecialistLoan, "18.5"),
-                (Deduction::PersonalIncome, "18.6"),
-                (Deduction::ForgivenDebt, "18.7"),
-                (Deduction::IrrevocableAid, "18.8"),
-                (Deduction::Membership, "18.9"),
-            ],
-        },
-        // 16 «вартість майна (робіт, послуг), наданого … без висування вимог щодо компенсації,
-        // у тому числі»; 17 — оподатковувана «позитивне значення (рядок 16 — 16.1 — 16.2 — 16.3
-        // — 16.4 — 16.5)» (пп. 135.2.1.6)
-        DiaRow {
-            kind: WithdrawalKind::FreeTransferNonresident,
-            total: Some("16"),
-            detail: None,
-            taxable: "17",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Nonprofit, "16.1"),
-                (Deduction::Advertising, "16.2"),
-                (Deduction::PersonalIncome, "16.3"),
-                (Deduction::FringeBenefits, "16.4"),
-                (Deduction::Pension, "16.5"),
-            ],
-        },
-        // 22 «кошти … сплачені нерезиденту», 22.3 «вкладенням в об'єкти інвестицій … за межами
-        // території України»; 23 — оподатковувана (пп. 135.2.1.9)
-        DiaRow {
-            kind: WithdrawalKind::InvestmentAbroad,
-            total: Some("22"),
-            detail: Some("22.3"),
-            taxable: "23",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 24 «Вартість майна (робіт, послуг), наданого(их) у тому числі», 24.2 «… зарахування
-        // коштів … після 365 календарних днів»; 25 — оподатковувана «позитивне значення (рядок 24
-        // – 24.1 – 24.3 – 24.4)» (пп. 135.2.1.10); 24 = 24.1 + … + 24.4 (ЗІР № 41253)
-        DiaRow {
-            kind: WithdrawalKind::NonresidentOverdue365,
-            total: Some("24"),
-            detail: Some("24.2"),
-            taxable: "25",
-            credit_column: true,
-            deductions: &[
-                (Deduction::Resident, "24.1"),
-                (Deduction::PaidWithin365, "24.3"),
-                (Deduction::ProfitTaxPayers, "24.4"),
-            ],
-        },
-        // 28 «Сума роялті, у тому числі», 28.1 «… в обсязі, що перевищує суму доходів від
-        // роялті, збільшену на 4 відсотки чистого доходу»; 29 — оподатковувана «позитивне
-        // значення (рядок 28 – 28.7 – 28.8 – 28.9)» (пп. 135.2.1.12, 135.2.1.13);
-        // not the royalty within the limit — the formula would tax it
-        DiaRow {
-            kind: WithdrawalKind::RoyaltyExcess,
-            total: Some("28"),
-            detail: Some("28.1"),
-            taxable: "29",
-            credit_column: true,
-            deductions: &[
-                (Deduction::PermanentEstablishment, "28.7"),
-                (Deduction::Person, "28.8"),
-                (Deduction::Resident, "28.9"),
-            ],
-        },
-        // 30–32 — contributions to the charter capital, joint activity, trust management (пп. 135.2.1.14, 141.9¹.2.11)
-        DiaRow {
-            kind: WithdrawalKind::CapitalContribution,
-            total: None,
-            detail: None,
-            taxable: "30",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 31
-        DiaRow {
-            kind: WithdrawalKind::JointActivityContribution,
-            total: None,
-            detail: None,
-            taxable: "31",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 32
-        DiaRow {
-            kind: WithdrawalKind::TrustManagement,
-            total: None,
-            detail: None,
-            taxable: "32",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 33 — payments to single tax payers above 20 % of the expenses (пп. 135.2.1.15, 141.9¹.2.12)
-        DiaRow {
-            kind: WithdrawalKind::SingleTaxPaymentsExcess,
-            total: None,
-            detail: None,
-            taxable: "33",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 34 — transfers to own accounts abroad (пп. 135.2.1.16, 141.9¹.2.13)
-        DiaRow {
-            kind: WithdrawalKind::OwnAccountsAbroad,
-            total: None,
-            detail: None,
-            taxable: "34",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 35 — penalties, damages to a related person (пп. 135.2.1.17, 141.9¹.2.14)
-        DiaRow {
-            kind: WithdrawalKind::PenaltiesRelated,
-            total: None,
-            detail: None,
-            taxable: "35",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 36 — finance lease payments for an object not imported within 365 days (пп. 137.10.6)
-        DiaRow {
-            kind: WithdrawalKind::FinanceLeaseNotImported,
-            total: None,
-            detail: None,
-            taxable: "36",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 37 — the excess of the arm's-length price over the contract value of what was sold
-        // (пп. 141.9¹.2.15, 141.9¹.3; column 17 of the appendix ТЦ), rate 18
-        DiaRow {
-            kind: WithdrawalKind::ArmLengthSale,
-            total: None,
-            detail: None,
-            taxable: "37",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 38 — the excess of the contract value of what was purchased over the arm's-length price
-        // (column 19 of ТЦ), rate 18
-        DiaRow {
-            kind: WithdrawalKind::ArmLengthPurchase,
-            total: None,
-            detail: None,
-            taxable: "38",
-            credit_column: true,
-            deductions: &[],
-        },
-        // 39 — improper advantage to an official (пп. 141.9¹.2.16), rate 18, no column 5
-        DiaRow {
-            kind: WithdrawalKind::ImproperAdvantageOfficial,
-            total: None,
-            detail: None,
-            taxable: "39",
-            credit_column: false,
-            deductions: &[],
-        },
-        // 40 — improper advantage in a criminal offence (пп. 141.9¹.2.17), rate 18, no column 5
-        DiaRow {
-            kind: WithdrawalKind::ImproperAdvantageCrime,
-            total: None,
-            detail: None,
-            taxable: "40",
-            credit_column: false,
-            deductions: &[],
-        },
-    ]
-}
-
-/// The row of a kind, or `None` if the appendix has no row for it.
-pub fn dia_row(kind: WithdrawalKind) -> Option<DiaRow> {
-    dia_rows().iter().copied().find(|r| r.kind == kind)
 }
 
 /// The kinds whose document holds the whole payment and the deductions: those whose rows have
@@ -1143,7 +752,7 @@ pub struct PreTransitionPart {
     pub payment: Id,
     pub date: Date,
     pub decision: Id,
-    pub period: engine::ports::ProfitPeriod,
+    pub period: module_sdk_ledger::ports::ProfitPeriod,
     /// The dividends of this part before the taxes withheld.
     pub gross: Amount,
     /// Of these, the dividends from the profit of the general-conditions part of the year (the
@@ -1156,7 +765,7 @@ pub struct PreTransitionPart {
 /// Facts about a profit year with a part on the general conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreTransitionYear {
-    pub period: engine::ports::ProfitPeriod,
+    pub period: module_sdk_ledger::ports::ProfitPeriod,
     /// The object of taxation of the year (of its part on the general conditions).
     pub object: Amount,
     pub paid_outside: Amount,
@@ -1176,7 +785,10 @@ impl PreTransition {
     }
 
     /// The facts of the year of profit `period`.
-    pub fn year(&self, period: engine::ports::ProfitPeriod) -> Option<&PreTransitionYear> {
+    pub fn year(
+        &self,
+        period: module_sdk_ledger::ports::ProfitPeriod,
+    ) -> Option<&PreTransitionYear> {
         self.years.iter().find(|y| y.period == period)
     }
 }
@@ -1186,9 +798,12 @@ impl PreTransition {
 /// object entered, and the parts of the payments of each year in payment order (date, then the
 /// order of posting). Within a decision the dividends from the profit of the general part come
 /// first («спершу»): the decision does not say which payment pays which part.
-pub fn pre_transition(ctx: &dyn engine::PostingReads, org: &Id) -> Result<PreTransition> {
+pub fn pre_transition(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &Id,
+) -> Result<PreTransition> {
     use crate::domain::pre_transition::{PeriodProfit, part_bases};
-    let Some(port) = ctx.port::<dyn engine::ports::DividendPayments>() else {
+    let Some(port) = ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() else {
         return Ok(PreTransition::default());
     };
     let profits = port.profits(ctx, org)?;
@@ -1217,12 +832,7 @@ pub fn pre_transition(ctx: &dyn engine::PostingReads, org: &Id) -> Result<PreTra
     if out.years.is_empty() {
         return Ok(out);
     }
-    let mut payments = port.payments(
-        ctx,
-        org,
-        kernel::dates::FIRST_ACCEPTED,
-        kernel::dates::OPEN_END,
-    )?;
+    let mut payments = port.payments(ctx, org, dates::FIRST_ACCEPTED, dates::OPEN_END)?;
     // The order of posting of the port within a day (stable): the running total follows it.
     payments.sort_by_key(|p| p.date);
     for year in &out.years {
@@ -1278,7 +888,8 @@ pub fn pre_transition(ctx: &dyn engine::PostingReads, org: &Id) -> Result<PreTra
 /// ДІЯ, where row 2 is less than the formula of the form by `gap` (whole hryvnias). It explains the
 /// gap by the profit years whose dividends the period `from..=to` reduced.
 pub fn supplement_text(pre: &PreTransition, gap: Amount, from: Date, to: Date) -> String {
-    let hryvnias = |a: Amount| whole_hryvnias(Amount::new(regforms::round_amount_uah(a)));
+    let hryvnias =
+        |a: Amount| whole_hryvnias(Amount::new(module_sdk_ledger::xml::round_amount_uah(a)));
     let mut why = Vec::new();
     for y in &pre.years {
         let reduced: Amount = pre
@@ -1329,7 +940,7 @@ pub fn supplement_text(pre: &PreTransition, gap: Amount, from: Date, to: Date) -
 
 /// Whole hryvnias with the groups of the thousands: 600 000,00 → «600 000».
 fn whole_hryvnias(v: Amount) -> String {
-    kernel::format_amount_ua(v)
+    module_sdk_ledger::kernel::format_amount_ua(v)
         .trim_end_matches(",00")
         .to_string()
 }

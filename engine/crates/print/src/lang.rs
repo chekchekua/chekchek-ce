@@ -123,6 +123,14 @@ pub fn price(l: PrintLanguage, p: kernel::Price) -> String {
     }
 }
 
+/// An exchange rate in the language of a form ([`amount`]).
+pub fn rate(l: PrintLanguage, rate: kernel::Rate) -> String {
+    match l {
+        PrintLanguage::En => kernel::number_en(&format::rate(rate)),
+        PrintLanguage::Uk | PrintLanguage::UkEn => format::rate(rate),
+    }
+}
+
 /// The title lines of a document: «Рахунок на оплату № РП-1 від 15 жовтня 2026 р.» and / or
 /// «Invoice No. RP-1 dated 15 October 2026».
 pub fn title_lines(
@@ -287,20 +295,31 @@ pub fn words_lower(amount: CurAmount) -> (String, String) {
     (words::words_lower(amount), words::words_en_lower(amount))
 }
 
-/// The English position of the head of the organization: «Director», «Individual entrepreneur».
+/// The English position of the head of the organization: «Individual entrepreneur», «Director», and
+/// for another position of the personnel records its usual translation, otherwise «Head of the
+/// company» (the program does not translate a name the accountant typed).
 pub fn head_position_en(party: &Party) -> &'static str {
     if data::is_entrepreneur(party) {
-        "Individual entrepreneur"
-    } else {
-        "Director"
+        return "Individual entrepreneur";
+    }
+    match data::head_position(party).to_lowercase().as_str() {
+        "директор" => "Director",
+        "генеральний директор" => "General Director",
+        "виконавчий директор" => "Executive Director",
+        _ => "Head of the company",
     }
 }
 
 /// The head of the organization signing for `role` in the language: the position and the name
 /// in Ukrainian («Директор», «Андрій КРАВЕЦЬ»), in English («Director», «Andrii KRAVETS») or both.
 pub fn head_signature(l: PrintLanguage, role_uk: &str, role_en: &str, party: &Party) -> Value {
+    let role = if data::Signature::head(role_uk, party).role.is_empty() {
+        String::new()
+    } else {
+        t(l, role_uk, role_en)
+    };
     data::signature(
-        &t(l, role_uk, role_en),
+        &role,
         &lines(l, data::head_position(party), head_position_en(party)),
         &signatory(l, &party.director_name, &party.director_name_en),
     )

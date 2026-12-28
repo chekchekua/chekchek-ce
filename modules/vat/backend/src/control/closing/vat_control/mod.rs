@@ -2,28 +2,33 @@
 //! (see [`crate::control`]).
 
 mod checks;
+mod issued;
 
-use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, TypedRow};
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::{Gate, RuleScope};
 
-use checks::{control_diagnostics, filed_differs};
+use checks::{
+    control_diagnostics, filed_differs, goods_not_supplied, self_invoices_over_write_off,
+};
 
 use crate::control::queries::ratios::{
     ContractControl, adjustment_expected, compute, credit_at_risk, key_label,
 };
 use crate::invoices::documents::incoming_tax_invoice::{self, RegistrationState, Term, Waiting};
 use crate::invoices::documents::{INCOMING, INCOMING_ADJUSTMENT, TAX_INVOICE};
+use crate::invoices::queries::first_event::ContractKey;
 use crate::invoices::queries::input_credit::schedule;
-use crate::invoices::registers::erpn::penalty::penalty_forecast;
-use crate::invoices::registers::erpn::simulator::{issued_documents, status_line};
-use crate::invoices::registers::erpn::{self, ErpnStatus, Submitted};
+use crate::invoices::registers::erpn::status_lines::issued_documents;
 use crate::model::rates::{money, ua_date};
 use crate::rules::notices::VatNotice;
 use crate::vat_return::queries::declaration::line15::{self, Decrease, InvoiceTerm};
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
+
+/// A contract with the first events of its purchases and the tax invoices registered for them, with
+/// VAT.
+type Balance = (ContractKey, Amount, Amount);
 
 /// Diagnostics of the VAT controls for a period as of `today`.
 pub fn diagnostics(
@@ -32,7 +37,6 @@ pub fn diagnostics(
     period: Period,
     today: NaiveDate,
 ) -> Result<(Vec<Diagnostic>, bool)> {
-    let mut out = Vec::new();
     let controls = compute(ctx, org, period)?;
     let docs = issued_documents(ctx, org, period.first_day(), period.last_day())?;
     let incoming = ctx.document_exists(&DocFilter {
@@ -50,6 +54,7 @@ pub fn diagnostics(
     // A month may have no document of VAT but the payable written off.
     let mut written_off = refund_self_invoice_missing(ctx, org, period)?;
     written_off.extend(write_off_without_liability(ctx, org, period)?);
+    written_off.extend(self_invoices_over_write_off(ctx, org, period, &docs)?);
     let active = controls.iter().any(|c| {
         *c != ContractControl {
             key: c.key,
@@ -63,200 +68,42 @@ pub fn diagnostics(
         || !extra.is_empty()
         || !written_off.is_empty();
     if !active {
-        return Ok((out, false));
+        return Ok((Vec::new(), false));
     }
     // The coverage of the first event by the tax invoices and of its decreases by the adjustments
     // are the registry rules `vat.invoices_cover_first_event` and `vat.adjustments_cover_decreases`
     // (one check, one rule), as is the balance of 643 (`vat.pending_liabilities_match_643`). The
     // step adds their findings.
-    for d in &docs {
-        let what = if d.doc_type == TAX_INVOICE {
-            "Податкова накладна"
-        } else {
-            "Розрахунок коригування"
-        };
-        let rec = erpn::submission(ctx, &d.id)?;
-        if !d.is_posted() {
-            // The rule `vat.registered_is_posted` checks a document that ЄРПН holds and that is
-            // unposted.
-            if !rec.as_ref().is_some_and(|r| r.status.freezes_document()) {
-                out.push(Diagnostic::from(
-                    Notice::new(
-                        VatNotice::InvoiceNotPosted,
-                        format!(
-                            "{what} {} від {}: документ не проведено",
-                            d.number,
-                            ua_date(d.date)
-                        ),
-                    )
-                    .cause("Документ збережено як чернетку")
-                    .link(Link::Document { id: d.id }),
-                ));
-            }
-            continue;
-        }
-        // The IMEI of a phone that its item card expects and the documents do not name: a tax invoice
-        // is judged with its adjustments, an adjustment of an invoice of the month with that invoice.
-        let imei = if d.doc_type == TAX_INVOICE {
-            crate::invoices::documents::unit_codes::imei_warnings_now(ctx, d)?
-        } else if d
-            .header
-            .read(TaxAdjustmentHeader::F.tax_invoice)?
-            .is_some_and(|ti| docs.iter().any(|x| x.id == ti.id()))
-        {
-            Vec::new()
-        } else {
-            crate::invoices::documents::unit_codes::imei_warnings(ctx, d)?
-        };
-        for w in imei {
-            out.push(
-                Diagnostic::from(crate::rules::notices::retold(
-                    &w,
-                    format!(
-                        "{what} {} від {}: {}",
-                        d.number,
-                        ua_date(d.date),
-                        w.message()
-                    ),
-                )?)
-                .link(Link::Document { id: d.id }),
-            );
-        }
-        let line = status_line(ctx, d, today)?;
-        match line.status {
-            ErpnStatus::Registered | ErpnStatus::AwaitingBuyer => {}
-            ErpnStatus::Suspended => out.push(
-                Diagnostic::from(Notice::new(
-                    VatNotice::RegistrationSuspended,
-                    format!(
-                        "Реєстрацію документа {} від {} зупинено",
-                        d.number,
-                        ua_date(d.date)
-                    ),
-                ))
-                // saturate: a line without a reason gives no cause
-                .cause(line.reason.clone().unwrap_or_default())
-                .link(Link::Document { id: d.id }),
-            ),
-            // Квитанція про неприйняття: the document is not registered, the reason is in the
-            // receipt; it is corrected and submitted again within the deadline (ПКУ п. 201.10;
-            // Порядок ведення ЄРПН, ПКМУ від 29.12.2010 № 1246) (unverified: the item).
-            ErpnStatus::Rejected => {
-                let (last_day, max_days) =
-                    crate::invoices::registers::erpn::simulator::final_registration_day(ctx, d)?;
-                let fix = if let Some(max_days) = max_days
-                    && today > last_day
-                {
-                    format!(
-                        "Граничний строк реєстрації ({max_days} днів з дати складання) минув: повторно документ не подати"
-                    )
-                } else if line.days_late > 0 {
-                    "Виправте документ і подайте його на реєстрацію повторно якнайшвидше: штраф зростає зі строком прострочення".to_string()
-                } else {
-                    format!(
-                        "Виправте документ і подайте його на реєстрацію повторно до {}",
-                        ua_date(line.deadline)
-                    )
-                };
-                // A receipt records a fact of its date: if an adjustment was rejected because its
-                // tax invoice was not registered, that stays in the receipt after the invoice is
-                // registered. Say so instead of repeating it as the present state.
-                let rec = erpn::submission(ctx, &d.id)?;
-                let adjusted = d
-                    .header
-                    .read(TaxAdjustmentHeader::F.tax_invoice)?
-                    .map(|r| r.id());
-                let cured = match (d.doc_type == TAX_INVOICE, adjusted) {
-                    (false, Some(ti_id)) => match (erpn::submission(ctx, &ti_id)?, &rec) {
-                        (Some(ti_rec), Some(rec))
-                            if ti_rec.status == Submitted::Registered
-                                && ti_rec
-                                    .registered_at
-                                    .is_some_and(|on| on >= rec.submitted_at) =>
-                        {
-                            let ti = ctx.document(&ti_id)?;
-                            Some(format!(
-                                "Податкову накладну {} від {} відтоді зареєстровано ({}): ця причина вже усунена",
-                                ti.number,
-                                ua_date(ti.date),
-                                // saturate: an invoice not registered yet is dated by its submission
-                                ua_date(ti_rec.registered_at.unwrap_or(rec.submitted_at))
-                            ))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let receipt_of = |reason: &str| match &rec {
-                    Some(r) => format!(
-                        "Квитанція від {}: {}",
-                        ua_date(r.submitted_at),
-                        reason.trim_end_matches('.')
-                    ),
-                    None => reason.to_string(),
-                };
-                let fix = match &cured {
-                    Some(_) if today <= last_day => {
-                        "Подайте розрахунок коригування на реєстрацію повторно (Реєстр ПН, F7)"
-                            .to_string()
-                    }
-                    _ => fix,
-                };
-                let cause = match &line.reason {
-                    Some(reason) if cured.is_some() => format!(
-                        "{}. {}",
-                        receipt_of(reason),
-                        // saturate: nothing cured: no text
-                        cured.clone().unwrap_or_default()
-                    ),
-                    Some(reason) if line.days_late > 0 => format!(
-                        "{reason}. Строк реєстрації минув {} (прострочення {} дн.), {}",
-                        ua_date(line.deadline),
-                        line.days_late,
-                        penalty_forecast(&line)
-                    ),
-                    Some(reason) => reason.clone(),
-                    None => "Реєстр не прийняв документ: причину наведено в квитанції".to_string(),
-                };
-                out.push(Diagnostic::from(
-                    Notice::new(
-                        VatNotice::RegistrationRefused,
-                        format!(
-                            "{what} {} від {} {} до реєстрації в ЄРПН",
-                            d.number,
-                            ua_date(d.date),
-                            if d.doc_type == TAX_INVOICE {
-                                "не прийнята"
-                            } else {
-                                "не прийнятий"
-                            }
-                        ),
-                    )
-                    .cause(format!("{cause}. {fix}"))
-                    .link(Link::Document { id: d.id }),
-                ));
-            }
-            // The rule `vat.registration_in_term` checks a passed deadline.
-            _ if line.days_late > 0 => {}
-            _ => out.push(Diagnostic::from(
-                Notice::new(
-                    VatNotice::RegistrationPending,
-                    format!(
-                        "{what} {} від {} очікує реєстрації в ЄРПН до {}",
-                        d.number,
-                        ua_date(d.date),
-                        ua_date(line.deadline)
-                    ),
-                )
-                .link(Link::Document { id: d.id }),
-            )),
-        }
-    }
+    let mut out = issued::remarks(ctx, &docs, today)?;
+    out.extend(goods_not_supplied(ctx, org, period)?);
+    out.extend(credit_without_invoice(ctx, risk, &waiting)?);
+    out.extend(waiting.iter().filter_map(registration_term));
+    out.extend(adjustments_awaited(ctx, org, period, expected, today)?);
+    out.extend(change_of_rate_awaited(ctx, org, period)?);
+    out.extend(
+        line15::former_rule_in_closing(ctx, org, period)?
+            .into_iter()
+            .map(Diagnostic::from),
+    );
+    out.extend(written_off);
+    out.extend(extra);
+    out.extend(filed_differs(ctx, org, period)?);
+    Ok((out, true))
+}
+
+/// The remarks on the tax credit of the first events of purchases that no registered tax invoice of
+/// the supplier covers.
+fn credit_without_invoice(
+    ctx: &ReadCtx<'_>,
+    risk: Vec<Balance>,
+    waiting: &[Waiting],
+) -> Result<Vec<Diagnostic>> {
+    let mut out = Vec::new();
     for (key, cover, registered) in risk {
         // The part that an invoice in the books already covers has its own remark below, by its
         // term; within the term there is nothing to remark.
         let mut entered = Amount::ZERO;
-        for w in &waiting {
+        for w in waiting {
             if schedule::key_of(&w.doc)? == key {
                 entered += w.gross;
             }
@@ -275,9 +122,19 @@ pub fn diagnostics(
             .cause("Постачальник ще не зареєстрував податкову накладну або її не внесено в облік")),
         );
     }
-    for w in &waiting {
-        out.extend(registration_term(w));
-    }
+    Ok(out)
+}
+
+/// The remarks on the credit registered beyond the first events of purchases: the supplier's
+/// adjustment is expected.
+fn adjustments_awaited(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: Period,
+    expected: Vec<Balance>,
+    today: NaiveDate,
+) -> Result<Vec<Diagnostic>> {
+    let mut out = Vec::new();
     for (key, cover, registered) in expected {
         // Finds the tax invoices whose adjustment can no longer be registered (п. 192.1 абз. 2
         // ПКУ): for them the advice to get the supplier's adjustment cannot be followed.
@@ -305,9 +162,14 @@ pub fn diagnostics(
             .cause(format!("{cause}. {fix}"))),
         );
     }
-    // A receipt at a rate other than that of the tax invoice on the advance: the sums with VAT
-    // agree but the VAT does not (1 000,00 credited, 392,52 of the goods), so going by the VAT, the
-    // supplier's adjustment with code 104 is expected.
+    Ok(out)
+}
+
+/// The remarks on a receipt at a rate other than that of the tax invoice on the advance: the sums with VAT
+/// agree but the VAT does not (1 000,00 credited, 392,52 of the goods), so going by the VAT, the
+/// supplier's adjustment with code 104 is expected.
+fn change_of_rate_awaited(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Vec<Diagnostic>> {
+    let mut out = Vec::new();
     for r in crate::vat_return::queries::declaration::line15::return_credit(ctx, org, period)? {
         let vat = r.nomenclature_vat();
         if !vat.is_positive() {
@@ -326,15 +188,7 @@ pub fn diagnostics(
             ))),
         );
     }
-    out.extend(
-        line15::former_rule_in_closing(ctx, org, period)?
-            .into_iter()
-            .map(Diagnostic::from),
-    );
-    out.extend(written_off);
-    out.extend(extra);
-    out.extend(filed_differs(ctx, org, period)?);
-    Ok((out, true))
+    Ok(out)
 }
 
 /// The remark on an invoice of a supplier that waits for the registration in ЄРПН: none within the
@@ -626,6 +480,8 @@ impl ClosingStep for VatControlStep {
     }
 
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
+        // now: the terms of the registration (п. 201.10 ПКУ) and of the credit (п. 198.6 ПКУ) are
+        // judged on the day of the closing: a remark says what can still be done.
         let (mut diagnostics, active) = diagnostics(cx, org, period, cx.today())?;
         // Runs the controls that are rules of the registry: the coverage of the first event, the
         // registration in term, the special events, the type 14, the payment from the СЕА and the

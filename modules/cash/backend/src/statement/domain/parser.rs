@@ -26,8 +26,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use engine::core_catalogs::BankAccountRef;
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::BankAccountRef;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
 
 /// A party of a payment (payer or payee).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,9 +42,9 @@ pub struct Party {
 }
 
 impl Party {
-    /// The party's account as payment details: a checked IBAN (`kernel::Iban`: ISO 13616, MOD
-    /// 97-10). A blank or wrong IBAN gives `None`: what the bank wrote there is not evidence of who
-    /// the party is (a mistyped digit could name another account).
+    /// The party's account as payment details: a checked IBAN (`module_sdk_ledger::kernel::Iban`:
+    /// ISO 13616, MOD 97-10). A blank or wrong IBAN gives `None`: what the bank wrote there is not
+    /// evidence of who the party is (a mistyped digit could name another account).
     pub fn account(&self) -> Option<BankAccountRef> {
         // saturate: an account in the file that does not parse counts as none
         BankAccountRef::parse(&self.iban, Some(&self.bank)).ok()
@@ -104,6 +105,38 @@ pub struct Statement {
     pub warnings: Vec<FileRemark>,
 }
 
+impl Statement {
+    /// The balances and turnovers of the account `iban` for the whole file: a bank may write a
+    /// section for every day. The opening balance is of the first day and the closing one of the
+    /// last, the turnovers are summed; a section repeated in everything counts once. `None` when the
+    /// file has no section of the account; a turnover that some section does not give is not known
+    /// for the file either.
+    pub fn account(&self, iban: &str) -> Option<AccountSection> {
+        let mut sections: Vec<&AccountSection> = Vec::new();
+        for section in self.sections.iter().filter(|s| s.iban == iban) {
+            if !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        // A stable sort: sections without dates stay in the order of the file.
+        sections.sort_by_key(|s| s.from);
+
+        let (first, last) = (sections.first()?, sections.last()?);
+        let sum = |total: fn(&AccountSection) -> Option<Amount>| -> Option<Amount> {
+            sections.iter().map(|s| total(s)).sum()
+        };
+        Some(AccountSection {
+            iban: iban.to_string(),
+            from: first.from,
+            to: last.to,
+            opening: first.opening,
+            total_in: sum(|s| s.total_in),
+            total_out: sum(|s| s.total_out),
+            closing: last.closing,
+        })
+    }
+}
+
 /// A non-fatal remark of a statement file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileRemark {
@@ -155,14 +188,11 @@ fn parse_date(value: &str, line: usize, key: &str) -> Result<Option<Date>> {
     if v.is_empty() {
         return Ok(None);
     }
-    for fmt in ["%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"] {
-        if let Ok(d) = Date::parse_from_str(v, fmt) {
-            return Ok(Some(d));
-        }
-    }
-    Err(Error::validation(format!(
-        "Рядок {line}: некоректна дата «{v}» у полі «{key}» (очікується ДД.ММ.РРРР)"
-    )))
+    dates::parse_written(v).map(Some).ok_or_else(|| {
+        Error::validation(format!(
+            "Рядок {line}: некоректна дата «{v}» у полі «{key}» (очікується ДД.ММ.РРРР)"
+        ))
+    })
 }
 
 fn parse_amount(value: &str, line: usize, key: &str) -> Result<Option<Amount>> {
@@ -302,10 +332,22 @@ fn finish_section(map: &HashMap<String, String>, start: usize) -> Result<Account
     })
 }
 
+/// Where a line of the file is.
 enum State {
     Header,
+    /// Inside a section of an account that starts at the line.
     Section(usize, HashMap<String, String>),
+    /// Inside a document of the kind that starts at the line.
     Document(usize, String, HashMap<String, String>),
+}
+
+/// The file read so far.
+struct FileReader {
+    statement: Statement,
+    header: HashMap<String, String>,
+    /// The accounts of the header, each once.
+    listed: HashSet<String>,
+    finished: bool,
 }
 
 /// Parses decoded statement text.
@@ -320,20 +362,25 @@ pub fn parse_text(text: &str, encoding: &str) -> Result<Statement> {
             ));
         }
     }
-    let mut st = Statement {
-        encoding: encoding.to_string(),
-        ..Default::default()
+    let mut reader = FileReader {
+        statement: Statement {
+            encoding: encoding.to_string(),
+            ..Default::default()
+        },
+        header: HashMap::new(),
+        listed: HashSet::new(),
+        finished: false,
     };
     let mut state = State::Header;
-    let mut finished = false;
-    let mut header: HashMap<String, String> = HashMap::new();
-    let mut listed: HashSet<String> = HashSet::new();
     for (no, line) in lines {
         if line.is_empty() {
             continue;
         }
-        if finished {
-            st.warnings.push(FileRemark::AfterEnd { line: no });
+        if reader.finished {
+            reader
+                .statement
+                .warnings
+                .push(FileRemark::AfterEnd { line: no });
             break;
         }
         let (key, value) = match line.split_once('=') {
@@ -341,98 +388,133 @@ pub fn parse_text(text: &str, encoding: &str) -> Result<Statement> {
             None => (line, ""),
         };
         state = match state {
-            State::Header => match key {
-                "СекцияРасчСчет" => State::Section(no, HashMap::new()),
-                "СекцияДокумент" => {
-                    State::Document(no, value.to_string(), HashMap::new())
-                }
-                "КонецФайла" => {
-                    finished = true;
-                    State::Header
-                }
-                "РасчСчет" => {
-                    let iban = value.replace(' ', "").to_uppercase();
-                    if !iban.is_empty() && listed.insert(iban.clone()) {
-                        st.accounts.push(iban);
-                    }
-                    State::Header
-                }
-                "КонецДокумента" | "КонецРасчСчет" => {
-                    return Err(Error::validation(format!(
-                        "Рядок {no}: «{key}» без початку секції"
-                    )));
-                }
-                _ => {
-                    header.insert(key.to_string(), value.to_string());
-                    State::Header
-                }
-            },
-            State::Section(start, mut map) => match key {
-                "КонецРасчСчет" => {
-                    st.sections.push(finish_section(&map, start)?);
-                    State::Header
-                }
-                "СекцияДокумент" | "СекцияРасчСчет" | "КонецФайла" =>
-                {
-                    return Err(Error::validation(format!(
-                        "Рядок {start}: секцію рахунку не завершено рядком «КонецРасчСчет»"
-                    )));
-                }
-                _ => {
-                    map.insert(key.to_string(), value.to_string());
-                    State::Section(start, map)
-                }
-            },
-            State::Document(start, kind, mut map) => match key {
-                "КонецДокумента" => {
-                    let index = st.documents.len() + 1;
-                    st.documents
-                        .push(finish_document(&map, kind, start, index)?);
-                    State::Header
-                }
-                "СекцияДокумент" | "СекцияРасчСчет" | "КонецФайла" =>
-                {
-                    return Err(Error::validation(format!(
-                        "Рядок {start}: документ не завершено рядком «КонецДокумента»"
-                    )));
-                }
-                _ => {
-                    // Multi-line purposes repeat the key; keep the parts together.
-                    match map.get_mut(key) {
-                        Some(existing) if key.starts_with("Назначение") => {
-                            existing.push(' ');
-                            existing.push_str(value);
-                        }
-                        _ => {
-                            map.insert(key.to_string(), value.to_string());
-                        }
-                    }
-                    State::Document(start, kind, map)
-                }
-            },
+            State::Header => reader.header_line(no, key, value)?,
+            State::Section(start, map) => reader.section_line(start, map, key, value)?,
+            State::Document(start, kind, map) => {
+                reader.document_line(start, kind, map, key, value)?
+            }
         };
     }
     match state {
-        State::Header => {}
-        State::Section(start, _) => {
-            return Err(Error::validation(format!(
-                "Рядок {start}: секцію рахунку не завершено рядком «КонецРасчСчет»"
-            )));
+        State::Header => reader.finish(),
+        State::Section(start, _) => Err(unfinished_section(start)),
+        State::Document(start, _, _) => Err(unfinished_document(start)),
+    }
+}
+
+fn unfinished_section(start: usize) -> Error {
+    Error::validation(format!(
+        "Рядок {start}: секцію рахунку не завершено рядком «КонецРасчСчет»"
+    ))
+}
+
+fn unfinished_document(start: usize) -> Error {
+    Error::validation(format!(
+        "Рядок {start}: документ не завершено рядком «КонецДокумента»"
+    ))
+}
+
+impl FileReader {
+    /// A line outside the sections.
+    fn header_line(&mut self, no: usize, key: &str, value: &str) -> Result<State> {
+        match key {
+            "СекцияРасчСчет" => return Ok(State::Section(no, HashMap::new())),
+            "СекцияДокумент" => {
+                return Ok(State::Document(no, value.to_string(), HashMap::new()));
+            }
+            "КонецФайла" => self.finished = true,
+            "РасчСчет" => {
+                let iban = value.replace(' ', "").to_uppercase();
+                if !iban.is_empty() && self.listed.insert(iban.clone()) {
+                    self.statement.accounts.push(iban);
+                }
+            }
+            "КонецДокумента" | "КонецРасчСчет" => {
+                return Err(Error::validation(format!(
+                    "Рядок {no}: «{key}» без початку секції"
+                )));
+            }
+            _ => {
+                self.header.insert(key.to_string(), value.to_string());
+            }
         }
-        State::Document(start, _, _) => {
-            return Err(Error::validation(format!(
-                "Рядок {start}: документ не завершено рядком «КонецДокумента»"
-            )));
+        Ok(State::Header)
+    }
+
+    fn section_line(
+        &mut self,
+        start: usize,
+        mut map: HashMap<String, String>,
+        key: &str,
+        value: &str,
+    ) -> Result<State> {
+        match key {
+            "КонецРасчСчет" => {
+                self.statement.sections.push(finish_section(&map, start)?);
+                Ok(State::Header)
+            }
+            "СекцияДокумент" | "СекцияРасчСчет" | "КонецФайла" => {
+                Err(unfinished_section(start))
+            }
+            _ => {
+                map.insert(key.to_string(), value.to_string());
+                Ok(State::Section(start, map))
+            }
         }
     }
-    if !finished {
-        st.warnings.push(FileRemark::Unfinished);
+
+    fn document_line(
+        &mut self,
+        start: usize,
+        kind: String,
+        mut map: HashMap<String, String>,
+        key: &str,
+        value: &str,
+    ) -> Result<State> {
+        match key {
+            "КонецДокумента" => {
+                let index = self.statement.documents.len() + 1;
+                self.statement
+                    .documents
+                    .push(finish_document(&map, kind, start, index)?);
+                Ok(State::Header)
+            }
+            "СекцияДокумент" | "СекцияРасчСчет" | "КонецФайла" => {
+                Err(unfinished_document(start))
+            }
+            _ => {
+                // Multi-line purposes repeat the key; keep the parts together.
+                match map.get_mut(key) {
+                    Some(existing) if key.starts_with("Назначение") => {
+                        existing.push(' ');
+                        existing.push_str(value);
+                    }
+                    _ => {
+                        map.insert(key.to_string(), value.to_string());
+                    }
+                }
+                Ok(State::Document(start, kind, map))
+            }
+        }
     }
-    st.version = get(&header, &["ВерсияФормата"]).to_string();
-    st.sender = get(&header, &["Отправитель"]).to_string();
-    st.from = parse_date(get(&header, &["ДатаНачала"]), 0, "ДатаНачала")?;
-    st.to = parse_date(get(&header, &["ДатаКонца"]), 0, "ДатаКонца")?;
-    Ok(st)
+
+    /// The statement with the details of its header.
+    fn finish(self) -> Result<Statement> {
+        let FileReader {
+            mut statement,
+            header,
+            finished,
+            ..
+        } = self;
+        if !finished {
+            statement.warnings.push(FileRemark::Unfinished);
+        }
+        statement.version = get(&header, &["ВерсияФормата"]).to_string();
+        statement.sender = get(&header, &["Отправитель"]).to_string();
+        statement.from = parse_date(get(&header, &["ДатаНачала"]), 0, "ДатаНачала")?;
+        statement.to = parse_date(get(&header, &["ДатаКонца"]), 0, "ДатаКонца")?;
+        Ok(statement)
+    }
 }
 
 /// Decodes and parses a statement file.
@@ -495,6 +577,71 @@ mod tests {
         assert_eq!(d.purpose, "Оплата за товар згідно рах. №12");
         assert_eq!(d.credited, Some(Date::from_ymd_opt(2026, 3, 5).unwrap()));
         assert!(st.warnings.is_empty());
+    }
+
+    /// The account over the sections of its days, given in any order: 1 000 + 500 − 14 = 1 486.
+    #[test]
+    fn an_account_with_a_section_per_day_has_the_totals_of_the_file() {
+        let date = |day| Date::from_ymd_opt(2026, 4, day);
+        let section = |day, opening, total_in: Option<i64>, total_out, closing| AccountSection {
+            iban: "UA1".into(),
+            from: date(day),
+            to: date(day),
+            opening: Some(Amount::from_int(opening)),
+            total_in: total_in.map(Amount::from_int),
+            total_out: Some(Amount::from_int(total_out)),
+            closing: Some(Amount::from_int(closing)),
+        };
+        let second = section(11, 992, Some(500), 6, 1486);
+        let mut st = Statement {
+            sections: vec![
+                second.clone(),
+                section(10, 1000, Some(0), 8, 992),
+                second,
+                AccountSection {
+                    iban: "UA2".into(),
+                    ..AccountSection::default()
+                },
+            ],
+            ..Statement::default()
+        };
+        let whole = section(10, 1000, Some(500), 14, 1486);
+        assert_eq!(
+            st.account("UA1"),
+            Some(AccountSection {
+                to: date(11),
+                ..whole
+            })
+        );
+        assert_eq!(st.account("UA3"), None);
+
+        // A day without its turnover: that of the file is not known.
+        st.sections[1].total_in = None;
+        let account = st.account("UA1").unwrap();
+        assert_eq!(
+            (account.total_in, account.total_out),
+            (None, Some(Amount::from_int(14)))
+        );
+    }
+
+    #[test]
+    fn a_year_of_two_digits_is_of_this_century() {
+        let short = SAMPLE.replace(".2026", ".26");
+        let st = parse_text(&short, "UTF-8").unwrap();
+        assert_eq!(st.documents, parse_text(SAMPLE, "UTF-8").unwrap().documents);
+        let march = |day| Date::from_ymd_opt(2026, 3, day);
+        assert_eq!(st.documents[0].date, march(5).unwrap());
+        assert_eq!(
+            (st.sections[0].from, st.sections[0].to),
+            (march(1), march(31))
+        );
+
+        let refused = parse_text(
+            &SAMPLE.replace("Дата=05.03.2026", "Дата=05.03.026"),
+            "UTF-8",
+        );
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("некоректна дата «05.03.026»"), "{message}");
     }
 
     #[test]

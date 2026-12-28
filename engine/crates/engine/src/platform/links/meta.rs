@@ -128,63 +128,95 @@ pub(crate) fn resolve(b: &mut AppBuilder) {
                 decls.extend(list.iter().cloned());
             }
         }
-        let mut out: Vec<OutgoingLink> = Vec::new();
-        for d in &decls {
-            let f = field_of(meta, d.table.as_deref(), &d.field);
-            let (types, any) = match &d.to {
-                LinkTo::Type(t) => (vec![(*t).to_string()], false),
-                LinkTo::Capability(cap) => {
-                    let mut t = b.documents_with(cap.clone());
-                    t.sort();
-                    (t, false)
+        let mut out: Vec<OutgoingLink> = decls.iter().map(|d| declared_link(b, meta, d)).collect();
+        add_links_by_hand(meta, &doc_codes, &mut out);
+        outgoing.push((code.clone(), out));
+    }
+    let incoming = incoming_of(&outgoing);
+    for (code, out) in outgoing {
+        if let Some(e) = b.documents.get_mut(&code) {
+            e.meta.links.outgoing = out;
+        }
+    }
+    for (target, link) in incoming {
+        if let Some(e) = b.documents.get_mut(&target)
+            && !e.meta.links.incoming.contains(&link)
+        {
+            e.meta.links.incoming.push(link);
+        }
+    }
+}
+
+/// The link a structure declares: `d` of the document type `meta`.
+fn declared_link(
+    b: &AppBuilder,
+    meta: &crate::meta::DocumentTypeMeta,
+    d: &LinkDecl,
+) -> OutgoingLink {
+    let f = field_of(meta, d.table.as_deref(), &d.field);
+    let (types, any) = match &d.to {
+        LinkTo::Type(t) => (vec![(*t).to_string()], false),
+        LinkTo::Capability(cap) => {
+            let mut t = b.documents_with(cap.clone());
+            t.sort();
+            (t, false)
+        }
+        LinkTo::Any => (Vec::new(), true),
+    };
+    OutgoingLink {
+        table: d.table.clone(),
+        field: d.field.clone(),
+        label: f.filter(|f| !f.hidden).map(|f| f.label.clone()),
+        kind: d.kind,
+        types,
+        any,
+    }
+}
+
+/// Forms built by hand: adds the fields with a kind of link that the structures did not declare.
+fn add_links_by_hand(
+    meta: &crate::meta::DocumentTypeMeta,
+    doc_codes: &std::collections::HashSet<String>,
+    out: &mut Vec<OutgoingLink>,
+) {
+    let mut by_hand = |table: Option<&str>, fields: &[FieldMeta]| {
+        for f in fields {
+            let Some(kind) = f.link else { continue };
+            if out
+                .iter()
+                .any(|o| o.table.as_deref() == table && o.field == f.name)
+            {
+                continue;
+            }
+            let (types, any) = if !f.ref_types.is_empty() {
+                (f.ref_types.clone(), false)
+            } else {
+                match f.ref_type.as_deref() {
+                    Some(t) if doc_codes.contains(t) => (vec![t.to_string()], false),
+                    _ => (Vec::new(), true),
                 }
-                LinkTo::Any => (Vec::new(), true),
             };
             out.push(OutgoingLink {
-                table: d.table.clone(),
-                field: d.field.clone(),
-                label: f.filter(|f| !f.hidden).map(|f| f.label.clone()),
-                kind: d.kind,
+                table: table.map(str::to_string),
+                field: f.name.clone(),
+                label: (!f.hidden).then(|| f.label.clone()),
+                kind,
                 types,
                 any,
             });
         }
-        // Forms built by hand: the fields with a kind of link that the structures did not declare.
-        let mut by_hand = |table: Option<&str>, fields: &[FieldMeta]| {
-            for f in fields {
-                let Some(kind) = f.link else { continue };
-                if out
-                    .iter()
-                    .any(|o| o.table.as_deref() == table && o.field == f.name)
-                {
-                    continue;
-                }
-                let (types, any) = if !f.ref_types.is_empty() {
-                    (f.ref_types.clone(), false)
-                } else {
-                    match f.ref_type.as_deref() {
-                        Some(t) if doc_codes.contains(t) => (vec![t.to_string()], false),
-                        _ => (Vec::new(), true),
-                    }
-                };
-                out.push(OutgoingLink {
-                    table: table.map(str::to_string),
-                    field: f.name.clone(),
-                    label: (!f.hidden).then(|| f.label.clone()),
-                    kind,
-                    types,
-                    any,
-                });
-            }
-        };
-        by_hand(None, &meta.fields);
-        for t in &meta.tables {
-            by_hand(Some(&t.name), &t.fields);
-        }
-        outgoing.push((code.clone(), out));
+    };
+    by_hand(None, &meta.fields);
+    for t in &meta.tables {
+        by_hand(Some(&t.name), &t.fields);
     }
+}
+
+/// The incoming links of the target types, ordered by referring type (by code), so the order does
+/// not depend on the module order (D12).
+fn incoming_of(outgoing: &[(String, Vec<OutgoingLink>)]) -> Vec<(String, IncomingLink)> {
     let mut incoming: Vec<(String, IncomingLink)> = Vec::new();
-    for (code, out) in &outgoing {
+    for (code, out) in outgoing {
         for o in out {
             for t in &o.types {
                 incoming.push((
@@ -200,13 +232,6 @@ pub(crate) fn resolve(b: &mut AppBuilder) {
             }
         }
     }
-    for (code, out) in outgoing {
-        if let Some(e) = b.documents.get_mut(&code) {
-            e.meta.links.outgoing = out;
-        }
-    }
-    // The incoming links are ordered by referring type (by code), so the order does not depend on
-    // the module order (D12).
     incoming.sort_by(|a, b| {
         (&a.0, &a.1.type_code, &a.1.table, &a.1.field).cmp(&(
             &b.0,
@@ -215,13 +240,7 @@ pub(crate) fn resolve(b: &mut AppBuilder) {
             &b.1.field,
         ))
     });
-    for (target, link) in incoming {
-        if let Some(e) = b.documents.get_mut(&target)
-            && !e.meta.links.incoming.contains(&link)
-        {
-            e.meta.links.incoming.push(link);
-        }
-    }
+    incoming
 }
 
 /// D21: a field of a document, of its table part or of an extension that refers to a document

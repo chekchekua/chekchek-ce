@@ -2,22 +2,23 @@
 //! services, materials written off by the norms and returnable waste, and the totals. The form
 //! metadata is generated from them.
 
-use engine::kinds::{Division, Employee, ExpenseItem, Item, Warehouse};
-use engine::links::Executes;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, Link, Ref};
+use module_sdk_ledger::analytics::object::AnalyticObject;
+use module_sdk_ledger::kinds::{Division, Employee, ExpenseItem, Item, Warehouse};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, Link, Ref};
 
 use crate::documents::common::order_choices;
 use crate::documents::production_order::ProductionOrder;
 use crate::model::catalogs::prod_bom::{Bom, BomData};
 use crate::model::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звіт виробництва (випуск продукції)».
     pub ProductionOutput = "production.output"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ProductionOutput => header = ProductionOutputHeader, tables = ProductionOutputTables,
     totals = ProductionOutputTotals
 );
@@ -41,13 +42,13 @@ pub struct ProductionOutputHeader {
     /// The master who hands the products over and the storekeeper who accepts them: employee
     /// records working on the date of the report (Закон № 996-XIV ст. 9 ч. 2: the positions and
     /// names of the persons responsible for the operation).
-    #[field(label = "Майстер (здав)", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Майстер (здав)", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub master: Option<Ref<Employee>>,
-    #[field(label = "Комірник (прийняв)", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Комірник (прийняв)", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub storekeeper: Option<Ref<Employee>>,
     /// The inspector of the quality control who accepts the products: an employee record working on
     /// the report date.
-    #[field(label = "Контролер ВТК", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Контролер ВТК", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub inspector: Option<Ref<Employee>>,
     #[field(
         label = "Виробниче замовлення",
@@ -55,6 +56,25 @@ pub struct ProductionOutputHeader {
         meta = |f| order_choices(f, ProductionOutputHeader::F.division)
     )]
     pub order: Option<Link<Executes, ProductionOrder>>,
+    /// Whose work the document is: the materials written off by the norms go to this object on 23,
+    /// and the rows of works take it (НП(С)БО 16 п. 11, 12).
+    #[field(
+        label = "Об'єкт витрат документа",
+        hint = "Замовлення, договір чи проєкт, для якого працює документ: на нього спишуться матеріали за нормами, його отримають рядки «Роботи, послуги». Береться з виробничого замовлення. Собівартість продукції закриття рахує за видами продукції",
+        facet = "Підстава",
+        derived(crate::documents::derived::ORDER_OBJECT, &["date", "order"])
+    )]
+    pub job_object: Option<Ref<AnalyticObject>>,
+    /// The document the operation is based on, printed in the form. The earlier releases printed the
+    /// comment there.
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ, за яким працювала зміна, наприклад: змінне завдання № 12. Друкується в звіті виробництва; коментар документа туди не потрапляє",
+        facet = "Підстава"
+    )]
+    pub basis: Option<String>,
     #[field(
         label = "Списати матеріали за нормами в цьому документі",
         default_value(json!(false)),
@@ -125,6 +145,14 @@ pub struct ServiceLine {
     pub item: Ref<Item>,
     #[field(label = "Кількість")]
     pub qty: Qty,
+    /// Whose work is handed over: the closing writes off the costs of this object only (НП(С)БО 16
+    /// п. 7, 11).
+    #[field(
+        label = "Об'єкт витрат",
+        hint = "Договір, замовлення чи проєкт, роботу за яким здано: закриття місяця спише на собівартість лише його витрати. Потрібен, коли витрати послуги ведуть за кількома об'єктами; єдиний об'єкт програма підставляє сама",
+        derived(crate::documents::derived::DELIVERED_OBJECT, &["item", "jobObject"])
+    )]
+    pub cost_object: Option<Ref<AnalyticObject>>,
 }
 
 /// A row of «Списано матеріалів за нормами» (the backflush).

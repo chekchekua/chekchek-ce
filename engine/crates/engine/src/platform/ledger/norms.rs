@@ -270,6 +270,7 @@ impl GapWatch {
             w.borrow_mut()
                 .get_mut(self.depth.saturating_sub(1))
                 .map(std::mem::take)
+                // saturate: a watch closed out of turn took its gaps with it
                 .unwrap_or_default()
         })
     }
@@ -581,6 +582,146 @@ pub struct NormVersionRow {
     pub available_actions: Vec<crate::actions::AvailableAction>,
 }
 
+/// The state of a value: from which date calculations take it, and until which.
+fn effect_state(
+    p: &NormVersion,
+    effect: NormEffect,
+    intervals: &[NormInterval],
+    today: NaiveDate,
+) -> crate::BusinessState {
+    use crate::meta::ValueOutcome;
+    let date = kernel::format_date_ua;
+    let state = |code: &str, label: String, outcome, hint: String| crate::BusinessState {
+        code: code.to_string(),
+        label,
+        outcome,
+        hint: Some(hint),
+    };
+    let interval = if intervals.len() > 1 {
+        intervals_text(intervals)
+    } else {
+        match p.valid_to {
+            Some(to) => format!("з {} по {}", date(p.valid_from), date(to)),
+            None => format!("з {}", date(p.valid_from)),
+        }
+    };
+    match effect {
+        NormEffect::Current => state(
+            effect.code(),
+            "Діє зараз".into(),
+            ValueOutcome::Done,
+            format!(
+                "Діє на {} ({interval}): розрахунки операцій цих дат беруть це значення",
+                date(today)
+            ),
+        ),
+        NormEffect::Past => state(
+            effect.code(),
+            // saturate: a value in the past has its end (the list computes `valid_to`)
+            format!("Діяло до {}", p.valid_to.map(date).unwrap_or_default()),
+            ValueOutcome::Neutral,
+            format!("Діяло {interval}: розрахунки операцій цих дат беруть це значення"),
+        ),
+        NormEffect::Future => state(
+            effect.code(),
+            format!("Діятиме з {}", date(p.valid_from)),
+            ValueOutcome::Pending,
+            match p.status {
+                BasisKind::Enacted | BasisKind::Clarification => format!(
+                    "Набуде дії {}: розрахунки операцій з цієї дати візьмуть це значення",
+                    date(p.valid_from)
+                ),
+                BasisKind::Proposed => format!(
+                    "Може діяти з {}, якщо проєкт приймуть: поки значення з проєкту акта, \
+                     розрахунки його не беруть",
+                    date(p.valid_from)
+                ),
+            },
+        ),
+        NormEffect::NotApplied => state(
+            effect.code(),
+            "Не застосовується".into(),
+            ValueOutcome::Attention,
+            format!(
+                "Дата {} настала, але значення — з проєкту акта: розрахунки беруть значення \
+                 нормативного акта. Звірте з прийнятим актом і внесіть значення з підставою \
+                 «Нормативний акт»",
+                date(p.valid_from)
+            ),
+        ),
+        NormEffect::Superseded => state(
+            effect.code(),
+            "Замінено актом".into(),
+            ValueOutcome::Neutral,
+            format!(
+                "З {} внесено значення нормативного акта: розрахунки беруть його, а не проєкт",
+                date(p.valid_from)
+            ),
+        ),
+        NormEffect::Overridden => state(
+            effect.code(),
+            "Перекрита вашою".into(),
+            ValueOutcome::Neutral,
+            format!(
+                "Вбудована версія з {}: на цю дату діє ваша версія, вбудована лишається в \
+                 історії",
+                date(p.valid_from)
+            ),
+        ),
+        NormEffect::Withdrawn => state(
+            effect.code(),
+            "Вилучена".into(),
+            ValueOutcome::Neutral,
+            "Вашу версію вилучено: вона лишається в історії, розрахунки її не беруть".into(),
+        ),
+        NormEffect::Resumes(next) => {
+            let next = date(next);
+            state(
+                effect.code(),
+                format!("Діятиме знову з {next}"),
+                ValueOutcome::Pending,
+                format!(
+                    "Діє {interval}: на {} діє інша версія, після її кінця, з {next}, \
+                     розрахунки знову беруть це значення",
+                    date(today)
+                ),
+            )
+        }
+    }
+}
+
+/// The state of the act a value comes from.
+fn basis_state(status: BasisKind) -> crate::BusinessState {
+    use crate::meta::ValueOutcome;
+    let state = |label: &str, outcome, hint: &str| crate::BusinessState {
+        code: status.code().to_string(),
+        label: label.to_string(),
+        outcome,
+        hint: Some(hint.to_string()),
+    };
+    match status {
+        BasisKind::Enacted => state(
+            "Нормативний акт",
+            ValueOutcome::Neutral,
+            "Значення з прийнятого нормативного акта (закон, постанова КМУ, наказ): \
+             розрахунки беруть його на дати його дії",
+        ),
+        BasisKind::Clarification => state(
+            "Роз'яснення",
+            ValueOutcome::Attention,
+            "Значення з роз'яснення (консультація, календар чи лист Держстату або ДПС) — \
+             допоміжне джерело, не норма: розрахунки беруть його, доки немає значення \
+             нормативного акта",
+        ),
+        BasisKind::Proposed => state(
+            "Проєкт акта",
+            ValueOutcome::Attention,
+            "Значення з проєкту акта, який ще не прийнято: розрахунки його не беруть. Після \
+             прийняття звірте значення з актом і внесіть його з підставою «Нормативний акт»",
+        ),
+    }
+}
+
 impl NormVersionRow {
     /// The row for `p` on `today` among `all` (the values of `pri_core_norm_versions`); `intervals`
     /// are those in which calculations take `p` ([`in_force_intervals`]).
@@ -590,132 +731,13 @@ impl NormVersionRow {
         intervals: Vec<NormInterval>,
         today: NaiveDate,
     ) -> Self {
-        use crate::meta::ValueOutcome;
-        let date = kernel::format_date_ua;
-        let state = |code: &str, label: String, outcome, hint: String| crate::BusinessState {
-            code: code.to_string(),
-            label,
-            outcome,
-            hint: Some(hint),
-        };
-        let effect = NormEffect::of(&p, all, &intervals, today);
-        let interval = if intervals.len() > 1 {
-            intervals_text(&intervals)
-        } else {
-            match p.valid_to {
-                Some(to) => format!("з {} по {}", date(p.valid_from), date(to)),
-                None => format!("з {}", date(p.valid_from)),
-            }
-        };
-        let effect = match effect {
-            NormEffect::Current => state(
-                effect.code(),
-                "Діє зараз".into(),
-                ValueOutcome::Done,
-                format!(
-                    "Діє на {} ({interval}): розрахунки операцій цих дат беруть це значення",
-                    date(today)
-                ),
-            ),
-            NormEffect::Past => state(
-                effect.code(),
-                format!("Діяло до {}", p.valid_to.map(date).unwrap_or_default()),
-                ValueOutcome::Neutral,
-                format!("Діяло {interval}: розрахунки операцій цих дат беруть це значення"),
-            ),
-            NormEffect::Future => state(
-                effect.code(),
-                format!("Діятиме з {}", date(p.valid_from)),
-                ValueOutcome::Pending,
-                match p.status {
-                    BasisKind::Enacted | BasisKind::Clarification => format!(
-                        "Набуде дії {}: розрахунки операцій з цієї дати візьмуть це значення",
-                        date(p.valid_from)
-                    ),
-                    BasisKind::Proposed => format!(
-                        "Може діяти з {}, якщо проєкт приймуть: поки значення з проєкту акта, \
-                         розрахунки його не беруть",
-                        date(p.valid_from)
-                    ),
-                },
-            ),
-            NormEffect::NotApplied => state(
-                effect.code(),
-                "Не застосовується".into(),
-                ValueOutcome::Attention,
-                format!(
-                    "Дата {} настала, але значення — з проєкту акта: розрахунки беруть значення \
-                     нормативного акта. Звірте з прийнятим актом і внесіть значення з підставою \
-                     «Нормативний акт»",
-                    date(p.valid_from)
-                ),
-            ),
-            NormEffect::Superseded => state(
-                effect.code(),
-                "Замінено актом".into(),
-                ValueOutcome::Neutral,
-                format!(
-                    "З {} внесено значення нормативного акта: розрахунки беруть його, а не проєкт",
-                    date(p.valid_from)
-                ),
-            ),
-            NormEffect::Overridden => state(
-                effect.code(),
-                "Перекрита вашою".into(),
-                ValueOutcome::Neutral,
-                format!(
-                    "Вбудована версія з {}: на цю дату діє ваша версія, вбудована лишається в \
-                     історії",
-                    date(p.valid_from)
-                ),
-            ),
-            NormEffect::Withdrawn => state(
-                effect.code(),
-                "Вилучена".into(),
-                ValueOutcome::Neutral,
-                "Вашу версію вилучено: вона лишається в історії, розрахунки її не беруть".into(),
-            ),
-            NormEffect::Resumes(next) => {
-                let next = date(next);
-                state(
-                    effect.code(),
-                    format!("Діятиме знову з {next}"),
-                    ValueOutcome::Pending,
-                    format!(
-                        "Діє {interval}: на {} діє інша версія, після її кінця, з {next}, \
-                         розрахунки знову беруть це значення",
-                        date(today)
-                    ),
-                )
-            }
-        };
-        let basis = match p.status {
-            BasisKind::Enacted => state(
-                p.status.code(),
-                "Нормативний акт".into(),
-                ValueOutcome::Neutral,
-                "Значення з прийнятого нормативного акта (закон, постанова КМУ, наказ): \
-                 розрахунки беруть його на дати його дії"
-                    .into(),
-            ),
-            BasisKind::Clarification => state(
-                p.status.code(),
-                "Роз'яснення".into(),
-                ValueOutcome::Attention,
-                "Значення з роз'яснення (консультація, календар чи лист Держстату або ДПС) — \
-                 допоміжне джерело, не норма: розрахунки беруть його, доки немає значення \
-                 нормативного акта"
-                    .into(),
-            ),
-            BasisKind::Proposed => state(
-                p.status.code(),
-                "Проєкт акта".into(),
-                ValueOutcome::Attention,
-                "Значення з проєкту акта, який ще не прийнято: розрахунки його не беруть. Після \
-                 прийняття звірте значення з актом і внесіть його з підставою «Нормативний акт»"
-                    .into(),
-            ),
-        };
+        let effect = effect_state(
+            &p,
+            NormEffect::of(&p, all, &intervals, today),
+            &intervals,
+            today,
+        );
+        let basis = basis_state(p.status);
         NormVersionRow {
             value: p,
             effect,
@@ -1391,6 +1413,7 @@ pub fn parse_decimal(text: &str) -> Option<Decimal> {
     {
         return None;
     }
+    // saturate: `None` is «not a number», the answer of this parser
     Decimal::from_str_exact(&s).ok()
 }
 
@@ -1405,9 +1428,17 @@ pub fn undeclared_norm_text(code: &str) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct SeriesPoint {
     pub period: Period,
-    pub value: Decimal,
+    // The number of the act; its meaning (a percent, an amount) is the norm's (`Self::value`).
+    value: Decimal,
     pub status: BasisKind,
     pub legal_ref: String,
+}
+
+impl SeriesPoint {
+    /// The value of the month with all its digits.
+    pub fn value(&self) -> kernel::Exact {
+        kernel::Exact::new(self.value)
+    }
 }
 
 crate::receipt! {
@@ -1436,6 +1467,7 @@ fn parse_month(text: &str) -> Option<Period> {
     if y.len() != 4 || m.is_empty() || m.len() > 2 {
         return None;
     }
+    // saturate: `None` is «not a month», the answer of this parser
     Period::new(y.parse().ok()?, m.parse().ok()?).ok()
 }
 

@@ -18,10 +18,10 @@ pub(crate) struct AccountingFigures;
 
 impl RelatedFigures for AccountingFigures {
     fn paid(&self, ctx: &ReadCtx<'_>, doc: &Document) -> Result<Option<Amount>> {
-        if !ctx
-            .app()
-            .document_has(&doc.doc_type, Cap::InvoiceForPayment)
-        {
+        let invoice = [Cap::InvoiceForPayment, Cap::SupplierInvoiceForPayment]
+            .into_iter()
+            .any(|cap| ctx.app().document_has(&doc.doc_type, cap));
+        if !invoice {
             return Ok(None);
         }
         // If there is no provider, the build has no payment documents, so nothing is paid.

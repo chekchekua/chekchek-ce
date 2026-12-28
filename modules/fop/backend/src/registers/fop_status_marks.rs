@@ -2,8 +2,8 @@
 //! «Податковий статус» that makes the calculator `fop.income` recalculate the book from its date
 //! (the income book depends on the status).
 
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
 
 use crate::model::status::StatusReason;
 

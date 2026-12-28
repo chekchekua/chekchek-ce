@@ -122,6 +122,10 @@ pub enum Subject {
     /// The parameter is the id of a row (an agent token, a session); the [`UserLookup`] reads the
     /// user of the row.
     Via(&'static str, UserLookup),
+    /// The parameter is the code of an external service. The own one of a call is that of the
+    /// token of a service, and a service may leave the parameter out. A person and an AI agent own
+    /// no service, so they need the permission.
+    Service(&'static str),
 }
 
 /// A rule of the object stage of a [`Access::Document`] or [`Access::Catalog`].

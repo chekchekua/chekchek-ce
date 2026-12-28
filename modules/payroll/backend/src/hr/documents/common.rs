@@ -6,31 +6,34 @@
 //! [`crate::payroll::interim`]).
 
 use chrono::NaiveDate;
-use engine::analytics::CostAddress;
-use engine::kinds::{Division, Employee as EmployeeKind};
-use engine::people::position::Position;
-use engine::prelude::*;
-use engine::typed::FieldValue as _;
-use engine::typed::{AnyDocRef, DocFields, Ref, TypedRow};
-use kernel::Percent;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Division, Employee as EmployeeKind};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::people::position::Position;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldValue as _;
+use module_sdk_ledger::typed::{AnyDocRef, DocFields, Ref, TypedRow};
 
 use crate::domain::text::fmt_date;
+use crate::hr::Schedules;
 use crate::hr::model::calendar::Calendar;
 use crate::hr::model::catalogs::employee::ContractKind;
 use crate::hr::model::catalogs::employee::{EMPLOYEE, Employee};
 use crate::hr::model::catalogs::work_schedule::WorkSchedule;
 use crate::hr::model::work_rate::WorkRate;
-use crate::hr::queries::employment::{Absences, Timeline};
+use crate::hr::queries::employment::{Absence, Absences, Timeline, absence_of};
 use crate::hr::registers::payroll_hr::HR_REGISTER;
+use crate::hr::rules::notices::HrDocNotice;
 use crate::payroll::Kinds;
 use crate::payroll::employee_average_facts;
 use crate::payroll::history_bound;
-use crate::payroll::{Average, AverageInputs};
+use crate::payroll::{AverageInputs, AverageResult};
 
 /// Employee referenced by the header field `employee`, checked to belong to the document's
 /// organization. `Ok(None)` when the field is empty.
 pub(crate) fn header_employee(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     employee: Option<Ref<EmployeeKind>>,
     errors: &mut Vec<FieldError>,
@@ -92,10 +95,8 @@ pub(crate) fn check_terms(
     errors: &mut Vec<FieldError>,
 ) {
     let f = TermsFields::F;
-    if let Some(s) = terms.salary
-        && !s.is_positive()
-    {
-        errors.push(f.salary.error("Оклад має бути більшим за нуль"));
+    if terms.salary.is_some_and(Amount::is_negative) {
+        errors.push(f.salary.error("Оклад не може бути від'ємним"));
     }
     if let Some(r) = terms.work_rate
         && !r.in_range(max_rate)
@@ -105,6 +106,27 @@ pub(crate) fn check_terms(
             WorkRate::max_text(max_rate)
         )));
     }
+}
+
+/// The warning about an order without a salary (`field` holds zero): the pay is by piece rates (КЗпП
+/// ст. 97), and the order of an employee paid by the time would leave him without it.
+pub(crate) fn zero_salary(field: String, prefix: &str) -> Notice {
+    let text = "оклад 0: зарплату нараховуватимуть лише за нарядами на відрядну роботу. Якщо працівник працює за окладом чи погодинно, вкажіть оклад або ставку";
+    let text = if prefix.is_empty() {
+        text.replacen("оклад", "Оклад", 1)
+    } else {
+        format!("{prefix}: {text}")
+    };
+    Notice::on(HrDocNotice::OrderSalaryZero, FieldError::new(field, text))
+}
+
+/// [`zero_salary`] of the header of a hire or a transfer.
+pub(crate) fn zero_salary_of(header: &Row) -> Result<Option<Notice>> {
+    let f = TermsFields::F.salary;
+    Ok(header
+        .read(f)?
+        .filter(|s| s.is_zero())
+        .map(|_| zero_salary(f.name().to_string(), "")))
 }
 
 /// The event of a record of `payroll.hr` (the enum of the record, [`TermsEvent`]).
@@ -151,19 +173,17 @@ pub fn terms_record(doc: &Document, event: HrEvent, t: &OrderTerms) -> Value {
     let mut v = json!({
         "event": event.code(),
         "salary": t.salary,
-        // saturate: text for the user: a missing value shows as empty text
+        // saturate: an order that names no rate is for the full one, as its print says
         "workRate": t.work_rate.unwrap_or(WorkRate::FULL).text(),
         "position": t.position.map(|r| r.id()),
         "division": t.division.map(|r| r.id()),
         "indexationRaise": t.indexation_raise,
         "number": doc.number,
         "workSchedule": t.work_schedule.map(|r| r.id()),
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
+        // saturate: only a transfer has a kind; the record of another order keeps an empty code
         "kind": t.kind.unwrap_or_default(),
-        // saturate: an optional value that was not entered means none (0 / empty), as the form
-        // shows it
-        "contractKind": t.contract_kind.map(|k| k.code()).unwrap_or_default(),
+        // saturate: a blank code is an empty string of the record, by the format above
+        "contractKind": t.contract_kind.map_or("", |k| k.code()),
         "contractEnd": t.contract_end,
         "probationEnd": t.probation_end,
         "replacesEmployee": t.replaces_employee.map(|r| r.id()),
@@ -219,7 +239,7 @@ pub(crate) struct Preview {
 }
 
 pub(crate) fn preview_inputs<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     f: impl FnOnce(&AverageInputs<'_>) -> Result<R>,
@@ -232,7 +252,7 @@ pub(crate) fn preview_inputs<R>(
 /// trip ordered on 30.01 for February (Порядок № 100, п. 2 абз. 4: the two months before the month
 /// of the event).
 pub(crate) fn preview_inputs_through<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     bound: MomentBound,
@@ -246,7 +266,7 @@ pub(crate) fn preview_inputs_through<R>(
 /// п. 8 абз. 1: «заробітної плати за фактично відпрацьовані протягом двох місяців робочі … дні»
 /// divided by «число відпрацьованих робочих днів».
 pub(crate) fn preview_inputs_scheduled<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     bound: MomentBound,
@@ -260,7 +280,7 @@ pub(crate) fn preview_inputs_scheduled<R>(
 }
 
 fn preview_inputs_with<R>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     bound: MomentBound,
@@ -270,7 +290,8 @@ fn preview_inputs_with<R>(
     let cal = Calendar::load(ctx)?;
     let kinds = Kinds::load(ctx)?;
     let tl = Timeline::load(ctx, &doc.org, emp)?;
-    let absences = Absences::load_of(ctx, &doc.org, &[emp.id], None)?;
+    let absences = crate::payroll::pay_absences(ctx, &doc.org, &[emp.id], None)?;
+
     // The accruals and the initial data of the employee, by bounded reads.
     let facts = employee_average_facts(
         ctx,
@@ -279,11 +300,20 @@ fn preview_inputs_with<R>(
         bound,
         Some(AnyDocRef(doc.id)),
     )?;
+
     // A base month counts as accrued once its monthly payroll is posted within the bound; this is
     // read for the months that the averages ask about (`PayrollMonths`).
     let payroll_months = AverageInputs::payroll_months(ctx, doc.org, bound);
     let annual_bonus = crate::model::policy::PayrollPolicy::for_org(ctx, &doc.org, doc.date)?
         .annual_bonus_avg_method;
+    let norm_hours = |first, last, at| {
+        Schedules::load_of(ctx, &doc.org, &[emp.id])?.norm_hours(
+            &cal,
+            (emp, &tl),
+            (first, last),
+            at,
+        )
+    };
     let inputs = AverageInputs {
         cal: &cal,
         kinds: &kinds,
@@ -292,9 +322,10 @@ fn preview_inputs_with<R>(
         absences: &absences,
         facts: &facts,
         annual_bonus,
-        history_from: engine::closing::accounting_start(ctx, &doc.org)?,
+        history_from: module_sdk_ledger::closing::accounting_start(ctx, &doc.org)?,
         schedule_day,
         payroll_months: Some(&payroll_months),
+        norm_hours: &norm_hours,
     };
     let out = f(&inputs)?;
     payroll_months.finish()?;
@@ -336,7 +367,7 @@ pub(crate) fn average_gap_warning_through(
     );
     if payroll_doc && let Some(stale) = super::average_check::stale(ctx, doc)? {
         out.push(
-            engine::notice::Notice::on(
+            Notice::on(
                 crate::payroll::PayrollNotice::AverageStale,
                 FieldError::new(stale.field(), stale.text()),
             )
@@ -365,23 +396,20 @@ pub(crate) fn event_bound(doc: &Document, from: NaiveDate) -> MomentBound {
 /// The average of Порядок № 100 on `at` for a document that pays by it, read as the document reads
 /// it: for a vacation, through the eve of the vacation ([`event_bound`]); for any other document (a
 /// dismissal, a compensation), through its own moment. The print recomputes the average this way
-/// for a version without its stored trace.
+/// for a version without its stored trace; a preliminary average prints as the document computed it
+/// (the document warns of the gaps).
 pub(crate) fn document_average_100(
     ctx: &dyn PostingReads,
     doc: &Document,
     emp: &Employee,
     at: NaiveDate,
-) -> Result<Average> {
+) -> Result<AverageResult> {
     let bound = if doc.doc_type == crate::hr::queries::employment::doc_types::VACATION {
         event_bound(doc, at)
     } else {
         history_bound(doc)
     };
-    // The print shows what the document computed: a preliminary average when the base has gaps (the
-    // document warns of them).
-    preview_inputs_through(ctx, doc, emp, bound, |i| {
-        i.order_100(ctx, at).map(|r| r.preliminary())
-    })
+    preview_inputs_through(ctx, doc, emp, bound, |i| i.order_100(ctx, at))
 }
 
 /// The warnings of the calculation stamp of `doc` while the stamp holds
@@ -412,7 +440,7 @@ pub(crate) fn stamped_through(
 }
 
 pub(crate) fn load_employee_opt(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<Employee>> {
     let Some(id) = doc.header.read(PersonFields::F.employee)? else {
@@ -441,6 +469,7 @@ pub(crate) fn check_absence(
         ));
         return Ok(());
     }
+
     // A call-up without an end date runs on (ч. 3 ст. 119 КЗпП).
     let end = end.or_else(|| {
         (doc.doc_type == crate::hr::queries::employment::doc_types::MILITARY_CALL_UP)
@@ -471,7 +500,17 @@ pub(crate) fn check_absence(
         ));
     }
     let others = Absences::load_of(ctx, &doc.org, &[emp.id], Some(AnyDocRef(doc.id)))?;
-    for a in others.overlapping(&emp.id, start, end) {
+    // An employee on a lighter work works: such a leave overlaps only another one of its kind.
+    let at_work = absence_of(doc)?.is_some_and(|a| a.is_at_work());
+    let same: Vec<&Absence> = if at_work {
+        others
+            .at_work_of(&emp.id)
+            .filter(|a| a.from <= end && start <= a.to)
+            .collect()
+    } else {
+        others.overlapping(&emp.id, start, end)
+    };
+    for a in same {
         errors.push(FieldError::new(
             f.start_date.name(),
             format!(
@@ -482,6 +521,7 @@ pub(crate) fn check_absence(
             ),
         ));
     }
+
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 // Client-side handling of contract details found by the API integration
-// suite (integration_api/): period fields, document references, subconto
+// suite (edition/client/integration_api/): period fields, document references, subconto
 // kinds, system document types, ЄРПН data of documents.
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/format/formatters.dart';

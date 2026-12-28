@@ -24,8 +24,11 @@ use crate::document::{DocStatus, DocVersionAction, Document, Event, MovementSet}
 use crate::error::{Error, FieldError, Result};
 use crate::gl::GlEntry;
 use crate::meta::DocumentTypeMeta;
+use crate::platform::events::{self, DocState};
 use crate::platform::explain::store::SetWrite;
+use crate::platform::ext::values;
 use crate::platform::ledger::accounts::Chart;
+use crate::platform::ledger::calc::watched as watched_registers;
 use crate::platform::ledger::norm_usage::NormUsage;
 use crate::platform::ledger::registers::Recorder;
 use crate::platform::ledger::source::MovementSource;
@@ -61,6 +64,9 @@ pub(crate) struct Seal<'s> {
     pub entry: &'s str,
     /// The stored document before the change, for the summary of the change.
     pub old: Option<&'s Document>,
+    /// The state of the stored document before the change: what happened to it goes into the event
+    /// log ([`crate::platform::events::Event::of_document`]).
+    pub was: DocState,
     pub details: Value,
     /// Action of `notify.changed` (`saved`, `posted`, `unposted`, `deleted`, …).
     pub notify: &'s str,
@@ -368,7 +374,7 @@ impl WriteCtx<'_> {
     /// seeding) never pay for them.
     pub(crate) fn warnings_of_posting(&self, doc: &Document) -> Result<Vec<FieldError>> {
         // The hooks of the type and of the extensions share one read-only window.
-        let _hold = super::ReadOnlyPhase::begin(self.conn());
+        let hold = super::ReadOnlyPhase::begin(self.conn());
         let app = self.app();
         let ty = app.document_type(&doc.doc_type)?;
         let mut warnings = store::perf::span("post:warnings")
@@ -376,6 +382,13 @@ impl WriteCtx<'_> {
         warnings.extend(
             crate::platform::extension::runtime::document_warnings_of_posting(&self.read(), doc)?,
         );
+        // A rule of the core may try a repost, so the window ends before them.
+        drop(hold);
+        if let Some(rules) = app.slot::<crate::document::PostedNotices>() {
+            for rule in &rules.0 {
+                warnings.extend(rule(&self.read(), doc)?.into_iter().map(FieldError::from));
+            }
+        }
         Ok(warnings)
     }
 
@@ -383,7 +396,18 @@ impl WriteCtx<'_> {
     /// version being saved). Returns `false` if there is nothing to do (unposting a draft, a
     /// deletion mark that is already set), and then the caller seals nothing. On success `doc` has
     /// its new status and deletion mark, and the caller seals it ([`WriteCtx::seal`]).
+    ///
+    /// No stage sees the values of the external services (`platform::ext::values`): they are taken
+    /// out of the document for the time of the transition, so the books cannot depend on them.
     pub(crate) fn transition(&mut self, doc: &mut Document, t: Transition) -> Result<bool> {
+        let values = values::lift(doc);
+        let done = self.transition_stages(doc, t);
+        values.put_back(doc);
+        done
+    }
+
+    /// The stages 1–7 of [`WriteCtx::transition`].
+    fn transition_stages(&mut self, doc: &mut Document, t: Transition) -> Result<bool> {
         let app = self.app();
         use store::perf::span;
         let _perf = span("post:transition");
@@ -636,6 +660,7 @@ impl WriteCtx<'_> {
             .run(|| self.insert_version_from(doc, s.version_action, s.restored_from))?;
         span("seal:explanations").run(|| self.write_explanation_set(doc, s.explain))?;
         span("seal:audit").run(|| self.document_entry(doc, s.entry, s.old, s.details))?;
+        span("seal:events").run(|| self.record_events(events::Event::of_document(s.was, doc)))?;
         self.notify(crate::audit::AuditEntity::Document, doc.id, s.notify);
         Ok(())
     }
@@ -664,7 +689,7 @@ impl WriteCtx<'_> {
         let watched: BTreeSet<&str> = app
             .calculators()
             .iter()
-            .flat_map(|c| crate::platform::ledger::calc::watched(app, c.as_ref()))
+            .flat_map(|c| watched_registers(app, c.as_ref()))
             .collect();
         let watched: Vec<&str> = watched.into_iter().collect();
         for id in ids {
@@ -767,7 +792,7 @@ impl WriteCtx<'_> {
                     &i.register,
                     i.org.as_ref(),
                     i.period,
-                    Some(&recorder.id),
+                    Some(crate::typed::AnyDocRef(recorder.id)),
                     &writer,
                 )?;
                 self.write_info(
@@ -950,8 +975,44 @@ impl WriteCtx<'_> {
                 {
                     continue;
                 }
-                let watches = crate::platform::ledger::calc::watched(app, watcher.as_ref());
+                let watches = watched_registers(app, watcher.as_ref());
                 self.mark_recorder_keys_for(&t.recorder, &watches, &t.writer, watcher.code())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The items in a currency that documents and closing steps moved
+    /// (`Calculator::watches_items`): the keys of the first document that depends on each become
+    /// dirty for the calculator that watches it.
+    fn trigger_item_watchers(&mut self) -> Result<()> {
+        let touches = std::mem::take(&mut self.item_touches);
+        if touches.is_empty() {
+            return Ok(());
+        }
+        // The earliest moment of every item ([`ItemTouch`] is ordered by the item, then the moment).
+        let mut first: Vec<crate::ctx::ItemTouch> = Vec::new();
+        for t in touches {
+            let known = first.last().is_some_and(|f| {
+                (f.org, &f.account, &f.subs, &f.currency)
+                    == (t.org, &t.account, &t.subs, &t.currency)
+            });
+            if !known {
+                first.push(t);
+            }
+        }
+        let app = self.app();
+        for calc in app.calculators() {
+            let accounts = calc.watches_items();
+            for t in &first {
+                if !accounts.iter().any(|p| t.account.starts_with(p)) {
+                    continue;
+                }
+                let Some(recorder) = calc.item_recorder(&self.read(), t)? else {
+                    continue;
+                };
+                let watches = watched_registers(app, calc.as_ref());
+                self.mark_recorder_keys_for(&recorder, &watches, "primary", calc.code())?;
             }
         }
         Ok(())
@@ -964,6 +1025,7 @@ impl WriteCtx<'_> {
     pub(crate) fn run_calculators(&mut self) -> Result<()> {
         let app = self.app();
         for _round in 0..16 {
+            self.trigger_item_watchers()?;
             let dirty = self.take_dirty();
             if dirty.is_empty() {
                 if self.verify_cutoffs()? {
@@ -972,7 +1034,7 @@ impl WriteCtx<'_> {
                 return Ok(());
             }
             for calc in app.calculators() {
-                let watched = crate::platform::ledger::calc::watched(app, calc.as_ref());
+                let watched = watched_registers(app, calc.as_ref());
                 let spans = calc.replays_spans();
                 // Per organization and key: the earliest moment, plus the latest one as long as
                 // every change of the key is a row of a recorder under the cutoff.

@@ -9,7 +9,7 @@ use std::fmt;
 
 /// A kind of table of a file (`sheets[].kind`): the code is that of `sheets[].kind` and the key
 /// of `columns.yaml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, module_sdk_ledger::CodeEnum)]
 pub enum SheetKind {
     #[value(code = "counterparties")]
     Counterparties,
@@ -285,6 +285,9 @@ sheet_fields!(
         SUB_KIND3 = "subKind3",
         DR = "dr",
         CR = "cr",
+        /// One column of amounts instead of two: the side is in [`SIDE`] or follows the account.
+        AMOUNT = "amount",
+        SIDE = "side",
         QTY = "qty",
         CURRENCY = "currency",
         CUR_AMOUNT = "curAmount",

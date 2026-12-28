@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/json.dart';
@@ -128,6 +130,101 @@ void main() {
     // Del removes the current row.
     await goods.deleteRow();
     expect(form.tableTab('goods').text, 'Товари (1)');
+  });
+
+  // The amount of a changed cell arrives from the server; a row key pressed
+  // before the answer moves the cell, and its answer must not get lost.
+  for (final (key, press, row)
+      in <(String, Future<void> Function(TableSectionGridHarness), int)>[
+        ('Ctrl+↑', (goods) => goods.moveRowUp(), 0),
+        ('F9', (goods) => goods.copyRow(), 1),
+        ('Ins', (goods) => goods.insertRow(), 1),
+        (
+          'Del',
+          (goods) async {
+            await goods.select(0, 'Кількість');
+            await goods.deleteRow();
+          },
+          0,
+        ),
+      ]) {
+    testWidgets('$key before the server answers a changed cell: the amount of '
+        'its row arrives', (tester) async {
+      final rpc = _rpc();
+      final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+      final goods = app.documentForm.table('goods');
+      await goods.select(0, 'Кількість');
+      await goods.copyRow();
+      // A pending recalculation keeps a busy bar running.
+      HarnessSettle.framesOnly();
+      final answers = Completer<void>();
+      rpc.on('doc.recalculate', (p) async {
+        await answers.future;
+        return recalcInvoice(asJsonMap(p['doc']));
+      });
+      await goods.select(1, 'Кількість');
+      await goods.typeKeys('5');
+      await goods.enter();
+      await goods.select(1, 'Кількість');
+
+      await press(goods);
+      answers.complete();
+      await goods.settle();
+
+      expect(goods.rowData[row]['qty'], '5.000');
+      // 5 × 600 = 3 000.
+      expect(goods.rowData[row]['amount'], '3000.00');
+      if (key == 'F9') expect(goods.rowData[2]['amount'], '3000.00');
+    });
+  }
+
+  testWidgets('twenty letters of a comment before the server answers a changed '
+      'cell: one more recalculation, and Ctrl+S waits for it alone', (
+    tester,
+  ) async {
+    final rpc = _rpc();
+    final app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+    final form = app.documentForm;
+    final goods = form.table('goods');
+    // A pending recalculation keeps a busy bar running.
+    HarnessSettle.framesOnly();
+    final late = Completer<void>();
+    rpc.on('doc.recalculate', (p) async {
+      final answer = recalcInvoice(asJsonMap(p['doc']));
+      if (!late.isCompleted) await late.future;
+      return answer;
+    });
+    await goods.select(0, 'Кількість');
+    await goods.typeKeys('5');
+    await goods.enter();
+    await form.comment.focus();
+    final sent = rpc.count('doc.recalculate');
+
+    const letters = 'доставка до складу 2';
+    expect(letters, hasLength(20));
+    for (final letter in letters.split('')) {
+      await app.screen.keys.typeAsTheBrowserAtOnce(letter);
+    }
+    expect(form.comment.text, letters);
+    expect(rpc.count('doc.recalculate'), sent);
+
+    await app.screen.keys.save();
+    expect(rpc.count('doc.save'), 0);
+    rpc.clearCalls();
+    late.complete();
+    await app.screen.settle();
+    await app.screen.settle();
+
+    expect(
+      [
+        for (final c in rpc.calls)
+          if (c.method case 'doc.recalculate' || 'doc.save') c.method,
+      ],
+      ['doc.recalculate', 'doc.save'],
+    );
+    expect(asJsonMap(rpc.lastParams('doc.save')['doc'])['comment'], letters);
+    // 5 × 600 = 3 000.
+    expect(goods.rowData[0]['amount'], '3000.00');
   });
 
   testWidgets('Ctrl+Enter posts via doc.save {post: true} and closes the '
@@ -396,6 +493,14 @@ void main() {
     tester,
   ) async {
     final rpc = _rpc()
+      ..onValue('doc.basedOnOption.list', [
+        {
+          'type': 'cash.bank_receipt',
+          'label': 'Надходження на банківський рахунок',
+          'available': true,
+          'reason': null,
+        },
+      ])
       ..onValue('doc.new', {
         'type': 'cash.bank_receipt',
         'org': orgId,
@@ -416,7 +521,7 @@ void main() {
       'type': 'cash.bank_receipt',
       'org': orgId,
       'basedOn': invoiceId,
-      'date': '2026-03-20',
+      'workDate': '2026-03-20',
     });
     // The amount header field holds the amount, with digit grouping while it is
     // not being edited.
@@ -440,11 +545,9 @@ void main() {
     expect(app.documentForm.subtitle, contains('(новий)'));
     expect(rpc.count('doc.new'), 0); // the copy is used as is
 
-    // A copy is unsaved, so Esc asks for confirmation.
+    // Nothing was typed into the copy, so Esc asks nothing.
     await app.documentForm.close();
-    final ask = app.screen.unsavedDialog(prefix: 'doc-leave');
-    expect(ask.title, 'Закрити документ?');
-    await ask.discard();
+    expect(app.screen, hidesText('Закрити документ?'));
     expect(app.location, '/documents/$invoiceId');
   });
 

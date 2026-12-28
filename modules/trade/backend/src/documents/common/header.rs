@@ -4,9 +4,9 @@
 //! documents names no key by a string (`no_string_fields`). Each document declares the same fields
 //! with its own labels and choices in its own structure.
 
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::prelude::*;
-use engine::typed::{DocFields, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Ref};
 
 use super::VatMode;
 
@@ -29,7 +29,7 @@ pub struct TradeHeader {
 /// «`label`»» on its key, with the label the document gives it: «Покупець», «Постачальник»,
 /// «Контрагент».
 pub fn required_counterparty(header: &Row, label: &str) -> Result<Ref<Counterparty>> {
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     let f = TradeHeader::F.counterparty;
     header
         .read(f)?

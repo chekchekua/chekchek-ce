@@ -1,13 +1,16 @@
 //! The seeder `retail.defaults`: the conditional buyer «Неплатник», the contract «Роздрібна
 //! торгівля» of every organization, and expense and income items.
 
-use engine::acc;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData};
-use engine::kinds::{ExpenseItem, Organization};
-use engine::prelude::*;
-use engine::seeding::ensure_catalog_item;
-use engine::typed::{Body, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{
+    ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData, TaxData,
+};
+use module_sdk_ledger::kinds::{ExpenseItem, Organization, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::seeding::ensure_catalog_item;
+use module_sdk_ledger::typed::{Body, Kind};
 
+use crate::model::excise;
 use crate::model::items::{
     ACQUIRING_FEE_ITEM, CASH_ROUNDING_ITEM, NATURAL_LOSS_ITEM, PAYMENT_AGENT_FEE_ITEM,
     RECOVERY_ITEM, SURPLUS_ITEM,
@@ -58,7 +61,11 @@ pub fn predefined() -> impl Iterator<Item = (&'static str, &'static str)> {
     EXPENSE_ITEMS
         .iter()
         .map(|(code, ..)| *code)
-        .chain([PAYMENT_AGENT_FEE_ITEM, CASH_ROUNDING_ITEM])
+        .chain([
+            PAYMENT_AGENT_FEE_ITEM,
+            CASH_ROUNDING_ITEM,
+            excise::LOSS_ITEM,
+        ])
         .map(|code| (ExpenseItem::CODE, code))
         .chain(
             INCOME_ITEMS
@@ -70,12 +77,13 @@ pub fn predefined() -> impl Iterator<Item = (&'static str, &'static str)> {
         // «Неплатник» and the contract «Роздрібна торгівля», which the first retail document
         // creates (`model::nonpayer`), are found by their codes, so their codes must not change.
         .chain([
+            (Tax::CODE, excise::TAX.code()),
             (
-                engine::kinds::Counterparty::CODE,
+                module_sdk_ledger::kinds::Counterparty::CODE,
                 crate::model::nonpayer::NONPAYER,
             ),
             (
-                engine::kinds::Contract::CODE,
+                module_sdk_ledger::kinds::Contract::CODE,
                 crate::model::nonpayer::RETAIL_CONTRACT,
             ),
         ])
@@ -128,6 +136,39 @@ pub fn seed_cash_rounding(ctx: &mut WriteCtx<'_>) -> Result<()> {
         CASH_ROUNDING_ITEM,
         NAME,
         income.into(),
+    )?;
+    Ok(())
+}
+
+/// The seeder `retail.excise`: the tax of the retail excise (641) and the expense item of the
+/// excise on spoiled and missing goods. A seeder of its own, as [`seed_payment_agent_fee`].
+pub fn seed_excise(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    let tax = Body::of(&TaxData {
+        account: acc::TAXES.account(),
+        budget_code: Some(excise::BUDGET_CODE.to_string()),
+        payee_name: None,
+        payee_code: None,
+        payee_iban: None,
+    });
+    ensure_catalog_item(
+        ctx,
+        Tax::CODE,
+        excise::TAX.code(),
+        "Акцизний податок з роздрібного продажу",
+        tax.into(),
+    )?;
+    let losses = Body::new()
+        .set(
+            ExpenseItemData::F.account,
+            acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+        )
+        .set(ExpenseItemData::F.kind, ExpenseKind::Other);
+    ensure_catalog_item(
+        ctx,
+        ExpenseItem::CODE,
+        excise::LOSS_ITEM,
+        "Акцизний податок із зіпсованих і відсутніх товарів",
+        losses.into(),
     )?;
     Ok(())
 }

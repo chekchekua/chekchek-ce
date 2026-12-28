@@ -14,7 +14,7 @@ use engine::{PrintCtx, Result};
 use kernel::{Date, SignatoryName};
 use serde_json::Value;
 
-use crate::data;
+use crate::data::Signature;
 
 /// The role of the chairman under a signature.
 pub const CHAIRMAN: &str = "Голова комісії";
@@ -45,8 +45,8 @@ impl Member {
     }
 
     /// The signature data of the `signatures` block of `lib.typ`.
-    pub fn signature(&self) -> Value {
-        data::signature(
+    pub fn signature(&self) -> Signature {
+        Signature::new(
             if self.chairman { CHAIRMAN } else { MEMBER },
             &self.position,
             &self.signed_name(),
@@ -102,22 +102,25 @@ pub fn members_of(ctx: &PrintCtx<'_>, rows: &[CommissionMember], on: Date) -> Re
 
 /// The commission's signatures: the chairman, then the members, padded with blank lines up to a
 /// chairman and two members, to be signed by hand.
-pub fn signatures(members: &[Member]) -> Vec<Value> {
-    let mut out: Vec<Value> = members.iter().map(Member::signature).collect();
+pub fn places(members: &[Member]) -> Vec<Signature> {
+    let mut out: Vec<Signature> = members.iter().map(Member::signature).collect();
     while out.len() < PLACES {
         let role = if out.is_empty() { CHAIRMAN } else { MEMBER };
-        out.push(data::signature(role, "", &SignatoryName::BLANK));
+        out.push(Signature::new(role, "", &SignatoryName::BLANK));
     }
     out
 }
 
-/// The opening sentence of a commission act: «Комісія у складі: голова комісії — директор Олег
-/// БОНДАРЕНКО; члени комісії: головний бухгалтер Марія ШЕВЧЕНКО, …, призначена наказом
-/// (розпорядженням) № ___ від ___, у присутності матеріально відповідальної особи Ольга МЕЛЬНИК».
-/// The names are the same as in the signatures; blank lines stand for what is unknown (with an
-/// empty `order`, the order is filled in by hand). The materially responsible person comes from the
-/// employee record.
-pub fn opening(members: &[Member], mvo: Option<&Signatory>, order: &str) -> String {
+/// [`places`] as JSON.
+pub fn signatures(members: &[Member]) -> Vec<Value> {
+    places(members).iter().map(Signature::to_json).collect()
+}
+
+/// The commission and the order that appointed it: «Комісія у складі: голова комісії — директор
+/// Олег БОНДАРЕНКО; члени комісії: головний бухгалтер Марія ШЕВЧЕНКО, …, призначена наказом
+/// (розпорядженням) № ___ від ___». The names are the same as in the signatures; blank lines stand
+/// for what is unknown (with an empty `order`, the order is filled in by hand).
+pub fn convened(members: &[Member], order: &str) -> String {
     let chairman = members
         .first()
         .map(Member::text)
@@ -128,24 +131,64 @@ pub fn opening(members: &[Member], mvo: Option<&Signatory>, order: &str) -> Stri
     } else {
         others.join(", ")
     };
-    let responsible = match mvo.map(Signatory::signature).filter(|n| !n.is_empty()) {
-        Some(name) => name.to_string(),
-        None => BLANK.to_string(),
-    };
     let order = if order.trim().is_empty() {
         "наказом (розпорядженням) № ______ від «____» ____________ 20____ р."
     } else {
         order
     };
     format!(
-        "Комісія у складі: голова комісії — {chairman}; члени комісії: {others}, призначена {order}, \
-         у присутності матеріально відповідальної особи {responsible}"
+        "Комісія у складі: голова комісії — {chairman}; члени комісії: {others}, призначена {order}"
     )
+}
+
+/// The opening sentence of a commission act on what a person answers for: [`convened`], «у
+/// присутності матеріально відповідальної особи (Ольга МЕЛЬНИК)». The materially responsible person
+/// comes from the employee record.
+pub fn opening(members: &[Member], mvo: Option<&Signatory>, order: &str) -> String {
+    let responsible = match mvo.map(Signatory::signature).filter(|n| !n.is_empty()) {
+        // in brackets the name keeps the nominative case, which the program cannot decline
+        Some(name) => format!("({name})"),
+        None => BLANK.to_string(),
+    };
+    format!(
+        "{}, у присутності матеріально відповідальної особи {responsible}",
+        convened(members, order)
+    )
+}
+
+/// The number of an order as it was typed, without spaces at the ends; `None` for a blank one.
+fn numbered(number: Option<&str>) -> Option<&str> {
+    number.map(str::trim).filter(|n| !n.is_empty())
+}
+
+/// The order that appointed the commission, for [`opening`]: «наказом № 15-І від 20.12.2026», or
+/// without the date «наказом № 15-І». Empty without a number: the act leaves the place for it.
+pub fn order(number: Option<&str>, date: Option<Date>) -> String {
+    match (numbered(number), date) {
+        (Some(number), Some(date)) => {
+            format!("наказом № {number} від {}", crate::format::date(date))
+        }
+        (Some(number), None) => format!("наказом № {number}"),
+        (None, _) => String::new(),
+    }
+}
+
+/// The same order as the basis of a count: «наказ № 15-І від 20.12.2026», or a line for writing it
+/// in by hand.
+pub fn order_basis(number: Option<&str>, date: Option<Date>) -> String {
+    match (numbered(number), date) {
+        (Some(number), Some(date)) => {
+            format!("наказ № {number} від {}", crate::format::date(date))
+        }
+        (Some(number), None) => format!("наказ № {number}"),
+        (None, _) => "наказ (розпорядження) № ______ від «____» ____________ 20____ р.".to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data;
     use pretty_assertions::assert_eq;
 
     fn m(position: &str, name: &str, chairman: bool) -> Member {
@@ -167,6 +210,19 @@ mod tests {
             signatures(&[m("Директор", "Бондаренко Олег Іванович", true), no_name])[1],
             data::signature(MEMBER, "Головний бухгалтер", &SignatoryName::BLANK)
         );
+    }
+
+    #[test]
+    fn an_order_without_a_number_leaves_the_place_for_it() {
+        let date = Date::from_ymd_opt(2026, 12, 20);
+        assert_eq!(order(Some(" 15-І "), date), "наказом № 15-І від 20.12.2026");
+        assert_eq!(order(Some("15-І"), None), "наказом № 15-І");
+        assert_eq!(order(Some(" "), date), "");
+        assert_eq!(
+            order_basis(Some("15-І"), date),
+            "наказ № 15-І від 20.12.2026"
+        );
+        assert!(order_basis(None, date).contains("№ ______"));
     }
 
     #[test]
@@ -204,7 +260,7 @@ mod tests {
             format!(
                 "Комісія у складі: голова комісії — директор Олег БОНДАРЕНКО; члени комісії: \
                  головний бухгалтер {BLANK}, призначена наказом № 5 від 01.03.2026, у присутності \
-                 матеріально відповідальної особи Ольга МЕЛЬНИК"
+                 матеріально відповідальної особи (Ольга МЕЛЬНИК)"
             )
         );
     }

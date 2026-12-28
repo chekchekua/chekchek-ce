@@ -2,7 +2,9 @@
 //! that «потребує перезакриття» (`crate::accounting::closing::trial`): its closing is dry-run in
 //! the call's transaction on the database itself and rolled back, and the rows are compared. If the
 //! rows are the same, the month is current again (`KEPT`, `more: true`: the next stale month); if
-//! they differ, it stays to be closed again, with the named causes (`DIFFERS`). The run gives way
+//! they differ, it stays as it was closed, with the named causes (`DIFFERS`): left as it is if only
+//! an update of the program changed it (`program`, `more: true`), to be closed again if the
+//! accountant did. The run gives way
 //! to a writer waiting for the database (`platform::trial`): 1009 `GAVE_WAY` with nothing written,
 //! so call again when the database is free.
 
@@ -26,12 +28,12 @@ crate::input! {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[schemars(rename = "ClosingTrialDid")]
 pub enum TrialDid {
-    /// No closed month to try (none is stale, or the first stale one was already tried at its
+    /// No closed month to try (none is stale, or those that are were already tried at their
     /// current state).
     Nothing,
     /// The month closing came out the same: the month is current again.
     Kept,
-    /// The month closing differs: the month needs a re-closing (`causes`).
+    /// The month closing differs (`causes`).
     Differs,
 }
 
@@ -44,12 +46,11 @@ pub struct TrialStep {
     pub did: TrialDid,
     /// The month tried.
     pub period: Option<Period>,
-    /// Why the month needs a re-closing (`DIFFERS`): what changed, by whom and when.
+    /// Why the month closing differs (`DIFFERS`): what changed, by whom and when.
     pub causes: Vec<RecloseCause>,
-    /// Only the program changed the month (the versions of its steps): the program closes it
-    /// again itself (`closing.afterUpdate.step`).
+    /// Only an update of the program changed the month: it stays as it was closed.
     pub program: bool,
-    /// Call the method again: another month may be tried (`KEPT`).
+    /// Call the method again: another month may be tried.
     pub more: bool,
 }
 
@@ -128,11 +129,13 @@ impl Command for ClosingTrialStep {
     }
 
     fn execute(&self, input: TrialInput, ctx: &mut WriteCtx<'_>) -> Result<TrialDone> {
-        let (did, period) = match step(ctx, &input.org)? {
-            Outcome::Nothing => (TrialDid::Nothing, None),
-            Outcome::Kept(p) => (TrialDid::Kept, Some(p)),
+        let (did, period, more) = match step(ctx, &input.org)? {
+            Outcome::Nothing => (TrialDid::Nothing, None, false),
+            Outcome::Kept(p) => (TrialDid::Kept, Some(p), true),
             // The causes are kept in the row of the month (`trial::step`).
-            Outcome::Differs { period, .. } => (TrialDid::Differs, Some(period)),
+            Outcome::Differs {
+                period, program, ..
+            } => (TrialDid::Differs, Some(period), program),
         };
         let serde_json::Value::String(code) = serde_json::to_value(did)? else {
             return Err(Error::internal("код TrialDid — не рядок"));
@@ -141,7 +144,7 @@ impl Command for ClosingTrialStep {
             org: *input.org,
             did: crate::usecase::Code::new(code)?,
             period,
-            more: did == TrialDid::Kept,
+            more,
         })
     }
 }

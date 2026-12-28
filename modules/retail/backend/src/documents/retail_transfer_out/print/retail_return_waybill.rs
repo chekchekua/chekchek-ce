@@ -1,9 +1,12 @@
 //! «Накладна на внутрішнє переміщення (повернення з магазину)» `retail.return_waybill` of
 //! `retail.transfer_out`.
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_TRANSFER_OUT;
 use crate::documents::retail_transfer_out::out_lines;
@@ -13,9 +16,9 @@ use crate::model::policy::RetailPolicy;
 use crate::print::common::{
     DOC_TEMPLATE, Form, document, info, item_text, section, source, store_mvo, store_of, store_text,
 };
-use engine::core_catalogs::WarehouseData;
-use engine::kinds::Warehouse;
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::core_catalogs::WarehouseData;
+use module_sdk_ledger::kinds::Warehouse;
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 /// Code of «Накладна на внутрішнє переміщення (повернення з магазину)».
 pub const RETURN_WAYBILL: &str = "retail.return_waybill";
@@ -88,7 +91,7 @@ impl PrintForm for ReturnWaybill {
         let mvo = store_mvo(ctx, &store, doc.date)?;
         let receiver = match &to_store {
             Some(ts) => store_mvo(ctx, ts, doc.date)?,
-            None => engine::people::signatory_of(
+            None => module_sdk_ledger::people::signatory_of(
                 ctx,
                 to.data_draft::<WarehouseData>().strict()?.responsible,
                 doc.date,

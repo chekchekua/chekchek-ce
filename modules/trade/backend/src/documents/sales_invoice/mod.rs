@@ -15,29 +15,30 @@
 //! The checks of an export's customs declaration are in `invariants.rs`, the posting in
 //! `posting.rs`, and the costs a sale wrote off (read by its returns and adjustments) in [`costs`].
 
+mod basis;
 pub mod costs;
 mod invariants;
 pub mod model;
 pub(crate) mod posting;
-mod unit_codes;
+mod resold;
 
 pub mod print {
     pub mod sales_waybill;
     pub mod services_act;
 }
 
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::codes::{CUSTOMER_INVOICE, SALES_INVOICE};
-use super::common::{GOODS, SERVICES, is_export_sale, lines_from, recalc_tables};
+use super::common::{GOODS, SERVICES, is_export_sale, recalc_tables};
 use super::customer_invoice::CustomerInvoice;
-use super::model::{PricesFields, TradeTotals};
+use super::model::TradeTotals;
 use super::sales_adjustment::lines::adjustments_of;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{SalesInvoice, SalesInvoiceHeader, SalesInvoiceTables};
+use module_sdk_ledger::notice::Notice;
 
 /// Header field: number of the customs declaration of an export sale.
 pub const CUSTOMS_NUMBER: &str = SalesInvoiceHeader::F.customs_declaration_number.name();
@@ -49,57 +50,14 @@ pub const EXPORT_SALE: &str = SalesInvoiceHeader::F.export_sale.name();
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     use crate::documents::legal;
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(SalesInvoiceType)
         .legal_paths(legal::DEAL)
         .moves_stock()
         .typed::<SalesInvoice>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         .based_on::<CustomerInvoice>();
-}
-
-/// «Реалізація» на підставі «Рахунку покупцю»: takes the invoice's header (the same fields) and its
-/// rows (item, quantity, price, rate; the amounts are recalculated).
-impl FromBasis<CustomerInvoice> for SalesInvoice {
-    fn from_basis(
-        basis: &DocDraft<CustomerInvoice>,
-        taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
-        doc: &mut Document,
-    ) -> Result<Remainder<()>> {
-        let (h, b) = (SalesInvoiceHeader::F, &basis.header);
-        if let Some(v) = b.counterparty {
-            doc.header.write(h.counterparty, v);
-        }
-        if let Some(v) = b.contract {
-            doc.header.write(h.contract, v);
-        }
-        if let Some(v) = b.warehouse {
-            doc.header.write(h.warehouse, v);
-        }
-        // Copies the invoice's «Ціни» on purpose; from now on they are set by hand.
-        if let Some(v) = b.prices.vat_mode {
-            doc.header.write(PricesFields::F.vat_mode, v);
-            engine::meta::derived::set_manual(
-                &mut doc.header,
-                PricesFields::F.vat_mode.name(),
-                true,
-            );
-        }
-        if let Some(v) = b.due_date {
-            doc.header.write(h.due_date, v);
-        }
-        if let Some(v) = b.bank_account {
-            doc.header.write(h.bank_account, v);
-        }
-        let t = SalesInvoiceTables::F;
-        *doc.rows_mut(t.goods.name()) = lines_from(&basis.tables.goods);
-        *doc.rows_mut(t.services.name()) = lines_from(&basis.tables.services);
-        // For an invoice without a warehouse the derived one applies, as without a base document
-        // (`common::returns::WAREHOUSE_RULE`).
-        Ok(taken.whole())
-    }
 }
 
 /// «Реалізація товарів і послуг» — see the module documentation.
@@ -119,14 +77,14 @@ impl DocumentType for SalesInvoiceType {
             "Реалізації товарів і послуг"
         )
 .total_labels(&crate::documents::model::TradeTotals::LABELS).moves(&["stock", "settlements", "vat_events", "trade.services"])
-        .capability(Cap::Supply(engine::settlements::Side::Customer))
-        .capability(Cap::VatFirstEvent(engine::settlements::Side::Customer))
+        .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Customer))
+        .capability(Cap::VatFirstEvent(module_sdk_ledger::settlements::Side::Customer))
         .capability(Cap::GoodsSale)
         .number_prefix("РН-")
         .printable()
         .based_on(&[CUSTOMER_INVOICE])
         // A sale on the basis of an invoice for payment is the supply of that invoice.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
         // An invoice for payment accrues nothing: the sale is the shipment, and its debt arises on
         // its own date; an invoice issued after the shipment is a normal order of paperwork.
         .base_date(BaseDate::may_precede("an invoice for payment accrues nothing the sale spends: the debt of the sale arises on the date of the shipment, whatever the date of the invoice"))
@@ -141,6 +99,7 @@ impl DocumentType for SalesInvoiceType {
         .header_of::<SalesInvoiceHeader>()
         // Semantic groups; the buyer, the contract and the warehouse are the sale itself. The
         // customs declaration of an export confirms the zero VAT rate.
+        .head(&["date", "counterparty", "contract", "warehouse"])
         .facet("Податки", &["vatMode", CUSTOMS_NUMBER, CUSTOMS_DATE])
         .facet("Розрахунки", &["bankAccount", "currency", "currencyRate", "dueDate"])
         .tables_of::<SalesInvoiceTables>()
@@ -155,24 +114,22 @@ impl DocumentType for SalesInvoiceType {
         super::common::put_uah_vat(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         recalc_tables(ctx, doc, &[GOODS, SERVICES])?;
+        fill_branch(ctx, doc)?;
         let export = is_export_sale(ctx, doc)?;
         doc.header.put(EXPORT_SALE, export);
-        unit_codes::normalize(doc);
-        // Written only when shown, so that documents without such goods stay as they were.
-        if unit_codes::shown(ctx, doc)? {
-            doc.header.put(unit_codes::SHOWN, true);
-        } else {
-            doc.header.unset(SalesInvoiceHeader::F.unit_codes_shown);
-        }
         Ok(())
     }
 
     /// [`Phase::Edit`]: the warnings about an export sale and about the contract terms ([`edit_warnings`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -203,14 +160,16 @@ impl DocumentType for SalesInvoiceType {
         }
     }
 
-    /// Under a blank «Оплатити до», shows the date that follows from the contract.
+    /// Under a blank «Оплатити до», shows the date that follows from the contract; under the revenue
+    /// account of a service row, where it comes from.
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
         out.states(super::common::due_date_state(ctx, doc)?);
+        out.states(super::common::service_revenue_states(ctx, doc)?);
         Ok(())
     }
 
@@ -226,13 +185,14 @@ pub const FREE_SERVICE_WARNING: &str = "послугу буде проведен
 /// customs declaration, goods sold where they lie outside the customs territory, the
 /// terms of the contract.
 fn edit_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     out: &mut DocChecks,
 ) -> Result<()> {
     let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
     let not_object = |r: &Row| -> Result<bool> {
-        Ok(r.read(super::model::LineFields::F.vat_rate)? == Some(engine::vat::VatRate::NotObject))
+        Ok(r.read(super::model::LineFields::F.vat_rate)?
+            == Some(module_sdk_ledger::vat::VatRate::NotObject))
     };
     let mut exported = false;
     for r in doc.rows(GOODS) {
@@ -253,8 +213,8 @@ fn edit_warnings(
     if payer {
         for (i, row) in doc.rows(GOODS).iter().enumerate() {
             if not_object(row)? {
-                out.notice(engine::vat::conditional::goods_abroad_warning(
-                    engine::vat::conditional::GoodsAbroad::Goods,
+                out.notice(module_sdk_ledger::vat::conditional::goods_abroad_warning(
+                    module_sdk_ledger::vat::conditional::GoodsAbroad::Goods,
                     |w| {
                         FieldError::new(
                             format!(
@@ -287,23 +247,25 @@ fn edit_warnings(
             }
         }
     }
-    out.notices(unit_codes::warnings(ctx, doc)?);
+    out.notices(super::common::lease_income_elsewhere(ctx, doc)?);
+    out.notices(super::common::cost_objects_not_posted(ctx, doc)?);
     out.notices(super::common::contract_terms_warnings(ctx, doc)?);
     Ok(())
 }
 
 /// The warnings of the posting of a sale (they read the purchases of its goods) under п. 198.5 ПКУ:
 /// goods without the tax credit yet, and goods bought before the registration as a VAT payer
-/// (`engine::vat::compensated`). A purchase entered after the sale names the sale that must be
-/// reposted (`engine.untaxed_uses_to_repost`), so the sale just posted is never stale.
+/// (`module_sdk_ledger::vat::compensated`). A purchase entered after the sale names the sale that
+/// must be reposted (`engine.untaxed_uses_to_repost`), so the sale just posted is never stale.
 fn posting_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
-    // п. 198.5 ПКУ: the goods sold untaxed (`engine::vat::compensated`)
+    // п. 198.5 ПКУ: the goods sold untaxed (`module_sdk_ledger::vat::compensated`)
     if ctx.is_vat_payer(&doc.org, doc.date)? {
+        out.extend(resold::warnings(ctx, doc)?);
         let mut untaxed: Vec<Id> = Vec::new();
         for r in doc.rows(GOODS) {
             let rate = r.read(super::model::LineFields::F.vat_rate)?;
-            if engine::vat::conditional::Use::of_supply_rate(rate).is_some()
+            if module_sdk_ledger::vat::conditional::Use::of_supply_rate(rate).is_some()
                 && let Some(item) = r.read(crate::documents::model::GoodsRow::F.item)?
             {
                 untaxed.push(item.id());
@@ -312,12 +274,15 @@ fn posting_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice
         // For goods bought with VAT that is not yet in the tax credit, the option
         // `vat.compensatingLiabilityTiming` sets when their liabilities are charged; the accountant
         // is told.
-        if let Some(n) = engine::vat::compensated::pending_credit_warning(ctx, doc, &untaxed)? {
+        if let Some(n) =
+            module_sdk_ledger::vat::compensated::pending_credit_warning(ctx, doc, &untaxed)?
+        {
             out.push(n.at(GOODS));
         }
         // Goods bought with VAT before the registration as a VAT payer charge nothing, against the
         // letter of абз. 1 п. 198.5 ПКУ; the accountant is told.
-        if let Some(n) = engine::vat::compensated::before_registration_warning(ctx, doc, &untaxed)?
+        if let Some(n) =
+            module_sdk_ledger::vat::compensated::before_registration_warning(ctx, doc, &untaxed)?
         {
             out.push(n.at(GOODS));
         }
@@ -339,12 +304,27 @@ fn unpost_refusal(ctx: &dyn PostingReads, doc: &Document) -> Result<()> {
     )))
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): its goods and services.
-impl engine::vat::supply::SupplyLines for SalesInvoice {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): its goods
+/// and services.
+impl module_sdk_ledger::vat::supply::SupplyLines for SalesInvoice {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
+}
+
+/// A new sale with a blank «Філія покупця» takes the branch that is the party of the contract; a
+/// saved one stays as the accountant left it, whatever the contract says later.
+fn fill_branch(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
+    let h = SalesInvoiceHeader::F;
+    if doc.version != 0 || !doc.header.blank_at(h.buyer_branch) {
+        return Ok(());
+    }
+    let contract = doc.header.read(h.contract)?;
+    if let Some(branch) = module_sdk_ledger::core_catalogs::branch_of_deal(ctx, None, contract)? {
+        doc.header.write(h.buyer_branch, branch);
+    }
+    Ok(())
 }

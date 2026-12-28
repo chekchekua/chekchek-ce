@@ -1,6 +1,8 @@
-//! Header fields derived from the date of the document (`engine::meta::derived`): «Дата початку» of
-//! an order or an absence, «Діє з», «Останній робочий день», the «Місяць нарахування» of the
-//! monthly payroll and the period of an act. They follow the date until the accountant sets them.
+//! Header fields derived from the date of the document (`module_sdk_ledger::meta::derived`): «Дата
+//! початку» of an order or an absence, «Діє з», «Останній робочий день», the «Місяць нарахування»
+//! of the monthly payroll, of the payroll of the first half and of the hours by cost object (documents
+//! dated within their month) and the period of an act. They follow the date until the accountant sets
+//! them.
 //!
 //! Otherwise a field keeps the date that the draft of the new document started with (the end of the
 //! working period or today) after the accountant types the date of the order: a mobilization from
@@ -12,8 +14,9 @@
 //! `periodFromSet`, `periodToSet`). The next save drops them, and the platform judges the value:
 //! one that differs from what its date gives counts as typed.
 
-use engine::meta::derived::DeriveScope;
-use engine::prelude::*;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::meta::derived::DeriveScope;
+use module_sdk_ledger::prelude::*;
 
 /// The derive rule for a date equal to the date of the document.
 pub const DOCUMENT_DATE_RULE: &str = "payroll.documentDate";
@@ -31,14 +34,14 @@ fn of_date(s: &DeriveScope<'_>, f: fn(Date) -> Value) -> Result<Option<Value>> {
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.derive_rule(
         DOCUMENT_DATE_RULE,
-        engine::meta::derived::or_gone(|_, s| of_date(s, |d| json!(d))),
+        derived::or_gone(|_, s| of_date(s, |d| json!(d))),
     );
     m.derive_rule(
         MONTH_OF_DATE_RULE,
-        engine::meta::derived::or_gone(|_, s| of_date(s, |d| json!(Period::of(d).to_string()))),
+        derived::or_gone(|_, s| of_date(s, |d| json!(Period::of(d).to_string()))),
     );
     m.derive_rule(
         MONTH_START_RULE,
-        engine::meta::derived::or_gone(|_, s| of_date(s, |d| json!(Period::of(d).first_day()))),
+        derived::or_gone(|_, s| of_date(s, |d| json!(Period::of(d).first_day()))),
     );
 }

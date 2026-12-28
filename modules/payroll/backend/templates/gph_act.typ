@@ -5,7 +5,8 @@
 // codes, the contract, the period, the works with measures, the total in figures and words,
 // the withholdings (довідково: ПДФО, військовий збір, ЄСВ), signatures of both parties.
 // The same form prints the act under a gig contract of a Дія Сіті resident (Закон
-// № 1667-IX): the title, the subtitle and the labels of the parties come from the data.
+// № 1667-IX) and the act of a licence contract (ЦКУ, ст. 1109): the title, the subtitle and the
+// labels of the parties come from the data.
 // Data: mod_payroll::forms::orders::GphActForm. Blocks: /lib.typ, /payroll.typ.
 #import "/lib.typ": *
 #import "/payroll.typ": *
@@ -14,12 +15,20 @@
 
 #doc-title(d.title, number: d.number, date: d.date, subtitle: d.subtitle)
 #parties((d.customerLabel, d.customer), (d.contractorLabel, d.contractor))
-#info(("Договір", d.contract), ("Період виконання робіт", d.period), ("Місце складання", d.place))
+#info(("Договір", d.contract), (if d.licence { "Період" } else { "Період виконання робіт" }, d.period), ("Місце складання", d.place))
 #if d.works != none [
-  #par[Виконавець виконав, а Замовник прийняв такі роботи (послуги):]
+  #if d.licence [
+    #par[Ліцензіар надав, а Ліцензіат прийняв право використання такого твору:]
+  ] else if d.confirmationNote == none [
+    #par[Виконавець виконав, а Замовник прийняв такі роботи (послуги):]
+  ] else [
+    #par[За даними обліку виконаних робіт гіг-спеціаліст виконав такі роботи (надав такі послуги):]
+  ]
   #data-table(d.works)
-  #amount-words(d.words, label: "Загальна вартість виконаних робіт (наданих послуг)")
-  #par[Роботи (послуги) виконано повністю, у строк і належної якості. Сторони претензій одна до одної не мають.]
+  #amount-words(d.words, label: if d.licence { "Винагорода за право використання" } else { "Загальна вартість виконаних робіт (наданих послуг)" })
+  #if not d.licence and d.confirmationNote == none [
+    #par[Роботи (послуги) виконано повністю.]
+  ]
 ]
 // the annual break of a gig specialist paid apart from the fee (Закон № 1667-IX, ч. 4–7 ст. 21)
 #if d.breaks != none [
@@ -30,6 +39,8 @@
 #section("Утримання з винагороди (довідково)")
 #calc-lines(d.withholdings)
 #note(d.withholdingsNote)
+// the resident's report document (ч. 8 ст. 20 Закону № 1667-IX): what replaces the signature
+#if d.confirmationNote != none { note(d.confirmationNote) }
 #keep({
   v(6mm)
   signatures(d.signatures, columns: 2)

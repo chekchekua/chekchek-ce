@@ -4,9 +4,9 @@
 
 Модуль поділено на дві ділянки з однаковою внутрішньою будовою: `src/hr/` — «Кадри» (методи `hr.*`) і `src/payroll/` — «Зарплата» (методи `payroll.*`). Окремий крейт для кадрів неможливий: розрахунок зарплати читає кадрові дані всюди. Ділянки бачать одна одну лише через фасади `src/hr/mod.rs` і `src/payroll/mod.rs` (`pub(crate) use`), а не через шляхи до чужих тек.
 
-- **Залежить від:** `engine`, `kernel`, `print`, `regforms`; від інших модулів — ні.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
 - **Точки розширення:** надає `Staffing`, `WagePayments`, `WorkCalendar`, `PreStartSource` (початкові дані для середнього заробітку); збирає `PersonIncome` (доходи фізичних осіб від інших модулів для 4ДФ) і `RegForms`.
-- **Довідка:** `engine/docs/help/10-hr.md`, `11-payroll.md`, `26-diia-city.md`.
+- **Довідка:** `modules/payroll/docs/help/10-hr.md`, `11-payroll.md`, `26-diia-city.md`.
 
 ## Що реєструє
 
@@ -24,7 +24,7 @@
 | Кроки закриття (порядок) | `diia_city_check` (28), `vacation_reserve` (31), `check` (60) — усі з префіксом `payroll.` |
 | Звіти «Кадри» (17) | `hr.` + `personal_card`, `staffing`, `employees_list`, `personnel_history`, `turnover`, `contract_control`, `work_time_usage`, `vacation_schedule_progress`, `sick_register`, `discipline_journal`, `military_list`, `military_control`, `military_check_journal`, `reservation_check`, `pfu_labour_records`, `pfu_claim`, `pfu_payment_notice` |
 | Звіти «Зарплата» (12) | `payroll.` + `sheet`, `payslip`, `pay_terms`, `tax_report`, `tax_quarterly`, `vacation_balances`, `stat_1pv`, `stat_1pv_quarterly`, `stat_3borg`, `diia_city_limit`, `diia_city_qualified_income`, `diia_city_annual` |
-| Форми ДПС | `J0500111` з додатками Д1, 4ДФ, Д5 (`J0510111`, `J0510411`, `J0510511`); попередня редакція `J0500110`; `F0500111` для ФОП-роботодавця; `J3001005` |
+| Форми ДПС | `J0500111` з додатками Д1, 4ДФ, Д5 (`J0510111`, `J0510411`, `J0510511`); попередня редакція `J0500110`; `F0500111` для ФОП-роботодавця; `J3001005` і `F3001005` |
 | Форми Держстату | `S0301016`, `S0301121` (1-ПВ), `S0220104` (3-борг) |
 | Розділи облікової політики | `payroll`, `hr` |
 | Предикати вибору | `@employedOn`, `@employedIn`, `@employedFrom`, `@notEmployedOn`, `@paidIn`, `@contractActiveOn`, `@mvoOn` |

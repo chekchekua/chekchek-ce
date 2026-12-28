@@ -3,23 +3,28 @@
 //! [`CashExpenseOp`] with the fields of each operation. The operations are those of [`super::OPS`],
 //! in the same order, with the codes and labels of the shared [`Op`].
 
-use engine::cash::HolderKind;
-use engine::kinds::{CashDesk, Contract, Counterparty, Employee};
-use engine::prelude::*;
-use engine::typed::{Account, DocFields, DocOperation, Ref, SubcontoValue};
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{
+    CashDesk, Contract, Counterparty, Employee, SupplierInvoiceForPayment,
+};
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, ByCap, DocFields, DocOperation, Link, Ref, SubcontoValue};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::CASH_EXPENSE;
 use crate::documents::money_common::model::{MoneyTail, MoneyTotals};
-use crate::documents::money_common::{contract_choices, corr_account_choices};
+use crate::documents::money_common::{
+    SUPPLIER_INVOICE_FIELD, contract_choices, corr_account_choices, supplier_invoice_choices,
+};
 use crate::model::ops::Op;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Видатковий касовий ордер».
     pub CashExpense = "cash.expense"
 );
-engine::typed_document!(CashExpense => header = CashExpenseHeader, totals = MoneyTotals);
+module_sdk_ledger::typed_document!(CashExpense => header = CashExpenseHeader, totals = MoneyTotals);
 
 /// The header of «Видатковий касовий ордер».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -52,7 +57,13 @@ pub struct CashExpenseHeader {
 pub struct CashExpenseRequisites {
     #[field(label = "Видати", derived("cash.issuedTo", &["operation", "counterparty"]))]
     pub issued_to: Option<String>,
-    #[field(label = "Підстава", facet = "Підстава")]
+    /// Printed in the order; the earlier releases printed the comment when it was blank.
+    #[field(
+        label = "Підстава",
+        was_comment,
+        hint = "Друкується в ордері; порожня — друкується вид операції. Коментар в ордер не потрапляє",
+        facet = "Підстава"
+    )]
     pub basis: Option<String>,
     #[field(label = "Додаток", facet = "Підстава")]
     pub attachment: Option<String>,
@@ -66,6 +77,7 @@ pub struct CashExpenseRequisites {
     order(
         counterparty,
         contract,
+        supplier_invoice,
         vat_rate,
         advance_vat_rate,
         vat_amount,
@@ -85,7 +97,8 @@ pub enum CashExpenseOp {
         /// (`Op::counterparty_role`); filled from the contract while blank.
         #[field(
             label = "Контрагент",
-            ctor = engine::core_catalogs::counterparty_ref("contract"),
+            ctor = module_sdk_ledger::core_catalogs::counterparty_ref("contract"),
+            meta = |f: FieldMeta| f.fill_from(SUPPLIER_INVOICE_FIELD, "counterparty"),
             party(role = SUPPLIER, settles)
         )]
         counterparty: Ref<Counterparty>,
@@ -93,6 +106,14 @@ pub enum CashExpenseOp {
         /// desk.
         #[field(label = "Договір", meta = |f| contract_choices(f, &CASH_EXPENSE))]
         contract: Ref<Contract>,
+        /// The invoice for payment of the supplier (a document of another module, by its
+        /// capability): the payment settles this invoice, not an older debt of the contract.
+        #[field(
+            label = "Рахунок постачальника",
+            hint = "Рахунок, який оплачується: сума гасить борг за ним або стає авансом за ним, а не погашає старіший борг за договором",
+            meta = supplier_invoice_choices
+        )]
+        supplier_invoice: Option<Link<Pays, ByCap<SupplierInvoiceForPayment>>>,
         #[field(
             label = "Ставка ПДВ",
             derived("cash.paymentVatRate", &["operation", "counterparty", "contract", "corrAccount"]),
@@ -173,7 +194,7 @@ pub enum CashExpenseOp {
 }
 
 impl crate::documents::money_common::MoneyOpKind for CashExpenseOpKind {
-    const FIELD: engine::typed::FieldId<Self> = CashExpenseHeader::F.operation.any();
+    const FIELD: module_sdk_ledger::typed::FieldId<Self> = CashExpenseHeader::F.operation.any();
     fn op(self) -> Op {
         CashExpenseOpKind::op(self)
     }

@@ -2,25 +2,27 @@
 //! panel «Потребує уваги» (only what is overdue and what is due within the days set by the one
 //! setting of the panel, «Строки панелі, днів наперед», 7 by default, the same as for the tax
 //! calendar of a ФОП and the local taxes). The calendar itself (the lines, their states and sums)
-//! is `regforms::calendar`. This module shows it on the panel, as «Вивантажено без квитанції»
-//! ([`super::receipts`]) shows the journal of submissions, and keeps the setting for how many
-//! months an unfiled report stays in it ([`OVERDUE_MONTHS`], contributed to
-//! `regforms::calendar::OverdueReports`), because the crate of the regulated reports reads no
-//! setting of the program (`cargo xtask check-deps`, settings-scope).
+//! is `module_sdk_ledger::xml::calendar`. This module shows it on the panel, as «Вивантажено без
+//! квитанції» ([`super::receipts`]) shows the journal of submissions, and keeps the setting for how
+//! many months an unfiled report stays in it ([`OVERDUE_MONTHS`], contributed to
+//! `module_sdk_ledger::xml::calendar::OverdueReports`), because the crate of the regulated reports
+//! reads no setting of the program (`cargo xtask check-deps`, settings-scope).
 
 use chrono::NaiveDate;
-use engine::access::{Perm, ProcAction};
-use engine::norms::NormGroup;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{Deadline, DeadlineMeta, DeadlineSignal, DeadlineSource, ReviewCtx};
-use engine::sections::Section;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use engine::{ModuleBuilder, Result};
-use kernel::Months;
-use regforms::calendar::{
-    LineKind, LineState, OverdueReports, SCREEN, deadline_of, horizon, lines,
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::kernel::Months;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{
+    Deadline, DeadlineMeta, DeadlineSignal, DeadlineSource, ReviewCtx,
 };
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
+use module_sdk_ledger::xml::calendar::{
+    LineKind, LineState, OverdueReports, SCREEN, applies, deadline_of, horizon, lines,
+};
+use module_sdk_ledger::{ModuleBuilder, Result};
 
 /// The code of the deadline source.
 pub const CODE: &str = "statements.reporting_calendar";
@@ -45,7 +47,7 @@ pub const OVERDUE_MONTHS: Setting<Months> = Setting::months(
 .group(NormGroup::General);
 
 /// Who sees the calendar on the panel: those with access to its screen; each line additionally
-/// requires the right to view its form (`regforms::calendar::deadline_of`).
+/// requires the right to view its form (`module_sdk_ledger::xml::calendar::deadline_of`).
 const SUBJECTS: &[Perm] = &[Perm::processor(SCREEN, ProcAction::View)];
 
 /// The source of the deadlines: the lines of the calendar not filed and not paid, due before the
@@ -67,7 +69,7 @@ impl DeadlineSource for ReportingCalendar {
     ) -> Result<()> {
         let read = ctx.read();
         // The forms and the journal are of `regforms`: a build without it has no calendar.
-        if !regforms::in_app(read.app()) {
+        if !module_sdk_ledger::xml::in_app(read.app()) {
             return Ok(());
         }
         // The screen's window up to the horizon of the panel (`to`, the setting «Строки панелі,
@@ -101,27 +103,25 @@ fn signal() -> DeadlineSignal {
          ст. 9 Закону № 2464-VI). Звіт вважається поданим, коли в журналі подань відмічено \
          квитанцію «прийнято» або коли ви позначили його поданим у календарі звітності",
         CODE,
-        Target::Processor {
-            code: SCREEN.to_string(),
-            period: None,
-        },
+        target::processor(SCREEN),
     )
     .place(Section::Reporting, 15)
     // Checking whether a tax is paid reads the entries of the period (`led_core_gl_entries` row by
     // row, ≈ 1,3 млн кроків VM на demo_trade), so this is not a light signal for every refresh
     // (`read_budget`).
     .heavy()
-    // A ФОП sees its taxes and reports in «Податки й звіти ФОП» (`fop.calendar`).
-    .visible(engine::Visibility::legal_entity())
+    // A ФОП sees its own taxes and reports in «Податки й звіти ФОП» (`fop.calendar`), and here those
+    // of an employer and of a VAT payer.
+    .visible(applies())
     // The screen of the calendar and the forms are of `regforms`: without it no group.
-    .with_point::<regforms::RegForms>()
+    .with_point::<module_sdk_ledger::xml::RegForms>()
 }
 
 /// The calendar setting declarations.
 const SETTING_DEFS: &[SettingDef] = &[OVERDUE_MONTHS.def()];
 
 /// The months of [`OVERDUE_MONTHS`] for the calendar of `regforms` (its screen and this panel).
-fn overdue_months(ctx: &engine::ReadCtx<'_>) -> Result<u32> {
+fn overdue_months(ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<u32> {
     Ok(OVERDUE_MONTHS.get(ctx)?.get())
 }
 

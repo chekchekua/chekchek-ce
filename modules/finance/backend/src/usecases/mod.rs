@@ -11,7 +11,7 @@ pub use interest_calculate::{InterestCalcInput, InterestCalculate};
 pub use lease_calculate::{LeaseCalculate, LeaseMeasureInput};
 pub use schedule_calculate::{ScheduleBuildInput, ScheduleCalculate};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(ScheduleCalculate)
@@ -26,7 +26,8 @@ mod tests {
     //! order, the codes of the enumerations are those of the module, the schema names are
     //! prefixed with the module.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::kernel;
+    use module_sdk_ledger::prelude::*;
     use rust_decimal_macros::dec;
     use schemars::generate::SchemaSettings;
 
@@ -110,6 +111,8 @@ mod tests {
                 principal: a("500"),
                 interest: a("10"),
                 total: a("510"),
+                withheld_taxes: Amount::ZERO,
+                to_pay: a("510"),
             }),
             schedule: Some(ScheduleRef {
                 doc_id: None,

@@ -166,28 +166,6 @@ pub enum StatusReason {
     VatPeriodChange,
 }
 
-impl StatusReason {
-    /// A change of the system, the group or the rate, a forced transition or the termination:
-    /// the declaration of the single tax of the year is quarterly.
-    pub fn is_a_change(self) -> bool {
-        match self {
-            StatusReason::SystemChange
-            | StatusReason::GroupChange
-            | StatusReason::RateChange
-            | StatusReason::ForcedTransition
-            | StatusReason::Termination => true,
-            StatusReason::Initial
-            | StatusReason::Registration
-            | StatusReason::VatRegistration
-            | StatusReason::VatCancellation
-            | StatusReason::LargeTaxpayer
-            | StatusReason::ExemptionChange
-            | StatusReason::KvedChange
-            | StatusReason::VatPeriodChange => false,
-        }
-    }
-}
-
 /// The header of «Податковий статус»: the status from the document date.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct TaxStatusHeader {
@@ -199,9 +177,18 @@ pub struct TaxStatusHeader {
         facet = "Податки"
     )]
     pub system: System,
-    #[field(label = "Група", facet = "Податки")]
+    #[field(
+        label = "Група",
+        facet = "Податки",
+        visible_when(Condition::field_in(Self::F.system, &[System::Single.code()]))
+    )]
     pub group: Option<Group>,
-    #[field(label = "Ставка групи 3", facet = "Податки")]
+    #[field(
+        label = "Ставка групи 3",
+        hint = "З 2016 року: неплатник ПДВ — 5 % доходу, платник ПДВ — 3 % доходу (пп. 1, 2 п. 293.3 ПКУ)",
+        facet = "Податки",
+        visible_when(Condition::field_in(Self::F.group, &[Group::G3.code()]))
+    )]
     pub rate: Option<ThirdGroupRate>,
     /// `explicit`: the register keeps `false` as the document has it.
     #[field(

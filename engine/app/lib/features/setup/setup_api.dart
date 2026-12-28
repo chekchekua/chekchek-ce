@@ -174,6 +174,16 @@ class SetupBalance {
   bool get balanced => Decimal.tryParse(difference)?.isZero ?? true;
 }
 
+/// The income, the expenses and the result of the months of the year before the
+/// start (`preStart` of `org.create`).
+class SetupTurnovers {
+  const SetupTurnovers(this.income, this.expenses, this.result);
+
+  final String income;
+  final String expenses;
+  final String result;
+}
+
 /// Result of `org.create` and of `setup.preview` (the same structure: the
 /// preview is what the creation posts).
 class SetupResult {
@@ -184,6 +194,7 @@ class SetupResult {
     this.created = const [],
     this.balance,
     this.balanceClosedTo,
+    this.preStart,
     this.postings = const [],
     this.derived = const [],
   });
@@ -219,6 +230,14 @@ class SetupResult {
         _ => null,
       },
       balanceClosedTo: r.optString('balanceClosedTo'),
+      preStart: switch (r['preStart']) {
+        final Map<Object?, Object?> t => SetupTurnovers(
+          '${t['income'] ?? '0'}',
+          '${t['expenses'] ?? '0'}',
+          '${t['result'] ?? '0'}',
+        ),
+        _ => null,
+      },
     );
   }
 
@@ -236,6 +255,10 @@ class SetupResult {
   /// 00 check does not apply. `null` if a difference stays on 00 (the server's
   /// rule).
   final String? balanceClosedTo;
+
+  /// The totals of «Обороти до початку обліку», as the server counts them;
+  /// `null` without turnovers.
+  final SetupTurnovers? preStart;
 
   /// The entries of the created documents, as posted.
   final List<SetupPosting> postings;

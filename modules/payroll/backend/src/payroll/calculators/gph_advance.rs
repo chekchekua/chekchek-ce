@@ -16,8 +16,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::policy::PayrollPolicy;
 use crate::payroll::documents::gph_act::advance::{Taken, allocate_in_books};
@@ -32,10 +32,10 @@ pub const CODE: &str = "payroll.gph_advance";
 /// The accounts of the entries of the offset: the taxes (64 / 65 of their cards) and the
 /// settlements of the fee (663, or 685 by the policy).
 const WRITES_ACCOUNTS: &[&str] = &[
-    engine::core_catalogs::TAX_GROUP,
-    engine::core_catalogs::INSURANCE_GROUP,
-    engine::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
-    engine::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::core_catalogs::TAX_GROUP,
+    module_sdk_ledger::core_catalogs::INSURANCE_GROUP,
+    module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
 ];
 
 /// See the module documentation.
@@ -48,9 +48,12 @@ impl Calculator for AdvanceOffset {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
-            info: &["accounting_policy"],
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &[
+                "accounting_policy",
+                module_sdk_ledger::rule_start::RULE_START,
+            ],
             cards: &["employee"],
             posted_cards: &["payroll.gph_contract", "tax"],
             tables: &[],
@@ -87,7 +90,7 @@ impl Calculator for AdvanceOffset {
     ) -> Result<()> {
         let mut employees: BTreeSet<Id> = BTreeSet::new();
         for k in keys {
-            if let Some(e) = engine::stored_id(k.dim(0), "вимір «Працівник» регістра")?
+            if let Some(e) = module_sdk_ledger::stored_id(k.dim(0), "вимір «Працівник» регістра")?
             {
                 employees.insert(e);
             }
@@ -124,7 +127,7 @@ impl Calculator for AdvanceOffset {
 fn rebuild(
     tx: &mut DerivedTx<'_, '_>,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     acts: Vec<Document>,
 ) -> Result<()> {
     let allocation = allocate_in_books(&tx.read(), org, employee, None)?;
@@ -167,9 +170,15 @@ fn offsets(tx: &DerivedTx<'_, '_>, act: &Document, taken: &Taken) -> Result<Move
         // saturate: text for the user: a missing value shows as empty text
         .unwrap_or_default();
     let payments: Vec<String> = taken
-        .from
-        .iter()
-        .map(|(p, _, _)| format!("{} від {}", p.number, kernel::format_date_ua(p.date)))
+        .payments()
+        .into_iter()
+        .map(|p| {
+            format!(
+                "{} від {}",
+                p.number,
+                module_sdk_ledger::kernel::format_date_ua(p.date)
+            )
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -185,7 +194,7 @@ fn offsets(tx: &DerivedTx<'_, '_>, act: &Document, taken: &Taken) -> Result<Move
             continue;
         }
         // The settlement account comes from the card of the tax.
-        let settlement = engine::core_catalogs::require_tax_settlement(&read, code)?;
+        let settlement = module_sdk_ledger::core_catalogs::require_tax_settlement(&read, code)?;
         push(
             &mut set,
             &chart,

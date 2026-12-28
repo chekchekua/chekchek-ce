@@ -82,6 +82,19 @@ LivrFieldLabel _metaLabel(FieldMeta f, [String? row]) => LivrFieldLabel(
   blankText: f.blankText,
 );
 
+/// The label of a place in [table]: [path] after the name of the table (a row
+/// and its field, a row, the table itself).
+LivrFieldLabel _tableLabel(TableMeta table, List<PathSeg> path) {
+  if (path.firstOrNull case final IndexSeg at) {
+    final row = '${table.label}, рядок ${at.index + 1}';
+    if (path.length < 2) return LivrFieldLabel(label: 'Рядок', row: row);
+    final name = _segName(path[1]);
+    final f = table.fields.where((f) => f.name == name).firstOrNull;
+    return f == null ? const LivrFieldLabel() : _metaLabel(f, row);
+  }
+  return LivrFieldLabel(label: table.label);
+}
+
 LivrFieldLabel _documentLabel(DocumentTypeMeta meta, List<PathSeg> path) {
   final first = _segName(path.firstOrNull);
   if (first == 'header' && path.length > 1) {
@@ -91,18 +104,9 @@ LivrFieldLabel _documentLabel(DocumentTypeMeta meta, List<PathSeg> path) {
   }
   if (first == 'tables' && path.length > 1) {
     final table = meta.table(_segName(path[1]) ?? '');
-    if (table == null) return const LivrFieldLabel();
-    if (path.length > 2 && path[2] is IndexSeg) {
-      final index = (path[2] as IndexSeg).index;
-      final row = '${table.label}, рядок ${index + 1}';
-      if (path.length > 3) {
-        final name = _segName(path[3]);
-        final f = table.fields.where((f) => f.name == name).firstOrNull;
-        return f == null ? const LivrFieldLabel() : _metaLabel(f, row);
-      }
-      return LivrFieldLabel(label: 'Рядок', row: row);
-    }
-    return LivrFieldLabel(label: table.label);
+    return table == null
+        ? const LivrFieldLabel()
+        : _tableLabel(table, path.sublist(2));
   }
   if (path.length == 1 && first != null) {
     return LivrFieldLabel(label: _envelopeLabels[first]);
@@ -205,8 +209,10 @@ const _itemLabels = {
 
 LivrFieldLabel _catalogLabel(CatalogTypeMeta meta, List<PathSeg> path) {
   final first = _segName(path.firstOrNull);
-  if (first == 'data' && path.length == 2) {
+  if (first == 'data' && path.length > 1) {
     final name = _segName(path[1]);
+    final table = meta.tables.where((t) => t.name == name).firstOrNull;
+    if (table != null) return _tableLabel(table, path.sublist(2));
     final f = meta.fields.where((f) => f.name == name).firstOrNull;
     return f == null ? const LivrFieldLabel() : _metaLabel(f);
   }

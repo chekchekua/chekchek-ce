@@ -21,7 +21,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::app::AppBuilder;
 use crate::meta::capabilities::Capability;
-use crate::meta::{FieldKind, FieldMeta, OwnerMeta, RefKind, RelatedKind, RelatedMeta, TableMeta};
+use crate::meta::{
+    CatalogTypeMeta, FieldKind, FieldMeta, OwnerMeta, RefKind, RelatedKind, RelatedMeta, TableMeta,
+};
 
 /// Organization: every org-scoped type references it, so it is never a «this object» link.
 const ORGANIZATION: &str = "organization";
@@ -133,6 +135,13 @@ pub(crate) fn resolve(app: &mut AppBuilder, errors: &mut Vec<String>) {
             errors.push(format!(
                 "document `{code}`: facet of unknown header field `{f}`"
             ));
+        }
+        for f in &e.meta.head {
+            if f != "date" && !e.meta.fields.iter().any(|x| &x.name == f) {
+                errors.push(format!(
+                    "document `{code}`: the head names `{f}`, which is not a header field"
+                ));
+            }
         }
         errors.extend(crate::platform::meta::base_side::meta_errors(&e.meta));
         errors.extend(crate::platform::meta::base_side::decision_errors(
@@ -438,6 +447,116 @@ fn tables_links(what: &str, header: &[FieldMeta], tables: &[TableMeta], errors: 
 }
 
 fn check(app: &AppBuilder, errors: &mut Vec<String>) {
+    for (code, e) in &app.catalogs {
+        let who = format!("catalog `{code}`");
+        let m = &e.meta;
+        search_errors(&who, m, errors);
+        if let Some(p) = &m.presentation {
+            presentation_errors(&who, m, p, errors);
+        }
+        if let Some(o) = &m.owner {
+            owner_errors(app, &who, m, o, errors);
+        }
+        for r in &m.related {
+            related_errors(app, &who, code, false, r, errors);
+        }
+        tables_links(&who, &m.fields, &m.tables, errors);
+    }
+    for (code, e) in &app.documents {
+        let who = format!("document `{code}`");
+        for r in &e.meta.related {
+            related_errors(app, &who, code, true, r, errors);
+        }
+        tables_links(&who, &e.meta.fields, &e.meta.tables, errors);
+    }
+}
+
+fn search_errors(who: &str, m: &CatalogTypeMeta, errors: &mut Vec<String>) {
+    for s in &m.search_by {
+        let ok = s == "code"
+            || s == "name"
+            || m.fields.iter().any(|f| {
+                f.name == *s
+                    && matches!(
+                        f.kind,
+                        // A composite value (an address) is searched by its presentation.
+                        FieldKind::String | FieldKind::Text | FieldKind::Ref | FieldKind::Composite
+                    )
+            });
+        if !ok {
+            errors.push(format!(
+                "{who}: searchBy `{s}` is not `code`, `name`, a text field, a composite or a reference"
+            ));
+        }
+    }
+}
+
+fn presentation_errors(
+    who: &str,
+    m: &CatalogTypeMeta,
+    presentation: &str,
+    errors: &mut Vec<String>,
+) {
+    let names: HashSet<&str> = m
+        .fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(["code", "name"])
+        .collect();
+    match placeholders(presentation) {
+        Ok(list) => {
+            if list.is_empty() {
+                errors.push(format!(
+                    "{who}: presentation `{presentation}` names no field"
+                ));
+            }
+            for n in list {
+                if !names.contains(n.as_str()) {
+                    errors.push(format!("{who}: presentation names unknown field `{n}`"));
+                }
+            }
+        }
+        Err(e) => errors.push(format!("{who}: presentation: {e}")),
+    }
+}
+
+fn owner_errors(
+    app: &AppBuilder,
+    who: &str,
+    m: &CatalogTypeMeta,
+    o: &OwnerMeta,
+    errors: &mut Vec<String>,
+) {
+    if o.types.is_empty() {
+        errors.push(format!("{who}: owner without types"));
+    }
+    for t in &o.types {
+        if !app.catalogs.contains_key(t) {
+            errors.push(format!("{who}: owner type `{t}` is not registered"));
+        }
+    }
+    match m.fields.iter().find(|f| f.name == o.field) {
+        Some(f)
+            if f.kind == FieldKind::Ref
+                && f.ref_kind != Some(RefKind::Document)
+                && f.ref_type.as_ref().is_some_and(|t| o.types.contains(t)) => {}
+        Some(_) => errors.push(format!(
+            "{who}: owner field `{}` does not reference the owner types",
+            o.field
+        )),
+        None => errors.push(format!("{who}: owner field `{}` is unknown", o.field)),
+    }
+}
+
+/// The related object `r` of the type `me` exists and refers to it.
+fn related_errors(
+    app: &AppBuilder,
+    who: &str,
+    me: &str,
+    is_doc: bool,
+    r: &RelatedMeta,
+    errors: &mut Vec<String>,
+) {
     let catalog_field = |ty: &str, field: &str| {
         app.catalogs
             .get(ty)
@@ -448,144 +567,63 @@ fn check(app: &AppBuilder, errors: &mut Vec<String>) {
             .get(ty)
             .and_then(|e| e.meta.fields.iter().find(|f| f.name == field))
     };
-    let check_related = |who: &str,
-                         me: &str,
-                         is_doc: bool,
-                         r: &RelatedMeta,
-                         errors: &mut Vec<String>| {
-        if r.label.trim().is_empty() {
-            errors.push(format!("{who}: related object without a label"));
-        }
-        // saturate: a relation without a type or field is checked by the build (an empty name otherwise)
-        let ty = r.type_code.as_deref().unwrap_or("");
-        // saturate: a relation without a type or field is checked by the build (an empty name otherwise)
-        let field = r.field.as_deref().unwrap_or("");
-        match r.kind {
-            RelatedKind::Catalog => match catalog_field(ty, field) {
-                Some(f) if references(f, me, is_doc) => {}
-                Some(_) => errors.push(format!(
-                    "{who}: related catalog `{ty}`: field `{field}` does not reference `{me}`"
-                )),
-                None => errors.push(format!(
-                    "{who}: related catalog `{ty}` has no field `{field}`"
-                )),
-            },
-            RelatedKind::Document => match header_field(ty, field) {
-                Some(f) if references(f, me, is_doc) => {}
-                Some(_) => errors.push(format!(
-                    "{who}: related document `{ty}`: header field `{field}` does not reference `{me}`"
-                )),
-                None => errors.push(format!(
-                    "{who}: related document `{ty}` has no header field `{field}`"
-                )),
-            },
-            RelatedKind::Register => {
-                // saturate: a relation without a code is checked by the build (an empty one otherwise)
-                let code = r.code.as_deref().unwrap_or("");
-                if !is_doc {
-                    errors.push(format!(
-                        "{who}: related register `{code}` of a catalog (only documents move registers)"
-                    ));
-                } else if !app.registers.contains_key(code) {
-                    errors.push(format!("{who}: related register `{code}` is not registered"));
-                }
-            }
-            RelatedKind::Report => {
-                // saturate: a relation without a code is checked by the build (an empty one otherwise)
-                let code = r.code.as_deref().unwrap_or("");
-                // saturate: a relation without a param is checked by the build (an empty one otherwise)
-                let param = r.param.as_deref().unwrap_or("");
-                match app.reports.get(code) {
-                    None => errors.push(format!("{who}: related report `{code}` is not registered")),
-                    Some(e) => match e.meta.params.iter().find(|p| p.name == param) {
-                        Some(p) if references(p, me, is_doc) => {}
-                        Some(_) => errors.push(format!(
-                            "{who}: related report `{code}`: parameter `{param}` does not reference `{me}`"
-                        )),
-                        None => errors.push(format!(
-                            "{who}: related report `{code}` has no parameter `{param}`"
-                        )),
-                    },
-                }
-            }
-        }
-    };
-    for (code, e) in &app.catalogs {
-        let who = format!("catalog `{code}`");
-        let m = &e.meta;
-        let names: HashSet<&str> = m
-            .fields
-            .iter()
-            .map(|f| f.name.as_str())
-            .chain(["code", "name"])
-            .collect();
-        for s in &m.search_by {
-            let ok = s == "code"
-                || s == "name"
-                || m.fields.iter().any(|f| {
-                    f.name == *s
-                        && matches!(
-                            f.kind,
-                            // A composite value (an address) is searched by its presentation.
-                            FieldKind::String
-                                | FieldKind::Text
-                                | FieldKind::Ref
-                                | FieldKind::Composite
-                        )
-                });
-            if !ok {
+    if r.label.trim().is_empty() {
+        errors.push(format!("{who}: related object without a label"));
+    }
+    // saturate: a relation without a type or field is checked by the build (an empty name otherwise)
+    let ty = r.type_code.as_deref().unwrap_or("");
+    // saturate: a relation without a type or field is checked by the build (an empty name otherwise)
+    let field = r.field.as_deref().unwrap_or("");
+    match r.kind {
+        RelatedKind::Catalog => match catalog_field(ty, field) {
+            Some(f) if references(f, me, is_doc) => {}
+            Some(_) => errors.push(format!(
+                "{who}: related catalog `{ty}`: field `{field}` does not reference `{me}`"
+            )),
+            None => errors.push(format!(
+                "{who}: related catalog `{ty}` has no field `{field}`"
+            )),
+        },
+        RelatedKind::Document => match header_field(ty, field) {
+            Some(f) if references(f, me, is_doc) => {}
+            Some(_) => errors.push(format!(
+                "{who}: related document `{ty}`: header field `{field}` does not reference `{me}`"
+            )),
+            None => errors.push(format!(
+                "{who}: related document `{ty}` has no header field `{field}`"
+            )),
+        },
+        RelatedKind::Register => {
+            // saturate: a relation without a code is checked by the build (an empty one otherwise)
+            let code = r.code.as_deref().unwrap_or("");
+            if !is_doc {
                 errors.push(format!(
-                    "{who}: searchBy `{s}` is not `code`, `name`, a text field, a composite or a reference"
+                    "{who}: related register `{code}` of a catalog (only documents move registers)"
+                ));
+            } else if !app.registers.contains_key(code) {
+                errors.push(format!(
+                    "{who}: related register `{code}` is not registered"
                 ));
             }
         }
-        if let Some(p) = &m.presentation {
-            match placeholders(p) {
-                Ok(list) => {
-                    if list.is_empty() {
-                        errors.push(format!("{who}: presentation `{p}` names no field"));
-                    }
-                    for n in list {
-                        if !names.contains(n.as_str()) {
-                            errors.push(format!("{who}: presentation names unknown field `{n}`"));
-                        }
-                    }
-                }
-                Err(e) => errors.push(format!("{who}: presentation: {e}")),
+        RelatedKind::Report => {
+            // saturate: a relation without a code is checked by the build (an empty one otherwise)
+            let code = r.code.as_deref().unwrap_or("");
+            // saturate: a relation without a param is checked by the build (an empty one otherwise)
+            let param = r.param.as_deref().unwrap_or("");
+            match app.reports.get(code) {
+                None => errors.push(format!("{who}: related report `{code}` is not registered")),
+                Some(e) => match e.meta.params.iter().find(|p| p.name == param) {
+                    Some(p) if references(p, me, is_doc) => {}
+                    Some(_) => errors.push(format!(
+                        "{who}: related report `{code}`: parameter `{param}` does not reference `{me}`"
+                    )),
+                    None => errors.push(format!(
+                        "{who}: related report `{code}` has no parameter `{param}`"
+                    )),
+                },
             }
         }
-        if let Some(o) = &m.owner {
-            if o.types.is_empty() {
-                errors.push(format!("{who}: owner without types"));
-            }
-            for t in &o.types {
-                if !app.catalogs.contains_key(t) {
-                    errors.push(format!("{who}: owner type `{t}` is not registered"));
-                }
-            }
-            match m.fields.iter().find(|f| f.name == o.field) {
-                Some(f)
-                    if f.kind == FieldKind::Ref
-                        && f.ref_kind != Some(RefKind::Document)
-                        && f.ref_type.as_ref().is_some_and(|t| o.types.contains(t)) => {}
-                Some(_) => errors.push(format!(
-                    "{who}: owner field `{}` does not reference the owner types",
-                    o.field
-                )),
-                None => errors.push(format!("{who}: owner field `{}` is unknown", o.field)),
-            }
-        }
-        for r in &m.related {
-            check_related(&who, code, false, r, errors);
-        }
-        tables_links(&who, &m.fields, &m.tables, errors);
-    }
-    for (code, e) in &app.documents {
-        let who = format!("document `{code}`");
-        for r in &e.meta.related {
-            check_related(&who, code, true, r, errors);
-        }
-        tables_links(&who, &e.meta.fields, &e.meta.tables, errors);
     }
 }
 

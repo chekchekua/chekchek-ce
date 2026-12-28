@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../format/shared_start.dart';
+
 /// Text truncated with an ellipsis that shows in full on hover when (and only
 /// when) it does not fit. An explicit [tooltip] is always shown. The semantics
 /// tree says the text once: the tooltip of truncated text, which repeats it, is
@@ -13,6 +15,7 @@ class OverflowText extends StatelessWidget {
     this.textAlign,
     this.tooltip,
     this.wrapStyle,
+    this.sharedStart = 0,
   });
 
   final String text;
@@ -25,6 +28,11 @@ class OverflowText extends StatelessWidget {
   /// one more line in this style before it is cut off (the name of a report in
   /// the header of its page). `null`: it is just cut off.
   final TextStyle? wrapStyle;
+
+  /// How much of the beginning the text shares with its neighbours
+  /// ([sharedStarts]). Text that does not fit loses words of it first, as few
+  /// as make room for the rest: «…«Порцеляна Захід»».
+  final int sharedStart;
 
   @override
   Widget build(BuildContext context) {
@@ -43,10 +51,10 @@ class OverflowText extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, constraints) {
         if (!constraints.hasBoundedWidth) return label;
-        bool overflows(TextStyle? style, int lines) {
+        bool overflows(TextStyle? style, int lines, [String? other]) {
           final painter = TextPainter(
             text: TextSpan(
-              text: text,
+              text: other ?? text,
               style: DefaultTextStyle.of(context).style.merge(style),
             ),
             maxLines: lines,
@@ -69,6 +77,16 @@ class OverflowText extends StatelessWidget {
             style: wrapped,
           );
           if (!overflows(wrapped, maxLines + 1)) return shown;
+        } else if (_tail((t) => !overflows(style, maxLines, t))
+            case final tail?) {
+          shown = Text(
+            tail,
+            maxLines: maxLines,
+            overflow: TextOverflow.ellipsis,
+            textAlign: textAlign,
+            style: style,
+            semanticsLabel: text,
+          );
         } else {
           shown = label;
         }
@@ -78,5 +96,16 @@ class OverflowText extends StatelessWidget {
         return Tooltip(message: text, excludeFromSemantics: true, child: shown);
       },
     );
+  }
+
+  /// The text without the words of [sharedStart] it has no room for; `null` if
+  /// it shares none.
+  String? _tail(bool Function(String text) fits) {
+    String? tail;
+    for (final at in wordStarts(text, sharedStart)) {
+      tail = '…${text.substring(at)}';
+      if (fits(tail)) break;
+    }
+    return tail;
   }
 }

@@ -5,11 +5,11 @@
 //! document that a run saves keeps the notices of its form (`crate::rules::VatNotice`); these are
 //! what the run itself reports.
 
-use engine::caps::Cap;
-use engine::cash::HolderKind;
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the runs of the module `vat` (generation, ЄРПН, import).
     pub enum VatRunNotice {
         // ── «Сформувати ПН» ──────────────────────────────────────────────────────────────────
@@ -55,9 +55,8 @@ engine::notices! {
         SpecialAcquisitionUnknown = "vat.special_acquisition_unknown" => NoticeSpec {
             label: "У зведеній ПН немає реквізитів ПН придбання",
             kind: NoticeKind::Warning,
-            condition: "Зведена ПН за п. 198.5 чи 199.1 ПКУ: у програмі немає вхідної ПН, \
-                        зареєстрованої на підставі надходження об'єкта, тож у графі 2 — опис \
-                        об'єкта",
+            condition: "Зведена ПН за п. 198.5 чи 199.1 ПКУ: у програмі немає вхідної ПН на \
+                        надходження об'єкта чи товару, тож у графі 2 — лише опис",
             norm: NoticeNorm::law("Порядок № 1307", "п. 16"),
             fix: Fix::field(
                 "vat.tax_invoice",
@@ -112,6 +111,32 @@ engine::notices! {
                 "vat.tax_invoice",
                 "goods.total",
                 "Перевірте суму чернетки перед проведенням",
+            ),
+        },
+        /// A payment to a nonresident for services raised the first event of the month and has no
+        /// tax invoice of the recipient (type 14).
+        ReverseChargeNotDrawnUp = "vat.reverse_charge_not_drawn_up" => NoticeSpec {
+            label: "Оплата послуг нерезидента без ПН отримувача (тип 14)",
+            kind: NoticeKind::Warning,
+            condition: "Оплата нерезиденту за послуги з місцем постачання в Україні — перша подія \
+                        місяця, а податкової накладної з типом причини 14 на неї немає",
+            norm: NoticeNorm::law("ПКУ", "п. 187.8, 208.2"),
+            fix: Fix::document(
+                "vat.tax_invoice",
+                "Складіть податкову накладну на підставі цієї оплати",
+            ),
+        },
+        /// The liabilities of п. 198.5, ст. 199 ПКУ charged by a manual operation have no
+        /// consolidated tax invoice.
+        ManualLiabilityWithoutInvoice = "vat.manual_liability_without_invoice" => NoticeSpec {
+            label: "ПЗ за п. 198.5, 199.1 ПКУ з ручної операції без зведеної ПН",
+            kind: NoticeKind::Warning,
+            condition: "Ручна операція місяця нараховує податкові зобов'язання на витрати (Дт 949 \
+                        чи 947 Кт 641), а зведеної ПН типу 08, 09 чи 13 на них немає",
+            norm: NoticeNorm::law("ПКУ", "п. 198.5, 199.1"),
+            fix: Fix::document(
+                "vat.tax_invoice",
+                "Складіть зведену податкову накладну вручну останнім днем місяця",
             ),
         },
         /// A payment dated before a shipment whose tax invoice exists: the program draws up a tax
@@ -181,6 +206,31 @@ engine::notices! {
                 "Спершу складіть ПН на аванс, потім сформуйте ПН ще раз",
             ),
         },
+        /// An increase of the price takes an earlier payment, and the supply has no tax invoice.
+        IncreaseInvoiceMissing = "vat.increase_invoice_missing" => NoticeSpec {
+            label: "Немає ПН на поставку для коригування на збільшення",
+            kind: NoticeKind::Warning,
+            condition: "Збільшення ціни поставки зараховує доплату, одержану раніше за його дату, а \
+                        податкової накладної на поставку немає",
+            norm: NoticeNorm::law("ПКУ", "п. 192.1"),
+            fix: Fix::method(
+                "vat.taxInvoice.generate",
+                "Складіть ПН на поставку («Сформувати ПН» за її місяць), потім сформуйте ПН ще раз",
+            ),
+        },
+        /// An increase of the price takes an earlier payment whose tax invoice is not in the
+        /// program.
+        SurchargeInvoiceMissing = "vat.surcharge_invoice_missing" => NoticeSpec {
+            label: "Немає ПН на доплату для коригування на зменшення",
+            kind: NoticeKind::Warning,
+            condition: "Збільшення ціни поставки зараховує доплату, одержану раніше за його дату, а \
+                        податкової накладної на доплату в програмі немає",
+            norm: NoticeNorm::law("ПКУ", "п. 187.1, 192.1"),
+            fix: Fix::method(
+                "vat.taxInvoice.generate",
+                "Складіть ПН на доплату і сформуйте ПН ще раз; якщо її складено в попередній програмі, складіть розрахунок коригування вручну",
+            ),
+        },
         /// The code 104 adjustment of a tax invoice of the previous program is drawn up without
         /// that invoice's details.
         RateChangePreviousInvoiceUnknown = "vat.rate_change_previous_invoice_unknown" => NoticeSpec {
@@ -204,20 +254,8 @@ engine::notices! {
                         ставки",
             norm: NoticeNorm::law("Порядок № 1307", "п. 21, 23"),
             fix: Fix::document(
-                "vat.tax_adjustment",
-                "Складіть розрахунок коригування до ПН на аванс вручну",
-            ),
-        },
-        /// A tax invoice of the daily totals without the codes of its units, kept as a draft.
-        DailyTotalsWithoutUnitCodes = "vat.daily_totals_without_unit_codes" => NoticeSpec {
-            label: "ПН за щоденними підсумками без VIN-коду чи IMEI — чернетка",
-            kind: NoticeKind::Warning,
-            condition: "У ПН за щоденними підсумками (тип причини 11) є товар, для якого податкова \
-                        накладна містить VIN-код чи IMEI кожної одиниці, а кодів менше, ніж одиниць",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1, п. 201.4"),
-            fix: Fix::document(
                 "vat.tax_invoice",
-                "Впишіть VIN-коди чи IMEI проданих одиниць у рядок Z-звіту або податкової накладної і проведіть її",
+                "Звірте ставку ПДВ платежу і ПН на аванс, виправте помилковий документ і сформуйте ПН ще раз",
             ),
         },
         /// An adjustment to a tax invoice that is still a draft, kept as a draft with it.
@@ -225,25 +263,11 @@ engine::notices! {
             label: "Розрахунок коригування до непроведеної ПН — чернетка",
             kind: NoticeKind::Warning,
             condition: "«Сформувати ПН» з проведенням склала розрахунок коригування до податкової \
-                        накладної, яка лишилася чернеткою (наприклад, без IMEI проданих одиниць)",
+                        накладної, яку ще не проведено",
             norm: NoticeNorm::law("ПКУ", "п. 192.1"),
             fix: Fix::document(
                 "vat.tax_adjustment",
                 "Доповніть і проведіть податкову накладну, потім проведіть розрахунок коригування",
-            ),
-        },
-        /// The adjustment that names the units of an advance the program could not draw up.
-        UnitCodesAdjustmentNotDrawn = "vat.unit_codes_adjustment_not_drawn" => NoticeSpec {
-            label: "VIN-код чи IMEI не дописано до ПН на аванс",
-            kind: NoticeKind::Warning,
-            condition: "Відвантаження товару, для якого податкова накладна містить VIN-код чи IMEI \
-                        кожної одиниці, зараховує аванс, а податкової накладної на аванс чи її \
-                        рядка з цим товаром немає або у відвантаженні не зазначено код кожної \
-                        одиниці",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1, п. 192.1"),
-            fix: Fix::document(
-                "vat.tax_adjustment",
-                "Зазначте коди одиниць у відвантаженні, складіть ПН на аванс або розрахунок коригування до неї вручну",
             ),
         },
         /// The tax invoice on an advance named the goods at a rate other than the shipment's: the
@@ -289,6 +313,19 @@ engine::notices! {
                 "Внесіть реєстрацію податкової накладної, потім перевірте реєстрацію розрахунку коригування",
             ),
         },
+        /// A suspension recorded for a tax invoice that is not given to the buyer. The п. 3 is not
+        /// checked against the text of the Порядок yet.
+        UnmonitoredInvoiceSuspended = "vat.unmonitored_invoice_suspended" => NoticeSpec {
+            label: "Зупинено накладну, яку не видають покупцю",
+            kind: NoticeKind::Warning,
+            condition: "Внесено стан «Реєстрацію зупинено» для податкової накладної з типом причини \
+                        (зведена, на неплатника тощо) або розрахунку коригування до неї",
+            norm: NoticeNorm::law("Порядок № 1165", "п. 3"),
+            fix: Fix::method(
+                "vat.erpn.record",
+                "Звірте стан з квитанцією ДПС і виправте його, якщо внесено помилково",
+            ),
+        },
         /// ΣНакл of the books negative after a registration ЄРПН made.
         SeaLimitNegative = "vat.sea_limit_negative" => NoticeSpec {
             label: "Ліміт реєстрації в програмі від'ємний",
@@ -325,6 +362,22 @@ engine::notices! {
                 "vat.incoming_tax_invoice",
                 "counterparty",
                 "Перевірте контрагента документа",
+            ),
+        },
+        /// The seller is found by its ЄДРПОУ / РНОКПП: its card has no ІПН or another one.
+        ImportSellerOtherIpn = "vat.import_seller_other_ipn" => NoticeSpec {
+            label: "У картці продавця немає ІПН з файлу",
+            kind: NoticeKind::Warning,
+            condition: "Продавця файлу знайдено в довіднику за ЄДРПОУ / РНОКПП, а ІПН у картці не \
+                        заповнено або він інший, ніж у файлі: картку не змінено",
+            norm: NoticeNorm::Program {
+                reason: "ІПН постачальника переходить у податкову звітність з картки контрагента, \
+                         тож виправляє його бухгалтер",
+            },
+            fix: Fix::field(
+                "vat.incoming_tax_invoice",
+                "counterparty",
+                "Відкрийте картку контрагента, звірте ІПН з реєстром платників ПДВ і виправте його",
             ),
         },
         /// A registered document of the seller has the date and the sum of the file and another

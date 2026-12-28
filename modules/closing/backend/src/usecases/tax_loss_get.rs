@@ -1,9 +1,9 @@
 //! `profitTax.taxLoss.get {org, year}`: the negative object of taxation of previous years on
 //! January 1 (п. 140.4.4 ПКУ), computed from the closed December or entered by hand.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use super::OrgYearInput;
 use crate::queries::tax_losses::{TaxLossState, tax_loss_state};
@@ -16,15 +16,19 @@ impl Query for TaxLossGet {
     const ACCESS: Access = Access::processor("closing.month", ProcAction::View);
     const DESCRIPTION: &'static str =
         "Від'ємне значення об'єкта оподаткування минулих років на 1 січня року";
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = OrgYearInput;
     type Output = TaxLossState;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: OrgYearInput, ctx: &engine::ReadCtx<'_>) -> Result<TaxLossState> {
+    fn execute(
+        &self,
+        input: OrgYearInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<TaxLossState> {
         let year = super::check_year(input.year)?;
         super::require_org(ctx, &input.org)?;
         tax_loss_state(ctx, &input.org, year.get())

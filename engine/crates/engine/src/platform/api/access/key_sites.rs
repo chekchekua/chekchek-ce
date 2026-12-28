@@ -542,6 +542,12 @@ fn the_write_contexts_without_the_mark_are_named() {
              its read context, set on the next line",
         ),
         (
+            "platform/events/delivery.rs",
+            1,
+            "the handler of a module for an event, after the commit: nobody's access was checked, \
+             so it calls no method",
+        ),
+        (
             "platform/integrity/guarantees.rs",
             1,
             "the verification of a calculator: no method",

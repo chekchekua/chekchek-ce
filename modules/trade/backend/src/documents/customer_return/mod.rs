@@ -14,9 +14,11 @@ pub mod print {
     pub mod return_waybill;
 }
 
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
 
 use super::codes::{CUSTOMER_RETURN, SALES_INVOICE};
 use super::common::{
@@ -25,18 +27,19 @@ use super::common::{
 };
 use super::model::TradeTotals;
 use super::sales_invoice::SalesInvoice;
+use crate::rules::TradeNotice;
 pub use model::{CustomerReturn, CustomerReturnHeader, CustomerReturnTables};
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     use crate::documents::legal;
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(CustomerReturnType)
         .legal_paths(legal::DEAL)
         .legal_path(legal::FX_DIFFERENCE)
         .moves_stock()
         .typed::<CustomerReturn>()
-        .supply_lines(&[engine::vat::supply::SellerCap::Sells])
+        .supply_lines(&[module_sdk_ledger::vat::supply::SellerCap::Sells])
         .invariants()
         .based_on::<SalesInvoice>()
         .basis_field::<SalesInvoice, _>(
@@ -55,7 +58,7 @@ impl FromBasis<SalesInvoice> for CustomerReturn {
     fn from_basis(
         basis: &DocDraft<SalesInvoice>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let h = &basis.header;
@@ -72,6 +75,27 @@ impl FromBasis<SalesInvoice> for CustomerReturn {
     }
 }
 
+/// The overpayment that the posting of a return by a contract in a foreign currency leaves on 681: a
+/// non-monetary item, not revalued until the parties decide to refund it (НП(С)БО 21 п. 4, 6, 7).
+fn overpayment_is_advance(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Notice>> {
+    let credited = doc
+        .header
+        .read_or_default(model::CustomerReturnHeader::F.credit_as_advance)?;
+    if credited {
+        return Ok(None);
+    }
+
+    Ok(posting::overpayment(ctx, doc)?.map(|a| {
+        Notice::new(
+            TradeNotice::ReturnOverpaymentIsAdvance,
+            format!(
+                "Переплата покупця після повернення товару — {} — стоїть авансом на 681. На дату балансу її не переоцінюють, доки сторони не визначили, що гроші повернуть (НП(С)БО 21 п. 4, 6, 7): від цієї дати оформіть «Вимогу про повернення переплати»",
+                format::cur_amount(a),
+            ),
+        )
+    }))
+}
+
 /// «Повернення товарів від покупця»: Dt 704 Ct 361 (with VAT), Dt 643 Ct 704 (VAT), stock receipt
 /// at cost Dt 281 Ct 902 (the row cost if entered, otherwise the cost of the original sale,
 /// otherwise the current average), the overpayment Dt 361 Ct 681, `settlements` (−), `vat_events`
@@ -81,7 +105,10 @@ impl FromBasis<SalesInvoice> for CustomerReturn {
 pub struct CustomerReturnType;
 
 impl CustomerReturnType {
-    pub(super) fn sale(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+    pub(super) fn sale(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+    ) -> Result<Option<Document>> {
         match doc.header.read(CustomerReturnHeader::F.sale)? {
             Some(sale) => Ok(Some(ctx.document(&sale.id())?)),
             None => Ok(None),
@@ -90,14 +117,15 @@ impl CustomerReturnType {
 }
 
 /// The cost at which a row without an entered cost comes back: its share of the cost at which the
-/// sale wrote the item off (the same share the posting asks the calculator for,
+/// sale wrote the item off, with the purchase costs entered since (the same share the posting asks the calculator for,
 /// `posting::valued_by_sale`). It is shown in the read-only column «Собівартість за реалізацією»,
 /// so the accountant sees the cost of the Dt 281 Ct 902 entry in the row. The column stays empty if
 /// a cost is entered or the sale has no cost for the item.
-fn fill_sale_cost(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+fn fill_sale_cost(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let costs = match CustomerReturnType::sale(ctx, doc)? {
         Some(sale) if sale.is_posted() => {
-            crate::documents::sales_invoice::costs::sale_costs(ctx, &sale)?
+            let at = module_sdk_ledger::stock::stock_moment(doc);
+            crate::documents::sales_invoice::costs::costs_for_return(ctx, &sale, at)?.items
         }
         _ => Default::default(),
     };
@@ -132,15 +160,15 @@ impl DocumentType for CustomerReturnType {
         // For a posted return «Собівартість за реалізацією» is the cost its Dt 281 Ct 902 entries
         // took from the sale: a back-dated correction of the sale changes the column along with the
         // entries. A row with a hand-entered cost shows none.
-        .cost_column_of_valued_rows(GOODS, model::CustomerReturnGoodsRow::F.sale_cost.name(), engine::stock::COSTING)
+        .cost_column_of_valued_rows(GOODS, model::CustomerReturnGoodsRow::F.sale_cost.name(), module_sdk_ledger::stock::COSTING)
         // A return of goods supplied to a customer (ст. 9 Закону № 996-XIV; п. 192.1 ПКУ): the
         // rules of other modules name it by this meaning (`inventory.return_cost_from_sale`).
-        .capability(Cap::SupplyReturn(engine::settlements::Side::Customer))
+        .capability(Cap::SupplyReturn(module_sdk_ledger::settlements::Side::Customer))
         .number_prefix("ПП-")
         .printable()
         .based_on(&[SALES_INVOICE])
         // A return settles the deal of the sale it returns.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
         // A return gives back the goods of its sale, so it cannot be dated before the sale (П(С)БО
         // 15 п. 8: the revenue of that supply is decreased). The error is on «Реалізація», where
         // another sale is picked.
@@ -173,7 +201,7 @@ impl DocumentType for CustomerReturnType {
         // sale is its basis.
         .facet("Підстава", &["sale", "reason"])
         .facet("Податки", &["vatMode"])
-        .facet("Розрахунки", &["currency", "currencyRate", "creditAsAdvance"])
+        .facet("Розрахунки", &["currency", "currencyRate", "creditAsAdvance", "creditInvoice"])
         .tables_of::<CustomerReturnTables>()
         .totals_of::<TradeTotals>()
     }
@@ -186,7 +214,11 @@ impl DocumentType for CustomerReturnType {
         super::common::put_uah_vat(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         fill_prices_from_base(ctx, doc, CUSTOMER_RETURN)?;
         recalc_tables(ctx, doc, &[GOODS])?;
         fill_sale_cost(ctx, doc)
@@ -194,7 +226,7 @@ impl DocumentType for CustomerReturnType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -204,6 +236,7 @@ impl DocumentType for CustomerReturnType {
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
         out.notices(return_price_warnings(ctx, doc, CUSTOMER_RETURN)?);
+        out.notices(posting::credited_without_invoice(ctx, doc)?);
         // With no NBU rate on the date, shows the very text with which posting rejects the
         // document.
         out.notices(super::common::currency_rate_warning(ctx, doc)?);
@@ -221,9 +254,10 @@ impl DocumentType for CustomerReturnType {
     ) -> Result<()> {
         if phase == Phase::Commit && out.shows_warnings() {
             out.notices(return_price_posting_warnings(ctx, doc, CUSTOMER_RETURN)?);
+            out.notices(overpayment_is_advance(ctx, doc)?);
             // The goods back cover a negative balance of their item.
             if let Some(warehouse) = doc.header.read(model::CustomerReturnHeader::F.warehouse)? {
-                out.notices(engine::stock::negative_cover_row_warnings(
+                out.notices(module_sdk_ledger::stock::negative_cover_row_warnings(
                     ctx,
                     doc,
                     (
@@ -243,12 +277,13 @@ impl DocumentType for CustomerReturnType {
     }
 }
 
-/// The document's supply lines for its tax invoice (`engine::vat::supply`): the returned goods.
-impl engine::vat::supply::SupplyLines for CustomerReturn {
+/// The document's supply lines for its tax invoice (`module_sdk_ledger::vat::supply`): the returned
+/// goods.
+impl module_sdk_ledger::vat::supply::SupplyLines for CustomerReturn {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
-        doc: &engine::document::Document,
-    ) -> engine::error::Result<Vec<engine::vat::supply::SupplyLine>> {
-        engine::vat::supply::item_lines(ctx, doc, &[])
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &module_sdk_ledger::document::Document,
+    ) -> module_sdk_ledger::error::Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        module_sdk_ledger::vat::supply::item_lines(ctx, doc, &[])
     }
 }

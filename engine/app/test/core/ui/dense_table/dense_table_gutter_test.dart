@@ -12,6 +12,8 @@
 // Generic: made-up columns of a table that opens its rows, no type of the
 // program. The program's font is loaded, because whether a label is cut depends
 // on the widths of its letters.
+import 'dart:math' as math;
+
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -132,6 +134,73 @@ List<String> _cutCounts(DenseTableHarness table) => [
 ];
 
 void main() {
+  // A text is never cut beside free room («Не по…» of «Не подано» with an empty
+  // half of «Контрагент» at 1920×1080).
+  group('layoutColumns with the widths the texts need', () {
+    const words = (width: null, flex: 1, minWidth: 80.0);
+
+    test('what a short column would leave empty goes to the cut ones', () {
+      expect(
+        layoutColumns([words, words, words], 600, needs: [100, 400, 90]),
+        // 600 − 100 − 90 = 410, of which the middle one needs 400: 10 spare in
+        // three equal parts.
+        [closeTo(103.3, 0.1), closeTo(403.3, 0.1), closeTo(93.3, 0.1)],
+      );
+      expect(layoutColumns([words, words, words], 500, needs: [100, 400, 90]), [
+        100,
+        310,
+        90,
+      ]);
+    });
+
+    test('an unknown need takes its share', () {
+      expect(layoutColumns([words, words], 600, needs: [100, null]), [
+        100,
+        500,
+      ]);
+    });
+
+    test('no column is cut while another has more than it needs', () {
+      final random = math.Random(7);
+      for (var n = 0; n < 500; n++) {
+        final count = 1 + random.nextInt(8);
+        final cols = [
+          for (var i = 0; i < count; i++)
+            random.nextInt(4) == 0
+                ? (width: 60.0 + random.nextInt(80), flex: 0, minWidth: 60.0)
+                : (
+                    width: null,
+                    flex: 1 + random.nextInt(4),
+                    minWidth: 64.0 + random.nextInt(60),
+                  ),
+        ];
+        final needs = [
+          for (final c in cols)
+            c.width == null ? 40.0 + random.nextInt(400) : null,
+        ];
+        final place = 300.0 + random.nextInt(1600);
+        final widths = layoutColumns(cols, place, needs: needs);
+        final words = [
+          for (var i = 0; i < count; i++)
+            if (cols[i].width == null) i,
+        ];
+        final cut = words.any((i) => widths[i] < needs[i]! - 0.5);
+        final roomy = words.any(
+          (i) => widths[i] > math.max(needs[i]!, cols[i].minWidth) + 0.5,
+        );
+        expect(
+          cut && roomy,
+          isFalse,
+          reason: 'place $place, $cols, needs $needs → $widths',
+        );
+        // The whole space is used whenever a column can take it.
+        if (words.isNotEmpty) {
+          expect(widths.reduce((a, b) => a + b), greaterThan(place - 0.5));
+        }
+      }
+    });
+  });
+
   setUpAll(_loadAppFont);
 
   for (final window in const [Size(1280, 700), Size(1920, 1080)]) {
@@ -247,6 +316,59 @@ void main() {
 
     test('no place of the switch: as layoutColumns', () {
       expect(layoutColumnsWithGutter(cols, 1000, 0), layoutColumns(cols, 1000));
+    });
+  });
+
+  // «Автор» of a journal with no names kept its least width beside a cut
+  // counterparty.
+  group('withinNeeds', () {
+    const cols = [
+      (width: null, flex: 3, minWidth: 100.0), // «Контрагент»
+      (width: null, flex: 1, minWidth: 100.0), // «Автор», empty
+      (width: 90.0, flex: 0, minWidth: 90.0), // «Сума»
+    ];
+
+    test('a least width is not more than the column needs', () {
+      expect(withinNeeds(cols, const [300, 50, null]), [
+        cols[0],
+        (width: null, flex: 1, minWidth: 50.0),
+        cols[2],
+      ]);
+    });
+
+    test('its room goes to the column with a cut text', () {
+      expect(layoutColumns(cols, 400, needs: const [300, 50, null]), [
+        210,
+        100,
+        90,
+      ]);
+      expect(
+        layoutColumns(
+          withinNeeds(cols, const [300, 50, null]),
+          400,
+          needs: const [300, 50, null],
+        ),
+        [260, 50, 90],
+      );
+    });
+  });
+
+  group('widenToLabels', () {
+    const cols = [
+      (width: null, flex: 1, minWidth: 100.0), // «Ставка ПДВ»
+      (width: 90.0, flex: 0, minWidth: 90.0), // «Сума з ПДВ, грн»
+    ];
+    const oneLine = <double>[80, 150];
+
+    test('a label takes one line when the values leave room for it', () {
+      expect(widenToLabels(cols, oneLine, 400, needs: const [250, null]), [
+        cols[0],
+        (width: 150.0, flex: 0, minWidth: 150.0),
+      ]);
+    });
+
+    test('a label takes a second line before a text is cut', () {
+      expect(widenToLabels(cols, oneLine, 400, needs: const [350, null]), cols);
     });
   });
 

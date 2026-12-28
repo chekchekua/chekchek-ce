@@ -3,19 +3,22 @@
 //!
 //! * [`retail.stock`] (balance): goods of a store at sale prices, reconciled with 282;
 //! * [`retail.sales`] (turnover): the sales of the Z-reports;
+//! * [`retail.excise`] (turnover): the retail excise of beer and alcohol;
 //! * [`retail.prices`] (periodic information register): the retail prices set by documents.
 //!
 //! The register reads that several places share are in [`crate::queries`].
 
+pub mod retail_excise;
 pub mod retail_prices;
 pub mod retail_sales;
 pub mod retail_stock;
 
+pub use retail_excise::{RETAIL_EXCISE, RetailExciseRecord};
 pub use retail_prices::{RETAIL_PRICES, RetailPriceRecord, price_write};
-pub use retail_sales::{RETAIL_SALES, RetailSalesRecord};
+pub use retail_sales::{RETAIL_SALES, RetailSalesRecord, ReturnAttrs};
 pub use retail_stock::{RETAIL_STOCK, RetailStockRecord, stock_movement};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the accumulation registers, the information register and the mirror of
 /// `retail.stock` on the ledger (with its rule of the books).
@@ -26,7 +29,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // A purchase received straight into a store moves the goods of the store at sale prices
         // (the port `RetailPricing`, `crate::ports`). It is a legal operation of the rule besides
         // the documents of the module, named by what it does, not by the code of its module.
-        .legal_path_of(retail_stock::SALE_RULE.code, engine::Cap::StoreReceipt);
+        .legal_path_of(
+            retail_stock::SALE_RULE.code,
+            module_sdk_ledger::Cap::StoreReceipt,
+        );
     m.register(retail_sales::def());
+    m.register(retail_excise::def());
     m.register(retail_prices::def());
 }

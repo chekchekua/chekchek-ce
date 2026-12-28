@@ -4,9 +4,10 @@
 //! activities [`KvedLine`] (`model::status::FopStatus::from_value`). The field names are the
 //! document's, so the module builds its documents with them too.
 
-use engine::kinds::Kved;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, Ref};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::Kved;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, Ref};
 
 use crate::model::status::{
     CombatRelief, EsvExemption, Group, StatusReason, System, ThirdGroupRate,
@@ -46,11 +47,14 @@ pub struct TaxStatusHeader {
     pub vat_payer: bool,
     #[field(
         label = "Ставка ЄП на місяць (груп 1–2), грн",
-        hint = "Встановлює місцева рада; не більше 10 % ПМ (група 1) або 20 % МЗП (група 2) на 1 січня",
+        hint = "Встановлює місцева рада; не більше 10 % ПМ (група 1) або 20 % МЗП (група 2) на 1 січня. Кілька видів діяльності чи громад — вкажіть найвищу зі ставок (п. 293.6, 293.7 ПКУ)",
         facet = "Податки",
         default
     )]
     pub fixed_rate: Amount,
+    /// The percent of the decision of the council: every year has its amount by it.
+    #[field(label = "Ставка за рішенням ради, %", facet = "Податки")]
+    pub council_rate_percent: Option<Percent>,
     #[field(label = "Рішення місцевої ради (номер і дата)", facet = "Податки")]
     pub local_council_decision: Option<String>,
     #[field(label = "Дата державної реєстрації", facet = "Строки")]
@@ -62,19 +66,19 @@ pub struct TaxStatusHeader {
         default_value(json!(EsvExemption::NotExempt.code())),
         facet = "Пільги і звільнення",
         // A legal entity pays no ЄСВ for itself.
-        meta = |f: engine::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
     )]
     pub esv_exempt: Option<EsvExemption>,
     #[field(
         label = "Звільнення від ЄСВ з",
         facet = "Пільги і звільнення",
-        meta = |f: engine::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
     )]
     pub esv_exempt_from: Option<Date>,
     #[field(
         label = "Звільнення від ЄСВ по",
         facet = "Пільги і звільнення",
-        meta = |f: engine::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(crate::model::visibility::for_fop())
     )]
     pub esv_exempt_to: Option<Date>,
     #[field(label = "Військова служба з", facet = "Пільги і звільнення")]

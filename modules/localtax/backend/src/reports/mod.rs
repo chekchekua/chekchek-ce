@@ -10,14 +10,15 @@ pub mod localtax_property_calc;
 pub mod localtax_settlements;
 pub mod localtax_transport_calc;
 
-use engine::app::{ItemRef, Menu};
-use engine::fields::value;
-use engine::kinds::Organization;
-use engine::meta::{FieldKind, FieldMeta};
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{ColumnValue, FieldValue, Ref, ReportParams};
-use kernel::Exact;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{ColumnValue, FieldValue, Ref, ReportParams};
 
 use crate::model::MODULE;
 use crate::model::catalogs::TerritorialCommunity;
@@ -66,13 +67,13 @@ pub struct YearParams {
 
 impl YearParams {
     /// The year of the report: 2000–2100.
-    pub fn year(&self) -> Result<kernel::Year> {
+    pub fn year(&self) -> Result<module_sdk_ledger::kernel::Year> {
         let wrong = || Error::field(Self::F.year.name(), "Вкажіть рік");
         let y = i32::try_from(self.year).map_err(|_| wrong())?;
         if !(2000..=2100).contains(&y) {
             return Err(wrong());
         }
-        kernel::Year::new(y).map_err(|_| wrong())
+        Year::new(y).map_err(|_| wrong())
     }
 
     pub fn org(&self) -> Id {
@@ -100,8 +101,8 @@ pub(crate) fn place(order: u32) -> Placement {
 pub struct Figure(pub Exact);
 
 impl FieldValue for Figure {
-    // A number with a decimal point: the kinds of `kernel::Percent`.
-    const KINDS: &'static [FieldKind] = <kernel::Percent as FieldValue>::KINDS;
+    // A number with a decimal point: the kinds of `module_sdk_ledger::kernel::Percent`.
+    const KINDS: &'static [FieldKind] = <module_sdk_ledger::kernel::Percent as FieldValue>::KINDS;
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }

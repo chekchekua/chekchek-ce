@@ -12,5 +12,8 @@
               the production code"
 )]
 
+mod closing;
+mod common;
+mod documents;
 mod ports;
 mod rules;

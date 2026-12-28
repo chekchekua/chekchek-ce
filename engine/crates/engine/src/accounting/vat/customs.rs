@@ -14,7 +14,7 @@
 //! `[0-9]{2}UA[0-9]{3}[K0-9][0-9]{2}[A-Z0-9]{7}.`.
 //!
 //! The program accepts only the current scheme, so a declaration accepted before 01.11.2022 in the
-//! old format cannot be entered. This limitation is described in `engine/docs/help/04-purchases.md`
+//! old format cannot be entered. This limitation is described in `modules/trade/docs/help/04-purchases.md`
 //! (the program keeps no accounting for those years).
 
 /// Returns whether `s` is an 18-character registration number of a customs declaration (see the

@@ -108,15 +108,15 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         }
         seen.push(key.clone());
         let calls = builders.iter().map(Item::builder_call);
-        id_fields.push(quote! { pub #ident: ::engine::typed::TableId<#row, #name> });
+        id_fields.push(quote! { pub #ident: __engine::typed::TableId<#row, #name> });
         id_inits.push(quote! {
-            #ident: ::engine::typed::TableId::<#row, #name>::of_derive(#key, || -> &'static str { #label })
+            #ident: __engine::typed::TableId::<#row, #name>::of_derive(#key, || -> &'static str { #label })
         });
         draft_fields.push(quote! {
-            pub #ident: ::std::vec::Vec<<#row as ::engine::typed::FieldSet>::Draft>
+            pub #ident: ::std::vec::Vec<<#row as __engine::typed::FieldSet>::Draft>
         });
         metas.push(quote! {
-            ::engine::meta::TableMeta::new(#key, #label, <#row as ::engine::typed::FieldSet>::field_metas())
+            __engine::meta::TableMeta::new(#key, #label, <#row as __engine::typed::FieldSet>::field_metas())
                 .service_keys_of::<#row>() #(#calls)*
         });
         names.push(quote! { out.push(#key); });
@@ -124,21 +124,21 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         links.push(quote! {
             {
                 let mut rows = ::std::vec::Vec::new();
-                <#row as ::engine::typed::FieldSet>::links(&mut rows);
+                <#row as __engine::typed::FieldSet>::links(&mut rows);
                 out.extend(rows.into_iter().map(|l| l.in_table(#key)));
             }
         });
-        bare.push(quote! { <#row as ::engine::typed::FieldSet>::BARE_DOC_REFS });
+        bare.push(quote! { <#row as __engine::typed::FieldSet>::BARE_DOC_REFS });
 
         reads.push(quote! {
-            let #ident = ::engine::typed::__private::read_rows_in::<#row>(tables, #key, #label, currencies, errors);
+            let #ident = __engine::typed::__private::read_rows_in::<#row>(tables, #key, #label, currencies, errors);
         });
         builds.push(quote! { #ident: #ident? });
         draft_reads.push(quote! {
-            #ident: ::engine::typed::__private::read_rows_draft_in::<#row>(tables, #key, #label, currencies, errors)
+            #ident: __engine::typed::__private::read_rows_draft_in::<#row>(tables, #key, #label, currencies, errors)
         });
         writes.push(quote! {
-            ::engine::typed::__private::write_rows::<#row>(tables, #key, &self.#ident);
+            __engine::typed::__private::write_rows::<#row>(tables, #key, &self.#ident);
         });
     }
     let doc_ids = format!("The table parts of [`{name}`] (`{name}::F.<table>`).");
@@ -160,12 +160,12 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             pub const F: #ids = #ids { #(#id_inits,)* };
         }
 
-        impl ::engine::typed::TableSet for #name {
+        impl __engine::typed::TableSet for #name {
             type Ids = #ids;
             type Draft = #draft;
             const F: #ids = #name::F;
 
-            fn table_metas() -> ::std::vec::Vec<::engine::meta::TableMeta> {
+            fn table_metas() -> ::std::vec::Vec<__engine::meta::TableMeta> {
                 ::std::vec![#(#metas),*]
             }
 
@@ -176,29 +176,29 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             const BARE_DOC_REFS: usize = 0 #(+ #bare)*;
 
             #[allow(unused_variables)]
-            fn links(out: &mut ::std::vec::Vec<::engine::links::LinkDecl>) {
+            fn links(out: &mut ::std::vec::Vec<__engine::links::LinkDecl>) {
                 #(#links)*
             }
 
             fn read_from(
-                tables: &::engine::typed::__private::Tables,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                tables: &__engine::typed::__private::Tables,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
-                <Self as ::engine::typed::TableSet>::read_from_in(tables, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::TableSet>::read_from_in(tables, &__engine::typed::Currencies::none(), errors)
             }
 
             fn read_draft_from(
-                tables: &::engine::typed::__private::Tables,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                tables: &__engine::typed::__private::Tables,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> #draft {
-                <Self as ::engine::typed::TableSet>::read_draft_from_in(tables, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::TableSet>::read_draft_from_in(tables, &__engine::typed::Currencies::none(), errors)
             }
 
             #[allow(unused_variables)]
             fn read_from_in(
-                tables: &::engine::typed::__private::Tables,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                tables: &__engine::typed::__private::Tables,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
                 #(#reads)*
                 ::core::option::Option::Some(#name { #(#builds,)* })
@@ -206,15 +206,15 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
 
             #[allow(unused_variables)]
             fn read_draft_from_in(
-                tables: &::engine::typed::__private::Tables,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                tables: &__engine::typed::__private::Tables,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> #draft {
                 #draft { #(#draft_reads,)* }
             }
 
             #[allow(unused_variables)]
-            fn write(&self, tables: &mut ::engine::typed::__private::Tables) {
+            fn write(&self, tables: &mut __engine::typed::__private::Tables) {
                 #(#writes)*
             }
         }

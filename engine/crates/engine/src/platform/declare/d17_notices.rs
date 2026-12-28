@@ -177,9 +177,14 @@ impl Lookup<'_> {
                     if o.flat {
                         o.field.name == option
                     } else {
+                        // a part of a group is named by the path `section.group.option`
+                        let name = match &o.group {
+                            Some(g) => format!("{g}.{}", o.field.name),
+                            None => o.field.name.clone(),
+                        };
                         option
                             .split_once('.')
-                            .is_some_and(|(s, n)| s == o.module && n == o.field.name)
+                            .is_some_and(|(s, n)| s == o.module && n == name)
                     }
                 });
                 (!exists).then(|| {
@@ -207,9 +212,6 @@ impl Lookup<'_> {
                 )),
                 Some(_) => None,
             },
-            Confirmation::Field { object, field } => self
-                .field_problem(object, field)
-                .map(|(mode, p)| (mode, format!("поле підтвердження: {p}"))),
         }
     }
 }

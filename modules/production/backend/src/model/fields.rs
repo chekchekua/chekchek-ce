@@ -6,8 +6,8 @@
 //! refinements they share (`#[field(meta = …)]`): conditions on the kind of an item or a division,
 //! and on a group.
 
-use engine::core_catalogs::{DivisionData, DivisionKind, ItemData, ItemKind};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind, ItemData, ItemKind};
+use module_sdk_ledger::prelude::*;
 
 /// The attribute «група» of a chosen catalog item (an attribute of the platform, not a field).
 const IS_GROUP: &str = "$isGroup";

@@ -1,0 +1,5 @@
+# The zone `module-host` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/module-host/src/errors.rs 1
+engine/crates/module-host/src/translate.rs 12

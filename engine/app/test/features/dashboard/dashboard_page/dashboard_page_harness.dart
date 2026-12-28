@@ -35,6 +35,10 @@ class DashboardPageHarness extends Harness {
   TitledCardHarness get vatCard => card('dash-vat');
   TitledCardHarness get favouritesCard => card('dash-favourites');
 
+  /// «Усе в розділі»: the page of the section «Головне».
+  ButtonHarness get mainSectionButton =>
+      button(const Key('action-main-section'));
+
   /// «Усі реквізити →» of the organization card.
   ButtonHarness get orgAllButton => button(const Key('dash-org-all'));
 

@@ -27,8 +27,11 @@ members = [
     "modules/migration/backend",
     # the module template: a workspace member, not part of `server`
     "modules/template/backend",
+    "modules/excise/backend",
     # the published contract of a module over the books, without the engine
     "engine/crates/module-sdk",
+    # the published contract of a ledger module: the names of the engine it may use
+    "engine/crates/module-sdk-ledger",
     # the host side of module-sdk: the bridge to the engine
     "engine/crates/module-host",
     # the sample over-ledger module, in its own folder
@@ -49,7 +52,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.24.3"
+version = "0.24.4"
 edition = "2024"
 rust-version = "1.99"
 # Community crates: AGPL-3.0-only (the dual license). Enterprise edition crates declare
@@ -65,6 +68,7 @@ kernel = { path = "engine/crates/kernel" }
 store = { path = "engine/crates/store" }
 engine = { path = "engine/crates/engine" }
 module-sdk = { path = "engine/crates/module-sdk" }
+module-sdk-ledger = { path = "engine/crates/module-sdk-ledger" }
 module-host = { path = "engine/crates/module-host" }
 engine-macros = { path = "engine/crates/engine-macros" }
 mod-trade = { path = "modules/trade/backend" }
@@ -85,6 +89,7 @@ mod-statements = { path = "modules/statements/backend" }
 mod-demo = { path = "modules/demo/backend" }
 mod-migration = { path = "modules/migration/backend" }
 mod-template = { path = "modules/template/backend" }
+mod-excise = { path = "modules/excise/backend" }
 print = { path = "engine/crates/print" }
 regforms = { path = "engine/crates/regforms" }
 channel = { path = "engine/crates/channel" }
@@ -142,6 +147,9 @@ clap = { version = "4.6", features = ["derive"] }
 # a second C library to build for every target. `server::https::agent_config` gives ring to every
 # agent that may meet an https address: without a provider ureq panics on such a request
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+# The encryption of the webhook secrets in a database (`server::webhooks::seal`): the library that
+# rustls already brings
+ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 # The allocator of the static Linux ledgerd (target x86_64-unknown-linux-musl only): mimalloc v3,
 # the crate's default. `override` makes it the malloc/free of the whole binary, so the bundled
@@ -156,6 +164,7 @@ serde_yaml = "0.9"
 
 # The derive macros of the domain model (engine/crates/engine-macros): a structure is the single
 # source of its fields, their metadata and their typed reading
+proc-macro-crate = "3.5"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "3.0.9", features = ["full"] }
@@ -289,6 +298,11 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.uk-words]
+opt-level = 1
+
+# `cargo xtask check-deps` reads every source of the program: built at opt-level 1 it takes a
+# fraction of the time.
+[profile.dev.package.xtask]
 opt-level = 1
 
 [profile.test]

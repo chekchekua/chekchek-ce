@@ -8,9 +8,12 @@
 //! movement comes from (an act numbers its movements as its lines). A recorder without the table of
 //! values (the opening balances) has no price and is not judged.
 
-use engine::invariants::{CheckCtx, Formula, Rate, RateBreach, RateOf, RateTimesBase, Tolerance};
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
+use module_sdk_ledger::invariants::{
+    CheckCtx, Formula, Rate, RateBreach, RateOf, RateTimesBase, Tolerance,
+};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RecorderData, RuleMeta};
 
 use super::SINCE;
 use crate::documents::template_operation::{GoodsLine, OperationTables};
@@ -52,7 +55,7 @@ fn price(ctx: &CheckCtx<'_>, doc: &RecorderData, m: &StoredMovement) -> Result<O
     })?;
     Ok(Some(Rate {
         code: GoodsLine::F.price.name().into(),
-        value: kernel::Exact::new(value),
+        value: Exact::new(value),
     }))
 }
 

@@ -8,7 +8,7 @@
 //! ```
 //!
 //! Whether the module runs for an organization is not a policy option: it is decided
-//! (`engine::closing::applicability::module_runs`) by the organization's profile flag
+//! (`module_sdk_ledger::closing::applicability::module_runs`) by the organization's profile flag
 //! `hasProduction` or its posted production documents up to the end of the month (the data of the
 //! area).
 //!
@@ -23,15 +23,15 @@
 //!   903 is retired ([`RETIRED`]).
 
 use crate::rules::notices::ProductionNotice;
-use engine::acc;
-use engine::app::{Policy, PolicyEntry};
-use engine::core_catalogs::{DivisionData, DivisionKind};
-use engine::kinds::Division;
-use engine::notice::Notice;
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, Kind, Ref};
-use engine::{PolicyCheckRequest, PolicyIssues};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind};
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, Kind, Ref};
+use module_sdk_ledger::{PolicyCheckRequest, PolicyIssues};
 
 /// Method of allocating the fixed overhead (НП(С)БО 16 п. 16). No default of the type:
 /// the default is the metadata of the option ([`ProductionPolicy`]).
@@ -59,7 +59,7 @@ pub enum DefectExcessAccount {
 
 impl DefectExcessAccount {
     /// The account of the entry.
-    pub fn account(self) -> engine::typed::Account {
+    pub fn account(self) -> module_sdk_ledger::typed::Account {
         match self {
             DefectExcessAccount::FinishedGoods => acc::COST_OF_FINISHED_GOODS_SOLD.account(),
         }
@@ -68,12 +68,14 @@ impl DefectExcessAccount {
 
 /// The values removed from the options of the section: a stored record reads the legal code,
 /// `policy.set` writes it with a warning.
-pub const RETIRED: &[engine::policy::RetiredValue] = &[engine::policy::RetiredValue {
-    path: "defectExcessAccount",
-    from: "903",
-    to: "901",
-    why: "Інструкція № 291: собівартість реалізованої готової продукції — субрахунок 901; підрозділ робіт і послуг програма веде на 903 сама",
-}];
+pub const RETIRED: &[module_sdk_ledger::policy::RetiredValue] = &[
+    module_sdk_ledger::policy::RetiredValue {
+        path: "defectExcessAccount",
+        from: "903",
+        to: "901",
+        why: "Інструкція № 291: собівартість реалізованої готової продукції — субрахунок 901; підрозділ робіт і послуг програма веде на 903 сама",
+    },
+];
 
 /// How the output is valued. The only method in this release: at the planned cost during the month,
 /// corrected to the actual cost at its end (НП(С)БО 9 п. 21; МР 2 п. 2.20).
@@ -255,7 +257,7 @@ pub fn check(
 
 /// The production policy of an organization on a date.
 pub fn production_policy(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
 ) -> Result<ProductionPolicy> {
@@ -265,7 +267,7 @@ pub fn production_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
 
     fn policy(section: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();
@@ -336,7 +338,7 @@ mod tests {
     /// Every option the module reads is on the form, in the order of the clauses.
     #[test]
     fn every_option_of_the_section_is_on_the_form() {
-        use engine::typed::FieldSet;
+        use module_sdk_ledger::typed::FieldSet;
         let uses = ProductionPolicy::options();
         assert_eq!(uses.len(), ProductionPolicy::field_metas().len());
         let names: Vec<&str> = uses.iter().map(|(f, _)| f.name.as_str()).collect();

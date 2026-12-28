@@ -6,11 +6,11 @@
 //!   Кт 01;
 //! * **finance lease**: the object is a fixed asset of the lessee (НП(С)БО 14 розд. II п. 2), and
 //!   returning it to the lessor without a buy-out is a disposal (НП(С)БО 7 п. 33). The fixed assets
-//!   module books it through the port `engine::ports::AssetDisposals`: the depreciation of the
-//!   month (п. 29: it stops from the month after the disposal), Дт 131 Кт 10x, the residual value
-//!   Дт 976 Кт 10x (Інструкція № 291: 976 is «залишкова вартість списаних необоротних активів»),
-//!   the tax register (ст. 138 ПКУ). The return is a supply of goods for VAT (ПКУ пп. «а»
-//!   пп. 14.1.191: «повернення матеріальних активів згідно з договором про фінансовий лізинг»;
+//!   module books it through the port `module_sdk_ledger::ports::AssetDisposals`: the depreciation
+//!   of the month (п. 29: it stops from the month after the disposal), Дт 131 Кт 10x, the residual
+//!   value Дт 976 Кт 10x (Інструкція № 291: 976 is «залишкова вартість списаних необоротних
+//!   активів»), the tax register (ст. 138 ПКУ). The return is a supply of goods for VAT (ПКУ пп.
+//!   «а» пп. 14.1.191: «повернення матеріальних активів згідно з договором про фінансовий лізинг»;
 //!   норма пряма): a lessee that is a VAT payer charges the liabilities on a base not lower than
 //!   the residual value at the start of the month (п. 188.1 абз. 2), and the port books them as the
 //!   minimum base (Дт 949 Кт 641, the tax invoice of type 15). When the lessor takes the object
@@ -22,28 +22,45 @@
 //!   full, 976 and 746, not netted Дт 531 Кт 105). Interest accrued and not paid (684) must be paid
 //!   or written off first; until then the document rejects the return.
 
-use engine::acc;
-use engine::app::{ItemRef, Menu};
-use engine::assets::FixedAsset;
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::Contract;
-use engine::ports::{AssetDisposalRequest, AssetDisposals};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Ref, TypedRow};
+pub mod print {
+    pub mod lease_return_act;
+}
+
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::core_catalogs::Unit;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::ports::{AssetDisposalRequest, AssetDisposals};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{
+    DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Ref, TypedRow,
+};
+use module_sdk_ledger::vat::VatEvent;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::liability;
+use module_sdk_ledger::vat::supply;
+use module_sdk_ledger::vat::supply::SellerCap;
 
 use super::common::{check_kind, lease, lease_contract};
 use crate::model::SECTION;
 use crate::model::at::At;
 use crate::model::contract::FinContract;
+use crate::model::draft::{before, header_of};
 use crate::model::fin_kind::FinKind;
 use crate::queries::balances::{debt, gl_net};
 use crate::registers::{DebtPart, debt_movement};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Повернення орендованого об'єкта».
     pub ReturnDoc = "finance.lease_return"
 );
-engine::typed_document!(ReturnDoc => header = ReturnHeader, totals = ReturnTotals);
+module_sdk_ledger::typed_document!(ReturnDoc => header = ReturnHeader, totals = ReturnTotals);
 
 /// Code of the document type.
 pub const RETURN: &str = ReturnDoc::CODE;
@@ -90,9 +107,10 @@ pub struct ReturnTotals {
 /// Registers the document type with its invariants.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ReturnDoc)
+        .print(print::lease_return_act::LeaseReturnAct)
         .typed::<ReturnDoc>()
         .invariants()
-        .supply_lines(&[engine::vat::supply::SellerCap::DisposesOfAssets]);
+        .supply_lines(&[SellerCap::DisposesOfAssets]);
     m.menu(Menu::place(
         ItemRef::of::<ReturnDoc>(),
         Placement::new(SECTION, "documents", 240),
@@ -113,7 +131,7 @@ fn principal_accounts(c: &FinContract) -> [String; 2] {
 /// The principal liability of a finance lease left on its accounts at `bound` (positive means
 /// owed): the credit balances of 531 and 61x by the contract.
 fn liability(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     bound: MomentBound,
 ) -> Result<Amount> {
@@ -131,23 +149,25 @@ impl DocumentType for ReturnDoc {
             "Повернення орендованого об'єкта",
             "Повернення орендованих об'єктів",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ПО-")
         // Returning the object of a finance lease is a disposal of a non-current asset, hence the
         // registers of the fixed assets module (their grant) and the minimum VAT base at the
         // residual value at the start of the month (п. 188.1 ПКУ, the tax invoice of type 15).
         .moves(&[
             crate::registers::finance_debt::DEBT,
-            engine::vat::VAT_EVENTS,
+            module_sdk_ledger::vat::VAT_EVENTS,
         ])
         .header_of::<ReturnHeader>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = ReturnHeader::F;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = ReturnHeader::read_draft(&doc.header).value;
+        let h = header_of::<ReturnHeader>(&doc.header);
         let mut total = Amount::ZERO;
         match lease(ctx, h.contract)? {
             Some(c) if c.kind == FinKind::LeaseInOperating => {
@@ -160,7 +180,7 @@ impl DocumentType for ReturnDoc {
                 {
                     doc.header.write(f.asset, asset);
                 }
-                let owed = liability(ctx, &c, MomentBound::Before(doc.moment()))?;
+                let owed = liability(ctx, &c, before(doc))?;
                 doc.header.write(f.liability, owed);
                 if h.write_off_liability == Some(true) {
                     total = owed;
@@ -231,7 +251,7 @@ fn post_finance_return(
     // ПКУ п. 189.5 абз. 2: the object is returned at its initial value less the lease payments of
     // the principal paid, that is, the principal written off, which includes the VAT for a VAT
     // payer (a provisional method, (unverified)). Without the write-off the return has no price.
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = VatRates::on(ctx, doc.date)?;
     let vat = if write_off && total.is_positive() && ctx.is_vat_payer(&c.org, doc.date)? {
         rates
             .in_gross(rates.standard()?, kernel::GrossAmount::from_amount(total))
@@ -259,7 +279,7 @@ fn post_finance_return(
     let chart = ctx.chart()?;
     let income = IncomeItem::OTHER.find(ctx)?.map(|i| i.to_string());
     let other_income = acc::OTHER_INCOME_ITEMS.code();
-    let tax = engine::vat::liability::vat_tax_id(ctx)?;
+    let tax = liability::vat_tax_id(ctx)?;
     // Splits the VAT on the value of the return across the accounts of the liability; the last one
     // takes the remainder.
     let mut vat_left = vat;
@@ -274,8 +294,8 @@ fn post_finance_return(
         };
         vat_left -= part;
         if part.is_positive() {
-            set.entry(engine::vat::liability::direct(
-                GlEntry::between(engine::typed::Account::parse(account, &chart)?,  acc::TAX_LIABILITIES.account(), part)
+            set.entry(liability::direct(
+                GlEntry::between(Account::parse(account, &chart)?,  acc::TAX_LIABILITIES.account(), part)
                     .dr_subs(c.subs(&chart, account))
                     .content(format!(
                         "Податкові зобов'язання з ПДВ: повернення об'єкта лізингодавцю за договором {} (пп. «а» пп. 14.1.191, п. 189.5 ПКУ)",
@@ -286,8 +306,8 @@ fn post_finance_return(
         }
         set.entry(
             GlEntry::between(
-                engine::typed::Account::parse(account, &chart)?,
-                engine::typed::Account::parse(other_income, &chart)?,
+                Account::parse(account, &chart)?,
+                Account::parse(other_income, &chart)?,
                 *o - part,
             )
             .dr_subs(c.subs(&chart, account))
@@ -300,7 +320,7 @@ fn post_finance_return(
     }
     if vat.is_positive() {
         set.movement(
-            engine::vat::VatEvent::out("SHIPMENT")
+            VatEvent::out("SHIPMENT")
                 .party(c.counterparty, c.id)
                 .amounts(total, vat)
                 .rate(&rates, rates.standard()?.code())
@@ -315,16 +335,16 @@ fn post_finance_return(
     Ok(())
 }
 
-/// The structural invariants of «Повернення орендованого об'єкта» (`engine::typed::DocInvariants`):
-/// a lease where the organization is the lessee; for a finance lease, also the fixed asset in use
-/// and no interest accrued and not paid (684). The pipeline runs them on posting with the generic
-/// checks and reports all errors together (1001).
+/// The structural invariants of «Повернення орендованого об'єкта»
+/// (`module_sdk_ledger::typed::DocInvariants`): a lease where the organization is the lessee; for a
+/// finance lease, also the fixed asset in use and no interest accrued and not paid (684). The
+/// pipeline runs them on posting with the generic checks and reports all errors together (1001).
 impl DocInvariants for ReturnDoc {
     type Reading = DocDraft<ReturnDoc>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -334,7 +354,7 @@ impl DocInvariants for ReturnDoc {
         let Some(c) = c.filter(|c| c.kind == FinKind::LeaseInFinance) else {
             return Ok(());
         };
-        let bound = MomentBound::Before(doc.doc.moment());
+        let bound = before(&doc.doc);
         match doc.header.asset.or(c.terms.asset) {
             None => errors.push(FieldError::new(
                 f.asset.name(),
@@ -357,7 +377,7 @@ impl DocInvariants for ReturnDoc {
                 format!(
                     "За договором {} нараховано й не сплачено відсотків {} (684): спершу сплатіть їх або оформіть їх списання, потім — повернення об'єкта",
                     c.title(),
-                    engine::format::money(interest)
+                    module_sdk_ledger::format::money(interest)
                 ),
             ));
         }
@@ -368,12 +388,12 @@ impl DocInvariants for ReturnDoc {
 /// The tax invoice line for the return of the object of a finance lease, a supply of goods (пп. «а»
 /// пп. 14.1.191 ПКУ): the fixed asset of its card (the name, the code of УКТЗЕД, one piece), never
 /// the goods of another supply of the contract. An operating lease (no asset) supplies nothing.
-impl engine::vat::supply::SupplyLines for ReturnDoc {
+impl module_sdk_ledger::vat::supply::SupplyLines for ReturnDoc {
     fn supply_lines(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
-    ) -> Result<Vec<engine::vat::supply::SupplyLine>> {
-        use engine::vat::supply::{LineChange, SupplyLine};
+    ) -> Result<Vec<module_sdk_ledger::vat::supply::SupplyLine>> {
+        use module_sdk_ledger::vat::supply::{LineChange, SupplyLine};
         let h = ReturnHeader::read_draft(&doc.header).strict()?;
         let Some(asset) = h.asset else {
             return Ok(Vec::new());
@@ -382,12 +402,9 @@ impl engine::vat::supply::SupplyLines for ReturnDoc {
             return Ok(Vec::new());
         };
         let pcs = ctx
-            .catalog_by_code(
-                engine::core_catalogs::Unit::CODE,
-                engine::core_catalogs::Unit::PCS.code(),
-            )?
+            .catalog_by_code(Unit::CODE, Unit::PCS.code())?
             .map(|u| u.id);
-        let code = engine::vat::supply::asset_code(&card)?;
+        let code = supply::asset_code(&card)?;
         Ok(vec![SupplyLine {
             table: String::new(),
             row: 0,
@@ -401,10 +418,7 @@ impl engine::vat::supply::SupplyLines for ReturnDoc {
             // The single line takes the whole event of the return (the liability left, with VAT),
             // so any positive weight will do.
             weight: kernel::Exact::from(kernel::Amount::from_int(1)),
-            rate: engine::vat::VatRate::Twenty.code().to_string(),
-            unit_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-            returned_codes: kernel::values::unit_codes::UnitCodes::EMPTY,
-            unit_codes_confirmed: false,
+            rate: VatRate::Twenty.code().to_string(),
             change: LineChange::Supply,
             free: false,
             date: None,

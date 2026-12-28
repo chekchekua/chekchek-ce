@@ -18,9 +18,9 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use kernel::Hours;
-use kernel::trace::{Calc, Source, Unit, Val, Value};
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val, Value};
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use crate::domain::text::fmt_amount;
@@ -276,6 +276,7 @@ fn month_rows(a: &Allowances<'_>, p: Period) -> Result<Vec<Part>> {
             row.from = if whole { Some(from) } else { part.from };
             row.to = part.to;
             row.days = part.days;
+            row.short_days = part.short_days;
             row.norm_days = part.norm_days;
             row.hours = part.hours;
             if let AllowanceSize::Percent(percent) = s.size {
@@ -306,12 +307,14 @@ fn cells(a: &Allowances<'_>, p: Period, s: &AllowanceSpan, row: &AccrualRow) -> 
             // saturate: the source of a trace (an explanation, not a value): what cannot be read names no source
             .map_or(Source::Input, |id| doc_source(ctx, &id))
     };
+
     let mut out = RowTraces::new();
     let mut cell = |name: &'static str, make: &dyn Fn(&mut Calc) -> Val| {
         let mut c = calc_of(a.on);
         let v = make(&mut c);
         out.extend(c.finish(rule::ALLOWANCE, &v).map(|t| (name, t)));
     };
+
     if let Some(base) = row.base {
         let id = if row.hours.is_some() {
             "tariff"
@@ -331,11 +334,17 @@ fn cells(a: &Allowances<'_>, p: Period, s: &AllowanceSpan, row: &AccrualRow) -> 
         });
     }
     cell("days", &|c| c.days("days", row.days, || Source::Input));
+    if let Some(short) = row.short_days {
+        cell("shortDays", &|c| {
+            c.operand("shortDays", short.decimal(), Unit::Days, || Source::Input)
+        });
+    }
     if let Some(norm) = row.norm_days {
         cell("normDays", &|c| {
             c.days("normDays", i64::from(norm), calendar)
         });
     }
+
     out
 }
 
@@ -379,6 +388,75 @@ fn part_t(
     (s, share): (&AllowanceSpan, Option<(u32, u32)>),
     part: &AccrualRow,
 ) -> Result<(Val, String)> {
+    let (monthly, size) = monthly_t(env, c, tl, s, part);
+    let order = env
+        .ctx
+        .document_title(&s.order)?
+        // saturate: a text: an absent title or note shows empty
+        .unwrap_or_default();
+    if of_hours(s, part) {
+        return Ok((c.money(&monthly), format!("{size} ({order})")));
+    }
+    if s.full_month {
+        let Some((own, all)) = share else {
+            return Ok((c.money(&monthly), format!("{size} ({order})")));
+        };
+        let own_v = c.days("days", i64::from(own), || Source::Input);
+        let all_v = c.days("normDays", i64::from(all), || {
+            Source::calendar(p.first_day(), p.last_day())
+        });
+        let v = c.mul(&monthly, &own_v);
+        // saturate: a span with days has a month with days
+        let v = c.div(&v, &all_v).unwrap_or(v);
+        return Ok((
+            c.money(&v),
+            format!("{size}, умови діяли {own} з {all} роб. дн. місяця ({order})"),
+        ));
+    }
+    let (worked, norm, unit) = match part.hours {
+        Some(hours) => {
+            // saturate: a row of the salary has its first day: the part of the month it is of
+            let day = part.from.unwrap_or(p.first_day());
+            let norm = env
+                .schedules(&emp.id)?
+                .month_hours(&env.cal, emp, tl, p, day)?;
+            (
+                c.operand("hours", hours.value(), Unit::Hours, || Source::Input),
+                c.operand("normHours", norm, Unit::Hours, || {
+                    Source::calendar(p.first_day(), p.last_day())
+                }),
+                "год",
+            )
+        }
+        None => (
+            c.operand("days", part.time().decimal(), Unit::Days, || Source::Input),
+            // saturate: a salary row by days has its norm: without one the part is zero days
+            c.days("normDays", i64::from(part.norm_days.unwrap_or(0)), || {
+                Source::calendar(p.first_day(), p.last_day())
+            }),
+            "роб. дн.",
+        ),
+    };
+    let note = format!(
+        "{size} × {} / {} {unit} ({order})",
+        worked.decimal().normalize(),
+        norm.decimal().normalize()
+    );
+    let v = c.mul(&monthly, &worked);
+    let Some(v) = c.div(&v, &norm) else {
+        return Ok((c.amount("none", Amount::ZERO, || Source::Constant), note));
+    };
+    Ok((c.money(&v), note))
+}
+
+/// The allowance of a whole month and how it is made.
+fn monthly_t(
+    env: &Env<'_>,
+    c: &mut Calc,
+    tl: &Timeline,
+    s: &AllowanceSpan,
+    part: &AccrualRow,
+) -> (Val, String) {
     let order = || doc_source(env.ctx, &s.order);
     let terms = || {
         part.from
@@ -423,62 +501,5 @@ fn part_t(
             format!("{} на місяць", fmt_amount(amount)),
         ),
     };
-    let order = env
-        .ctx
-        .document_title(&s.order)?
-        // saturate: a text: an absent title or note shows empty
-        .unwrap_or_default();
-    if of_hours(s, part) {
-        return Ok((c.money(&monthly), format!("{size} ({order})")));
-    }
-    if s.full_month {
-        let Some((own, all)) = share else {
-            return Ok((c.money(&monthly), format!("{size} ({order})")));
-        };
-        let own_v = c.days("days", i64::from(own), || Source::Input);
-        let all_v = c.days("normDays", i64::from(all), || {
-            Source::calendar(p.first_day(), p.last_day())
-        });
-        let v = c.mul(&monthly, &own_v);
-        // saturate: a span with days has a month with days
-        let v = c.div(&v, &all_v).unwrap_or(v);
-        return Ok((
-            c.money(&v),
-            format!("{size}, умови діяли {own} з {all} роб. дн. місяця ({order})"),
-        ));
-    }
-    let (worked, norm, unit) = match part.hours {
-        Some(hours) => {
-            // saturate: a row of the salary has its first day: the part of the month it is of
-            let day = part.from.unwrap_or(p.first_day());
-            let norm = env
-                .schedules(&emp.id)?
-                .month_hours(&env.cal, emp, tl, p, day)?;
-            (
-                c.operand("hours", hours.value(), Unit::Hours, || Source::Input),
-                c.operand("normHours", norm, Unit::Hours, || {
-                    Source::calendar(p.first_day(), p.last_day())
-                }),
-                "год",
-            )
-        }
-        None => (
-            c.days("days", part.days, || Source::Input),
-            // saturate: a salary row by days has its norm: without one the part is zero days
-            c.days("normDays", i64::from(part.norm_days.unwrap_or(0)), || {
-                Source::calendar(p.first_day(), p.last_day())
-            }),
-            "роб. дн.",
-        ),
-    };
-    let note = format!(
-        "{size} × {} / {} {unit} ({order})",
-        worked.decimal().normalize(),
-        norm.decimal().normalize()
-    );
-    let v = c.mul(&monthly, &worked);
-    let Some(v) = c.div(&v, &norm) else {
-        return Ok((c.amount("none", Amount::ZERO, || Source::Constant), note));
-    };
-    Ok((c.money(&v), note))
+    (monthly, size)
 }

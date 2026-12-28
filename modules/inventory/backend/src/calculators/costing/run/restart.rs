@@ -2,7 +2,7 @@
 //! rewritten whole, so a pass that may change what an issue before its dirty moment wrote starts
 //! from that issue.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::{CostingRun, receives};
 use crate::domain::costing::{CostState, Event, EventKind, StockKey};

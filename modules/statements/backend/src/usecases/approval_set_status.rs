@@ -2,15 +2,15 @@
 //! after the XML was submitted with the profit tax return or through «Єдине вікно», or back to
 //! `APPROVED`.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::queries::package::{RunState, effective_status};
 use crate::queries::store;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetRunStatusInput {
         id: ["required", "uuid"],
@@ -19,7 +19,7 @@ engine::input! {
 }
 
 /// The statuses a snapshot can be set to (`status`): approved again or filed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum SettableStatus {
     #[value(code = store::RunStatus::Approved.code())]
     Approved,
@@ -56,14 +56,15 @@ impl Command for ApprovalSetStatus {
     const DESCRIPTION: &'static str =
         "Позначити затверджену фінзвітність поданою (FILED) або повернути стан APPROVED";
     /// No such approved statements; the status cannot change so.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::Business,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::Business,
     ];
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("id", "Знімок звітності"), ("status", "Стан")];
     /// The journal group: the status of an approval of the statements.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     /// It changes the status of an approved snapshot.
     const EFFECT: WriteEffect = WriteEffect::Reporting;
     type Input = SetRunStatusInput;
@@ -71,7 +72,7 @@ impl Command for ApprovalSetStatus {
     type Output = Id;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<RunStatus>()
+        module_sdk_ledger::usecase::result_schema_of::<RunStatus>()
     }
 
     fn respond(&self, id: &Id, ctx: &dyn InteractiveReads) -> Result<Value> {

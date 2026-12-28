@@ -9,12 +9,13 @@
 //! drawn up at the end of a month, so a missing act in the middle of the month is not pending
 //! work), and its text orders nothing. The tone is `INFO`, the work of the area.
 
-use engine::access::Perm;
-use engine::closing::Severity;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::closing::Severity;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
 use serde_json::json;
 
 use crate::queries::waybills::{without_writeoff_act, writeoff_acts_since};
@@ -51,18 +52,13 @@ impl SignalSource for WaybillsWithoutAct {
 
     fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
         let read = ctx.read();
-        let journal = |from: Date, to: Date| Target::Report {
-            code: fuel_waybill_journal::CODE.to_string(),
-            params: Some(
-                [
-                    ("from".to_string(), json!(from)),
-                    ("to".to_string(), json!(to)),
-                    ("withoutAct".to_string(), json!(true)),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            run: true,
+        let journal = |from: Date, to: Date| {
+            let params = vec![
+                ("from".to_string(), json!(from)),
+                ("to".to_string(), json!(to)),
+                ("withoutAct".to_string(), json!(true)),
+            ];
+            target::formed_report(fuel_waybill_journal::CODE, params)
         };
         // The past months: up to the last day of the month before today.
         let to = Period::of(scope.today).prev().last_day();

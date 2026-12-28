@@ -3,9 +3,12 @@
 //!
 //! The columns are those of the text of the Порядок.
 
-use engine::prelude::*;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
 use serde::Serialize;
 
 use crate::hr::documents::military_reconciliation::MILITARY_RECONCILIATION;
@@ -82,11 +85,10 @@ impl PrintForm for MilitaryCheckJournalPrint {
                 Some(Value::String(s)) => s.clone(),
                 _ => String::new(),
             };
-            let date = kernel::parse_date(&cell("date"))
-                .map(format::date)
-                // saturate: print: a missing or unreadable value prints as a blank cell (the
-                // document was checked when posted)
-                .unwrap_or_default();
+            let date = match cell("date").as_str() {
+                "" => String::new(),
+                day => format::date(module_sdk_ledger::kernel::parse_date(day)?),
+            };
             let result = [cell("kind"), cell("result")]
                 .into_iter()
                 .filter(|x| !x.is_empty())
@@ -111,6 +113,7 @@ impl PrintForm for MilitaryCheckJournalPrint {
             subtitle: "Додаток 9 до Порядку № 1487",
             rows: t.to_json(),
         };
+
         Ok(source(CHECK_JOURNAL_TEMPLATE, data_value(&data), file))
     }
 }

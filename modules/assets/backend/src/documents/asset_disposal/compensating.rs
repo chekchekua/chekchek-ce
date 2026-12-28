@@ -13,8 +13,8 @@
 //! the program does not guess how the asset came) of an organization that is a VAT payer on the
 //! date. It does not apply to a row «Звільнено» under a contract whose VAT benefit code the law
 //! takes out of п. 198.5 on the date of the sale (пп. «б» п. 198.5: п. 197.11; підрозд. 2 розд. XX:
-//! п. 26, пп. 4 і 5 п. 32, п. 99, …: `engine::vat::benefits::compensation_excluded`, which reads
-//! the same code as графа 9 of its tax invoice and table 2 of Д4).
+//! п. 26, пп. 4 і 5 п. 32, п. 99, …: `module_sdk_ledger::vat::benefits::compensation_excluded`,
+//! which reads the same code as графа 9 of its tax invoice and table 2 of Д4).
 //!
 //! **Base** (п. 189.1 ПКУ): «база оподаткування за необоротними активами визначається виходячи з
 //! балансової (залишкової) вартості, що склалася станом на початок звітного (податкового) періоду,
@@ -31,15 +31,22 @@
 //! `mod-vat` draws up the consolidated tax invoice of type 08 / 09, code 1, on the last day of the
 //! month (Порядок № 1307, п. 8, 11); lines 4.1–4.3 of the VAT return.
 
-use engine::acc;
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::assets::FixedAsset;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldId, Kind, Ref, TypedRow};
-use engine::vat::conditional::{COMPENSATING_ITEM, Use};
-use engine::vat::{self, VatEvent, VatRate, VatRates};
-use kernel::{Percent, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::derived::DeriveScope;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::FieldValue;
+use module_sdk_ledger::typed::{AnyDocRef, FieldId, Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::attrs;
+use module_sdk_ledger::vat::conditional::{COMPENSATING_ITEM, Use};
+use module_sdk_ledger::{
+    vat,
+    vat::{VatEvent, VatRate, VatRates},
+};
 
 use super::{DISPOSAL, DisposalLine, InputVat};
 use crate::documents::common::vat_on;
@@ -174,7 +181,7 @@ pub fn charged_before(
                     .row
                     .dim(e.event.name())
                     .is_some_and(|event| uses.contains(&event))
-                || m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?.asset != Some(asset)
+                || m.attrs_as::<attrs::VatEventAttrs>()?.asset != Some(asset)
             {
                 continue;
             }
@@ -303,10 +310,9 @@ pub fn derive_choice<O>(
         let Some(p) = proposal(ctx, org, card, date, own)? else {
             return Ok(None);
         };
-        return Ok(Some(engine::typed::FieldValue::write_value(&p.input)));
+        return Ok(Some(FieldValue::write_value(&p.input)));
     }
-    // saturate(input): a malformed choice of a draft is none; the check of the field reports it
-    let value = match row.read(input).ok().flatten() {
+    let value = match chosen(row, input) {
         Some(InputVat::CreditShare) => super::credit_share::improved_share(ctx, org, card, date)?,
         Some(InputVat::Vat20 | InputVat::Vat7 | InputVat::Vat14 | InputVat::None) => {
             return Ok(Some(Value::Null));
@@ -314,10 +320,35 @@ pub fn derive_choice<O>(
         None => proposal(ctx, org, card, date, own)?.and_then(|p| p.share),
     };
     let _ = share;
-    // saturate: no choice: the field is empty
-    Ok(Some(value.map_or(Value::Null, |v| {
-        engine::typed::FieldValue::write_value(&v)
-    })))
+    Ok(Some(
+        // saturate: no choice: the field is empty
+        value.map_or(Value::Null, |v| FieldValue::write_value(&v)),
+    ))
+}
+
+/// The choice of a row; a malformed one of a draft is none.
+fn chosen<O>(row: &Row, input: FieldId<InputVat, O>) -> Option<InputVat> {
+    // saturate(input): the check of the field reports a malformed choice
+    row.read(input).ok().flatten()
+}
+
+/// The rule of the forced value of the share (`derive_force`): a choice other than «частина
+/// вартості, придбана з податковим кредитом» has no share, so one typed before goes, with or without
+/// an asset in the row. The ordinary rule keeps a typed value.
+pub fn no_share_of_another_choice<O>(
+    (input, share): (FieldId<InputVat, O>, FieldId<Percent, O>),
+) -> impl Fn(&ReadCtx<'_>, &DeriveScope<'_>) -> Result<Option<Value>> {
+    move |_, scope| {
+        if !scope.is(share) || scope.value(share).is_none() {
+            return Ok(None);
+        }
+        Ok(match scope.row.and_then(|row| chosen(row, input)) {
+            None | Some(InputVat::CreditShare) => None,
+            Some(InputVat::Vat20 | InputVat::Vat7 | InputVat::Vat14 | InputVat::None) => {
+                Some(Value::Null)
+            }
+        })
+    }
 }
 
 /// The error for a row with «частина вартості, придбана з податковим кредитом» and no share, when
@@ -365,7 +396,7 @@ pub fn bought_before_registration(
 /// no liabilities by the accepted reading, and the text names the risk of the letter (`risk`: the
 /// base × 20 %). With a rate chosen, the liabilities by the letter exceed the VAT of the purchase.
 pub fn before_registration_text(bought: Date, charged: bool, risk: Option<Amount>) -> String {
-    let date = kernel::format_date_ua(bought);
+    let date = module_sdk_ledger::kernel::format_date_ua(bought);
     if charged {
         return format!(
             "Об'єкт придбано {date}, до реєстрації організації платником ПДВ: податкового кредиту за ним не було. Обрано «ПДВ при придбанні» зі ставкою — ПЗ за п. 198.5 ПКУ нараховано за буквою абз. 1 з балансової вартості, в яку входить і сплачений при купівлі ПДВ. За прийнятим тлумаченням за таким об'єктом ПЗ не нараховуються: оберіть «Без ПЗ за п. 198.5 ПКУ»"
@@ -449,7 +480,7 @@ pub struct Sums {
 /// of п. 189.1 ПКУ, not a norm); the choice of the base stays in the row. `input` is the row's
 /// choice (`None` if blank).
 pub fn improved_text(bought: Date, input: Option<InputVat>, s: &Sums) -> String {
-    let date = kernel::format_date_ua(bought);
+    let date = module_sdk_ledger::kernel::format_date_ua(bought);
     let (share, part, whole) = (
         s.share.format_ua(),
         crate::domain::text::fmt_uah(s.part),
@@ -555,7 +586,7 @@ pub fn post_on(
     let tax = vat::liability::vat_tax_id(ctx)?;
     set.entry(vat::liability::direct(
         GlEntry::between(
-            engine::typed::Account::parse(account, &ctx.chart()?)?,
+            Account::parse(account, &ctx.chart()?)?,
             acc::TAX_LIABILITIES.account(),
             vat,
         )
@@ -569,7 +600,7 @@ pub fn post_on(
     // Records for the consolidated tax invoice the rate, the base, the asset and what its графа 2
     // names ([`Acquisition`]).
     let receipts = acquisition.receipts;
-    let attrs = engine::vat::attrs::VatEventAttrs {
+    let attrs = attrs::VatEventAttrs {
         vat_rate: Some(rate),
         doc_type: Some(doc_type.to_string()),
         base: Some(base),

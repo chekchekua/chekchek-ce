@@ -1,10 +1,11 @@
 //! The balance of `consignment.stock_at_agents` of an agent: per item, quantity and amount.
 
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{DimValue, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DimValue, Ref};
 
-use crate::documents::common::Agent;
+use crate::documents::common::{Agent, load_agent};
+use crate::documents::remainder::ItemQty;
 use crate::registers::STOCK_AT_AGENTS;
 use crate::registers::stock_at_agents::F;
 
@@ -27,8 +28,8 @@ pub fn place_filter(agent: &Agent) -> DimFilter {
 
 /// The register key of an agent's place: the counterparty is its first dimension, narrowed by the
 /// contract and the kind (one key, not all the agents in the database).
-pub fn place_key(agent: &Agent) -> engine::registers::RegKey {
-    engine::registers::RegKey::of(agent.counterparty.dim_text())
+pub fn place_key(agent: &Agent) -> module_sdk_ledger::registers::RegKey {
+    module_sdk_ledger::registers::RegKey::of(agent.counterparty.dim_text())
         .eq(F.contract.name(), agent.contract.dim_text())
         .eq(F.kind.name(), agent.kind.dim_text())
 }
@@ -36,7 +37,7 @@ pub fn place_key(agent: &Agent) -> engine::registers::RegKey {
 /// Returns an agent's inventories (its counterparty, contract and kind) at `at`, per item with a
 /// positive quantity, ordered by item name.
 pub fn agent_items(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     agent: &Agent,
     at: MomentBound,
@@ -69,4 +70,20 @@ pub fn agent_items(
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out.into_iter().map(|(_, i)| i).collect())
+}
+
+/// The quantity of every item the agent of a contract holds at the end of `date`; `None` when the
+/// deal (the counterparty and the contract of a document read as a draft) is not named in full.
+pub(crate) fn held_by_agent(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    deal: (Option<Ref<Counterparty>>, Option<Ref<Contract>>),
+    date: Date,
+) -> Result<Option<Vec<ItemQty>>> {
+    let (Some(counterparty), Some(contract)) = deal else {
+        return Ok(None);
+    };
+    let agent = load_agent(ctx, counterparty, contract, date)?;
+    let items = agent_items(ctx, org, &agent, MomentBound::end_of_day(date))?;
+    Ok(Some(items.into_iter().map(|i| (i.item, i.qty)).collect()))
 }

@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::{Completion, ITEMS, WipCountHeader, WipLine};
-use engine::acc;
+use module_sdk_ledger::acc;
 
 /// `production.wipCount.fill`: adds the products of the division with costs of the month or a
 /// balance on 23 at the date of the count (quantity to be counted: 0).
@@ -56,7 +56,7 @@ pub(crate) fn fill_wip_count(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()
         .collect();
     add.sort();
     for (_, p) in add {
-        let Some(id) = engine::stored_id(Some(&p), "продукт незавершеного виробництва")?
+        let Some(id) = module_sdk_ledger::stored_id(Some(&p), "продукт незавершеного виробництва")?
         else {
             continue;
         };

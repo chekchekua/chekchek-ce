@@ -3,15 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use engine::accounting::reports::PeriodParams;
-use engine::core_catalogs::Warehouse;
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::Warehouse;
+use module_sdk_ledger::kernel::count;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::{
     FieldSet, Ref, ReportParams, ReportRow as TypedReportRow, ReportRowValues, TypedRow,
 };
 
-use crate::documents::inventory_writedown::{InventoryWritedown, WRITEDOWN_ACCOUNT};
+use crate::documents::{InventoryWritedown, RESTORATION_INCOME, WRITEDOWN_ACCOUNT};
 use crate::domain::costing::SOURCE;
 use crate::model::SECTION;
 
@@ -43,9 +44,6 @@ struct WritedownColumns {
     restoration: Amount,
 }
 
-/// The class of other operating income a restoration is credited to (П(С)БО 9 п. 28).
-const INCOME_CLASS: &str = "71";
-
 /// Code of the report of write-downs to net realisable value.
 pub const WRITEDOWNS_REPORT: &str = "inventory.writedowns";
 
@@ -70,7 +68,7 @@ impl Report for WritedownsReport {
         let org = p.period.org();
         let (from, to) = p.period.range()?;
         let warehouse = p.warehouse;
-        // The posted write-downs, read by their structure (`engine::typed`).
+        // The posted write-downs, read by their structure (`module_sdk_ledger::typed`).
         let docs = ctx.find::<InventoryWritedown>(&DocFilter {
             org: Some(org),
             from: Some(from),
@@ -100,7 +98,7 @@ impl Report for WritedownsReport {
                 let slot = by_line.entry(e.line_no).or_default();
                 if e.entry.dr == WRITEDOWN_ACCOUNT {
                     slot.0 += e.entry.amount;
-                } else if e.entry.cr.starts_with(INCOME_CLASS) {
+                } else if RESTORATION_INCOME.covers(&e.entry.cr) {
                     slot.1 += e.entry.amount;
                 }
             }
@@ -111,7 +109,7 @@ impl Report for WritedownsReport {
             let (mut doc_down, mut doc_up) = (Amount::ZERO, Amount::ZERO);
             let mut children = Vec::new();
             for (i, row) in wd.tables.goods.iter().enumerate() {
-                let line = kernel::count::line_no(i);
+                let line = count::line_no(i);
                 // saturate: a line without a revaluation movement (its net realisable value equals the cost) shows no writedown or restoration
                 let (down, up) = by_line.get(&line).copied().unwrap_or_default();
                 doc_down += down;

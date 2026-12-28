@@ -2,8 +2,8 @@
 //! writes what the calculator `inventory.costing` never writes. The legal operations are accounting
 //! scenarios.
 
-use engine::prelude::*;
-use engine::testing::FnDocument;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::FnDocument;
 
 use crate::common::{builder_with, id_of};
 

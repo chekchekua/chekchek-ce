@@ -4,9 +4,10 @@
 //! the agent's fee with its VAT, what was withheld and what is due to the committent; «Звіт склав
 //! (комісіонер)» / «Звіт прийняв (комітент)» (ЦКУ ст. 1022 ч. 1; ст. 9 Закону № 996-XIV).
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
+use module_sdk_ledger::vat::counterparty_vat_payer_on;
 
 use crate::documents::codes::ConsignmentReport;
 use crate::documents::consignment_report::{
@@ -50,7 +51,21 @@ impl PrintForm for ConsignmentReportForm {
         let fee = doc.header.read(f.fee_amount)?.unwrap_or_default();
         // A blank field of a draft prints as zero, as the form shows it.
         let percent = doc.header.read_or_default(f.fee_percent)?;
-        let fee_vat = super::super::input_vat(ctx, doc)?.vat;
+        let agent = doc.header.read(f.counterparty)?;
+        // The fee of an agent who is not a VAT payer has no VAT (п. 198.6 ПКУ): the posting takes
+        // the same status of the agent on the date.
+        let agent_is_payer = match agent {
+            Some(a) => {
+                let card = ctx.catalog_item(&a.id())?;
+                counterparty_vat_payer_on(&card.data, doc.date)?
+            }
+            None => false,
+        };
+        let fee_vat = if agent_is_payer {
+            super::super::input_vat(ctx, doc)?.vat
+        } else {
+            Amount::ZERO
+        };
         // A blank flag prints as no.
         let withheld = if doc.header.read_or_default(f.withhold_fee)? {
             fee
@@ -102,10 +117,7 @@ impl PrintForm for ConsignmentReportForm {
             title: TITLE.into(),
             parties: vec![
                 ("Комітент".into(), Some(org.clone())),
-                (
-                    "Комісіонер".into(),
-                    counterparty(ctx, doc, doc.header.read(f.counterparty)?)?,
-                ),
+                ("Комісіонер".into(), counterparty(ctx, doc, agent)?),
             ],
             info: vec![
                 (

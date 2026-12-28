@@ -28,11 +28,24 @@
 //! report of 27.11.2026).
 
 use chrono::NaiveDate;
+use module_sdk_ledger::explain::Explain;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::trace::{Reason, Source, Trace};
+use module_sdk_ledger::prelude::*;
 
-use super::*;
-use crate::hr::{Calendar, Timeline, calendar_days};
+use super::DeductionOrder;
+use super::base::{Base, Earnings, EmployeeRows};
+use super::protected::Protected;
+use crate::hr::{Calendar, Employee, Timeline, calendar_days};
 use crate::payroll::calc::salary::salary_in_range;
+use crate::payroll::calc::taxes::IncomeSums;
+use crate::payroll::calc::{AccrualRow, Env, T_ACCRUALS};
+use crate::payroll::documents::deduction_order::{DeductionKind, DeductionMethod};
+use crate::payroll::domain::rules;
+use crate::payroll::domain::rules::deductions::deduction_reasons as r;
+use crate::payroll::explain::deductions as rule;
 use crate::payroll::model::catalogs::accrual_kind::{Method, kind_codes};
+use crate::payroll::model::rates::Rates;
 
 /// The accrual rows of a payment and the date of its document: a one-off accrual without its own
 /// period is earned on that date.
@@ -41,17 +54,23 @@ pub(super) type RowsOn<'r> = (&'r [AccrualRow], NaiveDate);
 /// Whether an order takes a share or a percentage of the earnings (so its base depends on the
 /// «Утримувати з» date): alimony as a share, a writ in a share or a percentage, the trade union
 /// dues.
-pub(super) fn of_earnings(o: &DeductionOrder) -> bool {
+fn of_earnings(o: &DeductionOrder) -> bool {
     matches!(
         o.kind,
         DeductionKind::AlimonyShare | DeductionKind::UnionDues
     ) || matches!(o.method, DeductionMethod::Share | DeductionMethod::Percent)
 }
 
+/// Whether an order of the employee may take only a part of the earnings of `groups`: its bases are
+/// then those of [`FromBases::of`].
+pub(super) fn may_cut(o: &DeductionOrder, groups: &[RowsOn<'_>]) -> bool {
+    of_earnings(o) && starts_before(groups, o.employee, o.from)
+}
+
 /// Whether an employee's rows may hold earnings for the time before `from`, checked without the
 /// calendar: by the first day of the period of a row, otherwise of its month of action or its
 /// document.
-pub(super) fn starts_before(groups: &[RowsOn<'_>], emp: Id, from: NaiveDate) -> bool {
+fn starts_before(groups: &[RowsOn<'_>], emp: Id, from: NaiveDate) -> bool {
     groups.iter().any(|(rows, on)| {
         rows.iter().filter(|r| r.employee == emp).any(|r| {
             let first = match (r.from, r.bonus_from) {
@@ -82,7 +101,7 @@ fn salary_of_days(
 
 /// The rows of employee `emp` of `groups` with only the amounts earned from `from` (see the module
 /// docs), in their order; a row earned wholly before the date gets the amount zero.
-pub(super) fn rows_from(
+fn rows_from(
     env: &Env<'_>,
     emp: Id,
     from: NaiveDate,
@@ -175,6 +194,18 @@ pub(super) fn rows_from(
             out.push(with_amount(r, part));
         }
     }
+    follow_salary(&mut out, follow, (salary, salary_from), from);
+    Ok(out)
+}
+
+/// The indexation and the top-up of the month of the date take the share of its salary from the date.
+fn follow_salary(
+    out: &mut [AccrualRow],
+    follow: Vec<usize>,
+    (salary, salary_from): (Amount, Amount),
+    from: NaiveDate,
+) {
+    let month = Period::of(from);
     for i in follow {
         let r = &out[i];
         let part = if salary.is_positive() {
@@ -184,7 +215,6 @@ pub(super) fn rows_from(
         };
         out[i] = with_amount(&out[i], part);
     }
-    Ok(out)
 }
 
 /// The row with its amount set to `part`, and its exempt part in the same proportion.
@@ -260,73 +290,101 @@ fn period_part(
 }
 
 /// The reason of a base from the date «Утримувати з» (`payroll.deduction_base`).
-pub(super) fn from_reason(from: NaiveDate) -> impl FnOnce() -> Reason {
+fn from_reason(from: NaiveDate) -> impl FnOnce() -> Reason {
     move || Reason::new(r::DEDUCTION_BASE_FROM_START).param("from", from)
 }
 
-/// The bases of the orders of one payment to an employee, for the time from the «Утримувати з» date
-/// of an order: the alimony base after the taxes attributable to it, the earnings after the taxes
+/// The bases of an order for the time from its «Утримувати з» date: the base of a share (the alimony
+/// base, [`Earnings::share_base`]) after the taxes attributable to it, the earnings after the taxes
 /// and the accrued earnings, with their traces (`payroll.deduction_base`).
 pub(super) struct FromBases {
-    pub alimony: (Amount, Option<Trace>),
-    pub net: (Amount, Option<Trace>),
-    pub accrued: (Amount, Option<Trace>),
+    pub share: Base,
+    pub net: Base,
+    pub accrued: Base,
 }
 
-/// The payment's inputs from which the bases from the date are taken: the taxes of the payment as
-/// operands, its accrued earnings and taxable income as operands, and the rows of the accruals.
-pub(super) struct PaymentInputs<'a> {
-    pub ex: Explain<'a>,
-    pub emp: Id,
-    /// The number of the employee's accrual rows in the payment, and how many of them are in the
-    /// alimony base (the sources of the operands).
-    pub rows: usize,
-    pub alimony_rows: usize,
-}
+impl FromBases {
+    /// The bases of the order `o` of the payment `earnings` with the accruals `groups`; `None` when
+    /// the date takes nothing off the earnings.
+    pub fn of(
+        env: &Env<'_>,
+        rates: &Rates,
+        earnings: &impl Earnings,
+        groups: &[RowsOn<'_>],
+        o: &DeductionOrder,
+    ) -> Result<Option<Self>> {
+        let EmployeeRows {
+            emp,
+            sums,
+            protected,
+            ..
+        } = earnings.rows();
+        let part_rows = rows_from(env, *emp, o.from, groups)?;
+        let part = IncomeSums::of(&env.kinds, rates, &part_rows, emp)?;
+        let cut = part.alimony_base != sums.alimony_base || part.accrued != sums.accrued;
+        let group = o.kind.group();
+        let protected = if protected.spared_by(group).all.is_positive() {
+            Protected::of(env.ctx, &env.kinds, &part_rows, *emp)?.spared_by(group)
+        } else {
+            Protected::default()
+        };
+        Ok(cut.then(|| Self::of_part(env.ctx.explain(), earnings, &part, protected, o.from)))
+    }
 
-impl PaymentInputs<'_> {
-    /// [`FromBases`] for `part` (the sums of [`rows_from`]) for an order from `from`. `taxes` gives
-    /// the operands of the taxes of the payment, `accrued` those of its accrued earnings and
-    /// `taxable` those of its taxable income (the alimony base takes its share of the taxes,
-    /// Перелік № 146).
-    pub fn bases(
-        &self,
+    /// The bases of `part`, the sums of [`rows_from`] from the date `from`.
+    fn of_part(
+        ex: Explain<'_>,
+        earnings: &impl Earnings,
         part: &IncomeSums,
+        protected: Protected,
         from: NaiveDate,
-        taxes: impl Fn(&mut Calc) -> Vec<Val>,
-        accrued: impl Fn(&mut Calc) -> Val,
-        taxable: impl Fn(&mut Calc) -> Val,
-    ) -> FromBases {
-        let (emp, rows, alimony_rows) = (self.emp, self.rows, self.alimony_rows);
-        let earnings = move || Source::rows(T_ACCRUALS, rows).filter("employee", emp);
-        // Computes the alimony base from the date, after the taxes attributable to it.
-        let mut c = self.ex.calc();
+    ) -> Self {
+        let EmployeeRows {
+            emp,
+            rows,
+            alimony_rows,
+            ..
+        } = *earnings.rows();
+        let accrued_from = move || Source::rows(T_ACCRUALS, rows).filter("employee", emp);
+
+        let mut c = ex.calc();
         let base = c.amount("alimonyBaseFrom", part.alimony_base, move || {
             Source::rows(T_ACCRUALS, alimony_rows)
                 .filter("employee", emp)
                 .filter("alimonyBase", "true")
         });
-        let parts = taxes(&mut c);
-        let taxes_v = rules::taxes_sum_t(&mut c, &parts);
-        let taxable_v = taxable(&mut c);
-        let v = rules::alimony_net_t(&mut c, &base, &taxes_v, &taxable_v);
+        let base = if protected.in_alimony.is_zero() {
+            base
+        } else {
+            let protected = c.amount("protectedIncome", protected.in_alimony, accrued_from);
+            c.sub(&base, &protected)
+        };
+        let v = earnings.after_taxes_t(&mut c, &base);
         let v = c.because(v, from_reason(from));
-        let alimony = (v.amount(), c.finish(rule::DEDUCTION_BASE, &v));
+        let share = Base::finish(c, &v);
+
         // The earnings from the date after the taxes in their share of the accrued earnings.
-        let mut c = self.ex.calc();
-        let part_v = c.amount("accruedFrom", part.accrued, earnings);
-        let parts = taxes(&mut c);
+        let mut c = ex.calc();
+        let part_v = c.amount("accruedFrom", part.accrued, accrued_from);
+        let part_v = if protected.all.is_zero() {
+            part_v
+        } else {
+            let protected = c.amount("protectedIncome", protected.all, accrued_from);
+            c.sub(&part_v, &protected)
+        };
+        let parts = earnings.taxes_t(&mut c);
         let taxes_v = rules::taxes_sum_t(&mut c, &parts);
-        let whole = accrued(&mut c);
+        let whole = earnings.accrued_t(&mut c);
         let v = rules::part_after_taxes_t(&mut c, &part_v, &taxes_v, &whole, from_reason(from));
-        let net = (v.amount(), c.finish(rule::DEDUCTION_BASE, &v));
+        let net = Base::finish(c, &v);
+
         // The accrued earnings from the date (the trade union dues).
-        let mut c = self.ex.calc();
-        let v = c.amount("accruedFrom", part.accrued, earnings);
+        let mut c = ex.calc();
+        let v = c.amount("accruedFrom", part.accrued, accrued_from);
         let v = c.because(v, from_reason(from));
-        let accrued = (v.amount(), c.finish(rule::DEDUCTION_BASE, &v));
+        let accrued = Base::finish(c, &v);
         FromBases {
-            alimony,
+            share,
             net,
             accrued,
         }
@@ -335,16 +393,15 @@ impl PaymentInputs<'_> {
 
 /// The trace of the amount due of an order in a percentage of the earnings from the date (field
 /// `due`, rule `payroll.deduction_limits`): the percentage `pct` of the order applied to the base
-/// from the date. The caller reads the field «Відсоток» and decides what an order without it
-/// withholds.
+/// from the date.
 pub(super) fn percent_due_t(
     ex: Explain<'_>,
     o: &DeductionOrder,
-    pct: kernel::Percent,
-    base: &(Amount, Option<Trace>),
+    pct: Percent,
+    base: &Base,
 ) -> (Amount, Option<Trace>) {
     let mut c = ex.calc();
-    let net = c.child("net", base.1.clone(), base.0);
+    let net = base.child(&mut c, "net");
     let pct_v = c.percent("percent", pct.value(), || o.source("percent"));
     let v = rules::percent_of_t(&mut c, &net, &pct_v);
     (v.amount(), c.finish(rule::DEDUCTION_LIMITS, &v))
@@ -398,8 +455,8 @@ mod tests {
         // 12–16.10.2026 (Mon–Fri) are 5 working days of the 7 calendar days 12–18.10; from 15.10 it
         // is 2 of 5.
         let mut r = AccrualRow::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Period::of(day(10, 1)),
             Amount::new(dec!(5000)),
         );
@@ -421,8 +478,8 @@ mod tests {
     #[test]
     fn the_exempt_part_follows_the_amount() {
         let mut r = AccrualRow::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Period::of(day(10, 1)),
             Amount::new(dec!(1000)),
         );

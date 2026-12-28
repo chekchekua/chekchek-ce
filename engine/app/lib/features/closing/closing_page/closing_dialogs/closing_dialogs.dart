@@ -15,7 +15,7 @@ import '../../closing_impact_panel/closing_impact_panel.dart';
 import '../../closing_models.dart';
 import '../../closing_plan.dart';
 import '../../closing_steps_view.dart';
-import '../../diagnostic_view.dart';
+import '../../../../core/ui/diagnostic_view/diagnostic_view.dart';
 import '../../../../core/format/plural.dart';
 
 /// Highlighted note inside a confirmation dialog.
@@ -50,6 +50,7 @@ Future<bool?> showCloseMonthDialog(
   required ClosingPlan plan,
   required bool reclose,
   String? notEnded,
+  String? held,
   String? org,
 }) {
   return showAppDialog<bool>(
@@ -59,6 +60,7 @@ Future<bool?> showCloseMonthDialog(
       plan: plan,
       reclose: reclose,
       notEnded: notEnded,
+      held: held,
       org: org,
     ),
   );
@@ -70,6 +72,7 @@ class _CloseMonthDialog extends ConsumerStatefulWidget {
     required this.plan,
     required this.reclose,
     this.notEnded,
+    this.held,
     this.org,
   });
 
@@ -82,6 +85,9 @@ class _CloseMonthDialog extends ConsumerStatefulWidget {
 
   /// The warning that the month has not ended yet ([notEndedNotice]).
   final String? notEnded;
+
+  /// Why the month goes on by the former calculation ([HeldMonth.text]).
+  final String? held;
 
   @override
   ConsumerState<_CloseMonthDialog> createState() => _CloseMonthDialogState();
@@ -122,12 +128,11 @@ class _CloseMonthDialogState extends ConsumerState<_CloseMonthDialog> {
         children: [
           Text(
             widget.reclose
-                ? 'Після закриття місяця його дані змінено. Перезакриття '
-                      'заново виконає кроки закриття й замінить їхні рухи '
-                      'в документі «Закриття місяця».'
-                : 'Буде виконано регламентні операції: курсові різниці, '
-                      'амортизацію, перевірки собівартості, ПДВ і зарплати, '
-                      'визначення фінансового результату. Рухи записуються '
+                ? 'Перезакриття заново виконає кроки закриття й замінить '
+                      'їхні рухи в документі «Закриття місяця».'
+                : 'Буде виконано регламентні операції, які стосуються '
+                      'організації, і визначено фінансовий результат. Рухи '
+                      'записуються '
                       'документом «Закриття місяця»; повторне закриття '
                       'замінює їх.',
           ),
@@ -150,6 +155,8 @@ class _CloseMonthDialogState extends ConsumerState<_CloseMonthDialog> {
             ),
           if (widget.notEnded case final notice?)
             _Notice(key: const Key('close-month-not-ended'), text: notice),
+          if (widget.held case final held?)
+            _Notice(key: const Key('close-month-held'), text: held),
           if (plan.progress case final progress?)
             _Notice(
               key: const Key('close-month-resumed'),
@@ -211,7 +218,15 @@ class _CloseMonthDialogState extends ConsumerState<_CloseMonthDialog> {
 
 /// What a run of a plan ended with.
 class PlanRun {
-  const PlanRun({this.reports = const [], this.error, this.stopped = false});
+  const PlanRun({
+    this.closes = const [],
+    this.reports = const [],
+    this.error,
+    this.stopped = false,
+  });
+
+  /// The months the confirmed plan closes, in order.
+  final List<Period> closes;
 
   /// The steps done, in order; the last one may have failed.
   final List<PlanStepReport> reports;
@@ -228,7 +243,20 @@ class PlanRun {
       !stopped &&
       reports.isNotEmpty &&
       !reports.last.failed &&
-      reports.last.next == null;
+      reports.last.next == null &&
+      unclosed.isEmpty;
+
+  /// The months of the plan that the run has not closed.
+  List<Period> get unclosed => [
+    for (final period in closes)
+      if (!reports.any(
+        (r) => r.month != null && !r.failed && r.step.period == period,
+      ))
+        period,
+  ];
+
+  /// The reason the server gives for ending the plan before its last month.
+  String? get reason => reports.lastOrNull?.stopped;
 }
 
 /// The progress of a plan run, for [showPlanRunDialog]: the step in progress
@@ -367,27 +395,59 @@ class _PlanRunDialogState extends State<_PlanRunDialog> {
 /// A report for the reopened months that was already exported to the tax
 /// office.
 class FiledReport {
-  const FiledReport(this.line, {this.deadline});
+  const FiledReport(
+    this.line, {
+    this.form = '',
+    this.deadline,
+    this.rejected = false,
+  });
 
   /// «Декларація з ПДВ за Січень 2026 (J0200126…xml)».
   final String line;
 
+  /// The code of the form («J1201016»).
+  final String form;
+
   /// The filing deadline (`YYYY-MM-DD`); `null` for a form made for a document
-  /// (a tax invoice or an adjustment) rather than a report for the period.
+  /// (a tax invoice, a clarifying calculation, a notice of hiring) rather than
+  /// a report for the period.
   final String? deadline;
+
+  /// The tax office did not accept the file, so the report is not filed.
+  final bool rejected;
+
+  /// A tax invoice or its adjustment (J12010…, J12012…): corrected only by an
+  /// adjustment (п. 192.1 ПКУ).
+  bool get isTaxInvoice => _isForm('12010') || _isForm('12012');
+
+  /// A clarifying calculation of VAT (J02170…): corrected by another one.
+  bool get isClarifying => _isForm('02170');
+
+  /// Whether the form is [code] without the letter of the payer (J or F).
+  bool _isForm(String code) => form.startsWith(code, form.isEmpty ? 0 : 1);
 }
 
 /// The reminder of [filed] reports: «звітний новий» while the deadline of a
-/// report runs, «уточнюючий» after it (п. 50.1 ПКУ); the forms of documents
-/// (ПН, РК) are neither.
+/// report runs, «уточнюючий» after it (п. 50.1 ПКУ). A report the tax office did
+/// not accept is not filed, so it is filed again as «Звітний». The forms of
+/// documents are neither: a tax invoice is corrected by an adjustment, a
+/// clarifying calculation by another one, and the rest (a notice of hiring)
+/// holds no figures of the closing, so it is not named. A form of a document
+/// that was not accepted has nothing to correct.
 String filedReportsText(List<FiledReport> filed, String today) {
   final before = <String>[];
   final after = <String>[];
-  final documents = <String>[];
+  final taxInvoices = <String>[];
+  final clarifying = <String>[];
+  final rejected = <String>[];
   for (final f in filed) {
     final d = f.deadline;
     if (d == null || d.isEmpty) {
-      documents.add(f.line);
+      if (f.rejected) continue;
+      if (f.isTaxInvoice) taxInvoices.add(f.line);
+      if (f.isClarifying) clarifying.add(f.line);
+    } else if (f.rejected) {
+      rejected.add(f.line);
     } else if (today.compareTo(d) > 0) {
       after.add(f.line);
     } else {
@@ -402,8 +462,14 @@ String filedReportsText(List<FiledReport> filed, String today) {
       'Строк подання ще триває: ${before.join('; ')}. Якщо зміни торкнуться '
           'показників, до цієї дати сформуйте «Звітний новий» '
           '(п. 50.1 ПКУ).',
-    if (documents.isNotEmpty)
-      'Вивантажено документи: ${documents.join('; ')}. Це не звітність за '
+    if (rejected.isNotEmpty)
+      'Не прийнято ДПС: ${rejected.join('; ')}. Такий звіт вважається '
+          'неподаним: сформуйте його знову як «Звітний».',
+    if (clarifying.isNotEmpty)
+      'Вивантажено уточнення: ${clarifying.join('; ')}. Якщо зміни торкнуться '
+          'показників, подайте новий уточнюючий розрахунок (п. 50.1 ПКУ).',
+    if (taxInvoices.isNotEmpty)
+      'Вивантажено документи: ${taxInvoices.join('; ')}. Це не звітність за '
           'період: якщо зміни торкнуться такого документа, складіть до нього '
           'розрахунок коригування.',
   ].join(' ');
@@ -427,6 +493,7 @@ Future<bool> showReopenDialog(
   List<String> redone = const [],
 }) {
   final later = months.where((p) => p != target).toList();
+  final reminder = filedReportsText(filed, today);
   return showConfirmDialog(
     context,
     key: const Key('reopen-dialog'),
@@ -447,7 +514,7 @@ Future<bool> showReopenDialog(
                 'Разом з ним буде відкрито пізніші закриті місяці: '
                 '${periodList(later)}.',
           ),
-        if (filed.isNotEmpty)
+        if (reminder.isNotEmpty)
           Padding(
             key: const Key('reopen-filed'),
             padding: const EdgeInsets.only(top: DsSpace.lg),
@@ -455,9 +522,7 @@ Future<bool> showReopenDialog(
               'status:reopen-filed',
               NoticeBanner(
                 tone: StatusTone.info,
-                text:
-                    'Звітність за ці місяці вже вивантажено. '
-                    '${filedReportsText(filed, today)}',
+                text: 'Звітність за ці місяці вже вивантажено. $reminder',
               ),
             ),
           ),
@@ -497,7 +562,9 @@ Future<bool> showCloseYearDialog(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(key: const Key('close-year-steps'), closeYearStepsText(profile)),
+        const Text(key: Key('close-year-steps'), _yearSteps),
+        // The books of an entrepreneur have no result of the year to close.
+        if (!profile.isFop) Text(closeYearResultText(profile)),
         if (unclosed.isNotEmpty)
           _Notice(
             key: const Key('close-year-unclosed'),
@@ -519,13 +586,17 @@ Future<bool> showCloseYearDialog(
   );
 }
 
-/// What the year steps do for [profile] (`ClosingStepScope::YearEnd` and the
-/// result on 31 December): the annual profit tax for its payer, the year's
-/// result 79 → 441 / 442 and the checks.
-String closeYearStepsText(OrgProfile profile) =>
+/// What the closing of a year does besides the months.
+const _yearSteps =
+    'Буде виконано річні кроки закриття й контрольні перевірки обліку.';
+
+/// The entries of the year of a legal entity with the tax of [profile]
+/// (`ClosingStepScope::YearEnd` and the result on 31 December): the annual
+/// profit tax for its payer, the year's result 79 → 441 / 442 and the checks.
+String closeYearResultText(OrgProfile profile) =>
     '${profile.paysProfitTax ? 'Буде визначено річний податок на прибуток, рахунок 79 закрито' : 'Рахунок 79 буде закрито'}'
-    ' на 441 (прибуток) або 442 (збиток) і виконано контрольні '
-    'перевірки: актив дорівнює пасиву, класи 7 і 9 не мають залишків.';
+    ' на 441 (прибуток) або 442 (збиток); перевірки: актив дорівнює пасиву, '
+    'класи 7 і 9 не мають залишків.';
 
 /// The months closed before the year itself (`closing.year.close` closes every
 /// month after the last closed one, in order, prohibiting changes through each

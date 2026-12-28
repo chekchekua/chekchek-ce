@@ -4,14 +4,16 @@
 //! | extension | area | what | registered by |
 //! |---|---|---|---|
 //! | [`TaxStatusOnCard`] | `tax_profile` | today's tax status from the dated history in the card fields `taxSystem`, `vatPayer` (read-only); stored values are kept on save | `tax_profile::register` |
+//! | [`ActivitiesOnCard`] | `tax_profile` | the kinds of activity of today's status in the card table `activities` and its main one (read-only); stored values are kept on save | `tax_profile::register` |
 //! | [`TypicalPolicyOfNew`] | `policy` | the typical accounting policy of a new organization | `policy::register` |
 //!
 //! An extension of the core on a card of the core is not D06: the core is one module with many
 //! areas (`platform/declare/d06_foreign.rs`).
 
-use crate::accounting::catalogs::OrganizationData;
+use crate::accounting::catalogs::{ACTIVITIES, OrganizationData};
 use crate::accounting::kinds::Organization;
 use crate::accounting::policy;
+use crate::accounting::tax_profile::activities;
 use crate::accounting::tax_profile::card::{self, STATUS_FIELDS, STATUS_HINT};
 use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
@@ -103,6 +105,83 @@ impl Extension for TaxStatusOnCard {
         for (f, key) in STATUS.into_iter().zip(STATUS_FIELDS) {
             if let Some(v) = data.remove(key) {
                 out.owner_value(f, v);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The table of the kinds of activity and the mirrors of its main row.
+const ACTIVITY: [TargetField<Of<Organization>>; 3] = [
+    TargetField::core_table(ACTIVITIES),
+    TargetField::owner(<OrganizationData as FieldSet>::F.kved),
+    TargetField::owner(<OrganizationData as FieldSet>::F.kved_name),
+];
+
+/// The keys of [`ACTIVITY`] in the data of the card.
+const ACTIVITY_KEYS: [&str; 3] = [ACTIVITY[0].name(), ACTIVITY[1].name(), ACTIVITY[2].name()];
+
+/// The kinds of activity of today's status on an organization's card (`tax_profile::activities`):
+/// if a status names any, the card shows them read-only, and saving keeps the stored list (the
+/// fallback for the dates before the first such status). With none, the card sets them.
+pub struct ActivitiesOnCard;
+
+impl Extension for ActivitiesOnCard {
+    type On = Of<Organization>;
+    type Fields = NoFields;
+    type Tables = NoTables;
+    const GUARDS: &'static [TargetField<Of<Organization>>] = &ACTIVITY;
+    const FILLS: &'static [TargetField<Of<Organization>>] = &ACTIVITY;
+
+    fn fill(r: &dyn PostingReads, on: &Read<Self>, ext: &mut ExtRow<'_, Self>) -> Result<()> {
+        let Some(stored) = r.catalog_item_opt(&on.item.id)? else {
+            return Ok(());
+        };
+        let Some(shown) = activities::shown_today(r, &stored)? else {
+            return Ok(());
+        };
+        Error::check(
+            activities::changed(&stored, &shown, &on.item)?
+                .into_iter()
+                .collect(),
+        )?;
+        for field in ACTIVITY {
+            ext.restore_stored(r, field)?;
+        }
+        Ok(())
+    }
+
+    fn states(
+        r: &dyn crate::posting::BoundedReads,
+        on: &Read<Self>,
+        _ext: &Draft<Self>,
+        out: &mut States<Self>,
+    ) -> Result<()> {
+        let Some(stored) = r.catalog_item_opt(&on.item.id)? else {
+            return Ok(());
+        };
+        let Some(shown) = activities::shown_today(r, &stored)? else {
+            return Ok(());
+        };
+        let hint = activities::read_only_hint(&stored, &shown)?;
+        for field in ACTIVITY {
+            out.state(field.name(), FieldState::read_only().with_hint(&hint));
+        }
+        Ok(())
+    }
+
+    fn values(
+        r: &dyn PostingReads,
+        on: &Read<Self>,
+        _ext: &Draft<Self>,
+        out: &mut Values<Self>,
+    ) -> Result<()> {
+        let Some(mut shown) = activities::shown_today(r, &on.item)? else {
+            return Ok(());
+        };
+        for (field, key) in ACTIVITY.into_iter().zip(ACTIVITY_KEYS) {
+            if let Some(v) = shown.data.remove(key) {
+                out.owner_value(field, v);
             }
         }
         Ok(())

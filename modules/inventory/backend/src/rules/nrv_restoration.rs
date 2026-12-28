@@ -16,9 +16,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::stock::valued_registers;
-use engine::{
+use module_sdk_ledger::fields::value;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::stock::valued_registers;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
@@ -35,7 +37,7 @@ pub struct NrvRestorationWithinWritedown;
 /// Whether a movement belongs to a revaluation (blank means no; a value that is not a valid mark is
 /// reported as that mark's error).
 fn is_revaluation(m: &StoredMovement) -> Result<bool> {
-    Ok(engine::fields::value::boolean(
+    Ok(value::boolean(
         REVALUE_MARK,
         REVALUE_LABEL,
         m.attrs.as_ref().and_then(|a| a.get(REVALUE_MARK)),
@@ -70,8 +72,8 @@ impl Invariant for NrvRestorationWithinWritedown {
             .outcome(Outcome::Bug)
             .since("0.5.0")
             .cost(Cost::PerRecorder)
-            .registers(&[engine::stock::register::StockRecord::CODE])
-            .legal_paths(&[<crate::documents::InventoryWritedown as engine::typed::Kind>::CODE])
+            .registers(&[StockRecord::CODE])
+            .legal_paths(&[<crate::documents::InventoryWritedown as module_sdk_ledger::typed::Kind>::CODE])
             .violation_test(
                 "modules/inventory/backend/tests/it/rules.rs::a_restoration_beyond_the_write_down_is_rolled_back",
             )
@@ -98,7 +100,7 @@ impl Invariant for NrvRestorationWithinWritedown {
             }
         }
         for (register, item) in items {
-            let Some(v) = engine::stock::valued_register(app, &register) else {
+            let Some(v) = module_sdk_ledger::stock::valued_register(app, &register) else {
                 continue;
             };
             let others = ctx.read.movements(
@@ -134,10 +136,10 @@ impl Invariant for NrvRestorationWithinWritedown {
                         Finding::new(format!(
                             "Номенклатура «{}»: відновлено вартість {} на {} — більше за попередню уцінку {} (перевищення {})",
                             ctx.name(&item),
-                            kernel::format_amount_ua(restored),
-                            kernel::format_date_ua(moment.date),
-                            kernel::format_amount_ua(written),
-                            kernel::format_amount_ua(-carried),
+                            module_sdk_ledger::kernel::format_amount_ua(restored),
+                            module_sdk_ledger::kernel::format_date_ua(moment.date),
+                            module_sdk_ledger::kernel::format_amount_ua(written),
+                            module_sdk_ledger::kernel::format_amount_ua(-carried),
                         ))
                         .key(serde_json::to_value(ItemKey { item: &item })?)
                         .magnitude((-carried).decimal())

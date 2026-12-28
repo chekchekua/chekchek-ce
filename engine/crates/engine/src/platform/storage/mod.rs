@@ -12,10 +12,13 @@
 //!   the core) and that every table the DDL of its migrations creates is declared by it. The schema
 //!   test checks that `sqlite_master` holds exactly the declared tables, and that every index and
 //!   trigger is named after its table (`<table>__ix_…` / `<table>__trg_…`).
+//! * **The rows** a module keeps in its own tables are read and written with the types of the
+//!   contract: [`own`].
 
 pub mod guards;
 pub mod key_indexes;
 pub mod marks;
+pub mod own;
 pub mod projection;
 pub mod tables;
 pub mod tiers;

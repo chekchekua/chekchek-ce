@@ -4,11 +4,11 @@
 //! it), and returns the document recalculated, not saved. It needs the period; the form runs it on
 //! a new draft that has one (`onNew`).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::DocInput;
-use engine::usecase::{Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Rule, Target};
 
 use super::{CORRECTION_FILL, FilledDocument};
 use crate::vat_return::documents::vat_correction::{VAT_CORRECTION, fill_plan};
@@ -39,7 +39,7 @@ impl Query for CorrectionFill {
             }
             fill_plan(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

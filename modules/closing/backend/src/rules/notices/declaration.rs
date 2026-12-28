@@ -4,11 +4,11 @@
 //! steps ([`super::steps`]) and of the package J0100130 ([`super::forms`]): one question of the
 //! books, one code.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 const PKU: &str = "Податковий кодекс України";
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the profit tax return and of the tax on withdrawn capital.
     pub enum ClosingDeclarationNotice {
         /// The tax period is the year (the general conditions with income up to 40 mln, or the

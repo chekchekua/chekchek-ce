@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{World, amt};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 fn line<'a>(decl: &'a Value, code: &str) -> &'a Value {
@@ -359,7 +359,7 @@ fn decrease_registered_in_time_next_month_reduces_the_month_of_the_adjustment() 
 /// 12 000; the nonresident's 7 000,00 is not in 10.4; no tax: line 17 = 0.
 #[test]
 fn line_10_4_finds_the_supplier_of_a_purchase_by_the_role_of_its_field() {
-    use engine::testing::FnDocument;
+    use module_sdk_ledger::testing::FnDocument;
     let t = crate::common::app_with("2026-03-31", |app| {
         app.document(FnDocument::new(
             DocumentTypeMeta::new(
@@ -368,15 +368,15 @@ fn line_10_4_finds_the_supplier_of_a_purchase_by_the_role_of_its_field() {
                 "Акти",
                 "test",
             )
-            .capability(Cap::Supply(engine::settlements::Side::Supplier))
+            .capability(Cap::Supply(module_sdk_ledger::settlements::Side::Supplier))
             .field(
                 FieldMeta::reference("counterparty", "Постачальник", "counterparty")
-                    .party(engine::meta::PartyMeta::default().settles())
+                    .party(module_sdk_ledger::meta::PartyMeta::default().settles())
                     .required(),
             )
             .field(
                 FieldMeta::reference("carrier", "Перевізник", "counterparty")
-                    .party(engine::meta::PartyMeta::default().extra()),
+                    .party(module_sdk_ledger::meta::PartyMeta::default().extra()),
             )
             .field(FieldMeta::reference("contract", "Договір", "contract"))
             .field(FieldMeta::amount("amount", "Сума")),
@@ -410,14 +410,17 @@ fn line_10_4_finds_the_supplier_of_a_purchase_by_the_role_of_its_field() {
         json!({"kind": "FOP", "edrpou": "3100000015", "vatPayer": false}),
     );
     let fop_contract =
-        w.t.contract(w.org, engine::typed::Ref::new(fop), "PURCHASE");
+        w.t.contract(w.org, module_sdk_ledger::typed::Ref::new(fop), "PURCHASE");
     let foreign = w.t.catalog(
         "counterparty",
         "Acme Software GmbH",
         json!({"kind": "NONRESIDENT", "edrpou": "DE811000000", "country": "DE"}),
     );
-    let foreign_contract =
-        w.t.contract(w.org, engine::typed::Ref::new(foreign), "PURCHASE");
+    let foreign_contract = w.t.contract(
+        w.org,
+        module_sdk_ledger::typed::Ref::new(foreign),
+        "PURCHASE",
+    );
     w.t.post_doc(
         "test_supplier_act",
         w.org,

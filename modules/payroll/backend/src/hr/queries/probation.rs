@@ -32,8 +32,9 @@
 //! help).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::hr::documents::business_trip::BUSINESS_TRIP;
 use crate::hr::queries::employment::{Absence, AbsenceKind, Absences, doc_types};
@@ -90,8 +91,7 @@ fn extend(order_end: NaiveDate, mut spans: Vec<(NaiveDate, NaiveDate)>) -> (Naiv
     let mut merged: Vec<(NaiveDate, NaiveDate)> = Vec::new();
     for (from, to) in spans {
         match merged.last_mut() {
-            // saturate: the last representable date has no next day, and nothing comes after it
-            Some(last) if from <= last.1.succ_opt().unwrap_or(last.1) => {
+            Some(last) if from <= dates::next_day(last.1) => {
                 last.1 = last.1.max(to);
             }
             _ => merged.push((from, to)),
@@ -106,7 +106,7 @@ fn extend(order_end: NaiveDate, mut spans: Vec<(NaiveDate, NaiveDate)>) -> (Naiv
         }
         let n = (to - from).num_days() + 1;
         days += n;
-        end = kernel::dates::add_days(end, n);
+        end = dates::add_days(end, n);
     }
     (end, days)
 }
@@ -149,11 +149,13 @@ mod tests {
             ),
             d("2026-06-12")
         );
+
         // An absence starting the day after the end is after the probation.
         assert_eq!(
             shift("2026-06-02", &[("2026-06-03", "2026-06-05")]),
             d("2026-06-02")
         );
+
         // A sick leave inside a vacation counts once: 10–19.03 and 15–22.03 → 13 days.
         assert_eq!(
             shift(
@@ -162,6 +164,7 @@ mod tests {
             ),
             d("2026-06-15")
         );
+
         // Touching spans merge: 10–12.03 and 13–14.03 → 5 days.
         assert_eq!(
             shift(

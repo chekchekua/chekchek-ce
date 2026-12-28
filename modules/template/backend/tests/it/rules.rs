@@ -5,19 +5,21 @@
 //! module's document always writes both), so the violations come from a test document
 //! (`FnDocument::checked`, judged by every rule like a module's document).
 
-use engine::prelude::*;
-use engine::testing::FnDocument;
-use engine::typed::Ref;
 use mod_template::TemplateModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::FnDocument;
+use module_sdk_ledger::typed::Ref;
 use pretty_assertions::assert_eq;
 
 use super::support::{a, q, receipt, world};
 
 /// The template plus a test document that posts `qty` / `amount` to 023 and moves the register by
 /// `moved` (`None` means no movement).
-fn with_test_document(moved: Option<(&'static str, &'static str)>) -> engine::testing::TestApp {
-    engine::testing::TestApp::builder()
-        .platform(print::PrintModule)
+fn with_test_document(
+    moved: Option<(&'static str, &'static str)>,
+) -> module_sdk_ledger::testing::TestApp {
+    module_sdk_ledger::testing::TestApp::builder()
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(TemplateModule)
         .configure(move |app| {
             app.document(
@@ -59,7 +61,7 @@ fn with_test_document(moved: Option<(&'static str, &'static str)>) -> engine::te
 }
 
 /// The rule codes that a 1008 names.
-fn violated(err: &engine::testing::RpcError) -> Vec<String> {
+fn violated(err: &module_sdk_ledger::testing::RpcError) -> Vec<String> {
     assert_eq!(err.code, 1008, "{}", err.message);
     err.data["violations"]
         .as_array()
@@ -69,7 +71,9 @@ fn violated(err: &engine::testing::RpcError) -> Vec<String> {
         .collect()
 }
 
-fn post_test_document(t: &mut engine::testing::TestApp) -> engine::testing::RpcError {
+fn post_test_document(
+    t: &mut module_sdk_ledger::testing::TestApp,
+) -> module_sdk_ledger::testing::RpcError {
     let org = t.org("ТОВ «Тест»");
     let owner = t.counterparty("Поклажодавець");
     let item = t.goods("Цінність");
@@ -199,15 +203,17 @@ fn the_integrity_check_finds_nothing_after_the_operations() {
 /// The template module with its own test document: the rules judge only the documents of the
 /// module, and a document is the module's only when the module registers it (`App::build` rejects
 /// one registered on behalf of another module, D01).
-struct TemplateWith<F: Fn(&mut engine::ModuleBuilder<'_>)>(F);
+struct TemplateWith<F: Fn(&mut module_sdk_ledger::ModuleBuilder<'_>)>(F);
 
-impl<F: Fn(&mut engine::ModuleBuilder<'_>)> engine::Module for TemplateWith<F> {
-    fn manifest(&self) -> engine::Manifest {
+impl<F: Fn(&mut module_sdk_ledger::ModuleBuilder<'_>)> module_sdk_ledger::Module
+    for TemplateWith<F>
+{
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
         // The template with a type of the test: the registrations of a test (no obligations of a
         // module for `test_valued`, no namespace of its code).
         TemplateModule.manifest().of_tests()
     }
-    fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
+    fn register(&self, m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
         TemplateModule.register(m);
         (self.0)(m)
     }
@@ -222,69 +228,74 @@ impl<F: Fn(&mut engine::ModuleBuilder<'_>)> engine::Module for TemplateWith<F> {
 fn with_valued_test_document(
     amount_of: fn(Qty, Price) -> Amount,
     total: Option<&'static str>,
-) -> engine::testing::TestApp {
-    engine::testing::TestApp::builder()
-        .platform(print::PrintModule)
-        .module(TemplateWith(move |m: &mut engine::ModuleBuilder<'_>| {
-            m.document(
-                FnDocument::new(
-                    DocumentTypeMeta::of("test_valued", "Тест", "Тести")
-                        .moves(&["template.balance"])
-                        .field(FieldMeta::reference(
-                            "owner",
-                            "Поклажодавець",
-                            "counterparty",
-                        ))
-                        .table(TableMeta::new(
-                            "goods",
-                            "Цінності",
-                            vec![
-                                FieldMeta::reference("item", "Цінність", "item"),
-                                FieldMeta::qty("qty", "Кількість"),
-                                FieldMeta::price("price", "Ціна"),
-                            ],
-                        ))
-                        .total("total", "Разом"),
-                    move |ctx, doc| {
-                        let chart = ctx.chart()?;
-                        let owner = doc.header.req_id("owner", "")?;
-                        let mut set = MovementSet::new();
-                        for row in doc.rows("goods") {
-                            let item = row.req_id("item", "")?;
-                            let qty = row.get_qty("qty")?;
-                            let amount = amount_of(qty, row.get_price("price")?);
-                            set.entry(
-                                GlEntry::debit_only("023", amount)
-                                    .dr_by_kind(&chart, [("item", item), ("counterparty", owner)])
-                                    .dr_qty(qty),
-                            );
-                            set.movement(mod_template::registers::movement(
-                                1,
-                                Ref::new(owner),
-                                Ref::new(item),
-                                qty,
-                                amount,
-                            ));
+) -> module_sdk_ledger::testing::TestApp {
+    module_sdk_ledger::testing::TestApp::builder()
+        .platform(module_sdk_ledger::print::PrintModule)
+        .module(TemplateWith(
+            move |m: &mut module_sdk_ledger::ModuleBuilder<'_>| {
+                m.document(
+                    FnDocument::new(
+                        DocumentTypeMeta::of("test_valued", "Тест", "Тести")
+                            .moves(&["template.balance"])
+                            .field(FieldMeta::reference(
+                                "owner",
+                                "Поклажодавець",
+                                "counterparty",
+                            ))
+                            .table(TableMeta::new(
+                                "goods",
+                                "Цінності",
+                                vec![
+                                    FieldMeta::reference("item", "Цінність", "item"),
+                                    FieldMeta::qty("qty", "Кількість"),
+                                    FieldMeta::price("price", "Ціна"),
+                                ],
+                            ))
+                            .total("total", "Разом"),
+                        move |ctx, doc| {
+                            let chart = ctx.chart()?;
+                            let owner = doc.header.req_id("owner", "")?;
+                            let mut set = MovementSet::new();
+                            for row in doc.rows("goods") {
+                                let item = row.req_id("item", "")?;
+                                let qty = row.get_qty("qty")?;
+                                let amount = amount_of(qty, row.get_price("price")?);
+                                set.entry(
+                                    GlEntry::debit_only("023", amount)
+                                        .dr_by_kind(
+                                            &chart,
+                                            [("item", item), ("counterparty", owner)],
+                                        )
+                                        .dr_qty(qty),
+                                );
+                                set.movement(mod_template::registers::movement(
+                                    1,
+                                    Ref::new(owner),
+                                    Ref::new(item),
+                                    qty,
+                                    amount,
+                                ));
+                            }
+                            Ok(set)
+                        },
+                    )
+                    .with_recalc(move |_ctx, doc| {
+                        if let Some(t) = total {
+                            doc.totals = Row::new();
+                            doc.totals.put("total", a(t));
                         }
-                        Ok(set)
-                    },
-                )
-                .with_recalc(move |_ctx, doc| {
-                    if let Some(t) = total {
-                        doc.totals = Row::new();
-                        doc.totals.put("total", a(t));
-                    }
-                    Ok(())
-                })
-                .checked(),
-            );
-        }))
+                        Ok(())
+                    })
+                    .checked(),
+                );
+            },
+        ))
         .build()
 }
 
 fn post_valued(
-    t: &mut engine::testing::TestApp,
-) -> std::result::Result<Value, engine::testing::RpcError> {
+    t: &mut module_sdk_ledger::testing::TestApp,
+) -> std::result::Result<Value, module_sdk_ledger::testing::RpcError> {
     let org = t.org("ТОВ «Тест»");
     let owner = t.counterparty("Поклажодавець");
     let item = t.goods("Цінність");

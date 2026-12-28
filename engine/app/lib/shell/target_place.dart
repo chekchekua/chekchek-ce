@@ -5,7 +5,7 @@ import '../core/models/target.dart';
 import '../features/closing/closing_routes.dart';
 import 'app_shell/command_palette/command_palette.dart' show processorLocation;
 import 'month_of_address.dart';
-import 'routes.dart';
+import '../core/routes.dart';
 
 /// Where a [Target] opens in this client: the same screen that the menu, Ctrl+K
 /// or a link in a form opens (`AppRoutes`), not a separate address.
@@ -126,6 +126,7 @@ TargetPlace targetPlace(
     TargetRoute(
       AppRoutes.auditJournal(user: user, entity: entity, entityId: entityId),
     ),
+  ServiceTarget(:final code) => TargetRoute(AppRoutes.connectedService(code)),
 };
 
 String? _noScreen(String _, String? _) => null;

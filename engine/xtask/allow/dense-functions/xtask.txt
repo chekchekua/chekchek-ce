@@ -1,0 +1,34 @@
+# The zone `xtask` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/xtask/src/checks/blank_fills.rs 1
+engine/xtask/src/checks/coupling.rs 2
+engine/xtask/src/checks/deps.rs 2
+engine/xtask/src/checks/edition.rs 1
+engine/xtask/src/checks/fold_reads.rs 2
+engine/xtask/src/checks/foreign_sql.rs 3
+engine/xtask/src/checks/law_literals.rs 3
+engine/xtask/src/checks/layers.rs 1
+engine/xtask/src/checks/leaves.rs 1
+engine/xtask/src/checks/module_surface.rs 1
+engine/xtask/src/checks/ports.rs 2
+engine/xtask/src/checks/settings_scope.rs 1
+engine/xtask/src/checks/silent_fallbacks.rs 4
+engine/xtask/src/checks/sql_format.rs 5
+engine/xtask/src/checks/writer_sql.rs 1
+engine/xtask/src/contract.rs 1
+engine/xtask/src/lexer.rs 1
+engine/xtask/src/lint_census.rs 2
+engine/xtask/src/main.rs 1
+engine/xtask/src/modules/generate.rs 1
+engine/xtask/src/modules/manifest.rs 1
+engine/xtask/src/modules/mod.rs 7
+engine/xtask/src/modules/scaffold.rs 2
+engine/xtask/src/rules/account_literals.rs 4
+engine/xtask/src/rules/disallowed_methods.rs 1
+engine/xtask/src/rules/literal_codes.rs 1
+engine/xtask/src/rules/mod.rs 1
+engine/xtask/src/rules/table_names.rs 2
+engine/xtask/src/rules/witness_types.rs 2
+engine/xtask/src/sweep.rs 1
+engine/xtask/src/workspace.rs 4

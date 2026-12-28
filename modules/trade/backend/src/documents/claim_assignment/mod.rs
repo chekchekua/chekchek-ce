@@ -39,41 +39,35 @@
 
 mod advance_right;
 pub mod model;
+mod posting;
 
 pub mod print {
     pub mod claim_assignment_act;
 }
 
-use engine::caps::ChangeBasis;
-use engine::document::Phase;
-use engine::field_states::FieldState;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::{Moved, Transfer};
-use engine::typed::{Account, DocDraft, FromBasis, Remainder, Taken};
-use engine::typed::{Ref, TypedRow};
-use kernel::Valued;
+use module_sdk_ledger::caps::ChangeBasis;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
 
 use super::codes::{CLAIM_ASSIGNMENT, PURCHASE_RECEIPT, SALES_INVOICE};
-use super::common::party_change::{
-    advance_vat, hryvnia_resident, no_advance, no_debt, other_contract, other_subs, positive,
-    validation_messages, within_advance, within_debt, within_paid_advance,
-};
-use super::common::{Deal, SettlementMove, Side, collect, load_deal, settlement_balance};
+use super::common::party_change::{hryvnia_resident, positive, validation_messages};
+use super::common::{Deal, Side, collect, load_deal};
 use super::purchase_receipt::PurchaseReceipt;
 use super::sales_invoice::SalesInvoice;
-use crate::model::accounts::TradeAccounts;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{AssignmentRole, ClaimAssignment, ClaimAssignmentHeader, ClaimAssignmentTotals};
+use module_sdk_ledger::notice::Notice;
 
 /// The fields of the header.
-const F: <ClaimAssignmentHeader as engine::typed::FieldSet>::Ids = ClaimAssignmentHeader::F;
+const F: <ClaimAssignmentHeader as module_sdk_ledger::typed::FieldSet>::Ids =
+    ClaimAssignmentHeader::F;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(ClaimAssignmentType)
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(module_sdk_ledger::settlements::register::RULES)
         .typed::<ClaimAssignment>()
         .based_on::<SalesInvoice>()
         .based_on::<PurchaseReceipt>();
@@ -84,7 +78,7 @@ impl FromBasis<SalesInvoice> for ClaimAssignment {
     fn from_basis(
         basis: &DocDraft<SalesInvoice>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -104,7 +98,7 @@ impl FromBasis<PurchaseReceipt> for ClaimAssignment {
     fn from_basis(
         basis: &DocDraft<PurchaseReceipt>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -122,15 +116,15 @@ impl FromBasis<PurchaseReceipt> for ClaimAssignment {
 pub struct ClaimAssignmentType;
 
 /// Returns the liabilities of п. 198.5 ПКУ that the posted assignments of a supplier's advance owe
-/// on a later credit of a registration ([`engine::ports::AssignedAdvances`]): the assignments of
-/// the right to the goods of the advance (`ADVANCE_ASSIGNOR`) of its contract, dated from the day
-/// the supplier drew up the tax invoice to the credit.
+/// on a later credit of a registration ([`module_sdk_ledger::ports::AssignedAdvances`]): the
+/// assignments of the right to the goods of the advance (`ADVANCE_ASSIGNOR`) of its contract, dated
+/// from the day the supplier drew up the tax invoice to the credit.
 pub(crate) fn advance_owed(
     ctx: &dyn PostingReads,
     org: &Id,
-    credit: &engine::ports::AdvanceCredit,
+    credit: &module_sdk_ledger::ports::AdvanceCredit,
     lock: Option<Date>,
-) -> Result<Vec<engine::ports::AssignedAdvanceCharge>> {
+) -> Result<Vec<module_sdk_ledger::ports::AssignedAdvanceCharge>> {
     let k = ClaimAssignmentHeader::K;
     let keys = vec![
         k.counterparty.is(credit.counterparty),
@@ -167,7 +161,7 @@ pub(crate) fn advance_owed(
         if parts.is_empty() {
             continue;
         }
-        out.push(engine::ports::AssignedAdvanceCharge {
+        out.push(module_sdk_ledger::ports::AssignedAdvanceCharge {
             assignment: doc.id,
             date: doc.date,
             locked: lock.is_some_and(|l| doc.date <= l),
@@ -271,7 +265,7 @@ impl DocumentType for ClaimAssignmentType {
             "Відступлення права вимоги",
             "Відступлення права вимоги",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL])
         .moves(&["settlements", "vat_events"])
         .capability(Cap::PartyChange(ChangeBasis::Agreement))
         .number_prefix("ВВ-")
@@ -279,7 +273,9 @@ impl DocumentType for ClaimAssignmentType {
         .based_on(&[SALES_INVOICE, PURCHASE_RECEIPT])
         // The base document only fills in the parties: the assignment moves the original party's
         // contract balance.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(
+            module_sdk_ledger::caps::BasisDeal::Fills,
+        ))
         // The assignment moves the claim that the base document left on its date, so it is not
         // dated before that document.
         .base_date(BaseDate::consumes(
@@ -292,7 +288,11 @@ impl DocumentType for ClaimAssignmentType {
         .totals_of::<ClaimAssignmentTotals>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate: a draft without the amount has a zero total
         let amount = doc.header.read(F.amount)?.unwrap_or(Amount::ZERO);
         doc.totals.write(ClaimAssignmentTotals::F.total, amount);
@@ -303,7 +303,7 @@ impl DocumentType for ClaimAssignmentType {
     /// creditor, the debtor).
     fn view(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
@@ -341,7 +341,7 @@ impl DocumentType for ClaimAssignmentType {
     /// (1001, all at once). A missing notice to the debtor (ЦКУ ст. 516 ч. 2) is a warning.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -431,322 +431,6 @@ impl DocumentType for ClaimAssignmentType {
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let role = role(doc)?;
-        let amount = doc.header.read_req(F.amount)?;
-        // saturate: without a price the assignment is without compensation (пп. 14.1.255 ПКУ); the
-        // check below requires the price from the new creditor
-        let price = doc.header.read(F.price)?.unwrap_or(Amount::ZERO);
-        let content = format!("Відступлення права вимоги, {}", doc.number);
-        let acc = TradeAccounts::from_policy(&ctx.policy()?)?;
-        let chart = ctx.chart()?;
-        let mut set = MovementSet::new();
-        let (old, new) = deals(ctx, doc)?;
-        match (role, old, new) {
-            (AssignmentRole::Assignor, Some(debtor), _) => {
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(debtor.counterparty),
-                    engine::typed::Ref::new(debtor.contract),
-                    Side::Customer,
-                )?;
-                let mut errors: Vec<FieldError> =
-                    within_debt(amount, &before, Side::Customer, F.amount.name())
-                        .into_iter()
-                        .collect();
-                let assignee = doc.header.read_req(F.new_counterparty)?;
-                let assignee_contract = other_contract(
-                    ctx,
-                    assignee,
-                    doc.header.read(F.new_contract)?,
-                    F.new_contract.name(),
-                    &mut errors,
-                )?;
-                Error::check(errors)?;
-                // пп. 196.1.5 ПКУ: the assignment is not an object of VAT, its price is the volume
-                // of line 5 of the VAT return and of table 1 of Д4
-                if price.is_positive() && ctx.is_vat_payer(&doc.org, doc.date)? {
-                    set.movement(not_object_event(
-                        ctx,
-                        doc,
-                        assignee,
-                        assignee_contract,
-                        price,
-                    )?);
-                }
-                // The price the new creditor owes us is the income from the sale of the claim.
-                if price.is_positive() {
-                    set.entry(
-                        GlEntry::between(
-                            engine::acc::OTHER_DEBTORS.account(),
-                            engine::acc::OTHER_CURRENT_ASSET_SALES_INCOME.account(),
-                            price,
-                        )
-                        .dr_subs(other_subs(assignee, assignee_contract))
-                        .content(content.clone()),
-                    );
-                }
-                // The claim leaves the books at its face value, as the cost of the claim sold.
-                let entry = GlEntry::between(
-                    engine::acc::COST_OF_MATERIALS_SOLD.account(),
-                    Account::parse(
-                        acc.settlements
-                            .debt(Side::Customer, debtor.foreign_accounts()),
-                        &chart,
-                    )?,
-                    amount,
-                )
-                .cr_subs(debtor.parties())
-                .content(content);
-                SettlementMove::of(&debtor, Side::Customer)
-                    .sign(-1)
-                    .valued(Valued::in_uah(amount))
-                    .vat(before.debt_vat_share(amount))
-                    .entry(entry)
-                    .post(&mut set);
-            }
-            (AssignmentRole::Debtor, Some(from), Some(to)) => {
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(from.counterparty),
-                    engine::typed::Ref::new(from.contract),
-                    Side::Supplier,
-                )?;
-                let taker = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(to.counterparty),
-                    engine::typed::Ref::new(to.contract),
-                    Side::Supplier,
-                )?;
-                let errors: Vec<FieldError> =
-                    within_debt(amount, &before, Side::Supplier, F.amount.name())
-                        .into_iter()
-                        .chain(no_advance(&taker, F.new_contract.name()))
-                        .collect();
-                Error::check(errors)?;
-                let (entry, movements) = engine::settlements::transfer(
-                    &acc.settlements,
-                    &Transfer {
-                        side: Side::Supplier,
-                        moved: Moved::Debt,
-                        from: &from,
-                        to: &to,
-                        amount,
-                        vat: before.debt_vat_share(amount),
-                    },
-                    content,
-                );
-                set.entry(entry);
-                for m in movements {
-                    set.movement(m);
-                }
-            }
-            (AssignmentRole::AdvanceDebtor, Some(from), Some(to)) => {
-                // The advance received with its VAT passes to the new buyer; no tax document
-                // (п. 187.1, 192.1, пп. 196.1.5 ПКУ).
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(from.counterparty),
-                    engine::typed::Ref::new(from.contract),
-                    Side::Customer,
-                )?;
-                let taker = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(to.counterparty),
-                    engine::typed::Ref::new(to.contract),
-                    Side::Customer,
-                )?;
-                let errors: Vec<FieldError> = within_advance(amount, &before, F.amount.name())
-                    .into_iter()
-                    .chain(no_debt(&taker, F.new_contract.name()))
-                    .collect();
-                Error::check(errors)?;
-                let vat = before.advance_vat_share(amount);
-                let (entry, movements) = engine::settlements::transfer(
-                    &acc.settlements,
-                    &Transfer {
-                        side: Side::Customer,
-                        moved: Moved::Advance,
-                        from: &from,
-                        to: &to,
-                        amount,
-                        vat,
-                    },
-                    content.clone(),
-                );
-                set.entry(entry);
-                for m in movements {
-                    set.movement(m);
-                }
-                if vat.is_positive() {
-                    advance_vat(ctx, Side::Customer, &from, &to, vat, &content, &mut set)?;
-                }
-            }
-            (AssignmentRole::AdvanceAssignor, Some(supplier), _) => {
-                // The advance leaves the books, and the tax credit of its VAT is compensated
-                // (пп. «а» п. 198.5 ПКУ).
-                let before = settlement_balance(
-                    ctx,
-                    engine::typed::Ref::new(supplier.counterparty),
-                    engine::typed::Ref::new(supplier.contract),
-                    Side::Supplier,
-                )?;
-                let mut errors: Vec<FieldError> =
-                    within_paid_advance(amount, &before, F.amount.name())
-                        .into_iter()
-                        .collect();
-                let buyer = doc.header.read_req(F.new_counterparty)?;
-                let buyer_contract = other_contract(
-                    ctx,
-                    buyer,
-                    doc.header.read(F.new_contract)?,
-                    F.new_contract.name(),
-                    &mut errors,
-                )?;
-                Error::check(errors)?;
-                let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-                // пп. 196.1.5 ПКУ: the price is the volume of line 5 of the VAT return
-                if price.is_positive() && payer {
-                    set.movement(not_object_event(ctx, doc, buyer, buyer_contract, price)?);
-                }
-                if price.is_positive() {
-                    set.entry(
-                        GlEntry::between(
-                            engine::acc::OTHER_DEBTORS.account(),
-                            engine::acc::OTHER_CURRENT_ASSET_SALES_INCOME.account(),
-                            price,
-                        )
-                        .dr_subs(other_subs(buyer, buyer_contract))
-                        .content(content.clone()),
-                    );
-                }
-                // The assigned advance leaves the books as the cost of the claim sold; for the
-                // first event, the advance given away is consumed (`Cover::transfer`).
-                let entry = GlEntry::between(
-                    engine::acc::COST_OF_MATERIALS_SOLD.account(),
-                    Account::parse(acc.settlements.advance(Side::Supplier), &chart)?,
-                    amount,
-                )
-                .cr_subs(supplier.parties())
-                .content(content);
-                SettlementMove::of(&supplier, Side::Supplier)
-                    .valued(Valued::in_uah(amount))
-                    .vat(before.advance_vat_share(amount))
-                    .entry(entry)
-                    .post(&mut set);
-                if payer {
-                    let advance = before.advance();
-                    let now = advance_right::assigned(
-                        ctx,
-                        doc,
-                        &supplier,
-                        (advance_right::credit_held(ctx, &supplier)?, amount, advance),
-                    )?;
-                    advance_right::post(ctx, doc, &supplier, (amount, now), None, &mut set)?;
-                    // A tax invoice on the advance registered after the assignment gives
-                    // liabilities in the period the credit arises (п. 198.5 ПКУ); all of them
-                    // together are no more than the VAT of the part assigned.
-                    let mut left = (advance_right::part_vat(ctx, doc, &supplier, amount)? - now)
-                        .max_of(Amount::ZERO);
-                    for (date, credit) in advance_right::credit_later(ctx, doc, &supplier)? {
-                        let later = advance_right::share(credit, amount, advance).min_of(left);
-                        left -= later;
-                        advance_right::post(
-                            ctx,
-                            doc,
-                            &supplier,
-                            (amount, later),
-                            Some(date),
-                            &mut set,
-                        )?;
-                    }
-                }
-            }
-            (AssignmentRole::Assignee, _, _) => {
-                let mut errors = Vec::new();
-                let assignor = doc.header.read_req(F.counterparty)?;
-                let assignor_contract = other_contract(
-                    ctx,
-                    assignor,
-                    doc.header.read(F.contract)?,
-                    F.contract.name(),
-                    &mut errors,
-                )?;
-                let debtor = doc.header.read_req(F.new_counterparty)?;
-                let debtor_contract = other_contract(
-                    ctx,
-                    debtor,
-                    doc.header.read(F.new_contract)?,
-                    F.new_contract.name(),
-                    &mut errors,
-                )?;
-                if !price.is_positive() {
-                    errors.push(F.price.error(
-                        "Зазначте ціну, за яку ми набуваємо вимогу: за нею вимогу визнають активом (НП(С)БО 10 п. 5)",
-                    ));
-                }
-                Error::check(errors)?;
-                // The acquired claim is an asset at its cost, which is the price (НП(С)БО 13 п. 29,
-                // НП(С)БО 10 п. 5 (unverified)); the excess of the face value is income when it is
-                // collected (НП(С)БО 15 п. 5).
-                set.entry(
-                    GlEntry::between(
-                        engine::acc::OTHER_DEBTORS.account(),
-                        engine::acc::OTHER_CREDITORS.account(),
-                        price,
-                    )
-                    .dr_subs(other_subs(debtor, debtor_contract))
-                    .cr_subs(other_subs(assignor, assignor_contract))
-                    .content(content),
-                );
-            }
-            (
-                AssignmentRole::Assignor
-                | AssignmentRole::Debtor
-                | AssignmentRole::AdvanceDebtor
-                | AssignmentRole::AdvanceAssignor,
-                _,
-                _,
-            ) => {
-                return Err(Error::internal(
-                    "сторони відступлення права вимоги не прочитано",
-                ));
-            }
-        }
-        Ok(set)
+        posting::post(ctx, doc)
     }
-}
-
-/// The name of the operation in table 1 of Д4 (графа 2).
-const NOT_OBJECT_OPERATION: &str = "Відступлення права вимоги";
-
-/// The norm of the Code in table 1 of Д4 (графа 3): «операції з … відступлення права вимоги»
-/// are not an object of VAT (пп. 196.1.5 ПКУ).
-const NOT_OBJECT_NORM: &str = "пп. 196.1.5 ПКУ";
-
-/// The `vat_events` event `NOT_OBJECT` for the sale of a claim by its original creditor: the price,
-/// without VAT, to the new creditor and its contract.
-fn not_object_event(
-    ctx: &PostingCtx<'_>,
-    doc: &Document,
-    assignee: Ref<Counterparty>,
-    assignee_contract: Option<Ref<Contract>>,
-    price: Amount,
-) -> Result<RegMovement> {
-    use engine::vat::attrs::VatEventAttrs;
-    use engine::vat::{VAT_EVENT_NOT_OBJECT, VAT_NOT_OBJECT, VatEvent, VatRate, VatRates};
-    let rates = VatRates::on(ctx, doc.date)?;
-    // The operation and its norm go into графи 2 and 3 of table 1 of Д4.
-    let attrs = VatEventAttrs {
-        vat_rate: Some(VatRate::NotObject),
-        doc_type: Some(CLAIM_ASSIGNMENT.to_string()),
-        not_object_operation: Some(NOT_OBJECT_OPERATION.to_string()),
-        not_object_norm: Some(NOT_OBJECT_NORM.to_string()),
-        ..VatEventAttrs::default()
-    };
-    Ok(VatEvent::out(VAT_EVENT_NOT_OBJECT)
-        .party(assignee.id(), assignee_contract.map(|c| c.id()))
-        .amounts(price, Amount::ZERO)
-        .rate(&rates, VAT_NOT_OBJECT)
-        .attrs(attrs)
-        .movement())
 }

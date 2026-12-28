@@ -5,17 +5,20 @@
 //! the draft is that card (`id`) with the section «Транспортний податок» turned on.
 
 use crate::model::catalogs::{LandPlot, RealEstate};
-use engine::acc;
-use engine::access::CatAction;
-use engine::access::Perm;
-use engine::assets::FixedAsset;
-use engine::assets::FixedAssetData;
-use engine::core_catalogs::Vehicle;
-use engine::core_catalogs::{VehicleData, VehicleType};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, TypedRow};
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::core_catalogs::{VehicleData, VehicleType};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -28,7 +31,7 @@ use crate::model::catalogs::{
 /// does not know `mod-fuel`; the key is the one the core's card shows.
 const FUEL_ACCOUNTING: &str = "fuelAccounting";
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ObjectFromAssetInput {
         asset: ["required", "uuid"],
@@ -38,7 +41,7 @@ engine::input! {
 
 /// The kind of the object of taxation (`kind`): the catalog of its card — a land plot, real
 /// estate or the vehicle card of the core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum ObjectKind {
     #[value(code = LAND_PLOT, label = "Земельна ділянка")]
     LandPlot,
@@ -110,15 +113,19 @@ impl Query for TaxObjectNew {
         &[("asset", "Основний засіб"), ("kind", "Вид об'єкта")];
     /// An unknown fixed asset.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ObjectFromAssetInput;
     type Output = Draft;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: ObjectFromAssetInput, ctx: &engine::ReadCtx<'_>) -> Result<Draft> {
+    fn execute(
+        &self,
+        input: ObjectFromAssetInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Draft> {
         let asset = ctx.catalog_item_of(FIXED_ASSET, &input.asset)?;
         let card = asset.data_draft::<FixedAssetData>().strict()?;
         let kind = input.kind.get();
@@ -159,7 +166,7 @@ impl Query for TaxObjectNew {
         let address = card.expense;
         let expense_item = address
             .as_ref()
-            .and_then(|a| a.analytics.get(engine::kinds::ExpenseItem::CODE))
+            .and_then(|a| a.analytics.get(ExpenseItem::CODE))
             .map(Ref::new);
         match kind {
             ObjectKind::LandPlot => {
@@ -179,12 +186,12 @@ impl Query for TaxObjectNew {
                 // A vehicle card keeps the fuel's expense item in its address and the tax's one
                 // separately.
                 let without_item = match &address {
-                    Some(a) => Some(engine::analytics::CostAddress::new(
+                    Some(a) => Some(CostAddress::new(
                         a.account.clone(),
-                        engine::analytics::Analytics::of(
+                        Analytics::of(
                             a.analytics
                                 .iter()
-                                .filter(|(k, _)| k.as_str() != engine::kinds::ExpenseItem::CODE)
+                                .filter(|(k, _)| k.as_str() != ExpenseItem::CODE)
                                 .map(|(k, v)| (k.as_str(), *v)),
                         )?,
                     )),
@@ -213,7 +220,10 @@ impl Query for TaxObjectNew {
 
 /// The vehicle card (not marked for deletion) of the fixed asset `asset`, if there is one; a
 /// damaged reference to the asset in a card is the error of its field.
-fn vehicle_of(ctx: &engine::ReadCtx<'_>, asset: &CatalogItem) -> Result<Option<CatalogItem>> {
+fn vehicle_of(
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    asset: &CatalogItem,
+) -> Result<Option<CatalogItem>> {
     for v in ctx.catalog_items(VEHICLE, asset.org.as_ref())? {
         if !v.deletion_mark && v.data.read(VehicleData::F.asset)? == Some(Ref::new(asset.id)) {
             return Ok(Some(v));

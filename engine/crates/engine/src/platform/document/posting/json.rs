@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use crate::ctx::ReadCtx;
 use crate::document::Document;
 use crate::error::{Error, FieldError, Result};
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
+use crate::platform::document::was_comment;
+use crate::platform::ext::values;
 use crate::validation;
 
 use super::pipeline::row_label;
@@ -76,7 +79,7 @@ impl ReadCtx<'_> {
     ) -> Result<Value> {
         let mut v = self.document_json(doc)?;
         if !notices.is_empty() {
-            v["choiceNotices"] = serde_json::to_value(notices)?;
+            DocumentKey::ChoiceNotices.set(&mut v, serde_json::to_value(notices)?);
         }
         Ok(v)
     }
@@ -102,6 +105,7 @@ impl ReadCtx<'_> {
         let mut doc = doc.clone();
         let meta = self.app().document_meta(&doc.doc_type).cloned();
         if let Some(meta) = &meta {
+            was_comment::show(meta, &mut doc);
             // Load the names for every reference of the document in one query (`CallMemo`).
             let mut ids = std::collections::HashSet::new();
             crate::platform::memo::ref_ids(&meta.fields, &doc.header, &mut ids);
@@ -120,6 +124,7 @@ impl ReadCtx<'_> {
                     }
                 }
             }
+            values::enrich_document(self, &mut doc)?;
         }
         let mut v = serde_json::to_value(&doc)?;
         crate::document::party::decorate(self, original, &mut v)?;
@@ -130,7 +135,7 @@ impl ReadCtx<'_> {
             )));
         };
         obj.insert(
-            "typeLabel".into(),
+            DocumentKey::TypeLabel.key().into(),
             // saturate: a stored document of a type no module registers has no label; the API shows its code only
             json!(meta.as_ref().map(|m| m.label.clone()).unwrap_or_default()),
         );
@@ -140,21 +145,27 @@ impl ReadCtx<'_> {
         }
         if let Ok(ty) = self.app().document_type(&doc.doc_type) {
             if let Some(extra) = ty.extra_json(self, &doc)? {
-                obj.insert("extra".into(), extra);
+                obj.insert(DocumentKey::Extra.key().into(), extra);
             }
             // The state in the books, shown next to the posting status.
             if let Some(state) = ty.business_state(self, &doc)? {
-                obj.insert("businessState".into(), serde_json::to_value(&state)?);
+                obj.insert(
+                    DocumentKey::BusinessState.key().into(),
+                    serde_json::to_value(&state)?,
+                );
             }
         }
         // The foreign currency of the amounts and the totals, by the rule shared with the journal
         // and the print (`engine::fx::document_currency`); the form shows it next to `total`.
         let currency = self.app().document_currency(self, original)?;
         if currency != crate::platform::ledger::info::UAH {
-            obj.insert("currency".into(), json!(currency));
+            obj.insert(DocumentKey::Currency.key().into(), json!(currency));
         }
         if !warnings.is_empty() {
-            obj.insert("warnings".into(), serde_json::to_value(&warnings)?);
+            obj.insert(
+                DocumentKey::Warnings.key().into(),
+                serde_json::to_value(&warnings)?,
+            );
         }
         let authors: Option<(Option<Id>, Option<Id>)> = rusqlite::OptionalExtension::optional(
             self.conn()
@@ -164,8 +175,14 @@ impl ReadCtx<'_> {
                 .query_row([doc.id], |r| Ok((r.get(0)?, r.get(1)?))),
         )?;
         if let Some((created, updated)) = authors {
-            obj.insert("createdBy".into(), self.author_json(created.as_ref())?);
-            obj.insert("updatedBy".into(), self.author_json(updated.as_ref())?);
+            obj.insert(
+                DocumentKey::CreatedBy.key().into(),
+                self.author_json(created.as_ref())?,
+            );
+            obj.insert(
+                DocumentKey::UpdatedBy.key().into(),
+                self.author_json(updated.as_ref())?,
+            );
         }
         Ok(v)
     }

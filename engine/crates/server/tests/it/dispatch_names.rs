@@ -114,7 +114,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The files the test reads, relative to `src/`.
+/// The files the test reads, relative to `src/`: not the table, nor the tests of the dispatcher.
 fn dispatcher_files() -> Vec<String> {
     let mut all = Vec::new();
     files(&src(), &mut all);
@@ -127,7 +127,7 @@ fn dispatcher_files() -> Vec<String> {
                 .into_owned()
         })
         .filter(|f| !f.starts_with("usecases/") || f == "usecases/mod.rs")
-        .filter(|f| f != "rpc/features.rs")
+        .filter(|f| f != "rpc/features.rs" && f != "rpc/tests.rs")
         .collect();
     out.sort();
     out
@@ -368,6 +368,10 @@ fn the_dispatcher_of_the_server_names_no_method_outside_the_table() {
     let read = dispatcher_files();
     for must in [
         "rpc.rs",
+        "rpc/engine_path.rs",
+        "rpc/server_path.rs",
+        "rpc/plan.rs",
+        "dispatch.rs",
         "lib.rs",
         "access.rs",
         "ctx.rs",

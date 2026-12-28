@@ -1,0 +1,21 @@
+# The zone `mod-fuel` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/fuel/backend/src/calculators/fuel_conditional.rs 1
+modules/fuel/backend/src/documents/fuel_norm_order/posting.rs 1
+modules/fuel/backend/src/documents/fuel_norm_order/print/fuel_norm_order.rs 2
+modules/fuel/backend/src/documents/fuel_norm_order/validate.rs 2
+modules/fuel/backend/src/documents/fuel_writeoff_act/mod.rs 2
+modules/fuel/backend/src/documents/fuel_writeoff_act/print/fuel_writeoff_act.rs 2
+modules/fuel/backend/src/documents/waybill/calc.rs 1
+modules/fuel/backend/src/documents/waybill/print/mod.rs 1
+modules/fuel/backend/src/documents/waybill/validate.rs 1
+modules/fuel/backend/src/domain/norms.rs 1
+modules/fuel/backend/src/extensions/vehicle.rs 1
+modules/fuel/backend/src/model/catalogs/fuel_coefficient_kind.rs 1
+modules/fuel/backend/src/model/norms_in_force.rs 1
+modules/fuel/backend/src/model/tank.rs 1
+modules/fuel/backend/src/queries/norm_calc.rs 1
+modules/fuel/backend/src/reports/fuel_waybill_journal.rs 1
+modules/fuel/backend/src/rules/consumption.rs 1
+modules/fuel/backend/src/rules/tank.rs 1

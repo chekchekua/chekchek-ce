@@ -4,7 +4,8 @@
 //!   of the month equals the work in progress that the closing levels valued (`production.calc`,
 //!   resource `wip`). Норма: НП(С)БО 16 п. 11 (собівартість виробленої продукції — прямі витрати,
 //!   ЗВВ); НП(С)БО 9 п. 6 абз. 3 (незавершене виробництво — запаси); Інструкція № 291, рах. 23
-//!   (аналітика за видами виробництв, статтями витрат, видами продукції). The step
+//!   (аналітика за видами виробництв, статтями витрат, видами продукції). What the later steps
+//!   take off 23 (the capitalization of a development) is not counted. The step
 //!   `production.final_check` calls this rule (one check, one rule);
 //! * `production.wip_not_credit`: 23 has no credit balance per division and product after steps
 //!   34–38: the actual cost of the output is never more than the costs of the product (Інструкція
@@ -12,21 +13,21 @@
 //!   output; there is no direct norm on the sign (unverified)). Before the levels, the planned cost
 //!   of the output may exceed the costs, so the rule looks only at the months the levels closed.
 
-use engine::acc;
+use module_sdk_ledger::acc;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::typed::RegisterRecord;
 use serde::Serialize;
 
 use super::json_of;
-use crate::closing::{link_card_23, money, step};
+use crate::closing::{codes_from_final_check, link_card_23, money};
 use crate::domain::calc::Sub;
 use crate::queries::month_data::MonthData;
 use crate::registers::{self, CalcRecord};
@@ -93,7 +94,7 @@ pub(super) fn month_in(ctx: &CheckCtx<'_>, org: &Id, period: Period) -> Result<R
 }
 
 fn month(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Month> {
-    let data = MonthData::load(ctx, org, period, &[step::FINAL_CHECK])?;
+    let data = MonthData::load(ctx, org, period, &codes_from_final_check(ctx.app()))?;
     let mut wip: BTreeMap<(Sub, Sub), Amount> = BTreeMap::new();
     for m in ctx.movements(
         &MovementQuery::new(CalcRecord::CODE, *org)
@@ -190,13 +191,13 @@ impl Invariant for WipMatchesLedger {
                     ))
                     .cause("Після кроків виробництва на 23 записано проводки (або змінено документи) поза закриттям")
                     .fix("Перезакрийте місяць")
-                    .link(link_card_23(org, period, &k.0))
+                    .link(link_card_23(org, period, &k.0)?)
                     .at(period.last_day())
                     .key(json_of(&WipKey {
                         division: &k.0,
                         product: &k.1,
                         month: period.to_string(),
-                    }))
+                    })?)
                     .details(json_of(&WipDetails {
                         division: &k.0,
                         product: &k.1,
@@ -204,7 +205,7 @@ impl Invariant for WipMatchesLedger {
                         wip: w,
                         difference: l - w,
                         month: period.to_string(),
-                    })),
+                    })?),
                 );
             }
         }
@@ -274,24 +275,24 @@ impl Invariant for WipNotCredit {
                         data.settings(&k.0)?.name,
                         product_name(ctx, &k.1),
                         money(-*l),
-                        kernel::format_date_ua(period.last_day())
+                        module_sdk_ledger::kernel::format_date_ua(period.last_day())
                     ))
                     .cause("Фактична собівартість, списана з 23 (випуск, зворотні відходи, супутня продукція, брак), більша за витрати на продукт; або витрати віднесено на інший продукт чи підрозділ")
                     .fix("Перевірте звіти виробництва, акти про брак, вимоги й нарахування на продукт і перезакрийте місяць")
-                    .link(link_card_23(org, period, &k.0))
+                    .link(link_card_23(org, period, &k.0)?)
                     .at(period.last_day())
                     .key(json_of(&WipKey {
                         division: &k.0,
                         product: &k.1,
                         month: period.to_string(),
-                    }))
+                    })?)
                     .magnitude((-*l).decimal())
                     .details(json_of(&CreditDetails {
                         division: &k.0,
                         product: &k.1,
                         ledger: *l,
                         month: period.to_string(),
-                    })),
+                    })?),
                 );
             }
         }

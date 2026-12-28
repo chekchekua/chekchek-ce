@@ -1,0 +1,51 @@
+{
+  "method": "analytics.revenueMethod.list",
+  "examples": [
+    {
+      "name": "Способи визнання доходу й оцінки витрат проєкту «Гамма» з їхніми датами",
+      "description": "Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 10 «Способи визнання доходу й оцінки витрат проєкту «Гамма» з їхніми датами»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "costObject",
+          "value": "$gamma"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "costObject": "$gamma",
+          "methods": [
+            {
+              "validFrom": "2026-12-01",
+              "method": "STAGE_OF_COMPLETION",
+              "hourPrice": null,
+              "unbilledBefore": null
+            }
+          ],
+          "estimates": [
+            {
+              "validFrom": "2026-11-01",
+              "expectedCosts": "400000.00"
+            },
+            {
+              "validFrom": "2027-01-01",
+              "expectedCosts": "480000.00"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "closing/accrued-revenue-by-stage",
+        "step": 10,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

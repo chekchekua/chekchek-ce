@@ -30,7 +30,7 @@
             }
           ],
           "all": false,
-          "count": 1513,
+          "count": 1785,
           "permissions": [
             {
               "code": "document:assets.commissioning:READ",
@@ -90,7 +90,7 @@
           "givenBy": []
         },
         "x-truncated": {
-          "/permissions": 1510
+          "/permissions": 1782
         }
       },
       "x-source": {
@@ -194,6 +194,58 @@
       "x-source": {
         "case": "access/user-roles-open-roles",
         "step": 3,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Прав собі сервіс не додає",
+      "description": "Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 10 «Прав собі сервіс не додає»",
+      "params": [
+        {
+          "name": "user",
+          "value": "$user:Звіти для власника"
+        },
+        {
+          "name": "roles",
+          "value": [
+            "administrator"
+          ]
+        }
+      ],
+      "error": {
+        "code": 1007,
+        "message": "Немає права «Користувачі й ролі». Ваші ролі: Лише перегляд. Право дає роль «Адміністратор». Зверніться до адміністратора бази.",
+        "data": {
+          "reason": "NO_PERMISSION",
+          "permission": "special:admin_users",
+          "roles": [
+            {
+              "code": "viewer",
+              "label": "Лише перегляд"
+            }
+          ],
+          "grantedBy": [
+            {
+              "code": "administrator",
+              "label": "Адміністратор"
+            }
+          ],
+          "method": "access.userRoles.set",
+          "object": {
+            "kind": "special",
+            "code": "admin_users",
+            "label": "Користувачі й ролі"
+          },
+          "action": {
+            "code": null,
+            "label": "Користувачі й ролі"
+          },
+          "kind": "FORBIDDEN"
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-rights",
+        "step": 10,
         "implicit": false
       }
     }

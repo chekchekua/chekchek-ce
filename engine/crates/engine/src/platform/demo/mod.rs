@@ -84,7 +84,7 @@ use crate::error::{Error, Result};
 /// A bump also makes «Дозаповнити» reject every full demo database of the users, including those on
 /// a test server, so the gate `upgrade` fails on it
 /// (`upgrade::a_volume_demo_base_of_the_previous_release_goes_on_after_the_upgrade`,
-/// `upgrade::a_volume_base_is_closed_again_by_the_server_after_its_start`). Other changes of the
+/// `upgrade::a_volume_base_is_checked_by_the_server_after_its_start`). Other changes of the
 /// generators keep the version: a database begun by an older build continues with the new
 /// generators. The prebuilt images need no bump, because their key holds the version of the program
 /// (`server::demo_image::Manifest::mismatch`).

@@ -2,7 +2,7 @@ code = "sample"
 name = "План витрат за об'єктами (приклад)"
 tier = "extension"
 type = "SampleModule"
-sdk = "1.x"
+sdk = "2.x"
 # the template of an extension: `cargo xtask modules new <code>` copies it
 example = true
 

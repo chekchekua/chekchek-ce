@@ -5,12 +5,12 @@
 //! 4163:2020; the layout carries «(перевірити)» in its subtitle.
 
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::disciplinary_action::DisciplinaryActionHeader;
 use crate::hr::documents::disciplinary_removal::{DISCIPLINARY_REMOVAL, DisciplinaryRemovalHeader};
 use crate::hr::print::common::{FREE_FORM, employee_of, executor, hr_officer, unverified};
@@ -65,11 +65,10 @@ impl PrintForm for DisciplinaryRemovalOrder {
                     .header
                     .read(DisciplinaryActionHeader::F.kind)?
                     .map(|k| k.label())
-                    // saturate: print: a blank kind prints as a blank cell of the form
-                    .unwrap_or_default();
+                    .or_blank();
                 format!(
                     "{}, оголошене наказом {} від {}",
-                    format::in_sentence(kind),
+                    format::in_sentence(&kind),
                     src.number,
                     fmt_date(src.date)
                 )
@@ -85,9 +84,7 @@ impl PrintForm for DisciplinaryRemovalOrder {
             employee: p,
             division,
             action,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            basis: doc.header.read(f.basis)?.unwrap_or_default(),
+            basis: doc.header.read_or_default(f.basis)?,
             law: "ч. 2 ст. 151 КЗпП: працівник не допустив нового порушення трудової дисципліни і проявив себе як сумлінний працівник.".to_string(),
             head: head_signature(&org),
             signatures: [

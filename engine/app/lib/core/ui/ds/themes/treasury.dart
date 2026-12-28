@@ -187,7 +187,7 @@ abstract final class TreasuryTheme {
     // The page accents, since a chart is drawn on a white page.
     chartSeries: [
       _pageGeneral,
-      _pageMoney,
+      Color(0xFF008F76), // the teal of «гроші», greener than the navy
       _pagePurchases,
       _pagePeople,
       _pageTaxes,

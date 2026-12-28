@@ -4,10 +4,10 @@
 //! the rounded running total and what the period already has ([`crate::queries::accrual`]).
 
 use chrono::NaiveDate;
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use kernel::{CurAmount, Valued};
+use module_sdk_ledger::kernel::{CurAmount, Valued};
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::model::contract::FinContract;
 

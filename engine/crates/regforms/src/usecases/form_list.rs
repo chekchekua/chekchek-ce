@@ -93,6 +93,10 @@ pub struct FormInfo {
     /// Document type the form is made for (tax invoice), if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_document: Option<String>,
+    /// The cards of a catalog the form is made for as well (a gig contract for the notice of
+    /// hire), if any: `document` of the request is then the id of the card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_card: Option<crate::package::CardBasis>,
     /// States the XSD of the form supports.
     pub states: Vec<DocState>,
     pub annexes: Vec<FormRef>,
@@ -279,7 +283,12 @@ pub fn filing(
     let start = engine::closing::accounting_start(ctx, org)?;
     let profile = ctx.org_profile(org)?;
     let tax_status = tax_status_of(&f.package, by_month.as_ref(), start, None);
-    Ok(Some(filed_of(&f.package, profile.as_ref(), &tax_status)))
+    let by_status = filed_of(&f.package, profile.as_ref(), &tax_status);
+    let Some((year, _)) = by_month.filter(|_| by_status.is_ok()) else {
+        return Ok(Some(by_status));
+    };
+    let periods = periods_filed(ctx, &f.package, org, year)?;
+    Ok(Some(some_period(periods.as_deref())))
 }
 
 /// The statuses of the months of a period, in order and without repeats.
@@ -425,6 +434,165 @@ fn refuse_hidden_area(
     }
 }
 
+/// What the list tells about each form: for an organization and a year (when they are given), on
+/// today. Everything read from the database is read once for all forms.
+struct Asked<'c> {
+    ctx: &'c (dyn engine::InteractiveReads + 'c),
+    /// The books of the organization of a year, whose periods are looked through.
+    computed: Option<(&'c ReadCtx<'c>, kernel::Id, Year)>,
+    /// The statuses of the year's months.
+    by_month: Option<(Year, Vec<Vec<engine::tax_profile::DatedTaxStatus>>)>,
+    start: Option<chrono::NaiveDate>,
+    /// The journal of submissions: the filing state of every cell.
+    book: Option<crate::filing::FilingBook>,
+    /// The profile of the organization (the status on today); a form is judged by the statuses of
+    /// its periods of the year.
+    profile: Option<engine::sections::OrgProfile>,
+    /// The п. 49.18 ПКУ deadline days in force today.
+    cal: engine::calendar::NormCalendar,
+    today: chrono::NaiveDate,
+}
+
+impl<'c> Asked<'c> {
+    fn load(
+        phase: &engine::usecase::Phase<'c>,
+        org: Option<kernel::Id>,
+        year: Option<Year>,
+    ) -> Result<Self> {
+        let ctx = phase.bounded();
+        let computed = match (org, year) {
+            (Some(org), Some(year)) => {
+                // The organization and the year make the call a computation (`speed_of`).
+                let books = phase.scan().ok_or_else(|| {
+                    engine::Error::internal(
+                        "regforms.form.list з організацією й роком — обчислення",
+                    )
+                })?;
+                Some((books, org, year))
+            }
+            _ => None,
+        };
+        Ok(Asked {
+            ctx,
+            by_month: computed
+                .map(|(_, org, year)| {
+                    engine::tax_profile::history::statuses_by_month(ctx, &org, year.get())
+                        .map(|months| (year, months))
+                })
+                .transpose()?,
+            start: match org {
+                Some(org) => engine::closing::accounting_start(ctx, &org)?,
+                None => None,
+            },
+            book: computed
+                .map(|(_, org, _)| crate::filing::book(ctx, &org))
+                .transpose()?,
+            profile: match org {
+                Some(org) => ctx.org_profile(&org)?,
+                None => None,
+            },
+            cal: engine::calendar::NormCalendar::load(ctx)?,
+            today: ctx.today(),
+            computed,
+        })
+    }
+
+    fn form_info(&self, f: &registry::RegisteredForm) -> Result<FormInfo> {
+        let (ctx, p) = (self.ctx, &f.package);
+        let module_label = module_label_of(ctx, &f.module);
+        let tax_status = tax_status_of(p, self.by_month.as_ref(), self.start, self.book.as_ref());
+        let filed_periods = self.filed_periods(p)?;
+        let filed = filed_of(p, self.profile.as_ref(), &tax_status)
+            .and_then(|()| some_period(filed_periods.as_deref()));
+        let area = area_of(ctx, f, &module_label);
+        Ok(FormInfo {
+            code: p.code.clone(),
+            title: p.title.clone(),
+            module: f.module.clone(),
+            module_label,
+            format: p.format,
+            norm: p.norm.clone(),
+            period_kinds: p.period_kinds.clone(),
+            valid_from: p.valid_from,
+            valid_to: p.valid_to,
+            per_document: p.per_document.clone(),
+            per_card: p.per_card.clone(),
+            states: states_of(p),
+            annexes: p.annexes.iter().map(|c| form_ref(c, Some(p))).collect(),
+            linked: p.linked.iter().map(|c| form_ref(c, None)).collect(),
+            fields: p.specs(&p.code).to_vec(),
+            tables: p.tables_of(&p.code).to_vec(),
+            graphs: p.graphs_of(&p.code).to_vec(),
+            deadline_days: deadline_rules(&self.cal, p, self.today)?,
+            source: p.source.clone(),
+            params: p.params.clone(),
+            deadline_in_period: p
+                .deadline_in_period_on(ctx, self.today)?
+                .map(|(month, day)| DeadlineDay { month, day }),
+            tax_status,
+            period_deadlines: p.period_deadlines(ctx)?,
+            filed_periods,
+            deadline_text: p.deadline_text(),
+            visible: filed.is_ok(),
+            hidden_reason: filed.err(),
+            area: area.code,
+            area_label: area.label,
+            payer_kind: p.payer,
+        })
+    }
+
+    /// The periods of the year the organization files the form for, by the rule of its module
+    /// ([`FormPackage::filed_for`]); `None` without the rule.
+    fn filed_periods(&self, p: &FormPackage) -> Result<Option<Vec<ReportPeriod>>> {
+        match self.computed {
+            Some((books, org, year)) => periods_filed(books, p, &org, year),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The periods of `year` the organization files the form for ([`FormPackage::filed_for`]); `None`
+/// without the rule.
+fn periods_filed(
+    ctx: &ReadCtx<'_>,
+    p: &FormPackage,
+    org: &kernel::Id,
+    year: Year,
+) -> Result<Option<Vec<ReportPeriod>>> {
+    if p.filed_for.is_none() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for period in periods_of(year, &p.period_kinds) {
+        if p.files_period(ctx, org, &period)? {
+            out.push(period);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A form filed for no period of the year is not a form of the organization in it.
+fn some_period(filed: Option<&[ReportPeriod]>) -> std::result::Result<(), String> {
+    match filed {
+        Some([]) => Err("Організація не подає цієї форми за жоден період року".into()),
+        Some(_) | None => Ok(()),
+    }
+}
+
+/// The states a document of the form can have (its schema has their marks).
+fn states_of(p: &FormPackage) -> Vec<DocState> {
+    schemas::schema(&p.code)
+        .map(|s| {
+            [DocState::Original, DocState::New, DocState::Clarifying]
+                .into_iter()
+                .filter(|st| autofill::state_problem(&s, *st).is_none())
+                .collect()
+        })
+        // saturate: a form without a readable schema has no state to file (the start of the
+        // program refuses such a package: `FormPackage::problems`)
+        .unwrap_or_default()
+}
+
 impl Query for RegformsFormList {
     const NAME: &'static str = "regforms.form.list";
     /// Any signed-in user, but the list holds only the forms the caller may view
@@ -461,7 +629,6 @@ impl Query for RegformsFormList {
             .into_iter()
             .filter(|f| crate::access::can(ctx, &f.package.code, crate::access::VIEW))
             .collect();
-        // The statuses of the year's months are read once for all forms.
         let year = input
             .year
             .map(|y| {
@@ -471,101 +638,8 @@ impl Query for RegformsFormList {
                     .map_err(|e| engine::Error::field("year", e))
             })
             .transpose()?;
-        let by_month = match (input.org, year) {
-            (Some(org), Some(year)) => Some((
-                year,
-                engine::tax_profile::history::statuses_by_month(ctx, &org, year.get())?,
-            )),
-            _ => None,
-        };
-        let start = match input.org {
-            Some(org) => engine::closing::accounting_start(ctx, &org)?,
-            None => None,
-        };
-        // The journal of submissions, read once: the filing state of every cell.
-        let book = match (input.org, year) {
-            (Some(org), Some(_)) => Some(crate::filing::book(ctx, &org)?),
-            _ => None,
-        };
-        // The profile of the organization (the status on today); a form is judged by the statuses
-        // of its periods of the year.
-        let profile = match input.org {
-            Some(org) => ctx.org_profile(&org)?,
-            None => None,
-        };
-        // The п. 49.18 ПКУ deadline days in force today.
-        let cal = engine::calendar::NormCalendar::load(ctx)?;
-        let today = ctx.today();
-        forms
-            .iter()
-            .map(|f| {
-                let p = &f.package;
-                let module_label = module_label_of(ctx, &f.module);
-                let states = schemas::schema(&p.code)
-                    .map(|s| {
-                        [DocState::Original, DocState::New, DocState::Clarifying]
-                            .into_iter()
-                            .filter(|st| autofill::state_problem(&s, *st).is_none())
-                            .collect()
-                    })
-                    // saturate: a form without a description of periods offers none
-                    .unwrap_or_default();
-                let tax_status = tax_status_of(p, by_month.as_ref(), start, book.as_ref());
-                let filed = filed_of(p, profile.as_ref(), &tax_status);
-                let area = area_of(ctx, f, &module_label);
-                let filed_periods = match (input.org, year, p.filed_for.is_some()) {
-                    (Some(org), Some(year), true) => {
-                        // The organization and the year make the call a computation (`speed_of`):
-                        // the books of the year are read.
-                        let Some(books) = phase.scan() else {
-                            return Err(engine::Error::internal(
-                                "regforms.form.list з організацією й роком — обчислення",
-                            ));
-                        };
-                        let mut out = Vec::new();
-                        for period in periods_of(year, &p.period_kinds) {
-                            if p.files_period(books, &org, &period)? {
-                                out.push(period);
-                            }
-                        }
-                        Some(out)
-                    }
-                    _ => None,
-                };
-                Ok(FormInfo {
-                    code: p.code.clone(),
-                    title: p.title.clone(),
-                    module: f.module.clone(),
-                    module_label,
-                    format: p.format,
-                    norm: p.norm.clone(),
-                    period_kinds: p.period_kinds.clone(),
-                    valid_from: p.valid_from,
-                    valid_to: p.valid_to,
-                    per_document: p.per_document.clone(),
-                    states,
-                    annexes: p.annexes.iter().map(|c| form_ref(c, Some(p))).collect(),
-                    linked: p.linked.iter().map(|c| form_ref(c, None)).collect(),
-                    fields: p.specs(&p.code).to_vec(),
-                    tables: p.tables_of(&p.code).to_vec(),
-                    graphs: p.graphs_of(&p.code).to_vec(),
-                    deadline_days: deadline_rules(&cal, p, today)?,
-                    source: p.source.clone(),
-                    params: p.params.clone(),
-                    deadline_in_period: p
-                        .deadline_in_period_on(ctx, today)?
-                        .map(|(month, day)| DeadlineDay { month, day }),
-                    tax_status,
-                    period_deadlines: p.period_deadlines(ctx)?,
-                    filed_periods,
-                    deadline_text: p.deadline_text(),
-                    visible: filed.is_ok(),
-                    hidden_reason: filed.err(),
-                    area: area.code,
-                    area_label: area.label,
-                    payer_kind: p.payer,
-                })
-            })
-            .collect()
+
+        let asked = Asked::load(phase, input.org.map(|org| *org), year)?;
+        forms.iter().map(|f| asked.form_info(f)).collect()
     }
 }

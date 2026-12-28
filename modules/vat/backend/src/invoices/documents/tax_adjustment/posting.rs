@@ -1,9 +1,9 @@
 //! Posting of `vat.tax_adjustment`: an increase on the document date, a decrease on its
 //! registration in ЄРПН, the tax credit of an adjustment of a tax invoice of type 14.
 
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use super::TaxAdjustmentHeader;
 use crate::invoices::documents::TAX_ADJUSTMENT;
@@ -26,24 +26,37 @@ const H: <TaxAdjustmentHeader as FieldSet>::Ids = TaxAdjustmentHeader::F;
 /// `None` while it is not registered (ПКУ пп. 192.1.1, останній абзац).
 pub fn decrease_registered_on(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Date>> {
     Ok(
-        erpn::submission_in(ctx, &doc.org, engine::typed::AnyDocRef(doc.id))?
+        erpn::submission_in(ctx, &doc.org, module_sdk_ledger::typed::AnyDocRef(doc.id))?
             .filter(|r| r.status == erpn::Submitted::Registered)
             .and_then(|r| r.registered_at),
     )
 }
 
-/// Entry of a registered decreasing adjustment: Dt 641 (ПДВ) Ct 643 (counterparty, contract),
-/// dated with the registration date (`None` before the registration, and for an adjustment of
-/// the annual recalculation of the share, which books nothing).
-pub fn decrease_entry(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<GlEntry>> {
+/// Whether a decreasing adjustment lowers the liabilities by its registration (Дт 641 Кт 643):
+/// until then its VAT waits on the debit of 643, whoever registers it, the buyer or the supplier
+/// (пп. 192.1.1 ПКУ, останній абзац).
+pub fn decreases_by_registration(ctx: &dyn PostingReads, doc: &Document) -> Result<bool> {
     // An adjustment of a redundant tax invoice (тип причини 20) books nothing: the correct tax
     // invoice carries the liabilities of its supply.
     if doc.doc_type != TAX_ADJUSTMENT || !super::is_decrease(doc)? || super::is_redundant(doc)? {
-        return Ok(None);
+        return Ok(false);
+    }
+    // A lower price for a non-payer does not lower the liabilities.
+    if super::non_payer::keeps_liabilities(ctx, doc)? {
+        return Ok(false);
     }
     // An adjustment of the annual recalculation of the share (п. 199.4 ПКУ): the recalculation
     // booked the decrease (red storno Дт 949 Кт 641) in the last period of the year (п. 199.5).
-    if crate::vat_return::share_recalc::is_recalc_adjustment(ctx, doc)? {
+    Ok(!crate::vat_return::share_recalc::is_recalc_adjustment(
+        ctx, doc,
+    )?)
+}
+
+/// Entry of a registered decreasing adjustment: Dt 641 (ПДВ) Ct 643 (counterparty, contract),
+/// dated with the registration date (`None` before the registration, and for an adjustment that
+/// books nothing, [`decreases_by_registration`]).
+pub fn decrease_entry(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<GlEntry>> {
+    if !decreases_by_registration(ctx, doc)? {
         return Ok(None);
     }
     let Some(on) = decrease_registered_on(ctx, doc)? else {
@@ -61,8 +74,10 @@ pub fn decrease_entry(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<G
     };
     // The registration closes «зменшення, що чекає реєстрації РК» for any reason (a return, a lower
     // price, a refunded advance, the minimum base).
-    let pending =
-        engine::vat::balance_kind::kind_ref(ctx, engine::vat::Kind643::PendingAdjustment)?;
+    let pending = module_sdk_ledger::vat::balance_kind::kind_ref(
+        ctx,
+        module_sdk_ledger::vat::Kind643::PendingAdjustment,
+    )?;
     Ok(Some(
         acc::entry(
             acc::TAXES.with(Some(vat_tax_ref(ctx)?)),
@@ -91,7 +106,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     // Under п. 192.1 абз. 6 ПКУ, correcting an error without changing the compensation changes
     // neither the liabilities nor the volumes, so there is no entry and no movement of
     // `vat.invoices`.
-    if effect == super::Effect::NoChange {
+    if effect == super::Effect::NoChange || super::non_payer::keeps_liabilities(ctx, doc)? {
         return Ok(set);
     }
     // An increase was booked Кт 641 by the document of the event (the adjustment of the sale, the
@@ -109,13 +124,13 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         None => None,
     };
     // The liability of an adjustment of a tax invoice of type 14 is on 644 (the credit not
-    // confirmed till the registration, `engine::vat::liability::reverse_charge_on_644`).
+    // confirmed till the registration, `module_sdk_ledger::vat::liability::reverse_charge_on_644`).
     let type14 = ti
         .as_ref()
         .map(crate::invoices::documents::is_reverse_charge)
         .transpose()?
         == Some(true)
-        && engine::vat::liability::reverse_charge_on_644();
+        && module_sdk_ledger::vat::liability::reverse_charge_on_644();
     if increase && type14 {
         set.entry(
             acc::entry(
@@ -131,7 +146,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
                 acc::TAX_LIABILITIES.with((
                     cp,
                     contract,
-                    engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
+                    module_sdk_ledger::vat::balance_kind::tax_invoice_scheme_kind(ctx)?,
                 )),
                 acc::TAXES.with(tax),
                 vat,
@@ -182,7 +197,12 @@ pub(crate) fn adjustment_sums(
     doc: &Document,
     h: &TaxAdjustmentHeader,
     increase: bool,
-) -> Result<Vec<(engine::vat::VatRate, crate::domain::rows::RateSums)>> {
+) -> Result<
+    Vec<(
+        module_sdk_ledger::vat::VatRate,
+        crate::domain::rows::RateSums,
+    )>,
+> {
     let mut sums = register_sums(doc.rows(ROWS))?;
     if h.kind.signed_rows() && !increase {
         for (_, s) in sums.iter_mut() {
@@ -229,9 +249,9 @@ fn reverse_charge_adjustment_credit(
         invoice_content("коригування податкового кредиту за ПН типу 14", doc),
         ua_date(on)
     );
-    let on_644 = engine::vat::liability::reverse_charge_on_644();
+    let on_644 = module_sdk_ledger::vat::liability::reverse_charge_on_644();
     let credit = || acc::TAX_CREDIT.with((cp, contract));
-    let scheme_kind = engine::vat::balance_kind::tax_invoice_scheme_kind(ctx)?;
+    let scheme_kind = module_sdk_ledger::vat::balance_kind::tax_invoice_scheme_kind(ctx)?;
     let liabilities = || acc::TAX_LIABILITIES.with((cp, contract, scheme_kind));
     let taxes = || acc::TAXES.with(tax);
     if increase {

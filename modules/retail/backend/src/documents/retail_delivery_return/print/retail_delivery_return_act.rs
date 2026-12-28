@@ -2,15 +2,18 @@
 //! `retail.delivery_return`: the goods of a parcel the buyer refused, back on the
 //! warehouse (Закон № 996-XIV, ст. 9).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_DELIVERY_RETURN;
 use crate::documents::retail_delivery_handover::{HandoverHeader, goods_lines};
 use crate::documents::retail_delivery_return::DeliveryReturnHeader;
-use crate::print::common::{DOC_TEMPLATE, Form, document, info, item_text, section, source};
-use engine::typed::FieldSet;
+use crate::print::common::{DOC_TEMPLATE, Form, document, info, item_text, section, shown, source};
+use module_sdk_ledger::typed::FieldSet;
 
 /// Code of «Акт повернення товарів від служби доставки».
 pub const DELIVERY_RETURN_ACT: &str = "retail.delivery_return_act";
@@ -57,9 +60,7 @@ impl PrintForm for DeliveryReturnAct {
         let mut buyer = String::new();
         if let Some(hd) = &handover {
             let hh = HandoverHeader::read_draft(&hd.header).strict()?;
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            tracking_number = hh.tracking_number.clone().unwrap_or_default();
+            tracking_number = shown(hh.tracking_number.clone());
             buyer = repr(hh.counterparty.map(|c| c.to_string()))?;
             for (i, l) in goods_lines(ctx, hd)?.iter().enumerate() {
                 let item = item_text(ctx, Some(l.item))?;
@@ -104,13 +105,13 @@ impl PrintForm for DeliveryReturnAct {
         form.words = Some(words::words_uah(total));
         form.words_label = Some("Усього з ПДВ".into());
         let org = form.org.clone();
-        let mut signatures = vec![print::lang::blank_signature(
-            engine::PrintLanguage::Uk,
+        let mut signatures = vec![module_sdk_ledger::print::lang::blank_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Здав (служба доставки)",
             "Returned by (carrier)",
         )];
-        if let Some(s) = print::lang::accountant_signature(
-            engine::PrintLanguage::Uk,
+        if let Some(s) = module_sdk_ledger::print::lang::accountant_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Прийняв",
             "Received by",
             &org,

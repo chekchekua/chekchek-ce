@@ -1,0 +1,4 @@
+# The zone `mod-cash` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+modules/cash/backend/src/rules/desk_limit.rs >100 1

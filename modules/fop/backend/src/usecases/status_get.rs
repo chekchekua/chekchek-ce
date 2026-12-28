@@ -1,10 +1,12 @@
 //! `fop.status.get {org, date?}` — the tax status of a single tax payer on a date
 //!  with the use of the income limit (п. 291.4 ПКУ).
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::verdict::escalation;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -13,7 +15,7 @@ use crate::model::status::Timeline;
 use crate::queries::council_rate::EarlierRate;
 use crate::queries::limit::{self, LimitState};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct StatusInput {
         org: ["required", "uuid"],
@@ -64,21 +66,21 @@ impl Query for StatusGet {
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
     /// The answer remembered (M3 Memo, [`super::kept`]); a computation only when it must be
     /// computed again.
-    type Speed = engine::usecase::FastOrComputes;
+    type Speed = module_sdk_ledger::usecase::FastOrComputes;
     type Input = StatusInput;
     /// [`StatusOutput`] as kept.
     type Output = Value;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<StatusOutput>()
+        module_sdk_ledger::usecase::result_schema_of::<StatusOutput>()
     }
 
     fn execute<'c>(
         &self,
         input: StatusInput,
-        phase: &'c engine::usecase::Phase<'c>,
-    ) -> Result<engine::usecase::FastOrComputesAnswer<Value>> {
-        engine::verdict::escalation::fast_or_computes(phase, |ctx| {
+        phase: &'c module_sdk_ledger::usecase::Phase<'c>,
+    ) -> Result<module_sdk_ledger::usecase::FastOrComputesAnswer<Value>> {
+        escalation::fast_or_computes(phase, |ctx| {
             super::require_org(ctx, &input.org)?;
             let date = input
                 .date
@@ -93,19 +95,14 @@ impl Query for StatusGet {
 pub(crate) fn status_on(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<StatusOutput> {
     let t = Timeline::load(ctx, org)?;
     let s = t.on(date).map(OnDate::into_value);
-    let limit = match s {
-        Some(st) if st.is_single() => {
-            let rates = YearRates::load(ctx, kernel::Year::of(date))?;
-            Some(limit::limit_state(
-                ctx,
-                org,
-                &t,
-                &rates,
-                kernel::Year::of(date),
-                date,
-            )?)
-        }
+    let year = Year::of(date);
+    let rates = match s {
+        Some(status) if status.is_single() => Some(YearRates::load(ctx, year)?),
         _ => None,
+    };
+    let limit = match &rates {
+        Some(rates) => Some(limit::limit_state(ctx, org, &t, rates, year, date)?),
+        None => None,
     };
     Ok(StatusOutput {
         date,
@@ -122,8 +119,11 @@ pub(crate) fn status_on(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Statu
         vat_payer: s.is_some_and(|s| s.vat_payer),
         fixed_rate: s
             .filter(|s| s.group.is_some_and(crate::model::status::Group::is_fixed))
-            .map(|s| s.fixed_rate),
-        fixed_rate_note: EarlierRate::of_month(ctx, org, &t, Period::of(date))?
+            .zip(rates.as_ref())
+            .map(|(s, rates)| s.monthly_rate(rates)),
+        // The rate of the new year is in doubt from 1 January, whichever month the accountant works
+        // in.
+        fixed_rate_note: EarlierRate::of_month(ctx, org, &t, Period::of(date.max(ctx.today())))?
             .map(|rate| rate.what()),
         label: s.map(|s| s.label_on(ctx, date)).transpose()?,
         valid_from: s.map(|s| s.valid_from),

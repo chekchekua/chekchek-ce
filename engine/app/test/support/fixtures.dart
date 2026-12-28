@@ -299,6 +299,7 @@ final salesInvoiceMeta = <String, Object?>{
     },
   ],
   'basedOn': <String>[],
+  'isBasis': true,
   'postable': true,
   'printable': true,
   // The total labels as the server declares them (`TradeTotals`).
@@ -929,6 +930,11 @@ JsonMap setupBalanceTables() {
         tax('military_levy_fop', 'Військовий збір ФОП', '642'),
         tax('esv_self', 'ЄСВ за себе (ФОП)', '651'),
         tax('pdfo_fop', 'ПДФО ФОП (загальна система)', '641'),
+        tax(
+          'military_levy_fop_general',
+          'Військовий збір ФОП на загальній системі',
+          '642',
+        ),
       ],
       'newRow': account('641', 'Розрахунки за податками', 'CREDIT'),
     },
@@ -1042,7 +1048,7 @@ JsonMap setupTaxOptions(bool fop, {bool atStateRegistration = false}) {
   };
   return {
     'systems': [
-      if (!fop) system('GENERAL', 'Загальна', vatChoice: true),
+      system('GENERAL', 'Загальна', vatChoice: true),
       system('SINGLE_3', 'Єдиний податок, група 3'),
       if (fop) system('SINGLE_2', 'Єдиний податок, група 2'),
       if (fop) system('SINGLE_1', 'Єдиний податок, група 1'),
@@ -1181,6 +1187,18 @@ final fopOpeningMeta = <String, Object?>{
         },
       ],
     },
+    {
+      'name': 'startQuarterSingleTax',
+      'label': 'ЄП кварталу початку обліку, нарахований до старту, грн',
+      'kind': 'AMOUNT',
+      'applies': _group3,
+    },
+    {
+      'name': 'startQuarterMilitaryLevy',
+      'label': 'ВЗ кварталу початку обліку, нарахований до старту, грн',
+      'kind': 'AMOUNT',
+      'applies': _group3,
+    },
   ],
   'tables': [
     {
@@ -1190,20 +1208,20 @@ final fopOpeningMeta = <String, Object?>{
         {'name': 'quarter', 'label': 'Квартал', 'kind': 'ENUM'},
         {
           'name': 'income',
-          'label': 'Ставка групи',
+          'label': 'Дохід',
           'kind': 'AMOUNT',
           'hint': 'Дохід кварталу за ставкою групи, грн',
           'wordings': [
             {
               'applies': _legalSingle,
-              'label': 'Ставка групи',
+              'label': 'Дохід',
               'hint':
                   'Дохід кварталу за ставкою 3 % або 5 % за даними '
                   'бухгалтерського обліку, грн (ст. 292, п. 293.3 ПКУ)',
             },
             {
               'applies': _fopGroup3,
-              'label': 'Ставка групи',
+              'label': 'Дохід',
               'hint':
                   'Дохід кварталу за ставкою 3 % або 5 % з книги обліку '
                   'доходів, грн (п. 293.3 ПКУ)',
@@ -1219,13 +1237,13 @@ final fopOpeningMeta = <String, Object?>{
         },
         {
           'name': 'incomeExcess',
-          'label': 'Підвищена ставка',
+          'label': 'Дохід за підвищеною ставкою',
           'kind': 'AMOUNT',
           'hint': 'Дохід кварталу за підвищеною ставкою, грн',
           'wordings': [
             {
               'applies': _legalSingle,
-              'label': 'Подвійна ставка',
+              'label': 'Дохід за подвійною ставкою',
               'hint':
                   'Дохід кварталу за подвійною ставкою, грн: подвійний '
                   'розмір ставок п. 293.3 ПКУ — 10 % для ставки 5 %, 6 % для '
@@ -1233,7 +1251,7 @@ final fopOpeningMeta = <String, Object?>{
             },
             {
               'applies': _fopGroup3,
-              'label': 'Ставка 15 %',
+              'label': 'Дохід за 15 %',
               'hint':
                   'Дохід кварталу за ставкою 15 %, грн: понад ліміт або з '
                   'порушенням умов групи (п. 293.4 ПКУ)',
@@ -1264,3 +1282,33 @@ final fopOpeningMeta = <String, Object?>{
   ],
   'postable': true,
 };
+
+/// `regforms.form.list` of a retailer that pays the excise duty and does not
+/// file the return of the vehicle tax.
+const filedForms = [
+  {
+    'code': 'J0209514',
+    'title': 'Декларація з акцизного податку',
+    'module': 'retail',
+    'moduleLabel': 'Роздрібна торгівля',
+    'periodKinds': ['MONTH'],
+    'visible': true,
+  },
+  {
+    'code': 'J0200126',
+    'title': 'Податкова декларація з ПДВ',
+    'module': 'vat',
+    'moduleLabel': 'ПДВ',
+    'periodKinds': ['MONTH'],
+    'visible': true,
+  },
+  {
+    'code': 'J2104505',
+    'title': 'Розрахунок транспортного податку',
+    'module': 'localtax',
+    'moduleLabel': 'Місцеві податки',
+    'periodKinds': ['YEAR'],
+    'visible': false,
+    'hiddenReason': 'немає автомобілів',
+  },
+];

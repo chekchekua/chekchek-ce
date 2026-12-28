@@ -1,14 +1,14 @@
 //! `localtax.calendar.get {org, year}`: the tax calendar of a legal entity's local taxes, with the
 //! deadlines of returns and payments and the amounts accrued, paid and owed.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::queries::calendar::{self, Obligation};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct CalendarInput {
         org: ["required", "uuid"],
@@ -26,15 +26,19 @@ impl Query for CalendarGet {
     const LABELS: &'static [(&'static str, &'static str)] = &[("year", "Рік")];
     /// An unknown organization or community; a norm of the legislation not set on the date.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = CalendarInput;
     type Output = Vec<Obligation>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: CalendarInput, ctx: &engine::ReadCtx<'_>) -> Result<Vec<Obligation>> {
+    fn execute(
+        &self,
+        input: CalendarInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<Vec<Obligation>> {
         super::require_org(ctx, &input.org)?;
         calendar::calendar(ctx, &input.org, super::year(input.year)?)
     }

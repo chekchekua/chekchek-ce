@@ -6,23 +6,23 @@
 //! policy `hr.staffScheduleControl` (off / warn / error) works only when a staffing table is in
 //! force on the date.
 
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::hr::rules::notices::HrDocNotice;
 use chrono::NaiveDate;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::staff_schedule::*;
-use engine::kinds::{Division, Employee as EmployeeKind};
-use engine::people::position::{Position, PositionData};
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::kinds::{Division, Employee as EmployeeKind};
+use module_sdk_ledger::people::position::{Position, PositionData};
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use crate::hr::documents::common::TermsFields;
 use crate::hr::documents::hire::HireHeader;
@@ -32,12 +32,13 @@ use crate::hr::model::work_rate::WorkRate;
 use crate::hr::queries::employment::{AbsenceKind, Absences, Timeline};
 use crate::hr::registers::hr_staff_schedule::STAFF_REGISTER;
 use crate::hr::registers::payroll_hr::{HR_REGISTER, HrTermsRecord};
+use crate::hr::registers::record_value;
 
 /// One position of a staffing table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaffRow {
-    pub division: Id,
-    pub position: Id,
+    pub division: Ref<Division>,
+    pub position: Ref<Position>,
     pub units: StaffUnits,
     pub salary: Amount,
     pub allowance: Amount,
@@ -64,22 +65,12 @@ pub(crate) fn read_rows(doc: &Document) -> Result<Vec<StaffRow>> {
             continue;
         };
         out.push(StaffRow {
-            division: division.id(),
-            position: position.id(),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-            // shows it
-            units: r.read(f.units)?.unwrap_or_default(),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-            // shows it
-            salary: r.read(f.salary)?.unwrap_or_default(),
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-            // shows it
-            allowance: r.read(f.allowance)?.unwrap_or_default(),
-            allowance_percent: r
-                .read(f.allowance_percent)?
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                .unwrap_or_default(),
+            division,
+            position,
+            units: r.read_or_default(f.units)?,
+            salary: r.read_or_default(f.salary)?,
+            allowance: r.read_or_default(f.allowance)?,
+            allowance_percent: r.read_or_default(f.allowance_percent)?,
         });
     }
     Ok(out)
@@ -87,7 +78,7 @@ pub(crate) fn read_rows(doc: &Document) -> Result<Vec<StaffRow>> {
 
 /// The staffing table in force on a date: the document and its positions.
 pub fn current(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: NaiveDate,
 ) -> Result<Option<(Document, Vec<StaffRow>)>> {
@@ -95,7 +86,7 @@ pub fn current(
 }
 
 pub(crate) fn current_excluding(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: NaiveDate,
     exclude: Option<AnyDocRef>,
@@ -137,44 +128,49 @@ pub struct Holder {
     pub replaced: bool,
 }
 
-/// (division, position) of a holder.
-pub type PositionKey = (Option<Id>, Option<Id>);
+/// A position of a division: where a unit of the staffing table and its holders meet. A card that
+/// names no division or no position still has its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    pub division: Option<Ref<Division>>,
+    pub position: Option<Ref<Position>>,
+}
+
+impl Place {
+    /// The place of a row of the staffing table, which names both.
+    pub fn of(division: Ref<Division>, position: Ref<Position>) -> Self {
+        Place {
+            division: Some(division),
+            position: Some(position),
+        }
+    }
+}
 
 /// Occupancy of the positions of an organization on a date.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Occupancy {
-    pub by_position: BTreeMap<(Option<Id>, Option<Id>), Vec<Holder>>,
+    pub by_position: BTreeMap<Place, Vec<Holder>>,
 }
 
 impl Occupancy {
-    pub fn occupied(
-        &self,
-        division: Option<Ref<Division>>,
-        position: Option<Ref<Position>>,
-    ) -> Decimal {
+    pub fn occupied(&self, place: Place) -> Decimal {
         self.by_position
-            .get(&(division.map(|d| d.id()), position.map(|p| p.id())))
+            .get(&place)
             .map(|v| {
                 v.iter()
                     .filter(|h| !h.replaced)
                     .map(|h| h.rate.value())
                     .sum()
             })
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
+            // saturate: a position that nobody holds occupies nothing
             .unwrap_or_default()
     }
 
-    pub fn temporarily_absent(
-        &self,
-        division: Option<Ref<Division>>,
-        position: Option<Ref<Position>>,
-    ) -> Decimal {
+    pub fn temporarily_absent(&self, place: Place) -> Decimal {
         self.by_position
-            .get(&(division.map(|d| d.id()), position.map(|p| p.id())))
+            .get(&place)
             .map(|v| v.iter().filter(|h| h.absent).map(|h| h.rate.value()).sum())
-            // saturate: an optional value that was not entered means none (0 / empty), as the
-            // form shows it
+            // saturate: a position that nobody holds occupies nothing
             .unwrap_or_default()
     }
 }
@@ -193,7 +189,7 @@ fn long_absence(k: AbsenceKind) -> bool {
 
 /// The employee another record replaces: the card field, else the latest hire order.
 pub fn replaces_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &CatalogItem,
 ) -> Result<Option<Id>> {
@@ -203,9 +199,7 @@ pub fn replaces_of(
     let recs = ctx.info_history(HR_REGISTER, Some(org), &[&emp.id.to_string()])?;
     // The latest record that names one (a damaged value is the error of the field).
     for r in recs.iter().rev() {
-        if let Some(v) = r.value.as_object()
-            && let Some(e) = v.read(HrTermsRecord::F.replaces_employee)?
-        {
+        if let Some(e) = record_value(r)?.read(HrTermsRecord::F.replaces_employee)? {
             return Ok(Some(e.id()));
         }
     }
@@ -221,7 +215,7 @@ pub fn occupancy(
 ) -> Result<Occupancy> {
     let absences = Absences::load(ctx, org, None)?;
     let items = ctx.catalog_items(EMPLOYEE, Some(org))?;
-    let mut holders: Vec<(PositionKey, Holder)> = Vec::new();
+    let mut holders: Vec<(Place, Holder)> = Vec::new();
     let mut substitutes: HashMap<Id, Id> = HashMap::new();
     for item in &items {
         if without.is_some_and(|w| w.id() == item.id) {
@@ -242,10 +236,10 @@ pub fn occupancy(
             .of(&emp.id)
             .any(|a| long_absence(a.kind) && a.from <= date && date <= a.to);
         holders.push((
-            (
-                terms.division.or(emp.division),
-                terms.position.or(emp.position),
-            ),
+            Place {
+                division: terms.division.or(emp.division).map(Ref::new),
+                position: terms.position.or(emp.position).map(Ref::new),
+            },
             Holder {
                 employee: emp.id,
                 name: emp.name.clone(),
@@ -260,13 +254,14 @@ pub fn occupancy(
         ));
     }
     let mut out = Occupancy::default();
-    for (key, mut h) in holders {
+    for (place, mut h) in holders {
         if h.absent && substitutes.contains_key(&h.employee) {
             h.replaced = true;
             h.absent = false;
         }
-        out.by_position.entry(key).or_default().push(h);
+        out.by_position.entry(place).or_default().push(h);
     }
+
     Ok(out)
 }
 
@@ -274,8 +269,8 @@ pub fn occupancy(
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VacancyRow {
-    pub division: Option<Id>,
-    pub position: Option<Id>,
+    pub division: Option<Ref<Division>>,
+    pub position: Option<Ref<Position>>,
     pub classifier_code: String,
     #[serde(serialize_with = "units_decimal")]
     pub units: StaffUnits,
@@ -295,6 +290,15 @@ pub struct VacancyRow {
     pub outside: bool,
 }
 
+impl VacancyRow {
+    pub fn place(&self) -> Place {
+        Place {
+            division: self.division,
+            position: self.position,
+        }
+    }
+}
+
 /// The free units of a row for the totals. A vacancy is never negative, so an overstaffed position
 /// does not offset a vacancy of another one, and positions outside the table add nothing.
 pub fn free_units(r: &VacancyRow) -> Decimal {
@@ -310,9 +314,8 @@ pub fn vacancies(
 ) -> Result<(Option<Document>, Vec<VacancyRow>)> {
     let table = current(ctx, org, date)?;
     let occ = occupancy(ctx, org, date, None)?;
-    let code_of = |p: &Id| -> Result<String> {
-        // saturate: a deleted or missing card reads as none, and the row shows it blank
-        let Some(i) = ctx.catalog_item_opt(p).ok().flatten() else {
+    let code_of = |p: Ref<Position>| -> Result<String> {
+        let Some(i) = ctx.catalog_item_opt(&p.id())? else {
             return Ok(String::new());
         };
         i.data.read_or_default(PositionData::F.classifier_code)
@@ -322,22 +325,21 @@ pub fn vacancies(
     let doc = match table {
         Some((doc, rows)) => {
             for r in rows {
-                let key = (Some(r.division), Some(r.position));
-                listed.push(key);
-                let (division, position) = (key.0.map(Ref::new), key.1.map(Ref::new));
-                let occupied = occ.occupied(division, position);
+                let place = Place::of(r.division, r.position);
+                listed.push(place);
+                let occupied = occ.occupied(place);
                 out.push(VacancyRow {
-                    division: key.0,
-                    position: key.1,
-                    classifier_code: code_of(&r.position)?,
+                    division: place.division,
+                    position: place.position,
+                    classifier_code: code_of(r.position)?,
                     units: r.units,
                     salary: r.salary,
                     monthly_fund: r.monthly_fund(),
                     occupied: StaffUnits::new(occupied),
-                    temporarily_absent: StaffUnits::new(occ.temporarily_absent(division, position)),
+                    temporarily_absent: StaffUnits::new(occ.temporarily_absent(place)),
                     vacant: StaffUnits::new(r.units.value() - occupied),
-                    // saturate: a missing key or an empty list adds nothing, so the total is zero
-                    holders: occ.by_position.get(&key).cloned().unwrap_or_default(),
+                    // saturate: a position that nobody holds has no holders
+                    holders: occ.by_position.get(&place).cloned().unwrap_or_default(),
                     outside: false,
                 });
             }
@@ -345,22 +347,21 @@ pub fn vacancies(
         }
         None => None,
     };
-    for (key, holders) in &occ.by_position {
-        if listed.contains(key) {
+    for (&place, holders) in &occ.by_position {
+        if listed.contains(&place) {
             continue;
         }
-        let (division, position) = (key.0.map(Ref::new), key.1.map(Ref::new));
-        let occupied = occ.occupied(division, position);
+        let occupied = occ.occupied(place);
         out.push(VacancyRow {
-            division: key.0,
-            position: key.1,
-            // saturate: a position that was not entered has no code (empty), as the form shows it
-            classifier_code: key.1.map(|p| code_of(&p)).transpose()?.unwrap_or_default(),
+            division: place.division,
+            position: place.position,
+            // saturate: a holder without a position has no code of a profession
+            classifier_code: place.position.map(code_of).transpose()?.unwrap_or_default(),
             units: StaffUnits::new(Decimal::ZERO),
             salary: Amount::ZERO,
             monthly_fund: Amount::ZERO,
             occupied: StaffUnits::new(occupied),
-            temporarily_absent: StaffUnits::new(occ.temporarily_absent(division, position)),
+            temporarily_absent: StaffUnits::new(occ.temporarily_absent(place)),
             // A position outside the table has no units and hence no vacancy: the excess is
             // `occupied` (diagnostic `staff_over`), not a negative vacancy.
             vacant: StaffUnits::new(Decimal::ZERO),
@@ -368,15 +369,16 @@ pub fn vacancies(
             outside: true,
         });
     }
+
     Ok((doc, out))
 }
 
-pub(crate) fn name_of(ctx: &dyn engine::BoundedReads, id: Option<Id>) -> String {
-    // saturate: a deleted or missing card reads as none, and the row shows it blank
-    id.and_then(|i| ctx.catalog_item_opt(&i).ok().flatten())
-        .map(|i| i.name)
-        // saturate: text for the user: a missing value shows as empty text
-        .unwrap_or_else(|| "—".into())
+/// The name of the card `id`; «—» if there is no such card.
+pub(crate) fn name_of(ctx: &dyn module_sdk_ledger::BoundedReads, id: Id) -> Result<String> {
+    Ok(match ctx.catalog_item_opt(&id)? {
+        Some(item) => item.name,
+        None => "—".into(),
+    })
 }
 
 pub(crate) fn dec_text(d: Decimal) -> String {
@@ -391,7 +393,7 @@ pub(crate) fn dec_text(d: Decimal) -> String {
     reason = "the fields of the order being checked"
 )]
 pub fn control_message(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     date: NaiveDate,
     division: Option<Ref<Division>>,
@@ -406,13 +408,13 @@ pub fn control_message(
     let Some((_, rows)) = current(ctx, org, date)? else {
         return Ok(None);
     };
-    let Some(division) = division.map(|d| d.id()) else {
+    let Some(division) = division else {
         return Ok(Some(format!(
             "На {} діє штатний розпис: вкажіть підрозділ, щоб перевірити вільні штатні одиниці",
             fmt_date(date)
         )));
     };
-    let Some(position) = position.map(|p| p.id()) else {
+    let Some(position) = position else {
         return Ok(None);
     };
     let Some(row) = rows
@@ -421,15 +423,17 @@ pub fn control_message(
     else {
         return Ok(Some(format!(
             "Посади «{}» немає в штатному розписі підрозділу «{}» на {}",
-            name_of(ctx, Some(position)),
-            name_of(ctx, Some(division)),
+            name_of(ctx, position.id())?,
+            name_of(ctx, division.id())?,
             fmt_date(date)
         )));
     };
+    let place = Place::of(division, position);
     let mut occ = occupancy(ctx, org, date, employee)?;
+
     // The hire of a substitute (ст. 23 КЗпП) takes the absent employee's unit.
     if let Some(r) = replaces
-        && let Some(holders) = occ.by_position.get_mut(&(Some(division), Some(position)))
+        && let Some(holders) = occ.by_position.get_mut(&place)
     {
         for h in holders
             .iter_mut()
@@ -439,25 +443,25 @@ pub fn control_message(
             h.absent = false;
         }
     }
-    let vacant =
-        row.units.value() - occ.occupied(Some(Ref::new(division)), Some(Ref::new(position)));
+    let vacant = row.units.value() - occ.occupied(place);
     if vacant < rate {
         return Ok(Some(format!(
             "На посаді «{}» у підрозділі «{}» на {} вільно {} ставки, а приймається {}",
-            name_of(ctx, Some(position)),
-            name_of(ctx, Some(division)),
+            name_of(ctx, position.id())?,
+            name_of(ctx, division.id())?,
             fmt_date(date),
             dec_text(vacant.max(Decimal::ZERO)),
             dec_text(rate)
         )));
     }
+
     Ok(None)
 }
 
 /// The staffing control of a document field: the policy sends the message to errors (`error`) or
 /// warnings (`warn`).
 pub fn control(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     date: NaiveDate,
     employee: Option<Ref<EmployeeKind>>,
@@ -465,6 +469,7 @@ pub fn control(
     warnings: Option<&mut Vec<Notice>>,
 ) -> Result<()> {
     let policy = HrPolicy::for_org(ctx, &doc.org, date)?;
+
     // The policy decides: a warning becomes the notice `hr.staff_control`, an error becomes a field
     // error of the order's invariants.
     let (errors, warnings) = match policy.staff_schedule_control {
@@ -475,22 +480,20 @@ pub fn control(
     if errors.is_none() && warnings.is_none() {
         return Ok(());
     }
+
     // The terms of a hire or a transfer (they have the same keys).
     let t = TermsFields::F;
     let rate = doc
         .header
         .read(t.work_rate)?
-        // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-        // shows it
+        // saturate: an order that names no rate is for the full one, as its print says
         .unwrap_or(WorkRate::FULL)
         .value();
     let mut division = doc.header.read(t.division)?;
     if division.is_none()
         && let Some(e) = employee
     {
-        division = Employee::load(ctx, &e.id())
-            // saturate: a deleted or missing card reads as none, and the row shows it blank
-            .ok()
+        division = Employee::load_opt(ctx, &e.id())?
             .and_then(|e| e.division)
             .map(Ref::new);
     }
@@ -511,6 +514,7 @@ pub fn control(
             (None, None) => {}
         }
     }
+
     Ok(())
 }
 

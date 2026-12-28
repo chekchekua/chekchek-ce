@@ -4,11 +4,13 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::core_catalogs::{Item, ItemData, Warehouse};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::{Item, ItemData, Warehouse};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::ItemMethods;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     FieldSet, Ref, ReportParams, ReportRow as TypedReportRow, ReportRowValues, TypedRow,
 };
 
@@ -87,7 +89,11 @@ fn unit_name(ctx: &ReadCtx<'_>, item: &str) -> Result<String> {
 
 /// Display name of a batch of the `stock` register: the title of its document; «Без партії» for
 /// an empty one.
-fn batch_label(ctx: &ReadCtx<'_>, names: &engine::Names<'_>, batch: &str) -> Result<String> {
+fn batch_label(
+    ctx: &ReadCtx<'_>,
+    names: &module_sdk_ledger::Names<'_>,
+    batch: &str,
+) -> Result<String> {
     if batch.is_empty() {
         return Ok(NO_BATCH.to_string());
     }
@@ -169,152 +175,195 @@ impl Report for StockBalance {
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p = StockBalanceParams::from_params(params)?;
-        let org = p.org.id();
-        let date = p.date;
-        let (warehouse, item) = (p.warehouse, p.item);
-        let by_batch = p.by_batch;
-        let year_start = kernel::dates::first_day_of_year(date);
-        let s = StockRecord::F;
-        let group: &[&str] = if by_batch {
-            &[s.warehouse.name(), s.item.name(), s.batch.name()]
-        } else {
-            &[s.warehouse.name(), s.item.name()]
-        };
-        let rows = ctx.balance(
-            StockRecord::CODE,
-            &org,
-            MomentBound::end_of_day(date),
-            &stock_filter(warehouse, item),
-            group,
-        )?;
-        let names = ctx.names();
-        // Warehouse → item → batch → (qty, amount), ordered by display names.
-        let mut tree: BTreeMap<(String, String), BTreeMap<(String, String), Batches>> =
-            BTreeMap::new();
-        // «Лише від'ємні залишки» keeps the positions of the signal «Від'ємні залишки» on the date,
-        // by the same rule.
-        let negative = if p.negative_only {
-            Some(negative_positions(ctx, &org, date)?)
-        } else {
-            None
-        };
-        for r in &rows {
-            if let Some(only) = &negative {
-                let key = (
-                    r.ref_id(s.warehouse)?.map(Ref::new),
-                    r.ref_id(s.item)?.map(Ref::new),
-                );
-                if !only.iter().any(|n| n.key() == key) {
-                    continue;
-                }
-            }
-            // saturate: the stock register always writes the warehouse and the item; a movement without a batch groups under the blank batch
-            let wh = r.dim(s.warehouse.name()).unwrap_or_default().to_string();
-            // saturate: the stock register always writes the item
-            let it = r.dim(s.item.name()).unwrap_or_default().to_string();
-            // saturate: a movement without a batch groups under the blank batch
-            let batch = r.dim(s.batch.name()).unwrap_or_default().to_string();
-            let batch_name = batch_label(ctx, &names, &batch)?;
-            let entry = tree
-                .entry((names.sort_key(&wh), wh))
-                .or_default()
-                .entry((names.sort_key(&it), it))
-                .or_default()
-                .entry((batch_name, batch))
-                .or_default();
-            entry.0 += r.qty(s.qty.name())?;
-            entry.1 += r.amount(s.amount.name())?;
+        let mut stock = read_stock(ctx, &p)?;
+        if p.by_batch {
+            split_by_state(ctx, &p, &mut stock)?;
         }
-        if by_batch {
-            let method = ctx.policy(&org, date)?.inventory_method;
-            for ((_, wh), items) in tree.iter_mut() {
-                for ((_, it), batches) in items.iter_mut() {
-                    if let (Some(w), Some(i)) = (
-                        engine::stored_id(Some(wh), "вимір «Склад» регістра")?,
-                        engine::stored_id(Some(it), "вимір «Номенклатура» регістра")?,
-                    ) && let Some(b) = batches_of_state(
-                        ctx,
-                        &org,
-                        Ref::new(w),
-                        Ref::new(i),
-                        date,
-                        method,
-                        batches,
-                    )? {
-                        *batches = b;
-                    }
-                }
-                // An item with nothing left in all its batches together is not shown, the same as
-                // without batches.
-                items.retain(|_, b| b.values().any(|(q, a)| !q.is_zero() || !a.is_zero()));
-            }
-            tree.retain(|_, items| !items.is_empty());
-        }
+
         let mut result = ReportResult::new(
             "Залишки товарів",
-            format!("на {}", kernel::format_date_ua(date)),
+            format!("на {}", module_sdk_ledger::kernel::format_date_ua(p.date)),
             BalanceLine::columns(),
         );
-        let c = BalanceLine::F;
         let mut total = Amount::ZERO;
-        for ((_, wh), items) in tree {
-            let wh_id = engine::stored_id(Some(&wh), "вимір «Склад» регістра")?.map(Ref::new);
-            let mut wh_amount = Amount::ZERO;
-            let mut children = Vec::new();
-            for ((_, it), batches) in items {
-                let it_id =
-                    engine::stored_id(Some(&it), "вимір «Номенклатура» регістра")?.map(Ref::new);
-                let qty: Qty = batches.values().map(|v| v.0).sum();
-                let amount: Amount = batches.values().map(|v| v.1).sum();
-                wh_amount += amount;
-                let card = Drill::report(
-                    STOCK_CARD,
-                    card_params(&org, year_start, date, wh_id, it_id),
-                );
-                let unit = unit_name(ctx, &it)?;
-                let mut item_row = BalanceLine {
-                    name: names.get(&it),
-                    unit: Some(unit.clone()),
-                    qty: flow(qty),
-                    amount: flow(amount),
-                    price: price_of(amount, qty),
-                }
-                .row(1)
-                .drill_cells(&[c.name.name(), c.qty.name(), c.amount.name()], &card);
-                if by_batch {
-                    for ((batch_name, batch), (bq, ba)) in batches {
-                        let mut b = BalanceLine {
-                            name: batch_name,
-                            unit: Some(unit.clone()),
-                            qty: flow(bq),
-                            amount: flow(ba),
-                            price: price_of(ba, bq),
-                        }
-                        .row(2);
-                        if let Ok(id) = Id::parse(&batch)
-                            && ctx.document_opt(&id)?.is_some()
-                        {
-                            b = b.drill(c.name.name(), Drill::document(id));
-                        }
-                        item_row = item_row.child(b);
-                    }
-                }
-                children.push(item_row);
-            }
-            total += wh_amount;
-            let card = Drill::report(STOCK_CARD, card_params(&org, year_start, date, wh_id, None));
-            let mut wh_row = BalanceLine {
-                name: names.get(&wh),
-                amount: flow(wh_amount),
-                ..BalanceLine::default()
-            }
-            .row(0)
-            .style(RowStyle::Group)
-            .drill_cells(&[c.name.name(), c.amount.name()], &card);
-            wh_row.children = children;
-            result.rows.push(wh_row);
+        for ((_, warehouse), items) in stock {
+            let (row, amount) = warehouse_row(ctx, &p, &warehouse, items)?;
+            total += amount;
+            result.rows.push(row);
         }
-        result.totals.write(c.amount, total);
+        result.totals.write(BalanceLine::F.amount, total);
         Ok(result)
     }
+}
+
+/// The balances by warehouse, item and batch, ordered by the display names.
+type Stock = BTreeMap<(String, String), BTreeMap<(String, String), Batches>>;
+
+/// The balances of the register at the end of the date.
+fn read_stock(ctx: &ReadCtx<'_>, p: &StockBalanceParams) -> Result<Stock> {
+    let org = p.org.id();
+    let s = StockRecord::F;
+    let group: &[&str] = if p.by_batch {
+        &[s.warehouse.name(), s.item.name(), s.batch.name()]
+    } else {
+        &[s.warehouse.name(), s.item.name()]
+    };
+    let rows = ctx.balance(
+        StockRecord::CODE,
+        &org,
+        MomentBound::end_of_day(p.date),
+        &stock_filter(p.warehouse, p.item),
+        group,
+    )?;
+    // «Лише від'ємні залишки» keeps the positions of the signal «Від'ємні залишки» on the date, by
+    // the same rule.
+    let negative = if p.negative_only {
+        Some(negative_positions(ctx, &org, p.date)?)
+    } else {
+        None
+    };
+
+    let names = ctx.names();
+    let mut stock = Stock::new();
+    for r in &rows {
+        if let Some(only) = &negative {
+            let key = (
+                r.ref_id(s.warehouse)?.map(Ref::new),
+                r.ref_id(s.item)?.map(Ref::new),
+            );
+            if !only.iter().any(|n| n.key() == key) {
+                continue;
+            }
+        }
+        // saturate: stock without a warehouse, an item or a batch is one row of its own, blank
+        let dim = |name: &str| r.dim(name).unwrap_or_default().to_string();
+        let (warehouse, item) = (dim(s.warehouse.name()), dim(s.item.name()));
+        let batch = dim(s.batch.name());
+        let batch_name = batch_label(ctx, &names, &batch)?;
+        let balance = stock
+            .entry((names.sort_key(&warehouse), warehouse))
+            .or_default()
+            .entry((names.sort_key(&item), item))
+            .or_default()
+            .entry((batch_name, batch))
+            .or_default();
+        balance.0 += r.qty(s.qty.name())?;
+        balance.1 += r.amount(s.amount.name())?;
+    }
+    Ok(stock)
+}
+
+/// Replaces the batches of the register with those of the costing state ([`batches_of_state`]).
+fn split_by_state(ctx: &ReadCtx<'_>, p: &StockBalanceParams, stock: &mut Stock) -> Result<()> {
+    let org = p.org.id();
+    let methods = ItemMethods::on(ctx, &org, p.date)?;
+    for ((_, warehouse), items) in stock.iter_mut() {
+        for ((_, item), batches) in items.iter_mut() {
+            let (Some(warehouse), Some(item)) = (warehouse_of(warehouse)?, item_of(item)?) else {
+                continue;
+            };
+            let method = methods.of_item(ctx, item)?;
+            let of_state = batches_of_state(ctx, &org, warehouse, item, p.date, method, batches)?;
+            if let Some(of_state) = of_state {
+                *batches = of_state;
+            }
+        }
+        // An item with nothing left in all its batches together is not shown, the same as without
+        // batches.
+        items.retain(|_, b| b.values().any(|(q, a)| !q.is_zero() || !a.is_zero()));
+    }
+    stock.retain(|_, items| !items.is_empty());
+    Ok(())
+}
+
+fn warehouse_of(stored: &str) -> Result<Option<Ref<Warehouse>>> {
+    Ok(module_sdk_ledger::stored_id(Some(stored), "вимір «Склад» регістра")?.map(Ref::new))
+}
+
+fn item_of(stored: &str) -> Result<Option<Ref<Item>>> {
+    Ok(module_sdk_ledger::stored_id(Some(stored), "вимір «Номенклатура» регістра")?.map(Ref::new))
+}
+
+/// The drill to the stock card from the start of the year of the report.
+fn stock_card(
+    p: &StockBalanceParams,
+    warehouse: Option<Ref<Warehouse>>,
+    item: Option<Ref<Item>>,
+) -> Drill {
+    let year_start = dates::first_day_of_year(p.date);
+    Drill::report(
+        STOCK_CARD,
+        card_params(&p.org.id(), year_start, p.date, warehouse, item),
+    )
+}
+
+/// The row of a warehouse with the rows of its items, and the amount of its stock.
+fn warehouse_row(
+    ctx: &ReadCtx<'_>,
+    p: &StockBalanceParams,
+    warehouse: &str,
+    items: BTreeMap<(String, String), Batches>,
+) -> Result<(ReportRow, Amount)> {
+    let id = warehouse_of(warehouse)?;
+    let mut total = Amount::ZERO;
+    let mut children = Vec::with_capacity(items.len());
+    for ((_, item), batches) in items {
+        total += batches.values().map(|v| v.1).sum();
+        children.push(item_row(ctx, p, id, &item, batches)?);
+    }
+
+    let c = BalanceLine::F;
+    let mut row = BalanceLine {
+        name: ctx.names().get(warehouse),
+        amount: flow(total),
+        ..BalanceLine::default()
+    }
+    .row(0)
+    .style(RowStyle::Group)
+    .drill_cells(&[c.name.name(), c.amount.name()], &stock_card(p, id, None));
+    row.children = children;
+    Ok((row, total))
+}
+
+/// The row of an item, with the rows of its batches if the report shows them.
+fn item_row(
+    ctx: &ReadCtx<'_>,
+    p: &StockBalanceParams,
+    warehouse: Option<Ref<Warehouse>>,
+    item: &str,
+    batches: Batches,
+) -> Result<ReportRow> {
+    let c = BalanceLine::F;
+    let unit = unit_name(ctx, item)?;
+    let line = |name: String, qty: Qty, amount: Amount| BalanceLine {
+        name,
+        unit: Some(unit.clone()),
+        qty: flow(qty),
+        amount: flow(amount),
+        price: price_of(amount, qty),
+    };
+
+    let mut row = line(
+        ctx.names().get(item),
+        batches.values().map(|v| v.0).sum(),
+        batches.values().map(|v| v.1).sum(),
+    )
+    .row(1)
+    .drill_cells(
+        &[c.name.name(), c.qty.name(), c.amount.name()],
+        &stock_card(p, warehouse, item_of(item)?),
+    );
+    if !p.by_batch {
+        return Ok(row);
+    }
+    for ((name, batch), (qty, amount)) in batches {
+        let mut of_batch = line(name, qty, amount).row(2);
+        if let Ok(id) = Id::parse(&batch)
+            && ctx.document_opt(&id)?.is_some()
+        {
+            of_batch = of_batch.drill(c.name.name(), Drill::document(id));
+        }
+        row = row.child(of_batch);
+    }
+    Ok(row)
 }

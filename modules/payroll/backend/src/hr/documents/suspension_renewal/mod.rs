@@ -22,9 +22,11 @@ pub mod print {
 pub use model::SuspensionRenewalHeader;
 
 use chrono::NaiveDate;
-use engine::document::BasedOnCheck;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Link;
+use module_sdk_ledger::typed::{
     DocDraft, DocInvariants, FieldSet, FromBasis, Ref, Remainder, Taken, TypedRow,
 };
 
@@ -38,7 +40,7 @@ use crate::hr::queries::employment::doc_types;
 /// The code of the document type.
 pub const SUSPENSION_RENEWAL: &str = "hr.suspension_renewal";
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Відновлення дії трудового договору» (абз. 5 ч. 1 ст. 13 Закону № 2136-IX).
     pub SuspensionRenewal = SUSPENSION_RENEWAL
 );
@@ -87,7 +89,7 @@ pub fn renewals(
 /// Reads the index of links by its key (the field `suspension`), so the read is bounded by the
 /// order.
 pub fn renewals_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     order: Ref<Suspension>,
     exclude: Option<Ref<SuspensionRenewal>>,
 ) -> Result<Vec<Renewal>> {
@@ -147,18 +149,22 @@ impl DocumentType for SuspensionRenewal {
 
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         _src: &Document,
     ) -> Result<BasedOnCheck> {
         Ok(BasedOnCheck::available().needs_post())
     }
 
     /// «Призупинення»: the number, the date and the term of the order.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = SuspensionRenewalHeader::F;
         doc.header.unset(f.suspension_info);
         if let Some(s) = doc.header.read(f.suspension)?
-            && let Ok(src) = ctx.document(&s.id())
+            && let Some(src) = ctx.document_opt(&s.id())?
         {
             doc.header.write(f.suspension_info, suspension_text(&src)?);
         }
@@ -182,9 +188,10 @@ pub fn suspension_text(src: &Document) -> Result<String> {
     Ok(text)
 }
 
-/// The renewal's invariants (`engine::typed::DocInvariants`): the employee is employed on the date
-/// of the order; the suspension is a posted order of this employee that no other renewal has
-/// resumed; the resumption falls within its term under the law; the employee was notified in time.
+/// The renewal's invariants (`module_sdk_ledger::typed::DocInvariants`): the employee is employed
+/// on the date of the order; the suspension is a posted order of this employee that no other
+/// renewal has resumed; the resumption falls within its term under the law; the employee was
+/// notified in time.
 impl DocInvariants for SuspensionRenewal {
     type Reading = DocDraft<SuspensionRenewal>;
 
@@ -208,9 +215,9 @@ impl DocInvariants for SuspensionRenewal {
         let (Some(emp), Some(s)) = (emp, h.suspension.map(|r| r.id())) else {
             return Ok(());
         };
-        let src = match ctx.document(&s) {
-            Ok(d) if d.doc_type == doc_types::SUSPENSION && d.status == DocStatus::Posted => d,
-            Ok(_) | Err(_) => {
+        let src = match ctx.document_opt(&s)? {
+            Some(d) if d.doc_type == doc_types::SUSPENSION && d.status == DocStatus::Posted => d,
+            Some(_) | None => {
                 errors.push(f.suspension.error(format!(
                     "Наказ не знайдено серед проведених наказів про призупинення дії трудового договору «{}»",
                     emp.name
@@ -234,6 +241,7 @@ impl DocInvariants for SuspensionRenewal {
         let Some(resume) = h.resume_date else {
             return Ok(());
         };
+
         // Takes the term the order had before this renewal cut it short.
         let Some((order, t)) = term::term_of_except(ctx, &src, Some(Ref::new(doc.doc.id)))? else {
             return Ok(());
@@ -249,7 +257,7 @@ impl DocInvariants for SuspensionRenewal {
                 "Призупинення за наказом {} і так закінчується {}: з {} дія трудового договору відновлюється без окремого наказу (абз. 8 ч. 1, абз. 2 ч. 2 ст. 13 Закону № 2136-IX)",
                 src.number,
                 fmt_date(t.end),
-                fmt_date(kernel::dates::next_day(t.end))
+                fmt_date(dates::next_day(t.end))
             )));
         }
         check_notice(ctx, &doc.doc, h.notice_date, resume, errors)
@@ -282,7 +290,7 @@ fn check_notice(
         )));
         return Ok(());
     };
-    let earliest = kernel::dates::add_days(notice, days);
+    let earliest = dates::add_days(notice, days);
     if resume < earliest {
         errors.push(f.resume_date.error(format!(
             "Працівника повідомляють про необхідність стати до роботи не пізніше ніж за {days} календарних днів до відновлення (абз. 5 ч. 1 ст. 13 Закону № 2136-IX): з повідомленням від {} дія трудового договору відновлюється не раніше {}",
@@ -299,15 +307,14 @@ impl FromBasis<Suspension> for SuspensionRenewal {
     fn from_basis(
         basis: &DocDraft<Suspension>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = SuspensionRenewalHeader::F;
         if let Some(e) = basis.header.employee {
             doc.header.write(f.employee, e);
         }
-        doc.header
-            .write(f.suspension, engine::typed::Link::new(basis.doc.id));
+        doc.header.write(f.suspension, Link::new(basis.doc.id));
         if let Some(way) = basis.header.communication.clone()
             && !way.trim().is_empty()
         {

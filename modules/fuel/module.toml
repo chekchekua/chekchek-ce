@@ -2,9 +2,10 @@ code = "fuel"
 name = "Транспорт і ПММ"
 tier = "ledger"
 type = "FuelModule"
+sdk = "2.x"
 order = 210
 requires = ["inventory"]
 
 [[client]]
-file = "../../engine/app/lib/features/fuel/fuel_module.dart"
+file = "client/lib/features/fuel/fuel_module.dart"
 name = "fuelModule"

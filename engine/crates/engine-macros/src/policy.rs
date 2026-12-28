@@ -152,7 +152,7 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                         "#[option(internal, …)]: an internal field is not on the form — no `setup`, no `group`, no `amounts`",
                     ));
                 }
-                quote! { ::engine::policy::OptionUse::Internal { reason: #reason } }
+                quote! { __engine::policy::OptionUse::Internal { reason: #reason } }
             }
             (true, None, _) => {
                 return Err(err(
@@ -182,11 +182,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                     None => quote! { ::std::option::Option::None },
                 };
                 let c = match c {
-                    Class::Element => quote! { ::engine::policy::OptionClass::Element },
-                    Class::TaxChoice => quote! { ::engine::policy::OptionClass::TaxChoice },
-                    Class::OrgSetting => quote! { ::engine::policy::OptionClass::OrgSetting },
+                    Class::Element => quote! { __engine::policy::OptionClass::Element },
+                    Class::TaxChoice => quote! { __engine::policy::OptionClass::TaxChoice },
+                    Class::OrgSetting => quote! { __engine::policy::OptionClass::OrgSetting },
                 };
-                quote! { ::engine::policy::OptionUse::Form { class: #c, setup: #setup, group: #group, amounts: #amounts } }
+                quote! { __engine::policy::OptionUse::Form { class: #c, setup: #setup, group: #group, amounts: #amounts } }
             }
             (false, Some(_), Some(_)) => {
                 return Err(err(
@@ -207,14 +207,14 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     }
     let check = match check {
         Some(path) => quote! {
-            fn problems(&self) -> ::std::vec::Vec<::engine::error::FieldError> {
+            fn problems(&self) -> ::std::vec::Vec<__engine::error::FieldError> {
                 #path(self)
             }
         },
         None => quote! {},
     };
     let retired = match retired {
-        Some(e) => quote! { const RETIRED: &'static [::engine::policy::RetiredValue] = #e; },
+        Some(e) => quote! { const RETIRED: &'static [__engine::policy::RetiredValue] = #e; },
         None => quote! {},
     };
     let label = match label {
@@ -223,11 +223,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     };
     let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
     Ok(quote! {
-        impl #impl_g ::engine::policy::PolicySection for #name #ty_g #where_g {
+        impl #impl_g __engine::policy::PolicySection for #name #ty_g #where_g {
             const KEY: &'static str = #key;
             const FLAT: bool = #flat;
             const LABEL: ::core::option::Option<&'static str> = #label;
-            const USES: &'static [(&'static str, ::engine::policy::OptionUse)] = &[#(#uses),*];
+            const USES: &'static [(&'static str, __engine::policy::OptionUse)] = &[#(#uses),*];
             #retired
             #check
         }

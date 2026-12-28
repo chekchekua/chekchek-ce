@@ -20,7 +20,7 @@ use crate::document::{DocChecks, Document, DocumentType, MovementSet, Phase};
 use crate::error::{FieldError, Result};
 use crate::fields::Row;
 use crate::gl::{EntryKind, GlEntry};
-use crate::kinds::Currency;
+use crate::kinds::{Currency, Item, Warehouse};
 use crate::links::Mentions;
 use crate::meta::DocumentTypeMeta;
 use crate::notice::Notice;
@@ -45,6 +45,8 @@ use crate::typed::{
 pub type BatchRef = Link<Mentions, ByCap<crate::accounting::caps::refs::GoodsReceipt>>;
 
 pub(crate) mod advance;
+pub(crate) mod credited;
+mod supplied;
 
 crate::document_kind!(
     /// «Ручна операція».
@@ -339,7 +341,13 @@ fn kind_problems(chart: &Chart, line: &EntryLineDraft) -> Vec<(&'static str, Str
             "заміщений рахунок вказують лише для виправлення помилки минулих років".to_string(),
         ));
     }
-    if let Some(why) = crate::accounting::analytics::entry::allocation_problem(chart, &e) {
+    // the cost object of a side is in its block «Аналітика», resolved only when the entry is written
+    let dr_values = line.dr_analytics.as_ref().filter(|a| !a.is_empty());
+    let cr_values = line.cr_analytics.as_ref().filter(|a| !a.is_empty());
+    let keys_differ = e.dr_sub != e.cr_sub || dr_values != cr_values;
+    if let Some(why) =
+        crate::accounting::analytics::entry::allocation_problem_of(chart, &e, keys_differ)
+    {
         out.push((EntryLine::F.entry_kind.name(), why));
     }
     if let Some(why) = crate::accounting::analytics::entry::correction_problem(chart, &e, true) {
@@ -472,13 +480,7 @@ fn batch_problem(
     // Checks that the receipt brought the item of the row to the warehouse of the row as its own
     // batch.
     if let Some((warehouse, item)) = stock_amount_only(ctx, accounts, row, line, receipt.id)?
-        && !batch_split::received_qty(
-            ctx,
-            &receipt,
-            crate::typed::Ref::new(warehouse),
-            crate::typed::Ref::new(item),
-        )?
-        .is_positive()
+        && !batch_split::received_qty(ctx, &receipt, warehouse, item)?.is_positive()
     {
         return Ok(Some(format!(
             "«{}» не приносило на склад «{}» товару «{}»: партія — лише надходження цієї номенклатури на цей склад",
@@ -503,7 +505,7 @@ fn stock_amount_only(
     row: &Row,
     line: &EntryLineDraft,
     batch: Id,
-) -> Result<Option<(Id, Id)>> {
+) -> Result<Option<(Ref<Warehouse>, Ref<Item>)>> {
     let Some(amount) = line.amount.filter(|a| !a.is_zero()) else {
         return Ok(None);
     };
@@ -542,7 +544,8 @@ fn stock_amount_only(
         }
     };
     let f = crate::accounting::stock::register::StockRecord::F;
-    Ok(dim(f.warehouse.name())?.zip(dim(f.item.name())?))
+    let warehouse = dim(f.warehouse.name())?.map(Ref::new);
+    Ok(warehouse.zip(dim(f.item.name())?.map(Ref::new)))
 }
 
 /// The line of the core rule ([`crate::stock::batch_split::cost_parts`]) for a row's amount without
@@ -565,8 +568,8 @@ fn batch_cost_line(
     };
     Ok(Some(BatchCostLine {
         batch,
-        warehouse,
-        item,
+        warehouse: warehouse.id(),
+        item: item.id(),
         stock: EntrySide::Dr.account(line).to_string(),
         subs: EntrySide::Dr.subs(line),
         amount,
@@ -689,7 +692,7 @@ impl ManualOperationType {
         doc: &Document,
         lines: &[(&Row, EntryLineDraft)],
         accounts: &RegisterAccounts,
-        effects: &[advance::Effect],
+        (effects, supplies): (&[advance::Effect], &[supplied::Supplied]),
     ) -> Result<Vec<RegMovement>> {
         let mut out = Vec::new();
         for (i, (row, line)) in lines.iter().enumerate() {
@@ -712,11 +715,14 @@ impl ManualOperationType {
                 // The nature of money entered by hand follows the role of the other side.
                 let other_subs = side.other().subs(line);
                 let other = OtherSide::new(side.other().account(line), &other_subs);
-                // The VAT that one side of a moved advance carries (`advance::effects`).
-                let moved = effects.iter().find(|e| e.line == i).map(|e| match side {
-                    EntrySide::Dr => e.from,
-                    EntrySide::Cr => e.to,
-                });
+                // The VAT that one side of a moved advance carries (`advance::effects`), or an
+                // advance closed by a supply loses (`supplied::supplies`).
+                let moved = match (effects.iter().find(|e| e.line == i), side) {
+                    (Some(e), EntrySide::Dr) => Some(e.from),
+                    (Some(e), EntrySide::Cr) => Some(e.to),
+                    (None, EntrySide::Dr) => supplies.iter().find_map(|s| s.side_vat(i)),
+                    (None, EntrySide::Cr) => None,
+                };
                 for mut m in register_movement(ctx, accounts, s, other, batch)? {
                     if let Some(v) = moved
                         && m.register == crate::accounting::settlements::REGISTER
@@ -908,10 +914,16 @@ impl DocumentType for ManualOperationType {
         // event (`advance`).
         let moves = advance::moves(ctx, &doc.org, doc.date, &accounts, &lines)?;
         let effects = advance::effects(ctx, doc, &moves)?;
-        for m in self.movements(ctx, doc, &lines, &accounts, &effects)? {
+        // The rows that book a supply against an advance close its first event too (`supplied`).
+        let supplies = supplied::supplies(ctx, doc, &accounts, &lines)?;
+        for m in self.movements(ctx, doc, &lines, &accounts, (&effects, &supplies))? {
             set.movement(m);
         }
         advance::post(ctx, doc, &effects, &mut set)?;
+        // The money of returned goods credited to the next supply under the same contract is an
+        // advance (`credited`).
+        credited::post(ctx, doc, &accounts, &lines, &mut set)?;
+        supplied::post(ctx, doc, &supplies, &mut set)?;
         for m in payables_written_off(ctx, doc, &lines, &accounts)? {
             set.movement(m);
         }
@@ -1156,55 +1168,8 @@ fn check_rows(ctx: &dyn PostingReads, doc: &Document, errors: &mut Vec<FieldErro
     }
     let lines = lines(doc, drafts);
     let chart = ctx.chart()?;
-    let at = |i: usize, field: &str| path(ENTRIES.name(), i, field);
-    let msg = |i: usize, text: &str| row_msg(ENTRIES.label(), i, text);
     for (i, (_, line)) in lines.iter().enumerate() {
-        // saturate: a blank row amount or quantity counts as zero: a row with neither is rejected
-        // here
-        if line.amount.unwrap_or(Amount::ZERO).is_zero() && line.qty.unwrap_or(Qty::ZERO).is_zero()
-        {
-            errors.push(FieldError::new(
-                at(i, EntryLine::F.amount.name()),
-                msg(i, "сума не може бути нульовою"),
-            ));
-        }
-        // A single-sided entry is possible only on an off-balance account (Інструкція до
-        // Плану рахунків, наказ № 291: клас 0 — проста система запису).
-        let off_balance = |code: &str| chart.get(code).is_some_and(|a| a.off_balance);
-        for side in EntrySide::BOTH {
-            let (code, other) = (side.account(line), side.other().account(line));
-            if !code.is_empty() {
-                continue;
-            }
-            let label = side.label();
-            let text = if other.is_empty() {
-                format!("не заповнено поле «{label}»")
-            } else if off_balance(other) {
-                continue;
-            } else {
-                format!(
-                    "не заповнено поле «{label}» (запис одним боком можливий лише на позабалансовому рахунку класу 0)"
-                )
-            };
-            errors.push(FieldError::new(at(i, side.field()), msg(i, &text)));
-        }
-        for side in EntrySide::BOTH {
-            let code = side.account(line);
-            if code == OPENING_ACCOUNT {
-                errors.push(FieldError::new(
-                    at(i, side.field()),
-                    msg(i, "рахунок 00 використовується лише для введення залишків"),
-                ));
-            } else if chart.get(code).is_some() && !chart.is_leaf(code) {
-                errors.push(FieldError::new(
-                    at(i, side.field()),
-                    msg(
-                        i,
-                        &format!("рахунок {code} має субрахунки, вкажіть субрахунок"),
-                    ),
-                ));
-            }
-        }
+        check_line(&chart, i, line, errors);
     }
     // The kind of a row: the internal turnover of 23 / 24, the correction of the prior years.
     for (i, (_, line)) in lines.iter().enumerate() {
@@ -1221,14 +1186,100 @@ fn check_rows(ctx: &dyn PostingReads, doc: &Document, errors: &mut Vec<FieldErro
             ));
         }
     }
-    // An amount without quantity and without a batch on a key that has no stock.
+    check_stock_amounts(ctx, doc, &accounts, &lines, errors)?;
+    errors.extend(
+        ty.register_problems(ctx, doc, &accounts)?
+            .into_iter()
+            .filter_map(RowProblem::into_refusal),
+    );
+    // The entries are built of rows without errors only; the first wrong one is reported.
+    if !errors.is_empty() {
+        return Ok(());
+    }
+    for (i, e) in ty.entries(ctx, &lines, &chart)?.iter().enumerate() {
+        if let Err(text) = crate::gl::check_entry(&chart, e) {
+            errors.push(FieldError::new(at(i, EntrySide::Dr.field()), msg(i, &text)));
+            return Ok(());
+        }
+    }
+    let moves = advance::moves(ctx, &doc.org, doc.date, &accounts, &lines)?;
+    check_advance_vat(&lines, &moves, errors)
+}
+
+/// The path of a field of a row.
+fn at(i: usize, field: &str) -> String {
+    path(ENTRIES.name(), i, field)
+}
+
+/// The message about a row.
+fn msg(i: usize, text: &str) -> String {
+    row_msg(ENTRIES.label(), i, text)
+}
+
+/// A row has an amount or a quantity and two leaf accounts, neither of them 00.
+fn check_line(chart: &Chart, i: usize, line: &EntryLineDraft, errors: &mut Vec<FieldError>) {
+    // saturate: a blank row amount or quantity counts as zero: a row with neither is rejected
+    // here
+    if line.amount.unwrap_or(Amount::ZERO).is_zero() && line.qty.unwrap_or(Qty::ZERO).is_zero() {
+        errors.push(FieldError::new(
+            at(i, EntryLine::F.amount.name()),
+            msg(i, "сума не може бути нульовою"),
+        ));
+    }
+    // A single-sided entry is possible only on an off-balance account (Інструкція до
+    // Плану рахунків, наказ № 291: клас 0 — проста система запису).
+    let off_balance = |code: &str| chart.get(code).is_some_and(|a| a.off_balance);
+    for side in EntrySide::BOTH {
+        let (code, other) = (side.account(line), side.other().account(line));
+        if !code.is_empty() {
+            continue;
+        }
+        let label = side.label();
+        let text = if other.is_empty() {
+            format!("не заповнено поле «{label}»")
+        } else if off_balance(other) {
+            continue;
+        } else {
+            format!(
+                "не заповнено поле «{label}» (запис одним боком можливий лише на позабалансовому рахунку класу 0)"
+            )
+        };
+        errors.push(FieldError::new(at(i, side.field()), msg(i, &text)));
+    }
+    for side in EntrySide::BOTH {
+        let code = side.account(line);
+        if code == OPENING_ACCOUNT {
+            errors.push(FieldError::new(
+                at(i, side.field()),
+                msg(i, "рахунок 00 використовується лише для введення залишків"),
+            ));
+        } else if chart.get(code).is_some() && !chart.is_leaf(code) {
+            errors.push(FieldError::new(
+                at(i, side.field()),
+                msg(
+                    i,
+                    &format!("рахунок {code} має субрахунки, вкажіть субрахунок"),
+                ),
+            ));
+        }
+    }
+}
+
+/// An amount without quantity and without a batch is refused on a key that has no stock.
+fn check_stock_amounts(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+    accounts: &RegisterAccounts,
+    lines: &[(&Row, EntryLineDraft)],
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
     let moment = crate::accounting::stock::stock_moment(doc);
     let stock_f = crate::accounting::stock::register::StockRecord::F;
     for (i, (row, line)) in lines.iter().enumerate() {
         if line.batch.is_some() || !line.amount.is_some_and(|a| a.is_positive()) {
             continue;
         }
-        let Some((warehouse, item)) = stock_amount_only(ctx, &accounts, row, line, doc.id)? else {
+        let Some((warehouse, item)) = stock_amount_only(ctx, accounts, row, line, doc.id)? else {
             continue;
         };
         let on_hand = ctx
@@ -1248,25 +1299,16 @@ fn check_rows(ctx: &dyn PostingReads, doc: &Document, errors: &mut Vec<FieldErro
             ));
         }
     }
-    errors.extend(
-        ty.register_problems(ctx, doc, &accounts)?
-            .into_iter()
-            .filter_map(RowProblem::into_refusal),
-    );
-    // The entries are built of rows without errors only; the first wrong one is reported.
-    if !errors.is_empty() {
-        return Ok(());
-    }
-    for (i, e) in ty.entries(ctx, &lines, &chart)?.iter().enumerate() {
-        if let Err(text) = crate::gl::check_entry(&chart, e) {
-            errors.push(FieldError::new(at(i, EntrySide::Dr.field()), msg(i, &text)));
-            return Ok(());
-        }
-    }
-    // The program books the VAT of an advance moved between contracts itself (`advance`); a row Дт
-    // 643 Кт 643 between the same contracts entered next to it would double that VAT.
-    let accounts = RegisterAccounts::load(ctx, &doc.org, doc.date)?;
-    let moves = advance::moves(ctx, &doc.org, doc.date, &accounts, &lines)?;
+    Ok(())
+}
+
+/// The program books the VAT of an advance moved between contracts itself (`advance`); a row Дт 643
+/// Кт 643 between the same contracts entered next to it would double that VAT.
+fn check_advance_vat(
+    lines: &[(&Row, EntryLineDraft)],
+    moves: &[advance::Move],
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
     let liabilities = crate::accounting::vat::liability::ADVANCE_VAT;
     for (i, (_, line)) in lines.iter().enumerate() {
         if EntrySide::Dr.account(line) != liabilities || EntrySide::Cr.account(line) != liabilities

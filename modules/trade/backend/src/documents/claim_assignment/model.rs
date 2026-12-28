@@ -5,20 +5,20 @@
 //! creditor (цедент), the new creditor (цесіонарій) and the debtor. The organization is one of them
 //! ([`AssignmentRole`]); the other two are the counterparty of the header and the new counterparty.
 
-use engine::kinds::{Contract, Counterparty};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTotals, FieldEnum, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTotals, FieldEnum, Ref};
 
-use engine::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE};
+use module_sdk_ledger::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Відступлення права вимоги».
     pub ClaimAssignment = "trade.claim_assignment"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ClaimAssignment => header = ClaimAssignmentHeader, totals = ClaimAssignmentTotals
 );
 

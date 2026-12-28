@@ -27,6 +27,6 @@
   if d.entries.len() > 0 {
     summary-lines("Кореспонденція рахунків", d.entries.map(e => (e.at(0), e.at(1))))
   }
-  if present(d.conclusion) { info(("Висновок комісії", d.conclusion)) }
+  if present(d.conclusion) { info((d.conclusionLabel, d.conclusion)) }
   signatures(d.signatures, columns: 2)
 })

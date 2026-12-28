@@ -1,6 +1,7 @@
-//! The part of the demo template `demo_production` written by the module (`engine::demo`): the
-//! division settings of the bakery, the specifications and the planned cost, the requisitions of
-//! flour and the outputs of every month (the timeline and the numbers are in
+//! The part of the demo template `demo_production` written by the module
+//! (`module_sdk_ledger::demo`): the division settings of the bakery, the specifications and the
+//! planned cost, the requisitions of flour and the outputs of every month (the timeline and the
+//! numbers are in
 //! `mod-demo/src/templates/production.rs`).
 //!
 //! The story's months are the same every month, so its parts repeat in every year of a volume base
@@ -25,16 +26,21 @@
 //! — without the purchases of the trade part the bakery stops when the opening stock is used up.
 //! Without volume products or without the volume division nothing is baked.
 
+use std::collections::BTreeMap;
+
 use chrono::Datelike;
-use engine::analytics::CostAddress;
-use engine::core_catalogs::{DivisionData, DivisionKind};
-use engine::demo::generators::calendar;
-use engine::demo::vol::{self, MaterialDemand, VolItem, VolRecipe};
-use engine::demo::{Demo, DemoPart};
-use engine::kinds::{Division, Employee, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TableId};
-use kernel::Exact;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::core_catalogs::{DivisionData, DivisionKind};
+use module_sdk_ledger::demo::generators::calendar;
+use module_sdk_ledger::demo::{Demo, DemoPart};
+use module_sdk_ledger::demo::{
+    vol,
+    vol::{MaterialDemand, VolItem, VolRecipe},
+};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kinds::{Division, Employee, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TableId};
 use serde::{Deserialize, Serialize};
 
 use crate::documents::defect_act::{DefectAct, DefectActHeader as Da, DefectKind, DefectSource};
@@ -97,11 +103,12 @@ struct Draft {
 /// The demo user of the module's own role «Бухгалтер з виробництва» (`engine::demo::people`). The
 /// demo users of the core's roles come from `mod-demo`, and the user of a module's role comes from
 /// the module that owns it, so `mod-demo` names no code of a module's role. Password `demo`.
-pub const PEOPLE: &[engine::demo::DemoPerson] = &[engine::demo::DemoPerson::own(
-    "Тарас Пекарчук",
-    "Бухгалтер з виробництва",
-    &crate::sections::ACCOUNTANT,
-)];
+pub const PEOPLE: &[module_sdk_ledger::demo::DemoPerson] =
+    &[module_sdk_ledger::demo::DemoPerson::own(
+        "Тарас Пекарчук",
+        "Бухгалтер з виробництва",
+        &crate::sections::ACCOUNTANT,
+    )];
 
 fn people(demo: &mut Demo<'_, '_>) -> Result<()> {
     demo.people(PEOPLE)
@@ -245,8 +252,10 @@ fn requisitions(demo: &mut Demo<'_, '_>) -> Result<()> {
     let (bread, loaf) = (demo.r("item.bread")?, demo.r("item.loaf")?);
     if demo.year != demo.story_year() {
         let flour = demo.r("item.flour")?;
-        if demo.stock_on_hand(engine::typed::Ref::new(raw), engine::typed::Ref::new(flour))?
-            < Qty::from_int(FLOUR_MONTH)
+        if demo.stock_on_hand(
+            module_sdk_ledger::typed::Ref::new(raw),
+            module_sdk_ledger::typed::Ref::new(flour),
+        )? < Qty::from_int(FLOUR_MONTH)
         {
             return Ok(());
         }
@@ -377,7 +386,7 @@ struct Baked {
 
 /// `value × per_mille / 1000`.
 fn per_mille(value: Decimal, per_mille: u32) -> Decimal {
-    value * Decimal::from(per_mille) / Decimal::from(1000)
+    value * Decimal::new(per_mille.into(), 3)
 }
 
 /// The first volume division of kind `MAIN`: the production division of the volume layer.
@@ -421,7 +430,6 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
     if recipes.is_empty() {
         return Ok(());
     }
-    let org = demo.org;
     let materials = demo.by_code(ExpenseItem::CODE, "production_materials")?;
     let start = demo.plan().start.first_day();
     let mut plan = Plan {
@@ -430,7 +438,6 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
         raw: raw_warehouses(demo),
         products: Vec::new(),
     };
-    let hundred = Decimal::from(100);
     for (i, r) in recipes.into_iter().enumerate() {
         let norms: Vec<Basis> = r
             .materials
@@ -444,28 +451,12 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
                 })
             })
             .collect();
-        let name = demo.ctx.catalog_item_of(Item::CODE, &r.product)?.name;
-        let year = start.year();
-        let m = BomMaterialRow::F;
-        let card = Body::new()
-            .set(BomData::F.org, Ref::new(org))
-            .set(BomData::F.product, Ref::new(r.product))
-            .number(BomData::F.qty_base, Qty::from_int(100))
-            .set(BomData::F.is_default, true)
-            .set(BomData::F.valid_from, start)
-            .table(
-                BOM_MATERIALS,
-                norms.iter().map(|n| {
-                    Body::new()
-                        .set(m.item, Ref::new(n.item))
-                        .set(m.qty, n.qty)
-                        .set(m.expense_item, Ref::new(materials))
-                }),
-            );
-        demo.catalog(
-            Bom::CODE,
-            &format!("{name} — рецептура {year}"),
-            card.into(),
+        add_specification(
+            demo,
+            Ref::new(r.product),
+            &norms,
+            Ref::new(materials),
+            start,
         )?;
         plan.products.push(Product {
             item: r.product,
@@ -475,7 +466,61 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
             norms,
         });
     }
-    // The pieces of a batch: the products of a shift share it by their weights in the sales.
+    share_batches(&mut plan, &items);
+    set_division(demo, &plan, start)?;
+    let demand = month_demand(demo, &plan);
+    demo.vol_set(&demand)?;
+    let rows = planned_rows(demo, &plan, start, false)?;
+    let header = Body::new().set(
+        PlannedCostHeader::F.basis,
+        "Планова калькуляція продукції цеху № 2".to_string(),
+    );
+    let tables = Body::new().table(PlannedCostTables::F.rows, rows);
+    demo.post(
+        PlannedCostSetting::CODE,
+        start,
+        header.into(),
+        tables.into(),
+    )?;
+    demo.put(PLAN, &plan)
+}
+
+/// The specification of a volume product, per 100 pieces.
+fn add_specification(
+    demo: &mut Demo<'_, '_>,
+    product: Ref<Item>,
+    norms: &[Basis],
+    materials: Ref<ExpenseItem>,
+    start: Date,
+) -> Result<()> {
+    let name = demo.ctx.catalog_item_of(Item::CODE, &product.id())?.name;
+    let year = start.year();
+    let m = BomMaterialRow::F;
+    let card = Body::new()
+        .set(BomData::F.org, Ref::new(demo.org))
+        .set(BomData::F.product, product)
+        .number(BomData::F.qty_base, Qty::from_int(100))
+        .set(BomData::F.is_default, true)
+        .set(BomData::F.valid_from, start)
+        .table(
+            BOM_MATERIALS,
+            norms.iter().map(|n| {
+                Body::new()
+                    .set(m.item, Ref::new(n.item))
+                    .set(m.qty, n.qty)
+                    .set(m.expense_item, materials)
+            }),
+        );
+    demo.catalog(
+        Bom::CODE,
+        &format!("{name} — рецептура {year}"),
+        card.into(),
+    )?;
+    Ok(())
+}
+
+/// The pieces of a batch: the products of a shift share it by their weights in the sales.
+fn share_batches(plan: &mut Plan, items: &[VolItem]) {
     for shift in 0..2 {
         let weights: Vec<(usize, u32)> = plan
             .products
@@ -499,12 +544,16 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
             plan.products[i].pieces = u32::try_from(trays).unwrap_or(1) * TRAY;
         }
     }
+}
+
+/// The rules of the volume division; its normal capacity follows the output of a month.
+fn set_division(demo: &mut Demo<'_, '_>, plan: &Plan, start: Date) -> Result<()> {
     let month_output: u32 =
         plan.products.iter().map(|p| p.pieces).sum::<u32>() * demo.scaled(BATCHES_PER_MONTH) / 2;
     let normal = per_mille(Decimal::from(month_output), CAPACITY_SHARE)
-        .round_dp_with_strategy(0, kernel::ROUNDING);
+        .round_dp_with_strategy(0, module_sdk_ledger::kernel::ROUNDING);
     let setup = Body::new()
-        .set(Ds::F.division, Ref::new(division))
+        .set(Ds::F.division, Ref::new(plan.division))
         .set(Ds::F.closing_level, 2)
         .set(Ds::F.wip_method, WipMethod::None)
         .set(Ds::F.direct_base, DirectBase::DirectMaterials)
@@ -513,7 +562,12 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
         .set(Ds::F.normal_capacity, Capacity::new(Exact::new(normal)))
         .set(Ds::F.output_kind, OutputKind::Products);
     demo.post(DivisionSetup::CODE, start, setup.into(), Body::new().into())?;
-    // Collects how much of each material the month's batches consume, for the purchases.
+    Ok(())
+}
+
+/// How much of each material the batches of a month consume, for the purchases.
+fn month_demand(demo: &Demo<'_, '_>, plan: &Plan) -> Vec<MaterialDemand> {
+    let hundred = Decimal::from(100);
     let mut demand: Vec<MaterialDemand> = Vec::new();
     let half = Decimal::from(demo.scaled(BATCHES_PER_MONTH)) / Decimal::TWO;
     for p in &plan.products {
@@ -528,20 +582,7 @@ fn volume_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
             }
         }
     }
-    demo.vol_set(&demand)?;
-    let rows = planned_rows(demo, &plan, start, false)?;
-    let header = Body::new().set(
-        PlannedCostHeader::F.basis,
-        "Планова калькуляція продукції цеху № 2".to_string(),
-    );
-    let tables = Body::new().table(PlannedCostTables::F.rows, rows);
-    demo.post(
-        PlannedCostSetting::CODE,
-        start,
-        header.into(),
-        tables.into(),
-    )?;
-    demo.put(PLAN, &plan)
+    demand
 }
 
 /// The rows of a planned cost setting of the volume products on `date`: the materials by the
@@ -565,8 +606,9 @@ fn planned_rows(demo: &Demo<'_, '_>, plan: &Plan, date: Date, by_stock: bool) ->
             match planned_from_bom(
                 &demo.ctx.read(),
                 &demo.org,
-                engine::typed::Ref::new(p.item),
+                module_sdk_ledger::typed::Ref::new(p.item),
                 date,
+                &BTreeMap::new(),
             ) {
                 Ok(f) if f.missing.is_empty() && !f.rows.is_empty() => {
                     f.rows.iter().map(|r| r.amount.decimal()).sum()
@@ -576,7 +618,7 @@ fn planned_rows(demo: &Demo<'_, '_>, plan: &Plan, date: Date, by_stock: bool) ->
         } else {
             own
         };
-        let materials = materials.round_dp_with_strategy(2, kernel::ROUNDING);
+        let materials = materials.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING);
         let row = |article: Id, amount: Price| {
             Body::new()
                 .set(PlanRow::F.product, Ref::new(p.item))
@@ -588,7 +630,8 @@ fn planned_rows(demo: &Demo<'_, '_>, plan: &Plan, date: Date, by_stock: bool) ->
             rows.push(row(
                 *article,
                 Price::new(
-                    per_mille(materials, *share).round_dp_with_strategy(2, kernel::ROUNDING),
+                    per_mille(materials, *share)
+                        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING),
                 ),
             ));
         }
@@ -599,17 +642,17 @@ fn planned_rows(demo: &Demo<'_, '_>, plan: &Plan, date: Date, by_stock: bool) ->
 /// Whether `date` is the last working day of its month.
 fn last_working_day(date: Date) -> bool {
     let last = Period::of(date).last_day();
-    kernel::dates::is_weekday(date)
+    module_sdk_ledger::kernel::dates::is_weekday(date)
         && date
             .iter_days()
             .skip(1)
             .take_while(|d| *d <= last)
-            .all(|d| !kernel::dates::is_weekday(d))
+            .all(|d| !module_sdk_ledger::kernel::dates::is_weekday(d))
 }
 
 /// A working day weighs 1 000, a day off nothing.
 fn working(date: Date) -> u32 {
-    if kernel::dates::is_weekday(date) {
+    if module_sdk_ledger::kernel::dates::is_weekday(date) {
         1000
     } else {
         0
@@ -658,85 +701,108 @@ fn volume_day(demo: &mut Demo<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-/// A batch of a shift: the requisition of its materials and the production report, cut to the
-/// materials on hand.
-fn batch(demo: &mut Demo<'_, '_>, plan: &Plan, shift: u32, k: u32) -> Result<()> {
-    let today = demo.today_of_run();
-    let mut rng = demo.rng(&format!("production.batch.{k}"));
+/// The pieces of a product of the plan in a batch.
+struct Pieces {
+    /// The index in [`Plan::products`].
+    product: usize,
+    qty: Decimal,
+}
+
+/// The warehouse that holds the most of a material.
+struct Place {
+    material: Id,
+    warehouse: Id,
+    on_hand: Decimal,
+}
+
+/// How much of each material the batch needs.
+fn need(plan: &Plan, pieces: &[Pieces]) -> Vec<(Id, Decimal)> {
     let hundred = Decimal::from(100);
-    let mut pieces: Vec<(usize, Decimal)> = plan
-        .products
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.shift == shift)
-        .map(|(i, p)| {
-            let trays = p.pieces / TRAY * rng.range_u32(900, 1100) / 1000;
-            (i, Decimal::from(trays.max(1) * TRAY))
-        })
-        .collect();
-    // Computes how much of each material the batch needs and finds which warehouse holds it.
-    let need = |pieces: &[(usize, Decimal)]| {
-        let mut need: Vec<(Id, Decimal)> = Vec::new();
-        for (i, q) in pieces {
-            for n in &plan.products[*i].norms {
-                let x = *q * n.qty.decimal() / hundred;
-                match need.iter_mut().find(|(m, _)| *m == n.item) {
-                    Some(e) => e.1 += x,
-                    None => need.push((n.item, x)),
-                }
+    let mut need: Vec<(Id, Decimal)> = Vec::new();
+    for p in pieces {
+        for n in &plan.products[p.product].norms {
+            let x = p.qty * n.qty.decimal() / hundred;
+            match need.iter_mut().find(|(m, _)| *m == n.item) {
+                Some(e) => e.1 += x,
+                None => need.push((n.item, x)),
             }
         }
-        need
-    };
-    let mut place: Vec<(Id, Id, Decimal)> = Vec::new(); // material, warehouse, on hand
-    for (m, _) in need(&pieces) {
+    }
+    need
+}
+
+/// Where the materials of the batch lie.
+fn places(demo: &Demo<'_, '_>, plan: &Plan, pieces: &[Pieces]) -> Result<Vec<Place>> {
+    let mut places = Vec::new();
+    for (m, _) in need(plan, pieces) {
         let mut best: Option<(Id, Decimal)> = None;
         for wh in &plan.raw {
             let on_hand = demo
-                .stock_on_hand(engine::typed::Ref::new(*wh), engine::typed::Ref::new(m))?
+                .stock_on_hand(
+                    module_sdk_ledger::typed::Ref::new(*wh),
+                    module_sdk_ledger::typed::Ref::new(m),
+                )?
                 .decimal();
             if best.is_none_or(|(_, b)| on_hand > b) {
                 best = Some((*wh, on_hand));
             }
         }
         if let Some((wh, on_hand)) = best {
-            place.push((m, wh, on_hand));
+            places.push(Place {
+                material: m,
+                warehouse: wh,
+                on_hand,
+            });
         }
     }
-    // Cut the batch to the scarcest material (with a margin for the rounding of the rows).
+    Ok(places)
+}
+
+/// Cuts the batch to the scarcest material (with a margin for the rounding of the rows).
+fn cut_to_stock(plan: &Plan, place: &[Place], pieces: &mut Vec<Pieces>) {
     let mut factor = Decimal::ONE;
-    for (m, x) in need(&pieces) {
+    for (m, x) in need(plan, pieces) {
         let on_hand = place
             .iter()
-            .find(|p| p.0 == m)
+            .find(|p| p.material == m)
             // saturate: demo database: the generator's own value, not an accounting fact
-            .map_or(Decimal::ZERO, |p| p.2);
+            .map_or(Decimal::ZERO, |p| p.on_hand);
         if x > Decimal::ZERO {
             factor = factor.min(on_hand * Decimal::new(99, 2) / x);
         }
     }
     if factor < Decimal::ONE {
-        for (_, q) in &mut pieces {
-            let trays = (*q * factor / Decimal::from(TRAY)).floor();
-            *q = trays * Decimal::from(TRAY);
+        for p in pieces.iter_mut() {
+            let trays = (p.qty * factor / Decimal::from(TRAY)).floor();
+            p.qty = trays * Decimal::from(TRAY);
         }
-        pieces.retain(|(_, q)| *q > Decimal::ZERO);
+        pieces.retain(|p| p.qty > Decimal::ZERO);
     }
-    if pieces.is_empty() {
-        return Ok(());
-    }
+}
+
+/// The rows of the requisitions: one requisition per warehouse the materials lie in.
+fn requisition_rows(
+    demo: &Demo<'_, '_>,
+    plan: &Plan,
+    place: &[Place],
+    pieces: &[Pieces],
+) -> Result<Vec<(Id, Vec<Body>)>> {
+    let hundred = Decimal::from(100);
     let materials = demo.by_code(ExpenseItem::CODE, "production_materials")?;
-    // The requisitions: one per warehouse the materials lie in.
     let mut by_wh: Vec<(Id, Vec<Body>)> = Vec::new();
-    for (i, q) in &pieces {
-        let product = &plan.products[*i];
+    for p in pieces {
+        let product = &plan.products[p.product];
         for n in &product.norms {
-            let qty = (*q * n.qty.decimal() / hundred)
+            let qty = (p.qty * n.qty.decimal() / hundred)
                 .round_dp_with_strategy(3, rust_decimal::RoundingStrategy::ToZero);
             if qty <= Decimal::ZERO {
                 continue;
             }
-            let Some(wh) = place.iter().find(|p| p.0 == n.item).map(|p| p.1) else {
+            let Some(wh) = place
+                .iter()
+                .find(|p| p.material == n.item)
+                .map(|p| p.warehouse)
+            else {
                 continue;
             };
             let row = Body::new()
@@ -750,30 +816,16 @@ fn batch(demo: &mut Demo<'_, '_>, plan: &Plan, shift: u32, k: u32) -> Result<()>
             }
         }
     }
-    let shift_no = (shift + 1).to_string();
-    for (wh, rows) in by_wh {
-        let header = Body::new()
-            .set(Mi::F.warehouse, Ref::new(wh))
-            .set(Mi::F.division, Ref::new(plan.division))
-            .set(
-                Mi::F.expense,
-                CostAddress::new(IssueAccount::Production.account(), Default::default()),
-            );
-        let tables = Body::new().table(MaterialIssueTables::F.materials, rows);
-        demo.post(MaterialIssue::CODE, today, header.into(), tables.into())?;
-    }
-    let rows = pieces.iter().map(|(i, q)| {
-        Body::new()
-            .set(ProductLine::F.item, Ref::new(plan.products[*i].item))
-            .set(ProductLine::F.qty, Qty::new(*q))
-    });
-    let header = Body::new()
-        .set(Po::F.division, Ref::new(plan.division))
-        .set(Po::F.warehouse, Ref::new(plan.fg))
-        .set(Po::F.shift, shift_no);
-    let tables = Body::new().table(ProductionOutputTables::F.products, rows);
-    demo.post(ProductionOutput::CODE, today, header.into(), tables.into())?;
-    // What the month has baked, for the defect act.
+    Ok(by_wh)
+}
+
+/// What the month has baked, for the defect act.
+fn record_baked(
+    demo: &mut Demo<'_, '_>,
+    plan: &Plan,
+    pieces: &[Pieces],
+    today: Date,
+) -> Result<()> {
     let period = Period::of(today).to_string();
     let mut baked: Baked = demo
         .get(BAKED)
@@ -788,14 +840,64 @@ fn batch(demo: &mut Demo<'_, '_>, plan: &Plan, shift: u32, k: u32) -> Result<()>
             items: Vec::new(),
         };
     }
-    for (i, q) in &pieces {
-        let item = plan.products[*i].item;
+    for p in pieces {
+        let item = plan.products[p.product].item;
         match baked.items.iter_mut().find(|(x, _)| *x == item) {
-            Some(e) => e.1 = Qty::new(e.1.decimal() + *q),
-            None => baked.items.push((item, Qty::new(*q))),
+            Some(e) => e.1 = Qty::new(e.1.decimal() + p.qty),
+            None => baked.items.push((item, Qty::new(p.qty))),
         }
     }
     demo.put(BAKED, &baked)
+}
+
+/// A batch of a shift: the requisition of its materials and the production report, cut to the
+/// materials on hand.
+fn batch(demo: &mut Demo<'_, '_>, plan: &Plan, shift: u32, k: u32) -> Result<()> {
+    let today = demo.today_of_run();
+    let mut rng = demo.rng(&format!("production.batch.{k}"));
+    let mut pieces: Vec<Pieces> = plan
+        .products
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.shift == shift)
+        .map(|(i, p)| {
+            let trays = p.pieces / TRAY * rng.range_u32(900, 1100) / 1000;
+            Pieces {
+                product: i,
+                qty: Decimal::from(trays.max(1) * TRAY),
+            }
+        })
+        .collect();
+    let place = places(demo, plan, &pieces)?;
+    cut_to_stock(plan, &place, &mut pieces);
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    let requisitions = requisition_rows(demo, plan, &place, &pieces)?;
+    let shift_no = (shift + 1).to_string();
+    for (wh, rows) in requisitions {
+        let header = Body::new()
+            .set(Mi::F.warehouse, Ref::new(wh))
+            .set(Mi::F.division, Ref::new(plan.division))
+            .set(
+                Mi::F.expense,
+                CostAddress::new(IssueAccount::Production.account(), Default::default()),
+            );
+        let tables = Body::new().table(MaterialIssueTables::F.materials, rows);
+        demo.post(MaterialIssue::CODE, today, header.into(), tables.into())?;
+    }
+    let rows = pieces.iter().map(|p| {
+        Body::new()
+            .set(ProductLine::F.item, Ref::new(plan.products[p.product].item))
+            .set(ProductLine::F.qty, Qty::new(p.qty))
+    });
+    let header = Body::new()
+        .set(Po::F.division, Ref::new(plan.division))
+        .set(Po::F.warehouse, Ref::new(plan.fg))
+        .set(Po::F.shift, shift_no);
+    let tables = Body::new().table(ProductionOutputTables::F.products, rows);
+    demo.post(ProductionOutput::CODE, today, header.into(), tables.into())?;
+    record_baked(demo, plan, &pieces, today)
 }
 
 /// The defect act of the month: a few pieces of a product baked this month, found in the shop,

@@ -1,11 +1,14 @@
-//! Turnover register `fop.income` «Доходи платника єдиного податку», the income book. Only the
+//! Turnover register `fop.income` «Доходи для оподаткування», the income book. Only the
 //! calculator `fop.income` writes it, with the source document (a money document, a manual record,
 //! a status change) as the recorder.
 
-use engine::kinds::{Counterparty, Kved};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
-use engine::{
+use module_sdk_ledger::caps::ChangeBasis;
+use module_sdk_ledger::cash::nature;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::{Counterparty, Kved};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -13,9 +16,11 @@ use crate::domain::classify::Class;
 use crate::model::settings::INCOME_LIMIT_WARNING_PERCENT;
 use crate::model::status::RateClass;
 use crate::model::status::Timeline;
-use crate::queries::{income, limit};
+use crate::model::visibility::{for_fop_general, for_payers, for_single_tax};
+use crate::queries::agent_money::payments_of_period;
+use crate::queries::{income, limit, tax_transition};
 
-/// Turnover register «Доходи платника єдиного податку» (the income book). Written only by the
+/// Turnover register «Доходи для оподаткування» (the income book). Written only by the
 /// calculator, under the recorder of the source document.
 pub const INCOME: &str = IncomeRecord::CODE;
 
@@ -47,11 +52,32 @@ pub enum IncomeKind {
         label = "Винагорода, утримана комісіонером з виручки"
     )]
     AgentFee,
+    /// A commission agent: a payment turned out to be for other goods than the documents of its day
+    /// told. The amount has a sign: a reduction is negative.
+    #[value(code = "CORRECTION", label = "Уточнення доходу за оплатою покупця")]
+    Correction,
+    /// A commission agent: what of a payment is the money of a committent (only in
+    /// `fop.income_src`).
+    #[value(code = "COMMITTENT", label = "Кошти комітента (не дохід)")]
+    Committent,
+    /// A legal entity that moved to the single tax: a sale for an advance received before it.
+    #[value(
+        code = "EARLIER_ADVANCE",
+        label = "Відвантаження за авансом, одержаним до переходу на єдиний податок"
+    )]
+    EarlierAdvance,
+    /// The money of a buyer that the other taxes before the transition have to do with (only in
+    /// `fop.income_src`).
+    #[value(
+        code = "OTHER_TAXES",
+        label = "Розрахунки до переходу на єдиний податок (не дохід)"
+    )]
+    OtherTaxes,
 }
 
 impl IncomeKind {
-    /// The record counts as income (the limit and the declaration): a receipt, not a refund and
-    /// not passive income.
+    /// The record counts as income (the limit and the declaration) with its sign: not a refund, not
+    /// passive income, not the money of others.
     pub fn is_income(self) -> bool {
         match self {
             IncomeKind::Sale
@@ -60,21 +86,22 @@ impl IncomeKind {
             | IncomeKind::Manual
             | IncomeKind::NonMonetary
             | IncomeKind::Violation
-            | IncomeKind::AgentFee => true,
-            IncomeKind::Refund | IncomeKind::Passive => false,
+            | IncomeKind::AgentFee
+            | IncomeKind::Correction
+            | IncomeKind::EarlierAdvance => true,
+            IncomeKind::Refund
+            | IncomeKind::Passive
+            | IncomeKind::Committent
+            | IncomeKind::OtherTaxes => false,
         }
     }
 }
 
-/// A record of `fop.income` «Доходи платника єдиного податку» (the income book): its kind, rate
+/// A record of `fop.income` «Доходи для оподаткування» (the income book): its kind, rate
 /// class, buyer and activity, the receipt a refund reduces, the income, the money received and the
 /// VAT. The definition of the register is generated from it.
 #[derive(RegisterRecord, Debug, Clone, PartialEq)]
-#[register(
-    code = "fop.income",
-    label = "Доходи платника єдиного податку",
-    turnover
-)]
+#[register(code = "fop.income", label = "Доходи для оподаткування", turnover)]
 pub struct IncomeRecord {
     #[dim(label = "Вид")]
     pub kind: IncomeKind,
@@ -84,9 +111,10 @@ pub struct IncomeRecord {
     pub counterparty: Option<Ref<Counterparty>>,
     #[dim(label = "КВЕД")]
     pub kved: Option<Ref<Kved>>,
-    /// The date of the receipt whose income a refund of an advance of an earlier tax period reduces
-    /// (`queries::income::income_date`); if empty, the refund reduces the income of its own period.
-    #[dim(label = "Дата надходження, дохід якого зменшує повернення")]
+    /// The date of the receipt whose income a refund of an advance or a correction changes, when the
+    /// receipt is of an earlier tax period (`queries::income::income_date`); if empty, the record
+    /// changes the income of its own period.
+    #[dim(label = "Дата надходження, дохід якого змінено")]
     pub income_date: Option<Date>,
     #[resource(label = "Дохід, грн")]
     pub amount: Amount,
@@ -98,6 +126,11 @@ pub struct IncomeRecord {
 
 pub fn def() -> RegisterDef {
     IncomeRecord::register_def()
+        // The income by the cash method concerns an entrepreneur and a payer of the single tax; a
+        // payer of the profit tax reads its income in the entries.
+        .applies(for_payers())
+        .label_when(for_single_tax(), "Доходи платника єдиного податку")
+        .label_when(for_fop_general(), "Доходи підприємця на загальній системі")
 }
 
 // --- the rules of the integrity of the income book -------
@@ -144,7 +177,7 @@ pub(crate) fn single_in(t: &Timeline, p: Period) -> bool {
 pub(crate) fn report_link(code: &str, org: &Id, p: Period) -> Link {
     Link::Report {
         code: code.to_string(),
-        params: engine::report::std_params(
+        params: module_sdk_ledger::report::std_params(
             org,
             p.year_start().first_day(),
             p.last_day(),
@@ -157,7 +190,7 @@ pub(crate) fn report_link(code: &str, org: &Id, p: Period) -> Link {
 
 /// The year of a drill-down to a report of a year (the organization and the period come with
 /// the standard parameters).
-#[derive(engine::typed::ReportParams, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportParams, Debug, Clone, PartialEq)]
 struct YearOnly {
     #[field(label = "Рік", plain)]
     year: i64,
@@ -165,9 +198,12 @@ struct YearOnly {
 
 /// The rate for income over the limit or in violation of the conditions, as the messages name it:
 /// 15 % for a FOP (п. 293.4 ПКУ), the double rate for a legal entity (п. 293.5 ПКУ).
-pub(crate) fn excess_rate_text(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<&'static str> {
+pub(crate) fn excess_rate_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+) -> Result<&'static str> {
     Ok(
-        if crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal {
+        if crate::model::status::org_kind(ctx, org)? == OrgKind::Legal {
             "за подвійною ставкою (п. 293.5 ПКУ)"
         } else {
             "за ставкою 15 % (п. 293.4 ПКУ)"
@@ -198,21 +234,45 @@ impl IncomeBookMatchesReceipts {
         let (from, to) = (period.first_day(), period.last_day());
         let mut expected = Amount::ZERO;
         let mut passive = Amount::ZERO;
+        let mut agent = payments_of_period(ctx, org, t, (from, to))?;
+        let mut transition = tax_transition::in_book(ctx, org, t, (from, to))?;
         for (f, c) in income::classified_movements(ctx, org, from, to)? {
             if t.on(f.moment.date).is_none() {
                 continue;
             }
+            // Of the money of the buyers of a commission agent only the fee is its income; the money
+            // for what was sold before the single tax is none.
+            let others = match f.counterparty {
+                Some(buyer) => {
+                    agent.take(f.recorder, buyer, f.amount).not_income()
+                        + if tax_transition::decided_by_hand(ctx, &f.recorder)? {
+                            Amount::ZERO
+                        } else {
+                            transition
+                                .payments
+                                .take(f.recorder, buyer, f.amount)
+                                .not_income()
+                        }
+                }
+                None => Amount::ZERO,
+            };
             match c {
-                Class::Income(_) => expected += f.amount,
-                Class::Refund => expected -= f.amount,
+                Class::Income(_) => expected += f.amount - others,
+                Class::Refund => expected -= f.amount - others,
                 Class::Passive => passive += f.amount,
                 // Not an income of the book: the money of the owner, a loan, a transfer, an
                 // expense, an outflow without a meaning for the books.
-                Class::NotIncome(_) | Class::Expense(_) | Class::Ignore | Class::NeedsDecision => {}
+                Class::NotIncome(_)
+                | Class::Expense(_)
+                | Class::ExpenseBack(..)
+                | Class::Ignore
+                | Class::NeedsDecision => {}
             }
         }
         // The proceeds of a commission agent that came by no money: the withheld fee, an offset.
         expected += income::commission_income(ctx, org, t, from, to)?;
+        // The sales for the advances received before the single tax.
+        expected += transition.shipped;
         // The records of the calculator from the money (not the manual records of the book).
         let mut stored = Amount::ZERO;
         let mut stored_passive = Amount::ZERO;
@@ -224,6 +284,10 @@ impl IncomeBookMatchesReceipts {
                 continue;
             }
             let rec = income::record(&m)?;
+            // Not of the money of this month: the income of an earlier payment.
+            if rec.kind == IncomeKind::Correction {
+                continue;
+            }
             if rec.kind == IncomeKind::Passive {
                 stored_passive += rec.amount;
             } else {
@@ -240,14 +304,14 @@ impl IncomeBookMatchesReceipts {
             Finding::new(format!(
                 "Книга обліку доходів за {} не відповідає надходженням: за документами {} грн, у книзі {} грн",
                 period.label_ua(),
-                engine::format::amount(expected),
-                engine::format::amount(stored)
+                module_sdk_ledger::format::amount(expected),
+                module_sdk_ledger::format::amount(stored)
             ))
             .key(json!({"month": period}))
             .magnitude((expected - stored).decimal().abs() + (passive - stored_passive).decimal().abs())
             .at(to)
             .cause("Книгу доходів не перераховано після зміни документів")
-            .fix("Перепроведіть документи місяця (doc.repost) і повторіть закриття")
+            .fix("Перепроведіть документи місяця й повторіть закриття")
             .link(report_link("fop.income_book", org, period))
             .details(json!({
                 "month": period,
@@ -290,11 +354,7 @@ impl Invariant for IncomeBookMatchesReceipts {
             .outcome(Outcome::Business)
             .since("0.5.0")
             .cost(Cost::PerOrgPeriod)
-            .registers(&[
-                INCOME,
-                engine::cash::nature::REGISTER,
-                crate::registers::INCOME_SRC,
-            ])
+            .registers(&[INCOME, nature::REGISTER, crate::registers::INCOME_SRC])
             .legal_paths(&["fop.income_entry", "month_closing"])
             .violation_scenario("fop/an-income-book-that-differs-from-the-money-stops-the-closing")
     }
@@ -478,7 +538,7 @@ impl Invariant for NonCashSettlement {
         offsets.extend(
             ctx.read
                 .app()
-                .documents_with(Cap::PartyChange(engine::caps::ChangeBasis::Agreement)),
+                .documents_with(Cap::PartyChange(ChangeBasis::Agreement)),
         );
         if offsets.is_empty() {
             return Ok(());
@@ -516,7 +576,7 @@ impl Invariant for NonCashSettlement {
                         .fix(if booked {
                             "Дохід цього взаємозаліку вже в книзі обліку доходів; подайте заяву про перехід на загальну систему"
                         } else {
-                            "Перевірте операцію; за потреби відобразіть дохід документом «Запис доходу (вручну)» з видом «Дохід у негрошовій формі»"
+                            "Якщо це залік зустрічних боргів, відобразіть дохід документом «Запис доходу (вручну)» з видом «Дохід у негрошовій формі». Комісія, яку посередник чи платформа утримали з оплати клієнта, — не залік боргів: клієнт сплатив усю суму грошима, тож утримане внесіть видом «Дохід (вручну)» за звичайною ставкою, а перехід на загальну систему через нього не потрібен"
                         })
                         .link(Link::Document { id: d.id }),
                 );

@@ -47,23 +47,27 @@ pub mod print {
 }
 
 use crate::rules::notices::ClosingDocNotice;
-use engine::acc;
-use engine::caps::refs::{MoneyPaymentBank, MoneyPaymentCash};
-use engine::document::BasedOnCheck;
-use engine::kinds::{Counterparty, Tax};
-use engine::links::Executes;
-use engine::meta::Condition;
-use engine::notice::Notice;
-use engine::ports::DividendPayment;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::caps::refs::{MoneyPaymentBank, MoneyPaymentCash};
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::{Counterparty, Tax};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::DividendPayment;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     AnyDoc, ByCap, CapSource, DocDraft, DocFields, DocInvariants, DocTotals, FieldId, FieldSet,
     FromBasis, Kind, Link, NoFields, Ref, RegisterRecord, Remainder, Taken, TypedRow,
 };
-use kernel::Percent;
 
+use super::common::form_header;
 use crate::domain::format::money;
-use crate::model::MODULE;
 use crate::model::policy::ClosingPolicy;
 use crate::queries::capital_tax::{
     CAPITAL_TAX_SOURCE, Deduction, WithdrawalKind, base_of_payment, deduction_kinds, dia_row,
@@ -71,11 +75,11 @@ use crate::queries::capital_tax::{
 };
 use crate::registers::capital_withdrawal_tax::CapitalTaxRecord;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Операція з виведення капіталу (Дія Сіті)».
     pub CapitalWithdrawal = "closing.capital_withdrawal"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     CapitalWithdrawal => header = WithdrawalHeader, totals = WithdrawalTotals
 );
 
@@ -93,7 +97,7 @@ pub struct WithdrawalHeader {
         default_value(json!(WithdrawalKind::Dividends.code())),
         hint = "Операція з виведення капіталу (Дія Сіті) (п. 135.2 ПКУ)",
         // The column «Вид операції» of the journals (`doc.list` `operation$`).
-        meta = |f: engine::meta::FieldMeta| f.role(engine::meta::FieldRole::Operation)
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.role(module_sdk_ledger::meta::FieldRole::Operation)
     )]
     pub kind: WithdrawalKind,
     /// The person the operation pays (provides) the capital to: its role follows the
@@ -317,6 +321,24 @@ pub struct WithdrawalDeductions {
         meta = |f: FieldMeta| f.visible_when(Condition::field_in(WithdrawalHeader::F.kind, &codes(&deduction_kinds(Deduction::Securities))))
     )]
     pub deduction_securities: Option<Amount>,
+    #[field(
+        label = Deduction::ReceivedWithin365.label(),
+        hint = Deduction::ReceivedWithin365.hint(),
+        meta = |f: FieldMeta| f.visible_when(Condition::field_in(WithdrawalHeader::F.kind, &codes(&deduction_kinds(Deduction::ReceivedWithin365))))
+    )]
+    pub deduction_received_within365: Option<Amount>,
+    #[field(
+        label = Deduction::ResaleAbroad.label(),
+        hint = Deduction::ResaleAbroad.hint(),
+        meta = |f: FieldMeta| f.visible_when(Condition::field_in(WithdrawalHeader::F.kind, &codes(&deduction_kinds(Deduction::ResaleAbroad))))
+    )]
+    pub deduction_resale_abroad: Option<Amount>,
+    #[field(
+        label = Deduction::ElectronicServices.label(),
+        hint = Deduction::ElectronicServices.hint(),
+        meta = |f: FieldMeta| f.visible_when(Condition::field_in(WithdrawalHeader::F.kind, &codes(&deduction_kinds(Deduction::ElectronicServices))))
+    )]
+    pub deduction_electronic_services: Option<Amount>,
 }
 
 /// The deduction of a field of [`WithdrawalDeductions`], for both the posted and the draft
@@ -351,6 +373,9 @@ macro_rules! deduction_of {
                     Deduction::Purchases => self.deduction_purchases,
                     Deduction::Sales => self.deduction_sales,
                     Deduction::Securities => self.deduction_securities,
+                    Deduction::ReceivedWithin365 => self.deduction_received_within365,
+                    Deduction::ResaleAbroad => self.deduction_resale_abroad,
+                    Deduction::ElectronicServices => self.deduction_electronic_services,
                 }
             }
         }
@@ -388,6 +413,9 @@ impl Deduction {
             Deduction::Purchases => f.deduction_purchases,
             Deduction::Sales => f.deduction_sales,
             Deduction::Securities => f.deduction_securities,
+            Deduction::ReceivedWithin365 => f.deduction_received_within365,
+            Deduction::ResaleAbroad => f.deduction_resale_abroad,
+            Deduction::ElectronicServices => f.deduction_electronic_services,
         }
     }
 
@@ -408,12 +436,12 @@ pub struct WithdrawalTotals {
 /// The rate of the kind of a draft on a date (`None` if there is no kind or no rate on the date):
 /// the form shows the rate when it can, and posting reads it by [`rate_of`] and fails without it.
 pub(super) fn rate_or_none(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     kind: Option<WithdrawalKind>,
     date: Date,
 ) -> Result<Option<Percent>> {
     match kind {
-        Some(kind) => engine::unless_refused(rate_of(ctx, kind, date)),
+        Some(kind) => module_sdk_ledger::unless_refused(rate_of(ctx, kind, date)),
         None => Ok(None),
     }
 }
@@ -426,7 +454,7 @@ impl DocumentType for CapitalWithdrawal {
             "Операція з виведення капіталу (Дія Сіті)",
             "Операції з виведення капіталу (Дія Сіті)",
 )
-.total_labels(&[engine::meta::total_labels::TOTAL])
+.total_labels(&[total_labels::TOTAL])
         .number_prefix("ВК-")
         // The payment according to the decisions, the reduction of п. 60 and the base of the single
         // tax come from the history of the books. A command computes them; the form runs it on a
@@ -441,8 +469,8 @@ impl DocumentType for CapitalWithdrawal {
         )
         .moves(&[CapitalTaxRecord::CODE])
         // Dividends are taxed on the date they are paid.
-        .based_on_capability(Cap::MoneyPayment(engine::cash::HolderKind::Bank))
-        .based_on_capability(Cap::MoneyPayment(engine::cash::HolderKind::Cash))
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Bank))
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Cash))
         // The tax of a payment arises on the date the money is paid (пп. 137.10.4.1 ПКУ), so the
         // operation is not dated before its payment.
         .base_date(
@@ -460,7 +488,8 @@ impl DocumentType for CapitalWithdrawal {
         )
         .header_of::<WithdrawalHeader>()
         // Semantic groups: the operation, the payment with the deductions of rows 3.1–9 and
-        // 11.1–12, the funds of a non-resident (rows 26.1–26.4), the tax.
+        // 11.1–12, the funds of a non-resident (rows 26.1–26.4), the exclusions of the services of a
+        // non-resident (rows 22.4.1–22.4.3), the tax.
         .facet("Підстава", &[h.kind.name(), h.counterparty.name(), h.basis.name()])
         .facet(
             "Сума",
@@ -518,6 +547,14 @@ impl DocumentType for CapitalWithdrawal {
             ],
         )
         .facet(
+            "Послуги нерезидента",
+            &[
+                d.deduction_received_within365.name(),
+                d.deduction_resale_abroad.name(),
+                d.deduction_electronic_services.name(),
+            ],
+        )
+        .facet(
             "Податки",
             &[
                 h.base.name(),
@@ -530,23 +567,25 @@ impl DocumentType for CapitalWithdrawal {
 
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
-        if !pays_dividends(ctx, src)? {
-            return Ok(BasedOnCheck::unavailable(
-                "Документ не виплачує дивідендів (Дт 671): податок на виведений капітал на його підставі не нараховується",
-            ));
-        }
         if !ctx.tax_regime(&src.org, src.date)?.special_conditions() {
-            return Ok(BasedOnCheck::unavailable(format!(
+            return Ok(BasedOnCheck::not_applicable(format!(
                 "Податок на виведений капітал нараховує лише резидент Дія Сіті на особливих умовах оподаткування (п. 141.10 ПКУ), а на {} організація на загальних умовах або не є резидентом",
-                kernel::format_date_ua(src.date)
+                module_sdk_ledger::kernel::format_date_ua(src.date)
             )));
         }
-        Ok(BasedOnCheck::available()
-            .needs_post()
-            .label("Податок на виведений капітал з виплачених дивідендів"))
+        let label = if pays_dividends(ctx, src)? {
+            "Податок на виведений капітал з виплачених дивідендів"
+        } else if gives_aid(ctx, src)?.is_some() {
+            "Податок на виведений капітал з фінансової допомоги (пов'язаній особі або не повернутої за 12 місяців)"
+        } else {
+            return Ok(BasedOnCheck::unavailable(
+                "На підставі платежу програма складає цей документ лише для дивідендів (Дт 671) і безпроцентної поворотної допомоги. Якщо платіж — інша операція з виведення капіталу (наприклад, безповоротна допомога особі, якої немає в Реєстрі неприбуткових установ), створіть «Операцію з виведення капіталу (Дія Сіті)» в розділі «Закриття» й оберіть вид (пп. 141.9¹.2 ПКУ)",
+            ));
+        };
+        Ok(BasedOnCheck::available().needs_post().label(label))
     }
 
     /// The basis document chosen in the form fills the document as «на підставі» does: a payment of
@@ -554,7 +593,7 @@ impl DocumentType for CapitalWithdrawal {
     /// only the counterparty, when it is blank.
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
@@ -585,20 +624,18 @@ impl DocumentType for CapitalWithdrawal {
     /// the entry Дт 981 ([`crate::queries::capital_tax::EQUITY_NOT_DIVIDENDS`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
         match phase {
-            engine::document::Phase::Edit => {}
-            engine::document::Phase::Commit | engine::document::Phase::Withdraw => {
+            Phase::Edit => {}
+            Phase::Commit | Phase::Withdraw => {
                 return Ok(());
             }
         }
-        // saturate(input): `check` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = WithdrawalHeader::read_draft(&doc.header).value;
+        let h = form_header::<WithdrawalHeader>(doc);
         // Row 2 of the appendix ДІЯ is less than its formula by the reduction of п. 60, so the
         // return is filed with the supplement of п. 46.4 ПКУ.
         if h.pre_transition_reduction.is_some_and(|r| r.is_positive()) {
@@ -639,18 +676,20 @@ impl DocumentType for CapitalWithdrawal {
             format!(
                 "«{}»: на {} об'єкт — операції з нерезидентами переліків пп. 135.2.1 ПКУ: {}. Чи належить контрагент до них, програма не перевіряє",
                 kind.label(),
-                kernel::format_date_ua(doc.date),
+                module_sdk_ledger::kernel::format_date_ua(doc.date),
                 lists.text()
             ),
         ).at(WithdrawalHeader::F.kind.name()));
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = WithdrawalHeader::F;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = WithdrawalHeader::read_draft(&doc.header).value;
+        let h = form_header::<WithdrawalHeader>(doc);
         // The payment and deduction fields of another kind are cleared. For a kind with the payment
         // entered, the base is the payment less the deductions.
         let row = h.kind.and_then(dia_row);
@@ -666,9 +705,7 @@ impl DocumentType for CapitalWithdrawal {
         // For the dividends of the profit of a year before the special conditions, the reduction by
         // the object of that year comes from the decisions; there is none for another kind or for a
         // basis that pays no dividends.
-        // saturate(input): `fill` reads the input of a form, a card or a draft before its save —
-        // the generic check of the save names a malformed field
-        let h = WithdrawalHeader::read_draft(&doc.header).value;
+        let h = form_header::<WithdrawalHeader>(doc);
         // The reduction itself is a running total over the whole history of the payments of
         // dividends. «Заповнити» ([`fill_amounts`]) computes it; the form runs it on a new draft
         // and on a change of the kind, the basis and the date, and the form keeps the result.
@@ -681,9 +718,7 @@ impl DocumentType for CapitalWithdrawal {
                 Amount::ZERO
             }
         };
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = WithdrawalHeader::read_draft(&doc.header).value;
+        let h = form_header::<WithdrawalHeader>(doc);
         if let Some((payment, deductions)) = payment_of(&h) {
             let by = base_of_payment(payment, &deductions, reduction);
             doc.header.write(f.base, by.base.amount());
@@ -692,9 +727,7 @@ impl DocumentType for CapitalWithdrawal {
         // what the ledger gives up to the date of the operation and the operations of that kind
         // have not declared yet (`queries::single_tax`, the same function as РІ 3.1.15); a base
         // that the accountant entered stays.
-        // saturate(input): `fill` reads the input of a form, a card or a draft before its save —
-        // the generic check of the save names a malformed field
-        let h = WithdrawalHeader::read_draft(&doc.header).value;
+        let h = form_header::<WithdrawalHeader>(doc);
         // saturate: before the form has the kind, the date or the rate, the tax is 0 (posting
         // rejects it)
         let rate = rate_or_none(ctx, h.kind, doc.date)?.unwrap_or(Percent::ZERO);
@@ -725,7 +758,7 @@ impl DocumentType for CapitalWithdrawal {
             set.entry(
                 GlEntry::between(
                     charge.account_for(h.kind).account(),
-                    engine::acc::TAXES.account(),
+                    module_sdk_ledger::acc::TAXES.account(),
                     tax,
                 )
                 .cr_subs([tax_item.id])
@@ -760,16 +793,16 @@ impl DocumentType for CapitalWithdrawal {
 }
 
 /// The structural invariants of «Операція з виведення капіталу (Дія Сіті)»
-/// (`engine::typed::DocInvariants`): the resident of Дія Сіті on the special conditions, the base,
-/// the payment and its deductions, the tax of a non-resident, the rate on the date, the tax once
-/// per basis (п. 141.11 ПКУ). The pipeline runs them on posting with the generic checks and reports
-/// every error at once (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): the resident of Дія Сіті on the special conditions,
+/// the base, the payment and its deductions, the tax of a non-resident, the rate on the date, the
+/// tax once per basis (п. 141.11 ПКУ). The pipeline runs them on posting with the generic checks
+/// and reports every error at once (1001).
 impl DocInvariants for CapitalWithdrawal {
     type Reading = DocDraft<CapitalWithdrawal>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = WithdrawalHeader::F;
@@ -779,7 +812,7 @@ impl DocInvariants for CapitalWithdrawal {
                 "date",
                 format!(
                     "Податок на виведений капітал нараховує лише резидент Дія Сіті на особливих умовах оподаткування (п. 141.10 ПКУ), а на {} організація на загальних умовах або не є резидентом. Перевірте статус резидента Дія Сіті і дату операції",
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ),
             ));
         }
@@ -851,13 +884,13 @@ impl DocInvariants for CapitalWithdrawal {
                         Some(from) => format!(
                             "Операції виду «{}» прирівнюються до виведення капіталу, але цей вид застосовується з {} ({by}): на {} такого об'єкта оподаткування немає",
                             kind.label(),
-                            kernel::format_date_ua(from),
-                            kernel::format_date_ua(date)
+                            module_sdk_ledger::kernel::format_date_ua(from),
+                            module_sdk_ledger::kernel::format_date_ua(date)
                         ),
                         None => format!(
                             "Операції виду «{}» на {} не прирівнюються до виведення капіталу (норма законодавства «{}»)",
                             kind.label(),
-                            kernel::format_date_ua(date),
+                            module_sdk_ledger::kernel::format_date_ua(date),
                             switch.code()
                         ),
                     },
@@ -881,7 +914,8 @@ impl DocInvariants for CapitalWithdrawal {
     }
 }
 
-/// Creates the operation «на підставі» a payment of dividends with [`fill_head_from_dividends`].
+/// Creates the operation «на підставі» a payment of dividends ([`fill_head_from_dividends`]) or of
+/// returnable financial aid ([`fill_head_from_aid`]).
 /// The basis is a money payment of another module, accepted by its capability (a bank or a cash
 /// payment) and read as a document (the date and the entries of the payment).
 macro_rules! from_dividend_payment {
@@ -890,11 +924,13 @@ macro_rules! from_dividend_payment {
             fn from_basis(
                 basis: &CapSource<NoFields>,
                 taken: &Taken,
-                ctx: &dyn engine::InteractiveReads,
+                ctx: &dyn module_sdk_ledger::InteractiveReads,
                 doc: &mut Document,
             ) -> Result<Remainder<()>> {
                 // «Заповнити», which the form runs on the new draft (`onNew`), fills the amounts.
-                fill_head_from_dividends(ctx, doc, &basis.doc)?;
+                if !fill_head_from_dividends(ctx, doc, &basis.doc)? {
+                    fill_head_from_aid(ctx, doc, &basis.doc)?;
+                }
                 Ok(taken.whole())
             }
         }
@@ -906,16 +942,55 @@ from_dividend_payment!(MoneyPaymentBank, MoneyPaymentCash);
 /// Whether the money document `src` pays dividends, judged by its own entries (Дт 671 Кт money)
 /// through the port `DividendPayments` of the finance module, a read by the key of the payment.
 /// Without the port no payment pays dividends.
-pub(crate) fn pays_dividends(ctx: &dyn engine::BoundedReads, src: &Document) -> Result<bool> {
-    match ctx.port::<dyn engine::ports::DividendPayments>() {
+pub(crate) fn pays_dividends(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<bool> {
+    match ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() {
         Some(port) => port.pays(ctx, Ref::new(src.org), &src.id),
         None => Ok(false),
     }
 }
 
+/// The returnable financial aid that the money document `src` gives (пп. 135.2.1.7 ПКУ), through the
+/// port `AidPayments` of the finance module; `None` without the port.
+fn gives_aid(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+) -> Result<Option<module_sdk_ledger::ports::AidGiven>> {
+    match ctx.port::<dyn module_sdk_ledger::ports::AidPayments>() {
+        Some(port) => port.of_payment(ctx, &src.id),
+        None => Ok(None),
+    }
+}
+
+/// Fills the operation for the aid given by `src`: the date of the payment (the event for a related
+/// person, пп. 137.10.4.1 ПКУ), the kind, the recipient and the whole sum. Whether the recipient is
+/// a related person, the accountant decides; for the aid not returned within 12 months the
+/// accountant changes the date and the sum.
+fn fill_head_from_aid(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+    src: &Document,
+) -> Result<()> {
+    let Some(aid) = gives_aid(ctx, src)? else {
+        return Ok(());
+    };
+    let f = WithdrawalHeader::F;
+    doc.date = aid.date;
+    doc.header.write(f.kind, WithdrawalKind::FinAidNonresident);
+    doc.header.write(f.basis, Link::new(src.id));
+    doc.header.write(f.counterparty, Ref::new(aid.counterparty));
+    doc.header.write(f.payment, aid.amount);
+    Ok(())
+}
+
 /// The payment of dividends of the header: its basis, when the kind is «Дивіденди» and the basis
 /// pays dividends.
-fn paid_by(ctx: &dyn engine::BoundedReads, h: &WithdrawalHeaderDraft) -> Result<Option<Id>> {
+fn paid_by(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    h: &WithdrawalHeaderDraft,
+) -> Result<Option<Id>> {
     Ok(match (h.kind, h.basis) {
         (Some(WithdrawalKind::Dividends), Some(basis)) => match ctx.document_opt(&basis.id())? {
             Some(src) if pays_dividends(ctx, &src)? => Some(src.id),
@@ -931,7 +1006,7 @@ fn paid_by(ctx: &dyn engine::BoundedReads, h: &WithdrawalHeaderDraft) -> Result<
 /// fills the amounts: the payment by the decisions and the reduction of п. 60. Returns `false` when
 /// `src` pays no dividends.
 fn fill_head_from_dividends(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     src: &Document,
 ) -> Result<bool> {
@@ -974,7 +1049,7 @@ fn fill_head_from_dividends(
 /// them are filled by [`fill_amounts`] («Заповнити»), which the form runs right after the change
 /// (`onChange`). Returns `false` when `src` pays no dividends (nothing changed).
 pub fn choose_dividends_basis(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     src: &Document,
 ) -> Result<bool> {
@@ -996,11 +1071,9 @@ pub fn choose_dividends_basis(
 /// the profit of the years before the special conditions). For «Оплата платникам єдиного податку
 /// понад 20 %» with a blank base it is what the ledger gives to the date (пп. 141.9¹.2.12;
 /// `queries::single_tax`, the same function as РІ 3.1.15).
-pub fn fill_amounts(ctx: &dyn engine::PostingReads, doc: &mut Document) -> Result<()> {
+pub fn fill_amounts(ctx: &dyn module_sdk_ledger::PostingReads, doc: &mut Document) -> Result<()> {
     let f = WithdrawalHeader::F;
-    // saturate(input): `fill_amounts` reads the input of a form, card or draft before it is saved;
-    // the generic save check names a malformed field
-    let h = WithdrawalHeader::read_draft(&doc.header).value;
+    let h = form_header::<WithdrawalHeader>(doc);
     if let Some(payment) = paid_by(ctx, &h)? {
         // Fills the payment only when the accountant has entered neither it nor the base (the basis
         // was chosen in the form). An entered base is kept, even if the accountant changes the kind
@@ -1030,10 +1103,10 @@ pub const FILL_WITHDRAWAL: &str = "closing.capitalWithdrawal.fill";
 /// not exist and no payment pays dividends (a build without the finance module does not read its
 /// payments a second time for the entries Дт 671).
 pub(crate) fn dividends_of(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     payment: &Id,
 ) -> Result<Vec<DividendPayment>> {
-    match ctx.port::<dyn engine::ports::DividendPayments>() {
+    match ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() {
         Some(port) => port.of_payment(ctx, payment),
         None => Ok(Vec::new()),
     }
@@ -1042,7 +1115,7 @@ pub(crate) fn dividends_of(
 /// One operation that is several kinds at once is taxed once, by the largest base (п. 141.91 ПКУ;
 /// unverified): another posted document on the same basis rejects this one.
 fn check_one_basis(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     h: &WithdrawalHeaderDraft,
     base: Amount,
@@ -1087,7 +1160,7 @@ fn check_one_basis(
     Err(Error::business(format!(
         "За цією операцією податок на виведений капітал уже нараховано документом {} від {} («{}», база {}). Операція, що відповідає кільком підставам, оподатковується один раз за максимальною базою оподаткування (п. 141.11 ПКУ). {fix}",
         other.number,
-        kernel::format_date_ua(other.date),
+        module_sdk_ledger::kernel::format_date_ua(other.date),
         other_kind.label(),
         money(other_base),
     )))
@@ -1107,17 +1180,17 @@ pub const DIVIDEND_PAYMENTS: ChoicePredicate = ChoicePredicate {
 /// Checks [`DIVIDEND_PAYMENTS`] for one payment by its own entries (through the port, by the
 /// payment's key).
 fn dividend_payment(
-    ctx: &dyn engine::InteractiveReads,
-    q: &engine::ChoiceHolds<'_>,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    q: &module_sdk_ledger::ChoiceHolds<'_>,
 ) -> Result<bool> {
-    let engine::ChoiceHolds {
+    let module_sdk_ledger::ChoiceHolds {
         org,
         arg: _arg,
         on: _on,
         id,
     } = *q;
-    match ctx.port::<dyn engine::ports::DividendPayments>() {
-        Some(port) => port.pays(ctx, engine::typed::Ref::new(*org), id),
+    match ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() {
+        Some(port) => port.pays(ctx, Ref::new(*org), id),
         None => Ok(false),
     }
 }
@@ -1129,9 +1202,9 @@ fn dividend_payments(
     _on: Option<Date>,
 ) -> Result<std::collections::HashSet<Id>> {
     // Reads every payment of the organization: the tax document takes the date of the payment.
-    let from = kernel::dates::FIRST_ACCEPTED;
-    let to = kernel::dates::OPEN_END;
-    let Some(port) = ctx.port::<dyn engine::ports::DividendPayments>() else {
+    let from = dates::FIRST_ACCEPTED;
+    let to = dates::OPEN_END;
+    let Some(port) = ctx.port::<dyn module_sdk_ledger::ports::DividendPayments>() else {
         return Ok(std::collections::HashSet::new());
     };
     Ok(port
@@ -1144,11 +1217,10 @@ fn dividend_payments(
 /// Registers the document type and its print form.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(CapitalWithdrawal)
-        .place(MODULE, 50)
         .print(print::capital_withdrawal_certificate::CapitalWithdrawalCertificate)
         .typed::<CapitalWithdrawal>()
         .invariants()
         .based_on::<ByCap<MoneyPaymentBank>>()
         .based_on::<ByCap<MoneyPaymentCash>>();
-    m.contribute::<engine::app::ChoicePredicates>(DIVIDEND_PAYMENTS);
+    m.contribute::<module_sdk_ledger::app::ChoicePredicates>(DIVIDEND_PAYMENTS);
 }

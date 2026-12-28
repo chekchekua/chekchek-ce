@@ -1,6 +1,6 @@
 //! Party roles in the module's documents. Their labels and norms come from the program's glossary.
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::{PartyRole, PartySide};
 
 /// Отримувач запасів: the party our goods are transferred to free of charge (a donee under ЦКУ
 /// ст. 717, a charitable organization, a military unit, a state body or a community; п. 32-1
@@ -19,3 +19,11 @@ pub const DONOR: PartyRole = PartyRole::new(
     "Дарувальник",
     "ЦКУ, ст. 717 (договір дарування); НП(С)БО 9, п. 12 (запаси, одержані безоплатно)",
 );
+
+/// Підрядник: the contractor that packs or puts together our goods and is paid for the service.
+pub const CONTRACTOR: PartyRole = PartyRole::new(
+    "ASSEMBLY_CONTRACTOR",
+    "Підрядник",
+    "ЦКУ, ст. 837 (договір підряду), ст. 901 (договір про надання послуг)",
+)
+.on(PartySide::Supplier);

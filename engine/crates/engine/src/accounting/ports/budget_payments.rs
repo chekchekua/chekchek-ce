@@ -11,6 +11,7 @@
 //! community). `mod-cash` knows nothing about communities: without the module the payment has no
 //! such field and no such payee.
 
+use chrono::NaiveDate;
 use kernel::Amount;
 
 use crate::accounting::caps::Cap;
@@ -60,6 +61,29 @@ crate::cap_kind!(
     /// settles the taxes it pays (`mod-localtax`: the community of a local tax).
     pub TaxPaymentBank = Cap::MoneyPayment(HolderKind::Bank), view = TaxPaymentView
 );
+
+/// The quarter a payment of a payer's own tax is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaxDebtPeriod {
+    /// The last month of the quarter.
+    pub quarter_end: kernel::Period,
+    /// The last day the tax of the quarter is paid in time.
+    pub due: NaiveDate,
+}
+
+/// The period a payment of a payer's own tax settles, by the debt the module keeps the calendar of
+/// (`mod-fop`: ЄСВ за себе). An optional extension point: without it the payment names the last
+/// quarter that ended before its date.
+#[engine_macros::scoped]
+pub trait OwnTaxDebt: Send + Sync {
+    /// The period the payment `doc` of `tax` is for; `None` if the module does not keep the tax.
+    fn paid_period(
+        &self,
+        ctx: &dyn crate::posting::BoundedReads,
+        doc: &Document,
+        tax: &CatalogItem,
+    ) -> Result<Option<TaxDebtPeriod>>;
+}
 
 /// The payee of a payment of a tax the module settles itself (`tax` is the item of the payment's
 /// `tax` catalog). An optional extension point: without it the payee is taken from the details of

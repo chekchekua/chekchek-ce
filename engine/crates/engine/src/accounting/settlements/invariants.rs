@@ -60,11 +60,15 @@ use kernel::{Amount, Id, MomentBound};
 use serde_json::json;
 
 use super::{Position, REGISTER, Side, SideAccounts};
+use crate::accounting::cash::{MoneyNature, NatureRecord};
 use crate::accounting::format::money;
 use crate::accounting::fx::contract_currency_of;
 use crate::accounting::invariants::SINCE;
 use crate::accounting::registers::vat_events::{VatDirection, VatEventKind};
-use crate::accounting::vat::VAT_EVENTS;
+use crate::accounting::vat::payment::PaymentQuery;
+use crate::accounting::vat::treatment::VAT_NON_PAYER;
+use crate::accounting::vat::{VAT_EVENTS, prior_invoice};
+use crate::document::Document;
 use crate::error::Result;
 use crate::gl::AccountQuery;
 use crate::platform::closing::Link;
@@ -73,6 +77,7 @@ use crate::platform::integrity::{
     RecorderData, RuleMeta,
 };
 use crate::registers::DimFilter;
+use crate::typed::RegisterRecord;
 
 /// Code of the settlements VAT rule.
 pub const SETTLEMENTS_VAT_MATCHES_EVENTS: &str = "engine.settlements_vat_matches_events";
@@ -371,6 +376,174 @@ struct PaymentSums {
     side: Option<Side>,
 }
 
+/// The payments of a document by contract and direction of VAT.
+type PaymentsByContract = BTreeMap<(Id, Id, &'static str), PaymentSums>;
+
+/// An entry money ↔ an account with a counterparty and a contract.
+struct MoneyEntry<'a> {
+    account: &'a str,
+    subs: &'a [Option<String>; 3],
+    /// The money is on the debit.
+    money_in: bool,
+    amount: Amount,
+}
+
+/// The payments of the document by the entries of its money; `None` if none of them is on the
+/// settlements of a supply.
+fn payments_of(
+    ctx: &CheckCtx<'_>,
+    doc: &RecorderData,
+    accounts: &crate::register_side::RegisterAccounts,
+    entries: &[MoneyEntry<'_>],
+) -> Result<Option<PaymentsByContract>> {
+    let mut sums = PaymentsByContract::new();
+    let mut paid_any = false;
+    for e in entries {
+        let Some(cs) = super::contract_side(&ctx.read, accounts, e.account, e.subs)? else {
+            continue;
+        };
+        paid_any = true;
+        let Some(direction) = crate::accounting::vat::payment::payment_direction(
+            &ctx.read,
+            &doc.org,
+            doc.date,
+            cs.side,
+            crate::typed::Ref::new(cs.counterparty),
+            crate::typed::Ref::new(cs.contract),
+        )?
+        else {
+            continue;
+        };
+        let signed = if super::payments::is_payment(cs.side, e.money_in) {
+            e.amount
+        } else {
+            -e.amount
+        };
+        let sum = sums
+            .entry((cs.counterparty, cs.contract, direction))
+            .or_default();
+        sum.money += signed;
+        sum.side = Some(cs.side);
+    }
+    Ok(paid_any.then_some(sums))
+}
+
+/// The key of a finding on the payments of a contract in one direction.
+fn deal_key(counterparty: &str, contract: &str, direction: &str) -> serde_json::Value {
+    json!({"counterparty": counterparty, "contract": contract, "direction": direction})
+}
+
+/// The details of a finding: its key and the amounts by name.
+fn details_of(key: serde_json::Value, amounts: &[(&str, Amount)]) -> serde_json::Value {
+    let mut details = serde_json::Map::new();
+    details.insert("key".into(), key);
+    for (name, amount) in amounts {
+        details.insert((*name).into(), json!(amount));
+    }
+    details.into()
+}
+
+/// The payments of the document `d` for an invoice written before the registration as a VAT payer
+/// that an earlier version of the program posted without VAT
+/// ([`crate::accounting::vat::prior_invoice`]).
+fn advances_without_vat(
+    ctx: &CheckCtx<'_>,
+    d: &Document,
+    sums: &PaymentsByContract,
+    foreign_holder: bool,
+    out: &mut Vec<Finding>,
+) -> Result<()> {
+    for ((cp, contract, direction), sum) in sums {
+        let Some(side) = sum.side.filter(|_| sum.money.is_positive()) else {
+            continue;
+        };
+        let query = PaymentQuery {
+            payment: d,
+            side,
+            counterparty: *cp,
+            contract: Some(*contract),
+            refund: false,
+            before: MomentBound::Before(d.moment()),
+            rate: VAT_NON_PAYER,
+            foreign_holder,
+        };
+        let Some(vat) = prior_invoice::vat_left_out(&ctx.read, &query, sum.money)? else {
+            continue;
+        };
+        let (cp, contract) = (cp.to_string(), contract.to_string());
+        let key = deal_key(&cp, &contract, direction);
+        out.push(
+            Finding::new(format!(
+                "Оплата {} за рахунком, виписаним до реєстрації платником ПДВ (Контрагент: {}; Договір: {}), проведена без ПДВ, а це аванс: ПДВ у ньому — {}",
+                money(sum.money),
+                ctx.name(&cp),
+                ctx.name(&contract),
+                money(vat),
+            ))
+            .document(d.id)
+            .key(key.clone())
+            .magnitude(vat.decimal())
+            .details(details_of(key, &[("paid", sum.money), ("vat", vat)]))
+            .cause("Рахунок на оплату — не постачання: перша подія припадає на день оплати, коли продавець уже платник ПДВ (п. 187.1 «а», 198.2 ПКУ). Попередня версія програми взяла «Без ПДВ» з рядків рахунка, а групове перепроведення ставки документа не змінює")
+            .fix("Відкрийте оплату й запишіть її з проведенням: «Ставку ПДВ» програма візьме з карток товарів рахунка. Перевірте ставку, потім складіть податкову накладну на аванс"),
+        );
+    }
+    Ok(())
+}
+
+/// Adds what an intermediary withheld from the payment of a buyer: the buyer paid the whole sale
+/// (`NatureRecord::gross_sale`), and the first event is of the whole payment.
+fn add_withheld(doc: &RecorderData, sums: &mut PaymentsByContract) -> Result<()> {
+    for m in &doc.movements {
+        if m.source != "primary" || m.register != NatureRecord::CODE {
+            continue;
+        }
+        let money = NatureRecord::from_reg_row(&m.row)?;
+        let withheld = money.gross_sale - money.amount;
+        if money.nature != MoneyNature::Sale || !withheld.is_positive() {
+            continue;
+        }
+        let Some(buyer) = money.counterparty else {
+            continue;
+        };
+        for ((counterparty, _, _), sum) in sums.iter_mut() {
+            if *counterparty == buyer.id() {
+                sum.money += withheld;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds the `PAYMENT` events of the document's own posting.
+fn add_payment_events(doc: &RecorderData, sums: &mut PaymentsByContract) -> Result<()> {
+    for m in doc.movements.iter().filter(|m| {
+        m.source == "primary"
+            && m.register == VAT_EVENTS
+            && m.row.dim(V.event.name()) == Some(VatEventKind::Payment.code())
+    }) {
+        let (Some(cp), Some(contract), Some(direction)) = (
+            m.row.ref_id(V.counterparty)?,
+            m.row.ref_id(V.contract)?,
+            match m.row.dim(V.direction.name()).and_then(VatDirection::parse) {
+                Some(VatDirection::Out) => Some(crate::accounting::vat::OUT),
+                Some(VatDirection::In) => Some(crate::accounting::vat::IN),
+                _ => None,
+            },
+        ) else {
+            continue;
+        };
+        let v = m.row.amount(
+            crate::accounting::registers::vat_events::VatEventRecord::F
+                .amount_with_vat
+                .name(),
+        )?;
+        sums.entry((cp, contract, direction)).or_default().events +=
+            if m.sign < 0 { -v } else { v };
+    }
+    Ok(())
+}
+
 pub struct ContractPaymentsHaveVatEvents;
 
 /// Loads the accounts of an organization's registers on a date, once per check.
@@ -438,6 +611,7 @@ impl Invariant for ContractPaymentsHaveVatEvents {
         doc: &RecorderData,
         out: &mut Vec<Finding>,
     ) -> Result<()> {
+        use crate::tax_profile::TaxProfileReadExt;
         let chart = &ctx.chart;
         let is_money = |code: &str| {
             chart.is_under(code, crate::acc::CASH.code())
@@ -456,9 +630,19 @@ impl Invariant for ContractPaymentsHaveVatEvents {
             .filter_map(|e| {
                 let g = &e.entry;
                 if is_money(&g.dr) && carries_contract(&g.cr) {
-                    Some((g.cr.as_str(), &g.cr_sub, true, g.amount))
+                    Some(MoneyEntry {
+                        account: &g.cr,
+                        subs: &g.cr_sub,
+                        money_in: true,
+                        amount: g.amount,
+                    })
                 } else if is_money(&g.cr) && carries_contract(&g.dr) {
-                    Some((g.dr.as_str(), &g.dr_sub, false, g.amount))
+                    Some(MoneyEntry {
+                        account: &g.dr,
+                        subs: &g.dr_sub,
+                        money_in: false,
+                        amount: g.amount,
+                    })
                 } else {
                     None
                 }
@@ -469,12 +653,15 @@ impl Invariant for ContractPaymentsHaveVatEvents {
         }
         // If the accountant marks a payment as without VAT (the document's rate «Звільнено», «Не є
         // об'єктом» or «Без ПДВ», the mode of the operation), the money documents write no first
-        // event for it, so there is nothing to compare.
+        // event for it, so there is nothing to compare. Only the payment of an invoice written
+        // before the registration may have left the VAT out ([`advances_without_vat`]).
         let document = ctx.read.document_opt(&doc.id)?;
         let mut rate = String::new();
+        let mut without_vat = false;
         if let Some(d) = &document {
             rate = crate::fields::Fields::text_of(&d.header, "vatRate", "Ставка ПДВ")?;
-            if !rate.is_empty() && !crate::accounting::vat::has_percent(&rate) {
+            without_vat = !rate.is_empty() && !crate::accounting::vat::has_percent(&rate);
+            if without_vat && !ctx.read.is_vat_payer(&doc.org, doc.date)? {
                 return Ok(());
             }
         }
@@ -489,92 +676,39 @@ impl Invariant for ContractPaymentsHaveVatEvents {
                 })
         });
         let accounts = register_accounts(ctx, &doc.org, doc.date)?;
-        let mut sums: BTreeMap<(Id, Id, &'static str), PaymentSums> = BTreeMap::new();
-        let mut paid_any = false;
-        for (account, subs, money_in, amount) in candidates {
-            let Some(cs) = super::contract_side(&ctx.read, &accounts, account, subs)? else {
-                continue;
-            };
-            paid_any = true;
-            let Some(direction) = crate::accounting::vat::payment::payment_direction(
-                &ctx.read,
-                &doc.org,
-                doc.date,
-                cs.side,
-                crate::typed::Ref::new(cs.counterparty),
-                crate::typed::Ref::new(cs.contract),
-            )?
-            else {
-                continue;
-            };
-            let signed = if super::payments::is_payment(cs.side, money_in) {
-                amount
-            } else {
-                -amount
-            };
-            let sum = sums
-                .entry((cs.counterparty, cs.contract, direction))
-                .or_default();
-            sum.money += signed;
-            sum.side = Some(cs.side);
-        }
-        if !paid_any {
+        let Some(mut sums) = payments_of(ctx, doc, &accounts, &candidates)? else {
             return Ok(());
+        };
+        if let (true, Some(d)) = (without_vat, &document) {
+            return advances_without_vat(ctx, d, &sums, foreign_holder, out);
         }
-        for m in doc.movements.iter().filter(|m| {
-            m.source == "primary"
-                && m.register == VAT_EVENTS
-                && m.row.dim(V.event.name()) == Some(VatEventKind::Payment.code())
-        }) {
-            let (Some(cp), Some(contract), Some(direction)) = (
-                m.row.ref_id(V.counterparty)?,
-                m.row.ref_id(V.contract)?,
-                match m.row.dim(V.direction.name()).and_then(VatDirection::parse) {
-                    Some(VatDirection::Out) => Some(crate::accounting::vat::OUT),
-                    Some(VatDirection::In) => Some(crate::accounting::vat::IN),
-                    _ => None,
-                },
-            ) else {
-                continue;
-            };
-            let v = m.row.amount(
-                crate::accounting::registers::vat_events::VatEventRecord::F
-                    .amount_with_vat
-                    .name(),
-            )?;
-            sums.entry((cp, contract, direction)).or_default().events +=
-                if m.sign < 0 { -v } else { v };
-        }
-        for (
-            (cp, contract, direction),
-            PaymentSums {
-                money: paid,
-                events,
-                side,
-            },
-        ) in sums
-        {
+        add_withheld(doc, &mut sums)?;
+        add_payment_events(doc, &mut sums)?;
+        for ((cp, contract, direction), sum) in sums {
             // Paying a debt for supplies made before the organization registered as a VAT payer is
             // no first event. This is decided as for the money document, by
             // `vat::payment::resolve`.
-            let paid = match (&document, side) {
+            let paid = match (&document, sum.side) {
                 (Some(d), Some(side)) => {
-                    paid - crate::accounting::vat::payment::outside_first_event(
-                        &ctx.read,
-                        d,
-                        (side, cp, contract),
-                        &rate,
-                        foreign_holder,
-                        paid,
-                    )?
+                    sum.money
+                        - crate::accounting::vat::payment::outside_first_event(
+                            &ctx.read,
+                            d,
+                            (side, cp, contract),
+                            &rate,
+                            foreign_holder,
+                            sum.money,
+                        )?
                 }
-                _ => paid,
+                _ => sum.money,
             };
+            let events = sum.events;
             if paid == events {
                 continue;
             }
             let difference = paid - events;
             let (cp, contract) = (cp.to_string(), contract.to_string());
+            let key = deal_key(&cp, &contract, direction);
             let what = if direction == crate::accounting::vat::OUT {
                 "податкових зобов'язань (п. 187.1 «а» ПКУ)"
             } else {
@@ -590,14 +724,12 @@ impl Invariant for ContractPaymentsHaveVatEvents {
                     money(difference),
                 ))
                 .document(doc.id)
-                .key(json!({"counterparty": cp, "contract": contract, "direction": direction}))
+                .key(key.clone())
                 .magnitude(difference.abs().decimal())
-                .details(json!({
-                    "key": {"counterparty": cp, "contract": contract, "direction": direction},
-                    "paid": paid,
-                    "eventsPaid": events,
-                    "difference": difference,
-                }))
+                .details(details_of(
+                    key,
+                    &[("paid", paid), ("eventsPaid", events), ("difference", difference)],
+                ))
                 .cause("Кошти за договором надійшли чи списані документом, що не записав першу подію ПДВ: податкова накладна на аванс, «Сформувати ПН» і контроль 643 не бачать цієї оплати, а проводки оплати її бачать")
                 .fix("Оплату покупця чи постачальнику вводьте документом «Оплата від покупця» / «Оплата постачальнику» або «Інше надходження» / «Інше списання» на рахунок розрахунків за договором, а не ручною операцією; перепроведіть документ"),
             );
@@ -1175,7 +1307,6 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                         c
                     }
                 };
-                let foreign = currency.is_foreign();
                 // The account named in the finding is that of the party (362 / 632 for a
                 // nonresident); both sub-accounts are measured.
                 let party = super::accounts::foreign_accounts(&ctx.read, &cp_id)?;
@@ -1191,12 +1322,14 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                     // saturate: a key without turnovers is zero (no movement)
                     .map_or(&[][..], Vec::as_slice);
                 let registered = RegisterBalance::of(registered, currency);
-                let (b_uah, b_cur) = (registered.uah, registered.cur.amount());
+                let b_uah = registered.uah;
                 let p = Position::at_by(
                     &accounts,
-                    side,
-                    crate::typed::Ref::new(cp_id),
-                    crate::typed::Ref::new(contract_id),
+                    super::SettlementKey {
+                        counterparty: crate::typed::Ref::new(cp_id),
+                        contract: crate::typed::Ref::new(contract_id),
+                        side,
+                    },
                     currency,
                     |q| ctx.account_balance(org, q, at),
                 )?;
@@ -1205,82 +1338,11 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                 if p.debt_uah - p.advance_uah != b_uah {
                     continue;
                 }
-                // The position is in the contract currency, as the register.
-                let debt_cur = p.debt_cur.amount();
-                let split_ok = if foreign {
-                    // The advance accounts keep no currency amount: register = debt − advance.
-                    RegisterBalance::is_split(
- debt_cur, debt_cur - b_cur, registered.advances_cur.amount())
-                        // An overpayment kept on credit 362 (debit 632).
-                        || (debt_cur.is_negative() && debt_cur >= b_cur)
-                } else {
-                    RegisterBalance::is_split(p.debt_uah, p.advance_uah, registered.advances_uah)
-                        // An overpayment entered with the opening balances on credit 361 (debit
-                        // 631) stays there: it is the gross balance as the previous program kept
-                        // it. The documents settle it by the turnover of 361 (631), and it is not
-                        // moved to 681 (371).
-                        || (p.debt_uah.is_negative() && !p.advance_uah.is_negative())
-                };
-                if split_ok {
+                if is_split_right(p, registered) {
                     continue;
                 }
                 let who = format!("{}, договір «{}»", ctx.name(&cp), ctx.name(&contract));
-                let (message, cause, fix) = if p.debt_uah.is_positive()
-                    && p.advance_uah.is_positive()
-                {
-                    // The balance sheet does not net a debt and an advance of one contract (НП(С)БО
-                    // 1 розд. IV п. 3: згортання статей активів і зобов'язань неприпустиме), so
-                    // this is a warning: the accountant offsets the advance.
-                    let (debt_text, advance_text) = match side {
-                        Side::Customer => ("борг покупця", "аванс одержаний"),
-                        Side::Supplier => ("наш борг постачальнику", "аванс виданий"),
-                    };
-                    // The advance of an invoice waits for the supply of that invoice.
-                    let own = p.advance_uah - registered.advances_uah;
-                    let advice = if registered.advances_uah.is_positive() && own.is_positive() {
-                        format!(
-                            "зарахуйте {} авансу, решта сплачена за іншим рахунком на оплату",
-                            money(own)
-                        )
-                    } else {
-                        "зарахуйте аванс".to_string()
-                    };
-                    (
-                        format!(
-                            "{who}: за договором одночасно є {debt_text} {} ({}) і {advance_text} {} ({}) — {advice}",
-                            money(p.debt_uah),
-                            accounts.debt,
-                            money(p.advance_uah),
-                            accounts.advance
-                        ),
-                        "Борг і аванс за одним договором не згорнуто: залишки введено на обидва рахунки або ручна операція (вона завжди лишається такою, як її введено) записала борг за наявного авансу. У балансі вони показуються окремо (НП(С)БО 1 розд. IV п. 3 — згортання неприпустиме), доки аванс не зараховано",
-                        match side {
-                            Side::Customer => {
-                                "Зарахуйте аванс ручною операцією Дт 681 Кт 361 за цим договором (або документом реалізації чи оплати)"
-                            }
-                            Side::Supplier => {
-                                "Зарахуйте аванс ручною операцією Дт 631 Кт 371 за цим договором (або документом надходження чи оплати)"
-                            }
-                        },
-                    )
-                } else {
-                    let expected = if b_uah.is_negative() {
-                        format!("аванс {}", money(-b_uah))
-                    } else {
-                        format!("борг {}", money(b_uah))
-                    };
-                    (
-                        format!(
-                            "{who}: на рахунку {} — {}, на рахунку {} — {}, а за регістром розрахунків {expected}",
-                            accounts.debt,
-                            money(p.debt_uah),
-                            accounts.advance,
-                            money(p.advance_uah)
-                        ),
-                        "Борг і аванс за договором не згорнуто: залишки введено одночасно на обидва рахунки або проводки розрахунків зроблено вручну",
-                        "Перевірте «Введення залишків» і ручні операції за договором; залік авансу оформіть ручною операцією Дт 681 Кт 361 (Дт 631 Кт 371) або виправте залишки",
-                    )
-                };
+                let (message, cause, fix) = split_texts(&who, side, &accounts, p, registered);
                 out.push(
                     Finding::new(message)
                         .org(*org)
@@ -1290,7 +1352,7 @@ impl Invariant for SettlementsDebtAdvanceSplit {
                         .details(json!({
                             "key": {"counterparty": cp, "contract": contract, "side": side.code()},
                             "register": b_uah,
-                            "registerCur": b_cur,
+                            "registerCur": registered.cur.amount(),
                             "debt": p.debt_uah,
                             "debtCur": p.debt_cur,
                             "advance": p.advance_uah,
@@ -1307,6 +1369,92 @@ impl Invariant for SettlementsDebtAdvanceSplit {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether the ledger position of a contract is the split of its register balance into the debts and
+/// the advances of its deals.
+fn is_split_right(p: Position, registered: RegisterBalance) -> bool {
+    if registered.cur.currency().is_foreign() {
+        // The position is in the contract currency, as the register. The advance accounts keep no
+        // currency amount: register = debt − advance.
+        let (debt, cur) = (p.debt_cur.amount(), registered.cur.amount());
+        return RegisterBalance::is_split(debt, debt - cur, registered.advances_cur.amount())
+            // An overpayment may be kept on credit 362 (debit 632).
+            || (debt.is_negative() && debt >= cur);
+    }
+    RegisterBalance::is_split(p.debt_uah, p.advance_uah, registered.advances_uah)
+        // An overpayment entered with the opening balances on credit 361 (debit 631) stays there:
+        // it is the gross balance as the previous program kept it. The documents settle it by the
+        // turnover of 361 (631), and it is not moved to 681 (371).
+        || (p.debt_uah.is_negative() && !p.advance_uah.is_negative())
+}
+
+/// The message, the cause and the fix of a contract (`who`) whose position is not the split of the
+/// register balance `registered`.
+fn split_texts(
+    who: &str,
+    side: Side,
+    accounts: &SideAccounts,
+    p: Position,
+    registered: RegisterBalance,
+) -> (String, &'static str, &'static str) {
+    if p.debt_uah.is_positive() && p.advance_uah.is_positive() {
+        // The balance sheet does not net a debt and an advance of one contract (НП(С)БО
+        // 1 розд. IV п. 3: згортання статей активів і зобов'язань неприпустиме), so
+        // this is a warning: the accountant offsets the advance.
+        let (debt_text, advance_text) = match side {
+            Side::Customer => ("борг покупця", "аванс одержаний"),
+            Side::Supplier => ("наш борг постачальнику", "аванс виданий"),
+        };
+        // The advance of an invoice waits for the supply of that invoice.
+        let own = p.advance_uah - registered.advances_uah;
+        let advice = if registered.advances_uah.is_positive() && own.is_positive() {
+            format!(
+                "зарахуйте {} авансу, решта сплачена за іншим рахунком на оплату",
+                money(own)
+            )
+        } else {
+            match side {
+                Side::Customer => "зарахуйте аванс, якщо роботи чи товар прийнято".to_string(),
+                Side::Supplier => "зарахуйте аванс".to_string(),
+            }
+        };
+        (
+            format!(
+                "{who}: за договором одночасно є {debt_text} {} ({}) і {advance_text} {} ({}) — {advice}",
+                money(p.debt_uah),
+                accounts.debt,
+                money(p.advance_uah),
+                accounts.advance
+            ),
+            "Борг і аванс за одним договором не згорнуто: залишки введено на обидва рахунки або ручна операція (вона завжди лишається такою, як її введено) записала борг за наявного авансу. У балансі вони показуються окремо (НП(С)БО 1 розд. IV п. 3 — згортання неприпустиме), доки аванс не зараховано",
+            match side {
+                Side::Customer => {
+                    "Зарахуйте аванс ручною операцією Дт 681 Кт 361 за цим договором (або документом реалізації чи оплати). Якщо борг — дохід, нарахований на дату балансу до підписання акта, зачекайте акта: аванс зараховують тоді"
+                }
+                Side::Supplier => {
+                    "Зарахуйте аванс ручною операцією Дт 631 Кт 371 за цим договором (або документом надходження чи оплати)"
+                }
+            },
+        )
+    } else {
+        let expected = if registered.uah.is_negative() {
+            format!("аванс {}", money(-registered.uah))
+        } else {
+            format!("борг {}", money(registered.uah))
+        };
+        (
+            format!(
+                "{who}: на рахунку {} — {}, на рахунку {} — {}, а за регістром розрахунків {expected}",
+                accounts.debt,
+                money(p.debt_uah),
+                accounts.advance,
+                money(p.advance_uah)
+            ),
+            "Борг і аванс за договором не згорнуто: залишки введено одночасно на обидва рахунки або проводки розрахунків зроблено вручну",
+            "Перевірте «Введення залишків» і ручні операції за договором; залік авансу оформіть ручною операцією Дт 681 Кт 361 (Дт 631 Кт 371) або виправте залишки",
+        )
     }
 }
 
@@ -1414,13 +1562,6 @@ impl Invariant for SettlementsPartyAccount {
                     } else {
                         &domestic.debt
                     };
-                    // The transfer: a debit balance moves by Дт <right> Кт <account>, a credit one
-                    // by Дт <account> Кт <right>
-                    let (dr, cr) = if net.is_positive() {
-                        (right.as_str(), account.as_str())
-                    } else {
-                        (account.as_str(), right.as_str())
-                    };
                     let who = if expected {
                         "нерезидент"
                     } else {
@@ -1457,22 +1598,14 @@ impl Invariant for SettlementsPartyAccount {
                         }
                         None => false,
                     };
-                    let todo = if stuck {
-                        format!(
-                            "у цій базі {right} не веде валютного обліку — валютні розрахунки з ним ведіть у новій базі"
-                        )
-                    } else {
-                        format!("перенесіть Дт {dr} Кт {cr} {amount}")
+                    let transfer = Transfer {
+                        account,
+                        right,
+                        debit: net.is_positive(),
+                        amount: &amount,
+                        stuck,
                     };
-                    let fix = if stuck {
-                        format!(
-                            "Базу створено до 11.12.2026: рахунок {right} у ній має проводки, а ознак рахунку з проводками програма не змінює (перевірка «Ознаки рахунку відповідають плану рахунків програми» радить нову базу). Ручну операцію Дт {dr} Кт {cr} {amount} з валютною сумою, як і перепроведення документів договору, програма не прийме: рахунок {right} у цій базі не веде валютний облік. Створіть нову базу і введіть залишок боргу на {right} з валютною сумою"
-                        )
-                    } else {
-                        format!(
-                            "Перенесіть сальдо ручною операцією Дт {dr} Кт {cr} {amount} з контрагентом і договором на обох рахунках (датою останнього дня місяця); підказку про нетипову кореспонденцію між субрахунками одного рахунку можна не враховувати (розд. I Інструкції № 291: таку кореспонденцію встановлює підприємство). Якщо період відкритий, можна натомість перепровести документи договору — вони підуть на {right}"
-                        )
-                    };
+                    let (todo, fix) = transfer.advice();
                     out.push(
                         Finding::new(format!(
                             "На {} {} «{}», договір «{}»: сальдо {amount} на {account}, а розрахунки з ним ведуться на {right} — {todo}",
@@ -1506,6 +1639,54 @@ impl Invariant for SettlementsPartyAccount {
             }
         }
         Ok(())
+    }
+}
+
+/// The transfer of a balance that lies on the sub-account of the other party.
+struct Transfer<'a> {
+    /// The account the balance is on.
+    account: &'a str,
+    /// The account of the party.
+    right: &'a str,
+    /// The balance is a debit one.
+    debit: bool,
+    amount: &'a str,
+    /// The right account keeps no currency in this database, so a currency debt cannot move there.
+    stuck: bool,
+}
+
+impl Transfer<'_> {
+    /// What to do, in a few words for the message and in full for the fix.
+    fn advice(&self) -> (String, String) {
+        let Transfer {
+            account,
+            right,
+            amount,
+            ..
+        } = self;
+        // A debit balance moves by Дт <right> Кт <account>, a credit one by Дт <account> Кт <right>.
+        let (dr, cr) = if self.debit {
+            (right, account)
+        } else {
+            (account, right)
+        };
+        let todo = if self.stuck {
+            format!(
+                "у цій базі {right} не веде валютного обліку — валютні розрахунки з ним ведіть у новій базі"
+            )
+        } else {
+            format!("перенесіть Дт {dr} Кт {cr} {amount}")
+        };
+        let fix = if self.stuck {
+            format!(
+                "Базу створено до 11.12.2026: рахунок {right} у ній має проводки, а ознак рахунку з проводками програма не змінює (перевірка «Ознаки рахунку відповідають плану рахунків програми» радить нову базу). Ручну операцію Дт {dr} Кт {cr} {amount} з валютною сумою, як і перепроведення документів договору, програма не прийме: рахунок {right} у цій базі не веде валютний облік. Створіть нову базу і введіть залишок боргу на {right} з валютною сумою"
+            )
+        } else {
+            format!(
+                "Перенесіть сальдо ручною операцією Дт {dr} Кт {cr} {amount} з контрагентом і договором на обох рахунках (датою останнього дня місяця); підказку про нетипову кореспонденцію між субрахунками одного рахунку можна не враховувати (розд. I Інструкції № 291: таку кореспонденцію встановлює підприємство). Якщо період відкритий, можна натомість перепровести документи договору — вони підуть на {right}"
+            )
+        };
+        (todo, fix)
     }
 }
 

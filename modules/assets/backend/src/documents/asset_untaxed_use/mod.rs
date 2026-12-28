@@ -24,31 +24,32 @@
 //! tax credit, nothing to compensate: «Без ПЗ» is filled in, and the row warns about the wording of
 //! абз. 1 п. 198.5), or for an exempt use under a benefit whose operations the law takes out of
 //! п. 198.5 (пп. «б» п. 198.5: пп. 197.1.28, п. 197.11; підрозд. 2 розд. XX: п. 26, пп. 4 і 5
-//! п. 32, п. 46, п. 99; the header field «Код пільги», the list `engine::vat::benefits`, as for the
-//! sale of an asset under a contract with such a code). The event names the receipts of the asset
-//! and the row field «ПН придбання», which is графа 2 of the consolidated tax invoice (Порядок
-//! № 1307 п. 16 пп. 1, [`compensating::Acquisition`]). If the asset returns to taxable supplies, an
-//! adjustment of the consolidated tax invoice may decrease the liabilities (абз. 6 п. 198.5: «може
-//! зменшити», on the residual value at the start of the return period, lines 4.1.1–4.3.1). The
-//! accountant draws it up; the program does not (`engine/docs/help/09-assets.md`, «Обмеження»). An
-//! organization that is not a VAT payer on the date charges nothing.
+//! п. 32, п. 46, п. 99; the header field «Код пільги», the list `module_sdk_ledger::vat::benefits`,
+//! as for the sale of an asset under a contract with such a code). The event names the receipts of
+//! the asset and the row field «ПН придбання», which is графа 2 of the consolidated tax invoice
+//! (Порядок № 1307 п. 16 пп. 1, [`compensating::Acquisition`]). If the asset returns to taxable
+//! supplies, an adjustment of the consolidated tax invoice may decrease the liabilities (абз. 6 п.
+//! 198.5: «може зменшити», on the residual value at the start of the return period, lines
+//! 4.1.1–4.3.1). The accountant draws it up; the program does not (`modules/assets/docs/help/09-assets.md`,
+//! «Обмеження»). An organization that is not a VAT payer on the date charges nothing.
 
 pub mod print {
     pub mod untaxed_use_act;
 }
 
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::assets::FixedAsset;
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, FieldEnum, FieldSet, Kind, NoFields, Ref,
     Remainder, Taken, TypedRow,
 };
-use engine::vat::VatRates;
-use engine::vat::benefits::{self, Exclusion};
-use engine::vat::conditional::Use;
-use kernel::Percent;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::conditional::Use;
+use module_sdk_ledger::vat::{benefits, benefits::Exclusion};
 
 use super::asset_disposal::compensating::{self, Choice};
 use super::asset_disposal::{CREDIT_SHARE_HINT, CREDIT_SHARE_LABEL, InputVat};
@@ -58,13 +59,13 @@ use crate::documents::asset_disposal::min_base_floor;
 use crate::model::choice::{AssetState, asset_choices};
 use crate::queries::state;
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Використання необоротних активів у неоподатковуваних операціях».
     pub AssetUntaxedUse = "assets.untaxed_use"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetUntaxedUse => header = UntaxedUseHeader, tables = UntaxedUseTables, totals = NoFields
 );
 
@@ -105,7 +106,7 @@ pub struct UntaxedUseHeader {
     // The column «Вид операції» of the journals (`doc.list` `operation$`).
     #[field(
         label = "Вид операції",
-        meta = |f: engine::meta::FieldMeta| f.role(engine::meta::FieldRole::Operation)
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.role(module_sdk_ledger::meta::FieldRole::Operation)
     )]
     pub kind: UntaxedKind,
     #[field(
@@ -135,17 +136,25 @@ impl<'a> Benefit<'a> {
     }
 
     /// The exclusion that the law makes from п. 198.5 ПКУ for the exempt supplies of the benefit on
-    /// `date` (пп. «б» п. 198.5; підрозд. 2 розд. XX ПКУ; `engine::vat::benefits`), or `None` if
-    /// the use charges the liabilities. The document has no contract, so a code that excludes
-    /// п. 198.5 only under a state contract of the defence procurement (пп. 4 і 5 п. 32 from
-    /// 03.05.2023 to 25.12.2025) does not exclude it here; [`Self::defence_only`] warns.
-    fn excluded(self, ctx: &dyn engine::BoundedReads, date: Date) -> Result<Option<Exclusion>> {
+    /// `date` (пп. «б» п. 198.5; підрозд. 2 розд. XX ПКУ; `module_sdk_ledger::vat::benefits`), or
+    /// `None` if the use charges the liabilities. The document has no contract, so a code that
+    /// excludes п. 198.5 only under a state contract of the defence procurement (пп. 4 і 5 п. 32
+    /// from 03.05.2023 to 25.12.2025) does not exclude it here; [`Self::defence_only`] warns.
+    fn excluded(
+        self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        date: Date,
+    ) -> Result<Option<Exclusion>> {
         self.exclusion(ctx, date, false)
     }
 
     /// The code excludes п. 198.5 ПКУ on `date` only under a state contract of the defence
     /// procurement (пп. 4 і 5 п. 32 підрозд. 2 розд. XX ПКУ before 26.12.2025).
-    fn defence_only(self, ctx: &dyn engine::BoundedReads, date: Date) -> Result<Option<Exclusion>> {
+    fn defence_only(
+        self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        date: Date,
+    ) -> Result<Option<Exclusion>> {
         if self.excluded(ctx, date)?.is_some() {
             return Ok(None);
         }
@@ -154,7 +163,7 @@ impl<'a> Benefit<'a> {
 
     fn exclusion(
         self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         date: Date,
         defence_contract: bool,
     ) -> Result<Option<Exclusion>> {
@@ -235,7 +244,7 @@ impl DocumentType for AssetUntaxedUse {
         .based_on_type::<AssetCommissioning>()
         .based_on_type::<AssetOpening>()
         // Asset cards name no deal.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(BasisDeal::Fills))
         .base_date(BaseDate::consumes(
             "починають використовувати об'єкт, введений в експлуатацію цим документом",
         ))
@@ -249,7 +258,11 @@ impl DocumentType for AssetUntaxedUse {
     /// Fills the base (the residual value at the start of the month) and the VAT of the rows, and
     /// puts «Без ПЗ» in a blank «ПДВ при придбанні» of an asset with nothing to compensate (bought
     /// before the registration as a VAT payer, or with the liabilities already charged).
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let at = display_bound(doc);
         let (org, date) = (doc.org, doc.date);
         let rates = VatRates::on(ctx, date)?;
@@ -266,11 +279,6 @@ impl DocumentType for AssetUntaxedUse {
                 Some(card) => Some(min_base_floor(ctx, &org, card, date, at)?),
                 None => None,
             };
-            // The choice and the share are derived ([`INPUT_VAT_RULE`]); another choice than the
-            // share has no share, over one typed too.
-            if !matches!(row.read(f.input_vat)?, Some(InputVat::CreditShare) | None) {
-                row.unset(f.credit_share);
-            }
             let share = row.read(f.credit_share)?;
             let choice = row.read(f.input_vat)?.map(|input| Choice { input, share });
             // The base for the choice: the residual value or a share of it.
@@ -297,7 +305,7 @@ impl DocumentType for AssetUntaxedUse {
     /// invoice of the purchase.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -365,7 +373,7 @@ impl DocumentType for AssetUntaxedUse {
                 &org,
                 &card,
                 doc.date,
-                Some(engine::typed::AnyDocRef(doc.id)),
+                Some(module_sdk_ledger::typed::AnyDocRef(doc.id)),
                 (line.input_vat, line.credit_share),
             )?
             else {
@@ -406,15 +414,15 @@ impl DocumentType for AssetUntaxedUse {
 }
 
 /// The document на підставі a document that put the assets into use: the assets of its rows,
-/// each once (`engine::typed::FromBasis`).
-impl<B> engine::typed::FromBasis<B> for AssetUntaxedUse
+/// each once (`module_sdk_ledger::typed::FromBasis`).
+impl<B> module_sdk_ledger::typed::FromBasis<B> for AssetUntaxedUse
 where
-    B: super::common::AssetSource + engine::typed::Basis<Read = DocDraft<B>>,
+    B: super::common::AssetSource + module_sdk_ledger::typed::Basis<Read = DocDraft<B>>,
 {
     fn from_basis(
         basis: &DocDraft<B>,
         taken: &Taken,
-        _r: &dyn engine::InteractiveReads,
+        _r: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let rows = doc.rows_mut(UntaxedUseTables::F.assets.name());
@@ -427,7 +435,7 @@ where
     }
 }
 
-/// The invariants of the document (`engine::typed::DocInvariants`): the rows of assets.
+/// The invariants of the document (`module_sdk_ledger::typed::DocInvariants`): the rows of assets.
 impl DocInvariants for AssetUntaxedUse {
     type Reading = DocDraft<AssetUntaxedUse>;
 
@@ -447,10 +455,13 @@ impl DocInvariants for AssetUntaxedUse {
                     code_field,
                     "Код пільги вказують лише для операцій, звільнених від оподаткування",
                 ));
-            } else if !engine::vat::is_vat_benefit_code(code) {
+            } else if !module_sdk_ledger::vat::is_vat_benefit_code(code) {
                 errors.push(FieldError::new(
                     code_field,
-                    format!("Код пільги: {}", engine::vat::VAT_BENEFIT_CODE_TEXT),
+                    format!(
+                        "Код пільги: {}",
+                        module_sdk_ledger::vat::VAT_BENEFIT_CODE_TEXT
+                    ),
                 ));
             }
         }
@@ -478,8 +489,14 @@ impl DocInvariants for AssetUntaxedUse {
             let Some(card) = draft_card(r, line.asset)? else {
                 continue;
             };
-            if compensating::proposal(r, &org, &card, date, Some(engine::typed::AnyDocRef(id)))?
-                .is_none()
+            if compensating::proposal(
+                r,
+                &org,
+                &card,
+                date,
+                Some(module_sdk_ledger::typed::AnyDocRef(id)),
+            )?
+            .is_none()
             {
                 errors.push(FieldError::new(
                     path(i, UntaxedUseLine::F.input_vat.name()),
@@ -496,7 +513,7 @@ impl DocInvariants for AssetUntaxedUse {
 /// contract of the defence procurement); per row, an asset bought before the registration as a VAT
 /// payer, liabilities already charged by another document, and графа 2 of the consolidated tax
 /// invoice without the purchase invoice.
-fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn warnings(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     if !ctx.is_vat_payer(&doc.org, doc.date)? {
         return Ok(out);
@@ -587,7 +604,7 @@ fn books_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>>
             &doc.org,
             card.id,
             doc.date,
-            Some(engine::typed::AnyDocRef(doc.id)),
+            Some(module_sdk_ledger::typed::AnyDocRef(doc.id)),
         )? {
             let by = ctx.repr(&charged.doc.to_string())?;
             out.push(Notice::on(
@@ -627,8 +644,8 @@ pub const INPUT_VAT_RULE: &str = "assets.untaxedUseInputVat";
 
 /// Applies [`INPUT_VAT_RULE`] to the field of the row in `scope`.
 pub(crate) fn derive_input_vat(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (Some(row), Some(org), Some(date)) = (scope.row, scope.org, scope.date) else {
         return Ok(None);
@@ -640,7 +657,12 @@ pub(crate) fn derive_input_vat(
     };
     compensating::derive_choice(
         ctx,
-        (&org, &card, date, scope.id.map(engine::typed::AnyDocRef)),
+        (
+            &org,
+            &card,
+            date,
+            scope.id.map(module_sdk_ledger::typed::AnyDocRef),
+        ),
         row,
         scope.field,
         (f.input_vat, f.credit_share),
@@ -650,7 +672,7 @@ pub(crate) fn derive_input_vat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::vat::VatRate;
+    use module_sdk_ledger::vat::VatRate;
 
     #[test]
     fn the_kinds_give_the_uses_of_198_5() {

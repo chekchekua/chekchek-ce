@@ -3,35 +3,39 @@
 //! a revaluation to net realisable value, or the receipt of a customer return at the cost of its
 //! sale (П(С)БО 9 п. 16; Інструкція 291: Дт 281 Кт 902).
 
-use engine::InventoryMethod;
-use engine::acc;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldSet};
+use module_sdk_ledger::InventoryMethod;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::PlaceAttr;
+use module_sdk_ledger::typed::{DocFields, FieldSet};
 
 use super::event::{Event, EventKind};
 use super::state::{CostState, Cover, IssueRef, Portion, Revaluation};
 use super::{RETURN_OF, StockKey};
 
 /// Where the cost of an issue goes besides the expense of its key. The core reads it from the
-/// attributes of the costing protocol (`engine::stock::cost_target`, where the place of a valued
-/// register is typed).
-pub use engine::stock::{CostTarget as Target, LessSpec, ReceiveSpec};
+/// attributes of the costing protocol (`module_sdk_ledger::stock::cost_target`, where the place of
+/// a valued register is typed).
+pub use module_sdk_ledger::stock::{
+    CostTarget as Target, LessSpec, ReceiveSpec, SplitPart, SplitSpec,
+};
 
 /// The target of a request: a transfer (`attrs.transferTo` — a warehouse of the same register,
 /// or `{"register", "location"}`) or a receipt valued by the issue (`attrs.receiveAs`,
-/// `attrs.less`); `None` for an issue.
+/// `attrs.less`), or a receipt of several items that share the cost (`attrs.splitInto`); `None` for
+/// an issue.
 pub fn transfer_target(app: &App, req: &StoredCostingRequest) -> Result<Option<Target>> {
-    engine::stock::cost_target(app, &req.request)
+    module_sdk_ledger::stock::cost_target(app, &req.request)
 }
 
 /// Attribute of a costing request that issues one batch first (a return to the supplier of a
 /// receipt): the batch (receipt document id). The costing protocol of the core.
-pub use engine::stock::BATCH as BATCH_ATTR;
+pub use module_sdk_ledger::stock::BATCH as BATCH_ATTR;
 /// Attribute of a costing request that revalues stock to net realisable value:
 /// `{"nrv": "<price per unit>", "batch"?: "<id>", "gainAccount": "719", "gainSub"?: "<id>",
 /// "gainContent"?: "…"}`. The request's `dr_account` / `dr_sub` receive the write-down, its
 /// `cr_account` is the stock account. The costing protocol of the core.
-pub use engine::stock::REVALUE as REVALUE_ATTR;
+pub use module_sdk_ledger::stock::REVALUE as REVALUE_ATTR;
 
 /// The attributes of a revaluation request ([`REVALUE_ATTR`]) as a structure of fields: the
 /// write-down writes them, and [`request_kind`] reads them with the lenient rules of the fields (a
@@ -67,35 +71,46 @@ impl RevalueAttrs {
 }
 
 /// The currency amount of the debit of an issue (`attrs.drCurrency` of the costing protocol of
-/// the core, `engine::stock::DR_CURRENCY`: a return to the supplier under a currency contract):
+/// the core, `module_sdk_ledger::stock::DR_CURRENCY`: a return to the supplier under a currency
+/// contract):
 /// `{"currency": "USD", "amount": "100"}`, read with the lenient rules of the fields.
 #[derive(DocFields, Debug, Clone, PartialEq, Default)]
 pub struct DrCurrencyAttrs {
     #[field(no_meta)]
     pub currency: Option<String>,
-    /// Zero if blank.
+    /// Required with a currency.
     #[field(no_meta)]
     pub amount: Option<Amount>,
 }
 
 impl DrCurrencyAttrs {
-    /// The currency code and amount, or `None` without a currency. A malformed stored value means a
-    /// damaged database: it is an error that names the field, not a debit without currency.
-    pub fn of(attrs: &Row) -> Result<Option<(String, Amount)>> {
+    /// The currency code and amount, or `None` without a currency. A stored value that is malformed
+    /// or names a currency without its amount means a damaged database: it is an error, not a debit
+    /// without currency or with none of it.
+    pub fn of(attr: Option<&Value>) -> Result<Option<(String, Amount)>> {
+        let Some(attr) = attr.filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let damaged = |what: &str| {
+            Error::internal(format!(
+                "«{}» запиту собівартості {what}",
+                module_sdk_ledger::stock::DR_CURRENCY
+            ))
+        };
+        let attrs = attr.as_object().ok_or_else(|| damaged("не читається"))?;
         let d = Self::read_draft(attrs).strict()?;
         let Some(code) = d.currency.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        // saturate: a currency debit written without its amount carries zero currency; the UAH
-        // amount of the entry still applies
-        Ok(Some((code, d.amount.unwrap_or_default())))
+        let amount = d.amount.ok_or_else(|| damaged("не має суми у валюті"))?;
+        Ok(Some((code, amount)))
     }
 }
 
-/// The place of a key: `{"register": …, "location": […]}` (`engine::stock::PlaceAttr`, read
-/// back by [`transfer_target`]).
+/// The place of a key: `{"register": …, "location": […]}` (`module_sdk_ledger::stock::PlaceAttr`,
+/// read back by [`transfer_target`]).
 pub fn place_of(key: &StockKey) -> Value {
-    engine::stock::PlaceAttr::of_key(key).value()
+    PlaceAttr::of_key(key).value()
 }
 
 /// Attribute of the derived receipt of a transfer: where the goods came from (the warehouse, or
@@ -154,7 +169,7 @@ pub fn request_kind(req: &CostingRequest) -> Result<RequestKind> {
     }
     if let Some(of) = attrs.get(RETURN_OF).and_then(Value::as_str) {
         return Ok(RequestKind::ReturnOf(
-            engine::stored_id(
+            module_sdk_ledger::stored_id(
                 Some(of),
                 "продаж, за собівартістю якого оцінюється повернення",
             )?
@@ -328,10 +343,16 @@ pub fn apply_request(
 }
 
 /// Marks the shortage of `by` as belonging to an issue that moves the goods to another key (a
-/// transfer, a receipt valued by the issue; `Short::moves`).
+/// transfer, a receipt valued by the issue, the parts of a kit; `Short::moves`).
 fn mark_moves(state: &mut CostState, r: &CostingRequest, by: Option<IssueRef>) {
     let moves = r.attrs.as_ref().is_some_and(|a| {
-        a.get(engine::stock::TRANSFER_TO).is_some() || a.get(engine::stock::RECEIVE_AS).is_some()
+        [
+            module_sdk_ledger::stock::TRANSFER_TO,
+            module_sdk_ledger::stock::RECEIVE_AS,
+            module_sdk_ledger::stock::SPLIT_INTO,
+        ]
+        .iter()
+        .any(|to| a.get(to).is_some())
     });
     if moves && by.is_some() {
         for s in state.short.iter_mut().filter(|s| s.issue == by) {
@@ -346,11 +367,32 @@ mod tests {
     use chrono::NaiveDate;
     use pretty_assertions::assert_eq;
 
+    #[test]
+    fn a_currency_debit_is_read_whole_or_not_at_all() {
+        let of = |attr: &str| DrCurrencyAttrs::of(Some(&serde_json::from_str(attr).unwrap()));
+        let hundred = Amount::from_int(100);
+        assert_eq!(
+            of(r#"{"currency": "USD", "amount": "100"}"#).unwrap(),
+            Some(("USD".to_string(), hundred))
+        );
+        assert_eq!(DrCurrencyAttrs::of(None).unwrap(), None);
+        assert_eq!(of("null").unwrap(), None);
+        assert_eq!(of("{}").unwrap(), None);
+
+        for damaged in [
+            r#""USD""#,
+            r#"{"currency": "USD"}"#,
+            r#"{"currency": "USD", "amount": "сто"}"#,
+        ] {
+            assert!(of(damaged).is_err(), "{damaged}");
+        }
+    }
+
     fn request(warehouse: Id, attrs: Option<Value>) -> StoredCostingRequest {
         let moment = Moment::start_of(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
         let mut r = CostingRequest::new(
-            engine::typed::Ref::new(warehouse),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(warehouse),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "902",
         );
@@ -366,7 +408,7 @@ mod tests {
 
     #[test]
     fn transfer_target_parsing() {
-        let t = engine::testing::TestApp::new();
+        let t = module_sdk_ledger::testing::TestApp::new();
         let app: &App = &t.app;
         let (from, to) = (Id::new(), Id::new());
         let target = |attrs| transfer_target(app, &request(from, attrs));
@@ -376,8 +418,8 @@ mod tests {
         assert_eq!(
             transfer_target(app, &r).unwrap(),
             Some(Target::Transfer(StockKey::new(
-                engine::typed::Ref::new(to),
-                engine::typed::Ref::new(r.request.item)
+                module_sdk_ledger::typed::Ref::new(to),
+                module_sdk_ledger::typed::Ref::new(r.request.item)
             )))
         );
         let err = target(Some(json!({"transferTo": from}))).unwrap_err();

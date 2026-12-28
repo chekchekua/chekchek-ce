@@ -39,6 +39,7 @@ use super::orchestrator::{
 };
 use crate::accounting::format::period_title;
 use crate::platform::carry::Carried;
+use crate::platform::ledger::accounts::Chart;
 use crate::prelude::*;
 
 /// Trial balance figures of a leaf account for a month.
@@ -79,7 +80,7 @@ pub struct MonthSnapshot {
 /// A month's trial balance by entry account, built from the monthly totals plus the transaction's
 /// rows (`ReadCtx::month_figures`, `ledger::folds`). It gives the same figures as summing the
 /// entries, without reading the whole ledger (used by a closing and its dry run).
-fn trial_balance(
+pub(super) fn trial_balance(
     ctx: &mut WriteCtx<'_>,
     org: &Id,
     period: Period,
@@ -413,16 +414,13 @@ pub struct ImpactReport {
 
 type EntryKey = (String, String);
 
-/// Closing movements of a month by step and `(Дт, Кт)`.
-fn stored_entries(
-    ctx: &ReadCtx<'_>,
-    row: &PeriodRow,
-) -> Result<BTreeMap<String, BTreeMap<EntryKey, Amount>>> {
-    let mut out: BTreeMap<String, BTreeMap<EntryKey, Amount>> = BTreeMap::new();
-    let Some(doc) = row.doc_id else {
-        return Ok(out);
-    };
-    for e in ctx.recorder_entries(&doc)? {
+/// The entries of a closing by step and `(Дт, Кт)`.
+pub(super) type StepEntries = BTreeMap<String, BTreeMap<EntryKey, Amount>>;
+
+/// The entries of the closing document `doc` by step and `(Дт, Кт)`.
+pub(super) fn entries_of(ctx: &ReadCtx<'_>, doc: &Id) -> Result<StepEntries> {
+    let mut out = StepEntries::new();
+    for e in ctx.recorder_entries(doc)? {
         *out.entry(e.source.into())
             .or_default()
             .entry((e.entry.dr.to_string(), e.entry.cr.to_string()))
@@ -431,11 +429,73 @@ fn stored_entries(
     Ok(out)
 }
 
+/// The labels of the steps of a run by their codes.
+pub(super) fn labels_of(steps: &[super::orchestrator::StepResult]) -> BTreeMap<String, String> {
+    steps
+        .iter()
+        .map(|s| (s.code.clone(), s.label.clone()))
+        .collect()
+}
+
+/// The name of the account `code`.
+fn account_name(chart: &Chart, code: &str) -> String {
+    // saturate: an account the chart has not is named by its code alone
+    chart.get(code).map(|a| a.name.clone()).unwrap_or_default()
+}
+
+/// The steps whose entries differ between two closings of a month. `labels`: of the steps that ran;
+/// a step the program no longer has is named by its code.
+pub(super) fn steps_changed(
+    ctx: &ReadCtx<'_>,
+    before: &StepEntries,
+    after: &StepEntries,
+    labels: &BTreeMap<String, String>,
+) -> Result<Vec<StepImpact>> {
+    let chart = ctx.chart()?;
+    let name = |code: &str| account_name(&chart, code);
+    let mut out = Vec::new();
+    let codes: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for code in codes {
+        let empty = BTreeMap::new();
+        // saturate: an account without entries before has none to compare
+        let b = before.get(code).unwrap_or(&empty);
+        // saturate: an account without entries after has none to compare
+        let a = after.get(code).unwrap_or(&empty);
+        let keys: BTreeSet<&EntryKey> = b.keys().chain(a.keys()).collect();
+        let changes: Vec<EntryChange> = keys
+            .into_iter()
+            .filter_map(|k| {
+                // saturate: a key without a turnover before is zero (no movement)
+                let vb = b.get(k).copied().unwrap_or(Amount::ZERO);
+                // saturate: a key without a turnover after is zero (no movement)
+                let va = a.get(k).copied().unwrap_or(Amount::ZERO);
+                (vb != va).then(|| EntryChange {
+                    dr: k.0.clone(),
+                    dr_name: name(&k.0),
+                    cr: k.1.clone(),
+                    cr_name: name(&k.1),
+                    before: vb,
+                    after: va,
+                    delta: va - vb,
+                })
+            })
+            .collect();
+        if !changes.is_empty() {
+            out.push(StepImpact {
+                code: code.clone(),
+                label: labels.get(code).cloned().unwrap_or_else(|| code.clone()),
+                changes,
+            });
+        }
+    }
+    Ok(out)
+}
+
 struct Before {
     row: PeriodRow,
     status: MonthStatus,
     reasons: Vec<ReclosingReason>,
-    entries: BTreeMap<String, BTreeMap<EntryKey, Amount>>,
+    entries: StepEntries,
     baseline: Baseline,
     snapshot: MonthSnapshot,
 }
@@ -443,7 +503,7 @@ struct Before {
 struct After {
     failed: Option<(String, Vec<Diagnostic>)>,
     labels: BTreeMap<String, String>,
-    entries: BTreeMap<String, BTreeMap<EntryKey, Amount>>,
+    entries: StepEntries,
     snapshot: MonthSnapshot,
 }
 
@@ -452,10 +512,34 @@ fn present<'s>(snapshot: &'s MonthSnapshot, code: &str) -> Option<&'s Value> {
     snapshot.parts.get(code).filter(|v| !v.is_null())
 }
 
-fn compare(ctx: &ReadCtx<'_>, before: Before, after: After) -> Result<MonthImpact> {
+/// The accounts whose turnovers or balance of a month differ between two closings.
+pub(super) fn balance_changed(
+    ctx: &ReadCtx<'_>,
+    before: &BTreeMap<String, TbFigures>,
+    after: &BTreeMap<String, TbFigures>,
+) -> Result<Vec<TbChange>> {
     let chart = ctx.chart()?;
-    // saturate: an account the chart has not is named by its code alone
-    let name = |code: &str| chart.get(code).map(|a| a.name.clone()).unwrap_or_default();
+    let accounts: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut out = Vec::new();
+    for account in accounts {
+        // saturate: an account without a balance before is zero (no movement)
+        let vb = before.get(account).copied().unwrap_or_default();
+        // saturate: an account without a balance after is zero (no movement)
+        let va = after.get(account).copied().unwrap_or_default();
+        if vb != va {
+            out.push(TbChange {
+                account: account.clone(),
+                account_name: account_name(&chart, account),
+                before: vb,
+                after: va,
+                delta: va.minus(vb),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn compare(ctx: &ReadCtx<'_>, before: Before, after: After) -> Result<MonthImpact> {
     let period = before.row.period;
     let mut month = MonthImpact {
         period,
@@ -481,62 +565,12 @@ fn compare(ctx: &ReadCtx<'_>, before: Before, after: After) -> Result<MonthImpac
         month.diagnostics = diagnostics;
         return Ok(month);
     }
-    let codes: BTreeSet<&String> = before.entries.keys().chain(after.entries.keys()).collect();
-    for code in codes {
-        let empty = BTreeMap::new();
-        // saturate: an account without entries before has none to compare
-        let b = before.entries.get(code).unwrap_or(&empty);
-        // saturate: an account without entries after has none to compare
-        let a = after.entries.get(code).unwrap_or(&empty);
-        let keys: BTreeSet<&EntryKey> = b.keys().chain(a.keys()).collect();
-        let changes: Vec<EntryChange> = keys
-            .into_iter()
-            .filter_map(|k| {
-                // saturate: a key without a turnover before is zero (no movement)
-                let vb = b.get(k).copied().unwrap_or(Amount::ZERO);
-                // saturate: a key without a turnover after is zero (no movement)
-                let va = a.get(k).copied().unwrap_or(Amount::ZERO);
-                (vb != va).then(|| EntryChange {
-                    dr: k.0.clone(),
-                    dr_name: name(&k.0),
-                    cr: k.1.clone(),
-                    cr_name: name(&k.1),
-                    before: vb,
-                    after: va,
-                    delta: va - vb,
-                })
-            })
-            .collect();
-        if !changes.is_empty() {
-            month.steps.push(StepImpact {
-                code: code.clone(),
-                label: after
-                    .labels
-                    .get(code)
-                    .cloned()
-                    .unwrap_or_else(|| code.clone()),
-                changes,
-            });
-        }
-    }
-    let tb_b = &before.snapshot.trial_balance;
-    let tb_a = &after.snapshot.trial_balance;
-    let accounts: BTreeSet<&String> = tb_b.keys().chain(tb_a.keys()).collect();
-    for account in accounts {
-        // saturate: an account without a balance before is zero (no movement)
-        let vb = tb_b.get(account).copied().unwrap_or_default();
-        // saturate: an account without a balance after is zero (no movement)
-        let va = tb_a.get(account).copied().unwrap_or_default();
-        if vb != va {
-            month.trial_balance.push(TbChange {
-                account: account.clone(),
-                account_name: name(account),
-                before: vb,
-                after: va,
-                delta: va.minus(vb),
-            });
-        }
-    }
+    month.steps = steps_changed(ctx, &before.entries, &after.entries, &after.labels)?;
+    month.trial_balance = balance_changed(
+        ctx,
+        &before.snapshot.trial_balance,
+        &after.snapshot.trial_balance,
+    )?;
     for hook in ClosingHooks::snapshots(ctx.app()) {
         let code = hook.item().code();
         let changes = hook.item().compare(
@@ -679,7 +713,10 @@ fn before_of(ctx: &mut WriteCtx<'_>, org: &Id, row: PeriodRow) -> Result<Before>
         &stale,
         row.sections.as_deref(),
     )?;
-    let entries = stored_entries(&ctx.read(), &row)?;
+    let entries = match &row.doc_id {
+        Some(doc) => entries_of(&ctx.read(), doc)?,
+        None => StepEntries::new(),
+    };
     let stored: Option<MonthSnapshot> = match &row.snapshot {
         Some(text) => Some(serde_json::from_str(text)?),
         None => None,
@@ -707,11 +744,7 @@ fn after_of(
     baseline: &MonthSnapshot,
 ) -> Result<After> {
     let run = run_month(c, org, period, true)?;
-    let labels = run
-        .steps
-        .iter()
-        .map(|s| (s.code.clone(), s.label.clone()))
-        .collect();
+    let labels = labels_of(&run.steps);
     if run.failed {
         let diagnostics = run
             .steps
@@ -727,18 +760,10 @@ fn after_of(
             snapshot: MonthSnapshot::default(),
         });
     }
-    let mut entries: BTreeMap<String, BTreeMap<EntryKey, Amount>> = BTreeMap::new();
-    for e in c.recorder_entries(&run.doc_id)? {
-        *entries
-            .entry(e.source.into())
-            .or_default()
-            .entry((e.entry.dr.to_string(), e.entry.cr.to_string()))
-            .or_default() += e.entry.amount;
-    }
     Ok(After {
         failed: None,
         labels,
-        entries,
+        entries: entries_of(&c.read(), &run.doc_id)?,
         snapshot: retake_snapshot(c, org, period, baseline)?,
     })
 }

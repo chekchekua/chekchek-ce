@@ -33,39 +33,39 @@
       }
     },
     {
-      "name": "Друга організація — показника немає й у підрахунку",
-      "description": "Сценарій «Робоче місце «Роздріб» — від'ємні залишки в магазинах лише за дозволу облікової політики», крок 8 «Друга організація — показника немає й у підрахунку»",
+      "name": "Після переходу показника «Ліміт доходу» немає — загальна система ліміту доходу не має",
+      "description": "Сценарій «Перевірка обліку — ліміт доходу ФОП третьої групи — 98,11 % ліміту попередження, перевищення — попередження зі строком заяви 20.01.2027, після строку — помилка, після переходу — нічого», крок 22 «Після переходу показника «Ліміт доходу» немає — загальна система ліміту доходу не має»",
       "params": [
         {
           "name": "org",
-          "value": "$branch"
+          "value": "$org"
         },
         {
           "name": "section",
-          "value": "retail"
+          "value": "reporting"
         },
         {
           "name": "signals",
           "value": [
-            "retail.negative_stock"
+            "fop.income_limit_state"
           ]
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "org": "$branch",
-          "section": "retail",
-          "period": "2026-11",
-          "today": "2026-11-12",
+          "org": "$org",
+          "section": "reporting",
+          "period": "2027-01",
+          "today": "2027-01-21",
           "horizonDays": 7,
           "signals": [],
           "failed": []
         }
       },
       "x-source": {
-        "case": "retail/workspace-negative-stock",
-        "step": 8,
+        "case": "fop/checkup-income-limit",
+        "step": 22,
         "implicit": false
       }
     },

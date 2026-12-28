@@ -1,0 +1,29 @@
+[package]
+name = "module-sdk-ledger"
+description = "The published contract of a ledger module (posts to the books): every name of the engine, the print forms, the tax forms and the values a module may use, listed one by one. Released with module-sdk under one version."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The only crate through which a ledger module reaches the program (`cargo xtask check-deps
+# contract`). The version of the contract is `module_sdk::SDK_VERSION`, not the package version.
+[dependencies]
+module-sdk = { workspace = true }
+engine = { workspace = true }
+kernel = { workspace = true }
+print = { workspace = true }
+regforms = { workspace = true }
+serde_json = { workspace = true }
+# Only for the tests: what they name of the connection of their harness (`testing::sql`)
+rusqlite = { workspace = true, optional = true }
+
+[features]
+# The harness of the tests (`testing`, `print::testing`): a module turns it on only in its
+# `[dev-dependencies]` (`cargo xtask check-deps deps`)
+test-stubs = ["engine/test-stubs", "print/test-stubs", "dep:rusqlite"]
+
+[lints]
+workspace = true

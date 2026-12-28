@@ -8,10 +8,13 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::accounting::people::EmployeeData;
-use engine::accounting::people::person::{Person, PersonData, Sex};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, TypedRow};
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::people::person::{Person, PersonData, Sex};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, TypedRow};
 
 use super::samples::save;
 use crate::hr::documents::business_trip::{
@@ -19,7 +22,7 @@ use crate::hr::documents::business_trip::{
 };
 use crate::hr::documents::common::TermsFields;
 use crate::hr::documents::disciplinary_action::{
-    DISCIPLINARY_ACTION, DisciplinaryActionHeader, DisciplinaryKind,
+    DISCIPLINARY_ACTION, DisciplinaryAction, DisciplinaryActionHeader, DisciplinaryKind,
 };
 use crate::hr::documents::disciplinary_removal::{DISCIPLINARY_REMOVAL, DisciplinaryRemovalHeader};
 use crate::hr::documents::hire::HireHeader;
@@ -34,7 +37,7 @@ use crate::hr::model::catalogs::employee::{EMPLOYEE, Employee, EmployeeTerms};
 use crate::hr::model::catalogs::person::{
     MILITARY, MilitaryCategory, MilitaryRow, PersonHr, StaffKind, VodKind,
 };
-use crate::hr::model::catalogs::tck::{TCK, TckData, TckKind};
+use crate::hr::model::catalogs::tck::{TCK, Tck, TckData, TckKind};
 use crate::hr::model::work_rate::WorkRate;
 use crate::hr::queries::employment::{Absences, Timeline, doc_types};
 
@@ -55,44 +58,83 @@ fn date(year: i32, month: u32, day: u32) -> Result<NaiveDate> {
 
 /// Builds and posts the sample documents of December of `year`; returns them by type.
 pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<String, Id>> {
-    let mut out = BTreeMap::new();
-    let first = date(year, 12, 1)?;
     let next = year + 1;
-    let (trip_from, trip_to) = (date(next, 1, 13)?, date(next, 1, 15)?);
-    let staff: Vec<Employee> = {
-        let read = ctx.read();
-        let absences = Absences::load(&read, &org, None)?;
-        let mut v = Vec::new();
-        for e in Employee::list(&read, &org)? {
-            if e.employment.is_contractor() {
-                continue;
-            }
-            let tl = Timeline::load(&read, &org, &e)?;
-            if tl.employed_throughout(first, trip_to)
-                && absences.overlapping(&e.id, trip_from, trip_to).is_empty()
-            {
-                v.push(e);
-            }
-        }
-        v.sort_by_cached_key(|e| engine::catalog::uk_sort_key(&e.name));
-        v
-    };
-    let Some(first_emp) = staff.first().cloned() else {
+    let staff = free_staff(&ctx.read(), org, year)?;
+    let [first, ..] = staff.as_slice() else {
         return Err(Error::business(format!(
             "зразок: в організації немає працівників, що працюють з 01.12.{year} до 15.01.{next} без відсутностей 13–15 січня"
         )));
     };
-    let second = staff.get(1).cloned().unwrap_or_else(|| first_emp.clone());
+    let first = Ref::new(first.id);
+    // saturate: a company with one free employee gives both samples to them
+    let second = staff.get(1).map_or(first, |e| Ref::new(e.id));
 
-    // A business trip 8–10 December.
+    let trip = business_trip(ctx, org, next, first)?;
+    let action = disciplinary_action(ctx, org, year, second)?;
+    let removal = disciplinary_removal(ctx, org, year, Ref::new(action))?;
+    let incentive = incentive_order(ctx, org, year, [first, second])?;
+    // A sample employee on military registration, the notice of the hire and the reconciliation with
+    // the ТЦК.
+    let tck = Ref::new(tck_card(ctx)?);
+    hire_liable_person(ctx, org, year, tck)?;
+    let notice = tck_notice(ctx, org, next, tck)?;
+    let reconciliation = reconciliation(ctx, org, next, tck)?;
+    let samples = [
+        (BUSINESS_TRIP, trip),
+        (DISCIPLINARY_ACTION, action),
+        (DISCIPLINARY_REMOVAL, removal),
+        (INCENTIVE_ORDER, incentive),
+        (TCK_NOTICE, notice),
+        (MILITARY_RECONCILIATION, reconciliation),
+    ];
+    Ok(samples
+        .into_iter()
+        .map(|(code, id)| (code.to_string(), id))
+        .collect())
+}
+
+/// The days of the sample business trip, in January of year `next`.
+fn trip_days(next: i32) -> Result<(NaiveDate, NaiveDate)> {
+    Ok((date(next, 1, 13)?, date(next, 1, 15)?))
+}
+
+/// The staff, by name, who work from 1 December to the end of the trip and are not absent during
+/// it.
+fn free_staff(read: &ReadCtx<'_>, org: Id, year: i32) -> Result<Vec<Employee>> {
+    let first = date(year, 12, 1)?;
+    let (trip_from, trip_to) = trip_days(year + 1)?;
+    let absences = Absences::load(read, &org, None)?;
+    let mut v = Vec::new();
+    for e in Employee::list(read, &org)? {
+        if e.employment.is_contractor() {
+            continue;
+        }
+        let tl = Timeline::load(read, &org, &e)?;
+        if tl.employed_throughout(first, trip_to)
+            && absences.overlapping(&e.id, trip_from, trip_to).is_empty()
+        {
+            v.push(e);
+        }
+    }
+    v.sort_by_cached_key(|e| module_sdk_ledger::catalog::uk_sort_key(&e.name));
+    Ok(v)
+}
+
+fn business_trip(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    next: i32,
+    employee: Ref<EmployeeKind>,
+) -> Result<Id> {
+    let (trip_from, trip_to) = trip_days(next)?;
     let doc = ctx.new_document_on(BUSINESS_TRIP, &org, None, Some(date(next, 1, 9)?))?;
     let (h, t) = (BusinessTripHeader::F, TravellerRow::F);
     let traveller = Body::new()
-        .set(t.employee, Ref::new(first_emp.id))
+        .set(t.employee, employee)
         .set(t.from, trip_from)
         .set(t.to, trip_to)
         .set(t.advance, Amount::from_int(3000));
-    let id = save(
+    save(
         ctx,
         doc,
         Body::new()
@@ -103,17 +145,24 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
                 "Участь у переговорах щодо постачання (зразок)".to_string(),
             ),
         Body::new().table(BusinessTripTables::F.travellers, [traveller]),
-    )?;
-    out.insert(BUSINESS_TRIP.to_string(), id);
+    )
+}
 
-    // Posts a reprimand dated 3 December and its removal on 22 December.
+/// A reprimand of 3 December.
+fn disciplinary_action(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    year: i32,
+    employee: Ref<EmployeeKind>,
+) -> Result<Id> {
+    let first = date(year, 12, 1)?;
     let doc = ctx.new_document_on(DISCIPLINARY_ACTION, &org, None, Some(date(year, 12, 3)?))?;
     let h = DisciplinaryActionHeader::F;
-    let action = save(
+    save(
         ctx,
         doc,
         Body::new()
-            .set(h.employee, Ref::new(second.id))
+            .set(h.employee, employee)
             .set(h.kind, DisciplinaryKind::Reprimand)
             .set(
                 h.violation,
@@ -124,15 +173,23 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             .set(h.explanation_date, date(year, 12, 2)?)
             .set(h.announced_on, date(year, 12, 3)?),
         Body::new(),
-    )?;
-    out.insert(DISCIPLINARY_ACTION.to_string(), action);
+    )
+}
+
+/// The removal of the reprimand on 22 December.
+fn disciplinary_removal(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    year: i32,
+    action: Ref<DisciplinaryAction>,
+) -> Result<Id> {
     let doc = ctx.new_document_on(
         DISCIPLINARY_REMOVAL,
         &org,
-        Some(engine::typed::AnyDocRef(action)),
+        Some(module_sdk_ledger::typed::AnyDocRef(action.id())),
         Some(date(year, 12, 22)?),
     )?;
-    let id = save(
+    save(
         ctx,
         doc,
         Body::new().set(
@@ -140,19 +197,25 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             "Клопотання керівника підрозділу (зразок)".to_string(),
         ),
         Body::new(),
-    )?;
-    out.insert(DISCIPLINARY_REMOVAL.to_string(), id);
+    )
+}
 
-    // An incentive after the removal (ч. 3 ст. 151 КЗпП).
+/// An incentive after the removal (ч. 3 ст. 151 КЗпП).
+fn incentive_order(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    year: i32,
+    [first, second]: [Ref<EmployeeKind>; 2],
+) -> Result<Id> {
     let doc = ctx.new_document_on(INCENTIVE_ORDER, &org, None, Some(date(year, 12, 23)?))?;
     let r = IncentiveLine::F;
-    let incentive = |employee: Id, kind: IncentiveKind, reason: &str| {
+    let incentive = |employee: Ref<EmployeeKind>, kind: IncentiveKind, reason: &str| {
         Body::new()
-            .set(r.employee, Ref::new(employee))
+            .set(r.employee, employee)
             .set(r.kind, kind)
             .set(r.reason, reason.to_string())
     };
-    let id = save(
+    save(
         ctx,
         doc,
         Body::new(),
@@ -160,33 +223,36 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             IncentiveTables::F.rows,
             [
                 incentive(
-                    first_emp.id,
+                    first,
                     IncentiveKind::Gratitude,
                     "за сумлінну працю за підсумками року (зразок)",
                 ),
                 incentive(
-                    second.id,
+                    second,
                     IncentiveKind::Diploma,
                     "за високі показники в роботі (зразок)",
                 ),
             ],
         ),
-    )?;
-    out.insert(INCENTIVE_ORDER.to_string(), id);
+    )
+}
 
-    // A sample employee on military registration hired on 1 December, the notice and the
-    // reconciliation with the ТЦК.
+fn tck_card(ctx: &mut WriteCtx<'_>) -> Result<Id> {
     let card = Body::new()
         .set(TckData::F.kind, TckKind::Tck)
         .set(TckData::F.region, "м. Київ".to_string());
-    let tck = ctx
+    Ok(ctx
         .create_catalog_item(
             TCK,
             "",
             "Печерський РТЦК та СП м. Києва (зразок)",
             card.into(),
         )?
-        .id;
+        .id)
+}
+
+/// The card of a person liable for military service, registered with `tck`.
+fn liable_person(ctx: &mut WriteCtx<'_>, year: i32, tck: Ref<Tck>) -> Result<Id> {
     let (p, m) = (PersonData::F, MilitaryRow::F);
     let military = Body::new()
         .set(m.from, date(year, 1, 10)?)
@@ -196,7 +262,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         .set(m.vos, "100500".to_string())
         .set(m.registry_number, "000000000000 (зразок)".to_string())
         .set(m.vod_kind, VodKind::Electronic)
-        .set(m.tck, Ref::new(tck));
+        .set(m.tck, tck);
     let mut card = Body::new()
         .set(p.last_name, "Зразковий".to_string())
         .set(p.first_name, "Захар".to_string())
@@ -211,14 +277,19 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         .into_row();
     // The table «Військовий облік» of the extension: an array in the data of the card.
     card.insert(MILITARY.into(), Value::Array(vec![military.into()]));
-    let person = ctx
+    Ok(ctx
         .create_catalog_item(
             Person::CODE,
             "",
             "Зразковий Захар Петрович",
             Value::Object(card),
         )?
-        .id;
+        .id)
+}
+
+/// Hires the sample person in January of the next year.
+fn hire_liable_person(ctx: &mut WriteCtx<'_>, org: Id, year: i32, tck: Ref<Tck>) -> Result<Id> {
+    let person = liable_person(ctx, year, tck)?;
     let position = ctx
         .read()
         .catalog_items(crate::hr::model::catalogs::position::POSITION, None)?
@@ -226,6 +297,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         .next()
         .map(|p| p.id);
     let (core, terms) = (EmployeeData::F, EmployeeTerms::F);
+
     // The salary as written (`catalog.save` keeps the text of a card).
     let salary = Amount::from_int(20_000);
     let card = Body::new()
@@ -234,9 +306,9 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
         .set(core.rnokpp, "3000000403".to_string())
         .set(
             terms.expense,
-            engine::analytics::CostAddress::new(
-                engine::acc::ADMINISTRATIVE_EXPENSES.account(),
-                engine::analytics::Analytics::new(),
+            CostAddress::new(
+                module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES.account(),
+                Analytics::new(),
             ),
         )
         .text(terms.salary, salary)
@@ -244,7 +316,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     let emp = ctx
         .create_catalog_item(EMPLOYEE, "", "Зразковий Захар Петрович", card.into())?
         .id;
-    let hired = date(next, 1, 5)?;
+    let hired = date(year + 1, 1, 5)?;
     let hire = ctx.new_document_on(doc_types::HIRE, &org, None, Some(hired))?;
     let (h, t) = (HireHeader::F, TermsFields::F);
     save(
@@ -257,16 +329,20 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
             .set(t.work_rate, WorkRate::FULL)
             .set_or_null(t.position, position.map(Ref::new)),
         Body::new(),
-    )?;
+    )
+}
+
+fn tck_notice(ctx: &mut WriteCtx<'_>, org: Id, next: i32, tck: Ref<Tck>) -> Result<Id> {
     let mut notice = ctx.new_document_on(TCK_NOTICE, &org, None, Some(date(next, 1, 8)?))?;
     let n = TckNoticeHeader::F;
-    notice.header.write(n.tck, Ref::new(tck));
+    notice.header.write(n.tck, tck);
     notice.header.write(n.sent_on, date(next, 1, 8)?);
     notice.header.write(n.method, TckMethod::Cabinet);
     crate::hr::documents::tck_notice::fill(&ctx.read(), &mut notice, None, None)?;
-    let id = ctx.save_document(notice, true)?.id;
-    out.insert(TCK_NOTICE.to_string(), id);
+    Ok(ctx.save_document(notice, true)?.id)
+}
 
+fn reconciliation(ctx: &mut WriteCtx<'_>, org: Id, next: i32, tck: Ref<Tck>) -> Result<Id> {
     let mut rec = ctx.new_document_on(
         MILITARY_RECONCILIATION,
         &org,
@@ -276,20 +352,21 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<Stri
     let r = MilitaryReconciliationHeader::F;
     // The person who checks is the entrepreneur of a ФОП; otherwise, the person of an employee
     // record of the sample who is working on the document's date.
-    if let Some(checker) =
-        engine::people::working_person_signer(&ctx.read(), &org, &[], date(next, 1, 15)?)?
-    {
+    if let Some(checker) = module_sdk_ledger::people::working_person_signer(
+        &ctx.read(),
+        &org,
+        &[],
+        date(next, 1, 15)?,
+    )? {
         rec.header.write(r.checked_by, checker);
     }
     rec.header.write(r.kind, ReconciliationKind::Tck);
-    rec.header.write(r.tck, Ref::new(tck));
+    rec.header.write(r.tck, tck);
     rec.header.write(r.stamped_on, date(next, 1, 16)?);
     rec.header
         .write(r.result, "Списки звірено з даними ТЦК (зразок)".to_string());
     rec.header
         .write(r.decision, "Усунути розбіжності до кінця року".to_string());
     crate::hr::documents::military_reconciliation::fill(&ctx.read(), &mut rec)?;
-    let id = ctx.save_document(rec, true)?.id;
-    out.insert(MILITARY_RECONCILIATION.to_string(), id);
-    Ok(out)
+    Ok(ctx.save_document(rec, true)?.id)
 }

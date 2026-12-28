@@ -3,7 +3,7 @@
 
 pub mod notices;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Registers the catalogue of the notices.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

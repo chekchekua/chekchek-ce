@@ -14,9 +14,9 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::mirror::From;
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, EntryPolicy, Finding, Gate, Invariant, InvariantKind, Level,
     Measure, Mirror, Outcome, RuleDecl, RuleMeta, SideRules,
 };
@@ -24,10 +24,10 @@ use serde_json::json;
 
 use crate::domain::text::fmt_amount;
 use crate::hr::EMPLOYEE;
-use engine::acc;
-use engine::kinds;
-use engine::registers::DimDef;
-use engine::typed::{DimValue, Kind, Ref, RegisterRecord};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::registers::DimDef;
+use module_sdk_ledger::typed::{DimValue, Kind, Ref, RegisterRecord};
 
 /// A settlement account of the register (Інструкція № 291, субрах. 661 «Розрахунки за заробітною
 /// платою», 663 «Розрахунки за іншими виплатами»); each is its own debt group.
@@ -368,7 +368,7 @@ impl Invariant for NoOverpayment {
         let mut entries = ctx.read.gl_entries(&EntryQuery {
             org: Some(*org),
             to: area.to,
-            account: Some(engine::acc::EMPLOYEE_PAYMENTS.code().into()),
+            account: Some(module_sdk_ledger::acc::EMPLOYEE_PAYMENTS.code().into()),
             ..Default::default()
         })?;
         entries.sort_by_key(|e| e.moment);
@@ -381,6 +381,7 @@ impl Invariant for NoOverpayment {
         // Дт − Кт per (account, employee), cumulative up to each month end.
         let mut balances: BTreeMap<(&'static str, Option<String>), Amount> = BTreeMap::new();
         let mut next = 0usize;
+        // now: a check of the books as they stand: the month in progress has no end to check yet
         for end in month_ends(first, last, area, ctx.read.today()) {
             while next < entries.len() && entries[next].moment.date <= end {
                 for (account, employee, net) in sides(&ctx.chart, &entries[next].entry) {
@@ -415,7 +416,7 @@ impl Invariant for NoOverpayment {
                     "balance": net,
                 }));
                 let what = "аналітика «Працівник» рахунку";
-                if let Some(e) = engine::stored_id(employee.as_deref(), what)? {
+                if let Some(e) = module_sdk_ledger::stored_id(employee.as_deref(), what)? {
                     f = f.link(Link::Report {
                         code: "payroll.payslip".into(),
                         params: json!({"org": org, "period": period, "employee": e}),

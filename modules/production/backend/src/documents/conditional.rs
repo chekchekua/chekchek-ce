@@ -2,89 +2,106 @@
 //! in progress (`production.wip_count`) and a defect returned by the customer
 //! (`production.defect_act`; a provisional decision, the question is open) are goods used outside
 //! the business activity. The base is the purchase price of the goods whose input VAT was in the
-//! tax credit (п. 189.1 ПКУ): the material articles of the planned cost of the lost units, not the
-//! whole cost (the salary and the overhead had no input VAT). The liability is posted as Дт 949 Кт
-//! 641 (ПДВ), since Інструкція № 291 has no Дт 91 / 23 / 24 Кт 64, together with the event of the
-//! consolidated tax invoice of type 13 (`engine::vat::conditional`).
+//! tax credit (п. 189.1 ПКУ), not the whole cost: the salary and the overhead had no input VAT
+//! ([`crate::queries::loss_base`]). The liability is posted as Дт 947
+//! (a shortage) or 949 (a defect) Кт 641 (ПДВ) ([`loss_vat_account`]), since Інструкція № 291 has no
+//! Дт 91 / 23 / 24 Кт 64, together with the event of the
+//! consolidated tax invoice of type 13 (`module_sdk_ledger::vat::conditional`).
 
 use std::collections::BTreeMap;
 
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::vat::conditional::{self, ConditionalLine};
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::vat::compensated::{LossNature, REDUCED_RATE_RISK, loss_vat_account};
+use module_sdk_ledger::vat::{VatRate, conditional, conditional::ConditionalLine};
 
-use crate::model::articles::Attrs;
-use engine::acc;
+use crate::queries::loss_base::LossBase;
+use crate::rules::notices::ProductionNotice;
+use module_sdk_ledger::acc;
 
-/// The liabilities of one conditional supply: the VAT rate of the product, the base and the VAT.
+/// The liabilities of one conditional supply: the VAT rate, the base and the VAT.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Supply {
-    pub rate: engine::vat::VatRate,
+    pub rate: VatRate,
     pub base: Amount,
     pub vat: Amount,
 }
 
-/// The total of the material articles in `amounts` (by costing article): the purchase price of the
-/// goods in the loss (п. 189.1 ПКУ).
-pub(crate) fn materials_base(
-    ctx: &dyn PostingReads,
-    amounts: &[(Ref<ExpenseItem>, Amount)],
-) -> Result<Amount> {
-    let mut attrs = Attrs::new(ctx);
-    let mut base = Amount::ZERO;
-    for (article, amount) in amounts {
-        if attrs
-            .of(Some(&article.to_string()))?
-            .cost_article
-            .is_material()
-        {
-            base += *amount;
-        }
-    }
-    Ok(base)
-}
-
-/// The supply of the materials `base` of `product` on `date` at the product's VAT rate (the basic
-/// rate of the date if it has none); `None` for a zero or exempt rate or a zero base.
-pub(crate) fn of_materials(
-    ctx: &dyn PostingReads,
-    date: Date,
-    product: Ref<Item>,
-    base: Amount,
-) -> Result<Option<Supply>> {
-    let rates = engine::vat::VatRates::on(ctx, date)?;
-    // Uses the shared item rate rule (`engine::vat::item_rate`, пп. «а» п. 193.1 ПКУ).
-    let vat_rate = engine::vat::item_rate_of(ctx, product, &rates)?;
-    let line = ConditionalLine {
-        rate: vat_rate,
-        min_base: None,
+/// The supplies of the materials of a loss, one for a rate of the base
+/// ([`crate::queries::loss_base`]); a zero or exempt rate and a zero base give none.
+pub(crate) fn of_loss(ctx: &dyn PostingReads, date: Date, base: &LossBase) -> Result<Vec<Supply>> {
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, date)?;
+    let supply = |(rate, base): (&VatRate, &Amount)| {
+        let line = ConditionalLine {
+            rate: *rate,
+            min_base: None,
+        };
+        let (base, vat) = conditional::liability(&rates, &line, *base)?;
+        let rate = *rate;
+        (!vat.is_zero()).then_some(Supply { rate, base, vat })
     };
-    Ok(conditional::liability(&rates, &line, base)
-        .filter(|(_, vat)| !vat.is_zero())
-        .map(|(base, vat)| Supply {
-            rate: vat_rate,
-            base,
-            vat,
-        }))
+    Ok(base.by_rate.iter().filter_map(supply).collect())
 }
 
-/// Books the supplies: per supply Дт 949 [expense item] Кт 641 (ПДВ)
-/// (`engine::vat::liability::direct`), per VAT rate the `vat_events` event of the consolidated tax
-/// invoice of type 13.
+/// What the calculated base of a loss did not know, at the field `at` where the accountant enters
+/// his own base.
+pub(crate) fn base_notices(
+    ctx: &dyn PostingReads,
+    product: Ref<Item>,
+    base: &LossBase,
+    at: &str,
+) -> Result<Vec<Notice>> {
+    let name = ctx.repr(&product.to_string())?;
+    let mut out = Vec::new();
+    let mut put = |code, text| out.push(Notice::on(code, FieldError::new(at, text)));
+    if !base.gaps.semis_whole.is_zero() {
+        put(
+            ProductionNotice::LossSemisWhole,
+            format!(
+                "«{name}»: статтю «Напівфабрикати власного виробництва» взято в базу ПЗ з ПДВ цілою — {}. У ній можуть бути зарплата й куплене без ПДВ, а базою є лише вартість придбання матеріалів (п. 189.1 ПКУ). Складіть специфікацію продукту з напівфабрикатами й задайте їм планову собівартість або впишіть суму в поле «База ПЗ з ПДВ»",
+                module_sdk_ledger::kernel::format_amount_ua(base.gaps.semis_whole)
+            ),
+        );
+    }
+    if base.gaps.by_plan {
+        put(
+            ProductionNotice::LossBaseByPlan,
+            format!(
+                "«{name}»: база ПЗ з ПДВ — матеріали за плановою калькуляцією, за ставкою з картки продукту: витрат матеріалів на його випуск ще не видно, тож куплене без ПДВ чи за іншою ставкою програма не відрізняє. Проведіть вимоги й випуск і перепроведіть документ або впишіть суму в поле «База ПЗ з ПДВ»"
+            ),
+        );
+    }
+    let reduced = |r: &VatRate| matches!(r, VatRate::Seven | VatRate::Fourteen);
+    if !base.gaps.by_plan && base.by_rate.keys().any(reduced) {
+        put(
+            ProductionNotice::LossReducedRate,
+            format!(
+                "«{name}»: у базі ПЗ є матеріали, куплені за зниженою ставкою ПДВ, — {REDUCED_RATE_RISK}"
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// Books the supplies: per supply Дт 947 or 949 [expense item] Кт 641 (ПДВ)
+/// (`module_sdk_ledger::vat::liability::direct`), per VAT rate the `vat_events` event of the
+/// consolidated tax invoice of type 13.
 pub(crate) fn book(
     ctx: &dyn PostingReads,
     set: &mut MovementSet,
     supplies: &[Supply],
-    expense_item: Option<Ref<ExpenseItem>>,
+    (nature, expense_item): (LossNature, Option<Ref<ExpenseItem>>),
     doc: &Document,
 ) -> Result<()> {
-    let tax = engine::vat::liability::vat_tax_id(ctx)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
-    let mut by_rate: BTreeMap<engine::vat::VatRate, (Amount, Amount)> = BTreeMap::new();
+    let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
+    let expense = loss_vat_account(ctx, (&doc.org, doc.date), nature)?;
+    let mut by_rate: BTreeMap<VatRate, (Amount, Amount)> = BTreeMap::new();
     for supply in supplies {
         let mut entry = GlEntry::between(
-            acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
+            expense.account(),
             acc::TAX_LIABILITIES.account(),
             supply.vat,
         )
@@ -95,7 +112,10 @@ pub(crate) fn book(
         if let Some(e) = expense_item {
             entry = entry.dr_subs([e.to_string()]);
         }
-        set.entry(engine::vat::liability::direct(entry, tax.as_deref()));
+        set.entry(module_sdk_ledger::vat::liability::direct(
+            entry,
+            tax.as_deref(),
+        ));
         let e = by_rate
             .entry(supply.rate)
             .or_insert((Amount::ZERO, Amount::ZERO));

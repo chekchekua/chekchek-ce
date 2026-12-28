@@ -12,15 +12,18 @@
 //! on 663 / 685 that pays no act, `payroll.gph_act::advance`). A gig contract gets no warning,
 //! because the answer is about an employer's civil-law contracts.
 
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use super::{PaymentLine, T_PAYMENTS, pay, person_name, row_act};
 use crate::hr::{Employee, EmploymentType};
+use crate::payroll::documents::gph_act::advance::is_of_licence;
+use crate::payroll::documents::gph_act::debt;
 
 /// The settlement accounts of a fee (`gphSettlementAccount`).
 const FEE_ACCOUNTS: &[&str] = &[
-    engine::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
-    engine::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
 ];
 
 /// The text of the warning for the performer `name`.
@@ -32,9 +35,9 @@ fn message(name: &str) -> String {
 
 /// The warnings of the advance rows of a payment to performers under a civil-law contract.
 pub(super) fn warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-) -> Result<Vec<engine::notice::Notice>> {
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let mut out = Vec::new();
     for (i, row) in doc.rows(T_PAYMENTS).iter().enumerate() {
         let Some(emp) = pay::employee(row)? else {
@@ -49,7 +52,15 @@ pub(super) fn warnings(
         if Employee::load(ctx, &emp)?.employment != EmploymentType::Gph {
             continue;
         }
-        out.push(engine::notice::Notice::on(
+        // A royalty has no ЄСВ.
+        if is_of_licence(ctx, row)? {
+            continue;
+        }
+        // The row pays off a debt, not an advance.
+        if debt::covered(ctx, doc, i)? >= pay::amount(row, PaymentLine::F.amount)? {
+            continue;
+        }
+        out.push(Notice::on(
             crate::payroll::rules::notices::PayrollDocNotice::PaymentGphAdvanceEsv,
             FieldError::new(
                 format!("{T_PAYMENTS}[{i}].amount"),

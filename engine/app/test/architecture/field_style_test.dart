@@ -8,9 +8,9 @@
 // out, finds the constructor calls below and looks only at the named
 // arguments of that very call (balanced parentheses), so `contentPadding`
 // of a ListTile or `style:` of a plain Text is never reported.
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
+
+import 'workspace_sources.dart';
 
 /// The design-system home: the only place allowed to style fields.
 const _dsDir = 'lib/core/ui/ds/';
@@ -307,12 +307,9 @@ void main() {
   });
 
   test('no field styling outside lib/core/ui/ds/', () {
-    final lib = Directory('lib');
     final violations = <Violation>[];
-    for (final f in lib.listSync(recursive: true).whereType<File>()) {
-      if (!f.path.endsWith('.dart')) continue;
-      final path = f.path.replaceAll(r'\', '/');
-      violations.addAll(scan(path, f.readAsStringSync()));
+    for (final (path, src) in workspaceDartSources('lib')) {
+      violations.addAll(scan(path, src));
     }
     if (violations.isNotEmpty) {
       fail(

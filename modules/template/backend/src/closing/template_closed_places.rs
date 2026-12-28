@@ -13,17 +13,17 @@
 
 use std::collections::BTreeMap;
 
-use engine::closing::StepKind;
-use engine::closing::steps::code::{CLOSE_INCOME_EXPENSE, PERIOD_CHECKS};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::closing::steps::code::{CLOSE_INCOME_EXPENSE, PERIOD_CHECKS};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
 
 use crate::model::catalogs::{TemplateItem, TemplateItemData};
 use crate::registers::TemplatePlaceRecord;
 use crate::rules::notices::TemplateNotice;
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// The marker of the step: `ClosedPlacesStep::CODE` wherever its code is needed.
     pub ClosedPlacesStep = "template.closed_places"
 );
@@ -73,7 +73,7 @@ impl ClosingStep for ClosedPlaces {
                 held.entry(place).or_default().push(format!(
                     "{} — {}",
                     names.get(&item.id().to_string()),
-                    kernel::format_qty_ua(r.qty)
+                    module_sdk_ledger::kernel::format_qty_ua(r.qty)
                 ));
             }
         }
@@ -94,8 +94,8 @@ impl ClosingStep for ClosedPlaces {
                         format!(
                             "Місце зберігання «{}» закрито з {}, а на {} на ньому лишаються цінності: {}",
                             card.name,
-                            kernel::format_date_ua(closed),
-                            kernel::format_date_ua(end),
+                            module_sdk_ledger::kernel::format_date_ua(closed),
+                            module_sdk_ledger::kernel::format_date_ua(end),
                             items.join("; ")
                         ),
                     )

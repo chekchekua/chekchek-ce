@@ -13,16 +13,17 @@
 //! and its settlement together), so the day part never sees it.
 
 use chrono::NaiveDate;
-use engine::cash::CashDeskData;
-use engine::demo::Demo;
-use engine::demo::vol::ZReport;
-use engine::kinds::{CashDesk, Currency};
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::cash::CashDeskData;
+use module_sdk_ledger::demo::Demo;
+use module_sdk_ledger::demo::vol::ZReport;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::{CashDesk, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 use serde::{Deserialize, Serialize};
 
-use engine::typed::Body;
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::typed::Body;
 
 use super::{bank_receipt, cash_expense, working};
 use crate::documents::bank_receipt::model::{

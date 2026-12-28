@@ -4,7 +4,11 @@
 // so text is twice as wide as the accountant sees it. A check of what a screen
 // cuts off (`test/harness_core/clipping.dart`, the run of the screens) has to
 // measure the program's text.
+import 'dart:io';
+
 import 'package:flutter/services.dart';
+
+import 'support_dir.dart';
 
 /// Loads the fonts of the program once per test file.
 Future<void> loadAppFonts() async {
@@ -13,7 +17,7 @@ Future<void> loadAppFonts() async {
   Future<void> family(String name, List<String> files) async {
     final loader = FontLoader(name);
     for (final f in files) {
-      loader.addFont(rootBundle.load('assets/fonts/$f'));
+      loader.addFont(_font('assets/fonts/$f'));
     }
     await loader.load();
   }
@@ -36,3 +40,13 @@ Future<void> loadAppFonts() async {
 }
 
 bool _loaded = false;
+
+/// A font file of the shell: from the bundle in a test of the shell, from the
+/// folder of the shell (where [supportDir] lies) in a test of another package
+/// of the workspace.
+Future<ByteData> _font(String asset) async {
+  const support = 'test/support';
+  if (supportDir == support) return rootBundle.load(asset);
+  final shell = supportDir.substring(0, supportDir.length - support.length);
+  return ByteData.sublistView(await File('$shell$asset').readAsBytes());
+}

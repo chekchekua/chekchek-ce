@@ -1,7 +1,7 @@
 //! «Звіт про рух грошових коштів» (forms 3, 3-н) — the default print form of the report
 //! `statements.cash_flow_statement`.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::edition::FormKind;
 

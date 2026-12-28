@@ -41,6 +41,27 @@ class ClosingApi {
         }),
       );
 
+  /// Leaves [period], closed by a former calculation, as it is
+  /// (`closing.month.keep`): the reminders of it stop, its entries stay.
+  Future<void> keepMonth(String org, Period period) =>
+      _map('closing.month.keep', {'org': org, 'period': period.toString()});
+
+  /// What closing [period] by the new rules of the program would change, in the
+  /// words of the server (`closing.newRules.compare`), for a month that an
+  /// exported report keeps on the former calculation.
+  Future<String> newRulesDifference(String org, Period period) async =>
+      JsonReader(
+        await _map('closing.newRules.compare', {
+          'org': org,
+          'period': period.toString(),
+        }),
+      ).stringOr('text', '');
+
+  /// The new rules act from [from] on (`closing.newRules.apply`): the exported
+  /// report was made only to look at.
+  Future<void> applyNewRules(String org, Period from) =>
+      _map('closing.newRules.apply', {'org': org, 'from': from.toString()});
+
   /// Dry run: what closing [period] would do, without saving anything.
   Future<ClosingRunResult> preview(String org, Period period) async =>
       ClosingRunResult.fromJson(
@@ -148,6 +169,19 @@ class ClosingApi {
         'to': period.toIso,
       }, control: control),
       'integrity.repost.start',
+    ),
+  );
+
+  /// The full check of the books of [org] (`integrity.start`): the documents of
+  /// every month and the rules of the state. A long operation of the server in
+  /// parts: [control] shows where it is and cancels it ([runJob]).
+  Future<List<Diagnostic>> integrityCheck(
+    String org, {
+    JobControl? control,
+  }) async => integrityCheckOf(
+    asJsonMap(
+      await runJob(rpc, 'integrity.start', {'org': org}, control: control),
+      'integrity.start',
     ),
   );
 
@@ -421,12 +455,15 @@ bool yearBeforeStart(ClosingYearStatus status) =>
 /// the months before the start of accounting. The months that «потребує
 /// перезакриття» are mentioned too («Закрито 0 з 12 місяців · потребує
 /// перезакриття 12»): they have closings, just stale ones, and «0 з 12» alone
-/// would read as nothing closed.
+/// would read as nothing closed. The months an update left as they were closed
+/// are closed ones.
 String closedCountText(ClosingYearStatus status) {
   final c = status.counts;
-  return 'Закрито ${c.closed} з '
+  return 'Закрито ${c.closed + c.left} з '
       '${counted(c.accounting, 'місяця', 'місяців', 'місяців')}'
-      '${c.needsReclose > 0 ? ' · потребує перезакриття ${c.needsReclose}' : ''}';
+      '${c.needsReclose > 0 ? ' · потребує перезакриття ${c.needsReclose}' : ''}'
+      '${c.checking > 0 ? ' · перевіряється після оновлення ${c.checking}' : ''}'
+      '${c.left > 0 ? ' · з них за попереднім розрахунком ${c.left}' : ''}';
 }
 
 /// «облік з 01.10.2026» when the year has months before the start of

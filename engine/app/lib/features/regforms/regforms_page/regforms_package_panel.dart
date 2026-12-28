@@ -1,27 +1,11 @@
-import '../../../core/ui/tab_order.dart';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
+import 'package:oblik/module_sdk.dart';
 
-import '../../../core/models/models.dart';
-import '../../../core/modules/active_modules.dart';
-import '../../../core/ui/actions/action_buttons/action_buttons.dart';
-import '../../../core/ui/actions/action_host/action_host.dart';
-import '../../../core/ui/actions/app_action.dart';
-import '../../../core/ui/actions/app_commands.dart';
-import '../../../core/ui/app_dialog/app_dialog.dart';
-import '../../../core/ui/async_view/async_view.dart';
-import '../../../core/ui/ds/ds.dart';
-import '../../../core/ui/error_view/error_view.dart';
-import '../../../core/ui/first_focus.dart';
-import '../../../core/ui/form_builder/form_builder.dart';
-import '../../../core/validation/validation_errors.dart';
-import '../../../shell/routes.dart';
-import '../../../core/format/formatters.dart';
-import '../../../core/ui/xml_viewer/xml_viewer.dart'
-    show highlightXml, prettyXml;
 import '../regform_slots.dart';
 import '../regforms_api.dart';
 import '../regforms_models.dart';
@@ -160,6 +144,11 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
   /// The package's tab strip («Показники», «Перевірка», «XML»).
   final _tabsFocus = FocusNode(debugLabel: 'regforms-tabs');
 
+  /// The part above the buttons (the parameters and the notes), which scrolls
+  /// when the figures need its height.
+  final _headScroll = ScrollController();
+  final _headKey = GlobalKey(debugLabel: 'regforms-head');
+
   /// The parameters of the form (the community of a local tax).
   final _paramsFocus = FocusNode(
     debugLabel: 'regforms-params',
@@ -195,6 +184,7 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
     _focus.dispose();
     _tabsFocus.dispose();
     _paramsFocus.dispose();
+    _headScroll.dispose();
     super.dispose();
   }
 
@@ -433,12 +423,12 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
     required String? busy,
     required bool locked,
   }) {
-    final theme = Theme.of(context);
     // In a phone window, portrait or landscape, the header, actions and notes
     // take most of the height, so the panel scrolls as one page with the
     // figures following them, instead of a fixed head above a strip of figures
-    // (on a landscape phone, no strip at all).
-    final scrollAll = regPhoneWindow(context);
+    // (on a landscape phone, no strip at all). So does a package with an error,
+    // whose list can be longer than the window.
+    final scrollAll = regPhoneWindow(context) || error != null;
     final Widget? tabBody = b == null
         ? null
         : TabKeys.controlled(
@@ -447,53 +437,8 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
             onSelected: _selectTab,
             child: _tabBody(context, b, scroll: !scrollAll),
           );
-    final children = <Widget>[
-      Padding(
-        padding: const EdgeInsets.fromLTRB(
-          DsSpace.xl,
-          DsSpace.lg,
-          DsSpace.md,
-          DsSpace.xs,
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              // `status:regforms-package`: the form and the period shown
-              child: withSemanticsId(
-                'status:regforms-package',
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SectionTitle('${widget.form.code} ${widget.form.title}'),
-                    Text(
-                      [
-                        widget.period.label,
-                        ?widget.docLabel,
-                        if (b?.deadline case final d?)
-                          'граничний строк подання — ${Fmt.date(d)}'
-                              '${b!.afterDeadline ? ' (минув)' : ''}',
-                      ].join(' • '),
-                      key: const Key('regforms-package-period'),
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            ToolbarIconButton(
-              key: const Key('regforms-package-close'),
-              tooltip: AppCommands.withKey(
-                context,
-                'Закрити',
-                const SingleActivator(LogicalKeyboardKey.escape),
-              ),
-              icon: Icons.close,
-              onPressed: widget.onClose,
-            ),
-          ],
-        ),
-      ),
+    final head = <Widget>[
+      _head(context, b),
       if (widget.form.params.isNotEmpty)
         Focus(
           focusNode: _paramsFocus,
@@ -536,40 +481,12 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
             onChanged: locked ? null : _setState,
           ),
         ),
-      if (b?.periodNotEnded case final warning?)
-        _Note(
-          key: const Key('regforms-period-not-ended'),
-          tone: StatusTone.warning,
-          text: warning,
-        ),
-      if (b != null && b.confirm.isNotEmpty)
-        _Note(
-          key: const Key('regforms-confirm-note'),
-          tone: StatusTone.warning,
-          text:
-              'Вивантаження — лише з вашим підтвердженням: '
-              '${b.confirm.join(' ')}',
-        ),
-      if (b?.deadlineNote case final note?)
-        _Note(
-          key: const Key('regforms-deadline-note'),
-          tone: StatusTone.info,
-          text: note,
-        ),
-      if (_suggestNext && b?.filedBefore != null)
-        _Note(
-          key: const Key('regforms-filed-note'),
-          tone: StatusTone.info,
-          text:
-              'Звітний документ за цей період уже подано чи вивантажено '
-              '(${b!.filedBefore}). '
-              'Щоб виправити його до граничного строку подання, '
-              'сформуйте «Звітний новий», після строку — «Уточнюючий» '
-              '(п. 50.1 ПКУ). Повторно вивантажити звітний не можна.',
-        ),
+      ..._notes(b),
       // The strips of the form's module (regformPanel), such as the warning
       // that the VAT return was filed with other figures.
       for (final p in _panels) ?p.banner?.call(_panelContext(locked: locked)),
+    ];
+    final controls = <Widget>[
       Padding(
         padding: const EdgeInsets.symmetric(
           horizontal: DsSpace.xl,
@@ -593,30 +510,7 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
           ],
         ),
       ),
-      if (error != null)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: DsSpace.xl),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              ErrorPanel(error: error, compact: true),
-              // Header details (the tax office, codes, signatories) are entered
-              // in the organization card.
-              if (ValidationErrors.of(error).all
-                  .any((m) => m.key.startsWith('organization.')))
-                keyedAction(
-                  OutlinedButton.icon(
-                    key: const Key('regforms-open-org'),
-                    onPressed: () => context.go(
-                      AppRoutes.catalogItem('organization', widget.org.id!),
-                    ),
-                    icon: const Icon(Icons.domain),
-                    label: const Text('Відкрити картку організації'),
-                  ),
-                ),
-            ],
-          ),
-        ),
+      if (error != null) _errorBlock(error),
       if (_exported case final d?)
         _Note(
           key: const Key('regforms-exported-note'),
@@ -644,35 +538,162 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
           selected: _tab.index,
           onSelected: _selectTab,
         ),
-        if (scrollAll)
-          AppTabSwitch(index: _tab.index, child: tabBody!)
-        else
-          Expanded(
-            child: AppTabSwitch(index: _tab.index, child: tabBody!),
-          ),
-      ] else if (busy != null)
-        scrollAll
-            ? const LoadingIndicator()
-            : const Expanded(child: LoadingIndicator())
-      else if (!scrollAll)
-        const Expanded(child: SizedBox()),
+      ],
     ];
+    final Widget? body = tabBody != null
+        ? AppTabSwitch(index: _tab.index, child: tabBody)
+        : busy != null
+        ? const LoadingIndicator()
+        : null;
+    // The parameters keep their state when an error turns one layout into the
+    // other.
+    final top = Column(
+      key: _headKey,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: head,
+    );
     if (scrollAll) {
       return SingleChildScrollView(
         key: const Key('regforms-package'),
         padding: const EdgeInsets.only(bottom: DsSpace.xl),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: children,
+          children: [top, ...controls, ?body],
         ),
       );
     }
-    return Column(
+    return CustomMultiChildLayout(
       key: const Key('regforms-package'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: children,
+      delegate: _PackageLayout(),
+      children: [
+        LayoutId(
+          id: _PackageSlot.head,
+          child: Scrollbar(
+            controller: _headScroll,
+            // Notes that do not fit are only a scroll away, and the bar says so.
+            thumbVisibility: true,
+            child: SingleChildScrollView(controller: _headScroll, child: top),
+          ),
+        ),
+        LayoutId(
+          id: _PackageSlot.controls,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: controls,
+          ),
+        ),
+        LayoutId(id: _PackageSlot.body, child: body ?? const SizedBox.shrink()),
+      ],
     );
   }
+
+  /// The form and the period shown, and «Закрити».
+  Widget _head(BuildContext context, RegBuild? b) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      DsSpace.xl,
+      DsSpace.lg,
+      DsSpace.md,
+      DsSpace.xs,
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          // `status:regforms-package`: the form and the period shown
+          child: withSemanticsId(
+            'status:regforms-package',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SectionTitle('${widget.form.code} ${widget.form.title}'),
+                Text(
+                  [
+                    widget.period.label,
+                    ?widget.docLabel,
+                    if (b?.deadline case final d?)
+                      'граничний строк подання — ${Fmt.date(d)}'
+                          '${b!.afterDeadline ? ' (минув)' : ''}',
+                  ].join(' • '),
+                  key: const Key('regforms-package-period'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+            ),
+          ),
+        ),
+        ToolbarIconButton(
+          key: const Key('regforms-package-close'),
+          tooltip: AppCommands.withKey(
+            context,
+            'Закрити',
+            const SingleActivator(LogicalKeyboardKey.escape),
+          ),
+          icon: Icons.close,
+          onPressed: widget.onClose,
+        ),
+      ],
+    ),
+  );
+
+  /// What to know before the report is filed.
+  List<Widget> _notes(RegBuild? b) => [
+    if (b?.periodNotEnded case final warning?)
+      _Note(
+        key: const Key('regforms-period-not-ended'),
+        tone: StatusTone.warning,
+        text: warning,
+      ),
+    if (b != null && b.confirm.isNotEmpty)
+      _Note(
+        key: const Key('regforms-confirm-note'),
+        tone: StatusTone.warning,
+        text:
+            'Вивантаження — лише з вашим підтвердженням: '
+            '${b.confirm.join(' ')}',
+      ),
+    if (b?.deadlineNote case final note?)
+      _Note(
+        key: const Key('regforms-deadline-note'),
+        tone: StatusTone.info,
+        text: note,
+      ),
+    if (_suggestNext && b?.filedBefore != null)
+      _Note(
+        key: const Key('regforms-filed-note'),
+        tone: StatusTone.info,
+        text:
+            'Звітний документ за цей період уже подано чи вивантажено '
+            '(${b!.filedBefore}). '
+            'Щоб виправити його до граничного строку подання, '
+            'сформуйте «Звітний новий», після строку — «Уточнюючий» '
+            '(п. 50.1 ПКУ). Повторно вивантажити звітний не можна.',
+      ),
+  ];
+
+  Widget _errorBlock(Object error) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: DsSpace.xl),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ErrorPanel(error: error, compact: true),
+        // Header details (the tax office, codes, signatories) are entered
+        // in the organization card.
+        if (ValidationErrors.of(error).all
+            .any((m) => m.key.startsWith('organization.')))
+          keyedAction(
+            OutlinedButton.icon(
+              key: const Key('regforms-open-org'),
+              onPressed: () => context.go(
+                AppRoutes.catalogItem('organization', widget.org.id!),
+              ),
+              icon: const Icon(Icons.domain),
+              label: const Text('Відкрити картку організації'),
+            ),
+          ),
+      ],
+    ),
+  );
 
   Widget _filePicker(RegBuild b) {
     if (b.files.length < 2) return const SizedBox.shrink();
@@ -681,7 +702,7 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
       tabs: [
         for (var i = 0; i < b.files.length; i++)
           AppTab(
-            '${b.files[i].roleLabel}: ${b.files[i].form}',
+            regFileTabLabel(b, i),
             key: Key('regforms-file-${b.files[i].form}-$i'),
           ),
       ],
@@ -738,6 +759,9 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
         result: b,
         checked: _checked,
         scroll: scroll,
+        remedy: (code) =>
+            regformRemedyOf(ref.read(activeModulesProvider), code),
+        panel: _panelContext(locked: true),
         onOpenOrg: () =>
             context.go(AppRoutes.catalogItem('organization', widget.org.id!)),
       ),
@@ -751,6 +775,43 @@ class _RegPackagePanelState extends ConsumerState<RegPackagePanel> {
     };
   }
 }
+
+enum _PackageSlot { head, controls, body }
+
+/// The layout of a package on a desktop: the head as tall as it needs, the
+/// buttons with the strip of the tabs, and the tab in the rest of the height.
+/// However many notes the head has, the tab keeps [DsForm.figuresInSight], and the
+/// head scrolls in what is left.
+class _PackageLayout extends MultiChildLayoutDelegate {
+  @override
+  void performLayout(Size size) {
+    final wide = BoxConstraints.tightFor(width: size.width);
+    final controls = layoutChild(_PackageSlot.controls, wide).height;
+    final rest = math.max(0.0, size.height - controls);
+    final headMost = math.max(
+      math.min(_headInSight, rest),
+      rest - DsForm.figuresInSight,
+    );
+    final head = layoutChild(
+      _PackageSlot.head,
+      wide.copyWith(maxHeight: headMost),
+    ).height;
+    layoutChild(
+      _PackageSlot.body,
+      BoxConstraints.tight(Size(size.width, rest - head)),
+    );
+    positionChild(_PackageSlot.head, Offset.zero);
+    positionChild(_PackageSlot.controls, Offset(0, head));
+    positionChild(_PackageSlot.body, Offset(0, head + controls));
+  }
+
+  @override
+  bool shouldRelayout(_PackageLayout oldDelegate) => false;
+}
+
+/// The height of the head that a very low window keeps: the form, the period
+/// and «Закрити».
+const double _headInSight = 72;
 
 class _Summary extends StatelessWidget {
   const _Summary({required this.result});
@@ -859,9 +920,10 @@ class _ValuesTable extends StatelessWidget {
       child: Text(text, key: key, style: minor),
     );
     final graphs = figures.graphs;
-    final single = figures.lines.any((l) => l.byGraph.isEmpty);
+    final single = figures.hasSingleValues;
     return _scrollOrColumn(
       key: const Key('regforms-values'),
+      label: _PackageTab.figures.label,
       scroll: scroll,
       children: [
         // `status:regforms-file`: the form and the file shown
@@ -878,6 +940,8 @@ class _ValuesTable extends StatelessWidget {
                 style: mono,
                 semanticsLabel: file.fileName,
               ),
+              if (regUnitNote(file) case final note?)
+                Text(note, key: const Key('regforms-unit')),
             ],
           ),
         ),
@@ -900,22 +964,26 @@ class _ValuesTable extends StatelessWidget {
                   width: IntrinsicColumnWidth(),
                   id: 'line',
                 ),
-                const SimpleColumn('Показник', id: 'label'),
+                const SimpleColumn(
+                  'Показник',
+                  width: RestColumnWidth(_labelMinWidth),
+                  id: 'label',
+                ),
                 for (final g in graphs)
                   SimpleColumn(
                     regGraphHeading(g),
-                    width: valueWidth,
+                    width: const ValuesColumnWidth(),
                     numeric: true,
                     id: 'g${g.code}',
                   ),
-                if (single || graphs.isEmpty)
+                if (single)
                   SimpleColumn(
                     'Значення',
                     width: valueWidth,
                     numeric: true,
                     id: 'value',
                   ),
-                if (single || graphs.isEmpty)
+                if (single)
                   const SimpleColumn(
                     'Поле',
                     width: IntrinsicColumnWidth(),
@@ -936,7 +1004,7 @@ class _ValuesTable extends StatelessWidget {
                                 l.byGraph[g.code]!.tag,
                               ),
                       ),
-                    if (single || graphs.isEmpty) ...[
+                    if (single) ...[
                       SimpleCell(l.tag == null ? '' : _text(l.value, l.tag!)),
                       SimpleCell(l.tag ?? '', code: true),
                     ],
@@ -968,7 +1036,7 @@ class _ValuesTable extends StatelessWidget {
                   for (final c in t.columns)
                     SimpleColumn(
                       {if (c.heading.isNotEmpty) c.heading, c.tag}.join('\n'),
-                      width: const IntrinsicColumnWidth(),
+                      width: const ValuesColumnWidth(),
                       numeric: true,
                       id: c.tag,
                     ),
@@ -1076,7 +1144,13 @@ class _IssuesView extends StatelessWidget {
     required this.checked,
     required this.onOpenOrg,
     required this.scroll,
+    required this.remedy,
+    required this.panel,
   });
+
+  /// The page that corrects the remark of a code, if a module has one.
+  final RegformRemedy? Function(String? code) remedy;
+  final RegformContext panel;
 
   /// The list scrolls itself; otherwise it is as tall as its entries.
   final bool scroll;
@@ -1094,6 +1168,7 @@ class _IssuesView extends StatelessWidget {
     final scheme = theme.colorScheme;
     return _scrollOrColumn(
       key: const Key('regforms-issues'),
+      label: _PackageTab.issues.label,
       scroll: scroll,
       children: [
         if (result.issues.isEmpty)
@@ -1146,10 +1221,18 @@ class _IssuesView extends StatelessWidget {
                   if (i.place.isNotEmpty) i.place,
                 ].join(' • '),
               ),
-              // The card the remark is about: it exists, and the remark leads
-              // to it.
-              trailing: switch (i.link) {
-                final RegIssueLink l => keyedAction(
+              // The card the remark is about, or the page of the module that
+              // corrects it.
+              trailing: switch ((i.link, remedy(i.code))) {
+                (null, final RegformRemedy r) => keyedAction(
+                  TextButton.icon(
+                    key: Key('regforms-issue-remedy-$p'),
+                    onPressed: () => context.go(r.location(panel)),
+                    icon: const Icon(Icons.open_in_new),
+                    label: Text(r.label),
+                  ),
+                ),
+                (final RegIssueLink l, _) => keyedAction(
                   TextButton.icon(
                     key: Key('regforms-issue-open-$p'),
                     onPressed: () =>
@@ -1158,7 +1241,7 @@ class _IssuesView extends StatelessWidget {
                     label: const Text('Відкрити картку'),
                   ),
                 ),
-                null => null,
+                (null, null) => null,
               },
             ),
           ),
@@ -1256,10 +1339,14 @@ class _XmlView extends StatelessWidget {
         ),
         if (scroll)
           Expanded(
-            child: SingleChildScrollView(
-              key: const Key('regforms-xml'),
-              padding: const EdgeInsets.all(DsSpace.xl),
-              child: text,
+            child: DsKeyScroll(
+              label: _PackageTab.xml.label,
+              builder: (controller) => SingleChildScrollView(
+                key: const Key('regforms-xml'),
+                controller: controller,
+                padding: const EdgeInsets.all(DsSpace.xl),
+                child: text,
+              ),
             ),
           )
         else
@@ -1283,13 +1370,21 @@ bool regPhoneWindow(BuildContext context) =>
 /// tall as they are, with the padding of a tab of the package.
 Widget _scrollOrColumn({
   required Key key,
+  required String label,
   required bool scroll,
   required List<Widget> children,
 }) => scroll
-    ? ListView(
-        key: key,
-        padding: const EdgeInsets.all(DsSpace.xl),
-        children: children,
+    ? DsKeyScroll(
+        label: label,
+        builder: (controller) => SingleChildScrollView(
+          key: key,
+          controller: controller,
+          padding: const EdgeInsets.all(DsSpace.xl),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          ),
+        ),
       )
     : Padding(
         key: key,
@@ -1304,6 +1399,10 @@ Widget _scrollOrColumn({
 /// 110), the figure and the value (≈ 170 each, the value a third of the table),
 /// so the label and the value wrap at words, not letters.
 const _valuesMinWidth = 520.0;
+
+/// The least width of «Показник»: the name of a line keeps two or three words a
+/// line beside the graphs, however many there are.
+const _labelMinWidth = 200.0;
 
 /// The figures [table]; on a phone ([phone]) narrower than [_valuesMinWidth],
 /// it keeps that width and scrolls sideways.

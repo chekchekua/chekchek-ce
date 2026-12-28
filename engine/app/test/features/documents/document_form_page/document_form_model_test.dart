@@ -2,6 +2,9 @@
 // the number is a field of the model, table parts are shown by their shape (a
 // matrix, rows; one without tabs), Ctrl+Enter works for a type that is not
 // posted, and a new document nobody typed into closes without a question.
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
 
@@ -152,6 +155,92 @@ void main() {
     );
     expect(matrix.rowTexts(_employee).last, '3');
   });
+
+  // The server computes «Податки» of a new payroll draft from the vacation pay
+  // of the month before a single accrual is entered.
+  testWidgets(
+    'a new document opens on the table part to fill, not on the one '
+    'the server computes; a saved one without the former opens on the latter',
+    (tester) async {
+      JsonMap column(String name, {required bool readOnly}) => {
+        'name': name,
+        'label': name,
+        'kind': 'MONEY',
+        'readOnly': readOnly,
+      };
+      final meta = deepCopyMap(salesInvoiceMeta)
+        ..['tables'] = [
+          {
+            'name': 'accruals',
+            'label': 'Нарахування',
+            'fields': [column('amount', readOnly: false)],
+          },
+          {
+            'name': 'taxes',
+            'label': 'Податки',
+            'fields': [column('tax', readOnly: true)],
+          },
+        ];
+      JsonMap doc({required int version}) => {
+        ...invoiceJson(),
+        'version': version,
+        'tables': {
+          'accruals': <JsonMap>[],
+          'taxes': [
+            {'tax': '18.00'},
+          ],
+        },
+      };
+      final rpc = standardRpc()
+        ..onValue('meta.documentTypes', [meta, ...documentTypes.skip(1)])
+        ..onValue('doc.new', doc(version: 0))
+        ..onValue('doc.get', doc(version: 3))
+        ..on('doc.recalculate', (p) => asJsonMap(p['doc']));
+      var app = await pumpApp(
+        tester,
+        rpc,
+        location: '/documents/new/trade.sales_invoice',
+      );
+      expect(app.documentForm.tableTabs.selectedLabel, 'Нарахування (0)');
+
+      app = await pumpApp(tester, rpc, location: '/documents/$invoiceId');
+      expect(app.documentForm.tableTabs.selectedLabel, 'Податки (1)');
+    },
+  );
+
+  // The lines of these documents are computed and are their main table part, so
+  // they stand first; the part to fill after them does not take their place.
+  for (final (code, main) in [
+    ('fop.declaration', 'Рядки декларації'),
+    ('fop.single_tax_legal_declaration', 'Рядки декларації'),
+    ('localtax.minimum_tax_calc', 'Земельні ділянки'),
+  ]) {
+    testWidgets('a new $code opens on its first, computed table part', (
+      tester,
+    ) async {
+      final types = asJsonList(
+        jsonDecode(
+          File('test/support/meta/document_types.json').readAsStringSync(),
+        ),
+      ).map(asJsonMap);
+      final meta = types.firstWhere((t) => t['code'] == code);
+      final rpc = standardRpc()
+        ..onValue('meta.documentTypes', [meta, ...documentTypes])
+        ..onValue('doc.new', {
+          ...invoiceJson(),
+          'type': code,
+          'version': 0,
+          'header': <String, Object?>{},
+          'tables': {
+            for (final t in asJsonList(meta['tables']).map(asJsonMap))
+              t['name']! as String: [<String, Object?>{}],
+          },
+        })
+        ..on('doc.recalculate', (p) => asJsonMap(p['doc']));
+      final app = await pumpApp(tester, rpc, location: '/documents/new/$code');
+      expect(app.documentForm.tableTabs.selectedLabel, '$main (1)');
+    });
+  }
 
   testWidgets('one table part has no tabs; several have them', (tester) async {
     var app = await pumpApp(

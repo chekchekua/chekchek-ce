@@ -2,7 +2,7 @@
 //! (`PartyRole::EMPLOYEE` is the employee of an order, the main person) plus the people an order
 //! names besides its employee. Every role is in the program's glossary (`roles:`).
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 /// The absent employee whose place a fixed-term contract keeps (ст. 23 КЗпП): «На час
 /// відсутності працівника» of a hire.

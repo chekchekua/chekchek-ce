@@ -1,14 +1,16 @@
 //! «Стан розрахунків з бюджетом (ЄП, ВЗ, ЄСВ)» `fop.budget_settlements`: the taxes of the payer
 //! on 641 / 642 / 651 by the subconto `tax`.
 
-use engine::core_catalogs::TaxData;
-use engine::prelude::*;
-use engine::report::{Params, params_object, period_params, period_subtitle, std_params};
-use engine::typed::{ReportRow as TypedRow, ReportRowValues};
+use module_sdk_ledger::core_catalogs::TaxData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{
+    Params, params_object, period_params, period_subtitle, std_params,
+};
+use module_sdk_ledger::typed::{ReportRow as TypedRow, ReportRowValues};
 
 use super::{account_card_params, nz, typed_row};
 use crate::model::taxes::FopTax;
-use crate::model::visibility::for_single_tax;
+use crate::model::visibility::for_payers;
 
 /// A tax of the payer: the debt at the start and the end, the accrued and the paid.
 #[derive(TypedRow, Debug, Clone, Default, PartialEq)]
@@ -102,7 +104,9 @@ impl Report for BudgetSettlements {
                         &org,
                         from,
                         to,
-                        account_card_params(&engine::core_catalogs::settlement_of(&tax)?),
+                        account_card_params(&module_sdk_ledger::core_catalogs::settlement_of(
+                            &tax,
+                        )?),
                     ),
                 ),
             ));
@@ -127,5 +131,5 @@ impl Report for BudgetSettlements {
 pub(crate) fn placements() -> [Placement; 1] {
     [Placement::new("main", "reports", 62)
         .label("Розрахунки з бюджетом")
-        .visible(for_single_tax())]
+        .visible(for_payers())]
 }

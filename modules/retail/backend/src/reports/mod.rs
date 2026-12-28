@@ -7,27 +7,30 @@
 //! * `retail.z_journal` «Журнал Z-звітів» — the internal analogue of the book of settlement
 //!   operations;
 //! * `retail.sales_analysis` «Роздрібні продажі за товарами»;
-//! * `retail.stock_balance` «Залишки в магазинах».
+//! * `retail.stock_balance` «Залишки в магазинах»;
+//! * `retail.excise_calc` «Акцизний податок з роздрібного продажу» (ПКУ пп. 213.1.9).
 //!
 //! One report per file; a report with a print form is a folder with the form in `print/`.
 
+pub mod retail_excise;
 pub mod retail_goods_report;
 pub mod retail_markup_calc;
 pub mod retail_sales_analysis;
 pub mod retail_stock_balance;
 pub mod retail_z_journal;
 
+pub use retail_excise::{RETAIL_EXCISE_REPORT, RetailExciseReport};
 pub use retail_goods_report::{GOODS_REPORT, GoodsReport};
 pub use retail_markup_calc::{MARKUP_CALC, MarkupCalc};
 pub use retail_sales_analysis::{SALES_ANALYSIS, SalesAnalysis};
 pub use retail_stock_balance::{STOCK_BALANCE, StockBalance};
 pub use retail_z_journal::{Z_JOURNAL, ZJournal};
 
-use engine::accounting::reports::PeriodParams;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::{Ref, ReportParams};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::typed::{Ref, ReportParams};
 
 use crate::model::catalogs::{RetailStore, Store};
 
@@ -38,6 +41,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.report(ZJournal).place("retail", 30);
     m.report(SalesAnalysis).place("retail", 40);
     m.report(StockBalance).place("retail", 50);
+    m.report(RetailExciseReport).place("retail", 60);
 }
 
 /// The organization, the period and a store of a report (all stores if blank).
@@ -92,7 +96,7 @@ fn stores_of(ctx: &ReadCtx<'_>, org: &Id, store: Option<Ref<RetailStore>>) -> Re
             ctx,
             org,
             &r,
-            <StorePeriodParams as engine::typed::FieldSet>::F
+            <StorePeriodParams as module_sdk_ledger::typed::FieldSet>::F
                 .store
                 .name(),
         )?]),
@@ -105,7 +109,7 @@ fn stores_of(ctx: &ReadCtx<'_>, org: &Id, store: Option<Ref<RetailStore>>) -> Re
 fn store_params(org: &Id, from: Date, to: Date, store: &Store) -> Value {
     let mut extra = serde_json::Map::new();
     extra.insert(
-        <StorePeriodParams as engine::typed::FieldSet>::F
+        <StorePeriodParams as module_sdk_ledger::typed::FieldSet>::F
             .store
             .name()
             .into(),

@@ -32,11 +32,11 @@
 |---|---:|---|
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 
-Приклад (Сценарій «Перенесення з BAS — невідомий рівень групування ОСВ і ОСВ без рівнів групування — помилки, невідома колонка списку не переноситься», крок 2):
+Приклад (Сценарій «Перенесення — таблиця з рахунком і однією колонкою суми впізнається як залишки, а не довідник контрагентів», крок 6):
 
 ```json
-{"org":"$org","files":[{"name":"counterparties-extra-column.csv","content":"0J3QsNC50LzQtdC9…"}]}
-→ {"files":[{"name":"counterparties-extra-column.csv","format":"csv","encoding":"utf-8","errors":[],"sheets":[{"sheet":0,"title":"","kind":"counterparties","kindLabel":"Контрагенти","confidence":18,"headerRow":1,"rowCount":1,"columns":[{"index":1,"header":"Найменування","field":"name","fieldLabel":"Найменування"},{"index":2,"header":"Код за ЄДРПОУ","field":"code","fieldLabel":"Код за ЄДРПОУ / РНОКПП"},{"index":3,"header":"Коментар","field":null,"fieldLabel":null}],"fields":[{"field":"name","label":"Найменування"},{"field":"fullName","label":"Повне найменування"},{"field":"code","label":"Код за Є…
+{"org":"$org","files":[{"name":"spysok.csv","content":"0J3QsNC30LLQsDvQodGD0LzQsArQmtCw0YHQsDs0MTAwLDAwCtCf0JTQpNCeINGW0Lcg0LfQsNGA0L/Qu9Cw0YLQuDs4NzY1LDIyCg=="}]}
+→ {"files":[{"name":"spysok.csv","format":"csv","encoding":"utf-8","errors":[{"code":"sheet_kind_unsure","file":"spysok.csv","sheet":0,"message":"Файл «spysok.csv»: за колонками «Назва», «Сума» не видно, що це за таблиця (можливо, «Контрагенти», «Номенклатура» або залишки) — виберіть вид таблиці на кроці «Розпізнавання». Щоб перенести її як залишки, потрібні колонки «Рахунок» і «Сальдо Дт» або «Сальдо Кт» або «Сума сальдо»"}],"sheets":[{"sheet":0,"title":"","kind":null,"kindLabel":null,"confidence":0,"headerRow":1,"rowCount":0,"columns":[{"index":1,"header":"Назва","field":null,"fieldLabel":null…
 ```
 
 Помилки з випадків:
@@ -79,7 +79,7 @@
 | `files` | [об'єкт] | так | Файли | `["required","not_empty_list",{"list_of_objects":{"name":["required","trim","stri…` |
 | `date` | `Date` |  | Дата залишків | `"date"` |
 | `sheets` | [об'єкт] |  | Таблиці | `{"list_of_objects":{"file":["required","integer"],"sheet":[{"default":0},"intege…` |
-| `accounts` | [об'єкт] |  | Відповідність рахунків | `{"list_of_objects":{"from":["required","trim","string",{"max_length":10}],"to":"…` |
+| `accounts` | [об'єкт] |  | Відповідність рахунків | `{"list_of_objects":{"from":["required","trim","string",{"max_length":10}],"value…` |
 | `options` | об'єкт |  |  | `{"nested_object":{"update":[{"default":"FILL_EMPTY"},{"one_of":["FILL_EMPTY","OV…` |
 | `expectedHash` | string |  | Відбиток перегляду | `"string"` |
 
@@ -103,9 +103,9 @@
 
 Помилки з випадків:
 
+- `1005` «Дані в базі змінилися після попереднього перегляду — перегляньте ще раз» — Сценарій «Перенесення — нові контрагенти разом з їхніми договорами записуються за відбитком перегляду», крок 8
 - `1002` «Період закрито: дата заборони змін 31.12.2025. Документи з датою 31.12.2025 змінювати не можна» — Сценарій «Перенесення з BAS — попередження контролю і заборона змін на дату залишків», крок 2
 - `1006` «Перенесення не виконано: 1 помилка. Виправте їх (див. попередній перегляд)» — Сценарій «Перенесення з BAS — договори контрагентів (власник, вид, валюта, організація)», крок 2
-- `1005` «Дані в базі змінилися після попереднього перегляду — перегляньте ще раз» — Сценарій «Перенесення з BAS — попередній перегляд дорівнює імпорту і нічого не записує», крок 8
 
 ### migration.preview
 
@@ -119,7 +119,7 @@
 | `files` | [об'єкт] | так | Файли | `["required","not_empty_list",{"list_of_objects":{"name":["required","trim","stri…` |
 | `date` | `Date` |  | Дата залишків | `"date"` |
 | `sheets` | [об'єкт] |  | Таблиці | `{"list_of_objects":{"file":["required","integer"],"sheet":[{"default":0},"intege…` |
-| `accounts` | [об'єкт] |  | Відповідність рахунків | `{"list_of_objects":{"from":["required","trim","string",{"max_length":10}],"to":"…` |
+| `accounts` | [об'єкт] |  | Відповідність рахунків | `{"list_of_objects":{"from":["required","trim","string",{"max_length":10}],"value…` |
 | `options` | об'єкт |  |  | `{"nested_object":{"update":[{"default":"FILL_EMPTY"},{"one_of":["FILL_EMPTY","OV…` |
 | `expectedHash` | string |  | Відбиток перегляду | `"string"` |
 

@@ -1,34 +1,43 @@
 //! The documents of a migration: one `opening_balance`, one `assets.opening` and one
-//! [`PreStartTurnovers`] per (organization, date) among the documents of migrations. A new set of
+//! [`PreStartTurnovers`] per (organization, date) among the documents of migrations. Items with
+//! several batches need more documents `opening_balance`, one per batch (`run/stock_batches.rs`):
+//! the layers, in the order of the moments of the documents. A new set of
 //! rows is compared with the stored one by our accounts (by assets for `assets.opening`): new
 //! accounts are added and equal ones kept, and different ones are replaced only with
-//! `replaceBalances`, as a new version of the same document, never by deleting it.
+//! `replaceBalances`, as a new version of the same document, never by deleting it; a document that
+//! the replacement leaves without rows gets the deletion mark.
 
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::accounting::assets::{FixedAsset, FixedAssetData};
-use engine::core_docs::{
+use indexmap::IndexMap;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::{FixedAsset, FixedAssetData};
+use module_sdk_ledger::core_docs::{
     AccountLine as AccountRow, CashFlowLine, CashKind, CashLine, EquityChangeLine, EquityColumn,
     EquityLine, OpeningBalance, OpeningBalanceTables, OpeningSide, PreStartTurnovers,
     PreStartTurnoversTables, SettlementLine, StockLine, TurnoverLine,
 };
-use engine::kinds::Currency as CurrencyCard;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kinds::CashFlowItem;
+use module_sdk_ledger::kinds::Currency as CurrencyCard;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{FieldSet, Kind, TableId, TypedRow};
-use kernel::CurAmount;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::typed::{FieldSet, Kind, TableId, TypedRow};
 
-use super::Run;
+use super::{Run, stock_batches};
 use crate::batches::{self, BatchDocument};
+use crate::contract::{ASSET_OPENING_TABLE, AssetOpeningLine, DepreciationTerms};
 use crate::report::{AccountTotal, CurrencyTotal, DocAccounts, DocReport, Issue, Place};
 
 /// A table in the documents of a migration: the four tabs of «Введення залишків» (their structures
-/// are in `engine::core_docs`); the rows of the assets module's document of opening balances of
-/// fixed assets (`Cap::AssetOpening`, [`asset_row`]); and the tabs «Доходи й витрати», «Рух коштів»
-/// і «Власний капітал» of «Обороти до початку обліку» (`run/turnovers.rs`, `run/pre_start.rs`).
+/// are in `module_sdk_ledger::core_docs`); the rows of the assets module's document of opening
+/// balances of fixed assets (`Cap::AssetOpening`, [`AssetOpeningLine`]); and the tabs «Доходи й
+/// витрати», «Рух коштів» і «Власний капітал» of «Обороти до початку обліку» (`run/turnovers.rs`,
+/// `run/pre_start.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DocTable {
     Accounts,
@@ -58,23 +67,6 @@ pub(super) fn equity_key(line: EquityChangeLine, column: EquityColumn) -> String
 const CASH_FLOW_KEY: &str = "cash_flow_item:";
 const EQUITY_KEY: &str = "equity:";
 
-/// The fields of a row of the opening balances of fixed assets (`Cap::AssetOpening`). The document
-/// belongs to the assets module, a separate module, so its field names are that module's data,
-/// spelled here the way the module reads them.
-pub(super) mod asset_row {
-    /// The table.
-    pub const TABLE: &str = "assets";
-    pub const ASSET: &str = "asset";
-    pub const COMMISSIONED_ON: &str = "commissionedOn";
-    pub const COST: &str = "cost";
-    pub const ACCUMULATED: &str = "accumulated";
-    pub const TAX_COST: &str = "taxCost";
-    pub const TAX_ACCUMULATED: &str = "taxAccumulated";
-    pub const PRIOR_WRITEDOWNS: &str = "priorWritedowns";
-    pub const PRIOR_IMPAIRMENT: &str = "priorImpairment";
-    pub const OUTPUT: &str = "output";
-}
-
 impl DocTable {
     /// The tables of «Введення залишків».
     const OPENING: &'static [DocTable] = &[
@@ -99,7 +91,7 @@ impl DocTable {
             DocTable::Stock => of(f.stock),
             DocTable::Settlements => of(f.settlements),
             DocTable::Cash => of(f.cash),
-            DocTable::Assets => asset_row::TABLE,
+            DocTable::Assets => ASSET_OPENING_TABLE,
             DocTable::Turnovers => of(PreStartTurnoversTables::F.turnovers),
             DocTable::CashFlows => of(PreStartTurnoversTables::F.cash_flows),
             DocTable::Equity => of(PreStartTurnoversTables::F.equity),
@@ -125,6 +117,8 @@ pub struct DocRow {
     pub key: String,
     pub row: Row,
     pub place: Place,
+    /// Which of the documents of the type: 0 for every row but the later batches of an item.
+    pub layer: usize,
 }
 
 impl DocRow {
@@ -134,7 +128,12 @@ impl DocRow {
             key: key.to_string(),
             row,
             place,
+            layer: 0,
         }
+    }
+
+    pub(super) fn in_layer(self, layer: usize) -> Self {
+        DocRow { layer, ..self }
     }
 }
 
@@ -151,30 +150,12 @@ pub struct AssetBalance {
 #[derive(Debug, Default)]
 pub struct Plan {
     pub opening: Vec<DocRow>,
-    pub assets: HashMap<Id, AssetBalance>,
+    /// In the order of the files: the ids of new cards are random, and the report lists the assets.
+    pub assets: IndexMap<Id, AssetBalance>,
     pub opening_assets: Vec<DocRow>,
     /// The rows of «Обороти до початку обліку» (`run/turnovers.rs`,
     /// `run/pre_start.rs`): the turnovers, the cash flows, the changes of equity.
     pub pre_start: Vec<DocRow>,
-}
-
-/// A value of an assets module row as text (`""` if blank).
-fn text(v: &Row, k: &str) -> String {
-    match v.get(k) {
-        Some(Value::String(s)) => s.trim().to_string(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
-    }
-}
-
-fn amount(v: &Row, k: &str) -> Amount {
-    // saturate: a blank value in a draft row is zero (the form wrote the amounts)
-    text(v, k).parse::<Amount>().unwrap_or(Amount::ZERO)
-}
-
-fn qty(v: &Row, k: &str) -> Qty {
-    // saturate: a blank value in a draft row is zero (the form wrote the quantities)
-    text(v, k).parse::<Qty>().unwrap_or(Qty::ZERO)
 }
 
 /// A draft value as the text used to compare rows (`""` if blank).
@@ -185,7 +166,7 @@ fn shown<T: ToString>(v: &Option<T>) -> String {
 
 /// The default account of a settlement balance, as the posting of «Введення залишків» picks it: 361
 /// / 362 and 681 for a customer, 631 / 632 and 371 for a supplier. `foreign` means a nonresident,
-/// regardless of the currency (`engine::settlements::foreign_accounts`).
+/// regardless of the currency (`module_sdk_ledger::settlements::foreign_accounts`).
 pub(super) fn settlement_account(side: OpeningSide, owed: Owed, foreign: bool) -> &'static str {
     match (side, owed, foreign) {
         (OpeningSide::Customer, Owed::Debt, false) => acc::DOMESTIC_CUSTOMERS.code(),
@@ -207,8 +188,8 @@ pub(super) enum Owed {
 
 /// Whether the currency of a row is foreign (neither blank nor the hryvnia).
 fn foreign(
-    currency: Option<engine::typed::Ref<CurrencyCard>>,
-    uah: Option<engine::typed::Ref<CurrencyCard>>,
+    currency: Option<module_sdk_ledger::typed::Ref<CurrencyCard>>,
+    uah: Option<module_sdk_ledger::typed::Ref<CurrencyCard>>,
 ) -> bool {
     currency.is_some() && currency != uah
 }
@@ -235,7 +216,7 @@ fn account_of(ctx: &ReadCtx<'_>, table: DocTable, row: &Row, uah: Option<Id>) ->
             if let Some(a) = r.account {
                 return Ok(a.code().to_string());
             }
-            let foreign = foreign(r.currency, uah.map(engine::typed::Ref::new));
+            let foreign = foreign(r.currency, uah.map(Ref::new));
             Ok(match (r.kind, foreign) {
                 (Some(CashKind::Bank), false) => acc::BANK_UAH.code(),
                 (Some(CashKind::Bank), true) => acc::BANK_FOREIGN.code(),
@@ -255,7 +236,7 @@ fn account_of(ctx: &ReadCtx<'_>, table: DocTable, row: &Row, uah: Option<Id>) ->
             // By the counterparty, not the currency: a nonresident defaults to 362 / 632 also in
             // hryvnias, a domestic party to 361 / 631 also in a currency.
             let party = match r.counterparty {
-                Some(cp) => engine::settlements::foreign_accounts(ctx, &cp.id())?,
+                Some(cp) => module_sdk_ledger::settlements::foreign_accounts(ctx, &cp.id())?,
                 None => false,
             };
             let owed = if r.amount.is_some_and(|v| v.is_negative()) {
@@ -270,7 +251,10 @@ fn account_of(ctx: &ReadCtx<'_>, table: DocTable, row: &Row, uah: Option<Id>) ->
             }
             .to_string())
         }
-        DocTable::Assets => Ok(text(row, asset_row::ASSET)),
+        DocTable::Assets => {
+            let r = AssetOpeningLine::read_draft(row).strict()?;
+            Ok(shown(&r.asset.map(|a| a.id())))
+        }
         DocTable::Turnovers => {
             let r = TurnoverLine::read_draft(row).strict()?;
             Ok(shown(&r.account.map(|a| a.code().to_string())))
@@ -295,8 +279,14 @@ fn account_of(ctx: &ReadCtx<'_>, table: DocTable, row: &Row, uah: Option<Id>) ->
 
 /// The comparable content of a row (a damaged number in a currency is the error of its field).
 fn signature(table: DocTable, row: &Row, uah: Option<Id>) -> Result<String> {
-    let currency =
-        |c: Option<engine::typed::Ref<CurrencyCard>>| c.map(|c| c.id()).filter(|c| Some(*c) != uah);
+    let currency = |c: Option<module_sdk_ledger::typed::Ref<CurrencyCard>>| {
+        c.map(|c| c.id()).filter(|c| Some(*c) != uah)
+    };
+    // saturate: a blank value in the file means none
+    let amount = |v: Option<Amount>| v.unwrap_or(Amount::ZERO).to_string();
+    // saturate: a blank value in the file means none
+    let qty = |v: Option<Qty>| v.unwrap_or(Qty::ZERO).to_string();
+
     let parts: Vec<String> = match table {
         DocTable::Accounts => {
             let r = AccountRow::read_draft(row).strict()?;
@@ -304,17 +294,11 @@ fn signature(table: DocTable, row: &Row, uah: Option<Id>) -> Result<String> {
                 shown(&r.sub1.map(|v| v.text())),
                 shown(&r.sub2.map(|v| v.text())),
                 shown(&r.sub3.map(|v| v.text())),
-                // saturate: a blank value in the file means none
-                r.dr.unwrap_or(Amount::ZERO).to_string(),
-                // saturate: a blank value in the file means none
-                r.cr.unwrap_or(Amount::ZERO).to_string(),
-                // saturate: a blank value in the file means none
-                r.qty.unwrap_or(Qty::ZERO).to_string(),
+                amount(r.dr),
+                amount(r.cr),
+                qty(r.qty),
                 shown(&currency(r.currency)),
-                cur_number(row, AccountRow::F.cur_amount)?
-                    // saturate: a blank value in the file means none
-                    .unwrap_or(Amount::ZERO)
-                    .to_string(),
+                amount(cur_number(row, AccountRow::F.cur_amount)?),
             ]
         }
         DocTable::Stock => {
@@ -322,10 +306,8 @@ fn signature(table: DocTable, row: &Row, uah: Option<Id>) -> Result<String> {
             vec![
                 shown(&r.warehouse.map(|w| w.id())),
                 shown(&r.item.map(|i| i.id())),
-                // saturate: a blank value in the file means none
-                r.qty.unwrap_or(Qty::ZERO).to_string(),
-                // saturate: a blank value in the file means none
-                r.amount.unwrap_or(Amount::ZERO).to_string(),
+                qty(r.qty),
+                amount(r.amount),
             ]
         }
         DocTable::Settlements => {
@@ -337,16 +319,10 @@ fn signature(table: DocTable, row: &Row, uah: Option<Id>) -> Result<String> {
                 shown(&r.counterparty.map(|c| c.id())),
                 shown(&r.contract.map(|c| c.id())),
                 shown(&r.side.map(|s| s.code())),
-                // saturate: a blank value in the file means none
-                r.amount.unwrap_or(Amount::ZERO).to_string(),
-                // saturate: a blank value in the file means none
-                r.vat_amount.unwrap_or(Amount::ZERO).to_string(),
+                amount(r.amount),
+                amount(r.vat_amount),
                 shown(&currency(r.currency)),
-                cur_number(row, SettlementLine::F.cur_amount)?
-                    // saturate: a blank value in the file means none
-                    .unwrap_or(Amount::ZERO)
-                    .abs()
-                    .to_string(),
+                amount(cur_number(row, SettlementLine::F.cur_amount)?.map(Amount::abs)),
             ]
         }
         DocTable::Cash => {
@@ -358,26 +334,25 @@ fn signature(table: DocTable, row: &Row, uah: Option<Id>) -> Result<String> {
                 shown(&r.kind.map(|k| k.code())),
                 shown(&r.bank_account.map(|b| b.id())),
                 shown(&r.cash_desk.map(|c| c.id())),
-                // saturate: a blank value in the file means none
-                r.amount.unwrap_or(Amount::ZERO).to_string(),
+                amount(r.amount),
                 shown(&currency(r.currency)),
-                cur_number(row, CashLine::F.cur_amount)?
-                    // saturate: a blank value in the file means none
-                    .unwrap_or(Amount::ZERO)
-                    .to_string(),
+                amount(cur_number(row, CashLine::F.cur_amount)?),
             ]
         }
-        DocTable::Assets => vec![
-            text(row, asset_row::ASSET),
-            text(row, asset_row::COMMISSIONED_ON),
-            amount(row, asset_row::COST).to_string(),
-            amount(row, asset_row::ACCUMULATED).to_string(),
-            amount(row, asset_row::TAX_COST).to_string(),
-            amount(row, asset_row::TAX_ACCUMULATED).to_string(),
-            amount(row, asset_row::PRIOR_WRITEDOWNS).to_string(),
-            amount(row, asset_row::PRIOR_IMPAIRMENT).to_string(),
-            qty(row, asset_row::OUTPUT).to_string(),
-        ],
+        DocTable::Assets => {
+            let r = AssetOpeningLine::read_draft(row).strict()?;
+            vec![
+                shown(&r.asset.map(|a| a.id())),
+                shown(&r.commissioned_on),
+                amount(r.cost),
+                amount(r.accumulated),
+                amount(r.tax_cost),
+                amount(r.tax_accumulated),
+                amount(r.prior_writedowns),
+                amount(r.prior_impairment),
+                qty(r.output),
+            ]
+        }
         DocTable::Turnovers => {
             let r = TurnoverLine::read_draft(row).strict()?;
             vec![
@@ -429,7 +404,7 @@ impl Contribution {
 /// error of the field.
 fn cur_number(
     row: &Row,
-    field: engine::typed::FieldId<CurAmount, impl Sized>,
+    field: module_sdk_ledger::typed::FieldId<CurAmount, impl Sized>,
 ) -> Result<Option<Amount>> {
     row.read_number(field)
 }
@@ -438,7 +413,7 @@ fn cur_number(
 /// if the currency is blank or the hryvnia.
 fn cur_of(
     run: &Run<'_>,
-    currency: Option<engine::typed::Ref<CurrencyCard>>,
+    currency: Option<module_sdk_ledger::typed::Ref<CurrencyCard>>,
     number: Option<Amount>,
 ) -> Option<CurAmount> {
     let card = currency.map(|c| c.id())?;
@@ -446,7 +421,7 @@ fn cur_of(
         .get(CurrencyCard::CODE, &card)
         // saturate: a currency card whose code is not a currency counts as none: the row is in
         // hryvnias
-        .and_then(|c| kernel::Currency::parse(&c.code).ok())
+        .and_then(|c| Currency::parse(&c.code).ok())
         .filter(|c| c.is_foreign())?;
     number.map(|a| CurAmount::new(a, code))
 }
@@ -539,30 +514,28 @@ pub(super) fn contribution(
         DocTable::Assets => {
             // An asset: Dt 10x (cost), Ct 13x (depreciation).
             let f = FixedAssetData::F;
-            let card = Id::parse(&key)
-                // saturate(own_value): the keys this migration run built itself: the id of a card
-                // it created or the key of a pre-start balance, which names no card
-                .ok()
-                .and_then(|i| run.get(FixedAsset::CODE, &i));
+            let card = run.asset_of_key(&key);
             // A blank account on the card means none; a damaged one is an error that names the
             // field.
             let acc = match card.map(|c| c.data.read(f.account)).transpose()?.flatten() {
                 Some(a) => a.code().to_string(),
                 None => String::new(),
             };
-            // The card's depreciation account is a field that the assets module adds.
-            let dep = match card {
-                Some(c) => c.data.text_of(DEPRECIATION_ACCOUNT, "Рахунок зносу")?,
+            let depreciation = match card {
+                Some(c) => c
+                    .data
+                    .read(DepreciationTerms::F.depreciation_account)?
+                    .map_or_else(String::new, |a| a.code().to_string()),
                 None => acc::FIXED_ASSET_DEPRECIATION.code().into(),
             };
-            let mut out = vec![Contribution::of(
-                acc,
-                amount(row, asset_row::COST),
-                Amount::ZERO,
-            )];
-            let accumulated = amount(row, asset_row::ACCUMULATED);
+            let r = AssetOpeningLine::read_draft(row).strict()?;
+            // saturate: a blank value in the file means none
+            let cost = r.cost.unwrap_or(Amount::ZERO);
+            // saturate: a blank value in the file means none
+            let accumulated = r.accumulated.unwrap_or(Amount::ZERO);
+            let mut out = vec![Contribution::of(acc, cost, Amount::ZERO)];
             if !accumulated.is_zero() {
-                out.push(Contribution::of(dep, Amount::ZERO, accumulated));
+                out.push(Contribution::of(depreciation, Amount::ZERO, accumulated));
             }
             out
         }
@@ -571,15 +544,192 @@ pub(super) fn contribution(
     })
 }
 
-/// «Рахунок зносу» of a card of a fixed asset: a field of the assets module.
-const DEPRECIATION_ACCOUNT: &str = "depreciationAccount";
-
 /// The rows of a stored document merged with the new ones.
+#[derive(Default)]
 pub(super) struct Merge {
     pub(super) rows: Vec<DocRow>,
     pub(super) accounts: DocAccounts,
     pub(super) changed: bool,
     pub(super) blocked: bool,
+}
+
+/// A document of the migration before it is written.
+pub(super) struct MergedDocument {
+    pub(super) doc_type: String,
+    pub(super) merge: Merge,
+    /// The place among the documents of the type ([`DocRow::layer`]).
+    layer: usize,
+    /// The stored document and its version when the migration last wrote it.
+    stored: Option<StoredDocument>,
+}
+
+/// A stored document and its version when the migration last wrote it.
+type StoredDocument = (Document, i64);
+
+impl MergedDocument {
+    fn action(&self) -> DocAction {
+        match &self.stored {
+            None => DocAction::Create,
+            Some(_) if !self.merge.changed => DocAction::Unchanged,
+            // The replacement has fewer batches than the document was made for.
+            Some(_) if self.merge.rows.is_empty() => DocAction::Withdraw,
+            Some(_) => DocAction::Update,
+        }
+    }
+}
+
+/// What a migration does with a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocAction {
+    Create,
+    Update,
+    Unchanged,
+    /// The deletion mark.
+    Withdraw,
+}
+
+impl DocAction {
+    fn code(self) -> &'static str {
+        match self {
+            DocAction::Create => "create",
+            DocAction::Update => "update",
+            DocAction::Unchanged => "unchanged",
+            DocAction::Withdraw => "withdraw",
+        }
+    }
+}
+
+/// The balances of our accounts by the rows of the documents.
+#[derive(Default)]
+struct Totals {
+    accounts: BTreeMap<String, AccountTotal>,
+    /// The amounts of each account per currency. Amounts in different currencies are never added
+    /// together (НП(С)БО 21 п. 4, 7; Закон № 996-XIV ст. 9 ч. 2).
+    currencies: BTreeMap<(String, module_sdk_ledger::kernel::Currency), Turnover>,
+}
+
+/// The hryvnias of both sides and the net amount in a currency.
+struct Turnover {
+    dr: Amount,
+    cr: Amount,
+    cur: CurAmount,
+}
+
+impl Totals {
+    fn add(&mut self, c: Contribution) -> Result<()> {
+        if let Some(cur) = c.cur {
+            let sum = self
+                .currencies
+                .entry((c.account.clone(), cur.currency()))
+                .or_insert(Turnover {
+                    dr: Amount::ZERO,
+                    cr: Amount::ZERO,
+                    cur: CurAmount::zero(cur.currency()),
+                });
+            sum.dr += c.dr;
+            sum.cr += c.cr;
+            sum.cur = sum.cur.checked_add(cur)?;
+        }
+        let total = self
+            .accounts
+            .entry(c.account.clone())
+            .or_insert(AccountTotal {
+                account: c.account,
+                dr: Amount::ZERO,
+                cr: Amount::ZERO,
+                qty: None,
+                currencies: Vec::new(),
+            });
+        total.dr += c.dr;
+        total.cr += c.cr;
+        if let Some(q) = c.qty {
+            // saturate: the first quantity of the account starts the sum
+            total.qty = Some(total.qty.unwrap_or(Qty::ZERO) + q);
+        }
+        Ok(())
+    }
+
+    fn report(mut self, balances: &mut crate::report::Balances) {
+        balances.dr = self.accounts.values().map(|t| t.dr).sum();
+        balances.cr = self.accounts.values().map(|t| t.cr).sum();
+        balances.difference = balances.dr - balances.cr;
+        for ((account, currency), sum) in self.currencies {
+            if let Some(total) = self.accounts.get_mut(&account) {
+                total.currencies.push(CurrencyTotal {
+                    currency: currency.to_string(),
+                    dr: sum.dr,
+                    cr: sum.cr,
+                    cur_amount: sum.cur,
+                });
+            }
+        }
+        balances.accounts = self.accounts.into_values().collect();
+    }
+}
+
+/// The rows of a stored document with their keys.
+fn stored_rows(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    tables: &[DocTable],
+    uah: Option<Id>,
+) -> Result<Vec<DocRow>> {
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in doc.rows(table.name()) {
+            let key = account_of(ctx, *table, row, uah)?;
+            rows.push(DocRow::new(*table, &key, row.clone(), Place::default()));
+        }
+    }
+    Ok(rows)
+}
+
+/// How many documents the rows need.
+fn layers(rows: &[DocRow]) -> usize {
+    rows.iter().fold(0, |n, r| n.max(r.layer + 1))
+}
+
+/// Puts the rows of a key into their documents and names the key in the list `list` of each.
+fn put(
+    out: &mut [Merge],
+    rows: Vec<DocRow>,
+    label: &str,
+    list: fn(&mut DocAccounts) -> &mut Vec<String>,
+) {
+    for r in rows {
+        if let Some(merge) = out.get_mut(r.layer) {
+            let labels = list(&mut merge.accounts);
+            if labels.last().is_none_or(|l| l != label) {
+                labels.push(label.to_string());
+            }
+            merge.rows.push(r);
+        }
+    }
+}
+
+/// The keys of the rows, each once, in their order.
+fn keys(rows: &[DocRow]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for r in rows {
+        if !keys.contains(&r.key) {
+            keys.push(r.key.clone());
+        }
+    }
+    keys
+}
+
+fn of_key<'r>(rows: &'r [DocRow], key: &'r str) -> impl Iterator<Item = DocRow> + 'r {
+    rows.iter().filter(move |r| r.key == key).cloned()
+}
+
+/// The content of the rows of a document, whatever their order.
+fn signatures(rows: &[DocRow], layer: usize, uah: Option<Id>) -> Result<Vec<String>> {
+    let of_layer = rows.iter().filter(|r| r.layer == layer);
+    let mut signatures = of_layer
+        .map(|r| signature(r.table, &r.row, uah))
+        .collect::<Result<Vec<_>>>()?;
+    signatures.sort();
+    Ok(signatures)
 }
 
 impl Run<'_> {
@@ -593,134 +743,149 @@ impl Run<'_> {
             .copied())
     }
 
-    /// Merges the new rows into the rows of the stored document by keys.
+    /// Merges the new rows into the rows of the stored documents of a type by keys: a result per
+    /// document, in the order of the layers.
     fn merge(
         &mut self,
         ctx: &ReadCtx<'_>,
-        existing: Option<&Document>,
+        existing: &[StoredDocument],
         new: Vec<DocRow>,
         tables: &[DocTable],
         date: NaiveDate,
-    ) -> Result<Merge> {
+    ) -> Result<Vec<Merge>> {
         let uah = self.uah(ctx)?;
-        let mut old: Vec<DocRow> = Vec::new();
-        if let Some(doc) = existing {
-            for t in tables {
-                for r in doc.rows(t.name()) {
-                    let key = account_of(ctx, *t, r, uah)?;
-                    old.push(DocRow::new(*t, &key, r.clone(), Place::default()));
-                }
-            }
+        let mut old = Vec::new();
+        for (layer, (doc, _)) in existing.iter().enumerate() {
+            let rows = stored_rows(ctx, doc, tables, uah)?;
+            old.extend(rows.into_iter().map(|r| r.in_layer(layer)));
         }
-        let keys = |rows: &[DocRow]| {
-            let mut ks: Vec<String> = Vec::new();
-            for r in rows {
-                if !ks.contains(&r.key) {
-                    ks.push(r.key.clone());
+        let count = existing.len().max(layers(&new));
+        let mut out: Vec<Merge> = std::iter::repeat_with(Merge::default).take(count).collect();
+        let (old_keys, new_keys) = (keys(&old), keys(&new));
+        for key in &old_keys {
+            let label = self.key_label(key);
+            let was: Vec<DocRow> = of_key(&old, key).collect();
+            let is: Vec<DocRow> = of_key(&new, key).collect();
+            let mut changed = Vec::new();
+            for layer in 0..count {
+                if signatures(&was, layer, uah)? != signatures(&is, layer, uah)? {
+                    changed.push(layer);
                 }
             }
-            ks
-        };
-        let sigs = |rows: &[DocRow], k: &str| -> Result<Vec<String>> {
-            let mut s: Vec<String> = rows
-                .iter()
-                .filter(|r| r.key == k)
-                .map(|r| signature(r.table, &r.row, uah))
-                .collect::<Result<_>>()?;
-            s.sort();
-            Ok(s)
-        };
-        let mut out = Merge {
-            rows: Vec::new(),
-            accounts: DocAccounts::default(),
-            changed: false,
-            blocked: false,
-        };
-        let new_keys = keys(&new);
-        // saturate: a new document has no number yet
-        let number = existing.map(|d| d.number.clone()).unwrap_or_default();
-        let label = |run: &Run<'_>, k: &str| -> String {
-            if k.starts_with(CASH_FLOW_KEY) || k.starts_with(EQUITY_KEY) {
-                return pre_start_label(run, k);
-            }
-            match Id::parse(k)
-                // saturate(own_value): the keys this migration run built itself: the id of a card
-                // it created or the key of a pre-start balance, which names no card
-                .ok()
-                .and_then(|i| run.get(FixedAsset::CODE, &i))
-            {
-                Some(a) => a.name.clone(),
-                None => k.to_string(),
-            }
-        };
-        for k in keys(&old) {
-            if !new_keys.contains(&k) {
-                out.accounts.kept.push(label(self, &k));
-                out.rows.extend(old.iter().filter(|r| r.key == k).cloned());
-                continue;
-            }
-            if sigs(&old, &k)? == sigs(&new, &k)? {
-                out.accounts.kept.push(label(self, &k));
-                out.rows.extend(old.iter().filter(|r| r.key == k).cloned());
-                continue;
-            }
-            if self.req.options.replace_balances {
-                out.accounts.replaced.push(label(self, &k));
-                out.rows.extend(new.iter().filter(|r| r.key == k).cloned());
-                out.changed = true;
-            } else {
-                let first = new
-                    .iter()
-                    .find(|r| r.key == k)
-                    .map(|r| r.place.clone())
-                    // saturate: a new document has no number yet
-                    .unwrap_or_default();
-                let what = match Id::parse(&k)
-                    // saturate(own_value): the keys this migration run built itself: the id of a
-                    // card it created or the key of a pre-start balance, which names no card
-                    .ok()
-                    .and_then(|i| self.get(FixedAsset::CODE, &i))
+            if is.is_empty() || changed.is_empty() {
+                put(&mut out, was, &label, |a| &mut a.kept);
+            } else if self.req.options.replace_balances {
+                for (_, merge) in (0..)
+                    .zip(&mut out)
+                    .filter(|(layer, _)| changed.contains(layer))
                 {
-                    Some(a) => format!("необоротного активу «{}»", a.name),
-                    None => format!("рахунку {k}"),
-                };
-                let message = if tables == DocTable::PRE_START {
-                    format!(
-                        "{} з 1 січня до {} уже перенесено ({number}) і відрізняються від файлу; щоб замінити їх, увімкніть «Замінити залишки»",
-                        pre_start_label(self, &k),
-                        kernel::format_date_ua(date)
-                    )
-                } else {
-                    format!(
-                        "Залишки {what} на {} уже перенесено ({number}) і вони відрізняються від файлу; щоб замінити їх, увімкніть «Замінити залишки»",
-                        kernel::format_date_ua(date)
-                    )
-                };
-                let mut e = first.issue("balances_changed", message);
-                e.account = Some(k.clone());
+                    merge.changed = true;
+                    merge.accounts.replaced.push(label.clone());
+                }
+                let (replaced, kept) = is.into_iter().partition(|r| changed.contains(&r.layer));
+                put(&mut out, kept, &label, |a| &mut a.kept);
+                put(&mut out, replaced, &label, |a| &mut a.replaced);
+            } else if stock_batches::same_together(&was, &is)? {
+                self.kept_together(key, &is);
+                put(&mut out, was, &label, |a| &mut a.kept);
+            } else {
+                // The document that holds the balance now.
+                let holder = was.first().and_then(|r| existing.get(r.layer));
+                let message = self.changed_message(key, tables, holder.map(|(d, _)| d), date);
+                // saturate: a key with new rows has the place of the first
+                let place = is.first().map(|r| r.place.clone()).unwrap_or_default();
+                let mut e = place.issue("balances_changed", message);
+                e.account = Some(key.clone());
                 self.report.error(e);
-                out.blocked = true;
-                out.rows.extend(old.iter().filter(|r| r.key == k).cloned());
+                for merge in &mut out {
+                    merge.blocked = true;
+                }
+                put(&mut out, was, &label, |a| &mut a.kept);
             }
         }
-        let old_keys = keys(&old);
-        for k in new_keys {
-            if !old_keys.contains(&k) {
-                out.accounts.added.push(label(self, &k));
-                out.rows.extend(new.iter().filter(|r| r.key == k).cloned());
-                out.changed = true;
+        for key in new_keys.iter().filter(|k| !old_keys.contains(k)) {
+            let rows: Vec<DocRow> = of_key(&new, key).collect();
+            for r in &rows {
+                if let Some(merge) = out.get_mut(r.layer) {
+                    merge.changed = true;
+                }
             }
+            let label = self.key_label(key);
+            put(&mut out, rows, &label, |a| &mut a.added);
         }
         Ok(out)
     }
 
-    /// The stored document of a migration of this type on the date.
+    /// Reports the batches of an account that were put together by an earlier migration: the balance
+    /// is the same, so nothing changes until the accountant asks to replace it.
+    fn kept_together(&mut self, key: &str, new: &[DocRow]) {
+        let Some(batch) = new.iter().find(|r| r.layer > 0) else {
+            return;
+        };
+        let mut notice = batch.place.notice_at(
+            N::BatchesMerged,
+            format!(
+                "Запаси рахунку {key} уже перенесено однією партією за середньою ціною — суми збігаються з файлом, тож документ не змінено. Щоб записати партії окремо, увімкніть «Замінити залишки»: собівартість уже проведених продажів перерахується"
+            ),
+        );
+        notice.account = Some(key.to_string());
+        self.report.notice(notice);
+    }
+
+    /// What the key names, for the accountant: the account, the asset, or the data from 1 January.
+    fn key_label(&self, key: &str) -> String {
+        if key.starts_with(CASH_FLOW_KEY) || key.starts_with(EQUITY_KEY) {
+            return pre_start_label(self, key);
+        }
+        match self.asset_of_key(key) {
+            Some(asset) => asset.name.clone(),
+            None => key.to_string(),
+        }
+    }
+
+    /// The asset the key names (the rows of the opening balances of fixed assets).
+    fn asset_of_key(&self, key: &str) -> Option<&CatalogItem> {
+        Id::parse(key)
+            // saturate(own_value): the keys this migration run built itself: the id of a card it
+            // created or the key of a pre-start balance, which names no card
+            .ok()
+            .and_then(|id| self.get(FixedAsset::CODE, &id))
+    }
+
+    /// The error of a balance that is already transferred with other amounts.
+    fn changed_message(
+        &self,
+        key: &str,
+        tables: &[DocTable],
+        existing: Option<&Document>,
+        date: NaiveDate,
+    ) -> String {
+        // saturate: a balance of a card has no document: its number is blank in the message
+        let number = existing.map_or("", |d| d.number.as_str());
+        let date = module_sdk_ledger::kernel::format_date_ua(date);
+        if tables == DocTable::PRE_START {
+            return format!(
+                "{} з 1 січня до {date} уже перенесено ({number}) і відрізняються від файлу; щоб замінити їх, увімкніть «Замінити залишки»",
+                pre_start_label(self, key)
+            );
+        }
+        let what = match self.asset_of_key(key) {
+            Some(asset) => format!("необоротного активу «{}»", asset.name),
+            None => format!("рахунку {key}"),
+        };
+        format!(
+            "Залишки {what} на {date} уже перенесено ({number}) і вони відрізняються від файлу; щоб замінити їх, увімкніть «Замінити залишки»"
+        )
+    }
+
+    /// The stored documents of the migrations of this type on the date, by their moments.
     fn stored(
         &mut self,
         ctx: &ReadCtx<'_>,
         doc_type: &str,
         date: NaiveDate,
-    ) -> Result<Option<(Document, i64)>> {
+    ) -> Result<Vec<StoredDocument>> {
+        let mut found = Vec::new();
         for d in batches::documents_on(ctx, &self.org_id, date)? {
             if d.doc_type != doc_type {
                 continue;
@@ -730,224 +895,232 @@ impl Run<'_> {
                 && doc.date == date
                 && doc.org == self.org_id
             {
-                return Ok(Some((doc, d.version)));
+                found.push((doc, d.version));
             }
         }
-        Ok(None)
+        found.sort_by_key(|(doc, _)| doc.moment());
+        Ok(found)
     }
 
     pub(super) fn write_documents(
         &mut self,
         ctx: &mut WriteCtx<'_>,
-        mut plan: Plan,
+        plan: Plan,
         date: NaiveDate,
     ) -> Result<()> {
         self.class_7_9(&plan.opening, date);
         self.items(&ctx.read(), FixedAsset::CODE)?;
-        let files: Vec<String> = self.req.files.iter().map(|f| f.name.clone()).collect();
-        let comment = format!("Перенесення з BAS / 1С: {}", files.join(", "));
-        let lock = ctx.lock_date(&self.org_id)?;
-        let mut totals: BTreeMap<String, AccountTotal> = BTreeMap::new();
-        // The currency amounts of each account, per currency, as (Dt, Ct, currency amount). Amounts
-        // in different currencies are never added together (НП(С)БО 21 п. 4, 7; Закон № 996-XIV
-        // ст. 9 ч. 2).
-        let mut by_currency: BTreeMap<(String, kernel::Currency), (Amount, Amount, CurAmount)> =
-            BTreeMap::new();
         // The currencies of the rows are read by code (`contribution`).
         self.items(&ctx.read(), CurrencyCard::CODE)?;
-        let mut ours = Vec::new();
-        let opening_assets = std::mem::take(&mut plan.opening_assets);
-        let mut specs: Vec<(String, &[DocTable], Vec<DocRow>)> = vec![
-            (
-                OpeningBalance::CODE.to_string(),
-                DocTable::OPENING,
-                std::mem::take(&mut plan.opening),
-            ),
-            // The turnovers of classes 7–9 from 1 January go to «Обороти до початку обліку», dated
-            // like the balances, on the day before the start.
-            (
-                PreStartTurnovers::CODE.to_string(),
-                DocTable::PRE_START,
-                std::mem::take(&mut plan.pre_start),
-            ),
-        ];
-        // The opening balances of fixed assets: the document of the assets module
-        // (`Cap::AssetOpening`), when the application has one.
-        match asset_opening_type(ctx.app()) {
-            Some(t) => specs.push((t, &[DocTable::Assets], opening_assets)),
-            None if !opening_assets.is_empty() => self.report.error(Issue {
-                code: "assets_module".into(),
-                message: "Залишки необоротних активів не перенесено: модуль «Необоротні активи» не підключено".into(),
-                ..Default::default()
-            }),
-            None => {}
-        }
-        let mut merged: Vec<(String, Merge)> = Vec::new();
-        let mut stored_docs = Vec::new();
-        for (doc_type, tables, rows) in specs {
-            let stored = self.stored(&ctx.read(), &doc_type, date)?;
-            if rows.is_empty() && stored.is_none() {
-                continue;
-            }
-            let existing = stored.as_ref().map(|(d, _)| d);
-            let merge = self.merge(&ctx.read(), existing, rows, tables, date)?;
-            merged.push((doc_type, merge));
-            stored_docs.push(stored);
-        }
+
+        let mut documents = self.merged(&ctx.read(), plan, date)?;
         // For a ФОП, the difference between the balances of both documents is the entrepreneur's
         // own funds (run/fop.rs).
         if self.org_fop() {
-            self.fop_own_funds(&mut merged)?;
+            self.fop_own_funds(&mut documents)?;
         }
-        for ((doc_type, merge), stored) in merged.into_iter().zip(stored_docs) {
-            let doc_type = doc_type.as_str();
-            if merge.rows.is_empty() && stored.is_none() {
+
+        let mut totals = Totals::default();
+        let mut ours = Vec::new();
+        for document in documents {
+            if document.merge.rows.is_empty() && document.stored.is_none() {
                 continue;
             }
-            let existing = stored.as_ref().map(|(d, _)| d);
-            if let Some(d) = existing {
-                ours.push(d.id);
-            }
-            for r in &merge.rows {
+            for r in &document.merge.rows {
                 for c in contribution(self, r.table, &r.key, &r.row)? {
-                    if c.account.is_empty()
-                        || self.chart.get(&c.account).is_some_and(|a| a.off_balance)
-                    {
-                        continue;
-                    }
-                    let t = totals.entry(c.account.clone()).or_insert(AccountTotal {
-                        account: c.account,
-                        dr: Amount::ZERO,
-                        cr: Amount::ZERO,
-                        qty: None,
-                        currencies: Vec::new(),
-                    });
-                    t.dr += c.dr;
-                    t.cr += c.cr;
-                    if let Some(q) = c.qty {
-                        // saturate: a blank quantity is none
-                        t.qty = Some(t.qty.unwrap_or(Qty::ZERO) + q);
-                    }
-                    if let Some(cur) = c.cur {
-                        let s = by_currency
-                            .entry((t.account.clone(), cur.currency()))
-                            .or_insert((
-                                Amount::ZERO,
-                                Amount::ZERO,
-                                CurAmount::zero(cur.currency()),
-                            ));
-                        s.0 += c.dr;
-                        s.1 += c.cr;
-                        s.2 = s.2.checked_add(cur)?;
+                    if self.on_balance(&c.account) {
+                        totals.add(c)?;
                     }
                 }
             }
-            let action = match (existing, merge.changed) {
-                (None, _) => "create",
-                (Some(_), true) => "update",
-                (Some(_), false) => "unchanged",
-            };
-            let mut report = DocReport {
-                doc_type: doc_type.to_string(),
-                action: action.to_string(),
-                id: existing.map(|d| d.id),
-                number: existing.map(|d| d.number.clone()),
-                accounts: merge.accounts,
-            };
-            if let Some((d, recorded)) = &stored
-                && action == "update"
-                && d.version > *recorded
-            {
-                self.report.notice(Noticed::of(N::DocumentEdited, Issue {
-                    message: format!(
-                        "Документ {} змінено вручну після перенесення — заміна рахунків запише нову версію поверх цих змін",
-                        d.number
-                    ),
-                    ..Default::default()
-                }));
-            }
-            if action != "unchanged" && !merge.blocked {
-                if let Some(l) = lock
-                    && date <= l
-                {
-                    self.report.error(Issue {
-                        code: "period_locked".into(),
-                        message: format!(
-                            "Дата залишків {} у закритому періоді (дата заборони змін {}) — зніміть заборону в «Закритті»",
-                            kernel::format_date_ua(date),
-                            kernel::format_date_ua(l)
-                        ),
-                        ..Default::default()
-                    });
-                    if self.report.period_lock.is_none() {
-                        self.report.period_lock = Some(Error::PeriodLocked {
-                            date,
-                            lock_date: l,
-                            by: None,
-                            hint: None,
-                        });
-                    }
-                } else {
-                    match self.save_document(
-                        ctx,
-                        doc_type,
-                        existing,
-                        &merge.rows,
-                        date,
-                        &comment,
-                    )? {
-                        Ok(saved) => {
-                            ours.push(saved.id);
-                            report.id = self.shown_doc(existing.is_none(), saved.id);
-                            report.number = (!self.req.preview || existing.is_some())
-                                .then(|| saved.number.clone());
-                            self.documents.push(BatchDocument {
-                                doc_type: doc_type.to_string(),
-                                id: saved.id,
-                                number: saved.number.clone(),
-                                version: saved.version,
-                            });
-                        }
-                        Err(issues) => {
-                            for i in issues {
-                                self.report.error(i);
-                            }
-                        }
-                    }
-                }
-            } else if let Some((d, _)) = &stored {
-                self.documents.push(BatchDocument {
-                    doc_type: doc_type.to_string(),
-                    id: d.id,
-                    number: d.number.clone(),
-                    version: d.version,
-                });
-            }
-            self.report.balances.documents.push(report);
+            self.write_document(ctx, document, date, &mut ours)?;
         }
-        let b = &mut self.report.balances;
-        b.dr = totals.values().map(|t| t.dr).sum();
-        b.cr = totals.values().map(|t| t.cr).sum();
-        b.difference = b.dr - b.cr;
-        for ((account, currency), (dr, cr, cur_amount)) in by_currency {
-            if let Some(t) = totals.get_mut(&account) {
-                t.currencies.push(CurrencyTotal {
-                    currency: currency.to_string(),
-                    dr,
-                    cr,
-                    cur_amount,
-                });
-            }
-        }
-        b.accounts = totals.into_values().collect();
+        totals.report(&mut self.report.balances);
         if !self.report.balances.documents.is_empty() {
             self.controls(&ctx.read(), date, &ours)?;
         }
         Ok(())
     }
 
+    /// The documents of the migration with their rows merged into the stored ones.
+    fn merged(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        plan: Plan,
+        date: NaiveDate,
+    ) -> Result<Vec<MergedDocument>> {
+        // The turnovers of classes 7–9 from 1 January go to «Обороти до початку обліку», dated like
+        // the balances, on the day before the start.
+        let mut specs: Vec<(String, &[DocTable], Vec<DocRow>)> = vec![
+            (
+                OpeningBalance::CODE.to_string(),
+                DocTable::OPENING,
+                plan.opening,
+            ),
+            (
+                PreStartTurnovers::CODE.to_string(),
+                DocTable::PRE_START,
+                plan.pre_start,
+            ),
+        ];
+        // The opening balances of fixed assets: the document of the assets module
+        // (`Cap::AssetOpening`), when the application has one.
+        match asset_opening_type(ctx.app()) {
+            Some(t) => specs.push((t, &[DocTable::Assets], plan.opening_assets)),
+            None if !plan.opening_assets.is_empty() => self.report.error(Issue {
+                code: "assets_module".into(),
+                message: "Залишки необоротних активів не перенесено: модуль «Необоротні активи» не підключено".into(),
+                ..Default::default()
+            }),
+            None => {}
+        }
+
+        let mut documents = Vec::new();
+        for (doc_type, tables, rows) in specs {
+            let stored = self.stored(ctx, &doc_type, date)?;
+            if rows.is_empty() && stored.is_empty() {
+                continue;
+            }
+            let merges = self.merge(ctx, &stored, rows, tables, date)?;
+            let mut stored = stored.into_iter();
+            for (layer, merge) in merges.into_iter().enumerate() {
+                documents.push(MergedDocument {
+                    doc_type: doc_type.clone(),
+                    merge,
+                    layer,
+                    stored: stored.next(),
+                });
+            }
+        }
+        Ok(documents)
+    }
+
+    /// Whether the balance of the account is in the totals: the off-balance accounts are not.
+    pub(super) fn on_balance(&self, account: &str) -> bool {
+        !account.is_empty() && self.chart.get(account).is_none_or(|a| !a.off_balance)
+    }
+
+    /// Writes one document if the file changes it, and reports it. `ours` collects the documents of
+    /// the migration, stored and new.
+    fn write_document(
+        &mut self,
+        ctx: &mut WriteCtx<'_>,
+        document: MergedDocument,
+        date: NaiveDate,
+        ours: &mut Vec<Id>,
+    ) -> Result<()> {
+        let action = document.action();
+        let MergedDocument {
+            doc_type,
+            merge,
+            layer,
+            stored,
+        } = document;
+        let existing = stored.as_ref().map(|(d, _)| d);
+        ours.extend(existing.map(|d| d.id));
+        let changed = action != DocAction::Unchanged;
+        let mut report = DocReport {
+            doc_type: doc_type.clone(),
+            action: action.code().to_string(),
+            id: existing.map(|d| d.id),
+            number: existing.map(|d| d.number.clone()),
+            accounts: merge.accounts,
+        };
+        if let Some((d, recorded)) = &stored
+            && changed
+            && d.version > *recorded
+        {
+            self.report.notice(Noticed::of(N::DocumentEdited, Issue {
+                message: format!(
+                    "Документ {} змінено вручну після перенесення — заміна рахунків запише нову версію поверх цих змін",
+                    d.number
+                ),
+                ..Default::default()
+            }));
+        }
+
+        if !changed || merge.blocked {
+            if let Some(d) = existing {
+                self.documents.push(BatchDocument::of(d));
+            }
+        } else if !self.period_locked(&ctx.read(), date)? {
+            let written = match existing {
+                Some(d) if action == DocAction::Withdraw => {
+                    self.withdraw(ctx, &d.id)?.map(|_| None)
+                }
+                _ => {
+                    let target = Target {
+                        doc_type: &doc_type,
+                        layer,
+                        existing,
+                        date,
+                    };
+                    self.save_document(ctx, target, &merge.rows)?.map(Some)
+                }
+            };
+            match written {
+                Ok(None) => {}
+                Ok(Some(saved)) => {
+                    ours.push(saved.id);
+                    report.id = self.shown_doc(existing.is_none(), saved.id);
+                    report.number =
+                        (!self.req.preview || existing.is_some()).then(|| saved.number.clone());
+                    self.documents.push(BatchDocument::of(&saved));
+                }
+                Err(issues) => {
+                    for i in issues {
+                        self.report.error(i);
+                    }
+                }
+            }
+        }
+        self.report.balances.documents.push(report);
+        Ok(())
+    }
+
+    /// Reports that the date of the balances is in a locked period: an error of the report and the
+    /// refusal of the import.
+    fn period_locked(&mut self, ctx: &ReadCtx<'_>, date: NaiveDate) -> Result<bool> {
+        let Some(lock_date) = ctx.lock_date(&self.org_id)?.filter(|l| date <= *l) else {
+            return Ok(false);
+        };
+        self.report.error(Issue {
+            code: "period_locked".into(),
+            message: format!(
+                "Дата залишків {} у закритому періоді (дата заборони змін {}) — зніміть заборону в «Закритті»",
+                module_sdk_ledger::kernel::format_date_ua(date),
+                module_sdk_ledger::kernel::format_date_ua(lock_date)
+            ),
+            ..Default::default()
+        });
+        self.report.period_lock.get_or_insert(Error::PeriodLocked {
+            date,
+            lock_date,
+            by: None,
+            hint: None,
+        });
+        Ok(true)
+    }
+
     fn shown_doc(&self, created: bool, id: Id) -> Option<Id> {
         (!(self.req.preview && created)).then_some(id)
+    }
+
+    /// Puts the deletion mark on a document that the replacement leaves without rows.
+    fn withdraw(
+        &mut self,
+        ctx: &mut WriteCtx<'_>,
+        id: &Id,
+    ) -> Result<std::result::Result<Document, Vec<Issue>>> {
+        // A lost transaction ends the migration (the outer `?`), a refusal is an issue.
+        let result = ctx.try_savepoint(|c| c.mark_document_deleted(id, true))?;
+        Ok(result.map_err(|e| {
+            vec![Issue {
+                code: "document_error".into(),
+                message: e.to_string(),
+                ..Default::default()
+            }]
+        }))
     }
 
     /// Writes and posts the document in a savepoint; errors of the engine and of the module
@@ -955,17 +1128,25 @@ impl Run<'_> {
     fn save_document(
         &mut self,
         ctx: &mut WriteCtx<'_>,
-        doc_type: &str,
-        existing: Option<&Document>,
+        target: Target<'_>,
         rows: &[DocRow],
-        date: NaiveDate,
-        comment: &str,
     ) -> Result<std::result::Result<Document, Vec<Issue>>> {
+        let Target {
+            doc_type,
+            layer,
+            existing,
+            date,
+        } = target;
         let mut doc = match existing {
             Some(d) => d.clone(),
             None => {
                 let mut d = Document::new(doc_type, self.org_id, date);
-                d.comment = comment.to_string();
+                let files: Vec<&str> = self.req.files.iter().map(|f| f.name.as_str()).collect();
+                d.comment = format!("Перенесення з BAS / 1С: {}", files.join(", "));
+                if layer > 0 {
+                    // The numbers of the batches count from 1.
+                    d.comment += &format!(". Запаси: партія № {} за датою надходження", layer + 1);
+                }
                 d
             }
         };
@@ -1021,6 +1202,16 @@ impl Run<'_> {
     }
 }
 
+/// The document a migration writes: its type, its place among the documents of the type, the stored
+/// one if there is one, and the date of the balances.
+#[derive(Clone, Copy)]
+struct Target<'d> {
+    doc_type: &'d str,
+    layer: usize,
+    existing: Option<&'d Document>,
+    date: NaiveDate,
+}
+
 /// The document type of the opening balances of fixed assets (`Cap::AssetOpening`), none
 /// without the assets module.
 pub(crate) fn asset_opening_type(app: &App) -> Option<String> {
@@ -1042,7 +1233,7 @@ fn pre_start_label(run: &Run<'_>, key: &str) -> String {
         let Ok(item) = Id::parse(id) else {
             return format!("Рух коштів за статтею {id}");
         };
-        return match run.get(engine::kinds::CashFlowItem::CODE, &item) {
+        return match run.get(CashFlowItem::CODE, &item) {
             Some(c) => format!("Рух коштів за статтею «{}»", c.name),
             None => format!("Рух коштів за статтею {id}"),
         };

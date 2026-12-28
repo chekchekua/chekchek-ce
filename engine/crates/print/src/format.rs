@@ -134,6 +134,15 @@ pub fn amount_or_blank(value: Amount) -> String {
     }
 }
 
+/// The value as `show` writes it, or an empty string for a field a draft leaves blank: the paper has
+/// an empty cell to fill in by hand.
+pub fn blank_or<T>(value: Option<T>, show: impl FnOnce(T) -> String) -> String {
+    match value {
+        Some(value) => show(value),
+        None => String::new(),
+    }
+}
+
 /// Quantity with up to 3 decimals and no trailing zeros: `2`, `1,5`, `1 200,125`.
 pub fn qty(value: Qty) -> String {
     decimal(value.decimal(), 0, 3)

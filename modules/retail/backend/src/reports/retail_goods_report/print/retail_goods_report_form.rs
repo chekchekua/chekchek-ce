@@ -2,9 +2,12 @@
 //! report on the movement of goods at sale prices with the documents attached (its typical form
 //! is not approved, unverified).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
 
 use crate::model::catalogs::Store;
 use crate::print::common::{
@@ -13,8 +16,8 @@ use crate::print::common::{
 };
 use crate::reports::retail_goods_report::{AMOUNT, DATE, DOCUMENT, MARKUP, PARTNER};
 use crate::reports::{GOODS_REPORT, OneStorePeriodParams};
-use engine::typed::ReportParams;
-use print::data::PersonLine;
+use module_sdk_ledger::print::data::PersonLine;
+use module_sdk_ledger::typed::ReportParams;
 
 fn date_text(row: &ReportRow, key: &str) -> String {
     match row
@@ -98,7 +101,7 @@ impl PrintForm for GoodsReportForm {
             data::signature(
                 "Звіт прийняв і перевірив",
                 "Бухгалтер",
-                &engine::kernel::SignatoryName::BLANK,
+                &module_sdk_ledger::kernel::SignatoryName::BLANK,
             ),
         ];
         source(

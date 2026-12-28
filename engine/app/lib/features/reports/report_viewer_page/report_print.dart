@@ -16,8 +16,8 @@ import '../../../core/ui/data_display.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/file_saver.dart';
 import '../../../core/ui/grid_sort.dart';
-import '../print_service.dart';
-import '../report_logic.dart';
+import '../../../core/print/print_service.dart';
+import '../../../core/ui/report/report_logic.dart';
 import '../report_params.dart';
 
 /// Everything a printed report shows besides the table.

@@ -1,11 +1,11 @@
 //! «Виписка банку» (`cash.bank_statement`): the movements of a bank account by day, with the purpose
 //! of each payment.
 
-use engine::cash::HolderKind;
-use engine::prelude::*;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::prelude::*;
 
 use super::book::{BankStatementParams, Book, BookOf, run_book};
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 /// Виписка банку з рухом коштів.
 pub struct BankStatementReport;

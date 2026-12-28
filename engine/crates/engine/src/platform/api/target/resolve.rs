@@ -335,6 +335,7 @@ impl<'c, 'a> Resolver<'c, 'a> {
             Target::ChartOfAccounts => route(ACCOUNTS_ROUTE),
             Target::Settings(tab) => route(settings_route(tab)),
             Target::AuditJournal { .. } => route(AUDIT_ROUTE),
+            Target::Service { .. } => route(SERVICES_ROUTE),
         })
     }
 
@@ -752,6 +753,14 @@ impl<'c, 'a> Resolver<'c, 'a> {
                 };
                 Ok(Found::new(label, self.screen_gate(AUDIT_ROUTE)))
             }
+            Target::Service { code } => match ctx.service_opt(code)? {
+                None => Err(format!("Сервіс «{code}» не під'єднано")),
+                Some(service) => Ok(Found {
+                    label: format!("Під'єднаний сервіс «{}»", service.user.name),
+                    hidden_label: Some("Під'єднані сервіси".to_string()),
+                    gates: vec![self.screen_gate(SERVICES_ROUTE)],
+                }),
+            },
         })
     }
 
@@ -761,9 +770,14 @@ impl<'c, 'a> Resolver<'c, 'a> {
         let label = match tab {
             Settings::Accounting { option: None } => "Період і облікова політика".to_string(),
             Settings::Accounting { option: Some(code) } => {
+                // By its path in the policy, or by the section and the name (a saved link).
                 let found = app
                     .policy_options()
-                    .find(|o| format!("{}.{}", o.module, o.field.name) == *code)
+                    .find(|o| o.key() == *code)
+                    .or_else(|| {
+                        app.policy_options()
+                            .find(|o| format!("{}.{}", o.module, o.field.name) == *code)
+                    })
                     .ok_or_else(|| {
                         format!("Опції облікової політики «{code}» немає (meta.policyOptions)")
                     })?;
@@ -952,6 +966,7 @@ const JOURNAL_ROUTE: &str = "/documents";
 const ACCOUNTS_ROUTE: &str = "/accounts";
 const CLOSING_ROUTE: &str = "/closing";
 const AUDIT_ROUTE: &str = "/admin/audit";
+const SERVICES_ROUTE: &str = "/admin/services";
 
 /// The route of the menu item that opens a «Налаштування» tab.
 pub fn settings_route(tab: &Settings) -> &'static str {

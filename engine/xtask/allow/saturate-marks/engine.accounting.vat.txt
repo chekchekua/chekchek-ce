@@ -1,0 +1,13 @@
+# The zone `engine.accounting.vat` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/engine/src/accounting/vat/attrs.rs 1
+engine/crates/engine/src/accounting/vat/conditional/calculator.rs 1
+engine/crates/engine/src/accounting/vat/goods_vat.rs 1
+engine/crates/engine/src/accounting/vat/invariants.rs 5
+engine/crates/engine/src/accounting/vat/liability.rs 2
+engine/crates/engine/src/accounting/vat/lines.rs 3
+engine/crates/engine/src/accounting/vat/math.rs 2
+engine/crates/engine/src/accounting/vat/min_base.rs 2
+engine/crates/engine/src/accounting/vat/payment.rs 5
+engine/crates/engine/src/accounting/vat/rates.rs 4

@@ -4,9 +4,9 @@
 //! ones (a mark, never a deletion), and warns about a draft that the first event covers only in
 //! part.
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::Generator;
 
@@ -62,14 +62,10 @@ impl Generator<'_, '_> {
             )?
             .remove(&key);
             let steps = match events {
-                Some(events) => first_event::walk(events),
+                Some(events) => first_event::steps(&self.ctx.read(), events)?,
                 None => Vec::new(),
             };
-            let rise: Amount = steps
-                .iter()
-                .filter(|s| s.group.recorder == source)
-                .map(|s| s.delta().max_of(Amount::ZERO))
-                .sum();
+            let rise = first_event::rise_of(&steps, &source);
             let own = super::lookup::total_of(&doc)?;
             if rise.is_zero() {
                 self.ctx.mark_document_deleted(&doc.id, true)?;

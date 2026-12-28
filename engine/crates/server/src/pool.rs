@@ -54,7 +54,7 @@
 //!   [`engine::platform::trial::computation_patience`], gives way without holding the writer and
 //!   answers 1009 `GAVE_WAY`. So a preview still answers under nonstop writes, and a computation
 //!   answers 1009 only when the database stays busy for long (one stopped under way runs again
-//!   for as long: `crate::TrialAgain`). The permit holder gets the place only
+//!   for as long: `crate::dispatch`). The permit holder gets the place only
 //!   while no queued write has already waited for one ([`Slot::take_place`]): a write waits for one
 //!   last attempt at most.
 //! * **Writes «if free»** ([`BasePool::try_write`]): the service writes of
@@ -316,6 +316,9 @@ struct Slot {
     user_writes: AtomicU64,
     /// When the last of them ended: the trial waits until the database has been free for a while.
     user_write_end: Mutex<Option<Instant>>,
+    /// Counts every ended write lease, those of the jobs too: the jobs
+    /// that follow the events look at a database after them (`crate::jobs::looks`).
+    writes_ended: AtomicU64,
 }
 
 /// The number of computation permits for a database with `readers` read connections: all but one,
@@ -357,6 +360,7 @@ impl Slot {
             place_ended: Mutex::new(None),
             user_writes: AtomicU64::new(0),
             user_write_end: Mutex::new(None),
+            writes_ended: AtomicU64::new(0),
         }
     }
 
@@ -877,6 +881,7 @@ impl Lease {
     fn hold_between(&mut self) {
         if matches!(self.held, Held::Write(_)) {
             self.clock.write_gone();
+            self.slot.writes_ended.fetch_add(1, Ordering::SeqCst);
             // A client write that takes the permit again later (a replaced file) is counted again
             // when it ends, so its end time is the latest one.
             if self.user_write {
@@ -903,6 +908,7 @@ impl Drop for Lease {
         drop(self.place.take());
         if matches!(self.held, Held::Write(_)) {
             self.clock.write_gone();
+            self.slot.writes_ended.fetch_add(1, Ordering::SeqCst);
             if self.user_write {
                 self.slot.user_write_ended();
             }
@@ -1134,6 +1140,54 @@ enum Took {
     /// The database is open on a file replaced outside the server and must be closed first
     /// ([`BasePool::reclose`]).
     Replaced,
+}
+
+/// One of the `permits` a read of `slot` waits for; `None` if the slot was closed.
+async fn read_permit(
+    slot: &Slot,
+    permits: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<OwnedSemaphorePermit>, Error> {
+    let _waits = slot.read_waits_for(permits);
+    let permit = tokio::time::timeout_at(deadline, permits.clone().acquire_owned())
+        .await
+        .map_err(|_| busy())?;
+    let Ok(p) = permit else {
+        return Ok(None);
+    };
+    Ok(Some(p))
+}
+
+/// The write permit of `slot`, with the place of the last attempt if `turn` got one; `None` if the
+/// slot was closed. The permit is kept, or given back to a waiter of a higher rank (the module
+/// doc).
+async fn write_permit(
+    slot: &Arc<Slot>,
+    turn: Turn,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(OwnedSemaphorePermit, Option<PlaceHeld>)>, Error> {
+    let mut yielding = Yielding::default();
+    loop {
+        let write = slot.write.clone().acquire_owned();
+        let permit = tokio::time::timeout_at(deadline, write)
+            .await
+            .map_err(|_| busy())?;
+        let Ok(p) = permit else {
+            return Ok(None);
+        };
+        match slot.admit(turn, yielding.so_far()) {
+            Admit::Keep(place) => return Ok(Some((p, place))),
+            Admit::Yield => {
+                yielding.gave_back();
+                drop(p);
+                tokio::task::yield_now().await;
+            }
+            Admit::GiveWay => {
+                drop(p);
+                return Err(Error::busy(BusyKind::GaveWay));
+            }
+        }
+    }
 }
 
 /// Takes `slot`'s write connection (the caller holds the write permit), opening the database with
@@ -1620,6 +1674,34 @@ impl BasePool {
         }
     }
 
+    /// The permits of a read lease of `slot` (database `id`); `None` if the slot was closed
+    /// meanwhile. A computation first takes a process-wide heavy work permit, then one of the
+    /// database's computation permits.
+    async fn read_permits(
+        &self,
+        slot: &Slot,
+        id: &str,
+        class: ReadClass,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<(OwnedSemaphorePermit, Option<Computation>)>, Error> {
+        let computation = if class == ReadClass::SlowOnLargeData {
+            let heavy = tokio::time::timeout_at(deadline, self.heavy.acquire(id))
+                .await
+                .map_err(|_| busy())?;
+            let Some(base) = read_permit(slot, &slot.computation, deadline).await? else {
+                return Ok(None);
+            };
+            Some(Computation {
+                _heavy: heavy,
+                _base: base,
+            })
+        } else {
+            None
+        };
+        let read = read_permit(slot, &slot.read, deadline).await?;
+        Ok(read.map(|p| (p, computation)))
+    }
+
     /// [`Self::lease_on`]; with `create`, a database without a slot gets one. Otherwise returns
     /// `None`, so a write queued for an open database does not bring back the slot of one closed
     /// meanwhile.
@@ -1646,48 +1728,11 @@ impl BasePool {
                 }
             };
             if route == Route::Read && slot.reads_apart() {
-                // A computation first takes a process-wide heavy work permit, then one of the
-                // database's computation permits.
-                let computation = if class == ReadClass::SlowOnLargeData {
-                    let heavy =
-                        match tokio::time::timeout_at(deadline, self.heavy.acquire(id)).await {
-                            Err(_) => {
-                                clock.read_waited(read_from.elapsed());
-                                return Err(busy());
-                            }
-                            Ok(h) => h,
-                        };
-                    let c = slot.computation.clone().acquire_owned();
-                    let got = {
-                        let _waits = slot.read_waits_for(&slot.computation);
-                        tokio::time::timeout_at(deadline, c).await
-                    };
-                    match got {
-                        Err(_) => {
-                            clock.read_waited(read_from.elapsed());
-                            return Err(busy());
-                        }
-                        Ok(Err(_)) => continue,
-                        Ok(Ok(c)) => Some(Computation {
-                            _heavy: heavy,
-                            _base: c,
-                        }),
-                    }
-                } else {
-                    None
-                };
-                let read = slot.read.clone().acquire_owned();
-                let got = {
-                    let _waits = slot.read_waits_for(&slot.read);
-                    tokio::time::timeout_at(deadline, read).await
-                };
-                let p = match got {
-                    Err(_) => {
-                        clock.read_waited(read_from.elapsed());
-                        return Err(busy());
-                    }
-                    Ok(Err(_)) => continue,
-                    Ok(Ok(p)) => p,
+                let got = self.read_permits(&slot, id, class, deadline).await;
+                let Some((p, computation)) =
+                    got.inspect_err(|_| clock.read_waited(read_from.elapsed()))?
+                else {
+                    continue;
                 };
                 // The database may have been closed before the permit arrived.
                 if slot.reads_apart() {
@@ -1702,31 +1747,9 @@ impl BasePool {
                 read_from = tokio::time::Instant::now();
             }
             let (queue, in_queue) = slot.join_write_queue(turn.rank());
-            let mut yielding = Yielding::default();
-            let got = loop {
-                let write = slot.write.clone().acquire_owned();
-                match tokio::time::timeout_at(deadline, write).await {
-                    Err(_) => {
-                        clock.write_waited(started.elapsed(), queue);
-                        return Err(busy());
-                    }
-                    Ok(Err(_)) => break None,
-                    // Kept, or given back to a waiter of a higher rank (the module doc).
-                    Ok(Ok(p)) => match slot.admit(turn, yielding.so_far()) {
-                        Admit::Keep(place) => break Some((p, place)),
-                        Admit::Yield => {
-                            yielding.gave_back();
-                            drop(p);
-                            tokio::task::yield_now().await;
-                        }
-                        Admit::GiveWay => {
-                            drop(p);
-                            clock.write_waited(started.elapsed(), queue);
-                            return Err(Error::busy(BusyKind::GaveWay));
-                        }
-                    },
-                }
-            };
+            let got = write_permit(&slot, turn, deadline)
+                .await
+                .inspect_err(|_| clock.write_waited(started.elapsed(), queue))?;
             let Some((p, place)) = got else { continue };
             drop(in_queue);
             // The whole wait of the message: a read permit that came in vain included.
@@ -2504,6 +2527,14 @@ impl BasePool {
             .filter(|(_, s)| s.is_open())
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// How many write leases of the open database `id` have ended, of clients and of jobs; `None` if
+    /// it is not open.
+    pub fn writes_ended(&self, id: &str) -> Option<u64> {
+        let slot = self.map().get(id).cloned()?;
+        slot.is_open()
+            .then(|| slot.writes_ended.load(Ordering::SeqCst))
     }
 
     /// Client write activity on open database `id` ([`WriteActivity`]); `None` if it is not open.

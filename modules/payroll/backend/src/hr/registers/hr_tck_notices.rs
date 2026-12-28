@@ -6,9 +6,9 @@
 //! identifier, and the property `textHoldsNoId` reads these registers too.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::people::person::Person;
-use engine::typed::{InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::typed::{InfoRecordValue, Ref, RegisterRecord};
 
 use super::DocId;
 use crate::hr::model::catalogs::person::DataChangeKind;

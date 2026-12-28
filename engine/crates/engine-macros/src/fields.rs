@@ -257,7 +257,7 @@ impl ValueOpts {
         if self.currency.is_some() {
             quote! { false }
         } else {
-            quote! { <#inner as ::engine::typed::FieldValue>::NEVER_REQUIRED }
+            quote! { <#inner as __engine::typed::FieldValue>::NEVER_REQUIRED }
         }
     }
 
@@ -283,13 +283,13 @@ impl ValueOpts {
         let label = self.label_expr();
         let base = match (&self.ctor, &self.currency) {
             (_, Some(c)) => quote! {
-                ::engine::typed::__private::cur_meta::<#inner>(#key, #label, ::engine::typed::__private::currency_source(#c))
+                __engine::typed::__private::cur_meta::<#inner>(#key, #label, __engine::typed::__private::currency_source(#c))
             },
             (None, None) => {
-                quote! { <#inner as ::engine::typed::FieldValue>::field_meta(#key, #label) }
+                quote! { <#inner as __engine::typed::FieldValue>::field_meta(#key, #label) }
             }
             (Some(Expr::Path(p)), None) => match p.path.get_ident() {
-                Some(i) => quote! { ::engine::meta::FieldMeta::#i(#key, #label) },
+                Some(i) => quote! { __engine::meta::FieldMeta::#i(#key, #label) },
                 None => quote! { #p(#key, #label) },
             },
             (Some(Expr::Call(c)), None) => {
@@ -298,7 +298,7 @@ impl ValueOpts {
                 match &**func {
                     Expr::Path(p) if p.path.get_ident().is_some() => {
                         let i = p.path.get_ident();
-                        quote! { ::engine::meta::FieldMeta::#i(#key, #label, #args) }
+                        quote! { __engine::meta::FieldMeta::#i(#key, #label, #args) }
                     }
                     _ => quote! { #func(#key, #label, #args) },
                 }
@@ -313,7 +313,7 @@ impl ValueOpts {
         };
         // A `ctor` replaces the metadata of the type, not the kind of its link
         let base = if self.ctor.is_some() && self.currency.is_none() {
-            quote! { ::engine::typed::__private::with_link::<#inner>(#base) }
+            quote! { __engine::typed::__private::with_link::<#inner>(#base) }
         } else {
             base
         };
@@ -333,9 +333,9 @@ impl ValueOpts {
             None => quote! {},
         };
         let checked = if self.currency.is_some() {
-            quote! { ::engine::typed::__private::cur_kinds_checked::<#inner>(f) }
+            quote! { __engine::typed::__private::cur_kinds_checked::<#inner>(f) }
         } else {
-            quote! { ::engine::typed::__private::kinds_checked::<#inner>(f) }
+            quote! { __engine::typed::__private::kinds_checked::<#inner>(f) }
         };
         quote! {
             #m
@@ -350,7 +350,7 @@ impl ValueOpts {
 /// `of_derive` in the source of a module).
 pub fn field_id(key: &str, label: &TokenStream, inner: &Type) -> TokenStream {
     quote! {
-        ::engine::typed::FieldId::<#inner, _>::of_derive(#key, || -> &'static str { #label })
+        __engine::typed::FieldId::<#inner, _>::of_derive(#key, || -> &'static str { #label })
     }
 }
 
@@ -365,28 +365,28 @@ pub fn read_expr(
     currency: Option<&Expr>,
 ) -> TokenStream {
     if let Some(c) = currency {
-        let src = quote! { ::engine::typed::__private::currency_source(#c) };
+        let src = quote! { __engine::typed::__private::currency_source(#c) };
         return match presence {
             Presence::Required => quote! {
-                ::engine::typed::__private::read_cur_req::<#inner>(#row, currencies, #key, #label, #src, errors)
+                __engine::typed::__private::read_cur_req::<#inner>(#row, currencies, #key, #label, #src, errors)
             },
             Presence::Optional => quote! {
-                ::engine::typed::__private::read_cur_opt::<#inner>(#row, currencies, #key, #label, #src, errors)
+                __engine::typed::__private::read_cur_opt::<#inner>(#row, currencies, #key, #label, #src, errors)
             },
             Presence::Default => quote! {
-                ::engine::typed::__private::read_cur_default::<#inner>(#row, currencies, #key, #label, #src, errors)
+                __engine::typed::__private::read_cur_default::<#inner>(#row, currencies, #key, #label, #src, errors)
             },
         };
     }
     match presence {
         Presence::Required => quote! {
-            ::engine::typed::__private::read_req::<#inner>(#row, #key, #label, errors)
+            __engine::typed::__private::read_req::<#inner>(#row, #key, #label, errors)
         },
         Presence::Optional => quote! {
-            ::engine::typed::__private::read_opt::<#inner>(#row, #key, #label, errors)
+            __engine::typed::__private::read_opt::<#inner>(#row, #key, #label, errors)
         },
         Presence::Default => quote! {
-            ::engine::typed::__private::read_default::<#inner>(#row, #key, #label, errors)
+            __engine::typed::__private::read_default::<#inner>(#row, #key, #label, errors)
         },
     }
 }
@@ -415,10 +415,10 @@ pub fn write_stmt(
     if explicit && !currency {
         return match presence {
             Presence::Optional => quote! {
-                ::engine::typed::__private::write_explicit_opt::<#inner>(#row, #key, #value);
+                __engine::typed::__private::write_explicit_opt::<#inner>(#row, #key, #value);
             },
             Presence::Required | Presence::Default => quote! {
-                ::engine::typed::__private::write_explicit::<#inner>(#row, #key, #value);
+                __engine::typed::__private::write_explicit::<#inner>(#row, #key, #value);
             },
         };
     }
@@ -426,25 +426,25 @@ pub fn write_stmt(
         // The number only: the currency is another field.
         return match presence {
             Presence::Required => quote! {
-                ::engine::typed::__private::write_cur_req::<#inner>(#row, #key, #value);
+                __engine::typed::__private::write_cur_req::<#inner>(#row, #key, #value);
             },
             Presence::Optional => quote! {
-                ::engine::typed::__private::write_cur_opt::<#inner>(#row, #key, #value);
+                __engine::typed::__private::write_cur_opt::<#inner>(#row, #key, #value);
             },
             Presence::Default => quote! {
-                ::engine::typed::__private::write_cur_default::<#inner>(#row, #key, #value);
+                __engine::typed::__private::write_cur_default::<#inner>(#row, #key, #value);
             },
         };
     }
     match presence {
         Presence::Required => quote! {
-            ::engine::typed::__private::write_req::<#inner>(#row, #key, #value);
+            __engine::typed::__private::write_req::<#inner>(#row, #key, #value);
         },
         Presence::Optional => quote! {
-            ::engine::typed::__private::write_opt::<#inner>(#row, #key, #value);
+            __engine::typed::__private::write_opt::<#inner>(#row, #key, #value);
         },
         Presence::Default => quote! {
-            ::engine::typed::__private::write_default::<#inner>(#row, #key, #value);
+            __engine::typed::__private::write_default::<#inner>(#row, #key, #value);
         },
     }
 }
@@ -668,7 +668,7 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
             let key = &opts.key;
             after.push((
                 a.clone(),
-                quote! { out.extend(<#ty as ::engine::typed::Operation>::variant_metas(#key)); },
+                quote! { out.extend(<#ty as __engine::typed::Operation>::variant_metas(#key)); },
             ));
         }
     }
@@ -710,15 +710,15 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                 // An amount in a currency is no `FieldValue` (`InCurrency`) and no link.
                 if opts.currency.is_none() {
                     links.push(quote! {
-                        if let ::core::option::Option::Some(s) = <#inner as ::engine::typed::FieldValue>::link() {
-                            out.push(::engine::links::LinkDecl::header(#key, s));
+                        if let ::core::option::Option::Some(s) = <#inner as __engine::typed::FieldValue>::link() {
+                            out.push(__engine::links::LinkDecl::header(#key, s));
                         }
                     });
                     bare.push(
-                        quote! { (<#inner as ::engine::typed::FieldValue>::BARE_DOC_REF as usize) },
+                        quote! { (<#inner as __engine::typed::FieldValue>::BARE_DOC_REF as usize) },
                     );
                 }
-                id_fields.push(quote! { pub #ident: ::engine::typed::FieldId<#inner, #name> });
+                id_fields.push(quote! { pub #ident: __engine::typed::FieldId<#inner, #name> });
                 let id = opts.field_id(inner);
                 if opts.indexed {
                     if !matches!(mode, Mode::Doc | Mode::Catalog) {
@@ -733,8 +733,8 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                             "a key of search needs the metadata of its field: `key` and `no_meta` exclude each other",
                         ));
                     }
-                    key_fields.push(quote! { pub #ident: ::engine::typed::Key<#inner, #name> });
-                    key_inits.push(quote! { #ident: ::engine::typed::Key::of_derive(#id) });
+                    key_fields.push(quote! { pub #ident: __engine::typed::Key<#inner, #name> });
+                    key_inits.push(quote! { #ident: __engine::typed::Key::of_derive(#id) });
                 }
                 id_inits.push(quote! { #ident: #id });
                 draft_fields.push(quote! { pub #ident: ::core::option::Option<#inner> });
@@ -759,8 +759,8 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                         Some(tag) => quote! {
                             let f = f.xml_tag(
                                 #tag,
-                                <#inner as ::engine::typed::XmlCode>::XSD_TYPE,
-                                <#inner as ::engine::typed::XmlCode>::problem,
+                                <#inner as __engine::typed::XmlCode>::XSD_TYPE,
+                                <#inner as __engine::typed::XmlCode>::problem,
                             );
                         },
                         None => quote! {},
@@ -776,7 +776,7 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                     });
                     if mode == Mode::Totals {
                         totals.push(quote! {
-                            out.push(::engine::meta::TotalMeta { key: #key.to_string(), label: (#label).to_string() });
+                            out.push(__engine::meta::TotalMeta { key: #key.to_string(), label: (#label).to_string() });
                         });
                     }
                 }
@@ -806,44 +806,44 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                 ));
             }
             Shape::Flatten => {
-                links.push(quote! { <#ty as ::engine::typed::FieldSet>::links(out); });
-                bare.push(quote! { <#ty as ::engine::typed::FieldSet>::BARE_DOC_REFS });
-                id_fields.push(quote! { pub #ident: <#ty as ::engine::typed::FieldSet>::Ids });
-                id_inits.push(quote! { #ident: <#ty as ::engine::typed::FieldSet>::F });
-                draft_fields.push(quote! { pub #ident: <#ty as ::engine::typed::FieldSet>::Draft });
+                links.push(quote! { <#ty as __engine::typed::FieldSet>::links(out); });
+                bare.push(quote! { <#ty as __engine::typed::FieldSet>::BARE_DOC_REFS });
+                id_fields.push(quote! { pub #ident: <#ty as __engine::typed::FieldSet>::Ids });
+                id_inits.push(quote! { #ident: <#ty as __engine::typed::FieldSet>::F });
+                draft_fields.push(quote! { pub #ident: <#ty as __engine::typed::FieldSet>::Draft });
                 metas.push(
-                    quote! { out.extend(<#ty as ::engine::typed::FieldSet>::field_metas()); },
+                    quote! { out.extend(<#ty as __engine::typed::FieldSet>::field_metas()); },
                 );
                 if mode == Mode::Totals {
                     totals.push(
-                        quote! { out.extend(<#ty as ::engine::typed::Totals>::total_metas()); },
+                        quote! { out.extend(<#ty as __engine::typed::Totals>::total_metas()); },
                     );
                 }
-                keys.push(quote! { <#ty as ::engine::typed::FieldSet>::keys(out); });
+                keys.push(quote! { <#ty as __engine::typed::FieldSet>::keys(out); });
                 reads.push(quote! {
-                    let #ident = <#ty as ::engine::typed::FieldSet>::read_from_in(row, currencies, errors);
+                    let #ident = <#ty as __engine::typed::FieldSet>::read_from_in(row, currencies, errors);
                 });
                 builds.push(quote! { #ident: #ident? });
                 draft_reads.push(quote! {
-                    #ident: <#ty as ::engine::typed::FieldSet>::read_draft_from_in(row, currencies, errors)
+                    #ident: <#ty as __engine::typed::FieldSet>::read_draft_from_in(row, currencies, errors)
                 });
-                writes.push(quote! { ::engine::typed::FieldSet::write(&self.#ident, row); });
+                writes.push(quote! { __engine::typed::FieldSet::write(&self.#ident, row); });
             }
             Shape::Op { opts, fields_after } => {
                 let key = &opts.key;
                 let label = opts.label_expr();
-                links.push(quote! { <#ty as ::engine::typed::Operation>::variant_links(out); });
-                bare.push(quote! { <#ty as ::engine::typed::Operation>::BARE_DOC_REFS });
-                let kind_ty = quote! { <#ty as ::engine::typed::Operation>::Kind };
-                id_fields.push(quote! { pub #ident: ::engine::typed::FieldId<#kind_ty, #name> });
+                links.push(quote! { <#ty as __engine::typed::Operation>::variant_links(out); });
+                bare.push(quote! { <#ty as __engine::typed::Operation>::BARE_DOC_REFS });
+                let kind_ty = quote! { <#ty as __engine::typed::Operation>::Kind };
+                id_fields.push(quote! { pub #ident: __engine::typed::FieldId<#kind_ty, #name> });
                 id_inits.push(quote! {
-                    #ident: ::engine::typed::FieldId::<#kind_ty, #name>::of_derive(#key, || -> &'static str { #label })
+                    #ident: __engine::typed::FieldId::<#kind_ty, #name>::of_derive(#key, || -> &'static str { #label })
                 });
                 // As a search key, the kind of the operation is its code.
                 if opts.indexed {
-                    key_fields.push(quote! { pub #ident: ::engine::typed::Key<#kind_ty, #name> });
+                    key_fields.push(quote! { pub #ident: __engine::typed::Key<#kind_ty, #name> });
                     key_inits.push(quote! {
-                        #ident: ::engine::typed::Key::of_derive(::engine::typed::FieldId::<#kind_ty, #name>::of_derive(#key, || -> &'static str { #label }))
+                        #ident: __engine::typed::Key::of_derive(__engine::typed::FieldId::<#kind_ty, #name>::of_derive(#key, || -> &'static str { #label }))
                     });
                 }
                 let indexed = if opts.indexed {
@@ -852,7 +852,7 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                     quote! {}
                 };
                 draft_fields.push(quote! {
-                    pub #ident: ::core::option::Option<<#ty as ::engine::typed::Operation>::Draft>
+                    pub #ident: ::core::option::Option<<#ty as __engine::typed::Operation>::Draft>
                 });
                 let calls = opts.builders.iter().map(Item::builder_call);
                 let meta_fn = match &opts.meta_fn {
@@ -861,29 +861,29 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
                 };
                 metas.push(quote! {
                     {
-                        let f = ::engine::typed::__private::operation_meta::<#ty>(#key, #label) #(#calls)* #indexed .required();
+                        let f = __engine::typed::__private::operation_meta::<#ty>(#key, #label) #(#calls)* #indexed .required();
                         #meta_fn
                         out.push(f);
                     }
                 });
                 if fields_after.is_none() {
                     metas.push(
-                        quote! { out.extend(<#ty as ::engine::typed::Operation>::variant_metas(#key)); },
+                        quote! { out.extend(<#ty as __engine::typed::Operation>::variant_metas(#key)); },
                     );
                 }
                 keys.push(quote! {
                     out.push(#key);
-                    <#ty as ::engine::typed::Operation>::variant_keys(out);
+                    <#ty as __engine::typed::Operation>::variant_keys(out);
                 });
                 reads.push(quote! {
-                    let #ident = <#ty as ::engine::typed::Operation>::read_op_in(row, #key, #label, currencies, errors);
+                    let #ident = <#ty as __engine::typed::Operation>::read_op_in(row, #key, #label, currencies, errors);
                 });
                 builds.push(quote! { #ident: #ident? });
                 draft_reads.push(quote! {
-                    #ident: <#ty as ::engine::typed::Operation>::read_op_draft_in(row, #key, #label, currencies, errors)
+                    #ident: <#ty as __engine::typed::Operation>::read_op_draft_in(row, #key, #label, currencies, errors)
                 });
                 writes.push(
-                    quote! { ::engine::typed::Operation::write_op(&self.#ident, row, #key); },
+                    quote! { __engine::typed::Operation::write_op(&self.#ident, row, #key); },
                 );
             }
         }
@@ -891,11 +891,11 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
 
     let mode_impl = match mode {
         Mode::Doc => quote! {},
-        Mode::Catalog => quote! { impl ::engine::typed::CatalogData for #name {} },
-        Mode::Params => quote! { impl ::engine::typed::ReportParams for #name {} },
+        Mode::Catalog => quote! { impl __engine::typed::CatalogData for #name {} },
+        Mode::Params => quote! { impl __engine::typed::ReportParams for #name {} },
         Mode::Totals => quote! {
-            impl ::engine::typed::Totals for #name {
-                fn total_metas() -> ::std::vec::Vec<::engine::meta::TotalMeta> {
+            impl __engine::typed::Totals for #name {
+                fn total_metas() -> ::std::vec::Vec<__engine::meta::TotalMeta> {
                     let mut out = ::std::vec::Vec::new();
                     #(#totals)*
                     out
@@ -947,13 +947,13 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
             pub const F: #ids = #ids { #(#id_inits,)* };
         }
 
-        impl ::engine::typed::FieldSet for #name {
+        impl __engine::typed::FieldSet for #name {
             type Ids = #ids;
             type Draft = #draft;
             const F: #ids = #name::F;
 
-            fn field_metas() -> ::std::vec::Vec<::engine::meta::FieldMeta> {
-                let mut out: ::std::vec::Vec<::engine::meta::FieldMeta> = ::std::vec::Vec::new();
+            fn field_metas() -> ::std::vec::Vec<__engine::meta::FieldMeta> {
+                let mut out: ::std::vec::Vec<__engine::meta::FieldMeta> = ::std::vec::Vec::new();
                 #(#metas)*
                 out
             }
@@ -963,47 +963,47 @@ pub fn derive(input: &DeriveInput, mode: Mode) -> syn::Result<TokenStream> {
             }
 
             fn read_from(
-                row: &::engine::fields::Row,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                row: &__engine::fields::Row,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
-                <Self as ::engine::typed::FieldSet>::read_from_in(row, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::FieldSet>::read_from_in(row, &__engine::typed::Currencies::none(), errors)
             }
 
             #[allow(unused_variables)]
             fn read_from_in(
-                row: &::engine::fields::Row,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                row: &__engine::fields::Row,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
                 #(#reads)*
                 ::core::option::Option::Some(#name { #(#builds,)* })
             }
 
             fn read_draft_from(
-                row: &::engine::fields::Row,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                row: &__engine::fields::Row,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> #draft {
-                <Self as ::engine::typed::FieldSet>::read_draft_from_in(row, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::FieldSet>::read_draft_from_in(row, &__engine::typed::Currencies::none(), errors)
             }
 
             #[allow(unused_variables)]
             fn read_draft_from_in(
-                row: &::engine::fields::Row,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                row: &__engine::fields::Row,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> #draft {
                 #draft { #(#draft_reads,)* }
             }
 
             #[allow(unused_variables)]
-            fn write(&self, row: &mut ::engine::fields::Row) {
+            fn write(&self, row: &mut __engine::fields::Row) {
                 #(#writes)*
             }
 
             const BARE_DOC_REFS: usize = 0 #(+ #bare)*;
 
             #[allow(unused_variables)]
-            fn links(out: &mut ::std::vec::Vec<::engine::links::LinkDecl>) {
+            fn links(out: &mut ::std::vec::Vec<__engine::links::LinkDecl>) {
                 #(#links)*
             }
 
@@ -1065,18 +1065,18 @@ fn classes(fields: &[Field], classified: bool, name: &Ident) -> syn::Result<Toke
                 };
                 let key = &opts.key;
                 let class = match *code {
-                    "closing_input" => quote! { ::engine::typed::DataClass::ClosingInput },
-                    "posting_input" => quote! { ::engine::typed::DataClass::PostingInput },
-                    "protected" => quote! { ::engine::typed::DataClass::Protected },
-                    _ => quote! { ::engine::typed::DataClass::Technical },
+                    "closing_input" => quote! { __engine::typed::DataClass::ClosingInput },
+                    "posting_input" => quote! { __engine::typed::DataClass::PostingInput },
+                    "protected" => quote! { __engine::typed::DataClass::Protected },
+                    _ => quote! { __engine::typed::DataClass::Technical },
                 };
                 pushes.push(quote! { out.push((#key, #class)); });
             }
             Shape::Flatten => {
                 let ty = &f.ty;
                 pushes.push(quote! {
-                    const { ::core::assert!(<#ty as ::engine::typed::FieldSet>::CLASSIFIED, "a `flatten` block of a classified structure is classified: `#[fields(classified)]`") };
-                    <#ty as ::engine::typed::FieldSet>::field_classes(out);
+                    const { ::core::assert!(<#ty as __engine::typed::FieldSet>::CLASSIFIED, "a `flatten` block of a classified structure is classified: `#[fields(classified)]`") };
+                    <#ty as __engine::typed::FieldSet>::field_classes(out);
                 });
             }
             Shape::Op { .. } => {
@@ -1090,7 +1090,7 @@ fn classes(fields: &[Field], classified: bool, name: &Ident) -> syn::Result<Toke
     Ok(quote! {
         const CLASSIFIED: bool = true;
 
-        fn field_classes(out: &mut ::std::vec::Vec<(&'static str, ::engine::typed::DataClass)>) {
+        fn field_classes(out: &mut ::std::vec::Vec<(&'static str, __engine::typed::DataClass)>) {
             #(#pushes)*
         }
     })

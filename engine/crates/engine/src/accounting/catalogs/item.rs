@@ -7,13 +7,17 @@ use serde_json::json;
 use kernel::Price;
 
 use super::checks::{data_error, digits, digits_n};
-use super::declarative::Unit;
+use super::declarative::{Currency, Unit};
+use super::item_price::PriceVat;
 use super::kzep::KzepCatalog;
+use crate::Chart;
+use crate::accounting::stock::method;
 use crate::accounting::vat::rates::ReducedService;
 use crate::accounting::vat::{ITEM_VAT_RATES, VatRate};
 use crate::catalog::{CatalogItem, CatalogType};
 use crate::error::{FieldError, Result};
-use crate::meta::{CatalogTypeMeta, ChoiceParam, FieldSemantic};
+use crate::meta::{ACCOUNT_PARAM, CatalogTypeMeta, ChoiceParam, FieldSemantic, LEAF_PARAM};
+use crate::notice::{EngineNotice, Notice};
 use crate::posting::PostingReads;
 use crate::typed::{
     Account, CardDraft, CatalogFields, CatalogInvariants, Code, FieldEnum, FieldSet, Ref, TypedRow,
@@ -48,11 +52,10 @@ impl ItemKind {
     /// is an error naming «Вид», not goods: a material or a service read as goods would take
     /// account 281 and the stock of goods.
     pub fn of(item: &CatalogItem) -> Result<Self> {
-        Ok(item
-            .data
-            .read(FIELDS.kind)?
-            // saturate: an item without a kind is goods (the default of the card)
-            .unwrap_or(ItemKind::Goods))
+        Ok(match item.data.read(FIELDS.kind)? {
+            Some(kind) => kind,
+            None => ItemKind::Goods,
+        })
     }
 
     /// Whether the item is kept in stock (quantitative accounting).
@@ -101,11 +104,6 @@ crate::catalog_kind!(
 );
 crate::typed_catalog!(Item => ItemData);
 
-/// The codes of УКТ ЗЕД of the phones whose card has «IMEI на одиницю»: the rows of the kind `IMEI`
-/// of the norm list `vat_unit_code_goods` (a test compares them; the condition of a field's
-/// visibility takes no norm).
-const PHONE_CODES: &[&str] = &["8517130000", "8517140000"];
-
 /// The card of an item (`item.data`). Every field declares its class. `posting_input` is what
 /// document postings and calculators read; a change replays the calculators that read the card
 /// (`platform::ledger::calc_reads`). `protected` is what only search, print, reports or draft
@@ -119,7 +117,7 @@ pub struct ItemData {
     // posting_input: the accounts of the stock, the revenue and the cost of a line (`item_accounts`)
     #[field(key, posting_input, label = "Вид", default_value(json!("GOODS")))]
     pub kind: ItemKind,
-    // posting_input: the unit codes in tax invoice lines and retail reports (`unit_codes`)
+    // posting_input: графа 5 of a tax invoice line (`vat::supply`)
     #[field(posting_input, label = "Одиниця виміру", summary)]
     pub unit: Option<Ref<Unit>>,
     /// Запаси обліковуються на кількісних субрахунках рахунків 20–28 (Інструкція до Плану
@@ -129,11 +127,11 @@ pub struct ItemData {
         posting_input,
         label = "Рахунок обліку запасу",
         hint = "Порожньо — за видом: товар 281, матеріали 201, МШП 22, напівфабрикат 25, продукція 26",
-        choice(ChoiceParam::value("$leaf", json!(true))),
+        choice(ChoiceParam::value(LEAF_PARAM, json!(true))),
         choice(ChoiceParam::value("$quantitative", json!(true))),
         choice(
             ChoiceParam::map(
-                "$account",
+                ACCOUNT_PARAM,
                 Self::F.kind.name(),
                 &[
                     (ItemKind::Goods.code(), &["28"]),
@@ -147,6 +145,20 @@ pub struct ItemData {
         )
     )]
     pub stock_account: Option<Account>,
+    /// The revenue account of a service: 703, or an account of other operating income for a service
+    /// that is not the ordinary business of the enterprise (Інструкція № 291: 713 «Дохід від
+    /// операційної оренди активів», 719 «Інші доходи від операційної діяльності»; рядок 2120 форми
+    /// № 2). The other sub-accounts of 71 are not the income of a supplied service.
+    // protected: it only fills a new row of a sale; the posting reads the account of the row
+    #[field(
+        protected,
+        label = "Рахунок доходу",
+        hint = "Для послуг: заповнює новий рядок реалізації, якщо договір — не операційна оренда (там діє рахунок договору). Порожньо — рахунок доходу від реалізації послуг з облікової політики (703); 713 — оренда і суборенда, 719 — інші послуги поза основною діяльністю",
+        visible_when(Condition::field_in(Self::F.kind, &["SERVICE"])),
+        choice(ChoiceParam::value(LEAF_PARAM, json!(true))),
+        choice(ChoiceParam::values(ACCOUNT_PARAM, &SERVICE_REVENUE_ACCOUNTS))
+    )]
+    pub revenue_account: Option<Account>,
     /// The УКТЗЕД code of goods: 4–10 digits (п. 201.1 ПКУ — код товару згідно з УКТЗЕД; наказ МФУ
     /// № 1307 (unverified)). A service may keep its ДКПП here.
     // posting_input: the VAT of a supply and the sale of movable property read it
@@ -159,20 +171,6 @@ pub struct ItemData {
         pattern(r"^(\d{4,10}|\d+([.-]\d+){0,5})$")
     )]
     pub uktzed: Option<String>,
-    /// How many IMEI a phone of this item has: a phone with two radio modules has two. Blank means
-    /// one ([`crate::accounting::vat::unit_codes::imei_expected`]). It checks the count of the IMEI
-    /// in the documents and never limits it. Shown for the phones of the norm list
-    /// `vat_unit_code_goods`.
-    // protected: only the warnings on the count of the IMEI read it (`vat::unit_codes`)
-    #[field(
-        protected,
-        label = "IMEI на одиницю",
-        hint = "Скільки IMEI має один телефон: з двома SIM-картами — зазвичай 2. Порожньо — 1. За цим числом програма перевіряє IMEI в реалізації та податковій накладній",
-        applies = crate::Visibility::flag(crate::ProfileFlag::VatPayer),
-        visible_when(Condition::field_in(Self::F.uktzed, PHONE_CODES)),
-        min(1)
-    )]
-    pub imei_per_unit: Option<i64>,
     // posting_input: the VAT of a supply of a service (`vat::supply`, reverse charge)
     #[field(
         posting_input,
@@ -192,15 +190,15 @@ pub struct ItemData {
     pub imported: bool,
     /// The item's VAT rate ([`VatRate`]; the options are [`ITEM_VAT_RATES`], without «Без ПДВ —
     /// продавець не є платником ПДВ»; the card keeps the code as text). Blank means the basic rate
-    /// on the date, which only [`crate::accounting::vat::item_rate`] decides. Shown only to a VAT
-    /// payer; the condition is a fact of the core's profile, not of the VAT module.
+    /// on the date, which only [`crate::accounting::vat::item_rate`] decides. Shown to a buyer who is
+    /// not a VAT payer too: it owes the recipient's VAT on a nonresident's services (п. 208.2 ПКУ),
+    /// except on those that are not an object of VAT.
     // posting_input: the VAT of a line of a supply (`vat::supply`, `min_base`)
     #[field(
         posting_input,
         label = "Ставка ПДВ",
         ctor = enumeration(ITEM_VAT_RATES),
         default_value(json!("20")),
-        applies = crate::Visibility::flag(crate::ProfileFlag::VatPayer)
     )]
     pub vat_rate: Option<VatRate>,
     // posting_input: the exempt supplies of the VAT (`vat::benefits`)
@@ -238,6 +236,23 @@ pub struct ItemData {
     // receives a return when there is no stock to average
     #[field(posting_input, label = "Типова ціна")]
     pub default_price: Option<Price>,
+    /// The currency of [`Self::default_price`]; blank is the hryvnia ([`super::item_price`]).
+    // posting_input: as `default_price`
+    #[field(
+        posting_input,
+        label = "Валюта типової ціни",
+        hint = "Порожньо — гривня. У документ в іншій валюті ціна потрапляє перерахованою за курсом НБУ на дату документа"
+    )]
+    pub typical_price_currency: Option<Ref<Currency>>,
+    /// Whether [`Self::default_price`] contains VAT; blank gives it to a document as it stands.
+    // posting_input: as `default_price`
+    #[field(
+        posting_input,
+        label = "ПДВ у типовій ціні",
+        hint = "За цим вибором програма додає ПДВ до ціни або виділяє його, коли в документі «Ціни» інші. Порожньо — ціна потрапляє в документ як є",
+        applies = crate::Visibility::flag(crate::ProfileFlag::VatPayer)
+    )]
+    pub price_vat: Option<PriceVat>,
     // protected: the search, the print, the import of the Z-reports find the item by it
     #[field(protected, label = "Артикул", summary)]
     pub sku: Option<String>,
@@ -277,6 +292,37 @@ pub use crate::accounting::stock::accounts::{ItemAccounts, item_accounts};
 
 pub(super) struct ItemCatalog;
 
+/// Warnings of an item card (the card is saved, and the API returns `warnings`): an exempt item
+/// without the code of its benefit. The card does not refuse, because the code may come from the
+/// contract, and the tax invoice warns about its own row once more (`vat.benefit_code_missing`).
+pub(super) fn item_warnings(
+    _ctx: &crate::ctx::ReadCtx<'_>,
+    item: &CatalogItem,
+) -> Result<Vec<FieldError>> {
+    if item.is_group {
+        return Ok(Vec::new());
+    }
+    // saturate(input): `item_warnings` reads the input of a form, card or draft before it is
+    // saved; the generic save check names a malformed field
+    let data = item.data_draft::<ItemData>().value;
+    let has_code = data
+        .vat_benefit_code
+        .is_some_and(|code| !code.trim().is_empty());
+    if data.vat_rate != Some(VatRate::Exempt) || has_code {
+        return Ok(Vec::new());
+    }
+
+    let missing = data_error(
+        FIELDS.vat_benefit_code,
+        "Не вказано код пільги з ПДВ: якщо його немає і в договорі, графа 9 податкової накладної \
+         лишиться порожньою. Упишіть 8 цифр з Довідників податкових пільг ДПС (група 1406…); \
+         пільга, якої в них ще немає, — 99999999",
+    );
+    Ok(vec![
+        Notice::on(EngineNotice::ItemVatBenefitCodeMissing, missing).into(),
+    ])
+}
+
 impl CatalogType for ItemCatalog {
     fn meta(&self) -> CatalogTypeMeta {
         let f = FIELDS;
@@ -287,19 +333,32 @@ impl CatalogType for ItemCatalog {
             // Semantic groups of fields (`FieldMeta::facet`, see «Групи реквізитів і позначки
             // полів» in the module guide). These are the core fields; a module that adds fields to
             // the item (`CatalogExtension`) puts them into these groups or its own.
-            .facet("Облік", &[f.stock_account.name(), f.packaged.name()])
+            .facet(
+                "Облік",
+                &[
+                    f.stock_account.name(),
+                    f.revenue_account.name(),
+                    f.packaged.name(),
+                ],
+            )
             .facet(
                 "Податки",
                 &[
                     f.uktzed.name(),
-                    f.imei_per_unit.name(),
                     f.dkpp.name(),
                     f.imported.name(),
                     f.vat_rate.name(),
                     f.vat_benefit_code.name(),
                 ],
             )
-            .facet("Ціни", &[f.default_price.name()])
+            .facet(
+                "Ціни",
+                &[
+                    f.default_price.name(),
+                    f.typical_price_currency.name(),
+                    f.price_vat.name(),
+                ],
+            )
             .facet("Коди статистики", &[f.kzep.name()])
     }
 }
@@ -316,6 +375,7 @@ impl CatalogInvariants for Item {
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let item = &card.item;
+        method::refuse_move(ctx, item, errors)?;
         if item.is_group {
             return Ok(());
         }
@@ -386,74 +446,86 @@ impl CatalogInvariants for Item {
             .as_ref()
             .map(|a| a.code().trim())
             .filter(|a| !a.is_empty())
+            && let Some(problem) = stock_account_problem(ctx, kind, stock)?
         {
-            if !kind.is_stock() {
-                errors.push(data_error(
-                    f.stock_account,
-                    "Послуга не має рахунку обліку запасу",
-                ));
-            } else {
-                let chart = ctx.chart()?;
-                match chart.get(stock) {
-                    None => errors.push(data_error(
-                        f.stock_account,
-                        format!("Рахунку {stock} немає в плані рахунків"),
-                    )),
-                    Some(a) => {
-                        let roots = kind.stock_roots();
-                        if !roots.iter().any(|r| chart.is_under(stock, r)) {
-                            errors.push(data_error(
-                                f.stock_account,
-                                format!(
-                                    "Рахунок {stock} не підходить для виду «{}»: очікується рахунок {}",
-                                    kind.label(),
-                                    roots.join(" або ")
-                                ),
-                            ));
-                        } else if !chart.is_leaf(stock)
-                            || !a.quantitative
-                            || a.subconto_index("warehouse").is_none()
-                        {
-                            errors.push(data_error(
-                                f.stock_account,
-                                format!(
-                                    "Рахунок {stock} має бути субрахунком нижнього рівня з кількісним обліком і аналітикою «Склади»"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
+            errors.push(data_error(f.stock_account, problem));
+        }
+        if let Some(revenue) = d
+            .revenue_account
+            .as_ref()
+            .map(|a| a.code().trim())
+            .filter(|a| !a.is_empty())
+            && let Some(problem) = revenue_account_problem(ctx, kind, revenue)?
+        {
+            errors.push(data_error(f.revenue_account, problem));
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod phone_codes_tests {
-    use super::PHONE_CODES;
-    use crate::accounting::norms::keys::VAT_UNIT_CODE_GOODS;
-    use crate::accounting::vat::unit_codes::{UnitCodeColumn, UnitCodeGoodsRow};
+/// The accounts of the income from a service, with their sub-accounts (Інструкція № 291).
+pub const SERVICE_REVENUE_ACCOUNTS: [&str; 3] = [
+    crate::acc::REVENUE_SERVICES.code(),
+    crate::acc::OPERATING_LEASE_INCOME.code(),
+    crate::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
+];
 
-    /// «IMEI на одиницю» is shown for exactly the phones of the built-in versions of the norm list
-    /// `vat_unit_code_goods`: a new version with another code changes the condition of the field.
-    #[test]
-    fn the_count_of_the_imei_is_shown_for_the_phones_of_the_list() {
-        let data = crate::norm_data!("norms/engine.yaml");
-        let mut phones: Vec<String> = Vec::new();
-        for b in crate::platform::ledger::norm_data::parse(&data, "engine").unwrap() {
-            if b.version.code != VAT_UNIT_CODE_GOODS.code() {
-                continue;
-            }
-            let rows: Vec<UnitCodeGoodsRow> = serde_json::from_str(&b.version.value).unwrap();
-            phones.extend(
-                rows.into_iter()
-                    .filter(|r| r.kind == UnitCodeColumn::Imei)
-                    .map(|r| r.code),
-            );
-        }
-        phones.sort();
-        phones.dedup();
-        assert_eq!(phones, PHONE_CODES);
+/// Why the income from an item of `kind` cannot be on the account `revenue`; `None` if it can.
+fn revenue_account_problem(
+    ctx: &dyn PostingReads,
+    kind: ItemKind,
+    revenue: &str,
+) -> Result<Option<String>> {
+    if kind != ItemKind::Service {
+        return Ok(Some(
+            "Рахунок доходу вказують лише для послуги: дохід від товарів і продукції — за видом номенклатури"
+                .to_string(),
+        ));
     }
+    Ok(service_revenue_problem(&ctx.chart()?, revenue))
+}
+
+/// Why the income from a service cannot be on the account `revenue` of `chart`; `None` if it can.
+fn service_revenue_problem(chart: &Chart, revenue: &str) -> Option<String> {
+    if chart.get(revenue).is_none() {
+        return Some(format!("Рахунку {revenue} немає в плані рахунків"));
+    }
+    let allowed = SERVICE_REVENUE_ACCOUNTS
+        .iter()
+        .any(|r| chart.is_under(revenue, r));
+    (!allowed || !chart.is_leaf(revenue)).then(|| {
+        "Рахунок доходу послуги має бути 703, 713 або 719 (субрахунок нижнього рівня)".to_string()
+    })
+}
+
+/// Why goods of `kind` cannot be kept on the account `stock`; `None` if they can.
+fn stock_account_problem(
+    ctx: &dyn PostingReads,
+    kind: ItemKind,
+    stock: &str,
+) -> Result<Option<String>> {
+    if !kind.is_stock() {
+        return Ok(Some("Послуга не має рахунку обліку запасу".to_string()));
+    }
+    let chart = ctx.chart()?;
+    let Some(account) = chart.get(stock) else {
+        return Ok(Some(format!("Рахунку {stock} немає в плані рахунків")));
+    };
+    let roots = kind.stock_roots();
+    if !roots.iter().any(|r| chart.is_under(stock, r)) {
+        return Ok(Some(format!(
+            "Рахунок {stock} не підходить для виду «{}»: очікується рахунок {}",
+            kind.label(),
+            roots.join(" або ")
+        )));
+    }
+    if !chart.is_leaf(stock)
+        || !account.quantitative
+        || account.subconto_index("warehouse").is_none()
+    {
+        return Ok(Some(format!(
+            "Рахунок {stock} має бути субрахунком нижнього рівня з кількісним обліком і аналітикою «Склади»"
+        )));
+    }
+    Ok(None)
 }

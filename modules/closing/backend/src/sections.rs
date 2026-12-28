@@ -1,19 +1,28 @@
 //! Where the module appears in the client's sections: the closing journal in «Закриття», the
 //! declarations in «ПДВ» and «Звітність», the processor of the tax on withdrawn capital and the
-//! screen of its DPS forms. The core closing (`engine::closing`) places the closing document and
-//! the processors for month closing and correction impact; the financial statements place
-//! themselves ([`crate::statements`]). The numbers set the order inside a group (`meta.sections`
-//! sorts by them), so items keep the standard layout wherever it is registered.
+//! screen of its DPS forms. The core closing (`module_sdk_ledger::closing`) places the closing
+//! document and the processors for month closing and correction impact; the financial statements
+//! place themselves ([`crate::statements`]). The numbers set the order inside a group
+//! (`meta.sections` sorts by them), so items keep the standard layout wherever it is registered.
 
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement, Visibility};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::{ModuleBuilder, Placement, Visibility};
 
 use crate::documents::bad_debt_writeoff::BadDebtWriteoff;
+use crate::documents::bank_count::BankCount;
 use crate::documents::capital_withdrawal::CapitalWithdrawal;
+use crate::documents::capital_withdrawal_return::CapitalWithdrawalReturn;
+use crate::documents::cash_count::CashCount;
+use crate::documents::count_protocol::CountProtocol;
 use crate::documents::doubtful_debt_assessment::DoubtfulDebtAssessment;
 use crate::documents::loan_schedule::LoanSchedule;
+use crate::documents::provision_review::ProvisionReview;
+use crate::documents::service_wip_count::ServiceWipCount;
+use crate::documents::settlement_count::SettlementCount;
+use crate::model::visibility::{diia_city_resident, profit_tax_payer};
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     let reg = |s: &str, o: u32| Placement::new(s, "regulatory", o);
@@ -29,21 +38,19 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // 12 Звітність: only profit tax payers file the declaration (ПКУ розд. III).
         (
             "closing.profit_tax_declaration",
-            reg("reporting", 10).visible(Visibility::all([
-                Visibility::legal_entity(),
-                Visibility::flag(engine::ProfileFlag::GeneralSystem),
-            ])),
+            reg("reporting", 10).visible(profit_tax_payer()),
         ),
         (
             "closing.vat_declaration",
             vat_return(reg("reporting", 30))
-                .visible(Visibility::flag(engine::ProfileFlag::VatPayer)),
+                .visible(Visibility::flag(module_sdk_ledger::ProfileFlag::VatPayer)),
         ),
         // 13 Закриття
         ("closing.journal", Placement::new("closing", "reports", 10)),
     ] {
         m.menu(Menu::place(ItemRef::report(report), placement));
     }
+    documents(m);
     // податок на виведений капітал (п. 141.10 ПКУ)
     m.menu(Menu::processor(
         standard_processor(
@@ -56,14 +63,42 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .method("profitTax.capitalWithdrawalTax.get")
         .on_month()
         .hint("Операції з виведення капіталу (Дія Сіті), за рік: база, податок, строки")
-        .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        .visible(diia_city_resident()),
     ));
     // Adds the screen of the module's forms (the profit tax declaration, the statements, …).
-    let screen = regforms::screen(m.id(), "closing", 50);
+    let screen = module_sdk_ledger::xml::screen(m.id(), "closing", 50);
     m.menu(Menu::processor(screen));
     for action in actions() {
         m.menu(Menu::action(action));
     }
+}
+
+/// The journals of the module in «Закриття», each for the organizations whose books it belongs to: a
+/// ФОП keeps no НП(С)БО accounting (Закон № 996-XIV ст. 2), and only a resident of Дія Сіті
+/// withdraws capital (п. 141.10 ПКУ).
+fn documents(m: &mut ModuleBuilder<'_>) {
+    let legal = Visibility::legal_entity;
+
+    journal::<DoubtfulDebtAssessment>(m, 30, legal());
+    journal::<BadDebtWriteoff>(m, 31, legal());
+    journal::<ProvisionReview>(m, 35, legal());
+    journal::<ServiceWipCount>(m, 35, legal());
+    journal::<LoanSchedule>(m, 40, legal());
+
+    // Положення № 879 applies to legal entities (розд. I п. 2).
+    journal::<CashCount>(m, 42, legal());
+    journal::<BankCount>(m, 43, legal());
+    journal::<SettlementCount>(m, 44, legal());
+    journal::<CountProtocol>(m, 45, legal());
+
+    journal::<CapitalWithdrawal>(m, 50, diia_city_resident());
+    journal::<CapitalWithdrawalReturn>(m, 51, diia_city_resident());
+}
+
+/// Places the journal of the documents `T` for the organizations `whom`.
+fn journal<T: Kind>(m: &mut ModuleBuilder<'_>, order: u32, whom: Visibility) {
+    let place = Placement::new("closing", "documents", order).visible(whom);
+    m.menu(Menu::place(ItemRef::of::<T>(), place));
 }
 
 /// The «Створити» actions of the «Закриття» workplace, after the core's «Закриття місяця і року»
@@ -71,8 +106,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// the schedule of long-term liabilities (40, НП(С)БО 11), and the capital withdrawal of a Дія Сіті
 /// resident (50, п. 141.10 ПКУ). Position 30 belongs to «Нарахування дивідендів» of the finance
 /// module. The write-off of a bad debt (НП(С)БО 10) is not one of the five scenario actions and
-/// comes after them (60), so for a legal entity that is not a resident it is the fifth key. A ФОП
-/// keeps no НП(С)БО accounting (Закон № 996-XIV ст. 2), so it sees none of them.
+/// comes after them (60), so for a legal entity that is not a resident it is the fifth key; the
+/// review of the provisions (НП(С)БО 11 п. 17) follows it (70). The protocol of the commission, a
+/// document of once a year, has no action: the index of the section and the reminder of the annual
+/// counts lead to it. A ФОП keeps no НП(С)БО accounting (Закон № 996-XIV ст. 2), so it sees none of them.
 fn actions() -> Vec<Action> {
     vec![
         Action::create::<DoubtfulDebtAssessment>(Section::Closing, 20)
@@ -83,9 +120,12 @@ fn actions() -> Vec<Action> {
             .visible(Visibility::legal_entity()),
         Action::create::<CapitalWithdrawal>(Section::Closing, 50)
             .hint("податок на прибуток на особливих умовах (пп. 14.1.282-1, п. 136.8 ПКУ)")
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+            .visible(diia_city_resident()),
         Action::create::<BadDebtWriteoff>(Section::Closing, 60)
             .hint("за рахунок резерву чи на витрати")
+            .visible(Visibility::legal_entity()),
+        Action::create::<ProvisionReview>(Section::Closing, 70)
+            .hint("гарантійні та інші забезпечення на дату балансу")
             .visible(Visibility::legal_entity()),
     ]
 }
@@ -93,7 +133,7 @@ fn actions() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use crate::ClosingModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module builds, places all its types without the core's default layout, and keeps its
     /// processors and the screen of its forms. The regforms module registers the screen's method
@@ -101,7 +141,7 @@ mod tests {
     #[test]
     fn module_registers_into_an_app_and_places_its_types() {
         let mut t = TestApp::builder()
-            .platform(regforms::RegformsModule)
+            .platform(module_sdk_ledger::xml::RegformsModule)
             .module(crate::ports::income_statement::stub::Statements)
             .module(ClosingModule)
             .build();

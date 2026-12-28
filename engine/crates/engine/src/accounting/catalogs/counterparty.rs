@@ -4,21 +4,24 @@
 
 use crate::meta::Condition;
 use chrono::NaiveDate;
-use kernel::{Address, Bic, Edrpou, EdrpouOrRnokpp, Rnokpp};
+use kernel::{Address, Bic, Edrpou, EdrpouOrRnokpp, Id, Rnokpp};
 use serde_json::json;
 
 use super::checks::{branch_code_errors, data_error};
 use super::country::{CountryCatalog, UKRAINE};
 use crate::accounting::people::person::Person;
 use crate::catalog::{CardChecks, CatalogItem, CatalogType, Phase};
-use crate::error::{FieldError, Result};
+use crate::ctx::{ReadCtx, WriteCtx};
+use crate::document::requisites::PartyRequisites;
+use crate::error::{Error, FieldError, Result};
 use crate::fields::Row;
 use crate::kinds::Counterparty as CounterpartyKindMarker;
+use crate::meta::derived::{DeriveScope, or_gone};
 use crate::meta::{CatalogTypeMeta, FieldCheck, FieldSemantic};
 use crate::notice::{EngineRecordNotice, Notice};
 use crate::posting::PostingReads;
 use crate::typed::{
-    CardDraft, CatalogFields, CatalogInvariants, Code, FieldEnum, FieldSet, Ref, TypedRow,
+    CardDraft, CatalogFields, CatalogInvariants, Code, FieldEnum, FieldSet, Kind, Ref, TypedRow,
 };
 
 /// The kind of a counterparty (`counterparty.kind`).
@@ -60,7 +63,7 @@ impl CounterpartyKind {
             return Ok(None);
         }
         card.data.read(FIELDS.kind).map_err(|e| {
-            crate::error::Error::validation(format!(
+            Error::validation(format!(
                 "Картка контрагента «{}»: {e}. Виправте вид контрагента в картці",
                 card.name
             ))
@@ -238,6 +241,16 @@ pub struct CounterpartyData {
     pub branch_code: Option<String>,
     #[field(label = "IBAN")]
     pub iban: Option<String>,
+    /// The account of a nonresident at a bank of a country without IBAN (the USA, China, Vietnam),
+    /// as the bank writes it: a payment instruction in a currency names the account of the payee
+    /// (Положення НБУ № 216, п. 14 **(unverified)**).
+    #[field(
+        label = "Номер рахунку (без IBAN)",
+        hint = "Рахунок у банку країни, де IBAN не вживають (США, Китай, В'єтнам): номер, як його пише банк. Код банку — у полі «SWIFT (BIC) банку»",
+        semantic(FieldSemantic::Code),
+        visible_when(Condition::field_in(Self::F.kind, &[CounterpartyKind::Nonresident.code()]))
+    )]
+    pub account_number: Option<String>,
     /// The bank of the IBAN, printed as the payee's payment service provider (Інструкція НБУ № 163,
     /// п. 37; Положення НБУ № 216, п. 14 пп. 8: «найменування надавача платіжних послуг
     /// отримувача»). Blank means the bank identified by the МФО of a Ukrainian IBAN.
@@ -292,18 +305,51 @@ crate::typed_catalog!(CounterpartyKindMarker => CounterpartyData);
 /// may change it (the dated status is «Платник ПДВ з»).
 pub const VAT_PAYER_BY_IPN: &str = "counterparty.vatPayer";
 
+/// The details of the card that a document prints (Закон № 996-XIV ст. 9 ч. 2, 7): the
+/// document keeps those of the moment it was drawn up.
+pub(crate) fn register_requisites(app: &mut crate::app::AppBuilder) {
+    let f = CounterpartyData::F;
+    app.party_requisites(PartyRequisites {
+        catalog: <CounterpartyKindMarker as crate::typed::Kind>::CODE,
+        fixed: vec![
+            f.kind.name(),
+            f.full_name.name(),
+            f.name_en.name(),
+            f.edrpou.name(),
+            f.ipn.name(),
+            f.branch_code.name(),
+            f.country.name(),
+        ],
+        dated: vec![
+            f.vat_payer.name(),
+            f.vat_payer_from.name(),
+            f.vat_payer_until.name(),
+            f.tax_system.name(),
+        ],
+        fillable: vec![
+            vec![f.address.name(), f.address_en.name()],
+            vec![f.phone.name()],
+            vec![f.email.name()],
+            vec![
+                f.iban.name(),
+                f.account_number.name(),
+                f.bank_name.name(),
+                f.swift.name(),
+            ],
+        ],
+    });
+}
+
 /// Registers the derived-field rules of the counterparty card.
 pub(super) fn register_rules(app: &mut crate::app::CoreBuilder<'_>) {
     app.derive_rule(
         VAT_PAYER_BY_IPN,
-        crate::meta::derived::or_gone(
-            |_ctx: &crate::ctx::ReadCtx<'_>, scope: &crate::meta::derived::DeriveScope<'_>| {
-                let f = FIELDS;
-                let ipn = scope.value(f.ipn).is_some();
-                let annulled = scope.value(f.vat_payer_until).is_some();
-                Ok(Some(serde_json::Value::Bool(ipn && !annulled)))
-            },
-        ),
+        or_gone(|_ctx: &crate::ctx::ReadCtx<'_>, scope: &DeriveScope<'_>| {
+            let f = FIELDS;
+            let ipn = scope.value(f.ipn).is_some();
+            let annulled = scope.value(f.vat_payer_until).is_some();
+            Ok(Some(serde_json::Value::Bool(ipn && !annulled)))
+        }),
     );
 }
 
@@ -328,6 +374,19 @@ impl CounterpartyData {
     }
 }
 
+/// What is wrong with «Номер рахунку (без IBAN)» of a card: it is of a nonresident only, beside no
+/// IBAN, and is a number that no country of IBAN gives (`requisites::account_number_problem`).
+fn account_number_problem(d: &CounterpartyDataDraft) -> Option<String> {
+    let number = d.account_number.as_deref()?;
+    if d.kind != Some(CounterpartyKind::Nonresident) {
+        return Some("Рахунок без IBAN буває лише в нерезидента: вкажіть «IBAN»".into());
+    }
+    if d.iban.is_some() {
+        return Some("Вкажіть одне: «IBAN» або «Номер рахунку (без IBAN)»".into());
+    }
+    kernel::requisites::account_number_problem(number)
+}
+
 /// The catalog type `counterparty`.
 pub(super) struct CounterpartyCatalog;
 
@@ -342,6 +401,7 @@ impl CatalogType for CounterpartyCatalog {
                 f.edrpou.name(),
                 f.ipn.name(),
                 f.iban.name(),
+                f.account_number.name(),
             ])
             .hierarchical()
             .data_of::<CounterpartyData>()
@@ -374,6 +434,7 @@ impl CatalogType for CounterpartyCatalog {
                 &[
                     f.currency.name(),
                     f.iban.name(),
+                    f.account_number.name(),
                     f.bank_name.name(),
                     f.swift.name(),
                 ],
@@ -440,6 +501,12 @@ impl CatalogType for CounterpartyCatalog {
             item.data.write(f.edrpou, code);
         }
         Ok(())
+    }
+
+    /// The code of a nonresident is given by its country, so the format and the check digit of a
+    /// ЄДРПОУ or a РНОКПП do not concern it.
+    fn skips_field_check(&self, item: &CatalogItem, field: &str) -> bool {
+        field == FIELDS.edrpou.name() && matches!(nonresident_card(&item.data), Ok(true))
     }
 
     /// Warns about a nonresident without a country of registration (the form 9-ЗЕЗ and the customs
@@ -515,15 +582,8 @@ impl CatalogInvariants for CounterpartyKindMarker {
             if let Some(message) = problem {
                 errors.push(data_error(f.edrpou, message));
             } else {
-                // The core reads its own table, read-only (`own_tables().core()`).
-                let dup: Option<String> = rusqlite::OptionalExtension::optional(
-                    ctx.own_tables()
-                        .core()
-                        // Looks up by the key of form A, with the same text as its index.
-                        .prepare_cached(EDRPOU_DUPLICATE)?
-                        .query_row(rusqlite::params![item.id, code], |r| r.get::<_, String>(0)),
-                )?;
-                if let Some(name) = dup {
+                let other = holder_of_code(ctx, code)?.filter(|(id, _)| *id != item.id);
+                if let Some((_, name)) = other {
                     errors.push(data_error(
                         f.edrpou,
                         format!("Контрагент з кодом {code} уже існує: «{name}»"),
@@ -532,6 +592,9 @@ impl CatalogInvariants for CounterpartyKindMarker {
             }
         }
         // `iban`: the platform's single IBAN policy applies (the field has the IBAN semantic)
+        if let Some(message) = account_number_problem(d) {
+            errors.push(data_error(f.account_number, message));
+        }
         // saturate: a blank «Платник ПДВ» on the card means not a payer
         if (d.vat_payer.unwrap_or(false) || d.vat_payer_until.is_some()) && d.ipn.is_none() {
             errors.push(data_error(f.ipn, "Для платника ПДВ потрібно вказати ІПН"));
@@ -681,15 +744,77 @@ fn vat_status_errors(data: &Row, errors: &mut Vec<FieldError>) {
     }
 }
 
-/// Finds another counterparty with the same code: the query of the key
-/// [`crate::platform::storage::tables::COUNTERPARTY_EDRPOU`], served by its index.
-const EDRPOU_DUPLICATE: &str = crate::__const_concat!(
-    "SELECT name FROM pri_core_catalog_items WHERE id <> ?1 AND ",
-    crate::platform::storage::tables::COUNTERPARTY_EDRPOU.condition,
-    " AND ",
-    crate::platform::storage::tables::COUNTERPARTY_EDRPOU.expr,
-    " = ?2"
-);
+/// The counterparty with the ЄДРПОУ / РНОКПП `code`, if any: the one whose card refuses a second card
+/// with this code (groups and cards marked for deletion do not).
+pub fn counterparty_with_code(ctx: &ReadCtx<'_>, code: &str) -> Result<Option<CatalogItem>> {
+    match holder_of_code(ctx, code.trim())? {
+        Some((id, _)) => ctx.catalog_item(&id).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The card that holds the ЄДРПОУ / РНОКПП `code` and its name: the only query by the key
+/// [`COUNTERPARTY_EDRPOU`](crate::platform::storage::tables::COUNTERPARTY_EDRPOU), served by its
+/// index. The key is unique, so there is at most one, and a blank code is of nobody.
+fn holder_of_code(ctx: &dyn PostingReads, code: &str) -> Result<Option<(Id, String)>> {
+    const HOLDER: &str = crate::__const_concat!(
+        "SELECT id, name FROM pri_core_catalog_items WHERE ",
+        crate::platform::storage::tables::COUNTERPARTY_EDRPOU.condition,
+        " AND ",
+        crate::platform::storage::tables::COUNTERPARTY_EDRPOU.expr,
+        " = ?1"
+    );
+    if code.is_empty() {
+        return Ok(None);
+    }
+
+    // The core reads its own table, read-only (`own_tables().core()`).
+    let holder = ctx
+        .own_tables()
+        .core()
+        .prepare_cached(HOLDER)?
+        .query_row([code], |r| Ok((r.get(0)?, r.get(1)?)));
+    Ok(rusqlite::OptionalExtension::optional(holder)?)
+}
+
+/// What an import gets for a party that a foreign file names ([`counterparty_of_file`]).
+pub enum PartyOfFile {
+    /// The catalog has the card with the code of the party.
+    Found(Box<CatalogItem>),
+    /// The card made from the data of the file.
+    Created(Box<CatalogItem>),
+    /// The checks of the card refuse the data of the file. The writes of the card are rolled back
+    /// and the import goes on: the error is of this file or line.
+    Refused(Error),
+}
+
+/// The counterparty of a party named in a foreign file (a bank statement, a tax invoice): the card
+/// with its ЄДРПОУ / РНОКПП, or a new card `name` with `data`. A code belongs to one card, so an
+/// import that creates a card without looking for the code is refused. The card found is not
+/// changed.
+///
+/// An error of the call is a failure of the program or of the database only.
+pub fn counterparty_of_file(ctx: &mut WriteCtx<'_>, name: &str, data: Row) -> Result<PartyOfFile> {
+    if let Some(code) = data.read(FIELDS.edrpou)?
+        && let Some(card) = counterparty_with_code(&ctx.read(), &code)?
+    {
+        return Ok(PartyOfFile::Found(Box::new(card)));
+    }
+
+    let created = ctx.try_savepoint(|tx| {
+        tx.create_catalog_item(
+            CounterpartyKindMarker::CODE,
+            "",
+            name,
+            serde_json::Value::Object(data),
+        )
+    })?;
+    match created {
+        Ok(card) => Ok(PartyOfFile::Created(Box::new(card))),
+        Err(e) if e.is_refusal() => Ok(PartyOfFile::Refused(e)),
+        Err(e) => Err(e),
+    }
+}
 
 #[cfg(test)]
 mod tests {

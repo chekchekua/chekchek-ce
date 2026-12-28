@@ -1,18 +1,18 @@
 //! «Правонаступництво» as a structure: the header [`SuccessionHeader`], the table of the
 //! settlements that pass ([`SuccessionTables`]) and the totals [`SuccessionTotals`].
 
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE, Side};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE, Side};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Правонаступництво».
     pub Succession = "trade.succession"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     Succession => header = SuccessionHeader, tables = SuccessionTables, totals = SuccessionTotals
 );
 

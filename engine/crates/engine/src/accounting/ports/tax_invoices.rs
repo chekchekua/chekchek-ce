@@ -30,9 +30,9 @@ pub struct IssuedTaxInvoice {
     pub number: String,
     /// The recipient (the counterparty of the header).
     pub counterparty: Option<Id>,
-    /// The state in ЄРПН (`REGISTERED`, `NOT_SUBMITTED` …), when the invoice is among the issued
-    /// documents of its month.
-    pub erpn_status: Option<String>,
+    /// The name of the state in ЄРПН («Зареєстровано», «Не подано на реєстрацію» …), when the
+    /// invoice is among the issued documents of its month. A consumer only shows it.
+    pub erpn_state: Option<&'static str>,
 }
 
 /// The tax invoices of an organization.

@@ -1,8 +1,8 @@
 // Actions that a module puts beside a place in a form: beside a save error (on
-// a document form and a catalog item card) and beside «Провести» on a document
-// form. The client declares the two places and describes what is there as data;
-// it knows nothing about the module that acts there. A place with nothing added
-// draws nothing and takes no space.
+// a document form and a catalog item card), beside «Провести» on a document
+// form, and in a report builder. The client declares the places and describes
+// what is there as data; it knows nothing about the module that acts there. A
+// place with nothing added draws nothing and takes no space.
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -173,6 +173,29 @@ final class PostPlace {
   };
 }
 
+/// What a report builder shows: the report being set up. It is a copy made for
+/// the module: the builder changes, but the copy does not.
+@immutable
+final class ReportBuildPlace {
+  const ReportBuildPlace({this.source, this.variant, this.phrase});
+
+  /// The code of the data source; `null` while none is chosen.
+  final String? source;
+
+  /// The id of the saved variant on screen; `null` for a new one.
+  final String? variant;
+
+  /// The example the user pressed ([PlaceAction.examples]); `null` if the
+  /// action itself was pressed.
+  final String? phrase;
+
+  JsonMap toJson() => {
+    'source': ?source,
+    'variant': ?variant,
+    'phrase': ?phrase,
+  };
+}
+
 /// What a place action receives when it runs: the [context] and [ref] of the
 /// form (to open a module panel with `ShellDockArea.open` or to read the
 /// module's providers) and the [place], a copy of what is there at the moment
@@ -189,11 +212,13 @@ final class PlaceActionContext<C extends Object> {
   final C place;
 }
 
-/// An action that a module puts beside a place ([refusalPlace], [postPlace]).
+/// An action that a module puts beside a place ([refusalPlace], [postPlace],
+/// [reportBuildPlace]).
 ///
 /// The place draws it: beside the error, a button with [label]; beside
 /// «Провести», an icon with [label] as its tooltip (an entry of «⋮» on a
-/// phone). The first action shown at the place gets the key of the place
+/// phone); in a report builder, the first button of the toolbar and, while the
+/// report is empty, a button with its [examples]. The first action shown at the place gets the key of the place
 /// ([PlaceKeys]); the module does not set its own.
 ///
 /// A failing module does not break the form: an exception in [shown] hides the
@@ -208,10 +233,11 @@ final class PlaceAction<C extends Object> {
     required this.run,
     this.shown,
     this.mark,
+    this.examples = const [],
   });
 
   /// Unique among the actions of the place: `[a-z][a-z0-9_]*`. The button is
-  /// keyed `place-<place>-<id>` (`refusal`, `post`), its semantics
+  /// keyed `place-<place>-<id>` (`refusal`, `post`, `build`), its semantics
   /// `action:place-<place>-<id>`.
   final String id;
 
@@ -224,6 +250,11 @@ final class PlaceAction<C extends Object> {
   /// The button face that the module provides (like the button of its panel on
   /// the top bar); if `null`, [icon] is used.
   final ShellMark? mark;
+
+  /// Phrases to start the action with, for a place that shows them (the empty
+  /// report of a builder): pressing one runs the action with that phrase
+  /// ([ReportBuildPlace.phrase]). Other places ignore them.
+  final List<String> examples;
 
   /// Whether the action is offered for [place]; if `null`, always. It is called
   /// while the form is built, so it must be quick and make no server calls.
@@ -241,6 +272,10 @@ const refusalPlace = Slot<PlaceAction<RefusalPlace>>('forms.refusal');
 
 /// Beside «Провести» on the form of a document whose type is posted.
 const postPlace = Slot<PlaceAction<PostPlace>>('documents.post');
+
+/// In a report builder: beside «Зберегти» and «Сформувати», and in the empty
+/// state of a new report.
+const reportBuildPlace = Slot<PlaceAction<ReportBuildPlace>>('reports.build');
 
 /// The keyboard shortcuts of the places: each runs the first action now shown
 /// at its place; with none there, nothing happens.
@@ -260,6 +295,10 @@ abstract final class PlaceKeys {
   /// layout on Windows and on many Linux desktops (on X11 with
   /// `grp:alt_shift_toggle` the program does not even see the Shift).
   static const post = SingleActivator(LogicalKeyboardKey.enter, alt: true);
+
+  /// Alt+Enter in a report builder. A builder has no «Провести», so the two
+  /// places are never on one screen and share the key.
+  static const reportBuild = post;
 }
 
 /// The modules' additions to the places, checked at startup (`startOverrides`,
@@ -284,5 +323,8 @@ abstract final class PlaceContributions {
 
     ids(refusalPlace.name, [for (final a in modules.of(refusalPlace)) a.id]);
     ids(postPlace.name, [for (final a in modules.of(postPlace)) a.id]);
+    ids(reportBuildPlace.name, [
+      for (final a in modules.of(reportBuildPlace)) a.id,
+    ]);
   }
 }

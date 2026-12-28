@@ -19,6 +19,7 @@ use super::plan::{
     Agg, Cond, DOC_COLS, Expr, INFO_COLS, JsonPath, Op, Param, Pick, QueryPlan, Relation, Table,
 };
 use crate::platform::analytics::AnalyticTypeCode;
+use crate::platform::analytics::dim_set::cost_object_in_set;
 use crate::platform::ledger::folds::Folds;
 
 /// The analytics of a plan as resolved by the core ([`super::ReadCtx::query`]): for every type the
@@ -97,7 +98,7 @@ fn table_sql(t: Table) -> &'static str {
 /// The columns of a side row (aliases of the [`Relation::Sides`] subquery) and their sources in the
 /// debit and credit branches: first the columns of the model ([`super::plan::SIDE_NAMES`]), then
 /// the keys of the sets of dimensions of this side and of the other one, which only
-/// [`Expr::Analytic`] reads (a set is not a column of the model).
+/// [`Expr::Analytic`] and [`Expr::CostObject`] read (a set is not a column of the model).
 const SIDE_COLS: [(&str, &str, &str); 29] = [
     ("id", "id", "id"),
     ("org_id", "org_id", "org_id"),
@@ -130,21 +131,18 @@ const SIDE_COLS: [(&str, &str, &str); 29] = [
     ("cdims", "cr_dims", "dr_dims"),
 ];
 
-/// The value of the key `path` in the JSON column `col`: `json_extract(col, ?)`. A composite value
+/// The value of the key `path` in the JSON column `of` ([`sql::plan_value`]). A composite value
 /// (`presentation`: an address, a person's name, `typed::composite`) is read by its single line,
 /// `<path>.presentation`, and an old string of such a field as is.
 fn json_value(of: &Sql, path: &JsonPath, presentation: bool, p: &mut SqlParams) -> Sql {
-    let ph = p.push(path.to_string());
-    let col = of.sql_text();
-    if presentation {
-        let line = p.push(
-            path.child(crate::typed::composite::PRESENTATION)
-                .to_string(),
-        );
-        crate::sql!("COALESCE(json_extract({col}, {line}), json_extract({col}, {ph}))")
-    } else {
-        crate::sql!("json_extract({col}, {ph})")
+    let value = sql::plan_value(of, path.to_string(), p);
+    if !presentation {
+        return value;
     }
+
+    let line = path.child(crate::typed::composite::PRESENTATION);
+    let line = sql::plan_value(of, line.to_string(), p);
+    crate::sql!("COALESCE({}, {})", line.sql_text(), value.sql_text())
 }
 
 /// `CASE WHEN <acc> IN (…) THEN <s1> WHEN … END`: the subconto at the positions given by `lists`.
@@ -209,8 +207,8 @@ fn analytic(
         // the rule's kind, the type): d1 is the slot value, d2 the type code.
         use crate::platform::ledger::info::LatestValue;
         let value = |p: &mut SqlParams| {
-            let path = p.push(format!("$.{DERIVED_VALUE}"));
-            crate::sql!("json_extract({}, {path})", LatestValue::VALUE)
+            let path = format!("$.{DERIVED_VALUE}");
+            sql::plan_value(&Sql::lit(LatestValue::VALUE), path, p)
         };
         let latest = LatestValue::new(p, DERIVED_REGISTER, value, cx.an.at);
         let org = map("org_id", prefix);
@@ -241,6 +239,24 @@ fn analytic(
     crate::sql!("COALESCE({})", Sql::join(parts, ", ").sql_text())
 }
 
+/// [`Expr::CostObject`]: the cost object of the side, otherwise the one in its set of dimensions.
+fn cost_object(
+    side: super::plan::SideSel,
+    prefix: &'static str,
+    map: ColMap<'_>,
+    cx: &Cx<'_>,
+    p: &mut SqlParams,
+) -> Sql {
+    // `QueryPlan::check` has verified that the side belongs to the relation
+    let Some(sc) = side.cols(cx.rel) else {
+        return Sql::lit("NULL");
+    };
+    let carrier = map(sql::col(sc.carrier), prefix);
+    let dims = map(sql::col(sc.dims), prefix);
+    let in_set = cost_object_in_set(&dims, p);
+    crate::sql!("COALESCE({}, {})", carrier.sql_text(), in_set.sql_text())
+}
+
 fn render_expr(
     e: &Expr,
     prefix: &'static str,
@@ -251,6 +267,7 @@ fn render_expr(
     match e {
         Expr::Col(c) => map(sql::col(c), prefix),
         Expr::Analytic { side, code } => analytic(*side, code, prefix, map, cx, p),
+        Expr::CostObject(side) => cost_object(*side, prefix, map, cx, p),
         Expr::Json {
             col,
             path,
@@ -545,10 +562,11 @@ fn render_from(from: &Relation, cx: &Cx<'_>, p: &mut SqlParams) -> Sql {
             let cols = select_cols(&DOC_COLS, "d");
             let (lines, join) = match table {
                 Some(t) => {
-                    let ph = p.push(JsonPath::new(["tables", t.as_str()]).to_string());
+                    let path = JsonPath::new(["tables", t.as_str()]).to_string();
+                    let lines = sql::plan_lines(&Sql::lit("d.body"), path, p);
                     (
                         Sql::lit(", l.key + 1 AS line_no, l.value AS line"),
-                        crate::sql!(", json_each(d.body, {ph}) l"),
+                        crate::sql!(", {} l", lines.sql_text()),
                     )
                 }
                 None => (Sql::lit(""), Sql::lit("")),
@@ -853,6 +871,33 @@ mod tests {
             sql.starts_with("SELECT COALESCE(NULL, (SELECT o.id"),
             "{sql}"
         );
+    }
+
+    #[test]
+    fn the_cost_object_of_any_account_is_the_object_or_a_dimension_that_may_be_one() {
+        use super::super::plan::SideSel;
+        let plan = QueryPlan {
+            keys: vec![Expr::CostObject(SideSel::Own)],
+            aggs: vec![Agg::Sum("dr")],
+            ..QueryPlan::new(Relation::Sides { branch: vec![] })
+        };
+        assert!(plan.check().is_ok());
+        let (sql, p) = render(&plan, &Analytics::default(), None);
+        assert!(
+            sql.starts_with(
+                "SELECT COALESCE(t.co, (SELECT i.value FROM led_core_dim_set_items i \
+                 WHERE i.set_key = t.dims AND i.type IN (SELECT y.code FROM pri_core_catalog_items y \
+                 WHERE y.type = ?1 AND json_extract(y.data, ?2) = 1) ORDER BY i.type LIMIT 1))"
+            ),
+            "{sql}"
+        );
+        assert_eq!(p.values.len(), 2);
+        // A relation without this side has no cost object of it.
+        let entries = QueryPlan {
+            from: Relation::Entries,
+            ..plan
+        };
+        assert!(entries.check().is_err());
     }
 
     #[test]

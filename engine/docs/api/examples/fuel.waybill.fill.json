@@ -72,7 +72,7 @@
             "expense$": "92, Паливно-мастильні матеріали",
             "fuelItem$": "Бензин А-95",
             "tank$": "Бак АА 0001 ВВ",
-            "overNormReason$": "Не обґрунтовано — інші витрати, ПЗ з ПДВ",
+            "overNormReason$": "Не обґрунтовано — інші витрати",
             "driver$role": "DRIVER",
             "driver$role$": "Водій",
             "culpablePerson$role": "CULPABLE_PERSON",

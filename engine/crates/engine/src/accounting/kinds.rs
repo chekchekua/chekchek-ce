@@ -49,9 +49,9 @@ crate::catalog_kind!(
     pub CashDesk = crate::accounting::cash::CASH_DESK
 );
 
-// «Валюта», «Номенклатура», «Склад», «Підрозділ»: their markers are declared next to the catalogs,
+// «Філія контрагента», «Валюта», «Номенклатура», «Склад», «Підрозділ»: their markers are declared next to the catalogs,
 // one marker per code (`App::build`).
-pub use crate::accounting::catalogs::{Currency, Division, Item, Warehouse};
+pub use crate::accounting::catalogs::{CounterpartyBranch, Currency, Division, Item, Warehouse};
 
 crate::cap_kind!(
     /// A document that is an invoice for payment to a customer (`Cap::InvoiceForPayment`).
@@ -62,5 +62,15 @@ crate::cap_kind!(
     /// [`PaidDealView`](crate::cash::PaidDealView): the deal party, plus the contract and the bank
     /// account in its details, which another type with this capability may lack.
     pub InvoiceForPaymentPaid = Cap::InvoiceForPayment, view = crate::cash::PaidDealView,
+    optional = [bank_account]
+);
+crate::cap_kind!(
+    /// A document that is an invoice for payment from a supplier (`Cap::SupplierInvoiceForPayment`).
+    pub SupplierInvoiceForPayment = Cap::SupplierInvoiceForPayment
+);
+crate::cap_kind!(
+    /// A supplier's invoice that our payment is entered «на підставі», read through
+    /// [`PaidDealView`](crate::cash::PaidDealView): the deal party and the contract.
+    pub SupplierInvoicePaid = Cap::SupplierInvoiceForPayment, view = crate::cash::PaidDealView,
     optional = [bank_account]
 );

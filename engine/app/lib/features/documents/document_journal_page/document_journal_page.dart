@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import '../../../core/menu.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/format/period.dart';
 import '../../../core/models/models.dart';
@@ -27,16 +28,16 @@ import '../../../core/ui/outcome_tone.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../core/ui/typed_ahead.dart';
 import '../../../core/ui_prefs.dart';
-import '../../../shell/routes.dart';
-import '../../print/print_actions.dart';
-import '../../print/print_button.dart';
-import '../../sections/sections_provider.dart';
+import '../../../core/routes.dart';
+import '../../../core/print/print_actions.dart';
+import '../../../core/print/print_button.dart';
 import '../../users/others_changes.dart';
 import '../document_form_page/document_form_page.dart' show newDraftDate;
 import '../document_slots.dart';
-import '../document_status.dart';
+import '../../../core/ui/document_status.dart';
 import '../period_note.dart' show periodGenitive;
 import 'create_type_dialog/create_type_dialog.dart';
+import 'journal_empty/journal_empty.dart';
 import 'journal_filters.dart';
 import 'journal_rows.dart';
 import 'repost_dialog/repost_dialog.dart';
@@ -405,6 +406,21 @@ class _DocumentJournalPageState extends ConsumerState<DocumentJournalPage>
       _outside = null;
     });
     _saveFilter();
+    unawaited(_reload());
+  }
+
+  /// «Показати їх» of the empty journal: the dates take in the documents they
+  /// left out. A one-off filter like that of the address: it is not saved.
+  void _widen(String from, String to) {
+    setState(() {
+      _mode = JournalDateMode.custom;
+      _from = from;
+      _to = to;
+      _routeDates = true;
+      _outside = null;
+    });
+    // The button goes with the empty state: the keyboard goes to the rows.
+    _tableFocus.requestFocus();
     unawaited(_reload());
   }
 
@@ -882,9 +898,7 @@ class _DocumentJournalPageState extends ConsumerState<DocumentJournalPage>
         onActivate: (_, _) => unawaited(_host.currentState?.run('open')),
         onSelectionChanged: (i, _) => setState(() => _selectedIndex = i),
         onContextMenu: _rowMenu,
-        emptyText:
-            'Документів за відбором '
-            '${Fmt.date(_from)}–${Fmt.date(_to)} немає',
+        emptyChild: JournalEmpty(query: _query, onWiden: _widen),
         rowTextStyle: (context, d) =>
             d.deletionMark ? GridStyle.of(context).deletedRowText : null,
         footer: data.hasMore

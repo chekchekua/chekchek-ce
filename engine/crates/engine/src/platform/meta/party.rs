@@ -389,26 +389,8 @@ pub struct PartyRoles(pub IndexMap<&'static str, PartyRole>);
 /// operations of `roleByOperation` are values of the operation field they are read from.
 pub(crate) fn resolve(app: &mut crate::AppBuilder, errors: &mut Vec<String>) {
     let mut roles: IndexMap<&'static str, PartyRole> = IndexMap::new();
-    let mut add = |r: PartyRole, place: &str, errors: &mut Vec<String>| {
-        if !crate::codes::is_value_code(r.code) {
-            errors.push(format!(
-                "{place}: the code of the party role `{}` is not UPPER_SNAKE_CASE",
-                r.code
-            ));
-        }
-        match roles.get(r.code) {
-            Some(known) if *known != r => errors.push(format!(
-                "{place}: the party role `{}` is declared twice, as «{}» and as «{}»: one code — one role",
-                r.code, known.label, r.label
-            )),
-            Some(_) => {}
-            None => {
-                roles.insert(r.code, r);
-            }
-        }
-    };
     for r in PartyRole::ENGINE {
-        add(*r, "engine", errors);
+        add_role(&mut roles, *r, "engine", errors);
     }
     for (code, e) in &app.documents {
         let header = &e.meta.fields;
@@ -440,7 +422,7 @@ pub(crate) fn resolve(app: &mut crate::AppBuilder, errors: &mut Vec<String>) {
                     deal.push(&f.name);
                 }
                 for r in &p.roles {
-                    add(*r, &place, errors);
+                    add_role(&mut roles, *r, &place, errors);
                 }
                 for code in [&p.role]
                     .into_iter()
@@ -454,49 +436,7 @@ pub(crate) fn resolve(app: &mut crate::AppBuilder, errors: &mut Vec<String>) {
                     }
                 }
                 if let Some(by_op) = &p.role_by_operation {
-                    // saturate: a party declaration without its own operation field reads
-                    // «operation»
-                    let op_field = p.operation_field.as_deref().unwrap_or("operation");
-                    // A role taken from a field in the party's row: the field is in the same form;
-                    // from a field of the document a header reference names: in that document's
-                    // header.
-                    let referenced = p.via.as_deref().map(|via| {
-                        let fields = header
-                            .iter()
-                            .find(|h| h.name == via && h.kind == FieldKind::Ref)
-                            .and_then(|h| h.ref_type.as_deref())
-                            .and_then(|t| app.documents.get(t))
-                            .map(|d| d.meta.fields.as_slice());
-                        (via, fields)
-                    });
-                    let (owner, which) = match referenced {
-                        Some((via, None)) => {
-                            errors.push(format!(
-                                "{place}: the role follows a field of the document `{via}` refers to, which is not a reference of the header to a document type"
-                            ));
-                            continue;
-                        }
-                        Some((_, Some(fields))) => (fields, "the referenced document"),
-                        None if p.role_in_row => (fields, "its form"),
-                        None => (header.as_slice(), "the header"),
-                    };
-                    match owner.iter().find(|h| h.name == op_field) {
-                        None => errors.push(format!(
-                            "{place}: the role follows the field `{op_field}`, which {which} does not have"
-                        )),
-                        Some(op) => {
-                            // saturate: an operation field without values allows none
-                            let values = op.enum_values.as_deref().unwrap_or_default();
-                            // The blank value of the field ([`PartyMeta::by_value`]).
-                            for c in by_op.keys().filter(|c| c.as_str() != BLANK_VALUE) {
-                                if !values.is_empty() && !values.iter().any(|v| &v.value == c) {
-                                    errors.push(format!(
-                                        "{place}: the role of the operation `{c}`, which is not a value of `{op_field}`"
-                                    ));
-                                }
-                            }
-                        }
-                    }
+                    operation_errors(app, &place, header, fields, p, by_op, errors);
                 }
             }
             if deal.len() > 1 {
@@ -507,6 +447,87 @@ pub(crate) fn resolve(app: &mut crate::AppBuilder, errors: &mut Vec<String>) {
         }
     }
     app.slot_mut::<PartyRoles>().0 = roles;
+}
+
+/// Adds the role; one code is one role.
+fn add_role(
+    roles: &mut IndexMap<&'static str, PartyRole>,
+    r: PartyRole,
+    place: &str,
+    errors: &mut Vec<String>,
+) {
+    if !crate::codes::is_value_code(r.code) {
+        errors.push(format!(
+            "{place}: the code of the party role `{}` is not UPPER_SNAKE_CASE",
+            r.code
+        ));
+    }
+    match roles.get(r.code) {
+        Some(known) if *known != r => errors.push(format!(
+            "{place}: the party role `{}` is declared twice, as «{}» and as «{}»: one code — one role",
+            r.code, known.label, r.label
+        )),
+        Some(_) => {}
+        None => {
+            roles.insert(r.code, r);
+        }
+    }
+}
+
+/// The operations of `roleByOperation` are values of the operation field, which is in the form of
+/// the party (`fields`), in the header, or in the document that a reference of the header names.
+fn operation_errors(
+    app: &crate::AppBuilder,
+    place: &str,
+    header: &[FieldMeta],
+    fields: &[FieldMeta],
+    p: &PartyMeta,
+    by_op: &IndexMap<String, String>,
+    errors: &mut Vec<String>,
+) {
+    // saturate: a party declaration without its own operation field reads
+    // «operation»
+    let op_field = p.operation_field.as_deref().unwrap_or("operation");
+    // A role taken from a field in the party's row: the field is in the same form;
+    // from a field of the document a header reference names: in that document's
+    // header.
+    let referenced = p.via.as_deref().map(|via| {
+        let fields = header
+            .iter()
+            .find(|h| h.name == via && h.kind == FieldKind::Ref)
+            .and_then(|h| h.ref_type.as_deref())
+            .and_then(|t| app.documents.get(t))
+            .map(|d| d.meta.fields.as_slice());
+        (via, fields)
+    });
+    let (owner, which) = match referenced {
+        Some((via, None)) => {
+            errors.push(format!(
+                "{place}: the role follows a field of the document `{via}` refers to, which is not a reference of the header to a document type"
+            ));
+            return;
+        }
+        Some((_, Some(fields))) => (fields, "the referenced document"),
+        None if p.role_in_row => (fields, "its form"),
+        None => (header, "the header"),
+    };
+    match owner.iter().find(|h| h.name == op_field) {
+        None => errors.push(format!(
+            "{place}: the role follows the field `{op_field}`, which {which} does not have"
+        )),
+        Some(op) => {
+            // saturate: an operation field without values allows none
+            let values = op.enum_values.as_deref().unwrap_or_default();
+            // The blank value of the field ([`PartyMeta::by_value`]).
+            for c in by_op.keys().filter(|c| c.as_str() != BLANK_VALUE) {
+                if !values.is_empty() && !values.iter().any(|v| &v.value == c) {
+                    errors.push(format!(
+                        "{place}: the role of the operation `{c}`, which is not a value of `{op_field}`"
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl crate::App {

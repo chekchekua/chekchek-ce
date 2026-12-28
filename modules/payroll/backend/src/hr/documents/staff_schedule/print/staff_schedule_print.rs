@@ -12,13 +12,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::people::position::PositionData;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::people::position::{Position, PositionData};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
@@ -37,8 +42,8 @@ const TEMPLATE: &str = include_str!("../../../../../templates/staff_schedule.typ
 /// A position of a staffing table as printed.
 #[derive(Debug, Clone, PartialEq)]
 struct Unit {
-    division: Id,
-    position: Id,
+    division: Ref<Division>,
+    position: Ref<Position>,
     units: StaffUnits,
     salary: Amount,
     /// Allowances per unit, hryvnias.
@@ -54,25 +59,14 @@ fn units_of(doc: &Document) -> Result<Vec<Unit>> {
         let (Some(division), Some(position)) = (r.read(f.division)?, r.read(f.position)?) else {
             continue;
         };
-        let (division, position) = (division.id(), position.id());
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let units = r.read(f.units)?.unwrap_or_default();
+        let units = r.read_or_default(f.units)?;
         let row = StaffRow {
             division,
             position,
             units: StaffUnits::new(units.value()),
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            salary: r.read(f.salary)?.unwrap_or_default(),
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            allowance: r.read(f.allowance)?.unwrap_or_default(),
-            allowance_percent: r
-                .read(f.allowance_percent)?
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                // checked when posted)
-                .unwrap_or_default(),
+            salary: r.read_or_default(f.salary)?,
+            allowance: r.read_or_default(f.allowance)?,
+            allowance_percent: r.read_or_default(f.allowance_percent)?,
         };
         out.push(Unit {
             division,
@@ -84,9 +78,7 @@ fn units_of(doc: &Document) -> Result<Vec<Unit>> {
                     + row.salary.decimal() * row.allowance_percent.value() / dec!(100),
             ),
             fund: row.monthly_fund(),
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            note: r.read(f.note)?.unwrap_or_default(),
+            note: r.read_or_default(f.note)?,
         });
     }
     Ok(out)
@@ -131,11 +123,7 @@ impl Names<'_, '_> {
         let n = match self.ctx.catalog_item_opt(&id)? {
             Some(i) => (
                 i.name.clone(),
-                i.data
-                    .read(PositionData::F.classifier_code)?
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    .unwrap_or_default(),
+                i.data.read_or_default(PositionData::F.classifier_code)?,
             ),
             None => (String::new(), String::new()),
         };
@@ -159,8 +147,11 @@ fn full_table(names: &mut Names<'_, '_>, units: &[Unit]) -> Result<(Table, Staff
     .numbers();
     let mut by_division: BTreeMap<(String, Id), Vec<&Unit>> = BTreeMap::new();
     for u in units {
-        let name = names.get(u.division)?.0;
-        by_division.entry((name, u.division)).or_default().push(u);
+        let name = names.get(u.division.id())?.0;
+        by_division
+            .entry((name, u.division.id()))
+            .or_default()
+            .push(u);
     }
     let (mut total_units, mut total_fund) = (StaffUnits::ZERO, Amount::ZERO);
     let mut n = 0;
@@ -169,7 +160,7 @@ fn full_table(names: &mut Names<'_, '_>, units: &[Unit]) -> Result<(Table, Staff
         let (mut du, mut df) = (StaffUnits::ZERO, Amount::ZERO);
         for u in list {
             n += 1;
-            let (position, code) = names.get(u.position)?;
+            let (position, code) = names.get(u.position.id())?;
             du += u.units;
             df += u.fund;
             t.level_row(
@@ -216,12 +207,9 @@ fn full_table(names: &mut Names<'_, '_>, units: &[Unit]) -> Result<(Table, Staff
     Ok((t, total_units, total_fund))
 }
 
-fn change_table(
-    names: &mut Names<'_, '_>,
-    before: &[Unit],
-    after: &[Unit],
-) -> Result<(Table, usize)> {
-    let mut t = Table::new(vec![
+/// The columns of the changes: every value «було» and «стало».
+fn change_columns() -> Table {
+    Table::new(vec![
         Col::fixed("№ з/п", 9, Align::Center),
         Col::text("Структурний підрозділ, посада", 4),
         Col::fixed("Код за КП", 15, Align::Center),
@@ -250,11 +238,20 @@ fn change_table(
         None,
     ])
     .size(75)
-    .numbers();
+    .numbers()
+}
+
+/// The positions that differ between two staffing tables, with their number.
+fn change_table(
+    names: &mut Names<'_, '_>,
+    before: &[Unit],
+    after: &[Unit],
+) -> Result<(Table, usize)> {
+    let mut t = change_columns();
     let key = |u: &Unit| (u.division, u.position);
-    let old: BTreeMap<(Id, Id), &Unit> = before.iter().map(|u| (key(u), u)).collect();
-    let new: BTreeMap<(Id, Id), &Unit> = after.iter().map(|u| (key(u), u)).collect();
-    let keys: BTreeSet<(Id, Id)> = old.keys().chain(new.keys()).copied().collect();
+    let old: BTreeMap<_, &Unit> = before.iter().map(|u| (key(u), u)).collect();
+    let new: BTreeMap<_, &Unit> = after.iter().map(|u| (key(u), u)).collect();
+    let keys: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
     let mut lines: Vec<(String, String, Vec<String>)> = Vec::new();
     let (mut fund_was, mut fund_now) = (Amount::ZERO, Amount::ZERO);
     for k in keys {
@@ -264,22 +261,20 @@ fn change_table(
         if same {
             continue;
         }
-        let (division, _) = names.get(k.0)?;
-        let (position, code) = names.get(k.1)?;
+        let (division, _) = names.get(k.0.id())?;
+        let (position, code) = names.get(k.1.id())?;
         let change = match (a, b) {
             (None, _) => "введено посаду",
             (_, None) => "виключено посаду",
             _ => "змінено",
         };
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let cell = |u: Option<&&Unit>, f: fn(&Unit) -> String| u.map(|u| f(u)).unwrap_or_default();
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        fund_was += a.map(|u| u.fund).unwrap_or_default();
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        fund_now += b.map(|u| u.fund).unwrap_or_default();
+        let cell = |u: Option<&&Unit>, f: fn(&Unit) -> String| u.map(|u| f(u)).or_blank();
+        if let Some(a) = a {
+            fund_was += a.fund;
+        }
+        if let Some(b) = b {
+            fund_now += b.fund;
+        }
         lines.push((
             division.clone(),
             position.clone(),
@@ -299,8 +294,8 @@ fn change_table(
     }
     lines.sort_by_cached_key(|l| {
         (
-            engine::catalog::uk_sort_key(&l.0),
-            engine::catalog::uk_sort_key(&l.1),
+            module_sdk_ledger::catalog::uk_sort_key(&l.0),
+            module_sdk_ledger::catalog::uk_sort_key(&l.1),
         )
     });
     for (i, (division, position, rest)) in lines.iter().enumerate() {
@@ -325,6 +320,68 @@ fn change_table(
     Ok((t, lines.len()))
 }
 
+/// What the form prints between its header and the signatures.
+struct Content {
+    table: Value,
+    summary: Vec<Value>,
+    /// The staffing table that the changes are to; blank for a whole one.
+    previous: String,
+}
+
+fn whole_schedule(names: &mut Names<'_, '_>, units: &[Unit]) -> Result<Content> {
+    let (table, headcount, fund) = full_table(names, units)?;
+    Ok(Content {
+        table: table.to_json(),
+        summary: vec![
+            json!(["Штатна чисельність, одиниць", units_text(headcount)]),
+            json!(["Місячний фонд заробітної плати, грн", format::amount(fund)]),
+        ],
+        previous: String::new(),
+    })
+}
+
+/// The positions that differ from the staffing table previously in force.
+fn changes(
+    names: &mut Names<'_, '_>,
+    previous: Option<&Document>,
+    units: &[Unit],
+) -> Result<Content> {
+    let before = match previous {
+        Some(p) => units_of(p)?,
+        None => Vec::new(),
+    };
+    let (table, changed) = change_table(names, &before, units)?;
+    let headcount = |v: &[Unit]| units_text(v.iter().map(|u| u.units).sum::<StaffUnits>());
+    let fund = |v: &[Unit]| format::amount(v.iter().map(|u| u.fund).sum());
+    let previous = match previous {
+        Some(p) => format!(
+            "до штатного розпису {} від {}, що діє з {}",
+            p.number,
+            format::date(p.date),
+            p.header
+                .read(StaffScheduleHeader::F.effective_date)?
+                .map(format::date)
+                .or_blank()
+        ),
+        None => "чинного штатного розпису на цю дату немає: усі посади — нові".into(),
+    };
+    Ok(Content {
+        table: table.to_json(),
+        summary: vec![
+            json!(["Змінено позицій", changed.to_string()]),
+            json!([
+                "Штатних одиниць за розписом: було / стало",
+                format!("{} / {}", headcount(&before), headcount(units))
+            ]),
+            json!([
+                "Місячний фонд за розписом, грн: було / стало",
+                format!("{} / {}", fund(&before), fund(units))
+            ]),
+        ],
+        previous,
+    })
+}
+
 /// «Штатний розпис» / «Зміни до штатного розпису».
 pub struct StaffSchedulePrint;
 
@@ -333,7 +390,8 @@ pub struct StaffSchedulePrint;
 #[serde(rename_all = "camelCase")]
 struct StaffScheduleData {
     frame: Value,
-    org: StaffOrg,
+    /// The party whole: the head of the form names it by its status in law.
+    org: Party,
     approve: Value,
     title: String,
     subtitle: String,
@@ -347,16 +405,6 @@ struct StaffScheduleData {
     signatures: [Value; 3],
 }
 
-/// The `org` of [`StaffScheduleData`].
-#[derive(Serialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct StaffOrg {
-    full_name: String,
-    name: String,
-    code: String,
-    address: String,
-}
-
 impl PrintForm for StaffSchedulePrint {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(STAFF_SCHEDULE_PRINT, "Штатний розпис")
@@ -367,6 +415,7 @@ impl PrintForm for StaffSchedulePrint {
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, "Штатний розпис")?;
         let h = StaffScheduleHeader::F;
+
         // A blank kind prints the full table.
         let change = doc.header.read(h.kind)? == Some(StaffScheduleKind::Change);
         let title = if change {
@@ -377,75 +426,23 @@ impl PrintForm for StaffSchedulePrint {
         let org = ctx.organization(&doc.org, doc.date)?;
         let effective = doc.header.read_req(h.effective_date)?;
         let units = units_of(doc)?;
-        let read: &ReadCtx<'_> = ctx;
         let mut names = Names {
-            ctx: read,
+            ctx,
             names: BTreeMap::new(),
         };
         let mut frame = data::document_frame(ctx, doc, title);
-        let (table, summary, prev_caption) = if change {
+        if change {
             frame["landscape"] = json!(true);
-            let prev = previous(ctx, doc, effective)?;
-            let before = match &prev {
-                Some(p) => units_of(p)?,
-                None => Vec::new(),
-            };
-            let (t, n) = change_table(&mut names, &before, &units)?;
-            let sum = |v: &[Unit]| -> (StaffUnits, Amount) {
-                (
-                    v.iter().map(|u| u.units).sum(),
-                    v.iter().map(|u| u.fund).sum(),
-                )
-            };
-            let (bu, bf) = sum(&before);
-            let (au, af) = sum(&units);
-            let summary = vec![
-                json!(["Змінено позицій", n.to_string()]),
-                json!([
-                    "Штатних одиниць за розписом: було / стало",
-                    format!("{} / {}", units_text(bu), units_text(au))
-                ]),
-                json!([
-                    "Місячний фонд за розписом, грн: було / стало",
-                    format!("{} / {}", format::amount(bf), format::amount(af))
-                ]),
-            ];
-            let caption = match &prev {
-                Some(p) => format!(
-                    "до штатного розпису {} від {}, що діє з {}",
-                    p.number,
-                    format::date(p.date),
-                    p.header
-                        .read(h.effective_date)?
-                        .map(format::date)
-                        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                        // checked when posted)
-                        .unwrap_or_default()
-                ),
-                None => "чинного штатного розпису на цю дату немає: усі посади — нові".into(),
-            };
-            (t.to_json(), summary, caption)
+        }
+        let content = if change {
+            let previous = previous(ctx, doc, effective)?;
+            changes(&mut names, previous.as_ref(), &units)?
         } else {
-            let (t, u, f) = full_table(&mut names, &units)?;
-            let summary = vec![
-                json!(["Штатна чисельність, одиниць", units_text(u)]),
-                json!(["Місячний фонд заробітної плати, грн", format::amount(f)]),
-            ];
-            (t.to_json(), summary, String::new())
+            whole_schedule(&mut names, &units)?
         };
         let data = data_value(&StaffScheduleData {
             frame,
-            org: StaffOrg {
-                full_name: (if org.full_name.is_empty() {
-                    &org.name
-                } else {
-                    &org.full_name
-                })
-                .to_string(),
-                name: org.name.clone(),
-                code: org.code.clone(),
-                address: org.address.clone(),
-            },
+            org: org.clone(),
             approve: approve(&org),
             title: title.to_uppercase(),
             subtitle: "Примірна форма — додаток 4 до наказу Мін'юсту від 09.07.2026 № 1860/5"
@@ -453,20 +450,14 @@ impl PrintForm for StaffSchedulePrint {
             number: doc.number.clone(),
             date: format::date(doc.date),
             effective: date_quoted(effective),
-            previous: prev_caption,
-            table,
-            summary,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            basis: doc.header.read(h.basis)?.unwrap_or_default(),
+            previous: content.previous,
+            table: content.table,
+            summary: content.summary,
+            basis: doc.header.read_or_default(h.basis)?,
             signatures: [
                 executor(ctx, "Склав"),
                 hr_officer(ctx, &doc.org, doc.date, "Працівник кадрової служби")?,
-                data::signature(
-                    "Головний бухгалтер",
-                    "Головний бухгалтер",
-                    &org.accountant_name,
-                ),
+                data::accountant_signature("", &org),
             ],
         });
         Ok(source(TEMPLATE, data, data::document_file_name(title, doc)))

@@ -48,6 +48,16 @@ extension _StartStep on _SetupWizardPageState {
                   'Після введення залишків їх не можна буде випадково змінити.',
             ),
           ]),
+          // The wizard has no table of fixed assets: their document is of the
+          // very date the flag would lock.
+          if (d.flag('profile.hasFixedAssets') && d.flag('start.setLockDate'))
+            _note(
+              'Залишки основних засобів і НМА майстер не вводить: після '
+              'створення організації їх вводять документом '
+              '«$assetOpeningDocument» цією ж датою. Щоб не знімати заборону '
+              'заради нього, зніміть позначку й встановіть дату заборони після '
+              'введення цих залишків.',
+            ),
           _note('Робочий період бази стане ${p.label.toLowerCase()}.'),
         ],
       ],

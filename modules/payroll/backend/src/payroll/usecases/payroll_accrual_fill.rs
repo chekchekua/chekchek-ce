@@ -7,10 +7,10 @@
 //! posted document is reposted when the user saves it (the previous version stays in its history),
 //! so a recalculation needs no new draft and no deletion mark on the old document.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::payroll::calc::ACCRUAL_DOC;
 use crate::payroll::calc::fill::fill_rows;
@@ -46,10 +46,10 @@ impl Query for PayrollAccrualFill {
         "Нарахування зарплати за місяць: заповнити або перерахувати той самий документ, без запису";
     const RULES: &'static [&'static str] = crate::payroll::explain::ACCRUAL_RULES;
     /// No employee worked in the month (`NO_STAFF`; `NOT_HIRED`: who is not hired).
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::Business,
-        engine::usecase::ErrorCode::Refused("NO_STAFF"),
-        engine::usecase::ErrorCode::Refused("NOT_HIRED"),
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::Business,
+        module_sdk_ledger::usecase::ErrorCode::Refused("NO_STAFF"),
+        module_sdk_ledger::usecase::ErrorCode::Refused("NOT_HIRED"),
     ];
     const DETAILS: &'static str = "Заповнює табличну частину «Нарахування зарплати» (або «Нарахування за першу половину місяця») за місяць документа так само, як payroll.calculate: оклади й тарифи за кадровими наказами і табелем, індексація, відпускні й лікарняні місяця; рядки, введені вручну, лишаються. Документ повертається перерахованим, не записаним: проведений документ перепроводиться, коли його записують (doc.save).";
     const LABELS: &'static [(&'static str, &'static str)] = &[];
@@ -73,7 +73,7 @@ impl Query for PayrollAccrualFill {
             };
             fill_rows(ctx, &mut doc, first_half)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }

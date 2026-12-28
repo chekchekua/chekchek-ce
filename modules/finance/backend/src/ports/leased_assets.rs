@@ -1,10 +1,10 @@
-//! `engine::ports::LeasedAssets` by the cards of the contracts: the objects of the finance leases
-//! in which the organization is the lessee.
+//! `module_sdk_ledger::ports::LeasedAssets` by the cards of the contracts: the objects of the
+//! finance leases in which the organization is the lessee.
 
-use engine::assets::FixedAsset;
-use engine::ports::LeasedAssets;
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::ports::LeasedAssets;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::contract;
 use crate::model::fin_kind::FinKind;

@@ -1,0 +1,20 @@
+# The zone `mod-consignment` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+modules/consignment/backend/src/closing/consignment_checks.rs 1
+modules/consignment/backend/src/documents/agent_stock_writeoff/print/agent_writeoff_act.rs 1
+modules/consignment/backend/src/documents/common.rs 6
+modules/consignment/backend/src/documents/consignment_report/mod.rs 5
+modules/consignment/backend/src/documents/consignment_report/print/consignment_report.rs 2
+modules/consignment/backend/src/documents/consignment_return/mod.rs 1
+modules/consignment/backend/src/documents/lines.rs 5
+modules/consignment/backend/src/documents/min_base.rs 2
+modules/consignment/backend/src/documents/processing_receipt/invariants.rs 1
+modules/consignment/backend/src/documents/processing_receipt/mod.rs 4
+modules/consignment/backend/src/documents/processing_receipt/posting.rs 2
+modules/consignment/backend/src/documents/processing_receipt/print/processing_receipt_act.rs 12
+modules/consignment/backend/src/extensions/contract.rs 4
+modules/consignment/backend/src/print/common.rs 1
+modules/consignment/backend/src/queries/transfers.rs 3
+modules/consignment/backend/src/registers/stock_at_agents.rs 2
+modules/consignment/backend/src/reports/agent_stock_balance.rs 5

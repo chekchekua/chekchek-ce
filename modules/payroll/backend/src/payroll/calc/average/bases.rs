@@ -3,8 +3,8 @@
 //! these months, not the whole history (Порядок № 100, Порядок № 1266).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::Period;
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::prelude::*;
 
 use super::{AverageInputs, Base, Order, base_months_1266};
 use crate::payroll::model::catalogs::accrual_kind::BonusPeriod;
@@ -26,9 +26,15 @@ impl AverageInputs<'_> {
     /// them ([`Self::months_read_100_other`]).
     pub(super) fn base_100_other(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
-    ) -> Result<(u32, kernel::trace::Source, i32, Base, bool)> {
+    ) -> Result<(
+        u32,
+        module_sdk_ledger::kernel::trace::Source,
+        i32,
+        Base,
+        bool,
+    )> {
         // п. 2 абз. 4 and п. 8 абз. 4 Порядку № 100: «за останні два календарні місяці» comes from
         // the norm.
         let (months_n, months_src) = crate::payroll::model::norms::sourced_on(
@@ -40,7 +46,7 @@ impl AverageInputs<'_> {
             Error::business(format!(
                 "Норма «{}» на {}: забагато місяців ({months_n})",
                 crate::payroll::model::norms::AVG_BASE_MONTHS.code(),
-                kernel::format_date_ua(at)
+                module_sdk_ledger::kernel::format_date_ua(at)
             ))
         })?;
         let months_len = usize::try_from(months_back).map_err(|_| {
@@ -89,7 +95,7 @@ impl AverageInputs<'_> {
     /// reads an employee's accruals by these keys, not the whole history.
     pub fn months_read_100_other(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<Vec<Period>> {
         let (.., base, _) = self.base_100_other(ctx, at)?;
@@ -100,7 +106,7 @@ impl AverageInputs<'_> {
     /// its base (see [`Self::months_read_100_other`]).
     pub fn months_read_1266(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         at: NaiveDate,
     ) -> Result<Vec<Period>> {
         let base = self.base(at, base_months_1266(ctx, at)?, Order::O1266);

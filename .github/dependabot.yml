@@ -27,9 +27,9 @@ updates:
     commit-message:
       prefix: "deps(cargo)"
 
-  # The Flutter client: engine/app (its pubspec.lock; the module clients take the same lock).
+  # The Flutter client: the pub workspace of the root (one pubspec.lock for the shell and every module).
   - package-ecosystem: pub
-    directory: /engine/app
+    directory: /
     schedule:
       interval: weekly
       day: monday

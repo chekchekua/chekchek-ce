@@ -15,13 +15,13 @@
 //! the catalogue's target): the closing step `closing.doubtful_debts_reserve` itself keeps the
 //! reserve within the assessed debt.
 
-use engine::acc;
-use engine::invariants::templates::bounded::{Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded, Unkeyed};
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::invariants::templates::bounded::{Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded, Unkeyed};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::SINCE;
 use crate::domain::format::money;
@@ -70,7 +70,10 @@ fn meta(m: RuleMeta) -> RuleMeta {
     .outcome(Outcome::Warn)
     .since(SINCE)
     .cost(Cost::PerOrgPeriod)
-    .legal_paths(&[engine::closing::MONTH_CLOSING, "manual_operation"])
+    .legal_paths(&[
+        module_sdk_ledger::closing::MONTH_CLOSING,
+        "manual_operation",
+    ])
 }
 
 /// The rule declaration (see the module documentation).

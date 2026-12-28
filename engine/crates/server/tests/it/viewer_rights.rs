@@ -50,6 +50,18 @@ const NOT_BY_ROLE: &[(&str, &str)] = &[
         "bug.token.check",
         "перевірка токенів GitHub — лише на комп'ютері, де працює програма",
     ),
+    (
+        "events.ack",
+        "зовнішній сервіс — лише власне місце у стрічці подій; людина — з правом «Користувачі й ролі»",
+    ),
+    (
+        "ext.define",
+        "зовнішній сервіс — лише власні поля й кнопки; людина — з правом «Користувачі й ролі»",
+    ),
+    (
+        "ext.remove",
+        "зовнішній сервіс — лише власні поля й кнопки; людина — з правом «Користувачі й ролі»",
+    ),
     ("job.cancel", "своя задача; чужа — лише з правом «Ця база»"),
     (
         "job.step",
@@ -142,12 +154,20 @@ const OPEN_READS: &[(&str, &str)] = &[
         "відповідь відфільтровано правами того, хто питає",
     ),
     (
+        "events.since",
+        "зовнішній сервіс — власна стрічка, відфільтрована його правами; людина — з правом «Користувачі й ролі»",
+    ),
+    (
         "choice.links.calculate",
         "відповідь відфільтровано правами того, хто питає (зв'язки полів форми)",
     ),
     (
         "demo.template.list",
         "опис API чи моделі збірки, не дані бази",
+    ),
+    (
+        "ext.list",
+        "назви полів і кнопок зовнішніх сервісів для форми, не дані обліку",
     ),
     ("help.page.get", "довідка програми"),
     ("help.page.list", "довідка програми"),
@@ -406,7 +426,7 @@ fn engine_verdict(access: &Access, viewer: &Perms) -> Verdict {
         Access::Anonymous => Verdict::NotByRole("anonymous"),
         Access::Public => Verdict::NotByRole("public"),
         Access::Resolve(_) => Verdict::NotByRole("resolve"),
-        Access::SelfOr(s, Subject::User(_) | Subject::Via(..)) => {
+        Access::SelfOr(s, Subject::User(_) | Subject::Via(..) | Subject::Service(_)) => {
             if viewer.has(&format!("special:{}", s.code())) {
                 Verdict::Passes(x)
             } else {

@@ -6,10 +6,10 @@
 //! the enterprise puts in one group may be offset in «Залік пересортиці»; an item without a group
 //! is not offset.
 
-use engine::extension::{Extension, Of};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 
 /// The field that «Склад» adds to an item card.
 #[derive(CatalogFields, Debug, Clone, PartialEq)]

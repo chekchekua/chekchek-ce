@@ -25,13 +25,13 @@ pub use model::{DisciplinaryActionHeader, DisciplinaryBasis, DisciplinaryKind};
 
 use crate::hr::rules::notices::HrDocNotice as N;
 use chrono::{Days, NaiveDate};
-use engine::document::Phase;
-use engine::kinds::Employee as EmployeeKind;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::Employee as EmployeeKind;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::common::PersonFields;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::norms;
@@ -67,8 +67,8 @@ impl Deadline {
 pub fn deadline(
     violation: NaiveDate,
     discovery: NaiveDate,
-    apply_months: i64,
-    max_months: i64,
+    apply_months: u32,
+    max_months: u32,
     excluded: impl Fn(NaiveDate, NaiveDate) -> u32,
 ) -> Deadline {
     let base = add_months(discovery, apply_months);
@@ -108,7 +108,10 @@ fn suspends_term(k: AbsenceKind) -> bool {
 }
 
 /// The deadline of an action document (`None` while its dates are incomplete).
-pub fn deadline_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Deadline>> {
+pub fn deadline_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Deadline>> {
     let f = DisciplinaryActionHeader::F;
     let (Some(emp), Some(violation), Some(discovery)) = (
         doc.header.read(f.employee)?,
@@ -119,8 +122,8 @@ pub fn deadline_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opt
     };
     let emp = emp.id();
     let absences = Absences::load_of(ctx, &doc.org, &[emp], Some(AnyDocRef(doc.id)))?;
-    let apply = i64::from(norms::keys::DISCIPLINARY_APPLY_MONTHS.on(ctx, discovery)?);
-    let max = i64::from(norms::keys::DISCIPLINARY_MAX_MONTHS.on(ctx, violation)?);
+    let apply = norms::keys::DISCIPLINARY_APPLY_MONTHS.on(ctx, discovery)?;
+    let max = norms::keys::DISCIPLINARY_MAX_MONTHS.on(ctx, violation)?;
     Ok(Some(deadline(violation, discovery, apply, max, |f, t| {
         absences.days_of(&emp, f, t, suspends_term)
     })))
@@ -133,7 +136,7 @@ pub(crate) fn employee_on_doc_date() -> ChoiceParam {
 }
 
 pub(crate) fn check_employed(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     employee: Option<Ref<EmployeeKind>>,
     errors: &mut Vec<FieldError>,
@@ -155,7 +158,7 @@ pub(crate) fn check_employed(
     Ok(Some(emp))
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Дисциплінарне стягнення».
     pub DisciplinaryAction = DISCIPLINARY_ACTION
 );
@@ -175,7 +178,7 @@ impl DocumentType for DisciplinaryAction {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _b: Option<&Document>,
     ) -> Result<()> {
@@ -185,7 +188,11 @@ impl DocumentType for DisciplinaryAction {
         Ok(())
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = DisciplinaryActionHeader::F;
         doc.header.unset(f.excluded_days);
         doc.header.unset(f.apply_deadline);
@@ -194,8 +201,10 @@ impl DocumentType for DisciplinaryAction {
             doc.header.unset(f.dismissal_basis);
         }
         if let Some(d) = deadline_of(ctx, doc)? {
-            doc.header
-                .write(f.excluded_days, kernel::Days::new(i64::from(d.excluded)));
+            doc.header.write(
+                f.excluded_days,
+                module_sdk_ledger::kernel::Days::new(i64::from(d.excluded)),
+            );
             doc.header.write(f.apply_deadline, d.last());
         }
         let to = valid_to(ctx, doc.date)?;
@@ -222,7 +231,7 @@ impl DocumentType for DisciplinaryAction {
     /// Not yet communicated to the employee against signature (ст. 149 КЗпП).
     fn check(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -252,16 +261,17 @@ fn norm(s: &str) -> String {
         .to_lowercase()
 }
 
-/// The invariants of the disciplinary action (`engine::typed::DocInvariants`): the employee is
-/// employed on the date of the order; the dates of the misconduct; the terms of ст. 148; the
-/// explanations of ст. 149; the basis of a dismissal; and one action per misconduct. The order is
-/// read as a draft; a malformed value is an error of its field and stops the document's own checks.
+/// The invariants of the disciplinary action (`module_sdk_ledger::typed::DocInvariants`): the
+/// employee is employed on the date of the order; the dates of the misconduct; the terms of ст.
+/// 148; the explanations of ст. 149; the basis of a dismissal; and one action per misconduct. The
+/// order is read as a draft; a malformed value is an error of its field and stops the document's
+/// own checks.
 impl DocInvariants for DisciplinaryAction {
     type Reading = DocDraft<DisciplinaryAction>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -288,41 +298,7 @@ impl DocInvariants for DisciplinaryAction {
                 ),
             ));
         }
-        if let (Some(v), Some(d), Some(dl)) = (violation, discovery, deadline_of(ctx, &doc.doc)?)
-            && date > dl.last()
-        {
-            let mut parts = Vec::new();
-            if date > dl.month {
-                parts.push(format!(
-                    "не пізніше одного місяця з дня виявлення ({}){} — до {}",
-                    fmt_date(d),
-                    if dl.excluded > 0 {
-                        format!(
-                            ", не рахуючи {} дн. тимчасової непрацездатності й відпусток",
-                            dl.excluded
-                        )
-                    } else {
-                        String::new()
-                    },
-                    fmt_date(dl.month)
-                ));
-            }
-            if date > dl.six_months {
-                parts.push(format!(
-                    "не пізніше шести місяців з дня вчинення ({}) — до {}",
-                    fmt_date(v),
-                    fmt_date(dl.six_months)
-                ));
-            }
-            errors.push(FieldError::new(
-                "date",
-                format!(
-                    "Строк застосування стягнення минув: {} (ст. 148 КЗпП); наказ — не пізніше {}",
-                    parts.join("; "),
-                    fmt_date(dl.last())
-                ),
-            ));
-        }
+        errors.extend(late_order(ctx, doc)?);
         if h.explanation_date.is_none() && h.refusal_act_date.is_none() {
             errors.push(f.explanation_date.error(
                 "До застосування стягнення потрібні письмові пояснення працівника або акт про відмову їх дати (ч. 1 ст. 149 КЗпП)",
@@ -342,32 +318,93 @@ impl DocInvariants for DisciplinaryAction {
                     .error("Ознайомити з наказом можна не раніше дати наказу"),
             );
         }
-        // ч. 2 ст. 149: one action for one misconduct
-        if let (Some(emp), Some(v)) = (&emp, violation) {
-            // saturate: text for the user: a missing value shows as empty text
-            let text = norm(h.violation.as_deref().unwrap_or_default());
-            let others = ctx.find::<DisciplinaryAction>(&DocFilter {
-                org: Some(doc.doc.org),
-                status: Some(DocStatus::Posted),
-                include_deleted: Some(false),
-                ascending: true,
-                ..Default::default()
-            })?;
-            for other in others.iter().filter(|o| o.doc.id != doc.doc.id) {
-                if other.header.employee.id() == emp.id
-                    && other.header.violation_date == v
-                    && norm(&other.header.violation) == text
-                {
-                    errors.push(f.violation.error(format!(
-                        "За цей проступок уже застосовано стягнення {} від {}: за кожне порушення — лише одне стягнення (ч. 2 ст. 149 КЗпП)",
-                        other.doc.number,
-                        fmt_date(other.doc.date)
-                    )));
-                }
-            }
+        if let (Some(emp), Some(on)) = (&emp, violation) {
+            one_action_per_misconduct(ctx, doc, &emp.id, on, errors)?;
         }
+
         Ok(())
     }
+}
+
+/// The terms of ст. 148 КЗпП: a month from the discovery, without the days of sickness and of
+/// vacations, and six months from the misconduct.
+fn late_order(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &DocDraft<DisciplinaryAction>,
+) -> Result<Option<FieldError>> {
+    let (h, date) = (&doc.header, doc.doc.date);
+    let (Some(violation), Some(discovery)) = (h.violation_date, h.discovery_date) else {
+        return Ok(None);
+    };
+    let Some(deadline) = deadline_of(ctx, &doc.doc)? else {
+        return Ok(None);
+    };
+    if date <= deadline.last() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    if date > deadline.month {
+        let excluded = if deadline.excluded > 0 {
+            format!(
+                ", не рахуючи {} дн. тимчасової непрацездатності й відпусток",
+                deadline.excluded
+            )
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "не пізніше одного місяця з дня виявлення ({}){excluded} — до {}",
+            fmt_date(discovery),
+            fmt_date(deadline.month)
+        ));
+    }
+    if date > deadline.six_months {
+        parts.push(format!(
+            "не пізніше шести місяців з дня вчинення ({}) — до {}",
+            fmt_date(violation),
+            fmt_date(deadline.six_months)
+        ));
+    }
+
+    Ok(Some(FieldError::new(
+        "date",
+        format!(
+            "Строк застосування стягнення минув: {} (ст. 148 КЗпП); наказ — не пізніше {}",
+            parts.join("; "),
+            fmt_date(deadline.last())
+        ),
+    )))
+}
+
+/// ч. 2 ст. 149 КЗпП: one action for one misconduct.
+fn one_action_per_misconduct(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &DocDraft<DisciplinaryAction>,
+    employee: &Id,
+    violation_date: NaiveDate,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let text = norm(&doc.header.violation.as_deref().or_blank());
+    let others = ctx.find::<DisciplinaryAction>(&DocFilter {
+        org: Some(doc.doc.org),
+        status: Some(DocStatus::Posted),
+        include_deleted: Some(false),
+        ascending: true,
+        ..Default::default()
+    })?;
+    for other in others.iter().filter(|o| o.doc.id != doc.doc.id) {
+        if other.header.employee.id() == *employee
+            && other.header.violation_date == violation_date
+            && norm(&other.header.violation) == text
+        {
+            errors.push(DisciplinaryActionHeader::F.violation.error(format!(
+                "За цей проступок уже застосовано стягнення {} від {}: за кожне порушення — лише одне стягнення (ч. 2 ст. 149 КЗпП)",
+                other.doc.number,
+                fmt_date(other.doc.date)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Registers the document type and its print forms.
@@ -384,7 +421,7 @@ mod tests {
     use super::*;
 
     fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     #[test]

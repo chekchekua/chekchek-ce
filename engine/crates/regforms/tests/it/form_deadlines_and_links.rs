@@ -11,6 +11,8 @@ use regforms::{
 };
 use serde_json::{Value, json};
 
+use crate::described::described;
+
 #[test]
 fn filing_deadlines_follow_article_49_18_and_move_off_days_off() {
     let t = app();
@@ -107,20 +109,22 @@ impl Module for Forms {
     }
     fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
         m.contribute::<regforms::RegForms>(regforms::registry::form(
-            FormPackage::new("J0200126")
-                .periods(&[regforms::InYear::Month])
-                .annex("J0200526")
-                .linked("J0901107")
-                .linked("J0901205")
-                .source("closing.vat_declaration", json!({}))
-                .field(
-                    FieldSpec::of(J0200126::R11GB, "1.1", "ПДВ за основною ставкою")
-                        .source("vat.register_out", json!({"rate": "20"})),
-                )
-                .field_of(
-                    "J0200526",
-                    FieldSpec::of(J0200526::R021G7, "2.1", "Разом ПДВ"),
-                ),
+            described(
+                FormPackage::new("J0200126")
+                    .periods(&[regforms::InYear::Month])
+                    .annex("J0200526")
+                    .linked("J0901107")
+                    .linked("J0901205")
+                    .source("closing.vat_declaration", json!({}))
+                    .field(
+                        FieldSpec::of(J0200126::R11GB, "1.1", "ПДВ за основною ставкою")
+                            .source("vat.register_out", json!({"rate": "20"})),
+                    )
+                    .field_of(
+                        "J0200526",
+                        FieldSpec::of(J0200526::R021G7, "2.1", "Разом ПДВ"),
+                    ),
+            ),
             |_ctx, req| {
                 let mut d = J0200126::new();
                 d.R11GA = Some(Dec0::from(100));
@@ -136,10 +140,10 @@ impl Module for Forms {
         ));
         for code in ["J0901107", "J0901205"] {
             m.contribute::<regforms::RegForms>(regforms::registry::form(
-                FormPackage::new(code).from_year_start(
+                described(FormPackage::new(code).from_year_start(
                     &[TaxPeriodKind::Month, TaxPeriodKind::Year],
                     regforms::PreStart::Warn, /* a test form */
-                ),
+                )),
                 move |_ctx, _req| Ok(Filled::new(FormData::new(code))),
             ));
         }
@@ -167,7 +171,8 @@ fn org(t: &mut TestApp) -> String {
         "ТОВ «Приклад Трейд»",
         json!({"kind": "LEGAL", "edrpou": "12345678", "ipn": "123456789012", "vatPayer": true,
                "address": "м. Київ, вул. Прикладна, буд. 1", "zip": "01001", "taxOffice": office,
-               "directorName": "Іван ПЕТРЕНКО", "accountantName": "Олена ШЕВЧУК"}),
+               "directorName": "Іван ПЕТРЕНКО", "accountantName": "Олена ШЕВЧУК",
+               "accountantRnokpp": "2345678901"}),
     )
     .to_string()
 }
@@ -184,10 +189,10 @@ fn forms_publish_their_lines_deadline_and_source() {
         .unwrap()
         .clone();
     assert_eq!(
-        vat["fields"],
-        json!([{"tag": "R11GB", "line": "1.1", "label": "ПДВ за основною ставкою",
-                "keepZero": false,
-                "source": {"report": "vat.register_out", "params": {"rate": "20"}}}])
+        vat["fields"][0],
+        json!({"tag": "R11GB", "line": "1.1", "label": "ПДВ за основною ставкою",
+               "keepZero": false,
+               "source": {"report": "vat.register_out", "params": {"rate": "20"}}})
     );
     assert_eq!(vat["annexes"][0]["fields"][0]["line"], "2.1");
     assert_eq!(

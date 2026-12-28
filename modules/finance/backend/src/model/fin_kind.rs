@@ -1,9 +1,9 @@
 //! Kind of a financial contract (`contract.finKind`): what the organization owes or is owed,
 //! whether interest is charged, the default settlement account.
 
-use engine::acc;
-use engine::core_catalogs::CashFlowActivity;
-use engine::typed::FieldEnum;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::CashFlowActivity;
+use module_sdk_ledger::typed::FieldEnum;
 
 /// Kind of a financial contract (`contract.finKind`). The hints of the values: the
 /// meaning, the accounts of Інструкція № 291 and the norm.
@@ -113,8 +113,8 @@ impl FinKind {
     /// придбання та реалізація необоротних активів, а також фінансових інвестицій, які не є
     /// складовою частиною еквівалентів грошових коштів»: a loan or aid issued, and a deposit (a
     /// deposit of up to three months on 313 is a cash equivalent, that is money: operating whatever
-    /// the contract, `engine::fx::activity`). «Операційна діяльність — основна діяльність
-    /// підприємства, а також інші види діяльності, які не є інвестиційною чи фінансовою
+    /// the contract, `module_sdk_ledger::fx::activity`). «Операційна діяльність — основна
+    /// діяльність підприємства, а також інші види діяльності, які не є інвестиційною чи фінансовою
     /// діяльністю»: an operating lease. These are the same sections as the cash flow statement uses
     /// for the movements of these contracts: `borrowings_received` (3305) and `finance_lease_paid`
     /// (3365) are financing; `loans_given` (3275), `loans_repaid_to_us` (3230) and

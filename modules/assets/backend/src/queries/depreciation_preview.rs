@@ -2,12 +2,13 @@
 //! month, without writing it (П(С)БО 7 п. 26; ПКУ п. 138.3): the same calculation
 //! ([`compute_period`]) with its diagnostics.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::require_org;
-use crate::closing::depreciation::period::compute_period;
+use crate::closing::depreciation::period::{PeriodAccruals, compute_period};
+use crate::closing::depreciation::warnings;
 use crate::domain::method::Method;
 
 /// A month's depreciation as the closing step would accrue it.
@@ -34,7 +35,7 @@ pub struct PreviewRow {
     pub asset_name: String,
     pub inventory_number: String,
     /// Accounting depreciation method of the card (its current estimates).
-    #[schemars(extend("enum" = <Method as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <Method as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub method: &'static str,
     #[serde(rename = "method$")]
     pub method_label: &'static str,
@@ -90,6 +91,11 @@ pub fn depreciation_preview(
     // The warnings that the step gets from the registry for the month (one check: the rules of the
     // asset accounts and of the capital investments, `crate::rules::ledger_state`).
     let mut diagnostics = calc.diagnostics.clone();
+    let from = first_month(read, org, &calc, period)?;
+    if from < period {
+        diagnostics.push(warnings::unclosed_months(from, period));
+    }
+    diagnostics.extend(warnings::accrued(&calc, from, period));
     let at = MomentBound::end_of_day(period.last_day());
     let registry = read.app().rule_registry();
     for (code, f) in crate::rules::ledger_state::findings(read, org, at)? {
@@ -108,5 +114,26 @@ pub fn depreciation_preview(
             tax: calc.total_tax(),
         },
         diagnostics,
+    })
+}
+
+/// The first month whose depreciation the amounts of `period` hold: `period` itself, or the
+/// earliest unclosed month before it that an asset of the calculation was already depreciated in.
+fn first_month(
+    read: &ReadCtx<'_>,
+    org: &Id,
+    calc: &PeriodAccruals,
+    period: Period,
+) -> Result<Period> {
+    let in_use_before = |month: Period| {
+        calc.rows
+            .iter()
+            .any(|r| Period::of(r.commissioned_on) < month)
+    };
+    let unclosed = module_sdk_ledger::closing::months_to_close_before(read, org, period)?;
+    let earliest = unclosed.into_iter().find(|month| in_use_before(*month));
+    Ok(match earliest {
+        Some(month) => month,
+        None => period,
     })
 }

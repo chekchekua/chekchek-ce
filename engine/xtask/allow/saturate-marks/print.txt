@@ -1,0 +1,18 @@
+# The zone `print` of the check `saturate-marks` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-marks <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-marks
+engine/crates/print/src/correspondence.rs 2
+engine/crates/print/src/data.rs 15
+engine/crates/print/src/format.rs 1
+engine/crates/print/src/generic.rs 10
+engine/crates/print/src/marks.rs 1
+engine/crates/print/src/policy_order.rs 1
+engine/crates/print/src/registers.rs 2
+engine/crates/print/src/render.rs 1
+engine/crates/print/src/split.rs 1
+engine/crates/print/src/templates.rs 3
+engine/crates/print/src/testing.rs 30
+engine/crates/print/src/totals.rs 1
+engine/crates/print/src/usecases/report.rs 1
+engine/crates/print/src/usecases/report_xlsx.rs 2
+engine/crates/print/src/xlsx.rs 10

@@ -7,8 +7,8 @@
 use crate::common;
 
 use common::{World, amt, id, triples};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 fn line(decl: &Value, code: &str) -> (Amount, Amount) {

@@ -15,7 +15,7 @@
     linebreak()
     [у сумі: *#d.words*]
     v(2mm)
-    for s in d.approval { sign-block(s); v(2pt) }
+    for s in d.approval.filter(s => s != none) { sign-block(s); v(2pt) }
   }))
 }
 #doc-title(d.title, number: d.number, date: d.date, subtitle: d.subtitle)

@@ -27,14 +27,14 @@
 //!
 //! `build` guarantees that every code of the module is in its namespace (D03) and unique (D02);
 //! that a part names only registered things (D05), and only the module's own objects or core
-//! targets (a constant of `engine::access::{bricks, roles}`, a core section) (D06); and that some
-//! brick grants each closed object (D13). A role names another module's document only through its
-//! capability (`Part::by_cap`), never by its code.
+//! targets (a constant of `module_sdk_ledger::access::{bricks, roles}`, a core section) (D06); and
+//! that some brick grants each closed object (D13). A role names another module's document only
+//! through its capability (`Part::by_cap`), never by its code.
 
-use engine::access::{
+use module_sdk_ledger::access::{
     Brick, DocAction, Grant, Level, Part, Perm, RoleSeed, Special, bricks, roles,
 };
-use engine::sections::Section;
+use module_sdk_ledger::sections::Section;
 
 use crate::documents::template_operation::TemplateOperation;
 use crate::model::SECTION;
@@ -66,7 +66,7 @@ pub const CUSTODY: Brick = Brick::new(
 /// The module's seeded role: the module's brick and the view of «Склад» (the items, units and
 /// counterparties it chooses come with the documents it reads). Every database of an application
 /// with the module gets it as a system role. A module with demo data can also seed a demo user in
-/// this role (`engine::demo::DemoPerson::own`).
+/// this role (`module_sdk_ledger::demo::DemoPerson::own`).
 pub const CUSTODIAN: RoleSeed = RoleSeed::new(
     "template.custodian",
     "Зберігач цінностей",
@@ -114,13 +114,14 @@ pub const REMINDERS_TO_INVENTORY_ACCOUNTANT: Grant = Grant::into_role(
     &[Part::Perm(Perm::special(&TERM_REMINDERS))],
 );
 
-/// Contributes the permissions of the module to the points of the core (`engine::access`).
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
-    m.contribute::<engine::access::Specials>(TERM_REMINDERS);
-    m.contribute::<engine::access::Bricks>(CUSTODY);
-    m.contribute::<engine::access::RoleSeeds>(CUSTODIAN);
-    m.contribute::<engine::access::Grants>(STATEMENT_TO_GL_REPORTS);
-    m.contribute::<engine::access::Grants>(CUSTODY_TO_INVENTORY_VIEW);
-    m.contribute::<engine::access::Grants>(CUSTODY_TO_INVENTORY_WORK);
-    m.contribute::<engine::access::Grants>(REMINDERS_TO_INVENTORY_ACCOUNTANT);
+/// Contributes the permissions of the module to the points of the core
+/// (`module_sdk_ledger::access`).
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
+    m.contribute::<module_sdk_ledger::access::Specials>(TERM_REMINDERS);
+    m.contribute::<module_sdk_ledger::access::Bricks>(CUSTODY);
+    m.contribute::<module_sdk_ledger::access::RoleSeeds>(CUSTODIAN);
+    m.contribute::<module_sdk_ledger::access::Grants>(STATEMENT_TO_GL_REPORTS);
+    m.contribute::<module_sdk_ledger::access::Grants>(CUSTODY_TO_INVENTORY_VIEW);
+    m.contribute::<module_sdk_ledger::access::Grants>(CUSTODY_TO_INVENTORY_WORK);
+    m.contribute::<module_sdk_ledger::access::Grants>(REMINDERS_TO_INVENTORY_ACCOUNTANT);
 }

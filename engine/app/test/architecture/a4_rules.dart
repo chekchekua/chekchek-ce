@@ -5,9 +5,8 @@
 //
 // The self-check script of the refactoring mirrors the same rules; keep both in
 // step.
-import 'dart:io';
-
 import 'source_scanner.dart';
+import 'workspace_sources.dart';
 
 /// Raw `tester.` actions and reads a test must leave to a harness.
 final testerAction = RegExp(
@@ -126,10 +125,6 @@ List<String> mirrorFiles(String dir) {
   return ['$mirror/${name}_harness.dart', '$mirror/${name}_test.dart'];
 }
 
-/// Every Dart file under [top] as (path relative to `engine/app/`, source).
-Iterable<(String, String)> dartSources(String top) sync* {
-  for (final f in Directory(top).listSync(recursive: true).whereType<File>()) {
-    if (!f.path.endsWith('.dart')) continue;
-    yield (f.path.replaceAll(r'\', '/'), f.readAsStringSync());
-  }
-}
+/// Every Dart file under [top] of every client package of the workspace as
+/// (path inside its package, source): workspace_sources.dart.
+Iterable<(String, String)> dartSources(String top) => workspaceDartSources(top);

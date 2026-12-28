@@ -3,9 +3,9 @@
 //! [`Carried`]: the amount owed in the contract currency and the hryvnias it is carried at.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::registers::RegKey;
-use engine::typed::DimValue;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::RegKey;
+use module_sdk_ledger::typed::DimValue;
 
 use crate::domain::book_value::Carried;
 use crate::model::at::At;
@@ -23,7 +23,7 @@ fn carried(c: &FinContract, row: &RegRow, amount: &str, cur_amount: &str) -> Res
 
 /// Balance of one part of `finance.debt`.
 pub fn debt(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     part: DebtPart,
     at: At,
@@ -38,7 +38,7 @@ pub fn debt(
 
 /// Interest accrued for a period.
 pub fn accrued(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     period_start: NaiveDate,
     at: At,
@@ -61,7 +61,7 @@ pub fn accrued(
 /// different currencies, or in a currency other than the contract's, are an error, not a sum. A
 /// hryvnia contract has only one number, the hryvnias.
 pub fn gl_net(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     account: &str,
     bound: MomentBound,
@@ -94,7 +94,7 @@ pub fn gl_net(
 /// The key of a contract account: the counterparty (the first subconto of contract accounts; for a
 /// deposit, the bank), narrowed by the contract to a single object of the account. An account
 /// without the first subconto of the contract is an error, because it cannot be read by a key.
-fn contract_key(c: &FinContract, chart: &Chart, account: &str) -> Result<SubcontoKey> {
+pub(crate) fn contract_key(c: &FinContract, chart: &Chart, account: &str) -> Result<SubcontoKey> {
     let subs = c.subs(chart, account);
     let Some(first) = subs.first().filter(|s| !s.is_empty()) else {
         return Err(Error::internal(format!(

@@ -16,7 +16,7 @@ pub use retail_checks::{CHECKS_STEP, RetailChecks};
 pub use retail_markup::{MARKUP_STEP, RetailMarkup};
 pub use retail_transit_check::{RetailTransitCheck, TRANSIT_STEP};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Registers the closing steps in the order of the closing.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

@@ -15,6 +15,9 @@
 /// A paragraph of the text of a form.
 #let para(t) = if present(t) { block(above: 6pt, below: 6pt, par(justify: true, t)) }
 
+/// The number of the objects under the table of a form.
+#let object-count(n) = [Кількість об'єктів: #n]
+
 /// A label: value table for cards (`rows` — array of `(label, value)`); empty values are kept
 /// as blank cells to fill in by hand.
 #let kv-table(rows, label-width: 62mm) = {

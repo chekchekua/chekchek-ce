@@ -8,6 +8,7 @@ import '../../../../models/composite_value.dart';
 import '../../../../models/meta.dart';
 import '../../../app_dialog/app_dialog.dart';
 import '../../../data_display.dart';
+import '../../../editor_pause.dart';
 import '../../../form_dialog/form_dialog.dart';
 import '../../../typed_ahead.dart';
 import '../../dialogs/app_dialog/app_dialog.dart';
@@ -28,7 +29,9 @@ import '../read_only_field/read_only_field.dart';
 ///   an address as a line as well as by parts, and a foreign address is written
 ///   this way (otherwise the letters typed for a nonresident's address would go
 ///   into «Країна» in the dialog). Enter or leaving the field passes the line
-///   to the form, Esc restores the value, F4 passes it and opens the parts;
+///   to the form, Esc restores the value, F4 passes it and opens the parts.
+///   A value that has no form of one line (a set of settings, no
+///   [FieldMeta.semantic]) opens its parts instead;
 /// * F4, Enter, Space, Alt+↓ and a click open the parts dialog
 ///   ([FieldMeta.parts], ordinary form fields): Enter moves from part to part
 ///   and from the last one to «Застосувати», Ctrl+Enter applies the parts, Esc
@@ -38,7 +41,8 @@ import '../read_only_field/read_only_field.dart';
 /// * Shift+F4, Delete and Backspace clear the field;
 /// * read-only: Enter moves on as in every field, F4 and a click show the parts
 ///   for reading;
-/// * Ctrl+S, Ctrl+Enter, Ctrl+P and the other combinations belong to the form.
+/// * Ctrl+S, Ctrl+Enter, Ctrl+P and the other combinations belong to the form,
+///   which first takes the line being typed ([EditorPause.commitTyping]).
 ///
 /// The value of [onChanged] has the form that the API takes: an object of the
 /// filled parts (a reference part with its `<part>$`) without `presentation`,
@@ -115,6 +119,11 @@ class _DsCompositeFieldState extends State<DsCompositeField> {
   late final FocusNode _lineFocus = FocusNode(skipTraversal: true)
     ..addListener(_onLineFocus);
 
+  /// The keyboard is in a panel for a while: the box losing the focus does not
+  /// end the line.
+  bool _paused = false;
+  late final EditorStepAside _stepAside = _pause;
+
   FieldMeta get _meta => widget.meta;
   String get _id => DsCompositeField.dialogIdOf(_meta.name);
   String get _label => widget.label ?? _meta.label;
@@ -122,16 +131,75 @@ class _DsCompositeFieldState extends State<DsCompositeField> {
   bool get _empty => _value.isEmptyFor(_meta.parts);
 
   @override
+  void initState() {
+    super.initState();
+    _register(_focus);
+  }
+
+  @override
+  void didUpdateWidget(DsCompositeField old) {
+    super.didUpdateWidget(old);
+    if (old.focusNode == widget.focusNode) return;
+    if (old.focusNode ?? _ownFocus case final node?) {
+      _unregister(node);
+    }
+    _register(_focus);
+  }
+
+  @override
   void dispose() {
+    _unregister(_focus);
     _ownFocus?.dispose();
     _lineFocus.dispose();
     _line?.dispose();
     super.dispose();
   }
 
-  /// Starts the value as one line with [text], the caret at its end.
+  void _register(FocusNode node) {
+    EditorPause.registerCommit(node, _commitLine);
+    EditorPause.register(node, _stepAside);
+  }
+
+  void _unregister(FocusNode node) {
+    EditorPause.unregisterCommit(node, _commitLine);
+    EditorPause.unregister(node, _stepAside);
+  }
+
+  /// The keyboard goes to a panel for a while: a line being typed stays in its
+  /// box and goes on from its caret; otherwise the field takes the focus back.
+  PausedEditor _pause() {
+    final line = _line;
+    if (line == null) return PausedEditor(comeBack: _focus.requestFocus);
+    final kept = line.value;
+    _paused = true;
+    return PausedEditor(
+      comeBack: () {
+        _paused = false;
+        if (!mounted || !identical(_line, line)) return;
+        _lineFocus.requestFocus();
+        scheduleMicrotask(() => EditorPause.restoreCaret(_lineFocus, kept));
+      },
+      giveUp: () {
+        _paused = false;
+        if (mounted) _onLineFocus();
+      },
+    );
+  }
+
+  /// Whether the value can be typed as one line. The server reads a line into a
+  /// value with a meaning of its own ([FieldMeta.semantic]: an address, a full
+  /// name); a set of settings, such as the editions of the statements in the
+  /// accounting policy, has only its parts.
+  bool get _takesLine => _meta.semantic != null;
+
+  /// Starts the value as one line with [text], the caret at its end; a value
+  /// without such a form opens its parts instead.
   void _startLine(String text) {
     if (widget.readOnly || _line != null) return;
+    if (!_takesLine) {
+      unawaited(_show());
+      return;
+    }
     setState(() {
       _line = TextEditingController.fromValue(
         TextEditingValue(
@@ -162,10 +230,20 @@ class _DsCompositeFieldState extends State<DsCompositeField> {
     widget.onChanged(text.isEmpty ? null : text);
   }
 
+  /// A command is about to read the form (Ctrl+S, Ctrl+Enter, its button): the
+  /// line being typed is passed on, and the field keeps the keyboard.
+  bool _commitLine() {
+    if (_line == null) return true;
+    _endLine(apply: true);
+    _focus.requestFocus();
+    return true;
+  }
+
   /// The focus left the box (a click elsewhere, Tab): the line is passed on, as
   /// a text field passes on its text.
   void _onLineFocus() {
-    if (!_lineFocus.hasFocus && _line != null) _endLine(apply: true);
+    if (_paused || _lineFocus.hasFocus) return;
+    if (_line != null) _endLine(apply: true);
   }
 
   /// A key pressed while the line is being typed: Enter passes the line on and

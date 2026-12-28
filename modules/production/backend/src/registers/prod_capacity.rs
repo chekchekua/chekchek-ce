@@ -1,8 +1,8 @@
 //! Register `production.capacity` «Потужність підрозділів».
 
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::model::divisions::CapacityMeasure;
 

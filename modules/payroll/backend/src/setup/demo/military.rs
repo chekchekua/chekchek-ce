@@ -3,8 +3,8 @@
 //! п. 34), so «Контроль військового обліку» of a demo database shows no false «Немає облікових
 //! даних».
 //!
-//! - Every person card a demo creates ([`engine::demo::DemoCard`]) gets in its first save a row of
-//!   «Військовий облік» from the running day, when the card calls for registration
+//! - Every person card a demo creates ([`module_sdk_ledger::demo::DemoCard`]) gets in its first
+//!   save a row of «Військовий облік» from the running day, when the card calls for registration
 //!   ([`person_duty`]: a citizen of Ukraine, a man by the card, of the ages): the template staff
 //!   and the people of the volume layer, with no second save of the card (each save switches
 //!   `query_only`, `demo_volume::invariants`). The data are fictional: a liable private on the
@@ -16,11 +16,11 @@
 //!   another position; абз. 5, 14 п. 34) is notified on its day ([`notify_tck`]), so the control
 //!   does not show the order as overdue.
 use chrono::NaiveDate;
-use engine::accounting::people::person::Person;
-use engine::accounting::people::person::{Citizenship, PersonData, birth_and_sex};
-use engine::demo::{Demo, DemoCard, DemoPart};
-use engine::prelude::*;
-use engine::typed::{Body, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::demo::{Demo, DemoCard, DemoPart};
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::people::person::{Citizenship, PersonData, birth_and_sex};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, FieldSet, Kind, Ref, TypedRow};
 
 use super::save_card_of;
 use crate::hr::documents::military_reconciliation::{
@@ -88,7 +88,7 @@ fn reconcile(demo: &mut Demo<'_, '_>) -> Result<()> {
     // there is no check.
     let preferred: Vec<Id> = demo.find_ref("employee.accountant").into_iter().collect();
     let Some(checker) =
-        engine::people::working_person_signer(&demo.ctx.read(), &org, &preferred, date)?
+        module_sdk_ledger::people::working_person_signer(&demo.ctx.read(), &org, &preferred, date)?
     else {
         return Ok(());
     };
@@ -174,10 +174,11 @@ pub(crate) fn notify_tck(demo: &mut Demo<'_, '_>, date: NaiveDate) -> Result<()>
     notice.header.write(n.tck, Ref::new(tck));
     notice.header.write(n.sent_on, date);
     notice.header.write(n.method, TckMethod::Cabinet);
-    tck_notice::fill(&demo.ctx.read(), &mut notice, None, None)?;
-    if notice.rows(T_ROWS).is_empty() {
+    let rows = tck_notice::pending_rows(&demo.ctx.read(), &notice, None, None)?;
+    if rows.is_empty() {
         return Ok(());
     }
+    notice.tables.insert(T_ROWS.into(), rows);
     demo.ctx.save_document(notice, true)?;
     Ok(())
 }

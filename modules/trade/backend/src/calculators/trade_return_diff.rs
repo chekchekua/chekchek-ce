@@ -10,24 +10,41 @@
 //! receipt (the request carries it as `net`), and the entry on 632 has the currency amount 0: the
 //! document itself books the exchange part of the debt reduction (714 / 945).
 //!
+//! Goods returned beyond the stock are valued provisionally; the receipt that covers the shortage
+//! corrects their cost at its own date, and the difference changes on that date with either sign, so
+//! the debt to the supplier decreases by the return price on any day
+//! (`module_sdk_ledger::stock::cost_steps`).
+//!
 //! Nothing is booked while the write-off has not been valued (no derived `stock` movements, e.g.
 //! without `mod-inventory`).
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::calc::{CalcDifference, KeptRows};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::{ChangedRule, GivenIn, RULE_START};
+use module_sdk_ledger::stock::STOCK;
+use module_sdk_ledger::stock::cost_steps::{
+    self, FormerReversal, RowCosts, cost_steps, recorders_of_keys,
+};
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::documents::supplier_return::SupplierReturnHeader;
 
 use crate::documents::supplier_return::RETURN_ATTR;
-use crate::domain::return_diff::return_differences;
+use crate::domain::return_diff::{ReturnDifferences, return_differences};
 use crate::model::accounts::TradeAccounts;
 use crate::setup::seed::{RETURN_GAIN_ITEM, RETURN_LOSS_ITEM};
 
 /// Source code of the calculator's entries.
 pub const CODE: &str = "trade.return_diff";
+
+/// A later receipt that corrects the cost of goods returned beyond the stock changes the difference
+/// at its own date. Formerly the difference of the return itself was rewritten.
+pub const RETURN_DIFF_BY_COVER_DATE: ChangedRule = ChangedRule {
+    code: "trade.return_diff_by_cover_date",
+    change: "різницю ціни повернення постачальнику виправляє дата надходження, яке закрило нестачу залишку",
+    given_in: &[GivenIn::Result],
+};
 
 /// See the module documentation.
 pub struct ReturnPriceDifference;
@@ -56,7 +73,7 @@ fn return_line(req: &CostingRequest) -> Result<Option<ReturnLine>> {
     };
     // The attribute carries the currency of the contract and the flag of a document in it: the
     // errors name them by the labels of those fields.
-    let prices = crate::documents::model::PricesFields::F;
+    let prices = crate::documents::model::ContractCurrencyFields::F;
     let currency = obj
         .opt_text_of("currency", prices.currency_code.label())?
         .filter(|c| !c.is_empty());
@@ -78,9 +95,9 @@ impl Calculator for ReturnPriceDifference {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
-            info: &["accounting_policy"],
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &["accounting_policy", RULE_START],
             cards: &[],
             posted_cards: &["counterparty", "expense_item", "income_item"],
             tables: &[],
@@ -92,7 +109,7 @@ impl Calculator for ReturnPriceDifference {
     }
 
     fn watches(&self) -> &[&str] {
-        &["stock"]
+        &[STOCK]
     }
 
     // No `after`: the calculator reads the write-off valued by `inventory.costing` (derived `stock`
@@ -106,14 +123,31 @@ impl Calculator for ReturnPriceDifference {
         Writes {
             accounts: const {
                 &[
-                    engine::acc::SUPPLIERS.code(),
-                    engine::acc::FOREIGN_SUPPLIERS.code(),
-                    engine::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
-                    engine::acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
+                    module_sdk_ledger::acc::SUPPLIERS.code(),
+                    module_sdk_ledger::acc::FOREIGN_SUPPLIERS.code(),
+                    module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
+                    module_sdk_ledger::acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
                 ]
             },
             ..Writes::NOTHING
         }
+    }
+
+    fn before_repost(&self, ctx: &ReadCtx<'_>, recorder: &Id) -> Result<Option<KeptRows>> {
+        let lines = lines_of(ctx, recorder)?;
+        let amounts = |costs: &RowCosts| Ok(amounts(&lines, costs));
+        cost_steps::before_repost(
+            ctx,
+            CODE,
+            recorder,
+            STOCK,
+            &RETURN_DIFF_BY_COVER_DATE,
+            amounts,
+        )
+    }
+
+    fn verify(&self, tx: &mut DerivedTx<'_, '_>, org: &Id) -> Result<Vec<CalcDifference>> {
+        cost_steps::verify(self, tx, org, &RETURN_DIFF_BY_COVER_DATE)
     }
 
     fn recalc(
@@ -123,29 +157,9 @@ impl Calculator for ReturnPriceDifference {
         keys: &[DimKey],
         from: Moment,
     ) -> Result<()> {
-        let mut recorders: BTreeSet<Id> = BTreeSet::new();
-        let mut seen: BTreeSet<(Id, Id)> = BTreeSet::new();
-        for key in keys.iter().filter(|k| k.register == "stock") {
-            let (Some(wh), Some(item)) = (key.dim(0), key.dim(1)) else {
-                continue;
-            };
-            let (Ok(wh), Ok(item)) = (Id::parse(wh), Id::parse(item)) else {
-                continue;
-            };
-            if !seen.insert((wh, item)) {
-                continue;
-            }
-            for r in tx.costing_requests(
-                org,
-                Some(&engine::document::Loc::one(wh)),
-                Some(engine::typed::AnyItemRef(item)),
-                Some(MomentBound::Before(from)),
-            )? {
-                if return_line(&r.request)?.is_some() {
-                    recorders.insert(r.recorder_id);
-                }
-            }
-        }
+        let recorders = recorders_of_keys(tx, org, keys, from, &[STOCK], |req| {
+            Ok(return_line(req)?.is_some())
+        })?;
         for id in recorders {
             rebuild(tx, &id)?;
         }
@@ -153,35 +167,45 @@ impl Calculator for ReturnPriceDifference {
     }
 }
 
-/// Rebuilds the difference entries of one supplier return.
-fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
-    tx.delete_gl_entries(id, None)?;
-    let Some(doc) = tx.document_opt(id)? else {
-        return Ok(());
-    };
-    let mut lines: Vec<(i64, ReturnLine)> = Vec::new();
-    for r in tx.recorder_costing_requests(id)? {
+/// The price differences of the rows `lines` at the cost `costs` (none for a row not valued yet).
+fn differences(lines: &[(i64, ReturnLine)], costs: &RowCosts) -> ReturnDifferences {
+    return_differences(
+        lines
+            .iter()
+            .filter_map(|(line, l)| costs.get(line).map(|c| (l.net, *c))),
+    )
+}
+
+/// The return lines of a document by the line of the costing request.
+fn lines_of(ctx: &ReadCtx<'_>, recorder: &Id) -> Result<Vec<(i64, ReturnLine)>> {
+    let mut lines = Vec::new();
+    for r in ctx.recorder_costing_requests(recorder)? {
         if let Some(l) = return_line(&r.request)? {
             lines.push((r.request.line_no, l));
         }
     }
-    if lines.is_empty() {
+    Ok(lines)
+}
+
+/// The amounts of the entries at the cost `costs`.
+fn amounts(lines: &[(i64, ReturnLine)], costs: &RowCosts) -> Vec<Amount> {
+    let d = differences(lines, costs);
+    vec![d.gain, d.loss]
+}
+
+/// Rebuilds the difference entries of one supplier return: of its own cost at the return, and the
+/// change of each correction of the cost at the date of the receipt that made it.
+fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
+    let Some(doc) = tx.document_opt(id)? else {
+        tx.delete_gl_entries(id, None)?;
         return Ok(());
-    }
-    let mut cost_by_line: BTreeMap<i64, Amount> = BTreeMap::new();
-    for m in tx.recorder_movements(id)? {
-        if m.register == "stock" && m.sign < 0 && m.source != "primary" && m.source != CODE {
-            *cost_by_line.entry(m.line_no).or_insert(Amount::ZERO) += m
-                .row
-                .amount(engine::stock::register::StockRecord::F.amount.name())?;
-        }
-    }
-    // (net, cost) of every valued row
-    let valued: Vec<(Amount, Amount)> = lines
-        .iter()
-        .filter_map(|(line, l)| cost_by_line.get(line).map(|c| (l.net, *c)))
-        .collect();
-    if valued.is_empty() {
+    };
+    let lines = lines_of(&tx.read(), id)?;
+    // The former rule refused a receipt cheaper than the goods returned beyond the stock.
+    let rule = (&RETURN_DIFF_BY_COVER_DATE, FormerReversal::Refused);
+    let steps = cost_steps(tx, &doc, STOCK, rule, |costs| Ok(amounts(&lines, costs)))?;
+    tx.delete_gl_entries(id, None)?;
+    if lines.is_empty() || steps.is_empty() {
         return Ok(());
     }
     // The currency of the debt on 632 for a currency contract (the difference carries no amount in
@@ -199,39 +223,46 @@ fn rebuild(tx: &mut DerivedTx<'_, '_>, id: &Id) -> Result<()> {
     let gain = tx.require_catalog_by_code("income_item", RETURN_GAIN_ITEM)?;
     let loss = tx.require_catalog_by_code("expense_item", RETURN_LOSS_ITEM)?;
     // The payable of the party (632 for a nonresident also under a hryvnia contract).
-    let party = engine::settlements::foreign_accounts(tx, &cp)?;
-    let payable = engine::typed::Account::parse(acc.supplier_account(party), &chart)?;
-    let content = format!(
-        "Різниця між ціною повернення та собівартістю, {}",
-        doc.number
-    );
+    let party = module_sdk_ledger::settlements::foreign_accounts(tx, &cp)?;
+    let payable = module_sdk_ledger::typed::Account::parse(acc.supplier_account(party), &chart)?;
     let mut entries = Vec::new();
-    let d = return_differences(valued);
-    if d.gain.is_positive() {
-        let mut e = GlEntry::between(payable.clone(), acc.other_income.clone(), d.gain)
-            .dr_subs([cp, contract])
-            .cr_subs([gain.id]);
-        if let Some(c) = currency {
-            e = e.dr_cur(CurAmount::zero(c));
+    for step in steps {
+        let content = if step.correction {
+            format!(
+                "Коригування різниці між ціною повернення та собівартістю: товар, повернутий понад залишок, покрило надходження, {}",
+                doc.number
+            )
+        } else {
+            format!(
+                "Різниця між ціною повернення та собівартістю, {}",
+                doc.number
+            )
+        };
+        let before = differences(&lines, &step.before);
+        let after = differences(&lines, &step.after);
+        let (more_gain, more_loss) = (after.gain - before.gain, after.loss - before.loss);
+        if !more_gain.is_zero() {
+            let mut e = GlEntry::between(payable.clone(), acc.other_income.clone(), more_gain)
+                .dr_subs([cp, contract])
+                .cr_subs([gain.id]);
+            if let Some(c) = currency {
+                e = e.dr_cur(CurAmount::zero(c));
+            }
+            entries.push(e.content(content.clone()).at(step.at));
         }
-        entries.push(e);
-    }
-    if d.loss.is_positive() {
-        let mut e = GlEntry::between(acc.other_expense.clone(), payable.clone(), d.loss)
-            .dr_subs([loss.id])
-            .cr_subs([cp, contract]);
-        if let Some(c) = currency {
-            e = e.cr_cur(CurAmount::zero(c));
+        if !more_loss.is_zero() {
+            let mut e = GlEntry::between(acc.other_expense.clone(), payable.clone(), more_loss)
+                .dr_subs([loss.id])
+                .cr_subs([cp, contract]);
+            if let Some(c) = currency {
+                e = e.cr_cur(CurAmount::zero(c));
+            }
+            entries.push(e.content(content).at(step.at));
         }
-        entries.push(e);
     }
     let recorder = Recorder::of(&doc);
     for (line, entry) in (1i64..).zip(entries) {
-        tx.insert_gl_entry(
-            &recorder,
-            &entry.content(content.clone()).line(line),
-            &chart,
-        )?;
+        tx.insert_gl_entry(&recorder, &entry.line(line), &chart)?;
     }
     Ok(())
 }

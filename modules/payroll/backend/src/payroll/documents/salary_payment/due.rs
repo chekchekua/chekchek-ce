@@ -24,11 +24,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::payroll::documents::gph_act::GphActHeader;
-use engine::explain::{Explain, Subject};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
-use kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val};
+use crate::payroll::documents::gph_act::{GphActHeader, advance};
+use module_sdk_ledger::explain::{Explain, Subject};
+use module_sdk_ledger::kernel::trace::{Calc, DocRef, Reason, Source, Trace, Val};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Link;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use super::{Paid, PaymentLine, T_PAYMENTS, before, pay};
 use crate::payroll::domain::rules;
@@ -59,6 +60,9 @@ pub(super) struct Net {
     /// split by settlement account gives only a part of a field, so the source is then the document
     /// as a whole.
     fields: [bool; 4],
+    /// The storno of a vacation granted in advance above the limit of the deductions, paid to the
+    /// employee all the same (ч. 1 ст. 128 КЗпП; «До виплати» of the payroll counts it too).
+    storno_unwithheld: Amount,
 }
 
 /// The fields of the `taxes` row that the four amounts of a [`Net`] come from.
@@ -96,7 +100,15 @@ impl Net {
             doc: doc_ref(src),
             row,
             fields,
+            storno_unwithheld: Amount::ZERO,
         })
+    }
+
+    /// The net with the part of a vacation storno the payroll does not withhold.
+    pub fn with_storno_unwithheld(mut self, unwithheld: Amount) -> Net {
+        self.storno_unwithheld = unwithheld;
+        self.net += unwithheld;
+        self
     }
 
     /// The net as a calculation (rule `payroll.net_pay`): the amounts that are zero are left out,
@@ -122,7 +134,14 @@ impl Net {
                 Some(acc) => c.sub_nonzero(&acc, &x),
             });
         }
-        v.unwrap_or_else(|| rules::zero_t(c))
+        let net = v.unwrap_or_else(|| rules::zero_t(c));
+        if self.storno_unwithheld.is_zero() {
+            return net;
+        }
+        let kept = c.amount("stornoUnwithheld", self.storno_unwithheld, || {
+            Source::document(self.doc.clone())
+        });
+        c.add(&net, &kept)
     }
 
     /// The net as the nested trace `due` of a calculation.
@@ -230,7 +249,7 @@ impl Owed {
     /// nothing is read.
     pub fn left(
         &mut self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         emp: Id,
         account: &str,
@@ -297,11 +316,16 @@ impl Filled {
         r.write(f.employee, Ref::new(self.employee));
         pay::set_account(&mut r, &self.account);
         r.write(f.amount, self.amount);
-        r.write_opt(f.act, self.act.map(engine::typed::Link::new));
+        r.write_opt(f.act, self.act.map(Link::new));
         r
     }
 
-    fn is(&self, emp: Ref<engine::kinds::Employee>, account: &str, act: Option<AnyDocRef>) -> bool {
+    fn is(
+        &self,
+        emp: Ref<module_sdk_ledger::kinds::Employee>,
+        account: &str,
+        act: Option<AnyDocRef>,
+    ) -> bool {
         self.employee == emp.id() && self.account == account && self.act == act.map(|a| a.id())
     }
 }
@@ -315,31 +339,22 @@ pub(super) fn act_row(
     employee: Id,
     account: String,
     done: &Paid,
-    advance: &crate::payroll::documents::gph_act::advance::Taken,
+    taken: &advance::Taken,
 ) -> Result<Filled> {
     let to_pay = act
         .header
         .read(GphActHeader::F.to_pay)
         .map(Option::unwrap_or_default)?;
-    let raw = to_pay - advance.net() - done.amount;
+    let raw = to_pay - taken.net() - done.amount;
     let mut c = ex.calc();
     let due = c.amount("actToPay", to_pay, || {
         Source::document_field(doc_ref(act), "toPay")
     });
     // The advance paid to the performer before the act and taken by it.
-    let due = if advance.net().is_zero() {
+    let due = if taken.net().is_zero() {
         due
     } else {
-        let items: Vec<Val> = advance
-            .from
-            .iter()
-            .filter(|(_, _, parts)| !parts[0].is_zero())
-            .map(|(p, row, parts)| {
-                c.amount("advancePaid", parts[0], || {
-                    Source::document_field(doc_ref(p), format!("{T_PAYMENTS}/{row}/amount"))
-                })
-            })
-            .collect();
+        let items = advance::operands(&mut c, taken, "advancePaid", 0)?;
         let a = match items.len() {
             1 => items[0].clone(),
             _ => c.sum(&items),
@@ -347,7 +362,7 @@ pub(super) fn act_row(
         let v = c.sub(&due, &a);
         c.because(
             v,
-            Reason::new(r::PAYMENT_ADVANCE_OFFSET).param("advance", advance.net()),
+            Reason::new(r::PAYMENT_ADVANCE_OFFSET).param("advance", taken.net()),
         )
     };
     let paid = paid_t(&mut c, "paidBefore", &done.by, "amount", |b| b.amount);
@@ -374,7 +389,7 @@ pub(super) fn act_row(
 /// gets the warning reason `PAYMENT_BALANCE_SHORT`.
 pub(super) fn month_row(
     ex: Explain<'_>,
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     nets: &[Net],
     paid_by: &[PaidBy],
@@ -436,19 +451,19 @@ pub(super) fn opening_row(
     let paid: Amount = o.paid.iter().map(|b| b.amount).sum();
     let rest = o.balance - paid;
     let left = if rest.is_positive() {
-        owed.left(ctx, doc, o.employee, engine::acc::WAGES.code())?
+        owed.left(ctx, doc, o.employee, module_sdk_ledger::acc::WAGES.code())?
     } else {
         None
     };
     let raw = rest;
     let mut c = ex.calc();
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
+    // saturate: calendar arithmetic on a date the program accepts
+    // (module_sdk_ledger::kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
     let eve = o.start.pred_opt().unwrap_or(o.start);
     let b = c.amount("openingBalance", o.balance, || {
         Source::register(SETTLEMENTS)
             .filter("employee", o.employee)
-            .filter("account", engine::acc::WAGES.code())
+            .filter("account", module_sdk_ledger::acc::WAGES.code())
             .through(eve)
     });
     c.note(Reason::new(r::PAYMENT_OPENING_BALANCE).param("start", o.start));
@@ -458,7 +473,7 @@ pub(super) fn opening_row(
         .param("paid", paid);
     let v = rest_t(&mut c, &b, paid_v, reason);
     if left.is_some() {
-        owed.short_note(&mut c, &v, o.employee, engine::acc::WAGES.code());
+        owed.short_note(&mut c, &v, o.employee, module_sdk_ledger::acc::WAGES.code());
     }
     let v = nothing_due_t(&mut c, v);
     debug_assert_eq!(v.amount(), raw.max(Amount::ZERO));
@@ -466,11 +481,11 @@ pub(super) fn opening_row(
     if let Some(l) = left
         && due_now
     {
-        owed.set(o.employee, engine::acc::WAGES.code(), l - raw);
+        owed.set(o.employee, module_sdk_ledger::acc::WAGES.code(), l - raw);
     }
     Ok(Filled {
         employee: o.employee,
-        account: engine::acc::WAGES.code().into(),
+        account: module_sdk_ledger::acc::WAGES.code().into(),
         act: None,
         amount: v.amount(),
         due: due_now,

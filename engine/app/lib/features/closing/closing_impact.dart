@@ -8,7 +8,8 @@ import '../../core/models/models.dart';
 import 'closing_models.dart';
 
 // The baseline of a month (`ClosingBaseline`) is generated.
-export '../../core/models/server_enums.g.dart' show ClosingBaseline;
+export '../../core/models/server_enums.g.dart'
+    show ClosingBaseline, ResourceKind;
 
 /// Turnovers and the closing balance (debit − credit) of a leaf account.
 class ImpactFigures {
@@ -346,15 +347,74 @@ class ImpactProgress {
   }
 }
 
-/// A document whose rows differ after a trial repost (`integrity.repost.start`,
-/// run after an update): the program's rules changed in an update since it was
-/// posted, so reposting it gives different entries or movements.
+/// A figure of the books of a document that a repost changes: the turnover of
+/// an entry `(Дт, Кт)` or a resource of a register, by its analytics.
+class RepostChange {
+  const RepostChange({
+    this.dr,
+    this.cr,
+    this.register = '',
+    this.analytics = '',
+    this.measure = '',
+    this.kind = ResourceKind.amount,
+    this.before = '0',
+    this.after = '0',
+    this.delta = '0',
+  });
+
+  factory RepostChange.fromJson(JsonMap json) {
+    final r = JsonReader(json);
+    return RepostChange(
+      dr: r.optString('dr'),
+      cr: r.optString('cr'),
+      register: r.stringOr(r'register$', ''),
+      analytics: r.stringOr('analytics', ''),
+      measure: r.stringOr('measure', ''),
+      kind: ResourceKind.parse(r.optString('kind')) ?? ResourceKind.amount,
+      before: r.optDecimal('before') ?? '0',
+      after: r.optDecimal('after') ?? '0',
+      delta: r.optDecimal('delta') ?? '0',
+    );
+  }
+
+  /// The accounts of an entry; `null` for a movement of a register.
+  final String? dr;
+  final String? cr;
+
+  /// «Перша подія з ПДВ»; empty for an entry.
+  final String register;
+
+  /// The names of the analytics: «Дт Цукор, Основний склад; Кт ТОВ «Постач»».
+  final String analytics;
+
+  /// What is counted: «Сума», «Кількість», a resource of the register.
+  final String measure;
+  final ResourceKind kind;
+  final String before;
+  final String after;
+  final String delta;
+
+  /// «Дт 92 Кт 631», or the name of the register.
+  String get place => dr == null && cr == null
+      ? register
+      : [
+          if (dr != null && dr!.isNotEmpty) 'Дт $dr',
+          if (cr != null && cr!.isNotEmpty) 'Кт $cr',
+        ].join(' ');
+}
+
+/// A document whose rows differ after a trial repost (`integrity.repost.start`):
+/// since it was posted, the program's rules changed in an update, or a card it
+/// reads did, so reposting it gives different entries or movements.
 class RepostDifference {
   const RepostDifference({
     required this.document,
     this.title = '',
     this.date,
     this.sources = const [],
+    this.changes = const [],
+    this.changesTotal = 0,
+    this.sourceLabels = const [],
   });
 
   factory RepostDifference.fromJson(JsonMap json) {
@@ -364,6 +424,9 @@ class RepostDifference {
       title: r.stringOr(r'document$', ''),
       date: r.optString('date'),
       sources: r.stringList('sources'),
+      changes: [for (final c in r.mapList('changes')) RepostChange.fromJson(c)],
+      changesTotal: r.intOr('changesTotal', 0),
+      sourceLabels: r.stringList('sourceLabels'),
     );
   }
 
@@ -378,6 +441,30 @@ class RepostDifference {
   /// What differs: `primary` (the document's own entries), a calculator or a
   /// closing step.
   final List<String> sources;
+
+  /// The first figures that change; empty if only the texts or the marks of the
+  /// rows differ.
+  final List<RepostChange> changes;
+
+  /// How many figures change in all.
+  final int changesTotal;
+
+  /// [sources] in the words of the server, in their order; empty from an older
+  /// server.
+  final List<String> sourceLabels;
+
+  /// What differs, worded for the accountant: the document's own entries and
+  /// movements, and the names of the calculations that derive from it. A code
+  /// of the program is never shown.
+  String get what => {
+    for (final (i, s) in sources.indexed)
+      if (s == 'primary')
+        'проводки й рухи документа'
+      else if (sourceLabels.elementAtOrNull(i) case final label?)
+        'розрахунок «$label»'
+      else
+        'розрахунки за документом',
+  }.join(', ');
 }
 
 /// A document the trial repost refused, with the reason.

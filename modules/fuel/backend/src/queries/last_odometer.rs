@@ -1,12 +1,12 @@
 //! `fuel.odometer.get`: the odometer on return of the last posted waybill of a vehicle up to a
 //! day, or the reading at the start of accounting.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::core_catalogs::Vehicle;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use super::waybills::{WaybillRef, vehicle_waybills};
 use crate::documents::waybill::WaybillHeader;
@@ -45,7 +45,7 @@ pub struct LastOdometerResult {
 
 /// The last odometer reading of a vehicle up to `date` (`exclude` is the document being edited).
 pub fn last_odometer(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     org: &Id,
     vehicle: Ref<Vehicle>,
     date: Date,

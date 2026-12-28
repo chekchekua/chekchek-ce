@@ -2,14 +2,14 @@
 //! (simulator). The result is registration, suspension or rejection, with the deadline and the
 //! penalty for late registration (п. 201.10 ПКУ, ст. 120¹ ПКУ).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::invoices::registers::erpn::simulator::{self, Registration};
 
-engine::input! {
+module_sdk_ledger::input! {
     /// `{id, date?}` of the ЄРПН actions (`date`: the day of the action, today by default).
     #[derive(Debug)]
     pub struct ErpnSubmitInput {
@@ -26,12 +26,13 @@ impl Command for ErpnSubmit {
     /// change of the document, so it needs `RUN` (the access plan baseline).
     const ACCESS: Access = Access::processor("vat.registry", ProcAction::Run);
     const DESCRIPTION: &'static str = "Надіслати ПН / РК на реєстрацію в ЄРПН (симулятор)";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["vat.taxInvoice.generate"],
         next: &["vat.erpnStatus.list"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
-    const STABILITY: engine::usecase::Stability = engine::usecase::Stability::Beta;
+    const STABILITY: module_sdk_ledger::usecase::Stability =
+        module_sdk_ledger::usecase::Stability::Beta;
     const LABELS: &'static [(&'static str, &'static str)] = super::ERPN_LABELS;
     /// No such document (1004); not a posted issued tax document (1006); the registration date is
     /// in a closed period (1002).
@@ -50,7 +51,7 @@ impl Command for ErpnSubmit {
     type Output = Registration;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<simulator::SubmitResult>()
+        module_sdk_ledger::usecase::result_schema_of::<simulator::SubmitResult>()
     }
 
     fn respond(&self, done: &Registration, ctx: &dyn InteractiveReads) -> Result<Value> {

@@ -336,6 +336,33 @@ impl<'s, E: Extension> ExtRow<'s, E> {
         }
         Ok(())
     }
+
+    /// As [`Self::keep_stored`] for a field or a table of `E::FILLS`, exactly as stored: what the
+    /// stored card does not have goes away, so the value the card showed is never stored.
+    pub(crate) fn restore_stored(
+        &mut self,
+        r: &dyn PostingReads,
+        field: super::TargetField<E::On>,
+    ) -> Result<()> {
+        let name = field.name();
+        if !E::FILLS.iter().any(|f| f.name() == name) {
+            return Err(self.refuse(format!(
+                "поле власника «{name}» не назване в FILLS розширення"
+            )));
+        }
+        let Some(stored) = self.subject.stored_head(r) else {
+            return Err(self.refuse(format!(
+                "у документа немає обчислюваних полів власника («{name}»)"
+            )));
+        };
+        let value = stored?.and_then(|mut data| data.remove(name));
+        let head = self.subject.head_mut();
+        match value {
+            Some(value) => head.insert(name.to_string(), value),
+            None => head.remove(name),
+        };
+        Ok(())
+    }
 }
 
 #[cfg(test)]

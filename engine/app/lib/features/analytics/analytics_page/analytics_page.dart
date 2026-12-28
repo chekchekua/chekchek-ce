@@ -14,7 +14,7 @@ import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/fields/field_editor/field_editor.dart';
 import '../../../core/ui/list_builder/list_builder.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../analytics_api.dart';
 import '../analytics_rule_dialog/analytics_rule_dialog.dart';
 
@@ -220,11 +220,13 @@ class _AnalyticsRulesViewState extends ConsumerState<AnalyticsRulesView> {
     AnalyticsRuleRow row,
     bool switchOff,
   ) async {
-    final today = ref.read(businessTodayProvider);
+    // The list may be opened on another date: a change of what it shows starts
+    // on that date.
+    final String date = _date ?? ref.read(businessTodayProvider);
     final saved = await showAnalyticsRuleDialog(
       context,
       org: org,
-      today: today,
+      today: date,
       type: row.type,
       rules: rules,
       switchOff: switchOff,

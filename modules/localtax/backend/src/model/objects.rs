@@ -4,14 +4,16 @@
 //! object, an empty expense account means 92) and references are typed.
 
 use chrono::NaiveDate;
-use engine::assets::FixedAsset;
-use engine::core_catalogs::{Vehicle, VehicleData, VehicleFuel};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref};
-use kernel::{Exact, Katottg, Percent, Share, Year};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::{Vehicle, VehicleData, VehicleFuel};
+use module_sdk_ledger::kernel::{Exact, Katottg, Percent, Share, Year};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref};
 
 use super::catalogs::common::RELIEFS;
-use super::catalogs::land_plot::{LandExemption, NGO_BY_YEAR, NgoUnit};
+use super::catalogs::land_plot::{
+    AGRICULTURAL_SECTION, LandExemption, LandUse, NGO_BY_YEAR, NgoUnit,
+};
 use super::catalogs::real_estate::DwellingKind;
 use super::catalogs::territorial_community::{LAND_RATES, PROPERTY_RATES};
 use super::catalogs::{
@@ -33,6 +35,8 @@ pub struct LandRate {
     pub purpose: String,
     /// `None` means every kind of right.
     pub right_kind: Option<RightKind>,
+    /// `None` means every kind of land.
+    pub land_use: Option<LandUse>,
     pub with_ngo: bool,
     /// % НГО.
     pub rate: Percent,
@@ -56,7 +60,7 @@ pub struct Community {
     pub name: String,
     pub katottg: Katottg,
     /// The tax office of the declarations (`taxOffice`).
-    pub tax_office: Option<Ref<engine::core_catalogs::TaxOfficeCatalog>>,
+    pub tax_office: Option<Ref<module_sdk_ledger::core_catalogs::TaxOfficeCatalog>>,
     pub land_rates: Vec<LandRate>,
     pub property_rates: Vec<PropertyRate>,
     pub budget_iban: String,
@@ -75,6 +79,7 @@ impl Community {
                 // saturate: a row without a purpose matches none
                 purpose: r.purpose.unwrap_or_default().trim().to_string(),
                 right_kind: r.right_kind,
+                land_use: r.land_use,
                 with_ngo: r.with_ngo != Some(false),
                 rate,
                 // saturate: a blank council decision stays blank
@@ -116,16 +121,18 @@ impl Community {
         Self::from_item(&ctx.catalog_item_of(COMMUNITY, id)?)
     }
 
-    /// The land rate for a plot of `purpose` and the kind of right `right` on `date`. A row with
-    /// the full code beats a row for the section, a row for that kind of right beats a row for all
-    /// kinds, and then the latest decision wins.
+    /// The land rate for `plot` held by the right `right` on `date`. A row with the full code beats
+    /// a row for the section, a row for that kind of land beats a row for all kinds, then a row for
+    /// that kind of right beats a row for all kinds, and then the latest decision wins.
     pub fn land_rate(
         &self,
-        purpose: &str,
+        plot: &Plot,
         right: RightKind,
         with_ngo: bool,
         date: NaiveDate,
     ) -> Option<&LandRate> {
+        let purpose = plot.purpose.as_str();
+        let land_use = plot.land_use();
         // saturate: a purpose shorter than its section has none
         let section = purpose.get(..2).unwrap_or_default();
         self.land_rates
@@ -133,7 +140,15 @@ impl Community {
             .filter(|r| r.valid_from <= date && r.with_ngo == with_ngo)
             .filter(|r| r.purpose == purpose || r.purpose == section)
             .filter(|r| r.right_kind.is_none_or(|k| k == right))
-            .max_by_key(|r| (r.purpose == purpose, r.right_kind.is_some(), r.valid_from))
+            .filter(|r| r.land_use.is_none_or(|k| k == land_use))
+            .max_by_key(|r| {
+                (
+                    r.purpose == purpose,
+                    r.land_use.is_some(),
+                    r.right_kind.is_some(),
+                    r.valid_from,
+                )
+            })
     }
 
     /// The property rate for a class on `date`: the longest matching prefix of the class, then
@@ -194,6 +209,13 @@ pub struct PlotArea {
     pub sqm: Option<SquareMeters>,
 }
 
+impl PlotArea {
+    /// The area in hectares, whichever unit the card gives it in.
+    pub fn hectares(&self) -> Option<Exact> {
+        self.ha.or(self.sqm.map(|s| s.to_ha())).map(|h| h.value())
+    }
+}
+
 /// A land plot.
 #[derive(Debug, Clone)]
 pub struct Plot {
@@ -204,6 +226,8 @@ pub struct Plot {
     pub address: String,
     pub cadastral: String,
     pub purpose: String,
+    /// The kind of the land that the card names ([`Plot::land_use`]).
+    pub land_use: Option<LandUse>,
     pub right: RightKind,
     pub right_document: String,
     pub right_doc_number: String,
@@ -211,8 +235,8 @@ pub struct Plot {
     pub right_reg_number: String,
     pub right_end: Option<NaiveDate>,
     pub area: PlotArea,
-    /// `true`: the НГО is per hectare.
-    pub ngo_per_ha: bool,
+    /// The unit of area of the НГО; `None` is a square metre.
+    pub ngo_unit: Option<NgoUnit>,
     pub ngo_per_unit: Option<Valuation>,
     pub ngo_year: Option<Year>,
     pub arable_ngo: Option<Valuation>,
@@ -233,6 +257,9 @@ pub struct Plot {
     pub expense: Expense,
     pub reliefs: Vec<Relief>,
     pub exemption: Option<LandExemption>,
+    /// The plot is leased out or not used: the land tax is due on the single tax too.
+    pub outside_business: bool,
+    pub inside_settlement: bool,
     pub asset: Option<Ref<FixedAsset>>,
 }
 
@@ -260,6 +287,7 @@ impl Plot {
                 .unwrap_or_default(),
             cadastral: text(d.cadastral_number),
             purpose: text(d.purpose),
+            land_use: d.land_use,
             // The card requires the kind of right: ownership and use are taxed by different rules
             // (ПКУ ст. 269, 288), so a blank kind does not mean an owned plot.
             right: required(d.right_kind, f.right_kind.name(), f.right_kind.label())?,
@@ -273,7 +301,7 @@ impl Plot {
                 ha: d.area_ha,
                 sqm: d.area_sqm,
             },
-            ngo_per_ha: d.ngo_unit == Some(NgoUnit::Ha),
+            ngo_unit: d.ngo_unit,
             ngo_per_unit: d.ngo_per_unit,
             ngo_year: d.ngo_year,
             arable_ngo: d.arable_ngo_per_ha,
@@ -288,20 +316,40 @@ impl Plot {
             expense: Expense::of_address(d.expense.as_ref(), None)?,
             reliefs: reliefs(&item.data)?,
             exemption: d.exemption,
+            outside_business: d.outside_business == Some(true),
+            inside_settlement: d.inside_settlement == Some(true),
             asset: d.asset,
         })
     }
 
-    /// The plot is not taxed (ст. 282, 283 ПКУ).
+    /// The holder pays nothing for the plot: it is not taxed (ст. 282, 283 ПКУ), or its private
+    /// owner pays (ст. 269 ПКУ).
     pub fn exempt(&self) -> bool {
-        self.exemption.is_some()
+        self.exemption.is_some() || self.right == RightKind::PrivateLease
+    }
+
+    /// Whether a payer of the single tax owes no land tax for the plot: it is used in the business
+    /// (пп. 4 п. 297.1 ПКУ). The rent for land of the state and of communities stays.
+    pub fn free_on_single_tax(&self) -> bool {
+        self.kind() == LandKind::Tax && !self.outside_business
+    }
+
+    /// Whether the plot is out of the minimum tax liability (п. 38-1.2 ПКУ): the ground of its
+    /// exemption, or a plot of a natural person (an entrepreneur too) inside a settlement.
+    pub fn without_mpz(&self, natural_person: bool) -> bool {
+        self.exemption == Some(LandExemption::St283WithoutMpz)
+            || natural_person && self.inside_settlement
     }
 
     /// Land tax (owner, permanent user, owner of a share) or rent (lessee).
     pub fn kind(&self) -> LandKind {
         match self.right {
             RightKind::Lease => LandKind::Rent,
-            RightKind::Ownership | RightKind::PermanentUse | RightKind::Share => LandKind::Tax,
+            // A private lease has no land payment at all (`exempt`).
+            RightKind::Ownership
+            | RightKind::PermanentUse
+            | RightKind::Share
+            | RightKind::PrivateLease => LandKind::Tax,
         }
     }
 
@@ -311,9 +359,38 @@ impl Plot {
         self.ngo_per_unit.is_some() || !self.ngo_by_year.is_empty()
     }
 
-    /// КВЦПЗ section 01 — agricultural land (сільськогосподарські угіддя, МПЗ).
+    /// The area in hectares. The card requires one; a plot without it has no area and no liability.
+    pub fn area_hectares(&self) -> Exact {
+        match self.area.hectares() {
+            Some(area) => area,
+            None => Exact::ZERO,
+        }
+    }
+
+    /// The arable part of the area, hectares: zero when the card names none.
+    pub fn arable_hectares(&self) -> Exact {
+        match self.arable_area {
+            Some(area) => area.value(),
+            None => Exact::ZERO,
+        }
+    }
+
+    /// The kind of the land by the purpose and the card.
+    pub fn land_use(&self) -> LandUse {
+        let agricultural_land = self
+            .purpose
+            .strip_prefix(AGRICULTURAL_SECTION)
+            .is_some_and(|rest| rest.starts_with('.'));
+        if agricultural_land && self.land_use != Some(LandUse::NotAgricultural) {
+            LandUse::Agricultural
+        } else {
+            LandUse::NotAgricultural
+        }
+    }
+
+    /// «Сільськогосподарські угіддя» (пп. 14.1.233 ПКУ): МПЗ is for them only (пп. 14.1.114-2).
     pub fn is_agricultural(&self) -> bool {
-        self.purpose.starts_with("01.")
+        self.land_use() == LandUse::Agricultural
     }
 
     /// The area of the card as entered: in hectares or in square metres (for the reports).
@@ -330,7 +407,7 @@ impl Plot {
 /// The council's land tax rate for a plot on a date: the rate for owners of the same purpose (for
 /// comparing a rent with the tax, пп. 288.5.1 ПКУ).
 pub fn land_tax_rate_for(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     plot: &Plot,
     date: NaiveDate,
 ) -> Result<Option<Percent>> {
@@ -339,7 +416,7 @@ pub fn land_tax_rate_for(
     };
     let c = Community::from_item(&c)?;
     Ok(
-        c.land_rate(&plot.purpose, RightKind::Ownership, plot.has_ngo(), date)
+        c.land_rate(plot, RightKind::Ownership, plot.has_ngo(), date)
             .map(|r| r.rate),
     )
 }
@@ -569,6 +646,11 @@ pub fn cars(ctx: &dyn PostingReads, org: &Id) -> Result<Vec<Car>> {
 
 /// Items in the order they were entered (by code), as the rows of the declarations.
 fn by_code(mut items: Vec<CatalogItem>) -> Vec<CatalogItem> {
-    items.sort_by_cached_key(|i| (i.code.clone(), engine::catalog::uk_sort_key(&i.name)));
+    items.sort_by_cached_key(|i| {
+        (
+            i.code.clone(),
+            module_sdk_ledger::catalog::uk_sort_key(&i.name),
+        )
+    });
     items
 }

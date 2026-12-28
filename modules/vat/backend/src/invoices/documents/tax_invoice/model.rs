@@ -3,25 +3,25 @@
 //! conditions of the counterparty and the contract are the functions of [`super::meta`].
 
 use chrono::NaiveDate;
-use engine::kinds::{Contract, Counterparty};
-use engine::links::{Consolidates, TaxDocument};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{AnyDoc, DocFields, Link, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty, CounterpartyBranch};
+use module_sdk_ledger::links::{Consolidates, TaxDocument};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDoc, DocFields, Link, Ref};
 
 use crate::invoices::documents::rows::{InvoiceTables, InvoiceTotals};
 use crate::invoices::queries::compensating::{USAGE_HINT, USAGE_LABEL};
 use crate::model::codes::{Consolidated, CreditUsage, FirstEvent};
 use crate::model::reasons::ReasonType;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Податкова накладна» (`vat.tax_invoice`). Posting writes `vat.invoices` (out, invoice) but
     /// no entry for the VAT amount: the document of the first event booked the liability. The
     /// exception is a tax invoice of type 14: it books its liability and, once registered, gives
     /// the tax credit.
     pub TaxInvoice = "vat.tax_invoice"
 );
-engine::typed_document!(TaxInvoice => header = TaxInvoiceHeader, tables = InvoiceTables, totals = InvoiceTotals);
+module_sdk_ledger::typed_document!(TaxInvoice => header = TaxInvoiceHeader, tables = InvoiceTables, totals = InvoiceTotals);
 
 /// The header of «Податкова накладна».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -34,7 +34,7 @@ pub struct TaxInvoiceHeader {
     #[field(
         key,
         label = "Отримувач (покупець)",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         hint = "Покупець, якому видається ПН. Для ПН типу 14 (послуги нерезидента) тут — нерезидент-постачальник. Порожнім лишається лише для ПН, отримувачем якої є сам платник (типи 03–06, 08–10, 13, 15)",
         meta = super::meta::counterparty_choices,
         party(
@@ -46,6 +46,17 @@ pub struct TaxInvoiceHeader {
     pub counterparty: Option<Ref<Counterparty>>,
     #[field(key, label = "Договір", meta = super::meta::contract_choices)]
     pub contract: Option<Ref<Contract>>,
+    /// The branch that is the party of the contract on behalf of the buyer (Порядок № 1307, п. 1,
+    /// 7): its number goes to `HFBUY` and its name after the name of the company.
+    #[field(
+        label = "Філія покупця",
+        ctor = module_sdk_ledger::core_catalogs::deal_branch_ref(
+            Self::F.counterparty.name(),
+            Self::F.contract.name()
+        ),
+        hint = "Якщо стороною договору від імені покупця є його філія: у ПН ідуть її номер і назва, а ІПН і код — головного підприємства. Нова ПН бере філію з документа відвантаження або з договору"
+    )]
+    pub buyer_branch: Option<Ref<CounterpartyBranch>>,
     #[field(
         label = "Порядковий номер ПН",
         plain,
@@ -88,6 +99,13 @@ pub struct TaxInvoiceHeader {
     pub customs_declaration_number: Option<String>,
     #[field(label = "Митна декларація: дата")]
     pub customs_declaration_date: Option<NaiveDate>,
+    /// The norm of an exemption that the handbooks of the ДПС do not have yet (`R003G10S`): the
+    /// field that accompanies the conditional code of the benefit (Порядок № 1307 п. 16 пп. 7).
+    #[field(
+        label = "Норма звільнення від ПДВ",
+        hint = "Лише для пільги, якої в довідниках ДПС ще немає (код 99999999): пункт, стаття, підрозділ, розділ ПКУ або міжнародний договір, за якими операцію звільнено. Порожнє — підстава звільнення з договору"
+    )]
+    pub benefit_norm: Option<String>,
     #[field(
         label = "Документ першої події",
         ctor = reference("document"),
@@ -99,10 +117,6 @@ pub struct TaxInvoiceHeader {
     /// the retail days): written by the generator, not a field of the form.
     #[field(no_meta, default)]
     pub source_documents: Vec<Link<Consolidates, AnyDoc>>,
-    /// The goods of a row need the VIN codes or IMEI of their units
-    /// ([`crate::invoices::documents::unit_codes::shown`]): shows the column «VIN / IMEI».
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
 }
 
 impl TaxInvoiceHeader {

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::columns::{self as col, Cells};
 use super::params::{PeriodParams, read};
+use super::quantities::{self, LevelQuantities, Quantities};
 use super::{
     Column, Drill, Report, ReportResult, ReportRow, RowStyle, period_subtitle, put_balance,
     split_net, std_params,
@@ -20,7 +21,7 @@ use crate::error::{Error, FieldError, Result};
 use crate::fields::Fields;
 use crate::gl::{AccountQuery, EntryQuery, StoredGlEntry, SubcontoDetail, split_balance};
 use crate::meta::ReportMeta;
-use crate::platform::ledger::analytics_read::AllocationPairs;
+use crate::platform::ledger::analytics_read::{AllocationPairs, AnalyticSides, SideHas};
 use crate::platform::ledger::saldo::AccountSaldo;
 use crate::typed::{Account, AnyDocRef, FieldSet, Ref, ReportParams, SubcontoValue};
 
@@ -635,6 +636,8 @@ struct TbCtx<'a, 'c> {
     /// «Валютна сума»: the currency accounts by currency, with the accounts themselves at index 0
     /// and level `k` of the detail at index `k`; empty if the indicator is off.
     currency: Vec<CurrencyMap>,
+    /// «Кількість»: the quantities by the same levels; empty if the indicator is off.
+    quantity: Vec<LevelQuantities>,
     show_sub: bool,
     org: Id,
     from: kernel::Date,
@@ -720,6 +723,22 @@ impl TbCtx<'_, '_> {
         }
     }
 
+    /// Adds «Кількість» to a row of the leaf account `code` at level `k` with the subconto key
+    /// `key`.
+    fn with_quantity(
+        &self,
+        row: ReportRow,
+        code: &str,
+        (k, key): (usize, &[Option<String>; 3]),
+        flow: bool,
+    ) -> Result<ReportRow> {
+        let Some(level) = self.quantity.get(k) else {
+            return Ok(row);
+        };
+        let of = level.get(&(code.to_string(), key.clone()));
+        quantities::with_quantities(self.ctx, row, of, flow)
+    }
+
     fn drill(&self, account: &str, subs: Value) -> Drill {
         Drill::report(
             AccountCard::CODE,
@@ -739,9 +758,9 @@ impl TbCtx<'_, '_> {
         k: usize,
         prefix: &[Option<String>],
         level: u32,
-    ) -> Vec<ReportRow> {
+    ) -> Result<Vec<ReportRow>> {
         let Some(map) = self.levels.get(k) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let flow = d.flow(k);
         let mut out = Vec::new();
@@ -773,19 +792,22 @@ impl TbCtx<'_, '_> {
                 .drill_cells(&[col::NAME.key()], &drill)
                 .drill_cells(&saldo_keys(), &drill);
             if k < d.levels.len() {
-                row.children = self.sub_rows(code, d, k + 1, &sub[..k], level + 1);
+                row.children = self.sub_rows(code, d, k + 1, &sub[..k], level + 1)?;
             }
             row = self.with_currency(row, code, (k, sub), flow, &drill);
+            row = self.with_quantity(row, code, (k, sub), flow)?;
             out.push(((value.is_none(), crate::catalog::uk_sort_key(&name)), row));
         }
         // As BAS: the values of a level by their names; the entries without a value last, as the
         // journal-order puts them.
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        out.into_iter().map(|(_, r)| r).collect()
+        Ok(out.into_iter().map(|(_, r)| r).collect())
     }
 
-    fn node(&self, code: &str, level: u32) -> Option<(ReportRow, Saldo)> {
-        let acc = self.chart.get(code)?;
+    fn node(&self, code: &str, level: u32) -> Result<Option<(ReportRow, Saldo)>> {
+        let Some(acc) = self.chart.get(code) else {
+            return Ok(None);
+        };
         let leaf = self.chart.is_leaf(code);
         let (saldo, children) = if leaf {
             let s = self.levels[0]
@@ -797,14 +819,14 @@ impl TbCtx<'_, '_> {
             let children = if d.levels.is_empty() {
                 Vec::new()
             } else {
-                self.sub_rows(code, &d, 1, &[], level + 1)
+                self.sub_rows(code, &d, 1, &[], level + 1)?
             };
             (s, children)
         } else {
             let mut s = Saldo::default();
             let mut children = Vec::new();
             for ch in self.chart.children(code) {
-                if let Some((row, cs)) = self.node(ch, level + 1) {
+                if let Some((row, cs)) = self.node(ch, level + 1)? {
                     s.add(&cs);
                     children.push(row);
                 }
@@ -812,7 +834,7 @@ impl TbCtx<'_, '_> {
             (s, children)
         };
         if saldo.is_zero() && children.is_empty() {
-            return None;
+            return Ok(None);
         }
         let drill = self.drill(code, json!({}));
         let mut row = ReportRow::new(level)
@@ -830,8 +852,9 @@ impl TbCtx<'_, '_> {
         }
         if leaf {
             row = self.with_currency(row, code, (0, &Default::default()), false, &drill);
+            row = self.with_quantity(row, code, (0, &Default::default()), false)?;
         }
-        Some((row, saldo))
+        Ok(Some((row, saldo)))
     }
 }
 
@@ -852,6 +875,9 @@ pub struct TrialBalanceParams {
     /// BAS «Показники: Валютна сума».
     #[field(label = "Валютна сума", hint = CURRENCY_HINT)]
     pub show_currency: Option<bool>,
+    /// BAS «Показники: Кількість».
+    #[field(label = "Кількість", hint = QUANTITY_HINT)]
+    pub show_quantity: Option<bool>,
     /// If missing, the turnovers of the accounts leave out the internal turnovers of an allocation.
     #[field(label = "Показати внутрішні обороти розподілу", hint = INTERNAL_HINT)]
     pub show_internal: Option<bool>,
@@ -911,6 +937,9 @@ fn is_internal(e: &StoredGlEntry) -> bool {
 
 /// The hint of «Валютна сума» of the ОСВ.
 const CURRENCY_HINT: &str = "Сальдо й обороти у валюті для валютних рахунків, за валютами";
+
+/// The hint of «Кількість» of the ОСВ.
+const QUANTITY_HINT: &str = "Кількість на початок, обороти й на кінець для кількісних рахунків; рядок з різними одиницями виміру її не має";
 
 impl Report for TrialBalance {
     fn meta(&self) -> ReportMeta {
@@ -1020,6 +1049,15 @@ impl Report for TrialBalance {
         } else {
             Vec::new()
         };
+        let show_quantity = p.show_quantity == Some(true);
+        let quantity = if show_quantity {
+            let all = Quantities::read(ctx, &org, &q, (from, to), &chart)?;
+            (0..=depth.min(3))
+                .map(|k| all.level(level_key(&chart, &detail, k, false)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let names = ctx.names();
         let tb = TbCtx {
             ctx,
@@ -1028,6 +1066,7 @@ impl Report for TrialBalance {
             detail,
             details,
             currency,
+            quantity,
             show_sub,
             org,
             from,
@@ -1050,6 +1089,9 @@ impl Report for TrialBalance {
         if show_currency {
             first.extend(currency_columns());
         }
+        if show_quantity {
+            first.extend(quantities::columns());
+        }
         let mut result = ReportResult::new(
             title,
             format!("{org_name}, {}", period_subtitle(from, to)),
@@ -1058,7 +1100,7 @@ impl Report for TrialBalance {
         let mut total = Saldo::default();
         let mut off_rows = Vec::new();
         for code in roots {
-            if let Some((row, s)) = tb.node(&code, 0) {
+            if let Some((row, s)) = tb.node(&code, 0)? {
                 if chart.get(&code).is_some_and(|a| a.off_balance) {
                     off_rows.push(row);
                 } else {
@@ -1105,6 +1147,9 @@ fn foreign(code: Option<&str>) -> Option<String> {
 struct CurrencyCard {
     /// Net balance (Dt − Kt) in each currency of the card.
     balance: BTreeMap<String, Amount>,
+    /// The turnovers in the currencies of the rows: they add up only in one currency.
+    debit: Amount,
+    credit: Amount,
 }
 
 impl CurrencyCard {
@@ -1128,6 +1173,51 @@ impl CurrencyCard {
                 .state()
                 .currency_of(&col::CURRENCY),
         ]
+    }
+
+    /// Whether the card has no currency.
+    fn is_empty(&self) -> bool {
+        self.balance.is_empty()
+    }
+
+    /// Moves the balances by an entry and puts its amounts in the currency on `row`; `flow` is a
+    /// card without balances.
+    fn entry_cells(&mut self, mut row: ReportRow, side: &CardEntry<'_>, flow: bool) -> ReportRow {
+        let e = &side.stored.entry;
+        let dr_cur = foreign(e.dr_currency_code().as_deref()).filter(|_| side.debit);
+        let cr_cur = foreign(e.cr_currency_code().as_deref()).filter(|_| side.credit);
+        // saturate: an entry without a currency amount of the debit moves no currency
+        let dr_amount = e.dr_cur_amount().unwrap_or(Amount::ZERO);
+        // saturate: an entry without a currency amount of the credit moves no currency
+        let cr_amount = e.cr_cur_amount().unwrap_or(Amount::ZERO);
+        if let Some(c) = &dr_cur {
+            *self.balance.entry(c.clone()).or_default() += dr_amount;
+        }
+        if let Some(c) = &cr_cur {
+            *self.balance.entry(c.clone()).or_default() -= cr_amount;
+        }
+        // The row currency: of its side in the account (of the debit when both sides are in it).
+        let Some(currency) = dr_cur.as_ref().or(cr_cur.as_ref()) else {
+            return row;
+        };
+        if dr_cur.as_ref() == Some(currency) {
+            row = row.sum(&col::CUR_DEBIT, dr_amount);
+            self.debit += dr_amount;
+        }
+        if cr_cur.as_ref() == Some(currency) {
+            row = row.sum(&col::CUR_CREDIT, cr_amount);
+            self.credit += cr_amount;
+        }
+        let row = if flow {
+            row.text(&col::CURRENCY, currency.as_str())
+        } else {
+            self.balance_cells(row, currency)
+        };
+        row.drill_row(
+            col::DOCUMENT.key(),
+            &[col::CUR_DEBIT.key(), col::CUR_CREDIT.key()],
+            &Drill::document(side.stored.recorder_id),
+        )
     }
 
     /// The balance cells of `currency` on a row.
@@ -1255,8 +1345,7 @@ fn analytic_filters(
     ty: Option<&str>,
     value: Option<&SubcontoValue>,
     cost_object: Option<&Ref<crate::accounting::analytics::AnalyticObject>>,
-) -> Result<Vec<crate::platform::ledger::analytics_read::SideHas>> {
-    use crate::platform::ledger::analytics_read::SideHas;
+) -> Result<Vec<SideHas>> {
     let mut out = Vec::new();
     match (ty, value) {
         (Some(t), Some(v)) => {
@@ -1287,104 +1376,242 @@ impl Report for AccountCard {
         // saturate: the option is not given, so the default report is built, without the internal
         // turnovers of an allocation
         let show_internal = p.show_internal.unwrap_or(false);
+        let card = CardScope::of(ctx, &p)?;
+        let stored = card.stored_entries()?;
+        let entries = card.entries(&stored, show_internal);
+        let mut cur = card.currencies(&entries)?;
+        let currency_card = !cur.is_empty();
+        let mut result = ReportResult::new(
+            format!(
+                "Картка рахунку {} «{}»",
+                card.account.code, card.account.name
+            ),
+            card.subtitle()?,
+            card.columns(&entries, &cur),
+        );
+
+        let (open_dr, open_cr) = split_net(card.open);
+        if !card.flow {
+            let label = "Сальдо на початок";
+            let opening = total_row(label).pair(&col::BAL_DR, &col::BAL_CR, open_dr, open_cr);
+            result.rows.extend(cur.balance_rows(opening, label));
+        }
+        let mut balance = card.open;
+        let (mut debit, mut credit) = (Amount::ZERO, Amount::ZERO);
+        let mut titles = DocTitles::default();
+        for side in &entries {
+            let (dr, cr) = side.amounts();
+            balance = balance + dr - cr;
+            debit += dr;
+            credit += cr;
+            let title = titles.of(ctx, side.stored.recorder_id)?;
+            let mut row = card.entry_row(side, title, balance);
+            if currency_card {
+                row = cur.entry_cells(row, side, card.flow);
+            }
+            result.rows.push(row);
+        }
+
+        let mut turnovers = total_row("Обороти за період")
+            .sum(&col::DEBIT, debit)
+            .sum(&col::CREDIT, credit);
+        // The turnovers in a currency add up only in one currency.
+        if let [one] = cur.balance.keys().collect::<Vec<_>>().as_slice() {
+            turnovers = turnovers
+                .text(&col::CURRENCY, one.as_str())
+                .sum(&col::CUR_DEBIT, cur.debit)
+                .sum(&col::CUR_CREDIT, cur.credit);
+            result.totals.put(col::CUR_DEBIT.key(), cur.debit);
+            result.totals.put(col::CUR_CREDIT.key(), cur.credit);
+        }
+        result.rows.push(turnovers);
+        if card.flow {
+            result.totals.put(col::DEBIT.key(), debit);
+            result.totals.put(col::CREDIT.key(), credit);
+            return Ok(result);
+        }
+        let (close_dr, close_cr) = split_net(balance);
+        let label = "Сальдо на кінець";
+        let closing = total_row(label).pair(&col::BAL_DR, &col::BAL_CR, close_dr, close_cr);
+        result.rows.extend(cur.balance_rows(closing, label));
+        put_balance(
+            &mut result.totals,
+            col::OPEN_DR.key(),
+            col::OPEN_CR.key(),
+            open_dr,
+            open_cr,
+        );
+        result.totals.put(col::DEBIT.key(), debit);
+        result.totals.put(col::CREDIT.key(), credit);
+        put_balance(
+            &mut result.totals,
+            col::CLOSE_DR.key(),
+            col::CLOSE_CR.key(),
+            close_dr,
+            close_cr,
+        );
+        Ok(result)
+    }
+}
+
+/// A row of a balance or of the turnovers of a card.
+fn total_row(label: &str) -> ReportRow {
+    ReportRow::new(0)
+        .style(RowStyle::Total)
+        .text(&col::DOCUMENT, label)
+}
+
+/// An entry of a card with the sides that are in it (at least one).
+struct CardEntry<'a> {
+    stored: &'a StoredGlEntry,
+    debit: bool,
+    credit: bool,
+}
+
+impl CardEntry<'_> {
+    /// The debit and the credit turnover of the card by the entry.
+    fn amounts(&self) -> (Amount, Amount) {
+        let amount = self.stored.entry.amount;
+        (
+            if self.debit { amount } else { Amount::ZERO },
+            if self.credit { amount } else { Amount::ZERO },
+        )
+    }
+}
+
+/// What a card of an account shows: the account with its filters and the period.
+struct CardScope<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: Id,
+    from: kernel::Date,
+    to: kernel::Date,
+    account: crate::accounts::Account,
+    /// The account with its sub-accounts.
+    codes: HashSet<String>,
+    subs: [Option<String>; 3],
+    names: Names<'a>,
+    /// A card without balances, only the turnovers: it is filtered by a turnover-only subconto (a
+    /// cash flow item).
+    flow: bool,
+    /// The sides that carry the analytics of the filter (`Expr::Analytic`); `None` without such a
+    /// filter.
+    narrowed: Option<AnalyticSides>,
+    /// The balance before the period (zero for a card without balances).
+    open: Amount,
+}
+
+impl<'a, 'c> CardScope<'a, 'c> {
+    fn of(ctx: &'a ReadCtx<'c>, p: &AccountCardParams) -> Result<Self> {
         let org = p.period.org();
         let (from, to) = p.period.range()?;
-        let account = p.account.code().to_string();
         let chart = ctx.chart()?;
-        let acc = chart.require(&account)?.clone();
+        let account = chart.require(p.account.code())?.clone();
+        let codes: Vec<String> = chart
+            .subtree(&account.code)
+            .into_iter()
+            .map(|a| a.code.clone())
+            .collect();
         let subs = sub_texts([&p.sub1, &p.sub2, &p.sub3]);
-        // With a filter by a turnover-only subconto (a cash flow item), the card has no balance,
-        // only the turnovers of the item.
         let flow = subs
             .iter()
-            .zip(&acc.subconto)
+            .zip(&account.subconto)
             .any(|(v, kind)| v.is_some() && ctx.app().is_turnover_only(kind));
-        let mut q = AccountQuery::new(&account);
-        q.sub_filter = subs.clone();
-        let fp = AccountCardParams::F;
+
+        let f = AccountCardParams::F;
         let mut narrow = analytic_filters(
-            (fp.analytic_type.name(), fp.analytic_value.name()),
+            (f.analytic_type.name(), f.analytic_value.name()),
             p.analytic_type.as_deref(),
             p.analytic_value.as_ref(),
             p.cost_object.as_ref(),
         )?;
+        let mut narrowed = None;
+        let mut narrowed_balance = None;
         if !narrow.is_empty() {
             for (i, v) in subs.iter().enumerate() {
                 if let Some(v) = v {
-                    narrow.push(crate::platform::ledger::analytics_read::SideHas::Slot(
-                        i,
-                        v.clone(),
-                    ));
+                    narrow.push(SideHas::Slot(i, v.clone()));
                 }
             }
+            narrowed = Some(ctx.analytic_sides(&org, Some(&codes), &narrow, from, to)?);
+            // From the fold where it serves.
+            narrowed_balance = Some(narrowed_open(ctx, &org, &codes, &narrow, (from, to))?);
         }
-        // The sides of the account that carry the analytics of the filter (`Expr::Analytic`) and
-        // their balance before the period (from the fold where it serves).
-        let narrowed = if narrow.is_empty() {
-            None
-        } else {
-            let codes: Vec<String> = chart
-                .subtree(&account)
-                .into_iter()
-                .map(|a| a.code.clone())
-                .collect();
-            Some((
-                ctx.analytic_sides(&org, Some(&codes), &narrow, from, to)?,
-                narrowed_open(ctx, &org, &codes, &narrow, (from, to))?,
-            ))
+        let open = match narrowed_balance {
+            _ if flow => Amount::ZERO,
+            Some(open) => open,
+            None => {
+                let mut q = AccountQuery::new(&account.code);
+                q.sub_filter = subs.clone();
+                ctx.account_net(&org, &q, MomentBound::start_of_day(from))?
+            }
         };
-        let open = if flow {
-            Amount::ZERO
-        } else if let Some((_, open)) = &narrowed {
-            *open
-        } else {
-            ctx.account_net(&org, &q, MomentBound::start_of_day(from))?
-        };
-        let narrowed = narrowed.map(|(sides, _)| sides);
-        let entries = ctx.gl_entries(&EntryQuery {
-            org: Some(org),
-            from: Some(from),
-            to: Some(to),
-            account: Some(account.clone()),
-            sub_filter: subs.clone(),
+        Ok(CardScope {
+            ctx,
+            org,
+            from,
+            to,
+            account,
+            codes: codes.into_iter().collect(),
+            subs,
+            names: ctx.names(),
+            flow,
+            narrowed,
+            open,
+        })
+    }
+
+    fn stored_entries(&self) -> Result<Vec<StoredGlEntry>> {
+        self.ctx.gl_entries(&EntryQuery {
+            org: Some(self.org),
+            from: Some(self.from),
+            to: Some(self.to),
+            account: Some(self.account.code.clone()),
+            sub_filter: self.subs.clone(),
             ..Default::default()
-        })?;
-        let set: HashSet<String> = chart
-            .subtree(&account)
-            .into_iter()
-            .map(|a| a.code.clone())
-            .collect();
-        // The entries of the card: (entry, debit side in the account, credit side in it).
-        let entries: Vec<(&StoredGlEntry, bool, bool)> = entries
+        })
+    }
+
+    /// The entries of the card. An internal turnover of an allocation with both sides in the card
+    /// does not turn it over (the balance stays), so it is left out unless `show_internal`; one with
+    /// a single side in the card moves its balance and stays.
+    fn entries<'e>(&self, stored: &'e [StoredGlEntry], show_internal: bool) -> Vec<CardEntry<'e>> {
+        let kept = |e: &StoredGlEntry, debit: bool| {
+            self.narrowed
+                .as_ref()
+                .is_none_or(|n| n.sides.contains(&(e.id, debit)))
+        };
+        stored
             .iter()
             .map(|e| {
-                let kept = |debit: bool| {
-                    narrowed
-                        .as_ref()
-                        .is_none_or(|n| n.sides.contains(&(e.id, debit)))
-                };
-                let dr_in = set.contains(e.entry.dr.as_str())
-                    && subs_match(&e.entry.dr_sub, &subs)
-                    && kept(true);
-                let cr_in = set.contains(e.entry.cr.as_str())
-                    && subs_match(&e.entry.cr_sub, &subs)
-                    && kept(false);
-                (e, dr_in, cr_in)
+                let g = &e.entry;
+                CardEntry {
+                    stored: e,
+                    debit: self.codes.contains(g.dr.as_str())
+                        && subs_match(&g.dr_sub, &self.subs)
+                        && kept(e, true),
+                    credit: self.codes.contains(g.cr.as_str())
+                        && subs_match(&g.cr_sub, &self.subs)
+                        && kept(e, false),
+                }
             })
-            .filter(|(_, d, c)| *d || *c)
-            // An internal turnover of an allocation with both sides in the card does not turn it
-            // over (the balance stays), so it is left out; one with a single side in the card moves
-            // its balance and stays.
-            .filter(|(e, d, c)| show_internal || !(*d && *c && is_internal(e)))
-            .collect();
-        // The currencies of the card come from the opening balance and from the entries in the
-        // account (a currency account of the chart, or a settlement in the currency of a contract).
+            .filter(|e| e.debit || e.credit)
+            .filter(|e| show_internal || !(e.debit && e.credit && is_internal(e.stored)))
+            .collect()
+    }
+
+    /// The currencies of the card: those of the opening balance, with it, and of the entries in the
+    /// account (a currency account of the chart, or a settlement in the currency of a contract).
+    fn currencies(&self, entries: &[CardEntry<'_>]) -> Result<CurrencyCard> {
         let mut cur = CurrencyCard::default();
-        let cq = q.clone().by_subconto(3).by_currency();
         // The currency balance of a card narrowed by the analytics R is not read by key (the sets
         // are not in the detail of the balance): its hryvnia balance only.
-        if !flow && narrowed.is_none() {
-            for r in ctx.account_balance(&org, &cq, MomentBound::start_of_day(from))? {
+        if !self.flow && self.narrowed.is_none() {
+            let mut q = AccountQuery::new(&self.account.code)
+                .by_subconto(3)
+                .by_currency();
+            q.sub_filter = self.subs.clone();
+            let before = MomentBound::start_of_day(self.from);
+            for r in self.ctx.account_balance(&self.org, &q, before)? {
                 if let Some(c) = foreign(r.currency.as_deref())
                     && let Some(amount) = r.cur()
                 {
@@ -1392,30 +1619,39 @@ impl Report for AccountCard {
                 }
             }
         }
-        for (e, dr_in, cr_in) in &entries {
+        for e in entries {
+            let g = &e.stored.entry;
             for (side_in, code) in [
-                (dr_in, &e.entry.dr_currency_code()),
-                (cr_in, &e.entry.cr_currency_code()),
+                (e.debit, g.dr_currency_code()),
+                (e.credit, g.cr_currency_code()),
             ] {
-                if let (true, Some(c)) = (*side_in, foreign(code.as_deref())) {
+                if let (true, Some(c)) = (side_in, foreign(code.as_deref())) {
                     cur.balance.entry(c).or_default();
                 }
             }
         }
-        let currency_card = !cur.balance.is_empty();
-        // An entry of an expense by element (class 8) carries the function account it belongs to
-        // (23 / 91–94), where the closing writes it off.
-        let with_origin = entries.iter().any(|(e, _, _)| e.entry.origin.is_some());
-        let names = ctx.names();
+        Ok(cur)
+    }
+
+    fn subtitle(&self) -> Result<String> {
         let mut subtitle = format!(
             "{}, {}",
-            ctx.repr(&org.to_string())?,
-            period_subtitle(from, to)
+            self.ctx.repr(&self.org.to_string())?,
+            period_subtitle(self.from, self.to)
         );
-        let sub_names: Vec<String> = subs.iter().flatten().map(|s| names.get(s)).collect();
-        if !sub_names.is_empty() {
-            subtitle.push_str(&format!("; {}", sub_names.join(", ")));
+        let subs: Vec<String> = self
+            .subs
+            .iter()
+            .flatten()
+            .map(|s| self.names.get(s))
+            .collect();
+        if !subs.is_empty() {
+            subtitle.push_str(&format!("; {}", subs.join(", ")));
         }
+        Ok(subtitle)
+    }
+
+    fn columns(&self, entries: &[CardEntry<'_>], cur: &CurrencyCard) -> Vec<Column> {
         let mut columns = vec![
             col::DATE.column("Дата"),
             col::DOCUMENT.column("Документ"),
@@ -1425,18 +1661,18 @@ impl Report for AccountCard {
             col::CR.column("Кт"),
             col::CR_SUB.column("Аналітика Кт"),
         ];
-        if with_origin {
+        // An entry of an expense by element (class 8) carries the function account it belongs to
+        // (23 / 91–94), where the closing writes it off.
+        if entries.iter().any(|e| e.stored.entry.origin.is_some()) {
             columns.push(col::ORIGIN.column("Рахунок витрат"));
         }
-        if currency_card {
-            let mut c = CurrencyCard::columns().to_vec();
-            if flow {
-                c.retain(|c| c.key != col::CUR_BAL_DR.key() && c.key != col::CUR_BAL_CR.key());
-            }
-            columns.extend(c);
+        if !cur.is_empty() {
+            columns.extend(CurrencyCard::columns().into_iter().filter(|c| {
+                !self.flow || (c.key != col::CUR_BAL_DR.key() && c.key != col::CUR_BAL_CR.key())
+            }));
         }
         columns.extend([col::DEBIT.column("Дебет"), col::CREDIT.column("Кредит")]);
-        if !flow {
+        if !self.flow {
             columns.extend([
                 // The running balance after each entry: a state under «Поточне сальдо», as in BAS,
                 // not a «Сальдо Дт» read as a remainder.
@@ -1444,146 +1680,42 @@ impl Report for AccountCard {
                 col::BAL_CR.column("Кт").group(RUNNING_BALANCE).state(),
             ]);
         }
-        let mut result = ReportResult::new(
-            format!("Картка рахунку {} «{}»", acc.code, acc.name),
-            subtitle,
-            columns,
-        );
-        let (odr, ocr) = split_net(open);
-        if !flow {
-            let opening = ReportRow::new(0)
-                .style(RowStyle::Total)
-                .text(&col::DOCUMENT, "Сальдо на початок")
-                .pair(&col::BAL_DR, &col::BAL_CR, odr, ocr);
-            result
-                .rows
-                .extend(cur.balance_rows(opening, "Сальдо на початок"));
+        columns
+    }
+
+    /// The row of an entry with the hryvnia `balance` after it.
+    fn entry_row(&self, side: &CardEntry<'_>, title: String, balance: Amount) -> ReportRow {
+        let e = &side.stored.entry;
+        let (debit, credit) = side.amounts();
+        let mut row = ReportRow::new(0)
+            .day(&col::DATE, side.stored.moment.date)
+            .text(&col::DOCUMENT, title)
+            .text(&col::CONTENT, &e.content)
+            .text(&col::DR, &e.dr)
+            .text(&col::DR_SUB, subs_text(&self.names, &e.dr_sub))
+            .text(&col::CR, &e.cr)
+            .text(&col::CR_SUB, subs_text(&self.names, &e.cr_sub))
+            .sum(&col::DEBIT, debit)
+            .sum(&col::CREDIT, credit);
+        if let Some(o) = &e.origin {
+            row = row.text(&col::ORIGIN, o.account.as_str());
         }
-        let mut balance = open;
-        let mut debit_total = Amount::ZERO;
-        let mut credit_total = Amount::ZERO;
-        let (mut cur_debit, mut cur_credit) = (Amount::ZERO, Amount::ZERO);
-        let mut titles = DocTitles::default();
-        for &(e, dr_in, cr_in) in &entries {
-            let debit = if dr_in { e.entry.amount } else { Amount::ZERO };
-            let credit = if cr_in { e.entry.amount } else { Amount::ZERO };
-            balance = balance + debit - credit;
-            debit_total += debit;
-            credit_total += credit;
-            let title = titles.of(ctx, e.recorder_id)?;
-            let (bdr, bcr) = split_net(balance);
-            let drill = Drill::document(e.recorder_id);
-            let mut row = ReportRow::new(0)
-                .day(&col::DATE, e.moment.date)
-                .text(&col::DOCUMENT, title)
-                .text(&col::CONTENT, &e.entry.content)
-                .text(&col::DR, &e.entry.dr)
-                .text(&col::DR_SUB, subs_text(&names, &e.entry.dr_sub))
-                .text(&col::CR, &e.entry.cr)
-                .text(&col::CR_SUB, subs_text(&names, &e.entry.cr_sub))
-                .sum(&col::DEBIT, debit)
-                .sum(&col::CREDIT, credit);
-            if let Some(o) = &e.entry.origin {
-                row = row.text(&col::ORIGIN, o.account.as_str());
-            }
-            if !flow {
-                row = row.pair(&col::BAL_DR, &col::BAL_CR, bdr, bcr);
-            }
-            row = row.text(&col::RECORDER, e.recorder_id).drill_row(
-                col::DOCUMENT.key(),
-                &[
-                    col::DATE.key(),
-                    col::CONTENT.key(),
-                    col::DR.key(),
-                    col::CR.key(),
-                    col::DEBIT.key(),
-                    col::CREDIT.key(),
-                ],
-                &drill,
-            );
-            if currency_card {
-                let dr_cur = foreign(e.entry.dr_currency_code().as_deref()).filter(|_| dr_in);
-                let cr_cur = foreign(e.entry.cr_currency_code().as_deref()).filter(|_| cr_in);
-                // saturate: an entry without a currency amount of the debit moves no currency
-                let dr_amount = e.entry.dr_cur_amount().unwrap_or(Amount::ZERO);
-                // saturate: an entry without a currency amount of the credit moves no currency
-                let cr_amount = e.entry.cr_cur_amount().unwrap_or(Amount::ZERO);
-                if let Some(c) = &dr_cur {
-                    *cur.balance.entry(c.clone()).or_default() += dr_amount;
-                }
-                if let Some(c) = &cr_cur {
-                    *cur.balance.entry(c.clone()).or_default() -= cr_amount;
-                }
-                // The row currency: of its side in the account (of the debit when both sides are in
-                // it).
-                if let Some(c) = dr_cur.clone().or(cr_cur.clone()) {
-                    if dr_cur.as_ref() == Some(&c) {
-                        row = row.sum(&col::CUR_DEBIT, dr_amount);
-                        cur_debit += dr_amount;
-                    }
-                    if cr_cur.as_ref() == Some(&c) {
-                        row = row.sum(&col::CUR_CREDIT, cr_amount);
-                        cur_credit += cr_amount;
-                    }
-                    row = if flow {
-                        row.text(&col::CURRENCY, c.as_str())
-                    } else {
-                        cur.balance_cells(row, &c)
-                    }
-                    .drill_row(
-                        col::DOCUMENT.key(),
-                        &[col::CUR_DEBIT.key(), col::CUR_CREDIT.key()],
-                        &drill,
-                    );
-                }
-            }
-            result.rows.push(row);
+        if !self.flow {
+            let (dr, cr) = split_net(balance);
+            row = row.pair(&col::BAL_DR, &col::BAL_CR, dr, cr);
         }
-        let (cdr, ccr) = split_net(balance);
-        let mut turnovers = ReportRow::new(0)
-            .style(RowStyle::Total)
-            .text(&col::DOCUMENT, "Обороти за період")
-            .sum(&col::DEBIT, debit_total)
-            .sum(&col::CREDIT, credit_total);
-        // The turnovers in a currency add up only in one currency.
-        if let [one] = cur.balance.keys().collect::<Vec<_>>().as_slice() {
-            turnovers = turnovers
-                .text(&col::CURRENCY, one.as_str())
-                .sum(&col::CUR_DEBIT, cur_debit)
-                .sum(&col::CUR_CREDIT, cur_credit);
-            result.totals.put(col::CUR_DEBIT.key(), cur_debit);
-            result.totals.put(col::CUR_CREDIT.key(), cur_credit);
-        }
-        result.rows.push(turnovers);
-        if flow {
-            result.totals.put(col::DEBIT.key(), debit_total);
-            result.totals.put(col::CREDIT.key(), credit_total);
-            return Ok(result);
-        }
-        let closing = ReportRow::new(0)
-            .style(RowStyle::Total)
-            .text(&col::DOCUMENT, "Сальдо на кінець")
-            .pair(&col::BAL_DR, &col::BAL_CR, cdr, ccr);
-        result
-            .rows
-            .extend(cur.balance_rows(closing, "Сальдо на кінець"));
-        put_balance(
-            &mut result.totals,
-            col::OPEN_DR.key(),
-            col::OPEN_CR.key(),
-            odr,
-            ocr,
-        );
-        result.totals.put(col::DEBIT.key(), debit_total);
-        result.totals.put(col::CREDIT.key(), credit_total);
-        put_balance(
-            &mut result.totals,
-            col::CLOSE_DR.key(),
-            col::CLOSE_CR.key(),
-            cdr,
-            ccr,
-        );
-        Ok(result)
+        row.text(&col::RECORDER, side.stored.recorder_id).drill_row(
+            col::DOCUMENT.key(),
+            &[
+                col::DATE.key(),
+                col::CONTENT.key(),
+                col::DR.key(),
+                col::CR.key(),
+                col::DEBIT.key(),
+                col::CREDIT.key(),
+            ],
+            &Drill::document(side.stored.recorder_id),
+        )
     }
 }
 
@@ -1643,7 +1775,7 @@ fn narrowed_corr(
     ctx: &ReadCtx<'_>,
     org: &Id,
     (account, codes): (&str, &[String]),
-    narrow: &[crate::platform::ledger::analytics_read::SideHas],
+    narrow: &[SideHas],
     (from, to): (chrono::NaiveDate, chrono::NaiveDate),
     show_internal: bool,
 ) -> Result<(Amount, CorrTurnovers)> {
@@ -1688,7 +1820,7 @@ fn narrowed_open(
     ctx: &ReadCtx<'_>,
     org: &Id,
     codes: &[String],
-    narrow: &[crate::platform::ledger::analytics_read::SideHas],
+    narrow: &[SideHas],
     (from, to): (chrono::NaiveDate, chrono::NaiveDate),
 ) -> Result<Amount> {
     let figures = ctx.analytic_figures(
@@ -1995,75 +2127,17 @@ impl Report for SubcontoAnalysis {
         let p: SubcontoAnalysisParams = read(params)?;
         let org = p.period.org();
         let (from, to) = p.period.range()?;
-        let kind = p.kind.clone();
-        let value = p.value.as_ref().map(SubcontoValue::text);
-        let app = ctx.app();
-        // The name of a kind is that of the subconto kind, or else of an analytic type of the
-        // database.
-        let label = |k: &str| -> Result<Option<String>> {
-            if let Some(d) = app.subconto_kind(k) {
-                return Ok(Some(d.label.clone()));
-            }
-            if crate::platform::analytics::AnalyticTypeCode::parse(k).is_err() {
-                return Ok(None);
-            }
-            Ok(crate::accounting::analytics::types::type_item(ctx, k)?.map(|i| i.name))
-        };
-        let kind_label = label(&kind)?.ok_or_else(|| {
-            Error::field(
-                SubcontoAnalysisParams::F.kind.name(),
-                format!("Невідомий вид аналітики «{kind}»"),
-            )
-        })?;
-        // «Деталізація»: the kinds under the account, after the analysed one
-        let mut kinds = vec![kind.clone()];
-        let mut errors = Vec::new();
+        let kind = p.kind.as_str();
         let f = SubcontoAnalysisParams::F;
-        for (field, k) in [
-            (f.detail1.name(), &p.detail1),
-            (f.detail2.name(), &p.detail2),
-        ] {
-            let Some(k) = k.clone() else { continue };
-            match label(&k)? {
-                None => errors.push(FieldError::new(
-                    field,
-                    format!("Невідомий вид аналітики «{k}»"),
-                )),
-                Some(l) if kinds.contains(&k) => {
-                    errors.push(FieldError::new(field, format!("«{l}» уже обрано вище")))
-                }
-                Some(_) => kinds.push(k),
-            }
-        }
-        Error::check(errors)?;
-        let detail = SubcontoDetail::Kinds(kinds.clone());
+        let (kind_label, kinds) = asked_kinds(ctx, &p)?;
         let chart = ctx.chart()?;
-        let used: BTreeSet<String> = {
-            let mut stmt = ctx.conn().prepare_cached(
-                "SELECT dr_account FROM led_core_gl_entries WHERE org_id = ?1 AND dr_account IS NOT NULL AND date <= ?2
-                 UNION SELECT cr_account FROM led_core_gl_entries WHERE org_id = ?1 AND cr_account IS NOT NULL AND date <= ?2",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![org, to], |r| r.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        // Take the balance accounts whose sides may carry the kind, either as their subconto or as
-        // a type of R on a ceiling that admits it; one expression reads both.
-        let accounts: Vec<String> = chart
-            .all()
-            .filter(|a| {
-                used.contains(&a.code)
-                    && !a.off_balance
-                    && super::by_analytics::may_carry(&chart, &a.code, &kind)
-            })
-            .map(|a| a.code.clone())
-            .collect();
-        let code = crate::platform::analytics::AnalyticTypeCode::parse(&kind)
+        let accounts = carrying_accounts(ctx, &org, to, &chart, kind)?;
+        let code = crate::platform::analytics::AnalyticTypeCode::parse(kind)
             .map_err(|e| Error::field(f.kind.name(), e))?;
-        let has: Vec<crate::platform::ledger::analytics_read::SideHas> = value
+        let has: Vec<SideHas> = p
+            .value
             .iter()
-            .map(|v| {
-                crate::platform::ledger::analytics_read::SideHas::Analytic(code.clone(), v.clone())
-            })
+            .map(|v| SideHas::Analytic(code.clone(), v.text()))
             .collect();
         let read = super::by_analytics::value_detail(
             ctx,
@@ -2076,36 +2150,11 @@ impl Report for SubcontoAnalysis {
             // turnovers of an allocation
             !p.show_internal.unwrap_or(false),
         )?;
-        // Level 1 is of the analysed kind only on an account that carries it.
-        let first_is_kind = |a: &str| {
-            read.details
-                .get(a)
-                .and_then(|d| d.levels.first())
-                .is_some_and(|l| match l {
-                    Level::Slot(p) => chart
-                        .get(a)
-                        .and_then(|acc| acc.subconto.get(*p))
-                        .is_some_and(|k| *k == kind),
-                    Level::Type(k) => *k == kind,
-                })
-        };
+        let data = by_value(&read, &chart, kind);
         let mut levels: Vec<SaldoMap> = vec![SaldoMap::new()];
         levels.extend(read.levels);
-        // Value -> account -> saldo.
-        let mut data: BTreeMap<String, BTreeMap<String, Saldo>> = BTreeMap::new();
-        for ((a, sub), s) in levels.get(1).into_iter().flatten() {
-            let Some(v) = sub[0].clone() else { continue };
-            if !first_is_kind(a) {
-                continue;
-            }
-            data.entry(v)
-                .or_default()
-                .entry(a.clone())
-                .or_default()
-                .add(s);
-        }
         // A turnover-only kind (a cash flow item) has no balance.
-        let flow = super::by_analytics::turnover_only(ctx, &kind)?;
+        let flow = super::by_analytics::turnover_only(ctx, kind)?;
         let shown = |s: &Saldo| if flow { s.turnovers() } else { *s };
         let cells = |s: &Saldo, row: ReportRow| {
             if flow {
@@ -2115,14 +2164,14 @@ impl Report for SubcontoAnalysis {
             }
         };
         let names = ctx.names();
-        let details = read.details;
         let tb = TbCtx {
             ctx,
             chart: &chart,
             levels,
-            detail: detail.clone(),
-            details: Some(details),
+            detail: SubcontoDetail::Kinds(kinds),
+            details: Some(read.details),
             currency: Vec::new(),
+            quantity: Vec::new(),
             show_sub: true,
             org,
             from,
@@ -2166,7 +2215,11 @@ impl Report for SubcontoAnalysis {
                     .drill_cells(&[col::ACCOUNT.key()], &drill)
                     .drill_cells(&saldo_keys(), &drill);
                 if d.levels.len() > 1 {
-                    row.children = tb.sub_rows(&a, &d, 2, &[Some(v.clone())], 2);
+                    row.children = tb
+                        .sub_rows(&a, &d, 2, &[Some(v.clone())], 2)?
+                        .into_iter()
+                        .map(detail_in_value_column)
+                        .collect();
                 }
                 children.push(row);
             }
@@ -2197,6 +2250,135 @@ impl Report for SubcontoAnalysis {
         };
         Ok(result)
     }
+}
+
+/// A detail row of [`TbCtx::sub_rows`] as «Аналіз аналітики» shows it: the name in the column
+/// «Значення» with the drill to the card of the account, the reference in the service cell
+/// `value`, as in the rows of the analysed values. The trial balance has the name in its own
+/// column, so its `subconto` cell is the reference.
+fn detail_in_value_column(mut row: ReportRow) -> ReportRow {
+    if let Some(id) = row.cells.remove(col::SUBCONTO.key()) {
+        row.cells.insert(col::VALUE.key().to_string(), id);
+    }
+    if let Some(name) = row.cells.get(col::NAME.key()).cloned() {
+        row.cells.insert(col::SUBCONTO.key().to_string(), name);
+    }
+    if let Some(drill) = row.drill.get(col::NAME.key()).cloned() {
+        row = row.drill(&col::SUBCONTO, drill);
+    }
+    row.children = row
+        .children
+        .into_iter()
+        .map(detail_in_value_column)
+        .collect();
+    row
+}
+
+/// The name of the analysed kind, and the kinds of the detail: the analysed one, then those under
+/// the account («Деталізація»).
+fn asked_kinds(ctx: &ReadCtx<'_>, p: &SubcontoAnalysisParams) -> Result<(String, Vec<String>)> {
+    let app = ctx.app();
+    // The name of a kind is that of the subconto kind, or else of an analytic type of the
+    // database.
+    let label = |k: &str| -> Result<Option<String>> {
+        if let Some(d) = app.subconto_kind(k) {
+            return Ok(Some(d.label.clone()));
+        }
+        if crate::platform::analytics::AnalyticTypeCode::parse(k).is_err() {
+            return Ok(None);
+        }
+        Ok(crate::accounting::analytics::types::type_item(ctx, k)?.map(|i| i.name))
+    };
+    let kind_label = label(&p.kind)?.ok_or_else(|| {
+        Error::field(
+            SubcontoAnalysisParams::F.kind.name(),
+            format!("Невідомий вид аналітики «{}»", p.kind),
+        )
+    })?;
+    // «Деталізація»: the kinds under the account, after the analysed one
+    let mut kinds = vec![p.kind.clone()];
+    let mut errors = Vec::new();
+    let f = SubcontoAnalysisParams::F;
+    for (field, k) in [
+        (f.detail1.name(), &p.detail1),
+        (f.detail2.name(), &p.detail2),
+    ] {
+        let Some(k) = k.clone() else { continue };
+        match label(&k)? {
+            None => errors.push(FieldError::new(
+                field,
+                format!("Невідомий вид аналітики «{k}»"),
+            )),
+            Some(l) if kinds.contains(&k) => {
+                errors.push(FieldError::new(field, format!("«{l}» уже обрано вище")))
+            }
+            Some(_) => kinds.push(k),
+        }
+    }
+    Error::check(errors)?;
+    Ok((kind_label, kinds))
+}
+
+/// The balance accounts with entries up to `to` whose sides may carry the kind, either as their
+/// subconto or as a type of R on a ceiling that admits it; one expression reads both.
+fn carrying_accounts(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    to: kernel::Date,
+    chart: &Chart,
+    kind: &str,
+) -> Result<Vec<String>> {
+    let used: BTreeSet<String> = {
+        let mut stmt = ctx.conn().prepare_cached(
+            "SELECT dr_account FROM led_core_gl_entries WHERE org_id = ?1 AND dr_account IS NOT NULL AND date <= ?2
+             UNION SELECT cr_account FROM led_core_gl_entries WHERE org_id = ?1 AND cr_account IS NOT NULL AND date <= ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![org, to], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    Ok(chart
+        .all()
+        .filter(|a| {
+            used.contains(&a.code)
+                && !a.off_balance
+                && super::by_analytics::may_carry(chart, &a.code, kind)
+        })
+        .map(|a| a.code.clone())
+        .collect())
+}
+
+/// The balances of the detail by the value of the analysed kind, then by account.
+fn by_value(
+    read: &super::by_analytics::ValueDetail,
+    chart: &Chart,
+    kind: &str,
+) -> BTreeMap<String, BTreeMap<String, Saldo>> {
+    // Level 1 is of the analysed kind only on an account that carries it.
+    let first_is_kind = |a: &str| {
+        read.details
+            .get(a)
+            .and_then(|d| d.levels.first())
+            .is_some_and(|l| match l {
+                Level::Slot(p) => chart
+                    .get(a)
+                    .and_then(|acc| acc.subconto.get(*p))
+                    .is_some_and(|k| *k == kind),
+                Level::Type(k) => *k == kind,
+            })
+    };
+    let mut data: BTreeMap<String, BTreeMap<String, Saldo>> = BTreeMap::new();
+    for ((a, sub), s) in read.levels.first().into_iter().flatten() {
+        let Some(v) = sub[0].clone() else { continue };
+        if !first_is_kind(a) {
+            continue;
+        }
+        data.entry(v)
+            .or_default()
+            .entry(a.clone())
+            .or_default()
+            .add(s);
+    }
+    data
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2256,39 +2438,14 @@ impl Report for SubcontoCard {
             Some(d) => d.label.clone(),
             None => crate::accounting::analytics::types::type_name(ctx, &p.kind)?,
         };
-        // The card covers the account of the filter with its sub-accounts, or else every balance
-        // account (off-balance ones are left out, as in «Аналіз аналітики»).
-        let scope: Vec<String> = match &account {
-            Some(a) => {
-                let acc = chart.require(a)?;
-                if !super::by_analytics::may_carry_under(&chart, a, &p.kind) {
-                    return Err(Error::field(
-                        f.account.name(),
-                        format!("Рахунок {} не має аналітики «{kind_label}»", acc.code),
-                    ));
-                }
-                chart
-                    .subtree(a)
-                    .into_iter()
-                    .map(|s| s.code.clone())
-                    .collect()
-            }
-            None => chart
-                .all()
-                .filter(|a| !a.off_balance)
-                .map(|a| a.code.clone())
-                .collect(),
-        };
+        let scope = card_scope(&chart, account.as_deref(), &p.kind, &kind_label)?;
         // Find the sides that carry the value, whether in the slot of a subconto kind, on the cost
         // object, in the set of dimensions or as a derived value: one expression covers every kind.
         let value = p.value.text();
         let sides = ctx.analytic_sides(
             &org,
             Some(&scope),
-            &[crate::platform::ledger::analytics_read::SideHas::Analytic(
-                code,
-                value.clone(),
-            )],
+            &[SideHas::Analytic(code, value.clone())],
             from,
             to,
         )?;
@@ -2345,34 +2502,9 @@ impl Report for SubcontoCard {
             debit_total += debit;
             credit_total += credit;
             let title = titles.of(ctx, e.recorder_id)?;
-            let drill = Drill::document(e.recorder_id);
-            result.rows.push(
-                ReportRow::new(0)
-                    .day(&col::DATE, e.moment.date)
-                    .text(&col::DOCUMENT, title)
-                    .text(&col::CONTENT, &e.entry.content)
-                    .text(&col::DR, &e.entry.dr)
-                    .text(&col::DR_SUB, subs_text(&names, &e.entry.dr_sub))
-                    .text(&col::CR, &e.entry.cr)
-                    .text(&col::CR_SUB, subs_text(&names, &e.entry.cr_sub))
-                    .sum(&col::DEBIT, debit)
-                    .sum(&col::CREDIT, credit)
-                    .text(&col::RECORDER, e.recorder_id)
-                    // Only the document cell is marked; the other cells open the document too,
-                    // without the underline (as in the account card).
-                    .drill_row(
-                        col::DOCUMENT.key(),
-                        &[
-                            col::DATE.key(),
-                            col::CONTENT.key(),
-                            col::DR.key(),
-                            col::CR.key(),
-                            col::DEBIT.key(),
-                            col::CREDIT.key(),
-                        ],
-                        &drill,
-                    ),
-            );
+            result
+                .rows
+                .push(value_entry_row(&names, e, title, debit, credit));
         }
         result.rows.push(
             ReportRow::new(0)
@@ -2385,6 +2517,72 @@ impl Report for SubcontoCard {
         result.totals.put(col::CREDIT.key(), credit_total);
         Ok(result)
     }
+}
+
+/// The accounts of the card: the account of the filter with its sub-accounts, or else every balance
+/// account (off-balance ones are left out, as in «Аналіз аналітики»).
+fn card_scope(
+    chart: &Chart,
+    account: Option<&str>,
+    kind: &str,
+    kind_label: &str,
+) -> Result<Vec<String>> {
+    Ok(match account {
+        Some(a) => {
+            let acc = chart.require(a)?;
+            if !super::by_analytics::may_carry_under(chart, a, kind) {
+                return Err(Error::field(
+                    SubcontoCardParams::F.account.name(),
+                    format!("Рахунок {} не має аналітики «{kind_label}»", acc.code),
+                ));
+            }
+            chart
+                .subtree(a)
+                .into_iter()
+                .map(|s| s.code.clone())
+                .collect()
+        }
+        None => chart
+            .all()
+            .filter(|a| !a.off_balance)
+            .map(|a| a.code.clone())
+            .collect(),
+    })
+}
+
+/// The row of an entry of «Картка аналітики»; the document `title` opens the document.
+fn value_entry_row(
+    names: &Names<'_>,
+    e: &StoredGlEntry,
+    title: String,
+    debit: Amount,
+    credit: Amount,
+) -> ReportRow {
+    ReportRow::new(0)
+        .day(&col::DATE, e.moment.date)
+        .text(&col::DOCUMENT, title)
+        .text(&col::CONTENT, &e.entry.content)
+        .text(&col::DR, &e.entry.dr)
+        .text(&col::DR_SUB, subs_text(names, &e.entry.dr_sub))
+        .text(&col::CR, &e.entry.cr)
+        .text(&col::CR_SUB, subs_text(names, &e.entry.cr_sub))
+        .sum(&col::DEBIT, debit)
+        .sum(&col::CREDIT, credit)
+        .text(&col::RECORDER, e.recorder_id)
+        // Only the document cell is marked; the other cells open the document too,
+        // without the underline (as in the account card).
+        .drill_row(
+            col::DOCUMENT.key(),
+            &[
+                col::DATE.key(),
+                col::CONTENT.key(),
+                col::DR.key(),
+                col::CR.key(),
+                col::DEBIT.key(),
+                col::CREDIT.key(),
+            ],
+            &Drill::document(e.recorder_id),
+        )
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -39,6 +39,8 @@
 //! on them.
 
 pub mod annual;
+pub mod before_books;
+pub mod cards;
 pub mod compliance;
 pub mod limit;
 #[cfg(test)]
@@ -51,17 +53,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::payroll::model::norms as keys;
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
-use kernel::{CurAmount, Currency, Percent};
+use module_sdk_ledger::kernel::{CurAmount, Currency, Percent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use crate::hr::{Employee, EmploymentType};
 use crate::payroll::model::catalogs::accrual_kind::Kinds;
 use crate::payroll::model::rates::Rates;
 use crate::payroll::registers::payroll_accruals::accrual_moves;
 
-/// Legislation norms (`engine::norms::keys`): the codes of the keys that the payroll rates read by
-/// code. The limit and the threshold in euro are read through their typed keys
+/// Legislation norms (`module_sdk_ledger::norms::keys`): the codes of the keys that the payroll
+/// rates read by code. The limit and the threshold in euro are read through their typed keys
 /// (`keys::DIIA_PDFO_LIMIT_EUR`, `keys::DIIA_MIN_AVG_PAY_EUR`, each a [`CurAmount`] in euro).
 pub const PDFO_RATE_NORM: &str = keys::DIIA_PDFO_RATE.code();
 pub const MIN_SPECIALISTS_NORM: &str = keys::DIIA_MIN_SPECIALISTS.code();
@@ -156,7 +158,7 @@ pub struct DiiaMonth {
 /// пп. 170.14¹.2, 170.14¹.5 ПКУ speak of a resident that complied «у календарному місяці». Only the
 /// profit tax keeps the special conditions until the end of the quarter (пп. 137.10.8 «б»).
 pub fn month_regime(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Option<DiiaMonth>> {
@@ -204,7 +206,7 @@ pub fn month_regime(
 
 /// The preferential PDFO rate of month `p` (`payroll.diia_pdfo_rate`) when the regime applies.
 pub fn preferential_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     p: Period,
 ) -> Result<Option<Percent>> {
@@ -307,7 +309,7 @@ pub(crate) fn group(a: CurAmount) -> String {
 
 /// Seeder: the expense item of the surcharge (949).
 pub fn seed_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         "expense_item",
         crate::payroll::domain::diia_decisions::SURCHARGE_EXPENSE_ITEM,

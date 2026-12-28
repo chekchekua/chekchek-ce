@@ -2,10 +2,10 @@
 //! gross weight of the goods of a consignment note (`trade.transport_note`, Закон № 2344-III ст. 48
 //! ч. 3: «загальна вага, у тому числі з вантажем, та маса брутто»).
 
-use engine::extension::{Extension, Of};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables};
+use module_sdk_ledger::extension::{Extension, Of};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables};
 
 /// The fields the module adds to the card of an item.
 #[derive(CatalogFields, Debug, Clone, PartialEq)]

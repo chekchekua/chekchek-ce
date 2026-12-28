@@ -112,6 +112,11 @@ pub struct Submission {
     pub c_doc_cnt: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<Id>,
+    /// The document the form was made for, with its party («Податкова накладна № ПН-000008 від
+    /// 16.12.2026, ТОВ «…»»): several invoices of a month differ only by it.
+    // Filled by `regforms.submission.list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
     pub file_name: String,
     pub size: u64,
     pub sha256: String,
@@ -209,6 +214,7 @@ fn row_to(r: &rusqlite::Row<'_>) -> rusqlite::Result<Submission> {
     let size: i64 = r.get(13)?;
     let form: String = r.get(3)?;
     Ok(Submission {
+        document: None,
         id: r.get(0)?,
         package_id: r.get(1)?,
         org: r.get(2)?,
@@ -368,6 +374,8 @@ pub struct Filter {
     pub status: Option<Status>,
     /// Only the main files of packages.
     pub main_only: bool,
+    /// Only what counts as filed: not the files the ДПС or Держстат rejected.
+    pub is_filed: bool,
     pub doc_id: Option<Id>,
 }
 
@@ -399,6 +407,10 @@ pub fn list(reads: &dyn engine::BoundedReads, f: &Filter) -> engine::Result<Vec<
         if f.main_only {
             args.push((":annex", Box::new(Role::Annex.sql())));
             sql.push_str(" AND role <> :annex AND id = package_id");
+        }
+        if f.is_filed {
+            args.push((":rejected", Box::new(Status::Rejected.sql())));
+            sql.push_str(" AND status <> :rejected");
         }
         let params: Vec<(&str, &dyn rusqlite::ToSql)> =
             args.iter().map(|(name, v)| (*name, v.as_ref())).collect();
@@ -451,6 +463,54 @@ pub fn package_files(
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     })
+}
+
+/// The bytes of the exported file `file`, without the other files of its package. It is read as a row
+/// of its organization, so a remembered read that asked for it is kept until the journal of that
+/// organization changes.
+pub fn file_bytes(
+    reads: &dyn engine::BoundedReads,
+    file: &Submission,
+) -> engine::Result<Option<Vec<u8>>> {
+    own(|| {
+        let mut stmt = reads.own_tables_of(&file.org).prepare_cached(
+            "SELECT xml FROM pri_regforms_tax_submissions WHERE org = :org AND id = :id",
+        )?;
+        let mut rows = stmt.query_map(&[(":id", &file.id)], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
+    })
+}
+
+/// The file last exported for the document `doc_id` (a tax invoice, an adjustment) and not
+/// rejected, read back; `None` if there is none.
+pub fn last_file_of_document(
+    reads: &dyn engine::BoundedReads,
+    doc_id: &Id,
+) -> engine::Result<Option<crate::PreviousForm>> {
+    let exported = list(
+        reads,
+        &Filter {
+            doc_id: Some(*doc_id),
+            main_only: true,
+            ..Filter::default()
+        },
+    )?;
+    let Some(last) = exported.iter().find(|s| s.status != Status::Rejected) else {
+        return Ok(None);
+    };
+    for (file, bytes) in package_files(reads, &last.package_id)? {
+        if file.id == last.id {
+            // The program's own export: an unreadable one is a damaged database.
+            return match crate::PreviousForm::read(&file.form, &bytes) {
+                Some(form) => Ok(Some(form)),
+                None => Err(engine::Error::internal(format!(
+                    "Вивантажений файл {} не вдалося прочитати з бази. Перевірте базу або відновіть її з резервної копії",
+                    file.file_name
+                ))),
+            };
+        }
+    }
+    Ok(None)
 }
 
 /// A package receipt: «прийнято» on the business date `filed_on` with the registration number
@@ -529,6 +589,8 @@ pub struct Prior {
     /// The key's latest «подано» fact without a file (a mark or a report filed before the start),
     /// if it is newer than [`Prior::last`]; the numbering of a new document names it.
     pub last_fact: Option<Fact>,
+    /// The registration number in the receipt of the key's latest document, of a file or a mark.
+    pub receipt: Option<String>,
 }
 
 /// Earlier filed documents of `form` for `period` with `C_DOC_CNT` = `cnt`.
@@ -592,6 +654,7 @@ pub fn prior(
         Ok(Prior {
             max_doc_type: max,
             last,
+            receipt: fact.as_ref().and_then(|f| f.receipt.clone()),
             last_fact: fact.filter(|f| f.origin != Origin::Export),
         })
     })

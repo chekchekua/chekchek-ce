@@ -2,8 +2,8 @@
 //! validation, «ввести на підставі», МНМА 100% and 50/50.
 
 use crate::common::*;
-use engine::prelude::*;
-use engine::testing::date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::date;
 use pretty_assertions::assert_eq;
 
 fn settlements(f: &Fx) -> (Amount, Amount) {
@@ -168,7 +168,7 @@ fn receipt_validation() {
     let asset = f.asset("Сервер", json!({}));
     let other = f.t.counterparty("Інший");
     let foreign_contract =
-        f.t.contract(f.org, engine::typed::Ref::new(other), "PURCHASE");
+        f.t.contract(f.org, module_sdk_ledger::typed::Ref::new(other), "PURCHASE");
     let doc = f.t.doc_json(
         "assets.receipt",
         f.org,

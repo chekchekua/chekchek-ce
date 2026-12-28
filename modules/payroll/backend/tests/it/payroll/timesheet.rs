@@ -1,6 +1,6 @@
 //! `hr.time_sheet`: days actually worked replace the production calendar for the salary.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;
@@ -201,7 +201,7 @@ fn a_card_the_fill_cannot_read_is_its_error_not_a_silent_skip() {
         item.name = "Дорошенко Петро Іванович".into();
         item.data.insert("workRate".into(), json!("ціла"));
         item.data.insert("rnokpp".into(), json!(next_rnokpp()));
-        engine::testing::raw(ctx).insert_catalog_row(&item)?;
+        module_sdk_ledger::testing::raw(ctx).insert_catalog_row(&item)?;
         Ok(item.id)
     });
     let refused = t.err(

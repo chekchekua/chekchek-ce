@@ -37,11 +37,12 @@ use std::collections::HashMap;
 
 use kernel::{Amount, Date, Id, Period};
 
-use crate::accounting::chart::acc;
+use crate::accounting::chart::{AnyAccount, acc};
 use crate::error::Result;
 use crate::gl::GlEntry;
 use crate::platform::document::Document;
 use crate::platform::ledger::gl::StoredGlEntry;
+use crate::platform::ledger::totals::Side;
 use crate::posting::PostingReads;
 use crate::typed::Account;
 
@@ -241,39 +242,62 @@ pub enum SideKind {
 }
 
 impl SideKind {
+    /// Every kind, [`SideKind::Other`] last.
+    const ALL: [SideKind; 10] = [
+        SideKind::Vat641,
+        SideKind::OtherTax,
+        SideKind::Liabilities643,
+        SideKind::Credit644,
+        SideKind::Money,
+        SideKind::Opening,
+        SideKind::Fines,
+        SideKind::RevenueOrCustomer,
+        SideKind::CreditSource,
+        SideKind::Other,
+    ];
+
+    /// The accounts of the kind; none for [`SideKind::Other`], which is every other account.
+    /// 641 is of `Vat641` or of `OtherTax` by its tax.
+    const fn accounts(self) -> &'static [AnyAccount] {
+        match self {
+            SideKind::Vat641 => const { &[acc::TAXES.any()] },
+            SideKind::OtherTax => {
+                const {
+                    &[
+                        acc::MANDATORY_PAYMENTS.any(),
+                        acc::INSURANCE_SETTLEMENTS.any(),
+                    ]
+                }
+            }
+            SideKind::Liabilities643 => const { &[acc::TAX_LIABILITIES.any()] },
+            SideKind::Credit644 => const { &[acc::TAX_CREDIT.any()] },
+            SideKind::Money => acc::MONEY.members(),
+            SideKind::Opening => const { &[acc::OPENING_BALANCES.any()] },
+            SideKind::Fines => const { &[acc::FINES_RECOGNIZED.any()] },
+            SideKind::RevenueOrCustomer => {
+                const {
+                    &[
+                        acc::SALES_REVENUE.any(),
+                        acc::OTHER_OPERATING_INCOME.any(),
+                        acc::CUSTOMERS.any(),
+                    ]
+                }
+            }
+            SideKind::CreditSource => {
+                const { &[acc::OTHER_DEBTORS.any(), acc::ACCOUNTABLE_PERSONS.any()] }
+            }
+            SideKind::Other => &[],
+        }
+    }
+
     /// Determines the kind of a side from its account and first subconto (`vat_tax` is the id of
     /// the tax «ПДВ»).
     pub fn of(account: &Account, sub0: Option<&str>, vat_tax: Option<&str>) -> SideKind {
-        if acc::TAXES.covers(account) {
-            return if vat_tax.is_some() && sub0 == vat_tax {
-                SideKind::Vat641
-            } else {
-                SideKind::OtherTax
-            };
-        }
-        if acc::TAX_LIABILITIES.covers(account) {
-            SideKind::Liabilities643
-        } else if acc::TAX_CREDIT.covers(account) {
-            SideKind::Credit644
-        } else if acc::MANDATORY_PAYMENTS.covers(account)
-            || acc::INSURANCE_SETTLEMENTS.covers(account)
-        {
-            SideKind::OtherTax
-        } else if acc::MONEY.covers(account) {
-            SideKind::Money
-        } else if acc::OPENING_BALANCES.covers(account) {
-            SideKind::Opening
-        } else if acc::FINES_RECOGNIZED.covers(account) {
-            SideKind::Fines
-        } else if acc::SALES_REVENUE.covers(account)
-            || acc::OTHER_OPERATING_INCOME.covers(account)
-            || acc::CUSTOMERS.covers(account)
-        {
-            SideKind::RevenueOrCustomer
-        } else if acc::OTHER_DEBTORS.covers(account) || acc::ACCOUNTABLE_PERSONS.covers(account) {
-            SideKind::CreditSource
-        } else {
-            SideKind::Other
+        let is_of = |kind: &SideKind| kind.accounts().iter().any(|a| a.covers(account));
+        match Self::ALL.into_iter().find(is_of) {
+            Some(SideKind::Vat641) if vat_tax.is_none() || sub0 != vat_tax => SideKind::OtherTax,
+            Some(kind) => kind,
+            None => SideKind::Other,
         }
     }
 
@@ -345,6 +369,42 @@ pub fn by_kinds(dr: SideKind, cr: SideKind) -> Option<VatPostingRole> {
             K::OtherTax | K::Money | K::Fines | K::RevenueOrCustomer | K::CreditSource | K::Other,
         ) => return None,
     })
+}
+
+/// The accounts that correspond with 641 «ПДВ» in the entries of a part of the return
+/// ([`corresponding`]), as a filter by accounts takes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Corresponding {
+    /// The listed accounts only.
+    Among(Vec<&'static str>),
+    /// Every account but the listed ones.
+    Except(Vec<&'static str>),
+}
+
+/// The accounts whose entries with 641 «ПДВ» on the side `vat` are lines of `part`, by the same
+/// registry of shapes as [`by_kinds`]: for a reader that filters entries by accounts and cannot ask
+/// the role of each one. What the shape does not tell (the role named by a row of a manual
+/// operation, the port [`crate::accounting::ports::VatPostingRoles`]) stays outside it.
+pub fn corresponding(part: DeclarationPart, vat: Side) -> Corresponding {
+    let inside = |kind: SideKind| {
+        let role = match vat {
+            Side::Dr => by_kinds(SideKind::Vat641, kind),
+            Side::Cr => by_kinds(kind, SideKind::Vat641),
+        };
+        role.and_then(VatPostingRole::part) == Some(part)
+    };
+    let accounts = |of_part: bool| {
+        let kinds = SideKind::ALL.into_iter().filter(|k| inside(*k) == of_part);
+        kinds
+            .flat_map(|k| k.accounts().iter().map(|a| a.code()))
+            .collect()
+    };
+
+    if inside(SideKind::Other) {
+        Corresponding::Except(accounts(false))
+    } else {
+        Corresponding::Among(accounts(true))
+    }
 }
 
 /// The effect of an entry on a part of the return. Кт 641 «ПДВ» increases the liabilities and Дт
@@ -622,6 +682,35 @@ mod tests {
         // Another tax on 641 is not an entry of VAT.
         assert_eq!(role("641", Some("pdfo"), "311", None), None);
         assert_eq!(role("92", None, "631", None), None);
+    }
+
+    /// A reader that filters by accounts gets the entries that the registry gives the part.
+    #[test]
+    fn the_corresponding_accounts_are_those_of_the_roles() {
+        let codes = |c: &Corresponding| match c {
+            Corresponding::Among(a) | Corresponding::Except(a) => a.clone(),
+        };
+        let has = |c: &Corresponding, account: &str| {
+            let listed = codes(c).iter().any(|a| account.starts_with(a));
+            listed == matches!(c, Corresponding::Among(_))
+        };
+        let others = [
+            "00", "23", "311", "334", "361", "372", "377", "631", "641", "642", "643", "644",
+            "651", "702", "704", "712", "91", "92", "93", "947", "948", "949", "981",
+        ];
+        for part in [DeclarationPart::Liabilities, DeclarationPart::Credit] {
+            for vat in [Side::Dr, Side::Cr] {
+                let filter = corresponding(part, vat);
+                for other in others {
+                    let shape = match vat {
+                        Side::Dr => role("641", TAX, other, None),
+                        Side::Cr => role(other, None, "641", TAX),
+                    };
+                    let expected = shape.and_then(VatPostingRole::part) == Some(part);
+                    assert_eq!(has(&filter, other), expected, "{part:?} {vat:?} {other}");
+                }
+            }
+        }
     }
 
     fn entry(dr: &str, cr: &str, amount: &str) -> GlEntry {

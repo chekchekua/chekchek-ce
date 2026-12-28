@@ -4,12 +4,12 @@
 //! of «Введення залишків необоротних активів») and the tax cost of the movement «Введення в
 //! експлуатацію» or «Введення залишків» of `assets.tax_depreciation`.
 
-use engine::RecorderData;
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
+use module_sdk_ledger::RecorderData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
 
 use crate::model::AssetCard;
-use crate::registers::{InUseAttrs, InUseRecord, TaxOp, TaxRecord};
+use crate::registers::{CommissionedOn, InUseRecord, TaxOp, TaxRecord};
 
 /// An asset put into use by a recorder.
 pub struct Commissioned {
@@ -30,8 +30,7 @@ pub fn commissioned(ctx: &ReadCtx<'_>, doc: &RecorderData) -> Result<Vec<Commiss
         .filter(|m| m.register == InUseRecord::CODE && m.sign > 0)
     {
         let InUseRecord { asset, .. } = InUseRecord::from_reg_row(&m.row)?;
-        // saturate: the attributes of a movement of an older format carry no date: the date of the movement
-        let on = InUseAttrs::date_of(m.attrs.as_ref()).unwrap_or(doc.date);
+        let on = CommissionedOn::of(m, doc.date)?;
         let tax_cost = doc
             .movements
             .iter()
@@ -46,7 +45,8 @@ pub fn commissioned(ctx: &ReadCtx<'_>, doc: &RecorderData) -> Result<Vec<Commiss
                 | TaxOp::Disposal
                 | TaxOp::HeldForSale
                 | TaxOp::Improvement
-                | TaxOp::AcquisitionTax => false,
+                | TaxOp::AcquisitionTax
+                | TaxOp::AccelerationBreach => false,
             })
             .map(|t| t.cost)
             .sum();

@@ -6,8 +6,9 @@
 //! would have to be created by hand. The standard working week is 40 hours (ст. 50 КЗпП); the
 //! calendar of the five-day week is the program's default (`work_schedule.rs`).
 
-use engine::prelude::*;
-use engine::{SetupDraft, SetupState, SetupStep};
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{SetupDraft, SetupState, SetupStep};
 
 /// See the module documentation.
 pub struct WorkSchedulesStep;
@@ -29,10 +30,7 @@ impl SetupStep for WorkSchedulesStep {
         draft: &SetupDraft,
         state: &mut SetupState,
     ) -> Result<()> {
-        if !draft.flag(
-            engine::core_catalogs::OrganizationData::F.has_employees,
-            false,
-        )? {
+        if !draft.flag(OrganizationData::F.has_employees, false)? {
             return Ok(());
         }
         let org = state.org()?;

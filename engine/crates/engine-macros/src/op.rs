@@ -348,14 +348,14 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
         // An amount in a currency is no `FieldValue` (`InCurrency`) and no link.
         if opts.currency.is_none() {
             links.push(quote! {
-                if let ::core::option::Option::Some(s) = <#inner as ::engine::typed::FieldValue>::link() {
-                    out.push(::engine::links::LinkDecl::header(#key, s));
+                if let ::core::option::Option::Some(s) = <#inner as __engine::typed::FieldValue>::link() {
+                    out.push(__engine::links::LinkDecl::header(#key, s));
                 }
             });
-            bare.push(quote! { (<#inner as ::engine::typed::FieldValue>::BARE_DOC_REF as usize) });
+            bare.push(quote! { (<#inner as __engine::typed::FieldValue>::BARE_DOC_REF as usize) });
         }
         for ident in &g.idents {
-            id_fields.push(quote! { pub #ident: ::engine::typed::FieldId<#inner> });
+            id_fields.push(quote! { pub #ident: __engine::typed::FieldId<#inner> });
             let id = opts.field_id(inner);
             id_inits.push(quote! { #ident: #id });
         }
@@ -406,7 +406,7 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                     .filter_map(|(c, p)| p.role.as_ref().map(|r| quote! { .on(#c, #r) }));
                 let flags = first.flags();
                 quote! {
-                    let f = f.party(::engine::meta::PartyMeta::by_operation(field) #(#ons)* #flags);
+                    let f = f.party(__engine::meta::PartyMeta::by_operation(field) #(#ons)* #flags);
                 }
             }
         };
@@ -419,11 +419,11 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             {
                 let shown: &[&str] = &[#(#shown),*];
                 let required: &[&str] = if #never { &[] } else { &[#(#required),*] };
-                let f = (#base) #key_call .visible_when(::engine::meta::Condition::field_in(field, shown));
+                let f = (#base) #key_call .visible_when(__engine::meta::Condition::field_in(field, shown));
                 let f = if required.is_empty() {
                     f
                 } else {
-                    f.required_when(::engine::meta::Condition::field_in(field, required))
+                    f.required_when(__engine::meta::Condition::field_in(field, required))
                 };
                 #party_call
                 #meta_fn
@@ -552,7 +552,7 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
         }
 
-        impl ::engine::typed::Operation for #name {
+        impl __engine::typed::Operation for #name {
             type Kind = #kind;
             type Draft = #draft;
             type Ids = #ids;
@@ -570,8 +570,8 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
                 ::std::vec![#(#offered),*]
             }
 
-            fn variant_metas(field: &str) -> ::std::vec::Vec<::engine::meta::FieldMeta> {
-                let mut out: ::std::vec::Vec<::engine::meta::FieldMeta> = ::std::vec::Vec::new();
+            fn variant_metas(field: &str) -> ::std::vec::Vec<__engine::meta::FieldMeta> {
+                let mut out: ::std::vec::Vec<__engine::meta::FieldMeta> = ::std::vec::Vec::new();
                 #(#metas)*
                 out
             }
@@ -583,7 +583,7 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             const BARE_DOC_REFS: usize = 0 #(+ #bare)*;
 
             #[allow(unused_variables)]
-            fn variant_links(out: &mut ::std::vec::Vec<::engine::links::LinkDecl>) {
+            fn variant_links(out: &mut ::std::vec::Vec<__engine::links::LinkDecl>) {
                 #(#links)*
             }
 
@@ -595,32 +595,32 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             fn read_op(
-                row: &::engine::fields::Row,
+                row: &__engine::fields::Row,
                 field: &str,
                 label: &str,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
-                <Self as ::engine::typed::Operation>::read_op_in(row, field, label, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::Operation>::read_op_in(row, field, label, &__engine::typed::Currencies::none(), errors)
             }
 
             fn read_op_draft(
-                row: &::engine::fields::Row,
+                row: &__engine::fields::Row,
                 field: &str,
                 label: &str,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<#draft> {
-                <Self as ::engine::typed::Operation>::read_op_draft_in(row, field, label, &::engine::typed::Currencies::none(), errors)
+                <Self as __engine::typed::Operation>::read_op_draft_in(row, field, label, &__engine::typed::Currencies::none(), errors)
             }
 
             #[allow(unused_variables)]
             fn read_op_in(
-                row: &::engine::fields::Row,
+                row: &__engine::fields::Row,
                 field: &str,
                 label: &str,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<Self> {
-                let kind = ::engine::typed::__private::read_kind::<#kind>(row, field, label, errors)?;
+                let kind = __engine::typed::__private::read_kind::<#kind>(row, field, label, errors)?;
                 match kind {
                     #(#read_arms)*
                 }
@@ -628,21 +628,21 @@ pub fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
 
             #[allow(unused_variables)]
             fn read_op_draft_in(
-                row: &::engine::fields::Row,
+                row: &__engine::fields::Row,
                 field: &str,
                 label: &str,
-                currencies: &::engine::typed::Currencies<'_>,
-                errors: &mut ::std::vec::Vec<::engine::error::FieldError>,
+                currencies: &__engine::typed::Currencies<'_>,
+                errors: &mut ::std::vec::Vec<__engine::error::FieldError>,
             ) -> ::core::option::Option<#draft> {
-                let kind = ::engine::typed::__private::read_kind_draft::<#kind>(row, field, label, errors)?;
+                let kind = __engine::typed::__private::read_kind_draft::<#kind>(row, field, label, errors)?;
                 ::core::option::Option::Some(match kind {
                     #(#draft_arms)*
                 })
             }
 
             #[allow(unused_variables)]
-            fn write_op(&self, row: &mut ::engine::fields::Row, field: &str) {
-                ::engine::typed::__private::write_code(row, field, #name::code(self));
+            fn write_op(&self, row: &mut __engine::fields::Row, field: &str) {
+                __engine::typed::__private::write_code(row, field, #name::code(self));
                 match self {
                     #(#write_arms)*
                 }

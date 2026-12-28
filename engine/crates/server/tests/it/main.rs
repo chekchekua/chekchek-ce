@@ -35,6 +35,7 @@ pub fn build_app(db_path: Option<&str>) -> Result<engine::App, server::ServerErr
     server::build_app_of(&edition_community::EDITION, db_path)
 }
 
+mod absent_ledger;
 mod absent_module;
 mod access_leaf;
 mod agent_modules;
@@ -58,6 +59,8 @@ mod dry_run_second_look;
 mod envelope;
 mod envelope_once;
 mod escalation;
+mod event_delivery;
+mod external_services;
 mod feed;
 mod first_password;
 mod foreign_file;
@@ -74,6 +77,7 @@ mod password_sessions;
 mod print;
 mod profile;
 mod raw_params;
+mod read_and_saved;
 mod read_reserve;
 mod secrets;
 mod section_areas;

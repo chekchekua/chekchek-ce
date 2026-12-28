@@ -1,17 +1,17 @@
 //! «Паливна картка» (`fuel.card`): the card of a fuel card of a supplier ([`FuelCardData`]).
 
-use engine::core_catalogs::{PURCHASE_CONTRACTS, Vehicle};
-use engine::kinds::{Contract, Counterparty, Employee, Warehouse};
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum, FieldSet, Kind, Ref};
+use module_sdk_ledger::core_catalogs::{PURCHASE_CONTRACTS, Vehicle};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Employee, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum, FieldSet, Kind, Ref};
 
 use super::warehouse::{FUEL_PLACE, FuelPlace};
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Паливна картка».
     pub FuelCard = "fuel.card"
 );
-engine::typed_catalog!(FuelCard => FuelCardData);
+module_sdk_ledger::typed_catalog!(FuelCard => FuelCardData);
 
 /// Catalog of fuel cards.
 pub const FUEL_CARD: &str = FuelCard::CODE;
@@ -42,7 +42,7 @@ pub struct FuelCardData {
     pub supplier: Option<Ref<Counterparty>>,
     #[field(
         label = "Договір",
-        ctor = engine::core_catalogs::contract_ref(Self::F.supplier.name(), PURCHASE_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.supplier.name(), PURCHASE_CONTRACTS)
     )]
     pub contract: Option<Ref<Contract>>,
     #[field(key,

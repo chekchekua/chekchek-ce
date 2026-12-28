@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/models/models.dart';
 import 'package:oblik/features/help/help_link.dart';
+import 'package:oblik/core/ui/help_topic/help_topic.dart';
 import 'package:oblik/features/help/help_models.dart';
 
 /// `system.info.get.modules` of the build: the group of «Звіти» each module

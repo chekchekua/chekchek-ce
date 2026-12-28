@@ -5,9 +5,11 @@ import '../../../../core/format/formatters.dart';
 import '../../../../core/format/search_text.dart';
 import '../../../../core/models/models.dart';
 import '../../../../core/models/sections.dart';
+import '../../../../core/routes.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/input_mode/input_mode.dart';
-import '../../../documents/document_status.dart';
+import '../../../../core/ui/document_status.dart';
+import '../../../regforms/regforms_models.dart';
 
 /// What the search of a section found in the section itself: an action
 /// «Створити», a signal «Потребує уваги» or an entry of the index.
@@ -57,6 +59,104 @@ final class ItemHit extends SectionHit {
   String get place => group;
 }
 
+/// A declaration or a report of «Регламентована звітність», if the section has
+/// that screen.
+final class ReportHit extends SectionHit {
+  const ReportHit(this.report);
+
+  final RegReport report;
+
+  @override
+  String get label => report.title;
+
+  @override
+  String get place => 'Регламентована звітність';
+}
+
+/// An entry of another section, or one that the organization does not use: the
+/// search of a section goes on over the whole program.
+final class ElsewhereHit extends SectionHit {
+  const ElsewhereHit(this.item, this.section);
+
+  final SectionItem item;
+  final SectionInfo section;
+
+  @override
+  String get label => item.label;
+
+  /// The section it is in, or why the menu does not have it.
+  @override
+  String get place => section.visible && item.visible
+      ? 'Розділ «${section.label}»'
+      : 'Не для вашої організації';
+
+  /// Why the menu does not have the entry; `null` if it does.
+  String? get whyHidden => section.visible && item.visible
+      ? null
+      : item.hint ?? section.hiddenReason ?? notUsedByOrganization;
+}
+
+/// How many entries of the other sections a search shows.
+const elsewhereLimit = 5;
+
+/// The entries of the other sections of [sections] (every section of the user,
+/// [MenuAccess.sections]) that match [query] by the same rule as the entries of
+/// [section], those the organization uses first. An entry that [section] has
+/// too, or that several sections have, is shown once.
+List<ElsewhereHit> elsewhereHits(
+  SectionInfo section,
+  List<SectionInfo> sections,
+  String query,
+) {
+  if (query.trim().isEmpty) return const [];
+  String key(SectionItem i) => '${i.kind.name}:${i.code}:${i.label}';
+  final seen = {
+    for (final i in section.items)
+      if (i.visible) key(i),
+  };
+  bool used(ElsewhereHit h) => h.whyHidden == null;
+  final all = [
+    for (final s in sections)
+      for (final i in s.items) ElsewhereHit(i, s),
+  ];
+  final found = searchRanked(
+    [
+      for (final h in all.where(used))
+        if (seen.add(key(h.item))) h,
+      for (final h in all.where((h) => !used(h)))
+        if (seen.add(key(h.item))) h,
+    ],
+    query,
+    (h) => h.label,
+  );
+  return [
+    ...found.where(used),
+    ...found.where((h) => !used(h)),
+  ].take(elsewhereLimit).toList();
+}
+
+/// The reports of [filed] that [section] leads to: all of them from
+/// «Регламентована звітність», those of one tab from its link
+/// (`/regforms?module=vat`). A report with a menu item of its own in the section
+/// («Декларація з ПДВ (J0200126)») is found by that item.
+List<RegReport> sectionReports(SectionInfo section, List<RegReport> filed) {
+  final areas = <String?>{
+    for (final i in section.items)
+      if (Uri.tryParse(i.route ?? '') case final uri?
+          when i.visible && uri.path == AppRoutes.regforms)
+        uri.queryParameters['module'],
+  };
+  final items = [
+    for (final i in section.items)
+      if (i.visible) i.label,
+  ];
+  return [
+    for (final r in filed)
+      if (areas.contains(null) || areas.contains(r.editions.last.area))
+        if (!r.isNamedIn(items)) r,
+  ];
+}
+
 /// The section entries that match [query], best first (`searchRanked`: exact
 /// name → prefix → every word → word prefixes → letters in order). A blank
 /// query finds nothing.
@@ -64,14 +164,16 @@ List<SectionHit> sectionHits(
   SectionInfo section,
   List<WorkspaceAction> actions,
   List<SignalInfo> signals,
-  String query,
-) {
+  String query, {
+  List<RegReport> reports = const [],
+}) {
   if (query.trim().isEmpty) return const [];
   final all = <SectionHit>[
     for (final a in actions) ActionHit(a),
     for (final s in signals) SignalHit(s),
     for (final g in section.groups)
       for (final i in g.items) ItemHit(i, g.label),
+    for (final r in reports) ReportHit(r),
   ];
   return searchRanked(
     all,
@@ -81,6 +183,7 @@ List<SectionHit> sectionHits(
       if (h case ActionHit(:final action) when action.hint != null)
         action.hint!,
       if (h case ItemHit(:final item) when item.hint != null) item.hint!,
+      if (h case ReportHit(:final report)) ...report.codes,
     ],
   );
 }
@@ -235,10 +338,12 @@ class _SectionSearchFieldState extends State<SectionSearchField> {
   );
 }
 
-/// A section's search results under its field, in two groups: «У розділі»
-/// (actions, signals and index entries, found by the client immediately) and
-/// «Документи» (up to five section documents by number or counterparty, from
-/// the server after a pause). ↑ ↓ move between them, Enter opens; «Показати всі
+/// A section's search results under its field, in three groups: «У розділі»
+/// (actions, signals and index entries, found by the client immediately), «В
+/// інших розділах» (up to [elsewhereLimit] entries of the rest of the program,
+/// only if there are any: [ElsewhereHit]s go last in [hits]) and «Документи»
+/// (up to five section documents by number or counterparty, from the server
+/// after a pause). ↑ ↓ move between them, Enter opens; «Показати всі
 /// документи» opens the section's journal.
 class SectionSearchResults extends StatelessWidget {
   const SectionSearchResults({
@@ -278,13 +383,19 @@ class SectionSearchResults extends StatelessWidget {
         children: [
           const SectionTitle('У розділі'),
           const SizedBox(height: DsSpace.xs),
-          if (hits.isEmpty)
+          if (hits.isEmpty || hits.first is ElsewhereHit)
             Text(
               'У розділі нічого не знайдено',
               key: const Key('ws-search-none'),
               style: DsText.captionMuted(context),
             ),
-          for (final (i, h) in hits.indexed)
+          for (final (i, h) in hits.indexed) ...[
+            if (h is ElsewhereHit && (i == 0 || hits[i - 1] is! ElsewhereHit))
+              const Padding(
+                key: Key('ws-search-elsewhere'),
+                padding: EdgeInsets.only(top: DsSpace.xl, bottom: DsSpace.xs),
+                child: SectionTitle('В інших розділах'),
+              ),
             _ResultRow(
               key: Key('ws-search-hit-$i'),
               focusNode: focusOf(i),
@@ -293,6 +404,13 @@ class SectionSearchResults extends StatelessWidget {
               stacked: compact,
               onOpen: () => onHit(h),
             ),
+            // Why the menu does not have it, and what to switch on.
+            if (h case ElsewhereHit(whyHidden: final why?))
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: DsSpace.sm),
+                child: Text(why, style: DsText.captionMuted(context)),
+              ),
+          ],
           if (docs != null) ...[
             const SizedBox(height: DsSpace.xl),
             Row(

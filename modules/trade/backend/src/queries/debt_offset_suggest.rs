@@ -1,15 +1,16 @@
-//! The mutual debts with a counterparty in UAH contracts and the largest possible offset, the
-//! read model of `trade.debtOffset.calculate` (the filling of a `trade.debt_offset`).
+//! The mutual debts with a counterparty and the largest possible offset, the read model of
+//! `trade.debtOffset.calculate` (the filling of a `trade.debt_offset`). The debts are in the
+//! currency of their contracts, and only the debts in one currency are set off (ЦКУ ст. 601: the
+//! claims are of the same kind).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
-use crate::documents::common::{UAH, contract_currency};
-use engine::settlements::balance::{BalanceParams, settlements_balance};
+use module_sdk_ledger::settlements::balance::{BalanceParams, settlements_balance};
 
 /// A contract with a debt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -19,7 +20,9 @@ pub struct ContractDebt {
     pub contract: Id,
     #[serde(rename = "contract$")]
     pub contract_name: String,
+    /// In the currency of the contract.
     pub debt: Amount,
+    pub currency: String,
 }
 
 /// Suggested filling of a debt offset.
@@ -29,7 +32,9 @@ pub struct ContractDebt {
 pub struct OffsetSuggestion {
     pub customer_contract: Id,
     pub supplier_contract: Id,
+    /// In the currency of both contracts.
     pub amount: Amount,
+    pub currency: String,
 }
 
 /// Result of `trade.debtOffset.calculate`.
@@ -45,7 +50,34 @@ pub struct SuggestResult {
     pub suggestion: Option<OffsetSuggestion>,
 }
 
-/// Mutual debts with a counterparty in UAH contracts and the largest possible offset.
+/// A debt with its value in hryvnias: the debts of different currencies are compared by it.
+struct Valued {
+    row: ContractDebt,
+    uah: Amount,
+}
+
+/// The largest offset of two debts in one currency: of all the pairs, the one worth the most in
+/// hryvnias.
+fn largest_offset(customer: &[Valued], supplier: &[Valued]) -> Option<OffsetSuggestion> {
+    let mut best: Option<(Amount, OffsetSuggestion)> = None;
+    for c in customer {
+        for s in supplier.iter().filter(|s| s.row.currency == c.row.currency) {
+            let worth = c.uah.min_of(s.uah);
+            if best.as_ref().is_none_or(|(b, _)| worth > *b) {
+                let suggestion = OffsetSuggestion {
+                    customer_contract: c.row.contract,
+                    supplier_contract: s.row.contract,
+                    amount: c.row.debt.min_of(s.row.debt),
+                    currency: c.row.currency.clone(),
+                };
+                best = Some((worth, suggestion));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Mutual debts with a counterparty and the largest possible offset.
 pub fn debt_offset_suggest(
     ctx: &ReadCtx<'_>,
     org: Id,
@@ -72,14 +104,18 @@ pub fn debt_offset_suggest(
         if !item.debt.is_positive() {
             continue;
         }
-        let c = ctx.catalog_item_of("contract", &contract)?;
-        if contract_currency(ctx, &c)? != UAH {
+        let debt = item.cur_amount.amount();
+        if !debt.is_positive() {
             continue;
         }
-        let row = ContractDebt {
-            contract,
-            contract_name: item.contract_name,
-            debt: item.debt,
+        let row = Valued {
+            row: ContractDebt {
+                contract,
+                contract_name: item.contract_name,
+                debt,
+                currency: item.cur_amount.currency().to_string(),
+            },
+            uah: item.debt,
         };
         if item.side == "SUPPLIER" {
             supplier.push(row);
@@ -87,19 +123,13 @@ pub fn debt_offset_suggest(
             customer.push(row);
         }
     }
-    customer.sort_by_key(|c| std::cmp::Reverse(c.debt));
-    supplier.sort_by_key(|c| std::cmp::Reverse(c.debt));
-    let suggestion = match (customer.first(), supplier.first()) {
-        (Some(c), Some(s)) => Some(OffsetSuggestion {
-            customer_contract: c.contract,
-            supplier_contract: s.contract,
-            amount: c.debt.min_of(s.debt),
-        }),
-        _ => None,
-    };
+    customer.sort_by_key(|c: &Valued| std::cmp::Reverse(c.uah));
+    supplier.sort_by_key(|c: &Valued| std::cmp::Reverse(c.uah));
+    let suggestion = largest_offset(&customer, &supplier);
+    let rows = |side: Vec<Valued>| side.into_iter().map(|v| v.row).collect();
     Ok(SuggestResult {
-        customer,
-        supplier,
+        customer: rows(customer),
+        supplier: rows(supplier),
         suggestion,
     })
 }

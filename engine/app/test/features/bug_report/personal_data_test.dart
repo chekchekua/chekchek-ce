@@ -5,11 +5,12 @@ void main() {
   group(
     'personal data of a bug report: one rule by the meaning of a field',
     () {
-      test('IBAN, РНОКПП, ІПН, phone, e-mail by the key', () {
+      test('IBAN, account number, РНОКПП, ІПН, phone, e-mail by the key', () {
         expect(
           maskPersonalData({
             'iban': 'UA213223130000026007233566001',
             'counterpartyIban': 'UA21 3223 1300 0002 6007 2335 6600 1',
+            'accountNumber': '0071001234567',
             'rnokpp': '3111111116',
             'directorRnokpp': '3000000008',
             'ipn': '300000000011',
@@ -20,6 +21,7 @@ void main() {
           {
             'iban': 'UA21322313***************6001',
             'counterpartyIban': 'UA21322313***************6001',
+            'accountNumber': '0***********7',
             'rnokpp': '3********6',
             'directorRnokpp': '3********8',
             'ipn': '3**********1',

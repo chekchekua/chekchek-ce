@@ -1,0 +1,16 @@
+# The zone `engine-macros` of the check `long-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-functions
+engine/crates/engine-macros/src/aggregate.rs >100 1
+engine/crates/engine-macros/src/book.rs >100 1
+engine/crates/engine-macros/src/enum_value.rs >100 1
+engine/crates/engine-macros/src/fields.rs >100 2
+engine/crates/engine-macros/src/fields.rs >200 1
+engine/crates/engine-macros/src/op.rs >100 1
+engine/crates/engine-macros/src/op.rs >200 1
+engine/crates/engine-macros/src/op.rs >400 1
+engine/crates/engine-macros/src/policy.rs >100 1
+engine/crates/engine-macros/src/register.rs >100 2
+engine/crates/engine-macros/src/register.rs >200 1
+engine/crates/engine-macros/src/register.rs >400 1
+engine/crates/engine-macros/src/tables.rs >100 1

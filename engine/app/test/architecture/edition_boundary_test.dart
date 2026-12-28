@@ -26,7 +26,7 @@ void main() {
   test(
     'no file of ce/engine/app/ imports or names the client of another edition',
     () {
-      final files = textFiles('.');
+      final files = programTextFiles();
       // The walk is real: the sources, the tests, the web folder.
       expect(files.length, greaterThan(1000));
       for (final f in [
@@ -128,7 +128,7 @@ void main() {
 
   test('no text of ce/engine/app/lib names MCP, the channel of the Enterprise '
       'edition', () {
-    final files = textFiles('lib');
+    final files = programTextFiles(top: 'lib');
     expect(files.length, greaterThan(500));
     final found = [
       for (final (path, text) in files) ...mcpTexts('lib/$path', text),

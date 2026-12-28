@@ -2,13 +2,13 @@
 //! sheet at the end of a day: the temporary differences of П(С)БО 17 for the deferred tax
 //! (closing step `closing.deferred_tax`).
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::queries::tax_bases::{TaxBases, tax_bases};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TaxBasesInput {
         org: ["required", "uuid"],
@@ -26,15 +26,19 @@ impl Query for TaxBaseList {
     const DESCRIPTION: &'static str = "Балансова вартість і податкова база необоротних активів на дату (тимчасові різниці НП(С)БО 17)";
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = TaxBasesInput;
     type Output = TaxBases;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: TaxBasesInput, ctx: &engine::ReadCtx<'_>) -> Result<TaxBases> {
+    fn execute(
+        &self,
+        input: TaxBasesInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<TaxBases> {
         tax_bases(ctx, &input.org, *input.date)
     }
 }

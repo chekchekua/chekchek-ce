@@ -5,8 +5,8 @@
 //! which is a defect of the program (НП(С)БО 1 розд. III п. 3, reliability of information; Закон
 //! № 996-XIV ст. 9 ч. 7). A check without a period reposts the acts in the month of the latest act.
 
-use engine::invariants::DocRecompute;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::DocRecompute;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::SINCE;
 use crate::documents::template_operation::TEMPLATE_OPERATION;

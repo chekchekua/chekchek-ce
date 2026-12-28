@@ -10,16 +10,22 @@
 //! price and the amount are the cost the costing wrote (an estimate for a draft); until the month
 //! is closed the form notes that the closing refines the valuation.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::correspondence::{self, Correspondence};
-use print::data::{self, Col, Frame, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{correspondence, correspondence::Correspondence};
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Ref};
 use serde::Serialize;
 
 use crate::documents::MATERIAL_ISSUE;
-use crate::documents::material_issue::{IssueAccount, MaterialIssueHeader, MaterialIssueTables};
-use crate::print::common::{document, item_text, name, person_sign};
+use crate::documents::material_issue::{
+    IssueAccount, MaterialIssueHeader, MaterialIssueLineDraft, MaterialIssueTables,
+};
+use crate::print::common::{document, item_text, name, person_sign, shown};
 
 pub const MATERIAL_REQUISITION: &str = "production.material_requisition";
 const TITLE: &str = "Накладна-вимога на відпуск (внутрішнє переміщення) матеріалів";
@@ -44,6 +50,60 @@ struct RequisitionData<'a> {
 
 pub struct MaterialRequisition;
 
+/// The materials and the sum of them all. The overhead has no product.
+fn materials_table(
+    ctx: &PrintCtx<'_>,
+    rows: &[MaterialIssueLineDraft],
+    account: Option<IssueAccount>,
+    header_product: Option<Ref<Item>>,
+) -> Result<(Table, Amount)> {
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text("Найменування матеріальних цінностей", 2),
+        Col::center("Номенкл. номер"),
+        Col::center("Од. вим."),
+        Col::number("Затребувано"),
+        Col::number("Відпущено"),
+        Col::number("Ціна, грн"),
+        Col::number("Сума без ПДВ, грн"),
+        Col::text("Стаття витрат / продукт", 1),
+    ])
+    .numbers();
+    let mut total = Amount::ZERO;
+    for (i, row) in rows.iter().enumerate() {
+        let it = item_text(ctx, row.item)?;
+        let qty = shown(row.qty);
+        // saturate: a blank requested quantity prints the issued one
+        let requested = row.requested_qty.unwrap_or(qty);
+        // The cost column of the type: a posted document is read with the cost of its entries
+        // in the rows, a draft with the estimate of its fill.
+        let amount = shown(row.amount_estimate);
+        total += amount;
+        // saturate: a zero quantity prints no price
+        let price = amount.unit_price(qty).unwrap_or(Price::ZERO);
+        let product = row.product.or(header_product);
+        let mut analytics = name(ctx, row.expense_item)?;
+        if account != Some(IssueAccount::Overhead)
+            && let Some(p) = product
+        {
+            analytics = format!("{analytics}; {}", ctx.repr(&p.to_string())?);
+        }
+        table.row(vec![
+            (i + 1).to_string(),
+            it.name,
+            it.code,
+            it.unit,
+            format::qty(requested),
+            format::qty(qty),
+            format::price(price),
+            format::amount(amount),
+            analytics,
+        ]);
+    }
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok((table, total))
+}
+
 impl PrintForm for MaterialRequisition {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(MATERIAL_REQUISITION, TITLE)
@@ -60,53 +120,7 @@ impl PrintForm for MaterialRequisition {
             .expense
             .as_ref()
             .and_then(|a| IssueAccount::parse(a.account.code()));
-        let header_product = h.product;
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text("Найменування матеріальних цінностей", 2),
-            Col::center("Номенкл. номер"),
-            Col::center("Од. вим."),
-            Col::number("Затребувано"),
-            Col::number("Відпущено"),
-            Col::number("Ціна, грн"),
-            Col::number("Сума без ПДВ, грн"),
-            Col::text("Стаття витрат / продукт", 1),
-        ])
-        .numbers();
-        let mut total = Amount::ZERO;
-        for (i, row) in rows.iter().enumerate() {
-            let it = item_text(ctx, row.item)?;
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let qty = row.qty.unwrap_or(Qty::ZERO);
-            // saturate: a blank requested quantity prints the issued one
-            let requested = row.requested_qty.unwrap_or(qty);
-            // The cost column of the type: a posted document is read with the cost of its entries
-            // in the rows, a draft with the estimate of its fill.
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let amount = row.amount_estimate.unwrap_or(Amount::ZERO);
-            total += amount;
-            // saturate: a zero quantity prints no price
-            let price = amount.unit_price(qty).unwrap_or(Price::ZERO);
-            let product = row.product.or(header_product);
-            let mut analytics = name(ctx, row.expense_item)?;
-            if account != Some(IssueAccount::Overhead)
-                && let Some(p) = product
-            {
-                analytics = format!("{analytics}; {}", ctx.repr(&p.to_string())?);
-            }
-            table.row(vec![
-                (i + 1).to_string(),
-                it.name,
-                it.code,
-                it.unit,
-                format::qty(requested),
-                format::qty(qty),
-                format::price(price),
-                format::amount(amount),
-                analytics,
-            ]);
-        }
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        let (table, total) = materials_table(ctx, &rows, account, h.product)?;
         let division = name(ctx, h.division)?;
         let note = if month_closed(ctx, &doc.org, doc.date)? {
             String::new()
@@ -130,7 +144,7 @@ impl PrintForm for MaterialRequisition {
                 ("Відправник (склад)", name(ctx, h.warehouse)?),
                 ("Одержувач (структурний підрозділ)", division),
                 ("Кореспондуючий рахунок", account_text),
-                ("Продукт", name(ctx, header_product)?),
+                ("Продукт", name(ctx, h.product)?),
                 (
                     "Виробниче замовлення",
                     match h.order {
@@ -139,7 +153,7 @@ impl PrintForm for MaterialRequisition {
                         None => String::new(),
                     },
                 ),
-                ("Підстава", doc.comment.clone()),
+                ("Підстава", shown(h.basis.clone())),
             ],
             org,
             lines: table,

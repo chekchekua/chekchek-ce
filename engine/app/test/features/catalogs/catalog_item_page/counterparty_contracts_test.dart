@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/features/catalogs/catalog_item_page/counterparty_contracts_panel.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/choice_fixtures.dart';
@@ -185,6 +185,31 @@ void main() {
       app.location,
       AppRoutes.catalogItem('contract', contractOfficeSaleId),
     );
+  });
+
+  testWidgets('a new contract of a nonresident shows the currency of the '
+      'settlements at once, before any change', (tester) async {
+    final rpc = _rpc()
+      ..on('choice.links.calculate', (p) {
+        expect(p['changed'], ['counterparty']);
+        return {
+          'changes': [
+            {
+              'path': 'currency',
+              'value': '0192f000-0000-7000-8000-0000000009e0',
+              'repr': 'EUR Євро',
+            },
+          ],
+          'notices': <Object?>[],
+        };
+      });
+    final app = await _open(
+      tester,
+      rpc,
+      AppRoutes.catalogItem('counterparty', officeId),
+    );
+    await _panel(app).newContractButton.tap();
+    expect(app.catalogItem.field('currency'), showsText('EUR Євро'));
   });
 
   testWidgets('«Створити договір» opens a new contract of the counterparty '

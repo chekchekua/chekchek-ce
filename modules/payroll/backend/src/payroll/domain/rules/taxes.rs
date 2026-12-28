@@ -7,11 +7,12 @@
 //! the rules are in [`reasons`], and the calculation rules that declare them are in
 //! [`crate::payroll::explain::taxes`].
 
-use engine::norms::Multiple;
-use engine::people::person::PspKind;
-use engine::prelude::*;
-use kernel::Exact;
-use kernel::trace::{Calc, Reason, Source, Unit, Val};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::trace::Value;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Unit, Val};
+use module_sdk_ledger::norms::Multiple;
+use module_sdk_ledger::people::person::PspKind;
+use module_sdk_ledger::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
 /// Reason codes of the branches of this file's rules (declared by the rules of
@@ -34,6 +35,8 @@ pub mod reasons {
     pub const PSP_EMPLOYER_REMAINDER: &str = "PSP_EMPLOYER_REMAINDER";
     /// No benefit: the income is not a wage but a civil-law or gig fee (абз. 2 пп. 169.2.3 ПКУ).
     pub const PSP_NOT_WAGE: &str = "PSP_NOT_WAGE";
+    /// No benefit: the person lost the status of a resident in an earlier month (пп. 169.3.4 ПКУ).
+    pub const PSP_RESIDENCE_LOST: &str = "PSP_RESIDENCE_LOST";
     /// The benefit is limited by the PDFO income of the record.
     pub const PSP_LIMITED_BY_INCOME: &str = "PSP_LIMITED_BY_INCOME";
     /// The size of the benefit by its kind and the number of children (п. 169.1 ПКУ).
@@ -47,8 +50,14 @@ pub mod reasons {
     pub const ESV_NO_BASE: &str = "ESV_NO_BASE";
     /// The natural coefficient of п. 164.5 ПКУ.
     pub const NATURAL_COEFFICIENT: &str = "NATURAL_COEFFICIENT";
-    /// The part within the annual limit is not taxed (пп. 170.7.3 ПКУ).
+    /// The employee is a nonresident with a certificate of residence: the smaller of the rates of the
+    /// treaty for the wages and of the Code (п. 103.1, 103.2 ПКУ).
+    pub const WAGE_TREATY_RATE: &str = "WAGE_TREATY_RATE";
+    /// The part within the limit of the kind is not taxed (пп. 164.2.16, 165.1.22, 165.1.39,
+    /// 170.7.3 ПКУ).
     pub const ANNUAL_EXEMPT: &str = "ANNUAL_EXEMPT";
+    /// The part of the premiums above the share of the wage is taxed (пп. 164.2.16 ПКУ).
+    pub const INSURANCE_LIMIT: &str = "INSURANCE_LIMIT";
     /// The military levy base of a non-cash income has no natural coefficient.
     pub const MILITARY_LEVY_NO_COEFFICIENT: &str = "MILITARY_LEVY_NO_COEFFICIENT";
     /// A separate accrual document does not apply the benefit: the payroll of the month does
@@ -69,6 +78,18 @@ pub mod reasons {
     pub const ESV_MIN_LATER_MONTH: &str = "ESV_MIN_LATER_MONTH";
     /// The rate of a working person with a disability (ч. 13 ст. 8).
     pub const ESV_DISABLED_RATE: &str = "ESV_DISABLED_RATE";
+    /// The rate of an enterprise of an all-Ukrainian organization of persons with disabilities
+    /// (абз. 1 ч. 14 ст. 8).
+    pub const ESV_SOCIETY_RATE: &str = "ESV_SOCIETY_RATE";
+    /// The rate of an employee with a disability at an enterprise of an organization of persons
+    /// with disabilities (абз. 2 ч. 14 ст. 8).
+    pub const ESV_NGO_RATE: &str = "ESV_NGO_RATE";
+    /// The minimum ESV base does not apply: the enterprise pays 5,3 % (Інструкція № 449 розд. III
+    /// п. 2 пп. 6: «всіх працівників»).
+    pub const ESV_MIN_SOCIETY: &str = "ESV_MIN_SOCIETY";
+    /// The storno of the vacation pay is above the income of the month: the base is zero, not
+    /// negative.
+    pub const VACATION_STORNO_TO_ZERO: &str = "VACATION_STORNO_TO_ZERO";
     /// The minimum of the individual's month applies to the wages and the civil-law fee together
     /// (`payroll.gph_act::decisions::GPH_IN_PERSON_MINIMUM`).
     pub const ESV_IN_PERSON_MINIMUM: &str = "ESV_IN_PERSON_MINIMUM";
@@ -143,7 +164,8 @@ pub fn psp_refusal(income: &Val, limit: &Val) -> Option<Reason> {
 ///
 /// 1. the record itself: a civil-law or gig fee is not a wage ([`reasons::PSP_NOT_WAGE`], абз. 2
 ///    пп. 169.2.3), or the employer's benefit is applied on another record
-///    ([`reasons::PSP_OTHER_RECORD`], п. 169.1, пп. 169.2.1). The wage income limit does not apply
+///    ([`reasons::PSP_OTHER_RECORD`], п. 169.1, пп. 169.2.1), or the person lost the status of a
+///    resident ([`reasons::PSP_RESIDENCE_LOST`], пп. 169.3.4). The wage income limit does not apply
 ///    to them, so `code` stays;
 /// 2. the income of the month (пп. 169.4.1: the benefit «застосовується до доходу … якщо його
 ///    розмір не перевищує» the limit): no wage income ([`reasons::PSP_NO_INCOME`]) or income above
@@ -378,10 +400,7 @@ pub fn esv_base_t(
             Reason::new(reasons::ESV_MIN_BASE_APPLIED)
                 .param("accrued", accrued)
                 .param("minWage", min_wage)
-                .param(
-                    "minAdd",
-                    kernel::trace::Value::money(min_wage.amount() - accrued.amount()),
-                )
+                .param("minAdd", Value::money(min_wage.amount() - accrued.amount()))
         })
     } else {
         accrued.clone()
@@ -434,7 +453,7 @@ pub enum PspSize {
 }
 
 impl PspSize {
-    /// Size of a benefit kind ([`PspKind`], `engine::core_catalogs::PSP_KINDS`).
+    /// Size of a benefit kind ([`PspKind`], `module_sdk_ledger::core_catalogs::PSP_KINDS`).
     pub fn of_kind(kind: PspKind) -> Self {
         match kind {
             PspKind::Basic => PspSize::Basic,
@@ -496,9 +515,11 @@ impl PspCoefs {
 /// 1,4 rounded to 10 UAH (`payroll.psp_income_limit`). For the benefits per child (пп. 169.1.2 and
 /// пп. «а», «б» пп. 169.1.3) both are multiplied by the number of children (абз. 2 пп. 169.4.1).
 /// The benefit for children requires two or more children; with fewer the basic one applies.
+/// `disabled` of the children give 150 % when both grounds apply (пп. 169.3.1).
 pub fn psp_right(
     size: PspSize,
     children: i64,
+    disabled: i64,
     base: Amount,
     limit: Amount,
     coefs: &PspCoefs,
@@ -507,17 +528,29 @@ pub fn psp_right(
     let base = c.amount("benefit", base, Source::Input);
     let limit = c.amount("limit", limit, Source::Input);
     let children = c.count("children", children.max(0), Source::Input);
-    let (b, l) = psp_right_t(&mut c, size, &children, &base, &limit, coefs);
+    let disabled = (disabled > 0).then(|| c.count("disabledChildren", disabled, Source::Input));
+    let (b, l) = psp_right_t(
+        &mut c,
+        size,
+        &children,
+        disabled.as_ref(),
+        &base,
+        &limit,
+        coefs,
+    );
     (b.amount(), l.amount())
 }
 
 /// [`psp_right`] with its trace: for the kinds per child, the benefit
 /// `round2(benefit × sizeCoef × children)` and the limit `round2(limit × children)`; for the kinds
-/// of пп. 169.1.3, 169.1.4, the multiple ([`PspCoefs`]).
+/// of пп. 169.1.3, 169.1.4, the multiple ([`PspCoefs`]). The benefit for the `disabled` children is
+/// added to that for the others:
+/// `round2(benefit × (children − disabled) + benefit × sizeCoef × disabled)`.
 pub fn psp_right_t(
     c: &mut Calc,
     size: PspSize,
     children: &Val,
+    disabled: Option<&Val>,
     base: &Val,
     limit: &Val,
     coefs: &PspCoefs,
@@ -528,7 +561,19 @@ pub fn psp_right_t(
     let per_child = size.per_child(n);
     match (coefs.of(size), size) {
         (None, PspSize::Children) if per_child => {
-            let b = c.mul(base, children);
+            let b = match disabled {
+                Some(disabled) => {
+                    let others = c.sub(children, disabled);
+                    let others = c.mul(base, &others);
+                    let k = c.coef("sizeCoef", coefs.raised.decimal(), || {
+                        coefs.raised_src.clone()
+                    });
+                    let raised = c.mul(base, &k);
+                    let raised = c.mul(&raised, disabled);
+                    c.add(&others, &raised)
+                }
+                None => c.mul(base, children),
+            };
             let l = c.mul(limit, children);
             (c.money(&b), c.money(&l))
         }
@@ -824,18 +869,23 @@ mod tests {
         let k = &coefs();
         // Two children: benefit 3 328, limit 9 320.
         assert_eq!(
-            psp_right(PspSize::Children, 2, b, l, k),
+            psp_right(PspSize::Children, 2, 0, b, l, k),
             (a("3328.00"), a("9320.00"))
         );
         // One child gives no right to the benefit per child, so the basic one applies.
-        assert_eq!(psp_right(PspSize::Children, 1, b, l, k), (b, l));
+        assert_eq!(psp_right(PspSize::Children, 1, 0, b, l, k), (b, l));
         // 150 % is 2 496 and 200 % is 3 328; the limit is not multiplied.
-        assert_eq!(psp_right(PspSize::P150, 0, b, l, k), (a("2496.00"), l));
-        assert_eq!(psp_right(PspSize::P200, 0, b, l, k), (a("3328.00"), l));
+        assert_eq!(psp_right(PspSize::P150, 0, 0, b, l, k), (a("2496.00"), l));
+        assert_eq!(psp_right(PspSize::P200, 0, 0, b, l, k), (a("3328.00"), l));
         // Single mother with two children: 150 % × 2 = 4 992, limit 9 320.
         assert_eq!(
-            psp_right(PspSize::Children150, 2, b, l, k),
+            psp_right(PspSize::Children150, 2, 0, b, l, k),
             (a("4992.00"), a("9320.00"))
+        );
+        // Two children, one with a disability: 1 664 + 2 496 = 4 160, limit 9 320.
+        assert_eq!(
+            psp_right(PspSize::Children, 2, 1, b, l, k),
+            (a("4160.00"), a("9320.00"))
         );
         assert_eq!(PspSize::of_code("PP_200"), PspSize::P200);
         assert_eq!(PspSize::of_code(""), PspSize::Basic);

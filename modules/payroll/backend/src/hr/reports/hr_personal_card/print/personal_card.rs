@@ -21,15 +21,21 @@
 //!   the probation, the insurance record, the foreign languages;
 //! * «Дата і причина звільнення (підстава)».
 
-use chrono::{Datelike, NaiveDate};
-use engine::people::person::{Citizenship, Sex};
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::OnDate;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use chrono::NaiveDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::people::person::{Citizenship, Sex};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
+use crate::domain::text::OrBlank;
 use crate::hr::documents::dismissal::DismissalHeader;
 use crate::hr::documents::vacation::VacationHeader;
 use crate::hr::model::catalogs::employee::Employee;
@@ -37,8 +43,10 @@ use crate::hr::model::catalogs::person::{
     EDUCATION_LEVELS, FITNESS, MARITAL, MILITARY_CATEGORIES, STAFF_KINDS,
 };
 use crate::hr::print::common::{data_value, enum_label, hr_officer, item_name};
-use crate::hr::queries::card::{PersonalCard, Ymd};
+use crate::hr::queries::card::{PersonalCard, Ymd, json_date};
 use crate::hr::queries::employment::{AbsenceKind, Absences, Timeline};
+use crate::hr::queries::events::{HrEvent, HrEventKind};
+use crate::hr::queries::vacation_rights::Rights;
 use crate::hr::reports::common::read_params;
 use crate::hr::reports::hr_personal_card::PersonalCardParams;
 use crate::print::common::{hryvnias, org_block, position_text, source, terms_on};
@@ -69,16 +77,10 @@ fn s(v: &Value) -> String {
     }
 }
 
-/// `ДД.ММ.РРРР` of an ISO date of the JSON (empty for none).
-fn date_of(v: &Value) -> String {
-    v.as_str()
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .and_then(|d| d.parse::<NaiveDate>().ok())
-        .map(format::date)
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .unwrap_or_default()
+/// `ДД.ММ.РРРР` of an ISO date of the JSON (empty for none); `what` names the field in the error of
+/// a text that is no date.
+fn date_of(v: &Value, what: &str) -> Result<String> {
+    Ok(json_date(v, what)?.or_blank())
 }
 
 /// «3 р. 2 міс. 1 дн.» of a stage (empty for none).
@@ -135,9 +137,7 @@ struct PersonalCardData {
 }
 
 fn rows_of(v: &Value) -> Vec<&Value> {
-    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-    // checked when posted)
-    v.as_array().map(|a| a.iter().collect()).unwrap_or_default()
+    v.as_array().into_iter().flatten().collect()
 }
 
 /// Pads a table with `n` blank lines, to be filled in by hand when there is no data.
@@ -148,107 +148,32 @@ fn pad_blank(t: &mut Table, rows: usize, cols: usize) {
 }
 
 /// Section I; the person card (`person`) is read by its keys.
-fn general(card: &PersonalCard) -> GeneralData {
+fn general(card: &PersonalCard) -> Result<GeneralData> {
     let p = &card.person;
-    let mut edu = Table::new(vec![
-        Col::text("Рівень освіти", 2),
-        Col::text("Назва освітнього закладу", 3),
-        Col::text("Диплом (свідоцтво), серія, номер", 2),
-        Col::fixed("Рік закінчення", 16, Align::Center),
-        Col::text("Спеціальність (професія), кваліфікація за дипломом", 3),
-    ])
-    .size(75);
-    for r in rows_of(&p["education"]) {
-        let spec = [s(&r["specialty"]), s(&r["qualification"])]
-            .into_iter()
-            .filter(|x| !x.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
-        edu.row(vec![
-            enum_label(EDUCATION_LEVELS, &s(&r["level"])),
-            s(&r["institution"]),
-            s(&r["diploma"]),
-            s(&r["year"]),
-            spec,
-        ]);
-    }
-    if rows_of(&p["education"]).is_empty() {
-        pad_blank(&mut edu, 1, 5);
-    }
-    edu.fit_width(data::PORTRAIT_WIDTH_MM);
-    let mut family = Table::new(vec![
-        Col::text("Ступінь родинного зв'язку", 2),
-        Col::text("Прізвище, ім'я, по батькові", 4),
-        Col::fixed("Рік народження", 22, Align::Center),
-    ])
-    .size(75);
-    for r in rows_of(&p["family"]) {
-        family.row(vec![s(&r["relation"]), s(&r["name"]), s(&r["birthYear"])]);
-    }
-    if rows_of(&p["family"]).is_empty() {
-        pad_blank(&mut family, 2, 3);
-    }
-    family.fit_width(data::PORTRAIT_WIDTH_MM);
-    // The last place of work before this employer is the latest row of the table `tenure` of the
-    // person.
-    let last_job = rows_of(&p["tenure"])
-        .into_iter()
-        .max_by_key(|r| s(&r["to"]))
-        .map(|r| {
-            [s(&r["employer"]), s(&r["position"])]
-                .into_iter()
-                .filter(|x| !x.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        .unwrap_or_default();
-    let passport = [
-        s(&p["passport"]),
-        s(&p["passportIssuedBy"]),
-        date_of(&p["passportIssueDate"]),
-    ];
-    let passport = match passport {
-        [n, by, d] if !n.is_empty() => {
-            let mut t = n;
-            if !by.is_empty() {
-                t.push_str(&format!(", виданий {by}"));
-            }
-            if !d.is_empty() {
-                t.push_str(&format!(" {d}"));
-            }
-            t
-        }
-        _ => String::new(),
-    };
     let citizenship = match Citizenship::parse(&s(&p["citizenship"])) {
-        Some(Citizenship::Ukraine) => "громадянин(ка) України".to_string(),
-        Some(Citizenship::Foreign) => "іноземець (особа без громадянства)".to_string(),
-        // print: a value that was not entered leaves a blank cell of the form
-        None => String::new(),
+        Some(Citizenship::Ukraine) => "громадянин(ка) України",
+        Some(Citizenship::Foreign) => "іноземець (особа без громадянства)",
+        None => "",
     };
-    let actual = s(&p["addressActual"]);
     let registered = match s(&p["addressRegistered"]) {
         // An object of the parts or an old line (C1: the address is a composite field).
         r if r.is_empty() => p
             .as_object()
-            .map(|d| engine::core_catalogs::address_text(d, "address"))
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            .unwrap_or_default(),
+            .map(|d| module_sdk_ledger::core_catalogs::address_text(d, "address"))
+            .or_blank(),
         r => r,
     };
-    GeneralData {
+    let actual = s(&p["addressActual"]);
+    Ok(GeneralData {
         name: card.employee.name.clone(),
-        birth_date: date_of(&p["birthDate"]),
+        birth_date: date_of(&p["birthDate"], "Дата народження")?,
         birth_place: s(&p["birthPlace"]),
-        citizenship,
-        education: edu.to_json(),
-        last_job,
+        citizenship: citizenship.to_string(),
+        education: education(p),
+        last_job: last_job(p),
         stage_general: ymd_text(&card.tenure.general),
         marital: enum_label(MARITAL, &s(&p["maritalStatus"])),
-        family: family.to_json(),
+        family: family(p),
         address_actual: if actual.is_empty() {
             registered.clone()
         } else {
@@ -256,8 +181,87 @@ fn general(card: &PersonalCard) -> GeneralData {
         },
         address_registered: registered,
         phone: s(&p["phone"]),
-        passport,
+        passport: passport(p)?,
+    })
+}
+
+/// The parts that are filled in, separated by a comma.
+fn listed(parts: [String; 2]) -> String {
+    parts
+        .into_iter()
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn education(person: &Value) -> Value {
+    let mut t = Table::new(vec![
+        Col::text("Рівень освіти", 2),
+        Col::text("Назва освітнього закладу", 3),
+        Col::text("Диплом (свідоцтво), серія, номер", 2),
+        Col::fixed("Рік закінчення", 16, Align::Center),
+        Col::text("Спеціальність (професія), кваліфікація за дипломом", 3),
+    ])
+    .size(75);
+    let rows = rows_of(&person["education"]);
+    for r in &rows {
+        t.row(vec![
+            enum_label(EDUCATION_LEVELS, &s(&r["level"])),
+            s(&r["institution"]),
+            s(&r["diploma"]),
+            s(&r["year"]),
+            listed([s(&r["specialty"]), s(&r["qualification"])]),
+        ]);
     }
+    if rows.is_empty() {
+        pad_blank(&mut t, 1, 5);
+    }
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    t.to_json()
+}
+
+fn family(person: &Value) -> Value {
+    let mut t = Table::new(vec![
+        Col::text("Ступінь родинного зв'язку", 2),
+        Col::text("Прізвище, ім'я, по батькові", 4),
+        Col::fixed("Рік народження", 22, Align::Center),
+    ])
+    .size(75);
+    let rows = rows_of(&person["family"]);
+    for r in &rows {
+        t.row(vec![s(&r["relation"]), s(&r["name"]), s(&r["birthYear"])]);
+    }
+    if rows.is_empty() {
+        pad_blank(&mut t, 2, 3);
+    }
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    t.to_json()
+}
+
+/// The last place of work before this employer: the latest row of the table `tenure` of the person.
+fn last_job(person: &Value) -> String {
+    rows_of(&person["tenure"])
+        .into_iter()
+        .max_by_key(|r| s(&r["to"]))
+        .map(|r| listed([s(&r["employer"]), s(&r["position"])]))
+        .or_blank()
+}
+
+/// The number of the passport with the body and the date of the issue; empty without the number.
+fn passport(person: &Value) -> Result<String> {
+    let mut text = s(&person["passport"]);
+    let by = s(&person["passportIssuedBy"]);
+    let issued = date_of(&person["passportIssueDate"], "Дата видачі паспорта")?;
+    if text.is_empty() {
+        return Ok(text);
+    }
+    if !by.is_empty() {
+        text.push_str(&format!(", виданий {by}"));
+    }
+    if !issued.is_empty() {
+        text.push_str(&format!(" {issued}"));
+    }
+    Ok(text)
 }
 
 /// Section II: the military registration on the date.
@@ -266,7 +270,7 @@ fn military(ctx: &ReadCtx<'_>, card: &PersonalCard) -> Result<Value> {
     let Some(m) = card.military.as_ref().filter(|m| !m.is_null()) else {
         return Ok(Value::Null);
     };
-    let tck = engine::stored_id(
+    let tck = module_sdk_ledger::stored_id(
         m["tck"].as_str(),
         "поле «ТЦК та СП» військового обліку картки",
     )?;
@@ -274,11 +278,14 @@ fn military(ctx: &ReadCtx<'_>, card: &PersonalCard) -> Result<Value> {
         Some(id) => item_name(ctx, Some(id))?,
         None => String::new(),
     };
-    let vod = [s(&m["vodNumber"]), date_of(&m["vodDate"])]
-        .into_iter()
-        .filter(|x| !x.is_empty())
-        .collect::<Vec<_>>()
-        .join(" від ");
+    let vod = [
+        s(&m["vodNumber"]),
+        date_of(&m["vodDate"], "Дата військово-облікового документа")?,
+    ]
+    .into_iter()
+    .filter(|x| !x.is_empty())
+    .collect::<Vec<_>>()
+    .join(" від ");
     Ok(json!([
         [
             "Категорія обліку",
@@ -302,14 +309,14 @@ fn military(ctx: &ReadCtx<'_>, card: &PersonalCard) -> Result<Value> {
                 "ні"
             }
         ],
-        ["Відстрочка до", date_of(&m["deferralTo"])],
+        ["Відстрочка до", date_of(&m["deferralTo"], "Відстрочка до")?],
     ]))
 }
 
 /// Section IV: the HR orders (hire, transfers, salary changes) with the terms they set.
 fn appointments(
     ctx: &ReadCtx<'_>,
-    card: &Value,
+    history: &[HrEvent],
     tl: &Timeline,
     emp: &Employee,
 ) -> Result<(Value, Option<DismissalData>)> {
@@ -326,69 +333,33 @@ fn appointments(
     .numbers();
     let mut dismissal = None;
     let mut n = 0;
-    for h in rows_of(&card["history"]) {
-        let event = s(&h["event"]);
-        let Some(at) = h["effectiveDate"]
-            .as_str()
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            .and_then(|d| d.parse::<NaiveDate>().ok())
-        else {
-            continue;
-        };
-        if event == "ABSENCE" {
+    for e in history {
+        let order = format!("наказ № {} від {}", e.number, format::date(e.date));
+        if e.event == Some(HrEventKind::Absence) {
             continue;
         }
-        let order = format!("наказ № {} від {}", s(&h["number"]), date_of(&h["date"]));
-        if event == "DISMISSAL" {
-            let doc_id = engine::stored_id(h["doc"].as_str(), "документ події кадрової історії")?;
-            let reason = match doc_id {
-                Some(id) => {
-                    let d = ctx.document(&id)?;
-                    let f = DismissalHeader::F;
-                    match d
-                        .header
-                        .read(f.basis_code)?
-                        .and_then(crate::payroll::termination_text)
-                    {
-                        Some(text) => text.to_string(),
-                        // saturate: print: a blank reason prints as a blank cell of the form
-                        None => d.header.read(f.reason)?.unwrap_or_default(),
-                    }
-                }
-                None => String::new(),
-            };
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            let last_day = at.pred_opt().unwrap_or(at);
+        if e.event == Some(HrEventKind::Dismissal) {
             dismissal = Some(DismissalData {
-                date: format::date(last_day),
-                reason,
+                // The event is on the day after the last working day.
+                date: format::date(dates::prev_day(e.effective_date)),
+                reason: dismissal_reason(&ctx.document(&e.doc)?)?,
                 order,
             });
             continue;
         }
         n += 1;
-        let terms = terms_on(tl, emp, at);
+        let terms = terms_on(tl, emp, e.effective_date);
         let (position, code) = position_text(ctx, terms.position.or(emp.position))?;
         let division = item_name(ctx, terms.division.or(emp.division))?;
+        // The kind of the order (the first part of the summary), the changes are the columns.
+        let kind = e.summary.split(';').next().or_blank();
         t.row(vec![
-            format::date(at),
+            format::date(e.effective_date),
             division,
             position,
             code,
             format::amount(terms.salary),
-            // The kind of the order (the first part of the summary), the changes are the columns.
-            format!(
-                "{} ({order})",
-                s(&h["summary"])
-                    .split(';')
-                    .next()
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    .unwrap_or_default()
-                    .trim()
-            ),
+            format!("{} ({order})", kind.trim()),
             String::new(),
         ]);
     }
@@ -399,12 +370,25 @@ fn appointments(
     Ok((t.to_json(), dismissal))
 }
 
+/// The ground of a dismissal: the wording of the law, or the free text of the order.
+fn dismissal_reason(order: &Document) -> Result<String> {
+    let f = DismissalHeader::F;
+    let ground = order
+        .header
+        .read(f.basis_code)?
+        .and_then(crate::payroll::termination_text);
+    match ground {
+        Some(text) => Ok(text.to_string()),
+        None => order.header.read_or_default(f.reason),
+    }
+}
+
 /// Section V: the vacations of the year of the date and the unused days by kind.
 fn vacations(
     ctx: &ReadCtx<'_>,
     org: &Id,
     emp: &Employee,
-    card: &Value,
+    rights: &Rights,
     date: NaiveDate,
 ) -> Result<(Value, Value)> {
     let mut t = Table::new(vec![
@@ -416,14 +400,8 @@ fn vacations(
     ])
     .size(75)
     .numbers();
-    let (from, to) = (
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap_or(date),
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        kernel::dates::year_last_day(date.year()).unwrap_or(date),
-    );
+    let from = dates::first_day_of_year(date);
+    let to = dates::last_day_of_year(date);
     let mut list: Vec<_> = Absences::load(ctx, org, None)?
         .of(&emp.id)
         .filter(|a| a.to >= from && a.from <= to)
@@ -468,16 +446,13 @@ fn vacations(
         pad_blank(&mut t, 2, 5);
     }
     t.fit_width(data::PORTRAIT_WIDTH_MM);
-    let balances: Vec<Value> = rows_of(&card["vacations"]["totals"])
-        .into_iter()
-        .filter(|k| !s(&k["balance"]).is_empty())
+    let balances = rights
+        .totals
+        .iter()
         .map(|k| {
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            let days = s(&k["balance"]).parse::<Decimal>().unwrap_or_default();
             json!([
-                s(&k["kindLabel"]),
-                format!("{} к. дн.", format::decimal(days, 0, 2))
+                k.kind_label,
+                format!("{} к. дн.", format::decimal(k.balance.decimal(), 0, 2))
             ])
         })
         .collect();
@@ -505,13 +480,12 @@ impl PrintForm for PersonalCardForm {
         let emp = Employee::load(ctx, &p.employee.id())?;
         let org = ctx.organization(&org_id, date)?;
         let card = crate::hr::queries::card::personal_card(ctx, &org_id, &emp, date)?;
-        // The personnel events and the vacation rights (of the queries) are read as their JSON.
-        let card_json = serde_json::to_value(&card)?;
         let tl = Timeline::load(ctx, &org_id, &emp)?;
         let e = &card.employee;
-        let (history, dismissal) = appointments(ctx, &card_json, &tl, &emp)?;
-        let (vacation_rows, balances) = vacations(ctx, &org_id, &emp, &card_json, date)?;
+        let (history, dismissal) = appointments(ctx, &card.history, &tl, &emp)?;
+        let (vacation_rows, balances) = vacations(ctx, &org_id, &emp, &card.vacations, date)?;
         let mut extra: Vec<String> = card.deadlines.iter().map(|d| d.label.clone()).collect();
+
         // The insurance record and the languages are not points of розділ I of the form.
         extra.push(format!(
             "Страховий стаж: {}",
@@ -557,13 +531,14 @@ impl PrintForm for PersonalCardForm {
                 line("Трудовий договір", e.contract_kind_name.clone()),
                 line(
                     "Дата укладення (прийняття на роботу)",
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    e.hire_date.map(format::date).unwrap_or_default(),
+                    e.hire_date.map(format::date).or_blank(),
                 ),
-                line("Дата закінчення", date_of(&e.contract_end)),
+                line(
+                    "Дата закінчення",
+                    date_of(&e.contract_end, "Строк договору")?,
+                ),
             ],
-            general: general(&card),
+            general: general(&card)?,
             military: military(ctx, &card)?,
             history,
             vacations: vacation_rows,
@@ -572,11 +547,7 @@ impl PrintForm for PersonalCardForm {
             dismissal,
             signatures: vec![
                 hr_officer(ctx, &org_id, date, "Працівник кадрової служби")?,
-                data::signature(
-                    "Працівник",
-                    "",
-                    &engine::kernel::SignatoryName::of(&emp.name),
-                ),
+                data::signature("Працівник", "", &SignatoryName::of(&emp.name)),
             ],
         };
         let data = data_value(&data);
@@ -591,8 +562,10 @@ mod tests {
 
     #[test]
     fn json_helpers() {
-        assert_eq!(date_of(&json!("2026-11-05")), "05.11.2026");
-        assert_eq!(date_of(&Value::Null), "");
+        assert_eq!(date_of(&json!("2026-11-05"), "Дата").unwrap(), "05.11.2026");
+        assert_eq!(date_of(&Value::Null, "Дата").unwrap(), "");
+        let damaged = date_of(&json!("2026-13-05"), "Дата народження").unwrap_err();
+        assert!(damaged.to_string().contains("Дата народження"), "{damaged}");
         assert_eq!(
             ymd_text(&Ymd {
                 years: 3,

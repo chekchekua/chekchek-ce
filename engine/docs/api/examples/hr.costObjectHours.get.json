@@ -1,0 +1,142 @@
+{
+  "method": "hr.costObjectHours.get",
+  "examples": [
+    {
+      "name": "Даних ще немає — порожні списки",
+      "description": "Сценарій «Читання годин за об'єктами витрат: лютий 138 / 12 / 20 год, частина місяця — 8 год, за табелем 160 і 80», крок 4 «Даних ще немає — порожні списки»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-02-01"
+        },
+        {
+          "name": "to",
+          "value": "2026-02-28"
+        },
+        {
+          "name": "worked",
+          "value": true
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "rows": [],
+          "worked": []
+        }
+      },
+      "x-source": {
+        "case": "hr/time/cost-object-hours-get",
+        "step": 4,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Без worked годин за табелем немає",
+      "description": "Сценарій «Читання годин за об'єктами витрат: лютий 138 / 12 / 20 год, частина місяця — 8 год, за табелем 160 і 80», крок 12 «Без worked годин за табелем немає»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-02-01"
+        },
+        {
+          "name": "to",
+          "value": "2026-02-28"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "rows": [
+            {
+              "month": "2026-02",
+              "employee": "$koval",
+              "employee$": "Коваль Олена Іванівна",
+              "costObject": null,
+              "costObject$": null,
+              "direction": "TRAINING",
+              "direction$": "Навчання",
+              "hours": "12.000"
+            },
+            {
+              "month": "2026-02",
+              "employee": "$koval",
+              "employee$": "Коваль Олена Іванівна",
+              "costObject": "$alpha",
+              "costObject$": "Альфа",
+              "direction": null,
+              "direction$": null,
+              "hours": "138.000"
+            },
+            {
+              "month": "2026-02",
+              "employee": "$melnyk",
+              "employee$": "Мельник Ігор Петрович",
+              "costObject": null,
+              "costObject$": null,
+              "direction": null,
+              "direction$": null,
+              "hours": "20.000"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "hr/time/cost-object-hours-get",
+        "step": 12,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Кінець раніший за початок",
+      "description": "Сценарій «Читання годин за об'єктами витрат: лютий 138 / 12 / 20 год, частина місяця — 8 год, за табелем 160 і 80», крок 13 «Кінець раніший за початок»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "from",
+          "value": "2026-02-28"
+        },
+        {
+          "name": "to",
+          "value": "2026-02-01"
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Кінець періоду раніший за початок",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "to",
+              "message": "Кінець періоду раніший за початок",
+              "code": "BUSINESS_RULE",
+              "rule": null,
+              "params": null,
+              "pointer": "/to"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "hr/time/cost-object-hours-get",
+        "step": 13,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": false
+}

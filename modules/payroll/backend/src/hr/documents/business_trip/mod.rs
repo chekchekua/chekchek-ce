@@ -27,15 +27,16 @@ pub mod print {
     pub mod business_trip_order;
 }
 
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::explain::Subject;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, TypedRow};
-use kernel::trace::{Source, Unit};
-use kernel::{Days, WorkingDays};
+use module_sdk_ledger::kernel::trace::{Source, Unit};
+use module_sdk_ledger::kernel::{Days, WorkingDays};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, TypedRow};
 use rust_decimal_macros::dec;
 
 use crate::domain::text::fmt_date;
@@ -44,6 +45,7 @@ use crate::hr::documents::common::preview_inputs_scheduled;
 use crate::hr::model::calendar::Calendar;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::{Absence, AbsenceKind, Absences, Timeline};
+use crate::payroll::AverageResult;
 use crate::payroll::explain_average as rule;
 
 pub use model::{
@@ -81,13 +83,14 @@ pub fn absences(d: &Document) -> Result<Vec<Absence>> {
             percent: None,
             short_tenure: false,
             cause: String::new(),
+            assigned: None,
             open_end: false,
         });
     }
     Ok(out)
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Відрядження».
     pub BusinessTrip = BUSINESS_TRIP
 );
@@ -95,16 +98,21 @@ engine::document_kind!(
 impl DocumentType for BusinessTrip {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(BUSINESS_TRIP, "Відрядження", "Відрядження")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[total_labels::TOTAL])
             .number_prefix("ВДР-")
             .printable()
             .header_of::<BusinessTripHeader>()
             .tables_of::<BusinessTripTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let cal = Calendar::load(ctx)?;
         let f = TravellerRow::F;
+
         // Only the travellers' shifts are read (by the index of the parties).
         let mut travellers: Vec<Id> = Vec::new();
         for r in doc.rows(T_TRAVELLERS) {
@@ -148,7 +156,8 @@ impl DocumentType for BusinessTrip {
             let working =
                 WorkingDays::new(i64::from(schedules.pay_days(&cal, &emp, &tl, from, to)));
             r.write(f.working_days, working);
-            let (avg, _) = trip_average(ctx, doc, &emp, from, &schedules)?;
+            let (result, _) = trip_average(ctx, doc, &emp, from, &schedules)?;
+            let avg = result.preliminary();
             // The pay by the average with its trace (rule `payroll.average_pay`):
             // `average × working days`; the monthly payroll compares it with the salary of those
             // days.
@@ -175,6 +184,7 @@ impl DocumentType for BusinessTrip {
         for (i, trace) in averages {
             ex.put(|| Subject::cell(T_TRAVELLERS, i, f.avg_daily.name()), trace);
         }
+
         Ok(())
     }
 
@@ -200,7 +210,7 @@ impl DocumentType for BusinessTrip {
                 continue;
             };
             let emp = Employee::from_item(&item)?;
-            let (avg, unaccrued) = trip_average(ctx, doc, &emp, from, &schedules)?;
+            let (result, unaccrued) = trip_average(ctx, doc, &emp, from, &schedules)?;
             if unaccrued.is_empty() {
                 continue;
             }
@@ -210,7 +220,7 @@ impl DocumentType for BusinessTrip {
                     "Працівники, рядок {}: зарплату за {} ще не нараховано — середньоденна {} попередня: за нарахованими місяцями, без заробітку й днів ненарахованих (п. 8 Порядку № 100). Оплату днів відрядження за Порядком № 100 (два місяці перед місяцем відрядження) остаточно рахує нарахування зарплати за {}",
                     i + 1,
                     unaccrued.join(", "),
-                    crate::domain::text::fmt_amount(avg.daily),
+                    crate::domain::text::fmt_amount(result.preliminary().daily),
                     Period::of(from).label_ua()
                 ),
             )));
@@ -235,12 +245,12 @@ impl DocumentType for BusinessTrip {
 /// the final one, and the payroll of the trip month pays it in full. The worked days are those of
 /// the traveller's schedule (п. 8 абз. 1; as the payroll counts them).
 fn trip_average(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     emp: &Employee,
     from: chrono::NaiveDate,
     schedules: &Schedules,
-) -> Result<(crate::payroll::Average, Vec<String>)> {
+) -> Result<(AverageResult, Vec<String>)> {
     // Accruals dated before the trip belong to its base period, even if the order is dated earlier
     // than the payroll of the previous month.
     let bound = crate::hr::documents::common::event_bound(doc, from);
@@ -248,12 +258,11 @@ fn trip_average(
     // of the order.
     preview_inputs_scheduled(ctx, doc, emp, bound, schedules, |i| {
         i.order_100_other_trip(ctx, from)
-            .map(|(avg, labels)| (avg.preliminary(), labels))
     })
 }
 
-/// The invariants of the business trip order (`engine::typed::DocInvariants`): at least one
-/// traveller; the period of each row is ordered, the employee is employed throughout it, and it
+/// The invariants of the business trip order (`module_sdk_ledger::typed::DocInvariants`): at least
+/// one traveller; the period of each row is ordered, the employee is employed throughout it, and it
 /// does not overlap the other absences or an earlier row of the same employee. The order is read as
 /// a draft; a malformed value is an error of its field and stops the document's own checks.
 impl DocInvariants for BusinessTrip {
@@ -261,7 +270,7 @@ impl DocInvariants for BusinessTrip {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -339,6 +348,7 @@ impl DocInvariants for BusinessTrip {
                 ));
             }
         }
+
         Ok(())
     }
 }

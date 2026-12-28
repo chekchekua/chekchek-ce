@@ -1,15 +1,16 @@
 //! Line 15 of the months of an earlier release: what its rule showed and what the rule by the
 //! supplies gives ([`super::supplies`]).
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::rule_start::fixed_through;
-use kernel::dates::OPEN_END;
+use module_sdk_ledger::kernel::dates::OPEN_END;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::fixed_through;
 
+use super::months::{Books, Walk, contract_months};
 use super::supplies::kept_before;
 use super::{
-    Books, ContractKey, Direction, TakeUp, Walk, contract_months, first_event, former_rule_through,
-    line15_contracts, registered_of, supplier_vat_payer,
+    ContractKey, Direction, Filings, TakeUp, first_event, former_rule_through, line15_contracts,
+    registered_of, supplier_vat_payer,
 };
 use crate::control::queries::ratios::key_label;
 use crate::model::changed_rules::LINE_15_BY_SUPPLIES;
@@ -110,8 +111,9 @@ fn differences(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Vec
     }
     let steps = first_event::walk(events);
     let price = former_rule_through(ctx, org)?;
+    let mut filings = Filings::default();
     let take_up = TakeUp::OwnMonthFirst;
-    let registered = registered_of(ctx, org, key, through, take_up, price)?;
+    let registered = registered_of(ctx, org, key, through, take_up, price, &mut filings)?;
     let books = Books::load(ctx, org, key, &steps, &registered, price)?;
     let mut out = Vec::new();
     for d in compare(books) {

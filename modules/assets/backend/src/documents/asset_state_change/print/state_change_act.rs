@@ -8,10 +8,14 @@
 //! inventory numbers, accounts and carrying amounts, and the signatures of the commission, the
 //! materially responsible person and the chief accountant.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Align, Col, Signature, Table};
-use print::format;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::STATE_CHANGE;
@@ -27,7 +31,7 @@ use crate::queries::state;
 #[serde(rename_all = "camelCase")]
 struct StateChangeData {
     frame: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     number: String,
     date: String,
@@ -145,16 +149,11 @@ impl PrintForm for StateChangeAct {
             responsible: [Signature::new(
                 "Матеріально відповідальна особа",
                 "",
-                &engine::kernel::SignatoryName::BLANK,
+                &SignatoryName::BLANK,
             )
             .to_json()],
             accounting_note: "Відмітка бухгалтерії: зміну стану внесено до інвентарних карток.",
-            chief_accountant: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            chief_accountant: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

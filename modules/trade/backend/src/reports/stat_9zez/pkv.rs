@@ -6,9 +6,9 @@
 //! takes the currency name from here by that code, not from the card (the rule of the form, гр. Д
 //! «згідно з ПКВ»).
 
-use engine::BoundedReads;
-use engine::platform::reference::{RefSet, ReferenceSetDef, RowType, SetRow, SetTarget};
-use engine::prelude::*;
+use module_sdk_ledger::BoundedReads;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::reference::{RefSet, ReferenceSetDef, RowType, SetRow, SetTarget};
 
 /// The data of a row of the set `trade.pkv` (schema 1): the key is the numeric code (`840`).
 #[derive(
@@ -29,6 +29,7 @@ pub const PKV_SET: ReferenceSetDef = ReferenceSetDef {
     target: SetTarget::Table,
     rows: RowType::of::<PkvRow>(),
     check: Some(check_pkv),
+    for_demo: true,
 };
 
 /// The rows of the set in a database.

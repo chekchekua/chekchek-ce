@@ -13,7 +13,7 @@ pub use fuel_norms::{NormsRecord, REGISTER as NORMS};
 pub use vehicle_fuel::{FUEL, VehicleFuelRecord};
 pub use vehicle_work::{VehicleWorkRecord, WORK};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the turnover registers and the information register of the norms (written by the
 /// norm order; declared, so its owner is known).

@@ -3,9 +3,10 @@
 //! from a certain day. The module declares only the norm; its versions with their dates and grounds
 //! are data (`norms/assets.yaml`, `norms.versions.set`).
 
-use engine::norms::keys::def;
-use engine::norms::{NormDef, NormGroup, NormKind, NormSwitch};
-use engine::prelude::*;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{NormDef, NormGroup, NormKind, NormSwitch};
+use module_sdk_ledger::prelude::*;
 
 /// The production method of depreciation in tax accounting (ПКУ пп. 138.3.1 абз. 1, пп. 138.3.3
 /// абз. 1): until 22.05.2020 the Code allowed the methods of the national standards «крім
@@ -58,7 +59,7 @@ pub const NORM_DEFS: &[NormDef] = &[
 
 /// Whether the production method may be used for a tax depreciation that starts on `on`
 /// ([`TAX_PRODUCTION_METHOD`]).
-pub fn tax_production_allowed(ctx: &dyn engine::BoundedReads, on: Date) -> Result<bool> {
+pub fn tax_production_allowed(ctx: &dyn module_sdk_ledger::BoundedReads, on: Date) -> Result<bool> {
     TAX_PRODUCTION_METHOD.in_force(ctx, on)
 }
 
@@ -67,14 +68,14 @@ pub fn tax_production_allowed(ctx: &dyn engine::BoundedReads, on: Date) -> Resul
 /// яку об'єкт … став придатним для корисного використання»). Tax depreciation follows the national
 /// standards (ПКУ пп. 138.3.1 абз. 1), so the switch [`TAX_PRODUCTION_METHOD`] is read on this day.
 pub fn production_start(commissioned_on: Date) -> Date {
-    kernel::dates::next_day(commissioned_on)
+    dates::next_day(commissioned_on)
 }
 
 /// Why the production method may not be used for a tax depreciation that starts on `start` (in
 /// lower case, to follow «Назва: »), or `None` if it may. The day it may be used from is the first
 /// version of [`TAX_PRODUCTION_METHOD`] after `start`.
 pub fn tax_production_problem(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     start: Date,
 ) -> Result<Option<String>> {
     if tax_production_allowed(ctx, start)? {
@@ -89,11 +90,11 @@ pub fn tax_production_problem(
     Ok(Some(match since {
         Some(from) => format!(
             "виробничий метод у податковому обліку застосовується до амортизації, що починається з {} (пп. 138.3.1 ПКУ)",
-            kernel::format_date_ua(from)
+            module_sdk_ledger::kernel::format_date_ua(from)
         ),
         None => format!(
             "виробничий метод у податковому обліку не застосовується до амортизації, що починається {} (пп. 138.3.1 ПКУ; норма «{}» на цю дату не діє)",
-            kernel::format_date_ua(start),
+            module_sdk_ledger::kernel::format_date_ua(start),
             TAX_PRODUCTION_METHOD.code()
         ),
     }))

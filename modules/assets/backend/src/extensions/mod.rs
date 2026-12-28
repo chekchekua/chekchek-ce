@@ -9,7 +9,9 @@ pub mod acquisition_tax;
 pub mod disposal_docs;
 pub mod fixed_asset;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::meta::derived;
 
 /// Registers the extensions. The two of the card are registered in the order of the places of their
 /// fields (after «Рахунок обліку», then after «Підрозділ»).
@@ -21,13 +23,13 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The item «Амортизація» of the cost address on the core card is a derived part.
     m.derive_rule(
         fixed_asset::DEPRECIATION_ITEM_RULE,
-        engine::meta::derived::or_gone(fixed_asset::derive_depreciation_item),
+        derived::or_gone(fixed_asset::derive_depreciation_item),
     )
     .derive_field_part(
-        <engine::assets::FixedAsset as engine::typed::Kind>::CODE,
-        engine::assets::FixedAssetData::F.expense.name(),
+        <module_sdk_ledger::assets::FixedAsset as module_sdk_ledger::typed::Kind>::CODE,
+        FixedAssetData::F.expense.name(),
         &fixed_asset::depreciation_item_part(),
         fixed_asset::DEPRECIATION_ITEM_RULE,
-        &[engine::assets::FixedAssetData::F.expense.name()],
+        &[FixedAssetData::F.expense.name()],
     );
 }

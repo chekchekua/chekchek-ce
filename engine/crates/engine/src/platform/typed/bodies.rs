@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use kernel::Id;
 use serde_json::json;
 
+use crate::analytics::CostAddress;
 use crate::app::AppBuilder;
 use crate::document::{DocFilter, DocStatus, Document};
 use crate::error::{FieldError, Result};
@@ -32,6 +33,7 @@ use crate::meta::capabilities::Capability;
 use crate::platform::integrity::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
+use crate::platform::modules_seen;
 
 use super::currency::Currencies;
 use super::set::{FieldSet, TableSet};
@@ -350,7 +352,7 @@ pub fn damaged_fields(
 ) -> Vec<FieldError> {
     unreadable_values(app, doc, currencies)
         .into_iter()
-        .filter(|m| doc.is_posted() || !crate::analytics::CostAddress::is_blank_account(m))
+        .filter(|m| doc.is_posted() || !CostAddress::is_blank_account(m))
         .map(|m| m.with_code(crate::error::DAMAGED))
         .collect()
 }
@@ -394,6 +396,8 @@ fn findings_of(
         ..Default::default()
     })?;
     let currencies = Currencies::of(&ctx.read);
+    // The keys that a module the build lacks added to a type are not a mistake of a name.
+    let lacking = modules_seen::any_absent(ctx.read.conn(), app)?;
     for doc in docs.iter().filter(|d| d.status == status) {
         let Some(errors) = body_errors(app, doc, &currencies) else {
             continue;
@@ -402,6 +406,9 @@ fn findings_of(
             continue;
         }
         let only_unknown = errors.iter().all(crate::meta::unknown_keys::is_key_error);
+        if only_unknown && lacking {
+            continue;
+        }
         let field = errors
             .iter()
             .map(|e| e.field.clone())

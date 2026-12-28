@@ -227,7 +227,13 @@ pub fn standard_processors() -> Vec<ProcessorMeta> {
         .restricted(),
         ProcessorMeta::new("main.policy", "Облікова політика", Section::Main.code(), 40)
             .route("/settings?tab=accounting")
-            .visible(Visibility::legal_entity()),
+            // The policy of a legal entity (Закон № 996-XIV, ст. 8) and the choices of a ФОП on the
+            // general system (the depreciation, ПКУ пп. 177.4.6). A ФОП on the single tax reaches
+            // his few options by the search (Ctrl+K).
+            .visible(Visibility::any([
+                Visibility::legal_entity(),
+                Visibility::flag(crate::ProfileFlag::GeneralSystem),
+            ])),
         // The screen with every report (`/reports`): a section's list shows only the reports placed
         // in it. The brick `reporting_view` grants this screen like any other item of the section
         // (a narrow role keeps «Усі звіти» of the card «Обрані звіти»).
@@ -357,6 +363,15 @@ pub fn standard_processors() -> Vec<ProcessorMeta> {
         .hint("Claude чи інший ШІ-помічник відповідає за даними бази: токен агента, промпт")
         .restricted(),
         ProcessorMeta::new(
+            "admin.servicesScreen",
+            "Під'єднані сервіси",
+            Section::Admin.code(),
+            65,
+        )
+        .route("/admin/services")
+        .hint("CRM, сайт чи інша ваша програма: ключ доступу, адреса, доставка подій")
+        .restricted(),
+        ProcessorMeta::new(
             "admin.auditScreen",
             "Журнал змін",
             Section::Admin.code(),
@@ -430,7 +445,14 @@ pub fn default_layout() -> Vec<(ItemKind, &'static str, Placement)> {
         // the service code (КЗЕП), read-only; their markers will come with their catalogs, and
         // until then the codes stay.
         (ItemKind::Catalog, "country", Purchases.catalogs(40)),
-        (ItemKind::Catalog, "kzep", Purchases.catalogs(50)),
+        // The code of a service is needed by who trades with nonresidents (form 9-ЗЕЗ).
+        (
+            ItemKind::Catalog,
+            "kzep",
+            Purchases
+                .catalogs(50)
+                .visible(Visibility::flag(crate::ProfileFlag::HasForeignCurrency)),
+        ),
         // Відомість 3.3 (наказ МФУ № 356, п. 29.3)
         report(
             Register356::CODE,

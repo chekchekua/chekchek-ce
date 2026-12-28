@@ -1,18 +1,21 @@
 //! Helpers shared by the postings of the module.
 
 /// Seeded catalog item id by code (the core's lookup; `NotFound` when it does not exist).
-pub use engine::seeding::require_seeded as seeded;
+pub use module_sdk_ledger::seeding::require_seeded as seeded;
 
-use engine::analytics::Analytics;
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::explain::Subject;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::typed::Account;
 use std::collections::HashMap;
 
-use engine::prelude::*;
-use engine::typed::Kind as _;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind as _;
 
 use crate::payroll::closing::payroll_vacation_reserve::RESERVE_ACCOUNT;
 use crate::payroll::model::income_feature::IncomeFeature;
 
-use crate::hr::{WageDims, WagePlaces};
+use crate::hr::{Employee, WageDims, WagePlaces};
 use crate::payroll::calc::AccrualRow;
 use crate::payroll::documents::payroll_accrual::PFU_CODE;
 use crate::payroll::model::catalogs::accrual_kind::{Kinds, Method};
@@ -20,7 +23,7 @@ use crate::payroll::registers::payroll_accruals::AccrualMove;
 use crate::payroll::registers::payroll_settlements::push;
 use crate::payroll::registers::payroll_taxes::tax::{MILITARY_LEVY_ITEM, PDFO_ITEM};
 use crate::payroll::registers::payroll_taxes::{PayrollTax, TaxMove};
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// Values for subconto positions, picked by the subconto kinds of the account.
 #[derive(Debug, Clone, Default)]
@@ -43,7 +46,7 @@ pub struct SubValues {
 impl SubValues {
     /// The values by their kind. When the entry is written, the core puts each into the slot of its
     /// kind on the account of that side, or into the cost object or the set by the rules of the
-    /// organization (`engine::analytics::resolve`).
+    /// organization (`module_sdk_ledger::analytics::resolve`).
     pub fn analytics(&self) -> Result<Analytics> {
         Ok(Analytics::of(self.pairs())?.over(&self.dims))
     }
@@ -76,10 +79,7 @@ pub fn entry(
     amount: Amount,
     content: impl Into<String>,
 ) -> Result<GlEntry> {
-    let (dr_account, cr_account) = (
-        engine::typed::Account::parse(dr, chart)?,
-        engine::typed::Account::parse(cr, chart)?,
-    );
+    let (dr_account, cr_account) = (Account::parse(dr, chart)?, Account::parse(cr, chart)?);
     Ok(GlEntry::between(dr_account, cr_account, amount)
         .dr_analytics(chart, &dr_values.analytics()?)
         .cr_analytics(chart, &cr_values.analytics()?)
@@ -103,7 +103,7 @@ pub fn cell_of(
     let Some(value) = r.opt_amount(field)? else {
         return Ok(None);
     };
-    Ok((value == amount).then(|| engine::explain::Subject::cell(table, row, field).to_string()))
+    Ok((value == amount).then(|| Subject::cell(table, row, field).to_string()))
 }
 
 /// The cell (`field`, of value `amount`) in the row of `employee` in the table `table` of `doc`, by
@@ -291,12 +291,12 @@ impl<'a> WageAccounts<'a> {
     }
 
     /// The places of a row and the part of its amount in each; the parts add up to the amount. П1
-    /// (`engine::gl::split_regulated_by`): first the regulated places ([`WageDims::regulated`]: the
-    /// account, the division, the expense item) get their parts by the weights that the books
-    /// without the R types have (the whole salary of the month in each place, or else the days of
-    /// the row in each). Then the share of each is split between its places with the values of R by
-    /// their own salary, or else by their days. So the accounts get exactly what they would get
-    /// without the values of R, to the kopeck.
+    /// (`module_sdk_ledger::gl::split_regulated_by`): first the regulated places
+    /// ([`WageDims::regulated`]: the account, the division, the expense item) get their parts by
+    /// the weights that the books without the R types have (the whole salary of the month in each
+    /// place, or else the days of the row in each). Then the share of each is split between its
+    /// places with the values of R by their own salary, or else by their days. So the accounts get
+    /// exactly what they would get without the values of R, to the kopeck.
     pub fn of(&self, r: &AccrualRow) -> Result<Vec<(WageDims, Amount)>> {
         let (from, to) = row_days(r);
         // saturate: a month of action without salary splits by the days of the row
@@ -358,7 +358,13 @@ fn split_by_places(
             (place, key, weight)
         })
         .collect();
-    engine::gl::split_regulated_by(amount, groups, rows, PlaceWeight::split, PlaceWeight::split)
+    module_sdk_ledger::gl::split_regulated_by(
+        amount,
+        groups,
+        rows,
+        PlaceWeight::split,
+        PlaceWeight::split,
+    )
 }
 
 /// The weight of a place in the split of a row ([`WageAccounts::of`]): its pay for time in the
@@ -387,7 +393,7 @@ impl PlaceWeight {
 
 /// `amount` split by the days of each place ([`WagePlaces::days`]): the regulated places first,
 /// then the share of each between its places with the values of R (П1,
-/// `engine::gl::split_regulated`).
+/// `module_sdk_ledger::gl::split_regulated`).
 pub fn split_by_days(
     days: Vec<(WageDims, u32)>,
     amount: Amount,
@@ -399,7 +405,7 @@ pub fn split_by_days(
             (place, key, Amount::from_int(i64::from(n)))
         })
         .collect();
-    engine::gl::split_regulated(amount, rows, |a, w| {
+    module_sdk_ledger::gl::split_regulated(amount, rows, |a, w| {
         Ok(crate::payroll::domain::rules::split_by_weights(a, w))
     })
 }
@@ -449,7 +455,7 @@ pub fn post_accrual_rows(
     vacation_kind: Option<&str>,
     set: &mut MovementSet,
 ) -> Result<HashMap<Id, WagePlaces<'static>>> {
-    let salary_item = seeded(ctx, engine::kinds::ExpenseItem::CODE, "salary")?;
+    let salary_item = seeded(ctx, ExpenseItem::CODE, "salary")?;
     let pfu = ctx.catalog_by_code("counterparty", PFU_CODE)?.map(|c| c.id);
     // Vacation pay and compensation of unused vacation are charged to the vacation reserve while it
     // is in use: either the policy keeps one, or the balance of a reserve created earlier is used
@@ -461,12 +467,7 @@ pub fn post_accrual_rows(
         crate::model::policy::PayrollPolicy::from_policy(&ctx.policy()?)?.vacation_reserve,
     );
     let current_term = ctx.catalog_by_code("term", "current")?.map(|c| c.id);
-    let mut employees: HashMap<Id, WagePlaces<'static>> = HashMap::new();
-    for r in rows {
-        if let std::collections::hash_map::Entry::Vacant(e) = employees.entry(r.employee) {
-            e.insert(WagePlaces::load(ctx, &ctx.org(), Ref::new(r.employee))?);
-        }
-    }
+    let employees = places_of(ctx, rows)?;
     let accounts: HashMap<Id, WageAccounts<'_>> = employees
         .iter()
         .map(|(id, places)| Ok((*id, WageAccounts::new(places, kinds, rows)?)))
@@ -474,17 +475,7 @@ pub fn post_accrual_rows(
     for (i, r) in rows.iter().enumerate() {
         let emp = employees[&r.employee].employee();
         let k = kinds.require(&r.kind)?;
-        let record = AccrualMove {
-            employee: Ref::new(emp.id),
-            kind: Ref::new(k.id),
-            action_period: r.action,
-            amount: r.amount.abs(),
-            days: r.days.abs(),
-            bonus_from: None,
-            bonus_to: None,
-            esv_period: r.esv_month,
-        }
-        .with_bonus(r.bonus_from, r.bonus_to);
+        let record = accrual_move(emp, k.id, r);
         set.movement(record.signed(r.amount.is_negative()));
         if k.tax_only {
             // Already received by the employee (e.g. per diem above the norm): taxed only.
@@ -509,10 +500,9 @@ pub fn post_accrual_rows(
                 .map(|(place, amount)| (place.expense_account.clone(), place, amount))
                 .collect()
         };
-        if debits
-            .iter()
-            .any(|(d, _, _)| chart.is_under(d, engine::acc::STATE_FUNDS_RECEIVABLE.code()))
-            && pfu.is_none()
+        if debits.iter().any(|(d, _, _)| {
+            chart.is_under(d, module_sdk_ledger::acc::STATE_FUNDS_RECEIVABLE.code())
+        }) && pfu.is_none()
         {
             return Err(Error::business(
                 "Не знайдено контрагента «Пенсійний фонд України» (код pfu) для рахунку 378",
@@ -529,17 +519,16 @@ pub fn post_accrual_rows(
             if amount.is_zero() && !r.amount.is_zero() {
                 continue;
             }
-            let mut dr = SubValues {
-                counterparty: pfu,
-                employee: Some(emp.id),
-                term: current_term,
-                ..SubValues::wage(&place, salary_item)
-            };
-            if debit == RESERVE_ACCOUNT {
-                // Using the provision takes its pay part: the item on 471 is «Заробітна плата», not
-                // the item of the terms.
-                dr.expense_item = Some(salary_item);
-            }
+            let dr = debit_subs(
+                &debit,
+                &place,
+                emp.id,
+                DebitItems {
+                    pfu,
+                    term: current_term,
+                    salary: salary_item,
+                },
+            );
             push(
                 set,
                 chart,
@@ -565,6 +554,59 @@ pub fn post_accrual_rows(
     Ok(employees)
 }
 
+/// The place readers of the employees of the rows.
+fn places_of(
+    ctx: &PostingCtx<'_>,
+    rows: &[AccrualRow],
+) -> Result<HashMap<Id, WagePlaces<'static>>> {
+    let mut employees: HashMap<Id, WagePlaces<'static>> = HashMap::new();
+    for r in rows {
+        if let std::collections::hash_map::Entry::Vacant(e) = employees.entry(r.employee) {
+            e.insert(WagePlaces::load(ctx, &ctx.org(), Ref::new(r.employee))?);
+        }
+    }
+    Ok(employees)
+}
+
+/// The movement of a row in `payroll.accruals`, without its sign.
+fn accrual_move(emp: &Employee, kind: Id, r: &AccrualRow) -> AccrualMove {
+    AccrualMove {
+        employee: Ref::new(emp.id),
+        kind: Ref::new(kind),
+        action_period: r.action,
+        amount: r.amount.abs(),
+        days: r.days.abs(),
+        bonus_from: None,
+        bonus_to: None,
+        esv_period: r.esv_month,
+    }
+    .with_bonus(r.bonus_from, r.bonus_to)
+}
+
+/// The items of the debit of an accrual: the fund that pays it, the term of the liability and the
+/// expense item of the pay.
+struct DebitItems {
+    pfu: Option<Id>,
+    term: Option<Id>,
+    salary: Id,
+}
+
+/// The analytics of the debit of an accrual.
+fn debit_subs(debit: &str, place: &WageDims, emp: Id, items: DebitItems) -> SubValues {
+    let mut dr = SubValues {
+        counterparty: items.pfu,
+        employee: Some(emp),
+        term: items.term,
+        ..SubValues::wage(place, items.salary)
+    };
+    if debit == RESERVE_ACCOUNT {
+        // Using the provision takes its pay part: the item on 471 is «Заробітна плата», not
+        // the item of the terms.
+        dr.expense_item = Some(items.salary);
+    }
+    dr
+}
+
 /// Withholding entries of an employee by settlement account (`(account, gross, pdfo, ml)` from
 /// [`crate::payroll::calc::taxes::settlement_split`]): PDFO Dt 661/663 Ct 641, military levy Dt
 /// 661/663 Ct 642, each lowering the debt in `payroll.settlements`. `cells`: the cells of the
@@ -587,8 +629,8 @@ pub fn post_withholdings(
 ) -> Result<()> {
     let [pdfo_cell, ml_cell] = cells;
     // The taxes and the accounts of their settlements from their cards.
-    let pdfo_tax = engine::core_catalogs::require_tax_settlement(ctx, PDFO_ITEM)?;
-    let ml_tax = engine::core_catalogs::require_tax_settlement(ctx, MILITARY_LEVY_ITEM)?;
+    let pdfo_tax = module_sdk_ledger::core_catalogs::require_tax_settlement(ctx, PDFO_ITEM)?;
+    let ml_tax = module_sdk_ledger::core_catalogs::require_tax_settlement(ctx, MILITARY_LEVY_ITEM)?;
     let (tax_pdfo, tax_ml) = (pdfo_tax.id(), ml_tax.id());
     let dr = SubValues {
         employee: Some(employee),
@@ -655,7 +697,7 @@ mod tests {
     fn place(account: &str, set: u8) -> WageDims {
         let mut dims = Analytics::new();
         if set > 0 {
-            let code = engine::analytics::AnalyticTypeCode::parse("user.t1").unwrap();
+            let code = module_sdk_ledger::analytics::AnalyticTypeCode::parse("user.t1").unwrap();
             dims.set(code, Id::from_u128(u128::from(set)));
         }
         WageDims {
@@ -762,8 +804,14 @@ mod tests {
         assert_eq!(
             m[0].values,
             vec![
-                ("base".to_string(), engine::ResValue::Amount(a("2000"))),
-                ("amount".to_string(), engine::ResValue::Amount(a("440")))
+                (
+                    "base".to_string(),
+                    module_sdk_ledger::ResValue::Amount(a("2000"))
+                ),
+                (
+                    "amount".to_string(),
+                    module_sdk_ledger::ResValue::Amount(a("440"))
+                )
             ]
         );
         // Only the amount changes (the base is already at the maximum), so there is one movement.

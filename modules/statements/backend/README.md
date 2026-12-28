@@ -4,9 +4,9 @@
 
 Від `mod-closing` модуль не залежить, і навпаки: закриття читає підсумки звітності через точки розширення рушія, а звітність бере декларацію з податку на прибуток через `ProfitTaxReturn`, якщо вона є.
 
-- **Залежить від:** `engine`, `kernel`, `print`, `regforms`; від інших модулів — ні.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
 - **Точки розширення:** використовує, якщо є, `ProfitTaxReturn` (надає `mod-closing`) і `Staffing` (надає `mod-payroll`); збирає `RegForms`; надає `BalanceSheetTotals`, `IncomeStatementTotals`, `CashFlowMethod`, `CategoryOfYear`, `FiledStatements`, `PriorYear` і реалізація `YearCloseChecks`.
-- **Довідка:** `engine/docs/help/15-statements.md`, `28-statistics.md`.
+- **Довідка:** `modules/statements/docs/help/15-statements.md`, `28-statistics.md`.
 
 ## Що реєструє
 

@@ -12,7 +12,7 @@ import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../core/ui/typed_ahead.dart';
-import '../../help/help_link.dart';
+import '../../../core/ui/help_topic/help_topic.dart';
 import '../api_docs_api.dart';
 import '../api_docs_labels.dart';
 import '../api_docs_routes.dart';

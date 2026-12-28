@@ -1,6 +1,6 @@
 import 'package:go_router/go_router.dart';
 
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'base_page/base_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';
 

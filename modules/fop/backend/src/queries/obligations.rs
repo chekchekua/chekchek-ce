@@ -6,25 +6,31 @@
 //! subconto `tax` (payment: Дт 641/642/651 Кт 311), allocated to the obligations of the tax in the
 //! order of their deadlines.
 
-use engine::acc;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::filing;
 use std::collections::BTreeMap;
 
 use chrono::Datelike;
-use engine::closing::accounting_start;
-use engine::prelude::*;
-use kernel::OnDate;
-use kernel::{Year, dates};
+use module_sdk_ledger::calendar::{NormCalendar, PaymentCount};
+use module_sdk_ledger::closing::{accounting_start, recorded_closed_months};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::{Year, dates};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::documents::fop_declaration::DeclForm;
 use crate::domain::calendar;
 use crate::domain::decl_period::DeclPeriod;
-use crate::model::policy::{EsvSchedule, FopPolicy};
-use crate::model::rates::YearRates;
-use crate::model::status::{Group, Timeline};
+use crate::model::policy::{EsvSchedule, FopPolicy, payment_count};
+use crate::model::rates::{FOP_GENERAL_ADVANCE_DAY, YearRates};
+use crate::model::status::{Group, Timeline, org_kind};
 use crate::model::taxes::FopTax;
 use crate::queries::council_rate::EarlierRate;
-use crate::queries::{declaration, esv, fixed_month, general, payments};
+use crate::queries::declaration::declaration_owed;
+use crate::queries::{esv, esv_debt, fixed_month, general, minimum_tax, opening, payments};
 
 /// One line of the calendar.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -37,13 +43,22 @@ pub struct Obligation {
     pub kind: ObligationKind,
     pub label: String,
     pub period: String,
+    /// [`Obligation::period`] as a reporting period, for the reporting calendar.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub owed_for: ReportPeriod,
     /// Code of the tax (catalog `tax`); empty for a declaration.
     #[serde(serialize_with = "tax_code")]
     #[schemars(with = "String")]
     pub tax: Option<FopTax>,
+    /// The item of the catalog `tax` for a new payment; none for a declaration.
+    pub tax_item: Option<Id>,
     pub accrued: Amount,
     pub paid: Amount,
     pub balance: Amount,
+    /// The amount may still change: it follows from the income of the period, some month of which is
+    /// not closed yet.
+    pub estimated: bool,
     /// `PAID`, `OVERDUE` or `DUE`; with nothing accrued and nothing paid, `PENDING` before the
     /// deadline and `NONE` after it; for a declaration, `FILED` (its filing is in the journal of
     /// submissions), otherwise `DUE` or `PAST`.
@@ -51,7 +66,60 @@ pub struct Obligation {
     /// For a declaration, the report whose filing in the journal of submissions decides `FILED`.
     #[serde(skip)]
     #[schemars(skip)]
-    pub report: Option<(&'static str, regforms::ReportPeriod)>,
+    pub report: Option<(&'static str, module_sdk_ledger::xml::ReportPeriod)>,
+}
+
+impl Obligation {
+    /// The state in words; the amount of a tax that may still change is named preliminary.
+    pub fn state_label(&self) -> String {
+        let label = self.status.label();
+        let to_pay = matches!(
+            self.status,
+            ObligationStatus::Due | ObligationStatus::Overdue
+        );
+        if self.estimated && to_pay {
+            format!("{label}, попередньо")
+        } else {
+            label.to_string()
+        }
+    }
+}
+
+/// The period an obligation is owed for: its words in the calendar and the reporting period.
+struct Owed {
+    label: String,
+    period: ReportPeriod,
+}
+
+impl Owed {
+    fn month(month: Period) -> Self {
+        Owed {
+            label: month.label_ua(),
+            period: ReportPeriod::month(month),
+        }
+    }
+
+    fn quarter(month: Period) -> Self {
+        Owed {
+            label: quarter_label(month),
+            period: ReportPeriod::quarter_of(month),
+        }
+    }
+
+    fn year(year: Year) -> Self {
+        Owed {
+            label: format!("{year} рік"),
+            period: ReportPeriod::year(year),
+        }
+    }
+
+    /// The cumulative period of a declaration.
+    fn declared(dp: DeclPeriod, year: Year) -> Self {
+        Owed {
+            label: dp.label_of(year),
+            period: dp.report_period(year),
+        }
+    }
 }
 
 /// What an obligation is.
@@ -80,7 +148,7 @@ impl ObligationKind {
 }
 
 /// The state of an obligation today; the label is what the column «Стан» of the report shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum ObligationStatus {
     #[value(code = "PAID", label = "сплачено")]
     Paid,
@@ -98,12 +166,12 @@ pub enum ObligationStatus {
     #[value(code = "PAST", label = "строк минув")]
     Past,
     /// A filed declaration, as shown by the receipt, the marker of the document or of the report,
-    /// or the opening data (`regforms::filing`).
+    /// or the opening data (`module_sdk_ledger::xml::filing`).
     #[value(code = "FILED", label = "подано")]
     Filed,
 }
 
-engine::labelled_codes!(ObligationStatus, "FopObligationStatus");
+module_sdk_ledger::labelled_codes!(ObligationStatus, "FopObligationStatus");
 
 /// The tax code of an obligation as the JSON carries it (empty for a declaration).
 fn tax_code<S: serde::Serializer>(
@@ -119,7 +187,7 @@ fn ob(
     due: Date,
     kind: ObligationKind,
     label: String,
-    period: String,
+    owed: Owed,
     tax: Option<FopTax>,
     accrued: Amount,
 ) -> Obligation {
@@ -127,11 +195,14 @@ fn ob(
         due,
         kind,
         label,
-        period,
+        period: owed.label,
+        owed_for: owed.period,
         tax,
+        tax_item: None,
         accrued,
         paid: Amount::ZERO,
         balance: accrued,
+        estimated: false,
         status: ObligationStatus::Pending,
         report: None,
     }
@@ -140,414 +211,744 @@ fn ob(
 /// The report under which the declaration of `dp` of `year` is in the journal of submissions: the
 /// form that the declaration document names (`DeclForm`).
 fn declaration_report(
-    form: crate::documents::fop_declaration::DeclForm,
+    form: DeclForm,
     dp: DeclPeriod,
     year: Year,
-) -> Option<(&'static str, regforms::ReportPeriod)> {
+) -> Option<(&'static str, module_sdk_ledger::xml::ReportPeriod)> {
     dp.tax_period(year)
-        .map(|p| (form.code(), regforms::ReportPeriod::from(p)))
+        .map(|p| (form.code(), ReportPeriod::from(p)))
 }
 
-fn g3_tax(d: &declaration::Declaration, rates: &YearRates) -> Amount {
-    d.g3_tax(rates)
+/// The day by which an advance of groups 1–2 that falls due on a day off is paid: the term is not
+/// moved forward (ЗІР 126.05 № 43309), so it is the last working day before it, which the ДПС tax
+/// calendar shows. `None` on a working day.
+fn paid_before_day_off(cal: &NormCalendar, due: Date) -> Option<String> {
+    (!cal.is_working_day(due)).then(|| {
+        format!(
+            "сплатити до {}, {} — вихідний",
+            cal.previous_working_day(due).format("%d.%m"),
+            due.format("%d.%m")
+        )
+    })
 }
 
-/// The hint for an advance of groups 1–2 that falls due on a day off: the term is not moved forward
-/// (ЗІР 126.05 № 43309), so the payment is due by the last working day before it, which is the day
-/// the ДПС tax calendar shows. Empty on a working day.
-fn advance_day_off_hint(cal: &engine::calendar::NormCalendar, due: Date) -> String {
-    if cal.is_working_day(due) {
-        return String::new();
+/// The hints of a row of the calendar in brackets after its name.
+fn in_brackets(hints: impl IntoIterator<Item = String>) -> String {
+    let hints: Vec<String> = hints.into_iter().collect();
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", hints.join("; "))
     }
-    format!(
-        " ({} — вихідний: ДПС строк не переносить, сплатіть не пізніше {})",
-        kernel::format_date_ua(due),
-        kernel::format_date_ua(cal.previous_working_day(due))
-    )
+}
+
+/// Whether the declaration of `year` is already filed by F0103309, the form of the quarterly term:
+/// it is the declaration of the year whatever form the year has by its statuses.
+pub(crate) fn filed_by_quarterly_form(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    year: Year,
+) -> Result<bool> {
+    let report = declaration_report(DeclForm::F0103309, DeclPeriod::Year, year);
+    let book = filing::book(ctx, org)?;
+    Ok(report.is_some_and(|(form, period)| book.state(form, &period, None).is_filed()))
 }
 
 /// Obligations of a year (before payments).
 fn raw(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
-    let t = Timeline::load(ctx, org)?;
-    let mut out = Vec::new();
-    let (from, to) = (year.first_day(), year.last_day());
-    if t.periods(from, to).is_empty() {
-        return Ok(out);
-    }
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
-    let rates = YearRates::load(ctx, year)?;
-    let policy = FopPolicy::of(ctx, org, year.last_day())?;
-    let count = crate::model::policy::payment_count(ctx, org, year.last_day())?;
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    for p in year.first_period().through(year.last_period()) {
-        let m = p.month();
-        if !legal
-            && let Some(f) = fixed_month::fixed_month(ctx, org, &t, p)?
-                // A month before the start of the books: its obligations are the facts of the
-                // opening data.
-                .or_before_start(|_| None)
-        {
-            let due = calendar::monthly_advance(&cal, p)?;
-            let hint = advance_day_off_hint(&cal, due);
-            let tax_due = f.single_tax + f.excess_tax;
-            if !tax_due.is_zero() {
-                let mut label = format!("Єдиний податок групи {}{hint}", f.group);
-                if f.single_tax.is_positive()
-                    && let Some(rate) = EarlierRate::of_month(ctx, org, &t, p)?
-                {
-                    label.push_str(&rate.hint());
-                }
-                out.push(ob(
-                    due,
-                    ObligationKind::SingleTax,
-                    label,
-                    p.label_ua(),
-                    Some(FopTax::SingleTaxFop),
-                    tax_due,
-                ));
-            }
-            if !f.military_levy.is_zero() {
-                out.push(ob(
-                    due,
-                    ObligationKind::MilitaryLevy,
-                    format!("Військовий збір ФОП{hint}"),
-                    p.label_ua(),
-                    Some(FopTax::MilitaryLevyFop),
-                    f.military_levy,
-                ));
-            }
-        }
-        if let Some(dp) = DeclPeriod::of_month(m) {
-            let q_from = p.quarter_start().first_day();
-            let in_g3 = t
-                .periods(q_from, p.last_day())
-                .iter()
-                .any(|(_, _, s)| s.group == Some(Group::G3));
-            if in_g3 {
-                // The tax of the reporting declarations (a later refund of an advance changes the
-                // period of the receipt through a clarifying declaration).
-                let now = declaration::declaration_as_of(ctx, org, year, dp, dp.end(year))?;
-                let prev = match dp.prev() {
-                    Some(pp) => Some(declaration::declaration_as_of(
-                        ctx,
-                        org,
-                        year,
-                        pp,
-                        pp.end(year),
-                    )?),
-                    None => None,
-                };
-                let dl = calendar::quarterly(&cal, p.last_day(), count)?;
-                let st = g3_tax(&now, &rates)
-                    // saturate: no previous declaration: nothing declared before
-                    - prev.as_ref().map(|d| g3_tax(d, &rates)).unwrap_or_default();
-                let code = if legal {
-                    FopTax::SingleTaxLegal
-                } else {
-                    FopTax::SingleTaxFop
-                };
-                // The tax of the quarter (row 14 = 12 − 13), not of the cumulative period.
-                out.push(ob(
-                    dl.pay,
-                    ObligationKind::SingleTax,
-                    "Єдиний податок групи 3".into(),
-                    dp.quarter_label(year),
-                    Some(code),
-                    st,
-                ));
-                // The military levy of group 3, legal entities included; it is due 10 days after
-                // the declaration deadline (пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ).
-                let ml = now.levy_accrued()
-                    - prev
-                        .as_ref()
-                        .map(declaration::Declaration::levy_accrued)
-                        // saturate: no previous declaration: nothing declared before
-                        .unwrap_or_default();
-                let (label, code) = if legal {
-                    (
-                        "Військовий збір юридичної особи групи 3",
-                        FopTax::MilitaryLevyLegal,
-                    )
-                } else {
-                    ("Військовий збір ФОП групи 3", FopTax::MilitaryLevyFop)
-                };
-                out.push(ob(
-                    dl.pay,
-                    ObligationKind::MilitaryLevy,
-                    label.into(),
-                    dp.quarter_label(year),
-                    Some(code),
-                    ml,
-                ));
-                let form = if legal {
-                    crate::documents::fop_declaration::DeclForm::J0103509
-                } else {
-                    crate::documents::fop_declaration::DeclForm::F0103309
-                };
-                out.push(Obligation {
-                    report: declaration_report(form, dp, year),
-                    ..ob(
-                        dl.submit,
-                        ObligationKind::Declaration,
-                        format!("Декларація платника ЄП за {}", dp.label_of(year)),
-                        dp.label_of(year),
-                        None,
-                        Amount::ZERO,
-                    )
-                });
-            }
-            if !legal && general::general_in(&t, p) {
-                let now = general::general_tax(ctx, org, year, p.last_day())?;
-                let prev = if m > 3 {
-                    Some(general::general_tax(
-                        ctx,
-                        org,
-                        year,
-                        p.prev_quarter().last_day(),
-                    )?)
-                } else {
-                    None
-                };
-                let due = if m == 12 {
-                    Some(calendar::general_annual(&cal, year, count)?.pay)
-                } else {
-                    // Before 01.01.2016 there was no quarterly advance from the income book (Закон
-                    // № 909-VIII), so the quarter has no advance (`GENERAL_ADVANCE_BEFORE_2016`).
-                    crate::model::rates::FOP_GENERAL_ADVANCE_DAY
-                        .on(ctx, p.next().first_day())?
-                        .map(|day| calendar::general_advance(&cal, day, p))
-                        .transpose()?
-                };
-                if let Some(due) = due {
-                    let label = if m == 12 {
-                        format!("{year} рік")
-                    } else {
-                        format!("{} квартал {year}", p.quarter())
-                    };
-                    out.push(ob(
-                        due,
-                        ObligationKind::Pdfo,
-                        "ПДФО ФОП (загальна система)".into(),
-                        label.clone(),
-                        Some(FopTax::PdfoFop),
-                        // saturate: no previous declaration: nothing declared before
-                        now.pdfo - prev.as_ref().map(|g| g.pdfo).unwrap_or_default(),
-                    ));
-                    out.push(ob(
-                        due,
-                        ObligationKind::MilitaryLevy,
-                        "Військовий збір ФОП на загальній системі".into(),
-                        label,
-                        Some(FopTax::MilitaryLevyFopGeneral),
-                        now.military_levy
-                            // saturate: no previous declaration: nothing declared before
-                            - prev.as_ref().map(|g| g.military_levy).unwrap_or_default(),
-                    ));
-                }
-            }
-        }
-        if !legal {
-            let quarterly = policy.esv_schedule != EsvSchedule::Monthly;
-            if quarterly && p.is_quarter_end() {
-                let mut sum = Amount::ZERO;
-                let mut q = p.quarter_start();
-                loop {
-                    if let Some(e) = esv::esv_month(ctx, org, &t, q)? {
-                        sum += e.esv;
-                    }
-                    if q == p {
-                        break;
-                    }
-                    q = q.next();
-                }
-                if !sum.is_zero() {
-                    out.push(ob(
-                        calendar::esv_quarter(&cal, p)?,
-                        ObligationKind::Esv,
-                        "ЄСВ за себе".into(),
-                        format!("{} квартал {year}", p.quarter()),
-                        Some(FopTax::EsvSelf),
-                        sum,
-                    ));
-                }
-            } else if !quarterly
-                && let Some(e) = esv::esv_month(ctx, org, &t, p)?
-                && !e.esv.is_zero()
-            {
-                // The monthly schedule of the policy: «до 20 числа» of the next month, the day of
-                // ч. 8 ст. 9 Закону № 2464-VI (`calendar::esv_quarter`), i.e. not later than the
-                // 19th.
-                let due = calendar::esv_due(&cal, p.next())?;
-                out.push(ob(
-                    due,
-                    ObligationKind::Esv,
-                    "ЄСВ за себе".into(),
-                    p.label_ua(),
-                    Some(FopTax::EsvSelf),
-                    e.esv,
-                ));
-            }
-        }
-    }
-    out.extend(opening_debts(ctx, org, &t, year)?);
-    merge_same(&mut out);
-    if !legal
-        && !t.quarterly_year(year)
-        && t.periods(year.first_day(), year.last_day())
-            .iter()
-            .any(|(_, _, s)| s.is_single())
+    let timeline = Timeline::load(ctx, org)?;
+    if timeline
+        .periods(year.first_day(), year.last_day())
+        .is_empty()
     {
-        let dl = calendar::annual(&cal, year, count)?;
-        out.push(Obligation {
-            report: declaration_report(
-                crate::documents::fop_declaration::DeclForm::F0103407,
-                DeclPeriod::Year,
-                year,
-            ),
-            ..ob(
-                dl.submit,
-                ObligationKind::Declaration,
-                format!("Декларація платника ЄП за {year} рік (F0103407)"),
-                format!("{year} рік"),
-                None,
-                Amount::ZERO,
-            )
-        });
+        return Ok(Vec::new());
+    }
+
+    let payer = Payer::load(ctx, org, timeline, year)?;
+    let rates = YearRates::load(ctx, year)?;
+    let schedule = FopPolicy::of(ctx, org, year.last_day())?.esv_schedule;
+    let mut out = Vec::new();
+    for month in year.first_period().through(year.last_period()) {
+        payer.fixed_month(month, &mut out)?;
+        if let Some(dp) = DeclPeriod::of_month(month.month()) {
+            payer.group_3_quarter(month, dp, &rates, &mut out)?;
+            payer.general_quarter(month, &mut out)?;
+        }
+        payer.own_esv(month, schedule, &mut out)?;
+    }
+    payer.minimum_tax(&mut out)?;
+    payer.opening_debts(&mut out)?;
+    merge_same(&mut out);
+    payer.annual_declaration(&mut out)?;
+    payer.general_declaration(&mut out)?;
+    Ok(out)
+}
+
+/// The filed declarations of the quarters of `year`, with the day of the latest filing, a clarifying
+/// one included.
+fn filed_quarters(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    year: Year,
+    legal: bool,
+) -> Result<Vec<(DeclPeriod, Date)>> {
+    let form = if legal {
+        DeclForm::J0103509
+    } else {
+        DeclForm::F0103309
+    };
+    let book = filing::book(ctx, org)?;
+    let mut out = Vec::new();
+    for dp in [
+        DeclPeriod::Q1,
+        DeclPeriod::H1,
+        DeclPeriod::M9,
+        DeclPeriod::Year,
+    ] {
+        let Some((form, period)) = declaration_report(form, dp, year) else {
+            continue;
+        };
+        let state = book.state(form, &period, None);
+        if state.is_filed() {
+            // A filing without its day has nothing recorded after the period.
+            let day = match state.filed_on() {
+                Some(day) => day,
+                None => dp.end(year),
+            };
+            out.push((dp, day));
+        }
     }
     Ok(out)
 }
 
-/// The debts of the payer's taxes in the opening balances (Дт 00 Кт 641 / 642 / 651 by the subconto
-/// `tax`, document «Введення залишків»): obligations of the periods before the start of accounting
-/// that are still unpaid. They are due by the deadline of the last period that ended on or before
-/// the date of the balances: the declaration of the 3rd group (п. 295.3 ПКУ, пп. 1.11 п. 16¹
-/// підрозд. 10 розд. XX ПКУ), or the quarter of ЄСВ за себе (ч. 8 ст. 9 Закону № 2464-VI); other
-/// taxes are due on the first day of accounting. A payment of the year covers them first, in the
-/// order of the deadlines, like any other obligation.
-fn opening_debts(ctx: &ReadCtx<'_>, org: &Id, t: &Timeline, year: Year) -> Result<Vec<Obligation>> {
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
-    let count = crate::model::policy::payment_count(ctx, org, year.last_day())?;
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    let mut out = Vec::new();
-    for own in FopTax::ALL {
-        // A tax not seeded or without an account has no balances.
-        let Some(tax) = own.find(ctx)? else {
-            continue;
+/// The payer whose obligations of a year are listed.
+struct Payer<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: &'a Id,
+    year: Year,
+    timeline: Timeline,
+    /// A legal entity on the single tax.
+    legal: bool,
+    /// How the policy counts the days of a payment.
+    count: PaymentCount,
+    cal: NormCalendar,
+    /// The first day of the books, if it is known.
+    books_from: Option<Date>,
+    /// The months closed in the program.
+    closed: Vec<Period>,
+    /// The filed declarations of the quarters of the year, with the day of the latest filing.
+    filed: Vec<(DeclPeriod, Date)>,
+}
+
+impl<'a, 'c> Payer<'a, 'c> {
+    fn load(ctx: &'a ReadCtx<'c>, org: &'a Id, timeline: Timeline, year: Year) -> Result<Self> {
+        let legal = org_kind(ctx, org)? == OrgKind::Legal;
+        Ok(Payer {
+            ctx,
+            org,
+            year,
+            timeline,
+            legal,
+            count: payment_count(ctx, org, year.last_day())?,
+            cal: NormCalendar::load(ctx)?,
+            books_from: accounting_start(ctx, org)?,
+            closed: recorded_closed_months(ctx, org)?,
+            filed: filed_quarters(ctx, org, year, legal)?,
+        })
+    }
+
+    /// An obligation whose amount follows from the income of its period: it is an estimate until
+    /// every month of the period in the books is closed. A month before the first tax status has no
+    /// income of the entrepreneur, and nobody closes it.
+    fn by_income(&self, o: Obligation) -> Obligation {
+        let has_status = |m: Period| {
+            let periods = self.timeline.periods(m.first_day(), m.last_day());
+            !periods.is_empty()
         };
-        let account = engine::core_catalogs::tax_account(&tax)?;
+        let estimated = o
+            .owed_for
+            .start()
+            .through(o.owed_for.end())
+            .any(|m| !self.before_books(m) && has_status(m) && !self.closed.contains(&m));
+        Obligation { estimated, ..o }
+    }
+
+    /// Whether the month was over before the books: its obligations are known only from the opening
+    /// balances ([`Payer::opening_debts`]).
+    fn before_books(&self, month: Period) -> bool {
+        self.books_from
+            .is_some_and(|start| month.last_day() < start)
+    }
+
+    /// The single tax and the military levy of groups 1–2 for a month.
+    fn fixed_month(&self, month: Period, out: &mut Vec<Obligation>) -> Result<()> {
+        if self.legal {
+            return Ok(());
+        }
+        // A month before the start of the books: its obligations are the facts of the opening data.
+        let accrued = fixed_month::fixed_month(self.ctx, self.org, &self.timeline, month)?
+            .or_before_start(|_| None);
+        let Some(accrued) = accrued else {
+            return Ok(());
+        };
+
+        let due = calendar::monthly_advance(&self.cal, month)?;
+        let day_off = paid_before_day_off(&self.cal, due);
+        let tax_due = accrued.single_tax + accrued.excess_tax;
+        if !tax_due.is_zero() {
+            let rate = if accrued.single_tax.is_positive() {
+                EarlierRate::of_month(self.ctx, self.org, &self.timeline, month)?
+            } else {
+                None
+            };
+            let hints = rate.map(|r| r.hint()).into_iter().chain(day_off.clone());
+            let label = format!(
+                "Єдиний податок групи {}{}",
+                accrued.group,
+                in_brackets(hints)
+            );
+            let tax = ob(
+                due,
+                ObligationKind::SingleTax,
+                label,
+                Owed::month(month),
+                Some(FopTax::SingleTaxFop),
+                tax_due,
+            );
+            out.push(if accrued.excess_tax.is_zero() {
+                tax
+            } else {
+                self.by_income(tax)
+            });
+        }
+        if !accrued.military_levy.is_zero() {
+            out.push(ob(
+                due,
+                ObligationKind::MilitaryLevy,
+                format!("Військовий збір ФОП{}", in_brackets(day_off)),
+                Owed::month(month),
+                Some(FopTax::MilitaryLevyFop),
+                accrued.military_levy,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The single tax, the military levy and the declaration of group 3 for the quarter that ends
+    /// with `month`.
+    fn group_3_quarter(
+        &self,
+        month: Period,
+        dp: DeclPeriod,
+        rates: &YearRates,
+        out: &mut Vec<Obligation>,
+    ) -> Result<()> {
+        let in_group_3 = self
+            .timeline
+            .periods(month.quarter_start().first_day(), month.last_day())
+            .iter()
+            .any(|(_, _, s)| s.group == Some(Group::G3));
+        if !in_group_3 {
+            return Ok(());
+        }
+
+        // The tax of the declarations (a later refund of an advance changes the period of the
+        // receipt through a clarifying declaration, and so does a correction once it is filed).
+        let year = self.year;
+        let declared = |dp: DeclPeriod| {
+            let filed = self.filed.iter().find(|(of, _)| *of == dp);
+            declaration_owed(self.ctx, self.org, year, dp, filed.map(|(_, day)| *day))
+        };
+        let now = declared(dp)?;
+        // Without a previous declaration nothing was declared before.
+        let (tax_before, levy_before) = match dp.prev() {
+            Some(prev) => {
+                let prev = declared(prev)?;
+                (prev.g3_tax(rates), prev.levy_accrued())
+            }
+            None => (Amount::ZERO, Amount::ZERO),
+        };
+        let deadline = calendar::quarterly(&self.cal, month.last_day(), self.count)?;
+        let (tax, levy, levy_label, form) = if self.legal {
+            (
+                FopTax::SingleTaxLegal,
+                FopTax::MilitaryLevyLegal,
+                "Військовий збір юридичної особи групи 3",
+                DeclForm::J0103509,
+            )
+        } else {
+            (
+                FopTax::SingleTaxFop,
+                FopTax::MilitaryLevyFop,
+                "Військовий збір ФОП групи 3",
+                DeclForm::F0103309,
+            )
+        };
+        // The tax of the quarter (row 14 = 12 − 13), not of the cumulative period.
+        out.push(self.by_income(ob(
+            deadline.pay,
+            ObligationKind::SingleTax,
+            "Єдиний податок групи 3".into(),
+            Owed {
+                label: dp.quarter_label(year),
+                period: ReportPeriod::quarter_of(month),
+            },
+            Some(tax),
+            now.g3_tax(rates) - tax_before,
+        )));
+        // The military levy of group 3, legal entities included; it is due 10 days after the
+        // declaration deadline (пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ).
+        out.push(self.by_income(ob(
+            deadline.pay,
+            ObligationKind::MilitaryLevy,
+            levy_label.into(),
+            Owed {
+                label: dp.quarter_label(year),
+                period: ReportPeriod::quarter_of(month),
+            },
+            Some(levy),
+            now.levy_accrued() - levy_before,
+        )));
+        out.push(Obligation {
+            report: declaration_report(form, dp, year),
+            ..ob(
+                deadline.submit,
+                ObligationKind::Declaration,
+                format!("Декларація платника ЄП за {}", dp.label_of(year)),
+                Owed::declared(dp, year),
+                None,
+                Amount::ZERO,
+            )
+        });
+        Ok(())
+    }
+
+    /// The ПДФО and the military levy of the general system for the quarter that ends with `month`:
+    /// the advances, and for the 4th quarter the year.
+    fn general_quarter(&self, month: Period, out: &mut Vec<Obligation>) -> Result<()> {
+        let quarter = (month.quarter_start(), month);
+        if self.legal || !general::taxed_in(self.ctx, self.org, &self.timeline, quarter)? {
+            return Ok(());
+        }
+
+        let year = self.year;
+        let now = general::general_tax(self.ctx, self.org, month.last_day())?;
+        let (pdfo_before, levy_before) =
+            general::given_before(self.ctx, self.org, &self.timeline, month)?;
+        let year_end = month.month() == 12;
+        let due = if year_end {
+            Some(calendar::general_annual(&self.cal, year, self.count)?.pay)
+        } else {
+            // Before 01.01.2016 there was no quarterly advance from the income book (Закон
+            // № 909-VIII), so the quarter has no advance (`GENERAL_ADVANCE_BEFORE_2016`).
+            FOP_GENERAL_ADVANCE_DAY
+                .on(self.ctx, month.next().first_day())?
+                .map(|day| calendar::general_advance(&self.cal, day, month))
+                .transpose()?
+        };
+        let Some(due) = due else {
+            return Ok(());
+        };
+        let owed = || {
+            if year_end {
+                Owed::year(year)
+            } else {
+                Owed::quarter(month)
+            }
+        };
+        out.push(self.by_income(ob(
+            due,
+            ObligationKind::Pdfo,
+            "ПДФО ФОП (загальна система)".into(),
+            owed(),
+            Some(FopTax::PdfoFop),
+            now.pdfo - pdfo_before,
+        )));
+        out.push(self.by_income(ob(
+            due,
+            ObligationKind::MilitaryLevy,
+            "Військовий збір ФОП на загальній системі".into(),
+            owed(),
+            Some(FopTax::MilitaryLevyFopGeneral),
+            now.military_levy - levy_before,
+        )));
+        Ok(())
+    }
+
+    /// ЄСВ за себе: of the quarter that ends with `month`, or of the month by the policy.
+    fn own_esv(
+        &self,
+        month: Period,
+        schedule: EsvSchedule,
+        out: &mut Vec<Obligation>,
+    ) -> Result<()> {
+        if self.legal {
+            return Ok(());
+        }
+        let monthly = schedule == EsvSchedule::Monthly;
+        if !monthly && !month.is_quarter_end() {
+            return Ok(());
+        }
+
+        let first = if monthly {
+            month
+        } else {
+            month.quarter_start()
+        };
+        let mut esv = Amount::ZERO;
+        for m in first.through(month).filter(|m| !self.before_books(*m)) {
+            if let Some(e) = esv::esv_month(self.ctx, self.org, &self.timeline, m)? {
+                esv += e.esv;
+            }
+        }
+        if esv.is_zero() {
+            return Ok(());
+        }
+        let (due, owed) = if monthly {
+            // The monthly schedule of the policy: «до 20 числа» of the next month, the day of
+            // ч. 8 ст. 9 Закону № 2464-VI (`calendar::esv_quarter`), i.e. not later than the 19th.
+            (
+                calendar::esv_due(&self.cal, month.next())?,
+                Owed::month(month),
+            )
+        } else {
+            (
+                calendar::esv_quarter(&self.cal, month)?,
+                Owed::quarter(month),
+            )
+        };
+        let esv = ob(
+            due,
+            ObligationKind::Esv,
+            "ЄСВ за себе".into(),
+            owed,
+            Some(FopTax::EsvSelf),
+            esv,
+        );
+        // On the single tax the contribution is of the minimum, whatever the income is.
+        let by_income = first
+            .through(month)
+            .any(|m| general::general_in(&self.timeline, m));
+        out.push(if by_income { self.by_income(esv) } else { esv });
+        Ok(())
+    }
+
+    /// The increase of the single tax of the year by the minimum tax liability of agricultural land
+    /// (row 14.2 of the declaration of a ФОП, row 11 of that of a legal entity; п. 297-1.7 ПКУ).
+    fn minimum_tax(&self, out: &mut Vec<Obligation>) -> Result<()> {
+        let year = self.year;
+        let increase = minimum_tax::increase(self.ctx, self.org, &self.timeline, year)?;
+        let Some(increase) = increase.filter(|v| v.is_positive()) else {
+            return Ok(());
+        };
+        let tax = if self.legal {
+            FopTax::SingleTaxLegal
+        } else {
+            FopTax::SingleTaxFop
+        };
+        out.push(ob(
+            minimum_tax::deadlines(self.ctx, self.org, &self.timeline, year)?.pay,
+            ObligationKind::SingleTax,
+            "Єдиний податок: різниця мінімального податкового зобов'язання".into(),
+            Owed::year(year),
+            Some(tax),
+            increase,
+        ));
+        Ok(())
+    }
+
+    /// The annual declaration of property status and income of a ФОП who was on the general system in
+    /// the year (п. 177.11, пп. 49.18.4 ПКУ). The program does not prepare the form, so no report
+    /// tells that it is filed: the row is the deadline.
+    fn general_declaration(&self, out: &mut Vec<Obligation>) -> Result<()> {
+        let year = self.year;
+        let months = (year.first_period(), year.last_period());
+        if self.legal || !general::taxed_in(self.ctx, self.org, &self.timeline, months)? {
+            return Ok(());
+        }
+
+        let deadline = calendar::general_annual(&self.cal, year, self.count)?;
+        out.push(ob(
+            deadline.submit,
+            ObligationKind::Declaration,
+            format!("Декларація про майновий стан і доходи за {year} рік"),
+            Owed::year(year),
+            None,
+            Amount::ZERO,
+        ));
+        Ok(())
+    }
+
+    /// The declaration of a year of groups 1–2.
+    fn annual_declaration(&self, out: &mut Vec<Obligation>) -> Result<()> {
+        let year = self.year;
+        let on_single_tax = || {
+            self.timeline
+                .periods(year.first_day(), year.last_day())
+                .iter()
+                .any(|(_, _, s)| s.is_single())
+        };
+        if self.legal || !on_single_tax() {
+            return Ok(());
+        }
+        if self.timeline.quarterly_year(year) {
+            return self.changed_year_declaration(out);
+        }
+
+        let form = if filed_by_quarterly_form(self.ctx, self.org, year)? {
+            DeclForm::F0103309
+        } else {
+            DeclForm::F0103407
+        };
+        let deadline = calendar::annual(&self.cal, year, self.count)?;
+        out.push(Obligation {
+            report: declaration_report(form, DeclPeriod::Year, year),
+            ..ob(
+                deadline.submit,
+                ObligationKind::Declaration,
+                format!("Декларація платника ЄП за {year} рік ({})", form.code()),
+                Owed::year(year),
+                None,
+                Amount::ZERO,
+            )
+        });
+        Ok(())
+    }
+
+    /// The declaration of a year in which a payer of groups 1–2 went to group 2 or left the single
+    /// tax: it is due in the quarterly term and replaces the annual one (пп. 296.5.1 ПКУ). It covers
+    /// the year to the end of the last quarter on the single tax. A quarter in group 3 has its own
+    /// row ([`Payer::group_3_quarter`]).
+    fn changed_year_declaration(&self, out: &mut Vec<Obligation>) -> Result<()> {
+        let year = self.year;
+        let periods = self.timeline.periods(year.first_day(), year.last_day());
+        let Some((_, to, last)) = periods.iter().rfind(|(_, _, s)| s.is_single()) else {
+            return Ok(());
+        };
+        let end = Period::of(*to).quarter_end();
+        let Some(dp) = DeclPeriod::of_month(end.month()) else {
+            return Ok(());
+        };
+        if last.group == Some(Group::G3) {
+            return Ok(());
+        }
+
+        let deadline = calendar::quarterly(&self.cal, end.last_day(), self.count)?;
+        out.push(Obligation {
+            report: declaration_report(DeclForm::F0103309, dp, year),
+            ..ob(
+                deadline.submit,
+                ObligationKind::Declaration,
+                format!("Декларація платника ЄП за {} (F0103309)", dp.label_of(year)),
+                Owed::declared(dp, year),
+                None,
+                Amount::ZERO,
+            )
+        });
+        Ok(())
+    }
+
+    /// The debts of the payer's taxes in the opening balances (Дт 00 Кт 641 / 642 / 651 by the
+    /// subconto `tax`, document «Введення залишків»): obligations of the periods before the start
+    /// of accounting that are still unpaid. They are due by the deadline of the last period that
+    /// ended on or before the date of the balances: the declaration of the 3rd group (п. 295.3 ПКУ,
+    /// пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ), or the quarter of ЄСВ за себе (ч. 8 ст. 9 Закону
+    /// № 2464-VI); other taxes are due on the first day of accounting. A payment of the year covers
+    /// them first, in the order of the deadlines, like any other obligation.
+    fn opening_debts(&self, out: &mut Vec<Obligation>) -> Result<()> {
+        for own in FopTax::ALL {
+            // A tax not seeded or without an account has no balances.
+            let Some(card) = own.find(self.ctx)? else {
+                continue;
+            };
+            for (date, amount) in self.opening_credits(&card)? {
+                if !amount.is_positive() {
+                    continue;
+                }
+                let debt = OpeningDebt {
+                    own,
+                    name: &card.name,
+                    date,
+                    amount,
+                };
+                if own == FopTax::EsvSelf {
+                    self.opening_esv(&debt, out)?;
+                } else {
+                    self.opening_tax(&debt, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The balances of the tax on the credit side of the opening balances, by date.
+    fn opening_credits(&self, tax: &CatalogItem) -> Result<BTreeMap<Date, Amount>> {
+        let account = module_sdk_ledger::core_catalogs::tax_account(tax)?;
         let id = tax.id.to_string();
         let mut by_date: BTreeMap<Date, Amount> = BTreeMap::new();
-        for e in ctx.gl_entries(&EntryQuery {
-            org: Some(*org),
-            to: Some(year.last_day()),
+        for e in self.ctx.gl_entries(&EntryQuery {
+            org: Some(*self.org),
+            to: Some(self.year.last_day()),
             dr: Some(acc::OPENING_BALANCES.code().into()),
-            cr: Some(account.clone()),
+            cr: Some(account),
             ..Default::default()
         })? {
             if e.entry.cr_sub[0].as_deref() == Some(id.as_str()) {
                 *by_date.entry(e.moment.date).or_default() += e.entry.amount;
             }
         }
-        for (date, amount) in by_date {
-            if !amount.is_positive() {
-                continue;
+        Ok(by_date)
+    }
+
+    /// The opening debt of ЄСВ за себе. The contributions for the months of the start quarter before
+    /// the start (from the opening data) belong to that quarter and are due after it (ч. 8 ст. 9
+    /// Закону № 2464-VI), so they are not an overdue debt of the quarter before. Only the rest of
+    /// the balance belongs to the quarter before.
+    fn opening_esv(&self, debt: &OpeningDebt<'_>, out: &mut Vec<Obligation>) -> Result<()> {
+        let current = esv_debt::opening_of_quarter(self.ctx, self.org, &self.timeline, debt.date)?
+            .min_of(debt.amount);
+        if current.is_positive() {
+            let quarter = Period::of(debt.date).quarter_start().next().next();
+            let due = calendar::esv_quarter(&self.cal, quarter)?;
+            // It goes by the year of its quarter, as the ЄСВ of the quarter does (`own_esv`),
+            // whatever the year of the deadline: the calendar of the next year carries it.
+            if quarter.year() == self.year.get() {
+                out.push(ob(
+                    due,
+                    ObligationKind::Esv,
+                    // The same row as the ЄСВ of the quarter (`own_esv`), so the quarter has one
+                    // obligation (3 804,68 + 1 902,34 = 5 707,02).
+                    "ЄСВ за себе".into(),
+                    Owed::quarter(quarter),
+                    Some(debt.own),
+                    current,
+                ));
             }
-            // The last quarter that ended on the date of the balances (or before it).
-            let p = Period::of(date);
-            let q_end = if p.is_quarter_end() && date == p.last_day() {
-                p
-            } else {
-                p.quarter_start().prev()
-            };
-            let start = dates::next_day(date);
-            let g3 = legal
-                || t.on(start)
-                    .map(OnDate::into_value)
-                    .is_some_and(|s| s.group == Some(Group::G3));
-            let quarter_label = || {
-                DeclPeriod::of_month(q_end.month())
-                    .map(|dp| dp.label_of(q_end.year_of()))
-                    .unwrap_or_else(|| format!("{} квартал {}", q_end.quarter(), q_end.year()))
-            };
-            let pay_by_declaration =
-                || -> Result<Date> { Ok(calendar::quarterly(&cal, q_end.last_day(), count)?.pay) };
-            let on_start = || format!("до {}", start.format("%d.%m.%Y"));
-            let (kind, due, period) = match (own, g3) {
-                (FopTax::SingleTaxFop | FopTax::SingleTaxLegal, true) => (
-                    ObligationKind::SingleTax,
-                    pay_by_declaration()?,
-                    quarter_label(),
-                ),
-                (FopTax::MilitaryLevyFop | FopTax::MilitaryLevyLegal, true) => (
-                    ObligationKind::MilitaryLevy,
-                    pay_by_declaration()?,
-                    quarter_label(),
-                ),
-                (FopTax::EsvSelf, _) => {
-                    // The contributions for the months of the start quarter before the start (from
-                    // the opening data) belong to that quarter and are due after it (ч. 8 ст. 9
-                    // Закону № 2464-VI), so they are not an overdue debt of the quarter before.
-                    // Only the rest of the balance belongs to the quarter before.
-                    let current = opening_esv_of_quarter(ctx, org, date)?.min_of(amount);
-                    if current.is_positive() {
-                        let q = p.quarter_start().next().next();
-                        let due = calendar::esv_quarter(&cal, q)?;
-                        // It goes by the year of its quarter, as the ЄСВ of the quarter does
-                        // (`raw`), whatever the year of the deadline: the calendar of the next year
-                        // carries it.
-                        if q.year() == year.get() {
-                            out.push(ob(
-                                due,
-                                ObligationKind::Esv,
-                                // The same row as the ЄСВ of the quarter (`raw`), so the quarter
-                                // has one obligation (3 804,68 + 1 902,34 = 5 707,02).
-                                "ЄСВ за себе".into(),
-                                format!("{} квартал {}", q.quarter(), q.year()),
-                                Some(own),
-                                current,
-                            ));
-                        }
-                    }
-                    let rest = amount - current;
-                    if !rest.is_positive() {
-                        continue;
-                    }
-                    let due = calendar::esv_quarter(&cal, q_end)?;
-                    if year.contains(due) {
-                        out.push(ob(
-                            due,
-                            ObligationKind::Esv,
-                            format!("{} — борг на початок обліку", tax.name),
-                            format!("{} квартал {}", q_end.quarter(), q_end.year()),
-                            Some(own),
-                            rest,
-                        ));
-                    }
-                    continue;
-                }
-                (FopTax::SingleTaxFop | FopTax::SingleTaxLegal, false) => {
-                    (ObligationKind::SingleTax, start, on_start())
-                }
-                (FopTax::MilitaryLevyFop | FopTax::MilitaryLevyLegal, false)
-                | (FopTax::MilitaryLevyFopGeneral, _) => {
-                    (ObligationKind::MilitaryLevy, start, on_start())
-                }
-                (FopTax::PdfoFop, _) => (ObligationKind::Pdfo, start, on_start()),
-            };
-            if !year.contains(due) {
-                continue;
-            }
+        }
+
+        let rest = debt.amount - current;
+        if !rest.is_positive() {
+            return Ok(());
+        }
+        let quarter = debt.last_quarter();
+        let due = calendar::esv_quarter(&self.cal, quarter)?;
+        if self.year.contains(due) {
             out.push(ob(
                 due,
-                kind,
-                format!("{} — борг на початок обліку", tax.name),
-                period,
-                Some(own),
-                amount,
+                ObligationKind::Esv,
+                debt.label(),
+                Owed::quarter(quarter),
+                Some(debt.own),
+                rest,
             ));
         }
+        Ok(())
     }
-    Ok(out)
+
+    /// The opening debt of another tax: of the last quarter of group 3 by its declaration, otherwise
+    /// due on the first day of accounting.
+    ///
+    /// The tax of group 3 for the months of the start quarter before the start (from the opening
+    /// data) belongs to that quarter (п. 294.1 ПКУ). The obligation of the quarter includes it, so
+    /// only the rest of the balance is a debt of the quarter before.
+    fn opening_tax(&self, debt: &OpeningDebt<'_>, out: &mut Vec<Obligation>) -> Result<()> {
+        let start = dates::next_day(debt.date);
+        let group_3 = self.legal
+            || self
+                .timeline
+                .on(start)
+                .map(OnDate::into_value)
+                .is_some_and(|s| s.group == Some(Group::G3));
+        let (kind, by_declaration) = match debt.own {
+            FopTax::SingleTaxFop | FopTax::SingleTaxLegal => (ObligationKind::SingleTax, group_3),
+            FopTax::MilitaryLevyFop | FopTax::MilitaryLevyLegal => {
+                (ObligationKind::MilitaryLevy, group_3)
+            }
+            FopTax::MilitaryLevyFopGeneral => (ObligationKind::MilitaryLevy, false),
+            FopTax::PdfoFop => (ObligationKind::Pdfo, false),
+            FopTax::EsvSelf => (ObligationKind::Esv, false),
+        };
+        let amount = if by_declaration {
+            debt.amount - self.tax_before_start(debt)?.min_of(debt.amount)
+        } else {
+            debt.amount
+        };
+        if !amount.is_positive() {
+            return Ok(());
+        }
+
+        let (due, owed) = if by_declaration {
+            let quarter = debt.last_quarter();
+            let label = DeclPeriod::of_month(quarter.month())
+                .map(|dp| dp.label_of(quarter.year_of()))
+                .unwrap_or_else(|| quarter_label(quarter));
+            (
+                calendar::quarterly(&self.cal, quarter.last_day(), self.count)?.pay,
+                Owed {
+                    label,
+                    period: ReportPeriod::quarter_of(quarter),
+                },
+            )
+        } else {
+            (
+                start,
+                Owed {
+                    label: format!("до {}", module_sdk_ledger::kernel::format_date_ua(start)),
+                    period: ReportPeriod::month(Period::of(debt.date)),
+                },
+            )
+        };
+        if self.year.contains(due) {
+            out.push(ob(due, kind, debt.label(), owed, Some(debt.own), amount));
+        }
+        Ok(())
+    }
+
+    /// The part of the opening debt of group 3 accrued for the months of the start quarter before
+    /// the start, by the opening data.
+    fn tax_before_start(&self, debt: &OpeningDebt<'_>) -> Result<Amount> {
+        let start = dates::next_day(debt.date);
+        let Some(opening) = opening::of_year(self.ctx, self.org, Year::of(start))? else {
+            return Ok(Amount::ZERO);
+        };
+        let quarter = Period::of(start).quarter_start().next().next();
+        let (tax, levy) = opening.accrued_before_start(quarter);
+
+        Ok(match debt.own {
+            FopTax::SingleTaxFop | FopTax::SingleTaxLegal => tax,
+            FopTax::MilitaryLevyFop | FopTax::MilitaryLevyLegal => levy,
+            FopTax::MilitaryLevyFopGeneral | FopTax::PdfoFop | FopTax::EsvSelf => Amount::ZERO,
+        })
+    }
+}
+
+/// The debt of a tax on a date of the opening balances.
+struct OpeningDebt<'a> {
+    own: FopTax,
+    name: &'a str,
+    date: Date,
+    amount: Amount,
+}
+
+impl OpeningDebt<'_> {
+    /// The last month of the last quarter that ended on the date of the balances or before it.
+    fn last_quarter(&self) -> Period {
+        let month = Period::of(self.date);
+        if month.is_quarter_end() && self.date == month.last_day() {
+            month
+        } else {
+            month.quarter_start().prev()
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{} — борг на початок обліку", self.name)
+    }
+}
+
+/// «2 квартал 2026».
+fn quarter_label(month: Period) -> String {
+    format!("{} квартал {}", month.quarter(), month.year())
 }
 
 /// One obligation per tax, period and deadline: the ЄСВ contributions for the months of the start
@@ -572,90 +973,86 @@ fn merge_same(list: &mut Vec<Obligation>) {
     *list = out;
 }
 
-/// The ЄСВ за себе that the opening data hold for the months of the quarter of `date` up to `date`
-/// (the day of the opening balances, the day before the start of the books): the part of the
-/// opening debt of ЄСВ that belongs to the current quarter.
-fn opening_esv_of_quarter(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Amount> {
-    let start = dates::next_day(date);
-    let Some(o) = crate::queries::opening::of_year(ctx, org, Year::of(start))? else {
-        return Ok(Amount::ZERO);
-    };
-    let q_start = Period::of(date).quarter_start();
-    let mut sum = Amount::ZERO;
-    let mut p = q_start;
-    while p.last_day() <= date {
-        if let Some(e) = o.esv_of(p) {
-            sum += crate::queries::esv::opening_month(ctx, e)?.esv;
-        }
-        p = p.next();
-    }
-    Ok(sum)
-}
-
-/// The calendar of a year: everything that is due in it, i.e. the obligations of the year and those
-/// of the previous year whose deadline is in this one (ЄСВ of the 4th quarter in January, the tax
-/// and the declaration of the year in spring). The rows of the previous year are the same as in its
-/// own calendar.
+/// The calendar of a year: the obligations of the year, those of the years before whose deadline is
+/// in this one (ЄСВ of the 4th quarter in January, the tax and the declaration of the year in
+/// spring), and every tax still unpaid after its deadline, whatever its year: a debt is in the
+/// calendar until it is paid.
 pub fn calendar(ctx: &ReadCtx<'_>, org: &Id, year: Year) -> Result<Vec<Obligation>> {
-    let own = raw(ctx, org, year)?;
     // A year before the books was the business of the previous accounting: its debts are in the
     // opening balances, which are obligations of the first year.
-    let start = accounting_start(ctx, org)?;
-    let in_books = |year: &Year| start.is_none_or(|start| start <= year.last_day());
-    let Some(prev) = year.prev().filter(in_books) else {
-        return allocated(ctx, org, year, own, &[]);
-    };
+    let start = first_year(ctx, org)?;
+    let in_books = |year: &Year| start.is_some_and(|start| start <= *year);
+    let mut years: Vec<Year> = std::iter::successors(year.prev(), |y| y.prev())
+        .take_while(in_books)
+        .collect();
+    years.reverse();
 
-    let before = raw(ctx, org, prev)?;
-    let earlier = match prev.prev().filter(in_books) {
-        Some(earlier) => raw(ctx, org, earlier)?,
-        None => Vec::new(),
-    };
-    let mut list = allocated(ctx, org, prev, before.clone(), &earlier)?;
-    list.retain(|o| o.due.year() >= year.get());
-    list.extend(allocated(ctx, org, year, own, &before)?);
+    let mut list = Vec::new();
+    for past in years {
+        list.extend(in_order_of_payment(raw(ctx, org, past)?));
+    }
+    let own_from = list.len();
+    list.extend(in_order_of_payment(raw(ctx, org, year)?));
+    allocate(ctx, org, year, &mut list)?;
+
+    let own = list.split_off(own_from);
+    list.retain(|o| o.due.year() >= year.get() || o.status == ObligationStatus::Overdue);
+    list.extend(own);
     list.sort_by(|a, b| a.due.cmp(&b.due).then(a.kind.rank().cmp(&b.kind.rank())));
     Ok(list)
 }
 
-/// The obligations `list` of a year with payments allocated and statuses; `before` are the
-/// obligations of the previous year.
-fn allocated(
-    ctx: &ReadCtx<'_>,
-    org: &Id,
-    year: Year,
-    mut list: Vec<Obligation>,
-    before: &[Obligation],
-) -> Result<Vec<Obligation>> {
-    // Obligations of the previous year still due this year take the first payments.
-    let carry: Vec<&Obligation> = before
-        .iter()
-        .filter(|o| o.due.year() >= year.get() && !o.accrued.is_zero())
-        .collect();
-    let mut by_tax: BTreeMap<FopTax, Amount> = BTreeMap::new();
-    for t in FopTax::ALL {
-        let paid = payments::tax_paid(
-            ctx,
-            org,
-            t,
-            year.first_day(),
-            // 31 December of the next year
-            dates::add_years(year.last_day(), 1),
-        )?;
-        by_tax.insert(t, paid);
-    }
-    for c in &carry {
-        if let Some(left) = c.tax.and_then(|t| by_tax.get_mut(&t)) {
-            let take = (*left).min_of(c.accrued.max_of(Amount::ZERO));
-            *left -= take;
-        }
-    }
+/// The obligations of a year in the order in which payments cover them.
+fn in_order_of_payment(mut list: Vec<Obligation>) -> Vec<Obligation> {
     list.sort_by(|a, b| a.due.cmp(&b.due).then(a.kind.rank().cmp(&b.kind.rank())));
+    list
+}
+
+/// The first year with obligations: the year of the start of the books, or of the first status when
+/// the organization names no start.
+fn first_year(ctx: &ReadCtx<'_>, org: &Id) -> Result<Option<Year>> {
+    if let Some(start) = accounting_start(ctx, org)? {
+        return Ok(Some(Year::of(start)));
+    }
+    let timeline = Timeline::load(ctx, org)?;
+    Ok(timeline
+        .records
+        .iter()
+        .map(|s| Year::of(s.valid_from))
+        .min())
+}
+
+/// Allocates the payments of each tax to its obligations and sets the statuses. `list` holds the
+/// obligations of the books through `year`, the oldest first: a payment covers the earliest debt of
+/// its tax (п. 87.9 ПКУ; ЄСВ — ч. 6 ст. 25 Закону № 2464-VI), and what is over is paid ahead.
+fn allocate(ctx: &ReadCtx<'_>, org: &Id, year: Year, list: &mut [Obligation]) -> Result<()> {
+    let mut items: BTreeMap<FopTax, Id> = BTreeMap::new();
+    let mut left: BTreeMap<FopTax, Amount> = BTreeMap::new();
+    for tax in FopTax::ALL {
+        // A tax not seeded has no payments to enter.
+        if let Some(card) = tax.find(ctx)? {
+            items.insert(tax, card.id);
+        }
+        let first_owed = list
+            .iter()
+            .filter(|o| o.tax == Some(tax))
+            .map(|o| o.owed_for.first_day())
+            .min();
+        let from = match first_owed {
+            Some(day) => day.min(year.first_day()),
+            None => year.first_day(),
+        };
+        // 31 December of the next year
+        let to = dates::add_years(year.last_day(), 1);
+        left.insert(tax, payments::tax_paid(ctx, org, tax, from, to)?);
+    }
+
     let today = ctx.today();
     // The filing of the declarations comes from the journal of submissions, the same state as the
     // grid of «Регламентована звітність» and the document.
-    let book = regforms::filing::book(ctx, org)?;
-    for o in &mut list {
+    let book = filing::book(ctx, org)?;
+    for o in list {
+        o.tax_item = o.tax.and_then(|own| items.get(&own).copied());
         if o.kind == ObligationKind::Declaration {
             let filed = o
                 .report
@@ -669,27 +1066,31 @@ fn allocated(
             };
             continue;
         }
-        if let Some(left) = o.tax.and_then(|t| by_tax.get_mut(&t)) {
+        if let Some(left) = o.tax.and_then(|t| left.get_mut(&t)) {
             let take = (*left).min_of(o.accrued.max_of(Amount::ZERO));
             *left -= take;
             o.paid = take;
         }
         o.balance = o.accrued - o.paid;
-        // Nothing accrued and nothing paid is not «сплачено»: before its deadline the obligation is
-        // expected, after it there was nothing to pay. (Otherwise the single tax of a quarter not
-        // closed yet would show «0,00 / 0,00 / сплачено».)
-        let nothing = o.accrued.is_zero() && o.paid.is_zero();
-        o.status = if nothing && o.due >= today {
-            ObligationStatus::Pending
-        } else if nothing {
-            ObligationStatus::None
-        } else if !o.balance.is_positive() {
-            ObligationStatus::Paid
-        } else if o.due < today {
-            ObligationStatus::Overdue
-        } else {
-            ObligationStatus::Due
-        };
+        o.status = tax_status(o, today);
     }
-    Ok(list)
+    Ok(())
+}
+
+/// The state of a tax obligation. Nothing accrued and nothing paid is not «сплачено»: before its
+/// deadline the obligation is expected, after it there was nothing to pay. (Otherwise the single
+/// tax of a quarter not closed yet would show «0,00 / 0,00 / сплачено».)
+fn tax_status(o: &Obligation, today: Date) -> ObligationStatus {
+    let nothing = o.accrued.is_zero() && o.paid.is_zero();
+    if nothing && o.due >= today {
+        ObligationStatus::Pending
+    } else if nothing {
+        ObligationStatus::None
+    } else if !o.balance.is_positive() {
+        ObligationStatus::Paid
+    } else if o.due < today {
+        ObligationStatus::Overdue
+    } else {
+        ObligationStatus::Due
+    }
 }

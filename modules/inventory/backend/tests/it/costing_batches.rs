@@ -7,8 +7,8 @@
 //! * a revaluation request (`attrs.revalue`) agrees with the full recalculation.
 
 use crate::common::{a, builder_with, id_of, q};
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, date};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, date};
 use pretty_assertions::assert_eq;
 
 /// A production output: a receipt of the product (batch = this document) and, in the same document,
@@ -42,8 +42,8 @@ fn test_output() -> FnDocument {
             );
             set.cost(
                 CostingRequest::new(
-                    engine::typed::Ref::new(wh),
-                    engine::typed::Ref::new(item),
+                    module_sdk_ledger::typed::Ref::new(wh),
+                    module_sdk_ledger::typed::Ref::new(item),
                     doc.header.get_qty("moveQty")?,
                     "26",
                 )
@@ -70,7 +70,7 @@ fn test_adjust() -> FnDocument {
         .field(FieldMeta::reference("item", "Номенклатура", "item").required())
         .field(
             FieldMeta::document_ref("target", "Документ", "test_output")
-                .link(engine::links::LinkKind::Corrects)
+                .link(module_sdk_ledger::links::LinkKind::Corrects)
                 .required(),
         )
         .field(FieldMeta::amount("delta", "Коригування").required()),
@@ -202,8 +202,8 @@ fn the_request_kind_follows_the_attributes() {
     use mod_inventory::domain::costing::{RequestKind, request_kind};
     let base = || {
         CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "902",
         )

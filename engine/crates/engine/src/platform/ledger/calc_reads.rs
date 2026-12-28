@@ -62,6 +62,7 @@ use crate::platform::analytics::resolve::{WRITE_READS_CARDS, WRITE_READS_INFO};
 use crate::platform::ledger::columns::DataClass;
 use crate::platform::ledger::writer::{ChangeFrom, InputClass};
 use crate::platform::verdict::{Input, What};
+use crate::typed::AnyDocRef;
 
 /// The reads in `inputs` and `tables` (captured while a calculator ran) that `reads` does not
 /// declare: records of information registers, cards of catalogs and module tables, by their codes
@@ -125,11 +126,14 @@ pub(crate) fn undeclared(
 /// does not declare it is found by (`CatalogTypeMeta::found_by`) or that no document names. A
 /// change of such a card replays the keys of the documents that name it or the value it is found by
 /// ([`WriteCtx::dirty_card_readers`]), so a change of a card that none of them names would replay
-/// nothing. Any other calculator names its catalogs ([`undeclared`]).
+/// nothing. A card that a named card lists in a table (`listed_by`: a part of a goods set) is named
+/// through it ([`WriteCtx::cards_listing`]). Any other calculator names its catalogs
+/// ([`undeclared`]).
 pub(crate) fn unnamed(
     reads: Reads,
     cards: &crate::platform::verdict::capture::CardsRead,
     found_by: &dyn Fn(&str, &str) -> bool,
+    listed_by: &dyn Fn(&str, &str) -> Vec<String>,
 ) -> Vec<String> {
     if !reads.posted_cards.contains(&Reads::ANY_POSTED) {
         return Vec::new();
@@ -138,7 +142,11 @@ pub(crate) fn unnamed(
     cards
         .by_id
         .iter()
-        .filter(|(k, id)| !declared(k) && !cards.named.contains(id))
+        .filter(|(k, id)| {
+            !declared(k)
+                && !cards.named.contains(id)
+                && !listed_by(k, id).iter().any(|c| cards.named.contains(c))
+        })
         .map(|(k, id)| format!("Card:{k}#{id}"))
         .chain(
             cards
@@ -157,6 +165,15 @@ pub(crate) fn unnamed(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Whether a cell of the table `rows` of a card is `card`.
+fn names(rows: &Value, card: &str) -> bool {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .any(|r| r.values().any(|v| v.as_str() == Some(card)))
 }
 
 /// Whether changing a card of `catalog` from `old` to `new` changes what the books read: a field of
@@ -261,7 +278,7 @@ impl WriteCtx<'_> {
         &mut self,
         table: &str,
         org: &Id,
-        doc: &Id,
+        doc: AnyDocRef,
         from: ChangeFrom,
         seen: bool,
     ) -> Result<()> {
@@ -293,7 +310,7 @@ impl WriteCtx<'_> {
                     "SELECT DISTINCT d1, d2, d3, d4, d5, d6 FROM led_core_reg_movements
                       WHERE org_id = ?1 AND recorder_id = ?2 AND register = ?3",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![org, doc, register], |r| {
+                let rows = stmt.query_map(rusqlite::params![org, doc.id(), register], |r| {
                     (0..6)
                         .map(|i| r.get::<_, Option<String>>(i))
                         .collect::<rusqlite::Result<Vec<_>>>()
@@ -393,6 +410,14 @@ impl WriteCtx<'_> {
             .filter_map(|v| v.and_then(Value::as_str).map(str::to_string))
             .filter(|v| !v.is_empty())
             .collect();
+        let through: BTreeSet<String> = if posted.is_empty() {
+            through
+        } else {
+            through
+                .into_iter()
+                .chain(self.cards_listing(catalog, &card)?)
+                .collect()
+        };
         for org in orgs {
             // From the first day of its books; without movements there is nothing to replay.
             let Some(first) = self.first_movement_date(&org)? else {
@@ -436,7 +461,8 @@ impl WriteCtx<'_> {
                 let mut keys = Vec::new();
                 for register in crate::calc::watched(app, calc.as_ref()) {
                     keys.extend(self.keys_of_documents_naming(register, &org, from, &card)?);
-                    // A card found by the value of its field: the documents name the value.
+                    // A card found by the value of its field: the documents name the value. A
+                    // card listed by another one (a part of a set): they name that one.
                     for value in &through {
                         keys.extend(self.keys_of_documents_naming(register, &org, from, value)?);
                     }
@@ -445,6 +471,43 @@ impl WriteCtx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The cards of `catalog` that list `card` in a table of their own (a goods set lists its
+    /// parts): a posting of a document that names such a card reads the listed cards too. The
+    /// tables are the declared ones whose rows refer to the catalog itself.
+    pub(crate) fn cards_listing(&self, catalog: &str, card: &str) -> Result<Vec<String>> {
+        let tables: Vec<&str> = self
+            .app()
+            .catalog_meta(catalog)
+            .into_iter()
+            .flat_map(|m| m.tables.iter())
+            .filter(|t| {
+                t.fields
+                    .iter()
+                    .any(|f| f.ref_type.as_deref() == Some(catalog))
+            })
+            .map(|t| t.name.as_str())
+            .collect();
+        let mut out = Vec::new();
+        if tables.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT id, data FROM pri_core_catalog_items WHERE type = ?1 AND instr(data, ?2) > 0",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![catalog, card], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, data) = row?;
+            let data: Row = serde_json::from_str(&data)?;
+            let lists = |table: &&str| data.get(*table).is_some_and(|t| names(t, card));
+            if tables.iter().any(lists) {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// The keys of `register` for `org` moved on or after `from` by documents whose body names
@@ -676,6 +739,9 @@ mod tests {
         let cards = CardsRead {
             by_id: [
                 ("item", "i1"),
+                // A part of the set the receipt names, and a part of another set.
+                ("item", "p1"),
+                ("item", "p2"),
                 ("retail.store", "s1"),
                 ("cash_desk", "c1"),
                 ("contract", "k1"),
@@ -699,12 +765,18 @@ mod tests {
             named: set(&["i1", "s1", "w1", "2026-03-05"]),
         };
         let found_by = |k: &str, f: &str| k == "retail.store" && f == "warehouse";
+        let listed_by = |_: &str, id: &str| match id {
+            "p1" => vec!["i1".to_string()],
+            "p2" => vec!["i2".to_string()],
+            _ => Vec::new(),
+        };
         assert_eq!(
-            unnamed(ANY, &cards, &found_by),
+            unnamed(ANY, &cards, &found_by, &listed_by),
             vec![
                 "Card:cash_desk#c1".to_string(),
                 "Card:cash_desk.store".to_string(),
                 "Card:expense_item".to_string(),
+                "Card:item#p2".to_string(),
                 "Card:retail.store.warehouse".to_string(),
             ]
         );
@@ -717,7 +789,7 @@ mod tests {
             posted_cards: &["item", "cash_desk", "expense_item", "retail.store"],
             ..named
         };
-        assert!(unnamed(named, &cards, &found_by).is_empty());
+        assert!(unnamed(named, &cards, &found_by, &listed_by).is_empty());
     }
 
     /// A field by which a posting finds a classified card must not be `protected`, `technical` or

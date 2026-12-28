@@ -11,7 +11,7 @@
 //! * 03 `R003G3` — the differences of appendix РІ (`R003G3` of РІ = increases − decreases): 1.1.1
 //!   accounting depreciation (+), 1.1.2 accounting residual value of disposed fixed assets (+),
 //!   1.2.1 АМ tax depreciation (−), 1.2.2 tax residual value (−) — ПКУ пп. 138.1, 138.2; 2.1.1
-//!   provisions formed (+, пп. 139.1.1), 2.2.1 expenses covered from them (−, пп. 139.1.2), 2.1.2
+//!   provisions formed (+, пп. 139.1.1), 2.2.1 expenses covered from them and 2.2.1.1 their release to income (−, пп. 139.1.2), 2.1.2
 //!   the reserve for doubtful debts formed (+, пп. 139.2.1), 2.2.2 its release (−, пп. 139.2.2);
 //!   3.2.4 the negative object of taxation of previous years (−, п. 140.4.4);
 //! * 04 `R004G3` = 02 + 03 — the object of taxation;
@@ -52,18 +52,39 @@
 
 use crate::rules::notices::{ClosingFormNotice, ClosingNotice};
 use chrono::Datelike;
-use engine::core_catalogs::{OrganizationData, ReportingFramework};
-use engine::kinds::Organization;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Kind;
-use kernel::Percent;
-use regforms::forms::{self as form, Dec0, Fixed};
-use regforms::{Check, FieldSpec, FillRequest, Filled, FormData, FormPackage, TaxPeriodKind};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::calendar::PaymentCount;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::core_catalogs::{OrganizationData, ReportingFramework};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::xml::DocState;
+use module_sdk_ledger::xml::PayTerm;
+use module_sdk_ledger::xml::PreStart;
+use module_sdk_ledger::xml::TableSpec;
+use module_sdk_ledger::xml::audience;
+use module_sdk_ledger::xml::registry;
+use module_sdk_ledger::xml::{
+    Check, FieldSpec, FillRequest, Filled, FormData, FormPackage, TaxPeriodKind,
+};
+use module_sdk_ledger::xml::{
+    forms as form,
+    forms::{Dec0, Fixed},
+};
 use serde::Serialize;
 
-use crate::closing::{ProfitTaxComputation, compute_profit_tax, reserve_remark, reserve_warnings};
+use crate::closing::single_tax_notices::single_tax_notices;
+use crate::closing::{
+    ProfitTaxComputation, compute_profit_tax, pre_start, reserve_remark, reserve_warnings,
+};
 use crate::queries::profit_tax_regime::regime;
+use crate::queries::{financial_aid, single_tax};
+use crate::regforms::j0100130_correction::set_correction;
 use crate::regforms::j0100130_dia::apply_supplement;
 pub use crate::regforms::j0100130_dia::{
     DiaCell, DiaValues, SUPPLEMENT_REFUSED, SUPPLEMENT_REFUSED_LABEL, SUPPLEMENT_TEXT,
@@ -73,6 +94,7 @@ use crate::regforms::j0110630::{AmValues, J0110630, am_form, am_values};
 use crate::regforms::j0111630::{
     AvValues, ZpValues, dividend_advance_values, with_advance_annexes, with_advance_package,
 };
+use crate::regforms::j0114830::{MpzValues, with_minimum_tax, with_mpz_annexes, with_mpz_package};
 
 /// Code of the return.
 pub const J0100130: &str = "J0100130";
@@ -111,8 +133,18 @@ pub struct ReturnValues {
     pub ri: bool,
     pub ri_0111: Dec0,
     pub ri_0112: Dec0,
+    /// The book residual value of the non-production assets sold or liquidated (п. 138.1 абз. 5).
+    pub ri_0113: Dec0,
     pub ri_0121: Dec0,
     pub ri_0122: Dec0,
+    /// The cost of the non-production assets sold, within the proceeds (п. 138.2, the last
+    /// paragraph).
+    pub ri_0123: Dec0,
+    /// 4.1.17.1 the accelerated depreciation returned by a breach of the conditions of п. 43-1
+    /// підрозд. 4 розд. XX.
+    pub ri_041171: Dec0,
+    /// 4.2.16.1 the depreciation of the same assets and months by п. 138.3.
+    pub ri_042161: Dec0,
     /// 1.1.1.1 the write-down and the impairment losses (п. 138.1 абз. 3).
     pub ri_01111: Dec0,
     /// 1.2.1.1 the revaluation within the earlier write-down (п. 138.2 абз. 4).
@@ -126,8 +158,10 @@ pub struct ReturnValues {
     pub ri_0211: Dec0,
     /// 2.1.2 reserve for doubtful debts formed (пп. 139.2.1).
     pub ri_0212: Dec0,
-    /// 2.2.1 expenses covered from provisions (пп. 139.1.2).
+    /// 2.2.1 expenses covered from provisions (пп. 139.1.2 абз. 2).
     pub ri_0221: Dec0,
+    /// 2.2.1.1 the decrease of provisions released to income (пп. 139.1.2 абз. 3).
+    pub ri_02211: Dec0,
     /// 2.2.2 release of the reserve for doubtful debts (пп. 139.2.2).
     pub ri_0222: Dec0,
     /// 2.1.3 write-off of receivables over the reserve (пп. 139.2.1 абз. 3; gap А2).
@@ -144,6 +178,12 @@ pub struct ReturnValues {
     /// 06.1 КІК — the tax on the adjusted profit of a controlled foreign company of a resident on
     /// the special conditions (пп. 141.9¹.4 ПКУ; a provisional decision, awaits clarification).
     pub r0061: Dec0,
+    /// 06.2 МПЗ — the positive difference between the minimum tax liability and the taxes paid
+    /// (line 04 of the appendix МПЗ; пп. 141.9.5 ПКУ).
+    pub r0062: Dec0,
+    /// The appendix МПЗ (the annual return of a holder of agricultural land).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mpz: Option<MpzValues>,
     /// 06.3 ДІЯ — row 46 of the appendix ДІЯ.
     pub r0063: Dec0,
     /// The appendix ДІЯ (special conditions only).
@@ -183,7 +223,10 @@ pub fn return_values(c: &ProfitTaxComputation, previous_r017: Dec0, rate: Percen
     if v.ri {
         if c.tax_differences {
             v.ri_0111 = Dec0::round_uah(c.assets.accounting_depreciation.decimal());
-            v.ri_0112 = Dec0::round_uah(c.assets.disposed_book_value.decimal());
+            v.ri_0112 = Dec0::round_uah(
+                (c.assets.disposed_book_value - c.assets.non_production_book_value).decimal(),
+            );
+            v.ri_0113 = Dec0::round_uah(c.assets.non_production_book_value.decimal());
             v.ri_0121 = Dec0::round_uah(c.assets.tax_depreciation.decimal());
             // Line 1.2.1 АМ is line 1.2.1 of the appendix АМ (its примітка 1): the sum of the rows,
             // each rounded separately. The groups 10, 11 take no part in the differences at all
@@ -203,26 +246,41 @@ pub fn return_values(c: &ProfitTaxComputation, previous_r017: Dec0, rate: Percen
                 v.am = Some(am);
             }
             v.ri_0122 = Dec0::round_uah(c.assets.disposed_tax_book_value.decimal());
+            v.ri_0123 = Dec0::round_uah(c.assets.non_production_sold_cost.decimal());
+            v.ri_041171 = Dec0::round_uah(c.assets.returned_accelerated.decimal());
+            v.ri_042161 = Dec0::round_uah(c.assets.returned_regular.decimal());
             v.ri_01111 = Dec0::round_uah(c.assets.impairment.decimal());
             v.ri_01211 = Dec0::round_uah(c.assets.revaluation_gain.decimal());
             v.ri_01212 = Dec0::round_uah(c.assets.impairment_reversal.decimal());
             v.ri_03115 = Dec0::round_uah(c.single_tax_purchases.excess.decimal());
             v.ri_0211 = Dec0::round_uah(c.reserves.provisions_formed.decimal());
             v.ri_0212 = Dec0::round_uah(c.reserves.doubtful_formed.decimal());
-            // пп. 139.1.2 абз. 2, 3: expenses covered from provisions and their decrease to income
-            v.ri_0221 = Dec0::round_uah(c.reserves.provisions_decrease().decimal());
+            // пп. 139.1.2: абз. 2 — expenses covered from provisions; абз. 3 — their decrease to
+            // income, a line of its own on the form, not a part of 2.2.1
+            v.ri_0221 = Dec0::round_uah(c.reserves.provisions_used.decimal());
+            v.ri_02211 = Dec0::round_uah(c.reserves.provisions_released.decimal());
             v.ri_0222 = Dec0::round_uah(c.reserves.doubtful_released.decimal());
             v.ri_0213 = Dec0::round_uah(c.reserves.written_off_over_reserve.decimal());
             v.ri_0223 = Dec0::round_uah(c.reserves.written_off_bad.decimal());
         }
         v.ri_0324 = Dec0::round_uah(c.losses_deducted.decimal());
-        v.ri_001 =
-            v.ri_0111 + v.ri_01111 + v.ri_0112 + v.ri_0211 + v.ri_0212 + v.ri_0213 + v.ri_03115;
+        v.ri_001 = v.ri_0111
+            + v.ri_01111
+            + v.ri_0112
+            + v.ri_0113
+            + v.ri_041171
+            + v.ri_0211
+            + v.ri_0212
+            + v.ri_0213
+            + v.ri_03115;
         v.ri_002 = v.ri_0121
             + v.ri_01211
             + v.ri_01212
             + v.ri_0122
+            + v.ri_0123
+            + v.ri_042161
             + v.ri_0221
+            + v.ri_02211
             + v.ri_0222
             + v.ri_0223
             + v.ri_0324;
@@ -249,7 +307,11 @@ fn previous_period(period: Period) -> Option<Period> {
 /// `period` (`special` — the special conditions of a Дія Сіті resident): line 18 takes line 17 of
 /// the same tax only. A previous period on other conditions declared another tax (the tax on
 /// withdrawn capital vs. the tax of ст. 134 — п. 141.10 ПКУ), so it gives 0.
-fn previous_same_regime(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Option<Period>> {
+pub(crate) fn previous_same_regime(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: Period,
+) -> Result<Option<Period>> {
     let part = crate::queries::capital_tax::regime_period_of(ctx, org, period.last_day())?;
     Ok(previous_period(period).filter(|p| p.last_day() >= part.from))
 }
@@ -353,14 +415,26 @@ pub fn values_for(
         None
     } else {
         match previous_same_regime(ctx, org, period)? {
-            Some(p) => Some(values_for(ctx, org, p)?.1),
+            Some(p) => {
+                let v = values_for(ctx, org, p)?.1;
+                // The return of a period before the start of the books was made by the previous
+                // program.
+                let before_books =
+                    pre_start::line_18_before_books(ctx, org, p, c.part.from, period.last_day())?;
+                let r017 = match before_books {
+                    Some(entered) => entered,
+                    None => v.r017,
+                };
+                Some((r017, v.r020))
+            }
             None => None,
         }
     };
-    // Line 17 and line 20 АВ of the previous period of the year (a quarterly payer).
-    let (previous_r017, previous_r020) = match &previous {
-        Some(p) => (p.r017, p.r020),
-        None => Default::default(),
+    // Line 17 and line 20 АВ of the previous period of the year (a quarterly payer): the first
+    // period has none.
+    let (previous_r017, previous_r020) = match previous {
+        Some(lines) => lines,
+        None => (Dec0::ZERO, Dec0::ZERO),
     };
     let mut v = return_values(&c, previous_r017, c.rate);
     // The advance payment on the dividends (gap А3): the appendices АВ and ЗП, lines 16, 20–22.
@@ -377,6 +451,7 @@ pub fn values_for(
     v.r019 = v.r017 - v.r018;
     v.av = av;
     v.zp = zp;
+    let v = with_minimum_tax(ctx, org, period, v)?;
     Ok((c, v))
 }
 
@@ -396,39 +471,10 @@ pub fn combined_general_part(
     crate::queries::capital_tax::general_part_before_special(ctx, org, period.year())
 }
 
-/// A return of a year whose books started after 1 January is cumulative from 1 January (п. 137.1
-/// ПКУ) and takes the income and the expenses of the months before the start from the document
-/// «Обороти до початку обліку» through the frame of the year. Without that document it shows only
-/// the months in the program, and this warning says so and names the document that adds them.
-/// `None` if the books cover the period or the turnovers are entered.
-fn pre_start_missing(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Option<String>> {
-    let end = req.period.last_day();
-    let frame = engine::year_frame::YearFrame::of_date(ctx, &req.org, end)?;
-    let Some((from, before)) = frame.pre_start_range() else {
-        return Ok(None);
-    };
-    let start = frame.books_from();
-    if end < start
-        || frame
-            .pre_start(ctx)?
-            .has(&engine::year_frame::PreStartPart::Turnovers)
-    {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "Облік у програмі ведеться з {start}: декларація за {period} складається з початку року, а доходів і витрат з {from} до {before} програма не має — вона показує лише {start}–{end}. Якщо підприємство працювало до {start}, внесіть їх документом «Обороти до початку обліку» (розділ «Головне»)",
-        start = kernel::format_date_ua(start),
-        end = kernel::format_date_ua(end),
-        from = kernel::format_date_ua(from),
-        before = kernel::format_date_ua(before),
-        period = req.period.label(),
-    )))
-}
-
 /// The form package of the return.
 pub fn package() -> FormPackage {
     // The appendices АВ and ЗП of the advance payment on the dividends (gap А3).
-    with_advance_package(FormPackage::new(J0100130)
+    let package = FormPackage::new(J0100130)
         .title("Податкова декларація з податку на прибуток підприємств")
         .norm(
             "ПКУ розд. III; наказ Мінфіну від 20.10.2015 № 897 у ред. наказу від 20.02.2023 № 101",
@@ -438,11 +484,11 @@ pub fn package() -> FormPackage {
             TaxPeriodKind::HalfYear,
             TaxPeriodKind::NineMonths,
             TaxPeriodKind::Year,
-        ], regforms::PreStart::Include /* the income statement of the year takes the turnovers «до початку обліку» through the frame (IncomeStatementTotals, `profit_tax::pre_start_tax`); without them the fill says so (`pre_start_missing`) */)
-        .valid_from(kernel::period!(2023, 12))
+        ], PreStart::Include /* the income statement of the year takes the turnovers «до початку обліку» through the frame (IncomeStatementTotals, `pre_start::tax_before_books`); without them the fill says so (`pre_start::turnovers_missing`) */)
+        .valid_from(module_sdk_ledger::kernel::period!(2023, 12))
         // The calendar of the reporting: the periods filed, the tax by п. 57.1 ПКУ, whole UAH.
         .filed_for(super::j0100130_periods::files_period)
-        .pays_in_whole_hryvnias(engine::kinds::Tax::PROFIT_TAX, regforms::PayTerm::AfterFiling)
+        .pays_in_whole_hryvnias(Tax::PROFIT_TAX, PayTerm::AfterFiling)
         .annex(J0111830)
         .annex(J0110630)
         .annex(J0115030)
@@ -453,47 +499,46 @@ pub fn package() -> FormPackage {
         .linked(FULL_STATEMENTS[2])
         .linked(J0901602)
         .linked(FULL_STATEMENTS[3])
-        .linked(J0901301)
-        .field(
-            FieldSpec::new("R001G3", "01", "Дохід від будь-якої діяльності")
-                .keep_zero(),
-        )
-        .field(
-            FieldSpec::new("R002G3", "02", "Фінансовий результат до оподаткування")
-                .keep_zero(),
-        )
+        .linked(J0901301);
+    let package = main_lines(package);
+    let package = supplement_and_decision(package);
+    let package = dia_checks(package);
+    let package = am_checks(package);
+    super::cells::with_cells(with_mpz_package(with_advance_package(ri_checks(package))))
+}
+
+/// The lines of the return with their formulas.
+fn main_lines(package: FormPackage) -> FormPackage {
+    package
+        .field(FieldSpec::new("R001G3", "01", "Дохід від будь-якої діяльності").keep_zero())
+        .field(FieldSpec::new("R002G3", "02", "Фінансовий результат до оподаткування").keep_zero())
         .field(FieldSpec::new("R003G3", "03 РІ", "Різниці"))
+        .field(FieldSpec::new("R004G3", "04", "Об'єкт оподаткування").keep_zero())
+        .field(FieldSpec::new("R006G3", "06", "Податок на прибуток").keep_zero())
+        .field(FieldSpec::new(
+            "R0061G3",
+            "06.1 КІК",
+            "Податок на прибуток контрольованої іноземної компанії (додаток КІК)",
+        ))
         .field(
-            FieldSpec::new("R004G3", "04", "Об'єкт оподаткування")
-                .keep_zero(),
-        )
-        .field(
-            FieldSpec::new("R006G3", "06", "Податок на прибуток")
-                .keep_zero(),
-        )
-        .field(
-            FieldSpec::new("R0061G3", "06.1 КІК", "Податок на прибуток контрольованої іноземної компанії (додаток КІК)"),
-        )
-        .field(
-            FieldSpec::new("R0063G3", "06.3 ДІЯ", "Податок на прибуток резидента Дія Сіті — платника податку на особливих умовах")
-                .keep_zero(),
+            FieldSpec::new(
+                "R0063G3",
+                "06.3 ДІЯ",
+                "Податок на прибуток резидента Дія Сіті — платника податку на особливих умовах",
+            )
+            .keep_zero(),
         )
         .field_of(
             J0115030,
-            FieldSpec::new("R046G6", "46", "Усього (переноситься до рядка 06.3 ДІЯ)")
-                .keep_zero(),
+            FieldSpec::new("R046G6", "46", "Усього (переноситься до рядка 06.3 ДІЯ)").keep_zero(),
         )
-        .field(
-            FieldSpec::new("R017G3", "17", "Податок за звітний період")
-                .keep_zero(),
-        )
-        .field(
-            FieldSpec::new("R018G3", "18", "Податок попереднього звітного періоду"),
-        )
-        .field(
-            FieldSpec::new("R019G3", "19", "Зміна податку")
-                .keep_zero(),
-        )
+        .field(FieldSpec::new("R017G3", "17", "Податок за звітний період").keep_zero())
+        .field(FieldSpec::new(
+            "R018G3",
+            "18",
+            "Податок попереднього звітного періоду",
+        ))
+        .field(FieldSpec::new("R019G3", "19", "Зміна податку").keep_zero())
         .check(Check::new(
             "R004G3 = R002G3 + R0021G3 + R003G3",
             "Рядок 04 = рядок 02 + рядок 02.1 ЄП + рядок 03 РІ (ред. наказу № 249)",
@@ -509,35 +554,46 @@ pub fn package() -> FormPackage {
             "Рядок 19 = рядок 17 − рядок 18",
         ))
         .check(Check::new(
-            "R017G3 = R006G3 + R0061G3 + R0063G3 - R016G3",
-            "Рядок 17 = рядок 06 + рядок 06.1 КІК + рядок 06.3 ДІЯ − рядок 16 ЗП",
+            "R017G3 = R006G3 + R0061G3 + R0062G3 + R0063G3 - R016G3",
+            "Рядок 17 = рядок 06 + рядок 06.1 КІК + рядок 06.2 МПЗ + рядок 06.3 ДІЯ − рядок 16 ЗП",
         ))
         .check(Check::new(
             "R0063G3 = J0115030.R046G6",
             "Рядок 06.3 ДІЯ = рядок 46 графи 6 додатка ДІЯ",
         ))
         .fields_from(J0115030, dia_field_specs())
+}
+
+fn supplement_and_decision(package: FormPackage) -> FormPackage {
+    package
         // ПКУ п. 46.4: «Наявність доповнення» (HJ1) and its text (T1RXXXXG2S, a row
         // per line)
         .field(FieldSpec::new("HJ1", "Доповнення", "Наявність доповнення"))
         .table(
-            regforms::TableSpec::new("Доповнення", "Доповнення (п. 46.4 ПКУ)")
-                .column(FieldSpec::column("T1RXXXXG2S", "2", "Зміст")),
+            TableSpec::new("Доповнення", "Доповнення (п. 46.4 ПКУ)").column(FieldSpec::column(
+                "T1RXXXXG2S",
+                "2",
+                "Зміст",
+            )),
         )
         // The decision of пп. 134.1.1: flag HJ2 and its text T2RXXXXG2S after HPAGES.
         .field(FieldSpec::new("HJ2", "Рішення", DECISION_LABEL))
         .table(
-            regforms::TableSpec::new("Рішення", "Наявність рішення (пп. 134.1.1 ПКУ)")
+            TableSpec::new("Рішення", "Наявність рішення (пп. 134.1.1 ПКУ)")
                 .column(FieldSpec::column("T2RXXXXG2S", "2", "Реквізити рішення")),
         )
         .param(
-            engine::FieldMeta::text(SUPPLEMENT_TEXT, SUPPLEMENT_TEXT_LABEL)
+            module_sdk_ledger::FieldMeta::text(SUPPLEMENT_TEXT, SUPPLEMENT_TEXT_LABEL)
                 .hint("Порожнє — текст програми"),
         )
-        .param(engine::FieldMeta::boolean(
+        .param(module_sdk_ledger::FieldMeta::boolean(
             SUPPLEMENT_REFUSED,
             SUPPLEMENT_REFUSED_LABEL,
         ))
+}
+
+fn dia_checks(package: FormPackage) -> FormPackage {
+    package
         .check(Check::new(
             "J0115030.R041G3 = J0115030.R042G3 + J0115030.R043G3 + J0115030.R044G3 + J0115030.R045G3",
             "Додаток ДІЯ: рядок 41 = рядок 42 + 43 + 44 + 45",
@@ -546,6 +602,10 @@ pub fn package() -> FormPackage {
             "J0115030.R041G6 = round(J0115030.R041G3 * 9 / 100, 0)",
             "Додаток ДІЯ: графа 6 рядка 41 = графа 3 × 9 / 100",
         ))
+}
+
+fn am_checks(package: FormPackage) -> FormPackage {
+    package
         .check(Check::new(
             "J0110630.R0117G3 = J0110630.R0102G3 + J0110630.R0103G3 + J0110630.R0104G3 + J0110630.R0105G3 + J0110630.R0106G3 + J0110630.R0107G3 + J0110630.R0108G3 + J0110630.R0109G3 + J0110630.R0112G3 + J0110630.R0114G3 + J0110630.R0115G3 + J0110630.R0116G3",
             "Додаток АМ: рядок А17 = сума рядків А1–А16 (графа 3)",
@@ -578,6 +638,10 @@ pub fn package() -> FormPackage {
             J0110630,
             FieldSpec::new("R00121G3", "1.2.1", "Усього амортизації (рядок А17 + рядок Н7, графа 5; переноситься до рядка 1.2.1 АМ додатка РІ)"),
         )
+}
+
+fn ri_checks(package: FormPackage) -> FormPackage {
+    package
         .check(Check::new(
             "R003G3 = J0111830.R003G3",
             "Рядок 03 РІ = рядок 3 додатка РІ",
@@ -585,12 +649,14 @@ pub fn package() -> FormPackage {
         .check(Check::new(
             "J0111830.R003G3 = J0111830.R001G3 - J0111830.R002G3",
             "Додаток РІ: різниці = збільшення − зменшення",
-        )))
+        ))
 }
 
 /// The rate as the percentage of `R006G1` with two decimals: 0.18 → 18.00.
 pub(crate) fn rate_percent(rate: Percent) -> Decimal {
-    let mut p = rate.value().round_dp_with_strategy(2, kernel::ROUNDING);
+    let mut p = rate
+        .value()
+        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING);
     p.rescale(2);
     p
 }
@@ -633,11 +699,17 @@ pub fn differences_decision(
     let policy = crate::model::policy::ClosingPolicy::for_org(ctx, org, period.last_day())?;
     let year = period.year();
     let section = "в обліковій політиці (розділ «Закриття періоду»)";
+
+    let where_to = format!(
+        "Запишіть їх у редакції політики, що діє на {}; якщо цей місяць закрито, спершу тимчасово зніміть дату заборони змін («Налаштування» → «Період і облікова політика»), а після запису поверніть її",
+        module_sdk_ledger::kernel::format_date_ua(period.last_day())
+    );
+
     let Some(from) = policy.no_differences_from_year else {
         return Ok(DifferencesDecision {
             text: None,
             warning: Some(format!(
-                "Поле «Наявність рішення» не заповнено: {section} не вказано рік, з якого не застосовуються податкові різниці. Якщо {year} — перший рік рішення, вкажіть рік, номер і дату наказу — у декларації за перший рік рішення його зазначають (пп. 134.1.1 ПКУ)"
+                "Поле «Наявність рішення» не заповнено: {section} не вказано рік, з якого не застосовуються податкові різниці. Якщо {year} — перший рік рішення, вкажіть рік, номер і дату наказу — у декларації за перший рік рішення його зазначають (пп. 134.1.1 ПКУ). {where_to}"
             )),
         });
     };
@@ -651,13 +723,16 @@ pub fn differences_decision(
         .filter(|n| !n.is_empty());
     match (number, policy.no_differences_order_date) {
         (Some(n), Some(date)) => Ok(DifferencesDecision {
-            text: Some(format!("Наказ № {n} від {}", kernel::format_date_ua(date))),
+            text: Some(format!(
+                "Наказ № {n} від {}",
+                module_sdk_ledger::kernel::format_date_ua(date)
+            )),
             warning: None,
         }),
         _ => Ok(DifferencesDecision {
             text: None,
             warning: Some(format!(
-                "Поле «Наявність рішення» не заповнено: {year} — перший рік рішення не застосовувати податкові різниці, а {section} немає номера або дати наказу про це рішення (пп. 134.1.1 ПКУ)"
+                "Поле «Наявність рішення» не заповнено: {year} — перший рік рішення не застосовувати податкові різниці, а {section} немає номера або дати наказу про це рішення (пп. 134.1.1 ПКУ). {where_to}"
             )),
         }),
     }
@@ -669,13 +744,14 @@ pub fn differences_decision(
 /// period after its publication, so an original return of an earlier period was due on the previous
 /// edition. п. 50.1: a clarifying return is filed on the form in force on the day of filing
 /// (unverified: the publication dates of the orders).
-pub const EDITION_FIRST_PERIOD_END: chrono::NaiveDate = kernel::date!(2026, 9, 30);
+pub const EDITION_FIRST_PERIOD_END: chrono::NaiveDate =
+    module_sdk_ledger::kernel::date!(2026, 9, 30);
 
 /// The warning of an original («звітна», «звітна нова») return of a period before the edition of
 /// the form; `None` for a clarifying return and for the periods of the edition.
-pub fn edition_warning(state: regforms::DocState, period: Period) -> Option<String> {
+pub fn edition_warning(state: module_sdk_ledger::xml::DocState, period: Period) -> Option<String> {
     let first = EDITION_FIRST_PERIOD_END;
-    if state == regforms::DocState::Clarifying || period.last_day() >= first {
+    if state == DocState::Clarifying || period.last_day() >= first {
         return None;
     }
     Some(
@@ -683,18 +759,17 @@ pub fn edition_warning(state: regforms::DocState, period: Period) -> Option<Stri
     )
 }
 
-/// The fill function of the return.
-pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
-    let organization = ctx.catalog_item_of(Organization::CODE, &req.org)?;
-    if engine::core_catalogs::OrgKind::of(&organization)? == engine::core_catalogs::OrgKind::Fop {
+/// The organization that files the return: a legal entity on the general system at the end of the
+/// reporting period (the dated tax profile).
+fn payer(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<CatalogItem> {
+    let organization = ctx.catalog_item_of(Organization::CODE, org)?;
+    if OrgKind::of(&organization)? == OrgKind::Fop {
         return Err(Error::business(
             "Фізична особа — підприємець не подає декларацію з податку на прибуток підприємств (п. 133.1 ПКУ)",
         ));
     }
-    let period = period_month(req)?;
-    // The tax system at the end of the reporting period (the dated tax profile).
     if !ctx
-        .tax_profile(&req.org, period.last_day())?
+        .tax_profile(org, period.last_day())?
         .tax_system
         .is_general()
     {
@@ -702,35 +777,58 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
             "Організація на спрощеній системі оподаткування не подає декларацію з податку на прибуток підприємств",
         ));
     }
+    Ok(organization)
+}
+
+/// The refusal of a return for a part of the year of an annual payer. The general part of the year
+/// before the special conditions (пп. 141.10.2 ПКУ): a quarterly payer files its quarterly returns
+/// as usual; an annual payer declares it in the annual return of the year together with the special
+/// part (`capital_tax::ANNUAL_RETURN_COMBINES_PARTS` — unverified), so it has no return of its own.
+fn annual_only(period: Period, part: &crate::queries::capital_tax::RegimePeriod) -> Error {
+    let combined = if crate::queries::capital_tax::ANNUAL_RETURN_COMBINES_PARTS
+        && !part.to_year_end()
+    {
+        format!(
+            ": частину року на загальних умовах {} декларують у річній декларації за {} рік разом з додатком ДІЯ (рядки 02–06 — за цю частину, рядок 01 — дохід усього року, рядок 17 = 06 + 06.3 ДІЯ; п. 137.5 «в», пп. 137.10.3 ПКУ — перевірити)",
+            crate::queries::capital_tax::period_text(part.from, part.to),
+            period.year()
+        )
+    } else {
+        String::new()
+    };
+    Error::field(
+        "period",
+        format!(
+            "Податок на прибуток за {} рік визначається за рік (п. 137.5 ПКУ, облікова політика): декларація подається за рік{combined}",
+            period.year()
+        ),
+    )
+}
+
+/// Adds a notice of the kind for every text.
+fn noticed(
+    filled: Filled,
+    kind: ClosingFormNotice,
+    texts: impl IntoIterator<Item = String>,
+) -> Filled {
+    texts.into_iter().fold(filled, |filled, text| {
+        filled.notice(Notice::new(kind, text))
+    })
+}
+
+/// The fill function of the return.
+pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
+    let period = period_month(req)?;
+    let organization = payer(ctx, &req.org, period)?;
     let part = crate::queries::capital_tax::regime_period_of(ctx, &req.org, period.last_day())?;
     if part.special {
         return fill_special(ctx, req, &organization, period, part);
     }
     let r = regime(ctx, &req.org, period.year())?;
-    // The general part of the year before the special conditions (пп. 141.10.2 ПКУ): a quarterly
-    // payer files its quarterly returns as usual; an annual payer declares it in the annual return
-    // of the year together with the special part (`capital_tax::ANNUAL_RETURN_COMBINES_PARTS` —
-    // unverified), so it has no return of its own.
     if r.yearly() && req.period.kind() != TaxPeriodKind::Year {
-        let combined = if crate::queries::capital_tax::ANNUAL_RETURN_COMBINES_PARTS
-            && !part.to_year_end()
-        {
-            format!(
-                ": частину року на загальних умовах {} декларують у річній декларації за {} рік разом з додатком ДІЯ (рядки 02–06 — за цю частину, рядок 01 — дохід усього року, рядок 17 = 06 + 06.3 ДІЯ; п. 137.5 «в», пп. 137.10.3 ПКУ — перевірити)",
-                crate::queries::capital_tax::period_text(part.from, part.to),
-                period.year()
-            )
-        } else {
-            String::new()
-        };
-        return Err(Error::field(
-            "period",
-            format!(
-                "Податок на прибуток за {} рік визначається за рік (п. 137.5 ПКУ, облікова політика): декларація подається за рік{combined}",
-                period.year()
-            ),
-        ));
+        return Err(annual_only(period, &part));
     }
+
     let (c, v) = values_for(ctx, &req.org, period)?;
     let mut d = form::J0100130::new();
     if r.yearly() {
@@ -739,21 +837,8 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
         d.H01 = true;
     }
     set_general_lines(&mut d, &v, c.rate);
-    d.R017G3 = uah(v.r017);
-    d.R019G3 = uah(v.r019);
-    if !v.r018.is_zero() {
-        d.R018G3 = uah(v.r018);
-    }
-    if v.zp.is_some() {
-        d.R016G3 = uah(v.r016);
-        d.HD2 = true;
-    }
-    if v.av.is_some() {
-        d.R020G3 = uah(v.r020);
-        d.R021G3 = uah(v.r021);
-        d.R022G3 = uah(v.r022);
-        d.HD1 = true;
-    }
+    set_totals(&mut d, &v);
+    set_advance(&mut d, &v);
     // НП(С)БО are the reporting standards of the organization.
     d.HD11 = true;
     let decision = differences_decision(ctx, &req.org, period, &c)?;
@@ -761,42 +846,42 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
         d.HJ2 = true;
         d.T2RXXXXG2S.set(1, text.as_str());
     }
+
     // Only the accountant's own supplement (ПКУ п. 46.4): the program proposes none on these lines.
     let (supplement_warnings, supplement_confirm) = apply_supplement(&mut d, req, None)?;
     let linked = statement_flags(ctx, &mut d, &organization, period, req.period.kind())?;
+    let clarified = set_correction(ctx, req, &mut d)?;
     let mut filled = Filled::new(d).linked(&linked);
-    for text in supplement_warnings {
-        filled = filled.notice(Notice::new(ClosingFormNotice::SupplementRefused, text));
+    if let Some(notice) = clarified {
+        filled = filled.notice(notice);
     }
-    for text in supplement_confirm {
-        filled = filled.notice(Notice::new(ClosingFormNotice::SupplementToConfirm, text));
-    }
+    filled = noticed(
+        filled,
+        ClosingFormNotice::SupplementRefused,
+        supplement_warnings,
+    );
+    filled = noticed(
+        filled,
+        ClosingFormNotice::SupplementToConfirm,
+        supplement_confirm,
+    );
     filled = with_ri_annex(filled, &v);
     filled = with_advance_annexes(filled, &v, c.rate);
-    if let Some(text) = decision.warning {
-        filled = filled.notice(Notice::new(
-            ClosingFormNotice::DifferencesDecisionMissing,
-            text,
-        ));
-    }
-    if let Some(text) = edition_warning(req.state, period) {
-        filled = filled.notice(Notice::new(ClosingFormNotice::EditionPreviousForm, text));
-    }
-    if let Some(text) = pre_start_missing(ctx, req)? {
-        filled = filled.notice(Notice::new(ClosingFormNotice::PreStartMissing, text));
-    }
-    for text in &r.overrides {
-        filled = filled.notice(Notice::new(
-            ClosingNotice::ProfitTaxRegimeByLaw,
-            text.clone(),
-        ));
-    }
-    if c.tax_differences_unavailable {
-        filled = filled.notice(Notice::new(ClosingNotice::TaxDepreciationMissing, "Податкові різниці за необоротними активами не враховано: модуль обліку необоротних активів не підключено",));
-    }
-    for (code, text) in reserve_warnings(&c) {
-        filled = filled.notice(Notice::new(code, reserve_remark(code, &text)));
-    }
+    filled = with_mpz_annexes(ctx, &req.org, period, &v, filled)?;
+    filled = noticed(
+        filled,
+        ClosingFormNotice::DifferencesDecisionMissing,
+        decision.warning,
+    );
+    filled = noticed(
+        filled,
+        ClosingFormNotice::EditionPreviousForm,
+        edition_warning(req.state, period),
+    );
+    filled = pre_start::return_notices(ctx, &req.org, period, &req.period.label(), &c)?
+        .into_iter()
+        .fold(filled, Filled::notice);
+    filled = with_differences_notices(filled, &r, &c);
     if !part.whole_year() {
         filled = filled.notice(Notice::new(
             ClosingFormNotice::GeneralPart,
@@ -821,8 +906,7 @@ pub fn general_part_text(
     yearly: bool,
 ) -> String {
     let period = crate::queries::capital_tax::period_text(part.from, to);
-    // saturate: the text of the day after the part of the year
-    let next = kernel::format_date_ua(part.to.succ_opt().unwrap_or(part.to));
+    let next = module_sdk_ledger::kernel::format_date_ua(dates::next_day(part.to));
     if part.from_year_start() && yearly && crate::queries::capital_tax::ANNUAL_RETURN_COMBINES_PARTS
     {
         format!(
@@ -836,7 +920,7 @@ pub fn general_part_text(
     } else {
         format!(
             "Декларація на загальних умовах за період {period}: загальні умови діють з {} (пп. 137.10.8 «б» ПКУ), рядки 01–06 — за фінансовий результат цього періоду, без місяців на особливих умовах (пп. 137.10.1 ПКУ — перевірити); рядок 18 — лише податок попередніх періодів на загальних умовах",
-            kernel::format_date_ua(part.from)
+            module_sdk_ledger::kernel::format_date_ua(part.from)
         )
     }
 }
@@ -858,8 +942,58 @@ fn set_general_lines(d: &mut form::J0100130, v: &ReturnValues, rate: Percent) {
     if !v.r003.is_zero() || v.ri {
         d.R003G3 = uah(v.r003);
     }
+    if let Some(mpz) = &v.mpz {
+        d.R0062G3 = mpz.increase();
+        d.HD14 = true;
+    }
     d.HD6 = v.ri;
     d.HD8 = v.am.as_ref().is_some_and(AmValues::is_filled);
+}
+
+/// Lines 17–19: the tax of the period and its change.
+fn set_totals(d: &mut form::J0100130, v: &ReturnValues) {
+    d.R017G3 = uah(v.r017);
+    d.R019G3 = uah(v.r019);
+    if !v.r018.is_zero() {
+        d.R018G3 = uah(v.r018);
+    }
+}
+
+/// Lines 16 and 20–22: the advance payment on the dividends.
+fn set_advance(d: &mut form::J0100130, v: &ReturnValues) {
+    if v.zp.is_some() {
+        d.R016G3 = uah(v.r016);
+        d.HD2 = true;
+    }
+    if v.av.is_some() {
+        d.R020G3 = uah(v.r020);
+        d.R021G3 = uah(v.r021);
+        d.R022G3 = uah(v.r022);
+        d.HD1 = true;
+    }
+}
+
+/// The notices of the regime of the payer and of the differences that the program does not have.
+fn with_differences_notices(
+    mut filled: Filled,
+    regime: &crate::queries::profit_tax_regime::ProfitTaxRegime,
+    c: &ProfitTaxComputation,
+) -> Filled {
+    for text in &regime.overrides {
+        filled = filled.notice(Notice::new(
+            ClosingNotice::ProfitTaxRegimeByLaw,
+            text.clone(),
+        ));
+    }
+    if c.tax_differences_unavailable {
+        filled = filled.notice(Notice::new(ClosingNotice::TaxDepreciationMissing, "Податкові різниці за необоротними активами не враховано: модуль обліку необоротних активів не підключено",));
+    }
+    for (code, text) in reserve_warnings(c) {
+        filled = filled.notice(Notice::new(code, reserve_remark(code, &text)));
+    }
+    single_tax_notices(&c.single_tax_purchases)
+        .into_iter()
+        .fold(filled, Filled::notice)
 }
 
 /// The appendix РІ (J0111830) when the return has differences.
@@ -870,14 +1004,19 @@ fn with_ri_annex(mut filled: Filled, v: &ReturnValues) -> Filled {
     let ri = form::J0111830 {
         R0111G3: uah(v.ri_0111),
         R0112G3: uah(v.ri_0112),
+        R0113G3: uah(v.ri_0113),
         R0121G3: uah(v.ri_0121),
         R0122G3: uah(v.ri_0122),
+        R0123G3: uah(v.ri_0123),
+        R041171G3: uah(v.ri_041171),
+        R042161G3: uah(v.ri_042161),
         R01111G3: uah(v.ri_01111),
         R01211G3: uah(v.ri_01211),
         R01212G3: uah(v.ri_01212),
         R03115G3: uah(v.ri_03115),
         R0211G3: uah(v.ri_0211),
         R0221G3: uah(v.ri_0221),
+        R02211G3: uah(v.ri_02211),
         R0212G3: uah(v.ri_0212),
         R0222G3: uah(v.ri_0222),
         R0213G3: uah(v.ri_0213),
@@ -975,11 +1114,11 @@ fn statement_flags(
 }
 
 /// The cash flow statement of the full annual statements: form 3 (J0900904) or, when the financial
-/// statements report it by the indirect method (the port [`engine::ports::CashFlowMethod`], the
-/// same choice as in their package), form 3-н (J0901602). If the build has no statements, there is
-/// no option of the method, so it is form 3.
+/// statements report it by the indirect method (the port
+/// [`module_sdk_ledger::ports::CashFlowMethod`], the same choice as in their package), form 3-н
+/// (J0901602). If the build has no statements, there is no option of the method, so it is form 3.
 fn cash_flow_form(ctx: &ReadCtx<'_>, org: &Id, date: chrono::NaiveDate) -> Result<&'static str> {
-    let indirect = match ctx.port::<dyn engine::ports::CashFlowMethod>() {
+    let indirect = match ctx.port::<dyn module_sdk_ledger::ports::CashFlowMethod>() {
         Some(method) => method.indirect(ctx, org, date)?,
         None => false,
     };
@@ -998,10 +1137,7 @@ fn fill_special(
     period: Period,
     part: crate::queries::capital_tax::RegimePeriod,
 ) -> Result<Filled> {
-    use crate::queries::capital_tax::{
-        CapitalTaxPeriod, WithdrawalKind, loss_of_status_deadlines, period_text, regime_year_text,
-        tax_period,
-    };
+    use crate::queries::capital_tax::{CapitalTaxPeriod, regime_year_text, tax_period};
     let yearly = tax_period(ctx, period.last_day())? == CapitalTaxPeriod::Year;
     // After the loss of the status the special conditions end with the quarter of the record, and
     // the resident files «річну декларацію … за податковий (звітний) період, що закінчується
@@ -1041,72 +1177,40 @@ fn fill_special(
         d.R0061G3 = uah(v.r0061);
     }
     d.R0063G3 = uah(v.r0063);
-    d.R017G3 = uah(v.r017);
-    d.R019G3 = uah(v.r019);
-    if !v.r018.is_zero() {
-        d.R018G3 = uah(v.r018);
-    }
+    set_totals(&mut d, &v);
     (d.HD15, d.HD11) = (true, true);
     // When row 2 of the appendix ДІЯ does not follow its formula (п. 60), the supplement of п. 46.4
     // explains it.
-    let dia_ref = v.dia.clone().ok_or_else(|| {
+    let dia = v.dia.as_ref().ok_or_else(|| {
         Error::internal("the return on the special conditions has no appendix ДІЯ")
     })?;
-    let proposed = proposed_supplement(ctx, &req.org, period, &dia_ref)?;
+    let proposed = proposed_supplement(ctx, &req.org, period, dia)?;
     let (supplement_warnings, supplement_confirm) = apply_supplement(&mut d, req, proposed)?;
     let linked = statement_flags(ctx, &mut d, organization, period, req.period.kind())?;
+    let clarified = set_correction(ctx, req, &mut d)?;
     let mut filled = Filled::new(d).linked(&linked);
-    for text in supplement_warnings {
-        filled = filled.notice(Notice::new(ClosingFormNotice::SupplementRefused, text));
+    if let Some(notice) = clarified {
+        filled = filled.notice(notice);
     }
-    for text in supplement_confirm {
-        filled = filled.notice(Notice::new(ClosingFormNotice::SupplementToConfirm, text));
-    }
+    filled = noticed(
+        filled,
+        ClosingFormNotice::SupplementRefused,
+        supplement_warnings,
+    );
+    filled = noticed(
+        filled,
+        ClosingFormNotice::SupplementToConfirm,
+        supplement_confirm,
+    );
     if v.combined {
-        filled = with_ri_annex(filled, &v);
-        for (code, text) in reserve_warnings(&c) {
-            filled = filled.notice(Notice::new(code, reserve_remark(code, &text)));
-        }
-        filled = filled.notice(Notice::new(ClosingFormNotice::CombinedYear, format!(
-            "Річна декларація за {} рік поєднує обидві частини року: рядок 01 — дохід усього року, рядки 02–06 — загальні умови {}, рядок 06.3 ДІЯ — особливі умови з {}; рядок 17 = 06 + 06.1 КІК + 06.3 ДІЯ (тимчасове рішення, правило уточнюється)",
-            period.year(),
-            period_text(c.part.from, c.part.to),
-            kernel::format_date_ua(part.from),
-        )));
+        filled = with_general_part(filled, &c, &v, period, &part);
     }
-    // saturate: a return on the general conditions has no appendix ДІЯ, so it is empty
-    let dia = v.dia.unwrap_or_default();
-    let mut annex = FormData::new(J0115030);
-    annex.put(form::J0115030::R046G6, dia.r046);
-    // The rows of the kinds are elements by the row of each kind (`DiaRow::element`): the data of
-    // the mapping of the kinds to the rows of the form.
-    for c in &dia.cells {
-        annex.set(&c.element, c.amount.decimal());
+    if let Some(notice) = pre_start::withdrawals_notice(ctx, &req.org, period.last_day())? {
+        filled = filled.notice(notice);
     }
-    filled = filled.annex(annex);
-    if !v.r0061.is_zero() {
-        filled = filled.notice(Notice::new(
-            ClosingFormNotice::CfcLine,
-            crate::queries::capital_tax::cfc_appendix_text(Amount::new(v.r0061.decimal())),
-        ));
-    }
-    for kind in &dia.unmapped {
-        filled = filled.notice(Notice::new(ClosingFormNotice::DiaKindUnmapped, format!(
-            "Операції виду «{}» не мають окремого рядка в додатку ДІЯ: їх податок не включено до рядка 46 — внесіть їх у відповідний рядок у програмі подання звітності (звірте з п. 135.2 ПКУ)",
-            WithdrawalKind::of(kind)?.label()
-        )));
-    }
+    filled = with_dia_annex(filled, dia, v.r0061)?;
     if let Some(end) = loss_end {
-        let count = engine::calendar::PaymentCount::of_policy(&ctx.policy(&req.org, end)?)?;
-        let cal = engine::calendar::NormCalendar::load(ctx)?;
-        let (filing, payment) = loss_of_status_deadlines(&cal, end, count)?;
-        filled = filled.deadline(filing).notice(Notice::new(ClosingFormNotice::LossOfStatusDeadline, format!(
-            "Втрата статусу: річна декларація резидента Дія Сіті на особливих умовах за період {} (пп. 137.10.8 «б» ПКУ); подання — до {}, сплата — до {} (60 днів від останнього дня кварталу запису, пп. 49.18.3, п. 49.20, п. 57.1 ПКУ). У заголовку XML — календарний період, що закінчується {} («базовий звітний період рік»; перевірити)",
-            period_text(part.from, end),
-            kernel::format_date_ua(filing),
-            kernel::format_date_ua(payment),
-            kernel::format_date_ua(end),
-        )));
+        filled = with_loss_of_status(ctx, filled, &req.org, part.from, end)?;
     }
     if let Some(text) = regime_year_text(ctx, &req.org, period.year())? {
         filled = filled.notice(Notice::new(
@@ -1114,23 +1218,126 @@ fn fill_special(
             text,
         ));
     }
-    if let Some(text) = edition_warning(req.state, period) {
-        filled = filled.notice(Notice::new(ClosingFormNotice::EditionPreviousForm, text));
+    let label = req.period.label();
+    if let Some(notice) = pre_start::turnovers_missing(ctx, &req.org, period.last_day(), &label)? {
+        filled = filled.notice(notice);
+    }
+    for notice in undeclared(ctx, &req.org, part.from, period)? {
+        filled = filled.notice(notice);
+    }
+    Ok(noticed(
+        filled,
+        ClosingFormNotice::EditionPreviousForm,
+        edition_warning(req.state, period),
+    ))
+}
+
+/// What the books say about the tax on withdrawn capital and no operation declares: the payments to
+/// the payers of the single tax above the limit (рядок 33 of the appendix ДІЯ) and the financial
+/// aid. The accountant exports the XML from here, so the form says it like the report and the
+/// closing.
+pub(crate) fn undeclared(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    from: chrono::NaiveDate,
+    period: Period,
+) -> Result<Vec<Notice>> {
+    let mut out = Vec::new();
+    if let Some(b) = single_tax::payments_base(ctx, org, period.last_day())?
+        && !(b.payments.is_zero() && b.declared.is_zero())
+        && let Some(text) = b.warning()
+    {
+        out.push(Notice::new(
+            ClosingNotice::CapitalSingleTaxPaymentsBaseMismatch,
+            text,
+        ));
+    }
+    let aid = financial_aid::reminders(ctx, org, Period::of(from), period)?;
+    out.extend(
+        aid.into_iter()
+            .map(|t| Notice::new(ClosingNotice::CapitalFinancialAid, t)),
+    );
+    Ok(out)
+}
+
+/// The appendix РІ and the explanation of the general part in the combined annual return.
+fn with_general_part(
+    filled: Filled,
+    c: &ProfitTaxComputation,
+    v: &ReturnValues,
+    period: Period,
+    special: &crate::queries::capital_tax::RegimePeriod,
+) -> Filled {
+    let mut filled = with_ri_annex(filled, v);
+    for (code, text) in reserve_warnings(c) {
+        filled = filled.notice(Notice::new(code, reserve_remark(code, &text)));
+    }
+    filled.notice(Notice::new(ClosingFormNotice::CombinedYear, format!(
+        "Річна декларація за {} рік поєднує обидві частини року: рядок 01 — дохід усього року, рядки 02–06 — загальні умови {}, рядок 06.3 ДІЯ — особливі умови з {}; рядок 17 = 06 + 06.1 КІК + 06.3 ДІЯ (тимчасове рішення, правило уточнюється)",
+        period.year(),
+        crate::queries::capital_tax::period_text(c.part.from, c.part.to),
+        module_sdk_ledger::kernel::format_date_ua(special.from),
+    )))
+}
+
+/// The appendix ДІЯ, with the notices about the operations that have no row in it.
+fn with_dia_annex(filled: Filled, dia: &DiaValues, cfc_tax: Dec0) -> Result<Filled> {
+    let mut annex = FormData::new(J0115030);
+    annex.put(form::J0115030::R046G6, dia.r046);
+    // The rows of the kinds are elements by the row of each kind (`DiaRow::element`): the data of
+    // the mapping of the kinds to the rows of the form.
+    for c in &dia.cells {
+        annex.set(&c.element, c.amount.decimal());
+    }
+    let mut filled = filled.annex(annex);
+    if !cfc_tax.is_zero() {
+        filled = filled.notice(Notice::new(
+            ClosingFormNotice::CfcLine,
+            crate::queries::capital_tax::cfc_appendix_text(Amount::new(cfc_tax.decimal())),
+        ));
+    }
+    for kind in &dia.unmapped {
+        filled = filled.notice(Notice::new(ClosingFormNotice::DiaKindUnmapped, format!(
+            "Операції виду «{}» не мають окремого рядка в додатку ДІЯ: їх податок не включено до рядка 46 — внесіть їх у відповідний рядок у програмі подання звітності (звірте з п. 135.2 ПКУ)",
+            crate::queries::capital_tax::WithdrawalKind::of(kind)?.label()
+        )));
     }
     Ok(filled)
 }
 
+/// The deadline of the annual return after the loss of the status of the resident.
+fn with_loss_of_status(
+    ctx: &ReadCtx<'_>,
+    filled: Filled,
+    org: &Id,
+    from: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> Result<Filled> {
+    let count = PaymentCount::of_policy(&ctx.policy(org, end)?)?;
+    let cal = NormCalendar::load(ctx)?;
+    let (filing, payment) =
+        crate::queries::capital_tax::loss_of_status_deadlines(&cal, end, count)?;
+    Ok(filled.deadline(filing).notice(Notice::new(ClosingFormNotice::LossOfStatusDeadline, format!(
+        "Втрата статусу: річна декларація резидента Дія Сіті на особливих умовах за період {} (пп. 137.10.8 «б» ПКУ); подання — до {}, сплата — до {} (60 днів від останнього дня кварталу запису, пп. 49.18.3, п. 49.20, п. 57.1 ПКУ). У заголовку XML — календарний період, що закінчується {} («базовий звітний період рік»; перевірити)",
+        crate::queries::capital_tax::period_text(from, end),
+        module_sdk_ledger::kernel::format_date_ua(filing),
+        module_sdk_ledger::kernel::format_date_ua(payment),
+        module_sdk_ledger::kernel::format_date_ua(end),
+    ))))
+}
+
 /// Registers the return in `regforms`: a legal entity on the general system files it (ПКУ
-/// розд. III; a ФОП never does), and this is declared for `regforms` ([`regforms::audience`]).
+/// розд. III; a ФОП never does), and this is declared for `regforms`
+/// ([`module_sdk_ledger::xml::audience`]).
 pub fn register(m: &mut ModuleBuilder<'_>) {
     let package = package().filed_when(
-        engine::Visibility::all([
-            engine::Visibility::legal_entity(),
-            regforms::audience::general_system(),
+        module_sdk_ledger::Visibility::all([
+            module_sdk_ledger::Visibility::legal_entity(),
+            audience::general_system(),
         ]),
         "Декларацію з податку на прибуток подає юридична особа на загальній системі оподаткування (розд. III ПКУ)",
     );
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package, fill));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(registry::form(package, fill));
 }
 
 #[cfg(test)]
@@ -1139,7 +1346,7 @@ mod tests {
     use crate::closing::{AssetTaxDifferences, ReserveTaxDifferences};
     use crate::queries::profit_tax_regime::{IncomeSource, ProfitTaxRegime};
     use crate::queries::tax_losses::LossSource;
-    use engine::testing::amount;
+    use module_sdk_ledger::testing::amount;
     use rust_decimal_macros::dec;
 
     fn computation(income: &str, profit: &str) -> ProfitTaxComputation {
@@ -1164,7 +1371,10 @@ mod tests {
             taxable_profit: amount(profit),
             rate: Percent::from_int(18),
             declared_object: amount(profit),
-            tax: amount(profit).percent(Percent::from_int(18), kernel::Rounding::Kopeck),
+            tax: amount(profit).percent(
+                Percent::from_int(18),
+                module_sdk_ledger::kernel::Rounding::Kopeck,
+            ),
             accrued: Amount::ZERO,
             delta: Amount::ZERO,
             loss_carried_forward: Amount::ZERO,

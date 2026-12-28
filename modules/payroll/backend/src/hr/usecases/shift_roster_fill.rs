@@ -2,10 +2,10 @@
 //! shifts by the cycle of the header's work schedule for the employees of the division on that
 //! schedule (or for the listed ones). The document is returned recalculated, not saved.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::DocInput;
-use engine::usecase::{Access, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
 
 use crate::hr::documents::shift_roster::{FILL, SHIFT_ROSTER, fill};
 
@@ -36,7 +36,7 @@ impl Query for ShiftRosterFill {
             }
             fill(ctx, &mut doc, &employees)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }
@@ -52,8 +52,8 @@ fn fill_extra() -> Value {
     json!({"employees": {"list_of": "uuid"}})
 }
 
-impl engine::usecase::Validate for ShiftRosterFillInput {
-    fn validate(data: Value, ctx: &engine::usecase::InputCtx<'_>) -> Result<Self> {
+impl module_sdk_ledger::usecase::Validate for ShiftRosterFillInput {
+    fn validate(data: Value, ctx: &module_sdk_ledger::usecase::InputCtx<'_>) -> Result<Self> {
         let doc = DocInput::validate_with(data, ctx, &fill_extra())?;
         // LIVR (`list_of: uuid`) has checked every value: one that is not an id is an error of the
         // field (1001), so no employee is ever silently left out.

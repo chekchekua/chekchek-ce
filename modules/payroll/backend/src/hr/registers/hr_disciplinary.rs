@@ -4,9 +4,9 @@
 //! again as removed (ч. 2 ст. 151 КЗпП). `hr::queries::discipline` reads it.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::kinds::Employee;
-use engine::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::typed::{AnyDocRef, InfoRecordValue, Ref, RegisterRecord};
 
 use crate::hr::documents::disciplinary_action::DisciplinaryAction;
 use crate::hr::queries::discipline::{DISCIPLINARY_REGISTER, KINDS};

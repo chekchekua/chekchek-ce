@@ -10,7 +10,7 @@ import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/list_builder/list_builder.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../api_docs_api.dart';
 import '../api_docs_frame/api_docs_frame.dart';
 import '../api_docs_labels.dart';

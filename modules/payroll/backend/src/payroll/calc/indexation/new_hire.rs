@@ -5,9 +5,9 @@
 //! certificate from the main place.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::{BaseFrom, Reset, base_month, due, reset_month, resets};
 use crate::hr::HR_REGISTER;
@@ -31,7 +31,7 @@ pub fn assumed_base(
 ) -> Result<Option<(Period, NaiveDate)>> {
     let (Some(law), Some(start)) = (
         reset_month(ctx, m.first_day())?,
-        engine::closing::accounting_start(ctx, org)?,
+        module_sdk_ledger::closing::accounting_start(ctx, org)?,
     ) else {
         return Ok(None);
     };
@@ -75,7 +75,7 @@ pub fn assumed_new_hire_base(
     if Period::of(hired) <= law {
         return Ok(None);
     }
-    if engine::closing::accounting_start(ctx, org)?.is_some_and(|start| hired < start) {
+    if module_sdk_ledger::closing::accounting_start(ctx, org)?.is_some_and(|start| hired < start) {
         // Hired before the start of accounting: `assumed_base` warns about it.
         return Ok(None);
     }
@@ -127,7 +127,7 @@ pub fn external_without_certificate(
 /// The date of the last hire of the employee not later than month `m` (from the hire order in the
 /// personnel register, else from the card).
 pub(super) fn hire_date(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     m: Period,
@@ -162,7 +162,7 @@ pub(super) fn hire_date(
 /// not in any table, or its salary has not changed since the first table (an earlier raise is
 /// unknown). Then the base month of the budget law applies.
 fn position_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
@@ -234,7 +234,7 @@ fn position_month(
 /// A month not later than the law month gives the law month (ст. 41 Закону № 4695-IX: January 2026
 /// is the earliest base month).
 pub(super) fn new_hire_base(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
@@ -265,7 +265,7 @@ pub(super) fn new_hire_base(
 
 /// The position the employee takes on `hired` (the hire order, else the card).
 pub fn position_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
@@ -281,7 +281,7 @@ pub fn position_on(
 /// The position card field `salaryMonth`: the month the salary of the position was set or last
 /// raised, not later than the hire.
 fn position_card_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
@@ -310,12 +310,13 @@ pub const POSITION_SALARY_MONTH: &str = "salaryMonth";
 /// accounting or stood vacant) is bounded by January 2026 (ст. 41 Закону № 4695-IX) and removed by
 /// the notice and the field of the position card.
 pub fn new_position_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     hired: NaiveDate,
 ) -> Result<Option<Period>> {
-    if !engine::closing::accounting_start(ctx, org)?.is_some_and(|start| hired >= start) {
+    if !module_sdk_ledger::closing::accounting_start(ctx, org)?.is_some_and(|start| hired >= start)
+    {
         return Ok(None);
     }
     if ctx.app().document_meta(crate::hr::STAFF_SCHEDULE).is_some()

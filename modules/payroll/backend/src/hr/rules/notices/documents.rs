@@ -1,12 +1,12 @@
 //! The notices of the personnel documents (`hr.*`): the warnings of their form and of their
 //! posting (`DocChecks::notice`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 const ORDER_1487: &str = "Порядок військового обліку, постанова КМУ від 30.12.2022 № 1487";
 const ORDER_76: &str = "Порядок бронювання, постанова КМУ № 76";
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the personnel documents.
     pub enum HrDocNotice {
         /// The employee reserved has no military registration as liable.
@@ -79,6 +79,19 @@ engine::notices! {
                         місяців норми «Бронювання: межа строку відстрочки підприємства, критично важливого для потреб ЗСУ» на цю дату",
             norm: NoticeNorm::law(ORDER_76, "абз. 8 п. 3"),
             fix: Fix::field("hr.reservation", "validTo", "Виправте дату «Відстрочка до» за витягом Дії"),
+        },
+        /// The reservation brings the reserved over the quota of the enterprise.
+        ReservationQuotaOver = "hr.reservation_quota_over" => NoticeSpec {
+            label: "Заброньованих працівників більше, ніж дозволяє квота",
+            kind: NoticeKind::Warning,
+            condition: "Бронювання зі станом «Заброньовано», а частка заброньованих разом із цим \
+                        працівником серед військовозобов'язаних працівників на дату документа \
+                        більша за норму «Бронювання: квота»",
+            norm: NoticeNorm::law(ORDER_76, "абз. 1 п. 8"),
+            fix: Fix::report(
+                "hr.reservation_check",
+                "Перевірте, хто заброньований, у звіті «Контроль критеріїв бронювання». Якщо підприємство має виняток або рішення органу про більшу квоту, бронювання правильне: програма винятків не враховує",
+            ),
         },
         /// The deferment is longer than the decision on the criticality.
         ReservationTermOverDecision = "hr.reservation_term_over_decision" => NoticeSpec {
@@ -158,6 +171,16 @@ engine::notices! {
                 "Заповніть нарахування зарплати місяця премії ще раз і проведіть його повторно",
             ),
         },
+        /// A bonus of a person under a civil-law or a gig contract.
+        IncentiveBonusOfContractor = "hr.incentive_bonus_of_contractor" => NoticeSpec {
+            label: "Премія особі без трудового договору",
+            kind: NoticeKind::Warning,
+            condition: "У рядку премії — особа, вид зайнятості якої в картці — договір ЦПХ або \
+                        гіг-контракт. Новий наказ не проводиться, раніше проведений можна провести \
+                        ще раз",
+            norm: NoticeNorm::law("КЗпП; Закон № 1667-IX", "ч. 4 ст. 3, ст. 143 КЗпП; ч. 2 ст. 19 Закону № 1667-IX"),
+            fix: Fix::field("hr.incentive_order", "rows.employee", "Приберіть рядок премії з наказу, а суму внесіть окремим рядком у документ «Акт виконаних робіт»"),
+        },
         /// An allowance of a month whose payroll is already posted.
         AllowancePayrollPosted = "hr.allowance_payroll_posted" => NoticeSpec {
             label: "Доплата за місяць, зарплату якого вже проведено",
@@ -223,6 +246,19 @@ engine::notices! {
                 "hr.shift_roster",
                 "cells.start",
                 "Перенесіть зміни тижня так, щоб безперервний відпочинок досяг норми",
+            ),
+        },
+        /// An order sets no salary: the pay is by piece rates.
+        OrderSalaryZero = "hr.order_salary_zero" => NoticeSpec {
+            label: "Наказ без окладу — оплата лише відрядна",
+            kind: NoticeKind::Warning,
+            condition: "У «Прийнятті на роботу», «Кадровому переведенні» чи рядку «Зміни окладів» \
+                        оклад дорівнює нулю",
+            norm: NoticeNorm::law("КЗпП", "ст. 97"),
+            fix: Fix::field(
+                "hr.hire",
+                "salary",
+                "Для відрядної оплати нічого не змінюйте; працівникові з окладом чи погодинною оплатою вкажіть їх",
             ),
         },
         /// The new salary is below the minimum wage.
@@ -335,6 +371,15 @@ engine::notices! {
             norm: NoticeNorm::law("КЗпП", "ч. 1 ст. 32"),
             fix: Fix::field("hr.transfer", "consent", "Позначте згоду працівника"),
         },
+        /// A transfer to another position leaves the additional leave of the previous one.
+        TransferAdditionalLeave = "hr.transfer_additional_leave" => NoticeSpec {
+            label: "Додаткова відпустка за попередньою посадою",
+            kind: NoticeKind::Warning,
+            condition: "Працівника переводять на іншу посаду, а в його картці є право на додаткову \
+                        відпустку за умови чи характер праці без дати «По»",
+            norm: NoticeNorm::law("Закон «Про відпустки»", "ч. 2 ст. 7, ч. 2 ст. 8, ч. 2 ст. 9"),
+            fix: Fix::field("employee", "vacationRights.to", "Якщо нова посада такого права не дає, вкажіть у рядку права дату «По»"),
+        },
         /// The control of the staffing table of a hire or a transfer, by the policy «warn».
         StaffControl = "hr.staff_control" => NoticeSpec {
             label: "Посада не вміщується в штатний розпис",
@@ -434,6 +479,14 @@ engine::notices! {
                         (рахунки 661, 663)",
             norm: NoticeNorm::law("КЗпП", "ст. 116"),
             fix: Fix::document("payroll.salary_payment", "Включіть ці суми у виплату разом з остаточним розрахунком у день звільнення"),
+        },
+        /// The order that is to accrue the pay of its month leaves it to the payroll.
+        DismissalMonthPayElsewhere = "hr.dismissal_month_pay_elsewhere" => NoticeSpec {
+            label: "Зарплату місяця звільнення нараховує зарплата за місяць",
+            kind: NoticeKind::Warning,
+            condition: "У звільненні позначено «Нарахувати зарплату за дні місяця звільнення», але                         ці дні вже нараховано іншим документом або зарплата за місяць має сторнувати                         відпускні за дні, надані авансом",
+            norm: NoticeNorm::law("КЗпП", "ч. 1 ст. 116"),
+            fix: Fix::document("payroll.accrual", "Розрахуйте зарплату за місяць звільнення в день звільнення, щоб виплатити всі суми вчасно"),
         },
         /// A conscript whose place of work is kept is dismissed.
         DismissalConscriptGuarantee = "hr.dismissal_conscript_guarantee" => NoticeSpec {
@@ -707,6 +760,14 @@ engine::notices! {
             },
             fix: Fix::field("hr.time_sheet", "cells.code", "Виправте код дня за документом або перевірте документ"),
         },
+        /// У дні табеля відмічено менше годин, ніж за графіком.
+        TimesheetDayHoursUnmarked = "hr.timesheet_day_hours_unmarked" => NoticeSpec {
+            label: "У дні табеля відмічено менше годин, ніж за графіком",
+            kind: NoticeKind::Warning,
+            condition: "Годин роботи й неявки в день табеля менше, ніж годин дня за графіком працівника (крім підсумованого обліку)",
+            norm: NoticeNorm::law("Закон «Про оплату праці»; Наказ Держкомстату № 489", "ч. 2 ст. 30 Закону; форма № П-5"),
+            fix: Fix::field("hr.time_sheet", "cells.hours", "Відмітьте решту годин дня кодом неявки або виправте години роботи"),
+        },
         /// Графік змінності пізніше ніж за місяць до введення.
         ShiftRosterLateNotice = "hr.shift_roster_late_notice" => NoticeSpec {
             label: "Графік змінності пізніше ніж за місяць до введення",
@@ -745,8 +806,9 @@ engine::notices! {
         HireNoticeLate = "hr.hire_notice_late" => NoticeSpec {
             label: "Повідомлення про прийняття із запізненням",
             kind: NoticeKind::Warning,
-            condition: "Повідомлення J3001005 сформовано в день початку роботи працівника чи пізніше",
-            norm: NoticeNorm::law("Постанова КМУ № 413; КЗпП", "постанова КМУ № 413; ч. 3 ст. 24 КЗпП"),
+            condition: "Повідомлення J3001005 сформовано в день початку роботи працівника (виконання робіт \
+                        за гіг-контрактом) чи пізніше",
+            norm: NoticeNorm::law("Постанова КМУ № 413; КЗпП; Закон № 1667-IX", "постанова КМУ № 413; ч. 3 ст. 24 КЗпП; ч. 1 ст. 23 Закону № 1667-IX"),
             fix: Fix::method("regforms.export", "Вивантажте й подайте повідомлення якнайшвидше"),
         },
         /// No hire notice is filed for the head of the enterprise.
@@ -757,6 +819,24 @@ engine::notices! {
                         професій або позначка керівника в картці посади)",
             norm: NoticeNorm::law("Постанова КМУ № 413", "абз. 2, 3"),
             fix: Fix::field("position", "organizationHead", "Перевірте посаду: відомості про керівника ДПС отримує з ЄДР, повідомлення не подають"),
+        },
+        /// More hours are allocated by cost object than the timesheet has.
+        TimeAllocationOverTimesheet = "hr.time_allocation_over_timesheet" => NoticeSpec {
+            label: "Розподілених годин більше, ніж у табелі",
+            kind: NoticeKind::Warning,
+            condition: "Години працівника в документах «Облік часу за об'єктами витрат» за місяць чи \
+                        день перевищують відпрацьовані години проведеного табеля",
+            norm: NoticeNorm::law("Закон «Про оплату праці»; КЗпП", "ч. 2 ст. 30 Закону; ч. 1 ст. 106 КЗпП"),
+            fix: Fix::document("hr.time_sheet", "Перевірте табель або години документа: якщо надурочні були, їх обліковують у табелі"),
+        },
+        /// No timesheet with marks by day: nothing to compare the hours with.
+        TimeAllocationNoTimesheet = "hr.time_allocation_no_timesheet" => NoticeSpec {
+            label: "Для годин за об'єктами витрат немає табеля",
+            kind: NoticeKind::Warning,
+            condition: "Працівник з трудовим договором є в документі «Облік часу за об'єктами витрат», \
+                        а проведеного табеля з його відмітками за днями за місяць немає",
+            norm: NoticeNorm::law("Закон «Про оплату праці»", "ч. 2 ст. 30"),
+            fix: Fix::document("hr.time_sheet", "Заповніть і проведіть табель за місяць"),
         },
     }
 }

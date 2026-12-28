@@ -1,11 +1,11 @@
 //! Tests of the first event of the tax invoices (`super`).
 
 use super::*;
-use engine::testing::{amount, date};
+use module_sdk_ledger::testing::{amount, date};
 use proptest::prelude::*;
 
 fn twenty() -> Option<Percent> {
-    engine::testing::vat_rates_on(date("2026-03-01")).percent_of("20")
+    module_sdk_ledger::testing::vat_rates_on(date("2026-03-01")).percent_of("20")
 }
 
 fn ev(seq: i64, kind: EventKind, gross: &str) -> Event {
@@ -245,6 +245,65 @@ fn return_credited_as_an_advance_gives_two_steps_of_its_document() {
     assert_eq!(steps[2].delta_vat(), amount("40"));
 }
 
+/// The event `kind` of the settlements by the invoice of the test.
+fn by_invoice(seq: i64, kind: EventKind, gross: &str) -> Event {
+    Event {
+        invoice: Some(Id::from_u128(77)),
+        ..ev(seq, kind, gross)
+    }
+}
+
+#[test]
+fn return_credited_to_another_deal_moves_its_money_in_the_second_step() {
+    // Paid and shipped 12 000 by an invoice, returned 2 400, the money credited without an invoice:
+    // −2 400 (adjustment) and +2 400 (tax invoice on the advance), both of the return. A shipment of
+    // 6 000 by another invoice takes that advance: 6 000 − 2 400 = 3 600.
+    let steps = walk(vec![
+        by_invoice(1, EventKind::Payment, "12000"),
+        by_invoice(2, EventKind::Shipment, "12000"),
+        by_invoice(3, EventKind::Return, "-2400"),
+        by_invoice(3, EventKind::Offset, "-2400"),
+        ev(3, EventKind::Offset, "2400"),
+        ev(4, EventKind::Shipment, "6000"),
+    ]);
+    assert_eq!(
+        deltas(&steps),
+        vec![
+            amount("12000"),
+            Amount::ZERO,
+            amount("-2400"),
+            amount("2400"),
+            amount("3600")
+        ]
+    );
+    assert_eq!(steps[3].group.recorder, steps[2].group.recorder);
+    assert_eq!(steps[3].basis(), EventKind::Payment);
+    // 2 400 × 20 / 120
+    assert_eq!(steps[3].delta_vat(), amount("400"));
+}
+
+#[test]
+fn money_of_a_return_to_a_non_payer_only_moves_between_the_deals() {
+    // п. 192.2 ПКУ: nothing is paid back, so the return changes nothing, and the next shipment takes
+    // the money: 6 000 − 2 400 = 3 600.
+    let refund_first = |e: Event| Event {
+        refund_first: true,
+        ..e
+    };
+    let steps = walk(vec![
+        by_invoice(1, EventKind::Payment, "12000"),
+        by_invoice(2, EventKind::Shipment, "12000"),
+        refund_first(by_invoice(3, EventKind::Return, "-2400")),
+        refund_first(by_invoice(3, EventKind::Offset, "-2400")),
+        refund_first(ev(3, EventKind::Offset, "2400")),
+        ev(4, EventKind::Shipment, "6000"),
+    ]);
+    assert_eq!(
+        deltas(&steps),
+        vec![amount("12000"), Amount::ZERO, Amount::ZERO, amount("3600")]
+    );
+}
+
 #[test]
 fn return_not_credited_leaves_a_debt_and_the_next_shipment_is_whole() {
     let steps = walk(vec![
@@ -341,6 +400,36 @@ fn a_held_price_decrease_of_a_paid_supply_waits_for_the_refund() {
 }
 
 #[test]
+fn a_held_price_decrease_is_settled_by_the_crediting_of_its_overpayment() {
+    // The overpayment of 1 200 is credited to the next supply by a later document: the adjustment of
+    // the decrease, then the advance, both on the date of the crediting. The shipment of 12 000 takes
+    // the advance: 10 800.
+    let steps = walk(vec![
+        ev(1, EventKind::Shipment, "36000"),
+        ev(2, EventKind::Payment, "36000"),
+        held(3, "-1200"),
+        ev(4, EventKind::Offset, "-1200"),
+        ev(4, EventKind::Offset, "1200"),
+        ev(5, EventKind::Shipment, "12000"),
+    ]);
+    let moved: Vec<(Id, Amount)> = steps
+        .iter()
+        .filter(|s| !s.delta().is_zero())
+        .map(|s| (s.group.recorder, s.delta()))
+        .collect();
+    let of = |document: u128, gross: &str| (Id::from_u128(document), amount(gross));
+    assert_eq!(
+        moved,
+        vec![
+            of(1, "36000"),
+            of(3, "-1200"),
+            of(4, "1200"),
+            of(5, "10800")
+        ]
+    );
+}
+
+#[test]
 fn events_of_one_document_form_one_group() {
     // A document that ships and is paid at once gives one group with delta 1200.
     let mut paid = ev(1, EventKind::Payment, "1200");
@@ -427,7 +516,7 @@ proptest! {
     #[test]
     fn generated_split_survives_recalc(cents in 1i64..10_000_000) {
         let gross = Amount::from_scaled(cents);
-        let rates = engine::testing::vat_rates_on(date("2026-03-01"));
+        let rates = module_sdk_ledger::testing::vat_rates_on(date("2026-03-01"));
         let vat = crate::model::rates::vat_in_gross(&rates, gross, "20");
         let net = gross - vat;
         let recomputed = crate::model::rates::vat_on(&rates, net, "20");

@@ -3,9 +3,9 @@
 //! prefix is the module's (one prefix, one owner); the list is the enumeration of the module,
 //! [`WithdrawalKind`], code by code in its order.
 
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::NoInput;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::NoInput;
 use serde::Serialize;
 
 use crate::domain::withdrawal::WithdrawalKind;
@@ -26,18 +26,18 @@ impl Query for CapitalWithdrawalKindList {
     const ACCESS: Access = Access::Public;
     const DESCRIPTION: &'static str =
         "Види операцій, прирівняних до виведення капіталу (податок на виведений капітал)";
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = NoInput;
     type Output = Vec<KindOption>;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         _input: NoInput,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
     ) -> Result<Vec<KindOption>> {
         Ok(WithdrawalKind::OPTIONS
             .iter()

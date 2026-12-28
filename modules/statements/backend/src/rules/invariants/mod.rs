@@ -22,14 +22,14 @@ pub mod balance;
 pub mod package_rules;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::{Area, CheckCtx};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Area, CheckCtx};
 
 /// The area of the reporting rules (`RuleMeta::area`).
 pub const REPORTING: &str = "reporting";
 
 /// The edition of НП(С)БО 1 that the references were checked against.
-pub(crate) const RNP1: kernel::trace::Redaction = (2025, 12, 23);
+pub(crate) const RNP1: module_sdk_ledger::kernel::trace::Redaction = (2025, 12, 23);
 /// The program version that introduced the rules.
 pub(crate) const SINCE: &str = "0.5.0";
 
@@ -51,7 +51,7 @@ pub(crate) fn reporting_dates(
     dates: Dates,
 ) -> Result<Vec<NaiveDate>> {
     let legal = crate::queries::run::ensure_legal_entity(&ctx.read, org);
-    if engine::unless_refused(legal)?.is_none() {
+    if module_sdk_ledger::unless_refused(legal)?.is_none() {
         return Ok(Vec::new());
     }
     if let (Some(from), Some(to)) = (area.from, area.to) {
@@ -62,7 +62,7 @@ pub(crate) fn reporting_dates(
     }
     let in_area = |d: NaiveDate| area.from.is_none_or(|f| d >= f) && area.to.is_none_or(|t| d <= t);
     Ok(match dates {
-        Dates::Closed => engine::closing::closing_months_in(ctx, org, area)?
+        Dates::Closed => module_sdk_ledger::closing::closing_months_in(ctx, org, area)?
             .into_iter()
             .map(|(p, _)| p.last_day())
             .collect(),

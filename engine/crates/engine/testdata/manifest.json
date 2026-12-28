@@ -25,7 +25,7 @@
           "title": "Отримувачі податків районів м. Києва (демо)",
           "retrieved": "2026-11-27",
           "url": "https://kyiv.tax.gov.ua/data/files/688104.xls",
-          "sha256": "e9badd69f5d2abda1b4cc7a55197967af6efef6d8a051fbc38b47e7a1db3d36c",
+          "sha256": "fe2f1093d6385103e875d8429dcf8959f6172d059d0d24dbfdc8d6aa95fe9140",
           "note": "підмножина повного набору для тестів відкритої версії (data/tools/subset_from_cases.py)"
         }
       ]
@@ -137,6 +137,25 @@
           "url": "https://kyiv.tax.gov.ua/data/files/687700.xls",
           "sha256": "660a2077275ddefd873793a19c35a5dde305978e5a55517171b22d5af2b6d9e2",
           "note": "підмножина повного набору для тестів відкритої версії (data/tools/subset_from_cases.py)"
+        }
+      ]
+    },
+    {
+      "code": "payroll.professions",
+      "schema": 1,
+      "version": "2026.12.1",
+      "title": "Класифікатор професій (ДК 003:2010)",
+      "file": "",
+      "sha256": "",
+      "rows": 0,
+      "sources": [
+        {
+          "title": "Класифікатор професій (ДК 003:2010)",
+          "act": "наказ Держспоживстандарту від 28.07.2010 № 327, зі Змінами № 1–17 (наказ Мінекономіки від 14.04.2026 № 4946)",
+          "url": "https://me.gov.ua/Profession/List?lang=uk-UA",
+          "retrieved": "2026-12-25",
+          "sha256": "98ea91b2155568b8a945631a0f6c5f66ea178d51a21e4bcd0d8d9fc2e07d361e",
+          "note": "підмножина повного набору для тестів відкритої версії"
         }
       ]
     },

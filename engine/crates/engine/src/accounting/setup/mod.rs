@@ -95,7 +95,7 @@ pub use input::{DRAFT_PART as DRAFT_PART_COMPONENT, OrgSetupDraft, OrgSetupDraft
 pub(crate) use input::{
     MODULES as MODULES_COMPONENT, NEW_COUNTERPARTY as NEW_COUNTERPARTY_COMPONENT,
 };
-pub use steps::PROFILE_FLAGS;
+pub use steps::{OpeningDifference, PROFILE_FLAGS};
 
 use chrono::NaiveDate;
 use kernel::{Amount, Id, MomentBound};
@@ -218,6 +218,7 @@ pub(crate) fn register_core_steps(app: &mut CoreBuilder<'_>) {
         .setup_step(steps::WarehouseStep)
         .setup_step(steps::SubaccountsStep)
         .setup_step(balances::BalancesStep)
+        .setup_step(steps::MainWarehouseStep)
         .setup_step(steps::OpeningStep)
         .setup_step(steps::PreStartStep)
         .setup_step(steps::TaxStatusStep)
@@ -371,6 +372,8 @@ pub struct SetupResult {
     /// on 00.
     #[serde(rename = "balanceClosedTo")]
     pub balance_closed_to: Option<String>,
+    /// The totals of «Обороти до початку обліку» (`null` when no turnovers were entered).
+    pub pre_start: Option<SetupTurnovers>,
     /// The entries of the created documents that have entries, in the order of the steps.
     pub postings: Vec<SetupPosting>,
     /// The values computed for draft fields left blank.
@@ -421,6 +424,41 @@ pub struct SetupBalance {
     pub difference: kernel::Amount,
 }
 
+/// The income, the expenses and the result of the months of the year before the start.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct SetupTurnovers {
+    pub income: kernel::Amount,
+    pub expenses: kernel::Amount,
+    pub result: kernel::Amount,
+}
+
+/// The totals of the created «Обороти до початку обліку»; `None` without the document.
+pub(crate) fn pre_start_totals(
+    ctx: &dyn crate::InteractiveReads,
+    documents: &[Id],
+) -> Result<Option<SetupTurnovers>> {
+    use crate::core_docs::{PreStartTurnovers, PreStartTurnoversTotals};
+    use crate::typed::{FieldSet, Kind};
+
+    for id in documents {
+        let doc = ctx.document(id)?;
+        if doc.doc_type != PreStartTurnovers::CODE {
+            continue;
+        }
+        let totals = PreStartTurnoversTotals::read(&doc.totals)?;
+        return Ok(match (totals.income, totals.expenses, totals.result) {
+            (Some(income), Some(expenses), Some(result)) => Some(SetupTurnovers {
+                income,
+                expenses,
+                result,
+            }),
+            // The document fills the three together.
+            _ => None,
+        });
+    }
+    Ok(None)
+}
+
 /// Runs the wizard in mode `M`: parses the draft, runs every registered step in order and then
 /// reads the entries of the documents the steps created. This is the single code path of both
 /// `org.create` ([`Commit`]) and `setup.preview` ([`DryRun`]).
@@ -438,6 +476,7 @@ pub fn run_setup<M: Mode>(ctx: &mut WriteCtx<'_>, draft: &Value) -> Result<Setup
         }
         let org = state.org()?;
         let postings = postings(&ctx.read(), &state.documents)?;
+        let pre_start = pre_start_totals(&ctx.read(), &state.documents)?;
         Ok(SetupResult {
             org,
             documents: state.documents,
@@ -449,6 +488,7 @@ pub fn run_setup<M: Mode>(ctx: &mut WriteCtx<'_>, draft: &Value) -> Result<Setup
                 difference: d,
             }),
             balance_closed_to: state.balance_closed_to.map(str::to_string),
+            pre_start,
             postings,
             derived: state.derived,
         })

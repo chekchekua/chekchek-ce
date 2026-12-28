@@ -1,22 +1,24 @@
-//! The structural invariants of «Вхідний розрахунок коригування» (`engine::typed::DocInvariants`):
-//! the organization and the contract, the rows, the dates of the adjustment, the adjusted incoming
-//! tax invoice, a duplicate, the registered tax credit against the first event of purchases. The
-//! pipeline runs them on posting together with the generic checks and reports every error at once
-//! (1001).
+//! The structural invariants of «Вхідний розрахунок коригування»
+//! (`module_sdk_ledger::typed::DocInvariants`): the organization and the contract, the rows, the
+//! dates of the adjustment, the adjusted incoming tax invoice, a duplicate, the registered tax
+//! credit against the first event of purchases. The pipeline runs them on posting together with the
+//! generic checks and reports every error at once (1001).
 
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, TypedRow};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::links::Corrects;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Link, Ref, TypedRow};
 
 use super::{IncomingTaxAdjustment, IncomingTaxAdjustmentHeader};
 use crate::invoices::documents::INCOMING_ADJUSTMENT;
 use crate::invoices::documents::common::{
-    check_contract, check_vat_payer, contract_key, draft_of_ref, duplicate_error, open_amount,
-    opt_str, supplier_duplicate,
+    already_posted, check_contract, check_vat_payer, contract_key, draft_of_ref, duplicate_error,
+    open_amount, opt_str, supplier_duplicate,
 };
 use crate::invoices::documents::incoming::{
     invoice_limit, limit_text, registered_incoming, registered_incoming_parts,
 };
-use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoice;
+use crate::invoices::documents::incoming_tax_invoice::{IncomingTaxInvoice, awaits};
 use crate::invoices::documents::rows::{self, InvoiceTotals, ROWS};
 use crate::invoices::documents::tax_adjustment::Effect;
 use crate::invoices::queries::first_event::{self, ContractKey, Direction};
@@ -24,6 +26,8 @@ use crate::model::codes::{AdjustmentKind, AdjustmentReason};
 use crate::model::rates::{money, ua_date};
 
 const H: <IncomingTaxAdjustmentHeader as FieldSet>::Ids = IncomingTaxAdjustmentHeader::F;
+
+type HeaderDraft = <IncomingTaxAdjustmentHeader as FieldSet>::Draft;
 
 /// A change of the nomenclature (код 104) is the supplier's adjustment of the tax invoice on an
 /// advance: the reason «Зміна номенклатури» and the row of the tax invoice with «−» (Порядок № 1307
@@ -55,7 +59,7 @@ impl DocInvariants for IncomingTaxAdjustment {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, date) = (&doc.header, doc.doc.date);
@@ -78,9 +82,58 @@ impl DocInvariants for IncomingTaxAdjustment {
             },
             errors,
         );
-        // A blank registration date means the date of the document (`fill`).
-        // saturate: a blank registration date means the date of the document (the comment above)
+        // An earlier version of the program posted it with the date of the document.
+        if h.registration_date.is_none() && !already_posted(ctx, &doc.doc)? {
+            errors.push(H.registration_date.error(
+                "Вкажіть дату реєстрації РК в ЄРПН (з квитанції): до реєстрації розрахунок коригування податкового кредиту не змінює (п. 192.1, 198.6 ПКУ)",
+            ));
+        }
+        // saturate: a document posted without the date before it was required is registered on its own date
         let registration = h.registration_date.unwrap_or(date);
+        let dates = Dates {
+            supplier: supplier_date,
+            registration,
+        };
+        dates.check(h, date, errors);
+        // A blank kind is a decrease, as the form's default; for a change of the nomenclature, the
+        // sign of its VAT decides (the shared rule of the supplier's adjustment, `super::effect`).
+        let increase = super::effect(&doc.doc)? == Effect::Increase;
+        dates.check_received(h, errors);
+        // п. 198.6 абз. 4, 5 ПКУ (an increase of the credit within 365 calendar days from the date
+        // the adjustment is drawn up) is the rule `vat.credit_only_registered_in_term`
+        // (`crate::control::rules::credit_term`, 1001 at `supplierDate`)
+        check_adjusted_invoice(ctx, doc, ti_ref, cp, supplier_date, increase, errors)?;
+        // saturate: a blank number is the error of the generic checks and the number of none here
+        let number = h.supplier_number.as_deref().unwrap_or("");
+        let other = supplier_duplicate(
+            ctx,
+            INCOMING_ADJUSTMENT,
+            &doc.doc,
+            &cp.id(),
+            number,
+            supplier_date,
+        )?;
+        if let Some(e) = duplicate_error("РК", number, supplier_date, other.as_ref()) {
+            errors.push(H.supplier_number.error(e));
+        }
+        if errors.len() == own {
+            check_adjustment_against_first_event(ctx, &doc.doc, increase)?;
+        }
+        Ok(())
+    }
+}
+
+/// The dates of the supplier's adjustment.
+struct Dates {
+    supplier: Date,
+    registration: Date,
+}
+
+impl Dates {
+    /// Checks them against the date of the document and each other, and against a suspension of the
+    /// registration.
+    fn check(&self, h: &HeaderDraft, date: Date, errors: &mut Vec<FieldError>) {
+        let (supplier_date, registration) = (self.supplier, self.registration);
         if supplier_date > date {
             errors.push(
                 H.supplier_date
@@ -114,9 +167,10 @@ impl DocInvariants for IncomingTaxAdjustment {
                 ));
             }
         }
-        // A blank kind is a decrease, as the form's default; for a change of the nomenclature, the
-        // sign of its VAT decides (the shared rule of the supplier's adjustment, `super::effect`).
-        let increase = super::effect(&doc.doc)? == Effect::Increase;
+    }
+
+    fn check_received(&self, h: &HeaderDraft, errors: &mut Vec<FieldError>) {
+        let (supplier_date, registration) = (self.supplier, self.registration);
         if let Some(received) = h.received_date {
             if received < supplier_date {
                 errors.push(
@@ -130,88 +184,81 @@ impl DocInvariants for IncomingTaxAdjustment {
                 ));
             }
         }
-        // п. 198.6 абз. 4, 5 ПКУ (an increase of the credit within 365 calendar days from the date
-        // the adjustment is drawn up) is the rule `vat.credit_only_registered_in_term`
-        // (`crate::control::rules::credit_term`, 1001 at `supplierDate`)
-        match draft_of_ref::<IncomingTaxInvoice>(ctx, ti_ref.r())? {
-            Some(ti) => {
-                if ti.doc.org != doc.doc.org {
-                    errors.push(
-                        H.tax_invoice
-                            .error("Вхідна податкова накладна належить іншій організації"),
-                    );
-                }
-                if !ti.doc.is_posted() || ti.doc.deletion_mark {
-                    errors.push(H.tax_invoice.error(format!(
-                        "Вхідна податкова накладна {} не проведена: коригувати можна лише зареєстровану ПН",
-                        ti.doc.number
-                    )));
-                }
-                if crate::invoices::documents::incoming_tax_invoice::awaits(&ti.doc)? {
-                    errors.push(H.tax_invoice.error(format!(
-                        "Вхідну податкову накладну {} ще не зареєстровано в ЄРПН: розрахунок коригування реєструють лише до зареєстрованої (п. 192.1 ПКУ). Вкажіть у накладній «Дату реєстрації в ЄРПН»",
-                        ti.doc.number
-                    )));
-                }
-                // Checks the same rule as the choice condition of `taxInvoice` (see
-                // `TaxAdjustment`).
-                if ti.header.counterparty != Some(cp) {
-                    errors.push(H.tax_invoice.error(
-                        "Постачальник у РК має збігатися з постачальником у податковій накладній",
-                    ));
-                }
-                if let Some(ti_date) = ti.header.supplier_date
-                    && supplier_date < ti_date
-                {
-                    errors.push(H.supplier_date.error(format!(
-                        "Дата складання РК не може бути раніше дати податкової накладної ({})",
-                        ua_date(ti_date)
-                    )));
-                }
-                if !increase {
-                    let open = open_amount(ctx, &ti.doc, Some(&AnyDocRef(doc.doc.id)))?;
-                    let total = doc.totals.total_amount();
-                    if total > open {
-                        errors.push(FieldError::new(
-                            ROWS,
-                            format!(
-                                "Сума зменшення {} перевищує залишок податкової накладної № {} ({})",
-                                money(total),
-                                // saturate: an invoice without the supplier's number names none in the message
-                                ti.header.supplier_number.as_deref().unwrap_or(""),
-                                money(open)
-                            ),
-                        ));
-                    }
-                }
-            }
-            None => errors.push(
-                H.tax_invoice
-                    .error("Вхідну податкову накладну, що коригується, не знайдено"),
-            ),
-        }
-        // saturate: a blank number is the error of the generic checks and the number of none here
-        let number = h.supplier_number.as_deref().unwrap_or("");
-        let other = supplier_duplicate(
-            ctx,
-            INCOMING_ADJUSTMENT,
-            &doc.doc,
-            &cp.id(),
-            number,
-            supplier_date,
-        )?;
-        if let Some(e) = duplicate_error("РК", number, supplier_date, other.as_ref()) {
-            errors.push(H.supplier_number.error(e));
-        }
-        if errors.len() == own {
-            check_adjustment_against_first_event(ctx, &doc.doc, increase)?;
-        }
-        Ok(())
     }
 }
 
+/// Checks the incoming tax invoice that is adjusted.
+fn check_adjusted_invoice(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &DocDraft<IncomingTaxAdjustment>,
+    invoice: Link<Corrects, IncomingTaxInvoice>,
+    supplier: Ref<Counterparty>,
+    supplier_date: Date,
+    increase: bool,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    match draft_of_ref::<IncomingTaxInvoice>(ctx, invoice.r())? {
+        Some(ti) => {
+            if ti.doc.org != doc.doc.org {
+                errors.push(
+                    H.tax_invoice
+                        .error("Вхідна податкова накладна належить іншій організації"),
+                );
+            }
+            if !ti.doc.is_posted() || ti.doc.deletion_mark {
+                errors.push(H.tax_invoice.error(format!(
+                        "Вхідна податкова накладна {} не проведена: коригувати можна лише зареєстровану ПН",
+                        ti.doc.number
+                    )));
+            }
+            if awaits(&ti.doc)? {
+                errors.push(H.tax_invoice.error(format!(
+                        "Вхідну податкову накладну {} ще не зареєстровано в ЄРПН: розрахунок коригування реєструють лише до зареєстрованої (п. 192.1 ПКУ). Вкажіть у накладній «Дату реєстрації в ЄРПН»",
+                        ti.doc.number
+                    )));
+            }
+            // Checks the same rule as the choice condition of `taxInvoice` (see
+            // `TaxAdjustment`).
+            if ti.header.counterparty != Some(supplier) {
+                errors.push(H.tax_invoice.error(
+                    "Постачальник у РК має збігатися з постачальником у податковій накладній",
+                ));
+            }
+            if let Some(ti_date) = ti.header.supplier_date
+                && supplier_date < ti_date
+            {
+                errors.push(H.supplier_date.error(format!(
+                    "Дата складання РК не може бути раніше дати податкової накладної ({})",
+                    ua_date(ti_date)
+                )));
+            }
+            if !increase {
+                let open = open_amount(ctx, &ti.doc, Some(&AnyDocRef(doc.doc.id)))?;
+                let total = doc.totals.total_amount();
+                if total > open {
+                    errors.push(FieldError::new(
+                        ROWS,
+                        format!(
+                            "Сума зменшення {} перевищує залишок податкової накладної № {} ({})",
+                            money(total),
+                            // saturate: an invoice without the supplier's number names none in the message
+                            ti.header.supplier_number.as_deref().unwrap_or(""),
+                            money(open)
+                        ),
+                    ));
+                }
+            }
+        }
+        None => errors.push(
+            H.tax_invoice
+                .error("Вхідну податкову накладну, що коригується, не знайдено"),
+        ),
+    }
+    Ok(())
+}
+
 /// Scope label of a contract key for messages: «договором «…»» / «постачальником «…»».
-fn supplier_scope(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<String> {
+fn supplier_scope(ctx: &dyn module_sdk_ledger::BoundedReads, key: ContractKey) -> Result<String> {
     Ok(match key.contract {
         Some(c) => format!("договором «{}»", ctx.repr(&c.to_string())?),
         None => format!("постачальником «{}»", ctx.repr(&opt_str(key.counterparty))?),
@@ -222,15 +269,14 @@ fn supplier_scope(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<St
 /// right side of the first event of purchases: a decrease follows a return to the supplier or a
 /// refund of a prepayment (the first event fell), an increase follows more supplies or payments.
 fn check_adjustment_against_first_event(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     increase: bool,
 ) -> Result<()> {
     let key = contract_key(doc)?;
     let through = MomentBound::end_of_day(doc.date);
     let others = registered_incoming(ctx, &doc.org, key, through, Some(&AnyDocRef(doc.id)))?;
-    // saturate: a blank document total is zero, as the form shows it
-    let total = doc.totals.read(InvoiceTotals::F.total)?.unwrap_or_default();
+    let total = doc.totals.read_or_default(InvoiceTotals::F.total)?;
     if increase {
         let (limit, cover) = invoice_limit(ctx, doc, key, through)?;
         if others + total > limit {

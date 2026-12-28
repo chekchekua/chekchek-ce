@@ -20,8 +20,8 @@
 //! the concept); a declared witness is in the gate from that day.
 
 use super::{
-    Gate, Pending, Rule, Violation, Z2, Z4, Z6, attrs_before, attrs_mention, before_visibility,
-    close_of, ident, is_product, units,
+    Gate, Pending, Rule, Violation, attrs_before, attrs_mention, before_visibility, close_of,
+    ident, is_product, units,
 };
 use crate::lexer::Token;
 use crate::workspace::{Input, Unit};
@@ -108,7 +108,7 @@ pub const WITNESSES: &[Witness] = &[
     Witness {
         name: "DeclaredAmount",
         krate: "regforms",
-        owner: "the amount to pay of the declaration",
+        owner: "regforms::declared::DeclaredAmount::of_return (the amount to pay of the return, п. 57.1 ПКУ)",
     },
     Witness {
         name: "Class8Account",
@@ -127,15 +127,10 @@ pub const WITNESSES: &[Witness] = &[
     },
 ];
 
-const PENDING: &[Pending] = &[
-    Pending::planned(
-        "engine/crates/engine-seal/tests/seal_ui/item_vat_rate_forged.rs",
-        "planned: a forged VAT rate of an item",
-    ),
-    Pending::zone("modules/payroll/backend/", Z4),
-    Pending::zone("modules/finance/backend/", Z6),
-    Pending::zone("engine/crates/regforms/", Z2),
-];
+const PENDING: &[Pending] = &[Pending::planned(
+    "engine/crates/engine-seal/tests/seal_ui/item_vat_rate_forged.rs",
+    "planned: a forged VAT rate of an item",
+)];
 
 const SEAL_DIR: &str = "engine/crates/engine-seal/tests/seal_ui/";
 
@@ -343,20 +338,22 @@ fn test_constructors(unit: &Unit, name: &str, out: &mut Vec<Violation>) {
 /// Whether the documentation right above line `line` (1-based; the comments and the attributes of
 /// the item) holds a `compile_fail` doctest.
 fn doc_has_compile_fail(text: &str, line: u32) -> bool {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut k = (line as usize).saturating_sub(1);
-    while k > 0 {
-        k -= 1;
-        let l = lines[k].trim_start();
+    let above = text.lines().take((line as usize).saturating_sub(1));
+    let above: Vec<&str> = above.map(str::trim_start).collect();
+    let mut lines = above.into_iter().rev();
+    while let Some(l) = lines.next() {
         if l.starts_with("///") {
             if l.contains("compile_fail") {
                 return true;
             }
-        } else if !(l.starts_with("#[")
-            || l.starts_with("#![")
-            || l.ends_with(")]")
-            || l.ends_with(','))
-        {
+        } else if l.starts_with("#[") {
+            // an attribute of one line
+        } else if l.ends_with(")]") {
+            // The last line of an attribute of several lines: up to its first one.
+            if !lines.any(|l| l.starts_with("#[")) {
+                return false;
+            }
+        } else {
             return false;
         }
     }
@@ -446,6 +443,35 @@ mod tests {
         );
     }
 
+    /// The last argument of an attribute over several lines ends without a comma.
+    #[test]
+    fn the_doctest_is_found_above_an_attribute_over_several_lines() {
+        let sealed = "/// The headcount.\n///\n/// ```compile_fail,E0451\n\
+                      /// let _ = mod_payroll::Headcount { n: 1 };\n/// ```\n\
+                      #[derive(Debug)]\n#[schemars(\n    rename = \"Headcount\",\n    \
+                      description = \"The headcount\"\n)]\npub struct Headcount {\n    n: i64,\n}\n";
+        assert!(doc_has_compile_fail(sealed, 11));
+        assert!(!doc_has_compile_fail(
+            &sealed.replace("compile_fail", "text"),
+            11
+        ));
+    }
+
+    #[test]
+    fn the_doctest_is_found_above_an_attribute_of_several_lines() {
+        let declared = |doc: &str| {
+            format!(
+                "struct Other;\n{doc}#[derive(Debug)]\n#[schemars(\n    rename = \"W\",\n    \
+                 description = \"text\"\n)]\npub struct W {{}}\n"
+            )
+        };
+        let proven = declared("/// ```compile_fail\n/// ```\n");
+        let line = |text: &str| text.lines().count() as u32;
+        assert!(doc_has_compile_fail(&proven, line(&proven)));
+        let bare = declared("/// A witness.\n");
+        assert!(!doc_has_compile_fail(&bare, line(&bare)));
+    }
+
     #[test]
     fn a_witness_not_declared_is_planned_at_the_place_of_its_concept() {
         let planned: Vec<String> = run(&Input::default())
@@ -456,8 +482,9 @@ mod tests {
         assert_eq!(planned.len(), WITNESSES.len());
         let out = super::super::evaluate(RULE.gate, run(&Input::default()));
         // Permit, PriorYearFigure, YearCategory, StoreReceiptDoc, the typed accounts,
-        // CostObjectKey, PaidVat and Remainder are not planned: they are declared with their cases, so with no sources
-        // they fail, while the planned ones are reported
+        // CostObjectKey, PaidVat, Remainder, both witnesses of regforms, InterestPeriods of the
+        // finance module and Headcount of the payroll module are not planned: they are declared with
+        // their cases, so with no sources they fail, while the planned ones are reported
         assert_eq!(
             out.failed
                 .iter()
@@ -473,7 +500,11 @@ mod tests {
                 "engine/crates/engine-seal/tests/seal_ui/remainder_forged.rs",
                 "engine/crates/engine-seal/tests/seal_ui/stock_account_forged.rs",
                 "engine/crates/engine-seal/tests/seal_ui/store_receipt_doc_forged.rs",
-                "engine/crates/engine-seal/tests/seal_ui/year_category_forged.rs"
+                "engine/crates/engine-seal/tests/seal_ui/year_category_forged.rs",
+                "engine/crates/regforms/",
+                "engine/crates/regforms/",
+                "modules/finance/backend/",
+                "modules/payroll/backend/",
             ]
         );
         assert!(out.stale.is_empty());

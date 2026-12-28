@@ -5,9 +5,9 @@
 //! principal is entered by hand.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use kernel::{CurAmount, Currency, Exact, Percent};
+use module_sdk_ledger::kernel::{CurAmount, Currency, Exact, Percent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 use super::{ScheduleMode, ScheduleRow, ScheduleTables};
 use crate::domain::annuity::annuity_payment;
@@ -15,6 +15,7 @@ use crate::domain::interest::{BaseDays, InterestMethod, days};
 use crate::domain::schedule::{self, Plan, PrincipalRule, ScheduleMethod, equal_part};
 use crate::model::at::At;
 use crate::model::contract::FinContract;
+use crate::model::draft::before;
 use crate::model::fin_kind::FinKind;
 use crate::queries::balances::{accrued, debt};
 use crate::queries::timeline::Timeline;
@@ -22,12 +23,7 @@ use crate::registers::DebtPart;
 
 /// The state a schedule is computed from: before the document on the timeline.
 pub fn preview_at(doc: &Document) -> At {
-    let bound = if doc.seq == 0 {
-        MomentBound::end_of_day(doc.date)
-    } else {
-        MomentBound::Before(doc.moment())
-    };
-    At::new(bound, Some(doc.id))
+    At::new(before(doc), Some(doc.id))
 }
 
 /// How the rows of a schedule are computed on its date.
@@ -44,10 +40,13 @@ pub(super) struct Basis {
     next_total: Option<Amount>,
     /// First version of the contract (by the terms).
     pub(super) first: bool,
+    /// The first schedule of a finance lease taken over: from its liability on the date and the
+    /// payments still due.
+    pub(super) taken_over: bool,
 }
 
 pub(super) fn basis(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     c: &FinContract,
     doc: &Document,
 ) -> Result<Basis> {
@@ -56,7 +55,12 @@ pub(super) fn basis(
     let has_version = tl.versions.iter().any(|v| v.doc.is_some());
     // saturate: a contract without its start date starts on the date of the schedule
     let start = c.terms.interest_start().unwrap_or(doc.date);
-    if !has_version {
+    let paid = if has_version {
+        None
+    } else {
+        paid_before(ctx, c, doc.date, at)?
+    };
+    if !has_version && paid.is_none() {
         let mut balance = c.terms.schedule_principal();
         if c.kind == FinKind::LeaseInFinance {
             let recognized = debt(ctx, c, DebtPart::Principal, at)?.owed().amount();
@@ -77,18 +81,21 @@ pub(super) fn basis(
             next_part: None,
             next_total: None,
             first: true,
+            taken_over: false,
         });
     }
     let p = debt(ctx, c, DebtPart::Principal, at)?.owed();
     let o = debt(ctx, c, DebtPart::Overdue, at)?.owed();
     let balance = p.checked_add(o)?.amount();
     let date = doc.date;
-    let (period_start, prefix_raw, prefix_accrued) = match tl.period_of(date) {
-        Some(per) if per.start < date && c.terms.interest_method == InterestMethod::Daily => {
+    let (period_start, prefix_raw, prefix_accrued) = match (tl.period_of(date), paid) {
+        (Some(per), _) if per.start < date && c.terms.interest_method == InterestMethod::Daily => {
             let raw = tl.raw_interest(&c.terms, per.start, date);
             let acc = accrued(ctx, c, per.start, at)?.owed().amount();
             (per.start, raw, acc)
         }
+        // The interest of a lease is that of whole periods, from the previous payment date.
+        (_, Some(paid)) => (paid, Exact::ZERO, Amount::ZERO),
         _ => (date, Exact::ZERO, Amount::ZERO),
     };
     let after: Vec<&schedule::Row> = tl.rows.iter().filter(|r| r.date > date).collect();
@@ -105,7 +112,26 @@ pub(super) fn basis(
             .map(|r| r.principal),
         next_total: after.first().map(|r| r.total),
         first: false,
+        taken_over: paid.is_some(),
     })
+}
+
+/// The last payment date before `date` of a finance lease that its first schedule continues: a
+/// payment date of the terms has passed and the liability of the date is recorded.
+fn paid_before(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    c: &FinContract,
+    date: NaiveDate,
+    at: At,
+) -> Result<Option<NaiveDate>> {
+    if c.kind != FinKind::LeaseInFinance {
+        return Ok(None);
+    }
+    let liability = debt(ctx, c, DebtPart::Principal, at)?.owed().amount();
+    if !liability.is_positive() {
+        return Ok(None);
+    }
+    Ok(c.terms.payment_dates().into_iter().rfind(|d| *d < date))
 }
 
 /// Rows computed by the method and mode (`None`: a custom schedule has to be entered).
@@ -121,9 +147,7 @@ pub(super) fn generate(
     if b.first {
         let mut plan = c.terms.plan(b.balance)?;
         if c.kind == FinKind::LeaseInFinance {
-            // saturate: a blank payment of a finance lease is zero; the check of the contract
-            // rejects it
-            plan.rule = PrincipalRule::Lease(c.terms.payment_amount.unwrap_or(Amount::ZERO));
+            plan.rule = PrincipalRule::Lease(c.terms.lease_payment());
         } else if let Some(m) = method
             && Some(m) != c.terms.method
         {
@@ -132,6 +156,10 @@ pub(super) fn generate(
             plan = t.plan(b.balance)?;
         }
         return Some(schedule::build(&plan));
+    }
+    if b.taken_over {
+        let rule = PrincipalRule::Lease(c.terms.lease_payment());
+        return Some(continued(c, b, rule, false));
     }
     let method = method.or(c.terms.method)?;
     if b.remaining.is_empty() || !b.balance.is_positive() {
@@ -160,6 +188,11 @@ pub(super) fn generate(
         ScheduleMethod::Bullet => (PrincipalRule::Bullet, false),
         ScheduleMethod::Custom => return None,
     };
+    Some(continued(c, b, rule, stop))
+}
+
+/// The rows of the remaining payment dates from the balance of the date.
+fn continued(c: &FinContract, b: &Basis, rule: PrincipalRule, stop: bool) -> Vec<schedule::Row> {
     let mut plan = Plan::new(b.plan_start, b.balance, b.remaining.clone(), rule);
     plan.period_start = b.period_start;
     plan.rate = c.terms.rate;
@@ -168,7 +201,7 @@ pub(super) fn generate(
     plan.prefix_raw = b.prefix_raw;
     plan.prefix_accrued = b.prefix_accrued;
     plan.stop_when_repaid = stop;
-    Some(schedule::build(&plan))
+    schedule::build(&plan)
 }
 
 /// Interest, totals and balances of rows whose principal is given.

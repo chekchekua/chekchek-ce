@@ -5,17 +5,18 @@
 
 use std::collections::BTreeSet;
 
-use engine::explain::Explain;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
-use kernel::trace::{Calc, Reason, Source, Trace, Val};
-use kernel::{KernelError, Percent};
+use module_sdk_ledger::explain::Explain;
+use module_sdk_ledger::kernel::trace::Value;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Trace, Val};
+use module_sdk_ledger::kernel::{KernelError, Percent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
 
 use crate::hr::Employee;
 use crate::payroll::calc::{Env, T_ACCRUALS};
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::taxes::{non_negative_t, reasons, zero_t};
-use crate::payroll::model::rates::Rates;
+use crate::payroll::model::rates::{EsvTariff, Rates};
 use crate::payroll::registers::payroll_accruals::{AccrualFact, employee_action_facts};
 use crate::payroll::registers::payroll_taxes::employee_esv_facts;
 
@@ -30,7 +31,7 @@ pub struct EsvLine {
     pub total_base: Amount,
     /// Increment of the effective base made by this document.
     pub base_delta: Amount,
-    /// The line's ЄСВ rate (22 %, 8,41 %).
+    /// The line's ЄСВ rate ([`EsvTariff`]).
     pub rate: Percent,
     pub esv: Amount,
     /// The minimum base was applied.
@@ -92,7 +93,7 @@ impl<'e> EsvFixed<'e> {
 /// documents (the separate accrual documents in `charged_here` are charged by this one).
 pub(crate) fn esv_prev(
     env: &Env<'_>,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
     action: Period,
     bound: MomentBound,
     exclude: Option<AnyDocRef>,
@@ -206,11 +207,13 @@ impl EsvPart<'_> {
 
     /// The ESV rate of the record.
     fn rate_t(&self, c: &mut Calc, rates: &Rates) -> Val {
-        let rate = rates.esv_rate_t(c, "rate", self.disabled);
-        if self.disabled {
-            c.because(rate, reasons::ESV_DISABLED_RATE)
-        } else {
-            rate
+        let tariff = rates.esv_tariff(self.emp, self.disabled);
+        let rate = rates.esv_rate_t(c, "rate", tariff);
+        match tariff {
+            EsvTariff::General => rate,
+            EsvTariff::Disabled => c.because(rate, reasons::ESV_DISABLED_RATE),
+            EsvTariff::Society => c.because(rate, reasons::ESV_SOCIETY_RATE),
+            EsvTariff::Ngo => c.because(rate, reasons::ESV_NGO_RATE),
         }
     }
 }
@@ -371,7 +374,7 @@ pub(crate) fn esv_person_month(
             base: x.base,
             total_base: eff,
             base_delta: eff - x.prev.eff,
-            rate: rates.esv_percent_for(x.disabled),
+            rate: rates.esv_percent_for(x.emp, x.disabled),
             esv: vals.esv.amount(),
             min_applied: accrued.is_positive() && min_add.is_positive(),
             max_applied: eff < accrued,
@@ -448,59 +451,13 @@ pub(crate) fn diia_esv_person_month(
     let main_pref = pref[main].is_positive();
     // Computes the main record's charge in one calculation (its trace).
     let mut c = ex.calc();
-    let min_wage = rates.min_wage_t(&mut c, "minWage");
-    let rate_src = if min_rate == rates.esv_rate {
-        rates.src.esv_rate.clone()
-    } else {
-        rates.src.esv_rate_disabled.clone()
-    };
-    let min_rate_v = c.rate("minRate", min_rate.fraction(), || rate_src);
-    let minimum = c.mul(&min_wage, &min_rate_v);
-    let minimum = c.money(&minimum);
-    let minimum = c.because(minimum, || {
-        Reason::new(reasons::ESV_DIIA_MIN_CONTRIBUTION)
-            .param("minWage", &min_wage)
-            .param("preferential", kernel::trace::Value::money(pref_total))
-    });
+    let (min_wage, minimum) = min_contribution_t(&mut c, rates, min_rate, pref_total);
     // The person's other ESV-able income for the month: `Σ (accrued − preferential)⁺`.
-    let mut terms: Vec<Val> = Vec::new();
-    for (i, x) in parts.iter().enumerate() {
-        let a = x.accrued_t(&mut c, action);
-        let emp = x.emp.id;
-        let p = c.amount("preferential", pref[i], || {
-            Source::rows(T_ACCRUALS, x.own_rows)
-                .filter("employee", emp)
-                .filter("esvPeriod", action)
-        });
-        let d = c.sub_nonzero(&a, &p);
-        terms.push(non_negative_t(&mut c, &d));
-    }
-    let fixed_other = (fixed.sums.base - fixed.sums.pref_base).max_of(Amount::ZERO);
-    if !fixed_other.is_zero() {
-        terms.push(other_records_t(
-            &mut c,
-            "otherRecordsAccrued",
-            fixed_other,
-            parts[0].emp,
-            action,
-        ));
-    }
-    let other = if terms.len() == 1 {
-        terms.remove(0)
-    } else {
-        c.sum(&terms)
-    };
-    let max_base = rates.max_base_t(&mut c);
-    let cap = c.sub(&max_base, &min_wage);
-    let cap = if cross_eff.is_zero() {
-        cap
-    } else {
-        let cross = other_records_t(&mut c, "otherPoolBase", cross_eff, parts[0].emp, action);
-        c.sub(&cap, &cross)
-    };
-    let cap = non_negative_t(&mut c, &cap);
+    let other = other_income_t(&mut c, parts, &pref, fixed, action);
+    let cap = other_cap_t(&mut c, rates, &min_wage, cross_eff, parts[0].emp, action);
     let other_base = c.min(&other, &cap);
-    let rate = rates.esv_rate_t(&mut c, "rate", disabled);
+    let tariff = rates.esv_tariff(parts[main].emp, disabled);
+    let rate = rates.esv_rate_t(&mut c, "rate", tariff);
     let on_other = c.mul(&other_base, &rate);
     let on_other = c.money(&on_other);
     let due = c.add(&minimum, &on_other);
@@ -542,7 +499,7 @@ pub(crate) fn diia_esv_person_month(
                     rate: if i == main && main_pref {
                         min_rate
                     } else {
-                        rates.esv_percent_for(x.disabled)
+                        rates.esv_percent_for(x.emp, x.disabled)
                     },
                     esv,
                     min_applied: false,
@@ -559,4 +516,85 @@ pub(crate) fn diia_esv_person_month(
             })
             .collect(),
     )
+}
+
+/// The minimum wage and the minimum contribution.
+fn min_contribution_t(
+    c: &mut Calc,
+    rates: &Rates,
+    min_rate: Percent,
+    pref_total: Amount,
+) -> (Val, Val) {
+    let min_wage = rates.min_wage_t(c, "minWage");
+    let rate_src = if min_rate == rates.esv_rate {
+        rates.src.esv_rate.clone()
+    } else {
+        rates.src.esv_rate_disabled.clone()
+    };
+    let min_rate_v = c.rate("minRate", min_rate.fraction(), || rate_src);
+    let minimum = c.mul(&min_wage, &min_rate_v);
+    let minimum = c.money(&minimum);
+    let minimum = c.because(minimum, || {
+        Reason::new(reasons::ESV_DIIA_MIN_CONTRIBUTION)
+            .param("minWage", &min_wage)
+            .param("preferential", Value::money(pref_total))
+    });
+    (min_wage, minimum)
+}
+
+/// The person's other ESV-able income for the month: `Σ (accrued − preferential)⁺`.
+fn other_income_t(
+    c: &mut Calc,
+    parts: &[EsvPart<'_>],
+    pref: &[Amount],
+    fixed: &EsvFixed<'_>,
+    action: Period,
+) -> Val {
+    let mut terms: Vec<Val> = Vec::new();
+    for (i, x) in parts.iter().enumerate() {
+        let a = x.accrued_t(c, action);
+        let emp = x.emp.id;
+        let p = c.amount("preferential", pref[i], || {
+            Source::rows(T_ACCRUALS, x.own_rows)
+                .filter("employee", emp)
+                .filter("esvPeriod", action)
+        });
+        let d = c.sub_nonzero(&a, &p);
+        terms.push(non_negative_t(c, &d));
+    }
+    let fixed_other = (fixed.sums.base - fixed.sums.pref_base).max_of(Amount::ZERO);
+    if !fixed_other.is_zero() {
+        terms.push(other_records_t(
+            c,
+            "otherRecordsAccrued",
+            fixed_other,
+            parts[0].emp,
+            action,
+        ));
+    }
+    if terms.len() == 1 {
+        terms.remove(0)
+    } else {
+        c.sum(&terms)
+    }
+}
+
+/// What the maximum base leaves for the other income: less the minimum wage and the other pool's base.
+fn other_cap_t(
+    c: &mut Calc,
+    rates: &Rates,
+    min_wage: &Val,
+    cross_eff: Amount,
+    emp: &Employee,
+    action: Period,
+) -> Val {
+    let max_base = rates.max_base_t(c);
+    let cap = c.sub(&max_base, min_wage);
+    let cap = if cross_eff.is_zero() {
+        cap
+    } else {
+        let cross = other_records_t(c, "otherPoolBase", cross_eff, emp, action);
+        c.sub(&cap, &cross)
+    };
+    non_negative_t(c, &cap)
 }

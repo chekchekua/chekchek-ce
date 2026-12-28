@@ -2,8 +2,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../dashboard_slots.dart';
 import '../../../core/ui/ds/ds.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../dashboard_data.dart';
 
 // --- unbalanced opening balances ------------------------------------------------

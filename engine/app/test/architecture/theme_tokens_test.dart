@@ -169,11 +169,14 @@ void main() {
       ]) {
         expect(messages(raw, home), isEmpty, reason: home);
       }
-      expect(messages(raw, 'lib/features/reports/report_table.dart'), [
-        contains('BorderRadius.circular(4)'),
-        contains('elevation: 8'),
-        contains('FontWeight.w600'),
-      ]);
+      expect(
+        messages(raw, 'lib/core/ui/report/report_table/report_table.dart'),
+        [
+          contains('BorderRadius.circular(4)'),
+          contains('elevation: 8'),
+          contains('FontWeight.w600'),
+        ],
+      );
     });
 
     test(

@@ -8,12 +8,12 @@
 //! in `print/`.
 
 use chrono::Datelike;
-use engine::analytics::CostAddress;
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow,
 };
 
@@ -35,17 +35,17 @@ use crate::model::norms;
 use crate::model::norms::Rated;
 use crate::model::taxes::{LocalTax, TaxExpense};
 use crate::rules::notices::LocaltaxNotice;
-use kernel::{Exact, Rounding};
+use module_sdk_ledger::kernel::{Exact, Rounding};
 
 pub mod print {
     pub mod eco_tax_calc_form;
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Розрахунок екологічного податку».
     pub EcoTaxCalc = "localtax.eco_tax_calc"
 );
-engine::typed_document!(EcoTaxCalc => header = EcoTaxHeader, tables = EcoTaxTables, totals = EcoTaxTotals);
+module_sdk_ledger::typed_document!(EcoTaxCalc => header = EcoTaxHeader, tables = EcoTaxTables, totals = EcoTaxTotals);
 
 pub const ECO_DOC: &str = EcoTaxCalc::CODE;
 
@@ -58,7 +58,7 @@ pub struct EcoTaxHeader {
     /// the item of the tax), the division and the types of the organization.
     #[field(
         label = "Рахунок витрат",
-        default_value(engine::meta::address_default(accounts::DEFAULT_EXPENSE.code())),
+        default_value(module_sdk_ledger::meta::address_default(accounts::DEFAULT_EXPENSE.code())),
         meta = |f| crate::model::catalogs::common::expense_address(f, "Порожньо — стаття екологічного податку")
     )]
     pub expense: Option<CostAddress>,
@@ -176,143 +176,190 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 }
 
 /// The invariants of «Розрахунок екологічного податку» on its structure
-/// (`engine::typed::DocInvariants`): the date of the quarter, the volume and the rate of every
-/// pollutant on the date. The pipeline runs them on posting together with the generic checks and
-/// reports every error at once (1001).
+/// (`module_sdk_ledger::typed::DocInvariants`): the date of the quarter, the volume and the rate of
+/// every pollutant on the date. The pipeline runs them on posting together with the generic checks
+/// and reports every error at once (1001).
 impl DocInvariants for EcoTaxCalc {
     type Reading = DocDraft<EcoTaxCalc>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
-        let f = EmissionLine::F;
-        let table = EcoTaxTables::F.emissions.name();
         let date = doc.doc.date;
         check_quarter_date(&doc.doc, errors);
-        // The texts name the table «Викиди», not by its label («Викиди за квартал»): the paths of
-        // the rows are written here, not by `TableId::row_error`.
-        for (i, row) in doc.tables.emissions.iter().enumerate() {
-            if !row.volume.is_some_and(|v| v.is_positive()) {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", f.volume.name()),
-                    format!("Викиди, рядок {}: обсяг має бути більшим за нуль", i + 1),
-                ));
-            }
-            if let Some(p) = row.pollutant
-                && let Some(item) = ctx.catalog_item_opt(&p.id())?
-            {
-                let path = format!("{table}[{i}].{}", f.pollutant.name());
-                if medium_of(&item)? == Medium::Water {
-                    errors.push(FieldError::new(
-                        path,
-                        format!(
-                            "Викиди, рядок {}: речовина «{}» — речовина скидів у водні об'єкти: внесіть її в таблицю «Скиди»",
-                            i + 1,
-                            item.name
-                        ),
-                    ));
-                } else if let Rated::Missing(reason) = pollutant_rate(ctx, &item, date)? {
-                    errors.push(FieldError::new(
-                        path,
-                        format!("Викиди, рядок {}: {reason}", i + 1),
-                    ));
-                }
-            }
-        }
-        let d = DischargeLine::F;
-        let table = EcoTaxTables::F.discharges.name();
-        for (i, row) in doc.tables.discharges.iter().enumerate() {
-            if !row.volume.is_some_and(|v| v.is_positive()) {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", d.volume.name()),
-                    format!("Скиди, рядок {}: обсяг має бути більшим за нуль", i + 1),
-                ));
-            }
-            if let Some(p) = row.pollutant
-                && let Some(item) = ctx.catalog_item_opt(&p.id())?
-            {
-                let path = format!("{table}[{i}].{}", d.pollutant.name());
-                if medium_of(&item)? != Medium::Water || is_co2(&item)? {
-                    errors.push(FieldError::new(
-                        path,
-                        format!(
-                            "Скиди, рядок {}: речовина «{}» — речовина викидів в атмосферне повітря: для скидів у картці речовини оберіть «Скиди у водні об'єкти»",
-                            i + 1,
-                            item.name
-                        ),
-                    ));
-                } else if let Rated::Missing(reason) = pollutant_rate(ctx, &item, date)? {
-                    errors.push(FieldError::new(
-                        path,
-                        format!("Скиди, рядок {}: {reason}", i + 1),
-                    ));
-                }
-            }
-        }
-        let w = WasteLine::F;
-        let table = EcoTaxTables::F.waste_placement.name();
-        for (i, row) in doc.tables.waste_placement.iter().enumerate() {
-            if !row
-                .quantity
-                .is_some_and(|q| q.decimal().is_sign_positive() && !q.is_zero())
-            {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", w.quantity.name()),
-                    format!(
-                        "Відходи, рядок {}: кількість має бути більшою за нуль",
-                        i + 1
-                    ),
-                ));
-            }
-            if let Some(k) = row.waste_kind
-                && let Some(item) = ctx.catalog_item_opt(&k.id())?
-                && let Rated::Missing(reason) = waste_rate(ctx, &item, date)?
-            {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", w.waste_kind.name()),
-                    format!("Відходи, рядок {}: {reason}", i + 1),
-                ));
-            }
-        }
-        let r = RadiationLine::F;
-        let table = EcoTaxTables::F.radiation_sources.name();
-        let quarter = Period::of(date).quarter_start().first_day();
-        for (i, row) in doc.tables.radiation_sources.iter().enumerate() {
-            if !row.cost_without_vat.is_some_and(|c| c.is_positive()) {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", r.cost_without_vat.name()),
-                    format!(
-                        "Джерела випромінювання, рядок {}: вартість без ПДВ має бути більшою за нуль",
-                        i + 1
-                    ),
-                ));
-            }
-            // п. 249.7: the cost is determined as of the date of purchase, so the tax belongs to
-            // the quarter of purchase.
-            if let Some(on) = row.acquired_on
-                && (on < quarter || on > date)
-            {
-                errors.push(FieldError::new(
-                    format!("{table}[{i}].{}", r.acquired_on.name()),
-                    format!(
-                        "Джерела випромінювання, рядок {}: джерело придбано {} — податок за нього нараховує розрахунок кварталу придбання (п. 249.7 ПКУ)",
-                        i + 1,
-                        kernel::format_date_ua(on)
-                    ),
-                ));
-            }
-        }
+        check_emissions(ctx, &doc.tables.emissions, date, errors)?;
+        check_discharges(ctx, &doc.tables.discharges, date, errors)?;
+        check_waste(ctx, &doc.tables.waste_placement, date, errors)?;
+        check_radiation(&doc.tables.radiation_sources, date, errors);
         Ok(())
+    }
+}
+
+// The texts of the errors name the tables «Викиди», «Скиди», not by their labels («Викиди за
+// квартал»): the paths of the rows are written by the checks, not by `TableId::row_error`.
+
+/// «Викиди»: the volume of every row, and a substance of the air with a rate on the date.
+fn check_emissions(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    rows: &[EmissionLineDraft],
+    date: chrono::NaiveDate,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = EmissionLine::F;
+    let table = EcoTaxTables::F.emissions.name();
+    for (i, row) in rows.iter().enumerate() {
+        let number = i + 1;
+        if !row.volume.is_some_and(|v| v.is_positive()) {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.volume.name()),
+                format!("Викиди, рядок {number}: обсяг має бути більшим за нуль"),
+            ));
+        }
+        let Some(pollutant) = card_of(ctx, row.pollutant)? else {
+            continue;
+        };
+        let problem = if medium_of(&pollutant)? == Medium::Water {
+            format!(
+                "Викиди, рядок {number}: речовина «{}» — речовина скидів у водні об'єкти: внесіть її в таблицю «Скиди»",
+                pollutant.name
+            )
+        } else if let Rated::Missing(reason) = pollutant_rate(ctx, &pollutant, date)? {
+            format!("Викиди, рядок {number}: {reason}")
+        } else {
+            continue;
+        };
+        errors.push(FieldError::new(
+            format!("{table}[{i}].{}", f.pollutant.name()),
+            problem,
+        ));
+    }
+    Ok(())
+}
+
+/// «Скиди»: the volume of every row, and a substance of the water with a rate on the date.
+fn check_discharges(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    rows: &[DischargeLineDraft],
+    date: chrono::NaiveDate,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = DischargeLine::F;
+    let table = EcoTaxTables::F.discharges.name();
+    for (i, row) in rows.iter().enumerate() {
+        let number = i + 1;
+        if !row.volume.is_some_and(|v| v.is_positive()) {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.volume.name()),
+                format!("Скиди, рядок {number}: обсяг має бути більшим за нуль"),
+            ));
+        }
+        let Some(pollutant) = card_of(ctx, row.pollutant)? else {
+            continue;
+        };
+        let problem = if medium_of(&pollutant)? != Medium::Water || is_co2(&pollutant)? {
+            format!(
+                "Скиди, рядок {number}: речовина «{}» — речовина викидів в атмосферне повітря: для скидів у картці речовини оберіть «Скиди у водні об'єкти»",
+                pollutant.name
+            )
+        } else if let Rated::Missing(reason) = pollutant_rate(ctx, &pollutant, date)? {
+            format!("Скиди, рядок {number}: {reason}")
+        } else {
+            continue;
+        };
+        errors.push(FieldError::new(
+            format!("{table}[{i}].{}", f.pollutant.name()),
+            problem,
+        ));
+    }
+    Ok(())
+}
+
+/// «Відходи»: the quantity of every row and a rate of its kind of waste on the date.
+fn check_waste(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    rows: &[WasteLineDraft],
+    date: chrono::NaiveDate,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let f = WasteLine::F;
+    let table = EcoTaxTables::F.waste_placement.name();
+    for (i, row) in rows.iter().enumerate() {
+        let number = i + 1;
+        let positive = row
+            .quantity
+            .is_some_and(|q| q.decimal().is_sign_positive() && !q.is_zero());
+        if !positive {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.quantity.name()),
+                format!("Відходи, рядок {number}: кількість має бути більшою за нуль"),
+            ));
+        }
+        if let Some(kind) = card_of(ctx, row.waste_kind)?
+            && let Rated::Missing(reason) = waste_rate(ctx, &kind, date)?
+        {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.waste_kind.name()),
+                format!("Відходи, рядок {number}: {reason}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// «Джерела випромінювання»: the cost of every source, bought in the quarter of the calculation.
+fn check_radiation(
+    rows: &[RadiationLineDraft],
+    date: chrono::NaiveDate,
+    errors: &mut Vec<FieldError>,
+) {
+    let f = RadiationLine::F;
+    let table = EcoTaxTables::F.radiation_sources.name();
+    let quarter = Period::of(date).quarter_start().first_day();
+    for (i, row) in rows.iter().enumerate() {
+        let number = i + 1;
+        if !row.cost_without_vat.is_some_and(|c| c.is_positive()) {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.cost_without_vat.name()),
+                format!(
+                    "Джерела випромінювання, рядок {number}: вартість без ПДВ має бути більшою за нуль"
+                ),
+            ));
+        }
+        // п. 249.7: the cost is determined as of the date of purchase, so the tax belongs to the
+        // quarter of purchase.
+        if let Some(on) = row.acquired_on
+            && (on < quarter || on > date)
+        {
+            errors.push(FieldError::new(
+                format!("{table}[{i}].{}", f.acquired_on.name()),
+                format!(
+                    "Джерела випромінювання, рядок {number}: джерело придбано {} — податок за нього нараховує розрахунок кварталу придбання (п. 249.7 ПКУ)",
+                    module_sdk_ledger::kernel::format_date_ua(on)
+                ),
+            ));
+        }
+    }
+}
+
+/// The card a row refers to; `None` for a blank reference or a card that is not in the base (the
+/// generic check of references reports it).
+fn card_of<K>(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    reference: Option<Ref<K>>,
+) -> Result<Option<CatalogItem>> {
+    match reference {
+        Some(r) => ctx.catalog_item_opt(&r.id()),
+        None => Ok(None),
     }
 }
 
 /// The rate of a kind of waste on a date (п. 246.1–246.3 ПКУ), or the text of what is missing
 /// (`Rated::Missing`).
 fn waste_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
     date: chrono::NaiveDate,
 ) -> Result<Rated<Exact>> {
@@ -332,7 +379,7 @@ fn waste_rate(
             "для відходів «{}» немає рядка «{code}» у нормі «{}» на {}",
             item.name,
             WASTE_RATES.code(),
-            kernel::format_date_ua(date)
+            module_sdk_ledger::kernel::format_date_ua(date)
         )),
     })
 }
@@ -347,7 +394,7 @@ struct SourceFlags {
 }
 
 fn source_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: Option<Ref<EmissionSource>>,
 ) -> Result<SourceFlags> {
     let Some(s) = source else {
@@ -382,7 +429,10 @@ fn emissions(doc: &Document) -> Result<Vec<<EmissionLine as FieldSet>::Draft>> {
 }
 
 /// Whether the pollutant of a line is CO₂ (a pollutant that is not found is not).
-fn line_is_co2(ctx: &dyn engine::BoundedReads, pollutant: Option<Ref<Pollutant>>) -> Result<bool> {
+fn line_is_co2(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    pollutant: Option<Ref<Pollutant>>,
+) -> Result<bool> {
     Ok(match pollutant {
         Some(p) => match ctx.catalog_item_opt(&p.id())? {
             Some(i) => is_co2(&i)?,
@@ -393,7 +443,7 @@ fn line_is_co2(ctx: &dyn engine::BoundedReads, pollutant: Option<Ref<Pollutant>>
 }
 
 /// CO₂ of the organization in the year before the document, т.
-fn co2_before(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Tonnes> {
+fn co2_before(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Tonnes> {
     let mut sum = Tonnes::ZERO;
     for d in earlier_in_year::<EcoTaxCalc>(ctx, doc)? {
         for row in emissions(&d)? {
@@ -408,7 +458,7 @@ fn co2_before(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Tonnes> 
 }
 
 /// The CO₂ of the year with the threshold on the document date.
-fn co2_year(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Co2Year> {
+fn co2_year(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Co2Year> {
     // п. 240.7, 242.4 ПКУ apply from 01.01.2019: before that there is no threshold, and every tonne
     // is taxed.
     let threshold = match norms::ECO_CO2_THRESHOLD.on(ctx, doc.date)? {
@@ -416,6 +466,181 @@ fn co2_year(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Co2Year> {
         None => Tonnes::ZERO,
     };
     Ok(Co2Year::new(co2_before(ctx, doc)?, threshold))
+}
+
+/// Emissions: Мі × Нпі (п. 249.2); CO₂ is taxed above the threshold of the year (п. 242.4). Returns
+/// the sum of the rows.
+fn fill_emissions(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    doc: &mut Document,
+) -> Result<Amount> {
+    let f = EmissionLine::F;
+    let date = doc.date;
+    let mut co2 = co2_year(ctx, doc)?;
+    let mut total = Amount::ZERO;
+    let lines = emissions(doc)?;
+    let rows = doc.rows_mut(EcoTaxTables::F.emissions.name());
+    for (row, line) in rows.iter_mut().zip(lines) {
+        // saturate: a blank volume of a draft counts as zero, as in the form
+        let volume = line.volume.unwrap_or_default();
+        let Some(pollutant) = card_of(ctx, line.pollutant)? else {
+            continue;
+        };
+        let rate = pollutant_rate(ctx, &pollutant, date)?.found();
+        row.write_opt(f.rate, rate);
+        let amount = match rate {
+            None => Amount::ZERO,
+            // п. 242.4 ПКУ: the base of the year is reduced by the threshold; the quarter pays for
+            // the part above it accumulated since January
+            Some(rate) if is_co2(&pollutant)? => co2.taxed(volume, rate),
+            Some(rate) => eco::amount(volume, rate),
+        };
+        row.write(f.amount, amount);
+        total += amount;
+    }
+    Ok(total)
+}
+
+/// The figures of a row of discharges or waste: the rate, the coefficient and the amount. A row
+/// without its rate or quantity has no amount yet (a draft).
+struct Priced<R> {
+    rate: Option<R>,
+    coefficient: Exact,
+    amount: Option<Amount>,
+}
+
+/// Discharges: Мі × Нпі × Кос (п. 249.5; Кос = 1,5 for ponds and lakes, п. 245.4). Returns the sum
+/// of the rows.
+fn fill_discharges(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    doc: &mut Document,
+) -> Result<Amount> {
+    let f = DischargeLine::F;
+    let date = doc.date;
+    let lines = doc.table_draft(EcoTaxTables::F.discharges).strict()?;
+    let lake = DISCHARGE_LAKE_COEFFICIENT.get(ctx, date)?;
+    // п. 37 підрозд. 5 розд. XX ПКУ: for the liabilities of 2022–2024 the rates of п. 245.1, 245.2
+    // are taken at 30 / 60 / 90 %. The reduced rate keeps its kopecks, because the formula of
+    // п. 249.5 takes «Нпі — ставки податку в поточному році за тонну … у гривнях з копійками»
+    // (369,52 × 30 % = 110,856 → 110,86; the appendix form of наказ № 715 is unverified).
+    let share = DISCHARGE_RATE_SHARE.on(ctx, date)?;
+
+    let mut priced = Vec::new();
+    for line in lines {
+        let source = source_of(ctx, line.source)?;
+        let full_rate = match card_of(ctx, line.pollutant)? {
+            Some(pollutant) => pollutant_rate(ctx, &pollutant, date)?.found(),
+            None => None,
+        };
+        let rate = match share {
+            Some(part) => {
+                full_rate.map(|r| PerTonne::new((r.value() * part).round(Rounding::Kopeck).exact()))
+            }
+            None => full_rate,
+        };
+        let coefficient = if source.pond_or_lake { lake } else { int(1) };
+        let amount = match (rate, line.volume) {
+            (Some(rate), Some(volume)) => {
+                Some((rate.of(volume) * coefficient).round(Rounding::Kopeck))
+            }
+            (None, _) | (_, None) => None,
+        };
+        priced.push(Priced {
+            rate,
+            coefficient,
+            amount,
+        });
+    }
+
+    let mut total = Amount::ZERO;
+    let rows = doc.rows_mut(EcoTaxTables::F.discharges.name());
+    for (row, figures) in rows.iter_mut().zip(priced) {
+        row.write_opt(f.rate, figures.rate);
+        row.write(f.pond_coefficient, figures.coefficient);
+        row.write_opt(f.amount, figures.amount);
+        if let Some(amount) = figures.amount {
+            total += amount;
+        }
+    }
+    Ok(total)
+}
+
+/// Відходи: Нпі × Мі × Кт × Ко (п. 249.6). Returns the sum of the rows.
+fn fill_waste(ctx: &dyn module_sdk_ledger::InteractiveReads, doc: &mut Document) -> Result<Amount> {
+    let f = WasteLine::F;
+    let date = doc.date;
+    let lines = doc.table_draft(EcoTaxTables::F.waste_placement).strict()?;
+    let near = WASTE_NEAR_COEFFICIENT.get(ctx, date)?;
+    let far = WASTE_FAR_COEFFICIENT.get(ctx, date)?;
+    let dump = WASTE_DUMP_COEFFICIENT.get(ctx, date)?;
+
+    let mut priced = Vec::new();
+    for line in lines {
+        let site = source_of(ctx, line.site)?;
+        let rate = match card_of(ctx, line.waste_kind)? {
+            Some(kind) => waste_rate(ctx, &kind, date)?.found(),
+            None => None,
+        };
+        let place = if site.within_settlement { near } else { far };
+        let protection = if site.dump_without_full_protection {
+            dump
+        } else {
+            int(1)
+        };
+        let coefficient = place * protection;
+        let amount = match (rate, line.quantity) {
+            (Some(rate), Some(quantity)) => {
+                Some((rate * quantity * coefficient).round(Rounding::Kopeck))
+            }
+            (None, _) | (_, None) => None,
+        };
+        priced.push(Priced {
+            rate,
+            coefficient,
+            amount,
+        });
+    }
+
+    let mut total = Amount::ZERO;
+    let rows = doc.rows_mut(EcoTaxTables::F.waste_placement.name());
+    for (row, figures) in rows.iter_mut().zip(priced) {
+        row.write_opt(f.rate, figures.rate);
+        row.write(f.place_coefficient, figures.coefficient);
+        row.write_opt(f.amount, figures.amount);
+        if let Some(amount) = figures.amount {
+            total += amount;
+        }
+    }
+    Ok(total)
+}
+
+/// Sources of ionizing radiation: 10 % of the cost without VAT (п. 249.7). With a contract for
+/// returning the source to the manufacturer the organization is not a payer (пп. 240.3.1). Returns
+/// the sum of the rows.
+fn fill_radiation(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    doc: &mut Document,
+) -> Result<Amount> {
+    let f = RadiationLine::F;
+    let lines = doc
+        .table_draft(EcoTaxTables::F.radiation_sources)
+        .strict()?;
+    let share = RADIATION_SOURCE_SHARE.get(ctx, doc.date)?;
+
+    let mut total = Amount::ZERO;
+    let rows = doc.rows_mut(EcoTaxTables::F.radiation_sources.name());
+    for (row, line) in rows.iter_mut().zip(lines) {
+        let amount = match (line.return_contract, line.cost_without_vat) {
+            (Some(true), _) => Some(Amount::ZERO),
+            (_, Some(cost)) => Some(cost.percent(share, Rounding::Kopeck)),
+            (_, None) => None,
+        };
+        row.write_opt(f.amount, amount);
+        if let Some(amount) = amount {
+            total += amount;
+        }
+    }
+    Ok(total)
 }
 
 impl DocumentType for EcoTaxDoc {
@@ -433,152 +658,15 @@ impl DocumentType for EcoTaxDoc {
         .totals_of::<EcoTaxTotals>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        let date = doc.date;
-        let mut co2 = co2_year(ctx, doc)?;
-        let mut total = Amount::ZERO;
-        // Emissions: Мі × Нпі (п. 249.2); CO₂ is taxed above the threshold of the year (п. 242.4).
-        let f = EmissionLine::F;
-        let lines = emissions(doc)?;
-        let rows = doc.rows_mut(EcoTaxTables::F.emissions.name());
-        for (row, line) in rows.iter_mut().zip(lines) {
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
-            let volume = line.volume.unwrap_or_default();
-            let Some(p) = line.pollutant else {
-                continue;
-            };
-            let Some(item) = ctx.catalog_item_opt(&p.id())? else {
-                continue;
-            };
-            let rate = pollutant_rate(ctx, &item, date)?.found();
-            row.write_opt(f.rate, rate);
-            let amount = match rate {
-                None => Amount::ZERO,
-                // п. 242.4 ПКУ: the base of the year is reduced by the threshold; the quarter
-                // pays for the part above it accumulated since January
-                Some(r) if is_co2(&item)? => co2.taxed(volume, r),
-                Some(r) => eco::amount(volume, r),
-            };
-            row.write(f.amount, amount);
-            total += amount;
-        }
-        // Discharges: Мі × Нпі × Кос (п. 249.5; Кос = 1,5 for ponds and lakes, п. 245.4).
-        let d = DischargeLine::F;
-        let lines = doc.table_draft(EcoTaxTables::F.discharges).strict()?;
-        let lake = DISCHARGE_LAKE_COEFFICIENT.get(ctx, date)?;
-        let one = int(1);
-        // п. 37 підрозд. 5 розд. XX ПКУ: for the liabilities of 2022–2024 the rates of п. 245.1,
-        // 245.2 are taken at 30 / 60 / 90 %. The reduced rate keeps its kopecks, because the
-        // formula of п. 249.5 takes «Нпі — ставки податку в поточному році за тонну … у гривнях з
-        // копійками» (369,52 × 30 % = 110,856 → 110,86; the appendix form of наказ № 715 is
-        // unverified).
-        let share = DISCHARGE_RATE_SHARE.on(ctx, date)?;
-        let mut filled = Vec::new();
-        for line in lines {
-            let flags = source_of(ctx, line.source)?;
-            let rate = match line.pollutant {
-                Some(p) => match ctx.catalog_item_opt(&p.id())? {
-                    Some(item) => pollutant_rate(ctx, &item, date)?.found(),
-                    None => None,
-                },
-                None => None,
-            };
-            let rate = match share {
-                Some(part) => {
-                    rate.map(|r| PerTonne::new((r.value() * part).round(Rounding::Kopeck).exact()))
-                }
-                None => rate,
-            };
-            let k = if flags.pond_or_lake { lake } else { one };
-            // A row without its rate or volume has no amount yet (a draft).
-            let amount = match (rate, line.volume) {
-                (Some(r), Some(v)) => Some((r.of(v) * k).round(Rounding::Kopeck)),
-                (None, _) | (_, None) => None,
-            };
-            filled.push((rate, k, amount));
-        }
-        for (row, (rate, k, amount)) in doc
-            .rows_mut(EcoTaxTables::F.discharges.name())
-            .iter_mut()
-            .zip(filled)
-        {
-            row.write_opt(d.rate, rate);
-            row.write(d.pond_coefficient, k);
-            row.write_opt(d.amount, amount);
-            if let Some(a) = amount {
-                total += a;
-            }
-        }
-        // відходи: Нпі × Мі × Кт × Ко (п. 249.6)
-        let w = WasteLine::F;
-        let lines = doc.table_draft(EcoTaxTables::F.waste_placement).strict()?;
-        let (near, far, dump) = (
-            WASTE_NEAR_COEFFICIENT.get(ctx, date)?,
-            WASTE_FAR_COEFFICIENT.get(ctx, date)?,
-            WASTE_DUMP_COEFFICIENT.get(ctx, date)?,
-        );
-        let mut filled = Vec::new();
-        for line in lines {
-            let flags = source_of(ctx, line.site)?;
-            let rate = match line.waste_kind {
-                Some(k) => match ctx.catalog_item_opt(&k.id())? {
-                    Some(item) => waste_rate(ctx, &item, date)?.found(),
-                    None => None,
-                },
-                None => None,
-            };
-            let kt = if flags.within_settlement { near } else { far };
-            let ko = if flags.dump_without_full_protection {
-                dump
-            } else {
-                one
-            };
-            let k = kt * ko;
-            let amount = match (rate, line.quantity) {
-                (Some(r), Some(q)) => Some((r * q * k).round(Rounding::Kopeck)),
-                (None, _) | (_, None) => None,
-            };
-            filled.push((rate, k, amount));
-        }
-        for (row, (rate, k, amount)) in doc
-            .rows_mut(EcoTaxTables::F.waste_placement.name())
-            .iter_mut()
-            .zip(filled)
-        {
-            row.write_opt(w.rate, rate);
-            row.write(w.place_coefficient, k);
-            row.write_opt(w.amount, amount);
-            if let Some(a) = amount {
-                total += a;
-            }
-        }
-        // Sources of ionizing radiation: 10 % of the cost without VAT (п. 249.7). With a contract
-        // for returning the source to the manufacturer the organization is not a payer
-        // (пп. 240.3.1).
-        let r = RadiationLine::F;
-        let lines = doc
-            .table_draft(EcoTaxTables::F.radiation_sources)
-            .strict()?;
-        let share = RADIATION_SOURCE_SHARE.get(ctx, date)?;
-        let amounts: Vec<Option<Amount>> = lines
-            .iter()
-            .map(|line| match (line.return_contract, line.cost_without_vat) {
-                (Some(true), _) => Some(Amount::ZERO),
-                (_, Some(cost)) => Some(cost.percent(share, Rounding::Kopeck)),
-                (_, None) => None,
-            })
-            .collect();
-        for (row, amount) in doc
-            .rows_mut(EcoTaxTables::F.radiation_sources.name())
-            .iter_mut()
-            .zip(amounts)
-        {
-            row.write_opt(r.amount, amount);
-            if let Some(a) = amount {
-                total += a;
-            }
-        }
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
+        let total = fill_emissions(ctx, doc)?
+            + fill_discharges(ctx, doc)?
+            + fill_waste(ctx, doc)?
+            + fill_radiation(ctx, doc)?;
         doc.totals.write(EcoTaxTotals::F.total, total);
         Ok(())
     }

@@ -18,16 +18,16 @@
 //! person. An entrepreneur's own РНОКПП is the tax number of the card.
 
 use chrono::NaiveDate;
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::kernel::{PersonName, SignatoryName};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::kernel::{PersonName, SignatoryName};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::model::policy::{InvoiceComposer, VatPolicy};
 
 /// A text field of the organization card.
-type OrgText = engine::typed::FieldId<String, OrganizationData>;
+type OrgText = module_sdk_ledger::typed::FieldId<String, OrganizationData>;
 
 /// Role of the person who drew up the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,13 +90,7 @@ fn entrepreneur_full_name(item: &CatalogItem) -> Result<String> {
             .unwrap_or(s);
         s.replace(['«', '»', '"'], "").trim().to_string()
     };
-    let full = clean(
-        &item
-            .data
-            .read(OrganizationData::F.full_name)?
-            // saturate: a card without the full name: the short name of the card right below
-            .unwrap_or_default(),
-    );
+    let full = clean(&item.data.read_or_default(OrganizationData::F.full_name)?);
     Ok(if full.is_empty() {
         clean(&item.name)
     } else {
@@ -106,7 +100,12 @@ fn entrepreneur_full_name(item: &CatalogItem) -> Result<String> {
 
 /// The person who draws up the tax invoices and adjustments of `org` dated `date`.
 pub fn resolve(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Composer> {
-    let item = ctx.catalog_item_of(Organization::CODE, org)?;
+    resolve_by_card(ctx, &ctx.catalog_item_of(Organization::CODE, org)?, date)
+}
+
+/// [`resolve`] by the card `item` of the organization.
+pub fn resolve_by_card(ctx: &ReadCtx<'_>, item: &CatalogItem, date: NaiveDate) -> Result<Composer> {
+    let org = &item.id;
     let fop = item.data.read(OrganizationData::F.kind)? == Some(OrgKind::Fop);
     let role = if fop {
         Role::Entrepreneur
@@ -119,7 +118,7 @@ pub fn resolve(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Composer>
     let (name_field, full_field, rnokpp_field) = role.fields();
     let mut full = item.data.text_at(full_field)?.trim().to_string();
     if full.is_empty() && role == Role::Entrepreneur {
-        full = entrepreneur_full_name(&item)?;
+        full = entrepreneur_full_name(item)?;
     }
     let explicit = item.data.text_at(name_field)?.trim().to_string();
     let name = SignatoryName::of(if explicit.is_empty() {
@@ -131,10 +130,7 @@ pub fn resolve(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Composer>
     if rnokpp.is_empty() && role == Role::Entrepreneur {
         let code = item
             .data
-            .read(OrganizationData::F.edrpou)?
-            // saturate: an entrepreneur without the code in the card gets an empty one; the print
-            // form and the XML leave it to be filled in
-            .unwrap_or_default()
+            .read_or_default(OrganizationData::F.edrpou)?
             .trim()
             .to_string();
         if code.len() == 10 && code.bytes().all(|b| b.is_ascii_digit()) {
@@ -154,18 +150,20 @@ pub fn resolve(ctx: &ReadCtx<'_>, org: &Id, date: NaiveDate) -> Result<Composer>
 
 /// The РНОКПП of a person of the organization from the employee card with the same name (the full
 /// name or the surname with initials); empty if there is no such card. The card is the core's base
-/// card `employee` (`engine::people`).
+/// card `employee` (`module_sdk_ledger::people`).
 pub fn employee_rnokpp(ctx: &ReadCtx<'_>, org: &Id, name: &str) -> Result<String> {
     if name.trim().is_empty() {
         return Ok(String::new());
     }
-    for emp in engine::people::employees(ctx, Some(org))? {
+    for emp in module_sdk_ledger::people::employees(ctx, Some(org))? {
         if PersonName::same_person(&emp.name, name) {
-            let code =
-                engine::typed::TypedRow::read(&emp.data, engine::people::EmployeeData::F.rnokpp)?
-                    // saturate: for an employee card without РНОКПП, the next card of the same name
-                    // is tried; otherwise the result is empty (the doc above)
-                    .unwrap_or_default();
+            let code = module_sdk_ledger::typed::TypedRow::read(
+                &emp.data,
+                module_sdk_ledger::people::EmployeeData::F.rnokpp,
+            )?
+            // saturate: for an employee card without РНОКПП, the next card of the same name
+            // is tried; otherwise the result is empty (the doc above)
+            .unwrap_or_default();
             if !code.trim().is_empty() {
                 return Ok(code.trim().to_string());
             }

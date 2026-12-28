@@ -5,7 +5,7 @@
 //! «Налаштування обліку» (`setup`) does. So whoever sets up the accounting transfers the data (the
 //! chief accountant, the administrator).
 
-use engine::access::{Grant, Part, Perm, ProcAction, bricks};
+use module_sdk_ledger::access::{Grant, Part, Perm, ProcAction, bricks};
 
 /// The code of the processor «Перенесення з BAS / 1С» (the menu, `sections.rs`; the methods name
 /// it in their `ACCESS`).

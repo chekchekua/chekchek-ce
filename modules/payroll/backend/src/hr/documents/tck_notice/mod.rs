@@ -17,13 +17,16 @@ pub mod print {
 
 pub use model::{TckEvent, TckMethod, TckNoticeHeader, TckNoticeRow, TckNoticeTables, TckTerm};
 
-use crate::hr::rules::notices::HrDocNotice as N;
-use chrono::{Datelike, Months, NaiveDate};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, InfoRecordValue, Ref, TypedRow};
-use kernel::OnDate;
+use crate::domain::text::OrBlank;
+use chrono::NaiveDate;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Period;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, InfoRecordValue, Ref, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::common::{PersonFields, TermsFields};
@@ -37,10 +40,12 @@ use crate::hr::model::catalogs::person::{
 };
 use crate::hr::model::norms;
 use crate::hr::queries::employment::{Timeline, doc_types};
+use crate::hr::queries::military::military_data_missing;
 use crate::hr::registers::hr_tck_notices::{
     CHANGE_NOTICE_REGISTER, NOTICE_REGISTER, TckChangeNoticeRecord, TckNoticeRecord,
 };
 use crate::hr::registers::{DocId, info_write};
+use crate::hr::rules::notices::HrDocNotice as N;
 
 pub const TCK_NOTICE: &str = "hr.tck_notice";
 pub const T_ROWS: &str = TckNoticeTables::F.rows.name();
@@ -129,7 +134,7 @@ impl NoticeSource {
     }
 
     /// The source of a stored record of `hr.tck_notices` or `hr.tck_change_notices`.
-    fn of_record(r: &engine::info::InfoRecord) -> Result<Self> {
+    fn of_record(r: &module_sdk_ledger::info::InfoRecord) -> Result<Self> {
         if r.register == NOTICE_REGISTER {
             return Ok(NoticeSource::Order(
                 TckNoticeRecord::from_record(r)?.order.0,
@@ -154,7 +159,10 @@ impl NoticeSource {
 /// the term, so the reminder takes the cautious reading. `None` if абз. 14 п. 34 is not in force on
 /// the date (it applies from 05.01.2023; `hr.tck_monthly_notice_day_before` is «не діє» before
 /// that), so there is no deadline to remind of.
-fn monthly_deadline(ctx: &dyn engine::BoundedReads, on: NaiveDate) -> Result<Option<NaiveDate>> {
+fn monthly_deadline(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    on: NaiveDate,
+) -> Result<Option<NaiveDate>> {
     // «до 5 числа» (hr.tck_monthly_notice_day_before): the last day is the day before
     let before = norms::keys::TCK_MONTHLY_NOTICE_DAY_BEFORE.on(ctx, on)?;
     Ok(deadline_by_term(TckTerm::Monthly, on, 0, before))
@@ -170,14 +178,11 @@ fn deadline_by_term(
     day_before: Option<u32>,
 ) -> Option<NaiveDate> {
     match term {
-        TckTerm::Days => Some(kernel::dates::add_days(on, days)),
+        TckTerm::Days => Some(dates::add_days(on, days)),
         TckTerm::Monthly => {
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            let next = on.with_day(1).unwrap_or(on) + Months::new(1);
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            day_before.map(|b| next.with_day(b.saturating_sub(1)).unwrap_or(next))
+            let next = Period::of(on).next().first_day();
+            // The day before the `b`-th of the next month.
+            day_before.map(|b| dates::add_days(next, i64::from(b) - 2))
         }
     }
 }
@@ -185,7 +190,7 @@ fn deadline_by_term(
 /// The last day of the notice about `event` of the date `on` (п. 34 Порядку № 1487, by
 /// [`TckEvent::term`]).
 pub fn event_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     event: TckEvent,
     on: NaiveDate,
 ) -> Result<Option<NaiveDate>> {
@@ -209,12 +214,15 @@ fn monthly_rule(deadline: NaiveDate) -> String {
 /// The deadline for the notice about an order. For a hire or dismissal it is 7 days from the order
 /// (`hr.tck_notice_days`, абз. 5 п. 34 Порядку № 1487); for a change of position it is «щомісяця до
 /// 5 числа» of the next month (абз. 14 п. 34, [`monthly_deadline`]).
-pub fn notice_deadline(ctx: &dyn engine::BoundedReads, d: &Document) -> Result<Option<NaiveDate>> {
+pub fn notice_deadline(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    d: &Document,
+) -> Result<Option<NaiveDate>> {
     event_deadline(ctx, event_of(d), d.date)
 }
 
 /// The legal basis of the deadline, for messages.
-fn deadline_rule(ctx: &dyn engine::BoundedReads, d: &Document) -> Result<String> {
+fn deadline_rule(ctx: &dyn module_sdk_ledger::BoundedReads, d: &Document) -> Result<String> {
     Ok(if event_of(d).term() == TckTerm::Monthly {
         monthly_rule(notice_deadline(ctx, d)?.ok_or_else(|| {
             Error::internal(
@@ -224,7 +232,7 @@ fn deadline_rule(ctx: &dyn engine::BoundedReads, d: &Document) -> Result<String>
     } else {
         format!(
             "{}, абз. 5 п. 34 Порядку № 1487",
-            kernel::words::counted(
+            words::counted(
                 norms::keys::TCK_NOTICE_DAYS
                     .on(ctx, d.date)?
                     .get()
@@ -259,7 +267,10 @@ pub fn change_row(
         .find(|r| r.from == Some(from) && r.kind == Some(kind)))
 }
 
-pub(crate) fn person_of(ctx: &dyn engine::BoundedReads, emp: &Employee) -> Result<CatalogItem> {
+pub(crate) fn person_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    emp: &Employee,
+) -> Result<CatalogItem> {
     emp.person_card(ctx)
 }
 
@@ -279,7 +290,7 @@ pub fn event_date(d: &Document) -> Result<Option<NaiveDate>> {
 /// registration data (абз. 14 п. 34): the position in the order differs from the one in force the
 /// day before.
 fn changes_position(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     d: &Document,
     emp: &Employee,
     on: NaiveDate,
@@ -341,7 +352,7 @@ impl Pending {
 /// The sources with a posted notice in the organization (but the notice `exclude`): the orders
 /// of `hr.tck_notices` and the changes of `hr.tck_change_notices`.
 fn noticed(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     exclude: Option<Ref<TckNotice>>,
 ) -> Result<Vec<NoticeSource>> {
@@ -360,7 +371,7 @@ fn noticed(
 /// that have no posted notice, then the changes of the name, passport and addresses
 /// (`person.dataChanges`) of persons on registration who were employed on the date of the change.
 pub fn pending(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     exclude: Option<Ref<TckNotice>>,
 ) -> Result<Vec<Pending>> {
@@ -394,11 +405,14 @@ const ORDERS: &[&str] = &[doc_types::HIRE, doc_types::DISMISSAL, doc_types::TRAN
 /// The event of a posted hire, dismissal or transfer order `d` that must be reported to the ТЦК,
 /// regardless of the notices: on the event date the employee's person is on military registration
 /// and liable (a transfer counts only if it changes the position). `None` if there is no event.
-fn order_pending(ctx: &dyn engine::BoundedReads, d: Document) -> Result<Option<Pending>> {
+fn order_pending(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    d: Document,
+) -> Result<Option<Pending>> {
     let (Some(e), Some(date)) = (d.header.read(PersonFields::F.employee)?, event_date(&d)?) else {
         return Ok(None);
     };
-    let Ok(emp) = Employee::load(ctx, &e.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
         return Ok(None);
     };
     if d.doc_type == doc_types::TRANSFER && !changes_position(ctx, &d, &emp, date)? {
@@ -424,28 +438,35 @@ fn order_pending(ctx: &dyn engine::BoundedReads, d: Document) -> Result<Option<P
 
 /// Whether a notice about `source` is posted (reads one key of its register, so the read is
 /// bounded).
-fn is_noticed(ctx: &dyn engine::BoundedReads, org: &Id, source: &NoticeSource) -> Result<bool> {
+fn is_noticed(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    source: &NoticeSource,
+) -> Result<bool> {
     let (register, dims) = source.key(*org);
     let dims: Vec<&str> = dims.iter().map(String::as_str).collect();
     Ok(!ctx.info_history(&register, Some(org), &dims)?.is_empty())
 }
 
 /// The mark «повідомлення до ТЦК не подано» on a posted hire, dismissal or transfer order
-/// (`engine::marks`): the order's event requires a notice ([`order_pending`]) and no notice covers
-/// it. The indicator «Повідомлення до ТЦК» reads the organization's marked orders by the key of the
-/// mark instead of every order in the history, since an order without a notice stays overdue
-/// however old it is. The mark follows the order itself, the notices (their rows name the orders),
-/// the employee's other orders and salary changes (they write the personnel terms by which a
-/// transfer judges the position before it) and the employee and person cards (the registration
+/// (`module_sdk_ledger::marks`): the order's event requires a notice ([`order_pending`]) and no
+/// notice covers it. The indicator «Повідомлення до ТЦК» reads the organization's marked orders by
+/// the key of the mark instead of every order in the history, since an order without a notice stays
+/// overdue however old it is. The mark follows the order itself, the notices (their rows name the
+/// orders), the employee's other orders and salary changes (they write the personnel terms by which
+/// a transfer judges the position before it) and the employee and person cards (the registration
 /// data).
-pub static PENDING: engine::marks::DocMark = engine::marks::DocMark {
+pub static PENDING: module_sdk_ledger::marks::DocMark = module_sdk_ledger::marks::DocMark {
     code: "hr.tck_notice_pending",
     types: ORDERS,
     document_sources: &[
         TCK_NOTICE,
         crate::hr::documents::salary_change::SALARY_CHANGE,
     ],
-    card_sources: &[engine::people::EMPLOYEE, engine::people::PERSON],
+    card_sources: &[
+        module_sdk_ledger::people::EMPLOYEE,
+        module_sdk_ledger::people::PERSON,
+    ],
     own_movements: false,
     rule: |ctx, d| {
         Ok(!is_noticed(ctx, &d.org, &NoticeSource::Order(d.id))?
@@ -479,7 +500,7 @@ pub static PENDING: engine::marks::DocMark = engine::marks::DocMark {
         }
     },
     of_card: |ctx, item| {
-        if item.catalog_type == engine::people::EMPLOYEE {
+        if item.catalog_type == module_sdk_ledger::people::EMPLOYEE {
             return match item.org {
                 Some(org) => orders_of(ctx, &org, Ref::new(item.id)),
                 None => Ok(Vec::new()),
@@ -488,7 +509,7 @@ pub static PENDING: engine::marks::DocMark = engine::marks::DocMark {
         // A person card: the orders of all the person's employee records, in every organization
         // (this runs when a card is written, not when a form is read).
         let mut out = Vec::new();
-        for e in ctx.catalog_items(engine::people::EMPLOYEE, None)? {
+        for e in ctx.catalog_items(module_sdk_ledger::people::EMPLOYEE, None)? {
             if Employee::from_item(&e)?.person.id() == item.id
                 && let Some(org) = e.org
             {
@@ -504,7 +525,7 @@ pub static PENDING: engine::marks::DocMark = engine::marks::DocMark {
 fn orders_of(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    employee: Ref<engine::kinds::Employee>,
+    employee: Ref<module_sdk_ledger::kinds::Employee>,
 ) -> Result<Vec<Id>> {
     Ok(ctx
         .info_history(
@@ -522,7 +543,7 @@ fn orders_of(
 /// persons, each looked up by its key among the notices.
 pub fn pending_marked(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<Pending>> {
     let mut out = Vec::new();
-    for id in engine::marks::marked(ctx, &PENDING, org)? {
+    for id in module_sdk_ledger::marks::marked(ctx, &PENDING, org)? {
         if let Some(d) = ctx.document_opt(&id)?
             && let Some(p) = order_pending(ctx, d)?
         {
@@ -540,7 +561,7 @@ pub fn pending_marked(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<Pending>> {
 /// person is on registration and employed (not under a civil contract) on the date of the change.
 /// One event per person, however many employee records they have.
 fn pending_changes(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     noticed: impl Fn(&NoticeSource) -> Result<bool>,
 ) -> Result<Vec<Pending>> {
@@ -592,7 +613,7 @@ fn pending_changes(
     Ok(out)
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub TckNotice = TCK_NOTICE
 );
 
@@ -609,20 +630,26 @@ impl DocumentType for TckNotice {
             )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = TckNoticeRow::F;
         for r in doc.rows_mut(T_ROWS) {
             r.unset(f.snapshot);
             let (Some(e), Some(src)) = (r.read(f.employee)?, TckNoticeRow::source_of(r)?) else {
                 continue;
             };
-            let Ok(emp) = Employee::load(ctx, &e.id()) else {
+            let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
                 continue;
             };
             // Takes the date of the event and the basis for the snapshot.
             let (date, basis) = match src {
                 NoticeSource::Order(id) => {
-                    let Ok(d) = ctx.document(&id) else { continue };
+                    let Some(d) = ctx.document_opt(&id)? else {
+                        continue;
+                    };
                     let Some(date) = event_date(&d)? else {
                         continue;
                     };
@@ -631,14 +658,12 @@ impl DocumentType for TckNotice {
                 NoticeSource::Change { from, kind, .. } => (from, change_text(from, kind, true)),
             };
             if let Some(m) = military_row_on(&person_of(ctx, &emp)?, date)? {
-                // saturate: an optional value that was not entered means none (0 / empty), as the
-                // form shows it
-                let text = |v: &Option<String>| v.clone().unwrap_or_default();
+                let text = |v: &Option<String>| v.as_deref().or_blank();
                 r.write(
                     f.snapshot,
                     format!(
                         "{}; звання: {}; ВОС: {}; Реєстр: {}; {basis}",
-                        // saturate: text for the user: a missing value shows as empty text
+                        // saturate: a category that was not entered prints blank
                         m.category.map_or("", |c| c.label()),
                         text(&m.rank),
                         text(&m.vos),
@@ -646,6 +671,21 @@ impl DocumentType for TckNotice {
                     ),
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// A posted notice is not saved with its employees removed: here the stored version is still
+    /// the one before the save.
+    fn fill_on_save(&self, ctx: &dyn PostingReads, doc: &mut Document) -> Result<()> {
+        if !doc.is_posted() || !doc.rows(T_ROWS).is_empty() {
+            return Ok(());
+        }
+        let had_rows = ctx
+            .document_opt(&doc.id)?
+            .is_some_and(|stored| !stored.rows(T_ROWS).is_empty());
+        if had_rows {
+            return Error::check(vec![no_employees()]);
         }
         Ok(())
     }
@@ -670,7 +710,7 @@ impl DocumentType for TckNotice {
     /// [`monthly_deadline`], п. 34 Порядку № 1487).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -682,8 +722,7 @@ impl DocumentType for TckNotice {
         let sent = doc
             .header
             .read(TckNoticeHeader::F.sent_on)?
-            // saturate: a blank value means it was not entered (none / 0 / empty), as the form
-            // shows it
+            // saturate: a notice without a day of sending is sent on its date
             .unwrap_or(doc.date);
         for (i, r) in doc.rows(T_ROWS).iter().enumerate() {
             let Some(src) = TckNoticeRow::source_of(r)? else {
@@ -692,7 +731,9 @@ impl DocumentType for TckNotice {
             let field = format!("{T_ROWS}[{i}].{}", TckNoticeRow::source_field(r));
             match src {
                 NoticeSource::Order(id) => {
-                    let Ok(d) = ctx.document(&id) else { continue };
+                    let Some(d) = ctx.document_opt(&id)? else {
+                        continue;
+                    };
                     let Some(deadline) = notice_deadline(ctx, &d)? else {
                         continue;
                     };
@@ -730,18 +771,35 @@ impl DocumentType for TckNotice {
                 }
             }
         }
+
         Ok(())
     }
 }
 
 /// `hr.tckNotice.fill`: the pending orders and changes of the registration data of the header's
-/// ТЦК.
+/// ТЦК. Without any of them the command refuses with the reason ([`nothing_to_notify`]), and the
+/// document stays as it was.
 pub fn fill(
     ctx: &ReadCtx<'_>,
     doc: &mut Document,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<()> {
+    let rows = pending_rows(ctx, doc, from, to)?;
+    if rows.is_empty() {
+        return Err(Error::business(nothing_to_notify(ctx, doc, from, to)?));
+    }
+    doc.tables.insert(T_ROWS.into(), rows);
+    Ok(())
+}
+
+/// The rows of the pending orders and changes for the notice, none if nothing waits for one.
+pub(crate) fn pending_rows(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> Result<Vec<Row>> {
     let f = TckNoticeRow::F;
     let tck = doc.header.read(TckNoticeHeader::F.tck)?.map(|r| r.id());
     let mut rows = Vec::new();
@@ -758,24 +816,96 @@ pub fn fill(
         TckNoticeRow::write_source(&mut r, &p.source);
         rows.push(r);
     }
-    doc.tables.insert(T_ROWS.into(), rows);
-    Ok(())
+    Ok(rows)
 }
 
-/// Invariants of the notice to the ТЦК (`engine::typed::DocInvariants`): every row is an order or a
-/// change that still needs a notice, it is of the employee of the row, and that employee is
-/// registered with the ТЦК of the notice. The notice is read as a draft; a malformed value is an
+/// How many employees a refusal names.
+// not-a-norm: technical: a longer list does not fit the message
+const NAMED: usize = 5;
+
+/// Why «Заповнити» has no row: no event waits for a notice to this ТЦК. A hire whose person card
+/// has no registration data is never such an event ([`order_pending`]), so the employees still at
+/// work without the data are named.
+fn nothing_to_notify(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> Result<String> {
+    let hires = ctx.all_documents(&DocFilter {
+        org: Some(doc.org),
+        types: Some(vec![doc_types::HIRE.into()]),
+        status: Some(DocStatus::Posted),
+        include_deleted: Some(false),
+        from,
+        to,
+        ascending: true,
+        ..Default::default()
+    })?;
+    let mut names: Vec<String> = Vec::new();
+    for d in hires {
+        let Some(start) = event_date(&d)? else {
+            continue;
+        };
+        let Some(e) = d.header.read(PersonFields::F.employee)? else {
+            continue;
+        };
+        let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
+            continue;
+        };
+        if !names.contains(&emp.name)
+            && Timeline::load(ctx, &doc.org, &emp)?.is_employed_on(doc.date.max(start))
+            && military_data_missing(ctx, &emp, start)?.is_some()
+        {
+            names.push(emp.name);
+        }
+    }
+
+    let mut text = "Немає подій для повідомлення цього ТЦК та СП: проведені прийняття, звільнення, переведення на іншу посаду й зміни облікових даних осіб на військовому обліку вже повідомлено, або їх немає".to_string();
+    if !names.is_empty() {
+        let more = names.len().saturating_sub(NAMED);
+        names.truncate(NAMED);
+        text.push_str(&format!(
+            ". Не заповнено дані військового обліку в картках фізичних осіб прийнятих: {}{}. Заповніть таблицю «Військовий облік» картки й повторіть «{FILL_LABEL}»",
+            names.join(", "),
+            if more > 0 {
+                format!(" та ще {more}")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    Ok(text)
+}
+
+/// The error of a notice without employees.
+fn no_employees() -> FieldError {
+    FieldError::new(
+        TckNoticeTables::F.rows.name(),
+        format!("Додайте хоча б одного працівника: кнопка «{FILL_LABEL}»"),
+    )
+}
+
+/// Invariants of the notice to the ТЦК (`module_sdk_ledger::typed::DocInvariants`): every row is an
+/// order or a change that still needs a notice, it is of the employee of the row, and that employee
+/// is registered with the ТЦК of the notice. The notice is read as a draft; a malformed value is an
 /// error on its field and stops the document's own checks.
 impl DocInvariants for TckNotice {
     type Reading = DocDraft<TckNotice>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
         let (rows, f) = (TckNoticeTables::F.rows, TckNoticeRow::F);
+        // A notice an older release posted without employees changes nothing in the books, so it
+        // does not stop the repost of its month: only a new posting needs an employee. The rows of
+        // a posted notice are kept by [`TckNotice::fill_on_save`].
+        if doc.tables.rows.is_empty() && !doc.doc.is_posted() {
+            errors.push(no_employees());
+        }
         let tck = doc.header.tck.map(|r| r.id());
         let open = pending(ctx, &doc.doc.org, Some(Ref::new(doc.doc.id)))?;
         for (i, r) in doc.tables.rows.iter().enumerate() {
@@ -844,6 +974,7 @@ impl DocInvariants for TckNotice {
                 ));
             }
         }
+
         Ok(())
     }
 }

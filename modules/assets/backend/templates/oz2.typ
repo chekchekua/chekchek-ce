@@ -16,7 +16,7 @@
 
 #keep({
   totals(..d.totals.map(t => (t.at(0), t.at(1))))
-  [Кількість об'єктів: #d.count]
+  object-count(d.count)
   amount-words(d.words, label: "Вартість робіт")
 })
 

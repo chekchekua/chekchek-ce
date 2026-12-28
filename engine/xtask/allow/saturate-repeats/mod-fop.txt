@@ -1,0 +1,5 @@
+# The zone `mod-fop` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats
+mod-fop: a blank field of a draft counts as zero, as in the form and in the recalculation 16
+mod-fop: a document without a title (deleted) shows blank 6

@@ -4,7 +4,7 @@
 //! metadata are its `OPTIONS`, and the posting matches its variants without `_ =>`, so a new value
 //! does not compile until every place handles it.
 
-use engine::typed::FieldEnum;
+use module_sdk_ledger::typed::FieldEnum;
 
 /// «Перша подія» of a tax invoice (`tax_invoice.firstEvent`): what the liabilities arise from on
 /// the date of the first event (п. 187.1 ПКУ) — a shipment, a payment, or a tax invoice without a
@@ -83,7 +83,7 @@ pub enum AdjustmentKind {
     Nomenclature,
 }
 
-engine::labelled_codes!(AdjustmentKind, "VatAdjustmentKind");
+module_sdk_ledger::labelled_codes!(AdjustmentKind, "VatAdjustmentKind");
 
 /// The code back (a line of the deadlines kept by a remembered read, `vat.deadline_lines`).
 impl<'de> serde::Deserialize<'de> for AdjustmentKind {
@@ -170,8 +170,65 @@ pub enum AdjustmentReason {
     /// The goods shipped against an advance differ from those of its tax invoice (код 104).
     #[value(code = "NOMENCLATURE", label = "Зміна номенклатури")]
     Nomenclature,
+    /// П. 97.4 підрозд. 2 розд. XX ПКУ, the adjustments of a tax invoice of type 22 (the export of
+    /// separate kinds of goods). Пп. «а»: the quantity or the price changes before the customs
+    /// declaration.
+    #[value(
+        code = "EXPORT_BEFORE_DECLARATION",
+        label = "Вивезення окремих видів товарів: зміна кількості або ціни до митної декларації (пп. «а» пп. 97.4)"
+    )]
+    ExportBeforeDeclaration,
+    /// Пп. «б»: the tax invoice is brought to the customs declaration.
+    #[value(
+        code = "EXPORT_TO_DECLARATION",
+        label = "Вивезення окремих видів товарів: приведення до митної декларації (пп. «б» пп. 97.4)"
+    )]
+    ExportToDeclaration,
+    /// Пп. «в»: the rate becomes 0 % once the settlements are complete.
+    #[value(
+        code = "EXPORT_ZERO_RATE",
+        label = "Вивезення окремих видів товарів: ставка 0 % після завершення розрахунків (пп. «в» пп. 97.4)"
+    )]
+    ExportZeroRate,
     #[value(code = "OTHER", label = "Інша причина")]
     Other,
+}
+
+impl AdjustmentReason {
+    /// A reason of п. 97.4 підрозд. 2 розд. XX ПКУ: only an adjustment of a tax invoice of type 22
+    /// has it.
+    pub const fn is_special_export(self) -> bool {
+        match self {
+            AdjustmentReason::ExportBeforeDeclaration
+            | AdjustmentReason::ExportToDeclaration
+            | AdjustmentReason::ExportZeroRate => true,
+            AdjustmentReason::Return
+            | AdjustmentReason::AdvanceRefund
+            | AdjustmentReason::Price
+            | AdjustmentReason::Qty
+            | AdjustmentReason::Error
+            | AdjustmentReason::HeaderError
+            | AdjustmentReason::Nomenclature
+            | AdjustmentReason::Other => false,
+        }
+    }
+}
+
+/// The reasons of an incoming adjustment: a supplier's adjustment is never of the export of
+/// separate kinds of goods, whose recipient is a nonresident.
+pub const ADJUSTMENT_REASONS_IN: &[(&str, &str)] = &[
+    reason_in(AdjustmentReason::Return),
+    reason_in(AdjustmentReason::AdvanceRefund),
+    reason_in(AdjustmentReason::Price),
+    reason_in(AdjustmentReason::Qty),
+    reason_in(AdjustmentReason::Error),
+    reason_in(AdjustmentReason::HeaderError),
+    reason_in(AdjustmentReason::Nomenclature),
+    reason_in(AdjustmentReason::Other),
+];
+
+const fn reason_in(r: AdjustmentReason) -> (&'static str, &'static str) {
+    (r.code(), r.label())
 }
 
 /// Reason codes of a row adjustment (графа 2.1 of the adjustment calculation, додаток 2 до ПН).
@@ -211,6 +268,24 @@ pub enum RowReason {
     FreeSupply,
     #[value(code = "301", label = "301 — виправлення помилки")]
     Error,
+    /// The export of separate kinds of goods, п. 97.4 підрозд. 2 розд. XX ПКУ, пп. «а»–«в»
+    /// (unverified: the directory of ДПС names 501 for пп. «а»; 502 and 503 follow the order of
+    /// the norm and are not checked against the primary source).
+    #[value(
+        code = "501",
+        label = "501 — вивезення окремих видів товарів: зміна кількості або ціни до митної декларації"
+    )]
+    ExportBeforeDeclaration,
+    #[value(
+        code = "502",
+        label = "502 — вивезення окремих видів товарів: приведення до митної декларації"
+    )]
+    ExportToDeclaration,
+    #[value(
+        code = "503",
+        label = "503 — вивезення окремих видів товарів: ставка 0 % після завершення розрахунків"
+    )]
+    ExportZeroRate,
 }
 
 /// «Використання придбання» of a tax credit document (`creditUsage`; empty means used only in
@@ -240,4 +315,12 @@ pub enum CreditUsage {
         label = "Лише у звільнених операціях — ПЗ на весь ПДВ (пп. «б» п. 198.5 ПКУ)"
     )]
     Exempt,
+    /// Not used in the business activity (пп. «г» п. 198.5 ПКУ), such as a party for the employees:
+    /// the liabilities are the whole VAT of the invoice, and the consolidated tax invoice is of type
+    /// 13.
+    #[value(
+        code = "NON_BUSINESS",
+        label = "Не в господарській діяльності (корпоратив, подарунки) — ПЗ на весь ПДВ (пп. «г» п. 198.5 ПКУ)"
+    )]
+    NonBusiness,
 }

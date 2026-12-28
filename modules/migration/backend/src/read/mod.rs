@@ -16,7 +16,7 @@ pub mod limits {
     /// Total size of the decoded files of a call.
     pub const MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
     // The bounds of the ZIP container (parts, unpacked bytes, ratio) are in
-    // `engine::platform::zip::Limits::XLSX`, the single reader of containers.
+    // `module_sdk_ledger::files::Limits::XLSX`, the single reader of containers.
     /// Rows of a file: of all the sheets of a workbook together, without the rows that have no cells.
     pub const MAX_ROWS: usize = 200_000;
     /// Columns of a sheet (more are cut off with a warning).
@@ -70,7 +70,7 @@ impl Cell {
             Cell::Empty => String::new(),
             Cell::Text(s) => s.trim().to_string(),
             Cell::Number(s) => s.trim().to_string(),
-            Cell::Date(d) => kernel::format_date_ua(*d),
+            Cell::Date(d) => module_sdk_ledger::kernel::format_date_ua(*d),
             Cell::Bool(b) => if *b { "Так" } else { "Ні" }.to_string(),
         }
     }
@@ -132,7 +132,9 @@ impl FileError {
         let message = match code {
             "empty_file" => format!("Файл «{file}» порожній"),
             "xlsx_corrupt" => {
-                format!("Файл «{file}» пошкоджений або не є книгою Excel (XLSX)")
+                format!(
+                    "Файл «{file}» пошкоджений або не є книгою Excel (XLSX): відкрийте його в Excel чи BAS і збережіть ще раз як «Лист Excel 2007-… (*.xlsx)»"
+                )
             }
             "dtd_forbidden" => format!(
                 "Файл «{file}» містить оголошення DTD — з міркувань безпеки такі файли не приймаються"
@@ -166,6 +168,12 @@ impl FileError {
             "xls" => format!(
                 "Файл «{file}»: формат XLS (Excel 97–2003) не читається. Збережіть файл як XLSX"
             ),
+            "utf-16" => format!(
+                "Файл «{file}» збережено в кодуванні Unicode (UTF-16), яке не читається. Збережіть файл як XLSX або як CSV у кодуванні UTF-8"
+            ),
+            "binary" => format!(
+                "Файл «{file}» — не таблиця. Програма читає таблиці XLSX і CSV (TXT): збережіть звіт чи список у XLSX"
+            ),
             _ => format!(
                 "Файл «{file}»: XML-вивантаження 1С ще не підтримується — збережіть списки й ОСВ у XLSX"
             ),
@@ -179,6 +187,11 @@ impl FileError {
 
 // not-a-norm: technical: the signature of a file, the header of OLE2 (.xls)
 const OLE2: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Whether the bytes are no text: a PDF, a picture, an archive. A text has no zero bytes.
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF") || bytes.contains(&0)
+}
 
 /// Reads a file recognized by its content, not by its extension.
 pub fn read_file(name: &str, bytes: &[u8]) -> Result<Workbook, FileError> {
@@ -196,6 +209,12 @@ pub fn read_file(name: &str, bytes: &[u8]) -> Result<Workbook, FileError> {
     }
     if bytes.starts_with(b"MOXCEL") {
         return Err(FileError::unsupported(name, "mxl"));
+    }
+    if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
+        return Err(FileError::unsupported(name, "utf-16"));
+    }
+    if is_binary(bytes) {
+        return Err(FileError::unsupported(name, "binary"));
     }
     // saturate: a file without the byte order mark stays as is
     let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
@@ -230,6 +249,13 @@ mod tests {
         assert!(e.message.contains("збережіть його як «Лист Excel 2007"));
         let e = read_file("a.xml", b"<?xml version=\"1.0\"?><a/>").unwrap_err();
         assert!(e.message.contains("XML-вивантаження"));
+        let e = read_file("a.pdf", b"%PDF-1.4\n%text").unwrap_err();
+        assert_eq!(e.code, "unsupported_format");
+        assert!(e.message.contains("не таблиця"));
+        let e = read_file("a.png", b"\x89PNG\r\n\x1A\n\0\0").unwrap_err();
+        assert!(e.message.contains("не таблиця"));
+        let e = read_file("a.txt", b"\xFF\xFE\x1D\x04;\0").unwrap_err();
+        assert!(e.message.contains("UTF-16"));
         assert_eq!(
             read_file("a.xlsx", b"PK\x03\x04broken").unwrap_err().code,
             "xlsx_corrupt"

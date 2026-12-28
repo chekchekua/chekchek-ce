@@ -1,30 +1,32 @@
 //! The module's sample documents for print samples (`ledgerd print-samples`, the server test of
 //! every print form on the demo year). The demo year has no local taxes, so the builder adds a
-//! community, an emission source and a water source (suffix «(зразок)») and posts the IV quarter
-//! calculations. The server runs the builder in a savepoint that it rolls back; every call goes
+//! community, an emission source, a water source and a field (suffix «(зразок)») and posts the
+//! calculations of December. The server runs the builder in a savepoint that it rolls back; every call goes
 //! through the RPC methods that clients use.
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::analytics::{Analytics, CostAddress};
-use engine::core_catalogs::OrganizationData;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Body, FieldSet, Kind, Ref};
-use kernel::{Exact, Katottg, Year};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::{Analytics, CostAddress};
+use module_sdk_ledger::core_catalogs::OrganizationData;
+use module_sdk_ledger::kernel::{Exact, Katottg, Percent, Year};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, FieldSet, Kind, Ref, TypedRow};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
 use crate::documents::eco_tax_calc::{EcoTaxCalc, EcoTaxHeader, EcoTaxTables, EmissionLine};
+use crate::documents::minimum_tax_calc::{FILL_COMMAND, MinimumTaxCalc, MinimumTaxHeader};
 use crate::documents::water_rent_calc::{WaterRentCalc, WaterRentHeader};
-use crate::domain::units::{CubicMeters, Tonnes};
+use crate::domain::units::{CubicMeters, Hectares, Tonnes, Valuation};
 use crate::model::catalogs::common::CardTable;
+use crate::model::catalogs::land_plot::{NgoUnit, RightKind};
 use crate::model::catalogs::water_source::{LIMITS, LimitRow, PermitKind, WaterKind, WaterRegion};
 use crate::model::catalogs::{
-    CommunityData, EmissionSource, EmissionSourceData, Pollutant, TerritorialCommunity,
-    WaterSource, WaterSourceData,
+    CommunityData, EmissionSource, EmissionSourceData, LandPlot, LandPlotData, Pollutant,
+    TerritorialCommunity, WaterSource, WaterSourceData,
 };
 
 fn id_of(v: &Value) -> Result<Id> {
@@ -79,9 +81,15 @@ struct NewDoc<'a> {
 
 /// The parameters of `doc.save`.
 #[derive(Serialize)]
-struct DocSave<'a> {
-    doc: NewDoc<'a>,
+struct DocSave<D> {
+    doc: D,
     post: bool,
+}
+
+/// The parameters of a command that fills a document.
+#[derive(Serialize)]
+struct DocFill<D> {
+    doc: D,
 }
 
 /// Saves a card through `catalog.save` (the RPC method of the clients).
@@ -151,7 +159,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             budget_iban: None,
         }),
     )?;
-    let source = item::<EmissionSource>(
+    let boiler = item::<EmissionSource>(
         ctx,
         "Котельня складу (зразок)",
         with_org(
@@ -166,7 +174,23 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             },
         ),
     )?;
-    let mut well_data = with_org(
+    let well = well(ctx, org, year, katottg)?;
+
+    let date = NaiveDate::from_ymd_opt(year, 12, 31)
+        .ok_or_else(|| Error::internal("зразок місцевих податків: дата"))?;
+    Ok(BTreeMap::from([
+        (EcoTaxCalc::CODE, eco_tax(ctx, org, date, boiler)?),
+        (WaterRentCalc::CODE, water_rent(ctx, org, date, well)?),
+        (
+            MinimumTaxCalc::CODE,
+            minimum_tax(ctx, org, date, community)?,
+        ),
+    ]))
+}
+
+/// A well with a permit and a limit for `year`.
+fn well(ctx: &mut WriteCtx<'_>, org: Id, year: i32, katottg: Katottg) -> Result<Ref<WaterSource>> {
+    let mut data = with_org(
         org,
         &WaterSourceData {
             kind: WaterKind::Underground,
@@ -175,6 +199,7 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             river_basin_district: None,
             river_basin_legacy: None,
             water_body_code: Some("1.1.3".into()),
+            community: None,
             katottg: Some(katottg),
             permit_kind: Some(PermitKind::SpecialWaterUse),
             permit_issuer: Some("Орган, що видав дозвіл (зразок)".into()),
@@ -191,11 +216,66 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             year: Year::new(year).map_err(|e| Error::internal(e.to_string()))?,
             limit_m3: CubicMeters::new(Exact::new(dec!(3000))),
         }],
-        &mut well_data,
+        &mut data,
     );
-    let well = item::<WaterSource>(ctx, "Свердловина № 1 (зразок)", well_data)?;
-    let date = NaiveDate::from_ymd_opt(year, 12, 31)
-        .ok_or_else(|| Error::internal("зразок місцевих податків: дата"))?;
+    item::<WaterSource>(ctx, "Свердловина № 1 (зразок)", data)
+}
+
+/// The expense account of both samples.
+fn administrative_expenses() -> Option<CostAddress> {
+    Some(CostAddress::new(
+        acc::ADMINISTRATIVE_EXPENSES.account(),
+        Analytics::default(),
+    ))
+}
+
+/// The calculation of the minimum tax liability of a field leased from a private owner, filled by
+/// the command of the form.
+fn minimum_tax(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    date: NaiveDate,
+    community: Ref<TerritorialCommunity>,
+) -> Result<Id> {
+    let f = LandPlotData::F;
+    let mut field = Row::new();
+    field.write(f.community, community);
+    field.write(f.cadastral_number, "8000000000:04:004:0001".to_string());
+    field.write(f.purpose, "01.01".to_string());
+    field.write(f.right_kind, RightKind::PrivateLease);
+    field.write(f.right_date, Period::of(date).first_day());
+    field.write(f.area_ha, Hectares::new(Exact::new(dec!(12.5))));
+    field.write(f.arable_area_ha, Hectares::new(Exact::new(dec!(12.5))));
+    field.write(f.ngo_unit, NgoUnit::Ha);
+    field.write(f.ngo_per_unit, Valuation::new(Exact::new(dec!(30000))));
+    field.write(f.ngo_year, Year::of(date));
+    field.insert("org".into(), json!(org));
+    item::<LandPlot>(ctx, "Поле № 1 (зразок)", field)?;
+
+    let mut header = Row::new();
+    header.write(
+        MinimumTaxHeader::F.agricultural_share,
+        Percent::from_int(80),
+    );
+    let draft = NewDoc {
+        doc_type: MinimumTaxCalc::CODE,
+        org,
+        date,
+        header,
+        tables: Row::new(),
+    };
+    let doc = ctx.call_method(FILL_COMMAND, serde_json::to_value(DocFill { doc: draft })?)?;
+    let params = serde_json::to_value(DocSave { doc, post: true })?;
+    id_of(&ctx.call_method("doc.save", params)?)
+}
+
+/// The calculation of the environmental tax with two pollutants.
+fn eco_tax(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    date: NaiveDate,
+    source: Ref<EmissionSource>,
+) -> Result<Id> {
     let nox = pollutant(ctx, "243.1.001")?;
     let co = pollutant(ctx, "243.1.009")?;
     let line = |pollutant, volume| EmissionLine {
@@ -210,45 +290,34 @@ pub fn build(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<BTreeMap<&'st
             &[line(nox, dec!(0.85)), line(co, dec!(0.4))],
         )
         .into_row();
-    let eco = post::<EcoTaxCalc>(
-        ctx,
-        org,
-        date,
-        row_of(&EcoTaxHeader {
-            source,
-            expense: Some(CostAddress::new(
-                acc::ADMINISTRATIVE_EXPENSES.account(),
-                Analytics::default(),
-            )),
-        }),
-        tables,
-    )?;
-    let water = post::<WaterRentCalc>(
-        ctx,
-        org,
-        date,
-        row_of(&WaterRentHeader {
-            water_source: well,
-            volume: CubicMeters::new(Exact::new(dec!(3400))),
-            expense: Some(CostAddress::new(
-                acc::ADMINISTRATIVE_EXPENSES.account(),
-                Analytics::default(),
-            )),
-            over_limit_account: Some(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
-            rate: None,
-            rate_divisor: None,
-            coefficient: None,
-            cumulative_volume: None,
-            within_limit: None,
-            over_limit: None,
-            cumulative_amount: None,
-            previous_amount: None,
-            amount: None,
-        }),
-        Row::new(),
-    )?;
-    Ok(BTreeMap::from([
-        (EcoTaxCalc::CODE, eco),
-        (WaterRentCalc::CODE, water),
-    ]))
+    let header = row_of(&EcoTaxHeader {
+        source,
+        expense: administrative_expenses(),
+    });
+    post::<EcoTaxCalc>(ctx, org, date, header, tables)
+}
+
+/// The calculation of the water rent of a quarter over the limit.
+fn water_rent(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    date: NaiveDate,
+    water_source: Ref<WaterSource>,
+) -> Result<Id> {
+    let header = row_of(&WaterRentHeader {
+        water_source,
+        volume: CubicMeters::new(Exact::new(dec!(3400))),
+        expense: administrative_expenses(),
+        over_limit_account: Some(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
+        rate: None,
+        rate_divisor: None,
+        coefficient: None,
+        cumulative_volume: None,
+        within_limit: None,
+        over_limit: None,
+        cumulative_amount: None,
+        previous_amount: None,
+        amount: None,
+    });
+    post::<WaterRentCalc>(ctx, org, date, header, Row::new())
 }

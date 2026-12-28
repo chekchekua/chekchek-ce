@@ -3,13 +3,17 @@
 //! [`CashReceiptOp`] with the fields of each operation. The operations are those of [`super::OPS`],
 //! in the same order, with the codes and labels of the shared [`Op`].
 
-use engine::cash::HolderKind;
-use engine::kinds::{CashDesk, Contract, Counterparty, Employee, InvoiceForPayment, Kved};
-use engine::links::Pays;
-use engine::prelude::*;
-use engine::typed::{Account, ByCap, DocFields, DocOperation, FieldEnum, Link, Ref, SubcontoValue};
-use engine::vat::PaymentVatRate;
-use kernel::CurAmount;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::{
+    CashDesk, Contract, Counterparty, Employee, InvoiceForPayment, Kved,
+};
+use module_sdk_ledger::links::Pays;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    Account, ByCap, DocFields, DocOperation, FieldEnum, Link, Ref, SubcontoValue,
+};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::CASH_RECEIPT;
 use crate::documents::bank_receipt::model::invoice_choices;
@@ -17,11 +21,11 @@ use crate::documents::money_common::model::{MoneyTail, MoneyTotals};
 use crate::documents::money_common::{INVOICE_FIELD, contract_choices, corr_account_choices};
 use crate::model::ops::Op;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Прибутковий касовий ордер».
     pub CashReceipt = "cash.receipt"
 );
-engine::typed_document!(CashReceipt => header = CashReceiptHeader, totals = MoneyTotals);
+module_sdk_ledger::typed_document!(CashReceipt => header = CashReceiptHeader, totals = MoneyTotals);
 
 /// What the cash received from the bank is for (п. 18 розд. II Положення НБУ № 148). Cash received
 /// for the payments of п. 18 may stay above the cash desk limit for five working days, including
@@ -70,7 +74,13 @@ pub struct CashReceiptHeader {
 pub struct CashReceiptRequisites {
     #[field(label = "Прийнято від")]
     pub received_from: Option<String>,
-    #[field(label = "Підстава", facet = "Підстава")]
+    /// Printed in the order; the earlier releases printed the comment when it was blank.
+    #[field(
+        label = "Підстава",
+        was_comment,
+        hint = "Друкується в ордері; порожня — друкується вид операції. Коментар в ордер не потрапляє",
+        facet = "Підстава"
+    )]
     pub basis: Option<String>,
     #[field(label = "Додаток", facet = "Підстава")]
     pub attachment: Option<String>,
@@ -103,7 +113,7 @@ pub enum CashReceiptOp {
         /// from the contract and from the paid invoice while blank.
         #[field(
             label = "Контрагент",
-            ctor = engine::core_catalogs::counterparty_ref("contract"),
+            ctor = module_sdk_ledger::core_catalogs::counterparty_ref("contract"),
             meta = |f: FieldMeta| f.fill_from(INVOICE_FIELD, "counterparty"),
             party(role = BUYER, settles)
         )]
@@ -190,7 +200,7 @@ pub enum CashReceiptOp {
 }
 
 impl crate::documents::money_common::MoneyOpKind for CashReceiptOpKind {
-    const FIELD: engine::typed::FieldId<Self> = CashReceiptHeader::F.operation.any();
+    const FIELD: module_sdk_ledger::typed::FieldId<Self> = CashReceiptHeader::F.operation.any();
     fn op(self) -> Op {
         CashReceiptOpKind::op(self)
     }

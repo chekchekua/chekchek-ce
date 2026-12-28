@@ -1,6 +1,8 @@
 //! Domain operations behind the `regforms.*` use cases: build a package from the books, export
 //! it into the journal, give back an exported file.
 
+use std::sync::Arc;
+
 use base64::Engine as _;
 use engine::notice::Notice;
 use engine::{Error, FieldError, ReadCtx, Result, WriteCtx};
@@ -12,12 +14,12 @@ use crate::assemble::{self, Assembled, Numbering, Role};
 use crate::document::{DocState, Issue, IssueSource};
 use crate::format::XmlFormat;
 use crate::journal::{self, NewSubmission, Prior, Status};
-use crate::package::{FillRequest, Filled};
+use crate::package::{FillRequest, Filled, FormPackage};
 use crate::period::ReportPeriod;
 use crate::previous::{PreviousFiling, PreviousForm};
 use crate::registry::{self, RegisteredForm};
 use crate::rules::RegformsNotice;
-use crate::taxpayer::Taxpayer;
+use crate::taxpayer::{Taxpayer, TaxpayerKind};
 use crate::zip;
 
 /// What to build.
@@ -85,9 +87,8 @@ pub struct Built {
     /// Key of a keyed package.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission_key: Option<String>,
-    /// The fingerprint of the package files as they would be recorded ([`fingerprint`]):
-    /// `regforms.export` given it records the package only if the build still gives the same files
-    /// the accountant saw (1006 otherwise).
+    /// The fingerprint of the files: `regforms.export` given it records the package only if the
+    /// build still gives the same files (1006 otherwise).
     pub fingerprint: String,
 }
 
@@ -129,6 +130,44 @@ fn issues_to_error(issues: &[Issue]) -> Error {
     Error::Validation { messages }
 }
 
+/// The error of a form made for a document `doc_type` (or for a card) asked without one.
+fn no_document(ctx: &ReadCtx<'_>, form: &RegisteredForm, doc_type: &str) -> FieldError {
+    let document = match ctx.app().document_meta(doc_type) {
+        Some(m) => m.label.as_str(),
+        None => doc_type,
+    };
+    let card = form.package.per_card.as_ref();
+    let card = card.and_then(|c| ctx.app().catalog_meta(&c.catalog));
+    let basis = match card {
+        Some(m) => format!("документ «{document}» або картку «{}»", m.label),
+        None => format!("документ «{document}»"),
+    };
+
+    FieldError::new(
+        "document",
+        format!(
+            "Форма {} складається на {basis}: оберіть документ",
+            form.package.code
+        ),
+    )
+}
+
+/// Only legal entities file the five Держстат forms in the program («Подають: юридичні особи,
+/// відокремлені підрозділи юридичних осіб…» on every official form), so an individual entrepreneur
+/// does not file them.
+fn statistics_of_fop(form: &RegisteredForm, taxpayer: &Taxpayer) -> Option<FieldError> {
+    let code = &form.package.code;
+    let refused = form.package.format == XmlFormat::Derzhstat && taxpayer.kind == TaxpayerKind::Fop;
+    refused.then(|| {
+        FieldError::new(
+            "org",
+            format!(
+                "Форму {code} Держстату подають юридичні особи: фізична особа — підприємець її не подає"
+            ),
+        )
+    })
+}
+
 /// The fill request of `form` for the parameters; problems of the request are errors 1001
 /// with field paths (`period`, `document`, `organization.taxOffice`).
 pub fn request(ctx: &ReadCtx<'_>, form: &RegisteredForm, p: &BuildParams) -> Result<FillRequest> {
@@ -146,20 +185,10 @@ pub fn request(ctx: &ReadCtx<'_>, form: &RegisteredForm, p: &BuildParams) -> Res
     if let Some(t) = &form.package.per_document
         && p.doc_id.is_none()
     {
-        let label = ctx
-            .app()
-            .document_meta(t)
-            .map(|m| m.label.clone())
-            .unwrap_or_else(|| t.clone());
-        errors.push(FieldError::new(
-            "document",
-            format!(
-                "Форма {} складається на документ «{label}»: оберіть документ",
-                form.package.code
-            ),
-        ));
+        errors.push(no_document(ctx, form, t));
     }
-    let taxpayer = match Taxpayer::load_for(ctx, &p.org, form.package.format)? {
+    let taxpayer = match Taxpayer::load_for(ctx, &p.org, p.period.last_day(), form.package.format)?
+    {
         Ok(t) => Some(t),
         Err(issues) => {
             for i in issues {
@@ -169,36 +198,42 @@ pub fn request(ctx: &ReadCtx<'_>, form: &RegisteredForm, p: &BuildParams) -> Res
             None
         }
     };
-    // Only legal entities file the five Держстат forms in the program («Подають: юридичні особи,
-    // відокремлені підрозділи юридичних осіб…» on every official form), so an individual
-    // entrepreneur does not file them.
-    if form.package.format == XmlFormat::Derzhstat
-        && taxpayer
-            .as_ref()
-            .is_some_and(|t| t.kind == crate::taxpayer::TaxpayerKind::Fop)
-    {
-        errors.push(FieldError::new(
-            "org",
-            format!(
-                "Форму {} Держстату подають юридичні особи: фізична особа — підприємець її не подає",
-                form.package.code
-            ),
-        ));
-    }
+    errors.extend(taxpayer.as_ref().and_then(|t| statistics_of_fop(form, t)));
     Error::check(errors)?;
     let Some(taxpayer) = taxpayer else {
         return Err(Error::internal("реквізити організації не прочитано"));
     };
     let submission_key = form.package.submission_key_of(&p.params, p.doc_id.as_ref());
-    let (sequence, previous) = match &submission_key {
-        Some(key) => (
-            journal::filed_count_of_key(ctx, &p.org, &form.package.code, &p.period, key)? + 1,
-            previous_filing(ctx, &p.org, &form.package.code, &p.period, key)?,
-        ),
-        None => (
-            journal::filed_count(ctx, &p.org, &form.package.code, &p.period)? + 1,
-            None,
-        ),
+    // A package without a key numbers its documents by the default count.
+    let count = match &submission_key {
+        Some(key) => journal::key_doc_count(ctx, &p.org, &form.package.code, &p.period, key)?,
+        None => Some(UNKEYED_DOC_COUNT),
+    };
+    let prior = match count {
+        Some(cnt) => Some(journal::prior(
+            ctx,
+            &p.org,
+            &form.package.code,
+            &p.period,
+            cnt,
+        )?),
+        None => None,
+    };
+    let clarifying = p.state == DocState::Clarifying;
+    let corrected_receipt = prior
+        .as_ref()
+        .filter(|_| clarifying)
+        .and_then(|prior| prior.receipt.clone());
+    let compared = submission_key.is_some() || (clarifying && p.doc_id.is_none());
+    let previous = match prior.and_then(|prior| prior.last).filter(|_| compared) {
+        Some(last) => Some(previous_filing(ctx, last)?),
+        None => None,
+    };
+    let sequence = match &submission_key {
+        Some(key) => {
+            journal::filed_count_of_key(ctx, &p.org, &form.package.code, &p.period, key)? + 1
+        }
+        None => journal::filed_count(ctx, &p.org, &form.package.code, &p.period)? + 1,
     };
     Ok(FillRequest {
         org: p.org,
@@ -212,24 +247,16 @@ pub fn request(ctx: &ReadCtx<'_>, form: &RegisteredForm, p: &BuildParams) -> Res
         sequence,
         submission_key,
         previous,
+        corrected_receipt,
         linked_to: None,
     })
 }
 
-/// The last filed (not rejected) document of the key `key` with the values of its files.
-fn previous_filing(
-    ctx: &ReadCtx<'_>,
-    org: &Id,
-    form: &str,
-    period: &ReportPeriod,
-    key: &str,
-) -> Result<Option<PreviousFiling>> {
-    let Some(cnt) = journal::key_doc_count(ctx, org, form, period, key)? else {
-        return Ok(None);
-    };
-    let Some(last) = journal::prior(ctx, org, form, period, cnt)?.last else {
-        return Ok(None);
-    };
+/// `C_DOC_CNT` of a document whose package has no key and whose form gives no number.
+const UNKEYED_DOC_COUNT: u32 = 1;
+
+/// A filed document of the journal with the values of its files.
+fn previous_filing(ctx: &ReadCtx<'_>, last: journal::Submission) -> Result<PreviousFiling> {
     let forms = journal::package_files(ctx, &last.package_id)?
         .into_iter()
         .map(|(s, bytes)| {
@@ -243,13 +270,13 @@ fn previous_filing(
             })
         })
         .collect::<Result<_>>()?;
-    Ok(Some(PreviousFiling {
+    Ok(PreviousFiling {
         state: last.state,
         c_doc_type: last.c_doc_type,
         file_name: last.file_name,
         d_fill: last.d_fill,
         forms,
-    }))
+    })
 }
 
 /// `C_DOC_CNT` of a keyed document: the number its key already has for the period, or the next
@@ -323,215 +350,64 @@ fn numbering(
 /// Builds the package (a preview: nothing is written).
 pub fn build(ctx: &ReadCtx<'_>, p: &BuildParams) -> Result<Built> {
     let form = registry::require(ctx, &p.form)?;
+    let package = &form.package;
     let mut req = request(ctx, &form, p)?;
     let mut filled: Filled = (form.fill)(ctx, &req)?;
-    let own_deadline = filled.deadline;
-    let no_deadline = filled.no_deadline;
-    let own_note = filled.deadline_note.take();
-    let mut extra_issues = Vec::new();
     // The form uses the community's tax office instead of the organization's.
     if let Some(office) = filled.recipient.take() {
         req.taxpayer.tax_office = office;
     }
-    for (field, message) in std::mem::take(&mut filled.errors) {
-        let issue = Issue::error(IssueSource::Data, &form.package.code, message);
-        extra_issues.push(if field.is_empty() {
-            issue
-        } else {
-            issue.at(&field)
-        });
-    }
     if let Some(key) = &req.submission_key
         && filled.main.doc_count.is_none()
     {
-        filled.main.doc_count = Some(key_doc_count(ctx, p, &form.package.code, key)?);
+        filled.main.doc_count = Some(key_doc_count(ctx, p, &package.code, key)?);
     }
-    let mut linked_regs = Vec::new();
-    let mut linked_filled = Vec::new();
-    // The fill function may choose which of the linked forms this package files.
-    let linked_codes: Vec<&String> = match &filled.linked {
-        None => form.package.linked.iter().collect(),
-        Some(chosen) => {
-            for code in chosen {
-                if !form.package.linked.contains(code) {
-                    extra_issues.push(Issue::error(
-                        IssueSource::Data,
-                        &form.package.code,
-                        format!(
-                            "Форму {code} не описано серед пов'язаних форм {} (FormPackage::linked)",
-                            form.package.code
-                        ),
-                    ));
-                }
-            }
-            form.package
-                .linked
-                .iter()
-                .filter(|c| chosen.contains(c))
-                .collect()
-        }
-    };
-    for code in linked_codes {
-        match registry::find(ctx, code) {
-            Some(lf) => {
-                let mut lreq = req.clone();
-                lreq.form = code.clone();
-                lreq.linked_to = Some(form.package.code.clone());
-                match (lf.fill)(ctx, &lreq) {
-                    Ok(f) => {
-                        linked_regs.push(lf.clone());
-                        linked_filled.push(f);
-                    }
-                    Err(e) => extra_issues.push(Issue::error(
-                        IssueSource::Data,
-                        code,
-                        format!("Пов'язану форму {code} не заповнено: {e}"),
-                    )),
-                }
-            }
-            // A defect of the build, not of the data (D10 of `RegForms::verify` reports it): the
-            // package without a form filed with it is not a file to send.
-            None => extra_issues.push(Issue::error(
-                IssueSource::Data,
-                &form.package.code,
-                format!(
-                    "Форму {code}, яка подається разом з {}, у застосунку не зареєстровано: файл пакета без неї",
-                    form.package.code
-                ),
-            )),
-        }
-    }
+
+    let mut extra_issues = take_fill_errors(&package.code, &mut filled);
+    let linked = linked_forms(ctx, package, &req, &filled, &mut extra_issues);
     // saturate: a form without a count of copies is one document (C_DOC_CNT = 1)
-    let cnt = filled.main.doc_count.unwrap_or(1);
-    let mut prior = journal::prior(ctx, &p.org, &form.package.code, &p.period, cnt)?;
-    // A document-based form that is already in the journal: the build is a preview of the same
-    // document (e.g. after its registration number was entered) with the same number, and the
-    // export refuses to file it twice.
-    let mut exported_before = None;
-    if form.package.per_document.is_some()
-        && p.doc_id.is_some()
-        && let Some(last) = &prior.last
-        && last.doc_id == p.doc_id
-        // saturate: a package without its own head state is filed in the state of the submission
-        && last.state == form.package.head_state.unwrap_or(p.state)
-    {
-        exported_before = Some(last.clone());
-        prior.max_doc_type = Some(last.c_doc_type);
-        prior.last = None;
-    }
-    let (c_doc_type, state_issue) = match &exported_before {
-        Some(last) => (last.c_doc_type, None),
-        None => match numbering(
-            &form.package.code,
-            form.package.format,
-            &p.period,
-            p.state,
-            &prior,
-        ) {
-            Ok(n) => (n, None),
-            // The state contradicts the journal (the period is already filed). This is not a file
-            // error: the XML is checked on its own, and the export rejects it through
-            // `state_problem` (1006). As an error it would read «Помилок: 1 — вивантаження
-            // неможливе» right after a successful export.
-            Err(m) => (
-                // saturate: the first file of the period has C_DOC_TYPE 0 (none filed before)
-                prior.max_doc_type.map(|m| m + 1).unwrap_or(0).min(99),
-                Some(Issue {
-                    source: IssueSource::Data,
-                    ..Issue::notice(
-                        &form.package.code,
-                        Notice::new(RegformsNotice::StateConflictsJournal, m),
-                    )
-                }),
-            ),
-        },
-    };
-    if let Some(last) = &exported_before {
-        prior.last = Some(last.clone());
-    }
-    let linked: Vec<_> = linked_regs
-        .iter()
-        .map(|r| &r.package)
-        .zip(linked_filled)
-        .collect();
-    // The program's name («chekchek») in the head of every file. Every form XSD in
-    // engine/crates/regforms/xsd types SOFTWARE as plain `xs:string` (no length, no pattern).
-    let software = Some(format!("chekchek {}", ctx.app().version()));
+    let cnt = filled.main.doc_count.unwrap_or(UNKEYED_DOC_COUNT);
+    let prior = journal::prior(ctx, &p.org, &package.code, &p.period, cnt)?;
+    let place = JournalPlace::of(package, p, prior);
+    let own_term = OwnTerm::take(&mut filled);
+
+    let (linked_forms, linked_filled): (Vec<_>, Vec<_>) = linked.into_iter().unzip();
     let mut assembled = assemble::assemble(
-        &form.package,
+        package,
         &req,
-        Numbering { c_doc_type },
-        software,
+        Numbering {
+            c_doc_type: place.c_doc_type,
+        },
+        // The program's name («chekchek») in the head of every file. Every form XSD in
+        // engine/crates/regforms/xsd types SOFTWARE as plain `xs:string` (no length, no pattern).
+        Some(format!("chekchek {}", ctx.app().version())),
         filled,
-        linked,
+        linked_forms
+            .iter()
+            .map(|r| &r.package)
+            .zip(linked_filled)
+            .collect(),
     );
-    let mut state_problem = state_issue.as_ref().map(|i| i.message.clone());
-    if let Some(i) = state_issue {
-        assembled.issues.insert(0, i);
-    }
-    if let Some(last) = &exported_before {
-        let m = format!(
-            "Документ уже вивантажено у файл {} ({}, {}): повторно у журнал подань він не записується, файл можна завантажити з журналу",
-            last.file_name,
-            last.d_fill.format("%d.%m.%Y"),
-            last.status.label()
-        );
-        assembled.issues.push(Issue::notice(
-            &form.package.code,
-            Notice::new(RegformsNotice::AlreadyExported, m.clone()),
-        ));
-        state_problem = Some(m);
-    }
+    let state_problem = place.report(package, &mut assembled.issues);
     assembled.issues.extend(extra_issues);
-    // The deadline is the document's own one (the return after losing Дія Сіті status), otherwise
-    // that of the period kind (п. 49.18 ПКУ).
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    let deadline = if no_deadline {
-        None
-    } else {
-        match own_deadline {
-            Some(d) => Some(d),
-            None => form.package.deadline_for(ctx, &cal, &p.period)?,
-        }
-    };
-    let deadline_note = match own_note {
-        Some(n) => Some(n),
-        None => form.package.deadline_note_for(ctx, &cal, &p.period)?,
-    };
-    // Adds the notice of an annual form for a year whose books started after 1 January.
-    if let Some(n) = crate::year_start::notice(ctx, &form.package, &req)? {
-        assembled.issues.insert(
-            0,
-            Issue {
-                source: IssueSource::Data,
-                ..Issue::notice(&form.package.code, n)
-            },
-        );
-    }
-    // The official form was changed and its XSD is not published yet.
-    if let Some(n) = form
-        .package
-        .pending_edition_notice(&p.period, p.state, ctx.today())
-    {
-        assembled.issues.insert(
-            0,
-            Issue {
-                source: IssueSource::Data,
-                ..Issue::notice(&form.package.code, n)
-            },
-        );
-    }
-    let not_ended = period_not_ended(ctx, &p.period, deadline, form.package.format);
+
+    let (deadline, deadline_note) = own_term.or_of_period(ctx, package, &p.period)?;
+    let not_ended = period_not_ended(ctx, &p.period, deadline, package.format);
     let period_not_ended = not_ended.as_ref().map(|n| n.message().to_string());
-    if let Some(n) = not_ended {
-        assembled.issues.insert(
-            0,
-            Issue {
-                source: IssueSource::Data,
-                ..Issue::notice(&form.package.code, n)
-            },
-        );
+    // Each notice goes before the earlier ones: the period that has not ended comes first.
+    for n in [
+        // An annual form for a year whose books started after 1 January.
+        crate::year_start::notice(ctx, package, &req)?,
+        // The official form was changed and its XSD is not published yet.
+        package.pending_edition_notice(&p.period, p.state, ctx.today()),
+        not_ended,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assembled.issues.insert(0, data_notice(&package.code, n));
     }
+
     let confirm = assembled
         .issues
         .iter()
@@ -540,12 +416,12 @@ pub fn build(ctx: &ReadCtx<'_>, p: &BuildParams) -> Result<Built> {
         .collect();
     Ok(Built {
         fingerprint: fingerprint(&assembled.files),
-        form: form.package.code.clone(),
-        title: form.package.title.clone(),
+        form: package.code.clone(),
+        title: package.title.clone(),
         period: p.period,
         period_label: p.period.label(),
         state: p.state,
-        c_doc_type,
+        c_doc_type: place.c_doc_type,
         ok: assembled.passed(),
         assembled,
         deadline,
@@ -553,20 +429,240 @@ pub fn build(ctx: &ReadCtx<'_>, p: &BuildParams) -> Result<Built> {
         after_deadline: deadline.is_some_and(|d| ctx.today() > d),
         period_not_ended,
         confirm,
-        filed_before: match (&prior.last_fact, &prior.last) {
-            (Some(f), _) => Some(crate::filing::fact_text(f)),
-            (None, Some(s)) => Some(format!(
-                "файл {}, {} {}",
-                s.file_name,
-                s.state.label(),
-                s.status.label_for(form.package.format)
-            )),
-            (None, None) => None,
-        },
-        previous: prior.last,
+        filed_before: filed_before(&place.prior, package.format),
+        previous: place.prior.last,
         state_problem,
-        submission_key: req.submission_key.clone(),
+        submission_key: req.submission_key,
     })
+}
+
+/// A notice shown as a remark about the data of the form.
+fn data_notice(form: &str, n: Notice) -> Issue {
+    Issue {
+        source: IssueSource::Data,
+        ..Issue::notice(form, n)
+    }
+}
+
+/// Takes the errors of the fill function out of `filled`: they are listed after the issues of the
+/// assembled files.
+fn take_fill_errors(form: &str, filled: &mut Filled) -> Vec<Issue> {
+    std::mem::take(&mut filled.errors)
+        .into_iter()
+        .map(|(field, message)| {
+            let issue = Issue::error(IssueSource::Data, form, message);
+            if field.is_empty() {
+                issue
+            } else {
+                issue.at(&field)
+            }
+        })
+        .collect()
+}
+
+/// The linked forms this package files, filled for the same request. A form that is not described,
+/// not filled or not registered is an issue.
+fn linked_forms(
+    ctx: &ReadCtx<'_>,
+    package: &FormPackage,
+    req: &FillRequest,
+    filled: &Filled,
+    issues: &mut Vec<Issue>,
+) -> Vec<(Arc<RegisteredForm>, Filled)> {
+    let mut out = Vec::new();
+    for code in linked_codes(package, filled, issues) {
+        let Some(form) = registry::find(ctx, code) else {
+            // A defect of the build, not of the data (D10 of `RegForms::verify` reports it): the
+            // package without a form filed with it is not a file to send.
+            issues.push(Issue::error(
+                IssueSource::Data,
+                &package.code,
+                format!(
+                    "Форму {code}, яка подається разом з {}, у застосунку не зареєстровано: файл пакета без неї",
+                    package.code
+                ),
+            ));
+            continue;
+        };
+
+        let mut linked_req = req.clone();
+        linked_req.form = code.clone();
+        linked_req.linked_to = Some(package.code.clone());
+        match (form.fill)(ctx, &linked_req) {
+            Ok(f) => out.push((form, f)),
+            Err(e) => issues.push(Issue::error(
+                IssueSource::Data,
+                code,
+                format!("Пов'язану форму {code} не заповнено: {e}"),
+            )),
+        }
+    }
+    out
+}
+
+/// The codes of the linked forms to file: all of the package, or those the fill function chose.
+fn linked_codes<'p>(
+    package: &'p FormPackage,
+    filled: &Filled,
+    issues: &mut Vec<Issue>,
+) -> Vec<&'p String> {
+    let Some(chosen) = &filled.linked else {
+        return package.linked.iter().collect();
+    };
+    for code in chosen.iter().filter(|c| !package.linked.contains(c)) {
+        issues.push(Issue::error(
+            IssueSource::Data,
+            &package.code,
+            format!(
+                "Форму {code} не описано серед пов'язаних форм {} (FormPackage::linked)",
+                package.code
+            ),
+        ));
+    }
+    package
+        .linked
+        .iter()
+        .filter(|c| chosen.contains(c))
+        .collect()
+}
+
+/// The place of the package among the files already in the journal.
+struct JournalPlace {
+    prior: Prior,
+    c_doc_type: u32,
+    /// The requested state contradicts the journal (the period is already filed). This is not a
+    /// file error: the XML is checked on its own, and the export rejects it through
+    /// `state_problem` (1006). As an error it would read «Помилок: 1 — вивантаження неможливе»
+    /// right after a successful export.
+    state_conflict: Option<Issue>,
+    /// The file of the same document already in the journal.
+    exported_before: Option<journal::Submission>,
+}
+
+impl JournalPlace {
+    fn of(package: &FormPackage, p: &BuildParams, mut prior: Prior) -> Self {
+        // A document-based form that is already in the journal: the build is a preview of the same
+        // document (e.g. after its registration number was entered) with the same number, and the
+        // export refuses to file it twice.
+        // saturate: a package without its own head state is filed in the state of the submission
+        let state = package.head_state.unwrap_or(p.state);
+        let of_this_document =
+            |last: &journal::Submission| last.doc_id == p.doc_id && last.state == state;
+        if package.per_document.is_some()
+            && p.doc_id.is_some()
+            && let Some(last) = prior.last.clone().filter(of_this_document)
+        {
+            prior.max_doc_type = Some(last.c_doc_type);
+            return JournalPlace {
+                prior,
+                c_doc_type: last.c_doc_type,
+                state_conflict: None,
+                exported_before: Some(last),
+            };
+        }
+
+        let (c_doc_type, state_conflict) =
+            match numbering(&package.code, package.format, &p.period, p.state, &prior) {
+                Ok(n) => (n, None),
+                Err(m) => (
+                    match p.state {
+                        // The report already filed or exported: a preview and a print of it show
+                        // the number and the file name it was given.
+                        DocState::Original => 0,
+                        DocState::New | DocState::Clarifying => match prior.max_doc_type {
+                            Some(last) => (last + 1).min(99),
+                            // The first file of the period: none was filed before.
+                            None => 0,
+                        },
+                    },
+                    Some(data_notice(
+                        &package.code,
+                        Notice::new(RegformsNotice::StateConflictsJournal, m),
+                    )),
+                ),
+            };
+        JournalPlace {
+            prior,
+            c_doc_type,
+            state_conflict,
+            exported_before: None,
+        }
+    }
+
+    /// Adds what the journal says against the package to its issues; the message is the reason the
+    /// export refuses (`state_problem`).
+    fn report(&self, package: &FormPackage, issues: &mut Vec<Issue>) -> Option<String> {
+        if let Some(last) = &self.exported_before {
+            let m = format!(
+                "Документ уже вивантажено у файл {} ({}, {}): повторно у журнал подань він не записується, файл можна завантажити з журналу",
+                last.file_name,
+                last.d_fill.format("%d.%m.%Y"),
+                last.status.label()
+            );
+            issues.push(Issue::notice(
+                &package.code,
+                Notice::new(RegformsNotice::AlreadyExported, m.clone()),
+            ));
+            return Some(m);
+        }
+
+        let conflict = self.state_conflict.clone()?;
+        let m = conflict.message.clone();
+        issues.insert(0, conflict);
+        Some(m)
+    }
+}
+
+/// The filing term the fill function set for this document.
+struct OwnTerm {
+    deadline: Option<chrono::NaiveDate>,
+    none: bool,
+    note: Option<String>,
+}
+
+impl OwnTerm {
+    fn take(filled: &mut Filled) -> Self {
+        OwnTerm {
+            deadline: filled.deadline,
+            none: filled.no_deadline,
+            note: filled.deadline_note.take(),
+        }
+    }
+
+    /// The deadline and its note: the document's own ones (the return after losing Дія Сіті
+    /// status), otherwise those of the period kind (п. 49.18 ПКУ).
+    fn or_of_period(
+        self,
+        ctx: &ReadCtx<'_>,
+        package: &FormPackage,
+        period: &ReportPeriod,
+    ) -> Result<(Option<chrono::NaiveDate>, Option<String>)> {
+        let cal = engine::calendar::NormCalendar::load(ctx)?;
+        let deadline = match self.deadline {
+            Some(own) => Some(own),
+            None => package.deadline_for(ctx, &cal, period)?,
+        }
+        .filter(|_| !self.none);
+        let note = match self.note {
+            Some(own) => Some(own),
+            None => package.deadline_note_for(ctx, &cal, period)?,
+        };
+        Ok((deadline, note))
+    }
+}
+
+/// What is already filed or exported for the period, in words.
+fn filed_before(prior: &Prior, format: XmlFormat) -> Option<String> {
+    match (&prior.last_fact, &prior.last) {
+        (Some(f), _) => Some(crate::filing::fact_text(f)),
+        (None, Some(s)) => Some(format!(
+            "файл {}, {} {}",
+            s.file_name,
+            s.state.label(),
+            s.status.label_for(format)
+        )),
+        (None, None) => None,
+    }
 }
 
 /// The warning for a form built before the end of its reporting period. A declaration is filed for
@@ -835,6 +931,8 @@ pub fn export(
             },
         )?;
     }
+    let form = registry::require(&ctx.read(), &p.form)?;
+    form.package.exported(ctx, &p.org, &p.period)?;
     ctx.notify(crate::RegformsEntity::Regforms, package_id, "EXPORTED");
     Ok(package_id)
 }
@@ -893,6 +991,9 @@ pub fn set_status(
         receipt: receipt.filter(|r| accepted && !r.is_empty()),
         note,
     };
+    if let Some(on) = receipt.filed_on {
+        crate::filing::confirm_document(ctx, &s, on, receipt.receipt)?;
+    }
     journal::set_status(ctx, &s, &receipt, &now())?;
     ctx.notify(crate::RegformsEntity::Regforms, s.package_id, "CHANGED");
     Ok(s.package_id)

@@ -5,10 +5,10 @@
 //! it. The form runs it on a new draft (`onNew`) and on an accepted change of the kind, the basis
 //! or the date (`onChange`).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use engine::usecase::{Access, DocInput, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind};
+use module_sdk_ledger::usecase::{Access, DocInput, Rule, Target};
 use serde::Serialize;
 
 use crate::documents::capital_withdrawal::{
@@ -58,7 +58,7 @@ impl Query for CapitalWithdrawalFill {
             }
             fill_amounts(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledWithdrawal)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledWithdrawal)
         })
     }
 }

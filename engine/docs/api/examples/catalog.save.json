@@ -66,6 +66,124 @@
       }
     },
     {
+      "name": "Нова ціна в картці",
+      "description": "Сценарій «Реєстрація платником ПДВ заднім числом: перепроведення реалізації на 120 000,00 лишає погоджену ціну, хоча в картці вже 150 000,00», крок 3 «Нова ціна в картці»",
+      "params": [
+        {
+          "name": "type",
+          "value": "item"
+        },
+        {
+          "name": "version",
+          "value": 1
+        },
+        {
+          "name": "item",
+          "value": {
+            "id": "$dev",
+            "name": "Налагодження приладу",
+            "data": {
+              "kind": "SERVICE",
+              "unit": "$unit:pcs",
+              "vatRate": "20",
+              "defaultPrice": 150000
+            }
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$dev",
+          "type": "item",
+          "code": "00001",
+          "name": "Налагодження приладу",
+          "parent": null,
+          "parent$": null,
+          "isGroup": false,
+          "org": null,
+          "deletionMark": false,
+          "data": {
+            "kind": "SERVICE",
+            "unit": "$unit:pcs",
+            "vatRate": "20",
+            "defaultPrice": 150000,
+            "imported": false,
+            "packaged": false,
+            "exciseGoods": false,
+            "kind$": "Послуга",
+            "unit$": "шт",
+            "vatRate$": "20%"
+          },
+          "createdAt": "2026-12-05T10:00:00Z",
+          "updatedAt": "2026-12-05T10:00:00Z",
+          "version": 2,
+          "createdBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "updatedBy": {
+            "id": "$user:Система",
+            "name": "Система"
+          },
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            },
+            {
+              "id": "markDeletion",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "vatBenefitCode": {
+              "visible": false
+            },
+            "priceVat": {
+              "visible": false
+            },
+            "ordinaryPrice": {
+              "visible": false
+            },
+            "ordinaryPriceDate": {
+              "visible": false
+            },
+            "ordinaryPriceBasis": {
+              "visible": false
+            },
+            "exciseGoods": {
+              "visible": false
+            },
+            "diiaActivity": {
+              "visible": false
+            },
+            "exciseKind": {
+              "visible": false
+            },
+            "exciseLitres": {
+              "visible": false
+            },
+            "excisePieces": {
+              "visible": false
+            },
+            "exciseNetKg": {
+              "visible": false
+            }
+          }
+        }
+      },
+      "x-source": {
+        "case": "vat/status-registration-backdated-keeps-agreed-price",
+        "step": 3,
+        "implicit": false
+      }
+    },
+    {
       "name": "Агент створює контрагента з requestId «req-1»",
       "description": "Сценарій «Агент записує дані від імені людини — журнал «через ШІ-агента», ідемпотентний requestId, пробний запуск з проводками», крок 2 «Агент створює контрагента з requestId «req-1»»",
       "params": [
@@ -169,6 +287,9 @@
             },
             "fopRegistryDate": {
               "visible": false
+            },
+            "accountNumber": {
+              "visible": false
             }
           }
         }
@@ -176,195 +297,6 @@
       "x-source": {
         "case": "api/agent-write",
         "step": 2,
-        "implicit": false
-      }
-    },
-    {
-      "name": "Ціну договору в картці змінено на 600 000,00",
-      "description": "Сценарій «Собівартість послуг: ціна договору — з картки на момент закриття (перезакриття бере нову), валютний договір — як договір без ціни», крок 4 «Ціну договору в картці змінено на 600 000,00»",
-      "params": [
-        {
-          "name": "type",
-          "value": "contract"
-        },
-        {
-          "name": "version",
-          "value": 1
-        },
-        {
-          "name": "item",
-          "value": {
-            "id": "$contract",
-            "name": "Договір на впровадження системи № Д-9",
-            "data": {
-              "org": "$org",
-              "counterparty": "$client",
-              "kind": "SALE",
-              "vatMode": "EXCLUDED",
-              "contractPrice": 600000
-            }
-          }
-        }
-      ],
-      "result": {
-        "name": "result",
-        "value": {
-          "id": "$contract",
-          "type": "contract",
-          "code": "00001",
-          "name": "Договір на впровадження системи № Д-9",
-          "parent": null,
-          "parent$": null,
-          "isGroup": false,
-          "org": "$org",
-          "deletionMark": false,
-          "data": {
-            "org": "$org",
-            "counterparty": "$client",
-            "kind": "SALE",
-            "vatMode": "EXCLUDED",
-            "contractPrice": 600000,
-            "main": false,
-            "paymentDays": 0,
-            "supplyPlaceAbroad": false,
-            "loanUse": "OPERATING",
-            "manualFields": [
-              "vatMode"
-            ],
-            "derivedValues": {
-              "kind": "SALE",
-              "currency": "$currency:UAH",
-              "activity": "OPERATING"
-            },
-            "currency": "$currency:UAH",
-            "activity": "OPERATING",
-            "org$": "ТОВ «Тестова організація»",
-            "counterparty$": "ТОВ «Дельта-Банк Сервіс»",
-            "kind$": "З покупцем",
-            "currency$": "UAH Гривня",
-            "vatMode$": "ПДВ зверху ціни",
-            "activity$": "Операційна",
-            "loanUse$": "Операційна діяльність"
-          },
-          "createdAt": "2026-02-28T10:00:00Z",
-          "updatedAt": "2026-02-28T10:00:00Z",
-          "version": 2,
-          "createdBy": {
-            "id": "$user:Система",
-            "name": "Система"
-          },
-          "updatedBy": {
-            "id": "$user:Система",
-            "name": "Система"
-          },
-          "availableActions": [
-            {
-              "id": "create",
-              "enabled": true
-            },
-            {
-              "id": "edit",
-              "enabled": true
-            },
-            {
-              "id": "markDeletion",
-              "enabled": true
-            }
-          ],
-          "fieldStates": {
-            "vatExemptBasis": {
-              "visible": false
-            },
-            "vatBenefitCode": {
-              "visible": false
-            },
-            "defenceStateContract": {
-              "visible": false
-            },
-            "vatModeConfirmed": {
-              "visible": false
-            },
-            "account": {
-              "visible": false
-            },
-            "principal": {
-              "visible": false
-            },
-            "rate": {
-              "visible": false
-            },
-            "overdueRate": {
-              "visible": false
-            },
-            "dayCount": {
-              "visible": false
-            },
-            "interestMethod": {
-              "visible": false
-            },
-            "startDate": {
-              "visible": false
-            },
-            "maturityDate": {
-              "visible": false
-            },
-            "scheduleMethod": {
-              "visible": false
-            },
-            "paymentsCount": {
-              "visible": false
-            },
-            "paymentDay": {
-              "visible": false
-            },
-            "firstPaymentDate": {
-              "visible": false
-            },
-            "depositAccount": {
-              "visible": false
-            },
-            "asset": {
-              "visible": false
-            },
-            "fairValue": {
-              "visible": false
-            },
-            "paymentAmount": {
-              "visible": false
-            },
-            "ownershipTransfer": {
-              "visible": false
-            },
-            "objectValue": {
-              "visible": false
-            },
-            "expense": {
-              "visible": false
-            },
-            "incomeAccount": {
-              "visible": false
-            },
-            "interestExpenseItem": {
-              "visible": false
-            },
-            "commissionFeePercent": {
-              "visible": false
-            },
-            "reportTermDays": {
-              "visible": false
-            },
-            "loanUse": {
-              "visible": false
-            },
-            "vatMode": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            }
-          }
-        }
-      },
-      "x-source": {
-        "case": "closing/services-contract-price-as-in-card-and-currency",
-        "step": 4,
         "implicit": false
       }
     }

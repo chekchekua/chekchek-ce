@@ -5,7 +5,7 @@
 //! * [`costing_state`]: the costing state of a key replayed from the stored events (the costing
 //!   port, the write-down estimate, the balance by batch);
 //! * `costing_events`: a key's events for the calculator `inventory.costing`, from the core's
-//!   valuation storage (`engine::stock::store`);
+//!   valuation storage (`module_sdk_ledger::stock::store`);
 //! * `costing_checkpoints`: the calculator's checkpoints (the module's own table) and the keys it
 //!   values;
 //! * [`negative_stock`]: the items with a negative balance in the warehouses (the signal «Від'ємні

@@ -10,9 +10,9 @@
 //! own role adds its person with its own part (`DemoPerson::own`). The list is the table
 //! «Демо-люди» in the help file `engine/docs/help/19-admin.md`.
 
-use engine::access::roles;
-use engine::demo::{Demo, DemoPart, DemoPerson};
-use engine::{ModuleBuilder, Result};
+use module_sdk_ledger::access::roles;
+use module_sdk_ledger::demo::{Demo, DemoPart, DemoPerson};
+use module_sdk_ledger::{ModuleBuilder, Result};
 
 use super::TEMPLATES;
 
@@ -93,11 +93,11 @@ mod tests {
         assert_eq!(roles.len(), PEOPLE.len());
         let mut names: Vec<String> = PEOPLE
             .iter()
-            .map(|p| engine::users::name_key(p.name))
+            .map(|p| module_sdk_ledger::users::name_key(p.name))
             .collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), PEOPLE.len());
-        assert!(!roles.contains(&engine::access::roles::ADMINISTRATOR.code()));
+        assert!(!roles.contains(&module_sdk_ledger::access::roles::ADMINISTRATOR.code()));
     }
 }

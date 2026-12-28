@@ -11,11 +11,11 @@
 //! ordinary mode is a buyer like any other. A payment «Не є об'єктом» writes nothing (not an
 //! object, ст. 196 ПКУ).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::documents::money_common::shared::{MoneyShared, PaymentRate, id_at};
 use crate::model::ops::Op;
-use engine::vat::PaymentVatRate;
+use module_sdk_ledger::vat::PaymentVatRate;
 
 /// Whether a customer payment (or its refund) at the rate «Звільнено від ПДВ» is a first event of
 /// the exempt supply: the organization is a VAT payer on the date, and the contract is not an
@@ -29,7 +29,7 @@ pub(super) fn first_event(ctx: &dyn BoundedReads, doc: &Document, op: Op) -> Res
     }
     // An export contract: the first event is not the payment (п. 187.11 ПКУ).
     if let Some(c) = id_at(&doc.header, MoneyShared::F.contract)?
-        && engine::core_catalogs::is_export_contract(ctx, &c)?
+        && module_sdk_ledger::core_catalogs::is_export_contract(ctx, &c)?
     {
         return Ok(false);
     }

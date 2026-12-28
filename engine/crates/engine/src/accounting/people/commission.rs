@@ -20,7 +20,7 @@
 //! materially responsible person of the document is never a member (Положення № 879 розд. II
 //! п. 2.4: that person gives the receipt and signs separately; they are compared by employee
 //! record, not by the words of a name). Without a flag the first member chairs (the forms print
-//! that member first).
+//! that member first), and the posting says so ([`chairman_notice`]).
 //!
 //! The documents declare the table
 //! `#[table(label = COMMISSION_LABEL)] pub commission: Vec<CommissionMember>` and call
@@ -33,10 +33,12 @@ use kernel::{Date, Id};
 
 use super::EMPLOYED_ON;
 use crate::ctx::ReadCtx;
+use crate::document::Document;
 use crate::error::{FieldError, Result};
 use crate::kinds::Employee;
 use crate::meta::{ChoiceContextKey, FieldMeta, PartyMeta, PartyRole};
-use crate::typed::{DocFields, FieldSet, Ref, TableId};
+use crate::notice::{EngineRecordNotice, Notice};
+use crate::typed::{DocFields, FieldSet, Ref, TableId, TypedRow};
 
 /// The label of the commission table in every document.
 pub const COMMISSION_LABEL: &str = "Склад комісії";
@@ -124,6 +126,35 @@ pub fn check_commission(
             }
         }
     }
+}
+
+/// The notice of a posted document whose commission has no chairman marked: the forms would print
+/// the first member as the chairman, and nobody would know. It asks every document type, so a new
+/// act with a commission needs nothing of its own.
+pub(crate) fn chairman_notice(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Vec<Notice>> {
+    let f = CommissionMember::F;
+    let mut first: Option<Ref<Employee>> = None;
+    for row in doc.rows(COMMISSION_TABLE) {
+        if row.read(f.chairman)? == Some(true) {
+            return Ok(Vec::new());
+        }
+        if first.is_none() {
+            first = row.read(f.employee)?;
+        }
+    }
+    let Some(first) = first else {
+        return Ok(Vec::new());
+    };
+    let name = ctx.repr(&first.to_string())?;
+    Ok(vec![Notice::on(
+        EngineRecordNotice::CommissionWithoutChairman,
+        FieldError::new(
+            format!("{COMMISSION_TABLE}[0].{}", f.chairman.name()),
+            format!(
+                "{COMMISSION_LABEL}: голову не позначено. У друкованій формі головою буде перший у таблиці — «{name}»; якщо голова інший, поставте позначку «Голова комісії» в його рядку"
+            ),
+        ),
+    )])
 }
 
 /// The members in the order of the forms: the chairman first (the member marked, else the first

@@ -7,8 +7,8 @@
 //! «комоди × 4» fill one document, and filling the same product again does not double it (as BAS
 //! «Заповнити за нормами» по кількох виробах).
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::{MaterialIssueHeader, MaterialIssueLine, MaterialIssueTables};
 use crate::documents::common::spec_of;
@@ -20,7 +20,7 @@ pub(crate) fn fill_by_spec(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> 
     let l = MaterialIssueLine::F;
     let mut errors = Vec::new();
     let product = doc.header.read(f.product)?;
-    // saturate: a blank field of a draft counts as zero, as in the form and in the recalculation
+    // saturate: a blank output quantity is refused below, as zero is
     let qty = doc.header.read(f.output_qty)?.unwrap_or(Qty::ZERO);
     if product.is_none() {
         errors.push(FieldError::new(
@@ -44,7 +44,7 @@ pub(crate) fn fill_by_spec(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> 
             format!(
                 "Для «{}» немає специфікації на {}: створіть її в довіднику «Специфікації»",
                 ctx.repr(&product.to_string())?,
-                kernel::format_date_ua(doc.date)
+                module_sdk_ledger::kernel::format_date_ua(doc.date)
             ),
         ));
     };

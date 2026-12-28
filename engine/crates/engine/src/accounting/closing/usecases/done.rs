@@ -297,6 +297,7 @@ mod tests {
             doc_id: None,
             lock_date: None,
             error: None,
+            held_back: None,
             steps: vec![step],
         };
         let done = MonthCloseDone::of(&report).unwrap();

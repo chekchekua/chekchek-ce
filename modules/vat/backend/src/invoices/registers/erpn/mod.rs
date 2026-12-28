@@ -5,16 +5,20 @@ pub mod data_table;
 pub mod deadline_lines;
 pub mod demo_model;
 pub mod penalty;
+pub mod requisites;
 pub mod simulator;
+pub mod status_lines;
 
 use chrono::NaiveDate;
-use engine::codes::CodeEnum;
-use engine::prelude::*;
-use rusqlite::{OptionalExtension, params};
+use module_sdk_ledger::meta::derived::{BASIS, DERIVED, MANUAL};
+use module_sdk_ledger::own;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::retired_unit_codes;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::rates::ua_date;
+use crate::model::schema::{ERPN_LOG_ENTRIES, ERPN_STATUSES};
 
 /// State of a document in the (simulated) Unified Register of Tax Invoices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
@@ -35,7 +39,7 @@ pub enum ErpnStatus {
 /// The document states stored in the register (`pri_vat_erpn_statuses.status`): an open list (a new
 /// state may be added to the register) and the only place where their codes are written. Every
 /// state is stored: posting a document writes «не подано», and a submission replaces it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum ErpnStored {
     #[value(code = "NOT_SUBMITTED")]
     NotSubmitted,
@@ -81,18 +85,6 @@ impl ErpnStatus {
 
     pub fn code(self) -> &'static str {
         self.stored().code()
-    }
-
-    pub fn parse(s: &str) -> ErpnStatus {
-        match ErpnStored::parse(s) {
-            Some(ErpnStored::Registered) => ErpnStatus::Registered,
-            Some(ErpnStored::Suspended) => ErpnStatus::Suspended,
-            Some(ErpnStored::Rejected) => ErpnStatus::Rejected,
-            Some(ErpnStored::AwaitingBuyer) => ErpnStatus::AwaitingBuyer,
-            // The CHECK of the column keeps other codes out, so a stored code is always one of the
-            // list.
-            Some(ErpnStored::NotSubmitted) | None => ErpnStatus::NotSubmitted,
-        }
     }
 
     pub fn label(self) -> &'static str {
@@ -161,6 +153,18 @@ impl Submitted {
     }
 }
 
+impl From<ErpnStored> for ErpnStatus {
+    fn from(s: ErpnStored) -> ErpnStatus {
+        match s {
+            ErpnStored::NotSubmitted => ErpnStatus::NotSubmitted,
+            ErpnStored::Registered => ErpnStatus::Registered,
+            ErpnStored::Suspended => ErpnStatus::Suspended,
+            ErpnStored::Rejected => ErpnStatus::Rejected,
+            ErpnStored::AwaitingBuyer => ErpnStatus::AwaitingBuyer,
+        }
+    }
+}
+
 impl From<Submitted> for ErpnStatus {
     fn from(s: Submitted) -> ErpnStatus {
         s.status()
@@ -180,14 +184,23 @@ pub struct Submission {
     pub snapshot: String,
 }
 
+/// What the register keeps of a submitted document: the content that must not change after the
+/// submission, and the requisites it was submitted with ([`requisites`]).
+pub fn snapshot(doc: &Document, requisites: &requisites::Requisites) -> Result<String> {
+    let mut kept = content(doc);
+    kept[requisites::KEY] = serde_json::to_value(requisites)?;
+    Ok(kept.to_string())
+}
+
 /// Content of a document that must not change after submission.
-pub fn snapshot(doc: &Document) -> String {
+fn content(doc: &Document) -> Value {
     // The marks of derived fields («змінено вручну», the values the rules gave) are not part of the
     // document's content: a resave that only records them changes nothing that was registered.
     let strip = |map: &Row| -> Row {
         let mut m = map.clone();
-        m.remove(engine::meta::derived::MANUAL);
-        m.remove(engine::meta::derived::DERIVED);
+        m.remove(MANUAL);
+        m.remove(DERIVED);
+        m.remove(BASIS);
         m
     };
     let tables: serde_json::Map<String, Value> = doc
@@ -199,7 +212,6 @@ pub fn snapshot(doc: &Document) -> String {
         })
         .collect();
     json!({"date": doc.date, "number": doc.number, "header": strip(&doc.header), "tables": tables})
-        .to_string()
 }
 
 fn now_ts(ctx: &WriteCtx<'_>) -> String {
@@ -208,47 +220,39 @@ fn now_ts(ctx: &WriteCtx<'_>) -> String {
 
 /// A document's submission: its stored state, if it is anything other than «не подано» (the state
 /// its posting writes). `None` if it was never submitted, posted or not.
-pub fn submission(ctx: &dyn engine::BoundedReads, doc_id: &Id) -> Result<Option<Submission>> {
-    Ok(ctx
-        .own_tables()
-        .prepare_cached(
-            "SELECT doc_id, status, reason, submitted_at, registered_at, reg_number, explanation, snapshot
+pub fn submission(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc_id: &Id,
+) -> Result<Option<Submission>> {
+    ctx.own_tables().first(
+        "SELECT doc_id, status, reason, submitted_at, registered_at, reg_number, explanation, snapshot
              FROM pri_vat_erpn_statuses WHERE doc_id = ?1 AND status <> ?2",
-        )?
-        .query_row(
-            params![doc_id, ErpnStatus::NotSubmitted.code()],
-            submission_row,
-        )
-        .optional()?)
+        own::params![doc_id, ErpnStatus::NotSubmitted.code()],
+        submission_row,
+    )
 }
 
 /// [`submission`] of a document of `org`. The row is read as the organization's (`own_tables_of`; a
 /// row moves with its document, [`keep_in_step`]), because a remembered read of the deadlines is
 /// scoped to its organization (Memo).
 pub fn submission_in(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
-    doc: engine::typed::AnyDocRef,
+    doc: module_sdk_ledger::typed::AnyDocRef,
 ) -> Result<Option<Submission>> {
     let not_submitted = ErpnStatus::NotSubmitted.code();
-    Ok(ctx
-        .own_tables_of(org)
-        .prepare_cached(
-            "SELECT doc_id, status, reason, submitted_at, registered_at, reg_number, explanation, snapshot
+    ctx.own_tables_of(org).first(
+        "SELECT doc_id, status, reason, submitted_at, registered_at, reg_number, explanation, snapshot
              FROM pri_vat_erpn_statuses WHERE org_id = :org AND doc_id = :doc AND status <> :status",
-        )?
-        .query_row(&[(":doc", &doc.0), (":status", &not_submitted)], submission_row)
-        .optional()?)
+        &[(":doc", &doc.0), (":status", &not_submitted)],
+        submission_row,
+    )
 }
 
-fn submission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Submission> {
-    let status: String = r.get(1)?;
-    let status = ErpnStatus::parse(&status).submitted().ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            1,
-            rusqlite::types::Type::Text,
-            format!("«{status}» — не стан поданого документа").into(),
-        )
+fn submission_row(r: &own::Row<'_>) -> Result<Submission> {
+    let status = r.code::<ErpnStored>(1)?;
+    let status = ErpnStatus::from(status).submitted().ok_or_else(|| {
+        Error::internal(format!("«{}» — не стан поданого документа", status.code()))
     })?;
     Ok(Submission {
         doc_id: r.get(0)?,
@@ -266,28 +270,34 @@ fn submission_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Submission> {
 /// With it a return for the period takes the decreasing adjustments by their registration without
 /// reading every adjustment in the history.
 pub fn registered_between(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
 ) -> Result<Vec<Id>> {
     // The rows of the organization (`own_tables_of`): a remembered read is of its organization.
-    let mut stmt = ctx.own_tables_of(org).prepare_cached(
+    let registered = ErpnStored::Registered.code();
+    ctx.own_tables_of(org).rows(
         "SELECT doc_id FROM pri_vat_erpn_statuses
           WHERE org_id = :org AND registered_at >= :first AND registered_at <= :last
             AND status = :status
           ORDER BY doc_id",
-    )?;
-    let registered = ErpnStored::Registered.sql();
-    let rows = stmt.query_map(
         &[(":first", &from), (":last", &to), (":status", &registered)],
         |r| r.get(0),
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    )
+}
+
+/// When the state of a document was stored (a timestamp of the journal).
+fn stored_at(ctx: &dyn module_sdk_ledger::BoundedReads, doc_id: &Id) -> Result<Option<String>> {
+    ctx.own_tables().first(
+        "SELECT updated_at FROM pri_vat_erpn_statuses WHERE doc_id = ?1",
+        own::params![doc_id],
+        |r| r.get(0),
+    )
 }
 
 /// Status of a document (`NotSubmitted` when it was never submitted).
-pub fn status_of(ctx: &dyn engine::BoundedReads, doc_id: &Id) -> Result<ErpnStatus> {
+pub fn status_of(ctx: &dyn module_sdk_ledger::BoundedReads, doc_id: &Id) -> Result<ErpnStatus> {
     Ok(submission(ctx, doc_id)?
         .map(|r| r.status.status())
         // saturate: a document never submitted has no record: «не подано»
@@ -298,15 +308,14 @@ pub fn status_of(ctx: &dyn engine::BoundedReads, doc_id: &Id) -> Result<ErpnStat
 /// document never submitted). Only the rule that checks the rows ([`crate::control::rules::state`])
 /// reads the row itself; every other reader asks for the [`submission`].
 pub(crate) fn stored_status(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc_id: &Id,
 ) -> Result<Option<ErpnStatus>> {
-    Ok(ctx
-        .own_tables()
-        .prepare_cached("SELECT status FROM pri_vat_erpn_statuses WHERE doc_id = ?1")?
-        .query_row([doc_id], |r| r.get::<_, String>(0))
-        .optional()?
-        .map(|s| ErpnStatus::parse(&s)))
+    ctx.own_tables().first(
+        "SELECT status FROM pri_vat_erpn_statuses WHERE doc_id = ?1",
+        own::params![doc_id],
+        |r| Ok(r.code::<ErpnStored>(0)?.into()),
+    )
 }
 
 /// An organization's documents that are not registered in ЄРПН (not submitted, suspended, not
@@ -315,25 +324,22 @@ pub(crate) fn stored_status(
 /// gets its row from the posting ([`keep_in_step`]), so every posted document that is not
 /// registered is here. An unposted one can appear only with a submission state (not accepted).
 pub(crate) fn unregistered(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
 ) -> Result<Vec<(Id, ErpnStatus)>> {
     let [a, b, c, d] = ErpnStatus::UNREGISTERED.map(ErpnStatus::code);
     // Reads the organization's rows (`own_tables_of`): the panel's remembered read of the deadlines
     // is scoped to its organization (Memo).
-    let mut stmt = ctx.own_tables_of(org).prepare_cached(
+    ctx.own_tables_of(org).rows(
         "SELECT doc_id, status FROM pri_vat_erpn_statuses
           WHERE org_id = :org AND status IN (:a, :b, :c, :d)",
-    )?;
-    let rows = stmt.query_map(&[(":a", &a), (":b", &b), (":c", &c), (":d", &d)], |r| {
-        let status: String = r.get(1)?;
-        Ok((r.get(0)?, ErpnStatus::parse(&status)))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        &[(":a", &a), (":b", &b), (":c", &c), (":d", &d)],
+        |r| Ok((r.get(0)?, r.code::<ErpnStored>(1)?.into())),
+    )
 }
 
 /// Keeps the state «не подано» in step with the books, in the posting's transaction
-/// ([`engine::document::DocumentType::after`] of the tax invoice and the adjustment). A posted
+/// (`engine::document::DocumentType::after` of the tax invoice and the adjustment). A posted
 /// document not marked for deletion has a row, «не подано» unless it was submitted; an unposted or
 /// marked one has no «не подано» row. This never touches a submission state: only [`store`] (the
 /// simulator, M.E.Doc) changes it. Both writes are single statements on the key under the call's
@@ -341,7 +347,7 @@ pub(crate) fn unregistered(
 /// each other's state: the submission comes either before (the posting keeps it, `DO NOTHING`
 /// except for the organization) or after (it replaces «не подано»). The module's rows are written
 /// through the writer for the module's own tables as state that no reader across documents sees
-/// (`keep_own_of`: [`submission`] skips «не подано», and the registrations of a period read only
+/// (`keep_rows_of`: [`submission`] skips «не подано», and the registrations of a period read only
 /// `REGISTERED`), from the document date.
 ///
 /// A document moved to another organization takes its row with it (`SET org_id`) or, if saved
@@ -352,26 +358,26 @@ pub(crate) fn unregistered(
 pub(crate) fn keep_in_step(ctx: &mut WriteCtx<'_>, doc: &Document) -> Result<()> {
     let not_submitted = ErpnStatus::NotSubmitted.code();
     let from = ChangeFrom::Date(doc.date);
-    let table = crate::model::schema::ERPN_STATUSES;
+    let table = ERPN_STATUSES;
     let left = if doc.is_posted() && !doc.deletion_mark {
         let now = now_ts(ctx);
-        ctx.keep_own_of(table, doc, from, |own| {
-            let left = row_left(own, doc, None)?;
-            own.execute(
+        ctx.keep_rows_of(table, doc, from, |rows| {
+            let left = row_left(rows, doc, None)?;
+            rows.execute(
                 "INSERT INTO pri_vat_erpn_statuses(doc_id, org_id, status, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(doc_id) DO UPDATE SET org_id = excluded.org_id
                   WHERE pri_vat_erpn_statuses.org_id <> excluded.org_id",
-                params![doc.id, doc.org, not_submitted, now],
+                own::params![doc.id, doc.org, not_submitted, now],
             )?;
             Ok(left)
         })?
     } else {
-        ctx.keep_own_of(table, doc, from, |own| {
-            let left = row_left(own, doc, Some(not_submitted))?;
-            own.execute(
+        ctx.keep_rows_of(table, doc, from, |rows| {
+            let left = row_left(rows, doc, Some(not_submitted))?;
+            rows.execute(
                 "DELETE FROM pri_vat_erpn_statuses WHERE doc_id = ?1 AND status = ?2",
-                params![doc.id, not_submitted],
+                own::params![doc.id, not_submitted],
             )?;
             Ok(left)
         })?
@@ -386,18 +392,13 @@ pub(crate) fn keep_in_step(ctx: &mut WriteCtx<'_>, doc: &Document) -> Result<()>
 
 /// The organization of `doc`'s row (with state `status`, if given) if it is not the document's
 /// organization, that is, when the document was moved to another organization ([`keep_in_step`]).
-fn row_left(
-    own: &OwnConn<'_>,
-    doc: &Document,
-    status: Option<&str>,
-) -> rusqlite::Result<Option<Id>> {
-    own.query_row(
+fn row_left(rows: &own::Writer<'_>, doc: &Document, status: Option<&str>) -> Result<Option<Id>> {
+    rows.first(
         "SELECT org_id FROM pri_vat_erpn_statuses
           WHERE doc_id = ?1 AND org_id <> ?2 AND (?3 IS NULL OR status = ?3)",
-        params![doc.id, doc.org, status],
+        own::params![doc.id, doc.org, status],
         |r| r.get(0),
     )
-    .optional()
 }
 
 /// Stores the state of a submission and appends a history record (a receipt).
@@ -408,11 +409,12 @@ pub fn store(ctx: &mut WriteCtx<'_>, org: &Id, rec: &Submission, action: &str) -
     // The state of a submission changes what a month's supplies read (a decreasing adjustment
     // counts in the month of its date or of its registration), and so the ст. 199 ПКУ share of
     // every purchase of that month and later. So the change is recorded from the first day of the
-    // earlier month, for every key of the readers across documents (`write_own_of`).
+    // earlier month, for every key of the readers across documents (`write_rows_of`).
     let doc = ctx.document(&rec.doc_id)?;
-    let from = ChangeFrom::Date(kernel::Period::of(doc.date.min(on)).first_day());
-    ctx.write_own_of(crate::model::schema::ERPN_STATUSES, &doc, from, |own| {
-                own.execute(
+    let from =
+        ChangeFrom::Date(module_sdk_ledger::kernel::Period::of(doc.date.min(on)).first_day());
+    ctx.write_rows_of(ERPN_STATUSES, &doc, from, |rows| {
+                rows.execute(
                     "INSERT INTO pri_vat_erpn_statuses(doc_id, org_id, status, reason, submitted_at, registered_at, reg_number,
                                                  explanation, snapshot, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -421,7 +423,7 @@ pub fn store(ctx: &mut WriteCtx<'_>, org: &Id, rec: &Submission, action: &str) -
                          registered_at = excluded.registered_at, reg_number = excluded.reg_number,
                          explanation = excluded.explanation, snapshot = excluded.snapshot,
                          updated_at = excluded.updated_at",
-                    params![
+                    own::params![
                         rec.doc_id,
                         org,
                         rec.status.code(),
@@ -435,31 +437,78 @@ pub fn store(ctx: &mut WriteCtx<'_>, org: &Id, rec: &Submission, action: &str) -
                     ],
                 )
     })?;
-    ctx.write_own(crate::model::schema::ERPN_LOG_ENTRIES, Some(org), from, |own| {
-                own.execute(
+    ctx.write_rows(ERPN_LOG_ENTRIES, Some(org), from, |rows| {
+                rows.execute(
                     "INSERT INTO pri_vat_erpn_log_entries(doc_id, on_date, action, status, reason, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![rec.doc_id, on, action, rec.status.code(), rec.reason, now],
+                    own::params![rec.doc_id, on, action, rec.status.code(), rec.reason, now],
                 )
     })?;
-    ctx.notify(engine::audit::AuditEntity::Document, rec.doc_id, "CHANGED");
+    ctx.notify(
+        module_sdk_ledger::audit::AuditEntity::Document,
+        rec.doc_id,
+        "CHANGED",
+    );
+    Ok(())
+}
+
+/// Seeder `vat.retired_unit_codes`: the content kept at the submission follows the documents, whose
+/// codes of the retired column «VIN / IMEI» moved into the descriptions of the rows or the comment
+/// ([`module_sdk_ledger::vat::retired_unit_codes`]); otherwise [`check_unchanged`] would take every
+/// such document for a changed one.
+pub(crate) fn move_unit_codes(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    let kept: Vec<(Id, String)> = ctx.read().own_tables().rows(
+        "SELECT doc_id, snapshot FROM pri_vat_erpn_statuses
+         WHERE instr(snapshot, '\"unitCodes') > 0 ORDER BY doc_id",
+        own::params![],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    for (id, snapshot) in kept {
+        let mut content: Value = serde_json::from_str(&snapshot)?;
+        if let Some(header) = content["header"].as_object_mut() {
+            header.remove("unitCodesShown");
+        }
+        for row in content["tables"]
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|tables| tables.values_mut())
+            .filter_map(Value::as_array_mut)
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            if retired_unit_codes::corrects_a_row(row) {
+                retired_unit_codes::drop_codes(row);
+            } else {
+                retired_unit_codes::to_description(row);
+            }
+            row.remove(MANUAL);
+            row.remove(BASIS);
+        }
+        let doc = ctx.document(&id)?;
+        ctx.keep_rows_of(ERPN_STATUSES, &doc, ChangeFrom::Date(doc.date), |rows| {
+            rows.execute(
+                "UPDATE pri_vat_erpn_statuses SET snapshot = ?2 WHERE doc_id = ?1",
+                own::params![id, content.to_string()],
+            )
+        })?;
+    }
     Ok(())
 }
 
 /// History of receipts of a document, oldest first: `(date, action, status, reason)`.
 pub fn history(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc_id: &Id,
 ) -> Result<Vec<(NaiveDate, String, ErpnStatus, String)>> {
     // Reads the module's own log by the document key.
-    let mut stmt = ctx.own_tables().prepare_cached(
+    ctx.own_tables().rows(
         "SELECT on_date, action, status, reason FROM pri_vat_erpn_log_entries WHERE doc_id = ?1 ORDER BY id",
-    )?;
-    let rows = stmt.query_map([doc_id], |r| {
-        let status: String = r.get(2)?;
-        Ok((r.get(0)?, r.get(1)?, ErpnStatus::parse(&status), r.get(3)?))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        own::params![doc_id],
+        |r| {
+            let status = r.code::<ErpnStored>(2)?.into();
+            Ok((r.get(0)?, r.get(1)?, status, r.get(3)?))
+        },
+    )
 }
 
 /// A readable description of an ERPN state that freezes the document
@@ -481,7 +530,11 @@ fn frozen_state(rec: &Submission) -> Option<String> {
 
 /// Fails when a document registered in ЄРПН (or under review, or awaiting the buyer) is about
 /// to be unposted or marked for deletion: the register already holds it.
-pub fn check_can_unpost(ctx: &dyn engine::BoundedReads, doc: &Document, what: &str) -> Result<()> {
+pub fn check_can_unpost(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    what: &str,
+) -> Result<()> {
     let Some(rec) = submission(ctx, &doc.id)? else {
         return Ok(());
     };
@@ -496,16 +549,22 @@ pub fn check_can_unpost(ctx: &dyn engine::BoundedReads, doc: &Document, what: &s
 
 /// Fails when a submitted document was changed after submission (registered, suspended or
 /// awaiting the buyer). Reposting an unchanged document is allowed.
-pub fn check_unchanged(ctx: &dyn engine::BoundedReads, doc: &Document, what: &str) -> Result<()> {
+pub fn check_unchanged(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    what: &str,
+) -> Result<()> {
     let Some(rec) = submission(ctx, &doc.id)? else {
         return Ok(());
     };
     let Some(state) = frozen_state(&rec) else {
         return Ok(());
     };
-    let stored: Value = serde_json::from_str(&rec.snapshot)?;
-    let current: Value = serde_json::from_str(&snapshot(doc))?;
-    if stored == current {
+    let mut stored: Value = serde_json::from_str(&rec.snapshot)?;
+    if let Some(kept) = stored.as_object_mut() {
+        kept.remove(requisites::KEY);
+    }
+    if stored == content(doc) {
         return Ok(());
     }
     Err(Error::business(format!(
@@ -521,7 +580,8 @@ mod tests {
     #[test]
     fn status_codes_round_trip() {
         for s in ErpnStatus::ALL {
-            assert_eq!(ErpnStatus::parse(s.code()), s);
+            assert_eq!(ErpnStatus::from(s.stored()), s);
+            assert_eq!(ErpnStored::parse(s.code()), Some(s.stored()));
             assert!(!s.label().is_empty());
             assert_eq!(serde_json::to_value(s).unwrap(), json!(s.code()));
             // A submitted state maps to the same state, and «не подано» to none.

@@ -2,9 +2,9 @@
 //!
 //! * **Its own print form** for every document type of the module (ст. 9 Закону 996-XIV: a primary
 //!   document has mandatory details): a default form of the module that targets the type. A type
-//!   that does not print yet is a gap in the product: the module names it with the finding that
-//!   records it ([`crate::Manifest::unprinted`]). An exception for a type that does print, or that
-//!   the module does not register, is an error too: the exception goes away with the gap.
+//!   that no norm asks to print is named by the module with the reason
+//!   ([`crate::Manifest::unprinted`], [`crate::platform::manifest::NoPrintForm`]). An exception for
+//!   a type that does print, or that the module does not register, is an error too.
 //! * **The marker of the type** (`m.document(X).typed::<K>()`): the body is read by its structure,
 //!   and the fields are types, not strings.
 //! * **A place in the menu** for every document type and report of the module (the same rule as
@@ -62,7 +62,8 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
                     format!(
                         "тип документа «{code}»: немає власної типової друкованої форми \
                          (ст. 9 Закону 996-XIV) — оголосіть її \
-                         (`m.document(X).print(f)` або `m.print_form(f)`)"
+                         (`m.document(X).print(f)` або `m.print_form(f)`) або назвіть причину, \
+                         з якої її немає (`Manifest::unprinted`, `NoPrintForm`)"
                     ),
                 ));
             }

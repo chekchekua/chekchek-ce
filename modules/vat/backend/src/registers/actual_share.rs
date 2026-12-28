@@ -5,12 +5,12 @@
 //! The recalculation changes the liabilities charged on the purchases of the year, so whatever reads
 //! what is left of their credit depends on it (the VAT of a payable written off,
 //! `vat_return::queries::declaration::write_off`). The calculators that read it declare the register
-//! ([`engine::Reads::info`]): posting or unposting a recalculation replays them, whichever document
-//! was entered first.
+//! ([`module_sdk_ledger::Reads::info`]): posting or unposting a recalculation replays them,
+//! whichever document was entered first.
 
-use engine::DimFormat;
-use engine::typed::{InfoRecordValue, RegisterRecord};
-use kernel::VatCreditCoef;
+use module_sdk_ledger::DimFormat;
+use module_sdk_ledger::kernel::VatCreditCoef;
+use module_sdk_ledger::typed::{InfoRecordValue, RegisterRecord};
 
 /// The actual share of one year.
 #[derive(RegisterRecord, Debug, Clone, PartialEq, Eq)]
@@ -31,6 +31,6 @@ pub struct ActualShareRecord {
 pub const ACTUAL_SHARE: &str = <ActualShareRecord as InfoRecordValue>::CODE;
 
 /// The definition of the register.
-pub fn register_def() -> engine::info_meta::InfoRegisterDef {
+pub fn register_def() -> module_sdk_ledger::info_meta::InfoRegisterDef {
     ActualShareRecord::info_def()
 }

@@ -14,11 +14,12 @@
 //! posted timesheet takes the cells that the timesheet would be filled with (the schedule and the
 //! posted vacations, sick leaves and business trips: [`Planner`]).
 
-use kernel::Hours;
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::kernel::Hours;
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::EmploymentType;
 use crate::hr::Planner;
@@ -128,7 +129,7 @@ pub fn month_hours(
                     // blank); it writes nothing to the books
                     .map_or(Decimal::ONE, |t| t.rate.value());
             crate::payroll::reports::stat::even_digit(
-                kernel::Exact::new(
+                Exact::new(
                     planner
                         .schedules()
                         .day(planner.cal(), &r.emp, &r.tl, d)

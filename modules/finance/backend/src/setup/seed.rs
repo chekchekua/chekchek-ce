@@ -1,11 +1,11 @@
 //! The seeder `finance.items`: the expense items of the interest and of loan fees, the income item
 //! of the interest received ([`crate::model::items`]).
 
-use engine::acc;
-use engine::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 use crate::model::items::{
     INTEREST_INCOME_ITEM, INTEREST_ITEM, LEASE_INTEREST_ITEM, LOAN_FEES_ITEM,
@@ -63,7 +63,7 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
                 (IncomeItem::CODE, code, name)
             }
         };
-        engine::seeding::ensure_catalog_item(ctx, ty, code, name, Value::Object(data))?;
+        module_sdk_ledger::seeding::ensure_catalog_item(ctx, ty, code, name, Value::Object(data))?;
     }
     Ok(())
 }
@@ -82,17 +82,17 @@ pub fn predefined() -> Vec<(&'static str, &'static str)> {
 
 /// The descriptions of the ПДФО rates on dividends (`app.norm_defs`: a share, `0.05` is 5 %; a
 /// parameter that no module declares is not written).
-pub const DIVIDEND_RATE_DEFS: &[engine::norms::NormDef] = &[
-    engine::norms::keys::def(
+pub const DIVIDEND_RATE_DEFS: &[module_sdk_ledger::norms::NormDef] = &[
+    module_sdk_ledger::norms::keys::def(
         crate::rules::dividends_taxed::PDFO_RATE_NORM,
         "Ставка ПДФО з дивідендів, нарахованих платником податку на прибуток (пп. 167.5.2 ПКУ)",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ),
-    engine::norms::keys::def(
+    module_sdk_ledger::norms::keys::def(
         crate::rules::dividends_taxed::PDFO_RATE_NON_PAYER_NORM,
         "Ставка ПДФО з дивідендів, нарахованих неплатником податку на прибуток (пп. 167.5.4 ПКУ)",
-        engine::norms::NUMBER,
+        module_sdk_ledger::norms::NUMBER,
         None,
     ),
 ];

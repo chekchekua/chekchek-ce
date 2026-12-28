@@ -549,6 +549,61 @@ async fn without_github_the_check_says_so_and_keeps_the_login() {
     assert_eq!(r["state"]["author"], "tester-olena");
 }
 
+/// A token with a letter no header takes is the fault of the token, not of the network: the check
+/// and the report say so, name where to fix it and never quote it; nothing goes to GitHub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_cannot_be_sent_is_not_a_lost_connection() {
+    // The Cyrillic «С» looks like the Latin one.
+    const CYRILLIC: &str = "ghp_\u{421}YRILLIC_SECRET_00000008";
+    let gh = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = json!({"title": "Не друкується акт", "context": {}});
+
+    // The user's own token, edited by hand in the file.
+    let state = serve_state(dir.path(), gh.config());
+    std::fs::write(
+        dir.path().join("secrets.json"),
+        json!({
+            "schema": 1,
+            "bugReport": {"issues": {"token": CYRILLIC, "savedAt": "2026-12-01T00:00:00Z"}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r = result(&call(&state, "bug.token.check", json!({})).await);
+    assert_eq!(r["issues"]["code"], "INVALID", "{r}");
+    assert_eq!(r["issues"]["step"], 5, "{r}");
+    assert!(!r.to_string().contains("SECRET"), "{r}");
+    let r = result(&call(&state, "bug.report", report.clone()).await);
+    assert_eq!(r["queued"], true, "{r}");
+    let reason = r["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("«Токен для повідомлень» має символи"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("«Налаштування → Повідомлення про проблему»"),
+        "{reason}"
+    );
+    assert!(!r.to_string().contains("SECRET"), "{r}");
+
+    // The program's token, from the environment.
+    let other = tempfile::tempdir().unwrap();
+    let state = serve_state(
+        other.path(),
+        GithubConfig::for_api(&gh.url, PROGRAM_ISSUES, CYRILLIC),
+    );
+    let r = result(&call(&state, "bug.report", report).await);
+    let reason = r["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("«Токен для файлів» має символи"),
+        "{reason}"
+    );
+    assert!(reason.contains("OBLIK_BUG_FILES_TOKEN"), "{reason}");
+    assert!(!r.to_string().contains("SECRET"), "{r}");
+    assert!(gh.seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn validation_and_who_may_change_the_tokens() {
     let gh = fake_github().await;

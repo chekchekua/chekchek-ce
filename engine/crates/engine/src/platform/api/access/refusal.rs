@@ -62,6 +62,21 @@ fn tail(view: &AccessView, granted: &[RoleRef]) -> String {
     )
 }
 
+/// The message of a refusal without its ending, and the ending ([`tail`]): the description of a
+/// module (`api.module`) writes an ending once for all its refusals that share it. The two joined by
+/// a space are the message. A user without roles gets [`NO_ROLES`], which has no ending.
+pub fn split_ending(
+    view: &AccessView,
+    message: &str,
+    granted: &[RoleRef],
+) -> (String, Option<String>) {
+    let ending = tail(view, granted);
+    match message.strip_suffix(&ending) {
+        Some(what) => (what.trim_end().to_string(), Some(ending)),
+        None => (message.to_string(), None),
+    }
+}
+
 /// The text without the permission: a user without roles sees only that.
 const NO_ROLES: &str = "Вам ще не надано прав у цій базі. Зверніться до адміністратора бази.";
 

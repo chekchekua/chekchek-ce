@@ -432,6 +432,37 @@ fn version_body_dedup() {
 }
 
 #[test]
+fn the_first_posting_is_not_moved_by_a_repost() {
+    let mut t = TestApp::new();
+    let org = t.org("ТОВ «Тест»");
+    let salary = t.by_code("expense_item", "salary");
+    let doc = json!({"type": "manual_operation", "org": org, "date": "2026-03-10",
+        "comment": "Тест", "tables": {"entries": [
+            {"dr": "92", "cr": "471", "crSub2": salary, "amount": "100"}]}});
+    let id = Id::parse(
+        t.ok("doc.save", json!({"doc": doc}))["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let first = |t: &TestApp| t.read(|ctx| ctx.document_first_posted_at(&id));
+    assert_eq!(first(&t), None, "a draft");
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.ok("doc.post", json!({"id": id}));
+    let posted = first(&t);
+    assert!(posted.is_some());
+
+    for method in ["doc.post", "doc.unpost", "doc.post"] {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t.ok(method, json!({"id": id}));
+    }
+    assert_eq!(first(&t), posted);
+    let saved = t.read(|ctx| ctx.document_saved_at(&id));
+    assert!(saved > posted, "{saved:?} is after {posted:?}");
+}
+
+#[test]
 fn reset_keeps_users_and_starts_a_new_journal() {
     let mut t = TestApp::new();
     let anna = t.user("Анна Коваль");

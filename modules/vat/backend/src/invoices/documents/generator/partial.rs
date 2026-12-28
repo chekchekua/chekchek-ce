@@ -4,8 +4,8 @@
 //! ones (type 09), both with the code 2. The amount is divided in proportion to the untaxed
 //! volumes of each kind of the period of the share ([`compensating::untaxed_kinds`]).
 
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use super::lookup::{kept, reason_of, special_invoices_for, special_invoices_of_month, total_of};
 use crate::invoices::queries::compensating::{self, UntaxedKinds};

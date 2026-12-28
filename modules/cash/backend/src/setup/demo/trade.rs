@@ -2,12 +2,15 @@
 //! timeline is in `mod-demo/src/templates/trade.rs`).
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::demo::{Demo, DemoPart, DemoStage, id_in};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, SubcontoValue};
-use engine::vat::PaymentVatRate;
-use kernel::{CurAmount, Currency, Days};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::demo::{Demo, DemoPart, DemoStage, id_in};
+use module_sdk_ledger::kernel::{CurAmount, Currency, Days};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, SubcontoValue};
+use module_sdk_ledger::vat::PaymentVatRate;
 
 use super::statement::statement_for_year;
 use super::{bank_payment, bank_receipt, customer_purpose, header_of, pay_dues, pay_payable, uah};
@@ -149,7 +152,7 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
 
 /// February: the current account statement is imported from the client-bank file.
 fn statement_setup(demo: &mut Demo<'_, '_>) -> Result<()> {
-    demo.leave(&engine::demo::StatementMonth(STATEMENT_MONTH))
+    demo.leave(&module_sdk_ledger::demo::StatementMonth(STATEMENT_MONTH))
 }
 
 fn dues(demo: &mut Demo<'_, '_>) -> Result<()> {
@@ -380,10 +383,7 @@ fn business_trip(demo: &mut Demo<'_, '_>) -> Result<()> {
     let manager = demo.r("employee.manager")?;
     let trip = demo.r("expense.business_trip")?;
     // The per diem goes to a separate item «Добові» (№ 1-підприємництво ряд. 491, not гр. 6).
-    let per_diem = demo.by_code(
-        engine::kinds::ExpenseItem::CODE,
-        engine::kinds::ExpenseItem::PER_DIEM.code(),
-    )?;
+    let per_diem = demo.by_code(ExpenseItem::CODE, ExpenseItem::PER_DIEM.code())?;
     let (from, to) = (demo.date(9, 2)?, demo.date(9, 4)?);
     let (f, line) = (AdvanceReportHeader::F, ExpenseLine::F);
     let header = Body::new()
@@ -398,9 +398,9 @@ fn business_trip(demo: &mut Demo<'_, '_>) -> Result<()> {
         .set(f.per_diem_rate, Amount::from_int(1000))
         .set(
             f.per_diem_expense,
-            engine::analytics::CostAddress::by_kind(
+            CostAddress::by_kind(
                 acc::SELLING_EXPENSES.account(),
-                [(engine::kinds::ExpenseItem::CODE, per_diem)],
+                [(ExpenseItem::CODE, per_diem)],
             )?,
         );
     let hotel = Body::new()
@@ -409,10 +409,7 @@ fn business_trip(demo: &mut Demo<'_, '_>) -> Result<()> {
         .set(line.doc_date, to)
         .set(
             line.expense,
-            engine::analytics::CostAddress::by_kind(
-                acc::SELLING_EXPENSES.account(),
-                [(engine::kinds::ExpenseItem::CODE, trip)],
-            )?,
+            CostAddress::by_kind(acc::SELLING_EXPENSES.account(), [(ExpenseItem::CODE, trip)])?,
         )
         .set(line.amount, Amount::from_int(2400));
     let tables = Body::new().table(AdvanceReportTables::F.expenses, [hotel]);
@@ -474,12 +471,12 @@ fn customs(demo: &mut Demo<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-/// The Pension Fund's financing of the sick pay ([`engine::demo::PfuClaim`] of the payroll part:
-/// the date of the заява-розрахунок and the sum): the Fund pays within 3 working days after the
-/// application (ч. 1 ст. 26 Закону № 1105-XIV), Дт 311 Кт 378 (ПФУ). The law requires a separate
-/// current account for these funds (ч. 2 ст. 26); the demo keeps one current account.
+/// The Pension Fund's financing of the sick pay ([`module_sdk_ledger::demo::PfuClaim`] of the
+/// payroll part: the date of the заява-розрахунок and the sum): the Fund pays within 3 working days
+/// after the application (ч. 1 ст. 26 Закону № 1105-XIV), Дт 311 Кт 378 (ПФУ). The law requires a
+/// separate current account for these funds (ч. 2 ст. 26); the demo keeps one current account.
 fn pfu_financing(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let Some(engine::demo::PfuClaim {
+    let Some(module_sdk_ledger::demo::PfuClaim {
         date: filed,
         amount,
     }) = demo.take_handover()?
@@ -498,7 +495,7 @@ fn pfu_financing(demo: &mut Demo<'_, '_>) -> Result<()> {
     }
     let (bank, pfu) = (
         demo.r("bank.current")?,
-        demo.by_code(engine::kinds::Counterparty::CODE, "pfu")?,
+        demo.by_code(Counterparty::CODE, "pfu")?,
     );
     bank_receipt(
         demo,
@@ -572,7 +569,7 @@ fn other_payments(demo: &mut Demo<'_, '_>) -> Result<()> {
     }
     match demo.month {
         3 => {
-            let item = demo.by_code(engine::kinds::ExpenseItem::CODE, "materials")?;
+            let item = demo.by_code(ExpenseItem::CODE, "materials")?;
             let date = demo.day(20)?;
             let h = Body::new()
                 .set(Ce::F.cash_desk, Ref::new(demo.r("desk.main")?))
@@ -809,6 +806,6 @@ struct AlfaRest {
 
 /// The value that the month's part leaves for the 4th of the next month. It belongs to this module
 /// only and keeps its previous key.
-impl engine::demo::Handover for AlfaRest {
+impl module_sdk_ledger::demo::Handover for AlfaRest {
     const KEY: &'static str = "cash.alfa_rest";
 }

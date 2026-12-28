@@ -2,6 +2,7 @@
 //! into them and posted, and what the entries of 471 hold of each.
 
 use super::*;
+use module_sdk_ledger::analytics::Analytics;
 
 /// The two parts of the vacation provision. One is the pay for unused days, the element «Витрати на
 /// оплату праці» (814 «Оплата відпусток», ф. № 2 р. 2505). The other is the ESV on it,
@@ -98,7 +99,7 @@ impl std::ops::AddAssign for ReserveSum {
 pub(super) struct ReserveKey {
     pub(super) account: String,
     pub(super) division: Option<Id>,
-    pub(super) dims: engine::analytics::Analytics,
+    pub(super) dims: module_sdk_ledger::analytics::Analytics,
 }
 
 impl ReserveKey {
@@ -119,7 +120,7 @@ impl ReserveKey {
         ReserveKey {
             account: self.account.clone(),
             division: self.division,
-            dims: engine::analytics::Analytics::new(),
+            dims: Analytics::new(),
         }
     }
 
@@ -127,9 +128,11 @@ impl ReserveKey {
     /// values of R.
     fn administrative() -> Self {
         ReserveKey {
-            account: engine::acc::ADMINISTRATIVE_EXPENSES.code().to_string(),
+            account: module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES
+                .code()
+                .to_string(),
             division: None,
-            dims: engine::analytics::Analytics::new(),
+            dims: Analytics::new(),
         }
     }
 }
@@ -226,7 +229,7 @@ fn split_by_parts(sum: ReserveSum, weights: &[ReserveSum]) -> Result<Vec<Reserve
 }
 
 /// The keys of `needed` with their regulated keys and sums, in key order: these are the rows of the
-/// regulated split (`engine::gl::split_regulated_by`).
+/// regulated split (`module_sdk_ledger::gl::split_regulated_by`).
 fn rows_of(needed: &BTreeMap<ReserveKey, ReserveSum>) -> Vec<(ReserveKey, ReserveKey, ReserveSum)> {
     needed
         .iter()
@@ -234,10 +237,10 @@ fn rows_of(needed: &BTreeMap<ReserveKey, ReserveSum>) -> Vec<(ReserveKey, Reserv
         .collect()
 }
 
-/// Splits `total` over the keys of `needed` in two levels (`engine::gl::split_regulated_by`): first
-/// over the regulated keys, weighted by their needs, with each share divided in the proportion of
-/// its key's parts, then each part between the sets of the key ([`split_sets`]). If there are no
-/// keys, everything goes to 92 as pay.
+/// Splits `total` over the keys of `needed` in two levels
+/// (`module_sdk_ledger::gl::split_regulated_by`): first over the regulated keys, weighted by their
+/// needs, with each share divided in the proportion of its key's parts, then each part between the
+/// sets of the key ([`split_sets`]). If there are no keys, everything goes to 92 as pay.
 pub(super) fn split_over(
     total: Amount,
     needed: &BTreeMap<ReserveKey, ReserveSum>,
@@ -249,7 +252,7 @@ pub(super) fn split_over(
         )]);
     }
     let rows = rows_of(needed);
-    let groups = engine::gl::regulated_groups(&rows);
+    let groups = module_sdk_ledger::gl::regulated_groups(&rows);
     let by_needs = |total: Amount, models: &[ReserveSum]| -> Result<Vec<ReserveSum>> {
         let weights: Vec<Amount> = models.iter().map(|s| s.total()).collect();
         let shares = crate::payroll::domain::rules::split_by_weights(total, &weights);
@@ -259,7 +262,7 @@ pub(super) fn split_over(
             .map(|(share, model)| ReserveSum::like(share, *model))
             .collect())
     };
-    engine::gl::split_regulated_by(total, groups, rows, by_needs, split_by_parts)
+    module_sdk_ledger::gl::split_regulated_by(total, groups, rows, by_needs, split_by_parts)
 }
 
 /// The analytics of the 471 side of a provision entry: the term «Поточне» and the part, which is
@@ -314,8 +317,8 @@ pub(super) fn held<'a>(
 }
 
 /// Splits the parts of `total` over the keys of `needed` in two levels
-/// (`engine::gl::split_regulated_by`): each part over the regulated keys, weighted by that part of
-/// their needs (by the totals if there is none), then between the sets of each key
+/// (`module_sdk_ledger::gl::split_regulated_by`): each part over the regulated keys, weighted by
+/// that part of their needs (by the totals if there is none), then between the sets of each key
 /// ([`split_sets`]). If there are no keys, it goes to 92.
 pub(super) fn split_parts(
     total: ReserveSum,
@@ -325,8 +328,8 @@ pub(super) fn split_parts(
         return Ok(vec![(ReserveKey::administrative(), total)]);
     }
     let rows = rows_of(needed);
-    let groups = engine::gl::regulated_groups(&rows);
-    engine::gl::split_regulated_by(total, groups, rows, split_by_parts, split_by_parts)
+    let groups = module_sdk_ledger::gl::regulated_groups(&rows);
+    module_sdk_ledger::gl::split_regulated_by(total, groups, rows, split_by_parts, split_by_parts)
 }
 
 /// Adds the entries «Дт `key.account` Кт 471» for `sum`, one per part: the pay with the expense
@@ -378,7 +381,8 @@ mod tests {
         ReserveKey {
             account: account.to_string(),
             division: None,
-            dims: engine::analytics::Analytics::of(set.map(|id| ("user.t1", id))).unwrap(),
+            dims: module_sdk_ledger::analytics::Analytics::of(set.map(|id| ("user.t1", id)))
+                .unwrap(),
         }
     }
 

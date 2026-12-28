@@ -50,16 +50,16 @@
               "module": "engine",
               "catalog": "kzep",
               "baseVersion": "2026.12.1",
-              "baseRows": 32,
+              "baseRows": 34,
               "appliedAt": "2026-11-02T10:00:00Z",
               "storeVersion": "2026.12.2",
-              "storeRows": 32,
+              "storeRows": 34,
               "pending": true
             }
           ]
         },
         "x-truncated": {
-          "/sets": 6
+          "/sets": 7
         }
       },
       "x-source": {

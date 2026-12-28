@@ -1,9 +1,11 @@
 //! HR orders: П-1 (hire), П-3 (vacation with the calculation of the vacation pay), П-4
 //! (dismissal with the compensation of unused vacation).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{
+    assert_text, document_source, overlapping_texts, render_document,
+};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, document_source, overlapping_texts, render_document};
 
 use super::common::*;
 
@@ -77,6 +79,74 @@ fn long_values_of_an_order_move_the_lines_under_them() {
     assert!(overlapping.is_empty(), "{overlapping:#?}");
 }
 
+/// An order saved before «Підстава» was a field: its body has no key `basis`.
+fn saved_before_the_basis(t: &mut TestApp, id: Id) {
+    let stored = t.read(|ctx| ctx.document(&id));
+    assert!(
+        stored.header.contains_key("basis"),
+        "a save always writes the key"
+    );
+    module_sdk_ledger::testing::unguarded(|| {
+        t.conn.execute(
+            "UPDATE pri_core_documents SET body = json_remove(body, '$.header.basis') WHERE id = ?1",
+            [id.to_string()],
+        )
+    })
+    .unwrap();
+}
+
+/// «Підстава» used to be the comment. An order saved then prints as it was signed; opened in the
+/// form, it shows the comment in «Підстава», and saving it keeps the text there, after which the
+/// comment is only a note. A copy of it has the same «Підстава» as the form. A blank «Підстава» of
+/// an order saved now stays blank, in its copy too.
+#[test]
+fn the_basis_of_an_earlier_order_is_its_comment() {
+    let mut t = app();
+    let org = org(&mut t);
+    let pos = position(&mut t, "Менеджер", "1475.4");
+    let emp = employee(
+        &mut t,
+        org,
+        "0007",
+        "Кравчук Денис Олегович",
+        "3010000005",
+        "12000",
+        json!({}),
+    );
+    let mut doc = t.doc_json(
+        "hr.hire",
+        org,
+        "2026-03-06",
+        json!({"employee": emp, "startDate": "2026-03-09", "position": pos, "salary": "12000",
+               "workRate": "1"}),
+        json!({}),
+    );
+    doc["comment"] = json!("Заява від 05.03.2026");
+    let id = id_of(&t.save_doc(doc, true));
+    let printed = |t: &TestApp| document_source(t, id, None).data["basis"].clone();
+    assert_eq!(printed(&t), "", "a new order does not print the comment");
+    let copied = |t: &mut TestApp| t.ok("doc.copy", json!({"id": id}))["header"]["basis"].clone();
+    assert_eq!(copied(&mut t), "", "nor does its copy take it");
+
+    saved_before_the_basis(&mut t, id);
+    assert_eq!(printed(&t), "Заява від 05.03.2026");
+    let mut opened = t.ok("doc.get", json!({"id": id}));
+    assert_eq!(opened["header"]["basis"], "Заява від 05.03.2026");
+    assert_eq!(copied(&mut t), "Заява від 05.03.2026");
+
+    opened["comment"] = json!("Нотатка для себе");
+    t.save_doc(opened, true);
+    assert_eq!(printed(&t), "Заява від 05.03.2026");
+    let stored = t.read(|ctx| ctx.document(&id));
+    assert_eq!(stored.header["basis"], "Заява від 05.03.2026");
+
+    // The accountant clears the field: the comment does not come back.
+    let mut cleared = t.ok("doc.get", json!({"id": id}));
+    cleared["header"]["basis"] = json!("");
+    t.save_doc(cleared, true);
+    assert_eq!(printed(&t), "");
+}
+
 #[test]
 fn hire_order_p1_has_requisites_terms_and_signatures() {
     let mut t = app();
@@ -96,10 +166,10 @@ fn hire_order_p1_has_requisites_terms_and_signatures() {
         org,
         "2026-03-06",
         json!({"employee": emp, "startDate": "2026-03-09", "position": pos, "salary": "12000",
-               "workRate": "1"}),
+               "workRate": "1", "basis": "Заява Кравчука Д. О. від 05.03.2026"}),
         json!({}),
     );
-    doc["comment"] = json!("Заява Кравчука Д. О. від 05.03.2026");
+    doc["comment"] = json!("Нотатка для себе");
     let id = id_of(&t.save_doc(doc, true));
 
     let src = document_source(&t, id, None);

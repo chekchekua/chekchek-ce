@@ -7,11 +7,12 @@
 //! currency, with the currency the volume layer received (`cash.vol.fx`) or bought for it the same
 //! day at the bank's commercial rate.
 
-use engine::demo::vol::{BANK_SECOND, Payable, VolSupplier};
-use engine::demo::{Demo, DemoRng};
-use engine::prelude::*;
-use engine::typed::{Body, Ref};
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::demo::vol::{BANK_SECOND, Payable, VolSupplier};
+use module_sdk_ledger::demo::{Demo, DemoRng};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Ref};
 
 use crate::documents::bank_payment::model::{
     BankPaymentHeader as Bp, BankPaymentOp as BpOp, BankPaymentOpKind as BpKind,

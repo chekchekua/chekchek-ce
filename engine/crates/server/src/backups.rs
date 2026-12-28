@@ -19,7 +19,8 @@
 //!   deletes it. A `before-upgrade` copy of a release up to [`UPGRADE_COPIES_MANAGED_AFTER`] (made
 //!   before the rule) is kept like a `manual` one, and so is a `before-reset`, `before-restore` or
 //!   `before-delete` copy made before the rule came to the data directory ([`rule_since`], the file
-//!   `backups/.rule-since`): only the user removes such copies.
+//!   `backups/.rule-since`): only the user removes such copies. A copy that a restore works with
+//!   ([`InUse`]) is never removed.
 //!
 //! Deleted databases go to `trash/` and are removed only after [`TRASH_DAYS`] days. The Tax Code
 //! (ст. 44) requires keeping primary documents for 1095 days, so accounting data is never destroyed
@@ -286,11 +287,14 @@ pub struct CopyFailure {
 }
 
 /// What this process knows about the copies of each data directory (keyed by its `backups/`): the
-/// last rejected or failed copy, and why the rule for the kinds kept by days is not applied.
+/// last rejected or failed copy, why the rule for the kinds kept by days is not applied, and the
+/// copies in use ([`InUse`]).
 #[derive(Default)]
 struct Told {
     failure: Option<CopyFailure>,
     rule_problem: Option<String>,
+    /// The files in use, one entry per user.
+    in_use: Vec<PathBuf>,
 }
 
 fn told<T>(layout: &Layout, f: impl FnOnce(&mut Told) -> T) -> T {
@@ -507,16 +511,20 @@ pub fn list(layout: &Layout, id: &str) -> std::io::Result<Vec<BackupInfo>> {
         Err(e) => return Err(e),
     };
     let mut out: Vec<(NaiveDateTime, BackupInfo)> = Vec::new();
-    // saturate: an entry the system cannot read is left out of the list
-    for e in entries.filter_map(|e| e.ok()) {
+    for e in entries {
+        let e = e?;
         let Some(file) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
         let Some((time, reason)) = parse_name(&file) else {
             continue;
         };
-        // saturate: a file whose size cannot be read is listed with 0 bytes
-        let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = match e.metadata() {
+            Ok(m) => m.len(),
+            // Deleted since the directory was read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         out.push((
             time,
             BackupInfo {
@@ -558,6 +566,54 @@ pub fn path_of(layout: &Layout, id: &str, file: &str) -> Option<PathBuf> {
     parse_name(file)?;
     let path = layout.backups_dir(id).join(file);
     path.is_file().then_some(path)
+}
+
+/// A copy that a restore works with: while it is held, [`prune`] leaves it, whatever the rule says.
+/// A restore makes copies of its own (`before-restore`, `before-upgrade`), each of them removes the
+/// old copies of its kind, and the daily job removes those of every kind.
+pub struct InUse {
+    layout: Layout,
+    path: PathBuf,
+}
+
+impl InUse {
+    /// Holds the copy of database `id` that a client names; `None` as for [`path_of`].
+    pub fn hold(layout: &Layout, id: &str, file: &str) -> Option<InUse> {
+        // One lock for the look at the file and the mark: a pruning removes the file before both or
+        // sees the mark.
+        told(layout, |t| {
+            let path = path_of(layout, id, file)?;
+            t.in_use.push(path.clone());
+            Some(InUse {
+                layout: layout.clone(),
+                path,
+            })
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        told(&self.layout, |t| {
+            if let Some(mine) = t.in_use.iter().position(|p| *p == self.path) {
+                t.in_use.swap_remove(mine);
+            }
+        });
+    }
+}
+
+/// Removes the copy `path` unless it is in use ([`InUse`]); returns whether it is removed.
+fn remove_unused(layout: &Layout, path: &Path) -> std::io::Result<bool> {
+    told(layout, |t| {
+        if t.in_use.iter().any(|p| p == path) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path).map(|()| true)
+    })
 }
 
 /// The time of the newest daily copy of database `id` (`None` if there is none).
@@ -665,8 +721,8 @@ pub fn past_the_rule(
     Ok(out)
 }
 
-/// Removes the copies of database `id` past the rule at `now` (only of kind `only`, if given);
-/// returns their names.
+/// Removes the copies of database `id` past the rule at `now` (only of kind `only`, if given),
+/// except the one in use ([`InUse`]), which the next pruning removes; returns their names.
 pub fn prune(
     layout: &Layout,
     id: &str,
@@ -676,8 +732,9 @@ pub fn prune(
     remove_stale_partials(&layout.backups_dir(id));
     let mut removed = Vec::new();
     for old in past_the_rule(layout, id, now, only)? {
-        std::fs::remove_file(layout.backups_dir(id).join(&old.file))?;
-        removed.push(old.file);
+        if remove_unused(layout, &layout.backups_dir(id).join(&old.file))? {
+            removed.push(old.file);
+        }
     }
     if !removed.is_empty() {
         tracing::info!(
@@ -774,11 +831,13 @@ pub fn move_to_trash(layout: &Layout, id: &str) -> std::io::Result<String> {
 /// Returns the names removed.
 pub fn purge_trash(layout: &Layout, now: NaiveDateTime) -> std::io::Result<Vec<String>> {
     let mut removed = Vec::new();
-    let Ok(entries) = std::fs::read_dir(layout.trash_dir()) else {
-        return Ok(removed);
+    let entries = match std::fs::read_dir(layout.trash_dir()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) => return Err(e),
     };
-    // saturate: an entry the system cannot read is not counted as part of the trash
-    for e in entries.filter_map(|e| e.ok()) {
+    for e in entries {
+        let e = e?;
         let Some(name) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -849,6 +908,19 @@ mod tests {
         ] {
             assert!(parse_name(bad).is_none(), "{bad}");
         }
+    }
+
+    /// A trash that cannot be read is an error, not an empty trash.
+    #[test]
+    fn a_trash_that_cannot_be_read_is_an_error() {
+        let (_dir, l) = layout();
+        let now = t("2026-10-30 12:00:00");
+        if l.trash_dir().exists() {
+            std::fs::remove_dir(l.trash_dir()).unwrap();
+        }
+        assert!(purge_trash(&l, now).unwrap().is_empty(), "no trash yet");
+        std::fs::write(l.trash_dir(), "not a directory").unwrap();
+        assert!(purge_trash(&l, now).is_err());
     }
 
     fn live(l: &Layout) -> PathBuf {
@@ -1005,6 +1077,37 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(policy_of(BackupKind::Manual), Keep::UntilDeleted);
+    }
+
+    /// A copy past the rule that a restore holds outlives every pruning (the `before-restore` copy
+    /// of the restore itself, the daily job) and goes with the first one after it.
+    #[test]
+    fn a_copy_in_use_is_not_pruned() {
+        let (_d, l) = layout();
+        let base = live(&l);
+        std::fs::create_dir_all(l.backups_root()).unwrap();
+        std::fs::write(
+            l.backups_root().join(RULE_SINCE_FILE),
+            "2026-10-01T00:00:00",
+        )
+        .unwrap();
+        let make =
+            |at: &str| create_at(&base, &l, "b-0001", &Reason::BeforeRestore, t(at)).unwrap();
+        let old = make("2026-10-05 10:00:00");
+
+        let held = InUse::hold(&l, "b-0001", &old).unwrap();
+        let again = InUse::hold(&l, "b-0001", &old).unwrap();
+        make("2026-11-10 10:00:00");
+        prune(&l, "b-0001", t("2026-11-10 11:00:00"), None).unwrap();
+        assert!(held.path().is_file());
+        drop(again);
+        prune(&l, "b-0001", t("2026-11-10 12:00:00"), None).unwrap();
+        assert!(held.path().is_file(), "one of the two still holds it");
+
+        drop(held);
+        let removed = prune(&l, "b-0001", t("2026-11-10 13:00:00"), None).unwrap();
+        assert_eq!(removed, std::slice::from_ref(&old));
+        assert!(InUse::hold(&l, "b-0001", &old).is_none());
     }
 
     /// `before-reset`, `before-restore` and `before-delete` copies made before the rule reached the

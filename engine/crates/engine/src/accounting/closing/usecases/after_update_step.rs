@@ -1,10 +1,11 @@
-//! `closing.afterUpdate.step {org, all?}`: one step of closing again, after a program upgrade, the
-//! closed months whose norms changed or whose class 8 write-off an older release wrote wrong
-//! (`crate::accounting::closing::after_update`). The calls reopen the months of the chain from the
-//! last closed one back to the first such month, one month per call, then close them again one per
-//! call, until `more: false`. The server calls it in the background after it upgrades a database,
-//! `ledgerd bases reclose-after-update` calls it from the console, and demo base seeding
-//! («Дозаповнити демо-дані») calls it with `all: true`.
+//! `closing.afterUpdate.step {org, all?}`: one step over the closed months that an update of the
+//! program changed (`crate::accounting::closing::after_update`). Each call tries the next such
+//! month, until `more: false`: the month is current again (`KEPT`) or stays as it was closed, with
+//! the reason and the difference (`LEFT`); no month is opened. The server calls it in the
+//! background after it upgrades a database, and `ledgerd bases reclose-after-update` calls it from
+//! the console. With `all: true` (the seeding of a demo database, «Дозаповнити демо-дані») the
+//! calls reopen the closed months back to the first stale one, one month per call, and close them
+//! again one per call.
 
 use crate::prelude::*;
 
@@ -34,7 +35,8 @@ pub enum AfterUpdateDid {
     /// A stale closed month whose trial re-closing reproduced its closing row for row: it is
     /// current again without being reopened.
     Kept,
-    /// The stale months are left (`reason`).
+    /// A closed month is left as it was closed (`reason`: what the update changed and by how
+    /// much the entries would differ).
     Left,
     /// A month did not close (`reason`): the later ones stay open.
     Failed,
@@ -102,10 +104,10 @@ impl Command for ClosingAfterUpdateStep {
         ..crate::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] =
-        &[("all", "Також місяці, змінені бухгалтером")];
+        &[("all", "Відкрити й закрити місяці ще раз")];
     const HINTS: &'static [(&'static str, &'static str)] = &[(
         "all",
-        "true — і місяці, змінені бухгалтером (дозаповнення демо)",
+        "true — перезакрити місяці від першого зміненого (дозаповнення демо); інакше лише перевірити",
     )];
     type Input = AfterUpdateInput;
     type Output = AfterUpdateDone;
@@ -143,7 +145,7 @@ impl Command for ClosingAfterUpdateStep {
             Did::Reopened(p) => (AfterUpdateDid::Reopened, Some(p), None),
             Did::Closed(p) => (AfterUpdateDid::Closed, Some(p), None),
             Did::Kept(p) => (AfterUpdateDid::Kept, Some(p), None),
-            Did::Left { period, reason } => (AfterUpdateDid::Left, Some(period), Some(reason)),
+            Did::Left { period, reason, .. } => (AfterUpdateDid::Left, Some(period), Some(reason)),
             Did::Failed { period, reason } => (AfterUpdateDid::Failed, Some(period), Some(reason)),
             Did::Stopped { period, reason } => {
                 (AfterUpdateDid::Stopped, Some(period), Some(reason))

@@ -16,7 +16,7 @@
 //! analyzer rules (`strict-inference`, `no_default_cases`, `exhaustive_cases`) are in
 //! `ce/engine/app/analysis_options.yaml`.
 
-use super::{Gate, Pending, Rule, Violation};
+use super::{Gate, Rule, Violation};
 use crate::workspace::Input;
 
 pub const LOCAL_BASED_ON: Rule = Rule {
@@ -26,16 +26,14 @@ pub const LOCAL_BASED_ON: Rule = Rule {
             where) instead of doc.basedOn.options, and a function basedOn…Date dating the draft \
             the server dates in doc.new {basedOn}.",
     run: run_local_based_on,
-    gate: Gate::AllBut(BASED_ON_PENDING),
+    gate: Gate::Everywhere,
 };
-
-const BASED_ON_PENDING: &[Pending] = &[Pending::zone("ce/engine/app/lib/", "the client")];
 
 fn client_sources(input: &Input) -> impl Iterator<Item = &(String, String)> {
     input
         .dart
         .iter()
-        .filter(|(p, _)| p.starts_with("ce/engine/app/lib/") && !p.ends_with(".g.dart"))
+        .filter(|(p, _)| p.contains("/lib/") && !p.ends_with(".g.dart"))
 }
 
 fn run_local_based_on(input: &Input) -> Vec<Violation> {

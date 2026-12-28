@@ -1,0 +1,22 @@
+# The zone `mod-migration` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/migration/backend/src/batches.rs 1
+modules/migration/backend/src/check.rs 1
+modules/migration/backend/src/dict.rs 1
+modules/migration/backend/src/help.rs 1
+modules/migration/backend/src/read/csv.rs 2
+modules/migration/backend/src/read/xlsx.rs 2
+modules/migration/backend/src/request.rs 1
+modules/migration/backend/src/run/balances.rs 1
+modules/migration/backend/src/run/chart.rs 1
+modules/migration/backend/src/run/documents.rs 2
+modules/migration/backend/src/run/fop.rs 1
+modules/migration/backend/src/run/lists.rs 4
+modules/migration/backend/src/run/plan.rs 1
+modules/migration/backend/src/run/pre_start.rs 2
+modules/migration/backend/src/run/refs.rs 5
+modules/migration/backend/src/run/turnovers.rs 1
+modules/migration/backend/src/template.rs 1
+modules/migration/backend/src/usecases/import.rs 1
+modules/migration/backend/src/usecases/mod.rs 1

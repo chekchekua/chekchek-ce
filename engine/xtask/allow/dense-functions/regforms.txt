@@ -1,0 +1,25 @@
+# The zone `regforms` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+engine/crates/regforms/src/audience.rs 1
+engine/crates/regforms/src/autofill.rs 2
+engine/crates/regforms/src/batch.rs 1
+engine/crates/regforms/src/calendar.rs 2
+engine/crates/regforms/src/checks.rs 1
+engine/crates/regforms/src/derzhstat.rs 1
+engine/crates/regforms/src/document.rs 1
+engine/crates/regforms/src/filing.rs 3
+engine/crates/regforms/src/forms/value.rs 1
+engine/crates/regforms/src/journal.rs 3
+engine/crates/regforms/src/package.rs 2
+engine/crates/regforms/src/review.rs 1
+engine/crates/regforms/src/service.rs 2
+engine/crates/regforms/src/taxpayer.rs 1
+engine/crates/regforms/src/usecases/filing_set.rs 1
+engine/crates/regforms/src/usecases/form_list.rs 1
+engine/crates/regforms/src/xml.rs 1
+engine/crates/regforms/src/xsd/load.rs 4
+engine/crates/regforms/src/xsd/pattern.rs 2
+engine/crates/regforms/src/xsd/validate.rs 2
+engine/crates/regforms/src/xsd/value.rs 2
+engine/crates/regforms/src/zip.rs 1

@@ -6,9 +6,9 @@
 //! `trade.fx_settlement_term_count` ([`TermCount`]).
 
 use chrono::Days;
-use engine::calendar::NormCalendar;
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding};
+use module_sdk_ledger::prelude::*;
 
 /// How the days of the term are counted from the day of the operation (the customs declaration
 /// of an export, the payment of an import advance).

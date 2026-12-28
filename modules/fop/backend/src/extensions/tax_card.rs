@@ -1,13 +1,13 @@
 //! The rule for the card of a tax of the module (the extension `Of<Tax>` of the core catalog): the
 //! settlement account is the sub-account for the kind of the payment or a sub-account below it
 //! ([`FopTax::root`]; Інструкція № 291, рах. 64, 65). The core checks its own taxes the same way
-//! (`engine::core_catalogs::TaxAccountRule`).
+//! (`module_sdk_ledger::core_catalogs::TaxAccountRule`).
 
-use engine::core_catalogs::{TaxAccountRule, TaxData};
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read, TargetField};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{NoFields, NoTables};
+use module_sdk_ledger::core_catalogs::{TaxAccountRule, TaxData};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read, TargetField};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{NoFields, NoTables};
 
 use crate::model::taxes::FopTax;
 
@@ -21,7 +21,7 @@ impl Extension for FopTaxCard {
     const GUARDS: &'static [TargetField<Of<Tax>>] = &[TargetField::owner(TaxData::F.account)];
 
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

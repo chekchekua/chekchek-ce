@@ -23,7 +23,7 @@ import '../../../core/ui/tab_order.dart';
 import '../../../core/ui/unsaved_guard/unsaved_guard.dart';
 import '../../../core/validation/form_validation.dart';
 import '../../../core/validation/validation_errors.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../auth/auth_api.dart';
 import '../../auth/auth_controller.dart';
 import '../../auth/new_password.dart';
@@ -42,6 +42,10 @@ import 'first_run_frame.dart';
 import 'first_run_making.dart';
 
 export 'first_run_frame.dart' show FirstRunFrame;
+
+part 'first_run_checks.dart';
+part 'first_run_create.dart';
+part 'first_run_steps.dart';
 
 /// Where the ready-made company goes.
 enum FirstRunTarget {
@@ -261,6 +265,10 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
     skipTraversal: true,
   );
 
+  /// Rebuilds after [change]; the parts of the wizard call it ([setState] is for
+  /// the class itself).
+  void _update(VoidCallback change) => setState(change);
+
   /// The database has been created, so leaving asks no confirmation.
   bool _used = false;
 
@@ -415,34 +423,6 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
     });
   }
 
-  static String _text(FormModel model, FieldMeta field) =>
-      model.values[field.name]?.toString() ?? '';
-
-  /// The messages under the fields of [model] on [step] and the focus on the
-  /// first of them; `false`: for the caller to stop at.
-  bool _refuse(
-    FirstRunStep step,
-    FormModel model,
-    List<FieldMessage> messages,
-  ) {
-    if (messages.isEmpty) {
-      model.errors = null;
-      return true;
-    }
-    setState(() {
-      _making = null;
-      _failure = null;
-      _step = step;
-    });
-    model.errors = ValidationErrors.of(clientValidationError(messages));
-    if (messages.first.field case final field?) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _focusField(field);
-      });
-    }
-    return false;
-  }
-
   // --- «Далі» and «Назад» ---------------------------------------------------
 
   /// «Далі» (Enter): checks the step's answer and moves to the next step; after
@@ -504,39 +484,6 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
     return _next();
   }
 
-  // --- the checks -----------------------------------------------------------
-
-  Future<bool> _checkAdmin() async {
-    final password = _text(_adminModel, _adminPassword);
-    if (_admin == _AdminTask.first) {
-      return _refuse(
-        FirstRunStep.admin,
-        _adminModel,
-        newPasswordMessages(
-          password,
-          missing: 'Придумайте пароль адміністратора програми',
-          field: _adminPassword.name,
-          repeat: _text(_adminModel, _adminRepeat),
-          repeatField: _adminRepeat.name,
-        ),
-      );
-    }
-    final refusal = password.isEmpty
-        ? 'Введіть пароль адміністратора програми'
-        : await serverPasswordRefusal(ref.read(authApiProvider), password);
-    if (!mounted) return false;
-    if (!_refuse(FirstRunStep.admin, _adminModel, [
-      if (refusal != null)
-        FieldMessage(field: _adminPassword.name, message: refusal),
-    ])) {
-      return false;
-    }
-    // The set of steps stays the same: it was settled at the start.
-    _moved = true;
-    ref.read(serverAdminProvider.notifier).enter(password);
-    return true;
-  }
-
   List<DemoTemplate> get _templates =>
       ref.read(demoTemplatesProvider).value ?? const [];
 
@@ -554,347 +501,8 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
       _newBase &&
       DemoTemplatePicker.effectiveVolume(_chosen, _volume) == DemoVolume.full;
 
-  bool _checkDemo() {
-    final t = _chosen;
-    if (t == null || !t.available) {
-      throw const UserError('Виберіть готову компанію');
-    }
-    if (_year == null && !_full) {
-      throw const UserError('Виберіть рік демо-даних');
-    }
-    return !_newBase || _demoName(t) != null;
-  }
-
-  /// The database name for [t]: the typed one or, if the field is empty, the
-  /// one the template offers; `null` if it is rejected, with the error under
-  /// the field.
-  String? _demoName(DemoTemplate t) => _checkedName(
-    FirstRunStep.demo,
-    _baseNameModel,
-    _baseName,
-    suggested: demoBaseName(t, _takenNames),
-  );
-
-  bool _checkCompany() {
-    if (_text(_companyModel, _company).trim().isEmpty) {
-      return _refuse(FirstRunStep.own, _companyModel, [
-        FieldMessage(
-          field: _company.name,
-          message: 'Напишіть, як називається ваша компанія',
-        ),
-      ]);
-    }
-    return _companyName() != null;
-  }
-
-  String? _companyName() =>
-      _checkedName(FirstRunStep.own, _companyModel, _company);
-
-  String? _checkedName(
-    FirstRunStep step,
-    FormModel model,
-    FieldMeta field, {
-    String? suggested,
-  }) {
-    try {
-      final name = checkBaseName(
-        _text(model, field),
-        taken: _takenNames,
-        suggested: suggested,
-      );
-      model.errors = null;
-      return name;
-    } on RpcException catch (e) {
-      _refuseName(step, serverBaseNameError(e) ?? e.message);
-      return null;
-    }
-  }
-
-  void _refuseName(FirstRunStep step, String message) {
-    final demo = step == FirstRunStep.demo;
-    // A ready-made company's «Назва бази» is under «Більше налаштувань».
-    if (demo) _more = true;
-    _refuse(step, demo ? _baseNameModel : _companyModel, [
-      FieldMessage(
-        field: demo ? _baseName.name : _company.name,
-        message: message,
-      ),
-    ]);
-  }
-
-  bool _checkUser() {
-    final name = _text(_userModel, _userName).trim();
-    return _refuse(FirstRunStep.user, _userModel, [
-      if (name.isEmpty)
-        FieldMessage(field: _userName.name, message: 'Напишіть своє ім\'я'),
-      ...newPasswordMessages(
-        _text(_userModel, _userPassword),
-        missing: 'Придумайте пароль: вхід — лише з паролем',
-      ),
-    ]);
-  }
-
-  // --- the database
-  // -------------------------------------------------------------
-
-  void _stage(int current) {
-    final now = _making;
-    if (!mounted || now == null) return;
-    setState(
-      () => _making = (stages: now.stages, current: current, note: now.note),
-    );
-  }
-
-  /// The last «Далі»: sets the administrator password, creates the database and
-  /// signs in, showing the current stage on screen. A rejection goes back to
-  /// the step and the field it is about.
-  Future<String?> _create() async {
-    // A step that was gone back to and changed is checked again, so nothing is
-    // created from a wrong answer (the keyboard may leave a field without
-    // «Далі»).
-    final t = _own ? null : _chosen;
-    if (!_own && !_checkDemo()) return null;
-    if (!_newBase) return _fillCurrent(t!);
-    final name = _own ? _companyName() : _demoName(t!);
-    if (name == null) return null;
-    final String? serverPassword;
-    if (_admin == _AdminTask.none) {
-      // The password has been held since «Керування базами» (`''` on a server
-      // without an administrator); if it has been rejected in the meantime, it
-      // is asked for again.
-      serverPassword = await serverPasswordFor(
-        context,
-        ref,
-        action: 'Створити базу',
-      );
-      if (serverPassword == null || !mounted) return null;
-    } else {
-      serverPassword = _text(_adminModel, _adminPassword);
-    }
-    final saves = _admin == _AdminTask.first && _adminSaved != serverPassword;
-    setState(() {
-      _failure = null;
-      _making = (
-        stages: [
-          if (saves) 'Зберігаємо пароль адміністратора програми',
-          'Створюємо базу «$name»',
-          'Входимо в базу',
-        ],
-        current: 0,
-        note: t == null
-            ? 'Зазвичай це кілька секунд.'
-            : _full
-            ? 'Це може тривати до хвилини. Решту місяців програма дозаповнить, '
-                  'коли ви вже працюватимете.'
-            : _yearNote,
-      );
-    });
-    var made = false;
-    try {
-      if (saves) {
-        final saved = await _saveAdminPassword(serverPassword);
-        if (!saved || !mounted) return null;
-      }
-      _stage(saves ? 1 : 0);
-      final base = await _createBase(name, t, serverPassword);
-      if (base == null || !mounted) return null;
-      _used = true;
-      made = true;
-      _stage(saves ? 2 : 1);
-      try {
-        return await _enter(base, name, t);
-      } on RpcException {
-        // The database is there: its login, not a second try to make it.
-        if (mounted) context.go(AppRoutes.loginPage(base: base.id));
-        rethrow;
-      }
-    } on RpcException catch (e) {
-      if (made || !mounted) rethrow;
-      _fail(e);
-      return null;
-    } finally {
-      // Once the database is created, this screen stays until the program
-      // replaces it. A step shown again under the opening page would give the
-      // keyboard to its field, and the field and the page would take it from
-      // each other forever.
-      if (!made && mounted && _making != null) {
-        setState(() => _making = null);
-        _focusStep();
-      }
-    }
-  }
-
   static const _yearNote =
       'Рік операцій заповнюється цілком: це може тривати до хвилини.';
-
-  /// Calls `server.adminPassword.set` for the first password; one typed anew
-  /// after the database was rejected changes the first one. Returns `false` if
-  /// rejected, and the administrator step says why.
-  Future<bool> _saveAdminPassword(String password) async {
-    // A password set on the server is the session's, even if the wizard has
-    // gone meanwhile: the controllers are read before the gap.
-    final admin = ref.read(serverAdminProvider.notifier);
-    final auth = ref.read(authProvider.notifier);
-    try {
-      await ref
-          .read(authApiProvider)
-          .setServerPassword(password: password, serverPassword: _adminSaved);
-    } on RpcException catch (e) {
-      final message = ValidationErrors.of(e).fieldMessage('password');
-      final taken = isServerPasswordRefusal(e);
-      if (message == null && !taken) rethrow;
-      if (!mounted) return false;
-      // Somebody else on this computer set it in the meantime, so it is now
-      // asked for.
-      if (taken) _admin = _AdminTask.enter;
-      _refuse(FirstRunStep.admin, _adminModel, [
-        FieldMessage(field: _adminPassword.name, message: message ?? e.message),
-      ]);
-      return false;
-    }
-    _adminSaved = password;
-    admin.enter(password);
-    await auth.refreshStatus();
-    return mounted;
-  }
-
-  /// `infobase.create`; `null`: refused, the step the refusal is about is shown
-  /// again.
-  Future<CreatedBase?> _createBase(
-    String name,
-    DemoTemplate? t,
-    String serverPassword,
-  ) async {
-    final api = ref.read(basesApiProvider);
-    final admin = ref.read(serverAdminProvider.notifier);
-    final full = t != null && _full;
-    try {
-      return await api.createBase(
-        name: name,
-        template: t?.code ?? 'empty',
-        year: t == null || full ? null : _year,
-        volume: full ? DemoVolume.full : null,
-        firstUser: _asksUser
-            ? FirstUserInput(
-                name: _text(_userModel, _userName).trim(),
-                position: ref.read(authProvider).user?.position,
-                password: _text(_userModel, _userPassword),
-              )
-            : creatorAsFirstUser(ref),
-        serverPassword: serverPassword.isEmpty ? null : serverPassword,
-      );
-    } on RpcException catch (e) {
-      if (isServerPasswordRefusal(e)) admin.leave();
-      if (!mounted) return null;
-      final errors = ValidationErrors.of(e);
-      final user = [
-        for (final f in [_userName, _userPassword])
-          if (errors.fieldMessage('firstUser.${f.name}') case final m?)
-            FieldMessage(field: f.name, message: m),
-      ];
-      if (isServerPasswordRefusal(e)) {
-        if (_admin == _AdminTask.none) rethrow;
-        // The password was changed in the meantime, so it is now asked for.
-        _admin = _AdminTask.enter;
-        _refuse(FirstRunStep.admin, _adminModel, [
-          FieldMessage(field: _adminPassword.name, message: e.message),
-        ]);
-      } else if (serverBaseNameError(e) case final message?) {
-        // Another client took the name meanwhile.
-        _refuseName(t == null ? FirstRunStep.own : FirstRunStep.demo, message);
-        ref.invalidate(basesRegistryProvider);
-      } else if (user.isNotEmpty && _asksUser) {
-        _refuse(FirstRunStep.user, _userModel, user);
-      } else {
-        rethrow;
-      }
-      return null;
-    }
-  }
-
-  /// Opens the new database in this client and shows where work begins: the
-  /// home page for a ready-made company, «Нова організація» for one's own. With
-  /// an older server that gives no session for the first user, shows its login
-  /// form.
-  Future<String?> _enter(CreatedBase base, String name, DemoTemplate? t) async {
-    final api = ref.read(basesApiProvider);
-    final start = ref.read(setupStartProvider.notifier);
-    final signedIn = await openBase(ref, base.id, session: base.session);
-    if (!mounted) return null;
-    if (!signedIn) {
-      context.go(AppRoutes.loginPage(base: base.id));
-      return null;
-    }
-    reloadClientState(ref);
-    if (t == null) {
-      start.offer(name);
-      // Not the period of the base opened before.
-      await applyWorkingPeriod(ref, currentMonthPeriod(ref));
-      if (mounted) context.go(AppRoutes.setup);
-      return null;
-    }
-    if (!_full) {
-      final year = _year!;
-      await applyWorkingPeriod(ref, t.workingPeriodFor(year));
-      if (mounted) context.go(AppRoutes.dashboard);
-      return 'Базу «$name» за $year рік створено';
-    }
-    final seeding = base.seeding;
-    if (seeding == null || seeding.complete) {
-      await applyWorkingPeriod(
-        ref,
-        seeding?.lastMonth ?? t.volume?.workingPeriod,
-      );
-      if (mounted) context.go(AppRoutes.dashboard);
-      return 'Базу «$name» створено й заповнено';
-    }
-    // The months are filled in the background under the session of the new
-    // database: the loop outlives this screen, the shell strip shows the
-    // progress, and the accountant works in the database meanwhile. The period
-    // is set first, then the filling starts (`DemoFillController.run`).
-    final fill = ref.read(demoFillProvider.notifier);
-    await applyWorkingPeriod(ref, seeding.lastMonth);
-    unawaited(fill.run(api, id: base.id, name: name, first: seeding));
-    if (!mounted) return null;
-    // Shown before the screen closes; otherwise the message would disappear
-    // with it.
-    showInfoSnack(
-      context,
-      'Базу «$name» створено. Демо-дані заповнюються у фоні: хід видно '
-      'у смузі вгорі вікна, працювати в базі можна вже зараз',
-    );
-    context.go(AppRoutes.dashboard);
-    return null;
-  }
-
-  /// The open database without an organization: a year of the ready company.
-  Future<String?> _fillCurrent(DemoTemplate t) async {
-    final year = _year!;
-    setState(() {
-      _failure = null;
-      _making = (
-        stages: ['Заповнюємо базу: ${t.label}'],
-        current: 0,
-        note: _yearNote,
-      );
-    });
-    try {
-      await ref.read(basesApiProvider).demoSeed(template: t.code, year: year);
-    } on RpcException catch (e) {
-      if (!mounted) rethrow;
-      _fail(e);
-      return null;
-    }
-    if (!mounted) return null;
-    // The filling screen stays until the database page replaces it (see
-    // [_create]).
-    _used = true;
-    reloadClientState(ref);
-    await applyWorkingPeriod(ref, t.workingPeriodFor(year));
-    if (!mounted) return null;
-    context.go(AppRoutes.dashboard);
-    return 'Базу заповнено: ${t.label}, $year рік';
-  }
 
   // --- the screen -----------------------------------------------------------
 
@@ -966,45 +574,14 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
       message: _leaveMessage,
       child: ActionHost(
         key: _host,
-        actions: [
-          if (step == FirstRunStep.start) ...[
-            AppAction(
-              id: 'startDemo',
-              label: 'Спробувати на готовій компанії',
-              enabled: refusal == null,
-              disabledReason: refusal,
-              run: () => _choose(own: false),
-            ),
-            AppAction(
-              id: 'startOwn',
-              label: 'Почати облік своєї компанії',
-              enabled: refusal == null,
-              disabledReason: refusal,
-              run: () => _choose(own: true),
-            ),
-          ] else
-            AppAction(
-              id: last ? 'create' : 'next',
-              label: !last
-                  ? 'Далі'
-                  : _newBase
-                  ? 'Створити базу і ввійти'
-                  : 'Заповнити базу',
-              shortcut: const SingleActivator(LogicalKeyboardKey.enter),
-              primary: true,
-              enabled: !waits && !making,
-              disabledReason: noCompany,
-              run: _next,
-            ),
-          if (_goesBack)
-            AppAction(
-              id: 'back',
-              label: 'Назад',
-              shortcut: AppCommands.back,
-              enabled: !making,
-              run: _back,
-            ),
-        ],
+        actions: _actions(
+          step,
+          last: last,
+          making: making,
+          waits: waits,
+          refusal: refusal,
+          noCompany: noCompany,
+        ),
         // The step keys also work from a field, where the plain keys of the
         // actions belong to the field: Esc and Alt+← go back, Ctrl+Enter moves
         // on.
@@ -1060,371 +637,52 @@ class _FirstRunWizardState extends ConsumerState<FirstRunWizard> {
     );
   }
 
-  /// The step body, with the reason why the database was not created above it.
-  Widget _withFailure(Widget body) {
-    final error = _failure;
-    if (error == null) return body;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Semantics(
-          liveRegion: true,
-          child: NoticeBanner(
-            key: const Key('first-run-failure'),
-            tone: StatusTone.error,
-            strong: _newBase ? 'Базу не створено.' : 'Базу не заповнено.',
-            text: [
-              'Введене збережено: спробуйте ще раз.',
-              if (!_own)
-                'Якщо не допоможе, поверніться й оберіть іншу компанію.',
-              if (widget.reports)
-                'Повідомити нас про помилку — значок угорі праворуч.',
-            ].join(' '),
-            details: [
-              'Причина: ${describeError(error)}',
-              ...errorDetailsOf(error),
-            ],
-            diagnostics: errorDiagnosticsText(error),
-          ),
-        ),
-        const SizedBox(height: DsSpace.xl),
-        body,
-      ],
-    );
-  }
-
-  String _title(FirstRunStep step) => switch (step) {
-    FirstRunStep.admin => 'Пароль адміністратора програми',
-    FirstRunStep.start => 'З чого почнемо?',
-    FirstRunStep.demo => 'Яка компанія ближча до вашої?',
-    FirstRunStep.own => 'Як називається компанія чи ФОП?',
-    FirstRunStep.user => 'Хто працюватиме в базі?',
-  };
-
-  IconData _icon(FirstRunStep step) => switch (step) {
-    FirstRunStep.admin => Icons.key_outlined,
-    FirstRunStep.start => Icons.flag_outlined,
-    FirstRunStep.demo => Icons.storefront_outlined,
-    FirstRunStep.own => Icons.add_business_outlined,
-    FirstRunStep.user => Icons.person_outline,
-  };
-
-  String _lead(FirstRunStep step) => switch (step) {
-    FirstRunStep.admin =>
-      _admin == _AdminTask.first
-          ? 'Адміністратор програми — це ви: той, хто поставив її на цей '
-                'комп\'ютер. Пароль потрібен зрідка — щоб створити чи '
-                'видалити базу. Для щоденної роботи наприкінці задасте '
-                'інший.'
-          : 'Нову базу створює адміністратор програми. Введіть пароль, який '
-                'задали під час першого запуску.',
-    FirstRunStep.start =>
-      _newBase
-          ? 'Натисніть, з чого почати. Друге додасте потім: баз може бути '
-                'кілька, вони не змішуються.'
-          : 'У цій базі ще немає компанії.',
-    FirstRunStep.demo =>
-      'Компанії вигадані, облік у них уже ведеться. Пробуйте що завгодно: '
-          'справжніх даних тут немає.',
-    FirstRunStep.own =>
-      'Коротко, як вам зручно: так зватиметься й база. Повну назву для '
-          'документів, реквізити, податки й залишки програма спитає після '
-          'входу.',
-    FirstRunStep.user =>
-      'Почніть із себе: ваше ім\'я програма показуватиме в журналі змін. '
-          'Інших людей додасте потім.',
-  };
-
-  Widget _body(
-    BuildContext context,
-    FirstRunStep step,
-    AsyncValue<List<DemoTemplate>> templates,
-    String? refusal,
-  ) => switch (step) {
-    FirstRunStep.admin => _adminBody(context),
-    FirstRunStep.start => _startBody(context, refusal),
-    FirstRunStep.demo => templates.when(
-      loading: () => const LoadingIndicator(),
-      error: (e, _) => ErrorPanel(
-        error: e,
-        onRetry: () => ref.invalidate(demoTemplatesProvider),
+  List<AppAction> _actions(
+    FirstRunStep step, {
+    required bool last,
+    required bool making,
+    required bool waits,
+    required String? refusal,
+    required String? noCompany,
+  }) => [
+    if (step == FirstRunStep.start) ...[
+      AppAction(
+        id: 'startDemo',
+        label: 'Спробувати на готовій компанії',
+        enabled: refusal == null,
+        disabledReason: refusal,
+        run: () => _choose(own: false),
       ),
-      data: (list) => _demoBody(context, list),
-    ),
-    FirstRunStep.own => FirstRunFields(
-      model: _companyModel,
-      fields: const [_company],
-      formOf: _formOf,
-      onSubmit: _runMain,
-    ),
-    FirstRunStep.user => _userBody(context),
-  };
-
-  Widget _adminBody(BuildContext context) {
-    final first = _admin == _AdminTask.first;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        FirstRunFields(
-          model: _adminModel,
-          fields: first
-              ? const [_adminPassword, _adminRepeat]
-              : const [_adminEnter],
-          formOf: _formOf,
-          onSubmit: _runMain,
-        ),
-        const SizedBox(height: DsSpace.xl),
-        NoticeBanner(
-          key: const Key('first-run-admin-note'),
-          tone: StatusTone.info,
-          icon: first ? Icons.edit_note : Icons.help_outline,
-          text: first
-              ? 'Запишіть цей пароль: нагадати його програма не зможе. '
-                    'Без нього не створити й не видалити базу; працювати у '
-                    'створених можна й далі.'
-              : ref.watch(_onOwnComputer)
-              ? 'Забули пароль? Новий задають на комп\'ютері, де стоїть '
-                    'програма. Як саме — $forgottenPasswordPlace.'
-              : 'Забули пароль? Новий задає команда «ledgerd server '
-                    'set-admin-password» на комп\'ютері, де працює програма.',
-        ),
-      ],
-    );
-  }
-
-  Widget _startBody(BuildContext context, String? refusal) {
-    // Neither path is available, so only the reason is shown, not two cards
-    // that do nothing.
-    if (refusal != null) {
-      return NoticeBanner(
-        key: const Key('first-run-refusal'),
-        tone: StatusTone.warning,
-        text: refusal,
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        ActionTarget(
-          ids: const {'startDemo', 'startOwn'},
-          child: ArrowFocus(
-            order: ArrowFocusOrder.reading,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: DsSpace.xl,
-              children: [
-                FirstRunPathCard(
-                  key: const Key('first-run-demo'),
-                  semanticsId: 'action:startDemo',
-                  icon: Icons.school_outlined,
-                  purpose: 'Для знайомства',
-                  title: 'Спробувати на готовій компанії',
-                  text:
-                      'Вигадана компанія, у якій уже є документи, проводки, '
-                      'закриті місяці й звіти.',
-                  focusNode: _demoCardFocus,
-                  onPressed: () => _run('startDemo'),
-                ),
-                FirstRunPathCard(
-                  key: const Key('first-run-own'),
-                  semanticsId: 'action:startOwn',
-                  icon: Icons.add_business_outlined,
-                  purpose: 'Для роботи',
-                  title: 'Почати облік своєї компанії',
-                  text:
-                      'Порожня база для ТОВ чи ФОП — вашого або вашого '
-                      'клієнта. Програма проведе вас через реквізити, податки '
-                      'й залишки.',
-                  focusNode: _ownCardFocus,
-                  onPressed: () => _run('startOwn'),
-                ),
-              ],
-            ),
-          ),
-        ),
-        if (widget.dataDir case final dir?) ...[
-          const SizedBox(height: DsSpace.xl),
-          Text(
-            'Усі дані лишаються на цьому комп\'ютері: $dir',
-            key: const Key('first-run-data-dir'),
-            style: DsText.captionMuted(context),
-          ),
-        ],
-        const SizedBox(height: DsSpace.sm),
-        // The help opens before the login: who only looks reads it first.
-        TabOrder.afterFields(
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: withSemanticsId(
-              'action:firstRunHelp',
-              TextButton.icon(
-                key: const Key('first-run-help'),
-                onPressed: () => context.go(AppRoutes.helpRoot),
-                icon: const Icon(Icons.help_outline),
-                label: const Text('Що вміє програма'),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _demoBody(BuildContext context, List<DemoTemplate> templates) {
-    // Shows only the reason, not the same words on five cards that do nothing.
-    if (DemoTemplatePicker.commonRefusal(templates) case final refusal?) {
-      return NoticeBanner(
-        key: const Key('first-run-refusal'),
-        tone: StatusTone.warning,
-        text: refusal,
-      );
-    }
-    final chosen = _chosen;
-    final name = chosen == null ? null : demoBaseName(chosen, _takenNames);
-    final typedName = _text(_baseNameModel, _baseName).trim();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        FirstRunCompanies(
-          templates: templates,
-          chosen: _template,
-          focusOf: _focusOfCompany,
-          onSubmit: _runMain,
-          onChanged: (t) => setState(() {
-            _template = t.code;
-            _year = t.initialYear;
-          }),
-        ),
-        const SizedBox(height: DsSpace.md),
-        TabOrder.afterFields(
-          Align(
-            alignment: AlignmentDirectional.centerStart,
-            child: withSemanticsId(
-              'action:firstRunMore',
-              TextButton.icon(
-                key: const Key('first-run-more'),
-                icon: Icon(_more ? Icons.expand_less : Icons.expand_more),
-                label: Text(
-                  _newBase
-                      ? 'Більше налаштувань: обсяг даних, назва бази'
-                      : 'Більше налаштувань: рік',
-                ),
-                onPressed: () {
-                  setState(() => _more = !_more);
-                  if (_more) _showMore();
-                },
-              ),
-            ),
-          ),
-        ),
-        // What is taken unless changed: closed settings hide no surprise.
-        if (!_more && chosen != null)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: DsSpace.lg),
-            child: Text(
-              [
-                if (_full)
-                  'Повний приклад: ${_lowerFirst(chosen.volume?.label ?? '')}'
-                else
-                  'Рік прикладу: ${_year ?? ''}',
-                if (_newBase) 'База: «${typedName.isEmpty ? name : typedName}»',
-              ].join('. '),
-              key: const Key('first-run-more-summary'),
-              style: DsText.captionMuted(context),
-            ),
-          ),
-        if (_more) ...[
-          const SizedBox(height: DsSpace.md),
-          KeyedSubtree(
-            key: _moreKey,
-            child: Focus(
-              focusNode: _moreFocus,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: DsSpace.lg),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    DemoDataOptions(
-                      template: chosen,
-                      year: _year,
-                      // A new database offers «Обсяг даних»; the demo year in
-                      // the open database is still the one-year story.
-                      volume: _newBase ? _volume : null,
-                      onVolumeChanged: (v) {
-                        setState(() => _volume = v);
-                        // «Короткий приклад» adds the year above the name
-                        _showMore(focus: false);
-                      },
-                      onYearChanged: (y) => setState(() => _year = y),
-                    ),
-                    if (_newBase) ...[
-                      const SizedBox(height: DsSpace.xl),
-                      FirstRunFields(
-                        model: _baseNameModel,
-                        fields: [_baseNameWithHint(name)],
-                        formOf: _formOf,
-                        onSubmit: _runMain,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  static String _lowerFirst(String s) =>
-      s.isEmpty ? s : s[0].toLowerCase() + s.substring(1);
-
-  /// «Більше налаштувань» opened (or grown) under the edge of the card:
-  /// brought into view, with the keyboard in the first of them ([focus]).
-  void _showMore({bool focus = true}) =>
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        final more = _moreKey.currentContext;
-        if (!mounted || more == null) return;
-        if (focus) firstTraversalNode(_moreFocus)?.requestFocus();
-        unawaited(
-          Scrollable.ensureVisible(
-            more,
-            duration: DsMotion.of(context, DsDuration.scroll),
-            curve: DsMotion.standard,
-            alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-          ),
-        );
-      });
-
-  Widget _userBody(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      // Typed once and shown, so a slip is seen immediately and there is no
-      // second field to repeat it in; the field's eye button hides it.
-      RevealedPasswords(
-        child: FirstRunFields(
-          model: _userModel,
-          fields: const [_userName, _userPassword],
-          formOf: _formOf,
-          onSubmit: _runMain,
-        ),
+      AppAction(
+        id: 'startOwn',
+        label: 'Почати облік своєї компанії',
+        enabled: refusal == null,
+        disabledReason: refusal,
+        run: () => _choose(own: true),
       ),
-      const SizedBox(height: DsSpace.xl),
-      Text(
-        [
-          'Це ваш щоденний пароль: з ним ви входитимете в цю базу. Він '
-              'видний, щоб не помилитися, — око праворуч його ховає.',
-          if (_hasBases)
-            'У кожної бази паролі свої; узяти той самий, що в іншій, можна.',
-          if (ref.watch(_onOwnComputer))
-            'Забудете — дані не зникнуть. Як задати новий — '
-                '$forgottenPasswordPlace.',
-        ].join(' '),
-        key: const Key('first-run-user-note'),
-        style: DsText.muted(context),
+    ] else
+      AppAction(
+        id: last ? 'create' : 'next',
+        label: !last
+            ? 'Далі'
+            : _newBase
+            ? 'Створити базу і ввійти'
+            : 'Заповнити базу',
+        shortcut: const SingleActivator(LogicalKeyboardKey.enter),
+        primary: true,
+        enabled: !waits && !making,
+        disabledReason: noCompany,
+        run: _next,
       ),
-    ],
-  );
+    if (_goesBack)
+      AppAction(
+        id: 'back',
+        label: 'Назад',
+        shortcut: AppCommands.back,
+        enabled: !making,
+        run: _back,
+      ),
+  ];
 }
 
 /// A step's buttons: «Назад» at the start and the main one at the end, always

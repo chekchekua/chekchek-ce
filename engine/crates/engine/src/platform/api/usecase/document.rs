@@ -21,6 +21,7 @@ use crate::ctx::WriteCtx;
 use crate::document::Document;
 use crate::error::{Error, FieldError, PointerForm, Result, invalid_params_text};
 use crate::meta::{CatalogTypeMeta, DocumentTypeMeta, FieldMeta};
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 
 /// Labels of a document's fields outside its header and tables.
 fn envelope_label(name: &str) -> Option<&'static str> {
@@ -646,7 +647,7 @@ fn respond(
 ) -> Result<Value> {
     let mut v = crate::actions::document_response(ctx, doc)?;
     if notices.as_array().is_some_and(|n| !n.is_empty()) {
-        v["choiceNotices"] = notices.clone();
+        DocumentKey::ChoiceNotices.set(&mut v, notices.clone());
     }
     add_posting_warnings(&mut v, posting);
     Ok(v)
@@ -669,7 +670,7 @@ pub(crate) fn add_posting_warnings(v: &mut Value, posting: &Value) {
             warnings.push(w.clone());
         }
     }
-    v["warnings"] = Value::Array(warnings);
+    DocumentKey::Warnings.set(v, Value::Array(warnings));
 }
 
 /// A response left for after the commit (also the stored response for a repeat with the same
@@ -765,7 +766,7 @@ impl PendingAnswer {
             } => {
                 let mut v = serde_json::to_value(doc)?;
                 if notices.as_array().is_some_and(|n| !n.is_empty()) {
-                    v["choiceNotices"] = notices.clone();
+                    DocumentKey::ChoiceNotices.set(&mut v, notices.clone());
                 }
                 add_posting_warnings(&mut v, posting);
                 Ok(v)

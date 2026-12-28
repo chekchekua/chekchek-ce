@@ -9,10 +9,6 @@
 
 pub mod access;
 pub mod acting;
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "analytics/ is converted in a later step"
-)]
 pub mod analytics;
 pub mod api;
 pub mod app;
@@ -30,7 +26,9 @@ pub mod demo;
 pub mod document;
 pub mod encoding;
 pub mod error;
+pub mod events;
 pub mod explain;
+pub mod ext;
 pub mod extension;
 pub mod extension_module;
 pub mod help_pages;
@@ -52,6 +50,7 @@ pub mod print;
 pub mod queries;
 pub mod reference;
 pub mod report;
+pub(crate) mod retired_fields;
 pub mod review;
 pub mod schema;
 pub mod settings;

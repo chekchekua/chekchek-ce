@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 use super::{DivisionFilter, RangeParams, card, matches, name_of, org_range, read_params};
 use crate::domain::calc::Sub;
 use crate::model::divisions;
-use engine::acc;
+use module_sdk_ledger::acc;
 
 static NAME: ColumnKey<String> = ColumnKey::flow("name");
 /// The balances are states, shown at zero too; the turnovers flows.
@@ -94,7 +94,7 @@ impl Report for WipStatement {
         let names = ctx.names();
         let mut r = ReportResult::new(
             "Оборотна відомість незавершеного виробництва (рахунок 23)",
-            engine::report::period_subtitle(from, to),
+            module_sdk_ledger::report::period_subtitle(from, to),
             vec![
                 NAME.column("Підрозділ / продукт / стаття"),
                 OPEN.column("Сальдо на початок"),
@@ -137,14 +137,14 @@ impl Report for WipStatement {
                         t.put(ReportRow::new(2).put(&NAME, &name_of(&names, art, "Без статті")))
                             .drill_cells(
                                 &turn_cells(),
-                                &card(&org, from, to, acc::PRODUCTION.code(), &[art, &d, prod]),
+                                &card(&org, from, to, acc::PRODUCTION.code(), &[art, &d, prod])?,
                             ),
                     );
                 }
                 dsum.add(&psum);
                 drow = drow.child(psum.put(prow).drill_cells(
                     &turn_cells(),
-                    &card(&org, from, to, acc::PRODUCTION.code(), &[&None, &d, prod]),
+                    &card(&org, from, to, acc::PRODUCTION.code(), &[&None, &d, prod])?,
                 ));
             }
             total.add(&dsum);

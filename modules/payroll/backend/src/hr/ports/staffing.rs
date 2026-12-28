@@ -1,19 +1,21 @@
-//! The provider of `engine::ports::Staffing`: the hire and dismissal orders of the information
-//! register `payroll.hr` ([`HR_REGISTER`]); the posted long absences that keep the job: the
-//! maternity leave, the leave to care for a child (`vacationKind` `CHILDCARE`, `CHILDCARE6`) and
-//! the call-up for military service (`hr.military_call_up`, `event = CALL_UP`); the headcount of a
-//! month ([`crate::hr::queries::headcount`], as in `payroll.headcount.get`); the workers of a month
-//! for the statistical forms ([`crate::hr::queries::workers`]); and the employer's ЄСВ by document
-//! and person (the register `payroll.taxes` of «Зарплата», through its facade).
+//! The provider of `module_sdk_ledger::ports::Staffing`: the hire and dismissal orders of the
+//! information register `payroll.hr` ([`HR_REGISTER`]); the posted long absences that keep the job:
+//! the maternity leave, the leave to care for a child (`vacationKind` `CHILDCARE`, `CHILDCARE6`)
+//! and the call-up for military service (`hr.military_call_up`, `event = CALL_UP`); the headcount
+//! of a month ([`crate::hr::queries::headcount`], as in `payroll.headcount.get`); the workers of a
+//! month for the statistical forms ([`crate::hr::queries::workers`]); and the employer's ЄСВ by
+//! document and person (the register `payroll.taxes` of «Зарплата», through its facade).
 
 use chrono::NaiveDate;
-use engine::kinds::{Employee, Organization};
-use engine::ports::{
+use module_sdk_ledger::kinds::{Employee, Organization};
+use module_sdk_ledger::ports::{
     AbsenceKind, EmployerContribution, HrEvent, LongAbsence, MonthHeadcount, Staffing, WorkerMonth,
 };
-use engine::prelude::*;
-use engine::typed::{DocFields, Kind, Ref, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Kind, Ref, TypedRow};
 
+use crate::hr::model::catalogs::employee::Employee as EmployeeCard;
+use crate::hr::queries::employment::Timeline;
 use crate::hr::queries::employment::doc_types::{MATERNITY_LEAVE, MILITARY_CALL_UP, VACATION};
 use crate::hr::queries::headcount::headcount;
 use crate::hr::registers::payroll_hr::{HR_REGISTER, TermsEvent};
@@ -71,7 +73,7 @@ impl Staffing for StaffingPort {
         &self,
         ctx: &dyn BoundedReads,
         org: &Id,
-        employee: engine::typed::Ref<engine::kinds::Employee>,
+        employee: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Employee>,
     ) -> Result<Vec<(Date, HrEvent)>> {
         let mut out = Vec::new();
         for r in ctx.info_history(HR_REGISTER, Some(org), &[&employee.id().to_string()])? {
@@ -93,26 +95,43 @@ impl Staffing for StaffingPort {
         &self,
         ctx: &dyn BoundedReads,
         org: &Id,
-        employee: engine::typed::Ref<engine::kinds::Employee>,
+        employee: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Employee>,
         on: NaiveDate,
     ) -> Result<Option<Id>> {
-        let emp = crate::hr::model::catalogs::employee::Employee::load(ctx, &employee.id())?;
-        let timeline = crate::hr::queries::employment::Timeline::load(ctx, org, &emp)?;
+        let emp = EmployeeCard::load(ctx, &employee.id())?;
+        let timeline = Timeline::load(ctx, org, &emp)?;
         Ok(timeline
             .terms_on(on)
             .and_then(|t| t.value().position)
             .or(emp.position))
     }
 
+    /// The division under the terms in force on the date; outside an employment, the card's one.
+    fn division_on(
+        &self,
+        ctx: &dyn BoundedReads,
+        org: &Id,
+        employee: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Employee>,
+        on: NaiveDate,
+    ) -> Result<Option<Id>> {
+        let emp = EmployeeCard::load(ctx, &employee.id())?;
+        let timeline = Timeline::load(ctx, org, &emp)?;
+        Ok(timeline
+            .terms_on(on)
+            .and_then(|t| t.value().division)
+            .or(emp.division))
+    }
+
     fn long_absences(
         &self,
         ctx: &dyn BoundedReads,
         org: &Id,
-        employee: engine::typed::Ref<engine::kinds::Employee>,
+        employee: module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Employee>,
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<Vec<LongAbsence>> {
         let who = employee.id();
+
         // Reads this one employee's documents (a party field of every type of ABSENCES), of any
         // date: the window applies to the days of the absence, not to the date of its order.
         let types: Vec<&str> = ABSENCES.iter().map(|(t, _, _, _)| *t).collect();
@@ -125,13 +144,10 @@ impl Staffing for StaffingPort {
                 continue;
             };
             let f = AbsenceHeader::F;
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
-            let text = |v: Option<String>| v.unwrap_or_default();
             let value = match which {
                 Which::Any => String::new(),
-                Which::VacationKind => text(d.header.read(f.vacation_kind)?),
-                Which::Event => text(d.header.read(f.event)?),
+                Which::VacationKind => d.header.read_or_default(f.vacation_kind)?,
+                Which::Event => d.header.read_or_default(f.event)?,
             };
             if !values.is_empty() && !values.contains(&value.as_str()) {
                 continue;
@@ -153,6 +169,7 @@ impl Staffing for StaffingPort {
                 });
             }
         }
+
         Ok(out)
     }
 
@@ -162,12 +179,14 @@ impl Staffing for StaffingPort {
         org: &Id,
         period: Period,
     ) -> Result<MonthHeadcount> {
-        ctx.catalog_item_of(Organization::CODE, org)
-            .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
+        let own = ctx.catalog_item_opt(org)?;
+        if own.is_none_or(|item| item.catalog_type != Organization::CODE) {
+            return Err(Error::field("org", "Організацію не знайдено"));
+        }
         let h = headcount(ctx, org, period)?;
         Ok(MonthHeadcount {
-            average_rounded: h.average_rounded,
-            employees: h.employees,
+            average_rounded: h.average_rounded(),
+            employees: h.employees(),
         })
     }
 
@@ -177,8 +196,10 @@ impl Staffing for StaffingPort {
         org: &Id,
         period: Period,
     ) -> Result<Vec<WorkerMonth>> {
-        ctx.catalog_item_of(Organization::CODE, org)
-            .map_err(|_| Error::field("org", "Організацію не знайдено"))?;
+        let own = ctx.catalog_item_opt(org)?;
+        if own.is_none_or(|item| item.catalog_type != Organization::CODE) {
+            return Err(Error::field("org", "Організацію не знайдено"));
+        }
         crate::hr::queries::workers::month_workers(ctx, org, period)
     }
 

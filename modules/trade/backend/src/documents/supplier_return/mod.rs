@@ -25,10 +25,10 @@ pub(crate) mod posting;
 
 use std::collections::BTreeMap;
 
-use engine::document::Phase;
-use engine::format;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Remainder, Taken, TypedRow};
 
 use super::codes::{PURCHASE_RECEIPT, SUPPLIER_RETURN};
 use super::common::{
@@ -38,20 +38,20 @@ use super::common::{
 use super::model::TradeTotals;
 use super::purchase_receipt::PurchaseReceipt;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{SupplierReturn, SupplierReturnHeader, SupplierReturnTables};
+use module_sdk_ledger::notice::Notice;
 
 /// Attribute of costing requests of supplier returns read by the price-difference calculator.
 pub const RETURN_ATTR: &str = "tradeReturn";
 
 /// Attribute of the costing requests of supplier returns: the batch (receipt) to write off,
 /// the costing protocol of the core.
-pub use engine::stock::BATCH as BATCH_ATTR;
+pub use module_sdk_ledger::stock::BATCH as BATCH_ATTR;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     use crate::documents::legal;
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(SupplierReturnType)
         .legal_paths(legal::DEAL)
         .legal_path(legal::FX_DIFFERENCE)
@@ -76,7 +76,7 @@ impl FromBasis<PurchaseReceipt> for SupplierReturn {
     fn from_basis(
         basis: &DocDraft<PurchaseReceipt>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let h = &basis.header;
@@ -113,13 +113,13 @@ impl DocumentType for SupplierReturnType {
         )
 .total_labels(&crate::documents::model::TradeTotals::LABELS)
         .moves(&["stock", "settlements", "vat_events"])
-        .capability(Cap::SupplyReturn(engine::settlements::Side::Supplier))
-        .capability(Cap::VatSide(engine::caps::VatSide::SUPPLIER))
+        .capability(Cap::SupplyReturn(module_sdk_ledger::settlements::Side::Supplier))
+        .capability(Cap::VatSide(module_sdk_ledger::caps::VatSide::SUPPLIER))
         .number_prefix("ПВ-")
         .printable()
         .based_on(&[PURCHASE_RECEIPT])
         // A return settles the deal of the receipt it returns.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
         // A return gives back the goods of its receipt, so it cannot be dated before the receipt;
         // the error is on «Надходження», where another receipt is picked.
         .base_date(
@@ -151,7 +151,7 @@ impl DocumentType for SupplierReturnType {
         // receipt is its basis.
         .facet("Підстава", &["receipt", "reason"])
         .facet("Податки", &["vatMode"])
-        .facet("Розрахунки", &["currency", "currencyRate", "creditAsAdvance"])
+        .facet("Розрахунки", &["currency", "currencyRate", "creditAsAdvance", "creditInvoice"])
         .tables_of::<SupplierReturnTables>()
         .totals_of::<TradeTotals>()
     }
@@ -164,7 +164,11 @@ impl DocumentType for SupplierReturnType {
         super::common::put_uah_vat(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         fill_prices_from_base(ctx, doc, SUPPLIER_RETURN)?;
         recalc_tables(ctx, doc, &[GOODS])
     }
@@ -174,7 +178,7 @@ impl DocumentType for SupplierReturnType {
     /// reject on posting or withdrawing.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -186,6 +190,7 @@ impl DocumentType for SupplierReturnType {
         out.notices(non_payer_supplier_warning(ctx, doc)?);
         out.notices(other_batch_warnings(ctx, doc)?);
         out.notices(return_price_warnings(ctx, doc, SUPPLIER_RETURN)?);
+        out.notices(posting::credited_without_invoice(ctx, doc)?);
         // Warns about a missing NBU rate on the date with the very text that posting rejects with.
         out.notices(super::common::currency_rate_warning(ctx, doc)?);
         Ok(())
@@ -209,7 +214,7 @@ impl DocumentType for SupplierReturnType {
 
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
@@ -229,12 +234,12 @@ impl DocumentType for SupplierReturnType {
 /// календарних днів з дати складання податкової накладної» (п. 192.1 абз. 2 ПКУ); the tax service
 /// holds such a return to be a supply of the buyer (ЗІР 101.15 № 44888, an auxiliary source), while
 /// the program reduces the tax credit by line 15 (an open question). The texts and the term come
-/// from the VAT module (`engine::ports::PurchaseTaxInvoices`).
+/// from the VAT module (`module_sdk_ledger::ports::PurchaseTaxInvoices`).
 fn tax_invoice_term_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
     let Some(receipt) = receipt_of(doc)?.or(doc.based_on) else {
         return Ok(Vec::new());
     };
-    let Some(invoices) = ctx.port::<dyn engine::ports::PurchaseTaxInvoices>() else {
+    let Some(invoices) = ctx.port::<dyn module_sdk_ledger::ports::PurchaseTaxInvoices>() else {
         return Ok(Vec::new());
     };
     invoices.return_warnings(ctx, &receipt, doc.date)
@@ -243,7 +248,10 @@ fn tax_invoice_term_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<V
 /// Warnings for a posted return whose goods were not all taken from the batch of its receipt: the
 /// batch was already sold or written off, so the rest was valued by the inventory method and the
 /// difference went to 719 / 949.
-fn other_batch_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn other_batch_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let Some(receipt) = receipt_of(doc)? else {
         return Ok(Vec::new());
     };
@@ -260,9 +268,11 @@ fn other_batch_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
         match m.row.dim("batch") {
             Some(b) if b == wanted => any_batch = true,
             Some(_) => {
-                *other.entry(m.line_no).or_insert(Qty::ZERO) += m
-                    .row
-                    .qty(engine::stock::register::StockRecord::F.qty.name())?
+                *other.entry(m.line_no).or_insert(Qty::ZERO) += m.row.qty(
+                    module_sdk_ledger::stock::register::StockRecord::F
+                        .qty
+                        .name(),
+                )?
             }
             None => {}
         }

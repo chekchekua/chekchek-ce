@@ -1,14 +1,24 @@
 //! Human-readable formatting of amounts and periods for diagnostics and report texts.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use kernel::Period;
+use module_sdk_ledger::kernel::business_time;
+use module_sdk_ledger::kernel::{CurAmount, Period};
 
 /// Amount with thousands separated by spaces and a decimal comma (`-54 300,50`), in hryvnias
 /// (`54 300,00 грн`), an exchange rate with a decimal comma (`41,2500`): the core's format of
-/// messages (`engine::format`).
-pub use engine::format::{amount as num, money, rate};
-/// «Березень 2026», «листопада 2025»: the core's format of a month (`engine::format`).
-pub use engine::format::{period_genitive, period_title};
+/// messages (`module_sdk_ledger::format`).
+pub use module_sdk_ledger::format::{amount as num, money, rate};
+/// «Березень 2026», «листопада 2025»: the core's format of a month (`module_sdk_ledger::format`).
+pub use module_sdk_ledger::format::{period_genitive, period_title};
+
+/// An amount with its currency: «150,00 грн», «25,00 USD».
+pub fn cur(sum: CurAmount) -> String {
+    if sum.currency().is_uah() {
+        money(sum.amount())
+    } else {
+        format!("{} {}", num(sum.amount()), sum.currency())
+    }
+}
 
 /// Label of the profit tax period ending with `p`: «I квартал 2026», «2026 рік».
 pub fn tax_period_label(p: Period, yearly: bool) -> String {
@@ -16,7 +26,7 @@ pub fn tax_period_label(p: Period, yearly: bool) -> String {
         format!("{} рік", p.year())
     } else {
         // A period has its quarter 1–4.
-        match u8::try_from(p.quarter()).map(engine::format::roman) {
+        match u8::try_from(p.quarter()).map(module_sdk_ledger::format::roman) {
             Ok(Some(q)) => format!("{q} квартал {}", p.year()),
             Ok(None) | Err(_) => format!("{} квартал {}", p.quarter(), p.year()),
         }
@@ -32,10 +42,11 @@ pub fn upper_first(text: &str) -> String {
     }
 }
 
-/// The Kyiv time of a UTC moment, by the program's shared rule (`kernel::business_time`, the IANA
-/// zone `Europe/Kyiv`): EET (UTC+2) in winter, EEST (UTC+3) in summer.
+/// The Kyiv time of a UTC moment, by the program's shared rule
+/// (`module_sdk_ledger::kernel::business_time`, the IANA zone `Europe/Kyiv`): EET (UTC+2) in
+/// winter, EEST (UTC+3) in summer.
 pub fn kyiv_time(utc: DateTime<Utc>) -> NaiveDateTime {
-    kernel::business_time::at(utc).naive_local()
+    business_time::at(utc).naive_local()
 }
 
 /// A stored RFC 3339 timestamp (`2026-10-30T08:14:31.999Z`) as Kyiv time for people:
@@ -53,7 +64,7 @@ pub fn timestamp(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel::Amount;
+    use module_sdk_ledger::kernel::Amount;
 
     fn a(s: &str) -> Amount {
         s.parse().unwrap()

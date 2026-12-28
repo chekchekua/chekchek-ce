@@ -23,6 +23,7 @@ use crate::platform::access::ProcAction;
 use crate::platform::api::target::Target;
 use crate::platform::closing::{Diagnostic, Severity};
 use crate::platform::integrity::Gate;
+use crate::platform::report::month_label;
 use crate::platform::review::{
     Identity, MarkRule, Remark, Review, ReviewCtx, ReviewMeta, ReviewScope, SINCE, Source,
     canonical_json,
@@ -30,6 +31,11 @@ use crate::platform::review::{
 
 /// Adapter code.
 pub(crate) const CODE: &str = "engine.closing";
+
+/// What a remark of the closing is known by: the step and the month.
+fn month_key(step: &str, period: Period) -> Value {
+    json!({"step": step, "period": period.to_string()})
+}
 
 /// Turns a step's diagnostic into a remark: an `ERROR` of a step blocks the closing, the step and
 /// the month go to the details and the key, and the target is the closing of the month.
@@ -50,9 +56,10 @@ pub(crate) fn remark_of(
         table,
     } = d;
     let (step_code, step_label) = step;
-    let mut key = json!({"step": step_code, "period": period.to_string(), "link": link});
-    if let (Some(n), Value::Object(m)) = (ordinal, &mut key) {
-        m.insert("ordinal".to_string(), json!(n));
+    let mut key = month_key(step_code, period);
+    if let Value::Object(fields) = &mut key {
+        fields.insert("link".to_string(), json!(link));
+        fields.extend(ordinal.map(|n| ("ordinal".to_string(), json!(n))));
     }
     Remark::of(*severity, code, message.clone())
         .label_as(step_label.to_string())
@@ -119,15 +126,43 @@ pub(crate) fn needs_reclose(period: Period) -> Remark {
         NEEDS_RECLOSE,
         format!(
             "{} закрито, але дані місяця змінились після закриття",
-            crate::platform::report::month_label(period.last_day())
+            month_label(period.last_day())
         ),
     )
     .label_as("Закритий місяць змінено".to_string())
-    .key(json!({"step": "reclose", "period": period.to_string()}))
+    .key(month_key("reclose", period))
     .why("Після закриття місяця в ньому змінено документи чи дані, які читало закриття: результати й звітність місяця вже не відповідають обліку")
     .fix("Перезакрийте місяць: «Закриття місяця» → закрити ще раз")
     .at(period.last_day())
     .details(json!({"status": "NEEDS_RECLOSE"}))
+    .target_of(Target::Closing {
+        period: Some(period),
+        year: None,
+    })
+}
+
+/// The code of the remark «місяць закрито за попереднім розрахунком».
+pub(crate) const LEFT: &str = "engine.closed_month_left";
+
+/// Builds the remark for a closed month that an update of the program leaves as it was closed
+/// (`crate::accounting::closing::left`); `why` is the note of the month: what changed and by how
+/// much the entries would differ. The accountant may leave the month as it is (`closing.month.keep`):
+/// the remark returns only if another update makes the difference another.
+pub(crate) fn left(period: Period, why: String) -> Remark {
+    Remark::of(
+        Severity::Warning,
+        LEFT,
+        format!(
+            "{} закрито за попереднім розрахунком: після оновлення програми закриття дало б інший результат",
+            month_label(period.last_day())
+        ),
+    )
+    .label_as("Місяць закрито за попереднім розрахунком".to_string())
+    .key(month_key("left", period))
+    .essence(json!({"why": why}))
+    .why(why)
+    .fix("«Закриття місяця»: «Лишити як є» або «Перезакрити місяць»")
+    .at(period.last_day())
     .target_of(Target::Closing {
         period: Some(period),
         year: None,
@@ -180,8 +215,17 @@ impl Review for Closing {
                 }
                 // Reports a closed month whose data changed after its closing. The closing already
                 // tracks this status, so it costs no extra database work (the heavy review computes
-                // the rule `engine.closed_month_is_current`).
-                if m.status == MonthStatus::NeedsReclose && ctx.wants(NEEDS_RECLOSE) {
+                // the rule `engine.closed_month_is_current`). A month the program still checks
+                // after its update asks nothing of the accountant.
+                if m.left {
+                    let asks = !m.kept && ctx.wants(LEFT);
+                    if let Some(note) = m.note.as_ref().filter(|_| asks) {
+                        out.push(left(m.period, note.text.clone()));
+                    }
+                } else if m.status == MonthStatus::NeedsReclose
+                    && !m.checking
+                    && ctx.wants(NEEDS_RECLOSE)
+                {
                     out.push(needs_reclose(m.period));
                 }
                 if let Some(steps) = &m.steps {

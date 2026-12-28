@@ -27,6 +27,7 @@ pub const BANKS_SET: ReferenceSetDef = ReferenceSetDef {
     target: SetTarget::Table,
     rows: RowType::of::<BankRow>(),
     check: Some(check_banks),
+    for_demo: true,
 };
 
 /// The rows of the set in a database.

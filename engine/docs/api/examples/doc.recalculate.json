@@ -45,7 +45,8 @@
             "derivedValues": {
               "effectiveDate": "2026-11-25"
             },
-            "indexationRaise": false
+            "indexationRaise": false,
+            "basis": ""
           },
           "tables": {
             "rows": []
@@ -262,6 +263,9 @@
             }
           ],
           "fieldStates": {
+            "buyerBranch": {
+              "visible": false
+            },
             "number": {
               "readOnly": true
             }

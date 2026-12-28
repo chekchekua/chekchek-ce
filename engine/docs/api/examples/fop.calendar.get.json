@@ -2,8 +2,8 @@
   "method": "fop.calendar.get",
   "examples": [
     {
-      "name": "Податковий календар — ЄСВ за себе за I квартал сплачено",
-      "description": "Сценарій «Профіль ФОП групи 2 з працівником і роздробом: I квартал 2026 — закупівля, продаж за готівку, зарплата, ЄП 1 729,40, ВЗ 864,70 і ЄСВ за себе 1 902,34 на місяць, закриття січня–березня», крок 39 «Податковий календар — ЄСВ за себе за I квартал сплачено»",
+      "name": "Календар ТОВ — 85 810,00 і 17 162,00 за IV квартал, боргу за три квартали немає",
+      "description": "Сценарій «Єдиний податок групи 3, облік посеред кварталу: податок місяців до старту стоїть у календарі лише в сумі свого кварталу, борг за попередній квартал — окремо», крок 4 «Календар ТОВ — 85 810,00 і 17 162,00 за IV квартал, боргу за три квартали немає»",
       "params": [
         {
           "name": "org",
@@ -18,46 +18,49 @@
         "name": "result",
         "value": [
           {
-            "due": "2026-01-20",
-            "kind": "single_tax",
-            "label": "Єдиний податок групи 2",
-            "period": "січень 2026",
-            "tax": "single_tax_fop",
-            "accrued": "1729.40",
-            "paid": "1729.40",
+            "due": "2027-02-09",
+            "kind": "declaration",
+            "label": "Декларація платника ЄП за 2026 рік",
+            "period": "2026 рік",
+            "tax": "",
+            "taxItem": null,
+            "accrued": "0.00",
+            "paid": "0.00",
             "balance": "0.00",
-            "status": "PAID"
+            "estimated": false,
+            "status": "DUE"
           },
           {
-            "due": "2026-01-20",
+            "due": "2027-02-19",
+            "kind": "single_tax",
+            "label": "Єдиний податок групи 3",
+            "period": "IV квартал 2026 року (декларація за 2026 рік)",
+            "tax": "single_tax_legal",
+            "taxItem": "$tax:single_tax_legal",
+            "accrued": "85810.00",
+            "paid": "0.00",
+            "balance": "85810.00",
+            "estimated": true,
+            "status": "DUE"
+          },
+          {
+            "due": "2027-02-19",
             "kind": "military_levy",
-            "label": "Військовий збір ФОП",
-            "period": "січень 2026",
-            "tax": "military_levy_fop",
-            "accrued": "864.70",
-            "paid": "864.70",
-            "balance": "0.00",
-            "status": "PAID"
-          },
-          {
-            "due": "2026-02-20",
-            "kind": "single_tax",
-            "label": "Єдиний податок групи 2",
-            "period": "лютий 2026",
-            "tax": "single_tax_fop",
-            "accrued": "1729.40",
-            "paid": "1729.40",
-            "balance": "0.00",
-            "status": "PAID"
+            "label": "Військовий збір юридичної особи групи 3",
+            "period": "IV квартал 2026 року (декларація за 2026 рік)",
+            "tax": "military_levy_legal",
+            "taxItem": "$tax:military_levy_legal",
+            "accrued": "17162.00",
+            "paid": "0.00",
+            "balance": "17162.00",
+            "estimated": true,
+            "status": "DUE"
           }
-        ],
-        "x-truncated": {
-          "": 26
-        }
+        ]
       },
       "x-source": {
-        "case": "profiles/smoke-fop2",
-        "step": 39,
+        "case": "fop/start-quarter-tax-once-in-calendar",
+        "step": 4,
         "implicit": false
       }
     }

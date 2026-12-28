@@ -4,26 +4,32 @@
 
 use std::collections::HashMap;
 
-use engine::acc;
-use engine::accounting::assets::{FixedAsset, FixedAssetData};
-use engine::accounting::cash::{BankAccountData, BankAccountKind, CashDeskData};
-use engine::accounting::people::EmployeeData;
-use engine::core_catalogs::{
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::{FixedAsset, FixedAssetData};
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind, CashDeskData};
+use module_sdk_ledger::core_catalogs::ContractVatMode;
+use module_sdk_ledger::core_catalogs::{
     ContractData, CounterpartyData, CounterpartyKind, Item, ItemData, ItemKind, Warehouse,
     WarehouseData, WarehouseKind,
 };
-use engine::kinds::{
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kernel::requisites;
+use module_sdk_ledger::kinds::{
     BankAccount, CashDesk, Contract, Counterparty, Currency as CurrencyCard, Employee, Tax,
 };
-use engine::prelude::*;
+use module_sdk_ledger::people::EmployeeData;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::main_contract;
 
 use crate::report::MigrationNotice as N;
-use engine::typed::{CatalogKind, FieldId, Kind, Ref, TypedRow};
-use kernel::{Edrpou, Iban, Rnokpp};
+use module_sdk_ledger::kernel::{Edrpou, Iban, Rnokpp};
+use module_sdk_ledger::typed::{CatalogKind, FieldId, Kind, Ref, TypedRow};
 
 use super::Run;
-use super::catalog::Desired;
+use super::asset_list::refused_asset;
+use super::catalog::{Desired, Found};
 use super::lists::{counterparty_kind, cp_key};
+use crate::contract::{EmploymentTerms, MAIN_EMPLOYMENT};
 use crate::dict::{dict, normalize_name};
 use crate::model::ContractKindValue;
 use crate::read::values;
@@ -31,17 +37,13 @@ use crate::report::{Issue, Place};
 
 pub type Res<T> = std::result::Result<T, Issue>;
 
-/// An employee's «Вид зайнятості», a field that the payroll module adds to the card (`MAIN` or
-/// blank means the main job).
-const EMPLOYMENT_TYPE: &str = "employmentType";
-
 /// The kind of a contract created for an account.
 pub fn contract_kind_for(account: &str) -> ContractKindValue {
-    if account.starts_with(engine::acc::CUSTOMERS.code())
+    if account.starts_with(module_sdk_ledger::acc::CUSTOMERS.code())
         || [acc::ADVANCES_RECEIVED.code(), acc::TAX_LIABILITIES.code()].contains(&account)
     {
         ContractKindValue::Sale
-    } else if account.starts_with(engine::acc::SUPPLIERS_GROUP.code())
+    } else if account.starts_with(module_sdk_ledger::acc::SUPPLIERS_GROUP.code())
         || [acc::ADVANCES_ISSUED.code(), acc::TAX_CREDIT.code()].contains(&account)
     {
         ContractKindValue::Purchase
@@ -56,10 +58,10 @@ pub fn contract_kind_for(account: &str) -> ContractKindValue {
 fn holder_currency(
     data: &Row,
     field: FieldId<Ref<CurrencyCard>, impl Sized>,
-    currencies: &HashMap<Id, kernel::Currency>,
-) -> Result<Option<kernel::Currency>> {
+    currencies: &HashMap<Id, module_sdk_ledger::kernel::Currency>,
+) -> Result<Option<module_sdk_ledger::kernel::Currency>> {
     if data.blank_at(field) {
-        return Ok(Some(kernel::Currency::UAH));
+        return Ok(Some(Currency::UAH));
     }
     Ok(ref_of(data, field)?.and_then(|id| currencies.get(&id).copied()))
 }
@@ -104,7 +106,7 @@ impl Run<'_> {
         .then_some(compact.as_str());
         let key = cp_key(code, None, value);
         match self.find_counterparty(&ctx.read(), code, None, value, &key)? {
-            Ok(Some((id, _))) => return Ok(Ok(id)),
+            Ok(Some(found)) => return Ok(Ok(found.id)),
             Ok(None) => {}
             Err(_) => {
                 return Ok(Err(rc.place.at(
@@ -156,7 +158,7 @@ impl Run<'_> {
                 .read()
                 .catalog_item_opt(&c)?
                 .map(|i| i.code)
-                .filter(|code| engine::fx::is_foreign(code)),
+                .filter(|code| module_sdk_ledger::fx::is_foreign(code)),
             None => None,
         };
         let main = value.is_none()
@@ -172,7 +174,7 @@ impl Run<'_> {
         let found = if main {
             // A damaged card is the error of its field, not a card that does not match.
             self.find_by(&ctx.read(), Contract::CODE, |c| {
-                Ok(engine::settlements::main_contract::is_main(c)?
+                Ok(main_contract::is_main(c)?
                     && ref_of(&c.data, f.counterparty)? == Some(*cp)
                     && text_of(&c.data, f.kind)? == kind.contract_kind())
             })?
@@ -184,13 +186,13 @@ impl Run<'_> {
                 Ok(ref_of(&c.data, f.counterparty)? == Some(*cp)
                     && crate::dict::norm(&c.name) == n
                     && text_of(&c.data, f.kind)? == kind.contract_kind()
-                    && !engine::settlements::main_contract::is_main(c)?)
+                    && !main_contract::is_main(c)?)
             })?
             .first()
             .copied()
         } else {
             self.find_contract(&ctx.read(), cp, &name, None, None, &key)?
-                .map(|f| f.0)
+                .map(|f| f.id)
         };
         if let Some(id) = found {
             return Ok(Ok(id));
@@ -207,8 +209,11 @@ impl Run<'_> {
         }
         // A contract with a nonresident buyer has no default «Ціни» mode: it gets «Експорт»,
         // flagged for confirmation, as in `contract_row`.
-        if kind == ContractKindValue::Sale && super::lists::is_nonresident_cp(ctx, cp)? {
-            d.set(f.vat_mode, engine::core_catalogs::ContractVatMode::Export);
+        if self.org_vat_payer
+            && kind == ContractKindValue::Sale
+            && super::lists::is_nonresident_cp(ctx, cp)?
+        {
+            d.set(f.vat_mode, ContractVatMode::Export);
             d.set(f.vat_mode_confirmed, false);
         }
         let id = match self.create_ref(ctx, Contract::CODE, rc.place, &name, d) {
@@ -301,7 +306,7 @@ impl Run<'_> {
         value: &str,
     ) -> Result<Res<Id>> {
         let key = format!("name:{}", normalize_name(value));
-        if let Some((id, _)) =
+        if let Some(Found { id, .. }) =
             self.find_by_name_or_link(&ctx.read(), Warehouse::CODE, value, &key)?
         {
             return Ok(Ok(id));
@@ -327,6 +332,26 @@ impl Run<'_> {
         }
     }
 
+    /// The warehouse of a row that names none, if the program has only one: with a warning, one for
+    /// the files. Several warehouses are a choice of the accountant.
+    pub(super) fn only_warehouse(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        rc: &RowCtx<'_>,
+    ) -> Result<Option<Id>> {
+        let [one] = self.items(ctx, Warehouse::CODE)?.as_slice() else {
+            return Ok(None);
+        };
+        let (id, name) = (one.id, one.name.clone());
+        if !self.report.warned(N::WarehouseDefault, None) {
+            self.report.notice(rc.place.notice_at(
+                N::WarehouseDefault,
+                format!("склад не вказано — залишки без складу віднесено на єдиний склад «{name}»"),
+            ));
+        }
+        Ok(Some(id))
+    }
+
     pub(super) fn ref_asset(
         &mut self,
         ctx: &ReadCtx<'_>,
@@ -342,6 +367,7 @@ impl Run<'_> {
         }
         match self.by_name(ctx, FixedAsset::CODE, v)?.as_slice() {
             [one] => Ok(Ok(*one)),
+            [] if self.is_refused_asset(v) => Ok(Err(refused_asset(rc.place, v))),
             [] => Ok(Err(rc.place.at(
                 "asset_card_missing",
                 format!("необоротний актив «{v}» не знайдено ні в довіднику, ні в списку ОЗ — додайте файл зі списком ОЗ (дата введення, строк, метод)"),
@@ -381,12 +407,11 @@ impl Run<'_> {
                 // main one.
                 let mut main: Vec<Id> = Vec::new();
                 for id in many {
-                    if let Some(e) = self.get(Employee::CODE, id)
-                        && matches!(
-                            e.data.text_of(EMPLOYMENT_TYPE, "Вид зайнятості")?.as_str(),
-                            "" | "MAIN"
-                        )
-                    {
+                    let Some(e) = self.get(Employee::CODE, id) else {
+                        continue;
+                    };
+                    let employment = text_of(&e.data, EmploymentTerms::F.employment_type)?;
+                    if employment.is_empty() || employment == MAIN_EMPLOYMENT {
                         main.push(*id);
                     }
                 }
@@ -440,7 +465,7 @@ impl Run<'_> {
         // Takes a Ukrainian IBAN from the text of the subconto, otherwise the whole value if the
         // single IBAN policy accepts it (a foreign account).
         let iban = values::iban(value).or_else(|| {
-            Iban::parse(&kernel::requisites::normalize_iban(value))
+            Iban::parse(&requisites::normalize_iban(value))
                 // saturate: a text that is not an IBAN is none: the line is reported
                 .ok()
                 .map(|i| i.as_str().to_string())
@@ -459,14 +484,15 @@ impl Run<'_> {
             )));
         };
         let found = self.find_by(&ctx.read(), BankAccount::CODE, |b| {
-            Ok(kernel::requisites::normalize_iban(&text_of(&b.data, f.iban)?) == iban)
+            Ok(requisites::normalize_iban(&text_of(&b.data, f.iban)?) == iban)
         })?;
         if let Some(id) = found.first() {
             return Ok(Ok(*id));
         }
         let Ok(parsed) = Iban::parse(&iban) else {
-            // saturate: an IBAN without a problem has none
-            let problem = kernel::requisites::iban_problem(&iban).unwrap_or_default();
+            let problem = requisites::iban_problem(&iban)
+                // saturate: an IBAN without a problem has none
+                .unwrap_or_default();
             return Ok(Err(rc.place.at("iban_invalid", problem)));
         };
         if !self.req.options.create_missing {
@@ -553,12 +579,15 @@ impl Run<'_> {
     }
 
     /// Maps each currency card in the database to its ISO code.
-    fn currency_codes(&mut self, ctx: &ReadCtx<'_>) -> Result<HashMap<Id, kernel::Currency>> {
+    fn currency_codes(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+    ) -> Result<HashMap<Id, module_sdk_ledger::kernel::Currency>> {
         Ok(self
             .items(ctx, CurrencyCard::CODE)?
             .iter()
             .filter_map(|c| {
-                kernel::Currency::parse(&c.code)
+                Currency::parse(&c.code)
                     // saturate: a currency card whose code is not a currency counts as none
                     .ok()
                     .map(|code| (c.id, code))

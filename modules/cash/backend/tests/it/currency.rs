@@ -1,7 +1,7 @@
 //! «Купівля валюти» and «Продаж валюти»: НБУ rate, exchange difference, commission.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 struct Cx {
@@ -456,7 +456,7 @@ fn sale_currency_amount_is_derived_and_defaults_are_filled() {
 #[test]
 fn sale_validation() {
     let mut cx = sale_setup();
-    let fields = |err: &engine::testing::RpcError| -> Vec<String> {
+    let fields = |err: &module_sdk_ledger::testing::RpcError| -> Vec<String> {
         err.data["messages"]
             .as_array()
             .unwrap()
@@ -542,8 +542,8 @@ fn a_stored_retired_loss_account_reads_as_942_in_the_posting_and_the_form() {
     let org = cx.f.org;
     let from = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     cx.f.t.write(|ctx| {
-        engine::testing::raw(ctx).set_core_info(
-            engine::info::ACCOUNTING_POLICY,
+        module_sdk_ledger::testing::raw(ctx).set_core_info(
+            module_sdk_ledger::info::ACCOUNTING_POLICY,
             Some(&org),
             from,
             &[],
@@ -586,7 +586,7 @@ fn money_of_an_account_in_a_currency_outside_iso_4217_is_not_posted() {
         json!({"org": f.org, "iban": USD_IBAN, "currency": pln}),
     );
     f.t.set_rate("PLN", "2026-03-01", "10.5000");
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET code = 'ЗЛТ' WHERE type = 'currency' AND code = 'PLN'",
             [],
@@ -624,7 +624,7 @@ fn money_of_an_account_in_three_latin_letters_off_the_iso_list_is_not_posted() {
         json!({"org": f.org, "iban": USD_IBAN, "currency": pln}),
     );
     f.t.set_rate("PLN", "2026-03-01", "10.5000");
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET code = 'XYZ' WHERE type = 'currency' AND code = 'PLN'",
             [],
@@ -657,7 +657,7 @@ fn money_in_a_withdrawn_currency_is_posted_only_up_to_its_withdrawal() {
         json!({"type": "currency", "item": {"code": "PLN", "name": "Куна", "data": {"numericCode": "985"}}}),
     );
     let hrk = f.t.currency("PLN");
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET code = 'HRK' WHERE type = 'currency' AND code = 'PLN'",
             [],

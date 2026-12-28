@@ -18,7 +18,7 @@
 //! program) is a cause too ([`ChangedInput::Unattributed`]): a month that «потребує перезакриття»
 //! never goes without a cause.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 use kernel::{Id, Period};
@@ -27,7 +27,8 @@ use serde_json::Value;
 
 use super::fingerprint::{ChangedInput, RecloseCause, Staleness};
 use crate::ctx::ReadCtx;
-use crate::error::Result;
+use crate::error::{DamagedRow, Result};
+use crate::platform::audit::CardHistory;
 use crate::platform::ledger::info::EXCHANGE_RATES;
 use crate::platform::sql::{Sql, SqlParams};
 
@@ -68,6 +69,29 @@ impl Since {
     }
 }
 
+/// The cards as they were when the month `period` was closed at `closed_at`: after the record of
+/// that closing in the journal of changes, or, for a closing without one (made by the code), after
+/// its moment. A trial re-closing that kept the closing is no new moment here: the month keeps the
+/// records its steps wrote at the closing.
+pub(super) fn cards_at_closing<'c, 'r>(
+    ctx: &'c ReadCtx<'r>,
+    org: &Id,
+    period: Period,
+    closed_at: &str,
+) -> Result<CardHistory<'c, 'r>> {
+    let id: Option<i64> = ctx
+        .conn()
+        .prepare_cached(
+            "SELECT max(id) FROM pri_core_audit_entries
+              WHERE entity = 'PERIOD' AND entity_id = ?1 AND action = 'CLOSE_MONTH'",
+        )?
+        .query_row([format!("{org}:{period}")], |r| r.get(0))?;
+    Ok(match id {
+        Some(id) => CardHistory::after_entry(ctx, id),
+        None => CardHistory::after_moment(ctx, closed_at),
+    })
+}
+
 /// One entry of the journal a cause is read from.
 struct Entry {
     entity_id: String,
@@ -105,12 +129,15 @@ fn entries(
     let mut stmt = ctx.conn().prepare_cached(&sql)?;
     let refs = p.refs();
     let rows = stmt.query_map(refs.as_slice(), |r| {
+        // Details that cannot be read are an error of the journal: without them the change would
+        // drop out of the causes, and the month would look re-closed for no reason.
+        let details = serde_json::from_str(&r.get::<_, String>(3)?)
+            .map_err(|_| DamagedRow::at(3, "подробиці запису журналу змін"))?;
         Ok(Entry {
             entity_id: r.get(0)?,
             action: r.get(1)?,
             label: r.get(2)?,
-            // saturate: details that are not JSON name nothing, and a cause reads none of them
-            details: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
+            details,
             by: r.get(4)?,
             at: r.get(5)?,
             version: r.get(6)?,
@@ -146,6 +173,7 @@ pub fn causes(
         rates(ctx, &since, period, &mut out)?;
         policy(ctx, &since, org, period, &mut out)?;
         card(ctx, &since, org, &mut out)?;
+        cards(stale, &mut out);
         documents(ctx, &since, org, period, &mut out)?;
         if let Some(kept) = sections {
             unnamed(ctx, org, period, kept, named, &mut out)?;
@@ -344,6 +372,20 @@ fn policy(
     Ok(())
 }
 
+/// Whether a `closing_input` field of the organization card has changed since the closing of
+/// `period` at `closed_at` ([`card`]).
+pub(super) fn card_changed(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    period: Period,
+    closed_at: &str,
+) -> Result<bool> {
+    let since = Since::of(ctx, org, period, closed_at)?;
+    let mut changes = Vec::new();
+    card(ctx, &since, org, &mut changes)?;
+    Ok(!changes.is_empty())
+}
+
 /// The `closing_input` fields of the organization card changed since then: the version of the card
 /// before the first change and after the last (`pri_core_catalog_versions`), compared by the keys
 /// of the class (`App::card_field_classes`).
@@ -400,6 +442,39 @@ fn card(ctx: &ReadCtx<'_>, since: &Since, org: &Id, out: &mut Vec<RecloseCause>)
         });
     }
     Ok(())
+}
+
+/// The cards the steps of the closing read ([`Staleness::cards`]), each once.
+fn cards(stale: &Staleness, out: &mut Vec<RecloseCause>) {
+    let mut named = BTreeSet::new();
+    for card in stale.cards.values().flat_map(|c| &c.cards) {
+        if !named.insert(card.id) {
+            continue;
+        }
+        out.push(RecloseCause::InputChanged {
+            input: ChangedInput::Card {
+                catalog: card.catalog.clone(),
+                id: card.id,
+                title: card.title.clone(),
+                fields: card.fields.clone(),
+                added: card.added,
+            },
+            by: card.by.clone(),
+            at: Some(card.at.clone()),
+        });
+    }
+}
+
+/// What changed in a card a closing step read: «картка «Гриценко Г. Г.» — «Вид зайнятості»».
+pub fn card_text(title: &str, fields: &[String], added: bool) -> String {
+    if added {
+        return format!("картку «{title}» додано");
+    }
+    if fields.is_empty() {
+        return format!("картка «{title}»");
+    }
+    let named: Vec<String> = fields.iter().map(|f| format!("«{f}»")).collect();
+    format!("картка «{title}» — {}", named.join(", "))
 }
 
 /// The change journal actions that change the rows of a document in the books.
@@ -598,6 +673,15 @@ pub fn cause_text(cause: &RecloseCause) -> String {
                 ChangedInput::MoreDocuments { count } => {
                     format!("І ще документів, змінених після закриття: {count}")
                 }
+                ChangedInput::Card {
+                    title,
+                    fields,
+                    added,
+                    ..
+                } => format!(
+                    "Після закриття змінено дані, які читало закриття: {}{tail}",
+                    card_text(title, fields, *added)
+                ),
                 ChangedInput::ModuleInput { module, label } => {
                     format!("Змінилися дані, які читає закриття: {label} (модуль «{module}»){tail}")
                 }
@@ -638,5 +722,37 @@ mod tests {
             cause_text(&cause),
             "Курс EUR на 31.12.2026: 49,1800 → 49,2180 (Іван Петренко, 05.01.2027)"
         );
+    }
+
+    /// A change whose stored details are damaged is an error. Read as a change without a date, it
+    /// would drop out of the causes, and the accountant would not learn that a rate changed.
+    #[test]
+    fn a_change_with_damaged_details_is_an_error_not_a_missing_cause() {
+        let mut t = crate::testing::TestApp::new();
+        let org = t.org("ТОВ «Причини»");
+        t.set_rate("USD", "2026-01-31", "42.5000");
+        let stale = Staleness {
+            inputs: true,
+            ..Staleness::default()
+        };
+        let period: Period = "2026-01".parse().unwrap();
+        let named = |t: &crate::testing::TestApp| {
+            t.read(|ctx| Ok(causes(ctx, &org, period, "", &stale, None).map_err(|e| e.to_string())))
+        };
+        assert!(named(&t).is_ok_and(|found| !found.is_empty()));
+
+        let changed = crate::testing::unguarded(|| {
+            t.conn
+                .execute_batch("DROP TRIGGER pri_core_audit_entries__trg_no_update;")?;
+            t.conn.execute(
+                "UPDATE pri_core_audit_entries SET details = '{' WHERE entity = 'RATES'",
+                [],
+            )
+        })
+        .unwrap();
+        assert!(changed > 0);
+
+        let err = named(&t).unwrap_err();
+        assert!(err.contains("журналу змін"), "{err}");
     }
 }

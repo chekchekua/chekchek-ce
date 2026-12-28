@@ -2,18 +2,19 @@
 //! quantities of a base document that can still be returned, filling the rows of a return from its
 //! base, and checking the return against it (`trade.customer_return`, `trade.supplier_return`).
 
-use engine::meta::derived;
+use module_sdk_ledger::meta::derived;
 use std::collections::BTreeMap;
 
-use engine::format;
-use engine::prelude::*;
+use module_sdk_ledger::format;
+use module_sdk_ledger::prelude::*;
 
-use engine::kinds::{Contract, Counterparty, Warehouse};
-use engine::typed::{FieldName, Kind, Ref, Remainder, Taken, TypedRow};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::stock::{WarehouseSide, default_warehouse};
+use module_sdk_ledger::typed::{FieldName, Ref, Remainder, Taken, TypedRow};
 
 use super::rows::LineDraft;
-use super::{GOODS, VatMode};
-use crate::documents::codes::{CUSTOMER_RETURN, SALES_INVOICE, SUPPLIER_RETURN};
+use super::{Deal, GOODS, Side, Valued, VatMode, deal_balance, return_excess_in};
+use crate::documents::codes::{CUSTOMER_RETURN, PURCHASE_RECEIPT, SALES_INVOICE, SUPPLIER_RETURN};
 use crate::documents::customer_return::model::CustomerReturnHeader;
 use crate::documents::model::{GoodsRow, LineFields, PricesFields};
 use crate::documents::sales_adjustment::lines::{
@@ -21,7 +22,7 @@ use crate::documents::sales_adjustment::lines::{
 };
 use crate::documents::supplier_return::model::SupplierReturnHeader;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// Copies the values of the listed fields from `src` to `dst` as they are stored (fields present in
 /// both documents: the base document and the one entered on it have the same field).
@@ -40,26 +41,9 @@ pub fn copy_header(src: &Document, doc: &mut Document, fields: &[FieldName]) {
     copy_values(&src.header, &mut doc.header, fields, true);
 }
 
-/// First non-deleted warehouse in the order of the list (default of new documents): a page of
-/// one row of the catalog (a new draft reads by a key, not the whole catalog).
-pub fn default_warehouse(ctx: &dyn BoundedReads) -> Result<Option<Id>> {
-    let filter = engine::catalog::CatalogFilter {
-        catalog_type: Warehouse::CODE.to_string(),
-        is_group: Some(false),
-        limit: Some(1),
-        ..Default::default()
-    };
-    Ok(ctx
-        .catalog_page(&filter)?
-        .0
-        .into_iter()
-        .next()
-        .map(|w| w.id))
-}
-
 /// The rule that derives «Склад» of a purchase, an invoice to the customer and a return: a return
 /// takes the warehouse of its base (the sale, the receipt), otherwise the default one
-/// ([`default_warehouse`]) applies, until the accountant chooses another.
+/// ([`module_sdk_ledger::stock::default_warehouse`]) applies, until the accountant chooses another.
 pub const WAREHOUSE_RULE: &str = "trade.warehouse";
 
 /// The fields of a return that name its base document; the return takes its warehouse from that
@@ -68,7 +52,7 @@ const RETURN_BASES: [&str; 2] = ["sale", "receipt"];
 
 /// [`WAREHOUSE_RULE`] for the form of `scope`.
 pub fn derive_warehouse(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     scope: &derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     if let Some(base) = RETURN_BASES.iter().find_map(|f| scope.id(f)) {
@@ -80,11 +64,17 @@ pub fn derive_warehouse(
             return Ok(warehouse);
         }
     }
-    // The warehouse on the form stays: a different first one in the list is no reason to change it.
+    // The warehouse on the form stays: another one in the card of the organization is no reason to change it.
     if let Some(own) = scope.get(scope.field) {
         return Ok(Some(own.clone()));
     }
-    Ok(default_warehouse(ctx)?.map(|w| Value::String(w.to_string())))
+    let bought = [PURCHASE_RECEIPT, SUPPLIER_RETURN].contains(&scope.form);
+    let side = if bought {
+        WarehouseSide::Receipt
+    } else {
+        WarehouseSide::Sale
+    };
+    Ok(default_warehouse(ctx, side, scope.org)?.map(|w| Value::String(w.id().to_string())))
 }
 
 /// The rows of a table entered from the rows of its base document (a sale from an invoice to the
@@ -102,14 +92,14 @@ pub fn lines_from<R: LineDraft>(rows: &[R]) -> Vec<Row> {
                 row.write(l.qty, v);
             }
             // The price and rate of the base document are copied on purpose: from now on they are
-            // the row's own (the derived fields of the row keep them, `derived::set_manual_value`).
+            // the row's own (the derived fields of the row keep them, `derived::set_taken_value`).
             if let Some(v) = line.price {
                 row.write(l.price, v);
-                derived::set_manual(&mut row, l.price.name(), true);
+                derived::take(&mut row, l.price.name());
             }
             if let Some(v) = line.vat_rate {
                 row.write(l.vat_rate, v);
-                derived::set_manual(&mut row, l.vat_rate.name(), true);
+                derived::take(&mut row, l.vat_rate.name());
             }
             row
         })
@@ -176,7 +166,7 @@ pub struct ReturnBase<'a, R: LineDraft> {
 /// choosing the base document in the field of an empty return and the command «Заповнити за …» call
 /// (`basis_field` of the type's handle).
 pub fn fill_return_from_base<R: LineDraft>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     base: &ReturnBase<'_, R>,
     taken: &Taken,
     doc: &mut Document,
@@ -189,10 +179,10 @@ pub fn fill_return_from_base<R: LineDraft>(
     if let Some(v) = base.contract {
         doc.header.write(h.contract, v);
     }
-    // Copies «Ціни» of the base document on purpose; from now on it is a manual value.
+    // Copies «Ціни» of the base document on purpose: it is of the base.
     if let Some(v) = base.vat_mode {
         doc.header.write(PricesFields::F.vat_mode, v);
-        derived::set_manual(&mut doc.header, PricesFields::F.vat_mode.name(), true);
+        derived::take(&mut doc.header, PricesFields::F.vat_mode.name());
     }
     doc.header.put(base_field(return_type), base.doc.id);
     fill_returnable(ctx, base, taken, doc, return_type)
@@ -201,7 +191,7 @@ pub fn fill_return_from_base<R: LineDraft>(
 /// Fills the goods rows of a return from its base document with the quantities left to return,
 /// at the prices of the base.
 fn fill_returnable<R: LineDraft>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     base: &ReturnBase<'_, R>,
     taken: &Taken,
     doc: &mut Document,
@@ -250,11 +240,11 @@ fn fill_returnable<R: LineDraft>(
         // Copied on purpose: the row's derived price and rate keep those of the base document.
         if let Some(price) = prices.get(&index).copied().or(r.line().price) {
             row.write(l.price, price);
-            derived::set_manual(&mut row, l.price.name(), true);
+            derived::take(&mut row, l.price.name());
         }
         if let Some(rate) = r.line().vat_rate {
             row.write(l.vat_rate, rate);
-            derived::set_manual(&mut row, l.vat_rate.name(), true);
+            derived::take(&mut row, l.vat_rate.name());
         }
         rows.push(row);
     }
@@ -269,7 +259,7 @@ type BasePrices = BTreeMap<Id, Vec<(Price, Option<String>)>>;
 /// at which a return of the item is made. A buyer returns goods at the price it owes, which is the
 /// price of the sale row after the posted «Коригування реалізації» (п. 192.1 ПКУ).
 fn base_prices(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     base: &Document,
     doc: &Document,
     return_type: &str,
@@ -308,7 +298,7 @@ fn prices_of(base: &Document, adjusted: &BTreeMap<usize, Price>) -> Result<BaseP
 
 /// The base document of a return (`sale` / `receipt`), when it is a posted document.
 fn posted_base(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     return_type: &str,
 ) -> Result<Option<Document>> {
@@ -323,7 +313,7 @@ fn posted_base(
 /// at its price, so the calculation of adjustment matches the tax invoice (п. 192.1 ПКУ). Called by
 /// `fill`.
 pub fn fill_prices_from_base(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     return_type: &str,
 ) -> Result<()> {
@@ -351,13 +341,13 @@ pub fn fill_prices_from_base(
             continue;
         };
         // A copy of the base on purpose: the price and the rate of the supply the return reverses
-        // are the row's own from now on (`derived::set_manual_value`), not the derived rate of the
+        // are the row's own from now on (`derived::set_taken_value`), not the derived rate of the
         // item; a rate the accountant set by hand stays.
-        derived::set_manual_value(row, l.price.name(), serde_json::to_value(price)?);
+        derived::set_taken_value(row, l.price.name(), serde_json::to_value(price)?);
         if let Some(rate) = rate
-            && !derived::is_manual(row, l.vat_rate.name())
+            && !derived::is_kept(row, l.vat_rate.name())
         {
-            derived::set_manual_value(
+            derived::set_taken_value(
                 row,
                 l.vat_rate.name(),
                 serde_json::Value::String(rate.clone()),
@@ -373,7 +363,7 @@ pub fn fill_prices_from_base(
 /// whose prices are its own; a return of a sale, whose prices follow the adjustments of the sale,
 /// is warned on posting ([`return_price_posting_warnings`]).
 pub fn return_price_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     return_type: &str,
 ) -> Result<Vec<Notice>> {
@@ -407,7 +397,7 @@ pub fn return_price_posting_warnings(
 /// Warnings for the rows of the return `doc` whose price is none of the `prices` of the item in
 /// `base`.
 fn price_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     base: &Document,
     prices: &BasePrices,
@@ -460,7 +450,7 @@ fn price_warnings(
 /// contract are the same, the return is not dated earlier, and the quantities are within what is
 /// left to return.
 pub fn check_base(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     base: &Document,
     field: &str,
@@ -503,7 +493,7 @@ pub fn check_base(
     // The engine rejects a base document dated after the return (`.base_date(…).field(…)` of the
     // type), on the same field with the same text. This counts what the other posted returns took
     // of the base document, of any date (the single count).
-    let taken = Taken::of(ctx, engine::typed::AnyDocRef(base.id), &doc.id)?;
+    let taken = Taken::of(ctx, module_sdk_ledger::typed::AnyDocRef(base.id), &doc.id)?;
     let available = returnable_qty(base, return_type, taken.docs()?)?;
     let wanted = qty_by_item(doc, GOODS)?;
     for (item, qty) in wanted {
@@ -536,4 +526,52 @@ pub fn check_base(
         }
     }
     Ok(())
+}
+
+/// The notice of a return of goods bought or sold by an invoice for payment whose money is credited
+/// as an advance without naming an invoice: the nearest supply of the contract takes it, also one
+/// by another invoice. Only the accountant knows whether the parties agreed on a replacement by the
+/// same invoice. `total` gives the deal and the amount of the return.
+pub(crate) fn credited_notice(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    side: Side,
+    total: impl FnOnce() -> Result<(Deal, Valued)>,
+) -> Result<Option<Notice>> {
+    use module_sdk_ledger::settlements::{DealKey, credited_to, invoice_key_of};
+    let party = match side {
+        Side::Customer => CustomerReturnHeader::F.counterparty.any(),
+        Side::Supplier => SupplierReturnHeader::F.counterparty.any(),
+    };
+    let Some(counterparty) = doc.header.read(party)? else {
+        return Ok(None);
+    };
+    if credited_to(ctx, doc, side, counterparty)? != Some(DealKey::Contract)
+        || !matches!(
+            invoice_key_of(ctx, doc, side, counterparty)?,
+            DealKey::Invoice(_)
+        )
+        || !ctx.is_vat_payer(&doc.org, doc.date)?
+    {
+        return Ok(None);
+    }
+    let (deal, total) = total()?;
+    let advance = return_excess_in(deal_balance(ctx, doc, &deal, side)?, total)?.uah();
+    if !advance.is_positive() {
+        return Ok(None);
+    }
+    let supply = match side {
+        Side::Customer => "відвантаження",
+        Side::Supplier => "надходження",
+    };
+    Ok(Some(Notice::on(
+        TradeNotice::AdvanceCreditedWithoutInvoice,
+        FieldError::new(
+            module_sdk_ledger::settlements::CREDIT_INVOICE_FIELD,
+            format!(
+                "Аванс {} зараховано без рахунку: його візьме найближче {supply} за договором. Якщо домовлено про заміну чи про оплату конкретного рахунку — вкажіть рахунок",
+                format::money(advance)
+            ),
+        ),
+    )))
 }

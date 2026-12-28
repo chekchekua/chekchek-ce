@@ -1,6 +1,7 @@
 //! A costing run: the worklist of dirty keys, replay from checkpoints, writing the diff, and
 //! propagation through transfers with early cutoff. A key is a place in any valued register
-//! (`engine::stock::ValuedRegister`: a warehouse of `stock`, a commission agent or a processor of
+//! (`module_sdk_ledger::stock::ValuedRegister`: a warehouse of `stock`, a commission agent or a
+//! processor of
 //! `consignment.stock_at_agents`) × item. A transfer moves layers between places of the same or of
 //! another valued register. A receipt valued by its issues (`attrs.receiveAs`, the products of
 //! processing) receives the cost of an issue as another item.
@@ -50,46 +51,94 @@
 //! return of a sale of another key), never through a correction on the issue's own key (`coverOf`).
 //! What one key gives another flows forward along the order of events: a return takes the cost of
 //! its sale strictly before its own moment, and a correction on a receiving key comes after
-//! everything the covering document does at its moment (phase 3). The guard in
+//! everything the covering document does at its moment (phase 3).
+//! A correction that goes round a ring of keys is followed over all of them at once
+//! ([`ahead`]). The guard in
 //! [`CostingRun::sync_request`] rejects a second write of a line in one pass; the property
 //! `customer_returns_and_negative_stock_settle` (tests) drives returns, transfers and back-dated
 //! receipts over negative stock against it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::NaiveDate;
-use engine::InventoryMethod;
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::stock::{CR_SUB, DR_CURRENCY, PROVISIONAL, ValuedLayout};
-use engine::typed::{AnyDocRef, Ref};
-use engine::{Shortage, ShortageDocument};
+use module_sdk_ledger::InventoryMethod;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::late_costs::entered_from;
+use module_sdk_ledger::stock::{CR_SUB, PROVISIONAL, ValuedLayout};
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{AnyDocRef, Ref};
+use module_sdk_ledger::{Shortage, ShortageDocument};
 
-use crate::domain::costing::rows::{canonical_movement, merge_by_batch};
-use crate::domain::costing::{
-    ARRIVED, CostState, DrCurrencyAttrs, EntryRow, Event, EventKind, MovRow, Outcome, Portion,
-    Positions, RETURN_OF, REVALUE_MARK, ReceiveSpec, RequestKind, Revaluation, STOCK, StockKey,
-    Tag, Target, WRITEDOWN, apply_event, issue_ref, request_kind, transfer_target,
+use crate::domain::costing::reverse;
+use crate::domain::costing::rows::{
+    FormerRows, StoredRow, canonical_movement, keep_form, merge_by_batch,
 };
-use crate::queries::costing_state::{Unwritten, return_cost};
-use engine::stock::store::{self, Layouts};
+use crate::domain::costing::{
+    ARRIVED, CostState, EntryRow, Event, EventKind, MovRow, Portion, RETURN_OF, REVALUE_MARK,
+    ReceiveSpec, RequestKind, Revaluation, STOCK, SplitSpec, StockKey, Target, WRITEDOWN,
+    request_kind,
+};
+use crate::queries::costing_events;
+use crate::queries::costing_state::Unwritten;
+use module_sdk_ledger::stock::{store, store::Layouts};
 
 use crate::model::policy::MethodCache;
 
+mod ahead;
 mod cover;
+mod entries;
 mod marks;
+mod pass;
 mod restart;
-use crate::queries::{costing_checkpoints as checkpoints, costing_events};
-use marks::{attr, transfer_mark, transfer_origin};
+use ahead::Ahead;
+use marks::{attr, product_tag, transfer_mark, transfer_origin};
 
 /// Upper bound of key recalculations in one run (a safety net against a defect, not a limit
 /// that real data reaches: every propagation moves strictly forward along the event order).
 const MAX_STEPS: usize = 500_000;
 
-/// `false` books the debit by amount only. In messages the field is named after the flag on the
-/// store card.
-const DEBIT_QTY: &str = "debitQty";
-const DEBIT_QTY_LABEL: &str = "Облік за номенклатурою (АТТ)";
+/// Upper bound of the passes over one key from one moment in a run, besides [`LAPS_PER_KEY`]. Goods
+/// that go back and forth between two keys replay each of them many times, but every time from a
+/// later moment. A pass from the same moment again and again is a correction that goes round a ring:
+/// each lap adds rows, so without this bound the run would hold the write queue long before
+/// [`MAX_STEPS`].
+const MAX_LAPS: usize = 300;
+
+/// The passes over a key from one moment allowed for each key of the run: a product made of many
+/// materials in one document is replayed after each of them.
+const LAPS_PER_KEY: usize = 4;
+
+/// The bound a refused run stopped at, with its count: for the developers, in the data of the
+/// refusal. [`MAX_LAPS`] of a key, or the steps the far corrections were followed for.
+#[derive(serde::Serialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum Limit {
+    Laps(usize),
+    Steps(usize),
+}
+
+impl Limit {
+    /// The refusal of the operation with `message`: 1006 «BUSINESS».
+    fn refused(self, message: String) -> Error {
+        #[derive(serde::Serialize)]
+        struct Refusal {
+            kind: &'static str,
+            #[serde(flatten)]
+            limit: Limit,
+        }
+        let refusal = Refusal {
+            kind: "BUSINESS",
+            limit: self,
+        };
+        match serde_json::to_value(refusal) {
+            Ok(data) => Error::refused(message, data),
+            Err(_) => Error::business(message),
+        }
+    }
+}
+
 /// A checkpoint is also stored after this many events since the previous one, so that the
 /// replay before a dirty moment stays short even in a busy month.
 pub const CHECKPOINT_EVERY: usize = 256;
@@ -247,6 +296,14 @@ pub struct CostingRun<'c, 't, 'a> {
     /// Requests whose derived movements were rewritten.
     pub changed: usize,
     steps: usize,
+    /// The passes over a key from a moment ([`MAX_LAPS`]).
+    laps: HashMap<(StockKey, Moment), usize>,
+    /// The corrections whose way over many keys is computed at once.
+    ahead: Ahead,
+    /// The rows an earlier version wrote in another form that the run, or a repost or a check
+    /// from scratch before it ([`CostingRun::keep_forms`]), has removed. A row that comes back, even
+    /// some passes later, comes back as it was ([`keep_form`]).
+    former: FormerRows,
 }
 
 impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
@@ -255,7 +312,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         let last = match self.former_cover_through.get() {
             Some(last) => *last,
             None => {
-                let last = engine::rule_start::fixed_through(
+                let last = module_sdk_ledger::rule_start::fixed_through(
                     &self.tx.read(),
                     &self.org,
                     &super::EARLIER_YEAR_COVER,
@@ -276,7 +333,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             layouts,
             chart,
             methods: MethodCache::new(org),
-            former_cover_through: std::cell::OnceCell::new(),
+            former_cover_through: OnceCell::new(),
             order: KeyOrder::Natural,
             queue: BTreeSet::new(),
             pending: HashMap::new(),
@@ -290,7 +347,17 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             keys: BTreeSet::new(),
             changed: 0,
             steps: 0,
+            laps: HashMap::new(),
+            ahead: Ahead::default(),
+            former: FormerRows::new(),
         })
+    }
+
+    /// Writes the corrections equal to the `former` rows in the form of those ([`keep_form`]): a
+    /// repost or a recalculation from scratch has removed them, and the rows are compared with them
+    /// byte by byte.
+    pub(super) fn keep_forms(&mut self, former: FormerRows) {
+        self.former = former;
     }
 
     /// Sets the `order` in which keys dirty from the same moment are processed
@@ -342,8 +409,18 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             self.pending.iter().map(|(k, m)| (k.clone(), *m)).collect();
         for (key, from) in initial {
             self.enqueue_returns_of_vanished(&key, from)?;
+            self.enqueue_returns_after(&key, from)?;
         }
-        while let Some((from, Queued { key, .. })) = self.queue.pop_first() {
+        loop {
+            if self.foresee_next()? {
+                continue;
+            }
+            let Some((from, Queued { key, .. })) = self.queue.pop_first() else {
+                if self.check_foreseen() {
+                    continue;
+                }
+                break;
+            };
             self.pending.remove(&key);
             self.steps += 1;
             if self.steps > MAX_STEPS {
@@ -351,11 +428,45 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
                     "перерахунок собівартості не завершився: забагато повторних перерахунків ключів",
                 ));
             }
+            self.count_lap(&key, from)?;
             self.keys.insert(key.clone());
             self.process_key(key, from)?;
         }
         self.refuse_early_issues()?;
         self.refuse_waste_excess()
+    }
+
+    /// Counts a pass over `key` from `from` and stops the run of a ring ([`MAX_LAPS`]): the
+    /// operation is refused at once, with the item, and nothing is written.
+    fn count_lap(&mut self, key: &StockKey, from: Moment) -> Result<()> {
+        let laps = self.laps.entry((key.clone(), from)).or_default();
+        *laps += 1;
+        let laps = *laps;
+        if laps <= MAX_LAPS + LAPS_PER_KEY * self.keys.len() {
+            return Ok(());
+        }
+        let limit = Limit::Laps(laps);
+        let covered = costing_events::has_cover_rows(self.tx, &self.layouts, &self.org, key, from)?;
+        if covered {
+            return Err(self.shortage_refused(key, from, limit));
+        }
+        let message = format!(
+            "Собівартість не перераховано, зміни не записано: вартість товару «{}» на {} залежить сама від себе, і розрахунок не закінчується. Перевірте документи цього товару на цю дату: чи не повертається він на той самий склад. Якщо документи правильні, повідомте розробникам назву товару й документ, який ви проводили",
+            self.tx.read().names().get(&key.item.to_string()),
+            module_sdk_ledger::format::date(from.date),
+        );
+        Err(limit.refused(message))
+    }
+
+    /// The refusal of a run whose corrections of a covered shortage do not end; `data` says what
+    /// was counted. Goods that were there before the transfers would leave nothing to correct.
+    fn shortage_refused(&self, key: &StockKey, from: Moment, limit: Limit) -> Error {
+        let message = format!(
+            "Собівартість не перераховано, зміни не записано. Товару «{}» на {} списано більше, ніж було, і він повертався на ті самі склади (зустрічні переміщення, переробка), тож програма не змогла порахувати його собівартість. Спершу проведіть надходження, якого бракує, датою до цих переміщень, щоб залишок не ставав від'ємним, або зменште кількість у них, і повторіть",
+            self.tx.read().names().get(&key.item.to_string()),
+            module_sdk_ledger::format::date(from.date),
+        );
+        limit.refused(message)
     }
 
     /// Rejects the first receipt whose returnable waste is worth more than its raw material at the
@@ -383,9 +494,9 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         }
         Err(Error::business(format!(
             "Вартість зворотних відходів ({}) більша за собівартість сировини рядка {} ({})",
-            engine::format::amount(w.waste),
+            module_sdk_ledger::format::amount(w.waste),
             w.line,
-            engine::format::amount(w.total)
+            module_sdk_ledger::format::amount(w.total)
         )))
     }
 
@@ -419,7 +530,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             return Ok(());
         };
         let def = app.register_def(key.register)?;
-        let valued = engine::stock::valued_register(app, key.register)
+        let valued = module_sdk_ledger::stock::valued_register(app, key.register)
             .ok_or_else(|| Error::internal(format!("регістр «{}» не оцінюваний", key.register)))?;
         let label_of = |name: &str| -> Result<String> {
             def.dims
@@ -477,9 +588,9 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
                 balance: balance.to_string(),
                 balance_text: format!(
                     "{} — рядок списує {}, а на цей момент є {}: товар, який документ привозить сюди нижчими рядками, ще не надійшов; змініть порядок рядків або розділіть документ",
-                    engine::format::qty(balance),
-                    engine::format::qty(e.qty),
-                    engine::format::qty(e.on_hand)
+                    module_sdk_ledger::format::qty(balance),
+                    module_sdk_ledger::format::qty(e.qty),
+                    module_sdk_ledger::format::qty(e.on_hand)
                 ),
                 dims,
                 document: Some(ShortageDocument {
@@ -491,9 +602,9 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         })
     }
 
-    fn method(&mut self, date: NaiveDate) -> Result<InventoryMethod> {
+    fn method(&mut self, key: &StockKey, date: NaiveDate) -> Result<InventoryMethod> {
         let read = self.tx.read();
-        self.methods.get(&read, date)
+        self.methods.get(&read, Ref::new(key.item), date)
     }
 
     /// Recalculates a key from `from`, and starts again from an earlier moment when a pass would
@@ -502,273 +613,6 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         let mut from = from;
         while let Some(earlier) = self.pass(&key, from)? {
             from = earlier;
-        }
-        Ok(())
-    }
-
-    /// Makes one pass over a key from `from`. If the pass has to start again, returns the moment to
-    /// start from ([`CostingRun::restart`]); nothing of the key is written in that case.
-    fn pass(&mut self, key: &StockKey, from: Moment) -> Result<Option<Moment>> {
-        let key = key.clone();
-        let org = self.org;
-        self.written.clear();
-        let read = self.tx.read();
-        let (start, mut state) = match self.mode {
-            Mode::Incremental => {
-                match checkpoints::checkpoint_at_or_before(&read, &org, &key, from)? {
-                    Some((m, s)) => (Some(m), s),
-                    None => (None, CostState::default()),
-                }
-            }
-            Mode::Full => (None, CostState::default()),
-        };
-        let keep_until = match self.mode {
-            Mode::Incremental => Some(from),
-            Mode::Full => None,
-        };
-        checkpoints::delete_checkpoints_after(self.tx, &org, &key, keep_until)?;
-        if let Some(early) = self.early.get_mut(&key) {
-            early.retain(|e| e.moment < from);
-        }
-        if let Some(waste) = self.waste.get_mut(&key) {
-            waste.retain(|w| w.moment < from);
-        }
-        if self.short.get(&key).is_some_and(|m| *m >= from) {
-            self.short.remove(&key);
-        }
-        let events =
-            costing_events::load_events(&read, &self.layouts, &org, &key, start, None, None)?;
-        // saturate: a key with no requested probes has no checkpoints to record
-        let probes = self.probes.remove(&key).unwrap_or_default();
-        let mut next_probe = 0;
-        let mut month = start.map(|m| Period::of(m.date));
-        let mut since_checkpoint = 0usize;
-        let mut previous: Option<Moment> = None;
-        let mut checked = false;
-        let mut rows: BTreeMap<(Id, i64), ReqRows> = BTreeMap::new();
-        // Collects the moments when the shortages of the pass's issues were covered in full, and
-        // the chain ends of the provisional units of other issues that covered them.
-        let mut closed: BTreeMap<(Id, i64), Moment> = BTreeMap::new();
-        let mut standing: BTreeMap<(Id, i64), Vec<Option<Moment>>> = BTreeMap::new();
-        for (i, ev) in events.iter().enumerate() {
-            if !checked && ev.moment >= from {
-                checked = true;
-                if let Some(earlier) = self.restart(&key, &state, from, &events[i..])? {
-                    self.probes.insert(key.clone(), probes);
-                    return Ok(Some(earlier));
-                }
-            }
-            while next_probe < probes.len() && probes[next_probe] <= ev.moment {
-                self.probe_states
-                    .insert((key.clone(), probes[next_probe]), state.clone());
-                next_probe += 1;
-            }
-            // Checkpoints are taken only before the first event of a moment: the state then
-            // contains exactly the events before that moment.
-            if previous != Some(ev.moment) {
-                let ev_month = Period::of(ev.moment.date);
-                if month.is_some_and(|m| ev_month > m) {
-                    let at = Moment::start_of(ev_month.first_day());
-                    checkpoints::save_checkpoint(self.tx, &org, &key, at, &state)?;
-                    since_checkpoint = 0;
-                } else if since_checkpoint >= CHECKPOINT_EVERY {
-                    checkpoints::save_checkpoint(self.tx, &org, &key, ev.moment, &state)?;
-                    since_checkpoint = 0;
-                }
-                month = Some(ev_month);
-                previous = Some(ev.moment);
-            }
-            since_checkpoint += 1;
-            let method = self.method(ev.moment.date)?;
-            let cost = match &ev.kind {
-                EventKind::Request(req) => match request_kind(&req.request)? {
-                    RequestKind::ReturnOf(of) => {
-                        // The return takes its share of what the sale has written off before it.
-                        // Sale lines that this pass still holds (an open shortage) are read from
-                        // the pass, not from their stale stored rows.
-                        let unwritten = self.unwritten(
-                            &rows,
-                            &AnyDocRef(of),
-                            &Ref::new(req.request.item),
-                            ev.moment,
-                        )?;
-                        return_cost(&self.tx.read(), &self.layouts, req, &of, &unwritten)?
-                    }
-                    RequestKind::Issue | RequestKind::Batch(_) | RequestKind::Revalue(_) => None,
-                },
-                EventKind::Input { .. }
-                | EventKind::TransferIn { .. }
-                | EventKind::Correction { .. } => None,
-            };
-            // An issue of more than is on hand before it (its cost lacks the missing units).
-            let short = match &ev.kind {
-                EventKind::Request(req) => {
-                    matches!(
-                        request_kind(&req.request)?,
-                        RequestKind::Issue | RequestKind::Batch(_)
-                    ) && req.request.qty > state.qty()
-                }
-                EventKind::Input { .. }
-                | EventKind::TransferIn { .. }
-                | EventKind::Correction { .. } => false,
-            };
-            if short && ev.moment >= from {
-                self.short.entry(key.clone()).or_insert(ev.moment);
-            }
-            if let EventKind::Request(req) = &ev.kind
-                && ev.moment >= from
-                && short
-                && brought_later(&events[i + 1..], ev.recorder, ev.moment)?
-            {
-                self.early.entry(key.clone()).or_default().push(EarlyIssue {
-                    moment: ev.moment,
-                    recorder: ev.recorder,
-                    line: req.request.line_no,
-                    on_hand: state.qty(),
-                    qty: req.request.qty,
-                });
-            }
-            let unanswered = state.unanswered();
-            let applied = apply_event(&mut state, method, ev, cost)?;
-            if ev.moment >= from {
-                if state.unanswered() > unanswered {
-                    return Err(self.unanswered_movement(&key, ev)?);
-                }
-                self.book_covers(&key, &mut rows, ev, &applied.covers)?;
-                for c in applied.covers.iter().filter(|c| c.issue == c.source) {
-                    if !c.standing.is_empty() {
-                        standing
-                            .entry((c.issue.recorder, c.issue.line))
-                            .or_default()
-                            .extend(c.standing.iter().copied());
-                    }
-                    // Records the moment the shortage was covered in full. A later amount that the
-                    // key passes on to the issue without positions (`CostState::last_out`) does not
-                    // move this moment, because the issue's provisional positions are dropped from
-                    // then on (`CostState::prune`).
-                    if !state.short.iter().any(|s| s.issue == Some(c.issue)) {
-                        closed
-                            .entry((c.issue.recorder, c.issue.line))
-                            .or_insert(ev.moment);
-                    }
-                }
-            }
-            let (EventKind::Request(req), Some(outcome)) = (&ev.kind, applied.outcome) else {
-                continue;
-            };
-            if ev.moment < from {
-                continue;
-            }
-            match outcome {
-                Outcome::Issued(portions) => {
-                    // A transfer that moved (another receiver or moment) or disappeared has lost
-                    // its previous derived receipt along with the document's movements. The engine
-                    // reports the receiver's key to this calculator, so nothing is tracked here.
-                    let target = transfer_target(self.tx.app(), req)?;
-                    if let Some(Target::Receive(spec)) = target.as_ref()
-                        && spec.fixed.is_none()
-                    {
-                        let total: Amount = portions.iter().map(|p| p.amount).sum();
-                        let waste: Amount = spec.less.iter().map(|w| w.amount).sum();
-                        if (total - waste).is_negative() {
-                            self.waste
-                                .entry(key.clone())
-                                .or_default()
-                                .push(WasteExcess {
-                                    moment: ev.moment,
-                                    line: req.request.line_no,
-                                    waste,
-                                    total,
-                                });
-                        }
-                    }
-                    let movements = self.cost_movements(&key, req, &portions, target.as_ref())?;
-                    let entries = self.cost_entries(&key, req, &portions, target.as_ref())?;
-                    // An issue that left a shortage open or took provisional units of another issue
-                    // is written at the end of the pass, because a receipt may still correct its
-                    // cost. Any other issue is written immediately.
-                    let by = issue_ref(req);
-                    let own_short = state.short.iter().any(|s| s.issue == Some(by));
-                    // The same applies to an issue that took the last units: a correction that
-                    // reaches the key when it has no goods is passed on to it
-                    // (`CostState::last_out`).
-                    if own_short || state.is_taker(by) || state.last_out == Some(by) {
-                        let taken_until = portions
-                            .iter()
-                            .flat_map(|p| &p.tags)
-                            .filter(|t| t.source != by)
-                            .map(|t| t.until)
-                            .collect();
-                        rows.insert(
-                            (req.recorder_id, req.request.line_no),
-                            ReqRows {
-                                req: (**req).clone(),
-                                target,
-                                movements,
-                                entries,
-                                own_short,
-                                taken_until,
-                            },
-                        );
-                    } else {
-                        self.sync_request(&key, req, movements, entries, target.as_ref())?;
-                    }
-                }
-                Outcome::Revalued(revs) => {
-                    let movements = self.revalue_movements(&key, req, &revs)?;
-                    let entries = self.revalue_entries(&key, req, &revs)?;
-                    self.sync_request(&key, req, movements, entries, None)?;
-                }
-                Outcome::Received(p) => {
-                    let movements = vec![self.return_movement(&key, req, &p)?];
-                    let entries: Vec<GlEntry> =
-                        self.return_entry(&key, req, &p)?.into_iter().collect();
-                    self.sync_request(&key, req, movements, entries, None)?;
-                }
-            }
-        }
-        if !checked && let Some(earlier) = self.restart(&key, &state, from, &[])? {
-            self.probes.insert(key.clone(), probes);
-            return Ok(Some(earlier));
-        }
-        self.flush(&key, rows, &state, &closed, &standing)?;
-        for &m in &probes[next_probe..] {
-            self.probe_states.insert((key.clone(), m), state.clone());
-        }
-        Ok(None)
-    }
-
-    /// Writes the rows of the pass's issues that left a shortage open or took provisional units:
-    /// once, whole, at the end of the pass. The rows include every correction the pass's receipts
-    /// made, and the moment when the chain of the provisional units the issue passed on ends: when
-    /// its own shortage is covered in full, and no sooner than the chains of the provisional units
-    /// of other issues that covered it (they stand for its own, `domain::costing::chain`).
-    fn flush(
-        &mut self,
-        key: &StockKey,
-        rows: BTreeMap<(Id, i64), ReqRows>,
-        state: &CostState,
-        closed: &BTreeMap<(Id, i64), Moment>,
-        standing: &BTreeMap<(Id, i64), Vec<Option<Moment>>>,
-    ) -> Result<()> {
-        for mut r in rows.into_values() {
-            let own = issue_ref(&r.req);
-            let at = (own.recorder, own.line);
-            let own_until = r.own_short.then(|| {
-                if state.short.iter().any(|s| s.issue == Some(own)) {
-                    return None;
-                }
-                // Provisional units of another issue covered it. They stand for its own and their
-                // correction may still come, so the chain stays open: its end would depend on the
-                // end of theirs, and two transfers whose units covered each other's shortage would
-                // wait for one another forever.
-                if standing.get(&at).is_some_and(|v| !v.is_empty()) {
-                    return None;
-                }
-                closed.get(&at).copied()
-            });
-            cover::stamp_until(&mut r.movements, own, own_until, &r.taken_until)?;
-            self.sync_request(key, &r.req, r.movements, r.entries, r.target.as_ref())?;
         }
         Ok(())
     }
@@ -822,138 +666,8 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
 
     /// The account for a code that a costing request or rule carries, checked against the chart of
     /// accounts.
-    pub(super) fn account(&self, code: &str) -> Result<engine::typed::Account> {
-        engine::typed::Account::parse(code, &self.chart)
-    }
-
-    /// The derived GL entries of an issue. An issue or a transfer gets one entry Dt `dr_account` Ct
-    /// the account of the key. A receipt valued by the issue gets the entry of the product (the
-    /// cost without the waste) and one entry per returnable waste; entries that carry nothing are
-    /// left out.
-    fn cost_entries(
-        &self,
-        key: &StockKey,
-        req: &StoredCostingRequest,
-        portions: &[Portion],
-        target: Option<&Target>,
-    ) -> Result<Vec<GlEntry>> {
-        let r = &req.request;
-        let total: Amount = portions.iter().map(|p| p.amount).sum();
-        let layout = self.layout(key.register)?;
-        let dr = self.chart.get(&r.dr_account);
-        let cr = self.chart.get(&r.cr_account);
-        let cr_sub = layout.subs(cr, key);
-        let debit_subs = |to: &StockKey| -> Result<[Option<String>; 3]> {
-            Ok(if r.dr_sub.iter().all(Option::is_none) {
-                self.layout(to.register)?.subs(dr, to)
-            } else {
-                r.dr_sub.clone()
-            })
-        };
-        let mut out = Vec::new();
-        match target {
-            Some(Target::Receive(spec)) if spec.fixed.is_some() => {
-                if let Some(fixed) = &spec.fixed {
-                    out.extend(self.fixed_entries(req, total, spec, fixed, cr_sub, &debit_subs)?);
-                }
-            }
-            Some(Target::Receive(spec)) => {
-                let waste: Amount = spec.less.iter().map(|w| w.amount).sum();
-                // A negative product is a state that is not final yet: the entry waits for the next
-                // pass of the key, the run refuses it when the worklist is empty
-                // ([`CostingRun::refuse_waste_excess`]).
-                let product = total - waste;
-                let product = if product.is_negative() {
-                    Amount::ZERO
-                } else {
-                    product
-                };
-                let mut e = self.entry(&r.dr_account, &r.cr_account, product)?;
-                e.dr_sub = debit_subs(&spec.key)?;
-                e.cr_sub = cr_sub.clone();
-                if dr.is_some_and(|a| a.quantitative) && spec.qty.is_positive() {
-                    e = e.dr_qty(spec.qty);
-                }
-                if cr.is_some_and(|a| a.quantitative) {
-                    e = e.cr_qty(r.qty);
-                }
-                let content = if r.content.trim().is_empty() {
-                    "Оприбуткування продукції з переробки".to_string()
-                } else {
-                    r.content.clone()
-                };
-                let e = e.content(content).line(r.line_no).at(req.moment);
-                if !e.is_empty() {
-                    out.push(e);
-                }
-                for w in &spec.less {
-                    let wdr = self.chart.get(&w.account);
-                    let mut e = self.entry(&w.account, &r.cr_account, w.amount)?;
-                    e.dr_sub = self.layout(w.key.register)?.subs(wdr, &w.key);
-                    e.cr_sub = cr_sub.clone();
-                    if wdr.is_some_and(|a| a.quantitative) && w.qty.is_positive() {
-                        e = e.dr_qty(w.qty);
-                    }
-                    let e = e
-                        .content("Оприбуткування зворотних відходів")
-                        .line(r.line_no)
-                        .at(req.moment);
-                    if !e.is_empty() {
-                        out.push(e);
-                    }
-                }
-            }
-            Some(Target::Transfer(_)) | None => {
-                let mut e = self.entry(&r.dr_account, &r.cr_account, total)?;
-                e = match target {
-                    Some(Target::Transfer(to)) => {
-                        e.dr_sub = debit_subs(to)?;
-                        e
-                    }
-                    // The debit of the request as the core resolved it: its slots, cost object and
-                    // set.
-                    Some(Target::Receive(_)) | None => e.dr_resolved_of(r),
-                };
-                e.cr_sub = cr_sub;
-                // `debitQty: false` books the debit by amount only (282 of a kiosk without item
-                // accounting); a blank value books it by quantity; a value that is not a yes/no
-                // mark is an error.
-                let v = r.attrs.as_ref().and_then(|a| a.get(DEBIT_QTY));
-                let debit_qty =
-                    engine::fields::value::boolean(DEBIT_QTY, DEBIT_QTY_LABEL, v)? != Some(false);
-                if debit_qty && dr.is_some_and(|a| a.quantitative) {
-                    e = e.dr_qty(r.qty);
-                }
-                if cr.is_some_and(|a| a.quantitative) {
-                    e = e.cr_qty(r.qty);
-                }
-                // `attrs.drCurrency: {"currency": "USD", "amount": "100"}`: the debit is a currency
-                // account, and the request names its currency amount. A return to the supplier
-                // under a currency contract reduces the debt on 632 in currency at the cost of the
-                // goods.
-                if let Some(c) = r
-                    .attrs
-                    .as_ref()
-                    .and_then(|a| a.get(DR_CURRENCY))
-                    .and_then(Value::as_object)
-                    && let Some((code, cur)) = DrCurrencyAttrs::of(c)?
-                {
-                    e = e.dr_cur_read(kernel::Currency::parse(&code), cur);
-                }
-                let content = if !r.content.trim().is_empty() {
-                    r.content.clone()
-                } else if target.is_some() {
-                    "Переміщення запасів".to_string()
-                } else {
-                    "Списання запасів за собівартістю".to_string()
-                };
-                let e = e.content(content).line(r.line_no).at(req.moment);
-                if !e.is_empty() {
-                    out.push(e);
-                }
-            }
-        }
-        Ok(out)
+    pub(super) fn account(&self, code: &str) -> Result<module_sdk_ledger::typed::Account> {
+        Account::parse(code, &self.chart)
     }
 
     /// A movement of the register of `key` with a batch and the resources of a portion.
@@ -1008,7 +722,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             )?;
             let mut attrs = match target {
                 Some(Target::Transfer(to)) => Some(transfer_mark(key, to)),
-                Some(Target::Receive(_)) | None => None,
+                Some(Target::Receive(_) | Target::Split(_)) | None => None,
             };
             // Records the write-down to net realisable value that the units leave with (НП(С)БО 9
             // п. 28). The cost written off plus this write-down is their cost before the
@@ -1064,68 +778,10 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             Some(Target::Receive(spec)) => {
                 out.extend(self.receive_movements(req, portions, spec)?);
             }
+            Some(Target::Split(spec)) => {
+                out.extend(self.split_movements(req, portions, spec)?);
+            }
             None => {}
-        }
-        Ok(out)
-    }
-
-    /// The entries of a receipt at a fixed amount (a regrading in a count, Положення № 879,
-    /// розд. IV п. 5). The smaller of the cost and the amount goes Dt the account of the received
-    /// goods [its subconto] Ct the account of the issued goods. An excess of the cost goes Dt the
-    /// loss account Ct the account of the issued goods (a shortage beyond the norms); an excess of
-    /// the amount goes Dt the account of the received goods Ct the income account.
-    fn fixed_entries(
-        &self,
-        req: &StoredCostingRequest,
-        total: Amount,
-        spec: &ReceiveSpec,
-        fixed: &engine::stock::FixedSpec,
-        cr_sub: [Option<String>; 3],
-        debit_subs: &dyn Fn(&StockKey) -> Result<[Option<String>; 3]>,
-    ) -> Result<Vec<GlEntry>> {
-        let r = &req.request;
-        let dr = self.chart.get(&r.dr_account);
-        let cr = self.chart.get(&r.cr_account);
-        let received_subs = debit_subs(&spec.key)?;
-        let offset = if total < fixed.amount {
-            total
-        } else {
-            fixed.amount
-        };
-        let mut out = Vec::new();
-        let mut e = self.entry(&r.dr_account, &r.cr_account, offset)?;
-        e.dr_sub = received_subs.clone();
-        e.cr_sub = cr_sub.clone();
-        if dr.is_some_and(|a| a.quantitative) && spec.qty.is_positive() {
-            e = e.dr_qty(spec.qty);
-        }
-        if cr.is_some_and(|a| a.quantitative) {
-            e = e.cr_qty(r.qty);
-        }
-        let content = if r.content.trim().is_empty() {
-            "Залік пересортиці".to_string()
-        } else {
-            r.content.clone()
-        };
-        out.push(e.content(content).line(r.line_no).at(req.moment));
-        if total > fixed.amount {
-            let mut e = self.entry(&fixed.loss_account, &r.cr_account, total - fixed.amount)?;
-            e.dr_sub = fixed.loss_sub.clone();
-            e.cr_sub = cr_sub;
-            out.push(
-                e.content("Сумова різниця пересортиці — нестача понад норми")
-                    .line(r.line_no)
-                    .at(req.moment),
-            );
-        } else if fixed.amount > total {
-            let mut e = self.entry(&r.dr_account, &fixed.income_account, fixed.amount - total)?;
-            e.dr_sub = received_subs;
-            e.cr_sub = fixed.income_sub.clone();
-            out.push(
-                e.content("Перевищення вартості лишку пересортиці над нестачею")
-                    .line(r.line_no)
-                    .at(req.moment),
-            );
         }
         Ok(out)
     }
@@ -1166,17 +822,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
                 && spec.qty.is_positive()
                 && portions.iter().any(|p| !p.tags.is_empty())
             {
-                let tag = Tag {
-                    source: issue_ref(req),
-                    positions: Positions::span(spec.qty),
-                    whole: true,
-                    until: None,
-                };
-                m = m.attrs(attr(
-                    PROVISIONAL,
-                    serde_json::to_value(vec![tag])
-                        .map_err(|e| Error::internal(format!("«{PROVISIONAL}» продукції: {e}")))?,
-                ));
+                m = m.attrs(product_tag(req, spec.qty)?);
             }
             out.push(m);
         }
@@ -1191,6 +837,92 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             )?);
         }
         Ok(out)
+    }
+
+    /// The receipt movements of a split issue: every part takes its amount as a batch of the
+    /// document. The goods arrive at the enterprise at its moment, as the products of a receipt
+    /// valued by its issue do.
+    fn split_movements(
+        &self,
+        req: &StoredCostingRequest,
+        portions: &[Portion],
+        spec: &SplitSpec,
+    ) -> Result<Vec<RegMovement>> {
+        let total: Amount = portions.iter().map(|p| p.amount).sum();
+        let (amounts, _) = self.split_amounts(spec, req, total, req.moment)?;
+        let batch = req.recorder_id.to_string();
+        let provisional = portions.iter().any(|p| !p.tags.is_empty());
+        spec.parts
+            .iter()
+            .zip(amounts)
+            .map(|(part, amount)| {
+                let m = self.movement_at(
+                    RegMovement::receipt(part.key.register),
+                    &part.key,
+                    Some(&batch),
+                    part.qty,
+                    amount,
+                    req,
+                )?;
+                match provisional {
+                    true => Ok(m.attrs(product_tag(req, part.qty)?)),
+                    false => Ok(m),
+                }
+            })
+            .collect()
+    }
+
+    /// The amounts of the parts and of the rest of a split issue that cost `total`, by what was
+    /// booked before `before`. The costs of the parts are read anew at every pass: a back-dated
+    /// change of a component changes the receipt of the kit too, so this key is processed after it.
+    /// When the document no longer has a component (it was unposted or changed), the weights of the
+    /// request stand in.
+    fn split_amounts(
+        &self,
+        spec: &SplitSpec,
+        req: &StoredCostingRequest,
+        total: Amount,
+        before: Moment,
+    ) -> Result<(Vec<Amount>, Amount)> {
+        let kit = &req.request;
+        let Some(assembly) = spec.as_in else {
+            return spec.shares(total, None);
+        };
+        let mut costs = Vec::with_capacity(spec.parts.len());
+        for part in &spec.parts {
+            let (qty, cost) = store::issued_cost(
+                &self.tx.read(),
+                &self.layouts,
+                AnyDocRef(assembly),
+                Ref::new(part.key.item),
+                before,
+                &[],
+            )?;
+            if !qty.is_positive() {
+                return spec.shares(total, None);
+            }
+            costs.push(part.qty.share_of(qty, cost));
+        }
+        // Under FIFO the issue takes the kits of that assembly, so `total` is their cost. The
+        // average cost of a kit is another number than the cost of the assembly.
+        let read = self.tx.read();
+        let item = Ref::new(kit.item);
+        if module_sdk_ledger::stock::method_of(&read, &self.org, item, req.moment.date)?
+            == InventoryMethod::Fifo
+        {
+            return spec.shares(total, Some((&costs, total)));
+        }
+        let (made, whole) = store::received_cost(
+            &self.tx.read(),
+            &self.layouts,
+            AnyDocRef(assembly),
+            item,
+            before,
+        )?;
+        if !made.is_positive() {
+            return spec.shares(total, None);
+        }
+        spec.shares(total, Some((&costs, kit.qty.share_of(made, whole))))
     }
 
     /// Derived receipt of a customer return: the layer of the return document, marked with the
@@ -1249,6 +981,9 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         if dr.is_some_and(|a| a.quantitative) {
             e = e.dr_qty(p.qty);
         }
+        if reverse::is_red(r)? {
+            e = self.red_return(r, p, e, dr.is_some_and(|a| a.quantitative))?;
+        }
         let content = if r.content.trim().is_empty() {
             "Оприбуткування повернених товарів".to_string()
         } else {
@@ -1258,17 +993,32 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         Ok((!e.is_empty()).then_some(e))
     }
 
+    /// The entry of the issue with a minus: the same correspondence, the sides of the return `e`
+    /// exchanged and its amount and quantity negated.
+    fn red_return(
+        &self,
+        r: &CostingRequest,
+        p: &Portion,
+        e: GlEntry,
+        quantitative: bool,
+    ) -> Result<GlEntry> {
+        let mut red = self.entry(&r.cr_account, &r.dr_account, -p.amount)?;
+        red.dr_sub = e.cr_sub;
+        red.cr_sub = e.dr_sub;
+        Ok(if quantitative {
+            red.cr_qty(-p.qty)
+        } else {
+            red
+        })
+    }
+
     /// Marks the customer returns of `issue` on other keys of the item of `key` dirty from their
     /// moments, because the cost they take their share of has changed. A return on the same key is
     /// replayed later in the same pass.
     fn enqueue_returns_of(&mut self, issue: &Id, key: &StockKey) -> Result<()> {
-        if self.returns.is_none() {
-            self.returns = Some(store::returns_by_issue(&self.tx.read(), &self.org)?);
-        }
         let targets: Vec<(StockKey, Moment)> = self
-            .returns
-            .as_ref()
-            .and_then(|m| m.get(issue))
+            .returns()?
+            .get(issue)
             .map(|v| {
                 v.iter()
                     .filter(|(k, _)| k.item == key.item && k != key)
@@ -1277,6 +1027,36 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             })
             // saturate: an issue with no customer returns enqueues none
             .unwrap_or_default();
+        for (k, m) in targets {
+            self.enqueue(k, m);
+        }
+        Ok(())
+    }
+
+    /// The customer returns by the sale they return goods of, read once per run.
+    fn returns(&mut self) -> Result<&HashMap<Id, Vec<(StockKey, Moment)>>> {
+        let read = match self.returns.take() {
+            Some(read) => read,
+            None => store::returns_by_issue(&self.tx.read(), &self.org)?,
+        };
+        Ok(self.returns.insert(read))
+    }
+
+    /// Marks dirty the customer returns on other keys of the item of `key` from `from` on, if
+    /// purchase costs of batches were entered since then: the share of the sold goods lies in the
+    /// movements of the document of the costs, on the key of their batch, and the return may be on
+    /// another warehouse. The document may already be unposted, so its rows are not looked at.
+    fn enqueue_returns_after(&mut self, key: &StockKey, from: Moment) -> Result<()> {
+        if key.register != STOCK || !entered_from(&self.tx.read(), &self.org, from.date)? {
+            return Ok(());
+        }
+        let targets: Vec<(StockKey, Moment)> = self
+            .returns()?
+            .values()
+            .flatten()
+            .filter(|(k, at)| k.item == key.item && k != key && *at >= from)
+            .cloned()
+            .collect();
         for (k, m) in targets {
             self.enqueue(k, m);
         }
@@ -1298,7 +1078,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         for r in read.costing_requests(
             &self.org,
             None,
-            Some(engine::typed::AnyItemRef(key.item)),
+            Some(module_sdk_ledger::typed::AnyItemRef(key.item)),
             Some(MomentBound::Before(from)),
         )? {
             let RequestKind::ReturnOf(sale) = request_kind(&r.request)? else {
@@ -1436,9 +1216,13 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
             .map(|e| EntryRow::of(e, e.moment.unwrap_or(req.moment)))
             .collect();
         let read = self.tx.read();
-        let existing_movs = store::derived_movements(&read, &self.layouts, &req.recorder_id, line)?;
+        let stored = store::derived_movements(&read, &self.layouts, &req.recorder_id, line)?
+            .into_iter()
+            .map(StoredRow::read)
+            .collect::<Result<Vec<_>>>()?;
         let existing_entries = store::derived_entries(&read, &req.recorder_id, line)?;
-        if existing_movs == desired_movs && existing_entries == desired_entries {
+        let same = stored.iter().map(|s| &s.row).eq(&desired_movs);
+        if same && existing_entries == desired_entries {
             return Ok(());
         }
         // Picks the rows that are events of a key (`costing_events`): the receipts, and every row
@@ -1448,17 +1232,21 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
         let is_event = |m: &MovRow| -> Result<bool> {
             Ok(!m.cover_of && (m.sign > 0 || self.layouts.key_of(m)?.is_some_and(|k| &k != key)))
         };
-        let events = |rows: &[MovRow]| -> Result<Vec<MovRow>> {
-            let kept = rows.iter().map(|m| Ok(is_event(m)?.then(|| m.clone())));
+        let events = |rows: &mut dyn Iterator<Item = &MovRow>| -> Result<Vec<MovRow>> {
+            let kept = rows.map(|m| Ok(is_event(m)?.then(|| m.clone())));
             kept.filter_map(Result::transpose).collect()
         };
-        let (before, after) = (events(&existing_movs)?, events(&desired_movs)?);
-        let target_changed = before != after;
+        let before = events(&mut stored.iter().map(|s| &s.row))?;
+        let after = events(&mut desired_movs.iter())?;
+        let target_changed = before != after && self.note_far(&before, &after)?;
         self.tx.delete_movements(&req.recorder_id, Some(line))?;
         self.tx.delete_gl_entries(&req.recorder_id, Some(line))?;
         let rec = req.recorder();
-        for m in &movements {
-            self.tx.insert_movement(&rec, m)?;
+        let former = self.former.entry((req.recorder_id, line)).or_default();
+        former.extend(stored.into_iter().filter(StoredRow::is_former));
+        for (mut m, row) in movements.into_iter().zip(&desired_movs) {
+            keep_form(&mut m, row, former);
+            self.tx.insert_movement(&rec, &m)?;
         }
         for e in &entries {
             self.tx.insert_gl_entry(&rec, e, &self.chart)?;
@@ -1476,10 +1264,7 @@ impl<'c, 't, 'a> CostingRun<'c, 't, 'a> {
                 targets.extend(self.layouts.key_of(m)?);
             }
             if let Some(t) = target {
-                targets.insert(t.key().clone());
-            }
-            if let Some(Target::Receive(spec)) = target {
-                targets.extend(spec.less.iter().map(|w| w.key.clone()));
+                targets.extend(t.keys().into_iter().cloned());
             }
             for k in targets {
                 self.enqueue(k, req.moment);

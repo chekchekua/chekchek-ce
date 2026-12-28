@@ -17,7 +17,7 @@ import '../../../../core/ui/actions/app_commands.dart';
 import '../../../../core/ui/async_view/async_view.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/form_builder/form_builder.dart';
-import '../../../../shell/routes.dart';
+import '../../../../core/routes.dart';
 import '../../../auth/server_admin.dart';
 import '../../../bug_report/bug_report_scope.dart';
 import '../../../bug_report/bug_token_api.dart';

@@ -3,24 +3,27 @@
 //! them.
 
 use chrono::NaiveDate;
-use engine::kinds::{Contract, Counterparty};
-use engine::links::{Corrects, TaxDocument};
-use engine::prelude::*;
-use engine::typed::{AnyDoc, DocFields, Kind, Link, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::links::{Corrects, TaxDocument};
+use module_sdk_ledger::meta::FieldMeta;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDoc, DocFields, Kind, Link, Ref};
 
 use crate::invoices::documents::incoming_tax_invoice::{
     IncomingTaxInvoice, IncomingTaxInvoiceHeader,
 };
 use crate::invoices::documents::rows::{InvoiceTables, InvoiceTotals};
-use crate::model::codes::{ADJUSTMENT_KINDS_IN, AdjustmentKind, AdjustmentReason};
+use crate::model::codes::{
+    ADJUSTMENT_KINDS_IN, ADJUSTMENT_REASONS_IN, AdjustmentKind, AdjustmentReason,
+};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Вхідний розрахунок коригування» (`vat.incoming_tax_adjustment`): an adjustment of
     /// a supplier's tax invoice registered in ЄРПН. A decrease reduces the tax credit in the
     /// period of its registration: Dt 644 Ct 641; an increase adds to it: Dt 641 Ct 644.
     pub IncomingTaxAdjustment = "vat.incoming_tax_adjustment"
 );
-engine::typed_document!(IncomingTaxAdjustment => header = IncomingTaxAdjustmentHeader, tables = InvoiceTables, totals = InvoiceTotals);
+module_sdk_ledger::typed_document!(IncomingTaxAdjustment => header = IncomingTaxAdjustmentHeader, tables = InvoiceTables, totals = InvoiceTotals);
 
 /// The header of «Вхідний розрахунок коригування».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -42,6 +45,7 @@ pub struct IncomingTaxAdjustmentHeader {
     pub kind: AdjustmentKind,
     #[field(
         label = "Причина коригування",
+        ctor = enumeration(ADJUSTMENT_REASONS_IN),
         default_value(json!(AdjustmentReason::Return.code()))
     )]
     pub reason: AdjustmentReason,
@@ -54,7 +58,7 @@ pub struct IncomingTaxAdjustmentHeader {
     pub counterparty: Ref<Counterparty>,
     #[field(key, label = "Договір", meta = super::incoming_adjustment_contract)]
     pub contract: Option<Ref<Contract>>,
-    #[field(key, label = "Номер РК постачальника")]
+    #[field(key, label = "Номер РК постачальника", meta = FieldMeta::searched)]
     pub supplier_number: String,
     #[field(key, label = "Дата складання РК")]
     pub supplier_date: NaiveDate,
@@ -67,11 +71,10 @@ pub struct IncomingTaxAdjustmentHeader {
         )
     )]
     pub received_date: Option<NaiveDate>,
-    // Defaults to the date of the document until the accountant changes it.
+    // Blank until the accountant enters it: only the receipt of ЄРПН tells it.
     #[field(
         label = "Дата реєстрації в ЄРПН",
-        hint = "Поки документ не записано — дата документа; потім — та, що записана. Перенесення податкового кредиту на інший період змінює дату документа, а не дату реєстрації",
-        derived(crate::invoices::documents::derived::REGISTRATION_DATE, &["date"])
+        hint = "День реєстрації РК в ЄРПН — з квитанції; без нього документ не проводиться. Перенесення податкового кредиту на інший період змінює дату документа, а не дату реєстрації"
     )]
     pub registration_date: Option<NaiveDate>,
     #[field(
@@ -87,9 +90,4 @@ pub struct IncomingTaxAdjustmentHeader {
         hint = "Заповнюється, коли розрахунок коригування реєструють на підставі повернення постачальнику"
     )]
     pub source_document: Option<Link<TaxDocument, AnyDoc>>,
-    /// A registration of a supplier's document does not show the «VIN / IMEI» column of the rows
-    /// ([`crate::invoices::documents::rows::InvoiceRow`]): the codes are a detail of the seller's
-    /// tax invoice (пп. «е» п. 201.1 ПКУ), not of the buyer's credit. Never set.
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
 }

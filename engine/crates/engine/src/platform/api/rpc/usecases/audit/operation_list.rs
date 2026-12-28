@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::ctx::ReadCtx;
 use crate::error::Result;
+use crate::platform::api::access::check::trimmed;
 use crate::usecase::Query;
 use kernel::count::len_i64;
 
@@ -54,7 +55,7 @@ fn scope_access(
         params
             .get(k)
             .and_then(Value::as_str)
-            .map(crate::platform::api::access::check::trimmed)
+            .map(trimmed)
             .filter(|s| !s.is_empty())
     };
     match (text("entity"), text("entityId")) {

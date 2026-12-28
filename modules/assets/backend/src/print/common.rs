@@ -33,9 +33,11 @@
 //! binding for the public sector only).
 
 use crate::domain::method::MnmaMethod;
-use engine::assets::FixedAssetData;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Operation};
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{self, Align, Col};
+use module_sdk_ledger::typed::{FieldSet, Operation};
 use serde::Serialize;
 
 use crate::documents::asset_disposal::{DisposalHeader, DisposalOp, DisposalOpKind};
@@ -46,7 +48,7 @@ use crate::model::{AssetCard, CATALOG};
 #[derive(Serialize)]
 pub(crate) struct Approve {
     pub position: String,
-    pub name: engine::kernel::SignatoryName,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
 }
 
 /// Shared blocks of the templates (`#import "/assets.typ": *`).
@@ -72,10 +74,10 @@ pub(crate) fn na_form_ref(code: &str) -> Value {
 }
 
 /// The head of the organization's «ЗАТВЕРДЖУЮ»: «Директор», or «Фізична особа — підприємець» for an
-/// individual entrepreneur (`print::data::head_position`).
-pub(crate) fn approve(org: &engine::Party) -> Approve {
+/// individual entrepreneur (`module_sdk_ledger::print::data::head_position`).
+pub(crate) fn approve(org: &module_sdk_ledger::Party) -> Approve {
     Approve {
-        position: print::data::head_position(org).to_string(),
+        position: data::head_position(org).to_string(),
         name: org.director_name.clone(),
     }
 }
@@ -83,15 +85,44 @@ pub(crate) fn approve(org: &engine::Party) -> Approve {
 /// Blank signature lines of the commission: the chair and two members.
 pub(crate) fn commission_signatures() -> Vec<Value> {
     vec![
-        print::data::signature("Голова комісії", "", &engine::kernel::SignatoryName::BLANK),
-        print::data::signature("Член комісії", "", &engine::kernel::SignatoryName::BLANK),
-        print::data::signature("Член комісії", "", &engine::kernel::SignatoryName::BLANK),
+        data::signature("Голова комісії", "", &SignatoryName::BLANK),
+        data::signature("Член комісії", "", &SignatoryName::BLANK),
+        data::signature("Член комісії", "", &SignatoryName::BLANK),
     ]
 }
 
 /// The order that appoints the commission, with blanks to fill in by hand.
 pub(crate) const COMMISSION_ORDER: &str =
     "наказом (розпорядженням) від «____» ______________ 20____ р. № ________";
+
+/// The characters of a serial number that fit one line of its column ([`serial_column`]): a VIN has
+/// 17 (ISO 3779).
+const SERIAL_LINE: usize = 17;
+
+/// The column «Заводський номер»: a VIN fits one line, a longer number goes on in the next one
+/// ([`serial_text`]) instead of running over the neighbouring columns.
+pub(crate) fn serial_column() -> Col {
+    Col::fixed("Заводський номер", 32, Align::Left)
+}
+
+/// A serial number for [`serial_column`]: a run longer than a line may be broken after every
+/// [`SERIAL_LINE`] characters (a zero-width space).
+pub(crate) fn serial_text(serial: &str) -> String {
+    let mut out = String::with_capacity(serial.len());
+    let mut run = 0;
+    for c in serial.chars() {
+        if c.is_whitespace() {
+            run = 0;
+        } else if run == SERIAL_LINE {
+            out.push('\u{200B}');
+            run = 1;
+        } else {
+            run += 1;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// An asset of a row as printed: catalog values with graceful fallbacks for a card that does
 /// not pass validation (a draft may refer to one).
@@ -152,10 +183,16 @@ pub(crate) fn one_off_text(mnma: MnmaMethod) -> &'static str {
     }
 }
 
-/// The tax depreciation method as printed.
+/// The tax depreciation method as printed, with the ground of a term shorter than that of
+/// пп. 138.3.3 (the card of [`crate::queries::acceleration::with_tax_terms_on`]).
 pub(crate) fn tax_method_text(card: &AssetCard, mnma: MnmaMethod) -> String {
     if card.tax_one_off() {
         one_off_text(mnma).to_string()
+    } else if card.accelerated {
+        format!(
+            "{} (прискорена: п. 43-1 підрозд. 4 розд. XX ПКУ)",
+            card.tax_method.label()
+        )
     } else {
         card.tax_method.label().to_string()
     }
@@ -198,5 +235,26 @@ pub(crate) fn expect_document<'a>(input: PrintInput<'a>, label: &str) -> Result<
         PrintInput::Report { .. } | PrintInput::CatalogItem(_) => {
             Err(Error::internal(format!("«{label}» друкується з документа")))
         }
+    }
+}
+
+/// The amount of a row as a form prints it.
+pub(crate) fn printed(amount: Option<Amount>) -> Amount {
+    // saturate: a blank field of a draft prints as zero, as the form of the document shows it
+    amount.unwrap_or(Amount::ZERO)
+}
+
+/// The text of a field as a form prints it.
+pub(crate) fn printed_text(text: Option<String>) -> String {
+    // saturate: a blank field of a draft, or a basis deleted since, prints a blank to fill in by
+    // hand
+    text.unwrap_or_default()
+}
+
+/// The title of the document that `doc` is based on, blank without one.
+pub(crate) fn basis_title(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
+    match doc.based_on {
+        Some(basis) => Ok(printed_text(ctx.document_title(&basis)?)),
+        None => Ok(String::new()),
     }
 }

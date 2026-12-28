@@ -6,14 +6,14 @@
 //! 641) and the month-end rule `engine.register_matches_ledger_month_end`. The state rules of a
 //! closed month (`engine.closed_month_income_expense_zero`, `engine.closed_year_result_zero`,
 //! `engine.closed_month_is_current`) belong to the closing of the core
-//! (`engine::closing::invariants`).
+//! (the closing of the core).
 
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use engine::{Basis, Cost, Gate, Level, Measure, Mirror, Outcome, RuleDecl, RuleMeta};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Measure, Mirror, Outcome, RuleDecl, RuleMeta};
 
-use engine::closing::gl::acc;
+use module_sdk_ledger::closing::gl::acc;
 
 use crate::queries::capital_tax::{CAPITAL_TAX_SOURCE, ReturnKind, WithdrawalKind};
 
@@ -54,7 +54,7 @@ pub struct CapitalTaxRecord {
 pub const TAX_RULE: RuleDecl = RuleDecl {
     code: "closing.capital_withdrawal_tax_matches_ledger",
     label: "Податок на виведений капітал у регістрі відповідає проводкам Кт 641",
-    norm: engine::invariants::LEDGER_NORM,
+    norm: module_sdk_ledger::invariants::LEDGER_NORM,
     meta: tax_meta,
 };
 

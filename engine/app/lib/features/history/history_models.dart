@@ -8,9 +8,14 @@ import '../../core/format/plural.dart';
 /// to their name in the change journal and the versions.
 const viaAgentMark = 'через ШІ-агента';
 
+/// How the journal and the versions call the changes of an external service:
+/// its user is the service itself, so the mark comes before its name.
+const viaServiceMark = 'через сервіс';
+
 /// `{id, name, kind}` of a user in the journal and the versions; `currentName`
 /// if the user was renamed later; [AuditActorKind.agent] means the user acted
-/// through an AI agent, that is, the call came with the user's agent token.
+/// through an AI agent, that is, the call came with the user's agent token, and
+/// [AuditActorKind.service] that an external service made it.
 class HistoryUser {
   const HistoryUser({
     required this.name,
@@ -37,14 +42,17 @@ class HistoryUser {
   final AuditActorKind kind;
 
   bool get isAgent => kind == AuditActorKind.agent;
+  bool get isService => kind == AuditActorKind.service;
 
   /// «Анна Коваль» (renamed: «Анна Коваль (тепер Анна Петренко)»; through
-  /// an AI agent: «Анна Коваль · через ШІ-агента»).
+  /// an AI agent: «Анна Коваль · через ШІ-агента»; an external service:
+  /// «через сервіс «CRM»»).
   String get display {
     final now = currentName;
     final who = now == null || now.isEmpty || now == name
         ? name
         : '$name (тепер $now)';
+    if (isService) return '$viaServiceMark «$who»';
     return isAgent ? '$who · $viaAgentMark' : who;
   }
 }

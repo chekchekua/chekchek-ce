@@ -12,7 +12,7 @@ import '../../../core/ui/dense_table/dense_table.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../../core/ui/actions/app_commands.dart';
 
 /// Depth of an account in the chart (sub-accounts are indented).

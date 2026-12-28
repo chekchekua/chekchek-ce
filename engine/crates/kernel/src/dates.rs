@@ -11,6 +11,9 @@
 //!   [`checked_add_years`]; the days of a range: [`days_through`];
 //! * a year given by its number: [`year_last_day`], [`is_leap_year`].
 //!
+//! The dates of foreign files are read by [`parse_written`], [`parse_year_first`] and
+//! [`parse_day_first`]: they check the number of digits, which chrono's formats do not.
+//!
 //! Calendar arithmetic uses these names, not a literal (`add_months(d, 12)`,
 //! `from_ymd_opt(y, 12, 31)`), because the `law-literals` rule of `cargo xtask check-deps` treats a
 //! literal date shift as a statutory term.
@@ -189,6 +192,81 @@ pub const fn open_end() -> Date {
     crate::date!(crate::MAX_YEAR, 12, 31)
 }
 
+/// A date as people and programs write it in a file: `ДД.ММ.РРРР`, `ДД.ММ.РР` or `РРРР-ММ-ДД` (a
+/// day or a month of one digit too), of a year the engine accepts ([`crate::date_in_range`]).
+///
+/// Every reader of a foreign file uses it (a bank statement, the rates of the НБУ, a transfer from
+/// another program): chrono's `%Y` reads a year of any number of digits, so «01.02.26» would be a
+/// date of the year 26. A year of two digits is of 1969–2068, as `%y` reads it.
+///
+/// ```
+/// use kernel::{date, dates};
+/// assert_eq!(dates::parse_written("01.02.2026"), Some(date!(2026, 2, 1)));
+/// assert_eq!(dates::parse_written("01.02.26"), Some(date!(2026, 2, 1)));
+/// assert_eq!(dates::parse_written("2026-02-01"), Some(date!(2026, 2, 1)));
+/// assert_eq!(dates::parse_written("01.02.026"), None);
+/// ```
+#[must_use]
+pub fn parse_written(text: &str) -> Option<Date> {
+    let text = text.trim();
+    let (separator, day_first) = if text.contains('.') {
+        ('.', true)
+    } else {
+        ('-', false)
+    };
+    let mut parts = text.split(separator);
+    let (first, month, last) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let (year, day) = if day_first {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let format = match (year.len(), day_first) {
+        (4, true) => "%d.%m.%Y",
+        (2, true) => "%d.%m.%y",
+        (4, false) => "%Y-%m-%d",
+        _ => return None,
+    };
+    let short = |part: &str| matches!(part.len(), 1 | 2);
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if !(short(day) && short(month) && [year, month, day].into_iter().all(digits)) {
+        return None;
+    }
+    parse_accepted(text, format)
+}
+
+/// A date of eight digits, the year first: `РРРРММДД` (the rates of the НБУ).
+#[must_use]
+pub fn parse_year_first(text: &str) -> Option<Date> {
+    parse_eight_digits(text, "%Y%m%d")
+}
+
+/// A date of eight digits, the day first: `ДДММРРРР` (the electronic documents of the ДПС).
+#[must_use]
+pub fn parse_day_first(text: &str) -> Option<Date> {
+    parse_eight_digits(text, "%d%m%Y")
+}
+
+fn parse_eight_digits(text: &str, format: &str) -> Option<Date> {
+    let text = text.trim();
+    let eight = text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit());
+    if !eight {
+        return None;
+    }
+    parse_accepted(text, format)
+}
+
+/// A date the engine accepts, `None` for a text that is no date of the calendar; `text` has the
+/// number of digits `format` says.
+fn parse_accepted(text: &str, format: &str) -> Option<Date> {
+    let date = Date::parse_from_str(text, format).ok()?;
+    crate::date_in_range(date).then_some(date)
+}
+
 /// The day after `date`; [`Date::MAX`] stays unchanged (see the module doc). To loop over the days
 /// of a range use [`days_through`], which always ends at `to`.
 #[must_use]
@@ -304,6 +382,48 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> Date {
         Date::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_date_of_a_file_has_a_year_of_four_or_two_digits() {
+        for (text, date) in [
+            ("01.02.2026", d(2026, 2, 1)),
+            (" 1.2.2026 ", d(2026, 2, 1)),
+            ("01.02.26", d(2026, 2, 1)),
+            ("29.02.24", d(2024, 2, 29)),
+            ("12.05.85", d(1985, 5, 12)),
+            ("2026-02-01", d(2026, 2, 1)),
+        ] {
+            assert_eq!(parse_written(text), Some(date), "{text}");
+        }
+        for text in [
+            "",
+            "01.02",
+            "01.02.026",
+            "01.02.20026",
+            "26-02-01",
+            "001.02.2026",
+            "31.02.2026",
+            "01.02.0026",
+            "01.02.-026",
+            "+1.02.2026",
+            "01.02.2026.",
+            "01.02.2026 10:00",
+            "20260201",
+            "01.02.२०२६",
+        ] {
+            assert_eq!(parse_written(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_date_of_eight_digits() {
+        assert_eq!(parse_year_first("20260201"), Some(d(2026, 2, 1)));
+        assert_eq!(parse_day_first(" 01022026 "), Some(d(2026, 2, 1)));
+        for text in ["", "010226", "0102026", "010220260", "00260201", "3102202x"] {
+            assert_eq!(parse_year_first(text), None, "{text}");
+            assert_eq!(parse_day_first(text), None, "{text}");
+        }
     }
 
     #[test]

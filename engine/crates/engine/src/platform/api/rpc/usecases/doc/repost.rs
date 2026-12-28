@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ctx::{ReadCtx, WriteCtx};
+use crate::document::{StaleScope, stale_documents};
 use crate::error::{FieldError, Result};
 use crate::posting::{RepostAfter, RepostError, RepostResult};
 use crate::usecase::{
@@ -134,14 +135,26 @@ impl Job for DocRepost {
         ctx: &mut WriteCtx<'_>,
         budget: &Budget,
     ) -> Result<Next<RepostCursor, Reposted>> {
+        // Read anew by every step: what the steps before it saved again is no longer stale.
+        let stale = stale_documents(
+            &ctx.read(),
+            &input.org,
+            StaleScope::Posted {
+                from: Some(*input.from),
+                to: Some(*input.to),
+            },
+        )?;
         let next = ctx.repost_part(
             &input.org,
             *input.from,
             *input.to,
             at.after,
             &mut at.result,
-            // saturate: a part never takes u64::MAX documents
-            &|taken| budget.enough(u64::try_from(taken).unwrap_or(u64::MAX)),
+            &crate::posting::Repost {
+                stale: &stale,
+                // saturate: a part never takes u64::MAX documents
+                enough: &|taken| budget.enough(u64::try_from(taken).unwrap_or(u64::MAX)),
+            },
         )?;
         Ok(match next {
             Some(after) => {

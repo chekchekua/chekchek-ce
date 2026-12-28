@@ -5,15 +5,17 @@
 //! № 996-XIV: the title, number and date, the parties with their codes, the content and amount of
 //! the operation, the persons and their signatures (`crate::print::party_change`).
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, TypedRow};
-use kernel::CurAmount;
-use print::data::{Col, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{Col, Table};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 use crate::documents::codes::REFUND_DEMAND;
 use crate::documents::refund_demand::RefundDemandHeader;
-use crate::print::common::{contract_currency, contract_text, currency_short, under_contract};
+use crate::print::common::{
+    contract_currency, contract_text, currency_short, printed_text, under_contract,
+};
 use crate::print::party_change::{Act, ActParty, build_in, full_name};
 
 /// Code of the form.
@@ -37,18 +39,18 @@ impl PrintForm for RefundDemandForm {
         };
         let f = RefundDemandHeader::F;
         let cp = doc.header.read_req(f.counterparty)?.id();
-        let draft =
-            RefundDemandHeader::read_draft_in(&doc.header, &engine::typed::Currencies::of(ctx))
-                .strict()?;
-        // saturate: a blank field of a draft prints blank (zero)
+        let draft = RefundDemandHeader::read_draft_in(
+            &doc.header,
+            &module_sdk_ledger::typed::Currencies::of(ctx),
+        )
+        .strict()?;
+        // saturate: a blank amount of a draft prints zero, as the screen form shows it
         let amount = draft.cur_amount.map_or(Amount::ZERO, |a| a.amount());
         let currency = contract_currency(ctx, doc, f.contract.name())?;
         let cur = currency_short(currency.as_str()).to_string();
         let contract = contract_text(ctx, doc, f.contract.name())?;
-        // saturate: a blank detail in a draft prints blank
-        let basis = doc.header.read(f.party_document)?.unwrap_or_default();
-        // saturate: a blank detail in a draft prints blank
-        let details = doc.header.read(f.refund_details)?.unwrap_or_default();
+        let basis = printed_text(doc, f.party_document)?;
+        let details = printed_text(doc, f.refund_details)?;
         let seller = ActParty::Org("Продавець");
         let buyer = ActParty::Counterparty("Покупець", cp);
         let names = [full_name(ctx, doc, &seller)?, full_name(ctx, doc, &buyer)?];
@@ -77,10 +79,10 @@ impl PrintForm for RefundDemandForm {
             ),
             format!("Переплату повертають у валюті договору — {cur}."),
         ];
-        if !details.trim().is_empty() {
+        if !details.is_empty() {
             points.push(format!(
                 "Реквізити для повернення: {}.",
-                details.trim().trim_end_matches('.')
+                details.trim_end_matches('.')
             ));
         }
         points.push(
@@ -99,7 +101,7 @@ impl PrintForm for RefundDemandForm {
                 title: "Вимога про повернення переплати",
                 subtitle: "(переплату повертають грошима)",
                 parties: vec![seller, buyer],
-                basis: basis.trim().to_string(),
+                basis,
                 preamble,
                 points,
                 table,

@@ -21,7 +21,7 @@ copy="$(mktemp -d)"
 trap 'rm -rf "$copy"' EXIT
 
 tar -C "$root" --exclude=./.git --exclude=./target --exclude=./engine/app/build \
-  --exclude=.dart_tool -cf - . | tar -C "$copy" -xf -
+  --exclude='./modules/*/client/build' --exclude=./edition/client/build --exclude=.dart_tool -cf - . | tar -C "$copy" -xf -
 cd "$copy"
 
 # the register of the module without its mirror of the account

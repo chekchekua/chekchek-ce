@@ -8,7 +8,7 @@
 //! The part above the norm or the saving is shown only with a norm in force and a consumption that
 //! is not negative (more fuel left than there was is an error of the form).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::policy::WriteoffMethod;
 

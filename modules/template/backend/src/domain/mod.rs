@@ -6,8 +6,8 @@
 //! * [`line_amount`]: the value of a line at the price of the act (Інструкція № 291, рах. 02: the
 //!   values are kept at the prices of the contracts and of the acceptance acts).
 
-use engine::typed::FieldEnum;
-use kernel::{Amount, Price, Qty};
+use module_sdk_ledger::kernel::{Amount, Price, Qty};
+use module_sdk_ledger::typed::FieldEnum;
 
 /// The kind of safekeeping operation, the value of the field `kind` (codes in `UPPER_SNAKE`).
 /// `#[derive(FieldEnum)]` derives the codes, the labels, `parse`, `ALL` and `OPTIONS` (the choices

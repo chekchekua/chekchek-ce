@@ -6,27 +6,33 @@
 //! without the module's documents and the costs of an improvement left on 15; the step asks for
 //! them.
 
-use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
 use std::collections::BTreeMap;
 
-use engine::assets::FixedAsset;
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::year_frame::category;
 
 use super::STEP_CODE;
-use super::accrual::{depreciation_address, push_accrual};
+use super::accrual::{depreciation_address, push_accrual, push_breach};
+use super::warnings;
+use crate::domain::accelerated::Breach;
 use crate::domain::accrual::{Balances, monthly_amounts, opening_gap_of, tax_opening_gap_of};
-use crate::domain::method::Method;
-use crate::domain::term::Months;
-use crate::domain::text::fmt_uah;
+use crate::domain::estimates::PlanBases;
+use crate::domain::method::{Method, YearBasis};
 use crate::model::accounts::DEPRECIATION_ROOT;
-use crate::model::catalogs::fixed_asset::estimate_history::Correction;
-use crate::model::catalogs::fixed_asset::{TermProblem, residual_problem, tax_term_problem};
+use crate::model::catalogs::fixed_asset::{residual_problem, tax_term_problem};
 use crate::model::policy::AssetsPolicy;
-use crate::model::{AssetCard, CATALOG};
+use crate::model::{AssetCard, CATALOG, groups};
+use crate::queries::acceleration::{BreachAt, breach_of};
+use crate::queries::book::AssetBook;
+use crate::queries::pending::Pending;
 use crate::queries::plan_bases::plan_bases;
 use crate::queries::state;
+use crate::queries::surplus_income::{SurplusIncome, surplus_income};
 use crate::registers::TaxRecord;
 
 /// Depreciation of one asset for one month.
@@ -42,6 +48,8 @@ pub struct Accrual {
     pub before: Balances,
     pub accounting: Amount,
     pub tax: Amount,
+    /// The breach of the conditions of п. 43-1 підрозд. 4 розд. XX ПКУ by the card in this month.
+    pub breach: Option<Breach>,
 }
 
 /// Text of a depreciation entry.
@@ -58,6 +66,8 @@ pub fn accrual_content(card: &AssetCard, period: Period) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct PeriodAccruals {
     pub rows: Vec<Accrual>,
+    /// The income of the surpluses of inventory counts.
+    pub income: Vec<SurplusIncome>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -84,15 +94,25 @@ impl PeriodAccruals {
                 r.tax,
                 &accrual_content(&r.card, period),
             );
+            if let Some(breach) = &r.breach {
+                push_breach(&mut set, &r.card, breach);
+            }
+        }
+        for i in &self.income {
+            set.entry(
+                GlEntry::between(
+                    acc::DEFERRED_INCOME.account(),
+                    acc::DONATED_ASSETS_INCOME.account(),
+                    i.amount,
+                )
+                .content(format!(
+                    "Дохід від лишка необоротних активів за {}: {}",
+                    period.label_ua(),
+                    i.card.title()
+                )),
+            );
         }
         Ok(set)
-    }
-}
-
-fn catalog_link(asset: Ref<FixedAsset>) -> Link {
-    Link::Catalog {
-        catalog_type: CATALOG.to_string(),
-        id: asset.id(),
     }
 }
 
@@ -101,241 +121,166 @@ fn catalog_link(asset: Ref<FixedAsset>) -> Link {
 /// as accumulated, because the step replaces them.
 pub fn compute_period(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<PeriodAccruals> {
     let at = MomentBound::end_of_day(period.last_day());
-    let own = step_amounts(ctx, org, period)?;
+    let month = Month {
+        ctx,
+        org,
+        period,
+        at,
+        own: step_amounts(ctx, org, period)?,
+        basis: AssetsPolicy::for_org(ctx, org, period.last_day())?.year_basis,
+    };
+
     let mut out = PeriodAccruals::default();
-    let basis = AssetsPolicy::for_org(ctx, org, period.last_day())?.year_basis;
-    let in_use = state::assets_in_use(ctx, org, at)?;
-    for &asset in &in_use {
-        let item = ctx.catalog_item_of(CATALOG, &asset.id())?;
+    for asset in state::assets_in_use(ctx, org, at)? {
+        month.accrue(asset, &mut out)?;
+    }
+    out.rows.sort_by_cached_key(|r| {
+        (
+            r.card.inventory_number.clone(),
+            module_sdk_ledger::catalog::uk_sort_key(&r.card.name),
+            r.card.id,
+        )
+    });
+
+    let accrued = out.rows.iter().map(|r| (r.card.id, r.accounting)).collect();
+    out.income = surplus_income(ctx, org, period, &accrued)?;
+
+    if is_balance_date(ctx, org, period)? {
+        out.diagnostics
+            .extend(not_valued(ctx, org, period.last_day())?);
+    }
+    // Capital investments waiting for the commissioning: a reminder, not a rule.
+    out.diagnostics
+        .extend(crate::rules::ledger_state::not_commissioned(ctx, org, at)?);
+    Ok(out)
+}
+
+/// The month being depreciated.
+struct Month<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: &'a Id,
+    period: Period,
+    at: MomentBound,
+    /// What a previous run of the step wrote for the month ([`step_amounts`]).
+    own: BTreeMap<Ref<FixedAsset>, (Amount, Amount)>,
+    basis: YearBasis,
+}
+
+impl Month<'_, '_> {
+    /// Adds the depreciation of `asset`, or the reason why there is none, to `out`.
+    fn accrue(&self, asset: Ref<FixedAsset>, out: &mut PeriodAccruals) -> Result<()> {
+        let item = self.ctx.catalog_item_of(CATALOG, &asset.id())?;
         let card = match AssetCard::parse(&item) {
-            Ok(c) => c,
+            Ok(card) => card,
             Err(e) => {
-                out.diagnostics.push(
-                    Notice::new(
-                        AssetsNotice::CardInvalid,
-                        format!("Амортизацію «{}» не нараховано: {e}", item.name),
-                    )
-                    .cause("Картка необоротного активу заповнена не повністю або некоректно")
-                    .link(catalog_link(asset))
-                    .into(),
-                );
-                continue;
+                out.diagnostics.push(warnings::invalid_card(&item, &e));
+                return Ok(());
             }
         };
         if card.fully_one_off() {
-            continue;
+            return Ok(());
         }
         // Natural resources (114) are not depreciated (НП(С)БО 7 п. 22). This is kept for a new
         // database on purpose: opening balances or a manual entry give the same state, so the
         // closing warns about accumulated depreciation on 114.
-        if crate::model::groups::not_depreciated(card.account.code()) {
-            let mut before = state::balances(ctx, org, &card, at)?;
-            if let Some((acc, _)) = own.get(&asset) {
-                before.accumulated -= *acc;
+        if groups::not_depreciated(card.account.code()) {
+            let accumulated = self
+                .without_own(&card, state::balances(self.ctx, self.org, &card, self.at)?)
+                .accumulated;
+            if accumulated > Amount::ZERO {
+                out.diagnostics
+                    .push(warnings::not_depreciable(&card, accumulated));
             }
-            if before.accumulated > Amount::ZERO {
-                out.diagnostics.push(
-                    Notice::new(
-                        AssetsNotice::NotDepreciableAccumulated,
-                        format!(
-                            "{}: на субрахунку 114 «Природні ресурси» накопичено знос {}, хоча вартість природних ресурсів не амортизується (НП(С)БО 7 «Основні засоби», п. 22); нового зносу не нараховано",
-                            card.title(),
-                            fmt_uah(before.accumulated)
-                        ),
-                    )
-                    .cause("Знос введено залишками або ручною операцією: програма природні ресурси не амортизує")
-                    .link(catalog_link(asset))
-                    .into(),
-                );
-            }
-            continue;
+            return Ok(());
         }
-        let usage = state::usage(ctx, org, asset, at)?;
-        let Some(commissioned_on) = usage.commissioned_on else {
-            continue;
+
+        let Some((accrual, bases)) = self.accrual(card)? else {
+            return Ok(());
         };
-        let mut before = state::balances(ctx, org, &card, at)?;
-        if let Some((acc, tax)) = own.get(&asset) {
-            before.accumulated -= *acc;
+        if let Some(refusal) = self.refusal(&accrual, &bases)? {
+            out.diagnostics.push(refusal);
+            return Ok(());
+        }
+        // A paused month has only its breach here.
+        if !bases.paused {
+            self.warn(&accrual, &bases, &mut out.diagnostics)?;
+        }
+        if let Some(breach) = &accrual.breach {
+            out.diagnostics.push(warnings::acceleration_ended(
+                &accrual.card,
+                self.period,
+                breach,
+            ));
+        }
+        if !(accrual.accounting.is_zero() && accrual.tax.is_zero() && accrual.breach.is_none()) {
+            out.rows.push(accrual);
+        }
+        Ok(())
+    }
+
+    /// `before` without what the step has already written for the month.
+    fn without_own(&self, card: &AssetCard, mut before: Balances) -> Balances {
+        if let Some((accounting, tax)) = self.own.get(&card.id) {
+            before.accumulated -= *accounting;
             before.tax_accumulated -= *tax;
         }
-        let cumulative_output = state::cumulative_output(ctx, org, asset, at)?;
-        let bases = plan_bases(ctx, org, &card, commissioned_on, period, at)?;
+        before
+    }
+
+    /// The amounts of the month by the plans of the card, with the base points they start from.
+    /// `None` for a month that is not one of depreciation.
+    fn accrual(&self, card: AssetCard) -> Result<Option<(Accrual, PlanBases)>> {
+        let (ctx, org, period, at) = (self.ctx, self.org, self.period, self.at);
+        let book = AssetBook::of(ctx, org, &card)?;
+        let Some(commissioned_on) = book.usage(at)?.commissioned_on else {
+            return Ok(None);
+        };
+        let before = self.without_own(&card, book.balances(at));
+        let cumulative_output = book.output(at)?;
+        let bases = plan_bases(
+            ctx,
+            &book,
+            &card,
+            commissioned_on,
+            period,
+            at,
+            &Pending::NONE,
+        )?;
         // Put to a reconstruction or a conservation before the month: no depreciation and no
-        // warnings of it (НП(С)БО 7 п. 29 абз. 4).
-        if bases.paused {
-            continue;
+        // warnings of it (НП(С)БО 7 п. 29 абз. 4). A breach of п. 43-1 is still of this month: the
+        // adjustment belongs to the period of the fact, with no exception for a pause.
+        let broken = card.acceleration_broken_in() == Some(period);
+        if bases.paused && !broken {
+            return Ok(None);
         }
+
         let (months, accounting, tax) = monthly_amounts(
             &card,
             commissioned_on,
             period,
             &before,
             cumulative_output,
-            basis,
+            self.basis,
             &bases,
         );
         // The month of the commissioning has zero months of use: only the production method
         // depreciates it, by the output after the commissioning (НП(С)БО 7 п. 29 абз. 3).
-        if months == 0 && accounting.is_zero() && tax.is_zero() {
-            continue;
+        if months == 0 && !bases.paused && accounting.is_zero() && tax.is_zero() {
+            return Ok(None);
         }
-        // The card and the commissioning reject a tax useful life that is not the lawful one of
-        // пп. 138.3.3 (below the minimum of its group, or other than the accounting one when that
-        // one is not shorter). One can still be left by a value of the minimum entered backdated
-        // after the commissioning, or by a card stored before this rule. Tax depreciation by it
-        // would be wrong, so the month is not closed until the card is corrected (the same state
-        // can arise in a new database).
-        //
-        // The current card is checked, not the revision of the month: saving the card corrects its
-        // tax estimates from the first month not depreciated yet and keeps the old ones in its
-        // history for the months closed before. Those months reclose by the old ones (a backdated
-        // correction, the dry run of `integrity.start`) and must not be rejected again.
-        let effective = card.for_period(period);
-        if !bases.tax_follows_accounting
-            && before.tax_book_value() > effective.tax_residual
-            && let Some(problem) = tax_term_problem(ctx, &card, commissioned_on)?
-        {
-            let (code, cause, fix) = match problem {
-                TermProblem::BelowMinimum(years) => (
-                    AssetsNotice::TaxTermBelowMinimum,
-                    "Податковий строк корисного використання не може бути меншим за мінімально допустимий строк податкової групи на дату введення в експлуатацію — і для об'єктів, введених на особливих умовах Дія Сіті (пп. 138.3.3 ПКУ)",
-                    format!(
-                        "Відкрийте картку і вкажіть податковий строк не менший за {} міс.: зміна діє з першого ненарахованого місяця. Потім повторіть закриття. {}",
-                        Months::of_years(years),
-                        Correction::Term.advice()
-                    ),
-                ),
-                TermProblem::NotLawful(l) => (
-                    AssetsNotice::TaxTermNotLawful,
-                    "Податковий строк основного засобу визначає пп. 138.3.3 ПКУ: бухгалтерський строк, якщо він не менший за мінімально допустимий строк податкової групи на дату введення в експлуатацію, інакше — мінімальний",
-                    format!(
-                        "Відкрийте картку і запишіть її: податковий строк заповниться за нормою ({} міс.), зміна діє з першого ненарахованого місяця. Потім повторіть закриття. {}",
-                        l.months,
-                        Correction::Term.advice()
-                    ),
-                ),
+        let breach = if broken {
+            let leaving = BreachAt {
+                book: &book,
+                card: &card,
+                commissioned_on,
+                period,
+                at,
             };
-            out.diagnostics.push(
-                Notice::new(
-                    code,
-                    format!(
-                        "Амортизацію {} за {} не нараховано: {}",
-                        card.title(),
-                        period.label_ua(),
-                        problem.text_on(&card, commissioned_on)
-                    ),
-                )
-                .cause(format!("{cause}. {fix}"))
-                .link(catalog_link(asset))
-                .into(),
-            );
-            continue;
-        }
-        // The tax residual value is the accounting one (ПКУ пп. 138.3.1), but a card stored before
-        // this rule may keep another. Tax depreciation by it would be wrong, so the month is not
-        // closed until the card is saved again. This checks the current card, as for the tax term
-        // above.
-        if !bases.tax_follows_accounting
-            && let Some(problem) = residual_problem(&card)
-        {
-            out.diagnostics.push(
-                Notice::new(
-                    AssetsNotice::TaxResidualNotLawful,
-                    format!(
-                        "Амортизацію {} за {} не нараховано: {}. {}",
-                        card.title(),
-                        period.label_ua(),
-                        problem.text_on(&card),
-                        Correction::Residual.advice()
-                    ),
-                )
-                .cause("Окремої податкової ліквідаційної вартості Податковий кодекс не встановлює: податкову амортизацію розраховують за НП(С)БО з тією самою ліквідаційною вартістю, що в бухгалтерському обліку (пп. 138.3.1 ПКУ, НП(С)БО 7 п. 4)")
-                .link(catalog_link(asset))
-                .into(),
-            );
-            continue;
-        }
-        // The first month after the opening balances: what their accumulated depreciation differs
-        // from the accounting plan by is a historical fact, not caught up.
-        if let Some(o) = bases.opening
-            && months == o.months + 1
-        {
-            let gap = opening_gap_of(&card, commissioned_on, period, &before, basis, &bases);
-            if !gap.is_zero() {
-                out.diagnostics.push(opening_gap_warning(
-                    &card,
-                    asset,
-                    period,
-                    (o.accumulated, o.accumulated + o.corrections + gap),
-                    gap,
-                ));
-            }
-        }
-        // In the first month after the opening balances, the difference between their accumulated
-        // tax depreciation and the tax plan stays in the tax carrying amount.
-        if let Some((covered, entered)) = bases.tax_opening
-            && months == covered + 1
-        {
-            let gap = tax_opening_gap_of(&card, commissioned_on, period, &before, basis, &bases);
-            if !gap.is_zero() {
-                out.diagnostics.push(
-                    Notice::new(
-                        AssetsNotice::TaxOpeningGap,
-                        format!(
-                            "{}: податковий знос у вступних залишках {} — {} за плановий на дату залишків {}; податкову амортизацію за {} нараховано лише за місяць, різниця {} лишається в податковій залишковій вартості",
-                            card.title(),
-                            fmt_uah(entered),
-                            if gap.is_positive() { "менший" } else { "більший" },
-                            fmt_uah(entered + gap),
-                            period.label_ua(),
-                            fmt_uah(gap.abs()),
-                        ),
-                    )
-                    .cause("Податкова амортизація місяця — це сума за місяць за податковим планом картки: амортизація податкових періодів до початку обліку в програмі належить тим періодам (ПКУ пп. 138.3.1, п. 50.1); недонараховану амортизацію минулих періодів відображають уточнюючим розрахунком (п. 50.1 ПКУ)")
-                    .link(catalog_link(asset))
-                    .into(),
-                );
-            }
-        }
-        // A card on 113–117 with a method that НП(С)БО 7 п. 27 does not allow. Saving rejects a new
-        // one; this guard stays for a card that reaches the database another way (an import, a
-        // direct change). Depreciation continues by its method, with a warning.
-        if let Some(problem) =
-            crate::model::groups::method_problem(card.account.code(), effective.method)
-        {
-            out.diagnostics.push(
-                Notice::new(
-                    AssetsNotice::MethodNotAllowed,
-                    format!("{}: {problem}", card.title()),
-                )
-                .cause("Картку записано до перевірки методу амортизації інших необоротних матеріальних активів")
-                .link(catalog_link(asset))
-                .into(),
-            );
-        }
-        if effective.method == Method::Production
-            && before.book_value() > effective.residual
-            && state::period_output(ctx, org, asset, period)?.is_zero()
-        {
-            out.diagnostics.push(
-                Notice::new(
-                    AssetsNotice::ProductionNoOutput,
-                    format!(
-                        "{}: за {} не введено виробіток, амортизацію виробничим методом не нараховано",
-                        card.title(),
-                        period.label_ua()
-                    ),
-                )
-                .cause("Для виробничого методу сума амортизації залежить від фактичного обсягу продукції (робіт) за місяць")
-                .link(catalog_link(asset))
-                .into(),
-            );
-        }
-        if accounting.is_zero() && tax.is_zero() {
-            continue;
-        }
-        out.rows.push(Accrual {
+            breach_of(ctx, leaving, (period, before.tax_accumulated + tax))?
+        } else {
+            None
+        };
+        let accrual = Accrual {
             card,
             commissioned_on,
             months,
@@ -343,41 +288,115 @@ pub fn compute_period(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Per
             before,
             accounting,
             tax,
-        });
+            breach,
+        };
+        Ok(Some((accrual, bases)))
     }
-    out.rows.sort_by_cached_key(|r| {
-        (
-            r.card.inventory_number.clone(),
-            engine::catalog::uk_sort_key(&r.card.name),
-            r.card.id,
-        )
-    });
-    // Under НП(С)БО 27 розд. II п. 9, assets held for sale are valued at the balance sheet date:
-    // the end of the year (the date of the annual statements, НП(С)БО 1) and, for an enterprise
-    // that compiles the interim statements, the end of a quarter. This is a reminder, not a rule.
-    if period.next().year() != period.year()
-        || (period.month().is_multiple_of(3) && interim_statements(ctx, org, period.last_day())?)
-    {
-        out.diagnostics
-            .extend(not_valued(ctx, org, period.last_day())?);
+
+    /// Why the month must not be closed for the asset: its tax estimates are not the lawful ones,
+    /// so tax depreciation by them would be wrong until the card is corrected.
+    ///
+    /// The current card is checked, not the revision of the month: saving the card corrects its
+    /// tax estimates from the first month not depreciated yet and keeps the old ones in its
+    /// history for the months closed before. Those months reclose by the old ones (a backdated
+    /// correction, the dry run of `integrity.start`) and must not be rejected again.
+    fn refusal(&self, a: &Accrual, bases: &PlanBases) -> Result<Option<Diagnostic>> {
+        if bases.tax_follows_accounting {
+            return Ok(None);
+        }
+        // The card and the commissioning reject a tax useful life that is not the lawful one of
+        // пп. 138.3.3 (below the minimum of its group, or other than the accounting one when that
+        // one is not shorter). One can still be left by a value of the minimum entered backdated
+        // after the commissioning, or by a card stored before this rule (the same state can arise
+        // in a new database).
+        let depreciates = a.before.tax_book_value() > a.card.for_period(self.period).tax_residual;
+        if depreciates
+            && let Some(problem) = tax_term_problem(self.ctx, &a.card, a.commissioned_on)?
+        {
+            return Ok(Some(warnings::tax_term(a, self.period, &problem)));
+        }
+        // The tax residual value is the accounting one (ПКУ пп. 138.3.1), but a card stored before
+        // this rule may keep another.
+        Ok(residual_problem(&a.card)
+            .map(|problem| warnings::tax_residual(&a.card, self.period, &problem)))
     }
-    // Capital investments waiting for the commissioning: a reminder, not a rule.
-    out.diagnostics
-        .extend(crate::rules::ledger_state::not_commissioned(ctx, org, at)?);
-    if !out.rows.is_empty() {
-        let n = out.rows.len();
-        out.diagnostics.push(Diagnostic::from(Notice::new(
-            AssetsNotice::DepreciationAccrued,
-            format!(
-                "Нараховано амортизацію за {}: {n} {}, {} (податкова — {})",
-                period.label_ua(),
-                objects_word(n),
-                fmt_uah(out.total_accounting()),
-                fmt_uah(out.total_tax())
-            ),
-        )));
+
+    /// The warnings of a month that is depreciated.
+    fn warn(
+        &self,
+        a: &Accrual,
+        bases: &PlanBases,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<()> {
+        let (card, period) = (&a.card, self.period);
+        // The first month after the opening balances: what their accumulated depreciation differs
+        // from the accounting plan by is a historical fact, not caught up.
+        if let Some(o) = bases.opening
+            && a.months == o.months + 1
+        {
+            let gap = opening_gap_of(
+                card,
+                a.commissioned_on,
+                period,
+                &a.before,
+                self.basis,
+                bases,
+            );
+            if !gap.is_zero() {
+                let planned = o.accumulated + o.corrections + gap;
+                diagnostics.push(warnings::opening_gap(
+                    card,
+                    period,
+                    (o.accumulated, planned),
+                    gap,
+                ));
+            }
+        }
+        // In the first month after the opening balances, the difference between their accumulated
+        // tax depreciation and the tax plan stays in the tax carrying amount.
+        if let Some((covered, entered)) = bases.tax_opening
+            && a.months == covered + 1
+        {
+            let gap = tax_opening_gap_of(
+                card,
+                a.commissioned_on,
+                period,
+                &a.before,
+                self.basis,
+                bases,
+            );
+            if !gap.is_zero() {
+                diagnostics.push(warnings::tax_opening_gap(card, period, entered, gap));
+            }
+        }
+
+        for remark in bases.remarks.into_iter().flatten() {
+            diagnostics.push(warnings::value_changed(card, period, remark));
+        }
+        let effective = card.for_period(period);
+        // A card on 113–117 with a method that НП(С)БО 7 п. 27 does not allow. Saving rejects a new
+        // one; this guard stays for a card that reaches the database another way (an import, a
+        // direct change). Depreciation continues by its method, with a warning.
+        if let Some(problem) = groups::method_problem(card.account.code(), effective.method) {
+            diagnostics.push(warnings::method_not_allowed(card, &problem));
+        }
+        if effective.method == Method::Production
+            && a.before.book_value() > effective.residual
+            && state::period_output(self.ctx, self.org, card.id, period)?.is_zero()
+        {
+            diagnostics.push(warnings::no_output(card, period));
+        }
+        Ok(())
     }
-    Ok(out)
+}
+
+/// Whether the assets held for sale are valued at the end of `period`: under НП(С)БО 27 розд. II
+/// п. 9 they are at the balance sheet date, which is the end of the year (the date of the annual
+/// statements, НП(С)БО 1) and, for an enterprise that compiles the interim statements, the end of a
+/// quarter. This gives a reminder, not a rule.
+fn is_balance_date(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<bool> {
+    Ok(period.next().year() != period.year()
+        || (period.month().is_multiple_of(3) && interim_statements(ctx, org, period.last_day())?))
 }
 
 /// Whether the organization compiles the interim (quarterly) financial statements: «Проміжна
@@ -385,17 +404,17 @@ pub fn compute_period(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Per
 /// місяців» (Закон № 996-XIV ст. 13 ч. 1, ред. Закону № 2164-VIII від 05.10.2017), but a micro
 /// enterprise files the annual statements only (Порядок № 419 п. 2 абз. 16) and an individual
 /// entrepreneur compiles none (ст. 2 Закону № 996-XIV). The category is that of the year
-/// (`engine::year_frame::category`); if it is unknown, the statements take the small enterprise by
-/// default, so the quarter ends remind.
+/// (`module_sdk_ledger::year_frame::category`); if it is unknown, the statements take the small
+/// enterprise by default, so the quarter ends remind.
 fn interim_statements(ctx: &ReadCtx<'_>, org: &Id, date: chrono::NaiveDate) -> Result<bool> {
-    use engine::core_catalogs::OrgKind;
-    use engine::typed::Kind;
-    let item = ctx.catalog_item_of(engine::kinds::Organization::CODE, org)?;
+    use module_sdk_ledger::core_catalogs::OrgKind;
+    use module_sdk_ledger::typed::Kind;
+    let item = ctx.catalog_item_of(Organization::CODE, org)?;
     if OrgKind::of(&item)? != OrgKind::Legal {
         return Ok(false);
     }
     // The category of the year comes from its single provider.
-    Ok(!engine::year_frame::category::of_year(ctx, org, kernel::Year::of(date))?.micro())
+    Ok(!category::of_year(ctx, org, Year::of(date))?.micro())
 }
 
 /// The assets held for sale at the balance sheet date `date` without «Оцінка утримуваних для
@@ -414,61 +433,9 @@ fn not_valued(ctx: &ReadCtx<'_>, org: &Id, date: Date) -> Result<Vec<Diagnostic>
         }
         let card = AssetCard::load(ctx, org, asset)?;
         let b = state::balances(ctx, org, &card, at)?;
-        out.push(
-            Notice::new(
-                AssetsNotice::HeldForSaleNotValued,
-                format!(
-                    "{} (286, {}): на дату балансу {} немає оцінки за меншою з балансової вартості й чистої вартості реалізації (НП(С)БО 27 розд. II п. 9). Створіть документ «Оцінка утримуваних для продажу» на {}",
-                    card.title(),
-                    fmt_uah(b.held_for_sale),
-                    kernel::format_date_ua(date),
-                    kernel::format_date_ua(date)
-                ),
-            )
-            .cause("Необоротні активи, утримувані для продажу, на дату балансу відображаються за найменшою з двох величин: балансовою вартістю або чистою вартістю реалізації. Дата балансу — кінець року, а для підприємства, що складає проміжну фінансову звітність, — і кінець кварталу; мікропідприємству, яке подає лише річну звітність, укажіть категорію «Мікропідприємство» в картці організації")
-            .link(catalog_link(asset))
-            .into(),
-        );
+        out.push(warnings::held_not_valued(&card, b.held_for_sale, date));
     }
     Ok(out)
-}
-
-/// The warning of the first closing after opening balances whose accumulated depreciation (with the
-/// corrections made since) differs from the accounting plan by `gap`.
-fn opening_gap_warning(
-    card: &AssetCard,
-    asset: Ref<FixedAsset>,
-    period: Period,
-    (entered, planned): (Amount, Amount),
-    gap: Amount,
-) -> Diagnostic {
-    let rest = if gap.is_positive() {
-        "не донараховується: після строку корисного використання нарахування триває тією самою місячною сумою, доки залишкова вартість не дорівнюватиме ліквідаційній"
-    } else {
-        "не сторнується: нарахування завершиться раніше, щойно залишкова вартість дорівнюватиме ліквідаційній"
-    };
-    Notice::new(
-        AssetsNotice::OpeningGap,
-        format!(
-            "{}: знос у вступних залишках {} — {} за плановий на дату залишків {}; амортизацію за {} нараховано лише за місяць за первісними параметрами картки, різниця {} {rest}",
-            card.title(),
-            fmt_uah(entered),
-            if entered < planned { "менший" } else { "більший" },
-            fmt_uah(planned),
-            period.label_ua(),
-            fmt_uah(gap.abs()),
-        ),
-    )
-    .cause(format!(
-        "Накопичений знос у вступних залишках — історичний факт: програма не донараховує пропущену амортизацію і не перераховує місячну суму (НП(С)БО 7 «Основні засоби», п. 26, 29). Помилку минулих років виправляють окремою операцією через нерозподілений прибуток (Дт 441 Кт {} за об'єктом, НП(С)БО 6 п. 4); якщо змінився очікуваний строк використання — перегляньте строк у картці (НП(С)БО 7 п. 25)",
-        card.class.depreciation_account
-    ))
-    .link(catalog_link(asset))
-    .into()
-}
-
-fn objects_word(n: usize) -> &'static str {
-    kernel::words::plural(n, ["об'єкт", "об'єкти", "об'єктів"])
 }
 
 /// Amounts that the closing step `assets.depreciation` has already written within a period, per
@@ -523,20 +490,4 @@ pub fn step_amounts(
         out.entry(r.asset).or_default().1 += if m.sign < 0 { -a } else { a };
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plural_forms() {
-        assert_eq!(objects_word(1), "об'єкт");
-        assert_eq!(objects_word(3), "об'єкти");
-        assert_eq!(objects_word(5), "об'єктів");
-        assert_eq!(objects_word(11), "об'єктів");
-        assert_eq!(objects_word(12), "об'єктів");
-        assert_eq!(objects_word(21), "об'єкт");
-        assert_eq!(objects_word(22), "об'єкти");
-    }
 }

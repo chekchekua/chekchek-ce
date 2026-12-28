@@ -3,15 +3,19 @@
 //! There is no standard form, so the order has the mandatory details of ст. 9 Закону № 996-XIV and
 //! follows ДСТУ 4163:2020; the layout carries «(перевірити)» in its subtitle.
 
+use crate::domain::text::OrBlank;
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::incentive_order::{
-    INCENTIVE_ORDER, IncentiveLine, T_ROWS as INCENTIVE_ROWS, row_kind_label,
+    INCENTIVE_ORDER, IncentiveLine, IncentiveOrderHeader, T_ROWS as INCENTIVE_ROWS, row_kind_label,
 };
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::print::common::{FREE_FORM, executor, hr_officer, position_on, unverified};
@@ -74,9 +78,9 @@ impl PrintForm for IncentiveOrderPrint {
             n += 1;
             let emp = Employee::load(ctx, &id)?;
             let amount = r.read(f.amount)?.filter(|a| a.is_positive());
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            total += amount.unwrap_or(Amount::ZERO);
+            if let Some(amount) = amount {
+                total += amount;
+            }
             t.row(vec![
                 n.to_string(),
                 emp.name.clone(),
@@ -84,9 +88,7 @@ impl PrintForm for IncentiveOrderPrint {
                 position_on(ctx, &doc.org, &emp, doc.date)?,
                 row_kind_label(r)?.to_string(),
                 r.read_or_default(f.reason)?,
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                // was checked when posted)
-                amount.map(format::amount).unwrap_or_default(),
+                amount.map(format::amount).or_blank(),
             ]);
         }
         if total.is_positive() {
@@ -110,17 +112,14 @@ impl PrintForm for IncentiveOrderPrint {
             rows: t.to_json(),
             union: doc
                 .header
-                .read(crate::hr::documents::incentive_order::IncentiveOrderHeader::F.union_agreement)?
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                // was checked when posted)
-                .unwrap_or_default(),
+                .read_or_default(IncentiveOrderHeader::F.union_agreement)?,
             pay: (if total.is_positive() {
                 "Премії нарахувати у відомості заробітної плати за місяць, указаний у наказі; витрати — на рахунок витрат працівника."
             } else {
                 ""
             }).to_string(),
             book: "На вимогу працівника заохочення вноситься до трудової книжки (ст. 144, ч. 3 ст. 48 КЗпП).".to_string(),
-            basis: (doc.comment.trim()).to_string(),
+            basis: doc.header.read_or_default(IncentiveOrderHeader::F.basis)?,
             head: head_signature(&org),
             signatures: [
                 executor(ctx, "Виконавець"),

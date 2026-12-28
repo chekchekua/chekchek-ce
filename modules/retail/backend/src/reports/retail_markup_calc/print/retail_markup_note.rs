@@ -3,9 +3,12 @@
 //! that the closing entries of the markup are based on (a бухгалтерська довідка records the
 //! calculation with the mandatory details of ст. 9 Закону № 996-XIV and Положення № 88, п. 2.3).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
 
 use crate::print::common::{
     Form, REPORT_TEMPLATE, Section, amount_text, cell, info, report_input, source,
@@ -15,7 +18,7 @@ use crate::reports::retail_markup_calc::{
     STOCK_IN, STOCK_OTHER, STOCK_START, WRITTEN_OFF,
 };
 use crate::reports::{MARKUP_CALC, StoreMonthParams};
-use engine::typed::ReportParams;
+use module_sdk_ledger::typed::ReportParams;
 
 /// Code of the form «Бухгалтерська довідка» with the markup calculation.
 pub const MARKUP_NOTE: &str = "retail.markup_note";
@@ -87,7 +90,10 @@ impl PrintForm for MarkupNote {
             "Підстава",
             "НП(С)БО 9 «Запаси», п. 22 (наказ Мінфіну від 20.10.1999 № 246)".to_string(),
         )]);
-        let (markup, goods) = (engine::acc::TRADE_MARKUP, engine::acc::GOODS_IN_RETAIL);
+        let (markup, goods) = (
+            module_sdk_ledger::acc::TRADE_MARKUP,
+            module_sdk_ledger::acc::GOODS_IN_RETAIL,
+        );
         form.statement = Some(format!(
             "Середній відсоток торгової націнки K = ТН / (Т кін + Т реалізації), де ТН = ТН поч + ТН надх − ТН інше вибуття (кредитове сальдо {markup} до списання), \
                           Т кін — продажна вартість залишку (дебетове сальдо {goods}), Т реалізації — продажна вартість реалізованих товарів. \
@@ -96,8 +102,12 @@ impl PrintForm for MarkupNote {
         ));
         form.sections = vec![Section::table(&t)];
         form.signatures = vec![
-            data::signature("Склав", "Бухгалтер", &engine::kernel::SignatoryName::BLANK),
-            data::signature("Перевірив", "Головний бухгалтер", &org.accountant_name),
+            data::signature(
+                "Склав",
+                "Бухгалтер",
+                &module_sdk_ledger::kernel::SignatoryName::BLANK,
+            ),
+            data::accountant_signature("Перевірив", &org),
         ];
         source(
             REPORT_TEMPLATE,

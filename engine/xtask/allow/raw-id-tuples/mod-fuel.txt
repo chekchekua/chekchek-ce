@@ -1,0 +1,4 @@
+# The zone `mod-fuel` of the check `raw-id-tuples` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places raw-id-tuples <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists raw-id-tuples
+modules/fuel/backend/src/calculators/fuel_conditional.rs 1

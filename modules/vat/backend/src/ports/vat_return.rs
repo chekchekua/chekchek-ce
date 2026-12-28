@@ -1,9 +1,9 @@
-//! The provider of `engine::ports::VatReturn`: the lines and totals of a month's VAT return
-//! ([`crate::vat_return::queries::declaration::build`], the same as `vat.declaration.get` without
-//! the preview of the DPS file).
+//! The provider of `module_sdk_ledger::ports::VatReturn`: the lines and totals of a month's VAT
+//! return ([`crate::vat_return::queries::declaration::build`], the same as `vat.declaration.get`
+//! without the preview of the DPS file).
 
-use engine::ports::{VatReturn, VatReturnFigures, VatReturnLine};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{VatReturn, VatReturnFigures, VatReturnLine};
+use module_sdk_ledger::prelude::*;
 
 use crate::vat_return::queries::declaration;
 

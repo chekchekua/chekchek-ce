@@ -11,12 +11,14 @@
 //! diem compared with it. The hryvnia amount of the per diem in the books (Дт 92 Кт 372) follows a
 //! separate rule and keeps the single rate of `perDiemRateDate` (Інструкція № 59, розд. II п. 19).
 
-use engine::typed::{Currencies, FieldSet, TypedRow};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::tax_profile::AccountingFloors;
+use module_sdk_ledger::typed::{Currencies, FieldSet, TypedRow};
 
 use super::model::{AdvanceReportHeader, TripKind};
 use crate::setup::norms::{PER_DIEM_ABROAD_EUR, PER_DIEM_ABROAD_UAH, PER_DIEM_UA};
-use engine::prelude::*;
-use kernel::{CurAmount, Currency, Days, FxRate, Rounding};
+use module_sdk_ledger::kernel::{CurAmount, Currency, Days, FxRate, Rounding};
+use module_sdk_ledger::prelude::*;
 
 /// Norm of the legislation: the tax-free per diem abroad in euro per day (пп. 170.9.1 ПКУ).
 pub const PER_DIEM_ABROAD_NORM: &str = PER_DIEM_ABROAD_EUR.code();
@@ -37,7 +39,7 @@ pub enum AbroadNorm {
 impl AbroadNorm {
     /// The norm on `date`: the euro norm if in force, otherwise the hryvnia one. Before the
     /// accounting floor (01.01.2011) neither is in force, and the error names the floor.
-    fn on(ctx: &dyn engine::BoundedReads, date: Date) -> Result<AbroadNorm> {
+    fn on(ctx: &dyn module_sdk_ledger::BoundedReads, date: Date) -> Result<AbroadNorm> {
         if let Some(eur) = PER_DIEM_ABROAD_EUR.on(ctx, date)? {
             return Ok(AbroadNorm::Eur(eur));
         }
@@ -46,9 +48,7 @@ impl AbroadNorm {
             None => Err(Error::validation(format!(
                 "Добові за кордон на {} програма не нормує: дата раніша за нижню межу обліку {}",
                 kernel::format_date_ua(date),
-                kernel::format_date_ua(
-                    engine::accounting::tax_profile::AccountingFloors::load(ctx)?.general
-                )
+                kernel::format_date_ua(AccountingFloors::load(ctx)?.general)
             ))),
         }
     }
@@ -124,7 +124,7 @@ pub struct PerDiem {
 
 /// `per_day × days` to the kopeck: a per diem of a day times the days (the product of an
 /// amount and whole days is exact; the rounding only keeps the type).
-fn times(per_day: Amount, days: Days) -> Amount {
+pub(crate) fn times(per_day: Amount, days: Days) -> Amount {
     match per_day / Days::new(1) {
         Some(p) => (p * days).round(Rounding::Kopeck),
         None => Amount::ZERO,
@@ -133,7 +133,11 @@ fn times(per_day: Amount, days: Days) -> Amount {
 
 /// The НБУ rate of `currency` in force on `date` (on a day off, the last one set): 1 for the
 /// hryvnia, `None` if not set.
-fn fx_on(ctx: &dyn engine::BoundedReads, currency: Currency, date: Date) -> Result<Option<FxRate>> {
+pub(super) fn fx_on(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    currency: Currency,
+    date: Date,
+) -> Result<Option<FxRate>> {
     if currency.is_uah() {
         return Ok(Some(FxRate::uah()));
     }
@@ -161,9 +165,12 @@ pub fn is_abroad(doc: &Document) -> Result<bool> {
 }
 
 /// Currency of the per diem abroad (euro by default).
-fn per_diem_currency(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Currency> {
+fn per_diem_currency(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Currency> {
     match doc.header.read(AdvanceReportHeader::F.per_diem_currency)? {
-        Some(r) => engine::fx::currency(ctx, Some(r.id())),
+        Some(r) => module_sdk_ledger::fx::currency(ctx, Some(r.id())),
         None => Ok(NORM_CURRENCY),
     }
 }
@@ -190,7 +197,12 @@ fn trip_days(doc: &Document, days: Days) -> Result<Option<Vec<Date>>> {
 
 /// Per diem abroad: the currency, the rates and the norm in euro on the rate date, and every day
 /// of the trip with its own rates.
-fn abroad(ctx: &dyn engine::BoundedReads, doc: &Document, on: Date, days: Days) -> Result<Abroad> {
+fn abroad(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    on: Date,
+    days: Days,
+) -> Result<Abroad> {
     let h = AdvanceReportHeader::F;
     // saturate: a blank rate date is the first day abroad (as the field hint says)
     let rate_date = doc.header.read(h.per_diem_rate_date)?.unwrap_or(on);
@@ -239,7 +251,7 @@ fn abroad(ctx: &dyn engine::BoundedReads, doc: &Document, on: Date, days: Days) 
 /// diem in the currency for all the days × the НБУ rate of `perDiemRateDate` (the trip start by
 /// default), rounded once; `rate` is the hryvnia amount of one day, for display. A missing rate
 /// gives a zero per diem, which validation reports.
-pub fn per_diem(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<PerDiem> {
+pub fn per_diem(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<PerDiem> {
     let days = per_diem_days(doc)?;
     let h = AdvanceReportHeader::F;
     // saturate: a blank trip start means the report date
@@ -330,7 +342,7 @@ fn abroad_excess(a: &Abroad) -> Result<Amount> {
 /// abroad 80 euro a day; the norms with their dates, not constants). `None` if there are no per
 /// diem days or the per diem is filled in.
 pub(super) fn missing_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<(&'static str, String)>> {
     let h = AdvanceReportHeader::F;
@@ -347,7 +359,7 @@ pub(super) fn missing_rate(
             return Ok(None);
         }
         // With no norm on the date (before the accounting floor), the text leaves out the limit.
-        let norm = engine::unless_refused(AbroadNorm::on(ctx, on))?;
+        let norm = module_sdk_ledger::unless_refused(AbroadNorm::on(ctx, on))?;
         (
             h.per_diem_rate_cur.name(),
             norm.map(|n| match n {
@@ -366,7 +378,7 @@ pub(super) fn missing_rate(
             return Ok(None);
         }
         // With no norm set on the date, the text leaves out the limit.
-        let per_day = engine::unless_refused(PER_DIEM_UA.on(ctx, on))?;
+        let per_day = module_sdk_ledger::unless_refused(PER_DIEM_UA.on(ctx, on))?;
         (
             h.per_diem_rate.name(),
             per_day.map(|p| {

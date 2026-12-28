@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{World, amt, id, triples, vat_payer};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 fn doc_type<'a>(types: &'a Value, code: &str) -> &'a Value {
@@ -41,6 +41,7 @@ fn metadata_is_complete_and_ukrainian() {
         vec![
             "counterparty",
             "contract",
+            "buyerBranch",
             "serialNumber",
             "firstEvent",
             "reasonType",
@@ -49,16 +50,16 @@ fn metadata_is_complete_and_ukrainian() {
             "creditUsage",
             "customsDeclarationNumber",
             "customsDeclarationDate",
-            "sourceDocument",
-            // hidden: the column «VIN / IMEI» of the rows is shown
-            "unitCodesShown"
+            "benefitNorm",
+            "sourceDocument"
         ]
     );
+    let field = |name: &str| &ti["fields"][fields.iter().position(|f| *f == name).unwrap()];
     assert_eq!(
-        ti["fields"][3]["enumValues"][1]["label"],
+        field("firstEvent")["enumValues"][1]["label"],
         "Оплата (передоплата)"
     );
-    assert_eq!(ti["fields"][9]["refType"], "document");
+    assert_eq!(field("sourceDocument")["refType"], "document");
     assert_eq!(ti["tables"][0]["name"], "goods");
     assert_eq!(ti["tables"][0]["label"], "Товари / послуги");
     let row_fields: Vec<&str> = ti["tables"][0]["fields"]
@@ -80,10 +81,7 @@ fn metadata_is_complete_and_ukrainian() {
             "vatRate",
             "benefitCode",
             "vat",
-            "total",
-            // The VIN codes or IMEI of the units (пп. «е» п. 201.1 ПКУ).
-            "unitCodes",
-            "unitCodesConfirmed"
+            "total"
         ]
     );
     let rk = doc_type(&types, "vat.tax_adjustment");
@@ -141,7 +139,8 @@ fn metadata_is_complete_and_ukrainian() {
         assert_eq!(r["module"], "vat");
     }
     let steps = w.t.ok("meta.closingSteps", json!({}));
-    // The steps of the module (the core adds the revaluation of monetary items, `engine::fx`).
+    // The steps of the module (the core adds the revaluation of monetary items,
+    // `module_sdk_ledger::fx`).
     let steps: Vec<Value> = steps
         .as_array()
         .unwrap()

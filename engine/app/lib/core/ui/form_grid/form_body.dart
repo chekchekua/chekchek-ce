@@ -143,6 +143,23 @@ class FormBody extends StatefulWidget {
   State<FormBody> createState() => _FormBodyState();
 }
 
+/// The height that a [FormBody] leaves to its fields above the table parts it
+/// keeps in sight ([FormBody.restInSight]). A form that names its main fields
+/// folds the others when all of them would not fit (`FormBuilder.head`).
+class FormRoom extends InheritedWidget {
+  const FormRoom({super.key, required this.height, required super.child});
+
+  final double height;
+
+  /// `null` where the fields have all the height they need (a phone, a form
+  /// without table parts).
+  static double? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<FormRoom>()?.height;
+
+  @override
+  bool updateShouldNotify(FormRoom oldWidget) => height != oldWidget.height;
+}
+
 class _FormBodyState extends State<FormBody> {
   /// The scroll of the fields above the rest ([FormBody.restInSight]).
   final _fieldsScroll = ScrollController();
@@ -190,7 +207,7 @@ class _FormBodyState extends State<FormBody> {
       return SingleChildScrollView(key: FormBody.scrollKey, child: _fields);
     }
     final inSight = widget.restInSight;
-    if (inSight == null) return _oneScroll(rest);
+    if (inSight == null) return _oneScroll(rest, _fields);
     return LayoutBuilder(
       builder: (context, constraints) {
         // A pane too low for both the visible rest and two rows of fields gives
@@ -201,7 +218,8 @@ class _FormBodyState extends State<FormBody> {
           math.min(inSight, widget.restMinHeight),
         );
         final room = constraints.maxHeight - kept;
-        if (room < FormBody.fieldsInSight) return _oneScroll(rest);
+        final fields = FormRoom(height: room, child: _fields);
+        if (room < FormBody.fieldsInSight) return _oneScroll(rest, fields);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -214,7 +232,7 @@ class _FormBodyState extends State<FormBody> {
                 child: SingleChildScrollView(
                   key: FormBody.scrollKey,
                   controller: _fieldsScroll,
-                  child: _fields,
+                  child: fields,
                 ),
               ),
             ),
@@ -310,11 +328,11 @@ class _FormBodyState extends State<FormBody> {
   }
 
   /// The fields and the rest in one scroll.
-  Widget _oneScroll(Widget rest) {
+  Widget _oneScroll(Widget rest, Widget fields) {
     return CustomScrollView(
       key: FormBody.scrollKey,
       slivers: [
-        SliverToBoxAdapter(child: _fields),
+        SliverToBoxAdapter(child: fields),
         SliverLayoutBuilder(
           builder: (context, constraints) {
             final left =

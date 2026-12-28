@@ -19,7 +19,7 @@
 
   keep({
     totals(..a.totals.map(t => (t.at(0), t.at(1))))
-    [Кількість об'єктів: #a.count]
+    object-count(a.count)
     amount-words(a.words, label: "Загальна первісна вартість")
   })
 

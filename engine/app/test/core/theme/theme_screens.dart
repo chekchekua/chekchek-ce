@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../features/closing/closing_fixtures.dart';
 import '../../features/settings/settings_fixtures.dart';
 import '../../harness_core/harness.dart';
+import '../../support/choice_fixtures.dart';
 import '../../support/fake_rpc.dart';
 import '../../support/fixtures.dart';
 import '../../support/test_app.dart';
@@ -19,6 +20,7 @@ FakeRpc _rpc() => standardRpc()
   ..onValue('doc.get', invoiceJson())
   ..onValue('doc.list', page([invoiceJson()]))
   ..onValue('doc.movements.get', movementsJson)
+  ..onValue('doc.basedOnOption.list', basedOnOptionsResident)
   ..onValue('report.run', trialBalanceResult)
   ..on('report.keyBalance.list', (p) => demoKeyBalances(p['date']))
   ..on('catalog.get', (p) => counterparties.first);

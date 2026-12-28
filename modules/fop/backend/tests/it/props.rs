@@ -1,9 +1,9 @@
 //! Property tests of the pure rules of the income book.
 
-use kernel::Amount;
 use mod_fop::domain::income_split::{Flow, SplitRules, YearState, income_parts, split_by_limit};
 use mod_fop::model::status::RateClass;
 use mod_fop::registers::fop_income::IncomeKind;
+use module_sdk_ledger::kernel::Amount;
 use proptest::prelude::*;
 
 fn amount() -> impl Strategy<Value = Amount> {

@@ -15,11 +15,15 @@
 //! force (пп. 298.1.5, п. 298.6 ПКУ); the VAT status of the 3rd group with its rate (п. 293.3), but
 //! 3 % without the VAT to the end of the quarter in which the VAT registration is cancelled (пп. 5
 //! п. 293.8: a warning with the day of the application, which the form shows: [`header_warnings`]);
+//! a second move to the single tax in a calendar year gets a warning ([`second_move`]);
 //! no rate 3 % from the state registration (пп. 298.1.2 абз. 2, пп. 4 п. 293.8); a legal entity
 //! without the groups 1–2 (п. 291.4); and the lower bound of the accounting.
 
 pub mod doc;
+pub(crate) mod former;
+pub(crate) mod former_effect;
 pub mod model;
+mod second_move;
 
 use chrono::NaiveDate;
 use kernel::{Id, OnDate, Timeline};
@@ -35,7 +39,7 @@ use crate::notice::Notice;
 use crate::platform::meta::capabilities::Capability;
 use crate::posting::PostingReads;
 use crate::typed::TypedRow;
-use crate::typed::{AnyDocRef, InfoRecordValue, Kind, RegisterRecord};
+use crate::typed::{AnyDocRef, InfoRecordValue, Kind, Ref, RegisterRecord};
 
 /// The code of the document «Податковий статус».
 pub const TAX_STATUS_CODE: &str = "tax_status";
@@ -172,24 +176,36 @@ pub fn timeline_excluding(
     let exclude = exclude.as_ref();
     let kind = kind_of(ctx, org)?;
     // Ordered by the period, then by the document id.
-    let mut versions: Vec<(NaiveDate, StatusVersion)> = Vec::new();
+    let mut records = Vec::new();
     for r in ctx.info_history(TaxStatusRecord::CODE, Some(org), &[])? {
         let rec = TaxStatusRecord::from_record(&r)?;
-        if exclude == Some(&rec.doc.0) {
-            continue;
+        if exclude != Some(&rec.doc.0) {
+            records.push((r.period, rec));
         }
+    }
+    timeline_of(kind, records)
+}
+
+/// The timeline of the records of an organization of `kind`, ordered by the date, then by the
+/// document.
+fn timeline_of(
+    kind: OrgKind,
+    records: Vec<(NaiveDate, TaxStatusRecord)>,
+) -> Result<Timeline<StatusVersion>> {
+    let mut versions: Vec<(NaiveDate, StatusVersion)> = Vec::new();
+    for (period, rec) in records {
         // The version in force before this record; for a record of the same day as the last one, it
         // is the one before that.
-        let same_day = versions.last().is_some_and(|(d, _)| *d == r.period);
+        let same_day = versions.last().is_some_and(|(d, _)| *d == period);
         let previous = versions
             .iter()
             .rev()
             .nth(usize::from(same_day))
             .map(|(_, v)| v.tax);
-        let v = StatusVersion::of(kind, r.period, previous, rec)?;
+        let v = StatusVersion::of(kind, period, previous, rec)?;
         match versions.last_mut() {
-            Some((d, last)) if *d == r.period => *last = v,
-            _ => versions.push((r.period, v)),
+            Some((d, last)) if *d == period => *last = v,
+            _ => versions.push((period, v)),
         }
     }
     Timeline::new(versions).map_err(|e| Error::internal(e.to_string()))
@@ -462,6 +478,10 @@ pub fn header_warnings(
                 out.extend(p.notice(name));
             }
         }
+    }
+    if system == System::Single {
+        let timeline = timeline_excluding(ctx, org, Some(Ref::new(*doc)))?;
+        out.extend(second_move::warning(&timeline, date, h));
     }
     Ok(out)
 }

@@ -38,6 +38,7 @@ use crate::platform::ledger::registers::{
     DimCond, DimFilter, MovementQuery, RegRow, RegisterDef, ResValue, ResourceKind, SqlParams,
 };
 use crate::platform::sql;
+use crate::typed::AnyDocRef;
 
 /// Values of a register's control dimensions (`None`: an empty dimension).
 type ControlKey = Vec<Option<String>>;
@@ -292,7 +293,7 @@ impl ReadCtx<'_> {
         org: &Id,
         key: &ControlKey,
         res_name: &str,
-        recorder: &Id,
+        recorder: AnyDocRef,
         delta: &BTreeMap<Moment, i64>,
         own_writeoffs: bool,
         policy_cache: &mut HashMap<Period, bool>,
@@ -309,7 +310,7 @@ impl ReadCtx<'_> {
             let o = p.push(*org);
             let mut c = vec![format!("register = {reg}"), format!("org_id = {o}")];
             if !own_writeoffs {
-                let rec = p.push(*recorder);
+                let rec = p.push(recorder.id());
                 c.push(format!("NOT (recorder_id = {rec} AND sign * {col} < 0)"));
             }
             for (dim, cond) in filter.conds() {
@@ -416,7 +417,7 @@ impl ReadCtx<'_> {
         org: &Id,
         filter: &DimFilter,
         moment: Moment,
-        recorder: Option<&Id>,
+        recorder: Option<AnyDocRef>,
     ) -> Result<Option<ShortageDocument>> {
         let mut q = MovementQuery::new(&def.code, *org).filter(filter.clone());
         q.after = Some(MomentBound::Before(moment));
@@ -425,7 +426,7 @@ impl ReadCtx<'_> {
         let Some(id) = rows
             .iter()
             .map(|m| m.recorder_id)
-            .find(|id| Some(id) != recorder)
+            .find(|id| Some(AnyDocRef(*id)) != recorder)
             .or_else(|| rows.first().map(|m| m.recorder_id))
         else {
             return Ok(None);
@@ -512,12 +513,13 @@ impl ReadCtx<'_> {
             let keys: BTreeSet<&ControlKey> = opening.keys().chain(points.keys()).collect();
             for key in keys {
                 let floor = self.negative_floor(def, org, key)?;
+                // saturate: a key without a movement before the period opens with a zero balance
                 let mut running = opening.get(key).copied().unwrap_or(0);
                 // (start date, start moment of the document, min, min date)
                 let mut open: Option<(NaiveDate, Option<Moment>, i64, NaiveDate)> =
                     (running < floor).then_some((from, None, running, from));
                 let mut spans = Vec::new();
-                for &(moment, change) in points.get(key).map(Vec::as_slice).unwrap_or(&[]) {
+                for &(moment, change) in points.get(key).into_iter().flatten() {
                     running += change;
                     open = match open.take() {
                         Some((start, at, min, min_date)) if running < floor => {
@@ -647,7 +649,14 @@ impl WriteCtx<'_> {
                     for (idx, res_name) in def.control_resources.iter().enumerate() {
                         let delta = delta_of(org, key, idx);
                         if let Some(s) = self.first_shortage(
-                            def, org, key, res_name, &doc.id, &delta, true, &mut cache,
+                            def,
+                            org,
+                            key,
+                            res_name,
+                            AnyDocRef(doc.id),
+                            &delta,
+                            true,
+                            &mut cache,
                         )? {
                             shortages.push(s);
                             break;
@@ -706,9 +715,16 @@ impl WriteCtx<'_> {
             let mut delta = difference(Some(&before), after);
             delta.entry(first).or_insert(0);
             let cache = cache.entry((org, register.clone())).or_default();
-            if let Some(shortage) =
-                self.first_shortage(&def, &org, &key, &res_name, &recorder, &delta, false, cache)?
-            {
+            if let Some(shortage) = self.first_shortage(
+                &def,
+                &org,
+                &key,
+                &res_name,
+                AnyDocRef(recorder),
+                &delta,
+                false,
+                cache,
+            )? {
                 return Err(Error::InsufficientStock {
                     register: def.code.clone(),
                     register_label: def.label.clone(),

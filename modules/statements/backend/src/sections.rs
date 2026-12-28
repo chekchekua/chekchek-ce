@@ -1,10 +1,10 @@
 //! The module in the client menu. Reports place themselves through their metadata; this file adds
 //! the financial statement package screen to «Звітність».
 
-use engine::accounting::sections::Section;
-use engine::app::Menu;
-use engine::sections::Action;
-use engine::{ModuleBuilder, ProcessorMeta, Visibility};
+use module_sdk_ledger::app::Menu;
+use module_sdk_ledger::sections::Action;
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::{ModuleBuilder, ProcessorMeta, Visibility};
 
 /// The financial statement package screen: the package forms, controls, approval, comparatives,
 /// rounding corrections and the enterprise category. It is for legal entities only: a ФОП prepares

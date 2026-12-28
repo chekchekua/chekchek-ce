@@ -3,7 +3,7 @@
 
 pub mod trade_settlements_check;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the closing steps of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

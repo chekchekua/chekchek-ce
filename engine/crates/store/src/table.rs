@@ -177,7 +177,7 @@ const fn is_snake(s: &[u8]) -> bool {
 }
 
 /// Whether `a` and `b` are the same string (in a `const`).
-pub(crate) const fn same_str(a: &str, b: &str) -> bool {
+const fn same_str(a: &str, b: &str) -> bool {
     same(a.as_bytes(), b.as_bytes())
 }
 
@@ -234,8 +234,23 @@ const fn has_unique_key(shape: &Shape) -> bool {
 
 /// The checks of a [`Shape`], run in a `const`: a broken one fails the compilation.
 const fn check_shape(shape: &Shape) {
-    let cols = shape.columns;
-    let mut pks = 0;
+    check_columns(shape.columns);
+    check_primary_key(shape);
+    check_text_search(shape);
+    check_constraints(shape);
+    check_indexes(shape.indexes);
+    check_refusal(shape);
+    check_mutability(shape);
+    if let Retention::Days { column, .. } = shape.retention {
+        assert!(
+            declares(shape.columns, column),
+            "table!: the column of the retention is not declared"
+        );
+    }
+}
+
+/// Names in snake case, each once; a primary key is not null.
+const fn check_columns(cols: &[Column]) {
     let mut i = 0;
     while i < cols.len() {
         let c = &cols[i];
@@ -252,7 +267,6 @@ const fn check_shape(shape: &Shape) {
             j += 1;
         }
         if c.is_pk() {
-            pks += 1;
             assert!(!c.null, "table!: a primary key is not null");
         }
         assert!(
@@ -261,6 +275,24 @@ const fn check_shape(shape: &Shape) {
         );
         i += 1;
     }
+}
+
+/// The number of `pk` columns.
+const fn pk_columns(cols: &[Column]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < cols.len() {
+        if cols[i].is_pk() {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+const fn check_primary_key(shape: &Shape) {
+    let cols = shape.columns;
+    let pks = pk_columns(cols);
     let keyed = if shape.primary_key.is_empty() { 0 } else { 1 };
     // Every table of a database has exactly one primary key: an SQLite session records only tables
     // that have one, and a session carries the trial writes of a computation done in parts
@@ -278,24 +310,33 @@ const fn check_shape(shape: &Shape) {
         !shape.without_rowid || pks + shape.primary_key.len() > 0,
         "table!: WITHOUT ROWID needs a primary key"
     );
-    // The indexes of a text search name the rows by their rowid alias (`TextSearch`), and their
-    // columns are columns of the table.
-    if !shape.text_search.is_empty() {
-        let mut alias = false;
-        let mut i = 0;
-        while i < cols.len() {
-            alias |= cols[i].is_pk() && matches!(cols[i].ty, Type::Integer);
-            i += 1;
-        }
-        assert!(
-            alias && !shape.without_rowid,
-            "table!: a text search needs a rowid alias (`Integer [pk]`)"
-        );
-        assert!(
-            all_declared(cols, shape.text_search),
-            "table!: a column of text_search is not declared"
-        );
+}
+
+/// The indexes of a text search name the rows by their rowid alias (`TextSearch`), and their
+/// columns are columns of the table.
+const fn check_text_search(shape: &Shape) {
+    if shape.text_search.is_empty() {
+        return;
     }
+    let cols = shape.columns;
+    let mut alias = false;
+    let mut i = 0;
+    while i < cols.len() {
+        alias |= cols[i].is_pk() && matches!(cols[i].ty, Type::Integer);
+        i += 1;
+    }
+    assert!(
+        alias && !shape.without_rowid,
+        "table!: a text search needs a rowid alias (`Integer [pk]`)"
+    );
+    assert!(
+        all_declared(cols, shape.text_search),
+        "table!: a column of text_search is not declared"
+    );
+}
+
+const fn check_constraints(shape: &Shape) {
+    let cols = shape.columns;
     let mut i = 0;
     while i < shape.constraints.len() {
         match shape.constraints[i] {
@@ -313,36 +354,39 @@ const fn check_shape(shape: &Shape) {
         }
         i += 1;
     }
+}
+
+const fn check_indexes(indexes: &[Index]) {
     let mut i = 0;
-    while i < shape.indexes.len() {
-        let ix = &shape.indexes[i];
+    while i < indexes.len() {
+        let ix = &indexes[i];
         assert!(
             is_snake(ix.what.as_bytes()),
             "table!: the name of an index is snake case"
         );
         assert!(!ix.columns.is_empty(), "table!: an index of no columns");
         let mut j = i + 1;
-        while j < shape.indexes.len() {
+        while j < indexes.len() {
             assert!(
-                !same_str(ix.what, shape.indexes[j].what),
+                !same_str(ix.what, indexes[j].what),
                 "table!: an index is declared twice"
             );
             j += 1;
         }
         i += 1;
     }
-    let m = shape.mutability;
-    let guarded = {
-        let mut any = false;
-        let mut i = 0;
-        while i < m.len() {
-            if !matches!(m[i], Mutability::Free) {
-                any = true;
-            }
-            i += 1;
+}
+
+/// A table with a guard says why it refuses, and names only declared columns.
+const fn check_refusal(shape: &Shape) {
+    let mut guarded = false;
+    let mut i = 0;
+    while i < shape.mutability.len() {
+        if !matches!(shape.mutability[i], Mutability::Free) {
+            guarded = true;
         }
-        any
-    };
+        i += 1;
+    }
     assert!(
         !guarded || !shape.refusal.is_empty(),
         "table!: a mutability needs its `refusal` text"
@@ -351,6 +395,15 @@ const fn check_shape(shape: &Shape) {
         guarded || shape.refusal.is_empty(),
         "table!: a `refusal` without a mutability"
     );
+    assert!(
+        !shape.columns.is_empty() || !guarded,
+        "table!: a mutability of a table without columns"
+    );
+}
+
+/// The kinds of mutability name declared columns and do not contradict each other.
+const fn check_mutability(shape: &Shape) {
+    let (cols, m) = (shape.columns, shape.mutability);
     let (mut append, mut no_delete, mut when, mut mutable, mut set_once) = (0, 0, 0, 0, 0);
     let mut i = 0;
     while i < m.len() {
@@ -389,17 +442,6 @@ const fn check_shape(shape: &Shape) {
     assert!(
         no_delete + when <= 1 && mutable <= 1 && set_once <= 1,
         "table!: a kind of mutability twice, or NoDelete with NoDeleteWhen"
-    );
-    if let Retention::Days { column, .. } = shape.retention {
-        assert!(
-            declares(cols, column),
-            "table!: the column of the retention is not declared"
-        );
-    }
-    // A guard names only declared columns: no declaration, no guard.
-    assert!(
-        !cols.is_empty() || !guarded,
-        "table!: a mutability of a table without columns"
     );
 }
 

@@ -1,9 +1,9 @@
 //! Register `production.aux` «Послуги допоміжних виробництв».
 
-use engine::assets::FixedAsset;
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// Services of auxiliary divisions by consumers.
 pub const AUX: &str = AuxRecord::CODE;

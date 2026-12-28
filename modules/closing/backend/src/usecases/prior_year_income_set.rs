@@ -3,13 +3,13 @@
 //! пп. 134.1.1, п. 137.5). Without `amount` it removes the entered value, and the ledger is used
 //! again.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::{Access, DryRun};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, DryRun};
 
 use crate::queries::profit_tax_regime::{PriorIncomeEntered, set_prior_income};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetPriorYearIncomeInput {
         org: ["required", "uuid"],
@@ -28,14 +28,15 @@ impl Command for PriorYearIncomeSet {
     const DESCRIPTION: &'static str =
         "Введення доходу попереднього року (рядок 2280) для визначення режиму податку на прибуток";
     /// An unknown organization; the year is closed.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::PeriodLocked,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::PeriodLocked,
     ];
     const DETAILS: &'static str = "Введення доходу попереднього року (рядок 2280) для визначення режиму податку на прибуток року year; без amount — видалити введене значення.";
     const LABELS: &'static [(&'static str, &'static str)] =
         &[("year", "Рік"), ("amount", "Дохід попереднього року")];
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Closing);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Closing);
     type Input = SetPriorYearIncomeInput;
     /// Changes an input of the next year's closing (its fingerprint).
     const EFFECT: WriteEffect = WriteEffect::Ledger;
@@ -44,7 +45,7 @@ impl Command for PriorYearIncomeSet {
     type Output = PriorIncomeEntered;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(

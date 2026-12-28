@@ -1,9 +1,9 @@
 //! Register `trade.services` «Придбання і постачання послуг (мінімальна база ПДВ)»: the
 //! services bought and resold, read by the calculator `trade.min_base` (п. 188.1 ПКУ).
 
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::documents::model::FreeServicePurpose;
@@ -53,14 +53,17 @@ pub const SERVICES_REGISTER: &str = ServiceMove::CODE;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSaleData {
-    #[serde(default, with = "engine::vat::attrs::blank_rate")]
-    pub rate: Option<engine::vat::VatRate>,
+    #[serde(default, with = "module_sdk_ledger::vat::attrs::blank_rate")]
+    pub rate: Option<module_sdk_ledger::vat::VatRate>,
     #[serde(default)]
     pub exempt: String,
     /// The purpose code of a service provided free of charge ([`FreeServicePurpose`]); blank if the
     /// service is not free. Read by [`ServiceSaleData::purpose`].
     #[serde(default)]
     purpose: String,
+    /// The receipt a resold service was bought by, if the row names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase: Option<Id>,
 }
 
 impl ServiceSaleData {
@@ -83,11 +86,11 @@ impl ServiceSaleData {
     /// The data of a stored movement (blank if it has none). Data that cannot be read give error
     /// 1008.
     pub fn of(attrs: Option<&Value>) -> Result<Self> {
-        engine::platform::ledger::attrs::register_attrs(attrs)
+        module_sdk_ledger::registers::attrs::register_attrs(attrs)
     }
 }
 
-impl engine::platform::ledger::attrs::RegisterAttrs for ServiceSaleData {
+impl module_sdk_ledger::registers::attrs::RegisterAttrs for ServiceSaleData {
     const REGISTER: &'static str = SERVICES_REGISTER;
 }
 
@@ -115,9 +118,10 @@ pub fn service_sale(
     item: Ref<Item>,
     qty: Qty,
     net: Amount,
-    rate: Option<engine::vat::VatRate>,
+    rate: Option<module_sdk_ledger::vat::VatRate>,
     exempt: &str,
     purpose: Option<FreeServicePurpose>,
+    purchase: Option<Id>,
 ) -> RegMovement {
     let data = ServiceSaleData {
         rate,
@@ -126,6 +130,7 @@ pub fn service_sale(
             Some(p) => p.code().to_string(),
             None => String::new(),
         },
+        purchase,
     };
     let mv = ServiceMove {
         item,
@@ -134,5 +139,5 @@ pub fn service_sale(
         amount: net,
     }
     .expense();
-    mv.attrs(engine::platform::ledger::attrs::to_value(&data))
+    mv.attrs(module_sdk_ledger::registers::attrs::to_value(&data))
 }

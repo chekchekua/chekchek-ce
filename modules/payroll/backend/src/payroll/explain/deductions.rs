@@ -15,12 +15,13 @@
 //! operands and the reasons of the traces, the parameters, the option of the policy, the basis and
 //! the cases.
 
-use engine::Basis;
+use module_sdk_ledger::Basis;
+use module_sdk_ledger::explain::text;
 
 use crate::payroll::model::norms as keys;
-use engine::explain::{CalcRule, CalcRules, Tone};
-use engine::prelude::*;
-use kernel::trace::Unit;
+use module_sdk_ledger::explain::{CalcRule, CalcRules, Tone};
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::calc::ACCRUAL_DOC;
 use crate::payroll::domain::rules::deductions::deduction_reasons as r;
@@ -68,7 +69,7 @@ pub fn union_dues_note(percent: Decimal, accrued: Amount) -> String {
     format!(
         "{} % від нарахованої заробітної плати {}",
         percent.normalize(),
-        kernel::format_amount_ua(accrued)
+        module_sdk_ledger::kernel::format_amount_ua(accrued)
     )
 }
 
@@ -76,7 +77,7 @@ pub fn union_dues_note(percent: Decimal, accrued: Amount) -> String {
 pub fn alimony_share_note(share: &str, base: Amount) -> String {
     format!(
         "{share} × {} (заробіток після податків за Переліком № 146)",
-        kernel::format_amount_ua(base)
+        module_sdk_ledger::kernel::format_amount_ua(base)
     )
 }
 
@@ -84,7 +85,7 @@ pub fn alimony_share_note(share: &str, base: Amount) -> String {
 pub fn alimony_minimum_note(note: &str, minimum: Amount) -> String {
     format!(
         "{note}; не менше мінімального гарантованого розміру {} (ст. 182 СК)",
-        kernel::format_amount_ua(minimum)
+        module_sdk_ledger::kernel::format_amount_ua(minimum)
     )
 }
 
@@ -95,21 +96,21 @@ pub fn alimony_minimum_note(note: &str, minimum: Amount) -> String {
 /// the claim). Without a reason (a non-positive net), the note names the employee's ceiling.
 pub fn cut_note(
     app: &App,
-    reason: Option<&kernel::trace::Reason>,
+    reason: Option<&module_sdk_ledger::kernel::trace::Reason>,
     ceiling_rate: Decimal,
     net: Amount,
     carried: Amount,
 ) -> String {
-    let carried = kernel::format_amount_ua(carried);
+    let carried = module_sdk_ledger::kernel::format_amount_ua(carried);
     match reason {
         Some(r) => format!(
             "{}; {carried} переходить на наступний місяць",
-            engine::explain::text::reason_text(r, app.calc_rule(DEDUCTION_LIMITS))
+            text::reason_text(r, app.calc_rule(DEDUCTION_LIMITS))
         ),
         None => format!(
             "обмежено межею утримань ({} % від суми після податків {}, ст. 128 КЗпП, ст. 70 Закону № 1404-VIII); {carried} переходить на наступний місяць",
             (ceiling_rate * Decimal::from(100)).normalize(),
-            kernel::format_amount_ua(net),
+            module_sdk_ledger::kernel::format_amount_ua(net),
         ),
     }
 }
@@ -119,8 +120,8 @@ pub fn cut_note(
 pub fn interim_withheld_note(interim: Amount, rest: Amount) -> String {
     format!(
         "з суми за місяць {} утримано при окремих виплатах місяця (зарплата за першу половину місяця, оплата відпустки тощо), відомість утримує решту {} (ст. 69 ч. 1 Закону № 1404-VIII)",
-        kernel::format_amount_ua(interim),
-        kernel::format_amount_ua(rest)
+        module_sdk_ledger::kernel::format_amount_ua(interim),
+        module_sdk_ledger::kernel::format_amount_ua(rest)
     )
 }
 
@@ -130,7 +131,7 @@ pub fn interim_withheld_note(interim: Amount, rest: Amount) -> String {
 pub fn alimony_overpaid_note(over: Amount) -> String {
     format!(
         "за документом утримано аліментів понад належне {}: вони не повертаються (ст. 1215 ЦК), і програма сама не зараховує їх ні в поточні аліменти, ні в заборгованість (ст. 602 ЦК); врахувати їх може виконавець — подайте звіт про відрахування й попросіть розрахунок заборгованості (ст. 71 ч. 4 Закону № 1404-VIII), а суму розрахунку внесіть у документ «Утримання з працівника»",
-        kernel::format_amount_ua(over)
+        module_sdk_ledger::kernel::format_amount_ua(over)
     )
 }
 
@@ -139,8 +140,8 @@ pub fn alimony_overpaid_note(over: Amount) -> String {
 pub fn interim_rest_note(before: Amount, rest: Amount) -> String {
     format!(
         "з суми за місяць {} утримано раніше в цьому місяці, ця виплата утримує решту {} (ст. 69 ч. 1 Закону № 1404-VIII)",
-        kernel::format_amount_ua(before),
-        kernel::format_amount_ua(rest)
+        module_sdk_ledger::kernel::format_amount_ua(before),
+        module_sdk_ledger::kernel::format_amount_ua(rest)
     )
 }
 
@@ -149,7 +150,7 @@ pub fn interim_rest_note(before: Amount, rest: Amount) -> String {
 pub fn interim_cut_note(rest: Amount) -> String {
     format!(
         "межа утримань цієї виплати (ст. 70 ч. 3 Закону № 1404-VIII, ст. 128 КЗпП) — {} не утримано, їх врахує розрахунок зарплати за місяць",
-        kernel::format_amount_ua(rest)
+        module_sdk_ledger::kernel::format_amount_ua(rest)
     )
 }
 
@@ -157,8 +158,8 @@ pub fn interim_cut_note(rest: Amount) -> String {
 /// `DEDUCTION_SHARED_LIMIT`): the limit, the number of documents and the amount carried over.
 pub fn shared_note(pool: Amount, documents: usize, carried: Amount) -> String {
     let (pool, carried) = (
-        kernel::format_amount_ua(pool),
-        kernel::format_amount_ua(carried),
+        module_sdk_ledger::kernel::format_amount_ua(pool),
+        module_sdk_ledger::kernel::format_amount_ua(carried),
     );
     match WRITS_LIMIT {
         WritsLimit::EachWrit => format!(
@@ -251,6 +252,21 @@ fn with_net_terms(rule: CalcRule) -> CalcRule {
             "Військовий збір, утриманий з окремої виплати місяця",
             Unit::Money,
         )
+        .operand(
+            "protectedIncome",
+            "Виплати, на які стягнення не звертають",
+            Unit::Money,
+        )
+        .operand(
+            "separateProtected",
+            "Виплати, на які стягнення не звертають, в окремій виплаті місяця",
+            Unit::Money,
+        )
+        .operand(
+            "separatePdfoBase",
+            "Дохід для ПДФО окремої виплати місяця",
+            Unit::Money,
+        )
         // The wages of the month paid before the payroll without an accrual (an advance).
         .operand(
             "paidAhead",
@@ -266,23 +282,34 @@ fn with_net_terms(rule: CalcRule) -> CalcRule {
 
 /// The calculation rules of the deductions.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    // The monthly payroll and the separate payments that withhold under the writs.
-    let field = |rule: CalcRule, f: &str| {
-        [
-            ACCRUAL_DOC,
-            ADVANCE,
-            VACATION,
-            DISMISSAL,
-            VACATION_COMPENSATION,
-        ]
-        .into_iter()
-        .fold(rule, |rule, doc| {
-            rule.subject(doc, &format!("field:deductions/*/{f}"))
-        })
-    };
+    for rule in [
+        deduction_base(),
+        alimony(),
+        deduction_limits(),
+        union_dues(),
+    ] {
+        m.contribute::<CalcRules>(rule);
+    }
+}
 
-    // The base of the deductions and of the alimony.
-    m.contribute::<CalcRules>(field(
+/// The monthly payroll and the separate payments that withhold under the writs.
+fn field(rule: CalcRule, f: &str) -> CalcRule {
+    [
+        ACCRUAL_DOC,
+        ADVANCE,
+        VACATION,
+        DISMISSAL,
+        VACATION_COMPENSATION,
+    ]
+    .into_iter()
+    .fold(rule, |rule, doc| {
+        rule.subject(doc, &format!("field:deductions/*/{f}"))
+    })
+}
+
+/// The base of the deductions and of the alimony.
+fn deduction_base() -> CalcRule {
+    field(
         with_net_terms(CalcRule::new(
             DEDUCTION_BASE,
             "База утримань і база аліментів: заробіток після податків",
@@ -328,6 +355,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             "податки віднято в частці доходів бази аліментів в оподатковуваному доході",
             Basis::verified("Перелік № 146", "п. 1", 2025, 4, 10),
         )
+        .reason_norm(
+            r::DEDUCTION_PROTECTED_INCOME,
+            Tone::Info,
+            "без виплат, на які стягнення не звертають (вихідна допомога, допомога по вагітності та пологах, по догляду за хворою дитиною, на поховання, неоподатковувана матеріальна допомога), і без податків у їхній частці",
+            writs_law("ст. 73"),
+        )
         // The norms of the reasons are ч. 3 ст. 70 of the rule `payroll.deduction_limits`, not
         // separate ones: the book lists the reasons with separate norms by their codes.
         .reason(
@@ -343,10 +376,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         "base",
-    ));
+    )
+}
 
-    // the alimony
-    m.contribute::<CalcRules>(field(
+/// The alimony.
+fn alimony() -> CalcRule {
+    field(
         CalcRule::new(
             ALIMONY,
             "Аліменти: частка заробітку, тверда сума, мінімальний гарантований розмір",
@@ -441,174 +476,208 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         "due",
-    ));
+    )
+}
 
-    // The order and the limits.
-    let wt = writ_texts();
-    m.contribute::<CalcRules>(field(
-        CalcRule::new(DEDUCTION_LIMITS, "Черговість і межі утримань із заробітної плати")
+/// The order and the limits.
+fn deduction_limits() -> CalcRule {
+    field(
+        with_limit_reasons(with_limit_operands(
+            CalcRule::new(
+                DEDUCTION_LIMITS,
+                "Черговість і межі утримань із заробітної плати",
+            )
             .norm(kzpp("ч. 1–2 ст. 127"))
             .norm(kzpp("ч. 1–3 ст. 128"))
             .norm(writs_law("ч. 1–3 ст. 70"))
             // The deductions at each payment, transferred in its term.
             .norm(writs_law("ч. 1 ст. 69"))
             // The alimony not withheld is arrears; the executor calculates them.
-            .norm(writs_law("ч. 3, 4, 6 ст. 71"))
-            .operand("due", "Належить за місяць", Unit::Money)
-            .operand(
-                "carried",
-                "Не утримано в попередні місяці (переходить на цей)",
-                Unit::Money,
-            )
-            .operand("debtTotal", "Загальна сума боргу за документом", Unit::Money)
-            .operand(
-                "withheldBefore",
-                "Утримано за документом у попередні місяці",
-                Unit::Money,
-            )
-            .operand(
-                "dueBefore",
-                "Належало за документом у попередні місяці",
-                Unit::Money,
-            )
-            .operand(
-                "executorDebt",
-                "Заборгованість зі сплати аліментів за розрахунком виконавця",
-                Unit::Money,
-            )
-            .operand("amount", "Сума на місяць за документом", Unit::Money)
-            .operand("percent", "Відсоток за документом", Unit::Percent)
-            .operand("hundred", "Сто (приріст і відсоток — у відсотках)", Unit::Coef)
-            .operand(
-                "otherClaim",
-                "Належить за іншим виконавчим документом тієї самої черги",
-                Unit::Money,
-            )
-            .operand("generalLimit", wt.general_limit, Unit::Rate)
-            .operand("writsLimit", "Межа всіх стягнень разом", Unit::Rate)
-            .operand("damageLimit", wt.damage_limit, Unit::Rate)
-            .operand(
-                "alimonyLimit",
-                "Межа всіх утримань разом з аліментами на дітей",
-                Unit::Rate,
-            )
-            .operand(
-                "usedBefore",
-                "Утримано раніше за чергою в цьому місяці",
-                Unit::Money,
-            )
-            .operand(
-                "withheld",
-                "Утримано за документом утримання з цієї виплати",
-                Unit::Money,
-            )
-            .operand(
-                "interimWithheld",
-                "Утримано за документом раніше в цьому місяці: зарплатою за першу половину місяця, оплатою відпустки тощо",
-                Unit::Money,
-            )
-            .operand(
-                "usedByWrits",
-                "Утримано раніше за виконавчими документами й наказами в цьому місяці",
-                Unit::Money,
-            )
-
-            .operand("zero", "Нуль", Unit::Money)
-            .reason_norm(
-                r::DEDUCTION_LIMIT_WRIT,
-                Tone::Limit,
-                wt.limit_writ,
-                writs_law("абз. 3 ч. 2 ст. 70"),
-            )
-            .reason_norm(
-                r::DEDUCTION_LIMIT_DAMAGE,
-                Tone::Limit,
-                wt.limit_damage,
-                writs_law("абз. 2 ч. 2 ст. 70"),
-            )
-            .reason_norm(
-                r::DEDUCTION_LIMIT_ORDERS,
-                Tone::Limit,
-                "обмежено залишком межі {limit} усіх відрахувань: {cap} від суми після податків {net}, з них раніше утримано за виконавчими документами й наказами {used}",
-                kzpp("ч. 1 ст. 128"),
-            )
-            .reason_norm(
-                r::DEDUCTION_LIMIT_WRITS_TOTAL,
-                Tone::Limit,
-                "обмежено межею {limit} всіх стягнень разом: {cap} від суми після податків {net}, з них раніше утримано {used}",
-                writs_law("ч. 3 ст. 70"),
-            )
-            .reason_norm(
-                r::DEDUCTION_LIMIT_ALIMONY,
-                Tone::Limit,
-                "обмежено межею {limit} всіх утримань з аліментами на дітей: {cap} від суми після податків {net}, з них раніше утримано {used}",
-                kzpp("ч. 3 ст. 128"),
-            )
-            .reason_norm(
-                r::DEDUCTION_SHARED_LIMIT,
-                Tone::Limit,
-                wt.shared,
-                writs_law(wt.shared_norm),
-            )
-            .reason_norm(
-                r::DEDUCTION_VOLUNTARY,
-                Tone::Info,
-                "добровільне утримання за заявою працівника: межі не застосовуються",
-                // The trade union dues by the written application of the member.
-                Basis::verified("Закон № 1045-XIV", "ч. 3 ст. 42", 2023, 12, 24),
-            )
-            .reason(
-                r::DEDUCTION_CARRIED,
-                Tone::Limit,
-                "належало {claim}, {carried} переходить на наступний місяць",
-            )
-            // The norm of the reason is the norm of the rule (ч. 1 ст. 69), not a separate one: the
-            // book lists the reasons with separate norms by their codes.
-            .reason(
-                r::DEDUCTION_INTERIM_WITHHELD,
-                Tone::Info,
-                "з суми за місяць {interimWithheld} утримано раніше в цьому місяці (ст. 69 ч. 1 Закону № 1404-VIII): ця виплата утримує решту",
-            )
-            .reason(
-                r::DEDUCTION_DEBT_REMAINDER,
-                Tone::Info,
-                "утримується залишок боргу: {debtTotal} − {withheldBefore} утримано раніше",
-            )
-            .reason_norm(
-                r::DEDUCTION_DAMAGE_NOTICE,
-                Tone::Limit,
-                "розпорядження про покриття шкоди звертається до виконання не раніше семи днів з дня повідомлення працівника: цього місяця не утримується",
-                Basis::verified("КЗпП", "ч. 2 ст. 136", 2026, 11, 22),
-            )
-            .reads_norm(keys::DAMAGE_NOTICE_DAYS.code())
-            .reads_norm(keys::DEDUCTION_LIMIT_GENERAL.code())
-            .reads_norm(keys::DEDUCTION_LIMIT_WRITS_TOTAL.code())
-            .reads_norm(keys::DEDUCTION_LIMIT_ALIMONY.code())
-            .reads_norm(crate::payroll::calc::deductions::DAMAGE_LIMIT)
-            .invariant(crate::payroll::registers::payroll_deductions::DEDUCTION_LIMITS)
-            // The amount due on a debt set as a share or a per cent of the income: that share or
-            // per cent of the base, but not more than what is left of the debt.
-            .subject(ACCRUAL_DOC, "field:deductions/*/due")
-            .subject(ADVANCE, "field:deductions/*/due")
-            .subject(VACATION, "field:deductions/*/due")
-            .subject(DISMISSAL, "field:deductions/*/due")
-            .subject(VACATION_COMPENSATION, "field:deductions/*/due")
-            // What the separate payments withheld, both in the payroll and in their own
-            // withholdings.
-            .subject(ACCRUAL_DOC, "field:deductions/*/interimWithheld")
-            // The shortfall of earlier months carried over to this month.
-            .subject(ACCRUAL_DOC, "field:deductions/*/carried")
-            .subject(ADVANCE, "field:taxes/*/deductions")
-            .subject(VACATION, "field:taxes/*/deductions")
-            .subject(DISMISSAL, "field:taxes/*/deductions")
-            .subject(VACATION_COMPENSATION, "field:taxes/*/deductions")
-            .help(HELP, "doc-payroll.accrual")
-            .since(SINCE),
+            .norm(writs_law("ч. 3, 4, 6 ст. 71")),
+        ))
+        .reads_norm(keys::DAMAGE_NOTICE_DAYS.code())
+        .reads_norm(keys::DEDUCTION_LIMIT_GENERAL.code())
+        .reads_norm(keys::DEDUCTION_LIMIT_WRITS_TOTAL.code())
+        .reads_norm(keys::DEDUCTION_LIMIT_ALIMONY.code())
+        .reads_norm(crate::payroll::calc::deductions::DAMAGE_LIMIT)
+        .invariant(crate::payroll::registers::payroll_deductions::DEDUCTION_LIMITS)
+        // The amount due on a debt set as a share or a per cent of the income: that share or
+        // per cent of the base, but not more than what is left of the debt.
+        .subject(ACCRUAL_DOC, "field:deductions/*/due")
+        .subject(ADVANCE, "field:deductions/*/due")
+        .subject(VACATION, "field:deductions/*/due")
+        .subject(DISMISSAL, "field:deductions/*/due")
+        .subject(VACATION_COMPENSATION, "field:deductions/*/due")
+        // What the separate payments withheld, both in the payroll and in their own
+        // withholdings.
+        .subject(ACCRUAL_DOC, "field:deductions/*/interimWithheld")
+        // The shortfall of earlier months carried over to this month.
+        .subject(ACCRUAL_DOC, "field:deductions/*/carried")
+        .subject(ADVANCE, "field:taxes/*/deductions")
+        .subject(VACATION, "field:taxes/*/deductions")
+        .subject(DISMISSAL, "field:taxes/*/deductions")
+        .subject(VACATION_COMPENSATION, "field:taxes/*/deductions")
+        .help(HELP, "doc-payroll.accrual")
+        .since(SINCE),
         "withheld",
-    ));
+    )
+}
 
-    // the trade union dues
-    m.contribute::<CalcRules>(field(
+/// The amounts a claim is counted from and the limits it is held within.
+fn with_limit_operands(rule: CalcRule) -> CalcRule {
+    let wt = writ_texts();
+    rule
+        .operand(
+            "levied",
+            "Сума після податків без виплат, на які стягнення не звертають",
+            Unit::Money,
+        )
+        .operand("due", "Належить за місяць", Unit::Money)
+        .operand(
+            "carried",
+            "Не утримано в попередні місяці (переходить на цей)",
+            Unit::Money,
+        )
+        .operand("debtTotal", "Загальна сума боргу за документом", Unit::Money)
+        .operand(
+            "withheldBefore",
+            "Утримано за документом у попередні місяці",
+            Unit::Money,
+        )
+        .operand(
+            "dueBefore",
+            "Належало за документом у попередні місяці",
+            Unit::Money,
+        )
+        .operand(
+            "executorDebt",
+            "Заборгованість зі сплати аліментів за розрахунком виконавця",
+            Unit::Money,
+        )
+        .operand("amount", "Сума на місяць за документом", Unit::Money)
+        .operand("percent", "Відсоток за документом", Unit::Percent)
+        .operand(
+            "shareNumerator",
+            "Частка заробітку за документом, чисельник дробу",
+            Unit::Coef,
+        )
+        .operand(
+            "shareDenominator",
+            "Частка заробітку за документом, знаменник дробу",
+            Unit::Coef,
+        )
+        .operand("hundred", "Сто (приріст і відсоток — у відсотках)", Unit::Coef)
+        .operand(
+            "otherClaim",
+            "Належить за іншим виконавчим документом тієї самої черги",
+            Unit::Money,
+        )
+        .operand("generalLimit", wt.general_limit, Unit::Rate)
+        .operand("writsLimit", "Межа всіх стягнень разом", Unit::Rate)
+        .operand("damageLimit", wt.damage_limit, Unit::Rate)
+        .operand(
+            "alimonyLimit",
+            "Межа всіх утримань разом з аліментами на дітей",
+            Unit::Rate,
+        )
+        .operand(
+            "usedBefore",
+            "Утримано раніше за чергою в цьому місяці",
+            Unit::Money,
+        )
+        .operand(
+            "withheld",
+            "Утримано за документом утримання з цієї виплати",
+            Unit::Money,
+        )
+        .operand(
+            "interimWithheld",
+            "Утримано за документом раніше в цьому місяці: зарплатою за першу половину місяця, оплатою відпустки тощо",
+            Unit::Money,
+        )
+        .operand(
+            "usedByWrits",
+            "Утримано раніше за виконавчими документами й наказами в цьому місяці",
+            Unit::Money,
+        )
+        .operand("zero", "Нуль", Unit::Money)
+}
+
+/// Which limit cut a claim and why it differs from the amount due.
+fn with_limit_reasons(rule: CalcRule) -> CalcRule {
+    let wt = writ_texts();
+    rule
+        .reason_norm(
+            r::DEDUCTION_LIMIT_WRIT,
+            Tone::Limit,
+            wt.limit_writ,
+            writs_law("абз. 3 ч. 2 ст. 70"),
+        )
+        .reason_norm(
+            r::DEDUCTION_LIMIT_DAMAGE,
+            Tone::Limit,
+            wt.limit_damage,
+            writs_law("абз. 2 ч. 2 ст. 70"),
+        )
+        .reason_norm(
+            r::DEDUCTION_LIMIT_ORDERS,
+            Tone::Limit,
+            "обмежено залишком межі {limit} усіх відрахувань: {cap} від суми після податків {net}, з них раніше утримано за виконавчими документами й наказами {used}",
+            kzpp("ч. 1 ст. 128"),
+        )
+        .reason_norm(
+            r::DEDUCTION_LIMIT_WRITS_TOTAL,
+            Tone::Limit,
+            "обмежено межею {limit} всіх стягнень разом: {cap} від суми після податків {net}, з них раніше утримано {used}",
+            writs_law("ч. 3 ст. 70"),
+        )
+        .reason_norm(
+            r::DEDUCTION_LIMIT_ALIMONY,
+            Tone::Limit,
+            "обмежено межею {limit} всіх утримань з аліментами на дітей: {cap} від суми після податків {net}, з них раніше утримано {used}",
+            kzpp("ч. 3 ст. 128"),
+        )
+        .reason_norm(
+            r::DEDUCTION_SHARED_LIMIT,
+            Tone::Limit,
+            wt.shared,
+            writs_law(wt.shared_norm),
+        )
+        .reason_norm(
+            r::DEDUCTION_VOLUNTARY,
+            Tone::Info,
+            "добровільне утримання за заявою працівника: межі не застосовуються",
+            // The trade union dues by the written application of the member.
+            Basis::verified("Закон № 1045-XIV", "ч. 3 ст. 42", 2023, 12, 24),
+        )
+        .reason(
+            r::DEDUCTION_CARRIED,
+            Tone::Limit,
+            "належало {claim}, {carried} переходить на наступний місяць",
+        )
+        // The norm of the reason is the norm of the rule (ч. 1 ст. 69), not a separate one: the
+        // book lists the reasons with separate norms by their codes.
+        .reason(
+            r::DEDUCTION_INTERIM_WITHHELD,
+            Tone::Info,
+            "з суми за місяць {interimWithheld} утримано раніше в цьому місяці (ст. 69 ч. 1 Закону № 1404-VIII): ця виплата утримує решту",
+        )
+        .reason(
+            r::DEDUCTION_DEBT_REMAINDER,
+            Tone::Info,
+            "утримується залишок боргу: {debtTotal} − {withheldBefore} утримано раніше",
+        )
+        .reason_norm(
+            r::DEDUCTION_DAMAGE_NOTICE,
+            Tone::Limit,
+            "розпорядження про покриття шкоди звертається до виконання не раніше семи днів з дня повідомлення працівника: цього місяця не утримується",
+            Basis::verified("КЗпП", "ч. 2 ст. 136", 2026, 11, 22),
+        )
+}
+
+/// The trade union dues.
+fn union_dues() -> CalcRule {
+    field(
         CalcRule::new(UNION_DUES, "Профспілкові внески")
             .norm(Basis::verified("Закон № 1045-XIV", "ч. 3 ст. 42", 2023, 12, 24))
             .norm(kzpp("ч. 1 ст. 127"))
@@ -624,5 +693,5 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         "due",
-    ));
+    )
 }

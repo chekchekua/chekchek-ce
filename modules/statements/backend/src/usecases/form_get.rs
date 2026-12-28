@@ -2,15 +2,15 @@
 //! from 1 January to `to`: exact values (hryvnias with kopecks) and presented values (thousands of
 //! hryvnias in the form's step) of every column, plus the form's diagnostics and control relations.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::model::edition;
 use crate::queries::run::Builder;
 use crate::queries::view::{FormView, form_json};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct FormInput {
         org: ["required", "uuid"],
@@ -29,24 +29,24 @@ impl Query for FormGet {
     const ACCESS: Access = Access::processor("statements.packageScreen", ProcAction::View);
     const DESCRIPTION: &'static str = "Форма фінансової звітності за період з 1 січня: точні й подані значення, діагностика, контролі";
     /// An unknown organization or form; the year is not closed.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::NotFound,
-        engine::usecase::ErrorCode::Business,
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::NotFound,
+        module_sdk_ledger::usecase::ErrorCode::Business,
     ];
     const LABELS: &'static [(&'static str, &'static str)] = &[
         ("form", "Форма звітності"),
         ("to", "Кінець звітного періоду"),
         ("edition", "Видання форми"),
     ];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = FormInput;
     type Output = FormView;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: FormInput, ctx: &engine::ReadCtx<'_>) -> Result<FormView> {
+    fn execute(&self, input: FormInput, ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<FormView> {
         super::require_legal_org(ctx, &input.org)?;
         let form = edition::form_code(&input.form).ok_or_else(|| {
             Error::field(

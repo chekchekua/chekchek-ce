@@ -7,17 +7,22 @@ use std::collections::HashMap;
 
 use chrono::Datelike;
 
-use engine::cash::NatureRecord;
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use kernel::OnDate;
-use kernel::Year;
+use module_sdk_ledger::cash::{MoneyNature, NatureRecord};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start;
+use module_sdk_ledger::typed::{AnyDocRef, RegisterRecord};
 
 use crate::domain::classify::{CashFact, Class, classify};
 use crate::domain::declaration::IncomeByRows;
+use crate::model::changed_rules::MONEY_GIVEN_BACK;
 use crate::model::overrides;
 use crate::model::policy::FopPolicy;
 use crate::model::status::Timeline;
+use crate::queries::agent_money::is_fee_of_committent;
 use crate::registers::INCOME;
 use crate::registers::fop_income::{IncomeKind, IncomeRecord};
 
@@ -67,6 +72,7 @@ pub(crate) fn fact(
         sign: m.sign,
         // The whole sale an acquirer or an agent credits less its commission.
         amount: r.gross_sale,
+        withheld: r.gross_sale - r.amount,
         nature: r.nature,
         vat: r.vat,
         counterparty: r.counterparty,
@@ -94,12 +100,98 @@ pub fn classified_movements(
         .through(MomentBound::end_of_day(to));
     for m in ctx.movements(&q)? {
         let f = fact(ctx, &mut taxes, &m)?;
-        let policy = FopPolicy::of(ctx, org, m.moment.date)?;
-        let over = overrides::get(ctx, &m.recorder_id)?;
-        let c = classify(&f, kind, &policy, over.as_ref().map(|o| o.kind.as_str()));
+        let c = class_of(ctx, org, kind, &f)?;
         out.push((f, c));
     }
     Ok(out)
+}
+
+/// The class of a movement of money: the accountant's, else by its nature and the policy. A payment
+/// whose account says nothing, made «на підставі» a receipt, gives that money back, so the class of
+/// the receipt decides: a receipt that was income makes it a refund, any other is not of the book.
+/// In the periods that a database of an earlier release has closed or declared it stays as it was
+/// ([`MONEY_GIVEN_BACK`]). A receipt that is the fee paid apart by the committent of an agent is
+/// income.
+pub(crate) fn class_of(ctx: &ReadCtx<'_>, org: &Id, kind: OrgKind, f: &CashFact) -> Result<Class> {
+    let (class, manual) = own_class(ctx, org, kind, f)?;
+    if manual || f.nature != MoneyNature::NeedsDecision {
+        return Ok(class);
+    }
+    if f.sign > 0 {
+        let fee = kind != OrgKind::Legal && is_fee_of_committent(ctx, org, AnyDocRef(f.recorder))?;
+        return Ok(if fee {
+            Class::Income(IncomeKind::Sale)
+        } else {
+            class
+        });
+    }
+    if !rule_start::acts_on(ctx, org, &MONEY_GIVEN_BACK, f.moment.date)? {
+        return Ok(class);
+    }
+    let of_income = returned_receipt(ctx, org, kind, f)?
+        .iter()
+        .any(|(_, receipt)| matches!(receipt, Class::Income(_)));
+    Ok(if of_income { Class::Refund } else { class })
+}
+
+/// The class of the movement by itself and whether the accountant set it.
+fn own_class(ctx: &ReadCtx<'_>, org: &Id, kind: OrgKind, f: &CashFact) -> Result<(Class, bool)> {
+    let policy = FopPolicy::of(ctx, org, f.moment.date)?;
+    let over = overrides::get(ctx, &f.recorder)?;
+    let class = classify(f, kind, &policy, over.as_ref().map(|o| o.kind.as_str()));
+    Ok((class, over.is_some()))
+}
+
+/// The money of the receipt that the payment `f` gives back («на підставі»), with its classes;
+/// empty for a payment made on no receipt.
+pub(crate) fn returned_receipt(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    kind: OrgKind,
+    f: &CashFact,
+) -> Result<Vec<(CashFact, Class)>> {
+    let basis = ctx.document_opt(&f.recorder)?.and_then(|d| d.based_on);
+    let Some(basis) = basis else {
+        return Ok(Vec::new());
+    };
+    let mut out = money_of(ctx, org, kind, AnyDocRef(basis))?;
+    out.retain(|(receipt, _)| receipt.sign > 0);
+    Ok(out)
+}
+
+/// The movements of money of one document with their classes by themselves.
+pub(crate) fn money_of(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    kind: OrgKind,
+    document: AnyDocRef,
+) -> Result<Vec<(CashFact, Class)>> {
+    let mut taxes = HashMap::new();
+    let mut out = Vec::new();
+    for m in ctx.movements(&MovementQuery::new(NatureRecord::CODE, *org).recorder(document.id()))? {
+        let f = fact(ctx, &mut taxes, &m)?;
+        let (class, _) = own_class(ctx, org, kind, &f)?;
+        out.push((f, class));
+    }
+    Ok(out)
+}
+
+/// What the payments made «на підставі» the receipt gave back through the day `to`.
+pub(crate) fn given_back(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    receipt: AnyDocRef,
+    to: Date,
+) -> Result<Amount> {
+    let mut sum = Amount::ZERO;
+    for doc in ctx.documents_based_on(&receipt.id())? {
+        for m in ctx.movements(&MovementQuery::new(NatureRecord::CODE, *org).recorder(doc.id))? {
+            if m.sign < 0 && m.moment.date <= to {
+                sum += NatureRecord::from_reg_row(&m.row)?.amount;
+            }
+        }
+    }
+    Ok(sum)
 }
 
 /// The income of a range from commission agents that came by no money, VAT included: from
@@ -136,7 +228,7 @@ pub fn commission_income(
 
 /// Rows of `fop.income` of a range (income book source).
 pub fn income_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -149,7 +241,7 @@ pub fn income_rows(
 /// document as the recorder, read by the recorder alone (a bounded read, for the warnings of the
 /// form).
 pub fn own_income_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<StoredMovement>> {
     Ok(ctx
@@ -175,11 +267,11 @@ pub fn signed(r: &IncomeRecord) -> Amount {
     }
 }
 
-/// ЗІР 107.01.07 № 42109: the date of the receipt whose income a refund of an advance reduces, when
-/// that receipt is in an earlier tax period than the refund (the calculator `fop.income` matches
-/// the refund with the receipts of the buyer). The income book has the refund on its own date; the
-/// declaration moves it to the period of the receipt, through a clarifying declaration of that
-/// period.
+/// The date of the receipt whose income the record changes, when that receipt is in an earlier tax
+/// period than the record: a refund of an advance (ЗІР 107.01.07 № 42109; the calculator
+/// `fop.income` matches it with the receipts of the buyer) or a correction of the income of a
+/// commission agent. The income book has the record on its own date; the declaration moves it to the
+/// period of the receipt.
 pub fn income_date(m: &StoredMovement) -> Result<Option<Date>> {
     Ok(record(m)?.income_date)
 }
@@ -202,86 +294,166 @@ pub fn year_signed_income(m: &StoredMovement, year: Year) -> Result<Amount> {
     })
 }
 
-/// The refunds dated in a range (by the date of the refund) that reduce the income of an earlier
-/// tax period ([`income_date`]).
-pub fn prior_period_refunds(
+/// The kinds of records that change the income of an earlier receipt.
+const LATER_KINDS: [IncomeKind; 2] = [IncomeKind::Refund, IncomeKind::Correction];
+
+/// The refunds and corrections dated in a range (by their own date) that change the income of an
+/// earlier tax period ([`income_date`]).
+pub fn changes_of_prior_periods(
     ctx: &ReadCtx<'_>,
     org: &Id,
     from: Date,
     to: Date,
 ) -> Result<Vec<StoredMovement>> {
-    keep(
-        ctx.movements(
+    let mut out = Vec::new();
+    for kind in LATER_KINDS {
+        let rows = ctx.movements(
             &MovementQuery::new(INCOME, *org)
-                .filter(DimFilter::new().dim(IncomeRecord::F.kind, &IncomeKind::Refund))
+                .filter(DimFilter::new().dim(IncomeRecord::F.kind, &kind))
                 .after(MomentBound::start_of_day(from))
                 .through(MomentBound::end_of_day(to)),
-        )?,
-        |m| Ok(income_date(m)?.is_some()),
-    )
+        )?;
+        out.extend(keep(rows, |m| Ok(income_date(m)?.is_some()))?);
+    }
+    Ok(out)
+}
+
+/// The last days whose records that change the income of a period are known when it is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Known {
+    refunds: Date,
+    corrections: Date,
+}
+
+impl Known {
+    /// Everything recorded.
+    pub const ALL: Known = Known {
+        refunds: dates::OPEN_END,
+        corrections: dates::OPEN_END,
+    };
+
+    /// The data as they stood at the end of the day: a closing step gives the same result whatever
+    /// is recorded afterwards.
+    pub fn through(day: Date) -> Self {
+        Known {
+            refunds: day,
+            corrections: day,
+        }
+    }
+
+    /// The reporting declaration of a period that ends on `end`. An advance refunded afterwards is
+    /// still its income (ЗІР 107.01.07 № 44167); the money of a committent never was, so what a later
+    /// document showed of it is in the declaration (п. 44.1, 292.4 ПКУ).
+    pub fn reporting(end: Date) -> Self {
+        Known {
+            refunds: end,
+            ..Known::ALL
+        }
+    }
+
+    /// The declaration of a period that ends on `end`, filed on `day`: what was recorded later is in
+    /// the declaration that clarifies it.
+    pub fn filed(end: Date, day: Date) -> Self {
+        Known {
+            refunds: end,
+            corrections: day,
+        }
+    }
+
+    /// The same for an earlier period that ends on `end`.
+    pub fn of_earlier(self, end: Date) -> Self {
+        Known {
+            refunds: self.refunds.min(end),
+            ..self
+        }
+    }
+
+    fn of(self, kind: IncomeKind) -> Date {
+        if kind == IncomeKind::Correction {
+            self.corrections
+        } else {
+            self.refunds
+        }
+    }
 }
 
 /// The income book records that belong to a range of the declaration: the records of the range,
-/// less the refunds that reduce an earlier period, plus the later refunds of the advances received
-/// in the range ([`effective_date`]). With `known_through`, the later refunds are those recorded up
-/// to that day (a closing step sees the data of its period, so a re-run gives the same result);
-/// `None` takes all of them.
+/// less those that change an earlier period, plus the later `known` ones that change the receipts of
+/// the range ([`effective_date`]).
 pub fn attributed_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
-    known_through: Option<Date>,
+    known: Known,
 ) -> Result<Vec<StoredMovement>> {
     let in_range = |d: Date| from <= d && d <= to;
     let mut rows = keep(income_rows(ctx, org, from, to)?, |m| {
         Ok(in_range(effective_date(m)?))
     })?;
-    if known_through.is_some_and(|k| k <= to) {
-        return Ok(rows);
+    for kind in LATER_KINDS {
+        let through = known.of(kind);
+        if through <= to {
+            continue;
+        }
+        let later = ctx.movements_of_period(
+            INCOME,
+            org,
+            dates::next_day(to),
+            through,
+            &DimFilter::new().dim(IncomeRecord::F.kind, &kind),
+        )?;
+        rows.extend(keep(later, |m| Ok(income_date(m)?.is_some_and(in_range)))?);
     }
-    // The refunds recorded after the range up to `known_through`: the movements of that window of
-    // dates.
-    let refunds = ctx.movements_of_period(
+    Ok(rows)
+}
+
+/// The corrections recorded after the day `to` that are `known` and change the income of the days
+/// through it.
+pub fn later_corrections(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    to: Date,
+    known: Known,
+) -> Result<Vec<StoredMovement>> {
+    if known.corrections <= to {
+        return Ok(Vec::new());
+    }
+    let later = ctx.movements_of_period(
         INCOME,
         org,
-        kernel::dates::next_day(to),
-        // saturate: no known end of the income, so refunds are taken through the open end
-        known_through.unwrap_or(kernel::dates::OPEN_END),
-        &DimFilter::new().dim(IncomeRecord::F.kind, &IncomeKind::Refund),
+        dates::next_day(to),
+        known.corrections,
+        &DimFilter::new().dim(IncomeRecord::F.kind, &IncomeKind::Correction),
     )?;
-    rows.extend(keep(
-        refunds,
-        |m| Ok(income_date(m)?.is_some_and(in_range)),
-    )?);
-    Ok(rows)
+    keep(later, |m| Ok(income_date(m)?.is_some_and(|d| d <= to)))
 }
 
 /// The income of a range by the rows 01–07 of the declaration: each income book record goes by the
 /// group of the status on its date.
 pub fn income_by_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     from: Date,
     to: Date,
 ) -> Result<IncomeByRows> {
-    income_by_rows_as_of(ctx, org, timeline, from, to, None)
+    income_by_rows_as_of(ctx, org, timeline, from, to, Known::ALL)
 }
 
-/// [`income_by_rows`] with the refunds of the advances of the range recorded up to `known_through`
-/// ([`attributed_rows`]). A refund that reduces an earlier period goes by the group of the status
-/// on the date of the receipt.
+/// [`income_by_rows`] with the `known` later changes of the receipts of the range
+/// ([`attributed_rows`]). A record that changes an earlier period goes by the group of the status on
+/// the date of the receipt.
 pub fn income_by_rows_as_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     from: Date,
     to: Date,
-    known_through: Option<Date>,
+    known: Known,
 ) -> Result<IncomeByRows> {
     let mut out = IncomeByRows::default();
-    for m in attributed_rows(ctx, org, from, to, known_through)? {
+    for m in attributed_rows(ctx, org, from, to, known)? {
         let r = record(&m)?;
         if r.kind == IncomeKind::Passive {
             out.passive += r.amount;
@@ -309,7 +481,7 @@ pub fn income_by_rows_as_of(
     // The income of the year before the start of accounting (document «Вступні дані єдиного
     // податку»): the limit and the cumulative declaration count from 1 January (п. 291.4, 296.7
     // ПКУ).
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
+    let legal = crate::model::status::org_kind(ctx, org)? == OrgKind::Legal;
     for year in from.year()..=to.year() {
         // The years of the dates in the books are calendar years (`parse_date`).
         let year = Year::new(year).map_err(|e| Error::internal(e.to_string()))?;

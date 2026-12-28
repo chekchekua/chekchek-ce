@@ -2,20 +2,31 @@
 //! without VAT, the lines table, VAT totals, contracts, references to base documents and party
 //! details.
 
+use crate::documents::common;
 use crate::documents::common::TradeHeader;
-use engine::core_catalogs::{
+use crate::documents::model::{ContractCurrencyFields, LineFields, TradeTotals};
+use crate::documents::purchase_receipt::PurchaseReceiptHeader;
+use crate::documents::sales_invoice::SalesInvoiceHeader;
+use module_sdk_ledger::core_catalogs::{
     ContractData, ItemData, UnitData, VAT_NOT_OBJECT, VAT_ZERO_EXPORT, WarehouseData,
 };
-use engine::people::Signatory;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Col, Table};
-use print::{format, lang, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::kinds::CounterpartyBranch;
+use module_sdk_ledger::people::Signatory;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, lang, words};
+use module_sdk_ledger::settlements::main_contract;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::typed::{FieldId, TypedRow};
 
 use crate::documents::codes;
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::kernel::{CurAmount, Currency, FxRate};
 
-use crate::documents::common::{UAH, VatMode};
+use crate::documents::common::{GOODS, SERVICES, UAH, VatMode};
 
 /// One printed line: amounts without VAT.
 #[derive(Debug, Clone)]
@@ -33,6 +44,23 @@ pub(crate) struct PrintLine {
     /// The English names of the item and of its unit (empty: the Ukrainian ones are used).
     pub name_en: String,
     pub unit_en: String,
+}
+
+/// The amount of a header field as a form prints it: a blank one of a draft prints zero, as the
+/// screen form shows it.
+pub(crate) fn printed_amount(doc: &Document, field: FieldId<Amount, impl Sized>) -> Result<Amount> {
+    // saturate: a blank amount prints zero (the doc above)
+    Ok(doc.header.read(field)?.unwrap_or(Amount::ZERO))
+}
+
+/// The text of a header field as a form prints it, without spaces at the ends: a blank one of a
+/// draft prints blank.
+pub(crate) fn printed_text(doc: &Document, field: FieldId<String, impl Sized>) -> Result<String> {
+    let text = doc.header.read(field)?;
+    Ok(text
+        .as_deref()
+        .map(str::trim)
+        .map_or_else(String::new, str::to_string))
 }
 
 /// Name and unit of an item.
@@ -82,9 +110,10 @@ pub(crate) fn item_names_en(ctx: &PrintCtx<'_>, item: Option<Id>) -> Result<(Str
 
 /// A row of a goods / services table (fields of `docs::line_fields`).
 pub(crate) fn read_line(ctx: &PrintCtx<'_>, row: &Row, mode: VatMode) -> Result<PrintLine> {
-    let (name, unit) = item_name_unit(ctx, row.get_id("item")?)?;
+    let item = row.get_id("item")?;
+    let (name, unit) = item_name_unit(ctx, item)?;
     let (name_en, unit_en) = if ctx.language().has_en() {
-        item_names_en(ctx, row.get_id("item")?)?
+        item_names_en(ctx, item)?
     } else {
         (String::new(), String::new())
     };
@@ -106,7 +135,7 @@ pub(crate) fn read_line(ctx: &PrintCtx<'_>, row: &Row, mode: VatMode) -> Result<
         net,
         vat,
         total,
-        rate: row.text_at(crate::documents::model::LineFields::F.vat_rate)?,
+        rate: row.text_at(LineFields::F.vat_rate)?,
         name_en,
         unit_en,
     })
@@ -263,7 +292,7 @@ pub(crate) fn vat_label(lines: &[PrintLine]) -> String {
 }
 
 /// The single rate of the lines with VAT (`"20"`), `0_export` for an export at the zero rate, or
-/// `""` for several rates: the rate of the VAT clause (`engine::vat::vat_clause`).
+/// `""` for several rates: the rate of the VAT clause (`module_sdk_ledger::vat::vat_clause`).
 pub(crate) fn single_rate(lines: &[PrintLine]) -> String {
     let mut rates: Vec<&str> = lines
         .iter()
@@ -281,12 +310,8 @@ pub(crate) fn single_rate(lines: &[PrintLine]) -> String {
     }
 }
 
-/// Totals under the lines table: without VAT, VAT and with VAT, or a single «Усього» line.
-pub(crate) fn totals(lines: &[PrintLine], sums: Sums, with_vat: bool) -> Value {
-    totals_in(PrintLanguage::Uk, lines, sums, with_vat)
-}
-
-/// [`totals`] in the language `l`.
+/// Totals under the lines table in the language `l`: without VAT, VAT and with VAT, or a single
+/// «Усього» line.
 pub(crate) fn totals_in(
     l: PrintLanguage,
     lines: &[PrintLine],
@@ -312,8 +337,114 @@ pub(crate) fn totals_in(
     }
 }
 
+/// The rows «Курс НБУ» and «Усього, грн» under the totals of a document in the currency of its
+/// contract; nothing for a hryvnia document, or for a draft without a rate. The accounting is kept
+/// in hryvnias (Закон № 996-XIV, ст. 5), so the primary document shows the value it is recorded at:
+/// the hryvnias of the document's own posting. A part covered by an advance is recorded at the rate
+/// of the advance (НП(С)БО 21 п. 6), so the total can differ from the rate of the date × the total;
+/// it is then named «за даними обліку». `recorded` is the hryvnias of `sums`: of the whole document
+/// ([`document_hryvnias`]) or of the tables the form prints ([`hryvnias_of_table`]).
+pub(crate) fn add_hryvnias(
+    ctx: &PrintCtx<'_>,
+    l: PrintLanguage,
+    doc: &Document,
+    sums: Sums,
+    recorded: Option<Amount>,
+    totals: &mut Value,
+) -> Result<()> {
+    let Some(rows) = totals.as_array_mut() else {
+        return Ok(());
+    };
+    if sums.currency.is_uah() {
+        return Ok(());
+    }
+    // An adjustment keeps no rate in its header.
+    let rate = match doc.header.read(ContractCurrencyFields::F.currency_rate)? {
+        Some(rate) => Some(rate),
+        None => ctx.read().rate_opt(sums.currency.as_str(), doc.date)?,
+    };
+    let (Some(rate), Some(hryvnias)) = (rate, recorded) else {
+        return Ok(());
+    };
+    let at_rate = FxRate::entered(sums.currency, rate)
+        .map_err(|e| Error::validation(e.to_string()))?
+        .convert(sums.total_cur())?;
+
+    let (date, currency) = (format::date(doc.date), sums.currency);
+    rows.push(json!([
+        lang::t(
+            l,
+            &format!("Курс НБУ на {date}, грн/{currency}"),
+            &format!("NBU rate on {date}, UAH/{currency}"),
+        ),
+        lang::rate(l, rate)
+    ]));
+    let label = if hryvnias == at_rate {
+        lang::t(l, "Усього, грн", "Total, UAH")
+    } else {
+        lang::t(l, "Усього за даними обліку, грн", "Total as recorded, UAH")
+    };
+    rows.push(json!([label, lang::amount(l, hryvnias)]));
+    Ok(())
+}
+
+/// The hryvnias a document in a foreign currency is recorded at.
+pub(crate) fn document_hryvnias(doc: &Document) -> Result<Option<Amount>> {
+    doc.totals.read(TradeTotals::F.total_uah)
+}
+
+/// The part of [`document_hryvnias`] that belongs to the rows of `table`, one of the `tables` of the
+/// document: a form that prints only the services of a sale shows only their hryvnias. The rows
+/// share the hryvnias as the posting shares them (`fx::DocumentValuation::rows`: by their amounts
+/// in the currency, across all the tables in their order), so the form and the entries agree to the
+/// kopeck.
+pub(crate) fn hryvnias_of_table(
+    doc: &Document,
+    tables: &[&str],
+    table: &str,
+    currency: Currency,
+) -> Result<Option<Amount>> {
+    let Some(whole) = document_hryvnias(doc)? else {
+        return Ok(None);
+    };
+    let mut own = Vec::new();
+    let mut weights = Vec::new();
+    for name in tables {
+        for row in doc.rows(name) {
+            own.push(*name == table);
+            weights.push(CurAmount::new(row.get_amount("total")?, currency));
+        }
+    }
+    if weights.iter().all(|w| w.is_zero()) {
+        return Ok(Some(Amount::ZERO));
+    }
+    let shares = Amount::allocate_by(whole, &weights)?;
+    Ok(Some(
+        shares
+            .into_iter()
+            .zip(own)
+            .filter_map(|(share, own)| own.then_some(share))
+            .sum(),
+    ))
+}
+
+/// The totals of a goods or services document: [`totals_in`], and the hryvnias of a document in a
+/// foreign currency ([`add_hryvnias`]).
+pub(crate) fn document_totals(
+    ctx: &PrintCtx<'_>,
+    l: PrintLanguage,
+    doc: &Document,
+    lines: &[PrintLine],
+    sums: Sums,
+    with_vat: bool,
+) -> Result<Value> {
+    let mut totals = totals_in(l, lines, sums, with_vat);
+    add_hryvnias(ctx, l, doc, sums, document_hryvnias(doc)?, &mut totals)?;
+    Ok(totals)
+}
+
 /// The VAT line of a supply that is not an object of VAT: the place of supply of the services is
-/// outside the customs territory of Ukraine (п. 186.3 ПКУ, ст. 196; engine/docs/help/26-diia-city.md
+/// outside the customs territory of Ukraine (п. 186.3 ПКУ, ст. 196; modules/payroll/docs/help/26-diia-city.md
 /// «Друковані форми»).
 pub(crate) const NOT_OBJECT_TEXT: &str = "Без ПДВ (не є об'єктом оподаткування, п. 186.3 ПКУ)";
 
@@ -328,25 +459,64 @@ pub(crate) fn prints_vat(mode: VatMode, lines: &[PrintLine]) -> bool {
     mode != VatMode::None && !all_not_object(lines)
 }
 
-/// The VAT treatment of a printed trade document (`engine::vat::vat_treatment`): the
+/// The VAT treatment of a printed trade document (`module_sdk_ledger::vat::vat_treatment`): the
 /// seller is the supplier of a purchase, otherwise the organization.
 pub(crate) fn vat_treatment_of(
     ctx: &ReadCtx<'_>,
     doc: &Document,
-) -> Result<engine::vat::Treatment> {
-    engine::vat::vat_treatment(
+) -> Result<module_sdk_ledger::vat::Treatment> {
+    module_sdk_ledger::vat::vat_treatment(
         ctx,
         doc,
-        crate::documents::common::vat_side(ctx.app(), &doc.doc_type),
+        common::vat_side(ctx.app(), &doc.doc_type),
         "contract",
     )
 }
 
-/// The phrase for a document printed without VAT, by its cause (`engine::vat::no_vat_text`): «без
-/// ПДВ» for a seller who is not a VAT payer; «без ПДВ (звільнено від оподаткування ПДВ, <basis>)»
-/// under a contract without VAT; «без ПДВ» when the user chose the mode themselves.
+/// The phrase for a document printed without VAT, by its cause
+/// (`module_sdk_ledger::vat::no_vat_text`): «без ПДВ» for a seller who is not a VAT payer; «без ПДВ
+/// (звільнено від оподаткування ПДВ, <basis>)» under a contract without VAT; «без ПДВ» when the
+/// user chose the mode themselves.
 pub(crate) fn no_vat_phrase(ctx: &ReadCtx<'_>, doc: &Document) -> Result<String> {
-    Ok(engine::vat::no_vat_text(&vat_treatment_of(ctx, doc)?).unwrap_or_else(|| "без ПДВ".into()))
+    Ok(
+        module_sdk_ledger::vat::no_vat_text(&vat_treatment_of(ctx, doc)?)
+            .unwrap_or_else(|| "без ПДВ".into()),
+    )
+}
+
+/// Whether the forms of `org` show VAT: a payer on the date of the document (the party of a form
+/// carries the status of that date).
+pub(crate) fn shows_vat(org: &Party) -> bool {
+    org.vat_payer
+}
+
+/// The phrase without VAT of a document of a purchase. The supplier's VAT that an organization who
+/// is not a payer pays is in the cost of the goods (НП(С)БО 9 п. 9): the document holds no VAT, but
+/// the supply is not «без ПДВ» and the waybill of the supplier names the tax, so the form says
+/// nothing about VAT.
+pub(crate) fn purchase_no_vat_phrase(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    org: &Party,
+    supplier: Option<&Party>,
+) -> Result<String> {
+    if !shows_vat(org) && supplier.is_some_and(shows_vat) {
+        return Ok(String::new());
+    }
+    no_vat_phrase(ctx, doc)
+}
+
+/// [`purchase_no_vat_phrase`] in English.
+pub(crate) fn purchase_no_vat_phrase_en(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    org: &Party,
+    supplier: Option<&Party>,
+) -> Result<String> {
+    if !shows_vat(org) && supplier.is_some_and(shows_vat) {
+        return Ok(String::new());
+    }
+    no_vat_phrase_en(ctx, doc)
 }
 
 /// The VAT line of a supply that is not an object of VAT in English.
@@ -355,8 +525,10 @@ pub(crate) const NOT_OBJECT_TEXT_EN: &str =
 
 /// The phrase of a document printed without VAT in English ([`no_vat_phrase`]).
 pub(crate) fn no_vat_phrase_en(ctx: &ReadCtx<'_>, doc: &Document) -> Result<String> {
-    Ok(engine::vat::no_vat_text_en(&vat_treatment_of(ctx, doc)?)
-        .unwrap_or_else(|| "without VAT".into()))
+    Ok(
+        module_sdk_ledger::vat::no_vat_text_en(&vat_treatment_of(ctx, doc)?)
+            .unwrap_or_else(|| "without VAT".into()),
+    )
 }
 
 /// The VAT lines under the amount in words in the language `l` (Ukrainian, English), as
@@ -412,10 +584,10 @@ pub(crate) fn contract_text(ctx: &PrintCtx<'_>, doc: &Document, field: &str) -> 
     };
     let item = ctx.catalog_item(&id)?;
     // «Основний договір» without a number and a date is no document to refer to
-    if !engine::settlements::main_contract::printed(&item)? {
+    if !main_contract::printed(&item)? {
         return Ok(String::new());
     }
-    engine::core_catalogs::contract_caption_of(&item)
+    module_sdk_ledger::core_catalogs::contract_caption_of(&item)
 }
 
 /// The contract of the field `field` in English: «Contract No. FD-2026/01 dated
@@ -425,7 +597,7 @@ pub(crate) fn contract_text_en(ctx: &PrintCtx<'_>, doc: &Document, field: &str) 
         return Ok(String::new());
     };
     let item = ctx.catalog_item(&id)?;
-    if !engine::settlements::main_contract::printed(&item)? {
+    if !main_contract::printed(&item)? {
         return Ok(String::new());
     }
     contract_item_en(&item)
@@ -486,18 +658,16 @@ pub(crate) fn contract_text_in(
 
 /// The default language of a document's forms for its counterparty: «Мова документів» of the
 /// contract in `contract_field`, else of the counterparty, else bilingual for a nonresident
-/// (`engine::print_party::document_language`).
+/// (`module_sdk_ledger::print_party::document_language`).
 pub(crate) fn document_language(
     ctx: &PrintCtx<'_>,
     doc: &Document,
     contract_field: &str,
 ) -> Result<PrintLanguage> {
-    engine::print_party::document_language(
+    module_sdk_ledger::print_party::document_language(
         ctx,
         doc.header.read(TradeHeader::F.counterparty)?,
-        doc.header
-            .get_id(contract_field)?
-            .map(engine::typed::Ref::new),
+        doc.header.get_id(contract_field)?.map(Ref::new),
     )
 }
 
@@ -510,13 +680,27 @@ pub(crate) fn contract_currency(
     let Some(id) = doc.header.get_id(field)? else {
         return Ok(Currency::UAH);
     };
-    engine::fx::contract_currency_of(ctx, &id)
+    module_sdk_ledger::fx::contract_currency_of(ctx, &id)
 }
 
 /// Details of the catalog item in the header field `field`, if set.
 pub(crate) fn party_of(ctx: &PrintCtx<'_>, doc: &Document, field: &str) -> Result<Option<Party>> {
-    match doc.header.get_id(field)? {
-        Some(id) => Ok(Some(ctx.party(&id, doc.date)?)),
+    let Some(id) = doc.header.get_id(field)? else {
+        return Ok(None);
+    };
+    let branch = branch_of(ctx, doc)?;
+    Ok(Some(ctx.party_with_branch(&id, branch, doc.date)?))
+}
+
+/// The branch of the buyer in the document, else in the sale it is entered «на підставі» (a return,
+/// a change of the price).
+fn branch_of(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Option<Ref<CounterpartyBranch>>> {
+    let field = SalesInvoiceHeader::F.buyer_branch;
+    if let Some(own) = doc.header.read(field)? {
+        return Ok(Some(own));
+    }
+    match doc.based_on {
+        Some(base) => ctx.document(&base)?.header.read(field),
         None => Ok(None),
     }
 }
@@ -528,7 +712,7 @@ pub(crate) fn due_date(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
         return Ok(format::date(d));
     }
     let read: &ReadCtx<'_> = ctx;
-    Ok(crate::documents::common::contract_due_date(read, doc)?
+    Ok(common::contract_due_date(read, doc)?
         .map(|(d, _)| format::date(d))
         // saturate: no date: the text names none
         .unwrap_or_default())
@@ -544,7 +728,10 @@ pub(crate) fn warehouse_of(
         Some(w) => {
             let item = ctx.catalog_item(&w.id())?;
             let mvo = item.data_draft::<WarehouseData>().strict()?.responsible;
-            Ok((item.name, engine::people::signatory_of(ctx, mvo, doc.date)?))
+            Ok((
+                item.name,
+                module_sdk_ledger::people::signatory_of(ctx, mvo, doc.date)?,
+            ))
         }
         None => Ok((String::new(), None)),
     }
@@ -556,11 +743,37 @@ pub(crate) fn storekeeper_signature(role: &str, responsible: Option<&Signatory>)
     data::signatory_signature(role, responsible)
 }
 
+/// [`storekeeper_signature`] in the language `l`: the name in Latin letters by the official
+/// transliteration (постанова КМУ № 55); a position without a known translation stays as typed.
+pub(crate) fn storekeeper_signature_in(
+    l: PrintLanguage,
+    role: (&str, &str),
+    responsible: Option<&Signatory>,
+) -> Value {
+    let role = lang::t(l, role.0, role.1);
+    let Some(person) = responsible else {
+        return storekeeper_signature(&role, None);
+    };
+    let name = person.signature();
+    let latin = SignatoryName::of(&lang::number_en(name.as_str()));
+    let position_en = match person.position.to_lowercase().as_str() {
+        "комірник" => "Storekeeper",
+        "завідувач складу" => "Warehouse manager",
+        _ => "",
+    };
+    data::signature(
+        &role,
+        &lang::lines(l, &person.position, position_en),
+        &lang::signatory(l, &name, &latin),
+    )
+}
+
 /// Printed name of a document type in references («Підстава: Видаткова накладна № …»): the
 /// title of its main print form for trade documents, the type label otherwise.
 pub(crate) fn printed_type_name(ctx: &PrintCtx<'_>, doc_type: &str) -> String {
     match doc_type {
         codes::CUSTOMER_INVOICE => "Рахунок на оплату".to_string(),
+        codes::SUPPLIER_INVOICE => "Рахунок постачальника".to_string(),
         codes::SALES_INVOICE => "Видаткова накладна".to_string(),
         codes::PURCHASE_RECEIPT => "Прибуткова накладна".to_string(),
         codes::CUSTOMER_RETURN | codes::SUPPLIER_RETURN => "Накладна на повернення".to_string(),
@@ -574,13 +787,25 @@ pub(crate) fn printed_type_name(ctx: &PrintCtx<'_>, doc_type: &str) -> String {
     }
 }
 
+/// Whether the sale `doc` has services and no goods, so that its main form is the act of services.
+pub(crate) fn services_only(doc: &Document) -> bool {
+    doc.rows(GOODS).is_empty() && !doc.rows(SERVICES).is_empty()
+}
+
 /// `Видаткова накладна № РН-000001 від 10.03.2026` for a referenced document; a purchase
 /// receipt also gets the number and date of the supplier's own document.
 pub(crate) fn document_reference(ctx: &PrintCtx<'_>, id: &Id) -> Result<String> {
     let Some(doc) = ctx.document_opt(id)? else {
         return Ok(String::new());
     };
-    let mut text = data::document_caption(&printed_type_name(ctx, &doc.doc_type), &doc);
+    // a sale of services only is printed as an act (`ServicesAct::preferred_for`): the reference
+    // names the document the parties signed (ст. 9 ч. 2 Закону № 996-XIV)
+    let name = if doc.doc_type == codes::SALES_INVOICE && services_only(&doc) {
+        "Акт надання послуг".to_string()
+    } else {
+        printed_type_name(ctx, &doc.doc_type)
+    };
+    let mut text = data::document_caption(&name, &doc);
     if doc.doc_type == codes::PURCHASE_RECEIPT {
         let incoming = incoming_document(&doc)?;
         if !incoming.is_empty() {
@@ -590,9 +815,35 @@ pub(crate) fn document_reference(ctx: &PrintCtx<'_>, id: &Id) -> Result<String> 
     Ok(text)
 }
 
+/// [`document_reference`] in the language `l`: the Ukrainian name of the document, its English one
+/// («Delivery Note No. RN-000001 dated 10.03.2026») or both. A document whose form has no English
+/// name keeps the Ukrainian text.
+pub(crate) fn document_reference_in(
+    l: PrintLanguage,
+    ctx: &PrintCtx<'_>,
+    id: &Id,
+) -> Result<String> {
+    let uk = document_reference(ctx, id)?;
+    if !l.has_en() {
+        return Ok(uk);
+    }
+    let Some(doc) = ctx.document_opt(id)? else {
+        return Ok(uk);
+    };
+    let name_en = match doc.doc_type.as_str() {
+        codes::CUSTOMER_INVOICE => "Invoice",
+        codes::SALES_INVOICE if services_only(&doc) => "Certificate of Completion",
+        codes::SALES_INVOICE => "Delivery Note",
+        codes::PURCHASE_RECEIPT => "Goods Receipt",
+        codes::CUSTOMER_RETURN | codes::SUPPLIER_RETURN => "Return Note",
+        _ => return Ok(uk),
+    };
+    Ok(lang::lines(l, &uk, &lang::caption_en(name_en, &doc)))
+}
+
 /// The supplier's own document of a purchase receipt: `№ 145 від 05.03.2026`.
 pub(crate) fn incoming_document(doc: &Document) -> Result<String> {
-    let h = crate::documents::purchase_receipt::PurchaseReceiptHeader::F;
+    let h = PurchaseReceiptHeader::F;
     // saturate: a receipt without the supplier's number prints none
     let number = doc.header.read(h.supplier_number)?.unwrap_or_default();
     let date = doc.header.read(h.supplier_date)?;
@@ -610,59 +861,18 @@ pub(crate) fn incoming_document(doc: &Document) -> Result<String> {
 }
 
 /// The signature of the organization's head for the role `role`: «Директор», or «Фізична особа —
-/// підприємець» for an individual entrepreneur (`print::data::head_signature`; a ФОП has no
-/// position of a director, ЦКУ ст. 50, 51) (unverified).
+/// підприємець» for an individual entrepreneur (`module_sdk_ledger::print::data::head_signature`; a
+/// ФОП has no position of a director, ЦКУ ст. 50, 51) (unverified).
 pub(crate) fn director_signature(role: &str, org: &Party) -> Value {
     data::head_signature(role, org)
-}
-
-/// The signature of the organization's chief accountant for the role `role`; `None` for an
-/// individual entrepreneur with no accountant on the organization card: a ФОП keeps the records
-/// personally and has no chief accountant (Закон № 996-XIV, ст. 8 — організація бухгалтерського
-/// обліку власником; ст. 9 ч. 2 — підписують особи, відповідальні за операцію) (unverified). A
-/// legal entity always gets the line (left blank to fill in by hand when unknown).
-pub(crate) fn accountant_signature(role: &str, org: &Party) -> Option<Value> {
-    if data::is_entrepreneur(org) && org.accountant.trim().is_empty() {
-        return None;
-    }
-    Some(data::signature(
-        role,
-        "Головний бухгалтер",
-        &org.accountant_name,
-    ))
 }
 
 /// The four signatures of a two-sided act (two columns: our side on the left, the
 /// counterparty on the right): the heads, then the chief accountants. The counterparty signs by
 /// hand (its lines stay blank). A side without a chief accountant (an individual entrepreneur,
-/// [`accountant_signature`]) gets blank lines instead of «Головний бухгалтер»; the row of the
+/// [`lang::accountant_signature`]) gets blank lines instead of «Головний бухгалтер»; the row of the
 /// accountants is left out when neither side has one.
-pub(crate) fn act_signatures(our_role: &str, org: &Party, their_role: &str, cp: &Party) -> Value {
-    let ours = director_signature(our_role, org);
-    let theirs = data::signature(their_role, "", &engine::kernel::SignatoryName::BLANK);
-    let our_accountant = accountant_signature("", org);
-    let their_accountant = if data::is_entrepreneur(cp) {
-        None
-    } else {
-        Some(data::signature(
-            "",
-            "Головний бухгалтер",
-            &engine::kernel::SignatoryName::BLANK,
-        ))
-    };
-    if our_accountant.is_none() && their_accountant.is_none() {
-        return json!([ours, theirs]);
-    }
-    let blank = || data::signature("", "", &engine::kernel::SignatoryName::BLANK);
-    json!([
-        ours,
-        theirs,
-        our_accountant.unwrap_or_else(blank),
-        their_accountant.unwrap_or_else(blank),
-    ])
-}
-
-/// [`act_signatures`] in the language `l`; the roles are (Ukrainian, English).
+/// The roles are (Ukrainian, English).
 pub(crate) fn act_signatures_in(
     l: PrintLanguage,
     our_role: (&str, &str),
@@ -679,13 +889,13 @@ pub(crate) fn act_signatures_in(
         Some(data::signature(
             "",
             &lang::lines(l, "Головний бухгалтер", "Chief Accountant"),
-            &engine::kernel::SignatoryName::BLANK,
+            &SignatoryName::BLANK,
         ))
     };
     if our_accountant.is_none() && their_accountant.is_none() {
         return json!([ours, theirs]);
     }
-    let blank = || data::signature("", "", &engine::kernel::SignatoryName::BLANK);
+    let blank = || data::signature("", "", &SignatoryName::BLANK);
     json!([
         ours,
         theirs,
@@ -730,18 +940,24 @@ pub(crate) fn under_contract(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Party, accountant_signature, act_signatures, director_signature, under_contract};
-    use serde_json::json;
+    use super::{
+        Party, PrintLanguage, act_signatures_in, data, director_signature, under_contract,
+    };
+    use serde_json::{Value, json};
+
+    fn act_signatures(our_role: &str, org: &Party, their_role: &str, cp: &Party) -> Value {
+        act_signatures_in(PrintLanguage::Uk, (our_role, ""), org, (their_role, ""), cp)
+    }
 
     /// An organization: a ФОП (`signatory` «ФОП …», as `PrintCtx::organization_in` fills it)
     /// or a legal entity, with or without a chief accountant in the card.
     fn org(fop: bool, accountant: &str) -> Party {
         Party {
-            kind: engine::print::PartyKind::Organization,
+            kind: module_sdk_ledger::print::PartyKind::Organization,
             person: Some(if fop {
-                engine::print::PartyPerson::Entrepreneur
+                module_sdk_ledger::print::PartyPerson::Entrepreneur
             } else {
-                engine::print::PartyPerson::Legal
+                module_sdk_ledger::print::PartyPerson::Legal
             }),
             name: if fop {
                 "ФОП Тестова Олена Іванівна"
@@ -752,8 +968,8 @@ mod tests {
             director: "Тестова Олена Іванівна".into(),
             accountant: accountant.into(),
             // as `PrintCtx::organization_in` fills them
-            director_name: engine::kernel::SignatoryName::of("Тестова Олена Іванівна"),
-            accountant_name: engine::kernel::SignatoryName::of(accountant),
+            director_name: module_sdk_ledger::kernel::SignatoryName::of("Тестова Олена Іванівна"),
+            accountant_name: module_sdk_ledger::kernel::SignatoryName::of(accountant),
             signatory: if fop {
                 "ФОП Олена ТЕСТОВА"
             } else {
@@ -769,9 +985,9 @@ mod tests {
             kind: kind.into(),
             // Who the party is, as `PrintCtx::party` identifies it.
             person: Some(if kind == "FOP" {
-                engine::print::PartyPerson::Entrepreneur
+                module_sdk_ledger::print::PartyPerson::Entrepreneur
             } else {
-                engine::print::PartyPerson::Legal
+                module_sdk_ledger::print::PartyPerson::Legal
             }),
             ..Default::default()
         }
@@ -787,11 +1003,14 @@ mod tests {
             json!({"role": "Від постачальника*", "position": "Фізична особа — підприємець",
                    "name": "Олена ТЕСТОВА"})
         );
-        assert_eq!(accountant_signature("Головний бухгалтер", &fop), None);
+        assert_eq!(
+            data::accountant_signature("Головний бухгалтер", &fop),
+            json!(null)
+        );
         // A ФОП with an accountant in the card keeps the line.
         assert_eq!(
-            accountant_signature("", &org(true, "Шевченко Марія Петрівна")),
-            Some(json!({"role": "", "position": "Головний бухгалтер", "name": "Марія ШЕВЧЕНКО"}))
+            data::accountant_signature("", &org(true, "Шевченко Марія Петрівна")),
+            json!({"role": "", "position": "Головний бухгалтер", "name": "Марія ШЕВЧЕНКО"})
         );
         // A legal entity: «Директор»; the accountant line is printed even when unknown (blank).
         let legal = org(false, "");
@@ -800,8 +1019,8 @@ mod tests {
             "Директор"
         );
         assert_eq!(
-            accountant_signature("", &legal),
-            Some(json!({"role": "", "position": "Головний бухгалтер", "name": ""}))
+            data::accountant_signature("", &legal),
+            json!({"role": "", "position": "Головний бухгалтер", "name": ""})
         );
     }
 

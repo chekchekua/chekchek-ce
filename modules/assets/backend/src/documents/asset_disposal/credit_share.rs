@@ -24,13 +24,14 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use kernel::{Exact, Percent, Rounding, Share};
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding, Share};
+use module_sdk_ledger::prelude::*;
 
 use super::compensating::{bought_before_registration, posted_naming, receipts_of};
 use crate::documents::asset_improvement::{IMPROVEMENT, ImprovementTables};
 use crate::documents::asset_receipt::ReceiptTables;
 use crate::model::AssetCard;
+use crate::queries::pending::Pending;
 use crate::queries::state;
 
 /// One month with improvements of the asset: its carrying amount at the end of the month (with the
@@ -142,11 +143,15 @@ pub fn improved_share(
         m.0 += improved;
         m.1 += with_credit.min_of(improved);
     }
+    let pending = Pending::before(ctx, org, card, Period::of(date))?;
     let mut steps = Vec::with_capacity(months.len());
     for (period, (improved, credited)) in months {
         let end = MomentBound::end_of_day(period.last_day());
         steps.push(ImprovedMonth {
-            residual_after: state::balances(ctx, org, card, end)?.carrying_amount(),
+            // With the depreciation of the month that its closing has not accrued yet.
+            residual_after: pending
+                .added_to(state::balances(ctx, org, card, end)?, period.next())
+                .carrying_amount(),
             improved,
             credited,
         });

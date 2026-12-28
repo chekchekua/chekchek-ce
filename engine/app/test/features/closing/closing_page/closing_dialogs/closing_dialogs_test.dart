@@ -379,7 +379,8 @@ void main() {
     );
     final fop = _screen(tester).closeYearDialog;
     expect(fop, hidesTextContaining('податок на прибуток'));
-    expect(fop, showsTextContaining('Рахунок 79 буде закрито на 441'));
+    expect(fop, hidesTextContaining('441'));
+    expect(fop, showsTextContaining('річні кроки закриття'));
   });
 
   testWidgets('the result of a preview: its error and «Закрити місяць»', (
@@ -450,6 +451,7 @@ void main() {
             {
               'dr': '84',
               r'dr$': 'Інші операційні витрати',
+              r'drSub$': ['Курсові різниці', 'Цех № 1'],
               'cr': '632',
               r'cr$': 'Розрахунки з іноземними постачальниками',
               'amount': '800.00',
@@ -516,7 +518,20 @@ void main() {
       showsTextContaining('У місяці немає даних для цього кроку'),
     );
     final entries = dialog.entries('fx_revaluation');
-    expect(entries.columns, ['Дт', 'Кт', 'Сума', 'Зміст']);
+    expect(entries.columns, [
+      'Дт',
+      'Аналітика Дт',
+      'Кт',
+      'Аналітика Кт',
+      'Сума',
+      'Зміст',
+    ]);
+    // Which article and product an entry of the closing is about.
+    expect(
+      entries.cell(0, 'Аналітика Дт'),
+      showsText('Курсові різниці; Цех № 1'),
+    );
+    expect(entries.cell(2, 'Аналітика Дт'), showsText(''));
     expect(entries.rowCount, 3);
     expect(entries.cell(0, 'Дт'), showsText('84 Інші операційні витрати'));
     expect(entries.cell(0, 'Сума'), showsText('800,00'));
@@ -622,7 +637,21 @@ void main() {
             'Розрахунок ЄСВ за Жовтень 2026 (J0500111.xml)',
             deadline: '2026-11-19',
           ),
-          FiledReport('Розрахунок коригування за Серпень 2026 (J1201216.xml)'),
+          FiledReport(
+            'Розрахунок коригування за Серпень 2026 (J1201216.xml)',
+            form: 'J1201216',
+          ),
+          FiledReport(
+            'Податкова накладна за Серпень 2026 (J1201016.xml)',
+            form: 'J1201016',
+            rejected: true,
+          ),
+          FiledReport(
+            'Податковий розрахунок за III квартал 2026 (F0500111.xml)',
+            form: 'F0500111',
+            deadline: '2026-11-19',
+            rejected: true,
+          ),
         ],
         today: '2026-11-12',
       ),
@@ -650,5 +679,75 @@ void main() {
         '(J1201216.xml). Це не звітність за період',
       ),
     );
+    expect(
+      notice,
+      showsTextContaining(
+        'Не прийнято ДПС: Податковий розрахунок за III квартал 2026 '
+        '(F0500111.xml). Такий звіт вважається неподаним: сформуйте його '
+        'знову як «Звітний».',
+      ),
+    );
+    // what was not accepted has nothing to correct
+    expect(notice, hidesTextContaining('J1201016'));
+  });
+
+  testWidgets('the reminder advises an adjustment for a tax invoice only: '
+      'a clarifying calculation is filed again, a notice of hiring is left '
+      'out', (tester) async {
+    await openDialog<bool>(
+      tester,
+      (c) => showReopenDialog(
+        c,
+        target: Period(2026, 8),
+        months: [Period(2026, 8)],
+        filed: const [
+          FiledReport(
+            'Повідомлення про прийняття за Серпень 2026 (J3001005.xml)',
+            form: 'J3001005',
+          ),
+          FiledReport(
+            'Уточнюючий розрахунок за Серпень 2026 (F0217026.xml)',
+            form: 'F0217026',
+          ),
+          FiledReport(
+            'Податкова накладна за Серпень 2026 (F1201016.xml)',
+            form: 'F1201016',
+          ),
+        ],
+        today: '2026-11-12',
+      ),
+    );
+    final notice = _screen(tester).reopenFiledNotice;
+    expect(notice, hidesTextContaining('Повідомлення про прийняття'));
+    expect(
+      notice,
+      showsTextContaining(
+        'Вивантажено уточнення: Уточнюючий розрахунок за Серпень 2026 '
+        '(F0217026.xml). Якщо зміни торкнуться показників, подайте новий '
+        'уточнюючий розрахунок (п. 50.1 ПКУ).',
+      ),
+    );
+    expect(
+      notice,
+      showsTextContaining(
+        'Вивантажено документи: Податкова накладна за Серпень 2026 '
+        '(F1201016.xml). Це не звітність за період',
+      ),
+    );
+
+    await _screen(tester).reopenDialog.dismiss();
+    await openDialog<bool>(
+      tester,
+      (c) => showReopenDialog(
+        c,
+        target: Period(2026, 8),
+        months: [Period(2026, 8)],
+        filed: const [
+          FiledReport('Повідомлення про прийняття', form: 'J3001005'),
+        ],
+        today: '2026-11-12',
+      ),
+    );
+    expect(_screen(tester).reopenFiledNotice, isNotShown);
   });
 }

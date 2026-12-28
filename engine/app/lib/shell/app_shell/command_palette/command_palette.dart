@@ -2,21 +2,22 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/menu.dart';
 import '../../../core/format/search_text.dart';
 import '../../../core/json.dart';
 import '../../../core/models/models.dart';
 import '../../../core/models/sections.dart';
 import '../../../core/modules/active_modules.dart';
 import '../../../core/providers.dart';
-import '../../../core/ui_prefs.dart';
 import '../../../core/ui/app_dialog/app_dialog.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../features/help/help_search.dart';
 import '../../../features/help/help_source.dart';
+import '../../../features/regforms/regforms_api.dart';
+import '../../../features/reports/report_slots.dart';
 import '../../../features/sections/section_slots.dart';
-import '../../../features/sections/sections_provider.dart';
 import '../../client_screens.dart';
-import '../../routes.dart';
+import '../../../core/routes.dart';
 import '../../target_opener.dart';
 
 /// Entry of the Ctrl+K command palette. Commands navigate to [location].
@@ -29,6 +30,7 @@ class PaletteCommand {
     this.keywords = '',
     this.aliases = const [],
     this.ref,
+    this.hidden,
   });
 
   final String label;
@@ -46,6 +48,12 @@ class PaletteCommand {
   /// `<kind>:<ref>`, for example `DOCUMENT_TYPE:doc:hr.bonus`): a server hit
   /// raises the command's rank ([searchPaletteMatches]); `null` if none.
   final String? ref;
+
+  /// Why the menu of the organization does not have what the command opens, and
+  /// what to switch on ([MenuAccess.whyHidden]); `null` if it has it. Such a
+  /// command is offered only to a query, after the others that match as well
+  /// ([searchPaletteMatches]).
+  final String? hidden;
 
   String get _haystack => searchFold('$label $category $keywords');
 
@@ -136,19 +144,16 @@ final paletteSynonymsProvider = FutureProvider<Map<String, String>>((
 /// may not view is not offered, nor is «Створити» for a type the user may not
 /// create (per the server menu, [menuAccessProvider]; «немає в меню, у пошуку
 /// Ctrl+K»). Until the menu is known, the schema is offered.
+///
+/// What does not apply to the organization (a tax invoice for a non-payer,
+/// payroll catalogs without employees) is not in the menu, but the search finds
+/// it and says why ([PaletteCommand.hidden]).
 final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
   final access = ref.watch(menuAccessProvider).value;
-  // As in the menu, what does not apply to the organization (a tax invoice for
-  // a non-payer, payroll catalogs without employees) is not offered; with
-  // «Показати всі розділи», everything the user may view is
-  final showAll = ref.watch(
-    interfacePrefsProvider.select((p) => p.showAllSections),
-  );
-  bool offered(MenuItemKind kind, String code) {
-    if (access == null) return true;
-    final object = (kind: kind, code: code);
-    return access.shows(object) && (showAll || access.applies(object));
-  }
+  bool offered(MenuItemKind kind, String code) =>
+      access?.shows((kind: kind, code: code)) ?? true;
+  String? why(MenuItemKind kind, String code) =>
+      access?.whyHidden((kind: kind, code: code));
 
   final docs = [
     for (final d
@@ -165,11 +170,38 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
         in ref.watch(reportsMetaProvider).value ?? const <ReportMeta>[])
       if (offered(MenuItemKind.report, r.code)) r,
   ];
+  final filed = ref.watch(filedReportsProvider).value ?? const [];
+  // The sections of the menu, then those the organization does not use.
+  final shown = ref.watch(visibleSectionsProvider);
+  final sections = [
+    ...shown,
+    for (final s in access?.sections ?? const <SectionInfo>[])
+      if (!shown.any((v) => v.code == s.code)) s,
+  ];
+  // Of a section of the menu, its items the organization does not use are only
+  // in the menu of everything.
+  List<SectionItem> itemsOf(SectionInfo s) => [
+    ...(access?.section(s.code) ?? s).items,
+  ];
+  final named = [
+    for (final r in reports) r.label,
+    for (final s in shown)
+      for (final i in s.items)
+        if ((i.kind == MenuItemKind.processor ||
+                i.kind == MenuItemKind.report) &&
+            i.visible)
+          i.label,
+  ];
+  final modules = ref.watch(activeModulesProvider);
+  // What the modules know of reports that `meta.reports` does not: the saved
+  // variants and the templates of the builder.
+  final own = [
+    for (final e in reportExtensionsOf(modules).searchable) ...ref.watch(e),
+  ];
   final help = ref.watch(helpIndexProvider).value ?? const [];
   final screens = ref.watch(clientScreensProvider);
-  final modules = ref.watch(activeModulesProvider);
   return [
-    for (final s in ref.watch(visibleSectionsProvider))
+    for (final s in sections)
       PaletteCommand(
         label: 'Розділ: ${s.label}',
         category: 'Розділ',
@@ -177,10 +209,11 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
             ? AppRoutes.dashboard
             : AppRoutes.section(s.code),
         icon: sectionIcon(s).$1,
+        hidden: s.visible ? null : s.hiddenReason ?? notUsedByOrganization,
       ),
-    for (final s in ref.watch(visibleSectionsProvider))
-      for (final i in s.items)
-        if (i.kind == MenuItemKind.processor && i.visible)
+    for (final s in sections)
+      for (final i in itemsOf(s))
+        if (i.kind == MenuItemKind.processor)
           // Exchange rates and «Опис API» have their own commands below.
           if (processorLocation(
                 s.code,
@@ -197,6 +230,7 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
               location: location,
               icon: Icons.play_circle_outline,
               keywords: '${i.code} ${i.hint ?? ''}',
+              hidden: why(MenuItemKind.processor, i.code),
             ),
     // «Опис API» reads only the description of the build: it is offered
     // to everyone, not only where «Адміністрування» is shown.
@@ -241,7 +275,9 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
       keywords: 'курс курси валюта валюти НБУ долар євро USD EUR',
     ),
     for (final d in docs) ...[
-      if (d.editable && (access?.createsDocument(d.code) ?? true))
+      if (d.editable &&
+          (access?.createsDocument(d.code) ?? true) &&
+          why(MenuItemKind.document, d.code) == null)
         PaletteCommand(
           label: 'Створити: ${d.label}',
           category: 'Документ',
@@ -261,6 +297,7 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
         keywords: '${d.code} ${_prefixOf(d)}',
         aliases: [?_aliasOf(d), d.label],
         ref: '${SearchItemKind.documentType.wire}:${d.code}',
+        hidden: why(MenuItemKind.document, d.code),
       ),
     ],
     for (final c in catalogs) ...[
@@ -272,6 +309,7 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
         keywords: c.code,
         aliases: [c.label],
         ref: '${SearchItemKind.catalogType.wire}:${c.code}',
+        hidden: why(MenuItemKind.catalog, c.code),
       ),
       // A command that a module adds to the card («Створити бак» of the vehicle
       // card): it opens the catalog list, from which the card with the command
@@ -284,6 +322,7 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
             location: AppRoutes.catalog(c.code),
             icon: Icons.bolt_outlined,
             keywords: '${c.label} ${a.hint ?? ''}',
+            hidden: why(MenuItemKind.catalog, c.code),
           ),
     ],
     for (final r in reports)
@@ -294,7 +333,22 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
         icon: Icons.table_chart_outlined,
         keywords: r.code,
         ref: '${SearchItemKind.report.wire}:${r.code}',
+        hidden: why(MenuItemKind.report, r.code),
       ),
+    ..._namedReports(sections, itemsOf, reports, own),
+    // The declarations and reports that the organization files, by their names
+    // and form codes: each opens its tab of «Регламентована звітність». One with
+    // its own report or processor («Декларація з ПДВ (J0200126)») is already here.
+    for (final r in filed)
+      if (!r.isNamedIn(named))
+        PaletteCommand(
+          label: 'Звітність: ${r.title}',
+          category: 'Регламентована звітність',
+          location: r.location,
+          icon: Icons.description_outlined,
+          keywords: '${r.codes.join(' ')} форма ДПС декларація',
+          aliases: r.codes,
+        ),
     for (final p in help) ...[
       PaletteCommand(
         label: 'Довідка: ${p.title}',
@@ -314,6 +368,46 @@ final paletteCommandsProvider = Provider<List<PaletteCommand>>((ref) {
     ],
   ];
 });
+
+/// The reports that have a name of their own besides `meta.reports`: an item of
+/// the menu with preset parameters («Розрахунки з покупцями» is the settlements
+/// report of one side) and what the modules know ([own]: the saved variants and
+/// the templates of the builder). One screen is offered once.
+List<PaletteCommand> _namedReports(
+  List<SectionInfo> sections,
+  List<SectionItem> Function(SectionInfo) itemsOf,
+  List<ReportMeta> reports,
+  List<ReportEntry> own,
+) {
+  final names = {for (final r in reports) r.code: r.label};
+  final seen = <String>{};
+  return [
+    for (final s in sections)
+      for (final i in itemsOf(s))
+        if (i.kind == MenuItemKind.report && i.label != names[i.code])
+          if (AppRoutes.report(i.code, params: i.params) case final location
+              when seen.add(location))
+            PaletteCommand(
+              label: 'Звіт: ${i.label}',
+              category: s.label,
+              location: location,
+              icon: Icons.table_chart_outlined,
+              keywords: i.code,
+              hidden: s.visible && i.visible
+                  ? null
+                  : i.hint ?? s.hiddenReason ?? notUsedByOrganization,
+            ),
+    for (final e in own)
+      if (seen.add(e.location))
+        PaletteCommand(
+          label: 'Звіт: ${e.label}',
+          category: e.group,
+          location: e.location,
+          icon: e.icon,
+          keywords: e.hint ?? '',
+        ),
+  ];
+}
 
 /// The `api.search` kinds that the palette asks the server about: the settings
 /// (accounting policy options, program settings, norms), which the client has
@@ -433,8 +527,9 @@ final paletteServerSearchProvider = FutureProvider.autoDispose
 /// first: the name typed exactly, then the names that start with it, that match
 /// by its words, by the starts of their words, by the letters; then what is
 /// found by its kind, keywords or a synonym. A loose match never pushes an
-/// exact one down; equal matches keep the order of the list (sections,
-/// processors, documents, catalogs, reports, help).
+/// exact one down; of the matches of one rank, those the organization uses come
+/// before the hidden ones, and equal matches keep the order of the list
+/// (sections, processors, documents, catalogs, reports, help).
 List<PaletteCommand> searchPalette(
   List<PaletteCommand> all,
   String query, [
@@ -477,6 +572,10 @@ List<(PaletteCommand, SearchMatch)> searchPaletteMatches(
       if (lifted(c, c.match(query, synonyms)) case final m?) (i, m, c),
   ];
   found.sort((a, b) {
+    final byRank = a.$2.rank.index.compareTo(b.$2.rank.index);
+    if (byRank != 0) return byRank;
+    final aHidden = a.$3.hidden != null;
+    if (aHidden != (b.$3.hidden != null)) return aHidden ? 1 : -1;
     final byMatch = a.$2.compareTo(b.$2);
     return byMatch != 0 ? byMatch : a.$1.compareTo(b.$1);
   });
@@ -544,12 +643,14 @@ class _CommandPaletteDialogState extends ConsumerState<CommandPaletteDialog> {
   }
 
   /// The commands for the query, best first, with the matched parts of each
-  /// label; for an empty query, every command without ranges.
+  /// label; for an empty query, every command the organization uses, without
+  /// ranges.
   List<(PaletteCommand, SearchMatch)> _filtered(List<PaletteCommand> all) {
     final q = _query.text.trim();
     if (q.isEmpty) {
       return [
-        for (final c in all) (c, const SearchMatch(SearchRank.words, [])),
+        for (final c in all)
+          if (c.hidden == null) (c, const SearchMatch(SearchRank.words, [])),
       ];
     }
     final synonyms = ref.watch(paletteSynonymsProvider).value ?? const {};
@@ -657,7 +758,9 @@ class _CommandPaletteDialogState extends ConsumerState<CommandPaletteDialog> {
                                   ),
                                 ),
                                 Text(
-                                  c.category,
+                                  c.hidden == null
+                                      ? c.category
+                                      : 'не для вашої організації',
                                   style: Theme.of(context).textTheme.bodySmall,
                                 ),
                               ],
@@ -668,6 +771,23 @@ class _CommandPaletteDialogState extends ConsumerState<CommandPaletteDialog> {
                     },
                   ),
           ),
+          // Why the menu does not have the selected command, and what to switch
+          // on to get it there.
+          if (selected >= 0)
+            if (items[selected].$1.hidden case final why?) ...[
+              const Divider(),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: DsSpace.xl,
+                  vertical: DsSpace.md,
+                ),
+                child: Text(
+                  why,
+                  key: const Key('palette-why-hidden'),
+                  style: DsText.captionMuted(context),
+                ),
+              ),
+            ],
         ],
       ),
     );

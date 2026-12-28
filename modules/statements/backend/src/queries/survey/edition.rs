@@ -11,8 +11,8 @@
 //! (№ 202 only); and in the numbering of the sections (Arabic in № 96, Roman in № 202).
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
 use serde::Deserialize;
 
 use super::rounding::SectionRounding;
@@ -123,7 +123,7 @@ impl SurveyForm {
     pub fn deadline<C: PostingReads + ?Sized>(
         &self,
         ctx: &C,
-        cal: &engine::calendar::NormCalendar,
+        cal: &module_sdk_ledger::calendar::NormCalendar,
         year: Year,
     ) -> Result<NaiveDate> {
         let code = ENTERPRISE_SURVEY_DEADLINE.code();
@@ -201,7 +201,7 @@ impl SurveyEdition {
         if self.roman_sections {
             // The sections of the form are I–XI; any other number is printed as it is.
             match u8::try_from(n) {
-                Ok(k @ 1..=11) => match engine::format::roman(k) {
+                Ok(k @ 1..=11) => match module_sdk_ledger::format::roman(k) {
                     Some(r) => r.to_string(),
                     None => n.to_string(),
                 },

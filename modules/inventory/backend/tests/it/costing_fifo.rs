@@ -2,7 +2,7 @@
 //! with another date or quantity, rounding, negative stock, checkpoints.
 
 use crate::common::{Fx, a, fx, fx_with, q};
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -304,10 +304,10 @@ fn checkpoints_are_kept_per_month_and_restore_the_state() {
             ctx,
             &f.org,
             &mod_inventory::domain::costing::StockKey::new(
-                engine::typed::Ref::new(wh),
-                engine::typed::Ref::new(sugar),
+                module_sdk_ledger::typed::Ref::new(wh),
+                module_sdk_ledger::typed::Ref::new(sugar),
             ),
-            Moment::start_of(engine::testing::date("2026-04-01")),
+            Moment::start_of(module_sdk_ledger::testing::date("2026-04-01")),
             None,
         )
     });

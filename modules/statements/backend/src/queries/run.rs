@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate};
-use engine::core_catalogs::OrgKind;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::year_frame::{PreStartData, PreStartPart, YearFrame};
-use kernel::{FormLine, Period, TaxPeriod, Year};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{FormLine, Period, TaxPeriod, Year};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::year_frame::{PreStartData, PreStartPart, YearFrame};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -21,22 +23,24 @@ use crate::domain::round::{self, RoundSpec, Rounded};
 use crate::domain::table::{TableUnits, TableValues, round_table};
 use crate::model::edition::{
     self, ControlSeverity, Edition, FormKind, Framework, LineFill, LineKind, Op, parse_control,
-    parse_formula,
 };
 use crate::model::forms::StatementForm;
 use crate::model::forms::{bs, eq, is};
 use crate::model::policy::StatementsPolicy;
-use crate::queries::cash_flow::{self, IndirectInputs};
+use crate::queries::cash_flow::{self, DirectInputs, IndirectInputs};
 use crate::queries::compute::{self, StatementColumn};
 use crate::queries::equity::{self, COLUMN_LINES, EquityInputs};
 use crate::queries::notes::{self, NotesInputs};
 use crate::queries::store;
-use engine::format::money;
-use engine::notice::Notice;
+use module_sdk_ledger::format::money;
+use module_sdk_ledger::notice::Notice;
 
 use crate::rules::notices::StatementsNotice as N;
 
+mod comparatives;
+mod controls;
 mod helpers;
+pub(crate) use helpers::pre_start_result;
 use helpers::*;
 pub use helpers::{round_spec, tax_period_of};
 
@@ -53,7 +57,7 @@ impl StatementPeriod {
     /// From 1 January of the year of `to`.
     pub fn year_to(to: NaiveDate) -> StatementPeriod {
         StatementPeriod {
-            from: kernel::dates::first_day_of_year(to),
+            from: dates::first_day_of_year(to),
             to,
         }
     }
@@ -61,7 +65,7 @@ impl StatementPeriod {
     /// The balance sheet date of the column «на початок звітного року»: 31.12 of the
     /// previous year.
     pub fn begin_date(&self) -> NaiveDate {
-        kernel::dates::prev_day(kernel::dates::first_day_of_year(self.to))
+        dates::prev_day(dates::first_day_of_year(self.to))
     }
 
     /// The same period one year earlier (29.02 → 28.02).
@@ -85,7 +89,7 @@ impl StatementPeriod {
 /// of the same month a year earlier (28.02.2029 → 29.02.2028): the comparative column covers the
 /// same period of the previous year (НП(С)БО 1, form № 2).
 pub fn year_earlier(d: NaiveDate) -> NaiveDate {
-    use kernel::dates::{add_years, last_day_of_month};
+    use module_sdk_ledger::kernel::dates::{add_years, last_day_of_month};
     // The day is cut to the end of a shorter month: 29.02 → 28.02.
     let earlier = add_years(d, -1);
     if d == last_day_of_month(d) {
@@ -96,7 +100,8 @@ pub fn year_earlier(d: NaiveDate) -> NaiveDate {
 }
 
 /// Where the values of a column come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "StatementsColumnSource")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ColumnSource {
     /// Computed from the general ledger.
@@ -196,6 +201,13 @@ impl FormRun {
         self.columns.iter().find(|c| c.key == key)
     }
 
+    /// The column that every form of the kind has.
+    fn required_column(&self, key: &str) -> Result<&RunColumn> {
+        self.column(key).ok_or_else(|| {
+            Error::internal(format!("{}: немає графи {key}", self.edition.display()))
+        })
+    }
+
     pub fn table(&self, code: &str) -> Option<&RunTable> {
         self.tables.iter().find(|t| t.code == code)
     }
@@ -265,27 +277,58 @@ impl FormRun {
             .iter()
             .filter(|d| d.code() == EMPLOYEES_CARD_DIFFERS)
     }
+
+    /// Warnings about a comparative column that the XML carries as well: an entered total is not the
+    /// sum of its lines.
+    pub fn column_warnings(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.code() == N::ComparativesTotalMismatch.code())
+    }
+
+    /// The warnings of the statements that lack what was before the books of the program: the column
+    /// «На початок звітного року» is the opening balances, the column of the previous year is
+    /// blank, form № 5 lacks the months before the start. The XML carries those cells too.
+    pub fn year_start_warnings(&self) -> impl Iterator<Item = (N, &Diagnostic)> {
+        const CODES: [N; 5] = [
+            N::YearStartFromOpening,
+            N::PreviousYearMissing,
+            N::NotesBeforeStartMissing,
+            N::NotesBeforeStartNotTaken,
+            N::NotesRowNotBalanced,
+        ];
+        self.diagnostics.iter().filter_map(|d| {
+            let code = CODES
+                .into_iter()
+                .find(|c| d.code() == NoticeCatalog::code(*c))?;
+            Some((code, d))
+        })
+    }
 }
 
 /// A presented value of a form, the single type of the kernel: it is computed only by algorithm R,
 /// and an entered or imported comparative uses [`Thousands::as_filed`].
-pub use kernel::Thousands;
+pub use module_sdk_ledger::kernel::Thousands;
 
 /// The number of thousands that presented units print as: step 100 → one decimal (`1200.5`), step
 /// 1000 → whole thousands. It is a number for a text or a cell of the XML, not a presented value.
-pub use kernel::thousands::units_decimal;
+pub use module_sdk_ledger::kernel::thousands::units_decimal;
 
-/// Thousands of hryvnias as units of the step (`42.5` → 425 for step 100).
-pub fn thousands_to_units(value: Thousands, step: u32) -> i64 {
+/// Thousands of hryvnias as units of the step (`42.5` → 425 for step 100). A value over the range of
+/// the units is refused, never shown as another number.
+pub fn thousands_to_units(value: Thousands, step: u32) -> Result<i64> {
     // not-a-norm: form: the units of the form, «тис. грн» (÷ 1000), are part of the form's
     // structure, not a value set by law
     let units = value.decimal() * Decimal::from(1000) / Decimal::from(step);
     units
         .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
-        .to_string()
-        .parse()
-        // saturate: whole units of thousands of a statement fit i64
-        .unwrap_or(0)
+        .try_into()
+        .map_err(|_| {
+            Error::business(format!(
+                "Порівняльний показник {} тис. грн завеликий для форми фінансової звітності",
+                value.decimal().normalize()
+            ))
+        })
 }
 
 /// The organization's set of statements for `year`, from the single provider of the category of a
@@ -406,7 +449,7 @@ impl<'a, 'c> Builder<'a, 'c> {
         to: NaiveDate,
         c: &mut StatementColumn,
     ) -> Result<()> {
-        let year_start = kernel::dates::first_day_of_year(to);
+        let year_start = dates::first_day_of_year(to);
         if from != year_start || !ed.lines.iter().any(|l| l.fill == LineFill::Manual) {
             return Ok(());
         }
@@ -478,196 +521,17 @@ impl<'a, 'c> Builder<'a, 'c> {
             controls: Vec::new(),
         };
         match ed.kind {
-            FormKind::Balance => {
-                // In the first year when the books do not start on 1 January, the state at the
-                // beginning of the year is not in the books. The opening balances on the day before
-                // the start stand in for it, marked as such, unless the comparatives replace them.
-                let frame = YearFrame::of_date(self.ctx, &self.org, period.to)?;
-                let opening_day = frame
-                    .pre_start_range()
-                    .map(|(_, last)| last)
-                    .filter(|d| *d <= period.to);
-                // saturate: when the frame has no opening day for the period, the column begins
-                // with the period
-                let begin = opening_day.unwrap_or_else(|| period.begin_date());
-                let b = self.balance(ed, begin)?;
-                let e = self.balance(ed, period.to)?;
-                let mut col = self.column(
-                    ed.step,
-                    "begin",
-                    "На початок звітного року",
-                    begin,
-                    begin,
-                    b,
-                );
-                if opening_day.is_some() {
-                    col.source = ColumnSource::Opening;
-                }
-                run.columns.push(col);
-                run.columns.push(self.column(
-                    ed.step,
-                    "end",
-                    "На кінець звітного періоду",
-                    period.from,
-                    period.to,
-                    e,
-                ));
-                self.unclosed_result_warning(&mut run)?;
-                cash_credit_warning(&mut run);
-                self.employees_warning(&mut run)?;
-            }
-            FormKind::Income => {
-                let prev = period.previous();
-                let c = self.income(ed, period.from, period.to)?;
-                let p = self.income(ed, prev.from, prev.to)?;
-                run.columns.push(self.column(
-                    ed.step,
-                    "current",
-                    "За звітний період",
-                    period.from,
-                    period.to,
-                    c,
-                ));
-                run.columns.push(self.column(
-                    ed.step,
-                    "previous",
-                    "За аналогічний період попереднього року",
-                    prev.from,
-                    prev.to,
-                    p,
-                ));
-                if ed.lines.iter().any(|l| l.section == "eps") {
-                    self.earnings_per_share(&mut run)?;
-                }
-            }
-            FormKind::CashFlow | FormKind::CashFlowIndirect => {
-                for (key, label, p) in [
-                    ("current", "За звітний період", period),
-                    (
-                        "previous",
-                        "За аналогічний період попереднього року",
-                        period.previous(),
-                    ),
-                ] {
-                    let col = self.cash_flow(ed, p)?;
-                    run.columns
-                        .push(self.column(ed.step, key, label, p.from, p.to, col));
-                }
-            }
-            FormKind::Equity => {
-                let ed1 = self.edition("1", period.to, None)?;
-                let f1 = self.form("1", period.to, Some(&ed1.edition))?;
-                let f2 = self.form("2", period.to, None)?;
-                let entries = self.entries(period.from, period.to)?;
-                let begin = f1
-                    .column("begin")
-                    .map(|c| c.exact.clone())
-                    // saturate: without a column «на початок» (a form of one column) there are no
-                    // values
-                    .unwrap_or_default();
-                let end = f1
-                    .column("end")
-                    .map(|c| c.exact.clone())
-                    // saturate: without a column «на кінець» there are no values
-                    .unwrap_or_default();
-                let (values, diags) = equity::equity(
-                    self.ctx,
-                    &EquityInputs {
-                        entries: &entries,
-                        begin: &begin,
-                        end: &end,
-                        net_result: f2.line("current", &is::NET_RESULT),
-                        adjust: &self.pre_start_equity(&f1, period)?,
-                    },
-                    ed,
-                )?;
-                run.diagnostics.extend(diags);
-                let def = ed
-                    .table("4")
-                    .ok_or_else(|| Error::internal(format!("{}: немає таблиці 4", ed.display())))?;
-                // 4000 and 4300 are the presented lines of form 1 (X5, X6); 4095 follows 4000
-                let mut preset: BTreeMap<(String, String), i64> = BTreeMap::new();
-                // Column 3 = 1400 + 1401 (404 stays in column 3).
-                for (col, lines) in COLUMN_LINES {
-                    let b: i64 = lines.iter().map(|l| f1.units("begin", l)).sum();
-                    let e: i64 = lines.iter().map(|l| f1.units("end", l)).sum();
-                    preset.insert((eq::BEGIN.to_string(), (*col).into()), b);
-                    preset.insert((eq::END.to_string(), (*col).into()), e);
-                    // Corrections of the beginning: each line gets its own R(exact).
-                    let corrections: BTreeMap<String, Amount> = ["4005", "4010", "4090"]
-                        .iter()
-                        .map(|r| ((*r).to_string(), values.get(r, col)))
-                        .collect();
-                    let corr: i64 = round::round(&corrections, &RoundSpec::default(), ed.step)
-                        .units()
-                        .values()
-                        .sum();
-                    preset.insert(("4095".into(), (*col).into()), b + corr);
-                }
-                let (presented, residuals) = round_table(def, &values, ed.step, &preset);
-                self.residual_diagnostics(&mut run, residuals);
-                run.tables.push(RunTable {
-                    code: "4".into(),
-                    exact: values,
-                    presented,
-                });
-            }
-            FormKind::Notes => {
-                let ed1 = self.edition("1", period.to, None)?;
-                let end = self.balance(ed1, period.to)?;
-                // The «на початок року» of form 5 is column 3 of form 1 (X8), that is, the day of
-                // the opening balances when form 1 takes them for the beginning.
-                let f1 = self.form("1", period.to, Some(&ed1.edition))?;
-                let begin = match f1.column("begin") {
-                    Some(c) if c.source == ColumnSource::Opening => c.to,
-                    _ => period.begin_date(),
-                };
-                let entries = self.entries(period.from, period.to)?;
-                let (tables, diags) = notes::notes(
-                    self.ctx,
-                    &self.org,
-                    &NotesInputs {
-                        entries: &entries,
-                        period: (period.from, period.to),
-                        end: &end,
-                        balance: ed1,
-                        begin,
-                    },
-                    ed,
-                )?;
-                run.diagnostics.extend(diags);
-                // When the exact values agree, the cells that are lines of forms 1 and 2 take their
-                // presented values (наказ № 476, [`notes::LINKS`]); otherwise X8 / X9 report the
-                // difference in the books.
-                let f2 = self.form("2", period.to, None)?;
-                for def in &ed.tables {
-                    // saturate: a table of form 5 with no values in the run is an empty table
-                    let values = tables.get(&def.code).cloned().unwrap_or_default();
-                    let mut preset: BTreeMap<(String, String), i64> = BTreeMap::new();
-                    for l in notes::LINKS.iter().filter(|l| l.table == def.code) {
-                        let other = if l.form == "1" { &f1 } else { &f2 };
-                        let exact: Amount = l.lines.iter().map(|x| other.exact(l.column, x)).sum();
-                        if exact == values.get(l.row, l.col) {
-                            let units = l.lines.iter().map(|x| other.units(l.column, x)).sum();
-                            preset.insert((l.row.to_string(), l.col.to_string()), units);
-                        }
-                    }
-                    let (presented, residuals) = round_table(def, &values, ed.step, &preset);
-                    self.residual_diagnostics(&mut run, residuals);
-                    run.tables.push(RunTable {
-                        code: def.code.clone(),
-                        exact: values,
-                        presented,
-                    });
-                }
-            }
+            FormKind::Balance => self.balance_form(&mut run)?,
+            FormKind::Income => self.income_form(&mut run)?,
+            FormKind::CashFlow | FormKind::CashFlowIndirect => self.cash_flow_form(&mut run)?,
+            FormKind::Equity => self.equity_form(&mut run)?,
+            FormKind::Notes => self.notes_form(&mut run)?,
         }
         if !run.columns.is_empty() {
-            self.comparatives(&mut run)?;
-            year_start_from_opening(&mut run);
+            self.columns_before_the_books(&mut run)?;
             self.round_columns(&mut run)?;
             self.adjust(&mut run)?;
-            self.controls(&mut run);
+            self.controls(&mut run)?;
         }
         for c in &run.columns {
             for d in &c.exact.diagnostics {
@@ -682,6 +546,153 @@ impl<'a, 'c> Builder<'a, 'c> {
             }
         }
         Ok(run)
+    }
+
+    /// Form № 1: the state at the beginning of the year and at the end of the period.
+    fn balance_form(&mut self, run: &mut FormRun) -> Result<()> {
+        let (ed, period) = (run.edition, run.period);
+        // In the first year when the books do not start on 1 January, the state at the beginning of
+        // the year is not in the books. The opening balances on the day before the start stand in
+        // for it, marked as such, unless the comparatives replace them.
+        let opening_day = YearFrame::of_date(self.ctx, &self.org, period.to)?
+            .pre_start_range()
+            .map(|(_, last)| last)
+            .filter(|d| *d <= period.to);
+        let begin = match opening_day {
+            Some(day) => day,
+            None => period.begin_date(),
+        };
+        let exact = self.balance(ed, begin)?;
+        let mut at_begin = self.column(
+            ed.step,
+            "begin",
+            "На початок звітного року",
+            begin,
+            begin,
+            exact,
+        );
+        if opening_day.is_some() {
+            at_begin.source = ColumnSource::Opening;
+        }
+        run.columns.push(at_begin);
+        let exact = self.balance(ed, period.to)?;
+        run.columns.push(self.column(
+            ed.step,
+            "end",
+            "На кінець звітного періоду",
+            period.from,
+            period.to,
+            exact,
+        ));
+
+        self.unclosed_result_warning(run)?;
+        cash_credit_warning(run);
+        self.employees_warning(run)
+    }
+
+    /// Form № 2 for the period and the same period of the previous year.
+    fn income_form(&mut self, run: &mut FormRun) -> Result<()> {
+        let ed = run.edition;
+        for (key, label, p) in current_and_previous(run.period) {
+            let exact = self.income(ed, p.from, p.to)?;
+            run.columns
+                .push(self.column(ed.step, key, label, p.from, p.to, exact));
+        }
+        if ed.lines.iter().any(|l| l.section == "eps") {
+            self.earnings_per_share(run)?;
+        }
+        Ok(())
+    }
+
+    /// Forms № 3 and № 3-н for the period and the same period of the previous year.
+    fn cash_flow_form(&mut self, run: &mut FormRun) -> Result<()> {
+        let ed = run.edition;
+        for (key, label, p) in current_and_previous(run.period) {
+            let exact = self.cash_flow(ed, p)?;
+            run.columns
+                .push(self.column(ed.step, key, label, p.from, p.to, exact));
+        }
+        Ok(())
+    }
+
+    /// Form № 4 between the balance sheets at the beginning and at the end of the period.
+    fn equity_form(&mut self, run: &mut FormRun) -> Result<()> {
+        let (ed, period) = (run.edition, run.period);
+        let ed1 = self.edition("1", period.to, None)?;
+        let f1 = self.form("1", period.to, Some(&ed1.edition))?;
+        let f2 = self.form("2", period.to, None)?;
+        let entries = self.entries(period.from, period.to)?;
+        let (values, diags) = equity::equity(
+            self.ctx,
+            &EquityInputs {
+                entries: &entries,
+                begin: &f1.required_column("begin")?.exact,
+                end: &f1.required_column("end")?.exact,
+                net_result: f2.line("current", &is::NET_RESULT),
+                adjust: &self.pre_start_equity(&f1, period)?,
+            },
+            ed,
+        )?;
+        run.diagnostics.extend(diags);
+
+        let def = ed
+            .table("4")
+            .ok_or_else(|| Error::internal(format!("{}: немає таблиці 4", ed.display())))?;
+        let preset = equity_preset(&f1, &values, ed.step);
+        let (presented, residuals) = round_table(def, &values, ed.step, &preset);
+        self.residual_diagnostics(run, residuals);
+        run.tables.push(RunTable {
+            code: "4".into(),
+            exact: values,
+            presented,
+        });
+        Ok(())
+    }
+
+    /// Form № 5.
+    fn notes_form(&mut self, run: &mut FormRun) -> Result<()> {
+        let (ed, period) = (run.edition, run.period);
+        let ed1 = self.edition("1", period.to, None)?;
+        let end = self.balance(ed1, period.to)?;
+        // The books of a year that started later have no state on 1 January: the day of the
+        // opening balances stands in for it, as in column 3 of form 1 (X8). The comparatives of
+        // form 1 do not reach the rows of form 5; its state on 1 January is entered on its own
+        // (`notes::before_start`).
+        let f1 = self.form("1", period.to, Some(&ed1.edition))?;
+        let frame = YearFrame::of_date(self.ctx, &self.org, period.to)?;
+        let begin = match frame.pre_start_range() {
+            Some((_, last)) if last <= period.to => last,
+            Some(_) | None => period.begin_date(),
+        };
+        let entries = self.entries(period.from, period.to)?;
+        let (tables, diags) = notes::notes(
+            self.ctx,
+            &self.org,
+            &NotesInputs {
+                entries: &entries,
+                period,
+                end: &end,
+                balance: ed1,
+                begin,
+            },
+            ed,
+        )?;
+        run.diagnostics.extend(diags);
+
+        let f2 = self.form("2", period.to, None)?;
+        for def in &ed.tables {
+            // saturate: a table of form 5 with no values in the run is an empty table
+            let values = tables.get(&def.code).cloned().unwrap_or_default();
+            let preset = notes_preset(&def.code, &values, &f1, &f2);
+            let (presented, residuals) = round_table(def, &values, ed.step, &preset);
+            self.residual_diagnostics(run, residuals);
+            run.tables.push(RunTable {
+                code: def.code.clone(),
+                exact: values,
+                presented,
+            });
+        }
+        Ok(())
     }
 
     /// Puts the changes of equity of the months before the start of the books on form № 4 of the
@@ -773,18 +784,21 @@ impl<'a, 'c> Builder<'a, 'c> {
         let direct = cash_flow::direct(
             self.ctx,
             &self.org,
-            &entries,
-            (p.from, p.to),
-            (cash_begin, cash_end),
+            &DirectInputs {
+                entries: &entries,
+                from: p.from,
+                to: p.to,
+                cash_begin,
+                cash_end,
+                pre_start: pre.as_ref(),
+            },
             ed3,
-            pre.as_ref(),
         )?;
         if ed.kind == FormKind::CashFlow {
             return Ok(direct);
         }
         let ed2 = self.edition("2", p.to, None)?;
         let f2 = self.income(ed2, p.from, p.to)?;
-        let policy = self.policy(p.to)?;
         let mut col = cash_flow::indirect(
             self.ctx,
             &self.org,
@@ -795,16 +809,16 @@ impl<'a, 'c> Builder<'a, 'c> {
                 result_before_tax: f2.line(&is::RESULT_BEFORE_TAX),
                 finance_costs: f2.line(&is::FINANCE_COSTS),
                 direct: &direct,
-                policy: &policy,
                 cash_end,
             },
             ed,
         )?;
         // The diagnostics of the direct method concern the same entries.
         col.diagnostics.extend(
-            direct.diagnostics.into_iter().filter(|d| {
-                d.code() != engine::notice::NoticeCatalog::code(N::CashFlowItemInferred)
-            }),
+            direct
+                .diagnostics
+                .into_iter()
+                .filter(|d| d.code() != NoticeCatalog::code(N::CashFlowItemInferred)),
         );
         Ok(col)
     }
@@ -828,10 +842,10 @@ impl<'a, 'c> Builder<'a, 'c> {
                 .filter(|e| {
                     e.entry
                         .dr
-                        .starts_with(engine::acc::RETAINED_EARNINGS.code())
+                        .starts_with(module_sdk_ledger::acc::RETAINED_EARNINGS.code())
                         && e.entry
                             .cr
-                            .starts_with(engine::acc::DIVIDENDS_PAYABLE.code())
+                            .starts_with(module_sdk_ledger::acc::DIVIDENDS_PAYABLE.code())
                 })
                 .map(|e| (e.moment.date, e.entry.amount))
                 .collect();
@@ -883,8 +897,8 @@ impl<'a, 'c> Builder<'a, 'c> {
                     N::EpsEventsUntilApproval,
                     format!(
                         "Звітність за період до {} ще не затверджено: прибуток на акцію (рядки 2600–2615) враховує дроблення й консолідацію акцій до {}; події після цієї дати до затвердження звітності його змінять (НП(С)БО 24 п. 15)",
-                        kernel::format_date_ua(to),
-                        kernel::format_date_ua(today)
+                        module_sdk_ledger::kernel::format_date_ua(to),
+                        module_sdk_ledger::kernel::format_date_ua(today)
                     ),
                 )
                 .into(),
@@ -934,161 +948,12 @@ impl<'a, 'c> Builder<'a, 'c> {
                     N::YearNotClosed,
                     format!(
                         "Рік не закрито: рядок 1420 на {} включає незакритий результат рахунків класів 7–9 ({})",
-                        kernel::format_date_ua(to),
+                        module_sdk_ledger::kernel::format_date_ua(to),
                         money(open)
                     ),
                 )
                 .into(),
             );
-        }
-        Ok(())
-    }
-
-    /// Comparative columns from the comparatives entered or imported (priority), or
-    /// the presented values of the approved statements of the previous year.
-    fn comparatives(&mut self, run: &mut FormRun) -> Result<()> {
-        let ed = run.edition;
-        let year = run.period.year();
-        let month = run.period.month();
-        let all = store::comparatives(self.ctx, &self.org, Some(&ed.form), year)?;
-        for c in run.columns.iter_mut() {
-            let (col_key, cmp_month) = match c.key {
-                "begin" => ("begin", 0),
-                "previous" => ("previous", month),
-                _ => continue,
-            };
-            let lines: Vec<&store::Comparative> = all
-                .iter()
-                .filter(|x| x.column == col_key && x.month == cmp_month)
-                .collect();
-            if lines.is_empty() {
-                continue;
-            }
-            let ledger_has_data = c.exact.values.values().any(|v| !v.is_zero());
-            let mut exact = StatementColumn::default();
-            let mut preset = BTreeMap::new();
-            for x in &lines {
-                let v = x
-                    .exact
-                    .or_else(|| {
-                        x.presented
-                            .map(|p| p.hryvnias().round(kernel::Rounding::Kopeck))
-                    })
-                    // saturate: a stored comparative has the exact or the presented value
-                    // (`comparatives_set` refuses a line with neither)
-                    .unwrap_or_default();
-                exact.values.insert(x.line.clone(), v);
-                if let Some(p) = x.presented {
-                    preset.insert(x.line.clone(), thousands_to_units(p, ed.step));
-                }
-            }
-            for l in ed.value_lines() {
-                exact.values.entry(l.code.clone()).or_default();
-            }
-            compute::apply_formulas(&ed.lines, &mut exact.values);
-            let edition_of = lines[0].edition.clone();
-            if edition_of != ed.edition {
-                run.diagnostics.push(
-                    Notice::new(
-                        N::ComparativesSplitRequired,
-                        format!(
-                            "Порівняльні показники форми № {} введено за виданням {edition_of}, а звітність складається за виданням {}: розкладіть рядки за новим виданням (1410 → 1405 + 1410, 1595 → 1500 + 1520 + 1525, 2180 → 2130 + 2180)",
-                            ed.form, ed.edition
-                        ),
-                    )
-                    .into(),
-                );
-            }
-            if ledger_has_data {
-                let diff: Vec<String> = lines
-                    .iter()
-                    .filter_map(|x| {
-                        let g = c.exact.value(&x.line);
-                        let m = exact.value(&x.line);
-                        (x.exact.is_some() && g != m)
-                            .then(|| format!("{} ({} ≠ {})", x.line, money(m), money(g)))
-                    })
-                    .take(5)
-                    .collect();
-                if !diff.is_empty() {
-                    run.diagnostics.push(
-                        Notice::new(
-                            N::ComparativesDifferFromLedger,
-                            format!(
-                                "{}: введені порівняльні показники відрізняються від даних обліку: {}. Пріоритет мають введені показники",
-                                c.label,
-                                diff.join("; ")
-                            ),
-                        )
-                        .into(),
-                    );
-                }
-            }
-            c.exact = exact;
-            c.preset = preset;
-            c.source = if lines
-                .iter()
-                .all(|x| x.source == store::ComparativeSource::Import)
-            {
-                ColumnSource::Import
-            } else {
-                ColumnSource::Manual
-            };
-        }
-        // The presented values of the approved statements of the previous year (same edition).
-        if let Some(col) = run
-            .columns
-            .iter_mut()
-            .find(|c| matches!(c.key, "begin" | "previous") && c.source == ColumnSource::Ledger)
-        {
-            // The year before, or the same period of that year.
-            let before = match col.key {
-                // saturate: a year before the first one the program keeps has no snapshot to
-                // compare with
-                "begin" => Year::new(year - 1).ok().map(TaxPeriod::year),
-                _ => Period::new(year - 1, month)
-                    // saturate: a month before the first one the program keeps has no snapshot to
-                    // compare with
-                    .ok()
-                    .and_then(|end| TaxPeriod::ending(tax_period_of(run.period.to).kind(), end)),
-            };
-            if let Some(before) = before
-                && let Some(snap) = store::current_run(self.ctx, &self.org, before)?
-                && let Some((snap_edition, presented)) = store::snapshot_presented(&snap, &ed.form)
-            {
-                let source_col = if col.key == "begin" { "end" } else { "current" };
-                if let Some(values) = presented.get(source_col) {
-                    if snap_edition == ed.edition {
-                        col.preset = values.clone();
-                        col.source = ColumnSource::Snapshot;
-                    } else {
-                        // A new edition: recomputed from the ledger, the snapshot controls the
-                        // totals.
-                        let mut ok = true;
-                        // The totals of the ledger column as algorithm R presents them.
-                        let now = round::round(&col.exact.values, &round_spec(ed), ed.step);
-                        for line in ["1300", "1900", "2350"] {
-                            if let Some(v) = values.get(line) {
-                                let snap_th = Rounded::filed(
-                                    BTreeMap::from([(line.to_string(), *v)]),
-                                    snap_step(&snap_edition, &ed.form),
-                                )
-                                .presented(line);
-                                ok &= snap_th.within_one(now.presented(line));
-                            }
-                        }
-                        if !ok {
-                            run.diagnostics.push(
-                                Notice::new(
-                                    N::ComparativesChanged,
-                                    "Підсумки порівняльної колонки, перераховані за новим виданням форми, відрізняються від затвердженої звітності попереднього року: перевірте виправлення помилок (НП(С)БО 6)",
-                                )
-                                .into(),
-                            );
-                        }
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -1204,143 +1069,66 @@ impl<'a, 'c> Builder<'a, 'c> {
         }
         Ok(())
     }
+}
 
-    /// Checks the control relations of the edition on the exact and the presented values.
-    fn controls(&mut self, run: &mut FormRun) {
-        let ed = run.edition;
-        let mut results = Vec::new();
-        let mut diags = Vec::new();
-        for def in &ed.controls {
-            let Ok((left, op, right)) = parse_control(&def.expr) else {
-                continue;
-            };
-            for c in &run.columns {
-                // Comparatives entered by hand are checked on the values that were entered.
-                let sum_exact = |terms: &[(i64, String)]| -> Amount {
-                    terms
-                        .iter()
-                        .map(|(k, l)| {
-                            if *k < 0 {
-                                -c.exact.value(l)
-                            } else {
-                                c.exact.value(l)
-                            }
-                        })
-                        .sum()
-                };
-                let sum_units = |terms: &[(i64, String)]| -> i64 {
-                    terms.iter().map(|(k, l)| k * c.units(l)).sum()
-                };
-                let cmp_a = |a: Amount, b: Amount| match op {
-                    Op::Eq => a == b,
-                    Op::Ge => a >= b,
-                    Op::Le => a <= b,
-                };
-                let cmp_u = |a: i64, b: i64| match op {
-                    Op::Eq => a == b,
-                    Op::Ge => a >= b,
-                    Op::Le => a <= b,
-                };
-                let (le, re) = (sum_exact(&left), sum_exact(&right));
-                let exact_ok = cmp_a(le, re);
-                let presented_ok = cmp_u(sum_units(&left), sum_units(&right));
-                if !exact_ok || !presented_ok {
-                    let sign = match op {
-                        Op::Eq => "≠",
-                        Op::Ge => "<",
-                        Op::Le => ">",
-                    };
-                    // The relation is broken only after the rounding: the accountant sees the
-                    // presented values (НП(С)БО 1, п. 3 розд. I — тис. грн), not the exact ones,
-                    // which are equal.
-                    let values = if exact_ok {
-                        format!(
-                            "{} {sign} {} {} (порушено лише на поданих значеннях після округлення; точні суми {} і {})",
-                            presented_sum_text(sum_units(&left), ed.step),
-                            presented_sum_text(sum_units(&right), ed.step),
-                            if ed.step == 100 {
-                                "тис. грн з одним десятковим знаком"
-                            } else {
-                                "тис. грн"
-                            },
-                            money(le),
-                            money(re),
-                        )
-                    } else {
-                        format!("{} {sign} {}", money(le), money(re))
-                    };
-                    let text = format!(
-                        "Контроль {} ({}, {}): {} — не виконується: {values}",
-                        def.id,
-                        ed.display(),
-                        c.label.to_lowercase(),
-                        def.label,
-                    );
-                    let code = match def.severity {
-                        ControlSeverity::Error
-                            if matches!(c.source, ColumnSource::Ledger | ColumnSource::Opening) =>
-                        {
-                            N::ControlFailed
-                        }
-                        // An error in a column that does not come from the ledger (entered,
-                        // imported, a snapshot) does not block and is only a warning; the same
-                        // applies to a control that only warns or informs (the editions have none,
-                        // every control is an error).
-                        ControlSeverity::Error
-                        | ControlSeverity::Warning
-                        | ControlSeverity::Info => N::ControlFailedEntered,
-                    };
-                    diags.push(Notice::new(code, text).into());
-                }
-                results.push(ControlResult {
-                    id: def.id.clone(),
-                    severity: def.severity,
-                    label: def.label.clone(),
-                    column: c.key.to_string(),
-                    exact_ok,
-                    presented_ok,
-                    left: le,
-                    right: re,
-                });
-            }
-        }
-        // Asset lines that came out negative (38 more than the receivables …)
-        for c in &run.columns {
-            if c.source != ColumnSource::Ledger || ed.kind != FormKind::Balance {
-                continue;
-            }
-            for l in ed.value_lines() {
-                if l.section == "assets"
-                    && l.kind == LineKind::Accounts
-                    && !l.any_sign
-                    && l.fill != LineFill::Hidden
-                    && c.exact.value(&l.code).is_negative()
-                {
-                    let n = Notice::new(
-                        N::NegativeLine,
-                        format!(
-                            "{} ({}): рядок {} «{}» від'ємний: {}",
-                            ed.display(),
-                            c.label.to_lowercase(),
-                            l.code,
-                            l.label,
-                            money(c.exact.value(&l.code))
-                        ),
-                    );
-                    diags.push(
-                        if l.code == "1125" {
-                            n.cause("Резерв сумнівних боргів (38) більший за дебіторську заборгованість покупців")
-                        } else {
-                            n
-                        }
-                        .into(),
-                    );
-                }
-            }
-        }
-        run.controls = results;
-        run.diagnostics.extend(diags);
+/// The columns «За звітний період» and «За аналогічний період попереднього року»: the key, the label
+/// and the period of each.
+fn current_and_previous(
+    period: StatementPeriod,
+) -> [(&'static str, &'static str, StatementPeriod); 2] {
+    [
+        ("current", "За звітний період", period),
+        (
+            "previous",
+            "За аналогічний період попереднього року",
+            period.previous(),
+        ),
+    ]
+}
+
+/// The presented values of form № 4 that come from form № 1: 4000 and 4300 are its lines (X5, X6),
+/// and 4095 follows 4000.
+fn equity_preset(f1: &FormRun, values: &TableValues, step: u32) -> BTreeMap<(String, String), i64> {
+    let mut preset: BTreeMap<(String, String), i64> = BTreeMap::new();
+    // Column 3 = 1400 + 1401 (404 stays in column 3).
+    for (col, lines) in COLUMN_LINES {
+        let b: i64 = lines.iter().map(|l| f1.units("begin", l)).sum();
+        let e: i64 = lines.iter().map(|l| f1.units("end", l)).sum();
+        preset.insert((eq::BEGIN.to_string(), (*col).into()), b);
+        preset.insert((eq::END.to_string(), (*col).into()), e);
+        // Corrections of the beginning: each line gets its own R(exact).
+        let corrections: BTreeMap<String, Amount> = ["4005", "4010", "4090"]
+            .iter()
+            .map(|r| ((*r).to_string(), values.get(r, col)))
+            .collect();
+        let corr: i64 = round::round(&corrections, &RoundSpec::default(), step)
+            .units()
+            .values()
+            .sum();
+        preset.insert(("4095".into(), (*col).into()), b + corr);
     }
+    preset
+}
+
+/// The presented values of a table of form № 5 whose cells are lines of forms 1 and 2 (наказ № 476,
+/// [`notes::LINKS`]), when the exact values agree; otherwise X8 / X9 report the difference in the
+/// books.
+fn notes_preset(
+    table: &str,
+    values: &TableValues,
+    f1: &FormRun,
+    f2: &FormRun,
+) -> BTreeMap<(String, String), i64> {
+    let mut preset: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for l in notes::LINKS.iter().filter(|l| l.table == table) {
+        let other = if l.form == "1" { f1 } else { f2 };
+        let exact: Amount = l.lines.iter().map(|x| other.exact(l.column, x)).sum();
+        if exact == values.get(l.row, l.col) {
+            let units = l.lines.iter().map(|x| other.units(l.column, x)).sum();
+            preset.insert((l.row.to_string(), l.col.to_string()), units);
+        }
+    }
+    preset
 }
 
 #[cfg(test)]

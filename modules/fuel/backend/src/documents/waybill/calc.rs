@@ -9,12 +9,13 @@
 //!   order in force on the date of departure ([`crate::model::norms_in_force`]);
 //! * the consumption and the part above the norm or the saving ([`crate::domain::consumption`]).
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::registers::RegKey;
-use engine::stock::register::StockRecord;
-use engine::typed::{AnyDocRef, DimValue, FieldSet, Ref, ResourceValue, TypedRow};
-use kernel::Percent;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::RegKey;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{AnyDocRef, DimValue, FieldSet, Ref, ResourceValue, TypedRow};
 
 use super::meta::{NormCalcLine, T, WaybillHeader};
 use crate::domain::consumption;
@@ -25,8 +26,8 @@ use crate::model::policy::{FuelPolicy, WriteoffMethod};
 use crate::queries::waybills::vehicle_waybills;
 
 /// The moment a waybill looks at the chain: its own once saved, the end of its day for a new one
-/// (the core's `engine::stock::stock_moment`).
-pub use engine::stock::stock_moment as doc_moment;
+/// (the core's `module_sdk_ledger::stock::stock_moment`).
+pub use module_sdk_ledger::stock::stock_moment as doc_moment;
 
 /// Everything a waybill computes, shared by `fill`, the checks, the posting, the closing check
 /// and the recalculation of waybills.
@@ -83,101 +84,136 @@ fn stock_qty(row: &RegRow) -> Result<Qty> {
 }
 
 /// Computes a waybill from the database state before it (its own movements excluded).
-pub fn compute(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Calc> {
-    let f = WaybillHeader::F;
-    let mut c = Calc {
-        vehicle: None,
-        tank: None,
-        fuel: None,
-        prev: None,
-        next: None,
-        before: Qty::ZERO,
-        fuel_out: Qty::ZERO,
-        refuel_rows: Qty::ZERO,
-        refuel_qty: Qty::ZERO,
-        mileage: None,
-        km: Km::default(),
-        tkm: Tkm::default(),
-        norms: None,
-        result: None,
-        norm_qty: Qty::ZERO,
-        fuel_in: None,
-        actual: None,
-        over: Qty::ZERO,
-        economy: Qty::ZERO,
-        policy: FuelPolicy::of(ctx, &doc.org, doc.date)?,
-        odometer_prev: None,
-    };
-    let Some(vehicle_ref) = doc.header.read(f.vehicle)? else {
+pub fn compute(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Calc> {
+    let mut c = Calc::blank(FuelPolicy::of(ctx, &doc.org, doc.date)?);
+    let Some(vehicle_ref) = doc.header.read(WaybillHeader::F.vehicle)? else {
         return Ok(c);
     };
     let Some(vehicle) = FuelVehicle::load(ctx, &vehicle_ref.id())? else {
         return Ok(c);
     };
-    c.tank = vehicle.tank;
-    c.fuel = vehicle.fuel;
     let moment = doc_moment(doc);
     let chain = vehicle_waybills(ctx, &doc.org, vehicle_ref, Some(AnyDocRef(doc.id)))?;
     c.prev = chain.iter().rev().find(|d| d.moment() < moment).cloned();
     c.next = chain.iter().find(|d| d.moment() > moment).cloned();
-    let exclude = Exclude::recorder(doc.id);
-    if let (Some(tank), Some(fuel)) = (c.tank, c.fuel) {
-        // The tank is the warehouse, the first dimension of the stock, so this is one key.
-        let s = StockRecord::F;
-        let key = RegKey::of(tank.dim_text()).eq(s.item.name(), fuel.dim_text());
-        let at_out = match &c.prev {
-            Some(p) => MomentBound::Through(p.moment()),
-            None => MomentBound::start_of_day(doc.date),
-        };
-        c.fuel_out = stock_qty(&ctx.key_balance_total_excluding(
-            StockRecord::CODE,
-            &doc.org,
-            at_out,
-            &key,
-            &exclude,
-        )?)?;
-        c.before = stock_qty(&ctx.key_balance_total_excluding(
-            StockRecord::CODE,
-            &doc.org,
-            MomentBound::Before(moment),
-            &key,
-            &exclude,
-        )?)?;
-    }
-    c.refuel_rows = doc
-        .table_draft(T.refuels)
-        .strict()?
-        .iter()
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
-        .map(|r| r.qty.unwrap_or(Qty::ZERO))
-        .filter(|q| q.is_positive())
-        .sum();
-    c.refuel_qty = c.before - c.fuel_out + c.refuel_rows;
-    c.odometer_prev = match &c.prev {
-        Some(p) => p.header.read(f.odometer_in)?.map(|o| (o, Some(p.clone()))),
-        None => vehicle
-            .item
-            .data
-            .read(VehicleFuelData::F.odometer_start)?
-            .map(|o| (o, None)),
-    };
-    if let (Some(out), Some(inn)) = (
-        doc.header.read(f.odometer_out)?,
-        doc.header.read(f.odometer_in)?,
-    ) {
-        c.mileage = Some(out.distance_to(inn));
-    }
-    let segs = segments(doc)?;
-    c.km = segs.iter().map(|s| s.km).sum();
-    c.tkm = segs.iter().map(|s| s.tkm).sum();
+    c.tank = vehicle.tank;
+    c.fuel = vehicle.fuel;
+
+    c.tank_before(ctx, doc, moment)?;
+    c.odometer(doc, &vehicle)?;
+    let segments = segments(doc)?;
+    c.km = segments.iter().map(|s| s.km).sum();
+    c.tkm = segments.iter().map(|s| s.tkm).sum();
     c.norms = norms_on(ctx, &doc.org, vehicle_ref, doc.date)?;
-    if let Some(n) = &c.norms {
+    c.norm(doc, &vehicle, segments)?;
+    c.consumption(doc)?;
+    c.vehicle = Some(vehicle);
+    Ok(c)
+}
+
+impl Calc {
+    /// The calculation of a draft without a vehicle: nothing is known yet.
+    fn blank(policy: FuelPolicy) -> Calc {
+        Calc {
+            vehicle: None,
+            tank: None,
+            fuel: None,
+            prev: None,
+            next: None,
+            before: Qty::ZERO,
+            fuel_out: Qty::ZERO,
+            refuel_rows: Qty::ZERO,
+            refuel_qty: Qty::ZERO,
+            mileage: None,
+            km: Km::default(),
+            tkm: Tkm::default(),
+            norms: None,
+            result: None,
+            norm_qty: Qty::ZERO,
+            fuel_in: None,
+            actual: None,
+            over: Qty::ZERO,
+            economy: Qty::ZERO,
+            policy,
+            odometer_prev: None,
+        }
+    }
+
+    /// The fuel in the tank on departure and what it received since the previous waybill.
+    fn tank_before(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+        moment: kernel::Moment,
+    ) -> Result<()> {
+        if let (Some(tank), Some(fuel)) = (self.tank, self.fuel) {
+            // The tank is the warehouse, the first dimension of the stock, so this is one key.
+            let key = RegKey::of(tank.dim_text()).eq(StockRecord::F.item.name(), fuel.dim_text());
+            let exclude = Exclude::recorder(doc.id);
+            let in_tank = |at: MomentBound| {
+                stock_qty(&ctx.key_balance_total_excluding(
+                    StockRecord::CODE,
+                    &doc.org,
+                    at,
+                    &key,
+                    &exclude,
+                )?)
+            };
+            self.fuel_out = in_tank(match &self.prev {
+                Some(prev) => MomentBound::Through(prev.moment()),
+                None => MomentBound::start_of_day(doc.date),
+            })?;
+            self.before = in_tank(MomentBound::Before(moment))?;
+        }
+        self.refuel_rows = doc
+            .table_draft(T.refuels)
+            .strict()?
+            .iter()
+            .filter_map(|r| r.qty)
+            .filter(|q| q.is_positive())
+            .sum();
+        self.refuel_qty = self.before - self.fuel_out + self.refuel_rows;
+        Ok(())
+    }
+
+    /// The odometer of the previous waybill (of the card for the first one) and the mileage.
+    fn odometer(&mut self, doc: &Document, vehicle: &FuelVehicle) -> Result<()> {
+        let f = WaybillHeader::F;
+        self.odometer_prev = match &self.prev {
+            Some(prev) => {
+                let odometer = prev.header.read(f.odometer_in)?;
+                odometer.map(|o| (o, Some(prev.clone())))
+            }
+            None => {
+                let card = &vehicle.item.data;
+                let odometer = card.read(VehicleFuelData::F.odometer_start)?;
+                odometer.map(|o| (o, None))
+            }
+        };
+        let departure = doc.header.read(f.odometer_out)?;
+        let back = doc.header.read(f.odometer_in)?;
+        if let (Some(departure), Some(back)) = (departure, back) {
+            self.mileage = Some(departure.distance_to(back));
+        }
+        Ok(())
+    }
+
+    /// The norm of the trip by the order in force; nothing without one.
+    fn norm(
+        &mut self,
+        doc: &Document,
+        vehicle: &FuelVehicle,
+        segments: Vec<Segment>,
+    ) -> Result<()> {
+        let Some(order) = &self.norms else {
+            return Ok(());
+        };
+        let f = WaybillHeader::F;
         let input = NormInput {
             formula: vehicle.formula,
-            norm: n.norm.clone(),
-            coefficients: n.on(doc.date),
-            segments: segs,
+            norm: order.norm.clone(),
+            coefficients: order.on(doc.date),
+            segments,
             // saturate: blank equipment hours count as none
             equipment_hours: doc.header.read(f.equipment_hours)?.unwrap_or_default(),
             // saturate: blank heater hours count as none
@@ -185,28 +221,32 @@ pub fn compute(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Calc> {
             // saturate: a blank heater percent counts as none
             heater_percent: doc.header.read(f.heater_percent)?.unwrap_or_default(),
         };
-        let r = norms::compute(&input, c.policy.norm_decimals);
-        c.norm_qty = r.total;
-        c.result = Some(r);
+        let result = norms::compute(&input, self.policy.norm_decimals);
+        self.norm_qty = result.total;
+        self.result = Some(result);
+        Ok(())
     }
-    // The fuel left on return is read only when the driver enters it.
-    let entered = match c.policy.writeoff_method {
-        WriteoffMethod::Actual => doc.header.read(f.fuel_in)?,
-        WriteoffMethod::Basis => None,
-    };
-    let k = consumption::of(
-        c.policy.writeoff_method,
-        c.fuel_out + c.refuel_qty,
-        c.norm_qty,
-        c.result.is_some(),
-        entered,
-    );
-    c.fuel_in = k.fuel_in;
-    c.actual = k.actual;
-    c.over = k.over;
-    c.economy = k.economy;
-    c.vehicle = Some(vehicle);
-    Ok(c)
+
+    /// The consumption of the trip against its norm.
+    fn consumption(&mut self, doc: &Document) -> Result<()> {
+        // The fuel left on return is read only when the driver enters it.
+        let entered = match self.policy.writeoff_method {
+            WriteoffMethod::Actual => doc.header.read(WaybillHeader::F.fuel_in)?,
+            WriteoffMethod::Basis => None,
+        };
+        let consumed = consumption::of(
+            self.policy.writeoff_method,
+            self.fuel_out + self.refuel_qty,
+            self.norm_qty,
+            self.result.is_some(),
+            entered,
+        );
+        self.fuel_in = consumed.fuel_in;
+        self.actual = consumed.actual;
+        self.over = consumed.over;
+        self.economy = consumed.economy;
+        Ok(())
+    }
 }
 
 /// Writes the computed fields into the document.

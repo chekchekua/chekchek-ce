@@ -12,7 +12,7 @@
 //! table 2.2 of Д1 (графа 3.4 — the other document: the accountant's statement; ЗІР 101.13
 //! № 43615 — about an adjustment on a decrease of the compensation whose registration is
 //! suspended). Порядок № 21 names the returns and the refunds only; a decrease of the price goes
-//! the same way by the expert's answer (the month by пп. «б» пп. 192.1.1 — «наступний за
+//! the same way (the month by пп. «б» пп. 192.1.1 — «наступний за
 //! постачанням перегляд цін», п. 192.1 абз. 1).
 //!
 //! **Line 14 or line 15 — the day of the filing.** «За відсутності реєстрації розрахунку
@@ -20,7 +20,8 @@
 //! adjustment of the supplier drawn up in the month of the decrease and registered after its end,
 //! but by the filing of its return, is line 14 of that month with the adjustment in графа 3.3 of
 //! table 2.2 of Д1 ([`ReturnCredit::registered`]); the return of the month of the registration
-//! does not show it again. The day of the filing — [`filed_through`].
+//! does not show it again. The day of the filing is a fact of the accountant or of the receipt
+//! ([`Filing`]); an exported file says nothing of it.
 //!
 //! **After the registration**: the adjustment registered later is not shown again, neither in line
 //! 14 nor in Д1: line 15 already reduced the credit once, and the return for the period of the
@@ -31,8 +32,8 @@
 //! supplier has not adjusted yet; the same excess as in `vat.credit_adjustment_expected`) is the
 //! credit that must be reduced. When a supply or a prepayment of the contract has no registered tax
 //! invoice, the excess is counted by the supplies that have one ([`supplies`]): goods without an
-//! invoice bore no credit and make up for none. Of it, what an earlier line 15 has not reduced yet
-//! goes to line 15 of the month, at most the returns and refunds of the month; a decreasing adjustment registered
+//! invoice bore no credit and make up for none. Of it, what an earlier line 15 has not reduced yet goes to line 15
+//! of the month, at most the returns and refunds of the month; a decreasing adjustment registered
 //! later first takes up the amount line 15 reduced — that part is left out of line 14 of the month
 //! of its registration. The walk closes the month by its last day: the books reduce the credit on
 //! it by the accountant's statement whatever is registered later (the calculator `vat.line15`), so
@@ -48,26 +49,30 @@
 //! `vat.line15` calculator on the refund. The monthly walk is the same: it takes up what the part
 //! reduces, so the part never waits for an adjustment.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
+use module_sdk_ledger::kernel::dates::OPEN_END;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use crate::domain::sign::Sign;
-use crate::invoices::documents::incoming_tax_invoice::Unadjusted;
-use crate::invoices::queries::first_event::{self, ContractKey, Direction, EventKind};
+use crate::invoices::queries::first_event::{self, ContractKey, Direction};
 use crate::registers::vat_invoices::REGISTER;
 
 mod corrected;
 mod former;
 mod late;
+mod months;
+mod shares;
 mod supplies;
 mod terms;
 
-use supplies::{Supplies, excess_credit};
+use months::{Books, contract_credit, contract_months};
+use shares::{Share, shares, shares_by};
 
 pub use corrected::{CorrectedPart, corrected_invoices};
 pub use former::{former_rule_in_closing, former_rule_notes};
+pub use shares::Decrease;
 pub use terms::{InvoiceTerm, invoice_terms, late_invoice_notes, outstanding_terms};
 
 /// A contract's line 15 in a period, and the registered adjustments it leaves out of line 14.
@@ -215,82 +220,6 @@ impl Move {
     }
 }
 
-/// The returns of goods and the decreases of the price of a step, gross positive. A decrease held
-/// until the settlement at the new price (`DecreaseDate::UntilSettled`) counts in the step that
-/// releases it, not in the one of its own date.
-fn returned_goods(step: &first_event::Step) -> Amount {
-    step.group
-        .events
-        .iter()
-        .filter(|e| {
-            e.kind == EventKind::Return
-                && (step.released || e.decrease_date != first_event::DecreaseDate::UntilSettled)
-        })
-        .map(|e| e.gross.abs())
-        .sum()
-}
-
-/// The money refunds of a step, as a positive amount.
-fn refunded(step: &first_event::Step) -> Amount {
-    step.group
-        .events
-        .iter()
-        .filter(|e| e.kind == EventKind::Payment && e.gross.is_negative())
-        .map(|e| e.gross.abs())
-        .sum()
-}
-
-/// The [`Move`]s of the steps `of` of a contract. The returns of paid goods that a refund pays back
-/// are taken from all the steps before it, the latest return first (unverified: no norm ties a
-/// refund to a return; a refund entered «на підставі» a return belongs to that return anyway).
-fn moves_of(steps: &[first_event::Step], of: &[&first_event::Step]) -> Vec<Move> {
-    // Returns whose own step did not lower the first event by the full value of their goods:
-    // (return, the part not yet paid back).
-    let mut unpaid: Vec<(Id, Amount)> = Vec::new();
-    let mut out = Vec::new();
-    for s in steps {
-        let goods = returned_goods(s);
-        let fall = (-s.delta()).max_of(Amount::ZERO);
-        let mut returns = Vec::new();
-        if goods.is_positive() {
-            if fall.is_positive() {
-                returns.push((s.group.recorder, fall.min_of(goods)));
-            }
-            let rest = goods - fall.min_of(goods);
-            if rest.is_positive() {
-                unpaid.push((s.group.recorder, rest));
-            }
-        } else {
-            let mut money = refunded(s);
-            let mut fall_left = fall;
-            while money.is_positive() && !unpaid.is_empty() {
-                let last = unpaid.len() - 1;
-                let take = money.min_of(unpaid[last].1);
-                let of_fall = take.min_of(fall_left);
-                if of_fall.is_positive() {
-                    returns.push((unpaid[last].0, of_fall));
-                    fall_left -= of_fall;
-                }
-                unpaid[last].1 -= take;
-                money -= take;
-                if unpaid[last].1.is_zero() {
-                    unpaid.pop();
-                }
-            }
-        }
-        if of.iter().any(|m| std::ptr::eq(*m, s)) {
-            out.push(Move {
-                recorder: s.group.recorder,
-                date: s.group.moment.date,
-                gross: fall,
-                vat: s.delta_vat().abs(),
-                returns,
-            });
-        }
-    }
-    out
-}
-
 /// A registered movement of the tax credit of a contract (`vat.invoices`, `IN`).
 struct Registered {
     date: Date,
@@ -316,22 +245,22 @@ pub(crate) struct Line15Contracts {
 }
 
 /// The rate of a `vat_events` event, as lots of advances carry it and receipts take it
-/// (`engine::vat::advance_lots::AdvanceRate::of_event`). A taxed rate is given by its basis points
-/// (its code in `attrs.vatRate` is written only by some documents and names the same rate); a rate
-/// without VAT by the code in `attrs.vatRate`. `None` means no rate is known: an advance from the
-/// opening balances without one, whose lot changes no nomenclature.
+/// (`module_sdk_ledger::vat::advance_lots::AdvanceRate::of_event`). A taxed rate is given by its
+/// basis points (its code in `attrs.vatRate` is written only by some documents and names the same
+/// rate); a rate without VAT by the code in `attrs.vatRate`. `None` means no rate is known: an
+/// advance from the opening balances without one, whose lot changes no nomenclature.
 pub(crate) type EventRate = (i64, Option<String>);
 
 /// [`EventRate`] of a movement of `vat_events`.
 pub(crate) fn event_rate(m: &StoredMovement) -> Result<EventRate> {
-    use engine::accounting::registers::vat_events::VatEventRecord;
-    use engine::typed::RegisterRecord;
+    use module_sdk_ledger::registers::vat_events::VatEventRecord;
+    use module_sdk_ledger::typed::RegisterRecord;
     let bp = VatEventRecord::from_movement(m)?.rate_bp;
     if bp != 0 {
         return Ok((bp, None));
     }
     let code = m
-        .attrs_as::<engine::vat::attrs::VatEventAttrs>()?
+        .attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?
         .vat_rate
         .map(|r| r.code().to_string());
     Ok((0, code))
@@ -347,8 +276,8 @@ pub(crate) fn line15_contracts(
     org: &Id,
     through: MomentBound,
 ) -> Result<Line15Contracts> {
-    use engine::accounting::registers::vat_events::{VatEventKind, VatEventRecord};
-    use engine::typed::RegisterRecord;
+    use module_sdk_ledger::registers::vat_events::{VatEventKind, VatEventRecord};
+    use module_sdk_ledger::typed::RegisterRecord;
     let mut decreases = BTreeSet::new();
     // The rates of each contract's payments so far.
     let mut paid: BTreeMap<ContractKey, BTreeSet<EventRate>> = BTreeMap::new();
@@ -418,7 +347,7 @@ fn adjusted_in(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<BTree
 /// Whether the supplier of a contract is a VAT payer resident on `date`: its tax invoices give
 /// the credit line 15 reduces (a nonresident's services are lines 13.x).
 fn supplier_vat_payer(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: ContractKey,
     date: Date,
 ) -> Result<bool> {
@@ -427,8 +356,8 @@ fn supplier_vat_payer(
     };
     Ok(match ctx.catalog_item_opt(&cp)? {
         Some(c) => {
-            !engine::core_catalogs::CounterpartyKind::nonresident(&c)?
-                && engine::vat::counterparty_vat_payer_on(&c.data, date)?
+            !module_sdk_ledger::core_catalogs::CounterpartyKind::nonresident(&c)?
+                && module_sdk_ledger::vat::counterparty_vat_payer_on(&c.data, date)?
         }
         None => false,
     })
@@ -473,6 +402,7 @@ fn credit_by(
     }
     keys.retain(|key| only.is_none_or(|only| *key == only));
     let former = former_rule_through(ctx, org)?;
+    let mut filings = Filings::default();
     let mut out = Vec::new();
     for key in keys {
         if !supplier_vat_payer(ctx, key, period.last_day())? {
@@ -488,18 +418,19 @@ fn credit_by(
         let steps = first_event::walk(events);
         let mut credit = None;
         if with_decreases.contains(&key) {
-            let registered = registered_of(ctx, org, key, end, take_up, former)?;
+            let registered = registered_of(ctx, org, key, end, take_up, former, &mut filings)?;
             let books = Books::load(ctx, org, key, &steps, &registered, former)?;
             if let Some(mut r) = contract_credit(&books, period).credit {
                 split_self_invoice(ctx, org, &mut r, period.last_day(), take_up)?;
                 let by_filing = take_up == TakeUp::OwnMonthFirst;
                 if by_filing && (r.base + r.vat).is_positive() {
-                    r.registered = registered_in_time(ctx, org, key, period)?;
+                    r.registered = registered_in_time(ctx, org, key, period, &mut filings)?;
                 }
                 if let Some(reduced_in) = r.reduced_in.filter(|_| by_filing) {
                     let by_former_rule = former.is_some_and(|last| reduced_in.last_day() <= last);
                     for (id, _, _) in &r.excluded {
-                        if !by_former_rule && in_time(ctx, org, AnyDocRef(*id), reduced_in)? {
+                        let id_ref = AnyDocRef(*id);
+                        if !by_former_rule && in_time(ctx, org, id_ref, reduced_in, &mut filings)? {
                             r.in_line14.push(*id);
                         }
                     }
@@ -525,7 +456,7 @@ fn credit_by(
 /// ([`shares`]). Their VAT comes from the same allocation of the line's VAT over the shares as in
 /// table 2.2 of Д1.
 fn split_self_invoice(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     r: &mut ReturnCredit,
     through: Date,
@@ -617,44 +548,121 @@ pub fn outstanding(
     };
     let steps = first_event::walk(events);
     let former = former_rule_through(ctx, org)?;
-    let registered = registered_of(ctx, org, key, end, TakeUp::OwnMonthFirst, former)?;
+    let mut filings = Filings::default();
+    let take_up = TakeUp::OwnMonthFirst;
+    let registered = registered_of(ctx, org, key, end, take_up, former, &mut filings)?;
     let books = Books::load(ctx, org, key, &steps, &registered, former)?;
     Ok(contract_credit(&books, period).outstanding)
 }
 
-/// The last day a registration of the supplier's adjustment counts on for the return of the month
-/// `period`: the day the return was filed, not later than its deadline (п. 203.1 ПКУ — 20 days
-/// after the month, пп. 49.18.2 — 40 after the quarter of a ФОП, moved from a day off by п. 49.20).
-/// While the return may still be drawn up again — an exported file is not a filed one — it is the
-/// deadline itself ([`regforms::filing::drawn_up_as_filed`]); a return filed late keeps line 15 of
-/// its deadline (unverified). It depends on the business date, so a calculator does not read it.
-pub fn filed_through(ctx: &dyn engine::BoundedReads, org: &Id, period: Period) -> Result<Date> {
-    use crate::vat_return::queries::filed::DECLARATION_FORMS;
-    use engine::tax_profile::ReturnOfMonth;
-    let (ReturnOfMonth::Return(span) | ReturnOfMonth::InsideOf(span)) =
-        engine::tax_profile::vat_return_of_month(ctx, org, period)?;
-    let deadline = span.filing_deadline(&engine::calendar::NormCalendar::load(ctx)?)?;
-    if !regforms::in_app(ctx.app()) {
-        return Ok(deadline);
+/// The filing of the return of a month, as line 14 or line 15 depends on it.
+struct Filing {
+    /// The last month of the return.
+    month: Period,
+    /// The last day of the filing (п. 203.1 ПКУ — 20 days after the month, пп. 49.18.2 — 40 after
+    /// the quarter of a ФОП, moved from a day off by п. 49.20).
+    deadline: Date,
+    /// The day the receipt or the accountant's mark gives; `None` while nobody gave it.
+    day: Option<Date>,
+}
+
+impl Filing {
+    fn load(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, period: Period) -> Result<Filing> {
+        use crate::model::changed_rules::RETURN_FILING_DAY;
+        use crate::vat_return::queries::filed::DECLARATION_FORMS;
+        use module_sdk_ledger::tax_profile::{ReturnOfMonth, vat_return_of_month};
+        use module_sdk_ledger::xml::filing;
+        let (ReturnOfMonth::Return(span)
+        | ReturnOfMonth::InsideOf(span)
+        | ReturnOfMonth::TakenIn { by: span, .. }) = vat_return_of_month(ctx, org, period)?;
+        let month = span.key_month();
+        let calendar = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
+        let deadline = span.filing_deadline(&calendar)?;
+
+        let former = module_sdk_ledger::rule_start::fixed_through(ctx, org, &RETURN_FILING_DAY)?;
+        let day = if !module_sdk_ledger::xml::in_app(ctx.app()) {
+            None
+        } else if former.is_some_and(|last| month.last_day() <= last) {
+            let today = ctx.app().today();
+            filing::drawn_up_as_filed(ctx, org, DECLARATION_FORMS, month, (deadline, today))?
+        } else {
+            filing::filed_day(ctx, org, DECLARATION_FORMS, month)?
+        };
+        Ok(Filing {
+            month,
+            deadline,
+            day,
+        })
     }
-    let filed = regforms::filing::drawn_up_as_filed(
-        ctx,
-        org,
-        DECLARATION_FORMS,
-        span.key_month(),
-        (deadline, ctx.app().today()),
-    )?;
-    // saturate: no return of the period filed yet — the day is its deadline
-    Ok(filed.map_or(deadline, |day| day.min(deadline)))
+
+    /// The last day a registration of the supplier's adjustment counts on: the day of the filing,
+    /// not later than the deadline. Without the day it is the deadline itself; a return filed late
+    /// keeps line 15 of its deadline (unverified).
+    fn through(&self) -> Date {
+        match self.day {
+            Some(day) => day.min(self.deadline),
+            None => self.deadline,
+        }
+    }
+}
+
+/// [`Filing::through`] of the months one calculation asks about, each read once: every adjustment
+/// of a contract asks about its month.
+#[derive(Default)]
+struct Filings(BTreeMap<Period, Date>);
+
+impl Filings {
+    fn through(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        period: Period,
+    ) -> Result<Date> {
+        if let Some(day) = self.0.get(&period) {
+            return Ok(*day);
+        }
+        let day = Filing::load(ctx, org, period)?.through();
+        self.0.insert(period, day);
+        Ok(day)
+    }
+}
+
+/// The remark of the return of `period` whose line 14 or line 15 the day of the filing may still
+/// change ([`Filing`]): nobody gave the day, and an adjustment of the supplier is registered after
+/// the period, or may yet be by the deadline. `credits` — [`return_credit`] of the period.
+pub fn filing_day_note(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    credits: &[ReturnCredit],
+) -> Result<Option<module_sdk_ledger::notice::Notice>> {
+    let filing = Filing::load(ctx, org, period)?;
+    if filing.day.is_some() || !module_sdk_ledger::xml::in_app(ctx.app()) {
+        return Ok(None);
+    }
+    let open = ctx.app().today() <= filing.deadline;
+    let depends = credits
+        .iter()
+        .any(|r| !r.registered.is_empty() || (open && r.line15().1.is_positive()));
+    Ok(depends.then(|| {
+        module_sdk_ledger::notice::Notice::new(
+            crate::rules::VatReturnNotice::FilingDayNotGiven,
+            format!(
+                "Рядки 14, 15: день подання декларації за {} не вказано — рядок 14 чи 15 може змінитися. РК постачальника, зареєстрований до дня подання, іде в рядок 14, пізніше — зменшення кредиту лишається в рядку 15. Коли подасте декларацію, натисніть «Позначити поданим» у «Регламентованій звітності» й вкажіть день; файл, вивантажений для перевірки, подання не означає",
+                filing.month.label_ua()
+            ),
+        )
+    }))
 }
 
 /// Whether the supplier's adjustment `id` was drawn up by the end of `period` and registered by
-/// the filing of its return ([`filed_through`]): its decrease is line 14 of that return.
+/// the filing of its return ([`Filing::through`]): its decrease is line 14 of that return.
 fn in_time(
     ctx: &dyn PostingReads,
     org: &Id,
     adjustment: AnyDocRef,
     period: Period,
+    filings: &mut Filings,
 ) -> Result<bool> {
     use crate::invoices::documents::incoming_tax_adjustment::registered_on;
     use crate::invoices::documents::incoming_tax_invoice::drawn_on;
@@ -662,7 +670,7 @@ fn in_time(
         return Ok(false);
     };
     Ok(drawn_on(&doc)? <= period.last_day()
-        && registered_on(&doc)? <= filed_through(ctx, org, period)?)
+        && registered_on(&doc)? <= filings.through(ctx, org, period)?)
 }
 
 /// The part of the decrease of `period` of a contract its adjustments registered in time make
@@ -673,20 +681,24 @@ fn registered_in_time(
     org: &Id,
     key: ContractKey,
     period: Period,
+    filings: &mut Filings,
 ) -> Result<Vec<(Id, Amount, Amount)>> {
     let former = former_rule_through(ctx, org)?;
     if former.is_some_and(|last| period.last_day() <= last) {
         return Ok(Vec::new());
     }
-    let end = MomentBound::end_of_day(kernel::dates::OPEN_END);
-    let registered = registered_of(ctx, org, key, end, TakeUp::OwnMonthFirst, former)?;
+    let end = MomentBound::end_of_day(OPEN_END);
+    let take_up = TakeUp::OwnMonthFirst;
+    let registered = registered_of(ctx, org, key, end, take_up, former, filings)?;
     let mut until = period;
     let mut candidates: Vec<Id> = Vec::new();
     for r in registered
         .iter()
         .filter(|r| r.decrease && r.date > period.last_day())
     {
-        if !candidates.contains(&r.recorder) && in_time(ctx, org, AnyDocRef(r.recorder), period)? {
+        if !candidates.contains(&r.recorder)
+            && in_time(ctx, org, AnyDocRef(r.recorder), period, filings)?
+        {
             candidates.push(r.recorder);
             until = until.max(Period::of(r.date));
         }
@@ -719,6 +731,7 @@ fn own_month(
     org: &Id,
     id: AnyDocRef,
     former: Option<Date>,
+    filings: &mut Filings,
 ) -> Result<Option<Period>> {
     use crate::invoices::documents::incoming_tax_invoice::drawn_on;
     let Some(doc) = ctx.document_opt(&id.id())? else {
@@ -728,7 +741,7 @@ fn own_month(
     if former.is_some_and(|last| month.last_day() <= last) {
         return Ok(None);
     }
-    Ok(in_time(ctx, org, id, month)?.then_some(month))
+    Ok(in_time(ctx, org, id, month, filings)?.then_some(month))
 }
 
 /// Which decrease a registered adjustment of the supplier takes up first.
@@ -749,17 +762,13 @@ fn registered_of(
     through: MomentBound,
     take_up: TakeUp,
     former: Option<Date>,
+    filings: &mut Filings,
 ) -> Result<Vec<Registered>> {
     let mut own_months: Vec<(Id, Option<Period>)> = Vec::new();
     let mut out = Vec::new();
     for m in ctx.movements(
         &MovementQuery::new(REGISTER, *org)
-            .filter(
-                DimFilter::new()
-                    .eq("direction", "IN")
-                    .eq_opt("counterparty", key.counterparty)
-                    .eq_opt("contract", key.contract),
-            )
+            .filter(key.rows().eq("direction", "IN"))
             .through(through),
     )? {
         // Skips the tax invoices of type 14: they are the recipient's own (lines 13.x).
@@ -773,7 +782,7 @@ fn registered_of(
             match known {
                 Some((_, p)) => *p,
                 None => {
-                    let p = own_month(ctx, org, AnyDocRef(m.recorder_id), former)?;
+                    let p = own_month(ctx, org, AnyDocRef(m.recorder_id), former, filings)?;
                     own_months.push((m.recorder_id, p));
                     p
                 }
@@ -810,260 +819,11 @@ fn registered_of(
 /// earlier release, its months closed or filed before the update
 /// ([`crate::model::changed_rules::PRICE_DECREASE_LINE_15`]).
 fn former_rule_through(ctx: &dyn PostingReads, org: &Id) -> Result<Option<Date>> {
-    engine::rule_start::fixed_through(
+    module_sdk_ledger::rule_start::fixed_through(
         ctx,
         org,
         &crate::model::changed_rules::PRICE_DECREASE_LINE_15,
     )
-}
-
-/// Whether a step of the timeline is a decrease line 15 is about: a return of goods, a decrease of
-/// the price (the expert's answer; not through `former`, the last day of the former rule: such a
-/// decrease stays line 14 of the month its adjustment is registered in) or a refund of a
-/// prepayment.
-fn is_decrease(step: &first_event::Step, former: Option<Date>) -> bool {
-    let by_former_rule = former.is_some_and(|last| step.group.moment.date <= last);
-    step.delta().is_negative()
-        && step.group.events.iter().any(|e| match e.kind {
-            EventKind::Return => !by_former_rule || e.adjustment_reason.is_none(),
-            EventKind::Payment => e.gross.is_negative(),
-            EventKind::Shipment
-            | EventKind::Offset
-            | EventKind::Netting
-            | EventKind::NettingAdvance
-            | EventKind::Transfer
-            | EventKind::Held
-            | EventKind::Credit => false,
-        })
-}
-
-/// The walk of a contract through `period` ([`contract_credit`]).
-#[derive(Debug, Default)]
-struct Walk {
-    /// Line 15 of the period and the adjustments it leaves out of line 14.
-    credit: Option<ReturnCredit>,
-    /// What line 15 has reduced through the period and no adjustment has taken up yet
-    /// ([`outstanding`]).
-    outstanding: Vec<(Period, Amount)>,
-    /// What the adjustments registered in the period took up of the line 15 of earlier periods.
-    taken: Vec<TakenUp>,
-}
-
-/// The part of a registered decreasing adjustment that repeats the decrease of the period
-/// `period`, positive.
-#[derive(Debug, Clone, Copy)]
-struct TakenUp {
-    period: Period,
-    adjustment: Id,
-    base: Amount,
-    vat: Amount,
-}
-
-/// The first event and the credit of a contract, as the walk reads them.
-struct Books<'a> {
-    key: ContractKey,
-    steps: &'a [first_event::Step],
-    registered: &'a [Registered],
-    /// Read only when a supply or a prepayment has no tax invoice ([`Supplies::load`]).
-    supplies: Option<Supplies>,
-    /// The last day of the former rule on a decrease of the price ([`is_decrease`]).
-    price_former: Option<Date>,
-    /// The last day of the former rule that did not tell the supplies apart
-    /// ([`crate::model::changed_rules::LINE_15_BY_SUPPLIES`]).
-    former: Option<Date>,
-}
-
-impl<'a> Books<'a> {
-    /// By the rules in force for the organization.
-    fn load(
-        ctx: &dyn PostingReads,
-        org: &Id,
-        key: ContractKey,
-        steps: &'a [first_event::Step],
-        registered: &'a [Registered],
-        price_former: Option<Date>,
-    ) -> Result<Self> {
-        let supplies = Supplies::load(ctx, org, steps, registered, price_former)?;
-        Ok(Self {
-            key,
-            steps,
-            registered,
-            price_former,
-            former: supplies.as_ref().and_then(|s| s.former),
-            supplies,
-        })
-    }
-
-    /// Whether some supply or prepayment bore no credit in a month with a decrease.
-    fn told_apart(&self) -> bool {
-        self.supplies.is_some()
-    }
-}
-
-impl Books<'_> {
-    /// The credit to reduce at the end of `month` that line 15 has not reduced yet (`waiting`):
-    /// `excess` above the first event of the contract or, when some of its supplies bore no credit,
-    /// the excess above the supplies that did ([`supplies`]).
-    fn unreduced(&self, excess: Amount, waiting: &[(Period, Amount)], month: Period) -> Amount {
-        let day = month.last_day();
-        let reduced = |since: Option<Date>| -> Amount {
-            waiting
-                .iter()
-                .filter(|(m, _)| since.is_none_or(|last| m.last_day() > last))
-                .map(|(_, gross)| *gross)
-                .sum()
-        };
-        let by_supplies = match &self.supplies {
-            Some(s) if self.former.is_none_or(|last| day > last) => {
-                s.excess(day, self.former) - reduced(self.former)
-            }
-            Some(_) | None => Amount::ZERO,
-        };
-        (excess - reduced(None))
-            .max_of(by_supplies)
-            .max_of(Amount::ZERO)
-    }
-}
-
-fn contract_credit(books: &Books<'_>, period: Period) -> Walk {
-    match contract_months(books, period).pop() {
-        Some((p, walk)) if p == period => walk,
-        // No movement of the contract through the period means there is nothing to reduce.
-        Some(_) | None => Walk::default(),
-    }
-}
-
-/// Walks a contract month by month from its first movement through `until` and returns each month's
-/// line 15 and what is outstanding at its end. Each month reads only the steps and registrations
-/// through its own last day, so a walk with the data through `until` gives every month the same
-/// result as a walk through that month.
-fn contract_months(books: &Books<'_>, until: Period) -> Vec<(Period, Walk)> {
-    let Books {
-        key,
-        steps,
-        registered,
-        ..
-    } = *books;
-    let mut out = Vec::new();
-    let Some(first) = steps
-        .iter()
-        .map(|s| s.group.moment.date)
-        .chain(registered.iter().map(|r| r.date))
-        .min()
-    else {
-        return out;
-    };
-    if Period::of(first) > until {
-        return out;
-    }
-    let mut month = Period::of(first);
-    // What line 15 has reduced and no registered adjustment has taken up yet (gross), by the period
-    // of the line 15, the oldest first.
-    let mut reduced: VecDeque<(Period, Amount)> = VecDeque::new();
-    loop {
-        let excess = excess_credit(steps, registered, month.last_day());
-        // The decreasing adjustments registered in the month take up what line 15 reduced.
-        let decreases: Vec<&Registered> = registered
-            .iter()
-            .filter(|r| r.decrease && month.contains(r.date))
-            .collect();
-        let mut excluded = Vec::new();
-        let mut reduced_in = None;
-        let mut taken_up: Vec<TakenUp> = Vec::new();
-        for d in &decreases {
-            let mut left = d.gross.abs();
-            let whole = left;
-            // The part `taken` of the adjustment, of its base or VAT.
-            let part = |a: Amount, taken: Amount| {
-                if taken == whole {
-                    a.abs()
-                } else {
-                    Amount::new(a.abs().decimal() * taken.decimal() / whole.decimal())
-                }
-            };
-            while left.is_positive() && !reduced.is_empty() {
-                // The decrease of the adjustment's own month if it came in time for its return,
-                // else the oldest.
-                let i = reduced
-                    .iter()
-                    .position(|(p, _)| Some(*p) == d.own_month)
-                    // saturate: no decrease of its own month waits: the oldest
-                    .unwrap_or(0);
-                let take = reduced[i].1.min_of(left);
-                reduced_in.get_or_insert(reduced[i].0);
-                taken_up.push(TakenUp {
-                    period: reduced[i].0,
-                    adjustment: d.recorder,
-                    base: part(d.base, take),
-                    vat: part(d.vat, take),
-                });
-                reduced[i].1 -= take;
-                left -= take;
-                if reduced[i].1.is_zero() {
-                    reduced.remove(i);
-                }
-            }
-            let taken = whole - left;
-            if taken.is_positive() {
-                excluded.push((d.recorder, part(d.base, taken), part(d.vat, taken)));
-            }
-        }
-        // The returns and refunds of the month: the most line 15 of the month may reduce.
-        let moves: Vec<&first_event::Step> = steps
-            .iter()
-            .filter(|s| month.contains(s.group.moment.date) && is_decrease(s, books.price_former))
-            .collect();
-        let returned: Amount = moves.iter().map(|s| s.delta().abs()).sum();
-        let returned_vat: Amount = moves.iter().map(|s| s.delta_vat()).sum();
-        let earlier: Vec<(Period, Amount)> = reduced.iter().copied().collect();
-        let line = if returned.is_positive() {
-            books.unreduced(excess, &earlier, month).min_of(returned)
-        } else {
-            Amount::ZERO
-        };
-        if line.is_positive() {
-            reduced.push_back((month, line));
-        }
-        let late = books.late(month, excess, &mut reduced);
-        let outstanding: Vec<(Period, Amount)> = reduced.iter().copied().collect();
-        let mut credit = if !line.is_positive() && excluded.is_empty() {
-            None
-        } else {
-            let vat = if line.is_zero() {
-                Amount::ZERO
-            } else if line == returned {
-                returned_vat
-            } else {
-                Amount::new(line.decimal() * returned_vat.decimal() / returned.decimal())
-            };
-            Some(ReturnCredit {
-                key,
-                base: line - vat,
-                vat,
-                date: moves.last().map(|s| s.group.moment.date),
-                moves: moves_of(steps, &moves),
-                pending: earlier,
-                excluded,
-                reduced_in,
-                ..Default::default()
-            })
-        };
-        if let Some(late) = late {
-            credit = Some(late.added_to(credit, books));
-        }
-        out.push((
-            month,
-            Walk {
-                credit,
-                outstanding,
-                taken: taken_up,
-            },
-        ));
-        if month >= until {
-            return out;
-        }
-        month = month.next();
-    }
 }
 
 /// The line 15 `credit` of a contract with the changes of the nomenclature of the month.
@@ -1091,7 +851,7 @@ pub fn contract_lines(
     org: &Id,
     key: ContractKey,
 ) -> Result<Vec<(Period, ReturnCredit)>> {
-    let through = MomentBound::end_of_day(kernel::dates::OPEN_END);
+    let through = MomentBound::end_of_day(OPEN_END);
     let Some(events) = first_event::load(ctx, org, Direction::In, through, Some(key))?.remove(&key)
     else {
         return Ok(Vec::new());
@@ -1101,8 +861,9 @@ pub fn contract_lines(
     }
     let steps = first_event::walk(events);
     let former = former_rule_through(ctx, org)?;
+    let mut filings = Filings::default();
     // The amounts of the line do not depend on which month an adjustment takes up.
-    let registered = registered_of(ctx, org, key, through, TakeUp::Oldest, former)?;
+    let registered = registered_of(ctx, org, key, through, TakeUp::Oldest, former, &mut filings)?;
     let Some(last) = steps
         .iter()
         .map(|s| s.group.moment.date)
@@ -1143,7 +904,7 @@ pub fn open_vat_by_month(
     org: &Id,
 ) -> Result<BTreeMap<ContractKey, Vec<(Period, Amount)>>> {
     let mut out = BTreeMap::new();
-    let through = MomentBound::end_of_day(kernel::dates::OPEN_END);
+    let through = MomentBound::end_of_day(OPEN_END);
     let Line15Contracts {
         decreases: mut keys,
         advances,
@@ -1170,324 +931,11 @@ pub fn open_vat_by_month(
     Ok(out)
 }
 
-/// What a decrease of the credit is of (п. 192.1 абз. 1 ПКУ).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decrease {
-    /// A return of goods.
-    Return,
-    /// A decrease of the price of goods already received.
-    Price,
-    /// A refund of a prepayment (no goods returned).
-    Refund,
-}
-
-/// A tax invoice's share of the line 15 decrease.
-#[derive(Debug, Clone)]
-struct Share {
-    /// The registration of the tax invoice; `None` if no invoice is left for the share.
-    invoice: Option<Id>,
-    /// The period the tax invoice was drawn up in and its non-current-assets flag.
-    key: (Option<Period>, bool),
-    /// The item whose invoice rows the share took; `None` for rows without an item, or a share of
-    /// the invoice as a whole.
-    item: Option<Id>,
-    /// With VAT, positive.
-    gross: Amount,
-    /// The day of the return or refund behind the share.
-    on: Date,
-    /// What the share is of.
-    what: Decrease,
-    /// Whether the share is compensated by liabilities under the mechanism of п. 198.5 ПКУ instead
-    /// of line 15 ([`SelfInvoiced`]): a prepayment refund on an invoice past the term, with the
-    /// option `SELF_INVOICE`.
-    self_invoice: bool,
-    /// The document of the move behind the share.
-    recorder: Id,
-}
-
-/// A registration of the supplier's tax invoice a decrease of the contract may correct.
-struct Candidate {
-    doc: Document,
-    /// The day the supplier drew up the invoice (графа 3.1), used for the order «the latest first».
-    drawn: Date,
-    /// The non-current-assets flag of its rows (графа 3.2).
-    assets: crate::invoices::documents::incoming_tax_invoice::AssetMark,
-    /// Whether it is an invoice on an advance (no purchase is its source): a refund of the
-    /// prepayment corrects it first.
-    advance: bool,
-    left: Unadjusted,
-    /// The last day an adjustment to it can be registered (п. 192.1 абз. 2 ПКУ).
-    last_day: Date,
-}
-
-/// Returns the index of the registration `doc` among the candidates, adding it if new.
-fn candidate(
-    ctx: &dyn engine::PostingReads,
-    cands: &mut Vec<Candidate>,
-    doc: Document,
-    through: Date,
-) -> Result<usize> {
-    use crate::invoices::documents::incoming_tax_invoice::{
-        asset_mark, drawn_on, of_advance, unadjusted,
-    };
-    if let Some(i) = cands.iter().position(|c| c.doc.id == doc.id) {
-        return Ok(i);
-    }
-    cands.push(Candidate {
-        drawn: drawn_on(&doc)?,
-        assets: asset_mark(ctx, &doc)?,
-        advance: of_advance(ctx, &doc)?,
-        left: unadjusted(ctx, &doc, through)?,
-        last_day: crate::queries::buyer_supply::last_adjustment_day(ctx, &doc)?,
-        doc,
-    });
-    Ok(cands.len() - 1)
-}
-
-/// How a contract's line 15 decrease is spread over the supplier's tax invoices.
-///
-/// - **By the goods** (Порядок № 1307 п. 21: the adjustment names the tax invoice it changes;
-///   п. 23: the row of the invoice with «−»; ПКУ пп. «б» пп. 192.1.1: the credit «у зв'язку з
-///   отриманням таких товарів»): a return to the supplier (or a refund «на підставі» it) takes from
-///   the invoices whose rows hold the returned item. An invoice without the nomenclature of its
-///   rows (an advance by a generic row) comes after those with the goods, and an invoice of other
-///   goods is used only when nothing else is left (unverified).
-/// - **Within what is left** of each invoice and of its rows for the item ([`Unadjusted`]: minus
-///   the registered adjustments and minus what line 15 of earlier periods reduced and no adjustment
-///   has taken up yet).
-/// - **The order** among invoices that both hold the goods is
-///   [`crate::invoices::documents::generator::decrease_order`], the rule of the seller's
-///   adjustments: the invoices of the returned supply first, then the contract's other invoices,
-///   the latest first; for a prepayment refund, invoices on an advance first, the latest first.
-///   Тимчасово (unverified): the norm names no order.
-///
-/// A return whose decrease a registered adjustment already makes (line 14) takes nothing while
-/// other returns of the month are left. The shares are scaled to the line's decrease.
-fn shares(
-    ctx: &dyn engine::PostingReads,
-    org: &Id,
-    r: &ReturnCredit,
-    through: Date,
-) -> Result<Vec<Share>> {
-    shares_by(ctx, org, r, through, TakeUp::OwnMonthFirst)
-}
-
-/// [`shares`] of a line computed by the order `take_up`.
-fn shares_by(
-    ctx: &dyn engine::PostingReads,
-    org: &Id,
-    r: &ReturnCredit,
-    through: Date,
-    take_up: TakeUp,
-) -> Result<Vec<Share>> {
-    use crate::invoices::documents::incoming_tax_adjustment::{
-        adjusted_source, returned_purchases, returned_rows,
-    };
-    use crate::invoices::documents::incoming_tax_invoice::{
-        registrations_of, registrations_of_contract,
-    };
-    let line = r.full_gross();
-    if !line.is_positive() {
-        return Ok(Vec::new());
-    }
-    let mut cands: Vec<Candidate> = Vec::new();
-    for d in registrations_of_contract(ctx, org, r.key, through)? {
-        candidate(ctx, &mut cands, d, through)?;
-    }
-    // Subtracts what line 15 of earlier periods reduced and no adjustment has taken up yet.
-    for (p, amount) in &r.pending {
-        let Some(e) = credit_by(ctx, org, *p, take_up, Some(r.key))?
-            .into_iter()
-            .find(|e| e.key == r.key)
-        else {
-            continue;
-        };
-        let earlier = e.full_gross();
-        if !earlier.is_positive() {
-            continue;
-        }
-        for s in shares_by(ctx, org, &e, p.last_day(), take_up)? {
-            let Some(id) = s.invoice else {
-                continue;
-            };
-            let Some(doc) = ctx.document_opt(&id)? else {
-                continue;
-            };
-            let i = candidate(ctx, &mut cands, doc, through)?;
-            cands[i].left.take(
-                s.item,
-                Amount::new(s.gross.decimal() * amount.decimal() / earlier.decimal()),
-            );
-        }
-    }
-    // Returns whose decrease a registered adjustment already makes take nothing, unless nothing
-    // else is left.
-    let mut moves = Vec::new();
-    for m in &r.moves {
-        if !adjusted_source(ctx, org, &AnyDocRef(m.recorder), through)? {
-            moves.push(m.clone());
-        }
-    }
-    if moves.is_empty() {
-        moves = r.moves.clone();
-    }
-    let price_change = |d: &Document| {
-        ctx.app()
-            .document_has(&d.doc_type, crate::model::sources::PRICE_CHANGE)
-    };
-    // A document of the goods of a purchase: a return of them, a decrease of their price.
-    let is_return = |d: &Document| {
-        ctx.app()
-            .document_has(&d.doc_type, crate::model::sources::SUPPLIER_RETURN)
-            || price_change(d)
-    };
-    // With the buyer's-supply option, goods of a tax invoice past the term went back as a supply
-    // (`crate::queries::buyer_supply`), so a return takes only from invoices that an adjustment can
-    // still be registered to.
-    let supply = crate::queries::buyer_supply::is_supply(ctx, org, through)?;
-    let mut out: Vec<Share> = Vec::new();
-    for m in moves {
-        // The option on the day of the refund.
-        let self_invoice = crate::model::policy::VatPolicy::load(ctx, org, m.date)?
-            .refund_past_term
-            == crate::model::policy::RefundPastTerm::SelfInvoice;
-        // Splits the move into its parts: returns of goods (the return itself, the returns of paid
-        // goods that a refund pays back, or the return that a refund is entered «на підставі») and
-        // the refund of a prepayment.
-        let mut parts: Vec<(Option<Document>, Amount, Amount)> = Vec::new();
-        let doc = ctx.document_opt(&m.recorder)?;
-        let based_return = match doc.as_ref().and_then(|d| d.based_on) {
-            Some(b) => ctx.document_opt(&b)?.filter(|b| is_return(b)),
-            None => None,
-        };
-        let vat_of = |part: Amount| {
-            if part == m.gross || m.gross.is_zero() {
-                m.vat
-            } else {
-                Amount::new(m.vat.decimal() * part.decimal() / m.gross.decimal())
-            }
-        };
-        match (doc, based_return) {
-            (Some(d), _) if is_return(&d) => parts.push((Some(d), m.gross, m.vat)),
-            (_, Some(b)) => parts.push((Some(b), m.gross, m.vat)),
-            _ => {
-                let mut rest = m.gross;
-                for (id, part) in &m.returns {
-                    if let Some(ret) = ctx.document_opt(id)? {
-                        parts.push((Some(ret), *part, vat_of(*part)));
-                        rest -= *part;
-                    }
-                }
-                if rest.is_positive() {
-                    parts.push((None, rest, vat_of(rest)));
-                }
-            }
-        }
-        for (ret, gross, vat) in parts {
-            let mut related: Vec<Id> = Vec::new();
-            let wants = match &ret {
-                Some(ret) => {
-                    for purchase in returned_purchases(ret)? {
-                        if let Some(p) = ctx.document_opt(&purchase)? {
-                            for d in registrations_of(ctx, &p)? {
-                                if d.date <= through {
-                                    related.push(d.id);
-                                    candidate(ctx, &mut cands, d, through)?;
-                                }
-                            }
-                        }
-                    }
-                    returned_rows(ctx, ret, gross, vat)?
-                }
-                // A refund of a prepayment: no goods.
-                None => vec![(None, gross)],
-            };
-            let what = match &ret {
-                None => Decrease::Refund,
-                Some(d) if price_change(d) => Decrease::Price,
-                Some(_) => Decrease::Return,
-            };
-            let prepayment = what == Decrease::Refund;
-            let mut order: Vec<usize> = (0..cands.len()).collect();
-            crate::invoices::documents::generator::decrease_order(
-                &mut order,
-                |&i| {
-                    if prepayment {
-                        cands[i].advance
-                    } else {
-                        related.contains(&cands[i].doc.id)
-                    }
-                },
-                |&i| (cands[i].drawn, cands[i].doc.moment()),
-            );
-            for (item, want) in wants {
-                let mut left = want;
-                // Pass 0: invoices with rows of the item (for a part without an item, any invoice
-                // in order); pass 1: invoices without nomenclature; pass 2: the rest (unverified).
-                for pass in 0..3 {
-                    for &i in &order {
-                        if !left.is_positive() {
-                            break;
-                        }
-                        let c = &mut cands[i];
-                        if supply && what == Decrease::Return && c.last_day < m.date {
-                            continue;
-                        }
-                        let (room, of) = match (pass, item) {
-                            (0, Some(_)) => (c.left.of_item(item), item),
-                            (0, None) => (c.left.gross, None),
-                            (1, Some(_)) if !c.left.has_items() => (c.left.gross, None),
-                            (2, Some(_)) => (c.left.gross, item),
-                            _ => (Amount::ZERO, None),
-                        };
-                        let take = left.min_of(room.max_of(Amount::ZERO));
-                        if take.is_positive() {
-                            c.left.take(of, take);
-                            out.push(Share {
-                                invoice: Some(c.doc.id),
-                                key: (Some(Period::of(c.drawn)), c.assets.of_item(of)),
-                                item: of,
-                                gross: take,
-                                on: m.date,
-                                what,
-                                self_invoice: self_invoice && prepayment && c.last_day < m.date,
-                                recorder: m.recorder,
-                            });
-                            left -= take;
-                        }
-                    }
-                }
-                if left.is_positive() {
-                    out.push(Share {
-                        invoice: None,
-                        key: (None, false),
-                        item,
-                        gross: left,
-                        on: m.date,
-                        what,
-                        self_invoice: false,
-                        recorder: m.recorder,
-                    });
-                }
-            }
-        }
-    }
-    // Scales the shares to the line's decrease; the rounding remainder goes to the largest share.
-    let taken: Amount = out.iter().map(|s| s.gross).sum();
-    if taken.is_positive() && taken != line {
-        let by: Vec<Amount> = out.iter().map(|s| s.gross).collect();
-        for (s, g) in out
-            .iter_mut()
-            .zip(crate::domain::sign::allocate(line, &by)?)
-        {
-            s.gross = g;
-        }
-    }
-    Ok(out)
-}
-
 /// The name of the supplier of a contract for the notes of the return.
-pub fn supplier_label(ctx: &dyn engine::BoundedReads, key: ContractKey) -> Result<String> {
+pub fn supplier_label(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: ContractKey,
+) -> Result<String> {
     Ok(match key.counterparty {
         Some(cp) => ctx.repr(&cp.to_string())?.trim().to_string(),
         None => "без контрагента".to_string(),

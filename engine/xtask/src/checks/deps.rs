@@ -49,7 +49,8 @@
 //! side `module-host` depends on `kernel`, `engine` and the contract. A crate of the tier
 //! `extension` (`[package.metadata.oblik] tier`, [`Tier`]) has `module-sdk` as its only normal
 //! dependency, so no engine type is within its reach, and in its tests it may also depend on
-//! `server` and `golden-tests` (the edition it is tested in: the gate A/B lives in the module). It
+//! `module-host` (its harness of the real engine), `server` and `golden-tests` (the edition it is
+//! tested in: the gate A/B lives in the module). It
 //! is never named `mod-*` (the checks of the regulated modules select by that prefix). No crate
 //! depends on an over-ledger module (`<from> -> <module> <kind>`), so the open build is green
 //! without any of them by construction. A module outside the workspace is checked by the same rules
@@ -75,9 +76,10 @@ use crate::workspace::{
 
 /// The contract of an over-ledger module.
 pub const SDK: &str = "module-sdk";
-/// What a crate of the tier `extension` may depend on in its tests besides [`SDK`]: the edition
-/// it is tested in (also any crate `edition-*`).
-pub const EXTENSION_DEV: &[&str] = &[SDK, "server", "golden-tests"];
+/// What a crate of the tier `extension` may depend on in its tests besides [`SDK`]: the harness of
+/// the real engine (`module_host::testing`) and the edition it is tested in (also any crate
+/// `edition-*`).
+pub const EXTENSION_DEV: &[&str] = &[SDK, "module-host", "server", "golden-tests"];
 /// Crates that neither the contract nor an over-ledger module depends on, with any kind of
 /// dependency: the database and the runtime belong to the host.
 pub const EXTENSION_FORBIDDEN: &[&str] = &["rusqlite", "libsqlite3-sys", "tokio"];
@@ -161,12 +163,22 @@ fn allowed(name: &str) -> Result<Option<&'static [&'static str]>, String> {
         // The contract of an over-ledger module and its host side.
         "module-sdk" => &["kernel"],
         "module-host" => &["kernel", "engine", "module-sdk"],
+        // The contract of a ledger module: the names of the engine it may use.
+        "module-sdk-ledger" => &["kernel", "engine", "print", "regforms", "module-sdk"],
         // The editions: the composition roots.
         n if is_edition_crate(n) => return Ok(None),
         // The engine's crates of the whole application: anything but a module or an edition in
         // their normal graph ([`ENGINE_TESTED_WHOLE`], checked in `run`).
         "server" | "golden-tests" => return Ok(None),
-        n if is_module_crate(n) => &["kernel", "engine", "print", "regforms"],
+        // Its contract; the crates behind it only until the module is moved (checks/contract.rs).
+        n if is_module_crate(n) => &[
+            "module-sdk",
+            "module-sdk-ledger",
+            "kernel",
+            "engine",
+            "print",
+            "regforms",
+        ],
         n if is_channel_crate(n) => &["channel", "mcp-protocol"],
         n => {
             return Err(format!(
@@ -574,6 +586,7 @@ mod tests {
                     "sample-module",
                     &[
                         ("module-sdk", Normal),
+                        ("module-host", Dev),
                         ("server", Dev),
                         ("golden-tests", Dev),
                         ("edition-x", Dev),

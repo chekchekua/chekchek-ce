@@ -7,9 +7,12 @@ mod impact_progress_get;
 mod impact_start;
 mod month_close;
 mod month_get;
+mod month_keep;
 mod month_list;
 mod month_preview;
 mod month_reopen;
+mod new_rules_apply;
+mod new_rules_compare;
 mod plan_get;
 mod plan_step;
 mod trial_step;
@@ -23,9 +26,12 @@ pub use impact_progress_get::{ClosingImpactProgressGet, ImpactProgress, ImpactPr
 pub use impact_start::{ClosingImpactStart, ImpactCursor, ImpactInput};
 pub use month_close::{CloseMonthInput, ClosingMonthClose};
 pub use month_get::ClosingMonthGet;
+pub use month_keep::{ClosingMonthKeep, MonthKept};
 pub use month_list::{ClosingMonthList, ClosingStatusInput, OrgYearInput};
 pub use month_preview::{ClosingMonthPreview, MonthStepsInput, OrgPeriodInput};
 pub use month_reopen::ClosingMonthReopen;
+pub use new_rules_apply::{ClosingNewRulesApply, NewRulesApplied, NewRulesInput};
+pub use new_rules_compare::ClosingNewRulesCompare;
 pub use plan_get::{ClosingPlanGet, PlanInput};
 pub use plan_step::{ClosingPlanStep, PlanStepInput};
 pub use trial_step::{ClosingTrialStep, TrialDid, TrialInput, TrialStep};
@@ -139,6 +145,9 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
         .usecase(ClosingMonthPreview)
         .usecase(ClosingMonthClose)
         .usecase(ClosingMonthReopen)
+        .usecase(ClosingMonthKeep)
+        .usecase(ClosingNewRulesCompare)
+        .usecase(ClosingNewRulesApply)
         .job(ClosingYearClose)
         .computation(ClosingImpactStart)
         .usecase(ClosingImpactProgressGet)

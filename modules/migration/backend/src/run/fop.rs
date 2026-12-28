@@ -1,4 +1,4 @@
-//! The balances of an organization that is a ФОП (engine/docs/help/25-migration.md «Залишки ФОП»).
+//! The balances of an organization that is a ФОП (modules/migration/docs/help/25-migration.md «Залишки ФОП»).
 //! They go into the same documents «Введення залишків» as a legal entity's, with the addition that
 //! manual entry of the balances of a ФОП makes (the «Нове підприємство» wizard, `mod-fop` step
 //! `fop_own_funds`), so a migrated ФОП and a manually entered one end up the same:
@@ -16,16 +16,17 @@
 //!   податку».
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::core_docs::{AccountLine as AccountRow, OpeningBalance};
-use engine::kinds::Tax;
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_docs::{AccountLine as AccountRow, OpeningBalance};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
 
 use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{FieldSet, Kind, TypedRow};
+use module_sdk_ledger::typed::{FieldSet, Kind, TypedRow};
 
 use super::Run;
-use super::documents::{DocRow, DocTable, Merge, contribution};
+use super::documents::{DocRow, DocTable, MergedDocument, contribution};
 use crate::report::{Issue, Place};
 
 /// The account of the entrepreneur's own funds in the technical ledger. The wizard uses the same
@@ -53,8 +54,7 @@ impl Run<'_> {
             "рахунок {from}{shown}: для ФОП узято податок «{name}» — на цьому рахунку бувають і власні податки підприємця, і податки за працівників; якщо це інший податок, виберіть його у відповідності рахунку {from} на кроці «Рахунки»"
         );
         if self.report.warnings.iter().any(|w| {
-            w.code == engine::notice::NoticeCatalog::code(N::FopTaxDefault)
-                && w.message.ends_with(&message)
+            w.code == NoticeCatalog::code(N::FopTaxDefault) && w.message.ends_with(&message)
         }) {
             return;
         }
@@ -66,17 +66,14 @@ impl Run<'_> {
     /// Writes the entrepreneur's own funds (see the module documentation): replaces the 401 rows of
     /// the opening document with one row that brings account 00 of both documents to zero. `merges`
     /// are the merged documents of the run (type, merge).
-    pub(super) fn fop_own_funds(&mut self, merges: &mut [(String, Merge)]) -> Result<()> {
+    pub(super) fn fop_own_funds(&mut self, documents: &mut [MergedDocument]) -> Result<()> {
         let mut dr = Amount::ZERO;
         let mut cr = Amount::ZERO;
         let own = OWN_FUNDS_ACCOUNT;
-        for (_, m) in merges.iter() {
-            for r in &m.rows {
+        for document in documents.iter() {
+            for r in &document.merge.rows {
                 for c in contribution(self, r.table, &r.key, &r.row)? {
-                    if c.account.is_empty()
-                        || c.account == own
-                        || self.chart.get(&c.account).is_some_and(|a| a.off_balance)
-                    {
+                    if c.account == own || !self.on_balance(&c.account) {
                         continue;
                     }
                     dr += c.dr;
@@ -84,7 +81,11 @@ impl Run<'_> {
                 }
             }
         }
-        let Some((_, opening)) = merges.iter_mut().find(|(t, _)| t == OpeningBalance::CODE) else {
+        let Some(opening) = documents
+            .iter_mut()
+            .find(|d| d.doc_type == OpeningBalance::CODE)
+            .map(|d| &mut d.merge)
+        else {
             return Ok(());
         };
         let is_own = |r: &DocRow| r.table == DocTable::Accounts && r.key == own;
@@ -156,7 +157,7 @@ impl Run<'_> {
                 account: Some(own.into()),
                 message: format!(
                     "Різницю вступних залишків {} записано як власні кошти підприємця ({} 401) у документі «Введення залишків»: для ФОП це не помилка — бухгалтерський баланс ФОП не складає",
-                    kernel::format_amount_ua(after.abs()),
+                    module_sdk_ledger::kernel::format_amount_ua(after.abs()),
                     if after.is_positive() { "Кт" } else { "Дт" }
                 ),
                 ..Default::default()
@@ -177,9 +178,9 @@ impl Run<'_> {
         self.report.notice(Noticed::of(N::FopIncomeYtd, Issue {
             message: format!(
                 "Облік починається з {}: дохід з 1 січня {} року до цієї дати (з книги обліку доходів) і податок останньої декларації введіть документом «Вступні дані єдиного податку» (Звітність → Вступні дані єдиного податку), якщо ще не ввели — інакше ліміт доходу (п. 291.4 ПКУ) і декларація (п. 296.7 ПКУ) рахуватимуться лише з {}",
-                kernel::format_date_ua(start),
+                module_sdk_ledger::kernel::format_date_ua(start),
                 start.year(),
-                kernel::format_date_ua(start)
+                module_sdk_ledger::kernel::format_date_ua(start)
             ),
             ..Default::default()
         }));
@@ -194,6 +195,6 @@ fn side_text(net_cr: Amount) -> String {
     format!(
         "{} {}",
         if net_cr.is_positive() { "Кт" } else { "Дт" },
-        kernel::format_amount_ua(net_cr.abs())
+        module_sdk_ledger::kernel::format_amount_ua(net_cr.abs())
     )
 }

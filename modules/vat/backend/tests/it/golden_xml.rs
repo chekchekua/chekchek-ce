@@ -7,8 +7,8 @@ use crate::common;
 use std::path::{Path, PathBuf};
 
 use common::{World, id};
-use engine::prelude::*;
-use engine::testing::TestApp;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::TestApp;
 use pretty_assertions::assert_eq;
 
 fn sample_path(folder: &str, file: &str) -> PathBuf {
@@ -20,7 +20,10 @@ fn sample_path(folder: &str, file: &str) -> PathBuf {
 
 fn sample(folder: &str, file: &str) -> (String, Vec<u8>) {
     let bytes = std::fs::read(sample_path(folder, file)).unwrap();
-    (regforms::xml::decode(&bytes).unwrap().0, bytes)
+    (
+        module_sdk_ledger::xml::tree::decode(&bytes).unwrap().0,
+        bytes,
+    )
 }
 
 /// The XML with the samples' signature instead of the program version.
@@ -149,7 +152,7 @@ fn xml1_tax_invoice_is_the_sample() {
     let (text, bytes) = sample("J1201016", "sample.xml");
     let xml = as_sample(f["xml"].as_str().unwrap());
     assert_eq!(xml, text);
-    assert_eq!(regforms::cp1251::encode(&xml), bytes);
+    assert_eq!(module_sdk_ledger::xml::cp1251::encode(&xml), bytes);
 }
 
 #[test]
@@ -179,13 +182,14 @@ fn xml2_adjustment_on_return_is_the_sample() {
     let (text, bytes) = sample("J1201216", "sample.xml");
     let xml = as_sample(f["xml"].as_str().unwrap());
     assert_eq!(xml, text);
-    assert_eq!(regforms::cp1251::encode(&xml), bytes);
+    assert_eq!(module_sdk_ledger::xml::cp1251::encode(&xml), bytes);
 }
 
 /// A supplier VAT payer with its ІПН and a purchase contract.
 fn supplier(w: &mut World, name: &str, edrpou: &str, ipn: &str) -> (Id, Id) {
     let s = common::vat_payer(&mut w.t, name, edrpou, ipn);
-    let c = w.t.contract(w.org, engine::typed::Ref::new(s), "PURCHASE");
+    let c =
+        w.t.contract(w.org, module_sdk_ledger::typed::Ref::new(s), "PURCHASE");
     (s, c)
 }
 
@@ -201,7 +205,7 @@ fn incoming(
     let base_amount: Amount = base.parse().unwrap();
     let gross = base_amount
         + mod_vat::model::rates::vat_on(
-            &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+            &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1)),
             base_amount,
             "20",
         );
@@ -308,11 +312,11 @@ fn xml3_vat_return_of_october_is_the_sample() {
     let (text, bytes) = sample("J0200126", "sample.xml");
     let xml = as_sample(files[0]["xml"].as_str().unwrap());
     assert_eq!(xml, text);
-    assert_eq!(regforms::cp1251::encode(&xml), bytes);
+    assert_eq!(module_sdk_ledger::xml::cp1251::encode(&xml), bytes);
     let (text, bytes) = sample("J0200126", "sample-J0200526.xml");
     let xml = as_sample(files[1]["xml"].as_str().unwrap());
     assert_eq!(xml, text);
-    assert_eq!(regforms::cp1251::encode(&xml), bytes);
+    assert_eq!(module_sdk_ledger::xml::cp1251::encode(&xml), bytes);
 }
 
 #[test]

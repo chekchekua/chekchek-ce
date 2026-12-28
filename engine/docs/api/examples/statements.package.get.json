@@ -118,7 +118,7 @@
               "columns": "…",
               "lines": "…",
               "tables": [],
-              "diagnostics": [],
+              "diagnostics": "…",
               "controls": "…"
             }
           ],
@@ -154,7 +154,8 @@
           "/forms/0/columns": 2,
           "/forms/0/diagnostics": 1,
           "/forms/1/period": 2,
-          "/forms/1/columns": 2
+          "/forms/1/columns": 2,
+          "/forms/1/diagnostics": 1
         }
       },
       "x-source": {

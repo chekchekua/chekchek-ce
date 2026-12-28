@@ -21,9 +21,9 @@
 //!   `finance.lease_straight_line`; [`reports`]: `finance.contracts`, `finance.interest_statement`,
 //!   `finance.lease_disclosure`; [`usecases`]: `finance.*`; the seeder and the print samples
 //!   (`setup`).
-//! * [`ports`]: provides `engine::ports::DebtSettlement`: the payments that the cash module's
-//!   documents post under financial contracts, and the current part of long-term liabilities for
-//!   the closing step 92.
+//! * [`ports`]: provides `module_sdk_ledger::ports::DebtSettlement`: the payments that the cash
+//!   module's documents post under financial contracts, and the current part of long-term
+//!   liabilities for the closing step 92.
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
 #![cfg_attr(
@@ -42,6 +42,7 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 mod print;
@@ -53,7 +54,9 @@ mod sections;
 mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `finance` module.
 pub struct FinanceModule;
@@ -61,15 +64,16 @@ pub struct FinanceModule;
 impl Module for FinanceModule {
     /// Owns the methods `finance.*` and the section `finance` of the accounting policy;
     /// provides the port of the financial contracts (`DebtSettlement`, `ports`).
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(model::MODULE, "Кредити, депозити й оренда")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(model::MODULE, "Кредити, депозити й оренда")
             .applies_to_all("кредити, депозити й оренду може мати будь-яка організація")
                 .version(env!("CARGO_PKG_VERSION"))
                 // Returning the object of a finance lease is its disposal by the fixed assets
                 // module.
-                .requires::<dyn engine::ports::AssetDisposals>()
-.unprinted("finance.lease_return", model::UNPRINTED)
-.unprinted("finance.opening", model::UNPRINTED)
+                .requires::<dyn module_sdk_ledger::ports::AssetDisposals>()
+                // The sales under a lease that are of other services, not of the rent.
+                .uses::<dyn module_sdk_ledger::ports::ServiceIncome>()
+.unprinted("finance.opening", module_sdk_ledger::NoPrintForm::Setup)
         .summary("Графік платежів, відсотки, оренда фінансова й операційна, дивіденди")
         // The text explains why the module has no api.guide recipe and where an agent should
         // look instead (D13).
@@ -80,6 +84,7 @@ impl Module for FinanceModule {
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         model::register(m);
         registers::register(m);
         rules::register(m);

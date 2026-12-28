@@ -1,0 +1,46 @@
+{
+  "method": "ext.list",
+  "examples": [
+    {
+      "name": "Поля й кнопки сервісів",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 61 «Поля й кнопки сервісів»",
+      "params": [],
+      "result": {
+        "name": "result",
+        "value": {
+          "items": [
+            {
+              "service": "wms",
+              "serviceName": "Склад WMS",
+              "active": true,
+              "targetKind": "DOCUMENT",
+              "target": "trade.sales_invoice",
+              "version": 1,
+              "fields": [
+                {
+                  "code": "shipment",
+                  "label": "Номер відвантаження",
+                  "kind": {
+                    "type": "STRING"
+                  }
+                }
+              ],
+              "actions": [
+                {
+                  "code": "reserve",
+                  "label": "Зарезервувати на складі"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 61,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": []
+}

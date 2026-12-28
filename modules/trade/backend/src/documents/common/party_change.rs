@@ -7,10 +7,10 @@
 //! the rights «в обсязі і на умовах, що існували на момент переходу цих прав»; ст. 520, 522: the
 //! new debtor takes the same debt with the objections of the original one; ст. 262: the limitation
 //! period runs on). So the balance keeps its account **(unverified)** and carries the first event
-//! of VAT with it (`engine::settlements::transfer`, `engine::vat::cover::Cover::transfer`). The
-//! replacement itself is not an object of VAT (пп. 196.1.5 ПКУ — відступлення права вимоги,
-//! переведення боргу; пп. 196.1.7 — реорганізація), and the tax invoice of the supply stays with
-//! its buyer (пп. «д» п. 201.1 ПКУ).
+//! of VAT with it (`module_sdk_ledger::settlements::transfer`,
+//! `module_sdk_ledger::vat::cover::Cover::transfer`). The replacement itself is not an object of
+//! VAT (пп. 196.1.5 ПКУ — відступлення права вимоги, переведення боргу; пп. 196.1.7 —
+//! реорганізація), and the tax invoice of the supply stays with its buyer (пп. «д» п. 201.1 ПКУ).
 //!
 //! **Advances.** A succession moves both the advance received and our advance (ЦКУ ст. 104:
 //! everything passes to the successor). By an agreement only the advance received moves, through
@@ -25,11 +25,15 @@
 //! п. 198.5 ПКУ. «Переведення боргу» rejects it (there is no debt). Only hryvnia contracts with
 //! residents are supported.
 
-use engine::format;
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::settlements::{Balance, Deal, Side};
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::deal;
+use module_sdk_ledger::settlements::{Balance, Deal, SettlementAccounts, Side, Transfer};
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::Kind643;
+use module_sdk_ledger::vat::balance_kind;
 
 use crate::documents::claim_assignment::AssignmentRole;
 
@@ -41,6 +45,71 @@ pub(crate) fn hryvnia_resident(deal: &Deal, field: &str, errors: &mut Vec<FieldE
     if deal.foreign() || deal.nonresident {
         errors.push(FieldError::new(field, HRYVNIA_RESIDENT));
     }
+}
+
+/// The error of a contract whose kind is not one of the kinds of `side`.
+fn wrong_kind(
+    ctx: &dyn PostingReads,
+    side: Side,
+    contract: &CatalogItem,
+    path: &str,
+) -> Result<Option<FieldError>> {
+    let kinds = ctx.settlements().contract_kinds(side);
+    let kind = contract.data.read(ContractData::F.kind)?;
+    if kind.is_some_and(|k| kinds.contains(&k.as_str())) {
+        return Ok(None);
+    }
+    Ok(Some(FieldError::new(
+        path,
+        format!(
+            "Договір «{}» не підходить для розрахунків зі стороною «{}»",
+            contract.name,
+            side.label()
+        ),
+    )))
+}
+
+/// The deal of a contract of a row: of the organization and of the counterparty, of a kind of
+/// the side (`module_sdk_ledger::settlements::load_deal` for a row).
+pub(crate) fn row_deal(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+    side: Side,
+    counterparty: Ref<Counterparty>,
+    contract: Ref<Contract>,
+    path: &str,
+    errors: &mut Vec<FieldError>,
+) -> Result<Option<Deal>> {
+    let item = ctx.catalog_item_of(
+        <module_sdk_ledger::kinds::Contract as module_sdk_ledger::typed::Kind>::CODE,
+        &contract.id(),
+    )?;
+    let c = ContractData::F;
+    let before = errors.len();
+    if item.org.is_some_and(|o| o != doc.org) {
+        errors.push(FieldError::new(
+            path,
+            format!(
+                "Договір «{}» укладено іншою організацією. Оберіть договір цієї організації.",
+                item.name
+            ),
+        ));
+    }
+    if item.data.read(c.counterparty)?.map(|r| r.id()) != Some(counterparty.id()) {
+        errors.push(FieldError::new(
+            path,
+            format!(
+                "Договір «{}» укладено з іншим контрагентом. Оберіть договір контрагента «{}».",
+                item.name,
+                ctx.repr(&counterparty.to_string())?
+            ),
+        ));
+    }
+    errors.extend(wrong_kind(ctx, side, &item, path)?);
+    if errors.len() > before {
+        return Ok(None);
+    }
+    Ok(Some(deal::deal_of(ctx, counterparty.id(), &item)?))
 }
 
 /// The amount is above zero.
@@ -180,22 +249,19 @@ pub(crate) fn advance_vat(
 ) -> Result<()> {
     let (account, vat_account) = match side {
         Side::Customer => (
-            engine::acc::TAX_LIABILITIES.code(),
-            engine::acc::TAX_LIABILITIES.account(),
+            module_sdk_ledger::acc::TAX_LIABILITIES.code(),
+            module_sdk_ledger::acc::TAX_LIABILITIES.account(),
         ),
         Side::Supplier => (
-            engine::acc::TAX_CREDIT.code(),
-            engine::acc::TAX_CREDIT.account(),
+            module_sdk_ledger::acc::TAX_CREDIT.code(),
+            module_sdk_ledger::acc::TAX_CREDIT.account(),
         ),
     };
     // The VAT of an advance passes as «ПДВ авансу» on both sides, at most the balance of that kind
     // of the original party: a decrease waiting for its adjustment and the goods at an agent stay
     // with the contract of the tax invoice they belong to.
     let kind = match side {
-        Side::Customer => Some(engine::vat::balance_kind::kind_id(
-            ctx,
-            engine::vat::Kind643::Advance,
-        )?),
+        Side::Customer => Some(balance_kind::kind_id(ctx, Kind643::Advance)?),
         Side::Supplier => None,
     };
     let mut query = AccountQuery::new(account)
@@ -244,50 +310,79 @@ pub(crate) fn no_advance(balance: &Balance, field: &str) -> Option<FieldError> {
     })
 }
 
-/// The subconto of an other-settlements account (377, 685): the counterparty and, if given, the
-/// contract (Інструкція № 291).
-pub(crate) fn other_subs(
-    counterparty: Ref<Counterparty>,
-    contract: Option<Ref<Contract>>,
-) -> Vec<String> {
-    let mut subs = vec![counterparty.to_string()];
-    if let Some(c) = contract {
-        subs.push(c.to_string());
-    }
-    subs
+/// A party to other settlements (377 / 685) with its contract, if one is given.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OtherParty {
+    pub counterparty: Ref<Counterparty>,
+    pub contract: Option<Ref<Contract>>,
 }
 
-/// Checks the contract of a party to other settlements (377 / 685): if one is given, it must be a
-/// contract of that counterparty.
-pub(crate) fn other_contract(
-    ctx: &dyn PostingReads,
-    counterparty: Ref<Counterparty>,
-    contract: Option<Ref<Contract>>,
-    field: &str,
-    errors: &mut Vec<FieldError>,
-) -> Result<Option<Ref<Contract>>> {
-    let Some(c) = contract else {
-        return Ok(None);
-    };
-    let item = ctx.catalog_item_of(
-        <engine::kinds::Contract as engine::typed::Kind>::CODE,
-        &c.id(),
-    )?;
-    let owner = item
-        .data
-        .read(engine::core_catalogs::ContractData::F.counterparty)?
-        .map(|r| r.id());
-    if owner != Some(counterparty.id()) {
-        errors.push(FieldError::new(
-            field,
-            format!(
-                "Договір «{}» укладено з іншим контрагентом. Оберіть договір контрагента «{}».",
-                item.name,
-                ctx.repr(&counterparty.to_string())?
-            ),
-        ));
+impl OtherParty {
+    /// The contract, if given, must be a contract of that counterparty: otherwise an error of
+    /// `field`.
+    pub fn read(
+        ctx: &dyn PostingReads,
+        counterparty: Ref<Counterparty>,
+        contract: Option<Ref<Contract>>,
+        field: &str,
+        errors: &mut Vec<FieldError>,
+    ) -> Result<Self> {
+        let party = OtherParty {
+            counterparty,
+            contract,
+        };
+        let Some(c) = contract else {
+            return Ok(party);
+        };
+
+        let item = ctx.catalog_item_of(Contract::CODE, &c.id())?;
+        let owner = item.data.read(ContractData::F.counterparty)?;
+        if owner.map(|r| r.id()) != Some(counterparty.id()) {
+            errors.push(FieldError::new(
+                field,
+                format!(
+                    "Договір «{}» укладено з іншим контрагентом. Оберіть договір контрагента «{}».",
+                    item.name,
+                    ctx.repr(&counterparty.to_string())?
+                ),
+            ));
+        }
+        Ok(party)
     }
-    Ok(Some(c))
+
+    /// The subconto of an other-settlements account: the counterparty and, if given, the contract.
+    pub fn subs(&self) -> Vec<String> {
+        let mut subs = vec![self.counterparty.to_string()];
+        if let Some(c) = self.contract {
+            subs.push(c.to_string());
+        }
+        subs
+    }
+}
+
+/// The balance of the contract of `deal` on `side` just before the document.
+pub(crate) fn balance_before(ctx: &PostingCtx<'_>, deal: &Deal, side: Side) -> Result<Balance> {
+    super::settlement_balance(
+        ctx,
+        Ref::new(deal.counterparty),
+        Ref::new(deal.contract),
+        side,
+    )
+}
+
+/// Moves a debt or an advance from one contract to another: the entry and the two movements of
+/// `settlements`.
+pub(crate) fn move_settlement(
+    set: &mut MovementSet,
+    accounts: &SettlementAccounts,
+    transfer: &Transfer<'_>,
+    content: String,
+) {
+    let (entry, movements) = module_sdk_ledger::settlements::transfer(accounts, transfer, content);
+    set.entry(entry);
+    for m in movements {
+        set.movement(m);
+    }
 }
 
 /// Returns the messages of a validation error; any other error is passed back.

@@ -3,16 +3,20 @@
 //! of its variant). A rule of `validate` that a choice link mirrors keeps its own message (the
 //! texts are the same).
 
-use engine::prelude::*;
-use engine::settlements::Side;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::settlements::main_contract;
+use module_sdk_ledger::{ProfileFlag, Visibility};
 
-use engine::core_catalogs::ContractData;
-use engine::meta::Condition;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::meta::Condition;
 
 use super::shared::MoneyShared;
-use super::{INVOICE_FIELD, MoneyDocSpec, OP_KEY};
+use super::{MoneyDocSpec, OP_KEY};
 use crate::model::ops::Op;
-use engine::cash::HolderKind;
+use module_sdk_ledger::cash::{HolderKind, PaidDealView};
 
 /// Codes of the operations of `s` satisfying `pred` (for `visibleWhen` / `when`).
 fn op_codes(s: &MoneyDocSpec, pred: impl Fn(Op) -> bool) -> Vec<&'static str> {
@@ -76,9 +80,7 @@ pub(crate) fn contract_choices(f: FieldMeta, s: &MoneyDocSpec) -> FieldMeta {
                 }
             }),
     );
-    if s.has_invoice() {
-        f = f.derived(super::recalc::INVOICE_CONTRACT_RULE, &[INVOICE_FIELD]);
-    }
+    f = f.derived(super::recalc::INVOICE_CONTRACT_RULE, &[s.invoice_field()]);
     // A blank contract of a payment to a supplier or from a buyer means the «Основний договір»
     // while the counterparty has no debt or advance under its other contracts, so the operations
     // with a settlement side do not mark the field required. A loan, a lease or a deposit keep the
@@ -88,7 +90,7 @@ pub(crate) fn contract_choices(f: FieldMeta, s: &MoneyDocSpec) -> FieldMeta {
         .required_when
         .take()
         .and_then(|c| without_values(c, OP_KEY, &sided));
-    engine::settlements::main_contract::unsettled_field(f.auto_fill())
+    main_contract::unsettled_field(f.auto_fill())
 }
 
 /// Removes the values `drop` of `field` from the `{field, in}` parts of `cond`. A part left with no
@@ -115,6 +117,23 @@ fn without_values(cond: Condition, field: &str, drop: &[&str]) -> Option<Conditi
     Some(cond)
 }
 
+/// The choice links of the supplier's invoice that a payment pays («Списання з банківського рахунку»
+/// and the ВКО): filtered by the counterparty of the payment and, softly, by its contract.
+pub(crate) fn supplier_invoice_choices(f: FieldMeta) -> FieldMeta {
+    f.choice(
+        ChoiceParam::field(
+            PaidDealView::F.counterparty.name(),
+            MoneyShared::F.counterparty,
+        )
+        .message("Рахунок {value} виставив інший контрагент"),
+    )
+    .choice(
+        ChoiceParam::field(PaidDealView::F.contract.name(), MoneyShared::F.contract)
+            .soft()
+            .message("Рахунок {value} виставлено за іншим договором"),
+    )
+}
+
 /// The choice links of the corresponding account: a loan on 50 / 60, a leaf account.
 pub(crate) fn corr_account_choices(f: FieldMeta) -> FieldMeta {
     f.choice(
@@ -126,7 +145,7 @@ pub(crate) fn corr_account_choices(f: FieldMeta) -> FieldMeta {
             .message("Для кредиту (позики) оберіть рахунок класу 50 або 60, а не {value}"),
     )
     .choice(
-        ChoiceParam::value(engine::meta::LEAF_PARAM, Value::Bool(true))
+        ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, Value::Bool(true))
             .message("Рахунок {value} має субрахунки — оберіть субрахунок"),
     )
 }
@@ -139,7 +158,9 @@ pub(super) fn meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
         // The totals of the settlement plan (`recalc`).
         .totals_of::<super::model::MoneyTotals>()
         .total_labels(&super::model::MoneyTotals::LABELS)
-        .fields(advance_rate_by_states(salary_by_permission((s.header)())))
+        .fields(advance_rate_by_states(operations_by_profile(
+            salary_by_permission((s.header)()),
+        )))
 }
 
 /// The server alone decides whether «Ставка ПДВ авансу» is shown (`recalc::vat_rate_states`: a
@@ -168,11 +189,52 @@ fn salary_by_permission(mut fields: Vec<FieldMeta>) -> Vec<FieldMeta> {
     for f in fields.iter_mut().filter(|f| f.name == OP_KEY) {
         for v in f.enum_values.iter_mut().flatten() {
             if v.value == Op::SalaryPayment.code() {
-                *v = std::mem::take(v).requires(Cap::SalaryPayout, engine::access::DocAction::Post);
+                *v = std::mem::take(v).requires(Cap::SalaryPayout, DocAction::Post);
             }
         }
     }
     fields
+}
+
+/// The operations that only some organizations have: the electronic account of VAT belongs to a payer
+/// of VAT (п. 200¹.2 ПКУ), the dividends to a legal entity (a ФОП has no participants; Закон
+/// № 2275-VIII ст. 26).
+fn operations_by_profile(mut fields: Vec<FieldMeta>) -> Vec<FieldMeta> {
+    for f in fields.iter_mut().filter(|f| f.name == OP_KEY) {
+        for v in f.enum_values.iter_mut().flatten() {
+            let (visible, reason) = if v.value == Op::VatAccountTopup.code() {
+                (
+                    Visibility::flag(ProfileFlag::VatPayer),
+                    "організація не є платником ПДВ",
+                )
+            } else if v.value == Op::DividendPayment.code() {
+                (
+                    Visibility::legal_entity(),
+                    "дивіденди виплачує лише юридична особа",
+                )
+            } else {
+                continue;
+            };
+            *v = std::mem::take(v).visible(visible, reason);
+        }
+    }
+    fields
+}
+
+/// The documents of other modules a money document pays (an invoice or a sale of a customer, a
+/// purchase), by capability: the module works without them.
+fn paid_bases(m: DocumentTypeMeta, side: Side) -> DocumentTypeMeta {
+    match side {
+        Side::Customer => m
+            .based_on_capability(Cap::InvoiceForPayment)
+            .based_on_capability(Cap::Supply(Side::Customer))
+            .based_on_capability(Cap::SupplyReturn(Side::Supplier))
+            .based_on_capability(Cap::AssetSale),
+        Side::Supplier => m
+            .based_on_capability(Cap::SupplierInvoiceForPayment)
+            .based_on_capability(Cap::Supply(Side::Supplier))
+            .based_on_capability(Cap::SupplyReturn(Side::Customer)),
+    }
 }
 
 /// The type of a money document without its fields.
@@ -186,20 +248,13 @@ fn type_meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
         .based_on(s.based_on)
         // A payment «на підставі» an invoice or a sale pays the deal of its base, and a refund «на
         // підставі» a payment returns the money of that payment's deal.
-        .capability(Cap::Basis(engine::caps::BasisDeal::Sets));
+        .capability(Cap::Basis(BasisDeal::Sets));
     // The cash orders ПКО / ВКО are numbered continuously (Положення НБУ № 148 п. 33 розд. III;
     // `engine.document_numbering_continuous`).
     if s.holder == HolderKind::Cash {
         m = m.capability(Cap::ContinuousNumbering);
     }
-    // The documents of other modules it pays (an invoice or a sale of a customer, a purchase),
-    // by capability: the module works without them.
-    m = match s.pays() {
-        Side::Customer => m
-            .based_on_capability(Cap::InvoiceForPayment)
-            .based_on_capability(Cap::Supply(Side::Customer)),
-        Side::Supplier => m.based_on_capability(Cap::Supply(Side::Supplier)),
-    };
+    m = paid_bases(m, s.pays());
     // A payment «на підставі» an invoice for payment is a payment by the buyer named on the
     // invoice: the invoice gives the VAT of the advance (п. 187.1 «а», 193.1 ПКУ) and receives its
     // paid status, and another payer means another payment (Положення № 88 п. 4.8, 4.9). A sale or
@@ -226,18 +281,33 @@ fn type_meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
                 .message("«{base}» відвантажено покупцеві «{expected}»: оплата на підставі реалізації — це оплата цього покупця, а не «{value}»"),
         );
     }
+    // A payment «на підставі» a supplier's invoice pays that supplier: the invoice gives the deal of
+    // the settlements and of the tax credit (п. 198.2 ПКУ), and gets its paid status.
+    if s.pays() == Side::Supplier {
+        m = m.base_side(
+            BaseSide::header(MoneyShared::F.counterparty)
+                .of_capability(Cap::SupplierInvoiceForPayment)
+                .fixed()
+                .message("«{base}» виставив постачальник «{expected}»: оплата на підставі рахунку — це оплата цьому постачальникові, а не «{value}»"),
+        );
+    }
     // The payment of the dividends a decision of the participants accrued (mod-finance).
     if s.ops.contains(&Op::DividendPayment) {
         m = m.based_on_capability(Cap::DividendsAccrual);
     }
+    // The cash order of the surplus or the shortage a count of the desk found (mod-closing).
+    if s.holder == HolderKind::Cash {
+        m = m.based_on_capability(Cap::CashCount);
+    }
     // The other bases (a purchase for the payment to its supplier, a receipt for its refund, an
-    // advance report for the remainder or the overspending, an accrual of dividends) only fill the
+    // advance report for the remainder or the overspending, an accrual of dividends, a count of the
+    // cash desk) only fill the
     // operation, the counterparty or the employee, the contract and the amount. The settlements are
     // booked by the counterparty, the contract and the employee of the payment; a refund decreases
     // the VAT by the invoices of the refund's contract (`mod-vat` `lookup::invoices_for_decrease`);
     // the rows of a base become the rows of a tax invoice on the advance only if the payment pays
     // that base (`templates::templates_for`).
-    m = m.base_side_none("a purchase, a receipt refunded, an advance report or an accrual of dividends only fills the operation, the counterparty or the employee, the contract and the amount; the settlements are booked by the fields of the payment, the VAT of a refund by the invoices of its own contract");
+    m = m.base_side_none("a purchase, a receipt refunded, an advance report, an accrual of dividends or a count of the cash desk only fills the operation, the counterparty or the employee, the contract and the amount; the settlements are booked by the fields of the payment, the VAT of a refund by the invoices of its own contract");
     // The date relative to the base. A payment of an invoice, a sale or a purchase dated before it
     // is a legal advance (prepayment): the settlements are kept by dates, the payment is set off
     // against the debt on the date of the base (Інструкція № 291, рахунки 36, 63, 37, 68), and its
@@ -246,13 +316,24 @@ fn type_meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
         Side::Customer => m.base_date(
             BaseDate::may_precede("a payment of an invoice or a sale before it is an advance of the buyer, set off against the debt on the date of the sale by the settlements kept by dates")
                 .of_capability(Cap::InvoiceForPayment)
-                .of_capability(Cap::Supply(Side::Customer)),
+                .of_capability(Cap::Supply(Side::Customer))
+                .of_capability(Cap::AssetSale),
         ),
         Side::Supplier => m.base_date(
-            BaseDate::may_precede("a payment of a purchase before it is an advance to the supplier, set off against the debt on the date of the purchase by the settlements kept by dates")
+            BaseDate::may_precede("a payment of an invoice or a purchase before it is an advance to the supplier, set off against the debt on the date of the purchase by the settlements kept by dates")
+                .of_capability(Cap::SupplierInvoiceForPayment)
                 .of_capability(Cap::Supply(Side::Supplier)),
         ),
     };
+    // The money of a return is given back when the return has made it due.
+    m = m.base_date(
+        BaseDate::consumes("повертають кошти за товар, повернутий цим документом").of_capability(
+            Cap::SupplyReturn(match s.pays() {
+                Side::Customer => Side::Supplier,
+                Side::Supplier => Side::Customer,
+            }),
+        ),
+    );
     // An advance report only fills the employee and the amount: 372 is kept by the employee, and a
     // return of the remainder or a reimbursement made before the report is an advance that the
     // report settles.
@@ -271,6 +352,13 @@ fn type_meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
                 .message("Повернення коштів введено на підставі «{base}», а його дата {date} — раніша: {reason}, до {baseDate} їх ще не отримано. Поставте дату не ранішу за {baseDate}"),
         );
     }
+    // The cash is received the day it is taken from the bank or later.
+    if s.based_on.contains(&"cash.bank_payment") {
+        m = m.base_date(
+            BaseDate::consumes("оприбутковують готівку, зняту цим списанням")
+                .of(&["cash.bank_payment"]),
+        );
+    }
     // Dividends are paid after the decision of the participants has accrued them (Закон «Про
     // товариства з обмеженою та додатковою відповідальністю» ст. 26 ч. 4: paid by the decision on
     // the dividends), not before it.
@@ -278,6 +366,14 @@ fn type_meta(s: &MoneyDocSpec) -> DocumentTypeMeta {
         m = m.base_date(
             BaseDate::consumes("виплачують дивіденди, нараховані цим рішенням")
                 .of_capability(Cap::DividendsAccrual),
+        );
+    }
+    // The surplus is received and the shortage written off after the count that found them
+    // (Положення НБУ № 148 розд. IV п. 46).
+    if s.holder == HolderKind::Cash {
+        m = m.base_date(
+            BaseDate::consumes("оформлюють лишок або нестачу, які виявила ця інвентаризація каси")
+                .of_capability(Cap::CashCount),
         );
     }
     m
@@ -355,7 +451,7 @@ mod tests {
         assert!(!purpose.required);
         assert_eq!(
             purpose.required_when,
-            Some(engine::meta::Condition::field_not_in(
+            Some(module_sdk_ledger::meta::Condition::field_not_in(
                 crate::documents::bank_payment::model::BankPaymentHeader::F.operation,
                 &[""]
             ))

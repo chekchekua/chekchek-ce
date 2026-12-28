@@ -488,10 +488,7 @@ impl ReadCtx<'_> {
         };
         let mut warnings = crate::notice::Notices::default();
         for (org, lock) in locks {
-            let name = self
-                .catalog_item_opt(&org)?
-                .map(|o| o.name)
-                .unwrap_or_default();
+            let name = self.catalog_item(&org)?.name;
             warnings.put(crate::platform::notice::Notice::new(
                 crate::platform::notices::PlatformNotice::RateInClosedPeriod,
                 format!(
@@ -533,6 +530,16 @@ pub(crate) enum InfoWriter {
     /// Unknown (a write outside a module call: a test, a database seeder) or a trial pass: not
     /// judged.
     Unknown,
+}
+
+impl InfoWriter {
+    /// The module that writes, or an unknown writer if the platform has no module for the call.
+    fn of_module(module: Option<&str>) -> Self {
+        match module {
+            Some(module) => InfoWriter::Module(module.to_string()),
+            None => InfoWriter::Unknown,
+        }
+    }
 }
 
 /// The information registers documents of other modules record through a port of the owner
@@ -702,21 +709,18 @@ impl<'a> WriteCtx<'a> {
         let scope = self.integrity_state().ledger.scopes.last().cloned();
         match scope {
             Some(DerivedWriter::Trial) => InfoWriter::Unknown,
-            Some(DerivedWriter::Calculator { code, .. }) => app
-                .calculator_module(&code)
-                .map_or(InfoWriter::Unknown, |m| InfoWriter::Module(m.to_string())),
-            Some(DerivedWriter::Step { code, .. }) => app
-                .closing_step_module(&code)
-                .map_or(InfoWriter::Unknown, |m| InfoWriter::Module(m.to_string())),
+            Some(DerivedWriter::Calculator { code, .. }) => {
+                InfoWriter::of_module(app.calculator_module(&code))
+            }
+            Some(DerivedWriter::Step { code, .. }) => {
+                InfoWriter::of_module(app.closing_step_module(&code))
+            }
             // `Extension::after` records the registers of the extension's module
             Some(DerivedWriter::After { module, .. }) => InfoWriter::Module(module),
-            None => self
-                .integrity_state()
-                .ledger
-                .modules
-                .last()
-                .cloned()
-                .map_or(InfoWriter::Unknown, InfoWriter::Module),
+            None => {
+                let running = self.integrity_state().ledger.modules.last();
+                InfoWriter::of_module(running.map(String::as_str))
+            }
         }
     }
 
@@ -736,11 +740,16 @@ impl<'a> WriteCtx<'a> {
             .prepare_cached("SELECT type FROM pri_core_documents WHERE id = ?1")?
             .query_row([recorder], |r| r.get(0))
             .optional()?;
-        Ok(ty
-            .and_then(|t| app.document_meta(&t).map(|m| (m.module.clone(), t)))
-            .map_or(InfoWriter::Unknown, |(module, doc_type)| {
-                InfoWriter::Document { module, doc_type }
-            }))
+        let Some(doc_type) = ty else {
+            return Ok(InfoWriter::Unknown);
+        };
+        Ok(match app.document_meta(&doc_type) {
+            Some(meta) => InfoWriter::Document {
+                module: meta.module.clone(),
+                doc_type,
+            },
+            None => InfoWriter::Unknown,
+        })
     }
 
     /// [`INFO_WRITTEN_BY_OWNER`]: the writer must be the module that registered the register (`AppBuilder::info_register`) or the posting of a document whose capability the owner lets record it ([`AppBuilder::document_records_info`]). A register that nobody registered has no owner to protect and is not judged here: D11 rejects a new record of it ([`WriteCtx::write_info`]), and records that an older program left in a database may still be deleted.
@@ -749,7 +758,7 @@ impl<'a> WriteCtx<'a> {
         register: &str,
         org: Option<&Id>,
         period: NaiveDate,
-        recorder: Option<&Id>,
+        recorder: Option<AnyDocRef>,
         writer: &InfoWriter,
     ) -> Result<()> {
         let app = self.app();
@@ -806,7 +815,7 @@ impl<'a> WriteCtx<'a> {
             finding = finding.org(*o);
         }
         if let Some(r) = recorder {
-            finding = finding.document(*r);
+            finding = finding.document(r.id());
         }
         self.write_rule_violation(
             INFO_WRITTEN_BY_OWNER,
@@ -826,7 +835,7 @@ impl<'a> WriteCtx<'a> {
         register: &str,
         org: Option<&Id>,
         period: NaiveDate,
-        recorder: Option<&Id>,
+        recorder: Option<AnyDocRef>,
         writer: &InfoWriter,
     ) -> Result<()> {
         let who = match writer {
@@ -847,7 +856,7 @@ impl<'a> WriteCtx<'a> {
             finding = finding.org(*o);
         }
         if let Some(r) = recorder {
-            finding = finding.document(*r);
+            finding = finding.document(r.id());
         }
         self.write_rule_violation(INFO_WRITTEN_BY_OWNER, finding, Error::internal(text))
     }
@@ -862,7 +871,7 @@ impl<'a> WriteCtx<'a> {
         period: NaiveDate,
         dims: &[&str],
         value: Value,
-        recorder: Option<&Id>,
+        recorder: Option<AnyDocRef>,
     ) -> Result<()> {
         let writer = self.direct_info_writer();
         self.judge_info_writer(register, org, period, recorder, &writer)?;
@@ -873,7 +882,7 @@ impl<'a> WriteCtx<'a> {
                 org,
                 period,
                 dims,
-                recorder: recorder.copied().map(AnyDocRef),
+                recorder,
                 author,
                 replays: true,
             },
@@ -956,6 +965,7 @@ impl<'a> WriteCtx<'a> {
             author,
             replays,
         } = write;
+        let written_for = recorder;
         let recorder: Option<&Id> = recorder.as_ref().map(|r| &r.0);
         if self.app().info_register_module(register).is_none()
             && !CORE_API_REGISTERS.contains(&register)
@@ -993,7 +1003,7 @@ impl<'a> WriteCtx<'a> {
         // `engine.period_lock_movements` (Закон № 996-XIV ст. 9 ч. 5, 7): a record of an
         // organization valid from a locked day
         if let Some(o) = org {
-            self.guard_locked_info(o, period, recorder.copied().map(AnyDocRef))?;
+            self.guard_locked_info(o, period, written_for)?;
         }
         if let Some(r) = recorder {
             self.integrity_before_write(r)?;
@@ -1054,7 +1064,7 @@ impl<'a> WriteCtx<'a> {
             // The journal seals the records of a document with its rows (`digest::INFO_SOURCE`).
             self.touch(r);
         }
-        self.note_info(register, org, period, recorder, replays)?;
+        self.note_info(register, org, period, written_for, replays)?;
         Ok(())
     }
 
@@ -1066,14 +1076,14 @@ impl<'a> WriteCtx<'a> {
         register: &str,
         org: Option<&Id>,
         period: NaiveDate,
-        recorder: Option<&Id>,
+        recorder: Option<AnyDocRef>,
         replays: bool,
     ) -> Result<()> {
         let recorded: Option<NaiveDate> = match recorder {
             Some(r) => self
                 .conn()
                 .prepare_cached("SELECT date FROM pri_core_documents WHERE id = ?1")?
-                .query_row([r], |row| row.get(0))
+                .query_row([r.id()], |row| row.get(0))
                 .optional()?,
             None => None,
         };
@@ -1241,7 +1251,13 @@ impl<'a> WriteCtx<'a> {
             self.touch(recorder);
         }
         for (register, org, period) in changed {
-            self.note_info(&register, org.as_ref(), period, Some(recorder), true)?;
+            self.note_info(
+                &register,
+                org.as_ref(),
+                period,
+                Some(AnyDocRef(*recorder)),
+                true,
+            )?;
         }
         Ok(gone)
     }

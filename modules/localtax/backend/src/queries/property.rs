@@ -2,10 +2,10 @@
 //! January and the surcharge of пп. 266.7.1-1 ПКУ for the arithmetic of
 //! [`crate::domain::property`].
 
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use super::communities::Communities;
 use crate::domain::property::{self, EstateYear, Problem};

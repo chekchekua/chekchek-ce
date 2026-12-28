@@ -144,11 +144,21 @@ pub(crate) fn dims_problem(chart: &Chart, e: &GlEntry) -> Option<(String, Vec<St
 
 /// `engine.allocation_kind` of an entry: what is wrong, without the title of the entry.
 pub(crate) fn allocation_problem(chart: &Chart, e: &GlEntry) -> Option<String> {
+    let keys_differ = (&e.dr_sub, e.dr_carrier, e.dr_dims) != (&e.cr_sub, e.cr_carrier, e.cr_dims);
+    allocation_problem_of(chart, e, keys_differ)
+}
+
+/// [`allocation_problem`] of an entry whose cost objects are not resolved yet (a row of a form):
+/// the caller says whether the keys of its sides differ.
+pub(crate) fn allocation_problem_of(
+    chart: &Chart,
+    e: &GlEntry,
+    keys_differ: bool,
+) -> Option<String> {
     let wip = [acc::PRODUCTION.any(), acc::PRODUCTION_DEFECTS.any()];
     let same_wip = !e.dr.is_empty()
         && e.dr == e.cr
         && wip.iter().any(|a| chart.is_under(e.dr.code(), a.code()));
-    let keys_differ = (&e.dr_sub, e.dr_carrier, e.dr_dims) != (&e.cr_sub, e.cr_carrier, e.cr_dims);
     let allocation = e.kind == Some(EntryKind::Allocation);
     if allocation == (same_wip && keys_differ) {
         return None;

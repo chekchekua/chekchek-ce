@@ -15,15 +15,15 @@ pub use model::{
     DiscrepancyRow, MilitaryReconciliationHeader, MilitaryReconciliationTables, ReconciliationKind,
 };
 
-use chrono::Datelike;
-use engine::document::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, Ref, TypedRow};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::model::catalogs::person::{MilitaryCategory, MilitaryRow, VodKind};
 use crate::hr::queries::military::registered_on;
 
@@ -39,7 +39,7 @@ pub const RECONCILIATION_KINDS: &[(&str, &str)] = &[
     ("ELECTRONIC", "Електронне звіряння через Дію (додаток 28-1)"),
 ];
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звіряння військового обліку».
     pub MilitaryReconciliation = MILITARY_RECONCILIATION
 );
@@ -64,7 +64,7 @@ impl DocumentType for MilitaryReconciliation {
 
     fn check(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -101,17 +101,16 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
     let (h, f) = (MilitaryReconciliationHeader::F, DiscrepancyRow::F);
     let internal = doc.header.read(h.kind)? == Some(ReconciliationKind::Internal);
     let tck = doc.header.read(h.tck)?.map(|r| r.id());
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
-    let year_ago = doc.date.with_year(doc.date.year() - 1).unwrap_or(doc.date);
+
+    // The same day a year ago; 28 February for 29 February.
+    let year_ago = dates::add_years(doc.date, -1);
     let mut rows = Vec::new();
     for (emp, m) in registered_on(ctx, &doc.org, doc.date)? {
         // The row of «Військовий облік» on the card (a draft: every field may be blank).
         // saturate(input): `fill` reads the input of a form, a card or a draft before it is saved;
         // the generic check of the save names a malformed field
         let m = MilitaryRow::read_draft(&m).value;
-        // saturate: text for the user: a missing value shows as empty text
-        let blank = |v: &Option<String>| v.as_deref().unwrap_or_default().is_empty();
+        let blank = |v: &Option<String>| v.as_deref().or_blank().is_empty();
         let own_tck = m.tck.map(|r| r.id());
         if !internal && tck.is_some() && own_tck.is_some() && own_tck != tck {
             continue;
@@ -149,14 +148,14 @@ pub fn fill(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
     Ok(())
 }
 
-/// The invariants of the reconciliation (`engine::typed::DocInvariants`): the ТЦК of a
+/// The invariants of the reconciliation (`module_sdk_ledger::typed::DocInvariants`): the ТЦК of a
 /// reconciliation with it, the dates of the stamp and of the fix not before the reconciliation.
 impl DocInvariants for MilitaryReconciliation {
     type Reading = DocDraft<MilitaryReconciliation>;
 
     fn check_reads(
         doc: &Self::Reading,
-        _ctx: &dyn engine::PostingReads,
+        _ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (f, h, date) = (MilitaryReconciliationHeader::F, &doc.header, doc.doc.date);

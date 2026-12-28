@@ -13,19 +13,26 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::Months;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::format_date_ua;
+use module_sdk_ledger::kernel::parse_date;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::domain::text::fmt_date;
-use engine::kinds::Organization;
-use engine::people::person::Person;
-use engine::typed::{FieldEnum, Kind, Ref, TypedRow};
+use crate::domain::text::{OrBlank, fmt_date};
+use module_sdk_ledger::info::InfoRecord;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::typed::{FieldEnum, Kind, Ref, TypedRow};
 
 use crate::hr::model::catalogs::employee::{ContractKind, EMPLOYEE, Employee};
 use crate::hr::model::catalogs::person::{self, TENURE, TenureRow};
+use crate::hr::model::catalogs::table_rows;
 use crate::hr::queries::employment::{Absences, Timeline};
+use crate::hr::queries::probation::probation_end;
 use crate::hr::queries::{events, vacation_rights};
 use crate::hr::registers::payroll_hr::{HR_REGISTER, HrTermsRecord};
 
@@ -137,15 +144,14 @@ impl Ymd {
 
 /// The calendar span of one period in years, months and days (`to` inclusive).
 fn span(from: NaiveDate, to: NaiveDate) -> (i64, i64, i64) {
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
-    let end = to.succ_opt().unwrap_or(to);
+    let end = dates::next_day(to);
     let mut months = i64::from(Period::of(from).months_until(Period::of(end)));
     if end.day() < from.day() {
         months -= 1;
     }
-    // saturate: an open end (no «по» date) is treated as the date it is compared with
-    let anchor = kernel::Months::of_count(months).after(from).unwrap_or(from);
+    // saturate: the count of months between two dates of the calendar is within it, so the date
+    // exists
+    let anchor = Months::of_count(months).after(from).unwrap_or(from);
     let days = (end - anchor).num_days();
     (months / 12, months % 12, days)
 }
@@ -194,9 +200,7 @@ fn union_ymd(mut periods: Vec<(NaiveDate, NaiveDate)>, on: NaiveDate) -> Ymd {
     let mut merged: Vec<(NaiveDate, NaiveDate)> = Vec::new();
     for (f, t) in periods {
         if let Some(last) = merged.last_mut()
-            // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-            // cannot fail; the fallback is never taken
-            && f <= last.1.succ_opt().unwrap_or(last.1)
+            && f <= dates::next_day(last.1)
         {
             last.1 = last.1.max(t);
             continue;
@@ -247,7 +251,7 @@ pub fn sick_percent(ctx: &dyn PostingReads, t: &Ymd, on: NaiveDate) -> Result<i6
             Error::business(format!(
                 "Норма «{}» на {} не має смуги для страхового стажу {} р.",
                 scale,
-                kernel::format_date_ua(on),
+                format_date_ua(on),
                 t.years
             ))
         })?;
@@ -306,19 +310,12 @@ fn tenure_of(
     person: Ref<Person>,
     on: NaiveDate,
 ) -> Result<Tenure> {
-    let card = ctx.catalog_item_of(engine::people::PERSON, &person.id())?;
+    let card = ctx.catalog_item_of(module_sdk_ledger::people::PERSON, &person.id())?;
     let mut periods = Vec::new();
     let mut insurance = Vec::new();
     let mut general = Vec::new();
     let row = TenureRow::F;
-    for r in card
-        .data
-        .get(TENURE)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-    {
+    for r in table_rows(&card.data, TENURE) {
         let (Some(f), Some(t)) = (r.read(row.from)?, r.read(row.to)?) else {
             continue;
         };
@@ -333,15 +330,14 @@ fn tenure_of(
             from: f,
             to: t,
             origin: TenureOrigin::Card,
-            // saturate: a blank employer means it was not entered (empty), as the form shows it
-            employer: r.read(row.employer)?.unwrap_or_default(),
+            employer: r.read_or_default(row.employer)?,
         });
     }
     let mut ours = Vec::new();
     for (o, emp) in employments.0.get(&person.id()).into_iter().flatten() {
         let tl = Timeline::load(ctx, o, emp)?;
         for s in &tl.segments {
-            // saturate: an open end (no «по» date) is treated as the date it is compared with
+            // saturate: an employment without an end lasts to the date of the card
             let t = s.to.unwrap_or(on);
             ours.push((s.from, t));
             insurance.push((s.from, t));
@@ -350,7 +346,7 @@ fn tenure_of(
         for (f, t) in merge(
             tl.segments
                 .iter()
-                // saturate: an open end (no «по» date) is treated as the date it is compared with
+                // saturate: an employment without an end lasts to the date of the card
                 .map(|s| (s.from, s.to.unwrap_or(on)))
                 .collect(),
         ) {
@@ -384,7 +380,7 @@ pub(crate) fn offered_sick_percent(
 ) -> Result<Option<i64>> {
     // The employments in every organization of the base are insurance tenure.
     let employments = Employments::load(ctx, None)?;
-    let known = known_tenure(ctx, &employments, emp, kernel::dates::prev_day(start))?;
+    let known = known_tenure(ctx, &employments, emp, dates::prev_day(start))?;
     Ok(known.map(|t| t.sick_percent))
 }
 
@@ -410,9 +406,7 @@ fn merge(mut v: Vec<(NaiveDate, NaiveDate)>) -> Vec<(NaiveDate, NaiveDate)> {
     let mut out: Vec<(NaiveDate, NaiveDate)> = Vec::new();
     for (f, t) in v {
         if let Some(l) = out.last_mut()
-            // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-            // cannot fail; the fallback is never taken
-            && f <= l.1.succ_opt().unwrap_or(l.1)
+            && f <= dates::next_day(l.1)
         {
             l.1 = l.1.max(t);
             continue;
@@ -424,8 +418,18 @@ fn merge(mut v: Vec<(NaiveDate, NaiveDate)>) -> Vec<(NaiveDate, NaiveDate)> {
 
 /// The label of a code of `E`; empty for an unknown code.
 fn code_label<E: FieldEnum>(code: &str) -> String {
-    // saturate: text for the user: a missing value shows as empty text
-    E::parse(code).map_or(String::new(), |k| k.label().to_string())
+    E::parse(code).map(|k| k.label()).or_blank()
+}
+
+/// A date the program wrote in the JSON of a card or a record; `None` if blank. A text that is no
+/// date is an error that names the field `what`, never a blank one.
+pub(crate) fn json_date(v: &Value, what: &str) -> Result<Option<NaiveDate>> {
+    match v.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => parse_date(text)
+            .map(Some)
+            .map_err(|_| Error::internal(format!("некоректна дата «{text}» ({what})"))),
+        None => Ok(None),
+    }
 }
 
 /// The aggregate behind the screen «Особова справа» and the form П-2.
@@ -438,68 +442,16 @@ pub fn personal_card(
     let item = ctx.catalog_item_of(EMPLOYEE, &emp.id)?;
     let tl = Timeline::load(ctx, org, emp)?;
     let person = emp.person_card(ctx)?;
-    let terms = tl
-        .terms_on(date)
-        .map(OnDate::into_value)
-        .or_else(|| tl.last_terms(date).map(OnDate::into_value))
-        .map(|t| CardTerms {
-            division: t.division.or(emp.division),
-            division_name: t
-                .division
-                .or(emp.division)
-                // saturate: text for the user: a missing value shows as empty text
-                .map(|d| ctx.repr(&d.to_string()).unwrap_or_default()),
-            position: t.position.or(emp.position),
-            position_name: t
-                .position
-                .or(emp.position)
-                // saturate: text for the user: a missing value shows as empty text
-                .map(|p| ctx.repr(&p.to_string()).unwrap_or_default()),
-            salary: t.salary,
-            rate: t.rate.value().normalize().to_string(),
-            schedule: t.schedule.or(emp.work_schedule),
-        });
-    let records = ctx.info_history(HR_REGISTER, Some(org), &[&emp.id.to_string()])?;
-    let latest = |k: &str| -> Value {
-        records
-            .iter()
-            .rev()
-            .filter(|r| r.period <= date)
-            .find_map(|r| {
-                r.value
-                    .get(k)
-                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                    .cloned()
-            })
-            .or_else(|| item.data.get(k).cloned())
-            // saturate: an absent key of the stored JSON reads as null (not entered)
-            .unwrap_or(Value::Null)
+    let terms = card_terms(ctx, emp, &tl, date)?;
+    let stated = StatedTerms {
+        records: ctx.info_history(HR_REGISTER, Some(org), &[&emp.id.to_string()])?,
+        item: &item,
+        date,
     };
     let rec = HrTermsRecord::F;
-    let contract_kind = latest(rec.contract_kind.name());
-    let contract_end = latest(rec.contract_end.name());
-    let all_absences = Absences::load(ctx, org, None)?;
-    // ч. 3 ст. 27 КЗпП: the days the employee did not work do not count toward the term, so the end
-    // date the order states moves by them (`crate::hr::queries::probation`).
-    let probation_end = match latest(rec.probation_end.name())
-        .as_str()
-        // saturate: an empty «Випробування до» means no probation; the order writes only a date
-        // there
-        .and_then(|s| s.parse::<NaiveDate>().ok())
-    {
-        Some(order_end) => {
-            let start = tl.employment_start(date);
-            let (end, _) = crate::hr::queries::probation::probation_end(
-                ctx,
-                &all_absences,
-                &emp.id,
-                start,
-                order_end,
-            )?;
-            json!(end)
-        }
-        None => latest(rec.probation_end.name()),
-    };
+    let contract_end = stated.latest(rec.contract_end.name());
+    let absences = Absences::load(ctx, org, None)?;
+    let probation_end = probation_on(ctx, &stated, &absences, emp, &tl)?;
     let history = events::events(
         ctx,
         org,
@@ -509,13 +461,96 @@ pub fn personal_card(
         &[],
     )?;
     let vacations = vacation_rights::employee_rights(ctx, org, emp, &tl, date)?;
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
-    let year_start = NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap_or(date);
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
-    let year_end = kernel::dates::year_last_day(date.year()).unwrap_or(date);
-    let absences: Vec<CardAbsence> = all_absences
+    Ok(PersonalCard {
+        deadlines: deadlines(&contract_end, &probation_end)?,
+        employee: card_employee(emp, &tl, &stated, contract_end, probation_end),
+        terms,
+        history,
+        vacations,
+        absences: year_absences(&absences, emp, date),
+        military: person::military_on(&person, date)?.map(Value::Object),
+        tenure: tenure(ctx, emp.person, date, None)?,
+        person: person_json(ctx, &person)?,
+    })
+}
+
+/// The employment terms on the date (or the last ones); a term they do not set is that of the card.
+fn card_terms(
+    ctx: &ReadCtx<'_>,
+    emp: &Employee,
+    tl: &Timeline,
+    date: NaiveDate,
+) -> Result<Option<CardTerms>> {
+    let terms = tl
+        .terms_on(date)
+        .map(OnDate::into_value)
+        .or_else(|| tl.last_terms(date).map(OnDate::into_value));
+    let Some(t) = terms else {
+        return Ok(None);
+    };
+    let name = |id: Option<Id>| id.map(|id| ctx.repr(&id.to_string())).transpose();
+    let division = t.division.or(emp.division);
+    let position = t.position.or(emp.position);
+    Ok(Some(CardTerms {
+        division,
+        division_name: name(division)?,
+        position,
+        position_name: name(position)?,
+        salary: t.salary,
+        rate: t.rate.value().normalize().to_string(),
+        schedule: t.schedule.or(emp.work_schedule),
+    }))
+}
+
+/// What the personnel orders up to the date and the card state.
+struct StatedTerms<'a> {
+    records: Vec<InfoRecord>,
+    item: &'a CatalogItem,
+    date: NaiveDate,
+}
+
+impl StatedTerms<'_> {
+    /// The value of the last record that has the field, else of the card; null if neither does.
+    fn latest(&self, field: &str) -> Value {
+        self.records
+            .iter()
+            .rev()
+            .filter(|r| r.period <= self.date)
+            .find_map(|r| {
+                r.value
+                    .get(field)
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            })
+            .or_else(|| self.item.data.get(field))
+            // saturate: a term that nobody stated is null in the card, by the contract of the
+            // method
+            .map_or(Value::Null, Value::clone)
+    }
+}
+
+/// The end of the probation as the order states it, moved by the days the employee did not work: ч.
+/// 3 ст. 27 КЗпП does not count them toward the term (`crate::hr::queries::probation`).
+fn probation_on(
+    ctx: &ReadCtx<'_>,
+    stated: &StatedTerms<'_>,
+    absences: &Absences,
+    emp: &Employee,
+    tl: &Timeline,
+) -> Result<Value> {
+    let ordered = stated.latest(HrTermsRecord::F.probation_end.name());
+    let Some(order_end) = json_date(&ordered, "Випробування до")? else {
+        return Ok(ordered);
+    };
+    let start = tl.employment_start(stated.date);
+    let (end, _) = probation_end(ctx, absences, &emp.id, start, order_end)?;
+    Ok(json!(end))
+}
+
+/// The absences of the year of the date; an open one is shown to the end of the year.
+fn year_absences(absences: &Absences, emp: &Employee, date: NaiveDate) -> Vec<CardAbsence> {
+    let year_start = dates::first_day_of_year(date);
+    let year_end = dates::last_day_of_year(date);
+    absences
         .of(&emp.id)
         .filter(|a| a.to >= year_start && a.from <= year_end)
         .map(|a| CardAbsence {
@@ -529,74 +564,72 @@ pub fn personal_card(
             from: a.from,
             to: a.to.min(year_end),
         })
-        .collect();
-    let military = person::military_on(&person, date)?;
-    let tenure = tenure(ctx, emp.person, date, None)?;
-    let mut deadlines = Vec::new();
-    for (kind, v, label) in [
-        ("contract", &contract_end, "Строк трудового договору"),
-        ("probation", &probation_end, "Випробування"),
+        .collect()
+}
+
+fn deadlines(contract_end: &Value, probation_end: &Value) -> Result<Vec<CardDeadline>> {
+    let mut out = Vec::new();
+    for (kind, date, label) in [
+        ("contract", contract_end, "Строк трудового договору"),
+        ("probation", probation_end, "Випробування"),
     ] {
-        // saturate: the program wrote this value itself (an id, a date, a code in its own JSON); an
-        // unreadable one is treated as missing
-        if let Some(d) = v.as_str().and_then(|s| s.parse::<NaiveDate>().ok()) {
-            deadlines.push(CardDeadline {
+        if let Some(date) = json_date(date, label)? {
+            out.push(CardDeadline {
                 kind: kind.to_string(),
-                date: d,
-                label: format!("{label} до {}", fmt_date(d)),
+                date,
+                label: format!("{label} до {}", fmt_date(date)),
             });
         }
     }
+    Ok(out)
+}
+
+fn card_employee(
+    emp: &Employee,
+    tl: &Timeline,
+    stated: &StatedTerms<'_>,
+    contract_end: Value,
+    probation_end: Value,
+) -> CardEmployee {
+    let contract_kind = stated.latest(HrTermsRecord::F.contract_kind.name());
     // A blank kind means «Безстроковий» (the default of the order); an unknown code has no label.
     let contract_kind_name = match contract_kind.as_str() {
-        Some(code) => ContractKind::parse(code),
-        None => Some(ContractKind::Indefinite),
+        Some(code) => code_label::<ContractKind>(code),
+        None => ContractKind::Indefinite.label().to_string(),
+    };
+    CardEmployee {
+        id: emp.id,
+        name: emp.name.clone(),
+        tab_number: emp.code.clone(),
+        rnokpp: emp.rnokpp.clone(),
+        employment: emp.employment.code().to_string(),
+        employment_name: FieldEnum::label(emp.employment).to_string(),
+        hire_date: tl.employment_start(stated.date),
+        dismissal_date: tl.employment_end(stated.date),
+        contract_kind,
+        contract_kind_name,
+        contract_end,
+        probation_end,
+        person: emp.person.id(),
     }
-    .map(|k| k.label().to_string())
-    // saturate: text for the user: a missing value shows as empty text
-    .unwrap_or_default();
-    Ok(PersonalCard {
-        employee: CardEmployee {
-            id: emp.id,
-            name: emp.name.clone(),
-            tab_number: emp.code.clone(),
-            rnokpp: emp.rnokpp.clone(),
-            employment: emp.employment.code().to_string(),
-            employment_name: FieldEnum::label(emp.employment).to_string(),
-            hire_date: tl.employment_start(date),
-            dismissal_date: tl.employment_end(date),
-            contract_kind,
-            contract_kind_name,
-            contract_end,
-            probation_end,
-            person: emp.person.id(),
-        },
-        person: {
-            let mut d = person.data.clone();
-            // Adds the names to the references in the rows of its tables (`tck$` of the military
-            // records), so that the client never lists a catalog to name an id.
-            if let Some(meta) = ctx.app().catalog_meta(&person.catalog_type) {
-                for t in &meta.tables {
-                    if let Some(Value::Array(rows)) = d.get_mut(&t.name) {
-                        for row in rows.iter_mut() {
-                            if let Value::Object(row) = row {
-                                ctx.enrich_row(&t.fields, row)?;
-                            }
-                        }
-                    }
-                }
+}
+
+/// The card of the natural person with its name and the names of the references in the rows of its
+/// tables (`tck$` of the military records), so that the client never lists a catalog to name an id.
+fn person_json(ctx: &ReadCtx<'_>, person: &CatalogItem) -> Result<Value> {
+    let mut data = person.data.clone();
+    if let Some(meta) = ctx.app().catalog_meta(&person.catalog_type) {
+        for table in &meta.tables {
+            let Some(Value::Array(rows)) = data.get_mut(&table.name) else {
+                continue;
+            };
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                ctx.enrich_row(&table.fields, row)?;
             }
-            d.insert("name".into(), json!(person.name));
-            Value::Object(d)
-        },
-        terms,
-        history,
-        vacations,
-        absences,
-        military: military.map(Value::Object),
-        tenure,
-        deadlines,
-    })
+        }
+    }
+    data.insert("name".into(), json!(person.name));
+    Ok(Value::Object(data))
 }
 
 /// Lines `(section, field, value)` of the card for the report `hr.personal_card`.
@@ -609,11 +642,12 @@ pub fn lines(card: &Value) -> Vec<(String, String, String)> {
             other.to_string()
         }
     };
+
     // A date as people read it: «14.03.1972».
     let day = |v: &Value| {
         let text = s(v);
         // saturate: not a date (an empty value): the text as it is
-        kernel::parse_date(&text).map_or(text, kernel::format_date_ua)
+        parse_date(&text).map_or(text, format_date_ua)
     };
     let e = &card["employee"];
     let p = &card["person"];
@@ -660,8 +694,7 @@ pub fn lines(card: &Value) -> Vec<(String, String, String)> {
         );
     }
     if let Some(m) = card["military"].as_object() {
-        // saturate: a missing key or an empty list adds nothing, so the total is zero
-        let get = |k: &str| m.get(k).map(s).unwrap_or_default();
+        let get = |k: &str| m.get(k).map(s).or_blank();
         push(
             "II. Відомості про військовий облік",
             "Категорія обліку",

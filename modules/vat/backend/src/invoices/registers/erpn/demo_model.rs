@@ -5,7 +5,7 @@
 //! for the ERPN in the demo and the tests, so its thresholds are not in the norm catalog but here,
 //! next to it, as constants of a demo model.
 
-use kernel::Percent;
+use module_sdk_ledger::kernel::Percent;
 
 use crate::domain::rules::SimulatorRules;
 

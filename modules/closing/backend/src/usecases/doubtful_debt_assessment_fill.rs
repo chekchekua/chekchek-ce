@@ -3,10 +3,10 @@
 //! receivable accounts of the reserve on the act's date and returns it recalculated without saving
 //! it.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::{Access, DocInput, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::{Access, DocInput, Rule, Target};
 use serde::Serialize;
 
 use crate::documents::doubtful_debt_assessment::{
@@ -44,7 +44,7 @@ impl Query for DoubtfulDebtAssessmentFill {
             }
             fill_assessment(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledAssessment)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledAssessment)
         })
     }
 }

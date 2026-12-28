@@ -20,4 +20,8 @@ pub trait OverheadDistributor: Send + Sync {
     /// Whether the provider distributes the overhead of `org` for the month of `at` (the last
     /// day of the month being closed) itself.
     fn distributes_overhead(&self, ctx: &dyn PostingReads, org: &Id, at: Date) -> Result<bool>;
+
+    /// The bases by which the provider distributes the overhead of `org` on `at`, in words, for the
+    /// order on the accounting policy (НП(С)БО 16 п. 16: the enterprise sets the base).
+    fn allocation_method(&self, ctx: &dyn PostingReads, org: &Id, at: Date) -> Result<String>;
 }

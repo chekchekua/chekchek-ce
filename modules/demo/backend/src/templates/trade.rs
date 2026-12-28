@@ -143,11 +143,21 @@
 //! | day | 645 | inventory | volume: transfers between warehouses |
 //! | day | 646 | inventory | volume: the May and November stock counts |
 
+use std::collections::BTreeMap;
+
 use chrono::{Datelike, NaiveDate};
-use engine::demo::{Demo, DemoPart, Volume, id_of};
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::vat::VatRate;
+use module_sdk_ledger::assets::card::FixedAsset;
+use module_sdk_ledger::core_catalogs::Division;
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume, id_of};
+use module_sdk_ledger::kernel::Currency as CurrencyCode;
+use module_sdk_ledger::kernel::Katottg;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::FieldCheck;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
 
 use super::cards::{self, *};
 use super::volume;
@@ -268,7 +278,7 @@ const HISTORY_MIN_WAGE_LAW: &str = "Закон про Держбюджет-2024,
 /// Official exchange rate UAH per USD set on the 1st of month `m`: 41.00 + 0.10 × (m − 1).
 pub fn usd_rate(month: u32) -> Result<Rate> {
     super::rate(
-        kernel::Currency::USD,
+        CurrencyCode::USD,
         super::kopecks(4100 + 10 * i64::from(month.saturating_sub(1))),
     )
 }
@@ -373,12 +383,9 @@ fn card(
         )
         .set(
             f.edrpou,
-            super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
+            super::requisite(FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
         )
-        .set(
-            f.ipn,
-            super::requisite(engine::meta::FieldCheck::Ipn, "345543226548")?,
-        )
+        .set(f.ipn, super::requisite(FieldCheck::Ipn, "345543226548")?)
         .set(f.vat_payer, true)
         .set(f.tax_system, OrgTaxSystem::General)
         .set(
@@ -393,10 +400,7 @@ fn card(
         .set(f.director, EMPLOYEES[staff::DIRECTOR].name.into())
         .set(
             f.director_rnokpp,
-            super::requisite(
-                engine::meta::FieldCheck::Rnokpp,
-                EMPLOYEES[staff::DIRECTOR].rnokpp,
-            )?,
+            super::requisite(FieldCheck::Rnokpp, EMPLOYEES[staff::DIRECTOR].rnokpp)?,
         )
         .set(f.accountant, EMPLOYEES[staff::ACCOUNTANT].name.into())
         .set(
@@ -408,8 +412,7 @@ fn card(
         // for Kyiv the card holds the code of a city district, not of the whole city.
         .set(
             f.katottg,
-            kernel::Katottg::parse("UA80000000000126643")
-                .map_err(|e| Error::internal(e.message()))?,
+            Katottg::parse("UA80000000000126643").map_err(|e| Error::internal(e.message()))?,
         )
         .set(f.territory, "м. Київ".into())
         .set(f.kopfg, "240".into())
@@ -447,23 +450,14 @@ fn history_params(demo: &mut Demo<'_, '_>) -> Result<()> {
             .parse()
             .map_err(|_| Error::internal(format!("некоректна дата {from}")))?;
         // Checked before anything is added: an added value would cover the later dates.
-        if date.year() >= demo.year - 1
-            && engine::norms::keys::MIN_WAGE
-                .version(&*demo.ctx, date)?
-                .is_none()
-        {
+        if date.year() >= demo.year - 1 && keys::MIN_WAGE.version(&*demo.ctx, date)?.is_none() {
             missing.push((date, value));
         }
     }
     for (date, value) in missing {
         demo.call(
             "norms.versions.set",
-            crate::rpc::norms_enacted(
-                engine::norms::keys::MIN_WAGE.code(),
-                date,
-                value,
-                HISTORY_MIN_WAGE_LAW,
-            )?,
+            crate::rpc::norms_enacted(keys::MIN_WAGE.code(), date, value, HISTORY_MIN_WAGE_LAW)?,
         )?;
     }
     Ok(())
@@ -475,9 +469,9 @@ fn legal(edrpou: &str, ipn: &str, iban: &str, address: &str) -> Result<Body> {
         .set(f.kind, CounterpartyKind::Legal)
         .set(
             f.edrpou,
-            super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, edrpou)?,
+            super::requisite(FieldCheck::EdrpouOrRnokpp, edrpou)?,
         )
-        .set(f.ipn, super::requisite(engine::meta::FieldCheck::Ipn, ipn)?)
+        .set(f.ipn, super::requisite(FieldCheck::Ipn, ipn)?)
         .set(f.vat_payer, true)
         .set(f.iban, iban.into())
         .set(f.address, Address::from_text(address)))
@@ -525,42 +519,54 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
 }
 
 fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let org = demo.org;
-    let y = demo.year;
-    let kg = demo.by_code(Unit::CODE, "kg")?;
-    let service = demo.by_code(Unit::CODE, "service")?;
+    // The codes of the reference data are read together: every write after a read prepares it again.
+    let kg = Ref::new(demo.by_code(Unit::CODE, "kg")?);
+    let service = Ref::new(demo.by_code(Unit::CODE, "service")?);
     let usd = demo.by_code(Currency::CODE, "USD")?;
-    let (cp_f, c_f) = (CounterpartyData::F, ContractData::F);
-    let date = |y: i32, m: u32, d: u32| {
-        NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| Error::internal("некоректний рік"))
-    };
-    let signed = date(y - 1, 12, 15)?;
+    buyers(demo)?;
+    suppliers(demo)?;
+    import_parties(demo, usd)?;
+    car_buyer(demo)?;
+    items(demo, kg, service)?;
+    warehouses(demo)?;
+    money_accounts(demo, usd)?;
+    let divisions = divisions(demo)?;
+    employees(demo, &divisions)?;
+    responsible_people(demo)?;
+    fixed_assets(demo)?;
+    expense_items(demo)
+}
 
-    // The card of a contract: the kind, the number, the date and 15 days to pay, `terms` over them
-    // (a term the card has keeps its place).
-    let contract = |demo: &mut Demo<'_, '_>,
-                    role: &str,
-                    cp: Id,
-                    kind: &str,
-                    number: &str,
-                    name: &str,
-                    terms: &dyn Fn(Body) -> Body|
-     -> Result<()> {
-        let data = cards::contract(org, Ref::new(cp))
-            .set(c_f.kind, kind.into())
-            .set(c_f.number, number.into())
-            .set(c_f.date, signed)
-            .set(c_f.payment_days, 15);
-        let id = demo.catalog(Contract::CODE, name, terms(data).into())?;
-        demo.set_ref(&format!("contract.{role}"), id);
-        Ok(())
-    };
-    let party = |demo: &mut Demo<'_, '_>, role: &str, name: &str, data: Body| -> Result<Id> {
-        let id = demo.catalog(Counterparty::CODE, name, data.into())?;
-        demo.set_ref(&format!("cp.{role}"), id);
-        Ok(id)
-    };
-    let same = |data: Body| data;
+fn day(year: i32, month: u32, day: u32) -> Result<NaiveDate> {
+    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| Error::internal("некоректний рік"))
+}
+
+fn party(demo: &mut Demo<'_, '_>, role: &str, name: &str, data: Body) -> Result<Id> {
+    let id = demo.catalog(Counterparty::CODE, name, data.into())?;
+    demo.set_ref(&format!("cp.{role}"), id);
+    Ok(id)
+}
+
+/// The card of a contract signed on 15.12 of the previous year with 15 days to pay. A term that the
+/// caller sets again keeps its place in the card.
+fn agreement(demo: &Demo<'_, '_>, cp: Id, kind: &str, number: &str) -> Result<Body> {
+    let f = ContractData::F;
+    Ok(cards::contract(demo.org, Ref::new(cp))
+        .set(f.kind, kind.into())
+        .set(f.number, number.into())
+        .set(f.date, day(demo.year - 1, 12, 15)?)
+        .set(f.payment_days, 15))
+}
+
+fn contract(demo: &mut Demo<'_, '_>, role: &str, name: &str, data: Body) -> Result<()> {
+    let id = demo.catalog(Contract::CODE, name, data.into())?;
+    demo.set_ref(&format!("contract.{role}"), id);
+    Ok(())
+}
+
+fn buyers(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let cp_f = CounterpartyData::F;
+    let c_f = ContractData::F;
 
     let alfa = party(
         demo,
@@ -573,15 +579,8 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "02094, м. Київ, вул. Торгова, 10",
         )?,
     )?;
-    contract(
-        demo,
-        "alfa",
-        alfa,
-        "SALE",
-        "П-1",
-        "Договір поставки № П-1",
-        &same,
-    )?;
+    let data = agreement(demo, alfa, "SALE", "П-1")?;
+    contract(demo, "alfa", "Договір поставки № П-1", data)?;
     let fop = party(
         demo,
         "fop",
@@ -590,7 +589,7 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .set(cp_f.kind, CounterpartyKind::Fop)
             .set(
                 cp_f.edrpou,
-                super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, "3111111116")?,
+                super::requisite(FieldCheck::EdrpouOrRnokpp, "3111111116")?,
             )
             .set(cp_f.vat_payer, false)
             .set(cp_f.iban, "UA023220010000026007000000012".into())
@@ -599,15 +598,8 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
                 Address::from_text("07400, м. Бровари, вул. Ринкова, 5"),
             ),
     )?;
-    contract(
-        demo,
-        "fop",
-        fop,
-        "SALE",
-        "П-2",
-        "Договір поставки № П-2",
-        &same,
-    )?;
+    let data = agreement(demo, fop, "SALE", "П-2")?;
+    contract(demo, "fop", "Договір поставки № П-2", data)?;
     let beta = party(
         demo,
         "beta",
@@ -619,15 +611,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "03680, м. Київ, вул. Складська, 21",
         )?,
     )?;
-    contract(
-        demo,
-        "beta",
-        beta,
-        "SALE",
-        "П-3",
-        "Договір поставки № П-3",
-        &|d: Body| d.set(c_f.payment_days, 30),
-    )?;
+    let data = agreement(demo, beta, "SALE", "П-3")?.set(c_f.payment_days, 30);
+    contract(demo, "beta", "Договір поставки № П-3", data)?;
+    Ok(())
+}
+
+fn suppliers(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let c_f = ContractData::F;
+
     let sweets = party(
         demo,
         "sweets",
@@ -639,15 +630,8 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "21000, м. Вінниця, вул. Цукрова, 3",
         )?,
     )?;
-    contract(
-        demo,
-        "sweets",
-        sweets,
-        "PURCHASE",
-        "З-1",
-        "Договір закупівлі № З-1",
-        &same,
-    )?;
+    let data = agreement(demo, sweets, "PURCHASE", "З-1")?;
+    contract(demo, "sweets", "Договір закупівлі № З-1", data)?;
     let office = party(
         demo,
         "office",
@@ -659,27 +643,12 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "01001, м. Київ, просп. Діловий, 7",
         )?,
     )?;
-    contract(
-        demo,
-        "office",
-        office,
-        "PURCHASE",
-        "О-1",
-        "Договір оренди офісу № О-1",
-        &same,
-    )?;
+    let data = agreement(demo, office, "PURCHASE", "О-1")?;
+    contract(demo, "office", "Договір оренди офісу № О-1", data)?;
     // «Офіс-Центр» as a buyer of goods (contract П-4): the landlord is also a customer, so the
     // debts are offset
-    contract(
-        demo,
-        "office_buyer",
-        office,
-        "SALE",
-        "П-4",
-        "Договір поставки № П-4",
-        // saturate: demo database: the generator's own value, not an accounting fact
-        &|d: Body| d.set(c_f.date, NaiveDate::from_ymd_opt(y, 8, 3).unwrap_or(signed)),
-    )?;
+    let data = agreement(demo, office, "SALE", "П-4")?.set(c_f.date, day(demo.year, 8, 3)?);
+    contract(demo, "office_buyer", "Договір поставки № П-4", data)?;
     let techno = party(
         demo,
         "techno",
@@ -691,15 +660,17 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "61000, м. Харків, вул. Технічна, 12",
         )?,
     )?;
-    contract(
-        demo,
-        "techno",
-        techno,
-        "PURCHASE",
-        "Т-1",
-        "Договір купівлі обладнання № Т-1",
-        &same,
-    )?;
+    let data = agreement(demo, techno, "PURCHASE", "Т-1")?;
+    contract(demo, "techno", "Договір купівлі обладнання № Т-1", data)?;
+    Ok(())
+}
+
+/// The seller of the coffee under the import contract and the customs office.
+fn import_parties(demo: &mut Demo<'_, '_>, usd: Id) -> Result<()> {
+    let year = demo.year;
+    let cp_f = CounterpartyData::F;
+    let c_f = ContractData::F;
+
     let vietnam = party(
         demo,
         "vietnam",
@@ -717,18 +688,15 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
                 Address::from_text("Ho Chi Minh City, District 1, Viet Nam"),
             ),
     )?;
+    let data = agreement(demo, vietnam, "PURCHASE", &format!("IMP-{year}/01"))?
+        .set(c_f.currency, Ref::new(usd))
+        .set(c_f.vat_mode, ContractVatMode::None)
+        .set(c_f.payment_days, 60);
     contract(
         demo,
         "vietnam",
-        vietnam,
-        "PURCHASE",
-        &format!("IMP-{y}/01"),
-        &format!("Контракт імпорту кави № IMP-{y}/01"),
-        &|d: Body| {
-            d.set(c_f.currency, Ref::new(usd))
-                .set(c_f.vat_mode, ContractVatMode::None)
-                .set(c_f.payment_days, 60)
-        },
+        &format!("Контракт імпорту кави № IMP-{year}/01"),
+        data,
     )?;
     let customs = party(
         demo,
@@ -738,7 +706,7 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .set(cp_f.kind, CounterpartyKind::Legal)
             .set(
                 cp_f.edrpou,
-                super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, "43997005")?,
+                super::requisite(FieldCheck::EdrpouOrRnokpp, "43997005")?,
             )
             .set(cp_f.vat_payer, false)
             .set(
@@ -746,15 +714,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
                 Address::from_text("м. Київ, вул. Дегтярівська, 11-г"),
             ),
     )?;
-    contract(
-        demo,
-        "customs",
-        customs,
-        "OTHER",
-        "МП",
-        "Митні платежі",
-        &|d: Body| d.set(c_f.payment_days, 0),
-    )?;
+    let data = agreement(demo, customs, "OTHER", "МП")?.set(c_f.payment_days, 0);
+    contract(demo, "customs", "Митні платежі", data)?;
+    Ok(())
+}
+
+fn car_buyer(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let c_f = ContractData::F;
+
     let autoline = party(
         demo,
         "autoline",
@@ -766,50 +733,49 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "04073, м. Київ, просп. Степана Бандери, 30",
         )?,
     )?;
+    // The sale of a non-current asset: its money is investing activity (НП(С)БО 1, ф. № 3 рядок
+    // 3205 «Надходження від реалізації необоротних активів»).
+    let data = agreement(demo, autoline, "SALE", "КП-7")?
+        .set(c_f.date, day(demo.year, 10, 15)?)
+        .set(c_f.payment_days, 5)
+        .set(c_f.activity, CashFlowActivity::Investing);
     contract(
         demo,
         "autoline",
-        autoline,
-        "SALE",
-        "КП-7",
         "Договір купівлі-продажу автомобіля № КП-7",
-        // The sale of a non-current asset: its money is investing activity (НП(С)БО 1, ф. № 3 рядок
-        // 3205 «Надходження від реалізації необоротних активів»).
-        &|d: Body| {
-            d.set(
-                c_f.date,
-                // saturate: demo database: the generator's own value, not an accounting fact
-                NaiveDate::from_ymd_opt(y, 10, 15).unwrap_or(signed),
-            )
-            .set(c_f.payment_days, 5)
-            .set(c_f.activity, CashFlowActivity::Investing)
-        },
+        data,
     )?;
+    Ok(())
+}
 
+fn items(demo: &mut Demo<'_, '_>, kg: Ref<Unit>, service: Ref<Unit>) -> Result<()> {
     // The card of an item; the prices of the cards are kept as they were typed (`"60"`).
     let i = ItemData::F;
     let goods = |uktzed: &str, price: i64, sku: &str| {
         Body::new()
             .set(i.kind, ItemKind::Goods)
-            .set(i.unit, Ref::new(kg))
+            .set(i.unit, kg)
             .set(i.uktzed, uktzed.into())
             .set(i.vat_rate, VatRate::Twenty)
             .text(i.default_price, Price::from_int(price))
             .set(i.sku, sku.into())
     };
+
     let services = |uktzed: &str| {
         Body::new()
             .set(i.kind, ItemKind::Service)
-            .set(i.unit, Ref::new(service))
+            .set(i.unit, service)
             .set(i.uktzed, uktzed.into())
             .set(i.vat_rate, VatRate::Twenty)
     };
+
     let sugar = demo.catalog(
         Item::CODE,
         "Цукор білий",
         goods("1701991000", 60, "SUG-01").into(),
     )?;
     demo.set_ref("item.sugar", sugar);
+
     let coffee = demo.catalog(
         Item::CODE,
         "Кава в зернах смажена",
@@ -819,12 +785,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("item.coffee", coffee);
+
     let tea = demo.catalog(
         Item::CODE,
         "Чай чорний листовий",
         goods("0902300090", 300, "TEA-01").into(),
     )?;
     demo.set_ref("item.tea", tea);
+
     let delivery = demo.catalog(
         Item::CODE,
         "Послуги з доставки товарів",
@@ -833,8 +801,13 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("item.delivery", delivery);
+
     let rent = demo.catalog(Item::CODE, "Оренда офісу", services("68.20").into())?;
     demo.set_ref("item.rent", rent);
+    Ok(())
+}
+
+fn warehouses(demo: &mut Demo<'_, '_>) -> Result<()> {
     let w = WarehouseData::F;
     let main_wh = demo.catalog(
         Warehouse::CODE,
@@ -857,6 +830,13 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("wh.podil", podil);
+    Ok(())
+}
+
+/// The bank accounts and the cash desk.
+fn money_accounts(demo: &mut Demo<'_, '_>, usd: Id) -> Result<()> {
+    let org = demo.org;
+
     let current = || {
         cards::bank_account(
             org,
@@ -905,10 +885,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("desk.main", desk);
+    Ok(())
+}
 
-    // The divisions of the staffing table (`hr.staffing.get` matches a unit by division and
-    // position): the administration, the sales and the warehouse.
-    let mut divisions = std::collections::BTreeMap::new();
+/// The divisions of the staffing table (`hr.staffing.get` matches a unit by division and position):
+/// the administration, the sales and the warehouse.
+fn divisions(demo: &mut Demo<'_, '_>) -> Result<BTreeMap<&'static str, Id>> {
+    let org = demo.org;
+    let mut divisions = BTreeMap::new();
     for (key, name, kind) in [
         ("admin", "Адміністрація", DivisionKind::Admin),
         ("sales", "Відділ збуту", DivisionKind::Sales),
@@ -916,10 +900,51 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
     ] {
         let f = DivisionData::F;
         let data = Body::new().set(f.org, Ref::new(org)).set(f.kind, kind);
-        let division = demo.catalog(engine::core_catalogs::Division::CODE, name, data.into())?;
+        let division = demo.catalog(Division::CODE, name, data.into())?;
         demo.set_ref(&format!("division.{key}"), division);
         divisions.insert(key, division);
     }
+    Ok(divisions)
+}
+
+/// This is the one position that the payroll module does not seed. Its professional name and code
+/// come from the Класифікатор професій ДК 003:2010 (код 8322 «Водій автотранспортних засобів»;
+/// «водій-експедитор» is not a professional name of the classifier, and forwarding is a duty in the
+/// job description), for Д5 графа 14 and П-1.
+fn position_of(demo: &mut Demo<'_, '_>, code: &str, salary: &str) -> Result<Id> {
+    let card = match demo
+        .ctx
+        .catalog_by_code(module_sdk_ledger::people::POSITION, code)?
+    {
+        Some(p) => p.id,
+        None => id_of(&demo.call(
+            "catalog.save",
+            crate::rpc::catalog_save(
+                module_sdk_ledger::people::POSITION,
+                Some(code),
+                "Водій автотранспортних засобів",
+                json!({"baseSalary": salary, "classifierCode": "8322"}),
+            )?,
+        )?)?,
+    };
+    Ok(card)
+}
+
+/// The date of the hire on the card. An employee whom the story hires before the first seeded month
+/// (the driver of a database from 1 July) was hired before the start of accounting, so the card
+/// holds the date of the hire; `None` for one whom the story hires later by an order.
+fn hire_date(demo: &Demo<'_, '_>, hired: Option<&str>) -> Result<Option<String>> {
+    Ok(match hired {
+        Some(date) => Some(date.to_string()),
+        None if demo.first > HIRE_MONTH => Some(demo.date(HIRE_MONTH, HIRE_DAY)?.to_string()),
+        None => None,
+    })
+}
+
+/// The position and the employee are `json!`, not structures: the salary, the rate and the terms are
+/// fields that mod-payroll adds to the core cards, which the demo module does not see.
+fn employees(demo: &mut Demo<'_, '_>, divisions: &BTreeMap<&'static str, Id>) -> Result<()> {
+    let org = demo.org;
     let mut staff = Vec::new();
     for Staff {
         role,
@@ -931,28 +956,7 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
         hired,
     } in EMPLOYEES
     {
-        // This is the one position that the payroll module does not seed. Its professional name and
-        // code come from the Класифікатор професій ДК 003:2010 (код 8322 «Водій автотранспортних
-        // засобів»; «водій-експедитор» is not a professional name of the classifier, and forwarding
-        // is a duty in the job description), for Д5 графа 14 and П-1.
-        // The position and the employee are `json!`, not structures: the salary, the rate and the
-        // terms are fields that mod-payroll adds to the core cards, which the demo module does not
-        // see.
-        let position = match demo
-            .ctx
-            .catalog_by_code(engine::people::POSITION, position)?
-        {
-            Some(p) => p.id,
-            None => id_of(&demo.call(
-                "catalog.save",
-                crate::rpc::catalog_save(
-                    engine::people::POSITION,
-                    Some(position),
-                    "Водій автотранспортних засобів",
-                    json!({"baseSalary": salary, "classifierCode": "8322"}),
-                )?,
-            )?)?,
-        };
+        let position = position_of(demo, position, salary)?;
         // The person card gives the sex for the payroll return.
         let person = super::person_card(demo, name, rnokpp)?;
         let division = divisions[match role {
@@ -960,17 +964,10 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             "manager" => "sales",
             _ => "store",
         }];
+        let hired = hire_date(demo, hired)?;
         let mut data = json!({"org": org, "rnokpp": rnokpp, "position": position, "person": person,
                               "division": division,
                               "expense": {"account": account}, "sickPayPercent": "100"});
-        // An employee whom the story hires before the first seeded month (the driver of a database
-        // from 1 July) was hired before the start of accounting, so the card holds the date of the
-        // hire.
-        let hired = match hired {
-            Some(date) => Some(date.to_string()),
-            None if demo.first > HIRE_MONTH => Some(demo.date(HIRE_MONTH, HIRE_DAY)?.to_string()),
-            None => None,
-        };
         if let Some(date) = &hired {
             data["hireDate"] = json!(date);
             data["salary"] = json!(salary);
@@ -983,7 +980,7 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             // month of a new employee is that of the position (п. 10-2 Порядку № 1078).
             data["indexationBaseMonth"] = json!(demo.period(2)?);
         }
-        let employee = demo.catalog(engine::people::EMPLOYEE, name, data)?;
+        let employee = demo.catalog(module_sdk_ledger::people::EMPLOYEE, name, data)?;
         demo.set_ref(&format!("employee.{role}"), employee);
         demo.put(&format!("name.{role}"), name)?;
         staff.push(StaffEntry {
@@ -992,7 +989,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             hired: hired.is_some(),
         });
     }
-    demo.put("staff", staff)?;
+    demo.put("staff", staff)
+}
+
+/// The people of the warehouse and of the cash desk, set once their employee records exist.
+fn responsible_people(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let org = demo.org;
+    let w = WarehouseData::F;
+    let main_wh = demo.r("wh.main")?;
     // The materially responsible person of the main warehouse is the employee record of the
     // storekeeper, set once the records exist.
     let storekeeper = demo.r(&format!("employee.{}", EMPLOYEES[staff::STOREKEEPER].role))?;
@@ -1011,8 +1015,9 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
     // The cashier of the main cash desk is the person from the accountant's employee record, set
     // once the records exist.
     let accountant = demo.r(&format!("employee.{}", EMPLOYEES[staff::ACCOUNTANT].role))?;
-    let cashier = engine::people::person_of_record(&demo.ctx.read(), Ref::new(accountant))?
-        .ok_or_else(|| Error::business("демо: картка бухгалтера без фізичної особи"))?;
+    let cashier =
+        module_sdk_ledger::people::person_of_record(&demo.ctx.read(), Ref::new(accountant))?
+            .ok_or_else(|| Error::business("демо: картка бухгалтера без фізичної особи"))?;
     let desk = demo.r("desk.main")?;
     demo.call(
         "catalog.save",
@@ -1026,11 +1031,14 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
                 .set(CashDeskData::F.cashier, cashier),
         )?,
     )?;
+    Ok(())
+}
 
+/// The fixed asset card is `json!`: mod-assets adds the depreciation part of the card (useful
+/// lives, tax group), which the demo module does not see. The method is the straight line that
+/// mod-assets fills in every demo card (`DemoCard`).
+fn fixed_assets(demo: &mut Demo<'_, '_>) -> Result<()> {
     // (role, inventory number, name, account, expense account, useful life, tax group, tax life)
-    // The fixed asset card is `json!`: mod-assets adds the depreciation part of the card (useful
-    // lives, tax group), which the demo module does not see. The method is the straight line that
-    // mod-assets fills in every demo card (`DemoCard`).
     for (role, number, name, account, expense, life, group, tax_life) in [
         (
             "server",
@@ -1093,20 +1101,20 @@ fn catalogs(demo: &mut Demo<'_, '_>) -> Result<()> {
             60,
         ),
     ] {
-        let mut data = json!({"org": org, "inventoryNumber": number, "account": account,
+        let mut data = json!({"org": demo.org, "inventoryNumber": number, "account": account,
                               "expense": {"account": expense},
                               "taxGroup": group});
         if life > 0 {
             data["usefulLife"] = json!(life);
             data["taxUsefulLife"] = json!(tax_life);
         }
-        let asset = demo.catalog(
-            engine::accounting::assets::card::FixedAsset::CODE,
-            name,
-            data,
-        )?;
+        let asset = demo.catalog(FixedAsset::CODE, name, data)?;
         demo.set_ref(&format!("asset.{role}"), asset);
     }
+    Ok(())
+}
+
+fn expense_items(demo: &mut Demo<'_, '_>) -> Result<()> {
     let e = ExpenseItemData::F;
     let storage_upkeep = demo.catalog(
         ExpenseItem::CODE,
@@ -1131,7 +1139,7 @@ fn retained_profit(demo: &Demo<'_, '_>) -> Result<Amount> {
     if demo.first > HIRE_MONTH {
         for s in EMPLOYEES.iter().filter(|s| s.hired.is_none()) {
             let salary: Amount = s.salary.parse()?;
-            profit -= salary.percent(kernel::Percent::from_int(122), kernel::Rounding::Kopeck);
+            profit -= salary.percent(Percent::from_int(122), Rounding::Kopeck);
         }
     }
     Ok(profit)

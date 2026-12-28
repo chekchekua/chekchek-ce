@@ -39,8 +39,56 @@ Future<void> _pump(WidgetTester tester, Widget child) {
   );
 }
 
+ServerNotice _noTin(String who) => ServerNotice(
+  code: 'payroll.no_tin',
+  message: '$who: не вказано РНОКПП',
+  how: 'Заповніть картку працівника',
+);
+
 void main() {
   group('ServerNotices', () {
+    testWidgets('one cause of several people is one banner with their names', (
+      tester,
+    ) async {
+      const people = ['Бойко І. П.', 'Коваль А. С.', 'Лис О. В.', 'Рак Р. Р.'];
+      await _pump(
+        tester,
+        ServerNotices([for (final p in people) _noTin(p), _info]),
+      );
+      final notices = ScreenHarness(tester).first(ServerNoticesHarness.kind);
+      expect(notices.messages, ['Не вказано РНОКПП', _info.message]);
+      expect(notices.banners.first.details, [
+        'Стосується 4: Бойко І. П.; Коваль А. С.; Лис О. В. і ще 1',
+        'Заповніть картку працівника',
+      ]);
+
+      await notices.subjectsButton(0).tap();
+      expect(
+        notices.banners.first.details.first,
+        'Стосується 4: ${people.join('; ')}',
+      );
+      expect(notices.subjectsButton(0).label, 'Згорнути');
+    });
+
+    testWidgets('a different way out is a different cause', (tester) async {
+      await _pump(
+        tester,
+        ServerNotices([
+          _noTin('Бойко І. П.'),
+          const ServerNotice(
+            code: 'payroll.no_tin',
+            message: 'Лис О. В.: не вказано РНОКПП',
+            how: 'Поставте позначку «Без РНОКПП»',
+          ),
+        ]),
+      );
+      final notices = ScreenHarness(tester).first(ServerNoticesHarness.kind);
+      expect(notices.messages, [
+        'Бойко І. П.: не вказано РНОКПП',
+        'Лис О. В.: не вказано РНОКПП',
+      ]);
+    });
+
     testWidgets('a banner a notice: message, why and what to do', (
       tester,
     ) async {

@@ -1,6 +1,6 @@
 //! `payroll.psp_conditions` (template Т4 `Bounded`): the social tax benefit of a month is applied
-//! only when the person is entitled to it: at the main place of work (ПКУ пп. 169.2.2), on an
-//! application or a dated benefit on the person card (пп. 169.2.1), and only while the month's wage
+//! only when the person is entitled to it: at the main place of work (ПКУ пп. 169.2.1), on an
+//! application or a dated benefit on the person card (пп. 169.2.2), and only while the month's wage
 //! income does not exceed the entitlement limit. That income covers every record of the person with
 //! the same tax agent, by the month of accrual (the pay of kept earnings by its month of action;
 //! `calc::taxes::psp_month`). The limit is the subsistence minimum on 1 January × 1,4, rounded to
@@ -14,10 +14,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use engine::invariants::templates::bounded::{Key, Scope, area_end};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded};
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope, area_end};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde_json::json;
 
 use crate::domain::text::fmt_amount;
@@ -38,7 +38,7 @@ pub const PSP_CONDITIONS_CODE: &str = "payroll.psp_conditions";
 fn benefit_keys(
     ctx: &CheckCtx<'_>,
     org: &Id,
-    area: &engine::Area,
+    area: &module_sdk_ledger::Area,
 ) -> Result<Vec<(Id, Period, Date)>> {
     let bound = area.to.map_or_else(far_future, MomentBound::end_of_day);
     let mut sums: BTreeMap<(Id, Period), (Amount, Id)> = BTreeMap::new();
@@ -187,7 +187,7 @@ fn finish(f: Finding, b: &BoundBreach<'_>) -> Finding {
 pub const PSP_CONDITIONS: Bounded = Bounded::state(
     PSP_CONDITIONS_CODE,
     "Податкову соціальну пільгу застосовано лише за правом на неї: основне місце роботи, заява, дохід у межах граничного",
-    "ПКУ пп. 169.2.1 (за заявою), пп. 169.2.2 (за одним місцем нарахування), пп. 169.4.1 (дохід — не більше суми прожиткового мінімуму на 1 січня × 1,4, округленої до 10 грн; на дітей — × кількість дітей)",
+    "ПКУ пп. 169.2.1 (за одним місцем нарахування), пп. 169.2.2 (за заявою), пп. 169.4.1 (дохід — не більше суми прожиткового мінімуму на 1 січня × 1,4, округленої до 10 грн; на дітей — × кількість дітей)",
     area_end,
 )
 .bounds(&[Bound::at_most(Aggregate::Custom(wage_income), Aggregate::Custom(right_limit))

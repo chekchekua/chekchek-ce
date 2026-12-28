@@ -1,17 +1,20 @@
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app_dialog/app_dialog.dart';
 import '../../ds/ds.dart';
+import '../../editor_pause.dart';
 import '../../typed_ahead.dart' show TypedWhileLoading;
 import '../app_action.dart';
 import '../app_commands.dart';
 import '../run_action.dart';
 
 /// Holds the actions of a screen: their keys (over [child]) and the busy state
-/// (while one action runs, no other starts, by a key or a button).
+/// (while one action runs, no other starts, by a key or a button; an action
+/// with [AppAction.whileRunning] says itself what its key does then).
 ///
 /// The key named on a button acts from any focus of its host: the table, a
 /// button, a text field. A key a text field types or edits with (Del,
@@ -111,7 +114,8 @@ class ActionHostState extends State<ActionHost> {
   /// none. The Enter of a field waits for it before moving on (`enterNext`).
   Future<void>? get pending => widget.pending?.call();
 
-  /// Dialogs open when the running action started its work.
+  /// Dialogs open when the running action began, before its own question: that
+  /// one is still closing when the work starts.
   int _dialogsAtStart = 0;
 
   /// Whether the running action is waiting for a dialog it opened itself (a
@@ -265,7 +269,8 @@ class ActionHostState extends State<ActionHost> {
   /// Runs the action [id] ([runAction]) unless another one is running or it
   /// is unavailable: the double click of a row, a button.
   Future<void> run(String id) async {
-    if (_started || _waiting != null) return;
+    if (_started != null || _waiting != null) return;
+    if (!_commitTyping(id)) return;
     // The answer to the last edit is on its way (`doc.recalculate`: it applies
     // the links between choices, which clears the contract of a buyer changed
     // just now, and says what can be done with the document). The action acts
@@ -288,7 +293,8 @@ class ActionHostState extends State<ActionHost> {
     }
     if (action == null || !action.enabled) return;
     final a = action;
-    _started = true;
+    _started = a.id;
+    _dialogsAtStart = DialogHost.openCount.value;
     // Input typed immediately waits for the dialog the action may open after an
     // answer of the server.
     final done = Completer<void>();
@@ -316,7 +322,6 @@ class ActionHostState extends State<ActionHost> {
             if (mounted) {
               setState(() {
                 _busyId = a.id;
-                _dialogsAtStart = DialogHost.openCount.value;
               });
             }
             return a.run();
@@ -325,13 +330,25 @@ class ActionHostState extends State<ActionHost> {
       );
     } finally {
       done.complete();
-      _started = false;
+      _started = null;
       if (mounted && _busyId != null) setState(() => _busyId = null);
     }
   }
 
-  /// An action is between its start and its end (its question included).
-  bool _started = false;
+  /// The field with the keyboard passes on what is typed into it before the
+  /// action [id] reads the form ([EditorPause.commitTyping]). `false` stops the
+  /// action: the text cannot be a value, and the field has said why. «Закрити»
+  /// (Esc) is never stopped: it asks about unsaved changes itself.
+  bool _commitTyping(String id) {
+    final closes = actions.any(
+      (a) => a.id == id && a.shortcut == AppCommands.back,
+    );
+    return EditorPause.commitTyping() || closes;
+  }
+
+  /// The id of the action between its start and its end (its question
+  /// included).
+  String? _started;
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
@@ -348,12 +365,23 @@ class ActionHostState extends State<ActionHost> {
       if (_isPlainEnter(key) && _focusOnButton()) {
         return KeyEventResult.ignored;
       }
+      if ((_started, action.whileRunning) case (final running?, final act?)) {
+        if (event is KeyDownEvent) act(running);
+        return KeyEventResult.handled;
+      }
+      // What is typed may be what the action waits for: Alt+F right after the
+      // month typed into the empty «За місяць».
+      if (event is KeyDownEvent &&
+          _started == null &&
+          !_commitTyping(action.id)) {
+        return KeyEventResult.handled;
+      }
       if (!action.enabled) {
         // What decides whether the action can run is on its way: the key
         // waits for it (Alt+F right after Enter in «За
         // місяць» was refused with «Заповніть поля: За місяць»).
         if (widget.pending?.call() case final refresh?) {
-          if (event is KeyDownEvent && !_started) {
+          if (event is KeyDownEvent && _started == null) {
             unawaited(_afterRefresh(refresh, action.id));
           }
           return KeyEventResult.handled;
@@ -362,13 +390,23 @@ class ActionHostState extends State<ActionHost> {
         // button does; without a reason the key is passed on.
         final reason = action.disabledReason;
         if (reason == null || reason.isEmpty) continue;
-        if (event is KeyDownEvent && !_started) {
-          showSnack(context, reason, tone: StatusTone.warning, replace: true);
+        if (event is KeyDownEvent && _started == null) {
+          // What this key has just taken from the field may be the first change
+          // of the form, and the screen has not rebuilt its actions yet: Ctrl+S
+          // right after a date typed into a form without changes was refused
+          // with «Змін немає».
+          if (SchedulerBinding.instance.hasScheduledFrame) {
+            unawaited(_afterRefresh(Future.value(), action.id));
+          } else {
+            showSnack(context, reason, tone: StatusTone.warning, replace: true);
+          }
         }
         return KeyEventResult.handled;
       }
       // A held key does not repeat the action; another action runs.
-      if (event is KeyRepeatEvent || _started) return KeyEventResult.handled;
+      if (event is KeyRepeatEvent || _started != null) {
+        return KeyEventResult.handled;
+      }
       unawaited(run(action.id));
       return KeyEventResult.handled;
     }

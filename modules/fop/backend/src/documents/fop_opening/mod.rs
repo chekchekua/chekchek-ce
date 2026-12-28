@@ -18,22 +18,34 @@
 //! п. 3 ч. 1 ст. 7 Закону № 2464-VI) and warns until the accountant confirms them (`esvChecked`): a
 //! default of the program, not a fact.
 //!
-//! Posting writes nothing: the module's reads (`queries::opening`) take the year's posted document,
-//! for the income book, the limit, the declaration, the closing steps of ЄП and ВЗ and the tax
-//! calendar.
+//! Posting writes no movements: the module's reads (`queries::opening`) take the year's posted
+//! document, for the income book, the limit, the declaration, the closing steps of ЄП and ВЗ and the
+//! tax calendar. The record of `fop.opening_income` makes the income book count its receipts again,
+//! for the income before the start is a part of the limit.
 
 pub mod model;
 mod texts;
 
 use chrono::Datelike;
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::caps::Cap;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::document::Event;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::DocState;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::filing;
 
 use crate::rules::notices::FopNotice;
-use engine::typed::{DocDraft, DocInvariants, Kind, TypedRow};
-use kernel::Share;
+use model::{OpeningFixedLineDraft, OpeningHeaderDraft};
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Kind, TypedRow};
 
 pub use model::{
     Opening, OpeningEsvLine, OpeningFixedLine, OpeningHeader, OpeningQuarterLine, OpeningTables,
@@ -41,10 +53,11 @@ pub use model::{
 };
 
 use crate::domain::esv::single_esv;
-use crate::model::rates::EsvRates;
+use crate::model::rates::{EsvRates, YearRates};
 use crate::model::status::{EsvExemption, Timeline, org_kind};
 use crate::model::visibility::for_single_tax;
-use crate::queries::opening::{self, default_esv_from, esv_months_before, prev_period};
+use crate::queries::opening::{self, RateGap, default_esv_from, esv_months_before, prev_period};
+use crate::registers::fop_opening_income;
 
 /// The quarters of the opening data ([`Quarter`]).
 pub const QUARTERS: &[(&str, &str)] = Quarter::OPTIONS;
@@ -60,7 +73,7 @@ fn prev_label(start: Date, fixed: bool) -> String {
     match prev_period(start) {
         Some(p) => format!(
             "{} (остання декларація до початку обліку)",
-            p.label_of(kernel::Year::of(start))
+            p.label_of(Year::of(start))
         ),
         None => {
             "немає: облік починається в I кварталі, декларацій цього року ще не подано".to_string()
@@ -68,19 +81,18 @@ fn prev_label(start: Date, fixed: bool) -> String {
     }
 }
 
+/// The name of the document, as the texts that send to it quote it.
+pub const LABEL: &str = "Вступні дані єдиного податку (дохід і податок з початку року)";
+
 impl DocumentType for OpeningDoc {
     fn meta(&self) -> DocumentTypeMeta {
-        DocumentTypeMeta::of(
-            Opening::CODE,
-            "Вступні дані єдиного податку (дохід і податок з початку року)",
-            "Вступні дані єдиного податку",
-        )
-        .total_labels(&[engine::meta::total_labels::TOTAL, ("esv", "ЄСВ")])
-        .number_prefix("ВФ-")
-        // The opening data of the single tax: the target of the migration and of its notices.
-        .capability(engine::caps::Cap::SingleTaxOpening)
-        .header_of::<OpeningHeader>()
-        .tables_of::<OpeningTables>()
+        DocumentTypeMeta::of(Opening::CODE, LABEL, "Вступні дані єдиного податку")
+            .total_labels(&[total_labels::TOTAL, ("esv", "ЄСВ")])
+            .number_prefix("ВФ-")
+            // The opening data of the single tax: the target of the migration and of its notices.
+            .capability(Cap::SingleTaxOpening)
+            .header_of::<OpeningHeader>()
+            .tables_of::<OpeningTables>()
     }
 
     /// Declarations filed before accounting started are facts of the journal of submissions: the
@@ -91,19 +103,22 @@ impl DocumentType for OpeningDoc {
         &self,
         tx: &mut WriteCtx<'_>,
         doc: &Document,
-        event: engine::document::Event,
+        event: module_sdk_ledger::document::Event,
     ) -> Result<()> {
         let filings = match event {
-            engine::document::Event::Posted => filed_before_start(&tx.read(), doc)?,
-            engine::document::Event::Created
-            | engine::document::Event::Unposted
-            | engine::document::Event::Deleted => Vec::new(),
+            Event::Posted => filed_before_start(&tx.read(), doc)?,
+            Event::Created | Event::Unposted | Event::Deleted => Vec::new(),
         };
-        let filed_on = kernel::dates::prev_day(doc.date);
-        regforms::filing::set_opening(tx, &doc.org, &doc.id, &filings, filed_on)
+        let filed_on = dates::prev_day(doc.date);
+        filing::set_opening(tx, &doc.org, &doc.id, &filings, filed_on)?;
+        fop_opening_income::follow(tx, doc, event)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let fixed = fixed_at_start(ctx, doc)?;
         doc.header.write(
             OpeningHeader::F.prev_period,
@@ -127,7 +142,7 @@ impl DocumentType for OpeningDoc {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -136,7 +151,7 @@ impl DocumentType for OpeningDoc {
             Phase::Edit => {}
             Phase::Commit | Phase::Withdraw => return Ok(()),
         }
-        if let Some(first) = engine::closing::accounting_start(ctx, &doc.org)?
+        if let Some(first) = module_sdk_ledger::closing::accounting_start(ctx, &doc.org)?
             && first != doc.date
         {
             out.notice(
@@ -150,6 +165,16 @@ impl DocumentType for OpeningDoc {
                 .at("date"),
             );
         }
+        // A draft with a damaged field is not warned about here; its field reports the error.
+        let missing = opening::start_quarter_tax_missing(ctx, doc);
+        if let Some(Some(notice)) = module_sdk_ledger::unless_refused(missing)? {
+            out.notice(notice);
+        }
+
+        if let Some(gap) = RateGap::of(ctx, &opening::read(doc)?, &Timeline::load(ctx, &doc.org)?)?
+        {
+            out.notice(gap.notice().at(OpeningTables::F.fixed_months.name()));
+        }
         // A flag of the form: blank means not checked; a damaged one is the error of its field.
         let checked = doc.header.read_or_default(OpeningHeader::F.esv_checked)?;
         let mut defaulted = false;
@@ -159,7 +184,7 @@ impl DocumentType for OpeningDoc {
             };
             // A month without its norm is not warned about here; posting refuses it.
             let default = opening::esv_month_is_default(ctx, p, exempt, base);
-            let Some(default) = engine::unless_refused(default)? else {
+            let Some(default) = module_sdk_ledger::unless_refused(default)? else {
                 continue;
             };
             if default {
@@ -180,7 +205,7 @@ impl DocumentType for OpeningDoc {
 /// The status of groups 1–2 that the books start with (a FOP on the fixed single tax on the date of
 /// the document); `None` for another payer.
 fn fixed_at_start(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<crate::model::status::FopStatus>> {
     if !is_fop(ctx, &doc.org)? {
@@ -188,7 +213,7 @@ fn fixed_at_start(
     }
     Ok(Timeline::load(ctx, &doc.org)?
         .single_on(doc.date)
-        .map(kernel::OnDate::into_value)
+        .map(OnDate::into_value)
         .filter(|s| s.group.is_some_and(crate::model::status::Group::is_fixed))
         .cloned())
 }
@@ -213,7 +238,7 @@ fn fixed_from(
     registration: Option<Date>,
     start: Date,
 ) -> (Date, Option<Date>) {
-    let jan1 = kernel::dates::first_day_of_year(start);
+    let jan1 = dates::first_day_of_year(start);
     let Some(r) = registration.filter(|d| d.year() == start.year()) else {
         let from = match entered {
             Some(d) => d,
@@ -221,11 +246,11 @@ fn fixed_from(
         };
         return (from, Some(jan1));
     };
-    let next = kernel::dates::next_day(kernel::dates::last_day_of_month(r));
+    let next = dates::next_day(dates::last_day_of_month(r));
     let default = (next.year() == start.year()).then_some(next);
     match entered {
         Some(d) if d != next => (d, default),
-        _ => (kernel::dates::first_day_of_month(r), default),
+        _ => (dates::first_day_of_month(r), default),
     }
 }
 
@@ -236,7 +261,7 @@ fn fixed_from(
 /// п. 16¹ підрозд. 10 розд. XX ПКУ). The rows that the accountant keeps stay (for a month of the
 /// holiday of п. 295.5 ПКУ, 0). Another payer has no rows.
 fn fixed_months(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     fixed: Option<&crate::model::status::FopStatus>,
 ) -> Result<()> {
@@ -271,8 +296,7 @@ fn fixed_months(
     }
     for p in &months {
         if !rows.iter().any(|(q, _)| *q == Some(*p)) {
-            let levy =
-                crate::model::rates::YearRates::load(ctx, p.year_of())?.military_levy_monthly;
+            let rates = YearRates::load(ctx, p.year_of())?;
             let mut r = Row::new();
             r.write(line.period, *p);
             // п. 294.4 ПКУ: the first tax period of groups 1–2 is the month following the state
@@ -284,10 +308,10 @@ fn fixed_months(
                 if first_period {
                     Amount::ZERO
                 } else {
-                    status.fixed_rate
+                    status.monthly_rate(&rates)
                 },
             );
-            r.write(line.month_military_levy, levy);
+            r.write(line.month_military_levy, rates.military_levy_monthly);
             rows.push((Some(*p), r));
         }
     }
@@ -298,8 +322,8 @@ fn fixed_months(
 }
 
 /// Whether the payer pays ЄСВ за себе (a FOP, not a legal entity on the single tax).
-fn is_fop(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<bool> {
-    Ok(org_kind(ctx, org)? != engine::core_catalogs::OrgKind::Legal)
+fn is_fop(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<bool> {
+    Ok(org_kind(ctx, org)? != OrgKind::Legal)
 }
 
 /// The stored rows of ЄСВ of the months before the start.
@@ -320,7 +344,7 @@ fn period_of(r: &Row) -> Result<Option<Period>> {
 
 /// Whether an ЄСВ row is as the program fills it: the month's minimum base and no exemption. An
 /// exempt month is never a default row, so the norm of its year is not read.
-fn default_row(ctx: &dyn engine::BoundedReads, r: &Row) -> Result<bool> {
+fn default_row(ctx: &dyn module_sdk_ledger::BoundedReads, r: &Row) -> Result<bool> {
     let Some((p, exempt, base)) = esv_row(r)? else {
         return Ok(false);
     };
@@ -345,7 +369,7 @@ fn esv_row(r: &Row) -> Result<Option<(Period, Option<EsvExemption>, Amount)>> {
 /// statuses; a missing month gets the minimum base; a month outside the range is dropped while it
 /// keeps the default values. Every month gets its contribution (22 % of the base, not less than the
 /// minimum contribution, п. 3 ч. 1 ст. 7 Закону № 2464-VI; 0 for an exempt month).
-fn esv_months(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+fn esv_months(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let start = doc.date;
     let table = OpeningTables::F.esv_months.name().to_string();
     let line = OpeningEsvLine::F;
@@ -413,7 +437,7 @@ fn esv_months(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> 
 /// repeated month, a base outside the minimum wage … 20 minimum wages (ч. 1 ст. 7 Закону
 /// № 2464-VI).
 fn esv_errors(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &DocDraft<Opening>,
     e: &mut Vec<FieldError>,
 ) -> Result<()> {
@@ -435,7 +459,7 @@ fn esv_errors(
         .header
         .esv_from
         // saturate: a blank date means 1 January
-        .unwrap_or_else(|| kernel::dates::first_day_of_year(start));
+        .unwrap_or_else(|| dates::first_day_of_year(start));
     if from.year() != start.year() {
         e.push(FieldError::new(
             OpeningHeader::F.esv_from.name(),
@@ -481,8 +505,8 @@ fn esv_errors(
                 format!(
                     "База ЄСВ за {} має бути від {} до {} грн — від мінімальної заробітної плати до 20 її розмірів (ч. 1 ст. 7 Закону № 2464-VI); місяць без внеску позначте звільненням",
                     p.label_ua(),
-                    kernel::format_amount_ua(rates.min_base()),
-                    kernel::format_amount_ua(rates.max_base)
+                    module_sdk_ledger::kernel::format_amount_ua(rates.min_base()),
+                    module_sdk_ledger::kernel::format_amount_ua(rates.max_base)
                 ),
             ));
         }
@@ -502,13 +526,13 @@ fn esv_errors(
 fn filed_before_start(
     ctx: &ReadCtx<'_>,
     doc: &Document,
-) -> Result<Vec<regforms::filing::OpeningFiling>> {
+) -> Result<Vec<module_sdk_ledger::xml::filing::OpeningFiling>> {
     use crate::documents::fop_declaration::DeclForm;
     use crate::domain::decl_period::DeclPeriod;
     let Some(last) = prev_period(doc.date) else {
         return Ok(Vec::new());
     };
-    let form = if org_kind(ctx, &doc.org)? == engine::core_catalogs::OrgKind::Legal {
+    let form = if org_kind(ctx, &doc.org)? == OrgKind::Legal {
         DeclForm::J0103509
     } else if Timeline::load(ctx, &doc.org)?
         .on(doc.date)
@@ -518,15 +542,15 @@ fn filed_before_start(
     } else {
         return Ok(Vec::new());
     };
-    let year = kernel::Year::of(doc.date);
+    let year = Year::of(doc.date);
     Ok([DeclPeriod::Q1, DeclPeriod::H1, DeclPeriod::M9]
         .into_iter()
         .filter(|dp| *dp <= last)
         .filter_map(|dp| dp.tax_period(year))
-        .map(|p| regforms::filing::OpeningFiling {
+        .map(|p| filing::OpeningFiling {
             form: form.code().to_string(),
-            period: regforms::ReportPeriod::from(p),
-            state: regforms::DocState::Original,
+            period: ReportPeriod::from(p),
+            state: DocState::Original,
         })
         .collect())
 }
@@ -535,7 +559,7 @@ fn filed_before_start(
 /// and each month of the table is of the year before the start, appears once and has non-negative
 /// amounts.
 fn fixed_errors(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &DocDraft<Opening>,
     e: &mut Vec<FieldError>,
 ) -> Result<()> {
@@ -548,24 +572,46 @@ fn fixed_errors(
                     .group
                     .is_some_and(crate::model::status::Group::is_fixed)
             });
-    let h = &doc.header;
-    let f = OpeningHeader::F;
     if fixed {
-        for (name, v) in [
-            (f.single_tax.name(), h.single_tax),
-            (f.military_levy.name(), h.military_levy),
-        ] {
-            // saturate: a blank amount is 0 (the form shows 0,00)
-            if !v.unwrap_or_default().is_zero() {
-                e.push(FieldError::new(
-                    name,
-                    "Групи 1–2 подають річну декларацію: ЄП і ВЗ кожного місяця до початку обліку вводяться в таблиці «ЄП і ВЗ груп 1–2 за місяці до початку обліку»",
-                ));
-            }
+        declaration_of_fixed_group(&doc.header, e);
+    }
+    start_quarter_errors(&doc.header, start, fixed, e);
+    if !fixed && !doc.tables.fixed_months.is_empty() {
+        e.push(FieldError::new(
+            OpeningTables::F.fixed_months.name(),
+            "ЄП і ВЗ за місяці вводять лише платники груп 1–2",
+        ));
+        return Ok(());
+    }
+
+    let registration = fixed_at_start(ctx, &doc.doc)?.and_then(|s| s.registration_date);
+    single_from_errors(doc.header.single_from, start, registration, fixed, e);
+    let given = doc.header.single_from.filter(|d| d.year() == start.year());
+    let (from, _) = fixed_from(given, registration, start);
+    fixed_month_errors(&doc.tables.fixed_months, from, start, e);
+    Ok(())
+}
+
+/// Groups 1–2 have no tax and levy of a quarterly declaration.
+fn declaration_of_fixed_group(h: &OpeningHeaderDraft, e: &mut Vec<FieldError>) {
+    let f = OpeningHeader::F;
+    for (name, v) in [
+        (f.single_tax.name(), h.single_tax),
+        (f.military_levy.name(), h.military_levy),
+    ] {
+        if v.is_some_and(|v| !v.is_zero()) {
+            e.push(FieldError::new(
+                name,
+                "Групи 1–2 подають річну декларацію: ЄП і ВЗ кожного місяця до початку обліку вводяться в таблиці «ЄП і ВЗ груп 1–2 за місяці до початку обліку»",
+            ));
         }
     }
-    // The tax and levy of the starting quarter accrued before the start: only for the 3rd group and
-    // a legal entity, and only when accounting starts inside a quarter.
+}
+
+/// The tax and levy of the starting quarter accrued before the start: only for the 3rd group and a
+/// legal entity, and only when accounting starts inside a quarter.
+fn start_quarter_errors(h: &OpeningHeaderDraft, start: Date, fixed: bool, e: &mut Vec<FieldError>) {
+    let f = OpeningHeader::F;
     let first_of_quarter = Period::of(start).quarter_start().first_day() == start;
     for (name, v) in [
         (
@@ -577,130 +623,136 @@ fn fixed_errors(
             h.start_quarter_military_levy,
         ),
     ] {
-        // saturate: a blank amount is 0 (the form shows 0,00)
-        let v = v.unwrap_or_default();
+        let Some(v) = v.filter(|v| !v.is_zero()) else {
+            continue;
+        };
         if v.is_negative() {
             e.push(FieldError::new(name, "Сума не може бути від'ємною"));
-        } else if !v.is_zero() && fixed {
+        } else if fixed {
             e.push(FieldError::new(
                 name,
                 "Групи 1–2 вводять ЄП і ВЗ кожного місяця в таблиці «ЄП і ВЗ груп 1–2 за місяці до початку обліку»",
             ));
-        } else if !v.is_zero() && first_of_quarter {
+        } else if first_of_quarter {
             e.push(FieldError::new(
                 name,
                 "Облік починається з першого дня кварталу: місяців цього кварталу до початку обліку немає",
             ));
         }
     }
-    let table = OpeningTables::F.fixed_months;
-    let line = OpeningFixedLine::F;
-    let rows = &doc.tables.fixed_months;
-    if !fixed && !rows.is_empty() {
+}
+
+/// The day from which the payer is on the single tax in the year of the start: of that year, and
+/// for groups 1–2 the first day of a month not earlier than the registration allows.
+fn single_from_errors(
+    single_from: Option<Date>,
+    start: Date,
+    registration: Option<Date>,
+    fixed: bool,
+    e: &mut Vec<FieldError>,
+) {
+    let Some(from) = single_from else {
+        return;
+    };
+    let field = OpeningHeader::F.single_from.name();
+    if from.year() != start.year() {
         e.push(FieldError::new(
-            table.name(),
-            "ЄП і ВЗ за місяці вводять лише платники груп 1–2",
-        ));
-        return Ok(());
-    }
-    if let Some(from) = h.single_from
-        && from.year() != start.year()
-    {
-        e.push(FieldError::new(
-            f.single_from.name(),
+            field,
             format!(
                 "Дата має бути в {} році: платник єдиного податку з попередніх років — з 1 січня",
                 start.year()
             ),
         ));
+        return;
     }
-    let registration = fixed_at_start(ctx, &doc.doc)?.and_then(|s| s.registration_date);
+    if !fixed {
+        return;
+    }
+
     // пп. 298.1.2 абз. 1 ПКУ: ФОП груп 1–2, зареєстрований у році початку обліку, — платник ЄП з
     // першого числа місяця, наступного за місяцем державної реєстрації; раніше — помилка, місяць
     // реєстрації ЄП не має (п. 294.4), лише ВЗ (пп. 1.15 п. 16¹ підрозд. 10 розд. XX)
-    let first_single = registration
+    let earliest = registration
         .filter(|d| d.year() == start.year())
-        .map(|d| kernel::dates::next_day(kernel::dates::last_day_of_month(d)));
-    if let Some(from) = h.single_from.filter(|d| d.year() == start.year())
-        && fixed
-        && let Some(first) = first_single
-        && from < first
-    {
+        .map(|d| dates::next_day(dates::last_day_of_month(d)));
+    if let Some(earliest) = earliest.filter(|earliest| from < *earliest) {
         e.push(FieldError::new(
-            f.single_from.name(),
+            field,
             format!(
                 "Платник єдиного податку груп 1–2 — з першого числа місяця, наступного за місяцем державної реєстрації (ПКУ пп. 298.1.2 абз. 1): {}",
-                first.format("%d.%m.%Y")
+                module_sdk_ledger::kernel::format_date_ua(earliest)
             ),
         ));
-    } else if let Some(from) = h.single_from.filter(|d| d.year() == start.year())
-        && fixed
-        && from.day() != 1
-    {
+    } else if from.day() != 1 {
         // Under пп. 298.1.4 ПКУ a transition starts on the first day of a quarter; the check
         // requires only the first day of a month.
         e.push(FieldError::new(
-            f.single_from.name(),
+            field,
             format!(
                 "Платник єдиного податку груп 1–2 — з першого числа місяця (ПКУ пп. 298.1.2, 298.1.4): {}",
-                kernel::dates::first_day_of_month(from).format("%d.%m.%Y")
+                module_sdk_ledger::kernel::format_date_ua(dates::first_day_of_month(from))
             ),
         ));
     }
-    let (from, _) = fixed_from(
-        h.single_from.filter(|d| d.year() == start.year()),
-        registration,
-        start,
-    );
+}
+
+/// The months of the table: from `from` to the start, each once, without negative amounts.
+fn fixed_month_errors(
+    rows: &[OpeningFixedLineDraft],
+    from: Date,
+    start: Date,
+    e: &mut Vec<FieldError>,
+) {
+    let table = OpeningTables::F.fixed_months;
+    let line = OpeningFixedLine::F;
     let months = esv_months_before(from, start);
     let mut seen = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let Some(p) = r.period else {
             continue;
         };
-        if !months.contains(&p) {
+        let mut error = |field: &str, text: String| {
             e.push(FieldError::new(
-                format!("{}[{i}].{}", table.name(), line.period.name()),
+                format!("{}[{i}].{field}", table.name()),
+                text,
+            ));
+        };
+        if !months.contains(&p) {
+            error(
+                line.period.name(),
                 format!(
                     "{}: ЄП і ВЗ до початку обліку вводяться за місяці з {} до {}",
                     p.label_ua(),
                     Period::of(from).label_ua(),
-                    start.format("%d.%m.%Y")
+                    module_sdk_ledger::kernel::format_date_ua(start)
                 ),
-            ));
+            );
         }
         if seen.contains(&p) {
-            e.push(FieldError::new(
-                format!("{}[{i}].{}", table.name(), line.period.name()),
-                "Місяць уже є в таблиці",
-            ));
+            error(line.period.name(), "Місяць уже є в таблиці".into());
         }
         seen.push(p);
-        for (name, v) in [
+        for (field, v) in [
             (line.month_single_tax.name(), r.month_single_tax),
             (line.month_military_levy.name(), r.month_military_levy),
         ] {
             if v.is_some_and(|v| v.is_negative()) {
-                e.push(FieldError::new(
-                    format!("{}[{i}].{name}", table.name()),
-                    "Сума не може бути від'ємною",
-                ));
+                error(field, "Сума не може бути від'ємною".into());
             }
         }
     }
-    Ok(())
 }
 
-/// The structural invariants of «Вступні дані єдиного податку» (`engine::typed::DocInvariants`):
-/// the start of accounting, the quarters before it, the tax and levy of the last declaration, the
-/// months of ЄСВ за себе, one document a year. The pipeline runs them on posting with the generic
-/// checks, all errors at once (1001).
+/// The structural invariants of «Вступні дані єдиного податку»
+/// (`module_sdk_ledger::typed::DocInvariants`): the start of accounting, the quarters before it,
+/// the tax and levy of the last declaration, the months of ЄСВ за себе, one document a year. The
+/// pipeline runs them on posting with the generic checks, all errors at once (1001).
 impl DocInvariants for Opening {
     type Reading = DocDraft<Opening>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         e: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -775,7 +827,7 @@ impl DocInvariants for Opening {
         esv_errors(ctx, doc, e)?;
         fixed_errors(ctx, doc, e)?;
         // One set of opening data a year.
-        if let Some(other) = opening::of_year(ctx, &doc.doc.org, kernel::Year::of(start))?
+        if let Some(other) = opening::of_year(ctx, &doc.doc.org, Year::of(start))?
             && other.doc != doc.doc.id
         {
             e.push(FieldError::new(
@@ -799,9 +851,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         // An opening is a manual entry: it stays out of the bricks of its section and is granted by
         // `manual_entries`.
         .restricted();
-    m.contribute::<engine::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
+    m.contribute::<module_sdk_ledger::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
     // Supplies the data «до початку обліку» of the frame of a year.
-    m.contribute::<dyn engine::ports::PreStartSource>(opening::OpeningPreStart);
+    m.contribute::<dyn module_sdk_ledger::ports::PreStartSource>(opening::OpeningPreStart);
     m.menu(Menu::place(
         ItemRef::of::<Opening>(),
         Placement::new("reporting", "documents", 55)
@@ -812,9 +864,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 
 /// Every action on «Вступні дані єдиного податку» is granted by the core brick «Ручні операції й
 /// введення залишків».
-const OPENING_TO_MANUAL_ENTRIES: engine::access::Grant = engine::access::Grant::into_brick(
-    engine::access::bricks::MANUAL_ENTRIES,
-    &[engine::access::Part::doc::<Opening>(
-        engine::access::Level::Work,
-    )],
-);
+const OPENING_TO_MANUAL_ENTRIES: module_sdk_ledger::access::Grant =
+    module_sdk_ledger::access::Grant::into_brick(
+        module_sdk_ledger::access::bricks::MANUAL_ENTRIES,
+        &[module_sdk_ledger::access::Part::doc::<Opening>(
+            module_sdk_ledger::access::Level::Work,
+        )],
+    );

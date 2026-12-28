@@ -25,16 +25,25 @@
 //! this section and not of the core section, because an option is declared, checked and read by its
 //! owner only.
 
-use engine::PolicyIssues;
-use engine::app::{Policy, PolicyEntry};
-use engine::meta::Condition;
-use engine::policy::PolicySection;
-use engine::policy_checks::PolicyChecks;
-use engine::prelude::*;
-use engine::typed::{Account, DocFields, FieldEnum, TypedRow};
-use kernel::Share;
+use module_sdk_ledger::PolicyIssues;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::policy_checks::PolicyChecks;
+use module_sdk_ledger::ports::{LaborDirection, OverheadDistributor};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, DocFields, FieldEnum, Ref, TypedRow};
+use module_sdk_ledger::year_frame::category;
 
+use crate::domain::format::money;
 use crate::domain::receivables::{ReserveArticle, capitalized};
+use crate::model::visibility::{diia_city_resident, profit_tax_payer};
 use crate::queries::capital_tax::CapitalTaxCharge;
 
 /// Key of the module's section of the policy.
@@ -88,6 +97,145 @@ pub enum UnassignedServiceCosts {
     )]
     KeepAsWip,
 }
+
+/// How the step `closing.labor_allocation` allocates the direct labour costs of 23 between the cost
+/// objects: a closed list. Off by default, so an enterprise without cost objects sees no change.
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LaborAllocationBase {
+    #[default]
+    #[value(code = "NONE", label = "Не розподіляти")]
+    None,
+    /// By the hours of the posted «Облік часу за об'єктами витрат», for each employee apart.
+    #[value(code = "HOURS", label = "За годинами обліку часу")]
+    Hours,
+}
+
+/// An account that takes entries, not a synthetic one with subaccounts.
+fn posting_leaf() -> ChoiceParam {
+    ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, json!(true))
+}
+
+/// The allocation of the direct labour costs (НП(С)БО 16 п. 11, 13, 14) and the account of every
+/// direction of the time outside the cost objects. Idle time (91) and research (941) are not
+/// options: НП(С)БО 16 п. 15.9 and п. 20 name their accounts. The defaults of the others are a
+/// provisional reading (п. 15.1, 16, 18, 19; НП(С)БО 8 п. 9).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct LaborByCostObjects {
+    #[field(
+        label = "Розподіл оплати праці за об'єктами витрат",
+        default_value(json!(LaborAllocationBase::None.code())),
+        hint = "За годинами документа «Облік часу за об'єктами витрат»: зарплата, ЄСВ і забезпечення відпусток кожного працівника з рахунку 23 — на проєкти, замовлення чи договори, над якими він працював (НП(С)БО 16 п. 13, 14)"
+    )]
+    pub base: LaborAllocationBase,
+    #[field(
+        label = "Збут, робота з майбутніми замовниками — рахунок",
+        choice(posting_leaf()),
+        default_value(json!("93")),
+        visible_when(Condition::field_in(Self::F.base, &[LaborAllocationBase::Hours.code()]))
+    )]
+    pub sales_account: Account,
+    #[field(
+        label = "Навчання — рахунок",
+        choice(posting_leaf()),
+        default_value(json!("92")),
+        visible_when(Condition::field_in(Self::F.base, &[LaborAllocationBase::Hours.code()]))
+    )]
+    pub training_account: Account,
+    #[field(
+        label = "Керування командою чи проєктами — рахунок",
+        choice(posting_leaf()),
+        default_value(json!("91")),
+        visible_when(Condition::field_in(Self::F.base, &[LaborAllocationBase::Hours.code()])),
+        hint = "Керування виробництвом — 91 (НП(С)БО 16 п. 15.1); якщо працівник керує підприємством загалом — 92 (п. 18)"
+    )]
+    pub admin_account: Account,
+    #[field(
+        label = "Очікування нового проєкту — рахунок",
+        choice(posting_leaf()),
+        default_value(json!("91")),
+        visible_when(Condition::field_in(Self::F.base, &[LaborAllocationBase::Hours.code()])),
+        hint = "91 — постійні загальновиробничі витрати: вкажіть і нормальну потужність, щоб вартість незайнятого часу не лягла на проєкти (НП(С)БО 16 п. 16)"
+    )]
+    pub bench_account: Account,
+}
+module_sdk_ledger::policy_group!(LaborByCostObjects);
+
+impl LaborByCostObjects {
+    pub fn is_on(&self) -> bool {
+        self.base != LaborAllocationBase::None
+    }
+
+    /// The expense account of the hours of a direction.
+    pub fn account_of(&self, direction: LaborDirection) -> Account {
+        match direction {
+            LaborDirection::Idle => module_sdk_ledger::acc::OVERHEADS.account(),
+            LaborDirection::Research => module_sdk_ledger::acc::RESEARCH_AND_DEVELOPMENT.account(),
+            LaborDirection::Sales => self.sales_account.clone(),
+            LaborDirection::Training => self.training_account.clone(),
+            LaborDirection::Admin => self.admin_account.clone(),
+            LaborDirection::Bench => self.bench_account.clone(),
+        }
+    }
+
+    fn problems(&self) -> Vec<FieldError> {
+        let f = Self::F;
+        [
+            (f.sales_account.name(), &self.sales_account),
+            (f.training_account.name(), &self.training_account),
+            (f.admin_account.name(), &self.admin_account),
+            (f.bench_account.name(), &self.bench_account),
+        ]
+        .into_iter()
+        .filter(|(_, a)| {
+            !["91", "92", "93", "94"]
+                .iter()
+                .any(|p| a.code().starts_with(p))
+        })
+        .map(|(name, _)| {
+            FieldError::new(
+                format!("laborByCostObjects.{name}"),
+                "Для часу поза об'єктами витрат — лише рахунки витрат 91, 92, 93 і 94",
+            )
+        })
+        .collect()
+    }
+}
+
+/// The base of the allocation of 91 between the cost objects (НП(С)БО 16 п. 16: «години праці,
+/// заробітна плата, обсяг діяльності, прямі витрати тощо»).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverheadBase {
+    #[default]
+    #[value(code = "DIRECT_COSTS", label = "Прямі витрати")]
+    DirectCosts,
+    #[value(code = "LABOR_COSTS", label = "Оплата праці з відрахуваннями")]
+    LaborCosts,
+    /// The hours of the posted «Облік часу за об'єктами витрат».
+    #[value(code = "LABOR_HOURS", label = "Години праці")]
+    LaborHours,
+}
+
+/// The allocation of the overheads of an enterprise without the production module (step
+/// `closing.overhead_allocation`).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct OverheadAllocationOptions {
+    #[field(
+        label = "База розподілу загальновиробничих витрат",
+        default_value(json!(OverheadBase::DirectCosts.code())),
+        hint = "НП(С)БО 16 п. 16. Години праці — з документів «Облік часу за об'єктами витрат»"
+    )]
+    pub base: OverheadBase,
+    /// The normal capacity in hours of work for the cost objects a month. Set, it makes the whole
+    /// balance of 91 fixed overheads: the objects take of them the share the actual hours are of
+    /// the normal ones, the rest goes to 903 (п. 16 абз. 3). Blank: everything is allocated.
+    #[field(
+        label = "Нормальна потужність, годин на місяць",
+        min(1),
+        hint = "Скільки годин на місяць працівники зазвичай працюють за об'єктами витрат. Якщо фактично менше, відповідна частка постійних загальновиробничих витрат іде одразу на 903, а не у вартість проєктів (НП(С)БО 16 п. 16). Порожньо — усі загальновиробничі витрати вважаються змінними й розподіляються повністю"
+    )]
+    pub normal_hours: Option<i64>,
+}
+module_sdk_ledger::policy_group!(OverheadAllocationOptions);
 
 /// The reporting period of the profit tax that the payer chooses (ПКУ п. 137.4, п. 137.5): a year
 /// for a payer whose income of the previous year does not exceed the limit, a quarter otherwise.
@@ -171,7 +319,7 @@ pub struct AgingBucket {
     #[field(label = "Коефіцієнт сумнівності (0–1)")]
     pub rate: Coefficient,
 }
-engine::policy_group!(AgingBucket);
+module_sdk_ledger::policy_group!(AgingBucket);
 
 impl AgingBucket {
     /// The coefficient as a share of the debt; `None` out of 0…1.
@@ -187,8 +335,9 @@ impl AgingBucket {
 #[repr(transparent)]
 pub struct Coefficient(pub Decimal);
 
-impl engine::typed::FieldValue for Coefficient {
-    const KINDS: &'static [engine::meta::FieldKind] = &[engine::meta::FieldKind::Decimal];
+impl module_sdk_ledger::typed::FieldValue for Coefficient {
+    const KINDS: &'static [module_sdk_ledger::meta::FieldKind] =
+        &[module_sdk_ledger::meta::FieldKind::Decimal];
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
@@ -232,6 +381,7 @@ pub struct DoubtfulDebts {
     /// Groups of the aging method, any order.
     #[field(
         label = "Групи за строками непогашення",
+        hint = "Дні рахуються від виникнення боргу, а не від строку оплати: коефіцієнти підбирайте під цей відлік",
         visible_when(Condition::field_in(Self::F.method, &[DoubtfulMethod::Aging.code()]))
     )]
     pub aging_buckets: Option<Vec<AgingBucket>>,
@@ -246,12 +396,20 @@ pub struct DoubtfulDebts {
     )]
     pub accounts: Option<Vec<Account>>,
 }
-engine::policy_group!(DoubtfulDebts);
+module_sdk_ledger::policy_group!(DoubtfulDebts);
 
 impl DoubtfulDebts {
     /// The method chosen, `None` when it is not chosen or creates no reserve.
     pub fn reserving_method(&self) -> Option<DoubtfulMethod> {
         self.method.filter(|m| m.reserves())
+    }
+
+    /// Whether the last day of `period` is a balance date the reserve is estimated on.
+    pub fn reviews(&self, period: Period) -> bool {
+        match self.period {
+            ReviewPeriod::Year => period.is_year_end(),
+            ReviewPeriod::Quarter => period.is_quarter_end(),
+        }
     }
 
     /// The groups of the aging method.
@@ -322,6 +480,165 @@ impl DoubtfulDebts {
     }
 }
 
+/// What a provision is computed from.
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvisionBase {
+    /// A percent of the net income of the month.
+    #[value(code = "REVENUE", label = "Відсоток від доходу від реалізації")]
+    Revenue,
+    /// The same amount every month.
+    #[value(code = "FIXED", label = "Стала сума щомісяця")]
+    Fixed,
+}
+
+/// The income account of a provision when the row names none: the whole group 70.
+const REVENUE: &str = acc::SALES_REVENUE.code();
+/// The provisions the policy accrues: 471 and 477 belong to the wages, 475 and 476 to the
+/// lotteries, 478 to the cost of a fixed asset.
+const PROVISION_ACCOUNTS: &[&str] = &[
+    acc::PENSION_PROVISION.code(),
+    acc::WARRANTY_PROVISION.code(),
+    acc::OTHER_PROVISIONS.code(),
+];
+const PROVISION_EXPENSES: &[&str] = &[
+    acc::ADMINISTRATIVE_EXPENSES.code(),
+    acc::SELLING_EXPENSES.code(),
+    acc::OTHER_OPERATING_EXPENSES.code(),
+];
+const PROVISION_REVENUES: &[&str] = &[
+    acc::SALES_REVENUE.code(),
+    acc::REVENUE_FINISHED_GOODS.code(),
+    acc::REVENUE_GOODS.code(),
+    acc::REVENUE_SERVICES.code(),
+];
+
+/// A provision the closing accrues every month (НП(С)БО 11 п. 12, 13, 15), a row of the table of
+/// the policy form. The policy is dated, so a new percent acts from its first month.
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct ProvisionRule {
+    #[field(label = "Назва")]
+    pub name: String,
+    #[field(label = "Рахунок забезпечення")]
+    // not-a-cost-address: the provision, the credit of the entry
+    pub provision_account: Account,
+    #[field(label = "Рахунок витрат")]
+    // not-a-cost-address: a table of the policy form edits plain cells, a cost address needs a form
+    // of its own; the accounts are 92, 93 and 94, whose one subconto is the item beside
+    pub expense_account: Account,
+    #[field(label = "Стаття витрат")]
+    pub expense_item: Option<Ref<ExpenseItem>>,
+    #[field(label = "Спосіб")]
+    pub base: ProvisionBase,
+    /// Blank: the whole group 70, less the returns on 704.
+    #[field(label = "Рахунок доходу")]
+    // not-a-cost-address: the turnover the percent is taken from, nothing is posted to it
+    pub revenue_account: Option<Account>,
+    #[field(label = "Відсоток")]
+    pub rate: Option<Percent>,
+    #[field(label = "Сума на місяць")]
+    pub amount: Option<Amount>,
+}
+module_sdk_ledger::policy_group!(ProvisionRule);
+
+impl ProvisionRule {
+    /// The account whose net income is the base.
+    pub fn revenue_code(&self) -> &str {
+        match &self.revenue_account {
+            Some(account) => account.code(),
+            None => REVENUE,
+        }
+    }
+
+    /// The problems of the row: (field, message).
+    fn problems(&self) -> Vec<(&'static str, &'static str)> {
+        let f = Self::F;
+        let under = |a: &Account, groups: &[&str]| groups.iter().any(|g| a.code().starts_with(g));
+        let mut out = Vec::new();
+        if !under(&self.provision_account, PROVISION_ACCOUNTS) {
+            out.push((
+                f.provision_account.name(),
+                if under(&self.provision_account, &[acc::VACATION_PROVISION.code(), acc::BONUS_PROVISION.code()]) {
+                    "Забезпечення відпусток і матеріального заохочення (471, 477) веде зарплата: оберіть 472, 473 або 474"
+                } else {
+                    "Оберіть рахунок забезпечення 472, 473 або 474"
+                },
+            ));
+        }
+        if !under(&self.expense_account, PROVISION_EXPENSES) {
+            out.push((
+                f.expense_account.name(),
+                "Оберіть рахунок витрат 92, 93 або 94",
+            ));
+        }
+
+        match self.base {
+            ProvisionBase::Revenue => {
+                if self
+                    .revenue_account
+                    .as_ref()
+                    .is_some_and(|a| !PROVISION_REVENUES.contains(&a.code()))
+                {
+                    out.push((
+                        f.revenue_account.name(),
+                        "Оберіть рахунок доходу 70, 701, 702 або 703",
+                    ));
+                }
+                match self.rate {
+                    None => out.push((f.rate.name(), "Вкажіть відсоток від доходу")),
+                    Some(r) if r <= Percent::ZERO || r > Percent::HUNDRED => {
+                        out.push((
+                            f.rate.name(),
+                            "Відсоток від доходу — більше 0 і не більше 100",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            ProvisionBase::Fixed => {
+                if !self.amount.is_some_and(Amount::is_positive) {
+                    out.push((f.amount.name(), "Вкажіть суму на місяць"));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The provisions of the future expenses but those of the wages: an option group of the form under
+/// `closing.provisions`.
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct Provisions {
+    #[field(
+        label = "Забезпечення майбутніх витрат",
+        hint = "Гарантійні ремонти, судові витрати, обтяжливі контракти (НП(С)БО 11 п. 12, 13). Закриття місяця нараховує їх за цією таблицею; забезпечення відпусток — у розділі зарплати"
+    )]
+    pub rules: Option<Vec<ProvisionRule>>,
+}
+module_sdk_ledger::policy_group!(Provisions);
+
+impl Provisions {
+    /// The provisions the closing accrues.
+    pub fn rules(&self) -> &[ProvisionRule] {
+        match &self.rules {
+            Some(rules) => rules,
+            None => &[],
+        }
+    }
+
+    /// The rules between the fields of every row (paths inside the section).
+    fn problems(&self) -> Vec<FieldError> {
+        self.rules()
+            .iter()
+            .enumerate()
+            .flat_map(|(i, rule)| {
+                rule.problems().into_iter().map(move |(field, message)| {
+                    FieldError::new(format!("provisions.rules[{i}].{field}"), message)
+                })
+            })
+            .collect()
+    }
+}
+
 /// The `closing` section of the accounting policy: every field is an option of the policy form with
 /// its own class, and each is a clause of section 12 of the order under a permanent number
 /// ([`clauses`]).
@@ -389,7 +706,7 @@ pub struct ClosingPolicy {
     pub capital_tax_charge: CapitalTaxCharge,
     /// The first year of the decision not to apply the differences (ПКУ пп. 134.1.1 абз. 8), for
     /// the field «Наявність рішення» of J0100130 (наказ № 897, примітка 19). These are details of
-    /// the decision, not methods; see engine/docs/help/13-profit-tax.md.
+    /// the decision, not methods; see modules/closing/docs/help/13-profit-tax.md.
     #[field(label = "Без різниць з року", range(2000, 2100))]
     #[option(org_setting)]
     pub no_differences_from_year: Option<i64>,
@@ -410,6 +727,18 @@ pub struct ClosingPolicy {
     )]
     #[option(element)]
     pub unassigned_service_costs: UnassignedServiceCosts,
+    /// The provisions of the future expenses (НП(С)БО 11 п. 12): clause 12.11 in words.
+    #[field(label = "Забезпечення майбутніх витрат")]
+    #[option(element, group)]
+    pub provisions: Provisions,
+    /// The allocation of the direct labour costs of 23 (step `closing.labor_allocation`).
+    #[field(label = "Оплата праці за об'єктами витрат")]
+    #[option(element, group)]
+    pub labor_by_cost_objects: LaborByCostObjects,
+    /// The allocation of 91 (step `closing.overhead_allocation`).
+    #[field(label = "Загальновиробничі витрати")]
+    #[option(element, group)]
+    pub overhead: OverheadAllocationOptions,
 }
 
 /// Option: the first year of the decision not to apply the differences.
@@ -424,7 +753,7 @@ pub const DOUBTFUL_METHOD_OPTION: &str = "closing.doubtfulDebts.method";
 pub const DOUBTFUL_PERIOD_OPTION: &str = "closing.doubtfulDebts.period";
 
 /// The refusal of «на річну дату балансу» to an organization with the interim balance dates
-/// (`engine::year_frame::category::annual_balance_only`).
+/// (`module_sdk_ledger::year_frame::category::annual_balance_only`).
 pub const PERIOD_YEAR_REFUSED: &str = "Резерв сумнівних боргів обчислюється на кожну дату балансу (НП(С)БО 10 п. 7), а підприємство, крім мікропідприємства й непідприємницького товариства, складає баланс і на кінець I кварталу, півріччя, дев'яти місяців (Закон № 996-XIV ст. 13 ч. 1; НП(С)БО 1 розд. II п. 1). «На річну дату балансу» — лише для того, хто складає тільки річну звітність (Порядок № 419 п. 2): оберіть «На кожну квартальну дату балансу» або вкажіть у картці організації категорію «Мікропідприємство» чи склад звітності «Мікро»";
 
 impl ClosingPolicy {
@@ -440,7 +769,10 @@ impl ClosingPolicy {
 
     /// The rules of the section that go beyond the metadata of one option.
     fn problems_of(&self) -> Vec<FieldError> {
-        self.doubtful_debts.problems()
+        let mut errors = self.doubtful_debts.problems();
+        errors.extend(self.provisions.problems());
+        errors.extend(self.labor_by_cost_objects.problems());
+        errors
     }
 }
 
@@ -463,7 +795,7 @@ pub fn clauses(group: Option<&str>, o: FieldMeta) -> PolicyEntry {
         return o
             .clause(4)
             .norm_verified("НП(С)БО 10 «Дебіторська заборгованість»", "п. 7, 8", 2020, 11, 3)
-            .describe(engine::DescribeValue(describe_doubtful_debts))
+            .describe(module_sdk_ledger::DescribeValue(describe_doubtful_debts))
             // The clause is the whole group: its title, not the method label.
             .order_text("Резерв сумнівних боргів")
             // The form warns at once: only a micro-enterprise or a non-entrepreneurial society has
@@ -478,14 +810,55 @@ pub fn clauses(group: Option<&str>, o: FieldMeta) -> PolicyEntry {
             )
             .into();
     }
+    if group == Some(f.provisions.name()) {
+        // НП(С)БО 11 п. 13, 15: what is provided for and how it is estimated is the choice of the
+        // enterprise. A policy without the table prints no clause.
+        return o
+            .clause(11)
+            .norm_verified("НП(С)БО 11 «Зобов'язання»", "п. 12, 13, 15", 2020, 11, 3)
+            .describe(module_sdk_ledger::DescribeValue(describe_provisions))
+            .order_text("Забезпечення майбутніх витрат")
+            .into();
+    }
+    if group == Some(f.labor_by_cost_objects.name()) {
+        if name != LaborByCostObjects::F.base.name() {
+            return o.into();
+        }
+        return o
+            .clause(12)
+            .norm_verified(
+                "НП(С)БО 16 «Витрати»",
+                "п. 11, 13, 14, 15.9, 18–20",
+                2020,
+                11,
+                3,
+            )
+            .describe(module_sdk_ledger::DescribeValue(describe_labor))
+            .order_text("Оплата праці за об'єктами витрат")
+            .into();
+    }
+    if group == Some(f.overhead.name()) {
+        if name != OverheadAllocationOptions::F.base.name() {
+            return o.into();
+        }
+        return o
+            .clause(13)
+            .norm_verified("НП(С)БО 16 «Витрати»", "п. 16", 2020, 11, 3)
+            .describe(module_sdk_ledger::DescribeValue(describe_overhead))
+            .applied(module_sdk_ledger::AppliedMethod(overhead_method_elsewhere))
+            .order_text("База розподілу загальновиробничих витрат")
+            .into();
+    }
     if name == f.profit_tax_period.name() {
         // The tax period is set by ПКУ п. 137.4, 137.5 by the income, not by a choice.
         o.clause(8)
+            .applies(profit_tax_payer())
             .norm_verified("ПКУ", "п. 137.4, п. 137.5", 2026, 11, 1)
             .into()
     } else if name == f.apply_tax_differences.name() {
         // A decision of the payer under the Tax Code.
         o.clause(9)
+            .applies(profit_tax_payer())
             .norm_verified("ПКУ", "пп. 134.1.1 абз. 8", 2026, 11, 1)
             .into()
     } else if name == f.deferred_tax_on_losses.name() {
@@ -493,21 +866,22 @@ pub fn clauses(group: Option<&str>, o: FieldMeta) -> PolicyEntry {
         // актив визнається у разі очікування у майбутньому прибутку, достатнього для відшкодування
         // цих збитків»; п. 13 covers its decrease (redaction of 17.02.2023).
         o.clause(2)
+            .applies(profit_tax_payer())
             .norm_verified("НП(С)БО 17 «Податок на прибуток»", "п. 8, 13", 2023, 2, 17)
             .into()
     } else if name == f.capital_tax_charge.name() {
-        o.clause(3).into()
+        o.clause(3).applies(diia_city_resident()).into()
     } else if name == f.no_differences_from_year.name() {
-        o.clause(5).into()
+        o.clause(5).applies(profit_tax_payer()).into()
     } else if name == f.no_differences_order_number.name() {
-        o.clause(6).into()
+        o.clause(6).applies(profit_tax_payer()).into()
     } else if name == f.unassigned_service_costs.name() {
         // An element of the policy: the method of the work in progress of services (НП(С)БО 9 п. 6,
         // НП(С)БО 16 п. 7), not checked against the primary source for the order yet (unverified).
         o.clause(10).into()
     } else {
         // `noDifferencesOrderDate`
-        o.clause(7).into()
+        o.clause(7).applies(profit_tax_payer()).into()
     }
 }
 
@@ -537,7 +911,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         1,
         "deferredTax",
         DEFERRED_TAX_CLAUSE,
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "НП(С)БО 17 «Податок на прибуток»",
             "п. 2, 15",
             2023,
@@ -555,18 +929,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// [`PERIOD_YEAR_REFUSED`]: «на річну дату балансу» chosen by an organization that has interim balance dates in the year the policy applies from is an error, not a warning, because the value is not a legal variant for it.
 fn year_period_refused(
     ctx: &dyn PostingReads,
-    req: &engine::policy_checks::PolicyCheckRequest<'_>,
+    req: &module_sdk_ledger::policy_checks::PolicyCheckRequest<'_>,
     issues: &mut PolicyIssues,
 ) -> Result<()> {
     let Ok(options) = ClosingPolicy::from_policy(req.policy) else {
         return Ok(());
     };
     if options.doubtful_debts.period == ReviewPeriod::Year
-        && !engine::year_frame::category::annual_balance_only(
-            ctx,
-            &req.org,
-            kernel::Year::of(req.valid_from),
-        )?
+        && !category::annual_balance_only(ctx, &req.org, Year::of(req.valid_from))?
     {
         issues.error(
             format!("policy.{DOUBTFUL_PERIOD_OPTION}"),
@@ -579,7 +949,7 @@ fn year_period_refused(
 /// [`NO_METHOD_REFUSED`] at the method of the reserve (`policy.closing.doubtfulDebts.method`).
 fn no_reserve_refused(
     ctx: &dyn PostingReads,
-    req: &engine::policy_checks::PolicyCheckRequest<'_>,
+    req: &module_sdk_ledger::policy_checks::PolicyCheckRequest<'_>,
     issues: &mut PolicyIssues,
 ) -> Result<()> {
     // The errors of the section are refused by its reader; no warning from options not saved.
@@ -591,11 +961,7 @@ fn no_reserve_refused(
     // A method not chosen yet is reported by the form (the note of the empty value) and, when an
     // act is posted, by the act and the step 46, not on every write.
     if options.doubtful_debts.method == Some(DoubtfulMethod::None)
-        && !engine::year_frame::category::annual_balance_only(
-            ctx,
-            &req.org,
-            kernel::Year::of(req.valid_from),
-        )?
+        && !category::annual_balance_only(ctx, &req.org, Year::of(req.valid_from))?
     {
         issues.error(
             format!("policy.{DOUBTFUL_METHOD_OPTION}"),
@@ -640,7 +1006,7 @@ pub fn describe_doubtful_debts(section: &serde_json::Map<String, Value>) -> Stri
                 .map(|b| {
                     format!(
                         "понад {} — {}",
-                        kernel::words::counted(
+                        words::counted(
                             // `overDays` is at least 0 (`min(0)` of its field)
                             b.over_days.unsigned_abs(),
                             ["день", "дні", "днів"]
@@ -674,10 +1040,93 @@ pub fn describe_doubtful_debts(section: &serde_json::Map<String, Value>) -> Stri
     )
 }
 
+/// What the order says about `closing.provisions` (clause 12.11): every provision with its account
+/// and its measure. Without the table the option is not set, and the order leaves the clause out.
+pub fn describe_provisions(section: &serde_json::Map<String, Value>) -> String {
+    let provisions = match section.read(ClosingPolicy::F.provisions) {
+        Ok(p) => p,
+        Err(e) => return e.to_string(),
+    };
+    let rows: Vec<String> = provisions
+        .iter()
+        .flat_map(Provisions::rules)
+        .map(|p| {
+            let measure = match (p.base, p.rate, p.amount) {
+                (ProvisionBase::Revenue, Some(rate), _) => format!(
+                    "{} від доходу за рахунком {}",
+                    rate.format_ua(),
+                    p.revenue_code()
+                ),
+                (ProvisionBase::Fixed, _, Some(amount)) => format!("{} щомісяця", money(amount)),
+                // `policy.set` rejects a row without its rate or amount.
+                (ProvisionBase::Revenue, None, _) | (ProvisionBase::Fixed, _, None) => {
+                    "не вказано".to_string()
+                }
+            };
+            format!(
+                "{} (рахунок {}) — {measure}",
+                p.name,
+                p.provision_account.code()
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        "не встановлено".to_string()
+    } else {
+        rows.join("; ")
+    }
+}
+
+/// What the order says about `closing.laborByCostObjects` (clause 12.12).
+pub fn describe_labor(section: &serde_json::Map<String, Value>) -> String {
+    let l = match section.read(ClosingPolicy::F.labor_by_cost_objects) {
+        Ok(Some(l)) => l,
+        Ok(None) => return "не встановлено".to_string(),
+        Err(e) => return e.to_string(),
+    };
+    if !l.is_on() {
+        return "між об'єктами витрат не розподіляти".to_string();
+    }
+    format!(
+        "розподіляти між об'єктами витрат за годинами обліку часу кожного працівника; час поза об'єктами витрат відносити: простій — на рахунок 91, дослідження й розробки — 941, збут — {}, навчання — {}, керування командою — {}, очікування нового проєкту — {}",
+        l.sales_account.code(),
+        l.training_account.code(),
+        l.admin_account.code(),
+        l.bench_account.code()
+    )
+}
+
+/// What the order says in clause 12.13 for an organization whose overhead another module
+/// distributes: its method, not the options of this section, which the closing then does not read.
+fn overhead_method_elsewhere(ctx: &ReadCtx<'_>, org: &Id, at: Date) -> Result<Option<String>> {
+    match ctx.app().port::<dyn OverheadDistributor>() {
+        Some(d) if d.distributes_overhead(ctx, org, at)? => {
+            Ok(Some(d.allocation_method(ctx, org, at)?))
+        }
+        Some(_) | None => Ok(None),
+    }
+}
+
+/// What the order says about `closing.overhead` (clause 12.13).
+pub fn describe_overhead(section: &serde_json::Map<String, Value>) -> String {
+    let o = match section.read(ClosingPolicy::F.overhead) {
+        Ok(Some(o)) => o,
+        Ok(None) => return "не встановлено".to_string(),
+        Err(e) => return e.to_string(),
+    };
+    let base = o.base.label().to_lowercase();
+    match o.normal_hours {
+        Some(hours) => format!(
+            "{base}; постійні витрати розподіляти за нормальної потужності {hours} год на місяць, нерозподілені — до собівартості періоду"
+        ),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
     use rust_decimal_macros::dec;
 
     fn policy(section: Value) -> AccountingPolicy {
@@ -696,7 +1145,7 @@ mod tests {
         // The only key off the form is the former option `deferredTax`, which nothing reads.
         let internal: Vec<&str> = uses
             .iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Internal { .. }))
+            .filter(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Internal { .. }))
             .map(|(f, _)| f.name.as_str())
             .collect();
         assert_eq!(internal, ["deferredTax"]);
@@ -706,8 +1155,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             *use_,
-            engine::policy::OptionUse::Form {
-                class: engine::policy::OptionClass::Element,
+            module_sdk_ledger::policy::OptionUse::Form {
+                class: module_sdk_ledger::policy::OptionClass::Element,
                 setup: true,
                 group: true,
                 amounts: None
@@ -723,7 +1172,7 @@ mod tests {
         let section = |v: Value| {
             // As the order reads it: the defaults of the metadata filled.
             let mut m = v.as_object().unwrap().clone();
-            engine::platform::policy::with_defaults(&ClosingPolicy::field_metas(), &mut m);
+            module_sdk_ledger::policy::with_defaults(&ClosingPolicy::field_metas(), &mut m);
             m
         };
         assert_eq!(
@@ -839,7 +1288,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        engine::platform::policy::with_defaults(&ClosingPolicy::field_metas(), &mut group);
+        module_sdk_ledger::policy::with_defaults(&ClosingPolicy::field_metas(), &mut group);
         assert!(describe_doubtful_debts(&group).ends_with("за рахунками 37 (крім 371, 378, 379)"));
     }
 }

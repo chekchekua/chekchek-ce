@@ -75,7 +75,7 @@ struct RegisterData {
     #[serde(skip_serializing_if = "Option::is_none")]
     page_breaks: Option<bool>,
     closing: Vec<&'static str>,
-    signatures: [Signature; 2],
+    signatures: Vec<Signature>,
 }
 
 #[derive(Serialize)]
@@ -104,17 +104,16 @@ fn section(title: Option<String>, result: &ReportResult, landscape: bool) -> (Se
     )
 }
 
-fn signatures(org: &Option<Party>) -> [Signature; 2] {
-    let accountant = org
-        .as_ref()
-        .map(|o| o.accountant_name.clone())
-        // saturate: a register without an organization prints an empty name for the chief
-        // accountant
-        .unwrap_or_default();
-    [
-        Signature::new("Виконавець", "", &kernel::SignatoryName::BLANK),
-        Signature::new("Головний бухгалтер", "", &accountant),
-    ]
+fn signatures(org: &Option<Party>) -> Vec<Signature> {
+    let blank = kernel::SignatoryName::BLANK;
+    let accountant = match org {
+        Some(org) => Signature::accountant("Головний бухгалтер", org).map(|s| s.name),
+        None => Some(blank.clone()),
+    };
+    [Signature::new("Виконавець", "", &blank)]
+        .into_iter()
+        .chain(accountant.map(|name| Signature::new("Головний бухгалтер", "", &name)))
+        .collect()
 }
 
 /// «Регістр обліку (наказ № 356)»: the register with the organization, the title in capitals,

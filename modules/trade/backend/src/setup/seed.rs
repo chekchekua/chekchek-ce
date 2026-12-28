@@ -1,10 +1,10 @@
 //! Seeders of the trade module.
 
-use engine::acc;
-use engine::accounting::catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{Account, Body, Kind};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{ExpenseItemData, ExpenseKind, IncomeItem, IncomeItemData};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Body, Kind};
 
 /// Expense item of the loss on a return to a supplier below cost (account 949).
 pub const RETURN_LOSS_ITEM: &str = "supplier_return_loss";
@@ -28,14 +28,14 @@ pub fn seed(ctx: &mut WriteCtx<'_>) -> Result<()> {
 
 /// Seeds the expense and income items of the price adjustments of a receipt.
 fn seed_adjustment_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         SUPPLIER_MARKUP_ITEM,
         "Збільшення ціни постачальником на вибулі товари",
         expense_data(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
     )?;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         IncomeItem::CODE,
         SUPPLIER_DISCOUNT_ITEM,
@@ -52,7 +52,7 @@ pub const FREE_SERVICE_PROMOTION_ITEM: &str = "free_service_promotion";
 /// Seeds the expense and income items used by supplier returns and free services.
 fn seed_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
     let f = ExpenseItemData::F;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         FREE_SERVICE_PROMOTION_ITEM,
@@ -62,14 +62,14 @@ fn seed_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
             .set(f.kind, ExpenseKind::Selling)
             .into(),
     )?;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         RETURN_LOSS_ITEM,
         "Різниця при поверненні товарів постачальнику",
         expense_data(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
     )?;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         IncomeItem::CODE,
         RETURN_GAIN_ITEM,
@@ -89,19 +89,35 @@ pub const EQUIVALENT_LOSS_ITEM: &str = "price_equivalent_loss";
 /// the bases of the earlier releases too (`trade.return_items` has run there already).
 pub fn seed_equivalent_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
     const NAME: &str = "Різниця курсу еквівалента ціни";
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         ExpenseItem::CODE,
         EQUIVALENT_LOSS_ITEM,
         NAME,
         expense_data(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
     )?;
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         IncomeItem::CODE,
         EQUIVALENT_GAIN_ITEM,
         NAME,
         income_data(acc::OTHER_OPERATING_INCOME_ITEMS.account()),
+    )?;
+    Ok(())
+}
+
+/// Expense item of the VAT of an advance received that is written off (account 949).
+pub const WRITTEN_OFF_ADVANCE_VAT_ITEM: &str = "written_off_advance_vat";
+
+/// The seeder `trade.write_off_items`: the item of the VAT of a written-off advance. A seeder of
+/// its own, as [`seed_equivalent_items`].
+pub fn seed_write_off_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
+    module_sdk_ledger::seeding::ensure_catalog_item(
+        ctx,
+        ExpenseItem::CODE,
+        WRITTEN_OFF_ADVANCE_VAT_ITEM,
+        "ПДВ списаних одержаних авансів",
+        expense_data(acc::OTHER_OPERATING_EXPENSE_ITEMS.account()),
     )?;
     Ok(())
 }
@@ -127,11 +143,12 @@ pub const CURRENT_ASSETS_SALE_ITEM: &str = "current_assets_sale";
 /// «Собівартість реалізованих виробничих запасів»).
 pub const CURRENT_ASSETS_COST_ITEM: &str = "current_assets_cost";
 /// Expense item for the tax liabilities on the difference between the purchase price and a lower
-/// sale price (п. 188.1 ПКУ; account 949). It comes from the core service `engine::vat::min_base`.
-pub const MIN_BASE_VAT_ITEM: &str = engine::vat::min_base::EXPENSE_ITEM;
+/// sale price (п. 188.1 ПКУ; account 949). It comes from the core service
+/// `module_sdk_ledger::vat::min_base`.
+pub const MIN_BASE_VAT_ITEM: &str = module_sdk_ledger::vat::min_base::EXPENSE_ITEM;
 
 /// The predefined items the module seeds ([`seed`]): `(catalog, code)`.
-pub fn predefined() -> [(&'static str, &'static str); 10] {
+pub fn predefined() -> [(&'static str, &'static str); 11] {
     [
         (ExpenseItem::CODE, SUPPLIER_MARKUP_ITEM),
         (IncomeItem::CODE, SUPPLIER_DISCOUNT_ITEM),
@@ -143,6 +160,7 @@ pub fn predefined() -> [(&'static str, &'static str); 10] {
         (IncomeItem::CODE, CURRENT_ASSETS_SALE_ITEM),
         (ExpenseItem::CODE, EQUIVALENT_LOSS_ITEM),
         (IncomeItem::CODE, EQUIVALENT_GAIN_ITEM),
+        (ExpenseItem::CODE, WRITTEN_OFF_ADVANCE_VAT_ITEM),
     ]
 }
 
@@ -156,12 +174,12 @@ fn seed_sale_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
         ),
         (
             MIN_BASE_VAT_ITEM,
-            engine::vat::min_base::EXPENSE_ITEM_NAME,
+            module_sdk_ledger::vat::min_base::EXPENSE_ITEM_NAME,
             acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
         ),
     ];
     for (code, name, account) in expense {
-        engine::seeding::ensure_catalog_item(
+        module_sdk_ledger::seeding::ensure_catalog_item(
             ctx,
             ExpenseItem::CODE,
             code,
@@ -169,7 +187,7 @@ fn seed_sale_items(ctx: &mut WriteCtx<'_>) -> Result<()> {
             expense_data(account),
         )?;
     }
-    engine::seeding::ensure_catalog_item(
+    module_sdk_ledger::seeding::ensure_catalog_item(
         ctx,
         IncomeItem::CODE,
         CURRENT_ASSETS_SALE_ITEM,

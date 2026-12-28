@@ -16,7 +16,7 @@
 //! counts `Option<bool>` parameters too. An attribute without a non-empty `reason` declares
 //! nothing.
 
-use super::{Gate, Pending, Rule, Violation, Z2, close_of, signatures, structs, type_is};
+use super::{Gate, Pending, Rule, Violation, close_of, signatures, structs, type_is};
 use crate::lexer::{Tok, Token};
 use crate::workspace::Input;
 
@@ -30,10 +30,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[Pending::zone(
-    "engine/crates/engine/src/platform/analytics/",
-    Z2,
-)];
+const PENDING: &[Pending] = &[];
 
 /// clippy `max-struct-bools` (its default).
 const MAX_STRUCT_BOOLS: usize = 3;

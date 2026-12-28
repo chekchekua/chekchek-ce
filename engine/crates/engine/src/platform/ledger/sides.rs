@@ -46,22 +46,30 @@ fn needs_rules(
 /// What the decomposition of an entry found, or the entry resolved.
 type Resolution<'e> = std::result::Result<ResolvedEntry<'e>, Vec<AnalyticsFinding>>;
 
-/// The values of the debit of `e`, including those derived from its cost object
-/// ([`GlEntry::dr_cost_object`]): for every enabled type with `derived_from_cost_object` that the
-/// debit was not given, the value comes from `analytics_derived` of the object at `date` (no
+/// One side of an entry for [`values_of_side`]: the values it was given, its cost object and
+/// whether the values derived from that object are asked for.
+struct DerivedSide<'e> {
+    given: &'e crate::analytics::Analytics,
+    object: Option<kernel::Id>,
+    derived: bool,
+}
+
+/// The values of a side of an entry, including those derived from its cost object
+/// ([`GlEntry::dr_cost_object`], [`GlEntry::cr_cost_object`]): for every enabled type with
+/// `derived_from_cost_object` that the side was not given, the value comes from `analytics_derived` of the object at `date` (no
 /// record, no value; a type that may itself be a cost object is never derived, because the side
 /// already has one). Types the rules do not allow on the account are not placed anywhere
 /// ([`resolve_side`], step 4).
-fn debit_values<'e>(
+fn values_of_side<'e>(
     read: &ReadCtx<'_>,
     org: Option<&OrgAnalytics>,
     (org_id, date): (&kernel::Id, chrono::NaiveDate),
-    e: &'e GlEntry,
+    side: DerivedSide<'e>,
 ) -> Result<Cow<'e, crate::analytics::Analytics>> {
-    let (true, Some(org), Some(object)) = (e.hints.dr_derived, org, e.dr_carrier) else {
-        return Ok(Cow::Borrowed(&e.hints.dr));
+    let (true, Some(org), Some(object)) = (side.derived, org, side.object) else {
+        return Ok(Cow::Borrowed(side.given));
     };
-    let mut values = e.hints.dr.clone();
+    let mut values = side.given.clone();
     for ty in org.derived_from_cost_object() {
         if values.get(ty.as_str()).is_some() || org.may_be_cost_object(ty.as_str()) {
             continue;
@@ -96,7 +104,18 @@ fn resolve<'e>(
     out.hints = SideHints::default();
     let mut findings = Vec::new();
     let mut sets: [Option<DimSet>; 2] = [None, None];
-    let dr_values = debit_values(read, org, at, e)?;
+    let dr = DerivedSide {
+        given: &h.dr,
+        object: e.dr_carrier,
+        derived: h.dr_derived,
+    };
+    let cr = DerivedSide {
+        given: &h.cr,
+        object: e.cr_carrier,
+        derived: h.cr_derived,
+    };
+    let dr_values = values_of_side(read, org, at, dr)?;
+    let cr_values = values_of_side(read, org, at, cr)?;
     let sides = [
         (
             &e.dr,
@@ -104,7 +123,12 @@ fn resolve<'e>(
             e.dr_carrier,
             h.dr_block.as_deref(),
         ),
-        (&e.cr, &h.cr, e.cr_carrier, h.cr_block.as_deref()),
+        (
+            &e.cr,
+            cr_values.as_ref(),
+            e.cr_carrier,
+            h.cr_block.as_deref(),
+        ),
     ];
     for (i, (account, values, carrier, block)) in sides.into_iter().enumerate() {
         let subconto = if i == 0 {
@@ -202,6 +226,7 @@ fn has_hints(e: &GlEntry) -> bool {
         || h.dr_block.is_some()
         || h.cr_block.is_some()
         || h.dr_derived
+        || h.cr_derived
         || (e.origin.is_some() && (!h.origin.is_empty() || h.origin_block.is_some()))
 }
 
@@ -209,6 +234,7 @@ fn has_hints(e: &GlEntry) -> bool {
 fn entry_needs_rules(chart: &Chart, e: &GlEntry) -> bool {
     let h = &e.hints;
     h.dr_derived
+        || h.cr_derived
         || needs_rules(chart, e.dr.code(), &h.dr, h.dr_block.is_some())
         || needs_rules(chart, e.cr.code(), &h.cr, h.cr_block.is_some())
         || e.origin.as_ref().is_some_and(|o| {

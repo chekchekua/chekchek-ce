@@ -1,6 +1,6 @@
 //! Vacations (Order 100) and sick leaves (Order 1266) through HR documents and the payroll.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;

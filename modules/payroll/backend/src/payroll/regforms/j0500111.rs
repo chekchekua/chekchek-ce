@@ -16,22 +16,56 @@
 //! (J0510110), 4ДФ (J0510410) and Д5 (J0510510). It carries the same data with that edition's
 //! header lines (ESV payer kind in рядок 09, headcount in рядок 10).
 
-use engine::kinds::Tax;
-use engine::prelude::*;
-use regforms::forms::{
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::InYear;
+use module_sdk_ledger::xml::TableSpec;
+use module_sdk_ledger::xml::forms::{
     Dec2, Int, J0500110, J0500110Required, J0500111, J0500111Required, J0510110, J0510111,
     J0510410, J0510410Required, J0510411, J0510411Required, J0510510, J0510511,
 };
-use regforms::{Check, FieldSpec, FillRequest, Filled, FormPackage, PayTerm};
+use module_sdk_ledger::xml::{Check, FieldSpec, FillRequest, Filled, FormPackage, PayTerm};
 
+use crate::domain::text::fmt_amount;
+use crate::payroll::calc::Env;
+use crate::payroll::regforms::f0500111::Section1;
 use crate::payroll::regforms::payer::{PayerKind, payer_kind};
 use crate::payroll::regforms::tax_calc::TaxCalc;
+use crate::payroll::rules::disabled_share;
+use crate::payroll::rules::notices::PayrollFormNotice;
+use crate::payroll::rules::taxes_paid::payout_taxes;
+
+/// The money allowance of servicemen accrued in month `p`: Порядок № 4, розд. II, підрозд. 1, п. 3
+/// wants it in розділ II, which the program does not make (its rows also need the categories of the
+/// servicemen in Д1, and the cards do not hold them), so the sums stay in розділ I.
+fn military_pay_notice(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<Option<Notice>> {
+    let env = Env::load(ctx, *org)?;
+    let sum: Amount = env
+        .month_facts(p, crate::payroll::rules::far_future(), None)?
+        .iter()
+        .filter(|f| env.kinds.get(&f.kind).is_some_and(|k| k.military_pay))
+        .map(|f| f.amount)
+        .sum();
+    Ok((!sum.is_zero()).then(|| {
+        Notice::new(
+            PayrollFormNotice::MilitaryPaySectionTwo,
+            format!(
+                "Грошове забезпечення військовослужбовців за {} — {} — показано в розділі I. Порядок заповнення вимагає показати його й єдиний внесок із нього в розділі II, а програма розділу II не складає: перенесіть суми до нього перед поданням",
+                p.label_ua(),
+                fmt_amount(sum)
+            ),
+        )
+    }))
+}
 
 /// An edition of the payroll tax report: the main form's code and the header lines that moved
 /// between editions. Д1, 4ДФ and Д5 have the same fields in both editions (the XSDs differ only in
 /// the documentation, `C_DOC_VER`, the position of `HFIL`, the totals of 4ДФ section II and the
 /// pattern of the Д5 profession code), so the same macros ([`super::annexes`]) fill each edition's
-/// form structures (`regforms::forms::J0510111`, `J0510110` …).
+/// form structures (`module_sdk_ledger::xml::forms::J0510111`, `J0510110` …).
 struct Edition {
     main: &'static str,
     /// The same edition's form for an individual (a ФОП who is a tax agent).
@@ -55,7 +89,7 @@ const EDITION_243: Edition = Edition {
     d1: "J0510111",
     df: "J0510411",
     d5: "J0510511",
-    quantities: &[&["R091G3"], &["R0911G3"], &["R092G3"]],
+    quantities: &[&["R091G3"], &["R0911G3"], &["R092G3"], &["R111G3"]],
     previous: false,
 };
 
@@ -73,6 +107,7 @@ const EDITION_39: Edition = Edition {
         &["R1011G3"],
         &["R102G3"],
         &["R103G3", "R106G3", "R107G3"],
+        &["R108G3"],
     ],
     previous: true,
 };
@@ -88,41 +123,110 @@ pub fn fill_j0500110(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
 }
 
 fn fill_tax_report(ctx: &ReadCtx<'_>, req: &FillRequest, ed: &Edition) -> Result<Filled> {
-    let p = Period::of(req.period.last_day());
     let org = ctx.catalog_item(&req.org)?;
-    // This is the form of a legal entity (C_DOC J05, J0500111 / J0500110). An individual
-    // entrepreneur who is a tax agent files the individual's form F0500111 (наказ № 4 у ред. наказу
-    // № 243; F0500110 у ред. наказу № 39), registered in [`super::f0500111`]; from the edition of
-    // № 243 it is filed quarterly with the months of the quarter (пп. «б» п. 176.2 ПКУ у ред.
-    // Закону № 4536-IX: «крім фізичних осіб — підприємців»). The J file must not be exported under
-    // the РНОКПП of a ФОП.
-    if engine::core_catalogs::OrgKind::of(&org)? == engine::core_catalogs::OrgKind::Fop {
+    require_legal_entity(&org, ed)?;
+    let report = Report::read(ctx, req, ed, &org)?;
+    // Each edition has its own form structures: the same elements, other XSD types.
+    let mut filled = if ed.previous {
+        report.fill_39()
+    } else {
+        report.fill_243()
+    };
+    correct(ctx, req, ed, &report.sequence, &mut filled)?;
+    filled = super::esv_penalty::fill(ctx, req, &[(report.p, "G3")], filled)?;
+    for n in report.notices(req, ed) {
+        filled = filled.notice(n);
+    }
+    // Checks that the annexes agree with the books, using the filing gate of
+    // `payroll.reports_match_ledger`: a blocking finding rejects the export, a warning becomes a
+    // remark of the package, and both carry the rule's code.
+    filled = filled.filing(crate::payroll::rules::reports::filing_problems(
+        ctx, &req.org, report.p,
+    )?);
+    if let Some(n) = disabled_share::notice(ctx, &req.org, report.p)? {
+        filled = filled.notice(n);
+    }
+    if let Some(n) = military_pay_notice(ctx, &req.org, report.p)? {
+        filled = filled.notice(n);
+    }
+    for n in report.missing_accruals() {
+        filled = filled.notice(n);
+    }
+    Ok(filled)
+}
+
+/// This is the form of a legal entity (C_DOC J05, J0500111 / J0500110). An individual entrepreneur
+/// who is a tax agent files the individual's form F0500111 (наказ № 4 у ред. наказу № 243;
+/// F0500110 у ред. наказу № 39), registered in [`super::f0500111`]; from the edition of № 243 it is
+/// filed quarterly with the months of the quarter (пп. «б» п. 176.2 ПКУ у ред. Закону № 4536-IX:
+/// «крім фізичних осіб — підприємців»). The J file must not be exported under the РНОКПП of a ФОП.
+fn require_legal_entity(org: &CatalogItem, ed: &Edition) -> Result<()> {
+    if OrgKind::of(org)? == OrgKind::Fop {
         return Err(Error::business(format!(
             "Форма {} — податковий розрахунок юридичної особи. Фізична особа — підприємець подає форму фізичної особи {} (у редакції наказу № 243 — щокварталу з розбивкою за місяцями; пп. «б» п. 176.2 ПКУ): сформуйте F0500111 за квартал",
             ed.main, ed.individual
         )));
     }
-    let calc = TaxCalc::build(ctx, &req.org, p)?;
-    let mut labour = crate::payroll::regforms::d5::build(ctx, &req.org, p)?;
-    // A «Звітний новий» / «Уточнюючий» Д5 keeps only the rows that correct the filed ones.
-    if let Some(w) =
-        super::d5::correct_for_state(ctx, req, ed.main, ed.d5, super::d5::MARK_D5, &mut labour)?
-    {
-        labour.warnings.push(w);
+    Ok(())
+}
+
+/// The data of the report of month `p`.
+struct Report {
+    p: Period,
+    state: module_sdk_ledger::xml::DocState,
+    sequence: Int,
+    calc: TaxCalc,
+    labour: crate::payroll::regforms::d5::D5,
+    payer: PayerKind,
+    /// The hires on new workplaces: графа 24 of Д1 follows `payroll.new_workplace_mark_months`.
+    new_workplace: std::collections::BTreeMap<Id, super::d5::NewWorkplace>,
+    /// The new workplaces created in the month (рядок 111; 108 of J0500110).
+    workplaces_created: Option<usize>,
+}
+
+impl Report {
+    fn read(ctx: &ReadCtx<'_>, req: &FillRequest, ed: &Edition, org: &CatalogItem) -> Result<Self> {
+        let p = Period::of(req.period.last_day());
+        let calc = TaxCalc::build(ctx, &req.org, p)?;
+        let mut labour = super::d5::build(ctx, &req.org, p)?;
+        // A «Звітний новий» / «Уточнюючий» Д5 keeps only the rows that correct the filed ones.
+        if let Some(w) =
+            super::d5::correct_for_state(ctx, req, ed.main, ed.d5, super::d5::MARK_D5, &mut labour)?
+        {
+            labour.warnings.push(w);
+        }
+        Ok(Report {
+            p,
+            state: req.state,
+            sequence: Int::from(req.sequence),
+            calc,
+            labour,
+            payer: payer_kind(ctx, org, p)?,
+            new_workplace: super::d5::new_workplace_hires(ctx, &req.org)?,
+            workplaces_created: super::d5::workplaces_created(ctx, &req.org, p)?,
+        })
     }
-    let payer = payer_kind(ctx, &org, p)?;
-    // Д1's графа 24 follows `payroll.new_workplace_mark_months`.
-    let new_workplace = crate::payroll::regforms::d5::new_workplace_hires(ctx, &req.org)?;
-    let has_d1 = !calc.d1.is_empty();
-    let has_df = !calc.df.is_empty();
-    let has_d5 = !labour.rows.is_empty();
-    let sequence = Int::from(req.sequence);
-    // Each edition has its own form structures: the same elements, other XSD types.
-    let mut filled = if ed.previous {
+
+    fn has_d1(&self) -> bool {
+        !self.calc.d1.is_empty()
+    }
+
+    fn has_df(&self) -> bool {
+        !self.calc.df.is_empty()
+    }
+
+    fn has_d5(&self) -> bool {
+        !self.labour.rows.is_empty()
+    }
+
+    /// The form of наказ № 39 (J0500110).
+    fn fill_39(&self) -> Filled {
+        let r = self;
         let mut main = J0500110::new(J0500110Required {
-            HNUM: sequence.clone(),
+            HNUM: r.sequence.clone(),
         });
-        section_one!(main, calc, has_d1, has_df, has_d5);
+        section_one!(main, r.calc, r.has_d1(), r.has_df(), r.has_d5());
+
         // Per наказ № 39, розділ III, п. 1, рядок 09 is the payer kind (091…095) and рядок 10 the
         // headcount: 101 the average number of staff employees, 101.1 those with a disability, 102
         // the number of staff employees on the list on the last day of the month, 103 the insured
@@ -131,56 +235,69 @@ fn fill_tax_report(ctx: &ReadCtx<'_>, req: &FillRequest, ed: &Edition) -> Result
         // 103–107 without «у тому числі», so the source does not say whether 106 / 107 split 103
         // alone or 103–105; 104 and 105 are not filled, so both readings agree (unverified:
         // роз'яснення ДПС).
-        match payer {
+        match r.payer {
             PayerKind::Employer => main.R091G3 = true,
             PayerKind::Budget => main.R092G3 = true,
             PayerKind::UtogUtos => main.R093G3 = true,
             PayerKind::DisabledNgo => main.R094G3 = true,
             PayerKind::DiiaCity => main.R095G3 = true,
         }
-        main.R101G3 = Some(Int::from(calc.average_staff));
-        if calc.average_staff_disabled > 0 {
-            main.R1011G3 = Some(Int::from(calc.average_staff_disabled));
+        main.R101G3 = Some(Int::from(r.calc.average_staff));
+        if r.calc.average_staff_disabled > 0 {
+            main.R1011G3 = Some(Int::from(r.calc.average_staff_disabled));
         }
-        main.R102G3 = Some(Int::from(calc.staff_on_last_day));
-        main.R103G3 = Some(Int::from(calc.wage_persons));
-        main.R106G3 = Some(Int::from(calc.wage_women));
-        main.R107G3 = Some(Int::from(calc.wage_men));
+        main.R102G3 = Some(Int::from(r.calc.staff_on_last_day));
+        main.R103G3 = Some(Int::from(r.calc.wage_persons));
+        main.R106G3 = Some(Int::from(r.calc.wage_women));
+        main.R107G3 = Some(Int::from(r.calc.wage_men));
+        main.R108G3 = r.workplaces_created.map(Int::from);
+
         let mut f = Filled::new(main);
-        if has_d1 {
+        if r.has_d1() {
             f = f.annex(d1_annex!(
                 J0510110::default(),
-                calc.d1,
-                Some((&new_workplace, p))
+                r.calc.d1,
+                Some((&r.new_workplace, r.p))
             ));
         }
-        if has_df {
+        if r.has_df() {
             let df = J0510410::new(J0510410Required {
-                HNUM: sequence.clone(),
+                HNUM: r.sequence.clone(),
             });
-            f = f.annex(df_annex!(df, calc.df, req.state));
+            let mut df = df_annex!(df, r.calc.df, r.state);
+            let persons: std::collections::BTreeSet<_> =
+                r.calc.df.iter().map(|row| &row.person).collect();
+            df.R02G01I = Some(Int::from(r.calc.df.len()));
+            df.R02G02I = Some(Int::from(persons.len()));
+            f = f.annex(df);
         }
-        if has_d5 {
-            f = f.annex(d5_annex!(J0510510::default(), labour.rows, T1RXXXXG20));
+        if r.has_d5() {
+            f = f.annex(d5_annex!(J0510510::default(), r.labour.rows, T1RXXXXG20));
         }
         f
-    } else {
+    }
+
+    /// The form of наказ № 243 (J0500111).
+    fn fill_243(&self) -> Filled {
+        let r = self;
         let mut main = J0500111::new(J0500111Required {
-            HNUM: sequence.clone(),
+            HNUM: r.sequence.clone(),
         });
-        section_one!(main, calc, has_d1, has_df, has_d5);
-        match payer {
+        section_one!(main, r.calc, r.has_d1(), r.has_df(), r.has_d5());
+
+        match r.payer {
             PayerKind::Employer => main.R081G3 = true,
             PayerKind::Budget => main.R082G3 = true,
             PayerKind::UtogUtos => main.R083G3 = true,
             PayerKind::DisabledNgo => main.R084G3 = true,
             PayerKind::DiiaCity => main.R085G3 = true,
         }
-        main.R091G3 = Some(Int::from(calc.average_staff));
-        if calc.average_staff_disabled > 0 {
-            main.R0911G3 = Some(Int::from(calc.average_staff_disabled));
+        main.R091G3 = Some(Int::from(r.calc.average_staff));
+        if r.calc.average_staff_disabled > 0 {
+            main.R0911G3 = Some(Int::from(r.calc.average_staff_disabled));
         }
-        main.R092G3 = Some(Int::from(calc.wage_persons));
+        main.R092G3 = Some(Int::from(r.calc.wage_persons));
+        main.R111G3 = r.workplaces_created.map(Int::from);
         // Порядок № 4 у ред. № 243, розд. II, підрозд. 1, розділ I: «рядок 3.2.1 — сума єдиного
         // внеску розрахована як добуток значення рядка 2.2 та 22 %. Розраховується інформаційно
         // відповідно до пункту 9-7 розділу VIII «Прикінцеві та перехідні положення» Закону, для
@@ -188,45 +305,126 @@ fn fill_tax_report(ctx: &ReadCtx<'_>, req: &FillRequest, ed: &Edition) -> Result
         // пільгової ставки», and рядки 3.3.1 / 3.4.1 likewise from рядки 2.3 / 2.4
         // (zakon.rada.gov.ua z0111-15, ред. від 17.07.2026). These rows are informational: they are
         // not part of рядок 3 («сума рядків 3.1, 3.2, 3.3, 3.4, 3.5») and do not change the amounts
-        // to pay. Рядки 2.3 (5,3 %) and 2.4 (5,5 %) are the rates of enterprises of public
-        // organizations of persons with disabilities; the program never charges at them, so 3.3.1
-        // and 3.4.1 are empty along with them. In the edition of наказ № 39 (J0500110), рядок 3.2.1
+        // to pay. In the edition of наказ № 39 (J0500110), рядок 3.2.1
         // means something else, the ESV of the enterprises of УТОГ / УТОС only, not of an ordinary
         // employer, so it is not filled there.
-        main.R010321G3 = Some(Dec2::from(super::f0500111::Section1::of(&calc).r321));
+        let section = Section1::of(&r.calc);
+        main.R010321G3 = Some(Dec2::from(section.r321));
+        if !section.society.base.is_zero() {
+            main.R010331G3 = Some(Dec2::from(section.society.at_general));
+        }
+        if !section.ngo.base.is_zero() {
+            main.R010341G3 = Some(Dec2::from(section.ngo.at_general));
+        }
+
         let mut f = Filled::new(main);
-        if has_d1 {
+        if r.has_d1() {
             f = f.annex(d1_annex!(
                 J0510111::default(),
-                calc.d1,
-                Some((&new_workplace, p))
+                r.calc.d1,
+                Some((&r.new_workplace, r.p))
             ));
         }
-        if has_df {
+        if r.has_df() {
             let df = J0510411::new(J0510411Required {
-                HNUM: sequence.clone(),
+                HNUM: r.sequence.clone(),
             });
-            f = f.annex(df_annex!(df, calc.df, req.state));
+            f = f.annex(df_annex!(df, r.calc.df, r.state));
         }
-        if has_d5 {
-            f = f.annex(d5_annex!(J0510511::default(), labour.rows, T1RXXXXG20));
+        if r.has_d5() {
+            f = f.annex(d5_annex!(J0510511::default(), r.labour.rows, T1RXXXXG20));
         }
         f
-    };
-    // For the returns «Звітного нового» / «Уточнюючого», Д1 and 4ДФ keep only the rows that correct
-    // the filed ones, and the main part carries the difference (Порядок № 4, розд. II, підрозд. 3,
-    // п. 7, 10, 11).
+    }
+
+    /// The remarks to Д5 and 4ДФ, to the code in р. 032 and 4ДФ (ЗІР № 44733) and to the sex.
+    ///
+    /// An individual of unknown sex must not be counted as a man with only a warning: the return
+    /// would reach the ДПС with an invented figure. The sex is a fact of the individual's card, and
+    /// without it (and without a valid РНОКПП to suggest it) the return is not exported until the
+    /// accountant sets it. Each notice leads to the card.
+    fn notices(&self, req: &FillRequest, ed: &Edition) -> Vec<module_sdk_ledger::notice::Notice> {
+        let mut out: Vec<module_sdk_ledger::notice::Notice> = self
+            .labour
+            .warnings
+            .iter()
+            .chain(&self.calc.df_notices)
+            .cloned()
+            .collect();
+        if let Some(w) = super::katottg::level_warning(&req.taxpayer.katottg) {
+            out.push(Notice::new(PayrollFormNotice::KatottgLevel, w));
+        }
+        // The individual's card records the sex; the РНОКПП only suggests it.
+        let rows_text = if ed.previous {
+            "У Д1 (графа 06) і в рядках 106 / 107"
+        } else {
+            "У Д1 (графа 06)"
+        };
+        out.extend(super::tax_calc::sex_notices(
+            &self.calc.sex_unset,
+            rows_text,
+        ));
+        out
+    }
+
+    /// The month without its payroll or without any accrual.
+    fn missing_accruals(&self) -> Vec<module_sdk_ledger::notice::Notice> {
+        let mut out = Vec::new();
+        let days_only: Vec<String> = self
+            .calc
+            .d1
+            .iter()
+            .filter(|r| r.days_only)
+            .map(|r| {
+                format!("{} {} {}", r.last_name, r.first_name, r.middle_name)
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        if self.calc.payroll_missing && !days_only.is_empty() {
+            out.push(Notice::new(
+                PayrollFormNotice::TaxReturnPayrollMissing,
+                format!(
+                    "За {} не проведено нарахування зарплати за місяць: у Д1 рядки без сум (лише дні у трудових відносинах) — {}. Якщо нарахування пропущено, проведіть його й сформуйте розрахунок знову",
+                    self.p.label_ua(),
+                    days_only.join(", ")
+                ),
+            ));
+        }
+        if !self.has_d1() && !self.has_df() && !self.has_d5() {
+            out.push(Notice::new(
+                PayrollFormNotice::TaxReturnNoAccruals,
+                format!(
+                    "За {} немає проведених нарахувань: розрахунок буде нульовим",
+                    self.p.label_ua()
+                ),
+            ));
+        }
+        out
+    }
+}
+
+/// For the returns «Звітного нового» / «Уточнюючого», Д1 and 4ДФ keep only the rows that correct the
+/// filed ones, and the main part carries the difference (Порядок № 4, розд. II, підрозд. 3, п. 7,
+/// 10, 11).
+fn correct(
+    ctx: &ReadCtx<'_>,
+    req: &FillRequest,
+    ed: &Edition,
+    sequence: &Int,
+    filled: &mut Filled,
+) -> Result<()> {
     let (empty_d1, empty_df) = if ed.previous {
         (
-            regforms::FormData::from(J0510110::default()),
-            regforms::FormData::from(J0510410::new(J0510410Required {
+            module_sdk_ledger::xml::FormData::from(J0510110::default()),
+            module_sdk_ledger::xml::FormData::from(J0510410::new(J0510410Required {
                 HNUM: sequence.clone(),
             })),
         )
     } else {
         (
-            regforms::FormData::from(J0510111::default()),
-            regforms::FormData::from(J0510411::new(J0510411Required {
+            module_sdk_ledger::xml::FormData::from(J0510111::default()),
+            module_sdk_ledger::xml::FormData::from(J0510411::new(J0510411Required {
                 HNUM: sequence.clone(),
             })),
         )
@@ -250,64 +448,8 @@ fn fill_tax_report(ctx: &ReadCtx<'_>, req: &FillRequest, ed: &Edition) -> Result
             d1_number: None,
             rules: super::corrective::LEGAL_ENTITY,
         },
-        &mut filled,
-    )?;
-    for n in labour.warnings.iter().chain(&calc.df_notices) {
-        filled = filled.notice(n.clone());
-    }
-    // Warns about the level of the code in р. 032 and 4ДФ (ЗІР № 44733).
-    if let Some(w) = super::katottg::level_warning(&req.taxpayer.katottg) {
-        filled = filled.notice(engine::notice::Notice::new(
-            crate::payroll::rules::notices::PayrollFormNotice::KatottgLevel,
-            w,
-        ));
-    }
-    // The individual's card records the sex; the РНОКПП only suggests it.
-    let rows_text = if ed.previous {
-        "У Д1 (графа 06) і в рядках 106 / 107"
-    } else {
-        "У Д1 (графа 06)"
-    };
-    // An individual of unknown sex must not be counted as a man with only a warning: the return
-    // would reach the ДПС with an invented figure. The sex is a fact of the individual's card, and
-    // without it (and without a valid РНОКПП to suggest it) the return is not exported until the
-    // accountant sets it. Each notice leads to the card.
-    for n in super::tax_calc::sex_notices(&calc.sex_unset, rows_text) {
-        filled = filled.notice(n);
-    }
-    // Checks that the annexes agree with the books, using the filing gate of
-    // `payroll.reports_match_ledger`: a blocking finding rejects the export, a warning becomes a
-    // remark of the package, and both carry the rule's code.
-    filled = filled.filing(crate::payroll::rules::reports::filing_problems(
-        ctx, &req.org, p,
-    )?);
-    let days_only: Vec<String> = calc
-        .d1
-        .iter()
-        .filter(|r| r.days_only)
-        .map(|r| {
-            format!("{} {} {}", r.last_name, r.first_name, r.middle_name)
-                .trim()
-                .to_string()
-        })
-        .collect();
-    if calc.payroll_missing && !days_only.is_empty() {
-        filled = filled.notice(engine::notice::Notice::new(crate::payroll::rules::notices::PayrollFormNotice::TaxReturnPayrollMissing, format!(
-            "За {} не проведено нарахування зарплати за місяць: у Д1 рядки без сум (лише дні у трудових відносинах) — {}. Якщо нарахування пропущено, проведіть його й сформуйте розрахунок знову",
-            p.label_ua(),
-            days_only.join(", ")
-        )));
-    }
-    if calc.d1.is_empty() && calc.df.is_empty() && !has_d5 {
-        filled = filled.notice(engine::notice::Notice::new(
-            crate::payroll::rules::notices::PayrollFormNotice::TaxReturnNoAccruals,
-            format!(
-                "За {} немає проведених нарахувань: розрахунок буде нульовим",
-                p.label_ua()
-            ),
-        ));
-    }
-    Ok(filled)
+        filled,
+    )
 }
 
 /// Arithmetic controls of the annexes Д1 and 4ДФ of editions `d1` / `df`: the «Усього» row
@@ -344,11 +486,12 @@ fn annex_total_checks(mut p: FormPackage, d1: &str, df: &str) -> FormPackage {
 
 /// Shows the 4ДФ totals on the main part's form, because the month's PDFO and military levy are in
 /// the annex, not in розділи II, III of the main part.
-fn df_total_fields(p: FormPackage, df: &str) -> FormPackage {
+pub(super) fn df_total_fields(p: FormPackage, df: &str) -> FormPackage {
     p.graphs(
         df,
         &[
             ("3а", "Сума нарахованого доходу"),
+            ("3", "Сума виплаченого доходу"),
             ("4а", "Сума нарахованого податку"),
             ("4", "Сума перерахованого податку"),
             ("5а", "Сума нарахованого військового збору"),
@@ -363,6 +506,10 @@ fn df_total_fields(p: FormPackage, df: &str) -> FormPackage {
             "Нараховано доходу фізичним особам (усі ознаки доходу)",
         )
         .graph("3а"),
+    )
+    .field_of(
+        df,
+        FieldSpec::new("R01G03", "Усього", "Виплачено доходу фізичним особам").graph("3"),
     )
     .field_of(
         df,
@@ -396,7 +543,7 @@ fn df_total_fields(p: FormPackage, df: &str) -> FormPackage {
 /// розд. II, підрозд. 2, пп. 1, 4, 5), so the «Показники» screen and the package printout name each
 /// column as the form does, not by its XSD tag. The names follow the column descriptions in the
 /// Порядок (unverified: the exact heading wording on the form of наказ № 243).
-const D1_COLUMNS: &[(&str, &str, &str)] = &[
+pub(super) const D1_COLUMNS: &[(&str, &str, &str)] = &[
     (
         "T1RXXXXG5",
         "гр. 05",
@@ -480,6 +627,11 @@ const D1_COLUMNS: &[(&str, &str, &str)] = &[
         "T1RXXXXG25",
         "гр. 25",
         "Ознака (0 — рядок на введення, 1 — на виключення)",
+    ),
+    (
+        "T1RXXXXG26",
+        "гр. 26",
+        "Ознака наявності трудового договору з нефіксованим робочим часом (1 — так, 0 — ні)",
     ),
 ];
 
@@ -572,7 +724,7 @@ pub(crate) fn annex_columns(mut p: FormPackage, d1: &str, df: &str, d5: &str) ->
         if code == d5 {
             all.push((mark, mark_graph, mark_label));
         }
-        let mut tables: std::collections::BTreeMap<String, regforms::TableSpec> =
+        let mut tables: std::collections::BTreeMap<String, module_sdk_ledger::xml::TableSpec> =
             std::collections::BTreeMap::new();
         for (tag, graph, label) in all {
             let n: String = tag
@@ -583,7 +735,7 @@ pub(crate) fn annex_columns(mut p: FormPackage, d1: &str, df: &str, d5: &str) ->
             let graph = graph.trim_start_matches("гр. ");
             let table = tables
                 .remove(&n)
-                .unwrap_or_else(|| regforms::TableSpec::new(&n, &format!("Таблиця {n}")));
+                .unwrap_or_else(|| TableSpec::new(&n, &format!("Таблиця {n}")));
             tables.insert(n, table.column(FieldSpec::column(tag, graph, label)));
         }
         for table in tables.into_values() {
@@ -600,19 +752,20 @@ pub(crate) fn annex_columns(mut p: FormPackage, d1: &str, df: &str, d5: &str) ->
 /// was published in «Офіційний вісник України» on 17.06.2026 (№ 49, ст. 3332) and entered into
 /// force 30 days later, on 17.07.2026 (п. 6). Under п. 4 пп. 1 the report «перший раз подається за
 /// місяць, в якому цей наказ набрав чинності», that is, July 2026 (zakon.rada.gov.ua). In the
-/// reporting calendar, ПДФО and ВЗ withheld from the month's income are due by the last day for
-/// paying a monthly return (п. 168.1.5, 57.1 ПКУ; those withheld at a payout are due on its day,
-/// п. 168.1.2, but the calendar shows the month's last day, **(unverified)**), and the ЄСВ accrued
-/// for the month by the 20th of the next month (ч. 8 ст. 9 Закону № 2464-VI).
+/// reporting calendar, ПДФО and ВЗ of the income paid out are due with the payout (пп. 168.1.2,
+/// 168.1.4 ПКУ), those of the income accrued and not paid by the last day for paying a monthly
+/// return (пп. 168.1.5, п. 57.1 ПКУ), and the ЄСВ accrued for the month by the 20th of the next month (ч. 8 ст. 9 Закону № 2464-VI).
 pub fn j0500111_package() -> FormPackage {
     let p = FormPackage::new("J0500111")
         .pays(Tax::PDFO, PayTerm::AfterFiling)
         .pays(Tax::MILITARY_LEVY, PayTerm::AfterFiling)
-        .pays(Tax::ESV, PayTerm::DayOfNextMonth(engine::norms::keys::ESV_PAYMENT_DAY))
+        .pays(Tax::ESV, PayTerm::DayOfNextMonth(keys::ESV_PAYMENT_DAY))
+        .due_with_payouts(payout_taxes)
+        .param(super::esv_penalty::paid_on_param())
         .title("Податковий розрахунок сум доходу, нарахованого (сплаченого) на користь фізичних осіб, і сум утриманого з них податку, а також сум нарахованого єдиного внеску")
         .norm("наказ Мінфіну від 13.01.2015 № 4 у ред. наказу від 07.05.2026 № 243 (набрав чинності 17.07.2026; перший раз — за липень 2026); щомісячно — пп. «б» п. 176.2 ПКУ")
-        .periods(&[regforms::InYear::Month])
-        .valid_from(kernel::period!(2026, 7))
+        .periods(&[InYear::Month])
+        .valid_from(module_sdk_ledger::kernel::period!(2026, 7))
         .annex("J0510111")
         .annex("J0510411")
         .annex("J0510511")
@@ -677,7 +830,8 @@ pub fn j0500111_package() -> FormPackage {
             "Рядок 2 = сума граф 17 і 18 рядків додатка Д1 за звітний період (без рядків з кодом типу нарахувань 2, 3, 11, 12; рядок з ознакою «1» — з мінусом)",
         ));
     let p = annex_columns(p, "J0510111", "J0510411", "J0510511");
-    df_total_fields(annex_total_checks(p, "J0510111", "J0510411"), "J0510411")
+    let p = df_total_fields(annex_total_checks(p, "J0510111", "J0510411"), "J0510411");
+    super::cells::j0500111(p)
 }
 
 /// Package of J0500110, the report's edition for January 2025 – June 2026, with the annexes Д1
@@ -693,12 +847,14 @@ pub fn j0500110_package() -> FormPackage {
     let p = FormPackage::new("J0500110")
         .pays(Tax::PDFO, PayTerm::AfterFiling)
         .pays(Tax::MILITARY_LEVY, PayTerm::AfterFiling)
-        .pays(Tax::ESV, PayTerm::DayOfNextMonth(engine::norms::keys::ESV_PAYMENT_DAY))
+        .pays(Tax::ESV, PayTerm::DayOfNextMonth(keys::ESV_PAYMENT_DAY))
+        .due_with_payouts(payout_taxes)
+        .param(super::esv_penalty::paid_on_param())
         .title("Податковий розрахунок сум доходу, нарахованого (сплаченого) на користь фізичних осіб, і сум утриманого з них податку, а також сум нарахованого єдиного внеску (ред. до 06.2026)")
         .norm("наказ Мінфіну від 13.01.2015 № 4 у ред. наказу від 24.01.2025 № 39 (зі змінами наказу від 30.01.2025 № 53); за періоди з 01.2025 до 06.2026; щомісячно — пп. «б» п. 176.2 ПКУ в ред. Закону № 4015-IX з 01.01.2025")
-        .periods(&[regforms::InYear::Month])
-        .valid_from(kernel::period!(2025, 1))
-        .valid_to(kernel::period!(2026, 6))
+        .periods(&[InYear::Month])
+        .valid_from(module_sdk_ledger::kernel::period!(2025, 1))
+        .valid_to(module_sdk_ledger::kernel::period!(2026, 6))
         .annex("J0510110")
         .annex("J0510410")
         .annex("J0510510")
@@ -744,13 +900,14 @@ pub fn j0500110_package() -> FormPackage {
             "Рядок 2 = сума граф 17 і 18 рядків додатка Д1 за звітний період (без рядків з кодом типу нарахувань 2, 3, 11, 12; рядок з ознакою «1» — з мінусом)",
         ));
     let p = annex_columns(p, "J0510110", "J0510410", "J0510510");
-    df_total_fields(annex_total_checks(p, "J0510110", "J0510410"), "J0510410")
+    let p = df_total_fields(annex_total_checks(p, "J0510110", "J0510410"), "J0510410");
+    super::cells::j0500110(p)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regforms::FormData;
+    use module_sdk_ledger::xml::FormData;
 
     /// The annex tables name their columns as the form does, not by the XSD tags.
     #[test]
@@ -781,11 +938,55 @@ mod tests {
         assert_eq!(j0500111_package().problems(), Vec::<String>::new());
     }
 
+    /// «Показники» of the main form list the lines as the official form does.
+    #[test]
+    fn the_lines_of_the_main_form_stand_in_its_order() {
+        let package = j0500111_package();
+        let tags = package
+            .specs("J0500111")
+            .iter()
+            .map(|f| f.tag.as_str())
+            .filter(|tag| {
+                ["HNUM", "R061G3", "R081G3", "R0911G3", "R092G3", "R111G3"].contains(tag)
+                    || tag.starts_with("R0101")
+                    || tag.starts_with("R0103")
+                    || *tag == "R0107G3"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tags,
+            [
+                "HNUM",
+                "R061G3",
+                "R081G3",
+                "R0911G3",
+                "R092G3",
+                "R111G3",
+                "R0101G3",
+                "R01011G3",
+                "R01012G3",
+                "R01013G3",
+                "R01014G3",
+                "R01015G3",
+                "R0103G3",
+                "R01031G3",
+                "R01032G3",
+                "R010321G3",
+                "R01033G3",
+                "R010331G3",
+                "R01034G3",
+                "R010341G3",
+                "R01035G3",
+                "R0107G3",
+            ]
+        );
+    }
+
     /// «Перевірити» catches a 4ДФ whose row «Усього» differs from its rows (a
     /// file edited by hand), and passes the consistent one.
     #[test]
     fn the_controls_compare_the_totals_of_4df_with_its_rows() {
-        use regforms::checks::Scope;
+        use module_sdk_ledger::xml::checks::Scope;
         let main = FormData::new("J0500111");
         let mut df = FormData::new("J0510411");
         df.cell("T1RXXXXG04A", 1, Amount::new(Decimal::new(2075000, 2)))
@@ -813,7 +1014,7 @@ mod tests {
     /// catches an understated рядок 2 (a «≤» inequality would let it through).
     #[test]
     fn row_2_equals_columns_17_18_of_the_reporting_period() {
-        use regforms::checks::Scope;
+        use module_sdk_ledger::xml::checks::Scope;
         let a = |cents: i64| Amount::new(Decimal::new(cents, 2));
         let mut d1 = FormData::new("J0510111");
         // 02.2026 з КТН 3: 2 000,00 без мінуса; 03.2026: 18 000,00 і доплата до МЗП 500,00

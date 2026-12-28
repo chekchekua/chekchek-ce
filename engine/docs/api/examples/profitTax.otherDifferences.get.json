@@ -1,0 +1,39 @@
+{
+  "method": "profitTax.otherDifferences.get",
+  "examples": [
+    {
+      "name": "Для 2027 року діють торішні суми, і видно, звідки вони",
+      "description": "Сценарій «Відстрочений податок — забезпечення, резерв сумнівних боргів та інші тимчасові різниці», крок 25 «Для 2027 року діють торішні суми, і видно, звідки вони»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "year",
+          "value": 2027
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "year": 2027,
+          "applies": true,
+          "asset": "450.00",
+          "liability": "90.00",
+          "note": "Різниці за орендою",
+          "enteredYear": 2026,
+          "editable": true
+        }
+      },
+      "x-source": {
+        "case": "closing/deferred-tax-reserves-and-other-differences",
+        "step": 25,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

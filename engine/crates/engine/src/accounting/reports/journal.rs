@@ -1181,6 +1181,20 @@ impl Builder<'_, '_> {
     }
 }
 
+/// The day of a period row, from the cell [`col::PERIOD`] that the report wrote (`None` for a row of
+/// another axis). A cell that is not a date is an error: taken as absent, the balance of the row
+/// would be that of another day.
+pub(super) fn period_of(row: &ReportRow) -> Result<Option<NaiveDate>> {
+    row.cells
+        .get(col::PERIOD.key())
+        .and_then(Value::as_str)
+        .map(|text| {
+            kernel::parse_date(text)
+                .map_err(|_| Error::internal(format!("рядок звіту має період «{text}», а не дату")))
+        })
+        .transpose()
+}
+
 /// Period of a register: «за березень 2025 р.» for a calendar month (registers are kept monthly,
 /// наказ № 356, п. 4), «за 2025 р.» for a calendar year, else «01.03.2025–15.03.2025».
 pub fn register_period(from: NaiveDate, to: NaiveDate) -> String {
@@ -1224,126 +1238,37 @@ pub fn build_journal(
         cr_cols: BTreeSet::new(),
         in_cols: BTreeSet::new(),
     };
-    let facts = b.facts()?;
-    let mut root = Node::default();
-    for f in &facts {
-        let mut node = &mut root;
-        for (k, v) in &f.cells {
-            *node.sums.entry(k.clone()).or_default() += *v;
-        }
-        if !f.leaf.is_empty() {
-            node.leaves.insert(f.leaf.clone());
-        }
-        for part in &f.path {
-            node = node.child(part.clone());
-            for (k, v) in &f.cells {
-                *node.sums.entry(k.clone()).or_default() += *v;
-            }
-            if !f.leaf.is_empty() {
-                node.leaves.insert(f.leaf.clone());
-            }
-        }
-    }
-    let running = spec.balance == BalanceMode::Running
-        && matches!(spec.rows.first(), Some(RowAxis::Period(_)));
-    // A running balance needs the periods as the first axis; otherwise no balance is shown.
-    let mode = match spec.balance {
-        BalanceMode::Running if !running => BalanceMode::None,
-        m @ (BalanceMode::None
-        | BalanceMode::Rows
-        | BalanceMode::Columns
-        | BalanceMode::Running) => m,
-    };
-    if running && let Some(RowAxis::Period(p)) = spec.rows.first() {
+    let mode = balance_mode(spec);
+    let mut root = b.tree()?;
+    if let (BalanceMode::Running, Some(RowAxis::Period(p))) = (mode, spec.rows.first()) {
         // Every period of the range gets a row (Головна книга: a line per month, п. 12).
-        let month = *p == Periodicity::Month;
-        let mut d = if month {
-            Period::of(from).first_day()
-        } else {
-            from
-        };
-        while d <= to {
-            root.child(Part::Date(d));
-            d = if month {
-                Period::of(d).next().first_day()
-            } else {
-                match d.succ_opt() {
-                    Some(next) => next,
-                    None => break,
-                }
-            };
+        for day in period_starts(*p, from, to) {
+            root.child(Part::Date(day));
         }
     }
-    if spec.balance == BalanceMode::Columns {
+    if mode == BalanceMode::Columns {
         b.add_balances(&mut root)?;
     }
 
-    let mut columns = b.row_columns();
-    match mode {
-        BalanceMode::Columns => columns.extend([
-            col::OPEN_DR.column("Дт").group("Сальдо на початок").state(),
-            col::OPEN_CR.column("Кт").group("Сальдо на початок").state(),
-        ]),
-        BalanceMode::Rows => columns.extend([
-            col::BAL_DR.column("Дт").group("Сальдо").state(),
-            col::BAL_CR.column("Кт").group("Сальдо").state(),
-        ]),
-        // A running balance has only the closing columns (added below), and the no-balance mode has
-        // none.
-        BalanceMode::Running | BalanceMode::None => {}
-    }
-    columns.extend(b.side_columns(true));
-    columns.extend(b.side_columns(false));
-    columns.extend(b.inflow_columns());
-    if matches!(mode, BalanceMode::Columns | BalanceMode::Running) {
-        columns.extend([
-            col::CLOSE_DR.column("Дт").group("Сальдо на кінець").state(),
-            col::CLOSE_CR.column("Кт").group("Сальдо на кінець").state(),
-        ]);
-    }
+    let columns = b.columns(mode);
     let keys: Vec<String> = columns
         .iter()
-        .filter(|c| {
-            c.key.starts_with("dr")
-                || c.key.starts_with("cr")
-                || c.key.starts_with("in_")
-                || c.key == col::IN_TOTAL.key()
-                || c.key == col::MONTH_TOTAL.key()
-        })
+        .filter(|c| is_turnover(&c.key))
         .map(|c| c.key.clone())
         .collect();
-
-    let mut subtitle = vec![format!(
-        "{}, {}",
-        ctx.repr(&org.to_string())?,
-        register_period(from, to)
-    )];
-    let sub_names: Vec<String> = spec
-        .sub_filter
-        .iter()
-        .flatten()
-        .map(|s| b.names.get(s))
-        .collect();
-    if !sub_names.is_empty() {
-        subtitle.push(sub_names.join(", "));
-    }
-    if let Some(n) = &spec.norm {
-        subtitle.push(n.clone());
-    }
-    let mut result = ReportResult::new(spec.title.clone(), subtitle.join("; "), columns);
-
-    let mut rows = b.rows_of(&root, 0, &Scope::default(), &keys)?;
-    if spec.rows.is_empty() && !root.sums.is_empty() {
-        let s = Scope::default();
-        let row = b.row_of(&root, 0, &s, &keys).text(&col::ROW_NAME, "Усього");
-        rows.push(row);
-    }
+    let mut result = ReportResult::new(spec.title.clone(), b.subtitle()?, columns);
     for k in &keys {
         if let Some(v) = root.sums.get(k)
             && !v.is_zero()
         {
             result.totals.put(k, *v);
         }
+    }
+    let mut rows = b.rows_of(&root, 0, &Scope::default(), &keys)?;
+    if spec.rows.is_empty() && !root.sums.is_empty() {
+        let s = Scope::default();
+        let row = b.row_of(&root, 0, &s, &keys).text(&col::ROW_NAME, "Усього");
+        rows.push(row);
     }
     match mode {
         BalanceMode::Columns => {
@@ -1353,102 +1278,231 @@ pub fn build_journal(
             result.rows = rows;
         }
         BalanceMode::Rows => {
-            let (odr, ocr) = b.balance_at(MomentBound::start_of_day(from))?;
-            let (cdr, ccr) = b.balance_at(MomentBound::end_of_day(to))?;
-            let bal = Bal {
-                open_dr: odr,
-                open_cr: ocr,
-                close_dr: cdr,
-                close_cr: ccr,
-            };
             // As on the paper forms (п. 22), the rows «Обороти за період» and «Сальдо на кінець»
             // close the register; a separate line of totals would repeat the turnovers.
             result.totals = Default::default();
-            let card = b.card_drill(&root.leaves, &Scope::default(), from, to);
-            let mut open = ReportRow::new(0)
-                .style(RowStyle::Total)
-                .text(&col::ROW_NAME, "Сальдо на початок")
-                .pair(&col::BAL_DR, &col::BAL_CR, odr, ocr);
-            let mut turn = ReportRow::new(0)
-                .style(RowStyle::Total)
-                .text(&col::ROW_NAME, "Обороти за період");
-            for k in &keys {
-                if let Some(v) = root.sums.get(k) {
-                    turn = turn.sum(&col::turnover(k.as_str()), *v);
-                }
-            }
-            let mut close = ReportRow::new(0)
-                .style(RowStyle::Total)
-                .text(&col::ROW_NAME, "Сальдо на кінець")
-                .pair(&col::BAL_DR, &col::BAL_CR, cdr, ccr);
-            if let Some(d) = card {
-                open = open.drill_cells(&[col::BAL_DR.key(), col::BAL_CR.key()], &d);
-                close = close.drill_cells(&[col::BAL_DR.key(), col::BAL_CR.key()], &d);
-            }
-            if rows.is_empty() && bal == Bal::default() {
-                result.rows = Vec::new();
-            } else {
-                result.rows.push(open);
-                // Without an axis the single row «Усього» is the turnover row itself.
-                if !spec.rows.is_empty() {
-                    result.rows.extend(rows);
-                }
-                result.rows.push(turn);
-                result.rows.push(close);
-            }
+            result.rows = b.between_balances(&root, rows, &keys)?;
         }
         BalanceMode::Running => {
-            let (odr, ocr) = b.balance_at(MomentBound::start_of_day(from))?;
-            let mut first = ReportRow::new(0)
-                .style(RowStyle::Total)
-                .text(
-                    &col::ROW_NAME,
-                    format!("Сальдо на {}", kernel::format_date_ua(from)),
-                )
-                .pair(&col::CLOSE_DR, &col::CLOSE_CR, odr, ocr);
-            if let Some(d) = b.card_drill(&root.leaves, &Scope::default(), from, from) {
-                first = first.drill_cells(&[col::CLOSE_DR.key(), col::CLOSE_CR.key()], &d);
-            }
-            let mut out = vec![first];
-            let mut cdr = odr;
-            let mut ccr = ocr;
-            for mut row in rows {
-                let start = row
-                    .cells
-                    .get(col::PERIOD.key())
-                    .and_then(Value::as_str)
-                    // saturate: a drill date that does not parse counts as not given, and the start
-                    // of the report is used
-                    .and_then(|s| kernel::parse_date(s).ok())
-                    // saturate: a drill date that does not parse counts as not given, and the start
-                    // of the report is used
-                    .unwrap_or(from);
-                let end = match spec.rows.first() {
-                    Some(RowAxis::Period(Periodicity::Month)) => Period::of(start).last_day(),
-                    _ => start,
-                }
-                .min(to);
-                (cdr, ccr) = b.balance_at(MomentBound::end_of_day(end))?;
-                row = row.pair(&col::CLOSE_DR, &col::CLOSE_CR, cdr, ccr);
-                if let Some(d) = b.card_drill(&root.leaves, &Scope::default(), from, end) {
-                    row = row.drill_cells(&[col::CLOSE_DR.key(), col::CLOSE_CR.key()], &d);
-                }
-                out.push(row);
-            }
-            put_bal(
-                &mut result,
-                &Bal {
-                    open_dr: odr,
-                    open_cr: ocr,
-                    close_dr: cdr,
-                    close_cr: ccr,
-                },
-            );
-            result.rows = out;
+            let (rows, bal) = b.with_running_balance(&root, rows)?;
+            put_bal(&mut result, &bal);
+            result.rows = rows;
         }
         BalanceMode::None => result.rows = rows,
     }
     Ok(result)
+}
+
+/// The balances the journal shows: a running balance needs the periods as the first axis, otherwise
+/// no balance is shown.
+fn balance_mode(spec: &JournalSpec) -> BalanceMode {
+    let by_period = matches!(spec.rows.first(), Some(RowAxis::Period(_)));
+    match spec.balance {
+        BalanceMode::Running if !by_period => BalanceMode::None,
+        m @ (BalanceMode::None
+        | BalanceMode::Rows
+        | BalanceMode::Columns
+        | BalanceMode::Running) => m,
+    }
+}
+
+/// The first days of the periods of `from..=to` (a month by its first day, else each day).
+fn period_starts(periodicity: Periodicity, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+    let month = periodicity == Periodicity::Month;
+    let first = if month {
+        Period::of(from).first_day()
+    } else {
+        from
+    };
+    std::iter::successors(Some(first), |d| {
+        if month {
+            Some(Period::of(*d).next().first_day())
+        } else {
+            d.succ_opt()
+        }
+    })
+    .take_while(|d| *d <= to)
+    .collect()
+}
+
+/// Whether the column shows a turnover (of a side, of the [`Inflow`]), not a name or a balance.
+fn is_turnover(key: &str) -> bool {
+    ["dr", "cr", "in_"].iter().any(|p| key.starts_with(p))
+        || key == col::IN_TOTAL.key()
+        || key == col::MONTH_TOTAL.key()
+}
+
+impl Node {
+    /// Adds a turnover to the row.
+    fn add(&mut self, fact: &Fact) {
+        for (k, v) in &fact.cells {
+            *self.sums.entry(k.clone()).or_default() += *v;
+        }
+        if !fact.leaf.is_empty() {
+            self.leaves.insert(fact.leaf.clone());
+        }
+    }
+}
+
+impl Builder<'_, '_> {
+    /// The turnovers as the tree of rows.
+    fn tree(&mut self) -> Result<Node> {
+        let mut root = Node::default();
+        for fact in &self.facts()? {
+            let mut node = &mut root;
+            node.add(fact);
+            for part in &fact.path {
+                node = node.child(part.clone());
+                node.add(fact);
+            }
+        }
+        Ok(root)
+    }
+
+    fn columns(&self, mode: BalanceMode) -> Vec<Column> {
+        let mut columns = self.row_columns();
+        match mode {
+            BalanceMode::Columns => columns.extend([
+                col::OPEN_DR.column("Дт").group("Сальдо на початок").state(),
+                col::OPEN_CR.column("Кт").group("Сальдо на початок").state(),
+            ]),
+            BalanceMode::Rows => columns.extend([
+                col::BAL_DR.column("Дт").group("Сальдо").state(),
+                col::BAL_CR.column("Кт").group("Сальдо").state(),
+            ]),
+            // A running balance has only the closing columns (added below), and the no-balance mode
+            // has none.
+            BalanceMode::Running | BalanceMode::None => {}
+        }
+        columns.extend(self.side_columns(true));
+        columns.extend(self.side_columns(false));
+        columns.extend(self.inflow_columns());
+        if matches!(mode, BalanceMode::Columns | BalanceMode::Running) {
+            columns.extend([
+                col::CLOSE_DR.column("Дт").group("Сальдо на кінець").state(),
+                col::CLOSE_CR.column("Кт").group("Сальдо на кінець").state(),
+            ]);
+        }
+        columns
+    }
+
+    /// The organization with the period, the names of the subconto filter and the norm.
+    fn subtitle(&self) -> Result<String> {
+        let mut subtitle = vec![format!(
+            "{}, {}",
+            self.ctx.repr(&self.org.to_string())?,
+            register_period(self.from, self.to)
+        )];
+        let subs: Vec<String> = self
+            .spec
+            .sub_filter
+            .iter()
+            .flatten()
+            .map(|s| self.names.get(s))
+            .collect();
+        if !subs.is_empty() {
+            subtitle.push(subs.join(", "));
+        }
+        subtitle.extend(self.spec.norm.clone());
+        Ok(subtitle.join("; "))
+    }
+
+    /// The balances of the own accounts at the ends of the report.
+    fn period_balance(&self) -> Result<Bal> {
+        let (open_dr, open_cr) = self.balance_at(MomentBound::start_of_day(self.from))?;
+        let (close_dr, close_cr) = self.balance_at(MomentBound::end_of_day(self.to))?;
+        Ok(Bal {
+            open_dr,
+            open_cr,
+            close_dr,
+            close_cr,
+        })
+    }
+
+    /// The rows between «Сальдо на початок» and «Обороти за період» with «Сальдо на кінець»
+    /// ([`BalanceMode::Rows`]); none for an account without a balance and turnovers.
+    fn between_balances(
+        &self,
+        root: &Node,
+        rows: Vec<ReportRow>,
+        keys: &[String],
+    ) -> Result<Vec<ReportRow>> {
+        let bal = self.period_balance()?;
+        if rows.is_empty() && bal == Bal::default() {
+            return Ok(Vec::new());
+        }
+
+        let card = self.card_drill(&root.leaves, &Scope::default(), self.from, self.to);
+        let balance_row = |name: &str, dr: Amount, cr: Amount| {
+            let row = ReportRow::new(0)
+                .style(RowStyle::Total)
+                .text(&col::ROW_NAME, name)
+                .pair(&col::BAL_DR, &col::BAL_CR, dr, cr);
+            match &card {
+                Some(d) => row.drill_cells(&[col::BAL_DR.key(), col::BAL_CR.key()], d),
+                None => row,
+            }
+        };
+        let mut turnover = ReportRow::new(0)
+            .style(RowStyle::Total)
+            .text(&col::ROW_NAME, "Обороти за період");
+        for k in keys {
+            if let Some(v) = root.sums.get(k) {
+                turnover = turnover.sum(&col::turnover(k.as_str()), *v);
+            }
+        }
+
+        let mut out = vec![balance_row("Сальдо на початок", bal.open_dr, bal.open_cr)];
+        // Without an axis the single row «Усього» is the turnover row itself.
+        if !self.spec.rows.is_empty() {
+            out.extend(rows);
+        }
+        out.push(turnover);
+        out.push(balance_row("Сальдо на кінець", bal.close_dr, bal.close_cr));
+        Ok(out)
+    }
+
+    /// The period rows with the closing balance of each after the row of the opening one
+    /// ([`BalanceMode::Running`]), and the balances of the report.
+    fn with_running_balance(
+        &self,
+        root: &Node,
+        rows: Vec<ReportRow>,
+    ) -> Result<(Vec<ReportRow>, Bal)> {
+        let from = self.from;
+        let at_balance = |row: ReportRow, (dr, cr): (Amount, Amount), through: NaiveDate| {
+            let row = row.pair(&col::CLOSE_DR, &col::CLOSE_CR, dr, cr);
+            match self.card_drill(&root.leaves, &Scope::default(), from, through) {
+                Some(d) => row.drill_cells(&[col::CLOSE_DR.key(), col::CLOSE_CR.key()], &d),
+                None => row,
+            }
+        };
+        let open = self.balance_at(MomentBound::start_of_day(from))?;
+        let name = format!("Сальдо на {}", kernel::format_date_ua(from));
+        let first = ReportRow::new(0)
+            .style(RowStyle::Total)
+            .text(&col::ROW_NAME, name);
+        let mut out = vec![at_balance(first, open, from)];
+        let mut close = open;
+        for row in rows {
+            // saturate: a report without a period axis has one row from its first day
+            let start = period_of(&row)?.unwrap_or(from);
+            let end = match self.spec.rows.first() {
+                Some(RowAxis::Period(Periodicity::Month)) => Period::of(start).last_day(),
+                _ => start,
+            }
+            .min(self.to);
+            close = self.balance_at(MomentBound::end_of_day(end))?;
+            out.push(at_balance(row, close, end));
+        }
+        let bal = Bal {
+            open_dr: open.0,
+            open_cr: open.1,
+            close_dr: close.0,
+            close_cr: close.1,
+        };
+        Ok((out, bal))
+    }
 }
 
 /// Writes the balances into the totals. Balances are states, shown as `0,00` when zero.

@@ -11,10 +11,10 @@
 //! cited before is (unverified)).
 //!
 //! **What the calculator does.** The calculator is the conditional supply of the core
-//! (`engine::vat::conditional::ConditionalSupply`) on `stock` under the code of this module. For
-//! every posted `inventory.stock_writeoff` with «Нараховувати ПЗ (п. 198.5 ПКУ)» (its costing
-//! requests carry [`attrs`]), it reads, row by row, the cost `inventory.costing` wrote off and
-//! books per row:
+//! (`module_sdk_ledger::vat::conditional::ConditionalSupply`) on `stock` under the code of this
+//! module. For every posted `inventory.stock_writeoff` with «Нараховувати ПЗ (п. 198.5 ПКУ)» (its
+//! costing requests carry [`attrs`]), it reads, row by row, the cost `inventory.costing` wrote off
+//! and books per row:
 //!
 //! * Dt <the expense account of the row> (with the subconto of the row: expense item, division,
 //!   product) Ct 643 «Податкові зобов'язання»: the VAT on `max(cost, the base entered in the row)`
@@ -28,9 +28,11 @@
 //! mechanism serves the shortage at a processor of `mod-consignment`, and the calculator of
 //! `mod-fuel` shares it.
 
-use engine::stock::register::StockRecord;
-use engine::vat::conditional::ConditionalSupply;
-pub use engine::vat::conditional::{ATTR, ConditionalLine, EVENT, attrs, liability, line_of};
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::vat::conditional::ConditionalSupply;
+pub use module_sdk_ledger::vat::conditional::{
+    ATTR, ConditionalLine, EVENT, attrs, liability, line_of,
+};
 
 /// Source code of the calculator's entries and movements.
 pub const CODE: &str = "inventory.conditional";
@@ -40,10 +42,10 @@ pub const CALCULATOR: ConditionalSupply = ConditionalSupply {
     code: CODE,
     registers: &[StockRecord::CODE],
     // The classes its runs read (`Calculator::reads`, checked by the run).
-    reads: engine::Reads {
+    reads: module_sdk_ledger::Reads {
         info: &[
             "accounting_policy",
-            engine::rule_start::RULE_START,
+            module_sdk_ledger::rule_start::RULE_START,
             "tax_status",
         ],
         // The organization, and the contracts of the supplies of a month (a service supplied abroad
@@ -64,35 +66,39 @@ pub const CALCULATOR: ConditionalSupply = ConditionalSupply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::prelude::*;
-    use engine::testing::amount;
+    use module_sdk_ledger::prelude::*;
+    use module_sdk_ledger::testing::amount;
 
     #[test]
     fn attributes_round_trip() {
         let req = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "947",
         )
-        .with(&attrs(engine::vat::VatRate::Twenty, Some(amount("600"))));
+        .with(&attrs(
+            module_sdk_ledger::vat::VatRate::Twenty,
+            Some(amount("600")),
+        ));
         assert_eq!(
             line_of(&req).unwrap(),
             Some(ConditionalLine {
-                rate: engine::vat::VatRate::Twenty,
+                rate: module_sdk_ledger::vat::VatRate::Twenty,
                 min_base: Some(amount("600"))
             })
         );
         let plain = CostingRequest::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
             Qty::from_int(1),
             "947",
         );
         assert_eq!(line_of(&plain).unwrap(), None);
         assert_eq!(ATTR, "conditionalSupply");
         assert_eq!(EVENT, "CONDITIONAL");
-        let rates = engine::testing::vat_rates_on(kernel::date!(2026, 1, 1));
+        let rates =
+            module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(2026, 1, 1));
         assert!(liability(&rates, &line_of(&req).unwrap().unwrap(), amount("1")).is_some());
     }
 }

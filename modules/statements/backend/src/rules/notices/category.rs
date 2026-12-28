@@ -3,7 +3,7 @@
 //! comes from, how the average number of employees is computed and how the rule «двох років
 //! поспіль» decided the category.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// Закон № 996-XIV ст. 2 ч. 2: the category by the indicators of the annual statements.
 const LAW_996: NoticeNorm = NoticeNorm::law("Закон № 996-XIV", "ст. 2 ч. 2");
@@ -13,7 +13,7 @@ const INSTRUCTION_286: NoticeNorm = NoticeNorm::law(
     "п. 3.1, додаток п. 3",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices about the category of the enterprise.
     pub enum CategoryNotice {
         /// The average number of employees of the previous year comes from the organization card,

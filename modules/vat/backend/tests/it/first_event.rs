@@ -4,8 +4,8 @@
 use crate::common;
 
 use common::{World, amt, id, triples};
-use engine::prelude::*;
-use engine::testing::amount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::amount;
 use pretty_assertions::assert_eq;
 
 fn created(v: &Value) -> Vec<Value> {
@@ -274,15 +274,16 @@ fn decrease_is_spread_over_invoices_newest_first() {
     w.sell("2026-03-03", &[(w.sugar, "1", "120")]); // 120
     let docs = created(&w.generate_posted("2026-03"));
     assert_eq!(docs.len(), 2);
-    // Return 300: the newest invoice (120) is fully adjusted, the rest (180) goes to the first.
+    // Three of 100 come back: the newest invoice has one, so 100 are taken from it, and the other two
+    // (200) from the first.
     w.return_goods("2026-03-10", &[(w.sugar, "3", "100")]);
     let r = w.generate("2026-03");
     let rks = created(&r);
     assert_eq!(rks.len(), 2, "{r}");
     assert_eq!(rks[0]["header"]["taxInvoice"], docs[1]["id"]);
-    assert_eq!(rks[0]["totals"]["total"], "120.00");
+    assert_eq!(rks[0]["totals"]["total"], "100.00");
     assert_eq!(rks[1]["header"]["taxInvoice"], docs[0]["id"]);
-    assert_eq!(rks[1]["totals"]["total"], "180.00");
+    assert_eq!(rks[1]["totals"]["total"], "200.00");
 }
 
 #[test]
@@ -407,7 +408,7 @@ fn non_payer_and_nonresident_buyers_get_reason_types() {
         let c = if cp == foreign {
             export
         } else {
-            w.t.contract(w.org, engine::typed::Ref::new(cp), "SALE")
+            w.t.contract(w.org, module_sdk_ledger::typed::Ref::new(cp), "SALE")
         };
         w.t.post_doc(
             "test_sale",
@@ -550,7 +551,7 @@ fn rows_with_different_rates_keep_their_rates() {
 fn contracts_are_independent() {
     let mut w = World::new();
     let second =
-        w.t.contract(w.org, engine::typed::Ref::new(w.buyer), "SALE");
+        w.t.contract(w.org, module_sdk_ledger::typed::Ref::new(w.buyer), "SALE");
     w.pay("2026-03-01", "1200"); // advance under the first contract
     // Shipment under the second contract is not covered by that advance.
     w.t.post_doc(

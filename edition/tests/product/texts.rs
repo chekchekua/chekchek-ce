@@ -129,13 +129,24 @@ fn the_help_of_the_command_line_names_no_channel() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// The pages of the help «Можливості програми» of the edition (`engine/docs/help/`).
+/// The pages of the help «Можливості програми» of the edition: of the engine
+/// (`engine/docs/help/`) and of the modules (`modules/<m>/docs/help/`).
 #[test]
 fn the_help_names_no_channel() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/docs/help");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut dirs = vec![root.join("engine/docs/help")];
+    for module in std::fs::read_dir(root.join("modules")).expect("modules") {
+        let dir = module.expect("an entry").path().join("docs/help");
+        if dir.is_dir() {
+            dirs.push(dir);
+        }
+    }
     let mut found = Vec::new();
     let mut read = 0;
-    for entry in std::fs::read_dir(&dir).expect("engine/docs/help") {
+    for entry in dirs
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).expect("a folder of the help"))
+    {
         let path = entry.expect("an entry").path();
         if path.extension().is_some_and(|e| e == "md" || e == "yaml") {
             let text = std::fs::read_to_string(&path).expect("a page");
@@ -143,6 +154,6 @@ fn the_help_names_no_channel() {
             read += 1;
         }
     }
-    assert!(read > 10, "{read}");
+    assert!(read > 30, "{read}");
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

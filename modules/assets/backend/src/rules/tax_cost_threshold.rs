@@ -22,15 +22,19 @@
 
 use std::collections::BTreeMap;
 
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{
     Absent, Aggregate, Bound, BoundBreach, Bounded, Demand, Demands, NormPresent, Presence,
 };
-use engine::prelude::*;
-use engine::{Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{RecorderData, RuleMeta};
+use module_sdk_ledger::norms::NormOn;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{RecorderData, RuleMeta};
 
 use super::commissioned::{Commissioned, commissioned};
+use super::{key_name, key_part};
 use crate::documents::common::tax_threshold;
 use crate::documents::{COMMISSIONING, OPENING};
 use crate::model::groups::{
@@ -61,7 +65,7 @@ enum Side {
 /// groups without it).
 fn side(c: &Commissioned) -> Option<Side> {
     let class = asset_class(c.card.account.code())?;
-    if engine::acc::LIBRARY_FUNDS.is(c.card.account.code())
+    if module_sdk_ledger::acc::LIBRARY_FUNDS.is(c.card.account.code())
         || class.group_kind == GroupKind::Intangible
     {
         return None;
@@ -132,10 +136,9 @@ fn fixed_limit(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, De
 
 /// The parts of the key: the asset, the group, the account, the date of commissioning.
 fn parts<'a>(b: &'a BoundBreach<'_>) -> (&'a str, &'a str, &'a str, Date) {
-    // saturate: a part of the key that the breakdown does not have is blank
-    let value = |i: usize| b.key.get(i).map_or("", |p| p.value.as_str());
-    // saturate: a key without a date is the date of the check
-    let on = kernel::parse_date(value(3)).unwrap_or(b.scope.date());
+    let value = |i: usize| key_part(b, i);
+    // saturate: `on_side` always writes the date as the fourth part, so the fallback is unreachable
+    let on = module_sdk_ledger::kernel::parse_date(value(3)).unwrap_or(b.scope.date());
     (value(0), value(1), value(2), on)
 }
 
@@ -150,8 +153,7 @@ fn threshold_of(b: &BoundBreach<'_>) -> Decimal {
 
 fn breach_message(b: &BoundBreach<'_>) -> String {
     let (_, group, account, on) = parts(b);
-    // saturate: a part of the key that the breakdown does not have is blank
-    let name = b.key.first().map_or("", |p| p.name.as_str());
+    let name = key_name(b);
     let problem = tax_group(group)
         .and_then(|g| {
             tax_threshold_problem(
@@ -161,11 +163,11 @@ fn breach_message(b: &BoundBreach<'_>) -> String {
                 Amount::new(threshold_of(b)),
             )
         })
-        // saturate: a key of a breakdown of a check: a structure of ids always serializes
+        // saturate: no problem found for the pair: the text names the asset and the date alone
         .unwrap_or_default();
     format!(
         "«{name}»: на дату введення в експлуатацію {} {problem}",
-        kernel::format_date_ua(on)
+        module_sdk_ledger::kernel::format_date_ua(on)
     )
 }
 
@@ -211,7 +213,7 @@ fn needs(ctx: &CheckCtx<'_>, doc: &RecorderData) -> Result<Vec<Demand>> {
 fn defined(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
     // The subject of the rule is the gap itself (Т11): the reading of the variant, not of the
     // posting.
-    if let engine::norms::NormOn::InForce(_) = TAX_THRESHOLD.dated(ctx, d.at)? {
+    if let NormOn::InForce(_) = TAX_THRESHOLD.dated(ctx, d.at)? {
         return Ok(None);
     }
     let started = TAX_THRESHOLD
@@ -221,7 +223,7 @@ fn defined(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
     Ok(started.then(|| {
         format!(
             "на дату введення в експлуатацію {} не задано податкову вартісну межу основних засобів (норма законодавства «{TAX_THRESHOLD_NORM}», пп. 14.1.138 ПКУ): податкову групу не перевірено",
-            kernel::format_date_ua(d.at)
+            module_sdk_ledger::kernel::format_date_ua(d.at)
         )
     }))
 }

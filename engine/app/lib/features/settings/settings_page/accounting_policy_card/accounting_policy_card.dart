@@ -11,6 +11,7 @@ import '../../../../core/models/models.dart';
 import '../../../../core/period_lock.dart';
 import '../../../../core/providers.dart';
 import '../../../../core/session.dart';
+import '../../../../core/ui_prefs.dart';
 import '../../../../core/ui/unsaved_guard/unsaved_guard.dart';
 import '../../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../../core/ui/actions/action_host/action_host.dart';
@@ -22,7 +23,7 @@ import '../../../../core/ui/error_view/error_view.dart';
 import '../../../../core/ui/fields/field_editor/field_editor.dart';
 import '../../../../core/ui/tab_order.dart';
 import '../../../../core/validation/validation_errors.dart';
-import '../../../print/print_actions.dart';
+import '../../../../core/print/print_actions.dart';
 import '../../settings_api.dart';
 
 /// The report «Наказ про облікову політику» (`accounting_policy {org,
@@ -38,14 +39,6 @@ const _orderSection = 'engine';
 /// change, so they are not copied from the edition in force. The place of the
 /// order is kept.
 const _newOrderKeys = ['orderNumber', 'orderDate', 'changeGround'];
-
-/// The accounting policy options, including those of the accounting core
-/// (`policyOptions` of the build's model, as `meta.policyOptions` gives them by
-/// default). The policy form is built from them.
-final policyOptionsProvider =
-    FutureProvider.autoDispose<List<PolicyOptionMeta>>(
-      (ref) async => (await metaModelOf(ref)).policyOptions,
-    );
 
 /// The order on the accounting policy as of a date (the report
 /// [policyOrderReport]): its notices tell what the printed order lacks.
@@ -147,6 +140,35 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
     });
   }
 
+  /// Puts the keyboard on the option [o] that a link or Ctrl+K named. An option
+  /// that the current values hide (the shares of labour cost with another base
+  /// of allocation) has no field: the keyboard goes to the option it depends on,
+  /// and a message says why.
+  void _focusNamed(
+    PolicyOptionMeta o,
+    List<PolicyOptionMeta> options,
+    JsonMap values,
+  ) {
+    if (o.field.isVisibleIn(o.sectionOf(values))) {
+      _focusAfterRefusal(o.id, null);
+      return;
+    }
+    final fields = o.field.visibleWhen?.fields.toSet() ?? const {};
+    final owner = options
+        .where((c) => c.formKey == o.formKey && fields.contains(c.field.name))
+        .firstOrNull;
+    if (owner == null) return;
+    _focusAfterRefusal(owner.id, null);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showInfoSnack(
+        context,
+        "Пункт «${o.field.label}» з'являється залежно від вибору в пункті "
+        '«${owner.field.label}»',
+      );
+    });
+  }
+
   /// The card field that a `policy.set` rejection names: the first message
   /// whose path the card has. `policy.inventoryMethod` is a core option,
   /// `policy.production.maxLevel` a module's,
@@ -168,6 +190,9 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
   }
 
   String? _validFrom;
+
+  /// The options that do not concern the organization are shown too.
+  bool _showAll = false;
 
   /// The user edited the number, the date or the ground of the order: they
   /// are taken as typed, not cleared for a new edition.
@@ -268,15 +293,17 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
           o,
     ];
     if (missing.isNotEmpty) {
-      setState(
-        () => _banner = UserError(
+      setState(() {
+        _banner = UserError(
           'Заповніть: ${missing.map((o) => o.field.label).join(', ')}',
-        ),
-      );
+        );
+        _showAll |= base.notApplicable.contains(missing.first.key);
+      });
       _focusAfterRefusal(missing.first.id, before);
       return null;
     }
     setState(() => _banner = null);
+    final sent = (draft: _draft, validFrom: _validFrom);
     final AccountingPolicy result;
     try {
       result = await ref
@@ -284,8 +311,14 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
           .policySet(widget.org, validFrom, values);
     } on Object catch (e) {
       if (mounted) {
-        setState(() => _banner = e);
-        _focusAfterRefusal(_fieldOf(e, options), before);
+        final field = _fieldOf(e, options);
+        setState(() {
+          _banner = e;
+          _showAll |= options.any(
+            (o) => o.id == field && base.notApplicable.contains(o.key),
+          );
+        });
+        _focusAfterRefusal(field, before);
       }
       return null;
     }
@@ -293,10 +326,22 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
     ref
       ..invalidate(policyProvider(_key(date)))
       ..invalidate(policyOrderProvider(_key(date)));
+    // The card shows the edits until it has the saved edition: with the edits
+    // gone first, the fields would show the former edition for a moment, and
+    // the field in focus would commit that text over the saved one.
+    try {
+      await ref.read(policyProvider(_key(date)).future);
+    } on Object {
+      // The card itself shows that the edition could not be read again.
+    }
+    if (!mounted) return null;
     setState(() {
-      _draft = null;
-      _validFrom = null;
-      _orderEdited = false;
+      // What was typed after the save began is not saved: it stays.
+      if (identical(_draft, sent.draft) && _validFrom == sent.validFrom) {
+        _draft = null;
+        _validFrom = null;
+        _orderEdited = false;
+      }
       _warnings = result.warnings;
     });
     final saved = 'Облікову політику збережено з ${Fmt.date(validFrom)}';
@@ -454,7 +499,22 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
   ) {
     final values = _values(base);
     final busy = ActionHost.of(context).busy;
-    final groups = _groupsOf(options);
+    final foreign = options
+        .where((o) => base.notApplicable.contains(o.key))
+        .length;
+    // A link that names an option left out opens the form with all of them.
+    if (_pendingFocus case final option?) {
+      _showAll |= options.any(
+        (o) => o.isNamedBy(option) && base.notApplicable.contains(o.key),
+      );
+    }
+    final showAll =
+        _showAll ||
+        ref.watch(interfacePrefsProvider.select((p) => p.showAllSections));
+    final groups = _groupsOf([
+      for (final o in options)
+        if (showAll || !base.notApplicable.contains(o.key)) o,
+    ]);
     final requisites = [
       for (final g in groups)
         if (g.isRequisites) ...g.options,
@@ -465,7 +525,7 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
     if (_pendingFocus case final option?) {
       _pendingFocus = null;
       if (options.where((o) => o.isNamedBy(option)).firstOrNull case final o?) {
-        _focusAfterRefusal(o.id, null);
+        _focusNamed(o, options, values);
       }
     }
     Widget tile(PolicyOptionMeta o) => _PolicyOptionTile(
@@ -613,6 +673,27 @@ class _AccountingPolicyCardState extends ConsumerState<AccountingPolicyCard> {
                 for (final o in requisites)
                   if (o.field.isVisibleIn(o.sectionOf(values)))
                     _GridItem(wide: _isWide(o.field), child: tile(o)),
+              ],
+            ),
+          ],
+          if (foreign > 0 && !showAll) ...[
+            const SizedBox(height: DsSpace.lg),
+            Wrap(
+              spacing: DsSpace.md,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  'Приховано опції, які не стосуються організації: $foreign',
+                  key: const Key('policy-foreign'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                keyedAction(
+                  TextButton(
+                    key: const Key('policy-show-all'),
+                    onPressed: () => setState(() => _showAll = true),
+                    child: const Text('Показати всі'),
+                  ),
+                ),
               ],
             ),
           ],
@@ -770,7 +851,8 @@ class _OrderNotes {
     for (final n in clause.valueNotes) {
       if (n.value == key) return n.note.isEmpty ? null : n;
     }
-    if (clause.valueNotes.isNotEmpty) return null;
+    // The dash of a table separates the parts of a row, not a note.
+    if (clause.valueNotes.isNotEmpty || _isTable(o.field)) return null;
     final printed = _printed[clause.number];
     if (printed == null || key != PolicyValueNote.keyOf(o.valueIn(saved))) {
       return null;
@@ -887,6 +969,15 @@ class _PolicyOptionTile extends ConsumerWidget {
                   id: _id,
                   meta: f,
                   value: value,
+                  choice: (part, row) => (
+                    form: ChoiceForm.policy(option.formKey),
+                    field: part.name,
+                    table: f.name,
+                    org: org,
+                    date: date,
+                    values: option.sectionOf(values),
+                    row: row,
+                  ),
                   onChanged: onChanged,
                 )
               : FieldEditor(
@@ -937,6 +1028,7 @@ class _PolicyTable extends StatefulWidget {
     required this.id,
     required this.meta,
     required this.value,
+    required this.choice,
     required this.onChanged,
   });
 
@@ -944,6 +1036,9 @@ class _PolicyTable extends StatefulWidget {
   final String id;
   final FieldMeta meta;
   final Object? value;
+
+  /// The request of the values of a part to choose from, over its row.
+  final ChoiceRequest Function(FieldMeta part, JsonMap row) choice;
   final ValueChanged<Object?> onChanged;
 
   @override
@@ -989,6 +1084,27 @@ class _PolicyTableState extends State<_PolicyTable> {
     return num.tryParse(v) ?? v;
   }
 
+  /// The narrowest cell that shows a value such as «Відсоток від доходу від
+  /// реалізації» whole beside the buttons of a field.
+  static const double _minCell = 256;
+
+  /// The delete button at the end of a row, with the space before it.
+  static const double _removeButton = DsSize.touchTarget + DsSpace.md;
+
+  /// The width of a cell in a table [width] wide: the parts share the width of
+  /// the card; when they do not fit in one line, the row takes several lines of
+  /// equal cells.
+  double _cellWidth(double width) {
+    final room = width - _removeButton;
+    final columns = ((room + DsSpace.md) / (_minCell + DsSpace.md))
+        .floor()
+        .clamp(1, math.max(1, widget.meta.parts.length));
+    return math.max(
+      0,
+      ((room - DsSpace.md * (columns - 1)) / columns).floorToDouble(),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1009,43 +1125,82 @@ class _PolicyTableState extends State<_PolicyTable> {
             style: DsText.captionMuted(context),
           ),
         ),
-      DsFieldRows(
-        name: widget.id,
-        rowCount: _rows.length,
-        rowKey: (i) => _rows[i]['#']!,
-        expandCells: true,
-        cells: (_, i) => [
-          for (final part in widget.meta.parts)
-            Expanded(
-              child: FieldEditor(
-                meta: part,
-                value: _rows[i][part.name],
-                onChanged: (v, _, {required commit}) {
-                  final value = _wire(part, v);
-                  if (jsonEncode(value) == jsonEncode(_rows[i][part.name])) {
-                    return;
-                  }
-                  setState(() {
-                    if (value == null || value == '') {
-                      _rows[i].remove(part.name);
-                    } else {
-                      _rows[i][part.name] = value;
+      LayoutBuilder(
+        builder: (context, box) => DsFieldRows(
+          name: widget.id,
+          rowCount: _rows.length,
+          rowKey: (i) => _rows[i]['#']!,
+          cells: (_, i) => [
+            for (final part in widget.meta.parts)
+              SizedBox(
+                width: _cellWidth(box.maxWidth),
+                child: _PolicyTableCell(
+                  part: part,
+                  value: _rows[i][part.name],
+                  choice: () => widget.choice(part, {
+                    for (final p in widget.meta.parts)
+                      p.name: ?_rows[i][p.name],
+                  }),
+                  onChanged: (v) {
+                    final value = _wire(part, v);
+                    if (jsonEncode(value) == jsonEncode(_rows[i][part.name])) {
+                      return;
                     }
-                  });
-                  _emit();
-                },
+                    setState(() {
+                      if (value == null || value == '') {
+                        _rows[i].remove(part.name);
+                      } else {
+                        _rows[i][part.name] = value;
+                      }
+                    });
+                    _emit();
+                  },
+                ),
               ),
-            ),
-        ],
-        onAdd: () => setState(() => _rows.add({'#': ++_uid})),
-        onRemove: (i) {
-          setState(() => _rows.removeAt(i));
-          _emit();
-        },
-        addKey: Key('policy-add-${widget.id}'),
+          ],
+          onAdd: () => setState(() => _rows.add({'#': ++_uid})),
+          onRemove: (i) {
+            setState(() => _rows.removeAt(i));
+            _emit();
+          },
+          addKey: Key('policy-add-${widget.id}'),
+        ),
       ),
     ],
   );
+}
+
+/// A part of a row of [_PolicyTable]; a reference shows the name of its card.
+class _PolicyTableCell extends ConsumerWidget {
+  const _PolicyTableCell({
+    required this.part,
+    required this.value,
+    required this.choice,
+    required this.onChanged,
+  });
+
+  final FieldMeta part;
+  final Object? value;
+  final ChoiceRequestBuilder choice;
+  final ValueChanged<Object?> onChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final type = part.refType;
+    final id = value;
+    final isRef = part.kind == FieldKind.ref && type != null;
+    final repr = isRef && id is String && id.isNotEmpty
+        ? ref.watch(_policyRefReprProvider((type: type, id: id))).value
+        : null;
+    return FieldEditor(
+      meta: part,
+      value: value,
+      repr: repr,
+      org: choice().org,
+      choice: isRef ? choice : null,
+      onChanged: (v, _, {required commit}) => onChanged(v),
+    );
+  }
 }
 
 /// «п. 1.1 · НП(С)БО 9 «Запаси» п. 16, редакція від 01.01.2023», with the

@@ -5,8 +5,8 @@ pub mod demo;
 pub mod samples;
 pub mod seed;
 
-use engine::ModuleBuilder;
-use engine::app::Seed;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::Seed;
 
 /// Registers the seeders and the builder of the print samples.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -15,9 +15,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     }
     m.seed(Seed::run("production.expense_items", seed::seed));
     // Sample documents for `ledgerd print-samples`.
-    m.contribute::<print::samples::Samples>(print::samples::sample(
-        crate::documents::TYPES,
-        samples::build_samples,
-    ));
+    m.contribute::<module_sdk_ledger::print::samples::Samples>(
+        module_sdk_ledger::print::samples::sample(crate::documents::TYPES, samples::build_samples),
+    );
     demo::register(m);
 }

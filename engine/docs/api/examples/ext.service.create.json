@@ -1,0 +1,245 @@
+{
+  "method": "ext.service.create",
+  "examples": [
+    {
+      "name": "Зареєструвати зовнішній сервіс",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 58 «Зареєструвати зовнішній сервіс»",
+      "params": [
+        {
+          "name": "code",
+          "value": "wms"
+        },
+        {
+          "name": "name",
+          "value": "Склад WMS"
+        },
+        {
+          "name": "roles",
+          "value": [
+            "accountant"
+          ]
+        },
+        {
+          "name": "contract",
+          "value": "1.0"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "wms",
+            "user": {
+              "id": "$user:Склад WMS",
+              "name": "Склад WMS",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2026-11-02T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "1.0",
+            "createdAt": "2026-11-02T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 58,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Адміністратор підключає сервіс",
+      "description": "Сценарій «Поля зовнішнього сервісу в реалізації — проводки ті самі із сервісом і без нього», крок 2 «Адміністратор підключає сервіс»",
+      "params": [
+        {
+          "name": "code",
+          "value": "crm"
+        },
+        {
+          "name": "name",
+          "value": "CRM «Зв'язок»"
+        },
+        {
+          "name": "contract",
+          "value": "1.0"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "crm",
+            "user": {
+              "id": "$user:CRM «Зв'язок»",
+              "name": "CRM «Зв'язок»",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2027-01-31T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "1.0",
+            "createdAt": "2027-01-31T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-fields",
+        "step": 2,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Адміністратор під'єднує сервіс із правами «Лише перегляд»",
+      "description": "Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 2 «Адміністратор під'єднує сервіс із правами «Лише перегляд»»",
+      "params": [
+        {
+          "name": "code",
+          "value": "bi"
+        },
+        {
+          "name": "name",
+          "value": "Звіти для власника"
+        },
+        {
+          "name": "roles",
+          "value": [
+            "viewer"
+          ]
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "bi",
+            "user": {
+              "id": "$user:Звіти для власника",
+              "name": "Звіти для власника",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2027-01-31T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "2.0",
+            "createdAt": "2027-01-31T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-rights",
+        "step": 2,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Без жодної ролі сервіс не під'єднати",
+      "description": "Сценарій «Зовнішній сервіс із правами «Лише перегляд» читає документ, але не змінює облік», крок 1 «Без жодної ролі сервіс не під'єднати»",
+      "params": [
+        {
+          "name": "code",
+          "value": "bi"
+        },
+        {
+          "name": "name",
+          "value": "Звіти для власника"
+        },
+        {
+          "name": "roles",
+          "value": []
+        }
+      ],
+      "error": {
+        "code": 1001,
+        "message": "Виберіть права сервісу: без жодної ролі він нічого не прочитає",
+        "data": {
+          "kind": "VALIDATION",
+          "messages": [
+            {
+              "field": "roles",
+              "message": "Виберіть права сервісу: без жодної ролі він нічого не прочитає",
+              "code": "BUSINESS_RULE",
+              "rule": null,
+              "params": null,
+              "pointer": "/roles"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-rights",
+        "step": 1,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Бухгалтер без права «Користувачі й ролі» сервіс не підключає",
+      "description": "Сценарій «Поля зовнішнього сервісу в реалізації — проводки ті самі із сервісом і без нього», крок 1 «Бухгалтер без права «Користувачі й ролі» сервіс не підключає»",
+      "params": [
+        {
+          "name": "code",
+          "value": "crm"
+        },
+        {
+          "name": "name",
+          "value": "CRM «Зв'язок»"
+        },
+        {
+          "name": "contract",
+          "value": "1.0"
+        }
+      ],
+      "error": {
+        "code": 1007,
+        "message": "Немає права «Користувачі й ролі». Ваші ролі: Бухгалтер. Право дає роль «Адміністратор». Зверніться до адміністратора бази.",
+        "data": {
+          "reason": "NO_PERMISSION",
+          "permission": "special:admin_users",
+          "roles": [
+            {
+              "code": "accountant",
+              "label": "Бухгалтер"
+            }
+          ],
+          "grantedBy": [
+            {
+              "code": "administrator",
+              "label": "Адміністратор"
+            }
+          ],
+          "method": "ext.service.create",
+          "object": {
+            "kind": "special",
+            "code": "admin_users",
+            "label": "Користувачі й ролі"
+          },
+          "action": {
+            "code": null,
+            "label": "Користувачі й ролі"
+          },
+          "kind": "FORBIDDEN"
+        }
+      },
+      "x-source": {
+        "case": "engine-core/external-service-fields",
+        "step": 1,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

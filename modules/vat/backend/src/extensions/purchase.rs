@@ -5,10 +5,10 @@
 //! to one document type misses it; the module grants it to every type with the capability. No
 //! fields.
 
-use engine::caps::refs::SupplySupplierDeal;
-use engine::extension::{ExtDecl, Extension};
-use engine::meta::RelatedMeta;
-use engine::typed::{ByCap, Kind, NoFields, NoTables};
+use module_sdk_ledger::caps::refs::SupplySupplierDeal;
+use module_sdk_ledger::extension::{ExtDecl, Extension};
+use module_sdk_ledger::meta::RelatedMeta;
+use module_sdk_ledger::typed::{ByCap, Kind, NoFields, NoTables};
 
 use crate::invoices::documents::incoming_tax_invoice::{
     IncomingTaxInvoice, IncomingTaxInvoiceHeader,

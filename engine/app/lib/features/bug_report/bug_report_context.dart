@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/signed_in_user.dart';
 import '../../core/diagnostics/client_diagnostics.dart';
 import '../../core/json.dart';
 import '../../core/models/server_enums.g.dart';

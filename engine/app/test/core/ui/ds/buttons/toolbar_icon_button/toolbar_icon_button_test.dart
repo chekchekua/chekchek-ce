@@ -4,7 +4,7 @@ import 'package:oblik/core/models/models.dart';
 import 'package:oblik/core/theme/app_theme.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/input_mode/input_mode.dart';
-import 'package:oblik/features/print/print_button.dart';
+import 'package:oblik/core/print/print_button.dart';
 
 import '../../../../../harness_core/harness.dart';
 

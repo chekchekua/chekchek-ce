@@ -2,7 +2,7 @@
 //! action in the past. An addition goes into the ESV base of the current month (Наказ МФУ № 4 у
 //! ред. № 243, Д1 графа 09); a decrease corrects the month of action.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;

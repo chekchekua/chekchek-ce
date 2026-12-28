@@ -10,20 +10,21 @@
 //! be computed: the step does not accrue it and the closing stops.
 //!
 //! **Needs** ([`needs`]): for every closed month of the area (and the month a running closing
-//! closes, `engine::closing::closing_months_in`), the objects taxed in that month, one need per
-//! object and year. The yearly calculation takes the rate of every month of the year, with one line
-//! of the return per rate. **Presence** ([`rate_defined`]): the yearly calculation of the object
-//! finds a rate of the community for each of its months; the reason names the first month without
-//! one. An object whose НГО cannot be found is left to the notice of the step
+//! closes, `module_sdk_ledger::closing::closing_months_in`), the objects taxed in that month, one
+//! need per object and year. The yearly calculation takes the rate of every month of the year, with
+//! one line of the return per rate. **Presence** ([`rate_defined`]): the yearly calculation of the
+//! object finds a rate of the community for each of its months; the reason names the first month
+//! without one. An object whose НГО cannot be found is left to the notice of the step
 //! (`localtax.ngo_missing`): without the НГО it is unknown which rate the plot needs (that of plots
 //! with or without the НГО).
 
 use std::collections::BTreeSet;
 
-use engine::invariants::{Absent, Demand, Demands, NormPresent, Presence};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::{Absent, Demand, Demands, NormPresent, Presence};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::{Area, Basis, CheckCtx, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{land, property};
@@ -103,7 +104,7 @@ fn json_of<T: Serialize>(v: &T) -> Value {
 
 /// The objects taxed in the closed months of the area, one need per object and year.
 pub fn needs(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Demand>> {
-    let months = engine::closing::closing_months_in(ctx, org, area)?;
+    let months = module_sdk_ledger::closing::closing_months_in(ctx, org, area)?;
     if months.is_empty() {
         return Ok(Vec::new());
     }
@@ -112,10 +113,20 @@ pub fn needs(ctx: &CheckCtx<'_>, org: &Id, area: &Area) -> Result<Vec<Demand>> {
     let estates = objects::estates(read, org)?;
     let mut seen: BTreeSet<(Id, i32)> = BTreeSet::new();
     let mut out = Vec::new();
+    let mut single: Option<(Year, land::SingleTaxMonths)> = None;
     for (period, _) in months {
         let year = period.year();
+        let on_single = match single {
+            Some((of, months)) if of == period.year_of() => months,
+            Some(_) | None => queries::land::single_tax_months(read, org, period.year_of())?,
+        };
+        single = Some((period.year_of(), on_single));
         for plot in &plots {
-            if plot.exempt() || own_lease_rate(plot) || land::held_share(plot, period).is_zero() {
+            if plot.exempt()
+                || own_lease_rate(plot)
+                || on_single.frees(plot, period.month_of())
+                || land::held_share(plot, period).is_zero()
+            {
                 continue;
             }
             if seen.insert((plot.id.id(), year)) {
@@ -159,7 +170,7 @@ pub fn rate_defined(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
         return Ok(None);
     };
     // A need's year is the year of a closed month (`needs`).
-    let year = kernel::Year::new(details.year).map_err(|e| Error::internal(e.to_string()))?;
+    let year = Year::new(details.year).map_err(|e| Error::internal(e.to_string()))?;
     let Some(item) = ctx.catalog_item_opt(&details.object)? else {
         return Ok(None);
     };
@@ -172,7 +183,11 @@ pub fn rate_defined(ctx: &ReadCtx<'_>, d: &Demand) -> Result<Option<String>> {
             let Ok(ngo) = queries::land::ngo(ctx, &plot, year)? else {
                 return Ok(None);
             };
-            let shares = land::held_months(&plot, year);
+            let Some(org) = item.org else {
+                return Ok(None);
+            };
+            let single = queries::land::single_tax_months(ctx, &org, year)?;
+            let shares = single.taxed_months(&plot, year);
             if shares.is_empty() {
                 return Ok(None);
             }
@@ -239,5 +254,5 @@ pub const RATE_PRESENT: NormPresent = NormPresent::new(
         .cost(Cost::PerOrgPeriod)
         // A month's tax is accrued by its closing (the step `localtax.local_taxes`); the rate
         // itself is a council decision in the community catalog.
-        .legal_paths(&[engine::closing::MONTH_CLOSING])
+        .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
 });

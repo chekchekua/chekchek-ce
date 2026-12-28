@@ -12,12 +12,12 @@
 //! Judged at write ([`engine::invariants::Gate::Commit`], error 1001): a declaration that claims
 //! more than what is left of its receipt, and a receipt reduced or unposted under its declarations.
 
-use engine::invariants::{BasisRef, Claim, Covers, Excess, Judged, Offer, Share};
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::{BasisRef, Claim, Covers, Excess, Judged, Offer, Share};
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::CustomsDeclaration;
 use crate::documents::purchase_receipt::PurchaseReceipt;
-use engine::typed::Kind;
+use module_sdk_ledger::typed::Kind;
 
 /// The rule code.
 pub const CODE: &str = "trade.customs_declarations_cover_receipt";

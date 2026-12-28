@@ -1,7 +1,7 @@
 //! «Надходження на банківський рахунок» and «Списання з банківського рахунку» over RPC.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 // ---- customer payments: debt / advance split ---------------------------------------------
@@ -214,7 +214,7 @@ fn vat_events_follow_payer_status_and_rate() {
         json!({"org": org, "iban": ORG_IBAN}),
     );
     let cp = t.counterparty("Покупець");
-    let contract = t.contract(org, engine::typed::Ref::new(cp), "SALE");
+    let contract = t.contract(org, module_sdk_ledger::typed::Ref::new(cp), "SALE");
     let id = t.post_doc(
         "cash.bank_receipt",
         org,
@@ -358,7 +358,8 @@ fn payment_to_a_non_vat_supplier_has_no_vat_event() {
     let mut f = Fx::new();
     f.open_money("1000.00", "0");
     let cp = f.t.counterparty("ФОП без ПДВ");
-    let contract = f.t.contract(f.org, engine::typed::Ref::new(cp), "PURCHASE");
+    let contract =
+        f.t.contract(f.org, module_sdk_ledger::typed::Ref::new(cp), "PURCHASE");
     let id = f.post(
         "cash.bank_payment",
         "2026-03-05",
@@ -970,7 +971,7 @@ impl CurrencyDeal {
             ctx.account_balance(
                 &org,
                 &AccountQuery::new(account).by_currency(),
-                MomentBound::end_of_day(engine::testing::date("2026-03-31")),
+                MomentBound::end_of_day(module_sdk_ledger::testing::date("2026-03-31")),
             )
         });
         (
@@ -1041,7 +1042,7 @@ fn back_dated_currency_receipt_resplits_the_payment() {
 #[test]
 fn a_damaged_activity_of_the_contract_refuses_the_payment() {
     let mut f = Fx::new();
-    let changed = engine::testing::unguarded(|| {
+    let changed = module_sdk_ledger::testing::unguarded(|| {
         f.t.conn.execute(
             "UPDATE pri_core_catalog_items SET data = json_set(data, '$.activity', 'ІНВЕСТ') WHERE id = ?1",
             [f.sale.to_string()],

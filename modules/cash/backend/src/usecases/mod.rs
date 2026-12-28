@@ -16,7 +16,7 @@ pub use bank_payments_set_exported::{BankPaymentsSetExported, BankPaymentsSetExp
 pub use day_settlements_get::{DaySettlementsGet, DaySettlementsInput};
 pub use order_number_reserve::{OrderNumberReserve, ReserveOrderNumberInput, ReservedNumber};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the methods (after those of the statement import).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
@@ -34,8 +34,9 @@ mod tests {
     //! order (every optional field filled), the enumeration values are the codes of the module.
 
     use chrono::NaiveDate;
-    use engine::cash::HolderKind;
-    use engine::prelude::*;
+    use module_sdk_ledger::cash::HolderKind;
+    use module_sdk_ledger::kernel;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use crate::model::ops::Direction;
@@ -133,7 +134,7 @@ mod tests {
         assert_eq!(keys(&total), property_names::<DayTotal>());
         let number = ReservedNumber {
             number: "ПКО-000001".into(),
-            field: engine::cash::ORDER_NUMBER_FIELD,
+            field: module_sdk_ledger::cash::ORDER_NUMBER_FIELD,
         };
         assert_eq!(keys(&number), property_names::<ReservedNumber>());
         let summary = StatementSummary {
@@ -155,7 +156,7 @@ mod tests {
             recognized: 1,
         };
         assert_eq!(keys(&summary), property_names::<StatementSummary>());
-        let check = StatementCheck::from(engine::notice::Notice::new(
+        let check = StatementCheck::from(module_sdk_ledger::notice::Notice::new(
             crate::rules::notices::CashNotice::StatementTotalInMismatch,
             "Сума надходжень у документах виписки 1,00 не дорівнює підсумку «ВсегоПоступило» 2,00",
         ));

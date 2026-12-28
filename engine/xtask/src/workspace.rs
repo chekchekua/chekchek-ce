@@ -9,6 +9,7 @@ use std::process::Command;
 use serde_json::Value;
 
 use crate::lexer::{self, Token};
+use crate::modules;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DepKind {
@@ -222,25 +223,37 @@ pub struct Input {
     /// `xtask` is not a member): the static rules read them besides [`Input::sources`]
     /// (rules/newtype_transparent.rs reads every crate).
     pub extra_sources: BTreeMap<String, Vec<Unit>>,
+    /// The files under `tests/` of every crate: path relative to `ce/` and text, by crate name
+    /// (rules/orphan_tests.rs).
+    pub tests: BTreeMap<String, Vec<(String, String)>>,
+    /// The root files of the targets of every crate, relative to `ce/`, by crate name
+    /// ([`parse_targets`]).
+    pub targets: BTreeMap<String, Vec<String>>,
     /// The Typst templates of the print forms (`**/templates/**.typ`, `engine/crates/print/typ`):
     /// path relative to `ce/` and text (rules/print_literals.rs).
     pub templates: Vec<(String, String)>,
     /// The file names of the compile_fail cases of `engine-seal` (`tests/seal_ui/*.rs`,
     /// `*.stderr`): rules/seal_cases.rs.
     pub seal_cases: Vec<String>,
-    /// The XSD schemas of the DPS forms (`ce/engine/crates/regforms/xsd/<form>/*.xsd`): path relative to the
-    /// repository and text (rules/regforms_xsd_coverage.rs).
-    pub xsds: Vec<(String, String)>,
-    /// The Dart sources of the client (`ce/engine/app/lib/**.dart`): path relative to the repository and
+    /// The ledger of the open cells of the forms, `ce/engine/crates/regforms/open-cells.tsv`
+    /// (rules/regforms_xsd_coverage.rs).
+    pub open_form_cells: String,
+    /// The Dart sources of the client (`lib/**.dart` of its packages, [`client_members`]): path relative to the repository and
     /// text (rules/dart_server_plan.rs).
     pub dart: Vec<(String, String)>,
     /// Files in which a skeleton of the conveyor of reproductions (tools/qa/repro-case.js) may be
-    /// left: the YAML cases `spec/cases/**.yaml` and the client tests `ce/engine/app/test/**.dart`,
+    /// left: the YAML cases `spec/cases/**.yaml` and the client tests `test/**.dart` of its packages,
     /// each as a repository-relative path and text (rules/repro_skeletons.rs).
     pub skeleton_places: Vec<(String, String)>,
     /// The modules (`ce/modules/*/module.toml`) and the edition crates of `ce/`: what the check
     /// `modules` reads (checks/modules.rs); `Err` with the reason when they do not load.
     pub modules: Result<crate::modules::Tree, String>,
+    /// Every `.rs` file of the ledger modules, their tests too, by crate name: path relative to
+    /// `ce/` and text (checks/contract.rs).
+    pub module_files: BTreeMap<String, Vec<(String, String)>>,
+    /// The contract of the modules (checks/contract.rs): `None` in a tree without it, `Err` with
+    /// the reason when it does not read.
+    pub contract: Result<Option<crate::contract::Contract>, String>,
 }
 
 impl Default for Input {
@@ -254,18 +267,22 @@ impl Default for Input {
             leaves: BTreeMap::new(),
             edition: Edition::default(),
             extra_sources: BTreeMap::new(),
+            tests: BTreeMap::new(),
+            targets: BTreeMap::new(),
             templates: Vec::new(),
             seal_cases: Vec::new(),
-            xsds: Vec::new(),
+            open_form_cells: String::new(),
             dart: Vec::new(),
             skeleton_places: Vec::new(),
             modules: Err("the modules are not loaded".into()),
+            module_files: BTreeMap::new(),
+            contract: Ok(None),
         }
     }
 }
 
-/// What the check `edition` reads (checks/edition.rs): the program and its release do not know
-/// the assistant service, a separate workspace in the folder `assistant` of the repository.
+/// The files of the program, as the check `edition` reads them (checks/edition.rs): the program
+/// takes nothing from outside its folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Edition {
     /// Every file under `ce/` except `.git`, the Flutter clients and the build folders (`ce/target`
@@ -278,27 +295,6 @@ pub struct Edition {
     /// The path dependencies of the workspace members that lie outside `ce/` (`cargo
     /// metadata`): `<package> -> <dependency> (<path>)`.
     pub outside_deps: Vec<String>,
-    /// `ce/Cargo.lock`.
-    pub lock: String,
-    /// The package names of the service workspace members, read from their manifests; `None`
-    /// without the service folder (the open edition has none).
-    pub service: Option<Vec<String>>,
-    /// The package names of the Enterprise edition workspace members (the `ee` folder of the
-    /// repository), read from their manifests; `None` without the folder (the open edition has
-    /// none).
-    pub enterprise: Option<Vec<String>>,
-    /// The database of `make` (`make_db`): the rules and the variables as `make` reads them
-    /// (continuation lines, variables, `include`, recipes after `;`). `None` without a `Makefile`,
-    /// `Err` when `make` cannot read it.
-    pub make_db: Option<Result<String, String>>,
-    /// The roots of the `make` closure: those of the Community path and the targets that
-    /// `release/build-ce.sh` runs with `make` (`checks::edition`).
-    pub make_roots: Vec<String>,
-    /// `release/build-ce.sh` (empty when missing).
-    pub release_script: String,
-    /// The files `release/build-ce.sh` sources or runs as `$ROOT/<path>.sh` but `release/build.sh`:
-    /// `(path, text)`.
-    pub release_scripts: Vec<(String, String)>,
 }
 
 /// The path dependencies of the members listed by `cargo metadata` that lie outside `root`.
@@ -328,86 +324,9 @@ pub fn outside_deps(json: &str, root: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The database of `make` in `repo` (`make -p -q -r` for a target that does not exist): every rule
-/// and variable after the makefiles are read (continuation lines joined, `include`d files read,
-/// prerequisites expanded), while no recipe runs. It is not `make -n <target>`, because a recipe
-/// line that names `$(MAKE)` runs even under `-n`, with whatever else stands on that line.
-pub fn make_db(repo: &Path) -> Result<String, String> {
-    let out = Command::new("make")
-        .args([
-            "-p",
-            "-q",
-            "-r",
-            "--no-print-directory",
-            ".edition-no-such-target",
-        ])
-        .current_dir(repo)
-        .env_remove("MAKEFLAGS")
-        .env_remove("MAKELEVEL")
-        .output()
-        .map_err(|e| format!("make -p: {e}"))?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stderr.contains("No rule to make target") || out.stdout.is_empty() {
-        return Err(format!("make -p: {}", stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// The quoted entries of `members = [ … ]` of a workspace manifest (one entry a line or several;
-/// comments skipped).
-pub fn workspace_members(manifest: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut inside = false;
-    for line in manifest.lines() {
-        let code = line.split('#').next().unwrap_or("").trim();
-        if !inside {
-            let Some(rest) = code.strip_prefix("members") else {
-                continue;
-            };
-            let Some(rest) = rest.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            inside = true;
-            out.extend(quoted_strings(rest));
-            if rest.contains(']') {
-                break;
-            }
-            continue;
-        }
-        out.extend(quoted_strings(code));
-        if code.contains(']') {
-            break;
-        }
-    }
-    out
-}
-
-/// `name = "…"` of the `[package]` table of a manifest.
-pub fn package_name(manifest: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in manifest.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-            continue;
-        }
-        if in_package
-            && let Some(rest) = line.strip_prefix("name")
-            && let Some(rest) = rest.trim_start().strip_prefix('=')
-        {
-            return quoted_strings(rest).into_iter().next();
-        }
-    }
-    None
-}
-
-fn quoted_strings(s: &str) -> Vec<String> {
-    s.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
-        .collect()
-}
+/// The script that builds the release of this repository. It lies beside `ce/` in the source
+/// repository, and a clone of the open repository does not have it.
+pub const COMMUNITY_SCRIPT: &str = "release/build-ce.sh";
 
 /// The source repository around the program, when `root` is its `ce/`: the folder is called `ce`
 /// and the Community release script is next to it. `None` for a clone of the open repository or an
@@ -415,30 +334,42 @@ fn quoted_strings(s: &str) -> Vec<String> {
 /// checks read nothing outside `root`.
 fn source_repository(root: &Path) -> Option<&Path> {
     let parent = root.parent()?;
-    (root.file_name().is_some_and(|n| n == "ce")
-        && parent
-            .join(crate::checks::edition::COMMUNITY_SCRIPT)
-            .is_file())
-    .then_some(parent)
+    (root.file_name().is_some_and(|n| n == "ce") && parent.join(COMMUNITY_SCRIPT).is_file())
+        .then_some(parent)
 }
 
 /// The name that the checks use for a program file: `ce/<path under root>`, regardless of what the
 /// program folder is called.
+/// The packages of the client, the members of its pub workspace (`pubspec.yaml` of `root`): the
+/// folder from `root` and the name — the shell `engine/app`, a package per module, the composition.
+/// A module client that is no member (`modules/sample/client`, an extension) is not one of them.
+pub fn client_members(root: &Path) -> Vec<(String, String)> {
+    let read = |f: &Path| std::fs::read_to_string(f).unwrap_or_default();
+    read(&root.join("pubspec.yaml"))
+        .lines()
+        .skip_while(|l| l.trim_end() != "workspace:")
+        .skip(1)
+        .take_while(|l| l.starts_with(' ') || l.trim().is_empty())
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .filter_map(|dir| {
+            let pubspec = read(&root.join(dir).join("pubspec.yaml"));
+            let name = pubspec.lines().find_map(|l| l.strip_prefix("name: "))?;
+            Some((dir.trim().to_string(), name.trim().to_string()))
+        })
+        .collect()
+}
+
 fn program_name(root: &Path, f: &Path) -> Result<String, String> {
     f.strip_prefix(root)
         .map(|rel| format!("ce/{}", slash_path(rel)))
         .map_err(|_| format!("{} is outside {}", f.display(), root.display()))
 }
 
-/// Reads what the check `edition` needs from the repository around `ce/` (`root`).
+/// Reads the files of the program for the check `edition`.
 ///
-/// Program files are named `ce/<path under root>` whatever the folder is called, because the rows
-/// of the check (`MENTIONS`, `ESCAPES`, `SITE_DOCUMENTS`) are written that way, and a clone of the
-/// open repository or an export of `ce/` can be in a folder of any name. What is around `ce/` (the
-/// release scripts, the repository Makefile, the service and Enterprise workspaces) is read only in
-/// the source repository, where the folder is `ce` and the Community release script is next to it.
-/// Elsewhere the parent folder is somebody else's, and those parts of the check have nothing to
-/// read.
+/// They are named `ce/<path under root>` whatever the folder is called, because the rows of the
+/// check (`ESCAPES`) are written that way, and a clone of the open repository or an export of `ce/`
+/// can be in a folder of any name.
 pub fn load_edition(root: &Path, metadata: &str) -> Result<Edition, String> {
     let mut paths = Vec::new();
     let mut link_paths = Vec::new();
@@ -456,66 +387,11 @@ pub fn load_edition(root: &Path, metadata: &str) -> Result<Edition, String> {
         let target = std::fs::read_link(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         links.push((rel_of(&p)?, target.to_string_lossy().into_owned()));
     }
-    let lock = std::fs::read_to_string(root.join("Cargo.lock"))
-        .map_err(|e| format!("ce/Cargo.lock: {e}"))?;
-    let outside_deps = outside_deps(metadata, root)?;
-    let Some(repo) = source_repository(root) else {
-        return Ok(Edition {
-            files,
-            links,
-            outside_deps,
-            lock,
-            ..Edition::default()
-        });
-    };
-    use crate::checks::edition::{COMMUNITY_MAKE_ROOTS, COMMUNITY_SCRIPT, SHARED_SCRIPT};
-    let release_script = std::fs::read_to_string(repo.join(COMMUNITY_SCRIPT)).unwrap_or_default();
-    let (make_targets, scripts) = crate::checks::edition::build_script_calls(&release_script);
-    let make_targets: Vec<String> = COMMUNITY_MAKE_ROOTS
-        .iter()
-        .map(|r| r.to_string())
-        .chain(make_targets)
-        .collect();
-    let make_db = repo.join("Makefile").is_file().then(|| make_db(repo));
-    let mut release_scripts = Vec::new();
-    for s in scripts.into_iter().filter(|s| s != SHARED_SCRIPT) {
-        if let Ok(text) = std::fs::read_to_string(repo.join(&s)) {
-            release_scripts.push((s, text));
-        }
-    }
-    let service = member_names(&repo.join("assistant"))?;
-    let enterprise = member_names(&repo.join("ee"))?;
     Ok(Edition {
         files,
         links,
-        outside_deps,
-        lock,
-        service,
-        enterprise,
-        make_db,
-        make_roots: make_targets,
-        release_script,
-        release_scripts,
+        outside_deps: outside_deps(metadata, root)?,
     })
-}
-
-/// The package names of the Cargo workspace members in `dir`, read from their manifests; `None` if
-/// there is no workspace there.
-fn member_names(dir: &Path) -> Result<Option<Vec<String>>, String> {
-    let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
-        return Ok(None);
-    };
-    let mut names = Vec::new();
-    for member in workspace_members(&manifest) {
-        let path = dir.join(&member).join("Cargo.toml");
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        names.push(
-            package_name(&text)
-                .ok_or_else(|| format!("{}: no `name` in [package]", path.display()))?,
-        );
-    }
-    Ok(Some(names))
 }
 
 /// Whether the walk skips `dir`: a Flutter client, `ce/target`, or a folder that cargo marked as a
@@ -526,6 +402,7 @@ fn is_build_dir(root: &Path, dir: &Path) -> bool {
         // The Flutter client in ce/ is skipped: the edition check reads the Rust workspace, and the
         // client has its own guard (test/architecture/edition_boundary_test.dart).
         || dir == root.join("engine/app")
+        || dir == root.join("edition/client")
         || dir.parent().and_then(Path::parent) == Some(&root.join("modules")) && dir.ends_with("client")
         || dir.join("CACHEDIR.TAG").is_file()
         || dir.join(".rustc_info.json").is_file()
@@ -791,23 +668,29 @@ pub fn is_core_scanned(name: &str) -> bool {
     is_module_crate(name) || name == "engine" || is_platform_crate(name)
 }
 
-/// `ce/`, the workspace of this crate. The directory that cargo gives at run time comes first (a
-/// build cached from another worktree keeps that worktree's path); a tool on this library runs with
-/// the directory of its own crate, and then the directory where this crate was built is used.
+/// `ce/`, the workspace of this crate, found from the crate that cargo runs: this one, or a tool of
+/// the source repository that stands on this library. The directory that cargo gives at run time
+/// comes before the one of the build, because a build cached from another worktree keeps the path of
+/// that worktree.
 pub fn backend_root() -> PathBuf {
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.join("src").join("workspace.rs").is_file())
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    // The workspace (ce/) is two folders above the crate (ce/engine/xtask).
-    dir.parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(dir)
+    let built_in = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .and_then(|dir| program_above(Path::new(&dir)))
+        .or_else(|| program_above(&built_in))
+        .unwrap_or(built_in)
 }
 
-/// The folder of a crate of the workspace by its name, relative to `ce/` (the layout of the
-/// rebuild into ce/, tools/restructure/README.md): `mod-<m>` → `modules/<m>/backend`, the crates of
+/// The nearest folder above `dir` that is the program or holds it as `ce/`.
+fn program_above(dir: &Path) -> Option<PathBuf> {
+    let is_program = |root: &Path| root.join("engine/xtask/src/workspace.rs").is_file();
+
+    dir.ancestors()
+        .flat_map(|above| [above.to_path_buf(), above.join("ce")])
+        .find(|root| is_program(root))
+}
+
+/// The folder of a crate of the workspace by its name, relative to `ce/`: `mod-<m>` → `modules/<m>/backend`, the crates of
 /// Enterprise → `../ee/crates/<x>` (`ee-roles` → `../ee/crates/roles`, `ee-explanations` → the
 /// module `../ee/modules/explanations/backend`), the private tools (`golden-tests`, `xtask-private`) →
 /// `../qa/crates/<x>`, `xtask` → `engine/xtask`, the rest → `engine/crates/<x>`.
@@ -884,6 +767,12 @@ pub fn cargo_metadata(root: &Path) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("cargo metadata output: {e}"))
 }
 
+/// The private workspace next to `root` in the source repository; `None` elsewhere.
+pub fn private_workspace(root: &Path) -> Option<PathBuf> {
+    let private = source_repository(root)?.join("ee");
+    private.join("Cargo.toml").is_file().then_some(private)
+}
+
 /// The `cargo metadata --no-deps` the checks read: the members of `root` (`ce/`) and, in the
 /// private repository, the members of the private workspace next to it (`../ee/Cargo.toml`: the
 /// runner of the cases `qa/crates/golden-tests`, the crates of Enterprise), which take the crates
@@ -891,26 +780,18 @@ pub fn cargo_metadata(root: &Path) -> Result<String, String> {
 /// `ce/`. The open repository has only `ce/`.
 pub fn checked_metadata(root: &Path) -> Result<String, String> {
     let open = cargo_metadata(root)?;
-    let Some(repo) = source_repository(root) else {
+    let Some(private) = private_workspace(root) else {
         return Ok(open);
     };
-    let private = repo.join("ee");
-    if !private.join("Cargo.toml").is_file() {
-        return Ok(open);
-    }
     merge_metadata(&open, &cargo_metadata(&private)?)
 }
 
 /// The names of the members of the private workspace next to `root` that are not members of `root`
 /// (none in the open repository).
 pub fn private_members(root: &Path) -> Result<BTreeSet<String>, String> {
-    let Some(repo) = source_repository(root) else {
+    let Some(private) = private_workspace(root) else {
         return Ok(BTreeSet::new());
     };
-    let private = repo.join("ee");
-    if !private.join("Cargo.toml").is_file() {
-        return Ok(BTreeSet::new());
-    }
     let names = |json: &str| -> Result<BTreeSet<String>, String> {
         let v: Value =
             serde_json::from_str(json).map_err(|e| format!("cargo metadata JSON: {e}"))?;
@@ -1134,10 +1015,44 @@ pub fn slash_path(p: &Path) -> String {
         .join("/")
 }
 
+/// The root files of the targets (`src/lib.rs`, `tests/it/main.rs`, `build.rs`) of `crates` from
+/// `cargo metadata`, by crate name. Cargo finds the targets itself, so a file it does not list is
+/// built only when a module takes it in.
+pub fn parse_targets(
+    json: &str,
+    crates: &[Crate],
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("cargo metadata JSON: {e}"))?;
+    let mut out = BTreeMap::new();
+
+    for package in v["packages"].as_array().into_iter().flatten() {
+        let Some(krate) = crates.iter().find(|c| package["name"] == c.name.as_str()) else {
+            continue;
+        };
+        let manifest = package["manifest_path"].as_str().unwrap_or_default();
+        let folder = Path::new(manifest).parent().unwrap_or(Path::new(""));
+
+        let targets = package["targets"].as_array().into_iter().flatten();
+        let roots = targets
+            .filter_map(|target| target["src_path"].as_str())
+            .filter_map(|path| Path::new(path).strip_prefix(folder).ok())
+            .map(|path| format!("{}/{}", krate.dir, slash_path(path)))
+            .collect();
+        out.insert(krate.name.clone(), roots);
+    }
+
+    Ok(out)
+}
+
 /// The `.rs` files under `<root>/<dir>/src`, as `(path relative to root, text)`, sorted.
 pub fn read_sources(root: &Path, dir: &str) -> Result<Vec<(String, String)>, String> {
+    read_folder(root, dir, "src")
+}
+
+/// The `.rs` files under `<root>/<dir>/<folder>`, as [`read_sources`] gives them.
+fn read_folder(root: &Path, dir: &str, folder: &str) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::new();
-    let src = root.join(dir).join("src");
+    let src = root.join(dir).join(folder);
     if src.is_dir() {
         walk(&src, &mut files)?;
     }
@@ -1234,6 +1149,12 @@ pub fn load(root: &Path) -> Result<Input, String> {
     for c in crates.iter().filter(|c| !is_scanned(&c.name)) {
         extra_sources.insert(c.name.clone(), units(read_sources(root, &c.dir)?));
     }
+    let targets = parse_targets(&checked, &crates)?;
+    let mut tests = BTreeMap::new();
+    for c in &crates {
+        tests.insert(c.name.clone(), read_folder(root, &c.dir, "tests")?);
+    }
+
     let mut templates = Vec::new();
     for c in &crates {
         let dir = root.join(&c.dir);
@@ -1261,23 +1182,16 @@ pub fn load(root: &Path) -> Result<Input, String> {
         }
     }
     seal_cases.sort();
-    let mut xsd_files = Vec::new();
-    let spec = root.join("engine/crates/regforms/xsd");
-    if spec.is_dir() {
-        walk_ext(&spec, "xsd", &mut xsd_files)?;
-    }
-    xsd_files.sort();
-    let mut xsds = Vec::new();
-    for f in xsd_files {
-        // The DPS schemas are in windows-1251; the tag names are ASCII.
-        let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        xsds.push((program_name(root, &f)?, text));
-    }
+    let ledger = root.join(crate::rules::regforms_xsd_coverage::LEDGER);
+    let open_form_cells =
+        std::fs::read_to_string(&ledger).map_err(|e| format!("{}: {e}", ledger.display()))?;
     let mut dart_files = Vec::new();
-    let lib = root.join("engine/app/lib");
-    if lib.is_dir() {
-        walk_ext(&lib, "dart", &mut dart_files)?;
+    let clients = client_members(root);
+    for (dir, _) in &clients {
+        let lib = root.join(dir).join("lib");
+        if lib.is_dir() {
+            walk_ext(&lib, "dart", &mut dart_files)?;
+        }
     }
     dart_files.sort();
     let mut dart = Vec::new();
@@ -1288,9 +1202,11 @@ pub fn load(root: &Path) -> Result<Input, String> {
     // The client tests and, where the program lies in a source repository, the YAML cases of that
     // repository (`spec/cases`, named from its root).
     let mut skeleton_files = Vec::new();
-    let test_dir = root.join("engine/app/test");
-    if test_dir.is_dir() {
-        walk_ext(&test_dir, "dart", &mut skeleton_files)?;
+    for (dir, _) in &clients {
+        let test_dir = root.join(dir).join("test");
+        if test_dir.is_dir() {
+            walk_ext(&test_dir, "dart", &mut skeleton_files)?;
+        }
     }
     let mut case_files = Vec::new();
     let repo = source_repository(root);
@@ -1318,6 +1234,10 @@ pub fn load(root: &Path) -> Result<Input, String> {
         let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         skeleton_places.push((name, String::from_utf8_lossy(&bytes).into_owned()));
     }
+    let mut module_files = BTreeMap::new();
+    for c in crates.iter().filter(|c| is_module_crate(&c.name)) {
+        module_files.insert(c.name.clone(), read_all_sources(root, &c.dir)?);
+    }
     Ok(Input {
         crates,
         features,
@@ -1327,18 +1247,23 @@ pub fn load(root: &Path) -> Result<Input, String> {
         leaves,
         edition: load_edition(root, &metadata)?,
         extra_sources,
+        tests,
+        targets,
         templates,
         seal_cases,
-        xsds,
+        open_form_cells,
         dart,
         skeleton_places,
-        modules: crate::modules::Tree::load(root, &metadata),
+        modules: modules::Tree::load(root, &metadata),
+        module_files,
+        contract: crate::contract::load(root),
     })
 }
 
 /// The files with the extension under `dir`, skipping the build folders (`target`, a folder
 /// with `CACHEDIR.TAG`).
-fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// The files of a folder with an extension, except the build folders.
+pub fn walk_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if dir.join("CACHEDIR.TAG").exists() || dir.file_name().is_some_and(|n| n == "target") {
         return Ok(());
     }
@@ -1374,21 +1299,15 @@ mod tests {
             write(&format!("{folder}/Cargo.lock"), "# lock");
             write(&format!("{folder}/engine/x.rs"), "fn x() {}");
         }
-        // Somebody else's folder around the clone: a Makefile and a workspace named `ee`.
+        // Somebody else's file beside the clone.
         write("Makefile", "all:\n\ttrue\n");
-        write("ee/Cargo.toml", "[workspace]\nmembers = [\"y\"]\n");
         let clone = load_edition(&base.join("chekchek-ce"), "{}").expect("clone");
         let names: Vec<&str> = clone.files.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(names, ["ce/Cargo.lock", "ce/engine/x.rs"]);
-        assert_eq!(clone.lock, "# lock");
-        assert!(
-            clone.make_db.is_none() && clone.enterprise.is_none() && clone.make_roots.is_empty()
-        );
-        // A folder `ce` without the Community release script next to it is not a source repository
-        // either.
+        // A folder `ce` without the release script next to it is not a source repository either.
         let bare = load_edition(&base.join("ce"), "{}").expect("ce");
         assert_eq!(bare.files, clone.files);
-        assert!(bare.make_db.is_none() && bare.enterprise.is_none());
+        assert_eq!(private_workspace(&base.join("ce")), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

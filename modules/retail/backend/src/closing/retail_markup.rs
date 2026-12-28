@@ -1,12 +1,12 @@
-//! `retail.markup` (order 42): the average trade markup percentage and the write-off of the markup
+//! `retail.markup` (order 44): the average trade markup percentage and the write-off of the markup
 //! on goods sold (П(С)БО 9 п. 22). It runs after production (32–39) and overhead (40), so the cost
 //! of goods transferred into the stores is final, and before step 70 (which closes 902 to 79).
 
-use engine::acc;
-use engine::gl::{CarriedSide, split_by_rows};
-use engine::kinds::Item;
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::gl::{CarriedSide, split_by_rows};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::documents::common::{cost_of_sales_of, s282, s285};
 use crate::model::catalogs::Store;
@@ -16,17 +16,17 @@ use crate::queries::markup::own_entries;
 use crate::queries::month_markup::{ScopeCalc, month_calc, store_scopes};
 use crate::reports::MARKUP_CALC;
 use crate::rules::notices::RetailNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// `retail.markup`: the write-off of the markup on goods sold.
     pub RetailMarkupStep = "retail.markup"
 );
 
 /// Code (and `source`) of the closing step that writes off the markup of the goods sold.
-pub const MARKUP_STEP: &str = <RetailMarkupStep as engine::platform::closing::StepKind>::CODE;
+pub const MARKUP_STEP: &str = <RetailMarkupStep as module_sdk_ledger::closing::StepKind>::CODE;
 
-/// `retail.markup` (order 42): the markup of the goods sold.
+/// `retail.markup` (order 44): the markup of the goods sold.
 pub struct RetailMarkup;
 
 impl ClosingStep for RetailMarkup {
@@ -44,7 +44,7 @@ impl ClosingStep for RetailMarkup {
     }
 
     fn order(&self) -> u32 {
-        42
+        44
     }
 
     fn scope(&self) -> StepScope {
@@ -94,7 +94,7 @@ impl ClosingStep for RetailMarkup {
                         Diagnostic::from(Notice::new(RetailNotice::MarkupUnassigned, format!(
                                 "Магазин «{}»: торгова націнка {} на 285 не розподілена за товарами, а облікова політика веде націнку за кожним товаром",
                                 store.name,
-                                kernel::format_amount_ua(unassigned)
+                                module_sdk_ledger::kernel::format_amount_ua(unassigned)
                             ),
                         )
                         .cause("Спосіб розрахунку середньої націнки змінено на «за товарами», а залишок 285 лишився загальним")),
@@ -129,7 +129,7 @@ impl ClosingStep for RetailMarkup {
                             "Розрахунок торгової націнки: магазин «{}»{item_name}, K = {}, ТН реалізації = {}",
                             store.name,
                             calc.rate.map(|k| k.text()).unwrap_or_else(|| "—".into()),
-                            kernel::format_amount_ua(m)
+                            module_sdk_ledger::kernel::format_amount_ua(m)
                         ),
                     )
                     .link(Link::Report { code: MARKUP_CALC.into(), params })),
@@ -139,7 +139,7 @@ impl ClosingStep for RetailMarkup {
                         Diagnostic::from(Notice::new(RetailNotice::MarkupNegative, format!(
                                 "Магазин «{}»{item_name}: після списання націнки сальдо 285 стане дебетовим ({})",
                                 store.name,
-                                kernel::format_amount_ua(calc.markup - m)
+                                module_sdk_ledger::kernel::format_amount_ua(calc.markup - m)
                             ),
                         )
                         .cause("Торгова націнка на 285 менша за націнку реалізованих товарів: ціни продажу нижчі за собівартість або залишки 282/285 введено з помилкою")),
@@ -236,7 +236,7 @@ fn write_off(
     let shares = Amount::allocate(total, &weights).map_err(|e| Error::internal(e.to_string()))?;
     let content = format!(
         "Списання торгової націнки на реалізовані товари за {} (НП(С)БО 9 п. 22), «{}»",
-        print::format::period(period),
+        module_sdk_ledger::print::format::period(period),
         store.name
     );
     if !store.item_accounting && policy.markup_writeoff_style == WriteoffStyle::Split282 {

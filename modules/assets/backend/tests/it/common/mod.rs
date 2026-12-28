@@ -5,11 +5,11 @@
     reason = "shared by the files of this test binary; each uses a part of it"
 )]
 
-use engine::prelude::*;
-use engine::testing::{FnDocument, TestApp, amount, date};
 use mod_assets::AssetsModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp, amount, date};
 
-pub use engine::testing::amount as a;
+pub use module_sdk_ledger::testing::amount as a;
 
 /// Test-only system document standing for `month_closing` of the closing orchestrator.
 pub const CLOSING: &str = "test_month_closing";
@@ -18,13 +18,13 @@ pub fn app() -> TestApp {
     builder(false).build()
 }
 
-/// The application; `print` adds the print forms (`print::PrintModule`). The bank accounts that the
-/// organization's details are read from and the employee cards with the positions of the
-/// signatories are catalogs of the core.
-fn builder(print: bool) -> engine::testing::TestAppBuilder {
+/// The application; `print` adds the print forms (`module_sdk_ledger::print::PrintModule`). The
+/// bank accounts that the organization's details are read from and the employee cards with the
+/// positions of the signatories are catalogs of the core.
+fn builder(print: bool) -> module_sdk_ledger::testing::TestAppBuilder {
     let mut b = TestApp::builder().module(AssetsModule);
     if print {
-        b = b.platform(print::PrintModule);
+        b = b.platform(module_sdk_ledger::print::PrintModule);
     }
     b.configure(move |app| {
         app.document(FnDocument::new(
@@ -41,13 +41,13 @@ pub const ORG_IBAN: &str = "UA213223130000026007233566001";
 /// IBAN of the buyer in [`print_fx`] (МФО 305299 — АТ КБ «ПриватБанк»).
 pub const BUYER_IBAN: &str = "UA913052990000026006000000011";
 
-/// An application with print forms (`print::PrintModule`), an organization with a bank account and
-/// counterparties with full details.
+/// An application with print forms (`module_sdk_ledger::print::PrintModule`), an organization with
+/// a bank account and counterparties with full details.
 pub fn print_fx() -> Fx {
     print_fx_of(builder(true))
 }
 
-fn print_fx_of(b: engine::testing::TestAppBuilder) -> Fx {
+fn print_fx_of(b: module_sdk_ledger::testing::TestAppBuilder) -> Fx {
     let mut t = b.build();
     let org = t.catalog(
         "organization",
@@ -70,7 +70,11 @@ fn print_fx_of(b: engine::testing::TestAppBuilder) -> Fx {
                "kind": "CURRENT"}),
     );
     let supplier = t.counterparty("ТОВ «Постачальник техніки»");
-    let purchase = t.contract(org, engine::typed::Ref::new(supplier), "PURCHASE");
+    let purchase = t.contract(
+        org,
+        module_sdk_ledger::typed::Ref::new(supplier),
+        "PURCHASE",
+    );
     let buyer = t.catalog(
         "counterparty",
         "ТОВ «Авто-Лайн»",
@@ -115,9 +119,13 @@ pub fn fx() -> Fx {
         "ТОВ «Постачальник техніки»",
         json!({"kind": "LEGAL", "edrpou": "42222222", "ipn": "422222226591", "vatPayer": true}),
     );
-    let purchase = t.contract(org, engine::typed::Ref::new(supplier), "PURCHASE");
+    let purchase = t.contract(
+        org,
+        module_sdk_ledger::typed::Ref::new(supplier),
+        "PURCHASE",
+    );
     let buyer = t.counterparty("ТОВ «Покупець»");
-    let sale = t.contract(org, engine::typed::Ref::new(buyer), "SALE");
+    let sale = t.contract(org, module_sdk_ledger::typed::Ref::new(buyer), "SALE");
     Fx {
         t,
         org,
@@ -246,9 +254,14 @@ impl Fx {
                 .find(|s| s.code() == "assets.depreciation")
                 .cloned()
                 .expect("assets.depreciation step");
-            let out = engine::testing::run_closing_step(ctx, step.as_ref(), &org, period)?;
-            engine::testing::raw(ctx).replace_movements(
-                &engine::testing::recorder(engine::typed::AnyDocRef(doc.id), org, doc.moment()),
+            let out =
+                module_sdk_ledger::testing::run_closing_step(ctx, step.as_ref(), &org, period)?;
+            module_sdk_ledger::testing::raw(ctx).replace_movements(
+                &module_sdk_ledger::testing::recorder(
+                    module_sdk_ledger::typed::AnyDocRef(doc.id),
+                    org,
+                    doc.moment(),
+                ),
                 step.code(),
                 out.movements.clone(),
             )?;
@@ -266,8 +279,12 @@ impl Fx {
             let Some(doc) = closing_doc(ctx, &org, period)? else {
                 return Ok(());
             };
-            engine::testing::raw(ctx).replace_movements(
-                &engine::testing::recorder(engine::typed::AnyDocRef(doc.id), org, doc.moment()),
+            module_sdk_ledger::testing::raw(ctx).replace_movements(
+                &module_sdk_ledger::testing::recorder(
+                    module_sdk_ledger::typed::AnyDocRef(doc.id),
+                    org,
+                    doc.moment(),
+                ),
                 "assets.depreciation",
                 MovementSet::new(),
             )

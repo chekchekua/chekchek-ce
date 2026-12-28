@@ -24,7 +24,7 @@ pub mod hr_turnover;
 pub mod hr_vacation_schedule_progress;
 pub mod hr_work_time_usage;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the reports of the area (each folder with a print form registers it too).
 pub fn register(m: &mut ModuleBuilder<'_>) {

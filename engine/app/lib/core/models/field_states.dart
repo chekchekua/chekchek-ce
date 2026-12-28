@@ -179,11 +179,11 @@ class FieldView {
 ///
 /// The states describe the values the server saw. Once the user edits the form,
 /// they are [stale] until the next answer: the attributes decided by a field
-/// condition (`visibleWhen`, `requiredWhen`) then follow the condition, so the
-/// form reacts immediately; everything else (a closed period, a module's state,
-/// `readOnlyWhen` on the saved version, options, hints) stays as the server
-/// last said. [viewOf] and [viewOfCell] apply this rule; forms and builders
-/// read them.
+/// condition (`visibleWhen`, `requiredWhen`, and `EnumValue.when` for the options
+/// that have one) then follow the condition, so the form reacts immediately;
+/// everything else (a closed period, a module's state, `readOnlyWhen` on the
+/// saved version, the other options, hints) stays as the server last said.
+/// [viewOf] and [viewOfCell] apply this rule; forms and builders read them.
 class FieldStates {
   const FieldStates(
     Map<String, FieldState> byPath, {
@@ -272,13 +272,19 @@ class FieldStates {
   ];
 
   /// [t] with the label and the hint of each column the server worded for
-  /// the organization of the instance; itself when none.
+  /// the organization of the instance, without the columns that do not apply to
+  /// it (`<table>/*/<field>`, `visible: false`); itself when none.
   TableMeta wordedTable(TableMeta t) {
     if (_byPath.isEmpty) return t;
     final fields = [
-      for (final f in t.fields) worded(f, stateOfColumn(t.name, f.name)),
+      for (final f in t.fields)
+        if (stateOfColumn(t.name, f.name) case final s when !s.isHidden)
+          worded(f, s),
     ];
-    if (fields.indexed.every((e) => identical(e.$2, t.fields[e.$1]))) return t;
+    if (fields.length == t.fields.length &&
+        fields.indexed.every((e) => identical(e.$2, t.fields[e.$1]))) {
+      return t;
+    }
     return TableMeta(
       name: t.name,
       label: t.label,
@@ -358,6 +364,35 @@ class FieldStates {
     );
   }
 
+  /// These states with the lists of values narrowed to those of [opened], the
+  /// states a card created from a field of another form opened with: the field
+  /// takes only some values (the kinds of a contract with a buyer), and the
+  /// `choice.links.calculate` answer does not know the field.
+  FieldStates offeredWithin(FieldStates opened) {
+    final out = {..._byPath};
+    for (final MapEntry(key: path, value: s) in _byPath.entries) {
+      final allowed = opened[path].options;
+      if (allowed == null) continue;
+      final offered = s.options;
+      out[path] = FieldState(
+        visible: s.visible,
+        required: s.required,
+        readOnly: s.readOnly,
+        hint: s.hint,
+        options: [
+          for (final v in allowed)
+            if (offered == null || offered.contains(v)) v,
+        ],
+        disabledOptions: s.disabledOptions,
+        explained: s.explained,
+        cause: s.cause,
+        label: s.label,
+        help: s.help,
+      );
+    }
+    return FieldStates(out, known: known, stale: stale);
+  }
+
   /// These states marked [stale], after the user has edited the form.
   FieldStates get outdated =>
       stale ? this : FieldStates(_byPath, known: known, stale: true);
@@ -391,6 +426,7 @@ class FieldStates {
     stateOf(f.name),
     clientVisible: f.isVisibleIn(values),
     clientRequired: () => f.isRequiredIn(values),
+    clientHolds: (c) => c.holdsIn(values),
   );
 
   /// What the form does with the field [f] in row [row] of [table]: [rowValues]
@@ -414,6 +450,7 @@ class FieldStates {
           !f.hidden && (w == null || _holds(w, values, rowValues, inRow)),
       clientRequired: () =>
           f.required || _holds(f.requiredWhen, values, rowValues, inRow),
+      clientHolds: (c) => _holds(c, values, rowValues, inRow),
     );
   }
 
@@ -454,11 +491,35 @@ class FieldStates {
       c != null &&
       c.holds((name) => inRow(name) ? rowValues[name] : values[name]);
 
+  /// The offered values of [f]: those the server listed, except that a value
+  /// with a condition ([EnumValue.when]) follows it while the server's answer is
+  /// missing or outdated.
+  List<String>? _optionsOf(
+    FieldMeta f,
+    FieldState s,
+    bool Function(Condition c) holds,
+  ) {
+    final listed = s.options;
+    if (!_conditionsDecide || f.enumValues.every((v) => v.when == null)) {
+      return listed;
+    }
+    final offered = [
+      for (final v in f.enumValues)
+        if (switch (v.when) {
+          null => listed?.contains(v.value) ?? true,
+          final c => holds(c),
+        })
+          v.value,
+    ];
+    return offered.length == f.enumValues.length ? null : offered;
+  }
+
   FieldView _view(
     FieldMeta f,
     FieldState s, {
     required bool clientVisible,
     required bool Function() clientRequired,
+    required bool Function(Condition c) clientHolds,
   }) {
     final visible =
         !f.hidden &&
@@ -476,7 +537,7 @@ class FieldStates {
           : w.copyWith(required: required, readOnly: readOnly),
       visible: visible,
       hint: s.hint,
-      options: s.options,
+      options: _optionsOf(f, s, clientHolds),
       disabledOptions: s.disabledOptions,
     );
   }

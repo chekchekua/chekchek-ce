@@ -3,14 +3,14 @@
 //! state on a date. Writes nothing.
 
 use crate::documents::finance_schedule::{ScheduleDoc, ScheduleMode};
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 
 use crate::queries::schedule::{ScheduleOut, build_schedule};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ScheduleBuildInput {
         contract: ["uuid"],
@@ -38,15 +38,19 @@ impl Query for ScheduleCalculate {
     ];
     /// No such contract (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = ScheduleBuildInput;
     type Output = ScheduleOut;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: ScheduleBuildInput, ctx: &engine::ReadCtx<'_>) -> Result<ScheduleOut> {
+    fn execute(
+        &self,
+        input: ScheduleBuildInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<ScheduleOut> {
         build_schedule(
             ctx,
             input.contract.as_deref(),

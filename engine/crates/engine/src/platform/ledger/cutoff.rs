@@ -55,7 +55,7 @@ use crate::ctx::{DirtyEntry, WriteCtx};
 use crate::error::Result;
 use crate::platform::document::CostingRequest;
 
-use super::calc::DimKey;
+use super::calc::{DimKey, KeptRows};
 
 /// The recorders whose propagation is cut off as long as their rows come out unchanged.
 #[derive(Debug, Clone, Default)]
@@ -69,6 +69,9 @@ struct Before {
     digests: BTreeMap<String, String>,
     /// The costing requests (organization, moment, request), in their order.
     requests: Vec<(Id, Moment, CostingRequest)>,
+    /// What the calculators keep of its rows, by calculator
+    /// ([`super::calc::Calculator::before_repost`]).
+    kept: BTreeMap<String, KeptRows>,
     /// The keys replayed bounded by the recorder: what becomes dirty again when its rows differ.
     bounded: Vec<Bounded>,
 }
@@ -86,6 +89,11 @@ impl Cutoffs {
     /// Whether the propagation of `recorder` is cut off (its keys may be replayed bounded).
     pub(crate) fn holds(&self, recorder: &Id) -> bool {
         self.0.contains_key(recorder)
+    }
+
+    /// What `calculator` keeps of the rows of the recorders posted again.
+    pub(crate) fn kept(&self, calculator: &str) -> impl Iterator<Item = &KeptRows> {
+        self.0.values().filter_map(move |b| b.kept.get(calculator))
     }
 
     /// Notes that `calculator` replayed `key` of `org` bounded by the recorder of `entry`.
@@ -118,8 +126,18 @@ impl WriteCtx<'_> {
     }
 
     fn rows_before(&self, recorder: &Id) -> Result<Before> {
+        let digests = self.movement_digests(recorder)?;
+        let mut kept = BTreeMap::new();
+        for calc in self.app().calculators() {
+            if digests.contains_key(calc.code())
+                && let Some(rows) = calc.before_repost(&self.read(), recorder)?
+            {
+                kept.insert(calc.code().to_string(), rows);
+            }
+        }
         Ok(Before {
-            digests: self.movement_digests(recorder)?,
+            digests,
+            kept,
             requests: self.costing_requests_of(recorder)?,
             bounded: Vec::new(),
         })

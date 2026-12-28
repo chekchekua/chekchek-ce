@@ -7,16 +7,17 @@
 //!
 //! An account of the Treasury is a setting in the card of a tax, not a norm: the product seeds only
 //! the accounts of м. Київ for the city as a whole (the military levy, the VAT, the ЄСВ of an
-//! employer; `engine::accounting::cash::treasury`), so a real database asks the accountant for the
+//! employer; `module_sdk_ledger::cash::treasury`), so a real database asks the accountant for the
 //! payee of the PDFO, the profit tax, the single tax and the ЄСВ за себе. The demo enterprise
 //! enters them as its accountant would (`catalog.save` of the card) before its first payment. The
 //! district is the one of the КАТОТТГ in the organization card, which its address also names.
 
-use engine::core_catalogs::TaxData;
-use engine::demo::{Demo, DemoPart};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
+use module_sdk_ledger::core_catalogs::{IncomeTaxBudget, TaxData};
+use module_sdk_ledger::demo::{Demo, DemoPart};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, TypedRow};
 use serde::Serialize;
 
 /// The params of `catalog.get`.
@@ -60,26 +61,27 @@ pub struct KyivPayeeRow {
 }
 
 /// The set of the districts' payees (a table in the database), used by the demo templates only.
-pub const KYIV_PAYEES_SET: engine::platform::reference::ReferenceSetDef =
-    engine::platform::reference::ReferenceSetDef {
+pub const KYIV_PAYEES_SET: module_sdk_ledger::reference::ReferenceSetDef =
+    module_sdk_ledger::reference::ReferenceSetDef {
         code: "cash.kyiv_payees",
         label: "Отримувачі податків районів м. Києва (демо)",
         schema: 1,
-        target: engine::platform::reference::SetTarget::Table,
-        rows: engine::platform::reference::RowType::of::<KyivPayeeRow>(),
+        target: module_sdk_ledger::reference::SetTarget::Table,
+        rows: module_sdk_ledger::reference::RowType::of::<KyivPayeeRow>(),
         check: Some(check_payees),
+        for_demo: true,
     };
 
 /// The rows of the set in a database.
-const KYIV_PAYEES: engine::platform::reference::RefSet<KyivPayeeRow> =
-    engine::platform::reference::RefSet::new("cash.kyiv_payees");
+const KYIV_PAYEES: module_sdk_ledger::reference::RefSet<KyivPayeeRow> =
+    module_sdk_ledger::reference::RefSet::new("cash.kyiv_payees");
 
 /// The key is `<district>/<tax>` of the row, the IBAN a valid one, the ЄДРПОУ a right code.
-fn check_payees(rows: &[engine::platform::reference::SetRow]) -> Vec<String> {
+fn check_payees(rows: &[module_sdk_ledger::reference::SetRow]) -> Vec<String> {
     rows.iter()
         .filter(|r| {
             r.key != format!("{}/{}", r.text("district"), r.text("tax"))
-                || !engine::core_catalogs::iban_is_valid(r.text("iban"))
+                || !module_sdk_ledger::core_catalogs::iban_is_valid(r.text("iban"))
                 || kernel::requisites::check_edrpou(r.text("payeeCode")).is_err()
         })
         .map(|r| {
@@ -104,7 +106,7 @@ const TEMPLATES: &[(&str, &str, &[&str])] = &[
     ("demo_trade", "Голосіївський", LEGAL),
     ("demo_trade_retail", "Голосіївський", LEGAL),
     ("demo_production", "Печерський", LEGAL),
-    ("demo_it_diia", "Печерський", LEGAL),
+    ("demo_it_diia", "Печерський", RESIDENT),
     (
         "demo_fop3",
         "Голосіївський",
@@ -114,7 +116,11 @@ const TEMPLATES: &[(&str, &str, &[&str])] = &[
 
 /// The taxes of a legal entity on the general system that the product leaves without a payee (for
 /// the ЄСВ of an employer the product provides the city account of ГУ ДПС у м. Києві).
-const LEGAL: &[&str] = &["pdfo", "profit_tax"];
+const LEGAL: &[&str] = &["pdfo", "pdfo_other", "profit_tax"];
+
+/// The taxes of a Дія Сіті resident, which pays the ПДФО of its specialists to an account of its
+/// own.
+const RESIDENT: &[&str] = &["pdfo", "pdfo_other", "pdfo_diia", "profit_tax"];
 
 /// A payee of a tax.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +132,11 @@ struct Payee {
 
 /// The account of `tax` for `district` in the database's set: the district's own, otherwise the
 /// city's; `None` if there is none (or the set is not loaded).
-fn payee_of(reads: &dyn engine::BoundedReads, district: &str, tax: &str) -> Result<Option<Payee>> {
+fn payee_of(
+    reads: &dyn module_sdk_ledger::BoundedReads,
+    district: &str,
+    tax: &str,
+) -> Result<Option<Payee>> {
     for d in [district, CITY] {
         if let Some(r) = KYIV_PAYEES
             .of_key(reads, &format!("{d}/{tax}"))?
@@ -152,6 +162,19 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             "Реквізити отримувачів податків",
             fill,
         ));
+    }
+}
+
+/// The tax to pay the ПДФО of `budget` by: its own card, or «ПДФО» when that card has no payee (a
+/// demo made without the set, or with an older one).
+pub(super) fn income_tax(demo: &Demo<'_, '_>, budget: IncomeTaxBudget) -> Result<Id> {
+    let own = demo
+        .ctx
+        .require_catalog_by_code(Tax::CODE, budget.tax().code())?;
+    let payee: Option<String> = own.data.read(TaxData::F.payee_iban)?;
+    match payee {
+        Some(iban) if !iban.trim().is_empty() => Ok(own.id),
+        _ => demo.by_code(Tax::CODE, Tax::PDFO.code()),
     }
 }
 
@@ -203,7 +226,7 @@ mod tests {
     #[test]
     fn a_row_is_checked() {
         let row = |key: &str, iban: &str| {
-            engine::platform::reference::SetRow::of(
+            module_sdk_ledger::reference::SetRow::of(
                 key,
                 "ГУК у м.Києві/Печерс.р-н/11010100",
                 &KyivPayeeRow {

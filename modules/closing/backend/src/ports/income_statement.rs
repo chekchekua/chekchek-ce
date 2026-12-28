@@ -4,9 +4,9 @@
 //! the previous year (п. 137.5 ПКУ).
 
 use chrono::NaiveDate;
-use engine::ports::{IncomeStatementTotals, IncomeTotals};
-use engine::prelude::*;
-use engine::report::Drill;
+use module_sdk_ledger::ports::{IncomeStatementTotals, IncomeTotals};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::Drill;
 
 /// The provider of the service (a point of one); the manifest of the module
 /// `requires` it, so `build` refuses an application without one (D09).
@@ -44,7 +44,7 @@ pub(crate) mod stub {
     impl IncomeStatementTotals for Zero {
         fn totals(
             &self,
-            _: &dyn engine::posting::PostingReads,
+            _: &dyn module_sdk_ledger::posting::PostingReads,
             _: &Id,
             _: NaiveDate,
             _: NaiveDate,
@@ -59,18 +59,23 @@ pub(crate) mod stub {
         fn report(&self, org: &Id, from: NaiveDate, to: NaiveDate) -> Drill {
             Drill::report(
                 "test_income",
-                engine::report::std_params(org, from, to, Value::Object(Default::default())),
+                module_sdk_ledger::report::std_params(
+                    org,
+                    from,
+                    to,
+                    Value::Object(Default::default()),
+                ),
             )
         }
     }
 
     impl Module for Statements {
-        fn manifest(&self) -> engine::Manifest {
-            engine::Manifest::new("test_statements", "test_statements")
+        fn manifest(&self) -> module_sdk_ledger::Manifest {
+            module_sdk_ledger::Manifest::new("test_statements", "test_statements")
                 .applies_to_all("тестова реєстрація")
                 .version("0.1.0")
         }
-        fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
+        fn register(&self, m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
             m.contribute::<dyn IncomeStatementTotals>(Zero);
         }
     }

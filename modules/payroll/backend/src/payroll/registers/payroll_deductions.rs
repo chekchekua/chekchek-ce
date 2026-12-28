@@ -1,10 +1,9 @@
 //! Register `payroll.deductions` (turnovers): deductions from wages by employee, order and kind,
 //! that is, what the monthly payroll withheld under each deduction order.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::calc::ACCRUAL_DOC;
-use crate::payroll::calc::deductions::{account_of, group_of};
 use crate::payroll::documents::deduction_order::{DeductionOrder, DeductionOrderHeader};
 use crate::payroll::documents::payroll_accrual::model::DeductionLineRow;
 use crate::payroll::domain::rules::{
@@ -13,9 +12,10 @@ use crate::payroll::domain::rules::{
 use crate::payroll::registers::ledger_rules::{
     base_meta, employee_of, mismatch, signed_value, under_any,
 };
-use engine::kinds;
-use engine::typed::{Ref, RegisterRecord, TypedRow};
-use engine::{
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::typed::{Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
@@ -85,7 +85,7 @@ impl Invariant for DeductionsMatchLedger {
         base_meta(RuleMeta::of(self))
             .also(Basis::verified("КЗпП", "ст. 127, 128", 2026, 10, 23))
             .registers(&[DEDUCTIONS_REGISTER])
-            .accounts(&[engine::acc::WAGES.code()])
+            .accounts(&[module_sdk_ledger::acc::WAGES.code()])
             .legal_paths(&[ACCRUAL_DOC])
             .violation_test(
                 "modules/payroll/backend/tests/it/payroll/settlements.rs::a_deduction_without_its_entry_is_rolled_back",
@@ -114,11 +114,11 @@ impl Invariant for DeductionsMatchLedger {
                     Some(v) => *v,
                     None => {
                         let what = "вимір «Документ-підстава утримання» регістра";
-                        let v = match engine::stored_id(Some(order), what)? {
+                        let v = match module_sdk_ledger::stored_id(Some(order), what)? {
                             Some(id) => match ctx.read.document_opt(&id)? {
                                 Some(d) => {
-                                    account_of(d.header.read(DeductionOrderHeader::F.kind)?)
-                                        == engine::acc::WAGES.code()
+                                    let kind = d.header.read_req(DeductionOrderHeader::F.kind)?;
+                                    kind.account().code() == module_sdk_ledger::acc::WAGES.code()
                                 }
                                 None => false,
                             },
@@ -145,14 +145,14 @@ impl Invariant for DeductionsMatchLedger {
         }
         let mut withholding: Vec<String> = Vec::new();
         for code in WITHHOLDING {
-            if let Some(s) = engine::core_catalogs::tax_settlement(&ctx.read, code)? {
+            if let Some(s) = module_sdk_ledger::core_catalogs::tax_settlement(&ctx.read, code)? {
                 withholding.push(s.account().to_string());
             }
         }
         let withholding: Vec<&str> = withholding.iter().map(String::as_str).collect();
         for e in &doc.entries {
             let (dr, cr) = (&e.entry.dr, &e.entry.cr);
-            if !ctx.chart.is_under(dr, engine::acc::WAGES.code())
+            if !ctx.chart.is_under(dr, module_sdk_ledger::acc::WAGES.code())
                 || under_any(&ctx.chart, cr, &withholding)
             {
                 continue;
@@ -292,113 +292,18 @@ impl Invariant for DeductionLimits {
                 own
             }
             .max_of(Amount::ZERO);
-            let (mut limited, mut others, mut orders, mut alimony) =
-                (Amount::ZERO, Amount::ZERO, Amount::ZERO, false);
-            let (mut writs, mut damages) = (Amount::ZERO, Amount::ZERO);
-            for r in d.rows(crate::payroll::calc::T_DEDUCTIONS) {
-                if r.get_id("employee")? != Some(employee) {
-                    continue;
-                }
-                let withheld = r.get_amount("withheld")?;
-                match group_of(r.read(DeductionLineRow::F.kind)?) {
-                    DeductionGroup::Voluntary => {}
-                    DeductionGroup::Alimony | DeductionGroup::AlimonyDebt => {
-                        alimony = true;
-                        limited += withheld;
-                    }
-                    g @ (DeductionGroup::Article127
-                    | DeductionGroup::Writ
-                    | DeductionGroup::Damage) => {
-                        limited += withheld;
-                        others += withheld;
-                        // Under `EachWrit`, the largest writ is checked against its own limit;
-                        // under the shared variants, all writs of the kind together.
-                        let add = |sum: &mut Amount| match WRITS_LIMIT {
-                            WritsLimit::EachWrit => *sum = (*sum).max_of(withheld),
-                            WritsLimit::SharedInProportion | WritsLimit::SharedInOrder => {
-                                *sum += withheld;
-                            }
-                        };
-                        match g {
-                            DeductionGroup::Article127 => orders += withheld,
-                            DeductionGroup::Writ => add(&mut writs),
-                            DeductionGroup::Damage => add(&mut damages),
-                            // the arms above
-                            DeductionGroup::Voluntary
-                            | DeductionGroup::Alimony
-                            | DeductionGroup::AlimonyDebt => {}
-                        }
-                    }
-                }
-            }
-            let ceiling_rate = if alimony {
-                limits.alimony.value()
-            } else {
-                limits.writs_total.value()
-            };
+            let sums = withheld_of(&d, employee)?;
             let name = ctx.name(&employee.to_string());
-            let (writs_what, damages_what) = match WRITS_LIMIT {
-                WritsLimit::EachWrit => (
-                    "утримання за іншим виконавчим документом",
-                    "утримання за документом про відшкодування шкоди здоров'ю",
-                ),
-                WritsLimit::SharedInProportion | WritsLimit::SharedInOrder => (
-                    "утримання за іншими виконавчими документами разом",
-                    "утримання за документами про відшкодування шкоди здоров'ю разом",
-                ),
-            };
-            // The orders take only what the writs and the damages left of the 20 %.
-            let before_orders = others - orders;
-            for (what, withheld, rate, before, norm) in [
-                (
-                    "усі утримання",
-                    limited,
-                    ceiling_rate,
-                    Amount::ZERO,
-                    if alimony {
-                        "ст. 128 ч. 3 КЗпП, ст. 70 ч. 3 Закону № 1404-VIII"
-                    } else {
-                        "ст. 128 ч. 1–2 КЗпП, ст. 70 ч. 3 Закону № 1404-VIII"
-                    },
-                ),
-                (
-                    "утримання за виконавчими документами й розпорядженнями",
-                    others,
-                    limits.writs_total.value(),
-                    Amount::ZERO,
-                    "ст. 128 ч. 1–2 КЗпП, ст. 70 ч. 2–3 Закону № 1404-VIII",
-                ),
-                (
-                    "утримання за розпорядженнями роботодавця",
-                    orders,
-                    limits.general.value(),
-                    before_orders,
-                    "ст. 128 ч. 1 КЗпП",
-                ),
-                (
-                    writs_what,
-                    writs,
-                    limits.general.value(),
-                    Amount::ZERO,
-                    "ст. 128 ч. 1 КЗпП, ст. 70 ч. 2 Закону № 1404-VIII",
-                ),
-                (
-                    damages_what,
-                    damages,
-                    limits.damage.value(),
-                    Amount::ZERO,
-                    "ст. 70 ч. 2 Закону № 1404-VIII",
-                ),
-            ] {
-                let cap = (net.mul_dec(rate) - before).max_of(Amount::ZERO);
+            for (what, withheld, rate, before, norm) in sums.against(&limits) {
+                let cap = (net.mul_dec(rate.value()) - before).max_of(Amount::ZERO);
                 if withheld <= cap {
                     continue;
                 }
-                let percent = (rate * Decimal::ONE_HUNDRED).normalize();
+                let percent = (rate.value() * Decimal::ONE_HUNDRED).normalize();
                 let left = if before.is_positive() {
                     format!(
                         "залишок після {} грн за виконавчими документами — ",
-                        kernel::format_amount_ua(before)
+                        module_sdk_ledger::kernel::format_amount_ua(before)
                     )
                 } else {
                     String::new()
@@ -407,9 +312,9 @@ impl Invariant for DeductionLimits {
                     Finding::new(format!(
                         "{name}: {what} за {} — {} грн понад межу {percent} % суми до виплати {} грн ({left}{}, {norm})",
                         p.label_ua(),
-                        kernel::format_amount_ua(withheld),
-                        kernel::format_amount_ua(net),
-                        kernel::format_amount_ua(cap),
+                        module_sdk_ledger::kernel::format_amount_ua(withheld),
+                        module_sdk_ledger::kernel::format_amount_ua(net),
+                        module_sdk_ledger::kernel::format_amount_ua(cap),
                     ))
                     .document(doc.id)
                     .key(json!({"employee": employee, "limit": what}))
@@ -427,5 +332,133 @@ impl Invariant for DeductionLimits {
             }
         }
         Ok(())
+    }
+}
+
+/// What the payment withheld from a person, by the limits the sums are checked against.
+fn withheld_of(d: &Document, employee: Id) -> Result<Withheld> {
+    let (mut limited, mut others, mut orders, mut alimony) =
+        (Amount::ZERO, Amount::ZERO, Amount::ZERO, false);
+    let (mut writs, mut damages) = (Amount::ZERO, Amount::ZERO);
+    for r in d.rows(crate::payroll::calc::T_DEDUCTIONS) {
+        if r.get_id("employee")? != Some(employee) {
+            continue;
+        }
+        let withheld = r.get_amount("withheld")?;
+        match r.read_req(DeductionLineRow::F.kind)?.group() {
+            DeductionGroup::Voluntary => {}
+            DeductionGroup::Alimony | DeductionGroup::AlimonyDebt => {
+                alimony = true;
+                limited += withheld;
+            }
+            g @ (DeductionGroup::Article127 | DeductionGroup::Writ | DeductionGroup::Damage) => {
+                limited += withheld;
+                others += withheld;
+                // Under `EachWrit`, the largest writ is checked against its own limit;
+                // under the shared variants, all writs of the kind together.
+                let add = |sum: &mut Amount| match WRITS_LIMIT {
+                    WritsLimit::EachWrit => *sum = (*sum).max_of(withheld),
+                    WritsLimit::SharedInProportion | WritsLimit::SharedInOrder => {
+                        *sum += withheld;
+                    }
+                };
+                match g {
+                    DeductionGroup::Article127 => orders += withheld,
+                    DeductionGroup::Writ => add(&mut writs),
+                    DeductionGroup::Damage => add(&mut damages),
+                    // the arms above
+                    DeductionGroup::Voluntary
+                    | DeductionGroup::Alimony
+                    | DeductionGroup::AlimonyDebt => {}
+                }
+            }
+        }
+    }
+    Ok(Withheld {
+        limited,
+        others,
+        orders,
+        writs,
+        damages,
+        alimony,
+    })
+}
+
+/// The sums withheld from a person by one payment.
+struct Withheld {
+    /// Everything under the ceiling: the alimony, the writs, the orders.
+    limited: Amount,
+    /// The writs, the damages and the orders of the employer together.
+    others: Amount,
+    /// The orders of the employer (ст. 127 КЗпП).
+    orders: Amount,
+    writs: Amount,
+    damages: Amount,
+    alimony: bool,
+}
+
+/// A sum against its limit: what it is, the sum, the rate, what goes before it, the norm.
+type Limited = (&'static str, Amount, Share, Amount, &'static str);
+
+impl Withheld {
+    fn against(&self, limits: &crate::payroll::domain::rules::DeductionLimits) -> [Limited; 5] {
+        let ceiling_rate = if self.alimony {
+            limits.alimony
+        } else {
+            limits.writs_total
+        };
+        let (writs_what, damages_what) = match WRITS_LIMIT {
+            WritsLimit::EachWrit => (
+                "утримання за іншим виконавчим документом",
+                "утримання за документом про відшкодування шкоди здоров'ю",
+            ),
+            WritsLimit::SharedInProportion | WritsLimit::SharedInOrder => (
+                "утримання за іншими виконавчими документами разом",
+                "утримання за документами про відшкодування шкоди здоров'ю разом",
+            ),
+        };
+        // The orders take only what the writs and the damages left of the 20 %.
+        let before_orders = self.others - self.orders;
+        [
+            (
+                "усі утримання",
+                self.limited,
+                ceiling_rate,
+                Amount::ZERO,
+                if self.alimony {
+                    "ст. 128 ч. 3 КЗпП, ст. 70 ч. 3 Закону № 1404-VIII"
+                } else {
+                    "ст. 128 ч. 1–2 КЗпП, ст. 70 ч. 3 Закону № 1404-VIII"
+                },
+            ),
+            (
+                "утримання за виконавчими документами й розпорядженнями",
+                self.others,
+                limits.writs_total,
+                Amount::ZERO,
+                "ст. 128 ч. 1–2 КЗпП, ст. 70 ч. 2–3 Закону № 1404-VIII",
+            ),
+            (
+                "утримання за розпорядженнями роботодавця",
+                self.orders,
+                limits.general,
+                before_orders,
+                "ст. 128 ч. 1 КЗпП",
+            ),
+            (
+                writs_what,
+                self.writs,
+                limits.general,
+                Amount::ZERO,
+                "ст. 128 ч. 1 КЗпП, ст. 70 ч. 2 Закону № 1404-VIII",
+            ),
+            (
+                damages_what,
+                self.damages,
+                limits.damage,
+                Amount::ZERO,
+                "ст. 70 ч. 2 Закону № 1404-VIII",
+            ),
+        ]
     }
 }

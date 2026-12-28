@@ -21,16 +21,18 @@
 //!
 //! A tile shows no person's name or amount, only the number, the nearest date and the report.
 
-use engine::Severity;
-use engine::access::Perm;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use engine::typed::{FieldSet, Ref, TypedRow};
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::typed::{FieldSet, Ref, TypedRow};
 
 use super::signals::{capitalized, report};
 use crate::domain::text::fmt_date;
 use crate::hr::documents::reservation::RESERVATION;
+use crate::hr::model::catalogs::critical_decision::CRITICAL_DECISION;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::Timeline;
 use crate::hr::queries::military::reservation_on;
@@ -52,7 +54,8 @@ const RESERVATION_CHECK: &str = "hr.reservation_check";
 const CONTRACT_SUBJECTS: &[Perm] = &[Perm::report(CONTRACT_CONTROL)];
 const RESERVATION_SUBJECTS: &[Perm] = &[Perm::report(RESERVATION_CHECK)];
 
-fn count_of(n: usize) -> u32 {
+/// A number of lines as a tile shows it.
+pub(super) fn count_of(n: usize) -> u32 {
     // saturate: a line count is shown as is; it cannot exceed u32::MAX
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -138,6 +141,7 @@ impl SignalSource for ContractTerms {
         if let Some(d) = nearest {
             v = v.date(d);
         }
+
         Ok(v)
     }
 }
@@ -148,6 +152,71 @@ struct ReservationCriteria;
 /// The name of the total rows of «Контроль критеріїв бронювання».
 const AVERAGE_ROW: &str = "Середня зарплата підприємства";
 const QUOTA_ROW: &str = "Квота заброньованих";
+
+/// The granted deferrals of the staff and of the gig specialists that end within
+/// `hr.expiring_soon_days` from today.
+fn expiring_deferrals(ctx: &ReadCtx<'_>, org: &Id, today: Date) -> Result<Vec<(String, Date)>> {
+    let soon = dates::add_days(today, EXPIRING_SOON_DAYS.get(ctx)?.get());
+    let mut out = Vec::new();
+    for emp in Employee::list(ctx, org)? {
+        if !Timeline::load(ctx, org, &emp)?.is_employed_on(today) {
+            continue;
+        }
+        if let Some(state) = reservation_on(ctx, org, emp.reference(), today)?
+            && state.status == "GRANTED"
+            && let Some(to) = state.valid_to
+            && (today..=soon).contains(&to)
+        {
+            out.push((emp.name.clone(), to));
+        }
+    }
+    Ok(out)
+}
+
+/// The `low` rows of «Контроль критеріїв бронювання» of a month.
+#[derive(Default)]
+struct LowRows {
+    persons: Vec<String>,
+    average: bool,
+    quota: bool,
+}
+
+/// Whether the organization has a decision that recognizes it as critical.
+fn has_decision(ctx: &ReadCtx<'_>, org: &Id) -> Result<bool> {
+    let decisions = ctx.catalog_items(CRITICAL_DECISION, Some(org))?;
+    Ok(decisions.iter().any(|d| !d.is_group && !d.deletion_mark))
+}
+
+impl LowRows {
+    fn of(ctx: &ReadCtx<'_>, org: Id, period: Period) -> Result<Self> {
+        let mut params = Row::new();
+        ReservationCheckParams {
+            org: OrgParams { org: Ref::new(org) },
+            period,
+            as_of: None,
+        }
+        .write(&mut params);
+        let report = ReservationCheck.run(ctx, &Value::Object(params))?;
+        let mut out = LowRows::default();
+        let mut critical = has_decision(ctx, &org)?;
+        for row in &report.rows {
+            let name = row.cells.read_req(ReservationCheckRow::F.name)?;
+            critical |= name != AVERAGE_ROW && name != QUOTA_ROW;
+            if row.cells.get(STATE.as_ref()).and_then(Value::as_str) != Some("low") {
+                continue;
+            }
+            match name.as_str() {
+                AVERAGE_ROW => out.average = true,
+                QUOTA_ROW => out.quota = true,
+                name => out.persons.push(name.to_string()),
+            }
+        }
+        // The criterion of the average salary is of an enterprise recognized as critical (Критерії,
+        // п. 2): without a decision and a reservation there is nothing to meet.
+        out.average &= critical;
+        Ok(out)
+    }
+}
 
 impl SignalSource for ReservationCriteria {
     fn meta(&self) -> SignalMeta {
@@ -164,8 +233,8 @@ impl SignalSource for ReservationCriteria {
         )
         .place(Section::Hr, 50)
         .today()
-        // Builds the month's report «Контроль критеріїв бронювання» for every employee: 0,7–1,3 s
-        // on a large database, above the 50 ms of a light signal.
+        // Builds the month's report «Контроль критеріїв бронювання» for every employee,
+        // above the 50 ms of a light signal on a large database.
         .heavy()
     }
 
@@ -183,68 +252,33 @@ impl SignalSource for ReservationCriteria {
                 target(current),
             ));
         }
-        // The deferrals that end within the setting from today.
-        let soon = kernel::dates::add_days(today, EXPIRING_SOON_DAYS.get(&read)?.get());
-        let mut expiring: Vec<(String, Date)> = Vec::new();
-        for emp in Employee::list(&read, &scope.org)? {
-            if emp.employment.is_contractor()
-                || !Timeline::load(&read, &scope.org, &emp)?.is_employed_on(today)
-            {
-                continue;
-            }
-            if let Some(st) = reservation_on(&read, &scope.org, emp.reference(), today)?
-                && st.status == "GRANTED"
-                && let Some(to) = st.valid_to
-                && to >= today
-                && to <= soon
-            {
-                expiring.push((emp.name.clone(), to));
-            }
-        }
+        let expiring = expiring_deferrals(&read, &scope.org, today)?;
+
         // The last month with a posted payroll, this one or the previous: a month without it is not
         // «below the threshold».
         let accrued = accrued_months(&read, &scope.org, current.prev(), current)?;
         let month = [current, current.prev()]
             .into_iter()
             .find(|p| accrued.contains(p));
-        let (mut low, mut average_low, mut quota_low) = (Vec::new(), false, false);
-        if let Some(m) = month {
-            let mut params = Row::new();
-            ReservationCheckParams {
-                org: OrgParams {
-                    org: Ref::new(scope.org),
-                },
-                period: m,
-                as_of: None,
-            }
-            .write(&mut params);
-            let r = ReservationCheck.run(&read, &Value::Object(params))?;
-            let f = ReservationCheckRow::F;
-            for row in &r.rows {
-                if row.cells.get(STATE.as_ref()).and_then(Value::as_str) != Some("low") {
-                    continue;
-                }
-                match row.cells.read_req(f.name)?.as_str() {
-                    AVERAGE_ROW => average_low = true,
-                    QUOTA_ROW => quota_low = true,
-                    name => low.push(name.to_string()),
-                }
-            }
-        }
+        let low = match month {
+            Some(month) => LowRows::of(&read, scope.org, month)?,
+            None => LowRows::default(),
+        };
         let mut persons: Vec<&str> = low
+            .persons
             .iter()
             .map(String::as_str)
             .chain(expiring.iter().map(|(n, _)| n.as_str()))
             .collect();
-        persons.sort_by_cached_key(|n| (engine::catalog::uk_sort_key(n), *n));
+        persons.sort_by_cached_key(|n| (module_sdk_ledger::catalog::uk_sort_key(n), *n));
         persons.dedup();
-        let count = persons.len() + usize::from(average_low) + usize::from(quota_low);
+        let count = persons.len() + usize::from(low.average) + usize::from(low.quota);
         let mut parts = Vec::new();
-        if let (Some(m), false) = (month, low.is_empty()) {
+        if let (Some(m), false) = (month, low.persons.is_empty()) {
             parts.push(format!(
                 "зарплата нижча за поріг за {} — {}",
                 m.label_ua(),
-                low.len()
+                low.persons.len()
             ));
         }
         let nearest = expiring.iter().map(|(_, d)| *d).min();
@@ -255,10 +289,10 @@ impl SignalSource for ReservationCriteria {
                 fmt_date(d)
             ));
         }
-        if average_low {
+        if low.average {
             parts.push("середня зарплата підприємства нижча за поріг".to_string());
         }
-        if quota_low {
+        if low.quota {
             parts.push(
                 "квоту заброньованих перевищено: заява про анулювання — протягом десяти робочих днів"
                     .to_string(),
@@ -275,6 +309,7 @@ impl SignalSource for ReservationCriteria {
         if let Some(d) = nearest {
             v = v.date(d);
         }
+
         Ok(v)
     }
 }

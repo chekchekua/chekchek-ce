@@ -10,12 +10,13 @@ pub mod norms;
 pub mod policy;
 pub mod rates;
 pub mod reasons;
+pub mod retail_price_goods;
 pub(crate) mod schema;
 pub mod settings;
 pub mod sources;
 
-use engine::ModuleBuilder;
-use engine::policy_checks::PolicyChecks;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::policy_checks::PolicyChecks;
 
 /// Code of the module (the prefix of its methods and its section of the policy).
 pub const MODULE: &str = "vat";
@@ -44,8 +45,11 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             req.policy,
         )? {
             issues.notice(
-                engine::notice::Notice::new(crate::rules::VatNotice::ShareChangePostedDocuments, w)
-                    .at(format!("policy.vat.{}", policy::SHARE_OPTION)),
+                module_sdk_ledger::notice::Notice::new(
+                    crate::rules::VatNotice::ShareChangePostedDocuments,
+                    w,
+                )
+                .at(format!("policy.vat.{}", policy::SHARE_OPTION)),
             );
         }
         // Warns when an option that changes the figures of a return is dated into a filed month.
@@ -56,16 +60,14 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             req.policy,
         )? {
             issues.notice(
-                engine::notice::Notice::new(crate::rules::VatNotice::PolicyChangeInFiledMonths, w)
-                    .at("policy.vat"),
+                module_sdk_ledger::notice::Notice::new(
+                    crate::rules::VatNotice::PolicyChangeInFiledMonths,
+                    w,
+                )
+                .at("policy.vat"),
             );
         }
         Ok(())
     }));
     crate::extensions::register(m);
 }
-
-/// Records the module's document types that have no print form of their own (`Manifest::unprinted`,
-/// D13 of `App::build`). These are gaps in the product, and the list may only shrink
-/// (`server/tests/it/d13_exceptions.txt`).
-pub(crate) const UNPRINTED: &str = "the document type has no print form of its own yet";

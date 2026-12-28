@@ -76,6 +76,14 @@ pub enum BalanceKind {
     TurnoverOnly,
 }
 
+/// How a type keeps its values, by the mode its declaration names.
+fn balance_kind(mode: crate::app::SubcontoMode) -> BalanceKind {
+    match mode {
+        crate::app::SubcontoMode::BalanceAndTurnover => BalanceKind::HasBalance,
+        crate::app::SubcontoMode::TurnoverOnly => BalanceKind::TurnoverOnly,
+    }
+}
+
 /// The state of a type.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeState {
@@ -404,10 +412,7 @@ fn declared_rows(app: &crate::app::App) -> Vec<(String, String, Row)> {
         let Some(catalog) = &k.ref_type else {
             continue;
         };
-        let balance = match k.mode {
-            crate::app::SubcontoMode::BalanceAndTurnover => BalanceKind::HasBalance,
-            crate::app::SubcontoMode::TurnoverOnly => BalanceKind::TurnoverOnly,
-        };
+        let balance = balance_kind(k.mode);
         rows.push((
             k.code.clone(),
             k.label.clone(),
@@ -470,11 +475,7 @@ fn declared_rows(app: &crate::app::App) -> Vec<(String, String, Row)> {
                 catalog,
                 may_be_cost_object: s.cost_object,
                 hierarchy: s.hierarchy,
-                balance_mode: if s.turnover_only {
-                    BalanceKind::TurnoverOnly
-                } else {
-                    BalanceKind::HasBalance
-                },
+                balance_mode: balance_kind(s.mode),
                 regulated: s.regulated,
                 state: TypeState::Active,
             }),
@@ -565,7 +566,31 @@ pub fn type_item(r: &dyn crate::posting::BoundedReads, code: &str) -> Result<Opt
     r.catalog_by_code(ANALYTIC_TYPE, code)
 }
 
+/// The catalog of the values of a type: the one its card names, or «Об'єкти аналітики».
+pub fn type_values(item: &CatalogItem) -> Result<String> {
+    let f = AnalyticTypeData::F;
+    match item.data.read(f.values)? {
+        Some(ValueSource::Catalog) => item.data.read_req(f.catalog),
+        Some(ValueSource::OwnList) | None => Ok(super::object::ANALYTIC_OBJECT.to_string()),
+    }
+}
+
 /// The organization never owns a type: a helper for the texts that name a type by its code.
 pub fn type_name(r: &dyn crate::posting::BoundedReads, code: &str) -> Result<String> {
     Ok(type_item(r, code)?.map_or_else(|| code.to_string(), |i| i.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A query of the core reads the mark by its key in the card
+    /// (`platform::analytics::dim_set::cost_object_in_set`).
+    #[test]
+    fn the_key_of_the_mark_of_a_cost_object_is_the_field_of_the_card() {
+        assert_eq!(
+            AnalyticTypeData::F.may_be_cost_object.name(),
+            crate::platform::analytics::regulated::MAY_BE_COST_OBJECT
+        );
+    }
 }

@@ -6,25 +6,27 @@
 //! of hryvnias with one decimal; counts and hours are whole numbers ([`super::thousands`],
 //! [`round_even`]).
 
-use crate::hr::WorkRate;
-use kernel::{Exact, Hours};
-use std::collections::{BTreeMap, BTreeSet};
+mod pv_quarterly;
+
+pub use pv_quarterly::pv_quarterly;
+
+use module_sdk_ledger::kernel::{Exact, Hours};
+use module_sdk_ledger::norms::keys;
+use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::OnDate;
-use kernel::{Form, FormLine, TaxPeriod, Year};
+use module_sdk_ledger::kernel::{Form, FormLine, TaxPeriod, Year};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
-use crate::hr::{DismissalBasis, EmploymentType};
-use crate::payroll::model::catalogs::accrual_kind::WageFund;
+use crate::hr::DismissalBasis;
 use crate::payroll::reports::stat::arrears::{Arrears, arrears};
 use crate::payroll::reports::stat::editions::{
-    self, BORG3, Borg3, Edition, PV_MONTHLY, PV_QUARTERLY, Pv1Monthly, Pv1Quarterly,
+    self, BORG3, Borg3, Edition, PV_MONTHLY, Pv1Monthly, Pv1Quarterly,
 };
 use crate::payroll::reports::stat::fund::{FundLine, MonthBy, lines};
-use crate::payroll::reports::stat::hours::{LOST, MonthHours, month_hours};
-use crate::payroll::reports::stat::staff::{Record, StatList, posted_of, round_even};
+use crate::payroll::reports::stat::hours::month_hours;
+use crate::payroll::reports::stat::staff::{Record, StatList, round_even};
 use crate::payroll::reports::stat::{even_digit, thousands};
 use crate::payroll::rules::notices::PayrollStatNotice as N;
 
@@ -92,13 +94,13 @@ impl<F: Form> StatForm<F> {
 
 // ───────────────────────────── the start of accounting ─────────────────────────────
 
-/// The first day of accounting in this database ([`engine::closing::accounting_start`]) if the
-/// period starting with month `first` begins before it. The months before it were kept in the
-/// previous program: the database has their personnel records (the hires are entered with their
+/// The first day of accounting in this database ([`module_sdk_ledger::closing::accounting_start`])
+/// if the period starting with month `first` begins before it. The months before it were kept in
+/// the previous program: the database has their personnel records (the hires are entered with their
 /// dates) but no payroll, so a 1-ПВ of such a month would show the staff and the hours with a zero
 /// wage fund.
 fn start_within(ctx: &ReadCtx<'_>, org: &Id, first: Period) -> Result<Option<NaiveDate>> {
-    Ok(engine::closing::accounting_start(ctx, org)?.filter(|s| first.first_day() < *s))
+    Ok(module_sdk_ledger::closing::accounting_start(ctx, org)?.filter(|s| first.first_day() < *s))
 }
 
 /// The rejection of a form for a period wholly before the start of accounting: an error on the
@@ -109,7 +111,7 @@ fn before_start_error(form: &str, period: &str, start: NaiveDate) -> Error {
         "period",
         format!(
             "{form} за {period}: облік у програмі ведеться з {}, а цей період — до початку обліку. Нарахувань зарплати за нього в базі немає, тоді як кадрові дані є: форма показала б працівників і відпрацьований час з нульовим фондом оплати праці. Звіт за період до початку обліку складіть за даними попередньої облікової програми",
-            kernel::format_date_ua(start),
+            module_sdk_ledger::kernel::format_date_ua(start),
         ),
     )
 }
@@ -209,9 +211,9 @@ pub fn pv_monthly(
     // kopeck per person; the tolerance is one hryvnia.
     // п. 167.1 ПКУ: the rate of ПДФО in force in the month (`pdfo_rate`); before 01.01.2016 it is
     // not in force, and the payroll of those periods is rejected.
-    let pdfo_rate = engine::norms::keys::PDFO_RATE
+    let pdfo_rate = keys::PDFO_RATE
         .on(ctx, p.first_day())?
-        .ok_or_else(|| Error::business(engine::norms::keys::PAYROLL_BEFORE_2016))?;
+        .ok_or_else(|| Error::business(keys::PAYROLL_BEFORE_2016))?;
     let pdfo_limit = m.fund_all.decimal() * pdfo_rate.fraction() + Decimal::ONE;
     if f20 > Decimal::ZERO && m.pdfo.decimal() > pdfo_limit {
         f.notices.push(Notice::new(
@@ -241,11 +243,7 @@ fn explanations(out: &mut Vec<Notice>, m: &Monthly, prev: &Monthly) {
         // The explanations of the form are results of a form on labour, so they use the even digit
         // (Інструкція № 286, додаток, п. 3).
         (before > Decimal::ZERO).then(|| {
-            even_digit(
-                kernel::Exact::new((now - before) / before * Decimal::from(100)),
-                1,
-            )
-            .decimal()
+            even_digit(Exact::new((now - before) / before * Decimal::from(100)), 1).decimal()
         })
     };
     if let Some(c) = pct(
@@ -278,8 +276,8 @@ fn explanations(out: &mut Vec<Notice>, m: &Monthly, prev: &Monthly) {
             N::StatDeviationExplanation,
             format!(
                 "Пояснення до розділу I: середня заробітна плата штатного працівника (ряд. 1070 / ряд. 1040 × 1000) змінилася на {c} % ({} → {} грн) — вкажіть основну причину відхилення",
-                even_digit(kernel::Exact::new(before), 0),
-                even_digit(kernel::Exact::new(now), 0)
+                even_digit(Exact::new(before), 0),
+                even_digit(Exact::new(now), 0)
             ),
         ));
     }
@@ -353,271 +351,6 @@ fn count(c: &mut [i64; 2], r: &Record) {
     }
 }
 
-/// № 1-ПВ (квартальна), розділи I–IV. The program does not keep розділ V (колективні договори), so
-/// its cells stay blank. Column 2 of розділ I and of 7010 is women; розділ II holds hours (1) and
-/// persons (2); розділ IV the average number (1), the fund (2) and the hours (3).
-pub fn pv_quarterly(ctx: &ReadCtx<'_>, org: &Id, q: TaxPeriod) -> Result<StatForm<Pv1Quarterly>> {
-    let (first, last) = (q.start(), q.end());
-    // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-    // nothing to the books
-    let (year, quarter) = (first.year(), q.quarter_number().unwrap_or_default());
-    let months: Vec<Period> = first.through(last).collect();
-    let ed = editions::edition(PV_QUARTERLY, first)?;
-    let start = start_within(ctx, org, first)?;
-    if let Some(start) = start.filter(|s| *s > last.last_day()) {
-        return Err(before_start_error(
-            ed.form,
-            &format!("{quarter} квартал {year} року"),
-            start,
-        ));
-    }
-    let list = StatList::load(ctx, org)?;
-    let (from, to) = (first.first_day(), last.last_day());
-    let mut f = StatForm::new(ctx, ed, first, last)?;
-    // The women of розділи I, IV (графа 2, 3): the sex is a fact of the individual's card
-    // (`hr::person_sex`; the card takes it from a valid РНОКПП when written). A card without it
-    // counts as a man, and the form says so.
-    let mut unset: Vec<String> = list
-        .records
-        .iter()
-        .filter(|r| !r.tl.clip(from, to).is_empty() || !r.contracts.is_empty())
-        .filter(|r| r.sex_unset)
-        .map(|r| r.name.clone())
-        .collect();
-    unset.sort_by_cached_key(|n| (engine::catalog::uk_sort_key(n), n.clone()));
-    unset.dedup();
-    if !unset.is_empty() {
-        f.notices.push(Notice::new(
-            N::StatSexUnknown,
-            format!(
-                "Стать не вказано в картці фізичної особи: {}. У графах «жінки» (розділ I, графа 2; розділ IV, графи 2, 3) їх не враховано. Заповніть «Стать» у картці фізичної особи",
-                unset.join(", ")
-            ),
-        ));
-    }
-    // In a quarter that starts before the accounting, the payroll of its first months is not in the
-    // database but the personnel records are, so the form is made with a warning.
-    if let Some(start) = start {
-        let missing = Period::of(start).prev();
-        let months = if missing == first {
-            first.label_ua()
-        } else {
-            format!("{} – {}", first.label_ua(), missing.label_ua())
-        };
-        f.notices.push(Notice::new(N::StatBeforeAccounting, format!(
-            "Облік у програмі ведеться з {}: нарахувань за {months} у базі немає. Фонд оплати праці (розділи III, IV, гр. 2) — лише з {}, а кількість працівників, середньооблікова (розділи I, IV, гр. 1) і відпрацьований час — за весь квартал, тож середня заробітна плата з цих даних занижена. Перед поданням доповніть показники даними попередньої облікової програми",
-            kernel::format_date_ua(start),
-            kernel::format_date_ua(start),
-        )));
-    }
-
-    // розділ I: hires by the first day, dismissals by the day of leaving the list (п. 5.5)
-    let dismissals = posted_of(ctx, org, "hr.dismissal")?;
-    let mut s1 = [[0i64; 2]; 4]; // 3020, 3040, 3050, 3060 × (all, women)
-    for r in list
-        .records
-        .iter()
-        .filter(|r| r.emp.employment == EmploymentType::Main)
-    {
-        for (start, end) in StatList::spans(r) {
-            if from <= start && start <= to {
-                count(&mut s1[0], r);
-            }
-            let Some(end) = end else { continue };
-            let leaves = list.leaves_list_on(end);
-            if leaves < from || leaves > to {
-                continue;
-            }
-            count(&mut s1[1], r);
-            let mut doc = None;
-            for d in dismissals.iter() {
-                if d.header.get_id("employee")? == Some(r.emp.id)
-                    && d.header.get_date("dismissalDate")? == Some(end)
-                {
-                    doc = Some(d);
-                    break;
-                }
-            }
-            let row = match doc {
-                Some(d) => {
-                    let basis = d.header.text_of("basisCode", "Стаття звільнення")?;
-                    match DismissalBasis::parse(&basis) {
-                        Some(b) => {
-                            let good = d
-                                .header
-                                .flag_of("goodReason", "За власним бажанням з поважної причини")?;
-                            dismissal_row(b, good)
-                        }
-                        None => None,
-                    }
-                }
-                None => None,
-            };
-            match row {
-                Some("3050") => count(&mut s1[2], r),
-                Some("3060") => count(&mut s1[3], r),
-                _ => {}
-            }
-        }
-    }
-    let on_day = |d: NaiveDate, pick: &dyn Fn(&Record) -> bool| -> [i64; 2] {
-        let mut c = [0i64; 2];
-        for r in list
-            .records
-            .iter()
-            .filter(|r| list.on_list(r, d) && pick(r))
-        {
-            count(&mut c, r);
-        }
-        c
-    };
-    for (row, c) in ["3020", "3040", "3050", "3060"].into_iter().zip(s1) {
-        f.put(pv_line(row), 1, c[0]);
-        f.put(pv_line(row), 2, c[1]);
-    }
-    let s3070 = on_day(to, &|_| true);
-    f.put(pv_line("3070"), 1, s3070[0]);
-    f.put(pv_line("3070"), 2, s3070[1]);
-    if quarter == 4 {
-        // станом на 31 грудня (раз на рік у звіті за IV квартал)
-        let s3080 = on_day(to, &|r| {
-            r.emp.part_time
-                || r.tl
-                    .terms_on(to)
-                    .map(OnDate::into_value)
-                    .is_some_and(|t| t.rate < WorkRate::new(Decimal::ONE))
-        });
-        let s3090 = on_day(to, &|r| r.female && list.on_maternity(r, to));
-        let s3100 = on_day(to, &|r| list.on_child_care(r, to));
-        f.put(pv_line("3080"), 1, s3080[0]);
-        f.put(pv_line("3080"), 2, s3080[1]);
-        // графа 1 ряд. 3090 на бланку перекреслено
-        f.put(pv_line("3090"), 2, s3090[1]);
-        f.put(pv_line("3100"), 1, s3100[0]);
-        f.put(pv_line("3100"), 2, s3100[1]);
-    }
-    // The balance of the list (Роз'яснення кв. розд. ІІ п. 6).
-    let prev_end = first.prev().last_day();
-    let prev3070 = on_day(prev_end, &|_| true);
-    if prev3070[0] + s1[0][0] - s1[1][0] != s3070[0] {
-        f.notices.push(Notice::new(N::StatFormControl, format!(
-            "Контроль балансу: ряд. 3070 ({}) ≠ облікова кількість на {} ({}) + прийняті ({}) − звільнені ({}): працівника звільнено в останній робочий день кварталу або перед вихідними — він вибуває зі списку в наступному кварталі",
-            s3070[0],
-            crate::domain::text::fmt_date(prev_end),
-            prev3070[0],
-            s1[0][0],
-            s1[1][0]
-        )));
-    }
-
-    // In розділ II, a person counts once over the quarter.
-    let mut hours: Vec<MonthHours> = Vec::new();
-    for m in &months {
-        hours.push(month_hours(ctx, org, &list, *m)?);
-    }
-    for &(code, row) in LOST {
-        let mut persons = BTreeSet::new();
-        let mut h = Decimal::ZERO;
-        for mh in &hours {
-            for ((p, c), v) in &mh.by_person {
-                if c == code && *v > Decimal::ZERO {
-                    h += *v;
-                    persons.insert(p.clone());
-                }
-            }
-        }
-        f.put(pv_line(row), 1, round_even(h));
-        f.put(pv_line(row), 2, persons.len());
-    }
-
-    // Builds розділ III: the fund of the staff by component (from the unrounded sums).
-    let all = lines(ctx, org, &list, first, last, MonthBy::Form)?;
-    let staff: Vec<&FundLine> = all.iter().filter(|l| l.in_staff_fund()).collect();
-    let sum = |pick: &dyn Fn(&FundLine) -> bool| -> Amount {
-        staff.iter().filter(|l| pick(l)).map(|l| l.amount).sum()
-    };
-    let basic = sum(&|l| l.fund == WageFund::Basic);
-    let additional = sum(&|l| l.fund == WageFund::Additional);
-    let incentive = sum(&|l| l.fund == WageFund::Incentive);
-    // Algorithm R presents the fund, its components and their lines under the controls of the form
-    // (5010 = 5020 + 5030 + 5060; 5030 ≥ 5040 + … + 5052; 5060 ≥ 5070 + 5080): the total from its
-    // exact value, the difference going to a component, and the lines within their component.
-    // «Від'ємних значень у формі немає» (Роз'яснення до № 1-ПВ (кв.), розд. І п. 7): a component or
-    // a line negative for the quarter (a storno above the accruals) is 0 before the rounding, and
-    // the total is the sum of the components shown, so 5010 = 5020 + 5030 + 5060 holds.
-    let shown = |a: Amount| a.max(Amount::ZERO);
-    let (basic, additional, incentive) = (shown(basic), shown(additional), shown(incentive));
-    let by_row = |row: &str| shown(sum(&|l| l.fund_row.as_deref() == Some(row)));
-    let section3: Vec<(&'static str, String, Amount)> = [
-        ("5010", basic + additional + incentive),
-        ("5020", basic),
-        ("5030", additional),
-        ("5040", by_row("5040")),
-        ("5050", by_row("5050")),
-        ("5051", by_row("5051")),
-        ("5052", by_row("5052")),
-        ("5060", incentive),
-        ("5070", by_row("5070")),
-        ("5080", by_row("5080")),
-    ]
-    .into_iter()
-    .map(|(row, v)| (row, format!("A{row}"), v))
-    .collect();
-    let exact: Vec<(&str, Amount)> = section3.iter().map(|(_, t, v)| (t.as_str(), *v)).collect();
-    let presented = regforms::presented::present(
-        &exact,
-        &crate::payroll::regforms::stat::s0301121_checks(),
-        100,
-        kernel::thousands::Half::ToEven,
-    );
-    for (row, tag, _) in &section3 {
-        f.put(pv_line(row), 1, presented.presented(tag).decimal());
-    }
-    f.money(pv_line("5090"), 1, sum(&|l| l.unworked));
-
-    // For розділ IV, the quarter's average is taken from the rounded monthly averages.
-    let avg3 = |of: &dyn Fn(Period) -> Decimal| -> i64 {
-        let s: i64 = months.iter().map(|m| round_even(of(*m))).sum();
-        round_even(Decimal::from(s) / Decimal::from(months.len()))
-    };
-    let women = |person: &str| list.records.iter().any(|r| r.person == person && r.female);
-    let non_staff_fund = |pick: &dyn Fn(EmploymentType) -> bool| -> Amount {
-        all.iter()
-            .filter(|l| l.in_fund() && pick(l.employment) && !l.in_staff_fund())
-            .map(|l| l.amount)
-            .sum()
-    };
-    f.put(pv_line("7010"), 1, avg3(&|m| list.average(m, true)));
-    f.money(pv_line("7010"), 2, sum(&|l| l.female));
-    f.put(
-        pv_line("7010"),
-        3,
-        round_even(
-            hours
-                .iter()
-                .map(|h| h.worked(|p| women(p)).value())
-                .sum::<Decimal>(),
-        ),
-    );
-    f.put(
-        pv_line("7030"),
-        1,
-        avg3(&|m| list.non_staff_average(m, true)),
-    );
-    f.money(
-        pv_line("7030"),
-        2,
-        non_staff_fund(&|e| e == EmploymentType::ExternalCombo),
-    );
-    f.put(
-        pv_line("7040"),
-        1,
-        avg3(&|m| list.non_staff_average(m, false)),
-    );
-    f.money(pv_line("7040"), 2, non_staff_fund(&|e| e.is_contractor()));
-    Ok(f)
-}
-
 // ──────────────────────────────── № 3-борг ───────────────────────────────────
 
 /// № 3-борг (місячна) on the 1st of the month after `p`: 2010–2050.
@@ -630,15 +363,15 @@ pub fn pv_quarterly(ctx: &ReadCtx<'_>, org: &Id, q: TaxPeriod) -> Result<StatFor
 pub fn borg3(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<(StatForm<Borg3>, Arrears)> {
     let ed = editions::edition(BORG3, p)?;
     let date = p.next().first_day();
-    let start = engine::closing::accounting_start(ctx, org)?;
+    let start = module_sdk_ledger::closing::accounting_start(ctx, org)?;
     if let Some(start) = start.filter(|s| date < *s) {
         return Err(Error::field(
             "period",
             format!(
                 "{} на {}: облік у програмі ведеться з {}, а дата звіту — до початку обліку. Розрахунків з працівниками на цю дату в базі немає: звіт показав би «відсутність даних». Звіт на дату до початку обліку складіть за даними попередньої облікової програми",
                 ed.form,
-                kernel::format_date_ua(date),
-                kernel::format_date_ua(start),
+                module_sdk_ledger::kernel::format_date_ua(date),
+                module_sdk_ledger::kernel::format_date_ua(start),
             ),
         ));
     }
@@ -662,8 +395,8 @@ pub fn borg3(ctx: &ReadCtx<'_>, org: &Id, p: Period) -> Result<(StatForm<Borg3>,
             N::StatBeforeAccounting,
             format!(
                 "Попередній звіт (на {}) — до початку обліку в програмі ({}): його в базі немає. Якщо ряд. 2010 змінився на 25 % і більше порівняно з поданим звітом, вкажіть основну причину відхилення",
-                kernel::format_date_ua(prev_date),
-                kernel::format_date_ua(start),
+                module_sdk_ledger::kernel::format_date_ua(prev_date),
+                module_sdk_ledger::kernel::format_date_ua(start),
             ),
         ));
     } else if editions::edition(BORG3, p.prev()).is_ok() {

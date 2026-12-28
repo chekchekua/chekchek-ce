@@ -5,8 +5,10 @@
 //! Every rule has one implementation, `<rule>_t(&mut Calc, …)`, that builds the trace of its
 //! number; the plain function calls it with recording off.
 
-use engine::prelude::*;
-use kernel::trace::{Calc, Source, Unit, Val};
+use crate::hr::WorkRate;
+use module_sdk_ledger::kernel::trace::{Calc, Source, Unit, Val};
+use module_sdk_ledger::kernel::{Days, Exact, FractionalDays};
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use super::taxes::zero_t;
@@ -78,11 +80,16 @@ pub fn hourly_pay_t(c: &mut Calc, tariff: &Val, hours: &Val) -> Val {
 /// The share of the monthly working time for one salary row: `rate × worked / norm` (unrounded).
 /// The worked time and the norm are in days, as the trace takes them.
 pub fn time_share(rate: Decimal, worked: i64, norm: i64) -> Decimal {
+    time_share_of(WorkRate::new(rate), Days::new(worked).into(), norm).decimal()
+}
+
+/// [`time_share`] of the time `worked` with parts of days (a day worked in part).
+pub fn time_share_of(rate: WorkRate, worked: FractionalDays, norm: i64) -> Exact {
     let mut c = Calc::off();
-    let rate = c.coef("workRate", rate, Source::Input);
-    let worked = c.days("days", worked, Source::Input);
+    let rate = c.coef("workRate", rate.value(), Source::Input);
+    let worked = c.operand("days", worked.decimal(), Unit::Days, Source::Input);
     let norm = c.days("normDays", norm, Source::Input);
-    time_share_t(&mut c, &rate, &worked, &norm).decimal()
+    Exact::new(time_share_t(&mut c, &rate, &worked, &norm).decimal())
 }
 
 /// [`time_share`] with its trace: `workRate × days / normDays`, zero for a zero norm.

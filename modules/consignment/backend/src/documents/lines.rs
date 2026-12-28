@@ -1,10 +1,10 @@
 //! The table of goods of a print form: number, item, unit, quantity, price, amount (and VAT).
 
-use engine::kinds::Contract;
-use engine::prelude::*;
-use engine::typed::{FieldId, Ref, TableId, TypedRow};
-use print::data::{Col, Table};
-use print::format;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data::{Col, Table};
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::typed::{FieldId, Ref, TableId, TypedRow};
 
 use super::common::{A, G, Prices, prices_of_doc};
 use crate::print::common::{costs_by_line, item_text, unit_price};
@@ -58,6 +58,78 @@ pub(crate) fn priced_table<R>(
         table.row(cells);
     }
     Ok((table, total, vat))
+}
+
+/// The columns of money of [`goods_table`].
+pub(crate) struct Priced {
+    /// The price of a row; `None` prints the amount per unit.
+    price: Option<FieldId<Price>>,
+    amount: FieldId<Amount>,
+    with_vat: bool,
+}
+
+impl Priced {
+    /// The price of the contract in the field `price`, the amount and, if `with_vat`, the VAT.
+    pub fn contract(price: FieldId<Price>, with_vat: bool) -> Priced {
+        Priced {
+            price: Some(price),
+            amount: A.amount.any(),
+            with_vat,
+        }
+    }
+
+    /// The amount of the field `amount` and what it makes per unit.
+    pub fn average(amount: FieldId<Amount>) -> Priced {
+        Priced {
+            price: None,
+            amount,
+            with_vat: false,
+        }
+    }
+}
+
+/// The goods of a commission agent's document as printed: item, unit, quantity, price and amount,
+/// the VAT if asked.
+pub(crate) fn goods_table<R>(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    goods: TableId<R, impl Sized>,
+    priced: Priced,
+) -> Result<Table> {
+    let mut cols = vec![
+        Col::center("№"),
+        Col::text("Найменування", 1),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number("Ціна, грн"),
+        Col::number("Сума, грн"),
+    ];
+    if priced.with_vat {
+        cols.push(Col::number("ПДВ, грн"));
+    }
+    let mut table = Table::new(cols);
+    for (i, row) in doc.rows(goods.name()).iter().enumerate() {
+        let item = item_text(ctx, row.read(G.item)?)?;
+        let qty = row.read_or_default(G.qty)?;
+        let amount = row.read_or_default(priced.amount)?;
+        let price = match priced.price {
+            Some(price) => format::price(row.read_or_default(price)?),
+            None => unit_price(amount, qty),
+        };
+        let mut cells = vec![
+            (i + 1).to_string(),
+            item.name,
+            item.unit,
+            format::qty(qty),
+            price,
+            format::amount(amount),
+        ];
+        if priced.with_vat {
+            cells.push(format::amount(row.read_or_default(A.vat_amount)?));
+        }
+        table.row(cells);
+    }
+    Ok(table)
 }
 
 /// The goods of a document valued at cost (переробка, списання) as printed: item, unit, quantity,

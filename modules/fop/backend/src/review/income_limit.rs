@@ -13,13 +13,13 @@
 //! namespace of codes, D02). The rule is seen with `special:audit`, the review with the report
 //! «Контроль ліміту доходу».
 
-use engine::access::Perm;
-use engine::invariants::Basis;
-use engine::prelude::*;
-use engine::review::{
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::invariants::Basis;
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
     Identity, MarkRule, Remark, RemarkObject, Review, ReviewCtx, ReviewMeta, ReviewScope, Source,
 };
-use kernel::Percent;
 use serde_json::json;
 
 use crate::model::settings::INCOME_LIMIT_WARNING_PERCENT;
@@ -61,6 +61,8 @@ pub fn remark_of_current(c: &CurrentFacts, warn_from: Percent, to: Date) -> Opti
         exceeded_on,
         transition_on,
         mobilized_excess,
+        platform_income,
+        taxed_excess,
         // The step `fop.limit_check` and the report say it: it is not a remark on the books.
         platform_income_note: _,
     } = &f.state;
@@ -73,6 +75,8 @@ pub fn remark_of_current(c: &CurrentFacts, warn_from: Percent, to: Date) -> Opti
         "exceededOn": exceeded_on,
         "transitionOn": transition_on,
         "mobilizedExcess": mobilized_excess,
+        "platformIncome": platform_income,
+        "taxedExcess": taxed_excess,
         "warningPercent": warn_from.value(),
         "applyBy": f.apply_by,
         "excessTax": f.excess_tax,
@@ -166,6 +170,8 @@ mod tests {
             exceeded_on: exceeded.then(|| day(2026, 11, 15)),
             transition_on: exceeded.then(|| day(2027, 1, 1)),
             mobilized_excess: Amount::from_int(5_000),
+            taxed_excess: Amount::from_int(108_951),
+            platform_income: Amount::ZERO,
             platform_income_note: None,
         }
     }
@@ -205,7 +211,7 @@ mod tests {
             assert!(v.contains(needle), "«{needle}» is lost: {v}");
         }
         // An event with the deadline of the application, not an error of the books.
-        assert_eq!(r.severity(), engine::closing::Severity::Warning);
+        assert_eq!(r.severity(), module_sdk_ledger::closing::Severity::Warning);
         assert_eq!(r.deadline(), Some(day(2027, 1, 20)));
         assert_eq!(r.blocks(), None);
         // The years are two subjects.
@@ -226,7 +232,7 @@ mod tests {
         assert!(remark_of(&facts(st.clone(), None), warn, day(2026, 5, 31)).is_none());
         st.share = Some("80.00".parse().unwrap());
         let r = remark_of(&facts(st, None), warn, day(2026, 5, 31)).unwrap();
-        assert_eq!(r.severity(), engine::closing::Severity::Warning);
+        assert_eq!(r.severity(), module_sdk_ledger::closing::Severity::Warning);
         assert_eq!(r.deadline(), None);
         let mut done = facts(state(true), None);
         done.transition_registered = true;

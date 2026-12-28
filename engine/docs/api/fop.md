@@ -3,7 +3,7 @@
 
 Єдиний податок, книга доходів, декларація
 
-[← Зміст](README.md). Методів: 6; типів документів: 6; звітів: 6. Для агента те саме дає `api.module {code: "fop"}`.
+[← Зміст](README.md). Методів: 8; типів документів: 7; звітів: 7. Для агента те саме дає `api.module {code: "fop"}`.
 
 ## Типи документів
 
@@ -15,6 +15,7 @@
 | `doc:fop.esv_base` | База ЄСВ за себе | так |  |
 | `doc:fop.declaration` | Декларація платника єдиного податку — ФОП | так | `fop.declaration.fill` |
 | `doc:fop.single_tax_legal_declaration` | Декларація платника єдиного податку третьої групи (юридичної особи) | так | `fop.declaration.fill` |
+| `doc:fop.goods_stock_sheet` | Форма обліку товарних запасів | так | `fop.goodsStockSheet.fill` |
 
 ## Звіти
 
@@ -22,23 +23,26 @@
 |---|---|
 | `report:fop.income_book` | Книга обліку доходів |
 | `report:fop.income_expense_book` | Облік доходів і витрат |
+| `report:fop.goods_stock` | Облік товарних запасів |
 | `report:fop.limit_monitor` | Ліміт доходу платника єдиного податку |
-| `report:fop.tax_calendar` | Податковий календар платника єдиного податку |
+| `report:fop.tax_calendar` | Податковий календар |
 | `report:fop.budget_settlements` | Стан розрахунків з бюджетом (ЄП, ВЗ, ЄСВ) |
 | `report:fop.declaration_preview` | Декларація платника єдиного податку: розрахунок |
 
 ## Методи
 
-- [`fop.calendar.get`](#fopcalendarget) — Податковий календар платника єдиного податку: строки, нараховано, сплачено
+- [`fop.calendar.get`](#fopcalendarget) — Податковий календар ФОП і платника єдиного податку: строки, нараховано, сплачено
 - [`fop.declaration.fill`](#fopdeclarationfill) — Рядки декларації платника єдиного податку з даних обліку, без запису
 - [`fop.declaration.get`](#fopdeclarationget) — Рядки декларації платника єдиного податку за даними обліку
+- [`fop.goodsStockSheet.fill`](#fopgoodsstocksheetfill) — Записи форми обліку товарних запасів ФОП з документів за період, без запису
 - [`fop.incomeLimit.get`](#fopincomelimitget) — Ліміт доходу платника єдиного податку: дохід з початку року, залишок, дата перевищення
 - [`fop.receipt.classify`](#fopreceiptclassify) — Класифікація надходження для книги обліку доходів
+- [`fop.receiptClass.get`](#fopreceiptclassget) — Чим грошовий документ є для книги обліку доходів
 - [`fop.status.get`](#fopstatusget) — Податковий статус платника єдиного податку на дату і використання ліміту доходу
 
 ### fop.calendar.get
 
-Податковий календар платника єдиного податку: строки, нараховано, сплачено
+Податковий календар ФОП і платника єдиного податку: строки, нараховано, сплачено
 
 вид `QUERY`; ефект `NONE`; швидкість `FAST_OR_COMPUTES`.
 
@@ -55,11 +59,11 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 
-Приклад (Сценарій «Профіль ФОП групи 2 з працівником і роздробом: I квартал 2026 — закупівля, продаж за готівку, зарплата, ЄП 1 729,40, ВЗ 864,70 і ЄСВ за себе 1 902,34 на місяць, закриття січня–березня», крок 39):
+Приклад (Сценарій «Єдиний податок групи 3, облік посеред кварталу: податок місяців до старту стоїть у календарі лише в сумі свого кварталу, борг за попередній квартал — окремо», крок 4):
 
 ```json
 {"org":"$org","year":2026}
-→ [{"due":"2026-01-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"січень 2026","tax":"single_tax_fop","accrued":"1729.40","paid":"1729.40","balance":"0.00","status":"PAID"},{"due":"2026-01-20","kind":"military_levy","label":"Військовий збір ФОП","period":"січень 2026","tax":"military_levy_fop","accrued":"864.70","paid":"864.70","balance":"0.00","status":"PAID"},{"due":"2026-02-20","kind":"single_tax","label":"Єдиний податок групи 2","period":"лютий 2026","tax":"single_tax_fop","accrued":"1729.40","paid":"1729.40","balance":"0.00","status":"PAID"}]
+→ [{"due":"2027-02-09","kind":"declaration","label":"Декларація платника ЄП за 2026 рік","period":"2026 рік","tax":"","taxItem":null,"accrued":"0.00","paid":"0.00","balance":"0.00","estimated":false,"status":"DUE"},{"due":"2027-02-19","kind":"single_tax","label":"Єдиний податок групи 3","period":"IV квартал 2026 року (декларація за 2026 рік)","tax":"single_tax_legal","taxItem":"$tax:single_tax_legal","accrued":"85810.00","paid":"0.00","balance":"85810.00","estimated":true,"status":"DUE"},{"due":"2027-02-19","kind":"military_levy","label":"Військовий збір юридичної особи групи 3","period":"IV ква…
 ```
 
 Помилки з випадків:
@@ -91,7 +95,7 @@
 
 ```json
 {"doc":{"type":"fop.declaration","org":"$org","date":"2026-05-05","header":{"year":2026,"periodType":"Q1"},"tables":{}}}
-→ {"id":"$id5","type":"fop.declaration","org":"$org","number":"","date":"2026-05-05","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"year":2026,"periodType":"Q1","form":"F0103309","termination":false,"toGeneral":false,"payable":"5000.00","militaryLevy":"1000.00","submitBy":"2026-05-11","payBy":"2026-05-20","docType":"REPORT","periodType$":"I квартал","form$":"F0103309 — квартальна (група 3, зміна групи)","docType$":"Звітна"},"tables":{"rows":[{"code":"01","lineNumber":"01","label":"Обсяг доходу за звітний (податковий) період відповідно до статті 2…
+→ {"id":"$id5","type":"fop.declaration","org":"$org","number":"","date":"2026-05-05","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"year":2026,"periodType":"Q1","form":"F0103309","termination":false,"toGeneral":false,"toGeneralComputed":false,"payable":"5000.00","militaryLevy":"1000.00","submitBy":"2026-05-11","payBy":"2026-05-20","docType":"REPORT","periodType$":"I квартал","form$":"F0103309 — квартальна (група 3, зміна групи)","docType$":"Звітна"},"tables":{"rows":[{"code":"01","lineNumber":"01","label":"Обсяг доходу за звітний (податковий) пер…
 ```
 
 Помилки з випадків:
@@ -129,6 +133,36 @@
 
 - `1001` «Некоректний рік» — Сценарій «Рік звітного періоду ФОП поза календарем — помилка поля «рік», а не збій», крок 3
 
+### fop.goodsStockSheet.fill
+
+Записи форми обліку товарних запасів ФОП з документів за період, без запису
+
+> Будує рядки документа з даних обліку, не зберігаючи; записати й провести — doc.save {doc, post: true}.
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`; заповнює документ `fop.goods_stock_sheet`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `doc` | `DocumentInput` | так | Документ | `["required",{"nested_object":{"id":"uuid","type":["required","string"],"org":["r…` |
+
+Результат: `Document`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
+
+Приклад (Сценарій «Форма обліку товарних запасів ФОП: після виправлення накладної версія 1 лишається 1 000,00, версія 2 — 1 200,00; скасована версія не звільняє номер», крок 5):
+
+```json
+{"doc":{"id":"$fop.goods_stock_sheet:ФТЗ-000002:2026-03-31","type":"fop.goods_stock_sheet","org":"$org","number":"","date":"2026-03-31","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"periodFrom":"2026-03-01","periodTo":"2026-03-31"},"tables":{"records":[]},"totals":{"receivedTotal":"0.00","issuedTotal":"0.00"},"parties":[],"typeLabel":"Форма обліку…
+→ {"id":"$fop.goods_stock_sheet:ФТЗ-000002:2026-03-31","type":"fop.goods_stock_sheet","org":"$org","number":"","date":"2026-03-31","seq":0,"status":"DRAFT","deletionMark":false,"version":0,"basedOn":null,"comment":"","header":{"periodFrom":"2026-03-01","periodTo":"2026-03-31"},"tables":{"records":[{"recordNumber":1,"recordDate":"2026-03-05","paperKind":"Накладна постачальника","paperDate":"2026-03-05","paperNumber":"РН-15","party":"ТОВ «Постачальник», 42000015","receivedValue":"1000.00","document":"$buy","document$":"Надходження товарів і послуг НТ-000001 від 05.03.2026"},{"recordNumber":2,"reco…
+```
+
+Помилки з випадків:
+
+- `1006` «Форму вже сформовано як версію 1: її період, місце продажу, дата й записи не змінюються. Щоб показати поточні дані обліку, створіть нову форму за той самий період — вона отримає наступний номер версії» — Сценарій «Форма обліку товарних запасів ФОП: після виправлення накладної версія 1 лишається 1 000,00, версія 2 — 1 200,00; скасована версія не звільняє номер», крок 13
+
 ### fop.incomeLimit.get
 
 Ліміт доходу платника єдиного податку: дохід з початку року, залишок, дата перевищення
@@ -141,7 +175,7 @@
 | `date` | `Date` |  | Дата | `["date"]` |
 
 Результат: об'єкт.
- Поля: `group`, `limit`, `income`, `remaining`, `share`, `exceededOn`, `transitionOn`, `platformIncomeNote`.
+ Поля: `group`, `limit`, `income`, `platformIncome`, `remaining`, `share`, `exceededOn`, `transitionOn`, `taxedExcess`, `platformIncomeNote`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -177,11 +211,11 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `INTEGRITY` | 1008 | Дефект програми, відкочено: зупиніться, повідомте людину (data.violations) |
 
-Приклад (Сценарій «ФОП групи 3: ручна операція Дт 313 Кт 311 20 000,00 — не дохід; надходження без ролі рахунку — «Потребує класифікації», закриття стоїть», крок 6):
+Приклад (Сценарій «ТОВ на єдиному податку з підставою «Стан на початок ведення обліку»: оплата вступного боргу 100 000,00 — дохід, доки бухгалтер не вкаже «Не дохід»», крок 5):
 
 ```json
-{"id":"$unknown","kind":"NONE","comment":"Повернення помилково перерахованих коштів"}
-→ {"docId":"$unknown","kind":"NONE"}
+{"id":"$paid","kind":"NONE","comment":"Продано до переходу на єдиний податок"}
+→ {"docId":"$paid","kind":"NONE"}
 ```
 
 Помилки з випадків:
@@ -189,6 +223,31 @@
 - `1004` «Документ $org не знайдено» — Сценарій «Книга доходів — класифікація надходжень, ручні записи, перевизначення і 15 %», крок 11
 - `1002` «Період закрито: дата заборони змін 31.01.2026. Документи з датою 15.01.2026 змінювати не можна» — Сценарій «Книга доходів — класифікація надходжень, ручні записи, перевизначення і 15 %», крок 4
 - `1001` «Поле «Класифікація»: недопустиме значення «GIFT» (допустимі: AUTO, SALE, OTHER, VIOLATION, PASSIVE, NONE, REFUND)» — Сценарій «Книга доходів — класифікація надходжень, ручні записи, перевизначення і 15 %», крок 10
+
+### fop.receiptClass.get
+
+Чим грошовий документ є для книги обліку доходів
+
+вид `QUERY`; ефект `NONE`; швидкість `SLOW_ON_LARGE_DATA`.
+
+| Параметр | Тип | Обов'язковий | Назва | LIVR |
+|---|---|---|---|---|
+| `id` | `Id` | так | Документ | `["required","uuid"]` |
+
+Результат: об'єкт.
+ Поля: `applies`, `kind`, `manual`, `kinds`, `label`, `needsDecision`.
+
+| Помилка | Код | Що робити |
+|---|---:|---|
+| `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
+| `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
+
+Приклад (Сценарій «ФОП на загальній системі: надходження 10 000,00 на 685 просить класифікації, після «Інший дохід» місяць закривається, ЄСВ 2 200,00», крок 4):
+
+```json
+{"id":"$unknown"}
+→ {"applies":true,"kind":"AUTO","manual":false,"kinds":[{"value":"AUTO","label":"За операцією документа","hint":"Програма визначає сама: за видом операції й рахунком"},{"value":"SALE","label":"Дохід від продажу"},{"value":"OTHER","label":"Інший дохід"}],"label":"Потребує класифікації","needsDecision":true}
+```
 
 ### fop.status.get
 

@@ -12,7 +12,7 @@ use super::{Check, Finding, Mode, finding};
 use crate::app::AppBuilder;
 use crate::platform::access::catalog::Built;
 use crate::platform::access::perm::ObjectCodeKind;
-use crate::platform::access::{AccessCatalog, CatAction, DocAction, PermCode, ProcAction};
+use crate::platform::access::{AccessCatalog, Perm, PermCode, ProcAction};
 use crate::platform::api::access::{Access, Rule, Subject, Target};
 use crate::usecase::{AuditPolicy, Effect};
 
@@ -82,22 +82,66 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
         return;
     };
     for m in b.rpc.iter() {
-        let access = m.ext().access;
-        let module = m.ext().module.as_str();
-        let name = m.name();
-        let has = |p: &PermCode| catalog.index(p).is_some();
-        let mut bodies: Vec<String> = Vec::new();
-        let mut extra: Vec<Finding> = Vec::new();
-        let mut problem = |body: String| bodies.push(body);
-        let input = Some(&m.info().input);
-        let field = |path: &str| -> Option<&Value> {
-            let first = match path.split_once('.') {
-                Some((first, _)) => first,
-                None => path,
-            };
-            input.and_then(|i| i.get(first))
+        let mut method = Method {
+            b,
+            catalog: &catalog,
+            info: m.info(),
+            module: m.ext().module.as_str(),
+            name: m.name(),
+            problems: Vec::new(),
+            foreign_report: None,
         };
-        // The parameters of the target, the subject and the switch.
+        let access = m.ext().access;
+        method.params(access);
+        method.permissions(access);
+        let Method {
+            module,
+            name,
+            problems,
+            foreign_report,
+            ..
+        } = method;
+        out.extend(problems.into_iter().map(|body| d05(module, name, body)));
+        out.extend(foreign_report);
+    }
+
+    processor_methods(b, out);
+    drills(b, out);
+}
+
+/// A method whose declared access is checked.
+struct Method<'a> {
+    b: &'a AppBuilder,
+    catalog: &'a AccessCatalog,
+    info: &'a crate::usecase::MethodInfo,
+    module: &'a str,
+    name: &'a str,
+    problems: Vec<String>,
+    /// The method names a report of another module (D06).
+    foreign_report: Option<Finding>,
+}
+
+impl<'a> Method<'a> {
+    fn problem(&mut self, body: String) {
+        self.problems.push(body);
+    }
+
+    fn has(&self, perm: &PermCode) -> bool {
+        self.catalog.index(perm).is_some()
+    }
+
+    /// The input rules of the param `path` (of its first key).
+    fn field(&self, path: &str) -> Option<&'a Value> {
+        let first = match path.split_once('.') {
+            Some((first, _)) => first,
+            None => path,
+        };
+        self.info.input.get(first)
+    }
+
+    /// The params that the target, the subject, the switch and the rule read are in the input, and
+    /// those that name an object are required.
+    fn params(&mut self, access: Access) {
         let named: Option<(&str, bool)> = match access.target() {
             Some(Target::Param(p) | Target::Id(p) | Target::Body(p) | Target::Via(p, _)) => {
                 Some((p, true))
@@ -106,7 +150,7 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             Some(Target::Fixed(_)) | None => None,
         };
         let subject = match access {
-            Access::SelfOr(_, Subject::User(p)) => Some((p, false)),
+            Access::SelfOr(_, Subject::User(p) | Subject::Service(p)) => Some((p, false)),
             Access::SelfOr(_, Subject::Via(p, _)) => Some((p, true)),
             Access::Switch(p, _) => Some((p, false)),
             Access::Anonymous
@@ -124,10 +168,9 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             Some(Rule::New(p) | Rule::Choice(p)) => Some((p, false)),
             Some(Rule::Save { body, post }) => {
                 if let Some(post) = post
-                    && input.is_some()
-                    && field(post).is_none()
+                    && self.field(post).is_none()
                 {
-                    problem(format!(
+                    self.problem(format!(
                         "параметра «{post}» правила Save немає у вхідній схемі"
                     ));
                 }
@@ -135,114 +178,60 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             }
             Some(Rule::Repost | Rule::MarkPosted) | None => None,
         };
-        if input.is_some_and(Value::is_object) {
-            for (p, must) in [named, subject, rule_param].into_iter().flatten() {
-                match field(p) {
-                    None => problem(format!(
-                        "параметра «{p}», який називає доступ, немає у вхідній схемі"
-                    )),
-                    Some(rules) if must && !p.contains('.') && !required(rules) => {
-                        problem(format!(
-                            "параметр «{p}», який називає об'єкт доступу, не обов'язковий: без нього ціль порожня"
-                        ))
-                    }
-                    Some(_) => {}
+        if !self.info.input.is_object() {
+            return;
+        }
+
+        for (p, must) in [named, subject, rule_param].into_iter().flatten() {
+            match self.field(p) {
+                None => self.problem(format!(
+                    "параметра «{p}», який називає доступ, немає у вхідній схемі"
+                )),
+                Some(rules) if must && !p.contains('.') && !required(rules) => {
+                    self.problem(format!(
+                        "параметр «{p}», який називає об'єкт доступу, не обов'язковий: без нього ціль порожня"
+                    ))
                 }
+                Some(_) => {}
             }
         }
+    }
+
+    /// The permissions that the access names are in the catalog.
+    fn permissions(&mut self, access: Access) {
         match access {
-            Access::Processor(code, a) => {
-                if !has(&PermCode::processor(code, ProcAction::View)) {
-                    problem(format!("обробку «{code}» не зареєстровано"));
-                }
-                {
-                    match (a, writes(m.info())) {
-                        (ProcAction::Run, false) => problem(format!(
-                            "дія «RUN» обробки «{code}» — лише для методу, що записує (x-effect не NONE)"
-                        )),
-                        (ProcAction::View, true) => problem(format!(
-                            "метод записує, а доступ — «VIEW» обробки «{code}»: запис — «RUN»"
-                        )),
-                        _ => {}
-                    }
-                }
-            }
+            Access::Processor(code, a) => self.processor(code, a),
             Access::Special(s) | Access::SelfOr(s, _) => {
-                if !has(&PermCode::special(s.code())) {
-                    problem(format!(
+                if !self.has(&PermCode::special(s.code())) {
+                    self.problem(format!(
                         "спеціального права «{}» не оголошено (внесок у access::Specials)",
                         s.code()
                     ));
                 }
             }
-            Access::Document(a, Target::Fixed(o), _) => fixed(
-                b,
-                &catalog,
-                module,
-                o.code(),
-                o.owner,
-                o.kind,
-                Some(a),
-                None,
-                &mut problem,
-            ),
-            Access::Catalog(a, Target::Fixed(o), _) => fixed(
-                b,
-                &catalog,
-                module,
-                o.code(),
-                o.owner,
-                o.kind,
-                None,
-                Some(a),
-                &mut problem,
-            ),
-            Access::Report(Target::Fixed(o)) => {
-                let code = o.code();
-                match b.reports.get(code) {
-                    None => problem(format!("звіту «{code}» не зареєстровано")),
-                    Some(r)
-                        if !core(module) && !core(&r.meta.module) && r.meta.module != module =>
-                    {
-                        extra.push(finding(
-                            Check::D06,
-                            MODE,
-                            module,
-                            format!("access:method:{name}"),
-                            format!(
-                                "метод «{name}» називає звіт «{code}» модуля «{}»: лише свій або ядровий",
-                                r.meta.module
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                }
+            Access::Document(a, Target::Fixed(o), _) => {
+                let perm = match o.kind {
+                    ObjectCodeKind::Document => Some(PermCode::document(o.code(), a)),
+                    ObjectCodeKind::Report => Some(PermCode::report(o.code())),
+                    ObjectCodeKind::Catalog => None,
+                };
+                self.fixed(o.code(), o.owner, perm);
             }
+            Access::Catalog(a, Target::Fixed(o), _) => {
+                let perm = match o.kind {
+                    ObjectCodeKind::Catalog => Some(PermCode::catalog(o.code(), a)),
+                    ObjectCodeKind::Report => Some(PermCode::report(o.code())),
+                    ObjectCodeKind::Document => None,
+                };
+                self.fixed(o.code(), o.owner, perm);
+            }
+            Access::Report(Target::Fixed(o)) => self.report(o.code()),
             Access::Object(k, action, _) => {
                 if k.action(action).is_none() {
-                    problem(format!("у виду «{}» немає дії «{action}»", k.code()));
+                    self.problem(format!("у виду «{}» немає дії «{action}»", k.code()));
                 }
             }
-            Access::Switch(p, cases) => {
-                let values = field(p).and_then(one_of);
-                for (v, perms) in cases {
-                    if let (Some(v), Some(values)) = (v, &values)
-                        && !values.iter().any(|x| x == v)
-                    {
-                        problem(format!(
-                            "значення «{v}» таблиці Switch не входить до допустимих значень параметра «{p}»"
-                        ));
-                    }
-                    for perm in *perms {
-                        if !has(&perm.code()) {
-                            problem(format!(
-                                "права «{}» таблиці Switch немає в каталозі",
-                                perm.code()
-                            ));
-                        }
-                    }
-                }
-            }
+            Access::Switch(p, cases) => self.switch(p, cases),
             Access::Anonymous
             | Access::Public
             | Access::Document(..)
@@ -251,10 +240,88 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             | Access::Report(_)
             | Access::Resolve(_) => {}
         }
-        out.extend(bodies.into_iter().map(|body| d05(module, name, body)));
-        out.extend(extra);
     }
-    // A processor's method has its processor's access.
+
+    fn processor(&mut self, code: &str, a: ProcAction) {
+        if !self.has(&PermCode::processor(code, ProcAction::View)) {
+            self.problem(format!("обробку «{code}» не зареєстровано"));
+        }
+        match (a, writes(self.info)) {
+            (ProcAction::Run, false) => self.problem(format!(
+                "дія «RUN» обробки «{code}» — лише для методу, що записує (x-effect не NONE)"
+            )),
+            (ProcAction::View, true) => self.problem(format!(
+                "метод записує, а доступ — «VIEW» обробки «{code}»: запис — «RUN»"
+            )),
+            _ => {}
+        }
+    }
+
+    fn report(&mut self, code: &str) {
+        let module = self.module;
+        match self.b.reports.get(code) {
+            None => self.problem(format!("звіту «{code}» не зареєстровано")),
+            Some(r) if !core(module) && !core(&r.meta.module) && r.meta.module != module => {
+                self.foreign_report = Some(finding(
+                    Check::D06,
+                    MODE,
+                    module,
+                    format!("access:method:{}", self.name),
+                    format!(
+                        "метод «{}» називає звіт «{code}» модуля «{}»: лише свій або ядровий",
+                        self.name, r.meta.module
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn switch(&mut self, p: &str, cases: &[(Option<&str>, &[Perm])]) {
+        let values = self.field(p).and_then(one_of);
+        for (v, perms) in cases {
+            if let (Some(v), Some(values)) = (v, &values)
+                && !values.iter().any(|x| x == v)
+            {
+                self.problem(format!(
+                    "значення «{v}» таблиці Switch не входить до допустимих значень параметра «{p}»"
+                ));
+            }
+            for perm in *perms {
+                if !self.has(&perm.code()) {
+                    self.problem(format!(
+                        "права «{}» таблиці Switch немає в каталозі",
+                        perm.code()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// A fixed document or catalog type that the method names: the catalog has it with the action
+    /// (`perm`; `None` if the type is of another kind), and it is the module's own or the core's
+    /// (D06).
+    fn fixed(&mut self, code: &str, owner: &str, perm: Option<PermCode>) {
+        let Some(perm) = perm else {
+            self.problem(format!("«{code}» — не той вид об'єкта для доступу"));
+            return;
+        };
+        if !self.has(&perm) {
+            self.problem(format!(
+                "права «{}» немає в каталозі: такого об'єкта чи дії немає (точний каталог)",
+                perm.as_str()
+            ));
+        }
+        if !core(self.module) && !own_marker(self.b, self.module, owner) {
+            self.problem(format!(
+                "«{code}» — об'єкт іншого модуля (D06): метод називає лише свій чи ядровий об'єкт"
+            ));
+        }
+    }
+}
+
+/// A processor's method has its processor's access.
+fn processor_methods(b: &AppBuilder, out: &mut Vec<Finding>) {
     for p in b.processors.values() {
         let Some(method) = p.method.as_deref() else {
             continue;
@@ -292,7 +359,10 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // `drill_access` is only on a report that opens by a drill-down
+}
+
+/// `drill_access` is only on a report that opens by a drill-down.
+fn drills(b: &AppBuilder, out: &mut Vec<Finding>) {
     if let Some(drills) = b.slot_ref::<crate::platform::api::access::DrillAccess>() {
         for (code, (module, _)) in &drills.0 {
             if !b.reports.get(code).is_some_and(|r| r.meta.drill_only) {
@@ -307,44 +377,5 @@ pub(crate) fn check(b: &AppBuilder, out: &mut Vec<Finding>) {
                 ));
             }
         }
-    }
-}
-
-/// Checks a fixed document or catalog type that a method of `module` names: the catalog has it with
-/// the action, and it is the module's own or the core's (D06).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one helper for two kinds of a fixed target"
-)]
-fn fixed(
-    b: &AppBuilder,
-    catalog: &AccessCatalog,
-    module: &str,
-    code: &str,
-    owner: &str,
-    kind: ObjectCodeKind,
-    doc: Option<DocAction>,
-    cat: Option<CatAction>,
-    problem: &mut dyn FnMut(String),
-) {
-    let perm = match (kind, doc, cat) {
-        (ObjectCodeKind::Document, Some(a), _) => PermCode::document(code, a),
-        (ObjectCodeKind::Catalog, _, Some(a)) => PermCode::catalog(code, a),
-        (ObjectCodeKind::Report, _, _) => PermCode::report(code),
-        (ObjectCodeKind::Document, None, _) | (ObjectCodeKind::Catalog, _, None) => {
-            problem(format!("«{code}» — не той вид об'єкта для доступу"));
-            return;
-        }
-    };
-    if catalog.index(&perm).is_none() {
-        problem(format!(
-            "права «{}» немає в каталозі: такого об'єкта чи дії немає (точний каталог)",
-            perm.as_str()
-        ));
-    }
-    if !core(module) && !own_marker(b, module, owner) {
-        problem(format!(
-            "«{code}» — об'єкт іншого модуля (D06): метод називає лише свій чи ядровий об'єкт"
-        ));
     }
 }

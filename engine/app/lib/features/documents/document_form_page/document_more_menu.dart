@@ -98,6 +98,8 @@ extension _DocumentMoreMenu on _DocumentFormPageState {
     final meta = form.meta;
     final saved = !doc.isNew;
     final basedOn = _basedOnMenuEntries(ref, form);
+    final basedOnKinds = _basedOnKinds(ref, form);
+    final noKinds = basedOnKinds is _BasedOnKnown && basedOn.isEmpty;
     final helpTopic = DocumentHelpTopic(meta.code, module: meta.module);
     AppAction? actionOf(String id) =>
         actions.where((a) => a.id == id).firstOrNull;
@@ -157,14 +159,29 @@ extension _DocumentMoreMenu on _DocumentFormPageState {
       if (copy) command(_Ids.copy, Icons.copy_outlined, 'doc-copy'),
       // «Внутрішній №» is read-only in the form: it changes here
       _changeNumberEntry(form, actionOf(_Ids.edit)),
+      ActionMenuEntry(
+        id: 'doc-requisites',
+        label: 'Реквізити сторін',
+        icon: Icons.badge_outlined,
+        onPressed: doc.isPosted && !form.editor.busy
+            ? () => unawaited(_openRequisites())
+            : null,
+        disabledReason: doc.isPosted
+            ? null
+            : 'Непроведений документ друкується з реквізитами з карток',
+      ),
       if (unpostInMenu) command(_Ids.unpost, Icons.undo, 'doc-unpost'),
       ActionMenuEntry(
         id: 'doc-based-on',
-        label: basedOn.isEmpty
+        label: noKinds
             ? 'Ввести на підставі (немає видів)'
             : 'Ввести на підставі',
-        shortcut: basedOn.isNotEmpty && basedOnKey ? basedOnShortcut : null,
+        shortcut: !noKinds && basedOnKey ? basedOnShortcut : null,
         icon: Icons.call_split,
+        disabledReason: switch (basedOnKinds) {
+          _BasedOnUnknown(:final reason) => reason,
+          _BasedOnKnown() => null,
+        },
         children: basedOn,
       ),
     ];
@@ -259,16 +276,12 @@ extension _DocumentMoreMenu on _DocumentFormPageState {
     DocumentFormContext form, {
     bool listen = true,
   }) {
-    final doc = form.doc;
-    final saved = !doc.isNew;
+    final kinds = _basedOnKinds(ref, form, listen: listen);
     return [
-      for (final o in _basedOnEntries(
-        ref,
-        doc,
-        form.meta,
-        form.editor.revision,
-        listen: listen,
-      ))
+      for (final o in switch (kinds) {
+        _BasedOnKnown(:final options) => options,
+        _BasedOnUnknown() => const <BasedOnOption>[],
+      })
         ActionMenuEntry(
           id: 'based-on-${o.type}',
           label: o.label,
@@ -276,9 +289,7 @@ extension _DocumentMoreMenu on _DocumentFormPageState {
           // the right document instead.
           icon: o.available ? null : Icons.info_outline,
           hint: o.reason,
-          // The model has no command «на підставі»: the source must be
-          // stored first.
-          onPressed: saved ? () => unawaited(_enterBasedOn(o)) : null,
+          onPressed: () => unawaited(_enterBasedOn(o)),
         ),
     ];
   }
@@ -331,40 +342,77 @@ extension _DocumentMoreMenu on _DocumentFormPageState {
         children: entry.children,
       );
 
-  /// The entries of «Ввести на підставі»: the server's options for the saved
-  /// document. While they load, for a new document or with an older server,
-  /// this is the static list of the types that name this one in `basedOn`.
-  List<BasedOnOption> _basedOnEntries(
+  /// What «Ввести на підставі» of the document in the form offers: the answer
+  /// of the server for the stored document. After a save the previous answer
+  /// stays until the new one comes, so the button and the menu do not blink.
+  _BasedOnKinds _basedOnKinds(
     WidgetRef ref,
-    Document doc,
-    DocumentTypeMeta meta,
-    int revision, {
+    DocumentFormContext form, {
     bool listen = true,
   }) {
-    final id = doc.id;
-    if (!doc.isNew && id != null) {
-      final provider = basedOnOptionsProvider((id: id, revision: revision));
-      final options = (listen ? ref.watch(provider) : ref.read(provider)).value;
-      if (options != null) return options;
+    final id = form.doc.id;
+    if (form.doc.isNew || id == null) {
+      return form.meta.isBasis
+          ? const _BasedOnUnknown(_DocumentActions._basedOnUnsaved)
+          : const _BasedOnKnown([]);
     }
-    return _basedOnStatic(ref, meta, listen: listen);
+    final provider = basedOnOptionsProvider((
+      id: id,
+      revision: form.editor.revision,
+    ));
+    final answer = listen ? ref.watch(provider) : ref.read(provider);
+    if (answer.value case final options?) {
+      _basedOnAnswer = (id: id, options: options);
+      return _BasedOnKnown(options);
+    }
+    if (_basedOnAnswer case final last? when last.id == id) {
+      return _BasedOnKnown(last.options);
+    }
+    if (!form.meta.isBasis) return const _BasedOnKnown([]);
+    return _BasedOnUnknown(
+      answer.hasError
+          ? 'Не вдалося отримати перелік видів. Відкрийте документ ще раз'
+          : 'Перелік видів ще завантажується',
+    );
   }
 
-  /// The static kinds of «Ввести на підставі»: the types that name [meta] in
-  /// `basedOn`. The server's options for a document are a subset of them (those
-  /// the user may read, `doc.basedOn.options`).
-  static List<BasedOnOption> _basedOnStatic(
-    WidgetRef ref,
-    DocumentTypeMeta meta, {
-    bool listen = true,
-  }) => [
-    for (final t
-        in (listen
-                    ? ref.watch(documentTypesProvider)
-                    : ref.read(documentTypesProvider))
-                .value ??
-            const <DocumentTypeMeta>[])
-      if (t.basedOn.contains(meta.code))
-        BasedOnOption(type: t.code, label: t.label),
-  ];
+  /// Waits for the kinds of a stored document, for Alt+B pressed right after the
+  /// form opened. Returns `false` if they cannot be read (the user sees why).
+  Future<bool> _basedOnLoaded(DocumentFormContext form) async {
+    final id = form.doc.id;
+    if (id == null ||
+        _basedOnKinds(ref, form, listen: false) is _BasedOnKnown) {
+      return true;
+    }
+    final key = (id: id, revision: form.editor.revision);
+    try {
+      await ref.read(basedOnOptionsProvider(key).future);
+    } on Object catch (error) {
+      if (mounted) showErrorSnack(context, error);
+      return false;
+    }
+    // The button and «⋮» take the kinds with the next frame.
+    await WidgetsBinding.instance.endOfFrame;
+    return true;
+  }
+}
+
+/// The kinds of documents «Ввести на підставі» offers, as far as the form knows
+/// them from the server.
+sealed class _BasedOnKinds {
+  const _BasedOnKinds();
+}
+
+final class _BasedOnKnown extends _BasedOnKinds {
+  const _BasedOnKnown(this.options);
+
+  final List<BasedOnOption> options;
+}
+
+/// Not known yet, and [reason] why: the document is not stored, or the server
+/// has not answered.
+final class _BasedOnUnknown extends _BasedOnKinds {
+  const _BasedOnUnknown(this.reason);
+
+  final String reason;
 }

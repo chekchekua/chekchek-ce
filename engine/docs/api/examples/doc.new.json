@@ -209,10 +209,10 @@
           "header": {
             "method": "BANK",
             "cashFlowItem": "$cash_flow_item:salary",
-            "period": "2026-03",
             "bankAccount": "$bank",
-            "bankAccount$": "Поточний рахунок",
+            "period": "2026-03",
             "method$": "Через банк",
+            "bankAccount$": "Поточний рахунок",
             "cashFlowItem$": "Виплата заробітної плати"
           },
           "tables": {
@@ -224,7 +224,7 @@
                 "rowOrigin": {
                   "key": "$ivanenko|661|",
                   "rule": "payroll.payment_due",
-                  "stamp": "6d4b151d7ffd5c82"
+                  "stamp": "0123456789abcdef"
                 },
                 "employee$": "Іваненко Іван Іванович",
                 "account$": "Заробітна плата (661)",

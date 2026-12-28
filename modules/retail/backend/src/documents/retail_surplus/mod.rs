@@ -12,13 +12,13 @@ pub mod print {
     pub mod retail_surplus_act;
 }
 
-use engine::acc;
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::Item;
-use engine::links::Executes;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FromBasis, Link, Remainder, Taken};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FromBasis, Link, Remainder, Taken};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
 
 use super::common::{
     GOODS_LABEL, check_store_item, path, rate_before, row_msg, s282, s285, scope_of,
@@ -33,11 +33,11 @@ use crate::queries::prices::current_price;
 use crate::queries::stock::{doc_moment, stock_balances};
 use crate::registers::{RetailStockRecord, stock_movement};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Оприбуткування лишків у магазині».
     pub RetailSurplus = "retail.surplus"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailSurplus => header = SurplusHeader, tables = SurplusTables, totals = SurplusTotals
 );
 
@@ -114,7 +114,7 @@ pub struct SurplusLine {
 
 /// The rows with the sale value and the fair value (the default when not entered).
 pub fn surplus_lines(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
     policy: &RetailPolicy,
@@ -166,7 +166,7 @@ impl DocumentType for RetailSurplusType {
             RETAIL_SURPLUS,
             "Оприбуткування лишків у магазині",
             "Оприбуткування лишків у магазинах")
-.total_labels(&[("sale", "У цінах продажу"), ("fairValue", "Справедлива вартість"), engine::meta::total_labels::TOTAL])
+.total_labels(&[("sale", "У цінах продажу"), ("fairValue", "Справедлива вартість"), module_sdk_ledger::meta::total_labels::TOTAL])
         .moves(&[RetailStockRecord::CODE])
         .number_prefix("ОЛР-")
         .based_on_type::<RetailInventory>()
@@ -183,7 +183,11 @@ impl DocumentType for RetailSurplusType {
         .tables_of::<SurplusTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let h = SurplusHeader::read_draft(&doc.header).value;
@@ -254,14 +258,15 @@ impl DocumentType for RetailSurplusType {
     }
 }
 
-/// The invariants of «Оприбуткування лишків у магазині» (`engine::typed::DocInvariants`):
-/// the store at sale prices, the rows, the fair value within the sale value.
+/// The invariants of «Оприбуткування лишків у магазині»
+/// (`module_sdk_ledger::typed::DocInvariants`): the store at sale prices, the rows, the fair value
+/// within the sale value.
 impl DocInvariants for RetailSurplus {
     type Reading = DocDraft<RetailSurplus>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -293,15 +298,13 @@ impl DocInvariants for RetailSurplus {
                         msg("не заповнено поле «Номенклатура»"),
                     )),
                 }
-                // saturate: a blank quantity is zero here and rejected just below as not positive
-                if !row.qty.unwrap_or_default().is_positive() {
+                if !row.qty.is_some_and(|value| value.is_positive()) {
                     errors.push(FieldError::new(
                         path(goods, i, f.qty),
                         msg("кількість має бути більшою за нуль"),
                     ));
                 }
-            // saturate: a blank sales value is zero here and rejected just below as not positive
-            } else if !row.sale.unwrap_or_default().is_positive() {
+            } else if !row.sale.is_some_and(|value| value.is_positive()) {
                 errors.push(FieldError::new(
                     path(goods, i, f.sale),
                     msg("вкажіть суму лишку в цінах продажу"),
@@ -331,8 +334,8 @@ impl DocInvariants for RetailSurplus {
                         l.row,
                         &format!(
                             "справедлива вартість ({}) не може перевищувати суму в цінах продажу ({})",
-                            kernel::format_amount_ua(l.fair_value),
-                            kernel::format_amount_ua(l.sale)
+                            module_sdk_ledger::kernel::format_amount_ua(l.fair_value),
+                            module_sdk_ledger::kernel::format_amount_ua(l.sale)
                         ),
                     ),
                 ));
@@ -349,7 +352,7 @@ impl FromBasis<RetailInventory> for RetailSurplus {
     fn from_basis(
         basis: &DocDraft<RetailInventory>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // The header of the count is read strictly: its store is the store of the document.

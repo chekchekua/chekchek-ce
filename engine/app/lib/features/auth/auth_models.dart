@@ -1,6 +1,7 @@
 import '../../core/format/plural.dart';
 import '../../core/json.dart';
 import '../../core/models/server_enums.g.dart';
+import '../../core/signed_in_user.dart';
 import '../../core/wire_enum.dart';
 
 /// A database's `{id, name}`.
@@ -14,31 +15,6 @@ class BaseRef {
 
   final String id;
   final String name;
-}
-
-/// The user of a session (`session.user`).
-class SessionUser {
-  const SessionUser({
-    required this.id,
-    required this.name,
-    this.hasPassword = false,
-    this.position = '',
-  });
-
-  factory SessionUser.fromJson(JsonMap json) {
-    final r = JsonReader(json);
-    return SessionUser(
-      id: r.stringOr('id', ''),
-      name: r.stringOr('name', ''),
-      hasPassword: r.boolOr('hasPassword', false),
-      position: r.stringOr('position', ''),
-    );
-  }
-
-  final String id;
-  final String name;
-  final bool hasPassword;
-  final String position;
 }
 
 /// `session` of `auth.login`, `auth.firstUser.create`, `auth.status.get`.
@@ -259,8 +235,8 @@ class UserInfo {
   final String name;
   final String position;
 
-  /// A user or the service user «Система». An AI agent is not a user: it acts
-  /// on behalf of the user who issued its token.
+  /// A user, a connected service or the service user «Система». An AI agent is
+  /// not a user: it acts on behalf of the user who issued its token.
   final UserKind kind;
   final bool hasPassword;
 
@@ -273,6 +249,9 @@ class UserInfo {
   final String? lastLoginAt;
 
   bool get isSystem => kind == UserKind.system;
+
+  /// A connected service: it has a key instead of a password and never logs in.
+  bool get isService => kind == UserKind.service;
 
   /// «Анна Коваль — головний бухгалтер».
   String get display => position.isEmpty ? name : '$name — $position';

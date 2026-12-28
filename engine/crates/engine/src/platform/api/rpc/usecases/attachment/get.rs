@@ -38,8 +38,7 @@ impl Query for AttachmentGet {
         crate::usecase::OwnerAction::Read,
         crate::usecase::Target::Via("id", super::attachment_owner),
     );
-    const DESCRIPTION: &'static str =
-        "Файл, прикріплений до документа чи елемента довідника, з вмістом";
+    const DESCRIPTION: &'static str = "Файл документа чи елемента довідника, з вмістом";
     const DETAILS: &'static str = super::DETAILS;
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];

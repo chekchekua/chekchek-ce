@@ -427,6 +427,40 @@ fn optional_based_on_keeps_registered_sources_only() {
     assert_eq!(field("month")["kind"], "PERIOD");
 }
 
+/// The form of a document shows «На підставі ▾» before the first save, when no document can be asked
+/// about yet: `isBasis` of the type says whether anything is entered on it at all.
+#[test]
+fn a_type_others_are_entered_on_is_a_basis() {
+    let entered_on = |code: &str, meta: fn(DocumentTypeMeta) -> DocumentTypeMeta| {
+        let meta = meta(DocumentTypeMeta::new(code, code, code, "test"))
+            .base_side_none("test type: the base only fills the draft")
+            .base_date(BaseDate::may_precede(
+                "test type: the base only fills the draft",
+            ));
+        FnDocument::new(meta, |_, _| Ok(MovementSet::new()))
+    };
+    let mut t = TestApp::builder()
+        .configure(move |m| {
+            m.document(plain("test_base"));
+            m.document(plain("test_optional_base"));
+            m.document(entered_on("test_entered", |meta| {
+                meta.based_on(&["test_base"])
+                    .based_on_optional(&["test_optional_base"])
+            }));
+        })
+        .build();
+    let metas = t.ok("meta.documentTypes", json!({}));
+    let is_basis = |code: &str| {
+        let metas = metas.as_array().unwrap();
+        metas.iter().find(|m| m["code"] == code).unwrap()["isBasis"].clone()
+    };
+
+    assert_eq!(is_basis("test_base"), json!(true));
+    assert_eq!(is_basis("test_optional_base"), json!(true));
+    // The key is left out of a type that nothing is entered on.
+    assert_eq!(is_basis("test_entered"), Value::Null);
+}
+
 #[test]
 fn ref_kind_is_inferred_for_references_to_document_types() {
     let mut t = TestApp::builder()

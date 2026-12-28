@@ -1,6 +1,6 @@
 //! Reports with drill-down: payroll sheet, payslip, tax report.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::common::*;

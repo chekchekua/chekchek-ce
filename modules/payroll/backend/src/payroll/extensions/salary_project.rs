@@ -4,10 +4,10 @@
 //! працівників», and the file template of the register that the bank takes
 //! ([`crate::payroll::domain::salary_register::parse_template`]; blank gives the general format).
 
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::BankAccount;
-use engine::prelude::*;
-use engine::typed::{CatalogFields, NoTables, TypedRow};
+use module_sdk_ledger::extension::{Checks, Draft, Extension, Of, Phase, Read};
+use module_sdk_ledger::kinds::BankAccount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, NoTables, TypedRow};
 
 use crate::payroll::domain::salary_register::parse_template;
 
@@ -65,7 +65,7 @@ impl Extension for SalaryProjectOnBankAccount {
 
     /// The template names known columns only (on saving the card).
     fn check(
-        _r: &dyn engine::BoundedReads,
+        _r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,

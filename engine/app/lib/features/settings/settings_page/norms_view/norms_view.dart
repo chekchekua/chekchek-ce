@@ -12,7 +12,7 @@ import '../../../../core/ui/dense_table/dense_table.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/fields/field_editor/field_editor.dart';
 import '../../../../core/ui/list_builder/list_builder.dart';
-import '../../../../shell/routes.dart';
+import '../../../../core/routes.dart';
 import '../../settings_api.dart';
 import 'norm_card_page/norm_card_page.dart';
 import 'norm_version_dialog/norm_version_dialog.dart';

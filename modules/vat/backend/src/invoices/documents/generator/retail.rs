@@ -3,25 +3,24 @@
 //! day.
 
 use chrono::NaiveDate;
-use engine::notice::Notice;
-use engine::prelude::*;
-use kernel::Rounding;
-use kernel::values::unit_codes::UnitCodes;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::prelude::*;
 
 use super::lookup::existing_for;
 use super::rows::set_sums;
 use super::{Generator, Skipped};
 
+use crate::domain::text::quoted;
 use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::documents::rows::{self as doc_rows, InvoiceRow, ROWS};
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
-use crate::invoices::queries::first_event::{self, ContractKey, EventKind, Step};
+use crate::invoices::queries::first_event::{ContractKey, Step};
 use crate::model::codes::FirstEvent;
 use crate::model::rates::{money, ua_date};
 use crate::model::reasons::ReasonType;
-use crate::rules::VatRunNotice;
-use engine::typed::{AnyDocRef, Ref};
-use engine::vat::VatRate;
+use module_sdk_ledger::typed::{AnyDocRef, Link, Ref};
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::supply::{LineChange, SupplyLine};
 
 /// A day's group of Z-reports for one tax invoice of type 11.
 pub(super) type RetailKey = (ContractKey, NaiveDate, String);
@@ -36,205 +35,278 @@ impl Generator<'_, '_> {
         date: NaiveDate,
         steps: &[Step],
     ) -> Result<()> {
-        let rates = engine::vat::VatRates::on(self.ctx, date)?;
-        let mut fresh: Vec<&Step> = Vec::new();
-        for step in steps {
-            let id = step.group.recorder;
-            // A Z-report of a shift that crosses the end of a day books the checks of each day on
-            // that day (п. 187.1 «б» ПКУ). It has a tax invoice for each day of its checks, so a
-            // tax invoice for another day of the same report does not cover this one. A tax invoice
-            // dated before the report is the invoice of such an earlier day.
-            let src_date = self.ctx.document(&id)?.date;
-            let existing: Vec<Document> =
-                existing_for(self.ctx, &self.org, TAX_INVOICE, &AnyDocRef(id))?
-                    .into_iter()
-                    .filter(|d| d.date == date || (date >= src_date && d.date >= src_date))
-                    .collect();
-            if existing.is_empty() {
-                fresh.push(step);
-            } else {
-                let numbers: Vec<String> = existing.iter().map(|d| d.number.clone()).collect();
-                self.result.skipped.push(Skipped {
-                    reason: format!(
-                        "Z-звіт уже включено до податкової накладної за щоденними підсумками {}",
-                        numbers.join(", ")
-                    ),
-                    source_document: id,
-                    doc_id: existing.first().map(|d| d.id),
-                });
-            }
-        }
+        let fresh = self.without_day_invoice(date, steps)?;
         if fresh.is_empty() {
             return Ok(());
         }
-        let mut sources = Vec::new();
+        let mut reports = Vec::new();
         for step in &fresh {
-            sources.push(self.ctx.document(&step.group.recorder)?);
+            reports.push(self.ctx.document(&step.group.recorder)?);
         }
-        // Splits the day's increase of the first event into exempt and taxed parts, the taxed part
-        // by rate (sales less the same-day returns of each rate).
-        let mut exempt_gross = Amount::ZERO;
-        let mut taxed_gross = Amount::ZERO;
-        let mut taxed_vat = Amount::ZERO;
-        let mut by_rate: Vec<(&'static str, Amount, Amount)> = Vec::new();
-        for step in &fresh {
-            let parts = step.delta_by_rate();
-            let ex: Amount = parts
-                .iter()
-                .filter(|(r, _, _)| *r == "EXEMPT")
-                .map(|(_, g, _)| *g)
-                .sum();
-            exempt_gross += ex;
-            taxed_gross += step.delta() - ex;
-            taxed_vat += step.delta_vat();
-            for (rate, gross, vat) in parts.into_iter().filter(|(r, _, _)| *r != "EXEMPT") {
-                match by_rate.iter_mut().find(|(r, _, _)| *r == rate) {
-                    Some(e) => {
-                        e.1 += gross;
-                        e.2 += vat;
-                    }
-                    None => by_rate.push((rate, gross, vat)),
-                }
-            }
-        }
-        // Takes the lines of the day as the Z-reports give them: the goods at the price of the
-        // check less the same-day returns, with the quantity, the price without VAT and the VAT
-        // that the posting booked (`engine::vat::daily_invoice`).
-        let mut lines: Vec<engine::vat::supply::SupplyLine> = Vec::new();
-        for src in &sources {
-            let own = super::templates::supply_lines_of(self.ctx, src)?;
-            lines.extend(own.into_iter().filter(|l| {
-                l.change == engine::vat::supply::LineChange::Supply
-                    // saturate: a line without its own date takes the date of its document
-                    && l.date.unwrap_or(src.date) == date
-            }));
-        }
-        // The same goods at the same price in several Z-reports of the day make one row.
-        let mut merged: Vec<engine::vat::supply::SupplyLine> = Vec::new();
-        // The units of each merged row: those each Z-report sold and took back.
-        let mut units: Vec<Vec<(UnitCodes, UnitCodes)>> = Vec::new();
-        for l in lines {
-            let own = (l.unit_codes.clone(), l.returned_codes.clone());
-            let same = merged.iter_mut().zip(&mut units).find(|(m, _)| {
-                m.item == l.item
-                    && m.description == l.description
-                    && m.code == l.code
-                    && m.rate == l.rate
-                    && m.net_price == l.net_price
-                    && m.net_price.is_some()
-            });
-            match same {
-                Some((m, of_row)) => {
-                    m.qty += l.qty;
-                    m.weight += l.weight;
-                    m.vat = m.vat.zip(l.vat).map(|(a, b)| a + b);
-                    of_row.push(own);
-                    m.unit_codes_confirmed |= l.unit_codes_confirmed;
-                }
-                None => {
-                    merged.push(l);
-                    units.push(vec![own]);
-                }
-            }
-        }
-        // The units of the same goods in the Z-reports of the day less those taken back the same
-        // day, by whichever of the reports; a unit returned and sold again is one unit.
-        for (m, of_row) in merged.iter_mut().zip(&units) {
-            m.unit_codes =
-                engine::vat::supply::units_of_day(of_row.iter().map(|(sold, back)| (sold, back)));
-        }
-        // Distributes the VAT of each rate over the merged rows again: the VATs of the same goods
-        // from several Z-reports, each within a kopeck of its amount, may add up to more than a
-        // kopeck off the VAT of the merged row, and the tax invoice would then recompute that row.
-        day_line_vats(&rates, &mut merged);
-        let (exempt_l, taxed_l): (Vec<_>, Vec<_>) =
-            merged.into_iter().partition(|l| l.rate == "EXEMPT");
+
+        let sums = DaySums::of(&fresh);
+        let (exempt, taxed): (Vec<_>, Vec<_>) = self
+            .day_lines(date, &reports)?
+            .into_iter()
+            .partition(|l| l.line.rate == VatRate::Exempt.code());
         let parts = [
-            (taxed_l, taxed_gross, taxed_vat),
-            (exempt_l, exempt_gross, Amount::ZERO),
+            (taxed, sums.taxed_gross, sums.taxed_vat),
+            (exempt, sums.exempt_gross, Amount::ZERO),
         ];
+
         for (lines, gross, vat) in parts {
             if !gross.is_positive() {
                 continue;
             }
-            let rows = if lines.is_empty() {
-                let rate = if vat.is_zero() {
-                    VatRate::Exempt
-                } else {
-                    VatRate::Twenty
-                };
-                let mut row = Row::new();
-                doc_rows::set_taken(
-                    &mut row,
-                    InvoiceRow::F.description,
-                    "Роздрібна торгівля за щоденними підсумками операцій".to_string(),
-                );
-                set_sums(&mut row, rate.code(), gross - vat, vat);
-                self.result.warnings.put(Notice::new(VatRunNotice::GeneratedWithoutGoods, format!(
-                    "ПН за щоденними підсумками від {} складено без номенклатури: заповніть товари й коди УКТ ЗЕД перед реєстрацією",
-                    ua_date(date)
-                )));
-                vec![row]
-            } else if let Some(rows) = day_rows(&lines, &by_rate, gross, vat) {
-                rows
-            } else {
-                // The lines of the Z-reports are the lines of their postings
-                // (`engine::vat::daily_invoice`), so lines that do not add up to the events of the
-                // day mean an inconsistency of the program. They never become an invoice without
-                // quantities (posting such an invoice is rejected, `daily_totals_mismatch`).
-                return Err(Error::internal(format!(
+            if self.skip_without_quantity(date, &reports, &lines) {
+                continue;
+            }
+            let lines = self.merged(date, lines)?;
+            // The lines of the Z-reports are the lines of their postings
+            // (`module_sdk_ledger::vat::daily_invoice`), so lines that do not add up to the events
+            // of the day mean an inconsistency of the program. They never become an invoice
+            // (posting such an invoice is rejected, `daily_totals_mismatch`).
+            let rows = day_rows(&lines, &sums.by_rate, gross, vat).ok_or_else(|| {
+                Error::internal(format!(
                     "товари Z-звітів за {} не збігаються з їхніми сумами й ПДВ ({} / {}): податкову накладну за щоденними підсумками не складено",
                     ua_date(date),
                     money(gross),
                     money(vat)
-                )));
-            };
-            let h = TaxInvoiceHeader::F;
-            let mut doc = Document::new(TAX_INVOICE, self.org, date);
-            if let Some(cp) = key.counterparty {
-                doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
-            }
-            if let Some(c) = key.contract {
-                doc_rows::set(&mut doc.header, h.contract, Ref::new(c));
-            }
-            doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Shipment);
-            doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::DailyTotals);
-            doc_rows::set(
-                &mut doc.header,
-                h.source_document,
-                engine::typed::Link::new(sources[0].id),
-            );
-            doc_rows::set(
-                &mut doc.header,
-                h.source_documents,
-                sources
-                    .iter()
-                    .map(|d| engine::typed::Link::new(d.id))
-                    .collect(),
-            );
-            // Makes the invoice «на підставі» a Z-report of the day. For the checks of an earlier
-            // day in a Z-report of a night shift, the invoice is not «на підставі» that report,
-            // which is dated later than its first event of that day (a base document is bound to
-            // its date); the invoice keeps only the source documents.
-            doc.based_on = sources.iter().find(|d| d.date <= date).map(|d| d.id);
-            let names: Vec<String> = sources.iter().map(|d| d.number.clone()).collect();
-            doc.comment = format!(
-                "Складено за щоденними підсумками операцій {} (п. 201.4 ПКУ): {}",
-                ua_date(date),
-                names.join(", ")
-            );
-            *doc.rows_mut(ROWS) = rows;
-            self.save(doc)?;
+                ))
+            })?;
+            let mut invoice = day_invoice(self.org, key, date, &reports);
+            *invoice.rows_mut(ROWS) = rows;
+            self.save(invoice)?;
         }
         Ok(())
     }
+
+    /// The steps whose Z-report has no tax invoice for the day `date` yet; the others are told as
+    /// skipped.
+    fn without_day_invoice<'s>(
+        &mut self,
+        date: NaiveDate,
+        steps: &'s [Step],
+    ) -> Result<Vec<&'s Step>> {
+        let mut fresh: Vec<&Step> = Vec::new();
+        for step in steps {
+            let report = step.group.recorder;
+            // A Z-report of a shift that crosses the end of a day books the checks of each day on
+            // that day (п. 187.1 «б» ПКУ). It has a tax invoice for each day of its checks, so a
+            // tax invoice for another day of the same report does not cover this one. A tax invoice
+            // dated before the report is the invoice of such an earlier day.
+            let report_date = self.ctx.document(&report)?.date;
+            let existing: Vec<Document> =
+                existing_for(self.ctx, &self.org, TAX_INVOICE, &AnyDocRef(report))?
+                    .into_iter()
+                    .filter(|d| d.date == date || (date >= report_date && d.date >= report_date))
+                    .collect();
+            if existing.is_empty() {
+                fresh.push(step);
+                continue;
+            }
+
+            let numbers: Vec<String> = existing.iter().map(|d| d.number.clone()).collect();
+            self.result.skipped.push(Skipped {
+                reason: format!(
+                    "Z-звіт уже включено до податкової накладної за щоденними підсумками {}",
+                    numbers.join(", ")
+                ),
+                source_document: report,
+                doc_id: existing.first().map(|d| d.id),
+            });
+        }
+        Ok(fresh)
+    }
+
+    /// The lines of the day as the Z-reports give them: the goods at the price of the check less
+    /// the same-day returns, with the quantity, the price without VAT and the VAT that the posting
+    /// booked (`module_sdk_ledger::vat::daily_invoice`).
+    fn day_lines(&self, date: NaiveDate, reports: &[Document]) -> Result<Vec<ReportLine>> {
+        let mut lines = Vec::new();
+        for report in reports {
+            for line in super::templates::supply_lines_of(self.ctx, report)? {
+                // saturate: a line without its own date takes the date of its document
+                if line.change == LineChange::Supply && line.date.unwrap_or(report.date) == date {
+                    lines.push(ReportLine {
+                        report: report.id,
+                        line,
+                    });
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    /// The same goods at the same price in several Z-reports make one line.
+    fn merged(&self, date: NaiveDate, lines: Vec<ReportLine>) -> Result<Vec<SupplyLine>> {
+        let rates = module_sdk_ledger::vat::VatRates::on(self.ctx, date)?;
+        let mut merged = merge_same_goods(lines.into_iter().map(|l| l.line).collect());
+        // Distributes the VAT of each rate over the merged rows again: the VATs of the same goods
+        // from several Z-reports, each within a kopeck of its amount, may add up to more than a
+        // kopeck off the VAT of the merged row, and the tax invoice would then recompute that row.
+        day_line_vats(&rates, &mut merged);
+        Ok(merged)
+    }
+
+    /// Whether the invoice of the day cannot be drawn up because a Z-report does not tell the
+    /// quantity of its goods. An invoice on the daily totals states the quantity and the price like
+    /// any other (Порядок № 1307 п. 14 last paragraph, п. 16 пп. 4, 5), and nothing but the Z-report
+    /// knows them, so the run names the Z-report and its rows instead of leaving графа 6 blank.
+    fn skip_without_quantity(
+        &mut self,
+        date: NaiveDate,
+        reports: &[Document],
+        lines: &[ReportLine],
+    ) -> bool {
+        let mut skipped = false;
+        for report in reports {
+            let rows: Vec<String> = lines
+                .iter()
+                .filter(|l| l.report == report.id && !l.line.qty.is_positive())
+                .map(|l| {
+                    format!(
+                        "рядок {} на {} — без кількості",
+                        quoted(&l.line.description),
+                        money(l.line.weight.round(Rounding::Kopeck))
+                    )
+                })
+                .collect();
+            let missing = if !rows.is_empty() {
+                rows.join("; ")
+            } else if lines.is_empty() {
+                "немає рядків товарів".to_string()
+            } else {
+                continue;
+            };
+            self.result.skipped.push(Skipped {
+                reason: format!(
+                    "Податкову накладну за щоденними підсумками {} не складено. Z-звіт {}: {missing}. Кількість і ціна в накладній обов'язкові (п. 16 Порядку № 1307, графи 6, 7): впишіть кількість у Z-звіт і сформуйте накладну ще раз",
+                    ua_date(date),
+                    report.number
+                ),
+                source_document: report.id,
+                doc_id: None,
+            });
+            skipped = true;
+        }
+        skipped
+    }
+}
+
+/// A line of the day with the Z-report that gives it.
+struct ReportLine {
+    report: Id,
+    line: SupplyLine,
+}
+
+/// The increase of the first event of a day: its exempt and its taxed part, the taxed part by rate
+/// (the sales less the same-day returns of each rate).
+struct DaySums {
+    exempt_gross: Amount,
+    taxed_gross: Amount,
+    taxed_vat: Amount,
+    /// The rate, the amount with VAT, the VAT.
+    by_rate: Vec<(&'static str, Amount, Amount)>,
+}
+
+impl DaySums {
+    fn of(steps: &[&Step]) -> DaySums {
+        let exempt_code = VatRate::Exempt.code();
+        let mut sums = DaySums {
+            exempt_gross: Amount::ZERO,
+            taxed_gross: Amount::ZERO,
+            taxed_vat: Amount::ZERO,
+            by_rate: Vec::new(),
+        };
+        for step in steps {
+            let (exempt, taxed): (Vec<_>, Vec<_>) = step
+                .delta_by_rate()
+                .into_iter()
+                .partition(|(rate, _, _)| *rate == exempt_code);
+            let exempt_gross: Amount = exempt.iter().map(|(_, gross, _)| *gross).sum();
+            sums.exempt_gross += exempt_gross;
+            sums.taxed_gross += step.delta() - exempt_gross;
+            sums.taxed_vat += step.delta_vat();
+
+            for (rate, gross, vat) in taxed {
+                match sums.by_rate.iter_mut().find(|(r, _, _)| *r == rate) {
+                    Some(of_rate) => {
+                        of_rate.1 += gross;
+                        of_rate.2 += vat;
+                    }
+                    None => sums.by_rate.push((rate, gross, vat)),
+                }
+            }
+        }
+        sums
+    }
+}
+
+/// Merges the lines of the same goods at the same price without VAT.
+fn merge_same_goods(lines: Vec<SupplyLine>) -> Vec<SupplyLine> {
+    let mut merged: Vec<SupplyLine> = Vec::new();
+    for l in lines {
+        let same = merged.iter_mut().find(|m| {
+            m.item == l.item
+                && m.description == l.description
+                && m.code == l.code
+                && m.rate == l.rate
+                && m.net_price == l.net_price
+                && m.net_price.is_some()
+        });
+        match same {
+            Some(m) => {
+                m.qty += l.qty;
+                m.weight += l.weight;
+                m.vat = m.vat.zip(l.vat).map(|(a, b)| a + b);
+            }
+            None => merged.push(l),
+        }
+    }
+    merged
+}
+
+/// The tax invoice of type 11 of the day `date` for the Z-reports `reports`, without rows.
+fn day_invoice(org: Id, key: ContractKey, date: NaiveDate, reports: &[Document]) -> Document {
+    let h = TaxInvoiceHeader::F;
+    let mut doc = Document::new(TAX_INVOICE, org, date);
+    if let Some(cp) = key.counterparty {
+        doc_rows::set(&mut doc.header, h.counterparty, Ref::new(cp));
+    }
+    if let Some(c) = key.contract {
+        doc_rows::set(&mut doc.header, h.contract, Ref::new(c));
+    }
+    doc_rows::set(&mut doc.header, h.first_event, FirstEvent::Shipment);
+    doc_rows::set_taken(&mut doc.header, h.reason_type, ReasonType::DailyTotals);
+    if let Some(first) = reports.first() {
+        doc_rows::set(&mut doc.header, h.source_document, Link::new(first.id));
+    }
+    doc_rows::set(
+        &mut doc.header,
+        h.source_documents,
+        reports.iter().map(|d| Link::new(d.id)).collect(),
+    );
+
+    // Makes the invoice «на підставі» a Z-report of the day. For the checks of an earlier day in a
+    // Z-report of a night shift, the invoice is not «на підставі» that report, which is dated later
+    // than its first event of that day (a base document is bound to its date); the invoice keeps
+    // only the source documents.
+    doc.based_on = reports.iter().find(|d| d.date <= date).map(|d| d.id);
+    let numbers: Vec<&str> = reports.iter().map(|d| d.number.as_str()).collect();
+    doc.comment = format!(
+        "Складено за щоденними підсумками операцій {} (п. 201.4 ПКУ): {}",
+        ua_date(date),
+        numbers.join(", ")
+    );
+    doc
 }
 
 /// Distributes the VAT of every rate over the lines of a day with
-/// `engine::vat::daily_invoice::line_vats`, the rule for the lines of one Z-report, keeping the VAT
-/// of the rate that the Z-reports booked. A rate whose lines do not all state their VAT is left as
-/// it is ([`day_rows`] then rejects the lines).
-fn day_line_vats(rates: &engine::vat::VatRates, lines: &mut [engine::vat::supply::SupplyLine]) {
+/// `module_sdk_ledger::vat::daily_invoice::line_vats`, the rule for the lines of one Z-report,
+/// keeping the VAT of the rate that the Z-reports booked. A rate whose lines do not all state their
+/// VAT is left as it is ([`day_rows`] then rejects the lines).
+fn day_line_vats(rates: &module_sdk_ledger::vat::VatRates, lines: &mut [SupplyLine]) {
     let mut codes: Vec<String> = lines.iter().map(|l| l.rate.clone()).collect();
     codes.sort();
     codes.dedup();
@@ -252,7 +324,7 @@ fn day_line_vats(rates: &engine::vat::VatRates, lines: &mut [engine::vat::supply
             .iter()
             .map(|&i| lines[i].weight.round(Rounding::Kopeck))
             .collect();
-        let vats = engine::vat::daily_invoice::line_vats(rates, rate, &grosses, vat);
+        let vats = module_sdk_ledger::vat::daily_invoice::line_vats(rates, rate, &grosses, vat);
         for (i, v) in idx.into_iter().zip(vats) {
             lines[i].vat = Some(v);
         }
@@ -264,7 +336,7 @@ fn day_line_vats(rates: &engine::vat::VatRates, lines: &mut [engine::vat::supply
 /// its VAT, provided the lines state their VAT and add up to the events of the day for every rate.
 /// Returns `None` otherwise.
 fn day_rows(
-    lines: &[engine::vat::supply::SupplyLine],
+    lines: &[SupplyLine],
     by_rate: &[(&'static str, Amount, Amount)],
     gross: Amount,
     vat: Amount,
@@ -318,67 +390,7 @@ fn day_rows(
             l.weight.round(Rounding::Kopeck) - line_vat,
             line_vat,
         );
-        // The VIN codes or IMEI of the units (пп. «е» п. 201.1 ПКУ), in графа 2 of the file.
-        if !l.unit_codes.is_empty() {
-            doc_rows::set(&mut row, f.unit_codes, l.unit_codes.clone());
-            if l.unit_codes_confirmed {
-                doc_rows::set(&mut row, f.unit_codes_confirmed, true);
-            }
-        }
         rows.push(row);
     }
     Some(rows)
-}
-
-/// Splits a Z-report with the sales of the day and the returns of earlier days into two steps: the
-/// sales raise the first event (a tax invoice of the day), and the returns lower it (adjustments of
-/// the invoices of their sale days). Returns `None` if the report has only one side or its events
-/// do not move the cover by «sales − returns».
-pub(super) fn split_retail(step: &Step) -> Option<(Step, Step)> {
-    let positive = |e: &first_event::Event| {
-        (e.kind == EventKind::Shipment || e.kind == EventKind::Payment) && e.gross.is_positive()
-    };
-    let (sales, returns): (Vec<_>, Vec<_>) = step.group.events.iter().cloned().partition(positive);
-    let sold: Amount = sales
-        .iter()
-        .filter(|e| e.kind == EventKind::Shipment)
-        .map(|e| e.gross)
-        .sum();
-    let returned: Amount = returns
-        .iter()
-        .filter(|e| e.kind == EventKind::Return)
-        .map(|e| -e.gross)
-        .sum();
-    if !sold.is_positive() || !returned.is_positive() || step.before + sold - returned != step.after
-    {
-        return None;
-    }
-    let mid = step.before + sold;
-    let sale = Step {
-        group: first_event::Group {
-            recorder: step.group.recorder,
-            moment: step.group.moment,
-            events: sales,
-        },
-        shipments: step.shipments + returned,
-        payments: step.payments + returned,
-        before: step.before,
-        after: mid,
-        shift: Amount::ZERO,
-        released: step.released,
-    };
-    let ret = Step {
-        group: first_event::Group {
-            recorder: step.group.recorder,
-            moment: step.group.moment,
-            events: returns,
-        },
-        shipments: step.shipments,
-        payments: step.payments,
-        before: mid,
-        after: step.after,
-        shift: Amount::ZERO,
-        released: step.released,
-    };
-    Some((sale, ret))
 }

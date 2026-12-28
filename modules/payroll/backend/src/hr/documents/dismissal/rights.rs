@@ -2,12 +2,12 @@
 //! ([`crate::hr::queries::vacation_rights`]):
 //! proposed by the working years and written off from `hr.vacation_days`.
 
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::typed::{AnyDocRef, Ref, RegisterRecord, TypedRow};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, RegisterRecord, TypedRow};
 
 use super::DismissalHeader;
 use crate::hr::model::catalogs::employee::Employee;
@@ -17,7 +17,10 @@ use crate::hr::registers::hr_vacation_days::{VACATION_DAYS, VacationDaysMove};
 
 /// `hr.dismissal`: the proposed unused days on the dismissal date (ст. 24 Закону «Про відпустки»)
 /// and the days granted in advance.
-pub fn propose_dismissal_days(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn propose_dismissal_days(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
     let f = DismissalHeader::F;
     doc.header.unset(f.unused_vacation_days_proposed);
     doc.header.unset(f.advance_vacation_days);
@@ -27,7 +30,7 @@ pub fn propose_dismissal_days(ctx: &dyn engine::BoundedReads, doc: &mut Document
     ) else {
         return Ok(());
     };
-    let Ok(emp) = Employee::load(ctx, &eid.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &eid.id())? else {
         return Ok(());
     };
     let tl = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
@@ -54,7 +57,7 @@ pub fn post_dismissal(ctx: &dyn PostingReads, doc: &Document, set: &mut Movement
     let days = doc
         .header
         .read(f.unused_vacation_days)?
-        // saturate: blank days are none (0), as the form shows them
+        // saturate: a dismissal without days of unused vacation compensates none
         .map_or(FractionalDays::ZERO, FractionalDays::from);
     let mut left = days;
     let (Some(eid), Some(date)) = (
@@ -70,6 +73,7 @@ pub fn post_dismissal(ctx: &dyn PostingReads, doc: &Document, set: &mut Movement
     let emp = Employee::load(ctx, &eid)?;
     let tl = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
     let r = rights(ctx, &doc.org, &emp, &tl, date, Some(AnyDocRef(doc.id)))?;
+
     // The compensated days are the balance rounded by the policy, and the whole balance is written
     // off: 12,4 paid as 12 leaves no 0,4, and paid as 13 leaves no −0,6.
     let unused = r.unused();
@@ -109,6 +113,7 @@ pub fn post_dismissal(ctx: &dyn PostingReads, doc: &Document, set: &mut Movement
             .expense(),
         );
     }
+
     Ok(())
 }
 
@@ -128,7 +133,7 @@ pub fn dismissal_rights_warnings(ctx: &dyn PostingReads, doc: &Document) -> Resu
     ) else {
         return Ok(out);
     };
-    let Ok(emp) = Employee::load(ctx, &eid.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &eid.id())? else {
         return Ok(out);
     };
     let tl = Timeline::load_excluding(ctx, &doc.org, &emp, Some(AnyDocRef(doc.id)))?;
@@ -190,5 +195,6 @@ pub fn dismissal_rights_warnings(ctx: &dyn PostingReads, doc: &Document) -> Resu
             ),
         )));
     }
+
     Ok(out)
 }

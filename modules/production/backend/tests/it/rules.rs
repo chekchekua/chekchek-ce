@@ -2,26 +2,10 @@
 //! entries that the module's documents always write, a defect the public API cannot produce. The
 //! legal operations are accounting scenarios.
 
-use engine::prelude::*;
-use engine::stock::{CostingProvider, StockKey};
-use engine::testing::{FnDocument, TestApp};
+use crate::common::costing_stand_in;
 use mod_production::ProductionModule;
-
-/// The provider of the costing protocol the module requires (the tests post no issues).
-struct NoCosting;
-
-impl CostingProvider for NoCosting {
-    fn preview_issues(
-        &self,
-        _: &dyn engine::BoundedReads,
-        _: &Id,
-        _: Moment,
-        lines: &[(StockKey, Qty)],
-        _: Option<&engine::typed::AnyDocRef>,
-    ) -> Result<Vec<Amount>> {
-        Ok(vec![Amount::ZERO; lines.len()])
-    }
-}
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::{FnDocument, TestApp};
 
 /// A document of the test that writes one movement of `register` built from its header.
 fn writer(
@@ -52,7 +36,7 @@ fn app() -> TestApp {
     TestApp::builder()
         .module(ProductionModule)
         .configure(|m| {
-            m.contribute::<dyn CostingProvider>(NoCosting);
+            costing_stand_in(m);
             // 5 loaves go to the warehouse at the planned cost of 100,00, without Дт 26 Кт 23.
             m.document(writer("test_output", "production.output", |doc| {
                 RegMovement::receipt("production.output")
@@ -74,7 +58,7 @@ fn app() -> TestApp {
         .build()
 }
 
-fn rolled_back(ty: &str) -> engine::testing::RpcError {
+fn rolled_back(ty: &str) -> module_sdk_ledger::testing::RpcError {
     let mut t = app();
     let org = t.org("ТОВ «Пекарня»");
     t.set_policy(org, "2026-01-01", &AccountingPolicy::default());
@@ -92,7 +76,7 @@ fn rolled_back(ty: &str) -> engine::testing::RpcError {
         .unwrap_err()
 }
 
-fn codes(err: &engine::testing::RpcError) -> Vec<String> {
+fn codes(err: &module_sdk_ledger::testing::RpcError) -> Vec<String> {
     err.data["violations"]
         .as_array()
         .map(|v| {
@@ -132,7 +116,7 @@ fn the_month_end_rules_of_production_report_an_unbalanced_month() {
     let mut t = TestApp::builder()
         .module(ProductionModule)
         .configure(|m| {
-            m.contribute::<dyn CostingProvider>(NoCosting);
+            costing_stand_in(m);
             m.document(FnDocument::new(
                 DocumentTypeMeta::new("test_month", "Тест", "Тест", "test")
                     .moves(&["production.calc"])

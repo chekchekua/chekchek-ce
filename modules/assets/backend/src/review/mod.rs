@@ -14,15 +14,17 @@
 //!
 //! The signals only read: they change no entry, balance or closing step.
 
-use engine::access::{Perm, ProcAction};
-use engine::closing::Severity;
-use engine::norms::NormGroup;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Days;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::closing::Severity;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::{
+    ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue, target,
+};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 use serde_json::json;
 
 use crate::queries::capital_waiting::waiting;
@@ -76,7 +78,7 @@ impl SignalSource for NotCommissioned {
             SUBJECTS,
         )
         .place(Section::Assets, 20)
-        .visible(engine::assets::applies())
+        .visible(module_sdk_ledger::assets::applies())
         .today()
     }
 
@@ -92,22 +94,18 @@ impl SignalSource for NotCommissioned {
             Some(d) => format!(
                 "Понад {} днів на субрахунках 152–154, найдавніше — з {}",
                 days.get(),
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ),
             None => String::new(),
         };
-        let target = Target::Report {
-            code: ASSET_LIST.to_string(),
-            params: Some(
-                [
-                    ("date".to_string(), json!(scope.today)),
-                    ("notCommissionedOnly".to_string(), json!(true)),
-                ]
-                .into(),
-            ),
-            run: true,
-        };
-        let mut v = SignalValue::new(count, text, Severity::Info, target);
+        let asset_list = target::formed_report(
+            ASSET_LIST,
+            vec![
+                ("date".to_string(), json!(scope.today)),
+                ("notCommissionedOnly".to_string(), json!(true)),
+            ],
+        );
+        let mut v = SignalValue::new(count, text, Severity::Info, asset_list);
         if let Some(d) = oldest {
             v = v.date(d).amount(amount);
         }
@@ -132,7 +130,7 @@ impl SignalSource for DepreciationRemarks {
             SUBJECTS,
         )
         .place(Section::Assets, 30)
-        .visible(engine::assets::applies())
+        .visible(module_sdk_ledger::assets::applies())
         .heavy()
     }
 
@@ -143,8 +141,7 @@ impl SignalSource for DepreciationRemarks {
             .diagnostics
             .iter()
             .filter(|d| {
-                d.severity() != Severity::Info
-                    && d.code() != engine::notice::NoticeCatalog::code(CAPITAL_REMINDER)
+                d.severity() != Severity::Info && d.code() != NoticeCatalog::code(CAPITAL_REMINDER)
             })
             .collect();
         let errors = remarks
@@ -172,10 +169,7 @@ impl SignalSource for DepreciationRemarks {
             count,
             text,
             severity,
-            Target::Processor {
-                code: DEPRECIATION_PREVIEW.to_string(),
-                period: None,
-            },
+            target::processor(DEPRECIATION_PREVIEW),
         ))
     }
 }

@@ -3,7 +3,7 @@
 
 Графік платежів, відсотки, оренда фінансова й операційна, дивіденди
 
-[← Зміст](README.md). Методів: 4; типів документів: 5; звітів: 3. Для агента те саме дає `api.module {code: "finance"}`.
+[← Зміст](README.md). Методів: 4; типів документів: 9; звітів: 3. Для агента те саме дає `api.module {code: "finance"}`.
 
 ## Типи документів
 
@@ -14,6 +14,10 @@
 | `doc:finance.lease_return` | Повернення орендованого об'єкта | так |  |
 | `doc:finance.opening` | Введення залишків за фінансовими договорами | так |  |
 | `doc:finance.dividends_accrual` | Нарахування дивідендів | так |  |
+| `doc:finance.capital_change` | Зміна статутного капіталу | так |  |
+| `doc:finance.capital_contribution` | Внесок майна до статутного капіталу | так |  |
+| `doc:finance.participant_exit` | Вихід учасника | так |  |
+| `doc:finance.interest_capitalization` | Капіталізація фінансових витрат | так |  |
 
 ## Звіти
 
@@ -49,11 +53,11 @@
 | `VALIDATION` | 1001 | Виправте поля з data.messages (pointer) і повторіть |
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 
-Приклад (Сценарій «Прострочений кредит — перенесення на 605, підвищена ставка, погашення з відсотками», крок 12):
+Приклад (Сценарій «Кредитна лінія — наступний платіж рахується з отриманої суми, а не з ліміту», крок 1):
 
 ```json
-{"contract":"$loan","date":"2026-06-30"}
-→ {"contract":"$loan","kind":"LOAN_RECEIVED","currency":"UAH","date":"2026-06-30","principal":"50000.00","principalCurrent":"0.00","principalLongTerm":"0.00","overdue":"50000.00","overdueSince":"2026-06-01","interestAccrued":"1479.45","interestToDate":"1479.45","next":null,"schedule":{"docId":"$finance.schedule:ГФ-000001:2026-03-02","date":"2026-03-02"}}
+{"contract":"$line","date":"2026-12-01"}
+→ {"contract":"$line","kind":"LOAN_RECEIVED","currency":"UAH","date":"2026-12-01","principal":"0.00","principalCurrent":"0.00","principalLongTerm":"0.00","overdue":"0.00","overdueSince":null,"interestAccrued":"0.00","interestToDate":"0.00","next":null,"schedule":{"docId":null,"date":"2026-12-01"}}
 ```
 
 ### finance.interest.calculate

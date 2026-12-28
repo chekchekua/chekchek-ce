@@ -25,8 +25,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use kernel::{AvgHeadcount, Days};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{AvgHeadcount, Days};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -40,47 +41,93 @@ use crate::hr::queries::staff_days::{Card, ListRule, StaffRules};
 /// The day an employee whose last day of work is `last` leaves the list: the first working day
 /// after it (Інструкція № 286 п. 5.5 — a dismissal on 31.12 is of the next year).
 pub fn leaves_list_on(calendar: &Calendar, last: Date) -> Date {
-    // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-    // cannot fail; the fallback is never taken
-    let mut d = last.succ_opt().unwrap_or(last);
+    let mut d = dates::next_day(last);
     for _ in 0..31 {
         if calendar.is_working_day(d) {
             return d;
         }
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
-        d = d.succ_opt().unwrap_or(d);
+        d = dates::next_day(d);
     }
     d
 }
 
-/// Headcount of a month.
+/// Headcount of a month. Only [`headcount`] counts it, so a figure in a report or in another module
+/// is always the one of Інструкція № 286; nobody else can put the numbers together:
+///
+/// ```compile_fail
+/// use mod_payroll::hr::queries::headcount::Headcount;
+/// fn forged(counted: Headcount) -> Headcount {
+///     Headcount { average_rounded: 8, ..counted }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[schemars(rename = "PayrollHeadcount")]
+#[schemars(rename = "PayrollHeadcount", description = "Headcount of a month.")]
 pub struct Headcount {
-    pub period: Period,
+    period: Period,
     // The average of Інструкція № 286 п. 3.2; JSON has it with two decimals
     // (`AvgHeadcount::hundredths`). The doc line below is the schema description in `rpc.discover`.
     /// Average number of staff, unrounded.
     #[schemars(with = "Decimal")]
-    pub average: AvgHeadcount,
+    average: AvgHeadcount,
     /// Average number of staff, rounded to a whole number (J0500111 рядок 091).
-    pub average_rounded: i64,
+    average_rounded: i64,
     /// Staff on the list on the last day of the month.
-    pub on_last_day: i64,
+    on_last_day: i64,
     /// Average number of staff with a disability, rounded to a whole number like
     /// [`Self::average_rounded`] (рядок 091.1 of J0500111 / F0500111, 101.1 of J0500110).
-    pub disabled: i64,
+    disabled: i64,
     /// Individuals employed under labour contracts on any day of the month (main and combined).
-    pub employees: i64,
+    employees: i64,
     /// Civil-law contractors with an act in the month or a contract in force.
-    pub gph: i64,
+    gph: i64,
     /// The staff on the list summed over the calendar days of the month (the numerator of
     /// [`Self::average`], unrounded). It serves the Дія Сіті headcount, which adds the gig
     /// specialists ([`crate::payroll::queries::diia::compliance::month_headcount`]).
     #[serde(skip)]
-    pub staff_days: i64,
+    staff_days: i64,
+}
+
+impl Headcount {
+    /// Average number of staff, rounded to a whole number (рядок 091 of J0500111).
+    pub fn average_rounded(&self) -> i64 {
+        self.average_rounded
+    }
+
+    /// Average number of staff with a disability, rounded to a whole number (рядок 091.1).
+    pub fn disabled(&self) -> i64 {
+        self.disabled
+    }
+
+    /// Staff on the list on the last day of the month.
+    pub fn on_last_day(&self) -> i64 {
+        self.on_last_day
+    }
+
+    /// Individuals employed under labour contracts on any day of the month.
+    pub fn employees(&self) -> i64 {
+        self.employees
+    }
+
+    /// The staff on the list summed over the calendar days of the month.
+    pub fn days_on_list(&self) -> i64 {
+        self.staff_days
+    }
+
+    /// A headcount for the tests of its JSON schema.
+    #[cfg(test)]
+    pub(crate) fn sample(period: Period) -> Self {
+        Headcount {
+            period,
+            average: AvgHeadcount::ZERO,
+            average_rounded: 0,
+            on_last_day: 0,
+            disabled: 0,
+            employees: 0,
+            gph: 0,
+            staff_days: 0,
+        }
+    }
 }
 
 /// Headcount of an organization for a month.
@@ -91,6 +138,7 @@ pub fn headcount(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Headcoun
     let mut disabled_days = 0_i64;
     let mut employees = BTreeSet::new();
     let mut gph = BTreeSet::new();
+
     // The main records of each person, with the person's card (for the disability): a person counts
     // once a day by any of them ([`staff_days`]).
     let mut persons: BTreeMap<String, Vec<(Employee, Timeline, PersonInfo)>> = BTreeMap::new();
@@ -140,10 +188,12 @@ pub fn headcount(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Headcoun
         }
     }
     let month_days = Days::new(i64::from(p.days()));
+
     // saturate: a month has 28–31 days, and `AvgHeadcount::of` is `None` only when there are no
     // days
     let average = AvgHeadcount::of(total, month_days).unwrap_or(AvgHeadcount::ZERO);
-    // saturate: as above, a month has 28–31 days
+
+    // saturate: the same days of the month
     let disabled = AvgHeadcount::of(disabled_days, month_days).unwrap_or(AvgHeadcount::ZERO);
     Ok(Headcount {
         period: p,
@@ -157,6 +207,8 @@ pub fn headcount(ctx: &dyn PostingReads, org: &Id, p: Period) -> Result<Headcoun
     })
 }
 
+/// Whether the person works under a civil-law contract in the month (Порядок № 4, рядок 05: «за
+/// якими здійснюється нараховування доходу за ознакою 102»), so a licence does not count.
 fn has_gph_contract(ctx: &dyn PostingReads, emp: &Employee, p: Period) -> Result<bool> {
     if ctx
         .app()
@@ -170,6 +222,9 @@ fn has_gph_contract(ctx: &dyn PostingReads, emp: &Employee, p: Period) -> Result
             && let (Some(f), Some(t)) = (c.data.get_date("from")?, c.data.get_date("to")?)
             && f <= p.last_day()
             && p.first_day() <= t
+            && c.data_draft::<crate::payroll::GphContractData>()
+                .strict()?
+                .is_for_works()
         {
             return Ok(true);
         }

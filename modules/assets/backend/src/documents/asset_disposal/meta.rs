@@ -3,24 +3,32 @@
 //! pays to, the account of the buyer's debt, the account and items of the residual value, the month
 //! depreciation flag and the table of assets.
 
-use engine::analytics::CostAddress;
-use engine::assets::FixedAsset;
-use engine::cash::receiving::receiving_account_field;
-use engine::core_catalogs::{IncomeItem, SALE_CONTRACTS};
-use engine::kinds::{BankAccount, Contract, Counterparty, ExpenseItem};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocOperation, DocTables, DocTotals, FieldEnum, Kind, Ref};
-use engine::vat::VatRate;
-use kernel::Percent;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::caps::BasisDeal;
+use module_sdk_ledger::cash::receiving;
+use module_sdk_ledger::cash::receiving::receiving_account_field;
+use module_sdk_ledger::core_catalogs::{IncomeItem, SALE_CONTRACTS};
+use module_sdk_ledger::kernel::Percent;
+use module_sdk_ledger::kinds::{BankAccount, Contract, Counterparty, Division, ExpenseItem};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{
+    DocFields, DocOperation, DocTables, DocTotals, FieldEnum, Kind, Ref,
+};
+use module_sdk_ledger::vat::VatRate;
 
 use super::{AssetDisposal, DISPOSAL, RESIDUAL_ACCOUNT_TEXT};
 use crate::documents::common::{ContractCurrencyFields, VatLine, only_when};
-use crate::documents::{ASSETS_LABEL, AssetCommissioning, AssetHeldForSale, AssetOpening};
+use crate::documents::{
+    ASSETS_LABEL, AssetCommissioning, AssetCount, AssetHeldForSale, AssetOpening,
+};
 use crate::model::choice::{AssetState, asset_choices};
 use crate::registers::{HeldRecord, InUseRecord, SuspendedRecord, TaxRecord};
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     AssetDisposal => header = DisposalHeader, tables = DisposalTables, totals = DisposalTotals
 );
 
@@ -57,14 +65,12 @@ fn sale_choices(f: FieldMeta) -> FieldMeta {
 }
 
 /// The account the buyer pays to, printed in the act of transfer (the core rule
-/// `engine::cash::receiving`): a field of the core, shown for a sale.
+/// `module_sdk_ledger::cash::receiving`): a field of the core, shown for a sale.
 fn receiving_account(_f: FieldMeta) -> FieldMeta {
-    receiving_account_field(engine::cash::receiving::RECEIVING_ACCOUNT_RULE).visible_when(
-        Condition::field_in(
-            DisposalHeader::F.kind.name(),
-            &[DisposalOpKind::Sale.code()],
-        ),
-    )
+    receiving_account_field(receiving::RECEIVING_ACCOUNT_RULE).visible_when(Condition::field_in(
+        DisposalHeader::F.kind.name(),
+        &[DisposalOpKind::Sale.code()],
+    ))
 }
 
 /// The account of the buyer's debt for a sale.
@@ -81,14 +87,14 @@ pub enum DebtAccount {
     OtherDebtors,
 }
 
-/// «Адреса витрат» of the residual value: the account (a sub-account of class 9 with expense items)
-/// and the expense item.
+/// «Адреса витрат» of the residual value: the account (a sub-account of class 9 with expense
+/// items), the expense item and the division.
 fn residual_address(f: FieldMeta) -> FieldMeta {
     f.address_account(|a| {
         a.hint("Якщо не заповнено: 943 — для продажу, 976 — для ліквідації")
             .choice(ChoiceParam::values("$account", &["9"]).message(RESIDUAL_ACCOUNT_TEXT))
             .choice(
-                ChoiceParam::value(engine::meta::LEAF_PARAM, json!(true))
+                ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, json!(true))
                     .message(RESIDUAL_ACCOUNT_TEXT),
             )
             .choice(
@@ -106,6 +112,7 @@ fn residual_address(f: FieldMeta) -> FieldMeta {
                 )
         },
     )
+    .address_part::<Division>("Підрозділ", |p| p.hint("Лише для рахунку 91"))
     .derived_part(
         super::RESIDUAL_ACCOUNT_RULE,
         "account",
@@ -157,7 +164,7 @@ pub struct DisposalHeader {
     /// («Для продажу вкажіть покупця»).
     #[field(
         label = "Покупець",
-        ctor = engine::core_catalogs::counterparty_ref(DisposalOp::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(DisposalOp::F.contract.name()),
         hint = "Заповнюється для продажу",
         visible_when(Condition::field_in(Self::F.kind, &[DisposalOpKind::Sale.code()])),
         party(role = BUYER, settles)
@@ -197,6 +204,14 @@ pub struct DisposalHeader {
     pub accrue_depreciation: Option<bool>,
     #[field(label = "Підстава вибуття")]
     pub reason: Option<String>,
+    /// The words of the commission printed in the act of write-off instead of the standard ones
+    /// (Закон № 996-XIV ст. 9 ч. 2: the contents of the operation).
+    #[field(
+        label = "Технічний стан, висновок комісії",
+        hint = "Друкується в акті на списання замість типового висновку. Порожньо — для ліквідації: об'єкти непридатні й підлягають розбиранню; для нестачі (рахунок 947): об'єктів немає в наявності",
+        visible_when(Condition::field_in(Self::F.kind, &[DisposalOpKind::Liquidation.code()]))
+    )]
+    pub conclusion: Option<String>,
     /// ПКУ п. 189.9: blank means none (a liquidation that the payer decided on is a supply).
     #[field(
         label = "Підстава без податкових зобов'язань з ПДВ",
@@ -423,30 +438,34 @@ pub(super) fn meta() -> DocumentTypeMeta {
         "Вибуття необоротних активів",
         "Вибуття необоротних активів",)
 .total_labels(&[
-        engine::meta::total_labels::AMOUNT,
-        engine::meta::total_labels::VAT,
+        total_labels::AMOUNT,
+        total_labels::VAT,
         ("totalUah", "Усього, грн"),
         ("residual", "Залишкова вартість"),
     ])
 .total_duplicate("total", "Усього", "residual").moves(&[
-        engine::settlements::REGISTER,
-        engine::vat::VAT_EVENTS,
+        module_sdk_ledger::settlements::REGISTER,
+        module_sdk_ledger::vat::VAT_EVENTS,
         InUseRecord::CODE,
         HeldRecord::CODE,
         TaxRecord::CODE,
         SuspendedRecord::CODE,
     ])
     .number_prefix("ВНА-")
+    // The sale of an asset is a first event of its seller (п. 187.1 ПКУ).
+    .capability(Cap::VatFirstEvent(Side::Customer))
+    .capability(Cap::AssetSale)
     .based_on_type::<AssetCommissioning>()
     .based_on_type::<AssetOpening>()
     .based_on_type::<AssetHeldForSale>()
+    .based_on_type::<AssetCount>()
     // An asset is disposed of after the base document brought it into its state (П(С)БО 7 п. 33).
     .base_date(BaseDate::consumes("вибуває об'єкт, що перебуває в обліку з дати цього документа"))
     // The base documents have no side (the buyer of a sale is entered in the disposal itself). The
     // base fills the assets, and the form ОЗ-3 names it as «Документ-підстава».
     .base_side_none("the bases have no side (the buyer of a sale is entered in the disposal itself): the base only fills the assets and is named as «Документ-підстава» of ОЗ-3")
     // The cards of the asset name no deal: a sale settles the balance of its contract.
-    .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+    .capability(module_sdk_ledger::Cap::Basis(BasisDeal::Fills))
     .header_of::<DisposalHeader>()
     // Semantic groups: the kind, the buyer and the contract of a sale have no group
     .facet(
@@ -458,6 +477,6 @@ pub(super) fn meta() -> DocumentTypeMeta {
             h.accrue_depreciation.name(),
         ],
     )
-    .facet("Підстава", &[h.reason.name()])
+    .facet("Підстава", &[h.reason.name(), h.conclusion.name()])
     .tables_of::<DisposalTables>()
 }

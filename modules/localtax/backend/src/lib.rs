@@ -16,7 +16,7 @@
 //!   (`localtax.rate_present`).
 //! * [`registers`]: settlements with the budget by community, `localtax.settlements`. A payment
 //!   names its community (through an extension of the bank payment; the payee comes from the
-//!   extension point `engine::ports::BudgetPayee`, [`ports`]).
+//!   extension point `module_sdk_ledger::ports::BudgetPayee`, [`ports`]).
 //! * [`extensions`]: what the module adds to objects of the core and other modules, one file per
 //!   target: the vehicle section «Транспортний податок», the local tax flag, the taxable objects of
 //!   a fixed asset, the community of a bank payment.
@@ -46,6 +46,7 @@ pub mod closing;
 pub mod documents;
 pub mod domain;
 pub mod extensions;
+mod help_pages;
 pub mod model;
 pub mod ports;
 mod print;
@@ -59,7 +60,9 @@ mod sections;
 pub mod setup;
 pub mod usecases;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+
+module_sdk_ledger::sdk_requirement!(pub SDK = "2.x");
 
 /// The `localtax` module.
 pub struct LocalTaxModule;
@@ -67,18 +70,22 @@ pub struct LocalTaxModule;
 impl Module for LocalTaxModule {
     /// Owns the methods `localtax.*`; provides the payee of the payments to a budget (the
     /// community of a local tax) and uses the usage of fixed assets when an application has it.
-    fn manifest(&self) -> engine::Manifest {
-        engine::Manifest::new(model::MODULE, "Місцеві податки")
+    fn manifest(&self) -> module_sdk_ledger::Manifest {
+        module_sdk_ledger::Manifest::new(model::MODULE, "Місцеві податки")
             .applies_to_all("місцеві податки — за даними довідників земельних ділянок, нерухомості й транспорту (A7): довідники веде будь-яка організація")
                 .version(env!("CARGO_PKG_VERSION"))
         .summary("Земля, нерухомість, транспорт")
         // The text explains why the module has no api.guide recipe and where an agent should
         // look instead (D13).
         .without_guide("рецепта ще немає; шлях — api.module localtax: localtax.calendar.get, звіт localtax.settlements")
-        .uses::<dyn engine::ports::AssetUsage>()
+        .uses::<dyn module_sdk_ledger::ports::AssetUsage>()
+        // The dividends and the purchases from natural persons are left out of the taxes paid that
+        // reduce the minimum tax liability (`queries::minimum_tax`).
+        .gathers::<dyn module_sdk_ledger::ports::PersonIncome>()
     }
 
     fn register(&self, m: &mut ModuleBuilder<'_>) {
+        help_pages::register(m);
         model::register(m);
         registers::register(m);
         rules::register(m);

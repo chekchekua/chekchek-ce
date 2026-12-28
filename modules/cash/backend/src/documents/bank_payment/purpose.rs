@@ -3,20 +3,28 @@
 //! the VAT in the amount. The bank rejects a payment instruction without a purpose (Інструкція НБУ
 //! № 163). The payee's IBAN follows the counterparty card the same way.
 
-use engine::prelude::*;
-use engine::vat::Treatment;
-use engine::vat::payment::RatePart;
-use kernel::CurAmount;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::calendar::PaymentCount;
+use module_sdk_ledger::core_catalogs::CounterpartyKind;
+use module_sdk_ledger::core_catalogs::paid_settlement;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::main_contract;
+use module_sdk_ledger::vat::Treatment;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::payment::RatePart;
 
-use engine::typed::{Currencies, FieldId, Ref, TypedRow};
+use module_sdk_ledger::typed::{Currencies, FieldId, Ref, TypedRow};
 
 use super::BANK_PAYMENT;
 use super::model::{BankPaymentHeader, BankPaymentOp, BankPaymentOpDraft};
+use super::tax_payee::{self, DIVIDEND_TAXES, IncomePaid, WAGE_TAXES};
 use crate::documents::money_common::model::BankRequisites;
 use crate::documents::money_common::shared::amount_of;
 use crate::documents::money_common::{payment_vat_treatment, vat_in_amount, vat_parts_in_amount};
 use crate::model::ops::Op;
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 /// The text of a payment detail field, `""` when blank; a damaged value is reported as an error on
 /// the field.
@@ -52,7 +60,7 @@ pub(crate) fn fill_purpose(ctx: &dyn BoundedReads, doc: &mut Document) -> Result
 
 /// « згідно з договором № П-12 від 15.12.2024» for the contract of the document (its name when
 /// it has no number), an empty string without a contract.
-fn contract_clause(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<String> {
+fn contract_clause(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<String> {
     let Some(item) = (match doc.header.read(BankPaymentOp::F.contract) {
         Ok(Some(r)) => ctx.catalog_item_opt(&r.id())?,
         _ => None,
@@ -62,11 +70,11 @@ fn contract_clause(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Str
     // «Основний договір» without a number and a date means «без окремого договору». Like the print
     // forms, the payment instruction does not refer to a contract that does not exist (a reference
     // to the basis is an additional detail, Закон № 996-XIV ст. 9 ч. 2).
-    if !engine::settlements::main_contract::printed(&item)? {
+    if !main_contract::printed(&item)? {
         return Ok(String::new());
     }
     let card = item
-        .data_draft::<engine::core_catalogs::ContractData>()
+        .data_draft::<module_sdk_ledger::core_catalogs::ContractData>()
         .strict()?;
     // saturate: a contract without a number gives a blank one, and the purpose then names the
     // contract
@@ -79,6 +87,27 @@ fn contract_clause(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Str
         None => String::new(),
     };
     Ok(format!(" згідно з договором № {}{date}", number.trim()))
+}
+
+/// Whether the payment `doc` of `amount` is a transfer in a currency to a nonresident. Its purpose
+/// is what the payer wrote (Інструкція НБУ № 163 розд. II п. 41): the program adds no VAT clause.
+/// The payee pays no Ukrainian VAT, a refund to a foreign buyer is no supply (п. 185.1 ПКУ), and the
+/// text of a transfer abroad is in Latin letters.
+pub(crate) fn is_transfer_abroad(
+    ctx: &dyn BoundedReads,
+    doc: &Document,
+    amount: CurAmount,
+) -> Result<bool> {
+    if amount.currency().is_uah() {
+        return Ok(false);
+    }
+    let Some(party) = doc.header.read(BankPaymentOp::F.counterparty)? else {
+        return Ok(false);
+    };
+    match ctx.catalog_item_opt(&party.id())? {
+        Some(card) => CounterpartyKind::nonresident(&card),
+        None => Ok(false),
+    }
 }
 
 /// Returns «, у т. ч. ПДВ 20 % — 10 000,00 грн» (or «, без ПДВ» with its basis) for a payment that
@@ -94,12 +123,12 @@ fn contract_clause(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Str
 /// The purpose of a payment instruction is free text (Інструкція НБУ № 163, розд. II п. 37 пп. 5,
 /// п. 41: the payer decides how complete it is). The VAT clause is a custom of business practice,
 /// not a requirement of ПКУ.
-fn vat_clause(ctx: &dyn engine::BoundedReads, doc: &Document, op: Op) -> Result<String> {
+fn vat_clause(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document, op: Op) -> Result<String> {
     // Takes the amount in the account currency; if it is blank, there is no clause.
     let Some(amount) = amount_of(ctx, &BANK_PAYMENT, doc)? else {
         return Ok(String::new());
     };
-    if !amount.is_positive() {
+    if !amount.is_positive() || is_transfer_abroad(ctx, doc, amount)? {
         return Ok(String::new());
     }
     let rate = doc.header.read(BankPaymentOp::F.vat_rate)?;
@@ -115,12 +144,12 @@ fn vat_clause(ctx: &dyn engine::BoundedReads, doc: &Document, op: Op) -> Result<
 }
 
 /// The VAT clause of a payment instruction purpose for the VAT `vat` of the amount: the core's
-/// shared clause (`engine::vat::vat_clause`), such as «у т. ч. ПДВ 20 % — 200,00 грн», «без ПДВ»
-/// and so on. For goods of several rates (`parts`, [`vat_parts_in_amount`]) it names the VAT of
-/// each taxed rate, the highest rate first: «у т. ч. ПДВ 20 % — 10,00 грн, 7 % — 3,50 грн», which
-/// adds up to the same sum as «У т.ч. ПДВ» (п. 193.1 ПКУ, п. 16 Порядку № 1307; a part at a zero
-/// rate or exempt has no VAT and is not named). If only one of the parts has VAT, the clause is
-/// that of its rate.
+/// shared clause (`module_sdk_ledger::vat::vat_clause`), such as «у т. ч. ПДВ 20 % — 200,00 грн»,
+/// «без ПДВ» and so on. For goods of several rates (`parts`, [`vat_parts_in_amount`]) it names the
+/// VAT of each taxed rate, the highest rate first: «у т. ч. ПДВ 20 % — 10,00 грн, 7 % — 3,50 грн»,
+/// which adds up to the same sum as «У т.ч. ПДВ» (п. 193.1 ПКУ, п. 16 Порядку № 1307; a part at a
+/// zero rate or exempt has no VAT and is not named). If only one of the parts has VAT, the clause
+/// is that of its rate.
 pub(crate) fn purpose_vat_clause(t: &Treatment, vat: CurAmount, parts: &[RatePart]) -> String {
     let currency = vat.currency();
     // A part with VAT and the place of its code among the columns of the rates: «20», «14», «7».
@@ -128,14 +157,14 @@ pub(crate) fn purpose_vat_clause(t: &Treatment, vat: CurAmount, parts: &[RatePar
         .iter()
         .filter(|p| p.vat.is_positive())
         .filter_map(|p| {
-            let rate = engine::vat::VatRate::parse(&p.rate).filter(|r| r.is_taxed())?;
-            let place = engine::vat::VatRate::ALL.iter().position(|r| *r == rate)?;
+            let rate = VatRate::parse(&p.rate).filter(|r| r.is_taxed())?;
+            let place = VatRate::ALL.iter().position(|r| *r == rate)?;
             Some((p, place))
         })
         .collect();
     match taxed.as_slice() {
-        [] => engine::vat::vat_clause(t, vat.amount(), currency.as_str()),
-        [(one, _)] => engine::vat::vat_clause(
+        [] => module_sdk_ledger::vat::vat_clause(t, vat.amount(), currency.as_str()),
+        [(one, _)] => module_sdk_ledger::vat::vat_clause(
             &t.clone().with_rate(&one.rate),
             vat.amount(),
             currency.as_str(),
@@ -176,11 +205,11 @@ pub(crate) fn fill_iban(ctx: &dyn BoundedReads, doc: &mut Document, op: Option<O
         doc.header.unset(f.counterparty_iban_auto);
         return Ok(());
     }
-    let counterparty_iban = |r: Ref<engine::kinds::Counterparty>| -> Result<String> {
+    let counterparty_iban = |r: Ref<module_sdk_ledger::kinds::Counterparty>| -> Result<String> {
         Ok(ctx
             .catalog_item_opt(&r.id())?
             .and_then(|c| {
-                c.data_draft::<engine::core_catalogs::CounterpartyData>()
+                c.data_draft::<module_sdk_ledger::core_catalogs::CounterpartyData>()
                     // saturate(input): `fill_iban` reads unsaved input (a form, a card or a draft);
                     // the generic check on save reports a malformed field
                     .value
@@ -227,10 +256,9 @@ pub(crate) fn fill_iban(ctx: &dyn BoundedReads, doc: &mut Document, op: Option<O
 fn tax_payee_iban(
     ctx: &dyn BoundedReads,
     doc: &Document,
-    counterparty: Option<Ref<engine::kinds::Counterparty>>,
-    counterparty_iban: impl Fn(Ref<engine::kinds::Counterparty>) -> Result<String>,
+    counterparty: Option<Ref<module_sdk_ledger::kinds::Counterparty>>,
+    counterparty_iban: impl Fn(Ref<module_sdk_ledger::kinds::Counterparty>) -> Result<String>,
 ) -> Result<String> {
-    use super::tax_payee;
     let card = match counterparty {
         Some(r) => counterparty_iban(r)?,
         None => String::new(),
@@ -257,7 +285,10 @@ pub(crate) fn recalc(ctx: &dyn BoundedReads, doc: &mut Document, op: Option<Op>)
 }
 
 /// Name of the catalog item of a reference, if any.
-fn ref_name<T>(ctx: &dyn engine::BoundedReads, r: Option<Ref<T>>) -> Result<Option<String>> {
+fn ref_name<T>(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    r: Option<Ref<T>>,
+) -> Result<Option<String>> {
     Ok(match r {
         Some(r) => ctx.catalog_item_opt(&r.id())?.map(|i| i.name),
         None => None,
@@ -279,57 +310,14 @@ fn default_purpose(ctx: &dyn BoundedReads, doc: &Document) -> Result<Option<Stri
     };
     Ok(match op {
         BankPaymentOpDraft::TaxPayment { tax, .. } => {
-            let Some(tax) = (match tax {
+            let tax = match tax {
                 Some(r) => ctx.catalog_item_opt(&r.id())?,
                 None => None,
-            }) else {
-                return Ok(None);
             };
-            // The single tax group on the date determines the period of the payer's own taxes.
-            let group = match ctx.tax_profile(&doc.org, doc.date).map(|p| p.tax_system) {
-                Ok(engine::TaxSystem::SingleTax { group }) => Some(group),
-                _ => None,
-            };
-            use crate::documents::bank_payment::tax_payee::{
-                DIVIDEND_TAXES, IncomePaid, WAGE_TAXES,
-            };
-            // Takes the income paid that day, with which the PDFO, the military levy and the ESV
-            // are paid: the months of the wages and the dividends the tax was withheld from (see
-            // `tax_payee::tax_period`).
-            let wage_months = match ctx.port::<dyn engine::ports::WagePayments>() {
-                Some(p) if WAGE_TAXES.contains(&tax.code.as_str()) => {
-                    p.months_paid_on(ctx, &doc.org, doc.date)?
-                }
-                _ => Vec::new(),
-            };
-            let dividends = DIVIDEND_TAXES.contains(&tax.code.as_str())
-                && crate::documents::money_common::dividends::paid_with_tax_withheld(
-                    ctx,
-                    &doc.org,
-                    doc.date,
-                    engine::typed::Ref::new(tax.id),
-                )?;
-            let vat_return = if tax.code == "vat" {
-                Some(
-                    engine::tax_profile::vat_return_period_paid_on(ctx, &doc.org, doc.date)?
-                        .short_label(),
-                )
-            } else {
-                None
-            };
-            let paid = IncomePaid {
-                wage_months,
-                dividends,
-                vat_return,
-            };
-            // The 10 days to pay the single tax count from the unmoved deadline unless the policy
-            // option `tax.paymentDueFromMovedDeadline` says otherwise.
-            let count =
-                engine::calendar::PaymentCount::of_policy(&ctx.policy(&doc.org, doc.date)?)?;
-            let cal = engine::calendar::NormCalendar::load(ctx)?;
-            Some(crate::documents::bank_payment::tax_payee::tax_purpose(
-                &cal, &tax, doc.date, group, &paid, count,
-            )?)
+            match tax {
+                Some(tax) => Some(purpose_of_tax(ctx, doc, &tax)?),
+                None => None,
+            }
         }
         BankPaymentOpDraft::SupplierPayment { .. } => Some(format!(
             "Оплата за товари (роботи, послуги){}{}",
@@ -382,5 +370,62 @@ fn default_purpose(ctx: &dyn BoundedReads, doc: &Document) -> Result<Option<Stri
         }
         // «Інше списання»: the purpose is entered by the accountant
         BankPaymentOpDraft::OtherExpense { .. } => None,
+    })
+}
+
+/// The purpose of a tax payment: the tax and the period it is paid for
+/// ([`tax_payee::tax_purpose`]).
+fn purpose_of_tax(ctx: &dyn BoundedReads, doc: &Document, tax: &CatalogItem) -> Result<String> {
+    // The module that keeps the calendar of the tax knows the quarter still owed.
+    if let Some(port) = ctx.port::<dyn module_sdk_ledger::ports::OwnTaxDebt>()
+        && let Some(period) = port.paid_period(ctx, doc, tax)?
+    {
+        return Ok(tax_payee::purpose_of_quarter(tax, doc.date, &period));
+    }
+
+    // The single tax group on the date determines the period of the payer's own taxes. A period
+    // without an accounting policy yet is no reason to refuse the form: the purpose names no group.
+    let profile = module_sdk_ledger::unless_refused(ctx.tax_profile(&doc.org, doc.date))?;
+    let group = match profile.map(|p| p.tax_system) {
+        Some(module_sdk_ledger::TaxSystem::SingleTax { group }) => Some(group),
+        Some(_) | None => None,
+    };
+    let paid = income_paid(ctx, doc, tax)?;
+    // The 10 days to pay the single tax count from the unmoved deadline unless the policy option
+    // `tax.paymentDueFromMovedDeadline` says otherwise.
+    let count = PaymentCount::of_policy(&ctx.policy(&doc.org, doc.date)?)?;
+    let calendar = NormCalendar::load(ctx)?;
+    tax_payee::tax_purpose(&calendar, tax, doc.date, group, &paid, count)
+}
+
+/// The income paid that day, with which the PDFO, the military levy and the ESV are paid: the
+/// months of the wages and the dividends the tax was withheld from (see
+/// [`tax_payee::tax_period`]); for the VAT, the return it is paid by.
+fn income_paid(ctx: &dyn BoundedReads, doc: &Document, tax: &CatalogItem) -> Result<IncomePaid> {
+    let code = tax.code.as_str();
+    let wage_months = match ctx.port::<dyn module_sdk_ledger::ports::WagePayments>() {
+        Some(wages) if WAGE_TAXES.contains(&code) => {
+            wages.months_paid_on(ctx, &doc.org, doc.date)?
+        }
+        _ => Vec::new(),
+    };
+    let dividends = DIVIDEND_TAXES.contains(&code)
+        && crate::documents::money_common::dividends::paid_with_tax_withheld(
+            ctx,
+            &doc.org,
+            doc.date,
+            Ref::new(paid_settlement(ctx, tax)?.id()),
+        )?;
+    let vat_return = if code == "vat" {
+        let period =
+            module_sdk_ledger::tax_profile::vat_return_period_paid_on(ctx, &doc.org, doc.date)?;
+        Some(period.short_label())
+    } else {
+        None
+    };
+    Ok(IncomePaid {
+        wage_months,
+        dividends,
+        vat_return,
     })
 }

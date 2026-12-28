@@ -1,8 +1,9 @@
-//! The catalog of notices of the module (the framework is `engine::notice`). The codes are
+//! The catalog of notices of the module (the framework is `module_sdk_ledger::notice`). The codes
+//! are
 //! `retail.<name>`: the warnings of the retail documents and the diagnostics of the closing steps
 //! `retail.checks`, `retail.markup` and `retail.transit_check`.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// Why the program warns about a Z-report that changed the books after it was valued.
 const REVALUED_LATER: &str = "Документ розраховано за залишками 282 і 285, які відтоді змінилися: \
@@ -19,7 +20,7 @@ const WRITEOFF_MARK: Fix = Fix::field(
     "Позначте «ПЗ з ПДВ» у рядку або, якщо причину підтверджено документами, лишіть рядок без позначки",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `retail`.
     pub enum RetailNotice {
         /// 285 «Торгова націнка» typed in a manual operation (or as the corresponding account of
@@ -39,19 +40,21 @@ engine::notices! {
 
         // ── the closing ──────────────────────────────────────────────────────────────────────
         /// `retail.transit_check`: money in transit (333) not reimbursed by the bank within the
-        /// days of the policy (`retail.transitDays`), FIFO by the oldest debit.
+        /// days of the policy (`retail.transitDays`); a refund settles the document of its sum, else
+        /// the oldest debit.
         TransitOverdue = "retail.transit_overdue" => NoticeSpec {
             label: "Кошти в дорозі не відшкодовано вчасно",
             kind: NoticeKind::Warning,
             condition: "На кінець місяця на рахунку 333 лишається сума, внесена раніше, ніж за \
                         строк відшкодування еквайрингу облікової політики до кінця місяця, — \
-                        після того як відшкодування банку погасили найстаріші суми",
+                        після того як кожне відшкодування банку погасило документ на ту саму суму, а \
+                        решта — найстаріші суми",
             norm: NoticeNorm::Program {
                 reason: "Сума, яку банк-еквайр чи інкасатор не зарахував у строк, — ознака, що \
                          кошти не надійшли або надходження на рахунок не введено",
             },
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyReceipt(engine::cash::HolderKind::Bank).code(),
+                module_sdk_ledger::caps::Cap::MoneyReceipt(module_sdk_ledger::cash::HolderKind::Bank).code(),
                 "Звірте виписку банку з Z-звітами й оформіть надходження на банківський рахунок або внесення готівки на рахунок",
             ),
         },
@@ -160,7 +163,7 @@ engine::notices! {
                         Z-звіту",
             norm: NoticeNorm::law("ПКУ", "п. 188.1"),
             fix: Fix::document_with(
-                engine::caps::Cap::TaxInvoice(engine::settlements::Side::Customer).code(),
+                module_sdk_ledger::caps::Cap::TaxInvoice(module_sdk_ledger::settlements::Side::Customer).code(),
                 "Перевірте знижки; за потреби складіть податкову накладну на різницю між ціною придбання і ціною продажу",
             ),
         },
@@ -270,6 +273,18 @@ engine::notices! {
             norm: NoticeNorm::law("ПКУ", "пп. «г» п. 198.5"),
             fix: WRITEOFF_MARK,
         },
+        /// The kind of a row of a write-off contradicts the reason of its header.
+        LossKindAgainstReason = "retail.loss_kind_against_reason" => NoticeSpec {
+            label: "Вид списання рядка суперечить причині",
+            kind: NoticeKind::Warning,
+            condition: "У «Списанні товарів у роздробі» причина «Псування», а рядок — нестача",
+            norm: NoticeNorm::law("ПКУ", "п. 198.5"),
+            fix: Fix::field(
+                "retail.writeoff",
+                "goods.kind",
+                "Виберіть у рядку вид списання, який відповідає акту, або виправте причину в шапці",
+            ),
+        },
         /// A spoilage row of a VAT payer without the conditional supply mark: the tax office holds
         /// that the liabilities are due on spoiled goods too (ЗІР 101.04 № 31344).
         SpoilageWithoutVatMark = "retail.spoilage_without_vat_mark" => NoticeSpec {
@@ -278,6 +293,20 @@ engine::notices! {
             condition: "Платник ПДВ на дату списання, рядок псування без позначки «ПЗ з ПДВ»",
             norm: NoticeNorm::law("ПКУ", "п. 198.5"),
             fix: WRITEOFF_MARK,
+        },
+
+        /// Missing goods bought at a reduced rate, with the conditional supply mark.
+        LossReducedRate = "retail.loss_reduced_rate" => NoticeSpec {
+            label: "ПЗ на нестачу в магазині за зниженою ставкою",
+            kind: NoticeKind::Warning,
+            condition: "Списання чи залік пересортиці в магазині з позначкою нарахування ПЗ \
+                        проведено, а серед нестачі є товар, куплений за ставкою 7 або 14 %",
+            norm: NoticeNorm::Reading,
+            fix: Fix::field(
+                "retail.writeoff",
+                "goods.conditionalSupply",
+                "Якщо керуєтеся роз'ясненням ДПС, зніміть позначку й нарахуйте ПЗ за основною ставкою самі",
+            ),
         },
 
         // ── the Z-report ─────────────────────────────────────────────────────────────────────
@@ -291,6 +320,19 @@ engine::notices! {
                 "retail.sales_report",
                 "shiftClosedAt",
                 "Перевірте час відкриття й закриття зміни за Z-звітом ПРРО",
+            ),
+        },
+        /// A time of the shift with a year out of the dates of the books: an older release accepted it.
+        ShiftYearMistyped = "retail.shift_year_mistyped" => NoticeSpec {
+            label: "Рік у часі зміни набрано з помилкою",
+            kind: NoticeKind::Warning,
+            condition: "Рік у часі відкриття чи закриття зміни Z-звіту поза межами дат обліку \
+                        (наприклад, 0206-11-11T08:00)",
+            norm: NoticeNorm::law("Закон № 265/95-ВР", "ст. 3"),
+            fix: Fix::field(
+                "retail.sales_report",
+                "shiftOpenedAt",
+                "Виправте рік у часі відкриття й закриття зміни за Z-звітом ПРРО",
             ),
         },
         /// A shift across the end of a day within a month without the split by the dates of the
@@ -321,6 +363,34 @@ engine::notices! {
                 "Очистіть номер касового ордера й присвойте його знову",
             ),
         },
+        /// The net cash of a Z-report of an enterprise without the number of a cash order: in the
+        /// document and in the step `retail.checks` (Положення НБУ № 148, п. 11 розд. II).
+        CashWithoutOrder = "retail.cash_without_order" => NoticeSpec {
+            label: "Готівку Z-звіту не оформлено касовим ордером",
+            kind: NoticeKind::Warning,
+            condition: "Юридична особа, чиста готівка Z-звіту не нульова, а номера касового \
+                        ордера немає",
+            norm: NoticeNorm::law("Положення НБУ № 148", "розд. II п. 11, розд. IV п. 39, 40"),
+            fix: Fix::field(
+                "retail.sales_report",
+                "cashOrderNumber",
+                "Присвойте номер касового ордера кнопкою в Z-звіті",
+            ),
+        },
+        /// The cash desk of a Z-report is the cash of the ПРРО (308), the one of its store is not
+        /// (Інструкція № 291, рах. 30; Положення НБУ № 148, розд. III п. 25).
+        CashStaysInPrro = "retail.cash_stays_in_prro" => NoticeSpec {
+            label: "Готівка Z-звіту лишається в ПРРО",
+            kind: NoticeKind::Warning,
+            condition: "Чиста готівка Z-звіту не нульова, каса Z-звіту має рахунок 308, а каса \
+                        магазину — інший рахунок",
+            norm: NoticeNorm::law("Положення НБУ № 148", "розд. II п. 11, розд. III п. 25"),
+            fix: Fix::field(
+                "retail.sales_report",
+                "cashDesk",
+                "Якщо готівку здають у касу, виберіть касу магазину або оформіть здачу касовим ордером",
+            ),
+        },
         /// The VAT of a rate of the fiscal report differs from the VAT computed from the amount by
         /// more than the tolerance of the policy (`retail.vatToleranceUah`).
         FiscalVatDiffers = "retail.fiscal_vat_differs" => NoticeSpec {
@@ -336,17 +406,18 @@ engine::notices! {
                 "Перевірте ПДВ за ставкою з Z-звітом ПРРО: ПРРО рахує ПДВ по кожному чеку",
             ),
         },
-        /// A Z-report sells goods of the retail excise (beer, alcohol). The program neither accrues
-        /// it nor takes it out of the VAT base, so the VAT of these rows is overstated.
+        /// A posted Z-report or write-off of beer or alcohol saved before the program accrued the
+        /// retail excise: it has none, and the VAT of the Z-report is computed on the whole price.
         RetailExciseNotAccrued = "retail.excise_not_accrued" => NoticeSpec {
             label: "Роздрібний акциз не нараховано",
             kind: NoticeKind::Warning,
-            condition: "У рядках продажів чи повернень Z-звіту є товар з кодом УКТ ЗЕД 2203–2208 \
-                        (пиво, алкогольні напої)",
+            condition: "Проведений Z-звіт або списання товарів у роздробі з пивом чи алкогольними \
+                        напоями збережено до того, як програма почала нараховувати акцизний \
+                        податок з роздрібного продажу",
             norm: NoticeNorm::law("ПКУ", "п. 188.1, пп. 213.1.9, 214.1.4, 215.3.10"),
             fix: Fix::document(
-                "manual_operation",
-                "Нарахуйте акциз ручною операцією і зменште на нього дохід і базу ПДВ",
+                "retail.sales_report",
+                "Відкрийте документ і проведіть його знову: програма нарахує акциз і зменшить на нього дохід і базу ПДВ",
             ),
         },
         /// A row of goods or of returns of a Z-report without an item and without a name: it will
@@ -361,21 +432,6 @@ engine::notices! {
                 "retail.sales_report",
                 "goods.name",
                 "Виберіть номенклатуру або заповніть найменування товару в рядку",
-            ),
-        },
-        /// A row of a Z-report whose goods the list of the core `vat_unit_code_goods` names,
-        /// without the codes of its units: the tax invoice of type 11 is not posted without them.
-        UnitCodesMissing = "retail.unit_codes_missing" => NoticeSpec {
-            label: "У Z-звіті не зазначено VIN-код чи IMEI",
-            kind: NoticeKind::Warning,
-            condition: "Рядок продажу чи повернення того самого дня з товаром, для якого перелік \
-                        товарів з кодами одиниць вимагає VIN-код чи IMEI кожної одиниці, не має \
-                        жодного коду, а організація — платник ПДВ",
-            norm: NoticeNorm::law("ПКУ", "пп. «е» п. 201.1, п. 201.4"),
-            fix: Fix::field(
-                "retail.sales_report",
-                "goods.unitCodes",
-                "Впишіть у рядок VIN-коди або IMEI проданих одиниць з чеків зміни — їх візьме податкова накладна за щоденними підсумками",
             ),
         },
         /// A return of a VAT payer where the tax invoice for the day of the sale is past the 1095
@@ -419,7 +475,7 @@ engine::notices! {
                         каси магазину за день Z-звіту (без самого Z-звіту)",
             norm: NoticeNorm::law("Положення НБУ № 148", "розд. III п. 25"),
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyReceipt(engine::cash::HolderKind::Cash).code(),
+                module_sdk_ledger::caps::Cap::MoneyReceipt(module_sdk_ledger::cash::HolderKind::Cash).code(),
                 "Оформіть прибутковий касовий ордер каси магазину на службове внесення",
             ),
         },
@@ -432,8 +488,39 @@ engine::notices! {
                         магазину за день Z-звіту (без самого Z-звіту)",
             norm: NoticeNorm::law("Положення НБУ № 148", "розд. III п. 26"),
             fix: Fix::document_with(
-                engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Cash).code(),
+                module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Cash).code(),
                 "Оформіть видатковий касовий ордер каси магазину на службову видачу",
+            ),
+        },
+        /// Goods sold without VAT were bought with it, and the tax invoice of the supplier is not
+        /// registered yet: under `CREDIT_RIGHT` the liabilities wait for it, under `USE_DATE` they
+        /// are charged on the day of the sale, which ДПС reads otherwise.
+        UntaxedSaleCreditPending = "retail.untaxed_sale_credit_pending" => NoticeSpec {
+            label: "Продано без ПДВ товар, вхідної ПН на який ще немає",
+            kind: NoticeKind::Warning,
+            condition: "Магазин за цінами продажу продав без ПДВ товар, куплений з ПДВ, а вхідної ПН \
+                        на це придбання ще немає: за обліковою політикою ПЗ за п. 198.5 ПКУ чекають \
+                        податкового кредиту або нараховуються датою продажу, а ДПС рахує їх у \
+                        періоді реєстрації ПН",
+            norm: NoticeNorm::law("ПКУ", "п. 198.5"),
+            fix: Fix::method(
+                "doc.repost",
+                "Внесіть вхідну ПН на придбання й перепроведіть Z-звіт; коли нараховувати ПЗ до її реєстрації, задає облікова політика",
+            ),
+        },
+        /// Goods sold without VAT whose purchase cost the store does not know: a store that keeps
+        /// its goods by the sum, or goods sold before their receipt is entered.
+        UntaxedSaleCostUnknown = "retail.untaxed_sale_cost_unknown" => NoticeSpec {
+            label: "Вартість придбання проданого без ПДВ невідома",
+            kind: NoticeKind::Warning,
+            condition: "Магазин за цінами продажу продав без ПДВ товар, вартості придбання якого \
+                        програма не знає: магазин веде облік сумою або надходження товару ще не \
+                        введено; ПЗ за п. 198.5 ПКУ не нараховано",
+            norm: NoticeNorm::law("ПКУ", "п. 198.5, 189.1"),
+            fix: Fix::field(
+                "retail.sales_report",
+                "goods.item",
+                "Внесіть надходження товару або нарахуйте ПЗ ручною операцією",
             ),
         },
         /// An imported Z-report of a store that keeps goods has rows of goods that the program did

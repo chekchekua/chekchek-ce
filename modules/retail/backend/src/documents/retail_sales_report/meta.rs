@@ -2,30 +2,29 @@
 //! tables of tax groups, sales and returns, and the totals. The form metadata (including the cash
 //! order form command) is generated from them.
 
-use engine::analytics::Analytics;
-use engine::core_catalogs::{
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::core_catalogs::{
     ContractData, ItemData, ItemKind, SALE_CONTRACTS, VAT_RATES, contract_kind_message,
 };
-use engine::kinds::{Contract, Item};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::stock::STOCK;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Ref};
-use engine::vat::{VAT_EVENTS, VatRate};
-use kernel::GrossAmount;
-use kernel::values::unit_codes::UnitCodes;
+use module_sdk_ledger::kernel::GrossAmount;
+use module_sdk_ledger::kinds::{CashDesk, Contract, Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::STOCK;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, FieldSet, Ref};
+use module_sdk_ledger::vat::{VAT_EVENTS, VatRate};
 
 use super::{RESERVE_CASH_ORDER, RETAIL_SALES_REPORT};
 use crate::documents::common::store_field_name;
 use crate::documents::fields::StoreField;
+use crate::model::catalogs::Store;
 use crate::model::choice::RETAIL_CONTRACT_PARAM;
-use crate::registers::{RetailSalesRecord, RetailStockRecord};
+use crate::registers::{RetailExciseRecord, RetailSalesRecord, RetailStockRecord};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звіт про роздрібні продажі (Z-звіт)».
     pub RetailSalesReport = "retail.sales_report"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailSalesReport => header = ZReportHeader, tables = ZReportTables, totals = ZReportTotals
 );
 
@@ -86,9 +85,9 @@ pub struct ZReportHeader {
     pub z_fiscal_number: String,
     #[field(label = "Номер зміни", plain)]
     pub shift_number: Option<i64>,
-    #[field(label = "Зміну відкрито", hint = "РРРР-ММ-ДДTгг:хх", facet = "Строки")]
+    #[field(label = "Зміну відкрито", hint = "ДД.ММ.РРРР гг:хх", facet = "Строки")]
     pub shift_opened_at: Option<String>,
-    #[field(label = "Зміну закрито", hint = "РРРР-ММ-ДДTгг:хх", facet = "Строки")]
+    #[field(label = "Зміну закрито", hint = "ДД.ММ.РРРР гг:хх", facet = "Строки")]
     pub shift_closed_at: Option<String>,
     #[field(label = "Продажі: готівка", facet = "Сума", default)]
     pub sales_cash: Amount,
@@ -116,6 +115,59 @@ pub struct ZReportHeader {
         facet = "Повернення"
     )]
     pub returns_rounding: Option<Amount>,
+    /// The fiscal sum of the retail excise of the sales (ПКУ пп. 213.1.9). Blank: 5 % of the base in
+    /// the sums of the goods.
+    #[field(
+        label = "Продажі: акцизний податок",
+        hint = "Сума акцизного податку 5 % із Z-звіту. Порожньо — програма рахує акциз із сум рядків з пивом і алкоголем",
+        facet = "Сума"
+    )]
+    pub sales_excise: Option<Amount>,
+    #[field(
+        label = "Повернення: акцизний податок",
+        hint = "Сума акцизного податку в повернених чеках із Z-звіту",
+        facet = "Повернення"
+    )]
+    pub returns_excise: Option<Amount>,
+    /// The report is kept by the rule of the retail excise (`excise::write_mark`).
+    #[field(label = "Роздрібний акциз враховано", read_only, hidden)]
+    pub retail_excise: bool,
+    /// Who took the money of «Інша форма оплати»; from the card of the store.
+    #[field(
+        label = "Платіжний агент",
+        hint = "Для «іншої форми оплати»: служба доставки чи агрегатор, що прийняли оплату; сума — на розрахунках з ними (377) до «Надходження від платіжного агента». Типово — з картки магазину",
+        party(role = crate::model::roles::PAYMENT_AGENT, extra),
+        derived(crate::documents::derived::Z_REPORT_AGENT, &["store", "salesOther", "returnsOther"]),
+        facet = "Розрахунки"
+    )]
+    pub agent: Option<Ref<Counterparty>>,
+    #[field(
+        label = "Договір з агентом",
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(
+            Self::F.agent.name(),
+            crate::documents::retail_agent_payment::AGENT_CONTRACTS
+        ),
+        derived(crate::documents::derived::Z_REPORT_AGENT_CONTRACT, &["store", "salesOther", "returnsOther"]),
+        facet = "Розрахунки"
+    )]
+    pub agent_contract: Option<Ref<Contract>>,
+    /// The desk the cash of the shift goes to ([`desk_of`]): the one whose card names the ПРРО of
+    /// the report. Blank in a report kept before the field: the desk of the store.
+    #[field(
+        label = "Каса",
+        hint = "Каса, на яку лягає готівка зміни: та, у картці якої вказано цей ПРРО, а якщо такої немає — каса магазину. Можна вибрати іншу",
+        derived(crate::documents::derived::Z_REPORT_DESK, &["store", "prroFiscalNumber"]),
+        facet = "Розрахунки"
+    )]
+    pub cash_desk: Option<Ref<CashDesk>>,
+    /// The report is saved by the rules of the store card: the ПРРО is one of the shop, the other
+    /// form of payment has its agent (`agent`). A report booked before them has no mark.
+    #[field(label = "Звірено з карткою магазину", read_only, hidden)]
+    pub checked_by_store_card: bool,
+    /// The ПРРО was one of the shop when the report was accepted: a repost does not ask the card
+    /// again, which may name another ПРРО since.
+    #[field(label = "ПРРО цього магазину", read_only, hidden)]
+    pub prro_of_store: bool,
     #[field(
         label = "Службове внесення",
         hint = "Лише звіряється: внесення оформлюють прибутковим касовим ордером",
@@ -135,7 +187,7 @@ pub struct ZReportHeader {
     /// The Z-report's cash order number (mod-cash).
     #[field(
         label = "Номер касового ордера",
-        hint = "Номер ПКО на чисту готівкову виручку (або ВКО, коли повернень готівкою більше, ніж продажів) з наскрізної нумерації каси",
+        hint = "З наскрізної нумерації каси: ПКО на готівку, яку зміна здала в касу, або ВКО на готівку, видану з каси касирові ПРРО, коли на повернення її забракло",
         facet = "Розрахунки"
     )]
     pub cash_order_number: Option<String>,
@@ -151,10 +203,6 @@ pub struct ZReportHeader {
         facet = "Розрахунки"
     )]
     pub contract: Option<Ref<Contract>>,
-    /// The goods of a row need the VIN codes or IMEI of their units (`unit_codes::shown`): shows
-    /// the column «VIN / IMEI» of the sales and the returns.
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
     /// The «Аналітика» block: the values of the organization's analytic types for the whole
     /// document. The core puts each on the sides whose account the type's rule allows (revenue 70x,
     /// cost of sales 90x: the point of sale, the project) and on no others (settlements, stock,
@@ -163,10 +211,16 @@ pub struct ZReportHeader {
     pub analytics: Option<Analytics>,
 }
 
+/// The desk the cash of a Z-report goes to: `chosen` in the report, else the one of its store.
+pub fn desk_of(chosen: Option<Ref<CashDesk>>, store: &Store) -> Option<Ref<CashDesk>> {
+    chosen.or(store.cash_desk)
+}
+
 /// The table parts: the fiscal totals by tax group, the sales and the returns.
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct ZReportTables {
-    #[table(label = TAXES_LABEL)]
+    /// Fiscal totals of VAT, so a shop that is not a payer of VAT does not see them.
+    #[table(label = TAXES_LABEL, applies(vat_payer()))]
     pub taxes: Vec<TaxLine>,
     /// The sales (the table keeps the name `goods` of the first version).
     #[table(label = SALES_LABEL, rename = "goods")]
@@ -213,6 +267,17 @@ pub struct DayLine {
         hint = "Заокруглення готівки в чеках повернення цього дня, зі знаком"
     )]
     pub returns_rounding: Option<Amount>,
+}
+
+/// The VAT columns belong to a payer of VAT: a seller that is not one shows no VAT in its checks
+/// (ст. 180, п. 201.1 ПКУ).
+fn vat_payer() -> Visibility {
+    Visibility::flag(ProfileFlag::VatPayer)
+}
+
+/// The label of a gross amount for a shop that is not a payer of VAT.
+fn amount_of_non_payer(f: FieldMeta) -> FieldMeta {
+    f.worded(vat_payer().not(), Some("Сума"), None)
 }
 
 /// The fiscal totals of a tax group of the Z-report.
@@ -266,15 +331,17 @@ pub struct ZLineBase {
     #[field(label = "Кількість", default)]
     pub qty: Qty,
     /// The revenue of the row with VAT (after discounts).
-    #[field(label = "Сума з ПДВ")]
+    #[field(label = "Сума з ПДВ", meta = amount_of_non_payer)]
     pub amount: GrossAmount,
     /// The row's rate, derived from the item and the organization's VAT status
     /// (`engine::vat::derive_line_rate`; пп. «а» п. 193.1, ст. 180 ПКУ). A row without an item gets
     /// 20 %.
     #[field(
         label = "Ставка ПДВ",
+        applies = vat_payer(),
+        meta = |f: FieldMeta| f.says_nothing(&[VatRate::NonPayer.code()]),
         hint = "Береться з картки номенклатури; змінену вручну програма не перезаписує — очистіть поле, щоб повернути типову",
-        derived(engine::vat::LINE_RATE_RULE, &["item"])
+        derived(module_sdk_ledger::vat::LINE_RATE_RULE, &["item"])
     )]
     pub vat_rate: Option<VatRate>,
     /// The calendar day of the row's checks: a shift that crosses midnight is split by the days of
@@ -284,23 +351,6 @@ pub struct ZLineBase {
         hint = "Для зміни через межу дня — день, у який пробито чеки рядка (має бути в розбивці за днями чеків); порожньо — дата Z-звіту"
     )]
     pub check_date: Option<Date>,
-    /// The VIN codes or IMEI of the units of the row (пп. «е» п. 201.1 ПКУ, from 01.01.2027): the
-    /// tax invoice of the daily totals takes them. Shown while the goods of a row
-    /// need them (`unitCodesShown` of the header, `unit_codes`).
-    #[field(
-        label = "VIN / IMEI",
-        hint = "VIN-код кожного транспортного засобу (17 знаків) або IMEI кожного телефона (15 цифр) — через кому; кілька IMEI одного телефона — через «/». Потрапляють у податкову накладну за щоденними підсумками (пп. «е» п. 201.1, п. 201.4 ПКУ)",
-        visible_when(Condition::field_in(ZReportHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes: Option<UnitCodes>,
-    /// The accountant confirms the codes of the row that have neither the format of a VIN nor
-    /// of an IMEI: the law names the code, not its format.
-    #[field(
-        label = "Нестандартні коди підтверджено",
-        hint = "Позначте, якщо VIN-код чи IMEI справді не має стандартного формату: старий чи саморобний транспортний засіб, телефон з нестандартним IMEI",
-        visible_when(Condition::field_in(ZReportHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes_confirmed: bool,
 }
 
 /// A sales row.
@@ -310,8 +360,11 @@ pub struct SaleLine {
     pub base: ZLineBase,
     #[field(label = "Облікова вартість", read_only, default)]
     pub sale: Amount,
-    #[field(label = "ПДВ", read_only, default)]
+    #[field(label = "ПДВ", applies = vat_payer(), read_only, default)]
     pub vat: Amount,
+    /// The retail excise in the amount of the row; blank for goods without it.
+    #[field(label = "Акцизний податок", read_only)]
+    pub excise: Option<Amount>,
 }
 
 /// A row of the returns: with the day and the check of the sale and the form of the refund.
@@ -337,8 +390,11 @@ pub struct ReturnLine {
         default
     )]
     pub revaluation: Amount,
-    #[field(label = "ПДВ", read_only, default)]
+    #[field(label = "ПДВ", applies = vat_payer(), read_only, default)]
     pub vat: Amount,
+    /// The retail excise in the amount of the row; blank for goods without it.
+    #[field(label = "Акцизний податок", read_only)]
+    pub excise: Option<Amount>,
 }
 
 /// The totals (`fill`).
@@ -351,6 +407,8 @@ pub struct ZReportTotals {
     #[field(no_meta)]
     pub vat: Option<Amount>,
     #[field(no_meta)]
+    pub excise: Option<Amount>,
+    #[field(no_meta)]
     pub sale: Option<Amount>,
     #[field(no_meta)]
     pub total: Option<Amount>,
@@ -362,13 +420,14 @@ pub(super) fn meta() -> DocumentTypeMeta {
         RETAIL_SALES_REPORT,
         "Звіт про роздрібні продажі (Z-звіт)",
         "Звіти про роздрібні продажі (Z-звіти)")
-.total_labels(&[("sales", "Продажі з ПДВ"), ("returns", "Повернення з ПДВ"), engine::meta::total_labels::VAT, ("sale", "Облікова вартість"), engine::meta::total_labels::TOTAL])
+.total_labels(&[("sales", "Продажі"), ("returns", "Повернення"), module_sdk_ledger::meta::total_labels::VAT, ("excise", "Акцизний податок"), ("sale", "Облікова вартість"), module_sdk_ledger::meta::total_labels::TOTAL])
     .moves(&[
         STOCK,
-        engine::cash::REGISTER,
+        module_sdk_ledger::cash::REGISTER,
         VAT_EVENTS,
         RetailStockRecord::CODE,
         RetailSalesRecord::CODE,
+        RetailExciseRecord::CODE,
     ])
     .capability(Cap::RetailDailyReport)
     // The organization sells: the rate of the lines follows its status.

@@ -3,10 +3,11 @@
 //! movements: its VAT stays on 644, it is not in the return, and the closing step `vat.control`
 //! follows the terms ([`waiting`]).
 
-use engine::meta::derived::{DeriveScope, blank};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, TypedRow};
+use module_sdk_ledger::meta::derived::{DeriveScope, blank};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, TypedRow};
 
+use super::credit_month::decision_in_registration;
 use super::{H, INCOMING, drawn_on, final_credit_day, source_of};
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::rows::InvoiceTotals;
@@ -46,7 +47,7 @@ pub fn awaits(doc: &Document) -> Result<bool> {
 /// means «Не зареєстровано». A stored document without either (before the field appeared) stays
 /// registered, and the check of the document asks for its date, so its credit is not lost silently.
 pub(crate) fn derive_state(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let dated = |header: &Row| -> Result<bool> { Ok(header.read(H.registration_date)?.is_some()) };
@@ -71,16 +72,19 @@ pub(crate) fn derive_state(
             RegistrationState::NotRegistered
         }
     };
-    Ok(Some(engine::typed::FieldValue::write_value(&state)))
+    Ok(Some(module_sdk_ledger::typed::FieldValue::write_value(
+        &state,
+    )))
 }
 
 /// Keeps the state and the date together while the accountant edits the form: an entered date gives
-/// the state back to its rule («Зареєстровано»), and another chosen state clears the date.
+/// the state back to its rule («Зареєстровано»), and another chosen state clears the date. An
+/// entered decision on a suspended registration moves an earlier date of the document to its day.
 pub(super) fn follow(doc: &mut Document, changed: &[String]) -> Result<()> {
     let (date, state) = (H.registration_date.name(), H.registration_state.name());
     if changed.iter().any(|c| c == date) {
         if doc.header.get(date).is_some_and(|v| !blank(v)) {
-            engine::meta::derived::set_manual(&mut doc.header, state, false);
+            module_sdk_ledger::meta::derived::release(&mut doc.header, state);
             doc.header.remove(state);
         }
     } else if changed.iter().any(|c| c == state)
@@ -91,26 +95,41 @@ pub(super) fn follow(doc: &mut Document, changed: &[String]) -> Result<()> {
     {
         doc.header.remove(date);
     }
+    // The month of the decision is the one no reading of the norm disputes, so it is offered.
+    if changed.iter().any(|c| c == H.decision_date.name())
+        && let Some(decision) = doc.header.read(H.decision_date)?
+        && doc.date < decision
+    {
+        doc.date = decision;
+    }
     Ok(())
 }
 
 /// Removes the registration of a copied invoice, so its state is derived anew.
 pub(super) fn clear(doc: &mut Document) {
     let state = H.registration_state.name();
-    engine::meta::derived::set_manual(&mut doc.header, state, false);
-    for field in [state, H.registration_date.name(), H.suspended_from.name()] {
+    module_sdk_ledger::meta::derived::release(&mut doc.header, state);
+    for field in [
+        state,
+        H.registration_date.name(),
+        H.suspended_from.name(),
+        H.decision_date.name(),
+    ] {
         doc.header.remove(field);
     }
 }
 
+/// The dates and the state of the registration as the header gives them.
+pub(super) struct Dates {
+    pub state: Option<RegistrationState>,
+    pub registered: Option<Date>,
+    pub suspended_from: Option<Date>,
+    pub decision: Option<Date>,
+}
+
 /// The errors of a state that contradicts the date, and of a suspension without its date.
-pub(super) fn check(
-    state: Option<RegistrationState>,
-    registered: Option<Date>,
-    suspended_from: Option<Date>,
-    errors: &mut Vec<FieldError>,
-) {
-    match (state, registered) {
+pub(super) fn check(d: &Dates, errors: &mut Vec<FieldError>) {
+    match (d.state, d.registered) {
         (Some(RegistrationState::Registered), None) => errors.push(H.registration_date.error(
             "Вкажіть дату реєстрації в ЄРПН (з квитанції чи витягу з реєстру) або змініть стан на «Не зареєстровано»",
         )),
@@ -120,20 +139,68 @@ pub(super) fn check(
                 s.label()
             )));
         }
+        (Some(_), None) if d.decision.is_some() => errors.push(H.registration_date.error(
+            "Є дата рішення про реєстрацію — вкажіть і «Дату реєстрації в ЄРПН»: день подання накладної з квитанції",
+        )),
         _ => {}
     }
-    if state == Some(RegistrationState::Suspended) && suspended_from.is_none() {
+    if d.suspended_from.is_none()
+        && (d.state == Some(RegistrationState::Suspended) || d.decision.is_some())
+    {
         errors.push(H.suspended_from.error(
             "Вкажіть дату, з якої зупинено реєстрацію (з квитанції): на ці дні подовжується строк права на податковий кредит (п. 198.6 ПКУ)",
         ));
     }
 }
 
+/// The errors of the decision on a suspended registration. An invoice is registered with the day of
+/// its submission, but gives no credit before the decision (п. 198.6 абз. 1, 201.16 ПКУ; п. 19 of
+/// the Порядок ведення ЄРПН). `stored` — the document as the database has it: one posted before the
+/// field of the decision keeps it in the date of the registration and stays as it is.
+pub(super) fn check_decision(
+    d: &Dates,
+    stored: Option<&Document>,
+    today: Date,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let (Some(registered), Some(from)) = (d.registered, d.suspended_from) else {
+        return Ok(());
+    };
+    let Some(decision) = d.decision else {
+        if !decision_in_registration(Some(registered), Some(from), None)
+            || !stored.is_some_and(Document::is_posted)
+        {
+            errors.push(H.decision_date.error(
+                "Вкажіть дату рішення про реєстрацію: кредит за накладною, реєстрацію якої зупиняли, можна взяти лише після нього (п. 198.6 ПКУ). «Дата реєстрації в ЄРПН» — день подання з квитанції. Якщо рішення ще немає, приберіть дату реєстрації і виберіть стан «Реєстрацію зупинено»",
+            ));
+        }
+        return Ok(());
+    };
+    if registered > from {
+        errors.push(H.registration_date.error(
+            "Дата реєстрації в ЄРПН — день подання накладної; вона не може бути пізнішою за дату зупинення: день рішення вкажіть у полі «Дата рішення про реєстрацію»",
+        ));
+    }
+    if decision <= from {
+        errors.push(
+            H.decision_date.error(
+                "Дата рішення про реєстрацію має бути пізнішою за дату зупинення реєстрації",
+            ),
+        );
+    }
+    if decision > today {
+        errors.push(H.decision_date.error(format!(
+            "Накладну ще не зареєстровано: {} ще не настало. Податковий кредит — лише після рішення про реєстрацію (п. 198.6 ПКУ)",
+            ua_date(decision)
+        )));
+    }
+    Ok(())
+}
+
 /// The notice of posting an invoice that is not registered yet.
 pub(super) fn posted_without_credit(ctx: &dyn PostingReads, doc: &Document) -> Result<String> {
     let drawn = drawn_on(doc)?;
-    // saturate: a blank total of a saved document is zero, as the form shows it
-    let vat = doc.totals.read(InvoiceTotals::F.vat)?.unwrap_or_default();
+    let vat = doc.totals.read_or_default(InvoiceTotals::F.vat)?;
     Ok(format!(
         "Податковий кредит {} чекає реєстрації накладної в ЄРПН: до неї ПДВ залишається на рахунку 644 і в декларацію не потрапляє (п. 198.6 ПКУ). Коли постачальник зареєструє накладну (строк — до {}), відкрийте документ і вкажіть «Дата реєстрації в ЄРПН»",
         money(vat),
@@ -227,10 +294,8 @@ pub fn waiting(ctx: &ReadCtx<'_>, org: &Id, through: Date, today: Date) -> Resul
         } else {
             Term::InTerm
         };
-        // saturate: a blank total of a saved document is zero, as the form shows it
-        let gross = doc.totals.read(InvoiceTotals::F.total)?.unwrap_or_default();
-        // saturate: the same
-        let vat = doc.totals.read(InvoiceTotals::F.vat)?.unwrap_or_default();
+        let gross = doc.totals.read_or_default(InvoiceTotals::F.total)?;
+        let vat = doc.totals.read_or_default(InvoiceTotals::F.vat)?;
         out.push(Waiting {
             state,
             drawn,
@@ -246,6 +311,9 @@ pub fn waiting(ctx: &ReadCtx<'_>, org: &Id, through: Date, today: Date) -> Resul
 }
 
 /// The purchase of a waiting invoice: the document of its first event.
-pub fn waiting_source(ctx: &dyn engine::BoundedReads, w: &Waiting) -> Result<Option<Id>> {
+pub fn waiting_source(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    w: &Waiting,
+) -> Result<Option<Id>> {
     Ok(source_of(ctx, &w.doc)?.map(|d| d.id))
 }

@@ -2,20 +2,21 @@
 //! resolved by the stable code, never by a name) and the roles of its parties, the accounts, the
 //! accounting policy section `fuel` ([`policy`]), the dated limits of the norms of transport work
 //! ([`params`]), the field metadata shared by the vehicle card and the waybill ([`fields`]), the
-//! tank of a vehicle ([`tank`]), the norms in force (a typed read of the information register
-//! `fuel.norms`, [`norms_in_force`]) and the catalogs ([`catalogs`]).
+//! tank of a vehicle ([`tank`]), who drives it ([`driver`]), the norms in force (a typed read of
+//! the information register `fuel.norms`, [`norms_in_force`]) and the catalogs ([`catalogs`]).
 
 pub mod accounts;
 pub mod catalogs;
+pub(crate) mod driver;
 pub mod fields;
 pub mod norms;
 pub mod norms_in_force;
 pub mod policy;
 pub mod tank;
 
-use engine::ModuleBuilder;
-use engine::core_catalogs::Predefined;
-use engine::kinds::ExpenseItem;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::core_catalogs::Predefined;
+use module_sdk_ledger::kinds::ExpenseItem;
 
 /// Module code.
 pub const MODULE: &str = "fuel";
@@ -28,7 +29,7 @@ pub const OVER_NORM_EXPENSE: Predefined<ExpenseItem> = Predefined::new("fuel_ove
 /// The party roles in the documents of the module (each has its entry in the program's glossary).
 /// The culpable person is the shared role of the core (`PartyRole::CULPABLE_PERSON`).
 pub mod roles {
-    use engine::meta::PartyRole;
+    use module_sdk_ledger::meta::PartyRole;
 
     /// Водій: the driver of a trip — the person the waybill is issued to and who signs it
     /// (the waybill, the rows of the write-off act).

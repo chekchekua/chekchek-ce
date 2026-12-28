@@ -13,7 +13,7 @@ import 'package:oblik/core/ui/open_target.dart';
 import 'package:oblik/features/attachments/attachment_viewer/attachment_viewer.dart';
 import 'package:oblik/features/attachments/attachments_api.dart';
 import 'package:oblik/features/attachments/attachments_panel/attachments_panel.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/choice_fixtures.dart';

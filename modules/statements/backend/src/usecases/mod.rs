@@ -37,8 +37,11 @@ pub use rounding_adjustment_set::{RoundingAdjustmentSet, SetRoundingAdjustmentIn
 pub use share_events_get::{ShareEventsGet, ShareEventsInput};
 pub use share_events_set::{SetShareEventsInput, ShareEventsSet};
 
-use engine::ModuleBuilder;
-use engine::prelude::*;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::closing::usecases;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Code;
 
 /// 1004 unless `org` is an organization.
 pub(crate) fn require_org(ctx: &ReadCtx<'_>, org: &Id) -> Result<()> {
@@ -61,34 +64,39 @@ pub(crate) fn require_legal_org(ctx: &ReadCtx<'_>, org: &Id) -> Result<()> {
     crate::queries::run::ensure_legal_entity(ctx, org)
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What a method that sets a form's figures wrote: the organization, the form (in Latin
     /// spelling, «1-m», «2-ms», because a receipt code is Latin;
     /// [`crate::model::edition::form_code`] reads it back), the year and the month of the period (0
     /// means the column for the beginning of the year, not a period).
     pub struct FormYear {
         pub org: Id,
-        pub form: engine::usecase::Code,
+        pub form: module_sdk_ledger::usecase::Code,
         pub year: i64,
         pub month: u32,
     }
 }
 
+/// The canonical form code `form` in the Latin spelling of a receipt (`1-м` → `1-m`).
+pub(crate) fn receipt_form(form: &str) -> Result<Code> {
+    let latin: String = form
+        .chars()
+        .map(|c| match c {
+            'м' => 'm',
+            'с' => 's',
+            'н' => 'n',
+            c => c,
+        })
+        .collect();
+    Code::new(latin)
+}
+
 impl FormYear {
     /// Builds the receipt for the canonical form code `form` (`1-м`, `3-н`).
     pub(crate) fn of(org: Id, form: &str, year: i32, month: u32) -> Result<FormYear> {
-        let latin: String = form
-            .chars()
-            .map(|c| match c {
-                'м' => 'm',
-                'с' => 's',
-                'н' => 'n',
-                c => c,
-            })
-            .collect();
         Ok(FormYear {
             org,
-            form: engine::usecase::Code::new(latin)?,
+            form: receipt_form(form)?,
             year: i64::from(year),
             month,
         })
@@ -108,7 +116,7 @@ impl FormYear {
 
 /// The year of the statements methods: 2000–2100 (shared with the closing of the core).
 pub(crate) fn check_year(year: i64) -> Result<i32> {
-    engine::closing::usecases::check_year(year).map(kernel::Year::get)
+    usecases::check_year(year).map(Year::get)
 }
 
 pub fn register(m: &mut ModuleBuilder<'_>) {

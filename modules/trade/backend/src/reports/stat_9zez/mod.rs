@@ -25,12 +25,13 @@
 pub mod collect;
 pub mod edition;
 pub mod form;
+pub mod outside;
 pub mod pkv;
 pub mod xml;
 
-use engine::notice::{EngineRecordNotice, Notice};
-use engine::prelude::*;
-use engine::report::{ColumnKey, params_object};
+use module_sdk_ledger::notice::{EngineRecordNotice, Notice};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{ColumnKey, params_object};
 
 use crate::rules::TradeNotice;
 use edition::Edition;
@@ -127,7 +128,7 @@ impl Report for Stat9ZezReport {
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p = params_object(params)?;
-        let org = engine::report::Params(&p).org()?;
+        let org = module_sdk_ledger::report::Params(&p).org()?;
         let year = i32::try_from(p.get_i64("year")?)
             // saturate: the error becomes the field error «Вкажіть рік звіту» right below
             .ok()
@@ -171,7 +172,10 @@ fn report_row(e: &Edition, r: &FormRow) -> ReportRow {
         row = row.put(&NOTE, &r.notes.join("; "));
     }
     for x in &r.entries {
-        let name = format!("{}: {}, {}", x.doc_title, x.counterparty_name, x.item_name);
+        let mut name = format!("{}: {}", x.doc_title, x.counterparty_name);
+        if let Some(item) = &x.item_name {
+            name = format!("{name}, {item}");
+        }
         row = row.child(
             ReportRow::new(2)
                 .put(&SERVICE_NAME, &name)
@@ -218,6 +222,31 @@ fn render(f: &Form) -> ReportResult {
         rows.push(report_row(e, r));
     }
 
+    let due = match f.deadline {
+        Some(d) => format!(
+            ", подати до {}",
+            module_sdk_ledger::kernel::format_date_ua(d)
+        ),
+        None => String::new(),
+    };
+    let mut result = ReportResult::new(
+        "№ 9-ЗЕЗ «Звіт про експорт-імпорт послуг»",
+        format!(
+            "{} {} року; бланк за {}{due}",
+            quarter_label(f.quarter),
+            f.year,
+            e.order
+        ),
+        columns(e),
+    );
+    result.rows = rows;
+    result.notices(notices(f));
+    result
+}
+
+/// The notices of a form: how to transfer it, the problems of the data, what to add by hand.
+fn notices(f: &Form) -> Vec<Notice> {
+    let e = f.edition;
     let mut notices = Vec::new();
     // Explains how to copy the rows over by hand, only when there are rows.
     if !f.is_empty() {
@@ -263,6 +292,14 @@ fn render(f: &Form) -> ReportResult {
             ),
         ));
     }
+    for document in &f.missing_service {
+        notices.push(Notice::new(
+            TradeNotice::Stat9zezServiceMissing,
+            format!(
+                "Документ «{document}»: послуги не вибрано, тож рядок без коду КЗЕП. Виберіть у полі «Послуга» номенклатуру, у картці якої заповнено «Код послуги за КЗЕП» (гр. А, Б)"
+            ),
+        ));
+    }
     for line in &f.not_positive {
         notices.push(Notice::new(
             TradeNotice::Stat9zezRowNotPositive,
@@ -271,6 +308,7 @@ fn render(f: &Form) -> ReportResult {
             ),
         ));
     }
+    notices.extend(outside_notices(f));
     if f.has_part(Part::ExportTravel) || f.has_part(Part::ImportTravel) {
         notices.push(Notice::new(
             TradeNotice::Stat9zezTravelPersons,
@@ -284,25 +322,20 @@ fn render(f: &Form) -> ReportResult {
             ),
         ));
     }
+    notices
+}
 
-    let due = f
-        .deadline
-        .map(|d| format!(", подати до {}", kernel::format_date_ua(d)))
-        // saturate: no deadline for the period: the title names none
-        .unwrap_or_default();
-    let mut result = ReportResult::new(
-        "№ 9-ЗЕЗ «Звіт про експорт-імпорт послуг»",
-        format!(
-            "{} {} року; бланк за {}{due}",
-            quarter_label(f.quarter),
-            f.year,
-            e.order
-        ),
-        columns(e),
-    );
-    result.rows = rows;
-    result.notices(notices);
-    result
+/// The warnings about the operations with nonresidents outside the rows, one for each; the report
+/// and the file show the same.
+fn outside_notices(f: &Form) -> impl Iterator<Item = Notice> + '_ {
+    f.outside.iter().map(|line| {
+        Notice::new(
+            TradeNotice::Stat9zezOutsideOperation,
+            format!(
+                "Операція з нерезидентом, якої немає в рядках звіту. {line}. Звіт бере послуги з документів «Реалізація», «Коригування реалізації», «Надходження» і «Додаткові витрати на придбання». Якщо це послуга, додайте її до рядка з її кодом КЗЕП, країною і валютою вручну або проведіть «Надходженням» чи «Додатковими витратами на придбання»"
+            ),
+        )
+    })
 }
 
 /// Where the report appears in the menu, in order. Registered with the report as `Menu::place`,

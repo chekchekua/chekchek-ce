@@ -21,7 +21,7 @@ import '../../../core/ui/form_builder/form_builder.dart';
 import '../../../core/ui/typed_ahead.dart';
 import '../../../core/validation/form_validation.dart';
 import '../../../core/validation/validation_errors.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../bases/base_session.dart';
 import '../../bases/bases_api.dart';
 import '../../bases/bases_manager/bases_manager.dart';

@@ -3,10 +3,10 @@
 //! an invalid code are returned in `errors` and the rest are imported; positions with the same
 //! classifier code get the profession.
 
-use engine::access::CatAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, Messages};
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, Messages};
 
 use crate::hr::model::catalogs::profession::{ImportError, ImportResult, decode, import};
 
@@ -16,7 +16,7 @@ struct LineOfFile {
     line: u32,
 }
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct ProfessionsImportInput {
         file: ["required", "string"],
@@ -25,7 +25,7 @@ engine::input! {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `hr.profession.import` wrote: the counts, and the rejected lines with their reasons,
     /// which the response cannot read again after the commit (`params.line` is the line of the
     /// file).
@@ -97,7 +97,8 @@ impl Command for ProfessionImport {
         ("edition", "Редакція класифікатора"),
         ("linkPositions", "Зв'язати посади"),
     ];
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Import);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Import);
     /// The classifier is a catalog (and the links of the positions to it): data, not the books.
     const EFFECT: WriteEffect = WriteEffect::Data;
     const DRY_RUN: DryRun = DryRun::Person;
@@ -105,7 +106,7 @@ impl Command for ProfessionImport {
     type Output = Imported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<ImportResult>()
+        module_sdk_ledger::usecase::result_schema_of::<ImportResult>()
     }
 
     fn respond(&self, done: &Imported, _ctx: &dyn InteractiveReads) -> Result<Value> {

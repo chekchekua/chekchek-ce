@@ -1,8 +1,9 @@
-//! The presented values of № 1-підприємництво, by algorithm R of the kernel ([`kernel::thousands`]:
-//! one rule of a presented value for every form in thousands) with the controls of the form and
-//! this rule: a total is rounded from its own exact value, and its difference goes to the
-//! components, one unit each, the «інші» line of the formula first (1190, 2190, «Інші зміни
-//! вартості активів»); a zero line takes nothing and no line changes its sign.
+//! The presented values of № 1-підприємництво, by algorithm R of the kernel
+//! ([`module_sdk_ledger::kernel::thousands`]: one rule of a presented value for every form in
+//! thousands) with the controls of the form and this rule: a total is rounded from its own exact
+//! value, and its difference goes to the components, one unit each, the «інші» line of the formula
+//! first (1190, 2190, «Інші зміни вартості активів»); a zero line takes nothing and no line changes
+//! its sign.
 //!
 //! Units (Роз'яснення Держстату до № 1-підприємництво від 10.07.2025 № 19.1.2-12/33-25, розд. I
 //! п. 3): «тисячі гривень з одним десятковим знаком, крім показників розділів "Наявність і рух
@@ -15,8 +16,8 @@
 
 use std::collections::BTreeMap;
 
-use kernel::Amount;
-use kernel::thousands::{RoundSpec, Rounded, round};
+use module_sdk_ledger::kernel::Amount;
+use module_sdk_ledger::kernel::thousands::{RoundSpec, Rounded, round};
 use serde::Deserialize;
 
 /// The step for thousands with one decimal (100 UAH).
@@ -113,123 +114,192 @@ pub fn section(
     cells: &[(String, BTreeMap<String, Amount>)],
     step: u32,
 ) -> BTreeMap<String, BTreeMap<String, i64>> {
-    let order: Vec<String> = cells.iter().map(|(r, _)| r.clone()).collect();
-    let row_formulas: BTreeMap<String, Vec<(i64, String)>> = data
-        .rows
-        .iter()
-        .map(|(r, f)| (r.clone(), terms(f)))
-        .collect();
-    let components: Vec<&String> = row_formulas.values().flatten().map(|(_, c)| c).collect();
-    let exact_of = |row: &str, col: &str| -> Amount {
-        cells
+    let sheet = Section {
+        data,
+        cells,
+        step,
+        totals: data
+            .rows
             .iter()
-            .find(|(r, _)| r == row)
-            .and_then(|(_, c)| c.get(col).copied())
-            // saturate: a cell that the section does not have is blank on the form, so it is zero
-            .unwrap_or(Amount::ZERO)
-    };
-    // Pass 1: the columns of a state top-down over the rows.
-    let rows_spec = RoundSpec {
-        formulas: row_formulas.clone(),
-        order: order.clone(),
-        roots: row_formulas
-            .keys()
-            .filter(|r| !components.contains(r))
-            .cloned()
+            .map(|(r, f)| (r.clone(), terms(f)))
             .collect(),
-        protected: data.key.iter().cloned().collect(),
-        others: data.others.clone(),
-        ..RoundSpec::default()
+        balance: RowBalance::of(data),
     };
-    // saturate: the control in the data always has «=» (checked by the unit test of the editions);
-    // without it the row has no components and every column is its own R(exact)
-    let (target, parts) = data.balance.split_once('=').unwrap_or((&data.balance, ""));
-    let target = target.trim();
-    let balance = terms(parts);
-    let is_total = |r: &str| row_formulas.contains_key(r);
-    let mut state: BTreeMap<String, Rounded> = BTreeMap::new();
-    for col in &data.state_columns {
-        let exact: BTreeMap<String, Amount> = order
-            .iter()
-            .map(|r| (r.clone(), exact_of(r, col)))
-            .collect();
-        let mut spec = rows_spec.clone();
-        for (row, values) in cells.iter().filter(|(r, _)| !is_total(r)) {
-            let same = data
-                .same_as
-                .get(row)
-                .and_then(|v| v.iter().find(|(c, _)| c == col))
-                .and_then(|(_, source)| state.get(source));
-            if let Some(source) = same {
-                spec.preset.insert(row.clone(), source.get(row));
-            } else if col == target
-                && balance.iter().all(|(_, c)| {
-                    state.contains_key(c) || values.get(c).is_none_or(|v| v.is_zero())
-                })
-            {
-                // A row without a movement keeps its value through the year (the end = the
-                // presented start), so no «інші зміни» appear where there were none.
-                let v = balance
-                    .iter()
-                    .filter_map(|(k, c)| state.get(c).map(|r| k * r.get(row)))
-                    .sum();
-                spec.preset.insert(row.clone(), v);
-            }
-        }
-        state.insert(col.clone(), round(&exact, &spec, step));
-    }
-    // Pass 2: every non-total row across its columns, with the state columns fixed.
-    let mut out: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
-    for (row, values) in cells.iter().filter(|(r, _)| !is_total(r)) {
-        let preset: BTreeMap<String, i64> = state
-            .iter()
-            .map(|(col, r)| (col.clone(), r.get(row)))
-            .collect();
-        let mut columns: Vec<String> = values.keys().cloned().collect();
-        // saturate: the columns of the form are numbers; any other key goes last among ties
-        columns.sort_by_key(|c| c.parse::<u32>().unwrap_or(u32::MAX));
-        let spec = RoundSpec {
-            formulas: BTreeMap::from([(target.to_string(), balance.clone())]),
-            order: columns,
-            roots: vec![target.to_string()],
-            others: BTreeMap::from([(target.to_string(), data.balance_others.clone())]),
-            memos: data
-                .memos
-                .iter()
-                .map(|(m, p)| (m.clone(), Some(p.clone())))
-                .collect(),
-            preset,
-            ..RoundSpec::default()
-        };
-        let rounded = round(values, &spec, step);
-        let mut units = rounded.units().clone();
-        // What no movement of the row can take goes to «Інші зміни вартості активів», the column of
-        // the form that closes a row (гр. 11 = гр. 1 + 2 + 3 − 5 + 10).
-        if let Some(other) = data.balance_others.first() {
-            for r in rounded.residuals() {
-                *units.entry(other.clone()).or_default() += r.missing;
-            }
-        }
-        out.insert(row.clone(), units);
-    }
+    let state = sheet.state_columns();
+    let mut out: BTreeMap<String, BTreeMap<String, i64>> = sheet
+        .detail_rows()
+        .map(|(row, values)| (row.clone(), sheet.row_units(row, values, &state)))
+        .collect();
     // The totals of the rows: the state columns of pass 1, the others the sums of the rows.
     let columns: Vec<String> = cells
         .first()
         .map(|(_, c)| c.keys().cloned().collect())
         // saturate: a section without rows has no columns
         .unwrap_or_default();
-    for row in order.iter().filter(|r| row_formulas.contains_key(*r)) {
-        let mut v = BTreeMap::new();
-        for col in &columns {
-            let units = match state.get(col) {
-                Some(r) => r.get(row),
-                None => sum_of(row, col, &row_formulas, &out),
-            };
-            v.insert(col.clone(), units);
-        }
-        out.insert(row.clone(), v);
+    for (row, _) in cells.iter().filter(|(r, _)| sheet.is_total(r)) {
+        let units = columns
+            .iter()
+            .map(|col| {
+                let units = match state.get(col) {
+                    Some(r) => r.get(row),
+                    None => sum_of(row, col, &sheet.totals, &out),
+                };
+                (col.clone(), units)
+            })
+            .collect();
+        out.insert(row.clone(), units);
     }
     out
+}
+
+/// The control of a row across its columns ([`SectionRounding::balance`]).
+struct RowBalance {
+    /// The column that the control gives.
+    target: String,
+    components: Vec<(i64, String)>,
+}
+
+impl RowBalance {
+    fn of(data: &SectionRounding) -> RowBalance {
+        // saturate: the control in the data always has «=» (checked by the unit test of the
+        // editions); without it the row has no components and every column is its own R(exact)
+        let (target, parts) = data.balance.split_once('=').unwrap_or((&data.balance, ""));
+        RowBalance {
+            target: target.trim().to_string(),
+            components: terms(parts),
+        }
+    }
+}
+
+/// A two-dimensional section while it is rounded.
+struct Section<'a> {
+    data: &'a SectionRounding,
+    cells: &'a [(String, BTreeMap<String, Amount>)],
+    step: u32,
+    /// The row totals with their components.
+    totals: BTreeMap<String, Vec<(i64, String)>>,
+    balance: RowBalance,
+}
+
+impl Section<'_> {
+    fn is_total(&self, row: &str) -> bool {
+        self.totals.contains_key(row)
+    }
+
+    fn detail_rows(&self) -> impl Iterator<Item = &(String, BTreeMap<String, Amount>)> {
+        self.cells.iter().filter(|(r, _)| !self.is_total(r))
+    }
+
+    /// Pass 1: the columns of a state top-down over the rows.
+    fn state_columns(&self) -> BTreeMap<String, Rounded> {
+        let components: Vec<&String> = self.totals.values().flatten().map(|(_, c)| c).collect();
+        let rows_spec = RoundSpec {
+            formulas: self.totals.clone(),
+            order: self.cells.iter().map(|(r, _)| r.clone()).collect(),
+            roots: self
+                .totals
+                .keys()
+                .filter(|r| !components.contains(r))
+                .cloned()
+                .collect(),
+            protected: self.data.key.iter().cloned().collect(),
+            others: self.data.others.clone(),
+            ..RoundSpec::default()
+        };
+        let mut state = BTreeMap::new();
+        for col in &self.data.state_columns {
+            let exact: BTreeMap<String, Amount> = self
+                .cells
+                .iter()
+                .map(|(r, values)| {
+                    // saturate: a cell that the section does not have is blank on the form, so it is
+                    // zero
+                    let v = values.get(col).copied().unwrap_or(Amount::ZERO);
+                    (r.clone(), v)
+                })
+                .collect();
+            let mut spec = rows_spec.clone();
+            for (row, values) in self.detail_rows() {
+                if let Some(units) = self.preset(row, col, values, &state) {
+                    spec.preset.insert(row.clone(), units);
+                }
+            }
+            state.insert(col.clone(), round(&exact, &spec, self.step));
+        }
+        state
+    }
+
+    /// The units of a state column of a row that the columns already rounded give.
+    fn preset(
+        &self,
+        row: &str,
+        col: &str,
+        values: &BTreeMap<String, Amount>,
+        state: &BTreeMap<String, Rounded>,
+    ) -> Option<i64> {
+        let same = self
+            .data
+            .same_as
+            .get(row)
+            .and_then(|v| v.iter().find(|(c, _)| c == col))
+            .and_then(|(_, source)| state.get(source));
+        if let Some(source) = same {
+            return Some(source.get(row));
+        }
+        // A row without a movement keeps its value through the year (the end = the presented
+        // start), so no «інші зміни» appear where there were none.
+        let components = &self.balance.components;
+        let still = col == self.balance.target
+            && components
+                .iter()
+                .all(|(_, c)| state.contains_key(c) || values.get(c).is_none_or(|v| v.is_zero()));
+        still.then(|| {
+            components
+                .iter()
+                .filter_map(|(k, c)| state.get(c).map(|r| k * r.get(row)))
+                .sum()
+        })
+    }
+
+    /// Pass 2: a row across its columns, with the state columns fixed.
+    fn row_units(
+        &self,
+        row: &str,
+        values: &BTreeMap<String, Amount>,
+        state: &BTreeMap<String, Rounded>,
+    ) -> BTreeMap<String, i64> {
+        let target = &self.balance.target;
+        let mut columns: Vec<String> = values.keys().cloned().collect();
+        // saturate: the columns of the form are numbers; any other key goes last among ties
+        columns.sort_by_key(|c| c.parse::<u32>().unwrap_or(u32::MAX));
+        let spec = RoundSpec {
+            formulas: BTreeMap::from([(target.clone(), self.balance.components.clone())]),
+            order: columns,
+            roots: vec![target.clone()],
+            others: BTreeMap::from([(target.clone(), self.data.balance_others.clone())]),
+            memos: self
+                .data
+                .memos
+                .iter()
+                .map(|(m, p)| (m.clone(), Some(p.clone())))
+                .collect(),
+            preset: state
+                .iter()
+                .map(|(col, r)| (col.clone(), r.get(row)))
+                .collect(),
+            ..RoundSpec::default()
+        };
+        let rounded = round(values, &spec, self.step);
+        let mut units = rounded.units().clone();
+        // What no movement of the row can take goes to «Інші зміни вартості активів», the column of
+        // the form that closes a row (гр. 11 = гр. 1 + 2 + 3 − 5 + 10).
+        if let Some(other) = self.data.balance_others.first() {
+            for r in rounded.residuals() {
+                *units.entry(other.clone()).or_default() += r.missing;
+            }
+        }
+        units
+    }
 }
 
 /// The total of the rows for a column that is not a state column: the sum of its presented rows.

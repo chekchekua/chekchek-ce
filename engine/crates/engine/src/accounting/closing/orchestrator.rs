@@ -26,25 +26,31 @@
 //!   обліку»: they are neither required nor closed, and no closing document is created for them
 //!   (the first closing is the start month or a later one).
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::PeriodKey;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use super::absent::Operation;
 use super::accounting_start;
 use super::document::{
     MONTH_CLOSING, StepRow, closing_locked, fill_closing_document, mark_unlocked,
     new_closing_document, write_steps,
 };
-use super::fingerprint::{Inputs, Staleness, stalenesses, used_norm_stamp};
+use super::fingerprint::{Inputs, RecloseCause, Staleness, stalenesses, used_norm_stamp};
 use super::hooks::ClosingHooks;
+use super::left::Standing;
+use super::new_rules::{Held, HeldMonth};
 use crate::accounting::format::{period_genitive, period_title};
 use crate::accounting::invariants::notices::EngineClosingNotice;
 use crate::codes::CodeEnum;
 use crate::notice::Notice;
+use crate::platform::closing::ChangedCards;
 use crate::platform::ledger::norm_usage::NormUsage;
 use crate::prelude::*;
+use crate::typed::AnyDocRef;
 use kernel::Year;
 
 /// Status of a step in a closing.
@@ -95,9 +101,18 @@ pub struct EntryView {
     pub dr: String,
     #[serde(rename = "dr$", default)]
     pub dr_name: String,
+    /// The debit subconto (ids or codes), up to three.
+    #[serde(default)]
+    pub dr_sub: Vec<String>,
+    #[serde(rename = "drSub$", default)]
+    pub dr_sub_repr: Vec<String>,
     pub cr: String,
     #[serde(rename = "cr$", default)]
     pub cr_name: String,
+    #[serde(default)]
+    pub cr_sub: Vec<String>,
+    #[serde(rename = "crSub$", default)]
+    pub cr_sub_repr: Vec<String>,
     pub amount: Amount,
     pub content: String,
 }
@@ -153,6 +168,10 @@ pub struct MonthReport {
     pub lock_date: Option<NaiveDate>,
     /// Why the closing did not complete.
     pub error: Option<String>,
+    /// A preview: the month goes on by the calculation of the former version of the program, because
+    /// a report for its period is exported and not marked as filed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<HeldMonth>,
     pub steps: Vec<StepResult>,
 }
 
@@ -216,6 +235,9 @@ struct KeptMonth {
     doc_id: Option<Id>,
     lock_date: Option<NaiveDate>,
     error: Option<String>,
+    /// Only a preview has it, and a preview is not kept.
+    #[serde(skip)]
+    held_back: Option<HeldMonth>,
     #[serde(deserialize_with = "kept_steps_of")]
     steps: Vec<StepResult>,
 }
@@ -279,6 +301,21 @@ pub struct MonthState {
     pub can_close: bool,
     /// The month can be reopened.
     pub can_reopen: bool,
+    // `status` is `NEEDS_RECLOSE` meanwhile, so everything that waits for a current month still
+    // waits.
+    /// Only an update of the program changed what closes the month, and its trial re-closing has
+    /// not ended: the program checks the month, and the accountant has nothing to do yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checking: bool,
+    /// An update of the program changed what closes the month, and closing it again would give
+    /// other entries (or would fail): the month stays closed as it was, and `note` says what
+    /// changed and by how much. It holds up neither the next months nor the statements.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+    /// The accountant decided to leave such a month as it is (`closing.month.keep`): nothing
+    /// reminds of it until another update makes the difference another.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// The month's commands (`preview`, `close`, `reopen`) and why each cannot run: the rejection
     /// texts of `closing.month.preview`, `closing.month.close` and `closing.month.reopen`
     /// themselves, so the screen and the server say the same. `close` closes the month together
@@ -297,6 +334,10 @@ pub struct MonthState {
     /// Why the month needs the accountant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<MonthNote>,
+    /// The open month goes on by the calculation of the former version of the program, because a
+    /// report for its period is exported and not marked as filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<HeldMonth>,
     /// Whether the month's steps have run (a closing or a failed attempt). If `false`, `summary`
     /// counts the steps that apply and its zero diagnostics mean nothing (`closing.month.preview`).
     #[serde(default)]
@@ -335,38 +376,21 @@ fn upper_first(text: &str) -> String {
     }
 }
 
-/// The note for a month «потребує перезакриття», based on what changed ([`Staleness`]); `user`
-/// lists the norms that have an accountant's version ([`super::after_update::user_norms`]).
-fn stale_note(
-    ctx: &ReadCtx<'_>,
-    stale: &Staleness,
-    user: &std::collections::BTreeMap<String, NaiveDate>,
-    period: Period,
-) -> MonthNote {
-    let label = |code: &str| match ctx.app().norm_def(code) {
+/// The name of the norm `code`.
+fn norm_label(ctx: &ReadCtx<'_>, code: &str) -> String {
+    match ctx.app().norm_def(code) {
         Some(def) => def.label.to_string(),
         None => code.to_string(),
-    };
-    if stale.inputs {
-        return MonthNote {
-            short: "Є зміни після закриття".into(),
-            text: "Після закриття змінено дані місяця (документи, курси, облікова політика): перезакрийте місяць".into(),
-        };
     }
-    if let Some(c) = super::after_update::user_change(stale, user, period) {
-        return MonthNote {
-            short: "Власна версія норми".into(),
-            text: format!(
-                "Змінилося значення норми «{}», яку брали розрахунки місяця, а норма має власні версії бухгалтера: перевірте її в «Налаштування → Норми законодавства» і перезакрийте місяць",
-                label(&c.code)
-            ),
-        };
-    }
-    // The program itself changed what the month was closed by: its norms, its closing steps.
+}
+
+/// What an update of the program changed in what a month was closed by: its norms, its closing
+/// steps.
+fn changed_by_update(ctx: &ReadCtx<'_>, stale: &Staleness) -> String {
     let names: Vec<String> = stale
         .norms
         .iter()
-        .map(|c| format!("«{}»", label(&c.code)))
+        .map(|c| format!("«{}»", norm_label(ctx, &c.code)))
         .collect();
     let mut changed: Vec<String> = stale
         .steps
@@ -382,7 +406,61 @@ fn stale_note(
             ),
         );
     }
-    let short = match (names.is_empty(), stale.steps.is_empty()) {
+    changed.join("; ")
+}
+
+/// Why the program leaves the closed month `period` as it is after its update (the text of its
+/// note): the answer of the step that has just tried the month.
+pub(super) fn left_reason(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<String> {
+    let row = load_row(ctx, org, period)?
+        .ok_or_else(|| Error::internal(format!("{period}: запису про закриття немає")))?;
+    let stale = staleness_of(ctx, org, &row)?;
+    let found = super::left::left(ctx, &row, &stale, &super::after_update::user_norms(ctx)?)?
+        .ok_or_else(|| Error::internal(format!("{period}: немає запису пробного закриття")))?;
+    let kept = super::trial::kept_as_is(&row)?;
+    Ok(super::left::note(&changed_by_update(ctx, &stale), &found, kept).text)
+}
+
+/// The note for a month «потребує перезакриття», based on what changed ([`Staleness`]); `user`
+/// lists the norms that have an accountant's version ([`super::after_update::user_norms`]);
+/// `checking`: the program has yet to check the month ([`MonthState::checking`]).
+fn stale_note(
+    ctx: &ReadCtx<'_>,
+    stale: &Staleness,
+    user: &super::left::UserNorms,
+    period: Period,
+    checking: bool,
+) -> MonthNote {
+    if !stale.cards.is_empty() {
+        return cards_note(stale);
+    }
+    if stale.inputs {
+        return MonthNote {
+            short: "Є зміни після закриття".into(),
+            text: "Після закриття змінено дані місяця (документи, курси, облікова політика): перезакрийте місяць".into(),
+        };
+    }
+    if let Some(c) = super::after_update::user_change(stale, user, period) {
+        return MonthNote {
+            short: "Власна версія норми".into(),
+            text: format!(
+                "Змінилося значення норми «{}», яку брали розрахунки місяця, а норма має власні версії бухгалтера: перевірте її в «Налаштування → Норми законодавства» і перезакрийте місяць",
+                norm_label(ctx, &c.code)
+            ),
+        };
+    }
+    // The program itself changed what the month was closed by: its norms, its closing steps.
+    let changed = changed_by_update(ctx, stale);
+    if checking {
+        return MonthNote {
+            short: "Програма перевіряє".into(),
+            text: format!(
+                "{}. Програма перевіряє, чи змінилися б через це проводки закриття; поки що робити нічого не треба. Якщо перевірка триває довго, місяць можна перезакрити самостійно",
+                changed
+            ),
+        };
+    }
+    let short = match (stale.norms.is_empty(), stale.steps.is_empty()) {
         (false, _) => "Змінилася норма",
         (true, false) => "Змінилося закриття",
         (true, true) => {
@@ -390,15 +468,60 @@ fn stale_note(
                 short: "Змінилася аналітика".into(),
                 text: format!(
                     "{}. Перезакрийте місяць, щоб оновити аналітику",
-                    super::causes::cause_text(&super::fingerprint::RecloseCause::AnalyticsOnly)
+                    super::causes::cause_text(&RecloseCause::AnalyticsOnly)
                 ),
             };
         }
     };
     MonthNote {
         short: short.into(),
-        text: format!("{}: перезакрийте місяць", changed.join("; ")),
+        text: format!("{changed}: перезакрийте місяць"),
     }
+}
+
+/// The note for a month whose steps read cards that differ now ([`Staleness::cards`]).
+fn cards_note(stale: &Staleness) -> MonthNote {
+    let text = if stale.cards.values().any(|c| c.unknown) {
+        format!(
+            "Після закриття змінено {}, а якими вони були на момент закриття, в історії змін немає, тож програма не може перевірити, чи це впливає на місяць. Вихід: перезакрийте місяць. Які суми від цього зміняться, наперед покаже «Що зміниться після перезакриття»",
+            cards_text(stale.cards.values(), "картки, які читало закриття")
+        )
+    } else {
+        format!(
+            "Після закриття змінено дані, які читало закриття: {}. Перезакрийте місяць; які суми зміняться, наперед покаже «Що зміниться після перезакриття»",
+            cards_text(stale.cards.values(), "картки")
+        )
+    };
+    MonthNote {
+        short: "Є зміни після закриття".into(),
+        text,
+    }
+}
+
+/// How many cards a text names; the causes of the re-closing name them all.
+const CARDS_NAMED: usize = 3;
+
+/// The changed cards of `changed`, each once; `unnamed` if none is known by name.
+fn cards_text<'a>(changed: impl Iterator<Item = &'a ChangedCards>, unnamed: &str) -> String {
+    let mut seen = BTreeSet::new();
+    let cards: Vec<String> = changed
+        .flat_map(|c| &c.cards)
+        .filter(|c| seen.insert(c.id))
+        .map(|c| super::causes::card_text(&c.title, &c.fields, c.added))
+        .collect();
+    if cards.is_empty() {
+        return unnamed.to_string();
+    }
+    let mut text = cards
+        .iter()
+        .take(CARDS_NAMED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if cards.len() > CARDS_NAMED {
+        text.push_str(&format!("; і ще {}", cards.len() - CARDS_NAMED));
+    }
+    text
 }
 
 /// The steps of a month by status and their diagnostics by severity (`closing.month.list`
@@ -486,8 +609,23 @@ pub struct YearCounts {
     pub accounting: u32,
     pub closed: u32,
     pub needs_reclose: u32,
+    /// Months the program checks after its update (`checking`), not counted in `needsReclose`.
+    #[serde(default, skip_serializing_if = "none")]
+    pub checking: u32,
+    /// Closed months an update leaves as they were (`left`), not counted in `needsReclose`.
+    #[serde(default, skip_serializing_if = "none")]
+    pub left: u32,
     pub open: u32,
     pub before_start: u32,
+}
+
+/// Whether a count is zero: such a count is left out of the answer.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde calls"
+)]
+fn none(count: &u32) -> bool {
+    *count == 0
 }
 
 impl YearCounts {
@@ -496,6 +634,8 @@ impl YearCounts {
         for m in months {
             let n = match m.status {
                 MonthStatus::Closed => &mut c.closed,
+                MonthStatus::NeedsReclose if m.checking => &mut c.checking,
+                MonthStatus::NeedsReclose if m.left => &mut c.left,
                 MonthStatus::NeedsReclose => &mut c.needs_reclose,
                 MonthStatus::Open => &mut c.open,
                 MonthStatus::BeforeStart => &mut c.before_start,
@@ -505,6 +645,8 @@ impl YearCounts {
         c.accounting = c
             .closed
             .saturating_add(c.needs_reclose)
+            .saturating_add(c.checking)
+            .saturating_add(c.left)
             .saturating_add(c.open);
         c
     }
@@ -575,6 +717,13 @@ pub(crate) struct PeriodRow {
     pub(crate) sections: Option<String>,
     /// The month's figures as of its closing (see [`super::impact`]).
     pub(crate) snapshot: Option<String>,
+}
+
+impl PeriodRow {
+    /// Whether step `code` wrote entries or movements when the month was closed.
+    pub(super) fn posted_by(&self, code: &str) -> bool {
+        self.steps.iter().any(|s| s.code == code && s.movements > 0)
+    }
 }
 
 /// The months of `org` whose last closing is recorded as done (closed, or changed since and due for
@@ -651,6 +800,19 @@ fn closing_records(ctx: &ReadCtx<'_>) -> crate::platform::verdict::capture::Type
     )
 }
 
+/// Whether the trial of any closed month of `org` is kept: without one no month is left as it was
+/// closed, and a closing step looks for no difference of an earlier month.
+pub(super) fn any_trial(ctx: &ReadCtx<'_>, org: &Id) -> Result<bool> {
+    let _class = closing_records(ctx);
+    Ok(ctx
+        .conn()
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM pri_core_closing_periods
+              WHERE org_id = ?1 AND trial IS NOT NULL)",
+        )?
+        .query_row([org], |r| r.get(0))?)
+}
+
 pub(crate) fn load_rows(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<PeriodRow>> {
     // Declares the class of this read for a judgement (`platform::verdict::capture`): the
     // organization's closing records, each write of which is marked `ClosingRecord` (`save_row`,
@@ -715,6 +877,25 @@ fn load_row(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Option<Period
     Ok(load_rows(ctx, org)?
         .into_iter()
         .find(|r| r.period == period))
+}
+
+/// The last month before `target` whose closing is recorded as done. It reads only the state of the
+/// months, not their steps ([`load_rows`]), because a posted document asks it.
+pub(super) fn last_closed_before(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    target: Period,
+) -> Result<Option<Period>> {
+    // The class of the read for a judgement: see `load_rows`.
+    let _class = closing_records(ctx);
+    let mut stmt = ctx.conn().prepare_cached(
+        "SELECT max(period) FROM pri_core_closing_periods
+         WHERE org_id = ?1 AND state = ?2 AND period < ?3",
+    )?;
+    Ok(stmt.query_row(
+        rusqlite::params![org, ClosingState::Closed.code(), target],
+        |r| r.get(0),
+    )?)
 }
 
 fn closed_periods(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<Period>> {
@@ -988,6 +1169,24 @@ fn not_ended_notice(ctx: &ReadCtx<'_>, period: Period) -> Option<String> {
     })
 }
 
+/// What the screen says before the closing of `period`: the month has not ended, or the steps of a
+/// module the build lacks will not run ([`super::absent::steps_notice`]).
+fn close_notice(ctx: &ReadCtx<'_>, rows: &[PeriodRow], period: Period) -> Result<Option<String>> {
+    let before = rows
+        .iter()
+        .filter(|r| r.period < period && r.state == ClosingState::Closed)
+        .max_by_key(|r| r.period);
+    let lost = match before {
+        Some(row) => super::absent::steps_notice(ctx, &row.steps)?,
+        None => None,
+    };
+    let parts: Vec<String> = not_ended_notice(ctx, period)
+        .into_iter()
+        .chain(lost)
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join(". ")))
+}
+
 /// The text of a refusal (a business rule, 1006) as the reason of a command; other errors pass.
 pub(super) fn refusal(r: Result<()>) -> Result<Option<String>> {
     match r {
@@ -1055,18 +1254,32 @@ pub(super) fn check_order(closed: &[Period], period: Period) -> Result<()> {
 fn check_previous_actual(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<()> {
     let prev = period.prev();
     // Checks only the regulated figures of the previous month: a change of its analytics alone does
-    // not block the closing.
-    if let Some(row) = load_row(ctx, org, prev)?
-        && row.state == ClosingState::Closed
-        && !staleness_of(ctx, org, &row)?.regulated_current()
-    {
-        return Err(Error::business(format!(
-            "Дані за {} змінено після закриття: спершу перезакрийте {}",
-            prev.label_ua(),
-            prev.label_ua()
-        )));
+    // not block the closing, nor does a month that an update leaves as it is.
+    let Some(row) = load_row(ctx, org, prev)?.filter(|r| r.state == ClosingState::Closed) else {
+        return Ok(());
+    };
+    let stale = staleness_of(ctx, org, &row)?;
+    let user = super::after_update::user_norms(ctx)?;
+    if stale.regulated_current() || super::left::left(ctx, &row, &stale, &user)?.is_some() {
+        return Ok(());
     }
-    Ok(())
+
+    super::absent::refuse(ctx, org, prev, Operation::Close)?;
+    Err(Error::business(
+        if super::left::by_the_program(&stale, &user, prev) {
+            format!(
+                "{} програма ще перевіряє після оновлення: дочекайтеся кінця перевірки або перезакрийте {}",
+                period_title(prev),
+                prev.label_ua()
+            )
+        } else {
+            format!(
+                "Дані за {} змінено після закриття: спершу перезакрийте {}",
+                prev.label_ua(),
+                prev.label_ua()
+            )
+        },
+    ))
 }
 
 // ---- running a closing ---------------------------------------------------------------------
@@ -1096,18 +1309,32 @@ fn step_entries(ctx: &ReadCtx<'_>, doc: &Id, source: &str) -> Result<Vec<EntryVi
     let chart = ctx.chart()?;
     // saturate: an account the chart has not is named by its code alone
     let name = |code: &str| chart.get(code).map(|a| a.name.clone()).unwrap_or_default();
+    let names = ctx.names();
+    let subs = |side: &[Option<String>]| -> (Vec<String>, Vec<String>) {
+        let ids: Vec<String> = side.iter().flatten().cloned().collect();
+        let reprs = ids.iter().map(|id| names.get(id)).collect();
+        (ids, reprs)
+    };
     Ok(ctx
         .recorder_entries(doc)?
         .into_iter()
         .filter(|e| e.source == source)
-        .map(|e| EntryView {
-            line_no: e.line_no,
-            dr_name: name(&e.entry.dr),
-            cr_name: name(&e.entry.cr),
-            dr: e.entry.dr.to_string(),
-            cr: e.entry.cr.to_string(),
-            amount: e.entry.amount,
-            content: e.entry.content,
+        .map(|e| {
+            let (dr_sub, dr_sub_repr) = subs(&e.entry.dr_sub);
+            let (cr_sub, cr_sub_repr) = subs(&e.entry.cr_sub);
+            EntryView {
+                line_no: e.line_no,
+                dr_name: name(&e.entry.dr),
+                cr_name: name(&e.entry.cr),
+                dr: e.entry.dr.to_string(),
+                dr_sub,
+                dr_sub_repr,
+                cr: e.entry.cr.to_string(),
+                cr_sub,
+                cr_sub_repr,
+                amount: e.entry.amount,
+                content: e.entry.content,
+            }
         })
         .collect())
 }
@@ -1153,6 +1380,9 @@ pub(crate) fn run_month(
     period: Period,
     lock: bool,
 ) -> Result<Run> {
+    // The steps would run without those of a module the build lacks, whose rows the month has. This
+    // is the only check of a closing, one read of the modules whatever the month holds.
+    super::absent::refuse(ctx, org, period, Operation::Close)?;
     let original_lock = ctx.lock_date(org)?;
     // The run rewrites the month even when it is locked (a re-closing): this is an explicit
     // operation on the locked period (`engine.period_lock_movements`), and nothing about the lock
@@ -1234,7 +1464,7 @@ fn run_steps(
             // closing continues.
             let mut diagnostics = out.diagnostics;
             diagnostics.extend(c.read().missing_dimensions(
-                &recorder.id,
+                AnyDocRef(recorder.id),
                 org,
                 recorder.moment.date,
                 step.code(),
@@ -1260,6 +1490,11 @@ fn run_steps(
                     StepStatus::Done
                 };
                 result.diagnostics = diagnostics;
+                if result.status == StepStatus::Done {
+                    // What the entries hold of the months an update left as they were closed.
+                    let landed = super::carry::landed(&ctx.read(), org, step, period)?;
+                    result.diagnostics.extend(landed);
+                }
                 if result.status == StepStatus::Skipped {
                     result.skip_reason = Some(step.skip_reason().to_string());
                 }
@@ -1271,6 +1506,14 @@ fn run_steps(
         }
         failed = result.status == StepStatus::Error;
         steps.push(result);
+    }
+    if !failed
+        && let Some(warning) = past_year_left_open(&ctx.read(), org, period)?
+        && let Some(last) = steps.iter_mut().rev().find(|s| s.ran_at.is_some())
+    {
+        last.status = StepStatus::Done;
+        last.skip_reason = None;
+        last.diagnostics.push(warning);
     }
     super::progress::step(applicable.len(), applicable.len(), None);
     reading.lower()?;
@@ -1286,6 +1529,27 @@ fn run_steps(
         failed,
         original_lock,
     })
+}
+
+/// The warning that the closings begin with `first` while a past year with entries is not closed:
+/// its result and its tax stay in the year of `first`.
+fn past_year_left_open(ctx: &ReadCtx<'_>, org: &Id, first: Period) -> Result<Option<Diagnostic>> {
+    let closed = closed_periods(ctx, org)?;
+    let from = super::plan::left_open_before(ctx, org, &closed, first)?;
+    Ok(from.map(|from| {
+        Notice::new(
+            EngineClosingNotice::PastYearLeftOpen,
+            format!(
+                "Закриття починається з {}, а {} не закрито: доходи, витрати й податок {} року залишаються в {} році. Виберіть {} і натисніть «Закрити місяць»: план закриє місяці по черзі",
+                period_genitive(first),
+                from.label_ua(),
+                from.year(),
+                first.year(),
+                from.label_ua()
+            ),
+        )
+        .into()
+    }))
 }
 
 /// Finds the program defects that the commit would catch in the rows of the closing document (the
@@ -1344,7 +1608,7 @@ pub(crate) fn rerun_writing_steps(
     ctx: &mut WriteCtx<'_>,
     org: &Id,
     period: Period,
-    written: &std::collections::BTreeSet<String>,
+    written: &BTreeSet<String>,
 ) -> Result<Option<Rerun>> {
     ctx.with_period_key(PeriodKey::closing_run(*org, period.first_day()), |ctx| {
         let Some(mut doc) = existing_document(&ctx.read(), org, period)? else {
@@ -1531,44 +1795,37 @@ pub(crate) fn stalenesses_of(
             analytics,
             norms,
             versions,
+            sections: row.sections.as_deref(),
+            closed_at: &row.ran_at,
         });
     }
     stalenesses(ctx, org, &kept)
 }
 
-/// [`month_status`] of each row in `rows`, in the same order; the closed ones are compared with the
-/// current inputs in one read of the ledger ([`stalenesses_of`]).
-pub(crate) fn month_statuses(
+/// The regulated fingerprints that the closings of the closed months of `periods` kept, for the
+/// months whose inputs have not changed since.
+pub(super) fn fingerprints_kept(
     ctx: &ReadCtx<'_>,
     org: &Id,
-    rows: &[&PeriodRow],
-) -> Result<Vec<MonthStatus>> {
-    let closed: Vec<&PeriodRow> = rows
-        .iter()
-        .copied()
-        .filter(|r| r.state == ClosingState::Closed)
+    periods: &[Period],
+) -> Result<std::collections::BTreeMap<Period, String>> {
+    let rows: Vec<PeriodRow> = load_rows(ctx, org)?
+        .into_iter()
+        .filter(|r| r.state == ClosingState::Closed && periods.contains(&r.period))
         .collect();
-    let mut stale = stalenesses_of(ctx, org, &closed)?.into_iter();
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(if row.state != ClosingState::Closed {
-            MonthStatus::Open
-        } else if stale
-            .next()
-            .ok_or_else(|| Error::internal("a closed month without its staleness"))?
-            .is_current()
-        {
-            MonthStatus::Closed
-        } else {
-            MonthStatus::NeedsReclose
-        });
-    }
-    Ok(out)
+    let stale = stalenesses_of(ctx, org, &rows.iter().collect::<Vec<_>>())?;
+    Ok(rows
+        .into_iter()
+        .zip(stale)
+        .filter(|(_, s)| !s.inputs)
+        .filter_map(|(r, _)| r.fingerprint.map(|f| (r.period, f)))
+        .collect())
 }
 
 /// Whether every closed month in `periods` keeps its regulated figures according to the regulated
 /// fingerprint ([`regulated_statuses`]). A month that «потребує перезакриття» only because of its
-/// analytics (`ANALYTICS_ONLY`) therefore counts as current, and the approved statements of a
+/// analytics (`ANALYTICS_ONLY`), or one that an update of the program leaves as it is
+/// ([`super::left`]), therefore counts as current, and the approved statements of a
 /// period that includes it do not go stale. A period that is not a closed month is not current.
 pub fn regulated_current(ctx: &ReadCtx<'_>, org: &Id, periods: &[Period]) -> Result<bool> {
     if periods.is_empty() {
@@ -1587,34 +1844,57 @@ pub fn regulated_current(ctx: &ReadCtx<'_>, org: &Id, periods: &[Period]) -> Res
         .all(|s| s == MonthStatus::Closed))
 }
 
-/// Whether what the closing step `step` wrote for the closed month `period` still answers the
-/// books: nothing the closing read has changed, and the program computes this step as it did then.
-/// Another step the program added or corrected makes the month «потребує перезакриття»
-/// ([`month_state`]), but changes nothing this step has written.
-pub fn step_result_current(
+/// Why what the closing step `step` wrote for the month `period` cannot be used
+/// ([`step_outdated`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutdated {
+    /// The month is not closed.
+    NotClosed,
+    /// The cards the step read differ now; the text names them and says what to do
+    /// ([`MonthNote::text`] of the month, so the screen and a report say the same).
+    Cards(String),
+    /// Other data of the month changed after the closing, or a norm the accountant has a version
+    /// of.
+    Data,
+}
+
+/// Why the month `period` must be closed again before what its step `step` wrote is used; `None`
+/// while it answers the books. It follows the state of the month on «Закриття»: the accountant
+/// changed the data the month was closed by.
+///
+/// A change made by an update of the program alone (another version of a step, a built-in norm)
+/// outdates nothing here: the entries of the closed month and the reports filed by them stay as
+/// they are, and what the step wrote belongs to those entries. The same holds for a change of the
+/// analytics alone.
+pub fn step_outdated(
     ctx: &ReadCtx<'_>,
     org: &Id,
     period: Period,
     step: &str,
-) -> Result<bool> {
+) -> Result<Option<StepOutdated>> {
     let rows = load_rows(ctx, org)?;
     let Some(row) = rows
         .iter()
         .find(|r| r.period == period && r.state == ClosingState::Closed)
     else {
-        return Ok(false);
+        return Ok(Some(StepOutdated::NotClosed));
     };
     let stale = staleness_of(ctx, org, row)?;
-    Ok(!stale.inputs
-        && !stale.analytics
-        && stale.norms.is_empty()
-        && stale.steps.iter().all(|s| s.step != step))
+    if stale.cards.contains_key(step) {
+        return Ok(Some(StepOutdated::Cards(cards_note(&stale).text)));
+    }
+    if stale.inputs {
+        return Ok(Some(StepOutdated::Data));
+    }
+    let user = super::after_update::user_norms(ctx)?;
+    Ok(super::after_update::user_change(&stale, &user, period).map(|_| StepOutdated::Data))
 }
 
 /// [`month_statuses`] by the regulated fingerprint: a closed month whose analytics alone changed
-/// (`ANALYTICS_ONLY`) is `Closed`. This is what the closing gate and the statement approval gate
-/// judge (`engine.closed_month_is_current`); the screens show such a month as «потребує
-/// перезакриття» with its cause ([`month_statuses`]).
+/// (`ANALYTICS_ONLY`) is `Closed`, and so is a month that an update of the program leaves as it is
+/// ([`super::left`]): its entries stand. This is what the closing gate and the statement approval
+/// gate judge (`engine.closed_month_is_current`); the screens show such a month with its cause
+/// ([`month_states`]).
 pub(crate) fn regulated_statuses(
     ctx: &ReadCtx<'_>,
     org: &Id,
@@ -1625,16 +1905,20 @@ pub(crate) fn regulated_statuses(
         .copied()
         .filter(|r| r.state == ClosingState::Closed)
         .collect();
-    let mut stale = stalenesses_of(ctx, org, &closed)?.into_iter();
+    let stale = stalenesses_of(ctx, org, &closed)?;
+    let mut judged = super::left::standings(ctx, &closed, &stale)?
+        .into_iter()
+        .zip(stale);
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(if row.state != ClosingState::Closed {
-            MonthStatus::Open
-        } else if stale
+        if row.state != ClosingState::Closed {
+            out.push(MonthStatus::Open);
+            continue;
+        }
+        let (standing, stale) = judged
             .next()
-            .ok_or_else(|| Error::internal("a closed month without its staleness"))?
-            .regulated_current()
-        {
+            .ok_or_else(|| Error::internal("a closed month without its staleness"))?;
+        out.push(if standing == Standing::Left || stale.regulated_current() {
             MonthStatus::Closed
         } else {
             MonthStatus::NeedsReclose
@@ -1648,6 +1932,11 @@ pub(crate) fn regulated_statuses(
 pub struct JournalEntry {
     pub period: Period,
     pub status: MonthStatus,
+    /// The month needs a re-closing only until the program has checked it after its update
+    /// ([`MonthState::checking`]).
+    pub checking: bool,
+    /// An update left the month as it was closed ([`MonthState::left`]).
+    pub left: bool,
     pub failed: bool,
     pub doc_id: Option<Id>,
     pub ran_at: String,
@@ -1660,12 +1949,35 @@ pub fn journal(ctx: &ReadCtx<'_>, org: &Id, from: Period, to: Period) -> Result<
         .into_iter()
         .filter(|r| r.period >= from && r.period <= to && r.state != ClosingState::Reopened)
         .collect();
-    let statuses = month_statuses(ctx, org, &rows.iter().collect::<Vec<_>>())?;
+    let periods: Vec<Period> = rows.iter().map(|r| r.period).collect();
+    let judged = closed_stalenesses(ctx, org, &rows, &periods)?;
+    let (stale, changed): (Vec<&PeriodRow>, Vec<Staleness>) = rows
+        .iter()
+        .filter_map(|r| judged.get(&r.period).map(|s| (r, s.clone())))
+        .filter(|(_, s)| !s.is_current())
+        .unzip();
+    let checked = months_under_check(ctx, org, &stale, &judged)?;
+    let left: BTreeSet<Period> = stale
+        .iter()
+        .zip(super::left::standings(ctx, &stale, &changed)?)
+        .filter(|(_, s)| *s == Standing::Left)
+        .map(|(r, _)| r.period)
+        .collect();
+    let stale: BTreeSet<Period> = stale.iter().map(|r| r.period).collect();
+
     let mut out = Vec::new();
-    for (row, status) in rows.into_iter().zip(statuses) {
+    for row in rows {
         out.push(JournalEntry {
             period: row.period,
-            status,
+            status: if row.state != ClosingState::Closed {
+                MonthStatus::Open
+            } else if stale.contains(&row.period) {
+                MonthStatus::NeedsReclose
+            } else {
+                MonthStatus::Closed
+            },
+            checking: checked.contains(&row.period),
+            left: left.contains(&row.period),
             failed: row.state == ClosingState::Failed,
             doc_id: row.doc_id,
             ran_at: row.ran_at,
@@ -1678,9 +1990,8 @@ pub fn journal(ctx: &ReadCtx<'_>, org: &Id, from: Period, to: Period) -> Result<
 /// Dry run of a month closing (`closing.month.preview`): every step runs and its movements are
 /// shown, but nothing is saved.
 pub fn preview_month(ctx: &mut WriteCtx<'_>, org: &Id, period: Period) -> Result<MonthReport> {
-    ensure_org(ctx, org)?;
-    check_after_start(ctx, org, period)?;
-    check_sequence(ctx, org, period)?;
+    check_previewable(ctx, org, period)?;
+    let held_back = held_month(ctx, org, period)?;
     let run = ctx.probe(|c| run_month(c, org, period, true))?;
     let row = load_row(ctx, org, period)?;
     let status = month_status(ctx, org, row.as_ref())?;
@@ -1694,8 +2005,23 @@ pub fn preview_month(ctx: &mut WriteCtx<'_>, org: &Id, period: Period) -> Result
         doc_id: row.and_then(|r| r.doc_id),
         lock_date: ctx.lock_date(org)?,
         error: run.failed.then(|| failure_text(period, &run.steps)),
+        held_back,
         steps: run.steps,
     })
+}
+
+/// Checks that the closing of `period` can be shown: the organization exists, its books have
+/// begun, and the months before are closed.
+pub(super) fn check_previewable(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<()> {
+    ensure_org(ctx, org)?;
+    check_after_start(ctx, org, period)?;
+    check_sequence(ctx, org, period)
+}
+
+/// Why the open month `period` goes on by the former calculation, if it does.
+fn held_month(ctx: &ReadCtx<'_>, org: &Id, period: Period) -> Result<Option<HeldMonth>> {
+    let rows = load_rows(ctx, org)?;
+    Ok(Held::load(ctx, org, &rows)?.of(period))
 }
 
 /// Writes each step's result into the table part of the closing document, so the document form
@@ -1825,6 +2151,7 @@ pub(crate) fn close_month_with(
         // ([`super::verdicts::keep_after_seal`]), and a dry run never reaches the seal. The earlier
         // closed months are judged when read ([`super::verdicts`]).
         super::verdicts::keep_after_seal(c, org, &[(period, &kept.full)]);
+        c.record_period_closed(org, period)?;
         c.notify(crate::audit::AuditEntity::Closing, org, ClosingState::Closed.code());
         Ok((run.doc_id, run.steps))
     });
@@ -1840,6 +2167,7 @@ pub(crate) fn close_month_with(
             doc_id: Some(doc_id),
             lock_date: ctx.lock_date(org)?,
             error: None,
+            held_back: None,
             steps,
         }),
         Err(e) => {
@@ -1880,6 +2208,7 @@ pub(crate) fn close_month_with(
                 doc_id: row.and_then(|r| r.doc_id),
                 lock_date: ctx.lock_date(org)?,
                 error: Some(failure_text(period, &steps)),
+                held_back: None,
                 steps,
             })
         }
@@ -1901,6 +2230,13 @@ pub fn reopen_month(ctx: &mut WriteCtx<'_>, org: &Id, period: Period) -> Result<
             "{} не закрито: відкривати нічого",
             period_title(period)
         )));
+    }
+    // Every month that would be reopened must be closable again in this build.
+    for row in rows
+        .iter()
+        .filter(|r| r.period >= period && r.state == ClosingState::Closed)
+    {
+        super::absent::refuse(ctx, org, row.period, Operation::Reopen)?;
     }
     let lock = ctx.lock_date(org)?;
     if lock.is_some_and(|l| l >= period.first_day()) {
@@ -1943,6 +2279,7 @@ pub fn reopen_month(ctx: &mut WriteCtx<'_>, org: &Id, period: Period) -> Result<
             false,
         )?;
         ctx.unstamp_rule_set(org, row.period)?;
+        ctx.record_period_reopened(org, row.period)?;
         reopened.push(row.period);
     }
     reopened.reverse();
@@ -2150,6 +2487,217 @@ struct MonthsOf<'p, 'r> {
     plan: Option<(&'p mut super::plan::Books<'r>, Year)>,
 }
 
+/// What changed in the closed months, as far as they are compared with the ledger.
+pub(super) type Judged = HashMap<Period, Staleness>;
+
+/// The closed months of `periods`, compared with the ledger in one reading.
+pub(super) fn closed_stalenesses(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    rows: &[PeriodRow],
+    periods: &[Period],
+) -> Result<Judged> {
+    let closed: Vec<&PeriodRow> = rows
+        .iter()
+        .filter(|r| r.state == ClosingState::Closed && periods.contains(&r.period))
+        .collect();
+    let stalenesses = stalenesses_of(ctx, org, &closed)?;
+    Ok(closed.iter().map(|r| r.period).zip(stalenesses).collect())
+}
+
+/// The months of `rows` (closed months that need a re-closing) that only wait for the program to
+/// check them after its update ([`MonthState::checking`]). `judged`: the months compared already.
+pub(super) fn months_under_check(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    rows: &[&PeriodRow],
+    judged: &Judged,
+) -> Result<BTreeSet<Period>> {
+    let mut out = BTreeSet::new();
+    if rows.is_empty() {
+        return Ok(out);
+    }
+    let awaited = super::trial::awaited(ctx, org, &load_rows(ctx, org)?, judged)?;
+    out.extend(
+        rows.iter()
+            .map(|r| r.period)
+            .filter(|p| awaited.contains(p)),
+    );
+    Ok(out)
+}
+
+/// The steps of a month: those recorded by its closing, or the ones that will run.
+fn month_steps(
+    ctx: &ReadCtx<'_>,
+    period: Period,
+    status: MonthStatus,
+    row: Option<&PeriodRow>,
+) -> Vec<StepResult> {
+    match row {
+        Some(r) if r.state != ClosingState::Reopened => r.steps.clone(),
+        _ if status == MonthStatus::BeforeStart => Vec::new(),
+        _ => applicable_steps(ctx, period)
+            .iter()
+            .map(|s| pending(s.as_ref()))
+            .collect(),
+    }
+}
+
+/// What the notes of the months are written from, read once for all of them.
+struct Notes<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: &'a Id,
+    rows: &'a [PeriodRow],
+    judged: &'a Judged,
+    opened_by: Option<super::plan::OpenedBy>,
+    /// The months a partial chain of an earlier release left open.
+    left_open: Option<super::after_update::LeftMonth>,
+    opened_again: super::after_update::OpenedAgain,
+    user_norms: Option<super::left::UserNorms>,
+    /// [`super::trial::awaited`], asked only when an update changed a month.
+    awaited: Option<BTreeSet<Period>>,
+    /// The rules that start after the exported reports, asked only for an open month.
+    held: Option<Held>,
+}
+
+/// What an update of the program did with a stale closed month.
+#[derive(Debug, Clone, PartialEq)]
+enum AfterUpdate {
+    /// Nothing: the month is the accountant's.
+    NotItsOwn,
+    /// The program checks it ([`MonthState::checking`]).
+    Checking,
+    /// It is left as it was closed ([`MonthState::left`]).
+    Left {
+        found: super::left::Found,
+        /// [`MonthState::kept`].
+        kept: bool,
+    },
+}
+
+impl<'a, 'c> Notes<'a, 'c> {
+    fn read(
+        ctx: &'a ReadCtx<'c>,
+        org: &'a Id,
+        rows: &'a [PeriodRow],
+        judged: &'a Judged,
+        screen: bool,
+    ) -> Result<Notes<'a, 'c>> {
+        Ok(Notes {
+            ctx,
+            org,
+            rows,
+            judged,
+            opened_by: if screen {
+                super::plan::opened_by(ctx, org)?
+            } else {
+                None
+            },
+            left_open: super::after_update::left(ctx, org)?,
+            opened_again: super::after_update::opened_again(ctx, org, rows)?,
+            user_norms: None,
+            awaited: None,
+            held: None,
+        })
+    }
+
+    fn user_norms(&mut self) -> Result<&super::left::UserNorms> {
+        let read = match self.user_norms.take() {
+            Some(read) => read,
+            None => super::after_update::user_norms(self.ctx)?,
+        };
+        Ok(self.user_norms.insert(read))
+    }
+
+    /// What the update did with the stale month of `row`. Any change of the accountant makes the
+    /// month the accountant's at once.
+    fn after_update(&mut self, stale: &Staleness, row: &PeriodRow) -> Result<AfterUpdate> {
+        let ctx = self.ctx;
+        if !super::left::by_the_program(stale, self.user_norms()?, row.period) {
+            return Ok(AfterUpdate::NotItsOwn);
+        }
+        if let Some(found) = super::trial::found(ctx, row, stale)? {
+            let kept = super::trial::kept_as_is(row)?;
+            return Ok(AfterUpdate::Left { found, kept });
+        }
+        let awaited = match self.awaited.take() {
+            Some(read) => read,
+            None => super::trial::awaited(ctx, self.org, self.rows, self.judged)?,
+        };
+        Ok(if self.awaited.insert(awaited).contains(&row.period) {
+            AfterUpdate::Checking
+        } else {
+            AfterUpdate::NotItsOwn
+        })
+    }
+
+    /// The note of month `period` ([`Notes::of`]) and why the open month goes on by the former
+    /// calculation, if it does: this is the note of a month without another one.
+    fn with_held(
+        &mut self,
+        period: Period,
+        status: MonthStatus,
+        stale: Option<(&Staleness, &AfterUpdate)>,
+    ) -> Result<(Option<MonthNote>, Option<HeldMonth>)> {
+        let note = self.of(period, status, stale)?;
+        if status != MonthStatus::Open {
+            return Ok((note, None));
+        }
+        let read = match self.held.take() {
+            Some(read) => read,
+            None => Held::load(self.ctx, self.org, self.rows)?,
+        };
+        let held = self.held.insert(read).of(period);
+        let held_note = held.as_ref().map(|h| MonthNote {
+            short: "Рахується, як до оновлення".into(),
+            text: h.text.clone(),
+        });
+        Ok((note.or(held_note), held))
+    }
+
+    /// The note of month `period`; `stale` is what changed in a closed month.
+    fn of(
+        &mut self,
+        period: Period,
+        status: MonthStatus,
+        stale: Option<(&Staleness, &AfterUpdate)>,
+    ) -> Result<Option<MonthNote>> {
+        if status == MonthStatus::Open
+            && let Some((short, text)) = super::plan::opened_note(self.opened_by.as_ref(), period)
+        {
+            return Ok(Some(MonthNote { short, text }));
+        }
+        if let Some((stale, after)) = stale {
+            let ctx = self.ctx;
+            if let AfterUpdate::Left { found, kept } = after {
+                return Ok(Some(super::left::note(
+                    &changed_by_update(ctx, stale),
+                    found,
+                    *kept,
+                )));
+            }
+            let checking = *after == AfterUpdate::Checking;
+            let user = self.user_norms()?;
+            return Ok(Some(stale_note(ctx, stale, user, period, checking)));
+        }
+        if status != MonthStatus::Open {
+            return Ok(None);
+        }
+        if let Some(l) = self.left_open.as_ref().filter(|l| period >= l.period) {
+            return Ok(Some(MonthNote {
+                short: "Лишено бухгалтерові".into(),
+                // Elsewhere the reason continues «ТОВ «Альфа», вересень 2026: …»; standing
+                // alone, it is a separate sentence.
+                text: upper_first(&l.reason),
+            }));
+        }
+        Ok(self.opened_again.note(period).map(|text| MonthNote {
+            short: "Відкрила програма".into(),
+            text,
+        }))
+    }
+}
+
 /// The states of the months `periods`; the closed ones are compared with the ledger together
 /// ([`stalenesses_of`]).
 fn month_states(
@@ -2171,39 +2719,26 @@ fn month_states(
         ref closed,
         last_closed,
     } = *books;
-    // The closed months shown, compared with the ledger in one reading.
-    let closed_rows: Vec<&PeriodRow> = rows
-        .iter()
-        .filter(|r| r.state == ClosingState::Closed && periods.contains(&r.period))
-        .collect();
-    let mut stalenesses: std::collections::HashMap<Period, Staleness> = closed_rows
-        .iter()
-        .map(|r| r.period)
-        .zip(stalenesses_of(ctx, org, &closed_rows)?)
-        .collect();
+    let stalenesses = closed_stalenesses(ctx, org, rows, periods)?;
     if let Some((plan, year)) = plan.as_mut() {
-        plan.stale.seed(
-            year.get(),
-            !one,
-            stalenesses.iter().map(|(p, s)| (*p, !s.is_current())),
-        );
+        let (periods, judged): (Vec<Period>, Vec<Staleness>) =
+            stalenesses.iter().map(|(p, s)| (*p, s.clone())).unzip();
+        let read: Vec<&PeriodRow> = periods
+            .iter()
+            .filter_map(|p| rows.iter().find(|r| r.period == *p))
+            .collect();
+        let standings = super::left::standings(ctx, &read, &judged)?;
+        plan.stale
+            .seed(year.get(), !one, periods.into_iter().zip(standings));
     }
-    let opened_by = if plan.is_some() {
-        super::plan::opened_by(ctx, org)?
-    } else {
-        None
-    };
-    let left = super::after_update::left(ctx, org)?;
-    let refused = super::trial::refused(rows)?;
-    let opened_again = super::after_update::opened_again(ctx, org, rows)?;
-    let mut user = None;
+    let mut notes = Notes::read(ctx, org, rows, &stalenesses, plan.is_some())?;
     let mut months = Vec::new();
     for &period in periods {
         let row = rows.iter().find(|r| r.period == period);
         let (status, stale) = match row {
             Some(r) if r.state == ClosingState::Closed => {
                 let stale = stalenesses
-                    .remove(&period)
+                    .get(&period)
                     .ok_or_else(|| Error::internal("a closed month without its staleness"))?;
                 if stale.is_current() {
                     (MonthStatus::Closed, None)
@@ -2213,56 +2748,15 @@ fn month_states(
             }
             _ => (month_status_from(ctx, org, period, row, start)?, None),
         };
-        let opened = if status == MonthStatus::Open {
-            super::plan::opened_note(opened_by.as_ref(), period)
-        } else {
-            None
+        let after = match (stale, row) {
+            (Some(stale), Some(row)) => notes.after_update(stale, row)?,
+            _ => AfterUpdate::NotItsOwn,
         };
-        let note = match (&stale, &left) {
-            _ if opened.is_some() => opened.map(|(short, text)| MonthNote { short, text }),
-            // The program did not close the months again after an update: why, on each of them.
-            (Some(stale), _)
-                if !stale.inputs && refused.as_ref().is_some_and(|(first, _)| period >= *first) =>
-            {
-                refused.as_ref().map(|(_, l)| MonthNote {
-                    short: "Програма не перезакрила".into(),
-                    text: l.reason.clone(),
-                })
-            }
-            (Some(stale), _) => {
-                let user = match &mut user {
-                    Some(u) => u,
-                    None => user.insert(super::after_update::user_norms(ctx)?),
-                };
-                Some(stale_note(ctx, stale, user, period))
-            }
-            (None, Some(l)) if status == MonthStatus::Open && period >= l.period => {
-                Some(MonthNote {
-                    short: "Лишено бухгалтерові".into(),
-                    // Elsewhere the reason continues «ТОВ «Альфа», вересень 2026: …»; standing
-                    // alone, it is a separate sentence.
-                    text: upper_first(&l.reason),
-                })
-            }
-            (None, _) if status == MonthStatus::Open => {
-                opened_again.note(period).map(|text| MonthNote {
-                    short: "Відкрила програма".into(),
-                    text,
-                })
-            }
-            _ => None,
-        };
+        let (note, held_back) = notes.with_held(period, status, stale.map(|s| (s, &after)))?;
         // The steps have run: the closing or a failed attempt recorded them (a reopened month
         // starts over, and a preview records nothing).
         let ran = row.filter(|r| r.state != ClosingState::Reopened && !r.steps.is_empty());
-        let mut steps = match row {
-            Some(r) if r.state != ClosingState::Reopened => r.steps.clone(),
-            _ if status == MonthStatus::BeforeStart => Vec::new(),
-            _ => applicable_steps(ctx, period)
-                .iter()
-                .map(|s| pending(s.as_ref()))
-                .collect(),
-        };
+        let mut steps = month_steps(ctx, period, status, row);
         if with_steps {
             super::applicability::mark(ctx, org, period, &mut steps)?;
             // For a single month (`closing.month.get`), takes the step entries from its closing
@@ -2299,9 +2793,13 @@ fn month_states(
             failed: row.is_some_and(|r| r.state == ClosingState::Failed),
             can_close,
             can_reopen: matches!(status, MonthStatus::Closed | MonthStatus::NeedsReclose),
+            checking: after == AfterUpdate::Checking,
+            left: matches!(after, AfterUpdate::Left { .. }),
+            kept: matches!(after, AfterUpdate::Left { kept: true, .. }),
             available_actions,
-            close_notice: not_ended_notice(ctx, period),
+            close_notice: close_notice(ctx, rows, period)?,
             note,
+            held_back,
             diagnosed: ran.is_some(),
             diagnosed_at: ran.map(|r| r.ran_at.clone()),
             summary: StepSummary::of(&steps),
@@ -2338,10 +2836,19 @@ fn month_actions(
 ) -> Result<Vec<crate::actions::AvailableAction>> {
     use crate::actions::AvailableAction;
     let after_start = || after_start(start, period, || Ok(closed.contains(&period)));
-    let preview = refusal(after_start().and_then(|()| sequence(closed, period)))?;
+    let preview = refusal(after_start().and_then(|()| sequence(closed, period)))?.map_or_else(
+        || books.absent_author(ctx, period, Operation::Close),
+        |why| Ok(Some(why)),
+    )?;
     let close = super::plan::close_refusal(ctx, books, period)?;
-    let reopen = (!matches!(status, MonthStatus::Closed | MonthStatus::NeedsReclose))
-        .then(|| format!("{} не закрито: відкривати нічого", period_title(period)));
+    let reopen = if matches!(status, MonthStatus::Closed | MonthStatus::NeedsReclose) {
+        books.reopening_blocked(ctx, period)?
+    } else {
+        Some(format!(
+            "{} не закрито: відкривати нічого",
+            period_title(period)
+        ))
+    };
     Ok(vec![
         AvailableAction::of(ACTION_PREVIEW, preview),
         AvailableAction::of(ACTION_CLOSE, close),
@@ -2371,8 +2878,7 @@ fn check_year(
         )));
     }
     let start = match closed.last() {
-        // saturate: no start of the books: the books begin in January
-        None => accounting.map_or(january, |first| first.max(january)),
+        None => books.first_to_close(ctx, december)?,
         Some(last) if *last >= december => december.next(),
         Some(last) => last.next(),
     };
@@ -2485,6 +2991,11 @@ pub(crate) fn year_report(
     let closed = closed_periods(ctx, org)?;
     let first_closed = closed.iter().find(|p| p.year() == year.get()).copied();
     if ok {
+        if let Some(first) = closed.first()
+            && first.year() == year.get()
+        {
+            checks.extend(past_year_left_open(ctx, org, *first)?);
+        }
         if let Some(first) = first_closed
             && first > january
         {

@@ -72,7 +72,7 @@ done
 curl -fsS "$url/health" >/dev/null || { echo "ledgerd не відповідає на $url/health" >&2; exit 1; }
 echo "==> ledgerd: $url"
 
-cd "$app_dir"
+cd "$app_dir/../../edition/client"
 # Files share one database: run them one after another.
 LEDGER_URL="$url" LEDGER_SERVER_PASSWORD="$server_password" \
   flutter test integration_api --concurrency=1 "$@"

@@ -9,10 +9,12 @@
 //! too.
 
 use chrono::NaiveDate;
-use engine::format::money;
-use engine::prelude::*;
-use engine::{Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level};
-use engine::{Outcome, RuleMeta};
+use module_sdk_ledger::format::money;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level,
+};
+use module_sdk_ledger::{Outcome, RuleMeta};
 
 use super::{Dates, REPORTING, RNP1, SINCE, reporting_dates, strict};
 use crate::model::forms::bs;
@@ -77,7 +79,7 @@ impl Invariant for BalanceSheetBalances {
             .outcome(Outcome::Business)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
             .violation_test("modules/statements/backend/src/rules/invariants/balance.rs::an_imbalance_not_explained_by_00_is_reported")
     }
 
@@ -97,7 +99,7 @@ impl Invariant for BalanceSheetBalances {
                 bs?
             } else {
                 // Without an edition of the form for the date there is nothing to compare.
-                match engine::unless_refused(bs)? {
+                match module_sdk_ledger::unless_refused(bs)? {
                     Some(bs) => bs,
                     None => continue,
                 }

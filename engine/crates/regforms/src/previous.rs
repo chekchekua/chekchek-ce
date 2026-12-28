@@ -33,8 +33,12 @@ impl PreviousForm {
         let body = doc.root.child("DECLARBODY")?;
         let mut values: BTreeMap<String, Vec<(Option<u32>, String)>> = BTreeMap::new();
         for n in &body.children {
-            // saturate: a value without a numeric ROWNUM is a field of the body, not a row of a table
-            let row = n.attr("ROWNUM").and_then(|r| r.trim().parse().ok());
+            let row = match n.attr("ROWNUM") {
+                None => None,
+                // saturate: a ROWNUM that is not a number of a row: the file is not a document of the
+                // DPS (`None`), and the caller refuses it
+                Some(row) => Some(row.trim().parse().ok()?),
+            };
             values
                 .entry(n.name.clone())
                 .or_default()
@@ -165,6 +169,17 @@ mod tests {
         assert_eq!(
             f.cell_number("T1RXXXXG17", 1),
             Err("у файлі J0602008 в рядку 1 у полі T1RXXXXG17 не число: «x»".to_string())
+        );
+    }
+
+    /// A cell whose `ROWNUM` is damaged was read as a field of the body, without its row.
+    #[test]
+    fn a_rownum_that_is_no_number_is_not_a_field_of_the_body() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><DECLAR><DECLARBODY><T1RXXXXG17 ROWNUM="1a">5</T1RXXXXG17></DECLARBODY></DECLAR>"#;
+        assert_eq!(PreviousForm::read("J0602008", xml.as_bytes()), None);
+        assert_eq!(
+            crate::filed::read_form("J0602008", xml.as_bytes()).unwrap_err(),
+            "у файлі J0602008 в полі T1RXXXXG17 ROWNUM не є номером рядка: «1a»"
         );
     }
 }

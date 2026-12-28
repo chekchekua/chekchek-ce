@@ -1,0 +1,2 @@
+# The rules of the shell.
+include: ../../../engine/app/analysis_options.yaml

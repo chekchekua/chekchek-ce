@@ -16,7 +16,7 @@ use module_sdk::decl::{
 };
 use module_sdk::registrar::{ExtensionModule, ModuleManifest};
 
-module_sdk::sdk_requirement!(pub SDK = "1.x");
+module_sdk::sdk_requirement!(pub SDK = "2.x");
 
 pub const MODULE: &str = "sample";
 /// The module's analytic type «Напрям»: it has its own list and may be a cost object.

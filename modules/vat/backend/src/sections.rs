@@ -4,10 +4,10 @@
 //! (`meta.sections` sorts by them), so they keep the standard layout wherever the module is
 //! registered.
 
-use engine::accounting::sections::standard_processor;
-use engine::app::{ItemRef, Menu};
-use engine::sections::{Action, Section};
-use engine::{ModuleBuilder, Placement};
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::sections::standard_processor;
+use module_sdk_ledger::sections::{Action, Section};
+use module_sdk_ledger::{ModuleBuilder, Placement};
 
 use crate::invoices::documents::{
     IncomingTaxAdjustment, IncomingTaxInvoice, TaxAdjustment, TaxInvoice,
@@ -72,10 +72,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     }
     // This is the screen of the module's forms ([`crate::invoices::regforms`]: the return, tax
     // invoices, …).
-    let screen = regforms::screen(m.id(), "vat", 5);
+    let screen = module_sdk_ledger::xml::screen(m.id(), "vat", 5);
     m.menu(Menu::processor(screen));
     // These are the module's program settings: the matching window of the imported tax invoices.
-    m.menu(Menu::processor(engine::settings::screen(
+    m.menu(Menu::processor(module_sdk_ledger::settings::screen(
         m.id(),
         "vat",
         900,
@@ -103,7 +103,7 @@ fn actions() -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use crate::VatModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     /// The module builds, places all of its own types (without the default layout of the core), and
     /// keeps its processors and the screen of its forms (the regforms module registers the method
@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn module_registers_into_an_app_and_places_its_types() {
         let mut t = TestApp::builder()
-            .platform(regforms::RegformsModule)
+            .platform(module_sdk_ledger::xml::RegformsModule)
             .module(VatModule)
             .build();
         let info = t.ok("system.info.get", serde_json::json!({}));

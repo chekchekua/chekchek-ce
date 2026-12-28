@@ -6,15 +6,18 @@
 //! prospectively (НП(С)БО 6 п. 6–8). An asset not commissioned yet gets a plan on its capital
 //! investments, starting from the next month.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::acceleration::{BreachAt, acceleration_of, breach_of};
+use super::book::AssetBook;
+use super::pending::Pending;
 use super::plan_bases::{first_unaccrued_period, plan_bases};
 use super::{card_org, load_card, state};
 use crate::documents::OPENING;
-use crate::domain::accrual::monthly_amounts;
-use crate::domain::method::Method;
+use crate::domain::accrual::{Balances, monthly_amounts, months_between};
+use crate::domain::method::{Method, YearBasis};
 use crate::model::AssetCard;
 use crate::model::policy::AssetsPolicy;
 use crate::registers::{TaxOp, TaxRecord};
@@ -30,13 +33,13 @@ pub struct Schedule {
     /// `true` if this is the plan of an asset not commissioned yet (on its capital investments).
     pub planned: bool,
     /// Accounting depreciation method (the codes of the field `method` of the card).
-    #[schemars(extend("enum" = <Method as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <Method as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub method: &'static str,
     #[serde(rename = "method$")]
     pub method_label: &'static str,
     /// Tax depreciation method (ПКУ пп. 138.3.1: the production method applies to depreciation that
     /// starts on 23.05.2020 or later).
-    #[schemars(extend("enum" = <Method as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <Method as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub tax_method: &'static str,
     #[serde(rename = "taxMethod$")]
     pub tax_method_label: &'static str,
@@ -71,12 +74,21 @@ pub struct ScheduleRow {
     pub book_value: Option<Amount>,
 }
 
+impl ScheduleRow {
+    /// Leaves out the figures of accounting, which has no time schedule ([`without_accounting`]).
+    fn leave_tax_only(&mut self) {
+        self.accounting = None;
+        self.accounting_accumulated = None;
+        self.book_value = None;
+    }
+}
+
 /// The planned monthly depreciation over the useful life (`assets.depreciationSchedule.get`). It is
 /// an interactive read of the history of one asset, not of the books: the card, the movements of
 /// the asset by its key, the balances of its accounts by the first subconto and the entries of the
 /// asset by the subconto index.
 pub fn schedule(
-    read: &dyn engine::InteractiveReads,
+    read: &dyn module_sdk_ledger::InteractiveReads,
     asset: &Id,
     date: Option<Date>,
 ) -> Result<Schedule> {
@@ -96,191 +108,259 @@ pub fn schedule(
         )));
     }
     let date = date.unwrap_or_else(|| read.today());
-    let at = MomentBound::end_of_day(date);
-    let usage = state::usage(read, &org, card.id, at)?;
-    let b = state::balances(read, &org, &card, at)?;
+    let usage = state::usage(read, &org, card.id, MomentBound::end_of_day(date))?;
+    let balances = state::balances(read, &org, &card, MomentBound::end_of_day(date))?;
     if let Some((on, _)) = usage.held_for_sale {
         return Err(Error::business(format!(
             "{} з {} утримується для продажу; амортизація таких об'єктів не нараховується (НП(С)БО 27)",
             card.title(),
-            kernel::format_date_ua(on)
+            module_sdk_ledger::kernel::format_date_ua(on)
         )));
     }
     if let (false, Some((on, _))) = (usage.in_use, usage.disposed) {
         return Err(Error::business(format!(
             "{} вибув {}; графік амортизації складається лише для об'єктів в експлуатації",
             card.title(),
-            kernel::format_date_ua(on)
+            module_sdk_ledger::kernel::format_date_ua(on)
         )));
     }
+
     let basis = AssetsPolicy::for_org(read, &org, date)?.year_basis;
-    // The production method and a low-value asset have no time schedule in accounting.
-    let production = card.method == Method::Production || card.accounting_one_off();
-    let commissioned = usage.commissioned_on.filter(|_| usage.in_use);
-    let Some(commissioned_on) = commissioned else {
-        // Not commissioned yet: a plan from the next month on the capital investments.
-        let start = Period::of(date).next();
-        let cost = b.capital;
-        if !cost.is_positive() {
-            return Err(Error::business(format!(
-                "Для {} немає вартості, з якої можна скласти графік амортизації",
-                card.title()
-            )));
+    match usage.commissioned_on.filter(|_| usage.in_use) {
+        Some(commissioned_on) => InUse {
+            book: AssetBook::of(read, &org, &card)?,
+            read,
+            org,
+            card,
+            commissioned_on,
+            basis,
         }
-        let acc_plan = card.accounting_plan(cost).with_year_basis(basis, start);
-        let tax_plan = card.tax_plan(cost).with_year_basis(basis, start);
-        let months = card.life.max(card.tax_life).get();
-        let mut rows = Vec::new();
-        let (mut acc_prev, mut tax_prev) = (Amount::ZERO, Amount::ZERO);
-        for k in 1..=months {
-            let tax_c = if card.tax_one_off() {
-                Amount::ZERO
-            } else {
-                tax_plan.planned_after_months(k)
+        .schedule(date, balances),
+        None => {
+            // now: an asset not in use yet is planned as if it were put into use on the date.
+            let card = match acceleration_of(read, &card, date)? {
+                Some(a) => a.of(card),
+                None => card,
             };
-            let mut row = ScheduleRow {
-                // saturate: a schedule of a useful life beyond i32 months does not exist: the bound is unreachable
-                period: start.add_months(i32::try_from(k).unwrap_or(i32::MAX) - 1),
-                month: k,
-                accrued: None,
-                tax: tax_c - tax_prev,
-                tax_accumulated: tax_c,
-                tax_book_value: cost - tax_c,
-                accounting: None,
-                accounting_accumulated: None,
-                book_value: None,
-            };
-            if !production {
-                let acc_c = acc_plan.planned_after_months(k);
-                row.accounting = Some(acc_c - acc_prev);
-                row.accounting_accumulated = Some(acc_c);
-                row.book_value = Some(cost - acc_c);
-                acc_prev = acc_c;
-            }
-            tax_prev = tax_c;
-            rows.push(row);
+            planned_schedule(&card, balances.capital, Period::of(date).next(), basis)
         }
-        return Ok(schedule_of(
-            &card,
-            Made::Planned,
-            cost,
-            cost,
-            production,
-            rows,
-        ));
-    };
-    if !b.cost.is_positive() {
-        return Err(Error::business(format!(
-            "Для {} немає вартості, з якої можна скласти графік амортизації",
-            card.title()
-        )));
     }
-    let start = Period::of(commissioned_on).next();
-    // The months already depreciated (before the first month without accruals) show what was
-    // accrued. The rest is projected by the estimates in effect from the carrying amount reached (a
-    // change of the estimates applies prospectively, НП(С)БО 6 п. 6–8).
-    let accrued = first_unaccrued_period(read, &org, &card)?.map(|(p, _)| p);
-    // saturate: nothing accrued yet: the schedule starts at the start of the use
-    let accrued_until = accrued.unwrap_or(start);
-    let actual = actual_accruals(read, &org, &card)?;
-    let latest = card.for_period(Period::of(date).max(accrued_until));
-    let months = latest
-        .life
-        .max(latest.tax_life)
-        .get()
-        // saturate: a count before the start of the use is no months of use
-        .max(u32::try_from(start.months_until(accrued_until)).unwrap_or(0));
-    let mut rows = Vec::new();
-    let now = state::far_future();
-    let mut before = match accrued {
-        Some(p) => state::balances(read, &org, &card, MomentBound::start_of_day(p.first_day()))?,
-        None => b,
-    };
-    let output = state::cumulative_output(read, &org, card.id, now)?;
-    // If the opening balances entered less than planned, the plan goes on after the useful life
-    // with the same monthly amount until the asset is depreciated; the schedule shows those months
-    // too, as long as they have an amount.
-    let limit = months.saturating_add(latest.life.max(latest.tax_life).get());
-    // This holds the projected accumulated depreciation on 1 January of a projected year, the base
-    // of the reducing-balance methods for an asset of the opening balances (НП(С)БО 7 п. 26 пп. 2,
-    // 3), because the ledger does not have the projected months yet.
-    let mut january: Option<(Period, Amount, Amount)> = None;
-    for k in 1..=limit {
-        // saturate: a schedule of a useful life beyond i32 months does not exist: the bound is unreachable
-        let period = start.add_months(i32::try_from(k).unwrap_or(i32::MAX) - 1);
-        let (accounting, tax, acc_total, tax_total, cost, tax_cost, accrued) =
-            if period < accrued_until {
-                let a = actual.at(period);
-                (
-                    a.accounting,
-                    a.tax,
-                    a.accumulated,
-                    a.tax_accumulated,
-                    a.cost,
-                    a.tax_cost,
-                    true,
-                )
-            } else {
-                if period.month() == 1 {
-                    january = Some((period, before.accumulated, before.tax_accumulated));
-                }
-                let mut bases = plan_bases(read, &org, &card, commissioned_on, period, now)?;
-                if let (Some(y), Some((jan, acc, tax))) = (bases.year_start.as_mut(), january)
-                    && jan.year() == period.year()
-                {
-                    y.accumulated = acc;
-                    y.tax_accumulated = tax;
-                }
-                let (_, acc, tax) = monthly_amounts(
-                    &card,
-                    commissioned_on,
-                    period,
-                    &before,
-                    output,
-                    basis,
-                    &bases,
-                );
-                if k > months && acc.is_zero() && tax.is_zero() {
-                    break;
-                }
-                before.accumulated += acc;
-                before.tax_accumulated += tax;
-                (
-                    acc,
-                    tax,
-                    before.accumulated,
-                    before.tax_accumulated,
-                    before.cost,
-                    before.tax_cost,
-                    false,
-                )
-            };
-        let mut row = ScheduleRow {
-            period,
-            month: k,
-            accrued: Some(accrued),
-            tax,
-            tax_accumulated: tax_total,
-            tax_book_value: tax_cost - tax_total,
-            accounting: None,
-            accounting_accumulated: None,
-            book_value: None,
-        };
-        if !production {
-            row.accounting = Some(accounting);
-            row.accounting_accumulated = Some(acc_total);
-            row.book_value = Some(cost - acc_total);
+}
+
+fn nothing_to_depreciate(card: &AssetCard) -> Error {
+    Error::business(format!(
+        "Для {} немає вартості, з якої можна скласти графік амортизації",
+        card.title()
+    ))
+}
+
+/// Whether accounting has no time schedule: the production method and a low-value asset.
+fn without_accounting(card: &AssetCard) -> bool {
+    card.method == Method::Production || card.accounting_one_off()
+}
+
+/// The schedule of an asset not commissioned yet: a plan from the month `start` on its capital
+/// investments `cost`.
+fn planned_schedule(
+    card: &AssetCard,
+    cost: Amount,
+    start: Period,
+    basis: YearBasis,
+) -> Result<Schedule> {
+    if !cost.is_positive() {
+        return Err(nothing_to_depreciate(card));
+    }
+    let accounting_plan = card.accounting_plan(cost).with_year_basis(basis, start);
+    let tax_plan = card.tax_plan(cost).with_year_basis(basis, start);
+    let accounting_of = |month| accounting_plan.planned_after_months(month);
+    let tax_of = |month| {
+        if card.tax_one_off() {
+            Amount::ZERO
+        } else {
+            tax_plan.planned_after_months(month)
         }
-        rows.push(row);
+    };
+
+    let mut rows = Vec::new();
+    let mut period = start;
+    let mut before = (Amount::ZERO, Amount::ZERO);
+    for month in 1..=card.life.max(card.tax_life).get() {
+        let (accounting, tax) = (accounting_of(month), tax_of(month));
+        rows.push(
+            MonthFigures {
+                accounting: accounting - before.0,
+                tax: tax - before.1,
+                accumulated: accounting,
+                tax_accumulated: tax,
+                cost,
+                tax_cost: cost,
+            }
+            .row(period, month, None),
+        );
+        before = (accounting, tax);
+        period = period.next();
     }
     Ok(schedule_of(
-        &latest,
-        Made::Actual,
-        b.cost,
-        b.tax_cost,
-        production,
+        card,
+        Made::Planned,
+        cost,
+        cost,
+        without_accounting(card),
         rows,
     ))
+}
+
+/// An asset in use: its months already depreciated and the projection of the rest.
+struct InUse<'a> {
+    read: &'a dyn module_sdk_ledger::InteractiveReads,
+    org: Id,
+    card: AssetCard,
+    book: AssetBook,
+    commissioned_on: Date,
+    basis: YearBasis,
+}
+
+impl InUse<'_> {
+    /// The months already depreciated (before the first month without accruals) show what was
+    /// accrued. The rest is projected by the estimates in effect from the carrying amount reached
+    /// (a change of the estimates applies prospectively, НП(С)БО 6 п. 6–8). `now` holds the
+    /// balances on the `date` of the schedule.
+    fn schedule(&self, date: Date, now: Balances) -> Result<Schedule> {
+        let (read, org, card) = (self.read, &self.org, &self.card);
+        if !now.cost.is_positive() {
+            return Err(nothing_to_depreciate(card));
+        }
+        let start = Period::of(self.commissioned_on).next();
+        let first_projected = first_unaccrued_period(read, org, card)?.map(|(p, _)| p);
+        // saturate: nothing accrued yet: the schedule starts at the start of the use
+        let accrued_until = first_projected.unwrap_or(start);
+        let actual = actual_accruals(read, org, card)?;
+        let reached = match first_projected {
+            Some(p) => self.book.balances(MomentBound::start_of_day(p.first_day())),
+            None => now,
+        };
+        let mut projection = Projection {
+            asset: self,
+            output: self.book.output(state::far_future())?,
+            balances: reached,
+            month_by_month: first_projected.is_some(),
+            projected: Pending::NONE,
+        };
+
+        let latest = card.for_period(Period::of(date).max(accrued_until));
+        let life = latest.life.max(latest.tax_life).get();
+        let months = life.max(months_between(start, accrued_until));
+        // If the opening balances entered less than planned, the plan goes on after the useful life
+        // with the same monthly amount until the asset is depreciated; the schedule shows those
+        // months too, as long as they have an amount.
+        let limit = months.saturating_add(life);
+
+        // By the method of the card, not of the estimates in effect: the months already accrued may
+        // have been accrued by another one.
+        let without_accounting = without_accounting(card);
+        let mut rows = Vec::new();
+        let mut period = start;
+        for month in 1..=limit {
+            let accrued = period < accrued_until;
+            let figures = if accrued {
+                actual.at(period)
+            } else {
+                projection.accrue(period)?
+            };
+            if !accrued && month > months && figures.is_nothing() {
+                break;
+            }
+            rows.push(figures.row(period, month, Some(accrued)));
+            period = period.next();
+        }
+        let (cost, tax_cost) = (now.cost, now.tax_cost);
+        Ok(schedule_of(
+            &latest,
+            Made::Actual,
+            cost,
+            tax_cost,
+            without_accounting,
+            rows,
+        ))
+    }
+}
+
+/// The projection of the months not depreciated yet, one after another.
+struct Projection<'a> {
+    asset: &'a InUse<'a>,
+    output: Qty,
+    /// The balances at the start of the next month, with the projected depreciation in them.
+    balances: Balances,
+    /// Whether [`Projection::balances`] began at the start of the first projected month, not with
+    /// the balances of now (an asset with nothing accrued yet).
+    month_by_month: bool,
+    /// The depreciation of the projected months, which the ledger does not have yet: the base
+    /// points of the plans (1 January of a projected year, НП(С)БО 7 п. 26 пп. 2, 3) hold it.
+    projected: Pending,
+}
+
+impl Projection<'_> {
+    fn accrue(&mut self, period: Period) -> Result<MonthFigures> {
+        let InUse {
+            read,
+            org: _,
+            card,
+            book,
+            commissioned_on,
+            basis,
+        } = self.asset;
+        let b = &mut self.balances;
+        let now = state::far_future();
+        let bases = plan_bases(
+            *read,
+            book,
+            card,
+            *commissioned_on,
+            period,
+            now,
+            &self.projected,
+        )?;
+        if self.month_by_month {
+            // The balances of the start of the month get its improvements and changes of the value.
+            b.cost += bases.improvements.0 + bases.changed.cost;
+            b.accumulated += bases.changed.accumulated;
+            b.tax_cost += bases.improvements.1;
+        }
+
+        let (_, accounting, tax) = monthly_amounts(
+            card,
+            *commissioned_on,
+            period,
+            b,
+            self.output,
+            *basis,
+            &bases,
+        );
+        b.accumulated += accounting;
+        b.tax_accumulated += tax;
+        self.projected.add(period, accounting, tax);
+        if card.acceleration_broken_in() == Some(period) {
+            let leaving = BreachAt {
+                book,
+                card,
+                commissioned_on: *commissioned_on,
+                period,
+                at: now,
+            };
+            if let Some(breach) = breach_of(*read, leaving, (period, b.tax_accumulated))? {
+                b.tax_accumulated += breach.change();
+                self.projected.add(period, Amount::ZERO, breach.change());
+            }
+        }
+        Ok(MonthFigures {
+            accounting,
+            tax,
+            accumulated: b.accumulated,
+            tax_accumulated: b.tax_accumulated,
+            cost: b.cost,
+            tax_cost: b.tax_cost,
+        })
+    }
 }
 
 /// Whether the schedule is planned from the card or built from the accruals made.
@@ -295,9 +375,15 @@ fn schedule_of(
     made: Made,
     cost: Amount,
     tax_cost: Amount,
-    production: bool,
-    rows: Vec<ScheduleRow>,
+    without_accounting: bool,
+    mut rows: Vec<ScheduleRow>,
 ) -> Schedule {
+    if without_accounting {
+        for row in &mut rows {
+            row.leave_tax_only();
+        }
+    }
+
     Schedule {
         asset: card.id.id(),
         asset_name: card.name.clone(),
@@ -308,7 +394,7 @@ fn schedule_of(
         tax_method_label: card.tax_method.label(),
         cost,
         tax_cost,
-        note: match (production, card.tax_method == Method::Production) {
+        note: match (without_accounting, card.tax_method == Method::Production) {
             (true, true) => Some(
                 "Амортизація виробничим методом (бухгалтерська й податкова) залежить від фактичного виробітку і в графік не включається",
             ),
@@ -335,8 +421,9 @@ struct Actual {
     tax_cost: Vec<(Period, Amount)>,
 }
 
-/// Values of one month of [`Actual`].
-struct ActualMonth {
+/// The figures of one month: its depreciation, and the accumulated depreciation and the cost after
+/// it.
+struct MonthFigures {
     accounting: Amount,
     tax: Amount,
     accumulated: Amount,
@@ -345,8 +432,28 @@ struct ActualMonth {
     tax_cost: Amount,
 }
 
+impl MonthFigures {
+    fn is_nothing(&self) -> bool {
+        self.accounting.is_zero() && self.tax.is_zero()
+    }
+
+    fn row(self, period: Period, month: u32, accrued: Option<bool>) -> ScheduleRow {
+        ScheduleRow {
+            period,
+            month,
+            accrued,
+            tax: self.tax,
+            tax_accumulated: self.tax_accumulated,
+            tax_book_value: self.tax_cost - self.tax_accumulated,
+            accounting: Some(self.accounting),
+            accounting_accumulated: Some(self.accumulated),
+            book_value: Some(self.cost - self.accumulated),
+        }
+    }
+}
+
 impl Actual {
-    fn at(&self, p: Period) -> ActualMonth {
+    fn at(&self, p: Period) -> MonthFigures {
         let month = |v: &[(Period, Amount, Amount)]| -> (Amount, Amount) {
             let accrual = v.iter().filter(|e| e.0 == p).map(|e| e.1).sum();
             let total = v.iter().filter(|e| e.0 <= p).map(|e| e.2).sum();
@@ -355,7 +462,7 @@ impl Actual {
         let upto = |v: &[(Period, Amount)]| v.iter().filter(|e| e.0 <= p).map(|e| e.1).sum();
         let (accounting, accumulated) = month(&self.accounting);
         let (tax, tax_accumulated) = month(&self.tax);
-        ActualMonth {
+        MonthFigures {
             accounting,
             tax,
             accumulated,
@@ -408,7 +515,8 @@ fn actual_accruals(ctx: &dyn BoundedReads, org: &Id, card: &AssetCard) -> Result
             | TaxOp::Disposal
             | TaxOp::HeldForSale
             | TaxOp::Improvement
-            | TaxOp::AcquisitionTax => false,
+            | TaxOp::AcquisitionTax
+            | TaxOp::AccelerationBreach => false,
         };
         out.tax
             .push((p, if accrual { amount } else { Amount::ZERO }, amount));

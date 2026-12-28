@@ -1,15 +1,15 @@
 //! `assets.card.get {asset, date?}` — the state of a fixed or intangible asset at the end of a day:
 //! cost, accumulated depreciation, book value, tax data.
 
-use engine::access::CatAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use engine::usecase::Target;
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::usecase::Target;
 
 use crate::queries::card_state::{CardState, card_state};
 
-engine::input! {
+module_sdk_ledger::input! {
     /// `{asset, date?}` of the asset methods.
     #[derive(Debug)]
     pub struct AssetDateInput {
@@ -31,18 +31,18 @@ impl Query for CardGet {
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
     /// A fast read: the card, the movements of the asset by its key, the balances of its
     /// accounts by the first subconto from the folds.
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = AssetDateInput;
     type Output = CardState;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: AssetDateInput,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
     ) -> Result<CardState> {
         card_state(ctx, &input.asset, input.date.map(Valid::into_inner))
     }

@@ -8,10 +8,10 @@ pub mod print {
     pub mod asset_card;
 }
 
-use engine::assets::FixedAsset;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRow, ReportRowValues, TypedRow};
 
 use super::read_params;
 use crate::model::AssetCard;
@@ -69,7 +69,11 @@ impl Report for AssetCardReport {
         let lines = history::history(ctx, &org, &card, date)?;
         let mut result = ReportResult::new(
             "Картка необоротного активу",
-            format!("{} на {}", card.title(), kernel::format_date_ua(date)),
+            format!(
+                "{} на {}",
+                card.title(),
+                module_sdk_ledger::kernel::format_date_ua(date)
+            ),
             CardLine::columns(),
         );
         let c = CardLine::F;

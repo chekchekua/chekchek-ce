@@ -6,14 +6,14 @@
 
 use std::fmt;
 
-use engine::accounting::assets::FixedAsset;
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kernel::{Amount, CurAmount, Currency};
+use module_sdk_ledger::kinds::{
     BankAccount, CashDesk, Contract, Counterparty, Division, Employee, ExpenseItem, Item, Tax,
     Warehouse,
 };
-use engine::typed::Kind;
-use kernel::{Amount, CurAmount, Currency};
+use module_sdk_ledger::typed::Kind;
 
 /// «Юр./фіз. особа» of a counterparty in a list of BAS (`legal_kinds`): the program infers the
 /// kind of the card ([`crate::run::counterparty_kind`]) from it and from the code.
@@ -95,9 +95,18 @@ impl AssetMethodValue {
     }
 }
 
+/// «Сторона» of a balance in a table with one column of amounts (`balance_sides`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
+pub enum BalanceSide {
+    #[value(code = "DR")]
+    Dr,
+    #[value(code = "CR")]
+    Cr,
+}
+
 /// A kind of subconto that the migration resolves from a value in a file: the core catalog whose
 /// items it finds or creates. The codes are those of the core's marker types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, module_sdk_ledger::CodeEnum)]
 pub enum SubcontoKind {
     #[value(code = Counterparty::CODE)]
     Counterparty,
@@ -143,7 +152,7 @@ pub enum Level {
 /// The codes of [`Level`] (`sheets[].levels`, the keys of `subconto_kinds`): a kind of subconto by
 /// the code of its catalog, and marks for the levels that are not one (the codes are declared here
 /// once; [`Level::code`] and [`Level::parse`] go through them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, module_sdk_ledger::CodeEnum)]
 pub enum LevelCode {
     #[value(code = SubcontoKind::Counterparty.code())]
     Counterparty,

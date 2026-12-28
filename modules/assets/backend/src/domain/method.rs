@@ -28,8 +28,9 @@
 //! kopeck ([`Rounding::Kopeck`], the general rule of the amounts of the program): the monthly
 //! amounts are differences of rounded cumulative amounts.
 
-use engine::typed::FieldEnum;
-use kernel::{Amount, Exact, Qty, Rounding};
+use module_sdk_ledger::kernel::Month;
+use module_sdk_ledger::kernel::{Amount, Exact, Qty, Rounding};
+use module_sdk_ledger::typed::FieldEnum;
 
 use super::term::Months;
 
@@ -117,7 +118,24 @@ pub struct Plan {
     pub expected_output: Qty,
     /// With reducing-balance methods by reporting years ([`YearBasis::Reporting`]), the calendar
     /// month of the first month of depreciation; `None` for years of use.
-    pub reporting_from: Option<kernel::Month>,
+    pub reporting_from: Option<module_sdk_ledger::kernel::Month>,
+    /// For a plan continued from a base point (its cost is a carrying amount and its life the rest
+    /// of the useful life), the object the annual rate of the reducing-balance methods is computed
+    /// from; `None` when the plan is that of the object itself.
+    pub object: Option<RateObject>,
+}
+
+/// The parameters of the object in the annual rate of the reducing-balance methods: «обчислюється,
+/// виходячи із строку корисного використання об'єкта» (НП(С)БО 7 п. 26 пп. 3), «кореня ступеня
+/// кількості років корисного використання об'єкта з результату від ділення ліквідаційної вартості
+/// об'єкта на його первісну вартість» (пп. 2). An improvement or a revaluation changes the base,
+/// not the useful life, and after a revision the life is the new whole one (п. 25), not its rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateObject {
+    /// The initial (revalued) cost with the improvements.
+    pub cost: Amount,
+    /// The whole useful life in effect.
+    pub life: Months,
 }
 
 /// A whole number as an exact value.
@@ -125,9 +143,10 @@ fn int(n: u32) -> Exact {
     Months::new(n).exact()
 }
 
-/// `a / b`; zero for a zero divisor (the callers divide by a positive count).
+/// `a / b`, for a divisor above zero.
 fn div(a: Exact, b: Exact) -> Exact {
-    // saturate: the callers divide by a positive count (the doc comment above)
+    // saturate: unreachable, every divisor is 2, 12, a count of years or months raised to one, or a
+    // cost or an output checked to be positive before the call
     a.checked_div(b).unwrap_or(Exact::ZERO)
 }
 
@@ -138,9 +157,13 @@ fn kopecks(x: Exact) -> Amount {
 
 impl Plan {
     /// The plan by `basis` for an asset whose first month of depreciation is `first`.
-    pub fn with_year_basis(mut self, basis: YearBasis, first: kernel::Period) -> Plan {
+    pub fn with_year_basis(
+        mut self,
+        basis: YearBasis,
+        first: module_sdk_ledger::kernel::Period,
+    ) -> Plan {
         self.reporting_from = match basis {
-            YearBasis::Reporting => Some(kernel::Month::of(first.first_day())),
+            YearBasis::Reporting => Some(Month::of(first.first_day())),
             YearBasis::Usage => None,
         };
         self
@@ -228,15 +251,27 @@ impl Plan {
         out
     }
 
+    /// The object the annual rate is of: this plan's own cost and life unless it continues another.
+    fn rate_object(&self) -> RateObject {
+        if let Some(object) = self.object {
+            return object;
+        }
+        RateObject {
+            cost: self.cost,
+            life: self.life,
+        }
+    }
+
     /// The annual rate of a reducing-balance method (П(С)БО 7 п. 26 пп. 2, 3): «різниця між
     /// одиницею та результатом кореня ступеня кількості років корисного використання об'єкта з
     /// результату від ділення ліквідаційної вартості об'єкта на його первісну вартість» for the
     /// reducing balance, `2 / years` for the accelerated one; `None` for the other methods and a
-    /// zero cost. It is the rate of the initial estimates: the base it applies to changes every
-    /// reporting year, the rate does not.
+    /// zero cost. It is the rate of the object ([`RateObject`]), not of what is left of it: the base
+    /// it applies to changes every reporting year, the rate does not.
     pub fn reducing_rate(&self) -> Option<Exact> {
-        let years = self.n().div_ceil(12).max(1);
-        let cost = self.cost.exact();
+        let object = self.rate_object();
+        let years = object.life.get().div_ceil(12).max(1);
+        let cost = object.cost.exact();
         match self.method {
             Method::ReducingBalance => {
                 if cost <= Exact::ZERO {
@@ -251,7 +286,7 @@ impl Plan {
 
     /// The unrounded planned accumulated depreciation after `k` months (`1 ≤ k < life`) of a
     /// reducing-balance method by reporting years whose first month of depreciation is `first`.
-    fn reporting_planned(&self, k: u32, first: kernel::Month) -> Exact {
+    fn reporting_planned(&self, k: u32, first: module_sdk_ledger::kernel::Month) -> Exact {
         let n = self.n();
         let first = first.get();
         let cost = self.cost.exact();
@@ -288,7 +323,8 @@ impl Plan {
     /// Annual amount of depreciation of a year of use (0-based) and the accumulated amount
     /// before that year, unrounded.
     fn year_split(&self, year: u32) -> (Exact, Exact) {
-        let years = self.n().div_ceil(12).max(1);
+        let n = self.n().max(1);
+        let years = n.div_ceil(12);
         let cost = self.cost.exact();
         let residual = self.residual.exact();
         let depreciable = self.depreciable().exact();
@@ -304,24 +340,18 @@ impl Plan {
                 let annual = div(depreciable * (n - y), sum);
                 (before, annual)
             }
-            Method::ReducingBalance => {
-                if cost <= Exact::ZERO {
+            Method::ReducingBalance | Method::AcceleratedReducing => {
+                let Some(rate) = self.reducing_rate() else {
                     return (Exact::ZERO, Exact::ZERO);
-                }
-                // Remaining share per year q = (residual / cost)^(1/n); rate = 1 − q.
-                let q = nth_root(div(residual, cost), years);
-                let book_at_start = cost * pow(q, year);
-                let annual = book_at_start * (int(1) - q);
-                (cost - book_at_start, annual)
-            }
-            Method::AcceleratedReducing => {
-                let rate = div(int(2), int(years));
+                };
                 let mut book = cost;
                 let mut annual = Exact::ZERO;
                 for i in 0..=year {
                     let left = (book - residual).max_of(Exact::ZERO);
                     annual = if i + 1 >= years {
-                        left
+                        // The rest, evenly over the months of the last year (12 of them make the
+                        // annual amount).
+                        div(left * int(12), int(n - 12 * (years - 1)))
                     } else {
                         (book * rate).min_of(left)
                     };
@@ -392,6 +422,7 @@ mod tests {
             method,
             expected_output: Qty::ZERO,
             reporting_from: None,
+            object: None,
         }
     }
 
@@ -444,7 +475,7 @@ mod tests {
         let reporting = usage.with_year_basis(YearBasis::Reporting, "2026-07".parse().unwrap());
         assert_eq!(
             reporting.reporting_from,
-            Some(kernel::Month::new(7).unwrap())
+            Some(module_sdk_ledger::kernel::Month::new(7).unwrap())
         );
         let s = reporting.schedule();
         // July 2026: 36 904.27 / 12 = 3 075.36 (cumulative rounding: 3 075.35 in some months)
@@ -563,6 +594,7 @@ mod tests {
             method: Method::Production,
             expected_output: "90000".parse().unwrap(),
             reporting_from: None,
+            object: None,
         };
         let q = |s: &str| -> Qty { s.parse().unwrap() };
         assert_eq!(p.planned(0, q("1500")), a("1500.00"));
@@ -578,6 +610,7 @@ mod tests {
             method: Method::Production,
             expected_output: q("30000"),
             reporting_from: None,
+            object: None,
         };
         assert_eq!(p.planned(0, q("100")), a("133.33"));
         assert_eq!(p.planned(0, q("200")), a("266.67"));
@@ -622,17 +655,17 @@ mod tests {
 
     #[test]
     fn nth_root_values() {
-        let x = |d: kernel::Decimal| Exact::new(d);
+        let x = |d: module_sdk_ledger::kernel::Decimal| Exact::new(d);
         assert_eq!(
             nth_root(x(dec!(0.0625)), 4)
                 .decimal()
-                .round_dp_with_strategy(20, kernel::ROUNDING),
+                .round_dp_with_strategy(20, module_sdk_ledger::kernel::ROUNDING),
             dec!(0.5)
         );
         assert_eq!(
             (nth_root(x(dec!(1) / dec!(9)), 2) * x(dec!(3)))
                 .decimal()
-                .round_dp_with_strategy(20, kernel::ROUNDING),
+                .round_dp_with_strategy(20, module_sdk_ledger::kernel::ROUNDING),
             dec!(1)
         );
         assert_eq!(nth_root(x(dec!(0.25)), 1), x(dec!(0.25)));
@@ -661,7 +694,7 @@ mod tests {
         ) {
             let cost = Amount::from_scaled(cost_cents);
             let residual = Amount::from_scaled(cost_cents * residual_pct / 100);
-            let p = Plan { cost, residual, life: Months::new(years * 12), method, expected_output: Qty::ZERO, reporting_from: None };
+            let p = Plan { cost, residual, life: Months::new(years * 12), method, expected_output: Qty::ZERO, reporting_from: None, object: None };
             let s = p.schedule();
             prop_assert_eq!(s.len() as u32, years * 12);
             let mut acc = Amount::ZERO;
@@ -677,7 +710,7 @@ mod tests {
         #[test]
         fn straight_line_is_even(cost_cents in 1i64..1_000_000_000, life in 1u32..240) {
             let p = Plan { cost: Amount::from_scaled(cost_cents), residual: Amount::ZERO,
-                           life: Months::new(life), method: Method::StraightLine, expected_output: Qty::ZERO, reporting_from: None };
+                           life: Months::new(life), method: Method::StraightLine, expected_output: Qty::ZERO, reporting_from: None, object: None };
             let s = p.schedule();
             let min = s.iter().min().copied().unwrap();
             let max = s.iter().max().copied().unwrap();
@@ -694,7 +727,7 @@ mod tests {
         ) {
             let cost = Amount::from_scaled(cost_cents);
             let p = Plan { cost, residual: Amount::from_scaled(cost_cents * residual_pct / 100),
-                           life: Months::new(years * 12), method, expected_output: Qty::ZERO, reporting_from: None };
+                           life: Months::new(years * 12), method, expected_output: Qty::ZERO, reporting_from: None, object: None };
             let s = p.schedule();
             let annual: Vec<Amount> = s.chunks(12).map(|c| c.iter().copied().sum()).collect();
             for w in annual.windows(2) {
@@ -714,7 +747,7 @@ mod tests {
         ) {
             let cost = Amount::from_scaled(cost_cents);
             let residual = Amount::from_scaled(cost_cents * residual_pct / 100);
-            let p = Plan { cost, residual, life: Months::new(life), method: Method::StraightLine, expected_output: Qty::ZERO, reporting_from: None };
+            let p = Plan { cost, residual, life: Months::new(life), method: Method::StraightLine, expected_output: Qty::ZERO, reporting_from: None, object: None };
             let mut acc = Amount::from_scaled(cost_cents * start_acc_pct / 100).min_of(cost);
             let start = acc;
             for k in from_month..from_month + 80 {
@@ -735,7 +768,7 @@ mod tests {
             o2 in 0i64..20_000_000,
         ) {
             let p = Plan { cost: Amount::from_scaled(cost_cents), residual: Amount::ZERO, life: Months::ZERO,
-                           method: Method::Production, expected_output: Qty::from_scaled(expected), reporting_from: None };
+                           method: Method::Production, expected_output: Qty::from_scaled(expected), reporting_from: None, object: None };
             let (lo, hi) = if o1 <= o2 { (o1, o2) } else { (o2, o1) };
             let a1 = p.planned(0, Qty::from_scaled(lo));
             let a2 = p.planned(0, Qty::from_scaled(hi));

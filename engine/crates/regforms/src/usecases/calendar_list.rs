@@ -63,8 +63,10 @@ impl Query for RegformsCalendarList {
                 "Кінець періоду календаря раніший за його початок",
             ));
         }
-        let mut lines = calendar::lines(ctx, &input.org, from, to)?;
-        lines.retain(|l| crate::access::can(ctx, &l.form, crate::access::VIEW));
+        let mut lines = calendar::all_lines(ctx, &input.org, from, to)?;
+        // The module of a line without a form has judged the access to its calendar.
+        lines
+            .retain(|l| l.form.is_empty() || crate::access::can(ctx, &l.form, crate::access::VIEW));
         Ok(lines)
     }
 }

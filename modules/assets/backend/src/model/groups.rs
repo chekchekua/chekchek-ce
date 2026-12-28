@@ -1,7 +1,7 @@
 //! Account classes of non-current assets (Наказ 291) and tax groups of ПКУ пп. 138.3.3, 138.3.4.
 
-use engine::acc::{self, ChartAccount};
-use engine::assets::FixedAsset;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::{acc, acc::ChartAccount};
 
 use crate::domain::method::Method;
 
@@ -299,18 +299,18 @@ pub fn min_term_norm(group: &str) -> String {
 pub const MIN_TERM_PREFIX: &str = "assets.tax_min_term_";
 
 /// The family `assets.tax_min_term_<група>` of the minimum terms (a contribution to
-/// `engine::app::NormFamilies`): a whole number of years; a parameter no module declares is not
-/// written (D11).
-pub const MIN_TERM: engine::norms::NormFamilyKey<u32> = engine::norms::NormFamilyKey::of(
+/// `module_sdk_ledger::app::NormFamilies`): a whole number of years; a parameter no module declares
+/// is not written (D11).
+pub const MIN_TERM: module_sdk_ledger::norms::NormFamilyKey<u32> = module_sdk_ledger::norms::NormFamilyKey::of(
     MIN_TERM_PREFIX,
-    engine::norms::keys::Norm::whole(
-        engine::norms::keys::def(
+    module_sdk_ledger::norms::keys::Norm::whole(
+        module_sdk_ledger::norms::keys::def(
             "assets.tax_min_term_<група>",
             "Мінімально допустимий строк корисного використання податкової групи основних засобів чи нематеріальних активів, років (пп. 138.3.3, п. 138.3.4 ПКУ)",
-            engine::norms::NormKind::Integer,
+            module_sdk_ledger::norms::NormKind::Integer,
             None,
         )
-        .group(engine::norms::NormGroup::Assets),
+        .group(module_sdk_ledger::norms::NormGroup::Assets),
     ),
 );
 
@@ -320,6 +320,33 @@ pub fn is_min_term_code(code: &str) -> bool {
     TAX_GROUPS
         .iter()
         .any(|g| g.has_min_term && min_term_norm(g.code) == code)
+}
+
+/// The groups of ПКУ пп. 138.3.3 that п. 43-1 підрозд. 4 розд. XX ПКУ lets the taxpayer depreciate
+/// by its own terms: group 3 (передавальні пристрої), 4, 5 and 9.
+// not-a-norm: law: the rows of the table of п. 43-1; the terms are the norms of [`ACCELERATED_TERM`]
+pub const ACCELERATED_GROUPS: &[&str] = &["3.3", "4", "4.1", "5", "9"];
+
+/// The family `assets.accelerated_term_<група>` of the terms of п. 43-1 підрозд. 4 розд. XX ПКУ
+/// (whole years) by the date of the commissioning; `0` is the end of the right.
+pub const ACCELERATED_TERM: module_sdk_ledger::norms::NormFamilyKey<u32> = module_sdk_ledger::norms::NormFamilyKey::of(
+    "assets.accelerated_term_",
+    module_sdk_ledger::norms::keys::Norm::whole(
+        module_sdk_ledger::norms::keys::def(
+            "assets.accelerated_term_<група>",
+            "Строк прискореної податкової амортизації групи основних засобів за датою введення в експлуатацію, років; 0 — права немає (п. 43-1 підрозд. 4 розд. XX ПКУ)",
+            module_sdk_ledger::norms::NormKind::Integer,
+            None,
+        )
+        .group(module_sdk_ledger::norms::NormGroup::Assets),
+    ),
+);
+
+/// Whether `code` is a code of the family [`ACCELERATED_TERM`].
+pub fn is_accelerated_term_code(code: &str) -> bool {
+    ACCELERATED_GROUPS
+        .iter()
+        .any(|g| ACCELERATED_TERM.code(&min_term_member(g)) == code)
 }
 
 /// Accounting class of a non-current asset by its account.
@@ -357,7 +384,7 @@ pub enum Threshold {
 }
 
 /// Accounts allowed for assets, as shown in hints and errors (the fields of the core card).
-pub use engine::assets::ALLOWED_ACCOUNTS_TEXT;
+pub use module_sdk_ledger::assets::ALLOWED_ACCOUNTS_TEXT;
 
 /// Class of an asset account, `None` if the account cannot hold assets of this module.
 pub fn asset_class(account: &str) -> Option<AssetClass> {
@@ -593,6 +620,36 @@ pub fn group_fits(account: &str, group: &TaxGroup) -> bool {
     }
 }
 
+/// The tax group whose name in ПКУ пп. 138.3.3, п. 138.3.4 is the name of the account in
+/// Інструкція № 291 (105 «Транспортні засоби» — group 5 «транспортні засоби»): the group a card
+/// proposes until the accountant chooses another one. `None` where the account covers several
+/// groups (103: buildings, structures, transmission facilities; 104: with or without the row of the
+/// computers) or none by name (117).
+pub fn group_named_as(account: &str) -> Option<&'static str> {
+    const NAMED: &[(&str, &str)] = &[
+        (acc::LAND.code(), "1"),
+        (acc::LAND_IMPROVEMENTS.code(), "2"),
+        (acc::VEHICLES.code(), "5"),
+        (acc::TOOLS_AND_INVENTORY.code(), "6"),
+        (acc::ANIMALS.code(), "7"),
+        (acc::PERENNIAL_PLANTINGS.code(), "8"),
+        (acc::OTHER_FIXED_ASSETS.code(), "9"),
+        (acc::LIBRARY_FUNDS.code(), "10"),
+        (acc::LOW_VALUE_TANGIBLE_ASSETS.code(), "11"),
+        (acc::TEMPORARY_STRUCTURES.code(), "12"),
+        (acc::NATURAL_RESOURCES.code(), "13"),
+        (acc::RETURNABLE_CONTAINERS.code(), "14"),
+        (acc::RENTAL_ITEMS.code(), "15"),
+        (acc::NATURAL_RESOURCE_RIGHTS.code(), "NMA1"),
+        (acc::PROPERTY_USE_RIGHTS.code(), "NMA2"),
+        (acc::TRADEMARK_RIGHTS.code(), "NMA3"),
+        (acc::INDUSTRIAL_PROPERTY_RIGHTS.code(), "NMA4"),
+        (acc::COPYRIGHTS.code(), "NMA5"),
+        (acc::OTHER_INTANGIBLE_ASSETS.code(), "NMA6"),
+    ];
+    NAMED.iter().find(|(a, _)| *a == account).map(|(_, g)| *g)
+}
+
 /// The accounts of the cards a tax group fits ([`group_fits`]), in the order of the chart: the
 /// options of «Податкова група» follow the account of the card.
 pub fn group_accounts(group: &TaxGroup) -> Vec<&'static str> {
@@ -632,17 +689,17 @@ const ASSET_ACCOUNT_CODES: &[&str] = &[
 
 /// The legal norm for the tax cost threshold of fixed assets (ПКУ пп. 14.1.138). Before its first
 /// version (ПКУ розд. III applies from 01.04.2011) «норма не діє», and the group is not checked.
-pub const TAX_THRESHOLD: engine::norms::keys::Norm<
-    kernel::Amount,
-    engine::norms::keys::NotInForce,
-> = engine::norms::keys::Norm::amount(
-    engine::norms::keys::def(
+pub const TAX_THRESHOLD: module_sdk_ledger::norms::keys::Norm<
+    module_sdk_ledger::kernel::Amount,
+    module_sdk_ledger::norms::keys::NotInForce,
+> = module_sdk_ledger::norms::keys::Norm::amount(
+    module_sdk_ledger::norms::keys::def(
         "assets.tax_threshold",
         "Вартісна межа основного засобу (податковий облік)",
-        engine::norms::NormKind::Amount,
+        module_sdk_ledger::norms::NormKind::Amount,
         Some(2),
     )
-    .group(engine::norms::NormGroup::Assets),
+    .group(module_sdk_ledger::norms::NormGroup::Assets),
 )
 .or_not_in_force();
 
@@ -658,17 +715,17 @@ pub const TAX_THRESHOLD_NORM: &str = TAX_THRESHOLD.code();
 /// threshold of a fixed asset ([`TAX_THRESHOLD`], пп. 14.1.138): in 2011 a computer of 1 500 грн
 /// was a fixed asset of group 4 with a minimum of 5 years. Before its first version «норма не діє»,
 /// and the row is not checked.
-pub const SUBGROUP_THRESHOLD: engine::norms::keys::Norm<
-    kernel::Amount,
-    engine::norms::keys::NotInForce,
-> = engine::norms::keys::Norm::amount(
-    engine::norms::keys::def(
+pub const SUBGROUP_THRESHOLD: module_sdk_ledger::norms::keys::Norm<
+    module_sdk_ledger::kernel::Amount,
+    module_sdk_ledger::norms::keys::NotInForce,
+> = module_sdk_ledger::norms::keys::Norm::amount(
+    module_sdk_ledger::norms::keys::def(
         "assets.tax_computer_threshold",
         "Вартість, понад яку ЕОМ, телефони, мікрофони і рації належать до підгрупи групи 4 з мінімальним строком 2 роки (пп. 138.3.3 ПКУ)",
-        engine::norms::NormKind::Amount,
+        module_sdk_ledger::norms::NormKind::Amount,
         Some(2),
     )
-    .group(engine::norms::NormGroup::Assets),
+    .group(module_sdk_ledger::norms::NormGroup::Assets),
 )
 .or_not_in_force();
 
@@ -678,13 +735,15 @@ pub const SUBGROUP_THRESHOLD: engine::norms::keys::Norm<
 /// condition.
 pub fn subgroup_threshold_problem(
     group: &TaxGroup,
-    cost: kernel::Amount,
-    threshold: kernel::Amount,
+    cost: module_sdk_ledger::kernel::Amount,
+    threshold: module_sdk_ledger::kernel::Amount,
 ) -> Option<String> {
     if !group.priced_above || cost > threshold {
         return None;
     }
-    let fmt = |a: kernel::Amount| format!("{} грн", kernel::format_amount_ua(a));
+    let fmt = |a: module_sdk_ledger::kernel::Amount| {
+        format!("{} грн", module_sdk_ledger::kernel::format_amount_ua(a))
+    };
     Some(format!(
         "вартість {} не перевищує {} — межу підгрупи «{}» (пп. 138.3.3 ПКУ): оберіть податкову групу «{}»",
         fmt(cost),
@@ -696,7 +755,7 @@ pub fn subgroup_threshold_problem(
 
 /// The norms of the module (`m.norms`: `norms.list`, the checks of `norms.versions.set`); the
 /// minimum terms are the family [`MIN_TERM`].
-pub const NORM_DEFS: &[engine::norms::NormDef] = &[
+pub const NORM_DEFS: &[module_sdk_ledger::norms::NormDef] = &[
     TAX_THRESHOLD.def(),
     SUBGROUP_THRESHOLD.def(),
     INTANGIBLE_FREE_TERM_MIN_MONTHS.def(),
@@ -711,8 +770,8 @@ pub const NORM_DEFS: &[engine::norms::NormDef] = &[
 pub fn tax_threshold_problem(
     account: &str,
     group: &TaxGroup,
-    cost: kernel::Amount,
-    threshold: kernel::Amount,
+    cost: module_sdk_ledger::kernel::Amount,
+    threshold: module_sdk_ledger::kernel::Amount,
 ) -> Option<String> {
     let class = asset_class(account)?;
     match class.group_kind {
@@ -722,7 +781,9 @@ pub fn tax_threshold_problem(
         }
         GroupKind::Tangible | GroupKind::OneOff => {}
     }
-    let fmt = |a: kernel::Amount| format!("{} грн", kernel::format_amount_ua(a));
+    let fmt = |a: module_sdk_ledger::kernel::Amount| {
+        format!("{} грн", module_sdk_ledger::kernel::format_amount_ua(a))
+    };
     if group.code == "11" && cost > threshold {
         Some(format!(
             "вартість {} перевищує податкову вартісну межу {}: для податкового обліку це основний засіб (пп. 14.1.138 ПКУ) — оберіть податкову групу 2–9 або 12–16 з мінімальним строком амортизації",
@@ -743,41 +804,41 @@ pub fn tax_threshold_problem(
 /// The legal norm for the share of the cost of a low-value non-current tangible asset (and of a
 /// library fund) depreciated in the first month of use under the «50/50» method, with the rest at
 /// disposal (НП(С)БО 7 п. 27 абз. 2: «у розмірі 50 відсотків його вартості»), in percent.
-pub const MNMA_HALF_SHARE: engine::norms::keys::Norm<kernel::Percent> =
-    engine::norms::keys::Norm::percent(
-        engine::norms::keys::def(
+pub const MNMA_HALF_SHARE: module_sdk_ledger::norms::keys::Norm<module_sdk_ledger::kernel::Percent> =
+    module_sdk_ledger::norms::keys::Norm::percent(
+        module_sdk_ledger::norms::keys::def(
             "assets.mnma_half_share",
             "Амортизація МНМА методом 50/50: частка вартості в першому місяці використання, % (НП(С)БО 7 п. 27)",
-            engine::norms::NUMBER,
+            module_sdk_ledger::norms::NUMBER,
             None,
         )
-        .group(engine::norms::NormGroup::Assets),
+        .group(module_sdk_ledger::norms::NormGroup::Assets),
     );
 
 /// Norm of the legislation: the least tax useful life of an intangible asset without a term in
 /// its title document, months (ПКУ п. 138.3.4: «не може становити менше двох … років»).
-pub const INTANGIBLE_FREE_TERM_MIN_MONTHS: engine::norms::keys::Norm<u32> =
-    engine::norms::keys::Norm::months(
-        engine::norms::keys::def(
+pub const INTANGIBLE_FREE_TERM_MIN_MONTHS: module_sdk_ledger::norms::keys::Norm<u32> =
+    module_sdk_ledger::norms::keys::Norm::months(
+        module_sdk_ledger::norms::keys::def(
             "assets.intangible_free_term_min_months",
             "Податковий строк НМА без строку в правовстановлюючому документі: не менше, місяців (п. 138.3.4 ПКУ)",
-            engine::norms::NormKind::Integer,
+            module_sdk_ledger::norms::NormKind::Integer,
             None,
         )
-        .group(engine::norms::NormGroup::Assets),
+        .group(module_sdk_ledger::norms::NormGroup::Assets),
     );
 
 /// Norm of the legislation: the greatest tax useful life of an intangible asset without a term in
 /// its title document, months (ПКУ п. 138.3.4: «… та більше 10 років»).
-pub const INTANGIBLE_FREE_TERM_MAX_MONTHS: engine::norms::keys::Norm<u32> =
-    engine::norms::keys::Norm::months(
-        engine::norms::keys::def(
+pub const INTANGIBLE_FREE_TERM_MAX_MONTHS: module_sdk_ledger::norms::keys::Norm<u32> =
+    module_sdk_ledger::norms::keys::Norm::months(
+        module_sdk_ledger::norms::keys::def(
             "assets.intangible_free_term_max_months",
             "Податковий строк НМА без строку в правовстановлюючому документі: не більше, місяців (п. 138.3.4 ПКУ)",
-            engine::norms::NormKind::Integer,
+            module_sdk_ledger::norms::NormKind::Integer,
             None,
         )
-        .group(engine::norms::NormGroup::Assets),
+        .group(module_sdk_ledger::norms::NormGroup::Assets),
     );
 
 /// Whether the group is an intangible one whose term follows the title document, without a minimum
@@ -796,7 +857,7 @@ pub fn term_norm(group: &TaxGroup) -> &'static str {
 }
 
 /// Accounts allowed for depreciation expenses (the account of the cost address `expense` of the core card).
-pub use engine::assets::EXPENSE_ACCOUNTS;
+pub use module_sdk_ledger::assets::EXPENSE_ACCOUNTS;
 
 #[cfg(test)]
 mod tests {
@@ -806,6 +867,19 @@ mod tests {
     /// (п. 138.1 абз. 3, п. 138.2 абз. 4, 5 ПКУ): land and the one-off assets are outside, the
     /// tangible and intangible ones inside, for every depreciation account but 134, 135; an account
     /// of no asset has no kind.
+    /// A group proposed by the name of the account is one the account offers.
+    #[test]
+    fn the_group_named_as_the_account_fits_it() {
+        for account in ASSET_ACCOUNT_CODES {
+            if let Some(code) = group_named_as(account) {
+                let group = tax_group(code).unwrap();
+                assert!(group_fits(account, group), "{account}: {code}");
+            }
+        }
+        assert_eq!(group_named_as(acc::VEHICLES.code()), Some("5"));
+        assert_eq!(group_named_as(acc::MACHINERY.code()), None);
+    }
+
     #[test]
     fn revaluation_kinds_by_account() {
         let kind = |a: &str| revaluation_kind_of_account(a);
@@ -964,7 +1038,7 @@ mod tests {
     /// group without the condition is never judged by it.
     #[test]
     fn the_computer_row_takes_a_cost_above_its_threshold_only() {
-        let a = |s: &str| -> kernel::Amount { s.parse().unwrap() };
+        let a = |s: &str| -> module_sdk_ledger::kernel::Amount { s.parse().unwrap() };
         let (g4, g41) = (tax_group("4").unwrap(), tax_group("4.1").unwrap());
         // 2011: the threshold of the row 2 500 грн
         let limit = a("2500");
@@ -983,7 +1057,7 @@ mod tests {
 
     #[test]
     fn tax_group_by_tax_threshold() {
-        let a = |s: &str| -> kernel::Amount { s.parse().unwrap() };
+        let a = |s: &str| -> module_sdk_ledger::kernel::Amount { s.parse().unwrap() };
         let (g4, g11) = (tax_group("4").unwrap(), tax_group("11").unwrap());
         let limit = a("20000");
         // 15 000 on 104 (policy limit 6 000): group 11 for the tax, group 4 is wrong
@@ -1017,16 +1091,19 @@ mod tests {
     /// the tax threshold of a fixed asset on the date it was put into use.
     #[test]
     fn tax_threshold_history() {
-        let rows: Vec<engine::norms::NormVersion> =
-            engine::norms::parse_norm_data(&engine::norm_data!("norms/assets.yaml"), "assets")
-                .expect("the data file of the norms of the assets")
-                .into_iter()
-                .map(|b| b.version)
-                .filter(|p| p.code == TAX_THRESHOLD.code())
-                .collect();
+        let rows: Vec<module_sdk_ledger::norms::NormVersion> =
+            module_sdk_ledger::norms::parse_norm_data(
+                &module_sdk_ledger::norm_data!("norms/assets.yaml"),
+                "assets",
+            )
+            .expect("the data file of the norms of the assets")
+            .into_iter()
+            .map(|b| b.version)
+            .filter(|p| p.code == TAX_THRESHOLD.code())
+            .collect();
         let at = |day: &str| {
             let day: chrono::NaiveDate = day.parse().unwrap();
-            engine::norms::in_force_on(&rows, day).map(|p| p.value)
+            module_sdk_ledger::norms::in_force_on(&rows, day).map(|p| p.value)
         };
         // ПКУ розд. III — з 01.04.2011; 1 000 грн у 2011 році (п. 14 підрозд. 4 розд. XX),
         // 2 500 грн до 31.08.2015, 6 000 грн з 01.09.2015 (Закон № 655-VIII), 20 000 грн з 23.05.2020
@@ -1041,13 +1118,16 @@ mod tests {
 
     #[test]
     fn min_term_parameters() {
-        let params: Vec<engine::norms::NormVersion> =
-            engine::norms::parse_norm_data(&engine::norm_data!("norms/assets.yaml"), "assets")
-                .expect("the data file of the norms of the assets")
-                .into_iter()
-                .map(|b| b.version)
-                .filter(|p| p.code.starts_with(MIN_TERM_PREFIX))
-                .collect();
+        let params: Vec<module_sdk_ledger::norms::NormVersion> =
+            module_sdk_ledger::norms::parse_norm_data(
+                &module_sdk_ledger::norm_data!("norms/assets.yaml"),
+                "assets",
+            )
+            .expect("the data file of the norms of the assets")
+            .into_iter()
+            .map(|b| b.version)
+            .filter(|p| p.code.starts_with(MIN_TERM_PREFIX))
+            .collect();
         // The latest version of a group: the subparagraph 138.3.3 (from 01.01.2015).
         let latest = |code: &str| {
             params

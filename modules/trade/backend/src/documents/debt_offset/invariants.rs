@@ -1,11 +1,11 @@
 //! The invariants of «Взаємозалік заборгованостей», checked on its structure
-//! (`engine::typed::DocInvariants`): the amount and the two contracts of the counterparty, for the
-//! sale and the purchase, both in hryvnias. The pipeline runs them on posting together with the
-//! generic checks and reports all errors at once (1001); posting checks the debts on the date of
-//! the document.
+//! (`module_sdk_ledger::typed::DocInvariants`): the amount and the two contracts of the
+//! counterparty, for the sale and the purchase, both in one currency. The pipeline runs them on posting
+//! together with the generic checks and reports all errors at once (1001); posting checks the debts
+//! on the date of the document.
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, Ref};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Ref};
 
 use super::deals;
 use super::model::{DebtOffset, DebtOffsetHeader, OffsetForm, OffsetKind};
@@ -18,7 +18,7 @@ impl DocInvariants for DebtOffset {
     // Invariants run when the document is saved or posted (Phase::Commit), with posting reads.
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = DebtOffsetHeader::F;
@@ -34,21 +34,11 @@ impl DocInvariants for DebtOffset {
                     errors.push(f.offset_kind.error(
                         "Залік у рахунок майбутньої поставки оформлюється двостороннім актом: вимоги до покупця, строк виконання якої настав, ще немає (ст. 601 ЦК)",
                     ));
-                } else {
+                } else if !customer.foreign() && !supplier.foreign() {
                     notice_terms(ctx, doc, &customer, &supplier, errors)?;
                 }
             }
-            for (deal, field) in [
-                (&customer, f.customer_contract),
-                (&supplier, f.supplier_contract),
-            ] {
-                if deal.foreign() {
-                    errors.push(field.error(format!(
-                        "Договір у валюті {}: взаємозалік оформлюється лише за гривневими договорами",
-                        deal.currency
-                    )));
-                }
-            }
+            errors.extend(super::currency::check(&doc.header, &customer, &supplier));
         }
         Ok(())
     }
@@ -65,8 +55,8 @@ fn received(doc: &DocDraft<DebtOffset>, errors: &mut Vec<FieldError>) {
         )),
         Some(d) if d < doc.doc.date => errors.push(f.notice_received_date.error(format!(
             "Дата одержання заяви ({}) не може бути ранішою за дату заяви ({})",
-            engine::format::date(d),
-            engine::format::date(doc.doc.date)
+            module_sdk_ledger::format::date(d),
+            module_sdk_ledger::format::date(doc.doc.date)
         ))),
         Some(_) => {}
     }
@@ -75,10 +65,10 @@ fn received(doc: &DocDraft<DebtOffset>, errors: &mut Vec<FieldError>) {
 /// A notice of one party offsets only claims that have fallen due (ЦКУ ст. 601 ч. 1): the parts of
 /// both debts that the offset takes (the oldest first) must be due by its date.
 fn notice_terms(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &DocDraft<DebtOffset>,
-    customer: &engine::settlements::Deal,
-    supplier: &engine::settlements::Deal,
+    customer: &module_sdk_ledger::settlements::Deal,
+    supplier: &module_sdk_ledger::settlements::Deal,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
     let f = DebtOffsetHeader::F;
@@ -89,13 +79,13 @@ fn notice_terms(
     for (deal, side, field, whose) in [
         (
             customer,
-            engine::settlements::Side::Customer,
+            module_sdk_ledger::settlements::Side::Customer,
             f.customer_contract,
             "вимоги до",
         ),
         (
             supplier,
-            engine::settlements::Side::Supplier,
+            module_sdk_ledger::settlements::Side::Supplier,
             f.supplier_contract,
             "вимоги",
         ),
@@ -116,16 +106,16 @@ fn notice_terms(
                 let cp = ctx.repr(&deal.counterparty.to_string())?;
                 let contract = ctx.repr(&deal.contract.to_string())?;
                 let claim = match side {
-                    engine::settlements::Side::Customer => {
+                    module_sdk_ledger::settlements::Side::Customer => {
                         format!("{whose} {cp} за договором «{contract}»")
                     }
-                    engine::settlements::Side::Supplier => {
+                    module_sdk_ledger::settlements::Side::Supplier => {
                         format!("{whose} {cp} до нас за договором «{contract}»")
                     }
                 };
                 errors.push(field.error(format!(
                     "Строк виконання {claim} (оплатити до {}) ще не настав: за заявою однієї сторони зараховуються лише вимоги, строк виконання яких настав (ст. 601 ЦК). Змініть дату заяви або оформіть двосторонній акт",
-                    engine::format::date(due)
+                    module_sdk_ledger::format::date(due)
                 )));
                 break;
             }

@@ -2,11 +2,13 @@ import '../format/currency.dart';
 import '../json.dart';
 import 'actions.dart';
 import 'analytics_block.dart';
+import 'document_requisites.dart';
 import 'field_states.dart';
 import 'meta.dart' show DocumentTypeMeta, MatrixInfo, ValueOutcome;
 import 'party.dart';
 import 'server_enums.g.dart';
 import 'server_notice.dart';
+import 'typed_since.dart';
 
 /// The name of a posting status in the journal and on the form.
 extension DocStatusLabel on DocStatus {
@@ -37,7 +39,10 @@ abstract final class DocNumber {
 ///
 /// Instances are immutable: every edit returns a new [Document] with deep
 /// copied header/tables so that the form state never aliases server data.
-/// Unknown top-level keys are preserved in [extra] and sent back unchanged.
+/// The other top-level keys of an answer are read into [extra] and never sent
+/// back: what a method adds to its documents (the signed amounts of the
+/// generated tax invoices) is a reading, not a field, and the server rejects
+/// a key that is not a field. [toJson] sends the fields of a document only.
 ///
 /// The party data the server computes and drops on input is read but never sent
 /// back: `parties` ([parties]) and the roles next to the party fields
@@ -69,6 +74,7 @@ class Document {
     this.damaged = const [],
     this.parties = const [],
     this.currency,
+    this.changedRequisites = const [],
   }) : header = header ?? <String, Object?>{},
        tables = tables ?? <String, List<DocRow>>{},
        totals = totals ?? <String, String>{},
@@ -104,6 +110,8 @@ class Document {
     'parties',
     // The foreign currency of the document, computed for every answer.
     'currency',
+    // Compared with the cards of the parties for every answer.
+    'changedRequisites',
   };
 
   factory Document.fromJson(JsonMap json) {
@@ -153,6 +161,7 @@ class Document {
       damaged: r.notices('damaged'),
       parties: DocParty.listFrom(json['parties']),
       currency: foreignCurrency(r.optString('currency')),
+      changedRequisites: RequisiteChange.listFrom(json['changedRequisites']),
     );
   }
 
@@ -245,6 +254,11 @@ class Document {
   /// Computed for every answer, never sent back.
   final String? currency;
 
+  /// What the cards of the parties have different now from the requisites the
+  /// document prints with (`changedRequisites`): the document keeps those of
+  /// the moment it was drawn up. Never sent back.
+  final List<RequisiteChange> changedRequisites;
+
   /// The name of the party to the deal of this document: the settling party
   /// ([parties]), otherwise the one in the type's deal field
   /// ([DocumentTypeMeta.settlingParty]) or, without the metadata, the first
@@ -269,13 +283,15 @@ class Document {
   /// e.g. «Ціни» of a purchase from a nonresident, always «Без ПДВ».
   bool isFieldReadOnly(String path) => fieldStates[path].isReadOnly;
 
+  /// The document as the server takes it (`DocumentInput`): its fields only,
+  /// whichever answer or window it came from.
   JsonMap toJson() => {
-    ...deepCopyMap(extra),
     'id': ?id,
     'type': type,
     'org': org,
     'number': number ?? '',
     'date': date,
+    'seq': ?extra['seq'],
     'status': status.wire,
     'deletionMark': deletionMark,
     'version': version,
@@ -304,6 +320,7 @@ class Document {
     Map<String, List<DocRow>>? tables,
     Map<String, String>? totals,
     FieldStates? fieldStates,
+    List<ServerNotice>? damaged,
     bool presentationOnly = false,
   }) {
     // Editing the values makes the server's states outdated until the next
@@ -334,9 +351,49 @@ class Document {
       availableActions: availableActions,
       refAccess: refAccess,
       businessState: businessState,
-      damaged: damaged,
+      damaged: damaged ?? this.damaged,
       parties: parties,
       currency: currency,
+      changedRequisites: changedRequisites,
+    );
+  }
+
+  /// This answer of the server with what was typed while it was prepared: the
+  /// differences of [now], the document on the form, from the [sent] one
+  /// ([typedSince]; a changed table part stays whole). `typed` are the names of
+  /// the changed fields and table parts (`date`, `number` and `comment` too).
+  ({Document doc, Set<String> typed}) withTypedSince({
+    required Document sent,
+    required Document now,
+  }) {
+    JsonMap standard(Document d) => {
+      'date': d.date,
+      'number': d.number,
+      'comment': d.comment,
+    };
+    final own = typedSince(
+      standard(this),
+      sent: standard(sent),
+      now: standard(now),
+    ).typed;
+    final fields = typedSince(header, sent: sent.header, now: now.header);
+    final parts = typedSince(tables, sent: sent.tables, now: now.tables).typed;
+    final typed = {...own, ...fields.typed, ...parts};
+    if (typed.isEmpty) return (doc: this, typed: typed);
+    var states = fieldStates;
+    for (final part in parts) {
+      states = states.withoutRowsOf(part);
+    }
+    return (
+      doc: copyWith(
+        date: own.contains('date') ? now.date : null,
+        number: own.contains('number') ? now.number ?? '' : null,
+        comment: own.contains('comment') ? now.comment : null,
+        header: fields.values,
+        tables: {...tables, for (final part in parts) part: now.rows(part)},
+        fieldStates: states,
+      ),
+      typed: typed,
     );
   }
 
@@ -654,6 +711,9 @@ class GlMovement {
     this.crSubIds = const [],
     required this.amount,
     this.qty,
+    this.crQty,
+    this.qtyUnit = '',
+    this.crQtyUnit = '',
     this.curAmount,
     this.currency,
     this.content = '',
@@ -683,6 +743,9 @@ class GlMovement {
       crSubIds: _ids(json['crSub']),
       amount: r.optDecimal('amount') ?? '0',
       qty: r.optDecimal('qty'),
+      crQty: r.optDecimal('crQty'),
+      qtyUnit: r.stringOr('qtyUnit', ''),
+      crQtyUnit: r.stringOr('crQtyUnit', ''),
       curAmount: r.optDecimal('curAmount'),
       currency: r.optString('currency'),
       content: r.stringOr('content', ''),
@@ -740,6 +803,14 @@ class GlMovement {
   final List<String?> crSubIds;
   final String amount;
   final String? qty;
+
+  /// The quantity written off the credit when it differs from that of the debit
+  /// ([qty]): 4 kg of a part for 2 kits; `null` when [qty] says it all.
+  final String? crQty;
+
+  /// The units of [qty] and [crQty], given only with [crQty].
+  final String qtyUnit;
+  final String crQtyUnit;
   final String? curAmount;
 
   /// The currency code of [curAmount] (`USD`); `null` for hryvnias.

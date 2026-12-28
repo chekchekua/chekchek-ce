@@ -11,7 +11,7 @@
 //! | `R181GB6` | the fine (розд. VI п. 7) |
 //! | `R182G3`, `R182GB6` | line 18.2: the unpaid liabilities and their reduction (column 6 has the sign «−», unverified) |
 //! | `R191G3` | the amount of п. 200¹.3 ПКУ when the calculation is filed |
-//! | `HD1`, `HD2`, `HD3` | the annexes filed with it |
+//! | `HD1`–`HD5` | the annexes filed with it |
 //!
 //! In the head, `C_DOC_STAN` = 3 («уточнюючий») for the calculation and its annexes, the period is
 //! the reporting period of the calculation (`HZY` / `HZM`), and `C_DOC_CNT` is the order number of
@@ -20,25 +20,37 @@
 //!
 //! The annexes (розд. VI п. 8) carry `HZU`, the clarified period in `HZYP` / `HZMP` and only the
 //! rows that change: the filed row with the sign «−», then the correct one. Their totals are the
-//! sums of these rows. Д3 gives the correct indicators.
+//! sums of these rows. Д3 gives the correct indicators. Д4 and Д5 are in [`super::clarified`].
 
-use engine::ModuleBuilder;
-use engine::prelude::*;
-use regforms::forms::{Dec0, FormCode, Int, J0200526, J0215226, J0217026, Tag};
-use regforms::{DocState, FillRequest, Filled, FormData, FormPackage};
+use std::collections::BTreeMap;
 
-use super::j0200126::{annex_d1, annex_d3, codes_of, put_layers};
-use engine::typed::{AnyDocRef, FieldSet};
-
-use crate::vat_return::documents::vat_correction::{
-    LINES_TABLE, VAT_CORRECTION, VatCorrectionHeader, d2_rows_of,
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::xml::forms::{
+    Dec0, FormCode, Int, J0200526, J0200526Code, J0215226, J0215226Code, J0217026, Tag,
 };
+use module_sdk_ledger::xml::{DocState, FillRequest, Filled, FormData, FormPackage};
+
+use super::cells;
+use super::clarified::{d4_of_changes, d5_of_changes};
+use super::d1::annex_d1;
+use super::j0200126::{annex_d3, codes_of, put_layers};
+use module_sdk_ledger::typed::{AnyDocRef, FieldSet};
+
+use crate::model::rates::money;
+use crate::rules::VatNotice;
+use crate::vat_return::documents::vat_correction::{
+    LINES_TABLE, VAT_CORRECTION, VatCorrectionHeader, d2_rows_of, payment_shortfall,
+};
+use crate::vat_return::domain::layers::Layer;
 use crate::vat_return::domain::lines::*;
 use crate::vat_return::domain::tables::{
     TableRow, TableSpec, column_sum, merged_rows, put_rows, storno,
 };
-use crate::vat_return::queries::declaration::{DeclLine, round};
+use crate::vat_return::queries::declaration::{ClarifiedPeriod, DeclLine, round};
 use crate::vat_return::queries::filed::{D1_FORMS, Filed};
+use crate::vat_return::registers::settings;
 
 pub const FORM: &str = "J0217026";
 pub const FORM_F: &str = "F0217026";
@@ -54,8 +66,8 @@ pub const FORM_F: &str = "F0217026";
 /// files no returns for the periods before 10.2024 (`package_of` is valid from 2024-10).
 /// `tests::every_line_of_the_return_has_its_columns` checks that every line of the return with a
 /// tag in J0200126 is listed here.
-type Columns = Option<[Tag<Dec0>; 3]>;
-const COLUMNS: &[(Line, Columns, Columns)] = &[
+pub(super) type Columns = Option<[Tag<Dec0>; 3]>;
+pub(super) const COLUMNS: &[(Line, Columns, Columns)] = &[
     (
         L1_1,
         Some([J0217026::R11GA4, J0217026::R11GA, J0217026::R11GA6]),
@@ -162,6 +174,26 @@ const COLUMNS: &[(Line, Columns, Columns)] = &[
         Some([J0217026::R71GB4, J0217026::R71GB, J0217026::R71GB6]),
     ),
     (
+        L7_1_1,
+        Some([J0217026::R711GA4, J0217026::R711GA, J0217026::R711GA6]),
+        None,
+    ),
+    (
+        L7_2_1,
+        Some([J0217026::R721GA4, J0217026::R721GA, J0217026::R721GA6]),
+        None,
+    ),
+    (
+        L7_2_2,
+        Some([J0217026::R722GA4, J0217026::R722GA, J0217026::R722GA6]),
+        Some([J0217026::R722GB4, J0217026::R722GB, J0217026::R722GB6]),
+    ),
+    (
+        L7_2_3,
+        Some([J0217026::R723GA4, J0217026::R723GA, J0217026::R723GA6]),
+        Some([J0217026::R723GB4, J0217026::R723GB, J0217026::R723GB6]),
+    ),
+    (
         L9,
         None,
         Some([J0217026::R90GB4, J0217026::R90GB, J0217026::R90GB6]),
@@ -200,6 +232,11 @@ const COLUMNS: &[(Line, Columns, Columns)] = &[
         L11_3,
         Some([J0217026::R113GA4, J0217026::R113GA, J0217026::R113GA6]),
         Some([J0217026::R113GB4, J0217026::R113GB, J0217026::R113GB6]),
+    ),
+    (
+        L11_4,
+        Some([J0217026::R114GA4, J0217026::R114GA, J0217026::R114GA6]),
+        None,
     ),
     (
         L13_1,
@@ -341,6 +378,10 @@ const D1_ROWLESS_TOTALS: &[&str] = &[
     J0200526::R0224G8.name(),
 ];
 
+/// The place of the second part of table 1.1 (the services of a nonresident) in [`D1_TABLES`]; the
+/// first part is the first.
+const T112: usize = 3;
+
 /// The tables of Д1 compared row by row, with their total rows (Порядок № 21 розд. VI п. 8: the
 /// filed row with «−», then the correct one, with every column of the row, so the key is every text
 /// column of the form).
@@ -470,6 +511,129 @@ const D1_TABLES: &[(TableSpec, &[TotalRow])] = &[
             },
         ],
     ),
+    // т. 1.1, the services of a nonresident; т. 1.2: ст. 192, a nonresident, the annual share
+    (
+        TableSpec {
+            key: &[
+                J0200526::T112RXXXXG2.name(),
+                J0200526::T112RXXXXG3D.name(),
+                J0200526::T112RXXXXG4S.name(),
+                J0200526::T112RXXXXG5.name(),
+            ],
+            values: &[
+                J0200526::T112RXXXXG6.name(),
+                J0200526::T112RXXXXG7.name(),
+                J0200526::T112RXXXXG8.name(),
+            ],
+        },
+        &[TotalRow {
+            tags: &[
+                Some(J0200526::R0112G6.name()),
+                Some(J0200526::R0112G7.name()),
+                Some(J0200526::R0112G8.name()),
+            ],
+            rows: Rows::All,
+        }],
+    ),
+    (
+        TableSpec {
+            key: &[
+                J0200526::T121RXXXXG2.name(),
+                J0200526::T121RXXXXG3D.name(),
+                J0200526::T121RXXXXG4S.name(),
+                J0200526::T121RXXXXG5.name(),
+            ],
+            values: &[
+                J0200526::T121RXXXXG6.name(),
+                J0200526::T121RXXXXG7.name(),
+                J0200526::T121RXXXXG8.name(),
+                J0200526::T121RXXXXG9.name(),
+            ],
+        },
+        &[TotalRow {
+            tags: &[
+                Some(J0200526::R0121G6.name()),
+                Some(J0200526::R0121G7.name()),
+                Some(J0200526::R0121G8.name()),
+                Some(J0200526::R0121G9.name()),
+            ],
+            rows: Rows::All,
+        }],
+    ),
+    (
+        TableSpec {
+            key: &[
+                J0200526::T123RXXXXG2.name(),
+                J0200526::T123RXXXXG3D.name(),
+                J0200526::T123RXXXXG4S.name(),
+                J0200526::T123RXXXXG5.name(),
+            ],
+            values: &[
+                J0200526::T123RXXXXG6.name(),
+                J0200526::T123RXXXXG7.name(),
+                J0200526::T123RXXXXG8.name(),
+            ],
+        },
+        &[TotalRow {
+            tags: &[
+                Some(J0200526::R0123G6.name()),
+                Some(J0200526::R0123G7.name()),
+                Some(J0200526::R0123G8.name()),
+            ],
+            rows: Rows::All,
+        }],
+    ),
+    (
+        TableSpec {
+            key: &[
+                J0200526::T124RXXXXG2.name(),
+                J0200526::T124RXXXXG3D.name(),
+                J0200526::T124RXXXXG4S.name(),
+                J0200526::T124RXXXXG5.name(),
+            ],
+            values: &[
+                J0200526::T124RXXXXG6.name(),
+                J0200526::T124RXXXXG7.name(),
+                J0200526::T124RXXXXG8.name(),
+                J0200526::T124RXXXXG9.name(),
+            ],
+        },
+        &[TotalRow {
+            tags: &[
+                Some(J0200526::R0124G6.name()),
+                Some(J0200526::R0124G7.name()),
+                Some(J0200526::R0124G8.name()),
+                Some(J0200526::R0124G9.name()),
+            ],
+            rows: Rows::All,
+        }],
+    ),
+    (
+        TableSpec {
+            key: &[
+                J0200526::T13RXXXXG2D.name(),
+                J0200526::T13RXXXXG3S.name(),
+                J0200526::T13RXXXXG4.name(),
+                J0200526::T13RXXXXG5D.name(),
+                J0200526::T13RXXXXG6S.name(),
+                J0200526::T13RXXXXG7.name(),
+                J0200526::T13RXXXXG8.name(),
+            ],
+            values: &[
+                J0200526::T13RXXXXG9.name(),
+                J0200526::T13RXXXXG10.name(),
+                J0200526::T13RXXXXG11.name(),
+            ],
+        },
+        &[TotalRow {
+            tags: &[
+                Some(J0200526::R013G9.name()),
+                Some(J0200526::R013G10.name()),
+                Some(J0200526::R013G11.name()),
+            ],
+            rows: Rows::All,
+        }],
+    ),
 ];
 
 /// The package of the form `code`.
@@ -478,29 +642,38 @@ pub fn package_of(code: &str) -> FormPackage {
     let package = FormPackage::new(code)
         .title("Уточнюючий розрахунок податкових зобов'язань з ПДВ")
         .norm("Наказ Мінфіну від 28.01.2016 № 21 у ред. наказу від 09.08.2024 № 400 (розд. VI Порядку); п. 50.1 ПКУ")
-        .periods(&[regforms::InYear::Month])
-        .valid_from(kernel::period!(2024, 10))
+        .periods(&[module_sdk_ledger::xml::InYear::Month])
+        .valid_from(module_sdk_ledger::kernel::period!(2024, 10))
         .per_document(VAT_CORRECTION)
         .head_state(DocState::Clarifying)
         .foreign_annex(decl.d1.as_str())
         .foreign_annex(decl.d2.as_str())
-        .foreign_annex(decl.d3.as_str());
-    crate::invoices::regforms::filed_by_vat_payers(package, code)
+        .foreign_annex(decl.d3.as_str())
+        .foreign_annex(decl.d4.as_str())
+        .foreign_annex(decl.d5.as_str());
+    let package = crate::invoices::regforms::filed_by_vat_payers(package, code);
+    cells::clarifying::with_cells(package, code)
 }
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package_of(FORM), fill));
-    m.contribute::<regforms::RegForms>(regforms::registry::form(package_of(FORM_F), fill));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(module_sdk_ledger::xml::registry::form(
+        package_of(FORM),
+        fill,
+    ));
+    m.contribute::<module_sdk_ledger::xml::RegForms>(module_sdk_ledger::xml::registry::form(
+        package_of(FORM_F),
+        fill,
+    ));
 }
 
 /// Rounds an amount of the calculation to whole hryvnias: «Усі показники у податковій звітності
 /// проставляються у гривнях без копійок з відповідним округленням за загальновстановленими
 /// правилами» (п. 4 розд. III Порядку № 21), half away from zero, applied to the absolute value
-/// (`regforms::round_amount_uah`). The sums that the accountant types with kopecks arrive here
-/// unrounded (р. 18.2 «зменшити залишок на суму»: 1 000,50 → 1 001, not 1 000 as rounding to even
-/// would give; scenario `vat-corrections/ur-18-2-entered-half-hryvnia`).
+/// (`module_sdk_ledger::xml::round_amount_uah`). The sums that the accountant types with kopecks
+/// arrive here unrounded (р. 18.2 «зменшити залишок на суму»: 1 000,50 → 1 001, not 1 000 as
+/// rounding to even would give; scenario `vat-corrections/ur-18-2-entered-half-hryvnia`).
 fn whole(a: Amount) -> Decimal {
-    regforms::round_amount_uah(a)
+    module_sdk_ledger::xml::round_amount_uah(a)
 }
 
 fn put(d: &mut FormData, tag: &str, a: Amount) {
@@ -564,8 +737,8 @@ fn lines_after(doc: &Document) -> Result<Vec<DeclLine>> {
 }
 
 /// Sets the marks of an annex of the calculation (розд. VI п. 8): «уточнюючий», the date and the
-/// clarified period. Д1, Д2 and Д3 have the same tags of the same types, so the typed tags of Д1
-/// serve all three.
+/// clarified period. Д1–Д5 have the same tags of the same types, so the typed tags of Д1 serve
+/// them all.
 fn mark_annex(d: &mut FormData, period: Period, date: Date) {
     d.put(J0200526::HZU, true);
     d.put(J0200526::HFILL, date);
@@ -599,8 +772,103 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
     if fig.already_corrected.unwrap_or(false) {
         d.put(J0217026::HVPP, true);
     }
-    let mut diff: std::collections::BTreeMap<Line, Amount> = Default::default();
-    let mut r19_after = Amount::ZERO;
+    let columns = put_columns(&mut d, &doc)?;
+    // saturate: a figure not entered is zero
+    let get = |a: Option<Amount>| a.unwrap_or(Amount::ZERO);
+    if columns.r19_after.is_positive() {
+        put_tag(&mut d, J0217026::R191G3, get(fig.sea_amount_used));
+    }
+    put_tag(&mut d, J0217026::R181GB6, get(fig.penalty));
+    if columns.vat_change(&L18).is_negative() {
+        put_tag(&mut d, J0217026::R182G3, get(fig.unpaid_liabilities));
+        let reduction = get(fig.liability_reduction_applied);
+        put_tag(&mut d, J0217026::R182GB6, -reduction);
+    }
+    d.put(J0217026::HFILL, doc.date);
+
+    let clarified = ClarifiedPeriod::load(ctx, &req.org, period)?;
+    let after = lines_after(&doc)?;
+    let mut annexes = Vec::new();
+    if let Some(d1) = d1_of_changes(ctx, req, &doc, &after, &clarified, c.d1)? {
+        d.put(J0217026::HD1, true);
+        annexes.push(d1);
+    }
+    let layers = d2_rows_of(&doc)?;
+    let changed = |line: &Line| !columns.vat_change(line).is_zero();
+    if !layers.is_empty() || [L19, L20_1, L20_2, L21].iter().any(changed) {
+        d.put(J0217026::HD2, true);
+        annexes.push(d2_of_layers(&layers, req, c.d2));
+    }
+    // Д3: the correct indicators when line 20.2 changes
+    if changed(&L20_2) {
+        let s = settings::load(ctx, &req.org, period)?;
+        d.put(J0217026::HD3, true);
+        annexes.push(annex_d3(ctx, &s, &after, period, c.d3)?);
+    }
+    let filed = Filed::load(ctx, &req.org, Some(AnyDocRef(doc.id)))?;
+    if [L5, L5_1].iter().any(|line| columns.volume_changes(line))
+        && let Some(d4) = d4_of_changes(ctx, &req.org, &clarified, &filed, c.d4)?
+    {
+        d.put(J0217026::HD4, true);
+        annexes.push(d4);
+    }
+    if let Some(d5) = d5_of_changes(ctx, &req.org, &clarified, &filed, c.d5)? {
+        d.put(J0217026::HD5, true);
+        annexes.push(d5);
+    }
+
+    let mut filled = Filled::new(d);
+    for mut annex in annexes {
+        mark_annex(&mut annex, period, doc.date);
+        filled = filled.annex(annex);
+    }
+    // Takes the shortfall against the payments, including those entered after the calculation was
+    // saved, as the warning at its posting does (not the figure stored at the save, so a paid
+    // calculation gets no warning).
+    let shortfall = payment_shortfall(ctx, &doc)?;
+    if shortfall.is_positive() {
+        filled = filled.notice(Notice::new(
+            VatNotice::CorrectionPaymentShortfall,
+            format!(
+                "Перед поданням уточнюючого розрахунку сплатіть суму недоплати і штраф (п. 50.1 ПКУ): не сплачено {}",
+                money(shortfall)
+            ),
+        ));
+    }
+    Ok(filled)
+}
+
+/// What the lines of the calculation decide besides their columns.
+struct LineColumns {
+    /// Column 6 of the VAT by line.
+    vat_diff: BTreeMap<Line, Amount>,
+    /// The lines whose volume changes.
+    volumes: Vec<Line>,
+    /// Line 19 in column 5.
+    r19_after: Amount,
+}
+
+impl LineColumns {
+    /// The change of the VAT of a line; zero for a line the calculation does not have.
+    fn vat_change(&self, line: &Line) -> Amount {
+        match self.vat_diff.get(line) {
+            Some(change) => *change,
+            None => Amount::ZERO,
+        }
+    }
+
+    fn volume_changes(&self, line: &Line) -> bool {
+        self.volumes.contains(line)
+    }
+}
+
+/// Fills columns 4, 5 and 6 of the lines.
+fn put_columns(d: &mut FormData, doc: &Document) -> Result<LineColumns> {
+    let mut out = LineColumns {
+        vat_diff: BTreeMap::new(),
+        volumes: Vec::new(),
+        r19_after: Amount::ZERO,
+    };
     for r in doc.table(LINES_TABLE)? {
         let Some(code) = r.code else {
             continue;
@@ -609,46 +877,75 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
             continue;
         };
         if code == L19 {
-            r19_after = r.vat_after;
+            out.r19_after = r.vat_after;
         }
         if let Some([before, after, change]) = a {
-            put_tag(&mut d, *before, r.base_before);
-            put_tag(&mut d, *after, r.base_after);
-            put_tag(&mut d, *change, r.base_diff);
+            put_tag(d, *before, r.base_before);
+            put_tag(d, *after, r.base_after);
+            put_tag(d, *change, r.base_diff);
         }
         if let Some([before, after, change]) = b {
-            put_tag(&mut d, *before, r.vat_before);
-            put_tag(&mut d, *after, r.vat_after);
-            put_tag(&mut d, *change, r.vat_diff);
+            put_tag(d, *before, r.vat_before);
+            put_tag(d, *after, r.vat_after);
+            put_tag(d, *change, r.vat_diff);
         }
-        diff.insert(code, r.vat_diff);
+        if !r.base_diff.is_zero() {
+            out.volumes.push(code.clone());
+        }
+        out.vat_diff.insert(code, r.vat_diff);
     }
-    // saturate: a figure not entered is zero
-    let get = |a: Option<Amount>| a.unwrap_or(Amount::ZERO);
-    if r19_after.is_positive() {
-        put_tag(&mut d, J0217026::R191G3, get(fig.sea_amount_used));
-    }
-    put_tag(&mut d, J0217026::R181GB6, get(fig.penalty));
-    let reduction = get(fig.liability_reduction_applied);
-    let unpaid = get(fig.unpaid_liabilities);
-    if diff.get(&L18).is_some_and(|a| a.is_negative()) {
-        put_tag(&mut d, J0217026::R182G3, unpaid);
-        put_tag(&mut d, J0217026::R182GB6, -reduction);
-    }
-    d.put(J0217026::HFILL, doc.date);
-    let mut annexes = Vec::new();
-    // Д1: the rows that change
+    Ok(out)
+}
+
+/// Drops from both parts of table 1.1 the tax invoices of the services of a nonresident that an
+/// earlier release filed in the first part, among the domestic ones, and that did not change: a
+/// clarifying calculation names only what changes.
+fn drop_moved(filed_domestic: &mut Vec<TableRow>, foreign: &mut Vec<TableRow>) {
+    foreign.retain(|row| {
+        let same = |f: &TableRow| {
+            // the second part has no VAT at 14 %
+            f.key == row.key
+                && f.values.iter().take(row.values.len()).eq(&row.values)
+                && f.values.iter().skip(row.values.len()).all(|v| v.is_zero())
+        };
+        match filed_domestic.iter().position(same) {
+            Some(i) => {
+                filed_domestic.remove(i);
+                false
+            }
+            None => true,
+        }
+    });
+}
+
+/// Д1 with the rows that change; `None` when none does.
+fn d1_of_changes(
+    ctx: &ReadCtx<'_>,
+    req: &FillRequest,
+    doc: &Document,
+    after: &[DeclLine],
+    clarified: &ClarifiedPeriod,
+    code: J0200526Code,
+) -> Result<Option<FormData>> {
     let filed = Filed::load(ctx, &req.org, Some(AnyDocRef(doc.id)))?;
-    let after = lines_after(&doc)?;
-    // Gets the dates of the clarified return period (a quarter for a ФОП).
-    let span = crate::vat_return::queries::declaration::span_of(ctx, &req.org, period)?;
-    let corrected = annex_d1(ctx, req, &after, &span, c.d1, doc.date)?;
-    let filed_d1 = filed.annexes_of(period, D1_FORMS, false);
-    let mut d1 = FormData::new(c.d1.as_str());
+    let corrected = if clarified.taken_in {
+        FormData::new(code.as_str())
+    } else {
+        annex_d1(ctx, req, after, &clarified.span, code, doc.date)?
+    };
+    let filed_d1 = filed.annexes_of(clarified.month, D1_FORMS, false);
+    let mut d1 = FormData::new(code.as_str());
     let mut any = false;
+
+    let mut tables = Vec::new();
     for (spec, totals) in D1_TABLES {
         let before = merged_rows(filed_d1.iter().copied(), *spec)?;
         let now = merged_rows([&corrected], *spec)?;
+        tables.push((spec, totals, before, now));
+    }
+    let (first, rest) = tables.split_at_mut(T112);
+    drop_moved(&mut first[0].2, &mut rest[0].3);
+    for (spec, totals, before, now) in tables {
         let rows = storno(&before, &now);
         if rows.is_empty() {
             continue;
@@ -668,10 +965,13 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
             }
         }
     }
+
     for tag in D1_ROWLESS_TOTALS {
         let mut filed_total = Amount::ZERO;
         for f in &filed_d1 {
-            if let Some(d) = regforms::filed::number(f, tag).map_err(Error::internal)? {
+            if let Some(d) =
+                module_sdk_ledger::xml::filed::number(f, tag).map_err(Error::internal)?
+            {
                 filed_total += Amount::new(d.decimal());
             }
         }
@@ -681,55 +981,19 @@ pub fn fill(ctx: &ReadCtx<'_>, req: &FillRequest) -> Result<Filled> {
             put(&mut d1, tag, change);
         }
     }
-    if any {
-        mark_annex(&mut d1, period, doc.date);
-        d.put(J0217026::HD1, true);
-        annexes.push(d1);
-    }
-    // Д2: the storno rows of the layers kept in the document
-    let layers = d2_rows_of(&doc)?;
-    let changed = |c: &Line| diff.get(c).is_some_and(|a| !a.is_zero());
-    if !layers.is_empty() || [L19, L20_1, L20_2, L21].iter().any(changed) {
-        let mut f2 = J0215226::new();
-        put_layers(&mut f2, &layers, &req.taxpayer.ipn);
-        let sum = |f: fn(&crate::vat_return::domain::layers::Layer) -> Amount| -> Option<Dec0> {
-            uah_cell(round(layers.iter().map(f).sum()))
-        };
-        f2.R01G6 = sum(|l| l.amount);
-        f2.R01G8 = sum(|l| l.debt_offset);
-        f2.R01G9 = sum(|l| l.refund);
-        f2.R01G10 = sum(|l| l.carry);
-        let mut d2 = f2.into_data(c.d2);
-        mark_annex(&mut d2, period, doc.date);
-        d.put(J0217026::HD2, true);
-        annexes.push(d2);
-    }
-    // Д3: the correct indicators when line 20.2 changes
-    if changed(&L20_2) {
-        let s = crate::vat_return::registers::settings::load(ctx, &req.org, period)?;
-        let mut d3 = annex_d3(ctx, &s, &after, period, c.d3)?;
-        mark_annex(&mut d3, period, doc.date);
-        d.put(J0217026::HD3, true);
-        annexes.push(d3);
-    }
-    let mut filled = Filled::new(d);
-    for a in annexes {
-        filled = filled.annex(a);
-    }
-    // Takes the shortfall against the payments, including those entered after the calculation was
-    // saved, as the warning at its posting does (not the figure stored at the save, so a paid
-    // calculation gets no warning).
-    let shortfall = crate::vat_return::documents::vat_correction::payment_shortfall(ctx, &doc)?;
-    if shortfall.is_positive() {
-        filled = filled.notice(engine::notice::Notice::new(
-            crate::rules::VatNotice::CorrectionPaymentShortfall,
-            format!(
-                "Перед поданням уточнюючого розрахунку сплатіть суму недоплати і штраф (п. 50.1 ПКУ): не сплачено {}",
-                crate::model::rates::money(shortfall)
-            ),
-        ));
-    }
-    Ok(filled)
+    Ok(any.then_some(d1))
+}
+
+/// Д2 with the storno rows of the layers kept in the document.
+fn d2_of_layers(layers: &[Layer], req: &FillRequest, code: J0215226Code) -> FormData {
+    let mut form = J0215226::new();
+    put_layers(&mut form, layers, &req.taxpayer.ipn);
+    let sum = |f: fn(&Layer) -> Amount| uah_cell(round(layers.iter().map(f).sum()));
+    form.R01G6 = sum(|l| l.amount);
+    form.R01G8 = sum(|l| l.debt_offset);
+    form.R01G9 = sum(|l| l.refund);
+    form.R01G10 = sum(|l| l.carry);
+    form.into_data(code)
 }
 
 #[cfg(test)]
@@ -742,6 +1006,33 @@ mod tests {
         assert_eq!(package_of(FORM_F).problems(), Vec::<String>::new());
     }
 
+    /// A tax invoice of a nonresident's services filed by an earlier release in the first part of
+    /// table 1.1 gives no row when it did not change, and a storno with the correct row when it did.
+    #[test]
+    fn an_unchanged_invoice_of_the_other_part_gives_no_storno() {
+        let row = |number: &str, values: &[i64]| TableRow {
+            key: vec![
+                "123456789012".into(),
+                "20032026".into(),
+                number.into(),
+                String::new(),
+            ],
+            values: values.iter().map(|v| (*v).into()).collect(),
+        };
+        let filed = [
+            row("1", &[10_000, 2_000, 0, 0]),
+            row("2", &[12_000, 2_400, 0, 0]),
+            row("3", &[500, 100, 0, 0]),
+        ];
+        let (mut domestic, mut foreign) = (
+            filed.to_vec(),
+            vec![row("2", &[12_000, 2_400, 0]), row("3", &[600, 120, 0])],
+        );
+        drop_moved(&mut domestic, &mut foreign);
+        assert_eq!(domestic, [filed[0].clone(), filed[2].clone()]);
+        assert_eq!(foreign, [row("3", &[600, 120, 0])]);
+    }
+
     /// Every total row of Д1 has one tag per value column, and table 2.2 splits its totals by графа
     /// 3.4 (line 15), the column that `T22_OTHER_DOCUMENT` names.
     #[test]
@@ -751,6 +1042,8 @@ mod tests {
                 assert_eq!(t.tags.len(), spec.values.len(), "{:?}", t.tags);
             }
         }
+        assert_eq!(D1_TABLES[0].0.key[0], "T111RXXXXG2");
+        assert_eq!(D1_TABLES[T112].0.key[0], "T112RXXXXG2");
         let (t21, _) = &D1_TABLES[1];
         assert_eq!(t21.key[T21_ASSETS], "T21RXXXXG5");
         let (t22, _) = &D1_TABLES[2];

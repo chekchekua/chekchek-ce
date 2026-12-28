@@ -583,22 +583,6 @@ pub fn verify(
     })
 }
 
-/// The row of the session of a claim with its user: `(token_hash, user, created, last seen,
-/// ended, reason, ended by name, user name, password hash, disabled)`; the user columns are
-/// `None` when the user row is gone.
-type Row = (
-    String,
-    Id,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<bool>,
-);
-
 /// Step 1, on `conn` (the connection to the call's database, in the same acquisition as the call),
 /// **without writing**: nothing about the session, the user or the token is written (neither
 /// `last_seen_at` nor an end). `peer` and `agent` say who sends the call, `idle` is the session
@@ -620,65 +604,17 @@ pub fn resolve(
     idle: Duration,
     now: u64,
 ) -> Result<SessionInfo, Error> {
-    let row: Option<Row> = conn
-        .query_row(
-            "SELECT s.token_hash, s.user_id, s.created_at, s.last_seen_at, s.ended_at, s.end_reason,
-                    (SELECT name FROM pri_core_users WHERE id = s.ended_by),
-                    u.name, u.password_hash, u.disabled
-             FROM sys_core_auth_sessions s LEFT JOIN pri_core_users u ON u.id = s.user_id
-             WHERE s.id = ?1",
-            [&v.session],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((token_hash, user_id, since, seen, ended_at, reason, by, name, hash, disabled)) = row
-    else {
+    let Some(row) = read_session(conn, &v.session)? else {
         return Err(invalid());
     };
-    let fields = Fields {
-        base: v.base.clone(),
-        generation: v.generation.clone(),
-        user: v.user,
-        session: v.session.clone(),
-        access: v.access,
-        label: v.label.clone(),
-        rights: v.rights.clone(),
-        password: v.password.clone(),
-    };
-    // Without a code (no binding secret, an invalid hash) nothing is bound: rejected.
-    let bound = match code(binding, &token_hash, &fields, &v.binding, v.expires) {
-        Some(expected) => bool::from(expected.as_bytes().ct_eq(v.code.as_bytes())),
-        None => false,
-    };
-    if !bound || user_id != v.user {
-        // No innocent cause: a restore keeps `token_hash`, another secret was refused by `q`.
-        tracing::error!(
-            base = %v.base,
-            kid = %v.kid,
-            "печатка делегованого токена дійсна, а прив'язка до сеансу — ні: можливий витік ключа підпису"
-        );
-        return Err(invalid());
-    }
-    if ended_at.is_some() {
+    check_binding(v, binding, &row)?;
+    if row.ended {
         // saturate: an ended row without a reason counts as a logout, as in the check of a user's
         // session
-        let reason = reason.as_deref().unwrap_or("LOGOUT");
-        return Err(crate::auth::ended(reason, by));
+        let reason = row.reason.as_deref().unwrap_or("LOGOUT");
+        return Err(crate::auth::ended(reason, row.ended_by));
     }
-    let (Some(name), Some(disabled)) = (name, disabled) else {
+    let (Some(name), Some(disabled)) = (row.user_name, row.disabled) else {
         return Err(invalid());
     };
     if disabled {
@@ -692,14 +628,8 @@ pub fn resolve(
     let out_of_range = || Error::internal(format!("момент виклику {now} поза межами дат"));
     let secs = i64::try_from(now).map_err(|_| out_of_range())?;
     let at = chrono::DateTime::from_timestamp(secs, 0).ok_or_else(out_of_range)?;
-    if crate::auth::age_at(&seen, at).is_some_and(|d| d > idle) {
+    if crate::auth::age_at(&row.last_seen_at, at).is_some_and(|d| d > idle) {
         return Err(crate::auth::ended("IDLE", None));
-    }
-    if engine::platform::base_meta::generation(conn)? != v.generation {
-        return Err(stopped(
-            "BASE_CHANGED",
-            "Базу відновлено чи скинуто після видачі делегованого токена: візьміть новий",
-        ));
     }
     let person = Actor {
         user_id: v.user,
@@ -708,18 +638,7 @@ pub fn resolve(
         client: peer.to_string(),
         agent: None,
     };
-    if app.access_view(conn, &person)?.hash() != v.rights {
-        return Err(stopped(
-            "ACCESS_CHANGED",
-            "Права людини змінилися після видачі делегованого токена: візьміть новий",
-        ));
-    }
-    if password_fingerprint(hash.as_deref()) != v.password {
-        return Err(stopped(
-            "PASSWORD_CHANGED",
-            "Пароль людини змінено після видачі делегованого токена: візьміть новий",
-        ));
-    }
+    check_nothing_changed(app, conn, v, &person, row.password_hash.as_deref())?;
     if now >= v.expires {
         return Err(expired());
     }
@@ -729,9 +648,9 @@ pub fn resolve(
         token_hash: String::new(),
         user_id: v.user,
         user_name: name,
-        has_password: hash.is_some(),
-        since,
-        last_seen_at: seen,
+        has_password: row.password_hash.is_some(),
+        since: row.created_at,
+        last_seen_at: row.last_seen_at,
         peer: peer.to_string(),
         agent: if agent.is_empty() {
             "агент".into()
@@ -748,6 +667,109 @@ pub fn resolve(
         }),
         delegation: Some(v.clone()),
     })
+}
+
+/// The session of a delegated token with its user, as the database has them now.
+struct SessionRow {
+    token_hash: String,
+    user_id: Id,
+    created_at: String,
+    last_seen_at: String,
+    ended: bool,
+    reason: Option<String>,
+    /// The name of who ended it.
+    ended_by: Option<String>,
+    /// `None`, like `disabled`, if there is no such user.
+    user_name: Option<String>,
+    password_hash: Option<String>,
+    disabled: Option<bool>,
+}
+
+fn read_session(conn: &Connection, session: &str) -> Result<Option<SessionRow>, Error> {
+    let row = conn
+        .query_row(
+            "SELECT s.token_hash, s.user_id, s.created_at, s.last_seen_at, s.ended_at, s.end_reason,
+                    (SELECT name FROM pri_core_users WHERE id = s.ended_by),
+                    u.name, u.password_hash, u.disabled
+             FROM sys_core_auth_sessions s LEFT JOIN pri_core_users u ON u.id = s.user_id
+             WHERE s.id = ?1",
+            [session],
+            |r| {
+                Ok(SessionRow {
+                    token_hash: r.get(0)?,
+                    user_id: r.get(1)?,
+                    created_at: r.get(2)?,
+                    last_seen_at: r.get(3)?,
+                    ended: r.get::<_, Option<String>>(4)?.is_some(),
+                    reason: r.get(5)?,
+                    ended_by: r.get(6)?,
+                    user_name: r.get(7)?,
+                    password_hash: r.get(8)?,
+                    disabled: r.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Checks the code that binds the token `v` to its session.
+fn check_binding(v: &Verified, binding: &BindingSecret, row: &SessionRow) -> Result<(), Error> {
+    let fields = Fields {
+        base: v.base.clone(),
+        generation: v.generation.clone(),
+        user: v.user,
+        session: v.session.clone(),
+        access: v.access,
+        label: v.label.clone(),
+        rights: v.rights.clone(),
+        password: v.password.clone(),
+    };
+    // Without a code (no binding secret, an invalid hash) nothing is bound: rejected.
+    let bound = match code(binding, &row.token_hash, &fields, &v.binding, v.expires) {
+        Some(expected) => bool::from(expected.as_bytes().ct_eq(v.code.as_bytes())),
+        None => false,
+    };
+    if !bound || row.user_id != v.user {
+        // No innocent cause: a restore keeps `token_hash`, another secret was refused by `q`.
+        tracing::error!(
+            base = %v.base,
+            kid = %v.kid,
+            "печатка делегованого токена дійсна, а прив'язка до сеансу — ні: можливий витік ключа підпису"
+        );
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Checks that the database, the rights and the password of `person` are those the token `v` was
+/// issued with.
+fn check_nothing_changed(
+    app: &App,
+    conn: &Connection,
+    v: &Verified,
+    person: &Actor,
+    password_hash: Option<&str>,
+) -> Result<(), Error> {
+    if engine::platform::base_meta::generation(conn)? != v.generation {
+        return Err(stopped(
+            "BASE_CHANGED",
+            "Базу відновлено чи скинуто після видачі делегованого токена: візьміть новий",
+        ));
+    }
+    if app.access_view(conn, person)?.hash() != v.rights {
+        return Err(stopped(
+            "ACCESS_CHANGED",
+            "Права людини змінилися після видачі делегованого токена: візьміть новий",
+        ));
+    }
+    if password_fingerprint(password_hash) != v.password {
+        return Err(stopped(
+            "PASSWORD_CHANGED",
+            "Пароль людини змінено після видачі делегованого токена: візьміть новий",
+        ));
+    }
+    Ok(())
 }
 
 /// The fields of a new token for the user of session `who` on `conn` (the database of the session):

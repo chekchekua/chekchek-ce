@@ -16,11 +16,11 @@
 //! parameters, the basis and the cases that prove them.
 
 use crate::payroll::model::norms as payroll_norms;
-use engine::Basis;
-use engine::explain::{CalcRule, CalcRules, Tone};
-use engine::norms::keys;
-use engine::prelude::*;
-use kernel::trace::Unit;
+use module_sdk_ledger::Basis;
+use module_sdk_ledger::explain::{CalcRule, CalcRules, Tone};
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::calc::ACCRUAL_DOC;
 use crate::payroll::calc::esv::EsvLine;
@@ -139,14 +139,42 @@ fn with_psp_refusals(rule: CalcRule) -> CalcRule {
         "пільгу не застосовано: дохід — не заробітна плата",
         pku("абз. 2 пп. 169.2.3"),
     )
+    .reason_norm(
+        r::PSP_RESIDENCE_LOST,
+        Tone::Info,
+        "пільгу не застосовано: працівник втратив статус резидента в попередньому місяці",
+        pku("пп. 169.3.4"),
+    )
+}
+
+/// The rate of a treaty for the wages of a nonresident
+/// ([`crate::payroll::model::rates::StaffRates`]).
+fn with_treaty(rule: CalcRule) -> CalcRule {
+    treaty_reason(rule.operand("hundred", "Сто відсотків (100)", Unit::Coef))
+}
+
+/// [`with_treaty`] for a rule that has its own operand `hundred`.
+pub(super) fn treaty_reason(rule: CalcRule) -> CalcRule {
+    rule.operand(
+        "treatyRate",
+        "Ставка договору для зарплати (картка фізичної особи)",
+        Unit::Percent,
+    )
+    .reason_norm(
+        r::WAGE_TREATY_RATE,
+        Tone::Info,
+        "працівник — нерезидент з довідкою про резидентство: діє менша зі ставок міжнародного договору й кодексу",
+        pku("п. 103.2"),
+    )
 }
 
 /// The operands and the reasons of the bases ([`crate::payroll::calc::taxes::base_t`]).
 fn with_base_terms(rule: CalcRule) -> CalcRule {
-    rule.operand("accrued", "Нарахована сума рядка", Unit::Money)
+    with_treaty(rule)
+        .operand("accrued", "Нарахована сума рядка", Unit::Money)
         .operand(
             "exempt",
-            "Неоподатковувана частина в межах річного ліміту",
+            "Неоподатковувана частина в межах ліміту",
             Unit::Money,
         )
         .operand("one", "Одиниця", Unit::Coef)
@@ -164,42 +192,55 @@ fn with_base_terms(rule: CalcRule) -> CalcRule {
         .reason(
             r::ANNUAL_EXEMPT,
             Tone::Limit,
-            "частина {exempt} у межах річного ліміту нецільової допомоги не оподатковується",
+            "частина {exempt} у межах неоподатковуваного ліміту не оподатковується",
         )
+}
+
+/// The operands of an ESV line ([`crate::payroll::calc::esv`]).
+fn with_esv_operands(rule: CalcRule) -> CalcRule {
+    rule.operand(
+        "base",
+        "Нараховано цим документом за місяць дії",
+        Unit::Money,
+    )
+    .operand(
+        "interimBase",
+        "Нараховано окремими документами місяця (оплата відпустки, перша половина місяця)",
+        Unit::Money,
+    )
+    .operand(
+        "prevBase",
+        "Нараховано раніше іншими документами за місяць дії",
+        Unit::Money,
+    )
+    .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
+    .operand(
+        "maxBaseMult",
+        "Максимальна база, мінімальних зарплат",
+        Unit::Coef,
+    )
+    .operand(
+        "otherRecordsBase",
+        "База ЄСВ інших записів особи за місяць дії",
+        Unit::Money,
+    )
+    .operand(
+        "otherRecordsAccrued",
+        "Нараховано за іншими записами особи за місяць дії",
+        Unit::Money,
+    )
+    .operand("rate", "Ставка ЄСВ", Unit::Rate)
+    .operand(
+        "prevEsv",
+        "ЄСВ, нарахований раніше за місяць дії",
+        Unit::Money,
+    )
+    .operand("zero", "Нуль", Unit::Money)
 }
 
 /// The operands and the reasons of an ESV line ([`crate::payroll::calc::esv`]).
 fn with_esv_terms(rule: CalcRule) -> CalcRule {
-    rule.operand("base", "Нараховано цим документом за місяць дії", Unit::Money)
-        .operand(
-            "interimBase",
-            "Нараховано окремими документами місяця (оплата відпустки, перша половина місяця)",
-            Unit::Money,
-        )
-        .operand(
-            "prevBase",
-            "Нараховано раніше іншими документами за місяць дії",
-            Unit::Money,
-        )
-        .operand("minWage", "Мінімальна заробітна плата", Unit::Money)
-        .operand("maxBaseMult", "Максимальна база, мінімальних зарплат", Unit::Coef)
-        .operand(
-            "otherRecordsBase",
-            "База ЄСВ інших записів особи за місяць дії",
-            Unit::Money,
-        )
-        .operand(
-            "otherRecordsAccrued",
-            "Нараховано за іншими записами особи за місяць дії",
-            Unit::Money,
-        )
-        .operand("rate", "Ставка ЄСВ", Unit::Rate)
-        .operand(
-            "prevEsv",
-            "ЄСВ, нарахований раніше за місяць дії",
-            Unit::Money,
-        )
-        .operand("zero", "Нуль", Unit::Money)
+    with_esv_operands(rule)
         .reason_norm(
             r::ESV_MIN_BASE_APPLIED,
             Tone::Limit,
@@ -257,6 +298,24 @@ fn with_esv_terms(rule: CalcRule) -> CalcRule {
             "ставка для працюючої особи з інвалідністю",
             esv_law("ст. 8 ч. 13"),
         )
+        .reason_norm(
+            r::ESV_SOCIETY_RATE,
+            Tone::Info,
+            "ставка для підприємства всеукраїнської громадської організації осіб з інвалідністю (УТОГ, УТОС)",
+            esv_law("ст. 8 ч. 14 абз. 1"),
+        )
+        .reason_norm(
+            r::ESV_NGO_RATE,
+            Tone::Info,
+            "ставка для працівника з інвалідністю на підприємстві громадської організації осіб з інвалідністю",
+            esv_law("ст. 8 ч. 14 абз. 2"),
+        )
+        .reason_norm(
+            r::ESV_MIN_SOCIETY,
+            Tone::Info,
+            "мінімальна база не застосовується: підприємство платить внесок за ставкою 5,3 % (нараховано {accrued}, мінімальна зарплата {minWage})",
+            Basis::verified("Інструкція № 449", "розд. III п. 2 пп. 6", 2026, 1, 30),
+        )
         .reason(
             r::ESV_IN_PERSON_MINIMUM,
             Tone::Info,
@@ -266,22 +325,41 @@ fn with_esv_terms(rule: CalcRule) -> CalcRule {
 
 /// The calculation rules of the payroll taxes.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    let accrual = |rule: CalcRule, fields: &[&str]| {
-        fields.iter().fold(rule, |rule, f| {
-            rule.subject(ACCRUAL_DOC, &format!("field:taxes/*/{f}"))
-        })
-    };
-    let interim = |rule: CalcRule, fields: &[&str]| {
-        let mut rule = rule;
-        for doc in [ADVANCE, VACATION, DISMISSAL, VACATION_COMPENSATION] {
-            for f in fields {
-                rule = rule.subject(doc, &format!("field:taxes/*/{f}"));
-            }
-        }
-        rule
-    };
+    for rule in [
+        income_bases(),
+        psp(),
+        pdfo(),
+        pdfo_diia_city(),
+        military_levy(),
+        esv(),
+        esv_diia_city(),
+        net_pay(),
+        interim_withholding(),
+        gph_fee(),
+        per_diem_excess(),
+    ] {
+        m.contribute::<CalcRules>(rule);
+    }
+}
 
-    // The bases of PDFO and the military levy.
+fn accrual(rule: CalcRule, fields: &[&str]) -> CalcRule {
+    fields.iter().fold(rule, |rule, f| {
+        rule.subject(ACCRUAL_DOC, &format!("field:taxes/*/{f}"))
+    })
+}
+
+fn interim(rule: CalcRule, fields: &[&str]) -> CalcRule {
+    let mut rule = rule;
+    for doc in [ADVANCE, VACATION, DISMISSAL, VACATION_COMPENSATION] {
+        for f in fields {
+            rule = rule.subject(doc, &format!("field:taxes/*/{f}"));
+        }
+    }
+    rule
+}
+
+/// The bases of PDFO and the military levy.
+fn income_bases() -> CalcRule {
     let bases = with_base_terms(CalcRule::new(
         INCOME_BASES,
         "Бази ПДФО і військового збору за видами нарахувань",
@@ -297,18 +375,24 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         Tone::Info,
         "база військового збору — без натурального коефіцієнта",
     )
+    .reason(
+        r::VACATION_STORNO_TO_ZERO,
+        Tone::Info,
+        "сторно відпускних за дні, надані авансом, більше за дохід місяця: база — нуль, податки з решти сторно не повертаються",
+    )
     .reads_norm(keys::PDFO_RATE.code())
     .reads_norm(payroll_norms::PSP_INCOME_LIMIT.code())
     .help(HELP, "doc-payroll.accrual")
     .since(SINCE);
-    let bases = interim(
+    interim(
         accrual(bases, &["pdfoBase"]),
         &["pdfoBase", "militaryLevyBase"],
-    );
-    m.contribute::<CalcRules>(bases);
+    )
+}
 
-    // the social tax benefit
-    m.contribute::<CalcRules>(accrual(
+/// The social tax benefit.
+fn psp() -> CalcRule {
+    accrual(
         with_psp_refusals(CalcRule::new(PSP, "Податкова соціальна пільга"))
             .norm(pku("п. 169.1"))
             .norm(pku("пп. 169.1.1–169.1.4"))
@@ -333,11 +417,21 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             )
             .operand("limit", "Граничний дохід для пільги", Unit::Money)
             .operand("children", "Кількість дітей", Unit::Count)
+            .operand(
+                "disabledChildren",
+                "З них дітей з інвалідністю",
+                Unit::Count,
+            )
             .operand("sizeCoef", "Коефіцієнт розміру пільги", Unit::Coef)
             .operand("pdfoBase", "Дохід для ПДФО за місяць", Unit::Money)
             .operand(
                 "pspOtherRecords",
                 "Пільга, застосована за іншими записами працівника в цьому документі",
+                Unit::Money,
+            )
+            .operand(
+                "pspOtherDocs",
+                "Пільга, застосована окремими документами місяця",
                 Unit::Money,
             )
             .operand("zero", "Нуль", Unit::Money)
@@ -372,15 +466,19 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["psp"],
-    ));
+    )
+    .norm(pku("пп. 169.3.4, 169.4.2 «в»"))
+    // The last payment to a dismissed employee.
+    .subject(DISMISSAL, "field:taxes/*/psp")
+}
 
-    // PDFO (the reasons of the benefit not applied come with its PDFO)
-    let refusals = with_psp_refusals;
-    m.contribute::<CalcRules>(accrual(
-        refusals(CalcRule::new(
+/// PDFO (the reasons of the benefit not applied come with its PDFO).
+fn pdfo() -> CalcRule {
+    accrual(
+        with_treaty(with_psp_refusals(CalcRule::new(
             PDFO,
             "Податок на доходи фізичних осіб із зарплати",
-        ))
+        )))
         .norm(pku("п. 167.1"))
         .norm(pku("п. 164.6"))
         .norm(pku("пп. 168.1.1"))
@@ -401,12 +499,15 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["pdfo"],
-    ));
-    m.contribute::<CalcRules>(accrual(
-        refusals(CalcRule::new(
+    )
+}
+
+fn pdfo_diia_city() -> CalcRule {
+    accrual(
+        with_treaty(with_psp_refusals(CalcRule::new(
             PDFO_DIIA_CITY,
             "ПДФО 5 % спеціаліста резидента Дія Сіті, розподіл пільги",
-        ))
+        )))
         .norm(pku("п. 167.2"))
         .norm(pku("пп. 170.14¹.2"))
         .norm(pku("пп. 170.14¹.3"))
@@ -435,10 +536,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.accrual")
         .since(SINCE),
         &["pdfo"],
-    ));
+    )
+}
 
-    // the military levy
-    m.contribute::<CalcRules>(accrual(
+/// The military levy.
+fn military_levy() -> CalcRule {
+    accrual(
         CalcRule::new(MILITARY_LEVY, "Військовий збір із зарплати")
             .norm(levy("пп. 1.2"))
             .norm(levy("пп. 1 пп. 1.3"))
@@ -462,44 +565,55 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["militaryLevy"],
-    ));
+    )
+}
 
-    // ESV of a month of action
-    m.contribute::<CalcRules>(
-        with_esv_terms(CalcRule::new(ESV, "Єдиний соціальний внесок за місяць дії"))
-            .norm(esv_law("ст. 8 ч. 5 абз. 1–4"))
-            .norm(esv_law("ст. 8 ч. 13"))
-            .norm(esv_law("ст. 7 ч. 1 п. 1, ч. 3, ч. 5"))
-            // The maximum base: the version of `esv_max_base_mult` that the calculation read names
-            // its basis (the operand `maxBaseMult`: 15 МЗП under п. 4 ч. 1 ст. 1; in 2025 and 2026,
-            // 20 МЗП under the laws on the State Budget), so the dates of the redactions are data.
-            .norm(Basis::verified(
-                "Інструкція № 449",
-                "розд. III п. 2 пп. 6",
-                2026,
-                1,
-                30,
-            ))
-            .reads_norm(keys::MIN_WAGE.code())
-            .reads_norm(keys::ESV_MAX_BASE_MULT.code())
-            // Monetary allowance of servicemen, police officers and persons of the rank-and-file
-            // and commanding staff has its own maximum base.
-            .reads_norm(payroll_norms::ESV_MAX_BASE_MULT_MILITARY.code())
-            .reads_norm(keys::ESV_RATE.code())
-            .reads_norm(payroll_norms::ESV_RATE_DISABLED.code())
-            .invariant("payroll.esv_rate")
-            .invariant("payroll.esv_base_max")
-            .invariant("payroll.esv_minimum")
-            .subject(ACCRUAL_DOC, "field:esv/*/esv")
-            .help(HELP, "doc-payroll.accrual")
-            .since(SINCE),
-    );
+/// ESV of a month of action.
+fn esv() -> CalcRule {
+    with_esv_terms(CalcRule::new(ESV, "Єдиний соціальний внесок за місяць дії"))
+        .norm(esv_law("ст. 8 ч. 5 абз. 1–4"))
+        .norm(esv_law("ст. 8 ч. 13"))
+        .norm(esv_law("ст. 8 ч. 14"))
+        .norm(esv_law("ст. 7 ч. 1 п. 1, ч. 3, ч. 5"))
+        // The maximum base: the version of `esv_max_base_mult` that the calculation read names
+        // its basis (the operand `maxBaseMult`: 15 МЗП under п. 4 ч. 1 ст. 1; in 2025 and 2026,
+        // 20 МЗП under the laws on the State Budget), so the dates of the redactions are data.
+        .norm(Basis::verified(
+            "Інструкція № 449",
+            "розд. III п. 2 пп. 6",
+            2026,
+            1,
+            30,
+        ))
+        .reads_norm(keys::MIN_WAGE.code())
+        .reads_norm(keys::ESV_MAX_BASE_MULT.code())
+        // Monetary allowance of servicemen, police officers and persons of the rank-and-file
+        // and commanding staff has its own maximum base.
+        .reads_norm(payroll_norms::ESV_MAX_BASE_MULT_MILITARY.code())
+        .reads_norm(keys::ESV_RATE.code())
+        .reads_norm(payroll_norms::ESV_RATE_DISABLED.code())
+        .reads_norm(payroll_norms::ESV_RATE_DISABLED_SOCIETY.code())
+        .reads_norm(payroll_norms::ESV_RATE_DISABLED_NGO.code())
+        .invariant("payroll.esv_rate")
+        .invariant("payroll.esv_base_max")
+        .invariant("payroll.esv_minimum")
+        .subject(ACCRUAL_DOC, "field:esv/*/esv")
+        .help(HELP, "doc-payroll.accrual")
+        .since(SINCE)
+}
 
-    // The minimum contribution of a Дія Сіті specialist.
-    let diia_esv = |doc: &str, rule: CalcRule| rule.subject(doc, "field:esv/*/esv");
-    // The act of one month of action: its header «ЄСВ» is the minimum of that month.
-    let gig_header = |rule: CalcRule| rule.subject(GPH_ACT, "field:esv");
-    m.contribute::<CalcRules>(gig_header(diia_esv(
+/// The minimum contribution of a Дія Сіті specialist.
+fn diia_esv(doc: &str, rule: CalcRule) -> CalcRule {
+    rule.subject(doc, "field:esv/*/esv")
+}
+
+/// The act of one month of action: its header «ЄСВ» is the minimum of that month.
+fn gig_header(rule: CalcRule) -> CalcRule {
+    rule.subject(GPH_ACT, "field:esv")
+}
+
+fn esv_diia_city() -> CalcRule {
+    gig_header(diia_esv(
         GPH_ACT,
         diia_esv(
             ACCRUAL_DOC,
@@ -556,10 +670,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
                 .help(HELP, "doc-payroll.accrual")
                 .since(SINCE),
         ),
-    )));
+    ))
+}
 
-    // The net of the month.
-    m.contribute::<CalcRules>(accrual(
+/// The net of the month.
+fn net_pay() -> CalcRule {
+    accrual(
         CalcRule::new(NET_PAY, "До виплати")
             .norm(pku("пп. 168.1.1"))
             .norm(levy("пп. 1.4"))
@@ -590,22 +706,37 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .help(HELP, "doc-payroll.accrual")
             .since(SINCE),
         &["toPay"],
-    ));
+    )
+}
 
-    // PDFO and the military levy of the separate accrual documents
-    m.contribute::<CalcRules>(interim(
-        CalcRule::new(
+/// PDFO and the military levy of the separate accrual documents.
+fn interim_withholding() -> CalcRule {
+    interim(
+        with_treaty(CalcRule::new(
             INTERIM_WITHHOLDING,
             "ПДФО і військовий збір з відпускних, компенсації й зарплати за першу половину місяця",
-        )
+        ))
         .norm(pku("пп. 168.1.1, 168.1.2, 168.1.4, 168.1.5"))
         .norm(levy("пп. 1.4"))
         .norm_of(pku("пп. 169.2.1"), r::INTERIM_NO_PSP)
         .norm_of(pku("абз. 1, 3 пп. 169.4.1"), r::INTERIM_NO_PSP)
+        .norm(pku("пп. 169.4.2 «в»"))
         .norm(kzpp("ст. 115 ч. 1, 3"))
         .norm(esv_law("ст. 9 ч. 8 абз. 2"))
         .operand("income", "Дохід для ПДФО", Unit::Money)
+        .operand("otherIncome", "Дохід для ПДФО з окремих документів місяця", Unit::Money)
+        .operand("otherPdfo", "ПДФО, утриманий окремими документами місяця", Unit::Money)
         .operand("base", "База військового збору", Unit::Money)
+        .operand(
+            "otherBase",
+            "База військового збору з окремих документів місяця",
+            Unit::Money,
+        )
+        .operand(
+            "otherMilitaryLevy",
+            "Військовий збір, утриманий окремими документами місяця",
+            Unit::Money,
+        )
         .operand("preferential", "Дохід за ставкою 5 % (Дія Сіті)", Unit::Money)
         .operand("rate", "Ставка", Unit::Rate)
         .operand("diiaRate", "Ставка ПДФО резидента Дія Сіті", Unit::Rate)
@@ -621,83 +752,90 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .help(HELP, "doc-payroll.salary_advance")
         .since(SINCE),
         &["pdfo", "militaryLevy"],
-    ));
+    )
+}
 
-    // The fee of a civil-law or gig contract: the parts by months and ESV.
-    m.contribute::<CalcRules>(
-        with_esv_terms(CalcRule::new(
-            GPH_FEE,
-            "Винагорода за ЦПХ і гіг-контрактом: розподіл за місяцями, ЄСВ",
-        ))
-        .norm(esv_law("ст. 7 ч. 1 п. 1, ч. 2 абз. 1, ч. 3"))
-        .norm(esv_law("ст. 8 ч. 5 абз. 3"))
-        .norm(esv_law("ст. 1 ч. 1 п. 12"))
-        .operand("fee", "Сума винагороди за актом", Unit::Money)
-        .operand("esvMonth", "ЄСВ за місяць дії", Unit::Money)
-        .operand("months", "Кількість місяців періоду робіт", Unit::Count)
-        .operand("monthShare", "Частка місяця", Unit::Count)
-        .operand("breakAmount", "Оплата перерви за рядком акта", Unit::Money)
-        .reads_norm(keys::MIN_WAGE.code())
-        .reads_norm(keys::ESV_MAX_BASE_MULT.code())
-        .reads_norm(keys::ESV_RATE.code())
-        .reads_norm(payroll_norms::ESV_RATE_DISABLED.code())
-        .subject(GPH_ACT, "field:accruals/*/amount")
-        .subject(GPH_ACT, "field:esv/*/esv")
-        // The header «ЄСВ»: the sum of the months.
-        .subject(GPH_ACT, "field:esv")
-        // The header «Оплата перерви»: the sum of the rows of the breaks.
-        .subject(GPH_ACT, "field:breakPay")
-        .help(HELP, "doc-payroll.gph_act")
-        .since(SINCE),
-    );
+/// The fee of a civil-law or gig contract: the parts by months and ESV.
+fn gph_fee() -> CalcRule {
+    with_esv_terms(CalcRule::new(
+        GPH_FEE,
+        "Винагорода за ЦПХ і гіг-контрактом: розподіл за місяцями, ЄСВ",
+    ))
+    .norm(esv_law("ст. 7 ч. 1 п. 1, ч. 2 абз. 1, ч. 3"))
+    .norm(esv_law("ст. 8 ч. 5 абз. 3"))
+    .norm(esv_law("ст. 1 ч. 1 п. 12"))
+    .operand("fee", "Сума винагороди за актом", Unit::Money)
+    .operand(
+        "royalty",
+        "З винагороди — за право використання (роялті)",
+        Unit::Money,
+    )
+    .operand("esvMonth", "ЄСВ за місяць дії", Unit::Money)
+    .operand("months", "Кількість місяців періоду робіт", Unit::Count)
+    .operand("monthShare", "Частка місяця", Unit::Count)
+    .operand("breakAmount", "Оплата перерви за рядком акта", Unit::Money)
+    .reads_norm(keys::MIN_WAGE.code())
+    .reads_norm(keys::ESV_MAX_BASE_MULT.code())
+    .reads_norm(keys::ESV_RATE.code())
+    .reads_norm(payroll_norms::ESV_RATE_DISABLED.code())
+    .reads_norm(payroll_norms::ESV_RATE_DISABLED_SOCIETY.code())
+    .subject(GPH_ACT, "field:accruals/*/amount")
+    .subject(GPH_ACT, "field:esv/*/esv")
+    // The header «ЄСВ»: the sum of the months.
+    .subject(GPH_ACT, "field:esv")
+    // The header «Оплата перерви»: the sum of the rows of the breaks.
+    .subject(GPH_ACT, "field:breakPay")
+    .help(HELP, "doc-payroll.gph_act")
+    .since(SINCE)
+}
 
-    // The per diem above the norm: the natural coefficient of the PDFO base.
-    m.contribute::<CalcRules>(
-        CalcRule::new(
-            PER_DIEM_EXCESS,
-            "Добові понад норму (надміру витрачені кошти на відрядження)",
-        )
-        .norm(pku("пп. 164.2.11"))
-        .norm(pku("пп. 170.9.1 «а»"))
-        .norm(pku("п. 164.5 останній абзац"))
-        .norm(Basis::verified("Порядок № 841", "п. 3 абз. 3", 2023, 7, 13))
-        .norm(levy("пп. 1.2"))
-        .norm(Basis::verified(
-            "Перелік № 1170",
-            "розд. I п. 6",
-            2023,
-            2,
-            24,
-        ))
-        .norm(Basis::verified(
-            "Порядок № 4",
-            "додаток 2 (ознака доходу 118)",
-            2026,
-            7,
-            17,
-        ))
-        .operand("accrued", "Сума перевищення", Unit::Money)
-        .operand("exempt", "Неоподатковувана частина", Unit::Money)
-        .operand("one", "Одиниця", Unit::Coef)
-        .operand(
-            "pdfoRate",
-            "Ставка ПДФО (натуральний коефіцієнт)",
-            Unit::Rate,
-        )
-        .reason(
-            r::NATURAL_COEFFICIENT,
-            Tone::Info,
-            "дохід збільшено на натуральний коефіцієнт К = 100 : (100 − {pdfoRate})",
-        )
-        .reason(
-            r::ANNUAL_EXEMPT,
-            Tone::Limit,
-            "частина {exempt} у межах річного ліміту не оподатковується",
-        )
-        .reads_norm(keys::PDFO_RATE.code())
-        // The row of the payroll: the excess of the advance report (the fill, origin `FILL`).
-        .subject(ACCRUAL_DOC, "field:accruals/*/amount")
-        .help(HELP, "doc-payroll.accrual")
-        .since(SINCE),
-    );
+/// The per diem above the norm: the natural coefficient of the PDFO base.
+fn per_diem_excess() -> CalcRule {
+    with_treaty(CalcRule::new(
+        PER_DIEM_EXCESS,
+        "Добові понад норму (надміру витрачені кошти на відрядження)",
+    ))
+    .norm(pku("пп. 164.2.11"))
+    .norm(pku("пп. 170.9.1 «а»"))
+    .norm(pku("п. 164.5 останній абзац"))
+    .norm(Basis::verified("Порядок № 841", "п. 3 абз. 3", 2023, 7, 13))
+    .norm(levy("пп. 1.2"))
+    .norm(Basis::verified(
+        "Перелік № 1170",
+        "розд. I п. 6",
+        2023,
+        2,
+        24,
+    ))
+    .norm(Basis::verified(
+        "Порядок № 4",
+        "додаток 2 (ознака доходу 118)",
+        2026,
+        7,
+        17,
+    ))
+    .operand("accrued", "Сума перевищення", Unit::Money)
+    .operand("exempt", "Неоподатковувана частина", Unit::Money)
+    .operand("one", "Одиниця", Unit::Coef)
+    .operand(
+        "pdfoRate",
+        "Ставка ПДФО (натуральний коефіцієнт)",
+        Unit::Rate,
+    )
+    .reason(
+        r::NATURAL_COEFFICIENT,
+        Tone::Info,
+        "дохід збільшено на натуральний коефіцієнт К = 100 : (100 − {pdfoRate})",
+    )
+    .reason(
+        r::ANNUAL_EXEMPT,
+        Tone::Limit,
+        "частина {exempt} у межах річного ліміту не оподатковується",
+    )
+    .reads_norm(keys::PDFO_RATE.code())
+    // The row of the payroll: the excess of the advance report (the fill, origin `FILL`).
+    .subject(ACCRUAL_DOC, "field:accruals/*/amount")
+    .subject(DISMISSAL, "field:accruals/*/amount")
+    .help(HELP, "doc-payroll.accrual")
+    .since(SINCE)
 }

@@ -3,10 +3,10 @@
 //! parameter metadata is generated from them (the same as the hand-written ones), as are the
 //! parameters of a drill-down to a report of the module.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, FieldSet, Ref, ReportParams};
-use kernel::Year;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, FieldSet, Ref, ReportParams};
 
 use crate::domain::decl_period::DeclPeriod;
 
@@ -30,7 +30,7 @@ impl YearParams {
 }
 
 /// How the entries of the income book are grouped: by day, by month or one per document
-/// (пп. 296.1.1 ПКУ).
+/// (пп. 296.1.1 ПКУ), or, on the screen only, by counterparty.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BookMode {
     #[value(code = "DAILY", label = "За днями")]
@@ -39,6 +39,9 @@ pub enum BookMode {
     Monthly,
     #[value(code = "DOCUMENTS", label = "Кожен документ окремо")]
     Documents,
+    /// The print of the book in this view is by day.
+    #[value(code = "COUNTERPARTIES", label = "За контрагентами й договорами")]
+    Counterparties,
 }
 
 /// The parameters of «Книга обліку доходів».
@@ -80,9 +83,8 @@ pub enum Section405 {
 pub struct IncomeExpenseParams {
     #[field(flatten)]
     pub year: YearParams,
-    #[field(
-        label = "Розділ (платник ПДВ групи 3, наказ № 405)",
-        default_value(json!(Section405::Income.code()))
-    )]
+    /// Without a default: the parameter is printed above the table, and a payer of the form № 261 has
+    /// no sections. Blank shows розділ I.
+    #[field(label = "Розділ (платник ПДВ групи 3, наказ № 405)")]
     pub section: Option<Section405>,
 }

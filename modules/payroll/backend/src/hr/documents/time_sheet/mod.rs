@@ -5,22 +5,27 @@
 //! cells of days and codes, [`crate::hr::documents::time_sheet::cells`]) writes `hr.worked_time`.
 
 pub mod cells;
+pub mod checks;
+pub mod fill;
 pub mod model;
 pub mod staff;
 pub mod print {
     pub mod timesheet;
 }
 
-use kernel::Hours;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::meta::FieldKind;
+use module_sdk_ledger::meta::total_labels;
 use std::collections::{BTreeSet, HashMap};
 
-use engine::document::Phase;
-use engine::prelude::*;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::prelude::*;
 
+use crate::domain::text::OrBlank;
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, TypedRow};
-use kernel::WorkingDays;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, DocInvariants, TypedRow};
 
 pub use model::{
     TimesheetCell, TimesheetDayInfo, TimesheetEmployeeInfo, TimesheetHeader, TimesheetMode,
@@ -31,7 +36,7 @@ use crate::domain::count::Tally;
 use crate::hr::documents::average_check::OverpaymentDecision;
 use crate::hr::documents::time_sheet::cells as v2;
 use crate::hr::model::calendar::Calendar;
-use crate::hr::model::catalogs::employee::{EMPLOYEE, Employee};
+use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::queries::employment::{Absences, Timeline};
 
 pub const TIMESHEET_DOC: &str = "hr.time_sheet";
@@ -48,13 +53,15 @@ pub struct Timesheets {
     idle: HashMap<(Id, Period), BTreeSet<chrono::NaiveDate>>,
     /// The decisions about the salary paid for the idle days («Переплата за дні простою»).
     idle_overpayments: HashMap<(Id, Period), OverpaymentDecision>,
+    /// The orders that keep the full pay for the idle days.
+    idle_orders: HashMap<(Id, Period), String>,
 }
 
 impl Timesheets {
     /// Loads the posted timesheets (optionally without one document): the whole organization,
     /// for the reports.
     pub fn load(
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         org: &Id,
         exclude: Option<AnyDocRef>,
     ) -> Result<Self> {
@@ -75,7 +82,7 @@ impl Timesheets {
     /// Like [`Timesheets::load`], for months `from..=to`. Finds the timesheets through the index of
     /// accounting months, so the read is bounded by organization × months.
     pub fn load_months(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         from: Period,
         to: Period,
@@ -86,12 +93,11 @@ impl Timesheets {
     }
 
     fn of_docs(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         docs: Vec<Document>,
         exclude: Option<AnyDocRef>,
     ) -> Result<Self> {
         let mut out = Timesheets::default();
-        let r = TimesheetRow::F;
         for d in docs
             .into_iter()
             .filter(|d| exclude.is_none_or(|x| x.id() != d.id))
@@ -100,47 +106,70 @@ impl Timesheets {
                 continue;
             };
             if v2::is_v2(&d) {
-                // v2: the salary pays the days in the «Worked» bucket (Р, РС); РВ is paid
-                // separately and is not a salary day.
-                let cells = v2::effective_cells(ctx, &d)?;
-                for row in d.rows(T_ROWS) {
-                    if let (Some(emp), Some(decision)) =
-                        (row.read(r.employee)?, row.read(r.idle_overpayment)?)
-                    {
-                        out.idle_overpayments.insert((emp.id(), p), decision);
-                    }
-                }
-                let mut by_emp: HashMap<Id, BTreeSet<chrono::NaiveDate>> = HashMap::new();
-                for c in &cells {
-                    by_emp.entry(c.employee).or_default();
-                    if c.code == IDLE_CODE {
-                        out.idle.entry((c.employee, p)).or_default().insert(c.date);
-                    }
-                    if crate::hr::model::catalogs::time_code::is_worked_day_code(&c.code) {
-                        by_emp.entry(c.employee).or_default().insert(c.date);
-                    }
-                }
-                for (emp, dates) in by_emp {
-                    out.days.insert((emp, p), dates.iter().day_count());
-                }
-                continue;
-            }
-            for row in d.rows(T_ROWS) {
-                if let Some(emp) = row.read(r.employee)? {
-                    // saturate: a blank value means it was not entered (none / 0 / empty), as the
-                    // form shows it
-                    let worked = row.read(r.worked_days)?.unwrap_or_default().get();
-                    let worked = u32::try_from(worked.max(0)).map_err(|_| {
-                        Error::business(format!(
-                            "Табель № {}: відпрацьовано {worked} днів — більше, ніж може бути",
-                            d.number
-                        ))
-                    })?;
-                    out.days.insert((emp.id(), p), worked);
-                }
+                out.add_by_days(ctx, &d, p)?;
+            } else {
+                out.add_by_totals(&d, p)?;
             }
         }
         Ok(out)
+    }
+
+    /// v2: the salary pays the days in the «Worked» bucket (Р, РС); РВ is paid separately and is
+    /// not a salary day.
+    fn add_by_days(
+        &mut self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        d: &Document,
+        p: Period,
+    ) -> Result<()> {
+        let r = TimesheetRow::F;
+        let cells = v2::effective_cells(ctx, d)?;
+        for row in d.rows(T_ROWS) {
+            if let (Some(emp), Some(decision)) =
+                (row.read(r.employee)?, row.read(r.idle_overpayment)?)
+            {
+                self.idle_overpayments.insert((emp.id(), p), decision);
+                let order = row.read(r.idle_overpayment_order)?;
+                if let Some(order) = order.filter(|o| !o.trim().is_empty()) {
+                    self.idle_orders
+                        .insert((emp.id(), p), order.trim().to_string());
+                }
+            }
+        }
+
+        let mut by_emp: HashMap<Id, BTreeSet<chrono::NaiveDate>> = HashMap::new();
+        for c in &cells {
+            let worked = by_emp.entry(c.employee).or_default();
+            if crate::hr::model::catalogs::time_code::is_worked_day_code(&c.code) {
+                worked.insert(c.date);
+            }
+            if c.code == IDLE_CODE {
+                self.idle.entry((c.employee, p)).or_default().insert(c.date);
+            }
+        }
+        for (emp, dates) in by_emp {
+            self.days.insert((emp, p), dates.iter().day_count());
+        }
+        Ok(())
+    }
+
+    /// A timesheet of totals: the number of worked days is entered in the row.
+    fn add_by_totals(&mut self, d: &Document, p: Period) -> Result<()> {
+        let r = TimesheetRow::F;
+        for row in d.rows(T_ROWS) {
+            let Some(emp) = row.read(r.employee)? else {
+                continue;
+            };
+            let worked = row.read_or_default(r.worked_days)?.get();
+            let worked = u32::try_from(worked.max(0)).map_err(|_| {
+                Error::business(format!(
+                    "Табель № {}: відпрацьовано {worked} днів — більше, ніж може бути",
+                    d.number
+                ))
+            })?;
+            self.days.insert((emp.id(), p), worked);
+        }
+        Ok(())
     }
 
     /// Dates of idle time of an employee in a month by the v2 timesheet.
@@ -148,14 +177,26 @@ impl Timesheets {
         self.idle
             .get(&(*employee, p))
             .map(|d| d.iter().copied().collect())
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
+            // saturate: an employee without idle time has no such days
             .unwrap_or_default()
     }
 
     /// The decision about the salary paid for the idle days of the month, entered in the timesheet.
     pub fn idle_overpayment(&self, employee: &Id, p: Period) -> Option<OverpaymentDecision> {
         self.idle_overpayments.get(&(*employee, p)).copied()
+    }
+
+    /// The order that keeps the full pay for the idle days of the month.
+    pub fn idle_order(&self, employee: &Id, p: Period) -> Option<&str> {
+        self.idle_orders.get(&(*employee, p)).map(String::as_str)
+    }
+
+    /// Whether the pay for the idle days of the month is left to the employee without an order.
+    pub fn idle_left_without_order(&self, employee: &Id, p: Period) -> bool {
+        let key = (*employee, p);
+        self.idle.contains_key(&key)
+            && self.idle_overpayments.get(&key) == Some(&OverpaymentDecision::LeftToEmployee)
+            && !self.idle_orders.contains_key(&key)
     }
 
     /// Worked days of an employee in a month by the timesheet, when there is one.
@@ -182,7 +223,7 @@ pub fn available_days(
         .sum()
 }
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     pub TimeSheet = TIMESHEET_DOC
 );
 
@@ -194,7 +235,7 @@ impl DocumentType for TimeSheet {
             "Табелі обліку використання робочого часу",
         )
         // The total is the worked days of all employees: a count, not an amount.
-        .total_of_kind(engine::meta::total_labels::TOTAL, engine::meta::FieldKind::Int)
+        .total_of_kind(total_labels::TOTAL, FieldKind::Int)
         .moves(&["hr.worked_time"])
         .number_prefix("ТБ-")
         .printable()
@@ -209,7 +250,7 @@ impl DocumentType for TimeSheet {
 
     fn new_draft(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -225,11 +266,15 @@ impl DocumentType for TimeSheet {
     /// accountant typed in the form or the grid is «Змінено вручну», and an employee they chose is
     /// «Додано вручну». The core detects these by comparing with what the fill produced, and the
     /// recalculation and «Заповнити» keep them.
-    fn filled_tables(&self) -> &'static [engine::document::fill::FilledTable] {
+    fn filled_tables(&self) -> &'static [module_sdk_ledger::document::fill::FilledTable] {
         &[v2::CELLS_FILLED, v2::ROWS_FILLED]
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         if v2::is_v2(doc) {
             return v2::recalc(ctx, doc);
         }
@@ -255,17 +300,12 @@ impl DocumentType for TimeSheet {
         for row in doc.rows_mut(T_ROWS) {
             row.unset(r.available_days);
             total += row.read_or_default(r.worked_days)?;
-            let Some(item) = row
-                .read(r.employee)?
-                // saturate: a deleted or missing card reads as none, and the row shows it blank
-                .and_then(|id| ctx.catalog_item_opt(&id.id()).ok().flatten())
-            else {
+            let Some(id) = row.read(r.employee)? else {
                 continue;
             };
-            if item.catalog_type != EMPLOYEE {
+            let Some(emp) = Employee::load_opt(ctx, &id.id())? else {
                 continue;
-            }
-            let emp = Employee::from_item(&item)?;
+            };
             let tl = Timeline::load(ctx, &org, &emp)?;
             let available = available_days(&cal, &tl, &absences, &emp.id, p);
             row.write(r.available_days, WorkingDays::new(i64::from(available)));
@@ -278,10 +318,10 @@ impl DocumentType for TimeSheet {
     /// norm and marks. They are the numbers of `hr.timeSheetGrid.get` for the same body.
     fn matrix_info(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         table: &str,
-    ) -> Result<Option<engine::meta::MatrixInfo>> {
+    ) -> Result<Option<module_sdk_ledger::meta::MatrixInfo>> {
         if table != v2::T_CELLS {
             return Ok(None);
         }
@@ -298,7 +338,7 @@ impl DocumentType for TimeSheet {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -324,7 +364,7 @@ impl DocumentType for TimeSheet {
             return Ok(());
         }
         if v2::is_v2(doc) {
-            out.notices(v2::warnings(ctx, doc)?);
+            out.notices(checks::warnings(ctx, doc)?);
         }
         out.notices(payroll_posted(ctx, doc)?);
         Ok(())
@@ -352,6 +392,7 @@ fn payroll_posted(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>>
         return Ok(Vec::new());
     };
     let kinds = crate::payroll::Kinds::load(ctx)?;
+
     // Collects the worked days from the salary rows of the month by employee, and the accruals.
     let mut accrued: std::collections::BTreeMap<Id, i64> = std::collections::BTreeMap::new();
     let mut numbers = Vec::new();
@@ -375,11 +416,7 @@ fn payroll_posted(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>>
             continue;
         };
         if i64::from(worked) != *days {
-            let name = ctx
-                .catalog_item_opt(emp)?
-                .map(|i| i.name)
-                // saturate: text for the user: a missing value shows as empty text
-                .unwrap_or_default();
+            let name = ctx.catalog_item_opt(emp)?.map(|i| i.name).or_blank();
             differ.push(format!(
                 "{name} — за табелем {worked}, у нарахуванні {days} роб. дн. оплати за окладом"
             ));
@@ -388,6 +425,7 @@ fn payroll_posted(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>>
     if differ.is_empty() {
         return Ok(Vec::new());
     }
+
     Ok(vec![Notice::on(
         N::TimesheetPayrollDiffers,
         FieldError::new(
@@ -408,7 +446,7 @@ fn payroll_posted(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>>
 /// outside martial law. An employee's schedule is read by its id (a bounded read, for the form).
 /// With no schedule from the order or the card, the default five-day week of the normal working
 /// time applies, which is never above the norm.
-fn hours_over_40(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn hours_over_40(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     let period = TimesheetHeader::F.period;
     let Some(p) = doc.header.read(period)? else {
@@ -440,7 +478,7 @@ fn hours_over_40(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
     }
     let mut named: BTreeSet<String> = BTreeSet::new();
     for e in employees {
-        let Ok(emp) = Employee::load(ctx, &e) else {
+        let Some(emp) = Employee::load_opt(ctx, &e)? else {
             continue;
         };
         let tl = Timeline::load(ctx, &doc.org, &emp)?;
@@ -459,7 +497,7 @@ fn hours_over_40(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
                             "Графік «{}» — {} год на тиждень, а з {} воєнного стану немає: нормальна тривалість — не більше {} год (ч. 1 ст. 50 КЗпП; до 60 — лише під час воєнного стану, ч. 1 ст. 6 Закону № 2136-IX)",
                             s.name,
                             s.weekly_hours.value().normalize(),
-                            kernel::format_date_ua(first_peace),
+                            module_sdk_ledger::kernel::format_date_ua(first_peace),
                             normal.normalize()
                         ),
                     )));
@@ -468,6 +506,7 @@ fn hours_over_40(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
             }
         }
     }
+
     Ok(out)
 }
 
@@ -475,7 +514,7 @@ fn hours_over_40(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<N
 /// same choice as `Schedules::of`, without loading the organization's catalog. `None` if no
 /// schedule is named or it is not a schedule of the organization (the default five-day week).
 fn schedule_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     tl: &Timeline,
@@ -503,7 +542,11 @@ fn schedule_on(
 }
 
 /// One posted timesheet per organization and month.
-fn check_single(ctx: &dyn engine::PostingReads, doc: &Document, p: Period) -> Result<()> {
+fn check_single(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &Document,
+    p: Period,
+) -> Result<()> {
     {
         let others = ctx.all_documents(&{
             let mut f = DocFilter {
@@ -517,8 +560,7 @@ fn check_single(ctx: &dyn engine::PostingReads, doc: &Document, p: Period) -> Re
             f
         })?;
         if let Some(other) = others.iter().find(|d| d.id != doc.id) {
-            // saturate: a document without a title shows an empty one
-            let title = ctx.document_title(&other.id)?.unwrap_or_default();
+            let title = ctx.document_title(&other.id)?.or_blank();
             return Err(Error::business(format!(
                 "За {} уже проведено «{title}». Внесіть зміни в той табель або скасуйте його проведення.",
                 p.label_ua()
@@ -528,9 +570,9 @@ fn check_single(ctx: &dyn engine::PostingReads, doc: &Document, p: Period) -> Re
     }
 }
 
-/// Invariants of the timesheet (`engine::typed::DocInvariants`): the month and the date. A
-/// day-by-day timesheet gets the checks of [`v2`]; a summary timesheet needs at least one employee
-/// of the organization, each listed once, with days worked neither negative nor more than
+/// Invariants of the timesheet (`module_sdk_ledger::typed::DocInvariants`): the month and the date.
+/// A day-by-day timesheet gets the checks of [`v2`]; a summary timesheet needs at least one
+/// employee of the organization, each listed once, with days worked neither negative nor more than
 /// available. Then there may be only one posted timesheet a month. A malformed month or summary row
 /// is an error on its field and stops the document's own checks. These errors are returned
 /// immediately, and the checks that follow run only if there are none.
@@ -539,7 +581,7 @@ impl DocInvariants for TimeSheet {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         _errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let h = TimesheetHeader::F;
@@ -562,7 +604,7 @@ impl DocInvariants for TimeSheet {
             ));
         }
         if v2::is_v2(&doc.doc) {
-            v2::validate(ctx, &doc.doc, &mut errors)?;
+            checks::validate(ctx, &doc.doc, &mut errors)?;
             Error::check(errors)?;
             return check_single(ctx, &doc.doc, p);
         }
@@ -578,8 +620,7 @@ impl DocInvariants for TimeSheet {
         let absences = Absences::load(ctx, &org, None)?;
         let mut seen = BTreeSet::new();
         for (i, row) in doc.tables.rows.iter().enumerate() {
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
+            // saturate: a row without days worked counts none
             let worked = row.worked_days.unwrap_or_default();
             if worked.get() < 0 {
                 errors.push(rows.row_error(

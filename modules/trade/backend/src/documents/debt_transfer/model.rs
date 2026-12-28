@@ -5,20 +5,20 @@
 //! and the new debtor. The organization is one of them ([`DebtTransferRole`]); the other two are
 //! the counterparty of the header and the new counterparty.
 
-use engine::kinds::{Contract, Counterparty};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTotals, FieldEnum, Ref};
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTotals, FieldEnum, Ref};
 
-use engine::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE};
+use module_sdk_ledger::settlements::{CUSTOMER_SIDE, SUPPLIER_SIDE};
 
 use crate::documents::fields;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Переведення боргу».
     pub DebtTransfer = "trade.debt_transfer"
 );
-engine::typed_document!(DebtTransfer => header = DebtTransferHeader, totals = DebtTransferTotals);
+module_sdk_ledger::typed_document!(DebtTransfer => header = DebtTransferHeader, totals = DebtTransferTotals);
 
 /// The organization in a transfer of a debt (ЦКУ ст. 520).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

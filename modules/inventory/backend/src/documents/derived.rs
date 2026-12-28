@@ -1,14 +1,18 @@
-//! Derived fields of the module's documents (`engine::meta::derived`): the income and expense items
-//! the documents take from the predefined items of the chart, and the conditional supply mark of a
-//! VAT payer. They are derived until the accountant changes them by hand. The platform derives them
-//! (`doc.new`, `doc.recalculate`, `doc.save`), so the recalculation of each document type does not
-//! have to fill them «when blank».
+//! Derived fields of the module's documents (`module_sdk_ledger::meta::derived`): the income and
+//! expense items the documents take from the predefined items of the chart, and the conditional
+//! supply mark of a VAT payer. They are derived until the accountant changes them by hand. The
+//! platform derives them (`doc.new`, `doc.recalculate`, `doc.save`), so the recalculation of each
+//! document type does not have to fill them «when blank».
 
-use engine::ModuleBuilder;
-use engine::core_catalogs::{IncomeItem, Predefined};
-use engine::meta::derived::{DeriveFn, DeriveScope};
-use engine::prelude::*;
-use engine::typed::Kind;
+use std::sync::Arc;
+
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::core_catalogs::{IncomeItem, Predefined};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::meta::derived::{DeriveFn, DeriveScope};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 
 use super::stock_writeoff::{StockWriteoffTables, WriteoffReason};
 use crate::model::items;
@@ -34,13 +38,16 @@ pub const WRITEOFF_CONDITIONAL_SUPPLY: &str = "inventory.writeoffConditionalSupp
 
 /// The rule of a field that takes a predefined item of the chart.
 fn predefined<K: Kind + 'static>(item: Predefined<K>) -> DeriveFn {
-    engine::meta::derived::or_undecided(move |ctx, _| {
+    derived::or_undecided(move |ctx, _| {
         Ok(item.find(ctx)?.map(|r| Value::String(r.id().to_string())))
     })
 }
 
 /// Whether the organization of the form is a VAT payer on its date (`None` without them).
-fn vat_payer(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<bool>> {
+fn vat_payer(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<Option<bool>> {
     match (s.org, s.date) {
         (Some(org), Some(date)) => Ok(Some(ctx.is_vat_payer(&org, date)?)),
         _ => Ok(None),
@@ -50,7 +57,10 @@ fn vat_payer(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Opti
 /// The conditional supply mark of a write-off ([`WRITEOFF_CONDITIONAL_SUPPLY`]). It is off for a
 /// reason that is not a conditional supply. For a reason that is, a VAT payer gets the mark of the
 /// reason once the goods are entered (a write-off without rows leaves the mark as it is).
-fn writeoff_mark(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<Option<Value>> {
+fn writeoff_mark(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &DeriveScope<'_>,
+) -> Result<Option<Value>> {
     let reason = s
         .get("reason")
         .and_then(Value::as_str)
@@ -70,6 +80,10 @@ fn writeoff_mark(ctx: &dyn engine::BoundedReads, s: &DeriveScope<'_>) -> Result<
 
 /// Registers the derivation rules of the module's documents.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
+    m.derive_rule(
+        super::kit_disassembly::BASIS_RULE,
+        derived::offers(super::kit_disassembly::derive_basis),
+    );
     m.derive_rule(FREE_RECEIPT_INCOME_ITEM, predefined(items::FREE_RECEIPT));
     m.derive_rule(SURPLUS_INCOME_ITEM, predefined(IncomeItem::SURPLUS));
     m.derive_rule(
@@ -80,38 +94,58 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // Applies only with a culpable person: a write-off that nobody repays has no income.
     m.derive_rule(
         RECOVERY_INCOME_ITEM,
-        engine::meta::derived::or_gone(|ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            if s.get("culpablePerson").is_none() {
-                return Ok(None);
-            }
-            Ok(super::stock_writeoff::RECOVERY_INCOME_ITEM
-                .find(ctx)?
-                .map(|r| Value::String(r.id().to_string())))
-        }),
+        derived::or_gone(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+                if s.get("culpablePerson").is_none() {
+                    return Ok(None);
+                }
+                Ok(super::stock_writeoff::RECOVERY_INCOME_ITEM
+                    .find(ctx)?
+                    .map(|r| Value::String(r.id().to_string())))
+            },
+        ),
     );
     m.derive_rule(
         REGRADING_CONDITIONAL_SUPPLY,
-        engine::meta::derived::or_gone(|ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            Ok(vat_payer(ctx, s)?.map(Value::Bool))
-        }),
+        derived::or_gone(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+                Ok(vat_payer(ctx, s)?.map(Value::Bool))
+            },
+        ),
     );
     m.derive_rule(
         super::stock_writeoff::ROW_ADDRESS,
-        engine::meta::derived::or_gone(super::stock_writeoff::derive_row_address),
+        super::stock_writeoff::row_address_rule(),
     );
     // A row address given without an account (only a division) is completed from the write-off
     // reason.
     m.derive_force(
         super::stock_writeoff::ROW_ADDRESS,
-        engine::meta::derived::complete_address(
-            engine::meta::derived::or_gone(super::stock_writeoff::derive_row_address),
-            &[engine::kinds::ExpenseItem::CODE],
+        derived::complete_address(
+            super::stock_writeoff::row_address_rule(),
+            &[ExpenseItem::CODE],
         ),
     );
     m.derive_rule(
+        super::low_value::PLACE_OF_RECEIVER,
+        derived::offers(super::low_value::derive_place_of_receiver),
+    );
+    m.derive_rule(
+        super::low_value::PLACE_OF_ITEMS,
+        derived::offers(super::low_value::derive_place_of_items),
+    );
+    m.derive_rule(
+        super::low_value_handover::ADDRESS_RULE,
+        derived::or_gone(super::low_value_handover::derive_address),
+    );
+    m.derive_force(
+        super::low_value_handover::ADDRESS_RULE,
+        Arc::new(super::low_value_handover::complete_address),
+    );
+    m.derive_rule(
         WRITEOFF_CONDITIONAL_SUPPLY,
-        engine::meta::derived::or_undecided(|ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            writeoff_mark(ctx, s)
-        }),
+        derived::or_undecided(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| writeoff_mark(ctx, s),
+        ),
     );
 }

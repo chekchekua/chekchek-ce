@@ -8,12 +8,19 @@
 //! contract, down to what is left of the fee by the effective rate at the month end
 //! ([`crate::queries::fee`]). The interest at the effective rate is the nominal interest (951) plus
 //! this amortisation (952).
+//!
+//! From the interest of a lender who is an individual the step withholds the ПДФО and the military
+//! levy of the month: Дт 684 Кт 641, 642 ([`crate::queries::interest_tax`]).
 
 use chrono::NaiveDate;
-use engine::acc;
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::closing::RunningTotal;
+use module_sdk_ledger::kernel::Valued;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::Kind;
 
 use crate::domain::book_value::Carried;
 use crate::model::at::At;
@@ -21,6 +28,7 @@ use crate::model::contract::{self, FinContract};
 use crate::model::items::LOAN_FEES_ITEM;
 use crate::queries::accrual;
 use crate::queries::fee::{fees, unamortized_target};
+use crate::queries::interest_tax;
 use crate::queries::timeline::Timeline;
 use crate::registers::{DebtPart, debt_movement};
 
@@ -30,8 +38,10 @@ pub const INTEREST_STEP: &str = "finance.interest";
 pub struct InterestStep;
 
 impl ClosingStep for InterestStep {
+    /// 2: the taxes withheld from the interest of an individual. A month closed by an earlier release
+    /// gets the same rows (`model::changed_rules::LOAN_INTEREST_TAXED`), so its closing is kept.
     fn version(&self) -> u32 {
-        1
+        2
     }
     fn code(&self) -> &str {
         INTEREST_STEP
@@ -42,6 +52,11 @@ impl ClosingStep for InterestStep {
     fn order(&self) -> u32 {
         13
     }
+    fn running_total(&self, _period: Period) -> RunningTotal {
+        // The interest and the fee through the date less the accrued ones.
+        RunningTotal::OfBooks
+    }
+
     fn scope(&self) -> StepScope {
         StepScope::EveryMonth
     }
@@ -62,6 +77,8 @@ impl ClosingStep for InterestStep {
                 acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
                 acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
                 acc::CURRENT_PORTION_OF_LONG_TERM_DEBT.code(),
+                // the taxes withheld from the interest of an individual
+                acc::TAX_SETTLEMENTS.code(),
             ]
         }
     }
@@ -84,20 +101,32 @@ impl ClosingStep for InterestStep {
             if !c.bears_interest() {
                 continue;
             }
+
             let tl = Timeline::load(&read, &c, at)?;
             let pending = accrual::pending(&read, &c, &tl, date, at)?;
-            if pending.is_empty() {
-                continue;
-            }
-            let rate = c.rate_on(&read, date)?;
             let (mut entries, mut movements) = (Vec::new(), Vec::new());
-            // The step books the entries and the movements; the accrued total is what the repayment
-            // needs (`debt_settlement`), not the closing.
-            #[expect(
-                unused_must_use,
-                reason = "the closing books the accruals, not their total"
-            )]
-            accrual::post_accruals(&read, &c, &pending, rate, &mut entries, &mut movements)?;
+            let accrued = if pending.is_empty() {
+                Valued::zero(c.currency())
+            } else {
+                let rate = c.rate_on(&read, date)?;
+                accrual::post_accruals(&read, &c, &pending, rate, &mut entries, &mut movements)?
+            };
+            // With nothing left to accrue, the taxes of the month may still lack a part: the interest
+            // accrued by a payment of an open month before the program was updated.
+            let withheld =
+                interest_tax::withhold(&read, &c, accrued, date, at, &mut entries, &mut movements)?;
+            if !withheld.book().is_zero() {
+                let rate = c.rate_on(&read, date)?;
+                interest_tax::round_to_rate(
+                    &read,
+                    &c,
+                    withheld,
+                    rate,
+                    &mut entries,
+                    &mut movements,
+                )?;
+            }
+
             for e in entries {
                 out.movements.entry(e);
             }
@@ -138,12 +167,12 @@ fn amortize_fee(
     let fees = acc::OTHER_FINANCIAL_EXPENSES.code();
     out.movements.entry(
         GlEntry::between(
-            engine::typed::Account::parse(fees, &chart)?,
-            engine::typed::Account::parse(&account, &chart)?,
+            Account::parse(fees, &chart)?,
+            Account::parse(&account, &chart)?,
             amount,
         )
         .dr_subs(
-            engine::analytics::resolve::slots_of(&chart, fees, &[(ExpenseItem::CODE, item)])
+            resolve::slots_of(&chart, fees, &[(ExpenseItem::CODE, item)])
                 .map(Option::unwrap_or_default)
                 .to_vec(),
         )

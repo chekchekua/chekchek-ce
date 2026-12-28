@@ -263,7 +263,8 @@ fn id_turbofish(toks: &[Token], k: usize) -> Option<usize> {
         return None;
     }
     let mut j = k + 4;
-    if toks.get(j).is_some_and(|t| t.is_ident("kernel")) && p(j + 1, ':') && p(j + 2, ':') {
+    // the path to it: `kernel::Id`, `module_sdk_ledger::kernel::Id`
+    while toks.get(j).is_some_and(|t| t.ident().is_some()) && p(j + 1, ':') && p(j + 2, ':') {
         j += 3;
     }
     (toks.get(j).is_some_and(|t| t.is_ident("Id")) && p(j + 1, '>')).then_some(j + 1)

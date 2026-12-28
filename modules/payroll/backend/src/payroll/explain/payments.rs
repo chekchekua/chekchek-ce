@@ -13,13 +13,13 @@
 //! of 01.11.2026, КЗпП of 04.11.2026), the operands and the reasons that the traces carry, the
 //! parameters and the cases that prove them.
 
-use engine::Basis;
+use module_sdk_ledger::Basis;
 
 use crate::payroll::model::norms as payroll_norms;
-use engine::explain::{CalcRule, CalcRules, Tone};
-use engine::norms::keys;
-use engine::prelude::*;
-use kernel::trace::Unit;
+use module_sdk_ledger::explain::{CalcRule, CalcRules, Tone};
+use module_sdk_ledger::kernel::trace::Unit;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::prelude::*;
 
 /// What is due to pay for the month in the payment sheet.
 pub const PAYMENT_DUE: &str = "payroll.payment_due";
@@ -58,8 +58,12 @@ pub mod reasons {
     /// The pay for the annual break of a gig specialist is not a fee for the works: the general
     /// rate.
     pub const GIG_BREAK_RATE: &str = "GIG_BREAK_RATE";
+    /// The performer is a nonresident with a certificate of residence: the smaller of the rates of
+    /// the treaty and of the Code (п. 103.1, 103.2 ПКУ).
+    pub const GPH_TREATY_RATE: &str = "GPH_TREATY_RATE";
 }
 
+use crate::payroll::domain::rules::taxes::reasons::NATURAL_COEFFICIENT;
 use reasons as r;
 
 const SINCE: &str = "0.11.0";
@@ -84,86 +88,92 @@ fn levy(point: &str) -> Basis {
 
 /// The calculation rules of the payments.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    // The total of the payment sheet: the sum of its rows (a total of the document, `total:total`;
-    // the recalculation of `payroll.salary_payment`).
-    m.contribute::<CalcRules>(
-        CalcRule::new(PAYMENT_TOTAL, "Разом до виплати у виплаті зарплати")
-            // Under ст. 115 ч. 1, the rows pay the wages for the period.
-            .norm(kzpp("ст. 115 ч. 1"))
-            .operand("total", "Разом до виплати", Unit::Money)
-            .table(
-                "payments",
-                "Рядки виплати",
-                &[("row", "Рядок"), ("amount", "Сума")],
-            )
-            .subject(PAYMENT_DOC, "total:total")
-            .help(HELP, "doc-payroll.salary_payment")
-            .since(SINCE),
-    );
+    for rule in [payment_total(), payment_due(), gph_withholding()] {
+        m.contribute::<CalcRules>(rule);
+    }
+}
 
-    // What is due to pay: the net of the month (or of an act) less what was paid.
-    m.contribute::<CalcRules>(
-        CalcRule::new(PAYMENT_DUE, "До виплати за місяць у виплаті зарплати")
-            // Under ст. 115 ч. 1, these are the wages for the period; ч. 2 (the eve of a day off)
-            // and ст. 116 (the dismissal) are not about what is due. The balance of 661 that the
-            // warning compares with is the account of Інструкція № 291.
-            .norm(kzpp("ст. 115 ч. 1"))
-            .norm(pku("пп. 168.1.2"))
-            .norm_of(
-                Basis::verified("Інструкція № 291", "рах. 66", 2025, 12, 23),
-                r::PAYMENT_BALANCE_SHORT,
-            )
-            .operand("actToPay", "До виплати за актом", Unit::Money)
-            .operand(
-                "paidBefore",
-                "Виплачено раніше іншими проведеними виплатами",
-                Unit::Money,
-            )
-            .operand(
-                "advancePaid",
-                "Виплачено авансом до акта (зараховано в акт)",
-                Unit::Money,
-            )
-            .operand(
-                "openingBalance",
-                "Невиплачена зарплата у вступному сальдо 661 на початок обліку",
-                Unit::Money,
-            )
-            .operand("zero", "Нуль", Unit::Money)
-            .reason(
-                r::PAYMENT_PAID_BEFORE,
-                Tone::Info,
-                "частину вже виплачено іншими проведеними виплатами: {paid} з {due}",
-            )
-            .reason_norm(
-                r::PAYMENT_BALANCE_SHORT,
-                Tone::Warning,
-                "на рахунку розрахунків організація винна працівникові лише {balance} з {rest}: суму не зменшено — різниця {short} виплачена документом без зазначення місяця або є боргом працівника за інші місяці, який утримують лише за наказом роботодавця",
-                kzpp("ст. 127 ч. 1, ч. 2 п. 1"),
-            )
-            .reason(
-                r::PAYMENT_NOTHING_DUE,
-                Tone::Warning,
-                "до виплати нічого не лишилося ({rest}): «Заповнити» цього рядка не дає",
-            )
-            .reason_norm(
-                r::PAYMENT_ADVANCE_OFFSET,
-                Tone::Info,
-                "аванс {advance}, виплачений виконавцю до акта, зараховано в акт",
-                pku("пп. 168.1.2"),
-            )
-            .reason(
-                r::PAYMENT_OPENING_BALANCE,
-                Tone::Info,
-                "місяць до початку обліку {start}: до виплати — невиплачена зарплата у вступному сальдо",
-            )
-            .subject(PAYMENT_DOC, "field:payments/*/amount")
-            .help(HELP, "doc-payroll.salary_payment")
-            .since(SINCE),
-    );
+/// The total of the payment sheet: the sum of its rows (a total of the document, `total:total`; the
+/// recalculation of `payroll.salary_payment`).
+fn payment_total() -> CalcRule {
+    CalcRule::new(PAYMENT_TOTAL, "Разом до виплати у виплаті зарплати")
+        // Under ст. 115 ч. 1, the rows pay the wages for the period.
+        .norm(kzpp("ст. 115 ч. 1"))
+        .operand("total", "Разом до виплати", Unit::Money)
+        .table(
+            "payments",
+            "Рядки виплати",
+            &[("row", "Рядок"), ("amount", "Сума")],
+        )
+        .subject(PAYMENT_DOC, "total:total")
+        .help(HELP, "doc-payroll.salary_payment")
+        .since(SINCE)
+}
 
-    // PDFO and the military levy of a fee: accrued and withheld by the act on its date
-    let mut withholding = CalcRule::new(
+/// What is due to pay: the net of the month (or of an act) less what was paid.
+fn payment_due() -> CalcRule {
+    CalcRule::new(PAYMENT_DUE, "До виплати за місяць у виплаті зарплати")
+        // Under ст. 115 ч. 1, these are the wages for the period; ч. 2 (the eve of a day off)
+        // and ст. 116 (the dismissal) are not about what is due. The balance of 661 that the
+        // warning compares with is the account of Інструкція № 291.
+        .norm(kzpp("ст. 115 ч. 1"))
+        .norm(pku("пп. 168.1.2"))
+        .norm_of(
+            Basis::verified("Інструкція № 291", "рах. 66", 2025, 12, 23),
+            r::PAYMENT_BALANCE_SHORT,
+        )
+        .operand("actToPay", "До виплати за актом", Unit::Money)
+        .operand(
+            "paidBefore",
+            "Виплачено раніше іншими проведеними виплатами",
+            Unit::Money,
+        )
+        .operand(
+            "advancePaid",
+            "Виплачено авансом до акта (зараховано в акт)",
+            Unit::Money,
+        )
+        .operand(
+            "openingBalance",
+            "Невиплачена зарплата у вступному сальдо 661 на початок обліку",
+            Unit::Money,
+        )
+        .operand("zero", "Нуль", Unit::Money)
+        .reason(
+            r::PAYMENT_PAID_BEFORE,
+            Tone::Info,
+            "частину вже виплачено іншими проведеними виплатами: {paid} з {due}",
+        )
+        .reason_norm(
+            r::PAYMENT_BALANCE_SHORT,
+            Tone::Warning,
+            "на рахунку розрахунків організація винна працівникові лише {balance} з {rest}: суму не зменшено — різниця {short} виплачена документом без зазначення місяця, є лікарняними, уже виплаченими за попередній місяць, або є боргом працівника за інші місяці, який утримують лише за наказом роботодавця",
+            kzpp("ст. 127 ч. 1, ч. 2 п. 1"),
+        )
+        .reason(
+            r::PAYMENT_NOTHING_DUE,
+            Tone::Warning,
+            "до виплати нічого не лишилося ({rest}): «Заповнити» цього рядка не дає",
+        )
+        .reason_norm(
+            r::PAYMENT_ADVANCE_OFFSET,
+            Tone::Info,
+            "аванс {advance}, виплачений виконавцю до акта, зараховано в акт",
+            pku("пп. 168.1.2"),
+        )
+        .reason(
+            r::PAYMENT_OPENING_BALANCE,
+            Tone::Info,
+            "місяць до початку обліку {start}: до виплати — невиплачена зарплата у вступному сальдо",
+        )
+        .subject(PAYMENT_DOC, "field:payments/*/amount")
+        .help(HELP, "doc-payroll.salary_payment")
+        .since(SINCE)
+}
+
+/// PDFO and the military levy of a fee: accrued and withheld by the act on its date.
+fn gph_withholding() -> CalcRule {
+    let rule = CalcRule::new(
         GPH_WITHHOLDING,
         "ПДФО і військовий збір з винагороди за договором ЦПХ і гіг-контрактом",
     )
@@ -175,6 +185,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     .norm_of(pku("абз. 2 пп. 169.2.3"), r::GPH_NO_PSP)
     .norm_of(pku("п. 167.2"), r::GPH_DIIA_RATE)
     .norm_of(pku("пп. 170.14¹.2"), r::GPH_DIIA_RATE)
+    .norm_of(pku("п. 103.2"), r::GPH_TREATY_RATE)
     .norm(levy("пп. 1 пп. 1.3"))
     .norm(levy("пп. 1.4"))
     .operand("fee", "Сума винагороди за актом", Unit::Money)
@@ -184,8 +195,22 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         Unit::Money,
     )
     .operand("breakRate", "Ставка ПДФО з оплати перерви", Unit::Rate)
+    .operand(
+        "premium",
+        "Страхові платежі за виконавця",
+        Unit::Money,
+    )
+    .operand(
+        "premiumExempt",
+        "Неоподатковувана частина страхових платежів",
+        Unit::Money,
+    )
+    .operand("pdfoRate", "Ставка ПДФО зі страхових платежів", Unit::Rate)
+    .operand("one", "Одиниця", Unit::Coef)
     .operand("rate", "Ставка", Unit::Rate)
     .operand("diiaRate", "Ставка ПДФО резидента Дія Сіті", Unit::Rate)
+    .operand("treatyRate", "Ставка ПДФО за міжнародним договором", Unit::Percent)
+    .operand("hundred", "Сто відсотків (100)", Unit::Coef)
     .operand("pdfo", "ПДФО за актом", Unit::Money)
     .operand("militaryLevy", "Військовий збір за актом", Unit::Money)
     .operand(
@@ -213,6 +238,18 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         pku("п. 167.1"),
     )
     .reason_norm(
+        NATURAL_COEFFICIENT,
+        Tone::Info,
+        "страховий платіж — негрошовий дохід, його збільшено на натуральний коефіцієнт К = 100 : (100 − {pdfoRate})",
+        pku("п. 164.5"),
+    )
+    .reason_norm(
+        r::GPH_TREATY_RATE,
+        Tone::Info,
+        "виконавець — нерезидент з довідкою про резидентство: діє менша зі ставок міжнародного договору й кодексу",
+        pku("п. 103.2"),
+    )
+    .reason_norm(
         r::GPH_ADVANCE,
         Tone::Info,
         "аванс, виплачений виконавцю до акта (податки з нього утримано під час виплати), зараховано в акт",
@@ -221,14 +258,23 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     .reads_norm(keys::PDFO_RATE.code())
     .reads_norm(keys::MILITARY_LEVY_RATE.code())
     .reads_norm(payroll_norms::DIIA_PDFO_RATE.code());
+    of_the_act(rule)
+        .help(HELP, "doc-payroll.gph_act")
+        .since(SINCE)
+}
+
+/// The fields of the act that the rule explains.
+fn of_the_act(mut rule: CalcRule) -> CalcRule {
     for f in ["pdfo", "militaryLevy", "toPay"] {
-        withholding = withholding
+        rule = rule
             .subject(GPH_ACT, &format!("field:{f}"))
             .subject(GPH_ACT, &format!("field:taxes/*/{f}"));
     }
     // The part of the tax that an advance before the act withheld.
     for f in ["netAdvance", "pdfoAdvance", "militaryLevyAdvance"] {
-        withholding = withholding.subject(GPH_ACT, &format!("field:{f}"));
+        rule = rule.subject(GPH_ACT, &format!("field:{f}"));
     }
-    m.contribute::<CalcRules>(withholding.help(HELP, "doc-payroll.gph_act").since(SINCE));
+    // The part of the tax on the premiums of the insurance above the limit.
+    rule = rule.subject(GPH_ACT, "field:insurancePdfo");
+    rule
 }

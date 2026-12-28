@@ -3,6 +3,7 @@
 //! the opening data.
 
 use super::*;
+use module_sdk_ledger::kernel::dates;
 
 /// A sum of presented units as thousands of hryvnias with the sign: `1 120`, `−0,4`.
 pub(super) fn presented_sum_text(units: i64, step: u32) -> String {
@@ -54,7 +55,7 @@ pub(super) fn cash_credit_warning(run: &mut FormRun) {
                     "рахунок {} — кредитове сальдо {} на {}",
                     x.account,
                     money(-x.amount),
-                    kernel::format_date_ua(c.to)
+                    module_sdk_ledger::kernel::format_date_ua(c.to)
                 ));
             }
         }
@@ -78,7 +79,7 @@ pub(super) fn cash_credit_warning(run: &mut FormRun) {
 pub(super) fn moved_diagnostics(run: &mut FormRun, moved: Vec<(String, round::Moved)>) {
     let step = run.edition.step;
     for (column, m) in moved {
-        let unit = units_decimal(m.units.abs(), step);
+        let unit = presented_sum_text(m.units.abs(), step);
         run.diagnostics.push(Diagnostic::from(Notice::new(
             N::RoundingDifference,
             format!(
@@ -105,10 +106,8 @@ pub fn round_spec(ed: &Edition) -> RoundSpec {
         ..RoundSpec::default()
     };
     for l in ed.value_lines() {
-        if let Some(f) = l.formula.as_deref()
-            && let Ok(terms) = parse_formula(f)
-        {
-            s.formulas.insert(l.code.clone(), terms);
+        if let Some(formula) = &l.formula {
+            s.formulas.insert(l.code.clone(), formula.terms().to_vec());
             if !l.others.is_empty() {
                 s.others.insert(l.code.clone(), l.others.clone());
             }
@@ -126,11 +125,15 @@ pub fn round_spec(ed: &Edition) -> RoundSpec {
 /// The result of the turnovers «до початку обліку»: the income of class 7 (credit − debit) less the
 /// expenses of class 9 (debit − credit). Class 8 is carried to class 9 and 23, and 79 is not
 /// counted in the income of class 7.
-pub(super) fn pre_start_result(pre: &PreStartData) -> Amount {
+pub(crate) fn pre_start_result(pre: &PreStartData) -> Amount {
     pre.turnovers
         .iter()
         .fold(Amount::ZERO, |acc, t| match t.account.chars().next() {
-            Some('7') if !t.account.starts_with(engine::acc::FINANCIAL_RESULTS.code()) => {
+            Some('7')
+                if !t
+                    .account
+                    .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code()) =>
+            {
                 acc + t.cr - t.dr
             }
             Some('9') => acc - (t.dr - t.cr),
@@ -151,21 +154,21 @@ pub(super) fn year_start_from_opening(run: &mut FormRun) {
     let Some(start) = c.to.succ_opt() else {
         return;
     };
-    let year_start = kernel::dates::first_day_of_year(start);
+    let year_start = dates::first_day_of_year(start);
     run.diagnostics.push(
         Notice::new(
             N::YearStartFromOpening,
             format!(
                 "Облік у програмі ведеться з {}: графа «На початок звітного року» показує вступні залишки на {}, а не стан на {} — порівняльних показників балансу на {} немає",
-                kernel::format_date_ua(start),
-                kernel::format_date_ua(c.to),
-                kernel::format_date_ua(year_start),
-                kernel::format_date_ua(year_start),
+                module_sdk_ledger::kernel::format_date_ua(start),
+                module_sdk_ledger::kernel::format_date_ua(c.to),
+                module_sdk_ledger::kernel::format_date_ua(year_start),
+                module_sdk_ledger::kernel::format_date_ua(year_start),
             ),
         )
         .cause(format!(
             "Звітним періодом є календарний рік (ч. 1 ст. 13 Закону № 996-XIV), а стан на 1 січня року початку обліку — у попередній програмі: внесіть порівняльні показники балансу на {} (графа 4 балансу за попередній рік) або імпортуйте їх з XML поданої звітності",
-            kernel::format_date_ua(year_start)
+            module_sdk_ledger::kernel::format_date_ua(year_start)
         ))
         .into(),
     );

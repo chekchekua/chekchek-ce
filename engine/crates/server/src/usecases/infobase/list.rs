@@ -13,6 +13,7 @@ use engine::Error;
 use serde::Serialize;
 
 use super::BaseView;
+use crate::upgrade::BaseUpgrade;
 use crate::usecases::{Ctx, ServerUseCase};
 
 engine::input! {
@@ -58,7 +59,7 @@ impl ServerUseCase for List {
                     upgrade: if sees_the_base {
                         upgrade
                     } else {
-                        upgrade.map(crate::upgrade::BaseUpgrade::for_everyone)
+                        upgrade.map(BaseUpgrade::for_everyone)
                     },
                     ..BaseView::of(dir, e, paths)
                 }

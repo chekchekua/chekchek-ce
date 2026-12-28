@@ -32,21 +32,25 @@
 //! anyway, and the fact is recorded (Закон № 996-XIV ст. 9 ч. 1). The closing step `cash.control`
 //! shows the findings of its month.
 
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::reports::CashBookParams;
 use chrono::NaiveDate;
-use engine::calendar::NormCalendar;
-use engine::cash::{CashRecord, Holder, HolderKind};
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{Aggregate, Area, Bound, BoundBreach, Bounded, CheckCtx, SignMoment};
-use engine::kinds::{CashDesk, Organization};
-use engine::norms::NormSource;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::typed::{FieldSet, Ref};
-use engine::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::cash::{CashRecord, Holder, HolderKind};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{
+    Aggregate, Area, Bound, BoundBreach, Bounded, CheckCtx, SignMoment,
+};
+use module_sdk_ledger::kinds::{CashDesk, Organization};
+use module_sdk_ledger::norms::NormSource;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::typed::{Ref, TypedRow};
+use module_sdk_ledger::{Basis, Cost, Finding, Gate, Level, Outcome, RuleMeta};
 
 use super::{NBU148, SINCE};
 use crate::documents::cash_receipt::model::CashPurpose as EnteredPurpose;
@@ -57,7 +61,8 @@ use crate::setup::norms::SALARY_CASH_DAYS;
 pub const CODE: &str = "cash.desk_limit";
 
 /// The documents that open the accounting: the days of their balances are not judged.
-const OPENING: &str = <engine::core_docs::OpeningBalance as engine::typed::Kind>::CODE;
+const OPENING: &str =
+    <module_sdk_ledger::core_docs::OpeningBalance as module_sdk_ledger::typed::Kind>::CODE;
 
 /// The last day a receipt of `from` may be kept as salary cash: the `days`-th working day
 /// counting the day of the receipt (п. 18 розд. II Положення НБУ № 148).
@@ -178,17 +183,17 @@ impl DeskMove {
 /// зарплати» does, which spends the salary cash whole: the program also keeps the civil contracts
 /// on 663, and they belong to the wage fund (Інструкція № 5 п. 2.1.8). The strict division of the
 /// payments of 663 is (unverified), low materiality.
-fn entry_spend(e: &engine::gl::GlEntry, h: &Holder) -> Option<Spend> {
+fn entry_spend(e: &module_sdk_ledger::gl::GlEntry, h: &Holder) -> Option<Spend> {
     let holder_id = h.id.to_string();
     if e.cr != h.gl || e.cr_sub[0].as_deref() != Some(holder_id.as_str()) {
         return None;
     }
-    if engine::acc::WAGES.is(&e.dr)
-        || engine::acc::DEPOSITED_WAGES.is(&e.dr)
-        || engine::acc::OTHER_EMPLOYEE_PAYMENTS.is(&e.dr)
+    if module_sdk_ledger::acc::WAGES.is(&e.dr)
+        || module_sdk_ledger::acc::DEPOSITED_WAGES.is(&e.dr)
+        || module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS.is(&e.dr)
     {
         Some(Spend::Salary)
-    } else if engine::acc::DIVIDENDS_PAYABLE.is(&e.dr) {
+    } else if module_sdk_ledger::acc::DIVIDENDS_PAYABLE.is(&e.dr) {
         Some(Spend::Dividends)
     } else {
         None
@@ -446,13 +451,13 @@ fn desk_days(
         }
         None => None,
     };
-    let mut q = MovementQuery::new(engine::cash::REGISTER, *org).filter(h.cash_filter());
+    let mut q = MovementQuery::new(module_sdk_ledger::cash::REGISTER, *org).filter(h.cash_filter());
     let mut balance = Amount::ZERO;
     if let Some(s) = start {
         q = q.after(MomentBound::start_of_day(s));
         balance = read
             .balance_total(
-                engine::cash::REGISTER,
+                module_sdk_ledger::cash::REGISTER,
                 org,
                 MomentBound::start_of_day(s),
                 &h.cash_filter(),
@@ -573,7 +578,7 @@ fn compute(ctx: &CheckCtx<'_>, org: &Id, from: Option<Date>, to: Option<Date>) -
     let cal = NormCalendar::load(read)?;
     let mut out = Excesses::new();
     let org_item = read.catalog_item_of(Organization::CODE, org)?;
-    if engine::core_catalogs::OrgKind::of(&org_item)? == engine::core_catalogs::OrgKind::Fop {
+    if OrgKind::of(&org_item)? == OrgKind::Fop {
         return Ok(out);
     }
     for item in read.catalog_items("cash_desk", Some(org))? {
@@ -670,44 +675,47 @@ fn message(b: &BoundBreach<'_>) -> String {
         return format!(
             "Каса «{desk}»: ліміт каси не встановлено — вважається нульовим (п. 53 розд. V Положення НБУ № 148); залишок готівки на кінець дня {} — {} понад нульовий ліміт",
             kernel::format_date_ua(b.scope.date()),
-            engine::format::money(Amount::new(b.subject.decimal())),
+            module_sdk_ledger::format::money(Amount::new(b.subject.decimal())),
         );
     }
     format!(
         "Каса «{desk}»: залишок готівки на кінець дня {} — {} перевищує ліміт каси {} на {}",
         kernel::format_date_ua(b.scope.date()),
-        engine::format::money(Amount::new(b.subject.decimal())),
-        engine::format::money(Amount::new(b.limit.decimal())),
-        engine::format::money(Amount::new(b.excess.decimal()))
+        module_sdk_ledger::format::money(Amount::new(b.subject.decimal())),
+        module_sdk_ledger::format::money(Amount::new(b.limit.decimal())),
+        module_sdk_ledger::format::money(Amount::new(b.excess.decimal()))
     )
 }
 
-/// The link of a finding to «Касова книга» of the desk `desk` from `from` to `to`.
-fn book_link(org: Ref<Organization>, desk: Ref<CashDesk>, from: Date, to: Date) -> Link {
+/// The link of a finding to «Касова книга» of the desk `desk` from `from` to `to`; without a desk
+/// the report asks for one.
+fn book_link(org: Ref<Organization>, desk: Option<Ref<CashDesk>>, from: Date, to: Date) -> Link {
+    let f = CashBookParams::F;
     let mut params = Row::new();
-    CashBookParams {
-        org,
-        cash_desk: desk,
-        from,
-        to,
-    }
-    .write(&mut params);
+    params.write(f.org, org);
+    params.write_opt(f.cash_desk, desk);
+    params.write(f.from, from);
+    params.write(f.to, to);
     Link::Report {
         code: "cash.book".into(),
         params: Value::Object(params),
     }
 }
 
-/// The desk in a breach's key: the rule writes its id there (see the aggregates below).
-fn desk_of(b: &BoundBreach<'_>) -> String {
-    // saturate: a part of the key that the breakdown does not have is blank
-    b.key.first().map(|k| k.value.clone()).unwrap_or_default()
+/// The desk in a breach's key: the rule writes its id there (see the aggregates below); blank for
+/// the pool of the movements without a desk.
+fn desk_of<'b>(b: &'b BoundBreach<'_>) -> &'b str {
+    match b.key.first() {
+        Some(desk) => desk.value.as_str(),
+        None => "",
+    }
 }
 
 fn link(b: &BoundBreach<'_>) -> Link {
-    // saturate: the key is the rule's own; a desk that cannot be read links to the book of no desk
-    let desk = Id::parse(&desk_of(b)).unwrap_or_else(|_| Id::new());
-    let (org, desk) = (Ref::new(b.scope.org()), Ref::new(desk));
+    // saturate(reported): the finding carries the key as it is ([`finish`]) either way; the pool
+    // without a desk, or a key that is not an id, opens the book with the desk left to choose
+    let desk = Id::parse(desk_of(b)).ok().map(Ref::new);
+    let org = Ref::new(b.scope.org());
     book_link(org, desk, b.scope.date(), b.scope.date())
 }
 
@@ -856,8 +864,8 @@ mod tests {
 
     fn limit_diag(desk: &str, day: &str, balance: &str) -> Diagnostic {
         let day: Date = day.parse().expect("date");
-        engine::testing::diagnostic(
-            engine::Severity::Warning,
+        module_sdk_ledger::testing::diagnostic(
+            module_sdk_ledger::Severity::Warning,
             CODE,
             format!(
                 "Каса «{desk}»: залишок готівки на кінець дня {} — {balance} понад нульовий ліміт",
@@ -867,7 +875,7 @@ mod tests {
         // One organization and one desk, so the run of days is grouped by the same link.
         .link(book_link(
             Ref::new(Id::from_u128(1)),
-            Ref::new(Id::from_u128(2)),
+            Some(Ref::new(Id::from_u128(2))),
             day,
             day,
         ))
@@ -875,7 +883,8 @@ mod tests {
 
     #[test]
     fn a_run_of_equal_days_is_one_diagnostic() {
-        let other = engine::testing::diagnostic(engine::Severity::Info, "x", "інше");
+        let other =
+            module_sdk_ledger::testing::diagnostic(module_sdk_ledger::Severity::Info, "x", "інше");
         let out = group_step_diagnostics(vec![
             limit_diag("К1", "2026-10-01", "5 000,00"),
             limit_diag("К1", "2026-10-02", "5 000,00"),
@@ -900,6 +909,26 @@ mod tests {
             panic!("link");
         };
         assert_eq!(params["to"], json!("2026-10-03"));
+    }
+
+    /// A finding without its desk opens the book with the desk left to choose, not the book of a
+    /// made-up one: the links of one finding are the same on every check.
+    #[test]
+    fn a_link_without_a_desk_names_none() {
+        let link = || {
+            book_link(
+                Ref::new(Id::from_u128(1)),
+                None,
+                d("2026-10-01"),
+                d("2026-10-01"),
+            )
+        };
+        let Link::Report { params, .. } = link() else {
+            panic!("link");
+        };
+        assert_eq!(params.get("cashDesk"), None);
+        assert_eq!(params["from"], json!("2026-10-01"));
+        assert_eq!(link(), link());
     }
 
     fn d(s: &str) -> Date {

@@ -250,8 +250,18 @@ fn dim_type_problem(b: &AppBuilder, spaces: &Spaces, module: &str, t: &str) -> O
 
 /// The checks over the resolved metadata.
 pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
-    // The references of the fields (from `metadata_lint`,
-    // `every_reference_points_to_a_registered_type`).
+    field_references(b, out);
+    dimension_types(b, spaces, out);
+    subconto_types(b, out);
+    action_methods(b, spaces, out);
+    legal_paths(b, spaces, out);
+    seeder_sets(b, spaces, out);
+    calculation_rules(b, spaces, out);
+}
+
+/// The references of the fields (from `metadata_lint`,
+/// `every_reference_points_to_a_registered_type`).
+fn field_references(b: &AppBuilder, out: &mut Vec<Finding>) {
     let state = b.slot_ref::<State>();
     for (form, path, f) in fields(b) {
         if let Some((what, text, mode)) = field_problem(b, &path, f) {
@@ -268,9 +278,12 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // The value type of a register dimension is a type of this build or an explicit «any»;
-    // otherwise the panel of the movements would open a card of a catalog that does not exist
-    // («Довідник не знайдено»).
+}
+
+/// The value type of a register dimension is a type of this build or an explicit «any»;
+/// otherwise the panel of the movements would open a card of a catalog that does not exist
+/// («Довідник не знайдено»).
+fn dimension_types(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     let registers = b
         .registers
         .values()
@@ -305,7 +318,10 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             }
         }
     }
-    // The catalog that holds the values of a subconto kind.
+}
+
+/// The catalog that holds the values of a subconto kind.
+fn subconto_types(b: &AppBuilder, out: &mut Vec<Finding>) {
     for k in b.subconto_kinds.values() {
         let Some(t) = &k.ref_type else { continue };
         if !b.catalogs.contains_key(t) && !b.documents.contains_key(t) {
@@ -322,8 +338,11 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // The methods of the commands (from `metadata_lint`, `commands_are_complete_and_callable`); the
-    // form commands of a document have their check of `build` already.
+}
+
+/// The methods of the commands (from `metadata_lint`, `commands_are_complete_and_callable`); the
+/// form commands of a document have their check of `build` already.
+fn action_methods(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     let mut actions = Vec::new();
     for (code, e) in &b.documents {
         let commands: BTreeSet<&str> = e.meta.commands.iter().map(|c| c.method.as_str()).collect();
@@ -360,7 +379,10 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // The legal paths: the rule and the documents (`integrity::Registry` skipped an unknown rule).
+}
+
+/// The legal paths: the rule and the documents (`integrity::Registry` skipped an unknown rule).
+fn legal_paths(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     let rules: BTreeSet<&str> = b.invariants.iter().map(|(r, _)| r.code()).collect();
     for (rule, docs, module) in &b.legal_paths {
         if !rules.contains(rule.as_str()) {
@@ -388,7 +410,10 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // The sets of reference data the seeders read (`Seed::reading`).
+}
+
+/// The sets of reference data the seeders read (`Seed::reading`).
+fn seeder_sets(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     for s in &b.seeders {
         // saturate: every seeder records its module on registration (`declare::seeder`); one
         // without it would still be checked, only its finding would name no module
@@ -408,7 +433,10 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             }
         }
     }
-    // The calculation rules of the use cases (`Command::RULES`).
+}
+
+/// The calculation rules of the use cases (`Command::RULES`).
+fn calculation_rules(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     let calc_rules = b.slot_ref::<crate::platform::explain::rules::CalcRuleRegistry>();
     for r in b.rpc.iter() {
         for code in &r.ext().calc_rules {
@@ -426,9 +454,9 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
 }
 
 /// Checks the references of the extensions: the target catalog, the owner's fields in `GUARDS` and
-/// `FILLS` (fields of the card, or of the capability's view, which every type with the capability
-/// has), and the registers in `MOVES` (they belong to the extension's module: another module's
-/// register is D06). Every extension target is the core's or a capability, so an unresolved
+/// `FILLS` (fields and tables of the card, or fields of the capability's view, which every type with
+/// the capability has), and the registers in `MOVES` (they belong to the extension's module: another
+/// module's register is D06). Every extension target is the core's or a capability, so an unresolved
 /// reference is an error ([`OWN`]). Anchors and field names are checked where they are merged
 /// («placed next to unknown field»).
 pub(crate) fn extensions(b: &AppBuilder, out: &mut Vec<Finding>) {
@@ -454,6 +482,7 @@ pub(crate) fn extensions(b: &AppBuilder, out: &mut Vec<Finding>) {
                     .fields
                     .iter()
                     .map(|f| f.name.clone())
+                    .chain(c.meta.tables.iter().map(|t| t.name.clone()))
                     .filter(|n| !e.fields.contains(&n.as_str()))
                     .collect()
             }),

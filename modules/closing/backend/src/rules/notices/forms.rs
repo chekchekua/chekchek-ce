@@ -1,9 +1,9 @@
 //! Notices of the tax form packages of the `closing` module: the profit tax return (J0100130) and
 //! its appendices.
 
-use engine::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Confirmation, Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the tax forms of the `closing` module.
     pub enum ClosingFormNotice {
         /// The row 2 of the appendix ДІЯ is not by its formula, the supplement is refused.
@@ -31,6 +31,14 @@ engine::notices! {
             norm: NoticeNorm::Reading,
             fix: Fix::policy("closing.noDifferencesFromYear", "Вкажіть в обліковій політиці рік, з якого не застосовуються податкові різниці, номер і дату наказу"),
         },
+        /// A clarifying return of a period without a filed one in the journal.
+        ClarifiedReturnMissing = "closing.clarified_return_missing" => NoticeSpec {
+            label: "Немає поданої декларації, яку уточнюють",
+            kind: NoticeKind::Warning,
+            condition: "Декларація з податку на прибуток — уточнююча, а в журналі поданих звітів немає декларації за цей період: різниці в рядках 29 і 30 немає з чим порахувати",
+            norm: NoticeNorm::law("ПКУ", "п. 50.1"),
+            fix: Fix::method("regforms.preview", "Порівняйте рядки 19 і 22 з поданою декларацією й упишіть різницю в рядки 29, 30 і штраф у рядок 33 під час подання"),
+        },
         /// An original return of a period before the edition of the form.
         EditionPreviousForm = "closing.edition_previous_form" => NoticeSpec {
             label: "Для періоду діяла попередня редакція форми",
@@ -46,6 +54,40 @@ engine::notices! {
             condition: "Облік у програмі ведеться не з 1 січня, період декларації охоплює місяці до початку обліку, а документа «Обороти до початку обліку» немає",
             norm: NoticeNorm::law("Податковий кодекс України", "п. 137.1"),
             fix: Fix::document("pre_start_turnovers", "Внесіть доходи й витрати до початку обліку документом «Обороти до початку обліку»"),
+        },
+        /// The previous return of the year was made before the start of the books and its tax is not
+        /// entered: line 18 is zero and the closing accrues the tax of the whole year.
+        PreStartProfitTaxMissing = "closing.pre_start_profit_tax_missing" => NoticeSpec {
+            label: "Податок на прибуток до початку обліку не внесено",
+            kind: NoticeKind::Warning,
+            condition: "Квартальний платник почав облік у програмі після попереднього звітного періоду року, у документі «Обороти до початку обліку» є прибуток, а рахунка 98 немає",
+            norm: NoticeNorm::law("Податковий кодекс України", "п. 137.4"),
+            fix: Fix::document("pre_start_turnovers", "Додайте в документ «Обороти до початку обліку» рахунок 981: оборот Дт — рядок 17 останньої декларації, поданої до початку обліку"),
+        },
+        /// The payer applies the tax differences, and those of the months before the start are not
+        /// in the program.
+        PreStartDifferencesMissing = "closing.pre_start_differences_missing" => NoticeSpec {
+            label: "Податкових різниць до початку обліку немає",
+            kind: NoticeKind::Warning,
+            condition: "Платник застосовує податкові різниці, облік у програмі почато не з 1 січня, доходи й витрати до початку обліку внесено, а вкладка «Податкові різниці» порожня",
+            norm: NoticeNorm::law("Податковий кодекс України", "пп. 134.1.1"),
+            fix: Fix::document("pre_start_turnovers", "Внесіть на вкладці «Податкові різниці» документа «Обороти до початку обліку» рядки додатків РІ й АМ за місяці до початку обліку; 0 — різниці не було"),
+        },
+        /// Dividends were declared before the start of the books: the advance on them is unknown.
+        PreStartDividendsMissing = "closing.pre_start_dividends_missing" => NoticeSpec {
+            label: "Авансового внеску з дивідендів до початку обліку немає",
+            kind: NoticeKind::Warning,
+            condition: "У документі «Обороти до початку обліку» серед змін капіталу є дивіденди",
+            norm: NoticeNorm::law("Податковий кодекс України", "пп. 57.1-1.2"),
+            fix: Fix::method("regforms.preview", "Якщо авансовий внесок сплачено, додайте його до рядків 16, 20–22 і додатків АВ та ЗП за даними попередньої програми"),
+        },
+        /// The return on the special conditions of Дія Сіті of a year whose books started later.
+        PreStartWithdrawalsMissing = "closing.pre_start_withdrawals_missing" => NoticeSpec {
+            label: "Операцій з виведення капіталу до початку обліку немає",
+            kind: NoticeKind::Warning,
+            condition: "Декларація резидента Дія Сіті на особливих умовах охоплює місяці до початку обліку, за які внесено доходи й витрати",
+            norm: NoticeNorm::law("Податковий кодекс України", "п. 137.10, п. 141.10"),
+            fix: Fix::method("regforms.preview", "Додайте операції місяців до початку обліку до рядків додатка ДІЯ за даними попередньої програми"),
         },
         /// A Дія Сіті resident's return on the general conditions for part of the year.
         GeneralPart = "closing.general_part" => NoticeSpec {
@@ -101,7 +143,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "У році виплачено дивіденди не фізичним особам без «Об'єкта оподаткування року прибутку» (поле виплати порожнє чи ручна операція) або без проведеного рішення, коли серед учасників з боргом є фізичні особи, а авансового внеску з дивідендів не нараховано",
             norm: NoticeNorm::law("Податковий кодекс України", "пп. 57.1-1.2"),
-            fix: Fix::document_with(engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(), "Вкажіть у виплаті дивідендів об'єкт оподаткування року прибутку або перевірте рядки 4–6 додатка АВ"),
+            fix: Fix::document_with(module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(), "Вкажіть у виплаті дивідендів об'єкт оподаткування року прибутку або перевірте рядки 4–6 додатка АВ"),
         },
     }
 }

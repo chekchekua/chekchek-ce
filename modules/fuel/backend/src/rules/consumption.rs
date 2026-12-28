@@ -11,16 +11,17 @@
 //! 949); a refuelling (Дт 203 [бак] Кт 203 [джерело]) moves fuel between places and is not
 //! consumption.
 
+use module_sdk_ledger::kernel;
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
-use engine::kinds::Item;
-use engine::typed::{Kind, ResourceValue};
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::typed::{Kind, ResourceValue};
 
 use crate::documents::waybill::DOC_TYPE;
 use crate::registers::{FUEL, VehicleFuelRecord};
@@ -88,8 +89,8 @@ impl Invariant for RegisterMatchesLedger {
         let mut ledger: BTreeMap<String, Qty> = BTreeMap::new();
         for e in &doc.entries {
             let g = &e.entry;
-            if !engine::invariants::is_stock_account(chart, &g.cr)
-                || engine::invariants::is_stock_account(chart, &g.dr)
+            if !module_sdk_ledger::invariants::is_stock_account(chart, &g.cr)
+                || module_sdk_ledger::invariants::is_stock_account(chart, &g.dr)
             {
                 continue;
             }

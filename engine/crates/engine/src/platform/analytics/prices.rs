@@ -73,6 +73,56 @@ fn record(object: &str, value: serde_json::Value) -> Result<PriceRecord> {
         .map_err(|e| Error::internal(format!("ціна об'єкта витрат {object}: {e}")))
 }
 
+/// What prevents a dated record of the cost object `object` in `org`: it must be an analytic object
+/// of a type that may be a cost object, not a group and not of another organization. The errors are
+/// on the field `costObject`.
+pub(super) fn cost_object_errors(
+    read: &crate::ctx::ReadCtx<'_>,
+    org: &Id,
+    object: AnyItemRef,
+) -> Result<Vec<FieldError>> {
+    let Some(port) = super::resolve::port_of(read.app()).copied() else {
+        return Err(Error::internal(
+            "ціна об'єкта витрат: облікове ядро не зареєструвало аналітику",
+        ));
+    };
+    let mut errors = Vec::new();
+    match read.catalog_item_opt(&object.id())? {
+        None => errors.push(FieldError::new("costObject", "Немає такого об'єкта витрат")),
+        Some(item) if item.catalog_type != port.object_catalog => errors.push(FieldError::new(
+            "costObject",
+            format!("«{}» — не об'єкт аналітики", item.name),
+        )),
+        Some(item) if item.org.is_some_and(|o| o != *org) => errors.push(FieldError::new(
+            "costObject",
+            "Об'єкт витрат належить іншій організації",
+        )),
+        Some(item) if item.is_group => errors.push(FieldError::new(
+            "costObject",
+            format!("«{}» — група об'єктів: оберіть об'єкт", item.name),
+        )),
+        Some(item) => {
+            let facts = match item.subtype.as_deref() {
+                Some(code) => {
+                    let ty = super::AnalyticTypeCode::parse(code).map_err(Error::internal)?;
+                    (port.type_facts)(read, &ty)?
+                }
+                None => None,
+            };
+            if !facts.is_some_and(|f| f.may_be_cost_object) {
+                errors.push(FieldError::new(
+                    "costObject",
+                    format!(
+                        "«{}» — значення виду, що не є об'єктом витрат: виду потрібна ознака «Може бути об'єктом витрат»",
+                        item.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(errors)
+}
+
 /// Writes the price of `object` in `org` effective from `from` (`None` means no price from that
 /// date; the period lock rejects a closed date). The object must be an analytic object of a type
 /// that may be a cost object, not a group and not of another organization, and the price must be
@@ -84,51 +134,7 @@ pub(crate) fn set(
     object: AnyItemRef,
     price: Option<Amount>,
 ) -> Result<()> {
-    let Some(port) = super::resolve::port_of(ctx.app()).copied() else {
-        return Err(Error::internal(
-            "ціна об'єкта витрат: облікове ядро не зареєструвало аналітику",
-        ));
-    };
-    let mut errors = Vec::new();
-    {
-        let read = ctx.read();
-        match read.catalog_item_opt(&object.id())? {
-            None => errors.push(FieldError::new("costObject", "Немає такого об'єкта витрат")),
-            Some(item) if item.catalog_type != port.object_catalog => errors.push(FieldError::new(
-                "costObject",
-                format!(
-                    "«{}» — не об'єкт аналітики: ціну задають об'єктам витрат",
-                    item.name
-                ),
-            )),
-            Some(item) if item.org.is_some_and(|o| o != *org) => errors.push(FieldError::new(
-                "costObject",
-                "Об'єкт витрат належить іншій організації",
-            )),
-            Some(item) if item.is_group => errors.push(FieldError::new(
-                "costObject",
-                format!("«{}» — група об'єктів: оберіть об'єкт", item.name),
-            )),
-            Some(item) => {
-                let facts = match item.subtype.as_deref() {
-                    Some(code) => {
-                        let ty = super::AnalyticTypeCode::parse(code).map_err(Error::internal)?;
-                        (port.type_facts)(&read, &ty)?
-                    }
-                    None => None,
-                };
-                if !facts.is_some_and(|f| f.may_be_cost_object) {
-                    errors.push(FieldError::new(
-                        "costObject",
-                        format!(
-                            "«{}» — значення виду, що не є об'єктом витрат: ціну задають лише об'єктам виду з ознакою «Може бути об'єктом витрат»",
-                            item.name
-                        ),
-                    ));
-                }
-            }
-        }
-    }
+    let mut errors = cost_object_errors(&ctx.read(), org, object)?;
     if price.is_some_and(|p| !p.is_positive()) {
         errors.push(FieldError::new(
             "price",

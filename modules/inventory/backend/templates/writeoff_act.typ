@@ -31,17 +31,18 @@
     summary-lines("Відшкодування збитку винною особою", (
       ("Винна особа", d.recovery.person),
       ("Сума до відшкодування", d.recovery.amount),
-      ("Кореспонденція рахунків", d.recovery.accounts),
     ))
   }
   if present(d.conditional) {
     summary-lines("Податкові зобов'язання з ПДВ (п. 198.5 ПКУ)", (
       ("База оподаткування", d.conditional.base),
       ("ПДВ", d.conditional.vat),
-      ("Кореспонденція рахунків", d.conditional.accounts),
       ("Податкова накладна", d.conditional.invoice),
     ))
   }
-  if present(d.conclusion) { info(("Висновок комісії", d.conclusion)) }
+  if d.entries.len() > 0 {
+    summary-lines("Кореспонденція рахунків", d.entries.map(e => (e.at(0), e.at(1))))
+  }
+  if present(d.conclusion) { info((d.conclusionLabel, d.conclusion)) }
   signatures(d.signatures, columns: 2)
 })

@@ -21,14 +21,16 @@
 //!   [`crate::domain::accrual::monthly_amounts`]). For the straight-line method it is (carrying
 //!   amount − residual value) / remaining months; the reducing-balance methods compute a new rate
 //!   on the carrying amount;
-//! * a revaluation (дооцінка / уцінка, П(С)БО 7 п. 16–19) is a base point of the accounting plan
-//!   from the month of the revaluation: the revalued carrying amount over the rest of the useful
-//!   life (the tax plan does not change, ПКУ п. 138.3.1). The module has no document for it; the
-//!   accountant enters it by a manual operation against 411 / 975 / 746.
+//! * a revaluation (дооцінка / уцінка, НП(С)БО 7 п. 16–20) and an impairment loss or its reversal
+//!   (п. 31, 32) are base points of the accounting plan from the month after them: the new carrying
+//!   amount over the rest of the useful life (the tax plan does not change, ПКУ пп. 138.3.1). The
+//!   module has no document for them; the accountant enters them by a manual operation against 411 /
+//!   975 / 746 or 972 / 742.
 
-use engine::prelude::*;
-use engine::typed::{DataTables, FieldSet, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DataTables, FieldSet, TypedRow};
 
+use crate::domain::accelerated::Acceleration;
 use crate::domain::method::Method;
 use crate::domain::term::Months;
 use crate::model::AssetCard;
@@ -130,13 +132,11 @@ impl Estimates {
         decided: Option<Date>,
         draft: <EstimateRow as FieldSet>::Draft,
     ) -> Option<Revision> {
-        let life = |v: Option<i64>| {
-            // saturate: a blank or negative useful life of a draft estimate is no months; the check
-            // of the row rejects it
-            v.and_then(|v| u32::try_from(v).ok())
-                // saturate: a blank or negative useful life of a draft estimate is no months; the
-                // check of the row rejects it
-                .map_or(Months::ZERO, Months::new)
+        // A blank or negative useful life of a draft estimate is no months; the check of the row
+        // rejects it.
+        let life = |v: Option<i64>| match v.map(u32::try_from) {
+            Some(Ok(months)) => Months::new(months),
+            Some(Err(_)) | None => Months::ZERO,
         };
         let e = Estimates {
             method: draft.method?,
@@ -210,6 +210,33 @@ pub struct Base {
     pub output: Qty,
 }
 
+/// How a revaluation or an impairment changed the initial cost and the accumulated depreciation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ValueChange {
+    pub cost: Amount,
+    pub accumulated: Amount,
+}
+
+/// What changed the carrying amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeKind {
+    /// Дооцінка or уцінка against equity (41x), уцінка to expenses (975), or дооцінка to income
+    /// (746) within an earlier уцінка (НП(С)БО 7 п. 16–20).
+    Revaluation,
+    /// A loss of the impairment (972) or its reversal (742; НП(С)БО 7 п. 31, 32).
+    Impairment,
+}
+
+/// What the closing step says about the changes of the value of an asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remark {
+    /// The change of the month was not made on its last day.
+    WithinMonth(Date, ChangeKind),
+    /// The month is the first one of the new rule, and an impairment was entered on the date in a
+    /// month closed by the former rule: the depreciation of the months since it was too small.
+    ImpairedBeforeUpdate(Date),
+}
+
 /// Base points of the accounting and tax plans of a month, and the costs the plans start from
 /// when there is no base point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,6 +246,11 @@ pub struct PlanBases {
     /// Improvements of the month (accounting, tax): their cost is depreciated from the next
     /// month, so they are left out of the cost the month's plan starts from.
     pub improvements: (Amount, Amount),
+    /// The revaluations and the impairment losses of the month: they act from the next month, so
+    /// the month is depreciated as if they were not made (НП(С)БО 7 п. 16, 29).
+    pub changed: ValueChange,
+    /// What the closing of the month says about the changes of the value.
+    pub remarks: [Option<Remark>; 2],
     /// The opening balances of the tax side («Введення залишків необоротних активів»): the
     /// months of depreciation they cover and the accumulated tax depreciation entered. The tax
     /// plan does not catch up the difference between that and the planned amount:
@@ -233,16 +265,20 @@ pub struct PlanBases {
     /// The opening balances of the accounting side: see [`Opening`].
     pub opening: Option<Opening>,
     /// The start of the reporting year of the month, for an asset of the opening balances whose
-    /// reporting year began after them (see [`YearStart`]).
+    /// reporting year began after them, or with a base point of an earlier year (see
+    /// [`YearStart`]).
     pub year_start: Option<YearStart>,
     /// The month is on the special conditions of Дія Сіті and the asset was put into use on them:
     /// the tax depreciation of the month is the accounting one, so that the tax carrying amount on
     /// returning to the general conditions is the accounting one (a provisional decision;
     /// [`crate::queries::special_conditions`]).
     pub tax_follows_accounting: bool,
+    /// The accelerated tax depreciation of п. 43-1 підрозд. 4 розд. XX ПКУ the asset was put into
+    /// use with ([`Acceleration`]).
+    pub acceleration: Option<Acceleration>,
     /// The depreciation of the month is paused: the asset entered it put to a reconstruction,
     /// modernization, completion, additional equipment or conservation (НП(С)БО 7 п. 29 абз. 4;
-    /// [`crate::queries::state::paused_months`]).
+    /// [`crate::queries::book::AssetBook::paused_months`]).
     pub paused: bool,
     /// The number of paused months before the month. They are not months of use, so the rest of the
     /// useful life after the pause is the useful life less the months depreciated (НП(С)БО 7 п. 4).
@@ -311,7 +347,7 @@ mod tests {
     fn rows_round_trip() {
         let e = est(48, 60);
         let p: Period = "2026-05".parse().unwrap();
-        let decided = kernel::parse_date("2026-04-30").ok();
+        let decided = module_sdk_ledger::kernel::parse_date("2026-04-30").ok();
         let back = Estimates::from_row(&e.to_row(Some(p), decided))
             .unwrap()
             .unwrap();

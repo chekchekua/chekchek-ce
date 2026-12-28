@@ -32,19 +32,19 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::document::{BasedOnCheck, Phase};
-use engine::prelude::*;
-use engine::vat;
+use module_sdk_ledger::document::{BasedOnCheck, Phase};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat;
 
 use super::codes::{CUSTOMS_DECLARATION, PURCHASE_RECEIPT};
 use super::common::{GOODS, UAH, contract_currency, doc_vat_mode, qty_by_item, read_doc_lines};
 use super::purchase_receipt::PurchaseReceiptTables;
 use crate::domain::customs::{CustomsAmounts, CustomsInput, compute_customs};
 use crate::model::choice::is_foreign_receipt;
-use engine::core_catalogs::ContractData;
-use engine::kinds::{Currency as CurrencyItem, Warehouse};
-use engine::typed::Currencies;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kinds::{Currency as CurrencyItem, Warehouse};
+use module_sdk_ledger::typed::Currencies;
+use module_sdk_ledger::typed::{
     Account, AnyDocRef, DocDraft, FieldSet, FromBasis, Link, Ref, Remainder, Taken, TypedRow,
 };
 
@@ -53,14 +53,14 @@ use super::purchase_receipt::{PurchaseReceipt, PurchaseReceiptHeader};
 /// The document date field (the generic header field of every document).
 pub(super) const DATE_FIELD: &str = "date";
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
-use engine::vat::VatRate;
-use kernel::Currency;
-use kernel::{CurAmount, FxRate, Percent};
 pub use model::{
     CustomsDeclaration, CustomsDeclarationHeader, CustomsDeclarationTables, CustomsFillParams,
     CustomsGoodsRow, CustomsTotals,
 };
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kernel::{CurAmount, FxRate, Percent};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::vat::VatRate;
 
 /// Why a receipt cannot be the base document of a declaration: it is not an import.
 const NOT_IMPORT: &str = "Митну декларацію (імпорт) вводять на підставі надходження імпортних товарів: за договором у валюті або від постачальника-нерезидента. Це надходження — від резидента за гривневим договором, митних платежів за ним немає.";
@@ -72,7 +72,7 @@ const FULLY_DECLARED: &str = "Усі товари цього надходжен�
 const NOT_POSTED: &str = "Спершу проведіть надходження товарів: мито й акциз включаються до собівартості вже оприбуткованої партії.";
 
 /// Default account of settlements with the customs.
-pub const DEFAULT_CUSTOMS_ACCOUNT: &str = engine::acc::OTHER_DEBTORS.code();
+pub const DEFAULT_CUSTOMS_ACCOUNT: &str = module_sdk_ledger::acc::OTHER_DEBTORS.code();
 
 /// The accounts accepted for settlements with the customs: only 377 «Розрахунки з іншими
 /// дебіторами». Customs payments (duty, import VAT) are payments to the budget through the customs,
@@ -80,7 +80,7 @@ pub const DEFAULT_CUSTOMS_ACCOUNT: &str = engine::acc::OTHER_DEBTORS.code();
 /// виданих іншим підприємствам», 377 — «розрахунки за іншими операціями». On 371 the customs would
 /// become a supplier in the settlements register (the state of settlements, the reconciliation act,
 /// the split of payments onto 631).
-pub const CUSTOMS_ACCOUNTS: &[&str] = &[engine::acc::OTHER_DEBTORS.code()];
+pub const CUSTOMS_ACCOUNTS: &[&str] = &[module_sdk_ledger::acc::OTHER_DEBTORS.code()];
 
 /// Header and rate data of a declaration derived from its receipt.
 pub(super) struct Basis {
@@ -93,7 +93,7 @@ pub(super) struct Basis {
 /// The first receipt of a declaration ([`receipt_id`]): its contract is the contract of every
 /// receipt of the declaration (Положення № 450 п. 17), so the currency and the rate are its.
 pub(super) fn receipt_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<Document>> {
     match receipt_id(doc)? {
@@ -124,7 +124,7 @@ pub fn receipt_ids(doc: &Document) -> Result<Vec<Id>> {
 }
 
 /// The receipts of a declaration ([`receipt_ids`]) that exist and are receipts.
-fn receipts_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Document>> {
+fn receipts_of(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Document>> {
     let mut out = Vec::new();
     for id in receipt_ids(doc)? {
         if let Some(r) = ctx
@@ -137,7 +137,7 @@ fn receipts_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Doc
     Ok(out)
 }
 
-pub(super) fn basis(ctx: &dyn engine::BoundedReads, receipt: Document) -> Result<Basis> {
+pub(super) fn basis(ctx: &dyn module_sdk_ledger::BoundedReads, receipt: Document) -> Result<Basis> {
     let h = PurchaseReceiptHeader::F;
     let warehouse = receipt.header.read(h.warehouse)?;
     let (currency, currency_id) = match receipt.header.read(h.contract)? {
@@ -162,28 +162,28 @@ pub(super) fn basis(ctx: &dyn engine::BoundedReads, receipt: Document) -> Result
 pub(super) fn customs_account(account: Option<&Account>) -> Account {
     account
         .cloned()
-        .unwrap_or_else(|| engine::acc::OTHER_DEBTORS.account())
+        .unwrap_or_else(|| module_sdk_ledger::acc::OTHER_DEBTORS.account())
 }
 
 /// The NBU rate of the currency `currency` (the currency code of the receipt's contract) in force
 /// on `date`, that is, at 0 hours of the day the declaration is filed (Митний кодекс ст. 3¹ ч. 1;
 /// ПКУ п. 39¹.1): the last rate set on or before the date, with the date of its record
-/// ([`engine::fx::fx_rate_on`], the rule of every currency document); 1 for the hryvnia. `None` if
-/// no rate is set at all: the hryvnias of the declaration are then unknown, not zero
+/// ([`module_sdk_ledger::fx::fx_rate_on`], the rule of every currency document); 1 for the hryvnia.
+/// `None` if no rate is set at all: the hryvnias of the declaration are then unknown, not zero
 /// ([`missing_rate_text`]).
 pub(super) fn fx_rate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     currency: &str,
     date: Date,
 ) -> Result<Option<FxRate>> {
     let code = Currency::parse(currency.trim()).map_err(|e| Error::validation(e.to_string()))?;
-    engine::fx::fx_rate_on(ctx, code, date)
+    module_sdk_ledger::fx::fx_rate_on(ctx, code, date)
 }
 
 /// The text for when there is no NBU rate of `currency` on or before `date`: it tells the
 /// accountant what to do (the warning of the draft and the posting error on the field «Курс»).
 pub(super) fn missing_rate_text(currency: &str, date: Date) -> String {
-    let date = kernel::format_date_ua(date);
+    let date = module_sdk_ledger::kernel::format_date_ua(date);
     format!(
         "Курс НБУ валюти {currency} на {date} не встановлено: митна вартість перераховується в гривні за курсом НБУ на дату декларації (ст. 3¹ Митного кодексу, п. 39¹.1 ПКУ). Задайте курс НБУ на дату {date} у розділі «Банк і каса» → «Курси валют»."
     )
@@ -197,26 +197,26 @@ pub(super) fn missing_rate_text(currency: &str, date: Date) -> String {
 /// This is the same rule as `engine.rate_for_currency_operation`; the declaration posts no currency
 /// entries, so that rule does not see it.
 pub(super) fn stale_rate_text(
-    cal: &engine::calendar::NormCalendar,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
     rate: FxRate,
     date: Date,
 ) -> Option<String> {
     let set = rate.valid_from()?;
-    let due = engine::fx::fresh_rate_since(cal, date);
+    let due = module_sdk_ledger::fx::fresh_rate_since(cal, date);
     if set >= due {
         return None;
     }
-    let date = kernel::format_date_ua(date);
+    let date = module_sdk_ledger::kernel::format_date_ua(date);
     Some(format!(
         "Курс НБУ валюти {cur} на {date} не завантажено: митну вартість перераховано за останнім відомим курсом {rate} від {set}. Задайте курс НБУ на дату {date} у розділі «Банк і каса» → «Курси валют».",
         cur = rate.currency(),
         rate = rate.rate().to_string().replace('.', ","),
-        set = kernel::format_date_ua(set),
+        set = module_sdk_ledger::kernel::format_date_ua(set),
     ))
 }
 
 /// The rate warning of a draft declaration: no rate at all, or a stale one.
-fn rate_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn rate_warning(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
     let Some(receipt) = receipt_of(ctx, doc)?.filter(|r| r.doc_type == PURCHASE_RECEIPT) else {
         return Ok(Vec::new());
     };
@@ -227,10 +227,14 @@ fn rate_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<No
             TradeNotice::CustomsRateMissing,
             field.error(missing_rate_text(&b.currency, doc.date)),
         )],
-        Some(rate) => stale_rate_text(&engine::calendar::NormCalendar::load(ctx)?, rate, doc.date)
-            .map(|text| Notice::on(TradeNotice::CustomsRateStale, field.error(text)))
-            .into_iter()
-            .collect(),
+        Some(rate) => stale_rate_text(
+            &module_sdk_ledger::calendar::NormCalendar::load(ctx)?,
+            rate,
+            doc.date,
+        )
+        .map(|text| Notice::on(TradeNotice::CustomsRateStale, field.error(text)))
+        .into_iter()
+        .collect(),
     })
 }
 
@@ -307,17 +311,20 @@ pub(super) fn row_vat_rate(rates: &vat::VatRates, rate: Option<VatRate>) -> Resu
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     // The receipt, the rate and the quantity of a row.
     m.derive_rule(
         ROW_RECEIPT,
-        engine::meta::derived::or_gone(derive_row_receipt),
+        module_sdk_ledger::meta::derived::or_gone(derive_row_receipt),
     );
     m.derive_rule(
         ROW_RATE,
-        engine::meta::derived::or_undecided(derive_row_rate),
+        module_sdk_ledger::meta::derived::or_undecided(derive_row_rate),
     );
-    m.derive_rule(ROW_QTY, engine::meta::derived::or_undecided(derive_row_qty));
+    m.derive_rule(
+        ROW_QTY,
+        module_sdk_ledger::meta::derived::or_undecided(derive_row_qty),
+    );
     m.document(CustomsDeclarationType)
         .moves_stock()
         .typed::<CustomsDeclaration>()
@@ -332,7 +339,7 @@ impl FromBasis<PurchaseReceipt> for CustomsDeclaration {
     fn from_basis(
         basis: &DocDraft<PurchaseReceipt>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         fill_from_receipt(ctx, basis, doc)?;
@@ -359,7 +366,7 @@ impl DocumentType for CustomsDeclarationType {
     /// is cheap).
     fn command_params(
         &self,
-        _ctx: &dyn engine::BoundedReads,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         method: &str,
     ) -> Result<Option<Value>> {
@@ -380,7 +387,7 @@ impl DocumentType for CustomsDeclarationType {
     /// applies to a batch already received into stock.
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         if src.doc_type != PURCHASE_RECEIPT {
@@ -397,7 +404,11 @@ impl DocumentType for CustomsDeclarationType {
         Ok(BasedOnCheck::available().needs_post().reason(NOT_POSTED))
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = CustomsDeclarationHeader::F;
         // The customs settlement account is the `default_value` 377, and the receipt of a new row
         // is derived ([`ROW_RECEIPT`]). When a receipt is chosen in a row of a declaration that has
@@ -411,31 +422,29 @@ impl DocumentType for CustomsDeclarationType {
         if without_goods
             && let Some(r) = receipt_of(ctx, doc)?.filter(|r| r.doc_type == PURCHASE_RECEIPT)
         {
-            let receipt = engine::typed::draft_in::<PurchaseReceipt>(r, &Currencies::of(ctx));
+            let receipt =
+                module_sdk_ledger::typed::draft_in::<PurchaseReceipt>(r, &Currencies::of(ctx));
             fill_from_receipt(ctx, &receipt, doc)?;
         }
         let basis = match receipt_of(ctx, doc)? {
             Some(r) if r.doc_type == PURCHASE_RECEIPT => Some(basis(ctx, r)?),
             _ => None,
         };
-        let mut rate = Some(FxRate::uah());
-        if let Some(b) = &basis {
-            // The warehouse of the receipts; of different ones — blank (each row has its own).
-            let mut warehouse = b.warehouse;
-            for r in receipts_of(ctx, doc)? {
-                if r.header.read(PurchaseReceiptHeader::F.warehouse)? != b.warehouse {
-                    warehouse = None;
-                }
-            }
-            match warehouse {
-                Some(w) => doc.header.write(f.warehouse, w),
-                None => doc.header.unset(f.warehouse),
-            }
-            doc.header.write_opt(f.currency, b.currency_id);
-            rate = fx_rate(ctx, &b.currency, doc.date)?;
-        }
-        // With no rate, the rate and the hryvnias stay blank, not zero (the field shows a warning,
-        // and posting gives an error).
+        // The warehouse, the currency and the rate come from the receipt. While no row names one
+        // (its field was cleared to choose another), they are unknown, not those of the receipt the
+        // rows named before; the posting asks for the receipt under its field.
+        let (warehouse, currency, rate) = match &basis {
+            Some(b) => (
+                common_warehouse(ctx, doc, b)?,
+                b.currency_id,
+                fx_rate(ctx, &b.currency, doc.date)?,
+            ),
+            None => (None, None, None),
+        };
+        doc.header.write_opt(f.warehouse, warehouse);
+        doc.header.write_opt(f.currency, currency);
+        // With no rate, the rate and the hryvnias stay blank, not zero (with a receipt the field
+        // shows a warning, and posting gives an error).
         match rate {
             Some(r) => doc.header.write(f.rate, r.rate()),
             None => doc.header.unset(f.rate),
@@ -472,39 +481,14 @@ impl DocumentType for CustomsDeclarationType {
             row.write(g.duty, a.duty);
             row.write(g.vat_base, a.base);
             row.write(g.vat, a.vat);
-            totals.customs_value += a.customs_value;
-            totals.duty += a.duty;
-            totals.excise += a.excise;
-            totals.base += a.base;
-            totals.vat += a.vat;
+            totals += a;
         }
-        let t = CustomsTotals::F;
-        if rate.is_none() {
-            for field in [
-                t.customs_value,
-                t.duty,
-                t.excise,
-                t.vat_base,
-                t.vat,
-                t.total,
-            ] {
-                doc.totals.unset(field);
-            }
-            return Ok(());
-        }
-        doc.totals.write(t.customs_value, totals.customs_value);
-        doc.totals.write(t.duty, totals.duty);
-        doc.totals.write(t.excise, totals.excise);
-        doc.totals.write(t.vat_base, totals.base);
-        doc.totals.write(t.vat, totals.vat);
-        // Customs payments of the declaration.
-        doc.totals
-            .write(t.total, totals.duty + totals.excise + totals.vat);
+        write_totals(doc, rate.is_some().then_some(totals));
         Ok(())
     }
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -530,7 +514,10 @@ impl DocumentType for CustomsDeclarationType {
 /// receipt (П(С)БО 21 п. 5). Usually the dates coincide (the goods are received on the day of
 /// customs clearance), so a different rate most often means a wrong date of the declaration. It
 /// does not block: the declaration may be filed on another day.
-fn rate_differs_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn rate_differs_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     for receipt in receipts_of(ctx, doc)? {
         out.extend(rate_differs_of(ctx, doc, receipt)?);
@@ -540,7 +527,7 @@ fn rate_differs_warning(ctx: &dyn engine::BoundedReads, doc: &Document) -> Resul
 
 /// [`rate_differs_warning`] of one receipt of the declaration.
 fn rate_differs_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     receipt: Document,
 ) -> Result<Vec<Notice>> {
@@ -568,10 +555,10 @@ fn rate_differs_of(
             format!(
                 "Курс НБУ {cur} на дату декларації {date} — {own}, а надходження {num} від {rdate} оприбутковано за курсом {theirs}: митна вартість рахується за курсом на день подання митної декларації (ст. 3¹ Митного кодексу, п. 39¹.1, 190.1 ПКУ). Перевірте дату декларації — зазвичай це дата митного оформлення, якою оприбутковано товар.",
                 cur = b.currency,
-                date = kernel::format_date_ua(doc.date),
+                date = module_sdk_ledger::kernel::format_date_ua(doc.date),
                 own = ua(own),
                 num = b.receipt.number,
-                rdate = kernel::format_date_ua(b.receipt.date),
+                rdate = module_sdk_ledger::kernel::format_date_ua(b.receipt.date),
                 theirs = ua(theirs),
             ),
         ),
@@ -586,7 +573,7 @@ fn rate_differs_of(
 /// declaration cannot clear is the error of the parameter `receipt`, with the reason «Ввести на підставі» gives ([`DocumentType::based_on_check`]): not
 /// an import, not posted, every item already declared by the other declarations.
 pub fn fill_by_receipt(
-    ctx: &dyn engine::InteractiveReads,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
     doc: &mut Document,
     receipt: &Id,
 ) -> Result<()> {
@@ -625,7 +612,7 @@ pub fn fill_by_receipt(
             kept.push(row.clone());
         }
     }
-    let basis = engine::typed::draft_in::<PurchaseReceipt>(src, &Currencies::of(ctx));
+    let basis = module_sdk_ledger::typed::draft_in::<PurchaseReceipt>(src, &Currencies::of(ctx));
     fill_from_receipt(ctx, &basis, doc)?;
     kept.append(doc.rows_mut(GOODS));
     doc.tables.insert(GOODS.to_string(), kept);
@@ -639,7 +626,7 @@ pub fn fill_by_receipt(
 /// choosing the receipt in a row of a declaration without goods (`fill`). The rows of the receipt
 /// are read strictly, with the currencies of its amounts.
 fn fill_from_receipt(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     basis: &DocDraft<PurchaseReceipt>,
     doc: &mut Document,
 ) -> Result<()> {
@@ -692,7 +679,7 @@ fn fill_from_receipt(
 /// posted document is never marked for deletion (the mark unposts it), so the posted ones of the
 /// index are all of them.
 pub fn declarations_of_receipt(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     receipt: &Id,
 ) -> Result<Vec<Document>> {
     let path = format!("{GOODS}.{}", CustomsGoodsRow::F.receipt.name());
@@ -707,7 +694,7 @@ pub fn declarations_of_receipt(
 /// What the posted declarations of `receipt` other than `except` declared, by item: the quantity
 /// and the invoice value (a number in the currency of the contract).
 pub(super) fn declared_of_receipt(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     receipt: &AnyDocRef,
     except: &AnyDocRef,
 ) -> Result<BTreeMap<Id, (Qty, Amount)>> {
@@ -717,7 +704,7 @@ pub(super) fn declared_of_receipt(
         if d.id == except.id() {
             continue;
         }
-        let draft = engine::typed::draft_in::<CustomsDeclaration>(d, &currencies);
+        let draft = module_sdk_ledger::typed::draft_in::<CustomsDeclaration>(d, &currencies);
         for row in &draft.tables.goods {
             let Some(item) = row.item else {
                 continue;
@@ -754,7 +741,7 @@ fn left(received: Qty, declared: Option<&(Qty, Amount)>) -> (Qty, Amount) {
 /// declarations other than `except` (the declaration being filled, or the receipt itself to exclude
 /// none).
 fn fully_declared(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     receipt: &Document,
     except: &AnyDocRef,
 ) -> Result<bool> {
@@ -777,12 +764,12 @@ pub const ROW_RECEIPT: &str = "trade.customsRowReceipt";
 /// [`ROW_RECEIPT`] for the row of `scope`.
 fn derive_row_receipt(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let field = CustomsGoodsRow::F.receipt.name();
     if let Some(own) = scope
         .value(CustomsGoodsRow::F.receipt)
-        .filter(|v| !engine::meta::derived::blank(v))
+        .filter(|v| !module_sdk_ledger::meta::derived::blank(v))
     {
         return Ok(Some(own.clone()));
     }
@@ -793,7 +780,10 @@ fn derive_row_receipt(
         .flatten()
         .enumerate()
         .filter(|(i, _)| Some(*i) != scope.row_index)
-        .find_map(|(_, r)| r.get(field).filter(|v| !engine::meta::derived::blank(v)))
+        .find_map(|(_, r)| {
+            r.get(field)
+                .filter(|v| !module_sdk_ledger::meta::derived::blank(v))
+        })
         .cloned();
     if named.is_some() {
         return Ok(named);
@@ -819,8 +809,8 @@ pub const ROW_QTY: &str = "trade.customsRowQty";
 /// The item card of the row of `scope`.
 fn row_item(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
-) -> Result<Option<engine::catalog::CatalogItem>> {
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
+) -> Result<Option<module_sdk_ledger::catalog::CatalogItem>> {
     // A damaged item of the row is the error of the field.
     let item = match scope.row {
         Some(r) => r.read(CustomsGoodsRow::F.item)?,
@@ -835,25 +825,27 @@ fn row_item(
 /// [`ROW_RATE`] for the row of `scope`.
 fn derive_row_rate(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (Some(item), Some(date)) = (row_item(ctx, scope)?, scope.date) else {
         return Ok(None);
     };
     // Takes the card's rate; a card without one takes the basic rate on the date of the declaration
-    // (the rule of `engine::vat::item_rate`). The list of rates is read only for a card without its
-    // own rate, because a derived field is recalculated on every change of the form.
+    // (the rule of `module_sdk_ledger::vat::item_rate`). The list of rates is read only for a card
+    // without its own rate, because a derived field is recalculated on every change of the form.
     let rate = match vat::supply::card_rate(&item)? {
         Some(own) => own,
         None => vat::VatRates::on(ctx, date)?.standard()?,
     };
-    Ok(Some(engine::typed::FieldValue::write_value(&rate)))
+    Ok(Some(module_sdk_ledger::typed::FieldValue::write_value(
+        &rate,
+    )))
 }
 
 /// [`ROW_QTY`] for the row of `scope`.
 fn derive_row_qty(
     ctx: &ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let Some(item) = row_item(ctx, scope)? else {
         return Ok(None);
@@ -892,9 +884,51 @@ fn derive_row_qty(
                 .get(&item.id)
                 .copied(),
         ),
-        None => (Qty::ZERO, None),
+        // Without the receipt its rest is unknown, not zero.
+        None => return Ok(None),
     };
-    Ok(Some(engine::typed::FieldValue::write_value(
+    Ok(Some(module_sdk_ledger::typed::FieldValue::write_value(
         &left(received, declared.as_ref()).0,
     )))
+}
+
+/// The warehouse of the receipts of a declaration; blank when they have different ones (each row has
+/// its own).
+fn common_warehouse(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    basis: &Basis,
+) -> Result<Option<Ref<Warehouse>>> {
+    for r in receipts_of(ctx, doc)? {
+        if r.header.read(PurchaseReceiptHeader::F.warehouse)? != basis.warehouse {
+            return Ok(None);
+        }
+    }
+    Ok(basis.warehouse)
+}
+
+/// Writes the totals of the declaration; without the rate they stay blank, not zero.
+fn write_totals(doc: &mut Document, totals: Option<CustomsAmounts>) {
+    let t = CustomsTotals::F;
+    let Some(totals) = totals else {
+        for field in [
+            t.customs_value,
+            t.duty,
+            t.excise,
+            t.vat_base,
+            t.vat,
+            t.total,
+        ] {
+            doc.totals.unset(field);
+        }
+        return;
+    };
+    doc.totals.write(t.customs_value, totals.customs_value);
+    doc.totals.write(t.duty, totals.duty);
+    doc.totals.write(t.excise, totals.excise);
+    doc.totals.write(t.vat_base, totals.base);
+    doc.totals.write(t.vat, totals.vat);
+    // Customs payments of the declaration.
+    doc.totals
+        .write(t.total, totals.duty + totals.excise + totals.vat);
 }

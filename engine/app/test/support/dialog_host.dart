@@ -12,7 +12,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/modules/active_modules.dart';
 import 'package:oblik/core/modules/client_module.dart';
 import 'package:oblik/core/providers.dart';
-import 'package:oblik/modules.dart';
+
+import 'test_modules.dart';
+
 import 'package:oblik/core/ui/focus_action_guard.dart';
 import 'package:oblik/core/ui/input_mode/input_mode.dart';
 import 'package:oblik/core/l10n/app_localizations.dart';
@@ -71,7 +73,7 @@ Future<DialogAnswer<T>> openDialog<T>(
 
 /// Pumps [body] on a page of the app's theme and locale with [rpc] as the
 /// server (an empty one by default) and the client modules of
-/// `lib/modules.dart` (or [modules]).
+/// `edition/client/lib/modules.dart` (or [modules]).
 Future<void> pumpHost(
   WidgetTester tester,
   Widget body, {
@@ -92,7 +94,7 @@ Future<void> pumpHost(
       retry: (_, _) => null,
       overrides: [
         rpcProvider.overrideWithValue(rpc ?? FakeRpc()),
-        clientModulesProvider.overrideWithValue(modules ?? clientModules),
+        clientModulesProvider.overrideWithValue(modules ?? testClientModules),
         ...overrides,
       ],
       child: MaterialApp(

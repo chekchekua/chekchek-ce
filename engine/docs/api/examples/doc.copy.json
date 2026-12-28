@@ -81,22 +81,22 @@
       }
     },
     {
-      "name": "Копія Z-звіту не переносить фіскальний номер",
-      "description": "Сценарій «Z-звіт — перевірки підсумків, дат повернень і фіскальних номерів», крок 9 «Копія Z-звіту не переносить фіскальний номер»",
+      "name": "Копія — незаписана чернетка з тими самими рядками",
+      "description": "Сценарій «Списання — рахунок і стаття за підставою, вид запасу, помилки заповнення і винна особа», крок 18 «Копія — незаписана чернетка з тими самими рядками»",
       "params": [
         {
           "name": "id",
-          "value": "$z1"
+          "value": "$gl"
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "id": "$id8",
-          "type": "retail.sales_report",
+          "id": "$id11",
+          "type": "inventory.stock_writeoff",
           "org": "$org",
           "number": "",
-          "date": "2026-12-01",
+          "date": "2026-03-31",
           "seq": 0,
           "status": "DRAFT",
           "deletionMark": false,
@@ -104,40 +104,55 @@
           "basedOn": null,
           "comment": "",
           "header": {
-            "store": "$store",
-            "prroFiscalNumber": "4000123456",
-            "salesCash": "500.00",
-            "store$": "Магазин"
+            "reason": "OVERHEAD",
+            "warehouse": "$wh",
+            "derivedValues": {
+              "conditionalSupply": false
+            },
+            "conditionalSupply": false,
+            "warehouse$": "Основний склад",
+            "reason$": "Загальновиробничі потреби",
+            "culpablePerson$role": "CULPABLE_PERSON",
+            "culpablePerson$role$": "Винна особа",
+            "recipient$role": "DONEE",
+            "recipient$role$": "Отримувач запасів"
           },
           "tables": {
-            "taxes": [],
             "goods": [
               {
-                "item": "$b",
-                "qty": "10.000",
-                "amount": "500.00",
-                "derivedValues": {
-                  "vatRate": "20"
+                "item": "$gloves",
+                "qty": "2.000",
+                "expense": {
+                  "account": "91",
+                  "analytics": {
+                    "expense_item": "$expense_item:overhead_materials",
+                    "division": "$shop"
+                  }
                 },
-                "vatRate": "20",
-                "sale": "500.00",
-                "vat": "83.33",
-                "item$": "Товар Б",
-                "vatRate$": "20%"
+                "derivedValues": {
+                  "expense": {
+                    "account": "91",
+                    "analytics": {
+                      "expense_item": "$expense_item:overhead_materials",
+                      "division": "$shop"
+                    }
+                  }
+                },
+                "amount": "30.00",
+                "item$": "Рукавиці робочі",
+                "expense.analytics.division$": "Цех №1",
+                "expense.analytics.expense_item$": "Матеріали на загальновиробничі потреби",
+                "expense$": "91, Цех №1, Матеріали на загальновиробничі потреби"
               }
             ],
-            "returns": [],
-            "checkDays": []
+            "naturalLoss": [],
+            "commission": []
           },
           "totals": {
-            "sales": "500.00",
-            "returns": "0.00",
-            "vat": "83.33",
-            "sale": "500.00",
-            "total": "500.00"
+            "total": "30.00"
           },
           "parties": [],
-          "typeLabel": "Звіт про роздрібні продажі (Z-звіт)",
+          "typeLabel": "Списання товарів",
           "org$": "ТОВ «Тестова організація»",
           "availableActions": [
             {
@@ -157,22 +172,16 @@
           "fieldStates": {
             "number": {
               "readOnly": true
-            },
-            "goods/0/unitCodes": {
-              "visible": false
-            },
-            "goods/0/unitCodesConfirmed": {
-              "visible": false
             }
           }
         },
         "x-truncated": {
-          "/availableActions": 5
+          "/availableActions": 4
         }
       },
       "x-source": {
-        "case": "retail/z-report-validation",
-        "step": 9,
+        "case": "inventory/writeoff-reasons-and-validation",
+        "step": 18,
         "implicit": false
       }
     }

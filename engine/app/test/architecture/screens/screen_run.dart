@@ -19,8 +19,16 @@ import '../../support/screen_fixtures.dart';
 import '../../support/test_app.dart';
 
 /// The window sizes of the run: the smallest a laptop leaves and a common
-/// monitor.
-const runWindows = [Size(1280, 700), Size(1920, 1080)];
+/// monitor. With `SCREENS_WINDOWS=all` also a middle one and a large one, for a
+/// change of the shared layout.
+final runWindows = [
+  const Size(1280, 700),
+  const Size(1920, 1080),
+  if (Platform.environment['SCREENS_WINDOWS'] == 'all') ...const [
+    Size(1440, 900),
+    Size(2560, 1440),
+  ],
+];
 
 /// A screen of the run.
 class ScreenCase {

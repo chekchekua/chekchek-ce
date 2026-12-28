@@ -2,14 +2,14 @@
 //! п. 16¹ підрозд. 10 розд. XX ПКУ): the rate from the status, 15 % on the income over the limit of
 //! the month, holidays (п. 295.5 ПКУ; for the levy, пп. 1.13 п. 16¹) and exemptions.
 
-use engine::prelude::*;
-use kernel::{OnDate, dates};
+use module_sdk_ledger::kernel::{OnDate, dates};
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 
 use crate::model::dated::{MonthStatus, PreStartFacts, PreStartMonth};
 use crate::model::rates::YearRates;
 use crate::model::status::{self, CombatRelief, FopStatus, Group, StatusReason, Timeline};
-use crate::queries::income::income_by_rows_as_of;
+use crate::queries::income::{Known, income_by_rows_as_of};
 use crate::registers::fop_holiday::HolidayKind;
 
 /// A month of the fixed single tax or military levy of groups 1–2.
@@ -135,17 +135,17 @@ pub fn fixed_month(
     timeline: &Timeline,
     period: Period,
 ) -> Result<MonthStatus<FixedMonth>> {
-    fixed_month_as_of(ctx, org, timeline, period, None)
+    fixed_month_as_of(ctx, org, timeline, period, Known::ALL)
 }
 
-/// [`fixed_month`] with the refunds of the advances of the month recorded up to `known_through`
-/// (`queries::income::attributed_rows`), so a closing step sees the data of its period.
+/// [`fixed_month`] with the `known` later changes of the income of the month
+/// (`queries::income::attributed_rows`): a closing step sees the data of its period.
 pub fn fixed_month_as_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     period: Period,
-    known_through: Option<Date>,
+    known: Known,
 ) -> Result<MonthStatus<FixedMonth>> {
     let s = match fixed_status(timeline, period) {
         MonthStatus::InForce(s) => s.into_value(),
@@ -200,7 +200,7 @@ pub fn fixed_month_as_of(
     } else {
         None
     };
-    let rows = income_by_rows_as_of(ctx, org, timeline, a, b, known_through)?;
+    let rows = income_by_rows_as_of(ctx, org, timeline, a, b, known)?;
     let excess = rows.g1_15 + rows.g2_15;
     Ok(MonthStatus::InForce(FixedMonth {
         period,
@@ -209,7 +209,7 @@ pub fn fixed_month_as_of(
         single_tax: if holiday.is_some() || tax_exempt.is_some() {
             Amount::ZERO
         } else {
-            s.fixed_rate
+            s.monthly_rate(&year)
         },
         excess_tax: YearRates::tax(excess, year.rate_excess),
         military_levy: if levy_exempt.is_some() {

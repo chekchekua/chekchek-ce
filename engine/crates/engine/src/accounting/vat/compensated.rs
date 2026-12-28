@@ -51,15 +51,43 @@ use crate::accounting::caps::Cap;
 use crate::accounting::invariants::notices::EngineVatNotice;
 use crate::accounting::ports::{CompensatingTiming, PurchaseCredit, PurchaseTaxInvoices};
 use crate::accounting::settlements::Side;
+use crate::accounting::stock::method_of;
 use crate::accounting::stock::register::StockRecord;
-use crate::accounting::stock::vat_parts::{IssueKind, Pool, StockParts, Taken};
+use crate::accounting::stock::vat_parts::{IssueKind, Pool, StockParts};
 use crate::accounting::tax_profile::TaxProfileReadExt;
 use crate::error::Result;
+use crate::kinds::Item;
 use crate::notice::Notice;
 use crate::platform::document::Document;
 use crate::platform::ledger::registers::{DimFilter, MovementQuery};
 use crate::posting::PostingReads;
 use crate::posting::memo::CallMemo;
+use crate::typed::Ref;
+
+mod average;
+mod loss;
+mod origin;
+mod purchased;
+
+use average::AverageParts;
+pub(in crate::accounting::vat) use loss::Losses;
+pub use loss::{
+    LOSS_BY_PURCHASES, LOSS_VAT_ACCOUNT, LossNature, LossPart, LossParts, LossRow,
+    REDUCED_RATE_RISK, base_of_pool, is_reduced, loss_by_rate, loss_by_receipts, loss_mark,
+    loss_rate, loss_rows, loss_vat_account,
+};
+pub use origin::{issued_parts, received_parts};
+pub use purchased::{ByRate, IssuedPurchase, MadeInto, issued_purchases, service_purchases};
+
+/// The liabilities on an own product supplied untaxed take the purchases with VAT in it, each at the
+/// rate of its purchase ([`super::conditional::with_purchases`]). Formerly the base was all the
+/// materials of the planned cost, at the rate of the card of the product.
+pub const PRODUCT_BASE_BY_PURCHASES: crate::rule_start::ChangedRule =
+    crate::rule_start::ChangedRule {
+        code: "engine.product_base_by_purchases",
+        change: "податкові зобов'язання на власну продукцію рахуються від куплених із ПДВ матеріалів і послуг, кожен за ставкою придбання",
+        given_in: &[crate::rule_start::GivenIn::VatReturn],
+    };
 
 /// The goods of an organization bought with the input VAT compensated at the purchase, per item:
 /// `(date, quantity)` in date order ([`PurchaseTaxInvoices::compensated_goods`]). The goods bought
@@ -512,87 +540,11 @@ fn issued(layers: &[Layer], qty: Qty) -> Vec<Layer> {
     out
 }
 
-/// Whether the stock of `org` is valued by FIFO on `on` (НП(С)БО 9 п. 16): then the units of an
+/// Whether `item` of `org` is valued by FIFO on `on` (НП(С)БО 9 п. 16): then the units of an
 /// untaxed use are those the stock writes off.
-pub(super) fn is_fifo(ctx: &dyn PostingReads, org: &Id, on: Date) -> Result<bool> {
-    use crate::accounting::policy::PolicyReadExt;
-    Ok(ctx.policy(org, on)?.inventory_method == crate::InventoryMethod::Fifo)
-}
-
-/// The parts of an item's stock in an organization under the weighted average cost. The stock keeps
-/// no batches (НП(С)БО 9 п. 18, 19), so an untaxed use takes the goods bought with the credit,
-/// without VAT, of ст. 199 and with the credit pending in the proportion they are in the stock on
-/// its day, after the goods bought for an untaxed use, which go first. The parts are [`StockParts`]
-/// of the core, replayed over the movements of `stock` of the item in all the warehouses of the
-/// organization in their order («залишок номенклатури»: an internal transfer changes nothing), with
-/// every issue, a taxed one too, taking its proportion.
-struct AverageParts {
-    parts: StockParts,
-    /// The purchases with VAT whose goods are kept apart while their credit may be pending at a use
-    /// ([`Pool::Pending`]), with the date their tax invoice was registered (`None` if not yet).
-    pending: Vec<(Id, Option<Date>)>,
-    /// What the issues of a document took (a return by a customer brings it back).
-    issued: BTreeMap<Id, Taken>,
-}
-
-/// What a movement of `stock` of the item is for the parts ([`AverageParts`]), in replay order
-/// within a document: its untaxed uses first (as the rows of the document see the stock at its
-/// posting, [`DocParts`]), then its receipts, then its other issues.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StepGroup {
-    Use,
-    Receipt,
-    Issue,
-}
-
-/// The steps of the replay in order (moment, recorder, group, line): the step, its quantity and its
-/// amount at cost ([`AverageParts`]).
-type Steps = BTreeMap<(Moment, Id, StepGroup, i64), (Step, Qty, Amount)>;
-
-/// One step of the replay ([`AverageParts`]).
-#[derive(Debug, Clone)]
-enum Step {
-    /// A receipt by a purchase or otherwise ([`AverageParts::pools_of`]).
-    Receive(ReceiptPools),
-    /// A customer's return of goods from the document (the sale).
-    GiveBack(Id),
-    /// An issue; for a return to the supplier (its batch), it takes the goods of that purchase
-    /// first.
-    Issue(Option<Id>),
-    /// A cost of a purchase entered afterwards (a movement of value only of its batch: «Додаткові
-    /// витрати», a change of the price). It goes to the price of that purchase's credited goods
-    /// when the cost itself was bought with the credit (`with_credit`, a provisional decision).
-    Cost { batch: Id, with_credit: bool },
-    /// The untaxed use of п. 198.5 ПКУ; `taxed` means at a taxed rate (its parts are reported).
-    Use { taxed: bool },
-}
-
-/// The pools the goods of a receipt go to: those bought with VAT to `with_vat`, the rest to
-/// [`Pool::NoVat`], in the proportion of `goods`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReceiptPools {
-    goods: GoodsVat,
-    with_vat: Pool,
-}
-
-impl ReceiptPools {
-    /// Not a purchase, or no VAT module: the rate of the card decides.
-    fn credited() -> ReceiptPools {
-        ReceiptPools {
-            goods: GoodsVat::all_with_vat(),
-            with_vat: Pool::Credited,
-        }
-    }
-
-    /// `qty` units of the receipt and their cost, per pool.
-    fn split(&self, qty: Qty, cost: Amount) -> [(Pool, Qty, Amount); 2] {
-        let (with, without) = self.goods.split(qty);
-        let (cost_with, cost_without) = self.goods.split_cost(cost);
-        [
-            (self.with_vat, with, cost_with),
-            (Pool::NoVat, without, cost_without),
-        ]
-    }
+pub(super) fn is_fifo(ctx: &dyn PostingReads, org: &Id, item: Ref<Item>, on: Date) -> Result<bool> {
+    let method = method_of(ctx, org, item, on)?;
+    Ok(method == crate::InventoryMethod::Fifo)
 }
 
 /// What a receipt that covers units an issue took beyond the stock brings to them for the
@@ -635,7 +587,7 @@ pub(crate) fn cover_credit(
     ctx: &dyn PostingReads,
     org: &Id,
     recorder: crate::typed::AnyDocRef,
-    item: crate::typed::Ref<crate::kinds::Item>,
+    item: Ref<Item>,
     on: Date,
 ) -> Result<Cover> {
     let recorder = &recorder.id();
@@ -804,396 +756,6 @@ fn purchase_dependents(
     Ok(out)
 }
 
-impl AverageParts {
-    /// The parts of `item` of `org` before the document `except` at `at` (its own movements are
-    /// left out, since a posting replaces them).
-    fn before(
-        ctx: &dyn PostingReads,
-        org: &Id,
-        item: crate::typed::Ref<crate::kinds::Item>,
-        (at, except): (Moment, &Id),
-    ) -> Result<AverageParts> {
-        let item = &item.id();
-        Self::replay(
-            ctx,
-            org,
-            crate::typed::Ref::new(*item),
-            (Some(MomentBound::Before(at)), Some(except)),
-            None,
-        )
-    }
-
-    /// The covered parts of every untaxed use of `item` of `org` at a taxed rate, keyed by recorder
-    /// and line, as a replay over all the movements gives them now.
-    fn uses(
-        ctx: &dyn PostingReads,
-        org: &Id,
-        item: crate::typed::Ref<crate::kinds::Item>,
-    ) -> Result<BTreeMap<(Id, i64), Covered>> {
-        let item = &item.id();
-        let mut out = BTreeMap::new();
-        Self::replay(
-            ctx,
-            org,
-            crate::typed::Ref::new(*item),
-            (None, None),
-            Some(&mut out),
-        )?;
-        Ok(out)
-    }
-
-    /// Replays the movements of `stock` of `item` through `through` without the recorder `except`;
-    /// the covered parts of the untaxed uses at a taxed rate go into `uses`.
-    fn replay(
-        ctx: &dyn PostingReads,
-        org: &Id,
-        item: crate::typed::Ref<crate::kinds::Item>,
-        (through, except): (Option<MomentBound>, Option<&Id>),
-        mut uses: Option<&mut BTreeMap<(Id, i64), Covered>>,
-    ) -> Result<AverageParts> {
-        let item = &item.id();
-        // One pass: the credit of every purchase reads the share of ст. 199 of its invoice.
-        let _memo = CallMemo::enter(ctx);
-        let mut requests: BTreeMap<(Id, i64), crate::platform::document::CostingRequest> =
-            BTreeMap::new();
-        for r in ctx.costing_requests(org, None, Some(crate::typed::AnyItemRef(*item)), None)? {
-            if r.request.register == StockRecord::CODE && Some(&r.recorder_id) != except {
-                requests.insert((r.recorder_id, r.request.line_no), r.request);
-            }
-        }
-        let mut q = MovementQuery::new(StockRecord::CODE, *org)
-            .filter(DimFilter::new().eq(StockRecord::F.item.name(), item));
-        if let Some(b) = through {
-            q = q.through(b);
-        }
-        if let Some(e) = except {
-            q = q.exclude_recorder(*e);
-        }
-        // The step and its quantity per (moment, recorder, group, line).
-        let mut steps: Steps = BTreeMap::new();
-        let mut pools: BTreeMap<Id, ReceiptPools> = BTreeMap::new();
-        // The registration of the tax invoice of a purchase kept apart ([`Pool::Pending`]): it
-        // joins the pending ones when its goods arrive.
-        let mut registrations: BTreeMap<Id, Option<Date>> = BTreeMap::new();
-        let mut state = AverageParts {
-            parts: StockParts::default(),
-            pending: Vec::new(),
-            issued: BTreeMap::new(),
-        };
-        let port = ctx.port::<dyn PurchaseTaxInvoices>();
-        for m in ctx.movements(&q)? {
-            let qty = m.row.qty(StockRecord::F.qty.name())?;
-            // The amount at cost of a receipt: the purchase price of its goods.
-            let amount = m.row.amount(StockRecord::F.amount.name())?;
-            if qty.is_zero() {
-                // A value-only movement of a purchase's batch by another document (not the costing,
-                // whose corrections of the written-off cost change no purchase price).
-                let batch = match m.row.dim(StockRecord::F.batch.name()) {
-                    Some(b) => Some(Id::parse(b)?),
-                    None => None,
-                }
-                .filter(|b| *b != m.recorder_id);
-                if let Some(batch) = batch
-                    && m.source != crate::accounting::stock::COSTING
-                    && !amount.is_zero()
-                {
-                    let with_credit = !purchase_without_vat(ctx, &m.recorder_id)?;
-                    let e = steps
-                        .entry((m.moment, m.recorder_id, StepGroup::Receipt, m.line_no))
-                        .or_insert((Step::Cost { batch, with_credit }, Qty::ZERO, Amount::ZERO));
-                    e.2 += if m.sign < 0 { -amount } else { amount };
-                }
-                continue;
-            }
-            let request = requests.get(&(m.recorder_id, m.line_no));
-            let attr = |key: &str| {
-                request
-                    .and_then(|r| r.attrs.as_ref())
-                    .and_then(|a| a.get(key))
-            };
-            let costing = m.source == crate::accounting::stock::COSTING;
-            // An internal transfer leaves the stock of the organization unchanged.
-            if costing && attr(crate::accounting::stock::TRANSFER_TO).is_some() {
-                continue;
-            }
-            let (group, step) = if m.sign > 0 {
-                let own_batch = m
-                    .row
-                    .dim(StockRecord::F.batch.name())
-                    .is_some_and(|b| b == m.recorder_id.to_string());
-                let step = match attr(crate::accounting::stock::RETURN_OF)
-                    .and_then(serde_json::Value::as_str)
-                    .map(Id::parse)
-                {
-                    Some(Ok(sale)) if costing => Step::GiveBack(sale),
-                    Some(_) | None if own_batch && !costing => {
-                        let to = match pools.get(&m.recorder_id) {
-                            Some(p) => *p,
-                            None => {
-                                let (to, pending) = Self::pools_of(
-                                    ctx,
-                                    port,
-                                    &m.recorder_id,
-                                    crate::typed::Ref::new(*item),
-                                )?;
-                                if let Some(registered) = pending {
-                                    registrations.insert(m.recorder_id, registered);
-                                }
-                                pools.insert(m.recorder_id, to);
-                                to
-                            }
-                        };
-                        Step::Receive(to)
-                    }
-                    // An opening balance, a surplus, a production: the rate of the card decides.
-                    Some(_) | None => Step::Receive(ReceiptPools::credited()),
-                };
-                (StepGroup::Receipt, step)
-            } else {
-                let mark = match request {
-                    Some(r) => mark_of(r)?,
-                    None => None,
-                };
-                let use_ = mark.and_then(|mark| match mark.target {
-                    ConditionalTarget::Use(Use::Exempt | Use::NotObject) => {
-                        Some(mark.line.rate.is_taxed())
-                    }
-                    ConditionalTarget::Use(Use::NonBusiness) | ConditionalTarget::FreeSupply(_) => {
-                        None
-                    }
-                });
-                match use_ {
-                    Some(taxed) if costing => (StepGroup::Use, Step::Use { taxed }),
-                    Some(_) | None => {
-                        // A return to the supplier takes the goods of its purchase first.
-                        let batch = match attr(crate::accounting::stock::BATCH)
-                            .and_then(serde_json::Value::as_str)
-                        {
-                            Some(b) => Some(Id::parse(b)?),
-                            None => None,
-                        };
-                        (StepGroup::Issue, Step::Issue(batch))
-                    }
-                }
-            };
-            let e = steps
-                .entry((m.moment, m.recorder_id, group, m.line_no))
-                .or_insert((step, Qty::ZERO, Amount::ZERO));
-            e.1 += qty;
-            e.2 += amount;
-        }
-        for ((moment, recorder, _, line), (step, qty, amount)) in steps {
-            state.settle(moment.date);
-            match step {
-                Step::Receive(to) => {
-                    if let Pool::Pending(p) = to.with_vat
-                        && !state.pending.iter().any(|(x, _)| *x == p)
-                        && let Some(registered) = registrations.get(&p)
-                    {
-                        state.pending.push((p, *registered));
-                    }
-                    for (pool, qty, cost) in to.split(qty, amount) {
-                        state.parts.receive(pool, qty, cost);
-                    }
-                }
-                Step::Cost { batch, with_credit } => {
-                    // A cost with the credit joins the price of the credited goods of its purchase;
-                    // a cost without the credit is no purchase with VAT.
-                    if with_credit
-                        && let Some(to) = pools.get(&batch)
-                        && let pool = state.pool_now(to.with_vat)
-                        && pool.part() == crate::accounting::stock::VatCreditPart::Credited
-                    {
-                        state.parts.add_cost(pool, to.goods.split_even(amount).0);
-                    }
-                }
-                Step::GiveBack(sale) => {
-                    if let Some(taken) = state.issued.get(&sale) {
-                        let back = taken.scaled(qty);
-                        state.parts.give_back(&back);
-                        // For what is not from the sale (more was returned than it took), the card
-                        // decides, at its share of the return amount.
-                        let extra = (qty - back.qty()).max_of(Qty::ZERO);
-                        state
-                            .parts
-                            .receive(Pool::Credited, extra, extra.share_of(qty, amount));
-                    } else {
-                        state.parts.receive(Pool::Credited, qty, amount);
-                    }
-                }
-                Step::Issue(batch) => {
-                    let kinds = match batch.and_then(|b| pools.get(&b)) {
-                        Some(to) => to
-                            .split(qty, Amount::ZERO)
-                            .map(|(pool, qty, _)| (IssueKind::Of(state.pool_now(pool)), qty)),
-                        None => [(IssueKind::Taxed, qty), (IssueKind::Taxed, Qty::ZERO)],
-                    };
-                    for (kind, qty) in kinds {
-                        let taken = state.parts.issue(kind, qty);
-                        state.remember(recorder, &taken);
-                    }
-                }
-                Step::Use { taxed } => {
-                    let taken = state.parts.issue(IssueKind::Untaxed, qty);
-                    if taxed && let Some(out) = uses.as_mut() {
-                        out.insert(
-                            (recorder, line),
-                            state.covered(ctx, org, &taken, moment.date)?,
-                        );
-                    }
-                    state.remember(recorder, &taken);
-                }
-            }
-            // A receipt whose tax invoice was registered by its own month is credited immediately.
-            state.settle(moment.date);
-        }
-        Ok(state)
-    }
-
-    /// The pools that the goods of `item` in the receipt `recorder` go to ([`ReceiptPools`]). Those
-    /// of a purchase bought with VAT: for an untaxed use (the compensated credit), of ст. 199, or
-    /// kept apart while the credit may be pending, with the registration date of its tax invoice
-    /// (`Some(None)`: not registered). Not a purchase, or no VAT module: [`Pool::Credited`].
-    fn pools_of(
-        ctx: &dyn PostingReads,
-        port: Option<&dyn PurchaseTaxInvoices>,
-        recorder: &Id,
-        item: crate::typed::Ref<crate::kinds::Item>,
-    ) -> Result<(ReceiptPools, Option<Option<Date>>)> {
-        let is_purchase = match ctx.document_opt(recorder)? {
-            Some(doc) => ctx
-                .app()
-                .document_has(&doc.doc_type, Cap::Supply(Side::Supplier)),
-            None => false,
-        };
-        if !is_purchase {
-            return Ok((ReceiptPools::credited(), None));
-        }
-        let goods = goods_vat(ctx, recorder, item)?;
-        let to = |with_vat: Pool| ReceiptPools { goods, with_vat };
-        if goods.is_without_vat() {
-            return Ok((to(Pool::NoVat), None));
-        }
-        let Some(port) = port else {
-            return Ok((to(Pool::Credited), None));
-        };
-        Ok(match port.purchase_credit(ctx, recorder)? {
-            PurchaseCredit::Compensated => (to(Pool::Untaxed), None),
-            PurchaseCredit::Mixed {
-                invoice,
-                taxable_share,
-            } => (to(Pool::Mixed(invoice, taxable_share)), None),
-            PurchaseCredit::None => (to(Pool::Pending(*recorder)), Some(None)),
-            PurchaseCredit::Registered { registered } => {
-                (to(Pool::Pending(*recorder)), Some(Some(registered)))
-            }
-        })
-    }
-
-    /// Moves into the credited part the goods of the purchases whose tax invoice was registered by
-    /// the month of `on`: their credit exists for a use from that month.
-    fn settle(&mut self, on: Date) {
-        use chrono::Datelike;
-        let parts = &mut self.parts;
-        self.pending
-            .retain(|(purchase, registered)| match registered {
-                Some(r) if (r.year(), r.month()) <= (on.year(), on.month()) => {
-                    parts.settle(Pool::Pending(*purchase), Pool::Credited);
-                    false
-                }
-                Some(_) | None => true,
-            });
-    }
-
-    /// The pool that the goods received into `pool` are in now: the own pool of a purchase while its
-    /// credit may be pending, [`Pool::Credited`] once settled.
-    fn pool_now(&self, pool: Pool) -> Pool {
-        match pool {
-            Pool::Pending(p) if !self.pending.iter().any(|(x, _)| *x == p) => Pool::Credited,
-            Pool::Pending(_) | Pool::Credited | Pool::NoVat | Pool::Untaxed | Pool::Mixed(..) => {
-                pool
-            }
-        }
-    }
-
-    /// What an untaxed use of `qty` on `on` by a row of a document being posted takes.
-    fn untaxed_use(&mut self, qty: Qty, on: Date) -> Taken {
-        self.settle(on);
-        self.parts.issue(IssueKind::Untaxed, qty)
-    }
-
-    fn remember(&mut self, recorder: Id, taken: &Taken) {
-        let e = self.issued.entry(recorder).or_default();
-        for g in &taken.pools {
-            match e.pools.iter_mut().find(|x| x.pool == g.pool) {
-                Some(x) => {
-                    x.qty += g.qty;
-                    x.cost += g.cost;
-                }
-                None => e.pools.push(*g),
-            }
-        }
-        e.short += taken.short;
-    }
-
-    /// The covered parts of an untaxed use on `on` that took `taken`: the goods bought for an
-    /// untaxed use, without VAT, of ст. 199 and, under `CREDIT_RIGHT` of
-    /// `vat.compensatingLiabilityTiming`, those whose credit is pending. The credited goods and the
-    /// units beyond the stock charge the liabilities.
-    fn covered(
-        &self,
-        ctx: &dyn PostingReads,
-        org: &Id,
-        taken: &Taken,
-        on: Date,
-    ) -> Result<Covered> {
-        let timing = match ctx.port::<dyn PurchaseTaxInvoices>() {
-            Some(p) => p.compensating_timing(ctx, org, on)?,
-            None => CompensatingTiming::UseDate,
-        };
-        Ok(self.covered_by(taken, timing))
-    }
-
-    /// [`AverageParts::covered`] under the option `timing`.
-    fn covered_by(&self, taken: &Taken, timing: CompensatingTiming) -> Covered {
-        let mut out = Covered::NONE;
-        // The purchase price of the parts (п. 189.1 ПКУ).
-        let mut costs = PartCosts::default();
-        for g in &taken.pools {
-            match g.pool {
-                Pool::Untaxed => out.compensated += g.qty,
-                Pool::NoVat => out.without_vat += g.qty,
-                Pool::Mixed(invoice, taxable_share) => {
-                    out.mixed.push(MixedPart {
-                        invoice,
-                        qty: g.qty,
-                        taxable_share,
-                    });
-                    costs.mixed.push((invoice, g.cost));
-                }
-                Pool::Pending(purchase) if timing == CompensatingTiming::CreditRight => {
-                    out.pending.push(PendingPart {
-                        purchase,
-                        qty: g.qty,
-                        credit: self
-                            .pending
-                            .iter()
-                            .find(|(p, _)| *p == purchase)
-                            .and_then(|(_, r)| *r),
-                    });
-                    costs.pending.push((purchase, g.cost));
-                }
-                Pool::Pending(_) | Pool::Credited => {
-                    costs.charged_qty += g.qty;
-                    costs.charged += g.cost;
-                }
-            }
-        }
-        out.costs = Some(costs);
-        out
-    }
-}
-
 impl Compensated {
     /// The goods `items` of `org` bought through `through` (the VAT module reports them; without
     /// it, none): it reads the invoices of these goods by the key of their rows, not every invoice
@@ -1357,7 +919,8 @@ impl Compensated {
             if !u.taxed {
                 continue;
             }
-            let fifo = u.register == StockRecord::CODE && is_fifo(ctx, org, u.moment.date)?;
+            let fifo = u.register == StockRecord::CODE
+                && is_fifo(ctx, org, Ref::new(*item), u.moment.date)?;
             let due = if fifo {
                 let doc_took = took.entry(u.recorder).or_default();
                 let layers = layers_at(
@@ -1417,8 +980,8 @@ pub fn mixed_used(
     ctx: &dyn crate::posting::PostingReads,
     org: &Id,
     through: Date,
-) -> Result<BTreeMap<(Id, Id), Qty>> {
-    let mut out: BTreeMap<(Id, Id), Qty> = BTreeMap::new();
+) -> Result<BTreeMap<(Id, Ref<Item>), Qty>> {
+    let mut out: BTreeMap<(Id, Ref<Item>), Qty> = BTreeMap::new();
     for r in ctx.costing_requests(org, None, None, None)? {
         if r.moment.date > through {
             break;
@@ -1427,7 +990,8 @@ pub fn mixed_used(
             continue;
         };
         for m in &mark.mixed {
-            *out.entry((m.invoice, r.request.item)).or_insert(Qty::ZERO) += m.qty;
+            *out.entry((m.invoice, Ref::new(r.request.item)))
+                .or_insert(Qty::ZERO) += m.qty;
         }
     }
     Ok(out)
@@ -1483,7 +1047,7 @@ impl<'d> DocParts<'d> {
         let item = &item.id();
         let warehouse = warehouse.map(|r| r.id());
         let at = self.doc.moment();
-        if !is_fifo(ctx, &self.doc.org, at.date)? {
+        if !is_fifo(ctx, &self.doc.org, Ref::new(*item), at.date)? {
             let parts = match self.average.entry(*item) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => e.insert(AverageParts::before(
@@ -1570,24 +1134,31 @@ impl<'d> DocParts<'d> {
             qty,
             warehouse.map(crate::typed::Ref::new),
         )?;
-        let base = match ctx.port::<dyn crate::accounting::ports::ProductMaterials>() {
-            Some(p) if is_product(ctx, item)? => Some(p.materials_cost(
-                ctx,
-                &self.doc.org,
-                crate::typed::Ref::new(*item),
-                qty,
-                self.doc.date,
-            )?),
-            Some(_) | None => None,
+        let port = match ctx.port::<dyn crate::accounting::ports::ProductMaterials>() {
+            Some(p) if is_product(ctx, item)? => p,
+            Some(_) | None => return Ok(super::conditional::with_covered(mark, part)),
         };
-        // For a product, the base is the purchase price of its materials, not that of the product's
-        // own receipts.
-        if base.is_some() {
-            part.costs = None;
+        // For a product, the base is the purchase price of what it was made of, not that of the
+        // product's own receipts.
+        part.costs = None;
+        let (org, on) = (&self.doc.org, self.doc.date);
+        let product = crate::typed::Ref::new(*item);
+        // One pass: the composition of a semi-finished product once, however often it was issued.
+        let _memo = CallMemo::enter(ctx);
+        if crate::rule_start::acts_on(ctx, org, &PRODUCT_BASE_BY_PURCHASES, on)?
+            && let Some(by_rate) = port.purchased_cost(ctx, org, product, qty, on, &[])?
+        {
+            return Ok(super::conditional::with_purchases(
+                super::conditional::with_covered(mark, part),
+                &by_rate,
+            ));
         }
+        // The month of the output names no material yet: the materials of the planned cost, at the
+        // rate of the card of the product.
+        let base = port.materials_cost(ctx, org, product, qty, on)?;
         Ok(super::conditional::with_purchase_base(
             super::conditional::with_covered(mark, part),
-            base,
+            Some(base),
         ))
     }
 }

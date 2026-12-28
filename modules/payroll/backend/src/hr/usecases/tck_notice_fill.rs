@@ -2,10 +2,10 @@
 //! the posted hires and dismissals of conscripts, persons liable for military service and
 //! reservists that have no posted notice, for the header's ТЦК (п. 34 Порядку № 1487).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::{Access, Rule, Target};
-use engine::usecase::{DocInput, InputCtx, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::{Access, ErrorCode, Rule, Target};
+use module_sdk_ledger::usecase::{DocInput, InputCtx, Validate};
 
 use crate::hr::documents::tck_notice::{FILL, TCK_NOTICE, fill};
 
@@ -27,9 +27,8 @@ impl Validate for TckNoticeFillInput {
             doc.params
                 .get(k)
                 .and_then(Value::as_str)
-                // saturate: a report or a read method shows a missing value as empty (0 / blank);
-                // it writes nothing to the books
-                .and_then(|s| kernel::parse_date(s).ok())
+                // saturate: the validation above has checked that a given value is a date
+                .and_then(|s| module_sdk_ledger::kernel::parse_date(s).ok())
         };
         let (from, to) = (d("from"), d("to"));
         Ok(TckNoticeFillInput { doc, from, to })
@@ -52,6 +51,8 @@ impl Query for TckNoticeFill {
     const ACCESS: Access =
         Access::document(DocAction::Edit, Target::Body("doc")).rule(Rule::New("doc"));
     const DESCRIPTION: &'static str = "Повідомлення до ТЦК з проведених прийнять і звільнень осіб на військовому обліку без повідомлення, без запису";
+    /// Nothing waits for a notice: the refusal says why.
+    const ERRORS: &'static [ErrorCode] = &[ErrorCode::Business];
     const LABELS: &'static [(&'static str, &'static str)] = &[("from", "З"), ("to", "По")];
     /// A form command builds the document and stores nothing, so it is a read. It is a computation
     /// because it reads the posted hires and dismissals of the period.
@@ -70,7 +71,7 @@ impl Query for TckNoticeFill {
             }
             fill(ctx, &mut doc, from, to)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc)
+            module_sdk_ledger::actions::document_response(ctx, &doc)
         })
     }
 }

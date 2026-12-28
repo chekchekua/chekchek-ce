@@ -1,9 +1,9 @@
 //! `statements.mapping.get`: the mapping of accounts to the lines of the financial statements
 //! (forms 1-м, 2-м and 2-мс) and its version.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::model::edition::Element;
@@ -72,18 +72,18 @@ impl Query for MappingGet {
     const ACCESS: Access = Access::processor("statements.packageScreen", ProcAction::View);
     const DESCRIPTION: &'static str =
         "Відповідність рахунків рядкам фінансової звітності (форми 1-м і 2-м) з версією";
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = NoInput;
     type Output = MappingOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         _input: NoInput,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
     ) -> Result<MappingOutput> {
         Ok(MappingOutput {
             version: MAPPING_VERSION,

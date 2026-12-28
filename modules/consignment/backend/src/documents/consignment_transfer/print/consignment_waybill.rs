@@ -4,9 +4,9 @@
 //! «Відпустив» / «Отримав» (ст. 9 Закону № 996-XIV; МР № 2 п. 3.14: an issue of stock for sale is
 //! drawn up by a waybill). The cost is an internal valuation and is not printed.
 
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{Kind, TypedRow};
 
 use crate::documents::codes::ConsignmentTransfer;
 use crate::documents::consignment_transfer::{

@@ -45,8 +45,8 @@
 
 use std::collections::VecDeque;
 
-use engine::InventoryMethod;
-use kernel::{Amount, Id, Moment, Price, Qty};
+use module_sdk_ledger::InventoryMethod;
+use module_sdk_ledger::kernel::{Amount, Id, Moment, Price, Qty};
 use serde::{Deserialize, Serialize};
 
 use super::chain::{Chain, Positions, Tag, add_tags, take_tags};
@@ -179,7 +179,7 @@ impl Portion {
 /// The costing request that an issue was made by: a later correction of its cost belongs to that
 /// request (the derived rows of the calculator are the rows of a request line, by the core's
 /// costing protocol).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueRef {
     pub recorder: Id,

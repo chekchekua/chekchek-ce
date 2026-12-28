@@ -21,11 +21,11 @@
 //! * A prepayment refunded to a buyer reduces the income (ЗІР 107.01); its period is decided by the
 //!   calculator of the income book.
 
-use engine::cash::MoneyNature;
-use engine::core_catalogs::OrgKind;
-use engine::kinds::{Counterparty, Employee, Kved, Tax};
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::cash::MoneyNature;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kinds::{Counterparty, Employee, Kved, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::overrides::OverrideKind;
 use crate::model::policy::{CardPaymentIncomeDate, FopPolicy};
@@ -46,6 +46,10 @@ pub enum Class {
     NotIncome(&'static str),
     /// Paid expense (income and expense book).
     Expense(ExpenseKind),
+    /// Money of a paid expense given back, with the reason: not income, and the expense is less by
+    /// it on its date (only what was in fact paid is an expense, п. 177.2, 177.4 ПКУ; the same money
+    /// is not in the expenses of the book of a single tax payer).
+    ExpenseBack(ExpenseKind, &'static str),
     /// Outflow without a meaning for the books.
     Ignore,
     /// A receipt of an unknown nature (a manual entry against an account without a role): not
@@ -60,7 +64,9 @@ impl Class {
             Class::Income(k) => k.label().to_string(),
             Class::Refund => IncomeKind::Refund.label().to_string(),
             Class::Passive => IncomeKind::Passive.label().to_string(),
-            Class::NotIncome(reason) => format!("не дохід ({reason})"),
+            Class::NotIncome(reason) | Class::ExpenseBack(_, reason) => {
+                format!("не дохід ({reason})")
+            }
             Class::Expense(k) => k.label().to_string(),
             Class::Ignore => "не впливає на облік доходів".to_string(),
             Class::NeedsDecision => MoneyNature::NeedsDecision.label().to_string(),
@@ -79,6 +85,8 @@ pub struct CashFact {
     /// The hryvnias of the book: the whole sale an acquirer or an agent credits less its
     /// commission (the gross amount of the record), else the hryvnias of the movement.
     pub amount: Amount,
+    /// The commission an acquirer or another intermediary kept of the sale it credits.
+    pub withheld: Amount,
     /// What the money is, declared by the module that moved it.
     pub nature: MoneyNature,
     /// The VAT the amount contains by its document.
@@ -129,6 +137,13 @@ pub fn classify(f: &CashFact, kind: OrgKind, policy: &FopPolicy, over: Option<&s
             Class::Income(IncomeKind::Sale)
         } else {
             Class::Refund
+        }
+    };
+    let returned_or_paid = |returned: &'static str, paid: ExpenseKind| {
+        if inflow {
+            Class::ExpenseBack(paid, returned)
+        } else {
+            Class::Expense(paid)
         }
     };
     let card = policy.card_payment_income_date;
@@ -183,39 +198,18 @@ pub fn classify(f: &CashFact, kind: OrgKind, policy: &FopPolicy, over: Option<&s
         MoneyNature::FxDifference => not_income("курсова різниця"),
         MoneyNature::Opening => Class::Ignore,
         MoneyNature::Purchase => {
-            if inflow {
-                Class::NotIncome("повернення від постачальника")
-            } else {
-                Class::Expense(ExpenseKind::Goods)
-            }
+            returned_or_paid("повернення від постачальника", ExpenseKind::Goods)
         }
-        MoneyNature::Salary => {
-            if inflow {
-                Class::NotIncome("повернення заробітної плати")
-            } else {
-                Class::Expense(ExpenseKind::Salary)
-            }
-        }
+        MoneyNature::Salary => returned_or_paid("повернення заробітної плати", ExpenseKind::Salary),
         MoneyNature::Tax => match (inflow, FopTax::of_code(&f.tax_code).is_some()) {
-            (true, _) => Class::NotIncome("повернення податку"),
-            // A single tax payer's own taxes are not an expense of the book.
+            // The own taxes of the entrepreneur are not an expense of the book, paid or returned.
+            (true, true) => Class::NotIncome("повернення податку"),
+            (true, false) => Class::ExpenseBack(ExpenseKind::Taxes, "повернення податку"),
             (false, true) => Class::Ignore,
             (false, false) => Class::Expense(ExpenseKind::Taxes),
         },
-        MoneyNature::BankFee => {
-            if inflow {
-                Class::NotIncome("повернення комісії банку")
-            } else {
-                Class::Expense(ExpenseKind::Fees)
-            }
-        }
-        MoneyNature::OtherExpense => {
-            if inflow {
-                Class::NotIncome("повернення витрат")
-            } else {
-                Class::Expense(ExpenseKind::Other)
-            }
-        }
+        MoneyNature::BankFee => returned_or_paid("повернення комісії банку", ExpenseKind::Fees),
+        MoneyNature::OtherExpense => returned_or_paid("повернення витрат", ExpenseKind::Other),
         // Nothing tells the nature, so the accountant decides; it does not silently become «Інший
         // дохід».
         MoneyNature::NeedsDecision => {
@@ -243,6 +237,7 @@ mod tests {
             moment: Moment::start_of(Date::from_ymd_opt(2026, 1, 1).unwrap()),
             sign,
             amount: "100".parse().unwrap(),
+            withheld: Amount::ZERO,
             nature,
             vat: Amount::ZERO,
             counterparty: None,
@@ -305,9 +300,21 @@ mod tests {
             c(MoneyNature::Purchase, -1),
             Class::Expense(ExpenseKind::Goods)
         );
+        // Money given back by a supplier is no income and takes the expense back.
+        assert_eq!(
+            c(MoneyNature::Purchase, 1),
+            Class::ExpenseBack(ExpenseKind::Goods, "повернення від постачальника")
+        );
         let mut own = fact(MoneyNature::Tax, -1);
         own.tax_code = "esv_self".into();
         assert_eq!(classify(&own, fop, &p, None), Class::Ignore);
+        // The budget returned money: no income, and of an expense tax the expense back.
+        own.sign = 1;
+        assert!(matches!(classify(&own, fop, &p, None), Class::NotIncome(_)));
+        assert!(matches!(
+            c(MoneyNature::Tax, 1),
+            Class::ExpenseBack(ExpenseKind::Taxes, _)
+        ));
         // an override wins
         assert_eq!(
             classify(&fact(MoneyNature::Loan, 1), fop, &p, Some("OTHER")),

@@ -2,14 +2,14 @@
 //! (1CClientBankExchange in CP1251, UTF-8 or CP866, base64) and matches its lines with
 //! counterparties, contracts, invoices, taxes and own accounts; nothing is saved.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::statement::output::ParsedStatement;
 use crate::statement::{StatementParams, parse_statement};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct StatementInput {
         org: ["required", "uuid"],
@@ -46,20 +46,24 @@ impl Query for BankStatementPreview {
     const ACCESS: Access = Access::processor("cash.import", ProcAction::View);
     const DESCRIPTION: &'static str =
         "Розбір банківської виписки (1CClientBankExchange, CP1251/UTF-8) зі зіставленням рядків";
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         next: &["cash.bankStatement.import"],
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = super::STATEMENT_LABELS;
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = StatementInput;
     type Output = ParsedStatement;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: StatementInput, ctx: &engine::ReadCtx<'_>) -> Result<ParsedStatement> {
+    fn execute(
+        &self,
+        input: StatementInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<ParsedStatement> {
         parse_statement(ctx, &input.params())
     }
 }

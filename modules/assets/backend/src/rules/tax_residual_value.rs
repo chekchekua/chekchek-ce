@@ -20,14 +20,14 @@
 
 use serde::Serialize;
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
 
 use super::commissioned::commissioned;
-use super::np7;
+use super::{json_of, np7};
 use crate::documents::{COMMISSIONING, OPENING};
 use crate::model::catalogs::fixed_asset::estimate_history::Correction;
 use crate::model::catalogs::fixed_asset::residual_problem;
@@ -54,10 +54,6 @@ struct Figures {
     residual_value: Amount,
     tax_residual_value: Amount,
     lawful_tax_residual_value: Amount,
-}
-
-fn to_value<T: Serialize>(v: &T) -> Result<Value> {
-    Ok(serde_json::to_value(v)?)
 }
 
 /// See the module documentation.
@@ -112,11 +108,11 @@ impl Invariant for TaxResidualValue {
                     problem.text_on(&c.card)
                 ))
                 .field("assets")
-                .key(to_value(&AssetKey {
+                .key(json_of(AssetKey {
                     asset: asset.clone(),
                     date: c.on,
                 })?)
-                .details(to_value(&Figures {
+                .details(json_of(Figures {
                     asset,
                     commissioned_on: c.on,
                     residual_value: c.card.residual,

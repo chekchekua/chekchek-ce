@@ -3,12 +3,12 @@
 //! them.
 
 use chrono::NaiveDate;
-use engine::caps::refs::SupplySupplier;
-use engine::core_catalogs::SUPPLIER_SIDE;
-use engine::kinds::{Contract, Counterparty};
-use engine::links::TaxDocument;
-use engine::meta::ValueOutcome;
-use engine::typed::{ByCap, DocFields, Link, Ref};
+use module_sdk_ledger::caps::refs::SupplySupplier;
+use module_sdk_ledger::core_catalogs::SUPPLIER_SIDE;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::links::TaxDocument;
+use module_sdk_ledger::meta::{FieldMeta, ValueOutcome};
+use module_sdk_ledger::typed::{ByCap, DocFields, Link, Ref};
 
 use crate::invoices::documents::rows::{IncomingInvoiceTables, InvoiceTotals};
 use crate::invoices::queries::compensating::{USAGE_HINT, USAGE_LABEL};
@@ -16,17 +16,18 @@ use crate::model::codes::CreditUsage;
 
 /// The label of the date the registration of the supplier's document in ЄРПН was suspended from.
 pub const SUSPENDED_FROM_LABEL: &str = "Реєстрацію зупинено з";
-/// The hint of [`SUSPENDED_FROM_LABEL`]: the days of the suspension lengthen the right to the tax
-/// credit (п. 198.6 ПКУ).
-pub const SUSPENDED_FROM_HINT: &str = "Якщо реєстрацію документа постачальника в ЄРПН зупиняли (п. 201.16 ПКУ): дата зупинення. Коли накладну зареєструють за рішенням, вкажіть «Дату реєстрації в ЄРПН». Дні зупинення (з дати зупинення до дня перед реєстрацією) подовжують строк права на податковий кредит (п. 198.6 ПКУ)";
+/// The hint of [`SUSPENDED_FROM_LABEL`] of a supplier's adjustment, whose registration date is the
+/// day of the decision: the days of the suspension lengthen the right to the tax credit (п. 198.6
+/// ПКУ).
+pub const SUSPENDED_FROM_HINT: &str = "Якщо реєстрацію документа постачальника в ЄРПН зупиняли (п. 201.16 ПКУ): дата зупинення. Дні зупинення (з дати зупинення до дня перед реєстрацією) подовжують строк права на податковий кредит (п. 198.6 ПКУ)";
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Вхідна податкова накладна» (`vat.incoming_tax_invoice`). Confirms the tax
     /// credit: Dt 641 (ПДВ) Ct 644 (counterparty, contract) + `vat.invoices` (in, invoice). The
     /// amount is checked against the first event of purchases (`vat_events` in).
     pub IncomingTaxInvoice = "vat.incoming_tax_invoice"
 );
-engine::typed_document!(IncomingTaxInvoice => header = IncomingTaxInvoiceHeader, tables = IncomingInvoiceTables, totals = InvoiceTotals);
+module_sdk_ledger::typed_document!(IncomingTaxInvoice => header = IncomingTaxInvoiceHeader, tables = IncomingInvoiceTables, totals = InvoiceTotals);
 
 /// The header of «Вхідна податкова накладна». The supplier and the contract are
 /// filled from the purchase (its deal party `counterparty` and its `contract`).
@@ -35,7 +36,7 @@ pub struct IncomingTaxInvoiceHeader {
     #[field(
         key,
         label = "Постачальник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         fill_from(Self::F.purchase, Self::F.counterparty),
         party(role = SUPPLIER, settles)
     )]
@@ -43,7 +44,7 @@ pub struct IncomingTaxInvoiceHeader {
     #[field(
         key,
         label = "Договір",
-        ctor = engine::core_catalogs::contract_ref(Self::F.counterparty.name(), SUPPLIER_SIDE),
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.counterparty.name(), SUPPLIER_SIDE),
         fill_from(Self::F.purchase, Self::F.contract)
     )]
     pub contract: Option<Ref<Contract>>,
@@ -56,7 +57,7 @@ pub struct IncomingTaxInvoiceHeader {
         hint = "Надходження від постачальника, за яким отримано його ПН (товарів і послуг, необоротних активів тощо): постачальник, договір, дата і рядки беруться з нього («Заповнити за надходженням», Alt+F)"
     )]
     pub purchase: Option<Link<TaxDocument, ByCap<SupplySupplier>>>,
-    #[field(key, label = "Номер ПН постачальника")]
+    #[field(key, label = "Номер ПН постачальника", meta = FieldMeta::searched)]
     pub supplier_number: String,
     // The date of the purchase named in [`Self::purchase`] until the accountant changes it.
     #[field(
@@ -67,7 +68,7 @@ pub struct IncomingTaxInvoiceHeader {
     pub supplier_date: NaiveDate,
     #[field(
         label = "Дата реєстрації в ЄРПН",
-        hint = "З квитанції або витягу з ЄРПН; порожньо, поки накладну не зареєстровано. Період податкового кредиту — це дата документа: ПН, зареєстровану в строк у наступному місяці, можна провести місяцем складення, а зареєстровану із запізненням — не раніше реєстрації"
+        hint = "День подання накладної з квитанції або витягу з ЄРПН, також коли реєстрацію зупиняли; порожньо, поки накладну не зареєстровано. Період податкового кредиту — це дата документа: ПН, зареєстровану в строк у наступному місяці, можна провести місяцем складення, а зареєстровану із запізненням — не раніше реєстрації"
     )]
     pub registration_date: Option<NaiveDate>,
     #[field(
@@ -84,14 +85,14 @@ pub struct IncomingTaxInvoiceHeader {
     pub registration_state: Option<super::RegistrationState>,
     #[field(
         label = SUSPENDED_FROM_LABEL,
-        hint = SUSPENDED_FROM_HINT
+        hint = "Якщо реєстрацію накладної в ЄРПН зупиняли (п. 201.16 ПКУ): дата зупинення з квитанції. Коли накладну зареєструють за рішенням, вкажіть «Дату реєстрації в ЄРПН» (день подання) і «Дату рішення про реєстрацію»"
     )]
     pub suspended_from: Option<NaiveDate>,
+    #[field(
+        label = "Дата рішення про реєстрацію",
+        hint = "Для накладної, реєстрацію якої зупиняли: день, коли її зареєстровано за рішенням. Кредиту раніше цього дня немає. Дні від зупинення до дня перед рішенням подовжують строк права на кредит (п. 198.6 ПКУ). Програма ставить документу дату рішення; кредит можна взяти і в місяці складення накладної — уточнюючим розрахунком"
+    )]
+    pub decision_date: Option<NaiveDate>,
     #[field(label = USAGE_LABEL, hint = USAGE_HINT, key)]
     pub credit_usage: Option<CreditUsage>,
-    /// A registration of a supplier's document does not show the «VIN / IMEI» column of the rows
-    /// ([`crate::invoices::documents::rows::InvoiceRow`]): the codes are a detail of the seller's
-    /// tax invoice (пп. «е» п. 201.1 ПКУ), not of the buyer's credit. Never set.
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
 }

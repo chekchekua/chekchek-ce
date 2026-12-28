@@ -21,10 +21,10 @@ pub mod print {
     pub mod transport_note_1tn;
 }
 
-use engine::document::Phase;
-use engine::meta::derived::DeriveScope;
-use engine::prelude::*;
-use engine::typed::{DocDraft, FromBasis, Ref, Remainder, Taken, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::meta::derived::DeriveScope;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, FromBasis, Ref, Remainder, Taken, TypedRow};
 
 use super::codes::{SALES_INVOICE, SUPPLIER_RETURN, TRANSPORT_NOTE};
 use super::common::GOODS;
@@ -33,50 +33,54 @@ use super::sales_invoice::SalesInvoice;
 use super::supplier_return::SupplierReturn;
 use crate::extensions::item::TransportOnItem;
 use crate::rules::TradeNotice;
-use engine::notice::Notice;
 pub use model::{
     TransportGoodsRow, TransportNote, TransportNoteHeader, TransportNoteTables, TransportNoteTotals,
 };
+use module_sdk_ledger::notice::Notice;
 
-const H: <TransportNoteHeader as engine::typed::FieldSet>::Ids = TransportNoteHeader::F;
-const R: <TransportGoodsRow as engine::typed::FieldSet>::Ids = TransportGoodsRow::F;
+const H: <TransportNoteHeader as module_sdk_ledger::typed::FieldSet>::Ids = TransportNoteHeader::F;
+const R: <TransportGoodsRow as module_sdk_ledger::typed::FieldSet>::Ids = TransportGoodsRow::F;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The places and the gross weight of a row: derived from its quantity and item.
     m.derive_rule(
         PLACES,
-        engine::meta::derived::or_gone(|_: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            let Some(row) = s.row else {
-                return Ok(None);
-            };
-            let Some(qty) = row.read(R.qty)? else {
-                return Ok(None);
-            };
-            // Only a whole positive quantity gives the number of places (one unit per place).
-            if !(qty.decimal().fract().is_zero() && qty.is_positive()) {
-                return Ok(None);
-            }
-            Ok(qty_value(R.places, qty))
-        }),
+        module_sdk_ledger::meta::derived::or_gone(
+            |_: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+                let Some(row) = s.row else {
+                    return Ok(None);
+                };
+                let Some(qty) = row.read(R.qty)? else {
+                    return Ok(None);
+                };
+                // Only a whole positive quantity gives the number of places (one unit per place).
+                if !(qty.decimal().fract().is_zero() && qty.is_positive()) {
+                    return Ok(None);
+                }
+                Ok(qty_value(R.places, qty))
+            },
+        ),
     );
     m.derive_rule(
         GROSS_WEIGHT,
-        engine::meta::derived::or_undecided(|ctx: &engine::ReadCtx<'_>, s: &DeriveScope<'_>| {
-            let Some(row) = s.row else {
-                return Ok(None);
-            };
-            let (Some(qty), Some(item)) = (row.read(R.qty)?, row.read(R.item)?) else {
-                return Ok(None);
-            };
-            let Some(w) = unit_weight(ctx, &item)? else {
-                return Ok(None);
-            };
-            Ok(qty_value(
-                R.gross_weight_kg,
-                Qty::new(w.decimal() * qty.decimal()),
-            ))
-        }),
+        module_sdk_ledger::meta::derived::or_undecided(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &DeriveScope<'_>| {
+                let Some(row) = s.row else {
+                    return Ok(None);
+                };
+                let (Some(qty), Some(item)) = (row.read(R.qty)?, row.read(R.item)?) else {
+                    return Ok(None);
+                };
+                let Some(w) = unit_weight(ctx, &item)? else {
+                    return Ok(None);
+                };
+                Ok(qty_value(
+                    R.gross_weight_kg,
+                    Qty::new(w.decimal() * qty.decimal()),
+                ))
+            },
+        ),
     );
     m.document(TransportNoteType)
         .typed::<TransportNote>()
@@ -91,10 +95,10 @@ pub const GROSS_WEIGHT: &str = "trade.transportGrossWeight";
 
 /// A quantity as the value of the field `_f` of a row.
 fn qty_value(
-    _f: engine::typed::FieldId<Qty, TransportGoodsRow>,
+    _f: module_sdk_ledger::typed::FieldId<Qty, TransportGoodsRow>,
     qty: Qty,
 ) -> Option<serde_json::Value> {
-    Some(engine::typed::FieldValue::write_value(&qty))
+    Some(module_sdk_ledger::typed::FieldValue::write_value(&qty))
 }
 
 /// Takes the goods of the sale: the consignee, the contract and the rows (quantity, price and
@@ -103,10 +107,18 @@ impl FromBasis<SalesInvoice> for TransportNote {
     fn from_basis(
         basis: &DocDraft<SalesInvoice>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
+        // The note is made for a cargo (Правила № 363, п. 1); services alone have none.
+        if basis.tables.goods.is_empty() && !basis.tables.services.is_empty() {
+            return Err(Error::business(format!(
+                "У реалізації № {} від {} лише послуги, вантажу немає: товарно-транспортну накладну створюють на підставі реалізації товарів",
+                basis.doc.number,
+                module_sdk_ledger::format::date(basis.doc.date)
+            )));
+        }
         fill_from(
             doc,
             (b.counterparty, b.contract),
@@ -114,7 +126,7 @@ impl FromBasis<SalesInvoice> for TransportNote {
             format!(
                 "Видаткова накладна № {} від {}",
                 basis.doc.number,
-                engine::format::date(basis.doc.date)
+                module_sdk_ledger::format::date(basis.doc.date)
             ),
         );
         Ok(taken.whole())
@@ -127,7 +139,7 @@ impl FromBasis<SupplierReturn> for TransportNote {
     fn from_basis(
         basis: &DocDraft<SupplierReturn>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let b = &basis.header;
@@ -138,7 +150,7 @@ impl FromBasis<SupplierReturn> for TransportNote {
             format!(
                 "Накладна на повернення № {} від {}",
                 basis.doc.number,
-                engine::format::date(basis.doc.date)
+                module_sdk_ledger::format::date(basis.doc.date)
             ),
         );
         Ok(taken.whole())
@@ -150,8 +162,8 @@ impl FromBasis<SupplierReturn> for TransportNote {
 fn fill_from<'a, L: LineDraft + 'a>(
     doc: &mut Document,
     (counterparty, contract): (
-        Option<Ref<engine::kinds::Counterparty>>,
-        Option<Ref<engine::kinds::Contract>>,
+        Option<Ref<module_sdk_ledger::kinds::Counterparty>>,
+        Option<Ref<module_sdk_ledger::kinds::Contract>>,
     ),
     goods: impl Iterator<Item = &'a L>,
     accompanying: String,
@@ -190,8 +202,8 @@ pub struct TransportNoteType;
 
 /// The mass of a unit of an item from its card (`weightKg`, [`TransportOnItem`]).
 fn unit_weight(
-    ctx: &dyn engine::BoundedReads,
-    item: &Ref<engine::kinds::Item>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &Ref<module_sdk_ledger::kinds::Item>,
 ) -> Result<Option<Qty>> {
     let card = ctx.catalog_item(&item.id())?;
     Ok(card
@@ -251,7 +263,11 @@ impl DocumentType for TransportNoteType {
 
     /// The amount of a row is its quantity × its price with VAT; the places and the gross weight
     /// are derived fields ([`PLACES`], [`GROSS_WEIGHT`]).
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let t = TransportNoteTotals::F;
         let (mut weight, mut places, mut total, mut vat) =
             (Qty::ZERO, Qty::ZERO, Amount::ZERO, Amount::ZERO);
@@ -288,7 +304,7 @@ impl DocumentType for TransportNoteType {
     /// hand); [`Phase::Commit`] checks the mandatory details of ст. 48 ч. 3 Закону № 2344-III.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -311,7 +327,7 @@ impl DocumentType for TransportNoteType {
 
 /// Rows with a blank gross weight whose item has no unit mass.
 fn edit_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     out: &mut DocChecks,
 ) -> Result<()> {

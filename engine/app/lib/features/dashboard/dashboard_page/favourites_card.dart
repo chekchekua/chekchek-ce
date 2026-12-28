@@ -2,12 +2,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/menu.dart';
 import '../../../core/models/sections.dart';
 import '../../../core/providers.dart';
 import '../../../core/ui/ds/ds.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../reports/report_prefs.dart';
-import '../../sections/sections_provider.dart';
 
 // --- favourite reports -----------------------------------------------------------
 

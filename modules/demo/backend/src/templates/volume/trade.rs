@@ -9,10 +9,12 @@
 //! with the statements of a small one (`SMALL`). Outside the micro category the vacation reserve is
 //! mandatory (НП(С)БО 25 розд. I п. 7: only a micro-enterprise may do without it).
 
-use engine::core_catalogs::{DivisionKind, ItemKind};
-use engine::demo::vol::{CustomerKind, StaffKind, SupplierKind};
-use engine::demo::{Demo, DemoPart, Volume};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::EnterpriseCategory;
+use module_sdk_ledger::core_catalogs::ReportingFramework;
+use module_sdk_ledger::core_catalogs::{DivisionKind, ItemKind};
+use module_sdk_ledger::demo::vol::{CustomerKind, StaffKind, SupplierKind};
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume};
+use module_sdk_ledger::prelude::*;
 
 use super::{DivisionSpec, Group, Org, PositionSpec, Profile, ServiceSpec, Size, Variant, p};
 use crate::templates::DEMO_TRADE;
@@ -571,14 +573,14 @@ pub const PROFILE: Profile = Profile {
     creditors: 300,
     debt: (8_000, 240_000),
     stock_packs: (20, 80),
-    vat_rate: engine::vat::VatRate::Twenty,
+    vat_rate: module_sdk_ledger::vat::VatRate::Twenty,
 };
 
 /// The size of the wholesaler in a volume mode (see the module documentation).
 pub fn size(volume: Volume, story_employees: u32) -> Size {
     Size {
-        category: engine::core_catalogs::EnterpriseCategory::Small,
-        framework: engine::core_catalogs::ReportingFramework::Small,
+        category: EnterpriseCategory::Small,
+        framework: ReportingFramework::Small,
         employees: story_employees + PROFILE.employees(volume),
     }
 }

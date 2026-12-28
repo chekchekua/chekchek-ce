@@ -8,15 +8,15 @@ pub use extend::{DemoExtend, DemoExtendInput};
 pub use seed::{DemoSeed, DemoSeedInput, SEED_TITLE};
 pub use template_list::TemplateList;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// The seeder of the demo data (`system.reset {seedDemo}` and the server call it, the point
-/// `engine::app::DemoMethods`).
-pub const SEED: &str = <DemoSeed as engine::usecase::Job>::NAME;
+/// `module_sdk_ledger::app::DemoMethods`).
+pub const SEED: &str = <DemoSeed as module_sdk_ledger::usecase::Job>::NAME;
 /// The list of the demo templates.
-pub const TEMPLATES: &str = <TemplateList as engine::artifacts::Artifact>::NAME;
+pub const TEMPLATES: &str = <TemplateList as module_sdk_ledger::artifacts::Artifact>::NAME;
 /// The next steps of a volume database.
-pub const EXTEND: &str = <DemoExtend as engine::usecase::Job>::NAME;
+pub const EXTEND: &str = <DemoExtend as module_sdk_ledger::usecase::Job>::NAME;
 
 pub fn register(m: &mut ModuleBuilder<'_>) {
     m.job(DemoSeed).job(DemoExtend).artifact(TemplateList);
@@ -25,7 +25,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use crate::DemoModule;
-    use engine::testing::TestApp;
+    use module_sdk_ledger::testing::TestApp;
 
     #[test]
     fn module_registers_its_methods() {
@@ -51,7 +51,7 @@ mod tests {
     /// as a part may. The list of the templates is an ordinary call.
     #[test]
     fn the_class_of_the_steps_of_the_demo_data_is_derived_by_the_engine() {
-        use engine::usecase::{Hold, Job};
+        use module_sdk_ledger::usecase::{Hold, Job};
         assert_eq!(<super::DemoSeed as Job>::STEP_HOLD, Hold::Step);
         assert_eq!(<super::DemoExtend as Job>::STEP_HOLD, Hold::Step);
         let t = TestApp::builder().module(DemoModule).build();
@@ -92,7 +92,7 @@ mod tests {
     fn templates_without_their_modules_are_not_available() {
         let mut t = TestApp::builder()
             .module(DemoModule)
-            .today(engine::testing::date("2026-10-30"))
+            .today(module_sdk_ledger::testing::date("2026-10-30"))
             .build();
         let list = t.ok("demo.template.list", serde_json::json!({}));
         let list = list.as_array().unwrap();

@@ -13,6 +13,8 @@ use regforms::{Check, FieldSpec, FieldType, Filled, FormData, FormPackage, Regfo
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 
+use crate::described::described;
+
 fn sample(rel: &str) -> Vec<u8> {
     std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,20 +40,22 @@ impl Module for TestForms {
     }
     fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
         m.contribute::<regforms::RegForms>(regforms::registry::form(
-            FormPackage::new("J0200126")
-                .norm("наказ МФУ від 28.01.2016 № 21 у ред. наказу від 09.08.2024 № 400")
-                .periods(&[regforms::InYear::Month])
-                .annex("J0200526")
-                .field(FieldSpec::of(
-                    J0200126::R11GB,
-                    "1.1",
-                    "ПДВ за основною ставкою",
-                ))
-                .field(FieldSpec::of(J0200126::R180GB, "18", "Сума ПДВ до сплати"))
-                .check(Check::new(
-                    "R180GB = max(0, R90GB - R170GB)",
-                    "Рядок 18 = рядок 9 − рядок 17",
-                )),
+            described(
+                FormPackage::new("J0200126")
+                    .norm("наказ МФУ від 28.01.2016 № 21 у ред. наказу від 09.08.2024 № 400")
+                    .periods(&[regforms::InYear::Month])
+                    .annex("J0200526")
+                    .field(FieldSpec::of(
+                        J0200126::R11GB,
+                        "1.1",
+                        "ПДВ за основною ставкою",
+                    ))
+                    .field(FieldSpec::of(J0200126::R180GB, "18", "Сума ПДВ до сплати"))
+                    .check(Check::new(
+                        "R180GB = max(0, R90GB - R170GB)",
+                        "Рядок 18 = рядок 9 − рядок 17",
+                    )),
+            ),
             |_ctx, req| {
                 let p = &req.params;
                 let mut f = J0200126::new();
@@ -103,17 +107,19 @@ impl Module for TestForms {
             },
         ));
         m.contribute::<regforms::RegForms>(regforms::registry::form(
-            FormPackage::new("J1201016")
-                .periods(&[regforms::InYear::Month])
-                .per_document("vat.tax_invoice")
-                .table(regforms::TableSpec::new("Б", "Розділ Б").column(
-                    FieldSpec::column(J1201016::RXXXXG6.name(), "7", "Ціна").ty(
-                        FieldType::Decimal {
-                            min_scale: 2,
-                            max_scale: 12,
-                        },
-                    ),
-                )),
+            described(
+                FormPackage::new("J1201016")
+                    .periods(&[regforms::InYear::Month])
+                    .per_document("vat.tax_invoice")
+                    .table(regforms::TableSpec::new("Б", "Розділ Б").column(
+                        FieldSpec::column(J1201016::RXXXXG6.name(), "7", "Ціна").ty(
+                            FieldType::Decimal {
+                                min_scale: 2,
+                                max_scale: 12,
+                            },
+                        ),
+                    )),
+            ),
             |_ctx, req| {
                 let n = req.params.get("hnum").and_then(Value::as_u64).unwrap_or(15) as u32;
                 let mut f = J1201016::new(J1201016Required {
@@ -524,7 +530,7 @@ fn a_form_registered_twice_fails_the_build() {
         fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
             for _ in 0..2 {
                 m.contribute::<regforms::RegForms>(regforms::registry::form(
-                    FormPackage::new("J0200126"),
+                    described(FormPackage::new("J0200126")),
                     |_ctx, _req| Ok(Filled::new(FormData::new("J0200126"))),
                 ));
             }
@@ -574,6 +580,55 @@ fn a_form_with_a_problem_of_its_package_fails_the_build() {
         err.contains("D10 [broken] форма «J0200126»: додаток J9999999: немає XSD"),
         "{err}"
     );
+}
+
+/// A form with a cell its package says nothing about fails the build: the accountant would not know
+/// that the cell exists. An open cell, named with a note, does not.
+#[test]
+fn a_form_with_an_undescribed_cell_fails_the_build() {
+    struct Silent(bool);
+    impl Module for Silent {
+        fn manifest(&self) -> engine::Manifest {
+            engine::Manifest::new("silent", "silent")
+                .applies_to_all("тестова реєстрація")
+                .version("0.1.0")
+        }
+        fn register(&self, m: &mut engine::ModuleBuilder<'_>) {
+            let package = FormPackage::new("J3001005").periods(&[regforms::InYear::Month]);
+            let package = if self.0 {
+                described(package.open_lines(
+                    "J3001005",
+                    "скасування програма не складає",
+                    &[("H02", "1", "скасовуюче")],
+                ))
+            } else {
+                package
+            };
+            m.contribute::<regforms::RegForms>(regforms::registry::form(package, |_ctx, _req| {
+                Ok(Filled::new(FormData::new("J3001005")))
+            }));
+        }
+    }
+    let build = |described| {
+        engine::App::builder()
+            .platform(RegformsModule)
+            .module(Silent(described))
+            .build()
+    };
+    let Err(err) = build(false) else {
+        panic!("a form with an undescribed cell must fail the build");
+    };
+    let err = err.to_string();
+    assert!(
+        err.contains("D10 [silent] форма «J3001005»: клітинки J3001005 без опису бланка")
+            && err.contains("H02"),
+        "{err}"
+    );
+    // The build of a module that is only a form has other findings (no menu, no organization).
+    if let Err(err) = build(true) {
+        let err = err.to_string();
+        assert!(!err.contains("D10 [silent]"), "{err}");
+    }
 }
 
 #[test]

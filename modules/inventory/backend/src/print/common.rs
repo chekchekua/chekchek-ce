@@ -1,7 +1,7 @@
 //! Helpers shared by several of the module's print forms: the common Typst blocks
 //! (`templates/inventory.typ`, `/inventory.typ`), items and warehouses as printed, the cost of
 //! issued rows, quantities in words, the signatories and the basis of an act (the shared
-//! `print::commission` reads the commission).
+//! `module_sdk_ledger::print::commission` reads the commission).
 //!
 //! The forms follow the mandatory details of a primary document (Art. 9 of Law 996-XIV) and the
 //! inventory count rules of «Положення про інвентаризацію активів та зобов'язань» (наказ Мінфіну
@@ -9,14 +9,15 @@
 //! responsible person gives receipts before and after the count, and the list ends with the number
 //! of its lines, the quantity and the value in words.
 
-use engine::core_catalogs::{Item, ItemData, Warehouse, WarehouseData};
-use engine::kinds::Employee;
-use engine::people::{self, Signatory};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref, TypedRow};
-use print::data::{self, PersonLine};
-use print::format;
-use print::words::{self, Gender};
+use module_sdk_ledger::core_catalogs::{Item, ItemData, Warehouse, WarehouseData};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::signers::ActSigners;
+use module_sdk_ledger::print::{commission, format};
+use module_sdk_ledger::print::{data, data::PersonLine};
+use module_sdk_ledger::print::{words, words::Gender};
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::{people, people::Signatory};
 use serde::Serialize;
 
 use crate::documents::inventory_count::print::inventory_list;
@@ -45,6 +46,14 @@ pub(crate) fn document<'a>(input: PrintInput<'a>, title: &str) -> Result<&'a Doc
         PrintInput::Report { .. } | PrintInput::CatalogItem(_) => {
             Err(Error::internal(format!("«{title}» друкується з документа")))
         }
+    }
+}
+
+/// A cell of a value that a draft may lack: `text` of it, or a blank for the hand.
+pub(crate) fn cell<T>(value: Option<T>, text: impl FnOnce(T) -> String) -> String {
+    match value {
+        Some(value) => text(value),
+        None => String::new(),
     }
 }
 
@@ -110,8 +119,8 @@ impl WarehouseText {
 }
 
 /// The address is the single line of the card: an address made of parts is shown by its
-/// presentation (`kernel::Address`), and an old line as it is. The materially responsible person is
-/// taken as of `on`.
+/// presentation (`module_sdk_ledger::kernel::Address`), and an old line as it is. The materially
+/// responsible person is taken as of `on`.
 pub(crate) fn warehouse_text(
     ctx: &PrintCtx<'_>,
     warehouse: Option<Ref<Warehouse>>,
@@ -183,17 +192,22 @@ pub(crate) fn qty_with_words(qty: Qty) -> String {
 /// The «ЗАТВЕРДЖУЮ» block of the organization's director.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Approval {
-    pub position: &'static str,
-    pub name: engine::kernel::SignatoryName,
+    pub position: String,
+    pub name: module_sdk_ledger::kernel::SignatoryName,
     pub org: String,
 }
 
-/// Builds the «ЗАТВЕРДЖУЮ» block of the organization's director.
+/// Builds the «ЗАТВЕРДЖУЮ» block of the head of the organization. An entrepreneur approves in person,
+/// so the organization («ФОП …») is not repeated after the position.
 pub(crate) fn approval(org: &Party) -> Approval {
     Approval {
-        position: "Директор",
+        position: data::head_position(org).to_string(),
         name: org.director_name.clone(),
-        org: org.name.clone(),
+        org: if data::is_entrepreneur(org) {
+            String::new()
+        } else {
+            org.name.clone()
+        },
     }
 }
 
@@ -203,9 +217,12 @@ pub(crate) fn approval(org: &Party) -> Approval {
 pub(crate) struct CountBasis {
     /// `Інвентаризаційний опис № ІН-000001 від 30.06.2026`.
     pub text: String,
-    /// The commission of the count (`engine::people::CommissionMember`); if empty, the places are
-    /// left blank.
+    /// The commission of the count (`module_sdk_ledger::people::CommissionMember`); if empty, the
+    /// places are left blank.
     pub commission: Vec<people::CommissionMember>,
+    /// The order of the count that appointed the commission («наказом № 15-І від 20.12.2026»);
+    /// if empty, the place is left blank.
+    pub order: String,
     /// The materially responsible person named in the inventory count; if that field is blank, the
     /// warehouse's person applies.
     pub responsible: Option<Ref<Employee>>,
@@ -228,8 +245,24 @@ pub(crate) fn count_basis(ctx: &PrintCtx<'_>, doc: &Document) -> Result<CountBas
     Ok(CountBasis {
         text: data::document_caption(inventory_list::TITLE, &basis),
         commission: basis.table(InventoryCountTables::F.commission)?,
+        order: commission::order(count.order_number.as_deref(), count.order_date),
         responsible: count.responsible,
     })
+}
+
+/// The approval of an act drawn up by `signers`: the one of [`approval`], and none when the
+/// entrepreneur signs the act alone.
+pub(crate) fn act_approval(org: &Party, signers: &ActSigners) -> Option<Approval> {
+    signers.has_commission().then(|| approval(org))
+}
+
+/// The label of the conclusion of an act: of the commission, if there is one.
+pub(crate) fn conclusion_label(signers: &ActSigners) -> &'static str {
+    if signers.has_commission() {
+        "Висновок комісії"
+    } else {
+        "Висновок"
+    }
 }
 
 /// The materially responsible person for a warehouse's act, as of the act date: the one from its

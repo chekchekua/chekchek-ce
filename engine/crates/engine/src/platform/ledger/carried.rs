@@ -31,6 +31,7 @@ use crate::ctx::ReadCtx;
 use crate::error::{Error, Result};
 use crate::platform::analytics::{AnalyticTypeCode, DimSetKey};
 use crate::platform::sql;
+use crate::typed::AnyDocRef;
 
 /// What the key of a cost object reads of a side ([`crate::ports::cost_object_key`]): its slots
 /// and its cost object, never its set.
@@ -180,6 +181,37 @@ impl GlEntry {
         self
     }
 
+    /// The debit as read, where the function account of an expense stands: that of the entry, or,
+    /// for an expense by element (class 8), that of its origin, on which the closing writes the
+    /// amount off.
+    pub fn function_debit(&self) -> (&crate::typed::Account, CarriedSide) {
+        match &self.origin {
+            Some(o) => (
+                &o.account,
+                CarriedSide::new(o.sub.clone(), o.carrier, CarriedDims::of(o.dims)),
+            ),
+            None => (&self.dr, self.debit_side()),
+        }
+    }
+
+    /// The debit as the entry has it: its slots, cost object and set.
+    pub fn debit_side(&self) -> CarriedSide {
+        CarriedSide::new(
+            self.dr_sub.clone(),
+            self.dr_carrier,
+            CarriedDims::of(self.dr_dims),
+        )
+    }
+
+    /// The credit as the entry has it; see [`GlEntry::debit_side`].
+    pub fn credit_side(&self) -> CarriedSide {
+        CarriedSide::new(
+            self.cr_sub.clone(),
+            self.cr_carrier,
+            CarriedDims::of(self.cr_dims),
+        )
+    }
+
     /// П2: the credit is the side `s` as it was read.
     pub fn cr_carried(mut self, s: &CarriedSide) -> Self {
         self.cr_sub = s.sub.clone();
@@ -199,6 +231,15 @@ impl GlEntry {
         self.dr_carrier = Some(object.id());
         self.dr_dims = None;
         self.hints.dr_derived = true;
+        self
+    }
+
+    /// П3 on the credit: a credit whose cost object the step chooses itself (the revenue accrued
+    /// without an act, step 41), by the rules of [`Self::dr_cost_object`].
+    pub fn cr_cost_object(mut self, object: crate::typed::AnyItemRef) -> Self {
+        self.cr_carrier = Some(object.id());
+        self.cr_dims = None;
+        self.hints.cr_derived = true;
         self
     }
 }
@@ -532,7 +573,7 @@ impl ReadCtx<'_> {
     /// type (no extra work without analytics).
     pub(crate) fn missing_dimensions(
         &self,
-        recorder: &Id,
+        recorder: AnyDocRef,
         org: &Id,
         date: chrono::NaiveDate,
         source: &str,
@@ -551,7 +592,7 @@ impl ReadCtx<'_> {
         // (account, type) → (amount, entries)
         let mut missing: BTreeMap<(String, String), (Amount, usize)> = BTreeMap::new();
         for stored in self
-            .recorder_entries(recorder)?
+            .recorder_entries(&recorder.id())?
             .into_iter()
             .filter(|e| e.source == source)
         {

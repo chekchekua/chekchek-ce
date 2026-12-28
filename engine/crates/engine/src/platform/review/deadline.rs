@@ -203,6 +203,12 @@ impl Deadline {
         self
     }
 
+    /// The screen of the platform the line opens, where no [`Link`] names it.
+    pub(crate) fn target(mut self, target: Target) -> Self {
+        self.target = Some(target);
+        self
+    }
+
     /// Marks it overdue as the source reports (from its own reconciliation of the payments);
     /// otherwise the core decides it from `due` and the business date.
     pub fn overdue(mut self) -> Self {
@@ -288,6 +294,12 @@ pub struct DeadlineMeta {
     pub norms: &'static [NormDef],
     /// A switch of the law that turns the source on or off (a norm of the form «перемикач»).
     pub in_force: Option<NormDef>,
+    /// Its lines come from the state of the program, not from the books
+    /// ([`DeadlineMeta::of_program`]).
+    pub(crate) of_program: bool,
+    /// Rust tests that produce its line where no accounting scenario can (`<file>.rs::<test>`,
+    /// from the root of the public tree), as [`super::ReviewMeta::tests`].
+    pub(crate) tests: &'static [&'static str],
     pub(crate) owner: String,
 }
 
@@ -300,6 +312,8 @@ impl DeadlineMeta {
             subjects: super::Subjects::Perms(subjects),
             norms: &[],
             in_force: None,
+            of_program: false,
+            tests: &[],
             owner: String::new(),
         }
     }
@@ -311,6 +325,19 @@ impl DeadlineMeta {
 
     pub fn in_force(mut self, switch: NormDef) -> Self {
         self.in_force = Some(switch);
+        self
+    }
+
+    /// The source reads the state of the program (is an outside service answering), which changes
+    /// without a change of the books: no change mark would tell that a remembered answer is old, so
+    /// it runs at every read and must cost one small query.
+    pub(crate) fn of_program(mut self) -> Self {
+        self.of_program = true;
+        self
+    }
+
+    pub(crate) fn tests(mut self, tests: &'static [&'static str]) -> Self {
+        self.tests = tests;
         self
     }
 

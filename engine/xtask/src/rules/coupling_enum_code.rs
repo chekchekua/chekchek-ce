@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Gate, Pending, Rule, Violation, Z6, in_attribute, str_lit};
+use super::{Gate, Pending, Rule, Violation, in_attribute, str_lit};
 use crate::lexer::Token;
 use crate::workspace::Input;
 
@@ -22,7 +22,7 @@ pub const RULE: Rule = Rule {
     gate: Gate::AllBut(PENDING),
 };
 
-const PENDING: &[Pending] = &[Pending::zone("modules/fop/backend/", Z6)];
+const PENDING: &[Pending] = &[];
 
 /// The codes a file declares: `#[value(code = "…")]` of an enum; `PartyRole::new("…", …)`, a party
 /// role that a module declares itself (`engine::meta::PartyRole`); and the arms of a hand-written

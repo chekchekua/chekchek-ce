@@ -5,12 +5,18 @@ pub mod damage;
 pub mod fill;
 pub mod hooks;
 pub mod keys;
+pub mod next_steps;
 pub mod party;
 pub mod party_pass;
 pub mod posting;
+pub mod requisites;
+pub mod set_row;
+pub(crate) mod was_comment;
 
 pub use hooks::{DocChecks, DocView, Event, Phase};
+pub use set_row::{RowGoods, SetRow};
 
+use crate::platform::meta::derived::basis;
 use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate};
@@ -26,10 +32,11 @@ use crate::error::{Error, Result};
 use crate::fields::Row;
 use crate::gl::GlEntry;
 use crate::meta::DocumentTypeMeta;
+use crate::platform::api::interactive;
 use crate::platform::ledger::registers::{Recorder, RegMovement};
 use crate::platform::sql::{self, Sql, SqlParams};
 use crate::posting::PostingCtx;
-use crate::typed::AnyItemRef;
+use crate::typed::{AnyDocRef, AnyItemRef};
 
 /// An amount read from the stored body of a document. The text is always written by the engine,
 /// so a value that does not parse means a damaged database: it is reported, never read as zero,
@@ -536,7 +543,7 @@ impl StoredCostingRequest {
     /// The recorder of the request at the moment of the request: its document, the
     /// organization it is booked on (the derived rows the valuation writes for it).
     pub fn recorder(&self) -> Recorder {
-        Recorder::new(self.recorder_id, self.org, self.moment)
+        Recorder::new(AnyDocRef(self.recorder_id), self.org, self.moment)
     }
 }
 
@@ -727,6 +734,57 @@ pub(crate) type RecalcRuleFn = std::sync::Arc<
 #[derive(Default)]
 pub(crate) struct RecalcRules(pub(crate) Vec<RecalcRuleFn>);
 
+/// Which documents of an organization [`StaleDocuments`] looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StaleScope {
+    /// The posted documents dated within the bounds given.
+    Posted {
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    },
+    /// One document, posted or not.
+    Document(Id),
+}
+
+/// A rule that names the documents of an organization whose stored body was computed from data that
+/// has changed since (the tax status in force on the date).
+pub(crate) type StaleDocumentsFn = std::sync::Arc<
+    dyn Fn(&crate::ctx::ReadCtx<'_>, &Id, StaleScope) -> Result<Vec<Id>> + Send + Sync,
+>;
+
+/// The core's extension slot for the documents that a repost saves again, with their derived fields
+/// and amounts, instead of writing the rows of the stored body: `doc.repost` and the posting of a
+/// draft from the journal. The accounting core registers here the documents written under another
+/// tax status.
+#[derive(Default)]
+pub(crate) struct StaleDocuments(pub(crate) Vec<StaleDocumentsFn>);
+
+/// The documents of `scope` that some rule of [`StaleDocuments`] names.
+pub(crate) fn stale_documents(
+    ctx: &crate::ctx::ReadCtx<'_>,
+    org: &Id,
+    scope: StaleScope,
+) -> Result<std::collections::HashSet<Id>> {
+    let mut out = HashSet::new();
+    if let Some(rules) = ctx.app().slot::<StaleDocuments>() {
+        for rule in &rules.0 {
+            out.extend(rule(ctx, org, scope)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A rule of a layer above the platform that tells the user, in the response of a posting, what the
+/// document posted now changes in the documents posted before it. It may try a repost in a dry run,
+/// which a check of the document type cannot.
+pub(crate) type PostedNoticeFn = std::sync::Arc<
+    dyn Fn(&crate::ctx::ReadCtx<'_>, &Document) -> Result<Vec<crate::notice::Notice>> + Send + Sync,
+>;
+
+/// The core's extension slot for the rules [`PostedNoticeFn`].
+#[derive(Default)]
+pub(crate) struct PostedNotices(pub(crate) Vec<PostedNoticeFn>);
+
 /// The rule that fills a blank header field marked [`crate::meta::FieldMeta::fill_on_save`] when a
 /// document is saved (`doc.save`). It gets the context of the write, the document as it is about to
 /// be checked and recalculated, and the field. It may write (to create the value it puts in) and
@@ -793,7 +851,7 @@ fn save_fill_rule(
         .and_then(|s| s.0.get(code))
         .cloned()
         .ok_or_else(|| {
-            crate::error::Error::internal(format!(
+            Error::internal(format!(
                 "поле «{}» документа «{}» заповнюється правилом «{code}», якого не зареєстровано",
                 f.name, doc.doc_type
             ))
@@ -856,6 +914,12 @@ pub(crate) fn recalc_with_rules(
         .slot::<RecalcRules>()
         // saturate: a build without recalculation rules has none
         .map_or(&[][..], |r| &r.0[..]);
+    if let Some(m) = ctx.app().document_meta(&doc.doc_type) {
+        let id = doc.id;
+        was_comment::settle(m, doc, || {
+            interactive::platform_reads(ctx).document_opt(&id)
+        })?;
+    }
     // A generated row of a filled table that the accountant changed counts as entered from now on
     let filled = ty.filled_tables();
     fill::classify(filled, doc)?;
@@ -931,6 +995,11 @@ pub(crate) fn recalc_with_rules(
     // «Розподілити рядок» by the prices of the stages: the price of each part at the date, kept in
     // the body (situation Ґ)
     crate::platform::analytics::split::fill_stage_prices(ctx, doc)?;
+    if let Some(m) = derived_meta {
+        basis::each_map(m, doc, |fields, map| {
+            basis::seal(fields, map);
+        });
+    }
     // What the recalculation derived in a generated row is its generated value.
     fill::restamp(filled, doc)?;
     Ok(())
@@ -1331,6 +1400,24 @@ pub trait DocumentType: Send + Sync {
     /// recomputed when another document is saved. Default: no.
     fn withdrawal_reads_referrers(&self) -> bool {
         false
+    }
+
+    /// Whether the documents of the type take the requisites of their parties from elsewhere than
+    /// the cards at the moment they were drawn up ([`requisites`]): a tax invoice has those of its
+    /// registration in ЄРПН. Default: no.
+    fn keeps_own_requisites(&self) -> bool {
+        false
+    }
+
+    /// The requisites that `doc`, of a type that [`DocumentType::keeps_own_requisites`], prints
+    /// instead of those of the cards now; `None` while it has none of its own. Default: none.
+    fn kept_requisites(
+        &self,
+        ctx: &ReadCtx<'_>,
+        doc: &Document,
+    ) -> Result<Option<Vec<requisites::KeptRequisite>>> {
+        let _ = (ctx, doc);
+        Ok(None)
     }
 
     /// Whether this type judges its saved versions ([`DocumentType::judge`]): the posting of the
@@ -2135,10 +2222,13 @@ impl ReadCtx<'_> {
             // Match the name of the party through the index of the searched texts of the cards.
             let deal = party::deal_named_sql(self.app(), f.org.as_ref(), s, p)
                 .map_or_else(|| "0".to_string(), |d| d.sql_text().to_string());
+            // The number of the supplier's paper, where a type has one.
+            let known = party::searched_sql(self.app(), f.types.as_deref(), s, p)
+                .map_or_else(|| "0".to_string(), |d| d.sql_text().to_string());
             conds.push(format!(
-                // sql-text: the placeholder of `p` and the party fragment (`party::deal_named_sql`,
-                // the card text generator)
-                "(usearch(number) LIKE {ph} ESCAPE '\\' OR usearch(comment) LIKE {ph} ESCAPE '\\' OR {deal})"
+                // sql-text: the placeholder of `p` and the fragments of the party and of the known texts
+                // (`party::deal_named_sql`, `party::searched_sql`)
+                "(usearch(number) LIKE {ph} ESCAPE '\\' OR usearch(comment) LIKE {ph} ESCAPE '\\' OR {deal} OR {known})"
             ));
         }
         let where_sql = if conds.is_empty() {
@@ -2797,11 +2887,16 @@ impl ReadCtx<'_> {
     /// none: today, or the first open day when today is inside the closed period (otherwise the
     /// very first save of the draft would fail with `PeriodLocked`).
     pub fn default_document_date(&self, org: &Id) -> Result<NaiveDate> {
-        let today = self.today();
+        self.first_open_day(org, self.today())
+    }
+
+    /// `day`, or the day after the lock date when `day` is inside the closed period of the
+    /// organization.
+    pub(crate) fn first_open_day(&self, org: &Id, day: NaiveDate) -> Result<NaiveDate> {
         Ok(match self.lock_date(org)? {
             // saturate: the day after a lock date in range exists
-            Some(lock) if today <= lock => lock.succ_opt().unwrap_or(today),
-            _ => today,
+            Some(lock) if day <= lock => lock.succ_opt().unwrap_or(day),
+            _ => day,
         })
     }
 

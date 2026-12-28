@@ -1,8 +1,8 @@
 //! The choices in the rows of «Додаткові витрати на придбання»: the receipt is a posted one, not
 //! later than the document; the item is one of the goods of that receipt.
 
-use engine::core_catalogs::{ItemData, STOCK_ITEM_KINDS};
-use engine::prelude::*;
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind, STOCK_ITEM_KINDS};
+use module_sdk_ledger::prelude::*;
 
 use super::R;
 use crate::documents::fields::base_later_message;
@@ -23,6 +23,14 @@ pub(super) fn posted_receipt(f: FieldMeta) -> FieldMeta {
     .choice(
         ChoiceParam::context(DATE_BEFORE_PARAM, ChoiceContextKey::Date)
             .message(&base_later_message("додаткових витрат", "надходження")),
+    )
+}
+
+/// The service of the header: an item of the kind «Послуга».
+pub(super) fn service(f: FieldMeta) -> FieldMeta {
+    f.choice(
+        ChoiceParam::values(ItemData::F.kind.name(), &[ItemKind::Service.code()])
+            .message("«{value}» — не послуга: оберіть номенклатуру виду «Послуга»"),
     )
 }
 

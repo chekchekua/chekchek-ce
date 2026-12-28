@@ -9,7 +9,7 @@ import '../../../core/ui/app_dialog/app_dialog.dart';
 import '../../history/catalog_history_dialog/catalog_history_dialog.dart';
 import '../../history/conflict_dialog/conflict_dialog.dart';
 import '../../history/history_api.dart';
-import '../../print/print_intent.dart';
+import '../../../core/print/print_intent.dart';
 
 /// Ids of the card's own actions, which have no server command behind them:
 /// «Записати і закрити» is the client closing after the server's «Записати»;

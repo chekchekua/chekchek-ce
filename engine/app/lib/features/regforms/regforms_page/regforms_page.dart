@@ -5,32 +5,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../../core/format/formatters.dart';
-import '../../../core/models/models.dart';
-import '../../../core/providers.dart';
-import '../../../core/rpc/rpc_client.dart';
-import '../../../core/session.dart';
-import '../../../core/ui/actions/action_buttons/action_buttons.dart';
-import '../../../core/ui/actions/action_target/action_target.dart';
-import '../../../core/ui/actions/action_menu/action_menu.dart';
-import '../../../core/ui/actions/action_host/action_host.dart';
-import '../../../core/ui/actions/app_action.dart';
-import '../../../core/ui/actions/app_commands.dart';
-import '../../../core/ui/async_view/async_view.dart';
-import '../../../core/ui/dense_table/dense_table.dart';
-import '../../../core/ui/ds/ds.dart';
-import '../../../core/ui/form_dialog/form_dialog.dart';
-import '../../../core/ui/page_frame/page_frame.dart';
-import '../../../core/ui/pickers/pickers.dart';
-import '../../../core/ui_prefs.dart';
-import '../../../shell/routes.dart';
 import '../regforms_api.dart';
 import '../regforms_filing.dart';
 import '../regforms_filing_strip/regforms_filing_strip.dart';
 import '../regforms_models.dart';
 import '../regforms_output.dart';
 import 'regforms_package_panel.dart';
+
+/// The share of the page a package takes beside the forms, and the least width
+/// it keeps there: its widest tables have a dozen graphs.
+const _packageShare = 0.55;
+const _packageMinWidth = 1100.0;
 
 /// Journal of submissions of an organization for a year (all files).
 final regSubmissionsProvider = FutureProvider.autoDispose
@@ -168,6 +155,27 @@ class _RegformsPageState extends ConsumerState<RegformsPage> {
       docId: picked.id,
       doc:
           '${picked.typeLabel} № ${picked.number} від ${Fmt.date(picked.date)}',
+    );
+  }
+
+  /// The package of a form made for a card ([RegForm.perCard]).
+  Future<void> _pickCard(String org, RegForm form, RegCardBasis basis) async {
+    final picked = await pickCatalogItem(
+      context,
+      type: basis.catalog,
+      org: org,
+      dataIn: {
+        basis.field: [basis.value],
+      },
+    );
+    final id = picked?.id;
+    if (picked == null || id == null || !mounted) return;
+    _select(
+      form,
+      RegPeriod.tryParse(basis.monthOf(picked.data)) ??
+          RegPeriod.month(_year, 1),
+      docId: id,
+      doc: picked.name,
     );
   }
 
@@ -392,6 +400,7 @@ class _RegformsPageState extends ConsumerState<RegformsPage> {
       selected: _open,
       onSelect: (f, p) => _select(f, p),
       onPickDocument: (f) => unawaited(_pickDocument(org.id!, f)),
+      onPickCard: (f, basis) => unawaited(_pickCard(org.id!, f, basis)),
     );
     final filter = modules.length < 2
         ? null
@@ -467,13 +476,17 @@ class _RegformsPageState extends ConsumerState<RegformsPage> {
     );
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 1100) return panel;
+        // The tables of a package (the persons of Д1, 4ДФ) need the width: the
+        // forms stay beside it only where they leave it enough.
+        if (constraints.maxWidth * _packageShare < _packageMinWidth) {
+          return panel;
+        }
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(child: left),
             const VerticalDivider(width: 1),
-            SizedBox(width: constraints.maxWidth * 0.55, child: panel),
+            SizedBox(width: constraints.maxWidth * _packageShare, child: panel),
           ],
         );
       },
@@ -518,6 +531,7 @@ class _FormsGrid extends StatelessWidget {
     required this.selected,
     required this.onSelect,
     required this.onPickDocument,
+    required this.onPickCard,
   });
 
   final List<RegForm> forms;
@@ -526,6 +540,7 @@ class _FormsGrid extends StatelessWidget {
   selected;
   final void Function(RegForm form, RegPeriod period) onSelect;
   final ValueChanged<RegForm> onPickDocument;
+  final void Function(RegForm form, RegCardBasis basis) onPickCard;
 
   @override
   Widget build(BuildContext context) {
@@ -628,17 +643,38 @@ class _FormsGrid extends StatelessWidget {
                 ),
               const SizedBox(height: 8),
               if (f.perDocument != null)
-                keyedAction(
-                  OutlinedButton.icon(
-                    key: Key('regforms-pick-${f.code}'),
-                    onPressed: () => onPickDocument(f),
-                    icon: const Icon(Icons.description_outlined),
-                    label: const Text('Сформувати з документа…'),
-                  ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    keyedAction(
+                      OutlinedButton.icon(
+                        key: Key('regforms-pick-${f.code}'),
+                        onPressed: () => onPickDocument(f),
+                        icon: const Icon(Icons.description_outlined),
+                        label: const Text('Сформувати з документа…'),
+                      ),
+                    ),
+                    if (f.perCard case final basis?)
+                      keyedAction(
+                        OutlinedButton.icon(
+                          key: Key('regforms-pick-card-${f.code}'),
+                          onPressed: () => onPickCard(f, basis),
+                          icon: const Icon(Icons.badge_outlined),
+                          label: Text('${basis.label}…'),
+                        ),
+                      ),
+                  ],
                 )
               else if (periods.isEmpty)
                 Text(
-                  'Форма не діє в $year році',
+                  report.isValidIn(year)
+                      ? 'Форма чинна, але подавати її за $year рік поки не '
+                            'треба: за даними обліку організація не має '
+                            'операцій або статусу, з яких починається '
+                            "цей обов'язок"
+                      : 'Форма не діє в $year році',
+                  key: Key('regforms-no-periods-${report.key}'),
                   style: theme.textTheme.bodySmall,
                 )
               else
@@ -994,7 +1030,7 @@ class _RegJournalViewState extends ConsumerState<RegJournalView> {
       dense: true,
       leading: Icon(s.isMain ? Icons.description_outlined : Icons.attach_file),
       title: Text(
-        '${s.form} ${s.title} — ${s.periodLabel}',
+        '${s.form} ${s.document ?? '${s.title} — ${s.periodLabel}'}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),

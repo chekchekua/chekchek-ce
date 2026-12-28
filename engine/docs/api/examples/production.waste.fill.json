@@ -44,6 +44,7 @@
             "division": "$shop",
             "warehouse": "$pantry",
             "backflush": false,
+            "basis": "",
             "derivedValues": {
               "division": "$shop"
             },

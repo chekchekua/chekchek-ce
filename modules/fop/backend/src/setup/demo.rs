@@ -1,18 +1,22 @@
-//! The part of the demo template `demo_fop3` written by the module (`engine::demo`): the tax status
-//! of the year, the proprietor's taxes of every quarter (left due for the cash module) and the
-//! quarterly declarations (the timeline is in `mod-demo/src/templates/fop3.rs`). The monthly parts
-//! span several years: in a volume database every year has its quarters, and the fourth quarter of
-//! a year is settled and declared in the next one.
+//! The part of the demo template `demo_fop3` written by the module (`module_sdk_ledger::demo`): the
+//! tax status of the year, the proprietor's taxes of every quarter (left due for the cash module)
+//! and the quarterly declarations (the timeline is in `mod-demo/src/templates/fop3.rs`). The
+//! monthly parts span several years: in a volume database every year has its quarters, and the
+//! fourth quarter of a year is settled and declared in the next one.
 
 use crate::model::taxes::FopTax;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
+use module_sdk_ledger::xml::DocState;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::filing;
 
 use crate::documents::fop_declaration::{DeclarationHeader, FopDeclaration};
 use crate::documents::fop_tax_status::TaxStatusHeader;
 use crate::domain::decl_period::DeclPeriod;
-use engine::tax_profile::status_doc::TaxStatus;
+use module_sdk_ledger::tax_profile::status_doc::TaxStatus;
 
 const T: &str = "demo_fop3";
 
@@ -33,7 +37,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 /// The tax status of the year: group 3, 5 %, not a VAT payer, КВЕД 62.01. It stays in force in the
 /// later years of a volume database (a status changes only by a new document).
 fn tax_status(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let kved = demo.by_code(engine::core_catalogs::KVED, "62.01")?;
+    let kved = demo.by_code(module_sdk_ledger::core_catalogs::KVED, "62.01")?;
     let date = demo.date(1, 1)?;
     let (mut header, tables) = crate::setup::status_body(Ref::new(kved));
     if let Value::Object(h) = &mut header {
@@ -86,7 +90,8 @@ fn quarter_taxes(demo: &mut Demo<'_, '_>) -> Result<()> {
 fn accrued(demo: &mut Demo<'_, '_>, tax: FopTax, quarter_end: Period) -> Result<Amount> {
     let from = quarter_end.add_months(-2).first_day();
     let to = quarter_end.last_day();
-    let tax = engine::core_catalogs::require_tax_settlement(&demo.ctx.read(), tax.code())?;
+    let tax =
+        module_sdk_ledger::core_catalogs::require_tax_settlement(&demo.ctx.read(), tax.code())?;
     let rows = demo.ctx.read().account_turnovers(
         &demo.org,
         &AccountQuery::new(tax.account()).sub(0, tax.id()),
@@ -126,10 +131,10 @@ fn declaration(demo: &mut Demo<'_, '_>) -> Result<()> {
             Value::Object(Row::new()),
         )?;
         // Marks the document as filed in the journal of submissions, with its receipt.
-        let year_of = kernel::Year::new(of).map_err(|e| Error::internal(e.to_string()))?;
+        let year_of = Year::new(of).map_err(|e| Error::internal(e.to_string()))?;
         let report_period = period
             .tax_period(year_of)
-            .map(regforms::ReportPeriod::from)
+            .map(ReportPeriod::from)
             .ok_or_else(|| {
                 Error::internal(format!("декларація за {of} рік: період поза календарем"))
             })?;
@@ -142,15 +147,15 @@ fn declaration(demo: &mut Demo<'_, '_>) -> Result<()> {
             .ok_or_else(|| Error::internal("демо: проведена декларація без форми"))?
             .to_string();
         let receipt = format!("91{month:02}{year:04}01");
-        regforms::filing::mark_all(
+        filing::mark_all(
             demo.ctx,
-            &[regforms::filing::Mark {
+            &[filing::Mark {
                 org: demo.org,
                 form: &form,
                 period: report_period,
                 key: None,
                 doc: Some(id),
-                state: regforms::DocState::Original,
+                state: DocState::Original,
                 filed_on: on,
                 receipt: Some(&receipt),
             }],

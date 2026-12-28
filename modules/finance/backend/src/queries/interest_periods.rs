@@ -7,12 +7,25 @@
 //! 21 863,01 + 780,82 = 22 643,83.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
 
 use super::timeline::{Period, Timeline};
 use crate::model::terms::Terms;
 
-/// The interest periods of a contract by its timeline and terms.
+/// The interest periods of a contract by its timeline and terms. Only [`InterestPeriods::of`]
+/// creates them, so the closing and the statement cannot count the periods in two ways.
+///
+/// ```compile_fail,E0451
+/// use mod_finance::model::terms::Terms;
+/// use mod_finance::queries::interest_periods::InterestPeriods;
+/// use mod_finance::queries::timeline::Timeline;
+///
+/// // The fields are private: no periods outside the owner of the rule.
+/// fn forged<'a>(tl: &'a Timeline, terms: &'a Terms) -> InterestPeriods<'a> {
+///     InterestPeriods { tl, terms }
+/// }
+/// ```
 pub struct InterestPeriods<'a> {
     tl: &'a Timeline,
     terms: &'a Terms,
@@ -23,9 +36,9 @@ pub struct InterestPeriods<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeriodPart {
     pub period: Period,
-    /// The first day of the part: the later of the start of the period and of the range.
+    /// The first day of the part with a principal, not before the period and the range.
     pub from: NaiveDate,
-    /// The last day of the part: the earlier of the last day of the period and of the range.
+    /// The last day of the part with a principal, not after the period and the range.
     pub to: NaiveDate,
     /// The accrual of the period through `to` less its accrual through the day before `from`.
     pub amount: Amount,
@@ -57,6 +70,26 @@ impl<'a> InterestPeriods<'a> {
         }
     }
 
+    /// The days of `[from, to]` within `period` on which the contract had a principal: a credit line
+    /// is drawn later than its contract starts, a loan may be repaid before the period ends. A
+    /// period of the constant periodic rate counts no days, so it is taken whole.
+    pub fn charged(
+        &self,
+        period: &Period,
+        (from, to): (NaiveDate, NaiveDate),
+    ) -> (NaiveDate, NaiveDate) {
+        if period.fixed.is_some() {
+            return (from, to);
+        }
+        let owed = |d: &NaiveDate| self.tl.balance_at(*d).is_positive();
+        let first = kernel::dates::days_through(from, to).find(owed);
+        let last = kernel::dates::days_through(from, to).filter(owed).last();
+        match (first, last) {
+            (Some(first), Some(last)) => (first, last),
+            _ => (from, to),
+        }
+    }
+
     /// The parts of the periods within the days `[from, to]`, in order, each with what its period
     /// accrues over those days. Parts with nothing accrued (no principal on their days) are left
     /// out.
@@ -77,10 +110,11 @@ impl<'a> InterestPeriods<'a> {
             if amount.is_zero() {
                 continue;
             }
+            let (from, to) = self.charged(p, (a, b));
             out.push(PeriodPart {
                 period: p.clone(),
-                from: a,
-                to: b,
+                from,
+                to,
                 amount,
             });
         }

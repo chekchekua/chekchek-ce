@@ -11,15 +11,19 @@
 //! the objects with inventory and serial numbers, commissioning dates and accounts, the initial
 //! value, the accumulated depreciation and the residual value written off (columns 1–8), the
 //! residual value in words, the conclusion of the commission, the materials received from the
-//! liquidation (to fill in), the signatures of the commission, of the materially responsible person
+//! liquidation (to fill in; not for a shortage, [`Subject`]), the signatures of the commission, of the materially responsible person
 //! and of the chief accountant.
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref};
-use print::data::{self, Align, Col, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Ref};
 use serde::Serialize;
 
 use crate::documents::asset_commissioning::print::na1::is_intangible;
@@ -28,13 +32,15 @@ use crate::documents::asset_disposal::{
 };
 
 use crate::documents::asset_disposal::DisposalOpKind;
+use crate::documents::asset_disposal::liquidation_vat::is_shortage;
 use crate::documents::common::display_bound;
 use crate::documents::{AssetDisposal, DISPOSAL, residual_account_of};
 use crate::model::accounts::HELD_ACCOUNT;
 use crate::model::groups;
 use crate::print::common::{
     ASSETS_TYP, ASSETS_TYP_PATH, Approve, COMMISSION_ORDER, Obj, account_of, account_text, approve,
-    commission_signatures, expect_document, form_ref, is_sale, number_or_blank,
+    basis_title, commission_signatures, expect_document, form_ref, is_sale, number_or_blank,
+    printed, printed_text,
 };
 use crate::queries::state;
 
@@ -54,7 +60,7 @@ pub struct Oz3;
 struct Oz3Data {
     frame: Value,
     form_ref: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     number: String,
     date: String,
@@ -68,6 +74,7 @@ struct Oz3Data {
     words: String,
     conclusion: String,
     vat_basis: String,
+    has_results: bool,
     results_title: &'static str,
     results_header: [&'static str; 6],
     results_note: &'static str,
@@ -125,12 +132,10 @@ pub(crate) fn written_off(ctx: &PrintCtx<'_>, doc: &Document) -> Result<BTreeMap
         let Some(id) = row.asset.map(|a| a.id()) else {
             continue;
         };
-        // saturate: a blank field of a draft prints as zero, as the form shows it
-        let zero = |v: Option<Amount>| v.unwrap_or(Amount::ZERO);
         let from_rows = WrittenOff {
-            cost: zero(row.cost),
-            accumulated: zero(row.accumulated),
-            residual: zero(row.residual),
+            cost: printed(row.cost),
+            accumulated: printed(row.accumulated),
+            residual: printed(row.residual),
             month: Amount::ZERO,
         };
         let obj = Obj::load(ctx, &id)?;
@@ -218,6 +223,133 @@ fn vat_basis(h: &DisposalHeaderDraft) -> String {
     }
 }
 
+/// The table of the tangible assets of the act, their number and what is written off in total.
+fn objects_table(ctx: &PrintCtx<'_>, doc: &Document) -> Result<(Table, usize, WrittenOff)> {
+    let values = written_off(ctx, doc)?;
+    let before = display_bound(doc);
+    // Uses fixed column widths (175 mm in total); the name takes the rest.
+    let mut table = Table::new(vec![
+        Col::fixed("№ з/п", 10, Align::Center),
+        Col::text("Найменування об'єкта, заводський номер", 1),
+        Col::fixed("Інвентарний номер", 20, Align::Center),
+        Col::fixed("Дата введення в експлуатацію", 21, Align::Center),
+        Col::fixed("Рахунок, субрахунок", 18, Align::Center),
+        Col::fixed("Первісна вартість, грн", 23, Align::Right),
+        Col::fixed("Сума зносу, грн", 21, Align::Right),
+        Col::fixed("Залишкова вартість, грн", 23, Align::Right),
+    ])
+    .size(75)
+    .numbers();
+    let mut t = WrittenOff::default();
+    let mut count = 0;
+    for (i, row) in rows(doc)?.into_iter().enumerate() {
+        let Some(id) = row.asset.map(|a| a.id()) else {
+            continue;
+        };
+        let obj = Obj::load(ctx, &id)?;
+        // The intangible assets are written off by the act НА-3 (наказ Мінфіну № 732).
+        if is_intangible(&obj.account) {
+            continue;
+        }
+        // saturate: an asset without its own value prints a blank (zero) value line
+        let w = values.get(&id).copied().unwrap_or_default();
+        t.cost += w.cost;
+        t.accumulated += w.accumulated;
+        t.residual += w.residual;
+        t.month += w.month;
+        let commissioned = state::usage(ctx, &doc.org, Ref::new(id), before)?
+            .commissioned_on
+            .map(format::date)
+            // saturate: a blank date in a draft prints blank
+            .unwrap_or_default();
+        count += 1;
+        let name = if obj.serial.is_empty() {
+            obj.name
+        } else {
+            format!("{}, зав. № {}", obj.name, obj.serial)
+        };
+        table.row(vec![
+            (i + 1).to_string(),
+            name,
+            obj.inventory,
+            commissioned,
+            obj.account,
+            format::amount(w.cost),
+            format::amount(w.accumulated),
+            format::amount(w.residual),
+        ]);
+    }
+    table.bold_row(vec![
+        String::new(),
+        "Разом".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        format::amount(t.cost),
+        format::amount(t.accumulated),
+        format::amount(t.residual),
+    ]);
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok((table, count, t))
+}
+
+/// What the act says happened to the objects: a liquidation after an inspection, or a shortage
+/// found by a count (the residual value on 947), where there is nothing to inspect or dismantle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Liquidation,
+    Shortage,
+}
+
+impl Subject {
+    fn of(residual_account: &str) -> Self {
+        if is_shortage(residual_account) {
+            Subject::Shortage
+        } else {
+            Subject::Liquidation
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Subject::Liquidation => "Ліквідація",
+            Subject::Shortage => "Списання нестачі, виявленої інвентаризацією",
+        }
+    }
+
+    fn intro(self) -> String {
+        match self {
+            Subject::Liquidation => format!(
+                "Комісія, призначена {COMMISSION_ORDER}, провела огляд об'єктів основних засобів, що підлягають списанню, і встановила таке:"
+            ),
+            Subject::Shortage => format!(
+                "Комісія, призначена {COMMISSION_ORDER}, за результатами інвентаризації встановила нестачу таких об'єктів основних засобів:"
+            ),
+        }
+    }
+
+    /// The conclusion of the commission: its own words from the document, otherwise the standard
+    /// ones, with the reason of the document, if one is entered.
+    fn conclusion(self, own: &str, reason: &str) -> String {
+        let (own, reason) = (own.trim(), reason.trim().trim_end_matches('.'));
+        let text = match (own, self) {
+            ("", Subject::Liquidation) => {
+                "об'єкти непридатні для подальшого використання, відновлення їх економічно недоцільне; об'єкти підлягають списанню з балансу та ліквідації (розбиранню, демонтажу)"
+            }
+            ("", Subject::Shortage) => {
+                "об'єктів немає в наявності; нестача підлягає списанню з балансу за результатами інвентаризації"
+            }
+            (own, _) => own.trim_end_matches('.'),
+        };
+        let reason = match (reason, self) {
+            ("", _) => String::new(),
+            (reason, Subject::Liquidation) => format!(" Причина списання: {reason}."),
+            (reason, Subject::Shortage) => format!(" Підстава: {reason}."),
+        };
+        format!("Висновок комісії: {text}.{reason}")
+    }
+}
+
 impl PrintForm for Oz3 {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(OZ3, LABEL)
@@ -246,96 +378,22 @@ impl PrintForm for Oz3 {
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, LABEL)?;
         let org = ctx.organization(&doc.org, doc.date)?;
-        let values = written_off(ctx, doc)?;
-        let before = display_bound(doc);
-        // Uses fixed column widths (175 mm in total); the name takes the rest.
-        let mut table = Table::new(vec![
-            Col::fixed("№ з/п", 10, Align::Center),
-            Col::text("Найменування об'єкта, заводський номер", 1),
-            Col::fixed("Інвентарний номер", 20, Align::Center),
-            Col::fixed("Дата введення в експлуатацію", 21, Align::Center),
-            Col::fixed("Рахунок, субрахунок", 18, Align::Center),
-            Col::fixed("Первісна вартість, грн", 23, Align::Right),
-            Col::fixed("Сума зносу, грн", 21, Align::Right),
-            Col::fixed("Залишкова вартість, грн", 23, Align::Right),
-        ])
-        .size(75)
-        .numbers();
-        let mut t = WrittenOff::default();
-        let mut count = 0;
-        for (i, row) in rows(doc)?.into_iter().enumerate() {
-            let Some(id) = row.asset.map(|a| a.id()) else {
-                continue;
-            };
-            let obj = Obj::load(ctx, &id)?;
-            // The intangible assets are written off by the act НА-3 (наказ Мінфіну № 732).
-            if is_intangible(&obj.account) {
-                continue;
-            }
-            // saturate: an asset without its own value prints a blank (zero) value line
-            let w = values.get(&id).copied().unwrap_or_default();
-            t.cost += w.cost;
-            t.accumulated += w.accumulated;
-            t.residual += w.residual;
-            t.month += w.month;
-            let commissioned = state::usage(ctx, &doc.org, Ref::new(id), before)?
-                .commissioned_on
-                .map(format::date)
-                // saturate: a blank date in a draft prints blank
-                .unwrap_or_default();
-            count += 1;
-            let name = if obj.serial.is_empty() {
-                obj.name
-            } else {
-                format!("{}, зав. № {}", obj.name, obj.serial)
-            };
-            table.row(vec![
-                (i + 1).to_string(),
-                name,
-                obj.inventory,
-                commissioned,
-                obj.account,
-                format::amount(w.cost),
-                format::amount(w.accumulated),
-                format::amount(w.residual),
-            ]);
-        }
-        table.bold_row(vec![
-            String::new(),
-            "Разом".to_string(),
-            String::new(),
-            String::new(),
-            String::new(),
-            format::amount(t.cost),
-            format::amount(t.accumulated),
-            format::amount(t.residual),
-        ]);
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        let (table, count, t) = objects_table(ctx, doc)?;
 
         let h = DisposalHeader::read_draft(&doc.header).strict()?;
         let vat_basis = vat_basis(&h);
         let residual_account = residual_account_of(h.expense.as_ref(), DisposalOpKind::Liquidation);
-        let based_on = match doc.based_on {
-            // saturate: a document without a title (deleted) shows blank
-            Some(b) => ctx.document_title(&b)?.unwrap_or_default(),
-            None => String::new(),
-        };
-        // saturate: a blank text field of a draft prints blank, to be filled in by hand
-        let reason = h.reason.unwrap_or_default();
+        let based_on = basis_title(ctx, doc)?;
+        let reason = printed_text(h.reason);
+        let subject = Subject::of(&residual_account);
+        // With no words of the commission entered, the standard ones are printed.
+        let conclusion = subject.conclusion(&printed_text(h.conclusion), &reason);
         let month_note = if t.month.is_zero() {
             String::new()
         } else {
             format!(
                 "У сумі зносу враховано амортизацію за місяць вибуття: {} грн.",
                 format::amount(t.month)
-            )
-        };
-        let conclusion = if reason.trim().is_empty() {
-            "Висновок комісії: об'єкти непридатні для подальшого використання, відновлення їх економічно недоцільне; об'єкти підлягають списанню з балансу та ліквідації (розбиранню, демонтажу).".to_string()
-        } else {
-            format!(
-                "Висновок комісії: об'єкти непридатні для подальшого використання, відновлення їх економічно недоцільне; об'єкти підлягають списанню з балансу та ліквідації (розбиранню, демонтажу). Причина списання: {}.",
-                reason.trim().trim_end_matches('.')
             )
         };
         let data = Oz3Data {
@@ -346,7 +404,7 @@ impl PrintForm for Oz3 {
             date: format::date_long(doc.date),
             what: "на списання основних засобів",
             info: [
-                ["Вид вибуття".into(), "Ліквідація".into()],
+                ["Вид вибуття".into(), subject.kind().into()],
                 ["Підстава (причина) списання".into(), reason],
                 [
                     "Рахунок списання залишкової вартості".into(),
@@ -354,9 +412,7 @@ impl PrintForm for Oz3 {
                 ],
                 ["Документ-підстава".into(), based_on],
             ],
-            intro: format!(
-                "Комісія, призначена {COMMISSION_ORDER}, провела огляд об'єктів основних засобів, що підлягають списанню, і встановила таке:"
-            ),
+            intro: subject.intro(),
             objects: table,
             count,
             totals: [
@@ -368,6 +424,8 @@ impl PrintForm for Oz3 {
             words: words::words_uah(t.residual),
             conclusion,
             vat_basis,
+            // Nothing is received from an object that is missing.
+            has_results: subject == Subject::Liquidation,
             results_title: "Надійшло від списання (оприбутковано матеріальних цінностей)",
             results_header: [
                 "Найменування",
@@ -382,16 +440,11 @@ impl PrintForm for Oz3 {
             responsible: [Signature::new(
                 "Матеріально відповідальна особа",
                 "",
-                &engine::kernel::SignatoryName::BLANK,
+                &SignatoryName::BLANK,
             )
             .to_json()],
             accounting_note: "Відмітка бухгалтерії: в інвентарних картках вибуття об'єктів відмічено.",
-            accounting: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            accounting: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

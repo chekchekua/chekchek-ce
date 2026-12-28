@@ -6,10 +6,10 @@
 //! one operation of the group `import`; its params carry the names, sizes and hashes of the files,
 //! never their contents.
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Consent;
-use engine::usecase::{Access, DryRun};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Consent;
+use module_sdk_ledger::usecase::{Access, DryRun};
 
 use super::MigrationInput;
 use crate::access::PROCESSOR;
@@ -24,19 +24,20 @@ impl Command for Import {
     /// restricted, and the brick `setup` grants it: `crate::access`).
     const ACCESS: Access = Access::processor(PROCESSOR, ProcAction::Run);
     /// The data changed after the preview (`expectedHash`); a closed period; errors of the run.
-    const ERRORS: &'static [engine::usecase::ErrorCode] = &[
-        engine::usecase::ErrorCode::Conflict,
-        engine::usecase::ErrorCode::PeriodLocked,
-        engine::usecase::ErrorCode::Refused("MIGRATION_ERRORS"),
+    const ERRORS: &'static [module_sdk_ledger::usecase::ErrorCode] = &[
+        module_sdk_ledger::usecase::ErrorCode::Conflict,
+        module_sdk_ledger::usecase::ErrorCode::PeriodLocked,
+        module_sdk_ledger::usecase::ErrorCode::Refused("MIGRATION_ERRORS"),
     ];
-    const WORKFLOW: engine::usecase::Workflow = engine::usecase::Workflow {
+    const WORKFLOW: module_sdk_ledger::usecase::Workflow = module_sdk_ledger::usecase::Workflow {
         requires: &["migration.analyze"],
         next: &["migration.batch.list"],
         preview: Some("migration.preview"),
-        ..engine::usecase::Workflow::NONE
+        ..module_sdk_ledger::usecase::Workflow::NONE
     };
     const LABELS: &'static [(&'static str, &'static str)] = super::LABELS;
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Import);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Import);
     /// The journal of changes keeps the names, sizes and hashes of the imported files, never
     /// their contents.
     const AUDIT_FILES: Option<(&'static [&'static str], &'static str)> =
@@ -53,7 +54,7 @@ impl Command for Import {
     type Output = Imported;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<crate::batches::Batch>()
+        module_sdk_ledger::usecase::result_schema_of::<crate::batches::Batch>()
     }
 
     /// The migration journal record, as `migration.batch.list` shows it.
@@ -124,7 +125,7 @@ impl Command for Import {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `migration.import` wrote: the migration journal record and the number of balance
     /// documents it saved.
     pub struct Imported {

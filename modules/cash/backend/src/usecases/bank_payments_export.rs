@@ -5,17 +5,17 @@
 //! ([`crate::queries::client_bank`]). It is a read: the client marks the documents with its next
 //! call, once the file has been handed over.
 
-use engine::access::DocAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 
 use crate::documents::bank_payment::model::BankPayment;
 use crate::queries::client_bank::{ExportParams, ExportedPayments, FileEncoding, export};
 use crate::registers::bank_payment_export::ExportFormat;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct BankPaymentsExportInput {
         org: ["required", "uuid"],
@@ -53,7 +53,7 @@ impl Query for BankPaymentsExport {
     type Output = ExportedPayments;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(

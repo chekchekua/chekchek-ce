@@ -1,13 +1,14 @@
 //! Invariants of «Надходження на банківський рахунок» on its structure
-//! (`engine::typed::DocInvariants`). They cover what only this type has beyond the checks shared by
-//! the four money documents (`money_common::validate`): the amounts of «Відшкодування за
-//! еквайрингом» (the bank reimburses the card sales held on 333 less its commission, Дт 311 Кт 333,
-//! Дт 92 Кт 333). On posting the pipeline runs them right after those checks and reports all errors
-//! together (1001).
+//! (`module_sdk_ledger::typed::DocInvariants`). They cover what only this type has beyond the
+//! checks shared by the four money documents (`money_common::validate`): the amounts of
+//! «Відшкодування за еквайрингом» (the bank reimburses the card sales held on 333 less its
+//! commission, Дт 311 Кт 333, Дт 92 Кт 333). On posting the pipeline runs them right after those
+//! checks and reports all errors together (1001).
 
-use engine::cash::{Holder, HolderKind};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::cash::HolderRef;
+use module_sdk_ledger::cash::{Holder, HolderKind};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
 
 use super::model::{BankReceipt, BankReceiptHeader, BankReceiptOp, BankReceiptOpDraft};
 
@@ -18,9 +19,21 @@ impl DocInvariants for BankReceipt {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
+        if let Some(BankReceiptOpDraft::CustomerPayment {
+            withheld_amount: Some(withheld),
+            ..
+        }) = &doc.header.operation
+            && withheld.is_negative()
+        {
+            errors.push(
+                BankReceiptOp::F
+                    .withheld_amount
+                    .error("Утримане посередником не може бути від'ємним"),
+            );
+        }
         let Some(BankReceiptOpDraft::AcquiringSettlement {
             gross_amount,
             fee,
@@ -39,7 +52,7 @@ impl DocInvariants for BankReceipt {
                 ctx,
                 HolderKind::Bank,
                 &doc.doc.org,
-                engine::cash::HolderRef::new(account.id()),
+                HolderRef::new(account.id()),
             ) {
                 Ok(h) => Some(h),
                 Err(Error::Validation { .. }) => None,

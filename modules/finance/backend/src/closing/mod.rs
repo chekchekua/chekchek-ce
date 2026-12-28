@@ -11,7 +11,7 @@ pub use finance_interest::{INTEREST_STEP, InterestStep};
 pub use finance_overdue::{OVERDUE_STEP, OverdueStep};
 pub use lease_straight_line::{LEASE_STEP, LeaseStep};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the steps.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

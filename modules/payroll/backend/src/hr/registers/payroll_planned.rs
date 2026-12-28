@@ -1,9 +1,9 @@
 //! Register `payroll.planned` (turnovers) — the planned accruals of the incentive orders that the
 //! monthly payroll accrues («наказ → планове нарахування»).
 
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use super::DocId;
 use crate::payroll::ACCRUAL_KIND;

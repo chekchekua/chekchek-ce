@@ -1,17 +1,20 @@
 //! «Відомість залишків товарів у магазині» `retail.opening_list` of `retail.opening`: the
 //! opening balances of a store at sale prices (282) with the cost and the trade markup (285).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_OPENING;
 use crate::documents::retail_opening::RetailOpeningTables;
 use crate::print::common::{
-    DOC_TEMPLATE, Form, document, info, item_text, line, section, source, store_mvo, store_of,
-    store_text,
+    DOC_TEMPLATE, Form, document, info, item_text, line, section, shown, source, store_mvo,
+    store_of, store_text,
 };
-use print::data::PersonLine;
+use module_sdk_ledger::print::data::PersonLine;
 
 /// Code of «Відомість залишків товарів у магазині».
 pub const OPENING_LIST: &str = "retail.opening_list";
@@ -50,10 +53,8 @@ impl PrintForm for OpeningList {
             .enumerate()
         {
             let item = item_text(ctx, row.item.filter(|_| store.item_accounting))?;
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let s = row.sale.unwrap_or_default();
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let c = row.cost.unwrap_or_default();
+            let s = shown(row.sale);
+            let c = shown(row.cost);
             sale += s;
             cost += c;
             t.row(vec![
@@ -63,8 +64,7 @@ impl PrintForm for OpeningList {
                 // saturate: a blank quantity of a draft prints blank (qty_or_blank)
                 format::qty_or_blank(row.qty.unwrap_or_default()),
                 if store.item_accounting {
-                    // saturate: a blank price of a draft prints as zero, as the form shows it
-                    format::price(row.price.unwrap_or_default())
+                    format::price(shown(row.price))
                 } else {
                     String::new()
                 },
@@ -96,11 +96,7 @@ impl PrintForm for OpeningList {
         form.words_label = Some("Усього в цінах продажу".into());
         form.signatures = vec![
             data::signatory_signature("Матеріально відповідальна особа", mvo.as_ref()),
-            data::signature(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            ),
+            data::accountant_signature("", &org),
         ];
         source(DOC_TEMPLATE, &form, data::document_file_name(title, doc))
     }

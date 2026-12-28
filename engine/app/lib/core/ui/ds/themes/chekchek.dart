@@ -185,7 +185,7 @@ abstract final class ChekchekTheme {
     chartSeries: [
       _accentGeneral,
       _accentMoney,
-      _accentPurchases,
+      Color(0xFF772E10), // tangerine of «закупівля», darker than paprika
       _accentPeople,
       _accentTaxes,
       _accentStock,

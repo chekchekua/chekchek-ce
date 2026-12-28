@@ -3,8 +3,8 @@
 //! names.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::trace::{Reason, Value};
+use module_sdk_ledger::kernel::trace::{Reason, Value};
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::indexation::index_reasons as r;
@@ -40,7 +40,7 @@ impl DiiaStatus {
 
 /// `None` if the organization is not a Дія Сіті resident on the last day of month `m`.
 pub(super) fn indexation_status(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     m: Period,
 ) -> Result<Option<DiiaStatus>> {
@@ -65,7 +65,11 @@ pub(super) fn indexation_status(
 /// `payroll.diia_indexation` says (Закон № 1282-XII ч. 7 ст. 2; Закон № 1667-IX п. 2 ч. 1, ч. 3
 /// ст. 5). This is the only check at the start of the calculation: another variant changes the
 /// value of the parameter, not the code. A non-resident indexes as always.
-pub fn diia_city_indexed(ctx: &dyn engine::BoundedReads, org: &Id, m: Period) -> Result<bool> {
+pub fn diia_city_indexed(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    m: Period,
+) -> Result<bool> {
     Ok(indexation_status(ctx, org, m)?.is_none_or(|s| s.indexed()))
 }
 

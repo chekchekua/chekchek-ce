@@ -248,6 +248,8 @@ fn staleness(t: &TestApp, org: Id) -> engine::closing::Staleness {
                 analytics: &analytics,
                 norms: &norms,
                 versions: &versions,
+                sections: None,
+                closed_at: "",
             },
         )
     })

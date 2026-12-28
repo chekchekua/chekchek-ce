@@ -8,14 +8,14 @@
 //! The norms of the HR records are in [`crate::hr::model::norms::keys`].
 
 use chrono::NaiveDate;
-use engine::norms::keys::{Norm, NormChoice, NormSeries, NormVariants, def};
-use engine::norms::{Multiple, NormColumn, NormList, NormRow, NormSwitch, NotInForce};
+use module_sdk_ledger::norms::keys::{Norm, NormChoice, NormSeries, NormVariants, def};
+use module_sdk_ledger::norms::{Multiple, NormColumn, NormList, NormRow, NormSwitch, NotInForce};
 
 use crate::payroll::domain::rules::DiiaIndexation;
-use engine::norms::{NUMBER as KD, NormGroup, NormKind, NormUnit, NormVariant};
-use engine::prelude::*;
-use kernel::trace::Source;
-use kernel::{CurAmount, Days, Exact, Hours, PerHour, Percent, Share};
+use module_sdk_ledger::kernel::trace::Source;
+use module_sdk_ledger::kernel::{CurAmount, Days, Exact, Hours, PerHour, Percent, Share};
+use module_sdk_ledger::norms::{NUMBER as KD, NormGroup, NormKind, NormUnit, NormVariant};
+use module_sdk_ledger::prelude::*;
 
 use NormGroup::{DiiaCity, Payroll};
 use NormKind::{Amount as KA, Code as KC, Integer as KI, List as KL, MonthlySeries as KS};
@@ -80,6 +80,53 @@ pub const ESV_RATE_DISABLED: Norm<Percent> = Norm::rate(
     )
     .group(Payroll),
 );
+/// Ставка ЄСВ для підприємств всеукраїнських громадських організацій осіб з інвалідністю (абз. 1
+/// ч. 14 ст. 8 Закону № 2464-VI): the whole base of the enterprise.
+pub const ESV_RATE_DISABLED_SOCIETY: Norm<Percent, NotInForce> = Norm::rate(
+    def(
+        "payroll.esv_rate_disabled_society",
+        "Ставка ЄСВ для підприємств УТОГ, УТОС та інших всеукраїнських громадських організацій осіб з інвалідністю",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// Ставка ЄСВ для працівників з інвалідністю на підприємствах громадських організацій осіб з
+/// інвалідністю (абз. 2 ч. 14 ст. 8 Закону № 2464-VI).
+pub const ESV_RATE_DISABLED_NGO: Norm<Percent, NotInForce> = Norm::rate(
+    def(
+        "payroll.esv_rate_disabled_ngo",
+        "Ставка ЄСВ для працівників з інвалідністю на підприємствах громадських організацій осіб з інвалідністю",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// The least share of the persons with disabilities among the working ones, which the rates of
+/// ч. 14 ст. 8 Закону № 2464-VI require, %.
+pub const ESV_DISABLED_MIN_HEADCOUNT_SHARE: Norm<Percent, NotInForce> = Norm::percent(
+    def(
+        "payroll.esv_disabled_min_headcount_share",
+        "Пільгові ставки ЄСВ 5,3 % і 5,5 %: частка осіб з інвалідністю серед працюючих, не менш як, %",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// The least share of their pay in the wage costs (the same part of the article), %.
+pub const ESV_DISABLED_MIN_FUND_SHARE: Norm<Percent, NotInForce> = Norm::percent(
+    def(
+        "payroll.esv_disabled_min_fund_share",
+        "Пільгові ставки ЄСВ 5,3 % і 5,5 %: частка фонду оплати праці осіб з інвалідністю, не менш як, %",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
 /// Поріг індексації (Закон № 1282-XII, ч. 1 ст. 4).
 pub const INDEXATION_THRESHOLD: Norm<Percent> = Norm::percent(
     def(
@@ -351,6 +398,45 @@ pub const SICK_CHILD_CARE_DAYS: Norm<Days> = Norm::days(
     )
     .group(Payroll),
 );
+/// The documents for a sick pay are reviewed «не пізніше десяти робочих днів з дня їх надходження»
+/// (Закон № 1105-XIV, ч. 1 ст. 24). Before 01.01.2023 it is «не діє»: the law counted calendar days
+/// then (ч. 1 ст. 32).
+pub const SICK_ASSIGNMENT_WORKING_DAYS: Norm<u32, NotInForce> = Norm::count(
+    def(
+        "payroll.sick_assignment_working_days",
+        "Допомога по тимчасовій непрацездатності: рішення — не пізніше, робочих днів з надходження листка (ч. 1 ст. 24 Закону № 1105-XIV)",
+        KI,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// The documents for a maternity benefit are reviewed «не пізніше трьох робочих днів з дня їх
+/// надходження» (Закон № 1105-XIV, ч. 1 ст. 24). Not in force before 01.01.2023, as
+/// [`SICK_ASSIGNMENT_WORKING_DAYS`].
+pub const MATERNITY_ASSIGNMENT_WORKING_DAYS: Norm<u32, NotInForce> = Norm::count(
+    def(
+        "payroll.maternity_assignment_working_days",
+        "Допомога по вагітності та пологах: рішення — не пізніше, робочих днів з надходження листка (ч. 1 ст. 24 Закону № 1105-XIV)",
+        KI,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// An electronic certificate «вважається виданим через сім днів після дати закриття» (наказ МОЗ
+/// № 1234, розд. II п. 3), a maternity one after its opening (розд. III п. 1): the day it is
+/// received. Before 31.12.2021 it is «не діє» (наказ № 2608 set the seven days).
+pub const ELN_ISSUED_AFTER_DAYS: Norm<Days, NotInForce> = Norm::days(
+    def(
+        "payroll.eln_issued_after_days",
+        "Електронний листок непрацездатності вважається виданим через, календарних днів після закриття",
+        KI,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
 /// Догляд за хворим членом сім'ї: «не більш як за три календарні дні» (Закон № 1105-XIV, ч. 4
 /// ст. 15).
 pub const SICK_FAMILY_CARE_DAYS: Norm<Days> = Norm::days(
@@ -373,6 +459,19 @@ pub const SICK_FAMILY_CARE_EXCEPTIONAL_DAYS: Norm<Days> = Norm::days(
     )
     .group(Payroll),
 );
+/// A temporary transfer to a lighter, lower-paid work: the benefit is paid «за час такої роботи, але
+/// не більш як за два місяці» (Закон № 1105-XIV, ч. 8 ст. 15). The versions of the law before
+/// 01.01.2023 are not checked, so the norm is not in force for an earlier case.
+pub const SICK_LIGHTER_WORK_MONTHS: Norm<u32, NotInForce> = Norm::count(
+    def(
+        "payroll.sick_lighter_work_months",
+        "Лікарняні: переведення на легшу роботу — найбільше місяців допомоги",
+        KI,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
 /// Seasonal and temporary work: the temporary disability benefit is paid «не більш як за 75
 /// календарних днів протягом календарного року» (абз. 4 ч. 2 ст. 22 Закону № 1105-XIV у ред. до
 /// 31.12.2022). From 01.01.2023 there is no such limit, so the norm is not in force.
@@ -421,6 +520,48 @@ pub const NIGHT_PAY_MIN_PERCENT: Norm<Percent> = Norm::percent(
     def(
         "payroll.night_pay_min_percent",
         "Доплата за роботу в нічний час — не менше, % годинної ставки",
+        KD,
+        None,
+    )
+    .group(Payroll),
+);
+/// The part of the gifts of a month not taxed, as a share of the minimum wage on 1 January (пп. 165.1.39
+/// ПКУ). The versions before 2019 are not entered: «не діє» means that the program does not compute a
+/// gift of such a date ([`GIFTS_BEFORE_2019`]).
+pub const GIFT_EXEMPT_SHARE: Norm<Share, NotInForce> = Norm::share(
+    def(
+        "payroll.gift_exempt_share",
+        "Подарунки працівникам: неоподатковувана вартість за місяць, частка мінімальної зарплати на 1 січня",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// The refusal of a gift accrued before the first version of [`GIFT_EXEMPT_SHARE`].
+pub const GIFTS_BEFORE_2019: &str = "Неоподатковувану вартість подарунків (пп. 165.1.39 ПКУ) до 01.01.2019 у програму не внесено: приберіть рядок подарунка з нарахування";
+/// The part of the premiums of a voluntary medical insurance not taxed, as a share of the wage (the
+/// gig fee) accrued to the person (пп. 164.2.16 «в», «г» ПКУ). The share is in
+/// force from 01.01.2022 (Закон № 1946-IX); the rules before it are not entered: «не діє» means
+/// that the program does not compute a premium of such a date ([`PREMIUMS_BEFORE_2022`]).
+pub const INSURANCE_EXEMPT_SHARE: Norm<Share, NotInForce> = Norm::share(
+    def(
+        "payroll.insurance_exempt_share",
+        "Медичне страхування працівників: неоподатковувана частина платежу, частка нарахованої зарплати (винагороди)",
+        KD,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// The refusal of a premium paid before the first version of [`INSURANCE_EXEMPT_SHARE`].
+pub const PREMIUMS_BEFORE_2022: &str = "Страхові платежі, сплачені до 01.01.2022, програма не рахує: неоподатковувана частина (пп. 164.2.16 ПКУ) діє з цього дня. Приберіть рядок страхового платежу з нарахування";
+/// The burial aid of the employer not taxed, as a multiple of the income limit of пп. 169.4.1 (пп.
+/// 165.1.22 «б» ПКУ).
+pub const BURIAL_AID_EXEMPT_MULT: Norm<Multiple> = Norm::multiple(
+    def(
+        "payroll.burial_aid_exempt_mult",
+        "Допомога на поховання від роботодавця: неоподатковувана сума, кратність граничного доходу для ПСП",
         KD,
         None,
     )
@@ -521,6 +662,18 @@ pub const SALARY_TERM_DAYS: Norm<Days, NotInForce> = Norm::days(
         "payroll.salary_term_days",
         "Виплата зарплати — не пізніше днів після закінчення періоду, за який її виплачують",
         KI,
+        None,
+    )
+    .group(Payroll),
+)
+.or_not_in_force();
+/// Пеня на недоїмку з ЄСВ за кожний день прострочення (ч. 10 ст. 25 Закону № 2464-VI). Not in force
+/// for the days up to 31.07.2023 of the martial law (п. 9-22 розд. VIII).
+pub const ESV_PENALTY_DAILY_RATE: Norm<Percent, NotInForce> = Norm::rate(
+    def(
+        "payroll.esv_penalty_daily_rate",
+        "Пеня на недоїмку з ЄСВ за кожний день прострочення",
+        KD,
         None,
     )
     .group(Payroll),
@@ -653,7 +806,7 @@ pub const SICK_PAY_BEFORE_2015: &str = "Лікарняні за страхови
 pub struct SickPayBand {
     pub code: String,
     pub tenure_from_years: u32,
-    pub percent: kernel::PayPercent,
+    pub percent: module_sdk_ledger::kernel::PayPercent,
 }
 
 impl NormRow for SickPayBand {
@@ -696,7 +849,7 @@ pub const SICK_PAY_SCALE: NormList<SickPayBand, NotInForce> = NormList::new(
 /// another average, which is not computed. The payroll and the employee card read the scale only
 /// through this function.
 pub fn sick_pay_bands_on(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     on: NaiveDate,
 ) -> Result<(&'static str, Vec<SickPayBand>)> {
     let bands = SICK_PAY_SCALE
@@ -856,7 +1009,7 @@ pub const STAT_3BORG_DUE_DAY: Norm<u32, NotInForce> = Norm::whole(
 
 /// A row of the Держстат calendar: the core's type, so that the reports and the journal share one
 /// deadline rule for Держстат forms (`engine::calendar::stat_form_due`).
-pub use engine::calendar::StatCalendarRow;
+pub use module_sdk_ledger::calendar::StatCalendarRow;
 
 /// The Держстат calendar for filing the forms of state statistical observations in a year: the
 /// filing date of the labour forms by month of filing (one version per filing year; a year without
@@ -900,7 +1053,7 @@ pub enum WholeMonthExclusion {
     AllWorkingDays,
 }
 
-impl engine::norms::keys::NormVariants for WholeMonthExclusion {
+impl module_sdk_ledger::norms::keys::NormVariants for WholeMonthExclusion {
     const VARIANTS: &'static [NormVariant] = &[
         NormVariant {
             code: "CALENDAR_MONTH",
@@ -925,8 +1078,8 @@ impl engine::norms::keys::NormVariants for WholeMonthExclusion {
 /// from it together with the amounts accrued for it. Read on the day of the insured event. Before
 /// постанова № 837 (18.07.2025) there was no such paragraph, so the norm is not in force and only
 /// the days are excluded.
-pub const AVG1266_WHOLE_MONTH_EXCLUSION: engine::norms::NormChoice<WholeMonthExclusion> =
-    engine::norms::NormChoice::new(
+pub const AVG1266_WHOLE_MONTH_EXCLUSION: module_sdk_ledger::norms::NormChoice<WholeMonthExclusion> =
+    module_sdk_ledger::norms::NormChoice::new(
         def(
             "payroll.avg1266_whole_month_exclusion",
             "Лікарняні й декретні: місяць розрахункового періоду, що виключається повністю (Порядок № 1266, п. 3 абз. 2)",
@@ -948,7 +1101,7 @@ pub enum BenefitMonthCap {
     DailyOnly,
 }
 
-impl engine::norms::keys::NormVariants for BenefitMonthCap {
+impl module_sdk_ledger::norms::keys::NormVariants for BenefitMonthCap {
     const VARIANTS: &'static [NormVariant] = &[
         NormVariant {
             code: "MONTH_CAP",
@@ -972,8 +1125,8 @@ impl engine::norms::keys::NormVariants for BenefitMonthCap {
 /// Temporary disability and maternity benefits, counted per month, do not exceed the maximum ESV
 /// base (ч. 3 ст. 17, ч. 2 ст. 19 Закону № 1105-XIV). Read on the day of the insured event; the
 /// base is that of the last month of the base period.
-pub const BENEFIT_MONTH_CAP: engine::norms::NormChoice<BenefitMonthCap> =
-    engine::norms::NormChoice::new(
+pub const BENEFIT_MONTH_CAP: module_sdk_ledger::norms::NormChoice<BenefitMonthCap> =
+    module_sdk_ledger::norms::NormChoice::new(
         def(
             "payroll.benefit_month_cap",
             "Лікарняні й декретні: обмеження суми допомоги за календарний місяць максимальною базою ЄСВ",
@@ -1001,7 +1154,7 @@ pub enum IsolationRule {
     QuarantineOnly,
 }
 
-impl engine::norms::keys::NormVariants for IsolationRule {
+impl module_sdk_ledger::norms::keys::NormVariants for IsolationRule {
     const VARIANTS: &'static [NormVariant] = &[
         NormVariant {
             code: "COVID_ALL",
@@ -1036,8 +1189,8 @@ impl engine::norms::keys::NormVariants for IsolationRule {
 /// tenure (ч. 2 ст. 24 Закону № 1105-XIV, ч. 2 ст. 17 from 01.01.2023). Read on the first day of
 /// the incapacity. Before Закон № 533-IX (18.03.2020) the norm is not in force, and the percent
 /// follows the tenure.
-pub const SICK_ISOLATION_RULE: engine::norms::NormChoice<IsolationRule> =
-    engine::norms::NormChoice::new(
+pub const SICK_ISOLATION_RULE: module_sdk_ledger::norms::NormChoice<IsolationRule> =
+    module_sdk_ledger::norms::NormChoice::new(
         def(
             "payroll.sick_isolation_rule",
             "Лікарняні: самоізоляція, обсервація — допомога незалежно від страхового стажу (коло осіб і умова карантину)",
@@ -1176,13 +1329,18 @@ pub const DELAY_COMPENSATION_MIN_MONTHS: Norm<u32> = Norm::count(
 
 /// Descriptions of the payroll norms (`m.norms`): those the core declared before, in the core's
 /// order, and the module's own parameters.
-pub const DEFS: &[engine::norms::NormDef] = &[
+pub const DEFS: &[module_sdk_ledger::norms::NormDef] = &[
     MIN_WAGE_HOURLY.def(),
     SUBSISTENCE_MIN_CHILD_0_6.def(),
     SUBSISTENCE_MIN_CHILD_6_18.def(),
     PSP_AMOUNT.def(),
     PSP_INCOME_LIMIT.def(),
     ESV_RATE_DISABLED.def(),
+    ESV_RATE_DISABLED_SOCIETY.def(),
+    ESV_RATE_DISABLED_NGO.def(),
+    ESV_DISABLED_MIN_HEADCOUNT_SHARE.def(),
+    ESV_DISABLED_MIN_FUND_SHARE.def(),
+    ESV_PENALTY_DAILY_RATE.def(),
     INDEXATION_THRESHOLD.def(),
     INDEXATION_RESET_MONTH.def(),
     CPI_MONTHLY.def(),
@@ -1203,13 +1361,20 @@ pub const DEFS: &[engine::norms::NormDef] = &[
     AVG_MONTH_DAYS.def(),
     SICK_EMPLOYER_DAYS.def(),
     SICK_ACCIDENT_EMPLOYER_DAYS.def(),
+    SICK_ASSIGNMENT_WORKING_DAYS.def(),
+    MATERNITY_ASSIGNMENT_WORKING_DAYS.def(),
+    ELN_ISSUED_AFTER_DAYS.def(),
     SICK_CHILD_CARE_DAYS.def(),
     SICK_FAMILY_CARE_DAYS.def(),
     SICK_FAMILY_CARE_EXCEPTIONAL_DAYS.def(),
+    SICK_LIGHTER_WORK_MONTHS.def(),
     SICK_SEASONAL_YEAR_DAYS.def(),
     SICK_SHORT_TENURE_CAP.def(),
     MILITARY_LEVY_NATURAL.def(),
     NIGHT_PAY_MIN_PERCENT.def(),
+    GIFT_EXEMPT_SHARE.def(),
+    INSURANCE_EXEMPT_SHARE.def(),
+    BURIAL_AID_EXEMPT_MULT.def(),
     OVERTIME_PAY_MULT.def(),
     REST_DAY_PAY_MULT.def(),
     OVERTIME_TWO_DAYS_MAX_HOURS.def(),
@@ -1261,7 +1426,7 @@ pub const DEFS: &[engine::norms::NormDef] = &[
 /// the version and the text of its basis (`Source::norm`, as the payroll traces name it). `None` if
 /// the norm has no version on the date.
 pub fn sourced<T, A>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: Norm<T, A>,
     date: NaiveDate,
 ) -> Result<Option<(T, Source)>> {
@@ -1273,10 +1438,10 @@ pub fn sourced<T, A>(
 /// Returns the value of `key` on `date` with its version; if there is no version on the date,
 /// returns the key's error («Норму «…» на … не задано»).
 pub fn version_on<T>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: Norm<T>,
     date: NaiveDate,
-) -> Result<(T, engine::NormVersion)> {
+) -> Result<(T, module_sdk_ledger::NormVersion)> {
     match key.version(ctx, date)? {
         Some(read) => Ok(read),
         None => Err(match key.on(ctx, date) {
@@ -1292,7 +1457,7 @@ pub fn version_on<T>(
 /// Returns the value of `key` on `date` with the operand source of a trace ([`sourced`]); if there
 /// is no version on the date, returns the key's error («Норму «…» на … не задано»).
 pub fn sourced_on<T>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     key: Norm<T>,
     date: NaiveDate,
 ) -> Result<(T, Source)> {
@@ -1308,7 +1473,11 @@ pub fn sourced_on<T>(
 /// The operand source of `key` on `date` for a trace ([`sourced`]); [`Source::Input`] if it cannot
 /// be read (the number itself comes from the same reading in the calculation, which reports its own
 /// errors).
-pub fn source<T, A>(ctx: &dyn engine::BoundedReads, key: Norm<T, A>, date: NaiveDate) -> Source {
+pub fn source<T, A>(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    key: Norm<T, A>,
+    date: NaiveDate,
+) -> Source {
     match sourced(ctx, key, date) {
         Ok(Some((_, src))) => src,
         Ok(None) | Err(_) => Source::Input,

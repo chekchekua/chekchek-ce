@@ -19,7 +19,7 @@ import '../../../../../core/ui/outcome_tone.dart';
 import '../../../../../core/ui/overflow_text/overflow_text.dart';
 import '../../../../../core/ui_prefs.dart';
 import '../../../../history/history_api.dart';
-import '../../../../../shell/routes.dart';
+import '../../../../../core/routes.dart';
 import '../../../settings_api.dart';
 import '../norm_closed_months_dialog/norm_closed_months_dialog.dart';
 import '../norm_compare_dialog/norm_compare_dialog.dart';

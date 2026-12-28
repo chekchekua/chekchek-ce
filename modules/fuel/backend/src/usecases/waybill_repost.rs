@@ -4,14 +4,16 @@
 //! chain already corrected.
 
 use crate::documents::waybill::Waybill;
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 
 use crate::documents::waybill::repost::{self, RecalcSummary, Reposted};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct RecalcWaybillsInput {
         org: ["required", "uuid"],
@@ -35,7 +37,8 @@ impl Command for WaybillRepost {
         ("from", "Перепровести з дати"),
         ("vehicle", "Транспортний засіб"),
     ];
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Document);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Document);
     /// No such organization (1004); the date is in a locked period (1002). A waybill that cannot
     /// be reposted goes to `errors` and does not stop the others.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::PeriodLocked];
@@ -46,7 +49,7 @@ impl Command for WaybillRepost {
     type Output = Reposted;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<RecalcSummary>()
+        module_sdk_ledger::usecase::result_schema_of::<RecalcSummary>()
     }
 
     fn execute(&self, input: RecalcWaybillsInput, ctx: &mut WriteCtx<'_>) -> Result<Reposted> {
@@ -54,9 +57,7 @@ impl Command for WaybillRepost {
             ctx,
             &input.org,
             *input.from,
-            input
-                .vehicle
-                .map(|v| engine::typed::Ref::new(Valid::into_inner(v))),
+            input.vehicle.map(|v| Ref::new(Valid::into_inner(v))),
         )
         .and_then(|s| Reposted::of(&s))
     }

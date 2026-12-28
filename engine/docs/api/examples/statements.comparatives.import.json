@@ -58,7 +58,8 @@
               "source": "IMPORT",
               "comment": "Імпорт J0900108 за 2026 рік"
             }
-          ]
+          ],
+          "replaced": []
         },
         "x-truncated": {
           "/comparatives": 16
@@ -66,6 +67,80 @@
       },
       "x-source": {
         "case": "statements/import-comparatives-full-set",
+        "step": 7,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Повторний імпорт імпортованого — внесеного вручну немає, відмови теж",
+      "description": "Сценарій «Порівняльні показники — імпорт XML поверх внесеного вручну називає, що замінить», крок 7 «Повторний імпорт імпортованого — внесеного вручну немає, відмови теж»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "base64",
+          "value": "PD94bWwgdmVyc2lv…",
+          "x-truncated": {
+            "": "base64"
+          }
+        },
+        {
+          "name": "replaceEntered",
+          "value": false
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "form": "J0901107",
+          "periodYear": 2026,
+          "periodMonth": 12,
+          "lines": 25,
+          "comparatives": [
+            {
+              "form": "1-м",
+              "edition": "2026.1",
+              "year": 2027,
+              "month": 0,
+              "column": "begin",
+              "line": "1100",
+              "presented": "850.5",
+              "source": "IMPORT",
+              "comment": "Імпорт J0901107 за 2026 рік"
+            },
+            {
+              "form": "1-м",
+              "edition": "2026.1",
+              "year": 2027,
+              "month": 0,
+              "column": "begin",
+              "line": "1125",
+              "presented": "120",
+              "source": "IMPORT",
+              "comment": "Імпорт J0901107 за 2026 рік"
+            },
+            {
+              "form": "1-м",
+              "edition": "2026.1",
+              "year": 2027,
+              "month": 0,
+              "column": "begin",
+              "line": "1165",
+              "presented": "230",
+              "source": "IMPORT",
+              "comment": "Імпорт J0901107 за 2026 рік"
+            }
+          ],
+          "replaced": []
+        },
+        "x-truncated": {
+          "/comparatives": 22
+        }
+      },
+      "x-source": {
+        "case": "statements/comparatives-import-over-entered",
         "step": 7,
         "implicit": false
       }

@@ -4,11 +4,9 @@ import 'dart:typed_data';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../core/format/formatters.dart';
-import '../../core/ui/file_saver.dart';
 import 'regforms_models.dart';
-import 'regforms_print.dart';
 
 /// A file picked by the user.
 class PickedFile {
@@ -88,11 +86,14 @@ String regValueText(Object? v, {String? tag, RegformFieldTypeKind? type}) {
       return s;
     case RegformFieldTypeKind.date:
       return Fmt.date(s);
+    // Whole hryvnias and thousands keep the decimals of the form («4 092 596»,
+    // «1 584,0»).
+    case RegformFieldTypeKind.intUah || RegformFieldTypeKind.thousand0:
+      return Fmt.fixed(s, 0);
+    case RegformFieldTypeKind.thousand1:
+      return Fmt.fixed(s, 1);
     case null ||
-        RegformFieldTypeKind.intUah ||
         RegformFieldTypeKind.kop ||
-        RegformFieldTypeKind.thousand1 ||
-        RegformFieldTypeKind.thousand0 ||
         RegformFieldTypeKind.decimal ||
         RegformFieldTypeKind.chk:
       break;
@@ -101,6 +102,36 @@ String regValueText(Object? v, {String? tag, RegformFieldTypeKind? type}) {
   if (_number.hasMatch(s)) return Fmt.amount(s);
   if (_isoDate.hasMatch(s)) return Fmt.date(s);
   return s;
+}
+
+/// «Суми — у тис. грн», when the form of [file] is in thousands (the
+/// financial statements); `null` for a form in hryvnias.
+String? regUnitNote(RegFile file) =>
+    file.data.values.keys
+        .followedBy(file.data.rows.keys)
+        .map((tag) => file.fieldTypes[tag])
+        .any(
+          (type) =>
+              type == RegformFieldTypeKind.thousand1 ||
+              type == RegformFieldTypeKind.thousand0,
+        )
+    ? 'Суми — у тис. грн'
+    : null;
+
+/// The tab of file [index] of a package: its role and form, and the month when
+/// the package has several files of the form (an annex per month of a quarter,
+/// whose `HNM` is the number of the month in it): «Додаток: F0510111, квітень».
+String regFileTabLabel(RegBuild build, int index) {
+  final file = build.files[index];
+  final label = '${file.roleLabel}: ${file.form}';
+  if (build.files.where((f) => f.form == file.form).length < 2) return label;
+  final period = RegPeriod.tryParse(build.period);
+  final number = int.tryParse('${file.data.values['HNM'] ?? ''}');
+  if (period == null || number == null || number < 1 || number > 3) {
+    return '$label (${index + 1})';
+  }
+  final month = Period(period.year, period.month - 3 + number);
+  return '$label, ${Period.monthNames[month.month - 1].toLowerCase()}';
 }
 
 /// The heading of table column [tag] in a file of form [code]: the graph on the
@@ -190,14 +221,16 @@ String regPackageHtml({
       '<h2>${_esc('${f.roleLabel}: ${f.form} ${f.title}')}</h2>'
       '<div class="meta"><b>Файл:</b> ${_esc(f.fileName)}</div>',
     );
+    if (regUnitNote(f) case final note?) {
+      out.write('<div class="meta">${_esc(note)}</div>');
+    }
     // Uses the same layout as «Показники»: the official form's lines by graphs,
     // each of its tables, the fields without a description, and the header
     // details.
     final fig = regFigures(f, forms);
     String text(Object? v, String tag) =>
         regValueText(v, tag: tag, type: f.fieldTypes[tag]);
-    final single =
-        fig.lines.any((l) => l.byGraph.isEmpty) || fig.graphs.isEmpty;
+    final single = fig.hasSingleValues;
     if (fig.isEmpty) {
       out.write('<p>Показників немає</p>');
     }
@@ -364,6 +397,11 @@ class RegFigures {
 
   /// Header details: (tag, value).
   final List<RegFigureField> requisites;
+
+  /// Whether a line has a value outside the graphs (a line whose cells are all
+  /// empty needs no column of its own beside them).
+  bool get hasSingleValues =>
+      graphs.isEmpty || lines.any((l) => l.byGraph.isEmpty && l.tag != null);
 
   bool get isEmpty =>
       lines.isEmpty &&

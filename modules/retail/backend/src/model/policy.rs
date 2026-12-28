@@ -5,12 +5,12 @@
 //! the rest of the policy, take effect from the first day of a month (the engine rejects a policy
 //! that starts mid-month), so `markupScope` cannot change in the middle of a month.
 
-use engine::acc;
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, FieldSet, PostingAccount};
-use kernel::Days;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, FieldSet, PostingAccount};
 
 /// Key of the module's options in the accounting policy.
 pub const POLICY_KEY: &str = RetailPolicy::KEY;
@@ -50,7 +50,7 @@ pub enum WriteoffStyle {
 }
 
 /// Grouping of the daily tax invoices of type 11 (п. 201.4 ПКУ): the module tells the VAT module
-/// the group of a Z-report ([`daily_invoice_group`], `engine::vat::daily_invoice`).
+/// the group of a Z-report ([`daily_invoice_group`], `module_sdk_ledger::vat::daily_invoice`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaxInvoiceGrouping {
     /// One tax invoice a day for the organization.
@@ -68,8 +68,8 @@ pub enum TaxInvoiceGrouping {
 pub const TAX_INVOICE_GROUPING: &str = RetailPolicy::F.tax_invoice_grouping.name();
 
 /// The group of the daily tax invoice of type 11 that the Z-report `z` belongs to under `policy`
-/// (`engine::vat::DailyGroup`): the organization (an empty group), the store of the Z-report or the
-/// Z-report itself, as the option `retail.taxInvoiceGrouping` says.
+/// (`module_sdk_ledger::vat::DailyGroup`): the organization (an empty group), the store of the
+/// Z-report or the Z-report itself, as the option `retail.taxInvoiceGrouping` says.
 ///
 /// If the section does not parse (such a section is never stored, since `policy.set` rejects it),
 /// the result is its error with the paths of the options. The grouping is the payer's choice in the
@@ -80,7 +80,7 @@ pub fn daily_invoice_group(policy: &AccountingPolicy, z: &Document) -> Result<St
     let grouping = RetailPolicy::from_policy(policy)?.tax_invoice_grouping;
     Ok(match grouping {
         TaxInvoiceGrouping::DayOrg => String::new(),
-        TaxInvoiceGrouping::DayStore => engine::typed::TypedRow::text_at(
+        TaxInvoiceGrouping::DayStore => module_sdk_ledger::typed::TypedRow::text_at(
             &z.header,
             <crate::documents::fields::StoreField as FieldSet>::F.store,
         )?,
@@ -173,9 +173,13 @@ pub struct RetailPolicy {
     )]
     #[option(org_setting)]
     pub card_transit_account: Option<PostingAccount>,
-    /// «Інша форма оплати» of a Z-report (e.g. a transfer to an IBAN through the PRRO); blank means
-    /// 333.
-    #[field(label = "Інша форма оплати Z-звіту", default_value(json!(TRANSIT_333)))]
+    /// «Інша форма оплати» of a Z-report that names no payment agent (a transfer to an IBAN through
+    /// the PRRO). Blank, the default: a report with such a payment must name its agent; one booked
+    /// before the rule stays on 333.
+    #[field(
+        label = "Інша форма оплати Z-звіту без платіжного агента",
+        hint = "Порожньо — Z-звіт з «іншою формою» має назвати платіжного агента чи службу доставки (377). Вкажіть 333, якщо «інша форма» — переказ покупця на ваш рахунок через ПРРО"
+    )]
     #[option(org_setting)]
     pub other_payment_account: Option<PostingAccount>,
     /// A new price in a transfer into the store revalues the goods already there.
@@ -245,7 +249,11 @@ impl RetailPolicy {
     }
 
     /// Options of an organization on a date.
-    pub fn for_org(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Self> {
+    pub fn for_org(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        date: Date,
+    ) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 
@@ -269,7 +277,14 @@ impl RetailPolicy {
         account_or(&self.card_transit_account, TRANSIT_333)
     }
 
-    /// «Інша форма оплати» of a Z-report (333 unless the policy names another).
+    /// Whether a Z-report may have «Інша форма оплати» without a payment agent: the policy names its
+    /// account.
+    pub fn other_payment_without_agent(&self) -> bool {
+        self.other_payment_account.is_some()
+    }
+
+    /// «Інша форма оплати» of a Z-report without a payment agent (333 unless the policy names
+    /// another).
     pub fn other_payment_account(&self) -> &str {
         account_or(&self.other_payment_account, TRANSIT_333)
     }
@@ -311,8 +326,9 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.policy(Policy::section(
         // Printed for an organization with retail trade (the profile flag `hasRetail`): its clause
         // 20.1 is the method of valuing the goods of the stores at sale prices.
-        PolicyOrderSection::new(POLICY_KEY, SECTION_NO, SECTION_LABEL)
-            .applies(engine::Visibility::flag(engine::ProfileFlag::HasRetail)),
+        PolicyOrderSection::new(POLICY_KEY, SECTION_NO, SECTION_LABEL).applies(
+            module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::HasRetail),
+        ),
     ));
     m.policy(Policy::typed::<RetailPolicy>(clauses));
 }
@@ -359,7 +375,7 @@ const MARKUP_SCOPE_ITEM_NOTE: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     use pretty_assertions::assert_eq;
 
     fn policy(section: Value) -> AccountingPolicy {
@@ -376,7 +392,7 @@ mod tests {
         assert_eq!(uses.len(), RetailPolicy::field_metas().len());
         assert!(
             uses.iter()
-                .all(|(_, u)| matches!(u, engine::policy::OptionUse::Form { .. }))
+                .all(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Form { .. }))
         );
         let numbers: Vec<(String, u16)> = RetailPolicy::field_metas()
             .into_iter()

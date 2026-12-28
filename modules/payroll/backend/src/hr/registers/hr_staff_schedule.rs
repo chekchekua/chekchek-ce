@@ -2,8 +2,8 @@
 //! `hr.staff_schedule` writes one record from its effective date.
 
 use chrono::NaiveDate;
-use engine::info_meta::InfoRegisterDef;
-use engine::typed::{FieldEnum, InfoRecordValue, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::typed::{FieldEnum, InfoRecordValue, RegisterRecord};
 
 use super::DocId;
 use crate::hr::documents::staff_schedule::STAFF_SCHEDULE;

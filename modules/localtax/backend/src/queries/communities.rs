@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 
 use crate::model::catalogs::TerritorialCommunity;
 use crate::model::objects::Community;

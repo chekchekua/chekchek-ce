@@ -3,21 +3,22 @@
 //! the estimated write-down and restoration ([`WritedownLine`]), and the commission
 //! ([`WritedownTables::commission`]).
 
-use engine::core_catalogs::{IncomeItem, Item, Warehouse};
-use engine::kinds::ExpenseItem;
-use engine::people::CommissionMember;
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{DocFields, DocTables, DocTotals, Kind, Ref};
+use module_sdk_ledger::core_catalogs::{IncomeItem, Item, Warehouse};
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::people::CommissionMember;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, Kind, Ref};
 
 use super::FILL_WRITEDOWN;
 use crate::documents::common::{GOODS_LABEL, not_group, stock_item};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Уцінка запасів до чистої вартості реалізації».
     pub InventoryWritedown = "inventory.writedown"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     InventoryWritedown => header = WritedownHeader, tables = WritedownTables, totals = WritedownTotals
 );
 
@@ -87,8 +88,8 @@ pub struct WritedownTables {
     #[table(label = GOODS_LABEL)]
     pub goods: Vec<WritedownLine>,
     /// The commission that sets the net realizable value and signs the act: employee records
-    /// with the chairman (`engine::people::commission`).
-    #[table(label = engine::people::COMMISSION_LABEL)]
+    /// with the chairman (`people::commission`).
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
     pub commission: Vec<CommissionMember>,
 }
 
@@ -110,7 +111,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
         InventoryWritedown::CODE,
         "Уцінка запасів до чистої вартості реалізації",
         "Уцінки запасів")
-.total_labels(&[("writedown", "Уцінка нижче собівартості"), engine::meta::total_labels::TOTAL]).moves(&[StockRecord::CODE])
+.total_labels(&[("writedown", "Уцінка нижче собівартості"), total_labels::TOTAL]).moves(&[StockRecord::CODE])
     .number_prefix("УЦ-")
     // Gives the label of the total that `fill` computes.
     .totals_of::<WritedownTotals>()

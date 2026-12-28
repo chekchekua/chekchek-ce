@@ -17,10 +17,10 @@
 //! the currency, and the closing balance in both.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::report::{ColumnKey, Drill};
-use print::generic::report_cell;
-use print::{format, lang};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::generic::report_cell;
+use module_sdk_ledger::print::{format, lang};
+use module_sdk_ledger::report::{ColumnKey, Drill};
 
 use crate::documents::codes;
 use crate::print::common::{
@@ -30,12 +30,15 @@ use crate::reports::RECONCILIATION_ACT;
 use crate::reports::reconciliation_act::{
     ActScope, ActTotals, CREDIT, CUR_CREDIT, CUR_DEBIT, DATE, DEBIT, DOCUMENT,
 };
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
 
 /// Code of the form.
 pub const RECONCILIATION_ACT_FORM: &str = "trade.reconciliation_act";
 
 const TEMPLATE: &str = include_str!("../../../../templates/reconciliation_act.typ");
+
+const TITLE: &str = "Акт звірки взаєморозрахунків";
+const TITLE_EN: &str = "Statement of Account Reconciliation";
 
 /// «Акт звірки взаєморозрахунків».
 pub struct ReconciliationActForm;
@@ -51,9 +54,11 @@ fn act_type_name(ctx: &PrintCtx<'_>, doc_type: &str) -> (String, String) {
         codes::CUSTOMER_RETURN | codes::SUPPLIER_RETURN => ("Повернення", "Return"),
         codes::SALES_ADJUSTMENT => ("Коригування ціни", "Price adjustment"),
         codes::DEBT_OFFSET => ("Взаємозалік", "Offset"),
-        codes::CUSTOMER_INVOICE => ("Рахунок", "Invoice"),
+        codes::CUSTOMER_INVOICE | codes::SUPPLIER_INVOICE => ("Рахунок", "Invoice"),
         // The money documents of the bank and the cash desk (`Cap::MONEY`).
-        money if engine::caps::is_money_document(ctx.app(), money) => ("Оплата", "Payment"),
+        money if module_sdk_ledger::caps::is_money_document(ctx.app(), money) => {
+            ("Оплата", "Payment")
+        }
         // The English name of any other document is not known here, so it prints as «Document»
         // rather than its Ukrainian name in Latin letters («Zakryttia misiatsia»); the report text
         // after the number says what it is («(exchange difference)»).
@@ -213,11 +218,13 @@ impl PrintForm for ReconciliationActForm {
         let PrintInput::Report { params, .. } = input else {
             return Ok(PrintLanguage::Uk);
         };
-        let p = engine::report::params_object(params)?;
-        engine::print_party::document_language(
+        let p = module_sdk_ledger::report::params_object(params)?;
+        module_sdk_ledger::print_party::document_language(
             ctx,
-            p.get_id("counterparty")?.map(engine::typed::Ref::new),
-            p.get_id("contract")?.map(engine::typed::Ref::new),
+            p.get_id("counterparty")?
+                .map(module_sdk_ledger::typed::Ref::new),
+            p.get_id("contract")?
+                .map(module_sdk_ledger::typed::Ref::new),
         )
     }
 
@@ -231,104 +238,27 @@ impl PrintForm for ReconciliationActForm {
         // The currency of the act is that of its contract (or of every contract of the period):
         // this is the report's own rule, not the label of a column.
         let scope = ActScope::of(ctx, params)?;
-        let (org_id, from, to) = (scope.org, scope.from, scope.to);
-        let cp_id = scope.counterparty.id();
-        let contract_id = scope.contract.map(|c| c.id());
-        let currency: Option<Currency> = scope.currency;
+        let (from, to, currency) = (scope.from, scope.to, scope.currency);
         // saturate: an act without a currency is in hryvnias
         let act_currency = currency.unwrap_or(Currency::UAH);
-        // The organization details with the bank account of the contract, otherwise with the first
-        // current account in the currency of the act (if there is none, the act has no bank
-        // account).
-        let mut org = ctx.organization_in(&org_id, to, act_currency.as_str())?;
-        if let Some(c) = contract_id
-            && let Some(item) = ctx.catalog_item_opt(&c)?
-            && let Some(acc) = item.data.get_id("bankAccount")?
-            && let Some(acc) = ctx.catalog_item_opt(&acc)?
-            && engine::fx::currency_of(ctx, &acc)? == act_currency.as_str()
-        {
-            let with = ctx.organization_with_account(&org_id, to, &acc)?;
-            org = with;
-        }
-        let cp = ctx.party(&cp_id, to)?;
-        let (contract, contract_en) = match contract_id {
-            Some(id) => {
-                let item = ctx.catalog_item(&id)?;
+        let org = organization_of(ctx, &scope, act_currency)?;
+        let cp = ctx.party(&scope.counterparty.id(), to)?;
+        let (contract, contract_en) = match scope.contract {
+            Some(contract) => {
+                let item = ctx.catalog_item(&contract.id())?;
                 // By its number and date, as the English part.
-                let uk = engine::core_catalogs::contract_caption_of(&item)?;
+                let uk = module_sdk_ledger::core_catalogs::contract_caption_of(&item)?;
                 (uk, contract_item_en(&item)?)
             }
             None => (String::new(), String::new()),
         };
+        let rows = act_rows(ctx, l, result, currency.is_some())?;
+        let (closing, cur_closing) = closing_balance(result, currency)?;
 
-        let mut rows = Vec::new();
-        for r in &result.rows {
-            let total = r.style == RowStyle::Total;
-            let date = r
-                .cells
-                .get(DATE.key())
-                .map(|v| report_cell("date", v))
-                // saturate: a row without a date prints blank
-                .unwrap_or_default();
-            let label = document_text(r);
-            let balance = total && label.starts_with("Сальдо");
-            let mut document = if total {
-                total_label(l, &label)
-            } else {
-                row_document(ctx, l, r)?
-            };
-            let (debit, credit) = row_amounts(l, r, balance, &DEBIT, &CREDIT);
-            let mut cells = vec![date, document.clone()];
-            if currency.is_some() {
-                let (cd, cc) = row_amounts(l, r, balance, &CUR_DEBIT, &CUR_CREDIT);
-                // A movement in hryvnias only: the exchange difference of a currency debt (П(С)БО
-                // 21 п. 7–8), which has no amount in the currency.
-                if !total
-                    && cd.is_empty()
-                    && cc.is_empty()
-                    && !(debit.is_empty() && credit.is_empty())
-                {
-                    document.push_str(&format!(
-                        " ({})",
-                        lang::t(l, "курсова різниця", "exchange difference")
-                    ));
-                    cells[1] = document.clone();
-                }
-                cells.extend([cd, cc]);
-            }
-            cells.extend([debit, credit]);
-            rows.push(json!({
-                "cells": cells,
-                "total": total,
-            }));
-        }
-        let totals = ActTotals::of(result, currency);
-        let closing = totals.closing_balance;
-        let cur_closing = match (currency, totals.cur) {
-            (_, Some(t)) => Some(t.closing_balance),
-            // An act in a currency that has no cells for it holds nothing in that currency.
-            (Some(c), None) => Some(CurAmount::zero(c)),
-            (None, None) => None,
-        };
+        let both = |(uk, en): (String, String)| lang::text_value(lang::paragraphs(l, uk, en));
 
-        let (title, title_en) = (
-            "Акт звірки взаєморозрахунків",
-            "Statement of Account Reconciliation",
-        );
-        let period = format!("за період з {} по {}", format::date(from), format::date(to));
-        let period_en = format!(
-            "for the period from {} to {}",
-            format::date(from),
-            format::date(to)
-        );
-        let mut subject = format!("між {} і {}", org.name, cp.name);
-        if !contract.is_empty() {
-            subject.push_str(&format!(" {}", under_contract(&contract)));
-        }
-        let mut subject_en = format!("between {} and {}", org.name_en, cp.name_en);
-        if !contract_en.is_empty() {
-            subject_en.push_str(&format!(" under {contract_en}"));
-        }
+        let (period, period_en) = period(from, to);
+        let (subject, subject_en) = subject(&org, &cp, &contract, &contract_en);
         let currency_line = currency.map(|c| {
             lang::t(
                 l,
@@ -336,39 +266,11 @@ impl PrintForm for ReconciliationActForm {
                 &format!("in the currency of the contract ({c}) and in hryvnias (UAH)"),
             )
         });
-        let preamble = format!(
-            "Ми, що нижче підписалися, представники {}, з одного боку, і {}, з другого боку, \
-             склали цей акт про те, що стан взаємних розрахунків {period} за даними обліку \
-             такий:",
-            org.name, cp.name
-        );
-        let preamble_en = format!(
-            "We, the undersigned, the representatives of {}, on the one part, and {}, on the \
-             other part, have drawn up this statement certifying that the state of mutual \
-             settlements {period_en} according to the accounting records is as follows:",
-            org.name_en, cp.name_en
-        );
-        let (concl, concl_en) = conclusion(&org, &cp, to, closing, cur_closing);
-        // saturate: an act without a currency is in hryvnias
-        let cur_text = currency.as_ref().map_or("грн", Currency::as_str);
-        let cur_text_en = act_currency.as_str();
-        let their = format!(
-            "За даними {} на {} заборгованість на користь ______________________________ \
-             становить ______________ {cur_text}.",
-            cp.name,
-            format::date(to)
-        );
-        let their_en = format!(
-            "According to the records of {} as of {}, the balance due to \
-             ______________________________ is ______________ {cur_text_en}.",
-            cp.name_en,
-            format::date(to)
-        );
         let caption = match l {
-            PrintLanguage::En => title_en.to_string(),
+            PrintLanguage::En => TITLE_EN,
             // The bilingual act keeps the Ukrainian caption of the frame, as its footer keeps the
             // Ukrainian name of the counterparty.
-            PrintLanguage::Uk | PrintLanguage::UkEn => title.to_string(),
+            PrintLanguage::Uk | PrintLanguage::UkEn => TITLE,
         };
         let footer = format!(
             "{}, {}",
@@ -379,54 +281,11 @@ impl PrintForm for ReconciliationActForm {
             },
             format::date_range(from, to)
         );
-        let (side_uk, side_en) = match &currency {
-            Some(_) => (
-                format!("За даними {}", org.name),
-                format!("According to {}", org.name_en),
-            ),
-            None => (
-                format!("За даними {}, грн", org.name),
-                format!("According to {}, UAH", org.name_en),
-            ),
-        };
-        let (their_side_uk, their_side_en) = match &currency {
-            Some(c) => (
-                format!("За даними {}, {c}", cp.name),
-                format!("According to {}, {c}", cp.name_en),
-            ),
-            None => (
-                format!("За даними {}, грн", cp.name),
-                format!("According to {}, UAH", cp.name_en),
-            ),
-        };
-        let date_h = lang::t(l, "Дата", "Date");
-        let doc_h = lang::t(l, "Документ", "Document");
-        let dr_h = lang::t(l, "Дебет", "Debit");
-        let cr_h = lang::t(l, "Кредит", "Credit");
-        let header: Vec<String> = match &currency {
-            Some(c) => vec![
-                date_h.clone(),
-                doc_h.clone(),
-                format!("{dr_h}, {c}"),
-                format!("{cr_h}, {c}"),
-                format!("{dr_h}, {}", lang::t(l, "грн", engine::info::UAH)),
-                format!("{cr_h}, {}", lang::t(l, "грн", engine::info::UAH)),
-            ],
-            None => vec![date_h.clone(), doc_h.clone(), dr_h.clone(), cr_h.clone()],
-        };
-        let their_header: Vec<String> = match &currency {
-            Some(c) => vec![
-                date_h,
-                doc_h,
-                format!("{dr_h}, {c}"),
-                format!("{cr_h}, {c}"),
-            ],
-            None => vec![date_h, doc_h, dr_h, cr_h],
-        };
+        let (header, their_header) = headers(l, currency);
         let data = json!({
             "frame": lang::report_frame(l, &format!("{caption}, {footer}"), currency.is_some()),
-            "title": title,
-            "titles": lang::paragraphs(l, title.to_string(), title_en.to_string()),
+            "title": TITLE,
+            "titles": lang::paragraphs(l, TITLE.to_string(), TITLE_EN.to_string()),
             "period": lang::lines(l, &period, &period_en),
             "subject": lang::lines(l, &subject, &subject_en),
             "currencyLine": currency_line,
@@ -437,15 +296,15 @@ impl PrintForm for ReconciliationActForm {
                 [lang::t(l, "Сторона 1", "Party 1"), &org],
                 [lang::t(l, "Сторона 2", "Party 2"), &cp],
             ],
-            "preamble": lang::text_value(lang::paragraphs(l, preamble, preamble_en)),
-            "ourSide": lang::t(l, &side_uk, &side_en),
-            "theirSide": lang::t(l, &their_side_uk, &their_side_en),
+            "preamble": both(preamble(&org, &cp, &period, &period_en)),
+            "ourSide": our_side(l, &org, currency),
+            "theirSide": their_side(l, &cp, currency),
             "header": header,
             "theirHeader": their_header,
             "currency": currency.map(|c| c.as_str().to_string()),
             "rows": rows,
-            "conclusion": lang::text_value(lang::paragraphs(l, concl, concl_en)),
-            "theirConclusion": lang::text_value(lang::paragraphs(l, their, their_en)),
+            "conclusion": both(conclusion(&org, &cp, to, closing, cur_closing)),
+            "theirConclusion": both(blank_conclusion(&cp, to, currency)),
             "signatures": act_signatures_in(
                 l,
                 (&format!("Від {}", org.name), &format!("For {}", org.name_en)),
@@ -454,15 +313,202 @@ impl PrintForm for ReconciliationActForm {
                 &cp,
             ),
         });
-        let file_name = match l {
-            PrintLanguage::En => {
-                format!("{title_en} with {} as of {}", cp.name_en, format::date(to))
-            }
-            PrintLanguage::UkEn => {
-                format!("{title} ({title_en}) з {} на {}", cp.name, format::date(to))
-            }
-            PrintLanguage::Uk => format!("{title} з {} на {}", cp.name, format::date(to)),
+        Ok(PrintSource::new(TEMPLATE, data, file_name(l, &cp, to)))
+    }
+}
+
+/// The details of the organization with the bank account of the contract, otherwise with the first
+/// current account in the currency of the act (if there is none, the act has no bank account).
+fn organization_of(ctx: &PrintCtx<'_>, scope: &ActScope, act_currency: Currency) -> Result<Party> {
+    if let Some(contract) = scope.contract
+        && let Some(item) = ctx.catalog_item_opt(&contract.id())?
+        && let Some(account) = item.data.get_id("bankAccount")?
+        && let Some(account) = ctx.catalog_item_opt(&account)?
+        && module_sdk_ledger::fx::currency_of(ctx, &account)? == act_currency.as_str()
+    {
+        return ctx.organization_with_account(&scope.org, scope.to, &account);
+    }
+    ctx.organization_in(&scope.org, scope.to, act_currency.as_str())
+}
+
+/// The rows of our side of the act; a currency act (`in_currency`) has the amounts in the currency
+/// before those in hryvnias.
+fn act_rows(
+    ctx: &PrintCtx<'_>,
+    l: PrintLanguage,
+    result: &ReportResult,
+    in_currency: bool,
+) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for r in &result.rows {
+        let total = r.style == RowStyle::Total;
+        let label = document_text(r);
+        let balance = total && label.starts_with("Сальдо");
+        let date = match r.cells.get(DATE.key()) {
+            Some(date) => report_cell("date", date),
+            None => String::new(),
         };
-        Ok(PrintSource::new(TEMPLATE, data, file_name))
+        let mut document = if total {
+            total_label(l, &label)
+        } else {
+            row_document(ctx, l, r)?
+        };
+
+        let (debit, credit) = row_amounts(l, r, balance, &DEBIT, &CREDIT);
+        let mut amounts = Vec::new();
+        if in_currency {
+            let (cd, cc) = row_amounts(l, r, balance, &CUR_DEBIT, &CUR_CREDIT);
+            // A movement in hryvnias only: the exchange difference of a currency debt (П(С)БО
+            // 21 п. 7–8), which has no amount in the currency.
+            let only_hryvnias = cd.is_empty() && cc.is_empty();
+            if !total && only_hryvnias && !(debit.is_empty() && credit.is_empty()) {
+                document.push_str(&format!(
+                    " ({})",
+                    lang::t(l, "курсова різниця", "exchange difference")
+                ));
+            }
+            amounts.extend([cd, cc]);
+        }
+        amounts.extend([debit, credit]);
+
+        let mut cells = vec![date, document];
+        cells.extend(amounts);
+        rows.push(json!({
+            "cells": cells,
+            "total": total,
+        }));
+    }
+    Ok(rows)
+}
+
+/// The closing balance in hryvnias and, for a currency act, in its currency.
+fn closing_balance(
+    result: &ReportResult,
+    currency: Option<Currency>,
+) -> Result<(Amount, Option<CurAmount>)> {
+    let totals = ActTotals::of(result, currency)?;
+    let in_currency = match (currency, totals.cur) {
+        (_, Some(t)) => Some(t.closing_balance),
+        // An act in a currency that has no cells for it holds nothing in that currency.
+        (Some(c), None) => Some(CurAmount::zero(c)),
+        (None, None) => None,
+    };
+    Ok((totals.closing_balance, in_currency))
+}
+
+/// The period of the act. (Ukrainian, English).
+fn period(from: NaiveDate, to: NaiveDate) -> (String, String) {
+    let (from, to) = (format::date(from), format::date(to));
+    (
+        format!("за період з {from} по {to}"),
+        format!("for the period from {from} to {to}"),
+    )
+}
+
+/// Between whom and under what contract. (Ukrainian, English).
+fn subject(org: &Party, cp: &Party, contract: &str, contract_en: &str) -> (String, String) {
+    let mut uk = format!("між {} і {}", org.name, cp.name);
+    if !contract.is_empty() {
+        uk.push_str(&format!(" {}", under_contract(contract)));
+    }
+    let mut en = format!("between {} and {}", org.name_en, cp.name_en);
+    if !contract_en.is_empty() {
+        en.push_str(&format!(" under {contract_en}"));
+    }
+    (uk, en)
+}
+
+/// The words before the table. (Ukrainian, English).
+fn preamble(org: &Party, cp: &Party, period: &str, period_en: &str) -> (String, String) {
+    (
+        format!(
+            "Ми, що нижче підписалися, представники {}, з одного боку, і {}, з другого боку, \
+             склали цей акт про те, що стан взаємних розрахунків {period} за даними обліку \
+             такий:",
+            org.name, cp.name
+        ),
+        format!(
+            "We, the undersigned, the representatives of {}, on the one part, and {}, on the \
+             other part, have drawn up this statement certifying that the state of mutual \
+             settlements {period_en} according to the accounting records is as follows:",
+            org.name_en, cp.name_en
+        ),
+    )
+}
+
+/// The conclusion of the counterparty with blanks to fill in. (Ukrainian, English).
+fn blank_conclusion(cp: &Party, to: NaiveDate, currency: Option<Currency>) -> (String, String) {
+    let date = format::date(to);
+    let (unit, unit_en) = match &currency {
+        Some(c) => (c.as_str(), c.as_str()),
+        None => ("грн", module_sdk_ledger::info::UAH),
+    };
+    (
+        format!(
+            "За даними {} на {date} заборгованість на користь ______________________________ \
+             становить ______________ {unit}.",
+            cp.name
+        ),
+        format!(
+            "According to the records of {} as of {date}, the balance due to \
+             ______________________________ is ______________ {unit_en}.",
+            cp.name_en
+        ),
+    )
+}
+
+/// The caption of our half of the table; its columns name their currencies in a currency act.
+fn our_side(l: PrintLanguage, org: &Party, currency: Option<Currency>) -> String {
+    let (unit, unit_en) = match currency {
+        Some(_) => ("", ""),
+        None => (", грн", ", UAH"),
+    };
+    lang::t(
+        l,
+        &format!("За даними {}{unit}", org.name),
+        &format!("According to {}{unit_en}", org.name_en),
+    )
+}
+
+/// The caption of the counterparty's half of the table, in the currency of the act.
+fn their_side(l: PrintLanguage, cp: &Party, currency: Option<Currency>) -> String {
+    let (unit, unit_en) = match &currency {
+        Some(c) => (c.as_str(), c.as_str()),
+        None => ("грн", module_sdk_ledger::info::UAH),
+    };
+    lang::t(
+        l,
+        &format!("За даними {}, {unit}", cp.name),
+        &format!("According to {}, {unit_en}", cp.name_en),
+    )
+}
+
+/// The headers of the two halves of the table: ours has also the hryvnia columns in a currency act.
+fn headers(l: PrintLanguage, currency: Option<Currency>) -> (Vec<String>, Vec<String>) {
+    let debit = lang::t(l, "Дебет", "Debit");
+    let credit = lang::t(l, "Кредит", "Credit");
+    let mut theirs = vec![
+        lang::t(l, "Дата", "Date"),
+        lang::t(l, "Документ", "Document"),
+    ];
+    let Some(c) = currency else {
+        theirs.extend([debit, credit]);
+        return (theirs.clone(), theirs);
+    };
+
+    theirs.extend([format!("{debit}, {c}"), format!("{credit}, {c}")]);
+    let uah = lang::t(l, "грн", module_sdk_ledger::info::UAH);
+    let mut ours = theirs.clone();
+    ours.extend([format!("{debit}, {uah}"), format!("{credit}, {uah}")]);
+    (ours, theirs)
+}
+
+/// The name of the file: the counterparty and the date of the act.
+fn file_name(l: PrintLanguage, cp: &Party, to: NaiveDate) -> String {
+    let date = format::date(to);
+    match l {
+        PrintLanguage::En => format!("{TITLE_EN} with {} as of {date}", cp.name_en),
+        PrintLanguage::UkEn => format!("{TITLE} ({TITLE_EN}) з {} на {date}", cp.name),
+        PrintLanguage::Uk => format!("{TITLE} з {} на {date}", cp.name),
     }
 }

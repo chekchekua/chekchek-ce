@@ -74,8 +74,8 @@
 
 use engine::prelude::*;
 use engine::report::policy_order::{
-    ACCOUNTING_POLICY, NOT_APPLICABLE, OrderClause, PolicyOrder, effective_text, order_ref,
-    policy_order,
+    ACCOUNTING_POLICY, NOT_APPLICABLE, OrderClause, OrderSection, PolicyOrder, effective_text,
+    order_ref, policy_order,
 };
 
 use serde::Serialize;
@@ -177,7 +177,7 @@ struct OrderData<'a> {
     control: &'static str,
     head: Signer,
     agreement: Agreement,
-    accountant: Signer,
+    accountant: Option<Signer>,
 }
 
 #[derive(Serialize)]
@@ -185,7 +185,7 @@ struct OrderData<'a> {
 struct OrgLine<'a> {
     name: &'a str,
     code: &'a str,
-    code_label: &'a str,
+    code_caption: &'a str,
 }
 
 #[derive(Serialize)]
@@ -225,13 +225,113 @@ struct Clause {
 
 #[derive(Serialize)]
 struct Signer {
-    position: &'static str,
+    position: String,
     name: kernel::SignatoryName,
 }
 
 #[derive(Serialize)]
 struct Agreement {
     caption: &'static str,
+}
+
+/// Whether a section has a clause to print.
+fn has_clauses(s: &OrderSection) -> bool {
+    s.clauses.iter().any(|c| !c.is_unset())
+}
+
+impl From<&OrderSection> for Section {
+    fn from(s: &OrderSection) -> Self {
+        Section {
+            // The block of tax decisions has no section number; its clauses keep their permanent
+            // numbers.
+            no: if s.tax_decisions {
+                String::new()
+            } else {
+                s.no.to_string()
+            },
+            title: s.title.clone(),
+            not_applicable: if s.applies { "" } else { NOT_APPLICABLE },
+            note: s.note.clone(),
+            clauses: s
+                .clauses
+                .iter()
+                .filter(|c| !c.is_unset())
+                .map(|c| Clause {
+                    number: c.number.clone(),
+                    text: c.sentence(),
+                    norm: norm_note(c),
+                })
+                .collect(),
+            label: None,
+        }
+    }
+}
+
+/// The sections of the policy. A section that applies but has no clause to print is left out: its
+/// options are settings of the program, not elements of the policy (its number stays assigned).
+fn sections(order: &PolicyOrder) -> Vec<Section> {
+    order
+        .sections
+        .iter()
+        .filter(|s| !s.appendix && (!s.applies || has_clauses(s)))
+        .map(Section::from)
+        .collect()
+}
+
+/// The reference appendices that apply and have something to say; several are numbered «Додаток 1»,
+/// «Додаток 2» in the order of their sections.
+fn appendices(order: &PolicyOrder) -> Vec<Section> {
+    let mut out: Vec<Section> = order
+        .sections
+        .iter()
+        .filter(|s| s.appendix && s.applies && has_clauses(s))
+        .map(Section::from)
+        .collect();
+    let several = out.len() > 1;
+    for (i, a) in out.iter_mut().enumerate() {
+        a.label = Some(if several {
+            format!("Додаток {}", i + 1)
+        } else {
+            "Додаток".to_string()
+        });
+    }
+    out
+}
+
+fn appendix_note(appendices: &[Section]) -> Option<String> {
+    match appendices {
+        [] => None,
+        [one] => Some(format!(
+            "{}: довідковий додаток до цього наказу.",
+            one.title
+        )),
+        many => Some(format!(
+            "Довідкові додатки до цього наказу: {}.",
+            many.iter()
+                .enumerate()
+                .map(|(i, a)| format!("{} — {}", i + 1, a.title))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+    }
+}
+
+/// The operative part: numbered clauses (Правила № 1000/5 розд. II гл. 10 п. 6, 9).
+fn points(opening: String) -> [Point; 3] {
+    [
+        Point {
+            number: "1",
+            text: opening,
+        },
+        Point {
+            number: "2",
+            text: EXECUTION.to_string(),
+        },
+        Point {
+            number: "3",
+            text: CONTROL.to_string(),
+        },
+    ]
 }
 
 /// «Наказ про облікову політику»: the organization, «НАКАЗ» with its date, place and number, the
@@ -275,116 +375,35 @@ impl PrintForm for PolicyOrderForm {
         if !approved {
             frame.watermark = Some(DRAFT_WATERMARK.to_string());
         }
-        let section_of = |s: &'_ engine::report::policy_order::OrderSection| Section {
-            // The block of tax decisions has no section number; its clauses keep their permanent
-            // numbers.
-            no: if s.tax_decisions {
-                String::new()
-            } else {
-                s.no.to_string()
-            },
-            title: s.title.clone(),
-            not_applicable: if s.applies { "" } else { NOT_APPLICABLE },
-            note: s.note.clone(),
-            clauses: s
-                .clauses
-                .iter()
-                .filter(|c| !c.is_unset())
-                .map(|c| Clause {
-                    number: c.number.clone(),
-                    text: c.sentence(),
-                    norm: norm_note(c),
-                })
-                .collect(),
-            label: None,
-        };
-        // A section that applies but has no clause to print is left out: its options are settings
-        // of the program, not elements of the policy (its number stays assigned).
-        let sections: Vec<Section> = order
-            .sections
-            .iter()
-            .filter(|s| !s.appendix && (!s.applies || s.clauses.iter().any(|c| !c.is_unset())))
-            .map(section_of)
-            .collect();
-        // A reference appendix is printed when it applies and has something to say; several are
-        // numbered «Додаток 1», «Додаток 2» in the order of their sections.
-        let mut appendices: Vec<Section> = order
-            .sections
-            .iter()
-            .filter(|s| s.appendix && s.applies && s.clauses.iter().any(|c| !c.is_unset()))
-            .map(section_of)
-            .collect();
-        let several = appendices.len() > 1;
-        for (i, a) in appendices.iter_mut().enumerate() {
-            a.label = Some(if several {
-                format!("Додаток {}", i + 1)
-            } else {
-                "Додаток".to_string()
-            });
-        }
-        let appendix_note = match appendices.as_slice() {
-            [] => None,
-            [one] => Some(format!(
-                "{}: довідковий додаток до цього наказу.",
-                one.title
-            )),
-            many => Some(format!(
-                "Довідкові додатки до цього наказу: {}.",
-                many.iter()
-                    .enumerate()
-                    .map(|(i, a)| format!("{} — {}", i + 1, a.title))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            )),
-        };
-        // «Додаток до наказу від 02.01.2026 № 1-ОП»; a draft leaves the date and the number blank
-        let appendix_of = match order.order_date {
-            Some(d) if approved => Some(format!(
-                "до наказу від {} № {}",
-                format::date(d),
-                order.number
-            )),
-            _ => None,
-        };
+        let sections = sections(&order);
+        let appendices = appendices(&order);
+        let appendix_note = appendix_note(&appendices);
+        // A draft leaves the date and the number blank.
+        let approved_on = order.order_date.filter(|_| approved).map(format::date);
+        let number = if approved { order.number.as_str() } else { "" };
+        // «Додаток до наказу від 02.01.2026 № 1-ОП»
+        let appendix_of = approved_on
+            .as_ref()
+            .map(|on| format!("до наказу від {on} № {number}"));
         // The ground of a change (НП(С)БО 6 п. 9) is printed in an order that changes an approved
         // edition (with a blank line to fill in if empty) and whenever the accountant entered it;
         // `policy.set` asks for it when an already applied policy changes.
         let change = order.is_change() || !order.change_ground.is_empty();
-        let date = if approved {
-            order.order_date.map(format::date)
-        } else {
-            None
-        };
-        let number = if approved { order.number.as_str() } else { "" };
         let opening = opening(&order);
         let data = OrderData {
             frame,
             org: OrgLine {
                 name: &party.full_name,
                 code: &party.code,
-                code_label: party.code_label.label(),
+                code_caption: party.code_caption(),
             },
-            date,
+            date: approved_on,
             number,
             place: &order.place,
             title: heading(&order),
             preamble: PREAMBLE,
             opening: opening.clone(),
-            // The operative part: numbered clauses (Правила № 1000/5 розд. II гл. 10 п. 6, 9).
-            points: [
-                Point {
-                    number: "1",
-                    text: opening,
-                },
-                Point {
-                    number: "2",
-                    text: EXECUTION.to_string(),
-                },
-                Point {
-                    number: "3",
-                    text: CONTROL.to_string(),
-                },
-            ],
+            points: points(opening),
             // The attachment approved by the order: the stamp (Типова інструкція № 55 п. 37).
             policy: PolicyStamp {
                 title: POLICY_TITLE,
@@ -403,16 +422,16 @@ impl PrintForm for PolicyOrderForm {
             change_ground: &order.change_ground,
             control: CONTROL,
             head: Signer {
-                position: data::head_position(&party),
+                position: data::head_position(&party).to_string(),
                 name: party.director_name.clone(),
             },
             agreement: Agreement {
                 caption: AGREEMENT_CAPTION,
             },
-            accountant: Signer {
-                position: "Головний бухгалтер",
-                name: party.accountant_name.clone(),
-            },
+            accountant: data::Signature::accountant("", &party).map(|s| Signer {
+                position: s.position,
+                name: s.name,
+            }),
         };
         data::source(
             TEMPLATE,

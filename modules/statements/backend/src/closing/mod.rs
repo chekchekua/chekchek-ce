@@ -1,4 +1,4 @@
-//! What the financial statements add to the closing of the core (`engine::closing::hooks`):
+//! What the financial statements add to the closing of the core (`module_sdk_ledger::closing`):
 //! the control relations of the statements checked by the closing of a year
 //! ([`statement_checks`], a contribution to `YearCloseChecks`, НП(С)БО 1).
 
@@ -6,8 +6,8 @@ pub mod statement_checks;
 
 use chrono::NaiveDate;
 
-use engine::closing::{YearCloseCheck, YearCloseChecks};
-use engine::prelude::*;
+use module_sdk_ledger::closing::{YearCloseCheck, YearCloseChecks};
+use module_sdk_ledger::prelude::*;
 
 /// The year-end check of the financial statements.
 struct StatementChecks;

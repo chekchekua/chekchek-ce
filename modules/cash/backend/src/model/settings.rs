@@ -1,9 +1,9 @@
 //! Program settings of «Гроші»: habits of the program that no law stands behind, each with the
 //! default the module works with.
 
-use engine::norms::NormGroup;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Days;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 /// How many days after a day of payments the advance reports are searched for the rows paid on that
 /// day: an advance report is filed after the payments it contains, so the cash settlement limit of
@@ -25,6 +25,6 @@ pub const ADVANCE_REPORT_WINDOW_DAYS: Setting<Days> = Setting::days(
 pub const DEFS: &[SettingDef] = &[ADVANCE_REPORT_WINDOW_DAYS.def()];
 
 /// Declares the module's settings.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.settings(DEFS);
 }

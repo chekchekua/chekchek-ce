@@ -22,7 +22,7 @@
 //!   agent or a script calls the API with it **on behalf of that user, with that user's access** —
 //!   it sees everything the user sees. The journal names the user, marked «через ШІ-агента»
 //!   (`actor_kind = AGENT`); `user.disable` stops every token of the user at once. An agent is not
-//!   a user: the kinds of a user are `SYSTEM` and `PERSON`.
+//!   a user: the kinds of a user are `SYSTEM`, `PERSON` and `SERVICE`.
 //!
 //! **Agent tokens.** A token is `agt_<id>_<secret>` (the server puts `<baseId>.` in front, like the
 //! login tokens): `id` — the public id of the token (a UUID) as 32 hex digits; `secret` — 32 random
@@ -45,10 +45,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::audit::AuditEntry;
+use crate::audit::{AuditEntity, AuditEntry};
 use crate::codes::CodeEnum;
-use crate::ctx::{ReadCtx, WriteCtx, now_ts};
+use crate::ctx::{Actor, ReadCtx, WriteCtx, now_ts};
 use crate::error::{AuthErrorKind, Error, Result};
+use crate::platform::ext::standing;
+use crate::platform::write_guard::platform_write;
 
 /// The id of the built-in user «Система».
 pub const SYSTEM_USER: Id = Id::from_u128(0x0000_0000_0000_8000_8000_0000_0000_0001);
@@ -147,6 +149,10 @@ pub enum UserKind {
     /// A person who logs in with a password.
     #[value(code = "PERSON", label = "Людина")]
     Person,
+    /// An external service ([`crate::platform::ext::service`]): it calls the API with its token and
+    /// never logs in.
+    #[value(code = "SERVICE", label = "Сервіс")]
+    Service,
 }
 
 crate::labelled_codes!(UserKind, "UserKind");
@@ -316,7 +322,7 @@ impl WriteCtx<'_> {
     fn user_entry(&mut self, action: &str, user: &User, details: Value) -> Result<()> {
         self.audit_entry(AuditEntry {
             action,
-            entity: crate::audit::AuditEntity::User.into(),
+            entity: AuditEntity::User.into(),
             entity_id: user.id.to_string(),
             object_type: "user".into(),
             label: user.name.clone(),
@@ -379,7 +385,7 @@ impl WriteCtx<'_> {
         let id = Id::new();
         let now = now_ts();
         let by = self.actor().user_id;
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
             "INSERT INTO pri_core_users(id, name, name_key, kind, position, password_hash, created_at, created_by, updated_at, password_change)
              VALUES (?1, ?2, ?3, ?9, ?4, ?5, ?6, ?7, ?6, ?8)",
@@ -394,12 +400,13 @@ impl WriteCtx<'_> {
         self.user_entry("USER_CREATE", &user, details)?;
         match &input.roles {
             // Only the first person of a database comes here without roles (checked above).
-            None => self.make_administrator(&user)?,
+            None => self
+                .make_administrator(&user, "Перший користувач бази отримує роль «Адміністратор»")?,
             Some(codes) => {
                 self.set_access_user_roles(&user.id, codes)?;
             }
         }
-        self.notify(crate::audit::AuditEntity::User, user.id, "SAVED");
+        self.notify(AuditEntity::User, user.id, "SAVED");
         self.access_changed()?;
         Ok(user)
     }
@@ -426,7 +433,7 @@ impl WriteCtx<'_> {
             },
             false,
         )?;
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
                 "UPDATE pri_core_users SET password_hash = ?2, version = version + 1, updated_at = ?3 WHERE id = ?1",
                 params![user.id, password_hash, now_ts()],
@@ -441,7 +448,7 @@ impl WriteCtx<'_> {
                    "byOther": true,
                    "reason": "Демо-користувач: пароль demo"}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, user.id, "SAVED");
+        self.notify(AuditEntity::User, user.id, "SAVED");
         self.access_changed()?;
         Ok(after)
     }
@@ -472,13 +479,18 @@ impl WriteCtx<'_> {
             Some(n) => {
                 let n = clean_name(n);
                 if n.is_empty() {
-                    return Err(Error::field("name", "Не заповнено поле «Ім'я»"));
+                    let field = if before.is_person() {
+                        "Ім'я"
+                    } else {
+                        "Назва сервісу"
+                    };
+                    return Err(Error::field("name", format!("Не заповнено поле «{field}»")));
                 }
                 let key = name_key(&n);
                 if key == name_key(SYSTEM_USER_NAME) || self.name_taken(&key, Some(id))? {
                     return Err(Error::field(
                         "name",
-                        format!("Користувач з іменем «{n}» уже є"),
+                        format!("Користувач або сервіс з іменем «{n}» уже є"),
                     ));
                 }
                 n
@@ -487,7 +499,7 @@ impl WriteCtx<'_> {
         };
         // saturate: an optional parameter: the position stays unchanged if not given
         let new_position = position.map_or(before.position.clone(), |p| p.trim().to_string());
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
                 "UPDATE pri_core_users SET name = ?2, name_key = ?3, position = ?4, version = version + 1,
              updated_at = ?5 WHERE id = ?1",
@@ -500,14 +512,15 @@ impl WriteCtx<'_> {
             &after,
             json!({"before": before.audit_view(), "after": after.audit_view()}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, *id, "SAVED");
+        self.notify(AuditEntity::User, *id, "SAVED");
         self.access_changed()?;
         Ok(after)
     }
 
-    /// The first person of a database gets the role with every permission («Адміністратор»), when
-    /// the database has it: somebody must give the roles to the others.
-    fn make_administrator(&mut self, user: &User) -> Result<()> {
+    /// Gives `user` the role with every permission («Адміністратор»), when the database has it: the
+    /// first person of a database, because somebody must give the roles to the others, and an
+    /// external service.
+    fn make_administrator(&mut self, user: &User, reason: &str) -> Result<()> {
         let catalog = self.app().access_catalog();
         let Some(code) = crate::platform::access::store::everything_role(&catalog) else {
             return Ok(());
@@ -519,8 +532,67 @@ impl WriteCtx<'_> {
         self.user_roles_entry(
             user,
             json!({"before": [], "after": [code],
-                   "reason": "Перший користувач бази отримує роль «Адміністратор»"}),
+                   "reason": reason}),
         )
+    }
+
+    /// Creates the user of an external service ([`crate::platform::ext::service`]): the kind
+    /// «Сервіс», no password, the roles by their codes (`None` is «Адміністратор»).
+    pub(crate) fn create_service_user(
+        &mut self,
+        name: &str,
+        roles: Option<&[String]>,
+    ) -> Result<User> {
+        let (name, key) = self.service_name(name)?;
+        let id = Id::new();
+        platform_write(|| {
+            self.conn().execute(
+                "INSERT INTO pri_core_users(id, name, name_key, kind, position, created_at, created_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?5)",
+                params![
+                    id,
+                    name,
+                    key,
+                    UserKind::Service.sql(),
+                    now_ts(),
+                    self.actor().user_id
+                ],
+            )
+        })?;
+        let user = self.user(&id)?;
+        self.user_entry(
+            "SERVICE_CREATE",
+            &user,
+            json!({"before": null, "after": user.audit_view()}),
+        )?;
+        match roles {
+            None => self.make_administrator(
+                &user,
+                "Права не вказано: зовнішній сервіс працює як адміністратор",
+            )?,
+            Some(codes) => {
+                self.set_access_user_roles(&user.id, codes)?;
+            }
+        }
+        self.notify(AuditEntity::User, user.id, "SAVED");
+        self.access_changed()?;
+        Ok(user)
+    }
+
+    /// The name of a new service and its key: not empty and free.
+    pub(crate) fn service_name(&self, name: &str) -> Result<(String, String)> {
+        let name = clean_name(name);
+        if name.is_empty() {
+            return Err(Error::field("name", "Не заповнено поле «Назва сервісу»"));
+        }
+        let key = name_key(&name);
+        if key == name_key(SYSTEM_USER_NAME) || self.name_taken(&key, None)? {
+            return Err(Error::field(
+                "name",
+                format!("Користувач або сервіс з іменем «{name}» уже є"),
+            ));
+        }
+        Ok((name, key))
     }
 
     /// Sets a password (`user.setPassword`). Changing one's own existing password needs the current
@@ -536,10 +608,12 @@ impl WriteCtx<'_> {
         must_change: bool,
     ) -> Result<User> {
         let user = self.user(id)?;
-        if user.is_system() {
-            return Err(Error::business(
-                "Службовому користувачу не можна задати пароль",
-            ));
+        if !user.is_person() {
+            return Err(Error::business(if user.is_system() {
+                "Службовому користувачу не можна задати пароль"
+            } else {
+                "Зовнішньому сервісу не можна задати пароль: він працює зі своїм ключем доступу"
+            }));
         }
         let Some(password) = password.filter(|p| !p.is_empty()) else {
             return Err(Error::field(
@@ -564,7 +638,7 @@ impl WriteCtx<'_> {
         };
         let by_other = self.actor().user_id != *id;
         let must_change = must_change && by_other;
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
             "UPDATE pri_core_users SET password_hash = ?2, password_change = ?4, version = version + 1, updated_at = ?3 WHERE id = ?1",
             params![id, hash, now_ts(), must_change],
@@ -586,7 +660,7 @@ impl WriteCtx<'_> {
             &after,
             details,
         )?;
-        self.notify(crate::audit::AuditEntity::User, *id, "SAVED");
+        self.notify(AuditEntity::User, *id, "SAVED");
         self.access_changed()?;
         Ok(after)
     }
@@ -618,7 +692,7 @@ impl WriteCtx<'_> {
         }
         let hash = hash_password(password)?;
         // The user's own password (at login) or the operator's: no change is requested.
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
                 "UPDATE pri_core_users SET password_hash = ?2, password_change = 0, version = version + 1, updated_at = ?3 WHERE id = ?1",
                 params![id, hash, now_ts()],
@@ -633,13 +707,13 @@ impl WriteCtx<'_> {
                    "byOther": self.actor().user_id != *id,
                    "reason": reason}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, *id, "SAVED");
+        self.notify(AuditEntity::User, *id, "SAVED");
         self.access_changed()?;
         Ok(after)
     }
 
     /// Disables or enables a user (`user.disable` / `user.enable`). The last active person and
-    /// the built-in user cannot be disabled.
+    /// the built-in user cannot be disabled; an external service always can: nobody logs in as it.
     pub fn set_user_disabled(&mut self, id: &Id, disabled: bool) -> Result<User> {
         let before = self.user(id)?;
         if before.is_system() {
@@ -648,7 +722,7 @@ impl WriteCtx<'_> {
         if before.disabled == disabled {
             return Ok(before);
         }
-        if disabled {
+        if disabled && before.is_person() {
             let active: i64 = self.conn().prepare_cached("SELECT COUNT(*) FROM pri_core_users WHERE kind = ?2 AND disabled = 0 AND id <> ?1")?
                 .query_row(params![id, UserKind::Person.sql()],
                 |r| r.get(0),
@@ -660,7 +734,7 @@ impl WriteCtx<'_> {
             }
             self.guard_disable(id)?;
         }
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
             "UPDATE pri_core_users SET disabled = ?2, version = version + 1, updated_at = ?3 WHERE id = ?1",
             params![id, disabled, now_ts()],
@@ -676,7 +750,7 @@ impl WriteCtx<'_> {
             &after,
             json!({"before": before.audit_view(), "after": after.audit_view()}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, *id, "SAVED");
+        self.notify(AuditEntity::User, *id, "SAVED");
         self.access_changed()?;
         Ok(after)
     }
@@ -690,7 +764,7 @@ impl WriteCtx<'_> {
         details: Value,
     ) -> Result<()> {
         if action == "LOGIN" {
-            crate::platform::write_guard::platform_write(|| {
+            platform_write(|| {
                 self.conn().execute(
                     "UPDATE pri_core_users SET last_login_at = ?2 WHERE id = ?1",
                     params![user_id, now_ts()],
@@ -740,9 +814,14 @@ pub struct AgentGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", tag = "kind")]
 pub enum GrantSource {
-    /// A row of `pri_core_agent_tokens`: its public id.
+    /// A row of `pri_core_agent_tokens`: its public id, and the code of the external service whose
+    /// token it is (`None` for the token of a person).
     #[serde(rename_all = "camelCase")]
-    Stored { token_id: String },
+    Stored {
+        token_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
+    },
     /// A delegated token: the login session it was issued from, its label and its expiry time
     /// (seconds of the Unix epoch). It has no row anywhere, so nothing records its use.
     #[serde(rename_all = "camelCase")]
@@ -760,7 +839,16 @@ impl AgentGrant {
             access,
             source: GrantSource::Stored {
                 token_id: token_id.into(),
+                service: None,
             },
+        }
+    }
+
+    /// The external service that calls, by its code.
+    pub fn service(&self) -> Option<&str> {
+        match &self.source {
+            GrantSource::Stored { service, .. } => service.as_deref(),
+            GrantSource::Delegated { .. } => None,
         }
     }
 }
@@ -878,9 +966,18 @@ type TokenRow = (
     Option<String>,
 );
 
-/// `(secret_hash, access, user_id, revoked_at, user name, user kind, disabled)`, read to check a
-/// token.
-type GrantRow = (String, String, String, Option<String>, String, String, bool);
+/// `(secret_hash, access, user_id, revoked_at, user name, user kind, disabled, service code)`, read
+/// to check a token.
+type GrantRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    bool,
+    Option<String>,
+);
 
 const TOKEN_COLS: &str = "t.id, t.user_id, t.label, t.hint, t.access, t.created_at,
      t.created_by, t.last_used_at, t.revoked_at, t.revoked_by";
@@ -978,8 +1075,10 @@ impl ReadCtx<'_> {
             .conn()
             .prepare_cached(
                 "SELECT t.secret_hash, t.access, t.user_id, t.revoked_at,
-                            u.name, u.kind, u.disabled
-                     FROM pri_core_agent_tokens t JOIN pri_core_users u ON u.id = t.user_id WHERE t.id = ?1",
+                            u.name, u.kind, u.disabled, s.code
+                     FROM pri_core_agent_tokens t JOIN pri_core_users u ON u.id = t.user_id
+                     LEFT JOIN sys_core_services s ON s.user_id = u.id
+                     WHERE t.id = ?1",
             )?
             .query_row([&id], |r| {
                 Ok((
@@ -990,6 +1089,7 @@ impl ReadCtx<'_> {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })
             .optional()?;
@@ -997,7 +1097,8 @@ impl ReadCtx<'_> {
         let stored = row.as_ref().map_or_else(|| "0".repeat(64), |r| r.0.clone());
         let given = sha256_hex(&secret.to_ascii_lowercase());
         let equal: bool = given.as_bytes().ct_eq(stored.as_bytes()).into();
-        let Some((_, access, user_id, revoked, name, kind, disabled)) = row.filter(|_| equal)
+        let Some((_, access, user_id, revoked, name, kind, disabled, service)) =
+            row.filter(|_| equal)
         else {
             return Err(invalid_token());
         };
@@ -1024,10 +1125,13 @@ impl ReadCtx<'_> {
             user_name: name,
             session_id: Some(format!("agent-token:{id}")),
             client: client.to_string(),
-            agent: Some(AgentGrant::stored(
-                id.clone(),
-                TokenAccess::parse(&access).ok_or_else(invalid_token)?,
-            )),
+            agent: Some(AgentGrant {
+                access: TokenAccess::parse(&access).ok_or_else(invalid_token)?,
+                source: GrantSource::Stored {
+                    token_id: id,
+                    service,
+                },
+            }),
         })
     }
 }
@@ -1039,7 +1143,7 @@ pub fn touch_agent_token(conn: &rusqlite::Connection, token_id: &str) -> Result<
     // saturate: a constant duration always converts
     let since = now - chrono::Duration::from_std(TOKEN_SEEN_WRITE).unwrap_or_default();
     let stamp = |t: chrono::DateTime<chrono::Utc>| crate::Stamp::at(t).to_string();
-    crate::platform::write_guard::platform_write(|| {
+    platform_write(|| {
         conn.execute(
             "UPDATE pri_core_agent_tokens SET last_used_at = ?2
              WHERE id = ?1 AND (last_used_at IS NULL OR last_used_at < ?3)",
@@ -1073,6 +1177,25 @@ impl WriteCtx<'_> {
                 user.name
             )));
         }
+        self.issue_token(&user, clean_name(&input.label), input.access)
+    }
+
+    /// Issues the token of the external service `code`, whose user is `user`.
+    pub(crate) fn issue_service_token(
+        &mut self,
+        user: &User,
+        code: &crate::platform::ext::service::ServiceCode,
+    ) -> Result<IssuedAgentToken> {
+        self.issue_token(user, format!("Сервіс {code}"), TokenAccess::Write)
+    }
+
+    /// Issues a token of `user`; the calling user is its author.
+    fn issue_token(
+        &mut self,
+        user: &User,
+        label: String,
+        access: TokenAccess,
+    ) -> Result<IssuedAgentToken> {
         let id = Id::new().to_string();
         let secret = random_hex(32)?;
         let token = format!("{AGENT_TOKEN_PREFIX}{}_{secret}", id.replace('-', ""));
@@ -1081,30 +1204,31 @@ impl WriteCtx<'_> {
             .chars()
             .skip(secret.chars().count().saturating_sub(4))
             .collect();
-        let label = clean_name(&input.label);
-        crate::platform::write_guard::platform_write(|| {
+        let by = self.actor().user_id;
+        platform_write(|| {
             self.conn().execute(
                 "INSERT INTO pri_core_agent_tokens(id, user_id, label, secret_hash, hint, access,
                                           created_at, created_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?2)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     user.id,
                     label,
                     sha256_hex(&secret),
                     hint,
-                    input.access.code(),
-                    now_ts()
+                    access.code(),
+                    now_ts(),
+                    by
                 ],
             )
         })?;
         let info = self.agent_token(&id)?;
         self.user_entry(
             "AGENT_TOKEN_CREATE",
-            &user,
+            user,
             json!({"before": null, "after": token_view(&info)}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, user.id, "SAVED");
+        self.notify(AuditEntity::User, user.id, "SAVED");
         Ok(IssuedAgentToken {
             token: crate::usecase::Secret::new(token),
             info,
@@ -1125,7 +1249,7 @@ impl WriteCtx<'_> {
         let by = self.actor().user_id;
         // The token stops being live.
         crate::platform::token_life::note(self.conn())?;
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             self.conn().execute(
                 "UPDATE pri_core_agent_tokens SET revoked_at = ?2, revoked_by = ?3
                  WHERE id = ?1 AND revoked_at IS NULL",
@@ -1139,7 +1263,7 @@ impl WriteCtx<'_> {
             &user,
             json!({"before": token_view(&before), "after": token_view(&after)}),
         )?;
-        self.notify(crate::audit::AuditEntity::User, user.id, "SAVED");
+        self.notify(AuditEntity::User, user.id, "SAVED");
         Ok(after)
     }
 }
@@ -1195,14 +1319,15 @@ pub struct AgentTokenRow {
     pub revoked_by: Option<String>,
 }
 
-fn table_exists(
+pub(crate) fn table_exists(
     conn: &rusqlite::Connection,
     table: crate::platform::storage::Table,
 ) -> Result<bool> {
     Ok(store::table_exists(conn, table)?)
 }
 
-fn export_tokens(conn: &rusqlite::Connection, user: &Id) -> Result<Vec<AgentTokenRow>> {
+/// The tokens of `user`, revoked ones too; none in a database without tokens.
+pub(crate) fn export_tokens(conn: &rusqlite::Connection, user: &Id) -> Result<Vec<AgentTokenRow>> {
     if !table_exists(conn, crate::platform::storage::tables::AGENT_TOKENS)? {
         return Ok(Vec::new());
     }
@@ -1266,7 +1391,7 @@ pub fn export_users(conn: &rusqlite::Connection) -> Result<Vec<UserRow>> {
 /// as they are.
 pub fn import_users(conn: &rusqlite::Connection, rows: &[UserRow]) -> Result<()> {
     for u in rows {
-        crate::platform::write_guard::platform_write(|| {
+        platform_write(|| {
             conn.execute(
             "INSERT INTO pri_core_users(id, name, name_key, kind, position, password_hash, disabled, version,
                                created_at, created_by, updated_at, last_login_at, password_change)
@@ -1292,7 +1417,7 @@ pub fn import_users(conn: &rusqlite::Connection, rows: &[UserRow]) -> Result<()>
         for t in &u.tokens {
             // The token of a user that was not imported (a name taken by another user) is left out:
             // it would act for somebody else.
-            crate::platform::write_guard::platform_write(|| {
+            platform_write(|| {
                 conn.execute(
                     "INSERT INTO pri_core_agent_tokens(id, user_id, label, secret_hash, hint, access,
                                               created_at, created_by, last_used_at,
@@ -1328,8 +1453,23 @@ pub struct Withdrawn {
     pub tokens: usize,
     /// People disabled.
     pub people: usize,
-    /// People given their roles of today in place of those of the copy.
+    /// People and services given their roles of today in place of those of the copy.
     pub roles: usize,
+    /// External services switched off.
+    pub services: usize,
+    /// Addresses of webhooks removed or replaced by those of today.
+    pub webhooks: usize,
+}
+
+/// The rights in a database right before it is replaced with its copy ([`keep_withdrawn`]).
+#[derive(Debug, Default)]
+pub struct Rights {
+    /// The people ([`export_users`]).
+    pub people: Vec<UserRow>,
+    /// The external services ([`standing::export`]).
+    pub services: Vec<standing::Standing>,
+    /// The roles; `None`: they could not be read, and the copy keeps its own.
+    pub access: Option<crate::platform::access::store::Exported>,
 }
 
 /// Revokes the agent tokens of the database except `live`, in the name of `by`. A database made of
@@ -1350,7 +1490,7 @@ pub fn revoke_agent_tokens_except(
     let mut n = 0;
     for id in open.iter().filter(|id| !live.contains(id.as_str())) {
         crate::platform::token_life::note(conn)?;
-        let revoked = crate::platform::write_guard::platform_write(|| {
+        let revoked = platform_write(|| {
             conn.execute(
                 "UPDATE pri_core_agent_tokens SET revoked_at = ?2, revoked_by = ?3 WHERE id = ?1",
                 params![id, now_ts(), by],
@@ -1362,29 +1502,33 @@ pub fn revoke_agent_tokens_except(
 }
 
 /// Keeps, in a copy of the database put in its place (`infobase.restore`), the rights of the people
-/// as the database has them now: `now` — its people right before ([`export_users`]), `access` —
-/// their roles ([`Exported`]; `None`: they could not be read, and the copy keeps its own). An agent
-/// token lives on only if it lives there; a person of the database has his roles of today, those of
-/// them the copy knows; a person disabled there is disabled here. Of the people it leaves whoever
-/// is needed to manage them ([`crate::access::ADMIN_USERS`]): a database nobody may manage would be
-/// no use to anyone. The passwords and the contents of the roles are those of the copy.
-///
-/// [`Exported`]: crate::platform::access::store::Exported
+/// and of the external services as the database has them now (`now`). The token of an agent or of a
+/// service lives on only if it lives there; whoever the database knows has the roles of today,
+/// those of them the copy knows; whoever is disabled there is disabled here. Of the people it leaves
+/// whoever is needed to manage them ([`crate::access::ADMIN_USERS`]): a database nobody may manage
+/// would be no use to anyone. The webhook of a service is that of today
+/// ([`standing::keep_webhooks`]). The passwords and the contents of the roles are those of the copy.
 pub fn keep_withdrawn(
     app: &crate::app::App,
     conn: &rusqlite::Connection,
-    now: &[UserRow],
-    access: Option<&crate::platform::access::store::Exported>,
-    by: &Id,
+    now: &Rights,
+    by: &Actor,
 ) -> Result<Withdrawn> {
     use crate::platform::access::store;
+    let Rights {
+        people: now,
+        services,
+        access,
+    } = now;
     let live = now
         .iter()
         .flat_map(|u| &u.tokens)
         .filter(|t| t.revoked_at.is_none())
-        .map(|t| t.id.as_str())
+        .map(|t| &t.id)
+        .chain(services.iter().flat_map(|s| &s.tokens))
+        .map(String::as_str)
         .collect();
-    let tokens = revoke_agent_tokens_except(conn, &live, by)?;
+    let tokens = revoke_agent_tokens_except(conn, &live, &by.user_id)?;
     let people_here: Vec<(Id, bool)> = conn
         .prepare_cached("SELECT id, disabled FROM pri_core_users WHERE kind = ?1")?
         .query_map([UserKind::Person.sql()], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1410,21 +1554,11 @@ pub fn keep_withdrawn(
 
     let mut changed: Vec<(Id, Vec<Id>)> = Vec::new();
     if let Some(access) = access {
-        let all = store::roles(conn)?;
         for u in now
             .iter()
             .filter(|u| people_here.iter().any(|(id, _)| *id == u.id))
         {
-            let held = store::user_roles(conn, &u.id)?;
-            let today: Vec<Id> = access
-                .codes_of(&u.id)
-                .filter_map(|code| all.iter().find(|r| r.code == code && !r.deleted))
-                .map(|r| r.id)
-                .collect();
-            if today != held {
-                store::set_user_roles(conn, &u.id, &today)?;
-                changed.push((u.id, held));
-            }
+            changed.extend(give_roles_of_today(conn, access, &u.id)?.map(|held| (u.id, held)));
         }
     }
     if !changed.is_empty() && !managed(&enabled)? {
@@ -1435,31 +1569,76 @@ pub fn keep_withdrawn(
 
     let (gone, stay): (Vec<Id>, Vec<Id>) = enabled
         .into_iter()
-        .partition(|id| id != by && now.iter().any(|u| u.id == *id && u.disabled));
+        .partition(|id| *id != by.user_id && now.iter().any(|u| u.id == *id && u.disabled));
     let managed = managed(&stay)?;
     let mut people = 0;
     for id in &gone {
         if !managed && manages(id)? {
             continue;
         }
-        crate::platform::token_life::note(conn)?;
-        let disabled = crate::platform::write_guard::platform_write(|| {
-            conn.execute(
-                "UPDATE pri_core_users SET disabled = 1, version = version + 1, updated_at = ?2
-                 WHERE id = ?1",
-                params![id, now_ts()],
-            )
-        })?;
-        people += disabled;
+        people += switch_off(conn, id)?;
     }
-    if people > 0 || !changed.is_empty() {
+
+    // No service manages the people, so nothing here can leave the database without a manager.
+    let (mut roles, mut off) = (changed.len(), 0);
+    let services_here = standing::export(conn)?;
+    for s in services
+        .iter()
+        .filter(|s| services_here.iter().any(|here| here.user == s.user))
+    {
+        if let Some(access) = access {
+            roles += usize::from(give_roles_of_today(conn, access, &s.user)?.is_some());
+        }
+        if s.disabled {
+            off += switch_off(conn, &s.user)?;
+        }
+    }
+    let webhooks = standing::keep_webhooks(conn, services, by)?;
+    if people + roles + off > 0 {
         store::bump(conn)?;
     }
     Ok(Withdrawn {
         tokens,
         people,
-        roles: changed.len(),
+        roles,
+        services: off,
+        webhooks,
     })
+}
+
+/// Gives `user` the roles of `access` that the database has. Returns the roles the user held
+/// before; `None` if they are the same.
+fn give_roles_of_today(
+    conn: &rusqlite::Connection,
+    access: &crate::platform::access::store::Exported,
+    user: &Id,
+) -> Result<Option<Vec<Id>>> {
+    use crate::platform::access::store;
+    let all = store::roles(conn)?;
+    let held = store::user_roles(conn, user)?;
+    let today: Vec<Id> = access
+        .codes_of(user)
+        .filter_map(|code| all.iter().find(|r| r.code == code && !r.deleted))
+        .map(|r| r.id)
+        .collect();
+    if today == held {
+        return Ok(None);
+    }
+    store::set_user_roles(conn, user, &today)?;
+    Ok(Some(held))
+}
+
+/// Disables `user` in a restored copy; one disabled there already stays as it is. Returns how many
+/// rows changed.
+fn switch_off(conn: &rusqlite::Connection, user: &Id) -> Result<usize> {
+    crate::platform::token_life::note(conn)?;
+    Ok(platform_write(|| {
+        conn.execute(
+            "UPDATE pri_core_users SET disabled = 1, version = version + 1, updated_at = ?2
+             WHERE id = ?1 AND disabled = 0",
+            params![user, now_ts()],
+        )
+    })?)
 }
 
 #[cfg(test)]

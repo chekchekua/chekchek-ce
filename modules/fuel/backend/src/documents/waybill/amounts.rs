@@ -1,6 +1,7 @@
 //! The cost written off by a posted waybill: read by the write-off act and the reports.
 
-use engine::prelude::*;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
 
 use super::meta::T;
 use crate::calculators::fuel_conditional as conditional;
@@ -8,14 +9,17 @@ use crate::calculators::fuel_conditional as conditional;
 /// The cost written off by a posted waybill: `(within the norm, above the norm, the account of the
 /// norm part, the account of the part above)`, taken from the entries that the `costing` calculator
 /// made for its lines after the refuel rows.
-pub fn amounts(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<WaybillAmounts> {
+pub fn amounts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<WaybillAmounts> {
     let n = kernel::count::len_i64(doc.rows(T.refuels.name()).len());
     let mut out = WaybillAmounts::default();
     if !doc.is_posted() {
         return Ok(out);
     }
     for e in ctx.recorder_entries(&doc.id)? {
-        if e.source != engine::stock::COSTING {
+        if e.source != module_sdk_ledger::stock::COSTING {
             continue;
         }
         if e.line_no == n + 1 {

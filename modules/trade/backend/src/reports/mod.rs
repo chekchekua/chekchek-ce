@@ -3,7 +3,8 @@
 //! `trade.customs_declarations`, `trade.fx_settlement_terms` (limit terms for settlements on
 //! exports and imports of goods), `trade.min_base` (sales below the purchase price, п. 188.1 ПКУ),
 //! `trade.stat_9zez` (Держстат form № 9-ЗЕЗ «Звіт про експорт-імпорт послуг»),
-//! `trade.unpaid_invoices` (customer invoices without payment).
+//! `trade.unpaid_invoices` (customer invoices without payment), `trade.supplier_invoices_to_pay`
+//! (the invoices of the suppliers with an amount left to pay).
 
 pub mod customs_declarations;
 pub mod fx_settlement_terms;
@@ -11,6 +12,7 @@ pub mod reconciliation_act;
 pub mod sales_gross_profit;
 pub mod settlements;
 pub mod stat_9zez;
+pub mod supplier_invoices_to_pay;
 pub mod trade_min_base;
 pub mod unpaid_invoices;
 
@@ -20,11 +22,12 @@ pub use reconciliation_act::ReconciliationAct;
 pub use sales_gross_profit::GrossProfitReport;
 pub use settlements::{SETTLEMENTS, SettlementsReport};
 pub use stat_9zez::{STAT_9ZEZ, Stat9ZezReport};
+pub use supplier_invoices_to_pay::{SUPPLIER_INVOICES_TO_PAY, SupplierInvoicesToPayReport};
 pub use trade_min_base::{MIN_BASE_REPORT, MinBaseReport};
 pub use unpaid_invoices::{UNPAID_INVOICES, UnpaidInvoicesReport};
 
-use engine::ModuleBuilder;
-use engine::app::{ItemRef, Menu};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::{ItemRef, Menu};
 
 /// Code of the reconciliation act (drill target of the settlements report).
 pub const RECONCILIATION_ACT: &str = "trade.reconciliation_act";
@@ -37,6 +40,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.report(CustomsDeclarationsReport);
     m.report(FxSettlementTermsReport);
     m.report(UnpaidInvoicesReport);
+    m.report(SupplierInvoicesToPayReport);
     m.report(MinBaseReport);
     for p in trade_min_base::placements() {
         m.menu(Menu::place(ItemRef::report(MIN_BASE_REPORT), p));

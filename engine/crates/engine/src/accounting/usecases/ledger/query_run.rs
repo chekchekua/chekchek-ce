@@ -7,6 +7,8 @@
 //! the limits are those of the builder, and the permission is that of the general ledger reports
 //! (an agent's token with the scope `READ` reads with it).
 
+use std::collections::HashMap;
+
 use chrono::NaiveDate;
 use kernel::{Amount, Id, Qty};
 use schemars::JsonSchema;
@@ -240,190 +242,7 @@ impl Query for QueryRun {
     }
 
     fn execute(&self, input: QueryRunInput, ctx: &ReadCtx<'_>) -> Result<QueryRunOutput> {
-        let rel = input.relation.get();
-        let org: Id = *input.org;
-        let (from, to): (NaiveDate, NaiveDate) = (input.from.into_inner(), input.to.into_inner());
-        let mut errors = Vec::new();
-        if from > to {
-            errors.push(FieldError::new(
-                "from",
-                "Початок періоду пізніший за кінець",
-            ));
-        }
-        let scope = vec![
-            Cond::Cmp {
-                expr: Expr::Col("org_id"),
-                op: Op::Eq,
-                value: Param::Text(org.to_string()),
-            },
-            Cond::Cmp {
-                expr: Expr::Col("date"),
-                op: Op::Ge,
-                value: Param::Date(from),
-            },
-            Cond::Cmp {
-                expr: Expr::Col("date"),
-                op: Op::Le,
-                value: Param::Date(to),
-            },
-        ];
-        let shape = if rel == QueryRelation::Sides {
-            Relation::Sides { branch: vec![] }
-        } else {
-            Relation::Entries
-        };
-        // A value in the plan: a column, or the value of a type on a side.
-        let expr = |path: String,
-                    col: Option<&str>,
-                    analytic: Option<&str>,
-                    side: Option<QuerySide>,
-                    errors: &mut Vec<FieldError>|
-         -> Option<(Expr, KeyOut)> {
-            match (col, analytic) {
-                (Some(c), None) => match column(&shape, c) {
-                    Some(c) if REFERENCE.contains(&c) => {
-                        Some((Expr::Col(c), KeyOut::Reference(c.to_string())))
-                    }
-                    Some(c) => Some((Expr::Col(c), KeyOut::Plain(c.to_string()))),
-                    None => {
-                        errors.push(FieldError::new(
-                            format!("{path}.col"),
-                            format!("Стовпця «{c}» немає серед стовпців {}", rel.code()),
-                        ));
-                        None
-                    }
-                },
-                (None, Some(a)) => match AnalyticTypeCode::parse(a) {
-                    Ok(code) => Some((
-                        Expr::Analytic {
-                            side: side_of(side, rel),
-                            code,
-                        },
-                        KeyOut::Reference(a.to_string()),
-                    )),
-                    Err(e) => {
-                        errors.push(FieldError::new(format!("{path}.analytic"), e));
-                        None
-                    }
-                },
-                _ => {
-                    errors.push(FieldError::new(
-                        path,
-                        "Укажіть або стовпець (col), або вид аналітики (analytic)",
-                    ));
-                    None
-                }
-            }
-        };
-        let mut conds = Vec::new();
-        for (i, f) in input.filter.iter().flatten().enumerate() {
-            let path = format!("filter.{i}");
-            let Some((e, _)) = expr(
-                path,
-                f.col.as_deref(),
-                f.analytic.as_deref(),
-                f.side.map(|s| s.get()),
-                &mut errors,
-            ) else {
-                continue;
-            };
-            let values: Vec<Param> = f
-                .values
-                .iter()
-                .flatten()
-                .flatten()
-                .map(|v| Param::Text(v.to_string()))
-                .collect();
-            let first = values.first().cloned();
-            conds.push(match (f.op.get(), first) {
-                (FilterOp::Null, _) => Cond::Null {
-                    expr: e,
-                    negate: false,
-                },
-                (FilterOp::NotNull, _) => Cond::Null {
-                    expr: e,
-                    negate: true,
-                },
-                (FilterOp::In, _) => Cond::In {
-                    expr: e,
-                    values,
-                    negate: false,
-                },
-                (FilterOp::NotIn, _) => Cond::In {
-                    expr: e,
-                    values,
-                    negate: true,
-                },
-                (op, Some(value)) => Cond::Cmp {
-                    expr: e,
-                    op: if op == FilterOp::Ne { Op::Ne } else { Op::Eq },
-                    value,
-                },
-                (_, None) => {
-                    errors.push(FieldError::new(
-                        format!("filter.{i}.values"),
-                        "Укажіть значення умови",
-                    ));
-                    continue;
-                }
-            });
-        }
-        let mut keys = Vec::new();
-        let mut outs = Vec::new();
-        for (i, g) in input.group_by.iter().flatten().enumerate() {
-            if let Some((e, o)) = expr(
-                format!("groupBy.{i}"),
-                g.col.as_deref(),
-                g.analytic.as_deref(),
-                g.side.map(|s| s.get()),
-                &mut errors,
-            ) {
-                keys.push(e);
-                outs.push(o);
-            }
-        }
-        let mut aggs = Vec::new();
-        let mut measure_names = Vec::new();
-        for (i, m) in input.measures.iter().enumerate() {
-            match (m.sum.as_deref(), m.count) {
-                (Some(c), None | Some(false)) => match column(&shape, c) {
-                    Some(c) => {
-                        aggs.push(Agg::Sum(c));
-                        measure_names.push(c.to_string());
-                    }
-                    None => errors.push(FieldError::new(
-                        format!("measures.{i}.sum"),
-                        format!("Стовпця «{c}» немає серед стовпців {}", rel.code()),
-                    )),
-                },
-                (None, Some(true)) => {
-                    aggs.push(Agg::Count);
-                    measure_names.push("count".to_string());
-                }
-                _ => errors.push(FieldError::new(
-                    format!("measures.{i}"),
-                    "Показник — або сума стовпця (sum), або кількість рядків (count: true)",
-                )),
-            }
-        }
-        Error::check(errors)?;
-        let all: Vec<Cond> = scope.into_iter().chain(conds).collect();
-        // The conditions of the sides go into both branches (the indexes of the accounts work).
-        let mut plan = match shape {
-            Relation::Sides { .. } => QueryPlan::new(Relation::Sides { branch: all }),
-            other @ (Relation::Entries
-            | Relation::AnalyticTotals
-            | Relation::Movements { .. }
-            | Relation::Docs { .. }
-            | Relation::InfoHistory { .. }
-            | Relation::InfoSlice { .. }) => QueryPlan {
-                conds: all,
-                ..QueryPlan::new(other)
-            },
-        };
-        plan.keys = keys;
-        plan.aggs = aggs.clone();
-        plan.at = Some(to);
+        let (plan, response) = plan_of(&input)?;
         let max_rows = match input.limit {
             // livr has checked 1…10 000: a failed conversion is a defect, not a missing limit
             Some(n) => usize::try_from(n)
@@ -431,39 +250,263 @@ impl Query for QueryRun {
                 .min(MAX_ROWS),
             None => MAX_ROWS,
         };
-        let mut rows = ctx
-            .query(
-                &plan,
-                Limits {
-                    deadline: std::time::Instant::now() + TIMEOUT,
-                    max_rows,
-                },
-            )
-            .map_err(|e| match e {
-                QueryError::Deadline => Error::business(format!(
-                    "Запит не встиг за {} с: звузьте період чи відбір",
-                    TIMEOUT.as_secs()
+        let limits = Limits {
+            deadline: std::time::Instant::now() + TIMEOUT,
+            max_rows,
+        };
+        let rows = ctx.query(&plan, limits).map_err(|e| match e {
+            QueryError::Deadline => Error::business(format!(
+                "Запит не встиг за {} с: звузьте період чи відбір",
+                TIMEOUT.as_secs()
+            )),
+            QueryError::TooManyRows => Error::business(format!(
+                "Понад {max_rows} рядків: звузьте відбір або групування"
+            )),
+            QueryError::Failed(e) => e,
+        })?;
+        response.output(ctx, rows)
+    }
+}
+
+/// The plan of the query and how its rows are returned; every field error of the input together.
+fn plan_of(input: &QueryRunInput) -> Result<(QueryPlan, Response)> {
+    let (from, to): (NaiveDate, NaiveDate) = (input.from.into_inner(), input.to.into_inner());
+    let relation = input.relation.get();
+    let mut values = Values {
+        relation,
+        shape: if relation == QueryRelation::Sides {
+            Relation::Sides { branch: vec![] }
+        } else {
+            Relation::Entries
+        },
+        errors: Vec::new(),
+    };
+    if from > to {
+        values.errors.push(FieldError::new(
+            "from",
+            "Початок періоду пізніший за кінець",
+        ));
+    }
+    let mut conds = scope(&input.org, from, to);
+    conds.extend(filter_conds(input, &mut values));
+    let (keys, key_outs) = group_keys(input, &mut values);
+    let measures = measures(input, &mut values);
+    Error::check(values.errors)?;
+
+    // The conditions of the sides go into both branches (the indexes of the accounts work).
+    let mut plan = match values.shape {
+        Relation::Sides { .. } => QueryPlan::new(Relation::Sides { branch: conds }),
+        other @ (Relation::Entries
+        | Relation::AnalyticTotals
+        | Relation::Movements { .. }
+        | Relation::Docs { .. }
+        | Relation::InfoHistory { .. }
+        | Relation::InfoSlice { .. }) => QueryPlan {
+            conds,
+            ..QueryPlan::new(other)
+        },
+    };
+    plan.keys = keys;
+    plan.aggs = measures.iter().map(|(a, _)| a.clone()).collect();
+    plan.at = Some(to);
+    let response = Response {
+        keys: key_outs,
+        measures,
+    };
+    Ok((plan, response))
+}
+
+/// The conditions every query has: the organization and the period.
+fn scope(org: &Id, from: NaiveDate, to: NaiveDate) -> Vec<Cond> {
+    let cmp = |col: &'static str, op: Op, value: Param| Cond::Cmp {
+        expr: Expr::Col(col),
+        op,
+        value,
+    };
+    vec![
+        cmp("org_id", Op::Eq, Param::Text(org.to_string())),
+        cmp("date", Op::Ge, Param::Date(from)),
+        cmp("date", Op::Le, Param::Date(to)),
+    ]
+}
+
+/// The values a query reads from its relation, with the errors of those it cannot read.
+struct Values {
+    relation: QueryRelation,
+    shape: Relation,
+    errors: Vec<FieldError>,
+}
+
+impl Values {
+    /// A value in the plan: a column, or the value of a type on a side.
+    fn read(
+        &mut self,
+        path: String,
+        col: Option<&str>,
+        analytic: Option<&str>,
+        side: Option<QuerySide>,
+    ) -> Option<(Expr, KeyOut)> {
+        match (col, analytic) {
+            (Some(c), None) => match column(&self.shape, c) {
+                Some(c) if REFERENCE.contains(&c) => {
+                    Some((Expr::Col(c), KeyOut::Reference(c.to_string())))
+                }
+                Some(c) => Some((Expr::Col(c), KeyOut::Plain(c.to_string()))),
+                None => {
+                    self.errors.push(FieldError::new(
+                        format!("{path}.col"),
+                        format!(
+                            "Стовпця «{c}» немає серед стовпців {}",
+                            self.relation.code()
+                        ),
+                    ));
+                    None
+                }
+            },
+            (None, Some(a)) => match AnalyticTypeCode::parse(a) {
+                Ok(code) => Some((
+                    Expr::Analytic {
+                        side: side_of(side, self.relation),
+                        code,
+                    },
+                    KeyOut::Reference(a.to_string()),
                 )),
-                QueryError::TooManyRows => Error::business(format!(
-                    "Понад {max_rows} рядків: звузьте відбір або групування"
-                )),
-                QueryError::Failed(e) => e,
-            })?;
-        let mut columns: Vec<String> = outs
+                Err(e) => {
+                    self.errors
+                        .push(FieldError::new(format!("{path}.analytic"), e));
+                    None
+                }
+            },
+            _ => {
+                self.errors.push(FieldError::new(
+                    path,
+                    "Укажіть або стовпець (col), або вид аналітики (analytic)",
+                ));
+                None
+            }
+        }
+    }
+}
+
+fn filter_conds(input: &QueryRunInput, values_of: &mut Values) -> Vec<Cond> {
+    let mut conds = Vec::new();
+    for (i, f) in input.filter.iter().flatten().enumerate() {
+        let path = format!("filter.{i}");
+        let Some((e, _)) = values_of.read(
+            path,
+            f.col.as_deref(),
+            f.analytic.as_deref(),
+            f.side.map(|s| s.get()),
+        ) else {
+            continue;
+        };
+        let values: Vec<Param> = f
+            .values
             .iter()
-            .map(|o| match o {
-                KeyOut::Plain(n) | KeyOut::Reference(n) => n.clone(),
-            })
+            .flatten()
+            .flatten()
+            .map(|v| Param::Text(v.to_string()))
             .collect();
-        columns.extend(measure_names.iter().cloned());
-        let mut out = Vec::with_capacity(rows.len());
-        // Each value is named once, however many rows it appears in.
-        let mut names: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        let first = values.first().cloned();
+        conds.push(match (f.op.get(), first) {
+            (FilterOp::Null, _) => Cond::Null {
+                expr: e,
+                negate: false,
+            },
+            (FilterOp::NotNull, _) => Cond::Null {
+                expr: e,
+                negate: true,
+            },
+            (FilterOp::In, _) => Cond::In {
+                expr: e,
+                values,
+                negate: false,
+            },
+            (FilterOp::NotIn, _) => Cond::In {
+                expr: e,
+                values,
+                negate: true,
+            },
+            (op, Some(value)) => Cond::Cmp {
+                expr: e,
+                op: if op == FilterOp::Ne { Op::Ne } else { Op::Eq },
+                value,
+            },
+            (_, None) => {
+                values_of.errors.push(FieldError::new(
+                    format!("filter.{i}.values"),
+                    "Укажіть значення умови",
+                ));
+                continue;
+            }
+        });
+    }
+    conds
+}
+
+/// The keys of the grouping and how each is returned.
+fn group_keys(input: &QueryRunInput, values: &mut Values) -> (Vec<Expr>, Vec<KeyOut>) {
+    input
+        .group_by
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, g)| {
+            values.read(
+                format!("groupBy.{i}"),
+                g.col.as_deref(),
+                g.analytic.as_deref(),
+                g.side.map(|s| s.get()),
+            )
+        })
+        .unzip()
+}
+
+/// The measures with the names of their columns.
+fn measures(input: &QueryRunInput, values: &mut Values) -> Vec<(Agg, String)> {
+    let mut out = Vec::new();
+    for (i, m) in input.measures.iter().enumerate() {
+        match (m.sum.as_deref(), m.count) {
+            (Some(c), None | Some(false)) => match column(&values.shape, c) {
+                Some(c) => out.push((Agg::Sum(c), c.to_string())),
+                None => values.errors.push(FieldError::new(
+                    format!("measures.{i}.sum"),
+                    format!(
+                        "Стовпця «{c}» немає серед стовпців {}",
+                        values.relation.code()
+                    ),
+                )),
+            },
+            (None, Some(true)) => out.push((Agg::Count, "count".to_string())),
+            _ => values.errors.push(FieldError::new(
+                format!("measures.{i}"),
+                "Показник — або сума стовпця (sum), або кількість рядків (count: true)",
+            )),
+        }
+    }
+    out
+}
+
+/// The columns of the response: the keys, then the measures.
+struct Response {
+    keys: Vec<KeyOut>,
+    measures: Vec<(Agg, String)>,
+}
+
+impl Response {
+    fn output(
+        &self,
+        ctx: &ReadCtx<'_>,
+        mut rows: Vec<crate::platform::ledger::query::Row>,
+    ) -> Result<QueryRunOutput> {
         in_key_order(&mut rows);
+        // Each value is named once, however many rows it appears in.
+        let mut names: HashMap<String, Value> = HashMap::new();
+        let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let mut cells = Vec::with_capacity(columns.len());
-            for (k, o) in r.keys.iter().zip(&outs) {
-                cells.push(match (o, k.text()) {
+            let mut cells = Vec::with_capacity(self.keys.len() + self.measures.len());
+            for (key, read) in self.keys.iter().zip(&r.keys) {
+                cells.push(match (key, read.text()) {
                     (_, None) => Value::Null,
                     (KeyOut::Plain(_), Some(t)) => Value::String(t),
                     (KeyOut::Reference(_), Some(t)) => match names.get(&t) {
@@ -476,8 +519,8 @@ impl Query for QueryRun {
                     },
                 });
             }
-            for ((v, a), name) in r.vals.iter().zip(&aggs).zip(&measure_names) {
-                cells.push(match a {
+            for (v, (agg, name)) in r.vals.iter().zip(&self.measures) {
+                cells.push(match agg {
                     Agg::Count => json!(v),
                     Agg::Sum(_) | Agg::SumIn(_) | Agg::SumOut(_) | Agg::SumSigned(_)
                         if MONEY.contains(&name.as_str()) =>
@@ -491,7 +534,16 @@ impl Query for QueryRun {
             }
             out.push(cells);
         }
-        Ok(QueryRunOutput { columns, rows: out })
+        let keys = self.keys.iter().map(|k| match k {
+            KeyOut::Plain(name) | KeyOut::Reference(name) => name,
+        });
+        Ok(QueryRunOutput {
+            columns: keys
+                .chain(self.measures.iter().map(|(_, name)| name))
+                .cloned()
+                .collect(),
+            rows: out,
+        })
     }
 }
 

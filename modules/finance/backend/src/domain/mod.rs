@@ -5,7 +5,10 @@
 //! lease, [`schedule`]), the straight-line recognition of an operating lease ([`straight_line`]),
 //! the hryvnia book value of part of a currency balance ([`book_value`]), the value of the part of
 //! a currency advance that a recognition takes in the sequence of the advances ([`advance`]) and
-//! the effective interest rate of a loan with a fee ([`effective_rate`]).
+//! the effective interest rate of a loan with a fee ([`effective_rate`]); which payments settle which
+//! accrued income of an individual ([`payouts`]); the income of a lessor recognized once, by the acts
+//! or by the closing, and the VAT of the rent paid ([`lessor_income`]); the month of the term that a
+//! payment of the rent pays for ([`rent_month`]).
 //!
 //! Rules:
 //! * interest of day `d` is charged on the balance at the end of day `d`: the day of the receipt
@@ -26,6 +29,9 @@ pub mod dates;
 pub mod dividends;
 pub mod effective_rate;
 pub mod interest;
+pub mod lessor_income;
+pub mod payouts;
+pub mod rent_month;
 pub mod schedule;
 pub mod straight_line;
 
@@ -34,10 +40,10 @@ pub(crate) mod test_util {
     //! Helpers of the unit tests of the folder.
 
     use chrono::NaiveDate;
-    use kernel::Amount;
+    use module_sdk_ledger::kernel::Amount;
 
     pub fn d(s: &str) -> NaiveDate {
-        kernel::parse_date(s).unwrap()
+        module_sdk_ledger::kernel::parse_date(s).unwrap()
     }
 
     pub fn a(s: &str) -> Amount {

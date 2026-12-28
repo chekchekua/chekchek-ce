@@ -221,42 +221,16 @@ pub fn format(value: &FieldValue, ty: FieldType) -> Result<Option<String>, Forma
     if value.is_empty() {
         return Ok(None);
     }
-    let number = |what: &str| -> Result<Decimal, FormatProblem> {
-        value.as_decimal().ok_or_else(|| {
-            FormatProblem(format!(
-                "очікувалося число ({what}), а передано «{}»",
-                show(value)
-            ))
-        })
-    };
-    // Codes typed as integers in the XSD (ZIP «01001», КОАТУУ) keep their digits verbatim.
-    if ty == FieldType::Integer
-        && let FieldValue::Text(t) = value
-    {
-        let t = t.trim();
-        // saturate: a number is written with or without its sign
-        let digits = t.strip_prefix('-').unwrap_or(t);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(Some(t.to_string()));
-        }
-    }
-    // A whole number; `hint` — how to make it whole.
-    let whole = |hint: &str| -> Result<String, FormatProblem> {
-        let d = number(ty.describe())?;
-        if scale_of(d) > 0 {
-            return Err(FormatProblem(format!(
-                "{} — значення {d} має дробову частину{hint}",
-                ty.describe()
-            )));
-        }
-        Ok(fixed(d, 0))
-    };
-    Ok(Some(match ty {
-        FieldType::IntUah => whole(" — округліть до гривні")?,
-        FieldType::Thousand0 => whole(" — округліть до цілих тисяч")?,
-        FieldType::Integer => whole("")?,
+    let what = ty.describe();
+    let text = match ty {
+        FieldType::IntUah => whole(value, what, " — округліть до гривні")?,
+        FieldType::Thousand0 => whole(value, what, " — округліть до цілих тисяч")?,
+        FieldType::Integer => match verbatim_digits(value) {
+            Some(digits) => digits,
+            None => whole(value, what, "")?,
+        },
         FieldType::Kop => {
-            let d = number(ty.describe())?;
+            let d = number(value, what)?;
             if scale_of(d) > 2 {
                 return Err(FormatProblem(format!(
                     "сума в гривнях з копійками — значення {d} має більше двох знаків після крапки"
@@ -265,7 +239,7 @@ pub fn format(value: &FieldValue, ty: FieldType) -> Result<Option<String>, Forma
             fixed(d, 2)
         }
         FieldType::Thousand1 => {
-            let d = number(ty.describe())?;
+            let d = number(value, what)?;
             if scale_of(d) > 1 {
                 return Err(FormatProblem(format!(
                     "тисячі гривень з одним десятковим знаком — значення {d} має більше одного знака після крапки (крок 0,1 тис. грн рахує модуль звітності)"
@@ -277,7 +251,7 @@ pub fn format(value: &FieldValue, ty: FieldType) -> Result<Option<String>, Forma
             min_scale,
             max_scale,
         } => {
-            let d = number("число")?;
+            let d = number(value, "число")?;
             let s = scale_of(d);
             if s > max_scale {
                 return Err(FormatProblem(format!(
@@ -286,39 +260,77 @@ pub fn format(value: &FieldValue, ty: FieldType) -> Result<Option<String>, Forma
             }
             fixed(d, s.max(min_scale))
         }
-        FieldType::Date => match value {
-            FieldValue::Date(d) => d.format("%d%m%Y").to_string(),
-            FieldValue::Text(s) if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) => {
-                s.clone()
-            }
-            other @ (FieldValue::Text(_) | FieldValue::Number(_) | FieldValue::Flag(_)) => {
-                return Err(FormatProblem(format!(
-                    "очікувалася дата, а передано «{}»",
-                    show(other)
-                )));
-            }
-        },
-        FieldType::Chk => match value {
-            FieldValue::Flag(true) => "1".into(),
-            FieldValue::Number(d) if *d == Decimal::ONE => "1".into(),
-            FieldValue::Text(s) if s == "1" => "1".into(),
-            other @ (FieldValue::Flag(false)
-            | FieldValue::Number(_)
-            | FieldValue::Text(_)
-            | FieldValue::Date(_)) => {
-                return Err(FormatProblem(format!(
-                    "відмітка має значення 1, а передано «{}»",
-                    show(other)
-                )));
-            }
-        },
+        FieldType::Date => date(value)?,
+        FieldType::Chk => mark(value)?,
         FieldType::Text => match value {
             FieldValue::Text(s) => s.clone(),
             FieldValue::Number(d) => d.normalize().to_string(),
             FieldValue::Date(d) => d.format("%d%m%Y").to_string(),
             FieldValue::Flag(_) => "1".into(),
         },
-    }))
+    };
+    Ok(Some(text))
+}
+
+fn number(value: &FieldValue, what: &str) -> Result<Decimal, FormatProblem> {
+    value.as_decimal().ok_or_else(|| {
+        FormatProblem(format!(
+            "очікувалося число ({what}), а передано «{}»",
+            show(value)
+        ))
+    })
+}
+
+/// A whole number; `hint` — how to make it whole.
+fn whole(value: &FieldValue, what: &str, hint: &str) -> Result<String, FormatProblem> {
+    let d = number(value, what)?;
+    if scale_of(d) > 0 {
+        return Err(FormatProblem(format!(
+            "{what} — значення {d} має дробову частину{hint}"
+        )));
+    }
+    Ok(fixed(d, 0))
+}
+
+/// Codes typed as integers in the XSD (ZIP «01001», КОАТУУ) keep their digits verbatim.
+fn verbatim_digits(value: &FieldValue) -> Option<String> {
+    let FieldValue::Text(t) = value else {
+        return None;
+    };
+    let t = t.trim();
+    // saturate: a number is written with or without its sign
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| t.to_string())
+}
+
+/// `ДДММРРРР`.
+fn date(value: &FieldValue) -> Result<String, FormatProblem> {
+    match value {
+        FieldValue::Date(d) => Ok(d.format("%d%m%Y").to_string()),
+        FieldValue::Text(s) if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(s.clone())
+        }
+        FieldValue::Text(_) | FieldValue::Number(_) | FieldValue::Flag(_) => Err(FormatProblem(
+            format!("очікувалася дата, а передано «{}»", show(value)),
+        )),
+    }
+}
+
+/// A mark `DGchk`: only `1` is written.
+fn mark(value: &FieldValue) -> Result<String, FormatProblem> {
+    let set = match value {
+        FieldValue::Flag(set) => *set,
+        FieldValue::Number(d) => *d == Decimal::ONE,
+        FieldValue::Text(s) => s == "1",
+        FieldValue::Date(_) => false,
+    };
+    if set {
+        return Ok("1".into());
+    }
+    Err(FormatProblem(format!(
+        "відмітка має значення 1, а передано «{}»",
+        show(value)
+    )))
 }
 
 fn show(v: &FieldValue) -> String {

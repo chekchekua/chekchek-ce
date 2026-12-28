@@ -14,6 +14,9 @@
 //! which, so its quantity is split in proportion to the quantities of the rows, and its cost in
 //! proportion to their amounts without VAT (п. 189.1 ПКУ: the base is the purchase cost).
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use kernel::{Amount, Exact, Id, Qty, Rounding};
 
 use super::VatRate;
@@ -22,14 +25,19 @@ use crate::accounting::registers::vat_events::VatEventRecord;
 use crate::accounting::settlements::Side;
 use crate::accounting::tax_profile::TaxProfileReadExt;
 use crate::error::Result;
+use crate::kinds::Item;
+use crate::platform::analytics::CostAddress;
 use crate::platform::document::Document;
 use crate::posting::PostingReads;
-use crate::typed::{DocFields, FieldSet};
+use crate::posting::memo::remember;
+use crate::typed::{DocFields, FieldSet, Ref};
 
 /// The VAT of bought goods is read by the rows of the item. Formerly a purchase with VAT in any of
 /// its rows counted wholly as bought with VAT.
 pub const GOODS_VAT_BY_ROWS: crate::rule_start::ChangedRule = crate::rule_start::ChangedRule {
     code: "engine.goods_vat_by_rows",
+    change: "ПДВ придбання товару береться з рядків надходження, а не з цілого документа",
+    given_in: &[crate::rule_start::GivenIn::VatReturn],
 };
 
 /// The goods of the rows of one kind: their quantity and their amount without VAT.
@@ -188,7 +196,7 @@ fn divided(amount: Amount, part: Exact, rest: Exact) -> (Amount, Amount) {
 #[derive(DocFields, Debug, Clone, PartialEq)]
 struct PurchaseRow {
     #[field(label = "Номенклатура")]
-    pub item: Option<crate::typed::Ref<crate::kinds::Item>>,
+    pub item: Option<Ref<Item>>,
     #[field(label = "Кількість", default)]
     pub qty: Qty,
     /// The amount with VAT.
@@ -278,50 +286,124 @@ pub(super) fn purchase_without_vat(ctx: &dyn PostingReads, id: &Id) -> Result<bo
     })
 }
 
+/// What a document says about the VAT of all the goods it received.
+#[derive(Debug, Clone)]
+enum ReceivedVat {
+    /// The same for every item: the document decides.
+    Whole(GoodsVat),
+    /// By the rows of the item.
+    ByItem(Rc<BTreeMap<Ref<Item>, GoodsVat>>),
+}
+
+/// The key of [`received_vat`] in the memo of a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+struct ReceivedVatOf(Id);
+
 /// Returns what the document `id` says about the VAT of the goods of `item` it received (see the
 /// module docs). A document that is not a purchase, or an unknown one, gives
 /// [`GoodsVat::all_with_vat`]: the rate of the item card decides.
-pub fn goods_vat(
-    ctx: &dyn PostingReads,
-    id: &Id,
-    item: crate::typed::Ref<crate::kinds::Item>,
-) -> Result<GoodsVat> {
+///
+/// A pass with a memo ([`crate::posting::memo`]) reads the document once for all its items.
+pub fn goods_vat(ctx: &dyn PostingReads, id: &Id, item: Ref<Item>) -> Result<GoodsVat> {
+    Ok(
+        match remember(ctx, ReceivedVatOf(*id), || received_vat(ctx, id))? {
+            ReceivedVat::Whole(vat) => vat,
+            // A receipt whose rows do not name the item: the document has VAT, so the card decides.
+            ReceivedVat::ByItem(items) => items
+                .get(&item)
+                .copied()
+                .unwrap_or_else(GoodsVat::all_with_vat),
+        },
+    )
+}
+
+fn received_vat(ctx: &dyn PostingReads, id: &Id) -> Result<ReceivedVat> {
     let Some(doc) = ctx.document_opt(id)? else {
-        return Ok(GoodsVat::all_with_vat());
+        return Ok(ReceivedVat::Whole(GoodsVat::all_with_vat()));
     };
     match doc_vat(ctx, &doc)? {
-        DocVat::With => return Ok(GoodsVat::all_with_vat()),
-        DocVat::Without => return Ok(GoodsVat::all_without_vat()),
-        DocVat::ExemptFromPayer => return Ok(GoodsVat::all_exempt_from_payer()),
+        DocVat::With => return Ok(ReceivedVat::Whole(GoodsVat::all_with_vat())),
+        DocVat::Without => return Ok(ReceivedVat::Whole(GoodsVat::all_without_vat())),
+        DocVat::ExemptFromPayer => {
+            return Ok(ReceivedVat::Whole(GoodsVat::all_exempt_from_payer()));
+        }
         DocVat::ByRows => {}
     }
     let payer = super::seller_vat_payer(ctx, &doc, Side::Supplier)? == Some(true);
-    let mut out = GoodsVat::default();
-    for rows in doc.tables.values() {
-        for r in rows {
-            let row = PurchaseRow::read(r)?;
-            if row.item != Some(item) || !row.qty.is_positive() {
-                continue;
-            }
-            // The rate of a row is derived and stored with it ([`super::lines`]). A row without one
-            // counts as bought with VAT: the document has VAT, so the rate of the card decides at
-            // the use. The card itself is not read here, because the calculator of the conditional
-            // supply does not follow the item cards.
-            let rate = row.vat_rate;
-            let net = row.total - row.vat;
-            if !row.vat.is_zero() || rate.is_none_or(VatRate::is_taxed) {
-                out.with_vat.add(row.qty, net);
-                continue;
-            }
-            out.without_vat.add(row.qty, net);
-            if payer && is_exempt(rate) {
-                out.exempt_from_payer.add(row.qty, net);
-            }
+    let mut items: BTreeMap<Ref<Item>, GoodsVat> = BTreeMap::new();
+    for r in doc.tables.values().flatten() {
+        let row = PurchaseRow::read(r)?;
+        let Some(item) = row.item.filter(|_| row.qty.is_positive()) else {
+            continue;
+        };
+        let out = items.entry(item).or_default();
+        // The rate of a row is derived and stored with it ([`super::lines`]). A row without one
+        // counts as bought with VAT: the document has VAT, so the rate of the card decides at the
+        // use. The card itself is not read here, because the calculator of the conditional supply
+        // does not follow the item cards.
+        let rate = row.vat_rate;
+        let net = row.total - row.vat;
+        if !row.vat.is_zero() || rate.is_none_or(VatRate::is_taxed) {
+            out.with_vat.add(row.qty, net);
+            continue;
+        }
+        out.without_vat.add(row.qty, net);
+        if payer && is_exempt(rate) {
+            out.exempt_from_payer.add(row.qty, net);
         }
     }
-    // A receipt whose rows do not name the item: the document has VAT, so the card decides.
-    if !(out.with_vat.qty + out.without_vat.qty).is_positive() {
-        return Ok(GoodsVat::all_with_vat());
+    Ok(ReceivedVat::ByItem(Rc::new(items)))
+}
+
+/// Returns the amounts without VAT of the rows of `item` in `doc` that bear VAT, row by row, with
+/// their rates.
+pub(super) fn net_by_rate(doc: &Document, item: Ref<Item>) -> Result<Vec<(VatRate, Amount)>> {
+    let mut out = Vec::new();
+    for r in doc.tables.values().flatten() {
+        let row = PurchaseRow::read(r)?;
+        if row.item != Some(item) || !row.qty.is_positive() {
+            continue;
+        }
+        if let Some(rate) = row.vat_rate.filter(|r| r.is_taxed()) {
+            out.push((rate, row.total - row.vat));
+        }
+    }
+    Ok(out)
+}
+
+/// A row of a purchase debited to an expense (a service).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+struct ServiceRow {
+    #[field(label = "Сума з ПДВ", default)]
+    pub total: Amount,
+    #[field(label = "ПДВ", default)]
+    pub vat: Amount,
+    #[field(label = "Ставка ПДВ")]
+    pub vat_rate: Option<VatRate>,
+    #[field(label = "Рахунок витрат")]
+    pub expense: Option<CostAddress>,
+}
+
+/// Returns the services of the purchase `doc` bought with VAT: where the row debits them, its rate
+/// and its amount without VAT. Empty for a document that is not a purchase with VAT.
+pub(super) fn services_by_rate(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+) -> Result<Vec<(CostAddress, VatRate, Amount)>> {
+    if !ctx
+        .app()
+        .document_has(&doc.doc_type, Cap::Supply(Side::Supplier))
+        || doc_vat(ctx, doc)? != DocVat::ByRows
+    {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for r in doc.tables.values().flatten() {
+        let row = ServiceRow::read(r)?;
+        if let (Some(to), Some(rate)) = (row.expense, row.vat_rate.filter(|r| r.is_taxed())) {
+            out.push((to, rate, row.total - row.vat));
+        }
     }
     Ok(out)
 }

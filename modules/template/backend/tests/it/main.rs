@@ -1,7 +1,7 @@
 //! The template's integration tests, in one binary. The module runs alone on the core
-//! (`engine::testing::TestApp` with the crates `print` and `mod-template`, no other module), with
-//! numbers computed by hand. The module's accounting scenarios run on the full application plus the
-//! module.
+//! (`module_sdk_ledger::testing::TestApp` with the crates `print` and `mod-template`, no other
+//! module), with numbers computed by hand. The module's accounting scenarios run on the full
+//! application plus the module.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,6 +24,7 @@ mod norms;
 mod points;
 mod posting;
 mod print_form;
+mod receipt;
 mod report_and_method;
 mod rules;
 mod settings;

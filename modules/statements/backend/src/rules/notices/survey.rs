@@ -2,7 +2,7 @@
 //! controls and remarks on its figures (`queries::survey`). The report «1-підприємництво (річна,
 //! Держстат)» shows the same remarks above its table, with the same code.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 /// Explanations of the form by Держстат (Роз'яснення щодо заповнення форми).
 const EXPLANATIONS: NoticeNorm = NoticeNorm::law(
@@ -10,7 +10,7 @@ const EXPLANATIONS: NoticeNorm = NoticeNorm::law(
     "розд. IV–VII, XIII",
 );
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices of the № 1-підприємництво survey package.
     pub enum SurveyNotice {
         /// A control of the form or of the Держстат explanations fails (графа 7 < графи 6, графа 1

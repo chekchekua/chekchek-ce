@@ -13,6 +13,8 @@
 //!   changes line 18 or 20.2 of one of them, a calculation is needed for each such period
 //!   (`chain`), otherwise the difference goes to line 16.2 of the return for the calculation's
 //!   month (`routed`);
+//! * column 5 of a return whose operations the return of the first period took in (the month of the
+//!   registration filed apart, пп. «а» п. 202.1 ПКУ) is empty: the calculation corrects it to zero;
 //! * the 3 % fine on the underpayment (ПКУ п. 50.1 пп. «а»; line 18.1, розд. VI п. 7) is posted Dt
 //!   948 Ct 641 «ПДВ». It is not charged under the relief of пп. 69.38 підрозд. 10 розд. XX ПКУ as
 //!   of the calculation day (dated norm `tax_self_correction_relief`); an error from the martial
@@ -42,21 +44,27 @@ pub use plan::{Plan, PlanFiled, PlanLine, plan};
 use plan::shortfall_text;
 
 use chrono::Duration;
-use engine::ModuleBuilder;
-use engine::acc;
-use engine::calendar::{NormCalendar, PaymentCount};
-use engine::document::Phase;
-use engine::norms::NormKind;
-use engine::norms::keys::{Norm, NormSwitch, NotInForce, def};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, DocDraft, DocInvariants, FieldSet, Kind, TableId, TypedRow};
-use kernel::{Days, Exact, Month, Share, Year};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::calendar::{FilingPeriod, NormCalendar, PaymentCount};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::{Days, Exact, Month, Share, Year};
+use module_sdk_ledger::norms::NormKind;
+use module_sdk_ledger::norms::keys::{Norm, NormSwitch, NotInForce, def};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::{
+    ReturnOfMonth, VatPeriodKind, VatReturnPeriod, vat_return_of_month,
+};
+use module_sdk_ledger::typed::{
+    AnyDocRef, DocDraft, DocInvariants, FieldSet, Kind, TableId, TypedRow,
+};
 
 use crate::model::rates::ua_date;
-use crate::rules::VatNotice;
+use crate::rules::{VatNotice, VatReturnNotice};
 use crate::vat_return::domain::layers::Layer;
 use crate::vat_return::domain::lines::{L18, L20_2};
+use crate::vat_return::queries::declaration::ClarifiedPeriod;
 use crate::vat_return::queries::filed::Filed;
 
 /// Registers the document and its print form.
@@ -110,7 +118,7 @@ pub const NBU_RATE: Norm<Exact, NotInForce> = Norm::number(
         FRACTION,
         None,
     )
-    .with_unit(engine::norms::NormUnit::Rate),
+    .with_unit(module_sdk_ledger::norms::NormUnit::Rate),
 )
 .or_not_in_force();
 
@@ -137,53 +145,58 @@ pub const DECREASE_BAN_BEFORE: Norm<Period, NotInForce> = Norm::month(def(
 /// (`norms.versions.set`): a value that is not a number of the kind is rejected, so the calculation
 /// reads it without a fallback for a malformed value. The limitation period of п. 102.1 ПКУ, the
 /// fine of п. 50.1 ПКУ and its relief under martial law are norms of the core
-/// (`engine::norms::keys::TAX_*`), shared by every tax.
-pub const CORRECTION_NORM_DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
-    engine::norms::NormGroup::Vat,
-    [
-        INTEREST_DAYS.def(),
-        INTEREST_SHARE.def(),
-        NBU_RATE.def(),
-        DECREASE_BAN.def(),
-        DECREASE_BAN_BEFORE.def(),
-    ],
-);
+/// (`module_sdk_ledger::norms::keys::TAX_*`), shared by every tax.
+pub const CORRECTION_NORM_DEFS: &[module_sdk_ledger::norms::NormDef] =
+    &module_sdk_ledger::norms::in_group(
+        module_sdk_ledger::norms::NormGroup::Vat,
+        [
+            INTEREST_DAYS.def(),
+            INTEREST_SHARE.def(),
+            NBU_RATE.def(),
+            DECREASE_BAN.def(),
+            DECREASE_BAN_BEFORE.def(),
+        ],
+    );
 
 /// The filing deadline of the return whose reporting period ends in the month `period` (a month, or
 /// the quarter of a ФОП, пп. 49.18.2 ПКУ: 40 calendar days), moved from a day off (п. 49.20 ПКУ).
 pub fn return_filing_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     cal: &NormCalendar,
     period: Period,
 ) -> Result<Date> {
-    crate::vat_return::queries::declaration::span_of(ctx, org, period)?.filing_deadline(cal)
+    ClarifiedPeriod::load(ctx, org, period)?
+        .span
+        .filing_deadline(cal)
 }
 
 /// The payment deadline of the return whose reporting period ends in the month `period` (п. 57.1,
 /// 203.2 ПКУ; for a ФОП quarter, counted from its filing deadline).
 pub fn return_payment_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     cal: &NormCalendar,
     period: Period,
     count: PaymentCount,
 ) -> Result<Date> {
-    let span = crate::vat_return::queries::declaration::span_of(ctx, org, period)?;
-    Ok(span.deadlines(cal, count)?.pay)
+    let clarified = ClarifiedPeriod::load(ctx, org, period)?;
+    Ok(clarified.span.deadlines(cal, count)?.pay)
 }
 
 /// The storno rows of Д2 kept in the document.
 pub fn d2_rows_of(doc: &Document) -> Result<Vec<Layer>> {
     let mut out = Vec::new();
-    for r in doc.table_draft(D2_TABLE).strict()? {
-        let p = |m: Option<Month>, y: Option<Year>| -> Option<Period> {
-            // saturate: a row without a valid month and year has no period of origin
-            Period::new(y?.get(), m?.get()).ok()
+    for r in doc.table(D2_TABLE)? {
+        let period = |month: Option<Month>, year: Option<Year>| -> Result<Option<Period>> {
+            Ok(match (year, month) {
+                (Some(year), Some(month)) => Some(Period::new(year.get(), month.get())?),
+                (Some(_), None) | (None, Some(_) | None) => None,
+            })
         };
         let (Some(origin), Some(drawn)) = (
-            p(r.origin_month, r.origin_year),
-            p(r.drawn_month, r.drawn_year),
+            period(r.origin_month, r.origin_year)?,
+            period(r.drawn_month, r.drawn_year)?,
         ) else {
             continue;
         };
@@ -192,14 +205,10 @@ pub fn d2_rows_of(doc: &Document) -> Result<Vec<Layer>> {
             // saturate: a row without ІПН has none
             ipn: r.ipn.unwrap_or_default(),
             drawn,
-            // saturate: a blank amount in a row is zero, as the form shows it
-            amount: r.amount.unwrap_or(Amount::ZERO),
-            // saturate: a blank amount in a row is zero, as the form shows it
-            debt_offset: r.debt_offset.unwrap_or(Amount::ZERO),
-            // saturate: a blank amount in a row is zero, as the form shows it
-            refund: r.refund.unwrap_or(Amount::ZERO),
-            // saturate: a blank amount in a row is zero, as the form shows it
-            carry: r.carry.unwrap_or(Amount::ZERO),
+            amount: r.amount,
+            debt_offset: r.debt_offset,
+            refund: r.refund,
+            carry: r.carry,
         });
     }
     Ok(out)
@@ -207,19 +216,20 @@ pub fn d2_rows_of(doc: &Document) -> Result<Vec<Layer>> {
 
 /// Whether the calculation is in the journal of submissions.
 pub fn exported(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Id,
-) -> Result<Option<regforms::journal::Submission>> {
-    if !regforms::in_app(ctx.app()) {
+) -> Result<Option<module_sdk_ledger::xml::journal::Submission>> {
+    if !module_sdk_ledger::xml::in_app(ctx.app()) {
         return Ok(None);
     }
-    regforms::filing::document_submission(ctx, None, None, doc)
+    module_sdk_ledger::xml::filing::document_submission(ctx, None, None, doc)
 }
 
 /// Fills the calculation's lines from its [`plan`] over the books (the filed revision, the
 /// payments, the earlier calculations). This is the «Заповнити» command (`vat.correction.fill`),
 /// which the form runs on a new draft and on an accepted change of the plan's inputs
-/// ([`plan_inputs`]). An exported calculation keeps its lines ([`keep_exported`]).
+/// ([`plan_inputs`]). An exported calculation keeps its lines ([`keep_exported`]), and so does a
+/// posted one of a month that has no return of its own ([`posted_inside_first_period`]).
 pub fn fill_plan(ctx: &dyn PostingReads, doc: &mut Document) -> Result<()> {
     if keep_exported(ctx, doc)? {
         return Ok(());
@@ -227,7 +237,7 @@ pub fn fill_plan(ctx: &dyn PostingReads, doc: &mut Document) -> Result<()> {
     let Some(period) = period_of(doc)? else {
         return Ok(());
     };
-    if period >= Period::of(doc.date) {
+    if period >= Period::of(doc.date) || posted_inside_first_period(ctx, doc)?.is_some() {
         return Ok(());
     }
     let p = plan(ctx, &doc.org, period, doc.date, Some(doc))?;
@@ -253,12 +263,12 @@ fn plan_inputs() -> [&'static str; 4] {
 /// to any other field is rejected). Returns `true` when `doc` is exported and its lines were
 /// restored. It reads by the document's key, on every recalculation and save
 /// ([`DocumentType::fill`]).
-fn keep_exported(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<bool> {
+fn keep_exported(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<bool> {
     if let Some(old) = ctx.document_opt(&doc.id)?
         && let Some(s) = exported(ctx, &doc.id)?
     {
         let f = VatCorrectionHeader::F;
-        let editable: [engine::typed::FieldName; 3] = [
+        let editable: [module_sdk_ledger::typed::FieldName; 3] = [
             f.period.into(),
             f.sea_amount.into(),
             f.liability_reduction.into(),
@@ -367,7 +377,7 @@ fn period_of(doc: &Document) -> Result<Option<Period>> {
     doc.header.read(VatCorrectionHeader::F.period)
 }
 
-fn exported_text(doc: &Document, s: &regforms::journal::Submission) -> String {
+fn exported_text(doc: &Document, s: &module_sdk_ledger::xml::journal::Submission) -> String {
     format!(
         "Уточнюючий розрахунок {} уже вивантажено у файл {}: для нового виправлення складіть новий уточнюючий розрахунок",
         doc.number, s.file_name
@@ -399,7 +409,11 @@ impl DocumentType for VatCorrection {
     /// An exported calculation keeps its lines ([`keep_exported`], a read by a key). The lines from
     /// the books ([`fill_plan`]) are «Заповнити», which the form runs once the period is chosen and
     /// when the plan's inputs change.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         keep_exported(ctx, doc).map(drop)
     }
 
@@ -410,7 +424,7 @@ impl DocumentType for VatCorrection {
     /// [`Phase::Edit`]: warns of a payment short of the calculation's liabilities as its field states it (the draft as its last recalculation wrote it; a posted calculation whose payments are not read again: one exported, or of no earlier period). [`Phase::Withdraw`]: an exported calculation cannot be unposted. The posting rules are the structure's invariants (`DocInvariants`). The shortfall over the payments entered since is checked on posting ([`Self::check_books`]).
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -432,9 +446,7 @@ impl DocumentType for VatCorrection {
         }
         let short = doc
             .header
-            .read(CorrectionFigures::F.payment_shortfall)?
-            // saturate: a correction without a shortfall of the payment has none to warn about
-            .unwrap_or(Amount::ZERO);
+            .read_or_default(CorrectionFigures::F.payment_shortfall)?;
         if short.is_positive() {
             out.notice(Notice::on(
                 VatNotice::CorrectionPaymentShortfall,
@@ -456,6 +468,11 @@ impl DocumentType for VatCorrection {
     ) -> Result<()> {
         if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
+        }
+        if exported(ctx, &doc.id)?.is_none()
+            && let Some(first) = posted_inside_first_period(ctx, doc)?
+        {
+            out.notice(first.notice());
         }
         if replans(ctx, doc)?.is_none() {
             return Ok(());
@@ -502,32 +519,81 @@ pub(crate) fn payment_shortfall(ctx: &dyn PostingReads, doc: &Document) -> Resul
         Some(p) => plan(ctx, &doc.org, p, doc.date, Some(doc))?.payment_shortfall,
         None => doc
             .header
-            .read(CorrectionFigures::F.payment_shortfall)?
-            // saturate: a correction without a shortfall of the payment has none to warn about
-            .unwrap_or(Amount::ZERO),
+            .read_or_default(CorrectionFigures::F.payment_shortfall)?,
     })
 }
 
+/// The month of the registration that a posted calculation corrects, though the return of the first
+/// period takes the month in and its own return is not marked as filed (пп. «а» п. 202.1 ПКУ).
+struct InsideFirstPeriod {
+    month: Period,
+    first: VatReturnPeriod,
+}
+
+impl InsideFirstPeriod {
+    fn notice(&self) -> Notice {
+        let month = self.month.label_ua();
+        Notice::on(
+            VatReturnNotice::FirstPeriodFileNotMarked,
+            FieldError::new(
+                VatCorrectionHeader::F.period.name(),
+                format!(
+                    "Розрахунок уточнює декларацію за {month}, а перший звітний період — {} – {}, і декларація за нього одна (пп. «а» п. 202.1 ПКУ). Якщо декларацію за {month} подано, позначте її прийнятою у «Регламентованій звітності», а розрахунок складіть заново. Якщо не подано, розрахунок не потрібен: скасуйте проведення",
+                    ua_date(self.first.from()),
+                    ua_date(self.first.to()),
+                ),
+            ),
+        )
+    }
+}
+
+/// [`InsideFirstPeriod`] of `doc`. An earlier version drew up a return for every month and posted
+/// such a calculation, so it stays posted with a warning; a new one is refused
+/// ([`ClarifiedPeriod::load`]).
+fn posted_inside_first_period(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<InsideFirstPeriod>> {
+    let Some(month) = period_of(doc)? else {
+        return Ok(None);
+    };
+    let ReturnOfMonth::InsideOf(first) = vat_return_of_month(ctx, &doc.org, month)? else {
+        return Ok(None);
+    };
+    let posted = ctx
+        .document_opt(&doc.id)?
+        .is_some_and(|stored| stored.is_posted());
+    Ok((posted && first.kind() == VatPeriodKind::Month)
+        .then_some(InsideFirstPeriod { month, first }))
+}
+
 /// The period of a calculation whose shortfall is planned again over the payments: an earlier
-/// period, and the calculation is not exported (an exported one keeps its figures).
-fn replans(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Period>> {
+/// period with a return of its own ([`posted_inside_first_period`] has none), and the calculation is
+/// not exported (an exported one keeps its figures).
+fn replans(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<Period>> {
     Ok(match period_of(doc)? {
-        Some(p) if p < Period::of(doc.date) && exported(ctx, &doc.id)?.is_none() => Some(p),
+        Some(p)
+            if p < Period::of(doc.date)
+                && exported(ctx, &doc.id)?.is_none()
+                && posted_inside_first_period(ctx, doc)?.is_none() =>
+        {
+            Some(p)
+        }
         _ => None,
     })
 }
 
-/// The calculation's invariants on its structure (`engine::typed::DocInvariants`): the clarified
-/// period (earlier, filed, past the return's deadline, within the п. 102.1 ПКУ limitation), a
-/// change in the figures, and the periods before February 2022 (п. 69.1 підрозд. 10 розд. XX ПКУ).
-/// An exported calculation keeps its figures. The document is read as a draft, so a malformed
-/// period counts as blank.
+/// The calculation's invariants on its structure (`module_sdk_ledger::typed::DocInvariants`): the
+/// clarified period (earlier, filed, past the return's deadline, within the п. 102.1 ПКУ
+/// limitation), a change in the figures, and the periods before February 2022 (п. 69.1 підрозд. 10
+/// розд. XX ПКУ). An exported calculation keeps its figures. The document is read as a draft, so a
+/// malformed period counts as blank.
 impl DocInvariants for VatCorrection {
     type Reading = DocDraft<VatCorrection>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         _errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let date = doc.doc.date;
@@ -554,9 +620,19 @@ impl DocInvariants for VatCorrection {
                 period.label_ua()
             )));
         };
-        let deadline =
-            return_filing_deadline(ctx, &doc.doc.org, &NormCalendar::load(ctx)?, period)?;
-        if date <= deadline {
+        let cal = NormCalendar::load(ctx)?;
+        let (deadline, taken_in) = match posted_inside_first_period(ctx, &doc.doc)? {
+            Some(_) => (
+                cal.next_working_day(cal.filing_deadline(FilingPeriod::Month, period.last_day())?),
+                false,
+            ),
+            None => (
+                return_filing_deadline(ctx, &doc.doc.org, &cal, period)?,
+                // A month taken in by the return of the first period has no return to file anew.
+                ClarifiedPeriod::load(ctx, &doc.doc.org, period)?.taken_in,
+            ),
+        };
+        if date <= deadline && !taken_in {
             return Err(Error::business(format!(
                 "До граничного строку подання ({}) помилку виправляють звітною новою декларацією, без штрафу (п. 50.1 ПКУ)",
                 ua_date(deadline)
@@ -569,7 +645,7 @@ impl DocInvariants for VatCorrection {
             // saturate: a period not filed yet: the deadline of its return
             .unwrap_or(deadline);
         // п. 102.1 ПКУ: the core's limitation period as of the calculation day
-        let days = engine::norms::keys::TAX_LIMITATION_DAYS.on(ctx, date)?;
+        let days = module_sdk_ledger::norms::keys::TAX_LIMITATION_DAYS.on(ctx, date)?;
         let last_day = deadline.max(first_filed) + Duration::days(days.get());
         if date > last_day {
             return Err(Error::business(format!(
@@ -580,10 +656,10 @@ impl DocInvariants for VatCorrection {
         }
         let lines = &doc.tables.lines;
         let changed = lines.iter().any(|r| {
-            // saturate: a line without a difference changes nothing
-            !r.base_diff.unwrap_or(Amount::ZERO).is_zero()
-                // saturate: a line without a difference changes nothing
-                || !r.vat_diff.unwrap_or(Amount::ZERO).is_zero()
+            [r.base_diff, r.vat_diff]
+                .into_iter()
+                .flatten()
+                .any(|diff| !diff.is_zero())
         });
         if !changed {
             let what = rev.describe(ctx)?;
@@ -598,7 +674,7 @@ impl DocInvariants for VatCorrection {
         // calculation, and the core switch `martial_law`; before 24.02.2022 there is no martial
         // law, so the ban is not in force.
         let before = if DECREASE_BAN.in_force(ctx, date)?
-            && engine::norms::keys::MARTIAL_LAW.on(ctx, date)? == Some(true)
+            && module_sdk_ledger::norms::keys::MARTIAL_LAW.on(ctx, date)? == Some(true)
         {
             DECREASE_BAN_BEFORE.on(ctx, date)?
         } else {

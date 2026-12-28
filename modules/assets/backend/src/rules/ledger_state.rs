@@ -15,16 +15,18 @@
 //! ([`findings`]).
 
 use crate::rules::notices::AssetsNotice;
-use engine::acc;
-use engine::assets::FixedAsset;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::Ref;
-use engine::{Area, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome};
-use engine::{Basis, RuleMeta};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
+use module_sdk_ledger::{
+    Area, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome,
+};
+use module_sdk_ledger::{Basis, RuleMeta};
 use serde::Serialize;
 
-use super::{SINCE, i291, moment, np7};
+use super::{SINCE, i291, json_of, moment, np7};
 use crate::domain::text::fmt_uah;
 use crate::model::CATALOG;
 use crate::queries::state;
@@ -67,15 +69,12 @@ struct InUseKey {
     in_use: bool,
 }
 
-/// The JSON of a key or of the details of a finding.
-fn json_of(v: impl Serialize) -> Value {
-    // saturate: a structure of ids, dates and texts always serializes
-    serde_json::to_value(v).unwrap_or_default()
-}
-
 /// The asset of the first subconto of a balance row.
 fn row_asset(sub: &[Option<String>; 3]) -> Result<Option<Ref<FixedAsset>>> {
-    Ok(engine::stored_id(sub[0].as_deref(), "аналітика «Основний засіб» рахунку")?.map(Ref::new))
+    Ok(
+        module_sdk_ledger::stored_id(sub[0].as_deref(), "аналітика «Основний засіб» рахунку")?
+            .map(Ref::new),
+    )
 }
 
 /// Code of the rule «10–12 ⇔ in use».
@@ -126,12 +125,12 @@ pub fn findings(
             out.push((
                 CAPITAL_INVESTMENT_CLEARED,
                 f.link(catalog_link(asset))
-                    .key(json_of(BalanceKey { asset, account }))
+                    .key(json_of(BalanceKey { asset, account })?)
                     .details(json_of(BalanceDetails {
                         asset,
                         account,
                         balance: row.net(),
-                    })),
+                    })?),
             ));
         }
     }
@@ -162,12 +161,12 @@ pub fn findings(
                 .key(json_of(BalanceKey {
                     asset,
                     account: &row.account,
-                }))
+                })?)
                 .details(json_of(BalanceDetails {
                     asset,
                     account: &row.account,
                     balance: row.net(),
-                })),
+                })?),
             ));
         }
     }
@@ -187,11 +186,11 @@ pub fn findings(
             .key(json_of(InUseKey {
                 asset: *asset,
                 in_use: true,
-            }))
+            })?)
             .details(json_of(InUseKey {
                 asset: *asset,
                 in_use: true,
-            })),
+            })?),
         ));
     }
     Ok(out)
@@ -275,7 +274,7 @@ impl Invariant for LedgerState {
             .outcome(Outcome::Warn)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
     }
 
     fn check_state(

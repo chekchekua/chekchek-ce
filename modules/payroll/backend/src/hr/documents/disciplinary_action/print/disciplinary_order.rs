@@ -6,12 +6,12 @@
 
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::{data, format};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::documents::disciplinary_action::{
     DISCIPLINARY_ACTION, DisciplinaryActionHeader, DisciplinaryBasis, DisciplinaryKind,
 };
@@ -65,6 +65,7 @@ impl PrintForm for DisciplinaryOrder {
         let doc = expect_document(input, title)?;
         let org = ctx.organization(&doc.org, doc.date)?;
         let (_, p, division) = employee_of(ctx, doc, doc.date)?;
+
         // A draft prints too: the fields are read one by one.
         let f = DisciplinaryActionHeader::F;
         let kind = doc.header.read(f.kind)?;
@@ -75,16 +76,12 @@ impl PrintForm for DisciplinaryOrder {
                 doc.header
                     .read(f.dismissal_basis)?
                     .map(DisciplinaryBasis::label)
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the
-                    // document was checked when posted)
-                    .unwrap_or_default()
+                    .or_blank()
             )
         } else {
             "Оголосити догану".to_string()
         };
-        // saturate: print: a missing or unreadable value prints as a blank cell (the
-        // document was checked when posted)
-        let d = |v: Option<NaiveDate>| v.map(fmt_date).unwrap_or_default();
+        let d = |v: Option<NaiveDate>| v.map(fmt_date).or_blank();
         let explanation = match (
             doc.header.read(f.explanation_date)?,
             doc.header.read(f.refusal_act_date)?,
@@ -105,21 +102,16 @@ impl PrintForm for DisciplinaryOrder {
             subject: (if dismissal { "про застосування дисциплінарного стягнення у вигляді звільнення" } else { "про оголошення догани" }).to_string(),
             employee: p,
             division,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the
-            // document was checked when posted)
-            violation: doc.header.read(f.violation)?.unwrap_or_default(),
+            violation: doc.header.read_or_default(f.violation)?,
             violation_date: d(doc.header.read(f.violation_date)?),
             discovery_date: d(doc.header.read(f.discovery_date)?),
             verb,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the
-            // document was checked when posted)
-            kind: kind.map(DisciplinaryKind::label).unwrap_or_default(),
+            // saturate: an order without the kind of the action prints it blank
+            kind: kind.map_or("", DisciplinaryKind::label),
             explanation,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the
-            // document was checked when posted)
-            union: doc.header.read(f.union_consent)?.unwrap_or_default(),
+            union: doc.header.read_or_default(f.union_consent)?,
             law: "ст. 147–149 КЗпП: стягнення застосовано не пізніше одного місяця з дня виявлення проступку (не рахуючи часу хвороби й відпустки) і не пізніше шести місяців з дня його вчинення; за проступок — одне стягнення.".to_string(),
-            basis: (doc.comment.trim()).to_string(),
+            basis: doc.header.read_or_default(f.basis)?,
             head: head_signature(&org),
             signatures: [
                 executor(ctx, "Виконавець"),

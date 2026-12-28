@@ -86,6 +86,14 @@ class CatalogItemHarness extends Harness {
   NoticeBannerHarness get readOnlyNote =>
       byKey(NoticeBannerHarness.kind, const Key('catalog-read-only-note'));
 
+  /// «Помічник заповнив 2 поля» over the fields: what a module put into the
+  /// card and «Повернути, як було».
+  AssistedNoteHarness get assistedNote => first(AssistedNoteHarness.kind);
+
+  /// The fields among [names] with the steady «changed here» mark.
+  List<String> markedFields(List<String> names) =>
+      first(FormBuilderHarness.kind).markedFields(names);
+
   /// The table parts under the fields.
   CatalogTablesHarness get tables => first(CatalogTablesHarness.kind);
 
@@ -137,6 +145,9 @@ class CatalogTablesHarness extends Harness {
       byKey(WidgetHarness.kind, Key('catalog-table-tab-$name'));
 
   Future<void> show(String name) => tab(name).tap();
+
+  /// Whether only the tabs are shown (`CatalogTablesPanel.folded`).
+  bool get isFolded => widgetAs<CatalogTablesPanel>().folded;
 
   /// The grid of the table shown.
   TableSectionGridHarness get grid => first(TableSectionGridHarness.kind);

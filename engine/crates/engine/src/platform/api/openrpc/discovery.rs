@@ -624,51 +624,109 @@ pub enum ModuleKind {
 /// page agree.
 ///
 /// A module whose methods span several namespaces lists them (`namespaces`). Its `FULL` answer
-/// carries the Method Objects when they fit [`MODULE_FULL_BUDGET`]. Otherwise (the engine, ≈ 100
+/// carries the Method Objects when they fit [`MODULE_FULL_BUDGET`]; a page of one namespace that does
+/// not fit names the sections of the accounting policy in `deferredSchemas`. Otherwise (the engine, ≈ 100
 /// methods) it says `fullByNamespace: true`, and the Method Objects come namespace by namespace:
 /// `api.module {code: "<namespace>", detail: "FULL"}`.
 pub fn module(doc: &ApiDocument, code: &str, full: bool) -> Result<Value> {
-    let modules = root(doc, Ext::Modules.key());
-    let (only_namespace, code) = match code.strip_prefix("ns.") {
-        Some(c) => (true, c),
-        None => (false, code),
-    };
-    let module = modules
-        .iter()
-        .find(|m| m["code"] == code)
-        .filter(|_| !only_namespace);
-    let namespace = root(doc, Ext::Namespaces.key())
-        .iter()
-        .find(|n| n["code"] == code);
-    // An area of a module (`Manifest::area`): its methods and the objects placed in its section.
-    let area_of = namespace.and_then(|n| n["areaOf"].as_str());
-    let (kind, label, summary) = match (module, namespace) {
-        (Some(m), _) => (ModuleKind::Module, text(&m["label"]), text(&m["summary"])),
-        (None, Some(n)) if area_of.is_some() => {
-            // saturate: guarded just above: area_of is Some on this arm
-            let owner = area_of.unwrap_or_default();
-            let owner_label = modules
+    let page = ModulePage::find(doc, code)?;
+    let code = page.code;
+    // The plumbing of the interface (`x-audience: CLIENT`) is named, not described.
+    let (own, client): (Vec<&Value>, Vec<&Value>) = page
+        .methods()
+        .partition(|m| m[Ext::Audience.key()] != "CLIENT");
+    let listed: Vec<&Value> = own.iter().copied().filter(|m| !page.is_apart(m)).collect();
+
+    let mut out = json!({
+        "apiHash": doc.hash,
+        "code": code,
+        "kind": page.kind.code(),
+        "label": page.label,
+        "summary": page.summary,
+        "methods": listed.iter().map(|m| brief(m)).collect::<Vec<_>>(),
+        "model": {
+            "documentTypes": page.model("documentTypes"),
+            "catalogTypes": page.model("catalogTypes"),
+            "reports": page.model("reports"),
+            "registers": page.model("registers"),
+            "regforms": page.model("regforms"),
+            "processors": page.model("processors"),
+            "sections": sections_of(doc, page.kind, code),
+            "settings": page.model("settings"),
+        },
+        "guides": guides_of(doc, code, &own),
+        "next": "api.method {name} — повна схема з прикладами; api.schema {ref}: \"doc:<type>\" — тіло документа, \"report:<code>\" — параметри звіту, \"register:<code>\" — поля руху регістра",
+    });
+    if let Some(also) = page.also_namespace() {
+        out["alsoNamespace"] = also;
+    }
+    let namespaces = page.namespaces(&own);
+    if !namespaces.is_empty() {
+        out["namespaces"] = Value::Array(namespaces);
+    }
+    if !client.is_empty() {
+        out["clientMethods"] = json!(client.iter().map(|m| &m["name"]).collect::<Vec<_>>());
+    }
+    Ok(if full {
+        with_method_objects(doc, out, &listed)
+    } else {
+        out
+    })
+}
+
+/// What `api.module` describes: a module, an area of a module or a namespace of methods.
+struct ModulePage<'d> {
+    doc: &'d ApiDocument,
+    code: &'d str,
+    kind: ModuleKind,
+    label: String,
+    summary: String,
+    /// The namespace with the code of the page.
+    namespace: Option<&'d Value>,
+    /// The module of an area (`Manifest::area`): the page lists its methods and the objects placed
+    /// in its section.
+    area_of: Option<&'d str>,
+    /// The namespaces of a module with a level of their own (`ownLevel` of `x-namespaces`, the
+    /// registry `generate::namespace_own_level`): the module names each with the level to read
+    /// (`level: "ns.<code>"`) and lists its methods and settings there, not here — the namespace of
+    /// a product area grows within its own budget, not within the module's.
+    apart: BTreeSet<&'d str>,
+}
+
+impl<'d> ModulePage<'d> {
+    fn find(doc: &'d ApiDocument, asked: &'d str) -> Result<Self> {
+        let modules = root(doc, Ext::Modules.key());
+        let (only_namespace, code) = match asked.strip_prefix("ns.") {
+            Some(c) => (true, c),
+            None => (false, asked),
+        };
+        let module = modules
+            .iter()
+            .find(|m| m["code"] == code)
+            .filter(|_| !only_namespace);
+        let namespace = root(doc, Ext::Namespaces.key())
+            .iter()
+            .find(|n| n["code"] == code);
+        let page = |kind, label: String, summary: String| ModulePage {
+            doc,
+            code,
+            kind,
+            label,
+            summary,
+            namespace,
+            area_of: namespace.and_then(|n| n["areaOf"].as_str()),
+            apart: BTreeSet::new(),
+        };
+        if let Some(m) = module {
+            let mut page = page(ModuleKind::Module, text(&m["label"]), text(&m["summary"]));
+            page.apart = root(doc, Ext::Namespaces.key())
                 .iter()
-                .find(|m| m["code"] == owner)
-                .map(|m| text(&m["label"]))
-                .unwrap_or_else(|| owner.to_string());
-            // saturate: a namespace without a label is shown by its code
-            let label = n["label"].as_str().unwrap_or(code).to_string();
-            let summary = format!(
-                "Область «{label}» модуля «{owner_label}» ({owner}): методи {code}.* і документи, довідники, звіти розділу «{label}»"
-            );
-            (ModuleKind::Area, label, summary)
+                .filter(|n| n["ownLevel"] == true)
+                .filter_map(|n| n["code"].as_str())
+                .collect();
+            return Ok(page);
         }
-        (None, Some(n)) => (
-            ModuleKind::Namespace,
-            // saturate: a namespace without a label is shown by its code
-            n["label"].as_str().unwrap_or(code).to_string(),
-            format!(
-                "Методи з назвами {code}.* (модуль {})",
-                main_owner(doc, code)
-            ),
-        ),
-        (None, None) => {
+        let Some(n) = namespace else {
             let names = modules
                 .iter()
                 .chain(root(doc, Ext::Namespaces.key()))
@@ -679,132 +737,155 @@ pub fn module(doc: &ApiDocument, code: &str, full: bool) -> Result<Value> {
                 code,
                 suggestions(code, names),
             ));
-        }
-    };
-    let all: Vec<&Value> = methods(doc)
-        .iter()
-        .filter(|m| match module {
-            Some(_) => m[Ext::Module.key()] == code,
-            None => m[Ext::Namespace.key()] == code,
-        })
-        .collect();
-    // The namespace of another owner with the module's code (`closing.*` of the engine).
-    let also = namespace
-        .filter(|_| module.is_some())
-        .filter(|n| !n["modules"].as_array().is_some_and(|o| o.len() == 1 && o[0] == code))
-        .map(|n| {
-            json!({"code": code, "label": n["label"], "module": main_owner(doc, code), "methods": n["methods"]})
-        });
-    // The plumbing of the interface (`x-audience: CLIENT`) is named, not described.
-    let (own, client): (Vec<&Value>, Vec<&Value>) = all
-        .into_iter()
-        .partition(|m| m[Ext::Audience.key()] != "CLIENT");
-    // A namespace with a level of its own (`ownLevel` of `x-namespaces`, the registry
-    // `generate::namespace_own_level`): the module names it with the level to read
-    // (`level: "ns.<code>"`) and lists its methods and settings there, not here — the namespace of
-    // a product area grows within its own budget, not within the module's.
-    let apart: BTreeSet<&str> = match module {
-        Some(_) => root(doc, Ext::Namespaces.key())
+        };
+
+        // saturate: a namespace without a label is shown by its code
+        let label = n["label"].as_str().unwrap_or(code).to_string();
+        let Some(owner) = n["areaOf"].as_str() else {
+            let summary = format!(
+                "Методи з назвами {code}.* (модуль {})",
+                main_owner(doc, code)
+            );
+            return Ok(page(ModuleKind::Namespace, label, summary));
+        };
+        let owner_label = modules
             .iter()
-            .filter(|n| n["ownLevel"] == true)
-            .filter_map(|n| n["code"].as_str())
-            .collect(),
-        None => BTreeSet::new(),
-    };
-    let is_apart = |m: &Value| {
+            .find(|m| m["code"] == owner)
+            .map(|m| text(&m["label"]))
+            .unwrap_or_else(|| owner.to_string());
+        let summary = format!(
+            "Область «{label}» модуля «{owner_label}» ({owner}): методи {code}.* і документи, довідники, звіти розділу «{label}»"
+        );
+        Ok(page(ModuleKind::Area, label, summary))
+    }
+
+    fn methods(&self) -> impl Iterator<Item = &'d Value> {
+        let key = match self.kind {
+            ModuleKind::Module => Ext::Module.key(),
+            ModuleKind::Area | ModuleKind::Namespace => Ext::Namespace.key(),
+        };
+        let code = self.code;
+        methods(self.doc).iter().filter(move |m| m[key] == code)
+    }
+
+    /// Whether the method belongs to a namespace with a level of its own.
+    fn is_apart(&self, m: &Value) -> bool {
         m[Ext::Namespace.key()]
             .as_str()
-            .is_some_and(|ns| apart.contains(ns))
-    };
-    let listed: Vec<&Value> = own.iter().copied().filter(|m| !is_apart(m)).collect();
-    let mut prefixes: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for m in &own {
-        *prefixes.entry(text(&m[Ext::Namespace.key()])).or_default() += 1;
+            .is_some_and(|ns| self.apart.contains(ns))
     }
-    let namespaces: Vec<Value> = if prefixes.len() > 1 || own.iter().any(|m| is_apart(m)) {
+
+    /// The namespace of another owner with the module's code (`closing.*` of the engine).
+    fn also_namespace(&self) -> Option<Value> {
+        let code = self.code;
+        self.namespace
+            .filter(|_| self.kind == ModuleKind::Module)
+            .filter(|n| {
+                !n["modules"]
+                    .as_array()
+                    .is_some_and(|o| o.len() == 1 && o[0] == code)
+            })
+            .map(|n| {
+                json!({"code": code, "label": n["label"], "module": main_owner(self.doc, code), "methods": n["methods"]})
+            })
+    }
+
+    /// The namespaces of the methods `own`, if there are several or one has a level of its own.
+    fn namespaces(&self, own: &[&Value]) -> Vec<Value> {
+        let mut prefixes: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for m in own {
+            *prefixes.entry(text(&m[Ext::Namespace.key()])).or_default() += 1;
+        }
+        if prefixes.len() <= 1 && !own.iter().any(|m| self.is_apart(m)) {
+            return Vec::new();
+        }
         prefixes
             .iter()
             .map(|(p, n)| {
-                let mut ns = json!({"code": p, "label": namespace_label(doc, p), "methods": n});
-                if apart.contains(p.as_str()) {
+                let mut ns =
+                    json!({"code": p, "label": namespace_label(self.doc, p), "methods": n});
+                if self.apart.contains(p.as_str()) {
                     ns["level"] = json!(format!("ns.{p}"));
                 }
                 ns
             })
             .collect()
-    } else {
-        Vec::new()
-    };
-    let model = &doc.openrpc[Ext::Model.key()];
-    // A setting `<space>.<name>` of a namespace with a level of its own goes with its methods.
-    fn space_of(x: &Value) -> Option<&str> {
-        x["code"]
+    }
+
+    /// The entries of the list `key` of the model (`documentTypes`, `reports` …) that the page
+    /// shows.
+    fn model(&self, key: &str) -> Vec<Value> {
+        // saturate: the platform generates the API document, so a key it lacks has no entries
+        let entries = self.doc.openrpc[Ext::Model.key()][key].as_array();
+        entries
+            .into_iter()
+            .flatten()
+            .filter(|x| self.has_entry(key, x))
+            .map(|x| self.entry(key, x))
+            .collect()
+    }
+
+    fn has_entry(&self, key: &str, x: &Value) -> bool {
+        // A setting `<space>.<name>` of a namespace with a level of its own goes with its methods.
+        let space = x["code"]
             .as_str()
             .and_then(|c| c.split_once('.'))
-            .map(|(s, _)| s)
+            .map(|(s, _)| s);
+        match self.kind {
+            // The module of the regulated reports serves every form of the build (`regforms.*` take
+            // the code of any): it lists them all, each with the module that registered it.
+            ModuleKind::Module => {
+                (x["module"] == self.code || (key == "regforms" && self.code == FORMS_MODULE))
+                    && !(key == "settings" && space.is_some_and(|s| self.apart.contains(s)))
+            }
+            ModuleKind::Area => {
+                self.area_of.is_some_and(|owner| x["module"] == owner) && x["area"] == self.code
+            }
+            ModuleKind::Namespace => {
+                self.namespace.is_some_and(|n| n["ownLevel"] == true)
+                    && key == "settings"
+                    && space == Some(self.code)
+            }
+        }
     }
-    let own_level = namespace.is_some_and(|n| n["ownLevel"] == true);
-    let of_module = |key: &str| -> Vec<Value> {
-        model[key]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|x| match kind {
-                        // The module of the regulated reports serves every form of the build
-                        // (`regforms.*` take the code of any): it lists them all, each with the
-                        // module that registered it.
-                        ModuleKind::Module => {
-                            (x["module"] == code || (key == "regforms" && code == FORMS_MODULE))
-                                && !(key == "settings"
-                                    && space_of(x).is_some_and(|s| apart.contains(s)))
-                        }
-                        ModuleKind::Area => {
-                            // saturate: a filter of an area without its module matches no module
-                            x["module"] == area_of.unwrap_or_default() && x["area"] == code
-                        }
-                        ModuleKind::Namespace => {
-                            own_level && key == "settings" && space_of(x) == Some(code)
-                        }
-                    })
-                    .map(|x| {
-                        let mut x = x.clone();
-                        if let Some(o) = x.as_object_mut() {
-                            // The words of the search stay with the search (api.search).
-                            o.remove("keywords");
-                            // An object of the answer's own module says nothing new by its module
-                            // (a processor is always the module's own); a form of another module in
-                            // the answer of the regulated reports keeps it.
-                            if key == "processors" || o.get("module").is_some_and(|m| m == code) {
-                                o.remove("module");
-                            }
-                            // A report names its required params (all of them, `?` — optional, in
-                            // api.search and api.schema {ref: "report:…"}).
-                            if key == "reports"
-                                && let Some(p) = o
-                                    .get("code")
-                                    .and_then(Value::as_str)
-                                    .and_then(|c| report_params(doc, c))
-                            {
-                                let required: Vec<String> =
-                                    p.into_iter().filter(|p| !p.ends_with('?')).collect();
-                                o.insert("required".into(), json!(required));
-                            }
-                        }
-                        x
-                    })
-                    .collect()
-            })
-            // saturate: the platform generates the API document, so a key it lacks has no entries
-            .unwrap_or_default()
-    };
-    // The recipes of the module and those that write through its methods.
+
+    fn entry(&self, key: &str, x: &Value) -> Value {
+        let mut x = x.clone();
+        if let Some(o) = x.as_object_mut() {
+            // The words of the search stay with the search (api.search).
+            o.remove("keywords");
+            // An object of the answer's own module says nothing new by its module (a processor is
+            // always the module's own); a form of another module in the answer of the regulated
+            // reports keeps it.
+            if key == "processors" || o.get("module").is_some_and(|m| m == self.code) {
+                o.remove("module");
+            }
+            // A report names its required params (all of them, `?` — optional, in api.search and
+            // api.schema {ref: "report:…"}).
+            if key == "reports"
+                && let Some(p) = o
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .and_then(|c| report_params(self.doc, c))
+            {
+                let required: Vec<String> = p.into_iter().filter(|p| !p.ends_with('?')).collect();
+                o.insert("required".into(), json!(required));
+            }
+        }
+        x
+    }
+}
+
+/// The recipes of the module `code` and those that write through its methods `own`.
+fn guides_of(doc: &ApiDocument, code: &str, own: &[&Value]) -> Vec<Value> {
     let reading = reading_methods(doc);
     let writes: BTreeSet<&str> = own
         .iter()
         .filter(|m| m[Ext::Effect.key()] != "NONE")
         .filter_map(|m| m["name"].as_str())
         .collect();
-    let guides: Vec<Value> = root(doc, Ext::Guides.key())
+    root(doc, Ext::Guides.key())
         .iter()
         .filter(|g| {
             g["module"] == code
@@ -817,82 +898,64 @@ pub fn module(doc: &ApiDocument, code: &str, full: bool) -> Result<Value> {
         // saturate: an entry of guides the platform wrote is always of its type; one that is not is skipped
         .filter_map(|g| serde_json::from_value::<Guide>(g.clone()).ok())
         .map(|g| json!({"topic": g.topic, "label": g.label, "readOnly": reads_only_with(&reading, &g)}))
-        .collect();
-    let mut out = json!({
-        "apiHash": doc.hash,
-        "code": code,
-        "kind": kind.code(),
-        "label": label,
-        "summary": summary,
-        "methods": listed.iter().map(|m| brief(m)).collect::<Vec<_>>(),
-        "model": {
-            "documentTypes": of_module("documentTypes"),
-            "catalogTypes": of_module("catalogTypes"),
-            "reports": of_module("reports"),
-            "registers": of_module("registers"),
-            "regforms": of_module("regforms"),
-            "processors": of_module("processors"),
-            "sections": sections_of(doc, kind, code),
-            "settings": of_module("settings"),
-        },
-        "guides": guides,
-        "next": "api.method {name} — повна схема з прикладами; api.schema {ref}: \"doc:<type>\" — тіло документа, \"report:<code>\" — параметри звіту, \"register:<code>\" — поля руху регістра",
-    });
-    if let Some(also) = also {
-        out["alsoNamespace"] = also;
+        .collect()
+}
+
+/// The page `out` with the Method Objects of the methods `listed`, or with the way to ask for them
+/// if they do not fit [`MODULE_FULL_BUDGET`].
+fn with_method_objects(doc: &ApiDocument, mut out: Value, listed: &[&Value]) -> Value {
+    let objects: Vec<Value> = listed.iter().map(|m| method_of_page(m)).collect();
+    let comps = referenced(doc, &Value::Array(objects.clone()));
+    let mut with = out.clone();
+    with["openrpc"] = json!({"methods": objects, "components": comps});
+    if size_of(&with) <= MODULE_FULL_BUDGET {
+        return with;
     }
-    if !namespaces.is_empty() {
-        out["namespaces"] = Value::Array(namespaces);
+    if out.get("namespaces").is_none() {
+        // One namespace, nothing to go by: the sections of the accounting policy (`org.create`
+        // takes the whole of it) are read one by one, as in the answer of `schema:Policy`.
+        let deferred = split_parts("Policy", &mut with["openrpc"]["components"]);
+        if !deferred.is_empty() {
+            with["deferredSchemas"] = json!(deferred);
+        }
+        return with;
     }
-    if !client.is_empty() {
-        out["clientMethods"] = json!(client.iter().map(|m| &m["name"]).collect::<Vec<_>>());
-    }
-    if full {
-        // The examples of the methods are a level deeper (api.method): with them a module would not
-        // fit its budget.
-        let objects: Vec<Value> = listed
-            .iter()
-            .map(|m| {
-                let mut m = (*m).clone();
-                if let Some(o) = m.as_object_mut() {
-                    o.remove("examples");
-                    o.remove(Ext::ErrorExamples.key());
-                    o.remove(Ext::ExamplesFile.key());
-                    // The access of the method is a level deeper too: `api.method` gives
-                    // `x-access`, and what the caller may call `api.module` marks for the caller
-                    // (`available`, `need`).
-                    o.remove(Ext::Access.key());
-                    o.remove(Ext::Agent.key());
-                    o.remove(Ext::DryRun.key());
-                    // What the page says twice: `tags` point to `components.tags`, which this
-                    // answer does not carry, and name the module and the namespace `x-module` and
-                    // `x-namespace` give; `x-livr` of a param is the rule its `schema` was built
-                    // from — the client's validator reads it in `rpc.discover`, `api.method` gives
-                    // both.
-                    o.remove("tags");
-                    if let Some(Value::Array(params)) = o.get_mut("params") {
-                        for p in params.iter_mut().filter_map(Value::as_object_mut) {
-                            p.remove(Ext::Livr.key());
-                        }
-                    }
-                }
-                m
-            })
-            .collect();
-        let comps = referenced(doc, &Value::Array(objects.clone()));
-        let mut with = out.clone();
-        with["openrpc"] = json!({"methods": objects, "components": comps});
-        if size_of(&with) <= MODULE_FULL_BUDGET || out.get("namespaces").is_none() {
-            out = with;
-        } else {
-            out["fullByNamespace"] = json!(true);
-            out["next"] = json!(format!(
-                "Повний опис модуля більший за {} КБ: api.module {{code: \"ns.<простір з namespaces>\", detail: \"FULL\"}} — повні описи методів простору; api.method {{name}} — одного методу",
-                MODULE_FULL_BUDGET / 1024
-            ));
+
+    out["fullByNamespace"] = json!(true);
+    out["next"] = json!(format!(
+        "Повний опис модуля більший за {} КБ: api.module {{code: \"ns.<простір з namespaces>\", detail: \"FULL\"}} — повні описи методів простору; api.method {{name}} — одного методу",
+        MODULE_FULL_BUDGET / 1024
+    ));
+    out
+}
+
+/// A Method Object without what is a level deeper (`api.method`) or what the page says elsewhere.
+fn method_of_page(m: &Value) -> Value {
+    let mut m = m.clone();
+    if let Some(o) = m.as_object_mut() {
+        // With the examples a module would not fit its budget.
+        o.remove("examples");
+        o.remove(Ext::ErrorExamples.key());
+        o.remove(Ext::ExamplesFile.key());
+        // The access of the method is a level deeper too: `api.method` gives
+        // `x-access`, and what the caller may call `api.module` marks for the caller
+        // (`available`, `need`).
+        o.remove(Ext::Access.key());
+        o.remove(Ext::Agent.key());
+        o.remove(Ext::DryRun.key());
+        // What the page says twice: `tags` point to `components.tags`, which this
+        // answer does not carry, and name the module and the namespace `x-module` and
+        // `x-namespace` give; `x-livr` of a param is the rule its `schema` was built
+        // from — the client's validator reads it in `rpc.discover`, `api.method` gives
+        // both.
+        o.remove("tags");
+        if let Some(Value::Array(params)) = o.get_mut("params") {
+            for p in params.iter_mut().filter_map(Value::as_object_mut) {
+                p.remove(Ext::Livr.key());
+            }
         }
     }
-    Ok(out)
+    m
 }
 
 /// The module of the regulated reports (the crate `regforms`): `api.module {code: "regforms"}`
@@ -1214,56 +1277,12 @@ pub fn schema(doc: &ApiDocument, reference: &str, purpose: Option<&str>) -> Resu
         }
         "schema" => (name.to_string(), comps["schemas"].get(name)),
         "error" => {
-            let data = error_data(doc, name);
-            let Some(r) = data.and_then(|d| d["$ref"].as_str()) else {
-                let keys = doc.openrpc[Ext::Errors.key()]
-                    .as_object()
-                    .map(|m| m.keys().map(String::as_str).collect::<Vec<_>>())
-                    // saturate: the platform generates the API document, so a key it lacks has no entries
-                    .unwrap_or_default();
-                return Err(not_found(
-                    "apiSchema",
-                    "Схему",
-                    reference,
-                    suggestions(name, keys.into_iter()),
-                ));
-            };
-            // saturate: a reference without a slash names the target itself
-            let target = r.rsplit('/').next().unwrap_or_default();
-            let mut out = json!({
-                "apiHash": doc.hash,
-                "ref": reference,
-                "error": comps["errors"][name],
-                "hint": error_hint(doc, name),
-                "schema": comps["schemas"][target],
-            });
-            out["components"] = referenced(doc, &out["schema"]);
-            return Ok(out);
+            return error_schema(doc, reference, name);
         }
         _ => (reference.to_string(), None),
     };
     let Some(schema) = schema else {
-        let keys: Vec<String> = comps["schemas"]
-            .as_object()
-            .map(|m| {
-                m.keys()
-                    .filter(|k| match kind {
-                        "doc" | "catalog" | "report" | "regform" | "calcRule" | "register" => {
-                            k.starts_with(&format!("{kind}:"))
-                        }
-                        _ => !k.contains(':'),
-                    })
-                    .map(|k| {
-                        if k.contains(':') {
-                            k.clone()
-                        } else {
-                            format!("schema:{k}")
-                        }
-                    })
-                    .collect()
-            })
-            // saturate: the platform generates the API document, so a key it lacks has no entries
-            .unwrap_or_default();
+        let keys = schema_references(doc, kind);
         return Err(not_found(
             "apiSchema",
             "Схему",
@@ -1275,56 +1294,7 @@ pub fn schema(doc: &ApiDocument, reference: &str, purpose: Option<&str>) -> Resu
         Some(p) => bodies::for_purpose(schema.clone(), p),
         None => schema.clone(),
     };
-    // The methods that take the body, and the commands of a document.
-    let related: Vec<Value> = match kind {
-        "doc" => {
-            let mut v: Vec<Value> = [
-                "doc.new",
-                "doc.recalculate",
-                "doc.save",
-                "doc.post",
-                "doc.movements.get",
-            ]
-            .iter()
-            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
-            .map(brief)
-            .collect();
-            if let Some(commands) = schema[Ext::Commands.key()].as_array() {
-                for c in commands {
-                    if let Some(m) = methods(doc).iter().find(|m| m["name"] == c["method"]) {
-                        v.push(brief(m));
-                    }
-                }
-            }
-            v
-        }
-        "catalog" => ["catalog.list", "catalog.get", "catalog.new", "catalog.save"]
-            .iter()
-            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
-            .map(brief)
-            .collect(),
-        "register" => ["meta.registers", "doc.movements.get"]
-            .iter()
-            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
-            .map(brief)
-            .collect(),
-        "report" => ["report.run"]
-            .iter()
-            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
-            .map(brief)
-            .collect(),
-        // The methods a regulated report names (registered by its crate, `x-methods`) and those a
-        // module's component names (a calculation rule of another edition's explanations names
-        // where they are read).
-        "regform" | "calcRule" => schema[Ext::Methods.key()]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
-            .map(brief)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let related = methods_of_schema(doc, kind, &schema);
     let mut components = referenced(doc, &schema);
     // Parts of a schema split by its owner (`Policy.<section>` of `schema:Policy`) are each read
     // with their own `api.schema` call and never inlined, so a new option counts against the budget
@@ -1350,6 +1320,105 @@ pub fn schema(doc: &ApiDocument, reference: &str, purpose: Option<&str>) -> Resu
         out["deferredSchemas"] = json!(deferred);
     }
     Ok(out)
+}
+
+/// `error:<KEY>`: the error, its hint and the schema of its data.
+fn error_schema(doc: &ApiDocument, reference: &str, name: &str) -> Result<Value> {
+    let comps = &doc.openrpc["components"];
+    let data = error_data(doc, name);
+    let Some(r) = data.and_then(|d| d["$ref"].as_str()) else {
+        let keys = doc.openrpc[Ext::Errors.key()]
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect::<Vec<_>>())
+            // saturate: the platform generates the API document, so a key it lacks has no entries
+            .unwrap_or_default();
+        return Err(not_found(
+            "apiSchema",
+            "Схему",
+            reference,
+            suggestions(name, keys.into_iter()),
+        ));
+    };
+    // saturate: a reference without a slash names the target itself
+    let target = r.rsplit('/').next().unwrap_or_default();
+    let mut out = json!({
+        "apiHash": doc.hash,
+        "ref": reference,
+        "error": comps["errors"][name],
+        "hint": error_hint(doc, name),
+        "schema": comps["schemas"][target],
+    });
+    out["components"] = referenced(doc, &out["schema"]);
+    Ok(out)
+}
+
+/// The references of the schemas of one kind, to suggest instead of an unknown one.
+fn schema_references(doc: &ApiDocument, kind: &str) -> Vec<String> {
+    doc.openrpc["components"]["schemas"]
+        .as_object()
+        .map(|m| {
+            m.keys()
+                .filter(|k| match kind {
+                    "doc" | "catalog" | "report" | "regform" | "calcRule" | "register" => {
+                        k.starts_with(&format!("{kind}:"))
+                    }
+                    _ => !k.contains(':'),
+                })
+                .map(|k| {
+                    if k.contains(':') {
+                        k.clone()
+                    } else {
+                        format!("schema:{k}")
+                    }
+                })
+                .collect()
+        })
+        // saturate: the platform generates the API document, so a key it lacks has no entries
+        .unwrap_or_default()
+}
+
+/// The methods that take the body, and the commands of a document.
+fn methods_of_schema(doc: &ApiDocument, kind: &str, schema: &Value) -> Vec<Value> {
+    let named = |names: &[&str]| -> Vec<Value> {
+        names
+            .iter()
+            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
+            .map(brief)
+            .collect()
+    };
+    match kind {
+        "doc" => {
+            let mut v = named(&[
+                "doc.new",
+                "doc.recalculate",
+                "doc.save",
+                "doc.post",
+                "doc.movements.get",
+            ]);
+            if let Some(commands) = schema[Ext::Commands.key()].as_array() {
+                for c in commands {
+                    if let Some(m) = methods(doc).iter().find(|m| m["name"] == c["method"]) {
+                        v.push(brief(m));
+                    }
+                }
+            }
+            v
+        }
+        "catalog" => named(&["catalog.list", "catalog.get", "catalog.new", "catalog.save"]),
+        "register" => named(&["meta.registers", "doc.movements.get"]),
+        "report" => named(&["report.run"]),
+        // The methods a regulated report names (registered by its crate, `x-methods`) and those a
+        // module's component names (a calculation rule of another edition's explanations names
+        // where they are read).
+        "regform" | "calcRule" => schema[Ext::Methods.key()]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| methods(doc).iter().find(|m| m["name"] == *n))
+            .map(brief)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The kind of an `api.search` hit: a part of the API description (a method, a document or catalog
@@ -1516,6 +1585,14 @@ struct Searched {
     text: Vec<String>,
 }
 
+/// The BAS words of an item and the abbreviations of its label spelt out. They weigh less than the
+/// words of a label: «ПН» finds «Податкова накладна» before an option that names «ПН» in passing.
+fn with_spelt_out(keywords: &str, label: &str) -> Vec<String> {
+    let mut out = words::words(keywords);
+    out.extend(words::spelt_out(label));
+    out
+}
+
 impl Searched {
     /// Whether every query word is a word of the name or of the BAS words, or a close form of one
     /// ([`SearchItem::whole`]).
@@ -1543,7 +1620,7 @@ impl Searched {
         Searched {
             code: words::words(code),
             label: words::words(label),
-            keywords: words::words(&keywords),
+            keywords: with_spelt_out(&keywords, label),
             text: words::words(text),
         }
     }
@@ -1604,144 +1681,20 @@ pub fn search(
     module: Option<&str>,
 ) -> SearchResult {
     let tokens = words::query_words(query);
-    let whole = normalize(query.trim());
-    let mut items = Vec::new();
-    let mut client = BTreeSet::new();
-    let mut push = |kind: SearchKind,
-                    reference: &str,
-                    label: &str,
-                    summary: Option<String>,
-                    module_of: &str,
-                    searched: Searched| {
-        if !kinds.is_empty() && !kinds.contains(&kind) {
-            return;
-        }
-        if module.is_some_and(|m| m != module_of) {
-            return;
-        }
-        // A screen is not part of the API description: its code is never matched as the whole
-        // query, and it is found only if every query word matches (its label, its BAS words). So
-        // screens do not disturb the hits from the description («кава в зернах» does not find a
-        // norm for grain).
-        let screen = kind.is_screen();
-        let exact = !screen
-            && !whole.is_empty()
-            && (normalize(reference) == whole
-                || reference
-                    .split_once(':')
-                    .is_some_and(|(_, code)| normalize(code) == whole));
-        let mut score = if exact { WEIGHT_EXACT_CODE } else { 0 };
-        let mut matched = 0;
-        for t in &tokens {
-            let w = searched.weight(t);
-            if w > 0 {
-                matched += 1;
-                score += w;
-            }
-        }
-        if score == 0 || (screen && matched < tokens.len()) {
-            return;
-        }
-        let whole = searched.whole(&tokens);
-        items.push(SearchItem {
-            kind,
-            reference: reference.to_string(),
-            label: label.to_string(),
-            summary,
-            module: module_of.to_string(),
-            params: None,
-            matched,
-            whole,
-            score,
-            available: None,
-            target: None,
-        });
+    let mut hits = Hits {
+        tokens: tokens.clone(),
+        whole: normalize(query.trim()),
+        kinds,
+        module,
+        items: Vec::new(),
+        client: BTreeSet::new(),
     };
-    for m in methods(doc) {
-        let name = text(&m["name"]);
-        if m[Ext::Audience.key()] == "CLIENT" {
-            client.insert(name.clone());
-        }
-        let summary = text(&m["summary"]);
-        let description = text(&m["description"]);
-        push(
-            SearchKind::Method,
-            &name,
-            &summary,
-            None,
-            &text(&m[Ext::Module.key()]),
-            Searched::of(&name, &summary, &Value::Null, &description),
-        );
-    }
-    let model = &doc.openrpc[Ext::Model.key()];
-    for (key, kind, prefix) in [
-        ("documentTypes", SearchKind::DocumentType, "doc"),
-        ("catalogTypes", SearchKind::CatalogType, "catalog"),
-        ("reports", SearchKind::Report, "report"),
-        ("regforms", SearchKind::Regform, "regform"),
-        ("calcRules", SearchKind::CalcRule, "calcRule"),
-    ] {
-        // saturate: the model of the API is generated by the platform: a key it lacks has no entries
-        for x in model[key].as_array().map_or(&[][..], Vec::as_slice) {
-            let code = text(&x["code"]);
-            let reference = format!("{prefix}:{code}");
-            let label = text(&x["label"]);
-            push(
-                kind,
-                &reference,
-                &label,
-                None,
-                &text(&x["module"]),
-                Searched::of(&reference, &label, &x["keywords"], ""),
-            );
-        }
-    }
-    for g in root(doc, Ext::Guides.key()) {
-        let topic = text(&g["topic"]);
-        let label = text(&g["label"]);
-        let summary = text(&g["summary"]);
-        push(
-            SearchKind::Guide,
-            &topic,
-            &label,
-            Some(summary.clone()),
-            &text(&g["module"]),
-            Searched::of(&topic, &label, &g["keywords"], &summary),
-        );
-    }
-    // Screens («де це в програмі») follow the same word rule, with the BAS words of the help as
-    // their keywords; every query word must match.
-    for e in &doc.screens.entries {
-        push(
-            e.kind,
-            &e.reference,
-            &e.label,
-            None,
-            &e.module,
-            Searched {
-                code: words::words(&e.reference),
-                label: words::words(&e.label),
-                keywords: words::words(&e.keywords.join(" ")),
-                text: Vec::new(),
-            },
-        );
-    }
-    // The interface's internal methods come last among equals (`PUBLIC` first).
-    let public = |i: &SearchItem| !(i.kind == SearchKind::Method && client.contains(&i.reference));
-    let exact = |i: &SearchItem| i.score >= WEIGHT_EXACT_CODE;
-    // Among equals the name with fewer words is the closer one: «ПН» finds «Податкова накладна»
-    // before «Вхідна податкова накладна».
-    let label_words = |i: &SearchItem| i.label.split_whitespace().count();
-    items.sort_by(|a, b| {
-        exact(b)
-            .cmp(&exact(a))
-            .then(b.matched.cmp(&a.matched))
-            .then(b.score.cmp(&a.score))
-            .then(label_words(a).cmp(&label_words(b)))
-            .then(public(b).cmp(&public(a)))
-            .then(a.kind.rank().cmp(&b.kind.rank()))
-            .then(a.reference.cmp(&b.reference))
-    });
+    hits.of_methods(doc);
+    hits.of_model(doc);
+    hits.of_guides(doc);
+    hits.of_screens(doc);
+
+    let mut items = hits.sorted();
     let total = items.len();
     items.truncate(limit);
     for i in &mut items {
@@ -1763,6 +1716,179 @@ pub fn search(
         total,
         hint: SEARCH_HINT.into(),
         access_hash: None,
+    }
+}
+
+/// The hits of a query ([`search`]).
+struct Hits<'q> {
+    tokens: Vec<String>,
+    /// The whole query, to match a code.
+    whole: String,
+    kinds: &'q [SearchKind],
+    module: Option<&'q str>,
+    items: Vec<SearchItem>,
+    /// The internal methods of the interface.
+    client: BTreeSet<String>,
+}
+
+impl Hits<'_> {
+    fn push(
+        &mut self,
+        kind: SearchKind,
+        reference: &str,
+        label: &str,
+        summary: Option<String>,
+        module_of: &str,
+        searched: Searched,
+    ) {
+        if !self.kinds.is_empty() && !self.kinds.contains(&kind) {
+            return;
+        }
+        if self.module.is_some_and(|m| m != module_of) {
+            return;
+        }
+        // A screen is not part of the API description: its code is never matched as the whole
+        // query, and it is found only if every query word matches (its label, its BAS words). So
+        // screens do not disturb the hits from the description («кава в зернах» does not find a
+        // norm for grain).
+        let screen = kind.is_screen();
+        let exact = !screen
+            && !self.whole.is_empty()
+            && (normalize(reference) == self.whole
+                || reference
+                    .split_once(':')
+                    .is_some_and(|(_, code)| normalize(code) == self.whole));
+        let mut score = if exact { WEIGHT_EXACT_CODE } else { 0 };
+        let mut matched = 0;
+        for t in &self.tokens {
+            let w = searched.weight(t);
+            if w > 0 {
+                matched += 1;
+                score += w;
+            }
+        }
+        if score == 0 || (screen && matched < self.tokens.len()) {
+            return;
+        }
+        let whole = searched.whole(&self.tokens);
+        self.items.push(SearchItem {
+            kind,
+            reference: reference.to_string(),
+            label: label.to_string(),
+            summary,
+            module: module_of.to_string(),
+            params: None,
+            matched,
+            whole,
+            score,
+            available: None,
+            target: None,
+        });
+    }
+
+    fn of_methods(&mut self, doc: &ApiDocument) {
+        for m in methods(doc) {
+            let name = text(&m["name"]);
+            if m[Ext::Audience.key()] == "CLIENT" {
+                self.client.insert(name.clone());
+            }
+            let summary = text(&m["summary"]);
+            let description = text(&m["description"]);
+            self.push(
+                SearchKind::Method,
+                &name,
+                &summary,
+                None,
+                &text(&m[Ext::Module.key()]),
+                Searched::of(&name, &summary, &Value::Null, &description),
+            );
+        }
+    }
+
+    fn of_model(&mut self, doc: &ApiDocument) {
+        let model = &doc.openrpc[Ext::Model.key()];
+        for (key, kind, prefix) in [
+            ("documentTypes", SearchKind::DocumentType, "doc"),
+            ("catalogTypes", SearchKind::CatalogType, "catalog"),
+            ("reports", SearchKind::Report, "report"),
+            ("regforms", SearchKind::Regform, "regform"),
+            ("calcRules", SearchKind::CalcRule, "calcRule"),
+        ] {
+            // saturate: the model of the API is generated by the platform: a key it lacks has no entries
+            for x in model[key].as_array().map_or(&[][..], Vec::as_slice) {
+                let code = text(&x["code"]);
+                let reference = format!("{prefix}:{code}");
+                let label = text(&x["label"]);
+                self.push(
+                    kind,
+                    &reference,
+                    &label,
+                    None,
+                    &text(&x["module"]),
+                    Searched::of(&reference, &label, &x["keywords"], ""),
+                );
+            }
+        }
+    }
+
+    fn of_guides(&mut self, doc: &ApiDocument) {
+        for g in root(doc, Ext::Guides.key()) {
+            let topic = text(&g["topic"]);
+            let label = text(&g["label"]);
+            let summary = text(&g["summary"]);
+            self.push(
+                SearchKind::Guide,
+                &topic,
+                &label,
+                Some(summary.clone()),
+                &text(&g["module"]),
+                Searched::of(&topic, &label, &g["keywords"], &summary),
+            );
+        }
+    }
+
+    /// Screens («де це в програмі») follow the same word rule, with the BAS words of the help as
+    /// their keywords; every query word must match.
+    fn of_screens(&mut self, doc: &ApiDocument) {
+        for e in &doc.screens.entries {
+            self.push(
+                e.kind,
+                &e.reference,
+                &e.label,
+                None,
+                &e.module,
+                Searched {
+                    code: words::words(&e.reference),
+                    label: words::words(&e.label),
+                    keywords: with_spelt_out(&e.keywords.join(" "), &e.label),
+                    text: Vec::new(),
+                },
+            );
+        }
+    }
+
+    fn sorted(self) -> Vec<SearchItem> {
+        let Hits {
+            mut items, client, ..
+        } = self;
+        // The interface's internal methods come last among equals (`PUBLIC` first).
+        let public =
+            |i: &SearchItem| !(i.kind == SearchKind::Method && client.contains(&i.reference));
+        let exact = |i: &SearchItem| i.score >= WEIGHT_EXACT_CODE;
+        // Among equals the name with fewer words is the closer one: «ПН» finds «Податкова накладна»
+        // before «Вхідна податкова накладна».
+        let label_words = |i: &SearchItem| i.label.split_whitespace().count();
+        items.sort_by(|a, b| {
+            exact(b)
+                .cmp(&exact(a))
+                .then(b.matched.cmp(&a.matched))
+                .then(b.score.cmp(&a.score))
+                .then(label_words(a).cmp(&label_words(b)))
+                .then(public(b).cmp(&public(a)))
+                .then(a.kind.rank().cmp(&b.kind.rank()))
+                .then(a.reference.cmp(&b.reference))
+        });
+        items
     }
 }
 

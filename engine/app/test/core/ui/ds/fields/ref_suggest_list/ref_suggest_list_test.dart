@@ -104,6 +104,61 @@ void main() {
     expect(b.openListLabel, 'Відкрити список');
   });
 
+  testWidgets('nothing found under a typical condition: the list names it, as '
+      'the item sought may be left out by it', (tester) async {
+    final screen = await pumpComponent(
+      tester,
+      SizedBox(
+        width: 400,
+        child: RefSuggestList(
+          key: const ValueKey('ref-suggest:division'),
+          rows: const [],
+          cursor: 0,
+          query: 'склад',
+          loading: false,
+          canCreate: false,
+          filter: 'Вид = Основний',
+          onRow: (_) {},
+          onOpenList: () {},
+        ),
+      ),
+    );
+    final list = screen.refSuggest('division');
+    expect(list.status, 'Нічого за відбором: Вид = Основний');
+    expect(list.cursorOnOpenList, isTrue);
+  });
+
+  testWidgets('items outside the condition are named and counted', (
+    tester,
+  ) async {
+    final screen = await pumpComponent(
+      tester,
+      SizedBox(
+        width: 400,
+        child: RefSuggestList(
+          key: const ValueKey('ref-suggest:person'),
+          rows: const [],
+          cursor: 1,
+          query: 'Мельник',
+          loading: false,
+          canCreate: true,
+          filter: 'Працює на дату = 01.12.2026',
+          outside: (total: 2, first: 'Мельник Олена'),
+          onRow: (_) {},
+          onCreate: () {},
+          onOpenList: () {},
+        ),
+      ),
+    );
+    final list = screen.refSuggest('person');
+    expect(
+      list.status,
+      'Мельник Олена та ще 1 — поза відбором: Працює на дату = 01.12.2026',
+    );
+    expect(list.openListLabel, 'Показати поза відбором · 2');
+    expect(list.cursorOnOpenList, isTrue);
+  });
+
   // In a theme without shadows (`flatOverlays`) the list would blend into the
   // rows under it, so it is filled with the theme's `overlay` role, which in
   // «Вечірня» is lighter than the page.

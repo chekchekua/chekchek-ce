@@ -2,8 +2,9 @@
 //! list (a project, an order, a line of business). The type of an object is the column
 //! `pri_core_catalog_items.subtype` (`CatalogItem::subtype`), not a field of `data`; it is set when
 //! the object is created and does not change after the object is first used
-//! (`engine.analytic_object_subtype_frozen`). The hierarchy (a project → its stages) stays within
-//! one type.
+//! (`engine.analytic_object_subtype_frozen`). A stage names its project in «Етап об'єкта»
+//! ([`AnalyticObjectData::stage_of`]), an object of the same type; the groups of the catalog are
+//! folders.
 //!
 //! The «Об'єкт витрат» group belongs to the core and is regulated: the closing reads it. It is
 //! filled in for an object of a type with «Може бути об'єктом витрат». Its three dated values (the
@@ -11,15 +12,20 @@
 //! `cost_object_prices`, `cost_object_revenue_methods` and `cost_object_estimates`
 //! (`crate::platform::analytics::registers`), not fields of the card.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
+use kernel::Id;
 use serde_json::json;
 
 use super::types::{ANALYTIC_TYPE, AnalyticTypeData, ValueSource};
 use crate::catalog::{CardChecks, CatalogItem, CatalogType, Phase};
-use crate::error::{FieldError, Result};
+use crate::error::{Error, FieldError, Result};
 use crate::kinds::{Contract, Counterparty, Organization};
 use crate::meta::{CatalogTypeMeta, Condition, ValueOutcome};
+use crate::platform::analytics::AnalyticTypeCode;
 use crate::platform::analytics::registers::ORG_REQUIRED;
+use crate::platform::api::interactive::PAGE_MAX;
 use crate::platform::integrity::{Basis, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta};
 use crate::posting::PostingReads;
 use crate::typed::{CatalogFields, FieldEnum, FieldSet, Kind, Ref, TypedRow};
@@ -78,11 +84,22 @@ pub struct AnalyticObjectData {
     /// The group «Об'єкт витрат»: the mode of the closing.
     #[field(closing_input, label = "Режим закриття")]
     pub closing_mode: Option<ClosingMode>,
+    /// The whole this object is a stage of: a project → its stages, within one type. It is a field
+    /// and not `CatalogItem::parent`, because a parent in the catalog is a folder, and the costs in
+    /// common are collected on the project itself. The costs of a stage without its own price go by
+    /// the price and the revenue of the project.
+    #[field(
+        closing_input,
+        label = "Етап об'єкта",
+        hint = "Проєкт чи замовлення, етапом якого є цей об'єкт. Порожньо — об'єкт сам по собі"
+    )]
+    pub stage_of: Option<Ref<AnalyticObject>>,
     #[field(closing_input, label = "Замовник")]
     pub customer: Option<Ref<Counterparty>>,
     /// The contract with the customer: one of the customer's own contracts, for a sale or of
     /// another kind (ЦКУ ст. 626: a contract is between its parties).
     #[field(
+        key,
         closing_input,
         label = "Договір",
         ctor = crate::accounting::catalogs::contract_ref(
@@ -120,6 +137,82 @@ crate::catalog_kind!(
 );
 crate::typed_catalog!(AnalyticObject => AnalyticObjectData);
 
+/// An object as the closing and the documents of the time by cost object read it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CostObjectCard {
+    pub name: String,
+    pub data: AnalyticObjectData,
+    /// «Може бути об'єктом витрат» of the type of the object.
+    pub may_be_cost_object: bool,
+}
+
+/// The card of `object`; `None` when there is no such object.
+pub fn cost_object_card(
+    r: &dyn crate::posting::BoundedReads,
+    object: Ref<AnalyticObject>,
+) -> Result<Option<CostObjectCard>> {
+    let Some(item) = r.catalog_item_opt(&object.id())? else {
+        return Ok(None);
+    };
+    let may_be_cost_object = match item.subtype.as_deref() {
+        Some(code) => match r.catalog_by_code(ANALYTIC_TYPE, code)? {
+            Some(ty) => ty.data.read(AnalyticTypeData::F.may_be_cost_object)? == Some(true),
+            None => false,
+        },
+        None => false,
+    };
+    Ok(Some(CostObjectCard {
+        data: item.data::<AnalyticObjectData>()?,
+        name: item.name,
+        may_be_cost_object,
+    }))
+}
+
+/// The working objects of the organization of `doc` tied to `contract`, with the codes of their types.
+pub(crate) fn contract_objects(
+    r: &dyn crate::posting::BoundedReads,
+    doc: &crate::document::Document,
+    contract: &Id,
+) -> Result<Vec<(AnalyticTypeCode, Id)>> {
+    let f = AnalyticObjectData::F;
+    let filter = crate::catalog::CatalogFilter {
+        catalog_type: ANALYTIC_OBJECT.to_string(),
+        org: Some(doc.org),
+        is_group: Some(false),
+        data_in: [(
+            f.contract.name().to_string(),
+            vec![json!(contract.to_string())],
+        )]
+        .into_iter()
+        .collect(),
+        limit: Some(PAGE_MAX),
+        ..Default::default()
+    };
+    let (page, _) = r.catalog_page(&filter)?;
+    let mut working = Vec::new();
+    for item in page {
+        if item.data.read(f.state)? == Some(ObjectState::Finished) {
+            continue;
+        }
+        if let Some(subtype) = &item.subtype {
+            let ty = AnalyticTypeCode::parse(subtype).map_err(Error::internal)?;
+            working.push((ty, item.id));
+        }
+    }
+    Ok(working)
+}
+
+/// The contract with the customer of `object`; `None` when it is not tied to one.
+pub(crate) fn contract_of(r: &dyn crate::posting::BoundedReads, object: &Id) -> Result<Option<Id>> {
+    match r.catalog_item_opt(object)? {
+        Some(item) if item.catalog_type == ANALYTIC_OBJECT => Ok(item
+            .data
+            .read(AnalyticObjectData::F.contract)?
+            .map(|c| c.id())),
+        _ => Ok(None),
+    }
+}
+
 /// The name of the card's «Об'єкт витрат» group.
 pub const COST_OBJECT_GROUP: &str = "Об'єкт витрат";
 
@@ -128,9 +221,20 @@ fn cost_object_fields() -> Vec<&'static str> {
     let f = AnalyticObjectData::F;
     vec![
         f.closing_mode.name(),
+        f.stage_of.name(),
         f.customer.name(),
         f.contract.name(),
         f.accrued_revenue_item.name(),
+    ]
+}
+
+/// The name of the card's «Капіталізація» group: what the capitalization of the costs stands on.
+pub const CAPITALIZATION_GROUP: &str = "Капіталізація";
+
+/// The fields of the «Капіталізація» group, in card order.
+fn capitalization_fields() -> Vec<&'static str> {
+    let f = AnalyticObjectData::F;
+    vec![
         f.asset.name(),
         f.criteria_date.name(),
         f.criteria_basis.name(),
@@ -154,6 +258,7 @@ impl CatalogType for AnalyticObjectCatalog {
             // The group of the core, shown for a type that may be a cost object
             // ([`CatalogType::view`] hides it for the others).
             .facet(COST_OBJECT_GROUP, &cost_object_fields())
+            .facet(CAPITALIZATION_GROUP, &capitalization_fields())
     }
 
     /// The «Об'єкт витрат» group describes a cost object, so a type that cannot be one
@@ -176,6 +281,7 @@ impl CatalogType for AnalyticObjectCatalog {
             out.states(
                 cost_object_fields()
                     .into_iter()
+                    .chain(capitalization_fields())
                     .map(|f| (f.to_string(), crate::field_states::FieldState::hidden())),
             );
         }
@@ -221,6 +327,7 @@ impl CatalogType for AnalyticObjectCatalog {
         if !cost_object {
             for (key, label) in [
                 (f.closing_mode.name(), "Режим закриття"),
+                (f.stage_of.name(), "Етап об'єкта"),
                 (f.accrued_revenue_item.name(), "Послуга нарахованого доходу"),
                 (f.asset.name(), "Об'єкт капітальних інвестицій"),
             ] {
@@ -251,7 +358,10 @@ impl CatalogType for AnalyticObjectCatalog {
                 }
             }
         }
-        // The hierarchy stays within one type (a project → its stages).
+        if let Some(whole) = item.data.read(f.stage_of)? {
+            check_stage(r, item, code, whole, out)?;
+        }
+        // A folder holds the objects of one type.
         if let Some(parent) = item.parent
             && let Some(p) = r.catalog_item_opt(&parent)?
             && p.subtype.as_deref() != Some(code)
@@ -276,6 +386,43 @@ impl CatalogType for AnalyticObjectCatalog {
         }
         Ok(())
     }
+}
+
+/// A stage belongs to an object of its own type, and no object is a stage of itself.
+fn check_stage(
+    r: &dyn PostingReads,
+    item: &CatalogItem,
+    subtype: &str,
+    whole: Ref<AnalyticObject>,
+    out: &mut CardChecks,
+) -> Result<()> {
+    let f = AnalyticObjectData::F.stage_of;
+    let mut seen = BTreeSet::from([item.id]);
+    let mut at = Some(whole);
+    while let Some(object) = at {
+        if !seen.insert(object.id()) {
+            out.error(FieldError::new(
+                format!("data.{}", f.name()),
+                "Об'єкт не може бути етапом самого себе",
+            ));
+            return Ok(());
+        }
+        let Some(card) = r.catalog_item_opt(&object.id())? else {
+            break;
+        };
+        if card.subtype.as_deref() != Some(subtype) {
+            out.error(FieldError::new(
+                format!("data.{}", f.name()),
+                format!(
+                    "«{}» — об'єкт іншого виду аналітики: етап і його об'єкт — одного виду",
+                    card.name
+                ),
+            ));
+            return Ok(());
+        }
+        at = card.data.read(f)?;
+    }
+    Ok(())
 }
 
 /// Whether the object is used: on an entry as the cost object, in a set of dimensions, in a record

@@ -30,7 +30,7 @@ pub use production_order::{PRODUCTION_ORDER, ProductionOrder};
 pub use production_output::{PRODUCTION_OUTPUT, ProductionOutput};
 pub use wip_count::{WIP_COUNT, WipCount};
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 /// Document types of the module, in the order of the section page.
 pub const TYPES: &[&str] = &[
@@ -62,4 +62,4 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 // Issuing materials into production (`MATERIAL_ISSUE`), the output of products and semi-finished
 // products (`PRODUCTION_OUTPUT`) and defects returned to the warehouse (`DEFECT_ACT`) all move the
 // core's stock (МР № 2 п. 5.3; НП(С)БО 9 п. 6). Each declares this on its handle,
-// `engine::stock::MovesStock::moves_stock`, in the order of their registration.
+// `module_sdk_ledger::stock::MovesStock::moves_stock`, in the order of their registration.

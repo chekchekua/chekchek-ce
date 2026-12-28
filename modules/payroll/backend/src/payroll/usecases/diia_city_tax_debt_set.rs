@@ -5,19 +5,20 @@
 //! step `payroll.diia_city_check` applies the mark to the ESV only: the minimum contribution of
 //! ч. 14¹ ст. 8 Закону № 2464-VI is not granted, but the PDFO of 5 % stays.
 
-use engine::access::ProcAction;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::Access;
-use engine::usecase::{DryRun, ErrorCode};
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::info::InfoSource;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DryRun, ErrorCode};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::payroll::queries::diia::compliance::tax_debt_mark;
 use crate::payroll::registers::diia_city_tax_debt::TAX_DEBT;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TaxDebtSetInput {
         org: ["required", "uuid"],
@@ -42,7 +43,11 @@ pub struct TaxDebtRecord {
 
 impl TaxDebtRecord {
     /// The mark of month `p`, if entered ([`tax_debt_mark`]).
-    pub fn of_month(ctx: &dyn engine::BoundedReads, org: &Id, p: Period) -> Result<Option<Self>> {
+    pub fn of_month(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        p: Period,
+    ) -> Result<Option<Self>> {
         Ok(tax_debt_mark(ctx, org, p)?.map(|m| TaxDebtRecord {
             tax_debt: m.tax_debt,
             comment: m.comment,
@@ -50,7 +55,7 @@ impl TaxDebtRecord {
     }
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `payroll.diiaCityTaxDebt.set` wrote: the organization's month and whether the mark was
     /// set (`false` if `clear: true` removed it).
     pub struct TaxDebtMarked {
@@ -91,7 +96,7 @@ impl Command for DiiaCityTaxDebtSet {
     type Output = TaxDebtMarked;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Option<TaxDebtRecord>>()
+        module_sdk_ledger::usecase::result_schema_of::<Option<TaxDebtRecord>>()
     }
 
     /// The month's mark as stored in the database; `null` after `clear: true`.
@@ -116,7 +121,7 @@ impl Command for DiiaCityTaxDebtSet {
                 TAX_DEBT,
                 Some(&input.org),
                 p.first_day(),
-                engine::info::InfoSource::Manual,
+                InfoSource::Manual,
             )?;
             return Ok(TaxDebtMarked {
                 org: *input.org,

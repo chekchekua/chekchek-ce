@@ -1,5 +1,6 @@
 //! The JSON-RPC methods of the VAT module (`vat.*`) as use cases.
 
+mod advance_goods_list;
 mod complaint_fill;
 mod correction_fill;
 mod correction_plan_get;
@@ -25,6 +26,7 @@ mod registration_limit_get;
 mod share_recalculation_fill;
 mod tax_invoice_generate;
 
+pub use advance_goods_list::{AdvanceGoodsInput, AdvanceGoodsList};
 pub use complaint_fill::ComplaintFill;
 pub use correction_fill::CorrectionFill;
 pub use correction_plan_get::{CorrectionPlanGet, CorrectionPlanInput};
@@ -50,8 +52,8 @@ pub use registration_limit_get::{RegistrationLimitGet, SeaBalanceInput};
 pub use share_recalculation_fill::ShareRecalculationFill;
 pub use tax_invoice_generate::{GenerateTaxInvoicesInput, TaxInvoiceGenerate};
 
-use engine::ModuleBuilder;
-use engine::prelude::*;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::prelude::*;
 
 /// `vat.incomingInvoice.fill {doc}`: the «Заповнити за надходженням» command of the incoming tax
 /// invoice registration form.
@@ -83,7 +85,7 @@ pub(crate) const ERPN_LABELS: &[(&str, &str)] = &[
 ];
 
 /// 1004 unless `org` is an organization.
-pub(crate) fn require_org(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<()> {
+pub(crate) fn require_org(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<()> {
     ctx.catalog_item_of("organization", org).map(|_| ())
 }
 
@@ -91,6 +93,7 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     // The registration deadline lines are read ready-made (M3 Memo).
     m.memo(crate::invoices::registers::erpn::deadline_lines::memo_kind());
     m.usecase(TaxInvoiceGenerate)
+        .usecase(AdvanceGoodsList)
         .usecase(IncomingInvoiceFill)
         .usecase(ComplaintFill)
         .usecase(ShareRecalculationFill)

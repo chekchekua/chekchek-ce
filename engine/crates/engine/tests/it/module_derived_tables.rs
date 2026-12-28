@@ -9,12 +9,21 @@ use pretty_assertions::assert_eq;
 const TABLES: &[engine::storage::Table] = &[
     engine::table! { tier: Primary, owner: mdmod, entity: data },
     engine::table! { tier: Derived, owner: mdmod, entity: cache },
+    engine::table! {
+        tier: Primary, owner: mdmod, entity: marks,
+        columns: {
+            doc_id: Text [pk references(pri_core_documents(id))],
+        },
+    },
 ];
 
 const SCHEMA: &[Migration] = &[Migration::new(
     "mdmod_001",
     "CREATE TABLE pri_mdmod_data (v TEXT NOT NULL);
-     CREATE TABLE drv_mdmod_cache (v TEXT NOT NULL);",
+     CREATE TABLE drv_mdmod_cache (v TEXT NOT NULL);
+     CREATE TABLE pri_mdmod_marks (
+         doc_id TEXT NOT NULL PRIMARY KEY REFERENCES pri_core_documents(id)
+     ) STRICT;",
 )];
 
 static CACHE: engine::storage::Derived = engine::storage::Derived {
@@ -66,6 +75,40 @@ impl Command for OwnDerived {
     }
 }
 
+/// `mdMod.markOwn {sql}`: the statement inside `write_own` of the table that references the core.
+struct MarkOwn;
+
+impl Command for MarkOwn {
+    const EFFECT: engine::usecase::WriteEffect = engine::usecase::WriteEffect::Data;
+    const NAME: &'static str = "mdMod.markOwn";
+    const DESCRIPTION: &'static str = "Запис таблиці з посиланням на документ";
+    const ACCESS: engine::usecase::Access = engine::usecase::Access::Public;
+    type Input = SqlInput;
+    type Output = usize;
+
+    fn execute(&self, input: SqlInput, ctx: &mut WriteCtx<'_>) -> Result<usize> {
+        ctx.write_own(TABLES[2], None, ChangeFrom::Start, |own| {
+            own.execute(&input.sql, [])
+        })
+    }
+}
+
+/// `mdMod.readOwn {sql}`: whether the query through `own_tables()` returns a row.
+struct ReadOwn;
+
+impl Command for ReadOwn {
+    const EFFECT: engine::usecase::WriteEffect = engine::usecase::WriteEffect::Data;
+    const NAME: &'static str = "mdMod.readOwn";
+    const DESCRIPTION: &'static str = "Читання через own_tables";
+    const ACCESS: engine::usecase::Access = engine::usecase::Access::Public;
+    type Input = SqlInput;
+    type Output = bool;
+
+    fn execute(&self, input: SqlInput, ctx: &mut WriteCtx<'_>) -> Result<bool> {
+        Ok(ctx.own_tables().prepare_cached(&input.sql)?.exists([])?)
+    }
+}
+
 struct MdMod;
 
 impl Module for MdMod {
@@ -82,6 +125,8 @@ impl Module for MdMod {
         m.derived(&CACHE);
         m.usecase(InOwn);
         m.usecase(OwnDerived);
+        m.usecase(MarkOwn);
+        m.usecase(ReadOwn);
     }
 }
 
@@ -139,4 +184,51 @@ fn the_opening_of_a_primary_table_writes_no_derived_one_nor_the_core() {
     );
     assert_eq!(count(&t, "pri_mdmod_data"), 1);
     assert_eq!(count(&t, "drv_mdmod_cache"), 0);
+}
+
+/// The foreign key of a module's table needs the lookup of its parent row only when a row is
+/// written; the module itself reads no column of the core, the referenced key included.
+#[test]
+fn a_referenced_key_of_the_core_is_not_read_by_the_module() {
+    let mut t = TestApp::builder().module(MdMod).build();
+    let refusal = "запит таблиць модуля читає таблицю ядра «pri_core_documents»";
+    for sql in [
+        "SELECT id FROM pri_core_documents",
+        "SELECT ID FROM PRI_CORE_DOCUMENTS",
+        "SELECT m.doc_id FROM pri_mdmod_marks m JOIN pri_core_documents d ON d.id = m.doc_id",
+    ] {
+        let e = t.err("mdMod.readOwn", json!({ "sql": sql }));
+        assert!(e.message.contains(refusal), "{sql}: {}", e.message);
+    }
+    for sql in [
+        "INSERT INTO pri_mdmod_marks (doc_id) SELECT id FROM pri_core_documents",
+        "INSERT INTO pri_mdmod_marks (doc_id) SELECT Id FROM \"Pri_Core_Documents\"",
+        "DELETE FROM pri_mdmod_marks WHERE doc_id IN (SELECT id FROM pri_core_documents)",
+    ] {
+        let e = t.err("mdMod.markOwn", json!({ "sql": sql }));
+        assert!(e.message.contains(refusal), "{sql}: {}", e.message);
+    }
+
+    // The core checks the reference: the write is let through to it, and a missing document is
+    // the answer of the key, not of the guard.
+    let e = t.err(
+        "mdMod.markOwn",
+        json!({"sql": "INSERT INTO pri_mdmod_marks (doc_id) VALUES ('немає')"}),
+    );
+    assert!(!e.message.contains(refusal), "{}", e.message);
+    assert_eq!(count(&t, "pri_mdmod_marks"), 0);
+    assert_eq!(
+        t.ok(
+            "mdMod.markOwn",
+            json!({"sql": "DELETE FROM pri_mdmod_marks WHERE doc_id = 'немає'"})
+        ),
+        json!(0)
+    );
+    assert_eq!(
+        t.ok(
+            "mdMod.readOwn",
+            json!({"sql": "SELECT doc_id FROM pri_mdmod_marks"})
+        ),
+        json!(false)
+    );
 }

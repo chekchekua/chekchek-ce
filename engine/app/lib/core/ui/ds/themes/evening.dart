@@ -186,7 +186,7 @@ abstract final class EveningTheme {
     chartSeries: [
       _accentGeneral,
       _accentMoney,
-      _accentPurchases,
+      Color(0xFFD8852E), // the orange of «закупівля», deeper than the gold
       _accentPeople,
       _accentTaxes,
       _accentStock,

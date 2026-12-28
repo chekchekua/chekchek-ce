@@ -3,7 +3,7 @@
 //! nothing.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -75,7 +75,7 @@ fn schedule_out(rows: &[SchedRow]) -> ScheduleOut {
 /// `finance.schedule.calculate`: the schedule by the terms, or by the contract on a date (a new
 /// schedule from the state of the contract, `mode`).
 pub fn build_schedule(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     contract_id: Option<&Id>,
     terms_row: Option<&Row>,
     date: Option<NaiveDate>,

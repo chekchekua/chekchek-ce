@@ -3,10 +3,11 @@
 //! value written off). Returns are expense movements (sign −1). It is the source of the realized
 //! sale value in the markup calculation, of the turnover for natural loss and of the reports.
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use engine::vat::VatRate;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::vat::VatRate;
+use serde::{Deserialize, Serialize};
 
 /// Code of the register of retail sales.
 pub const RETAIL_SALES: &str = RetailSalesRecord::CODE;
@@ -30,6 +31,13 @@ pub struct RetailSalesRecord {
     pub vat: Amount,
     #[resource(label = "Облікова продажна вартість")]
     pub sale: Amount,
+}
+
+/// The attributes of the movement of a return: the day of the sale.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnAttrs {
+    pub sale_date: Date,
 }
 
 /// The definition of the register (generated from [`RetailSalesRecord`]).

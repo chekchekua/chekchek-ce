@@ -11,6 +11,8 @@
 /// report, and the columns as drawn.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -664,6 +666,20 @@ class TableRangeMark extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Takes the keyboard into a table ([focus]) on a press on its cell, row or
+/// number: the current cell always has the keyboard, so what is typed next goes
+/// into it. A text field that had the keyboard gives it up on the same press
+/// (`onTapOutside`) after the table has asked for it, and nobody would have it;
+/// the table then asks again once the press has been handled.
+void takeKeyboard(FocusNode focus) {
+  focus.requestFocus();
+  scheduleMicrotask(() {
+    final now = FocusManager.instance.primaryFocus;
+    final nobody = now == null || now is FocusScopeNode;
+    if (nobody && focus.context != null) focus.requestFocus();
+  });
 }
 
 /// A table header ([child]) whose press takes the keyboard into the table

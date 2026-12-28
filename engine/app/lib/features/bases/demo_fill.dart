@@ -156,6 +156,23 @@ class DemoFillController extends Notifier<DemoFill?> {
     return seeding;
   }
 
+  /// Follows the filling of [base] that the server continues after the page was
+  /// loaded again; a filling that was stopped stays stopped.
+  Future<void> pickUp(BasesApi api, BaseInfo base) async {
+    final seeding = base.seeding;
+    if (seeding == null || seeding.complete || state != null) return;
+    final bool runs;
+    try {
+      runs = await api.demoFills();
+    } on Object {
+      // The strip is a convenience: the filling goes on without it.
+      return;
+    }
+    if (!runs || !ref.mounted || state != null) return;
+    if (ref.read(clientBaseIdProvider) != base.id) return;
+    await run(api, id: base.id, name: base.name, first: seeding);
+  }
+
   /// «Зупинити»: cancels the server operation (the running step finishes); the
   /// database keeps its months.
   Future<void> stop() async {

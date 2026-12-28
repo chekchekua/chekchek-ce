@@ -12,28 +12,34 @@ pub mod print {
     pub mod lease_present_value;
 }
 
-use engine::acc;
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::kinds::Contract;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Ref, TypedRow};
-use kernel::CurAmount;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kinds::Contract;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{
+    DocDraft, DocFields, DocInvariants, DocTotals, FieldSet, Kind, Ref, TypedRow,
+};
 
 use super::common::{check_kind, lease, lease_contract};
 use crate::domain::book_value::Carried;
 use crate::model::SECTION;
 use crate::model::contract::FinContract;
+use crate::model::draft::{header_of, or_zero};
 use crate::model::fin_kind::FinKind;
 use crate::registers::{DEBT, DebtPart, debt_movement};
 use crate::rules::notices::FinanceNotice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Отримання в оренду».
     pub RecognitionDoc = "finance.lease_recognition"
 );
-engine::typed_document!(RecognitionDoc => header = RecognitionHeader, totals = RecognitionTotals);
+module_sdk_ledger::typed_document!(RecognitionDoc => header = RecognitionHeader, totals = RecognitionTotals);
 
 /// Code of the document type.
 pub const RECOGNITION: &str = RecognitionDoc::CODE;
@@ -103,18 +109,20 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 impl DocumentType for RecognitionDoc {
     fn meta(&self) -> DocumentTypeMeta {
         DocumentTypeMeta::of(RECOGNITION, "Отримання в оренду", "Отримання в оренду")
-            .total_labels(&[engine::meta::total_labels::TOTAL])
+            .total_labels(&[total_labels::TOTAL])
             .moves(&[DEBT])
             .number_prefix("ВО-")
             .printable()
             .header_of::<RecognitionHeader>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = RecognitionHeader::F;
-        // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-        // check on save reports a malformed field
-        let h = RecognitionHeader::read_draft(&doc.header).value;
+        let h = header_of::<RecognitionHeader>(&doc.header);
         if let Some(c) = lease(ctx, h.contract)? {
             // In the draft of the form, an amount not typed yet (or not a number) is blank.
             let blank = h.amount.is_none();
@@ -137,14 +145,7 @@ impl DocumentType for RecognitionDoc {
             }
         }
         // The total of the draft: a blank amount is zero, as the form shows it.
-        let total = RecognitionHeader::read_draft(&doc.header)
-            // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
-            // check on save reports a malformed field
-            .value
-            .amount
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
-            .unwrap_or_default();
+        let total = or_zero(header_of::<RecognitionHeader>(&doc.header).amount);
         doc.totals = Row::new();
         doc.totals.write(RecognitionTotals::F.total, total);
         Ok(())
@@ -165,9 +166,7 @@ impl DocumentType for RecognitionDoc {
         if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
         }
-        // saturate(input): `check_books` reads the input of a form, card or draft before it is
-        // saved; the generic check of the save names a malformed field
-        let h = RecognitionHeader::read_draft(&doc.header).value;
+        let h = header_of::<RecognitionHeader>(&doc.header);
         let Some(c) = lease(ctx, h.contract)? else {
             return Ok(());
         };
@@ -204,8 +203,8 @@ impl DocumentType for RecognitionDoc {
             return Ok(set);
         };
         let chart = ctx.chart()?;
-        // saturate: a blank field of a draft is zero here; the check reports the blank field itself
-        match Recognized::of(&c, h.amount.unwrap_or_default()) {
+        // The check reports the blank field itself.
+        match Recognized::of(&c, or_zero(h.amount)) {
             Recognized::Finance(amount) => {
                 let asset = c
                     .terms
@@ -217,7 +216,7 @@ impl DocumentType for RecognitionDoc {
                 let account = c.account();
                 let mut e = GlEntry::between(
                     acc::FIXED_ASSET_ACQUISITION.account(),
-                    engine::typed::Account::parse(&account, &chart)?,
+                    Account::parse(&account, &chart)?,
                     uah,
                 )
                 .dr_subs([asset])
@@ -252,15 +251,15 @@ impl DocumentType for RecognitionDoc {
     }
 }
 
-/// The structural invariants of «Отримання в оренду» (`engine::typed::DocInvariants`): a lease
-/// contract with its object, and a recognized amount. The pipeline runs them on posting with the
-/// generic checks and reports all errors together (1001).
+/// The structural invariants of «Отримання в оренду» (`module_sdk_ledger::typed::DocInvariants`): a
+/// lease contract with its object, and a recognized amount. The pipeline runs them on posting with
+/// the generic checks and reports all errors together (1001).
 impl DocInvariants for RecognitionDoc {
     type Reading = DocDraft<RecognitionDoc>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -269,9 +268,7 @@ impl DocInvariants for RecognitionDoc {
         check_kind(c.as_ref(), f.contract.name(), errors);
         if let Some(c) = &c {
             // A blank amount gets the error below (the header has been read by its structure).
-            // saturate: a blank field of a draft is zero here; the check reports the blank field
-            // itself
-            let amount = doc.header.amount.unwrap_or_default();
+            let amount = or_zero(doc.header.amount);
             if !amount.is_positive() {
                 errors.push(FieldError::new(
                     f.amount.name(),

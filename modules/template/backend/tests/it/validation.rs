@@ -1,7 +1,7 @@
 //! Checks of the document and the catalog: all errors together (1001), Ukrainian texts with field
 //! paths, and the option of the module's policy section.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{fields, operation, world};

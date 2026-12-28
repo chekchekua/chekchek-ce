@@ -27,8 +27,7 @@ impl Command for CatalogVersionRestore {
         crate::platform::access::CatAction::Edit,
         crate::usecase::Target::Id("id"),
     );
-    const DESCRIPTION: &'static str =
-        "Відновлення попередньої версії елемента довідника як нової версії";
+    const DESCRIPTION: &'static str = "Відновлення попередньої версії елемента довідника як нової";
     const WORKFLOW: crate::usecase::Workflow = crate::usecase::Workflow {
         requires: &["catalog.version.list"],
         preview: Some("catalog.version.diff"),

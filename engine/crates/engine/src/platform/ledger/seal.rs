@@ -11,7 +11,7 @@ use kernel::Id;
 use super::derived::{ControlMove, DerivedWriter};
 use super::digest::recorder_digests;
 use crate::ctx::WriteCtx;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The digests by source of recorders (`super::digest`).
 pub type Digests = BTreeMap<Id, BTreeMap<String, String>>;
@@ -109,9 +109,12 @@ impl<'a> WriteCtx<'a> {
             .capture
             .replace(Digests::new());
         let result = f(self);
-        let captured = std::mem::replace(&mut self.integrity_state().ledger.capture, outer)
-            .unwrap_or_default();
-        Ok((result?, captured))
+        let captured = std::mem::replace(&mut self.integrity_state().ledger.capture, outer);
+        let result = result?;
+        let captured = captured.ok_or_else(|| {
+            Error::internal("знімок рядків документа зник під час пробного прогону")
+        })?;
+        Ok((result, captured))
     }
 
     /// Stage 9 «seal» of the ledger at commit: the connection's fold buffer is written into the

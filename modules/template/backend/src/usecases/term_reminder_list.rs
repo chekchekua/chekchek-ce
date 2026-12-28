@@ -3,15 +3,15 @@
 //! `template.remind_overdue`, those whose term has ended). A thin use case over
 //! `queries::reminders`: program settings are read here, when reading data, never during posting.
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::Kind;
-use engine::usecase::{Access, ErrorCode};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use module_sdk_ledger::usecase::{Access, ErrorCode};
 
 use crate::model::access::TERM_REMINDERS;
 use crate::queries::{Reminders, reminders};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct TermReminderListInput {
         org: ["required", "uuid"],
@@ -32,18 +32,18 @@ impl Query for TermReminderList {
         &[("org", "Організація"), ("date", "Дата")];
     /// No such organization (1004).
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = TermReminderListInput;
     type Output = Reminders;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: TermReminderListInput,
-        ctx: &engine::ReadCtx<'_>,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
     ) -> Result<Reminders> {
         let org = ctx.catalog_item_of(Organization::CODE, &input.org)?.id;
         let date = match input.date {

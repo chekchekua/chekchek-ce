@@ -47,7 +47,7 @@ fn a_ledger_manifest_reads() {
     let m = parse(
         "code = \"production\"\nname = \"Виробництво\"\ntier = \"ledger\"\n\
          type = \"ProductionModule\"\norder = 120\nrequires = [\"inventory\"]\n\n\
-         [[client]]\nfile = \"../../engine/app/lib/features/production/production_module.dart\"\n\
+         [[client]]\nfile = \"../../modules/production/client/lib/features/production/production_module.dart\"\n\
          name = \"productionModule\"\n",
         Path::new("/ce/modules/production"),
     )
@@ -64,7 +64,7 @@ fn a_ledger_manifest_reads() {
 #[test]
 fn an_extension_names_its_contract_and_has_no_order() {
     let m = parse(
-        "code = \"cost_plan\"\nname = \"План\"\ntier = \"extension\"\nsdk = \"1.x\"\n\
+        "code = \"cost_plan\"\nname = \"План\"\ntier = \"extension\"\nsdk = \"2.x\"\n\
          type = \"CostPlanModule\"\nexample = true\n",
         Path::new("/ce/modules/cost_plan"),
     )
@@ -246,7 +246,7 @@ fn program(name: &str) -> Scratch {
             &root,
             &format!("modules/{code}/module.toml"),
             &format!(
-                "code = \"{code}\"\nname = \"{ty} name\"\ntier = \"extension\"\nsdk = \"1.x\"\n\
+                "code = \"{code}\"\nname = \"{ty} name\"\ntier = \"extension\"\nsdk = \"2.x\"\n\
                  type = \"{ty}\"\n{example}"
             ),
         );

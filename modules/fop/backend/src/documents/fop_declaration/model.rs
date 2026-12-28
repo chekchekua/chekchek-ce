@@ -3,22 +3,22 @@
 //! (F0103309 / F0103407) and the declaration of a 3rd group legal entity (J0103509). The form, the
 //! labels of the payable rows and of the КВЕД table depend on the type ([`super::meta`]).
 
-use engine::kinds::Kved;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
+use module_sdk_ledger::kinds::Kved;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldEnum, Ref};
 
 use crate::domain::decl_period::DeclPeriod;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Декларація платника єдиного податку — ФОП».
     pub FopDeclaration = "fop.declaration"
 );
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Декларація платника єдиного податку третьої групи (юридичної особи)».
     pub LegalDeclaration = "fop.single_tax_legal_declaration"
 );
-engine::typed_document!(FopDeclaration => header = DeclarationHeader, tables = DeclarationTables, totals = DeclarationTotals);
-engine::typed_document!(LegalDeclaration => header = DeclarationHeader, tables = DeclarationTables, totals = DeclarationTotals);
+module_sdk_ledger::typed_document!(FopDeclaration => header = DeclarationHeader, tables = DeclarationTables, totals = DeclarationTotals);
+module_sdk_ledger::typed_document!(LegalDeclaration => header = DeclarationHeader, tables = DeclarationTables, totals = DeclarationTotals);
 
 /// The form of the declaration (наказ Мінфіну № 578 у ред. № 57).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,7 +59,8 @@ pub enum DeclDocType {
 }
 
 /// The header of a declaration. Its semantic groups include the year, period, form and type, which
-/// are the declaration itself. The order of the fields is that of the print form.
+/// are the declaration itself. The type, the deadlines and the sums are one group of two rows beside the
+/// period: a low window keeps two rows of the header above the rows of the declaration.
 #[derive(DocFields, Debug, Clone, PartialEq)]
 pub struct DeclarationHeader {
     #[field(label = "Рік", plain)]
@@ -74,8 +75,59 @@ pub struct DeclarationHeader {
         hint = "Визначається під час запису за групою єдиного податку і звітним періодом"
     )]
     pub form: Option<DeclForm>,
-    #[field(label = "Тип декларації", default_value(json!(DeclDocType::Report.code())))]
+    #[field(
+        label = "Тип декларації",
+        facet = "Звітність",
+        default_value(json!(DeclDocType::Report.code()))
+    )]
     pub doc_type: DeclDocType,
+    #[field(
+        label = "Подати до",
+        read_only,
+        computed,
+        hint = "Граничний строк подання за звітним періодом; рахується під час запису",
+        facet = "Звітність"
+    )]
+    pub submit_by: Option<Date>,
+    // The state, date and receipt of the filing are not fields of the document: the journal of
+    // submissions is their only home (`module_sdk_ledger::xml::filing`). The document shows them as
+    // `extra.filing` and is marked filed by `regforms.filing.set {document}`.
+    /// The label follows the form ([`super::meta`]).
+    #[field(
+        label = "До сплати (ряд. 14)",
+        read_only,
+        hint = "Рахується під час запису з книги обліку доходів, статусу платника і ставок року",
+        facet = "Звітність",
+        default
+    )]
+    pub payable: Amount,
+    /// The label follows the form ([`super::meta`]).
+    #[field(
+        label = "ВЗ до сплати (ряд. 25)",
+        read_only,
+        hint = "Рахується під час запису за даними обліку звітного періоду",
+        facet = "Звітність",
+        default
+    )]
+    pub military_levy: Amount,
+    #[field(
+        label = "Сплатити до",
+        read_only,
+        computed,
+        hint = "Граничний строк сплати за звітним періодом; рахується під час запису",
+        facet = "Звітність"
+    )]
+    pub pay_by: Option<Date>,
+    /// Why the rows could not be filled.
+    #[field(
+        label = "Чому не заповнено",
+        ctor = text,
+        read_only,
+        computed,
+        hint = "Заповнюється під час запису, якщо рядки декларації не вдалося заповнити за даними обліку",
+        facet = "Звітність"
+    )]
+    pub fill_problem: Option<String>,
     #[field(
         label = "8.1 Припинення діяльності (останній звітний період)",
         facet = "Податки"
@@ -86,53 +138,16 @@ pub struct DeclarationHeader {
         facet = "Податки"
     )]
     pub to_general: bool,
-    // The state, date and receipt of the filing are not fields of the document: the journal of
-    // submissions is their only home (`regforms::filing`). The document shows them as
-    // `extra.filing` and is marked filed by `regforms.filing.set {document}`.
-    /// The label follows the form ([`super::meta`]).
+    /// Whether the program set [`DeclarationHeader::to_general`] from the data: such a mark goes
+    /// with its reason, a mark of the accountant stays.
     #[field(
-        label = "До сплати (ряд. 14)",
-        read_only,
-        hint = "Рахується під час запису з книги обліку доходів, статусу платника і ставок року",
-        facet = "Сума",
-        default
-    )]
-    pub payable: Amount,
-    /// The label follows the form ([`super::meta`]).
-    #[field(
-        label = "ВЗ до сплати (ряд. 25)",
-        read_only,
-        hint = "Рахується під час запису за даними обліку звітного періоду",
-        facet = "Сума",
-        default
-    )]
-    pub military_levy: Amount,
-    #[field(
-        label = "Подати до",
+        label = "8.2 за даними обліку",
         read_only,
         computed,
-        hint = "Граничний строк подання за звітним періодом; рахується під час запису",
-        facet = "Строки"
+        hidden,
+        facet = "Податки"
     )]
-    pub submit_by: Option<Date>,
-    #[field(
-        label = "Сплатити до",
-        read_only,
-        computed,
-        hint = "Граничний строк сплати за звітним періодом; рахується під час запису",
-        facet = "Строки"
-    )]
-    pub pay_by: Option<Date>,
-    /// Why the rows could not be filled.
-    #[field(
-        label = "Чому не заповнено",
-        ctor = text,
-        read_only,
-        computed,
-        hint = "Заповнюється під час запису, якщо рядки декларації не вдалося заповнити за даними обліку",
-        facet = "Сума"
-    )]
-    pub fill_problem: Option<String>,
+    pub to_general_computed: bool,
 }
 
 /// A row of the declaration form, as the document keeps it.
@@ -186,6 +201,23 @@ pub struct EsvAnnexLine {
     pub esv: Amount,
 }
 
+/// A quarter of розд. II / III: the advances of groups 1–2 and the months of the levy (row 22).
+#[derive(DocFields, Debug, Clone, PartialEq)]
+pub struct QuarterAdvanceLine {
+    #[field(label = "Квартал", read_only)]
+    pub quarter: Option<i64>,
+    #[field(label = "Група", read_only)]
+    pub group: Option<i64>,
+    #[field(label = "Авансові внески ЄП, грн", read_only, default)]
+    pub single_tax_advance: Amount,
+    #[field(
+        label = "Місяці військового збору (ряд. 22)",
+        read_only,
+        hint = "Місяці, за які нараховано військовий збір платника груп 1–2"
+    )]
+    pub levy_months: Option<String>,
+}
+
 /// The table parts of a declaration. The label of the КВЕД follows the form ([`super::meta`]).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct DeclarationTables {
@@ -193,6 +225,8 @@ pub struct DeclarationTables {
     pub rows: Vec<DeclRowLine>,
     #[table(label = "Види діяльності, за якими отримано дохід (ряд. 10)")]
     pub kveds: Vec<DeclKvedLine>,
+    #[table(label = "Розділ II–III: внески за кварталами")]
+    pub advances: Vec<QuarterAdvanceLine>,
     #[table(label = "Додаток 1: ЄСВ за себе")]
     pub esv_annex: Vec<EsvAnnexLine>,
 }

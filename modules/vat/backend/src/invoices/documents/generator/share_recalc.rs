@@ -12,9 +12,11 @@
 //! conventional codes of the reasons of adjustment of ДПС, Порядок № 1307 п. 23 — the directory
 //! read in the text of «Дебет-Кредит» 24.09.2021, перевірити на tax.gov.ua).
 
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Link, TypedRow};
+use module_sdk_ledger::vat::VatRates;
 
+use super::lookup::kept;
 use super::rows::{build_rows, set_sums};
 use super::templates::{Template, invoice_templates};
 use super::{Generator, Skipped};
@@ -22,10 +24,11 @@ use super::{Generator, Skipped};
 use crate::invoices::documents::TAX_ADJUSTMENT;
 use crate::invoices::documents::rows::{self as doc_rows, AdjustmentRow, InvoiceRow, ROWS};
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
+use crate::invoices::documents::tax_adjustment::groups::by_invoices;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::model::codes::{AdjustmentKind, AdjustmentReason, RowReason};
 use crate::model::rates::ua_date;
-use crate::vat_return::share_recalc::{self, RECALC_ROWS};
+use crate::vat_return::share_recalc::{self, RECALC_ROWS, ShareRecalcHeader, ShareRecalcRow};
 
 /// The change of a consolidated tax invoice at one rate: the volume and the VAT (absolute values),
 /// and the same for each of its purchases (`(document of the credit, base, vat)`; if empty, the
@@ -37,8 +40,69 @@ struct RateChange {
     purchases: Vec<(Id, Amount, Amount)>,
 }
 
-/// The changes of an invoice, by rate.
-type ByRate = Vec<RateChange>;
+/// The changes of a consolidated tax invoice that go one way: one adjustment.
+struct InvoiceChange {
+    invoice: Id,
+    increase: bool,
+    by_rate: Vec<RateChange>,
+}
+
+impl InvoiceChange {
+    /// The adjustment of `done` to the same invoice that goes the same way.
+    fn drawn_in<'d>(&self, done: &'d [Document]) -> Result<Option<&'d Document>> {
+        let h = TaxAdjustmentHeader::F;
+        let same = kept(done.iter(), |d| {
+            let invoice = d.header.read(h.tax_invoice)?.map(|r| r.id());
+            Ok(invoice == Some(self.invoice)
+                && d.header.read(h.kind)? == Some(kind_of(self.increase)))
+        })?;
+        Ok(same.into_iter().next())
+    }
+}
+
+fn kind_of(increase: bool) -> AdjustmentKind {
+    if increase {
+        AdjustmentKind::Increase
+    } else {
+        AdjustmentKind::Decrease
+    }
+}
+
+/// The changes of the consolidated tax invoices in the rows of a recalculation, in the order of its
+/// rows.
+fn changes_of(ctx: &ReadCtx<'_>, recalc: &Document) -> Result<Vec<InvoiceChange>> {
+    let plan = share_recalc::plan_of(ctx, recalc)?;
+    let mut changes: Vec<InvoiceChange> = Vec::new();
+    for r in recalc.rows(RECALC_ROWS.name()) {
+        let Some(invoice) = r.get_id("taxInvoice")? else {
+            continue;
+        };
+        let (base, vat) = (r.get_amount("baseDelta")?, r.get_amount("vatDelta")?);
+        if vat.is_zero() && base.is_zero() {
+            continue;
+        }
+        let increase = vat.is_positive() || (vat.is_zero() && base.is_positive());
+        let rate = r.text_at(ShareRecalcRow::F.vat_rate)?;
+        let change = RateChange {
+            purchases: purchases_of(&plan, invoice, &rate, base, vat, increase),
+            rate,
+            base: base.abs(),
+            vat: vat.abs(),
+        };
+        let known = changes
+            .iter_mut()
+            .find(|c| c.invoice == invoice && c.increase == increase);
+        match known {
+            Some(c) => c.by_rate.push(change),
+            None => changes.push(InvoiceChange {
+                invoice,
+                increase,
+                by_rate: vec![change],
+            }),
+        }
+    }
+    Ok(changes)
+}
 
 /// The change of each purchase in a recalculation row (`row` of the invoice `invoice` at `rate`,
 /// with signed `base` and `vat`) as the recalculation computes it now, when the changes add up to
@@ -83,7 +147,7 @@ impl Generator<'_, '_> {
     /// another.
     fn rows_by_purchase(
         &self,
-        rates: &engine::vat::VatRates,
+        rates: &VatRates,
         own: &[Template],
         purchases: &[(Id, Amount, Amount)],
     ) -> Result<Option<Vec<Row>>> {
@@ -122,147 +186,108 @@ impl Generator<'_, '_> {
     }
 
     pub(super) fn share_recalculation(&mut self, period: Period) -> Result<()> {
-        let rates = engine::vat::VatRates::on(&self.ctx.read(), period.last_day())?;
-        let recalcs = share_recalc::posted_in(
-            &self.ctx.read(),
-            &self.org,
-            period.first_day(),
-            period.last_day(),
-        )?;
-        for recalc in recalcs {
-            let done =
-                share_recalc::adjustments_of(&self.ctx.read(), &self.org, &AnyDocRef(recalc.id))?;
-            let plan = share_recalc::plan_of(&self.ctx.read(), &recalc)?;
-            // (invoice, increase) → the change by rate
-            let mut changes: Vec<((Id, bool), ByRate)> = Vec::new();
-            for r in recalc.rows(RECALC_ROWS.name()) {
-                let (Some(invoice), base, vat) = (
-                    r.get_id("taxInvoice")?,
-                    r.get_amount("baseDelta")?,
-                    r.get_amount("vatDelta")?,
-                ) else {
-                    continue;
-                };
-                if vat.is_zero() && base.is_zero() {
-                    continue;
-                }
-                let increase = vat.is_positive() || (vat.is_zero() && base.is_positive());
-                let key = (invoice, increase);
-                let rate = r.text_at(share_recalc::ShareRecalcRow::F.vat_rate)?;
-                let item = RateChange {
-                    purchases: purchases_of(&plan, invoice, &rate, base, vat, increase),
-                    rate,
-                    base: base.abs(),
-                    vat: vat.abs(),
-                };
-                match changes.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, list)) => list.push(item),
-                    None => changes.push((key, vec![item])),
-                }
-            }
-            let h = TaxAdjustmentHeader::F;
-            for ((invoice_id, increase), by_rate) in changes {
-                let kind = if increase {
-                    AdjustmentKind::Increase
-                } else {
-                    AdjustmentKind::Decrease
-                };
-                if let Some(d) = super::lookup::kept(done.iter(), |d| {
-                    Ok(
-                        d.header.read(h.tax_invoice)?.map(|r| r.id()) == Some(invoice_id)
-                            && d.header.read(h.kind)? == Some(kind),
-                    )
-                })?
-                .into_iter()
-                .next()
-                {
+        let rates = VatRates::on(&self.ctx.read(), period.last_day())?;
+        let (from, to) = (period.first_day(), period.last_day());
+        for recalc in share_recalc::posted_in(&self.ctx.read(), &self.org, from, to)? {
+            let source = AnyDocRef(recalc.id);
+            let done = share_recalc::adjustments_of(&self.ctx.read(), &self.org, &source)?;
+            for change in changes_of(&self.ctx.read(), &recalc)? {
+                if let Some(drawn) = change.drawn_in(&done)? {
                     self.result.skipped.push(Skipped {
                         reason: format!(
                             "Розрахунок коригування {} до зведеної ПН за перерахунком частки уже складено",
-                            d.number
+                            drawn.number
                         ),
                         source_document: recalc.id,
-                        doc_id: Some(d.id),
+                        doc_id: Some(drawn.id),
                     });
                     continue;
                 }
-                let invoice = self.ctx.document(&invoice_id)?;
-                let templates = invoice_templates(&invoice)?;
-                let mut rows = Vec::new();
-                for c in by_rate {
-                    let own: Vec<_> = templates
-                        .iter()
-                        .filter(|t| t.rate == c.rate)
-                        .cloned()
-                        .collect();
-                    if own.is_empty() {
-                        let mut row = Row::new();
-                        doc_rows::set_taken(
-                            &mut row,
-                            InvoiceRow::F.description,
-                            "ПЗ за п. 199.1 ПКУ: перерахунок частки (п. 199.4 ПКУ)".to_string(),
-                        );
-                        set_sums(&mut row, &c.rate, c.base, c.vat);
-                        rows.push(row);
-                    } else if let Some(by_purchase) =
-                        self.rows_by_purchase(&rates, &own, &c.purchases)?
-                    {
-                        rows.extend(by_purchase);
-                    } else {
-                        // The recalculation changes the base of the rows: every row is a group of
-                        // п. 23 Порядку № 1307, that is, the row of the invoice with «−» and the
-                        // new row with the new volume and VAT.
-                        rows.extend(build_rows(&rates, own, c.base + c.vat, c.vat, false)?);
-                    }
-                }
-                // Like the rows of the consolidated invoice, these have no quantity and no price.
-                if crate::invoices::documents::tax_adjustment::groups::by_invoices(&invoice)? {
-                    for r in rows.iter_mut() {
-                        r.unset(InvoiceRow::F.qty);
-                        r.unset(InvoiceRow::F.price);
-                    }
-                }
-                for r in rows.iter_mut() {
-                    doc_rows::set(r, AdjustmentRow::F.reason_code, RowReason::Consolidated1991);
-                }
-                let mut doc = Document::new(TAX_ADJUSTMENT, self.org, recalc.date);
-                doc_rows::set(
-                    &mut doc.header,
-                    h.tax_invoice,
-                    engine::typed::Link::new(invoice.id),
-                );
-                doc_rows::set(&mut doc.header, h.kind, kind);
-                doc_rows::set(&mut doc.header, h.reason, AdjustmentReason::Other);
-                if let Some(cp) = invoice.header.read(TaxInvoiceHeader::F.counterparty)? {
-                    doc_rows::set(&mut doc.header, h.counterparty, cp);
-                }
-                doc_rows::set(
-                    &mut doc.header,
-                    h.source_document,
-                    engine::typed::Link::new(recalc.id),
-                );
-                doc.based_on = Some(invoice.id);
-                doc.comment = format!(
-                    "Перерахунок частки використання за п. 199.4 ПКУ за {} рік ({} від {}): {} ПЗ зведеної ПН {} від {}; частка оподатковуваних операцій {} %",
-                    chrono::Datelike::year(&recalc.date),
-                    recalc.number,
-                    ua_date(recalc.date),
-                    if increase {
-                        "збільшення"
-                    } else {
-                        "зменшення"
-                    },
-                    invoice.number,
-                    ua_date(invoice.date),
-                    recalc
-                        .header
-                        .text_at(share_recalc::ShareRecalcHeader::F.actual_share)?
-                        .replace('.', ",")
-                );
-                *doc.rows_mut(ROWS) = rows;
+                let invoice = self.ctx.document(&change.invoice)?;
+                let rows = self.recalculated_rows(&rates, &invoice, &change.by_rate)?;
+                let doc = self.recalculation_draft(&recalc, &invoice, change.increase, rows)?;
                 self.save(doc)?;
             }
         }
         Ok(())
+    }
+
+    /// The rows of the adjustment to `invoice`.
+    fn recalculated_rows(
+        &self,
+        rates: &VatRates,
+        invoice: &Document,
+        by_rate: &[RateChange],
+    ) -> Result<Vec<Row>> {
+        let templates = invoice_templates(invoice)?;
+        let mut rows = Vec::new();
+        for c in by_rate {
+            let own: Vec<Template> = templates
+                .iter()
+                .filter(|t| t.rate == c.rate)
+                .cloned()
+                .collect();
+            if own.is_empty() {
+                let words = "ПЗ за п. 199.1 ПКУ: перерахунок частки (п. 199.4 ПКУ)".to_string();
+                let mut row = Row::new();
+                doc_rows::set_taken(&mut row, InvoiceRow::F.description, words);
+                set_sums(&mut row, &c.rate, c.base, c.vat);
+                rows.push(row);
+            } else if let Some(by_purchase) = self.rows_by_purchase(rates, &own, &c.purchases)? {
+                rows.extend(by_purchase);
+            } else {
+                // The recalculation changes the base of the rows: every row is a group of п. 23
+                // Порядку № 1307, that is, the row of the invoice with «−» and the new row with the
+                // new volume and VAT.
+                rows.extend(build_rows(rates, own, c.base + c.vat, c.vat, false)?);
+            }
+        }
+
+        // Like the rows of the consolidated invoice, these have no quantity and no price.
+        let without_quantity = by_invoices(invoice)?;
+        for r in &mut rows {
+            if without_quantity {
+                r.unset(InvoiceRow::F.qty);
+                r.unset(InvoiceRow::F.price);
+            }
+            doc_rows::set(r, AdjustmentRow::F.reason_code, RowReason::Consolidated1991);
+        }
+        Ok(rows)
+    }
+
+    fn recalculation_draft(
+        &self,
+        recalc: &Document,
+        invoice: &Document,
+        increase: bool,
+        rows: Vec<Row>,
+    ) -> Result<Document> {
+        let h = TaxAdjustmentHeader::F;
+        let mut doc = Document::new(TAX_ADJUSTMENT, self.org, recalc.date);
+        doc_rows::set(&mut doc.header, h.tax_invoice, Link::new(invoice.id));
+        doc_rows::set(&mut doc.header, h.kind, kind_of(increase));
+        doc_rows::set(&mut doc.header, h.reason, AdjustmentReason::Other);
+        if let Some(cp) = invoice.header.read(TaxInvoiceHeader::F.counterparty)? {
+            doc_rows::set(&mut doc.header, h.counterparty, cp);
+        }
+        doc_rows::set(&mut doc.header, h.source_document, Link::new(recalc.id));
+        doc.based_on = Some(invoice.id);
+        let share = recalc.header.text_at(ShareRecalcHeader::F.actual_share)?;
+        doc.comment = format!(
+            "Перерахунок частки використання за п. 199.4 ПКУ за {} рік ({} від {}): {} ПЗ зведеної ПН {} від {}; частка оподатковуваних операцій {} %",
+            chrono::Datelike::year(&recalc.date),
+            recalc.number,
+            ua_date(recalc.date),
+            if increase {
+                "збільшення"
+            } else {
+                "зменшення"
+            },
+            invoice.number,
+            ua_date(invoice.date),
+            share.replace('.', ",")
+        );
+        *doc.rows_mut(ROWS) = rows;
+        Ok(doc)
     }
 }

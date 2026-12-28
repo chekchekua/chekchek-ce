@@ -11,12 +11,12 @@
 //!   restructuring) has less due within 12 months than 611 holds, the rest becomes long-term again,
 //!   Дт 611 Кт 50x (НП(С)БО 1 розд. II п. 4).
 //! * For contracts with financial terms, the target comes from the finance module (the port
-//!   `engine::ports::DebtSettlement`): the principal of the schedule in force that is due within 12
-//!   months. This covers long-term loans in a currency (502/504/506 → 612, in the currency, after
-//!   the revaluation of step 10), lease liabilities (531/532 → 611) and other long-term liabilities
-//!   (55 → 611) too. Here the difference also moves in both directions (a new schedule after an
-//!   early repayment or a restructuring returns the part that is no longer due within 12 months: Дт
-//!   611 Кт 50x).
+//!   `module_sdk_ledger::ports::DebtSettlement`): the principal of the schedule in force that is
+//!   due within 12 months. This covers long-term loans in a currency (502/504/506 → 612, in the
+//!   currency, after the revaluation of step 10), lease liabilities (531/532 → 611) and other
+//!   long-term liabilities (55 → 611) too. Here the difference also moves in both directions (a new
+//!   schedule after an early repayment or a restructuring returns the part that is no longer due
+//!   within 12 months: Дт 611 Кт 50x).
 //! * A long-term loan without a schedule is listed at the year end, so that the accountant checks
 //!   its current part.
 //!
@@ -26,21 +26,24 @@
 //! months after the balance date.
 
 use crate::rules::notices::ClosingNotice;
-use engine::acc;
-use engine::kinds::{Contract, Counterparty};
-use engine::notice::Notice;
-use engine::platform::closing::StepKind;
-use engine::prelude::*;
-use engine::typed::Ref;
-use kernel::CurAmount;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::catalog::Names;
+use module_sdk_ledger::closing::RunningTotal;
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::norms::keys;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::ports::{CurrentPortion, DebtSettlement};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Account;
 
-use crate::documents::current_schedules;
+use crate::documents::{ScheduleItem, current_schedules};
 use crate::domain::format::money;
-use engine::closing::StepRecompute;
-use engine::closing::gl::end_of;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::closing::gl::end_of;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// The step `closing.liabilities_reclassification` (92).
     pub LiabilitiesReclassificationStep = "closing.liabilities_reclassification"
 );
@@ -85,8 +88,8 @@ pub const CURRENT_PORTION_RECLASSIFIED: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since("0.8.0")
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 
@@ -110,6 +113,11 @@ impl ClosingStep for LiabilitiesReclassification {
         POSTS_TO
     }
 
+    fn running_total(&self, _period: Period) -> RunningTotal {
+        // The current part on the date less what is on the accounts of class 6.
+        RunningTotal::OfBooks
+    }
+
     fn scope(&self) -> StepScope {
         StepScope::QuarterEnd
     }
@@ -122,152 +130,228 @@ impl ClosingStep for LiabilitiesReclassification {
         let date = period.last_day();
         // НП(С)БО 11 п. 4 абз. 2: «протягом дванадцяти місяців, починаючи з дати балансу». This is
         // the norm of the engine, and the port of the finance module reads the same one.
-        let months = engine::norms::keys::CURRENT_LIABILITY_MONTHS.on(&read, date)?;
-        let due_by = date
-            .checked_add_months(chrono::Months::new(months))
-            // saturate: adding the months of the horizon to a date of the books stays in the calendar
-            .unwrap_or(date);
-        let at = end_of(period);
-        let names = read.names();
+        let months = keys::CURRENT_LIABILITY_MONTHS.on(&read, date)?;
+        let mut review = Review {
+            read: &read,
+            org,
+            date,
+            at: end_of(period),
+            months,
+            names: read.names(),
+            portions: match read.port::<dyn DebtSettlement>() {
+                Some(service) => service.current_portions(&read, org, date)?,
+                None => Vec::new(),
+            },
+            schedules: Vec::new(),
+            moved: Amount::ZERO,
+            returned: Amount::ZERO,
+        };
+
         let mut out = StepOutcome::default();
-        let portions = match read.port::<dyn engine::ports::DebtSettlement>() {
-            Some(service) => service.current_portions(&read, org, date)?,
-            None => Vec::new(),
-        };
-        let mut moved = Amount::ZERO;
-        let mut returned = Amount::ZERO;
-        for p in &portions {
-            if let Some(e) = finance_entry(&read, org, date, at, p)? {
-                if e.dr == p.current_account {
-                    returned += e.amount;
-                } else {
-                    moved += e.amount;
-                }
-                out.movements.entry(e.content(format!(
-                    "Перекласифікація поточної частини довгострокової заборгованості: {}, {} (погашення до {})",
-                    names.get(&p.counterparty.to_string()),
-                    names.get(&p.contract.to_string()),
-                    kernel::format_date_ua(
-                        due_by
-                    )
-                )));
-            }
-        }
-        let financial = |cp: Ref<Counterparty>, contract: Ref<Contract>| {
-            portions
-                .iter()
-                .any(|p| p.counterparty == cp.id() && p.contract == contract.id())
-        };
-        let schedules: Vec<_> = current_schedules(&read, org, date)?
-            .into_iter()
-            .filter(|s| !financial(s.counterparty, s.contract))
-            .collect();
-        for s in &schedules {
-            let q = |account: &str| {
-                AccountQuery::new(account)
-                    .sub(0, s.counterparty.id())
-                    .sub(1, s.contract.id())
-            };
-            let long = -read.account_net(org, &q(s.account.code()), at)?;
-            let current = (-read.account_net(org, &q(CURRENT_PART), at)?).max_of(Amount::ZERO);
-            let due = s.due_within(date, months);
-            let diff = due - current;
-            // If more is due within 12 months, Дт 50x Кт 611; if less (a new schedule after a
-            // restructuring), the rest of 611 becomes long-term again, Дт 611 Кт 50x.
-            let current_part = acc::CURRENT_PORTION_OF_LONG_TERM_DEBT_UAH.account();
-            let (from, to, amount) = if diff.is_positive() {
-                (
-                    s.account.clone(),
-                    current_part,
-                    diff.min_of(long.max_of(Amount::ZERO)),
-                )
-            } else {
-                (current_part, s.account.clone(), (-diff).min_of(current))
-            };
-            if amount.is_zero() {
-                continue;
-            }
-            if from.code() == CURRENT_PART {
-                returned += amount;
-            } else {
-                moved += amount;
-            }
-            let subs = [s.counterparty.id().to_string(), s.contract.id().to_string()];
-            out.movements.entry(
-                GlEntry::between(from, to, amount)
-                    .dr_subs(subs.clone())
-                    .cr_subs(subs)
-                    .content(format!(
-                        "Перекласифікація поточної частини довгострокової заборгованості: {}, {} (погашення до {})",
-                        names.get(&s.counterparty.id().to_string()),
-                        names.get(&s.contract.id().to_string()),
-                        kernel::format_date_ua(
-                            due_by
-                        )
-                    )),
-            );
-        }
-        if !returned.is_zero() {
-            out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::LiabilitiesReturned,
-                format!(
-                    "Поточна частина зменшилась за новим графіком: {} знову довгострокова заборгованість — погашення пізніше 12 місяців після {}",
-                    money(returned),
-                    kernel::format_date_ua(date)
-                ))));
-        }
-        if !moved.is_zero() {
-            out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::LiabilitiesReclassified,
-                format!(
-                    "До поточної заборгованості за довгостроковими зобов'язаннями (611) перенесено {} — погашення протягом 12 місяців після {}",
-                    money(moved),
-                    kernel::format_date_ua(date)
-                ))));
-        }
+        review.financial_contracts(&mut out)?;
+        review.scheduled_contracts(&mut out)?;
+        review.totals(&mut out);
         if period.is_year_end() {
-            for row in
-                read.account_balance(org, &AccountQuery::new(LONG_TERM).by_subconto(2), at)?
-            {
-                if !row.net().is_negative() {
-                    continue;
-                }
-                let has_schedule = schedules.iter().any(|s| {
-                    row.sub[0].as_deref() == Some(s.counterparty.id().to_string().as_str())
-                        && row.sub[1].as_deref() == Some(s.contract.id().to_string().as_str())
-                }) || portions.iter().any(|p| {
-                    row.sub[0].as_deref() == Some(p.counterparty.to_string().as_str())
-                        && row.sub[1].as_deref() == Some(p.contract.to_string().as_str())
-                });
-                if has_schedule {
-                    continue;
-                }
-                out.diagnostics.push(
-                    Diagnostic::from(Notice::new(ClosingNotice::LoanScheduleMissing,
-                        format!(
-                            "Довгострокова заборгованість {} на рахунку {} ({}, {}) не має графіка погашення: поточну частину не перекласифіковано",
-                            money(-row.net()),
-                            row.account,
-                            names.opt(row.sub[0].as_deref()),
-                            names.opt(row.sub[1].as_deref())
-                        )))
-                    .cause("У балансі частина довгострокового зобов'язання, що погашається протягом 12 місяців після дати балансу, є поточним зобов'язанням (рядок 1610)")
-                    .link(super::links::account_card(
-                        org,
-                        period.year_start().first_day(),
-                        date,
-                        &row.account,
-                    )),
-                );
-            }
+            review.without_schedule(period, &mut out)?;
         }
+
         out.skipped = out.movements.is_empty();
         Ok(out)
     }
 }
 
-/// The target of the current part of a financial contract, in the currency of the contract
-/// (hryvnias for a contract in hryvnias): the port gives it as a `CurAmount`.
-fn portion_target(p: &engine::ports::CurrentPortion) -> Result<CurAmount> {
-    Ok(p.target)
+/// The review of the long-term liabilities on a balance date.
+struct Review<'a, 'c> {
+    read: &'a ReadCtx<'c>,
+    org: &'a Id,
+    date: Date,
+    /// The end of the balance date.
+    at: MomentBound,
+    /// The horizon of the current liabilities.
+    months: u32,
+    names: Names<'a>,
+    /// The current parts of the contracts of the finance module.
+    portions: Vec<CurrentPortion>,
+    /// The schedules of the other contracts.
+    schedules: Vec<ScheduleItem>,
+    /// The amounts moved to the current part and back.
+    moved: Amount,
+    returned: Amount,
+}
+
+impl Review<'_, '_> {
+    /// The entries of the contracts whose current part the finance module knows.
+    fn financial_contracts(&mut self, out: &mut StepOutcome) -> Result<()> {
+        for p in &self.portions {
+            let Some(e) = finance_entry(self.read, self.org, self.date, self.at, p)? else {
+                continue;
+            };
+            if e.dr == p.current_account {
+                self.returned += e.amount;
+            } else {
+                self.moved += e.amount;
+            }
+            out.movements
+                .entry(e.content(self.content(Loan::of_portion(p))));
+        }
+        Ok(())
+    }
+
+    /// The entries of the contracts with a posted schedule that the finance module does not have.
+    fn scheduled_contracts(&mut self, out: &mut StepOutcome) -> Result<()> {
+        self.schedules = current_schedules(self.read, self.org, self.date)?
+            .into_iter()
+            .filter(|s| !self.is_financial(s))
+            .collect();
+
+        for s in &self.schedules {
+            let Some((from, to, amount)) = self.change_by_schedule(s)? else {
+                continue;
+            };
+            if from.code() == CURRENT_PART {
+                self.returned += amount;
+            } else {
+                self.moved += amount;
+            }
+            let loan = Loan::of_schedule(s);
+            let subs = [loan.counterparty.to_string(), loan.contract.to_string()];
+            out.movements.entry(
+                GlEntry::between(from, to, amount)
+                    .dr_subs(subs.clone())
+                    .cr_subs(subs)
+                    .content(self.content(loan)),
+            );
+        }
+        Ok(())
+    }
+
+    fn is_financial(&self, s: &ScheduleItem) -> bool {
+        self.portions
+            .iter()
+            .any(|p| Loan::of_portion(p) == Loan::of_schedule(s))
+    }
+
+    /// The debit account, the credit account and the amount that bring 611 to the part of the
+    /// schedule due within the horizon. If more is due, Дт 50x Кт 611; if less (a new schedule after
+    /// a restructuring), the rest of 611 becomes long-term again, Дт 611 Кт 50x.
+    fn change_by_schedule(&self, s: &ScheduleItem) -> Result<Option<(Account, Account, Amount)>> {
+        let query = |account: &str| {
+            AccountQuery::new(account)
+                .sub(0, s.counterparty.id())
+                .sub(1, s.contract.id())
+        };
+        let long = -self
+            .read
+            .account_net(self.org, &query(s.account.code()), self.at)?;
+        let current = -self
+            .read
+            .account_net(self.org, &query(CURRENT_PART), self.at)?;
+        let current = current.max_of(Amount::ZERO);
+        let diff = s.due_within(self.date, self.months) - current;
+
+        let current_part = acc::CURRENT_PORTION_OF_LONG_TERM_DEBT_UAH.account();
+        let (from, to, amount) = if diff.is_positive() {
+            let available = long.max_of(Amount::ZERO);
+            (s.account.clone(), current_part, diff.min_of(available))
+        } else {
+            (current_part, s.account.clone(), (-diff).min_of(current))
+        };
+        Ok((!amount.is_zero()).then_some((from, to, amount)))
+    }
+
+    fn content(&self, loan: Loan) -> String {
+        let due_by = self
+            .date
+            .checked_add_months(chrono::Months::new(self.months))
+            // saturate: adding the months of the horizon to a date of the books stays in the calendar
+            .unwrap_or(self.date);
+        format!(
+            "Перекласифікація поточної частини довгострокової заборгованості: {}, {} (погашення до {})",
+            self.names.get(&loan.counterparty.to_string()),
+            self.names.get(&loan.contract.to_string()),
+            module_sdk_ledger::kernel::format_date_ua(due_by)
+        )
+    }
+
+    fn totals(&self, out: &mut StepOutcome) {
+        if !self.returned.is_zero() {
+            out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::LiabilitiesReturned,
+                format!(
+                    "Поточна частина зменшилась за новим графіком: {} знову довгострокова заборгованість — погашення пізніше 12 місяців після {}",
+                    money(self.returned),
+                    module_sdk_ledger::kernel::format_date_ua(self.date)
+                ))));
+        }
+        if !self.moved.is_zero() {
+            out.diagnostics.push(Diagnostic::from(Notice::new(ClosingNotice::LiabilitiesReclassified,
+                format!(
+                    "До поточної заборгованості за довгостроковими зобов'язаннями (611) перенесено {} — погашення протягом 12 місяців після {}",
+                    money(self.moved),
+                    module_sdk_ledger::kernel::format_date_ua(self.date)
+                ))));
+        }
+    }
+
+    /// The warnings about the long-term loans that have neither a schedule nor a contract of the
+    /// finance module.
+    fn without_schedule(&self, period: Period, out: &mut StepOutcome) -> Result<()> {
+        let query = AccountQuery::new(LONG_TERM).by_subconto(2);
+        for row in self.read.account_balance(self.org, &query, self.at)? {
+            if !row.net().is_negative() || self.has_schedule(&row) {
+                continue;
+            }
+            out.diagnostics.push(
+                Diagnostic::from(Notice::new(ClosingNotice::LoanScheduleMissing,
+                    format!(
+                        "Довгострокова заборгованість {} на рахунку {} ({}, {}) не має графіка погашення: поточну частину не перекласифіковано",
+                        money(-row.net()),
+                        row.account,
+                        self.names.opt(row.sub[0].as_deref()),
+                        self.names.opt(row.sub[1].as_deref())
+                    )))
+                .cause("У балансі частина довгострокового зобов'язання, що погашається протягом 12 місяців після дати балансу, є поточним зобов'язанням (рядок 1610)")
+                .link(super::links::account_card(
+                    self.org,
+                    period.year_start().first_day(),
+                    self.date,
+                    &row.account,
+                )),
+            );
+        }
+        Ok(())
+    }
+
+    fn has_schedule(&self, row: &AccBalanceRow) -> bool {
+        let of = |loan: Loan| {
+            row.sub[0].as_deref() == Some(loan.counterparty.to_string().as_str())
+                && row.sub[1].as_deref() == Some(loan.contract.to_string().as_str())
+        };
+        self.schedules.iter().any(|s| of(Loan::of_schedule(s)))
+            || self.portions.iter().any(|p| of(Loan::of_portion(p)))
+    }
+}
+
+/// A loan: the contract and the counterparty that gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Loan {
+    counterparty: Id,
+    contract: Id,
+}
+
+impl Loan {
+    fn of_portion(p: &CurrentPortion) -> Self {
+        Loan {
+            counterparty: p.counterparty,
+            contract: p.contract,
+        }
+    }
+
+    fn of_schedule(s: &ScheduleItem) -> Self {
+        Loan {
+            counterparty: s.counterparty.id(),
+            contract: s.contract.id(),
+        }
+    }
 }
 
 /// The credit balance of a liability of a financial contract: hryvnias and the amount in the
@@ -287,9 +371,9 @@ fn finance_entry(
     org: &Id,
     date: Date,
     at: MomentBound,
-    p: &engine::ports::CurrentPortion,
+    p: &CurrentPortion,
 ) -> Result<Option<GlEntry>> {
-    let target = portion_target(p)?;
+    let target = p.target;
     let currency = target.currency();
     let balance = |account: &str, subs: &[String]| -> Result<Liability> {
         // By currency: the liability is in the single currency of its contract, so amounts in
@@ -348,8 +432,8 @@ fn finance_entry(
     };
     let chart = read.chart()?;
     let mut e = GlEntry::between(
-        engine::typed::Account::parse(from, &chart)?,
-        engine::typed::Account::parse(to, &chart)?,
+        Account::parse(from, &chart)?,
+        Account::parse(to, &chart)?,
         uah,
     )
     .dr_subs(from_subs.clone())

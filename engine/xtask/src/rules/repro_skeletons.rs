@@ -12,8 +12,8 @@ pub const RULE: Rule = Rule {
     name: "repro-skeletons",
     guarantee: "W0-6",
     about: "A YAML case of spec/cases or a test of ce/engine/app/test with the mark «ДОПИСАТИ» of the \
-            skeleton of tools/qa/repro-case.js: the methodologist writes the norm and the \
-            expectations by hand first.",
+            skeleton of tools/qa/repro-case.js: the norm and the expectations are written \
+            by hand first.",
     run,
     gate: Gate::Everywhere,
 };

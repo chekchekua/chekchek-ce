@@ -5,11 +5,11 @@ pub mod print {
     pub mod cash_book_sheet;
 }
 
-use engine::cash::HolderKind;
-use engine::prelude::*;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::prelude::*;
 
 use super::book::{Book, BookOf, CashBookParams, run_book};
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
 /// Касова книга.
 pub struct CashBook;

@@ -2,15 +2,15 @@
 //! status: `APPROVED`, `FILED`, `SUPERSEDED` or `STALE` (the ledger of the period changed or a
 //! month was reopened after the approval).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 use serde::Serialize;
 
 use crate::queries::package::{RunState, effective_status};
 use crate::queries::store;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct RunsInput {
         org: ["required", "uuid"],
@@ -33,10 +33,11 @@ pub struct RunRow {
     pub status: RunState,
     /// The status stored with the snapshot.
     pub stored: store::RunStatus,
+    #[schemars(with = "module_sdk_ledger::usecase::refs::Timestamp")]
     pub created_at: String,
     pub reason: String,
-    /// The forms of the snapshot.
-    pub forms: Option<Vec<Value>>,
+    /// The codes of the forms of the snapshot; `null` when it has no list of forms.
+    pub forms: Option<Vec<String>>,
 }
 
 /// The approved sets of statements.
@@ -55,15 +56,19 @@ impl Query for ApprovalList {
     const ACCESS: Access = Access::processor("statements.packageScreen", ProcAction::View);
     const DESCRIPTION: &'static str = "Затверджена фінансова звітність (знімки) зі станом";
     const LABELS: &'static [(&'static str, &'static str)] = &[("year", "Рік")];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = RunsInput;
     type Output = RunsOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: RunsInput, ctx: &engine::ReadCtx<'_>) -> Result<RunsOutput> {
+    fn execute(
+        &self,
+        input: RunsInput,
+        ctx: &module_sdk_ledger::ReadCtx<'_>,
+    ) -> Result<RunsOutput> {
         super::require_org(ctx, &input.org)?;
         let year = match input.year {
             Some(y) => Some(super::check_year(y)?),
@@ -74,8 +79,9 @@ impl Query for ApprovalList {
             let status = effective_status(ctx, &input.org, &r)?;
             let forms = r.data.get("forms").and_then(Value::as_array).map(|f| {
                 f.iter()
-                    .filter_map(|x| x.get("form").cloned())
-                    .collect::<Vec<_>>()
+                    .filter_map(|x| x.get("form").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
             });
             out.push(RunRow {
                 id: r.id,

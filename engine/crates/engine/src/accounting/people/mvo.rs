@@ -167,17 +167,28 @@ pub fn signatory(
         };
         person_name_of_full(full)
     });
+    let position = match position_on(ctx, &item, &card, on)? {
+        Some(p) => ctx.repr(&p.to_string())?,
+        None => String::new(),
+    };
+    Ok(Some(Signatory { name, position }))
+}
+
+/// The position of the employee record `item` on `on`: from the personnel records (the port
+/// [`Staffing`]), otherwise from the card; `None` if neither names one.
+pub(super) fn position_on(
+    ctx: &dyn BoundedReads,
+    item: &crate::catalog::CatalogItem,
+    card: &super::employee::EmployeeDataDraft,
+    on: Date,
+) -> Result<Option<kernel::Id>> {
     let by_records = match (ctx.port::<dyn Staffing>(), item.org) {
         (Some(staffing), Some(org)) => {
             staffing.position_on(ctx, &org, crate::typed::Ref::new(item.id), on)?
         }
         _ => None,
     };
-    let position = match by_records.or(card.position.map(|p| p.id())) {
-        Some(p) => ctx.repr(&p.to_string())?,
-        None => String::new(),
-    };
-    Ok(Some(Signatory { name, position }))
+    Ok(by_records.or(card.position.map(|p| p.id())))
 }
 
 /// [`signatory`] for an optional reference; `None` if no person is named.

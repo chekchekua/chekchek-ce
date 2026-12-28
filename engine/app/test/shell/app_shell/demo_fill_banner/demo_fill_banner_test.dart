@@ -89,6 +89,38 @@ void main() {
     expect(strip.notice, isNotShown);
   });
 
+  // The server continues the filling when no client asks; the strip lives in
+  // the page, so F5 used to leave the accountant without a word of it.
+  for (final (state, continues) in [('RUNNING', true), ('CANCELLED', false)]) {
+    testWidgets('a page loaded again: the filling the server has $state '
+        '${continues ? 'is shown and continues' : 'stays as it is'}', (
+      tester,
+    ) async {
+      final step = Completer<Object?>();
+      final registry = asJsonMap(registryJson, 'registry');
+      final base = asJsonMap((registry['bases']! as List).first, 'base');
+      final rpc = withAuth(standardRpc(), signedIn: olegId)
+        ..onValue('infobase.list', {
+          ...registry,
+          'bases': [
+            {...base, 'seeding': _seeding(cursor: '2025-01-31', done: 1)},
+          ],
+        })
+        ..onValue('job.list', [
+          {'id': 'j1', 'method': 'demo.extend', 'state': state},
+        ])
+        ..on('infobase.demo.extend', (_) => step.future);
+      final app = await pumpApp(tester, rpc, location: '/documents');
+      await app.screen.pump(DsDuration.bannerIn);
+      expect(rpc.count('infobase.demo.extend'), continues ? 1 : 0);
+      expect(app.screen.demoFill.notice, continues ? isShown : isNotShown);
+      step.complete({
+        'seeding': _seeding(cursor: '2025-03-31', done: 3, complete: true),
+      });
+      await app.screen.settle();
+    });
+  }
+
   testWidgets('«Зупинити» cancels the operation of the server, ends the '
       'filling with the answer that runs and says how to continue', (
     tester,

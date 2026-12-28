@@ -3,9 +3,9 @@
 //! objects. This is the typed read model of the report «Відомість цінностей на відповідальному
 //! зберіганні» and of `template.balance.get`.
 
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::Ref;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Ref;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -71,8 +71,8 @@ pub fn balances(
     // Sorted in Ukrainian alphabetical order, like every list that people read by name.
     rows.sort_by_cached_key(|r| {
         (
-            engine::catalog::uk_sort_key(&r.counterparty_name),
-            engine::catalog::uk_sort_key(&r.item_name),
+            module_sdk_ledger::catalog::uk_sort_key(&r.counterparty_name),
+            module_sdk_ledger::catalog::uk_sort_key(&r.item_name),
         )
     });
     let total = rows.iter().map(|r| r.amount).sum();

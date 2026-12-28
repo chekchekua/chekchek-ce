@@ -10,8 +10,8 @@ pub mod print {
     pub mod cash_receipt_order;
 }
 
-use engine::cash::HolderKind;
-use engine::typed::FieldSet;
+use module_sdk_ledger::cash::HolderKind;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::documents::money_common::{MONEY_MOVES, MoneyDocSpec, OpAccess};
 use crate::model::ops::Op;
@@ -33,7 +33,7 @@ pub const CASH_RECEIPT: MoneyDocSpec = MoneyDocSpec {
     prefix: "ПКО-",
     holder: HolderKind::Cash,
     ops: OPS,
-    based_on: &["cash.advance_report"],
+    based_on: &["cash.bank_payment", "cash.advance_report"],
     moves: MONEY_MOVES,
     header: <model::CashReceiptHeader as FieldSet>::field_metas,
     op: OpAccess::of::<model::CashReceiptOpKind>(),

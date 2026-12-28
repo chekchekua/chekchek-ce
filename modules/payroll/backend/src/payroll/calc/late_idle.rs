@@ -13,13 +13,15 @@
 //!   is accrued, both with the month of action of the idle time;
 //! * «Залишено працівникові» — the salary of the idle days becomes the pay for the idle time in the
 //!   same amount, the regular allowances of those days stay as they are: the income and the taxes
-//!   stay (how to show an overpayment that is left is
-//!   unverified).
+//!   stay. The full pay must be kept by a document: the timesheet names the order, and the payroll
+//!   warns while it does not.
 
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
-use kernel::Hours;
-use kernel::trace::Source;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::Source;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
 
 use crate::hr::OverpaymentDecision;
 use crate::hr::{Employee, SheetHours, Timeline};
@@ -28,6 +30,7 @@ use crate::payroll::calc::late::Late;
 use crate::payroll::calc::rows::idle_rows;
 use crate::payroll::calc::salary::{RowTraces, calc_of, month_due};
 use crate::payroll::calc::{AccrualRow, Env, PayrollDocs};
+use crate::payroll::documents::piece_work::trip::worked_trip_days;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::pay_reasons as why;
 use crate::payroll::explain::salary as rule;
@@ -60,8 +63,9 @@ fn idle_days(
     Ok(out)
 }
 
-/// The worked days of the timesheet the salary by days takes: with the idle days while they are
-/// counted as worked ([`Env::with_idle_as_worked`]).
+/// The worked days of the timesheet the salary by days takes: with the days of the trips worked by
+/// piece-rate orders ([`worked_trip_days`]) and with the idle days while they are counted as worked
+/// ([`Env::with_idle_as_worked`]).
 pub(crate) fn salary_days(
     env: &Env<'_>,
     emp: &Employee,
@@ -71,6 +75,7 @@ pub(crate) fn salary_days(
     let Some(worked) = env.sheets(p)?.timesheets.worked(&emp.id, p) else {
         return Ok(None);
     };
+    let worked = worked + worked_trip_days(env, emp, tl, p)?;
     if !env.is_idle_as_worked(&emp.id, p) {
         return Ok(Some(worked));
     }
@@ -213,6 +218,11 @@ pub(crate) fn late_rows(
     match m.decision {
         Some(OverpaymentDecision::LeftToEmployee) if m.accrued > due => {
             let weights: Vec<Amount> = rows.iter().map(|(r, _)| r.amount).collect();
+            let sheets = env.sheets(a)?;
+            let ground = match sheets.timesheets.idle_order(&emp.id, a) {
+                Some(order) => format!("рішення в табелі, {order}"),
+                None => "рішення в табелі".to_string(),
+            };
             for ((row, traces), amount) in rows
                 .iter_mut()
                 .zip(rules::split_by_weights(m.accrued, &weights))
@@ -220,8 +230,8 @@ pub(crate) fn late_rows(
                 // The amount is not the share of the salary any more: it is the salary accrued.
                 *traces = left_traces(amount, on);
                 row.note = format!(
-                    "Простій не з вини працівника (ст. 113 КЗпП): оклад {} грн, уже нарахований за ці дні, лишається оплатою простою — переплату залишено працівникові (рішення в табелі)",
-                    kernel::format_amount_ua(amount)
+                    "Простій не з вини працівника (ст. 113 КЗпП): оклад {} грн, уже нарахований за ці дні, лишається оплатою простою — переплату залишено працівникові ({ground})",
+                    module_sdk_ledger::kernel::format_amount_ua(amount)
                 );
                 row.amount = amount;
             }
@@ -288,7 +298,7 @@ impl IdleOverpayment {
             env.ctx,
             &env.org,
             emp.reference(),
-            MomentBound::end_of_day(kernel::dates::OPEN_END),
+            MomentBound::end_of_day(dates::OPEN_END),
             exclude,
         )?;
         for a in waiting_months(env, emp, &tl, (late, &facts, docs))? {
@@ -297,11 +307,10 @@ impl IdleOverpayment {
             };
             let over = m.accrued + m.allowances - m.due();
             let rates = Rates::of_month(env.ctx, &env.org, a)?;
-            // saturate: no rate of a Дія Сіті specialist — the general one is the rule (п. 167.1 ПКУ)
-            let pdfo = rates.diia_percent_for(emp).unwrap_or(rates.pdfo_rate);
+            let rates = rates.of_person(env.ctx, emp, a)?;
             let net = over
-                - over.percent(pdfo, kernel::Rounding::Kopeck)
-                - over.percent(rates.military_levy_rate, kernel::Rounding::Kopeck);
+                - over.percent(rates.pdfo_percent_for(emp), Rounding::Kopeck)
+                - over.percent(rates.military_levy_rate, Rounding::Kopeck);
             out.push(IdleOverpayment {
                 employee: emp.id,
                 name: emp.name.clone(),
@@ -324,7 +333,7 @@ impl IdleOverpayment {
     pub(crate) fn text(&self) -> String {
         let month = self.month.label_ua();
         let n = self.days.len();
-        let amount = |a: Amount| kernel::format_amount_ua(a);
+        let amount = |a: Amount| module_sdk_ledger::kernel::format_amount_ua(a);
         let allowances = if self.allowances.is_zero() {
             String::new()
         } else {
@@ -356,9 +365,13 @@ fn days_text(days: &[Date]) -> String {
         .iter()
         .map(|(from, to)| {
             if from == to {
-                kernel::format_date_ua(*from)
+                module_sdk_ledger::kernel::format_date_ua(*from)
             } else {
-                format!("{}–{}", from.format("%d.%m"), kernel::format_date_ua(*to))
+                format!(
+                    "{}–{}",
+                    from.format("%d.%m"),
+                    module_sdk_ledger::kernel::format_date_ua(*to)
+                )
             }
         })
         .collect::<Vec<_>>()

@@ -4,14 +4,18 @@
 mod costing_check;
 mod costing_recalculate;
 mod count_fill;
+mod count_refresh;
+mod low_value_fill;
 mod writedown_fill;
 
 pub use costing_check::{InventoryCostingCheck, VerifyCostingInput};
 pub use costing_recalculate::{CostingRecalculate, RecalculateInput};
 pub use count_fill::CountFill;
+pub use count_refresh::CountRefresh;
+pub use low_value_fill::LowValueFill;
 pub use writedown_fill::WritedownFill;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -20,10 +24,12 @@ pub const RECALCULATE: &str = "inventory.costing.recalculate";
 /// The verification of the stored cost (`inventory.costing.check`).
 pub const VERIFY_COSTING: &str = "inventory.costing.check";
 
-/// The result of a command of a document form (`inventory.count.fill`, `inventory.writedown.fill`):
-/// the document recalculated but not saved, exactly as `doc.get` returns it
-/// (`engine::actions::document_response`). The metadata of its type describe a document's body (the
-/// OpenRPC result of a form command is `Document`), so this type keeps the JSON as is.
+/// The result of a command of a document form (`inventory.count.fill`,
+/// `inventory.count.refresh`, `inventory.lowValue.fill`, `inventory.writedown.fill`): the document
+/// recalculated but not saved, exactly as `doc.get` returns it
+/// (`module_sdk_ledger::actions::document_response`). The metadata of its type describe a
+/// document's body (the OpenRPC result of a form command is `Document`), so this type keeps the
+/// JSON as is.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct FilledDocument(pub Value);
@@ -32,6 +38,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(CostingRecalculate)
         .usecase(InventoryCostingCheck)
         .usecase(CountFill)
+        .usecase(CountRefresh)
+        .usecase(LowValueFill)
         .usecase(WritedownFill);
 }
 
@@ -41,7 +49,7 @@ mod tests {
     //! same order, difference kinds that the schema lists, and schema names prefixed with the
     //! module.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     use super::FilledDocument;

@@ -1,0 +1,22 @@
+# The zone `mod-consignment` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/consignment/backend/src/calculators/off_balance.rs 1
+modules/consignment/backend/src/closing/consignment_checks.rs 1
+modules/consignment/backend/src/documents/agent_stock_writeoff/mod.rs 1
+modules/consignment/backend/src/documents/agent_stock_writeoff/print/agent_writeoff_act.rs 1
+modules/consignment/backend/src/documents/consignment_report/mod.rs 1
+modules/consignment/backend/src/documents/consignment_report/posting.rs 1
+modules/consignment/backend/src/documents/consignment_report/print/consignment_report.rs 1
+modules/consignment/backend/src/documents/consignment_return/mod.rs 1
+modules/consignment/backend/src/documents/consignment_return/print/consignment_return_waybill.rs 1
+modules/consignment/backend/src/documents/consignment_transfer/mod.rs 1
+modules/consignment/backend/src/documents/consignment_transfer/print/consignment_waybill.rs 1
+modules/consignment/backend/src/documents/derived.rs 1
+modules/consignment/backend/src/documents/min_base.rs 1
+modules/consignment/backend/src/documents/processing_receipt/invariants.rs 1
+modules/consignment/backend/src/documents/processing_receipt/posting.rs 1
+modules/consignment/backend/src/documents/processing_receipt/print/processing_receipt_act.rs 1
+modules/consignment/backend/src/registers/stock_at_agents.rs 2
+modules/consignment/backend/src/reports/agent_stock_balance.rs 1
+modules/consignment/backend/src/setup/samples.rs 1

@@ -3,20 +3,20 @@
 //! site (п. 246.4, 246.5 ПКУ). The return J0302006 has an annex for every source (п. 250.1, 250.2
 //! ПКУ).
 
-use engine::prelude::*;
-use engine::typed::{CatalogFields, Ref};
-use kernel::Katottg;
+use module_sdk_ledger::kernel::Katottg;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, Ref};
 
 use super::common::KATOTTG_PATTERN;
 use super::territorial_community::TerritorialCommunity;
 
 pub const EMISSION_SOURCE: &str = "localtax.emission_source";
 
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «Стаціонарне джерело забруднення».
     pub EmissionSource = EMISSION_SOURCE
 );
-engine::typed_catalog!(EmissionSource => EmissionSourceData);
+module_sdk_ledger::typed_catalog!(EmissionSource => EmissionSourceData);
 
 /// The card of an emission source (`emission_source.data`).
 #[derive(CatalogFields, Debug, Clone, PartialEq)]

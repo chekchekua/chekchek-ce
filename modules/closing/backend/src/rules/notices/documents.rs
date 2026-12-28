@@ -1,9 +1,9 @@
 //! Notices for the `closing` module's documents: the capital withdrawal operation and its return,
-//! the write-off of a bad debt, and the dividend payment with the profit tax advance.
+//! the write-off of a bad debt, the acts of the counts and the protocol of the commission, and the dividend payment with the profit tax advance.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// Notices for the `closing` module's documents.
     pub enum ClosingDocNotice {
         /// The base is reduced under п. 60, so the return is filed with a supplement under п. 46.4.
@@ -38,6 +38,46 @@ engine::notices! {
             norm: NoticeNorm::law("Податковий кодекс України", "пп. «ґ» пп. 14.1.11"),
             fix: Fix::field("closing.bad_debt_writeoff", "debts.badDebtSign", "Оберіть іншу ознаку безнадійної заборгованості, яка підходить для юридичної особи"),
         },
+        /// The count of a cash desk found a surplus or a shortage.
+        CashCountDifference = "closing.cash_count_difference" => NoticeSpec {
+            label: "Лишок чи нестача в касі",
+            kind: NoticeKind::Info,
+            condition: "Фактична наявність в акті інвентаризації каси не дорівнює залишку за обліком",
+            norm: NoticeNorm::law("Положення про інвентаризацію активів та зобов'язань (наказ Мінфіну № 879)", "розд. IV п. 4"),
+            fix: Fix::document("closing.cash_count", "На підставі акта створіть касовий ордер: прибутковий на лишок, видатковий на нестачу"),
+        },
+        /// The balance of a bank account differs from the statement of the bank.
+        BankCountDifference = "closing.bank_count_difference" => NoticeSpec {
+            label: "Залишок рахунку відрізняється від виписки",
+            kind: NoticeKind::Warning,
+            condition: "В акті інвентаризації коштів у банку залишок за випискою не дорівнює залишку за обліком",
+            norm: NoticeNorm::law("Положення про інвентаризацію активів та зобов'язань (наказ Мінфіну № 879)", "розд. III п. 6.3"),
+            fix: Fix::field("closing.bank_count", "bankAccounts.statementBalance", "Звірте операції виписки з документами банку: внесіть пропущені, виправте помилкові"),
+        },
+        /// The count of the settlements names a debt past the limitation period.
+        SettlementCountExpired = "closing.settlement_count_expired" => NoticeSpec {
+            label: "Заборгованість, строк позовної давності якої минув",
+            kind: NoticeKind::Info,
+            condition: "У рядку інвентаризації розрахунків з контрагентами сума «Позовна давність минула» більша за нуль",
+            norm: NoticeNorm::law("Положення про інвентаризацію активів та зобов'язань (наказ Мінфіну № 879)", "розд. III п. 7.5"),
+            fix: Fix::document("closing.settlement_count", "Спишіть дебіторську заборгованість на підставі акта, кредиторську — документом «Списання кредиторської заборгованості»"),
+        },
+        /// The act on the basis of a count leaves a debt on an account it does not write off.
+        CountDebtNotTaken = "closing.count_debt_not_taken" => NoticeSpec {
+            label: "Борг з акта інвентаризації, якого списання не взяло",
+            kind: NoticeKind::Warning,
+            condition: "В акті інвентаризації, на підставі якого введено списання, є дебіторська заборгованість до списання на рахунку поза групами 34, 36, 37, і сальдо за нею ще не закрито",
+            norm: NoticeNorm::law("НП(С)БО 10 «Дебіторська заборгованість»", "п. 11"),
+            fix: Fix::document("manual_operation", "Спишіть цю заборгованість ручною операцією на рахунок 944"),
+        },
+        /// The head approved the protocol later than the fifth working day after the counts.
+        CountProtocolApprovedLate = "closing.count_protocol_approved_late" => NoticeSpec {
+            label: "Протокол інвентаризації затверджено із запізненням",
+            kind: NoticeKind::Warning,
+            condition: "Дата затвердження протоколу пізніша за п'ятий робочий день після завершення інвентаризації",
+            norm: NoticeNorm::law("Положення про інвентаризацію активів та зобов'язань (наказ Мінфіну № 879)", "розд. IV п. 2"),
+            fix: Fix::field("closing.count_protocol", "approvedOn", "Перевірте дату затвердження протоколу керівником і дату завершення інвентаризації"),
+        },
         /// The funds are returned in the year of the operation: the tax is not reduced.
         ReturnSameYear = "closing.return_same_year" => NoticeSpec {
             label: "Кошти повернуто в році операції — податок не зменшено",
@@ -60,7 +100,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Платник на загальних умовах виплачує дивіденди юридичній особі, а об'єкт оподаткування року прибутку не вказано",
             norm: NoticeNorm::law("Податковий кодекс України", "пп. 57.1-1.2"),
-            fix: Fix::field_with(engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(), "profitTaxObject", "Вкажіть об'єкт оподаткування року, прибуток якого розподіляють (рядок 04 декларації)"),
+            fix: Fix::field_with(module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(), "profitTaxObject", "Вкажіть об'єкт оподаткування року, прибуток якого розподіляють (рядок 04 декларації)"),
         },
         /// The dividends have no posted decision and the books do not hold them.
         DividendAdvanceNotComputed = "closing.dividend_advance_not_computed" => NoticeSpec {
@@ -68,7 +108,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Платник на загальних умовах виплачує дивіденди юридичній особі, а внеску з них не нараховано: першу виплату проведено без об'єкта оподаткування року або проведеного рішення немає, а даних бракує (не вказано об'єкт, серед учасників з боргом є фізичні особи)",
             norm: NoticeNorm::law("Податковий кодекс України", "пп. 57.1-1.2"),
-            fix: Fix::document_with(engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(), "Вкажіть об'єкт оподаткування року прибутку або порахуйте внесок за протоколом зборів й сплатіть його видом «Авансовий внесок при виплаті дивідендів»"),
+            fix: Fix::document_with(module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(), "Вкажіть об'єкт оподаткування року прибутку або порахуйте внесок за протоколом зборів й сплатіть його видом «Авансовий внесок при виплаті дивідендів»"),
         },
         /// The advance payment of the profit tax is due at the payment of dividends.
         DividendAdvanceDue = "closing.dividend_advance_due" => NoticeSpec {
@@ -76,7 +116,7 @@ engine::notices! {
             kind: NoticeKind::Warning,
             condition: "Виплата дивідендів юридичним особам перевищує об'єкт оподаткування року прибутку (або податок за рік не сплачено): авансовий внесок більший за нуль",
             norm: NoticeNorm::law("Податковий кодекс України", "пп. 57.1-1.2"),
-            fix: Fix::document_with(engine::caps::Cap::MoneyPayment(engine::cash::HolderKind::Bank).code(), "Сплатіть авансовий внесок з податку на прибуток до або одночасно з виплатою дивідендів"),
+            fix: Fix::document_with(module_sdk_ledger::caps::Cap::MoneyPayment(module_sdk_ledger::cash::HolderKind::Bank).code(), "Сплатіть авансовий внесок з податку на прибуток до або одночасно з виплатою дивідендів"),
         },
     }
 }

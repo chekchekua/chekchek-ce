@@ -36,7 +36,8 @@
 //! * **A module the build lacks** ([`WriteCtx::guard_absent_authors`], the mode «модуль
 //!   відсутній»): a row written by a module that the build does not have is never deleted or
 //!   replaced. A repost, an unposting or a replay that would drop it is rejected, naming the module
-//!   and its version. Any other version difference (an older or a newer version of a module that
+//!   and its version. A month with such rows of a regulated module is neither closed nor reopened
+//!   ([`crate::ctx::ReadCtx::absent_author_of_month`]). Any other version difference (an older or a newer version of a module that
 //!   the build has) rejects nothing.
 
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ use crate::ctx::WriteCtx;
 use crate::error::{Error, Result};
 use crate::platform::ledger::info::InfoWriter;
 use crate::platform::manifest::ModuleId;
+use crate::platform::modules_seen;
 
 /// The version of the module that wrote a row: the id of its row in `sys_core_module_versions`.
 /// Made only by the writers of the platform ([`WriteCtx::author_of`]).
@@ -106,6 +108,51 @@ impl crate::ctx::ReadCtx<'_> {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The regulated module the build lacks (the mode «модуль відсутній») that wrote rows of the
+    /// books of `org` in the month `period`: its entries, its movements, the information register
+    /// records of its documents. `None` if there is none; nothing is read when the build has every
+    /// module of the database.
+    pub(crate) fn absent_author_of_month(
+        &self,
+        org: &Id,
+        period: kernel::Period,
+    ) -> Result<Option<ModuleRef>> {
+        let absent = modules_seen::absent_ledger(self.conn(), self.app())?;
+        if absent.is_empty() {
+            return Ok(None);
+        }
+        let codes =
+            serde_json::Value::from(absent.iter().map(|m| m.code.as_str()).collect::<Vec<_>>())
+                .to_string();
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT v.code, v.version, coalesce(m.label, v.code)
+               FROM sys_core_module_versions v
+               LEFT JOIN sys_core_modules m ON m.code = v.code
+              WHERE v.code IN (SELECT value FROM json_each(?4))
+                AND (EXISTS (SELECT 1 FROM led_core_gl_entries
+                              WHERE org_id = ?1 AND date BETWEEN ?2 AND ?3 AND author = v.id)
+                     OR EXISTS (SELECT 1 FROM led_core_reg_movements
+                                 WHERE org_id = ?1 AND date BETWEEN ?2 AND ?3 AND author = v.id)
+                     OR EXISTS (SELECT 1 FROM pri_core_info_records
+                                 WHERE org_id = ?1 AND period BETWEEN ?2 AND ?3 AND author = v.id
+                                   AND recorder_id IS NOT NULL))
+              ORDER BY v.code, v.id DESC LIMIT 1",
+        )?;
+        use rusqlite::OptionalExtension;
+        Ok(stmt
+            .query_row(
+                rusqlite::params![org, period.first_day(), period.last_day(), codes],
+                |r| {
+                    Ok(ModuleRef {
+                        code: r.get(0)?,
+                        version: r.get(1)?,
+                        label: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 }
 

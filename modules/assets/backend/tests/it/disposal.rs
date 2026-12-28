@@ -2,7 +2,7 @@
 //! write-off of accumulated depreciation and residual value, tax register, stop of depreciation.
 
 use crate::common::*;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 /// Server: cost 36 000, straight line 36 months (1 000.00 per month), tax 60 months (600.00),
@@ -313,9 +313,11 @@ fn disposal_based_on_commissioning() {
     doc["date"] = json!("2026-04-01");
     let recalculated = f.t.ok("doc.recalculate", json!({"doc": doc}));
     assert_eq!(recalculated["tables"]["assets"][1]["cost"], "24000.00");
-    assert_eq!(recalculated["tables"]["assets"][1]["residual"], "24000.00");
-    // Liquidation total = residual values 36 000 + 24 000.
-    assert_eq!(recalculated["totals"]["total"], "60000.00");
+    // February and March are not closed yet, but their depreciation is of the months before the
+    // disposal (НП(С)БО 7 п. 29): 24 000 − 2 × 24 000 / 36 = 22 666,67.
+    assert_eq!(recalculated["tables"]["assets"][1]["residual"], "22666.67");
+    // Liquidation total = residual values (36 000 − 2 000) + 22 666,67.
+    assert_eq!(recalculated["totals"]["total"], "56666.67");
     // Not allowed on a receipt.
     let third = f.asset("Ще один", json!({}));
     let receipt = f.receive("2026-01-20", &[(third, "21000", "20")]);
@@ -371,4 +373,82 @@ fn disposal_of_production_method_asset_uses_output_of_the_month() {
     assert_eq!(rows[1]["operation"], "DISPOSAL");
     assert_eq!(rows[1]["cost"], "60000.00");
     assert_eq!(rows[1]["amount"], "2000.00");
+}
+
+/// «Частка з податковим кредитом, %» belongs to the choice «Частина вартості, придбана з податковим
+/// кредитом». A row that goes from it to another choice loses the share typed before, with an asset
+/// or before one is chosen; a cleared asset changes neither the choice nor the share. Neither is an
+/// error while the form is being filled in.
+#[test]
+fn another_choice_takes_the_typed_share_off() {
+    let mut f = fx();
+    let asset = server(&mut f);
+    let forms = [
+        ("assets.disposal", json!({"kind": "LIQUIDATION"})),
+        ("assets.disposal", json!({"kind": "SALE"})),
+        ("assets.untaxed_use", json!({"kind": "EXEMPT"})),
+    ];
+    for (code, header) in forms {
+        for chosen in [json!(asset), Value::Null] {
+            for choice in ["VAT_20", "VAT_14", "VAT_7", "NONE"] {
+                let what = format!("{code} {header}, asset {chosen}, {choice}");
+                let doc = f.t.doc_json(
+                    code,
+                    f.org,
+                    "2026-04-05",
+                    header.clone(),
+                    json!({"assets": [{"asset": chosen, "inputVat": "CREDIT_SHARE", "creditShare": "40"}]}),
+                );
+                // The answer of the server is what the form sends next.
+                let mut doc = f.t.ok("doc.recalculate", json!({"doc": doc}));
+                let row = &doc["tables"]["assets"][0];
+                assert_eq!(row["creditShare"], "40", "{what}");
+
+                let mut cleared = doc.clone();
+                cleared["tables"]["assets"][0]["asset"] = Value::Null;
+                let cleared = f.t.ok("doc.recalculate", json!({"doc": cleared}));
+                let row = &cleared["tables"]["assets"][0];
+                assert_eq!(row["inputVat"], "CREDIT_SHARE", "{what}");
+                assert_eq!(row["creditShare"], "40", "{what}");
+
+                doc["tables"]["assets"][0]["inputVat"] = json!(choice);
+                let doc = f.t.ok("doc.recalculate", json!({"doc": doc}));
+                let row = &doc["tables"]["assets"][0];
+                assert_eq!(row["inputVat"], choice, "{what}");
+                assert!(row["creditShare"].is_null(), "{what}: {row}");
+                // A second pass changes nothing.
+                let again = f.t.ok("doc.recalculate", json!({"doc": doc}));
+                assert_eq!(again["tables"], doc["tables"], "{what}");
+            }
+        }
+    }
+}
+
+/// A row without its asset is refused on posting at the field of the asset, whatever is chosen in
+/// «ПДВ при придбанні».
+#[test]
+fn a_row_without_an_asset_is_refused_at_its_field() {
+    let mut f = fx();
+    for (code, header) in [
+        ("assets.disposal", json!({"kind": "LIQUIDATION"})),
+        (
+            "assets.untaxed_use",
+            json!({"kind": "EXEMPT", "reason": "Наказ"}),
+        ),
+    ] {
+        for choice in ["CREDIT_SHARE", "VAT_20"] {
+            let doc = f.t.doc_json(
+                code,
+                f.org,
+                "2026-04-05",
+                header.clone(),
+                json!({"assets": [{"asset": null, "inputVat": choice, "creditShare": "40"}]}),
+            );
+            let err = f.t.err("doc.save", json!({"doc": doc, "post": true}));
+            assert_eq!(err.code, 1001, "{code} {choice}: {}", err.message);
+            let messages = err.data["messages"].as_array().unwrap();
+            let asset = messages.iter().find(|m| m["field"] == "assets[0].asset");
+            assert!(asset.is_some(), "{code} {choice}: {messages:?}");
+        }
+    }
 }

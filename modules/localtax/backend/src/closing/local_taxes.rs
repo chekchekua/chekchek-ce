@@ -5,11 +5,11 @@
 //! № 291; П(С)БО 16 «Витрати» — податки в складі витрат). The step runs before the cost calculation
 //! (32–40), so the taxes on 23 and 91 are distributed with the other costs of the month.
 
-use engine::notice::{Notice, NoticeCatalog};
-use engine::prelude::*;
-use engine::{Gate, RuleScope};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Gate, RuleScope};
 
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::domain::{land, transport};
 use crate::model::accounts::POSTS_TO;
@@ -56,14 +56,37 @@ pub struct Month {
 pub fn month(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Month> {
     let mut out = Month::default();
     let mut communities = Communities::default();
+    land_month(ctx, org, period, &mut communities, &mut out)?;
+    property_month(ctx, org, period, &mut communities, &mut out)?;
+    transport_month(ctx, org, period, &mut out)?;
+    out.accruals.retain(|a| !a.amount.is_zero());
+    Ok(out)
+}
+
+/// The amount of `period` among the twelve months of its year.
+fn of_month(months: &[Amount; 12], period: Period) -> Amount {
+    months[usize::from(period.month_of().index0())]
+}
+
+/// The land payment of every plot held in the month.
+fn land_month(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    communities: &mut Communities,
+    out: &mut Month,
+) -> Result<()> {
     let year = period.year_of();
-    let m = usize::from(period.month_of().index0());
+    let single = queries::land::single_tax_months(ctx, org, year)?;
     for plot in objects::plots(ctx, org)? {
-        if plot.exempt() || land::held_share(&plot, period).is_zero() {
+        if plot.exempt()
+            || single.frees(&plot, period.month_of())
+            || land::held_share(&plot, period).is_zero()
+        {
             continue;
         }
         let community = communities.get(ctx, plot.community)?.clone();
-        match queries::land::plot_year(ctx, &plot, &community, year)? {
+        match queries::land::plot_year(ctx, &single, &plot, &community, year)? {
             // A month without the rate of the council is reported by the rule
             // `localtax.rate_present` of the registry (the step calls it; the preview shows the
             // same text).
@@ -89,26 +112,34 @@ pub fn month(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Month> 
                 object_name: plot.name.clone(),
                 expense: plot.expense.clone(),
                 expense_item: y.kind.expense(),
-                amount: y.months[m],
+                amount: of_month(&y.months, period),
             }),
         }
     }
-    // Before 2015 the program does not compute the property tax: there is no accrual, and the month
-    // says why once.
-    let property = norms::property_in_force(ctx, year)?;
+    Ok(())
+}
+
+/// The property tax of every object. Before 2015 the program does not compute it: there is no
+/// accrual, and the month says why once.
+fn property_month(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    communities: &mut Communities,
+    out: &mut Month,
+) -> Result<()> {
+    let year = period.year_of();
+    let in_force = norms::property_in_force(ctx, year)?;
+    let mut not_computed_told = false;
     for estate in objects::estates(ctx, org)? {
         if estate.exempt {
             continue;
         }
-        if !property {
-            let owned = Period::of(estate.owned_from) <= period
-                && estate.owned_to.is_none_or(|t| period < Period::of(t));
-            if owned
-                && !out
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.code() == LocaltaxNotice::PropertyNotComputed.code())
-            {
+        let owned = Period::of(estate.owned_from) <= period
+            && estate.owned_to.is_none_or(|t| period < Period::of(t));
+        if !in_force {
+            if owned && !not_computed_told {
+                not_computed_told = true;
                 out.diagnostics.push(
                     Notice::new(
                         LocaltaxNotice::PropertyNotComputed,
@@ -120,13 +151,12 @@ pub fn month(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Month> 
             }
             continue;
         }
+
         let community = communities.get(ctx, estate.community)?.clone();
         match queries::property::estate_year(ctx, &estate, &community, year)? {
+            // A month without the rate of the council: the rule `localtax.rate_present` (only an
+            // object owned in the month stops the closing).
             Err(p) => {
-                // A month without the rate of the council: the rule `localtax.rate_present` (only
-                // an object owned in the month stops the closing).
-                let owned = Period::of(estate.owned_from) <= period
-                    && estate.owned_to.is_none_or(|t| period < Period::of(t));
                 if owned {
                     out.rate_missing.push(p.message());
                 }
@@ -139,63 +169,72 @@ pub fn month(ctx: &dyn PostingReads, org: &Id, period: Period) -> Result<Month> 
                 object_name: estate.name.clone(),
                 expense: estate.expense.clone(),
                 expense_item: TaxExpense::PropertyTax,
-                amount: y.months[m],
+                amount: of_month(&y.months, period),
             }),
         }
     }
-    // пп. 267.2.1 ПКУ: in 2015 the taxable object is determined by the engine capacity, and the
-    // list of Мінекономіки applies from 2016; before 01.01.2015 there was no transport tax, so
-    // nothing is accrued.
-    let transport = match (
+    Ok(())
+}
+
+/// The transport tax of every car. пп. 267.2.1 ПКУ: in 2015 the taxable object is determined by the
+/// engine capacity, and the list of Мінекономіки applies from 2016; before 01.01.2015 there was no
+/// transport tax, so nothing is accrued.
+fn transport_month(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    period: Period,
+    out: &mut Month,
+) -> Result<()> {
+    let year = period.year_of();
+    let (Some(car_age), Some(object)) = (
         norms::TRANSPORT_CAR_AGE_YEARS.on(ctx, year.first_day())?,
         queries::transport::object_of(ctx, year)?,
-    ) {
-        (Some(age), Some(object)) => Some((age, object == transport::Object::MarketValueList)),
-        (None, _) | (_, None) => None,
+    ) else {
+        return Ok(());
     };
-    if let Some((car_age, by_list)) = transport {
-        for car in objects::cars(ctx, org)? {
-            let in_month = transport::car_months(&car, year, car_age)[m];
-            match car.listed_in(year.get()) {
-                _ if !by_list => {}
-                Some(true) => {}
-                Some(false) => continue,
-                None => {
-                    if in_month {
-                        out.diagnostics.push(
-                            Notice::new(
-                                LocaltaxNotice::LuxuryUnknown,
-                                format!(
-                                    "Автомобіль «{}» (VIN {}) молодший за п'ять років, але не позначений у переліку Мінекономіки на {year} рік: транспортний податок не нараховано",
-                                    car.name, car.vin
-                                ),
-                            )
-                            .cause("Об'єкт транспортного податку — легковий автомобіль з переліку Мінекономіки на рік (пп. 267.2.1 ПКУ)")
-                            .link(Link::Catalog {
-                                catalog_type: VEHICLE.into(),
-                                id: car.id.id(),
-                            })
-                            .into(),
-                        );
-                    }
-                    continue;
-                }
+    let by_list = match object {
+        transport::Object::MarketValueList => true,
+        transport::Object::EngineOver { .. } => false,
+    };
+    for car in objects::cars(ctx, org)? {
+        if by_list && car.listed_in(year.get()) != Some(true) {
+            let unmarked = car.listed_in(year.get()).is_none();
+            let months = transport::car_months(&car, year, car_age);
+            if unmarked && months[usize::from(period.month_of().index0())] {
+                out.diagnostics.push(not_on_the_list(&car, year));
             }
-            if let Some(y) = queries::transport::car_year(ctx, &car, year)? {
-                out.accruals.push(Accrual {
-                    tax: LocalTax::Transport,
-                    community: car.community,
-                    object: car.id.id(),
-                    object_name: car.name.clone(),
-                    expense: car.expense.clone(),
-                    expense_item: TaxExpense::TransportTax,
-                    amount: y.months[m],
-                });
-            }
+            continue;
+        }
+        if let Some(y) = queries::transport::car_year(ctx, &car, year)? {
+            out.accruals.push(Accrual {
+                tax: LocalTax::Transport,
+                community: car.community,
+                object: car.id.id(),
+                object_name: car.name.clone(),
+                expense: car.expense.clone(),
+                expense_item: TaxExpense::TransportTax,
+                amount: of_month(&y.months, period),
+            });
         }
     }
-    out.accruals.retain(|a| !a.amount.is_zero());
-    Ok(out)
+    Ok(())
+}
+
+/// A young car the accountant has not checked against the list of Мінекономіки: no tax is accrued.
+fn not_on_the_list(car: &objects::Car, year: module_sdk_ledger::kernel::Year) -> Diagnostic {
+    Notice::new(
+        LocaltaxNotice::LuxuryUnknown,
+        format!(
+            "Автомобіль «{}» (VIN {}) молодший за п'ять років, але не позначений у переліку Мінекономіки на {year} рік: транспортний податок не нараховано",
+            car.name, car.vin
+        ),
+    )
+    .cause("Об'єкт транспортного податку — легковий автомобіль з переліку Мінекономіки на рік (пп. 267.2.1 ПКУ)")
+    .link(Link::Catalog {
+        catalog_type: VEHICLE.into(),
+        id: car.id.id(),
+    })
+    .into()
 }
 
 impl ClosingStep for LocalTaxStep {

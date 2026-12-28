@@ -9,7 +9,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -59,6 +59,48 @@ FakeRpc _rpc() {
 }
 
 void main() {
+  testWidgets('a value typed while the card is being saved stays and is saved '
+      'next', (tester) async {
+    final gate = Completer<void>();
+    final rpc = _rpc();
+    JsonMap? stored;
+    rpc
+      ..on('catalog.save', (p) async {
+        await gate.future;
+        final item = asJsonMap(p['item']);
+        return stored = {
+          ...item,
+          'id': _savedId,
+          'type': 'counterparty',
+          'version': 1,
+        };
+      })
+      ..on('catalog.get', (_) => stored);
+    final app = await pumpApp(
+      tester,
+      rpc,
+      location: AppRoutes.newCatalogItem('counterparty'),
+    );
+    final card = app.catalogItem;
+    await card.name.enterText('ТОВ «Нова»');
+    await card.field('edrpou').enterText('44000055');
+    HarnessSettle.framesOnly();
+    await card.save();
+    expect(rpc.count('catalog.save'), 1);
+    await card.name.enterText('ТОВ «Нова назва»');
+    gate.complete();
+    HarnessSettle.reset();
+    await tester.pumpAndSettle();
+    expect(app.catalogItem.name.value, 'ТОВ «Нова назва»');
+    expect(app.catalogItem.isDirty, isTrue);
+
+    await app.catalogItem.save();
+    final sent = asJsonMap(rpc.lastParams('catalog.save')['item']);
+    expect(sent['id'], _savedId);
+    expect(sent['name'], 'ТОВ «Нова назва»');
+    expect(app.catalogItem.isDirty, isFalse);
+  });
+
   testWidgets('a new item: after Ctrl+S at its own address the same field '
       'has the keyboard', (tester) async {
     final rpc = _rpc();

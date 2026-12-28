@@ -25,10 +25,10 @@ use std::collections::{BTreeMap, HashSet};
 use super::spaces::{Spaces, list};
 use super::{CORE_MODULES, Check, Finding, Mode, finding};
 use crate::app::AppBuilder;
-use crate::meta::{CommandMeta, StandardCommand};
+use crate::meta::StandardCommand;
 use crate::platform::access::catalog::Built;
 use crate::platform::access::points::{Bricks, RoleSeeds, Specials};
-use crate::platform::access::{CatAction, DocAction, PermCode};
+use crate::platform::access::{AccessCatalog, CatAction, DocAction, PermCode};
 use crate::platform::meta::sections::ProcessorGrant;
 
 /// A code declared twice, a cycle: an error of `build`.
@@ -165,8 +165,37 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
         return;
     };
     let catalog = &built.0;
-    let of_tests = |module: &str| b.manifests.iter().any(|m| m.code == module && m.of_tests);
-    // D05: restricted_run on a processor without RUN
+    restricted_runs(b, catalog, out);
+    given_objects(b, catalog, out);
+    // A system type (`month_closing`) still has the standard commands of every type, but its use
+    // cases refuse them (`ensure_user_editable`), so its catalog of permissions holds only reading
+    // and printing.
+    for e in b.documents.values().filter(|e| !e.meta.is_system()) {
+        standard_commands(b, catalog, Commanded::Document(&e.meta), out);
+    }
+    for e in b.catalogs.values() {
+        standard_commands(b, catalog, Commanded::Catalog(&e.meta), out);
+    }
+    menu_items(b, catalog, out);
+    base_brick(b, catalog, out);
+    role_descriptions(b, out);
+}
+
+/// Whether the module is a module of tests: it is free of the obligations.
+fn of_tests(b: &AppBuilder, module: &str) -> bool {
+    b.manifests.iter().any(|m| m.code == module && m.of_tests)
+}
+
+fn obligation_of(module: &str) -> Mode {
+    if CORE_MODULES.contains(&module) {
+        CORE_OBLIGATION
+    } else {
+        OBLIGATION
+    }
+}
+
+/// D05: `restricted_run` on a processor without RUN.
+fn restricted_runs(b: &AppBuilder, catalog: &AccessCatalog, out: &mut Vec<Finding>) {
     for p in b.processors.values() {
         if p.grant() == ProcessorGrant::RestrictedRun
             && catalog
@@ -189,30 +218,14 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // D13: every object is given by some brick
+}
+
+/// D13: every object is given by some brick.
+fn given_objects(b: &AppBuilder, catalog: &AccessCatalog, out: &mut Vec<Finding>) {
     let mut given: HashSet<usize> = HashSet::new();
     for brick in catalog.bricks() {
         given.extend(catalog.brick_indices(brick).iter().copied());
     }
-    let restricted = |kind: &str, code: &str| -> bool {
-        let marks = b.slot_ref::<crate::platform::access::catalog::Marks>();
-        let item = match kind {
-            "document" => Some(crate::platform::meta::sections::ItemKind::Document),
-            "catalog" => Some(crate::platform::meta::sections::ItemKind::Catalog),
-            "report" => Some(crate::platform::meta::sections::ItemKind::Report),
-            _ => None,
-        };
-        match (kind, item) {
-            ("processor", _) => b
-                .processors
-                .get(code)
-                .is_some_and(|p| p.grant() == ProcessorGrant::Restricted),
-            (_, Some(item)) => {
-                marks.is_some_and(|m| m.restricted.contains(&(item, code.to_string())))
-            }
-            _ => false,
-        }
-    };
     let mut objects: BTreeMap<(&str, &str), (bool, &str)> = BTreeMap::new();
     for (i, p) in catalog.perms().enumerate() {
         let e = objects
@@ -221,15 +234,10 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
         e.0 |= given.contains(&i);
     }
     for ((kind, code), (reached, module)) in objects {
-        if reached || of_tests(module) || module.is_empty() {
+        if reached || of_tests(b, module) || module.is_empty() {
             continue;
         }
-        let mode = if CORE_MODULES.contains(&module) {
-            CORE_OBLIGATION
-        } else {
-            OBLIGATION
-        };
-        let body = if restricted(kind, code) {
+        let body = if is_restricted(b, kind, code) {
             format!(
                 "{} «{code}»: закритий, але жодна цеглинка його не дає — внесок у access::Grants",
                 kind_label(kind)
@@ -243,78 +251,88 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
         };
         out.push(finding(
             Check::D13,
-            mode,
+            obligation_of(module),
             module,
             format!("access:{kind}:{code}"),
             body,
         ));
     }
-    // D13: every standard command has the permission action it needs
-    let commands = |kind: &'static str,
-                    code: &str,
-                    module: &str,
-                    actions: &[CommandMeta],
-                    out: &mut Vec<Finding>| {
-        if of_tests(module) {
-            return;
-        }
-        for c in actions {
-            let Some(standard) = c.standard else {
-                continue;
-            };
-            let action = action_of(standard);
-            let perm = match kind {
-                "document" => Some(PermCode::document(code, doc_action(standard))),
-                // A catalog is not posted: such a command has no permission at all.
-                _ => cat_action(standard).map(|a| PermCode::catalog(code, a)),
-            };
-            let missing = perm.is_none_or(|p| catalog.index(&p).is_none());
-            if missing {
-                out.push(finding(
-                    Check::D13,
-                    if CORE_MODULES.contains(&module) {
-                        CORE_OBLIGATION
-                    } else {
-                        OBLIGATION
-                    },
-                    module,
-                    format!("access:{kind}:{code}:command:{}", c.id),
-                    format!(
-                        "{} «{code}»: команда «{}» потребує права {action}, якого в типу немає \
-                         (точний каталог)",
-                        kind_label(kind),
-                        c.id
-                    ),
-                ));
-            }
-        }
+}
+
+/// Whether the object is closed: only a grant of its own (`access::Grants`) gives it.
+fn is_restricted(b: &AppBuilder, kind: &str, code: &str) -> bool {
+    let marks = b.slot_ref::<crate::platform::access::catalog::Marks>();
+    let item = match kind {
+        "document" => Some(crate::platform::meta::sections::ItemKind::Document),
+        "catalog" => Some(crate::platform::meta::sections::ItemKind::Catalog),
+        "report" => Some(crate::platform::meta::sections::ItemKind::Report),
+        _ => None,
     };
-    // A system type (`month_closing`) still has the standard commands of every type, but its use
-    // cases refuse them (`ensure_user_editable`), so its catalog of permissions holds only reading
-    // and printing.
-    for e in b.documents.values().filter(|e| !e.meta.is_system()) {
-        commands(
-            "document",
-            &e.meta.code,
-            e.meta.module(),
-            &e.meta.actions,
-            out,
-        );
+    match (kind, item) {
+        ("processor", _) => b
+            .processors
+            .get(code)
+            .is_some_and(|p| p.grant() == ProcessorGrant::Restricted),
+        (_, Some(item)) => marks.is_some_and(|m| m.restricted.contains(&(item, code.to_string()))),
+        _ => false,
     }
-    for e in b.catalogs.values() {
-        commands(
-            "catalog",
-            &e.meta.code,
-            e.meta.module(),
-            &e.meta.actions,
-            out,
-        );
+}
+
+/// An object with standard commands.
+#[derive(Clone, Copy)]
+enum Commanded<'a> {
+    Document(&'a crate::meta::DocumentTypeMeta),
+    Catalog(&'a crate::meta::CatalogTypeMeta),
+}
+
+/// D13: every standard command has the permission action it needs.
+fn standard_commands(
+    b: &AppBuilder,
+    catalog: &AccessCatalog,
+    of: Commanded<'_>,
+    out: &mut Vec<Finding>,
+) {
+    let (kind, code, module, actions) = match of {
+        Commanded::Document(m) => ("document", &m.code, m.module(), &m.actions),
+        Commanded::Catalog(m) => ("catalog", &m.code, m.module(), &m.actions),
+    };
+    if of_tests(b, module) {
+        return;
     }
-    // D13: every menu item has a permission
+    for c in actions {
+        let Some(standard) = c.standard else {
+            continue;
+        };
+        let action = action_of(standard);
+        let perm = match of {
+            Commanded::Document(_) => Some(PermCode::document(code, doc_action(standard))),
+            // A catalog is not posted: such a command has no permission at all.
+            Commanded::Catalog(_) => cat_action(standard).map(|a| PermCode::catalog(code, a)),
+        };
+        let missing = perm.is_none_or(|p| catalog.index(&p).is_none());
+        if missing {
+            out.push(finding(
+                Check::D13,
+                obligation_of(module),
+                module,
+                format!("access:{kind}:{code}:command:{}", c.id),
+                format!(
+                    "{} «{code}»: команда «{}» потребує права {action}, якого в типу немає \
+                     (точний каталог)",
+                    kind_label(kind),
+                    c.id
+                ),
+            ));
+        }
+    }
+}
+
+/// D13: every menu item has a permission.
+fn menu_items(b: &AppBuilder, catalog: &AccessCatalog, out: &mut Vec<Finding>) {
     for e in b.reports.values() {
         if !e.meta.placements().is_empty()
             && catalog.index(&PermCode::report(&e.meta.code)).is_none()
-            && !of_tests(e.meta.module())
+            && !of_tests(b, e.meta.module())
         {
             out.push(finding(
                 Check::D13,
@@ -328,41 +346,48 @@ pub(crate) fn check(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
             ));
         }
     }
-    // D13: the brick `base` writes nothing
-    if let Some(base) = catalog.brick("base") {
-        for p in catalog.brick_perms(base) {
-            let writes = match p.action.as_deref() {
-                Some("CREATE" | "EDIT" | "POST" | "UNPOST" | "MARK_DELETION") => true,
-                Some("RUN") => p.kind == "processor",
-                Some(a) => {
-                    p.kind != "document"
-                        && p.kind != "catalog"
-                        && p.kind != "report"
-                        && p.kind != "processor"
-                        && catalog_kind_level_work(b, &p.kind, a)
-                }
-                None => false,
-            };
-            if writes {
-                out.push(finding(
-                    Check::D13,
-                    OBLIGATION,
-                    &base.module,
-                    format!("access:base:{}", p.code),
-                    format!(
-                        "цеглинка «base» (є в кожного) дає право запису «{}»: базовий доступ лише \
-                         читає",
-                        p.code
-                    ),
-                ));
+}
+
+/// D13: the brick `base` writes nothing.
+fn base_brick(b: &AppBuilder, catalog: &AccessCatalog, out: &mut Vec<Finding>) {
+    let Some(base) = catalog.brick("base") else {
+        return;
+    };
+    for p in catalog.brick_perms(base) {
+        let writes = match p.action.as_deref() {
+            Some("CREATE" | "EDIT" | "POST" | "UNPOST" | "MARK_DELETION") => true,
+            Some("RUN") => p.kind == "processor",
+            Some(a) => {
+                p.kind != "document"
+                    && p.kind != "catalog"
+                    && p.kind != "report"
+                    && p.kind != "processor"
+                    && catalog_kind_level_work(b, &p.kind, a)
             }
+            None => false,
+        };
+        if writes {
+            out.push(finding(
+                Check::D13,
+                OBLIGATION,
+                &base.module,
+                format!("access:base:{}", p.code),
+                format!(
+                    "цеглинка «base» (є в кожного) дає право запису «{}»: базовий доступ лише \
+                     читає",
+                    p.code
+                ),
+            ));
         }
     }
-    // D13: every seed role says what it is for, because the list «Ролі» shows the description next
-    // to the name
+}
+
+/// D13: every seed role says what it is for, because the list «Ролі» shows the description next to
+/// the name.
+fn role_descriptions(b: &AppBuilder, out: &mut Vec<Finding>) {
     for c in b.contributed::<RoleSeeds>() {
         let module = c.module().as_str();
-        if of_tests(module) || !c.item().description_text().trim().is_empty() {
+        if of_tests(b, module) || !c.item().description_text().trim().is_empty() {
             continue;
         }
         out.push(finding(
@@ -389,7 +414,6 @@ fn catalog_kind_level_work(b: &AppBuilder, kind: &str, action: &str) -> bool {
 
 /// D03: the codes a module declares in the points of permissions are in its namespace.
 fn namespaces(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
-    let of_tests = |module: &str| b.manifests.iter().any(|m| m.code == module && m.of_tests);
     let mut codes: Vec<(&str, &str, &str)> = Vec::new();
     for c in b.contributed::<Specials>() {
         codes.push(("спеціальне право", c.item().code(), c.module().as_str()));
@@ -401,7 +425,7 @@ fn namespaces(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
         codes.push(("системна роль", c.item().code(), c.module().as_str()));
     }
     for (what, code, module) in codes {
-        if module.is_empty() || CORE_MODULES.contains(&module) || of_tests(module) {
+        if module.is_empty() || CORE_MODULES.contains(&module) || of_tests(b, module) {
             continue;
         }
         let Some(own) = spaces.own_of(module) else {

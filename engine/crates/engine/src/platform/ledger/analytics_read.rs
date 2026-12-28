@@ -15,7 +15,11 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use kernel::{Id, Period};
 
-use super::gl::at;
+use super::accounts::{AccountKind, Chart};
+use super::gl::{EntryKind, at};
+use super::query::{
+    Agg, Cond, Expr, KeyVal, Limits, Op, Param, QueryError, QueryPlan, Relation, Row, SideSel,
+};
 use crate::ctx::ReadCtx;
 use crate::error::Result;
 use crate::platform::ledger::registers::SqlParams;
@@ -392,7 +396,6 @@ impl ReadCtx<'_> {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<AnalyticSides> {
-        use crate::platform::ledger::query::{Cond, Expr, KeyVal, Op, Param, QueryPlan, Relation};
         let mut within = side_conds(org, accounts, has);
         within.push(Cond::Cmp {
             expr: Expr::Col("date"),
@@ -422,12 +425,7 @@ impl ReadCtx<'_> {
 /// The conditions that select the sides of `org` on `accounts` (`None`: every account) that carry
 /// every one of `has`. They apply to [`crate::platform::ledger::query::Relation::Sides`] and,
 /// without a slot, to [`crate::platform::ledger::query::Relation::AnalyticTotals`].
-fn side_conds(
-    org: &Id,
-    accounts: Option<&[String]>,
-    has: &[SideHas],
-) -> Vec<crate::platform::ledger::query::Cond> {
-    use crate::platform::ledger::query::{Cond, Expr, Op, Param, SideSel};
+fn side_conds(org: &Id, accounts: Option<&[String]>, has: &[SideHas]) -> Vec<Cond> {
     let mut out = vec![Cond::Cmp {
         expr: Expr::Col("org_id"),
         op: Op::Eq,
@@ -492,11 +490,7 @@ pub type ValueKey = (
 impl ReadCtx<'_> {
     /// Runs a read of the core by a query plan with the limits of a report (60 s; the rows of a
     /// grouping).
-    fn run_reading(
-        &self,
-        plan: crate::platform::ledger::query::QueryPlan,
-    ) -> Result<Vec<crate::platform::ledger::query::Row>> {
-        use crate::platform::ledger::query::{Limits, QueryError};
+    fn run_reading(&self, plan: crate::platform::ledger::query::QueryPlan) -> Result<Vec<Row>> {
         self.query(
             &plan,
             Limits {
@@ -537,14 +531,71 @@ impl ReadCtx<'_> {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<BTreeMap<ValueKey, CarrierFigures>> {
-        use crate::platform::ledger::accounts::AccountKind;
-        use crate::platform::ledger::query::{Agg, Cond, Expr, KeyVal, Op, Param, QueryPlan};
-        use crate::platform::ledger::query::{Relation, SideSel};
-        let mut out: BTreeMap<ValueKey, CarrierFigures> = BTreeMap::new();
         if read.accounts.is_empty() {
-            return Ok(out);
+            return Ok(BTreeMap::new());
         }
         let chart = self.chart()?;
+        let mut run = FiguresRun {
+            ctx: self,
+            org,
+            read,
+            from,
+            to,
+            out: BTreeMap::new(),
+        };
+        let (folded, entered) = run.sources(&chart);
+        if !entered.is_empty() {
+            run.add_entries(&entered, true, None, Until::Before(from), PartOf::Opening)?;
+            run.add_entries(
+                &entered,
+                true,
+                Some(from),
+                Until::Day(to),
+                PartOf::Turnovers,
+            )?;
+        }
+        if !folded.is_empty() {
+            run.add_folds(&folded)?;
+            run.add_cut_months(&folded)?;
+            // Without a filter: the group without a value of a folded account is the rest of it.
+            if read.has.is_empty() {
+                run.settle_rest(&folded, &chart)?;
+            }
+        }
+        run.out.retain(|_, f| !f.is_zero());
+        Ok(run.out)
+    }
+}
+
+/// The last moment of a read of entries.
+#[derive(Debug, Clone, Copy)]
+enum Until {
+    Before(NaiveDate),
+    /// The day included.
+    Day(NaiveDate),
+}
+
+/// What the entries read are part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartOf {
+    Opening,
+    Turnovers,
+}
+
+/// One run of [`ReadCtx::analytic_figures`].
+struct FiguresRun<'a, 'c> {
+    ctx: &'a ReadCtx<'c>,
+    org: &'a Id,
+    read: ValueRead<'a>,
+    from: NaiveDate,
+    to: NaiveDate,
+    out: BTreeMap<ValueKey, CarrierFigures>,
+}
+
+impl FiguresRun<'_, '_> {
+    /// The accounts read from the fold and those read from the entries.
+    fn sources(&self, chart: &Chart) -> (Vec<String>, Vec<String>) {
+        let read = self.read;
         let mut types: Vec<&crate::platform::analytics::AnalyticTypeCode> =
             read.codes.iter().collect();
         for h in read.has {
@@ -553,213 +604,231 @@ impl ReadCtx<'_> {
             }
         }
         let by_slot = read.has.iter().any(|h| matches!(h, SideHas::Slot(..)));
-        let (folded, entered): (Vec<String>, Vec<String>) =
-            read.accounts.iter().cloned().partition(|a| {
-                chart.get(a).is_some_and(|acc| {
-                    !by_slot
-                        && types
-                            .iter()
-                            .all(|t| acc.subconto_index(t.as_str()).is_none())
-                        && (acc.subconto.is_empty() || !self.app().derived_analytics(&chart, a))
-                        && !(acc.kind == AccountKind::ActivePassive && !acc.subconto.is_empty())
-                })
-            });
-        let n = read.codes.len();
-        let values = |r: &crate::platform::ledger::query::Row, at: usize| -> Vec<Option<String>> {
-            r.keys[at..at + n].iter().map(KeyVal::text).collect()
-        };
-        let analytic_keys = || {
-            read.codes.iter().map(|c| Expr::Analytic {
-                side: SideSel::Own,
-                code: c.clone(),
+        read.accounts.iter().cloned().partition(|a| {
+            chart.get(a).is_some_and(|acc| {
+                !by_slot
+                    && types
+                        .iter()
+                        .all(|t| acc.subconto_index(t.as_str()).is_none())
+                    && (acc.subconto.is_empty() || !self.ctx.app().derived_analytics(chart, a))
+                    && !(acc.kind == AccountKind::ActivePassive && !acc.subconto.is_empty())
             })
-        };
-        let dated = |list: &[String], lo: Option<NaiveDate>, hi: NaiveDate, strict: bool| {
-            let mut c = side_conds(org, Some(list), read.has);
-            if let Some(lo) = lo {
-                c.push(Cond::Cmp {
-                    expr: Expr::Col("date"),
-                    op: Op::Ge,
-                    value: Param::Date(lo),
-                });
-            }
-            c.push(Cond::Cmp {
+        })
+    }
+
+    /// The values of the types of a row whose keys have them from the place `at`.
+    fn values(&self, r: &Row, at: usize) -> Vec<Option<String>> {
+        r.keys[at..at + self.read.codes.len()]
+            .iter()
+            .map(KeyVal::text)
+            .collect()
+    }
+
+    fn analytic_keys(&self) -> impl Iterator<Item = Expr> {
+        self.read.codes.iter().map(|c| Expr::Analytic {
+            side: SideSel::Own,
+            code: c.clone(),
+        })
+    }
+
+    /// Adds the sides of the entries of `accounts` dated from `lo` to `hi`, grouped by the account,
+    /// the subconto (if `subs`) and the values.
+    fn add_entries(
+        &mut self,
+        accounts: &[String],
+        subs: bool,
+        lo: Option<NaiveDate>,
+        hi: Until,
+        part: PartOf,
+    ) -> Result<()> {
+        let mut branch = side_conds(self.org, Some(accounts), self.read.has);
+        let mut dated = |op: Op, date: NaiveDate| {
+            branch.push(Cond::Cmp {
                 expr: Expr::Col("date"),
-                op: if strict { Op::Lt } else { Op::Le },
-                value: Param::Date(hi),
+                op,
+                value: Param::Date(date),
             });
-            c
         };
-        let alloc = crate::platform::ledger::gl::EntryKind::Allocation.code();
-        // The sides of `branch` grouped by the account, the subconto (`subs`), the values and the
-        // kind of the entry: (key, debit, credit, an internal turnover).
-        let sides = |branch: Vec<Cond>, subs: bool| -> Result<Vec<(ValueKey, i64, i64, bool)>> {
-            let mut keys = vec![Expr::Col("acc")];
-            if subs {
-                keys.extend([
-                    Expr::Col("s1"),
-                    Expr::Col("s2"),
-                    Expr::Col("s3"),
-                    Expr::Col("cur"),
-                ]);
+        if let Some(lo) = lo {
+            dated(Op::Ge, lo);
+        }
+        match hi {
+            Until::Before(date) => dated(Op::Lt, date),
+            Until::Day(date) => dated(Op::Le, date),
+        }
+
+        let mut keys = vec![Expr::Col("acc")];
+        if subs {
+            keys.extend([
+                Expr::Col("s1"),
+                Expr::Col("s2"),
+                Expr::Col("s3"),
+                Expr::Col("cur"),
+            ]);
+        }
+        keys.extend(self.analytic_keys());
+        keys.push(Expr::Col("kind"));
+        let at = if subs { 5 } else { 1 };
+        for r in self.ctx.run_reading(QueryPlan {
+            keys,
+            aggs: vec![Agg::Sum("dr"), Agg::Sum("cr")],
+            at: Some(self.to),
+            ..QueryPlan::new(Relation::Sides { branch })
+        })? {
+            let Some(account) = r.keys[0].text() else {
+                continue;
+            };
+            let (sub, currency) = if subs {
+                (
+                    [r.keys[1].text(), r.keys[2].text(), r.keys[3].text()],
+                    r.keys[4].text(),
+                )
+            } else {
+                Default::default()
+            };
+            let internal =
+                r.keys[at + self.read.codes.len()].as_str() == Some(EntryKind::Allocation.code());
+            let key = (account, sub, currency, self.values(&r, at));
+            let (dr, cr) = (r.vals[0], r.vals[1]);
+            let f = self.out.entry(key).or_default();
+            if part == PartOf::Opening {
+                f.open += dr - cr;
+                continue;
             }
-            keys.extend(analytic_keys());
-            keys.push(Expr::Col("kind"));
-            let at = if subs { 5 } else { 1 };
-            let mut rows = Vec::new();
-            for r in self.run_reading(QueryPlan {
-                keys,
-                aggs: vec![Agg::Sum("dr"), Agg::Sum("cr")],
-                at: Some(to),
-                ..QueryPlan::new(Relation::Sides { branch })
-            })? {
-                let Some(account) = r.keys[0].text() else {
-                    continue;
-                };
-                let (sub, currency) = if subs {
-                    (
-                        [r.keys[1].text(), r.keys[2].text(), r.keys[3].text()],
-                        r.keys[4].text(),
-                    )
-                } else {
-                    Default::default()
-                };
-                let internal = r.keys[at + n].as_str() == Some(alloc);
-                rows.push((
-                    (account, sub, currency, values(&r, at)),
-                    r.vals[0],
-                    r.vals[1],
-                    internal,
-                ));
+            f.turn_dr += dr;
+            f.turn_cr += cr;
+            if internal {
+                f.alloc_dr += dr;
+                f.alloc_cr += cr;
             }
-            Ok(rows)
-        };
-        // Into the balance (`opening`) or into the turnovers.
-        let add = |out: &mut BTreeMap<ValueKey, CarrierFigures>,
-                   rows: Vec<(ValueKey, i64, i64, bool)>,
-                   opening: bool| {
-            for (key, dr, cr, internal) in rows {
-                let f = out.entry(key).or_default();
-                if opening {
-                    f.open += dr - cr;
-                } else {
-                    f.turn_dr += dr;
-                    f.turn_cr += cr;
-                    if internal {
-                        f.alloc_dr += dr;
-                        f.alloc_cr += cr;
-                    }
-                }
+        }
+        Ok(())
+    }
+
+    /// Whether the period has the whole month `p` (a month it cuts is read from its entries).
+    fn is_whole(&self, p: Period) -> bool {
+        p.first_day() >= self.from && p.last_day() <= self.to
+    }
+
+    /// Adds the whole months of the accounts `folded` from the fold.
+    fn add_folds(&mut self, folded: &[String]) -> Result<()> {
+        let (first, last) = (Period::of(self.from), Period::of(self.to));
+        let mut conds = side_conds(self.org, Some(folded), self.read.has);
+        conds.push(Cond::Cmp {
+            expr: Expr::Col("period"),
+            op: Op::Le,
+            value: Param::Text(last.to_string()),
+        });
+        let mut keys = vec![Expr::Col("acc"), Expr::Col("period")];
+        keys.extend(self.analytic_keys());
+        let (first_s, last_s) = (first.to_string(), last.to_string());
+        for r in self.ctx.run_reading(QueryPlan {
+            keys,
+            aggs: vec![
+                Agg::Sum("dr"),
+                Agg::Sum("cr"),
+                Agg::Sum("adr"),
+                Agg::Sum("acr"),
+            ],
+            conds,
+            at: Some(self.to),
+            ..QueryPlan::new(Relation::AnalyticTotals)
+        })? {
+            let (Some(account), Some(period)) = (r.keys[0].text(), r.keys[1].text()) else {
+                continue;
+            };
+            // A month the period cuts is read from its entries.
+            if (period == first_s && !self.is_whole(first))
+                || (period == last_s && !self.is_whole(last))
+            {
+                continue;
             }
-        };
-        if !entered.is_empty() {
-            add(
-                &mut out,
-                sides(dated(&entered, None, from, true), true)?,
-                true,
-            );
-            add(
-                &mut out,
-                sides(dated(&entered, Some(from), to, false), true)?,
+            let key = (account, Default::default(), None, self.values(&r, 2));
+            let f = self.out.entry(key).or_default();
+            if period < first_s {
+                f.open += r.vals[0] - r.vals[1];
+            } else {
+                f.turn_dr += r.vals[0];
+                f.turn_cr += r.vals[1];
+                f.alloc_dr += r.vals[2];
+                f.alloc_cr += r.vals[3];
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the months the period cuts from their entries: the part before the period goes into the
+    /// balance, the part inside it into the turnovers.
+    fn add_cut_months(&mut self, folded: &[String]) -> Result<()> {
+        let (first, last) = (Period::of(self.from), Period::of(self.to));
+        if !self.is_whole(first) && first.first_day() < self.from {
+            let before = Until::Before(self.from);
+            self.add_entries(
+                folded,
                 false,
+                Some(first.first_day()),
+                before,
+                PartOf::Opening,
+            )?;
+        }
+
+        let cut = if first == last {
+            vec![first]
+        } else {
+            vec![first, last]
+        };
+        for p in cut {
+            if self.is_whole(p) {
+                continue;
+            }
+            let lo = p.first_day().max(self.from);
+            let hi = Until::Day(p.last_day().min(self.to));
+            self.add_entries(folded, false, Some(lo), hi, PartOf::Turnovers)?;
+        }
+        Ok(())
+    }
+
+    /// Sets the group without a value of every account of `folded` to its total less the groups
+    /// with one.
+    fn settle_rest(&mut self, folded: &[String], chart: &Chart) -> Result<()> {
+        let totals = self
+            .ctx
+            .account_saldo(self.org, "", self.from, self.to, chart)?;
+        for account in folded {
+            let Some(t) = totals.get(account) else {
+                continue;
+            };
+            let mut rest = CarrierFigures {
+                open: (t.open_dr - t.open_cr).to_scaled(),
+                turn_dr: t.turn_dr.to_scaled(),
+                turn_cr: t.turn_cr.to_scaled(),
+                ..CarrierFigures::default()
+            };
+            let none: ValueKey = (
+                account.clone(),
+                Default::default(),
+                None,
+                vec![None; self.read.codes.len()],
             );
+            for (k, f) in self
+                .out
+                .range((account.clone(), Default::default(), None, Vec::new())..)
+            {
+                if k.0 != *account {
+                    break;
+                }
+                if *k != none {
+                    rest.open -= f.open;
+                    rest.turn_dr -= f.turn_dr;
+                    rest.turn_cr -= f.turn_cr;
+                }
+            }
+            let f = self.out.entry(none).or_default();
+            f.open = rest.open;
+            f.turn_dr = rest.turn_dr;
+            f.turn_cr = rest.turn_cr;
         }
-        if !folded.is_empty() {
-            let (first, last) = (Period::of(from), Period::of(to));
-            let whole = |p: Period| p.first_day() >= from && p.last_day() <= to;
-            let mut conds = side_conds(org, Some(&folded), read.has);
-            conds.push(Cond::Cmp {
-                expr: Expr::Col("period"),
-                op: Op::Le,
-                value: Param::Text(last.to_string()),
-            });
-            let mut keys = vec![Expr::Col("acc"), Expr::Col("period")];
-            keys.extend(analytic_keys());
-            let (first_s, last_s) = (first.to_string(), last.to_string());
-            for r in self.run_reading(QueryPlan {
-                keys,
-                aggs: vec![
-                    Agg::Sum("dr"),
-                    Agg::Sum("cr"),
-                    Agg::Sum("adr"),
-                    Agg::Sum("acr"),
-                ],
-                conds,
-                at: Some(to),
-                ..QueryPlan::new(Relation::AnalyticTotals)
-            })? {
-                let (Some(account), Some(period)) = (r.keys[0].text(), r.keys[1].text()) else {
-                    continue;
-                };
-                // A month the period cuts is read from its entries.
-                if (period == first_s && !whole(first)) || (period == last_s && !whole(last)) {
-                    continue;
-                }
-                let f = out
-                    .entry((account, Default::default(), None, values(&r, 2)))
-                    .or_default();
-                if period < first_s {
-                    f.open += r.vals[0] - r.vals[1];
-                } else {
-                    f.turn_dr += r.vals[0];
-                    f.turn_cr += r.vals[1];
-                    f.alloc_dr += r.vals[2];
-                    f.alloc_cr += r.vals[3];
-                }
-            }
-            // The months the period cuts: the part before the period goes into the balance, the
-            // part inside it into the turnovers.
-            if !whole(first) && first.first_day() < from {
-                let before = sides(dated(&folded, Some(first.first_day()), from, true), false)?;
-                add(&mut out, before, true);
-            }
-            let mut cut: Vec<Period> = Vec::new();
-            for p in [first, last] {
-                if !whole(p) && !cut.contains(&p) {
-                    cut.push(p);
-                }
-            }
-            for p in cut {
-                let lo = p.first_day().max(from);
-                let hi = p.last_day().min(to);
-                let inside = sides(dated(&folded, Some(lo), hi, false), false)?;
-                add(&mut out, inside, false);
-            }
-            // Without a filter: the group without a value of a folded account is the rest of it.
-            if read.has.is_empty() {
-                let totals = self.account_saldo(org, "", from, to, &chart)?;
-                for account in &folded {
-                    let Some(t) = totals.get(account) else {
-                        continue;
-                    };
-                    let mut rest = CarrierFigures {
-                        open: (t.open_dr - t.open_cr).to_scaled(),
-                        turn_dr: t.turn_dr.to_scaled(),
-                        turn_cr: t.turn_cr.to_scaled(),
-                        ..CarrierFigures::default()
-                    };
-                    let none: ValueKey = (account.clone(), Default::default(), None, vec![None; n]);
-                    for (k, f) in
-                        out.range((account.clone(), Default::default(), None, Vec::new())..)
-                    {
-                        if k.0 != *account {
-                            break;
-                        }
-                        if *k != none {
-                            rest.open -= f.open;
-                            rest.turn_dr -= f.turn_dr;
-                            rest.turn_cr -= f.turn_cr;
-                        }
-                    }
-                    let f = out.entry(none).or_default();
-                    f.open = rest.open;
-                    f.turn_dr = rest.turn_dr;
-                    f.turn_cr = rest.turn_cr;
-                }
-            }
-        }
-        out.retain(|_, f| !f.is_zero());
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -785,9 +854,6 @@ impl ReadCtx<'_> {
         from: NaiveDate,
         to: NaiveDate,
     ) -> Result<ValuePairs> {
-        use crate::platform::ledger::query::{
-            Agg, Cond, Expr, KeyVal, Op, Param, QueryPlan, Relation, SideSel,
-        };
         let mut out = ValuePairs::new();
         if accounts.is_empty() {
             return Ok(out);

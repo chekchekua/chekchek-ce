@@ -7,6 +7,7 @@
 //! three. Borders are inclusive («до … включно»). The conversion is exact: `A / k ≤ T` is checked
 //! as `A ≤ T × k`.
 
+use module_sdk_ledger::kernel::Rounding;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -96,7 +97,7 @@ impl EurRate {
         if self.0.is_zero() {
             return Eur::ZERO;
         }
-        Eur(kernel::Rounding::Kopeck.apply(uah.0 / self.0))
+        Eur(Rounding::Kopeck.apply(uah.0 / self.0))
     }
 }
 
@@ -113,7 +114,7 @@ impl EurRate {
     Deserialize,
     Hash,
     schemars::JsonSchema,
-    engine::CodeEnum,
+    module_sdk_ledger::CodeEnum,
 )]
 #[schemars(rename = "StatementsCategory")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -131,8 +132,8 @@ pub enum Category {
 
 impl Category {
     /// The category on the organization card (`enterpriseCategory`).
-    pub fn of(c: engine::core_catalogs::EnterpriseCategory) -> Category {
-        use engine::core_catalogs::EnterpriseCategory as E;
+    pub fn of(c: module_sdk_ledger::core_catalogs::EnterpriseCategory) -> Category {
+        use module_sdk_ledger::core_catalogs::EnterpriseCategory as E;
         match c {
             E::Micro => Category::Micro,
             E::Small => Category::Small,

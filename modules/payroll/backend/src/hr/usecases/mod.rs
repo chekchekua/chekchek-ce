@@ -1,6 +1,7 @@
 //! The `hr.*` JSON-RPC methods of the area as use cases: the commands of the HR document forms and
 //! the reads of the personnel records.
 
+mod cost_object_hours_get;
 pub(crate) mod disciplinary_action_list;
 mod event_list;
 mod military_reconciliation_fill;
@@ -12,11 +13,13 @@ mod staff_schedule_fill;
 pub(crate) mod staffing_get;
 mod tck_notice_fill;
 mod tenure_get;
+mod time_allocation_fill;
 mod time_sheet_fill;
 pub(crate) mod time_sheet_grid_get;
 mod vacation_rights_get;
 mod vacation_schedule_fill;
 
+pub use cost_object_hours_get::{CostObjectHoursGet, CostObjectHoursInput};
 pub use disciplinary_action_list::{DisciplinaryActionList, DisciplinaryActiveInput};
 pub use event_list::{EventList, EventsInput};
 pub use military_reconciliation_fill::{
@@ -30,12 +33,13 @@ pub use staff_schedule_fill::{StaffScheduleFill, StaffScheduleFillInput};
 pub use staffing_get::{StaffingGet, VacanciesInput};
 pub use tck_notice_fill::{TckNoticeFill, TckNoticeFillInput};
 pub use tenure_get::{TenureGet, TenureInput};
+pub use time_allocation_fill::TimeAllocationFill;
 pub use time_sheet_fill::{TimeSheetFill, TimesheetFillInput};
 pub use time_sheet_grid_get::{TimeSheetGridGet, TimesheetMatrixInput};
 pub use vacation_rights_get::{VacationRightsGet, VacationRightsInput};
 pub use vacation_schedule_fill::{VacationScheduleFill, VacationScheduleFillInput};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the methods `hr.*`.
 pub fn register(m: &mut ModuleBuilder<'_>) {
@@ -54,6 +58,8 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
     m.usecase(TckNoticeFill);
     m.usecase(DisciplinaryActionList);
     m.usecase(MilitaryReconciliationFill);
+    m.usecase(TimeAllocationFill);
+    m.usecase(CostObjectHoursGet);
 }
 
 #[cfg(test)]
@@ -61,8 +67,8 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order.
 
-    use engine::prelude::*;
-    use kernel::FractionalDays;
+    use module_sdk_ledger::kernel::FractionalDays;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     fn schema<T: schemars::JsonSchema>() -> Value {
@@ -107,7 +113,7 @@ mod tests {
 
     #[test]
     fn outputs_serialize_to_their_schemas() {
-        let d = kernel::parse_date("2026-11-01").unwrap();
+        let d = module_sdk_ledger::kernel::parse_date("2026-11-01").unwrap();
         let action = ActiveAction {
             doc: Id::new(),
             number: "ДС-1".into(),

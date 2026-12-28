@@ -1,5 +1,5 @@
 // A test page with one field for every kind of metadata editor (`FieldEditor`:
-// text, multi-line text, number, date, period, check box, list, reference): the
+// text, multi-line text, number, date, period, check box, list, reference, a value of parts): the
 // rows of the keyboard matrix of a module's panel
 // (shell_dock_area/dock_keyboard_matrix_test.dart). The cells of a table part
 // belong to a document's own form; the page also has a table part shown as a
@@ -43,6 +43,16 @@ const testEditorFields = <FieldMeta>[
     label: 'Контрагент',
     kind: FieldKind.ref,
     refType: 'counterparty',
+  ),
+  FieldMeta(
+    name: 'address',
+    label: 'Адреса',
+    kind: FieldKind.composite,
+    semantic: FieldSemantic.address,
+    parts: [
+      FieldMeta(name: 'country', label: 'Країна', kind: FieldKind.string),
+      FieldMeta(name: 'street', label: 'Вулиця', kind: FieldKind.string),
+    ],
   ),
 ];
 

@@ -66,7 +66,9 @@ fn not_a_text(path: &str) -> Error {
 /// another type needs the permissions of all its rows, so it needs no refusal.
 fn refuse_untyped_target(access: &Access, params: &Value) -> Result<()> {
     match *access {
-        Access::SelfOr(_, Subject::User(p) | Subject::Via(p, _)) => text_param(params, p).map(drop),
+        Access::SelfOr(_, Subject::User(p) | Subject::Via(p, _) | Subject::Service(p)) => {
+            text_param(params, p).map(drop)
+        }
         Access::Document(_, t, _)
         | Access::Catalog(_, t, _)
         | Access::Owner(_, t)
@@ -261,7 +263,7 @@ pub(crate) fn check_static(
         Access::Document(..)
         | Access::Catalog(..)
         | Access::Owner(..)
-        | Access::SelfOr(_, Subject::Via(..))
+        | Access::SelfOr(_, Subject::Via(..) | Subject::Service(_))
         | Access::Resolve(_) => Ok(()),
     }
 }
@@ -495,242 +497,90 @@ fn object_perms(
     params: &Value,
     ctx: &ReadCtx<'_>,
 ) -> Result<Vec<PermCode>> {
-    let mut perms: Vec<PermCode> = Vec::new();
-    match *access {
-        Access::Document(a, Target::Body(p), rule) => {
-            let Some(body) = param(params, p) else {
-                return Ok(perms);
-            };
-            let stored = match text(body, "id") {
-                Some(id) => stored_document(ctx, id)?,
-                None => None,
-            };
-            if stored.is_none()
-                && let Some(id) = text(body, "id")
-                && stored_item(ctx, id)?.is_some()
-            {
-                return Err(id_taken());
-            }
-            // The identifier is stronger than the code the caller names.
-            let doc_type = match (&stored, text(body, "type")) {
-                (Some((t, _)), _) => t.clone(),
-                (None, Some(t)) => t.to_string(),
-                (None, None) => return Ok(perms),
-            };
-            let posted = stored.as_ref().is_some_and(|(_, posted)| *posted);
-            let action = match rule {
-                Some(Rule::New(_) | Rule::Save { .. }) if stored.is_none() => DocAction::Create,
-                Some(Rule::New(_) | Rule::Save { .. }) => DocAction::Edit,
-                _ => a,
-            };
-            perms.push(PermCode::document(&doc_type, action));
-            if let Some(Rule::Save { post, .. }) = rule {
-                // A non-boolean value is a parameter error, not «не проводити» (otherwise the right
-                // to post would not be checked).
-                let asked = match post {
-                    Some(p) => crate::fields::value::boolean(p, "Провести", param(params, p))?
-                        // saturate: an optional parameter: a save does not post unless asked
-                        .unwrap_or(false),
-                    None => false,
-                };
-                if asked || posted {
-                    perms.push(PermCode::document(&doc_type, DocAction::Post));
+    // An object of a kind where a document, a card or a report is expected, or the other way round:
+    // the lookup is wrong, so the call is rejected.
+    let wrong_lookup = || no_permission(view, Some(method), None);
+    Ok(match *access {
+        Access::Document(a, Target::Body(p), rule) => match param(params, p) {
+            Some(body) => written_document_perms(ctx, a, rule, params, body)?,
+            None => Vec::new(),
+        },
+        Access::Document(a, t @ (Target::Id(_) | Target::Via(..)), rule) => {
+            match named_document(ctx, t, params)? {
+                NamedDocument::Stored { doc_type, posted } => {
+                    stored_document_perms(&doc_type, posted, a, rule)
                 }
-            }
-            // The stored body, to see which references the call sets anew.
-            let stored_id = match text(body, "id").map(kernel::Id::parse) {
-                Some(Ok(id)) if stored.is_some() => Some(id),
-                Some(Ok(_) | Err(_)) | None => None,
-            };
-            let before = match stored_id {
-                Some(id) => match ctx.document_opt(&id)? {
-                    Some(d) => serde_json::to_value(d)?,
-                    None => Value::Null,
-                },
-                None => Value::Null,
-            };
-            let refs = new_document_refs(ctx, &doc_type, body, &before);
-            perms.extend(read_of_documents(ctx, &refs)?);
-        }
-        Access::Document(a, t, rule) => {
-            let found = match t {
-                Target::Id(p) => match text(params, p) {
-                    Some(id) => stored_document(ctx, id)?,
-                    None => None,
-                },
-                Target::Via(..) => match object_of(ctx, t, params)? {
-                    Some(ObjectRef::Document(d)) => Some((d, false)),
-                    Some(ObjectRef::Object(_)) => {
-                        return Err(no_permission(view, Some(method), None));
-                    }
-                    Some(ObjectRef::Catalog(_) | ObjectRef::Report(_)) | None => None,
-                },
-                // A static target with a rule of the store (`Rule::New` on a code): the action on
-                // the named types.
-                Target::Fixed(_) | Target::Param(_) | Target::Codes(_) | Target::Body(_) => {
-                    if !needs_store(rule) {
-                        return Ok(perms);
-                    }
-                    let action = match rule {
-                        Some(Rule::New(item) | Rule::Save { body: item, .. }) => {
-                            let stored = match param(params, item).and_then(|b| text(b, "id")) {
-                                Some(id) => stored_document(ctx, id)?,
-                                None => None,
-                            };
-                            if stored.is_some() {
-                                DocAction::Edit
-                            } else {
-                                DocAction::Create
-                            }
-                        }
-                        _ => a,
-                    };
-                    for c in static_codes(t, params).into_iter().flatten() {
-                        perms.push(PermCode::document(&c, action));
-                    }
-                    None
-                }
-            };
-            if let Some((doc_type, posted)) = found {
-                perms.push(PermCode::document(&doc_type, a));
-                match rule {
-                    Some(Rule::Repost) if posted => {
-                        perms.push(PermCode::document(&doc_type, DocAction::Post));
-                    }
-                    Some(Rule::MarkPosted) if posted => {
-                        perms.push(PermCode::document(&doc_type, DocAction::Unpost));
-                    }
-                    _ => {}
-                }
+                NamedDocument::Unknown => Vec::new(),
+                NamedDocument::WrongLookup => return Err(wrong_lookup()),
             }
         }
+        Access::Document(a, t @ (Target::Fixed(_) | Target::Param(_) | Target::Codes(_)), rule) => {
+            typed_document_perms(ctx, a, t, rule, params)?
+        }
+        Access::Catalog(a, t @ Target::Via(..), rule) => match object_of(ctx, t, params)? {
+            Some(ObjectRef::Catalog(c)) => {
+                vec![PermCode::catalog(&c, chosen(a, rule, params))]
+            }
+            Some(ObjectRef::Object(_)) => return Err(wrong_lookup()),
+            Some(ObjectRef::Document(_) | ObjectRef::Report(_)) | None => Vec::new(),
+        },
         Access::Catalog(a, t, rule) => {
-            let a = chosen(a, rule, params);
-            match (t, rule) {
-                // Takes the card with this identifier, whatever else uses it.
-                (Target::Id(p), _) => {
-                    if let Some(id) = text(params, p)
-                        && let Some(c) = stored_item(ctx, id)?
-                    {
-                        perms.push(PermCode::catalog(&c, a));
-                    }
-                }
-                (Target::Via(..), _) => match object_of(ctx, t, params)? {
-                    Some(ObjectRef::Catalog(c)) => perms.push(PermCode::catalog(&c, a)),
-                    Some(ObjectRef::Object(_)) => {
-                        return Err(no_permission(view, Some(method), None));
-                    }
-                    Some(ObjectRef::Document(_) | ObjectRef::Report(_)) | None => {}
-                },
-                (
-                    Target::Fixed(_) | Target::Param(_),
-                    Some(Rule::New(item) | Rule::Save { body: item, .. }),
-                ) => {
-                    let stored = match param(params, item).and_then(|b| text(b, "id")) {
-                        Some(id) => new_or_stored_item(ctx, id)?,
-                        None => None,
-                    };
-                    let action = if stored.is_some() {
-                        CatAction::Edit
-                    } else {
-                        CatAction::Create
-                    };
-                    let code = match (stored, static_codes(t, params)) {
-                        (Some(c), _) => Some(c),
-                        (None, Some(codes)) => codes.into_iter().next(),
-                        (None, None) => None,
-                    };
-                    if let Some(code) = code {
-                        perms.push(PermCode::catalog(&code, action));
-                    }
-                }
-                (Target::Body(p), _) => {
-                    if let Some(body) = param(params, p) {
-                        let stored = match text(body, "id") {
-                            Some(id) => new_or_stored_item(ctx, id)?,
-                            None => None,
-                        };
-                        let action = match rule {
-                            Some(Rule::New(_) | Rule::Save { .. }) if stored.is_none() => {
-                                CatAction::Create
-                            }
-                            Some(Rule::New(_) | Rule::Save { .. }) => CatAction::Edit,
-                            _ => a,
-                        };
-                        if let Some(code) =
-                            stored.or_else(|| text(body, "type").map(str::to_string))
-                        {
-                            perms.push(PermCode::catalog(&code, action));
-                        }
-                    }
-                }
-                // Checked by the static stage.
-                (Target::Fixed(_) | Target::Param(_) | Target::Codes(_), _) => return Ok(perms),
-            }
+            let perm = catalog_perm(ctx, chosen(a, rule, params), t, rule, params)?;
+            Vec::from_iter(perm)
         }
-        Access::Owner(a, t) => {
-            if let Some(o) = object_of(ctx, t, params)? {
-                perms.push(match (o, a) {
-                    // A report owns no attachments: require its own permission.
-                    (ObjectRef::Report(c), OwnerAction::Read | OwnerAction::Edit) => {
-                        PermCode::report(&c)
-                    }
-                    (ObjectRef::Document(d), OwnerAction::Read) => {
-                        PermCode::document(&d, DocAction::Read)
-                    }
-                    (ObjectRef::Document(d), OwnerAction::Edit) => {
-                        PermCode::document(&d, DocAction::Edit)
-                    }
-                    (ObjectRef::Catalog(c), OwnerAction::Read) => {
-                        PermCode::catalog(&c, CatAction::Read)
-                    }
-                    (ObjectRef::Catalog(c), OwnerAction::Edit) => {
-                        PermCode::catalog(&c, CatAction::Edit)
-                    }
-                    // An object of a kind has no owner rows: a lookup that names one is wrong.
-                    (ObjectRef::Object(_), _) => {
-                        return Err(no_permission(view, Some(method), None));
-                    }
-                });
-            }
-        }
+        Access::Owner(a, t) => match object_of(ctx, t, params)? {
+            Some(owner) => vec![owner_perm(owner, a).ok_or_else(wrong_lookup)?],
+            None => Vec::new(),
+        },
         Access::Report(t @ (Target::Id(_) | Target::Via(..) | Target::Body(_))) => {
             match object_of(ctx, t, params)? {
                 Some(ObjectRef::Report(c) | ObjectRef::Catalog(c) | ObjectRef::Document(c)) => {
-                    perms.push(PermCode::report(&c));
+                    vec![PermCode::report(&c)]
                 }
-                Some(ObjectRef::Object(_)) => return Err(no_permission(view, Some(method), None)),
-                None => {}
+                Some(ObjectRef::Object(_)) => return Err(wrong_lookup()),
+                None => Vec::new(),
             }
         }
-        // The object of a kind is named by the lookup of its crate (`ObjectRef::Object`); a
-        // document or a catalog item is not an object of a kind (a wrong lookup, so it is
-        // rejected).
         Access::Object(k, action, t @ (Target::Id(_) | Target::Via(..) | Target::Body(_))) => {
             match object_of(ctx, t, params)? {
-                Some(ObjectRef::Object(c)) => perms.push(PermCode::object(k, &c, action)),
+                Some(ObjectRef::Object(c)) => vec![PermCode::object(k, &c, action)],
                 Some(ObjectRef::Catalog(_) | ObjectRef::Document(_) | ObjectRef::Report(_)) => {
-                    return Err(no_permission(view, Some(method), None));
+                    return Err(wrong_lookup());
                 }
-                None => {}
+                None => Vec::new(),
             }
         }
         Access::SelfOr(s, Subject::Via(p, lookup)) => {
             // An object that the lookup does not find is not the caller's own, so it takes the
             // permission too: the check never passes what it could not judge.
-            if let Some(id) = text(params, p)
-                && lookup(ctx, id)? != Some(ctx.actor().user_id)
-            {
-                perms.push(PermCode::special(s.code()));
+            let foreign = match text(params, p) {
+                Some(id) => lookup(ctx, id)? != Some(ctx.actor().user_id),
+                None => false,
+            };
+            if foreign {
+                vec![PermCode::special(s.code())]
+            } else {
+                Vec::new()
             }
         }
-        Access::Resolve(f) => perms.extend((f.0)(ctx, params)?),
-        Access::Report(t) => {
+        Access::SelfOr(s, Subject::Service(p)) => {
+            let own = ctx.actor().agent.as_ref().and_then(|a| a.service());
+            let is_own = own.is_some_and(|own| text(params, p).is_none_or(|code| code == own));
+            if is_own {
+                Vec::new()
+            } else {
+                vec![PermCode::special(s.code())]
+            }
+        }
+        Access::Resolve(f) => (f.0)(ctx, params)?.into_iter().collect(),
+        Access::Report(t @ (Target::Fixed(_) | Target::Param(_) | Target::Codes(_))) => {
+            let mut perms = Vec::new();
             for c in static_codes(t, params).into_iter().flatten() {
                 if let Some(a) = drill(ctx.app(), &c) {
                     perms.extend(object_perms(view, method, &a, params, ctx)?);
                 }
             }
+            perms
         }
         // the static stage
         Access::Anonymous
@@ -739,9 +589,239 @@ fn object_perms(
         | Access::Processor(..)
         | Access::Switch(..)
         | Access::SelfOr(_, Subject::User(_))
-        | Access::Object(..) => return Ok(perms),
+        | Access::Object(..) => Vec::new(),
+    })
+}
+
+/// The permissions of a call that writes the document `body`: a new one or the stored one it names,
+/// posting if it is asked for (or the document is posted already), and reading the documents that it
+/// refers to anew.
+fn written_document_perms(
+    ctx: &ReadCtx<'_>,
+    a: DocAction,
+    rule: Option<Rule>,
+    params: &Value,
+    body: &Value,
+) -> Result<Vec<PermCode>> {
+    let stored = match text(body, "id") {
+        Some(id) => stored_document(ctx, id)?,
+        None => None,
+    };
+    if stored.is_none()
+        && let Some(id) = text(body, "id")
+        && stored_item(ctx, id)?.is_some()
+    {
+        return Err(id_taken());
     }
+
+    // The identifier is stronger than the code the caller names.
+    let doc_type = match (&stored, text(body, "type")) {
+        (Some((t, _)), _) => t.clone(),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => return Ok(Vec::new()),
+    };
+    let posted = stored.as_ref().is_some_and(|(_, posted)| *posted);
+    let action = match rule {
+        Some(Rule::New(_) | Rule::Save { .. }) if stored.is_none() => DocAction::Create,
+        Some(Rule::New(_) | Rule::Save { .. }) => DocAction::Edit,
+        _ => a,
+    };
+    let mut perms = vec![PermCode::document(&doc_type, action)];
+    if let Some(Rule::Save { post, .. }) = rule
+        && (asks_to_post(post, params)? || posted)
+    {
+        perms.push(PermCode::document(&doc_type, DocAction::Post));
+    }
+
+    // The stored body, to see which references the call sets anew.
+    let stored_id = match text(body, "id").map(kernel::Id::parse) {
+        Some(Ok(id)) if stored.is_some() => Some(id),
+        Some(Ok(_) | Err(_)) | None => None,
+    };
+    let before = match stored_id {
+        Some(id) => match ctx.document_opt(&id)? {
+            Some(d) => serde_json::to_value(d)?,
+            None => Value::Null,
+        },
+        None => Value::Null,
+    };
+    let refs = new_document_refs(ctx, &doc_type, body, &before);
+    perms.extend(read_of_documents(ctx, &refs)?);
     Ok(perms)
+}
+
+/// Whether the call asks to post the document it saves (`post` is the parameter of the rule). A
+/// non-boolean value is a parameter error, not «не проводити» (otherwise the right to post would not
+/// be checked).
+fn asks_to_post(post: Option<&str>, params: &Value) -> Result<bool> {
+    let Some(p) = post else {
+        return Ok(false);
+    };
+    let asked = crate::fields::value::boolean(p, "Провести", param(params, p))?;
+    Ok(asked == Some(true))
+}
+
+/// The document that an access target names.
+enum NamedDocument {
+    Stored {
+        doc_type: String,
+        posted: bool,
+    },
+    /// The target names no document: the handler answers for it.
+    Unknown,
+    /// The lookup of the target names an object of a kind.
+    WrongLookup,
+}
+
+/// The document named by its id or by the lookup of the target.
+fn named_document(ctx: &ReadCtx<'_>, t: Target, params: &Value) -> Result<NamedDocument> {
+    if let Target::Id(p) = t {
+        let stored = match text(params, p) {
+            Some(id) => stored_document(ctx, id)?,
+            None => None,
+        };
+        return Ok(match stored {
+            Some((doc_type, posted)) => NamedDocument::Stored { doc_type, posted },
+            None => NamedDocument::Unknown,
+        });
+    }
+    Ok(match object_of(ctx, t, params)? {
+        // The rules of a posted document apply to an id only.
+        Some(ObjectRef::Document(doc_type)) => NamedDocument::Stored {
+            doc_type,
+            posted: false,
+        },
+        Some(ObjectRef::Object(_)) => NamedDocument::WrongLookup,
+        Some(ObjectRef::Catalog(_) | ObjectRef::Report(_)) | None => NamedDocument::Unknown,
+    })
+}
+
+fn stored_document_perms(
+    doc_type: &str,
+    posted: bool,
+    a: DocAction,
+    rule: Option<Rule>,
+) -> Vec<PermCode> {
+    let also = match rule {
+        Some(Rule::Repost) if posted => Some(DocAction::Post),
+        Some(Rule::MarkPosted) if posted => Some(DocAction::Unpost),
+        _ => None,
+    };
+    [Some(a), also]
+        .into_iter()
+        .flatten()
+        .map(|a| PermCode::document(doc_type, a))
+        .collect()
+}
+
+/// The permissions of a call that names the document type by its code: the static stage has checked
+/// them, except a rule of the store (`Rule::New` on a code), which decides between a new document and
+/// the stored one.
+fn typed_document_perms(
+    ctx: &ReadCtx<'_>,
+    a: DocAction,
+    t: Target,
+    rule: Option<Rule>,
+    params: &Value,
+) -> Result<Vec<PermCode>> {
+    if !needs_store(rule) {
+        return Ok(Vec::new());
+    }
+    let action = match rule {
+        Some(Rule::New(item) | Rule::Save { body: item, .. }) => {
+            let stored = match param(params, item).and_then(|b| text(b, "id")) {
+                Some(id) => stored_document(ctx, id)?,
+                None => None,
+            };
+            if stored.is_some() {
+                DocAction::Edit
+            } else {
+                DocAction::Create
+            }
+        }
+        _ => a,
+    };
+    Ok(static_codes(t, params)
+        .into_iter()
+        .flatten()
+        .map(|c| PermCode::document(&c, action))
+        .collect())
+}
+
+/// The permission of a call that reads or writes a card (`None` if the call names none, or the
+/// static stage has checked it).
+fn catalog_perm(
+    ctx: &ReadCtx<'_>,
+    a: CatAction,
+    t: Target,
+    rule: Option<Rule>,
+    params: &Value,
+) -> Result<Option<PermCode>> {
+    let stored_of = |body: Option<&Value>| match body.and_then(|b| text(b, "id")) {
+        Some(id) => new_or_stored_item(ctx, id),
+        None => Ok(None),
+    };
+    let written = |stored: &Option<String>| {
+        if stored.is_some() {
+            CatAction::Edit
+        } else {
+            CatAction::Create
+        }
+    };
+    let (code, action) = match (t, rule) {
+        // Takes the card with this identifier, whatever else uses it.
+        (Target::Id(p), _) => {
+            let stored = match text(params, p) {
+                Some(id) => stored_item(ctx, id)?,
+                None => None,
+            };
+            (stored, a)
+        }
+        (
+            Target::Fixed(_) | Target::Param(_),
+            Some(Rule::New(item) | Rule::Save { body: item, .. }),
+        ) => {
+            let stored = stored_of(param(params, item))?;
+            let action = written(&stored);
+            let named = || static_codes(t, params)?.into_iter().next();
+            (stored.or_else(named), action)
+        }
+        (Target::Body(p), _) => {
+            let Some(body) = param(params, p) else {
+                return Ok(None);
+            };
+            let stored = stored_of(Some(body))?;
+            let action = match rule {
+                Some(Rule::New(_) | Rule::Save { .. }) => written(&stored),
+                _ => a,
+            };
+            (
+                stored.or_else(|| text(body, "type").map(str::to_string)),
+                action,
+            )
+        }
+        // The object of a lookup is resolved by `object_perms`, a code by the static stage.
+        (Target::Via(..) | Target::Fixed(_) | Target::Param(_) | Target::Codes(_), _) => {
+            return Ok(None);
+        }
+    };
+    Ok(code.map(|c| PermCode::catalog(&c, action)))
+}
+
+/// The permission to read or edit the owner of a dependent row; `None` for an object of a kind,
+/// which has no such rows.
+fn owner_perm(owner: ObjectRef, a: OwnerAction) -> Option<PermCode> {
+    let (doc, cat) = match a {
+        OwnerAction::Read => (DocAction::Read, CatAction::Read),
+        OwnerAction::Edit => (DocAction::Edit, CatAction::Edit),
+    };
+    Some(match owner {
+        // A report owns no attachments: require its own permission.
+        ObjectRef::Report(c) => PermCode::report(&c),
+        ObjectRef::Document(d) => PermCode::document(&d, doc),
+        ObjectRef::Catalog(c) => PermCode::catalog(&c, cat),
+        ObjectRef::Object(_) => return None,
+    })
 }
 
 /// The type of the document or catalog item that a call writes (`a` is not a read): the stored one
@@ -786,8 +866,7 @@ fn written_type(
     })
 }
 
-/// Rejects a write of a card or document whose type belongs to an over-ledger module missing from
-/// the build, whoever calls ([`crate::platform::modules_seen`]): its data is read-only, «модуль …
+/// Rejects a write of a card or document whose type belongs to a module missing from the build, whoever calls ([`crate::platform::modules_seen`]): its data is read-only, «модуль …
 /// не підключено». A type that is in the build costs no database read beyond the type of the stored
 /// object.
 pub(crate) fn refuse_absent(access: &Access, params: &Value, ctx: &ReadCtx<'_>) -> Result<()> {

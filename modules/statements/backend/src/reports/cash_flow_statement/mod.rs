@@ -6,10 +6,11 @@ pub mod print {
 }
 
 use chrono::NaiveDate;
-use engine::app::{ItemRef, Menu};
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::ReportParams;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::ReportParams;
 use serde::Serialize;
 
 use crate::model::edition::FormKind;
@@ -76,7 +77,7 @@ impl Report for CashFlowReport {
                 &org,
                 from,
                 to,
-                &engine::typed::Account::parse(a, &chart)?,
+                &Account::parse(a, &chart)?,
             ))
         };
         r.rows = line_rows(ctx, &run, fp.view, &drill)?;

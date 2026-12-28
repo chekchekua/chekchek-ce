@@ -9,7 +9,7 @@
 //! hand is between zero and their sale value.
 //!
 //! **What is checked.** The check covers the end of every closed month of the area that has entries
-//! on 285, after the closing step `retail.markup` (42) has written off the markup of the goods sold
+//! on 285, after the closing step `retail.markup` (44) has written off the markup of the goods sold
 //! in the month. Before that step 285 still carries the markup of the goods that left 282 at the
 //! sale value, and «285 > 282» is the normal state of an open month (see scenario
 //! `retail/natural-loss-two-writeoffs`). The check is per store (the subconto «Склад» of 282 and
@@ -19,16 +19,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
 /// Code of the rule.
 pub const CODE: &str = "retail.markup_within_sale_value";
 
-const GOODS: &str = engine::stock::RETAIL_GOODS;
-const MARKUP: &str = engine::stock::MARKUP;
+const GOODS: &str = module_sdk_ledger::stock::RETAIL_GOODS;
+const MARKUP: &str = module_sdk_ledger::stock::MARKUP;
 
 /// See the module documentation.
 pub struct MarkupWithinSaleValue;
@@ -42,10 +42,11 @@ fn by_store(
     at: MomentBound,
 ) -> Result<BTreeMap<String, Amount>> {
     let mut out = BTreeMap::new();
-    let Some(pos) = chart
-        .get(account)
-        .and_then(|a| a.subconto_index(<engine::kinds::Warehouse as engine::typed::Kind>::CODE))
-    else {
+    let Some(pos) = chart.get(account).and_then(|a| {
+        a.subconto_index(
+            <module_sdk_ledger::kinds::Warehouse as module_sdk_ledger::typed::Kind>::CODE,
+        )
+    }) else {
         return Ok(out);
     };
     for r in ctx.account_balance(org, &AccountQuery::new(account).by_subconto(pos + 1), at)? {
@@ -103,7 +104,7 @@ impl Invariant for MarkupWithinSaleValue {
         if ctx.chart.get(MARKUP).is_none() {
             return Ok(());
         }
-        let Some(first) = engine::closing::accounting_start(&ctx.read, org)? else {
+        let Some(first) = module_sdk_ledger::closing::accounting_start(&ctx.read, org)? else {
             return Ok(());
         };
         // saturate: an area without a start begins with the first month of the data
@@ -114,9 +115,9 @@ impl Invariant for MarkupWithinSaleValue {
         }
         let mut ends: BTreeSet<NaiveDate> = BTreeSet::new();
         for year in from.year()..=Period::of(to).last_day().year() {
-            for m in engine::closing::status(&ctx.read, org, year)?.months {
+            for m in module_sdk_ledger::closing::status(&ctx.read, org, year)?.months {
                 let end = m.period.last_day();
-                if m.status == engine::closing::MonthStatus::Closed
+                if m.status == module_sdk_ledger::closing::MonthStatus::Closed
                     && end >= from
                     && m.period.first_day() <= to
                 {
@@ -145,9 +146,9 @@ impl Invariant for MarkupWithinSaleValue {
                     Finding::new(format!(
                         "Магазин «{}» на {}: {what} — Кт 285 {}, Дт 282 {}",
                         if wh.is_empty() { "без складу".to_string() } else { ctx.name(wh) },
-                        kernel::format_date_ua(end),
-                        kernel::format_amount_ua(markup),
-                        kernel::format_amount_ua(sale),
+                        module_sdk_ledger::kernel::format_date_ua(end),
+                        module_sdk_ledger::kernel::format_amount_ua(markup),
+                        module_sdk_ledger::kernel::format_amount_ua(sale),
                     ))
                     .cause("Націнку списано за середнім відсотком, розрахованим не на ті залишки (документи введено заднім числом), або 282 / 285 змінено ручною операцією")
                     .fix("Перепроведіть документи місяця й перезакрийте місяць; перевірте ручні операції з рахунками 282 і 285")

@@ -1,8 +1,8 @@
 //! Moving weighted average on hand-computed numbers; policy changes between methods.
 
 use crate::common::{a, fx, fx_with, q};
-use engine::prelude::*;
-use engine::testing::date;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::date;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -115,8 +115,8 @@ fn a_stale_cost_is_detected_by_verification_and_fixed_by_recalculation() {
     f.t.write(|ctx| {
         let mut policy = AccountingPolicy::default();
         policy.inventory_method = InventoryMethod::Average;
-        engine::testing::raw(ctx).set_core_info(
-            engine::info::ACCOUNTING_POLICY,
+        module_sdk_ledger::testing::raw(ctx).set_core_info(
+            module_sdk_ledger::info::ACCOUNTING_POLICY,
             Some(&org),
             date("2026-01-01"),
             &[],

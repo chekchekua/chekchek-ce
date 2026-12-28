@@ -23,10 +23,12 @@
 //!   the return of the last period of the year (п. 199.5), so the closing of December is blocked
 //!   without them, for the same reason.
 
-use engine::invariants::{CoverageByDeadline, Deadline, DocRecompute, Event, Uncovered, Window};
-use engine::prelude::*;
-use engine::typed::AnyDocRef;
-use engine::{
+use module_sdk_ledger::invariants::{
+    CoverageByDeadline, Deadline, DocRecompute, Event, Uncovered, Window,
+};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -67,7 +69,7 @@ fn min_base_meta(m: RuleMeta) -> RuleMeta {
         .gate(Gate::Close)
         .outcome(Outcome::Warn)
         .since("0.8.0")
-        .cost(engine::Cost::PerOrgPeriod)
+        .cost(module_sdk_ledger::Cost::PerOrgPeriod)
         .legal_paths(&[TAX_INVOICE])
 }
 
@@ -114,7 +116,7 @@ const COMPENSATING_COVERAGE: CoverageByDeadline = CoverageByDeadline::new(
 .fix("Сформуйте податкові накладні за місяць (ПДВ → «Реєстр ПН» → «Сформувати ПН за період», Ins) і закрийте місяць знову")
 .finish(special::finish);
 
-fn recompute_message(u: &engine::invariants::Unstable<'_>) -> String {
+fn recompute_message(u: &module_sdk_ledger::invariants::Unstable<'_>) -> String {
     match u.failure {
         Some(e) => format!(
             "{}: перепроведення в режимі перегляду завершується помилкою: {e}",
@@ -181,7 +183,7 @@ impl Invariant for CompensatingLiabilities {
             // ([`BLOCK_AT_CLOSING`]).
             .outcome(Outcome::Warn)
             .since("0.8.0")
-            .cost(engine::Cost::PerOrgPeriod)
+            .cost(module_sdk_ledger::Cost::PerOrgPeriod)
             .legal_paths(&[TAX_INVOICE, INCOMING])
     }
 
@@ -241,7 +243,7 @@ impl Invariant for ShareRecalculated {
             // ([`BLOCK_AT_CLOSING`]).
             .outcome(Outcome::Warn)
             .since("0.9.0")
-            .cost(engine::Cost::PerOrgPeriod)
+            .cost(module_sdk_ledger::Cost::PerOrgPeriod)
             .legal_paths(&[crate::vat_return::share_recalc::SHARE_RECALC])
     }
 
@@ -304,7 +306,7 @@ impl Invariant for ShareRecalculated {
                     .org(*org)
                     .at(last)
                     .key(json!({"year": year, "missing": "adjustments"}))
-                    .link(engine::Link::Document { id: doc.id })
+                    .link(module_sdk_ledger::Link::Document { id: doc.id })
                     .cause("Розрахунки коригування перерахунку датуються датою перерахунку; після закриття грудня їх не скласти")
                     .fix("«Реєстр ПН» → «Сформувати ПН за період» за грудень і закрийте грудень знову"),
                 );

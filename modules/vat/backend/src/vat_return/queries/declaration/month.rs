@@ -3,19 +3,21 @@
 //! of its period ([`span_of`]): a month, or the quarter of a ФОП that chose it (п. 202.3 ПКУ). A
 //! quarter's figures are the exact sums of its months, rounded once.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::d2;
-use super::figures::{figures, filing_day, first_period};
+use super::figures::{figures, figures_but_10_4, filing_day, first_period};
+use super::plain;
 use super::totals::Totals;
 use chrono::Datelike;
-use engine::tax_profile::VatReturnPeriod;
+use module_sdk_ledger::tax_profile::{VatReturnPeriod, vat_first_return};
 
 use crate::vat_return::domain::layers::Layer;
-use engine::typed::FieldSet;
+use module_sdk_ledger::typed::FieldSet;
 
+use crate::model::rates::{money, ua_date};
 use crate::vat_return::documents::vat_correction::{CarryMode, LINES_TABLE, VatCorrectionHeader};
 use crate::vat_return::domain::lines::{Figures, L19_1, L21, round};
 use crate::vat_return::queries::filed::{D2_FORMS, Filed};
@@ -44,7 +46,7 @@ pub struct RoutedCorrection {
 
 /// Posted calculations dated in `period` whose line 21 difference goes to line 16.2 of that period.
 pub fn routed_corrections(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     period: Period,
 ) -> Result<Vec<RoutedCorrection>> {
@@ -89,16 +91,48 @@ pub fn routed_corrections(
 }
 
 /// The return period requested by the month `period`, from the single reader in the core
-/// ([`engine::tax_profile::vat_return_period_of_month`]): the month for a monthly payer, the
-/// quarter for a ФОП, including its first and last periods (п. 202.3 ПКУ). A month inside a payer's
-/// period is rejected with the period to use instead. An organization without a VAT status in that
-/// month gets its calendar month.
+/// ([`module_sdk_ledger::tax_profile::vat_return_period_of_month`]): the month for a monthly payer,
+/// the quarter for a ФОП, including its first and last periods (п. 202.3 ПКУ). A month inside a
+/// payer's period is rejected with the period to use instead. An organization without a VAT status
+/// in that month gets its calendar month.
 pub fn span_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     period: Period,
 ) -> Result<VatReturnPeriod> {
-    engine::tax_profile::vat_return_period_of_month(ctx, org, period)
+    module_sdk_ledger::tax_profile::vat_return_period_of_month(ctx, org, period)
+}
+
+/// The period of the filed return that a clarifying calculation of the month `period` corrects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClarifiedPeriod {
+    /// The last month of the period: the key of the return.
+    pub month: Period,
+    pub span: VatReturnPeriod,
+    /// The return of the first period took the operations of this month in, so nothing is left in
+    /// the filed return ([`module_sdk_ledger::tax_profile::ReturnOfMonth::TakenIn`]).
+    pub taken_in: bool,
+}
+
+impl ClarifiedPeriod {
+    pub fn load(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        month: Period,
+    ) -> Result<Self> {
+        use module_sdk_ledger::tax_profile::{ReturnOfMonth, vat_return_of_month};
+        let (span, taken_in) = match vat_return_of_month(ctx, org, month)? {
+            ReturnOfMonth::TakenIn { own, .. } => (own, true),
+            ReturnOfMonth::Return(_) | ReturnOfMonth::InsideOf(_) => {
+                (span_of(ctx, org, month)?, false)
+            }
+        };
+        Ok(ClarifiedPeriod {
+            month,
+            span,
+            taken_in,
+        })
+    }
 }
 
 /// The calendar months a return period touches, in order.
@@ -116,9 +150,27 @@ pub fn months_of(span: &VatReturnPeriod) -> Vec<Period> {
 /// The figures of a return period: the exact sums of its months (a quarter is the sum of the events
 /// of its three months), with each remark listed once.
 pub fn span_figures(ctx: &dyn PostingReads, org: &Id, span: &VatReturnPeriod) -> Result<Figures> {
+    sum_of_months(span, |m| figures(ctx, org, m))
+}
+
+/// [`span_figures`] without line 10.4, for a reader of the liabilities and the credit: the line has
+/// no VAT, and its documents are not read.
+pub fn span_figures_but_10_4(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    span: &VatReturnPeriod,
+) -> Result<Figures> {
+    sum_of_months(span, |m| figures_but_10_4(ctx, org, m))
+}
+
+/// The sums of the figures of the months of a period, with each remark listed once.
+fn sum_of_months(
+    span: &VatReturnPeriod,
+    of_month: impl Fn(Period) -> Result<Figures>,
+) -> Result<Figures> {
     let mut out = Figures::default();
     for m in months_of(span) {
-        let f = figures(ctx, org, m)?;
+        let f = of_month(m)?;
         for (line, (b, v)) in f.sums {
             out.add(line, b, v);
         }
@@ -141,12 +193,68 @@ pub struct Month {
     pub figures: Figures,
     pub totals: Totals,
     pub settings: ReturnSettings,
+    /// The amount of п. 200¹.3 ПКУ was estimated by the books: nobody gave the one of the electronic
+    /// cabinet.
+    pub sea_by_books: Option<SeaByBooks>,
     pub routed: Vec<RoutedCorrection>,
     /// The rows of Д2 (empty without line 19).
     pub layers: Vec<Layer>,
     /// The layers carried in were not found in the filed Д2 (a return filed before the program
     /// filled table 1).
     pub layers_incomplete: bool,
+}
+
+impl Month {
+    /// A return with no figures: what is left of a return whose operations another one took in
+    /// ([`ClarifiedPeriod::taken_in`]).
+    pub fn empty(period: Period, span: VatReturnPeriod) -> Month {
+        Month {
+            period,
+            span,
+            figures: Figures::default(),
+            totals: Totals::default(),
+            settings: ReturnSettings::default(),
+            sea_by_books: None,
+            routed: Vec::new(),
+            layers: Vec::new(),
+            layers_incomplete: false,
+        }
+    }
+}
+
+/// The amount of п. 200¹.3 ПКУ by the books on a day. It may be negative: the books do not have
+/// every operation of the СЕА account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeaByBooks {
+    pub on: Date,
+    pub amount: Amount,
+}
+
+impl SeaByBooks {
+    /// What the return says of the estimate; `enter` is where the amount of the cabinet goes.
+    pub fn text(&self, negative_value: Amount, enter: &str) -> String {
+        let on = ua_date(self.on);
+        let sum = money(self.amount).replace('\u{a0}', " ");
+        let effect = if !self.amount.is_positive() {
+            let state = if self.amount.is_zero() {
+                "дорівнює нулю".to_string()
+            } else {
+                format!("від'ємна ({sum})")
+            };
+            format!(
+                "за даними програми на {on} вона {state}, тож усе від'ємне значення {} потрапило в рядок 19.1, а рядок 20 порожній",
+                plain(negative_value)
+            )
+        } else {
+            format!(
+                "за даними програми на {on} вона становить {sum}, від неї залежить поділ від'ємного значення {} між рядками 19.1 і 20",
+                plain(negative_value)
+            )
+        };
+        format!(
+            "Рядок 19.1: суму за п. 200¹.3 ПКУ не введено — {effect}. Звірте суму з Електронним кабінетом і внесіть її {enter}"
+        )
+    }
 }
 
 /// The inputs of a month's computation that come from outside the books.
@@ -176,9 +284,8 @@ pub fn carry_into(
     filed: &Filed,
 ) -> Result<(Amount, Vec<Layer>, bool)> {
     let span = span_of(ctx, org, period)?;
-    // A new payer's first period starts on the day of registration (п. 202.3 ПКУ, абз. 2): there is
-    // no return before it, so nothing is carried in.
-    if span.from().day() != 1 {
+    // The first return of a registration: there is no return of it before (п. 202.1, 202.3 ПКУ).
+    if span.from().day() != 1 || vat_first_return(ctx, org, &span)?.is_some() {
         return Ok((Amount::ZERO, Vec::new(), false));
     }
     // The previous return covers the period that ends the day before this one starts (a month, or a
@@ -236,31 +343,11 @@ pub fn month(
     let liabilities = f.liabilities();
     let credit = f.credit_without_carry();
     let negative = (credit + r16_1 + r16_2 - liabilities).max_of(Amount::ZERO);
-    let sea = if negative.is_positive() {
-        match input.sea_amount.or(settings.sea_amount) {
-            Some(a) => a,
-            None => {
-                let filed_sea = filed
-                    .latest(period)
-                    .map(|r| r.line(&L19_1).0)
-                    .filter(|a| a.is_positive());
-                match (filed_sea.or(input.sea_closed), input.sea_day) {
-                    (Some(a), None) => a,
-                    _ => {
-                        let day = input.sea_day.map_or_else(
-                            || {
-                                let cal = engine::calendar::NormCalendar::load(ctx)?;
-                                filing_day(&cal, &span, ctx.app().today())
-                            },
-                            Ok,
-                        )?;
-                        crate::sea::balance_for(ctx, org, day, Some(period))?.balance
-                    }
-                }
-            }
-        }
+    let (sea, sea_by_books) = if negative.is_positive() {
+        let given = input.sea_amount.or(settings.sea_amount);
+        sea_of_return(ctx, org, (period, &span), filed, (given, input))?
     } else {
-        Amount::ZERO
+        (Amount::ZERO, None)
     };
     let totals = Totals::compute(
         liabilities,
@@ -277,16 +364,23 @@ pub fn month(
             None => routed.iter().flat_map(|r| r.d2.iter().cloned()).collect(),
         };
         let mut items = Vec::new();
+        // The decrease of the liabilities by пп. «в» пп. 97.4 is a row of its own, not a part of the
+        // liabilities that absorb the credit.
+        let mut absorbing = f.exact_liabilities();
         for m in months_of(&span) {
             items.extend(d2::credit_items(ctx, org, m)?);
+            let zero_rate = super::special_export::negative_items(ctx, org, m)?;
+            absorbing += zero_rate.iter().map(|i| i.vat).sum();
+            items.extend(zero_rate);
         }
+        items.sort_by_key(|i| i.moment);
         // Uses the exact liabilities, because the rows of Д2 hold kopecks and the credit items are
         // exact; line 19 in whole hryvnias remains the total they are fitted to.
         let mut l = crate::vat_return::domain::layers::compute(
             carried,
             routed_rows,
             &items,
-            f.exact_liabilities(),
+            absorbing,
             totals.r19,
             period,
         );
@@ -301,8 +395,43 @@ pub fn month(
         figures: f,
         totals,
         settings,
+        sea_by_books,
         routed,
         layers,
         layers_incomplete: incomplete,
     })
+}
+
+/// The amount of п. 200¹.3 ПКУ of a return with a negative value: `given` by the accountant, else
+/// the one of the filed return or of the closed month, else the estimate by the books, returned
+/// the second time as such.
+fn sea_of_return(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    (period, span): (Period, &VatReturnPeriod),
+    filed: &Filed,
+    (given, input): (Option<Amount>, &MonthInput),
+) -> Result<(Amount, Option<SeaByBooks>)> {
+    if let Some(amount) = given {
+        return Ok((amount, None));
+    }
+
+    let kept = filed
+        .latest(period)
+        .map(|r| r.line(&L19_1).0)
+        .filter(|a| a.is_positive())
+        .or(input.sea_closed);
+    if let (Some(amount), None) = (kept, input.sea_day) {
+        return Ok((amount, None));
+    }
+
+    let on = match input.sea_day {
+        Some(day) => day,
+        None => {
+            let cal = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
+            filing_day(&cal, span, ctx.app().today())?
+        }
+    };
+    let amount = crate::sea::balance_for(ctx, org, on, Some(period))?.balance;
+    Ok((amount, Some(SeaByBooks { on, amount })))
 }

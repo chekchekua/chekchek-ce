@@ -1,0 +1,6 @@
+# The zone `engine-macros` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+engine/crates/engine-macros/src/aggregate.rs 1
+engine/crates/engine-macros/src/attr.rs 1
+engine/crates/engine-macros/src/register.rs 1

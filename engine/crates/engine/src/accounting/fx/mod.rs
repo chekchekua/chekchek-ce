@@ -66,14 +66,14 @@ pub fn currency(ctx: &dyn crate::posting::BoundedReads, currency: Option<Id>) ->
     })
 }
 
-/// The currency of a contract (the hryvnia when not set, when the contract does not exist or when
-/// the code of its currency is not in ISO 4217; lenient like [`contract_currency`]).
+/// The currency of a contract (the hryvnia when not set or when the contract does not exist). A
+/// code outside ISO 4217 (a card in an older database, saved before the catalog checked codes) is
+/// an error: read as hryvnias, a debt in a currency would lose its exchange differences.
 pub fn contract_currency_of(
     ctx: &dyn crate::posting::BoundedReads,
     contract: &Id,
 ) -> Result<Currency> {
-    // saturate: a contract without a currency is in hryvnias (the default of the card)
-    Ok(parse_currency(&contract_currency(ctx, contract)?).unwrap_or(Currency::UAH))
+    contract_currency_strict(ctx, crate::typed::Ref::new(*contract))
 }
 
 /// The currency of a contract for its amounts in a currency (the settlements in the currency of the
@@ -347,12 +347,16 @@ struct DocumentCurrencyFields {
 ///   hryvnias); for a transfer between own accounts in one currency, that currency; for a purchase
 ///   or sale of currency (a hryvnia and a currency account), the hryvnia, like its total «Сума,
 ///   грн»;
+/// * the currency of the contract that the type declares its amounts in
+///   ([`DocumentTypeMeta::amounts_in_currency_of`]: a document of two contracts in one currency,
+///   with no field `contract`);
 /// * otherwise the hryvnia.
 ///
 /// П(С)БО 21 п. 5: an operation in a foreign currency is recorded in the currency of the operation
 /// and in hryvnias at the NBU rate; Закон № 996-XIV ст. 9 ч. 3.
 ///
 /// [`DocumentTypeMeta::hryvnia_only`]: crate::meta::DocumentTypeMeta::hryvnia_only
+/// [`DocumentTypeMeta::amounts_in_currency_of`]: crate::meta::DocumentTypeMeta::amounts_in_currency_of
 pub fn document_currency(ctx: &dyn crate::posting::BoundedReads, doc: &Document) -> Result<String> {
     let meta = ctx.app().document_meta(&doc.doc_type);
     if meta.is_some_and(|m| m.hryvnia_only) {
@@ -367,6 +371,20 @@ pub fn document_currency(ctx: &dyn crate::posting::BoundedReads, doc: &Document)
     if let Some(contract) = head.contract {
         return contract_currency(ctx, &contract.id());
     }
+    let codes = holder_currencies(ctx, doc, meta)?;
+    match codes.as_slice() {
+        [code] => Ok(code.clone()),
+        [] => named_contract_currency(ctx, doc, meta),
+        _ => Ok(UAH.to_string()),
+    }
+}
+
+/// The currencies of the bank accounts and cash desks that the header of `doc` names, each once.
+fn holder_currencies(
+    ctx: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    meta: Option<&crate::meta::DocumentTypeMeta>,
+) -> Result<Vec<String>> {
     let mut holders: Vec<Id> = Vec::new();
     for f in meta.iter().flat_map(|m| m.fields.iter()).filter(|f| {
         f.kind == FieldKind::Ref
@@ -390,9 +408,22 @@ pub fn document_currency(ctx: &dyn crate::posting::BoundedReads, doc: &Document)
             codes.push(code);
         }
     }
-    match codes.as_slice() {
-        [code] => Ok(code.clone()),
-        _ => Ok(UAH.to_string()),
+    Ok(codes)
+}
+
+/// The currency of the contract that the type of the document declares its amounts in
+/// ([`crate::meta::DocumentTypeMeta::amounts_in_currency_of`]); the hryvnia if there is none.
+fn named_contract_currency(
+    ctx: &dyn crate::posting::BoundedReads,
+    doc: &Document,
+    meta: Option<&crate::meta::DocumentTypeMeta>,
+) -> Result<String> {
+    let Some(field) = meta.and_then(|m| m.amounts_in_currency_of) else {
+        return Ok(UAH.to_string());
+    };
+    match doc.header.get_id(field)? {
+        Some(id) => contract_currency(ctx, &id),
+        None => Ok(UAH.to_string()),
     }
 }
 

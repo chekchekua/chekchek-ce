@@ -1,16 +1,16 @@
-//! The parts of the demo templates written by the module (`engine::demo`): the opening of the fixed
-//! assets in use, the receipt, commissioning and sale of the assets of `demo_trade`. The cards are
-//! items of the core catalog `fixed_asset` created by the template (`asset.<role>`).
+//! The parts of the demo templates written by the module (`module_sdk_ledger::demo`): the opening
+//! of the fixed assets in use, the receipt, commissioning and sale of the assets of `demo_trade`.
+//! The cards are items of the core catalog `fixed_asset` created by the template (`asset.<role>`).
 //!
 //! The story parts are multi-year: their events are one-off events of the story year
 //! (`Demo::once`), so a later year does not repeat them. The volume layer of the assets (`volume`,
 //! below) lives in this file too.
 
-use engine::demo::{Demo, DemoPart};
-use engine::kinds::{Division, Employee};
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, TableSet, Tables};
-use engine::vat::VatRate;
+use module_sdk_ledger::demo::{Demo, DemoPart};
+use module_sdk_ledger::kinds::{Division, Employee};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, TableSet, Tables};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::documents::asset_commissioning::{
     CommissioningHeader, CommissioningLine, CommissioningTables,
@@ -21,7 +21,8 @@ use crate::documents::asset_receipt::{ReceiptHeader, ReceiptLine, ReceiptTables}
 use crate::documents::{COMMISSIONING, DISPOSAL, OPENING, RECEIPT};
 
 /// Sets the depreciation method of every fixed asset card that a demo creates
-/// ([`engine::demo::DemoCard`]): straight-line if the template names none, because the templates of
+/// ([`module_sdk_ledger::demo::DemoCard`]): straight-line if the template names none, because the
+/// templates of
 /// `mod-demo` do not see the fields of this module (xtask `coupling-enum-code`).
 fn asset_card(_: &mut Demo<'_, '_>, row: &mut Row) -> Result<()> {
     use crate::domain::method::Method;
@@ -92,7 +93,7 @@ const IT_DIIA: &str = "demo_it_diia";
 const TRADE: [&str; 2] = ["demo_trade", "demo_trade_retail"];
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.demo_card(engine::demo::DemoCard {
+    m.demo_card(module_sdk_ledger::demo::DemoCard {
         catalog_type: crate::model::catalogs::fixed_asset::CATALOG,
         fill: asset_card,
     });
@@ -227,13 +228,13 @@ fn employee_of(
     on: chrono::NaiveDate,
 ) -> Result<Option<Ref<Employee>>> {
     let read = demo.ctx.read();
-    let employees = engine::people::employees(&read, Some(&demo.org))?;
+    let employees = module_sdk_ledger::people::employees(&read, Some(&demo.org))?;
     let preferred: Vec<Id> = roles
         .iter()
         .filter_map(|r| demo.get(&format!("name.{r}")).and_then(Value::as_str))
         .filter_map(|n| employees.iter().find(|e| e.name == n).map(|e| e.id))
         .collect();
-    engine::people::working_mvo(&read, &demo.org, &preferred, on)
+    module_sdk_ledger::people::working_mvo(&read, &demo.org, &preferred, on)
 }
 
 /// The division of a role of the template (`division.admin`), if the template has it.
@@ -283,7 +284,7 @@ fn receive_and_commission(
 }
 
 /// A row of a receipt at 20 % VAT (the VAT and the total are the recalculation's).
-fn receipt_line(asset: Ref<engine::assets::FixedAsset>, amount: Amount) -> ReceiptLine {
+fn receipt_line(asset: Ref<module_sdk_ledger::assets::FixedAsset>, amount: Amount) -> ReceiptLine {
     ReceiptLine {
         asset,
         amount,
@@ -397,12 +398,13 @@ fn disposal_header(kind: DisposalOp) -> DisposalHeader {
         exemption_doc_date: None,
         exemption_doc_number: None,
         exemption_proof: None,
+        conclusion: None,
         currency: Default::default(),
     }
 }
 
 /// A row of a disposal of `asset` with nothing else entered.
-fn disposal_line(asset: Ref<engine::assets::FixedAsset>) -> DisposalLine {
+fn disposal_line(asset: Ref<module_sdk_ledger::assets::FixedAsset>) -> DisposalLine {
     DisposalLine {
         asset,
         cost: None,
@@ -427,14 +429,18 @@ fn disposal_line(asset: Ref<engine::assets::FixedAsset>) -> DisposalLine {
 /// volume master data nothing is done.
 mod volume {
     use chrono::{Datelike, Duration, NaiveDate};
-    use engine::acc;
-    use engine::analytics::CostAddress;
-    use engine::assets::FixedAssetData;
-    use engine::core_docs::{AccountLine, OpeningBalance, OpeningBalanceTables};
-    use engine::demo::vol::{Payable, StaffKind, VolCustomer, VolItem, VolStaff, VolSupplier};
-    use engine::demo::{Demo, DemoPart, DemoRng, GEN_VERSION, amount_of, id_of};
-    use engine::prelude::*;
-    use engine::typed::{Body, Kind as _, Ref};
+    use module_sdk_ledger::acc;
+    use module_sdk_ledger::analytics::CostAddress;
+    use module_sdk_ledger::assets::FixedAssetData;
+    use module_sdk_ledger::core_docs::{AccountLine, OpeningBalance, OpeningBalanceTables};
+    use module_sdk_ledger::demo::vol::{
+        Payable, StaffKind, VolCustomer, VolItem, VolStaff, VolSupplier,
+    };
+    use module_sdk_ledger::demo::{Demo, DemoPart, DemoRng, GEN_VERSION, amount_of, id_of};
+    use module_sdk_ledger::kernel::dates;
+    use module_sdk_ledger::kinds::Division;
+    use module_sdk_ledger::prelude::*;
+    use module_sdk_ledger::typed::{Body, Kind as _, Ref};
     use serde::{Deserialize, Serialize};
 
     use crate::documents::asset_commissioning::{
@@ -715,10 +721,7 @@ mod volume {
             .set(f.account, kind.account.account())
             .set(
                 f.expense,
-                CostAddress::by_kind(
-                    expense.account(),
-                    [(engine::kinds::Division::CODE, division)],
-                )?,
+                CostAddress::by_kind(expense.account(), [(Division::CODE, division)])?,
             )
             .set(d.method, Method::StraightLine)
             .set(d.tax_group, kind.group.to_string());
@@ -858,7 +861,7 @@ mod volume {
             .first_day()
             .iter_days()
             .take_while(|d| *d <= period.last_day())
-            .filter(|d| (3..=26).contains(&d.day()) && kernel::dates::is_weekday(*d))
+            .filter(|d| (3..=26).contains(&d.day()) && dates::is_weekday(*d))
             .collect())
     }
 

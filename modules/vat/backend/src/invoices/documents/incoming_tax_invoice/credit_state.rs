@@ -2,8 +2,8 @@
 //! ПКУ): the state shown with the document, the mark of an unconfirmed one and the warning of the
 //! posting.
 
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
 
 use super::{H, INCOMING, awaits, registration, state_of};
 use crate::domain::rows::sums_by_rate;
@@ -29,7 +29,7 @@ pub const ABOVE_FIRST_EVENT: &str = "Сума податкової наклад�
 /// date of a later first event (the calculator's own rows of `vat.invoices` with the invoice as
 /// recorder). It is cheap (the movements of one recorder), so the journal shows it on every row.
 pub fn credit_state(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Option<BusinessState>> {
     if doc.is_posted() && !doc.deletion_mark && awaits(doc)? {
@@ -79,7 +79,10 @@ struct CreditParts {
     recognized_later: bool,
 }
 
-fn credit_parts(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<CreditParts>> {
+fn credit_parts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<CreditParts>> {
     if doc.doc_type != INCOMING || !doc.is_posted() || doc.deletion_mark || awaits(doc)? {
         return Ok(None);
     }
@@ -140,29 +143,34 @@ fn credit_parts(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option
 /// cover yet (the state «Не підтверджена обліковими даними»). `None` if it is confirmed, not posted
 /// or not an incoming tax invoice. The signal «Вхідні ПН не підтверджені обліковими даними» counts
 /// these.
-pub fn unconfirmed_vat(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Amount>> {
+pub fn unconfirmed_vat(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Amount>> {
     Ok(credit_parts(ctx, doc)?
         .filter(|p| p.uncovered.is_positive())
         .map(|p| p.uncovered_vat))
 }
 
-/// The mark «Не підтверджена обліковими даними» of a posted incoming tax invoice (`engine::marks`):
-/// the first event does not cover part of its credit ([`unconfirmed_vat`]). The signal «Вхідні ПН
-/// не підтверджені обліковими даними» reads the organization's marked invoices by the key of the
-/// mark, not every incoming invoice in the history with its movements. The rule reads the invoice
-/// and its own movements of the credit calculator, which a payment or a receipt of the contract
-/// rewrites within its call. So the mark follows the movements of the invoice
-/// ([`engine::marks::DocMark::own_movements`]), and no source type of another module is named.
-pub static UNCONFIRMED_MARK: engine::marks::DocMark = engine::marks::DocMark {
-    code: "vat.incoming_unconfirmed",
-    types: &[INCOMING],
-    document_sources: &[],
-    card_sources: &[],
-    own_movements: true,
-    rule: |ctx, d| Ok(unconfirmed_vat(ctx, d)?.is_some()),
-    of_document: |_, _| Ok(Vec::new()),
-    of_card: |_, _| Ok(Vec::new()),
-};
+/// The mark «Не підтверджена обліковими даними» of a posted incoming tax invoice
+/// (`module_sdk_ledger::marks`): the first event does not cover part of its credit
+/// ([`unconfirmed_vat`]). The signal «Вхідні ПН не підтверджені обліковими даними» reads the
+/// organization's marked invoices by the key of the mark, not every incoming invoice in the history
+/// with its movements. The rule reads the invoice and its own movements of the credit calculator,
+/// which a payment or a receipt of the contract rewrites within its call. So the mark follows the
+/// movements of the invoice ([`module_sdk_ledger::marks::DocMark::own_movements`]), and no source
+/// type of another module is named.
+pub static UNCONFIRMED_MARK: module_sdk_ledger::marks::DocMark =
+    module_sdk_ledger::marks::DocMark {
+        code: "vat.incoming_unconfirmed",
+        types: &[INCOMING],
+        document_sources: &[],
+        card_sources: &[],
+        own_movements: true,
+        rule: |ctx, d| Ok(unconfirmed_vat(ctx, d)?.is_some()),
+        of_document: |_, _| Ok(Vec::new()),
+        of_card: |_, _| Ok(Vec::new()),
+    };
 
 /// Warns about an invoice whose credit the first event does not cover on its date: the part, and
 /// when it is recognized (ПКУ п. 198.2: the date of the buyer's first event).
@@ -185,7 +193,7 @@ pub(super) fn first_event_warning(
 /// The text about the parts of `doc`'s credit recognized after its date (`None` if the whole credit
 /// is recognized on its date).
 pub(crate) fn deferral_text(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     key: crate::invoices::queries::first_event::ContractKey,
     gross: Amount,
@@ -213,8 +221,7 @@ pub(crate) fn deferral_text(
     let credited: Amount = pieces.iter().map(|p| p.gross).sum();
     // The warning, then the amounts the part with VAT and its VAT, the tax credit.
     let vat_of = |part: Amount| -> Result<Amount> {
-        // saturate: a blank document total is zero, as the form shows it
-        let vat = doc.totals.read(InvoiceTotals::F.vat)?.unwrap_or_default();
+        let vat = doc.totals.read_or_default(InvoiceTotals::F.vat)?;
         Ok(Amount::new(
             vat.decimal() * part.decimal() / gross.decimal(),
         ))

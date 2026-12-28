@@ -1,14 +1,16 @@
-//! The parts of the demo templates that the module writes (`engine::demo`). First, the transfer
-//! between the warehouses and the stock count of `demo_trade` (the timeline is in
+//! The parts of the demo templates that the module writes (`module_sdk_ledger::demo`). First, the
+//! transfer between the warehouses and the stock count of `demo_trade` (the timeline is in
 //! `mod-demo/src/templates/trade.rs`): they are one-off events of the story year (`Demo::once`), so
 //! the parts are multi-year and a later year does not repeat them. Second, the volume layer
 //! (`volume`, below): transfers between the warehouses and stock counts twice a year.
 
 use chrono::NaiveDate;
-use engine::demo::{Demo, DemoPart, id_of};
-use engine::kinds::Warehouse;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, TableSet, TypedRow};
+use module_sdk_ledger::demo::{Demo, DemoPart, id_of};
+use module_sdk_ledger::kinds::Warehouse;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
+use module_sdk_ledger::typed::Tables;
+use module_sdk_ledger::typed::{Kind, Ref, TableSet, TypedRow};
 use serde::Serialize;
 
 use crate::documents::inventory_count::{CountRow, InventoryCountHeader, InventoryCountTables};
@@ -67,29 +69,37 @@ fn rows_of<'v>(doc: &'v mut Value, table: &str) -> Option<&'v mut Vec<Value>> {
 }
 
 /// Writes the commission of a demo document: up to three employee records working on `on`,
-/// excluding the materially responsible person `mvo` (`engine::people::working_commission`).
+/// excluding the materially responsible person `mvo`
+/// (`module_sdk_ledger::people::working_commission`).
 pub(crate) fn write_commission(
     demo: &Demo<'_, '_>,
     doc: &mut Value,
-    mvo: Option<Ref<engine::kinds::Employee>>,
+    mvo: Option<Ref<module_sdk_ledger::kinds::Employee>>,
     on: NaiveDate,
 ) -> Result<()> {
-    let members = engine::people::working_commission(&demo.ctx.read(), &demo.org, &[], mvo, on, 3)?;
+    let members = module_sdk_ledger::people::working_commission(
+        &demo.ctx.read(),
+        &demo.org,
+        &[],
+        mvo,
+        on,
+        3,
+    )?;
     let rows: Vec<Value> = members
         .iter()
         .map(|m| {
             let mut r = Row::new();
-            engine::typed::FieldSet::write(m, &mut r);
+            FieldSet::write(m, &mut r);
             Value::Object(r)
         })
         .collect();
-    doc["tables"][engine::people::COMMISSION_TABLE] = Value::Array(rows);
+    doc["tables"][module_sdk_ledger::people::COMMISSION_TABLE] = Value::Array(rows);
     Ok(())
 }
 
 /// The header and the tables of a new document of the structures `H`, `T`.
 fn body<T: TableSet>(header: Row, tables: &T) -> Result<(Value, Value)> {
-    let mut t = engine::typed::Tables::new();
+    let mut t = Tables::new();
     tables.write(&mut t);
     Ok((Value::Object(header), serde_json::to_value(t)?))
 }
@@ -161,7 +171,8 @@ fn stock_count(demo: &mut Demo<'_, '_>) -> Result<()> {
     // The employee record of the storekeeper working on the date (else another one working then),
     // not its name.
     let preferred: Vec<Id> = demo.find_ref("employee.storekeeper").into_iter().collect();
-    let mvo = engine::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, date)?;
+    let mvo =
+        module_sdk_ledger::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, date)?;
     if let Some(h) = header_of(&mut count) {
         let f = InventoryCountHeader::F;
         h.write(f.warehouse, Ref::new(warehouse));
@@ -211,11 +222,12 @@ fn stock_count(demo: &mut Demo<'_, '_>) -> Result<()> {
 /// with no volume goods or a single warehouse nothing is done.
 mod volume {
     use chrono::{Datelike, NaiveDate};
-    use engine::demo::generators::calendar;
-    use engine::demo::vol::{self, VolItem};
-    use engine::demo::{Demo, DemoPart, DemoRng, id_of};
-    use engine::prelude::*;
-    use engine::typed::{Kind, Ref, TypedRow};
+    use module_sdk_ledger::demo::generators::calendar;
+    use module_sdk_ledger::demo::{Demo, DemoPart, DemoRng, id_of};
+    use module_sdk_ledger::demo::{vol, vol::VolItem};
+    use module_sdk_ledger::kernel::dates;
+    use module_sdk_ledger::prelude::*;
+    use module_sdk_ledger::typed::{Kind, Ref, TypedRow};
 
     use crate::documents::inventory_count::{CountRow, InventoryCountHeader, InventoryCountTables};
     use crate::documents::stock_surplus::{StockSurplusTables, SurplusLine};
@@ -282,11 +294,7 @@ mod volume {
     }
 
     fn working(d: NaiveDate) -> u32 {
-        if kernel::dates::is_weekday(d) {
-            1000
-        } else {
-            0
-        }
+        if dates::is_weekday(d) { 1000 } else { 0 }
     }
 
     /// The day's transfers. Each takes a route between a story warehouse and a volume one and up to
@@ -382,10 +390,7 @@ mod volume {
                 continue;
             }
             let on_hand = demo
-                .stock_on_hand(
-                    engine::typed::Ref::new(warehouse),
-                    engine::typed::Ref::new(item.item),
-                )?
+                .stock_on_hand(Ref::new(warehouse), Ref::new(item.item))?
                 .to_scaled();
             let packs = on_hand.div_euclid(pack);
             if packs < 2 {
@@ -400,7 +405,7 @@ mod volume {
     /// The last working day of the month of `date`.
     fn last_working_day(date: NaiveDate) -> NaiveDate {
         let mut d = Period::of(date).last_day();
-        while !kernel::dates::is_weekday(d) && d.day() > 1 {
+        while !dates::is_weekday(d) && d.day() > 1 {
             // saturate: the loop stops at day 1, so a previous day exists
             d = d.pred_opt().unwrap_or(d);
         }
@@ -443,7 +448,7 @@ mod volume {
         // dismisses her at the end of November).
         let preferred: Vec<Id> = demo.find_ref("employee.storekeeper").into_iter().collect();
         let storekeeper =
-            engine::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, today)?;
+            module_sdk_ledger::people::working_mvo(&demo.ctx.read(), &demo.org, &preferred, today)?;
         if let Some(h) = super::header_of(&mut doc) {
             let f = InventoryCountHeader::F;
             h.write(f.warehouse, Ref::new(warehouse));
@@ -453,10 +458,39 @@ mod volume {
         }
         super::write_commission(demo, &mut doc, storekeeper, today)?;
         let mut doc = super::call_doc(demo, FILL_COUNT, &doc)?;
+        let Some(entered) = enter_counted(&mut rng, &mut doc, items)? else {
+            // No volume goods here: no count of the volume layer.
+            return Ok(());
+        };
+
+        let saved = super::call_doc(demo, "doc.save", &doc)?;
+        let count_id = id_of(&saved)?;
+        if entered.shortages > 0 {
+            write_off(demo, count_id, today)?;
+        }
+        if entered.surpluses > 0 {
+            take_surplus(demo, count_id, today, items)?;
+        }
+        Ok(())
+    }
+
+    /// How many rows of a count were entered with a difference.
+    #[derive(Default)]
+    struct Entered {
+        shortages: usize,
+        surpluses: usize,
+    }
+
+    /// Enters the counted quantities of a few volume goods; `None` if the warehouse has none.
+    fn enter_counted(
+        rng: &mut DemoRng,
+        doc: &mut Value,
+        items: &[VolItem],
+    ) -> Result<Option<Entered>> {
         let volume: Vec<Id> = items.iter().map(|i| i.item).collect();
         let c = CountRow::F;
-        let Some(rows) = super::rows_of(&mut doc, InventoryCountTables::F.goods.name()) else {
-            return Ok(());
+        let Some(rows) = super::rows_of(doc, InventoryCountTables::F.goods.name()) else {
+            return Ok(None);
         };
         // The rows of the volume goods on hand, in the order of `vol.items` (not of the ids).
         let mut candidates: Vec<(usize, usize)> = Vec::new();
@@ -474,12 +508,10 @@ mod volume {
         candidates.sort_unstable();
         let candidates: Vec<usize> = candidates.into_iter().map(|(_, i)| i).collect();
         if candidates.is_empty() {
-            // No volume goods here: no count of the volume layer.
-            return Ok(());
+            return Ok(None);
         }
         let short = usize::try_from(rng.range_u32(1, 3)).map_err(Error::internal)?;
-        let mut shortages = 0;
-        let mut surpluses = 0;
+        let mut entered = Entered::default();
         for (k, i) in rng
             .permutation(candidates.len())
             .into_iter()
@@ -497,7 +529,7 @@ mod volume {
                 continue;
             };
             let actual = if k < short {
-                shortages += 1;
+                entered.shortages += 1;
                 // 2–5 ‰ of the book quantity in whole units, at least one unit (the quantity
                 // is in thousandths: q × ‰ / 1000 units = q_scaled × ‰ / 1 000 000)
                 let loss = (q.to_scaled() * rng.range(2, 5))
@@ -505,58 +537,67 @@ mod volume {
                     .max(1);
                 q - Qty::from_int(loss)
             } else {
-                surpluses += 1;
+                entered.surpluses += 1;
                 q + Qty::from_int(1)
             };
             r.write(c.actual_qty, actual);
         }
-        let saved = super::call_doc(demo, "doc.save", &doc)?;
-        let count_id = id_of(&saved)?;
-        if shortages > 0 {
-            let mut writeoff = demo.based_on(StockWriteoff::CODE, count_id)?;
-            writeoff["date"] = serde_json::to_value(today)?;
-            let l = WriteoffLine::F;
-            if let Some(h) = super::header_of(&mut writeoff) {
-                h.write(StockWriteoffHeader::F.reason, WriteoffReason::NaturalLoss);
+        Ok(Some(entered))
+    }
+
+    /// The write-off of the shortage on the basis of the count.
+    fn write_off(demo: &mut Demo<'_, '_>, count_id: Id, today: NaiveDate) -> Result<()> {
+        let mut writeoff = demo.based_on(StockWriteoff::CODE, count_id)?;
+        writeoff["date"] = serde_json::to_value(today)?;
+        let l = WriteoffLine::F;
+        if let Some(h) = super::header_of(&mut writeoff) {
+            h.write(StockWriteoffHeader::F.reason, WriteoffReason::NaturalLoss);
+        }
+        if let Some(rows) = super::rows_of(&mut writeoff, StockWriteoffTables::F.goods.name()) {
+            for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+                // The account and the expense item of the reason (947, natural loss).
+                r.unset(l.expense);
             }
-            if let Some(rows) = super::rows_of(&mut writeoff, StockWriteoffTables::F.goods.name()) {
-                for r in rows.iter_mut().filter_map(Value::as_object_mut) {
-                    // The account and the expense item of the reason (947, natural loss).
-                    r.unset(l.expense);
-                }
-            }
-            if let Some(h) = super::header_of(&mut writeoff) {
-                h.insert(
-                    StockWriteoffHeader::F.conditional_supply.name().to_string(),
-                    Value::Bool(false),
-                );
-            }
-            writeoff["comment"] = Value::String(
-                "Природний убуток за результатами інвентаризації (норм не встановлено — нестача понад норму)"
-                    .into(),
+        }
+        if let Some(h) = super::header_of(&mut writeoff) {
+            h.insert(
+                StockWriteoffHeader::F.conditional_supply.name().to_string(),
+                Value::Bool(false),
             );
-            demo.post_json(writeoff)?;
         }
-        if surpluses > 0 {
-            let mut surplus = demo.based_on(StockSurplus::CODE, count_id)?;
-            surplus["date"] = serde_json::to_value(today)?;
-            if let Some(rows) = super::rows_of(&mut surplus, StockSurplusTables::F.goods.name()) {
-                for r in rows.iter_mut().filter_map(Value::as_object_mut) {
-                    let cost = r
-                        .read(SurplusLine::F.item)?
-                        .and_then(|id| items.iter().find(|i| i.item == id.id()))
-                        .map(|i| i.cost);
-                    if let Some(cost) = cost {
-                        // The purchase cost of the volume good as its fair value per unit.
-                        r.insert(
-                            SurplusLine::F.price.name().to_string(),
-                            serde_json::to_value(cost)?,
-                        );
-                    }
+        writeoff["comment"] = Value::String(
+            "Природний убуток за результатами інвентаризації (норм не встановлено — нестача понад норму)"
+                .into(),
+        );
+        demo.post_json(writeoff)?;
+        Ok(())
+    }
+
+    /// The surplus on the basis of the count.
+    fn take_surplus(
+        demo: &mut Demo<'_, '_>,
+        count_id: Id,
+        today: NaiveDate,
+        items: &[VolItem],
+    ) -> Result<()> {
+        let mut surplus = demo.based_on(StockSurplus::CODE, count_id)?;
+        surplus["date"] = serde_json::to_value(today)?;
+        if let Some(rows) = super::rows_of(&mut surplus, StockSurplusTables::F.goods.name()) {
+            for r in rows.iter_mut().filter_map(Value::as_object_mut) {
+                let cost = r
+                    .read(SurplusLine::F.item)?
+                    .and_then(|id| items.iter().find(|i| i.item == id.id()))
+                    .map(|i| i.cost);
+                if let Some(cost) = cost {
+                    // The purchase cost of the volume good as its fair value per unit.
+                    r.insert(
+                        SurplusLine::F.price.name().to_string(),
+                        serde_json::to_value(cost)?,
+                    );
                 }
             }
-            demo.post_json(surplus)?;
         }
+        demo.post_json(surplus)?;
         Ok(())
     }
 

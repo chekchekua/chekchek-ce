@@ -6,8 +6,8 @@ pub mod print {
 }
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::employee::Employee;
@@ -20,13 +20,13 @@ pub struct PersonalCardParams {
     #[field(flatten)]
     pub org: OrgParams,
     #[field(label = "Працівник", choice(by_field(&EMPLOYED_ON, Self::F.date).soft()))]
-    pub employee: Ref<engine::kinds::Employee>,
+    pub employee: Ref<module_sdk_ledger::kinds::Employee>,
     #[field(label = "На дату")]
     pub date: NaiveDate,
 }
 
 /// A line of the personal card: an item of a section with its value.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct PersonalCardRow {
     #[column(label = "Розділ")]
     pub section: String,

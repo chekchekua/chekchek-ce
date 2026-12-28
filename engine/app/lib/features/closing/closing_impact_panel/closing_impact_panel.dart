@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/format/period.dart';
+import '../../../core/routes.dart';
+import '../../../core/ui/actions/push_page.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/error_view/error_view.dart';
 import '../closing_api.dart';
@@ -74,6 +78,8 @@ class _ClosingImpactPanelState extends ConsumerState<ClosingImpactPanel> {
               : (control) => ref
                     .read(closingApiProvider)
                     .repostCheck(org, period, control: control),
+          onOpenDocument: (id) =>
+              unawaited(pushPage<void>(context, AppRoutes.document(id))),
         ),
         null => Center(
           child: Text(

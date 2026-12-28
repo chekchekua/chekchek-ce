@@ -12,7 +12,7 @@ pub mod consumption;
 pub mod notices;
 pub mod tank;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the rules of the module.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {

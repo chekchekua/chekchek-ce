@@ -5,10 +5,10 @@
 //! the document is returned recalculated and not saved. A receipt the declaration cannot clear
 //! (not an import, not posted, declared in full) is the error of the parameter `receipt`.
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::usecase::{Access, DocInput, InputCtx, Rule, Target, Validate};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::usecase::{Access, DocInput, InputCtx, Rule, Target, Validate};
 
 use super::{CUSTOMS_DECLARATION_FILL, FilledDocument};
 use crate::documents::codes::CUSTOMS_DECLARATION;
@@ -91,7 +91,7 @@ impl Query for CustomsDeclarationFill {
                 }
                 fill_by_receipt(ctx, &mut doc, &receipt)?;
                 let doc = ctx.draft_recalc(doc, &[])?.0;
-                engine::actions::document_response(ctx, &doc).map(FilledDocument)
+                module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
             })
     }
 }

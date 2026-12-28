@@ -1,14 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:oblik/module_sdk.dart';
 
-import '../../core/json.dart';
-import '../../core/providers.dart';
-import '../../core/rpc/rpc_client.dart';
-import '../../core/session.dart';
-import '../../core/models/server_enums.g.dart';
 import 'regforms_models.dart';
-import '../../core/session_epoch.dart';
 
 /// Parameters of one package: the organization, the form, the period, the
 /// state of the document and, for forms made per document, the document.
@@ -200,6 +195,29 @@ final regFormsOfYearProvider = FutureProvider.autoDispose
         rethrow;
       }
     });
+
+/// The reports the active organization files in the working year (every report
+/// with «Показати всі розділи»), for the searches by a name or a code: Ctrl+K
+/// and the search of a section. The answer is kept for the session, and
+/// re-read together with the organizations, as [regFormsOfYearProvider].
+final filedReportsProvider = FutureProvider.autoDispose<List<RegReport>>((
+  ref,
+) async {
+  keepForSession(ref);
+  final org = ref.watch(activeOrgIdProvider);
+  final year = ref.watch(workingPeriodProvider.select((p) => p.year));
+  final showAll = ref.watch(
+    interfacePrefsProvider.select((p) => p.showAllSections),
+  );
+  if (org == null) return const [];
+  final forms = await ref.watch(
+    regFormsOfYearProvider((org, year, null)).future,
+  );
+  return regReports([
+    for (final f in forms)
+      if (showAll || f.visible) f,
+  ]);
+});
 
 /// `regforms.preview` of a package, built from the books without saving
 /// anything. «Сформувати» rebuilds it (`ref.invalidate`).

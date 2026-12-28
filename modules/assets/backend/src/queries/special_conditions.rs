@@ -42,8 +42,8 @@
 
 use std::collections::BTreeSet;
 
-use engine::diia_city::after_quarter_of;
-use engine::prelude::*;
+use module_sdk_ledger::diia_city::after_quarter_of;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::AssetCard;
 
@@ -73,10 +73,17 @@ pub struct SpecialSide {
 
 /// Whether the profit tax of the organization is on the special conditions, by date: the dates
 /// the answer of `ctx.tax_regime` can change on, each with the answer from it on.
-struct Spans(Vec<(Date, bool)>);
+pub struct Spans(Vec<(Date, bool)>);
 
 impl Spans {
-    fn of(ctx: &dyn BoundedReads, org: &Id) -> Result<Spans> {
+    /// The spans that decide the tax side of `card`; none for a one-off card, which has no plan to
+    /// follow or to start again.
+    pub fn of(ctx: &dyn BoundedReads, org: &Id, card: &AssetCard) -> Result<Spans> {
+        if RETURN_VALUE != ReturnValue::BookValue || card.tax_one_off() || card.accounting_one_off()
+        {
+            return Ok(Spans(Vec::new()));
+        }
+
         let mut dates = BTreeSet::new();
         for (from, status) in ctx.diia_city_history(org)? {
             dates.insert(from);
@@ -102,20 +109,10 @@ impl Spans {
     }
 }
 
-/// The tax side of `card`, put into use on `commissioned_on`, in `period`.
-pub fn special_side(
-    ctx: &dyn BoundedReads,
-    org: &Id,
-    card: &AssetCard,
-    commissioned_on: Date,
-    period: Period,
-) -> Result<SpecialSide> {
-    if RETURN_VALUE != ReturnValue::BookValue || card.tax_one_off() || card.accounting_one_off() {
-        return Ok(SpecialSide::default());
-    }
-    let spans = Spans::of(ctx, org)?;
+/// The tax side of an asset with `spans`, put into use on `commissioned_on`, in `period`.
+pub fn special_side(spans: &Spans, commissioned_on: Date, period: Period) -> SpecialSide {
     if !spans.on(commissioned_on) {
-        return Ok(SpecialSide::default());
+        return SpecialSide::default();
     }
     // A month is on the conditions of its last day, the day its depreciation is accrued (the
     // special conditions begin and end on the first day of a month).
@@ -129,8 +126,8 @@ pub fn special_side(
         }
         p = p.next();
     }
-    Ok(SpecialSide {
+    SpecialSide {
         follows_accounting: special(period),
         returns,
-    })
+    }
 }

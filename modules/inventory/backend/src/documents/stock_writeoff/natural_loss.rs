@@ -11,52 +11,88 @@
 //!   терміну їх зберігання»; by п. 3 they do not apply to goods received and issued without
 //!   weighing (piece and packaged goods, as п. 7 Інструкції says for a shop).
 //!
-//! The base of a warehouse norm is the quantity issued (`LossBase::WarehouseIssued`): the expense
-//! of the `stock` register of the warehouse after its previous count through the day of this count,
-//! excluding transfers between the warehouses of the enterprise and the write-offs of shortages,
-//! spoilage and natural loss (they are losses, not issues). The allowed loss is
-//! `issued × percent / 100` to 0,001 of the unit. There is one norm for the count: the natural loss
-//! that other posted write-offs of the same count took is subtracted from it.
+//! The norm is computed for every item separately (дод. 4 п. 8: «Розмір природного убутку
+//! визначається для кожного товару окремо»), and only for the items short (п. 5). The base of a
+//! warehouse norm is the quantity issued (`LossBase::WarehouseIssued`): the expense of the item in
+//! the `stock` register of the warehouse after the previous count **of this item** (a count that
+//! did not check it, such as a partial count of other goods, is not adjacent for it) through the
+//! day of this count, excluding transfers between the warehouses of the enterprise and the
+//! write-offs of shortages, spoilage and natural loss (they are losses, not issues). If the item
+//! had no book balance on a day between the counts, its turnover up to that day is left out (п. 6
+//! абз. 2). The allowed loss is `issued × percent / 100` to 0,001 of the unit. There is one norm
+//! for the count: the natural loss that other posted write-offs of the same count took is
+//! subtracted from it.
 
 use crate::rules::notices::InventoryNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::Item;
-use engine::ports::natural_loss::norm_of_item;
-use engine::ports::{LossBase, LossNorm};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{Kind, Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kinds::Item;
+use module_sdk_ledger::ports::natural_loss::norm_of_item;
+use module_sdk_ledger::ports::{LossBase, LossNorm};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord, TypedRow};
 
 use super::model::{
     NaturalLossLine, StockWriteoff, StockWriteoffHeader, StockWriteoffTables, WriteoffReason,
 };
-use crate::documents::inventory_count::{InventoryCount, InventoryCountHeader};
+use crate::documents::inventory_count::{
+    InventoryCount, InventoryCountHeader, InventoryCountTables,
+};
 use crate::documents::stock_surplus::StockSurplus;
 use crate::documents::stock_transfer::StockTransfer;
 use crate::model::catalogs::natural_loss_norm;
+use crate::queries::book_balances::book_balances;
 
 #[path = "natural_loss_kinds.rs"]
 pub mod kinds;
 
-/// One norm of the calculation.
+/// The norm of one item of the calculation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormCalc {
     pub norm: LossNorm,
-    /// Quantity of the group's goods issued between the counts.
+    pub item: Ref<Item>,
+    /// The date of the previous count of the item (`None` if it was never counted before).
+    pub previous: Option<Date>,
+    /// Quantity of the item issued between its counts.
     pub issued: Qty,
     /// Figures of the grain and petroleum product norms ([`kinds::Figures`]).
     pub figures: kinds::Figures,
     /// `issued × percent / 100`, to 0,001.
     pub allowed: Qty,
-    /// Quantity of the group's goods in the rows of the document.
+    /// Quantity of the item in the rows of the document.
     pub shortage: Qty,
-    /// The natural loss of the group that other posted write-offs of the same count took.
+    /// The natural loss of the item that other posted write-offs of the same count took.
     pub used_elsewhere: Qty,
     /// `min(allowed − used_elsewhere, shortage)`, not below zero.
     pub applied: Qty,
+}
+
+impl NormCalc {
+    /// The norm with nothing counted yet.
+    fn of(norm: &LossNorm, item: Ref<Item>, previous: Option<Date>) -> Self {
+        NormCalc {
+            norm: norm.clone(),
+            item,
+            previous,
+            issued: Qty::ZERO,
+            figures: kinds::Figures::default(),
+            allowed: Qty::ZERO,
+            shortage: Qty::ZERO,
+            used_elsewhere: Qty::ZERO,
+            applied: Qty::ZERO,
+        }
+    }
+
+    /// The first day after the previous count of the item.
+    fn from(&self) -> Date {
+        // saturate: without a previous count, the movements are taken from the open start
+        self.previous.map_or(dates::OPEN_START, dates::next_day)
+    }
 }
 
 /// The calculation of a write-off with the reason «Природний убуток у межах норм».
@@ -64,8 +100,9 @@ pub struct NormCalc {
 pub struct Calc {
     /// The count the write-off is entered «на підставі».
     pub count: Document,
+    /// The norms of the items short, each once.
     pub norms: Vec<NormCalc>,
-    /// The norm of each goods row (`None` if the item has no norm: the whole row is beyond the
+    /// The position in `norms` of each goods row (`None` if the item has no norm: the whole row is beyond the
     /// norms).
     pub rows: Vec<Option<usize>>,
 }
@@ -81,7 +118,10 @@ pub struct RowSplit {
 pub const NO_COUNT: &str = "Природний убуток списується лише за нестачею, виявленою інвентаризацією (Положення № 879 розд. IV п. 4): введіть списання на підставі інвентаризації";
 
 /// The count a write-off is entered «на підставі» (`None` for another base document or none).
-pub fn base_count(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+pub fn base_count(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
     let Some(base) = doc.based_on else {
         return Ok(None);
     };
@@ -90,28 +130,44 @@ pub fn base_count(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opti
         .filter(|d| d.doc_type == InventoryCount::CODE))
 }
 
-/// The previous count of the same warehouse: the latest one before the count (not deleted).
-fn previous_count(
-    ctx: &dyn engine::BoundedReads,
-    count: &Document,
-    warehouse: Ref<engine::kinds::Warehouse>,
-) -> Result<Option<Document>> {
-    // Finds the counts of the warehouse through the index of references.
-    let mut found: Option<Document> = None;
-    for d in ctx.documents_naming(
-        &count.org,
-        warehouse.into(),
-        InventoryCount::CODE,
-        InventoryCountHeader::F.warehouse.name(),
-    )? {
-        if d.id == count.id || d.deletion_mark || d.moment() >= count.moment() {
-            continue;
-        }
-        if found.as_ref().is_none_or(|f| f.moment() < d.moment()) {
-            found = Some(d);
-        }
+/// The earlier counts of the same warehouse, not deleted, the latest first.
+struct EarlierCounts(Vec<Document>);
+
+impl EarlierCounts {
+    fn read(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        count: &Document,
+        warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
+    ) -> Result<Self> {
+        // Finds the counts of the warehouse through the index of references.
+        let mut found: Vec<Document> = ctx
+            .documents_naming(
+                &count.org,
+                warehouse.into(),
+                InventoryCount::CODE,
+                InventoryCountHeader::F.warehouse.name(),
+            )?
+            .into_iter()
+            .filter(|d| d.id != count.id && !d.deletion_mark && d.moment() < count.moment())
+            .collect();
+        found.sort_by_key(|d| std::cmp::Reverse(d.moment()));
+        Ok(EarlierCounts(found))
     }
-    Ok(found)
+
+    /// The date of the latest of them that counted `item`: the count adjacent to this one for the
+    /// item (наказ № 88, дод. 4 п. 4, 8). A row without the actual quantity is not counted yet.
+    fn previous_of(&self, item: Ref<Item>) -> Result<Option<Date>> {
+        for count in &self.0 {
+            let rows = count.table_draft(InventoryCountTables::F.goods).strict()?;
+            if rows
+                .iter()
+                .any(|r| r.item == Some(item) && r.actual_qty.is_some())
+            {
+                return Ok(Some(count.date));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Whether a document that moves `stock` is an operation of receipt or issue of the warehouse: not
@@ -129,7 +185,7 @@ fn is_issue(doc: &Document) -> Result<bool> {
 
 /// Whether the item is subject to natural loss: piece and packaged goods are not (наказ № 88,
 /// дод. 4 п. 3: goods received and issued without weighing).
-fn weighed(ctx: &dyn engine::BoundedReads, item: &Id) -> Result<bool> {
+fn weighed(ctx: &dyn module_sdk_ledger::BoundedReads, item: &Id) -> Result<bool> {
     let Some(it) = ctx.catalog_item_opt(item)? else {
         return Ok(false);
     };
@@ -138,7 +194,7 @@ fn weighed(ctx: &dyn engine::BoundedReads, item: &Id) -> Result<bool> {
 
 /// The norm of an item among the norms of the calculation.
 fn item_norm(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     norms: &[LossNorm],
     item: &Id,
 ) -> Result<Option<usize>> {
@@ -151,53 +207,16 @@ fn item_norm(
 /// Calculates the natural loss of a write-off (`None` if it is not entered «на підставі» a count:
 /// the checks reject natural loss then).
 pub fn calculate(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-    warehouse: Ref<engine::kinds::Warehouse>,
+    warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
     rows: &[(Ref<Item>, Qty)],
 ) -> Result<Option<Calc>> {
     let Some(count) = base_count(ctx, doc)? else {
         return Ok(None);
     };
-    // Warehouse norms, while the act of the norm is in force: a percentage of the issued quantity
-    // (наказ № 88), grain (наказ № 316) and petroleum products (постанова КМУ № 686).
-    let mut norms = Vec::new();
-    for base in [
-        LossBase::WarehouseIssued,
-        LossBase::Grain316,
-        LossBase::Petroleum686,
-    ] {
-        if kinds::act_in_force(ctx, base, count.date)? {
-            norms.extend(natural_loss_norm::in_effect(
-                ctx,
-                count.date,
-                base,
-                Some(warehouse.id()),
-            )?);
-        }
-    }
-    let mut calcs: Vec<NormCalc> = norms
-        .iter()
-        .map(|norm| NormCalc {
-            norm: norm.clone(),
-            issued: Qty::ZERO,
-            figures: kinds::Figures::default(),
-            allowed: Qty::ZERO,
-            shortage: Qty::ZERO,
-            used_elsewhere: Qty::ZERO,
-            applied: Qty::ZERO,
-        })
-        .collect();
-    let mut row_norms = Vec::with_capacity(rows.len());
-    for (item, qty) in rows {
-        let pos = item_norm(ctx, &norms, &item.id())?;
-        if let Some(p) = pos
-            && let Some(c) = calcs.get_mut(p)
-        {
-            c.shortage += *qty;
-        }
-        row_norms.push(pos);
-    }
+    let norms = norms_in_effect(ctx, warehouse, count.date)?;
+    let (mut calcs, row_norms) = items_short(ctx, &count, warehouse, &norms, rows)?;
     if calcs.is_empty() {
         return Ok(Some(Calc {
             count,
@@ -205,89 +224,22 @@ pub fn calculate(
             rows: row_norms,
         }));
     }
-    // The quantity issued between the counts (наказ № 88, дод. 4 п. 4).
-    let previous = previous_count(ctx, &count, warehouse)?;
-    // Reads the movements of the warehouse within that window of dates.
-    let moves = ctx.movements_of_period(
-        StockRecord::CODE,
-        &doc.org,
-        // saturate: with no previous count, takes the movements from the open start
-        previous.as_ref().map_or(kernel::dates::OPEN_START, |p| {
-            kernel::dates::next_day(p.date)
-        }),
-        count.date,
-        &DimFilter::new().dim(StockRecord::F.warehouse, &warehouse),
-    )?;
-    let mut items: BTreeMap<Ref<Item>, Option<usize>> = BTreeMap::new();
-    let mut issues: BTreeMap<Id, bool> = BTreeMap::new();
-    for m in moves {
-        if m.sign >= 0 || m.recorder_id == doc.id {
-            continue;
-        }
-        let rec = StockRecord::from_reg_row(&m.row)?;
-        let Some(item) = rec.item else {
-            continue;
-        };
-        let pos = match items.get(&item) {
-            Some(p) => *p,
-            None => {
-                let p = item_norm(ctx, &norms, &item.id())?;
-                items.insert(item, p);
-                p
-            }
-        };
-        let Some(p) = pos else {
-            continue;
-        };
-        let issue = match issues.get(&m.recorder_id) {
-            Some(i) => *i,
-            None => {
-                let i = match ctx.document_opt(&m.recorder_id)? {
-                    Some(d) => is_issue(&d)?,
-                    None => true,
-                };
-                issues.insert(m.recorder_id, i);
-                i
-            }
-        };
-        if issue && let Some(c) = calcs.get_mut(p) {
-            c.issued += rec.qty.abs();
-        }
-    }
-    for c in calcs.iter_mut() {
+
+    add_issued(ctx, doc, warehouse, count.date, &mut calcs)?;
+    for calc in &mut calcs {
         // `fraction` is the percent / 100 (наказ № 88: the norm is a percentage of the issued)
-        c.allowed = c
+        calc.allowed = calc
             .issued
-            .mul_dec(c.norm.percent.fraction())
+            .mul_dec(calc.norm.percent.fraction())
             .max_of(Qty::ZERO);
     }
     // Grain and petroleum products: the formulas of their acts over the daily flows.
-    kinds::apply(
-        ctx,
-        doc,
-        &count,
-        warehouse,
-        previous.as_ref().map(|p| p.date),
-        &norms,
-        &mut calcs,
-    )?;
-    // There is one norm of the count for all its write-offs.
-    for other in other_writeoffs(ctx, doc, &count)? {
-        let t = other
-            .table_draft(StockWriteoffTables::F.natural_loss)
-            .strict()?;
-        for line in t {
-            let Some(norm) = line.norm else { continue };
-            if let Some(c) = calcs.iter_mut().find(|c| c.norm.id == norm.id())
-                && let Some(applied) = line.applied
-            {
-                c.used_elsewhere += applied;
-            }
-        }
-    }
-    for c in calcs.iter_mut() {
-        c.applied = (c.allowed - c.used_elsewhere)
-            .min_of(c.shortage)
+    kinds::apply(ctx, doc, &count, warehouse, &mut calcs)?;
+
+    add_used_elsewhere(ctx, doc, &count, &mut calcs)?;
+    for calc in &mut calcs {
+        calc.applied = (calc.allowed - calc.used_elsewhere)
+            .min_of(calc.shortage)
             .max_of(Qty::ZERO);
     }
     Ok(Some(Calc {
@@ -297,9 +249,195 @@ pub fn calculate(
     }))
 }
 
+/// The norms of the items of the goods rows, each item once with its shortage, and the position of
+/// the norm of each row (`None` for an item without a norm).
+fn items_short(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    count: &Document,
+    warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
+    norms: &[LossNorm],
+    rows: &[(Ref<Item>, Qty)],
+) -> Result<(Vec<NormCalc>, Vec<Option<usize>>)> {
+    let mut calcs: Vec<NormCalc> = Vec::new();
+    let mut row_norms = Vec::with_capacity(rows.len());
+    let mut known: BTreeMap<Ref<Item>, Option<usize>> = BTreeMap::new();
+    let mut earlier: Option<EarlierCounts> = None;
+    for (item, qty) in rows {
+        let position = match known.entry(*item) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let norm = item_norm(ctx, norms, &item.id())?.and_then(|p| norms.get(p));
+                *e.insert(match norm {
+                    Some(norm) => {
+                        let counts = match &mut earlier {
+                            Some(c) => c,
+                            none => none.insert(EarlierCounts::read(ctx, count, warehouse)?),
+                        };
+                        calcs.push(NormCalc::of(norm, *item, counts.previous_of(*item)?));
+                        calcs.len().checked_sub(1)
+                    }
+                    None => None,
+                })
+            }
+        };
+        if let Some(calc) = position.and_then(|p| calcs.get_mut(p)) {
+            calc.shortage += *qty;
+        }
+        row_norms.push(position);
+    }
+    Ok((calcs, row_norms))
+}
+
+/// The warehouse norms whose act is in force on the date of the count: a percentage of the issued
+/// quantity (наказ № 88), grain (наказ № 316) and petroleum products (постанова КМУ № 686).
+fn norms_in_effect(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
+    on: Date,
+) -> Result<Vec<LossNorm>> {
+    let mut norms = Vec::new();
+    for base in [
+        LossBase::WarehouseIssued,
+        LossBase::Grain316,
+        LossBase::Petroleum686,
+    ] {
+        if kinds::act_in_force(ctx, base, on)? {
+            let of_base = natural_loss_norm::in_effect(ctx, on, base, Some(warehouse.id()))?;
+            norms.extend(of_base);
+        }
+    }
+    Ok(norms)
+}
+
+/// Adds the quantity of each item issued from the warehouse after its previous count through this
+/// one (наказ № 88, дод. 4 п. 4). For the norms of наказ № 88, the turnover up to a day the item had
+/// no book balance is left out: «У тому випадку, якщо в період між двома суміжними інвентаризаціями
+/// на будь-яку дату книжних залишків … товару на складі не було, весь оборот по цьому товару за
+/// дні, що передують цій даті, при нарахуванні природного убутку в розрахунок не береться» (дод. 4
+/// п. 6 абз. 2). The balance of a day is the one at its end.
+fn add_issued(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    warehouse: Ref<module_sdk_ledger::kinds::Warehouse>,
+    count: Date,
+    calcs: &mut [NormCalc],
+) -> Result<()> {
+    let Some(from) = calcs.iter().map(NormCalc::from).min() else {
+        return Ok(());
+    };
+    // The balances before the earliest period; the movements bring them to each day.
+    let opening = book_balances(ctx, &doc.org, warehouse, Moment::start_of(from))?;
+    let mut balances: Vec<Qty> = calcs
+        .iter()
+        .map(|c| opening.get(&c.item).into_iter().map(|(qty, _)| *qty).sum())
+        .collect();
+    let mut moves = ctx.movements_of_period(
+        StockRecord::CODE,
+        &doc.org,
+        from,
+        count,
+        &DimFilter::new().dim(StockRecord::F.warehouse, &warehouse),
+    )?;
+    moves.sort_by_key(|m| m.moment);
+
+    let of_item: BTreeMap<Ref<Item>, usize> = calcs
+        .iter()
+        .enumerate()
+        .map(|(position, c)| (c.item, position))
+        .collect();
+    let mut issues: BTreeMap<Id, bool> = BTreeMap::new();
+    for day in moves.chunk_by(|a, b| a.moment.date == b.moment.date) {
+        for m in day.iter().filter(|m| m.recorder_id != doc.id) {
+            let record = StockRecord::from_reg_row(&m.row)?;
+            let Some(&position) = record.item.as_ref().and_then(|i| of_item.get(i)) else {
+                continue;
+            };
+            let (Some(calc), Some(balance)) = (calcs.get_mut(position), balances.get_mut(position))
+            else {
+                continue;
+            };
+            let qty = record.qty.abs();
+            if m.sign >= 0 {
+                *balance += qty;
+                continue;
+            }
+            *balance -= qty;
+            if m.moment.date < calc.from() {
+                continue;
+            }
+            let issue = match issues.entry(m.recorder_id) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(new) => *new.insert(match ctx.document_opt(&m.recorder_id)? {
+                    Some(d) => is_issue(&d)?,
+                    None => true,
+                }),
+            };
+            if issue {
+                calc.issued += qty;
+            }
+        }
+        // The day of the count itself is judged by the count.
+        if day.first().is_some_and(|m| m.moment.date < count) {
+            for (calc, balance) in calcs.iter_mut().zip(&balances) {
+                if calc.norm.base == LossBase::WarehouseIssued && !balance.is_positive() {
+                    calc.issued = Qty::ZERO;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds what the other write-offs of the same count have taken of the norms of the items: there is
+/// one norm of the count for all of them.
+fn add_used_elsewhere(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    count: &Document,
+    calcs: &mut [NormCalc],
+) -> Result<()> {
+    for other in other_writeoffs(ctx, doc, count)? {
+        let lines = other
+            .table_draft(StockWriteoffTables::F.natural_loss)
+            .strict()?;
+        for line in lines {
+            let (Some(norm), Some(applied)) = (line.norm, line.applied) else {
+                continue;
+            };
+            match line.item {
+                Some(item) => {
+                    if let Some(calc) = calcs
+                        .iter_mut()
+                        .find(|c| c.norm.id == norm.id() && c.item == item)
+                    {
+                        calc.used_elsewhere += applied;
+                    }
+                }
+                // A write-off of an earlier version keeps one line for the group of the norm: its
+                // rows took the norm in their order (`Calc::split`).
+                None => {
+                    let mut left = applied;
+                    for (item, qty) in goods_rows(&other)? {
+                        let Some(calc) = calcs
+                            .iter_mut()
+                            .find(|c| c.norm.id == norm.id() && c.item == item)
+                        else {
+                            continue;
+                        };
+                        let took = qty.min_of(left).max_of(Qty::ZERO);
+                        calc.used_elsewhere += took;
+                        left -= took;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The other posted write-offs of natural loss entered «на підставі» the same count.
 fn other_writeoffs(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     count: &Document,
 ) -> Result<Vec<Document>> {
@@ -323,7 +461,9 @@ fn other_writeoffs(
                     | WriteoffReason::Production
                     | WriteoffReason::Overhead
                     | WriteoffReason::MartialDestruction
-                    | WriteoffReason::DefenseTransfer,
+                    | WriteoffReason::DefenseTransfer
+                    | WriteoffReason::WarrantyRepair
+                    | WriteoffReason::Capital,
                 )
                 | None,
             ) => None,
@@ -363,6 +503,7 @@ impl Calc {
             .filter(|c| !c.issued.is_zero() || !c.shortage.is_zero())
             .map(|c| NaturalLossLine {
                 norm: Some(Ref::new(c.norm.id)),
+                item: Some(c.item),
                 issued: Some(c.issued),
                 receipt_qty: c.figures.receipt,
                 base_qty: c.figures.base,
@@ -393,7 +534,7 @@ pub fn goods_rows(doc: &Document) -> Result<Vec<(Ref<Item>, Qty)>> {
 
 /// Fills the table «Розрахунок природного убутку» of a write-off: computed for the
 /// reason «Природний убуток у межах норм», cleared for another reason.
-pub fn fill_table(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub fn fill_table(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let table = StockWriteoffTables::F.natural_loss;
     let h = StockWriteoffHeader::F;
     // For an unknown reason or warehouse the save is rejected, so the table stays blank.
@@ -414,7 +555,10 @@ pub fn fill_table(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<
 
 /// Warnings for the rows whose item has no norm on the date of the count: the whole row is a
 /// shortage beyond the norms (ПЗ з ПДВ and 072).
-pub fn no_norm_warnings(ctx: &dyn engine::PostingReads, doc: &Document) -> Result<Vec<Notice>> {
+pub fn no_norm_warnings(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let h = StockWriteoffHeader::F;
     let Some(wh) = doc.header.read(h.warehouse)? else {
         return Ok(Vec::new());

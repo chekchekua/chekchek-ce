@@ -21,9 +21,7 @@
 //! **A notice that needs confirmation** ([`NoticeKind::Confirm`]) blocks the action until the
 //! accountant confirms it. The catalogue adds no confirmation mechanism; it names the one the
 //! action already has ([`Confirmation`]): a parameter of the action's method
-//! (`regforms.export {confirmed: true}`) or a field of the object that the accountant ticks and
-//! that is saved with it (`unitCodesConfirmed` of a sales row). D17 checks that the parameter or
-//! field exists.
+//! (`regforms.export {confirmed: true}`). D17 checks that the parameter exists.
 //!
 //! A warning from a module that has not moved to a catalogue yet has no code and keeps its old
 //! shape.
@@ -45,7 +43,7 @@ pub enum NoticeKind {
     /// A rule error: the action is rejected until the data is fixed.
     Error,
     /// A warning that blocks the action until the accountant confirms it ([`Confirmation`]): the
-    /// data may be right (an old car with a VIN code of 13 characters; a return filed although the
+    /// data may be right (a return filed although the
     /// books say otherwise), but the program does not decide that on its own.
     Confirm {
         /// How the accountant confirms.
@@ -120,13 +118,6 @@ pub enum Confirmation {
         method: &'static str,
         param: &'static str,
     },
-    /// A field of the document or card that the accountant ticks; it is saved with the object
-    /// (`trade.sales_invoice`, `goods.unitCodesConfirmed`). `field` is a header field or
-    /// `<table>.<field>`. D17: the type is registered and has the field.
-    Field {
-        object: &'static str,
-        field: &'static str,
-    },
 }
 
 /// The norm a notice comes from.
@@ -196,7 +187,7 @@ impl NoticeNorm {
 #[serde(tag = "target", rename_all = "SCREAMING_SNAKE_CASE")]
 #[schemars(rename = "NoticeFixTarget")]
 pub enum FixTarget {
-    /// A field of a document or card (`organization`, `koatuu`; a column: `goods.unitCodes`).
+    /// A field of a document or card (`organization`, `koatuu`; a column: `goods.unit`).
     Field {
         object: &'static str,
         field: &'static str,
@@ -241,7 +232,7 @@ pub enum Fix {
 }
 
 impl Fix {
-    /// Fill in or change a field of a document or card (`goods.unitCodes` is a column).
+    /// Fill in or change a field of a document or card (`goods.unit` is a column).
     pub const fn field(object: &'static str, field: &'static str, how: &'static str) -> Self {
         Fix::Action {
             target: FixTarget::Field { object, field },
@@ -437,7 +428,7 @@ impl Notice {
         self
     }
 
-    /// Sets the path of the object field the notice is about (`koatuu`, `goods[0].unitCodes`).
+    /// Sets the path of the object field the notice is about (`koatuu`, `goods[0].unit`).
     pub fn at(mut self, field: impl Into<String>) -> Self {
         self.field = Some(field.into());
         self
@@ -614,6 +605,17 @@ impl Notices {
     /// numbers first drops the old one).
     pub fn retain(&mut self, keep: impl FnMut(&FieldError) -> bool) {
         self.0.retain(keep);
+    }
+
+    /// Puts `n` in the place of the first notice `code`: a more exact notice about the same fact.
+    /// Without such a notice nothing changes, and the answer is `false`.
+    pub fn replace(&mut self, code: &str, n: Notice) -> bool {
+        let Some(place) = self.0.iter_mut().find(|w| w.code.as_deref() == Some(code)) else {
+            return false;
+        };
+        *place = n.into_field_error();
+
+        true
     }
 
     /// Whether a notice has the text `text`.
@@ -919,10 +921,10 @@ mod tests {
 
     #[test]
     fn a_notice_on_a_typed_field_keeps_its_path_and_label() {
-        let at = FieldError::new("goods[0].unitCodes", "Товари, рядок 1: код");
+        let at = FieldError::new("goods[0].unit", "Товари, рядок 1: одиниця");
         let n = Notice::on(TestNotice::Plain, at);
-        assert_eq!(n.field(), Some("goods[0].unitCodes"));
-        assert_eq!(n.message(), "Товари, рядок 1: код");
+        assert_eq!(n.field(), Some("goods[0].unit"));
+        assert_eq!(n.message(), "Товари, рядок 1: одиниця");
         let whole = Notice::on(TestNotice::Plain, FieldError::new("", "Увесь документ"));
         assert_eq!(whole.field(), None);
     }

@@ -8,8 +8,10 @@
 //! files cannot double the catalogs or the balances (Закон № 996-XIV ст. 4 — повне висвітлення без
 //! задвоєння, ст. 9 ч. 3).
 
-use engine::prelude::*;
-use engine::{Basis, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
+    Basis, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
+};
 use serde::Serialize;
 
 use crate::report::Report;

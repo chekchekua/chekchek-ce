@@ -1,12 +1,12 @@
-//! Goods received into a shop at sale prices through the port `engine::stock::RetailPricing`: the
-//! sale prices of the rows, the Dt 282 Ct 631 entries and the port provider's receipt (the markup
-//! on 285, the revaluation at a new price).
+//! Goods received into a shop at sale prices through the port
+//! `module_sdk_ledger::stock::RetailPricing`: the sale prices of the rows, the Dt 282 Ct 631
+//! entries and the port provider's receipt (the markup on 285, the revaluation at a new price).
 
 use crate::documents::common::TradeHeader;
-use engine::prelude::*;
-use engine::stock::{RetailPricing, ShopLine, StoreReceipt, store_receipt_doc};
-use engine::typed::Account;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{RetailPricing, ShopLine, StoreReceipt, store_receipt_doc};
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::SALE_STORE_FLAG;
 use super::model::ReceiptGoodsRow;
@@ -21,8 +21,8 @@ pub(crate) const RETAIL_PRICE_RULE: &str = "trade.shopRetailPrice";
 /// There is nothing to derive if the warehouse is not such a shop or the shop has no price for the
 /// item.
 pub(crate) fn derive_retail_price(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     let (Some(org), Some(date)) = (s.org, s.date) else {
         return Ok(None);
@@ -33,13 +33,13 @@ pub(crate) fn derive_retail_price(
     ) else {
         return Ok(None);
     };
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let wh = Ref::new(wh);
     if retail::sale_store(reads, &org, &wh)?.is_none() {
         return Ok(None);
     }
     Ok(retail::shop_price(reads, &org, &wh, &Ref::new(item), date)?
-        .map(|p| engine::typed::FieldValue::write_value(&p)))
+        .map(|p| module_sdk_ledger::typed::FieldValue::write_value(&p)))
 }
 
 /// The forced «Роздрібна ціна» (`derive_force` of [`RETAIL_PRICE_RULE`]): a warehouse that is not a
@@ -47,14 +47,14 @@ pub(crate) fn derive_retail_price(
 /// (accounting at sale prices is only for retail trade, П(С)БО 9 п. 22). Returns `None` for a shop:
 /// the price then follows [`derive_retail_price`].
 pub(crate) fn force_retail_price(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     // A blank price needs no forcing: the rule itself gives none outside a shop.
     let (Some(org), Some(_)) = (s.org, s.value(ReceiptGoodsRow::F.retail_price)) else {
         return Ok(None);
     };
-    let reads: &dyn engine::BoundedReads = ctx;
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     let shop = match s.id(TradeHeader::F.warehouse.name()) {
         Some(wh) => retail::sale_store(reads, &org, &Ref::new(wh))?.is_some(),
         None => false,
@@ -65,7 +65,10 @@ pub(crate) fn force_retail_price(
 /// The shop amounts of a receipt to a shop at sale prices: `retailAmount` = quantity × retail
 /// price (the price is derived, [`derive_retail_price`]). Other warehouses keep no retail
 /// amounts.
-pub(super) fn recalc_retail(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub(super) fn recalc_retail(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
     let shop = match doc.header.read(TradeHeader::F.warehouse)? {
         Some(wh) => retail::sale_store(ctx, &doc.org, &wh)?.is_some(),
         None => false,
@@ -93,12 +96,12 @@ pub(super) fn recalc_retail(ctx: &dyn engine::BoundedReads, doc: &mut Document) 
 }
 
 /// Posts a goods line of a receipt into a shop at sale prices: Dt 282 Ct 631 at the price without
-/// VAT. The `engine::stock::RetailPricing` provider adds Dt 282 Ct 285 for the trade markup up to
-/// the sale value and the movement of its register; there is no `stock` movement. The sale value
-/// may not be below the purchase price without VAT: a shop does not keep goods above their net
-/// realisable value (П(С)БО 9 п. 22, 25). A new retail price revalues the goods already in the shop
-/// and becomes the shop's price, as in «Передача в магазин» ([`ShopReceipt`]); an item has one
-/// retail price per document.
+/// VAT. The `module_sdk_ledger::stock::RetailPricing` provider adds Dt 282 Ct 285 for the trade
+/// markup up to the sale value and the movement of its register; there is no `stock` movement. The
+/// sale value may not be below the purchase price without VAT: a shop does not keep goods above
+/// their net realisable value (П(С)БО 9 п. 22, 25). A new retail price revalues the goods already
+/// in the shop and becomes the shop's price, as in «Передача в магазин» ([`ShopReceipt`]); an item
+/// has one retail price per document.
 pub(super) fn retail_receipt(
     ctx: &PostingCtx<'_>,
     doc: &Document,
@@ -112,7 +115,8 @@ pub(super) fn retail_receipt(
     let at = row_label("Товари", l.index);
     let warehouse = store.warehouse;
     if let Some(it) = ctx.catalog_item_opt(&l.item)?
-        && engine::core_catalogs::ItemKind::of(&it)? != engine::core_catalogs::ItemKind::Goods
+        && module_sdk_ledger::core_catalogs::ItemKind::of(&it)?
+            != module_sdk_ledger::core_catalogs::ItemKind::Goods
     {
         return Err(Error::field(
             path("item"),
@@ -139,8 +143,8 @@ pub(super) fn retail_receipt(
             path("retailPrice"),
             format!(
                 "{at}: роздрібна ціна нижча за ціну придбання без ПДВ: сума в цінах продажу {} грн менша за {} грн",
-                kernel::format_amount_ua(sale),
-                kernel::format_amount_ua(net)
+                module_sdk_ledger::kernel::format_amount_ua(sale),
+                module_sdk_ledger::kernel::format_amount_ua(net)
             ),
         ));
     }
@@ -169,10 +173,14 @@ pub(super) fn retail_receipt(
     if store.item_accounting {
         subs282.push(("item", l.item));
     }
-    let mut entry = GlEntry::between(engine::acc::GOODS_IN_RETAIL.account(), payable.clone(), net)
-        .dr_by_kind(&chart, &subs282)
-        .cr_subs(*parties)
-        .content(format!("Надходження товарів у магазин, {}", doc.number));
+    let mut entry = GlEntry::between(
+        module_sdk_ledger::acc::GOODS_IN_RETAIL.account(),
+        payable.clone(),
+        net,
+    )
+    .dr_by_kind(&chart, &subs282)
+    .cr_subs(*parties)
+    .content(format!("Надходження товарів у магазин, {}", doc.number));
     if store.item_accounting {
         entry = entry.dr_qty(l.qty);
     }
@@ -192,9 +200,9 @@ pub(super) fn retail_receipt(
 }
 
 /// The goods of one receipt into a shop at sale prices: the shop, the receipt from the
-/// `engine::stock::RetailPricing` provider, the retail price of each item met (with the row index
-/// for the message), and what every line credits: the supplier debt account and its subconto
-/// (counterparty, contract).
+/// `module_sdk_ledger::stock::RetailPricing` provider, the retail price of each item met (with the
+/// row index for the message), and what every line credits: the supplier debt account and its
+/// subconto (counterparty, contract).
 pub(super) struct ShopReceipt<'a> {
     receipt: Box<dyn StoreReceipt>,
     prices: Vec<(Id, Price, usize)>,

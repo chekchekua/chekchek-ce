@@ -2,51 +2,51 @@
   "method": "vat.incomingInvoice.fill",
   "examples": [
     {
-      "name": "«Заповнити» — решта першої події 29 520,00 з ПДВ, 6 шт. за ціною 4 100,00 грн",
-      "description": "Сценарій «Вхідна ПН і РК з надходження й повернення за договором у USD — суми в гривні першої події, а не у валюті», крок 4 ««Заповнити» — решта першої події 29 520,00 з ПДВ, 6 шт. за ціною 4 100,00 грн»",
+      "name": "Без послуги — назва виду",
+      "description": "Сценарій «Вхідна ПН на підставі «Додаткових витрат на придбання» — рядок послуги перевізника, а не цукор і чай партії», крок 5 «Без послуги — назва виду»",
       "params": [
         {
           "name": "doc",
           "value": {
+            "type": "vat.incoming_tax_invoice",
+            "org": "$org",
+            "date": "2026-11-14",
             "header": {
-              "purchase": "$receipt"
+              "purchase": "$insurance"
             },
             "tables": {
               "goods": []
-            },
-            "type": "vat.incoming_tax_invoice",
-            "org": "$org",
-            "date": "2026-10-07"
+            }
           }
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "id": "$id5",
+          "id": "$id4",
           "type": "vat.incoming_tax_invoice",
           "org": "$org",
           "number": "",
-          "date": "2026-10-07",
+          "date": "2026-11-14",
           "seq": 0,
           "status": "DRAFT",
           "deletionMark": false,
           "version": 0,
           "basedOn": null,
-          "comment": "За документом Надходження товарів і послуг НТ-000001 від 05.10.2026",
+          "comment": "За документом Додаткові витрати на придбання ДВП-000002 від 13.11.2026",
           "header": {
-            "purchase": "$receipt",
-            "counterparty": "$vendor",
-            "contract": "$usd_c",
+            "purchase": "$insurance",
+            "counterparty": "$carrier",
+            "contract": "$carrier_c",
             "derivedValues": {
-              "supplierDate": "2026-10-05",
+              "supplierDate": "2026-11-13",
               "registrationState": "NOT_REGISTERED"
             },
-            "supplierDate": "2026-10-05",
+            "supplierDate": "2026-11-13",
             "registrationState": "NOT_REGISTERED",
-            "counterparty$": "ТОВ «Імпорт-Трейд»",
-            "contract$": "Договір постачання № 12-USD",
-            "purchase$": "Надходження товарів і послуг НТ-000001 від 05.10.2026",
+            "counterparty$": "ТОВ «Швидкий віз»",
+            "contract$": "Договір перевезення № 7",
+            "purchase$": "Додаткові витрати на придбання ДВП-000002 від 13.11.2026",
             "registrationState$": "Не зареєстровано",
             "counterparty$role": "SUPPLIER",
             "counterparty$role$": "Постачальник"
@@ -54,35 +54,39 @@
           "tables": {
             "goods": [
               {
-                "item": "$pump",
-                "description": "Насос",
-                "manualFields": [
-                  "description",
-                  "uktzed",
-                  "unit"
-                ],
-                "uktzed": "8413",
-                "unit": "$unit:pcs",
-                "qty": "6.000",
-                "price": "4100.0000",
-                "amount": "24600.00",
+                "description": "Страхування вантажу",
+                "basisValues": {
+                  "description": {
+                    "value": "Страхування вантажу",
+                    "from": {
+                      "item": null
+                    }
+                  },
+                  "vatRate": {
+                    "value": "20",
+                    "from": {
+                      "item": null
+                    }
+                  }
+                },
+                "qty": "1.000",
+                "price": "1200.0000",
+                "amount": "1200.00",
                 "vatRate": "20",
-                "vat": "4920.00",
                 "derivedValues": {
                   "benefitCode": null
                 },
                 "benefitCode": null,
-                "total": "29520.00",
-                "item$": "Насос",
-                "unit$": "шт",
+                "vat": "240.00",
+                "total": "1440.00",
                 "vatRate$": "20%"
               }
             ]
           },
           "totals": {
-            "amount": "24600.00",
-            "vat": "4920.00",
-            "total": "29520.00"
+            "amount": "1200.00",
+            "vat": "240.00",
+            "total": "1440.00"
           },
           "parties": [
             {
@@ -93,8 +97,8 @@
               "role$": "Постачальник",
               "side": "SUPPLIER",
               "settles": true,
-              "id": "$vendor",
-              "name": "ТОВ «Імпорт-Трейд»"
+              "id": "$carrier",
+              "name": "ТОВ «Швидкий віз»"
             }
           ],
           "typeLabel": "Вхідна податкова накладна",
@@ -117,35 +121,16 @@
           "fieldStates": {
             "number": {
               "readOnly": true
-            },
-            "goods/0/description": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/uktzed": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/unit": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/vatRate": {
-              "hint": "Змінено вручну. Очистіть поле, щоб програма знову заповнила його сама"
-            },
-            "goods/0/unitCodes": {
-              "visible": false
-            },
-            "goods/0/unitCodesConfirmed": {
-              "visible": false
             }
           }
         },
         "x-truncated": {
-          "/tables/goods/0/manualFields": 1,
           "/availableActions": 5
         }
       },
       "x-source": {
-        "case": "vat/incoming-invoice-currency-contract-uah",
-        "step": 4,
+        "case": "vat/incoming-invoice-additional-costs-service-row",
+        "step": 5,
         "implicit": false
       }
     }

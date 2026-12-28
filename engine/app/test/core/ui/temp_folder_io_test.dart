@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/ui/temp_folder_io.dart';
-import 'package:oblik/features/print/pdf_platform_io.dart';
+import 'package:oblik/core/print/pdf_platform_io.dart';
 
 // Desktop: the temporary files of the client are of its user alone.
 void main() {

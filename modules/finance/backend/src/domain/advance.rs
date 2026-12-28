@@ -7,7 +7,7 @@
 //! part taken is the hryvnias of the advance less the value of its newest units left (`layers`,
 //! newest first), and the advance left keeps exactly the hryvnias of the parts it is made of.
 
-use kernel::{Amount, CurAmount, KernelError, Valued};
+use module_sdk_ledger::kernel::{Amount, CurAmount, KernelError, Valued};
 
 use super::book_value::share;
 
@@ -47,7 +47,7 @@ pub fn take_oldest(
 
 #[cfg(test)]
 mod tests {
-    use kernel::Currency;
+    use module_sdk_ledger::kernel::Currency;
 
     use super::*;
     use crate::domain::test_util::a;

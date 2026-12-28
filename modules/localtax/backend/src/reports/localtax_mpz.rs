@@ -1,9 +1,9 @@
 //! «Мінімальне податкове зобов'язання (МПЗ)» `localtax.mpz`: the МПЗ of the organization's
 //! agricultural plots for a year, with their land payment (ПКУ ст. 38-1, п. 141.9).
 
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, ReportParams};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 use super::{MONTHS, NAME, OBJECT, YearParams, place};
 use crate::queries::land::mpz_rows;

@@ -82,7 +82,7 @@ class ChangeNotification {
       entity != 'SESSION' && !_outsideBooks.contains(kind);
 
   /// The change kinds that never alter the books: user sessions (sign-in,
-  /// sign-out), the users themselves, files attached to an object, interface
+  /// sign-out), the users themselves, external services and their fields, files attached to an object, interface
   /// preferences (`ui.prefs.set`: a table sort, a panel width, a journal
   /// filter, recently opened documents; the most frequent change in the feed,
   /// made by every user) and saved report variants. If any of them counted,
@@ -90,6 +90,7 @@ class ChangeNotification {
   /// preview would be dropped just because its table was sorted.
   static const _outsideBooks = {
     AuditEntity.user,
+    AuditEntity.service,
     AuditEntity.attachment,
     AuditEntity.uiPrefs,
     AuditEntity.reportVariant,

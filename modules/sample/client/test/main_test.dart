@@ -4,7 +4,7 @@
 // `oblik_test_support.dart`).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
-import 'package:oblik/modules.dart';
+import 'package:oblik_community/modules.dart';
 import 'package:oblik_sample/features/sample/sample_module.dart';
 import 'package:oblik_sample/main.dart';
 

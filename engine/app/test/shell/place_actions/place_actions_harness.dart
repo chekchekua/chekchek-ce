@@ -18,7 +18,7 @@ class PlaceActionsHarness extends Harness {
   static bool _isPlace(Widget w) => w is PlaceActions;
 
   /// The button of the action [id] of a module at the place [place]
-  /// (`refusal`, `post`): `place-<place>-<id>`.
+  /// (`refusal`, `post`, `build`): `place-<place>-<id>`.
   ButtonHarness button(String place, String id) =>
       byKey(ButtonHarness.kind, Key('place-$place-$id'));
 

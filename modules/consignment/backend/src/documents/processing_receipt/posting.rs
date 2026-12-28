@@ -1,13 +1,17 @@
 //! Posting of «Надходження з переробки» (see the documentation of the type).
 
-use engine::acc;
-use engine::accounting::registers::vat_events::VatDirection;
-use engine::core_catalogs::ContractData;
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::settlements::{SettlementAccounts, SettlementMove, Side, load_document_deal};
-use engine::stock::{Input, Less, StockAccounts, StockPlace, Valuation, ValueExt};
-use engine::typed::{FieldSet, Kind, TableSet, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kernel::Valued;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatDirection;
+use module_sdk_ledger::settlements::{
+    SettlementAccounts, SettlementMove, Side, load_document_deal,
+};
+use module_sdk_ledger::stock::{Input, Less, StockAccounts, StockPlace, Valuation, ValueExt};
+use module_sdk_ledger::typed::{Account, FieldSet, Kind, TableSet, TypedRow};
+use module_sdk_ledger::vat::VatRates;
 
 use super::{ProcessingReceiptHeader, ProcessingReceiptTables, line_or_first};
 use crate::documents::codes::ProcessingReceipt;
@@ -17,7 +21,10 @@ use crate::documents::common::{
 
 /// The prices of the processor's services: those of the contract if the processor is a VAT payer on
 /// the date of the receipt, otherwise without VAT (its prices carry none).
-pub(super) fn service_prices(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Prices> {
+pub(super) fn service_prices(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Prices> {
     let Some(contract) = doc.header.read(ProcessingReceiptHeader::F.contract)? else {
         return Ok(Prices::Included);
     };
@@ -27,7 +34,7 @@ pub(super) fn service_prices(ctx: &dyn engine::BoundedReads, doc: &Document) -> 
     // The processor's status on the date of the receipt.
     let payer = match c.data.read(ContractData::F.counterparty)? {
         Some(cp) => match ctx.catalog_item_opt(&cp.id())? {
-            Some(i) => engine::vat::counterparty_vat_payer_on(&i.data, doc.date)?,
+            Some(i) => module_sdk_ledger::vat::counterparty_vat_payer_on(&i.data, doc.date)?,
             None => false,
         },
         None => false,
@@ -53,7 +60,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
     // The VAT on the services is a tax credit only when both are VAT payers (п. 198.1, 198.6 ПКУ);
     // otherwise it is part of the products' cost (НП(С)БО 9 п. 9).
     let recoverable = ctx.is_vat_payer(&doc.org, doc.date)? && agent.vat_payer_on_date;
-    let vat_rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let vat_rates = VatRates::on(ctx, doc.date)?;
     let prices = service_prices(ctx, doc)?;
     let parties = agent.parties();
     let products = &tables.products;
@@ -94,8 +101,8 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         }
         set.entry(
             GlEntry::between(
-                engine::typed::Account::parse(account, &ctx.chart()?)?,
-                engine::typed::Account::parse(&payable, &ctx.chart()?)?,
+                Account::parse(account, &ctx.chart()?)?,
+                Account::parse(&payable, &ctx.chart()?)?,
                 cost,
             )
             .dr_by_kind(
@@ -109,7 +116,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
             set.entry(
                 GlEntry::between(
                     acc::TAX_CREDIT.account(),
-                    engine::typed::Account::parse(&payable, &ctx.chart()?)?,
+                    Account::parse(&payable, &ctx.chart()?)?,
                     vat,
                 )
                 .dr_subs(parties)
@@ -125,7 +132,7 @@ pub(super) fn post(ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> 
         set.movement(
             SettlementMove::of(&deal, Side::Supplier)
                 .sign(1)
-                .valued(kernel::Valued::in_uah(total))
+                .valued(Valued::in_uah(total))
                 .vat(vat_total)
                 .movement(),
         );

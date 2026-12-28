@@ -17,7 +17,7 @@ abstract final class ReportStoreKeys {
 }
 
 /// Parameters that describe the reporting interval.
-const reportIntervalKeys = {'from', 'to', 'date', 'period', 'year'};
+const reportIntervalKeys = {'from', 'to', 'date', 'period', 'year', 'quarter'};
 
 /// Organization parameter and its representation: never stored in a
 /// variant, a variant applies to whichever organization is active.

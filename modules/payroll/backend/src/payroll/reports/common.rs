@@ -2,10 +2,10 @@
 //! and the drill-down to the payslip of an employee.
 
 use chrono::NaiveDate;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::params_object;
-use engine::typed::{Ref, ReportParams, ReportRow};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::params_object;
+use module_sdk_ledger::typed::{Ref, ReportParams, ReportRow};
 
 use crate::payroll::reports::stat::StatValue;
 use serde::Serialize;
@@ -166,7 +166,7 @@ pub struct StatRow {
 
 /// The [`StatRow`] columns, with the value column labelled as in the form.
 pub(crate) fn stat_columns(value_label: &str) -> Vec<Column> {
-    use engine::typed::ReportRowValues;
+    use module_sdk_ledger::typed::ReportRowValues;
     StatRow::columns()
         .into_iter()
         .map(|mut c| {

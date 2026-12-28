@@ -2,7 +2,7 @@
 //! inventory, a row per employee with the numbers the need is computed from.
 
 use super::*;
-use kernel::trace::Unit;
+use module_sdk_ledger::kernel::trace::Unit;
 
 /// Code of the table of the inventory (`Diagnostic::table`, the act of the inventory).
 pub const INVENTORY_TABLE: &str = "vacation_reserve_inventory";
@@ -14,8 +14,9 @@ pub(super) struct InventoryRow<'a> {
     pub(super) rights: &'a VacationRights,
     pub(super) daily: &'a ReserveDaily,
     pub(super) days: i64,
-    pub(super) esv_rate: kernel::Percent,
+    pub(super) esv_rate: module_sdk_ledger::kernel::Percent,
     pub(super) sum: ReserveSum,
+    pub(super) before_start: Option<&'a BeforeStart>,
 }
 
 /// The table of the reserve inventory on 31.12 has a row per employee with the numbers the need is
@@ -37,12 +38,64 @@ pub(super) struct InventoryTable {
     pub(super) esv: Amount,
 }
 
-pub(super) fn cell(v: kernel::trace::Value) -> Option<String> {
+pub(super) fn cell(v: module_sdk_ledger::kernel::trace::Value) -> Option<String> {
     Some(v.to_string())
 }
 
 pub(super) fn days_cell(d: Decimal) -> Option<String> {
     Some(d.normalize().to_string())
+}
+
+/// The working years the days are left from: «16.11.2025–15.11.2026: 20».
+fn years_left(rights: &VacationRights) -> Vec<String> {
+    let mut left = vec![FractionalDays::default(); rights.work_years.len()];
+    for kind in INVENTORIED_KINDS {
+        let of_kind: Vec<FractionalDays> = rights
+            .work_years
+            .iter()
+            .map(|y| {
+                y.kinds
+                    .iter()
+                    .filter(|k| k.kind == *kind)
+                    .map(|k| k.balance)
+                    .sum()
+            })
+            .collect();
+        for (sum, days) in left.iter_mut().zip(oldest_used_first(&of_kind)) {
+            *sum += days;
+        }
+    }
+    rights
+        .work_years
+        .iter()
+        .zip(left)
+        .filter(|(_, days)| !days.is_zero())
+        .map(|(y, days)| {
+            format!(
+                "{}–{}: {}",
+                module_sdk_ledger::kernel::format_date_ua(y.from),
+                module_sdk_ledger::kernel::format_date_ua(y.to),
+                days.decimal().normalize()
+            )
+        })
+        .collect()
+}
+
+/// The days left of each year, the oldest first, when the years of `balances` cover one another:
+/// more days used than a year has (the use before the start of accounting is entered as one row)
+/// are taken from the oldest years with a balance, in the order the program writes vacations off.
+/// The result adds up to the balance of all the years.
+fn oldest_used_first(balances: &[FractionalDays]) -> Vec<FractionalDays> {
+    let mut over: FractionalDays = balances.iter().map(|b| (-*b).positive_part()).sum();
+    balances
+        .iter()
+        .map(|b| {
+            let days = b.positive_part();
+            let taken = days.min_of(over);
+            over -= taken;
+            days - taken
+        })
+        .collect()
 }
 
 impl InventoryTable {
@@ -51,7 +104,7 @@ impl InventoryTable {
             INVENTORY_TABLE,
             format!(
                 "Розрахунок забезпечення виплат відпусток на {}",
-                kernel::format_date_ua(on)
+                module_sdk_ledger::kernel::format_date_ua(on)
             ),
         )
         .column("employee", "Працівник", Unit::Text)
@@ -99,7 +152,7 @@ impl InventoryTable {
     }
 
     pub(super) fn push(&mut self, r: InventoryRow<'_>) {
-        use kernel::trace::Value;
+        use module_sdk_ledger::kernel::trace::Value;
         let kind = |k: &str| {
             r.rights
                 .total(k)
@@ -107,34 +160,13 @@ impl InventoryTable {
                 .map_or(Decimal::ZERO, |t| t.balance.positive_part().decimal())
         };
         let (annual, additional, children) = (kind("ANNUAL"), kind("ADDITIONAL"), kind("CHILDREN"));
-        // The working years the days are left from: «16.11.2025–15.11.2026: 20».
-        let years: Vec<String> = r
-            .rights
-            .work_years
-            .iter()
-            .filter_map(|y| {
-                let left: Decimal = y
-                    .kinds
-                    .iter()
-                    .filter(|k| INVENTORIED_KINDS.contains(&k.kind.as_str()))
-                    .map(|k| k.balance.positive_part().decimal())
-                    .sum();
-                (left.is_sign_positive() && !left.is_zero()).then(|| {
-                    format!(
-                        "{}–{}: {}",
-                        kernel::format_date_ua(y.from),
-                        kernel::format_date_ua(y.to),
-                        left.normalize()
-                    )
-                })
-            })
-            .collect();
+        let years = years_left(r.rights);
         // The vacation pay of the days is rounded to the kopeck, and the ESV is the rest of the
         // need, which is rounded once: need = round(daily × days × (1 + rate)).
         let (pay, esv, need) = (r.sum.pay, r.sum.esv, r.sum.total());
         let a = &r.daily.average;
         // The months the estimate takes and those it lacks.
-        let note = match &r.daily.estimate {
+        let estimate = match &r.daily.estimate {
             None => None,
             Some((missing, known)) => {
                 let mut lacking: Vec<Period> = missing
@@ -156,11 +188,16 @@ impl InventoryTable {
                 ))
             }
         };
+        let notes: Vec<String> = estimate
+            .into_iter()
+            .chain(r.before_start.map(BeforeStart::note))
+            .collect();
+        let note = (!notes.is_empty()).then(|| notes.join(". "));
         let period = match a.from {
             Some(from) => format!(
                 "{}–{}",
-                kernel::format_date_ua(from),
-                kernel::format_date_ua(a.to)
+                module_sdk_ledger::kernel::format_date_ua(from),
+                module_sdk_ledger::kernel::format_date_ua(a.to)
             ),
             None => "за окладом (заробітку в розрахунковому періоді немає)".to_string(),
         };
@@ -171,14 +208,11 @@ impl InventoryTable {
             days_cell(annual),
             days_cell(additional),
             days_cell(children),
-            cell(Value::of(kernel::trace::Unit::Days, Decimal::from(r.days))),
+            cell(Value::of(Unit::Days, Decimal::from(r.days))),
             Some(years.join("; ")),
             Some(period),
             cell(Value::money(r.daily.earnings)),
-            cell(Value::of(
-                kernel::trace::Unit::Days,
-                Decimal::from(r.daily.days),
-            )),
+            cell(Value::of(Unit::Days, Decimal::from(r.daily.days))),
             cell(Value::money_exact(r.daily.daily.decimal())),
             cell(Value::money(pay)),
             cell(Value::rate(r.esv_rate.fraction())),
@@ -197,7 +231,7 @@ impl InventoryTable {
     /// The table with its totals: the need, and in the label the balance of 471 and the
     /// correction.
     pub(super) fn finish(mut self, need: Amount, balance: Amount, diff: Amount) -> DiagnosticTable {
-        use kernel::trace::Value;
+        use module_sdk_ledger::kernel::trace::Value;
         self.table.total("employee", "Разом");
         self.table
             .total("annual", self.annual.decimal().normalize().to_string());
@@ -209,7 +243,7 @@ impl InventoryTable {
             .total("children", self.children.decimal().normalize().to_string());
         self.table.total(
             "days",
-            Value::of(kernel::trace::Unit::Days, Decimal::from(self.days)).to_string(),
+            Value::of(Unit::Days, Decimal::from(self.days)).to_string(),
         );
         self.table.total("pay", Value::money(self.pay).to_string());
         self.table.total("esv", Value::money(self.esv).to_string());
@@ -217,14 +251,14 @@ impl InventoryTable {
         self.table.label = format!(
             "{}: потрібно {} грн, за даними обліку (471) {} грн, {} {} грн",
             self.table.label,
-            kernel::format_amount_ua(need),
-            kernel::format_amount_ua(balance),
+            module_sdk_ledger::kernel::format_amount_ua(need),
+            module_sdk_ledger::kernel::format_amount_ua(balance),
             if diff.is_negative() {
                 "сторно надлишку"
             } else {
                 "донарахування"
             },
-            kernel::format_amount_ua(diff.abs())
+            module_sdk_ledger::kernel::format_amount_ua(diff.abs())
         );
         self.table
     }

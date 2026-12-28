@@ -2,18 +2,23 @@
 //! `retail.transfer_in`: the cost from the wholesale warehouse, the retail price and the markup of
 //! every row.
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_TRANSFER_IN;
+use crate::documents::common::item_info;
 use crate::documents::retail_transfer_in::{TransferInHeader, TransferInTables};
 use crate::print::common::{
-    DOC_TEMPLATE, Form, document, info, item_text, section, source, store_mvo, store_of, store_text,
+    DOC_TEMPLATE, Form, document, info, item_text, section, shown, source, store_mvo, store_of,
+    store_text,
 };
-use engine::core_catalogs::WarehouseData;
-use engine::kinds::Warehouse;
-use engine::typed::{FieldSet, Kind};
+use module_sdk_ledger::core_catalogs::WarehouseData;
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref};
 
 /// The cost and markup of each row of a transfer into a store as the document is read: for a posted
 /// one, the cost and the markup that its entries book.
@@ -24,15 +29,39 @@ fn transfer_costs(doc: &Document) -> Result<Vec<(Amount, Amount)>> {
         .table_draft(TransferInTables::F.goods)
         .strict()?
         .iter()
-        .map(|r| {
-            (
-                // saturate: a blank estimate of a draft prints as zero, as the form shows it
-                r.cost_estimate.unwrap_or_default(),
-                // saturate: a blank estimate of a draft prints as zero, as the form shows it
-                r.markup_estimate.unwrap_or_default(),
-            )
-        })
+        .map(|r| (shown(r.cost_estimate), shown(r.markup_estimate)))
         .collect())
+}
+
+/// The names of the cost columns: goods come to the store for what they were bought for, own
+/// products for what it cost to make them.
+struct CostLabels {
+    unit: &'static str,
+    sum: &'static str,
+    /// The note under the table of a draft.
+    estimate: &'static str,
+}
+
+impl CostLabels {
+    fn of(ctx: &PrintCtx<'_>, items: impl Iterator<Item = Ref<Item>>) -> Result<CostLabels> {
+        let mut own_products = false;
+        for item in items {
+            own_products |= item_info(ctx, item)?.own_product();
+        }
+        Ok(if own_products {
+            CostLabels {
+                unit: "Собівартість одиниці",
+                sum: "Сума за собівартістю",
+                estimate: "Собівартість — оцінка за даними обліку: остаточну розраховує проведення.",
+            }
+        } else {
+            CostLabels {
+                unit: "Ціна закупівельна",
+                sum: "Сума закупівельна",
+                estimate: "Закупівельна ціна — оцінка за даними обліку: остаточну собівартість розраховує проведення.",
+            }
+        })
+    }
 }
 
 /// Code of «Накладна на внутрішнє переміщення (передача в магазин)».
@@ -61,13 +90,15 @@ impl PrintForm for TransferWaybill {
             Some(w) => ctx.catalog_item(&w.id())?,
             None => CatalogItem::new(Warehouse::CODE, ""),
         };
+        let rows = doc.table_draft(TransferInTables::F.goods).strict()?;
+        let cost_labels = CostLabels::of(ctx, rows.iter().filter_map(|row| row.item))?;
         let mut t = Table::new(vec![
             Col::center("№"),
             Col::text("Товар", 2),
             Col::center("Од."),
             Col::number("Кількість"),
-            Col::number("Ціна закупівельна"),
-            Col::number("Сума закупівельна"),
+            Col::number(cost_labels.unit),
+            Col::number(cost_labels.sum),
             Col::number("Ціна роздрібна"),
             Col::number("Сума роздрібна"),
             Col::number("Націнка"),
@@ -75,13 +106,10 @@ impl PrintForm for TransferWaybill {
         t.numbers = true;
         let (mut cost_t, mut sale_t, mut markup_t) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
         let costs = transfer_costs(doc)?;
-        let rows = doc.table_draft(TransferInTables::F.goods).strict()?;
         for (i, (row, (cost, markup))) in rows.iter().zip(costs).enumerate() {
             let item = item_text(ctx, row.item)?;
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let qty = row.qty.unwrap_or_default();
-            // saturate: a blank field of a draft prints as zero, as the form shows it
-            let sale = row.sale.unwrap_or_default();
+            let qty = shown(row.qty);
+            let sale = shown(row.sale);
             cost_t += cost;
             sale_t += sale;
             markup_t += markup;
@@ -93,8 +121,7 @@ impl PrintForm for TransferWaybill {
                 // saturate: a line of zero quantity prints no unit cost (zero)
                 format::price(cost.unit_price(qty).unwrap_or_default()),
                 format::amount(cost),
-                // saturate: a blank price of a draft prints as zero, as the form shows it
-                format::price(row.price.unwrap_or_default()),
+                format::price(shown(row.price)),
                 format::amount(sale),
                 format::amount(markup),
             ]);
@@ -112,16 +139,14 @@ impl PrintForm for TransferWaybill {
         ]);
         t.fit_width(data::LANDSCAPE_WIDTH_MM);
         let mvo = store_mvo(ctx, &store, doc.date)?;
-        let sender = engine::people::signatory_of(
+        let sender = module_sdk_ledger::people::signatory_of(
             ctx,
             from.data_draft::<WarehouseData>().strict()?.responsible,
             doc.date,
         )?;
         let mut sec = section(None, &t, vec![]);
         if doc.status != DocStatus::Posted {
-            sec = sec.note(
-                "Закупівельна ціна — оцінка за даними обліку: остаточну собівартість розраховує проведення.",
-            );
+            sec = sec.note(cost_labels.estimate);
         }
         form.info = info(&[
             ("Відправник", format!("склад «{}»", from.name)),
@@ -130,7 +155,6 @@ impl PrintForm for TransferWaybill {
         form.sections = vec![sec];
         form.words = Some(words::words_uah(sale_t));
         form.words_label = Some("Усього в роздрібних цінах".into());
-        form.vat_words = Some("у т. ч. ПДВ у складі роздрібної ціни".into());
         form.signatures = vec![
             data::signatory_signature("Відпустив", sender.as_ref()),
             data::signatory_signature("Прийняв (матеріально відповідальна особа)", mvo.as_ref()),

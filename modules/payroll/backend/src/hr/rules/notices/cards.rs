@@ -2,9 +2,9 @@
 //! position and person cards (`Checks::notice` of the extensions) and on section 10 of the
 //! accounting policy (`PolicyIssues::notice`).
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the personnel cards and of the personnel policy.
     pub enum HrCardNotice {
         /// The days of the right to the leave of ст. 16-2 or the Chornobyl leave are not the days
@@ -26,6 +26,14 @@ engine::notices! {
             norm: NoticeNorm::law("Закон «Про відпустки»", "ст. 7, 8"),
             fix: Fix::field("employee", "vacationRights.days", "Більшу тривалість за колективним чи трудовим договором заведіть окремим правом «За колективним або трудовим договором»"),
         },
+        /// A schedule longer than the normal week does not say what week the salaries are set for.
+        ScheduleSalaryWeekNotStated = "hr.schedule_salary_week_not_stated" => NoticeSpec {
+            label: "Не вказано, за яку тривалість тижня встановлено оклади",
+            kind: NoticeKind::Warning,
+            condition: "У графіку об'єкта критичної інфраструктури з тижнем понад 40 годин не                         заповнено «Оклад установлено за»: чи збільшувати оклад пропорційно нормі,                         програма не знає",
+            norm: NoticeNorm::law("Закон № 2136-IX", "ч. 7 ст. 6"),
+            fix: Fix::field("hr.work_schedule", "salaryWeek", "Виберіть у графіку «Оклад установлено за»: звичайний тиждень чи весь тиждень графіка"),
+        },
         /// The annual vacations of the card together above the maximum of ч. 3 ст. 10.
         EmployeeAnnualTotalOverMax = "hr.employee_annual_total_over_max" => NoticeSpec {
             label: "Загальна тривалість щорічних відпусток понад межу",
@@ -46,6 +54,24 @@ engine::notices! {
             },
             fix: Fix::field("employee", "expense", "Перевірте, куди відносити зарплату працівника"),
         },
+        /// The new terms of the card would move the wages of a closed month.
+        EmployeeWagePlaceClosed = "hr.employee_wage_place_closed" => NoticeSpec {
+            label: "Рахунок витрат зарплати закритих місяців у картці не змінюють",
+            kind: NoticeKind::Error,
+            condition: "У картці змінено рахунок, статтю чи аналітику витрат або підрозділ, а нове \
+                        значення діяло б і в закритому місяці, зарплату якого проведено інакше",
+            norm: NoticeNorm::law("Закон № 996-XIV", "ст. 9 ч. 5, 7"),
+            fix: Fix::document("hr.transfer", "Проведіть «Кадрове переведення» виду «Рахунок витрат зарплати (без кадрового наказу)» з дати, від якої діє новий рахунок; помилку в картці виправляйте, відкривши ці місяці"),
+        },
+        /// The wages are posted on other accounts than the terms in force give.
+        EmployeeWagePlacePosted = "hr.employee_wage_place_posted" => NoticeSpec {
+            label: "Зарплату проведено на інший рахунок витрат, ніж у картці",
+            kind: NoticeKind::Warning,
+            condition: "Проведена зарплата працівника стоїть на рахунку, підрозділі чи статті \
+                        витрат, яких на дні того місяця немає ні в картці, ні в кадрових переведеннях",
+            norm: NoticeNorm::law("Закон № 996-XIV", "ст. 9 ч. 3"),
+            fix: Fix::field("employee", "expense", "Поверніть у картці попередній рахунок і проведіть «Кадрове переведення» або проведіть документи відкритих місяців повторно"),
+        },
         /// An employee hired by the date of the card alone after the start of accounting.
         EmployeeHiredByCardOnly = "hr.employee_hired_by_card_only" => NoticeSpec {
             label: "Працівника прийнято лише карткою",
@@ -56,6 +82,16 @@ engine::notices! {
                 reason: "Без наказу немає повідомлення ДПС про прийняття (J3001005), наказу в кадровій історії й номера документа в Д5",
             },
             fix: Fix::document("hr.hire", "Оформіть «Прийняття на роботу» з датою початку роботи"),
+        },
+        /// A gig specialist without the date from which the documents offer the person.
+        GigHireDateMissing = "hr.gig_hire_date_missing" => NoticeSpec {
+            label: "Гіг-спеціаліст без дати прийняття",
+            kind: NoticeKind::Warning,
+            condition: "У картці з видом зайнятості «Гіг-спеціаліст» не заповнено «Дату прийняття»",
+            norm: NoticeNorm::Program {
+                reason: "Документи пропонують у виборі лише тих, хто працює на дату документа",
+            },
+            fix: Fix::field("employee", "hireDate", "Вкажіть дату, з якої діє гіг-контракт"),
         },
         /// A position named not by a professional title without the profession.
         PositionProfessionMissing = "hr.position_profession_missing" => NoticeSpec {

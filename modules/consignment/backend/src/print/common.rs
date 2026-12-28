@@ -8,12 +8,15 @@
 //! volume of the operation in units, the positions and the names of the persons responsible on our
 //! side (from the card of the organization) and lines to sign for the counterparty.
 
-use engine::core_catalogs::ItemData;
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
-use print::data::{self, Frame, Signature, Table};
-use print::format;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Frame, Signature, Table},
+};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 use serde::Serialize;
 
 /// Shared blocks of the templates of the module.
@@ -70,7 +73,7 @@ pub(crate) fn contract_text(ctx: &PrintCtx<'_>, contract: Option<Ref<Contract>>)
         return ctx.repr(&id.id().to_string());
     };
     // By its number and date (`engine::core_catalogs::contract_caption`).
-    engine::core_catalogs::contract_caption_of(&c)
+    module_sdk_ledger::core_catalogs::contract_caption_of(&c)
 }
 
 /// The name of a warehouse of the header.
@@ -108,7 +111,7 @@ pub(crate) fn costs_by_line(
         return Ok(costs);
     }
     for e in ctx.recorder_entries(&doc.id)? {
-        if e.source != engine::stock::COSTING {
+        if e.source != module_sdk_ledger::stock::COSTING {
             continue;
         }
         if let Some(cost) = usize::try_from(e.line_no - 1)
@@ -225,5 +228,5 @@ pub(crate) fn our_signature(role: &str, org: &Party) -> Signature {
 
 /// The counterparty's signature: blank lines «посада, підпис, прізвище».
 pub(crate) fn their_signature(role: &str) -> Signature {
-    Signature::new(role, "", &engine::kernel::SignatoryName::BLANK)
+    Signature::new(role, "", &module_sdk_ledger::kernel::SignatoryName::BLANK)
 }

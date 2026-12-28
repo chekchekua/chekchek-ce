@@ -2,9 +2,10 @@
 //! documents, the closing step, the report and `cash.daySettlements.get`), the per diem above the
 //! norm ([`excess_per_diem`]: the closing step and `cash.accountableExcess.list`), the balances of
 //! the money holders ([`balances`]), what receipts paid on the invoices for payment
-//! ([`invoice_payments`]: bank statement matching and the port `engine::ports::InvoicePayments`),
-//! the advances without a report ([`accountable`]: the workplace indicator and its report) and the
-//! currencies without today's rate ([`rates`]: the workplace indicator).
+//! ([`invoice_payments`]: bank statement matching and the port
+//! `module_sdk_ledger::ports::InvoicePayments`), the advances without a report ([`accountable`]:
+//! the workplace indicator and its report) and the currencies without today's rate ([`rates`]: the
+//! workplace indicator).
 
 pub mod accountable;
 pub mod advance_deadlines;

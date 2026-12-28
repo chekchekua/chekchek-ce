@@ -2,11 +2,11 @@
 //! versions are in the data file `norms/vat.yaml`.
 
 use chrono::NaiveDate;
-use engine::norms::keys::{
+use module_sdk_ledger::kernel::{Days, Exact};
+use module_sdk_ledger::norms::keys::{
     Norm, NormChoice, NormList, NormRow, NormSwitch, NormVariants, NotInForce, def,
 };
-use engine::norms::{NUMBER, NormColumn, NormKind, NormUnit, NormVariant};
-use kernel::{Days, Exact};
+use module_sdk_ledger::norms::{NUMBER, NormColumn, NormKind, NormUnit, NormVariant};
 
 use crate::domain::rules::{MinBasePenalty, Regime};
 
@@ -114,7 +114,7 @@ pub const GENERAL_SECOND: Norm<u32, NotInForce> = Norm::whole(def(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PenaltyRow {
     pub from_days: u32,
-    pub percent: kernel::Percent,
+    pub percent: module_sdk_ledger::kernel::Percent,
 }
 
 impl NormRow for PenaltyRow {
@@ -193,12 +193,30 @@ pub const CREDIT_DAYS: Norm<Days> = Norm::days(def(
     NormKind::Integer,
     None,
 ));
+/// The longer term of the documents drawn up before it came into force whose right was still alive on
+/// that day. Read on the date the document is drawn up; without a version [`CREDIT_DAYS`] applies.
+pub const CREDIT_DAYS_TRANSITIONAL: Norm<Days, NotInForce> = Norm::days(def(
+    "vat.tax_credit_days_transitional",
+    "Строк права на податковий кредит за ПН/РК, складеними до 03.12.2017, право за якими на цей день ще діяло, календарних днів з дати складення (п. 198.6 ПКУ)",
+    NormKind::Integer,
+    None,
+))
+.or_not_in_force();
 /// The term of the right to the tax credit is interrupted while the registration of the supplier's
 /// tax invoice or adjustment in ЄРПН is suspended (п. 198.6 ПКУ, п. 201.16). Read on the date the
 /// document is drawn up; without a version the days of a suspension do not lengthen the term.
 pub const CREDIT_SUSPENSION_INTERRUPTS: NormSwitch = NormSwitch::new(def(
     "vat.credit_term_suspension_interrupts",
     "Строк права на податковий кредит переривається на період зупинення реєстрації ПН/РК в ЄРПН (п. 198.6 ПКУ)",
+    NormKind::Integer,
+    None,
+));
+/// The regime of export support of «окремі види товарів» (п. 97 підрозд. 2 розд. XX ПКУ): their tax
+/// invoices are in kilograms, and one on their export has one item (пп. 97.2). Read on the date of
+/// the tax invoice; without a version the regime is not in force.
+pub const EXPORT_SUPPORT: NormSwitch = NormSwitch::new(def(
+    "vat.export_support_regime",
+    "Режим експортного забезпечення: податкова накладна на окремі види товарів — у кілограмах (п. 97 підрозд. 2 розд. XX ПКУ)",
     NormKind::Integer,
     None,
 ));
@@ -289,13 +307,14 @@ pub const CONSOLIDATED_DAYS: Norm<Days, NotInForce> = Norm::days(def(
 /// A value that is not of the norm's kind (a whole non-negative number of days, a number, an
 /// amount, a regime variant code) is rejected on write, so the rules read it without a fallback.
 /// The penalty scales and the transitional date are codes, read by their own parsers.
-pub const NORM_DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
-    engine::norms::NormGroup::Vat,
+pub const NORM_DEFS: &[module_sdk_ledger::norms::NormDef] = &module_sdk_ledger::norms::in_group(
+    module_sdk_ledger::norms::NormGroup::Vat,
     [
         REGIME.def(),
         MAX_DAYS.def(),
         CREDIT_DAYS.def(),
         CREDIT_SUSPENSION_INTERRUPTS.def(),
+        EXPORT_SUPPORT.def(),
         BUYER_DAYS_MARTIAL.def(),
         BUYER_DAYS_GENERAL.def(),
         CONSOLIDATED_DAYS.def(),
@@ -308,32 +327,36 @@ pub const NORM_DEFS: &[engine::norms::NormDef] = &engine::norms::in_group(
         PENALTY_ZERO_RATE.def(),
         PENALTY_ZERO_CAP.def(),
         MIN_BASE_PENALTY.def(),
+        CREDIT_DAYS_TRANSITIONAL.def(),
         CREDIT_LAST_DAY_TRANSITIONAL.def(),
         COMPLAINT_DAYS.def(),
         EXPLANATION_DAYS.def(),
         OVERDRAFT_MONTHS.def(),
         OVERDRAFT_NEW_PAYER_MONTHS.def(),
         super::benefit_codes::BENEFIT_CODES.def(),
+        super::retail_price_goods::RETAIL_PRICE_GOODS.def(),
     ],
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::date;
+    use module_sdk_ledger::testing::date;
 
     /// Documents drawn up from 16.01.2023 get the martial law deadlines; 01.02–31.05.2022 is the
     /// transitional period of пп. 69.1 підрозд. 10 розд. XX ПКУ; all other dates get the general
     /// deadlines.
     #[test]
     fn regime_history() {
-        let rows: Vec<engine::NormVersion> =
-            engine::norms::parse_norm_data(&engine::norm_data!("norms/vat.yaml"), "vat")
-                .expect("the data file of the norms of VAT")
-                .into_iter()
-                .map(|b| b.version)
-                .filter(|p| p.code == REGIME.code())
-                .collect();
+        let rows: Vec<module_sdk_ledger::NormVersion> = module_sdk_ledger::norms::parse_norm_data(
+            &module_sdk_ledger::norm_data!("norms/vat.yaml"),
+            "vat",
+        )
+        .expect("the data file of the norms of VAT")
+        .into_iter()
+        .map(|b| b.version)
+        .filter(|p| p.code == REGIME.code())
+        .collect();
         // The rows of the data file, ascending: the latest one started by the day and not ended (a
         // row without «to» ends where the next one starts).
         let at = |day: &str| {
@@ -372,13 +395,15 @@ mod tests {
     #[test]
     fn credit_days_history() {
         // 365 from 29.07.2015, 1095 from 03.12.2017, 365 from 01.01.2022
-        let rows: Vec<engine::NormVersion> =
-            engine::norms::parse_norm_data(&engine::norm_data!("norms/vat.yaml"), "vat")
-                .expect("the data file of the norms of VAT")
-                .into_iter()
-                .map(|b| b.version)
-                .filter(|p| p.code == CREDIT_DAYS.code())
-                .collect();
+        let rows: Vec<module_sdk_ledger::NormVersion> = module_sdk_ledger::norms::parse_norm_data(
+            &module_sdk_ledger::norm_data!("norms/vat.yaml"),
+            "vat",
+        )
+        .expect("the data file of the norms of VAT")
+        .into_iter()
+        .map(|b| b.version)
+        .filter(|p| p.code == CREDIT_DAYS.code())
+        .collect();
         let at = |day: &str| {
             let day = date(day);
             rows.iter()

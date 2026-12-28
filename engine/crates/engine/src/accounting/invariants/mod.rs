@@ -15,9 +15,11 @@ mod base_side;
 mod books;
 mod chart;
 mod contract_side;
+mod credited_overpayment;
 pub(crate) mod declared;
 mod documents;
 mod entries;
+mod former_status;
 mod lifecycle;
 pub(crate) mod links;
 mod mirrors;
@@ -62,8 +64,8 @@ pub use crate::accounting::vat::invariants::{
     VAT_RATE_VALID_ON_DATE, VAT_RATE_VALID_ON_DATE_RULE,
 };
 pub use balances::{
-    BalanceSideByKind, CONTRA_NOT_EXCEEDING_BASE, OPENING_ACCOUNT, OffBalanceNotNegative,
-    OpeningAccountZero,
+    BalanceSideByKind, CONTRA_NOT_EXCEEDING_BASE, CurrencyMoneyOnHryvniaAccount, OPENING_ACCOUNT,
+    OffBalanceNotNegative, OpeningAccountZero,
 };
 pub use base_date::{BASE_DATE_NOT_BEFORE, BaseDateNotBefore};
 pub use base_side::{BASE_SIDE_CONSISTENT, BaseSideConsistent};
@@ -73,6 +75,7 @@ pub use chart::{
     NormHasLegalRef, NormTimelineContinuous, PolicyFromFirstDocument,
 };
 pub use contract_side::{CONTRACT_KIND_MATCHES_SIDE, ContractKindMatchesSide};
+pub use credited_overpayment::{CREDITED_OVERPAYMENT_VAT, CreditedOverpaymentVat};
 pub use documents::{
     MOVEMENT_DATE_IN_OPERATION_PERIOD, MovementDateInOperationPeriod, NO_PHYSICAL_DELETE,
     NoPhysicalDelete, POSTED_HAS_MOVEMENTS, PostedHasMovements,
@@ -82,6 +85,8 @@ pub use entries::{
     ENTRY_CURRENCY_ON_CURRENCY_ACCOUNT, ENTRY_SUBCONTO_ACTIVE, EntryCurrencyOnCurrencyAccount,
     EntrySubcontoActive, OPENING_ACCOUNT_ONLY_OPENING_DOCS, OpeningAccountOnlyOpeningDocs,
 };
+pub(crate) use former_status::posted_status_notice;
+pub use former_status::{DOCUMENTS_FOLLOW_TAX_STATUS, DocumentsFollowTaxStatus};
 pub use lifecycle::{EntryOrgIsRecorderOrg, UnpostedHasNoMovements};
 pub use mirrors::{REGISTER_MATCHES_LEDGER_MONTH_END, RegisterMatchesLedgerMonthEnd};
 pub use nonresident_mode::{NONRESIDENT_CONTRACT_MODE_CONFIRMED, NonresidentContractModeConfirmed};
@@ -156,6 +161,7 @@ pub fn core_invariants() -> Vec<Box<dyn Invariant>> {
         // The balances by the nature of the accounts.
         Box::new(BalanceSideByKind),
         Box::new(OffBalanceNotNegative),
+        Box::new(CurrencyMoneyOnHryvniaAccount),
         Box::new(CONTRA_NOT_EXCEEDING_BASE),
         Box::new(OpeningAccountZero),
         Box::new(OpeningAccountOnlyOpeningDocs),
@@ -192,6 +198,10 @@ pub fn core_invariants() -> Vec<Box<dyn Invariant>> {
         Box::new(BaseDateNotBefore),
         // Contracts with a nonresident buyer that the update set to «Експорт» are confirmed.
         Box::new(NonresidentContractModeConfirmed),
+        // The documents are written under the tax status of their date.
+        Box::new(DocumentsFollowTaxStatus),
+        // The overpayment credited by hand to the next supply has its VAT.
+        Box::new(CreditedOverpaymentVat),
         // The kind of a contract suits the side of its settlements.
         Box::new(ContractKindMatchesSide),
         // The VAT base over `vat_events` and the VAT of settlements.

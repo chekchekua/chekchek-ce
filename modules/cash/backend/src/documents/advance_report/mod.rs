@@ -25,10 +25,12 @@
 //!   is a payment to that supplier by the accountable person. Like «Списання з банківського
 //!   рахунку», it closes the debt of the contract first (Дт 631), and the rest is an advance issued
 //!   (Дт 371), according to the `settlements` balance before the report; the `settlements` register
-//!   moves (−);
+//!   moves (−). The row pays its whole amount and gives no VAT: the first event of the buyer is the
+//!   receipt of the goods or services (п. 198.2 ПКУ), so VAT entered in the row has a warning;
 //! * register `accountable`: an expense (−) of the report total.
 
 pub mod card_terms;
+pub mod currency;
 mod meta;
 pub mod model;
 mod per_diem;
@@ -40,32 +42,49 @@ pub mod print {
 }
 
 pub use model::{AdvanceReportKind, AdvanceReportTotals};
+use module_sdk_ledger::analytics::DraftAddress;
+use module_sdk_ledger::document::party;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::meta::PartyRole;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::registers::Exclude;
+use module_sdk_ledger::registers::RegKey;
+use module_sdk_ledger::typed::FieldValue;
 pub use per_diem::{
     Abroad, AbroadDay, AbroadNorm, PER_DIEM_ABROAD_NORM, PerDiem, is_abroad, per_diem,
 };
 
 use crate::rules::notices::CashNotice;
-use engine::document::{BasedOnCheck, Phase};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::settlements::Side;
+use chrono::Datelike;
+use module_sdk_ledger::document::{BasedOnCheck, Phase};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format::amount as amount_text;
+use module_sdk_ledger::settlements::Side;
 
-use engine::accountable::AccountableRecord;
-use engine::kinds::{Currency, ExpenseItem};
-use engine::typed::{DocDraft, FieldSet, FromBasis, Kind, Remainder, Taken, TypedRow};
+use module_sdk_ledger::accountable::AccountableRecord;
+use module_sdk_ledger::cash::Holder;
+use module_sdk_ledger::kinds::{Currency, ExpenseItem};
+use module_sdk_ledger::typed::{
+    DocDraft, FieldSet, FromBasis, Kind, Ref, Remainder, Taken, TypedRow,
+};
 
 use crate::documents::bank_payment::model::BankPayment;
 use crate::documents::cash_expense::model::CashExpense;
+use crate::documents::money_common::MoneyDocSpec;
 use crate::documents::money_common::shared::MoneyShared;
+use crate::documents::{BANK_PAYMENT, CASH_EXPENSE};
 
 use crate::documents::common::{preview_bound, seeded_ref};
 use model::{AdvanceReportHeader, ExpenseLine};
 use per_diem::NORM_CURRENCY;
+pub(crate) use per_diem::times;
 
 /// Whether a row on `account` is a payment to a supplier, that is, on a supplier settlement
 /// account: the debt 631 and 632 (a foreign supplier) or the advance issued 371 (Інструкція до
 /// Плану рахунків, наказ № 291).
-fn is_supplier_settlement(account: &str) -> bool {
+pub(crate) fn is_supplier_settlement(account: &str) -> bool {
     account == Side::Supplier.debt_account(false)
         || account == Side::Supplier.debt_account(true)
         || account == Side::Supplier.advance_account()
@@ -89,17 +108,17 @@ fn row_msg(i: usize, text: &str) -> String {
 impl AdvanceReport {
     /// The employee is the first dimension of the register: one key, a bounded read.
     fn employee_balance(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         employee: Id,
     ) -> Result<Amount> {
         let r = AccountableRecord::F;
         ctx.key_balance_total_excluding(
-            engine::accountable::REGISTER,
+            module_sdk_ledger::accountable::REGISTER,
             &doc.org,
             preview_bound(doc),
-            &engine::registers::RegKey::of(employee),
-            &engine::registers::Exclude::recorder(doc.id),
+            &RegKey::of(employee),
+            &Exclude::recorder(doc.id),
         )?
         .amount(r.amount.name())
     }
@@ -112,18 +131,18 @@ impl DocumentType for AdvanceReport {
 
     /// The report accounts for money issued under report, so «на підставі» offers it only for an
     /// issue of money to the accountable person: the operation of such an issue gives the role
-    /// «Підзвітна особа» (`engine::document::party::header_roles`). A payment of dividends, of a
-    /// tax, of a salary or to a supplier does not offer it at all.
+    /// «Підзвітна особа» (`module_sdk_ledger::document::party::header_roles`). A payment of
+    /// dividends, of a tax, of a salary or to a supplier does not offer it at all.
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
-        let roles = engine::document::party::header_roles(ctx, src)?;
+        let roles = party::header_roles(ctx, src)?;
         Ok(
             if roles
                 .iter()
-                .any(|r| r.code == engine::meta::PartyRole::ACCOUNTABLE_PERSON.code)
+                .any(|r| r.code == PartyRole::ACCOUNTABLE_PERSON.code)
             {
                 BasedOnCheck::available()
             } else {
@@ -134,9 +153,15 @@ impl DocumentType for AdvanceReport {
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // В7: the card terms only for a trip ended before 01.04.2023
         card_terms::clear_unused(ctx, doc)?;
+        let mut pd = per_diem(ctx, doc)?;
+        let reversed = currency::fill(ctx, doc, &mut pd)?;
         let h = AdvanceReportHeader::F;
         let line = ExpenseLine::F;
         let mut expenses = Amount::ZERO;
@@ -145,12 +170,14 @@ impl DocumentType for AdvanceReport {
             // saturate: a blank field of a draft counts as zero, as in the form and in the
             // recalculation
             expenses += row.read(line.amount)?.unwrap_or(Amount::ZERO);
-            // The report's VAT is the tax credit: none from a seller who is not a VAT payer on the
-            // date of its document ([`posting::credit_vat`]).
+            // The report's VAT is the tax credit: none from a payment to a supplier or from a
+            // seller who is not a VAT payer on the date of its document
+            // ([`posting::credit_vat`]).
             // saturate: a row without a document date counts as dated the day of the report
             let day = row.read(line.doc_date)?.unwrap_or(doc.date);
             let seller = row.read(line.counterparty)?.map(|r| r.id());
-            vat += posting::credit_vat(ctx, seller, day, row.read(line.vat_amount)?)?;
+            let account = row.address_account(line.expense);
+            vat += posting::credit_vat(ctx, doc, account, seller, day, row.read(line.vat_amount)?)?;
         }
         // «Валюта добових» and «Днів добових» are derived ([`derive_per_diem_currency`],
         // [`derive_per_diem_days`])
@@ -160,11 +187,14 @@ impl DocumentType for AdvanceReport {
             doc.header.unset(h.per_diem_fx_rate);
             doc.header.unset(h.per_diem_norm_cur);
         }
-        let pd = per_diem(ctx, doc)?;
         if let Some(a) = &pd.abroad {
             doc.header.write(h.per_diem_rate, pd.rate);
-            doc.header
-                .write_opt(h.per_diem_fx_rate, a.fx_rate.map(|r| r.rate()));
+            // The per diem of a report in the currency of the advance takes the rate of the issue.
+            let rate = match currency::of_report(ctx, doc)? {
+                Some(_) => None,
+                None => a.fx_rate.map(|r| r.rate()),
+            };
+            doc.header.write_opt(h.per_diem_fx_rate, rate);
             // The norm is in euro from 01.01.2017; before that it is in hryvnias, so the euro norm
             // field stays blank and the norm for all the days shows it.
             match a.norm.eur() {
@@ -188,8 +218,10 @@ impl DocumentType for AdvanceReport {
         };
         if let Some(employee) = doc.header.read(h.employee)?
             && let Some(issued) =
-                engine::unless_refused(Self::employee_balance(ctx, doc, employee.id()))?
+                module_sdk_ledger::unless_refused(Self::employee_balance(ctx, doc, employee.id()))?
         {
+            // The advance at the rate of its issue: the report reverses the rest of the balance.
+            let issued = issued - reversed;
             let diff = issued - total;
             totals.issued = Some(issued);
             totals.remainder = Some(diff.max_of(Amount::ZERO));
@@ -208,7 +240,7 @@ impl DocumentType for AdvanceReport {
     /// of posting are the invariants of the structure, so there is nothing to withdraw.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -258,8 +290,40 @@ impl DocumentType for AdvanceReport {
             return Ok(());
         }
         vat_credit_warnings(ctx, doc, out)?;
+
+        if let Some(currency) = currency::left_in_hryvnias(ctx, doc)? {
+            out.notice(
+                Notice::new(
+                    CashNotice::CurrencyAdvanceInHryvnias,
+                    format!(
+                        "Працівник має підзвітну суму в {currency}, а звіт — у гривні: {currency} за ним лишиться на рахунку 372. Вкажіть «Валюту» й суми витрат у {currency} — витрати буде оцінено за курсом дня видачі (НП(С)БО 21 п. 6)"
+                    ),
+                )
+                .at(AdvanceReportHeader::F.currency.name()),
+            );
+        }
+
+        for d in currency::of_earlier_years(ctx, doc)? {
+            let year = d.date.year();
+            let sum = kernel::format_amount_ua(d.uah.abs());
+            let entry = if d.uah.is_negative() {
+                "Дт 372 Кт 441"
+            } else {
+                "Дт 441 Кт 372"
+            };
+            out.notice(
+                Notice::new(
+                    CashNotice::CurrencyAdvanceRevaluedEarlier,
+                    format!(
+                        "Витрачену частину авансу переоцінено у {year} році за попереднім правилом: на рахунку 372 лишилося {sum} грн курсової різниці. Це виправлення минулого року: внесіть «Ручну операцію» {entry} на {sum} (НП(С)БО 6 п. 4)"
+                    ),
+                )
+                .at(AdvanceReportHeader::F.currency.name()),
+            );
+        }
+
         let policy = crate::model::policy::CashPolicy::for_org(ctx, &doc.org, doc.date);
-        let Some(policy) = engine::unless_refused(policy)? else {
+        let Some(policy) = module_sdk_ledger::unless_refused(policy)? else {
             return Ok(());
         };
         if policy.cash_limit_control == crate::model::policy::Control::Off {
@@ -277,16 +341,13 @@ impl DocumentType for AdvanceReport {
     /// ([`card_terms::hide`]).
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
         // For a blank per diem, the message says what to enter and gives the tax-free limit.
         if let Some((field, text)) = per_diem::missing_rate(ctx, doc)? {
-            out.state(
-                field,
-                engine::field_states::FieldState::default().with_hint(text),
-            );
+            out.state(field, FieldState::default().with_hint(text));
         }
         card_terms::hide(ctx, doc, out)
     }
@@ -304,7 +365,7 @@ fn vat_credit_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChec
     if !ctx.is_vat_payer(&doc.org, doc.date)? {
         return Ok(());
     }
-    let rows = doc.table(model::AdvanceReportTables::F.expenses)?;
+    let rows = currency::lines(ctx, doc)?;
     let mut receipts = posting::DailyReceipts::load(ctx, doc)?;
     let mut over: std::collections::BTreeMap<Date, Amount> = Default::default();
     for (i, row) in rows.iter().enumerate() {
@@ -316,6 +377,11 @@ fn vat_credit_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChec
             Some(d) => d,
             None => doc.date,
         };
+        // A payment to a supplier gives no credit ([`posting::credit_vat`]), whatever its document.
+        if posting::pays_supplier(ctx, doc, Some(row.expense.account.code()))? {
+            out.notice(supplier_payment_vat(i, row.expense.account.code(), vat));
+            continue;
+        }
         // A document without a tax invoice gives the credit only if it bears the seller's tax
         // number (п. 201.11 ПКУ). This warning is shown for a seller without one, including a
         // seller who is not a VAT payer (its card has no ІПН), along with the non-payer warning
@@ -327,7 +393,7 @@ fn vat_credit_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChec
             };
             if let Some(c) = card {
                 let ipn = c
-                    .data_draft::<engine::core_catalogs::CounterpartyData>()
+                    .data_draft::<module_sdk_ledger::core_catalogs::CounterpartyData>()
                     // saturate(input): `vat_credit_warnings` reads the input of a form, a card or a
                     // draft before it is saved; the generic check of the save names a malformed
                     // field
@@ -363,7 +429,7 @@ fn vat_credit_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChec
                             "постачальник «{}» не є платником ПДВ на {} (картка контрагента): ПДВ {} грн — не податок, податкового кредиту немає (ст. 180, п. 198.6, 201.1 ПКУ), уся сума рядка — у витратах. Якщо продавець зареєстрований платником ПДВ, позначте це в картці контрагента",
                             c.name,
                             kernel::format_date_ua(day),
-                            ::print::format::amount(vat),
+                            amount_text(vat),
                         ),
                     ),
                 ),
@@ -379,24 +445,42 @@ fn vat_credit_warnings(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChec
         }
     }
     let limit = receipts.limit().map_or_else(String::new, |l| {
-        ::print::format::amount(l)
-            .trim_end_matches(",00")
-            .to_string()
+        amount_text(l).trim_end_matches(",00").to_string()
     });
     for (day, net) in over {
-        out.notice(
-            Notice::new(
-                CashNotice::ReceiptsOverDailyLimit,
-                format!(
-                    "Касові чеки за {} — {} грн без ПДВ, понад {limit} грн за день (пп. «б» п. 201.11 ПКУ): податковий кредит за чеком, що перевищує межу, — лише за податковою накладною (Дт 644)",
-                    kernel::format_date_ua(day),
-                    ::print::format::amount(net),
-                ),
-            )
-            .at(TABLE),
-        );
+        out.notice(receipts_over_limit(day, net, &limit));
     }
     Ok(())
+}
+
+/// The warning that the cash receipts dated `day`, `net` without VAT, are above the daily `limit`
+/// of the credit without a tax invoice.
+fn receipts_over_limit(day: Date, net: Amount, limit: &str) -> Notice {
+    Notice::new(
+        CashNotice::ReceiptsOverDailyLimit,
+        format!(
+            "Касові чеки за {} — {} грн без ПДВ, понад {limit} грн за день (пп. «б» п. 201.11 ПКУ): податковий кредит за чеком, що перевищує межу, — лише за податковою накладною (Дт 644)",
+            kernel::format_date_ua(day),
+            amount_text(net),
+        ),
+    )
+    .at(TABLE)
+}
+
+/// The warning that the VAT entered in the row `index`, a payment to a supplier on `account`, gives
+/// no tax credit.
+fn supplier_payment_vat(index: usize, account: &str, vat: Amount) -> Notice {
+    let text = format!(
+        "ПДВ {} грн податкового кредиту не дає: рахунок {account} — це оплата постачальнику, вона гасить борг або стає авансом на повну суму. ПДВ враховує документ, яким оприбутковано товари чи послуги (п. 198.2 ПКУ). Якщо їх не оприбутковано окремим документом, вкажіть у рядку рахунок витрат або запасів",
+        amount_text(vat),
+    );
+    Notice::on(
+        CashNotice::SupplierPaymentVat,
+        FieldError::new(
+            row_path(index, ExpenseLine::F.vat_amount.name()),
+            row_msg(index, &text),
+        ),
+    )
 }
 
 /// The rule code of the derived «Валюта добових» ([`derive_per_diem_currency`]).
@@ -405,12 +489,13 @@ pub(crate) const PER_DIEM_CURRENCY_RULE: &str = "cash.perDiemCurrency";
 /// The rule code of the derived «Днів добових» ([`derive_per_diem_days`]).
 pub(crate) const PER_DIEM_DAYS_RULE: &str = "cash.perDiemDays";
 
-/// The derived «Валюта добових»: for a trip abroad it is the euro, the currency of the norm of
+/// The derived «Валюта добових»: for a trip abroad it is «Валюта» of the report, or for a report in
+/// hryvnias the euro, the currency of the norm of
 /// пп. 170.9.1 ПКУ (80 євро), until the accountant chooses the currency paid. A trip within Ukraine
 /// has none.
 pub(crate) fn derive_per_diem_currency(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let h = AdvanceReportHeader::F;
     let abroad = scope
@@ -424,7 +509,11 @@ pub(crate) fn derive_per_diem_currency(
     if !abroad {
         return Ok(Some(Value::Null));
     }
-    let reads: &dyn engine::BoundedReads = ctx;
+    // The advance in a currency is what the per diem is paid from.
+    if let Some(currency) = scope.value(h.currency).filter(|c| !derived::blank(c)) {
+        return Ok(Some(currency.clone()));
+    }
+    let reads: &dyn module_sdk_ledger::BoundedReads = ctx;
     Ok(reads
         .catalog_by_code(Currency::CODE, NORM_CURRENCY.as_str())?
         .map(|eur| Value::String(eur.id.to_string())))
@@ -433,8 +522,8 @@ pub(crate) fn derive_per_diem_currency(
 /// The derived «Днів добових»: the days of the trip, both ends included, until the
 /// accountant enters others (the order of the trip may count fewer); none without the dates.
 pub(crate) fn derive_per_diem_days(
-    _ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    _ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let h = AdvanceReportHeader::F;
     let (from, to) = (
@@ -445,17 +534,31 @@ pub(crate) fn derive_per_diem_days(
     );
     Ok(Some(match (from, to) {
         (Some(from), Some(to)) if to >= from => {
-            engine::typed::FieldValue::write_value(&kernel::Days::between(from, to))
+            FieldValue::write_value(&kernel::Days::between(from, to))
         }
         _ => Value::Null,
     }))
 }
 
 /// An «Авансовий звіт» created на підставі an issue of money to the accountable person takes the
-/// employee from the issue.
-fn from_issue(issue: &Document, doc: &mut Document) -> Result<()> {
+/// employee from the issue, and the currency of a foreign currency desk or account.
+fn from_issue(
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
+    spec: &MoneyDocSpec,
+    issue: &Document,
+    doc: &mut Document,
+) -> Result<()> {
     if let Some(employee) = MoneyShared::of(issue)?.employee {
         doc.header.write(AdvanceReportHeader::F.employee, employee);
+    }
+    let holder = Holder::of_doc(ctx, spec.holder, issue)?;
+    if holder.is_foreign()
+        && let Some(card) = ctx.catalog_by_code(Currency::CODE, &holder.currency)?
+    {
+        doc.header.write(
+            AdvanceReportHeader::F.currency,
+            Ref::<Currency>::new(card.id),
+        );
     }
     Ok(())
 }
@@ -465,10 +568,10 @@ impl FromBasis<CashExpense> for AdvanceReportKind {
     fn from_basis(
         basis: &DocDraft<CashExpense>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
-        from_issue(&basis.doc, doc)?;
+        from_issue(ctx, &CASH_EXPENSE, &basis.doc, doc)?;
         Ok(taken.whole())
     }
 }
@@ -478,10 +581,10 @@ impl FromBasis<BankPayment> for AdvanceReportKind {
     fn from_basis(
         basis: &DocDraft<BankPayment>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
-        from_issue(&basis.doc, doc)?;
+        from_issue(ctx, &BANK_PAYMENT, &basis.doc, doc)?;
         Ok(taken.whole())
     }
 }
@@ -493,15 +596,15 @@ pub const PER_DIEM_ITEM_RULE: &str = "cash.perDiemItem";
 
 /// [`PER_DIEM_ITEM_RULE`].
 pub(crate) fn derive_per_diem_item(
-    ctx: &engine::ReadCtx<'_>,
-    scope: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    scope: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     // The item goes only into an address that has its account (92 by default, the default of the
     // field on `doc.new` and on save): an item alone would be an address without an account.
     let has_account = scope
         .value(AdvanceReportHeader::F.per_diem_expense)
-        .and_then(|a| a.get(engine::meta::ADDRESS_ACCOUNT))
-        .is_some_and(|a| !engine::meta::derived::blank(a));
+        .and_then(|a| a.get(module_sdk_ledger::meta::ADDRESS_ACCOUNT))
+        .is_some_and(|a| !derived::blank(a));
     if !has_account {
         return Ok(None);
     }

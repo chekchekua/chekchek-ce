@@ -14,8 +14,8 @@
 //!   of the autumn-winter and of the spring-summer period ([`PETROLEUM_WINTER_FROM`],
 //!   [`PETROLEUM_SUMMER_FROM`]).
 
-use engine::norms::keys::{Multiple, NotInForce, def};
-use engine::norms::{
+use module_sdk_ledger::norms::keys::{Multiple, NotInForce, def};
+use module_sdk_ledger::norms::{
     Norm, NormChoice, NormDef, NormGroup, NormKind, NormSwitch, NormVariant, NormVariants, in_group,
 };
 
@@ -135,7 +135,7 @@ pub const PETROLEUM_ACT: NormChoice<PetroleumAct> = NormChoice::new(def(
 pub const GRAIN_DAILY: Norm<Multiple, NotInForce> = Norm::multiple(def(
     "inventory.grain_daily_coefficient",
     "Коефіцієнт за добу у формулі норми природних втрат зерна до трьох місяців (Порядок № 316)",
-    engine::norms::NUMBER,
+    module_sdk_ledger::norms::NUMBER,
     Some(4),
 ))
 .or_not_in_force();
@@ -190,7 +190,7 @@ pub const DEFS: &[NormDef] = &in_group(
 
 /// Declares the module's norms and supplies their built-in versions from the data file
 /// `norms/inventory.yaml`, compiled in.
-pub(crate) fn register(m: &mut engine::ModuleBuilder<'_>) {
+pub(crate) fn register(m: &mut module_sdk_ledger::ModuleBuilder<'_>) {
     m.norms(DEFS);
-    m.norm_data(engine::norm_data!("norms/inventory.yaml"));
+    m.norm_data(module_sdk_ledger::norm_data!("norms/inventory.yaml"));
 }

@@ -4,22 +4,25 @@
 //! складення»). The days from the date of drawing up (`supplierDate`) to the latest credit row of
 //! the document (the `vat.invoices` receipts `IN`, of the document itself and of the calculator
 //! `vat.input_credit`) are at most the term in force on the date of drawing up. That term is the
-//! parameter `vat.tax_credit_days`: 365 days, or 1095 for the documents of 03.12.2017–31.12.2021,
-//! capped at the last day set by п. 80 підрозд. 2 розд. XX, `vat.tax_credit_last_day_transitional`
+//! parameter `vat.tax_credit_days`: 365 days, or 1095 for the documents of 03.12.2017–31.12.2021
+//! (and of the year before, `vat.tax_credit_days_transitional`), capped at the last day set by п. 80 підрозд. 2 розд. XX, `vat.tax_credit_last_day_transitional`
 //! (06.06.2024: 365 days from 01.01.2022 with the suspension of пп. 69.9 підрозд. 10 розд. XX ПКУ).
 //! It is extended by the days the registration was suspended (п. 198.6 ПКУ, from 01.01.2017,
 //! `vat.credit_term_suspension_interrupts`). The rows are judged, not the header: the commit
 //! compares them with the rows before the transaction, so only a new or a later credit is rejected
-//! (1001 at `supplierDate`).
+//! (1001 at `supplierDate`). A document whose 365 days ran out before 03.12.2017 is accepted from that
+//! day within 1095 days: the law does not say whether the longer term is for it too (unverified), and
+//! the posting warns (`vat.credit_term_lengthened`).
 
 use std::collections::BTreeMap;
 
 use crate::registers::vat_invoices::{InvoiceDirection, VatInvoiceRecord};
-use engine::invariants::templates::bounded::{Key, Scope};
-use engine::invariants::{Aggregate, Bound, BoundBreach, Bounded};
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use engine::{Basis, CheckCtx, Finding, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::invariants::templates::bounded::{Key, Scope};
+use module_sdk_ledger::invariants::{Aggregate, Bound, BoundBreach, Bounded};
+use module_sdk_ledger::kernel::Exact;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::{Basis, CheckCtx, Finding, Gate, Level, Outcome, RuleMeta};
 
 use crate::domain::rules::DeadlineRules;
 use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader;
@@ -75,27 +78,42 @@ fn days_to_credit(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key,
 /// plus the days registration was suspended.
 fn allowed(ctx: &CheckCtx<'_>, scope: &Scope<'_>) -> Result<BTreeMap<Key, Decimal>> {
     let mut out = BTreeMap::new();
-    for k in days_to_credit(ctx, scope)?.into_keys() {
-        // saturate: a key without the date of the supply is not of this rule (the keys are built by `days_to_credit`)
-        let Some(supplied) = k.first().and_then(|v| v.parse::<chrono::NaiveDate>().ok()) else {
-            continue;
+    for (k, days) in days_to_credit(ctx, scope)? {
+        // The keys are built by `days_to_credit`: the date of the supply, the days suspended.
+        let [supplied, suspended] = k.as_slice() else {
+            return Err(foreign_key(&k));
         };
-        // The key always carries the days (`days_to_credit`).
-        let suspended = match k.get(1).map(|v| v.parse::<i64>()) {
-            Some(Ok(n)) => n,
-            // saturate: the key always carries the days (see the comment above); if there are none,
-            // there is no suspension
-            Some(Err(_)) | None => 0,
+        let (Ok(supplied), Ok(suspended)) = (supplied.parse::<Date>(), suspended.parse::<i64>())
+        else {
+            return Err(foreign_key(&k));
         };
         // If the date has no deadline rules, the check reports the gap «не задано» and does not
         // judge the document.
         let Some(rules) = DeadlineRules::read(ctx, supplied)?.in_force_value() else {
             continue;
         };
-        let last = rules.final_credit_day(supplied) + chrono::Duration::days(suspended);
-        out.insert(k, Decimal::from((last - supplied).num_days()));
+        let days_until = |last: Date| Decimal::from((last - supplied).num_days());
+        let mut last = rules.final_credit_day(supplied) + chrono::Duration::days(suspended);
+        if days > days_until(last)
+            && let Some(n) = whole_days(Exact::new(days))
+            && let Some(later) =
+                DeadlineRules::read(ctx, supplied + chrono::Duration::days(n))?.in_force_value()
+            && let Some(longer) = rules.lengthened_credit_day(&later, supplied)
+        {
+            last = last.max(longer);
+        }
+        out.insert(k, days_until(last));
     }
     Ok(out)
+}
+
+fn whole_days(days: Exact) -> Option<i64> {
+    // saturate: days are a whole number; any other value gives no date
+    days.decimal().normalize().to_string().parse().ok()
+}
+
+fn foreign_key(key: &Key) -> Error {
+    Error::internal(format!("строк податкового кредиту: ключ {key:?}"))
 }
 
 fn what(b: &BoundBreach<'_>) -> &'static str {
@@ -120,17 +138,7 @@ fn suspended(b: &BoundBreach<'_>) -> i64 {
 
 fn message(b: &BoundBreach<'_>) -> String {
     let last = supplied(b)
-        .and_then(|d| {
-            b.limit
-                .decimal()
-                .normalize()
-                .to_string()
-                .parse::<i64>()
-                // saturate: a limit of days is a whole number; any other value gives no deadline
-                // date
-                .ok()
-                .map(|n| (d, n))
-        })
+        .and_then(|d| whole_days(Exact::new(b.limit.decimal())).map(|n| (d, n)))
         .map(|(d, n)| ua_date(d + chrono::Duration::days(n)))
         // saturate: no date of the deadline: the text names none
         .unwrap_or_default();

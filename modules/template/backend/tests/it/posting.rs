@@ -1,8 +1,8 @@
 //! Entries and movements of «Операція відповідального зберігання» with numbers computed by hand
 //! (Інструкція № 291, рах. 02: one-sided entries on 023 at the prices of the act).
 
-use engine::prelude::*;
 use mod_template::queries::balances;
+use module_sdk_ledger::prelude::*;
 use pretty_assertions::assert_eq;
 
 use super::support::{a, post, q, receipt, world};
@@ -13,7 +13,7 @@ type Entry = (String, String, Amount, Option<Qty>, Vec<String>);
 type Move = (i8, Option<Id>, Option<Id>, Qty, Amount);
 
 /// The entries of a document, in line order.
-fn entries(t: &engine::testing::TestApp, id: Id) -> Vec<Entry> {
+fn entries(t: &module_sdk_ledger::testing::TestApp, id: Id) -> Vec<Entry> {
     t.entries(id)
         .into_iter()
         .map(|e| {
@@ -37,7 +37,7 @@ fn entries(t: &engine::testing::TestApp, id: Id) -> Vec<Entry> {
 
 /// A document's `template.balance` movements (the act's own, `primary`; the register by place is
 /// written by the calculator, see `calculator.rs`).
-fn movements(t: &engine::testing::TestApp, id: Id) -> Vec<Move> {
+fn movements(t: &module_sdk_ledger::testing::TestApp, id: Id) -> Vec<Move> {
     t.read(|ctx| ctx.recorder_movements(&id))
         .into_iter()
         .filter(|m| m.register == mod_template::registers::TEMPLATE_BALANCE)
@@ -120,8 +120,14 @@ fn a_return_credits_023_and_the_balance_follows() {
     assert_eq!(w.t.net(w.org, "023", "2026-03-31"), a("59500.00"));
     // The register: wheat 12 000 − 5 000 = 7 000 kg, 102 000,00 − 42 500,00 = 59 500,00; the bags
     // are all given back, so their row is gone.
-    let b =
-        w.t.read(|ctx| balances(ctx, &w.org, kernel::parse_date("2026-03-31").unwrap(), None));
+    let b = w.t.read(|ctx| {
+        balances(
+            ctx,
+            &w.org,
+            module_sdk_ledger::kernel::parse_date("2026-03-31").unwrap(),
+            None,
+        )
+    });
     let rows: Vec<(Id, Qty, Amount)> = b.rows.iter().map(|r| (r.item, r.qty, r.amount)).collect();
     assert_eq!(rows, vec![(w.wheat, q("7000"), a("59500.00"))]);
     assert_eq!(b.total, a("59500.00"));

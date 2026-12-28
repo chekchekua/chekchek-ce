@@ -2,20 +2,19 @@
 //! (`statements_e9_001`, generated from the declarations). See [`crate::queries::store`] for what
 //! they hold and how they are read and written.
 
-use engine::Migration;
+use module_sdk_ledger::Migration;
 
 use crate::domain::category::Category;
 use crate::queries::store::{CategorySource, ComparativeSource, RunStatus};
 
-pub const MIGRATIONS: &[Migration] = &[Migration::base(
+pub const MIGRATIONS: &[Migration] = &[module_sdk_ledger::own::base_schema(
     "statements_e9_001",
-    engine::platform::schema::SNAPSHOT,
     TABLES,
     "",
 )];
 
 /// The module's tables: every table that its migrations create.
-pub const TABLES: &[engine::storage::Table] = &[
+pub const TABLES: &[module_sdk_ledger::own::Table] = &[
     ADJUSTMENTS,
     CATEGORIES,
     COMPARATIVES,
@@ -25,7 +24,7 @@ pub const TABLES: &[engine::storage::Table] = &[
     SHARE_SETTINGS,
 ];
 /// A table of the module `statements`.
-pub const ADJUSTMENTS: engine::storage::Table = engine::table! {
+pub const ADJUSTMENTS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: adjustments,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -41,7 +40,7 @@ pub const ADJUSTMENTS: engine::storage::Table = engine::table! {
     primary_key: [org_id, form, year, month, column_key, line],
 };
 /// A table of the module `statements`.
-pub const CATEGORIES: engine::storage::Table = engine::table! {
+pub const CATEGORIES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: categories,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -59,7 +58,7 @@ pub const CATEGORIES: engine::storage::Table = engine::table! {
     primary_key: [org_id, year],
 };
 /// A table of the module `statements`.
-pub const COMPARATIVES: engine::storage::Table = engine::table! {
+pub const COMPARATIVES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: comparatives,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -80,7 +79,7 @@ pub const COMPARATIVES: engine::storage::Table = engine::table! {
     primary_key: [org_id, form, year, month, column_key, line],
 };
 /// A table of the module `statements`.
-pub const MANUAL_LINES: engine::storage::Table = engine::table! {
+pub const MANUAL_LINES: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: manual_lines,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -95,7 +94,7 @@ pub const MANUAL_LINES: engine::storage::Table = engine::table! {
     primary_key: [org_id, form, year, month, line],
 };
 /// A table of the module `statements`.
-pub const RUNS: engine::storage::Table = engine::table! {
+pub const RUNS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: runs,
     columns: {
         id: Text [pk],
@@ -115,7 +114,7 @@ pub const RUNS: engine::storage::Table = engine::table! {
     ],
 };
 /// A table of the module `statements`.
-pub const SHARE_EVENTS: engine::storage::Table = engine::table! {
+pub const SHARE_EVENTS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: share_events,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],
@@ -128,7 +127,7 @@ pub const SHARE_EVENTS: engine::storage::Table = engine::table! {
     primary_key: [org_id, line_no],
 };
 /// A table of the module `statements`.
-pub const SHARE_SETTINGS: engine::storage::Table = engine::table! {
+pub const SHARE_SETTINGS: module_sdk_ledger::own::Table = module_sdk_ledger::table! {
     tier: Primary, owner: statements, entity: share_settings,
     columns: {
         org_id: Text [references(pri_core_catalog_items(id))],

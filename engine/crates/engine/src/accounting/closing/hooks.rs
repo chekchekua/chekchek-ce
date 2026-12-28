@@ -21,6 +21,10 @@
 //!   financial statements are filed; reopening a month of such a year, or moving the lock date into
 //!   it, requires a reason ([`super::filed_year`]). Without a provider no year counts as filed.
 //!
+//! * port [`FiledReports`] (`m.contribute::<dyn FiledReports>(…)`): the reports marked as filed,
+//!   which the plan of a re-closing names ([`super::plan`]), and the last one given of the kinds a
+//!   changed rule concerns ([`FiledReports::given`]). Without a provider nothing is filed.
+//!
 //! The three extension points are `Many`, each with its own trait and no optional method: a
 //! contribution to a point provides everything the point needs (an input without its place in the
 //! fingerprint does not compile), so the core cannot miss a part a module forgot to switch on. The
@@ -34,7 +38,7 @@ use serde_json::Value;
 use crate::app::{App, AppBuilder, Contribution, CoreBuilder, Many, Point};
 use crate::error::Result;
 use crate::platform::closing::{Diagnostic, Link};
-use crate::posting::PostingReads;
+use crate::posting::{BoundedReads, PostingReads};
 
 /// A table of a module in the fingerprint of the closing (a contribution to [`ClosingInputs`]).
 /// It reads only.
@@ -368,6 +372,58 @@ pub trait FiledStatements: Send + Sync {
         ctx: &dyn PostingReads,
         org: &Id,
     ) -> Result<std::collections::BTreeSet<i32>>;
+}
+
+/// A report marked as filed, in the words of the accountant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiledReport {
+    /// The name of the form.
+    pub title: String,
+    /// The reporting period: «I квартал 2027».
+    pub period: String,
+}
+
+/// A report given to the tax office, or made for it: it keeps the rules its figures were made by
+/// ([`crate::rule_start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenReport {
+    /// The code of the form.
+    pub form: String,
+    /// The name of the form.
+    pub title: String,
+    /// The reporting period: «I квартал 2027».
+    pub period: String,
+    /// The last day of the period.
+    pub end: NaiveDate,
+    /// Filed: by a receipt or the mark of the accountant. Otherwise its file is only exported.
+    pub filed: bool,
+    /// The day of the last exported file; `None` for a report marked without a file.
+    pub exported_on: Option<NaiveDate>,
+}
+
+/// The port for the filed regulated reports (provided by the journal of submissions, `regforms`).
+/// Closing a month again changes the figures its reports were drawn up from, and a filed report
+/// stays as it was filed: the plan of the closing names such reports, and an error in them is
+/// corrected by an amending return (п. 50.1 ПКУ).
+#[engine_macros::scoped]
+pub trait FiledReports: Send + Sync {
+    /// The reports of `org` marked as filed whose period ends in `from` or later, by the end of
+    /// the period; a rejected report and a file without a receipt are not among them.
+    fn filed_since(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        from: Period,
+    ) -> Result<Vec<FiledReport>>;
+
+    /// The reports of `org` of the kinds `kinds` that were given: marked as filed, or exported and
+    /// not rejected; by the end of the period.
+    fn given(
+        &self,
+        ctx: &dyn BoundedReads,
+        org: &Id,
+        kinds: &[crate::rule_start::GivenIn],
+    ) -> Result<Vec<GivenReport>>;
 }
 
 #[cfg(test)]

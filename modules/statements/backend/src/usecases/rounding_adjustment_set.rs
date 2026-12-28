@@ -3,14 +3,14 @@
 //! apportion a difference (diagnostic `rounding_residual`). `delta: 0` removes the correction.
 
 use chrono::Datelike;
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::model::edition;
 use crate::queries::store::{self, Adjustment, ComparativeColumn};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetRoundingAdjustmentInput {
         org: ["required", "uuid"],
@@ -25,7 +25,7 @@ engine::input! {
 
 /// The form column of the corrected line (`column`): the balance at the beginning and end of the
 /// year, the period, and the same period of the previous year.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 pub enum AdjustedColumn {
     #[value(code = ComparativeColumn::Begin.code())]
     Begin,
@@ -55,7 +55,8 @@ impl Command for RoundingAdjustmentSet {
         ("reason", "Причина"),
     ];
     /// The journal group: a setting of the statements.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     type Input = SetRoundingAdjustmentInput;
     /// It writes a rounding correction of a line.
     const EFFECT: WriteEffect = WriteEffect::Reporting;
@@ -64,7 +65,7 @@ impl Command for RoundingAdjustmentSet {
     type Output = super::FormYear;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Vec<Adjustment>>()
+        module_sdk_ledger::usecase::result_schema_of::<Vec<Adjustment>>()
     }
 
     fn respond(&self, done: &super::FormYear, ctx: &dyn InteractiveReads) -> Result<Value> {

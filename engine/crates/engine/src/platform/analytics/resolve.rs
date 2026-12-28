@@ -102,6 +102,13 @@ impl TypeFacts {
     }
 }
 
+/// The objects of a contract for a document ([`AnalyticsPort::contract_objects`]).
+pub(crate) type ContractObjects = fn(
+    &dyn crate::posting::BoundedReads,
+    &crate::document::Document,
+    contract: &Id,
+) -> Result<Vec<(AnalyticTypeCode, Id)>>;
+
 /// What the accounting core provides to the decomposition (an application extension slot, like the
 /// entry rules): the ceiling of an account of its chart and a type's facts from its catalog «Види
 /// аналітики». The platform does not know the chart of Інструкція № 291.
@@ -112,6 +119,11 @@ pub(crate) struct AnalyticsPort {
         fn(&dyn crate::posting::BoundedReads, &AnalyticTypeCode) -> Result<Option<TypeFacts>>,
     /// The catalog of the types' own lists (`analytic_object`).
     pub(crate) object_catalog: &'static str,
+    /// The working objects of the own lists of the organization of a document tied to a contract with a
+    /// customer, with the codes of their types: the project a sale under the contract belongs to.
+    pub(crate) contract_objects: ContractObjects,
+    /// The contract with the customer that an object is tied to.
+    pub(crate) contract_of: fn(&dyn crate::posting::BoundedReads, &Id) -> Result<Option<Id>>,
     /// Whether `values` (a cost address) name an expense that the closing allocates between cost
     /// objects, an overhead item (НП(С)БО 16 п. 16). «Розподілити рядок» warns against splitting it
     /// between cost objects by a row.
@@ -125,6 +137,23 @@ pub(crate) struct AnalyticsPortSlot(pub(crate) Option<AnalyticsPort>);
 /// The application's port, if the accounting core registered one.
 pub(crate) fn port_of(app: &crate::app::App) -> Option<&AnalyticsPort> {
     app.slot::<AnalyticsPortSlot>().and_then(|s| s.0.as_ref())
+}
+
+/// Whether a value of the type `ty` goes to a side of `account` in `org` on `date`: the account has
+/// its subconto, or the rules of the organization keep the type there. A document asks before it
+/// fills a value itself: the value of a type that is not kept would refuse the document.
+pub fn kept_on(
+    r: &dyn crate::posting::BoundedReads,
+    org: &Id,
+    date: NaiveDate,
+    account: &Account,
+    ty: &str,
+) -> Result<bool> {
+    let Some(port) = port_of(r.app()) else {
+        return Ok(false);
+    };
+    let rules = OrgAnalytics::read(r, port, org, date)?;
+    Ok(rules.takes(port, &r.chart()?, account.code(), ty))
 }
 
 /// An organization's analytics at a date: the rules in force of the enabled types, each with its

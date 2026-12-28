@@ -11,6 +11,7 @@ pub mod journal;
 mod ledger;
 pub mod params;
 pub mod policy_order;
+mod quantities;
 pub mod registers356;
 
 pub use base::{

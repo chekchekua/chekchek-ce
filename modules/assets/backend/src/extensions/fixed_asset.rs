@@ -1,4 +1,5 @@
-//! Depreciation on the core card of a fixed asset (`fixed_asset`, `engine::assets`; the extensions
+//! Depreciation on the core card of a fixed asset (`fixed_asset`, `module_sdk_ledger::assets`; the
+//! extensions
 //! `Of<FixedAsset>`): the module's fields in their two places on the card, the derived data written
 //! on save, the rules of the card, the account that is fixed once the asset is in use and the place
 //! of the card in the section of the module.
@@ -15,17 +16,19 @@
 //! The fields, the rules and the history themselves are the model of the module
 //! (`crate::model::catalogs::fixed_asset`); this file only puts them on the card.
 
-use engine::analytics::DraftAddress;
-use engine::assets::{FixedAsset, FixedAssetData};
-use engine::extension::{
+use module_sdk_ledger::analytics::DraftAddress;
+use module_sdk_ledger::analytics::address_history::AddressRow;
+use module_sdk_ledger::assets::{FixedAsset, FixedAssetData};
+use module_sdk_ledger::extension::{
     Anchor, Checks, Draft, ExtDecl, ExtRow, Extension, Of, Phase, Read, States, TargetField, Values,
 };
-use engine::field_states::FieldState;
-use engine::kinds::ExpenseItem;
-use engine::meta::{FieldKind, FieldMeta};
-use engine::prelude::*;
-use engine::typed::Kind as _;
-use engine::typed::{
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::meta::{FieldKind, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind as _;
+use module_sdk_ledger::typed::{
     DataTables, DocTables, FieldId, FieldKey, FieldSet, FieldValue, NoTables, Ref, TableId,
     TypedRow,
 };
@@ -33,15 +36,15 @@ use engine::typed::{
 use crate::domain::method::{Method, MnmaMethod};
 use crate::model::SECTION;
 use crate::model::catalogs::fixed_asset::{
-    DepreciationAccountField, DepreciationFields, EXPENSE_HISTORY_TABLE, EstimateRow, ExpenseRow,
-    HISTORY_TABLE, estimate_history, expense_history, validate,
+    DepreciationAccountField, DepreciationFields, EstimateRow, HISTORY_TABLE, estimate_history,
+    expense_history, validate,
 };
 use crate::model::groups::{self, GroupKind};
 use crate::model::norms;
 use crate::model::policy::AssetsPolicy;
 use crate::queries::state;
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 /// «Рахунок зносу» for the class of the account (131: fixed assets, 132: other non-current tangible
 /// assets, 133: intangible assets), placed after «Рахунок обліку» and computed on save.
@@ -74,7 +77,7 @@ pub struct EstimateTables {
         label = "Зміни рахунку витрат на амортизацію",
         rename = "expenseHistory"
     )]
-    pub expense_history: Vec<ExpenseRow>,
+    pub expense_history: Vec<AddressRow>,
 }
 
 /// Why the account of an asset in operation is read-only (`fieldStates.account.hint`).
@@ -96,10 +99,14 @@ impl Extension for DepreciationOfAsset {
     type Tables = EstimateTables;
     const ANCHOR: Anchor = Anchor::After(FixedAssetData::F.expense.name());
     /// The rules of the card refer to accounts of the core card (the account of the class, the cost
-    /// address of the depreciation).
+    /// address of the depreciation) and to «Рахунок капітальних інвестицій» of
+    /// [`DepreciationAccountOfAsset`].
     const GUARDS: &'static [TargetField<Of<FixedAsset>>] = &[
         TargetField::owner(FixedAssetData::F.account),
         TargetField::owner(FixedAssetData::F.expense),
+        TargetField::extension::<DepreciationAccountOfAsset, _>(
+            DepreciationAccountField::F.capital_account,
+        ),
     ];
 
     fn declare(d: &mut ExtDecl<'_, Self>) {
@@ -135,16 +142,8 @@ impl Extension for DepreciationOfAsset {
         estimate_history::track(r, &mut card, decided)?;
         // A change of the cost address of an asset with depreciation accrued applies from the first
         // month not depreciated yet.
-        expense_history::track(r, &mut card)?;
-        match card.data.read(stored_table(EXPENSE_HISTORY_TABLE))? {
-            Some(_) => ext.set_rows(
-                EstimateTables::F.expense_history,
-                card.data
-                    .table_rows(EXPENSE_HISTORY_TABLE)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            ),
+        match expense_history::track(r, &card)?.rows() {
+            Some(rows) => ext.set_rows(EstimateTables::F.expense_history, rows),
             None => ext.unset_rows(EstimateTables::F.expense_history),
         }
         // The history as `track` left it: kept from the stored card, rewritten or removed.
@@ -166,7 +165,7 @@ impl Extension for DepreciationOfAsset {
     /// accounts of the core card it guards. A message about the card as a whole (an unreadable
     /// card) is the error of the save as it is.
     fn check(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         phase: Phase,
@@ -181,7 +180,7 @@ impl Extension for DepreciationOfAsset {
             // life of a year or less let through.
             Phase::Edit => {
                 // A tax method, or a term of an intangible asset, that differs from the accounting
-                // one is the accountant's choice (a provisional decision).
+                // one is the accountant's choice.
                 if let Some(note) = validate::tax_method_note(r, &on.item)? {
                     out.notice(
                         Notice::new(AssetsNotice::TaxMethodDiffers, note)
@@ -247,7 +246,7 @@ impl Extension for DepreciationOfAsset {
     /// The account of an asset that has been put into operation cannot change (`check`): the
     /// change is a disposal and a new receipt.
     fn states(
-        r: &dyn engine::BoundedReads,
+        r: &dyn module_sdk_ledger::BoundedReads,
         on: &Read<Self>,
         _ext: &Draft<Self>,
         out: &mut States<Self>,
@@ -340,6 +339,7 @@ fn policy_mnma_method(r: &dyn PostingReads, item: &CatalogItem) -> Result<Option
     } else {
         state::usage(r, &org, Ref::new(item.id), state::far_future())?.commissioned_on
     };
+    // now: a card not in use yet shows the policy of today; the commissioning applies its own.
     let on_date = commissioned.unwrap_or_else(|| r.app().today());
     Ok(Some(AssetsPolicy::for_org(r, &org, on_date)?.mnma_method))
 }
@@ -424,7 +424,10 @@ fn report(out: &mut Checks<DepreciationOfAsset>, messages: Vec<FieldError>) -> R
     Ok(())
 }
 
-/// The rule of «Метод амортизації (податковий облік)» (`engine::meta::derived`).
+/// The rule of «Податкова група»: the one named as the account ([`groups::group_named_as`]).
+pub const TAX_GROUP: &str = "assets.taxGroup";
+
+/// The rule of «Метод амортизації (податковий облік)» (`module_sdk_ledger::meta::derived`).
 pub const TAX_METHOD: &str = "assets.taxMethod";
 
 /// The tax method of a card until the accountant changes it ([`TAX_METHOD`]). A low-value asset in
@@ -434,8 +437,8 @@ pub const TAX_METHOD: &str = "assets.taxMethod";
 /// depreciation starts). For an asset of a tax group of a one-off write-off there is nothing to
 /// derive.
 fn tax_method(
-    ctx: &dyn engine::BoundedReads,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let one_off = account_class(s.header)?.is_some_and(|c| c.one_off);
     // saturate(input): a derive rule reads a form, a card or a draft before it is saved; the
@@ -452,12 +455,11 @@ fn tax_method(
     if one_off {
         return Ok(Some(Method::StraightLine.write_value()));
     }
+    // now: a card has no date of its own, so the form asks about today; the rule of the card asks
+    // again on the day the depreciation starts.
+    let on = s.date.unwrap_or_else(|| ctx.app().today());
     Ok(match draft.method {
-        Some(m)
-            if m != Method::Production
-                // saturate: a card has no date of its own, so today is used
-                || norms::tax_production_allowed(ctx, s.date.unwrap_or(ctx.app().today()))? =>
-        {
+        Some(m) if m != Method::Production || norms::tax_production_allowed(ctx, on)? => {
             Some(m.write_value())
         }
         _ => None,
@@ -490,8 +492,8 @@ fn one_off_kinds(data: &Row) -> Result<(bool, bool)> {
 /// group (on the single tax this is explained under the field), otherwise the accounting one as
 /// entered. A low-value asset or a tax group of a one-off write-off keeps the term the card holds.
 fn tax_useful_life(
-    ctx: &dyn engine::BoundedReads,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<Value>> {
     let (one_off, tax_one_off) = one_off_kinds(s.header)?;
     if one_off || tax_one_off {
@@ -525,7 +527,9 @@ fn tax_useful_life(
 /// національних положень»; НП(С)БО 7 п. 4). A low-value asset in accounting with a tax group of a
 /// fixed asset has none (a provisional decision), and for a tax group of a one-off write-off there
 /// is nothing to derive. A value typed over it stays, and the rule of the card rejects it.
-fn tax_residual_value(s: &engine::meta::derived::DeriveScope<'_>) -> Result<Option<Value>> {
+fn tax_residual_value(
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
+) -> Result<Option<Value>> {
     Ok(match one_off_kinds(s.header)? {
         // The accounting value as an amount (the same normalized JSON the card stores). If there is
         // none, nothing is derived (a value the rule gave before is removed).
@@ -534,7 +538,7 @@ fn tax_residual_value(s: &engine::meta::derived::DeriveScope<'_>) -> Result<Opti
             // the generic check on save reports a malformed field
             .value
             .residual_value
-            .map(|v| engine::typed::FieldValue::write_value(&v)),
+            .map(|v| FieldValue::write_value(&v)),
         // A low-value asset in accounting with a tax group of a fixed asset has none.
         (true, false) => None,
         // A tax group of a one-off write-off keeps the value the card holds.
@@ -545,27 +549,36 @@ fn tax_residual_value(s: &engine::meta::derived::DeriveScope<'_>) -> Result<Opti
 /// Registers the rules of the derived fields of the card.
 pub(crate) fn register_derived(m: &mut ModuleBuilder<'_>) {
     m.derive_rule(
+        TAX_GROUP,
+        derived::or_undecided(
+            |_ctx: &module_sdk_ledger::ReadCtx<'_>, s: &derived::DeriveScope<'_>| {
+                let account = s.header.read(FixedAssetData::F.account)?;
+                Ok(account
+                    .and_then(|a| groups::group_named_as(a.code()))
+                    .map(|group| Value::String(group.to_string())))
+            },
+        ),
+    );
+    m.derive_rule(
         TAX_USEFUL_LIFE,
-        engine::meta::derived::or_gone(
-            |ctx: &engine::ReadCtx<'_>, s: &engine::meta::derived::DeriveScope<'_>| {
+        derived::or_gone(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &derived::DeriveScope<'_>| {
                 tax_useful_life(ctx, s)
             },
         ),
     );
     m.derive_rule(
         TAX_RESIDUAL_VALUE,
-        engine::meta::derived::or_gone(
-            |_ctx: &engine::ReadCtx<'_>, s: &engine::meta::derived::DeriveScope<'_>| {
+        derived::or_gone(
+            |_ctx: &module_sdk_ledger::ReadCtx<'_>, s: &derived::DeriveScope<'_>| {
                 tax_residual_value(s)
             },
         ),
     );
     m.derive_rule(
         TAX_METHOD,
-        engine::meta::derived::or_gone(
-            |ctx: &engine::ReadCtx<'_>, s: &engine::meta::derived::DeriveScope<'_>| {
-                tax_method(ctx, s)
-            },
+        derived::or_gone(
+            |ctx: &module_sdk_ledger::ReadCtx<'_>, s: &derived::DeriveScope<'_>| tax_method(ctx, s),
         ),
     );
 }
@@ -584,13 +597,13 @@ pub fn depreciation_item_part() -> String {
 /// depreciation is charged to (all of them keep the item). Another account is an error of the card,
 /// not a place for the item, so nothing is derived. An item the accountant chose stays.
 pub(crate) fn derive_depreciation_item(
-    ctx: &engine::ReadCtx<'_>,
-    s: &engine::meta::derived::DeriveScope<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
+    s: &module_sdk_ledger::meta::derived::DeriveScope<'_>,
 ) -> Result<Option<serde_json::Value>> {
     if !s
         .header
         .address_account(FixedAssetData::F.expense)
-        .is_some_and(|a| engine::assets::EXPENSE_ACCOUNTS.contains(&a))
+        .is_some_and(|a| module_sdk_ledger::assets::EXPENSE_ACCOUNTS.contains(&a))
     {
         return Ok(None);
     }

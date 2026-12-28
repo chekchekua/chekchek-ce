@@ -1,7 +1,8 @@
-//! Shops kept at sale prices in trade documents, through the port `engine::stock::RetailPricing` of
-//! the retail module: that module recognises the shop, gives its retail price and receives the
-//! goods (the revaluation at a new price, the markup, its register), so trade knows neither its
-//! catalog nor its registers. Without a provider of the port there are no such shops.
+//! Shops kept at sale prices in trade documents, through the port
+//! `module_sdk_ledger::stock::RetailPricing` of the retail module: that module recognises the shop,
+//! gives its retail price and receives the goods (the revaluation at a new price, the markup, its
+//! register), so trade knows neither its catalog nor its registers. Without a provider of the port
+//! there are no such shops.
 //!
 //! Goods of such a shop are kept on 282 «Товари в торгівлі» at sale prices with the trade markup on
 //! 285 «Торгова націнка» (Інструкція 291, рахунки 282, 285; П(С)БО 9 п. 22):
@@ -13,26 +14,26 @@
 //!   rejected ([`refuse_sale_store`]): the shop sells through the Z-reports of `mod-retail`, and
 //!   returns go through its documents.
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::RetailPricing;
-use engine::typed::{FieldId, Ref};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::RetailPricing;
+use module_sdk_ledger::typed::{FieldId, Ref};
 
-pub use engine::stock::{RETAIL_GOODS as GOODS_IN_TRADE, SaleStore};
+pub use module_sdk_ledger::stock::{RETAIL_GOODS as GOODS_IN_TRADE, SaleStore};
 
 /// The shop at sale prices on a warehouse of an organization, if any.
 pub fn sale_store(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: &Ref<Warehouse>,
 ) -> Result<Option<SaleStore>> {
-    engine::stock::retail::sale_store(ctx, org, warehouse)
+    module_sdk_ledger::stock::retail::sale_store(ctx, org, warehouse)
 }
 
 /// The current retail price of an item in the shop on a warehouse (the price set on or before
 /// `date`).
 pub fn shop_price(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: &Ref<Warehouse>,
     item: &Ref<Item>,
@@ -69,7 +70,7 @@ pub fn refused(doc_type: &str, store: &SaleStore) -> String {
 /// Rejects a trade document on a warehouse that is a shop at sale prices, with the error on the
 /// warehouse field `field` of the `org` document of type `doc_type`.
 pub fn refuse_sale_store(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     doc_type: &str,
     field: FieldId<Ref<Warehouse>, impl Sized>,

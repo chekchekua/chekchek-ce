@@ -1,11 +1,11 @@
 //! `assets.depreciationSchedule.get {asset, date?}` — the planned depreciation by months over the useful life, in
 //! accounting and tax terms.
 
-use engine::access::CatAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
-use engine::usecase::Target;
+use module_sdk_ledger::access::CatAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
+use module_sdk_ledger::usecase::Target;
 
 use super::card_get::AssetDateInput;
 use crate::queries::schedule::{Schedule, schedule};
@@ -24,18 +24,18 @@ impl Query for DepreciationScheduleGet {
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
     /// A fast read: the card, the movements of the asset by its key, the entries of the
     /// asset by the index of the subconto and the balances from the folds.
-    type Speed = engine::usecase::Fast;
+    type Speed = module_sdk_ledger::usecase::Fast;
     type Input = AssetDateInput;
     type Output = Schedule;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
     fn execute(
         &self,
         input: AssetDateInput,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
     ) -> Result<Schedule> {
         schedule(ctx, &input.asset, input.date.map(Valid::into_inner))
     }

@@ -58,6 +58,10 @@ pub const MODULES: &[Entry] = &[
         registration: Registration::Module(&mod_consignment::ConsignmentModule),
     },
     Entry {
+        krate: "mod-excise",
+        registration: Registration::Module(&mod_excise::ExciseModule),
+    },
+    Entry {
         krate: "mod-statements",
         registration: Registration::Module(&mod_statements::StatementsModule),
     },

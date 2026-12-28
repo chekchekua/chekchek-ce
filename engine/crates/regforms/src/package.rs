@@ -7,10 +7,11 @@ use kernel::{Amount, Id, Period};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::blank::{GraphSpec, LineTag, TableSpec};
+use crate::blank::{GraphSpec, LeftEmpty, LineTag, OpenCells, TableSpec};
 use crate::checks::Check;
 use crate::document::{DocState, FieldSpec, FormData};
 use crate::format::XmlFormat;
+use crate::forms::Int;
 use crate::period::ReportPeriod;
 use crate::schemas;
 use crate::tax_office::TaxOffice;
@@ -20,6 +21,22 @@ use engine::Error;
 use engine::calendar::{FilingPeriod, NormCalendar, StatCalendarRow};
 use engine::norms::{Norm, NormList, NormSwitch, NotInForce};
 use kernel::TaxPeriodKind;
+
+/// The cards of a catalog a form is made for ([`FormPackage::per_card`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "RegformCardBasis")]
+pub struct CardBasis {
+    /// The catalog type.
+    pub catalog: String,
+    /// The field of the card and its value the form is made for (`kind`, `GIG`).
+    pub field: String,
+    pub value: String,
+    /// What such a card is, for the user («Гіг-контракт»).
+    pub label: String,
+    /// The field with the date of the card: its month is the period of the form.
+    pub date_field: String,
+}
 
 /// Description of a DPS or Derzhstat form as data: code, format, periods, validity, annexes,
 /// field descriptions and arithmetic controls. The XSD (and with it `C_DOC`, `C_DOC_SUB`, `C_DOC_VER` and the order of
@@ -53,6 +70,11 @@ pub struct FormPackage {
     /// request must name it (`document`). The value is the document type, for the client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_document: Option<String>,
+    /// The cards of a catalog that are the basis of the form instead of the document, if any: the
+    /// notice of hire is made for the order on hiring and for the card of a gig contract. The
+    /// request names the card in `document`, and the journal keeps it as the source document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_card: Option<CardBasis>,
     /// A document-based form that goes into the monthly ZIP of documents for the software that
     /// signs and registers them (M.E.Doc; `regforms.documents.export`): ЄРПН tax invoices and
     /// adjustments, but not a hiring notice or a clarifying calculation, which are filed on their
@@ -74,6 +96,16 @@ pub struct FormPackage {
     /// The names of the line columns by form code ([`GraphSpec`]).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub graphs: BTreeMap<String, Vec<GraphSpec>>,
+    /// The cells the program never fills, with the reasons, by form code
+    /// ([`FormPackage::leaves_empty`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub left_empty: BTreeMap<String, Vec<LeftEmpty>>,
+    /// The cells the form asks for and the program does not fill yet, by form code
+    /// ([`FormPackage::open_cells`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub open: BTreeMap<String, Vec<OpenCells>>,
     /// Arithmetic and cross-form controls.
     pub checks: Vec<Check>,
     /// Fill the standard header fields of the body from the organization card and the request
@@ -91,6 +123,10 @@ pub struct FormPackage {
     /// document per period (and `C_DOC_CNT`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keyed_by: Vec<String>,
+    /// The parameter that marks a copy of the return for another office
+    /// ([`FormPackage::copies_keyed_by`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_param: Option<String>,
     /// A document-based form ([`FormPackage::per_document`]) of which a period may have several,
     /// each a separate document that does not replace another. Example: the hiring notice J3001005,
     /// since постанова КМУ № 413 requires a notice for every hire. Otherwise the notice for a
@@ -154,6 +190,16 @@ pub struct FormPackage {
     #[serde(skip)]
     #[schemars(skip)]
     pub filed_for: Option<FiledFor>,
+    /// The first day a period of the organization takes in, when it may be earlier than the first
+    /// day of the month or quarter in the header ([`FormPackage::period_starts_by`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub period_start: Option<PeriodStart>,
+    /// What the module writes down when a package of the form is exported
+    /// ([`FormPackage::when_exported`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub on_export: Option<OnExport>,
     /// The module that contributed the form, set by the registry ([`crate::registry::RegForms`]).
     /// [`FormPackage::files_period`] runs the [`FormPackage::filed_for`] rule as that module,
     /// because the rule reads the module's tables (the module table guard).
@@ -165,6 +211,10 @@ pub struct FormPackage {
     #[serde(skip)]
     #[schemars(skip)]
     pub payments: Vec<TaxPayment>,
+    /// The taxes due with the payouts of the income ([`FormPackage::due_with_payouts`]).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub payout_taxes: Option<PayoutTaxes>,
     /// How an annual form handles a year whose books started after 1 January
     /// ([`FormPackage::from_year_start`]); `None` for a form within a year.
     #[serde(skip)]
@@ -175,6 +225,14 @@ pub struct FormPackage {
 /// Whether the organization files the form for a period (`true` if it does): the rule of the module
 /// that owns the form ([`FormPackage::filed_for`]). Must not write.
 pub type FiledFor = fn(&engine::ReadCtx<'_>, &Id, &ReportPeriod) -> engine::Result<bool>;
+
+/// The first day the return of a period takes in: the rule of the module that owns the form
+/// ([`FormPackage::period_starts_by`]). Must not write.
+pub type PeriodStart = fn(&engine::ReadCtx<'_>, &Id, &ReportPeriod) -> engine::Result<NaiveDate>;
+
+/// What the module that owns the form writes down when its package for a period is exported
+/// ([`FormPackage::when_exported`]). The package is in the journal of submissions already.
+pub type OnExport = fn(&mut engine::WriteCtx<'_>, &Id, &ReportPeriod) -> engine::Result<()>;
 
 /// A tax the form declares, paid by the term [`PayTerm`] counted from its period
 /// ([`FormPackage::pays`]).
@@ -191,6 +249,25 @@ pub struct TaxPayment {
     /// The sum as the return itself makes it, when it is not the rounded accrual of the books
     /// ([`FormPackage::pays_as_declared`]).
     pub declared: Option<DeclaredNet>,
+    /// The entries of the books that the return takes into another period than their date
+    /// ([`FormPackage::accruals_moved_by`]).
+    pub moved: Option<MovedAccruals>,
+    /// The tax is owed by the months of a longer reporting period
+    /// ([`FormPackage::pays_by_months`]): each month has its own sum and last day.
+    pub by_months: bool,
+}
+
+impl TaxPayment {
+    /// The periods the tax is owed for within the form's `period`: its months, or the period.
+    pub(crate) fn periods_of(&self, period: &ReportPeriod) -> Vec<ReportPeriod> {
+        if !self.by_months {
+            return vec![*period];
+        }
+        Period::of(period.first_day())
+            .through(period.end())
+            .map(ReportPeriod::month)
+            .collect()
+    }
 }
 
 /// The net a return declares for its period — liabilities less the credit, a negative value of an
@@ -199,6 +276,39 @@ pub struct TaxPayment {
 /// it (the books hold an entry it does not know): the rounded accrual is taken. Must not write.
 pub type DeclaredNet =
     fn(&engine::ReadCtx<'_>, &Id, &ReportPeriod, Amount) -> engine::Result<Option<Amount>>;
+
+/// The part of a withheld tax that goes to the budget with the payout of its income (пп. 168.1.2,
+/// 168.1.4 ПКУ), not by the term of the return.
+#[derive(Debug, Clone)]
+pub struct PayoutTax {
+    pub tax: engine::accounting::catalogs::Predefined<engine::kinds::Tax>,
+    /// The month the tax was accrued in.
+    pub month: Period,
+    /// The last day to transfer it.
+    pub due: NaiveDate,
+    pub amount: Amount,
+}
+
+/// The taxes an organization withheld from the income it paid out, by the terms of the payouts: the
+/// rule of the module that owns the form ([`FormPackage::due_with_payouts`]). Must not write.
+pub type PayoutTaxes = fn(&engine::ReadCtx<'_>, &Id) -> engine::Result<Vec<PayoutTax>>;
+
+/// An accrual that the books date by one day and the return declares by another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovedAccrual {
+    /// The date of the entry.
+    pub booked: NaiveDate,
+    /// The day that gives the reporting period of the return.
+    pub declared: NaiveDate,
+    /// What the entry adds to the tax to pay (negative: it lowers the tax).
+    pub net: Amount,
+}
+
+/// The accruals of an organization with the entry dated from the first to the second day that the
+/// return declares in another month: the rule of the module that owns the form
+/// ([`FormPackage::accruals_moved_by`]). Must not write.
+pub type MovedAccruals =
+    fn(&engine::ReadCtx<'_>, &Id, NaiveDate, NaiveDate) -> engine::Result<Vec<MovedAccrual>>;
 
 /// When a tax declared by a form is paid.
 #[derive(Debug, Clone, Copy)]
@@ -388,17 +498,21 @@ impl FormPackage {
             valid_from: None,
             valid_to: None,
             per_document: None,
+            per_card: None,
             monthly_batch: false,
             annexes: Vec::new(),
             linked: Vec::new(),
             fields: BTreeMap::new(),
             tables: BTreeMap::new(),
             graphs: BTreeMap::new(),
+            left_empty: BTreeMap::new(),
+            open: BTreeMap::new(),
             checks: Vec::new(),
             auto_fill: true,
             no_deadline: false,
             source: None,
             keyed_by: Vec::new(),
+            copy_param: None,
             keyed_by_document: false,
             params: Vec::new(),
             head_state: None,
@@ -410,8 +524,11 @@ impl FormPackage {
             filed_when: Vec::new(),
             own_calendar: false,
             filed_for: None,
+            period_start: None,
+            on_export: None,
             owner: None,
             payments: Vec::new(),
+            payout_taxes: None,
             year_start: None,
         }
     }
@@ -427,6 +544,48 @@ impl FormPackage {
     pub fn filed_for(mut self, rule: FiledFor) -> Self {
         self.filed_for = Some(rule);
         self
+    }
+
+    /// A period may start before the month or quarter of its header: the first period of a payer
+    /// (see [`PeriodStart`]).
+    pub fn period_starts_by(mut self, rule: PeriodStart) -> Self {
+        self.period_start = Some(rule);
+        self
+    }
+
+    /// The module keeps a choice that the exported file has made (see [`OnExport`]).
+    pub fn when_exported(mut self, rule: OnExport) -> Self {
+        self.on_export = Some(rule);
+        self
+    }
+
+    /// Runs the rule of [`FormPackage::when_exported`] as the module that contributed the form.
+    pub(crate) fn exported(
+        &self,
+        ctx: &mut engine::WriteCtx<'_>,
+        org: &Id,
+        period: &ReportPeriod,
+    ) -> engine::Result<()> {
+        match (self.on_export, self.owner) {
+            (None, _) => Ok(()),
+            (Some(rule), Some(owner)) => owner.run(|| rule(ctx, org, period)),
+            (Some(rule), None) => rule(ctx, org, period),
+        }
+    }
+
+    /// The first day the return of `period` takes in, under its module's rule ([`PeriodStart`];
+    /// without a rule, the first day of the period).
+    pub(crate) fn first_day_of(
+        &self,
+        ctx: &engine::ReadCtx<'_>,
+        org: &Id,
+        period: &ReportPeriod,
+    ) -> engine::Result<NaiveDate> {
+        match (self.period_start, self.owner) {
+            (None, _) => Ok(period.first_day()),
+            (Some(rule), Some(owner)) => owner.run(|| rule(ctx, org, period)),
+            (Some(rule), None) => rule(ctx, org, period),
+        }
     }
 
     /// Whether `org` files the form for `period` under its module's rule ([`FiledFor`]; without a
@@ -455,6 +614,29 @@ impl FormPackage {
             term,
             whole_hryvnias: false,
             declared: None,
+            moved: None,
+            by_months: false,
+        });
+        self
+    }
+
+    /// The form declares `tax` for a quarter with its months, and each month is owed by its own
+    /// term: a ФОП-роботодавець files F0500111 once a quarter («з розбивкою по місяцях звітного
+    /// кварталу», Порядок № 4 розд. I п. 6), but ПДФО and ВЗ accrued and not paid out go to the
+    /// budget in the terms of a monthly period (пп. 168.1.5 ПКУ), and ЄСВ for each month (ч. 8 ст. 9
+    /// Закону № 2464-VI).
+    pub fn pays_by_months(
+        mut self,
+        tax: engine::accounting::catalogs::Predefined<engine::kinds::Tax>,
+        term: PayTerm,
+    ) -> Self {
+        self.payments.push(TaxPayment {
+            tax,
+            term,
+            whole_hryvnias: false,
+            declared: None,
+            moved: None,
+            by_months: true,
         });
         self
     }
@@ -474,6 +656,8 @@ impl FormPackage {
             term,
             whole_hryvnias: true,
             declared: None,
+            moved: None,
+            by_months: false,
         });
         self
     }
@@ -494,8 +678,64 @@ impl FormPackage {
             term,
             whole_hryvnias: true,
             declared: Some(rule),
+            moved: None,
+            by_months: false,
         });
         self
+    }
+
+    /// The taxes of the form withheld from the income paid out are due with the payouts, by `rule`;
+    /// the term of [`FormPackage::pays`] is for the rest.
+    pub fn due_with_payouts(mut self, rule: PayoutTaxes) -> Self {
+        self.payout_taxes = Some(rule);
+        self
+    }
+
+    /// The taxes `org` owes with its payouts, by the rule of the module that owns the form.
+    pub(crate) fn taxes_of_payouts(
+        &self,
+        ctx: &engine::ReadCtx<'_>,
+        org: &Id,
+    ) -> engine::Result<Vec<PayoutTax>> {
+        match (self.payout_taxes, self.owner) {
+            (None, _) => Ok(Vec::new()),
+            (Some(rule), Some(owner)) => owner.run(|| rule(ctx, org)),
+            (Some(rule), None) => rule(ctx, org),
+        }
+    }
+
+    /// The return takes some entries of `tax` into another period than their date, and `rule` names
+    /// them: a decreasing adjustment of VAT registered by the buyer in the next month within the
+    /// term lowers the return of its own month (пп. 192.1.1 ПКУ), while its entry has the date of
+    /// the registration. The payer pays the sum of the return (п. 57.1 ПКУ), so the reporting
+    /// calendar counts them where the return does.
+    pub fn accruals_moved_by(
+        mut self,
+        tax: engine::accounting::catalogs::Predefined<engine::kinds::Tax>,
+        rule: MovedAccruals,
+    ) -> Self {
+        for pay in &mut self.payments {
+            if pay.tax.code() == tax.code() {
+                pay.moved = Some(rule);
+            }
+        }
+        self
+    }
+
+    /// The entries of `pay` dated in `from..=to` that the return declares in another month
+    /// ([`MovedAccruals`]).
+    pub(crate) fn moved_accruals(
+        &self,
+        ctx: &engine::ReadCtx<'_>,
+        org: &Id,
+        pay: &TaxPayment,
+        (from, to): (NaiveDate, NaiveDate),
+    ) -> engine::Result<Vec<MovedAccrual>> {
+        match (pay.moved, self.owner) {
+            (None, _) => Ok(Vec::new()),
+            (Some(rule), Some(owner)) => owner.run(|| rule(ctx, org, from, to)),
+            (Some(rule), None) => rule(ctx, org, from, to),
+        }
     }
 
     /// The net the return of `period` declares for `pay` by the rule of its module
@@ -858,6 +1098,13 @@ impl FormPackage {
         self
     }
 
+    /// The form of a document is made for these cards of a catalog too
+    /// ([`FormPackage::per_card`]).
+    pub fn per_card(mut self, card: CardBasis) -> Self {
+        self.per_card = Some(card);
+        self
+    }
+
     /// The form goes into the monthly ZIP of documents ([`FormPackage::monthly_batch`]).
     pub fn monthly_batch(mut self) -> Self {
         self.monthly_batch = true;
@@ -979,6 +1226,82 @@ impl FormPackage {
             .fold(self, |p, spec| p.field_of(code, spec))
     }
 
+    /// The cells of the form `code` that the program never fills, and why («…, бо …»): a part of the
+    /// form about operations it does not keep, a column only the tax office fills. `cells` are tags
+    /// of the XSD; `*` stands for any characters. A cell that is described or filled after all is a
+    /// problem of the package or an error of the document ([`crate::blank::cells`]).
+    pub fn leaves_empty(mut self, code: &str, cells: &[&str], reason: &str) -> Self {
+        self.left_empty
+            .entry(code.to_string())
+            .or_default()
+            .push(LeftEmpty {
+                tags: cells.iter().map(ToString::to_string).collect(),
+                reason: reason.to_string(),
+            });
+        self
+    }
+
+    /// The cells of the form `code` left empty with a reason.
+    pub fn left_empty(&self, code: &str) -> &[LeftEmpty] {
+        // saturate: a form without such cells has an empty list
+        self.left_empty.get(code).map_or(&[], Vec::as_slice)
+    }
+
+    /// The cells of the form `code` that the official form asks for and the program does not fill
+    /// yet, under their names on the form, and what the program does not do (`note`). Unlike
+    /// [`FormPackage::leaves_empty`] it is a debt, not a decision: the ledger
+    /// `engine/crates/regforms/open-cells.tsv` lists them. A module that starts to fill such a cell
+    /// moves its description to [`FormPackage::field_of`]: a cell filled while open is an error.
+    pub fn open_cells(
+        self,
+        code: &str,
+        note: &str,
+        specs: impl IntoIterator<Item = FieldSpec>,
+    ) -> Self {
+        self.open_group(code, note, specs.into_iter().collect(), None)
+    }
+
+    /// Open cells that are lines of their own ([`FormPackage::open_cells`]): `(tag, line, name)`.
+    pub fn open_lines(self, code: &str, note: &str, lines: &[(&str, &str, &str)]) -> Self {
+        let specs = lines
+            .iter()
+            .map(|(tag, line, label)| FieldSpec::new(tag, line, label));
+        self.open_cells(code, note, specs)
+    }
+
+    /// A table of the form `code` that the program does not fill yet: its columns are open cells
+    /// ([`FormPackage::open_cells`]).
+    pub fn open_table(self, code: &str, note: &str, mut table: TableSpec) -> Self {
+        let specs = std::mem::take(&mut table.specs);
+        self.open_group(code, note, specs, Some(table))
+    }
+
+    fn open_group(
+        mut self,
+        code: &str,
+        note: &str,
+        specs: Vec<FieldSpec>,
+        table: Option<TableSpec>,
+    ) -> Self {
+        self.open
+            .entry(code.to_string())
+            .or_default()
+            .push(OpenCells {
+                specs,
+                table,
+                note: note.to_string(),
+            });
+        self
+    }
+
+    /// The open cells of the form `code`.
+    pub fn open(&self, code: &str) -> &[OpenCells] {
+        match self.open.get(code) {
+            Some(open) => open,
+            None => &[],
+        }
+    }
+
     /// The tables of the form `code`.
     pub fn tables_of(&self, code: &str) -> &[TableSpec] {
         match self.tables.get(code) {
@@ -1051,8 +1374,16 @@ impl FormPackage {
         self
     }
 
+    /// A keyed return may also be filed as a copy to another office (`params.<param>` is true, п.
+    /// 250.8 ПКУ): the copy has its own key, so filing it does not count as filing the return.
+    pub fn copies_keyed_by(mut self, param: &str) -> Self {
+        self.copy_param = Some(param.to_string());
+        self
+    }
+
     /// The submission key of a request: the values of the [`FormPackage::keyed_by`] parameters
-    /// joined by `|`; `None` for a package without a key.
+    /// joined by `|`, with the name of the copy parameter after them for a copy; `None` for a
+    /// package without a key.
     pub fn submission_key(&self, params: &Map<String, Value>) -> Option<String> {
         if self.keyed_by.is_empty() {
             return None;
@@ -1062,7 +1393,13 @@ impl FormPackage {
             Some(Value::String(s)) => s.trim().to_string(),
             Some(v) => v.to_string(),
         };
-        Some(self.keyed_by.iter().map(part).collect::<Vec<_>>().join("|"))
+        let copy = self
+            .copy_param
+            .iter()
+            .filter(|name| params.get(*name) == Some(&Value::Bool(true)))
+            .cloned();
+        let parts: Vec<_> = self.keyed_by.iter().map(part).chain(copy).collect();
+        Some(parts.join("|"))
     }
 
     /// The module report the values of the form come from.
@@ -1206,6 +1543,9 @@ impl FormPackage {
                 "{}: keyed_by_document без per_document — документа в запиті немає",
                 self.code
             ));
+        }
+        if self.per_card.is_some() && self.per_document.is_none() {
+            out.push(format!("{}: per_card без per_document", self.code));
         }
         let main = schemas::embedded(&self.code);
         for a in &self.annexes {
@@ -1364,15 +1704,33 @@ pub struct FillRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission_key: Option<String>,
     /// The last filed (not rejected) document with the same key, with its values: the source of the
-    /// «за даними раніше поданої декларації» lines of a clarifying declaration. Only keyed packages
-    /// get it.
+    /// «за даними раніше поданої декларації» lines of a clarifying declaration. A package without a
+    /// key gets it only for a clarifying declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<crate::previous::PreviousFiling>,
+    /// The registration number of the return a clarifying one corrects («реєстраційний номер у
+    /// контролюючому органі, що уточнюється»): the receipt in the journal of the last filed
+    /// document of the same key, exported or only marked as filed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrected_receipt: Option<String>,
     /// The main form of the package that this form is filled for as a linked form (`LINKED_DOCS`:
     /// the financial statements filed with the profit tax return, п. 46.2 ПКУ); `None` if it is
     /// filed on its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked_to: Option<String>,
+}
+
+impl FillRequest {
+    /// [`FillRequest::corrected_receipt`] of a clarifying return as the cell of the form takes it;
+    /// `None` when the journal has no number or it is not one of digits.
+    pub fn corrected_number(&self) -> Option<Int> {
+        if self.state != DocState::Clarifying {
+            return None;
+        }
+        let number = self.corrected_receipt.as_deref()?.trim();
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Int::code(number))
+    }
 }
 
 /// A finding of a rule of integrity at the gate of the filing ([`Filled::filing`]): made only of an

@@ -24,7 +24,7 @@ use super::{CORE_MODULES, Check, Finding, Mode, finding};
 use crate::app::AppBuilder;
 use crate::platform::meta::workspace::{ActionObject, Actions, SectionRef};
 use crate::platform::review::ReviewRegistry;
-use crate::platform::review::signal::{Counter, Places};
+use crate::platform::review::signal::{Counter, Places, SignalMeta};
 
 /// A finding about the declaration of a workplace fails `build`.
 pub(crate) const MODE: Mode = Mode::Error;
@@ -252,171 +252,218 @@ fn signals(b: &AppBuilder, spaces: &Spaces, out: &mut Vec<Finding>) {
     let Some(registry) = b.slot_ref::<ReviewRegistry>() else {
         return;
     };
-    let of_tests = |module: &str| b.manifests.iter().any(|m| m.code == module && m.of_tests);
-    let catalog = b
-        .slot_ref::<crate::platform::access::catalog::Built>()
-        .map(|c| std::sync::Arc::clone(&c.0));
-    let norm_declared = |code: &str| b.hooks.norm_defs.iter().any(|d| d.code == code);
-    let mut codes: BTreeMap<&str, &str> = BTreeMap::new();
-    // (section, order) → the signal that took it; a signal shown in every section with journals
-    // takes its place in every section
-    let mut orders: BTreeMap<(String, u32), String> = BTreeMap::new();
-    let mut everywhere: BTreeMap<u32, String> = BTreeMap::new();
+    let mut run = Signals {
+        b,
+        spaces,
+        registry,
+        codes: BTreeMap::new(),
+        orders: BTreeMap::new(),
+        everywhere: BTreeMap::new(),
+        out,
+    };
     for e in &registry.signals {
-        let m = &e.meta;
-        let module = m.owner.as_str();
-        let code = m.code.as_str();
-        let subject = format!("signal:{code}");
-        let what = format!("сигнал «{code}»");
+        run.described(&e.meta);
+        run.rights(&e.meta, &e.counter);
+        run.code(&e.meta);
+        run.places(&e.meta);
+    }
+}
+
+/// The findings about the signals.
+struct Signals<'a> {
+    b: &'a AppBuilder,
+    spaces: &'a Spaces,
+    registry: &'a ReviewRegistry,
+    /// Code → the module that declared it.
+    codes: BTreeMap<&'a str, &'a str>,
+    /// (section, order) → the signal that took it; a signal shown in every section with journals
+    /// takes its place in every section.
+    orders: BTreeMap<(String, u32), String>,
+    everywhere: BTreeMap<u32, String>,
+    out: &'a mut Vec<Finding>,
+}
+
+impl<'a> Signals<'a> {
+    fn report(&mut self, check: Check, m: &SignalMeta, what: &str, body: impl std::fmt::Display) {
+        self.out.push(of(
+            check,
+            m.owner.as_str(),
+            format!("signal:{}:{what}", m.code),
+            format!("сигнал «{}»: {body}", m.code),
+        ));
+    }
+
+    /// D16: the signal has a name and says what it counts.
+    fn described(&mut self, m: &SignalMeta) {
         if m.label.trim().is_empty() {
-            out.push(of(
-                Check::D16,
-                module,
-                format!("{subject}:label"),
-                format!("{what}: немає назви"),
-            ));
+            self.report(Check::D16, m, "label", "немає назви");
         }
         if m.explain.trim().is_empty() {
-            out.push(of(
+            self.report(
                 Check::D16,
-                module,
-                format!("{subject}:explain"),
-                format!("{what}: не сказано, що він рахує (explain)"),
-            ));
+                m,
+                "explain",
+                "не сказано, що він рахує (explain)",
+            );
         } else if m.explain.trim() == m.label.trim() {
-            out.push(of(
-                Check::D16,
-                module,
-                format!("{subject}:explain"),
-                format!("{what}: пояснення повторює назву"),
-            ));
+            self.report(Check::D16, m, "explain", "пояснення повторює назву");
         }
-        // rights: the signal's own, or those of a group's deadline source
-        match &e.counter {
+    }
+
+    /// D05, D06, D16: the rights are the signal's own, or those of a group's deadline source.
+    fn rights(&mut self, m: &SignalMeta, counter: &Counter) {
+        let module = m.owner.as_str();
+        match counter {
             Counter::Deadlines { source, .. } => {
-                match registry.deadlines.iter().find(|d| &d.meta.code == source) {
-                    None => out.push(of(
+                match self
+                    .registry
+                    .deadlines
+                    .iter()
+                    .find(|d| &d.meta.code == source)
+                {
+                    None => self.report(
                         Check::D05,
-                        module,
-                        format!("{subject}:source"),
-                        format!("{what}: джерела строків «{source}» немає"),
-                    )),
-                    Some(d) if d.meta.owner() != module => out.push(of(
+                        m,
+                        "source",
+                        format!("джерела строків «{source}» немає"),
+                    ),
+                    Some(d) if d.meta.owner() != module => self.report(
                         Check::D06,
-                        module,
-                        format!("{subject}:source"),
+                        m,
+                        "source",
                         format!(
-                            "{what}: джерело строків «{source}» — модуля «{}»: групу строків \
+                            "джерело строків «{source}» — модуля «{}»: групу строків \
                              оголошує власник джерела",
                             d.meta.owner()
                         ),
-                    )),
+                    ),
                     Some(_) => {}
                 }
             }
             Counter::Source(_) | Counter::Unposted => {
                 if m.subjects.is_empty() {
-                    out.push(of(
+                    self.report(
                         Check::D16,
-                        module,
-                        format!("{subject}:subjects"),
-                        format!("{what}: не названо, хто його бачить (subjects)"),
-                    ));
+                        m,
+                        "subjects",
+                        "не названо, хто його бачить (subjects)",
+                    );
                 }
             }
         }
-        if let Some(catalog) = &catalog {
+        let built = self.b.slot_ref::<crate::platform::access::catalog::Built>();
+        if let Some(catalog) = built.map(|c| &c.0) {
             for p in m.subjects.perms() {
                 if catalog.index(&p.code()).is_none() {
-                    out.push(of(
+                    self.report(
                         Check::D05,
-                        module,
-                        format!("{subject}:subjects"),
-                        format!("{what}: права «{}» немає в каталозі прав", p.code()),
-                    ));
+                        m,
+                        "subjects",
+                        format!("права «{}» немає в каталозі прав", p.code()),
+                    );
                 }
             }
         }
-        if let Some(first) = codes.insert(code, module) {
-            out.push(of(
+    }
+
+    /// D02, D03, D05: the code is unique and in the namespace of the module, its norms are declared.
+    fn code(&mut self, m: &'a SignalMeta) {
+        let (module, code) = (m.owner.as_str(), m.code.as_str());
+        if let Some(first) = self.codes.insert(code, module) {
+            self.report(
                 Check::D02,
-                module,
-                format!("{subject}:twice"),
-                format!("{what}: код оголошено двічі: модулями «{first}» і «{module}»"),
-            ));
+                m,
+                "twice",
+                format!("код оголошено двічі: модулями «{first}» і «{module}»"),
+            );
         }
-        if !of_tests(module) {
+        if !self.of_tests(module) {
             let own: Option<BTreeSet<String>> =
                 if module.is_empty() || CORE_MODULES.contains(&module) {
                     Some([module.to_string()].into_iter().collect())
                 } else {
-                    spaces.own_of(module).cloned()
+                    self.spaces.own_of(module).cloned()
                 };
             if let Some(own) = own
                 && !super::d03_objects::inside(code, &own)
             {
-                out.push(of(
+                self.report(
                     Check::D03,
-                    module,
-                    format!("{subject}:namespace"),
+                    m,
+                    "namespace",
                     format!(
-                        "{what}: код поза простором модуля ({}): «<простір>.<назва>»",
+                        "код поза простором модуля ({}): «<простір>.<назва>»",
                         list(Some(&own))
                     ),
-                ));
+                );
             }
         }
         for n in m.norms {
-            if !norm_declared(n.code) {
-                out.push(of(
+            if !self.b.hooks.norm_defs.iter().any(|d| d.code == n.code) {
+                self.report(
                     Check::D05,
-                    module,
-                    format!("{subject}:norm"),
-                    format!("{what}: норму «{}» не оголошує жоден модуль", n.code),
-                ));
+                    m,
+                    "norm",
+                    format!("норму «{}» не оголошує жоден модуль", n.code),
+                );
             }
         }
+    }
+
+    fn of_tests(&self, module: &str) -> bool {
+        self.b
+            .manifests
+            .iter()
+            .any(|m| m.code == module && m.of_tests)
+    }
+
+    /// D12, D16: the signal has a section, and its place there is its own.
+    fn places(&mut self, m: &SignalMeta) {
+        let (module, code) = (m.owner.as_str(), m.code.as_str());
+        let subject = format!("signal:{code}");
+        let what = format!("сигнал «{code}»");
         match &m.places {
-            Places::Sections(places) if places.is_empty() => out.push(of(
-                Check::D16,
-                module,
-                format!("{subject}:place"),
-                format!("{what}: не названо жодного розділу (place)"),
-            )),
+            Places::Sections(places) if places.is_empty() => {
+                self.report(Check::D16, m, "place", "не названо жодного розділу (place)")
+            }
             Places::Sections(places) => {
                 for (s, order) in places {
-                    section_problems(b, module, s, &subject, &what, out);
+                    section_problems(self.b, module, s, &subject, &what, self.out);
                     let key = (s.code().to_string(), *order);
-                    let taken = orders
+                    let taken = self
+                        .orders
                         .insert(key, code.to_string())
-                        .or_else(|| everywhere.get(order).cloned());
+                        .or_else(|| self.everywhere.get(order).cloned());
                     if let Some(first) = taken {
-                        out.push(of(
+                        self.report(
                             Check::D12,
-                            module,
-                            format!("{subject}:order"),
+                            m,
+                            "order",
                             format!(
-                                "{what}: місце {order} у розділі «{}» вже має сигнал «{first}»",
+                                "місце {order} у розділі «{}» вже має сигнал «{first}»",
                                 s.code()
                             ),
-                        ));
+                        );
                     }
                 }
             }
             Places::Journals(order) => {
-                let taken = everywhere.insert(*order, code.to_string()).or_else(|| {
-                    orders
-                        .iter()
-                        .find(|((_, o), _)| o == order)
-                        .map(|(_, c)| c.clone())
-                });
+                let taken = self
+                    .everywhere
+                    .insert(*order, code.to_string())
+                    .or_else(|| {
+                        self.orders
+                            .iter()
+                            .find(|((_, o), _)| o == order)
+                            .map(|(_, c)| c.clone())
+                    });
                 if let Some(first) = taken {
-                    out.push(of(
+                    self.report(
                         Check::D12,
-                        module,
-                        format!("{subject}:order"),
-                        format!("{what}: місце {order} у розділах уже має сигнал «{first}»"),
-                    ));
+                        m,
+                        "order",
+                        format!("місце {order} у розділах уже має сигнал «{first}»"),
+                    );
                 }
             }
         }

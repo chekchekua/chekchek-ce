@@ -1,7 +1,7 @@
 //! «Подорожній лист службового легкового автомобіля» (`fuel.waybill_car`): the default form of a
 //! waybill of a car or bus.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::{build_waybill, is_truck};
 use crate::documents::waybill;

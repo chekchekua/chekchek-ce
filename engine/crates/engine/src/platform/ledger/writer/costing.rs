@@ -21,7 +21,7 @@ impl WriteCtx<'_> {
                 "Кількість для списання має бути більшою за нуль",
             ));
         }
-        let moment = req.moment.unwrap_or(recorder.moment);
+        let moment = recorder.moment_of(req.moment);
         // `engine.period_lock_movements` (Закон № 996-XIV ст. 9 ч. 5, 7)
         self.guard_locked_period(
             &recorder.org,

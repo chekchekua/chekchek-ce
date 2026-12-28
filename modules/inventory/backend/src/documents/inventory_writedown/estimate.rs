@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
-use engine::core_catalogs::Item;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::ItemMethods;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use super::meta::{WritedownHeader, WritedownLine, WritedownTables};
 use crate::documents::common::stock_moment;
@@ -30,7 +31,7 @@ pub struct RowEstimate {
 /// The effects of the rows: the costing state just before the document (without its own
 /// revaluation), revalued row by row exactly as the `inventory.costing` calculator does on posting.
 pub fn row_effects(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Option<RowEstimate>>> {
     let rows = doc.rows(WritedownTables::F.goods.name());
@@ -39,7 +40,7 @@ pub fn row_effects(
     };
     let at = stock_moment(doc);
     let exclude = (doc.seq > 0).then_some(AnyDocRef(doc.id));
-    let method = ctx.policy(&doc.org, doc.date)?.inventory_method;
+    let methods = ItemMethods::on(ctx, &doc.org, doc.date)?;
     let l = WritedownLine::F;
     let mut states: HashMap<Ref<Item>, CostState> = HashMap::new();
     let mut out = Vec::new();
@@ -62,6 +63,7 @@ pub fn row_effects(
                 exclude.as_ref(),
             )?),
         };
+        let method = methods.of_item(ctx, item)?;
         let mut est = RowEstimate {
             book_qty: state.qty(),
             book_amount: state.amount(),

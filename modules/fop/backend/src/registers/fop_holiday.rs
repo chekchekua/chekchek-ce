@@ -2,9 +2,9 @@
 //! of the single tax (п. 295.5 ПКУ: a month of vacation, or an illness of 30 days or more), written
 //! by the document «Податкова відпустка» (`InfoRegisterDef` for the report builder).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldEnum, InfoRecordValue, RegisterRecord};
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, InfoRecordValue, RegisterRecord};
 
 /// Periodic register of tax holidays: dims `[period, document]`, value `{kind}`.
 pub const HOLIDAY_REGISTER: &str = HolidayRecord::CODE;

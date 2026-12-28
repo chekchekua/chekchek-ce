@@ -71,6 +71,13 @@ impl AppBuilder {
 /// step, the unchecked print form, a view marker, a raw use case) calls it; every other body is
 /// here.
 impl<'a> CoreBuilder<'a> {
+    /// The rule of a seeder that moves the retired fields of the documents, for the versions
+    /// written before it: they keep the body they had, and a restored one
+    /// ([`crate::ctx::WriteCtx::restore_document_version`]) goes the same way.
+    pub(crate) fn retired_fields(&mut self, rule: RetiredFields) {
+        self.app.retired_fields.push(rule);
+    }
+
     /// A «Перевірка обліку» check from a platform crate that adapts a source which itself states
     /// how severe its findings are and what they block (the problems of a DPS form). Its remarks
     /// keep the source's severity and block ([`crate::platform::review::Adapter`]). A module has no

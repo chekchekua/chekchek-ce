@@ -55,6 +55,20 @@ pub enum FinanceOperation {
 }
 
 impl FinanceOperation {
+    /// Every operation.
+    pub const ALL: [FinanceOperation; 10] = [
+        FinanceOperation::Loan,
+        FinanceOperation::LoanRepayment,
+        FinanceOperation::LoanFee,
+        FinanceOperation::LoanIssue,
+        FinanceOperation::LoanCollection,
+        FinanceOperation::InterestReceived,
+        FinanceOperation::LeasePayment,
+        FinanceOperation::LeaseReceipt,
+        FinanceOperation::DepositPlacement,
+        FinanceOperation::DepositReturn,
+    ];
+
     /// Whether money comes in (a receipt) rather than goes out (a payment).
     pub fn incoming(self) -> bool {
         match self {
@@ -70,6 +84,19 @@ impl FinanceOperation {
             | FinanceOperation::DepositPlacement => false,
         }
     }
+}
+
+/// The operations of the money received or paid under a contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractMoney {
+    /// The contract has no financial terms: the money pays goods and services.
+    Ordinary,
+    /// A lease whose rent is booked by acts: the debt of the tenant is on the account of the
+    /// buyers, so the money is the payment from a buyer.
+    ByActs,
+    /// The operations that settle the contract in this direction; none if its money does not move
+    /// this way.
+    Settled(Vec<FinanceOperation>),
 }
 
 /// What a money document asks the finance module to settle.
@@ -182,11 +209,25 @@ pub trait DebtSettlement: Send + Sync {
     /// Whether the contract has financial terms (`contract.finKind`).
     fn is_financial(&self, ctx: &dyn crate::posting::BoundedReads, contract: &Id) -> Result<bool>;
 
+    /// Whether the contract is a loan or a repayable aid, received or given: its principal is no
+    /// income of the other party.
+    fn is_loan(&self, ctx: &dyn crate::posting::BoundedReads, contract: &Id) -> Result<bool>;
+
     /// The activity kind of a contract, taken from its financial contract kind (`contract.finKind`,
     /// НП(С)БО 1 розд. I п. 3). The exchange difference of the contract's items follows it when the
     /// card leaves «Вид діяльності» blank ([`crate::accounting::fx::activity::contract_activity`]).
     /// `None` if the contract has no financial terms.
     fn kind_activity(&self, contract: &CatalogItem) -> Result<Option<CashFlowActivity>>;
+
+    /// Which operations the money received (`incoming`) or paid under the contract may have on
+    /// `date`: those that [`DebtSettlement::settle`] accepts.
+    fn contract_money(
+        &self,
+        ctx: &dyn crate::posting::BoundedReads,
+        contract: &Id,
+        incoming: bool,
+        date: chrono::NaiveDate,
+    ) -> Result<ContractMoney>;
 
     /// Splits a payment under a financial contract. `Ok(None)` if the contract is not a financial
     /// one: the operation keeps its usual behaviour. Field errors (`contract`, `amount`,
@@ -196,6 +237,26 @@ pub trait DebtSettlement: Send + Sync {
         ctx: &dyn crate::posting::BoundedReads,
         req: &SettlementRequest<'_>,
     ) -> Result<Option<Settlement>>;
+
+    /// The income account of the services rendered on `date` under a contract by which the
+    /// organization lets its property under an operating lease (713 unless the contract names
+    /// another). `None` for any other contract: a service is then revenue by its item.
+    fn lease_income_account(
+        &self,
+        ctx: &dyn crate::posting::BoundedReads,
+        contract: &Id,
+        date: chrono::NaiveDate,
+    ) -> Result<Option<String>>;
+
+    /// Why an act of the services may not be entered on `date` under such a contract: the rent of
+    /// the month was received as a lease payment, whose income and VAT are recognized without the
+    /// act. `None` if it may.
+    fn lease_act_refusal(
+        &self,
+        ctx: &dyn crate::posting::BoundedReads,
+        contract: &Id,
+        date: chrono::NaiveDate,
+    ) -> Result<Option<String>>;
 
     /// Current parts of the long-term liabilities of financial contracts on a balance date.
     fn current_portions(

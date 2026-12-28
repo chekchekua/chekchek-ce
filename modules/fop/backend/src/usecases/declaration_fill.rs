@@ -1,11 +1,11 @@
 //! `fop.declaration.fill {doc}` — a command of the declaration form: fills the rows,
 //! КВЕД and annex 1 from the data and returns the document recalculated (not saved).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::{DocInput, ErrorCode};
-use engine::usecase::{Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::{DocInput, ErrorCode};
+use module_sdk_ledger::usecase::{Rule, Target};
 
 use super::FilledDocument;
 use crate::documents::fop_declaration::{FILL_COMMAND, fill_document};
@@ -41,7 +41,7 @@ impl Query for DeclarationFill {
             }
             fill_document(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

@@ -41,6 +41,7 @@
 
 use std::marker::PhantomData;
 
+use crate::app::SubcontoMode;
 use crate::meta::ChoiceParam;
 use crate::typed::Kind;
 
@@ -71,7 +72,7 @@ pub struct TypeSpec {
     pub values: DeclValues,
     pub cost_object: bool,
     pub hierarchy: bool,
-    pub turnover_only: bool,
+    pub mode: SubcontoMode,
     pub regulated: bool,
     /// The filter for choosing values (catalog types only).
     pub choice: Vec<ChoiceParam>,
@@ -100,7 +101,7 @@ impl<V> AnalyticTypeDecl<V> {
                 values,
                 cost_object: false,
                 hierarchy: false,
-                turnover_only: false,
+                mode: SubcontoMode::BalanceAndTurnover,
                 regulated: false,
                 choice: Vec::new(),
                 place: None,
@@ -118,7 +119,7 @@ impl<V> AnalyticTypeDecl<V> {
 
     /// The values have no balance (`TURNOVER_ONLY`): the reports show their turnovers only.
     pub fn turnover_only(mut self) -> Self {
-        self.spec.turnover_only = true;
+        self.spec.mode = SubcontoMode::TurnoverOnly;
         self
     }
 

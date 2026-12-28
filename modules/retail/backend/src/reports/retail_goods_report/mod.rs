@@ -9,10 +9,10 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{DocFields, FieldSet, Kind, RegisterRecord, ReportParams};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{DocFields, FieldSet, Kind, RegisterRecord, ReportParams};
 
 use super::{OneStorePeriodParams, account_card, sub};
 use crate::documents::retail_sales_report::{RetailSalesReport, ZReportHeader};
@@ -92,8 +92,109 @@ fn partner_text(ctx: &ReadCtx<'_>, doc: &Document) -> Result<String> {
         }
         // A document of another module (a supplier's receipt straight into the store): its deal
         // party by the role.
-        _ => r(engine::document::party::deal_party_id(ctx.app(), doc)?)?,
+        _ => r(module_sdk_ledger::document::party::deal_party_id(
+            ctx.app(),
+            doc,
+        )?)?,
     })
+}
+
+/// The account cards that the balances open.
+struct Cards {
+    card282: Drill,
+    card285: Drill,
+}
+
+/// The goods of the store at a moment. The «у т. ч. торгова націнка» is the markup of the goods on
+/// hand: inside an unclosed month the 285 balance still holds the markup of the goods sold.
+struct Balance {
+    sale: Amount,
+    markup: Amount,
+}
+
+impl Balance {
+    fn row(&self, title: &str, cards: &Cards) -> ReportRow {
+        ReportRow::new(0)
+            .style(RowStyle::Total)
+            .put(&DOCUMENT, &title.to_string())
+            // A balance row: its amounts are shown at zero too.
+            .put(&AMOUNT_STATE, &self.sale)
+            .put(&MARKUP_STATE, &self.markup)
+            .drill(AMOUNT.key(), cards.card282.clone())
+            .drill(MARKUP.key(), cards.card285.clone())
+    }
+}
+
+/// The documents of the period that move the goods one way.
+#[derive(Default)]
+struct Turnover {
+    documents: Vec<ReportRow>,
+    total: Amount,
+}
+
+impl Turnover {
+    fn row(self, title: &str) -> ReportRow {
+        let group = ReportRow::new(0)
+            .style(RowStyle::Group)
+            .put(&DOCUMENT, &title.to_string())
+            .put(&AMOUNT, &self.total);
+        self.documents.into_iter().fold(group, ReportRow::child)
+    }
+}
+
+/// The receipts and the issues of the period by documents.
+fn turnovers(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    store: &Store,
+    start: MomentBound,
+    end: MomentBound,
+) -> Result<[Turnover; 2]> {
+    let movements = ctx.movements(
+        &MovementQuery::new(RetailStockRecord::CODE, *org)
+            .filter(DimFilter::new().dim(RetailStockRecord::F.warehouse, &store.warehouse))
+            .after(start)
+            .through(end),
+    )?;
+    let mut by_document: BTreeMap<(Moment, Id, i8), Amount> = BTreeMap::new();
+    for movement in movements {
+        let sale = RetailStockRecord::from_reg_row(&movement.row)?.sale;
+        *by_document
+            .entry((movement.moment, movement.recorder_id, movement.sign))
+            .or_default() += sale;
+    }
+
+    let mut receipts = Turnover::default();
+    let mut issues = Turnover::default();
+    for ((moment, recorder, sign), amount) in by_document {
+        let received = sign > 0;
+        let (title, partner) = match ctx.document_opt(&recorder)? {
+            Some(doc) => {
+                let title = ctx.document_title(&doc.id)?;
+                let partner = partner_text(ctx, &doc)?;
+                (
+                    title.unwrap_or_else(|| doc.number.clone()),
+                    if received && doc.doc_type == RetailSalesReport::CODE {
+                        format!("повернення покупців, {partner}")
+                    } else {
+                        partner
+                    },
+                )
+            }
+            None => (recorder.to_string(), String::new()),
+        };
+        let turnover = if received { &mut receipts } else { &mut issues };
+        turnover.total += amount;
+        turnover.documents.push(
+            ReportRow::new(1)
+                .put(&DATE, &moment.date)
+                .put(&DOCUMENT, &title)
+                .put(&PARTNER, &partner)
+                .put(&AMOUNT, &amount)
+                .drill_row(DOCUMENT.key(), &[AMOUNT.key()], &Drill::document(recorder)),
+        );
+    }
+    Ok([receipts, issues])
 }
 
 impl Report for GoodsReport {
@@ -135,108 +236,45 @@ impl Report for GoodsReport {
             acc::TRADE_MARKUP.code(),
             sub(1, &store.warehouse),
         );
-        // The «у т. ч. торгова націнка» of a balance is the markup of the goods on hand: inside an
-        // unclosed month the 285 balance still holds the markup of the goods sold.
+        let cards = Cards { card282, card285 };
         let rounding = RetailPolicy::for_org(ctx, &org, to)?.avg_percent_rounding;
-        let opening = stock_value(ctx, &org, &scope, start)?;
-        let opening_markup = markup_on_hand(
-            ctx,
-            &org,
-            &scope,
-            kernel::dates::prev_day(from),
-            start,
-            rounding,
-        )?;
+        let opening = Balance {
+            sale: stock_value(ctx, &org, &scope, start)?,
+            markup: markup_on_hand(
+                ctx,
+                &org,
+                &scope,
+                module_sdk_ledger::kernel::dates::prev_day(from),
+                start,
+                rounding,
+            )?,
+        };
+        r.rows.push(opening.row("Залишок на початок", &cards));
+
+        let [receipts, issues] = turnovers(ctx, &org, &store, start, end)?;
+        let received = receipts.total;
+        let issued = issues.total;
+        r.rows.push(receipts.row("Надходження"));
         r.rows.push(
             ReportRow::new(0)
                 .style(RowStyle::Total)
-                .put(&DOCUMENT, &"Залишок на початок".to_string())
-                // A balance row: its amounts are shown at zero too.
-                .put(&AMOUNT_STATE, &opening)
-                .put(&MARKUP_STATE, &opening_markup)
-                .drill(AMOUNT.key(), card282.clone())
-                .drill(MARKUP.key(), card285.clone()),
+                .put(&DOCUMENT, &"Разом із залишком".to_string())
+                .put(&AMOUNT, &(opening.sale + received)),
         );
-        // Groups the movements of the period by document and direction.
-        let movements = ctx.movements(
-            &MovementQuery::new(RetailStockRecord::CODE, org)
-                .filter(DimFilter::new().dim(RetailStockRecord::F.warehouse, &store.warehouse))
-                .after(start)
-                .through(end),
-        )?;
-        let mut by_doc: BTreeMap<(Moment, Id, i8), Amount> = BTreeMap::new();
-        for m in movements {
-            let sale = RetailStockRecord::from_reg_row(&m.row)?.sale;
-            *by_doc.entry((m.moment, m.recorder_id, m.sign)).or_default() += sale;
-        }
-        let mut sections: [(String, Vec<ReportRow>, Amount); 2] = [
-            ("Надходження".into(), Vec::new(), Amount::ZERO),
-            ("Вибуття".into(), Vec::new(), Amount::ZERO),
-        ];
-        for ((moment, recorder, sign), amount) in by_doc {
-            let doc = ctx.document_opt(&recorder)?;
-            let (title, partner) = match &doc {
-                Some(d) => (
-                    ctx.document_title(&d.id)?
-                        .unwrap_or_else(|| d.number.clone()),
-                    partner_text(ctx, d)?,
-                ),
-                None => (recorder.to_string(), String::new()),
-            };
-            let partner = match (&doc, sign) {
-                (Some(d), 1) if d.doc_type == RetailSalesReport::CODE => {
-                    format!("повернення покупців, {partner}")
-                }
-                _ => partner,
-            };
-            let idx = if sign > 0 { 0 } else { 1 };
-            sections[idx].2 += amount;
-            sections[idx].1.push(
-                ReportRow::new(1)
-                    .put(&DATE, &moment.date)
-                    .put(&DOCUMENT, &title)
-                    .put(&PARTNER, &partner)
-                    .put(&AMOUNT, &amount)
-                    .drill_row(DOCUMENT.key(), &[AMOUNT.key()], &Drill::document(recorder)),
-            );
-        }
-        let (receipts, issues) = (sections[0].2, sections[1].2);
-        for (i, (label, rows, total)) in sections.into_iter().enumerate() {
-            let mut group = ReportRow::new(0)
-                .style(RowStyle::Group)
-                .put(&DOCUMENT, &label)
-                .put(&AMOUNT, &total);
-            for row in rows {
-                group = group.child(row);
-            }
-            r.rows.push(group);
-            if i == 0 {
-                r.rows.push(
-                    ReportRow::new(0)
-                        .style(RowStyle::Total)
-                        .put(&DOCUMENT, &"Разом із залишком".to_string())
-                        .put(&AMOUNT, &(opening + receipts)),
-                );
-            }
-        }
-        let closing = stock_value(ctx, &org, &scope, end)?;
-        let closing_markup = markup_on_hand(ctx, &org, &scope, to, end, rounding)?;
-        r.rows.push(
-            ReportRow::new(0)
-                .style(RowStyle::Total)
-                .put(&DOCUMENT, &"Залишок на кінець".to_string())
-                .put(&AMOUNT_STATE, &closing)
-                .put(&MARKUP_STATE, &closing_markup)
-                .drill(AMOUNT.key(), card282)
-                .drill(MARKUP.key(), card285),
-        );
+        r.rows.push(issues.row("Вибуття"));
+
+        let closing = Balance {
+            sale: stock_value(ctx, &org, &scope, end)?,
+            markup: markup_on_hand(ctx, &org, &scope, to, end, rounding)?,
+        };
+        r.rows.push(closing.row("Залишок на кінець", &cards));
         GoodsReportTotals {
-            opening: Some(opening),
-            receipts: Some(receipts),
-            issues: Some(issues),
-            closing: Some(closing),
-            closing_markup: Some(closing_markup),
-            closing_cost: Some(closing - closing_markup),
+            opening: Some(opening.sale),
+            receipts: Some(received),
+            issues: Some(issued),
+            closing: Some(closing.sale),
+            closing_markup: Some(closing.markup),
+            closing_cost: Some(closing.sale - closing.markup),
         }
         .write(&mut r.totals);
         Ok(r)

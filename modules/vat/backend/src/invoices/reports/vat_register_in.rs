@@ -1,8 +1,8 @@
 //! Report `vat.register_in`: the registered incoming tax invoices and adjustments.
 
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{FieldSet, ReportParams, TypedRow};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{FieldSet, ReportParams, TypedRow};
 
 use crate::invoices::documents::incoming_tax_adjustment::IncomingTaxAdjustmentHeader;
 use crate::invoices::documents::incoming_tax_invoice::IncomingTaxInvoiceHeader;
@@ -72,8 +72,7 @@ impl Report for RegisterIn {
                     d.header.read(IncomingTaxAdjustmentHeader::F.kind)?,
                 ) < 0;
             let sum = |f| -> Result<Amount> {
-                // saturate: a blank total of a saved document is zero, as the form shows it
-                let a = d.totals.read(f)?.unwrap_or(Amount::ZERO);
+                let a: Amount = d.totals.read_or_default(f)?;
                 Ok(if decrease { -a } else { a })
             };
             let base = sum(t.amount)?;
@@ -103,8 +102,7 @@ impl Report for RegisterIn {
                 )
                 .put(
                     &SUPPLIER_NUMBER,
-                    // saturate: an invoice without the supplier's number shows blank
-                    &d.header.read(h.supplier_number)?.unwrap_or_default(),
+                    &d.header.read_or_default(h.supplier_number)?,
                 )
                 .put(&COUNTERPARTY, &names.get(&supplier))
                 .put(&BASE, &base)

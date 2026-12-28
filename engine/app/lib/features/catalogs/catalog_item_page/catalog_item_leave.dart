@@ -6,7 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../../../core/models/models.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/unload_guard.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import 'catalog_item_form.dart';
 
 /// How a catalog item card closes: «←», Esc, Ctrl+Enter and, through

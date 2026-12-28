@@ -20,17 +20,20 @@
 //! Totals of a row: days and hours worked (Р, РС, РВ), including the hours ВЧ (03), РН (04), НУ
 //! (05), РВ (06), and the absences by code in days.
 
+use crate::domain::text::OrBlank;
 use crate::hr::model::work_rate::WorkRate;
-use kernel::Hours;
+use module_sdk_ledger::kernel::Hours;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::print::words;
 use std::collections::BTreeMap;
 
 use crate::domain::count::Tally;
-use crate::hr::print::common::data_value;
+use crate::hr::print::common::{data_value, hr_officer, item_name};
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use kernel::OnDate;
-use print::{data, format};
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
+use module_sdk_ledger::typed::TypedRow;
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
@@ -50,7 +53,7 @@ const TEMPLATE: &str = include_str!("../../../../../templates/timesheet.typ");
 
 /// Hours of a working day of the five-day week of the normal working time on `date` (ч. 1 ст. 50
 /// КЗпП, `hr.week_hours_normal`: 40 / 5 = 8).
-fn day_hours(ctx: &ReadCtx<'_>, date: NaiveDate) -> Result<kernel::Hours> {
+fn day_hours(ctx: &ReadCtx<'_>, date: NaiveDate) -> Result<module_sdk_ledger::kernel::Hours> {
     Ok(crate::hr::model::catalogs::work_schedule::five_day_hours(
         crate::hr::model::norms::keys::WEEK_HOURS_NORMAL.on(ctx, date)?,
     ))
@@ -92,7 +95,7 @@ pub fn day_marks(
     absences: &[CodedAbsence],
     p: Period,
     worked_days: i64,
-    day_hours: kernel::Hours,
+    day_hours: module_sdk_ledger::kernel::Hours,
 ) -> Vec<Option<DayMark>> {
     let mut marks: Vec<Option<DayMark>> = days(p.first_day(), p.last_day())
         .map(|d| {
@@ -114,7 +117,7 @@ pub fn day_marks(
                 code: if part_time { "РС" } else { "Р" },
                 hours: Some(Hours::new(
                     (day_hours.value() * terms.rate.value())
-                        .round_dp_with_strategy(2, kernel::ROUNDING)
+                        .round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)
                         .normalize(),
                 )),
             })
@@ -257,6 +260,20 @@ fn v2_totals(cells: &[&Cell]) -> RowTotals {
     }
 }
 
+impl RowTotals {
+    fn add(&mut self, row: &RowTotals) {
+        self.days += row.days;
+        self.hours += row.hours;
+        self.evening += row.evening;
+        self.night += row.night;
+        self.overtime += row.overtime;
+        self.weekend += row.weekend;
+        for (code, days) in &row.absences {
+            *self.absences.entry(code.clone()).or_insert(0) += days;
+        }
+    }
+}
+
 /// An employee of the timesheet with the days of the month.
 struct PrintRow {
     emp: Employee,
@@ -280,9 +297,7 @@ fn v2_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
             if !order.contains(&e) {
                 order.push(e);
             }
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            notes.insert(e, r.read(f.note)?.unwrap_or_default());
+            notes.insert(e, r.read_or_default(f.note)?);
         }
     }
     for c in &cells {
@@ -290,6 +305,7 @@ fn v2_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
             order.push(c.employee);
         }
     }
+
     // not-a-norm: form: form № П-5 (наказ Держкомстату № 489) prints the days of a month in two
     // rows, 01–15 and 16–31
     let mid = p.first_day() + chrono::Days::new(14);
@@ -320,12 +336,11 @@ fn v2_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
             half2: half(false),
             totals: v2_totals(&mine),
             days: days_of,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            note: notes.remove(&id).unwrap_or_default(),
+            note: notes.remove(&id).or_blank(),
             emp,
         });
     }
+
     Ok(out)
 }
 
@@ -343,9 +358,7 @@ fn v1_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
         let emp = Employee::load(ctx, &id.id())?;
         let tl = Timeline::load(ctx, &doc.org, &emp)?;
         let coded = coded_absences(ctx, &absences, &emp.id)?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-        // was checked when posted)
-        let worked = r.read(f.worked_days)?.unwrap_or_default().get();
+        let worked = r.read_or_default(f.worked_days)?.get();
         let marks = day_marks(&cal, &tl, &coded, p, worked, hours);
         let half = |range: std::ops::Range<usize>| {
             let ms: Vec<&DayMark> = marks[range].iter().flatten().collect();
@@ -373,9 +386,7 @@ fn v1_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
                 .map(|m| match m {
                     Some(m) => DayCell {
                         code: m.code.to_string(),
-                        // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                        // was checked when posted)
-                        hours: m.hours.map(|h| hours_text(h.value())).unwrap_or_default(),
+                        hours: m.hours.map(|h| hours_text(h.value())).or_blank(),
                     },
                     None => DayCell::default(),
                 })
@@ -383,12 +394,11 @@ fn v1_rows(ctx: &ReadCtx<'_>, doc: &Document, p: Period) -> Result<Vec<PrintRow>
             half1: half(0..15),
             half2: half(15..marks.len()),
             totals,
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-            // was checked when posted)
-            note: r.read(f.note)?.unwrap_or_default(),
+            note: r.read_or_default(f.note)?,
             emp,
         });
     }
+
     Ok(out)
 }
 
@@ -482,6 +492,89 @@ struct TimesheetData {
     compiled: String,
 }
 
+/// The row of an employee: the days in two halves of the month, padded to the 16 columns of the
+/// form, and the totals.
+fn line(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    p: Period,
+    number: usize,
+    r: &PrintRow,
+) -> Result<Value> {
+    let tl = Timeline::load(ctx, &doc.org, &r.emp)?;
+    let terms = terms_on(&tl, &r.emp, p.last_day());
+    let (position, _) = position_text(ctx, terms.position.or(r.emp.position))?;
+    let half_row = |days: &[DayCell]| -> Vec<Value> {
+        let mut cells: Vec<Value> = days.iter().map(|d| json!([d.code, d.hours])).collect();
+        cells.resize(16, json!(["Х", ""]));
+        cells
+    };
+    let half = |(days, hours): (u32, Decimal)| {
+        data_value(&HalfMonth {
+            days: days.to_string(),
+            hours: hours_text(hours),
+        })
+    };
+    let t = &r.totals;
+    Ok(data_value(&TimesheetLine {
+        n: number.to_string(),
+        tab_number: r.emp.code.clone(),
+        // The column «П.І.Б.» of the form П-5 (наказ Держкомстату № 489): the full name.
+        name: r.emp.name.clone(),
+        position,
+        first: half_row(&r.days[..15]),
+        second: half_row(&r.days[15..]),
+        half1: half(r.half1),
+        half2: half(r.half2),
+        days: t.days.to_string(),
+        hours: hours_text(t.hours),
+        evening: hours_or_blank(t.evening),
+        night: hours_or_blank(t.night),
+        overtime: hours_or_blank(t.overtime),
+        weekend: hours_or_blank(t.weekend),
+        absent: absence_text(&t.absences),
+        note: r.note.clone(),
+    }))
+}
+
+/// The codes in the days of the rows, in the order of the form.
+fn used_codes(rows: &[PrintRow]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    for day in rows.iter().flat_map(|r| &r.days) {
+        for code in day.code.split('/').filter(|c| !c.is_empty()) {
+            if !used.iter().any(|u| u == code) {
+                used.push(code.to_string());
+            }
+        }
+    }
+    used.sort_by_key(|c| code_order(c));
+    used
+}
+
+/// The norm of the month: of the document (v2), or by the calendar.
+fn norm_text(ctx: &PrintCtx<'_>, doc: &Document, p: Period) -> Result<String> {
+    let h = TimesheetHeader::F;
+    let stored = (
+        doc.header.read(h.norm_days)?,
+        doc.header.read(h.norm_hours)?,
+    );
+    let (days, hours) = match stored {
+        (Some(days), Some(hours)) if cells::is_v2(doc) => {
+            (days.get().max(0).unsigned_abs(), hours.value())
+        }
+        _ => {
+            let days = Calendar::load(ctx)?.month_norm(p);
+            let per_day = day_hours(ctx, p.first_day())?.value();
+            (u64::from(days), per_day * Decimal::from(days))
+        }
+    };
+    Ok(format!(
+        "Норма робочого часу: {days} {} ({} год.)",
+        words::plural(days, ["робочий день", "робочі дні", "робочих днів"]),
+        hours_text(hours)
+    ))
+}
+
 impl PrintForm for TimesheetForm {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(TIMESHEET, "Табель обліку використання робочого часу (П-5)")
@@ -496,86 +589,19 @@ impl PrintForm for TimesheetForm {
         let h = TimesheetHeader::F;
         let p = doc.header.read_req(h.period)?;
         let org = ctx.organization(&doc.org, doc.date)?;
-        let v2 = cells::is_v2(doc);
-        let list = if v2 {
+        let list = if cells::is_v2(doc) {
             v2_rows(ctx, doc, p)?
         } else {
             v1_rows(ctx, doc, p)?
         };
-        let mut used: Vec<String> = Vec::new();
         let mut rows = Vec::new();
         let mut total = RowTotals::default();
         for (i, r) in list.iter().enumerate() {
-            for d in &r.days {
-                for c in d.code.split('/').filter(|c| !c.is_empty()) {
-                    if !used.iter().any(|u| u == c) {
-                        used.push(c.to_string());
-                    }
-                }
-            }
-            let tl = Timeline::load(ctx, &doc.org, &r.emp)?;
-            let terms = terms_on(&tl, &r.emp, p.last_day());
-            let (position, _) = position_text(ctx, terms.position.or(r.emp.position))?;
-            let cell = |d: &DayCell| json!([d.code, d.hours]);
-            let mut first: Vec<Value> = r.days[..15].iter().map(cell).collect();
-            first.push(json!(["Х", ""]));
-            let mut second: Vec<Value> = r.days[15..].iter().map(cell).collect();
-            while second.len() < 16 {
-                second.push(json!(["Х", ""]));
-            }
-            let half = |(d, h): (u32, Decimal)| {
-                data_value(&HalfMonth {
-                    days: d.to_string(),
-                    hours: hours_text(h),
-                })
-            };
-            let t = &r.totals;
-            total.days += t.days;
-            total.hours += t.hours;
-            total.evening += t.evening;
-            total.night += t.night;
-            total.overtime += t.overtime;
-            total.weekend += t.weekend;
-            for (c, n) in &t.absences {
-                *total.absences.entry(c.clone()).or_insert(0) += n;
-            }
-            rows.push(data_value(&TimesheetLine {
-                n: (i + 1).to_string(),
-                tab_number: r.emp.code.clone(),
-                // The column «П.І.Б.» of the form П-5 (наказ Держкомстату № 489): the full name.
-                name: r.emp.name.clone(),
-                position,
-                first,
-                second,
-                half1: half(r.half1),
-                half2: half(r.half2),
-                days: t.days.to_string(),
-                hours: hours_text(t.hours),
-                evening: hours_or_blank(t.evening),
-                night: hours_or_blank(t.night),
-                overtime: hours_or_blank(t.overtime),
-                weekend: hours_or_blank(t.weekend),
-                absent: absence_text(&t.absences),
-                note: r.note.clone(),
-            }));
+            total.add(&r.totals);
+            rows.push(line(ctx, doc, p, i + 1, r)?);
         }
-        used.sort_by_key(|c| code_order(c));
         let mut frame = data::document_frame(ctx, doc, title);
         frame["landscape"] = json!(true);
-        let norm = match (
-            v2,
-            doc.header.read(h.norm_days)?.map(kernel::WorkingDays::get),
-            doc.header.read(h.norm_hours)?.map(kernel::Hours::value),
-        ) {
-            (true, Some(d), Some(h)) => (d.max(0).unsigned_abs(), h),
-            _ => {
-                let n = Calendar::load(ctx)?.month_norm(p);
-                (
-                    u64::from(n),
-                    day_hours(ctx, p.first_day())?.value() * Decimal::from(n),
-                )
-            }
-        };
         let data = data_value(&TimesheetData {
             frame,
             form_ref: form_ref_489("П-5"),
@@ -586,16 +612,8 @@ impl PrintForm for TimesheetForm {
             to: format::date(p.last_day()),
             period: format::period(p),
             // «назва структурного підрозділу» of П-5: the division of the document, if any
-            division: crate::hr::print::common::item_name(
-                ctx,
-                doc.header.read(h.division)?.map(|r| r.id()),
-            )?,
-            norm: format!(
-                "Норма робочого часу: {} {} ({} год.)",
-                norm.0,
-                print::words::plural(norm.0, ["робочий день", "робочі дні", "робочих днів"]),
-                hours_text(norm.1)
-            ),
+            division: item_name(ctx, doc.header.read(h.division)?.map(|r| r.id()))?,
+            norm: norm_text(ctx, doc, p)?,
             rows,
             total_days: total.days.to_string(),
             total_hours: hours_text(total.hours),
@@ -604,26 +622,17 @@ impl PrintForm for TimesheetForm {
             total_overtime: hours_or_blank(total.overtime),
             total_weekend: hours_or_blank(total.weekend),
             total_absent: absence_text(&total.absences),
-            legend: legend(ctx, &used)?,
+            legend: legend(ctx, &used_codes(&list))?,
             signatures: json!([
-                data::signature(
-                    "Відповідальна особа",
-                    "",
-                    &engine::kernel::SignatoryName::BLANK
-                ),
+                data::signature("Відповідальна особа", "", &SignatoryName::BLANK),
                 data::signature(
                     "Керівник структурного підрозділу",
                     "",
-                    &engine::kernel::SignatoryName::BLANK
+                    &SignatoryName::BLANK
                 ),
                 // The HR officer of the accounting policy (`hr.hrOfficer`), as on the other
                 // personnel forms.
-                crate::hr::print::common::hr_officer(
-                    ctx,
-                    &doc.org,
-                    doc.date,
-                    "Працівник кадрової служби",
-                )?,
+                hr_officer(ctx, &doc.org, doc.date, "Працівник кадрової служби")?,
             ]),
             sign_date: format!("«____» ____________ {} р.", p.last_day().year()),
             compiled: date_quoted(doc.date),
@@ -654,7 +663,7 @@ mod tests {
                 expense_account: None,
                 hourly: false,
                 expense_item: None,
-                dims: engine::analytics::Analytics::new(),
+                dims: module_sdk_ledger::analytics::Analytics::new(),
             }),
         )])
     }
@@ -684,7 +693,7 @@ mod tests {
             &[],
             "2026-03".parse().unwrap(),
             22,
-            kernel::Hours::from_int(8),
+            module_sdk_ledger::kernel::Hours::from_int(8),
         );
         assert_eq!(marks.len(), 31);
         assert_eq!(marks_text(&marks[..9]), "вих Р Р Р Р Р вих вих Р");
@@ -717,7 +726,7 @@ mod tests {
             &abs,
             "2026-03".parse().unwrap(),
             8,
-            kernel::Hours::from_int(8),
+            module_sdk_ledger::kernel::Hours::from_int(8),
         );
         assert!(marks[..8].iter().all(Option::is_none));
         assert_eq!(marks_text(&marks[8..13]), "РС РС РС РС РС");

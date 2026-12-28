@@ -33,16 +33,25 @@ pub use currency_purchase::CurrencyPurchase;
 pub use currency_sale::CurrencySale;
 pub use money_common::{MoneyDocSpec, MoneyDocument};
 
-use engine::ModuleBuilder;
-use engine::app::DocDecl;
-use engine::stock::MovesStock;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::app::DocDecl;
+use module_sdk_ledger::caps::refs::CashCount;
+use module_sdk_ledger::fx::by_calculator;
+use module_sdk_ledger::fx::exchange;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::settlements::register;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::ByCap;
 
 use advance_report::AdvanceReportKind;
 use bank_payment::model::BankPayment;
 use bank_receipt::model::BankReceipt;
 use cash_expense::model::CashExpense;
 use cash_receipt::model::CashReceipt;
-use money_common::based_on_other_modules as other_bases;
+use money_common::{
+    based_on_other_modules as other_bases, payment_of_other_modules as payment_bases,
+    receipt_of_other_modules as receipt_bases,
+};
 
 /// All money document specs, in the order of the section page.
 pub const MONEY_DOCS: [&MoneyDocSpec; 4] =
@@ -68,12 +77,12 @@ const ACCOUNTABLE_RULE: &str = "engine.accountable_matches_ledger";
 ///   Положення НБУ № 148).
 fn money_document<'m>(m: &'m mut ModuleBuilder<'_>, spec: &'static MoneyDocSpec) -> DocDecl<'m> {
     m.document(MoneyDocument(spec))
-        .typed_side(engine::Place::MoneyDoc)
-        .legal_paths(engine::settlements::register::RULES)
-        .legal_paths(engine::cash::register::RULES)
+        .typed_side(module_sdk_ledger::Place::MoneyDoc)
+        .legal_paths(register::RULES)
+        .legal_paths(module_sdk_ledger::cash::register::RULES)
         // A payment, a refund, «Інша операція» and a payment under a financial contract in a
         // currency settle currency items: the difference is the calculator's.
-        .legal_path(engine::fx::by_calculator::FX_DIFFERENCE_BY_CALCULATOR)
+        .legal_path(by_calculator::FX_DIFFERENCE_BY_CALCULATOR)
 }
 
 /// Registers the document types in the order of the section page, and the sequence of the cash
@@ -86,61 +95,65 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // The derived «Ставка ПДВ» of the money documents.
     m.derive_rule(
         money_common::PAYMENT_VAT_RATE_RULE,
-        engine::meta::derived::or_gone(money_common::derive_payment_vat_rate),
+        derived::or_gone(money_common::derive_payment_vat_rate),
     );
     // «Договір» of a payment of an invoice for payment
     m.derive_rule(
         money_common::INVOICE_CONTRACT_RULE,
-        engine::meta::derived::or_gone(money_common::derive_invoice_contract),
+        derived::or_gone(money_common::derive_invoice_contract),
     );
     // «Видати» of «Видатковий касовий ордер»
     m.derive_rule(
         money_common::ISSUED_TO_RULE,
-        engine::meta::derived::or_gone(money_common::derive_issued_to),
+        derived::or_gone(money_common::derive_issued_to),
     );
     // «Валюта добових» and «Днів добових» of «Авансовий звіт»
     m.derive_rule(
         advance_report::PER_DIEM_CURRENCY_RULE,
-        engine::meta::derived::or_undecided(advance_report::derive_per_diem_currency),
+        derived::or_undecided(advance_report::derive_per_diem_currency),
     );
     m.derive_rule(
         advance_report::PER_DIEM_DAYS_RULE,
-        engine::meta::derived::or_gone(advance_report::derive_per_diem_days),
+        derived::or_gone(advance_report::derive_per_diem_days),
     );
     m.derive_rule(
         advance_report::PER_DIEM_ITEM_RULE,
-        engine::meta::derived::or_gone(advance_report::derive_per_diem_item),
+        derived::or_gone(advance_report::derive_per_diem_item),
     );
     // «Надходження на банківський рахунок»
-    other_bases(
+    receipt_bases(other_bases(
         money_document(m, &BANK_RECEIPT)
             .typed::<BankReceipt>()
             .invariants()
             .based_on::<AdvanceReportKind>(),
-    );
+    ));
     // «Списання з банківського рахунку»: a refund of a bank receipt; an advance to an accountable person
-    other_bases(
+    payment_bases(other_bases(
         money_document(m, &BANK_PAYMENT)
             .legal_path(ACCOUNTABLE_RULE)
             .typed::<BankPayment>()
             .invariants()
             .based_on::<BankReceipt>()
             .based_on::<AdvanceReportKind>(),
-    );
-    // «Прибутковий касовий ордер»: the return of an advance
-    other_bases(
+    ));
+    // «Прибутковий касовий ордер»: cash taken from the bank; the return of an advance; the surplus
+    // found by a count
+    receipt_bases(other_bases(
         money_document(m, &CASH_RECEIPT)
             .legal_path(ACCOUNTABLE_RULE)
             .typed::<CashReceipt>()
-            .based_on::<AdvanceReportKind>(),
-    );
-    // «Видатковий касовий ордер»: an advance to an accountable person
-    other_bases(
+            .based_on::<BankPayment>()
+            .based_on::<AdvanceReportKind>()
+            .based_on::<ByCap<CashCount>>(),
+    ));
+    // «Видатковий касовий ордер»: an advance to an accountable person; the shortage found by a count
+    payment_bases(other_bases(
         money_document(m, &CASH_EXPENSE)
             .legal_path(ACCOUNTABLE_RULE)
             .typed::<CashExpense>()
-            .based_on::<AdvanceReportKind>(),
-    );
+            .based_on::<AdvanceReportKind>()
+            .based_on::<ByCap<CashCount>>(),
+    ));
     // The hryvnia equivalent of a currency amount: «100,00 USD × 41,25 = 4 125,00 грн».
     money_common::explain::register(m);
     // «Авансовий звіт»: settlements with a supplier paid by an accountable person and the goods
@@ -148,7 +161,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // (п. 198.6 ПКУ), mod-vat refers to the report by its capability `ADVANCE_REPORT`.
     m.document(AdvanceReport)
         .legal_path(ACCOUNTABLE_RULE)
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(register::RULES)
         .moves_stock()
         .typed::<AdvanceReportKind>()
         .invariants()
@@ -157,20 +170,22 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // «Купівля / Продаж валюти»: the money of the bank accounts; the exchange books its result
     // only (`engine.currency_exchange_net`, НП(С)БО 15 п. 6.8, НП(С)БО 16 п. 9.6)
     m.document(CurrencyPurchase)
-        .legal_paths(engine::cash::register::RULES)
-        .legal_path(engine::fx::exchange::CURRENCY_EXCHANGE_NET)
+        .legal_paths(module_sdk_ledger::cash::register::RULES)
+        .legal_path(exchange::CURRENCY_EXCHANGE_NET)
         .typed::<currency_purchase::model::CurrencyPurchase>()
         .invariants();
     m.document(CurrencySale)
-        .legal_paths(engine::cash::register::RULES)
-        .legal_path(engine::fx::exchange::CURRENCY_EXCHANGE_NET)
+        .legal_paths(module_sdk_ledger::cash::register::RULES)
+        .legal_path(exchange::CURRENCY_EXCHANGE_NET)
         .typed::<currency_sale::model::CurrencySale>()
         .invariants();
     // The receipt and expense cash orders are the sequence of the cash orders of the core.
-    m.contribute::<engine::cash::CashOrderSeries>(engine::cash::OrderSeries {
-        receipt: CASH_RECEIPT.code,
-        expense: CASH_EXPENSE.code,
-    });
+    m.contribute::<module_sdk_ledger::cash::CashOrderSeries>(
+        module_sdk_ledger::cash::OrderSeries {
+            receipt: CASH_RECEIPT.code,
+            expense: CASH_EXPENSE.code,
+        },
+    );
 }
 
 #[cfg(test)]

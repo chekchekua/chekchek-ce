@@ -3,35 +3,65 @@
 
 use crate::model::rates::{EsvExpenseBasis, FOP_GENERAL_ESV_EXPENSE_BASIS};
 use crate::model::status::RateClass;
-use engine::acc;
-use engine::norms::keys as norms;
-use engine::prelude::*;
-use engine::typed::RegisterRecord;
-use kernel::OnDate;
-use kernel::Rounding;
-use kernel::Year;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Rounding;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::norms::keys as norms;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::RegisterRecord;
 use serde::Serialize;
 
+use crate::calculators::supplier_expense::former_rule_through;
 use crate::domain::calendar::jan1;
 use crate::domain::esv;
 use crate::model::status::{System, Timeline};
 use crate::queries::esv::{esv_month, esv_month_with};
 use crate::queries::income;
 use crate::registers::EXPENSE;
-use crate::registers::fop_expense::ExpenseRecord;
+use crate::registers::fop_expense::{ExpenseRecord, OfClosedMonths};
 use std::collections::VecDeque;
 
 /// The net income of a FOP on the general system within a range (п. 177.2 ПКУ): income minus the
 /// paid expenses. With `with_esv`, ЄСВ за себе is an expense too (пп. 177.4.3 ПКУ: «суми єдиного
 /// внеску … у розмірах і порядку, встановлених законом»): the contribution **paid** within the
 /// range ([`esv_expense`]). `with_esv = false` gives the net income before the contribution, from
-/// which the ЄСВ chain takes the base of a month ([`esv_chain`]).
+/// which the ЄСВ chain takes the base of a month ([`esv_chain`]): the records that correct closed
+/// months are not of that month ([`OfClosedMonths`]).
 pub fn general_net(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
     with_esv: bool,
+) -> Result<Amount> {
+    net_of_days(
+        ctx,
+        org,
+        (from, to),
+        with_esv,
+        &ExpenseDays::of(ctx, org, to)?,
+    )
+}
+
+/// The net income of the general system from 1 January to `to` with the expenses of the days `days`.
+fn net_of_year(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    to: Date,
+    days: &ExpenseDays,
+) -> Result<Amount> {
+    let from = jan1(Period::of(to).year_of());
+    net_of_days(ctx, org, (from, to), true, days)
+}
+
+/// [`general_net`] with the expenses of the given days.
+fn net_of_days(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    (from, to): (Date, Date),
+    with_esv: bool,
+    days: &ExpenseDays,
 ) -> Result<Amount> {
     let mut income = Amount::ZERO;
     for m in income::income_rows(ctx, org, from, to)? {
@@ -42,7 +72,10 @@ pub fn general_net(
     }
     let mut expense = Amount::ZERO;
     for m in ctx.movements_of_period(EXPENSE, org, from, to, &DimFilter::new())? {
-        expense += ExpenseRecord::from_movement(&m)?.amount;
+        let of_range = with_esv || m.attr::<OfClosedMonths>()?.is_none();
+        if of_range && days.hold(m.moment.date) {
+            expense += ExpenseRecord::from_movement(&m)?.amount;
+        }
     }
     if with_esv {
         expense += esv_expense(ctx, org, from, to)?;
@@ -50,11 +83,201 @@ pub fn general_net(
     Ok(income - expense)
 }
 
+/// The days whose expenses reduce the income of the general system: all but those of the single tax.
+/// The income of the days of the single tax is not in the net income, so what was paid for it is not
+/// either (п. 177.2, пп. 2 п. 297.1 ПКУ). The records of the closing stand on the last day of the
+/// month, after the termination too, and are of the general system. Formerly the expenses of the whole
+/// year were counted, and a range that ends by the last day of the former rule
+/// ([`SUPPLIER_PAYMENTS`](crate::model::changed_rules::SUPPLIER_PAYMENTS)) is counted so through its
+/// last quarter that was taxed ([`taxed_through`]).
+pub(crate) struct ExpenseDays {
+    /// Every day through this one counts.
+    former: Option<Date>,
+    timeline: Timeline,
+}
+
+impl ExpenseDays {
+    /// Of a range that ends on `to`.
+    pub(crate) fn of(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        org: &Id,
+        to: Date,
+    ) -> Result<Self> {
+        let timeline = Timeline::load(ctx, org)?;
+        let former = match former_rule_through(ctx, org)? {
+            Some(last) if to <= last => taxed_through(&timeline, to),
+            _ => None,
+        };
+        Ok(ExpenseDays { former, timeline })
+    }
+
+    /// Of the tax from the start of the year to the end of a quarter: the former rule counted every
+    /// day of it for the quarters it taxed, and they keep their tax ([`given_before`]).
+    fn of_quarter(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, end: Date) -> Result<Self> {
+        let timeline = Timeline::load(ctx, org)?;
+        let former = former_rule_through(ctx, org)?;
+        let of_former = taxed_by_former(&timeline, former, Period::of(end));
+        Ok(ExpenseDays {
+            former: of_former.then_some(end),
+            timeline,
+        })
+    }
+
+    /// Every day through `to`, as the former rule.
+    fn all(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, to: Date) -> Result<Self> {
+        Ok(ExpenseDays {
+            former: Some(to),
+            timeline: Timeline::load(ctx, org)?,
+        })
+    }
+
+    pub(crate) fn hold(&self, date: Date) -> bool {
+        self.former.is_some_and(|last| date <= last) || !self.timeline.taxed_single_on(date)
+    }
+}
+
+/// Whether the former rule, in force through `former`, gave the quarter that ends with the month
+/// `quarter` its tax. It gave none to a quarter whose last month was not on the general system any
+/// more: the difference of such a quarter is counted by the rule of today.
+fn taxed_by_former(timeline: &Timeline, former: Option<Date>, quarter: Period) -> bool {
+    former.is_some_and(|last| quarter.last_day() <= last) && general_in(timeline, quarter)
+}
+
+/// The quarters of the year of `through` ended by that day for which the tax of the general system
+/// is counted (their last month is on it), by their last months.
+fn taxed_quarters(timeline: &Timeline, through: Date) -> Vec<Period> {
+    let month = Period::of(through);
+    month
+        .year_start()
+        .through(month)
+        .filter(|p| p.is_quarter_end() && p.last_day() <= through && general_in(timeline, *p))
+        .collect()
+}
+
+/// Whether a month of the quarter that ends with `quarter` is on the general system.
+fn general_in_quarter(timeline: &Timeline, quarter: Period) -> bool {
+    quarter
+        .quarter_start()
+        .through(quarter)
+        .any(|month| general_in(timeline, month))
+}
+
+/// ПДФО and the military levy.
+type Taxes = (Amount, Amount);
+
+fn taxes(tax: GeneralTax) -> Taxes {
+    (tax.pdfo, tax.military_levy)
+}
+
+/// The taxes from the start of the year to the end of `month` by the former rule.
+fn by_former(ctx: &ReadCtx<'_>, org: &Id, month: Period) -> Result<Taxes> {
+    let end = month.last_day();
+    let net = net_of_year(ctx, org, end, &ExpenseDays::all(ctx, org, end)?)?;
+    Ok(taxes(tax_of(ctx, net, end)?))
+}
+
+/// The taxes from the start of the year given before the quarter that ends with `quarter`.
+///
+/// Each closed quarter of the former rule was given the tax of the year less that of the quarter
+/// before it, both with the expenses of the days of the single tax. So a quarter closed by then takes
+/// off the same, and the first open one takes off the sum of what the closed quarters were given: a
+/// quarter of the single tax between them was given nothing.
+pub(crate) fn given_before(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    timeline: &Timeline,
+    quarter: Period,
+) -> Result<Taxes> {
+    if quarter.month() <= 3 {
+        return Ok((Amount::ZERO, Amount::ZERO));
+    }
+    let before = quarter.prev_quarter();
+    let former = former_rule_through(ctx, org)?;
+    if taxed_by_former(timeline, former, quarter) {
+        return by_former(ctx, org, before);
+    }
+
+    let first = quarter.year_start();
+    let earlier: Vec<Period> = first
+        .through(before)
+        .filter(|p| p.is_quarter_end())
+        .collect();
+    // A quarter counted by the rule of today before this one took the difference already.
+    let counted = |q: &Period| {
+        former.is_none_or(|last| q.last_day() > last) && general_in_quarter(timeline, *q)
+    };
+    if former.is_none_or(|last| last < first.first_day()) || earlier.iter().any(counted) {
+        return Ok(taxes(general_tax(ctx, org, before.last_day())?));
+    }
+    given_to_closed(ctx, org, timeline, former, &earlier)
+}
+
+/// The taxes given to the closed quarters of a year.
+fn given_to_closed(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    timeline: &Timeline,
+    former: Option<Date>,
+    quarters: &[Period],
+) -> Result<Taxes> {
+    let mut given = (Amount::ZERO, Amount::ZERO);
+    for quarter in quarters {
+        if taxed_by_former(timeline, former, *quarter) {
+            let now = by_former(ctx, org, *quarter)?;
+            let prev = match quarter.month() > 3 {
+                true => by_former(ctx, org, quarter.prev_quarter())?,
+                false => (Amount::ZERO, Amount::ZERO),
+            };
+            given.0 += now.0 - prev.0;
+            given.1 += now.1 - prev.1;
+        } else if general_in_quarter(timeline, *quarter) {
+            // Closed without its tax: the correction of the earlier quarter enters the difference.
+            given = taxes(general_tax(ctx, org, quarter.last_day())?);
+        }
+    }
+    Ok(given)
+}
+
+/// What the closed quarters of the former rule left untaxed in the year of `last`, its last day: the
+/// expenses `on_single` of the days of the single tax as far as they made the income of the closed
+/// quarters smaller.
+pub(crate) fn untaxed_by_single(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    timeline: &Timeline,
+    last: Date,
+    on_single: Amount,
+) -> Result<Amount> {
+    let income = |month: Period| {
+        let end = month.last_day();
+        net_of_year(ctx, org, end, &ExpenseDays::all(ctx, org, end)?)
+    };
+    let quarters = taxed_quarters(timeline, last);
+    let Some(end) = quarters.last() else {
+        return Ok(Amount::ZERO);
+    };
+    let right = (income(*end)? + on_single).max_of(Amount::ZERO);
+    let mut taxed = Amount::ZERO;
+    for quarter in &quarters {
+        taxed += income(*quarter)?.max_of(Amount::ZERO);
+        if quarter.month() > 3 {
+            taxed -= income(quarter.prev_quarter())?.max_of(Amount::ZERO);
+        }
+    }
+    Ok((right - taxed).min_of(on_single).max_of(Amount::ZERO))
+}
+
+/// The end of the last quarter of the year of `day` ended by then for which the tax of the general
+/// system is counted.
+pub(crate) fn taxed_through(timeline: &Timeline, day: Date) -> Option<Date> {
+    taxed_quarters(timeline, day).last().map(|p| p.last_day())
+}
+
 /// Whether ЄСВ за себе of a FOP on the general system is an expense when paid on `date`: the norm
 /// choice `fop.general_esv_expense_basis` (the version PAID from 01.01.2026). chekchek computed
 /// earlier years with the contribution accrued for their months, and they were declared that way,
 /// so they stay as they are.
-pub(crate) fn paid_basis(ctx: &dyn engine::BoundedReads, date: Date) -> Result<bool> {
+pub(crate) fn paid_basis(ctx: &dyn module_sdk_ledger::BoundedReads, date: Date) -> Result<bool> {
     Ok(match FOP_GENERAL_ESV_EXPENSE_BASIS.on(ctx, date)? {
         EsvExpenseBasis::Paid => true,
         EsvExpenseBasis::Accrued => false,
@@ -71,7 +294,7 @@ pub(crate) fn paid_basis(ctx: &dyn engine::BoundedReads, date: Date) -> Result<b
 /// expense of a month of [`esv_chain`], one rule for ПДФО and for the base of ЄСВ itself. A range
 /// that starts while the basis is the accrual takes the contribution accrued for its months.
 pub fn esv_expense(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -94,6 +317,34 @@ pub fn esv_expense(
         .iter()
         .filter(|m| a <= m.period && m.period <= b)
         .fold(Amount::ZERO, |sum, m| sum + m.expense))
+}
+
+/// The ЄСВ за себе in the expenses of the months of the general system within `months`, the same
+/// sums as [`esv_expense`].
+pub fn esv_expense_months(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    timeline: &Timeline,
+    (first, last): (Period, Period),
+) -> Result<Vec<(Period, Amount)>> {
+    let mut out = Vec::new();
+    for m in esv_chain(ctx, org, timeline, last)?.months {
+        if m.period < first || !general_in(timeline, m.period) {
+            continue;
+        }
+        let expense = if paid_basis(ctx, m.period.first_day())? {
+            m.expense
+        } else {
+            match m.esv {
+                Some(esv) => esv.esv,
+                None => continue,
+            }
+        };
+        if expense.is_positive() {
+            out.push((m.period, expense));
+        }
+    }
+    Ok(out)
 }
 
 /// A month of [`EsvChain`].
@@ -140,7 +391,7 @@ impl EsvChain {
 /// Закону № 2464-VI says «сума доходу …, що підлягає обкладенню податком на доходи фізичних осіб»,
 /// the net income of п. 177.2 ПКУ after пп. 177.4.3 ПКУ.
 pub(crate) fn esv_chain(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     through: Period,
@@ -185,7 +436,9 @@ pub(crate) fn esv_chain(
                 expense += own;
             }
             if e > own {
-                queue.push_back((e - own, counts));
+                // The month of the registration of groups 1–2 is followed by the single tax, whose days
+                // have no expenses: its contribution is one only when paid within the month.
+                queue.push_back((e - own, counts && general_status_in(timeline, p)));
             }
         }
         chain.months.push(ChainMonth {
@@ -227,7 +480,7 @@ fn cover(queue: &mut VecDeque<(Amount, bool)>, credit: &mut Amount, amount: Amou
 type Flows = (Vec<(Amount, bool)>, Vec<(Date, Amount)>);
 
 fn esv_flows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     to: Date,
@@ -235,19 +488,19 @@ fn esv_flows(
     let Some(tax) = crate::model::taxes::FopTax::EsvSelf.find(ctx)? else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let account = engine::core_catalogs::tax_account(&tax)?;
+    let account = module_sdk_ledger::core_catalogs::tax_account(&tax)?;
     let id = tax.id.to_string();
     // The entries of the ЄСВ account filtered by the tax, its first subconto.
     let chart = ctx.chart()?;
     let entries = ctx.key_entries(org, &SubcontoKey::new(&account, &id), None, Some(to))?;
     let mut opening = Vec::new();
     for e in &entries {
-        if chart.is_under(&e.entry.dr, engine::acc::OPENING_BALANCES.code())
+        if chart.is_under(&e.entry.dr, module_sdk_ledger::acc::OPENING_BALANCES.code())
             && chart.is_under(&e.entry.cr, &account)
             && e.entry.cr_sub[0].as_deref() == Some(id.as_str())
             && e.entry.amount.is_positive()
         {
-            let start = kernel::dates::next_day(e.moment.date);
+            let start = dates::next_day(e.moment.date);
             let general = timeline
                 .on(start)
                 .map(OnDate::into_value)
@@ -284,9 +537,14 @@ pub struct GeneralTax {
     pub military_levy: Amount,
 }
 
-pub fn general_tax(ctx: &ReadCtx<'_>, org: &Id, year: Year, end: Date) -> Result<GeneralTax> {
+pub fn general_tax(ctx: &ReadCtx<'_>, org: &Id, end: Date) -> Result<GeneralTax> {
     // ЄСВ за себе is an expense of a ФОП on the general system (пп. 177.4.3 ПКУ).
-    let net = general_net(ctx, org, jan1(year), end, true)?;
+    let net = net_of_year(ctx, org, end, &ExpenseDays::of_quarter(ctx, org, end)?)?;
+    tax_of(ctx, net, end)
+}
+
+/// The tax of a net income by the rates of the day `end`.
+pub fn tax_of(ctx: &ReadCtx<'_>, net: Amount, end: Date) -> Result<GeneralTax> {
     let base = net.max_of(Amount::ZERO);
     // Under п. 167.1 ПКУ the rate is 18 % from 01.01.2016; before that there were two rates, which
     // are not computed.
@@ -307,8 +565,49 @@ pub fn general_tax(ctx: &ReadCtx<'_>, org: &Id, year: Year, end: Date) -> Result
     })
 }
 
-/// Whether the organization is a FOP on the general system in a month.
+/// Whether the months `first..=last` have a tax of the general system to count, although the status
+/// ended before the last of them. The month of the registration of groups 1–2 has one only with
+/// income: without it there is nothing to pay or to declare.
+pub fn taxed_in(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    timeline: &Timeline,
+    (first, last): (Period, Period),
+) -> Result<bool> {
+    for month in first.through(last) {
+        if general_status_in(timeline, month)
+            || general_in(timeline, month) && has_general_income(ctx, org, month)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_general_income(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    month: Period,
+) -> Result<bool> {
+    for m in income::income_rows(ctx, org, month.first_day(), month.last_day())? {
+        if income::record(&m)?.rate_class == Some(RateClass::General) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a FOP has a day of the general system in a month, the month of the registration of groups
+/// 1–2 included.
 pub fn general_in(timeline: &Timeline, period: Period) -> bool {
+    timeline
+        .periods(period.first_day(), period.last_day())
+        .iter()
+        .any(|(_, last, _)| timeline.general_on(*last))
+}
+
+/// Whether the tax status of a FOP is the general system in a month.
+pub fn general_status_in(timeline: &Timeline, period: Period) -> bool {
     timeline
         .periods(period.first_day(), period.last_day())
         .iter()

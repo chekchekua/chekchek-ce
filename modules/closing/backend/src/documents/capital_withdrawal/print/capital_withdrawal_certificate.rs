@@ -8,12 +8,18 @@
 //! responsible for the operation (the head and the chief accountant).
 
 use chrono::Datelike;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use kernel::{Percent, Rounding};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::calendar::PaymentCount;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Percent, Rounding};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 
 use crate::documents::capital_withdrawal::{CapitalWithdrawal, WithdrawalHeader, rate_or_none};
 use crate::print::common::{CertificateData, certificate_signatures, info};
@@ -34,7 +40,12 @@ pub struct CapitalWithdrawalCertificate;
 /// «Видаткова накладна № РН-000001 від 20.11.2026» of the basis document.
 fn basis_text(
     ctx: &PrintCtx<'_>,
-    basis: Option<engine::typed::Link<engine::links::Executes, engine::typed::AnyDoc>>,
+    basis: Option<
+        module_sdk_ledger::typed::Link<
+            module_sdk_ledger::links::Executes,
+            module_sdk_ledger::typed::AnyDoc,
+        >,
+    >,
 ) -> Result<Option<String>> {
     let Some(id) = basis else {
         return Ok(None);
@@ -62,11 +73,11 @@ pub fn certificate_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Certificat
     let h = WithdrawalHeader::read_draft(&doc.header).strict()?;
     // saturate: the print of a draft without its kind yet
     let kind = h.kind.unwrap_or(WithdrawalKind::Other);
-    // saturate: the print of a draft without its kind yet
+    // saturate: a draft without its base yet prints 0 (posting refuses it)
     let base = h.base.unwrap_or(Amount::ZERO);
-    // saturate: the print of a draft without its kind yet
+    // saturate: no tax of a non-resident paid — no credit (п. 141.10 ПКУ)
     let credit = h.nonresident_tax.unwrap_or(Amount::ZERO);
-    // saturate: the print of a draft without its kind yet
+    // saturate: a draft before «Заповнити» has no tax yet and prints 0
     let tax = h.tax.unwrap_or(Amount::ZERO);
     // saturate: a draft on a date without the rate prints 0 (its posting refuses)
     let rate = rate_or_none(&ctx.read(), Some(kind), doc.date)?.unwrap_or(Percent::ZERO);
@@ -156,8 +167,8 @@ pub fn certificate_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<Certificat
 fn deadline_note(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
     let read = ctx.read();
     // From which day the 10 days of payment count (the policy option).
-    let count = engine::calendar::PaymentCount::of_policy(&read.policy(&doc.org, doc.date)?)?;
-    let cal = engine::calendar::NormCalendar::load(&read)?;
+    let count = PaymentCount::of_policy(&read.policy(&doc.org, doc.date)?)?;
+    let cal = NormCalendar::load(&read)?;
     if let Some(end) = crate::queries::capital_tax::loss_of_status_end(&read, &doc.org, doc.date)?
         .filter(|e| doc.date <= *e)
     {
@@ -177,7 +188,7 @@ fn deadline_note(ctx: &PrintCtx<'_>, doc: &Document) -> Result<String> {
     let period = tax_period(&read, doc.date)?;
     let (end, text) = match period {
         CapitalTaxPeriod::Year => (
-            kernel::dates::last_day_of_year(doc.date),
+            dates::last_day_of_year(doc.date),
             format!("річної декларації за {} рік", doc.date.year()),
         ),
         CapitalTaxPeriod::Quarter => {

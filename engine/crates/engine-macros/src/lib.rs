@@ -26,8 +26,10 @@
 //! generates a delegating impl that runs every method on behalf of the object's module (the guard
 //! of the module tables, `engine::platform::acting`).
 //!
-//! The generated code refers to the engine as `::engine` (inside the engine this works through
-//! `extern crate self as engine`).
+//! The generated code names the contract of a module (`module-sdk-ledger`, `module-sdk`) or the
+//! engine, whichever the crate depends on (`root.rs`; inside the engine `::engine` works through
+//! `extern crate self as engine`). The templates write `__engine::…` for any of them.
+//! Those of `Aggregate`, `BookColumns` and `#[scoped]` write `::engine`: only the engine uses them.
 #![allow(
     clippy::wildcard_enum_match_arm,
     clippy::unwrap_used,
@@ -49,8 +51,10 @@ mod input_schema;
 mod op;
 mod party;
 mod policy;
+mod receipt;
 mod register;
 mod report_row;
+mod root;
 mod rules;
 mod scoped;
 mod tables;
@@ -60,7 +64,7 @@ use proc_macro::TokenStream;
 use syn::{DeriveInput, parse_macro_input};
 
 fn expand(r: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
-    match r {
+    match r.and_then(root::resolve) {
         Ok(t) => t.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -110,7 +114,16 @@ pub fn input_schema(input: TokenStream) -> TokenStream {
     expand(input_schema::expand(input))
 }
 
-/// A list of codes: `ALL`, `code`, `label`, `parse` and `store::codes::CodeEnum`
+/// The step of `engine::receipt!` before the derives of `serde`: the path of `serde` ([`receipt`]).
+/// Use it through `engine::receipt!`.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn receipt_serde(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as syn::ItemStruct);
+    expand(receipt::expand(item))
+}
+
+/// A list of codes: `ALL`, `code`, `label`, `parse` and `kernel::CodeEnum`
 /// (`#[code_enum(closed)]` marks a closed list, whose column carries a `CHECK`).
 #[proc_macro_derive(CodeEnum, attributes(value, code_enum))]
 pub fn derive_code_enum(input: TokenStream) -> TokenStream {

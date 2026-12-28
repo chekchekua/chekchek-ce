@@ -23,13 +23,12 @@
 //!   * `KEPT`: the month is current again; on to the next one;
 //!   * `DEFERRED`: a client wrote meanwhile; the run wrote nothing, and the database is retried
 //!     when it is next free;
-//!   * `DIFFERS`: the closing would change. The month stays «потребує перезакриття» with the causes
-//!     the trial kept (`pri_core_closing_periods.trial`: «зміна програми» (the versions of the
-//!     steps) or the accountant's data; `closing.month.list`, `closing.impact.start`, the closing
-//!     plan). **The loop never re-closes anything**: a re-closing is a whole month in one write
-//!     call, so a writer would wait for the month, not for a step. Months the program changed are
-//!     re-closed by the closing plan (`closing.plan.step`, one month per call) or by the re-closing
-//!     after an upgrade at server start (`crate::upgrade`);
+//!   * `DIFFERS`: the closing would change. The month stays closed with the causes the trial kept
+//!     (`pri_core_closing_periods.trial`; `closing.month.list`, `closing.impact.start`, the closing
+//!     plan): «потребує перезакриття» if the accountant's data changed it, as it was if only an
+//!     update of the program did (`program`), and then the next month is tried. **The loop never
+//!     re-closes anything**: that is the accountant's decision (`closing.plan.step`, one month per
+//!     call);
 //!   * `NOTHING`: on to the next organization.
 //!
 //! An organization whose closing plan is running (`closing.plan.step`: the journal
@@ -456,9 +455,8 @@ fn pass_in(
                         org = %org,
                         period = ?step.period,
                         program = step.program,
-                        "пробне перезакриття: закриття зміниться, місяць лишено «потребує перезакриття» з причиною"
+                        "пробне перезакриття: закриття зміниться, місяць лишено закритим з причиною"
                     );
-                    break;
                 }
             }
             if !step.more {

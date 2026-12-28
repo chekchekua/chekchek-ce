@@ -2,7 +2,7 @@
 //! in any module. For each `mod-*` crate except the application crates ([`APP_CRATES`]):
 //!
 //! * `folder <path>`: a folder of `src/` (or of an area) whose name is not one of [`FOLDERS`];
-//! * `file <path>`: a file of `src/` other than `lib.rs` and `sections.rs`, or a file of an area
+//! * `file <path>`: a file of `src/` other than [`ROOT_FILES`], or a file of an area
 //!   other than `mod.rs`, whose name is not one of [`FOLDERS`] (`model.rs` stands for `model/`);
 //! * `missing <crate>/src/<folder>`: a folder of [`REQUIRED`] that the module does not have.
 //!
@@ -55,8 +55,8 @@ pub const FOLDERS: &[&str] = &[
 /// accounts.
 pub const REQUIRED: &[&str] = &["model"];
 
-/// Files of `src/` besides the folders.
-pub const ROOT_FILES: &[&str] = &["lib.rs", "sections.rs"];
+/// Files of `src/` besides the folders; `help_pages.rs` registers the pages of `docs/help/`.
+pub const ROOT_FILES: &[&str] = &["help_pages.rs", "lib.rs", "sections.rs"];
 
 /// The areas of the big modules: folders of `src/` with the module sub-layout.
 pub const AREAS: &[(&str, &[&str])] = &[

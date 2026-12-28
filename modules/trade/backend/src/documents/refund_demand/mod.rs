@@ -25,11 +25,11 @@ pub mod print {
     pub mod refund_demand;
 }
 
-use engine::document::Phase;
-use engine::format;
-use engine::prelude::*;
-use engine::typed::{Account, Currencies, FieldSet, TypedRow};
-use kernel::{CurAmount, Currency, Valued};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel::{CurAmount, Currency, Valued};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, Currencies, FieldSet, TypedRow};
 
 use super::codes::REFUND_DEMAND;
 use super::common::party_change::positive;
@@ -38,12 +38,12 @@ use crate::model::accounts::TradeAccounts;
 pub use model::{RefundDemand, RefundDemandHeader, RefundDemandTotals};
 
 /// The fields of the header.
-const F: <RefundDemandHeader as engine::typed::FieldSet>::Ids = RefundDemandHeader::F;
+const F: <RefundDemandHeader as module_sdk_ledger::typed::FieldSet>::Ids = RefundDemandHeader::F;
 
 /// Registers the document type.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.document(RefundDemandType)
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(module_sdk_ledger::settlements::register::RULES)
         .typed::<RefundDemand>();
 }
 
@@ -84,7 +84,7 @@ impl DocumentType for RefundDemandType {
             "Вимога про повернення переплати",
             "Вимоги про повернення переплати",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL])
         .moves(&["settlements"])
         .number_prefix("ВПП-")
         .printable()
@@ -92,7 +92,11 @@ impl DocumentType for RefundDemandType {
         .totals_of::<RefundDemandTotals>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // saturate(input): `fill` reads a form, a card or a draft before it is saved; the generic
         // check on save reports a malformed field
         let draft = RefundDemandHeader::read_draft_in(&doc.header, &Currencies::of(ctx)).value;
@@ -107,7 +111,7 @@ impl DocumentType for RefundDemandType {
     /// reported together (1001); the posting itself checks the overpayment on the date.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -163,8 +167,8 @@ impl DocumentType for RefundDemandType {
         // historical rates of the advances; its currency comes from the register.
         let balance = settlement_balance(
             ctx,
-            engine::typed::Ref::new(deal.counterparty),
-            engine::typed::Ref::new(deal.contract),
+            module_sdk_ledger::typed::Ref::new(deal.counterparty),
+            module_sdk_ledger::typed::Ref::new(deal.contract),
             Side::Customer,
         )?;
         // In the currency of the contract (one with `amount`).
@@ -182,7 +186,7 @@ impl DocumentType for RefundDemandType {
         }
         later_refusal(ctx, doc, &deal, balance.cur, amount)?;
         owed_refusal(ctx, doc, &deal, currency, amount)?;
-        let book = engine::settlements::fx::advance_refund_book(
+        let book = module_sdk_ledger::settlements::fx::advance_refund_book(
             advance_uah,
             CurAmount::new(advance_cur, currency),
             CurAmount::new(amount, currency),
@@ -202,7 +206,7 @@ impl DocumentType for RefundDemandType {
         // with no exchange difference on the document date.
         let entry = GlEntry::between(
             Account::parse(acc.settlements.advance(Side::Customer), &ctx.chart()?)?,
-            engine::acc::OTHER_CREDITORS.account(),
+            module_sdk_ledger::acc::OTHER_CREDITORS.account(),
             book,
         )
         .dr_subs(deal.parties())
@@ -225,8 +229,8 @@ impl DocumentType for RefundDemandType {
         // The overpayment moves to 685 at its book value: the refunds that settle it there follow a
         // demand changed back-dated (the calculator `fx_settlement`).
         for m in &mut set.regs {
-            if m.register == engine::settlements::REGISTER {
-                *m = engine::fx::debt::DebtValue::Book.stamp(m.clone());
+            if m.register == module_sdk_ledger::settlements::REGISTER {
+                *m = module_sdk_ledger::fx::debt::DebtValue::Book.stamp(m.clone());
             }
         }
         Ok(set)
@@ -261,12 +265,16 @@ fn later_refusal(
     amount: Amount,
 ) -> Result<()> {
     let currency = before.currency();
-    let cur = engine::settlements::SettlementRecord::F.cur_amount;
+    let cur = module_sdk_ledger::settlements::SettlementRecord::F.cur_amount;
     let mut later: Vec<StoredMovement> = ctx
         .key_movements(
-            engine::settlements::REGISTER,
+            module_sdk_ledger::settlements::REGISTER,
             &doc.org,
-            &engine::settlements::queries::key(deal.counterparty, deal.contract, Side::Customer),
+            &module_sdk_ledger::settlements::queries::key(
+                deal.counterparty,
+                deal.contract,
+                Side::Customer,
+            ),
             Some(MomentBound::Through(doc.moment())),
             None,
         )?
@@ -306,7 +314,7 @@ fn owed_refusal(
     currency: Currency,
     amount: Amount,
 ) -> Result<()> {
-    let account = engine::acc::OTHER_CREDITORS.code();
+    let account = module_sdk_ledger::acc::OTHER_CREDITORS.code();
     let (cp, contract) = (deal.counterparty.to_string(), deal.contract.to_string());
     let ours = |subs: &[Option<String>; 3]| {
         subs[0].as_deref() == Some(cp.as_str()) && subs[1].as_deref() == Some(contract.as_str())
@@ -317,11 +325,11 @@ fn owed_refusal(
         Some(c) if c.currency() == currency => c.amount(),
         Some(_) | None => Amount::ZERO,
     };
-    let before = match engine::settlements::fx::demanded_overpayment(
+    let before = match module_sdk_ledger::settlements::fx::demanded_overpayment(
         ctx,
         &doc.org,
-        engine::typed::Ref::new(deal.counterparty),
-        engine::typed::Ref::new(deal.contract),
+        module_sdk_ledger::typed::Ref::new(deal.counterparty),
+        module_sdk_ledger::typed::Ref::new(deal.contract),
         currency,
         MomentBound::Before(doc.moment()),
     )? {
@@ -344,10 +352,10 @@ fn owed_refusal(
     // What the document at hand paid out of 685.
     let mut refunded = Amount::ZERO;
     for (i, e) in later.iter().enumerate() {
-        if engine::acc::OTHER_CREDITORS.covers(&e.entry.cr) && ours(&e.entry.cr_sub) {
+        if module_sdk_ledger::acc::OTHER_CREDITORS.covers(&e.entry.cr) && ours(&e.entry.cr_sub) {
             owed += in_currency(&e.entry.cr_cur);
         }
-        if engine::acc::OTHER_CREDITORS.covers(&e.entry.dr) && ours(&e.entry.dr_sub) {
+        if module_sdk_ledger::acc::OTHER_CREDITORS.covers(&e.entry.dr) && ours(&e.entry.dr_sub) {
             owed -= in_currency(&e.entry.dr_cur);
             refunded += in_currency(&e.entry.dr_cur);
         }

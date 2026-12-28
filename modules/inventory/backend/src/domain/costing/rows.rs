@@ -1,14 +1,20 @@
 //! The calculator's derived rows in canonical form. What a costing request writes (the movements of
 //! the valued registers, GL entries) is compared with what is stored, so only the requests whose
 //! rows differ are rewritten. The row types, the subconto of an account of a key and the attributes
-//! of a transfer receipt come from the core's valuation storage (`engine::stock`, its store), which
-//! reads the stored rows into them.
+//! of a transfer receipt come from the core's valuation storage (`module_sdk_ledger::stock`, its
+//! store), which reads the stored rows into them.
 
-use engine::prelude::*;
-use engine::stock::ValuedLayout;
-pub use engine::stock::{EntryRow, MovRow, lot_attrs, stock_subs};
+use std::collections::BTreeMap;
 
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{COVER_UNITS, ValuedLayout};
+pub use module_sdk_ledger::stock::{EntryRow, MovRow, lot_attrs, stock_subs};
+
+use super::chain::{CoverUnits, LISTED_STEPS};
 use super::state::Portion;
+
+/// The field of the way in the units of a correction ([`CoverUnits::path`]).
+const PATH: &str = "path";
 
 /// Adjacent portions of the same batch merged into one.
 pub(crate) fn merge_by_batch(portions: &[Portion]) -> Vec<Portion> {
@@ -51,10 +57,12 @@ pub(crate) fn canonical_movement(
     let mut amount = Amount::ZERO;
     for (name, v) in &m.values {
         match v {
-            engine::ResValue::Qty(q) if name == layout.qty_name => qty = *q,
-            engine::ResValue::Amount(a) if name == layout.amount_name => amount = *a,
+            module_sdk_ledger::ResValue::Qty(q) if name == layout.qty_name => qty = *q,
+            module_sdk_ledger::ResValue::Amount(a) if name == layout.amount_name => amount = *a,
             // A resource with another name or kind is not the valued quantity or amount.
-            engine::ResValue::Qty(_) | engine::ResValue::Amount(_) | engine::ResValue::Int(_) => {}
+            module_sdk_ledger::ResValue::Qty(_)
+            | module_sdk_ledger::ResValue::Amount(_)
+            | module_sdk_ledger::ResValue::Int(_) => {}
         }
     }
     let (arrived, writedown) = lot_attrs(m.attrs.as_ref())?;
@@ -71,17 +79,70 @@ pub(crate) fn canonical_movement(
         cover_of: m
             .attrs
             .as_ref()
-            .is_some_and(|a| a.get(engine::stock::COVER_OF).is_some()),
-        chain: engine::stock::chain_attrs(m.attrs.as_ref()),
+            .is_some_and(|a| a.get(module_sdk_ledger::stock::COVER_OF).is_some()),
+        chain: module_sdk_ledger::stock::chain_attrs(m.attrs.as_ref()),
     })
+}
+
+/// A stored movement as the calculator compares it.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredRow {
+    /// The movement with the way of a correction in the form the calculator writes now
+    /// ([`CoverUnits::normalized`]). Everything else is as it is stored.
+    pub(crate) row: MovRow,
+    /// The way as an earlier version wrote it, if in another form.
+    former: Option<Value>,
+}
+
+/// The stored rows of the request lines (the document and the number of the line) with a way that an
+/// earlier version wrote in another form.
+pub(crate) type FormerRows = BTreeMap<(Id, i64), Vec<StoredRow>>;
+
+impl StoredRow {
+    pub(crate) fn read(mut row: MovRow) -> Result<StoredRow> {
+        let mut former = None;
+        if let Some(units) = row.chain.as_mut().and_then(|c| c.get_mut(COVER_UNITS))
+            && let Some(way) = units.get(PATH)
+            && way
+                .as_array()
+                .is_some_and(|steps| steps.len() > LISTED_STEPS)
+        {
+            let damaged = |e| Error::internal(format!("«{COVER_UNITS}» коригування: {e}"));
+            let read: CoverUnits = serde_json::from_value(units.clone()).map_err(damaged)?;
+            let now = serde_json::to_value(read.normalized().path).map_err(damaged)?;
+            if now != *way {
+                former = Some(std::mem::replace(&mut units[PATH], now));
+            }
+        }
+        Ok(StoredRow { row, former })
+    }
+
+    /// Whether an earlier version wrote the way in another form.
+    pub(crate) fn is_former(&self) -> bool {
+        self.former.is_some()
+    }
+}
+
+/// Puts the way of a correction back in the form it is stored in, when the correction `m` about to
+/// be written (`row` in canonical form) is one of the `former` rows, which it leaves: a rewritten line
+/// keeps the rows that say the same as they were, in a closed period too.
+pub(crate) fn keep_form(m: &mut RegMovement, row: &MovRow, former: &mut Vec<StoredRow>) {
+    let Some(same) = former.iter().position(|s| s.row == *row) else {
+        return;
+    };
+    if let Some(way) = former.remove(same).former
+        && let Some(units) = m.attrs.as_mut().and_then(|a| a.get_mut(COVER_UNITS))
+    {
+        units[PATH] = way;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::NaiveDate;
-    use engine::accounts::AccountKind;
-    use engine::stock::{STOCK_VALUED, ValuedRegister};
+    use module_sdk_ledger::accounts::AccountKind;
+    use module_sdk_ledger::stock::{STOCK_VALUED, ValuedRegister};
     use pretty_assertions::assert_eq;
 
     use crate::domain::costing::{STOCK, StockKey};
@@ -100,7 +161,7 @@ mod tests {
     }
 
     fn stock_def() -> RegisterDef {
-        <engine::stock::register::StockRecord as engine::typed::RegisterRecord>::register_def()
+        <module_sdk_ledger::stock::register::StockRecord as module_sdk_ledger::typed::RegisterRecord>::register_def()
     }
 
     fn stock_layout() -> ValuedLayout {
@@ -111,8 +172,8 @@ mod tests {
     fn stock_subconto_follows_the_account_order() {
         let layout = stock_layout();
         let key = StockKey::new(
-            engine::typed::Ref::new(Id::new()),
-            engine::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
+            module_sdk_ledger::typed::Ref::new(Id::new()),
         );
         let (w, i) = (
             Some(key.warehouse().unwrap().unwrap().to_string()),
@@ -132,7 +193,7 @@ mod tests {
         assert_eq!(
             stock_subs(
                 &layout,
-                Some(&account(&["item", engine::assets::FIXED_ASSET])),
+                Some(&account(&["item", module_sdk_ledger::assets::FIXED_ASSET])),
                 &key
             ),
             [i, None, None]
@@ -153,7 +214,7 @@ mod tests {
         };
         // Has the shape of `consignment.stock_at_agents` (mod-consignment `AgentStockRecord`; a
         // code dimension `kind` beside the references).
-        #[derive(engine::typed::RegisterRecord, Debug, Clone, PartialEq)]
+        #[derive(module_sdk_ledger::typed::RegisterRecord, Debug, Clone, PartialEq)]
         #[register(
             code = "consignment.stock_at_agents",
             label = "Запаси в комісіонерів",
@@ -161,27 +222,32 @@ mod tests {
         )]
         struct AgentsRecord {
             #[dim(label = "Контрагент")]
-            counterparty: Option<engine::typed::Ref<engine::kinds::Counterparty>>,
+            counterparty:
+                Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Counterparty>>,
             #[dim(label = "Договір")]
-            contract: Option<engine::typed::Ref<engine::kinds::Contract>>,
+            contract: Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Contract>>,
             #[dim(label = "Вид")]
             kind: Option<String>,
             #[dim(label = "Номенклатура")]
-            item: Option<engine::typed::Ref<engine::kinds::Item>>,
+            item: Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Item>>,
             #[dim(label = "Партія")]
-            batch: Option<engine::typed::AnyDocRef>,
+            batch: Option<module_sdk_ledger::typed::AnyDocRef>,
             #[resource(label = "Кількість")]
             qty: Qty,
             #[resource(label = "Сума")]
             amount: Amount,
         }
-        use engine::typed::RegisterRecord as _;
+        use module_sdk_ledger::typed::RegisterRecord as _;
         let def = AgentsRecord::register_def();
         let layout = ValuedLayout::of_def(&AGENTS, &def).unwrap();
         let (cp, contract, item) = (Id::new(), Id::new(), Id::new());
         let key = StockKey::at(
             "consignment.stock_at_agents",
-            engine::stock::Loc::of([cp.to_string(), contract.to_string(), "COMMISSION".into()]),
+            module_sdk_ledger::stock::Loc::of([
+                cp.to_string(),
+                contract.to_string(),
+                "COMMISSION".into(),
+            ]),
             item,
         );
         // 283: item, counterparty, contract
@@ -198,10 +264,10 @@ mod tests {
             ]
         );
         let m = AgentsRecord {
-            counterparty: Some(engine::typed::Ref::new(cp)),
-            contract: Some(engine::typed::Ref::new(contract)),
+            counterparty: Some(module_sdk_ledger::typed::Ref::new(cp)),
+            contract: Some(module_sdk_ledger::typed::Ref::new(contract)),
             kind: Some("COMMISSION".into()),
-            item: Some(engine::typed::Ref::new(item)),
+            item: Some(module_sdk_ledger::typed::Ref::new(item)),
             batch: None,
             qty: Qty::from_int(1),
             amount: Amount::from_int(5),
@@ -216,7 +282,7 @@ mod tests {
     #[test]
     fn canonical_form_of_a_movement() {
         let moment = Moment::new(NaiveDate::from_ymd_opt(2026, 2, 3).unwrap(), 9);
-        let f = engine::stock::register::StockRecord::F;
+        let f = module_sdk_ledger::stock::register::StockRecord::F;
         let m = RegMovement::expense(STOCK)
             .dim(f.warehouse.name(), "w")
             .dim(f.item.name(), "i")

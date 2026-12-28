@@ -2,10 +2,10 @@
 //! (`templates/cash.typ`, imported as `/cash.typ`), dates and amounts in the cash forms' notation,
 //! and the employee, cashier and bank account as printed.
 
-use ::print::format;
 use chrono::{Datelike, NaiveDate};
-use engine::kernel::{PrescribedBlank, SignatoryName};
-use engine::prelude::*;
+use module_sdk_ledger::kernel::{PrescribedBlank, SignatoryName};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{data, format};
 
 /// Shared blocks of the module's templates (`#import "/cash.typ": *`).
 pub(crate) const CASH_TYP: &str = include_str!("../../templates/cash.typ");
@@ -18,6 +18,23 @@ pub(crate) fn date_quoted(d: NaiveDate) -> String {
         format::month_genitive(d.month()),
         d.year()
     )
+}
+
+/// The signatures of the payer on a bank form, `[caption, name]`: «Керівник» and «Головний
+/// бухгалтер» of a legal entity; an entrepreneur signs as «Фізична особа — підприємець», with an
+/// accountant only if the card of the organization names one (ЦКУ ст. 50 ч. 1: a natural person has
+/// no head).
+pub(crate) fn account_signatures(org: &Party) -> Vec<[String; 2]> {
+    let head = if data::is_entrepreneur(org) {
+        data::head_position(org)
+    } else {
+        "Керівник"
+    };
+    let mut out = vec![[head.to_string(), org.director_name.to_string()]];
+    if let Some(a) = data::Signature::accountant("", org) {
+        out.push([a.position, a.name.to_string()]);
+    }
+    out
 }
 
 /// An amount split into the whole units and the hundredths: `1 200,50` → (`1 200`, `50`).
@@ -50,15 +67,17 @@ pub(crate) struct Person {
 /// The employee referenced by `field` of the header (empty when the field is empty).
 pub(crate) fn employee(
     ctx: &PrintCtx<'_>,
-    employee: Option<engine::typed::Ref<engine::kinds::Employee>>,
+    employee: Option<module_sdk_ledger::typed::Ref<module_sdk_ledger::kinds::Employee>>,
 ) -> Result<Person> {
     let Some(employee) = employee else {
         return Ok(Person::default());
     };
     let item = ctx.catalog_item(&employee.id())?;
     // saturate: a person without a position prints blank
-    let position = engine::people::position_of(ctx, &item)?.unwrap_or_default();
-    let card = item.data_draft::<engine::people::EmployeeData>().strict()?;
+    let position = module_sdk_ledger::people::position_of(ctx, &item)?.unwrap_or_default();
+    let card = item
+        .data_draft::<module_sdk_ledger::people::EmployeeData>()
+        .strict()?;
     // saturate: an employee without РНОКПП prints blank
     let rnokpp = card.rnokpp.unwrap_or_default();
     Ok(Person {
@@ -74,17 +93,19 @@ pub(crate) fn employee(
 /// blank if there is no cashier.
 pub(crate) fn cashier(ctx: &PrintCtx<'_>, desk: &Id, on: NaiveDate) -> Result<SignatoryName> {
     let item = ctx.catalog_item(desk)?;
-    Ok(match engine::cash::desk_cashier(ctx, &item, on)? {
-        Some(s) => SignatoryName::on_blank(&s.full(), PrescribedBlank::NbuCash),
-        None => SignatoryName::BLANK,
-    })
+    Ok(
+        match module_sdk_ledger::cash::desk_cashier(ctx, &item, on)? {
+            Some(s) => SignatoryName::on_blank(&s.full(), PrescribedBlank::NbuCash),
+            None => SignatoryName::BLANK,
+        },
+    )
 }
 
 /// Details of an organization's bank account: (IBAN, bank name, МФО).
 pub(crate) fn bank_account(ctx: &PrintCtx<'_>, id: &Id) -> Result<(String, String, String)> {
     let item = ctx.catalog_item(id)?;
     let card = item
-        .data_draft::<engine::cash::BankAccountData>()
+        .data_draft::<module_sdk_ledger::cash::BankAccountData>()
         .strict()?;
     // saturate: an account without an IBAN prints blank
     let iban = card.iban.unwrap_or_default();
@@ -93,11 +114,11 @@ pub(crate) fn bank_account(ctx: &PrintCtx<'_>, id: &Id) -> Result<(String, Strin
     let mfo = match card.bank_code.filter(|m| !m.is_empty()) {
         Some(m) => m,
         // saturate: if the IBAN has no МФО, the print leaves it blank to fill in by hand (above)
-        None => engine::print::iban_mfo(&iban).unwrap_or_default(),
+        None => module_sdk_ledger::print::iban_mfo(&iban).unwrap_or_default(),
     };
     let bank = match card.bank_name.filter(|b| !b.is_empty()) {
         Some(b) => b,
-        None => engine::print::bank_by_mfo(ctx, &mfo)?
+        None => module_sdk_ledger::print::bank_by_mfo(ctx, &mfo)?
             // saturate: a bank unknown by its MFO prints blank, to fill in by hand
             .unwrap_or_default(),
     };

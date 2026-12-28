@@ -3,11 +3,14 @@
 //! accounts, whether interest is charged).
 
 use chrono::NaiveDate;
-use engine::core_catalogs::ContractData;
-use engine::kinds::{Contract, Counterparty, Currency as CurrencyItem};
-use engine::prelude::*;
-use engine::typed::{Currencies, FieldSet, Kind, Ref};
-use kernel::{CurAmount, Currency, FxRate};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::analytics::address_history::AddressHistory;
+use module_sdk_ledger::analytics::resolve;
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::kernel::{CurAmount, Currency, FxRate};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Currency as CurrencyItem};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Currencies, FieldSet, Kind, Ref};
 
 use super::fin_kind::FinKind;
 use super::terms::{TermClass, Terms};
@@ -22,6 +25,9 @@ pub struct FinContract {
     pub counterparty: Id,
     pub kind: FinKind,
     pub terms: Terms,
+    /// History of the cost address of an operating lease taken (`expenseHistory`): empty when it
+    /// never changed after the rent was recognized.
+    pub expense_history: AddressHistory,
     /// The term's classification as of its start, by the norms and the organization's policy
     /// ([`Terms::class`]).
     pub class: TermClass,
@@ -33,6 +39,15 @@ impl FinContract {
     /// Settlement account of the contract.
     pub fn account(&self) -> String {
         self.terms.account(self.class)
+    }
+
+    /// The cost address of the rent of `period`: the one in force then, or that of the card if it
+    /// never changed after the rent was recognized. `None` leaves the account to the program (92).
+    pub fn expense_in(&self, period: Period) -> Option<&CostAddress> {
+        match self.expense_history.in_force(period) {
+            Some(revision) => revision.expense.as_ref(),
+            None => self.terms.expense.as_ref(),
+        }
     }
 
     pub fn is_foreign(&self) -> bool {
@@ -71,7 +86,7 @@ impl FinContract {
 
     /// Subconto of `account` for this contract by the chart (counterparty, contract).
     pub fn subs(&self, chart: &Chart, account: &str) -> Vec<String> {
-        engine::analytics::resolve::slots_of(
+        resolve::slots_of(
             chart,
             account,
             &[
@@ -108,7 +123,7 @@ impl FinContract {
 /// no currency or the item no longer exists. A code that is not an ISO 4217 letter code is an
 /// error, because the contract's amounts cannot be read in it.
 pub fn currency_code(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     currency: Option<Ref<CurrencyItem>>,
 ) -> Result<Currency> {
     let Some(r) = currency else {
@@ -121,7 +136,7 @@ pub fn currency_code(
 }
 
 /// The contract with financial terms, `None` for an ordinary contract.
-pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Option<FinContract>> {
+pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<Option<FinContract>> {
     let Some(item) = ctx.catalog_item_opt(id)? else {
         return Ok(None);
     };
@@ -130,7 +145,7 @@ pub fn load(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<Option<FinContrac
 
 /// The contract with financial terms of a method or a report parameter (1004 for an unknown
 /// id, 1001 without terms).
-pub fn required(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<FinContract> {
+pub fn required(ctx: &dyn module_sdk_ledger::BoundedReads, id: &Id) -> Result<FinContract> {
     let item = ctx.catalog_item_of(Contract::CODE, id)?;
     of_item(ctx, &item)?.ok_or_else(|| {
         Error::field(
@@ -144,10 +159,14 @@ pub fn required(ctx: &dyn engine::BoundedReads, id: &Id) -> Result<FinContract> 
 }
 
 /// The financial contract of a catalog item, `None` without `finKind`.
-pub fn of_item(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Option<FinContract>> {
+pub fn of_item(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &CatalogItem,
+) -> Result<Option<FinContract>> {
     if item.catalog_type != Contract::CODE {
         return Ok(None);
     }
+
     // The stored card read strictly, the amounts in the currency of its field «Валюта».
     let Some(kind) = ContractTerms::read_draft_in(&item.data, &Currencies::of(ctx))
         .strict()?
@@ -155,6 +174,7 @@ pub fn of_item(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Opt
     else {
         return Ok(None);
     };
+
     let core = item.data_draft::<ContractData>().strict()?;
     let currency = currency_code(ctx, core.currency)?;
     let mut ignored = Vec::new();
@@ -166,17 +186,24 @@ pub fn of_item(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Opt
         &mut ignored,
     );
     let class = terms.class(ctx, item.org.as_ref())?;
+
+    let (Some(org), Some(counterparty)) = (item.org, core.counterparty) else {
+        return Err(Error::validation(format!(
+            "У картці договору «{}» не вказано організацію або контрагента",
+            item.name
+        )));
+    };
+
     Ok(Some(FinContract {
         id: item.id,
         class,
-        // saturate: a card without an organisation is the organisation itself (a group of the catalog)
-        org: item.org.unwrap_or(item.id),
+        org,
         name: item.name.clone(),
-        // saturate: a card without a counterparty is the card itself (a group of the catalog)
-        counterparty: core.counterparty.map_or(item.id, |r| r.id()),
+        counterparty: counterparty.id(),
         kind,
         terms,
-        // saturate: a blank text field of a draft prints blank, to be filled in by hand
+        expense_history: AddressHistory::parse(&item.data)?,
+        // saturate: a contract without a number has a blank one; its name identifies it
         number: core.number.unwrap_or_default(),
         date: core.date,
     }))
@@ -193,6 +220,6 @@ pub fn of_org(ctx: &dyn PostingReads, org: &Id) -> Result<Vec<FinContract>> {
             out.push(c);
         }
     }
-    out.sort_by_cached_key(|c| engine::catalog::uk_sort_key(&c.name));
+    out.sort_by_cached_key(|c| module_sdk_ledger::catalog::uk_sort_key(&c.name));
     Ok(out)
 }

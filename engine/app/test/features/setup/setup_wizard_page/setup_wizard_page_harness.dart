@@ -117,7 +117,7 @@ class SetupWizardPageHarness extends Harness {
   Future<void> create() => createButton.tap();
 
   /// «Дата державної реєстрації» of the step «Система оподаткування»
-  /// (`field:tax.registrationDate`, a payer of the single tax): typed as
+  /// (`field:tax.registrationDate`, a ФОП or a payer of the single tax): typed as
   /// `16.03.2026`.
   TextFieldHarness get registrationDate => input('tax.registrationDate');
 
@@ -134,7 +134,7 @@ class SetupWizardPageHarness extends Harness {
   }
 
   /// A value of the balance control `status:setup-balance.<figure>` (`debit`,
-  /// `credit`, `state`): «Дт 00: 45 000,00».
+  /// `credit`, `state`): «Дебет: 45 000,00».
   String balanceFigure(String figure) =>
       byId(WidgetHarness.kind, 'status:setup-balance.$figure').text;
 
@@ -222,6 +222,13 @@ class SetupWizardPageHarness extends Harness {
   /// (`fullName`, `code`, `start`…).
   String summaryValue(String name) => summary.valueById(name);
 
+  /// A figure of «Обороти з 1 січня» on «Підсумок»
+  /// (`status:setup-pre-start.<name>`: `income`, `expenses`, `result`).
+  String preStartFigure(String name) => byKey(
+    KeyValueListHarness.kind,
+    const Key('setup-pre-start'),
+  ).valueById(name);
+
   /// The entries of «Введення залишків» on «Підсумок»
   /// (`grid:setup-entries`).
   SimpleTableHarness get entries =>
@@ -238,6 +245,24 @@ class SetupWizardPageHarness extends Harness {
   /// balances (or of `subaccounts`).
   TextFieldHarness rowField(String tab, int row, String field) =>
       byId(TextFieldHarness.kind, 'table:$tab/$row/field:$field');
+
+  /// The notice under row [row] of the balance tab [tab]: `no-amount` (the
+  /// amount in the currency is missing) or `no-rate` (the NBU rate is).
+  NoticeBannerHarness rowNotice(String tab, int row, String what) =>
+      byKey(NoticeBannerHarness.kind, Key('setup-$tab-$what-$row'));
+
+  /// Whether «Встановити курс НБУ…» is under row [row] of the tab [tab].
+  bool hasRateButton(String tab, int row) =>
+      keyed(Key('setup-$tab-set-rate-$row')).evaluate().isNotEmpty;
+
+  /// The notice that the typical value of policy option [option] followed the
+  /// profile of the draft (`core.inventoryMethod`).
+  NoticeBannerHarness changedDefault(String option) =>
+      byKey(NoticeBannerHarness.kind, Key('setup-policy-changed-$option'));
+
+  /// Whether [changedDefault] is shown.
+  bool hasChangedDefault(String option) =>
+      keyed(Key('setup-policy-changed-$option')).evaluate().isNotEmpty;
 
   /// The list `table:<tab>/<row>/field:<field>` of a row of the balances
   /// (a field of a card the server describes as a list: «Вид» of a party).

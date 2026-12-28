@@ -3,11 +3,18 @@
 //! the debt on 377, the activity of the contract (form № 3) and a price below the minimum VAT base
 //! (п. 188.1 ПКУ).
 
-use engine::core_catalogs::{CashFlowActivity, ContractData};
-use engine::kinds::ExpenseItem;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, Kind};
-use engine::vat::VatRate;
+use module_sdk_ledger::core_catalogs::{CashFlowActivity, ContractData};
+use module_sdk_ledger::fx::FxPolicy;
+use module_sdk_ledger::fx::SoldAssetDebt;
+use module_sdk_ledger::kinds::ExpenseItem;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, Kind};
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::benefits;
+use module_sdk_ledger::vat::conditional;
+use module_sdk_ledger::vat::conditional::GoodsAbroad;
+use module_sdk_ledger::vat::conditional::Use;
 
 use super::min_base::{min_base_applies, vat_floor};
 use super::{
@@ -16,20 +23,20 @@ use super::{
 };
 use super::{liquidation_vat, non_business};
 use crate::documents::common::{
-    check_contract, check_rows, display_bound, draft_card, operating_currency_contract, path,
-    row_msg,
+    check_contract, check_rows, display_bound, draft_card, entered, operating_currency_contract,
+    path, row_msg,
 };
 use crate::domain::text::fmt_uah;
 use crate::rules::notices::AssetsNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-/// The invariants of the document (`engine::typed::DocInvariants`).
+/// The invariants of the document (`module_sdk_ledger::typed::DocInvariants`).
 impl DocInvariants for AssetDisposal {
     type Reading = DocDraft<AssetDisposal>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -125,7 +132,10 @@ impl DocInvariants for AssetDisposal {
 }
 
 /// The warnings of the document (`DocumentType::check`, `Phase::Edit`).
-pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub(super) fn warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
     // saturate(input): `warnings` reads a form, a card or a draft before it is saved; the generic
     // check on save reports a malformed field
@@ -151,8 +161,8 @@ pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
         // contract. The exchange differences of the buyer's debt in a currency go to 714 / 945 with
         // the income of the sale (712), unless the policy sends them by the activity of the
         // contract too (`fxSoldAssetDebt`).
-        let by_contract = engine::fx::FxPolicy::on(ctx, &doc.org, doc.date)?.sold_asset_debt
-            == engine::fx::SoldAssetDebt::ByContract;
+        let by_contract =
+            FxPolicy::on(ctx, &doc.org, doc.date)?.sold_asset_debt == SoldAssetDebt::ByContract;
         let fx = if by_contract && operating_currency_contract(ctx, Some(contract))?.is_some() {
             "; курсові різниці боргу покупця у валюті — до інших операційних доходів і витрат (714 / 945), а не до інших доходів і витрат (744 / 974), як обрано в обліковій політиці. Вид діяльності змінюють у картці договору"
         } else {
@@ -181,9 +191,7 @@ pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
                 continue;
             };
             let floor = vat_floor(ctx, &doc.org, &card, doc.date, display_bound(doc))?;
-            // saturate: a blank field of a draft is zero here; the check reports the blank field
-            // itself
-            let net = row.amount.unwrap_or(Amount::ZERO);
+            let net = entered(row.amount);
             if net < floor {
                 out.push(Notice::on(
                     AssetsNotice::SaleBelowBookValue,
@@ -206,8 +214,11 @@ pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
 }
 
 /// Warnings for the rows of a sale abroad: the text of the core
-/// (`engine::vat::conditional::goods_abroad_warning`), used as the warning of the form as it is.
-pub(super) fn goods_abroad_warnings(doc: &Document) -> Result<Vec<engine::notice::Notice>> {
+/// (`module_sdk_ledger::vat::conditional::goods_abroad_warning`), used as the warning of the form
+/// as it is.
+pub(super) fn goods_abroad_warnings(
+    doc: &Document,
+) -> Result<Vec<module_sdk_ledger::notice::Notice>> {
     let mut out = Vec::new();
     // Warns of a sale only, as `warnings` does.
     //
@@ -219,7 +230,7 @@ pub(super) fn goods_abroad_warnings(doc: &Document) -> Result<Vec<engine::notice
     }
     // A sale of an asset abroad is not shown in the VAT return (ЗІР 101.24 № 42881, № 43591), but
     // its compensating liabilities stay, and the accountant is told
-    // (`engine::vat::conditional::goods_abroad_warning`).
+    // (`module_sdk_ledger::vat::conditional::goods_abroad_warning`).
     for (i, row) in doc
         .table_draft(DisposalTables::F.assets)
         .strict()?
@@ -227,10 +238,9 @@ pub(super) fn goods_abroad_warnings(doc: &Document) -> Result<Vec<engine::notice
         .enumerate()
     {
         if row.vat_rate == Some(VatRate::NotObject) {
-            out.push(engine::vat::conditional::goods_abroad_warning(
-                engine::vat::conditional::GoodsAbroad::Asset,
-                |w| FieldError::new(path(i, DisposalLine::F.vat_rate.name()), row_msg(i, w)),
-            ));
+            out.push(conditional::goods_abroad_warning(GoodsAbroad::Asset, |w| {
+                FieldError::new(path(i, DisposalLine::F.vat_rate.name()), row_msg(i, w))
+            }));
         }
     }
     Ok(out)
@@ -241,7 +251,7 @@ pub(super) fn goods_abroad_warnings(doc: &Document) -> Result<Vec<engine::notice
 /// ground without them. `books` gives the reads of a posting, and then the warnings also cover
 /// liabilities charged before (other documents); `None` means the form.
 fn liquidation_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     h: &super::DisposalHeaderDraft,
     out: &mut Vec<Notice>,
@@ -285,7 +295,7 @@ fn liquidation_warnings(
 /// month, the consolidated tax invoice of type 13 and what the norm leaves open: (a shortage:
 /// пп. «г» or a supply of п. 189.9), (a low-value asset written off).
 fn non_business_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     h: &super::DisposalHeaderDraft,
     payer: bool,
@@ -296,7 +306,7 @@ fn non_business_warnings(
         super::residual_account_of(h.expense.as_ref(), super::DisposalOpKind::Liquidation);
     // saturate: blank means no ground, the default of the field
     let exemption = h.vat_exemption.unwrap_or_default();
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = VatRates::on(ctx, doc.date)?;
     let lines = doc.table_draft(DisposalTables::F.assets).strict()?;
     for (i, row) in lines.iter().enumerate() {
         let Some(card) = draft_card(ctx, row.asset)? else {
@@ -383,7 +393,7 @@ fn compensating_row_warnings(
         &doc.org,
         card.id,
         doc.date,
-        Some(engine::typed::AnyDocRef(doc.id)),
+        Some(module_sdk_ledger::typed::AnyDocRef(doc.id)),
     )? {
         let by = ctx.repr(&charged.doc.to_string())?;
         out.push(Notice::on(
@@ -400,7 +410,7 @@ fn compensating_row_warnings(
     let (Some(rate), Some(choice)) = (rate, choice) else {
         return Ok(());
     };
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = VatRates::on(ctx, doc.date)?;
     let floor = vat_floor(ctx, &doc.org, card, doc.date, display_bound(doc))?;
     if choice
         .base(floor)
@@ -437,7 +447,7 @@ pub(super) fn books_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<V
     // An asset bought before the registration as a VAT payer and sold untaxed gets a warning; for
     // one improved after the registration with the tax credit it gives the share and both sums.
     if ctx.is_vat_payer(&doc.org, doc.date)? {
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = VatRates::on(ctx, doc.date)?;
         let lines = doc.table_draft(DisposalTables::F.assets).strict()?;
         for (i, row) in lines.iter().enumerate() {
             if super::compensating::use_of_rate(row.vat_rate).is_none() {
@@ -465,15 +475,14 @@ pub(super) fn books_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<V
     if ctx.is_vat_payer(&doc.org, doc.date)? {
         let excluded = match contract {
             Some(contract) => {
-                engine::vat::benefits::compensation_excluded(ctx, doc.date, Some(contract), None)?
-                    .is_some()
+                benefits::compensation_excluded(ctx, doc.date, Some(contract), None)?.is_some()
             }
             None => false,
         };
         let lines = doc.table_draft(DisposalTables::F.assets).strict()?;
         for (i, row) in lines.iter().enumerate() {
             match super::compensating::use_of_rate(row.vat_rate) {
-                Some(engine::vat::conditional::Use::Exempt) if excluded => continue,
+                Some(Use::Exempt) if excluded => continue,
                 Some(_) => {}
                 None => continue,
             }

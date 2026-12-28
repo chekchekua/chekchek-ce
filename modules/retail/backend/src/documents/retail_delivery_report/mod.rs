@@ -7,9 +7,9 @@
 //! | Dt | Ct | amount |
 //! |---|---|---|
 //! | 361 [покупець, договір] | 702 [товар] (the revenue account of the item) | the price with VAT |
-//! | 702 [товар] | 643 [покупець, договір] | the VAT booked on 643 ahead of the revenue: by the handover (the first event, `retail.delivery_handover`), then by the buyer's advance; the rest goes to Кт 641 |
+//! | 702 [товар] | 643 [покупець, договір] | the VAT booked on 643 by the handover (the first event, `retail.delivery_handover`); the rest goes to Кт 641 |
 //! | 902 [товар] | 281 [товар, склад служби доставки] | the cost of the goods (the costing provider) |
-//! | 681 | 361 | offset of the buyer's advance, for each parcel what the earlier ones left of it |
+//! | 681 | 361 | offset of the buyer's advance |
 //! | 377 [служба, договір] (`policy.retail.paymentAgentAccount`) | 361 [покупець, договір] | the cash on delivery collected by the service, a claim on it; the event `AGENT_HELD` (no first event) |
 //!
 //! The service's transfer to the bank account is «Надходження від платіжного агента»
@@ -22,31 +22,40 @@ pub mod print {
 
 use std::collections::BTreeMap;
 
-use engine::acc;
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::links::Executes;
-use engine::prelude::*;
-use engine::settlements::{
-    Balance, SettlementAccounts, SettlementMove, Side, offset_advance_valued,
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::Valued;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::deal::deal_of;
+use module_sdk_ledger::settlements::{
+    Balance, SettlementAccounts, SettlementMove, Side, balance, foreign_accounts,
+    offset_advance_valued,
 };
-use engine::stock::{GlSide, StockAccounts, StockPlace, Valuation, ValueExt, item_accounts};
-use engine::typed::{
-    AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind, Link, Ref,
-    TableSet, TypedRow,
+use module_sdk_ledger::stock::{
+    GlSide, StockAccounts, StockPlace, Valuation, ValueExt, item_accounts,
 };
+use module_sdk_ledger::typed::{
+    Account, AnyDocRef, DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldSet, Kind,
+    Link, Ref, TableSet, TypedRow,
+};
+use module_sdk_ledger::vat::balance_kind::kind_ref;
+use module_sdk_ledger::vat::{Kind643, liability};
 
 use super::common::{path, row_msg};
-use super::retail_agent_payment::{AGENT_CONTRACTS, HeldPayment, agent_side, post_held};
+use super::retail_agent_payment::{
+    AGENT_CONTRACTS, Accrued, AgentClaim, Deal, HeldPayment, agent_side, post_held,
+};
 use super::retail_delivery_handover::{
-    HandoverHeader, RETAIL_DELIVERY_HANDOVER, RetailDeliveryHandover, goods_lines,
+    GoodsLine, HandoverHeader, RETAIL_DELIVERY_HANDOVER, RetailDeliveryHandover, goods_lines,
 };
 use crate::model::policy::RetailPolicy;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Звіт служби доставки».
     pub RetailDeliveryReport = "retail.delivery_report"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailDeliveryReport => header = DeliveryReportHeader, tables = DeliveryReportTables, totals = DeliveryReportTotals
 );
 
@@ -60,13 +69,13 @@ const PARCELS_LABEL: &str = "Вручені відправлення";
 pub struct DeliveryReportHeader {
     #[field(
         label = "Служба доставки",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.delivery_service_contract.name()),
         party(role = crate::model::roles::CARRIER, extra)
     )]
     pub delivery_service: Ref<Counterparty>,
     #[field(
         label = "Договір зі службою доставки",
-        ctor = engine::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
+        ctor = module_sdk_ledger::core_catalogs::contract_ref(Self::F.delivery_service.name(), AGENT_CONTRACTS)
     )]
     pub delivery_service_contract: Ref<Contract>,
 }
@@ -116,7 +125,10 @@ pub(crate) fn posted_handover(
 }
 
 /// The total with VAT of a handover.
-pub(crate) fn handover_total(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Amount> {
+pub(crate) fn handover_total(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Amount> {
     Ok(goods_lines(ctx, doc)?.iter().map(|l| l.gross).sum())
 }
 
@@ -184,12 +196,12 @@ impl DocumentType for RetailDeliveryReportType {
         )
         .total_labels(&[
             ("collected", "Отримано накладеним платежем"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
         .moves(&[
-            engine::stock::register::StockRecord::CODE,
-            engine::settlements::REGISTER,
-            engine::vat::VAT_EVENTS,
+            module_sdk_ledger::stock::register::StockRecord::CODE,
+            module_sdk_ledger::settlements::REGISTER,
+            module_sdk_ledger::vat::VAT_EVENTS,
         ])
         .number_prefix("ЗСД-")
         .printable()
@@ -197,7 +209,11 @@ impl DocumentType for RetailDeliveryReportType {
         .tables_of::<DeliveryReportTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = DeliveredParcel::F;
         let table = DeliveryReportTables::F.parcels.name();
         let (mut collected, mut total) = (Amount::ZERO, Amount::ZERO);
@@ -210,8 +226,7 @@ impl DocumentType for RetailDeliveryReportType {
                 continue;
             };
             let sum = handover_total(ctx, &hd)?;
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
+            // saturate: with nothing entered as collected, the service collected the price of the parcel
             let got = r.collected.unwrap_or(sum);
             if let Some(row) = doc.rows_mut(table).get_mut(i) {
                 row.write(f.total, sum);
@@ -227,225 +242,303 @@ impl DocumentType for RetailDeliveryReportType {
     }
 
     fn post(&self, ctx: &PostingCtx<'_>, doc: &Document) -> Result<MovementSet> {
-        let h = DeliveryReportHeader::read(&doc.header)?;
+        let header = DeliveryReportHeader::read(&doc.header)?;
         let parcels = DeliveryReportTables::read(&doc.tables)?.parcels;
         let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
-        let agent_account = policy.payment_agent_account();
-        let agent = agent_side(
-            ctx,
-            agent_account,
-            h.delivery_service,
-            h.delivery_service_contract,
-        )?;
-        let accounts = SettlementAccounts::for_org(ctx, &doc.org, doc.date)?;
-        let stock = StockAccounts::for_posting(ctx)?;
-        let chart = ctx.chart()?;
-        let acc_policy = ctx.policy()?;
-        let payer = ctx.is_vat_payer(&doc.org, doc.date)?;
-        let tax = engine::vat::liability::vat_tax_id(ctx)?;
-        let mut set = MovementSet::new();
-        // (buyer, contract) → the revenue (amount, VAT) the document accrues
-        let mut accrued: BTreeMap<(Id, Id), (Amount, Amount)> = BTreeMap::new();
-        // (buyer, contract) → what the next parcels may still close
-        let mut open_deals: BTreeMap<(Id, Id), OpenDeal> = BTreeMap::new();
+        let account = policy.payment_agent_account();
+        let agent = AgentClaim {
+            account,
+            subs: agent_side(
+                ctx,
+                account,
+                header.delivery_service,
+                header.delivery_service_contract,
+            )?,
+        };
+
+        let mut revenue = Revenue::read(ctx, doc)?;
         let mut held: Vec<HeldPayment> = Vec::new();
-        let mut line = 0i64;
-        for p in &parcels {
-            let hd = posted_handover(ctx, p.handover)?.ok_or_else(|| {
+        let mut set = MovementSet::new();
+        for parcel in &parcels {
+            let handover = posted_handover(ctx, parcel.handover)?.ok_or_else(|| {
                 Error::business(format!(
                     "Передачу службі доставки {} не проведено",
-                    p.handover
+                    parcel.handover
                 ))
             })?;
-            let hh = HandoverHeader::read(&hd.header)?;
-            let (cp, contract) = (hh.counterparty.id(), hh.contract.id());
-            let subs = [Some(cp.to_string()), Some(contract.to_string()), None];
-            let party = engine::settlements::foreign_accounts(ctx, &cp)?;
-            let receivable =
-                engine::typed::Account::parse(accounts.debt(Side::Customer, party), &chart)?;
-            let what = format!(
-                "вручено покупцеві за експрес-накладною {}, {}",
-                // saturate: a blank value reads as its default; the document invariants reject fields
-                // that must not be blank
-                hh.tracking_number.clone().unwrap_or_default(),
-                doc.number
-            );
-            let mut open = match open_deals.remove(&(cp, contract)) {
-                Some(open) => open,
-                None => OpenDeal::read(ctx, hh.counterparty, hh.contract)?,
-            };
-            let (mut gross_total, mut vat_total) = (Amount::ZERO, Amount::ZERO);
-            for l in goods_lines(ctx, &hd)? {
-                line += 1;
-                let item = ctx.catalog_item_of(Item::CODE, &l.item.id())?;
-                let ia = item_accounts(&item, &acc_policy)?;
-                let mut revenue = GlEntry::between(
-                    receivable.clone(),
-                    engine::typed::Account::clone(&ia.revenue),
-                    l.gross,
-                )
-                .cr_by_kind(&chart, [(Item::CODE, l.item.id())])
-                .content(format!("Дохід від реалізації: {what}"))
-                .line(line);
-                revenue.dr_sub = subs.clone();
-                set.entry(revenue);
-                if payer && !l.vat.is_zero() {
-                    let mut e = GlEntry::between(
-                        engine::typed::Account::clone(&ia.revenue),
-                        acc::TAX_LIABILITIES.account(),
-                        l.vat,
-                    )
-                    .dr_by_kind(&chart, [(Item::CODE, l.item.id())])
-                    .content(format!("Податкові зобов'язання з ПДВ у виручці: {what}"))
-                    .line(line);
-                    e.cr_sub = subs.clone();
-                    for e in open.vat_entries(&e, tax.as_deref()) {
-                        set.entry(e);
-                    }
-                }
-                let account = stock.of(ctx, &l.item.id())?;
-                set.value(
-                    &chart,
-                    Valuation::Issue {
-                        from: StockPlace::stock(hh.delivery_warehouse.id(), &account),
-                        item: l.item.id(),
-                        qty: l.qty,
-                        dr: GlSide::new(&ia.cost).sub(Item::CODE, l.item.id()),
-                        content: format!("Собівартість реалізованих товарів: {what}"),
-                        line,
-                    },
-                );
-                gross_total += l.gross;
-                vat_total += l.vat;
-            }
-            // The advance of the buyer covers the revenue first (Інструкція № 291, субрах. 681).
-            let offset = gross_total.min_of(open.advance);
-            open.advance -= offset;
-            open_deals.insert((cp, contract), open);
-            let deal = engine::settlements::deal::deal_of(
-                ctx,
-                cp,
-                &ctx.catalog_item_of(Contract::CODE, &contract)?,
-            )?;
-            if let Some(e) = offset_advance_valued(
-                Side::Customer,
-                &accounts,
-                &deal,
-                kernel::Valued::in_uah(offset),
-                format!("Залік авансу покупця, {}", doc.number),
-            ) {
-                set.entry(e);
-            }
-            set.movement(
-                SettlementMove::new(Side::Customer, cp, contract)
-                    .sign(1)
-                    .valued(kernel::Valued::in_uah(gross_total))
-                    .vat(vat_total)
-                    .movement(),
-            );
-            let e = accrued.entry((cp, contract)).or_default();
-            // What the advance offset is settled already, with the VAT in it: the cash on delivery
-            // settles the rest.
-            let left = gross_total - offset;
-            e.0 += left;
-            e.1 += Balance::uah(gross_total)
-                .with_vat(vat_total)
-                .debt_vat_share(left);
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            let collected = p.collected.unwrap_or(gross_total);
+            let sale = Sale::of(HandoverHeader::read(&handover.header)?, doc);
+            let gross = revenue.recognize(&sale, &goods_lines(ctx, &handover)?, &mut set)?;
+
+            // saturate: with nothing entered as collected, the service collected the price of the
+            // parcel (the derived field, `documents::derived`)
+            let collected = parcel.collected.unwrap_or(gross);
             if collected.is_positive() {
                 held.push(HeldPayment {
-                    counterparty: hh.counterparty,
-                    contract: hh.contract,
+                    deal: sale.deal,
                     amount: collected,
-                    content: format!("накладений платіж, {what}"),
+                    content: format!("накладений платіж, {}", sale.title),
                 });
             }
         }
-        post_held(
-            ctx,
-            doc,
-            (agent_account, agent),
-            &held,
-            &accrued,
-            false,
-            &mut set,
-        )?;
+        post_held(ctx, doc, &agent, &held, &revenue.accrued, false, &mut set)?;
         Ok(set)
     }
 }
 
-/// The VAT of one kind on the debit of 643 of a contract.
-struct Open643 {
-    kind: Id,
-    left: Amount,
+/// The sale of a parcel to its buyer.
+struct Sale {
+    deal: Deal,
+    /// The warehouse of the delivery service, which the goods leave.
+    warehouse: Ref<Warehouse>,
+    /// «вручено покупцеві за експрес-накладною …», the end of the content of the entries.
+    title: String,
 }
 
-/// What the next parcels of a contract may still close: the VAT booked on 643 ahead of the revenue
-/// (Дт 70х Кт 643) and the advance of the buyer (Дт 681 Кт 361). The supply has one first event
-/// (п. 187.1 ПКУ): what the handover or the advance has charged is not charged again by the revenue.
-struct OpenDeal {
-    /// «Товари в комісіонера»: charged by the handovers.
-    handed: Open643,
-    /// «ПДВ авансу»: charged by the payments of the buyer.
-    paid: Open643,
+impl Sale {
+    fn of(handover: HandoverHeader, report: &Document) -> Sale {
+        Sale {
+            deal: Deal {
+                counterparty: handover.counterparty,
+                contract: handover.contract,
+            },
+            warehouse: handover.delivery_warehouse,
+            title: format!(
+                "вручено покупцеві за експрес-накладною {}, {}",
+                // saturate: a handover without a tracking number names none
+                handover.tracking_number.unwrap_or_default(),
+                report.number
+            ),
+        }
+    }
+}
+
+/// The VAT on the debit of 643 of a contract, booked ahead of the revenue, that the next parcels
+/// may still close (Дт 70х Кт 643). The supply has one first event (п. 187.1 ПКУ): what the
+/// handover or the advance of the buyer has charged is not charged again by the revenue.
+#[derive(Clone, Copy)]
+struct Open643 {
+    /// Charged by the handovers («Товари в комісіонера»).
+    handed: Amount,
+    /// Charged by the advances received («ПДВ авансу»).
     advance: Amount,
 }
 
-impl OpenDeal {
-    fn read(
-        ctx: &PostingCtx<'_>,
-        buyer: Ref<Counterparty>,
-        contract: Ref<Contract>,
-    ) -> Result<OpenDeal> {
-        let booked = |kind: engine::vat::Kind643| -> Result<Open643> {
-            let kind = engine::vat::balance_kind::kind_ref(ctx, kind)?.id();
-            let query = AccountQuery::new(acc::TAX_LIABILITIES.code())
-                .sub(0, buyer.id())
-                .sub(1, contract.id())
-                .sub(2, kind);
-            let net: Amount = ctx.account_balance(&query)?.iter().map(|r| r.net()).sum();
-            Ok(Open643 {
-                kind,
-                left: net.max_of(Amount::ZERO),
-            })
-        };
-        let balance = engine::settlements::balance(ctx, buyer, contract, Side::Customer)?;
-        Ok(OpenDeal {
-            handed: booked(engine::vat::Kind643::Consignment)?,
-            paid: booked(engine::vat::Kind643::Advance)?,
-            advance: balance.offsettable_advance().uah(),
+/// The revenue of the parcels of one report.
+struct Revenue<'a, 'c> {
+    ctx: &'a PostingCtx<'c>,
+    doc: &'a Document,
+    accounts: SettlementAccounts,
+    stock: StockAccounts,
+    chart: Chart,
+    policy: AccountingPolicy,
+    vat_payer: bool,
+    vat_tax: Option<String>,
+    /// The kind «Товари в комісіонера» of 643, which the handover booked.
+    consignment: Id,
+    /// The kind «ПДВ авансу» of 643, which the payment of the buyer booked.
+    advance: Id,
+    /// The debts that the report accrued, by the contracts.
+    accrued: BTreeMap<Deal, Accrued>,
+    open_643: BTreeMap<Deal, Open643>,
+    /// The advance of a buyer that the next parcels of a contract may still offset.
+    open_advance: BTreeMap<Deal, Amount>,
+    /// The number of the last line of the goods.
+    line: i64,
+}
+
+impl<'a, 'c> Revenue<'a, 'c> {
+    fn read(ctx: &'a PostingCtx<'c>, doc: &'a Document) -> Result<Self> {
+        Ok(Revenue {
+            ctx,
+            doc,
+            accounts: SettlementAccounts::for_org(ctx, &doc.org, doc.date)?,
+            stock: StockAccounts::for_posting(ctx)?,
+            chart: ctx.chart()?,
+            policy: ctx.policy()?,
+            vat_payer: ctx.is_vat_payer(&doc.org, doc.date)?,
+            vat_tax: liability::vat_tax_id(ctx)?,
+            consignment: kind_ref(ctx, Kind643::Consignment)?.id(),
+            advance: kind_ref(ctx, Kind643::Advance)?.id(),
+            accrued: BTreeMap::new(),
+            open_643: BTreeMap::new(),
+            open_advance: BTreeMap::new(),
+            line: 0,
         })
     }
 
-    /// The entries of the VAT of a row of goods. `whole` is Дт 70х Кт 643 [buyer, contract] for all
-    /// of it: the VAT of the handover is closed first, then the VAT of the advance, and the rest is
-    /// the liability of the date on 641.
-    fn vat_entries(&mut self, whole: &GlEntry, tax: Option<&str>) -> Vec<GlEntry> {
-        let part = |amount: Amount, kind: Id| {
-            let mut entry = whole.clone();
-            entry.amount = amount;
-            entry.cr_sub[2] = Some(kind.to_string());
-            entry
+    /// The revenue of a parcel, its VAT and cost, the offset of the buyer's advance and the
+    /// settlements. Returns the price of the parcel.
+    fn recognize(
+        &mut self,
+        sale: &Sale,
+        goods: &[GoodsLine],
+        set: &mut MovementSet,
+    ) -> Result<Amount> {
+        let party = foreign_accounts(self.ctx, &sale.deal.counterparty.id())?;
+        let receivable = Account::parse(self.accounts.debt(Side::Customer, party), &self.chart)?;
+        let mut open_643 = match self.open_643.get(&sale.deal) {
+            Some(open) => *open,
+            None => Open643 {
+                handed: self.booked_643(sale.deal, self.consignment)?,
+                advance: self.booked_643(sale.deal, self.advance)?,
+            },
         };
-        let mut entries = Vec::new();
-        let handed = whole.amount.min_of(self.handed.left);
-        self.handed.left -= handed;
-        if !handed.is_zero() {
-            entries.push(part(handed, self.handed.kind));
+        for goods in goods {
+            self.line += 1;
+            self.goods(sale, goods, &receivable, &mut open_643, set)?;
         }
-        let rest = whole.amount - handed;
-        if !rest.is_zero() {
-            let paid = rest.min_of(self.paid.left);
-            self.paid.left -= paid;
-            entries.extend(engine::vat::liability::supply(
-                part(rest, self.paid.kind),
-                paid,
-                tax,
-            ));
+        self.open_643.insert(sale.deal, open_643);
+
+        let price = Accrued {
+            debt: goods.iter().map(|goods| goods.gross).sum(),
+            vat: goods.iter().map(|goods| goods.vat).sum(),
+        };
+        let offset = self.offset_advance(sale.deal, price.debt, set)?;
+        set.movement(
+            SettlementMove::new(
+                Side::Customer,
+                sale.deal.counterparty.id(),
+                sale.deal.contract.id(),
+            )
+            .sign(1)
+            .valued(Valued::in_uah(price.debt))
+            .vat(price.vat)
+            .movement(),
+        );
+        // What the advance offset is settled already, with the VAT in it: the cash on delivery
+        // settles the rest.
+        let left = price.debt - offset;
+        let accrued = self.accrued.entry(sale.deal).or_default();
+        accrued.debt += left;
+        accrued.vat += Balance::uah(price.debt)
+            .with_vat(price.vat)
+            .debt_vat_share(left);
+        Ok(price.debt)
+    }
+
+    /// The VAT of the kind `kind` on 643 of a contract, booked ahead of the revenue.
+    fn booked_643(&self, deal: Deal, kind: Id) -> Result<Amount> {
+        let query = AccountQuery::new(acc::TAX_LIABILITIES.code())
+            .sub(0, deal.counterparty.id())
+            .sub(1, deal.contract.id())
+            .sub(2, kind);
+        let rows = self.ctx.account_balance(&query)?;
+        let net: Amount = rows.iter().map(|row| row.net()).sum();
+        Ok(net.max_of(Amount::ZERO))
+    }
+
+    /// The revenue, the VAT and the cost of one row of goods. The VAT closes what is left of
+    /// `open_643`.
+    fn goods(
+        &self,
+        sale: &Sale,
+        goods: &GoodsLine,
+        receivable: &Account,
+        open_643: &mut Open643,
+        set: &mut MovementSet,
+    ) -> Result<()> {
+        let item = goods.item.id();
+        let card = self.ctx.catalog_item_of(Item::CODE, &item)?;
+        let accounts = item_accounts(&card, &self.policy)?;
+        let (buyer, contract) = (
+            sale.deal.counterparty.to_string(),
+            sale.deal.contract.to_string(),
+        );
+        let mut revenue = GlEntry::between(
+            receivable.clone(),
+            Account::clone(&accounts.revenue),
+            goods.gross,
+        )
+        .cr_by_kind(&self.chart, [(Item::CODE, item)])
+        .content(format!("Дохід від реалізації: {}", sale.title))
+        .line(self.line);
+        revenue.dr_sub = [Some(buyer.clone()), Some(contract.clone()), None];
+        set.entry(revenue);
+
+        if self.vat_payer && !goods.vat.is_zero() {
+            let vat = |amount: Amount, kind: Id| {
+                let mut vat = GlEntry::between(
+                    Account::clone(&accounts.revenue),
+                    acc::TAX_LIABILITIES.account(),
+                    amount,
+                )
+                .dr_by_kind(&self.chart, [(Item::CODE, item)])
+                .content(format!(
+                    "Податкові зобов'язання з ПДВ у виручці: {}",
+                    sale.title
+                ))
+                .line(self.line);
+                vat.cr_sub = [
+                    Some(buyer.clone()),
+                    Some(contract.clone()),
+                    Some(kind.to_string()),
+                ];
+                vat
+            };
+            let handed = goods.vat.min_of(open_643.handed);
+            if !handed.is_zero() {
+                open_643.handed -= handed;
+                set.entry(vat(handed, self.consignment));
+            }
+            let rest = goods.vat - handed;
+            if !rest.is_zero() {
+                let advance = rest.min_of(open_643.advance);
+                open_643.advance -= advance;
+                let tax = self.vat_tax.as_deref();
+                for entry in liability::supply(vat(rest, self.advance), advance, tax) {
+                    set.entry(entry);
+                }
+            }
         }
-        entries
+
+        let account = self.stock.of(self.ctx, &item)?;
+        set.value(
+            &self.chart,
+            Valuation::Issue {
+                from: StockPlace::stock(sale.warehouse.id(), &account),
+                item,
+                qty: goods.qty,
+                dr: GlSide::new(&accounts.cost).sub(Item::CODE, item),
+                content: format!("Собівартість реалізованих товарів: {}", sale.title),
+                line: self.line,
+            },
+        );
+        Ok(())
+    }
+
+    /// The advance of the buyer covers the revenue first (Інструкція № 291, субрах. 681): what is
+    /// left of it after the earlier parcels of the report. Returns the part covered.
+    fn offset_advance(
+        &mut self,
+        deal: Deal,
+        gross: Amount,
+        set: &mut MovementSet,
+    ) -> Result<Amount> {
+        let ctx = self.ctx;
+        let open = match self.open_advance.get(&deal) {
+            Some(open) => *open,
+            None => balance(ctx, deal.counterparty, deal.contract, Side::Customer)?
+                .offsettable_advance()
+                .uah(),
+        };
+        let offset = gross.min_of(open);
+        self.open_advance.insert(deal, open - offset);
+        let settled = deal_of(
+            ctx,
+            deal.counterparty.id(),
+            &ctx.catalog_item_of(Contract::CODE, &deal.contract.id())?,
+        )?;
+        let entry = offset_advance_valued(
+            Side::Customer,
+            &self.accounts,
+            &settled,
+            Valued::in_uah(offset),
+            format!("Залік авансу покупця, {}", self.doc.number),
+        );
+        if let Some(entry) = entry {
+            set.entry(entry);
+        }
+        Ok(offset)
     }
 }
 
@@ -512,15 +605,14 @@ impl DocInvariants for RetailDeliveryReport {
                 continue;
             }
             let total = handover_total(ctx, &hd)?;
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
+            // saturate: with nothing entered as collected, the service collected the price of the parcel
             let collected = p.collected.unwrap_or(total);
             if collected.is_negative() || collected > total {
                 errors.push(FieldError::new(
                     path(table, i, f.collected),
                     msg(&format!(
                         "отримана сума має бути від 0 до суми відправлення {}",
-                        kernel::format_amount_ua(total)
+                        module_sdk_ledger::kernel::format_amount_ua(total)
                     )),
                 ));
             }
@@ -531,12 +623,12 @@ impl DocInvariants for RetailDeliveryReport {
 
 /// Registers the document type.
 pub(super) fn register(m: &mut ModuleBuilder<'_>) {
-    use engine::stock::MovesStock;
+    use module_sdk_ledger::stock::MovesStock;
     m.document(RetailDeliveryReportType)
         .place(crate::model::MODULE, 86)
         .moves_stock()
         // The revenue and the cash on delivery settle the buyers.
-        .legal_paths(engine::settlements::register::RULES)
+        .legal_paths(module_sdk_ledger::settlements::register::RULES)
         .typed::<RetailDeliveryReport>()
         .invariants();
 }

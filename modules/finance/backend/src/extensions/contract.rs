@@ -9,16 +9,24 @@
 //! object of an operating lease is in hryvnias, since the off-balance account 01 keeps no currency.
 
 use crate::model::settings::RATE_MAX_PERCENT;
-use engine::analytics::CostAddress;
-use engine::assets::FixedAsset;
-use engine::cash::{BankAccountData, BankAccountKind};
-use engine::core_catalogs::ContractData;
-use engine::extension::{Checks, Draft, Extension, Of, Phase, Read};
-use engine::kinds::{BankAccount, Contract, ExpenseItem};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{Account, CatalogFields, Currencies, FieldKey, NoTables, Ref, TypedRow};
-use kernel::{CurAmount, Percent};
+use module_sdk_ledger::BoundedReads;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::analytics::address_history::AddressRow;
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind};
+use module_sdk_ledger::core_catalogs::ContractData;
+use module_sdk_ledger::core_catalogs::ContractTermsHint;
+use module_sdk_ledger::core_catalogs::ItemData;
+use module_sdk_ledger::core_catalogs::ItemKind;
+use module_sdk_ledger::extension::{Checks, Draft, ExtRow, Extension, Of, Phase, Read};
+use module_sdk_ledger::kernel::{CurAmount, Percent};
+use module_sdk_ledger::kinds::{BankAccount, Contract, ExpenseItem};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
+    Account, CatalogFields, Currencies, DocTables, FieldKey, Ref, TypedRow,
+};
 
 use crate::domain::dates::PayDay;
 use crate::domain::interest::{DayCount, InterestMethod};
@@ -26,7 +34,9 @@ use crate::domain::schedule::ScheduleMethod;
 use crate::model::contract::currency_code;
 use crate::model::fin_kind::FinKind;
 use crate::model::terms::Terms;
+use crate::queries::lease_expense;
 use crate::registers::DebtRecord;
+use crate::rules::notices::FinanceNotice;
 
 use FinKind::{
     AidIssued, AidReceived, Deposit, LeaseInFinance, LeaseInOperating, LeaseOutOperating,
@@ -91,34 +101,36 @@ const ACCOUNTING: &str = "Облік";
 const SETTLEMENTS: &str = "Розрахунки";
 
 /// The settlement side of a financial contract: «Вид договору» is derived from «Вид фінансового
-/// договору» (a provisional decision until the expert answers). The lessee pays the lessor, so its
+/// договору» (a provisional decision). The lessee pays the lessor, so its
 /// lease is a contract «З постачальником» (Дт 685 / 631 Кт 311), and the lessor's is «З покупцем»
 /// (ЦКУ ст. 759: the lessee pays the rent). A loan, an aid and a deposit are «Інший» (the hint of
 /// the kind: «позика, фінансова допомога — рахунки 377, 685»; the bank of a loan is neither a buyer
 /// nor a supplier, Дт 311 Кт 601 / Дт 601 Кт 311 (unverified)). The accountant may change it.
 pub fn side_of(kind: FinKind) -> &'static str {
     match kind {
-        LeaseInFinance | LeaseInOperating => engine::core_catalogs::CONTRACT_KIND_PURCHASE,
-        LeaseOutOperating => engine::core_catalogs::CONTRACT_KIND_SALE,
+        LeaseInFinance | LeaseInOperating => {
+            module_sdk_ledger::core_catalogs::CONTRACT_KIND_PURCHASE
+        }
+        LeaseOutOperating => module_sdk_ledger::core_catalogs::CONTRACT_KIND_SALE,
         LoanReceived | AidReceived | LoanIssued | AidIssued | Deposit => {
-            engine::core_catalogs::CONTRACT_KIND_OTHER
+            module_sdk_ledger::core_catalogs::CONTRACT_KIND_OTHER
         }
     }
 }
 
 /// What «Вид фінансового договору» says about the contract (the contribution to
-/// `engine::core_catalogs::ContractTermSources`): the side ([`side_of`]) and the activity
-/// ([`FinKind::activity`]). «Вид діяльності» decides the account of the exchange difference of the
-/// contract (НП(С)БО 21 п. 8 абз. 3); both stay changeable.
-pub fn terms_of(card: &Row) -> engine::core_catalogs::ContractTermsHint {
+/// `module_sdk_ledger::core_catalogs::ContractTermSources`): the side ([`side_of`]) and the
+/// activity ([`FinKind::activity`]). «Вид діяльності» decides the account of the exchange
+/// difference of the contract (НП(С)БО 21 п. 8 абз. 3); both stay changeable.
+pub fn terms_of(card: &Row) -> module_sdk_ledger::core_catalogs::ContractTermsHint {
     // saturate(input): a draft kind that does not read says nothing (the check of the field names
     // it)
     match card.read(ContractTerms::F.fin_kind).ok().flatten() {
-        Some(kind) => engine::core_catalogs::ContractTermsHint {
+        Some(kind) => module_sdk_ledger::core_catalogs::ContractTermsHint {
             kind: Some(side_of(kind)),
             activity: Some(kind.activity()),
         },
-        None => engine::core_catalogs::ContractTermsHint::default(),
+        None => ContractTermsHint::default(),
     }
 }
 
@@ -129,7 +141,7 @@ fn lease_side(f: FieldMeta) -> FieldMeta {
     // included.
     f.with_value(LeaseInFinance.code(), |v| {
         v.visible(
-            engine::assets::applies(),
+            module_sdk_ledger::assets::applies(),
             "об'єкт фінансової оренди — основний засіб: увімкніть у картці організації «Є основні засоби і НМА»",
         )
     })
@@ -139,7 +151,7 @@ fn lease_side(f: FieldMeta) -> FieldMeta {
 /// the platform's).
 fn leaf(f: FieldMeta) -> FieldMeta {
     f.choice(
-        ChoiceParam::value(engine::meta::LEAF_PARAM, Value::Bool(true))
+        ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, Value::Bool(true))
             .message("Рахунок {value} має субрахунки — оберіть субрахунок"),
     )
 }
@@ -150,8 +162,11 @@ fn leaf(f: FieldMeta) -> FieldMeta {
 fn lease_address(f: FieldMeta) -> FieldMeta {
     f.address_account(|a| {
         leaf(a.hint("Порожньо — 92")).choice(
-            ChoiceParam::values(engine::meta::ACCOUNT_PARAM, &["23", "91", "92", "93", "94"])
-                .soft(),
+            ChoiceParam::values(
+                module_sdk_ledger::meta::ACCOUNT_PARAM,
+                &["23", "91", "92", "93", "94"],
+            )
+            .soft(),
         )
     })
     .address_part::<ExpenseItem>("Стаття витрат на оренду", |p| {
@@ -159,22 +174,19 @@ fn lease_address(f: FieldMeta) -> FieldMeta {
             ChoiceParam::is_group(false).message("«{value}» — група статей витрат, оберіть статтю"),
         )
     })
-    .address_part::<engine::kinds::Division>("Підрозділ", |p| {
+    .address_part::<module_sdk_ledger::kinds::Division>("Підрозділ", |p| {
         p.hint("Для рахунків 23 і 91: підрозділ, у якому використовується орендований об'єкт")
     })
-    .address_part::<engine::kinds::Item>("Продукція", |p| {
+    .address_part::<module_sdk_ledger::kinds::Item>("Продукція", |p| {
         p.hint("Лише для рахунку 23: продукція, на собівартість якої віднесено оренду")
             .choice(
                 ChoiceParam::is_group(false)
                     .message("«{value}» — група номенклатури; оберіть продукцію"),
             )
             .choice(
-                ChoiceParam::values(
-                    engine::core_catalogs::ItemData::F.kind.name(),
-                    &[engine::core_catalogs::ItemKind::Service.code()],
-                )
-                .negate()
-                .message("«{value}» — послуга; оберіть продукцію"),
+                ChoiceParam::values(ItemData::F.kind.name(), &[ItemKind::Service.code()])
+                    .negate()
+                    .message("«{value}» — послуга; оберіть продукцію"),
             )
     })
 }
@@ -353,14 +365,55 @@ pub struct ContractTerms {
     pub interest_expense_item: Option<Ref<ExpenseItem>>,
 }
 
+/// The card's read-only table of the changes of the cost address of an operating lease taken
+/// ([`lease_expense`]).
+#[derive(DocTables, Debug, Clone, PartialEq)]
+pub struct LeaseTables {
+    #[table(label = "Зміни рахунку витрат на оренду", rename = "expenseHistory")]
+    pub expense_history: Vec<AddressRow>,
+}
+
 /// The «Фінансові умови» section at the end of the contract card; its checks on its own fields
 /// block saving the card.
 impl Extension for ContractTerms {
     type On = Of<Contract>;
     type Fields = Self;
-    type Tables = NoTables;
+    type Tables = LeaseTables;
 
-    /// The checks of the card when it is saved ([`check`]); the module has no warnings on the card.
+    /// Writes the history of the cost address: a change applies from the first month whose rent is
+    /// not recognized yet.
+    fn fill(r: &dyn PostingReads, on: &Read<Self>, ext: &mut ExtRow<'_, Self>) -> Result<()> {
+        match lease_expense::track(r, &on.item)?.rows() {
+            Some(rows) => ext.set_rows(LeaseTables::F.expense_history, rows),
+            None => ext.unset_rows(LeaseTables::F.expense_history),
+        }
+
+        Ok(())
+    }
+
+    /// The note that a new cost address does not change the months already recognized.
+    fn check(
+        r: &dyn BoundedReads,
+        on: &Read<Self>,
+        _ext: &Draft<Self>,
+        phase: Phase,
+        out: &mut Checks<Self>,
+    ) -> Result<()> {
+        match phase {
+            Phase::Edit => {}
+            Phase::Commit | Phase::Withdraw => return Ok(()),
+        }
+
+        if let Some(note) = lease_expense::change_note(r, &on.item)? {
+            out.notice(
+                Notice::new(FinanceNotice::ExpenseAddressFromNextMonth, note)
+                    .at(data_path(ContractTerms::F.expense.name())),
+            );
+        }
+        Ok(())
+    }
+
+    /// The checks of the card when it is saved ([`check`]).
     /// A frozen term is checked against the settlements of the contract (which reads the
     /// movements), so the checks run only on save.
     fn check_books(
@@ -460,18 +513,23 @@ fn data_path(name: &str) -> String {
     format!("data.{name}")
 }
 
+/// What replaces a change of the kind, the account or the start date of a contract with postings.
+const ANOTHER_CONTRACT: &str = "Якщо в картці помилка, скасуйте проведення операцій за договором, виправте картку й проведіть їх знову; нові умови внесіть окремим договором";
+
 /// A frozen field of the card: its key and what the message calls it.
 struct Frozen {
     name: &'static str,
     what: &'static str,
+    /// What the accountant does instead.
+    instead: &'static str,
     changed: fn(&Row, &Row) -> Result<bool>,
 }
 
 /// Whether a field's value differs between the stored and the new data. It reads leniently, so the
 /// same value written differently (`1000` and `1000.00`) is not a change; a damaged value is the
 /// error of the field.
-fn differs<T: engine::typed::FieldValue>(
-    field: engine::typed::FieldId<T, impl Sized>,
+fn differs<T: module_sdk_ledger::typed::FieldValue>(
+    field: module_sdk_ledger::typed::FieldId<T, impl Sized>,
 ) -> impl Fn(&Row, &Row) -> Result<bool> {
     move |old, new| Ok(old.read(field)? != new.read(field)?)
 }
@@ -486,21 +544,25 @@ fn frozen() -> [Frozen; 4] {
         Frozen {
             name: t.fin_kind.name(),
             what: "вид фінансового договору",
+            instead: ANOTHER_CONTRACT,
             changed: |o, n| differs(ContractTerms::F.fin_kind)(o, n),
         },
         Frozen {
             name: t.account.name(),
             what: "рахунок обліку",
+            instead: ANOTHER_CONTRACT,
             changed: |o, n| differs(ContractTerms::F.account)(o, n),
         },
         Frozen {
             name: t.principal.name(),
             what: "суму договору",
+            instead: "Збільшення ліміту чи суми за додатковою угодою внесіть окремим фінансовим договором на суму збільшення; новий графік платежів суми договору не змінює",
             changed: |o, n| Ok(principal_number(o)? != principal_number(n)?),
         },
         Frozen {
             name: t.start_date.name(),
             what: "дату видачі",
+            instead: ANOTHER_CONTRACT,
             changed: |o, n| differs(ContractTerms::F.start_date)(o, n),
         },
     ]
@@ -512,8 +574,8 @@ fn principal_number(data: &Row) -> Result<Option<Amount>> {
     data.read_number(ContractTerms::F.principal)
 }
 
-/// A contract with postings keeps its kind, account, currency, principal and start date: a
-/// change of the terms is a new schedule.
+/// A contract with postings keeps its kind, account, currency, principal and start date: only the
+/// dates and the amounts of the payments change, by a new schedule.
 fn check_frozen(
     ctx: &dyn PostingReads,
     item: &CatalogItem,
@@ -544,8 +606,8 @@ fn check_frozen(
             errors.push(FieldError::new(
                 data_path(f.name),
                 format!(
-                    "За договором уже є операції: не можна змінити {}. Для зміни умов створіть новий графік платежів",
-                    f.what
+                    "За договором уже є операції: не можна змінити {}. {}",
+                    f.what, f.instead
                 ),
             ));
         }

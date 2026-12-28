@@ -41,9 +41,10 @@ pub mod registrar;
 pub mod report;
 pub mod version;
 
-/// The values of the shared kernel a module works with: money, quantities, identifiers. A
-/// module names them through this crate, not through `kernel`.
-pub use kernel::{Amount, Id, Qty};
+/// The values of the shared kernel a module works with: money, prices, quantities, rates, months,
+/// identifiers, and the unrounded intermediate value with its named roundings. A module names them
+/// through this crate, not through `kernel`.
+pub use kernel::{Amount, Exact, Id, Period, Price, Qty, Rate, Rounding};
 
 /// The date of the contract (`chrono::NaiveDate`) and its parts (`Datelike`: the year, the month,
 /// the day): a module names them through this crate.

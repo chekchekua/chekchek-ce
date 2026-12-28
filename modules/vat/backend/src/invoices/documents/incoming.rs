@@ -1,26 +1,28 @@
 //! The registered tax credit of a contract against the first event of purchases: shared by
 //! the registration of incoming tax invoices and of incoming adjustments (п. 192.1 абз. 5, пп. «б» пп. 192.1.1, п. 198.6 ПКУ).
 
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::AnyDocRef;
+use module_sdk_ledger::vat::VatRate;
 
 use crate::invoices::queries::first_event::{self, ContractKey, Direction};
 use crate::model::rates::money;
 
 use crate::registers::vat_invoices::{
-    self as register, InvoiceKind, VatInvoiceRecord, VatInvoiceRecordFields,
+    self as register, InvoiceDirection, InvoiceKind, UNTAXED, VatInvoiceRecord,
+    VatInvoiceRecordFields,
 };
 
 const R: VatInvoiceRecordFields = VatInvoiceRecord::F;
 
 fn in_filter(key: ContractKey) -> DimFilter {
-    register::credit_filter(key.counterparty.map(Ref::new), key.contract.map(Ref::new))
+    key.rows().dim(R.direction, &InvoiceDirection::In)
 }
 
 /// Registered incoming tax invoices of a contract (gross, posted, excluding one document)
 /// through a date.
 pub fn registered_incoming(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     key: ContractKey,
     through: MomentBound,
@@ -42,11 +44,31 @@ pub fn registered_incoming(
         .sum::<Result<Amount>>()
 }
 
+/// The part of [`registered_incoming`] at the rates without VAT.
+pub fn registered_without_vat(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    org: &Id,
+    key: ContractKey,
+    through: MomentBound,
+) -> Result<Amount> {
+    let untaxed = in_filter(key).is_in(R.rate.name(), UNTAXED.map(VatRate::code));
+    let mut sum = Amount::ZERO;
+    for m in ctx.movements(
+        &MovementQuery::new(register::REGISTER, *org)
+            .filter(untaxed)
+            .through(through),
+    )? {
+        let gross = register::gross_of(&m.row)?;
+        sum += if m.sign < 0 { -gross } else { gross };
+    }
+    Ok(sum)
+}
+
 /// The posted incoming documents of a contract through a date, as gross amounts and excluding one
 /// document: `(receipts, decreases)`, that is, tax invoices with increasing adjustments, and
 /// decreasing adjustments.
 pub(super) fn registered_incoming_parts(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     key: ContractKey,
     through: MomentBound,
@@ -83,7 +105,7 @@ pub(super) fn registered_incoming_parts(
 /// its invoices against the higher cover, and the tax credit is decreased only when its adjustment
 /// is registered (п. 192.1 абз. 5, пп. «б» пп. 192.1.1 ПКУ). Returns `(limit, cover)`.
 pub(super) fn invoice_limit(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &Document,
     key: ContractKey,
     through: MomentBound,

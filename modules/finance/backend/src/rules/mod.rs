@@ -1,12 +1,13 @@
 //! The module's rules for closing steps, declared with the closing-step template Т10
-//! (`engine::closing::StepRecompute`): a closed month whose closing is current is closed again in a
-//! dry run, and the rows the step recorded on the closing document are compared with the rows it
-//! writes now.
+//! (`module_sdk_ledger::closing::StepRecompute`): a closed month whose closing is current is closed
+//! again in a dry run, and the rows the step recorded on the closing document are compared with the
+//! rows it writes now.
 //!
 //! | Код | Рів. · ціль | Що |
 //! |---|---|---|
 //! | `finance.interest_accrued_each_period` | L3 · In·Bug | крок «Нарахування відсотків…» закритого місяця відтворюється: відсотки кожного процентного періоду до дати балансу нараховано, і саме ті |
 //! | `finance.dividends_taxed_on_accrual` | L3 · In·Warn | з дивідендів учаснику — фізичній особі утримано ПДФО (5 % / 9 %; 0 за пп. 170.5.5 ПКУ) і військовий збір — документом «Нарахування дивідендів» чи ручною операцією |
+//! | `finance.loan_interest_taxed_on_accrual` | L3 · In·Warn | з відсотків за позикою фізичній особі утримано ПДФО і військовий збір того місяця, у якому їх нараховано |
 //! | `finance.overdue_principal_on_605` | L3 · In·Bug | крок «Прострочена заборгованість…» закритого місяця відтворюється: тіло платежів графіка, строк яких минув, — на 605 / 606 |
 //!
 //! The accounting scenarios of the steps prove their arithmetic (the interest of a period by its
@@ -15,16 +16,18 @@
 //! those of its fingerprint), so the target is `In·Bug`: blocking the closing of a stale month is
 //! the job of `engine.closed_month_is_current`.
 
-use engine::closing::StepRecompute;
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use crate::closing::{INTEREST_STEP, OVERDUE_STEP};
 
 pub mod dividends_taxed;
+pub mod loan_interest_taxed;
 pub mod notices;
 
 pub use dividends_taxed::DividendsTaxedOnAccrual;
+pub use loan_interest_taxed::LoanInterestTaxedOnAccrual;
 
 /// The program version that introduced the rules.
 const SINCE: &str = "0.8.0";
@@ -53,8 +56,8 @@ pub const INTEREST_ACCRUED_EACH_PERIOD: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 
@@ -75,8 +78,8 @@ pub const OVERDUE_PRINCIPAL_ON_605: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since(SINCE)
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };
 
@@ -86,4 +89,5 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.rule(INTEREST_ACCRUED_EACH_PERIOD);
     m.rule(OVERDUE_PRINCIPAL_ON_605);
     m.rule(DividendsTaxedOnAccrual);
+    m.rule(LoanInterestTaxedOnAccrual);
 }

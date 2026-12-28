@@ -60,8 +60,8 @@ struct AppArgs {
     /// його своїм завершенням.
     #[arg(long)]
     exit_with_stdin: bool,
-    /// Після оновлення програми самому перезакрити в фоні закриті місяці, у яких змінилися лише
-    /// вбудовані норми: on (за замовчуванням) або off (також OBLIK_RECLOSE_AFTER_UPDATE).
+    /// Після оновлення програми перевірити в фоні, чи не змінило воно закриття закритих місяців:
+    /// on (за замовчуванням) або off (також OBLIK_RECLOSE_AFTER_UPDATE). Місяців не відкриває.
     #[arg(long, value_enum, value_name = "on|off")]
     reclose_after_update: Option<SwitchArg>,
 }
@@ -122,9 +122,9 @@ struct ServeArgs {
     /// сесія драйвера в мережевому профілі).
     #[arg(long, value_name = "ТЕКА", requires = "data_dir")]
     web_dir: Option<PathBuf>,
-    /// Після оновлення програми самому перезакрити в фоні закриті місяці баз, у яких змінилися
-    /// лише вбудовані норми (лише з --data-dir; також OBLIK_RECLOSE_AFTER_UPDATE): on або off
-    /// (за замовчуванням).
+    /// Після оновлення програми перевірити в фоні, чи не змінило воно закриття закритих місяців
+    /// баз (лише з --data-dir; також OBLIK_RECLOSE_AFTER_UPDATE): on або off (за замовчуванням).
+    /// Місяців не відкриває.
     #[arg(long, value_enum, value_name = "on|off", requires = "data_dir")]
     reclose_after_update: Option<SwitchArg>,
     /// Лише для тестів кількох процесів: не перевіряти «один процес на теку даних». Не
@@ -188,10 +188,9 @@ enum BasesCommand {
         #[arg(long, value_name = "ШЛЯХ")]
         data_dir: Option<PathBuf>,
     },
-    /// Оновити бази до цієї версії (з резервною копією перед тим) і перезакрити закриті місяці,
-    /// у яких після оновлення програми змінилися лише вбудовані норми: по одному місяцю, як
-    /// «Закриття місяця». Місяці, змінені бухгалтером, лишаються з причиною. Можна, поки сервер
-    /// працює.
+    /// Оновити бази до цієї версії (з резервною копією перед тим) і перевірити, чи не змінило
+    /// оновлення програми закриття закритих місяців. Місяць, проводки якого були б інші,
+    /// лишається закритим із причиною й різницею сум. Можна, поки сервер працює.
     RecloseAfterUpdate {
         #[arg(long, value_name = "ШЛЯХ")]
         data_dir: Option<PathBuf>,
@@ -482,22 +481,7 @@ fn demo_image(
     composition: &Composition,
 ) -> Result<(), crate::ServerError> {
     match command {
-        DemoImageCommand::Show { file } => {
-            let manifest = crate::demo_image::read_manifest(&file)?;
-            println!(
-                "{}",
-                // saturate: a manifest is a plain structure that always serializes
-                serde_json::to_string_pretty(&manifest).unwrap_or_default()
-            );
-            let volume =
-                // saturate: an unknown volume code in the manifest is read as the full volume, and the comparison below then reports the image as a mismatch
-                engine::demo::Volume::parse(&manifest.volume).unwrap_or(engine::demo::Volume::Full);
-            match manifest.mismatch(&manifest.template, volume) {
-                None => println!("Образ підходить цій збірці"),
-                Some(why) => println!("Образ не підходить цій збірці: {why}"),
-            }
-            Ok(())
-        }
+        DemoImageCommand::Show { file } => show_demo_image(&file),
         DemoImageCommand::Build {
             out,
             templates,
@@ -527,64 +511,14 @@ fn demo_image(
                     "немає шаблонів з обсягом для образів".into(),
                 ));
             }
-            let queue = std::sync::Mutex::new(templates.clone());
-            let results = std::sync::Mutex::new(Vec::new());
             // One application of the composition per worker, assembled here: the modules of a
             // composition cannot be shared between threads, but its applications can.
-            let apps = (0..jobs.clamp(1, templates.len()))
+            let workers = (0..jobs.clamp(1, templates.len()))
                 .map(|_| composition.build_app(None))
                 .collect::<Result<Vec<_>, _>>()?;
-            std::thread::scope(|scope| {
-                for app in &apps {
-                    let (queue, results, through, out) = (&queue, &results, &through, &out);
-                    scope.spawn(move || {
-                        // saturate: a poisoned queue of templates ends the worker, as an empty queue does
-                        while let Some(t) = queue.lock().ok().and_then(|mut q| q.pop()) {
-                            let built = crate::demo_image::build(
-                                app,
-                                &t,
-                                volume,
-                                through.as_deref(),
-                                out,
-                                |step| eprintln!("{}", progress_line(&t, &step)),
-                            );
-                            if let Ok(mut r) = results.lock() {
-                                r.push((t, built));
-                            }
-                        }
-                    });
-                }
-            });
-            // saturate: a list of results poisoned by a panicked worker is empty; the scope above propagates that panic first, so this is not reached
-            let mut results = results.into_inner().unwrap_or_default();
-            results.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut failed = Vec::new();
-            println!("шаблон\tмежа\tдокументів\tс заповнення\tмс/док\tМБ образу");
-            for (t, built) in results {
-                match built {
-                    Ok(b) => {
-                        // saturate: a count of documents that does not fit u64 (never: it is at least 1) is one document
-                        let docs = u64::try_from(b.manifest.counts.documents.max(1)).unwrap_or(1);
-                        // Tenths of a millisecond a document, tenths of a megabyte.
-                        let per_doc = b.seed_ms * 10 / docs;
-                        let mb = b.image_bytes * 10 / 1_048_576;
-                        println!(
-                            "{t}\t{}\t{}\t{}\t{}.{}\t{}.{}",
-                            b.manifest.through,
-                            b.manifest.counts.documents,
-                            b.seed_ms / 1000,
-                            per_doc / 10,
-                            per_doc % 10,
-                            mb / 10,
-                            mb % 10
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("{t}: образ не створено: {e}");
-                        failed.push(t);
-                    }
-                }
-            }
+
+            let built = build_demo_images(&workers, templates, volume, through.as_deref(), &out);
+            let failed = print_built_images(built);
             if failed.is_empty() {
                 Ok(())
             } else {
@@ -595,6 +529,91 @@ fn demo_image(
             }
         }
     }
+}
+
+/// `ledgerd demo-image show`: the manifest of an image and whether it suits this build.
+fn show_demo_image(file: &std::path::Path) -> Result<(), crate::ServerError> {
+    let manifest = crate::demo_image::read_manifest(file)?;
+    println!(
+        "{}",
+        // saturate: a manifest is a plain structure that always serializes
+        serde_json::to_string_pretty(&manifest).unwrap_or_default()
+    );
+    let volume =
+        // saturate: an unknown volume code in the manifest is read as the full volume, and the comparison below then reports the image as a mismatch
+        engine::demo::Volume::parse(&manifest.volume).unwrap_or(engine::demo::Volume::Full);
+    match manifest.mismatch(&manifest.template, volume) {
+        None => println!("Образ підходить цій збірці"),
+        Some(why) => println!("Образ не підходить цій збірці: {why}"),
+    }
+    Ok(())
+}
+
+/// A template and its image, or why there is none.
+type BuiltImage = (String, Result<crate::demo_image::Built, crate::ServerError>);
+
+/// Builds the images of `templates` in `out`, one per worker at a time, ordered by template.
+fn build_demo_images(
+    workers: &[engine::App],
+    templates: Vec<String>,
+    volume: engine::demo::Volume,
+    through: Option<&str>,
+    out: &std::path::Path,
+) -> Vec<BuiltImage> {
+    let queue = std::sync::Mutex::new(templates);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for app in workers {
+            let (queue, results) = (&queue, &results);
+            scope.spawn(move || {
+                // saturate: a poisoned queue of templates ends the worker, as an empty queue does
+                while let Some(t) = queue.lock().ok().and_then(|mut q| q.pop()) {
+                    let built = crate::demo_image::build(app, &t, volume, through, out, |step| {
+                        eprintln!("{}", progress_line(&t, &step))
+                    });
+                    if let Ok(mut r) = results.lock() {
+                        r.push((t, built));
+                    }
+                }
+            });
+        }
+    });
+    // saturate: a list of results poisoned by a panicked worker is empty; the scope above propagates that panic first, so this is not reached
+    let mut results = results.into_inner().unwrap_or_default();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+
+/// Prints the table of the images and returns the templates that have none.
+fn print_built_images(results: Vec<BuiltImage>) -> Vec<String> {
+    let mut failed = Vec::new();
+    println!("шаблон\tмежа\tдокументів\tс заповнення\tмс/док\tМБ образу");
+    for (t, built) in results {
+        match built {
+            Ok(b) => {
+                // saturate: a count of documents that does not fit u64 (never: it is at least 1) is one document
+                let docs = u64::try_from(b.manifest.counts.documents.max(1)).unwrap_or(1);
+                // Tenths of a millisecond a document, tenths of a megabyte.
+                let per_doc = b.seed_ms * 10 / docs;
+                let mb = b.image_bytes * 10 / 1_048_576;
+                println!(
+                    "{t}\t{}\t{}\t{}\t{}.{}\t{}.{}",
+                    b.manifest.through,
+                    b.manifest.counts.documents,
+                    b.seed_ms / 1000,
+                    per_doc / 10,
+                    per_doc % 10,
+                    mb / 10,
+                    mb % 10
+                );
+            }
+            Err(e) => {
+                eprintln!("{t}: образ не створено: {e}");
+                failed.push(t);
+            }
+        }
+    }
+    failed
 }
 
 fn long_version() -> String {
@@ -710,26 +729,7 @@ fn failure(e: &crate::ServerError, app_mode: bool) -> ExitCode {
 
 fn execute(command: Command, composition: &Composition) -> Result<(), crate::ServerError> {
     match command {
-        Command::App(a) => {
-            let outcome = crate::app_mode::run(
-                AppOptions {
-                    data_dir: a.data_dir,
-                    port: a.port,
-                    no_browser: a.no_browser,
-                    base: a.base,
-                    allow_origins: a.allow_origins,
-                    allow_local_origins: a.allow_local_origins,
-                    web_dir: a.web_dir,
-                    listen: a.listen,
-                    exit_with_stdin: a.exit_with_stdin,
-                    reclose_after_update: a.reclose_after_update.map(SwitchArg::on),
-                },
-                composition,
-            )?;
-            match outcome {
-                Outcome::Stopped | Outcome::AlreadyRunning(_) => Ok(()),
-            }
-        }
+        Command::App(a) => run_app(a, composition),
         Command::Bases { command } => bases(command, composition),
         Command::Server { command } => server_command(command),
         Command::User { command } => user_command(command, composition),
@@ -737,12 +737,7 @@ fn execute(command: Command, composition: &Composition) -> Result<(), crate::Ser
         Command::Serve(args) => serve(args, &crate::config::process_env, composition),
         Command::Migrate(args) => migrate(args, composition),
         Command::Health { addr, timeout } => health(addr, timeout, &crate::config::process_env),
-        Command::Init { db } => {
-            let app = composition.build_app(Some(&db.display().to_string()))?;
-            open_db(&app, &db)?;
-            println!("Базу ініціалізовано: {}", db.display());
-            Ok(())
-        }
+        Command::Init { db } => init(&db, composition),
         Command::SeedDemo {
             db,
             template,
@@ -758,113 +753,181 @@ fn execute(command: Command, composition: &Composition) -> Result<(), crate::Ser
             }
             let mut conn = open_db(&app, &db)?;
             if volume == VolumeArg::Off {
-                if through.is_some() {
-                    return Err(crate::ServerError::Incomplete(
-                        "--through задається лише з --volume smoke або full".into(),
-                    ));
-                }
-                let mut params = json!({ "year": year });
-                if let Some(t) = &template {
-                    params["template"] = json!(t);
-                }
-                let seed = crate::templates::seed_method(&app)?;
-                let result = call_once(&app, &mut conn, seed, params)?;
-                println!("Демо-дані створено: {result}");
-                return Ok(());
+                seed_short_demo(&app, &mut conn, template, year, through)
+            } else {
+                seed_demo_by_months(&app, &mut conn, template, year, volume, through)
             }
-            if year.is_some() {
-                return Err(crate::ServerError::Incomplete(
-                    "--year задається лише для короткого прикладу (без --volume)".into(),
-                ));
-            }
-            let template = template.unwrap_or_else(|| "demo_trade".into());
-            let started = std::time::Instant::now();
-            let result = crate::demo_image::seed_by_months(
-                &app,
-                &mut conn,
-                &template,
-                volume.volume(),
-                through.as_deref(),
-                |step| eprintln!("{}", progress_line(&template, &step)),
-            )?;
-            println!(
-                "Демо-дані створено за {:.0} с: {result}",
-                started.elapsed().as_secs_f64()
-            );
-            Ok(())
         }
         Command::DemoImage { command } => demo_image(command, composition),
-        Command::ApiDocs { out, check } => {
-            let app = composition.build_app(None)?;
-            if check {
-                let diffs = crate::api_docs::check(&app, &out)?;
-                if diffs.is_empty() {
-                    println!("Документація API актуальна: {}", out.display());
-                    return Ok(());
-                }
-                for d in &diffs {
-                    eprintln!("{d}");
-                }
-                return Err(crate::ServerError::Incomplete(format!(
-                    "документація API застаріла ({} файлів); оновіть: ledgerd api-docs --out {}",
-                    diffs.len(),
-                    out.display()
-                )));
-            }
-            let written = crate::api_docs::write(&app, &out)?;
-            println!(
-                "Документацію API записано в {}: {} файлів",
-                out.display(),
-                written.len()
-            );
-            Ok(())
-        }
+        Command::ApiDocs { out, check } => api_docs(&out, check, composition),
         Command::PrintSamples {
             out,
             db,
             year,
             no_generic,
-        } => {
-            // The samples are of a demo year: a database to be seeded is refused before its file is
-            // made.
-            let check = |app: &engine::app::App| {
-                crate::templates::check_reference_data(app, crate::templates::DEMO_TRADE, false)
-            };
-            let (mut app, mut conn) = match &db {
-                Some(path) => {
-                    let app =
-                        crate::samples::sample_app(composition, &path.display().to_string(), year)?;
-                    if !path.exists() {
-                        check(&app)?;
-                    }
-                    let conn = open_db(&app, path)?;
-                    (app, conn)
-                }
-                None => {
-                    // Its own database, so that the identifiers repeat from run to run as well.
-                    crate::samples::use_sample_ids(year)?;
-                    let app = crate::samples::sample_app(composition, ":memory:", year)?;
-                    check(&app)?;
-                    let conn = app.open_in_memory()?;
-                    (app, conn)
-                }
-            };
-            let options = crate::samples::SampleOptions {
-                year,
-                generic: !no_generic,
-            };
-            let report = crate::samples::print_samples(&mut app, &mut conn, &out, &options)?;
-            print!("{}", report.summary());
-            if report.is_complete() {
-                Ok(())
-            } else {
-                Err(crate::ServerError::Incomplete(format!(
-                    "не всі форми надруковано: без зразка {}, з помилкою {}",
-                    report.missing.len(),
-                    report.failed.len()
-                )))
-            }
+        } => print_samples(&out, db.as_deref(), year, !no_generic, composition),
+    }
+}
+
+/// `ledgerd app`.
+fn run_app(a: AppArgs, composition: &Composition) -> Result<(), crate::ServerError> {
+    let outcome = crate::app_mode::run(
+        AppOptions {
+            data_dir: a.data_dir,
+            port: a.port,
+            no_browser: a.no_browser,
+            base: a.base,
+            allow_origins: a.allow_origins,
+            allow_local_origins: a.allow_local_origins,
+            web_dir: a.web_dir,
+            listen: a.listen,
+            exit_with_stdin: a.exit_with_stdin,
+            reclose_after_update: a.reclose_after_update.map(SwitchArg::on),
+        },
+        composition,
+    )?;
+    match outcome {
+        Outcome::Stopped | Outcome::AlreadyRunning(_) => Ok(()),
+    }
+}
+
+/// `ledgerd init`: a new database, or the migrations of an existing one.
+fn init(db: &std::path::Path, composition: &Composition) -> Result<(), crate::ServerError> {
+    let app = composition.build_app(Some(&db.display().to_string()))?;
+    open_db(&app, db)?;
+    println!("Базу ініціалізовано: {}", db.display());
+    Ok(())
+}
+
+/// `ledgerd seed-demo` without `--volume`: the short example.
+fn seed_short_demo(
+    app: &engine::App,
+    conn: &mut rusqlite::Connection,
+    template: Option<String>,
+    year: Option<i32>,
+    through: Option<String>,
+) -> Result<(), crate::ServerError> {
+    if through.is_some() {
+        return Err(crate::ServerError::Incomplete(
+            "--through задається лише з --volume smoke або full".into(),
+        ));
+    }
+    let mut params = json!({ "year": year });
+    if let Some(t) = &template {
+        params["template"] = json!(t);
+    }
+
+    let seed = crate::templates::seed_method(app)?;
+    let result = call_once(app, conn, seed, params)?;
+    println!("Демо-дані створено: {result}");
+    Ok(())
+}
+
+/// `ledgerd seed-demo --volume`: the demo data month by month, with their progress.
+fn seed_demo_by_months(
+    app: &engine::App,
+    conn: &mut rusqlite::Connection,
+    template: Option<String>,
+    year: Option<i32>,
+    volume: VolumeArg,
+    through: Option<String>,
+) -> Result<(), crate::ServerError> {
+    if year.is_some() {
+        return Err(crate::ServerError::Incomplete(
+            "--year задається лише для короткого прикладу (без --volume)".into(),
+        ));
+    }
+    let template = template.unwrap_or_else(|| "demo_trade".into());
+
+    let started = std::time::Instant::now();
+    let result = crate::demo_image::seed_by_months(
+        app,
+        conn,
+        &template,
+        volume.volume(),
+        through.as_deref(),
+        |step| eprintln!("{}", progress_line(&template, &step)),
+    )?;
+    println!(
+        "Демо-дані створено за {:.0} с: {result}",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// `ledgerd api-docs`: writes the documentation of the API, or with `check` only compares it.
+fn api_docs(
+    out: &std::path::Path,
+    check: bool,
+    composition: &Composition,
+) -> Result<(), crate::ServerError> {
+    let app = composition.build_app(None)?;
+    if check {
+        let diffs = crate::api_docs::check(&app, out)?;
+        if diffs.is_empty() {
+            println!("Документація API актуальна: {}", out.display());
+            return Ok(());
         }
+        for d in &diffs {
+            eprintln!("{d}");
+        }
+        return Err(crate::ServerError::Incomplete(format!(
+            "документація API застаріла ({} файлів); оновіть: ledgerd api-docs --out {}",
+            diffs.len(),
+            out.display()
+        )));
+    }
+    let written = crate::api_docs::write(&app, out)?;
+    println!(
+        "Документацію API записано в {}: {} файлів",
+        out.display(),
+        written.len()
+    );
+    Ok(())
+}
+
+/// `ledgerd print-samples`: a sample of every print form, on `db` or on a database of its own.
+fn print_samples(
+    out: &std::path::Path,
+    db: Option<&std::path::Path>,
+    year: i32,
+    generic: bool,
+    composition: &Composition,
+) -> Result<(), crate::ServerError> {
+    // The samples are of a demo year: a database to be seeded is refused before its file is
+    // made.
+    let check = |app: &engine::app::App| {
+        crate::templates::check_reference_data(app, crate::templates::DEMO_TRADE, false)
+    };
+    let (mut app, mut conn) = match db {
+        Some(path) => {
+            let app = crate::samples::sample_app(composition, &path.display().to_string(), year)?;
+            if !path.exists() {
+                check(&app)?;
+            }
+            let conn = open_db(&app, path)?;
+            (app, conn)
+        }
+        None => {
+            // Its own database, so that the identifiers repeat from run to run as well.
+            crate::samples::use_sample_ids(year)?;
+            let app = crate::samples::sample_app(composition, ":memory:", year)?;
+            check(&app)?;
+            let conn = app.open_in_memory()?;
+            (app, conn)
+        }
+    };
+    let options = crate::samples::SampleOptions { year, generic };
+    let report = crate::samples::print_samples(&mut app, &mut conn, out, &options)?;
+    print!("{}", report.summary());
+    if report.is_complete() {
+        Ok(())
+    } else {
+        Err(crate::ServerError::Incomplete(format!(
+            "не всі форми надруковано: без зразка {}, з помилкою {}",
+            report.missing.len(),
+            report.failed.len()
+        )))
     }
 }
 
@@ -975,14 +1038,34 @@ const DEFAULT_SERVE_ADDR: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::ne
     8080,
 ));
 
+/// The settings `ledgerd serve` takes whichever databases it serves.
+struct CommonSettings {
+    trusted_proxies: crate::profile::TrustedProxies,
+    limits: crate::serve::Limits,
+    log_format: crate::profile::LogFormat,
+    network_env: crate::config::NetworkEnv,
+    admin_password: Option<crate::config::Secret>,
+}
+
+/// Each setting has one priority (`crate::config`): flag > environment > default.
 fn serve_plan(
     a: ServeArgs,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ServePlan, crate::ServerError> {
-    use crate::config::{NetworkEnv, Source, names, parse_list, resolve};
+    let common = common_settings(&a, env)?;
+    match a.db.clone() {
+        Some(db) => single_options(db, a, common).map(ServePlan::Single),
+        None => server_options(a, env, common).map(ServePlan::Server),
+    }
+}
+
+fn common_settings(
+    a: &ServeArgs,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<CommonSettings, crate::ServerError> {
+    use crate::config::{NetworkEnv, names, resolve};
     use crate::profile::{LogFormat, TrustedProxies};
     let bad = crate::ServerError::Incomplete;
-    // One priority for each setting (crate::config): flag > environment > default.
     let trusted = resolve(
         (!a.trusted_proxies.is_empty()).then(|| a.trusted_proxies.clone()),
         env,
@@ -993,7 +1076,7 @@ fn serve_plan(
         Vec::new(),
     )
     .map_err(bad)?;
-    let trusted = TrustedProxies::parse(&trusted.value)
+    let trusted_proxies = TrustedProxies::parse(&trusted.value)
         .map_err(|e| bad(format!("--trusted-proxy / {}: {e}", names::TRUSTED_PROXIES)))?;
     let limits = crate::config::connection_limits(env).map_err(bad)?;
     let log_format = resolve(
@@ -1012,49 +1095,73 @@ fn serve_plan(
     .value;
     let network_env = NetworkEnv::read(env).map_err(bad)?;
     let admin_password = crate::config::server_admin_password(env).map_err(bad)?;
-    if let Some(db) = a.db {
-        if a.migrations.is_some() {
-            return Err(bad(
-                "--migrations задається лише з --data-dir: база --db оновлюється під час відкриття"
-                    .into(),
-            ));
-        }
-        // saturate: a serve without an address listens on the default address of the server
-        let addr = a.addr.unwrap_or(DEFAULT_SERVE_ADDR);
-        // saturate: `serve` without an auth mode uses the default one
-        let auth = a.auth.unwrap_or_default();
-        // A request without a token runs as «Система»: only this computer.
-        if auth == AuthArg::Optional && !addr.ip().is_loopback() {
-            return Err(bad(format!(
-                "--auth optional (запит без входу — від «Система») — розробницький режим лише для цього комп'ютера: адреса {addr} не локальна. Слухайте 127.0.0.1 або вкажіть --auth required"
-            )));
-        }
-        // Any page of the internet would call as «Система» through the browser of this computer:
-        // the origins of the browser are bounded where a call needs no login.
-        if auth == AuthArg::Optional
-            && a.allow_origins
-                .iter()
-                .any(|o| o.trim().trim_end_matches('/') == "*")
-        {
-            return Err(bad(
-                "--allow-origin '*' разом з --auth optional дозволив би будь-якій сторінці в браузері цього комп'ютера працювати з базою від імені «Система». Назвіть потрібні джерела (--allow-origin https://…) або вкажіть --auth required"
-                    .into(),
-            ));
-        }
-        return Ok(ServePlan::Single(SingleOptions {
-            db,
-            addr,
-            allow_origins: a.allow_origins,
-            auth,
-            trusted_proxies: trusted,
-            limits,
-            log_format,
-            idle_hours: network_env.idle_hours,
-            admin_password,
-        }));
+    Ok(CommonSettings {
+        trusted_proxies,
+        limits,
+        log_format,
+        network_env,
+        admin_password,
+    })
+}
+
+/// The options of `ledgerd serve --db`.
+fn single_options(
+    db: PathBuf,
+    a: ServeArgs,
+    common: CommonSettings,
+) -> Result<SingleOptions, crate::ServerError> {
+    let bad = crate::ServerError::Incomplete;
+    if a.migrations.is_some() {
+        return Err(bad(
+            "--migrations задається лише з --data-dir: база --db оновлюється під час відкриття"
+                .into(),
+        ));
     }
+    // saturate: a serve without an address listens on the default address of the server
+    let addr = a.addr.unwrap_or(DEFAULT_SERVE_ADDR);
+    // saturate: `serve` without an auth mode uses the default one
+    let auth = a.auth.unwrap_or_default();
+    // A request without a token runs as «Система»: only this computer.
+    if auth == AuthArg::Optional && !addr.ip().is_loopback() {
+        return Err(bad(format!(
+            "--auth optional (запит без входу — від «Система») — розробницький режим лише для цього комп'ютера: адреса {addr} не локальна. Слухайте 127.0.0.1 або вкажіть --auth required"
+        )));
+    }
+    // Any page of the internet would call as «Система» through the browser of this computer:
+    // the origins of the browser are bounded where a call needs no login.
+    if auth == AuthArg::Optional
+        && a.allow_origins
+            .iter()
+            .any(|o| o.trim().trim_end_matches('/') == "*")
+    {
+        return Err(bad(
+            "--allow-origin '*' разом з --auth optional дозволив би будь-якій сторінці в браузері цього комп'ютера працювати з базою від імені «Система». Назвіть потрібні джерела (--allow-origin https://…) або вкажіть --auth required"
+                .into(),
+        ));
+    }
+    Ok(SingleOptions {
+        db,
+        addr,
+        allow_origins: a.allow_origins,
+        auth,
+        trusted_proxies: common.trusted_proxies,
+        limits: common.limits,
+        log_format: common.log_format,
+        idle_hours: common.network_env.idle_hours,
+        admin_password: common.admin_password,
+    })
+}
+
+/// The data directory of `ledgerd serve`: the flag, else `OBLIK_DATA_DIR`; without one there is
+/// nothing to serve.
+fn served_data_dir(
+    flag: Option<PathBuf>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, crate::ServerError> {
+    use crate::config::{Source, names, resolve};
+    let bad = crate::ServerError::Incomplete;
     let data_dir = resolve(
-        a.data_dir.clone(),
+        flag,
         env,
         names::DATA_DIR,
         |t| Some(PathBuf::from(t)),
@@ -1069,6 +1176,18 @@ fn serve_plan(
                 .into(),
         ));
     }
+    Ok(data_dir.value)
+}
+
+/// The options of `ledgerd serve --data-dir`.
+fn server_options(
+    a: ServeArgs,
+    env: &dyn Fn(&str) -> Option<String>,
+    common: CommonSettings,
+) -> Result<crate::app_mode::ServerOptions, crate::ServerError> {
+    use crate::config::{names, parse_list, resolve};
+    let bad = crate::ServerError::Incomplete;
+    let data_dir = served_data_dir(a.data_dir, env)?;
     if a.auth == Some(AuthArg::Optional) {
         return Err(bad(
             "З --data-dir вхід обов'язковий: --auth optional можна лише з однією базою (--db)"
@@ -1101,7 +1220,7 @@ fn serve_plan(
     .map_err(bad)?
     .value;
     let allow_origins = resolve(
-        (!a.allow_origins.is_empty()).then(|| a.allow_origins.clone()),
+        (!a.allow_origins.is_empty()).then_some(a.allow_origins),
         env,
         names::ALLOW_ORIGINS,
         |t| Some(parse_list(t)),
@@ -1133,21 +1252,21 @@ fn serve_plan(
     )
     .map_err(bad)?
     .value;
-    Ok(ServePlan::Server(crate::app_mode::ServerOptions {
-        data_dir: data_dir.value,
+    Ok(crate::app_mode::ServerOptions {
+        data_dir,
         addr,
         allow_origins,
         migrations,
-        trusted_proxies: trusted,
-        log_format,
+        trusted_proxies: common.trusted_proxies,
+        log_format: common.log_format,
         log_files,
-        network_env,
-        admin_password,
-        web_dir: a.web_dir.clone(),
+        network_env: common.network_env,
+        admin_password: common.admin_password,
+        web_dir: a.web_dir,
         skip_instance_lock_for_tests: a.test_only_skip_instance_lock,
         reclose_after_update,
-        limits,
-    }))
+        limits: common.limits,
+    })
 }
 
 /// `ledgerd serve --db`: one database (profile `single`).
@@ -1727,8 +1846,8 @@ fn derived(
 }
 
 /// `ledgerd bases reclose-after-update [--data-dir] [--base ID]`: exit code 0 if every database is
-/// current and its months are closed again (or left as they are, with the reason printed), 1 if a
-/// database could not be opened.
+/// current and its months are checked (the months the update would change stay closed, with the
+/// reason printed), 1 if a database could not be opened.
 fn reclose_after_update(
     data_dir: Option<PathBuf>,
     only: Option<&str>,
@@ -1768,7 +1887,11 @@ fn reclose_after_update(
         match result {
             Ok(orgs) => {
                 let months: usize = orgs.iter().map(|o| o.months.len()).sum();
-                println!("{id}\t{name}\tперезакрито місяців: {months}");
+                if months > 0 {
+                    println!("{id}\t{name}\tперезакрито місяців: {months}");
+                } else {
+                    println!("{id}\t{name}\tмісяці перевірено");
+                }
                 for line in orgs.iter().filter_map(crate::upgrade::left_line) {
                     println!("{id}\t{name}\tлишено: {line}");
                 }

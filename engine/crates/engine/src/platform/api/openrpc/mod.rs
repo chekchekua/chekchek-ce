@@ -330,6 +330,18 @@ pub struct RegformSchema {
     /// JSON Schema (draft-07) of the form: its `params`, its `values` (the lines) and what it
     /// is for (`x-form`).
     pub schema: Value,
+    /// The schema of each annex by its code: the component `regform:<form>.<annex>`
+    /// ([`RegformSchema::annex_key`]), which the schema of the form refers to and `api.schema`
+    /// answers apart, so a form is not read with the lines of all its annexes.
+    pub annexes: Vec<(String, Value)>,
+}
+
+impl RegformSchema {
+    /// The component of annex `annex` of form `form`. An annex shared by two forms has a schema
+    /// for each: the forms describe different fields of it.
+    pub fn annex_key(form: &str, annex: &str) -> String {
+        format!("regform:{form}.{annex}")
+    }
 }
 
 impl ApiCatalog {

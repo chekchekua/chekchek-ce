@@ -7,9 +7,9 @@
 
 use std::marker::PhantomData;
 
-use engine::ChoiceContextKey;
-use engine::extension::{ExtDecl, Extension};
-use engine::typed::{ByCap, CapKind, NoFields, NoTables};
+use module_sdk_ledger::ChoiceContextKey;
+use module_sdk_ledger::extension::{ExtDecl, Extension};
+use module_sdk_ledger::typed::{ByCap, CapKind, NoFields, NoTables};
 
 use crate::hr::documents::common::PersonFields;
 use crate::hr::model::choice::{EMPLOYED_ON, EMPLOYED_ON_DOC_DATE, by_context};

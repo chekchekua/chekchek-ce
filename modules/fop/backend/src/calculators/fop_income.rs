@@ -17,33 +17,59 @@
 //!   (квартал 3 групи і юрособи, рік 1–2 груп — п. 294.1 ПКУ), отримує дату того надходження
 //!   (`incomeDate`) і йде в декларацію того періоду — уточнюючою; решта зменшує дохід періоду
 //!   повернення.
+//! * ФОП-комісіонер — лише винагорода (п. 292.4 ПКУ): кошти комітента в оплаті покупця віднімаються,
+//!   а документ, який пізніше показав, за чий товар заплачено, уточнює дохід дня оплати — записами
+//!   `fop.agent_money`.
 //! * Продаж через комісіонера — уся виручка: утримана винагорода й зараховане взаємозаліком —
 //!   записами `fop.commission_income`.
-//! * Перевищення ліміту — частина понад ліміт за ставкою 15 % (п. 293.4 ПКУ).
+//! * Юрособа після переходу на єдиний податок — оплата проданого до переходу не дохід (пп. 6, 7
+//!   п. 292.11 ПКУ), а продане за авансом, одержаним до переходу, — дохід дня продажу (абз. 4
+//!   п. 292.3 ПКУ): записами `fop.tax_transition`.
+//! * Оплата постачальнику за договором у ФОП на загальній системі — витрата за тим, за що
+//!   сплачено (пп. 177.4.5 ПКУ): її записує `fop.supplier_expense`.
+//! * Сплачений податок у ФОП на загальній системі — витрата, крім винятків пп. 177.4.3 ПКУ (ПДВ
+//!   платника ПДВ, акцизний податок, податок на житлову нерухомість, власний ПДФО).
+//! * Перевищення ліміту — частина понад ліміт за ставкою 15 % (п. 293.4 ПКУ). У ліміт входить і
+//!   дохід року до початку обліку (`queries::opening`).
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, btree_map};
 
 use chrono::Datelike;
-use engine::cash::NatureRecord;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
-use kernel::OnDate;
-use kernel::Year;
+use module_sdk_ledger::cash::{MoneyNature, NatureRecord};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::{Counterparty, Kved};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, RegisterRecord};
+use module_sdk_ledger::vat::VatRates;
+use module_sdk_ledger::vat::advance_lots::vat_in_gross;
 
-use crate::domain::classify::{Class, classify};
+use crate::calculators::agent_money::{self, CommittentsMoney, CorrectedPayment};
+use crate::calculators::supplier_expense::former_rule_through;
+use crate::calculators::tax_transition::EarlierAdvance;
+use crate::domain::agent_income::{AgentPayments, Committents, Payment};
+use crate::domain::classify::{CashFact, Class};
 use crate::domain::income_split::{
     Flow, IncomePart, SplitRules, YearState, income_parts, vat_part,
 };
+use crate::domain::lots::{Lot, Taken, put, take, take_corrected};
+use crate::domain::tax_expense::Standing;
+use crate::model::changed_rules::{ENTREPRENEUR_EXPENSES, OPENING_INCOME, TAX_PAYMENTS};
 use crate::model::overrides;
-use crate::model::policy::FopPolicy;
 use crate::model::rates::YearRates;
-use crate::model::status::{RateClass, Timeline};
-use crate::queries::income::fact;
+use crate::model::status::{FopStatus, Group, RateClass, Timeline};
+use crate::queries::income::{class_of, fact, money_of};
+use crate::queries::limit::group_limit;
+use crate::queries::opening;
+use crate::queries::paid_taxes::{PaidTaxes, Verdict};
+use crate::queries::supplier_deals::deals_of;
+use crate::queries::tax_transition::{decided_by_hand, not_income};
 use crate::registers::fop_expense::{ExpenseKind, ExpenseRecord};
 use crate::registers::fop_income::{IncomeKind, IncomeRecord};
 use crate::registers::fop_income_src::IncomeSrcRecord;
+use crate::registers::fop_opening_income::OpeningIncomeRecord;
 use crate::registers::fop_status_marks::StatusMarkRecord;
 use crate::registers::{EXPENSE, INCOME, INCOME_SRC};
 
@@ -103,20 +129,16 @@ fn state_before(ctx: &ReadCtx<'_>, org: &Id, from: Moment) -> Result<YearState> 
             if r.income_date.is_none_or(|d| d.year() == year) {
                 st.cum -= r.amount;
             }
+        } else if r.kind == IncomeKind::Correction {
+            if r.income_date.is_none_or(|d| d.year() == year) {
+                st.cum += r.amount;
+            }
         } else if r.kind.is_income() {
             st.cum += r.amount;
             st.last_class = r.rate_class;
         }
     }
     Ok(st)
-}
-
-/// A receipt of a buyer not yet refunded: its date, its income and its rate class.
-#[derive(Debug, Clone)]
-struct Lot {
-    date: Date,
-    amount: Amount,
-    class: Option<RateClass>,
 }
 
 /// Receipts from buyers not yet refunded, by buyer: loaded from the stored book before the
@@ -155,10 +177,14 @@ impl Lots {
             if r.kind == IncomeKind::Refund {
                 // Replays a stored refund: its parts were booked when it was recalculated, so here
                 // it only takes its receipts out of the lots.
-                #[expect(unused_must_use, reason = "a replayed refund only moves the lots")]
-                take(&mut lots, r.amount);
+                let _taken = take(&mut lots, r.amount);
+            } else if r.kind == IncomeKind::Correction {
+                if let Some(of) = m.attr::<CorrectedPayment>()? {
+                    correct(&mut lots, &of, &r);
+                }
             } else if r.kind.is_income() {
                 lots.push(Lot {
+                    document: m.recorder_id,
                     date: m.moment.date,
                     amount: r.amount,
                     class: r.rate_class,
@@ -169,24 +195,21 @@ impl Lots {
     }
 }
 
-/// Takes `amount` from the latest receipts. Returns the parts `(date, class, amount)` and the
-/// amount that no receipt covers.
-fn take(lots: &mut Vec<Lot>, amount: Amount) -> (Vec<(Date, Option<RateClass>, Amount)>, Amount) {
-    let mut left = amount;
-    let mut parts = Vec::new();
-    while left.is_positive() {
-        let Some(top) = lots.last_mut() else {
-            break;
-        };
-        let t = top.amount.min_of(left);
-        parts.push((top.date, top.class, t));
-        top.amount -= t;
-        left -= t;
-        if !top.amount.is_positive() {
-            lots.pop();
-        }
+/// Replays a stored correction of the income of a payment.
+fn correct(lots: &mut Vec<Lot>, of: &CorrectedPayment, r: &IncomeRecord) {
+    if r.amount.is_negative() {
+        let _taken = take_corrected(lots, (of.payment, of.paid), -r.amount);
+    } else {
+        put(
+            lots,
+            Lot {
+                document: of.payment,
+                date: of.paid,
+                amount: r.amount,
+                class: r.rate_class,
+            },
+        );
     }
-    (parts, left)
 }
 
 /// Whether the receipt is in an earlier single tax period than the refund: a quarter for the 3rd
@@ -211,8 +234,7 @@ fn earlier_period(timeline: &Timeline, receipt: Date, refund: Date) -> bool {
 /// `refund` is the whole refund (the net amount, VAT, the buyer and the activity).
 fn refund_parts(
     state: &mut YearState,
-    matched: Vec<(Date, Option<RateClass>, Amount)>,
-    unmatched: Amount,
+    taken: Taken,
     timeline: &Timeline,
     refund_date: Date,
     rules: SplitRules,
@@ -226,37 +248,40 @@ fn refund_parts(
         kved,
         ..
     } = refund;
-    let mut current = unmatched;
+    let mut current = taken.uncovered;
     let mut prior = Vec::new();
-    for (d, c, a) in matched {
-        if earlier_period(timeline, d, refund_date) {
-            prior.push((d, c, a));
+    for lot in taken.parts {
+        if earlier_period(timeline, lot.date, refund_date) {
+            prior.push(lot);
         } else {
-            current += a;
+            current += lot.amount;
         }
     }
-    let share = |a: Amount| vat_part(vat, a, net);
     let mut out = Vec::new();
     let mut vat_left = vat;
-    for (i, (d, c, a)) in prior.iter().enumerate() {
+    for (i, lot) in prior.iter().enumerate() {
         let last = i + 1 == prior.len() && current.is_zero();
-        let v = if last { vat_left } else { share(*a) };
-        vat_left -= v;
-        if d.year() == state.year {
-            state.cum -= *a;
+        let lot_vat = if last {
+            vat_left
+        } else {
+            vat_part(vat, lot.amount, net)
+        };
+        vat_left -= lot_vat;
+        if lot.date.year() == state.year {
+            state.cum -= lot.amount;
         }
         out.push((
             IncomePart {
                 kind: IncomeKind::Refund,
-                class: c.or(Some(class)),
+                class: lot.class.or(Some(class)),
                 sign: -1,
-                amount: *a,
-                gross: *a + v,
-                vat: v,
+                amount: lot.amount,
+                gross: lot.amount + lot_vat,
+                vat: lot_vat,
                 counterparty,
                 kved,
             },
-            Some(*d),
+            Some(lot.date),
         ));
     }
     if !current.is_zero() || out.is_empty() {
@@ -285,11 +310,17 @@ impl Calculator for IncomeCalculator {
 
     /// What it reads besides the books (`Calculator::reads`): the classes that its runs read; every
     /// run is checked against them.
-    fn reads(&self) -> engine::Reads {
-        engine::Reads {
-            info: &["accounting_policy", "fop.tax_status"],
-            cards: &["organization", "tax"],
-            posted_cards: &[],
+    fn reads(&self) -> module_sdk_ledger::Reads {
+        module_sdk_ledger::Reads {
+            info: &[
+                "accounting_policy",
+                "fop.tax_status",
+                OpeningIncomeRecord::CODE,
+                module_sdk_ledger::rule_start::RULE_START,
+            ],
+            // The contract and the item: whether a receipt is the fee of a committent.
+            cards: &["contract", "item", "organization", "tax"],
+            posted_cards: &["currency"],
             tables: &[],
             // The manual classification of a receipt (`fop.receipt.classify`), read at the step of
             // the receipt (its movement of `money_nature`).
@@ -309,10 +340,14 @@ impl Calculator for IncomeCalculator {
     }
 
     // It reads primary data — `money_nature`, manual records, status marks — and the records of
-    // `fop.commission_income` of the same round; the split 36x ↔ 68x / 63x ↔ 37x that
+    // `fop.commission_income`, `fop.agent_money` and `fop.tax_transition` of the same round; the split 36x ↔ 68x / 63x ↔ 37x that
     // `settlement_split` may rebuild does not change the classification of a receipt.
     fn after(&self) -> &[&'static str] {
-        &[super::commission_income::CALC]
+        &[
+            super::commission_income::CALC,
+            agent_money::CALC,
+            super::tax_transition::CALC,
+        ]
     }
 
     /// The income book and the paid expenses. The organization card (`taxSystem` / `vatPayer` on
@@ -332,343 +367,850 @@ impl Calculator for IncomeCalculator {
         _keys: &[DimKey],
         from: Moment,
     ) -> Result<()> {
-        // 1. Removes the calculator's own rows from the moment on.
-        let after = MomentBound::Before(from);
-        let mut recorders: Vec<Id> = Vec::new();
-        for reg in [INCOME, EXPENSE] {
-            for m in tx.movements(&MovementQuery::new(reg, *org).after(after).source(CALC))? {
-                if !recorders.contains(&m.recorder_id) {
-                    recorders.push(m.recorder_id);
-                }
-            }
-        }
-        for r in &recorders {
-            tx.delete_movements(r, None)?;
-        }
+        delete_own_rows(tx, org, from)?;
         let timeline = Timeline::load(&tx.read(), org)?;
         if timeline.is_empty() {
             return Ok(());
         }
-        let kind = crate::model::status::org_kind(&tx.read(), org)?;
-        let legal = kind == engine::core_catalogs::OrgKind::Legal;
-        // 2. sources from the moment, in time order
-        let mut sources: Vec<Source> = tx
-            .movements(&MovementQuery::new(NatureRecord::CODE, *org).after(after))?
-            .into_iter()
-            .map(Source::Cash)
-            .collect();
-        sources.extend(
-            tx.movements(&MovementQuery::new(INCOME_SRC, *org).after(after))?
-                .into_iter()
-                .map(Source::Manual),
-        );
-        sources.sort_by_key(|s| s.key());
-        let mut state = state_before(&tx.read(), org, from)?;
-        let mut rates: BTreeMap<i32, YearRates> = BTreeMap::new();
-        // The income limit of a year and a group (proportional in 2023, пп. 9-1.4.3).
-        let mut limits: BTreeMap<(i32, u8), Option<Amount>> = BTreeMap::new();
-        // The tax codes of budget payments, read once.
-        let mut taxes: HashMap<Id, String> = HashMap::new();
-        let mut lines: HashMap<Id, i64> = HashMap::new();
+
+        let sources = sources_after(tx, org, from)?;
+        let mut book = Book::open(&tx.read(), *org, timeline, from)?;
+        book.agent = money_of_committents(&sources)?;
+        book.earlier = money_of_other_taxes(&sources)?;
         let mut writes: Vec<(Recorder, RegMovement)> = Vec::new();
-        let mut lots = Lots::new(from);
-        for s in &sources {
-            let (moment, recorder) = (s.key().0, s.key().1);
-            let date = moment.date;
-            if date.year() != state.year {
-                state = YearState {
-                    year: date.year(),
-                    ..Default::default()
-                };
-            }
-            let Some(status) = timeline.on(date).map(OnDate::into_value).cloned() else {
-                continue;
-            };
-            // п. 25 підрозд. 10 розд. XX ПКУ: the income of the months of service is not charged
-            // (and not split at the limit for the 15 % either). It still counts toward the annual
-            // limit of п. 291.4, because the exemption is from charging and paying the tax, not
-            // from the status of a single tax payer (LAW; ДПС, ЗІР № 44389, вимагає 15 % із суми
-            // перевищення — про це кажуть повідомлення про перевищення, `queries::limit`).
-            let mobilized = status.mobilized_month(date);
-            let class = if mobilized {
-                RateClass::Mobilized
-            } else {
-                status.normal_class()
-            };
-            let limit = if mobilized {
-                None
-            } else if status.is_single() {
-                let year = match rates.entry(date.year()) {
-                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(v) => {
-                        v.insert(YearRates::load(&tx.read(), kernel::Year::of(date))?)
-                    }
-                };
-                // Loads the limit of the year; in 2023, after the 2 % regime, it is proportional
-                // (пп. 9-1.4.3 п. 9-1 підрозд. 8 розд. XX ПКУ).
-                match status.group {
-                    Some(g) => match limits.entry((date.year(), g.number())) {
-                        std::collections::btree_map::Entry::Occupied(o) => *o.get(),
-                        std::collections::btree_map::Entry::Vacant(v) => {
-                            *v.insert(crate::queries::limit::group_limit(
-                                &tx.read(),
-                                org,
-                                &timeline,
-                                year,
-                                g,
-                                kernel::Year::of(date),
-                            )?)
-                        }
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            };
-            let policy = FopPolicy::of(&tx.read(), org, date)?;
-            let rules = SplitRules {
-                class,
-                limit,
-                legal,
-            };
-            let mut out: Vec<(String, RegMovement)> = Vec::new();
-            let mut received: Vec<IncomePart> = Vec::new();
-            match s {
-                Source::Cash(m) => {
-                    let f = fact(&tx.read(), &mut taxes, m)?;
-                    let over = overrides::get(&tx.read(), &m.recorder_id)?;
-                    let c = classify(&f, kind, &policy, over.as_ref().map(|o| o.kind.as_str()));
-                    // The VAT the money contains by its document (п. 292.1 ПКУ: a VAT payer keeps
-                    // the income without VAT).
-                    let vat = if status.vat_payer {
-                        f.vat.min_of(f.amount)
-                    } else {
-                        Amount::ZERO
-                    };
-                    match c {
-                        Class::Income(k) => {
-                            // ФОП — 15 % (п. 293.4 ПКУ); юрособа — подвійна ставка (п. 293.5);
-                            // пп. 2 п. 293.4: ФОП 1–2 груп — і за вид діяльності, не зазначений
-                            // у реєстрі платників ЄП (КВЕД надходження; як у ручному
-                            // записі); 3 група — за своєю ставкою
-                            let unregistered = !legal && status.outside_register_at_15(f.kved);
-                            let class =
-                                if (k == IncomeKind::Violation || unregistered) && !mobilized {
-                                    class.excess_for(legal)
-                                } else {
-                                    class
-                                };
-                            for p in income_parts(
-                                &mut state,
-                                SplitRules { class, ..rules },
-                                Flow {
-                                    kind: k,
-                                    refund: false,
-                                    net: f.amount - vat,
-                                    vat,
-                                    counterparty: f.counterparty,
-                                    // A receipt without an activity is counted under the main
-                                    // activity of the status on its date, not of the status at the
-                                    // end of the declaration period.
-                                    kved: f.kved.or(status.main_kved()),
-                                },
-                            ) {
-                                out.push((INCOME.into(), income_movement(&p)));
-                                received.push(p);
-                            }
-                        }
-                        Class::Refund => {
-                            // The part of the refund that falls on receipts of an earlier tax
-                            // period reduces the income of that period.
-                            let net = f.amount - vat;
-                            let (matched, unmatched) = match f.counterparty {
-                                Some(cp) => take(lots.of(&tx.read(), org, cp)?, net),
-                                None => (Vec::new(), net),
-                            };
-                            for (p, d) in refund_parts(
-                                &mut state,
-                                matched,
-                                unmatched,
-                                &timeline,
-                                date,
-                                rules,
-                                Flow {
-                                    kind: IncomeKind::Refund,
-                                    refund: true,
-                                    net,
-                                    vat,
-                                    counterparty: f.counterparty,
-                                    kved: None,
-                                },
-                            ) {
-                                out.push((INCOME.into(), refund_movement(&p, d)));
-                            }
-                        }
-                        Class::Passive => out.push((
-                            INCOME.into(),
-                            income_movement(&IncomePart {
-                                kind: IncomeKind::Passive,
-                                class: None,
-                                sign: 1,
-                                amount: f.amount,
-                                gross: f.amount,
-                                vat: Amount::ZERO,
-                                counterparty: f.counterparty,
-                                kved: None,
-                            }),
-                        )),
-                        Class::Expense(k) => {
-                            // ПДВ є лише в оплаті постачальнику (операція з контрагентом, де
-                            // документ показує ставку); у зарплаті, податках, комісії банку й
-                            // інших видатках ставки ПДВ документ не має — типове «20 %» прихованого
-                            // поля не означає ПДВ (наказ № 405, розд. I п. 10: витрати без ПДВ —
-                            // лише там, де ПДВ є)
-                            let vat = if (status.vat_payer || !status.is_single())
-                                && k == ExpenseKind::Goods
-                            {
-                                f.vat.min_of(f.amount)
-                            } else {
-                                Amount::ZERO
-                            };
-                            out.push((
-                                EXPENSE.into(),
-                                ExpenseRecord {
-                                    kind: k,
-                                    counterparty: f.counterparty,
-                                    // The employee paid wages (the payee that is no counterparty).
-                                    employee: f.employee,
-                                    // The tax of a budget payment determines its column in the form
-                                    // of наказ Мінфіну № 405.
-                                    tax: f.tax.filter(|_| k == ExpenseKind::Taxes),
-                                    amount: f.amount - vat,
-                                    gross: f.amount,
-                                    vat,
-                                    asset: None,
-                                }
-                                .receipt(),
-                            ));
-                        }
-                        // An unclassified receipt is no income until the accountant decides (the
-                        // closing step `fop.income_check` does not pass it).
-                        Class::NotIncome(_) | Class::Ignore | Class::NeedsDecision => {}
-                    }
-                }
-                Source::Manual(m) => {
-                    let src = IncomeSrcRecord::from_reg_row(&m.row)?;
-                    let k = src.kind;
-                    // The withheld fee and the offset of a commission agent: the answer is about an
-                    // entrepreneur on the single tax.
-                    if m.source == super::commission_income::CALC && !status.commission_income(kind)
-                    {
-                        continue;
-                    }
-                    let kved = src.kved.or(status.main_kved());
-                    // пп. 2 п. 293.4 ПКУ: 15 % ФОП 1–2 груп — і за вид діяльності, не
-                    // зазначений у реєстрі; 3 групі — її ставка; п. 293.5 (юрособа)
-                    // незареєстрованого виду діяльності не називає, тож юрособі він окремої
-                    // ставки не дає
-                    let unregistered = !legal && status.outside_register_at_15(kved);
-                    let violation = src.violation.is_some() || unregistered;
-                    let class = if violation && !mobilized {
-                        class.excess_for(legal)
-                    } else {
-                        class
-                    };
-                    let rules = SplitRules { class, ..rules };
-                    let vat = if status.vat_payer {
-                        src.vat
-                    } else {
-                        Amount::ZERO
-                    };
-                    // The report was made by a VAT payer, the income falls on a date when it is one
-                    // no more: the whole sum, like the money of the same sale on that date
-                    // (unverified: пп. 1 п. 292.11 ПКУ names no such change of the status).
-                    let amount = if m.source == super::commission_income::CALC {
-                        src.amount + src.vat - vat
-                    } else {
-                        src.amount
-                    };
-                    let refund = m.sign < 0;
-                    // юрособа: порушення умов, крім негрошової форми (ряд. 03 J0103509), — дохід
-                    // від видів діяльності, що не дають права на спрощену систему (ряд. 04,
-                    // п. 293.5 ПКУ)
-                    let kind_code = if refund {
-                        IncomeKind::Refund
-                    } else if legal && violation && manual_kind(k) != IncomeKind::NonMonetary {
-                        IncomeKind::Violation
-                    } else {
-                        manual_kind(k)
-                    };
-                    let counterparty = src.counterparty;
-                    if refund && let Some(cp) = counterparty {
-                        let (matched, unmatched) = take(lots.of(&tx.read(), org, cp)?, amount);
-                        // A refund entered by hand takes receipts like a bank refund does; a
-                        // negative correction fixes a book error in its own period.
-                        let (matched, unmatched) = if k == IncomeKind::Refund {
-                            (matched, unmatched)
-                        } else {
-                            (Vec::new(), amount)
-                        };
-                        for (p, d) in refund_parts(
-                            &mut state,
-                            matched,
-                            unmatched,
-                            &timeline,
-                            date,
-                            rules,
-                            Flow {
-                                kind: IncomeKind::Refund,
-                                refund: true,
-                                net: amount,
-                                vat,
-                                counterparty,
-                                kved,
-                            },
-                        ) {
-                            out.push((INCOME.into(), refund_movement(&p, d)));
-                        }
-                    } else {
-                        for p in income_parts(
-                            &mut state,
-                            rules,
-                            Flow {
-                                kind: kind_code,
-                                refund,
-                                net: amount,
-                                vat,
-                                counterparty,
-                                kved,
-                            },
-                        ) {
-                            out.push((INCOME.into(), income_movement(&p)));
-                            received.push(p);
-                        }
-                    }
-                }
-            }
-            // Remembers the buyers' receipts that a later refund can take.
-            for p in received {
-                if p.sign > 0
-                    && p.kind.is_income()
-                    && let Some(cp) = p.counterparty
-                {
-                    lots.of(&tx.read(), org, cp)?.push(Lot {
-                        date,
-                        amount: p.amount,
-                        class: p.class,
-                    });
-                }
-            }
-            for (_, mv) in out {
-                let line = lines.entry(recorder).or_insert(0);
-                *line += 1;
-                writes.push((s.recorder(), mv.line(*line)));
+        for source in &sources {
+            for row in book.rows_of(&tx.read(), source)? {
+                writes.push((source.recorder(), row));
             }
         }
-        for (rec, mv) in writes {
-            tx.insert_movement(&rec, &mv)?;
+
+        let mut lines: HashMap<Id, i64> = HashMap::new();
+        for (recorder, row) in writes {
+            let line = lines.entry(recorder.id()).or_insert(0);
+            *line += 1;
+            tx.insert_movement(&recorder, &row.line(*line))?;
         }
         Ok(())
+    }
+}
+
+/// Removes the calculator's own rows from the moment on.
+fn delete_own_rows(tx: &mut DerivedTx<'_, '_>, org: &Id, from: Moment) -> Result<()> {
+    let after = MomentBound::Before(from);
+    let mut recorders: Vec<Id> = Vec::new();
+    for reg in [INCOME, EXPENSE] {
+        for m in tx.movements(&MovementQuery::new(reg, *org).after(after).source(CALC))? {
+            if !recorders.contains(&m.recorder_id) {
+                recorders.push(m.recorder_id);
+            }
+        }
+    }
+    for r in &recorders {
+        tx.delete_movements(r, None)?;
+    }
+    Ok(())
+}
+
+/// The money and the manual records from the moment on, in time order.
+fn sources_after(tx: &DerivedTx<'_, '_>, org: &Id, from: Moment) -> Result<Vec<Source>> {
+    let after = MomentBound::Before(from);
+    let mut sources: Vec<Source> = tx
+        .movements(&MovementQuery::new(NatureRecord::CODE, *org).after(after))?
+        .into_iter()
+        .map(Source::Cash)
+        .collect();
+    sources.extend(
+        tx.movements(&MovementQuery::new(INCOME_SRC, *org).after(after))?
+            .into_iter()
+            .map(Source::Manual),
+    );
+    sources.sort_by_key(Source::key);
+    Ok(sources)
+}
+
+/// The money of committents in the payments, from the records of `fop.agent_money`.
+fn money_of_committents(sources: &[Source]) -> Result<AgentPayments> {
+    let mut out = AgentPayments::default();
+    for source in sources {
+        let Source::Manual(m) = source else {
+            continue;
+        };
+        let Some(money) = m.attr::<CommittentsMoney>()? else {
+            continue;
+        };
+        if let Some(buyer) = IncomeSrcRecord::from_reg_row(&m.row)?.counterparty {
+            let payment = Payment {
+                document: m.recorder_id,
+                buyer,
+            };
+            let CommittentsMoney { amount, fee } = money;
+            out.insert(payment, Committents { amount, fee });
+        }
+    }
+    Ok(out)
+}
+
+/// The money of the settlements from before the single tax in the payments and refunds, from the
+/// records of `fop.tax_transition`.
+fn money_of_other_taxes(sources: &[Source]) -> Result<AgentPayments> {
+    let mut sums: BTreeMap<Payment, Amount> = BTreeMap::new();
+    for source in sources {
+        let Source::Manual(m) = source else {
+            continue;
+        };
+        if m.source != super::tax_transition::CALC {
+            continue;
+        }
+        let r = IncomeSrcRecord::from_reg_row(&m.row)?;
+        if let (IncomeKind::OtherTaxes, Some(buyer)) = (r.kind, r.counterparty) {
+            let payment = Payment {
+                document: m.recorder_id,
+                buyer,
+            };
+            *sums.entry(payment).or_insert(Amount::ZERO) += r.amount;
+        }
+    }
+    let mut out = AgentPayments::default();
+    for (payment, amount) in sums {
+        out.insert(payment, not_income(amount));
+    }
+    Ok(out)
+}
+
+/// The income book of an organization while it is recalculated, source by source.
+struct Book {
+    org: Id,
+    kind: OrgKind,
+    timeline: Timeline,
+    state: YearState,
+    /// The income of the year of `state` before the start of accounting, until it is counted in it.
+    before_start: Amount,
+    /// The last day on which the limit does not know the income before the start
+    /// ([`OPENING_INCOME`]).
+    former_limit: Option<Date>,
+    rates: BTreeMap<i32, YearRates>,
+    /// The income limit of a year and a group (proportional in 2023, пп. 9-1.4.3).
+    limits: BTreeMap<(i32, u8), Option<Amount>>,
+    /// The tax codes of budget payments, read once.
+    taxes: HashMap<Id, String>,
+    paid_taxes: PaidTaxes,
+    /// The last day through which every paid tax but the own ones is an expense ([`TAX_PAYMENTS`]).
+    former_taxes: Option<Date>,
+    /// The last day whose expenses are booked for a legal entity too ([`ENTREPRENEUR_EXPENSES`]).
+    former_expenses: Option<Date>,
+    /// The last day of the former rule of the payments to suppliers.
+    former_payments: Option<Date>,
+    lots: Lots,
+    /// The money of committents in the payments not booked yet.
+    agent: AgentPayments,
+    /// The money of a legal entity in them that is not income of the single tax: of the settlements
+    /// from before the transition to it.
+    earlier: AgentPayments,
+}
+
+/// How the payer is taxed on the date of a source.
+struct Terms {
+    date: Date,
+    status: FopStatus,
+    /// The month of service (п. 25 підрозд. 10 розд. XX ПКУ).
+    mobilized: bool,
+    /// The day is taxed by the general system.
+    general: bool,
+    rules: SplitRules,
+    /// The VAT of a payment to a supplier is no part of the expense.
+    expense_without_vat: bool,
+}
+
+impl Terms {
+    /// The rules for an income that breaks the terms of the single tax (`violation`): ФОП — 15 %
+    /// (п. 293.4 ПКУ); юрособа — подвійна ставка (п. 293.5). The income of the months of service is
+    /// not charged at all.
+    fn rules_for(&self, violation: bool) -> SplitRules {
+        // The general system of the month of the registration has no terms to break.
+        let registration = self.general && self.status.is_single();
+        if violation && !self.mobilized && !registration {
+            SplitRules {
+                class: self.rules.class.excess_for(self.rules.legal),
+                ..self.rules
+            }
+        } else {
+            self.rules
+        }
+    }
+
+    /// пп. 2 п. 293.4 ПКУ: 15 % ФОП 1–2 груп — і за вид діяльності, не зазначений у реєстрі
+    /// платників ЄП; 3 групі — її ставка; п. 293.5 (юрособа) незареєстрованого виду діяльності не
+    /// називає, тож юрособі він окремої ставки не дає.
+    fn unregistered(&self, kved: Option<Ref<Kved>>) -> bool {
+        !self.rules.legal && self.status.outside_register_at_15(kved)
+    }
+
+    /// The VAT of the payer within a sum (п. 292.1 ПКУ: a VAT payer keeps the income without VAT).
+    fn vat(&self, vat: Amount) -> Amount {
+        if self.status.vat_payer {
+            vat
+        } else {
+            Amount::ZERO
+        }
+    }
+}
+
+impl Book {
+    fn open(ctx: &ReadCtx<'_>, org: Id, timeline: Timeline, from: Moment) -> Result<Self> {
+        let state = state_before(ctx, &org, from)?;
+        Ok(Book {
+            org,
+            kind: crate::model::status::org_kind(ctx, &org)?,
+            timeline,
+            before_start: opening::income_of_year(ctx, &org, Year::of(from.date))?,
+            state,
+            former_limit: module_sdk_ledger::rule_start::fixed_through(ctx, &org, &OPENING_INCOME)?,
+            rates: BTreeMap::new(),
+            limits: BTreeMap::new(),
+            taxes: HashMap::new(),
+            paid_taxes: PaidTaxes::default(),
+            former_taxes: module_sdk_ledger::rule_start::fixed_through(ctx, &org, &TAX_PAYMENTS)?,
+            former_expenses: module_sdk_ledger::rule_start::fixed_through(
+                ctx,
+                &org,
+                &ENTREPRENEUR_EXPENSES,
+            )?,
+            former_payments: former_rule_through(ctx, &org)?,
+            lots: Lots::new(from),
+            agent: AgentPayments::default(),
+            earlier: AgentPayments::default(),
+        })
+    }
+
+    /// The rows of the book that the source gives; none on a date without a status.
+    fn rows_of(&mut self, ctx: &ReadCtx<'_>, source: &Source) -> Result<Vec<RegMovement>> {
+        let date = source.key().0.date;
+        if date.year() != self.state.year {
+            self.state = YearState {
+                year: date.year(),
+                ..Default::default()
+            };
+            self.before_start = opening::income_of_year(ctx, &self.org, Year::of(date))?;
+        }
+        if self.former_limit.is_none_or(|last| date > last) {
+            self.state.cum += std::mem::take(&mut self.before_start);
+        }
+        let Some(terms) = self.terms_on(ctx, date)? else {
+            return Ok(Vec::new());
+        };
+        match source {
+            Source::Cash(m) => self.money(ctx, m, &terms),
+            Source::Manual(m) => self.manual(ctx, m, &terms),
+        }
+    }
+
+    fn terms_on(&mut self, ctx: &ReadCtx<'_>, date: Date) -> Result<Option<Terms>> {
+        let Some(status) = self.timeline.on(date).map(OnDate::into_value).cloned() else {
+            return Ok(None);
+        };
+        // п. 25 підрозд. 10 розд. XX ПКУ: the income of the months of service is not charged
+        // (and not split at the limit for the 15 % either). It still counts toward the annual
+        // limit of п. 291.4, because the exemption is from charging and paying the tax, not
+        // from the status of a single tax payer (LAW; ДПС, ЗІР № 44389, вимагає 15 % із суми
+        // перевищення — про це кажуть повідомлення про перевищення, `queries::limit`).
+        let mobilized = status.mobilized_month(date);
+        let general = self.timeline.general_on(date);
+        let (class, limit) = if mobilized {
+            (RateClass::Mobilized, None)
+        } else if general {
+            (RateClass::General, None)
+        } else {
+            let limit = match status.group.filter(|_| status.is_single()) {
+                Some(group) => self.limit_of(ctx, group, date)?,
+                None => None,
+            };
+            (status.normal_class(), limit)
+        };
+        // п. 177.3 ПКУ: the expenses are without VAT only for one registered as a VAT payer. The
+        // former rule took it out of the expenses of the general system always.
+        let by_former_rule = self.former_payments.is_some_and(|last| date <= last);
+        let expense_without_vat = status.vat_payer || (by_former_rule && !status.is_single());
+        Ok(Some(Terms {
+            date,
+            status,
+            mobilized,
+            general,
+            expense_without_vat,
+            rules: SplitRules {
+                class,
+                limit,
+                legal: self.kind == OrgKind::Legal,
+            },
+        }))
+    }
+
+    /// The income limit of the group in the year of the date; in 2023, after the 2 % regime, it is
+    /// proportional (пп. 9-1.4.3 п. 9-1 підрозд. 8 розд. XX ПКУ).
+    fn limit_of(&mut self, ctx: &ReadCtx<'_>, group: Group, date: Date) -> Result<Option<Amount>> {
+        let key = (date.year(), group.number());
+        if let Some(limit) = self.limits.get(&key) {
+            return Ok(*limit);
+        }
+        let year = Year::of(date);
+        let rates = match self.rates.entry(date.year()) {
+            btree_map::Entry::Occupied(o) => o.into_mut(),
+            btree_map::Entry::Vacant(v) => v.insert(YearRates::load(ctx, year)?),
+        };
+        let limit = group_limit(ctx, &self.org, &self.timeline, rates, group, year)?;
+        self.limits.insert(key, limit);
+        Ok(limit)
+    }
+
+    /// A movement of money.
+    fn money(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        m: &StoredMovement,
+        terms: &Terms,
+    ) -> Result<Vec<RegMovement>> {
+        let f = fact(ctx, &mut self.taxes, m)?;
+        let class = class_of(ctx, &self.org, self.kind, &f)?;
+        let commission = self.withheld_commission(ctx, &f, &class, terms)?;
+        let mut rows = self.classified(ctx, m, terms, f, class)?;
+        rows.extend(commission);
+        if !self.books_expenses(terms.date) {
+            rows.retain(|row| row.register != EXPENSE);
+        }
+        Ok(rows)
+    }
+
+    /// Whether the expenses paid on the date are booked: for an entrepreneur always.
+    fn books_expenses(&self, date: Date) -> bool {
+        self.kind != OrgKind::Legal || self.former_expenses.is_some_and(|last| date <= last)
+    }
+
+    /// The commission an acquirer or another intermediary kept of a sale it credits: the sale is in
+    /// the income whole, so the commission is an expense on the date of the crediting (пп. 177.4.4
+    /// ПКУ). Through the last day of the former rule it was none.
+    fn withheld_commission(
+        &self,
+        ctx: &ReadCtx<'_>,
+        credited: &CashFact,
+        class: &Class,
+        terms: &Terms,
+    ) -> Result<Option<RegMovement>> {
+        let of_sale =
+            matches!(class, Class::Income(_)) || credited.nature == MoneyNature::AcquirerCredit;
+        if !of_sale || !credited.withheld.is_positive() {
+            return Ok(None);
+        }
+        let former = former_rule_through(ctx, &self.org)?;
+        if former.is_some_and(|last| terms.date <= last) {
+            return Ok(None);
+        }
+
+        let commission = CashFact {
+            amount: credited.withheld,
+            vat: Amount::ZERO,
+            ..credited.clone()
+        };
+        Ok(Some(paid_expense(&commission, ExpenseKind::Fees, terms)))
+    }
+
+    /// The rows of a movement of money of the class `class`.
+    fn classified(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        m: &StoredMovement,
+        terms: &Terms,
+        f: CashFact,
+        class: Class,
+    ) -> Result<Vec<RegMovement>> {
+        // The VAT the money contains by its document.
+        let vat = terms.vat(f.vat.min_of(f.amount));
+        let (net, vat) = match (&class, f.counterparty) {
+            (Class::Income(_) | Class::Refund, Some(buyer))
+                if terms.status.commission_income(self.kind) =>
+            {
+                let others = self.agent.take(f.recorder, buyer, f.amount);
+                let (net, vat) = own_part(ctx, terms, (f.amount, vat), others)?;
+                if others.amount.is_positive() && net.is_zero() {
+                    // All of it is the money of a committent that pays the fee apart.
+                    return Ok(Vec::new());
+                }
+                (net, vat)
+            }
+            // What the accountant decided on the payment stands.
+            (Class::Income(_) | Class::Refund, Some(buyer))
+                if self.kind == OrgKind::Legal && !decided_by_hand(ctx, &f.recorder)? =>
+            {
+                let earlier = self.earlier.take(f.recorder, buyer, f.amount);
+                if earlier.amount.is_positive() && earlier.amount == f.amount {
+                    return Ok(Vec::new());
+                }
+                own_part(ctx, terms, (f.amount, vat), earlier)?
+            }
+            _ => (f.amount - vat, vat),
+        };
+        match class {
+            Class::Income(kind) => {
+                let violation = kind == IncomeKind::Violation || terms.unregistered(f.kved);
+                let flow = Flow {
+                    kind,
+                    refund: false,
+                    net,
+                    vat,
+                    counterparty: f.counterparty,
+                    // A receipt without an activity is counted under the main activity of the
+                    // status on its date, not of the status at the end of the declaration period.
+                    kved: f.kved.or(terms.status.main_kved()),
+                };
+                self.income(
+                    ctx,
+                    (f.recorder, terms.date),
+                    terms.rules_for(violation),
+                    flow,
+                )
+            }
+            Class::Refund => {
+                let flow = Flow {
+                    kind: IncomeKind::Refund,
+                    refund: true,
+                    net,
+                    vat,
+                    counterparty: f.counterparty,
+                    kved: None,
+                };
+                let taken = self.take_receipts(ctx, &flow)?;
+                Ok(self.refund(terms.date, terms.rules, taken, flow))
+            }
+            Class::Passive => Ok(vec![movement(
+                &IncomePart {
+                    kind: IncomeKind::Passive,
+                    class: None,
+                    sign: 1,
+                    amount: f.amount,
+                    gross: f.amount,
+                    vat: Amount::ZERO,
+                    counterparty: f.counterparty,
+                    kved: None,
+                },
+                None,
+            )]),
+            Class::Expense(ExpenseKind::Goods)
+                if terms.general
+                    && self.kind != OrgKind::Legal
+                    && super::supplier_expense::books_payment(ctx, &self.org, m)? =>
+            {
+                Ok(Vec::new())
+            }
+            Class::Expense(ExpenseKind::Taxes)
+                if self.kind != OrgKind::Legal
+                    && self.former_taxes.is_none_or(|last| terms.date > last) =>
+            {
+                let expense = self.expense_tax(ctx, f, terms.general)?;
+                Ok(expense
+                    .iter()
+                    .map(|f| paid_expense(f, ExpenseKind::Taxes, terms))
+                    .collect())
+            }
+            // Money the budget gave back is less of the expense only for the taxes that were one.
+            Class::ExpenseBack(ExpenseKind::Taxes, _) => {
+                if self.kind == OrgKind::Legal
+                    || self.former_taxes.is_some_and(|last| terms.date <= last)
+                {
+                    return Ok(Vec::new());
+                }
+                let expense = self.expense_tax(ctx, f, terms.general)?;
+                Ok(expense.iter().map(tax_back).collect())
+            }
+            Class::Expense(kind) => Ok(vec![paid_expense(&f, kind, terms)]),
+            Class::ExpenseBack(kind, _) => self.expense_back(ctx, m, kind, &f, terms),
+            // An unclassified receipt is no income until the accountant decides (the closing step
+            // `fop.income_check` does not pass it).
+            Class::NotIncome(_) | Class::Ignore | Class::NeedsDecision => Ok(Vec::new()),
+        }
+    }
+
+    /// Money of an expense given back: the expense is less by it on its date. The money back under a
+    /// contract of an entrepreneur on the general system is matched with what was paid for
+    /// (`fop.supplier_expense`). Through the last day of the former rule it reduced nothing.
+    fn expense_back(
+        &self,
+        ctx: &ReadCtx<'_>,
+        m: &StoredMovement,
+        kind: ExpenseKind,
+        back: &CashFact,
+        terms: &Terms,
+    ) -> Result<Vec<RegMovement>> {
+        let supplier_deal = terms.general
+            && self.kind != OrgKind::Legal
+            && kind == ExpenseKind::Goods
+            && !deals_of(ctx, &m.recorder_id)?.is_empty();
+        let former = former_rule_through(ctx, &self.org)?;
+        if supplier_deal || former.is_some_and(|last| m.moment.date <= last) {
+            return Ok(Vec::new());
+        }
+        let vat = expense_vat(back, kind, terms);
+        Ok(vec![
+            ExpenseRecord {
+                kind,
+                counterparty: back.counterparty,
+                employee: back.employee,
+                tax: None,
+                amount: vat - back.amount,
+                gross: -back.amount,
+                vat: -vat,
+                asset: None,
+            }
+            .receipt(),
+        ])
+    }
+
+    /// The payment of a tax, or its return, that the expenses of an entrepreneur hold: on the general
+    /// system but for the exceptions of пп. 177.4.3 ПКУ; on the single tax all but ПДВ, which is in
+    /// neither part of the book (наказ Мінфіну № 405, розд. I п. 10).
+    fn expense_tax(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        paid: CashFact,
+        general: bool,
+    ) -> Result<Option<CashFact>> {
+        let tax = self.paid_taxes.of(ctx, &paid)?;
+        if !general {
+            let vat = match tax {
+                Some(tax) => self.paid_taxes.standing(ctx, tax)? == Standing::Vat,
+                None => false,
+            };
+            return Ok((!vat).then_some(paid));
+        }
+        if let Some(tax) = tax
+            && self.paid_taxes.verdict(ctx, &self.timeline, &paid, tax)? != Verdict::Expense
+        {
+            return Ok(None);
+        }
+        Ok(Some(CashFact { tax, ..paid }))
+    }
+
+    /// A manual record, and the withheld fee and the offset of a commission agent.
+    fn manual(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        m: &StoredMovement,
+        terms: &Terms,
+    ) -> Result<Vec<RegMovement>> {
+        let src = IncomeSrcRecord::from_reg_row(&m.row)?;
+        if m.source == agent_money::CALC {
+            // The money of committents is taken out of the payment itself (`classified`).
+            return match (m.attr::<CorrectedPayment>()?, src.counterparty) {
+                (Some(of), Some(buyer)) => self.correction(ctx, terms.date, &of, buyer),
+                _ => Ok(Vec::new()),
+            };
+        }
+        if m.source == super::tax_transition::CALC {
+            return self.earlier_advance(ctx, m, terms, &src);
+        }
+        let by_agent = m.source == super::commission_income::CALC;
+        // The withheld fee and the offset of a commission agent: the answer is about an
+        // entrepreneur on the single tax.
+        if by_agent && !terms.status.commission_income(self.kind) {
+            return Ok(Vec::new());
+        }
+
+        let kved = src.kved.or(terms.status.main_kved());
+        let violation = src.violation.is_some() || terms.unregistered(kved);
+        let rules = terms.rules_for(violation);
+        let vat = terms.vat(src.vat);
+        // The report was made by a VAT payer, the income falls on a date when it is one no more:
+        // the whole sum, like the money of the same sale on that date (unverified: пп. 1 п. 292.11
+        // ПКУ names no such change of the status).
+        let net = if by_agent {
+            src.amount + src.vat - vat
+        } else {
+            src.amount
+        };
+        let refund = m.sign < 0;
+        // юрособа: порушення умов, крім негрошової форми (ряд. 03 J0103509), — дохід від видів
+        // діяльності, що не дають права на спрощену систему (ряд. 04, п. 293.5 ПКУ)
+        let kind = if refund {
+            IncomeKind::Refund
+        } else if terms.rules.legal && violation && manual_kind(src.kind) != IncomeKind::NonMonetary
+        {
+            IncomeKind::Violation
+        } else {
+            manual_kind(src.kind)
+        };
+        let flow = Flow {
+            kind,
+            refund,
+            net,
+            vat,
+            counterparty: src.counterparty,
+            kved,
+        };
+
+        if !refund || src.counterparty.is_none() {
+            return self.income(ctx, (m.recorder_id, terms.date), rules, flow);
+        }
+        let taken = self.take_receipts(ctx, &flow)?;
+        // A refund entered by hand takes receipts like a bank refund does; a negative correction
+        // fixes a book error in its own period.
+        let taken = if src.kind == IncomeKind::Refund {
+            taken
+        } else {
+            Taken::nothing(net)
+        };
+        Ok(self.refund(terms.date, rules, taken, flow))
+    }
+
+    /// The income of a sale for an advance received before the single tax (абз. 4 п. 292.3 ПКУ):
+    /// without the VAT of the advance, whoever pays it on the day of the sale (пп. 1 п. 292.11).
+    /// The money that is no income is taken out of the payment itself (`classified`).
+    fn earlier_advance(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        m: &StoredMovement,
+        terms: &Terms,
+        src: &IncomeSrcRecord,
+    ) -> Result<Vec<RegMovement>> {
+        if m.attr::<EarlierAdvance>()?.is_none() || !terms.status.is_single() {
+            return Ok(Vec::new());
+        }
+        let flow = Flow {
+            kind: IncomeKind::EarlierAdvance,
+            refund: false,
+            net: src.amount,
+            vat: terms.vat(src.vat),
+            counterparty: src.counterparty,
+            kved: terms.status.main_kved(),
+        };
+        self.income(ctx, (m.recorder_id, terms.date), terms.rules, flow)
+    }
+
+    /// The correction of the income of an earlier payment: a row of the day of the document that
+    /// showed whose the money was, with the class of the income of the payment. A payment that the
+    /// accountant took out of the income, or that was before the single tax, has nothing to correct.
+    fn correction(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        date: Date,
+        of: &CorrectedPayment,
+        buyer: Ref<Counterparty>,
+    ) -> Result<Vec<RegMovement>> {
+        let Some(terms) = self.terms_on(ctx, of.paid)? else {
+            return Ok(Vec::new());
+        };
+        let money = money_of(ctx, &self.org, self.kind, AnyDocRef(of.payment))?;
+        let paid = money
+            .into_iter()
+            .find(|(f, class)| matches!(class, Class::Income(_)) && f.counterparty == Some(buyer));
+        let Some((paid, _)) = paid.filter(|_| terms.status.commission_income(self.kind)) else {
+            return Ok(Vec::new());
+        };
+
+        let goods_vat = vat_part(
+            terms.vat(paid.vat.min_of(paid.amount)),
+            of.goods,
+            paid.amount,
+        );
+        let vat = goods_vat + fee_vat(ctx, &terms, of.fee)?;
+        let net = of.goods + of.fee - vat;
+        if net.is_zero() {
+            return Ok(Vec::new());
+        }
+        let income_date = earlier_period(&self.timeline, of.paid, date).then_some(of.paid);
+        let this_year = of.paid.year() == self.state.year;
+        let flow = Flow {
+            kind: IncomeKind::Correction,
+            refund: false,
+            net,
+            vat,
+            counterparty: Some(buyer),
+            kved: paid.kved.or(terms.status.main_kved()),
+        };
+
+        let parts = if net.is_negative() {
+            let lots = self.lots.of(ctx, &self.org, buyer)?;
+            let taken = take_corrected(lots, (of.payment, of.paid), -net);
+            reduced(taken, &flow)
+        } else if this_year {
+            let rules = terms.rules_for(terms.unregistered(flow.kved));
+            income_parts(&mut self.state, rules, flow)
+        } else {
+            // The limit of a past year is not split again.
+            vec![signed_part(&flow, Some(terms.rules.class), net, vat)]
+        };
+        for part in &parts {
+            if part.amount.is_negative() {
+                if this_year {
+                    self.state.cum += part.amount;
+                }
+                continue;
+            }
+            let lots = self.lots.of(ctx, &self.org, buyer)?;
+            put(
+                lots,
+                Lot {
+                    document: of.payment,
+                    date: of.paid,
+                    amount: part.amount,
+                    class: part.class,
+                },
+            );
+        }
+        Ok(parts
+            .iter()
+            .map(|part| movement(part, income_date).with(of))
+            .collect())
+    }
+
+    /// The parts of the income within and over the limit; a later refund can take the receipts of
+    /// a buyer.
+    fn income(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        (document, date): (Id, Date),
+        rules: SplitRules,
+        flow: Flow,
+    ) -> Result<Vec<RegMovement>> {
+        let mut rows = Vec::new();
+        for part in income_parts(&mut self.state, rules, flow) {
+            rows.push(movement(&part, None));
+            if part.sign > 0
+                && part.kind.is_income()
+                && let Some(buyer) = part.counterparty
+            {
+                self.lots.of(ctx, &self.org, buyer)?.push(Lot {
+                    document,
+                    date,
+                    amount: part.amount,
+                    class: part.class,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The receipts of the buyer that a refund takes; without a buyer it takes none.
+    fn take_receipts(&mut self, ctx: &ReadCtx<'_>, refund: &Flow) -> Result<Taken> {
+        Ok(match refund.counterparty {
+            Some(buyer) => take(self.lots.of(ctx, &self.org, buyer)?, refund.net),
+            None => Taken::nothing(refund.net),
+        })
+    }
+
+    /// The rows of a refund: the part that falls on receipts of an earlier tax period reduces the
+    /// income of that period.
+    fn refund(
+        &mut self,
+        date: Date,
+        rules: SplitRules,
+        taken: Taken,
+        flow: Flow,
+    ) -> Vec<RegMovement> {
+        refund_parts(&mut self.state, taken, &self.timeline, date, rules, flow)
+            .iter()
+            .map(|(part, income_date)| movement(part, *income_date))
+            .collect()
+    }
+}
+
+/// The income in the money of a buyer of a commission agent, without VAT, and its VAT: the goods of
+/// our own and the fee in the money of committents (п. 292.4 ПКУ).
+fn own_part(
+    ctx: &ReadCtx<'_>,
+    terms: &Terms,
+    (amount, vat): (Amount, Amount),
+    others: Committents,
+) -> Result<(Amount, Amount)> {
+    if others.amount.is_zero() {
+        return Ok((amount - vat, vat));
+    }
+    let own = amount - others.amount;
+    let own_vat = vat_part(vat, own, amount) + fee_vat(ctx, terms, others.fee)?;
+    Ok((own + others.fee - own_vat, own_vat))
+}
+
+/// The VAT of the fee of a commission agent that pays VAT: the services of the agent at the basic
+/// rate (п. 189.4, пп. «а» п. 193.1 ПКУ).
+fn fee_vat(ctx: &ReadCtx<'_>, terms: &Terms, fee: Amount) -> Result<Amount> {
+    if !terms.status.vat_payer || fee.is_zero() {
+        return Ok(Amount::ZERO);
+    }
+    let rates = VatRates::on(ctx, terms.date)?;
+    vat_in_gross(&rates, fee, rates.standard()?)
+}
+
+/// The parts of a reduction by the receipts it takes, the latest first, with their share of the VAT.
+/// The last part of a reduction that the receipts cover takes the rest of the VAT.
+fn reduced(taken: Taken, flow: &Flow) -> Vec<IncomePart> {
+    let covered = taken.uncovered.is_zero();
+    let count = taken.parts.len();
+    let mut vat_left = flow.vat;
+    let mut out = Vec::new();
+    for (i, lot) in taken.parts.into_iter().enumerate() {
+        let vat = if covered && i + 1 == count {
+            vat_left
+        } else {
+            vat_part(flow.vat, -lot.amount, flow.net)
+        };
+        vat_left -= vat;
+        out.push(signed_part(flow, lot.class, -lot.amount, vat));
+    }
+    out
+}
+
+/// A part of a correction; a reduction is negative.
+fn signed_part(flow: &Flow, class: Option<RateClass>, amount: Amount, vat: Amount) -> IncomePart {
+    IncomePart {
+        kind: flow.kind,
+        class,
+        sign: 1,
+        amount,
+        gross: amount + vat,
+        vat,
+        counterparty: flow.counterparty,
+        kved: flow.kved,
+    }
+}
+
+/// The row of a paid expense. ПДВ є лише в оплаті постачальнику (операція з контрагентом, де
+/// документ показує ставку); у зарплаті, податках, комісії банку й інших видатках ставки ПДВ
+/// документ не має — типове «20 %» прихованого поля не означає ПДВ (наказ № 405, розд. I п. 10:
+/// витрати без ПДВ — лише там, де ПДВ є).
+fn paid_expense(f: &CashFact, kind: ExpenseKind, terms: &Terms) -> RegMovement {
+    let vat = expense_vat(f, kind, terms);
+    ExpenseRecord {
+        kind,
+        counterparty: f.counterparty,
+        // The employee paid wages (the payee that is no counterparty).
+        employee: f.employee,
+        // The tax of a budget payment determines its column in the form of наказ Мінфіну № 405.
+        tax: f.tax.filter(|_| kind == ExpenseKind::Taxes),
+        amount: f.amount - vat,
+        gross: f.amount,
+        vat,
+        asset: None,
+    }
+    .receipt()
+}
+
+/// The row of a tax the budget gave back.
+fn tax_back(f: &CashFact) -> RegMovement {
+    ExpenseRecord {
+        kind: ExpenseKind::Taxes,
+        counterparty: f.counterparty,
+        employee: None,
+        tax: f.tax,
+        amount: -f.amount,
+        gross: -f.amount,
+        vat: Amount::ZERO,
+        asset: None,
+    }
+    .receipt()
+}
+
+/// The VAT within an expense, paid or given back.
+fn expense_vat(f: &CashFact, kind: ExpenseKind, terms: &Terms) -> Amount {
+    if terms.expense_without_vat && kind == ExpenseKind::Goods {
+        f.vat.min_of(f.amount)
+    } else {
+        Amount::ZERO
     }
 }
 
@@ -684,19 +1226,16 @@ fn manual_kind(k: IncomeKind) -> IncomeKind {
         | IncomeKind::Manual
         | IncomeKind::Violation
         | IncomeKind::Refund
-        | IncomeKind::Passive => IncomeKind::Manual,
+        | IncomeKind::Passive
+        | IncomeKind::Correction
+        | IncomeKind::Committent
+        | IncomeKind::EarlierAdvance
+        | IncomeKind::OtherTaxes => IncomeKind::Manual,
     }
 }
 
-/// A refund record; `income_date` is the receipt of an earlier tax period whose income it reduces.
-fn refund_movement(p: &IncomePart, income_date: Option<Date>) -> RegMovement {
-    movement(p, income_date)
-}
-
-fn income_movement(p: &IncomePart) -> RegMovement {
-    movement(p, None)
-}
-
+/// The row of a part; `income_date` is the receipt of an earlier tax period whose income a refund or
+/// a correction changes.
 fn movement(p: &IncomePart, income_date: Option<Date>) -> RegMovement {
     let record = IncomeRecord {
         kind: p.kind,

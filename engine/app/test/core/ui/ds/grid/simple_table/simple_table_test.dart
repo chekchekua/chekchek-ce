@@ -132,6 +132,50 @@ void main() {
     expect(table.columnWidth('Рядок'), lessThan(100));
   });
 
+  // The annex 5 of the excise return at 1920×1080: three graphs with long names
+  // took the whole width, and «Показник» was one letter a line.
+  testWidgets('graphs with long names are as wide as their values, the names '
+      'wrap; the names of the lines keep their width', (tester) async {
+    const name = 'гр. 3 Вартість з податком на додану вартість без акцизу';
+    Future<SimpleTableHarness> show(double width, int graphs) async {
+      final screen = await pumpComponent(
+        tester,
+        SizedBox(
+          width: width,
+          child: SimpleTable(
+            selectable: true,
+            columns: [
+              const SimpleColumn('Рядок', width: IntrinsicColumnWidth()),
+              const SimpleColumn('Показник', width: RestColumnWidth(200)),
+              for (var g = 0; g < graphs; g++)
+                SimpleColumn(
+                  '$name $g',
+                  width: const ValuesColumnWidth(),
+                  numeric: true,
+                ),
+            ],
+            rows: [
+              [
+                const SimpleCell('1.1'),
+                const SimpleCell('Лікеро-горілчана продукція'),
+                for (var g = 0; g < graphs; g++) const SimpleCell('4 686,67'),
+              ],
+            ],
+          ),
+        ),
+      );
+      return screen.first(SimpleTableHarness.kind);
+    }
+
+    final wide = await show(900, 3);
+    expect(wide.width, 900);
+    expect(wide.columnWidth('Показник'), greaterThan(400));
+    expect(wide.columnWidth('$name 0'), lessThan(150));
+
+    final narrow = await show(640, 5);
+    expect(narrow.columnWidth('Показник'), greaterThanOrEqualTo(200));
+  });
+
   testWidgets('without a flexible column the content decides alone', (
     tester,
   ) async {

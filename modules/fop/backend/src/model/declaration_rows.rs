@@ -3,7 +3,7 @@
 //! наказу від 31.01.2025 № 57). The document, the preview report, the print form and the
 //! computed declaration list the rows in this order.
 
-use kernel::{Form, FormLine};
+use module_sdk_ledger::kernel::{Form, FormLine};
 
 /// What the module's code needs from a declaration form: its lines with their content, and the
 /// lines with a meaning of their own, which have different numbers on the two forms (F0103309 /
@@ -226,8 +226,8 @@ pub const ROWS: &[(FormLine<FopDeclarationForm>, &str)] = &[
 /// підрозд. 10 розд. XX ПКУ from 01.01.2025). Rows 13–18 and 22–25 are filled only in a clarifying
 /// declaration. The form has two columns (графа 3 for 3 %, графа 4 for 5 %; розд. IV has one), and
 /// a row here is the sum of both. The form numbers the rows «1»…«25», and the accountant sees them
-/// that way ([`kernel::FormLine::printed`]); the codes «01»…«25» remain the declaration's keys in
-/// the API and in the XSD tags.
+/// that way ([`module_sdk_ledger::kernel::FormLine::printed`]); the codes «01»…«25» remain the
+/// declaration's keys in the API and in the XSD tags.
 pub const LEGAL_ROWS: &[(FormLine<LegalDeclarationForm>, &str)] = &[
     (
         FormLine::of("01"),
@@ -396,7 +396,7 @@ impl DeclarationBlank for LegalDeclarationForm {
 /// The lines of F0103309 / F0103407 that the code of the module computes by number.
 pub mod fop {
     use super::FopDeclarationForm as F;
-    use kernel::FormLine;
+    use module_sdk_ledger::kernel::FormLine;
 
     pub const R01: FormLine<F> = FormLine::of("01");
     pub const R02: FormLine<F> = FormLine::of("02");
@@ -424,7 +424,7 @@ pub mod fop {
 /// The lines of J0103509 that the module's code computes by number.
 pub mod legal {
     use super::LegalDeclarationForm as F;
-    use kernel::FormLine;
+    use module_sdk_ledger::kernel::FormLine;
 
     pub const R01: FormLine<F> = FormLine::of("01");
     pub const R02: FormLine<F> = FormLine::of("02");

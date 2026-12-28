@@ -16,13 +16,17 @@
 //! accounting department (п. 3.4: the first copy goes to the accounting department). The card does
 //! not store columns 3–5, so they are blanks to fill in by hand.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Align, Col, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
-use super::oz3::{rows, written_off};
+use super::oz3::{WrittenOff, rows, written_off};
 use crate::documents::asset_commissioning::print::na1::is_intangible;
 use crate::documents::asset_disposal::{DisposalHeader, DisposalOpKind};
 use crate::documents::{DISPOSAL, residual_account_of};
@@ -44,7 +48,7 @@ const LABEL: &str = "Акт вибуття (ліквідації) об'єкта 
 struct Na3Data {
     frame: Value,
     form_ref: Value,
-    org: engine::Party,
+    org: module_sdk_ledger::Party,
     approve: Approve,
     date: String,
     what: &'static str,
@@ -71,6 +75,59 @@ struct Na3Act {
 /// «Акт вибуття (ліквідації) об'єкта права інтелектуальної власності у складі нематеріальних
 /// активів» (НА-3).
 pub struct Na3;
+
+/// The table of the act of one object, written off to the account `written_to` on `date`.
+fn object_table(index: usize, obj: &Obj, w: &WrittenOff, written_to: &str, date: &str) -> Table {
+    let (life, liquidation) = match &obj.card {
+        Some(c) => (format!("{} міс.", c.life), format::amount(c.residual)),
+        // A card that fails validation (a draft may refer to one) gives blanks.
+        None => (String::new(), String::new()),
+    };
+    let mut t = Table::new(vec![
+        Col::fixed("1. № з/п", 9, Align::Center),
+        Col::text("2. Назва об'єкта права інтелектуальної власності", 1),
+        Col::fixed("3. Документ, що підтверджує майнові права", 28, Align::Left),
+        Col::fixed("6. Строк корисного використання", 18, Align::Center),
+        Col::fixed("7–8. Дебет: рахунок, субрахунок", 18, Align::Center),
+        Col::fixed("9–10. Кредит: рахунок, субрахунок", 18, Align::Center),
+        Col::fixed("11. Дата вибуття (ліквідації)", 20, Align::Center),
+        Col::fixed("12. Первісна (переоцінена) вартість, грн", 22, Align::Right),
+        Col::fixed("13. Залишкова вартість, грн", 22, Align::Right),
+        Col::fixed("14. Ліквідаційна вартість, грн", 20, Align::Right),
+    ])
+    .size(70)
+    .numbers();
+    t.row(vec![
+        (index + 1).to_string(),
+        obj.name.clone(),
+        String::new(),
+        life,
+        written_to.to_string(),
+        obj.account.clone(),
+        date.to_string(),
+        format::amount(w.cost),
+        format::amount(w.residual),
+        liquidation,
+    ]);
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    t
+}
+
+/// The lines under the table: what the program knows, the rest is left blank to fill in.
+fn details_of(obj: &Obj, reason: &str) -> Vec<[String; 2]> {
+    vec![
+        ["Інвентарний номер".to_string(), obj.inventory.clone()],
+        ["4. Дата виникнення права".to_string(), String::new()],
+        ["5. Власник об'єкта права".to_string(), String::new()],
+        [
+            "Правові умови вибуття (ліквідації) об'єкта права інтелектуальної власності"
+                .to_string(),
+            reason.to_string(),
+        ],
+        ["Місце вибуття (ліквідації)".to_string(), String::new()],
+        ["15. Примітки".to_string(), String::new()],
+    ]
+}
 
 impl PrintForm for Na3 {
     fn meta(&self) -> PrintFormMeta {
@@ -121,58 +178,16 @@ impl PrintForm for Na3 {
         for (n, (index, id, obj)) in objects.into_iter().enumerate() {
             // saturate: an object the document does not write off yet (a draft) prints zeros
             let w = values.get(&id).copied().unwrap_or_default();
-            let (life, liquidation) = match &obj.card {
-                Some(c) => (format!("{} міс.", c.life), format::amount(c.residual)),
-                // A card that fails validation (a draft may refer to one) gives blanks.
-                None => (String::new(), String::new()),
+            let act_number = if several && !number.is_empty() {
+                format!("{number}/{}", n + 1)
+            } else {
+                number.clone()
             };
-            let mut t = Table::new(vec![
-                Col::fixed("1. № з/п", 9, Align::Center),
-                Col::text("2. Назва об'єкта права інтелектуальної власності", 1),
-                Col::fixed("3. Документ, що підтверджує майнові права", 28, Align::Left),
-                Col::fixed("6. Строк корисного використання", 18, Align::Center),
-                Col::fixed("7–8. Дебет: рахунок, субрахунок", 18, Align::Center),
-                Col::fixed("9–10. Кредит: рахунок, субрахунок", 18, Align::Center),
-                Col::fixed("11. Дата вибуття (ліквідації)", 20, Align::Center),
-                Col::fixed("12. Первісна (переоцінена) вартість, грн", 22, Align::Right),
-                Col::fixed("13. Залишкова вартість, грн", 22, Align::Right),
-                Col::fixed("14. Ліквідаційна вартість, грн", 20, Align::Right),
-            ])
-            .size(70)
-            .numbers();
-            t.row(vec![
-                (index + 1).to_string(),
-                obj.name.clone(),
-                String::new(),
-                life,
-                residual_account.clone(),
-                obj.account.clone(),
-                date.clone(),
-                format::amount(w.cost),
-                format::amount(w.residual),
-                liquidation,
-            ]);
-            t.fit_width(data::PORTRAIT_WIDTH_MM);
-            let details = vec![
-                ["Інвентарний номер".to_string(), obj.inventory.clone()],
-                ["4. Дата виникнення права".to_string(), String::new()],
-                ["5. Власник об'єкта права".to_string(), String::new()],
-                [
-                    "Правові умови вибуття (ліквідації) об'єкта права інтелектуальної власності"
-                        .to_string(),
-                    reason.clone(),
-                ],
-                ["Місце вибуття (ліквідації)".to_string(), String::new()],
-                ["15. Примітки".to_string(), String::new()],
-            ];
+            let table = object_table(index, &obj, &w, &residual_account, &date);
             acts.push(Na3Act {
-                number: if several && !number.is_empty() {
-                    format!("{number}/{}", n + 1)
-                } else {
-                    number.clone()
-                },
-                objects: t,
-                details,
+                number: act_number,
+                objects: table,
+                details: details_of(&obj, &reason),
                 words: words::words_uah(w.residual),
             });
         }
@@ -194,16 +209,11 @@ impl PrintForm for Na3 {
             responsible: [Signature::new(
                 "Особа, що була відповідальною за використання об'єкта права інтелектуальної власності",
                 "",
-                &engine::kernel::SignatoryName::BLANK,
+                &SignatoryName::BLANK,
             )
             .to_json()],
             accounting_note: "Відмітка бухгалтерії про запис про вибуття в інвентарній картці (форма № НА-2): «____» ______________ 20____ р., інвентарна картка № ________.",
-            chief_accountant: [Signature::new(
-                "Головний бухгалтер",
-                "Головний бухгалтер",
-                &org.accountant_name,
-            )
-            .to_json()],
+            chief_accountant: [data::accountant_signature("", &org)],
             comment: doc.comment.clone(),
             org,
         };

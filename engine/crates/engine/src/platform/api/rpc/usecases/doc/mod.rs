@@ -11,6 +11,8 @@ mod number_set;
 mod post;
 mod recalculate;
 mod repost;
+mod requisites_get;
+mod requisites_refresh;
 mod save;
 mod unpost;
 mod version_diff;
@@ -29,6 +31,8 @@ pub use number_set::{DocNumberSet, DocNumberSetInput};
 pub use post::DocPost;
 pub use recalculate::{DocRecalcInput, DocRecalculate};
 pub use repost::{DocRepost, DocRepostInput};
+pub use requisites_get::DocRequisitesGet;
+pub use requisites_refresh::DocRequisitesRefresh;
 pub use save::{DocSave, DocSaveInput};
 pub use unpost::DocUnpost;
 pub use version_diff::{DocDiffInput, DocVersionDiff};
@@ -59,6 +63,7 @@ pub(crate) const LABELS: &[(&str, &str)] = &[
     ("partyRole", "Роль сторони"),
     ("orderBy", "Сортування"),
     ("changed", "Змінені поля"),
+    ("workDate", "Робоча дата"),
     ("actions", "Команди рядків журналу"),
     ("sums", "Підсумки за видом, станом і валютою"),
 ];

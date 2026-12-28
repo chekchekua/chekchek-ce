@@ -8,13 +8,15 @@
 //! their contracts and amounts, the amount offset, the reference to ст. 601 ЦК); the amount in
 //! words; the position and name of the head of the organization with a place to sign.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data;
-use print::data::{Col, Frame, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::print::data::{Col, Frame, Table};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
+use super::offset_act::{act_currency, unit};
 use crate::documents::codes::DEBT_OFFSET;
 use crate::documents::debt_offset::DebtOffsetHeader;
 use crate::print::common::{contract_text, under_contract};
@@ -74,13 +76,17 @@ impl PrintForm for OffsetNotice {
         let Some(amount) = h.amount else {
             return Err(Error::field(f.amount.name(), "Вкажіть суму заліку"));
         };
+        // The amount of an offset is in the currency of its contracts, as in the act.
+        let currency = act_currency(ctx, h.customer_contract)?;
+        let unit = unit(&currency);
+        let in_currency = CurAmount::new(amount, currency);
         let customer_contract = contract_text(ctx, doc, f.customer_contract.name())?;
         let supplier_contract = contract_text(ctx, doc, f.supplier_contract.name())?;
         let mut table = Table::new(vec![
             Col::center("№"),
             Col::text("Вимога", 3),
             Col::text("Підстава (договір)", 2),
-            Col::number("Зараховується, грн"),
+            Col::number(&format!("Зараховується, {unit}")),
         ]);
         table.row(vec![
             "1".into(),
@@ -101,23 +107,23 @@ impl PrintForm for OffsetNotice {
         );
         let points = vec![
             format!(
-                "Вимога {} до {} {} — у сумі {} грн.",
+                "Вимога {} до {} {} — у сумі {} {unit}.",
                 org.name,
                 cp.name,
                 under_contract(&customer_contract),
                 format::amount(amount)
             ),
             format!(
-                "Вимога {} до {} {} — у сумі {} грн.",
+                "Вимога {} до {} {} — у сумі {} {unit}.",
                 cp.name,
                 org.name,
                 under_contract(&supplier_contract),
                 format::amount(amount)
             ),
             format!(
-                "Зустрічні вимоги вважаються припиненими зарахуванням на суму {} грн ({}) з дня отримання цієї заяви.",
+                "Зустрічні вимоги вважаються припиненими зарахуванням на суму {} {unit} ({}) з дня отримання цієї заяви.",
                 format::amount(amount),
-                words::words_uah_lower(amount)
+                words::words_lower(in_currency)
             ),
         ];
         let data = NoticeData {
@@ -131,13 +137,9 @@ impl PrintForm for OffsetNotice {
             lines: table,
             points,
             totals: vec![["Сума зарахування".to_string(), format::amount(amount)]],
-            words: words::words_uah(amount),
+            words: words::words(in_currency),
             sending: h.sending_method,
-            signatures: vec![data::signature(
-                "Керівник",
-                "",
-                &engine::kernel::SignatoryName::BLANK,
-            )],
+            signatures: vec![data::head_signature("Керівник", &org)],
             comment: &doc.comment,
         };
         data::source(TEMPLATE, &data, data::document_file_name(title, doc))

@@ -1,0 +1,7 @@
+# The zone `engine.platform` of the check `raw-id-tuples` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places raw-id-tuples <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists raw-id-tuples
+engine/crates/engine/src/platform/document/fill.rs 1
+engine/crates/engine/src/platform/document/party_pass.rs 1
+engine/crates/engine/src/platform/document/posting/json.rs 1
+engine/crates/engine/src/platform/integrity/templates/covers.rs 1

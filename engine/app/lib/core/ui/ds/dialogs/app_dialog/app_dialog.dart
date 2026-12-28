@@ -24,6 +24,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../../actions/app_commands.dart';
 import '../../../app_dialog/app_dialog.dart' show DialogHost, FillsWindow;
 import '../../../dialog_size.dart';
+import '../../../editor_pause.dart';
 import '../../buttons/busy_button/busy_button.dart';
 import '../../buttons/danger_button/danger_button.dart';
 import '../../buttons/toolbar_icon_button/toolbar_icon_button.dart';

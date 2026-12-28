@@ -8,14 +8,14 @@
 
 use crate::model::edition::LineFill;
 use chrono::Datelike;
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::model::edition;
 use crate::queries::store::{self, ManualLine};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetManualLineInput {
         org: ["required", "uuid"],
@@ -47,7 +47,8 @@ impl Command for ManualLineSet {
         ("reason", "Причина"),
     ];
     /// The journal group: a setting of the statements.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     type Input = SetManualLineInput;
     /// Writes a line value entered by hand.
     const EFFECT: WriteEffect = WriteEffect::Reporting;
@@ -56,7 +57,7 @@ impl Command for ManualLineSet {
     type Output = super::FormYear;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Vec<ManualLine>>()
+        module_sdk_ledger::usecase::result_schema_of::<Vec<ManualLine>>()
     }
 
     fn respond(&self, done: &super::FormYear, ctx: &dyn InteractiveReads) -> Result<Value> {

@@ -9,16 +9,17 @@
 //! `OverheadDistributor`, as for the step).
 
 use chrono::Months;
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::closing::sections::MONTH_PROCESSOR;
-use engine::norms::NormGroup;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use engine::settings::{Setting, SettingDef, about, bounds};
-use kernel::Months as MonthCount;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::closing::sections::MONTH_PROCESSOR;
+use module_sdk_ledger::kernel::Months as MonthCount;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::norms::NormGroup;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target;
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
+use module_sdk_ledger::settings::{Setting, SettingDef, about, bounds};
 
 use crate::closing::overhead_distributed_elsewhere;
 use crate::domain::format::money;
@@ -54,7 +55,7 @@ const SETTING_DEFS: &[SettingDef] = &[STALE_MONTHS.def()];
 /// «3 місяці», «5 місяців».
 pub fn month_words(months: u32) -> Result<String> {
     let n = usize::try_from(months).map_err(Error::internal)?;
-    Ok(kernel::words::counted(n, ["місяць", "місяці", "місяців"]))
+    Ok(words::counted(n, ["місяць", "місяці", "місяців"]))
 }
 
 /// Returns the first day of the earliest month in which a movement still keeps the work in progress
@@ -92,10 +93,7 @@ impl SignalSource for StaleServiceWip {
                 0,
                 String::new(),
                 Severity::Warning,
-                Target::Closing {
-                    period: Some(month.prev()),
-                    year: None,
-                },
+                target::closing(Some(month.prev())),
             )
         };
         if overhead_distributed_elsewhere(&read, &scope.org, scope.today)? {
@@ -129,7 +127,7 @@ impl SignalSource for StaleServiceWip {
             format!(
                 "Без руху понад {} — {}: {}…",
                 month_words(months)?,
-                kernel::words::counted(stale.len(), ["об'єкт", "об'єкти", "об'єктів"]),
+                words::counted(stale.len(), ["об'єкт", "об'єкти", "об'єктів"]),
                 shown.join(", ")
             )
         } else {
@@ -144,10 +142,7 @@ impl SignalSource for StaleServiceWip {
             count,
             text,
             Severity::Warning,
-            Target::Closing {
-                period: Some(month.prev()),
-                year: None,
-            },
+            target::closing(Some(month.prev())),
         );
         if let Some(last) = stale.first().and_then(|(_, _, l)| *l) {
             v = v.date(last);

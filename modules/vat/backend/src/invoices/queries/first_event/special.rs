@@ -1,9 +1,9 @@
 //! Events of the sales side that are not first events (п. 188.1, п. 198.5, ст. 199, п. 189.9 ПКУ).
 //! Each needs a tax invoice of its own; the generator reads them with [`load_special`].
 
-use engine::accounting::registers::vat_events::{VatDirection, VatEventKind};
-use engine::prelude::*;
-use engine::vat::VatRateHistory;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind};
+use module_sdk_ledger::vat::VatRateHistory;
 
 use super::{ContractKey, E, EVENTS};
 use crate::model::rates::RATE_CODES;
@@ -95,7 +95,7 @@ pub struct SpecialEvent {
 
 /// Events of the special kinds of the sales side in a date range, in moment order.
 pub fn load_special(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     from: Date,
     to: Date,
@@ -112,11 +112,11 @@ pub fn load_special(
         let Some(kind) = m.row.dim(E.event.name()).and_then(SpecialKind::parse) else {
             continue;
         };
-        let attrs = m.attrs_as::<engine::vat::attrs::VatEventAttrs>()?;
+        let attrs = m.attrs_as::<module_sdk_ledger::vat::attrs::VatEventAttrs>()?;
         let kind = match kind {
             SpecialKind::Conditional
                 if attrs.reason_type.as_deref()
-                    == Some(engine::vat::conditional::EXEMPT_REASON) =>
+                    == Some(module_sdk_ledger::vat::conditional::EXEMPT_REASON) =>
             {
                 SpecialKind::ExemptUse
             }

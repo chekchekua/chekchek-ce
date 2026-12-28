@@ -20,6 +20,9 @@ bool _ibanKey(String k) => k == 'iban' || k.endsWith('Iban');
 bool _personCodeKey(String k) =>
     k == 'rnokpp' || k.endsWith('Rnokpp') || k == 'ipn' || k.endsWith('Ipn');
 
+/// The key of the account of a nonresident at a bank without IBAN.
+bool _accountNumberKey(String k) => k == 'accountNumber';
+
 /// Keys that may hold the РНОКПП of a ФОП (10 digits) or the ЄДРПОУ of a
 /// legal entity (8 digits, not personal).
 bool _codeKey(String k) => k == 'edrpou' || k == 'code' || k == 'codeOf';
@@ -154,7 +157,7 @@ Object? _mask(Object? value, String? key, bool person) {
       return s;
     case final String s when key != null && s.trim().isNotEmpty:
       if (_ibanKey(key)) return maskIban(s);
-      if (_personCodeKey(key)) return maskCode(s);
+      if (_personCodeKey(key) || _accountNumberKey(key)) return maskCode(s);
       if (_codeKey(key) && _tenDigits.hasMatch(s.trim())) return maskCode(s);
       if (_emailKey(key)) return maskEmail(s);
       if (_phoneKey(key)) return maskPhone(s);

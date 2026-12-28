@@ -6,10 +6,12 @@
 //! `policy.set` checks their values against the metadata. There is no `incomeBookMode` (a default
 //! mode of the income book): the income book groups its records by the report parameters.
 
-use engine::app::Policy;
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum, FieldSet};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::app::Policy;
+use module_sdk_ledger::calendar::PaymentCount;
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum, FieldSet};
 
 /// `esvSchedule` — the payment calendar of ЄСВ за себе (ч. 8 ст. 9 Закону № 2464-VI allows paying
 /// by the 20th of the month after the quarter).
@@ -33,26 +35,44 @@ pub enum RefundAfterExcess {
     LatestFirst,
 }
 
-/// `singleTaxExpenseAccount`: the account for a legal entity's single tax. It is 949, row 2180 of
-/// the form № 2-м (НП(С)БО 25 розд. II п. 5.8: the article «Податок на прибуток» shows the profit
-/// tax; Інструкція № 291, рах. 98 names no single tax). It has one value: 98 is retired
-/// ([`RETIRED`]).
+/// `singleTaxExpenseAccount`: the account of the single tax and the military levy of a legal
+/// entity. НП(С)БО 16 п. 18 names «податки, збори та інші передбачені законодавством обов'язкові
+/// платежі» among the administrative expenses, so the first policy of a new organization names 92;
+/// a record without the option keeps 949, the account of the earlier releases. Both are row 2180 of
+/// the form № 2-м. 98 is retired ([`RETIRED`]): the article «Податок на прибуток» shows the profit
+/// tax (НП(С)БО 25 розд. II п. 5.8), and Інструкція № 291, рах. 98 names no single tax.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SingleTaxExpenseAccount {
-    #[value(code = "949", label = "949 «Інші витрати операційної діяльності»")]
+    #[value(code = "92", label = "92 «Адміністративні витрати»")]
+    Admin92,
+    #[value(
+        code = "949",
+        label = "949 «Інші витрати операційної діяльності»",
+        hint = "НП(С)БО 16 п. 18 відносить податки до адміністративних витрат (рахунок 92)"
+    )]
     Other949,
+}
+
+impl SingleTaxExpenseAccount {
+    /// The code of the account in the plan.
+    pub fn account(self) -> &'static str {
+        match self {
+            SingleTaxExpenseAccount::Admin92 => acc::ADMINISTRATIVE_EXPENSES.code(),
+            SingleTaxExpenseAccount::Other949 => acc::OTHER_OPERATING_EXPENSE_ITEMS.code(),
+        }
+    }
 }
 
 /// The values removed from the options of the section: a stored record reads the legal code,
 /// `policy.set` writes it with a warning.
-pub const RETIRED: &[engine::policy::RetiredValue] = &[
-    engine::policy::RetiredValue {
+pub const RETIRED: &[module_sdk_ledger::policy::RetiredValue] = &[
+    module_sdk_ledger::policy::RetiredValue {
         path: "refundAfterExcess",
         from: "NORMAL_RATE",
         to: "LATEST_FIRST",
         why: "повернення коштів зменшує насамперед суму перевищення обсягу доходу (ПКУ пп. 3 п. 293.8, пп. 5 п. 292.11)",
     },
-    engine::policy::RetiredValue {
+    module_sdk_ledger::policy::RetiredValue {
         path: "singleTaxExpenseAccount",
         from: "98",
         to: "949",
@@ -87,7 +107,6 @@ pub enum CardPaymentIncomeDate {
 /// `commissionWithheldIncomeDate` — the date of the income of the fee a commission agent withheld
 /// from the proceeds of the principal (a policy option; the whole proceeds are income in either
 /// case). An offset instead of money does not depend on it: its income is of its own date.
-/// The default follows the answer of an accounting expert.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommissionWithheldIncomeDate {
     /// The first money of the agent for the report (п. 292.6 ПКУ knows one date of the income in
@@ -110,7 +129,6 @@ pub enum CommissionWithheldIncomeDate {
 /// `financeLeaseDepreciationStart` — when an entrepreneur on the general system starts to
 /// depreciate an object under a finance lease (a policy option). The body of a lease payment and
 /// the reward of the lessor are no expense in either case.
-/// The default follows the answer of an accounting expert.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FinanceLeaseDepreciationStart {
     /// The cautious choice: nothing before the ownership passes.
@@ -128,6 +146,69 @@ pub enum FinanceLeaseDepreciationStart {
         hint = "За вибором підприємця: право амортизувати об'єкт фінансового лізингу до переходу права власності Податковий кодекс прямо не встановлює; радимо отримати індивідуальну податкову консультацію (ст. 52 ПКУ)"
     )]
     FromCommissioning,
+}
+
+/// `depreciationAfterSingleTax` — whether an entrepreneur on the general system depreciates the
+/// fixed assets put into use on the single tax (a policy option; the depreciation is a right,
+/// пп. 177.4.6 ПКУ).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DepreciationAfterSingleTax {
+    /// The entrepreneur does not use the right.
+    #[value(
+        code = "NOT_INCLUDED",
+        label = "Не включати до витрат",
+        hint = "Амортизація — право, а не обов'язок підприємця: таких відрахувань у книзі обліку доходів і витрат немає"
+    )]
+    NotIncluded,
+    /// From the month after the month of the transition, for the rest of the term.
+    #[value(
+        code = "FROM_NEXT_MONTH",
+        label = "З місяця, наступного за місяцем переходу",
+        hint = "Первісна вартість ділиться на податковий строк картки, але не менший за мінімальний (пп. 177.4.7, 177.4.9 ПКУ); знос за місяці на єдиному податку до витрат не входить. Місяць початку прямо встановлює лише роз'яснення ДПС (ЗІР 104.05 № 38549)"
+    )]
+    FromNextMonth,
+}
+
+/// `ownAssetsDepreciation` — whether an entrepreneur on the general system depreciates the fixed
+/// assets put into use on the general system. The payment for them is no expense by either choice
+/// (пп. 177.4.5 ПКУ); the depreciation is a right (пп. 177.4.6).
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwnAssetsDepreciation {
+    /// The entrepreneur does not use the right.
+    #[value(
+        code = "NOT_INCLUDED",
+        label = "Не включати до витрат",
+        hint = "Амортизація — право, а не обов'язок підприємця. Оплата основного засобу витратою не є і без амортизації (пп. 177.4.5 ПКУ)"
+    )]
+    NotIncluded,
+    /// From the month after the object is put into use.
+    #[value(
+        code = "FROM_COMMISSIONING",
+        label = "З місяця після введення в експлуатацію",
+        hint = "Первісна вартість з поліпшеннями ділиться на податковий строк картки, але не менший за мінімальний (пп. 177.4.7, 177.4.9 ПКУ)"
+    )]
+    FromCommissioning,
+}
+
+/// `pastGoodsPayments` — what the expenses of the past years hold of the goods paid for then and
+/// not sold (a policy option). It matters only in a database that an earlier release kept: that
+/// release booked every payment for goods as an expense.
+#[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PastGoodsPayments {
+    /// The returns of those years are left as they are.
+    #[value(
+        code = "ALREADY_EXPENSED",
+        label = "Уже у витратах минулих років",
+        hint = "Товар, оплату якого включено до витрат минулого року, вдруге витратою не стає, навіть коли його продано цього року"
+    )]
+    AlreadyExpensed,
+    /// The entrepreneur gave the clarifying returns.
+    #[value(
+        code = "CORRECTED",
+        label = "Минулі роки виправлено уточнюючими деклараціями",
+        hint = "Вартість товару, не проданого на кінець минулого року, стане витратою, коли його продано. Оберіть, коли подано уточнюючі декларації (п. 50.1 ПКУ), політикою з першого дня незакритого місяця: товар, проданий раніше цього року, теж увійде до витрат"
+    )]
+    Corrected,
 }
 
 /// The `fop` section of the accounting policy: the options of the single tax module with their
@@ -166,9 +247,10 @@ pub struct FopPolicy {
         reason = "Не діє з 12.12.2026: звільнення від штрафу й пені за самостійне виправлення помилок встановлює закон — з 01.08.2023 до припинення або скасування воєнного стану (ПКУ пп. 69.38 підрозд. 10 розд. XX); програма застосовує його за параметром законодавства на дату уточнюючої декларації"
     )]
     pub self_penalty_exempt: Option<bool>,
-    /// `949` — account of the single tax of a legal entity ([`SingleTaxExpenseAccount`]).
+    /// `92` | `949` — account of the single tax and the military levy of a legal entity
+    /// ([`SingleTaxExpenseAccount`]).
     #[field(
-        label = "Рахунок витрат на єдиний податок юридичної особи",
+        label = "Рахунок витрат на єдиний податок і військовий збір юридичної особи",
         default_value(json!(SingleTaxExpenseAccount::Other949.code()))
     )]
     #[option(org_setting, amounts)]
@@ -200,6 +282,33 @@ pub struct FopPolicy {
     )]
     #[option(org_setting, amounts)]
     pub finance_lease_depreciation_start: FinanceLeaseDepreciationStart,
+    /// `NOT_INCLUDED` | `FROM_NEXT_MONTH` — the depreciation of the fixed assets put into use on the
+    /// single tax ([`DepreciationAfterSingleTax`]).
+    #[field(
+        label = "Амортизація основних засобів, введених на єдиному податку, у витратах ФОП на загальній системі",
+        hint = "Включати амортизацію до витрат — право підприємця (пп. 177.4.6 ПКУ). Земля, житло й легкові автомобілі не амортизуються: квартиру чи будинок позначте в картці основного засобу як «Невиробничий»",
+        default_value(json!(DepreciationAfterSingleTax::NotIncluded.code()))
+    )]
+    #[option(org_setting, amounts)]
+    pub depreciation_after_single_tax: DepreciationAfterSingleTax,
+    /// `NOT_INCLUDED` | `FROM_COMMISSIONING` — the depreciation of the fixed assets put into use on
+    /// the general system ([`OwnAssetsDepreciation`]).
+    #[field(
+        label = "Амортизація основних засобів, введених на загальній системі, у витратах ФОП",
+        hint = "Включати амортизацію до витрат — право підприємця (пп. 177.4.6 ПКУ). Земля, житло й легкові автомобілі не амортизуються",
+        default_value(json!(OwnAssetsDepreciation::NotIncluded.code()))
+    )]
+    #[option(org_setting, amounts)]
+    pub own_assets_depreciation: OwnAssetsDepreciation,
+    /// `ALREADY_EXPENSED` | `CORRECTED` — the goods paid for in the past years and not sold then
+    /// ([`PastGoodsPayments`]).
+    #[field(
+        label = "Товари, оплачені в минулих роках і не продані, у витратах ФОП на загальній системі",
+        hint = "Стосується баз, які вела попередня версія програми: вона включала до витрат усю оплату товарів. Витратою є лише оплачений і проданий чи використаний товар (Порядок № 261, графа 6)",
+        default_value(json!(PastGoodsPayments::AlreadyExpensed.code()))
+    )]
+    #[option(org_setting, amounts)]
+    pub past_goods_payments: PastGoodsPayments,
 }
 
 impl FopPolicy {
@@ -209,21 +318,21 @@ impl FopPolicy {
     }
 
     /// The options of an organization on a date (the policy changes from the 1st of a month).
-    pub fn of(ctx: &dyn engine::BoundedReads, org: &Id, date: Date) -> Result<Self> {
+    pub fn of(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, date: Date) -> Result<Self> {
         Self::from_policy(&ctx.policy(org, date)?)
     }
 }
 
 /// The day from which the 10 days for payment after a declaration's deadline count for `org` on
 /// `date`. The option `tax.paymentDueFromMovedDeadline` in the «Податки» section of the policy sets
-/// it, the same for every calendar ([`engine::calendar::PaymentCount::of_policy`]). By default they
-/// count from the unmoved deadline, as the official tax calendar of the DPS does.
+/// it, the same for every calendar ([`module_sdk_ledger::calendar::PaymentCount::of_policy`]). By
+/// default they count from the unmoved deadline, as the official tax calendar of the DPS does.
 pub fn payment_count(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
-) -> Result<engine::calendar::PaymentCount> {
-    engine::calendar::PaymentCount::of_policy(&ctx.policy(org, date)?)
+) -> Result<module_sdk_ledger::calendar::PaymentCount> {
+    PaymentCount::of_policy(&ctx.policy(org, date)?)
 }
 
 /// The number of the section of the single tax in the order on the accounting policy. The section
@@ -233,14 +342,14 @@ pub fn payment_count(
 pub const SECTION_NO: u16 = 21;
 
 /// The title of the section on the policy form.
-pub const SECTION_LABEL: &str = "Єдиний податок ФОП";
+pub const SECTION_LABEL: &str = "Податки ФОП і єдиний податок";
 
 /// A fixed clause that keeps the number of the option `selfPenaltyExempt`, because no number is
 /// freed before a new epoch: the rule that the declarations apply by the dated norm
 /// `tax_self_correction_relief`.
 pub const SELF_PENALTY_CLAUSE: &str = "Штраф за самостійне виправлення помилок (п. 50.1 ПКУ) і пеню не нараховувати в уточнюючій декларації, поданій з 01.08.2023 до припинення або скасування воєнного стану; поза цим періодом — нараховувати";
 
-/// Registers the section `fop` and its options (clauses 21.1–21.7 in the order of the fields of
+/// Registers the section `fop` and its options (clauses 21.1–21.10 in the order of the fields of
 /// [`FopPolicy`], not printed; 21.3 — the fixed clause [`SELF_PENALTY_CLAUSE`]).
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.policy(Policy::section(
@@ -251,7 +360,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         3,
         "selfPenaltyExempt",
         SELF_PENALTY_CLAUSE,
-        Some(engine::Basis::verified(
+        Some(module_sdk_ledger::Basis::verified(
             "ПКУ",
             "пп. 69.38 підрозд. 10 розд. XX",
             2026,
@@ -266,6 +375,12 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             .zip(FopPolicy::field_metas())
             .find(|(_, x)| x.name == f.name)
         {
+            // The first policy of a new organization names the account of НП(С)БО 16 п. 18; a record
+            // of an earlier release without the option keeps 949.
+            Some((no, _)) if f.name == FopPolicy::F.single_tax_expense_account.name() => f
+                .clause(no)
+                .value_of_new(json!(SingleTaxExpenseAccount::Admin92.code()))
+                .into(),
             Some((no, _)) => f.clause(no).into(),
             None => f.into(),
         }
@@ -276,7 +391,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 mod tests {
     use super::*;
 
-    use engine::typed::{FieldId, FieldValue, TypedRow};
+    use module_sdk_ledger::typed::{FieldId, FieldValue, TypedRow};
 
     fn read(section: Row) -> Result<FopPolicy> {
         let mut p = AccountingPolicy::default();
@@ -302,10 +417,13 @@ mod tests {
             "cardPaymentIncomeDate",
             "commissionWithheldIncomeDate",
             "financeLeaseDepreciationStart",
+            "depreciationAfterSingleTax",
+            "ownAssetsDepreciation",
+            "pastGoodsPayments",
         ];
         let declared: Vec<String> = FopPolicy::options()
             .into_iter()
-            .filter(|(_, u)| matches!(u, engine::policy::OptionUse::Form { .. }))
+            .filter(|(_, u)| matches!(u, module_sdk_ledger::policy::OptionUse::Form { .. }))
             .map(|(f, _)| f.name)
             .collect();
         assert_eq!(declared, read_options);
@@ -353,6 +471,21 @@ mod tests {
             ),
             d
         );
+        assert_ne!(
+            with(
+                f.depreciation_after_single_tax,
+                DepreciationAfterSingleTax::FromNextMonth
+            ),
+            d
+        );
+        assert_ne!(
+            with(
+                f.own_assets_depreciation,
+                OwnAssetsDepreciation::FromCommissioning
+            ),
+            d
+        );
+        assert_ne!(with(f.past_goods_payments, PastGoodsPayments::Corrected), d);
     }
 
     #[test]
@@ -374,7 +507,7 @@ mod tests {
         let mut stored = Row::new();
         stored.insert(
             o.single_tax_expense_account.name().into(),
-            Value::from("92"),
+            Value::from("93"),
         );
         let e = read(stored).unwrap_err();
         let Error::Validation { messages } = e else {

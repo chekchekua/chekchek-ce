@@ -4,10 +4,10 @@
 //! does not touch the materials or the backflush (BAS «Заповнити → Зворотні відходи за
 //! специфікаціями»).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::DocInput;
-use engine::usecase::{Access, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
 
 use super::{FILL_WASTE, FilledDocument};
 use crate::documents::{PRODUCTION_OUTPUT, production_output};
@@ -39,7 +39,7 @@ impl Query for WasteFill {
             }
             production_output::fill_waste_by_spec(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

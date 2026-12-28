@@ -17,15 +17,15 @@ pub mod print {
     pub mod retail_revaluation_act;
 }
 
-use engine::acc;
-use engine::document::Phase;
-use engine::kinds::{ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
-use engine::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::typed::{DocFields, DocTables, DocTotals, FieldSet, Kind, Ref, TypedRow};
 
 use super::common::{
-    GOODS_LABEL, check_store_item, path, rate_before, row_msg, s282, s285, scope_of,
+    GOODS_LABEL, check_listed_once, path, rate_before, row_msg, s282, s285, scope_of,
     store_field_name, store_for_recalc, store_for_validation, store_of,
 };
 use super::fields::{StoreField, store_item};
@@ -39,13 +39,13 @@ use crate::queries::prices::price_before;
 use crate::queries::stock::{doc_moment, stock_balances, stock_total};
 use crate::registers::{RetailStockRecord, price_write, stock_movement};
 use crate::rules::notices::RetailNotice;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Встановлення роздрібних цін».
     pub RetailPriceSetting = "retail.price_setting"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     RetailPriceSetting => header = PriceSettingHeader, tables = PriceSettingTables, totals = PriceSettingTotals
 );
 
@@ -60,13 +60,13 @@ pub struct PriceSettingHeader {
 }
 
 /// The table parts: the revalued goods and the revaluation commission (employee records of the
-/// organization, `engine::people::CommissionMember`).
+/// organization, `module_sdk_ledger::people::CommissionMember`).
 #[derive(DocTables, Debug, Clone, PartialEq)]
 pub struct PriceSettingTables {
     #[table(label = GOODS_LABEL)]
     pub goods: Vec<PriceSettingLine>,
-    #[table(label = engine::people::COMMISSION_LABEL)]
-    pub commission: Vec<engine::people::CommissionMember>,
+    #[table(label = module_sdk_ledger::people::COMMISSION_LABEL)]
+    pub commission: Vec<module_sdk_ledger::people::CommissionMember>,
 }
 
 /// A row: the new price of an item (АТТ) or the amount of a revaluation (НТТ).
@@ -133,7 +133,7 @@ pub struct Revaluation {
 /// The revaluation of the rows at the document's moment (shared by `fill`, `post`, the print
 /// form).
 pub fn revaluations(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     store: &Store,
     policy: &RetailPolicy,
@@ -215,7 +215,7 @@ pub fn revaluations(
 pub struct RetailPriceSettingType;
 
 /// The store in a draft's header, for `fill` and the warnings.
-fn draft_store(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Store>> {
+fn draft_store(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<Store>> {
     // saturate(input): `fill` and the form's warnings read the document while it is being typed;
     // the generic check on save reports a malformed store
     let h = PriceSettingHeader::read_draft(&doc.header).value;
@@ -233,7 +233,7 @@ impl DocumentType for RetailPriceSettingType {
             ("up", "Дооцінка"),
             ("down", "Уцінка"),
             ("writedown", "Уцінка нижче собівартості"),
-            engine::meta::total_labels::TOTAL,
+            module_sdk_ledger::meta::total_labels::TOTAL,
         ])
         .moves(&[RetailStockRecord::CODE])
         .number_prefix("ПЦ-")
@@ -241,7 +241,11 @@ impl DocumentType for RetailPriceSettingType {
         .tables_of::<PriceSettingTables>()
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let Some(store) = draft_store(ctx, doc)? else {
             return Ok(());
         };
@@ -376,7 +380,7 @@ fn edit_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> 
                     i,
                     &format!(
                         "Нова ціна нижча за собівартість: різницю {} списано на 946 (НП(С)БО 9 п. 25)",
-                        kernel::format_amount_ua(l.writedown)
+                        module_sdk_ledger::kernel::format_amount_ua(l.writedown)
                     ),
                 ),
             )));
@@ -385,14 +389,14 @@ fn edit_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> 
     Ok(out)
 }
 
-/// The invariants of «Переоцінка товарів у магазині» (`engine::typed::DocInvariants`):
+/// The invariants of «Переоцінка товарів у магазині» (`module_sdk_ledger::typed::DocInvariants`):
 /// the store at sale prices, the rows, a markdown of an amount-only store within its sale value.
 impl DocInvariants for RetailPriceSetting {
     type Reading = DocDraft<RetailPriceSetting>;
 
     fn check_reads(
         draft: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         draft.strict_problems()?;
@@ -401,7 +405,7 @@ impl DocInvariants for RetailPriceSetting {
         let store = store_for_validation(ctx, doc, h.store.store, errors)?;
         // The store's materially responsible person signs separately, not as a member (Положення
         // № 879 розд. II п. 2.4).
-        engine::people::check_commission(
+        module_sdk_ledger::people::check_commission(
             PriceSettingTables::F.commission,
             &draft.tables.commission,
             store.as_ref().and_then(|s| s.responsible),
@@ -412,91 +416,80 @@ impl DocInvariants for RetailPriceSetting {
         {
             errors.extend(messages);
         }
-        let goods = PriceSettingTables::F.goods;
-        let f = PriceSettingLine::F;
-        let rows = &draft.tables.goods;
-        if rows.is_empty() {
-            errors.push(FieldError::new(
-                goods.name(),
-                "Додайте хоча б один рядок товарів",
-            ));
-        }
-        let itemised = store.as_ref().is_none_or(|s| s.item_accounting);
-        let mut seen: Vec<(Ref<Item>, usize)> = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let msg = |m: &str| row_msg(GOODS_LABEL, i, m);
-            if itemised {
-                match row.item {
-                    Some(item) => {
-                        check_store_item(ctx, item, path(goods, i, f.item), msg, errors)?;
-                        if let Some((_, first)) = seen.iter().find(|(id, _)| *id == item) {
-                            errors.push(FieldError::new(
-                                path(goods, i, f.item),
-                                msg(&format!(
-                                    "номенклатура «{}» уже є в рядку {}",
-                                    ctx.repr(&item.to_string())?,
-                                    first + 1
-                                )),
-                            ));
-                        } else {
-                            seen.push((item, i));
-                        }
-                    }
-                    None => errors.push(FieldError::new(
-                        path(goods, i, f.item),
-                        msg("не заповнено поле «Номенклатура»"),
-                    )),
-                }
-                // saturate: a blank new price is zero here and rejected just below as not positive
-                if !row.new_price.unwrap_or_default().is_positive() {
-                    errors.push(FieldError::new(
-                        path(goods, i, f.new_price),
-                        msg("нова ціна має бути більшою за нуль"),
-                    ));
-                }
-            // saturate: a blank difference is zero here and rejected just below
-            } else if row.diff.unwrap_or_default().is_zero() {
-                errors.push(FieldError::new(
-                    path(goods, i, f.diff),
-                    msg("вкажіть суму дооцінки (+) або уцінки (−)"),
-                ));
-            }
-        }
-        if let Some(s) = &store
-            && !s.item_accounting
-            && rows.iter().any(|r| r.item.is_some())
-        {
-            errors.push(FieldError::new(
-                goods.name(),
-                "Магазин без обліку за номенклатурою (НТТ): переоцінку вводять сумою, без номенклатури",
-            ));
-        }
+        check_goods(ctx, &draft.tables.goods, store.as_ref(), errors)?;
         if !errors.is_empty() {
             return Ok(());
         }
-        // In an amount-only store, a markdown cannot exceed the store's sale value.
-        if let Some(s) = &store
-            && !s.item_accounting
-        {
-            let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
-            for (i, l) in revaluations(ctx, doc, s, &policy)?.iter().enumerate() {
-                if l.new_sale.is_negative() {
-                    return Err(Error::field(
-                        path(goods, i, f.diff),
-                        row_msg(
-                            GOODS_LABEL,
-                            i,
-                            &format!(
-                                "уцінка більша за продажну вартість товарів магазину ({})",
-                                kernel::format_amount_ua(l.old_sale)
-                            ),
-                        ),
-                    ));
-                }
-            }
+        match &store {
+            Some(store) if !store.item_accounting => check_markdowns(ctx, doc, store),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
+}
+
+/// The rows of the goods: an item and a new price, or a difference in an amount-only store.
+fn check_goods(
+    ctx: &dyn PostingReads,
+    rows: &[<PriceSettingLine as FieldSet>::Draft],
+    store: Option<&Store>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let goods = PriceSettingTables::F.goods;
+    let f = PriceSettingLine::F;
+    if rows.is_empty() {
+        errors.push(FieldError::new(
+            goods.name(),
+            "Додайте хоча б один рядок товарів",
+        ));
+    }
+    let itemised = store.is_none_or(|store| store.item_accounting);
+    let mut seen: Vec<(Ref<Item>, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let msg = |m: &str| row_msg(GOODS_LABEL, i, m);
+        if itemised {
+            let item_path = path(goods, i, f.item);
+            check_listed_once(ctx, i, row.item, item_path, &mut seen, errors)?;
+            if !row.new_price.is_some_and(|price| price.is_positive()) {
+                errors.push(FieldError::new(
+                    path(goods, i, f.new_price),
+                    msg("нова ціна має бути більшою за нуль"),
+                ));
+            }
+        } else if row.diff.is_none_or(|diff| diff.is_zero()) {
+            errors.push(FieldError::new(
+                path(goods, i, f.diff),
+                msg("вкажіть суму дооцінки (+) або уцінки (−)"),
+            ));
+        }
+    }
+    if !itemised && rows.iter().any(|row| row.item.is_some()) {
+        errors.push(FieldError::new(
+            goods.name(),
+            "Магазин без обліку за номенклатурою (НТТ): переоцінку вводять сумою, без номенклатури",
+        ));
+    }
+    Ok(())
+}
+
+/// In an amount-only store, a markdown cannot exceed the store's sale value.
+fn check_markdowns(ctx: &dyn PostingReads, doc: &Document, store: &Store) -> Result<()> {
+    let policy = RetailPolicy::for_org(ctx, &doc.org, doc.date)?;
+    for (i, line) in revaluations(ctx, doc, store, &policy)?.iter().enumerate() {
+        if line.new_sale.is_negative() {
+            return Err(Error::field(
+                path(PriceSettingTables::F.goods, i, PriceSettingLine::F.diff),
+                row_msg(
+                    GOODS_LABEL,
+                    i,
+                    &format!(
+                        "уцінка більша за продажну вартість товарів магазину ({})",
+                        module_sdk_ledger::kernel::format_amount_ua(line.old_sale)
+                    ),
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Registers the document type.

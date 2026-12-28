@@ -10,10 +10,10 @@
 //! both.
 
 use super::common::*;
-use engine::prelude::*;
 use mod_payroll::domain::average_stamp::stamped;
 use mod_payroll::payroll::calc::average::AverageInputs;
 use mod_payroll::payroll::registers::payroll_accruals::history_bound;
+use module_sdk_ledger::prelude::*;
 
 /// The warning about months before the start of accounting without earnings.
 const UNKNOWN: &str = "Початкові дані для середнього заробітку";
@@ -63,7 +63,7 @@ fn stands(t: &TestApp, id: Id) -> bool {
 }
 
 /// The employee of a stored document (`employee` in its header).
-fn employee_of(doc: &engine::document::Document) -> Option<Id> {
+fn employee_of(doc: &module_sdk_ledger::document::Document) -> Option<Id> {
     doc.header
         .get("employee")
         .and_then(Value::as_str)
@@ -72,17 +72,17 @@ fn employee_of(doc: &engine::document::Document) -> Option<Id> {
 
 /// Whether the fingerprints in a stored document's stamp still hold on the current data.
 fn prints_stand(
-    ctx: &engine::ctx::ReadCtx<'_>,
-    doc: &engine::document::Document,
+    ctx: &module_sdk_ledger::ctx::ReadCtx<'_>,
+    doc: &module_sdk_ledger::document::Document,
     prints: &[Value],
-) -> engine::error::Result<bool> {
+) -> module_sdk_ledger::error::Result<bool> {
     match employee_of(doc) {
         Some(e) => AverageInputs::stands(
             ctx,
             &doc.org,
-            engine::typed::Ref::new(e),
+            module_sdk_ledger::typed::Ref::new(e),
             history_bound(doc),
-            Some(engine::typed::AnyDocRef(doc.id)),
+            Some(module_sdk_ledger::typed::AnyDocRef(doc.id)),
             prints,
         ),
         None => Ok(false),

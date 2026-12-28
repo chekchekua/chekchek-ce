@@ -12,9 +12,11 @@ use rusqlite::OptionalExtension;
 
 use crate::codes::CodeEnum;
 use crate::ctx::ReadCtx;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::platform::document::posting::PostingReads;
+use crate::platform::ledger::canonical::canonical_text;
 use crate::platform::sql;
+use crate::platform::verdict::capture;
 
 impl ReadCtx<'_> {
     /// The type code of a stored document (`None` if there is no such document).
@@ -72,6 +74,37 @@ impl ReadCtx<'_> {
         Ok(row.map(|(at, _, _)| at))
     }
 
+    /// When a document was first posted (UTC): the earliest of its posted versions, which are only
+    /// ever added. `None` if the document has no posted version.
+    pub fn document_first_posted_at(&self, id: &Id) -> Result<Option<String>> {
+        // Records what class of data this read depends on, for the verdict, just as a read through
+        // the posting context does (the engine or a module calls the method directly;
+        // `platform::verdict::capture::of_method`).
+        let _read = crate::platform::verdict::capture::method(
+            self.capture_key(),
+            "document_first_posted_at",
+        );
+        let row: Option<(String, Id)> = self
+            .conn()
+            .prepare_cached("SELECT type, org_id FROM pri_core_documents WHERE id = ?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((doc_type, org)) = row else {
+            return Ok(None);
+        };
+        self.documents_read(&doc_type, &org);
+
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT MIN(changed_at) FROM pri_core_document_versions
+                 WHERE doc_id = ?1 AND status = ?2",
+            )?
+            .query_row(rusqlite::params![id, crate::DocStatus::Posted.sql()], |r| {
+                r.get(0)
+            })?)
+    }
+
     /// The earliest date of an organization's posted documents of a type (`None` if there are
     /// none).
     pub fn first_posted_document_date(
@@ -124,6 +157,20 @@ impl ReadCtx<'_> {
             .optional()?)
     }
 
+    /// Whether the base holds a document of a type at all: a draft and a document marked for deletion
+    /// count, of any organization, so «no» means that nothing can refer to one. `org` is the
+    /// organization whose document asks. A read of one row of the index of the types.
+    pub(crate) fn has_document_of_type(&self, doc_type: &str, org: &Id) -> Result<bool> {
+        self.documents_read(doc_type, org);
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT 1 FROM pri_core_documents INDEXED BY pri_core_documents__ix_type
+             WHERE type = ?1 LIMIT 1",
+            )?
+            .exists([doc_type])?)
+    }
+
     /// How many register movements a recorder has from one source (`primary`, a calculator,
     /// a closing step).
     pub fn movement_count(&self, recorder: &Id, source: &str) -> Result<i64> {
@@ -153,6 +200,8 @@ impl ReadCtx<'_> {
 
     /// The dates of an organization's first and last entries (`None` if it has none).
     pub fn entries_span(&self, org: &Id) -> Result<(Option<NaiveDate>, Option<NaiveDate>)> {
+        // The class of the read for a judgement, as in [`Self::first_entry_date`].
+        let _read = capture::method(self.capture_key(), "entries_span");
         // The debit index holds the organization and date of every entry (a covering read); the
         // credit index is just as good, and SQLite would break the tie by creation order
         // (`golden_tests::plans`), so the query names the index.
@@ -246,9 +295,7 @@ impl ReadCtx<'_> {
         while let Some(row) = rows.next()? {
             // A document always has its id and its date (`NOT NULL`, as `excluded_documents`).
             let (Some(id), Some(date)) = (date_text(row, 0)?, date_text(row, 1)?) else {
-                return Err(crate::error::Error::internal(
-                    "a document without an id or a date",
-                ));
+                return Err(Error::internal("a document without an id or a date"));
             };
             let earliest = [date_text(row, 2)?, date_text(row, 3)?]
                 .into_iter()
@@ -287,7 +334,7 @@ pub(crate) fn bound_text(date: &NaiveDate) -> Result<Vec<u8>> {
     if let ToSqlOutput::Borrowed(ValueRef::Text(t)) = &out {
         return Ok(t.to_vec());
     }
-    Err(crate::error::Error::internal(format!(
+    Err(Error::internal(format!(
         "a date is bound as {out:?}, not as text"
     )))
 }
@@ -300,9 +347,9 @@ fn date_text<'r>(row: &'r rusqlite::Row<'_>, i: usize) -> Result<Option<&'r [u8]
     match row.get_ref(i)? {
         ValueRef::Null => Ok(None),
         ValueRef::Text(t) => Ok(Some(t)),
-        ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => Err(
-            crate::error::Error::internal("a date of the ledger inputs is not text"),
-        ),
+        ValueRef::Integer(_) | ValueRef::Real(_) | ValueRef::Blob(_) => {
+            Err(Error::internal("a date of the ledger inputs is not text"))
+        }
     }
 }
 
@@ -389,12 +436,11 @@ fn named_line(row: &rusqlite::Row<'_>, section: &str) -> Result<Vec<u8>> {
         let value = match row.get_ref(i)? {
             ValueRef::Null => continue,
             ValueRef::Integer(v) => v.to_string().into_bytes(),
-            ValueRef::Text(t) => crate::platform::ledger::canonical::canonical_text(
-                std::str::from_utf8(t)
-                    .map_err(|_| crate::error::Error::internal("текст не UTF-8"))?,
+            ValueRef::Text(t) => canonical_text(
+                std::str::from_utf8(t).map_err(|_| Error::internal("текст не UTF-8"))?,
             ),
             ValueRef::Real(_) | ValueRef::Blob(_) => {
-                return Err(crate::error::Error::internal(format!(
+                return Err(Error::internal(format!(
                     "відбиток закриття: стовпець «{name}» розділу «{section}» — REAL або BLOB"
                 )));
             }

@@ -1,7 +1,7 @@
 //! The module's accounts (Інструкція № 291): loan accounts by currency, long-term accounts whose
 //! current part is kept on 611/612, and interest accrual accounts.
 
-use engine::acc;
+use module_sdk_ledger::acc;
 
 use super::contract::FinContract;
 use super::fin_kind::FinKind;
@@ -9,33 +9,33 @@ use super::fin_kind::FinKind;
 /// Loan accounts in the national currency and in a foreign currency (Інструкція 291: 501, 503,
 /// 505, 601, 603 — у національній валюті; 502, 504, 506, 602, 604 — в іноземній).
 pub const LOAN_ACCOUNTS_UAH: &[&str] = &[
-    engine::acc::LONG_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::DEFERRED_LONG_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::OTHER_LONG_TERM_LOANS_UAH.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::LONG_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::DEFERRED_LONG_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_LOANS_UAH.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_UAH.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_UAH.code(),
 ];
 pub const LOAN_ACCOUNTS_FX: &[&str] = &[
-    engine::acc::LONG_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::DEFERRED_LONG_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::OTHER_LONG_TERM_LOANS_FOREIGN.code(),
-    engine::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
-    engine::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::LONG_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::DEFERRED_LONG_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::SHORT_TERM_BANK_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::DEFERRED_SHORT_TERM_BANK_LOANS_FOREIGN.code(),
 ];
 
 /// Long-term liability and asset accounts (their current part is kept on 611/612).
 pub fn is_long_term_account(account: &str) -> bool {
-    account.starts_with(engine::acc::LONG_TERM_LOANS.code())
-        || account.starts_with(engine::acc::LONG_TERM_LEASE_LIABILITIES.code())
-        || account == engine::acc::OTHER_LONG_TERM_LIABILITIES.code()
+    account.starts_with(module_sdk_ledger::acc::LONG_TERM_LOANS.code())
+        || account.starts_with(module_sdk_ledger::acc::LONG_TERM_LEASE_LIABILITIES.code())
+        || account == module_sdk_ledger::acc::OTHER_LONG_TERM_LIABILITIES.code()
 }
 
 /// Other, non-bank loans (Інструкція 291, рахунок 50: 505 «Інші довгострокові позики в національній
 /// валюті», 506 — «в іноземній валюті»). The remaining loan accounts of a received loan (501–504,
 /// 601–604) are for bank credits.
 const NON_BANK_LOAN_ACCOUNTS: &[&str] = &[
-    engine::acc::OTHER_LONG_TERM_LOANS_UAH.code(),
-    engine::acc::OTHER_LONG_TERM_LOANS_FOREIGN.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_LOANS_UAH.code(),
+    module_sdk_ledger::acc::OTHER_LONG_TERM_LOANS_FOREIGN.code(),
 ];
 
 /// The ledger accounts a contract's accrual goes to, as (debit, credit): Дт 951 Кт 684 for interest

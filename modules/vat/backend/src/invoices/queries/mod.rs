@@ -4,5 +4,7 @@ pub mod compensating;
 pub mod composer;
 pub mod first_event;
 pub mod input_credit;
+pub(crate) mod named_goods;
+pub(crate) mod nonresident_prepayment;
 pub mod not_object;
 pub mod previous;

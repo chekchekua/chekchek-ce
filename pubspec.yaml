@@ -1,0 +1,30 @@
+# The pub workspace of the client (https://dart.dev/tools/pub/workspaces): the shell
+# engine/app, a package per module (modules/<m>/client) and the composition of Community
+# (edition/client), one resolution and one pubspec.lock. The shell is first: the
+# architecture guards of the shell read the packages in this order
+# (engine/app/test/architecture/workspace_sources.dart).
+name: oblik_workspace
+publish_to: 'none'
+
+environment:
+  sdk: ^3.13.5
+  flutter: ">=3.47.0"
+
+workspace:
+  - engine/app
+  - modules/assets/client
+  - modules/cash/client
+  - modules/closing/client
+  - modules/finance/client
+  - modules/fop/client
+  - modules/fuel/client
+  - modules/inventory/client
+  - modules/localtax/client
+  - modules/migration/client
+  - modules/payroll/client
+  - modules/production/client
+  - modules/retail/client
+  - modules/statements/client
+  - modules/trade/client
+  - modules/vat/client
+  - edition/client

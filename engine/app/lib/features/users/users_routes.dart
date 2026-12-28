@@ -1,8 +1,8 @@
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../shell/routes.dart';
-import '../help/help_link.dart';
+import '../../core/routes.dart';
+import '../../core/ui/help_topic/help_topic.dart';
 import 'users_page/users_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';
 

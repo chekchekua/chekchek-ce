@@ -2,18 +2,21 @@
 //! `retail.agent_settlement`: the accountant's note on the crediting, with the buyers' payments,
 //! the fee withheld, the money credited and the entries (Закон № 996-XIV, ст. 9).
 
-use engine::prelude::*;
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_AGENT_SETTLEMENT;
 use crate::documents::retail_agent_settlement::{AgentSettlementHeader, AgentSettlementTables};
 use crate::model::policy::RetailPolicy;
 use crate::print::common::{
-    DOC_TEMPLATE, Form, Summary, document, entry_line, info, section, source,
+    DOC_TEMPLATE, Form, Summary, document, entry_line, info, section, shown, source,
 };
-use engine::typed::{FieldSet, TableSet};
+use module_sdk_ledger::typed::{FieldSet, TableSet};
 
 /// Code of «Надходження від платіжного агента».
 pub const AGENT_SETTLEMENT_NOTE: &str = "retail.agent_settlement_note";
@@ -54,23 +57,17 @@ impl PrintForm for AgentSettlementNote {
         t.numbers = true;
         let mut gross = Amount::ZERO;
         for (i, r) in rows.iter().enumerate() {
-            // saturate: a blank value reads as its default; the document invariants reject fields
-            // that must not be blank
-            let amount = r.amount.unwrap_or_default();
+            let amount = shown(r.amount);
             gross += amount;
             t.row(vec![
                 (i + 1).to_string(),
-                // saturate: a blank value reads as its default; the document invariants reject fields
-                // that must not be blank
-                r.order.clone().unwrap_or_default(),
+                shown(r.order.clone()),
                 repr(r.counterparty.map(|c| c.to_string()))?,
                 repr(r.contract.map(|c| c.to_string()))?,
                 format::amount(amount),
             ]);
         }
-        // saturate: a blank value reads as its default; the document invariants reject fields
-        // that must not be blank
-        let fee = h.withheld_fee.unwrap_or_default();
+        let fee = shown(h.withheld_fee);
         let net = gross - fee;
         t.bold_row(vec![
             String::new(),
@@ -91,8 +88,13 @@ impl PrintForm for AgentSettlementNote {
                 repr(h.agent_contract.map(|a| a.to_string()))?,
             ),
         ]);
+        let meaning = if ctx.is_vat_payer(&doc.org, doc.date)? {
+            "Податкові зобов'язання — на всю договірну вартість, оплачену покупцями, датою зарахування (п. 187.1 «а», п. 188.1 ПКУ); утримання"
+        } else {
+            "Утримання"
+        };
         form.statement = Some(format!(
-            "Платіжний агент зарахував на рахунок організації кошти покупців {} за вирахуванням утриманої комісії {}: {}. Податкові зобов'язання — на всю договірну вартість, оплачену покупцями, датою зарахування (п. 187.1 «а», п. 188.1 ПКУ); утримання комісії — залік зустрічної вимоги агента (ЦКУ ст. 601).",
+            "Платіжний агент зарахував на рахунок організації кошти покупців {} за вирахуванням утриманої комісії {}: {}. {meaning} комісії — залік зустрічної вимоги агента (ЦКУ ст. 601).",
             format::amount(gross),
             format::amount(fee),
             format::amount(net)
@@ -109,20 +111,20 @@ impl PrintForm for AgentSettlementNote {
                 entry_line(
                     &entries,
                     "Зараховано на рахунок",
-                    engine::acc::BANK_UAH.code(),
+                    module_sdk_ledger::acc::BANK_UAH.code(),
                     account,
                 ),
                 entry_line(
                     &entries,
                     "Комісія агента",
-                    engine::acc::SELLING_EXPENSES.code(),
+                    module_sdk_ledger::acc::SELLING_EXPENSES.code(),
                     account,
                 ),
             ],
         )]);
         let org = form.org.clone();
-        if let Some(s) = print::lang::accountant_signature(
-            engine::PrintLanguage::Uk,
+        if let Some(s) = module_sdk_ledger::print::lang::accountant_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Склав",
             "Prepared by",
             &org,

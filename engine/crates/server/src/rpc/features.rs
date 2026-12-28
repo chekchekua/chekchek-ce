@@ -27,7 +27,8 @@ pub enum Completion {
     /// `system.info.get`: the program (`appVersion`, `build`, `formatEpoch`, `releasesUrl`,
     /// `bugReports`, `issuesUrl`), `mode` and, in app mode, the session's database.
     SystemInfo,
-    /// `user.agentToken.create`: the token prefixed with its database, as the
+    /// `user.agentToken.create` and the tokens of the external services
+    /// (`ext.service.create`, `ext.serviceToken.create`): the token prefixed with its database, as the
     /// `Authorization: Bearer` value (the engine does not know the database).
     AgentTokenBase,
     /// Response fields an agent token never gets, for an engine method (like
@@ -179,6 +180,14 @@ pub const TABLE: &[(&str, Feature)] = &[
     ),
     (
         "user.agentToken.create",
+        Feature::Completes(Completion::AgentTokenBase),
+    ),
+    (
+        "ext.service.create",
+        Feature::Completes(Completion::AgentTokenBase),
+    ),
+    (
+        "ext.serviceToken.create",
         Feature::Completes(Completion::AgentTokenBase),
     ),
     ("user.disable", Feature::After(After::EndSessionsOfUser)),
@@ -396,7 +405,9 @@ const fn names<const N: usize>(kind: Kind) -> [&'static str; N] {
     out
 }
 
-/// The methods that are not an activity of the user ([`Feature::NotActivity`]).
+/// The methods that are not an activity of the user ([`Feature::NotActivity`]): change polling and
+/// the presence heartbeat. They renew neither the session's activity nor its `last_seen_at`, so a
+/// tab that only polls still ends after `idleHours`.
 pub const NOT_ACTIVITY: &[&str] = &names::<{ count(Kind::NotActivity) }>(Kind::NotActivity);
 
 // The lists the tests of the dispatcher read by name (the code reads the rows: `has`, `after`,

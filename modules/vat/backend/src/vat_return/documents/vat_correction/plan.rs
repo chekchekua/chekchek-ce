@@ -3,26 +3,30 @@
 //! п. 50.1 ПКУ fine, the interest forecast and the payment shortfall.
 
 use chrono::{Datelike, Duration};
-use engine::prelude::*;
-use kernel::{Exact, Rounding, Share};
+use module_sdk_ledger::kernel::{Exact, Rounding, Share};
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::typed::{AnyDocRef, TypedRow};
+use module_sdk_ledger::tax_profile::{ReturnOfMonth, vat_return_of_month};
+use module_sdk_ledger::typed::{AnyDocRef, TypedRow};
 
 use super::VatCorrectionHeader;
 use super::{NBU_RATE, VAT_CORRECTION};
-use engine::calendar::{NormCalendar, PaymentCount};
-use engine::notice::{Notice, Notices};
+use module_sdk_ledger::calendar::{NormCalendar, PaymentCount};
+use module_sdk_ledger::notice::{Notice, Notices};
 
 use super::CarryMode;
 use crate::model::rates::ua_date;
 use crate::rules::{VatNotice, VatReturnNotice};
-use crate::vat_return::domain::layers::Layer;
+use crate::vat_return::domain::layers::{D2_TABLE, Layer};
 use crate::vat_return::domain::lines::{
     L9, L16, L16_1, L16_2, L17, L18, L19_1, L20_1, L20_2, L21, Line,
 };
-use crate::vat_return::queries::declaration::{self, Month, MonthInput, plain, round};
+use crate::vat_return::domain::tables::{TableRow, merged_rows, storno};
+use crate::vat_return::queries::declaration::{
+    self, ClarifiedPeriod, Month, MonthInput, plain, round,
+};
 use crate::vat_return::queries::filed::{D2_FORMS, Filed, Revision, Source};
 
 /// A calculation line: columns 4, 5, 6 for both columns of the form.
@@ -64,7 +68,7 @@ pub struct Plan {
     /// `CORRECTION` is a clarifying calculation, `NEW` a «звітна нова» return before the deadline,
     /// `NONE` nothing to file.
     #[serde(serialize_with = "action_code")]
-    #[schemars(with = "String", extend("enum" = <Action as engine::codes::CodeEnum>::CODES))]
+    #[schemars(with = "String", extend("enum" = <Action as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub action: Action,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filed: Option<PlanFiled>,
@@ -73,7 +77,7 @@ pub struct Plan {
     pub overpayment: Amount,
     pub carry_diff: Amount,
     #[serde(serialize_with = "carry_code")]
-    #[schemars(with = "String", extend("enum" = <CarryMode as engine::codes::CodeEnum>::CODES))]
+    #[schemars(with = "String", extend("enum" = <CarryMode as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub carry_mode: CarryMode,
     pub routed_amount: Amount,
     pub affected_periods: Vec<Period>,
@@ -100,7 +104,7 @@ pub struct Plan {
 }
 
 /// What to file for the period.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, engine::CodeEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, module_sdk_ledger::CodeEnum)]
 #[code_enum(closed)]
 pub enum Action {
     /// A clarifying calculation (ст. 50 ПКУ).
@@ -181,8 +185,8 @@ fn rerun(rev: &Revision, r16_1: Amount) -> (Amount, Amount, Amount) {
 /// falls in a martial law period gives no relief by itself: п. 69.1 of the same підрозділ exempts
 /// only a payer that could not fulfil the obligation in time, which is not automatic, and the
 /// special norm for self-correction is пп. 69.38.
-fn relief(ctx: &dyn engine::BoundedReads, date: Date) -> Result<Option<String>> {
-    let on = engine::norms::keys::TAX_SELF_CORRECTION_RELIEF.in_force(ctx, date)?;
+fn relief(ctx: &dyn module_sdk_ledger::BoundedReads, date: Date) -> Result<Option<String>> {
+    let on = module_sdk_ledger::norms::keys::TAX_SELF_CORRECTION_RELIEF.in_force(ctx, date)?;
     if on {
         return Ok(Some("Штраф і пеня не нараховуються: самостійне виправлення помилок з 01.08.2023 до припинення воєнного стану (пп. 69.38 підрозд. 10 розд. XX ПКУ)".into()));
     }
@@ -194,44 +198,16 @@ fn paid(ctx: &dyn PostingReads, org: &Id, date: Date) -> Result<Amount> {
     crate::sea::paid_to_budget(ctx, org, date)
 }
 
-/// Line 18 of every filed return: `(period, liability, payment deadline)`, oldest first. The caller
-/// picks the periods by the deadline.
-fn filed_liabilities(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    cal: &NormCalendar,
-    count: PaymentCount,
-    filed: &Filed,
-    declarations_only: bool,
-) -> Result<Vec<(Period, Amount, Date)>> {
-    let mut periods: Vec<Period> = filed.revisions.iter().map(|r| r.period).collect();
-    periods.sort();
-    periods.dedup();
-    periods
-        .into_iter()
-        .filter_map(|p| {
-            let rev = if declarations_only {
-                filed
-                    .of(p)
-                    .into_iter()
-                    .find(|r| r.source == Source::Declaration)
-            } else {
-                filed.latest(p)
-            };
-            rev.map(|r| {
-                Ok((
-                    p,
-                    r.vat(&L18),
-                    super::return_payment_deadline(ctx, org, cal, p, count)?,
-                ))
-            })
-        })
-        .collect()
+/// Line 18 of a filed return and the last day of its payment.
+struct FiledLiability {
+    period: Period,
+    amount: Amount,
+    due: Date,
 }
 
 /// Posted calculations other than `skip` dated through `date`: their underpayment and fine.
 fn earlier_corrections(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     date: Date,
     skip: Option<AnyDocRef>,
@@ -249,8 +225,7 @@ fn earlier_corrections(
             continue;
         }
         let f = super::CorrectionFigures::F;
-        // saturate: a figure of a saved correction not entered is zero
-        let get = |id| Ok::<_, Error>(d.header.read(id)?.unwrap_or(Amount::ZERO));
+        let get = |id| d.header.read_or_default(id);
         sum += get(f.underpayment)? + get(f.penalty)?;
     }
     Ok(sum)
@@ -261,7 +236,7 @@ fn earlier_corrections(
 /// («(перевірити)» the divisor 365 / 366 in a leap year). `Err` says why the forecast is not
 /// computed, as a note to the accountant.
 fn interest(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     due: Date,
     date: Date,
     base: Amount,
@@ -288,7 +263,7 @@ fn interest(
                 "Прогноз пені не розраховано: не задано облікову ставку НБУ (норма «Облікова ставка НБУ»)",
             ));
         };
-        let year_days: i64 = if kernel::dates::is_leap_year(d.year()) {
+        let year_days: i64 = if module_sdk_ledger::kernel::dates::is_leap_year(d.year()) {
             366
         } else {
             365
@@ -307,18 +282,26 @@ fn interest(
 /// supplies its п. 200¹.3 ПКУ amount and line 18.2 reduction, and does not count among the
 /// «earlier» calculations.
 pub fn plan(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     period: Period,
     date: Date,
     doc: Option<&Document>,
 ) -> Result<Plan> {
-    let filed = Filed::load(ctx, org, doc.map(|d| AnyDocRef(d.id)))?;
-    let cal = NormCalendar::load(ctx)?;
-    // Counts the days of payment from the unmoved deadline unless the policy says otherwise.
-    let count = PaymentCount::of_policy(&ctx.policy(org, date)?)?;
-    let deadline = super::return_filing_deadline(ctx, org, &cal, period)?;
-    let Some(rev) = filed.latest(period).cloned() else {
+    let correction = Correction {
+        ctx,
+        org,
+        period,
+        clarified: ClarifiedPeriod::load(ctx, org, period)?,
+        date,
+        doc,
+        filed: Filed::load(ctx, org, doc.map(|d| AnyDocRef(d.id)))?,
+        cal: NormCalendar::load(ctx)?,
+        // Counts the days of payment from the unmoved deadline unless the policy says otherwise.
+        count: PaymentCount::of_policy(&ctx.policy(org, date)?)?,
+    };
+    let deadline = super::return_filing_deadline(ctx, org, &correction.cal, period)?;
+    let Some(rev) = correction.filed.latest(period) else {
         return Ok(none_plan(
             period,
             date,
@@ -329,32 +312,321 @@ pub fn plan(
             ),
         ));
     };
-    let sea_amount = match doc {
-        Some(d) => d
-            .header
-            .read(VatCorrectionHeader::F.sea_amount)?
-            .filter(|a| a.is_positive()),
-        None => None,
-    };
-    let corrected = declaration::month(
-        ctx,
-        org,
-        period,
-        &filed,
-        &MonthInput {
-            sea_amount,
-            sea_day: Some(date),
-            r16_2: Some(rev.vat(&L16_2)),
-            clamp: true,
-            sea_closed: None,
-        },
-    )?;
-    let after = declaration::lines_of(&corrected.figures, &corrected.totals);
+    correction.plan_against(rev, deadline)
+}
+
+/// The calculation of a filed period: what it reads the figures of the plan from.
+struct Correction<'a> {
+    ctx: &'a dyn module_sdk_ledger::PostingReads,
+    org: &'a Id,
+    period: Period,
+    clarified: ClarifiedPeriod,
+    date: Date,
+    doc: Option<&'a Document>,
+    filed: Filed,
+    cal: NormCalendar,
+    count: PaymentCount,
+}
+
+impl Correction<'_> {
+    /// The plan against `rev`, the latest filed revision of the period.
+    fn plan_against(&self, rev: &Revision, deadline: Date) -> Result<Plan> {
+        let corrected = self.corrected_month(rev)?;
+        let lines = compare_lines(&corrected, rev)?;
+        let d18 = vat_diff(&lines, &L18);
+        let carry_diff = vat_diff(&lines, &L21);
+        let underpayment = d18.max_of(Amount::ZERO);
+        let affected_periods = self.affected_periods(carry_diff);
+        let carry_mode = if !affected_periods.is_empty() {
+            CarryMode::Chain
+        } else if !carry_diff.is_zero() {
+            CarryMode::Routed
+        } else {
+            CarryMode::None
+        };
+
+        let fine = self.fine(underpayment)?;
+        let (interest_forecast, not_computed) = match self.interest_forecast(&fine, underpayment)? {
+            Ok(amount) => (Some(amount), None),
+            Err(why) => (None, Some(why)),
+        };
+        let payments = self.payments(d18, underpayment + fine.amount)?;
+        let unchanged = lines
+            .iter()
+            .all(|l| l.base_diff.is_zero() && l.vat_diff.is_zero());
+        // A month taken in by the return of the first period has no return to file anew.
+        let action = if self.date <= deadline && !self.clarified.taken_in {
+            Action::New
+        } else if unchanged {
+            Action::None
+        } else {
+            Action::Correction
+        };
+
+        let mut plan = Plan {
+            period: self.period,
+            date: self.date,
+            deadline,
+            action,
+            filed: Some(PlanFiled {
+                source: rev.source,
+                file_name: rev.submission.file_name.clone(),
+                document: rev.document,
+                filed_at: rev.submission.d_fill,
+            }),
+            lines,
+            underpayment,
+            overpayment: (-d18).max_of(Amount::ZERO),
+            carry_diff,
+            carry_mode,
+            routed_amount: if carry_mode == CarryMode::Routed {
+                carry_diff
+            } else {
+                Amount::ZERO
+            },
+            affected_periods,
+            penalty_rate: fine.rate,
+            penalty: fine.amount,
+            penalty_note: fine.note,
+            interest_forecast,
+            payment_shortfall: payments.shortfall,
+            unpaid_liabilities: payments.unpaid_liabilities,
+            liability_reduction: payments.liability_reduction,
+            sea_amount: corrected.totals.sea,
+            already_corrected: rev.source == Source::Correction,
+            basis: rev.describe(self.ctx)?,
+            notes: Notices::default(),
+            d2: self.storno_layers(&corrected)?,
+            corrected: Some(corrected),
+        };
+        plan.notes = notes_of(&plan, not_computed);
+        Ok(plan)
+    }
+
+    /// The return of the period by the books as they are now.
+    fn corrected_month(&self, rev: &Revision) -> Result<Month> {
+        if self.clarified.taken_in {
+            return Ok(Month::empty(self.period, self.clarified.span));
+        }
+        let sea_amount = match self.doc {
+            Some(d) => d
+                .header
+                .read(VatCorrectionHeader::F.sea_amount)?
+                .filter(|a| a.is_positive()),
+            None => None,
+        };
+        declaration::month(
+            self.ctx,
+            self.org,
+            self.period,
+            &self.filed,
+            &MonthInput {
+                sea_amount,
+                sea_day: Some(self.date),
+                r16_2: Some(rev.vat(&L16_2)),
+                clamp: true,
+                sea_closed: None,
+            },
+        )
+    }
+
+    /// The chain of the next filed periods whose line 18 or 20.2 the change of line 21 reaches
+    /// (розд. VI п. 5–6).
+    fn affected_periods(&self, carry_diff: Amount) -> Vec<Period> {
+        let mut affected = Vec::new();
+        let mut carry = carry_diff;
+        let mut period = self.period.next();
+        while !carry.is_zero() {
+            let Some(rev) = self.filed.for_carry(period) else {
+                break;
+            };
+            let (r18, r20_2, r21) = rerun(rev, rev.vat(&L16_1) + carry);
+            if r18 == rev.vat(&L18) && r20_2 == rev.vat(&L20_2) {
+                break;
+            }
+            affected.push(period);
+            carry = r21 - rev.vat(&L21);
+            period = period.next();
+        }
+        affected
+    }
+
+    /// The fine of п. 50.1 ПКУ and its relief.
+    fn fine(&self, underpayment: Amount) -> Result<Fine> {
+        let relief = relief(self.ctx, self.date)?;
+        let rate = module_sdk_ledger::norms::keys::TAX_SELF_CORRECTION_PENALTY_RATE
+            .on(self.ctx, self.date)?;
+        let relieved = relief.is_some();
+        if !underpayment.is_positive() {
+            return Ok(Fine {
+                rate: Share::ZERO,
+                amount: Amount::ZERO,
+                note: "Податкові зобов'язання не занижено: штраф не нараховується".into(),
+                relieved,
+            });
+        }
+        Ok(match relief {
+            Some(note) => Fine {
+                rate: Share::ZERO,
+                amount: Amount::ZERO,
+                note,
+                relieved,
+            },
+            // The fine to the kopeck, line 18.1 in whole hryvnias (п. 4 розд. III Порядку № 21).
+            None => Fine {
+                rate,
+                amount: round(underpayment.part(rate, Rounding::Kopeck)),
+                note: format!(
+                    "Штраф {} % суми недоплати (п. 50.1 ПКУ пп. «а»): сплатити до подання уточнюючого розрахунку",
+                    rate.percent_value().normalize()
+                ),
+                relieved,
+            },
+        })
+    }
+
+    /// [`interest`] on the underpayment with its fine; none under the relief.
+    fn interest_forecast(
+        &self,
+        fine: &Fine,
+        underpayment: Amount,
+    ) -> Result<std::result::Result<Amount, &'static str>> {
+        if fine.relieved {
+            return Ok(Ok(Amount::ZERO));
+        }
+        let due =
+            super::return_payment_deadline(self.ctx, self.org, &self.cal, self.period, self.count)?;
+        interest(self.ctx, due, self.date, underpayment + fine.amount)
+    }
+
+    /// What was paid through the day against the calculation: `d18` is the change of line 18, and
+    /// `to_pay` the underpayment with its fine, paid before the filing (п. 50.1 пп. «а», an
+    /// estimate).
+    fn payments(&self, d18: Amount, to_pay: Amount) -> Result<Payments> {
+        let liabilities = self.filed_liabilities(|filed, period| filed.latest(period))?;
+        let paid_total = paid(self.ctx, self.org, self.date)?;
+        // The returns as filed; the calculations filed since are counted by their underpayment.
+        let due: Amount = self
+            .filed_liabilities(|filed, period| {
+                filed
+                    .of(period)
+                    .into_iter()
+                    .find(|r| r.source == Source::Declaration)
+            })?
+            .iter()
+            .filter(|l| l.due <= self.date)
+            .map(|l| l.amount)
+            .sum();
+        let itself = self.doc.map(|d| AnyDocRef(d.id));
+        let earlier = earlier_corrections(self.ctx, self.org, self.date, itself)?;
+        let free = (paid_total - due - earlier).max_of(Amount::ZERO);
+        let shortfall = (to_pay - free).max_of(Amount::ZERO);
+        if !d18.is_negative() {
+            return Ok(Payments {
+                shortfall,
+                unpaid_liabilities: Amount::ZERO,
+                liability_reduction: Amount::ZERO,
+            });
+        }
+
+        // Line 18.2: the unpaid liabilities of the period, payments covering the oldest first.
+        let mut unpaid_liabilities = Amount::ZERO;
+        let mut rest = paid_total;
+        for l in &liabilities {
+            let covered = l.amount.min_of(rest.max_of(Amount::ZERO));
+            rest -= covered;
+            if l.period == self.period {
+                unpaid_liabilities = l.amount - covered;
+            }
+        }
+        let mut liability_reduction = (-d18).min_of(unpaid_liabilities);
+        if let Some(doc) = self.doc
+            && let Some(asked) = doc
+                .header
+                .read(VatCorrectionHeader::F.liability_reduction)?
+            && asked.is_positive()
+        {
+            liability_reduction = liability_reduction.min_of(asked);
+        }
+        Ok(Payments {
+            shortfall,
+            unpaid_liabilities,
+            liability_reduction,
+        })
+    }
+
+    /// Line 18 of the filed periods, oldest first, by the revision that `revision_of` picks (a
+    /// period without one is left out, and so is a month inside another return: its file is not
+    /// marked as filed, and that return declares its operations).
+    fn filed_liabilities(
+        &self,
+        revision_of: impl for<'f> Fn(&'f Filed, Period) -> Option<&'f Revision>,
+    ) -> Result<Vec<FiledLiability>> {
+        let mut periods: Vec<Period> = self.filed.revisions.iter().map(|r| r.period).collect();
+        periods.sort();
+        periods.dedup();
+
+        let mut out = Vec::new();
+        for period in periods {
+            let Some(rev) = revision_of(&self.filed, period) else {
+                continue;
+            };
+            if matches!(
+                vat_return_of_month(self.ctx, self.org, period)?,
+                ReturnOfMonth::InsideOf(_)
+            ) {
+                continue;
+            }
+            out.push(FiledLiability {
+                period,
+                amount: rev.vat(&L18),
+                due: super::return_payment_deadline(
+                    self.ctx, self.org, &self.cal, period, self.count,
+                )?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Д2: the storno rows of the layers.
+    fn storno_layers(&self, corrected: &Month) -> Result<Vec<Layer>> {
+        let filed_rows = merged_rows(
+            self.filed.annexes_of(self.period, D2_FORMS, false),
+            D2_TABLE,
+        )?;
+        let corrected_rows: Vec<TableRow> = corrected.layers.iter().map(Layer::row).collect();
+        Ok(storno(&filed_rows, &corrected_rows)
+            .iter()
+            .filter_map(Layer::from_row)
+            .collect())
+    }
+}
+
+/// The fine of a calculation, with the note that explains it.
+struct Fine {
+    rate: Share,
+    amount: Amount,
+    note: String,
+    /// Neither the fine nor the interest is charged on the day ([`relief`]).
+    relieved: bool,
+}
+
+/// What the payments through the day of the calculation leave unpaid.
+struct Payments {
+    /// The part of the underpayment and its fine to be paid before the filing.
+    shortfall: Amount,
+    /// Line 18.2 ([`Plan::unpaid_liabilities`], [`Plan::liability_reduction`]).
+    unpaid_liabilities: Amount,
+    liability_reduction: Amount,
+}
+
+/// Every line of the return of the period: as filed and as the books give it now.
+fn compare_lines(corrected: &Month, rev: &Revision) -> Result<Vec<PlanLine>> {
     let mut lines = Vec::new();
-    for l in &after {
+    for l in declaration::lines_of(&corrected.figures, &corrected.totals) {
         let code = Line::parse(&l.code)
             .map_err(|e| Error::internal(format!("рядок декларації з ПДВ «{}»: {e}", l.code)))?;
-        let (b, v) = rev.line(&code);
+        let (base_before, vat_before) = rev.line(&code);
         let base_after = if l.tag_base.is_some() {
             l.base
         } else {
@@ -362,145 +634,40 @@ pub fn plan(
         };
         lines.push(PlanLine {
             code,
-            label: l.label.clone(),
-            base_before: b,
+            label: l.label,
+            base_before,
             base_after,
-            base_diff: base_after - b,
-            vat_before: v,
+            base_diff: base_after - base_before,
+            vat_before,
             vat_after: l.vat,
-            vat_diff: l.vat - v,
+            vat_diff: l.vat - vat_before,
         });
     }
-    let diff = |code: &Line| {
-        lines
-            .iter()
-            .find(|l| l.code == *code)
-            .map(|l| l.vat_diff)
-            // saturate: a line the correction does not change is zero
-            .unwrap_or(Amount::ZERO)
-    };
-    let d18 = diff(&L18);
-    let d21 = diff(&L21);
-    let underpayment = d18.max_of(Amount::ZERO);
-    let overpayment = (-d18).max_of(Amount::ZERO);
-    // The chain of the next filed periods (розд. VI п. 5–6).
-    let mut affected = Vec::new();
-    let mut carry = d21;
-    let mut q = period.next();
-    while !carry.is_zero() {
-        let Some(rq) = filed.for_carry(q) else {
-            break;
-        };
-        let (r18, r20_2, r21) = rerun(rq, rq.vat(&L16_1) + carry);
-        if r18 != rq.vat(&L18) || r20_2 != rq.vat(&L20_2) {
-            affected.push(q);
-            carry = r21 - rq.vat(&L21);
-            q = q.next();
-        } else {
-            break;
-        }
+    Ok(lines)
+}
+
+/// The change of column Б of a line; a line the return does not have does not change.
+fn vat_diff(lines: &[PlanLine], code: &Line) -> Amount {
+    match lines.iter().find(|l| l.code == *code) {
+        Some(line) => line.vat_diff,
+        None => Amount::ZERO,
     }
-    let carry_mode = if !affected.is_empty() {
-        CarryMode::Chain
-    } else if !d21.is_zero() {
-        CarryMode::Routed
-    } else {
-        CarryMode::None
-    };
-    // The fine and its relief.
-    let relief = relief(ctx, date)?;
-    let rate = engine::norms::keys::TAX_SELF_CORRECTION_PENALTY_RATE.on(ctx, date)?;
-    let (penalty_rate, penalty, penalty_note) = match (&relief, underpayment.is_positive()) {
-        (Some(note), true) => (Share::ZERO, Amount::ZERO, note.clone()),
-        // The fine to the kopeck, line 18.1 in whole hryvnias (п. 4 розд. III Порядку № 21).
-        (None, true) => (
-            rate,
-            round(underpayment.part(rate, Rounding::Kopeck)),
-            format!(
-                "Штраф {} % суми недоплати (п. 50.1 ПКУ пп. «а»): сплатити до подання уточнюючого розрахунку",
-                rate.percent_value().normalize()
-            ),
-        ),
-        (_, false) => (
-            Share::ZERO,
-            Amount::ZERO,
-            "Податкові зобов'язання не занижено: штраф не нараховується".into(),
-        ),
-    };
-    let interest_forecast = if relief.is_some() {
-        Ok(Amount::ZERO)
-    } else {
-        let due = super::return_payment_deadline(ctx, org, &cal, period, count)?;
-        interest(ctx, due, date, underpayment + penalty)?
-    };
-    // Payment before the filing (п. 50.1 пп. «а»), an estimate.
-    let liabilities = filed_liabilities(ctx, org, &cal, count, &filed, false)?;
-    let paid_total = paid(ctx, org, date)?;
-    // The returns as filed; the calculations filed since are counted by their underpayment.
-    let due: Amount = filed_liabilities(ctx, org, &cal, count, &filed, true)?
-        .iter()
-        .filter(|(_, _, deadline)| *deadline <= date)
-        .map(|(_, l, _)| *l)
-        .sum();
-    let earlier = earlier_corrections(ctx, org, date, doc.map(|d| AnyDocRef(d.id)))?;
-    let free = paid_total - due - earlier;
-    let payment_shortfall =
-        (underpayment + penalty - free.max_of(Amount::ZERO)).max_of(Amount::ZERO);
-    // Line 18.2: the unpaid liabilities of the period, payments covering the oldest first.
-    let mut unpaid_liabilities = Amount::ZERO;
-    let mut liability_reduction = Amount::ZERO;
-    if d18.is_negative() {
-        let mut rest = paid_total;
-        for (p, l, _) in &liabilities {
-            let covered = l.min_of(rest.max_of(Amount::ZERO));
-            rest -= covered;
-            if *p == period {
-                unpaid_liabilities = *l - covered;
-            }
-        }
-        liability_reduction = (-d18).min_of(unpaid_liabilities);
-        if let Some(d) = doc
-            && let Some(asked) = d.header.read(VatCorrectionHeader::F.liability_reduction)?
-            && asked.is_positive()
-        {
-            liability_reduction = liability_reduction.min_of(asked);
-        }
-    }
-    let action = if date <= deadline {
-        Action::New
-    } else if lines
-        .iter()
-        .all(|l| l.base_diff.is_zero() && l.vat_diff.is_zero())
-    {
-        Action::None
-    } else {
-        Action::Correction
-    };
-    let already_corrected = rev.source == Source::Correction;
-    let basis = rev.describe(ctx)?;
-    // Д2: the storno rows of the layers
-    let filed_rows = crate::vat_return::domain::tables::merged_rows(
-        filed.annexes_of(period, D2_FORMS, false),
-        crate::vat_return::domain::layers::D2_TABLE,
-    )?;
-    let corrected_rows: Vec<crate::vat_return::domain::tables::TableRow> =
-        corrected.layers.iter().map(Layer::row).collect();
-    let d2: Vec<Layer> = crate::vat_return::domain::tables::storno(&filed_rows, &corrected_rows)
-        .iter()
-        .filter_map(Layer::from_row)
-        .collect();
+}
+
+/// The notes to the plan; `not_computed` says why the interest is not forecast.
+fn notes_of(plan: &Plan, not_computed: Option<&'static str>) -> Notices {
     let mut notes = Notices::default();
-    if action == Action::New {
+    if plan.action == Action::New {
         notes.put(Notice::new(
             VatReturnNotice::CorrectionByNewReturn,
             format!(
                 "До граничного строку подання ({}) помилку виправляють звітною новою декларацією, без штрафу (п. 50.1 ПКУ)",
-                ua_date(deadline)
+                ua_date(plan.deadline)
             ),
         ));
     }
-    if carry_mode == CarryMode::Chain {
-        let names: Vec<String> = affected.iter().map(|p| p.label_ua()).collect();
+    if plan.carry_mode == CarryMode::Chain {
+        let names: Vec<String> = plan.affected_periods.iter().map(|p| p.label_ua()).collect();
         notes.put(Notice::new(
             VatReturnNotice::CorrectionChain,
             format!(
@@ -509,69 +676,42 @@ pub fn plan(
             ),
         ));
     }
-    if carry_mode == CarryMode::Routed {
+    if plan.carry_mode == CarryMode::Routed {
         notes.put(Notice::new(
             VatReturnNotice::CorrectionRouted,
             format!(
                 "Різниця рядка 21 ({}) включається до рядка 16.2 декларації за {} (розд. VI п. 5 Порядку № 21)",
-                plain(d21),
-                Period::of(date).label_ua()
+                plain(plan.carry_diff),
+                Period::of(plan.date).label_ua()
             ),
         ));
     }
-    if payment_shortfall.is_positive() {
+    if plan.payment_shortfall.is_positive() {
         notes.put(Notice::new(
             VatNotice::CorrectionPaymentShortfall,
-            shortfall_text(payment_shortfall),
+            shortfall_text(plan.payment_shortfall),
         ));
     }
-    // Not computed: the note says why.
-    let interest_forecast = match interest_forecast {
-        Ok(amount) => Some(amount),
-        Err(why) => {
-            notes.put(Notice::new(
-                VatReturnNotice::CorrectionInterestNotComputed,
-                why,
-            ));
-            None
-        }
-    };
-    Ok(Plan {
-        period,
-        date,
-        deadline,
-        action,
-        filed: Some(PlanFiled {
-            source: rev.source,
-            file_name: rev.submission.file_name.clone(),
-            document: rev.document,
-            filed_at: rev.submission.d_fill,
-        }),
-        lines,
-        underpayment,
-        overpayment,
-        carry_diff: d21,
-        carry_mode,
-        routed_amount: if carry_mode == CarryMode::Routed {
-            d21
-        } else {
-            Amount::ZERO
-        },
-        affected_periods: affected,
-        penalty_rate,
-        penalty,
-        penalty_note,
-        interest_forecast,
-        payment_shortfall,
-        unpaid_liabilities,
-        liability_reduction,
-        sea_amount: corrected.totals.sea,
-        already_corrected,
-        basis,
-        notes,
-        d2,
-        corrected: Some(corrected),
-    })
+    if let Some((month, sea)) = plan
+        .corrected
+        .as_ref()
+        .and_then(|m| m.sea_by_books.map(|sea| (m, sea)))
+    {
+        notes.put(Notice::new(
+            VatReturnNotice::CorrectionSeaAmountByBooks,
+            sea.text(
+                month.totals.r19,
+                "в уточнюючий розрахунок («Сума за п. 200¹.3 ПКУ на момент подання»)",
+            ),
+        ));
+    }
+    if let Some(why) = not_computed {
+        notes.put(Notice::new(
+            VatReturnNotice::CorrectionInterestNotComputed,
+            why,
+        ));
+    }
+    notes
 }
 
 pub(super) fn shortfall_text(a: Amount) -> String {

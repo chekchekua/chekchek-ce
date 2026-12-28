@@ -1,4 +1,5 @@
-//! The `localtax` module's notice catalogue (the frame is `engine::notice`), registered by
+//! The `localtax` module's notice catalogue (the frame is `module_sdk_ledger::notice`), registered
+//! by
 //! [`super::register`]: the remarks of the closing step `localtax.local_taxes`; the warnings of the
 //! water rent and environmental tax calculations and of the land plot and territorial community
 //! cards; and the remarks of the land payment and property tax return packages.
@@ -6,14 +7,14 @@
 //! A missing council rate for a month is the rule `localtax.rate_present` (the rule registry), not
 //! a notice of this catalogue.
 
-use engine::core_catalogs::VEHICLE;
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::core_catalogs::VEHICLE;
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
 use crate::model::catalogs::{COMMUNITY, LAND_PLOT, WATER_SOURCE};
 
 const PKU: &str = "Податковий кодекс України";
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the module `localtax`.
     pub enum LocaltaxNotice {
         /// A plot with no НГО (neither from an extract nor from the region's arable land) or no
@@ -145,6 +146,39 @@ engine::notices! {
                 "Сформуйте уточнюючу декларацію: «з урахуванням уточнень з» — дата виникнення права на новий об'єкт",
             ),
         },
+        /// A clarifying return without the registration number of the filed one: the journal of
+        /// submissions has no receipt with it.
+        CorrectedNumberMissing = "localtax.corrected_number_missing" => NoticeSpec {
+            label: "Уточнююча декларація без реєстраційного номера поданої",
+            kind: NoticeKind::Warning,
+            condition: "Формують уточнюючу декларацію, а в журналі подань немає номера з квитанції \
+                        про прийняття декларації, що уточнюється",
+            norm: NoticeNorm::law(PKU, "п. 50.1"),
+            fix: Fix::method(
+                "regforms.submission.setStatus",
+                "Внесіть у журнал подань номер з квитанції про прийняття декларації",
+            ),
+        },
+        /// Sources of ionizing radiation of the quarter in a return that is not for the community
+        /// where the payer is registered: their annex goes only to that one (пп. 250.2.3 ПКУ).
+        RadiationInOwnReturn = "localtax.radiation_in_own_return" => NoticeSpec {
+            label: "Джерела іонізуючого випромінювання — в іншій декларації",
+            kind: NoticeKind::Info,
+            condition: "За квартал є податок за джерела іонізуючого випромінювання, а декларацію \
+                        формують не за громадою, де платник на обліку",
+            norm: NoticeNorm::law(PKU, "пп. 250.2.3"),
+            fix: Fix::Informational,
+        },
+        /// A clarifying J0303604 with a car bought during the year, declared after the payment date
+        /// of its quarter: рядок 6 has no fine for it, the tax authority may count one.
+        BoughtCarNotFined = "localtax.bought_car_not_fined" => NoticeSpec {
+            label: "Транспортний податок: штраф за автомобіль, придбаний протягом року",
+            kind: NoticeKind::Info,
+            condition: "Уточнююча декларація додає автомобіль, зареєстрований цього року, а строк \
+                        сплати авансового внеску за його квартал минув",
+            norm: NoticeNorm::law(PKU, "п. 50.1, 124.1, пп. 267.6.4"),
+            fix: Fix::Informational,
+        },
         /// An object with a month that has no council rate, in a calculation, a calculation report
         /// or the МПЗ: the object is not calculated (the closing stops by the rule
         /// `localtax.rate_present`, and the return is not built).
@@ -158,6 +192,33 @@ engine::notices! {
             fix: Fix::catalog(
                 COMMUNITY,
                 "Додайте рішення ради зі ставкою в довідник «Територіальні громади»",
+            ),
+        },
+        /// The organization held agricultural plots in the year and the calculation of the liability
+        /// is not posted: the difference that increases the tax of the annual return is unknown.
+        MinimumTaxCalcMissing = "localtax.minimum_tax_calc_missing" => NoticeSpec {
+            label: "Немає розрахунку мінімального податкового зобов'язання за рік",
+            kind: NoticeKind::Warning,
+            condition: "Організація мала в році ділянки сільськогосподарських угідь, а розрахунок \
+                        мінімального податкового зобов'язання за рік не проведено",
+            norm: NoticeNorm::law(PKU, "ст. 38-1, п. 141.9, 177.14, 297-1.1"),
+            fix: Fix::document(
+                "localtax.minimum_tax_calc",
+                "Складіть «Розрахунок мінімального податкового зобов'язання» на 31 грудня, натисніть \
+                 «Заповнити за даними обліку», вкажіть частку сільськогосподарського товаровиробництва \
+                 й проведіть",
+            ),
+        },
+        /// The cards of the plots changed after the calculation of the year was posted.
+        MinimumTaxPlotsChanged = "localtax.minimum_tax_plots_changed" => NoticeSpec {
+            label: "Ділянки змінено після розрахунку мінімального податкового зобов'язання",
+            kind: NoticeKind::Warning,
+            condition: "Мінімальне податкове зобов'язання за картками ділянок не дорівнює сумі \
+                        проведеного розрахунку за рік",
+            norm: NoticeNorm::law(PKU, "ст. 38-1"),
+            fix: Fix::document(
+                "localtax.minimum_tax_calc",
+                "Відкрийте розрахунок за рік, натисніть «Заповнити за даними обліку» і проведіть знову",
             ),
         },
         /// A year before 2015 with a car: there was no transport tax.

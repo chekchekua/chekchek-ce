@@ -1,15 +1,15 @@
-//! The module's implementation of `engine::stock::RetailPricing`. A shop at sale prices is an
-//! element of `retail.store` of the organization on the warehouse with `priceAccounting = SALE`
-//! (the default of the field). Its goods are on 282 at sale prices, with the trade markup on 285
-//! (Інструкція 291, субрах. 282, 285; П(С)БО 9 п. 22), in `retail.stock`, and its prices are in
+//! The module's implementation of `module_sdk_ledger::stock::RetailPricing`. A shop at sale prices
+//! is an element of `retail.store` of the organization on the warehouse with `priceAccounting =
+//! SALE` (the default of the field). Its goods are on 282 at sale prices, with the trade markup on
+//! 285 (Інструкція 291, субрах. 282, 285; П(С)БО 9 п. 22), in `retail.stock`, and its prices are in
 //! `retail.prices`. When another module's document receives goods into the shop, the goods already
 //! there are revalued and the new price is recorded by the code of «Передача товарів у магазин»
 //! ([`StoreReceipt`]).
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::{RetailPricing, SaleStore, ShopLine};
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{RetailPricing, SaleStore, ShopLine};
+use module_sdk_ledger::typed::{Kind, Ref};
 
 use crate::documents::retail_transfer_in::StoreReceipt;
 use crate::model::catalogs::{PriceAccounting, RetailStore, RetailStoreData};
@@ -20,7 +20,9 @@ pub struct Shops;
 
 /// The card of a stored store (a blank value reads as none; a malformed one gives the error of its
 /// field).
-fn card(store: &CatalogItem) -> Result<<RetailStoreData as engine::typed::FieldSet>::Draft> {
+fn card(
+    store: &CatalogItem,
+) -> Result<<RetailStoreData as module_sdk_ledger::typed::FieldSet>::Draft> {
     store.data_draft::<RetailStoreData>().strict()
 }
 
@@ -47,7 +49,7 @@ fn sale_stores(ctx: &dyn PostingReads, org: &Id) -> Result<Vec<CatalogItem>> {
 impl RetailPricing for Shops {
     fn sale_store(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         warehouse: &Ref<Warehouse>,
     ) -> Result<Option<SaleStore>> {
@@ -84,7 +86,7 @@ impl RetailPricing for Shops {
 
     fn retail_price(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         warehouse: &Ref<Warehouse>,
         item: &Ref<Item>,
@@ -96,9 +98,9 @@ impl RetailPricing for Shops {
     fn receipt(
         &self,
         ctx: &PostingCtx<'_>,
-        doc: engine::stock::StoreReceiptDoc<'_>,
+        doc: module_sdk_ledger::stock::StoreReceiptDoc<'_>,
         store: &SaleStore,
-    ) -> Result<Box<dyn engine::stock::StoreReceipt>> {
+    ) -> Result<Box<dyn module_sdk_ledger::stock::StoreReceipt>> {
         Ok(Box::new(StoreReceipt::for_store(
             ctx,
             doc.doc(),
@@ -107,7 +109,7 @@ impl RetailPricing for Shops {
     }
 }
 
-impl engine::stock::StoreReceipt for StoreReceipt {
+impl module_sdk_ledger::stock::StoreReceipt for StoreReceipt {
     fn revalue(
         &mut self,
         ctx: &PostingCtx<'_>,

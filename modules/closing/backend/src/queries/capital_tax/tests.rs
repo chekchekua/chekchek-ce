@@ -1,7 +1,7 @@
 use super::*;
 
 fn d(s: &str) -> NaiveDate {
-    kernel::parse_date(s).unwrap()
+    module_sdk_ledger::kernel::parse_date(s).unwrap()
 }
 
 #[test]
@@ -86,19 +86,19 @@ fn appendix_elements_and_rows() {
         CapitalTaxCharge::default()
             .account_for(WithdrawalKind::Dividends)
             .code(),
-        engine::acc::INCOME_TAX_ORDINARY.code()
+        module_sdk_ledger::acc::INCOME_TAX_ORDINARY.code()
     );
     // «власний капітал» applies to the dividends only.
     let equity = CapitalTaxCharge::Equity;
     assert_eq!(
         equity.account_for(WithdrawalKind::Dividends).code(),
-        engine::acc::PROFIT_USED.code()
+        module_sdk_ledger::acc::PROFIT_USED.code()
     );
     for kind in WithdrawalKind::ALL {
         if *kind != WithdrawalKind::Dividends {
             assert_eq!(
                 equity.account_for(*kind).code(),
-                engine::acc::INCOME_TAX_ORDINARY.code(),
+                module_sdk_ledger::acc::INCOME_TAX_ORDINARY.code(),
                 "{kind:?}"
             );
             assert!(equity.overridden_for(*kind));

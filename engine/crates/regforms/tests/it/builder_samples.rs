@@ -41,10 +41,10 @@ fn sample_text(code: &str) -> String {
         .0
 }
 
-const SAMPLES: [&str; 19] = [
+const SAMPLES: [&str; 20] = [
     "F0103309", "J0100130", "J0200126", "J0200526", "J0500110", "J0510110", "J0510410", "J0500111",
     "J0510111", "J0510411", "J0900108", "J0900207", "J0900904", "J0901005", "J0901107", "J0901205",
-    "J1201016", "J1201216", "J3001005",
+    "J1201016", "J1201216", "J3001005", "F3001005",
 ];
 
 fn num(n: &xml::Node, tag: &str) -> u32 {
@@ -244,6 +244,7 @@ fn taxpayer(kind: TaxpayerKind) -> Taxpayer {
         name: name.into(),
         ipn: "123456789012".into(),
         address: "м. Київ, вул. Прикладна, буд. 1".into(),
+        stat_address: Default::default(),
         zip: "01001".into(),
         phone: String::new(),
         email: String::new(),
@@ -276,6 +277,7 @@ fn request(t: Taxpayer, form: &str, period: ReportPeriod, today: &str) -> FillRe
         sequence: 1,
         submission_key: None,
         previous: None,
+        corrected_receipt: None,
         linked_to: None,
     }
 }
@@ -798,22 +800,22 @@ fn missing_director_name_and_invalid_rnokpp_point_at_the_card() {
 }
 
 #[test]
-fn chief_accountant_rnokpp_is_optional() {
-    // HKBUH: minOccurs="0", the return is valid without it; since the card names an accountant, the
-    // accountant is warned
+fn a_chief_accountant_named_without_the_rnokpp_is_an_error() {
+    // HKBUH: minOccurs="0", so the scheme takes the return without it; but the card names an
+    // accountant, whose number is a requisite of the signature (п. 48.3 ПКУ)
     let mut t = taxpayer(TaxpayerKind::Legal);
     t.accountant_rnokpp.clear();
     let a = vat_with(t, vat_filled());
-    assert!(a.passed(), "{:#?}", a.issues);
-    let w: Vec<_> = a
-        .issues
-        .iter()
-        .filter(|i| i.severity == regforms::Severity::Warning)
-        .collect();
-    assert_eq!(w.len(), 1, "{w:#?}");
-    assert_eq!(w[0].field.as_deref(), Some("organization.accountantRnokpp"));
-    assert!(!a.files[0].xml.contains("<HKBUH>"));
-    // No chief accountant at all (the director keeps the books): no warning.
+    assert!(!a.passed(), "{:#?}", a.issues);
+    let [issue] = a.issues.as_slice() else {
+        panic!("{:#?}", a.issues);
+    };
+    assert_eq!(issue.severity, regforms::Severity::Error);
+    assert_eq!(
+        issue.field.as_deref(),
+        Some("organization.accountantRnokpp")
+    );
+    // No chief accountant at all (the director keeps the books): nothing to say.
     let mut t = taxpayer(TaxpayerKind::Legal);
     t.accountant_name = kernel::SignatoryName::BLANK;
     t.accountant_rnokpp.clear();

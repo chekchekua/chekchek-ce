@@ -1,10 +1,10 @@
-//! The provider of the port `engine::ports::AssignedAdvances`: the assignments of the right to the
-//! goods of an advance we paid a supplier («Відступлення права вимоги», `ADVANCE_ASSIGNOR`) and the
-//! п. 198.5 ПКУ liabilities they owe on a later credit of that advance. The VAT module's incoming
-//! tax invoice books those of an assignment in the locked period.
+//! The provider of the port `module_sdk_ledger::ports::AssignedAdvances`: the assignments of the
+//! right to the goods of an advance we paid a supplier («Відступлення права вимоги»,
+//! `ADVANCE_ASSIGNOR`) and the п. 198.5 ПКУ liabilities they owe on a later credit of that advance.
+//! The VAT module's incoming tax invoice books those of an assignment in the locked period.
 
-use engine::ports::{AdvanceCredit, AssignedAdvanceCharge, AssignedAdvances};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{AdvanceCredit, AssignedAdvanceCharge, AssignedAdvances};
+use module_sdk_ledger::prelude::*;
 
 /// [`AssignedAdvances`] over the documents «Відступлення права вимоги».
 pub struct ClaimAssignments;

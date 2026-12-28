@@ -11,12 +11,12 @@
 //! is the month of the last shipment to «Бета-Опт» as a period, for the payment across the year
 //! boundary (`beta.shipped` keeps the month).
 
-use engine::acc;
-use engine::analytics::CostAddress;
-use engine::demo::{Demo, DemoPart, amount_of, id_in, id_of};
-use engine::kinds::{Contract, Counterparty, ExpenseItem, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::demo::{Demo, DemoPart, amount_of, id_in, id_of};
+use module_sdk_ledger::kinds::{Contract, Counterparty, ExpenseItem, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use serde::Serialize;
 
 use super::{
@@ -136,7 +136,7 @@ fn policy(demo: &mut Demo<'_, '_>) -> Result<()> {
     // (`policy.sections`), not a body of fields
     demo.push(
         "policy.sections",
-        json!({"section": engine::stock::accounts::POLICY_KEY, "value": {"goodsRevenue": "702"}}),
+        json!({"section": module_sdk_ledger::stock::accounts::POLICY_KEY, "value": {"goodsRevenue": "702"}}),
     )
 }
 

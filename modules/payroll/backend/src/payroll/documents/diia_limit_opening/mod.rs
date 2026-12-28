@@ -21,25 +21,26 @@ pub mod print {
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::app::{ItemRef, Menu};
-use engine::kinds::Employee;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
+use crate::hr::paid_in_month;
 use crate::payroll::rules::notices::PayrollDocNotice as N;
-use engine::typed::{
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, Kind, NoFields, Ref, TableId,
     TypedRow,
 };
-use engine::{Placement, Visibility};
+use module_sdk_ledger::{Placement, Visibility};
 
-use engine::people::EMPLOYED_ON;
-
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Дохід спеціалістів Дія Сіті до початку обліку».
     pub DiiaLimitOpening = "payroll.diia_limit_opening"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     DiiaLimitOpening => header = NoFields, tables = DiiaLimitOpeningTables, totals = DiiaLimitOpeningTotals
 );
 
@@ -52,9 +53,8 @@ pub struct DiiaLimitOpeningLine {
     #[field(party(role = EMPLOYEE),
         label = "Працівник",
         choice(
-            EMPLOYED_ON.by_context(ChoiceContextKey::Date)
-                .soft()
-                .message("Працівник «{value}» не працює в організації у перший день обліку; гіг-спеціаліста вносять і без трудового договору")
+            paid_in_month()
+                .message("«{value}» у перший місяць обліку не працює в організації й не має чинного гіг-контракту чи договору ЦПХ")
         )
     )]
     pub employee: Ref<Employee>,
@@ -89,13 +89,17 @@ impl DocumentType for DiiaLimitOpeningType {
             "Дохід спеціалістів Дія Сіті до початку обліку (ліміт 240 000 €)",
             "Дохід Дія Сіті до початку обліку",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("ВДЛ-")
         .printable()
         .tables_of::<DiiaLimitOpeningTables>()
     }
 
-    fn fill(&self, _ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let f = DiiaLimitOpeningLine::F;
         let mut total = Amount::ZERO;
         for r in doc.rows(ROWS.name()) {
@@ -111,11 +115,11 @@ impl DocumentType for DiiaLimitOpeningType {
     /// not by today.
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
-        if let Some(first) = engine::closing::accounting_start(ctx, &doc.org)? {
+        if let Some(first) = module_sdk_ledger::closing::accounting_start(ctx, &doc.org)? {
             doc.date = first;
         }
         Ok(())
@@ -123,22 +127,22 @@ impl DocumentType for DiiaLimitOpeningType {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
-        if phase != engine::document::Phase::Edit {
+        if phase != Phase::Edit {
             return Ok(());
         }
-        if let Some(first) = engine::closing::accounting_start(ctx, &doc.org)?
+        if let Some(first) = module_sdk_ledger::closing::accounting_start(ctx, &doc.org)?
             && first != doc.date
         {
             out.notice(Notice::on(N::DiiaLimitOpeningNotStartDate, FieldError::new(
                 "date",
                 format!(
                     "Дата вступних даних — перший день обліку в програмі ({}): дохід до цієї дати не повинен бути також у документах програми",
-                    kernel::format_date_ua(first)
+                    module_sdk_ledger::kernel::format_date_ua(first)
                 ),
             )));
         }
@@ -151,23 +155,23 @@ impl DocumentType for DiiaLimitOpeningType {
         &self,
         ctx: &dyn PostingReads,
         doc: &Document,
-        phase: engine::document::Phase,
+        phase: module_sdk_ledger::document::Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
-        if phase != engine::document::Phase::Commit || !out.shows_warnings() {
+        if phase != Phase::Commit || !out.shows_warnings() {
             return Ok(());
         }
         // The document makes no movements, but the core's period lock judges every document by its
         // date, with no exception for documents without movements. If the month is already closed,
         // the warning says how to enter the document (the documentation, «Обмеження»).
         let month = Period::of(doc.date);
-        if engine::closing::recorded_closed_months(ctx, &doc.org)?.contains(&month) {
+        if module_sdk_ledger::closing::recorded_closed_months(ctx, &doc.org)?.contains(&month) {
             out.notice(Notice::on(N::DiiaLimitOpeningClosedMonth, FieldError::new(
                 "date",
                 format!(
                     "{} уже закрито. Якщо дата заборони змін — не раніше {}, документ не запишеться, хоча рухів він не робить: тимчасово зніміть дату заборони змін («Налаштування» → «Дата заборони змін»), запишіть і проведіть документ, потім поверніть дату",
                     capitalize(&month.label_ua()),
-                    kernel::format_date_ua(doc.date)
+                    module_sdk_ledger::kernel::format_date_ua(doc.date)
                 ),
             )));
         }
@@ -290,19 +294,21 @@ pub fn register(m: &mut ModuleBuilder<'_>) {
         .typed::<DiiaLimitOpening>()
         .restricted()
         .invariants();
-    m.contribute::<engine::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
+    m.contribute::<module_sdk_ledger::access::Grants>(OPENING_TO_MANUAL_ENTRIES);
     // «Зарплата» → «Документи», a resident only
     m.menu(Menu::place(
         ItemRef::of::<DiiaLimitOpening>(),
-        Placement::new("payroll", "documents", 45)
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        Placement::new("payroll", "documents", 45).visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::DiiaCityResident,
+        )),
     ));
 }
 
 /// The opening income in the brick of the core «Ручні операції й введення залишків».
-const OPENING_TO_MANUAL_ENTRIES: engine::access::Grant = engine::access::Grant::into_brick(
-    engine::access::bricks::MANUAL_ENTRIES,
-    &[engine::access::Part::doc::<DiiaLimitOpening>(
-        engine::access::Level::Work,
-    )],
-);
+const OPENING_TO_MANUAL_ENTRIES: module_sdk_ledger::access::Grant =
+    module_sdk_ledger::access::Grant::into_brick(
+        module_sdk_ledger::access::bricks::MANUAL_ENTRIES,
+        &[module_sdk_ledger::access::Part::doc::<DiiaLimitOpening>(
+            module_sdk_ledger::access::Level::Work,
+        )],
+    );

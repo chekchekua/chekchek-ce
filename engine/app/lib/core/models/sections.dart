@@ -490,6 +490,10 @@ class SectionSignals {
 /// report, a processor). A dashboard panel names the object it shows.
 typedef MenuObject = ({MenuItemKind kind, String code});
 
+/// Shown for a hidden object whose reason the server did not name (an older
+/// server).
+const notUsedByOrganization = 'Не використовується організацією';
+
 /// What the signed-in user may view, as reported by the server: the menu
 /// objects of every section (`meta.sections {all: true}`). The server leaves
 /// out of the menu what the user cannot view (`READ` of a journal or a catalog,
@@ -503,7 +507,7 @@ typedef MenuObject = ({MenuItemKind kind, String code});
 /// `doc.list` must be viewable, or the server rejects the whole call (1007), so
 /// such a filter goes through [viewableDocuments].
 class MenuAccess {
-  MenuAccess(List<SectionInfo> sections)
+  MenuAccess(this.sections)
     : _objects = {
         for (final s in sections)
           for (final i in s.items) (kind: i.kind, code: i.code),
@@ -520,7 +524,32 @@ class MenuAccess {
               if (i.visible) (kind: i.kind, code: i.code),
       };
 
+  /// Every section of the menu with every item the user may view, also those the
+  /// organization does not use (`visible: false`).
+  final List<SectionInfo> sections;
+
   final Set<MenuObject> _objects;
+
+  /// The section [code], also one the organization does not use.
+  SectionInfo? section(String code) =>
+      sections.where((s) => s.code == code).firstOrNull;
+
+  /// Why [object] is not in the menu of the organization, and what to switch on
+  /// («Не застосовується: …; увімкніть у картці організації: «…»»): the hint of
+  /// its hidden item, else the reason of its hidden section. `null` if the
+  /// object applies or the user may not view it.
+  String? whyHidden(MenuObject object) {
+    if (applies(object)) return null;
+    String? reason;
+    for (final s in sections) {
+      for (final i in s.items) {
+        if (i.kind != object.kind || i.code != object.code) continue;
+        if (!i.visible && i.hint != null) return i.hint;
+        reason ??= s.hiddenReason ?? notUsedByOrganization;
+      }
+    }
+    return reason;
+  }
 
   /// The objects that apply to the organization: visible items of visible
   /// sections in `meta.sections {org, all: true}`. The server marks the others

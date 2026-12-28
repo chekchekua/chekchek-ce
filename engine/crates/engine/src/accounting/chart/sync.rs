@@ -25,6 +25,11 @@
 //!   for a user's sub-account whose code a later reference chart took. The name tells them apart:
 //!   an account seeded by the program has the name from the reference chart; any other name is the
 //!   user's, and the account is left as it is (the warning names it).
+//!
+//! In a build without a module the database was kept with (`engine::platform::modules_seen`), the
+//! subconto kinds that only the database's account has are the ones that module added to the chart
+//! (`ChartPatch::AddSubconto`). They stay and are not a difference ([`expected`]): entries made
+//! without them could not be completed when the module is back.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -39,6 +44,7 @@ use crate::platform::integrity::{
 };
 use crate::platform::ledger::accounts::{Account, AccountKind};
 use crate::platform::ledger::registers::DimFormat;
+use crate::platform::modules_seen;
 use crate::platform::sql;
 
 /// The name of the revised seeder (`sys_core_seeders` keeps `engine.chart_sync@<revision>`).
@@ -252,6 +258,25 @@ pub fn differences(base: &Account, program: &Account) -> Vec<Difference> {
     out
 }
 
+/// The account of the program's chart as the database's account `base` must be: with an `absent`
+/// module, it also has the subconto kinds that only `base` has.
+fn expected(absent: bool, base: &Account, program: Account) -> Account {
+    if !absent {
+        return program;
+    }
+    let subconto = if program.subconto.iter().all(|k| base.subconto.contains(k)) {
+        base.subconto.clone()
+    } else {
+        let own = |k: &&String| !program.subconto.contains(*k);
+        let extra = base.subconto.iter().filter(own);
+        program.subconto.iter().chain(extra).cloned().collect()
+    };
+    Account {
+        subconto,
+        ..program
+    }
+}
+
 /// Whether the program seeded the database's account: it has the name of the reference chart. Any
 /// other name is the user's (a sub-account whose code a later reference chart took), and the
 /// account is not rewritten. A release that renames an account of the reference chart lists its
@@ -376,6 +401,8 @@ fn parent_takes(read: &ReadCtx<'_>, account: &Account) -> Result<bool> {
 pub(crate) fn sync_chart(ctx: &mut WriteCtx<'_>) -> Result<()> {
     let version = ctx.app().version().to_string();
     let revision = reference_revision(ctx.app());
+    let absent = modules_seen::any_absent(ctx.conn(), ctx.app())?;
+
     for program in standard_chart(ctx.app()) {
         match ctx.account(&program.code)? {
             None => {
@@ -403,6 +430,7 @@ pub(crate) fn sync_chart(ctx: &mut WriteCtx<'_>) -> Result<()> {
                 })?;
             }
             Some(base) => {
+                let program = expected(absent, &base, program);
                 let diffs = differences(&base, &program);
                 if diffs.is_empty() || !seeded(&base, &program) || account_used(ctx, &base.code)? {
                     continue;
@@ -410,9 +438,10 @@ pub(crate) fn sync_chart(ctx: &mut WriteCtx<'_>) -> Result<()> {
                 let updated = Account {
                     name: base.name.clone(),
                     parent_code: base.parent_code.clone(),
-                    ..program.clone()
+                    ..program
                 };
                 ctx.upsert_account(&updated)?;
+
                 let app = ctx.app();
                 let changes: Vec<String> = diffs.iter().map(|d| d.text(app)).collect();
                 ctx.audit_entry(crate::audit::AuditEntry {
@@ -493,6 +522,7 @@ impl Invariant for ChartMatchesProgram {
         let read = &ctx.read;
         let app = read.app();
         let chart = read.chart()?;
+        let absent = modules_seen::any_absent(read.conn(), app)?;
         for program in standard_chart(app) {
             let Some(base) = chart.get(&program.code) else {
                 out.push(
@@ -520,6 +550,7 @@ impl Invariant for ChartMatchesProgram {
                 );
                 continue;
             };
+            let program = expected(absent, base, program);
             let diffs = differences(base, &program);
             if diffs.is_empty() {
                 continue;

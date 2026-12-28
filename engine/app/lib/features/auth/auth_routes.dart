@@ -2,7 +2,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/ui/unload_guard.dart';
 
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'login_page/login_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';
 

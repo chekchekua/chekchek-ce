@@ -26,15 +26,15 @@
 //! the ЄРПН state of the calculation and of the invoice, the documents in the books, the kind and
 //! the reason of the adjustment, and the position of the person who drew it up.
 
-use engine::core_catalogs::{OrgKind, OrganizationData};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind as _, TypedRow};
+use module_sdk_ledger::core_catalogs::{OrgKind, OrganizationData};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind as _, TypedRow};
 
 use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
-use print::data;
-use print::words;
+use module_sdk_ledger::print::data;
+use module_sdk_ledger::print::words;
 
 use crate::invoices::documents::TAX_ADJUSTMENT;
 use crate::invoices::print::blank::{
@@ -42,7 +42,7 @@ use crate::invoices::print::blank::{
 };
 use crate::invoices::print::common::{self, VAT_TYP};
 use crate::invoices::regforms::{Purpose, j1201216};
-use regforms::forms::{Column, Dec2, J1201216 as K, Tag};
+use module_sdk_ledger::xml::forms::{Column, Dec2, J1201216 as K, Tag};
 
 /// Code of the form.
 pub const VAT_ADJUSTMENT_FORM: &str = "vat.adjustment";
@@ -67,7 +67,7 @@ const fn c<T>(tag: Tag<T>, kind: Kind, label: &'static str) -> Cell {
 const fn a(no: u8, label: &'static str, tag: Tag<Dec2>) -> SectionRow {
     // The rows are constants: a number outside 1–12 fails the build.
     assert!(matches!(no, 1..=12), "a summary row is numbered 1–12");
-    let no = match engine::format::roman(no) {
+    let no = match module_sdk_ledger::format::roman(no) {
         Some(numeral) => numeral,
         None => "",
     };

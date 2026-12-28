@@ -30,6 +30,27 @@
             }
           },
           {
+            "code": "engine.item_vat_benefit_code_missing",
+            "owner": "engine",
+            "severity": "WARNING",
+            "citation": "Порядок № 1307 п. 16 пп. 7",
+            "label": "У картці звільненої від ПДВ номенклатури немає коду пільги",
+            "kind": "WARNING",
+            "condition": "Картка номенклатури зі ставкою «Звільнено від ПДВ» не має коду пільги з ПДВ",
+            "norm": {
+              "kind": "LAW",
+              "act": "Порядок № 1307",
+              "article": "п. 16 пп. 7"
+            },
+            "fix": {
+              "kind": "ACTION",
+              "target": "FIELD",
+              "object": "item",
+              "field": "vatBenefitCode",
+              "how": "Упишіть код пільги з Довідників податкових пільг ДПС; пільга, якої в них ще немає, — умовний код 99999999"
+            }
+          },
+          {
             "code": "engine.org_koatuu_missing",
             "owner": "engine",
             "severity": "WARNING",
@@ -49,29 +70,10 @@
               "field": "koatuu",
               "how": "Заповніть код за КОАТУУ в картці організації"
             }
-          },
-          {
-            "code": "engine.org_signatory_name_as_edr",
-            "owner": "engine",
-            "severity": "WARNING",
-            "citation": "",
-            "label": "ПІБ підписанта — як у ЄДР",
-            "kind": "WARNING",
-            "condition": "У картці організації ПІБ керівника чи головного бухгалтера записано не у форматі підпису «Власне ім'я ПРІЗВИЩЕ» (наприклад, «Прізвище Ім'я По батькові», як у ЄДР)",
-            "norm": {
-              "kind": "READING"
-            },
-            "fix": {
-              "kind": "ACTION",
-              "target": "FIELD",
-              "object": "organization",
-              "field": "directorName",
-              "how": "Нічого не робіть, якщо підпис у друкованих формах правильний; інакше запишіть ПІБ у форматі «Власне ім'я ПРІЗВИЩЕ»"
-            }
           }
         ],
         "x-truncated": {
-          "": 908
+          "": 1207
         }
       },
       "x-source": {
@@ -114,6 +116,27 @@
             }
           },
           {
+            "code": "engine.item_vat_benefit_code_missing",
+            "owner": "engine",
+            "severity": "WARNING",
+            "citation": "Порядок № 1307 п. 16 пп. 7",
+            "label": "У картці звільненої від ПДВ номенклатури немає коду пільги",
+            "kind": "WARNING",
+            "condition": "Картка номенклатури зі ставкою «Звільнено від ПДВ» не має коду пільги з ПДВ",
+            "norm": {
+              "kind": "LAW",
+              "act": "Порядок № 1307",
+              "article": "п. 16 пп. 7"
+            },
+            "fix": {
+              "kind": "ACTION",
+              "target": "FIELD",
+              "object": "item",
+              "field": "vatBenefitCode",
+              "how": "Упишіть код пільги з Довідників податкових пільг ДПС; пільга, якої в них ще немає, — умовний код 99999999"
+            }
+          },
+          {
             "code": "engine.org_koatuu_missing",
             "owner": "engine",
             "severity": "WARNING",
@@ -133,29 +156,10 @@
               "field": "koatuu",
               "how": "Заповніть код за КОАТУУ в картці організації"
             }
-          },
-          {
-            "code": "engine.org_signatory_name_as_edr",
-            "owner": "engine",
-            "severity": "WARNING",
-            "citation": "",
-            "label": "ПІБ підписанта — як у ЄДР",
-            "kind": "WARNING",
-            "condition": "У картці організації ПІБ керівника чи головного бухгалтера записано не у форматі підпису «Власне ім'я ПРІЗВИЩЕ» (наприклад, «Прізвище Ім'я По батькові», як у ЄДР)",
-            "norm": {
-              "kind": "READING"
-            },
-            "fix": {
-              "kind": "ACTION",
-              "target": "FIELD",
-              "object": "organization",
-              "field": "directorName",
-              "how": "Нічого не робіть, якщо підпис у друкованих формах правильний; інакше запишіть ПІБ у форматі «Власне ім'я ПРІЗВИЩЕ»"
-            }
           }
         ],
         "x-truncated": {
-          "": 95
+          "": 101
         }
       },
       "x-source": {
@@ -165,8 +169,8 @@
       }
     },
     {
-      "name": "Відбір за видом — лише ті, що потребують підтвердження",
-      "description": "Сценарій «Каталог попереджень — умова, норма, дія і підтвердження кожного попередження», крок 3 «Відбір за видом — лише ті, що потребують підтвердження»",
+      "name": "Відбір за видом — лише те, що потребує підтвердження",
+      "description": "Сценарій «Каталог попереджень — умова, норма, дія і підтвердження кожного попередження», крок 3 «Відбір за видом — лише те, що потребує підтвердження»",
       "params": [
         {
           "name": "kind",
@@ -183,46 +187,10 @@
             "citation": "",
             "label": "Зміна норми зачіпає закриті місяці",
             "kind": "CONFIRM",
-            "confirmation": {
-              "via": "PARAM",
-              "method": "norms.versions.set",
-              "param": "confirmClosedMonths"
-            },
+            "confirmation": "…",
             "condition": "Нова версія норми чи її вилучення змінює значення норми на дати, які прочитав закритий місяць, що її вживав",
-            "norm": {
-              "kind": "PROGRAM",
-              "reason": "Закритий місяць рахували за попереднім значенням норми: після запису він потребує перезакриття (або знову стає закритим без нього)"
-            },
-            "fix": {
-              "kind": "ACTION",
-              "target": "METHOD",
-              "method": "closing.month.close",
-              "how": "Підтвердьте запис і перезакрийте названі місяці"
-            }
-          },
-          {
-            "code": "trade.unit_codes_non_standard",
-            "owner": "trade",
-            "severity": "WARNING",
-            "citation": "",
-            "label": "Нестандартний VIN-код чи IMEI не підтверджено",
-            "kind": "CONFIRM",
-            "confirmation": {
-              "via": "FIELD",
-              "object": "trade.sales_invoice",
-              "field": "goods.unitCodesConfirmed"
-            },
-            "condition": "Код одиниці в рядку реалізації не має формату VIN-коду (17 знаків) чи IMEI (15 цифр з контрольною цифрою), а позначку «Нестандартні коди підтверджено» в рядку не поставлено",
-            "norm": {
-              "kind": "READING"
-            },
-            "fix": {
-              "kind": "ACTION",
-              "target": "FIELD",
-              "object": "trade.sales_invoice",
-              "field": "goods.unitCodes",
-              "how": "Виправте VIN-код чи IMEI в рядку або, якщо код одиниці справді такий, позначте «Нестандартні коди підтверджено»"
-            }
+            "norm": "…",
+            "fix": "…"
           },
           {
             "code": "vat.declaration_ledger_mismatch",
@@ -231,27 +199,35 @@
             "citation": "ПКУ п. 200.1",
             "label": "Декларація з ПДВ не збігається з обліком",
             "kind": "CONFIRM",
-            "confirmation": {
-              "via": "PARAM",
-              "method": "regforms.export",
-              "param": "confirmed"
-            },
+            "confirmation": "…",
             "condition": "Податкові зобов'язання чи податковий кредит декларації з ПДВ за період (до округлення) не дорівнюють оборотам рахунку 641 (ПДВ) за той самий період; перевіряється, коли декларацію вивантажують для подання",
-            "norm": {
-              "kind": "LAW",
-              "act": "ПКУ",
-              "article": "п. 200.1"
-            },
-            "fix": {
-              "kind": "ACTION",
-              "target": "REPORT",
-              "code": "vat.declaration_lines",
-              "how": "Звірте рядки декларації з проводками в розшифровці декларації: виправте облік або, якщо декларація правильна, вивантажте її з підтвердженням"
-            }
+            "norm": "…",
+            "fix": "…"
+          },
+          {
+            "code": "payroll.df_fop_reduction_not_shown",
+            "owner": "payroll",
+            "severity": "WARNING",
+            "citation": "Порядок № 4 розд. II п. 4 пп. 2 (графа 3а)",
+            "label": "4ДФ, ознака 157: зменшення доходу ФОП показано не повністю",
+            "kind": "CONFIRM",
+            "confirmation": "…",
+            "condition": "Повернення чи коригування покупки у ФОП за місяць більше за нараховане йому в цьому місяці: графа 3а — 0,00, решти зменшення в розрахунку немає",
+            "norm": "…",
+            "fix": "…"
           }
         ],
         "x-truncated": {
-          "": 1
+          "": 2,
+          "/0/confirmation": 3,
+          "/0/norm": 2,
+          "/0/fix": 4,
+          "/1/confirmation": 3,
+          "/1/norm": 3,
+          "/1/fix": 4,
+          "/2/confirmation": 3,
+          "/2/norm": 3,
+          "/2/fix": 5
         }
       },
       "x-source": {

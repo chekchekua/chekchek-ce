@@ -1,15 +1,15 @@
 //! Catalog `hr.tck` «ТЦК та СП»: the territorial centres of recruitment and social support and the
 //! other bodies of the military registration (Порядок № 1487) the employer notifies.
 
-use engine::prelude::*;
-use engine::typed::{CatalogFields, FieldEnum};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, FieldEnum};
 
 pub const TCK: &str = "hr.tck";
-engine::catalog_kind!(
+module_sdk_ledger::catalog_kind!(
     /// «ТЦК та СП».
     pub Tck = TCK
 );
-engine::typed_catalog!(Tck => TckData);
+module_sdk_ledger::typed_catalog!(Tck => TckData);
 
 /// The kind of a body of the military registration (`tck.kind`).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

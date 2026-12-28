@@ -5,22 +5,25 @@
 //! the core's tax profile, not stored by the documents): the status changes on quarter boundaries,
 //! and calculations for past periods use the status on the date of the operation.
 
-use engine::core_catalogs::OrgKind;
-use engine::kinds::{Kved, Organization};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldEnum, InfoRecordValue, Kind, Ref};
-use kernel::{OnDate, Year, dates};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::{OnDate, Percent, Year, dates};
+use module_sdk_ledger::kinds::{Kved, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, InfoRecordValue, Kind, Ref};
 
+use crate::domain::tax_expense::{Registered, VatOf};
+use crate::model::changed_rules::REGISTRATION_MONTH;
 use crate::registers::STATUS_REGISTER;
 use crate::registers::fop_esv_base::EsvBaseRecord;
 use crate::registers::fop_holiday::{HolidayKind, HolidayRecord};
 use crate::registers::fop_tax_status::StatusRecord;
-use engine::typed::InfoParts;
+use module_sdk_ledger::typed::InfoParts;
 
 /// The system, the group, the rate of the 3rd group and the reason in «Податковий статус», the core
 /// document for every organization. This module keeps the single tax payer's part as an extension
 /// of that document ([`crate::extensions::tax_status`]).
-pub use engine::tax_profile::status_doc::{Group, StatusReason, System, ThirdGroupRate};
+pub use module_sdk_ledger::tax_profile::status_doc::{Group, StatusReason, System, ThirdGroupRate};
 
 /// What a ФОП of the 1st or the 2nd group does not pay for the months its tax address is on a
 /// territory of combat actions or occupation. Both are a right, not a duty: the single tax under
@@ -171,7 +174,7 @@ impl Span {
         let from = self.from.map_or(a, |f| f.max(a));
         // saturate: a status without its end is in force to the end of the range
         let to = self.to.map_or(b, |t| t.min(b));
-        engine::calendar::calendar_days_between(from, to)
+        module_sdk_ledger::calendar::calendar_days_between(from, to)
     }
 
     pub fn covers(&self, d: Date) -> bool {
@@ -193,7 +196,9 @@ pub struct FopStatus {
     pub rate: Option<ThirdGroupRate>,
     pub vat_payer: bool,
     /// Ставка 1–2 груп на місяць, встановлена місцевою радою.
-    pub fixed_rate: Amount,
+    pub council_rate: CouncilRate,
+    /// The decision of the council that set it, as entered.
+    pub council_decision: Option<String>,
     /// КВЕДи: (класифікатор ядра `kved`, основний).
     pub kveds: Vec<(Ref<Kved>, bool)>,
     /// Звільнення від ЄСВ за себе і його період.
@@ -207,7 +212,43 @@ pub struct FopStatus {
     pub termination_date: Option<Date>,
 }
 
+/// The monthly rate of groups 1–2 as the status has it: the percent of the decision of the council,
+/// by which every year has its own amount, or the amount in hryvnias of the year it was entered in.
+/// The percent wins over the amount. The amount of a month is only [`FopStatus::monthly_rate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CouncilRate {
+    amount: Amount,
+    percent: Option<Percent>,
+}
+
+impl CouncilRate {
+    /// The amount in hryvnias of a rate without a percent: it does not follow the minimum of a new
+    /// year.
+    pub fn only_amount(self) -> Option<Amount> {
+        match self.percent {
+            Some(_) => None,
+            None => Some(self.amount).filter(|a| a.is_positive()),
+        }
+    }
+
+    /// Whether a new status with `amount` and `percent` has this rate: the percent decides.
+    pub fn is_repeated_by(self, amount: Option<Amount>, percent: Option<Percent>) -> bool {
+        match percent {
+            Some(_) => self.percent == percent,
+            None => self.percent.is_none() && amount == Some(self.amount),
+        }
+    }
+}
+
 impl FopStatus {
+    /// The monthly rate of groups 1–2 in the year of `rates` (п. 293.2 ПКУ).
+    pub fn monthly_rate(&self, rates: &crate::model::rates::YearRates) -> Amount {
+        match (self.council_rate.percent, self.group) {
+            (Some(percent), Some(group)) if group.is_fixed() => rates.monthly_rate(group, percent),
+            _ => self.council_rate.amount,
+        }
+    }
+
     /// Reads a record value (the header of the document plus `kveds`) of the document `doc`: a
     /// malformed value is an error ([`StatusRecord`]).
     pub fn from_value(doc: Id, valid_from: Date, v: &Value) -> Result<Self> {
@@ -235,7 +276,11 @@ impl FopStatus {
             },
             rate: h.rate,
             vat_payer: h.vat_payer,
-            fixed_rate: h.fixed_rate,
+            council_rate: CouncilRate {
+                amount: h.fixed_rate,
+                percent: h.council_rate_percent,
+            },
+            council_decision: h.local_council_decision,
             kveds: rec.kveds.iter().map(|l| (l.kved, l.main)).collect(),
             // saturate: a blank exemption from ЄСВ is none (the default of the field)
             esv_exempt: h.esv_exempt.unwrap_or(EsvExemption::NotExempt),
@@ -270,10 +315,10 @@ impl FopStatus {
     }
 
     /// Whether the income book takes the proceeds of a commission agent that came by no money (the
-    /// withheld fee, an offset): an entrepreneur on the single tax. A legal
-    /// entity — unverified, the answer of the expert does not name it.
-    pub fn commission_income(&self, kind: engine::core_catalogs::OrgKind) -> bool {
-        self.is_single() && kind != engine::core_catalogs::OrgKind::Legal
+    /// withheld fee, an offset): an entrepreneur on the single tax; a
+    /// legal entity — unverified.
+    pub fn commission_income(&self, kind: module_sdk_ledger::core_catalogs::OrgKind) -> bool {
+        self.is_single() && kind != OrgKind::Legal
     }
 
     /// Rate class of income within the limit.
@@ -341,8 +386,10 @@ impl FopStatus {
     /// The status as text on `on`, for reports and forms. The percentage of the 3rd group comes
     /// from the norm of the chosen rate on that date (`fop.g3_rate_novat`, `fop.g3_rate_vat`,
     /// `fop.g3_rate_martial`; in 2015 the same choice meant 4 % and 2 %).
-    pub fn label_on(&self, ctx: &dyn engine::BoundedReads, on: Date) -> Result<String> {
-        use crate::model::rates::{FOP_G3_RATE_MARTIAL, FOP_G3_RATE_NOVAT, FOP_G3_RATE_VAT};
+    pub fn label_on(&self, ctx: &dyn module_sdk_ledger::BoundedReads, on: Date) -> Result<String> {
+        use crate::model::rates::{
+            FOP_G3_RATE_MARTIAL, FOP_G3_RATE_NOVAT, FOP_G3_RATE_VAT, YearRates,
+        };
         Ok(match (self.system, self.group) {
             (System::General, _) | (_, None) => "загальна система оподаткування".to_string(),
             (_, Some(Group::G3)) => {
@@ -363,11 +410,18 @@ impl FopStatus {
                     }
                 )
             }
-            (_, Some(g)) => format!(
-                "платник єдиного податку групи {}, ставка {} грн на місяць",
-                g.number(),
-                kernel::format_amount_ua(self.fixed_rate)
-            ),
+            (_, Some(g)) => {
+                let rate = self.monthly_rate(&YearRates::load(ctx, Year::of(on))?);
+                let decision = match self.council_rate.percent {
+                    Some(percent) => format!(" ({} за рішенням ради)", percent.format_ua()),
+                    None => String::new(),
+                };
+                format!(
+                    "платник єдиного податку групи {}, ставка {} грн на місяць{decision}",
+                    g.number(),
+                    module_sdk_ledger::kernel::format_amount_ua(rate)
+                )
+            }
         })
     }
 }
@@ -378,7 +432,10 @@ impl FopStatus {
 /// року … переходять на систему оподаткування, яка застосовувалася ними до переходу»). This is a
 /// record of its own, unless the payer changed the status earlier. If there was no 3rd group rate
 /// before the transition, it is 5 %.
-fn martial_ends(ctx: &dyn engine::BoundedReads, records: Vec<FopStatus>) -> Result<Vec<FopStatus>> {
+fn martial_ends(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    records: Vec<FopStatus>,
+) -> Result<Vec<FopStatus>> {
     let mut out: Vec<FopStatus> = Vec::with_capacity(records.len());
     for (i, r) in records.iter().enumerate() {
         out.push(r.clone());
@@ -415,14 +472,23 @@ fn martial_ends(ctx: &dyn engine::BoundedReads, records: Vec<FopStatus>) -> Resu
 
 /// All status records of an organization in time order, and the versions in force. It is the one
 /// reader of the status on a date ([`Timeline::on`] → [`OnDate`]): a wrapper of a
-/// [`kernel::Timeline`] over the records of the core's register, not another timeline.
+/// [`module_sdk_ledger::kernel::Timeline`] over the records of the core's register, not another
+/// timeline.
 #[derive(Debug, Clone, Default)]
 pub struct Timeline {
     /// Every record, including two of the same day (the history of the documents).
     pub records: Vec<FopStatus>,
     /// The versions in force: of the records of one day, the later one (UUIDv7), by the same rule
     /// as the core's timeline (`engine::tax_profile::status_doc::timeline`).
-    versions: kernel::Timeline<FopStatus>,
+    versions: module_sdk_ledger::kernel::Timeline<FopStatus>,
+    /// The last day on which the month of the registration of groups 1–2 stays in the books as one
+    /// of the single tax ([`REGISTRATION_MONTH`]).
+    former_registration_month: Option<Date>,
+}
+
+/// Whether the record is a transition from other taxes to the single tax by itself.
+fn is_transition(status: &FopStatus) -> bool {
+    status.is_single() && status.reason == Some(StatusReason::SystemChange)
 }
 
 impl Timeline {
@@ -437,18 +503,19 @@ impl Timeline {
         }
         Ok(Timeline {
             records,
-            versions: kernel::Timeline::new(versions)
+            versions: module_sdk_ledger::kernel::Timeline::new(versions)
                 .map_err(|e| Error::internal(e.to_string()))?,
+            former_registration_month: None,
         })
     }
 
-    pub fn load(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<Self> {
+    pub fn load(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<Self> {
         Self::load_excluding(ctx, org, None)
     }
 
     /// The timeline without the record of one document (validation of that document).
     pub fn load_excluding(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         exclude: Option<AnyDocRef>,
     ) -> Result<Self> {
@@ -461,7 +528,10 @@ impl Timeline {
             }
             records.push(FopStatus::of(r.period, rec));
         }
-        Self::of(martial_ends(ctx, records)?)
+        Ok(Timeline {
+            former_registration_month: rule_start::fixed_through(ctx, org, &REGISTRATION_MONTH)?,
+            ..Self::of(martial_ends(ctx, records)?)?
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -481,9 +551,101 @@ impl Timeline {
         Some(s)
     }
 
+    /// Whose ПДВ a payment of the day `paid_on` is; `named` — the month that it says it is for.
+    ///
+    /// Without the month, one registered all the time since the start of the month before pays his
+    /// own ПДВ, and one never registered pays that of a nonresident (due within 30 days of the
+    /// month, п. 208.4 ПКУ).
+    pub fn vat_of(&self, paid_on: Date, named: Option<Period>) -> VatOf {
+        let of_payer = |from: Date, to: Date| -> Vec<bool> {
+            self.periods(from, to)
+                .into_iter()
+                .map(|(_, _, s)| s.vat_payer)
+                .collect()
+        };
+        let named = named.map(|m| of_payer(m.first_day(), m.last_day()).contains(&true));
+        let month = Period::of(paid_on).prev();
+        let ever = self
+            .records
+            .iter()
+            .any(|r| r.valid_from <= paid_on && r.vat_payer);
+        let registered = if !ever {
+            Registered::Never
+        } else if of_payer(month.first_day(), paid_on).contains(&false) {
+            Registered::Once
+        } else {
+            Registered::Lately
+        };
+        VatOf::of(named, registered)
+    }
+
+    /// Whether the organization paid other taxes than the single one on the date: the general system,
+    /// or before the first record when that record is the general system (the opening balances are a
+    /// day earlier) or the transition to the single tax.
+    pub fn other_taxes_on(&self, date: Date) -> bool {
+        match self.on(date) {
+            Some(status) => !status.value().is_single(),
+            None => self.records.first().is_some_and(|first| {
+                date < first.valid_from && (!first.is_single() || is_transition(first))
+            }),
+        }
+    }
+
+    /// Whether the organization moved to the single tax from other taxes.
+    pub fn moved_to_single_tax(&self) -> bool {
+        self.records.first().is_some_and(is_transition)
+            || self
+                .records
+                .windows(2)
+                .any(|pair| !pair[0].is_single() && pair[1].is_single())
+    }
+
+    /// Whether the person is registered as a VAT payer on a day.
+    pub fn vat_payer_on(&self, date: Date) -> bool {
+        self.on(date).is_some_and(|s| s.value().vat_payer)
+    }
+
+    /// Whether the income and the expenses of the day are taxed by the general system: by the status,
+    /// or in the month of the registration of groups 1–2.
+    pub fn general_on(&self, date: Date) -> bool {
+        self.on(date).is_some_and(|s| {
+            s.value().system == System::General || self.registration_month_on(s.value(), date)
+        })
+    }
+
+    /// Whether any day is one of the general system.
+    pub fn ever_general(&self) -> bool {
+        self.records.iter().any(|s| {
+            s.system == System::General
+                || s.registration_date
+                    .is_some_and(|day| self.general_on(day.max(s.valid_from)))
+        })
+    }
+
+    /// Whether the day `date` of `status` is in the month of the registration on the general system. A
+    /// later status of the month (an activity added) does not repeat the date of the registration.
+    fn registration_month_on(&self, status: &FopStatus, date: Date) -> bool {
+        let month = Period::of(date);
+        status.is_single()
+            && status.group.is_some_and(Group::is_fixed)
+            && self
+                .records
+                .iter()
+                .any(|s| s.fixed_group_registration_month(month))
+            && self
+                .former_registration_month
+                .is_none_or(|last| date > last)
+    }
+
     /// Single tax payer status on a date.
     pub fn single_on(&self, date: Date) -> Option<OnDate<&FopStatus>> {
         self.on(date).filter(|s| s.value().is_single())
+    }
+
+    /// Whether the income and the expenses of the day are of the single tax: a payer of it whose month
+    /// of the registration is still of the general system has other days in it.
+    pub fn taxed_single_on(&self, date: Date) -> bool {
+        self.single_on(date).is_some() && !self.general_on(date)
     }
 
     /// Distinct statuses applicable within `[from, to]`, with their own subranges.
@@ -545,18 +707,29 @@ impl Timeline {
         (days, last)
     }
 
-    /// Whether any record of the year makes the declaration quarterly:
-    /// 3rd group, a change of group or rate, a forced transition or the termination.
+    /// Whether the declaration of the year is due in the quarterly term: the payer was in the 3rd
+    /// group (п. 296.3 ПКУ), went from group 1 to group 2, left the single tax or exceeded the limit
+    /// within the year (пп. 296.5.1, абз. 2 п. 296.2 ПКУ). A new rate of the local council and a move
+    /// from group 2 to group 1 are not among them: that year is declared in the annual term.
     pub fn quarterly_year(&self, year: Year) -> bool {
-        let in_year = |s: &FopStatus| year.contains(s.valid_from);
-        self.periods(year.first_day(), year.last_day())
+        let periods = self.periods(year.first_day(), year.last_day());
+        let group = |i: usize| periods.get(i).and_then(|(_, _, s)| s.group);
+        let up = (1..periods.len())
+            .any(|i| group(i - 1) == Some(Group::G1) && group(i) == Some(Group::G2));
+
+        up || periods
             .iter()
             .any(|(_, _, s)| s.group == Some(Group::G3) || s.system == System::General)
             || self
                 .records
                 .iter()
-                .filter(|s| in_year(s))
-                .any(|s| s.reason.is_some_and(StatusReason::is_a_change))
+                .filter(|s| year.contains(s.valid_from))
+                .any(|s| {
+                    matches!(
+                        s.reason,
+                        Some(StatusReason::ForcedTransition | StatusReason::Termination)
+                    )
+                })
     }
 }
 
@@ -570,14 +743,14 @@ fn same(a: Option<&FopStatus>, b: Option<&FopStatus>) -> bool {
 }
 
 /// Organization kind (legal entity on the single tax or individual entrepreneur).
-pub fn org_kind(ctx: &dyn engine::BoundedReads, org: &Id) -> Result<OrgKind> {
+pub fn org_kind(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id) -> Result<OrgKind> {
     OrgKind::of(&ctx.catalog_item_of(Organization::CODE, org)?)
 }
 
 /// An organization's months of tax holidays (п. 295.5 ПКУ; for the military levy, пп. 1.13 п. 16¹
 /// підрозд. 10 розд. XX ПКУ).
 pub fn holiday_months(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
 ) -> Result<Vec<(Period, HolidayKind, Id)>> {
     let mut out = Vec::new();
@@ -593,7 +766,7 @@ pub fn holiday_months(
 
 /// The ЄСВ base chosen for a month (document «База ЄСВ за себе»); the latest document wins.
 pub fn esv_base(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     period: Period,
 ) -> Result<Option<Amount>> {
@@ -617,7 +790,7 @@ mod tests {
     use super::*;
     use crate::documents::fop_tax_status::TaxStatusHeader;
     use crate::model::status::{Group, StatusReason, System, ThirdGroupRate};
-    use engine::typed::{FieldSet, TypedRow};
+    use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
     const F: <TaxStatusHeader as FieldSet>::Ids = TaxStatusHeader::F;
 

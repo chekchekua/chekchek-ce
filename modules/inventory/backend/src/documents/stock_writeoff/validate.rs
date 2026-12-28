@@ -2,8 +2,9 @@
 //! (Інструкція № 291), the culpable person and the amount to recover, the conditional supply
 //! (п. 198.5 ПКУ), and natural loss only «на підставі» a count (Положення № 879, розд. IV п. 4).
 
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, Ref};
 
 use super::model::{
     StockWriteoff, StockWriteoffHeader, StockWriteoffHeaderDraft, StockWriteoffTables,
@@ -11,10 +12,11 @@ use super::model::{
 };
 use super::{natural_loss, reason_label};
 use crate::documents::common::{GoodsRow, check_goods_rows, path, row_msg};
+use crate::documents::inventory_count;
 use crate::model::accounts::refuse_sale_store;
 use crate::model::norms;
 
-/// The invariants of «Списання товарів» (`engine::typed::DocInvariants`): the checks
+/// The invariants of «Списання товарів» (`module_sdk_ledger::typed::DocInvariants`): the checks
 /// before posting, all errors together.
 impl DocInvariants for StockWriteoff {
     // The draft as the checks read it, before the structures: the reason and the account of a row
@@ -24,7 +26,7 @@ impl DocInvariants for StockWriteoff {
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let f = StockWriteoffHeader::F;
@@ -36,8 +38,7 @@ impl DocInvariants for StockWriteoff {
             .iter()
             .map(|r| GoodsRow {
                 item: r.item,
-                // saturate: a blank quantity is zero here: `check_goods_rows` reports a quantity that is not positive
-                qty: r.qty.unwrap_or_default(),
+                qty: r.qty,
             })
             .collect();
         check_goods_rows(ctx, goods, (l.item, l.qty), &goods_rows, errors)?;
@@ -53,8 +54,30 @@ impl DocInvariants for StockWriteoff {
         {
             errors.push(FieldError::new(f.reason.name(), natural_loss::NO_COUNT));
         }
+        inventory_count::check_results(ctx, &doc.doc, errors)?;
+        // The person who keeps the stock gives the receipt and signs apart (Положення № 879 розд. II
+        // п. 2.4).
+        module_sdk_ledger::people::check_commission(
+            StockWriteoffTables::F.commission,
+            &doc.tables.commission,
+            responsible(ctx, &doc.doc, h)?,
+            errors,
+        );
         check_martial(ctx, &doc.doc, h, errors)?;
         check_conditional(ctx, &doc.doc, h, rows, errors)
+    }
+}
+
+/// The materially responsible person of the write-off, the one its act prints: of the count it is
+/// based on, otherwise of the warehouse.
+fn responsible(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    h: &StockWriteoffHeaderDraft,
+) -> Result<Option<Ref<Employee>>> {
+    match natural_loss::base_count(ctx, doc)? {
+        Some(count) => inventory_count::responsible_of(ctx, &count, h.warehouse),
+        None => module_sdk_ledger::people::warehouse_mvo(ctx, h.warehouse),
     }
 }
 
@@ -63,7 +86,7 @@ impl DocInvariants for StockWriteoff {
 /// from 17.03.2022, Закон № 2120-IX). The transfer names its recipient, and a recipient is named
 /// for the transfer only.
 fn check_martial(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     h: &StockWriteoffHeaderDraft,
     errors: &mut Vec<FieldError>,
@@ -79,7 +102,9 @@ fn check_martial(
             | WriteoffReason::Admin
             | WriteoffReason::Selling
             | WriteoffReason::Production
-            | WriteoffReason::Overhead,
+            | WriteoffReason::Overhead
+            | WriteoffReason::WarrantyRepair
+            | WriteoffReason::Capital,
         )
         | None => {
             if h.recipient.is_some() {
@@ -104,13 +129,13 @@ fn check_martial(
                 Some(d) => format!(
                     "Підстава «{}» (п. 32-1 підрозд. 2 розд. XX ПКУ) діє з {}: на {} її застосувати не можна",
                     reason_label(h.reason),
-                    kernel::format_date_ua(d),
-                    kernel::format_date_ua(doc.date)
+                    module_sdk_ledger::kernel::format_date_ua(d),
+                    module_sdk_ledger::kernel::format_date_ua(doc.date)
                 ),
                 None => format!(
                     "Підстава «{}» (п. 32-1 підрозд. 2 розд. XX ПКУ) на {} не діє",
                     reason_label(h.reason),
-                    kernel::format_date_ua(doc.date)
+                    module_sdk_ledger::kernel::format_date_ua(doc.date)
                 ),
             },
         ));
@@ -127,7 +152,7 @@ fn check_martial(
 /// Checks of the conditional supply: only for a VAT payer; a row may have a VAT base only when the
 /// flag is set, and it must not be negative.
 fn check_conditional(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     h: &StockWriteoffHeaderDraft,
     rows: &[WriteoffLineDraft],
@@ -171,7 +196,7 @@ fn check_conditional(
 /// Checks of the culpable person and the amount to recover: both or neither; only for a
 /// shortage or spoilage; a positive amount; an income item that is not a group.
 fn check_recovery(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     h: &StockWriteoffHeaderDraft,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {

@@ -1,16 +1,16 @@
 //! «Зняття дисциплінарного стягнення» as a structure:
 //! the header [`DisciplinaryRemovalHeader`].
 
-use engine::kinds::Employee;
-use engine::links::Corrects;
-use engine::prelude::*;
-use engine::typed::{DocFields, Link, Ref};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::links::Corrects;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, Link, Ref};
 
 use super::DisciplinaryRemoval;
 use crate::hr::documents::common::{PersonFields, STATUS_PARAM};
 use crate::hr::documents::disciplinary_action::{DisciplinaryAction, employee_on_doc_date};
 
-engine::typed_document!(DisciplinaryRemoval => header = DisciplinaryRemovalHeader);
+module_sdk_ledger::typed_document!(DisciplinaryRemoval => header = DisciplinaryRemovalHeader);
 
 /// The header of «Зняття дисциплінарного стягнення».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -46,7 +46,7 @@ pub struct DisciplinaryRemovalHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names() {

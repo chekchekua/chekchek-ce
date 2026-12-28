@@ -30,7 +30,7 @@ pub use preview::{Preview, PreviewInput};
 pub use salary_payment_fill::{SalaryPaymentFill, SalaryPaymentFillInput};
 pub use vacation_balance_get::{VacationBalanceGet, VacationBalanceInput};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers `payroll.calculate`, `payroll.preview`, `payroll.employee.list`, `payroll.payslip.get`,
 /// `payroll.headcount.get`, `payroll.vacationBalance.get`.
@@ -63,7 +63,7 @@ mod tests {
     //! The typed outputs serialize to the JSON their schemas describe: the same keys in the same
     //! order.
 
-    use engine::prelude::*;
+    use module_sdk_ledger::prelude::*;
     use schemars::generate::SchemaSettings;
 
     fn schema<T: schemars::JsonSchema>() -> Value {
@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn outputs_serialize_to_their_schemas() {
-        let d = kernel::parse_date("2026-11-01").unwrap();
+        let d = module_sdk_ledger::kernel::parse_date("2026-11-01").unwrap();
         let emp = EmployeeState {
             id: Id::new(),
             code: "0001".into(),
@@ -113,16 +113,7 @@ mod tests {
             position_name: None,
         };
         assert_eq!(keys(&emp), property_names::<EmployeeState>());
-        let headcount = Headcount {
-            period: Period::of(d),
-            average: kernel::AvgHeadcount::of(30, kernel::Days::new(30)).unwrap(),
-            average_rounded: 1,
-            on_last_day: 1,
-            disabled: 0,
-            employees: 1,
-            gph: 0,
-            staff_days: 30,
-        };
+        let headcount = Headcount::sample(Period::of(d));
         assert_eq!(keys(&headcount), property_names::<Headcount>());
         let balance = VacationBalanceOut {
             counted_days: 365,

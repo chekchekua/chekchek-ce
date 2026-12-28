@@ -2,14 +2,17 @@
 //! `retail.delivery_handover`: an order's goods handed to the delivery service for the buyer, at
 //! the order price (Закон № 996-XIV, ст. 9 — the mandatory details of a primary document).
 
-use engine::prelude::*;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_DELIVERY_HANDOVER;
 use crate::documents::retail_delivery_handover::{HandoverHeader, goods_lines};
-use crate::print::common::{DOC_TEMPLATE, Form, document, info, item_text, section, source};
-use engine::typed::FieldSet;
+use crate::print::common::{DOC_TEMPLATE, Form, document, info, item_text, section, shown, source};
+use module_sdk_ledger::typed::FieldSet;
 
 /// Code of «Накладна на передачу службі доставки».
 pub const DELIVERY_WAYBILL: &str = "retail.delivery_waybill";
@@ -77,12 +80,7 @@ impl PrintForm for DeliveryWaybill {
                 "Служба доставки",
                 repr(h.delivery_service.map(|c| c.to_string()))?,
             ),
-            (
-                "Номер експрес-накладної",
-                // saturate: a blank value reads as its default; the document invariants reject
-                // fields that must not be blank
-                h.tracking_number.clone().unwrap_or_default(),
-            ),
+            ("Номер експрес-накладної", shown(h.tracking_number.clone())),
             (
                 "Склад відправлення",
                 repr(h.warehouse.map(|c| c.to_string()))?,
@@ -97,16 +95,16 @@ impl PrintForm for DeliveryWaybill {
         form.words_label = Some("Усього з ПДВ".into());
         let org = form.org.clone();
         let mut signatures = Vec::new();
-        if let Some(s) = print::lang::accountant_signature(
-            engine::PrintLanguage::Uk,
+        if let Some(s) = module_sdk_ledger::print::lang::accountant_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Відвантажив",
             "Shipped by",
             &org,
         ) {
             signatures.push(s);
         }
-        signatures.push(print::lang::blank_signature(
-            engine::PrintLanguage::Uk,
+        signatures.push(module_sdk_ledger::print::lang::blank_signature(
+            module_sdk_ledger::PrintLanguage::Uk,
             "Прийняв (служба доставки)",
             "Received by (carrier)",
         ));

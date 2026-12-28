@@ -24,13 +24,14 @@
 //!
 //! [`allocate`] is pure; [`load`] reads the contract.
 
-use engine::accounting::registers::vat_events::{
+use module_sdk_ledger::registers::vat_events::{
     VatDirection, VatEventKind, VatEventRecord, VatEventRecordFields,
 };
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::typed::TypedRow;
 
+use crate::domain::dates::DATA_END;
 use crate::registers::vat_invoices::{
-    InvoiceBasis, InvoiceKind, VatInvoiceRecord, VatInvoiceRecordFields,
+    InvoiceBasis, InvoiceDirection, InvoiceKind, VatInvoiceRecord, VatInvoiceRecordFields,
 };
 
 const R: VatInvoiceRecordFields = VatInvoiceRecord::F;
@@ -39,7 +40,7 @@ const E: VatEventRecordFields = VatEventRecord::F;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::domain::rows::{RateSums, sums_by_rate};
 use crate::invoices::documents::INCOMING;
@@ -73,7 +74,7 @@ impl Invoice {
     /// The invoice `doc` of `moment` and `gross` with its place in the first event; `firsts` holds
     /// the moment of the first event of every recorder of the contract ([`Booked::firsts`]).
     pub fn of(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         moment: Moment,
         gross: Amount,
@@ -303,15 +304,12 @@ pub struct Booked {
 }
 
 fn all_time() -> MomentBound {
-    MomentBound::end_of_day(
-        // saturate: the end of all data is the last day of the last year the program supports
-        kernel::dates::year_last_day(kernel::MAX_YEAR).unwrap_or(NaiveDate::MAX),
-    )
+    MomentBound::end_of_day(DATA_END)
 }
 
 /// The last day of the right to the credit of a document drawn up by the supplier on
 /// `supplierDate` (its own date without it).
-fn final_day_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<NaiveDate> {
+fn final_day_of(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<NaiveDate> {
     // The incoming tax invoice and adjustment: one name in both headers; with the days of a
     // suspension of the registration (п. 198.6 ПКУ).
     crate::invoices::documents::incoming_tax_invoice::final_credit_day(ctx, doc)
@@ -325,15 +323,9 @@ pub fn booked(ctx: &dyn PostingReads, org: &Id, key: ContractKey) -> Result<Book
     let mut moments: BTreeMap<Id, Moment> = BTreeMap::new();
     for m in ctx.movements(
         &MovementQuery::new(REGISTER, *org)
-            .filter(crate::registers::vat_invoices::credit_filter(
-                key.counterparty.map(Ref::new),
-                key.contract.map(Ref::new),
-            ))
+            .filter(key.rows().dim(R.direction, &InvoiceDirection::In))
             .through(all_time()),
     )? {
-        if m.row.ref_id(R.contract)? != key.contract {
-            continue;
-        }
         if let std::collections::btree_map::Entry::Vacant(e) = types.entry(m.recorder_id) {
             e.insert(
                 ctx.document_opt(&m.recorder_id)?
@@ -424,17 +416,9 @@ fn opening_credit(
     let (mut gross, mut vat, mut received_vat) = (Amount::ZERO, Amount::ZERO, Amount::ZERO);
     for m in ctx.movements(
         &MovementQuery::new(first_event::EVENTS, *org)
-            .filter(
-                DimFilter::new()
-                    .dim(E.direction, &VatDirection::In)
-                    .dim_opt(E.counterparty, key.counterparty.map(Ref::new).as_ref())
-                    .dim_opt(E.contract, key.contract.map(Ref::new).as_ref()),
-            )
+            .filter(key.rows().dim(E.direction, &VatDirection::In))
             .through(all_time()),
     )? {
-        if m.row.ref_id(E.contract)? != key.contract {
-            continue;
-        }
         if !first_event::moved_by_opening(&m)? {
             continue;
         }
@@ -457,7 +441,7 @@ fn opening_credit(
     for recorder in recorders.keys() {
         for e in ctx.gl_entries(&EntryQuery {
             org: Some(*org),
-            account: Some(engine::acc::TAX_CREDIT.code().into()),
+            account: Some(module_sdk_ledger::acc::TAX_CREDIT.code().into()),
             recorder: Some(*recorder),
             ..Default::default()
         })? {
@@ -466,10 +450,10 @@ fn opening_credit(
                 let sub = |i: usize| sub.get(i).and_then(|s| s.as_deref());
                 Ok(ContractKey::stored(sub(0), sub(1))? == key)
             };
-            if g.dr.starts_with(engine::acc::TAX_CREDIT.code()) && of_key(&g.dr_sub)? {
+            if g.dr.starts_with(module_sdk_ledger::acc::TAX_CREDIT.code()) && of_key(&g.dr_sub)? {
                 balance += g.amount;
             }
-            if g.cr.starts_with(engine::acc::TAX_CREDIT.code()) && of_key(&g.cr_sub)? {
+            if g.cr.starts_with(module_sdk_ledger::acc::TAX_CREDIT.code()) && of_key(&g.cr_sub)? {
                 balance -= g.amount;
             }
         }
@@ -483,7 +467,7 @@ fn opening_credit(
     let credited = if vat.is_positive() {
         Amount::new(credited_vat.decimal() * gross.decimal() / vat.decimal())
     } else {
-        let rate = engine::vat::VatRates::on(ctx, moment.date)?
+        let rate = module_sdk_ledger::vat::VatRates::on(ctx, moment.date)?
             .standard_percent()?
             .value();
         (credited_vat.decimal() * (Decimal::ONE_HUNDRED + rate))
@@ -565,7 +549,7 @@ pub fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::{amount, date};
+    use module_sdk_ledger::testing::{amount, date};
 
     fn m(d: &str, seq: i64) -> Moment {
         Moment::new(date(d), seq)

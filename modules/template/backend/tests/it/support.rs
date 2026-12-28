@@ -1,14 +1,14 @@
 //! The test application and the objects of a typical case: an organization (the custodian), an
 //! owner, two items and a storage place with its materially responsible person.
 
-use engine::prelude::*;
-use engine::testing::TestApp;
 use mod_template::TemplateModule;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::testing::TestApp;
 
 /// The module on the core: the engine, the print forms, the template.
 pub fn app() -> TestApp {
     TestApp::builder()
-        .platform(print::PrintModule)
+        .platform(module_sdk_ledger::print::PrintModule)
         .module(TemplateModule)
         .build()
 }
@@ -118,7 +118,7 @@ pub fn q(s: &str) -> Qty {
 
 /// `(field, message)` of a 1001, in the order of the answer.
 #[track_caller]
-pub fn fields(err: &engine::testing::RpcError) -> Vec<(String, String)> {
+pub fn fields(err: &module_sdk_ledger::testing::RpcError) -> Vec<(String, String)> {
     assert_eq!(err.code, 1001, "{}", err.message);
     err.data["messages"]
         .as_array()

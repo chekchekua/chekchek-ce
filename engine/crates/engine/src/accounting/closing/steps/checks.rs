@@ -17,6 +17,8 @@ use crate::accounting::closing::gl::end_of;
 use crate::accounting::closing::hooks::BalanceSheetTotals;
 use crate::accounting::closing::sign_rules;
 use crate::accounting::format::{money, period_title};
+use crate::accounting::fx::invariants::FX_SETTLEMENT_FIRST_EVENT_RATE;
+use crate::accounting::invariants::DOCUMENTS_FOLLOW_TAX_STATUS;
 use crate::accounting::invariants::links;
 use crate::accounting::invariants::notices::EngineClosingNotice;
 use crate::notice::Notice;
@@ -63,31 +65,78 @@ impl ClosingStep for PeriodChecks {
 
     fn run(&self, cx: &mut StepCtx<'_, '_>, org: &Id, period: Period) -> Result<StepOutcome> {
         let read = cx.read();
+        let checks = PeriodView {
+            names: read.names(),
+            read: &read,
+            org,
+            period,
+        };
         let mut out = StepOutcome::default();
-        let at = end_of(period);
-        let names = read.names();
+        checks.period_not_ended(&mut out);
+        checks.drafts(&mut out)?;
+        checks.negative_stock(&mut out)?;
+        checks.negative_cash(&mut out)?;
+        checks.negative_stock_within_month(&mut out)?;
+        checks.negative_cash_within_month(&mut out)?;
 
-        if period.last_day() > read.today() {
+        // Balances on the wrong side for the nature of the account (an active account with a credit
+        // balance, a passive one with a debit balance), per the subconto that keep a balance at the
+        // end of the month: the registry rule `engine.balance_side_by_kind` (one check with
+        // `integrity.start`). It is a warning: the order of the documents may be wrong, and the
+        // month still closes.
+        out.diagnostics.extend(cx.check_rules(
+            org,
+            period,
+            &RuleScope::rules(&[BALANCE_SIDE_BY_KIND]),
+            Gate::Close,
+        )?);
+        // The documents of the month written under another tax status than that of their date: the
+        // return of the month would miss their VAT. The supplies in a currency whose advance was
+        // entered or changed after them: their income or goods keep the hryvnias of before.
+        out.diagnostics.extend(cx.check_rules(
+            org,
+            period,
+            &RuleScope::rules(&[DOCUMENTS_FOLLOW_TAX_STATUS, FX_SETTLEMENT_FIRST_EVENT_RATE]),
+            Gate::Close,
+        )?);
+        out.skipped = out.diagnostics.is_empty();
+        Ok(out)
+    }
+}
+
+/// The month whose preconditions are checked.
+struct PeriodView<'a> {
+    read: &'a ReadCtx<'a>,
+    names: crate::catalog::Names<'a>,
+    org: &'a Id,
+    period: Period,
+}
+
+impl PeriodView<'_> {
+    fn period_not_ended(&self, out: &mut StepOutcome) {
+        if self.period.last_day() > self.read.today() {
             out.diagnostics.push(
                 Notice::new(
                     EngineClosingNotice::PeriodNotEnded,
                     format!(
                         "{} ще не завершився (сьогодні {})",
-                        period_title(period),
-                        kernel::format_date_ua(read.today())
+                        period_title(self.period),
+                        kernel::format_date_ua(self.read.today())
                     ),
                 )
                 .cause("Закриття фіксує стан обліку на кінець місяця; документи, введені пізніше, потребуватимуть перезакриття")
                 .into(),
             );
         }
+    }
 
-        // Drafts of the period.
-        let app = read.app();
-        let drafts = read.all_documents(&DocFilter {
-            org: Some(*org),
-            from: Some(period.first_day()),
-            to: Some(period.last_day()),
+    /// The documents of the month left as drafts.
+    fn drafts(&self, out: &mut StepOutcome) -> Result<()> {
+        let app = self.read.app();
+        let drafts = self.read.all_documents(&DocFilter {
+            org: Some(*self.org),
+            from: Some(self.period.first_day()),
+            to: Some(self.period.last_day()),
             status: Some(DocStatus::Draft),
             include_deleted: Some(false),
             ascending: true,
@@ -101,7 +150,8 @@ impl ClosingStep for PeriodChecks {
             })
             .collect();
         for d in drafts.iter().take(MAX_LISTED) {
-            let title = read
+            let title = self
+                .read
                 .document_title(&d.id)?
                 .unwrap_or_else(|| d.number.clone());
             out.diagnostics.push(
@@ -130,9 +180,18 @@ impl ClosingStep for PeriodChecks {
                 .into(),
             );
         }
+        Ok(())
+    }
 
-        // Negative stock.
-        for row in read.balance("stock", org, at, &DimFilter::new(), &["warehouse", "item"])? {
+    fn negative_stock(&self, out: &mut StepOutcome) -> Result<()> {
+        let at = end_of(self.period);
+        for row in self.read.balance(
+            "stock",
+            self.org,
+            at,
+            &DimFilter::new(),
+            &["warehouse", "item"],
+        )? {
             let qty = row.qty(
                 crate::accounting::stock::register::StockRecord::F
                     .qty
@@ -146,11 +205,13 @@ impl ClosingStep for PeriodChecks {
             let item = row.dim("item").unwrap_or_default().to_string();
             // saturate: a row of the register without a warehouse is a key without one
             let warehouse = row.dim("warehouse").unwrap_or_default().to_string();
-            let allow_negative = read.negative_allowed_on("stock", org, period.last_day())?;
+            let allow_negative =
+                self.read
+                    .negative_allowed_on("stock", self.org, self.period.last_day())?;
             let message = format!(
                 "Від'ємний залишок «{}» на складі «{}»: {} (сума {})",
-                names.get(&item),
-                names.get(&warehouse),
+                self.names.get(&item),
+                self.names.get(&warehouse),
                 // Ukrainian notation, as in the print forms: `-3`, `-1,5` (not `-3.000`); the
                 // core's message formatting gives the same text as `print::format::qty`.
                 crate::accounting::format::qty(qty),
@@ -172,23 +233,27 @@ impl ClosingStep for PeriodChecks {
                 Notice::new(code, message)
                     .cause("Списано більше, ніж надійшло: собівартість списання не підтверджена надходженням")
                     .link(links::account_card_of(
-                        org,
-                        period.first_day(),
-                        period.last_day(),
+                        self.org,
+                        self.period.first_day(),
+                        self.period.last_day(),
                         crate::acc::GOODS_IN_WAREHOUSE.code(),
                         &item,
                     ))
                     .into(),
             );
         }
+        Ok(())
+    }
 
-        // Negative money is a balance below the floor of the key: zero, or minus the overdraft
-        // limit of a bank account with «Овердрафт» (the same floor as the document control,
-        // Інструкція № 291 рах. 31).
-        let floor = read.app().negative_floor("cash");
-        for row in read.balance(
+    /// Negative money is a balance below the floor of the key: zero, or minus the overdraft limit of
+    /// a bank account with «Овердрафт» (the same floor as the document control, Інструкція № 291
+    /// рах. 31).
+    fn negative_cash(&self, out: &mut StepOutcome) -> Result<()> {
+        let at = end_of(self.period);
+        let floor = self.read.app().negative_floor("cash");
+        for row in self.read.balance(
             "cash",
-            org,
+            self.org,
             at,
             &DimFilter::new(),
             &["kind", "account", "currency"],
@@ -207,7 +272,7 @@ impl ClosingStep for PeriodChecks {
                     // saturate: a dimension not set in the row is blank
                     .map(|d| (d.to_string(), json!(row.dim(d).unwrap_or_default())))
                     .collect();
-                if cur.to_scaled() >= floor(&read, org, &dims)? {
+                if cur.to_scaled() >= floor(self.read, self.org, &dims)? {
                     continue;
                 }
             }
@@ -218,7 +283,7 @@ impl ClosingStep for PeriodChecks {
                     EngineClosingNotice::NegativeCash,
                     format!(
                         "Від'ємний залишок коштів «{}» ({}): {}",
-                        names.get(&holder),
+                        self.names.get(&holder),
                         // saturate: a row of `cash` without a currency is a key without one
                         row.dim("currency").unwrap_or_default(),
                         crate::accounting::format::amount(cur)
@@ -228,49 +293,33 @@ impl ClosingStep for PeriodChecks {
                 .into(),
             );
         }
+        Ok(())
+    }
 
-        // Also checks negative balances within the month that recovered before its end: the
-        // month-end balances above do not show them. Money cannot be spent before it is received,
-        // and stock is written off only from what was received (постанова НБУ від 29.12.2017 № 148;
-        // П(С)БО 9 «Запаси», п. 16) (unverified).
-        let within = |span: &NegativeSpan| {
-            let until = span.until?;
-            Some(if until == span.from {
-                kernel::format_date_ua(span.from)
-            } else {
-                format!(
-                    "з {} по {}",
-                    kernel::format_date_ua(span.from),
-                    kernel::format_date_ua(until)
-                )
-            })
-        };
-        let dim = |span: &NegativeSpan, d: &str| {
-            span.dims
-                .get(d)
-                .and_then(Value::as_str)
-                // saturate: a holder without a card gets a blank name
-                .unwrap_or_default()
-                .to_string()
-        };
-        let link = |span: &NegativeSpan, fallback: Link| match &span.document {
-            Some(d) => Link::Document { id: d.id },
-            None => fallback,
-        };
-        let stock_spans =
-            read.negative_spans("stock", org, period.first_day(), period.last_day())?;
+    /// Negative stock within the month that recovered before its end: the balances at the end do not
+    /// show it. Stock is written off only from what was received (П(С)БО 9 «Запаси», п. 16)
+    /// (unverified).
+    fn negative_stock_within_month(&self, out: &mut StepOutcome) -> Result<()> {
+        let stock_spans = self.read.negative_spans(
+            "stock",
+            self.org,
+            self.period.first_day(),
+            self.period.last_day(),
+        )?;
         for span in &stock_spans {
-            let (Some(when), crate::ResValue::Qty(min)) = (within(span), &span.min) else {
+            let (Some(when), crate::ResValue::Qty(min)) = (within_month(span), &span.min) else {
                 continue;
             };
-            let item = dim(span, "item");
+            let item = dim_of(span, "item");
             let message = format!(
                 "Від'ємний залишок «{}» на складі «{}» {when}: до {}",
-                names.get(&item),
-                names.get(&dim(span, "warehouse")),
+                self.names.get(&item),
+                self.names.get(&dim_of(span, "warehouse")),
                 crate::accounting::format::qty(*min)
             );
-            let allow_negative = read.negative_allowed_on("stock", org, span.from)?;
+            let allow_negative = self
+                .read
+                .negative_allowed_on("stock", self.org, span.from)?;
             // The policy decides the kind: two codes, each with its condition.
             let code = if allow_negative {
                 EngineClosingNotice::NegativeStockWithinMonth
@@ -278,55 +327,89 @@ impl ClosingStep for PeriodChecks {
                 EngineClosingNotice::NegativeStockWithinMonthBlocked
             };
             let card = links::account_card_of(
-                org,
-                period.first_day(),
-                period.last_day(),
+                self.org,
+                self.period.first_day(),
+                self.period.last_day(),
                 crate::acc::GOODS_IN_WAREHOUSE.code(),
                 &item,
             );
             out.diagnostics.push(
                 Notice::new(code, message)
                     .cause("Списання заднім числом або надходження зі скасованим проведенням: товар списано раніше, ніж він надійшов, хоча на кінець місяця залишок відновився")
-                    .link(link(span, card))
+                    .link(document_of(span, card))
                     .into(),
             );
         }
-        let cash_spans = read.negative_spans("cash", org, period.first_day(), period.last_day())?;
+        Ok(())
+    }
+
+    /// Negative money within the month that recovered before its end. Money cannot be spent before it
+    /// is received (постанова НБУ від 29.12.2017 № 148) (unverified).
+    fn negative_cash_within_month(&self, out: &mut StepOutcome) -> Result<()> {
+        let cash_spans = self.read.negative_spans(
+            "cash",
+            self.org,
+            self.period.first_day(),
+            self.period.last_day(),
+        )?;
         for span in &cash_spans {
-            let (Some(when), crate::ResValue::Amount(min)) = (within(span), &span.min) else {
+            let (Some(when), crate::ResValue::Amount(min)) = (within_month(span), &span.min) else {
                 continue;
             };
-            let card =
-                links::account_card(org, Some(period.first_day()), Some(period.last_day()), "3");
+            let card = links::account_card(
+                self.org,
+                Some(self.period.first_day()),
+                Some(self.period.last_day()),
+                "3",
+            );
             out.diagnostics.push(
                 Notice::new(
                     EngineClosingNotice::NegativeCashWithinMonth,
                     format!(
                         "Від'ємний залишок коштів «{}» ({}) {when}: до {}",
-                        names.get(&dim(span, "account")),
-                        dim(span, "currency"),
+                        self.names.get(&dim_of(span, "account")),
+                        dim_of(span, "currency"),
                         crate::accounting::format::amount(*min)
                     ),
                 )
                 .cause("Кошти витрачено раніше, ніж вони надійшли на рахунок або в касу, хоча на кінець місяця залишок відновився")
-                .link(link(span, card))
+                .link(document_of(span, card))
                 .into(),
             );
         }
+        Ok(())
+    }
+}
 
-        // Balances on the wrong side for the nature of the account (an active account with a credit
-        // balance, a passive one with a debit balance), per the subconto that keep a balance at the
-        // end of the month: the registry rule `engine.balance_side_by_kind` (one check with
-        // `integrity.start`). It is a warning: the order of the documents may be wrong, and the
-        // month still closes.
-        out.diagnostics.extend(cx.check_rules(
-            org,
-            period,
-            &RuleScope::rules(&[BALANCE_SIDE_BY_KIND]),
-            Gate::Close,
-        )?);
-        out.skipped = out.diagnostics.is_empty();
-        Ok(out)
+/// When the balance was negative (`None` if it still is at the end of the month).
+fn within_month(span: &NegativeSpan) -> Option<String> {
+    let until = span.until?;
+    Some(if until == span.from {
+        kernel::format_date_ua(span.from)
+    } else {
+        format!(
+            "з {} по {}",
+            kernel::format_date_ua(span.from),
+            kernel::format_date_ua(until)
+        )
+    })
+}
+
+/// The value of a dimension of the span.
+fn dim_of(span: &NegativeSpan, dim: &str) -> String {
+    span.dims
+        .get(dim)
+        .and_then(Value::as_str)
+        // saturate: a dimension not set in the row is blank
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The document that made the balance negative, else `fallback`.
+fn document_of(span: &NegativeSpan, fallback: Link) -> Link {
+    match &span.document {
+        Some(d) => Link::Document { id: d.id },
+        None => fallback,
     }
 }
 
@@ -393,14 +476,13 @@ impl ClosingStep for FinalChecks {
                 .map(|i| crate::core_catalogs::OrgKind::of(&i))
                 .transpose()?
                 == Some(crate::core_catalogs::OrgKind::Fop);
+            // The difference the balance sheet shows, if there is one to show.
             let diff = balance
-                .as_ref()
                 .filter(|_| !fop)
-                // saturate: with no balance sheet the net assets are zero; the check warns on its
-                // own
-                .map_or(Amount::ZERO, |b| b.assets - b.liabilities);
+                .map(|b| b.assets - b.liabilities)
+                .filter(|diff| !diff.is_zero());
             for mut d in opening {
-                if !diff.is_zero() {
+                if let Some(diff) = diff {
                     d.message.push_str(&format!(
                         ", тому актив балансу відрізняється від пасиву на {}",
                         money(diff)

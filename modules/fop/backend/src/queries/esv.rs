@@ -1,10 +1,10 @@
 //! A FOP's ЄСВ за себе by month: the days on which the person is an entrepreneur and not exempt,
 //! and the base and the contribution of the month.
 
-use engine::prelude::*;
-use kernel::OnDate;
-use kernel::Share;
-use kernel::dates;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -48,7 +48,7 @@ pub struct EsvMonth {
 /// it is read from the chain of contributions ([`general::esv_chain`]). Any other month is computed
 /// on its own.
 pub fn esv_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     period: Period,
@@ -69,7 +69,7 @@ pub(crate) type GeneralBase<'a> =
 /// [`esv_month`] with `general_base` giving the base of a month on the general system (it maps the
 /// net income of the month before the contribution to the base and the contribution).
 pub(crate) fn esv_month_with(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     period: Period,
@@ -160,7 +160,10 @@ pub(crate) fn esv_month_with(
 /// ЄСВ за себе for a month before the start of accounting, from the opening data: the base the
 /// payer chose (not less than the minimum, п. 3 ч. 1 ст. 7 Закону № 2464-VI), or nothing for an
 /// exempt month. The month counts as a whole month.
-pub fn opening_month(ctx: &dyn engine::BoundedReads, o: &OpeningEsv) -> Result<EsvMonth> {
+pub fn opening_month(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    o: &OpeningEsv,
+) -> Result<EsvMonth> {
     let rates = EsvRates::load(ctx, o.period)?;
     let dim = o.period.days();
     let mut m = EsvMonth {

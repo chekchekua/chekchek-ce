@@ -1,9 +1,9 @@
 //! The notices shown above the report tables of the «Кадри» area (`ReportResult::notice`): the data
 //! for the Pension Fund portal (Порядок № 28-1) and military registration.
 
-use engine::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
+use module_sdk_ledger::notice::{Fix, NoticeKind, NoticeNorm, NoticeSpec};
 
-engine::notices! {
+module_sdk_ledger::notices! {
     /// The notices of the reports of the area «Кадри».
     pub enum HrReportNotice {
         /// The term of the заява-розрахунок of a leaf has passed and it is not filed.

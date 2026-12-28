@@ -2,10 +2,10 @@
 //! act: fills the rows with the posted waybills of the organization in the period of the act (and
 //! of its vehicle, when chosen), by date; returns the recalculated act (not saved).
 
-use engine::access::DocAction;
-use engine::prelude::*;
-use engine::usecase::DocInput;
-use engine::usecase::{Access, Rule, Target};
+use module_sdk_ledger::access::DocAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::DocInput;
+use module_sdk_ledger::usecase::{Access, Rule, Target};
 
 use super::{ACT_FILL, FilledDocument};
 use crate::documents::fuel_writeoff_act::{self as act, DOC_TYPE};
@@ -37,7 +37,7 @@ impl Query for WriteoffActFill {
             }
             act::fill(ctx, &mut doc)?;
             let doc = ctx.draft_recalc(doc, &[])?.0;
-            engine::actions::document_response(ctx, &doc).map(FilledDocument)
+            module_sdk_ledger::actions::document_response(ctx, &doc).map(FilledDocument)
         })
     }
 }

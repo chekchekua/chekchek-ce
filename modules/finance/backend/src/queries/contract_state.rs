@@ -4,16 +4,18 @@
 //! contract.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::accrual;
 use super::balances::{debt, gl_net};
+use super::interest_tax;
 use super::timeline::Timeline;
 use crate::model::accounts::is_long_term_account;
 use crate::model::at::At;
 use crate::model::contract::FinContract;
+use crate::model::fin_kind::FinKind;
 use crate::registers::DebtPart;
 
 /// The next payment of the schedule in force.
@@ -25,6 +27,11 @@ pub struct NextPayment {
     pub principal: Amount,
     pub interest: Amount,
     pub total: Amount,
+    /// The ПДФО and the military levy withheld from the interest of a lender who is an individual
+    /// (0 for the others).
+    pub withheld_taxes: Amount,
+    /// What to pay: the total less the taxes withheld.
+    pub to_pay: Amount,
 }
 
 /// The schedule in force: a posted «Графік платежів» (`docId`) or the schedule by the terms
@@ -44,7 +51,7 @@ pub struct ScheduleRef {
 pub struct ContractState {
     pub contract: Id,
     /// The kind of the financial contract (`finKind`).
-    #[schemars(extend("enum" = <crate::model::fin_kind::FinKind as engine::codes::CodeEnum>::CODES))]
+    #[schemars(extend("enum" = <crate::model::fin_kind::FinKind as module_sdk_ledger::codes::CodeEnum>::CODES))]
     pub kind: &'static str,
     /// Currency code of the contract (`UAH` for the hryvnia).
     pub currency: String,
@@ -55,9 +62,10 @@ pub struct ContractState {
     pub principal_long_term: Amount,
     pub overdue: Amount,
     pub overdue_since: Option<NaiveDate>,
-    /// Interest accrued and not paid.
+    /// Interest accrued and not paid, less the taxes withheld from an individual.
     pub interest_accrued: Amount,
-    /// The accrued interest plus the interest of the days not accrued yet.
+    /// The accrued interest plus the interest of the days not accrued yet, less the taxes to withhold
+    /// from an individual: what to pay on the day.
     pub interest_to_date: Amount,
     pub next: Option<NextPayment>,
     pub schedule: Option<ScheduleRef>,
@@ -65,7 +73,7 @@ pub struct ContractState {
 
 /// `finance.contractState.get` on the end of a day.
 pub fn contract_state(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     c: &FinContract,
     date: NaiveDate,
 ) -> Result<ContractState> {
@@ -81,8 +89,8 @@ pub fn contract_state(
     let overdue = tl.overdue_at(date);
     let account = c.account();
     let long = if is_long_term_account(&account)
-        || account == engine::acc::OTHER_LONG_TERM_RECEIVABLES.code()
-        || account == engine::acc::UNRELATED_INVESTMENTS.code()
+        || account == module_sdk_ledger::acc::OTHER_LONG_TERM_RECEIVABLES.code()
+        || account == module_sdk_ledger::acc::UNRELATED_INVESTMENTS.code()
     {
         let net = gl_net(ctx, c, &account, at.bound)?.owed().amount();
         if c.kind.is_liability() { -net } else { net }
@@ -92,12 +100,26 @@ pub fn contract_state(
     let interest = debt(ctx, c, DebtPart::Interest, at)?.owed().amount();
     let pending = accrual::pending(ctx, c, &tl, date, at)?;
     let unaccrued: Amount = pending.iter().map(|p| p.amount).sum();
-    let next = tl.next_row(date).map(|r| NextPayment {
-        date: r.date,
-        principal: r.principal,
-        interest: r.interest,
-        total: r.total,
-    });
+    let unaccrued = unaccrued - interest_tax::on_accrual_of(ctx, c, unaccrued, date, at)?;
+    // A lease is paid by its schedule whatever the books hold; a loan by what is outstanding.
+    let row = if c.kind.is_operating_lease() || c.kind == FinKind::LeaseInFinance {
+        tl.next_row(date).cloned()
+    } else {
+        tl.next_payment(&c.terms, date)
+    };
+    let next = row
+        .map(|r| -> Result<NextPayment> {
+            let withheld_taxes = interest_tax::of_instalment(ctx, c, r.interest, r.date)?;
+            Ok(NextPayment {
+                date: r.date,
+                principal: r.principal,
+                interest: r.interest,
+                total: r.total,
+                withheld_taxes,
+                to_pay: r.total - withheld_taxes,
+            })
+        })
+        .transpose()?;
     let schedule = tl.versions.last().map(|v| ScheduleRef {
         doc_id: v.doc,
         date: v.date,

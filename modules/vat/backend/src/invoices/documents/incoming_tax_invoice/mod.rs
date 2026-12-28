@@ -2,21 +2,26 @@
 //! supplier's tax invoice, checked against the first event of purchases, and the compensating
 //! liabilities of a purchase not used in taxable supplies.
 
-use engine::ModuleBuilder;
-use engine::acc;
-use engine::caps::refs::{SupplySupplierDeal, VatInputDeal};
-use engine::cash::DealView;
-use engine::document::{BasedOnCheck, BookedOn, Phase};
-use engine::meta::derived;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::caps::refs::{
+    MoneyPaymentBankDeal, MoneyPaymentCashDeal, SupplySupplierDeal, VatInputDeal,
+};
+use module_sdk_ledger::caps::{BasisDeal, Cap};
+use module_sdk_ledger::cash::{DealView, HolderKind};
+use module_sdk_ledger::document::{BasedOnCheck, BookedOn, Phase};
+use module_sdk_ledger::kernel::{NetAmount, Share};
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     Basis, ByCap, CapSource, DocDraft, DocInvariants, FieldSet, FromBasis, Remainder, Taken,
     TypedRow,
 };
-use engine::vat::VatRate;
-use kernel::{NetAmount, Share};
+use module_sdk_ledger::vat::attrs::VatEventAttrs;
+use module_sdk_ledger::vat::{VatRate, VatRates};
 
+use crate::domain::dates::DATA_END;
 use crate::domain::rows::sums_by_rate;
 use crate::domain::sign::Sign;
 use crate::invoices::documents::INCOMING;
@@ -27,23 +32,29 @@ use crate::invoices::documents::common::{
 use crate::invoices::documents::rows::{
     self, IncomingInvoiceRow, IncomingInvoiceTables, InvoiceQty, InvoiceRow, InvoiceTotals, ROWS,
 };
-use crate::invoices::queries::compensating::capitalized;
+use crate::invoices::documents::service_on_goods;
+use crate::invoices::queries::compensating;
 use crate::invoices::queries::input_credit::rows as input_rows;
 use crate::invoices::queries::input_credit::schedule;
 use crate::model::codes::CreditUsage;
 use crate::model::rates::{money, ua_date};
-use crate::model::sources::{PURCHASE, PURCHASES_OF, is_purchase};
+use crate::model::sources::{PURCHASE, PURCHASES_OF, is_payment, is_purchase};
 use crate::registers::vat_invoices::{
     self as register, InvoiceBasis, InvoiceDirection, InvoiceKind, InvoiceMovement,
 };
 use crate::rules::VatNotice;
+use compensating::capitalized;
 
+mod advance;
 mod credit_month;
 mod credit_state;
 mod model;
 mod registration;
 
-pub use credit_month::{credit_right_date, drawing_month_open, suspended_days};
+use credit_month::lengthened_term;
+pub use credit_month::{
+    credit_right_date, drawing_month_open, lengthened_term_note, suspended_days,
+};
 pub(crate) use credit_state::deferral_text;
 use credit_state::first_event_warning;
 pub use credit_state::{
@@ -65,6 +76,8 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
         .invariants()
         .based_on::<ByCap<SupplySupplierDeal>>()
         .based_on::<ByCap<VatInputDeal>>()
+        .based_on::<ByCap<MoneyPaymentBankDeal>>()
+        .based_on::<ByCap<MoneyPaymentCashDeal>>()
         .legal_path(super::DATED_BY_EVENT);
     m.document_mark(&UNCONFIRMED_MARK);
 }
@@ -75,7 +88,7 @@ impl FromBasis<ByCap<SupplySupplierDeal>> for IncomingTaxInvoice {
     fn from_basis(
         basis: &CapSource<DealView>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // Takes the remainder of the purchase: its first event less what the posted registrations
@@ -90,7 +103,7 @@ impl FromBasis<ByCap<VatInputDeal>> for IncomingTaxInvoice {
     fn from_basis(
         basis: &CapSource<DealView>,
         taken: &Taken,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         // Takes the remainder of the purchase: its first event less what the posted registrations
@@ -142,15 +155,18 @@ impl DocumentType for IncomingTaxInvoice {
         // `vat_events`: the compensating liabilities of п. 198.5 «а» / ст. 199 ПКУ
         .moves(&["vat.invoices", "vat_events"])
         // The tax invoice of the supplier belongs to the deal of the purchase it is registered on.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+        .capability(module_sdk_ledger::Cap::Basis(BasisDeal::Sets))
         // This is the supplier's tax invoice that the organization records (п. 198.6 ПКУ), the
         // target of the notices of other modules that ask to record one (`Fix::document_with`).
-        .capability(engine::caps::Cap::TaxInvoice(engine::settlements::Side::Supplier))
+        .capability(Cap::TaxInvoice(module_sdk_ledger::settlements::Side::Supplier))
         .number_prefix("ВПН-")
         .hryvnia_only()
         .based_on_capability(PURCHASE)
         // The fee of a commission agent, the services of a processor (п. 198.1, 198.6 ПКУ).
         .based_on_capability(Cap::VatInput)
+        // An advance to the supplier (п. 187.1, 198.2 ПКУ).
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Bank))
+        .based_on_capability(Cap::MoneyPayment(HolderKind::Cash))
         // The supplier dates its tax invoice by its first event, which may be our prepayment
         // (п. 187.1 ПКУ), so it may legally be earlier than the receipt it is entered on.
         .base_date(BaseDate::may_precede("the tax invoice of the supplier is dated by his first event, which may be a prepayment before the receipt (п. 187.1 ПКУ); the tax credit follows the registration in ЄРПН, checked by the dates of the invoice itself"))
@@ -180,7 +196,7 @@ impl DocumentType for IncomingTaxInvoice {
     /// A copy is another tax invoice: it is not registered until its own date is entered.
     fn on_copy(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _source: &Document,
     ) -> Result<()> {
@@ -193,11 +209,12 @@ impl DocumentType for IncomingTaxInvoice {
     /// in the field of a registration without rows fills it the same way as «на підставі».
     fn fields_changed(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         changed: &[String],
     ) -> Result<()> {
         registration::follow(doc, changed)?;
+        rows::follow_typed_volume(doc, changed)?;
         if !changed.iter().any(|c| c == H.purchase.name())
             || doc
                 .rows(ROWS)
@@ -208,8 +225,11 @@ impl DocumentType for IncomingTaxInvoice {
         }
         match purchase_of(ctx, doc)? {
             Some(src) => {
-                let taken =
-                    engine::typed::Taken::of(ctx, engine::typed::AnyDocRef(src.id), &doc.id)?;
+                let taken = module_sdk_ledger::typed::Taken::of(
+                    ctx,
+                    module_sdk_ledger::typed::AnyDocRef(src.id),
+                    &doc.id,
+                )?;
                 fill_from_source(
                     ctx,
                     &purchase_source(ctx, &src)?,
@@ -222,10 +242,11 @@ impl DocumentType for IncomingTaxInvoice {
     }
 
     /// The supplier's tax invoice exists only for a purchase from a resident VAT payer with VAT
-    /// (п. 198.6, 201.1 ПКУ); import and services of a nonresident lead elsewhere.
+    /// (п. 198.6, 201.1 ПКУ) or for an advance to him; import and services of a nonresident lead
+    /// elsewhere.
     fn based_on_check(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         crate::invoices::documents::based_on::incoming_invoice(ctx, src)
@@ -269,9 +290,20 @@ impl DocumentType for IncomingTaxInvoice {
             ));
         }
         // An invoice entered next month offers the month it is drawn up in.
-        if let Some(w) = credit_month::later_month_note(ctx, doc)? {
+        if let Some(w) = lengthened_term_note(ctx, doc, "ПН")? {
+            out.notice(Notice::on(
+                VatNotice::CreditTermLengthened,
+                FieldError::new(H.supplier_date.name(), w),
+            ));
+        } else if let Some(w) = credit_month::later_month_note(ctx, doc)? {
             out.notice(Notice::on(
                 VatNotice::CreditMonthLater,
+                FieldError::new("date", w),
+            ));
+        }
+        if let Some(w) = credit_month::late_registration_note(ctx, doc)? {
+            out.notice(Notice::on(
+                VatNotice::CreditMonthAfterLateRegistration,
                 FieldError::new("date", w),
             ));
         }
@@ -282,13 +314,12 @@ impl DocumentType for IncomingTaxInvoice {
             ));
         }
         if doc.header.read(H.credit_usage)? == Some(CreditUsage::Mixed)
-            && let Some(share) =
-                crate::invoices::queries::compensating::taxable_share(ctx, &doc.org, doc.date)?
+            && let Some(share) = compensating::taxable_share(ctx, &doc.org, doc.date)?
         {
             for (code, w) in share.notes {
                 out.notice(Notice::on(
                     code,
-                    FieldError::new(crate::invoices::queries::compensating::USAGE_FIELD, w),
+                    FieldError::new(compensating::USAGE_FIELD, w),
                 ));
             }
         }
@@ -301,60 +332,20 @@ impl DocumentType for IncomingTaxInvoice {
                 FieldError::new(ROWS, w),
             ));
         }
-        // An organization with untaxed supplies, the use not chosen.
-        if let Some(w) = crate::invoices::queries::compensating::unmarked_use_warning(ctx, doc)? {
+        if let Some(w) = compensating::exempt_goods::unmarked_exempt_goods(ctx, doc)? {
             out.notice(Notice::on(
-                VatNotice::CreditUsageNotChosen,
-                FieldError::new(crate::invoices::queries::compensating::USAGE_FIELD, w),
+                VatNotice::ExemptGoodsCreditKept,
+                FieldError::new(compensating::USAGE_FIELD, w),
             ));
         }
-        // Covers an invoice entered after the goods were used untaxed: the uses posted before it
-        // charged the liabilities of п. 198.5 ПКУ without it. This applies whether or not it is
-        // marked for an untaxed use, because the liabilities of goods without the credit wait for
-        // its registration (`engine::vat::compensated`; the walk names only the stale uses).
-        {
-            let mut items: Vec<Id> = Vec::new();
-            for r in doc.rows(ROWS) {
-                if let Some(item) = r.read(crate::invoices::documents::rows::InvoiceRow::F.item)? {
-                    items.push(item.id());
-                }
-            }
-            let from = match doc.header.read(H.supplier_date)? {
-                Some(d) => d.min(doc.date),
-                None => doc.date,
-            };
-            // The uses of the locked period: charged by this document, not to be reposted.
-            let locked = locked_pending(ctx, doc)?;
-            let except: Vec<Id> = match &locked {
-                Some(l) => l.parts.iter().map(|p| p.recorder).collect(),
-                None => Vec::new(),
-            };
-            if let Some(n) = engine::vat::compensated::purchase_repost_warning_except(
-                ctx, doc, &items, from, &except,
-            )? {
-                out.notice(n.at(ROWS));
-            }
-            if let Some(l) = locked {
-                let rates = engine::vat::VatRates::on(ctx, l.date)?;
-                let mut vat = Amount::ZERO;
-                for p in &l.parts {
-                    let line = engine::vat::conditional::ConditionalLine {
-                        rate: p.rate,
-                        min_base: None,
-                    };
-                    if let Some((_, v)) = engine::vat::conditional::liability(&rates, &line, p.cost)
-                    {
-                        vat += v;
-                    }
-                }
-                if let Some(n) =
-                    engine::vat::locked_pending::warning(ctx, &l.parts, vat, l.registered, l.date)?
-                {
-                    out.notice(n.at(ROWS));
-                }
-            }
+        // An organization with untaxed supplies, the use not chosen.
+        if let Some(w) = compensating::unmarked_use_warning(ctx, doc)? {
+            out.notice(Notice::on(
+                VatNotice::CreditUsageNotChosen,
+                FieldError::new(compensating::USAGE_FIELD, w),
+            ));
         }
-        Ok(())
+        untaxed_use_notices(ctx, doc, out)
     }
 
     /// The state is «Не підтверджена обліковими даними» while the first event of purchases does not
@@ -363,7 +354,7 @@ impl DocumentType for IncomingTaxInvoice {
     /// calculator `vat.input_credit` recognizes the credit on its date (ПКУ п. 198.2).
     fn business_state(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
     ) -> Result<Option<BusinessState>> {
         credit_state(ctx, doc)
@@ -383,7 +374,11 @@ impl DocumentType for IncomingTaxInvoice {
         )
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         rows::recalc_document_rows(ctx, doc)
     }
 
@@ -423,22 +418,23 @@ impl DocumentType for IncomingTaxInvoice {
         ) {
             set.movement(m);
         }
-        crate::invoices::queries::compensating::post_liabilities(
+        compensating::post_liabilities(
             ctx,
             doc,
             &format!("за ПН № {}", h.supplier_number),
             &mut set,
         )?;
         // Charges here, on the first open day but not earlier than the registration (as
-        // `engine::vat::locked_pending` does), the liabilities of п. 198.5 ПКУ that an assignment
-        // of the right to the goods of this advance in the locked period owes on this credit.
+        // `module_sdk_ledger::vat::locked_pending` does), the liabilities of п. 198.5 ПКУ that an
+        // assignment of the right to the goods of this advance in the locked period owes on this
+        // credit.
         post_assigned_advances(ctx, doc, &h.supplier_number, &mut set)?;
         // Charges here, on the first open day, the compensating liabilities of п. 198.5 ПКУ that
         // waited for this registration in documents of the locked period
-        // (`engine::vat::locked_pending`).
+        // (`module_sdk_ledger::vat::locked_pending`).
         if let Some(locked) = locked_pending(ctx, doc)? {
             // The VAT booked is for the warning of `check`.
-            let _vat: Amount = engine::vat::locked_pending::post(
+            let _vat: Amount = module_sdk_ledger::vat::locked_pending::post(
                 ctx,
                 &mut set,
                 &locked.parts,
@@ -451,17 +447,17 @@ impl DocumentType for IncomingTaxInvoice {
 }
 
 /// For a registration `doc`: the п. 198.5 ПКУ liabilities that assignments of the right to its
-/// advance's goods owe on its credit ([`engine::ports::AssignedAdvances`]), and the day from which
-/// the registration charges those of the locked period. Empty without the port, a contract or a
-/// credit.
+/// advance's goods owe on its credit ([`module_sdk_ledger::ports::AssignedAdvances`]), and the day
+/// from which the registration charges those of the locked period. Empty without the port, a
+/// contract or a credit.
 fn assigned_advance_charges(
     ctx: &dyn PostingReads,
     doc: &Document,
-) -> Result<(Vec<engine::ports::AssignedAdvanceCharge>, Date)> {
+) -> Result<(Vec<module_sdk_ledger::ports::AssignedAdvanceCharge>, Date)> {
     let registered = credit_right_date(doc)?;
-    let date = engine::vat::locked_pending::charge_date(ctx, &doc.org, registered)?;
+    let date = module_sdk_ledger::vat::locked_pending::charge_date(ctx, &doc.org, registered)?;
     let (Some(port), Some(contract)) = (
-        ctx.port::<dyn engine::ports::AssignedAdvances>(),
+        ctx.port::<dyn module_sdk_ledger::ports::AssignedAdvances>(),
         doc.header.read(H.contract)?,
     ) else {
         return Ok((Vec::new(), date));
@@ -480,11 +476,11 @@ fn assigned_advance_charges(
         Some(d) => d,
         None => doc.date,
     };
-    let lock = engine::vat::locked_pending::lock_date(ctx, &doc.org)?;
+    let lock = module_sdk_ledger::vat::locked_pending::lock_date(ctx, &doc.org)?;
     let charges = port.owed(
         ctx,
         &doc.org,
-        &engine::ports::AdvanceCredit {
+        &module_sdk_ledger::ports::AdvanceCredit {
             counterparty: counterparty.id(),
             contract: contract.id(),
             invoice: doc.id,
@@ -499,8 +495,8 @@ fn assigned_advance_charges(
 
 /// Books the liabilities of the locked period's assignments ([`assigned_advance_charges`]): Дт 644
 /// «постачальник» Кт 641 (ПДВ) and, per rate, the event `NOT_OBJECT_USE` naming the assignment
-/// (`engine::ports::ASSIGNMENT_ATTR`). These feed the consolidated tax invoice of type 08 of
-/// «Сформувати ПН», whose графа 2 is this tax invoice of the supplier.
+/// (`module_sdk_ledger::ports::ASSIGNMENT_ATTR`). These feed the consolidated tax invoice of type
+/// 08 of «Сформувати ПН», whose графа 2 is this tax invoice of the supplier.
 fn post_assigned_advances(
     ctx: &PostingCtx<'_>,
     doc: &Document,
@@ -510,8 +506,8 @@ fn post_assigned_advances(
     let (charges, date) = assigned_advance_charges(ctx, doc)?;
     let h = IncomingTaxInvoiceHeader::read(&doc.header)?;
     let at = Moment::end_of(date);
-    let rates = engine::vat::VatRates::on(ctx, date)?;
-    let tax = engine::vat::liability::vat_tax_id(ctx)?;
+    let rates = VatRates::on(ctx, date)?;
+    let tax = module_sdk_ledger::vat::liability::vat_tax_id(ctx)?;
     for c in charges.iter().filter(|c| c.locked) {
         let vat = c.vat();
         if !vat.is_positive() {
@@ -531,24 +527,31 @@ fn post_assigned_advances(
             "Податкові зобов'язання з ПДВ за пп. «а» п. 198.5 ПКУ: право на товар за авансом відступлено ({assignment}), ПН № {number} зареєстровано після закриття місяця відступлення"
         ))
         .at(at);
-        set.entry(engine::vat::liability::direct(entry, tax.as_deref()));
+        set.entry(module_sdk_ledger::vat::liability::direct(
+            entry,
+            tax.as_deref(),
+        ));
         for (rate, base, v) in &c.parts {
             // The attributes: the rate and the base (the consolidated tax invoice reads them), the
-            // document and the assignment (`engine::ports::ASSIGNMENT_ATTR`).
-            let attrs = engine::vat::attrs::VatEventAttrs {
-                vat_rate: engine::vat::attrs::VatEventAttrs::rate_of(rate)?,
+            // document and the assignment (`module_sdk_ledger::ports::ASSIGNMENT_ATTR`).
+            let attrs = VatEventAttrs {
+                vat_rate: VatEventAttrs::rate_of(rate)?,
                 doc_type: Some(INCOMING.to_string()),
                 base: Some(*base),
                 assignment: Some(c.assignment),
                 ..Default::default()
             };
             set.movement(
-                engine::vat::VatEvent::out(engine::vat::conditional::Use::NotObject.event().code())
-                    .amounts(*base + *v, *v)
-                    .rate(&rates, rate)
-                    .attrs(attrs)
-                    .movement()
-                    .at(at),
+                module_sdk_ledger::vat::VatEvent::out(
+                    module_sdk_ledger::vat::conditional::Use::NotObject
+                        .event()
+                        .code(),
+                )
+                .amounts(*base + *v, *v)
+                .rate(&rates, rate)
+                .attrs(attrs)
+                .movement()
+                .at(at),
             );
         }
     }
@@ -583,9 +586,9 @@ fn assigned_advance_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<V
 
 /// For a registration `doc`: the compensating liabilities that are still waiting on the uses, in
 /// the locked period, of the goods of its purchase, and the day they are charged on
-/// ([`engine::vat::locked_pending`]); `None` if there are none.
+/// ([`module_sdk_ledger::vat::locked_pending`]); `None` if there are none.
 struct LockedPending {
-    parts: Vec<engine::vat::locked_pending::LockedPart>,
+    parts: Vec<module_sdk_ledger::vat::locked_pending::LockedPart>,
     registered: Date,
     date: Date,
 }
@@ -602,10 +605,10 @@ fn locked_pending(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Locke
             items.push(item.id());
         }
     }
-    let parts = engine::vat::locked_pending::parts(
+    let parts = module_sdk_ledger::vat::locked_pending::parts(
         ctx,
         &doc.org,
-        engine::typed::AnyDocRef(purchase.id()),
+        module_sdk_ledger::typed::AnyDocRef(purchase.id()),
         &items,
         doc.date,
     )?;
@@ -613,7 +616,7 @@ fn locked_pending(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Locke
         return Ok(None);
     }
     let registered = credit_right_date(doc)?;
-    let date = engine::vat::locked_pending::charge_date(ctx, &doc.org, registered)?;
+    let date = module_sdk_ledger::vat::locked_pending::charge_date(ctx, &doc.org, registered)?;
     Ok(Some(LockedPending {
         parts,
         registered,
@@ -621,16 +624,16 @@ fn locked_pending(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Locke
     }))
 }
 
-/// The structural invariants of the registration (`engine::typed::DocInvariants`): the organization
-/// and the contract, the rows, the dates of the supplier's tax invoice and of its registration, a
-/// tax invoice registered twice. The document is read as a draft, so its errors come with the
-/// generic ones. A blank supplier's date or supplier raises only its own error.
+/// The structural invariants of the registration (`module_sdk_ledger::typed::DocInvariants`): the
+/// organization and the contract, the rows, the dates of the supplier's tax invoice and of its
+/// registration, a tax invoice registered twice. The document is read as a draft, so its errors
+/// come with the generic ones. A blank supplier's date or supplier raises only its own error.
 impl DocInvariants for IncomingTaxInvoice {
     type Reading = DocDraft<IncomingTaxInvoice>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (h, date) = (&doc.header, doc.doc.date);
@@ -639,12 +642,20 @@ impl DocInvariants for IncomingTaxInvoice {
         check_vat_payer(ctx, &doc.doc.org, date, errors)?;
         check_contract(ctx, &doc.doc.org, h.contract, Some(cp), errors)?;
         rows::check_rows(doc.tables.goods.iter().map(|r| &r.line), errors);
-        registration::check(
-            h.registration_state,
-            h.registration_date,
-            h.suspended_from,
+        let dates = registration::Dates {
+            state: h.registration_state,
+            registered: h.registration_date,
+            suspended_from: h.suspended_from,
+            decision: h.decision_date,
+        };
+        registration::check(&dates, errors);
+        let today = ctx.app().today();
+        registration::check_decision(
+            &dates,
+            ctx.document_opt(&doc.doc.id)?.as_ref(),
+            today,
             errors,
-        );
+        )?;
         if supplier_date > date {
             errors.push(
                 H.supplier_date
@@ -693,15 +704,6 @@ impl DocInvariants for IncomingTaxInvoice {
                 )));
             }
         }
-        // п. 198.6 абз. 4 ПКУ: the days of a suspension of the registration (п. 201.16) run from
-        // the date of the suspension to the day before the registration by the decision.
-        if let (Some(suspended), Some(registered)) = (h.suspended_from, h.registration_date)
-            && suspended >= registered
-        {
-            errors.push(H.suspended_from.error(
-                "Дата зупинення реєстрації має бути ранішою за дату реєстрації в ЄРПН (за рішенням про реєстрацію)",
-            ));
-        }
         // п. 198.6 абз. 4, 5 ПКУ (the credit within 365 calendar days from the date the tax
         // invoice is drawn up) is the rule `vat.credit_only_registered_in_term`
         // (`crate::control::rules::credit_term`): it refuses the posting with 1001
@@ -718,8 +720,25 @@ impl DocInvariants for IncomingTaxInvoice {
 /// The last day of the right to the tax credit by a supplier's tax invoice or adjustment `d`
 /// (п. 198.6 ПКУ, п. 80 підрозд. 2 розд. XX): the term in force on the date it was drawn up (the
 /// document's own date if that is blank), plus the days its registration was suspended
-/// ([`suspended_days`]).
-pub fn final_credit_day(ctx: &dyn engine::BoundedReads, d: &Document) -> Result<chrono::NaiveDate> {
+/// ([`suspended_days`]). For a document dated later, the last day by the longer term, if it has one
+/// ([`lengthened_term`]).
+pub fn final_credit_day(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    d: &Document,
+) -> Result<chrono::NaiveDate> {
+    let own = own_credit_day(ctx, d)?;
+
+    Ok(match lengthened_term(ctx, d, own)? {
+        Some(longer) => own.max(longer.last_day),
+        None => own,
+    })
+}
+
+/// The last day by the term in force on the date the document was drawn up.
+fn own_credit_day(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    d: &Document,
+) -> Result<chrono::NaiveDate> {
     let supplied = match d.header.read(H.supplier_date)? {
         Some(s) => s,
         None => d.date,
@@ -734,7 +753,10 @@ pub fn final_credit_day(ctx: &dyn engine::BoundedReads, d: &Document) -> Result<
 pub const PURCHASE_FIELD: &str = H.purchase.name();
 
 /// The purchase named in the field [`PURCHASE_FIELD`], `None` while it is blank.
-pub fn purchase_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+pub fn purchase_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
     match purchase_id_of(doc) {
         Some(p) => ctx.document_opt(&p),
         None => Ok(None),
@@ -753,7 +775,7 @@ pub fn purchase_id_of(doc: &Document) -> Option<Id> {
 /// The purchase `src` (of the field [`PURCHASE_FIELD`]) as the source of [`fill_from_source`]:
 /// its deal read through the view of the core.
 pub fn purchase_source(
-    ctx: &dyn engine::InteractiveReads,
+    ctx: &dyn module_sdk_ledger::InteractiveReads,
     src: &Document,
 ) -> Result<CapSource<DealView>> {
     <ByCap<SupplySupplierDeal> as Basis>::read(ctx, src)
@@ -766,7 +788,7 @@ pub fn purchase_source(
 /// by choosing the purchase in the field of a registration without rows, and by the command
 /// «Заповнити за надходженням» (`vat.incomingInvoice.fill`).
 pub fn fill_from_source(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     source: &CapSource<DealView>,
     doc: &mut Document,
     registered: &[Document],
@@ -787,20 +809,20 @@ pub fn fill_from_source(
         rows::set(
             &mut doc.header,
             H.purchase,
-            engine::typed::Link::new(src.id),
+            module_sdk_ledger::typed::Link::new(src.id),
         );
     }
     // The supplier's date is derived for a purchase and taken from the source for a document with
     // input VAT.
     if !is_purchase(ctx.app(), &src.doc_type)
-        && !derived::is_manual(&doc.header, H.supplier_date.name())
+        && !derived::is_kept(&doc.header, H.supplier_date.name())
     {
         let date = Value::String(src.date.to_string());
-        derived::set_manual_value(&mut doc.header, H.supplier_date.name(), date);
+        derived::set_taken_value(&mut doc.header, H.supplier_date.name(), date);
     }
     // A document that is not a purchase of its rows names the rows of the supplier's tax invoice
     // itself (`Cap::VatInput`: the fee of a commission agent, the services of a processor).
-    let (rows_of, gross, vat) = match engine::vat::input::input_rows(ctx, src) {
+    let (rows_of, gross, vat) = match module_sdk_ledger::vat::input::input_rows(ctx, src) {
         Some(input) => {
             let input = input?;
             let mut only = src.clone();
@@ -826,8 +848,11 @@ pub fn fill_from_source(
         Some(r) if r.gross < gross => (r.gross, r.vat),
         _ => (gross, vat),
     };
-    let mut rows =
-        crate::invoices::documents::generator::rows_for_part(ctx, &rows_of, part, part_vat, gross)?;
+    let mut rows = if crate::model::sources::is_service_on_goods(ctx.app(), &src.doc_type) {
+        service_rows(ctx, src, (part, part_vat), part == gross)?
+    } else {
+        crate::invoices::documents::generator::rows_for_part(ctx, &rows_of, part, part_vat, gross)?
+    };
     if rows.is_empty() && part.is_positive() {
         rows = rows_of_objects(ctx, &rows_of, part, gross)?;
     }
@@ -845,13 +870,42 @@ pub fn fill_from_source(
     Ok(())
 }
 
+/// The one row of the supplier's tax invoice on a service for goods (`Cap::ServicesOnGoods`), of
+/// `gross` with `vat`: the service, not the goods whose cost it joins. One unit at its price when
+/// the invoice is for the whole of it.
+fn service_rows(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    src: &Document,
+    (gross, vat): (Amount, Amount),
+    whole: bool,
+) -> Result<Vec<Row>> {
+    let net = gross - vat;
+    if !net.is_positive() {
+        return Ok(Vec::new());
+    }
+    let f = InvoiceRow::F;
+    let mut row = service_on_goods::named_row(ctx, src)?;
+    if whole {
+        rows::set(&mut row, f.qty, InvoiceQty::ONE);
+        rows::set(&mut row, f.price, rows::InvoicePrice::of(net.decimal()));
+    }
+    rows::set(&mut row, f.amount, NetAmount::from_amount(net));
+    if let Some(rate) = src
+        .header
+        .read(module_sdk_ledger::vat::ServiceHeader::F.vat_rate)?
+    {
+        rows::set_taken(&mut row, f.vat_rate, rate);
+    }
+    Ok(vec![row])
+}
+
 /// The rows of a purchase whose rows name an object of another catalog instead of nomenclature (a
 /// receipt of non-current assets names the asset card): the name of the object, one unit, the
 /// amount without VAT and the rate of the row, in the share that `part` is of `whole` (with VAT).
 /// The recalculation computes the VAT of a row (п. 201.1 ПКУ: the description of the supply, the
 /// volume without VAT, the rate).
 fn rows_of_objects(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     src: &Document,
     part: Amount,
     whole: Amount,
@@ -887,7 +941,7 @@ fn rows_of_objects(
             if name.is_empty() {
                 continue;
             }
-            let net = amount.part(share, kernel::Rounding::Kopeck);
+            let net = amount.part(share, module_sdk_ledger::kernel::Rounding::Kopeck);
             let f = InvoiceRow::F;
             let mut row = Row::new();
             rows::set_taken(&mut row, f.description, name);
@@ -915,7 +969,7 @@ fn rows_of_objects(
 pub struct PurchaseRemainder {
     /// The rise of the contract's first event that the purchase caused (with VAT): the receipt less
     /// the advance it settles (the supplier's tax invoice for the advance is on the date of the
-    /// payment, п. 187.1, 201.7 ПКУ).
+    /// payment, п. 187.1, 201.7 ПКУ). For an advance, what it paid before the supply.
     pub first_event: Amount,
     pub first_event_vat: Amount,
     /// The posted registrations of the purchase other than the one being entered.
@@ -927,33 +981,32 @@ pub struct PurchaseRemainder {
 }
 
 /// The part of the first event of the purchase `purchase` (a document of
-/// [`crate::model::sources::PURCHASE`]) that its posted registrations `registered` have not taken
-/// ([`registered`] of the documents that took from it, `engine::typed::Taken`, or
+/// [`crate::model::sources::PURCHASE`] or an advance to a supplier) that its posted registrations `registered` have not taken
+/// ([`registered`] of the documents that took from it, `module_sdk_ledger::typed::Taken`, or
 /// [`registrations_except`]), not counting the one being entered. `None` for a document that raised
-/// no first event of purchases (not posted, or not a purchase by its rows). One supply may have
+/// no first event of purchases (not posted, or not a purchase by its rows or its operation). One supply may have
 /// several tax invoices of the supplier (п. 201.7 ПКУ: a full or a partial supply). Together they
 /// do not exceed its first event; the rest is an excess that the schedule of the credit does not
 /// recognize.
 pub fn purchase_remainder(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     purchase: &Document,
     registered: Vec<Document>,
 ) -> Result<Option<PurchaseRemainder>> {
-    if !is_purchase(ctx.app(), &purchase.doc_type) || !purchase.is_posted() {
+    let of_supplier =
+        is_purchase(ctx.app(), &purchase.doc_type) || is_payment(ctx.app(), &purchase.doc_type);
+    if !of_supplier || !purchase.is_posted() {
         return Ok(None);
     }
     let key = crate::invoices::queries::first_event::ContractKey {
-        counterparty: engine::document::party::deal_party_id(ctx.app(), purchase)?,
+        counterparty: module_sdk_ledger::document::party::deal_party_id(ctx.app(), purchase)?,
         contract: purchase.header.get_id("contract")?,
     };
     let events = crate::invoices::queries::first_event::load_of_key(
         ctx,
         &purchase.org,
         crate::invoices::queries::first_event::Direction::In,
-        MomentBound::end_of_day(
-            // saturate: the end of all data is the last day of the last year the program supports
-            kernel::dates::year_last_day(kernel::MAX_YEAR).unwrap_or(chrono::NaiveDate::MAX),
-        ),
+        MomentBound::end_of_day(DATA_END),
         key,
     )?
     .remove(&key)
@@ -974,8 +1027,7 @@ pub fn purchase_remainder(
     let mut registered_vat = Amount::ZERO;
     for d in &registered {
         registered_gross += schedule::gross_of(&sums_by_rate(d.rows(ROWS))?);
-        // saturate: a blank document total is zero, as the form shows it
-        registered_vat += d.totals.read(InvoiceTotals::F.vat)?.unwrap_or_default();
+        registered_vat += d.totals.read_or_default(InvoiceTotals::F.vat)?;
     }
     Ok(Some(PurchaseRemainder {
         first_event,
@@ -987,7 +1039,8 @@ pub fn purchase_remainder(
     }))
 }
 
-/// The registrations among the documents that took from a purchase (`engine::typed::Taken`).
+/// The registrations among the documents that took from a purchase
+/// (`module_sdk_ledger::typed::Taken`).
 pub fn registered(took: &[Document]) -> Vec<Document> {
     took.iter()
         .filter(|d| d.doc_type == INCOMING)
@@ -997,7 +1050,7 @@ pub fn registered(took: &[Document]) -> Vec<Document> {
 
 /// The posted supplier's tax invoices of a purchase but `except` ([`entered_of`]).
 pub fn registrations_except(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     purchase: &Document,
     except: Option<Id>,
 ) -> Result<Vec<Document>> {
@@ -1010,7 +1063,7 @@ pub fn registrations_except(
 /// The posted supplier's tax invoices of a purchase that give the credit: [`entered_of`] without
 /// those that wait for the registration in ЄРПН ([`awaits`]).
 pub fn registrations_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     purchase: &Document,
 ) -> Result<Vec<Document>> {
     let mut out = Vec::new();
@@ -1026,7 +1079,10 @@ pub fn registrations_of(
 /// name it in the field [`PURCHASE_FIELD`] and those entered «на підставі» it, each once, in date
 /// order. An invoice that waits for the registration is of the same supply, so a second one is not
 /// entered.
-pub fn entered_of(ctx: &dyn engine::BoundedReads, purchase: &Document) -> Result<Vec<Document>> {
+pub fn entered_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    purchase: &Document,
+) -> Result<Vec<Document>> {
     // By the index of the links: those that name the purchase, then those «на підставі» it.
     let all: Vec<Document> = ctx
         .documents_referring(&purchase.id, INCOMING, PURCHASE_FIELD)?
@@ -1051,7 +1107,10 @@ pub fn entered_of(ctx: &dyn engine::BoundedReads, purchase: &Document) -> Result
 /// The source of a registration: the purchase named in the field [`PURCHASE_FIELD`], else the
 /// document it was entered «на підставі» (a purchase of another type, such as a receipt of
 /// non-current assets, is only the base, see `fill_from_source`).
-pub fn source_of(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+pub fn source_of(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
     match purchase_of(ctx, doc)? {
         Some(p) => Ok(Some(p)),
         None => match doc.based_on {
@@ -1117,20 +1176,15 @@ impl AssetMark {
 /// активів» ([`IncomingInvoiceRow::non_current_assets`]). Every row is marked if the source of the
 /// registration has [`crate::model::sources::ASSET_ACQUISITION`] (a receipt of non-current assets);
 /// this also covers registrations saved before the field existed.
-pub fn asset_mark(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<AssetMark> {
+pub fn asset_mark(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<AssetMark> {
     let by_source = source_of(ctx, doc)?
         .is_some_and(|s| crate::model::sources::is_asset_acquisition(ctx.app(), &s.doc_type));
     let mut out = AssetMark::default();
     for r in doc.rows(ROWS) {
-        let amount = r.read(InvoiceRow::F.amount)?.map(NetAmount::amount);
-        let vat = r.read(InvoiceRow::F.vat)?;
-        // saturate: a blank amount or VAT of a row is zero (a lenient reading of a saved row), so
-        // the row adds nothing to the gross of the invoice
-        let gross = amount.unwrap_or_default() + vat.unwrap_or_default();
+        let gross = rows::row_gross(r)?;
         let marked = by_source
-            // saturate: a blank mark means «no», since the field is `default` and rows saved before
-            // the field existed have no mark
-            || mark_of(r)?.unwrap_or(false)
+            // Rows saved before the field existed have no mark.
+            || mark_of(r)? == Some(true)
             || r.read(IncomingInvoiceRow::F.asset)?.is_some();
         out.rows
             .push((r.read(InvoiceRow::F.item)?.map(|i| i.id()), gross, marked));
@@ -1145,7 +1199,7 @@ fn mark_of(r: &Row) -> Result<Option<bool>> {
 
 /// Whether some row of the supplier's tax invoice of a registration is of a purchase of
 /// non-current assets ([`AssetMark::any`]).
-pub fn acquires_assets(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn acquires_assets(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     Ok(asset_mark(ctx, doc)?.any())
 }
 
@@ -1159,8 +1213,7 @@ pub fn drawn_on(doc: &Document) -> Result<Date> {
 
 /// The VAT of the supplier's tax invoice of a registration (its totals).
 pub fn invoice_vat(doc: &Document) -> Result<Amount> {
-    // saturate: a blank document total is zero, as the form shows it
-    Ok(doc.totals.read(InvoiceTotals::F.vat)?.unwrap_or_default())
+    doc.totals.read_or_default(InvoiceTotals::F.vat)
 }
 
 /// What is left of the supplier's tax invoice of a registration for a decrease that has no
@@ -1206,14 +1259,7 @@ impl Unadjusted {
     fn add_rows(&mut self, rows: &[Row], sign: Sign) -> Result<()> {
         for r in rows {
             let item = r.read(InvoiceRow::F.item)?.map(|i| i.id());
-            let part = sign.apply(
-                r.read(InvoiceRow::F.amount)?
-                    .map(NetAmount::amount)
-                    // saturate: a blank amount in a row is zero, as the form shows it
-                    .unwrap_or_default()
-                    // saturate: a row without VAT (exempt, not an object) is zero
-                    + r.read(InvoiceRow::F.vat)?.unwrap_or_default(),
-            );
+            let part = sign.apply(rows::row_gross(r)?);
             match self.by_item.iter_mut().find(|(i, _)| *i == item) {
                 Some((_, a)) => *a += part,
                 None => self.by_item.push((item, part)),
@@ -1243,7 +1289,7 @@ pub fn unadjusted(ctx: &dyn PostingReads, doc: &Document, through: Date) -> Resu
 /// Whether the registration is of the supplier's tax invoice for an advance: its source (the field
 /// [`PURCHASE_FIELD`] or the base) is not a purchase. This is the invoice of a prepayment, which
 /// the refund of the prepayment corrects.
-pub fn of_advance(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn of_advance(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     Ok(!source_of(ctx, doc)?.is_some_and(|s| is_purchase(ctx.app(), &s.doc_type)))
 }
 
@@ -1261,21 +1307,23 @@ pub fn registrations_of_contract(
         (None, Some(cp)) => IncomingTaxInvoiceHeader::K.counterparty.is(cp),
         (None, None) => return Ok(Vec::new()),
     };
-    Ok(ctx
-        .all_documents(&DocFilter {
-            org: Some(*org),
-            types: Some(vec![INCOMING.into()]),
-            status: Some(DocStatus::Posted),
-            include_deleted: Some(false),
-            to: Some(through),
-            where_: vec![by],
-            ascending: true,
-            ..Default::default()
-        })?
-        .into_iter()
-        // saturate: a state the field cannot hold is reported by the check of the document
-        .filter(|d| !d.deletion_mark && !awaits(d).unwrap_or(false))
-        .collect())
+    let posted = ctx.all_documents(&DocFilter {
+        org: Some(*org),
+        types: Some(vec![INCOMING.into()]),
+        status: Some(DocStatus::Posted),
+        include_deleted: Some(false),
+        to: Some(through),
+        where_: vec![by],
+        ascending: true,
+        ..Default::default()
+    })?;
+    let mut out = Vec::new();
+    for d in posted {
+        if !d.deletion_mark && !awaits(&d)? {
+            out.push(d);
+        }
+    }
+    Ok(out)
 }
 
 /// Warns about a registration whose purchase its other registrations already cover: together they
@@ -1319,7 +1367,7 @@ fn purchase_warning(ctx: &dyn PostingReads, doc: &Document) -> Result<Option<Str
 /// The rejection text for filling from a purchase whose first event its registrations have already
 /// taken (or an advance covers whole); `None` if something is left.
 pub fn purchase_fill_refusal(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     purchase: &Document,
     except: Option<Id>,
 ) -> Result<Option<String>> {
@@ -1333,7 +1381,7 @@ pub fn purchase_fill_refusal(
     let name = ctx.repr(&purchase.id.to_string())?;
     if r.registered.is_empty() {
         return Ok(Some(format!(
-            "Надходження «{name}» повністю покрито попередньою оплатою: ПН на неї постачальник склав на дату оплати (п. 187.1, 201.7 ПКУ). Зареєструйте ту ПН без документа надходження: ПДВ → Вхідні податкові накладні → Створити."
+            "Надходження «{name}» повністю покрито попередньою оплатою: ПН на неї постачальник склав на дату оплати (п. 187.1, 201.7 ПКУ). Зареєструйте ту ПН на підставі документа оплати: «На підставі» → «Вхідна податкова накладна»."
         )));
     }
     let mut names = Vec::new();
@@ -1353,4 +1401,57 @@ pub fn purchase_fill_refusal(
         names.join(", "),
         money(r.first_event)
     )))
+}
+
+/// The notices of an invoice entered after its goods were used untaxed: the uses posted before it
+/// charged the liabilities of п. 198.5 ПКУ without it. They apply whether or not the invoice is
+/// marked for an untaxed use, because the liabilities of goods without the credit wait for its
+/// registration (`module_sdk_ledger::vat::compensated`; the walk names only the stale uses).
+fn untaxed_use_notices(ctx: &dyn PostingReads, doc: &Document, out: &mut DocChecks) -> Result<()> {
+    let mut items: Vec<Id> = Vec::new();
+    for r in doc.rows(ROWS) {
+        if let Some(item) = r.read(crate::invoices::documents::rows::InvoiceRow::F.item)? {
+            items.push(item.id());
+        }
+    }
+    let from = match doc.header.read(H.supplier_date)? {
+        Some(d) => d.min(doc.date),
+        None => doc.date,
+    };
+    // The uses of the locked period: charged by this document, not to be reposted.
+    let locked = locked_pending(ctx, doc)?;
+    let except: Vec<Id> = match &locked {
+        Some(l) => l.parts.iter().map(|p| p.recorder).collect(),
+        None => Vec::new(),
+    };
+    if let Some(n) = module_sdk_ledger::vat::compensated::purchase_repost_warning_except(
+        ctx, doc, &items, from, &except,
+    )? {
+        out.notice(n.at(ROWS));
+    }
+    if let Some(l) = locked {
+        let rates = VatRates::on(ctx, l.date)?;
+        let mut vat = Amount::ZERO;
+        for p in &l.parts {
+            let line = module_sdk_ledger::vat::conditional::ConditionalLine {
+                rate: p.rate,
+                min_base: None,
+            };
+            if let Some((_, v)) =
+                module_sdk_ledger::vat::conditional::liability(&rates, &line, p.cost)
+            {
+                vat += v;
+            }
+        }
+        if let Some(n) = module_sdk_ledger::vat::locked_pending::warning(
+            ctx,
+            &l.parts,
+            vat,
+            l.registered,
+            l.date,
+        )? {
+            out.notice(n.at(ROWS));
+        }
+    }
+    Ok(())
 }

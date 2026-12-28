@@ -2,17 +2,24 @@
 //! `view`), the rows of a line form with the drill-down to the accounts and the GL reports, the
 //! diagnostics rows, the placement in «Звітність» and the parameters of the annual forms 3–5.
 
+use std::collections::BTreeSet;
+
 use chrono::{Datelike, NaiveDate};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::report::{ColumnKey, params_object};
-use engine::sections::Visibility;
-use engine::typed::{FieldEnum, FieldId, FieldSet, Kind, Ref, ReportParams};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::NoticeCatalog;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::{ColumnKey, params_object};
+use module_sdk_ledger::sections::Visibility;
+use module_sdk_ledger::typed::Account;
+use module_sdk_ledger::typed::{FieldEnum, FieldId, FieldSet, Kind, Ref, ReportParams};
 use serde::Serialize;
 
 use crate::model::edition::{self, ColumnDef, Edition, FormKind, Framework, LineKind};
-use crate::queries::compute::{StatementColumn, needs_split};
-use crate::queries::run::{FormRun, StatementPeriod};
+use crate::queries::compute::needs_split;
+use crate::queries::package::source_label;
+use crate::queries::run::{ColumnSource, FormRun, StatementPeriod};
 use crate::queries::view::{self, view_lines};
 
 /// «Код рядка»: the code of a line (or an account under it).
@@ -102,7 +109,7 @@ pub(crate) fn account_drill(
     to: NaiveDate,
     account: &str,
 ) -> Result<Drill> {
-    let typed = engine::typed::Account::parse(account, chart)?;
+    let typed = Account::parse(account, chart)?;
     Ok(match chart.get(account) {
         Some(a)
             if !a.subconto.is_empty()
@@ -159,7 +166,7 @@ pub(crate) fn form_param(
             let policy = crate::model::policy::StatementsPolicy::of(
                 &ctx.policy(
                     org,
-                    kernel::Year::new(year)
+                    Year::new(year)
                         .map_err(|e| Error::field("year", e.to_string()))?
                         .last_day(),
                 )?,
@@ -253,34 +260,46 @@ pub(crate) fn line_rows(
             };
         }
         if mode == ViewMode::Exact && !computed && !v.loss {
-            let mut accounts: Vec<String> = Vec::new();
-            for c in &run.columns {
-                for x in c.exact.accounts_of(&l.code) {
-                    if !accounts.contains(&x.account) {
-                        accounts.push(x.account.clone());
-                    }
-                }
-            }
-            accounts.sort();
-            for a in accounts {
-                let amount_of = |col: &StatementColumn| {
-                    col.contributions
-                        .get(&l.code)
-                        .and_then(|v| v.iter().find(|c| c.account == a))
-                        .map(|c| c.amount)
-                        // saturate: an account with no contribution to the line is zero
-                        .unwrap_or(Amount::ZERO)
-                };
-                let mut child = ReportRow::new(level + 1)
-                    .put(&LINE, &a)
-                    .put(&LABEL, &account_label(&chart, &a));
-                for c in &run.columns {
-                    child = child
-                        .amount(c.key, amount_of(&c.exact))
-                        .drill(c.key, drill(&a, c.key, c.from, c.to)?);
-                }
+            for child in account_rows(run, &l.code, level + 1, &chart, drill)? {
                 row = row.child(child);
             }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// The accounts that make up the line `line`, with the drill-down to their cards.
+fn account_rows(
+    run: &FormRun,
+    line: &str,
+    level: u32,
+    chart: &Chart,
+    drill: &dyn Fn(&str, &str, NaiveDate, NaiveDate) -> Result<Drill>,
+) -> Result<Vec<ReportRow>> {
+    let accounts: BTreeSet<&str> = run
+        .columns
+        .iter()
+        .flat_map(|c| c.exact.accounts_of(line))
+        .map(|x| x.account.as_str())
+        .collect();
+    let mut rows = Vec::new();
+    for a in accounts {
+        let mut row = ReportRow::new(level)
+            .put(&LINE, &a.to_string())
+            .put(&LABEL, &account_label(chart, a));
+        for c in &run.columns {
+            let amount = c
+                .exact
+                .contributions
+                .get(line)
+                .and_then(|v| v.iter().find(|c| c.account == a))
+                .map(|c| c.amount)
+                // saturate: an account with no contribution to the line is zero
+                .unwrap_or(Amount::ZERO);
+            row = row
+                .amount(c.key, amount)
+                .drill(c.key, drill(a, c.key, c.from, c.to)?);
         }
         rows.push(row);
     }
@@ -299,13 +318,42 @@ pub(crate) fn columns_of(run: &FormRun, mode: ViewMode) -> Vec<Column> {
     cols
 }
 
+/// The rows under the lines of a form on the screen: its diagnostics, then the remarks of the
+/// program about the form ([`remarks`]).
 pub(crate) fn diagnostics_rows(run: &FormRun) -> Vec<ReportRow> {
+    let remarks = remarks(run)
+        .into_iter()
+        .map(|text| ReportRow::new(0).put(&LABEL, &format!("Примітка: {text}")));
+    diagnostic_lines(run).into_iter().chain(remarks).collect()
+}
+
+/// What the program tells the accountant about the form before it is signed: where the comparative
+/// columns come from and that the lines of the edition were not checked against the official form.
+/// It is said on the screen only. The printed form is signed by the head and holds nothing but the
+/// details of the form the Мінфін approved (Закон № 996-XIV ст. 11; НП(С)БО 25 додатки 1, 2).
+fn remarks(run: &FormRun) -> Vec<String> {
+    let mut out: Vec<String> = run
+        .columns
+        .iter()
+        .filter(|c| c.source != ColumnSource::Ledger)
+        .map(|c| format!("графа «{}» — {}", c.label, source_label(c.source)))
+        .collect();
+    if !run.edition.verified {
+        out.push(format!(
+            "видання форми {} складено за вторинними джерелами: до подання звірте коди рядків з офіційним бланком",
+            run.edition.id()
+        ));
+    }
+    out
+}
+
+fn diagnostic_lines(run: &FormRun) -> Vec<ReportRow> {
     run.diagnostics
         .iter()
         .filter(|d| {
             d.severity() != Severity::Info
                 || d.code()
-                    == engine::notice::NoticeCatalog::code(
+                    == NoticeCatalog::code(
                         crate::rules::notices::StatementsNotice::RoundingAdjusted,
                     )
         })
@@ -393,7 +441,9 @@ pub struct FormParams {
 pub(crate) fn placement(order: u32, full_only: bool) -> Placement {
     let mut v = vec![Visibility::legal_entity()];
     if full_only {
-        v.push(Visibility::flag(engine::ProfileFlag::FullStatements));
+        v.push(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::FullStatements,
+        ));
     }
     Placement::new("reporting", "reports", order).visible(Visibility::all(v))
 }
@@ -427,7 +477,7 @@ impl AnnualParams {
                 "Вкажіть кінець звітного року (to) або рік (year)",
             )
         })?;
-        kernel::dates::year_last_day(y)
+        dates::year_last_day(y)
             .ok_or_else(|| Error::field(Self::F.year.name(), format!("Некоректний рік {y}")))
     }
 

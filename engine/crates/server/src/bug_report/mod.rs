@@ -399,8 +399,14 @@ impl Reporter {
 
     /// Ids of the reports waiting in the outbox, oldest first.
     pub fn pending(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return Vec::new();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            // No report was ever queued.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                tracing::warn!("чергу повідомлень про проблеми не прочитано: {e}");
+                return Vec::new();
+            }
         };
         let mut ids: Vec<String> = entries
             // saturate: an entry of the outbox that cannot be read is not a report
@@ -423,6 +429,16 @@ impl Reporter {
             return Outcome::Queued {
                 reason: "на цьому сервері не задано токенів GitHub для повідомлень".into(),
             };
+        }
+        if let Some((g, sources)) = &github
+            && let Some(kind) = g.unsendable_token()
+        {
+            let reason = sources.unsendable(kind);
+            tracing::warn!(
+                report = id,
+                "повідомлення про проблему не надіслано: {reason}"
+            );
+            return Outcome::Queued { reason };
         }
         {
             let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());

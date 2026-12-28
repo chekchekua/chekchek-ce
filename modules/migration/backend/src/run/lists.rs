@@ -1,28 +1,33 @@
 //! Processes the rows of the catalog sheets: counterparties, the organization's bank accounts,
-//! warehouses, items with units, persons, employees with divisions and positions, contracts and
-//! fixed assets. Handles matching, duplicates within a file and update policies.
+//! warehouses, items with units, contracts and fixed assets (persons and employees —
+//! [`super::people`]). Handles matching, duplicates within a file and update policies.
 
 use std::collections::HashMap;
 
-use engine::accounting::cash::{BankAccountData, BankAccountKind};
-use engine::accounting::people::EmployeeData;
-use engine::accounting::people::position::Position;
-use engine::core_catalogs::{
-    Citizenship, ContractData, CounterpartyData, CounterpartyKind, CurrencyData, DivisionData,
-    DivisionKind, Item, ItemData, ItemKind, Person, PersonData, Unit, UnitData, Warehouse,
-    WarehouseData, WarehouseKind,
+use module_sdk_ledger::cash::{BankAccountData, BankAccountKind};
+use module_sdk_ledger::core_catalogs::ContractVatMode;
+use module_sdk_ledger::core_catalogs::{
+    ContractData, CounterpartyData, CounterpartyKind, CurrencyData, Item, ItemData, ItemKind, Unit,
+    UnitData, Warehouse, WarehouseData, WarehouseKind,
 };
-use engine::kinds::{
-    BankAccount, Contract, Counterparty, Currency as CurrencyCard, Division, Employee,
+use module_sdk_ledger::kernel::Currency;
+use module_sdk_ledger::kernel::EdrpouOrRnokpp;
+use module_sdk_ledger::kernel::IpnVat;
+use module_sdk_ledger::kernel::Mfo;
+use module_sdk_ledger::kernel::PersonName;
+use module_sdk_ledger::kernel::requisites;
+use module_sdk_ledger::kinds::{
+    BankAccount, Contract, Counterparty, Currency as CurrencyCard, Employee,
 };
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
 
-use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{CatalogKind, FieldId, Kind, Ref, TypedRow};
-use kernel::{Address, Edrpou, Iban, Rnokpp};
+use crate::report::MigrationNotice as N;
+use module_sdk_ledger::kernel::{Address, Edrpou, Iban, Rnokpp};
+use module_sdk_ledger::typed::{CatalogKind, FieldId, Kind, Ref, TypedRow};
 
 use super::Run;
-use super::catalog::Desired;
+use super::catalog::{Desired, Found};
 use crate::dict::{dict, normalize_name};
 use crate::model::{ContractKindValue, LegalKind};
 use crate::read::{Cell, values};
@@ -30,7 +35,7 @@ use crate::report::{FieldConflict, ItemRecord, Place};
 use crate::run::catalog::UpsertAt;
 use crate::sheet::fields::{
     SheetField, SheetKind, bank_accounts as bf, contracts as kf, counterparties as cf,
-    employees as ef, items as itf, persons as pf, warehouses as wf,
+    items as itf, warehouses as wf,
 };
 use crate::sheet::{DataRow, Sheet};
 
@@ -49,36 +54,51 @@ const ORDER: &[SheetKind] = &[
     SheetKind::FixedAssets,
 ];
 
-/// The fields that other modules add to the core's cards (their catalog extensions). The field
-/// names are those modules' data: the migration writes them as the BAS list gives them, and the
-/// card checks them when it is saved.
-pub(crate) mod ext {
-    /// «Вид зайнятості» of an employee (the payroll module).
-    pub const EMPLOYMENT_TYPE: &str = "employmentType";
-    /// «Оклад» of an employee (the payroll module).
-    pub const SALARY: &str = "salary";
-    /// «Ставка» of an employee (the payroll module).
-    pub const WORK_RATE: &str = "workRate";
-    /// «Рахунок витрат» of an employee (the payroll module): its cost address
-    /// (`{"account": …}`).
-    pub const EXPENSE: &str = "expense";
-    /// The depreciation of a fixed asset (the assets module): the method, the useful lives,
-    /// the residual value, the tax group.
-    pub const METHOD: &str = "method";
-    pub const USEFUL_LIFE: &str = "usefulLife";
-    pub const RESIDUAL_VALUE: &str = "residualValue";
-    pub const TAX_USEFUL_LIFE: &str = "taxUsefulLife";
-    pub const TAX_GROUP: &str = "taxGroup";
-}
-
-/// The «Основна» employment of the payroll module: a blank «Вид зайнятості» means the main job.
-const MAIN_EMPLOYMENT: &str = "MAIN";
-
 /// The expense account for wages and depreciation if the file has none: 92 «Адміністративні
 /// витрати» (with a warning).
-pub(super) const DEFAULT_EXPENSE_ACCOUNT: engine::acc::ChartAccount<(
-    Option<engine::kinds::ExpenseItem>,
-)> = engine::acc::ADMINISTRATIVE_EXPENSES;
+pub(super) const DEFAULT_EXPENSE_ACCOUNT: module_sdk_ledger::acc::ChartAccount<(
+    Option<module_sdk_ledger::kinds::ExpenseItem>,
+)> = module_sdk_ledger::acc::ADMINISTRATIVE_EXPENSES;
+
+/// A contract of the file with its references found.
+struct ContractRow {
+    name: String,
+    counterparty: Id,
+    /// The mode «Ціни» of a sale is «Експорт», to be confirmed: a nonresident buyer of a VAT payer.
+    export: bool,
+    kind: ContractKindValue,
+    currency: Option<Id>,
+    date: Option<chrono::NaiveDate>,
+    payment_days: Option<i64>,
+}
+
+impl ContractRow {
+    /// The card. A contract with a nonresident buyer has no default «Ціни» mode: choosing between
+    /// export and an ordinary mode is up to the accountant
+    /// (`engine::core_catalogs::needs_explicit_vat_mode`). The transfer sets «Експорт» and flags it
+    /// for confirmation; «Перевірка обліку» lists it. An organization that is not a VAT payer has
+    /// the default mode of the card, «Без ПДВ».
+    fn card(self, r: &DataRow) -> Desired {
+        let f = ContractData::F;
+        let kind = self.kind.contract_kind().to_string();
+        let mut d = Desired::named(self.name);
+        d.set(f.counterparty, Ref::new(self.counterparty));
+        if kind == module_sdk_ledger::core_catalogs::CONTRACT_KIND_SALE && self.export {
+            d.by_default(f.vat_mode, ContractVatMode::Export);
+            d.by_default(f.vat_mode_confirmed, false);
+        }
+        if r.text(kf::KIND).is_some() {
+            d.set(f.kind, kind);
+        } else {
+            d.by_default(f.kind, kind);
+        }
+        d.set_opt(f.currency, self.currency.map(Ref::new));
+        d.set_opt(f.number, r.text(kf::NUMBER));
+        d.set_opt(f.date, self.date);
+        d.set_opt(f.payment_days, self.payment_days);
+        d
+    }
+}
 
 /// Rows already seen in a sheet: key → (row, wanted state, id).
 pub(super) type Seen = HashMap<String, (usize, Desired, Option<Id>)>;
@@ -126,7 +146,10 @@ pub(super) fn text_of(data: &Row, field: FieldId<String, impl Sized>) -> Result<
 }
 
 /// The id of a reference of a card (blank — `None`; a damaged value is the error of the field).
-fn ref_of<K: CatalogKind>(data: &Row, field: FieldId<Ref<K>, impl Sized>) -> Result<Option<Id>> {
+pub(super) fn ref_of<K: CatalogKind>(
+    data: &Row,
+    field: FieldId<Ref<K>, impl Sized>,
+) -> Result<Option<Id>> {
     Ok(data.read(field)?.map(|r| r.id()))
 }
 
@@ -152,7 +175,13 @@ impl Run<'_> {
                         }
                         SheetKind::Employees => self.employee_row(ctx, s, r, &mut seen)?,
                         SheetKind::Contracts => self.contract_row(ctx, s, r, &mut seen)?,
-                        SheetKind::FixedAssets => self.asset_row(ctx, s, r, &mut seen)?,
+                        SheetKind::FixedAssets => {
+                            let errors = self.report.errors.len();
+                            self.asset_row(ctx, s, r, &mut seen)?;
+                            if self.report.errors.len() > errors {
+                                self.refuse_asset(r);
+                            }
+                        }
                         // The balances and the turnovers are read by `balances`, a skipped sheet
                         // not at all.
                         SheetKind::Balances
@@ -201,24 +230,13 @@ impl Run<'_> {
                 });
             }
         }
-        let rec = ItemRecord {
-            file: p.file.clone(),
-            sheet: p.sheet,
-            row: p.row,
-            object_type: ty.into(),
-            action: "duplicate".into(),
-            source_text: source.into(),
-            name: fd.name.clone(),
-            matched_by: None,
+        self.report.item(ItemRecord {
             id: self.shown(*id),
-            changes: Vec::new(),
             conflicts,
             duplicate_of: Some(*row),
             message: Some(format!("Рядок повторює рядок {row} цього файлу")),
-            counterparty: None,
-            counterparty_matched_by: None,
-        };
-        self.report.item(rec);
+            ..ItemRecord::of(p, ty, "duplicate", source, &fd.name)
+        });
     }
 
     pub(super) fn required_name(
@@ -289,6 +307,33 @@ impl Run<'_> {
         }
     }
 
+    /// A whole number (a term in months or days); a text that is not one is an error of the row.
+    pub(super) fn integer_field(
+        &mut self,
+        p: &Place,
+        r: &DataRow,
+        s: &Sheet,
+        field: SheetField,
+    ) -> Option<Option<i64>> {
+        match values::integer(r.cell(field)) {
+            Ok(n) => Some(n),
+            Err(_) => {
+                let mut i = p.at(
+                    "integer_format",
+                    format!(
+                        "«{}» — некоректне ціле число (колонка «{}»)",
+                        r.cell(field).text(),
+                        column(s, field)
+                    ),
+                );
+                i.column = Some(column(s, field));
+                i.field = Some(field.to_string());
+                self.report.error(i);
+                None
+            }
+        }
+    }
+
     fn bool_field(&self, r: &DataRow, field: SheetField) -> Option<bool> {
         match r.cell(field) {
             Cell::Bool(b) => Some(*b),
@@ -310,17 +355,17 @@ impl Run<'_> {
         iban: Option<&str>,
         name: &str,
         key: &str,
-    ) -> Result<std::result::Result<Option<(Id, String)>, usize>> {
+    ) -> Result<std::result::Result<Option<Found>, usize>> {
         let f = CounterpartyData::F;
         if let Some(id) = self.linked(ctx, Counterparty::CODE, key)? {
-            return Ok(Ok(Some((id, "link".into()))));
+            return Ok(Ok(Some(Found::by(id, "link"))));
         }
         if let Some(c) = code {
             let found = self.find_by(ctx, Counterparty::CODE, |i| {
                 Ok(text_of(&i.data, f.edrpou)? == c)
             })?;
             if let Some(id) = found.first() {
-                return Ok(Ok(Some((*id, "code".into()))));
+                return Ok(Ok(Some(Found::by(*id, "code"))));
             }
         }
         if let Some(b) = iban {
@@ -328,7 +373,7 @@ impl Run<'_> {
                 Ok(text_of(&i.data, f.iban)? == b)
             })?;
             if let Some(id) = found.first() {
-                return Ok(Ok(Some((*id, "iban".into()))));
+                return Ok(Ok(Some(Found::by(*id, "iban"))));
             }
         }
         let n = normalize_name(name);
@@ -338,7 +383,7 @@ impl Run<'_> {
         })?;
         match found.len() {
             0 => Ok(Ok(None)),
-            1 => Ok(Ok(Some((found[0], "name".into())))),
+            1 => Ok(Ok(Some(Found::by(found[0], "name")))),
             k => Ok(Err(k)),
         }
     }
@@ -350,105 +395,31 @@ impl Run<'_> {
         r: &DataRow,
         seen: &mut Seen,
     ) -> Result<()> {
-        let f = CounterpartyData::F;
         let p = place(s, r);
         let Some(name) = self.required_name(&p, r, cf::NAME) else {
             return Ok(());
         };
         let code = values::code(r.cell(cf::CODE), &[Edrpou::LEN, Rnokpp::LEN]);
-        let ipn = values::code(r.cell(cf::IPN), &[kernel::IpnVat::LEGAL_LEN]);
-        let full_name = r.text(cf::FULL_NAME);
-        let nonresident = self.bool_field(r, cf::NONRESIDENT) == Some(true);
-        let legal = r
-            .text(cf::LEGAL_KIND)
-            .and_then(|t| dict().legal_kinds.get(&t));
-        let kind = counterparty_kind(
-            code.as_deref(),
-            legal,
-            nonresident,
-            &name,
-            full_name.as_deref(),
-        );
-        let mut d = Desired::named(name.clone());
-        if legal.is_some() || nonresident {
-            d.set(f.kind, kind);
-        } else {
-            d.by_default(f.kind, kind);
-        }
-        d.set_opt(f.full_name, full_name.clone());
-        d.set_opt(f.edrpou, code.clone());
-        d.set_opt(f.ipn, ipn.clone());
-        match self.bool_field(r, cf::VAT_PAYER) {
-            Some(v) if r.has(cf::VAT_PAYER) => {
-                d.set(f.vat_payer, v);
-            }
-            _ if ipn
-                .as_ref()
-                .is_some_and(|i| i.len() == kernel::IpnVat::LEGAL_LEN) =>
-            {
-                d.by_default(f.vat_payer, true);
-                self.report.notice(p.notice_at(N::VatPayerByIpn,
-                    "колонки «Платник ПДВ» немає — контрагента з 12-значним ІПН позначено платником ПДВ",
-                ));
-            }
-            _ => {}
-        }
-        let mut iban = None;
-        if let Some(text) = r.text(cf::IBAN) {
-            // Uses the program's single IBAN policy (`kernel::Iban`, ISO 13616): a Ukrainian IBAN
-            // found in the text of the account, otherwise the whole text. So a foreign IBAN of a
-            // nonresident is accepted, just as the card of the counterparty accepts it.
-            let b =
-                values::iban(&text).unwrap_or_else(|| kernel::requisites::normalize_iban(&text));
-            match Iban::parse(&b) {
-                Ok(valid) => iban = Some(valid.as_str().to_string()),
-                Err(_) => self.report.notice(p.notice_at(
-                    N::IbanInvalid,
-                    format!("{} — поле не заповнено", iban_problem(&b)),
-                )),
-            }
-        }
-        d.set_opt(f.iban, iban.clone());
-        d.set_opt(f.address, r.text(cf::ADDRESS).map(Address::Text));
-        d.set_opt(f.phone, r.text(cf::PHONE));
-        d.set_opt(f.email, r.text(cf::EMAIL));
-        if let Some(c) = &code
-            && kind != CounterpartyKind::Nonresident
-            && !check_digit_ok(c)
-        {
-            let mut w = p.notice_at(
-                N::EdrpouChecksum,
-                format!(
-                    "код {c} має хибний контрольний розряд — перевірте його; код збережено як є"
-                ),
-            );
-            w.field = Some(f.edrpou.name().into());
-            self.report.notice(w);
-        }
-        let key = cp_key(code.as_deref(), iban.as_deref(), &name);
+        let (d, iban) = self.counterparty_card(&p, r, &name, code.as_deref());
+
         let dedup = code
-            .clone()
+            .as_ref()
             .map(|c| format!("code:{c}"))
             .unwrap_or_else(|| format!("name:{}", normalize_name(&name)));
         if let Some(first) = seen.get(&dedup).cloned() {
             self.duplicate(Counterparty::CODE, &p, &name, &d, &first);
             return Ok(());
         }
-        let found = match self.find_counterparty(
-            &ctx.read(),
-            code.as_deref(),
-            iban.as_deref(),
-            &name,
-            &key,
-        )? {
-            Ok(f) => f,
-            Err(_) => {
-                self.report.error(p.at(
-                    "ambiguous_name",
-                    format!("у базі кілька контрагентів «{name}» — вкажіть код ЄДРПОУ"),
-                ));
-                return Ok(());
-            }
+
+        let key = cp_key(code.as_deref(), iban.as_deref(), &name);
+        let found =
+            self.find_counterparty(&ctx.read(), code.as_deref(), iban.as_deref(), &name, &key)?;
+        let Ok(found) = found else {
+            self.report.error(p.at(
+                "ambiguous_name",
+                format!("у базі кілька контрагентів «{name}» — вкажіть код ЄДРПОУ"),
+            ));
+            return Ok(());
         };
         let (id, rec) = self.upsert(
             ctx,
@@ -464,6 +435,96 @@ impl Run<'_> {
         self.report.item(rec);
         seen.insert(dedup, (r.num, d, id));
         Ok(())
+    }
+
+    /// The card of a counterparty as the row gives it, and its valid IBAN.
+    fn counterparty_card(
+        &mut self,
+        p: &Place,
+        r: &DataRow,
+        name: &str,
+        code: Option<&str>,
+    ) -> (Desired, Option<String>) {
+        let f = CounterpartyData::F;
+        let ipn = values::code(r.cell(cf::IPN), &[IpnVat::LEGAL_LEN]);
+        let full_name = r.text(cf::FULL_NAME);
+        let nonresident = self.bool_field(r, cf::NONRESIDENT) == Some(true);
+        let legal = r
+            .text(cf::LEGAL_KIND)
+            .and_then(|t| dict().legal_kinds.get(&t));
+        let kind = counterparty_kind(code, legal, nonresident, name, full_name.as_deref());
+
+        let mut d = Desired::named(name);
+        if legal.is_some() || nonresident {
+            d.set(f.kind, kind);
+        } else {
+            d.by_default(f.kind, kind);
+        }
+        d.set_opt(f.full_name, full_name);
+        d.set_opt(f.edrpou, code.map(str::to_string));
+        d.set_opt(f.ipn, ipn.clone());
+        self.counterparty_vat_payer(p, r, ipn.as_deref(), &mut d);
+        let iban = self.counterparty_iban(p, r);
+        d.set_opt(f.iban, iban.clone());
+        d.set_opt(f.address, r.text(cf::ADDRESS).map(Address::Text));
+        d.set_opt(f.phone, r.text(cf::PHONE));
+        d.set_opt(f.email, r.text(cf::EMAIL));
+
+        if let Some(c) = code
+            && kind != CounterpartyKind::Nonresident
+            && !check_digit_ok(c)
+        {
+            let mut w = p.notice_at(
+                N::EdrpouChecksum,
+                format!(
+                    "код {c} має хибний контрольний розряд — перевірте його; код збережено як є"
+                ),
+            );
+            w.field = Some(f.edrpou.name().into());
+            self.report.notice(w);
+        }
+        (d, iban)
+    }
+
+    /// «Платник ПДВ»: the column of the file, otherwise a payer by the 12-digit ІПН, with a warning.
+    fn counterparty_vat_payer(
+        &mut self,
+        p: &Place,
+        r: &DataRow,
+        ipn: Option<&str>,
+        d: &mut Desired,
+    ) {
+        let f = CounterpartyData::F;
+        let given = self
+            .bool_field(r, cf::VAT_PAYER)
+            .filter(|_| r.has(cf::VAT_PAYER));
+        if let Some(payer) = given {
+            d.set(f.vat_payer, payer);
+        } else if ipn.is_some_and(|i| i.len() == IpnVat::LEGAL_LEN) {
+            d.by_default(f.vat_payer, true);
+            self.report.notice(p.notice_at(N::VatPayerByIpn,
+                "колонки «Платник ПДВ» немає — контрагента з 12-значним ІПН позначено платником ПДВ",
+            ));
+        }
+    }
+
+    /// The IBAN of the row by the program's single policy (`module_sdk_ledger::kernel::Iban`, ISO
+    /// 13616): a Ukrainian IBAN found in the text of the account, otherwise the whole text. So a
+    /// foreign IBAN of a nonresident is accepted, just as the card of the counterparty accepts it.
+    /// An invalid one is left out with a warning.
+    fn counterparty_iban(&mut self, p: &Place, r: &DataRow) -> Option<String> {
+        let text = r.text(cf::IBAN)?;
+        let given = values::iban(&text).unwrap_or_else(|| requisites::normalize_iban(&text));
+        match Iban::parse(&given) {
+            Ok(iban) => Some(iban.as_str().to_string()),
+            Err(_) => {
+                self.report.notice(p.notice_at(
+                    N::IbanInvalid,
+                    format!("{} — поле не заповнено", iban_problem(&given)),
+                ));
+                None
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -501,12 +562,32 @@ impl Run<'_> {
 
     /// The ISO code of a currency in the database (`None` means the hryvnia). A card whose code is
     /// not ISO 4217 also counts as the hryvnia: its rows get no amount in a currency.
-    pub(super) fn currency_of(&self, id: Option<&Id>) -> kernel::Currency {
+    pub(super) fn currency_of(&self, id: Option<&Id>) -> module_sdk_ledger::kernel::Currency {
         id.and_then(|i| self.get(CurrencyCard::CODE, i))
             // saturate: a currency card whose code is not a currency counts as the hryvnia
-            .and_then(|c| kernel::Currency::parse(&c.code).ok())
+            .and_then(|c| Currency::parse(&c.code).ok())
             // saturate: an account without a currency is in hryvnias
-            .unwrap_or(kernel::Currency::UAH)
+            .unwrap_or(Currency::UAH)
+    }
+
+    /// The currency of a list row: `None` with an error of the row for a currency that is not known.
+    fn currency_field(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        p: &Place,
+        r: &DataRow,
+        field: SheetField,
+    ) -> Result<Option<Option<Id>>> {
+        // saturate: a blank currency in the file means the hryvnia
+        let text = r.text(field).unwrap_or_default();
+        match self.currency(ctx, &text)? {
+            Ok(currency) => Ok(Some(currency)),
+            Err(()) => {
+                self.report
+                    .error(p.at("currency_unknown", format!("невідома валюта «{text}»")));
+                Ok(None)
+            }
+        }
     }
 
     /// The code of a currency in the database, as its card has it (`UAH` for `None`).
@@ -530,9 +611,8 @@ impl Run<'_> {
                 .error(p.at("iban_invalid", "не заповнено номер рахунку (IBAN)"));
             return Ok(());
         };
-        let given =
-            values::iban(&text).unwrap_or_else(|| kernel::requisites::normalize_iban(&text));
-        // The single IBAN policy (`kernel::Iban`) and its error text.
+        let given = values::iban(&text).unwrap_or_else(|| requisites::normalize_iban(&text));
+        // The single IBAN policy (`module_sdk_ledger::kernel::Iban`) and its error text.
         let iban = match Iban::parse(&given) {
             Ok(iban) => iban,
             Err(_) => {
@@ -542,22 +622,9 @@ impl Run<'_> {
                 return Ok(());
             }
         };
-        let currency =
-            // saturate: a blank currency in the file means the hryvnia
-            match self.currency(&ctx.read(), &r.text(bf::CURRENCY).unwrap_or_default())? {
-                Ok(c) => c,
-                Err(_) => {
-                    self.report.error(p.at(
-                        "currency_unknown",
-                        format!(
-                            "невідома валюта «{}»",
-                            // saturate: a blank currency in the file means the hryvnia
-                            r.text(bf::CURRENCY).unwrap_or_default()
-                        ),
-                    ));
-                    return Ok(());
-                }
-            };
+        let Some(currency) = self.currency_field(&ctx.read(), &p, r, bf::CURRENCY)? else {
+            return Ok(());
+        };
         let bank = r.text(bf::BANK);
         let kind = r
             .text(bf::KIND)
@@ -576,10 +643,10 @@ impl Run<'_> {
         let mut d = Desired::named(name.clone());
         d.set(f.iban, iban.clone());
         d.set_opt(f.bank_name, bank);
-        let mfo = values::code(r.cell(bf::MFO), &[kernel::Mfo::LEN]);
+        let mfo = values::code(r.cell(bf::MFO), &[Mfo::LEN]);
         d.set_opt(
             f.bank_code,
-            mfo.or_else(|| kernel::requisites::iban_bank_code(&iban)),
+            mfo.or_else(|| requisites::iban_bank_code(&iban)),
         );
         d.set_opt(f.currency, currency.map(Ref::new));
         d.set(f.kind, kind);
@@ -589,13 +656,13 @@ impl Run<'_> {
             return Ok(());
         }
         let found = match self.linked(&ctx.read(), BankAccount::CODE, &key)? {
-            Some(id) => Some((id, "link".to_string())),
+            Some(id) => Some(Found::by(id, "link")),
             None => self
                 .find_by(&ctx.read(), BankAccount::CODE, |b| {
-                    Ok(kernel::requisites::normalize_iban(&text_of(&b.data, f.iban)?) == iban)
+                    Ok(requisites::normalize_iban(&text_of(&b.data, f.iban)?) == iban)
                 })?
                 .first()
-                .map(|id| (*id, "iban".to_string())),
+                .map(|id| Found::by(*id, "iban")),
         };
         let (id, rec) = self.upsert(
             ctx,
@@ -678,7 +745,7 @@ impl Run<'_> {
     /// responsible person of a warehouse is an employee record, the text of BAS only finds it).
     fn employee_by_name(&self, ctx: &ReadCtx<'_>, text: &str) -> Result<Option<Ref<Employee>>> {
         let key = normalize_name(text);
-        let wanted = kernel::PersonName::parse_text(text);
+        let wanted = PersonName::parse_text(text);
         // «Литвин П.» matches «Литвин Петро Іванович»: the surname is the same, and each given
         // initial is the initial of the corresponding part.
         let initial = |s: &str| {
@@ -689,10 +756,10 @@ impl Run<'_> {
         };
         let fits =
             |given: &str, part: &str| given.trim().is_empty() || initial(given) == initial(part);
-        let found: Vec<Id> = engine::people::employees(ctx, Some(&self.org_id))?
+        let found: Vec<Id> = module_sdk_ledger::people::employees(ctx, Some(&self.org_id))?
             .into_iter()
             .filter(|e| {
-                let n = kernel::PersonName::parse_text(&e.name);
+                let n = PersonName::parse_text(&e.name);
                 normalize_name(&e.name) == key
                     || (!wanted.last.is_empty()
                         && normalize_name(&n.last) == normalize_name(&wanted.last)
@@ -714,14 +781,14 @@ impl Run<'_> {
         ty: &str,
         name: &str,
         key: &str,
-    ) -> Result<Option<(Id, String)>> {
+    ) -> Result<Option<Found>> {
         if let Some(id) = self.linked(ctx, ty, key)? {
-            return Ok(Some((id, "link".into())));
+            return Ok(Some(Found::by(id, "link")));
         }
         Ok(self
             .by_name(ctx, ty, name)?
             .first()
-            .map(|id| (*id, "name".to_string())))
+            .map(|id| Found::by(*id, "name")))
     }
 
     // ---------------------------------------------------------------------------------------
@@ -765,6 +832,38 @@ impl Run<'_> {
         }
     }
 
+    /// The item of the catalog a row means: by the link of an earlier run, by the article, by the
+    /// name with the unit when only one item has them.
+    fn found_item(
+        &mut self,
+        rctx: &ReadCtx<'_>,
+        key: &str,
+        sku: Option<&str>,
+        name: &str,
+        unit: Option<Id>,
+    ) -> Result<Option<Found>> {
+        let f = ItemData::F;
+        if let Some(id) = self.linked(rctx, Item::CODE, key)? {
+            return Ok(Some(Found::by(id, "link")));
+        }
+        if let Some(sku) = sku {
+            let by_sku =
+                self.find_by(rctx, Item::CODE, |i| Ok(text_of(&i.data, f.sku)? == *sku))?;
+            if let Some(id) = by_sku.first() {
+                return Ok(Some(Found::by(*id, "sku")));
+            }
+        }
+        let n = normalize_name(name);
+        let by_name_unit = self.find_by(rctx, Item::CODE, |i| {
+            Ok(crate::dict::norm(&i.name) == n
+                && (unit.is_none() || ref_of(&i.data, f.unit)? == unit))
+        })?;
+        Ok(match by_name_unit.as_slice() {
+            [one] => Some(Found::by(*one, "name")),
+            _ => None,
+        })
+    }
+
     fn item_row(
         &mut self,
         ctx: &mut WriteCtx<'_>,
@@ -780,7 +879,9 @@ impl Run<'_> {
         let sku = r.text(itf::SKU);
         let mut d = Desired::named(name.clone());
         let service = self.bool_field(r, itf::SERVICE) == Some(true);
-        match r.text(itf::KIND).and_then(|k| dict().item_kinds.get(&k)) {
+        let kind = r.text(itf::KIND).and_then(|k| dict().item_kinds.get(&k));
+        let kind_unknown = kind.is_none() && !service;
+        match kind {
             Some(k) => d.set(f.kind, k),
             None if service => d.set(f.kind, ItemKind::Service),
             None => d.by_default(f.kind, ItemKind::Goods),
@@ -788,7 +889,7 @@ impl Run<'_> {
         if let Some(rate) = r.text(itf::VAT_RATE) {
             match dict().vat_rates.get(&rate) {
                 Some(code) => {
-                    if code == engine::accounting::vat::VatRate::ZeroDomestic {
+                    if code == VatRate::ZeroDomestic {
                         self.report.notice(p.notice_at(N::VatZeroAmbiguous,
                             format!("ставка «{rate}»: 0 % на митній території (пп. 195.1.3 ПКУ); якщо це експорт — змініть ставку в картці"),
                         ));
@@ -830,28 +931,8 @@ impl Run<'_> {
         // The unit created for this row is reported after the item itself.
         deferred.extend(self.report.items.drain(before..));
         let rctx = ctx.read();
-        let mut found = self
-            .linked(&rctx, Item::CODE, &key)?
-            .map(|id| (id, "link".to_string()));
-        if found.is_none()
-            && let Some(k) = &sku
-        {
-            found = self
-                .find_by(&rctx, Item::CODE, |i| Ok(text_of(&i.data, f.sku)? == *k))?
-                .first()
-                .map(|id| (*id, "sku".to_string()));
-        }
-        if found.is_none() {
-            let unit = ref_of(&d.data, f.unit)?;
-            let n = normalize_name(&name);
-            let by_name_unit = self.find_by(&rctx, Item::CODE, |i| {
-                Ok(crate::dict::norm(&i.name) == n
-                    && (unit.is_none() || ref_of(&i.data, f.unit)? == unit))
-            })?;
-            if let [one] = by_name_unit.as_slice() {
-                found = Some((*one, "name".to_string()));
-            }
-        }
+        let found =
+            self.found_item(&rctx, &key, sku.as_deref(), &name, ref_of(&d.data, f.unit)?)?;
         let (id, rec) = self.upsert(
             ctx,
             UpsertAt {
@@ -863,364 +944,15 @@ impl Run<'_> {
             found,
             Some(&key),
         );
+        if let Some(id) = id
+            && kind_unknown
+            && self.created.contains(&id)
+        {
+            self.kind_unknown.insert(id);
+        }
         self.report.item(rec);
         self.report.items.extend(deferred);
         seen.insert(key, (r.num, d, id));
-        Ok(())
-    }
-
-    // ---------------------------------------------------------------------------------------
-    // persons and employees
-
-    /// The person of a row of the persons or employees sheet: matched (link, РНОКПП, ПІБ with
-    /// the date of birth, a unique ПІБ) or created. A person of the employees sheet that is
-    /// already in the base is only matched: the personal card is not changed from a list of
-    /// employees (Закон № 2297-VI ст. 6 — no more personal data than the list gives).
-    fn person_of(
-        &mut self,
-        ctx: &mut WriteCtx<'_>,
-        s: &Sheet,
-        r: &DataRow,
-        seen: &mut Seen,
-        own_sheet: bool,
-    ) -> Result<Option<Id>> {
-        let f = PersonData::F;
-        let p = place(s, r);
-        let (last, first, middle) = match (r.text(pf::LAST_NAME), r.text(pf::FIRST_NAME)) {
-            (Some(l), Some(fst)) => (l, fst, r.text(pf::MIDDLE_NAME)),
-            _ => {
-                let Some(full) = r.text(pf::NAME) else {
-                    self.report.error(p.at(
-                        "name_missing",
-                        "не заповнено прізвище, ім'я — рядок не переноситься",
-                    ));
-                    return Ok(None);
-                };
-                let parts: Vec<&str> = full.split_whitespace().collect();
-                // saturate: a name of one word has no first name
-                let last = parts.first().map(|s| s.to_string()).unwrap_or_default();
-                // saturate: a name of one word has no first name
-                let first = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
-                let middle = (parts.len() > 2).then(|| parts[2..].join(" "));
-                (last, first, middle)
-            }
-        };
-        let pib = [Some(last.clone()), Some(first.clone()), middle.clone()]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let rnokpp = values::code(r.cell(pf::RNOKPP), &[Rnokpp::LEN]);
-        let Some(birth) = self.date_field(&p, r, s, pf::BIRTH_DATE) else {
-            return Ok(None);
-        };
-        let mut d = Desired::named(pib.clone());
-        d.set(f.last_name, last);
-        d.set(f.first_name, first);
-        d.set_opt(f.middle_name, middle);
-        d.set_opt(f.rnokpp, rnokpp.clone());
-        d.set_opt(f.birth_date, birth);
-        d.set_opt(f.sex, r.text(pf::SEX).and_then(|t| dict().sexes.get(&t)));
-        let citizenship = match r.text(pf::CITIZENSHIP) {
-            Some(c)
-                if !matches!(
-                    crate::dict::normalize_value(&c).as_str(),
-                    "україна" | "украина" | "ua" | "громадянин україни"
-                ) =>
-            {
-                Citizenship::Foreign
-            }
-            _ => Citizenship::Ukraine,
-        };
-        d.by_default(f.citizenship, citizenship);
-        d.set_opt(f.address, r.text(pf::ADDRESS).map(Address::Text));
-        d.set_opt(f.phone, r.text(pf::PHONE));
-        let key = rnokpp
-            .as_ref()
-            .map(|c| format!("rnokpp:{c}"))
-            .unwrap_or_else(|| format!("name:{}", normalize_name(&pib)));
-        if own_sheet && let Some(first) = seen.get(&key).cloned() {
-            self.duplicate(Person::CODE, &p, &pib, &d, &first);
-            return Ok(first.2);
-        }
-        let rctx = ctx.read();
-        let mut found = self
-            .linked(&rctx, Person::CODE, &key)?
-            .map(|id| (id, "link".to_string()));
-        if found.is_none()
-            && let Some(c) = &rnokpp
-        {
-            found = self
-                .find_by(&rctx, Person::CODE, |i| {
-                    Ok(text_of(&i.data, f.rnokpp)? == *c)
-                })?
-                .first()
-                .map(|id| (*id, "rnokpp".to_string()));
-        }
-        if found.is_none() {
-            let n = normalize_name(&pib);
-            let mut by_name =
-                self.find(&rctx, Person::CODE, |i| crate::dict::norm(&i.name) == n)?;
-            if let Some(b) = birth {
-                let mut with_birth: Vec<Id> = Vec::new();
-                for id in &by_name {
-                    if let Some(i) = self.get(Person::CODE, id)
-                        && i.data.read(f.birth_date)? == Some(b)
-                    {
-                        with_birth.push(*id);
-                    }
-                }
-                if !with_birth.is_empty() {
-                    by_name = with_birth;
-                }
-            }
-            if let [one] = by_name.as_slice() {
-                found = Some((*one, "name".to_string()));
-            }
-        }
-        if found.is_none() && rnokpp.is_none() {
-            // A person's card needs the РНОКПП (or a refusal of it with the passport, which is not
-            // transferred, Закон № 2297-VI ст. 6), so the row waits for the code in the file.
-            self.report.notice(p.notice_at(N::RnokppMissing,
-                format!(
-                    "у «{pib}» немає РНОКПП — фізичну особу{} не перенесено; допишіть РНОКПП у файл і перенесіть його ще раз",
-                    if own_sheet { "" } else { " і працівника" }
-                ),
-            ));
-            self.report.item(ItemRecord {
-                file: p.file.clone(),
-                sheet: p.sheet,
-                row: p.row,
-                object_type: Person::CODE.into(),
-                action: "skip".into(),
-                source_text: pib.clone(),
-                name: pib.clone(),
-                matched_by: None,
-                id: None,
-                changes: Vec::new(),
-                conflicts: Vec::new(),
-                duplicate_of: None,
-                message: Some("немає РНОКПП".into()),
-                counterparty: None,
-                counterparty_matched_by: None,
-            });
-            return Ok(None);
-        }
-        let (id, rec) = if !own_sheet && let Some((pid, by)) = found {
-            // Matched from the employees sheet: linked, not changed.
-            let base = self.get(Person::CODE, &pid).cloned();
-            let rec = ItemRecord {
-                file: p.file.clone(),
-                sheet: p.sheet,
-                row: p.row,
-                object_type: Person::CODE.into(),
-                action: "match".into(),
-                source_text: pib.clone(),
-                // saturate: a person with no card takes the name from the file
-                name: base.map(|b| b.name).unwrap_or(pib.clone()),
-                matched_by: Some(by),
-                id: self.shown(Some(pid)),
-                changes: Vec::new(),
-                conflicts: Vec::new(),
-                duplicate_of: None,
-                message: None,
-                counterparty: None,
-                counterparty_matched_by: None,
-            };
-            self.set_link(ctx, Person::CODE, &key, pid)?;
-            (Some(pid), rec)
-        } else {
-            self.upsert(
-                ctx,
-                UpsertAt {
-                    ty: Person::CODE,
-                    place: &p,
-                    text: &pib,
-                },
-                d.clone(),
-                found,
-                Some(&key),
-            )
-        };
-        self.report.item(rec);
-        if own_sheet {
-            seen.insert(key, (r.num, d, id));
-        }
-        Ok(id)
-    }
-
-    /// A division or a position by name, created when absent.
-    pub(super) fn named(
-        &mut self,
-        ctx: &mut WriteCtx<'_>,
-        ty: &str,
-        p: &Place,
-        name: &str,
-    ) -> Option<Id> {
-        let key = format!("name:{}", normalize_name(name));
-        match self.find_by_name_or_link(&ctx.read(), ty, name, &key) {
-            Ok(Some((id, _))) => return Some(id),
-            Ok(None) => {}
-            Err(e) => {
-                self.report.error(p.at("catalog_error", e.to_string()));
-                return None;
-            }
-        }
-        let mut d = Desired::named(name);
-        if ty == Division::CODE {
-            d.by_default(DivisionData::F.kind, DivisionKind::Other);
-        }
-        match self.create_ref(ctx, ty, p, name, d) {
-            Ok(id) => {
-                // The link is what a repeated import finds the item by: a failure to save it is an
-                // error of the row, not a silent duplicate next time.
-                if let Err(e) = self.set_link(ctx, ty, &key, id) {
-                    self.report.error(p.at("catalog_error", e.to_string()));
-                }
-                Some(id)
-            }
-            Err(e) => {
-                self.report.error(e);
-                None
-            }
-        }
-    }
-
-    fn employee_row(
-        &mut self,
-        ctx: &mut WriteCtx<'_>,
-        s: &Sheet,
-        r: &DataRow,
-        seen: &mut Seen,
-    ) -> Result<()> {
-        let f = EmployeeData::F;
-        let p = place(s, r);
-        let code = values::code(r.cell(ef::CODE), &[]);
-        let dedup = code.clone().map(|c| format!("tab:{c}"));
-        if let Some(k) = &dedup
-            && let Some(first) = seen.get(k).cloned()
-        {
-            // saturate: a blank name in the file stays blank: the line is reported
-            let d = Desired::named(r.text(ef::NAME).unwrap_or_default());
-            self.duplicate(Employee::CODE, &p, &d.name.clone(), &d, &first);
-            return Ok(());
-        }
-        let Some(hire) = self.date_field(&p, r, s, ef::HIRE_DATE) else {
-            return Ok(());
-        };
-        let Some(dismissal) = self.date_field(&p, r, s, ef::DISMISSAL_DATE) else {
-            return Ok(());
-        };
-        let Some(salary) = self.amount_field(&p, r, s, ef::SALARY) else {
-            return Ok(());
-        };
-        let mut person_seen = Seen::new();
-        let Some(person) = self.person_of(ctx, s, r, &mut person_seen, false)? else {
-            return Ok(());
-        };
-        let pname = self
-            .get(Person::CODE, &person)
-            .map(|i| i.name.clone())
-            // saturate: a person without a name shows blank
-            .unwrap_or_default();
-        let mut d = Desired {
-            code: code.clone(),
-            ..Desired::named(pname.clone())
-        };
-        d.set(f.person, Ref::new(person));
-        let employment = r
-            .text(ef::EMPLOYMENT_TYPE)
-            .and_then(|t| dict().employment_types.get(&t));
-        match &employment {
-            Some(e) => d.set_ext(ext::EMPLOYMENT_TYPE, json!(e)),
-            None => d.ext_by_default(ext::EMPLOYMENT_TYPE, json!(MAIN_EMPLOYMENT)),
-        };
-        d.set_opt(f.hire_date, hire);
-        d.set_opt(f.dismissal_date, dismissal);
-        if let Some(a) = salary {
-            d.set_ext(ext::SALARY, json!(a.to_string()));
-        }
-        if let Some(rate) = r.text(ef::WORK_RATE) {
-            d.set_ext(ext::WORK_RATE, json!(rate.replace(',', ".")));
-        }
-        let before = self.report.items.len();
-        if let Some(div) = r.text(ef::DIVISION)
-            && let Some(id) = self.named(ctx, Division::CODE, &p, &div)
-        {
-            d.set(f.division, Ref::new(id));
-        }
-        if let Some(pos) = r.text(ef::POSITION)
-            && let Some(id) = self.named(ctx, Position::CODE, &p, &pos)
-        {
-            d.set(f.position, Ref::new(id));
-        }
-        let deferred: Vec<ItemRecord> = self.report.items.drain(before..).collect();
-        match r
-            .text(ef::EXPENSE_ACCOUNT)
-            .and_then(|t| values::account_code(&t))
-        {
-            Some(a) => d.set_ext(ext::EXPENSE, engine::meta::address_default(&a)),
-            None => {
-                d.set_ext(
-                    ext::EXPENSE,
-                    engine::meta::address_default(DEFAULT_EXPENSE_ACCOUNT.code()),
-                );
-                if !self.expense_default_warned {
-                    self.expense_default_warned = true;
-                    self.report.notice(Noticed::of(N::ExpenseAccountDefault, crate::report::Issue {
-                        file: Some(s.file_name.clone()),
-                        message: format!(
-                            "{}: рахунку витрат на оплату праці у файлі немає — для всіх працівників указано 92 «Адміністративні витрати»; змініть його в картках, де потрібно",
-                            s.file_name
-                        ),
-                        ..Default::default()
-                    }));
-                }
-            }
-        }
-        let key = dedup
-            .clone()
-            .unwrap_or_else(|| format!("name:{}", normalize_name(&pname)));
-        let rctx = ctx.read();
-        let mut found = self
-            .linked(&rctx, Employee::CODE, &key)?
-            .map(|id| (id, "link".to_string()));
-        if found.is_none()
-            && let Some(c) = &code
-        {
-            found = self
-                .find(&rctx, Employee::CODE, |e| e.code == *c)?
-                .first()
-                .map(|id| (*id, "tab".to_string()));
-        }
-        if found.is_none() {
-            let et = employment.clone().unwrap_or_else(|| MAIN_EMPLOYMENT.into());
-            found = self
-                .find_by(&rctx, Employee::CODE, |e| {
-                    let own = e.data.text_of(ext::EMPLOYMENT_TYPE, "Вид зайнятості")?;
-                    Ok(ref_of(&e.data, f.person)? == Some(person)
-                        && (own == et || (own.is_empty() && et == MAIN_EMPLOYMENT)))
-                })?
-                .first()
-                .map(|id| (*id, "person".to_string()));
-        }
-        let (id, rec) = self.upsert(
-            ctx,
-            UpsertAt {
-                ty: Employee::CODE,
-                place: &p,
-                text: &pname,
-            },
-            d.clone(),
-            found,
-            Some(&key),
-        );
-        self.report.item(rec);
-        self.report.items.extend(deferred);
-        if let Some(k) = dedup {
-            seen.insert(k, (r.num, d, id));
-        }
         Ok(())
     }
 
@@ -1234,7 +966,6 @@ impl Run<'_> {
         r: &DataRow,
         seen: &mut Seen,
     ) -> Result<()> {
-        let f = ContractData::F;
         let p = place(s, r);
         let Some(name) = self.required_name(&p, r, kf::NAME) else {
             return Ok(());
@@ -1242,114 +973,55 @@ impl Run<'_> {
         if let Some(org) = r.text(kf::ORGANIZATION)
             && normalize_name(&org) != normalize_name(&self.org.name)
         {
-            let rec = ItemRecord {
-                file: p.file.clone(),
-                sheet: p.sheet,
-                row: p.row,
-                object_type: Contract::CODE.into(),
-                action: "skip".into(),
-                source_text: name.clone(),
-                name: name.clone(),
-                matched_by: None,
-                id: None,
-                changes: Vec::new(),
-                conflicts: Vec::new(),
-                duplicate_of: None,
+            self.report.item(ItemRecord {
                 message: Some(format!(
                     "Договір організації «{org}», а не «{}» — не переноситься",
                     self.org.name
                 )),
-                counterparty: None,
-                counterparty_matched_by: None,
-            };
-            self.report.item(rec);
+                ..ItemRecord::of(&p, Contract::CODE, "skip", &name, &name)
+            });
             return Ok(());
         }
         let Some(date) = self.date_field(&p, r, s, kf::DATE) else {
             return Ok(());
         };
+        let Some(payment_days) = self.integer_field(&p, r, s, kf::PAYMENT_DAYS) else {
+            return Ok(());
+        };
+        let kind = self.contract_kind(&p, r);
+        let Some(currency) = self.currency_field(&ctx.read(), &p, r, kf::CURRENCY)? else {
+            return Ok(());
+        };
+        // The owner created for this row is reported after the contract.
+        let before = self.report.items.len();
         // saturate: a blank owner in the file stays blank
         let owner_name = r.text(kf::OWNER).unwrap_or_default();
         let owner_code = values::code(r.cell(kf::OWNER_CODE), &[Edrpou::LEN, Rnokpp::LEN]);
-        let kind_text = r.text(kf::KIND);
-        let kind = match kind_text
-            .as_deref()
-            .and_then(|k| dict().contract_kinds.get(k))
-        {
-            Some(ContractKindValue::Commission) => {
-                self.report.notice(p.notice_at(
-                    N::ContractKindOther,
-                    format!(
-                        "вид договору «{}» перенесено як «Інший»",
-                        // saturate: a blank kind of the file is blank: the default of the field
-                        kind_text.clone().unwrap_or_default()
-                    ),
-                ));
-                ContractKindValue::Commission
-            }
-            Some(k) => k,
-            None => ContractKindValue::Sale,
-        };
-        let currency =
-            // saturate: a blank currency in the file means the hryvnia
-            match self.currency(&ctx.read(), &r.text(kf::CURRENCY).unwrap_or_default())? {
-                Ok(c) => c,
-                Err(_) => {
-                    self.report.error(p.at(
-                        "currency_unknown",
-                        format!(
-                            "невідома валюта «{}»",
-                            // saturate: a blank currency in the file means the hryvnia
-                            r.text(kf::CURRENCY).unwrap_or_default()
-                        ),
-                    ));
-                    return Ok(());
-                }
-            };
-        // The owner: by its code first, then by name; created when allowed.
-        let before = self.report.items.len();
         let owner = self.owner(ctx, &p, owner_code.as_deref(), &owner_name)?;
         let deferred: Vec<ItemRecord> = self.report.items.drain(before..).collect();
-        let Some((cp, cp_by)) = owner else {
+        let Some(Found { id: cp, by: cp_by }) = owner else {
             return Ok(());
         };
-        let mut d = Desired::named(name.clone());
-        d.set(f.counterparty, Ref::new(cp));
-        let kind = kind.contract_kind().to_string();
-        // A contract with a nonresident buyer has no default «Ціни» mode: choosing between export
-        // and an ordinary mode is up to the accountant
-        // (`engine::core_catalogs::needs_explicit_vat_mode`). The transfer sets «Експорт» and flags
-        // it for confirmation; «Перевірка обліку» lists it.
-        if kind == engine::core_catalogs::CONTRACT_KIND_SALE && is_nonresident_cp(ctx, &cp)? {
-            d.by_default(f.vat_mode, engine::core_catalogs::ContractVatMode::Export);
-            d.by_default(f.vat_mode_confirmed, false);
+
+        let export = self.org_vat_payer && is_nonresident_cp(ctx, &cp)?;
+        let d = ContractRow {
+            name: name.clone(),
+            counterparty: cp,
+            export,
+            kind,
+            currency,
+            date,
+            payment_days,
         }
-        if kind_text.is_some() {
-            d.set(f.kind, kind);
-        } else {
-            d.by_default(f.kind, kind);
-        }
-        d.set_opt(f.currency, currency.map(Ref::new));
-        d.set_opt(f.number, r.text(kf::NUMBER));
-        d.set_opt(f.date, date);
-        d.set_opt(
-            f.payment_days,
-            // saturate: payment days that are not a number are none: the line is reported
-            r.text(kf::PAYMENT_DAYS).and_then(|t| t.parse::<i64>().ok()),
-        );
+        .card(r);
         let key = format!("contract:{cp}:{}", normalize_name(&name));
         if let Some(first) = seen.get(&key).cloned() {
             self.duplicate(Contract::CODE, &p, &name, &d, &first);
             return Ok(());
         }
-        let found = self.find_contract(
-            &ctx.read(),
-            &cp,
-            &name,
-            r.text(kf::NUMBER).as_deref(),
-            date,
-            &key,
-        )?;
+
+        let number = r.text(kf::NUMBER);
+        let found = self.find_contract(&ctx.read(), &cp, &name, number.as_deref(), date, &key)?;
         let (id, mut rec) = self.upsert(
             ctx,
             UpsertAt {
@@ -1362,11 +1034,31 @@ impl Run<'_> {
             Some(&key),
         );
         rec.counterparty = self.shown(Some(cp));
-        rec.counterparty_matched_by = Some(cp_by);
+        rec.counterparty_matched_by = Some(cp_by.to_string());
         self.report.item(rec);
         self.report.items.extend(deferred);
         seen.insert(key, (r.num, d, id));
         Ok(())
+    }
+
+    /// The kind of a contract; one with a commission agent has no kind of its own and is
+    /// transferred as «Інший», with a warning.
+    fn contract_kind(&mut self, p: &Place, r: &DataRow) -> ContractKindValue {
+        let Some(text) = r.text(kf::KIND) else {
+            return ContractKindValue::Sale;
+        };
+        let kind = dict()
+            .contract_kinds
+            .get(&text)
+            // saturate: a kind that the dictionary does not know is a sale, the default of the field
+            .unwrap_or(ContractKindValue::Sale);
+        if kind == ContractKindValue::Commission {
+            self.report.notice(p.notice_at(
+                N::ContractKindOther,
+                format!("вид договору «{text}» перенесено як «Інший»"),
+            ));
+        }
+        kind
     }
 
     /// Finds a contract of a counterparty by link, (number, date) or normalized name.
@@ -1378,10 +1070,10 @@ impl Run<'_> {
         number: Option<&str>,
         date: Option<chrono::NaiveDate>,
         key: &str,
-    ) -> Result<Option<(Id, String)>> {
+    ) -> Result<Option<Found>> {
         let f = ContractData::F;
         if let Some(id) = self.linked(ctx, Contract::CODE, key)? {
-            return Ok(Some((id, "link".into())));
+            return Ok(Some(Found::by(id, "link")));
         }
         if let (Some(n), Some(dt)) = (number, date) {
             let found = self.find_by(ctx, Contract::CODE, |c| {
@@ -1390,14 +1082,14 @@ impl Run<'_> {
                     && c.data.read(f.date)? == Some(dt))
             })?;
             if let Some(id) = found.first() {
-                return Ok(Some((*id, "number".into())));
+                return Ok(Some(Found::by(*id, "number")));
             }
         }
         let n = normalize_name(name);
         let found = self.find_by(ctx, Contract::CODE, |c| {
             Ok(ref_of(&c.data, f.counterparty)? == Some(*cp) && crate::dict::norm(&c.name) == n)
         })?;
-        Ok(found.first().map(|id| (*id, "name".to_string())))
+        Ok(found.first().map(|id| Found::by(*id, "name")))
     }
 
     /// The owner of a contract: by its code, then by name; not found — a new
@@ -1408,7 +1100,7 @@ impl Run<'_> {
         p: &Place,
         code: Option<&str>,
         name: &str,
-    ) -> Result<Option<(Id, String)>> {
+    ) -> Result<Option<Found>> {
         if name.is_empty() && code.is_none() {
             self.report
                 .error(p.at("counterparty_not_found", "не вказано контрагента договору"));
@@ -1447,7 +1139,7 @@ impl Run<'_> {
                     ));
                 }
                 self.set_link(ctx, Counterparty::CODE, &key, id)?;
-                Ok(Some((id, "created".into())))
+                Ok(Some(Found::by(id, "created")))
             }
             Err(e) => {
                 self.report.error(e);
@@ -1466,16 +1158,17 @@ fn column(s: &Sheet, field: SheetField) -> String {
         .unwrap_or_else(|| field.to_string())
 }
 
-/// The IBAN policy's error text for an IBAN that `kernel::Iban` rejected (`kernel::requisites`).
+/// The IBAN policy's error text for an IBAN that `module_sdk_ledger::kernel::Iban` rejected
+/// (`module_sdk_ledger::kernel::requisites`).
 fn iban_problem(iban: &str) -> String {
     // saturate: an IBAN without a problem has none
-    kernel::requisites::iban_problem(iban).unwrap_or_default()
+    requisites::iban_problem(iban).unwrap_or_default()
 }
 
 /// Whether the check digit of an ЄДРПОУ (8 digits) or a РНОКПП (10) is correct (`kernel`). The code
 /// is saved anyway, because real codes were issued before the current method.
 fn check_digit_ok(code: &str) -> bool {
-    kernel::EdrpouOrRnokpp::parse(code)
+    EdrpouOrRnokpp::parse(code)
         // saturate: a code that is not a ЄДРПОУ nor a РНОКПП is none: the line is reported
         .ok()
         .is_none_or(|c| c.check_digit_ok())

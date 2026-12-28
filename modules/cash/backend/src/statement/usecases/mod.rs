@@ -6,7 +6,7 @@ mod bank_statement_preview;
 pub use bank_statement_import::BankStatementImport;
 pub use bank_statement_preview::{BankStatementPreview, StatementInput};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Labels of the params of the statement methods.
 pub(crate) const STATEMENT_LABELS: &[(&str, &str)] = &[

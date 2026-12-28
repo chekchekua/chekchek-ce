@@ -1,15 +1,15 @@
-//! The provider of `engine::ports::AssetTaxes` for the profit tax and the deferred tax of the
-//! closing module: the carrying amounts and tax bases of the assets on a date
+//! The provider of `module_sdk_ledger::ports::AssetTaxes` for the profit tax and the deferred tax
+//! of the closing module: the carrying amounts and tax bases of the assets on a date
 //! ([`crate::queries::tax_bases`], as `assets.taxBase.list`) and the tax differences for a period,
 //! namely those of depreciation ([`crate::queries::tax_differences`], as
 //! `assets.taxDifferences.get`), of the write-down, the revaluation and the impairment
 //! ([`crate::queries::revaluation_differences`]), and both by tax group
 //! ([`crate::queries::tax_groups`], the appendix АМ).
 
-use engine::ports::{
+use module_sdk_ledger::ports::{
     AssetTaxBase, AssetTaxes, DepreciationDifferences, RevaluationDifferences, TaxGroupFigures,
 };
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::queries::revaluation_differences::revaluation_differences;
 use crate::queries::tax_bases::tax_bases;
@@ -44,6 +44,10 @@ impl AssetTaxes for TaxesPort {
             tax_depreciation: d.tax_depreciation,
             disposed_book_value: d.disposed_book_value,
             disposed_tax_book_value: d.disposed_tax_book_value,
+            non_production_book_value: d.non_production_book_value,
+            non_production_sold_cost: d.non_production_sold_cost,
+            returned_accelerated: d.returned_accelerated,
+            returned_regular: d.returned_regular,
         })
     }
 

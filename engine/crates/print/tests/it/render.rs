@@ -2,9 +2,10 @@
 //! embedded fonts.
 
 use engine::PrintSource;
+use engine::print::{Party, PartyPerson};
 use pretty_assertions::assert_eq;
 use print::testing::{assert_text, page_count, pdf_text, pdf_title};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const PAGE: &str = r#"#import "/lib.typ": *
 #import "/extra.typ": greet
@@ -118,6 +119,112 @@ fn the_pdf_title_is_the_caption_of_the_form_or_its_file_name() {
         pdf_title(&print::render(&empty).unwrap().pdf).as_deref(),
         Some("Звіт")
     );
+}
+
+/// The head of an act (`act-header` → `org-identity`) for an organization of `person`.
+fn act_header(person: PartyPerson, name: &str, code: &str) -> String {
+    let mut org = Party {
+        full_name: name.into(),
+        address: "м. Київ, вул. Тестова, 1".into(),
+        ..Party::default()
+    };
+    org.identify(person, code.into());
+    let page = r#"#import "/lib.typ": *
+#let d = json("/data.json")
+#show: form.with(d.frame)
+#act-header(d.org, none)
+"#;
+    let frame = json!({"title": "Акт", "footer": "Акт № 1", "watermark": null, "landscape": false});
+    let source = PrintSource::new(page, json!({"frame": frame, "org": org}), "Акт");
+    pdf_text(&print::render(&source).unwrap().pdf)
+}
+
+/// A ФОП is not an enterprise and has no ЄДРПОУ (Положення про ЄДРПОУ, постанова КМУ № 118, п. 2;
+/// ПКУ п. 70.12): the head of an act names its code РНОКПП and its name a surname.
+#[test]
+fn the_head_of_an_act_names_the_code_and_the_name_of_the_organization() {
+    let legal = act_header(PartyPerson::Legal, "ТОВ «Основа»", "34554322");
+    assert_text(
+        &legal,
+        &[
+            "ТОВ «Основа»",
+            "(найменування підприємства, установи, організації)",
+            "Ідентифікаційний код за ЄДРПОУ: 34554322",
+            "Адреса: м. Київ, вул. Тестова, 1",
+        ],
+    );
+    let fop = act_header(PartyPerson::Entrepreneur, "ФОП Тестова Олена", "1234567890");
+    assert_text(
+        &fop,
+        &[
+            "ФОП Тестова Олена",
+            "(прізвище, ім'я, по батькові ФОП)",
+            "РНОКПП: 1234567890",
+        ],
+    );
+    assert!(!fop.contains("ЄДРПОУ"), "{fop}");
+    assert!(!fop.contains("підприємства"), "{fop}");
+}
+
+/// The page `body` for the organization `org`: the text of the PDF, or the error of the print.
+fn page_of(body: &str, org: &Value) -> engine::prelude::Result<String> {
+    let page = format!(
+        "#import \"/lib.typ\": *\n#let d = json(\"/data.json\")\n#show: form.with(d.frame)\n{body}\n"
+    );
+    let frame = json!({"title": "Акт", "footer": "Акт № 1", "watermark": null, "landscape": false});
+    let source = PrintSource::new(&*page.leak(), json!({"frame": frame, "org": org}), "Акт");
+    print::render(&source).map(|r| pdf_text(&r.pdf))
+}
+
+/// A form that gives a block of its own instead of the party must not print a head with blank
+/// captions («()», «: 34554322»): an absent field stops the print and is named. A blank code is
+/// no error: the card has none.
+#[test]
+fn a_head_without_a_field_of_the_party_stops_the_print() {
+    let mut party = Party {
+        name: "ТОВ «Основа»".into(),
+        full_name: "ТОВ «Основа»".into(),
+        address: "м. Київ, вул. Тестова, 1".into(),
+        ..Party::default()
+    };
+    party.identify(PartyPerson::Legal, "34554322".into());
+    let org = serde_json::to_value(&party).unwrap();
+    let head = "#act-header(d.org, none)";
+    let caption = "#code-caption(d.org)#d.org.code";
+    assert_text(
+        &page_of(caption, &org).unwrap(),
+        &["код за ЄДРПОУ 34554322"],
+    );
+    let fields = [
+        "person",
+        "name",
+        "fullName",
+        "nameCaption",
+        "code",
+        "codeCaption",
+        "address",
+    ];
+    for (body, field) in fields
+        .map(|f| (head, f))
+        .into_iter()
+        .chain([(caption, "codeCaption")])
+    {
+        let mut partial = org.clone();
+        partial.as_object_mut().unwrap().remove(field);
+        let error = page_of(body, &partial).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("у даних бланка немає поля «{field}»")),
+            "{body} without {field}: {error}"
+        );
+    }
+
+    party.identify(PartyPerson::Legal, String::new());
+    let without_code = page_of(head, &serde_json::to_value(&party).unwrap()).unwrap();
+    assert_text(
+        &without_code,
+        &["(найменування підприємства, установи, організації)"],
+    );
+    assert!(!without_code.contains("Ідентифікаційний"), "{without_code}");
 }
 
 /// A form of many pages; with `broken` its last block fails after the pages are laid out.

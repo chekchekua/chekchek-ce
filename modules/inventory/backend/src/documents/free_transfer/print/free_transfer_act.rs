@@ -10,11 +10,16 @@
 //! goods over and of the recipient. The amounts are the cost the costing calculator wrote for a
 //! posted document; a draft shows an estimate and is printed with the «НЕ ПРОВЕДЕНО» watermark.
 
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind};
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Frame, PersonLine, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, PersonLine, Signature, Table},
+};
+use module_sdk_ledger::print::{format, signers, words};
+use module_sdk_ledger::typed::{FieldSet, Kind};
 use serde::Serialize;
 
 use crate::documents::free_transfer::{
@@ -113,19 +118,26 @@ impl PrintForm for FreeTransferAct {
         }
         table.fit_width(data::PORTRAIT_WIDTH_MM);
 
+        // The posting charges the liabilities on 641 at once, not through 643.
         let accounts = Correspondence::document(ctx, doc)?;
-        let vat_amount: Amount = accounts
+        let charged: Amount = accounts
             .pairs()
             .iter()
-            .filter(|p| p.cr().code() == engine::acc::TAX_LIABILITIES.code())
+            // The settlement Дт 643 Кт 641 of a liability named before is not a second one.
+            .filter(|p| p.dr().code() != acc::TAX_LIABILITIES.code())
+            .filter(|p| [acc::TAXES.code(), acc::TAX_LIABILITIES.code()].contains(&p.cr().code()))
             .map(|p| p.amount())
             .sum();
-        let vat = vat_text(h.recipient_kind, vat_amount);
-        let responsible = warehouse.responsible.clone();
+        let vat = if doc.is_posted() || !ctx.is_vat_payer(&doc.org, doc.date)? {
+            vat_text(h.recipient_kind, Some(charged))
+        } else {
+            vat_text(h.recipient_kind, None)
+        };
+        let responsible = signers::responsible(&org, warehouse.responsible.clone());
         let mut signatures = vec![data::signatory_signature("Передав", responsible.as_ref())];
         signatures.push(match &recipient {
             Some(p) => Signature::head("Прийняв", p).to_json(),
-            None => data::signature("Прийняв", "", &engine::kernel::SignatoryName::BLANK),
+            None => data::signature("Прийняв", "", &SignatoryName::BLANK),
         });
         let data = FreeTransferActData {
             frame: Frame::document(ctx, doc, TITLE),
@@ -161,13 +173,18 @@ impl PrintForm for FreeTransferAct {
     }
 }
 
-/// The VAT of the transfer as the act states it.
-fn vat_text(kind: Option<RecipientKind>, vat: Amount) -> String {
+/// The VAT of the transfer as the act states it: `charged` is the liabilities its posting booked,
+/// `None` for a draft of a VAT payer, whose liabilities are not computed yet.
+fn vat_text(kind: Option<RecipientKind>, charged: Option<Amount>) -> String {
+    if kind == Some(RecipientKind::Defense) {
+        return "не є постачанням, податкова накладна не складається (п. 32-1 підрозд. 2 розд. XX ПКУ, абз. 4)".to_string();
+    }
+    let Some(vat) = charged else {
+        return "податкові зобов'язання буде визначено під час проведення документа".to_string();
+    };
+
     let amount = || format!("{} грн ({})", format::amount(vat), words::words_uah(vat));
     match kind {
-        Some(RecipientKind::Defense) => {
-            "не є постачанням, податкова накладна не складається (п. 32-1 підрозд. 2 розд. XX ПКУ, абз. 4)".to_string()
-        }
         Some(RecipientKind::Charity) if !vat.is_zero() => format!(
             "постачання звільнене (пп. 197.1.15 ПКУ); податкові зобов'язання за пп. «б» п. 198.5 ПКУ — {}",
             amount()
@@ -176,10 +193,7 @@ fn vat_text(kind: Option<RecipientKind>, vat: Amount) -> String {
             "постачання (пп. 14.1.191 ПКУ); база — не нижча за ціну придбання (п. 188.1 ПКУ); податкові зобов'язання — {}",
             amount()
         ),
-        Some(
-            RecipientKind::Charity | RecipientKind::Ordinary | RecipientKind::StateCommunity,
-        )
-        | None => "податкових зобов'язань немає".to_string(),
+        Some(_) | None => "податкових зобов'язань немає".to_string(),
     }
 }
 
@@ -189,8 +203,15 @@ mod tests {
 
     #[test]
     fn the_vat_of_a_transfer_to_the_defence_forces_is_none() {
-        assert!(vat_text(Some(RecipientKind::Defense), Amount::ZERO).contains("п. 32-1"));
-        assert!(vat_text(Some(RecipientKind::Charity), Amount::from_int(2000)).contains("198.5"));
-        assert!(vat_text(None, Amount::ZERO).contains("немає"));
+        assert!(vat_text(Some(RecipientKind::Defense), None).contains("п. 32-1"));
+        assert!(
+            vat_text(Some(RecipientKind::Charity), Some(Amount::from_int(2000))).contains("198.5")
+        );
+        assert!(vat_text(None, Some(Amount::ZERO)).contains("немає"));
+    }
+
+    #[test]
+    fn a_draft_does_not_say_that_there_are_no_liabilities() {
+        assert!(vat_text(Some(RecipientKind::Ordinary), None).contains("під час проведення"));
     }
 }

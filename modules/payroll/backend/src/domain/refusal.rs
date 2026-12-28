@@ -2,7 +2,7 @@
 //! kinds a command declares (`ErrorCode::Refused`), and those a «Заповнити» command declares among
 //! the rejections of its button press (`DocumentType::fill_press_refusals`).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 
 /// The data of a rejection that carries only its kind.

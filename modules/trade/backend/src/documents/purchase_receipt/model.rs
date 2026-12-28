@@ -2,22 +2,22 @@
 //! with their sale prices in a shop at sale prices ([`ReceiptGoodsRow`]), the services with their
 //! cost address ([`ReceiptServiceRow`]) and the totals of a trade document ([`TradeTotals`]).
 
-use engine::analytics::CostAddress;
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{Account, DocFields, DocTables, Ref};
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::meta::{Condition, FieldMeta};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{Account, DocFields, DocTables, Ref};
 
 use super::meta;
 use crate::documents::fields;
 use crate::documents::model::{LineFields, PricesFields, TradeTotals};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Надходження товарів і послуг».
     pub PurchaseReceipt = "trade.purchase_receipt"
 );
-engine::typed_document!(PurchaseReceipt => header = PurchaseReceiptHeader, tables = PurchaseReceiptTables, totals = TradeTotals);
+module_sdk_ledger::typed_document!(PurchaseReceipt => header = PurchaseReceiptHeader, tables = PurchaseReceiptTables, totals = TradeTotals);
 
 /// The header of «Надходження товарів і послуг».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -26,7 +26,7 @@ pub struct PurchaseReceiptHeader {
     #[field(
         key,
         label = "Постачальник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = SUPPLIER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -34,12 +34,12 @@ pub struct PurchaseReceiptHeader {
         key,
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Supplier),
-        meta = engine::settlements::main_contract::deal_field
+        meta = module_sdk_ledger::settlements::main_contract::deal_field
     )]
     pub contract: Ref<Contract>,
     #[field(
         label = "Склад",
-        hint = "Обов'язковий, якщо є товари",
+        hint = "Обов'язковий, якщо є товари. Типові склади вказують у картці організації",
         derived(
             crate::documents::common::returns::WAREHOUSE_RULE,
             &["date"]
@@ -48,7 +48,7 @@ pub struct PurchaseReceiptHeader {
     pub warehouse: Option<Ref<Warehouse>>,
     #[field(flatten)]
     pub prices: PricesFields,
-    #[field(label = "Вхідний номер")]
+    #[field(label = "Вхідний номер", meta = FieldMeta::searched)]
     pub supplier_number: Option<String>,
     #[field(label = "Вхідна дата")]
     pub supplier_date: Option<Date>,
@@ -58,9 +58,9 @@ pub struct PurchaseReceiptHeader {
     )]
     pub due_date: Option<Date>,
     /// Movable property sold by a natural-person supplier and the taxes withheld from that income
-    /// (п. 173.3 ПКУ; the core service `engine::movable_sale`).
+    /// (п. 173.3 ПКУ; the core service `module_sdk_ledger::movable_sale`).
     #[field(flatten)]
-    pub person_sale: engine::movable_sale::PersonSaleFields,
+    pub person_sale: module_sdk_ledger::movable_sale::PersonSaleFields,
 }
 
 /// A row of goods of a receipt: into a shop at sale prices with its sale price (a wholesale organization does not see retail columns).
@@ -106,7 +106,7 @@ pub struct ReceiptServiceRow {
     #[field(label = "Рахунок витрат", split, meta = meta::service_address)]
     pub expense: Option<CostAddress>,
     /// The account the rule gave the row (`fill`): while the account of the row equals it, the
-    /// account follows the item of expenses and the division.
+    /// account follows the item of expenses and the division. Blank: the accountant chose it.
     #[field(label = "Рахунок витрат за правилом", read_only, hidden)]
     pub account_auto: Option<Account>,
 }

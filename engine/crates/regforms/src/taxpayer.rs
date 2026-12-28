@@ -2,13 +2,15 @@
 //! organization card.
 
 use engine::core_catalogs::{OrgKind, OrganizationData, TaxOfficeData};
+use engine::tax_profile::activities::with_activities_on;
 use engine::typed::{FieldId, TypedRow};
 use engine::{CatalogItem, ReadCtx, Row};
-use kernel::Id;
+use kernel::{Date, Id};
 use serde::Serialize;
 
 use crate::document::{Issue, IssueSource};
 use crate::format::XmlFormat;
+use crate::stat_address::StatAddress;
 use crate::tax_office::TaxOffice;
 
 /// Kind of the taxpayer: legal entity (`J…` forms) or individual entrepreneur (`F…` forms).
@@ -34,6 +36,9 @@ pub struct Taxpayer {
     /// ІПН of a VAT payer (`HNPDV`, `HKSEL`).
     pub ipn: String,
     pub address: String,
+    /// The parts of the address for the templates of Держстат.
+    #[serde(skip)]
+    pub stat_address: StatAddress,
     pub zip: String,
     pub phone: String,
     pub email: String,
@@ -91,23 +96,27 @@ fn tax_office(ctx: Option<&ReadCtx<'_>>, item: &CatalogItem) -> Result<TaxOffice
         .data
         .get("taxOffice")
         .or_else(|| item.data.get("taxOfficeCode"));
-    tax_office_of(ctx, raw).map_err(|e| match e {
-        Some(text) => text,
+    match tax_office_of(ctx, raw) {
+        Ok(office) => Ok(office),
+        Err(Some(text)) => Err(text),
         // Without the catalog of the pack the office cannot be chosen: say so, not «не вказано».
-        None if ctx.is_some_and(|c| !offices_loaded(c)) => NOT_LOADED.to_string(),
-        None => MISSING.to_string(),
-    })
+        Err(None) if offices_missing(ctx)? => Err(NOT_LOADED.to_string()),
+        Err(None) => Err(MISSING.to_string()),
+    }
 }
 
 /// The rejection of a DPS form when the tax office catalog is not loaded.
 pub const NOT_LOADED: &str = "Довідник податкових інспекцій (ДПІ) не завантажено: без нього не заповнити C_REG, C_RAJ, C_STI_ORIG і HSTI. Завантажте довідкові дані (Адміністрування → Довідкові дані)";
 
-/// Whether the tax office set of the reference data pack is applied to the database. A failed read
-/// counts as «not loaded», so the rejection names a cause the accountant can act on.
-fn offices_loaded(ctx: &ReadCtx<'_>) -> bool {
-    // saturate: a failed read of the database counts as «not loaded»; the rejection still stops the
-    // form
-    engine::platform::reference::is_applied(ctx, "engine.tax_offices").unwrap_or(false)
+/// Whether the database has no tax office set of the reference data pack (without a database there
+/// is nothing to load it into).
+fn offices_missing(ctx: Option<&ReadCtx<'_>>) -> Result<bool, String> {
+    let Some(ctx) = ctx else {
+        return Ok(false);
+    };
+    engine::platform::reference::is_applied(ctx, "engine.tax_offices")
+        .map(|applied| !applied)
+        .map_err(|e| e.to_string())
 }
 
 /// The tax office that the value of a `taxOffice` field points to (a reference to the catalog
@@ -137,7 +146,7 @@ pub fn tax_office_of(
         };
         match found {
             Some(o) => o,
-            None if ctx.is_some_and(|c| !offices_loaded(c)) => {
+            None if offices_missing(ctx).map_err(Some)? => {
                 return Err(Some(NOT_LOADED.to_string()));
             }
             None => {
@@ -185,10 +194,15 @@ pub fn tax_office_of(
 }
 
 impl Taxpayer {
-    /// Reads the organization `org`. Missing details without which no DPS file can be made (tax
+    /// Reads the organization `org` with its kinds of activity on `on`, the last day of the period
+    /// of the form. Missing details without which no DPS file can be made (tax
     /// number, tax office) are all returned together as problems.
-    pub fn load(ctx: &ReadCtx<'_>, org: &Id) -> engine::Result<Result<Taxpayer, Vec<Issue>>> {
-        Self::load_for(ctx, org, XmlFormat::Dps)
+    pub fn load(
+        ctx: &ReadCtx<'_>,
+        org: &Id,
+        on: Date,
+    ) -> engine::Result<Result<Taxpayer, Vec<Issue>>> {
+        Self::load_for(ctx, org, on, XmlFormat::Dps)
     }
 
     /// Reads the organization `org` for a form of `format`: a DPS form needs the tax office, while
@@ -196,9 +210,11 @@ impl Taxpayer {
     pub fn load_for(
         ctx: &ReadCtx<'_>,
         org: &Id,
+        on: Date,
         format: XmlFormat,
     ) -> engine::Result<Result<Taxpayer, Vec<Issue>>> {
-        let item = ctx.catalog_item_of("organization", org)?;
+        let mut item = ctx.catalog_item_of("organization", org)?;
+        with_activities_on(ctx, org, on, &mut item.data)?;
         Ok(Self::from_item_for(Some(ctx), &item, format))
     }
 
@@ -217,7 +233,6 @@ impl Taxpayer {
         item: &CatalogItem,
         format: XmlFormat,
     ) -> Result<Taxpayer, Vec<Issue>> {
-        let mut issues = Vec::new();
         let (d, o) = (&item.data, OrganizationData::F);
         // The kind as the card stores it (blank means a legal entity here); an unknown kind is a
         // field error.
@@ -227,27 +242,8 @@ impl Taxpayer {
             TaxpayerKind::Legal
         };
         let tin = text(d, o.edrpou).map_err(issues_of)?;
-        // 5–10 digits or a passport (series + number): DGLong of common_types.xsd
-        let tin_ok = crate::filename::tin_field(&tin).is_ok();
-        if tin.is_empty() {
-            issues.push(
-                Issue::error(
-                    IssueSource::Data,
-                    "",
-                    "У картці організації не вказано код ЄДРПОУ (для ФОП — РНОКПП): без нього не заповнити TIN і ім'я файлу",
-                )
-                .at("organization.edrpou"),
-            );
-        } else if !tin_ok {
-            issues.push(
-                Issue::error(
-                    IssueSource::Data,
-                    "",
-                    format!("Код «{tin}» у картці організації не є кодом ЄДРПОУ (8 цифр) чи РНОКПП (10 цифр)"),
-                )
-                .at("organization.edrpou"),
-            );
-        }
+
+        let mut issues: Vec<Issue> = tin_problem(&tin).into_iter().collect();
         let office = match (tax_office(ctx, item), format) {
             (Ok(o), _) => Some(o),
             (Err(m), XmlFormat::Dps) => {
@@ -269,66 +265,109 @@ impl Taxpayer {
         {
             issues.push(Issue::error(IssueSource::Data, "", m).at("organization.katottg"));
         }
-        let office = match office {
-            Some(o) if issues.is_empty() => o,
-            _ => return Err(issues),
-        };
-        let name = match text(d, o.full_name).map_err(issues_of)? {
-            s if s.is_empty() => item.name.trim().to_string(),
-            s => s,
-        };
-        // `HNAME` of an individual entrepreneur is the entrepreneur's own name («прізвище, ім'я, по
-        // батькові … платника»), without the organizational form before it
-        let name = if kind == TaxpayerKind::Fop {
-            engine::core_catalogs::entrepreneur_person(&name)
-        } else {
-            name
-        };
-        // An individual entrepreneur signs the forms personally: if the card has no signatory, the
-        // name «Власне ім'я ПРІЗВИЩЕ» comes from the name of the entrepreneur and the РНОКПП is
-        // their tax number.
-        let mut director_name =
-            kernel::SignatoryName::of(&text_or(d, o.director_name, o.director).map_err(issues_of)?);
-        let mut director_rnokpp = text(d, o.director_rnokpp).map_err(issues_of)?;
-        if kind == TaxpayerKind::Fop {
-            if director_name.is_empty() {
-                director_name = kernel::SignatoryName::of(&name);
+
+        match office {
+            Some(office) if issues.is_empty() => {
+                Self::from_card(item, kind, tin, office).map_err(issues_of)
             }
-            if director_rnokpp.is_empty()
-                && tin.len() == 10
-                && tin.bytes().all(|b| b.is_ascii_digit())
-            {
-                director_rnokpp = tin.clone();
-            }
+            _ => Err(issues),
         }
+    }
+
+    /// The details of the card `item`, whose tax number and tax office are checked.
+    fn from_card(
+        item: &CatalogItem,
+        kind: TaxpayerKind,
+        tin: String,
+        tax_office: TaxOffice,
+    ) -> engine::Result<Taxpayer> {
+        let (d, o) = (&item.data, OrganizationData::F);
+        let name = full_name(item, kind)?;
+        let (director_name, director_rnokpp) = director(d, kind, &name, &tin)?;
         Ok(Taxpayer {
             org: item.id,
             kind,
             tin,
             name,
-            ipn: text(d, o.ipn).map_err(issues_of)?,
+            ipn: text(d, o.ipn)?,
             // An object with the parts or an old single line (the address is a composite field).
             address: engine::core_catalogs::address_text(&item.data, "address")
                 .trim()
                 .to_string(),
-            zip: text(d, o.zip).map_err(issues_of)?,
-            phone: text(d, o.phone).map_err(issues_of)?,
-            email: text(d, o.email).map_err(issues_of)?,
-            kved: text(d, o.kved).map_err(issues_of)?,
-            kved_name: text(d, o.kved_name).map_err(issues_of)?,
-            katottg: text(d, o.katottg).map_err(issues_of)?,
-            koatuu: text(d, o.koatuu).map_err(issues_of)?,
-            territory: text(d, o.territory).map_err(issues_of)?,
-            kopfg: text(d, o.kopfg).map_err(issues_of)?,
-            legal_form: text(d, o.legal_form).map_err(issues_of)?,
-            employees: d.read(o.employees).map_err(issues_of)?,
+            stat_address: match engine::core_catalogs::address_of(&item.data, "address") {
+                Some(address) => StatAddress::of(&address),
+                None => StatAddress::default(),
+            },
+            zip: text(d, o.zip)?,
+            phone: text(d, o.phone)?,
+            email: text(d, o.email)?,
+            kved: text(d, o.kved)?,
+            kved_name: text(d, o.kved_name)?,
+            katottg: text(d, o.katottg)?,
+            koatuu: text(d, o.koatuu)?,
+            territory: text(d, o.territory)?,
+            kopfg: text(d, o.kopfg)?,
+            legal_form: text(d, o.legal_form)?,
+            employees: d.read(o.employees)?,
             director_name,
             director_rnokpp,
-            accountant_name: kernel::SignatoryName::of(
-                &text_or(d, o.accountant_name, o.accountant).map_err(issues_of)?,
-            ),
-            accountant_rnokpp: text(d, o.accountant_rnokpp).map_err(issues_of)?,
-            tax_office: office,
+            accountant_name: kernel::SignatoryName::of(&text_or(
+                d,
+                o.accountant_name,
+                o.accountant,
+            )?),
+            accountant_rnokpp: text(d, o.accountant_rnokpp)?,
+            tax_office,
         })
     }
+}
+
+/// The tax number of the card is required, and is one the head of a file can hold: 5–10 digits or a
+/// passport (series + number), `DGLong` of `common_types.xsd`.
+fn tin_problem(tin: &str) -> Option<Issue> {
+    let message = if tin.is_empty() {
+        "У картці організації не вказано код ЄДРПОУ (для ФОП — РНОКПП): без нього не заповнити TIN і ім'я файлу".to_string()
+    } else if crate::filename::tin_field(tin).is_err() {
+        format!("Код «{tin}» у картці організації не є кодом ЄДРПОУ (8 цифр) чи РНОКПП (10 цифр)")
+    } else {
+        return None;
+    };
+    Some(Issue::error(IssueSource::Data, "", message).at("organization.edrpou"))
+}
+
+/// `HNAME`: the full name of the card, or its short one. Of an individual entrepreneur it is the
+/// entrepreneur's own name («прізвище, ім'я, по батькові … платника»), without the organizational
+/// form before it.
+fn full_name(item: &CatalogItem, kind: TaxpayerKind) -> engine::Result<String> {
+    let name = match text(&item.data, OrganizationData::F.full_name)? {
+        s if s.is_empty() => item.name.trim().to_string(),
+        s => s,
+    };
+    Ok(match kind {
+        TaxpayerKind::Fop => engine::core_catalogs::entrepreneur_person(&name),
+        TaxpayerKind::Legal => name,
+    })
+}
+
+/// The signatory of the card and their РНОКПП. An individual entrepreneur signs the forms
+/// personally: if the card has no signatory, the name «Власне ім'я ПРІЗВИЩЕ» comes from the name of
+/// the entrepreneur and the РНОКПП is their tax number.
+fn director(
+    card: &Row,
+    kind: TaxpayerKind,
+    name: &str,
+    tin: &str,
+) -> engine::Result<(kernel::SignatoryName, String)> {
+    let o = OrganizationData::F;
+    let mut signatory = kernel::SignatoryName::of(&text_or(card, o.director_name, o.director)?);
+    let mut rnokpp = text(card, o.director_rnokpp)?;
+    if kind == TaxpayerKind::Fop {
+        if signatory.is_empty() {
+            signatory = kernel::SignatoryName::of(name);
+        }
+        if rnokpp.is_empty() && tin.len() == 10 && tin.bytes().all(|b| b.is_ascii_digit()) {
+            rnokpp = tin.to_string();
+        }
+    }
+    Ok((signatory, rnokpp))
 }

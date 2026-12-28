@@ -15,7 +15,9 @@ import 'package:oblik/core/screen_edits.dart';
 import 'package:oblik/core/modules/client_module.dart';
 import 'package:oblik/core/modules/slot.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
-import 'package:oblik/modules.dart';
+
+import 'test_modules.dart';
+
 import 'package:oblik/shell/app_shell/shell_dock_area/shell_dock_area.dart';
 import 'package:oblik/shell/app_shell/shell_slots.dart';
 import 'package:oblik/shell/place_actions/place_slots.dart';
@@ -296,6 +298,6 @@ List<ClientModule> withTestPanel({
   bool places = true,
   ShellDock? dock,
 }) => [
-  ...clientModules,
+  ...testClientModules,
   testPanelModule(extra: extra, places: places, dock: dock),
 ];

@@ -12,11 +12,12 @@
 //!   ст. 184 (ч. 3 ст. 1), so it applies under martial law too.
 
 use chrono::{Days, NaiveDate};
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::typed::{AnyDocRef, DocDraft, Ref, TypedRow};
+use module_sdk_ledger::typed::{AnyDocRef, DocDraft, Ref, TypedRow};
 
 use super::{Dismissal, DismissalBasis, DismissalHeader};
 use crate::domain::text::fmt_date;
@@ -42,6 +43,7 @@ fn art184_guarantee(
             && date <= a.to
             && matches!(a.kind, AbsenceKind::Maternity | AbsenceKind::ChildCare)
     });
+
     // Takes the ages from the norms on the date: a child with a disability is a child
     // (`hr.child_age`, ст. 1 Закону «Про охорону дитинства»); a woman with a child under 3
     // (`hr.guarantee_child_age`); a single parent with a child under 14
@@ -61,8 +63,7 @@ fn art184_guarantee(
             (disabled_too
                 && c.disabled
                 && crate::hr::model::person::younger_than(c.birth, date, child))
-                || kernel::dates::checked_add_years(c.birth, years)
-                    .is_some_and(|until| date < until)
+                || dates::checked_add_years(c.birth, years).is_some_and(|until| date < until)
         })
     };
     let single = info
@@ -94,6 +95,7 @@ fn art184_guarantee(
     } else {
         None
     };
+
     Ok(reason)
 }
 
@@ -113,7 +115,7 @@ pub fn dismissal_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<
     if doc.header.read(f.basis_code)? != Some(DismissalBasis::Art40P1Liquidation) {
         return Ok(out);
     }
-    let Ok(emp) = Employee::load(ctx, &e.id()) else {
+    let Some(emp) = Employee::load_opt(ctx, &e.id())? else {
         return Ok(out);
     };
     if let Some(reason) = art184_guarantee(ctx, doc, &emp, date)? {
@@ -140,7 +142,7 @@ fn upper_first(s: &str) -> String {
 /// of the employee (ч. 3 ст. 40 КЗпП and ст. 5 Закону № 2136-IX), and against the guarantees of
 /// women with children and single parents (ч. 3 ст. 184, ст. 186-1 КЗпП).
 pub fn validate_dismissal(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     doc: &DocDraft<Dismissal>,
     emp: &Employee,
     date: NaiveDate,
@@ -151,6 +153,7 @@ pub fn validate_dismissal(
         return Ok(());
     };
     let doc = &doc.doc;
+
     // ч. 3 ст. 184 КЗпП: «крім випадків повної ліквідації», so a reduction under п. 1 ст. 40 that
     // is not a liquidation is no exception.
     if basis != DismissalBasis::Art40P1Liquidation
@@ -177,6 +180,7 @@ pub fn validate_dismissal(
     }
     let cal = Calendar::load(ctx)?;
     let absences = Absences::load(ctx, &doc.org, Some(AnyDocRef(doc.id)))?;
+
     // ч. 3 ст. 40 КЗпП: «в період його тимчасової непрацездатності (крім звільнення за пунктом 5
     // цієї статті)», so a dismissal for a long disability is made during it.
     let Some(a) = absences.of(&emp.id).find(|a| {
@@ -187,6 +191,7 @@ pub fn validate_dismissal(
     }) else {
         return Ok(());
     };
+
     // ст. 5 Закону № 2136-IX protects maternity leave and child care up to three years only
     let protected = match a.kind {
         AbsenceKind::Maternity => true,

@@ -395,17 +395,38 @@ fn apply(
         }
         return;
     }
+    let plain = apply_to_value(name, args, m)
+        || apply_to_text(name, args, m)
+        || apply_to_number(name, args, m)
+        || apply_to_list(name, args, m);
+    if plain || apply_to_object(inputs, name, args, m, out, at) {
+        return;
+    }
     match name {
         "required" => out.required = true,
+        "or" => {
+            for branch in args {
+                let mut c = field_schema(inputs, branch, at);
+                let schema = std::mem::take(&mut c.schema);
+                out.take(c);
+                any_of.push(Value::Object(schema));
+            }
+        }
+        "required_if" | "when" => out.conditional = true,
+        other => {
+            if inputs.mapping(other).is_none() {
+                out.unknown.push(other.to_string());
+            }
+        }
+    }
+}
+
+/// A rule of any value. Like its siblings below, returns whether `name` is such a rule.
+fn apply_to_value(name: &str, args: &[Value], m: &mut Map<String, Value>) -> bool {
+    match name {
         "not_empty" => {
             m.insert("not".into(), json!({"const": ""}));
         }
-        "not_empty_list" => {
-            set_type(m, "array");
-            m.insert("minItems".into(), json!(1));
-        }
-        "any_object" => set_type(m, "object"),
-        "string" => set_type(m, "string"),
         "eq" => {
             if let Some(v) = args.first() {
                 m.insert("const".into(), v.clone());
@@ -417,6 +438,20 @@ fn apply(
         "not_one_of" => {
             m.insert("not".into(), json!({"enum": list_arg(args)}));
         }
+        "default" => {
+            if let Some(v) = args.first() {
+                m.insert("default".into(), v.clone());
+            }
+        }
+        "boolean" => set_type(m, "boolean"),
+        _ => return false,
+    }
+    true
+}
+
+fn apply_to_text(name: &str, args: &[Value], m: &mut Map<String, Value>) -> bool {
+    match name {
+        "string" => set_type(m, "string"),
         "max_length" => {
             if let Some(n) = number_arg(args, 0) {
                 m.insert("maxLength".into(), n);
@@ -447,6 +482,44 @@ fn apply(
                 }
             }
         }
+        "email" => {
+            set_type(m, "string");
+            m.insert("format".into(), json!("email"));
+        }
+        "url" => {
+            set_type(m, "string");
+            m.insert("format".into(), json!("uri"));
+            m.insert("pattern".into(), json!("^https?://"));
+        }
+        "iso_date" => {
+            set_type(m, "string");
+            m.insert("format".into(), json!("date"));
+        }
+        "iso_datetime" => {
+            set_type(m, "string");
+            m.insert("format".into(), json!("date-time"));
+        }
+        // A service with its own identifier type declares it ([`Inputs::standard_schemas`]).
+        "uuid" => {
+            set_type(m, "string");
+            m.insert("format".into(), json!("uuid"));
+        }
+        "digits" => {
+            set_type(m, "string");
+            m.insert("pattern".into(), json!("^\\d+$"));
+        }
+        "iban" => {
+            set_type(m, "string");
+            m.insert("pattern".into(), json!("^[A-Z]{2}\\d{2}[A-Z0-9]{11,30}$"));
+            m.insert(crate::extensions::Kit::Semantic.key().into(), json!("IBAN"));
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn apply_to_number(name: &str, args: &[Value], m: &mut Map<String, Value>) -> bool {
+    match name {
         "integer" => set_type(m, "integer"),
         "positive_integer" => {
             set_type(m, "integer");
@@ -473,23 +546,57 @@ fn apply(
             }
         }
         "min_number" | "max_number" | "number_between" => {}
-        "email" => {
-            set_type(m, "string");
-            m.insert("format".into(), json!("email"));
+        _ => return false,
+    }
+    true
+}
+
+/// A rule of a list, whatever its items are.
+fn apply_to_list(name: &str, args: &[Value], m: &mut Map<String, Value>) -> bool {
+    match name {
+        "not_empty_list" => {
+            set_type(m, "array");
+            m.insert("minItems".into(), json!(1));
         }
-        "url" => {
-            set_type(m, "string");
-            m.insert("format".into(), json!("uri"));
-            m.insert("pattern".into(), json!("^https?://"));
+        "list_length" => {
+            set_type(m, "array");
+            let (min, max) = match args {
+                [Value::Number(n)] => (Some(json!(n)), Some(json!(n))),
+                [Value::Object(o)] => (o.get("min").cloned(), o.get("max").cloned()),
+                [a, b] => (Some(a.clone()), Some(b.clone())),
+                [Value::Array(ab)] if ab.len() == 2 => (Some(ab[0].clone()), Some(ab[1].clone())),
+                _ => (None, None),
+            };
+            if let Some(v) = min.filter(Value::is_number) {
+                m.insert("minItems".into(), v);
+            }
+            if let Some(v) = max.filter(Value::is_number) {
+                m.insert("maxItems".into(), v);
+            }
         }
-        "iso_date" => {
-            set_type(m, "string");
-            m.insert("format".into(), json!("date"));
+        "unique" => {
+            // A list of scalars; uniqueness by object keys stays in x-livr.
+            if args.is_empty() || args.iter().all(|a| !a.is_array() && !a.is_string()) {
+                m.insert("uniqueItems".into(), json!(true));
+            }
         }
-        "iso_datetime" => {
-            set_type(m, "string");
-            m.insert("format".into(), json!("date-time"));
-        }
+        _ => return false,
+    }
+    true
+}
+
+/// A rule of an object or of a list with described items: what the conversion of the fields finds
+/// goes to `out`.
+fn apply_to_object(
+    inputs: &Inputs,
+    name: &str,
+    args: &[Value],
+    m: &mut Map<String, Value>,
+    out: &mut Converted,
+    at: &At<'_>,
+) -> bool {
+    match name {
+        "any_object" => set_type(m, "object"),
         "nested_object" => {
             if let Some(Value::Object(fields)) = args.first() {
                 for (k, v) in object_schema(inputs, fields, out, at) {
@@ -525,63 +632,9 @@ fn apply(
             m.insert("items".into(), json!({"type": "object"}));
         }
         "variable_object" => set_type(m, "object"),
-        "or" => {
-            for branch in args {
-                let mut c = field_schema(inputs, branch, at);
-                let schema = std::mem::take(&mut c.schema);
-                out.take(c);
-                any_of.push(Value::Object(schema));
-            }
-        }
-        "default" => {
-            if let Some(v) = args.first() {
-                m.insert("default".into(), v.clone());
-            }
-        }
-        "boolean" => set_type(m, "boolean"),
-        // A service with its own identifier type declares it ([`Inputs::standard_schemas`]).
-        "uuid" => {
-            set_type(m, "string");
-            m.insert("format".into(), json!("uuid"));
-        }
-        "digits" => {
-            set_type(m, "string");
-            m.insert("pattern".into(), json!("^\\d+$"));
-        }
-        "iban" => {
-            set_type(m, "string");
-            m.insert("pattern".into(), json!("^[A-Z]{2}\\d{2}[A-Z0-9]{11,30}$"));
-            m.insert(crate::extensions::Kit::Semantic.key().into(), json!("IBAN"));
-        }
-        "list_length" => {
-            set_type(m, "array");
-            let (min, max) = match args {
-                [Value::Number(n)] => (Some(json!(n)), Some(json!(n))),
-                [Value::Object(o)] => (o.get("min").cloned(), o.get("max").cloned()),
-                [a, b] => (Some(a.clone()), Some(b.clone())),
-                [Value::Array(ab)] if ab.len() == 2 => (Some(ab[0].clone()), Some(ab[1].clone())),
-                _ => (None, None),
-            };
-            if let Some(v) = min.filter(Value::is_number) {
-                m.insert("minItems".into(), v);
-            }
-            if let Some(v) = max.filter(Value::is_number) {
-                m.insert("maxItems".into(), v);
-            }
-        }
-        "unique" => {
-            // A list of scalars; uniqueness by object keys stays in x-livr.
-            if args.is_empty() || args.iter().all(|a| !a.is_array() && !a.is_string()) {
-                m.insert("uniqueItems".into(), json!(true));
-            }
-        }
-        "required_if" | "when" => out.conditional = true,
-        other => match inputs.mapping(other) {
-            Some(Mapping::Passthrough) => {}
-            Some(_) => {}
-            None => out.unknown.push(other.to_string()),
-        },
+        _ => return false,
     }
+    true
 }
 
 fn is_numeric(m: &Map<String, Value>) -> bool {

@@ -1,0 +1,7 @@
+# The zone `engine.accounting` of the check `saturate-repeats` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places saturate-repeats <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists saturate-repeats
+engine.accounting: `check` reads a form, a card or a draft before it is saved; the generic check on save reports a malformed field 7
+engine.accounting: `fill` reads a form, a card or a draft before it is saved; the generic check on save reports a malformed field 9
+engine.accounting: a field of the draft that is not filled in yet takes the document's default 8
+engine.accounting: the option is not given, so the default report is built, without the internal turnovers of an allocation 6

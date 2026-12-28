@@ -1,6 +1,6 @@
 //! «Звіт про власний капітал» (form 4) — the default print form of the report `statements.equity_statement`.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use crate::model::edition::FormKind;
 

@@ -172,13 +172,25 @@ pub fn user_roles(conn: &Connection, user: &Id) -> Result<Vec<Id>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Every role assignment in the database, as `(user, role)`, ordered by user and position.
-pub fn assignments(conn: &Connection) -> Result<Vec<(Id, Id)>> {
+/// A role given to a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Assignment {
+    pub user: Id,
+    pub role: Id,
+}
+
+/// Every role assignment in the database, ordered by user and position.
+pub fn assignments(conn: &Connection) -> Result<Vec<Assignment>> {
     Ok(conn
         .prepare_cached(
             "SELECT user_id, role FROM pri_core_access_user_roles ORDER BY user_id, position, role",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| {
+            Ok(Assignment {
+                user: r.get(0)?,
+                role: r.get(1)?,
+            })
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -573,7 +585,7 @@ impl WriteCtx<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct Exported {
     roles: Vec<StoredRole>,
-    assignments: Vec<(Id, Id)>,
+    assignments: Vec<Assignment>,
 }
 
 impl Exported {
@@ -581,8 +593,8 @@ impl Exported {
     pub fn codes_of<'e>(&'e self, user: &'e Id) -> impl Iterator<Item = &'e str> {
         self.assignments
             .iter()
-            .filter(move |(u, _)| u == user)
-            .filter_map(move |(_, role)| self.roles.iter().find(|r| r.id == *role))
+            .filter(move |a| a.user == *user)
+            .filter_map(move |a| self.roles.iter().find(|r| r.id == a.role))
             .map(|r| r.code.as_str())
     }
 }
@@ -664,7 +676,7 @@ pub fn import(conn: &Connection, e: &Exported) -> Result<()> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut by_user: Vec<(Id, Vec<Id>)> = Vec::new();
-    for (user, role) in &e.assignments {
+    for Assignment { user, role } in &e.assignments {
         let Some(role) = ids.get(role) else { continue };
         if !users.contains(user) {
             continue;

@@ -99,6 +99,9 @@
             },
             "fopRegistryDate": {
               "visible": false
+            },
+            "accountNumber": {
+              "visible": false
             }
           }
         }

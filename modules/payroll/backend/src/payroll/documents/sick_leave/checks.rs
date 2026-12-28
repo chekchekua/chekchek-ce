@@ -3,6 +3,11 @@
 //! Pension Fund and the insurance tenure.
 
 use super::*;
+use crate::payroll::model::norms;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::print::format;
 
 /// Under the accepted reading, the monthly cap of ч. 3 ст. 17 Закону № 1105-XIV covers the
 /// employer's first days together with the benefit of the Pension Fund. The letter of
@@ -28,25 +33,95 @@ pub(super) fn month_cap_employer_warning(doc: &Document) -> Result<Option<Notice
             f.pfu_amount.name(),
             format!(
                 "Допомогу коштом ПФУ зменшено на {} грн: межа суми за календарний місяць (ч. 3 ст. 17 Закону № 1105-XIV) охоплює й оплату перших днів роботодавцем — так рахує програма. Лист Мінсоцполітики від 20.06.2025 № 1390/0/196-25 межу на дні роботодавця не поширює: за ним допомога ПФУ — {} грн",
-                kernel::format_amount_ua(cut),
-                kernel::format_amount_ua(pfu + cut),
+                module_sdk_ledger::kernel::format_amount_ua(cut),
+                module_sdk_ledger::kernel::format_amount_ua(pfu + cut),
             ),
         ),
     )))
 }
 
-/// The insured case of `doc`, a leave of the employee `emp` that begins on `start`
-/// (`calc::sick::sick_case_of`). For a continuation this reads the posted leaves of the
-/// organization.
-pub(crate) fn sick_case_of(
-    ctx: &dyn PostingReads,
+/// The warnings about the leaves of the case that are not in the program. A continuation whose
+/// earlier leave is not found and whose two values of it are not both entered is computed as a new
+/// case: another average and the employer's first days again (п. 25 Порядку № 1266, ч. 2 ст. 15
+/// Закону № 1105-XIV). The values of a leave that does not need them are not used.
+pub(super) fn outside_case_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
-    emp: &Id,
     start: NaiveDate,
-    cause: &str,
-) -> Result<crate::payroll::calc::sick::SickCase> {
-    let continuation = mark(doc, SickLeaveHeader::F.continuation)?;
-    crate::payroll::calc::sick::sick_case_of(ctx, doc, emp, (start, cause), continuation)
+) -> Result<Vec<Notice>> {
+    let f = SickLeaveHeader::F;
+    let daily = doc.header.read(f.case_avg_daily)?.is_some();
+    let days = doc.header.read(f.case_paid_days)?.is_some();
+    // The first of the two fields that is entered (or, with `entered` = false, blank).
+    let first = |entered: bool| {
+        if daily == entered {
+            f.case_avg_daily.name()
+        } else {
+            f.case_paid_days.name()
+        }
+    };
+    let unused = |why: &str| {
+        Notice::on(
+            N::SickPrimaryNotUsed,
+            FieldError::new(
+                first(true),
+                format!(
+                    "{why}: «Середньоденна за первинним листком» і «Уже оплачено днів за попередніми листками» не враховуються"
+                ),
+            ),
+        )
+    };
+    if !mark(doc, f.continuation)? {
+        return Ok(if daily || days {
+            vec![unused("Листок первинний")]
+        } else {
+            Vec::new()
+        });
+    }
+
+    let Some(emp) = load_employee_opt(ctx, doc)? else {
+        return Ok(Vec::new());
+    };
+    let case = sick_case_of(ctx, doc, &emp.id, (start, &cause_code(doc)?))?;
+    Ok(match case.outside {
+        // A leave found before this one gives its own values.
+        _ if case.start != start => {
+            if daily || days {
+                vec![unused("Попередній листок цього випадку є в програмі")]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(_) if !(daily && days) => vec![Notice::on(
+            N::SickPrimaryOutside,
+            FieldError::new(
+                first(false),
+                "Попереднього листка цього випадку в програмі немає (шукаємо проведений листок з тією самою причиною, що закінчується напередодні). Якщо його оплачено в іншій програмі, внесіть «Середньоденна за первинним листком» і «Уже оплачено днів за попередніми листками». Без них програма рахує новий випадок: середню — за 12 місяців перед цим листком (п. 25 Порядку № 1266), перші дні коштом роботодавця і межу днів догляду — спочатку (ст. 15 Закону № 1105-XIV)",
+            ),
+        )],
+        Some(_) | None => Vec::new(),
+    })
+}
+
+/// The values of a primary leave outside the program: a positive average, a number of days that is
+/// not negative.
+pub(super) fn check_outside_case(
+    header: &<SickLeaveHeader as module_sdk_ledger::typed::FieldSet>::Draft,
+    errors: &mut Vec<FieldError>,
+) {
+    let f = SickLeaveHeader::F;
+    if header.case_avg_daily.is_some_and(|d| d <= Exact::ZERO) {
+        errors.push(
+            f.case_avg_daily
+                .error("Середньоденна за первинним листком має бути більша за нуль"),
+        );
+    }
+    if header.case_paid_days.is_some_and(|n| n < 0) {
+        errors.push(
+            f.case_paid_days
+                .error("Кількість уже оплачених днів не може бути від'ємною"),
+        );
+    }
 }
 
 /// A header flag: a field that defaults to `false`.
@@ -68,7 +143,7 @@ pub(super) fn day_count(doc: &Document, field: FieldId<DayCount, impl Sized>) ->
 /// accountant sees how many and from which day (the certificate may cover them: the employee is
 /// absent, but no benefit is due). A flag that belongs to another cause is not used.
 pub(super) fn care_days_limit_warning(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     start: NaiveDate,
 ) -> Result<Option<Notice>> {
@@ -113,13 +188,14 @@ pub(super) fn care_days_limit_warning(
             ),
         )));
     }
+
     // The days the leave calculation left unpaid (a continuation counts the leaves it continues:
     // `sick_case_of`).
     let unpaid = day_count(doc, f.benefit_unpaid_days)?;
     if unpaid <= 0 {
         return Ok(None);
     }
-    let first_unpaid = kernel::dates::add_days(end, 1 - unpaid);
+    let first_unpaid = dates::add_days(end, 1 - unpaid);
     // Until 2023, the limit of 75 days a year for seasonal or temporary work cuts the benefit.
     if matches!(doc.header.read(f.seasonal_year_limit)?, Some(true))
         && let Some(year) = rates::sick_seasonal_year_days(ctx, start, &cause)?
@@ -129,9 +205,9 @@ pub(super) fn care_days_limit_warning(
             FieldError::new(
                 f.end_date.name(),
                 format!(
-                    "Сезонні й тимчасові роботи: допомогу по тимчасовій непрацездатності надають не більш як за {year} календарних днів протягом календарного року (абз. 4 ч. 2 ст. 22 Закону № 1105-XIV у редакції до 31.12.2022), з урахуванням інших листків цього року: {unpaid} дн. з {} по {} — без оплати. У {year} днів програма лічить і перші дні коштом роботодавця, хворобу й догляд за дитиною разом, дні стаціонару, а межа 14 днів догляду діє й тут — тимчасове рішення",
-                    ::print::format::date(first_unpaid),
-                    ::print::format::date(end),
+                    "Сезонні й тимчасові роботи: допомогу по тимчасовій непрацездатності надають не більш як за {year} календарних днів протягом календарного року (абз. 4 ч. 2 ст. 22 Закону № 1105-XIV у редакції до 31.12.2022), з урахуванням інших листків цього року: {unpaid} дн. з {} по {} — без оплати. Перші дні хвороби коштом роботодавця в ці {year} днів не входять, а хвороба, догляд за дитиною і дні стаціонару входять разом; межа 14 днів догляду діє й тут",
+                    format::date(first_unpaid),
+                    format::date(end),
                 ),
             ),
         )));
@@ -141,7 +217,7 @@ pub(super) fn care_days_limit_warning(
     };
     let limit_text = format!(
         "{limit} {}",
-        ::print::words::plural(
+        words::plural(
             limit.unsigned_abs(),
             ["календарний день", "календарні дні", "календарних днів"]
         )
@@ -158,33 +234,99 @@ pub(super) fn care_days_limit_warning(
             format!(
                 "Допомогу з причини «{}» нараховано не більш як за {limit_text} за весь період догляду, з продовженнями ({rule}): {unpaid} дн. з {} по {} — без оплати",
                 cause_label(&cause),
-                ::print::format::date(first_unpaid),
-                ::print::format::date(end),
+                format::date(first_unpaid),
+                format::date(end),
             ),
         ),
     )))
 }
 
 /// The deadline for assigning a benefit. The documents are reviewed «не пізніше десяти робочих
-/// днів» (three for the maternity benefit) from their receipt (ч. 1 ст. 24 Закону № 1105-XIV; the
-/// date of the document counts as the day of receipt), by the production calendar of the norms
-/// (ст. 67, 73 КЗпП; under martial law holidays are worked). Also returns the number of days.
+/// днів» (three for the maternity benefit) from their receipt (ч. 1 ст. 24 Закону № 1105-XIV: the
+/// norms `payroll.sick_assignment_working_days`, `payroll.maternity_assignment_working_days`), by
+/// the production calendar of the norms (ст. 67, 73 КЗпП; under martial law holidays are worked).
+/// Also returns the number of days. `None` before the norm is in force.
 pub(super) fn assignment_deadline(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     received: NaiveDate,
     maternity: bool,
-) -> Result<(NaiveDate, u64)> {
-    let days: u64 = if maternity { 3 } else { 10 };
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
+) -> Result<Option<(NaiveDate, u64)>> {
+    let norm = if maternity {
+        norms::MATERNITY_ASSIGNMENT_WORKING_DAYS
+    } else {
+        norms::SICK_ASSIGNMENT_WORKING_DAYS
+    };
+    let Some(days) = norm.on(ctx, received)?.map(u64::from) else {
+        return Ok(None);
+    };
+    let cal = NormCalendar::load(ctx)?;
     let mut deadline = received;
     let mut left = days;
     while left > 0 {
-        deadline = kernel::dates::add_days(deadline, 1);
+        deadline = dates::add_days(deadline, 1);
         if cal.is_working_day(deadline) {
             left -= 1;
         }
     }
-    Ok((deadline, days))
+    Ok(Some((deadline, days)))
+}
+
+/// The deadline of [`assignment_deadline`] as the last sentence of a message (the date of the
+/// document counts as the day of receipt); empty before the norm is in force.
+fn assignment_deadline_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    received: NaiveDate,
+    maternity: bool,
+) -> Result<String> {
+    let Some((deadline, days)) = assignment_deadline(ctx, received, maternity)? else {
+        return Ok(String::new());
+    };
+    Ok(format!(
+        ". Строк призначення — не пізніше {} ({} від надходження документів {}, ч. 1 ст. 24 Закону № 1105-XIV)",
+        format::date(deadline),
+        words::counted(days, ["робочий день", "робочі дні", "робочих днів"]),
+        format::date(received)
+    ))
+}
+
+/// The decision about a benefit later than the law allows. The certificate counts as received on
+/// the day it «вважається виданим»: seven days after `from`, the closing of an ordinary certificate
+/// or the opening of a maternity one (наказ МОЗ № 1234, розд. II п. 3, розд. III п. 1); then
+/// [`assignment_deadline`] runs.
+pub(crate) fn assignment_late_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    (from, decided): (NaiveDate, Option<NaiveDate>),
+    maternity: bool,
+) -> Result<Option<Notice>> {
+    let (Some(decided), Some(wait)) = (decided, norms::ELN_ISSUED_AFTER_DAYS.on(ctx, from)?) else {
+        return Ok(None);
+    };
+    let issued = dates::add_days(from, wait.get());
+    let Some((deadline, days)) = assignment_deadline(ctx, issued, maternity)? else {
+        return Ok(None);
+    };
+    if decided <= deadline {
+        return Ok(None);
+    }
+    let what = if maternity {
+        "відкритий"
+    } else {
+        "закритий"
+    };
+    Ok(Some(Notice::on(
+        N::BenefitAssignmentLate,
+        FieldError::new(
+            SickLeaveHeader::F.commission_date.name(),
+            format!(
+                "Рішення про призначення допомоги запізніло: листок, {what} {}, вважається виданим {} (через {} дн., наказ МОЗ № 1234), а рішення приймають не пізніше ніж за {} — до {} (ч. 1 ст. 24 Закону № 1105-XIV)",
+                format::date(from),
+                format::date(issued),
+                wait.get(),
+                words::counted(days, ["робочий день", "робочі дні", "робочих днів"]),
+                format::date(deadline),
+            ),
+        ),
+    )))
 }
 
 /// A benefit under Порядок № 1266 waits for the payroll of its base. A worked month of the base
@@ -196,7 +338,7 @@ pub(super) fn assignment_deadline(
 /// № 1105-XIV; the date of the document counts as the day of receipt) and the remedy: the payroll
 /// of that month. `None` if the base is accrued.
 pub(crate) fn unaccrued_base_error(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     received: NaiveDate,
     result: &AverageResult,
     maternity: bool,
@@ -207,14 +349,11 @@ pub(crate) fn unaccrued_base_error(
     let Some(last) = missing.not_accrued.last() else {
         return Ok(None);
     };
-    let (deadline, days) = assignment_deadline(ctx, received, maternity)?;
     Ok(Some(format!(
-        "Зарплату за {} ще не нараховано, а допомогу за Порядком № 1266 рахують із фактично нарахованого заробітку всіх місяців розрахункового періоду (п. 3, 25 Порядку № 1266). Спершу проведіть «Нарахування зарплати» за {}, потім проведіть документ. Строк призначення — не пізніше {} ({} від надходження документів {}, ч. 1 ст. 24 Закону № 1105-XIV)",
+        "Зарплату за {} ще не нараховано, а допомогу за Порядком № 1266 рахують із фактично нарахованого заробітку всіх місяців розрахункового періоду (п. 3, 25 Порядку № 1266). Спершу проведіть «Нарахування зарплати» за {}, потім проведіть документ{}",
         crate::payroll::calc::average::months_span(&missing.not_accrued),
         last.label_ua(),
-        kernel::format_date_ua(deadline),
-        kernel::words::counted(days, ["робочий день", "робочі дні", "робочих днів"]),
-        kernel::format_date_ua(received)
+        assignment_deadline_text(ctx, received, maternity)?
     )))
 }
 
@@ -223,7 +362,7 @@ pub(crate) fn unaccrued_base_error(
 /// them.
 pub(super) fn pfu_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
     let mut fresh = doc.clone();
-    let Some((_, warnings, _)) = SickLeaveType::preview_warned(ctx, &mut fresh)? else {
+    let Some((_, warnings, _)) = super::preview::preview_warned(ctx, &mut fresh)? else {
         return Ok(Vec::new());
     };
     pfu_notices(ctx, &warnings)
@@ -236,20 +375,17 @@ pub(super) fn pfu_warnings(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec
 /// warning; the posting is rejected only for a maternity leave, while a sick leave is posted
 /// without the benefit.
 pub(crate) fn under_a_month_text(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     hired: NaiveDate,
     start: NaiveDate,
     received: NaiveDate,
     maternity: bool,
 ) -> Result<String> {
-    let (deadline, days) = assignment_deadline(ctx, received, maternity)?;
     Ok(format!(
-        "Працівник у трудових відносинах з {} — менше календарного місяця перед {}: за п. 27 Порядку № 1266 розрахунковий період — фактично відпрацьовані календарні дні перед настанням випадку, а не оклад (п. 28 — лише коли заробітку немає з поважних причин або випадок настав у перший день роботи). Такого розрахунку програма ще не виконує (тимчасове рішення): допомогу документом не призначено — лікарняний фіксує лише дні непрацездатності, декрет не проводиться. Суму визначте поза програмою й внесіть рядком виду нарахування допомоги вручну в «Нарахування зарплати» місяця. Строк призначення — не пізніше {} ({} від надходження документів {}, ч. 1 ст. 24 Закону № 1105-XIV)",
-        kernel::format_date_ua(hired),
-        kernel::format_date_ua(start),
-        kernel::format_date_ua(deadline),
-        kernel::words::counted(days, ["робочий день", "робочі дні", "робочих днів"]),
-        kernel::format_date_ua(received)
+        "Працівник у трудових відносинах з {} — менше календарного місяця перед {}: за п. 27 Порядку № 1266 розрахунковий період — фактично відпрацьовані календарні дні перед настанням випадку, а не оклад (п. 28 — лише коли заробітку немає з поважних причин або випадок настав у перший день роботи). Такого розрахунку програма ще не виконує (тимчасове рішення): допомогу документом не призначено — лікарняний фіксує лише дні непрацездатності, декрет не проводиться. Суму визначте поза програмою й внесіть рядком виду нарахування допомоги вручну в «Нарахування зарплати» місяця{}",
+        module_sdk_ledger::kernel::format_date_ua(hired),
+        module_sdk_ledger::kernel::format_date_ua(start),
+        assignment_deadline_text(ctx, received, maternity)?
     ))
 }
 

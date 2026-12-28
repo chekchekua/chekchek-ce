@@ -1,0 +1,8 @@
+# The zone `mod-demo` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/demo/backend/src/templates/fop3.rs 2
+modules/demo/backend/src/templates/volume/fop3.rs 2
+modules/demo/backend/src/templates/volume/mod.rs 1
+modules/demo/backend/src/usecases/extend.rs 1
+modules/demo/backend/src/usecases/seed.rs 1

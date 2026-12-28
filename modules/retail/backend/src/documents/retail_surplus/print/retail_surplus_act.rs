@@ -1,9 +1,12 @@
 //! «Акт оприбуткування лишків товарів» `retail.surplus_act` of `retail.surplus`.
 
-use engine::prelude::*;
-use print::correspondence::Correspondence;
-use print::data::{self, Col, Table};
-use print::{format, words};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::correspondence::Correspondence;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::documents::codes::RETAIL_SURPLUS;
 use crate::documents::retail_inventory::count_commission;
@@ -14,8 +17,8 @@ use crate::print::common::{
     DOC_TEMPLATE, Form, Summary, approval, document, entry_line, info, item_text, section, source,
     store_mvo, store_of, store_text,
 };
-use engine::typed::FieldSet;
-use print::data::PersonLine;
+use module_sdk_ledger::print::data::PersonLine;
+use module_sdk_ledger::typed::FieldSet;
 
 /// Code of «Акт оприбуткування лишків товарів».
 pub const SURPLUS_ACT: &str = "retail.surplus_act";
@@ -75,8 +78,9 @@ impl PrintForm for SurplusAct {
         let mvo = store_mvo(ctx, &store, doc.date)?;
         let inventory = SurplusHeader::read_draft(&doc.header).strict()?.inventory;
         let commission = count_commission(ctx, inventory.map(|l| l.id()))?;
-        let members = print::commission::members_of(ctx, &commission, doc.date)?;
-        let mut signatures = print::commission::signatures(&members);
+        let members =
+            module_sdk_ledger::print::commission::members_of(ctx, &commission.members, doc.date)?;
+        let mut signatures = module_sdk_ledger::print::commission::signatures(&members);
         signatures.push(data::signatory_signature(
             "Матеріально відповідальна особа",
             mvo.as_ref(),
@@ -91,13 +95,17 @@ impl PrintForm for SurplusAct {
         ]);
         form.statement = Some(format!(
             "{} склала цей акт про оприбуткування лишків товарів, виявлених під час інвентаризації.",
-            print::commission::opening(&members, mvo.as_ref(), "")
+            module_sdk_ledger::print::commission::opening(
+                &members,
+                mvo.as_ref(),
+                &commission.order
+            )
         ));
         form.sections = vec![section(None, &t, vec![])];
         form.words = Some(words::words_uah(s));
         form.words_label = Some("Усього оприбутковано в цінах продажу".into());
         let entries = Correspondence::document(ctx, doc)?;
-        let goods = engine::acc::GOODS_IN_RETAIL.code();
+        let goods = module_sdk_ledger::acc::GOODS_IN_RETAIL.code();
         form.summaries = Some(vec![Summary::new(
             "Відображення в обліку",
             vec![
@@ -105,13 +113,13 @@ impl PrintForm for SurplusAct {
                     &entries,
                     "Інші доходи від операційної діяльності",
                     goods,
-                    engine::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
+                    module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code(),
                 ),
                 entry_line(
                     &entries,
                     "Торгова націнка",
                     goods,
-                    engine::acc::TRADE_MARKUP.code(),
+                    module_sdk_ledger::acc::TRADE_MARKUP.code(),
                 ),
             ],
         )]);

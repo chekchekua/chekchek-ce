@@ -3,9 +3,9 @@
 //! capital and the share of the purchases from single tax payers of a Дія Сіті resident. Their
 //! built-in versions are in the data file `norms/closing.yaml`.
 
-use engine::norms::keys::{Norm, NormChoice, NormSwitch, NormVariants, NotInForce, def};
-use engine::norms::{NUMBER as KD, NormDef, NormGroup, NormKind, NormVariant};
-use kernel::{Amount, Percent, Share};
+use module_sdk_ledger::kernel::{Amount, Percent, Share};
+use module_sdk_ledger::norms::keys::{Norm, NormChoice, NormSwitch, NormVariants, NotInForce, def};
+use module_sdk_ledger::norms::{NUMBER as KD, NormDef, NormGroup, NormKind, NormVariant};
 
 use crate::domain::capital_tax::CapitalTaxPeriod;
 use crate::domain::profit_tax::DoubtfulDebtDifferences;
@@ -59,6 +59,19 @@ pub const DIIA_CAPITAL_TAX_RATE_HIGH: Norm<Percent, NotInForce> = Norm::rate(
         "closing.diia_capital_tax_rate_high",
         "Дія Сіті: підвищена ставка податку на виведений капітал (окремі об'єкти)",
         KD,
+        None,
+    )
+    .group(NormGroup::DiiaCity),
+)
+.or_not_in_force();
+
+/// Дія Сіті: the calendar months in which the returnable aid to a person that is not related is
+/// returned, from the month after the month it was given in (пп. 135.2.1.7 абз. 2 ПКУ).
+pub const DIIA_AID_RETURN_MONTHS: Norm<u32, NotInForce> = Norm::months(
+    def(
+        "closing.diia_aid_return_months",
+        "Дія Сіті: строк повернення фінансової допомоги, після якого вона оподатковується, місяців",
+        NormKind::Integer,
         None,
     )
     .group(NormGroup::DiiaCity),
@@ -256,6 +269,56 @@ pub const CAPITAL_NONRESIDENT_LISTS: NormChoice<NonresidentLists, NotInForce> = 
 )
 .or_not_in_force();
 
+/// The months before the balance date in which the inventories, the non-current assets and the
+/// settlements are counted for the annual statements (Положення № 879 розд. I п. 10).
+pub const ANNUAL_COUNT_MONTHS: Norm<u32, NotInForce> = Norm::whole(
+    def(
+        "closing.annual_count_months",
+        "Інвентаризація перед річною звітністю: період до дати балансу для запасів, необоротних активів і розрахунків, місяців (Положення № 879, розд. I п. 10)",
+        NormKind::Integer,
+        None,
+    )
+    .group(NormGroup::Statements),
+)
+.or_not_in_force();
+
+/// The same for the money, the work in progress and the financial investments.
+pub const MONEY_COUNT_MONTHS: Norm<u32, NotInForce> = Norm::whole(
+    def(
+        "closing.annual_money_count_months",
+        "Інвентаризація перед річною звітністю: період до дати балансу для коштів і незавершеного виробництва, місяців (Положення № 879, розд. I п. 10)",
+        NormKind::Integer,
+        None,
+    )
+    .group(NormGroup::Statements),
+)
+.or_not_in_force();
+
+/// The years within which the land, the buildings and other real estate are counted once.
+pub const REAL_ESTATE_COUNT_YEARS: Norm<u32, NotInForce> = Norm::whole(
+    def(
+        "closing.real_estate_count_years",
+        "Інвентаризація перед річною звітністю: нерухомість — не рідше одного разу на стільки років (Положення № 879, розд. I п. 10)",
+        NormKind::Integer,
+        None,
+    )
+    .group(NormGroup::Statements),
+)
+.or_not_in_force();
+
+/// The working days after the end of the counts in which the head approves the protocol
+/// (Положення № 879 розд. IV п. 2).
+pub const COUNT_PROTOCOL_APPROVAL_DAYS: Norm<u32, NotInForce> = Norm::whole(
+    def(
+        "closing.count_protocol_approval_days",
+        "Строк затвердження протоколу інвентаризаційної комісії після завершення інвентаризації, робочих днів (Положення № 879, розд. IV п. 2)",
+        NormKind::Integer,
+        None,
+    )
+    .group(NormGroup::Statements),
+)
+.or_not_in_force();
+
 /// The norms of the module (`m.norms`: `norms.list`, the checks of `norms.versions.set`; a norm no
 /// module declares is not written, D11).
 pub const NORM_DEFS: &[NormDef] = &[
@@ -266,10 +329,15 @@ pub const NORM_DEFS: &[NormDef] = &[
     PROFIT_TAX_RATE.def(),
     DIIA_CAPITAL_TAX_RATE.def(),
     DIIA_CAPITAL_TAX_RATE_HIGH.def(),
+    DIIA_AID_RETURN_MONTHS.def(),
     LARGE_PAYER_LOSS_SHARE.def(),
     LARGE_PAYER_FULL_LOSS_LIMIT.def(),
     IMPROPER_ADVANTAGE_OFFICIAL.def(),
     IMPROPER_ADVANTAGE_CRIME.def(),
     DOUBTFUL_DEBT_DIFFERENCES.def(),
     CAPITAL_NONRESIDENT_LISTS.def(),
+    ANNUAL_COUNT_MONTHS.def(),
+    MONEY_COUNT_MONTHS.def(),
+    REAL_ESTATE_COUNT_YEARS.def(),
+    COUNT_PROTOCOL_APPROVAL_DAYS.def(),
 ];

@@ -3,10 +3,11 @@
 //! waybill was entered back-dated or a norm order was back-dated; the closing check `fuel.check`
 //! compares the same snapshots.
 
-use engine::core_catalogs::Vehicle;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, Ref};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref};
+use module_sdk_ledger::usecase::Messages;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -44,14 +45,14 @@ pub struct RecalcSummary {
     pub errors: Vec<RecalcError>,
 }
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// The receipt of `fuel.waybill.repost`: the counts and, for each waybill that could not be
     /// reposted, a message with the error of its posting inside the call (`params.doc` is the
     /// waybill), which the answer after the commit cannot compute again.
     pub struct Reposted {
         pub checked: usize,
         pub changed: usize,
-        pub errors: engine::usecase::Messages,
+        pub errors: module_sdk_ledger::usecase::Messages,
     }
 }
 
@@ -61,7 +62,7 @@ impl Reposted {
         Ok(Reposted {
             checked: summary.checked,
             changed: summary.changed,
-            errors: engine::usecase::Messages::new(
+            errors: Messages::new(
                 summary
                     .errors
                     .iter()

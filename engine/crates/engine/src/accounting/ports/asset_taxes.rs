@@ -34,6 +34,29 @@ pub struct DepreciationDifferences {
     pub disposed_book_value: Amount,
     /// The tax residual value of the assets sold or liquidated (decreases the result).
     pub disposed_tax_book_value: Amount,
+    /// The part of `disposed_book_value` of the non-production assets (п. 138.1 абз. 5 ПКУ, РІ
+    /// 1.1.3).
+    pub non_production_book_value: Amount,
+    /// The initial cost with the improvements of the non-production assets sold, each within the
+    /// proceeds of its sale (decreases the result; the last paragraph of п. 138.2 ПКУ, РІ 1.2.3).
+    pub non_production_sold_cost: Amount,
+    /// The accelerated depreciation of п. 43-1 підрозд. 4 розд. XX ПКУ returned to the result by a
+    /// breach of its conditions (increases the result; РІ 4.1.17.1).
+    pub returned_accelerated: Amount,
+    /// The depreciation of the same months by п. 138.3 (decreases the result; РІ 4.2.16.1).
+    pub returned_regular: Amount,
+}
+
+/// The figures of the assets of a group depreciated by п. 43-1 підрозд. 4 розд. XX ПКУ, a part of
+/// the figures of the group (the sub-rows А3.1, А4.1, А5.1, А9.1 of the appendix АМ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcceleratedFigures {
+    /// The tax residual value at the beginning of the period.
+    pub tax_value_begin: Amount,
+    /// The same at the end of the period.
+    pub tax_value_end: Amount,
+    /// The tax depreciation of the period accrued by п. 43-1.
+    pub tax_depreciation: Amount,
 }
 
 /// The tax differences of a period for the write-down and impairment of fixed and intangible assets
@@ -113,6 +136,8 @@ pub struct TaxGroupFigures {
     pub tax_value_end: Amount,
     /// The depreciation differences of the group's assets for `from..=to`.
     pub differences: DepreciationDifferences,
+    /// The part of the assets depreciated by п. 43-1 підрозд. 4 розд. XX ПКУ.
+    pub accelerated: AcceleratedFigures,
 }
 
 /// The tax amounts of an organization's non-current assets.

@@ -8,17 +8,20 @@
 //! employee records of the document: the position on its date and the name on the person card); and
 //! «Перевірив», the accountant.
 
-use engine::assets::FixedAsset;
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use engine::typed::{Kind, Ref};
-use print::data::{self, Col, Frame, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
+use module_sdk_ledger::typed::{Kind, Ref};
 use serde::Serialize;
 
 use crate::documents::AUX_SERVICE_REPORT;
-use crate::documents::aux_service_report::{AuxServiceHeader, AuxServiceTables};
+use crate::documents::aux_service_report::{AuxServiceHeader, AuxServiceTables, ConsumerLineDraft};
 use crate::model::plan::planned;
 use crate::print::common::{cell, document, item_text, name, person_sign};
 
@@ -50,6 +53,81 @@ struct AuxReportData<'a> {
 
 pub struct AuxServiceReportPrint;
 
+/// The consumers of the service with their sums.
+struct Consumers {
+    table: Table,
+    qty: Qty,
+    amount: Amount,
+}
+
+fn consumers(
+    ctx: &PrintCtx<'_>,
+    rows: &[ConsumerLineDraft],
+    unit: &str,
+    price: Option<Price>,
+) -> Result<Consumers> {
+    let mut table = Table::new(vec![
+        Col::center("№"),
+        Col::text(
+            "Споживач: підрозділ, продукт / об'єкт капітальних інвестицій / стаття витрат",
+            3,
+        ),
+        Col::center("Рахунок"),
+        Col::center("Од. вим."),
+        Col::number("Кількість"),
+        Col::number("Планова ціна, грн"),
+        Col::number("Сума, грн"),
+    ])
+    .numbers();
+    let mut total = Amount::ZERO;
+    let mut qty_total = Qty::ZERO;
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(q) = row.qty {
+            qty_total += q;
+        }
+        if let Some(a) = row.planned_amount {
+            total += a;
+        }
+        // The consumer's analytics in column order: the division, the product, the object of
+        // capital investments, the expense item.
+        let values = row.expense.as_ref().map(|a| &a.analytics);
+        let value = |kind: &str| values.and_then(|v| v.get(kind));
+        let consumer: Vec<String> = [
+            name(ctx, value(Division::CODE).map(Ref::<Division>::new))?,
+            name(ctx, value(Item::CODE).map(Ref::<Item>::new))?,
+            name(ctx, value(FixedAsset::CODE).map(Ref::<FixedAsset>::new))?,
+            name(ctx, value(ExpenseItem::CODE).map(Ref::<ExpenseItem>::new))?,
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        table.row(vec![
+            (i + 1).to_string(),
+            consumer.join("; "),
+            cell(row.expense.as_ref(), |a| a.account.code().to_string()),
+            unit.to_string(),
+            cell(row.qty, format::qty),
+            cell(price, format::price),
+            cell(row.planned_amount, format::amount),
+        ]);
+    }
+    table.bold_row(vec![
+        String::new(),
+        "Разом".into(),
+        String::new(),
+        String::new(),
+        format::qty(qty_total),
+        String::new(),
+        format::amount(total),
+    ]);
+    table.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(Consumers {
+        table,
+        qty: qty_total,
+        amount: total,
+    })
+}
+
 impl PrintForm for AuxServiceReportPrint {
     fn meta(&self) -> PrintFormMeta {
         PrintFormMeta::new(AUX_SERVICE_REPORT_PRINT, TITLE)
@@ -67,61 +145,7 @@ impl PrintForm for AuxServiceReportPrint {
             Some(s) => planned(ctx, &doc.org, s, doc.date)?.map(|p| p.unit_cost()),
             None => None,
         };
-        let mut table = Table::new(vec![
-            Col::center("№"),
-            Col::text(
-                "Споживач: підрозділ, продукт / об'єкт капітальних інвестицій / стаття витрат",
-                3,
-            ),
-            Col::center("Рахунок"),
-            Col::center("Од. вим."),
-            Col::number("Кількість"),
-            Col::number("Планова ціна, грн"),
-            Col::number("Сума, грн"),
-        ])
-        .numbers();
-        let mut total = Amount::ZERO;
-        let mut qty_total = Qty::ZERO;
-        for (i, row) in rows.iter().enumerate() {
-            if let Some(q) = row.qty {
-                qty_total += q;
-            }
-            if let Some(a) = row.planned_amount {
-                total += a;
-            }
-            // The consumer's analytics in column order: the division, the product, the object of
-            // capital investments, the expense item.
-            let values = row.expense.as_ref().map(|a| &a.analytics);
-            let value = |kind: &str| values.and_then(|v| v.get(kind));
-            let consumer: Vec<String> = [
-                name(ctx, value(Division::CODE).map(Ref::<Division>::new))?,
-                name(ctx, value(Item::CODE).map(Ref::<Item>::new))?,
-                name(ctx, value(FixedAsset::CODE).map(Ref::<FixedAsset>::new))?,
-                name(ctx, value(ExpenseItem::CODE).map(Ref::<ExpenseItem>::new))?,
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-            table.row(vec![
-                (i + 1).to_string(),
-                consumer.join("; "),
-                cell(row.expense.as_ref(), |a| a.account.code().to_string()),
-                service.unit.clone(),
-                cell(row.qty, format::qty),
-                cell(price, format::price),
-                cell(row.planned_amount, format::amount),
-            ]);
-        }
-        table.bold_row(vec![
-            String::new(),
-            "Разом".into(),
-            String::new(),
-            String::new(),
-            format::qty(qty_total),
-            String::new(),
-            format::amount(total),
-        ]);
-        table.fit_width(data::PORTRAIT_WIDTH_MM);
+        let consumers = consumers(ctx, &rows, &service.unit, price)?;
         // «Прийняли»: one signature per person in the table; if there are none, one empty line to
         // sign by hand.
         let acceptors = doc.table_draft(AuxServiceTables::F.accepted_by).strict()?;
@@ -151,22 +175,22 @@ impl PrintForm for AuxServiceReportPrint {
                 ("Період надання", format::period(Period::of(doc.date))),
             ],
             org,
-            lines: table,
+            lines: consumers.table,
             totals: [
                 (
                     "Усього кількість",
-                    format!("{} {}", format::qty(qty_total), service.unit),
+                    format!("{} {}", format::qty(consumers.qty), service.unit),
                 ),
-                ("Усього сума", format::amount(total)),
+                ("Усього сума", format::amount(consumers.amount)),
             ],
-            words: words::words_uah(total),
+            words: words::words_uah(consumers.amount),
             note: "Послуги оцінено за плановою собівартістю; фактичну собівартість послуг допоміжного виробництва споживачам доводить закриття місяця (Інструкція № 291, рахунок 23).",
             handed: vec![person_sign(ctx, "", "", h.handed_by, doc.date)?],
             accepted,
             checked: vec![Signature::new(
                 "",
                 "Бухгалтер",
-                &engine::kernel::SignatoryName::BLANK,
+                &module_sdk_ledger::kernel::SignatoryName::BLANK,
             )],
         };
         data::source(TEMPLATE, &data, data::document_file_name(TITLE, doc))

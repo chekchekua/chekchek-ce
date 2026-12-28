@@ -12,10 +12,10 @@
 //! recalculation of п. 199.4 ПКУ takes the volumes of the months before the start of accounting,
 //! and its adjustments are registered.
 
-use engine::demo::{Demo, DemoPart, TaxDue, amount_of, id_in, id_of};
-use engine::kinds::Tax;
-use engine::prelude::*;
-use engine::typed::{Body, Kind};
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue, amount_of, id_in, id_of};
+use module_sdk_ledger::kinds::Tax;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind};
 
 use super::{header_of, kved, uktzed};
 use crate::invoices::documents::tax_invoice::{TaxInvoice, TaxInvoiceHeader};
@@ -239,7 +239,7 @@ fn rent_invoice(demo: &mut Demo<'_, '_>) -> Result<()> {
 /// company charges the VAT itself by a tax invoice of type 14 registered the same day (ПКУ
 /// п. 208.2, 198.1 «в»).
 fn reverse_charge(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let Some(engine::demo::ReverseChargeReceipt(receipt)) = demo.take_handover()? else {
+    let Some(module_sdk_ledger::demo::ReverseChargeReceipt(receipt)) = demo.take_handover()? else {
         return Ok(()); // no subscription this month
     };
     let d3 = demo.day(3)?;
@@ -269,7 +269,7 @@ fn due(demo: &mut Demo<'_, '_>) -> Result<()> {
 
 /// 25th: the tax invoice for the act to the Ukrainian customer (registered on the 28th).
 fn domestic_invoice(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let Some(engine::demo::InvoiceOfAct(act)) = demo.take_handover()? else {
+    let Some(module_sdk_ledger::demo::InvoiceOfAct(act)) = demo.take_handover()? else {
         return Ok(()); // no act to the Ukrainian customer this month
     };
     let ti = demo.based_on(TaxInvoice::CODE, act)?;

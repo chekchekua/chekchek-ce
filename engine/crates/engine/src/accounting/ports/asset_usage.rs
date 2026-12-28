@@ -47,7 +47,19 @@ pub struct EntrepreneurAsset {
     pub cost: Amount,
     /// The useful life the entrepreneur set in the card.
     pub life: Months,
+    /// The useful life of the tax accounting in the card (the one of the books when not set apart).
+    pub tax_life: Months,
     pub group: EntrepreneurGroup,
+}
+
+/// What the purchase of an asset is in the expenses of an entrepreneur on the general system
+/// (пп. 177.4.5, пп. 14.1.138 ПКУ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurchaseCost {
+    /// A fixed asset or an intangible one: the payment for it is never an expense.
+    FixedAsset,
+    /// A low-value object: an expense in full.
+    LowValue,
 }
 
 /// The usage of an organization's fixed assets.
@@ -63,8 +75,8 @@ pub trait AssetUsage: Send + Sync {
     ) -> Result<AssetState>;
 
     /// The initial cost and the term of `asset` when it is in use at `at` and an entrepreneur may
-    /// depreciate it; `None` for land, a low-value object (пп. 14.1.138 ПКУ) and an asset that is
-    /// not in use.
+    /// depreciate it; `None` for land, a low-value object (пп. 14.1.138 ПКУ), an asset that is not
+    /// used in the business and an asset that is not in use.
     fn entrepreneur_asset(
         &self,
         ctx: &dyn PostingReads,
@@ -72,4 +84,44 @@ pub trait AssetUsage: Send + Sync {
         asset: crate::typed::Ref<crate::accounting::assets::FixedAsset>,
         at: MomentBound,
     ) -> Result<Option<EntrepreneurAsset>>;
+
+    /// What the purchase of `asset` is by its state at `at` (just after the document of the
+    /// purchase).
+    fn purchase_cost(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        asset: crate::typed::Ref<crate::accounting::assets::FixedAsset>,
+        at: MomentBound,
+    ) -> Result<PurchaseCost>;
+
+    /// The register of the assets in use, its first dimension the asset: a calculator that reads
+    /// [`AssetUsage::first_use`] watches it.
+    fn in_use_register(&self) -> &'static str;
+
+    /// The movement that put `asset` into use for the first time; `None`: it never was.
+    fn first_use(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        asset: crate::typed::Ref<crate::accounting::assets::FixedAsset>,
+    ) -> Result<Option<crate::registers::StoredMovement>>;
+
+    /// The documents that brought `asset` from a supplier (or the works on it), each once.
+    fn purchases(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        asset: crate::typed::Ref<crate::accounting::assets::FixedAsset>,
+    ) -> Result<Vec<Id>>;
+
+    /// The improvements that raised the initial cost of `asset` through `at`: the date the work was
+    /// finished and the cost (пп. 177.4.6 ПКУ), in time order.
+    fn improvements(
+        &self,
+        ctx: &dyn PostingReads,
+        org: &Id,
+        asset: crate::typed::Ref<crate::accounting::assets::FixedAsset>,
+        at: MomentBound,
+    ) -> Result<Vec<(Date, Amount)>>;
 }

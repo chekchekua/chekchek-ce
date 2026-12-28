@@ -5,14 +5,15 @@
 use std::collections::BTreeMap;
 
 use chrono::Datelike;
-use engine::acc;
-use engine::prelude::*;
-use engine::stock::{COVER_COST, COVER_OF, COVER_TO, COVER_UNITS, PROVISIONAL, STORNO};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{COVER_COST, COVER_OF, COVER_TO, COVER_UNITS, PROVISIONAL, STORNO};
 
 use super::marks::{attr, transfer_origin};
 use super::{CostingRun, ReqRows};
 use crate::domain::costing::{
-    Cover, CoverUnits, Event, EventKind, IssueRef, Positions, StockKey, Tag, Target, issue_ref,
+    Cover, CoverUnits, Event, EventKind, IssueRef, Positions, SplitPart, SplitSpec, StockKey, Tag,
+    Target,
 };
 
 impl CostingRun<'_, '_, '_> {
@@ -32,8 +33,14 @@ impl CostingRun<'_, '_, '_> {
                     c.issue.line, c.issue.recorder
                 )));
             };
-            let (movements, entries) =
-                self.cover_rows(key, &r.req, r.target.as_ref(), c, ev.recorder, ev.moment)?;
+            let (movements, entries) = match &r.target {
+                Some(Target::Split(spec)) => {
+                    self.split_cover_rows(key, r, spec, c, ev.recorder, ev.moment)?
+                }
+                target => {
+                    self.cover_rows(key, &r.req, target.as_ref(), c, ev.recorder, ev.moment)?
+                }
+            };
             if movements.is_empty() && entries.is_empty() {
                 continue;
             }
@@ -63,136 +70,124 @@ impl CostingRun<'_, '_, '_> {
         by: Id,
         at: Moment,
     ) -> Result<(Vec<RegMovement>, Vec<GlEntry>)> {
-        let delta = c.delta;
-        if delta.is_zero() {
+        if c.delta.is_zero() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let r = &req.request;
-        let layout = self.layout(key.register)?;
-        let stock_sub = layout.subs(self.chart.get(&r.cr_account), key);
         let content = self.cover_content(c, by)?;
-        // On the key of the issue, this is the amount it loses (an additional charge) or gets back.
-        let own = if delta.is_positive() {
-            RegMovement::expense(key.register)
-        } else {
-            RegMovement::receipt(key.register)
-        };
-        // A reversal is a red storno of the cost (Дт 902 Кт 281 −): the card of the key shows it as
-        // a negative issue, as the turnovers of the account have it.
         let former = c.issue.moment.date.year() < at.date.year()
             && target_is_expense(target)
             && self.former_cover_rule(at.date)?;
-        let storno = delta.is_negative() && !former;
-        let mut own_attrs = attr(COVER_OF, json!(by));
-        if storno {
-            own_attrs[STORNO] = json!(true);
+        let correction = Correction {
+            run: self,
+            key,
+            req,
+            cover: c,
+            by,
+            at,
+            former,
+        };
+
+        let mut movements = vec![correction.on_issue()?];
+        movements.extend(correction.on_receiver(target)?);
+        let entry = correction
+            .entry(target)?
+            .content(content)
+            .line(req.request.line_no)
+            .at(at);
+        Ok((movements, vec![entry]))
+    }
+
+    /// The rows of the correction of the cost of an issue received as several items (`spec`): every
+    /// part comes to its amount in the corrected cost ([`CostingRun::split_amounts`], by what is
+    /// booked up to and including the receipt, but for the receipt of its own parts), and the rest is the expense of the request. The
+    /// changes add up to the correction exactly.
+    fn split_cover_rows(
+        &self,
+        key: &StockKey,
+        rows: &ReqRows,
+        spec: &SplitSpec,
+        c: &Cover,
+        by: Id,
+        at: Moment,
+    ) -> Result<(Vec<RegMovement>, Vec<GlEntry>)> {
+        if c.delta.is_zero() {
+            return Ok((Vec::new(), Vec::new()));
         }
-        // Records the units and their provisional cost (its own shortage, or provisional units
-        // another key passed on), because the liabilities of п. 198.5 ПКУ on them follow the tax
-        // credit the receipt brings (`engine::vat::conditional`).
-        if let Some(provisional) = c.provisional {
-            own_attrs[COVER_COST] = serde_json::to_value(engine::stock::CoverCost {
-                qty: c.qty,
-                provisional,
-            })
-            .map_err(|e| Error::internal(format!("«{COVER_COST}»: {e}")))?;
-        }
-        let mut movements = vec![
-            self.cover_movement(own, key, delta.abs(), req, at)?
-                .attrs(own_attrs),
-        ];
-        let received = |to: &StockKey| -> Result<RegMovement> {
-            let m = if delta.is_positive() {
-                RegMovement::receipt(to.register)
-            } else {
-                RegMovement::expense(to.register)
-            };
-            self.cover_movement(m, to, delta.abs(), req, at)
+        let content = self.cover_content(c, by)?;
+        let correction = Correction {
+            run: self,
+            key,
+            req: &rows.req,
+            cover: c,
+            by,
+            at,
+            former: false,
         };
-        let debit_subs = |to: &StockKey| -> Result<[Option<String>; 3]> {
-            Ok(if r.dr_sub.iter().all(Option::is_none) {
-                self.layout(to.register)?
-                    .subs(self.chart.get(&r.dr_account), to)
-            } else {
-                r.dr_sub.clone()
-            })
-        };
-        let units = |u: CoverUnits| -> Result<Value> {
-            serde_json::to_value(u)
-                .map_err(|e| Error::internal(format!("«{COVER_UNITS}» коригування: {e}")))
-        };
-        let (dr, dr_sub) = match target {
-            Some(Target::Transfer(to)) => {
-                // The provisional units the correction concerns move on with the transfer: the
-                // receiving key passes the correction to whoever holds them
-                // (`domain::costing::chain`).
-                let mut attrs = transfer_origin(key, to);
-                attrs[COVER_TO] = json!(by);
-                attrs[COVER_UNITS] = units(CoverUnits {
-                    source: c.of,
-                    positions: c.positions.clone(),
-                    keep: c.keep.clone(),
-                    provisional: c.provisional,
-                    path: c.path.clone(),
-                    whole: c.whole,
-                    depth: c.depth,
-                })?;
-                if storno {
-                    // The receiving key: a red storno of the receipt.
-                    attrs[STORNO] = json!(true);
-                }
-                movements.push(received(to)?.attrs(attrs));
-                (r.dr_account.clone(), debit_subs(to)?)
-            }
-            Some(Target::Receive(spec)) => match &spec.fixed {
-                Some(fixed) => (fixed.loss_account.clone(), fixed.loss_sub.clone()),
-                None => {
-                    // Corrects the product of the issue: every unit of the lot takes its share.
-                    // The lot keeps the way of the correction: a product that comes back to the
-                    // item it was made of covers the shortage of its own material, and without the
-                    // way the correction would go round the ring forever.
-                    let mut attrs = attr(COVER_TO, json!(by));
-                    attrs[COVER_UNITS] = units(CoverUnits {
-                        source: issue_ref(req),
-                        positions: Positions::span(spec.qty),
-                        keep: Positions::default(),
-                        provisional: None,
-                        path: c.path.clone(),
-                        whole: true,
-                        depth: c.depth,
-                    })?;
-                    if storno {
-                        attrs[STORNO] = json!(true);
-                    }
-                    movements.push(received(&spec.key)?.attrs(attrs));
-                    (r.dr_account.clone(), debit_subs(&spec.key)?)
-                }
-            },
-            None => (r.dr_account.clone(), r.dr_sub.clone()),
-        };
-        let e = if !former {
-            let mut e = self.entry(&dr, &r.cr_account, delta)?;
-            e.dr_sub = dr_sub;
-            e.cr_sub = stock_sub;
-            e
-        } else if delta.is_positive() {
-            let mut e = GlEntry::between(
-                acc::OTHER_OPERATING_EXPENSE_ITEMS.account(),
-                self.account(&r.cr_account)?,
-                delta,
-            );
-            e.cr_sub = stock_sub;
-            e
+        let total = c.delta - self.booked(rows, key)?;
+        // Parts that came back and covered the shortage of the assembly they left correct its cost
+        // at the moment of the issue itself: the issue does not depend on what it brought.
+        let through = if at == rows.req.moment {
+            at
         } else {
-            let mut e = GlEntry::between(
-                self.account(&r.cr_account)?,
-                acc::OTHER_OPERATING_INCOME_ITEMS.account(),
-                delta.abs(),
-            );
-            e.dr_sub = stock_sub;
-            e
+            Moment::new(at.date, at.seq + 1)
         };
-        Ok((movements, vec![e.content(content).line(r.line_no).at(at)]))
+        let (amounts, _) = self.split_amounts(spec, &rows.req, total, through)?;
+
+        let mut movements = vec![correction.on_issue()?];
+        let mut entries = Vec::with_capacity(spec.parts.len() + 1);
+        let mut rest = c.delta;
+        for (part, amount) in spec.parts.iter().zip(amounts) {
+            let change = amount - self.booked(rows, &part.key)?;
+            if change.is_zero() {
+                continue;
+            }
+            rest -= change;
+            movements.push(correction.on_part(part, change)?);
+            entries.push(self.part_entry(part, &rows.req.request.cr_account, change)?);
+        }
+        if !rest.is_zero() {
+            let r = &rows.req.request;
+            entries.push(
+                self.entry(&r.dr_account, &r.cr_account, rest)?
+                    .dr_resolved_of(r),
+            );
+        }
+        let stock_sub = correction.stock_sub()?;
+        let entries = entries
+            .into_iter()
+            .map(|mut e| {
+                e.cr_sub = stock_sub.clone();
+                e.content(content.clone())
+                    .line(rows.req.request.line_no)
+                    .at(at)
+            })
+            .collect();
+        Ok((movements, entries))
+    }
+
+    /// What the rows of an issue have put on `key` so far (negative on the key of the issue).
+    fn booked(&self, rows: &ReqRows, key: &StockKey) -> Result<Amount> {
+        let mut out = Amount::ZERO;
+        for m in self.canonical(&rows.movements, rows.req.moment)? {
+            if self.layouts.key_of(&m)?.as_ref() == Some(key) {
+                out += if m.sign > 0 { m.amount } else { -m.amount };
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entry Дт the account of a part of a split issue Кт `credit`, without quantities.
+    pub(super) fn part_entry(
+        &self,
+        part: &SplitPart,
+        credit: &str,
+        amount: Amount,
+    ) -> Result<GlEntry> {
+        let mut entry = self.entry(&part.account, credit, amount)?;
+        entry.dr_sub = self
+            .layout(part.key.register)?
+            .subs(self.chart.get(&part.account), &part.key);
+        Ok(entry)
     }
 
     /// The content of a correction ([`CostingRun::cover_rows`]): what was covered, by what, and
@@ -204,23 +199,23 @@ impl CostingRun<'_, '_, '_> {
             // (`CostState::last_out`).
             return Ok(format!(
                 "Коригування собівартості: документ «{title}» змінив вартість товару, який уже вибув за цим рядком, — {}",
-                engine::format::amount(c.delta),
+                module_sdk_ledger::format::amount(c.delta),
             ));
         }
         Ok(match c.prices {
             Some((provisional, actual)) => format!(
                 "Коригування собівартості списаного понад залишок {}: {} покрито документом «{title}» — {} замість тимчасових {}",
-                engine::format::date(c.issue.moment.date),
-                engine::format::qty(c.qty),
-                engine::format::amount(actual),
-                engine::format::amount(provisional),
+                module_sdk_ledger::format::date(c.issue.moment.date),
+                module_sdk_ledger::format::qty(c.qty),
+                module_sdk_ledger::format::amount(actual),
+                module_sdk_ledger::format::amount(provisional),
             ),
             // Situation 3 of a cover: the units went further.
             None => format!(
                 "Коригування собівартості: {} з тимчасовою вартістю за документом «{}» (там списано понад залишок) покрито документом «{title}» — {}",
-                engine::format::qty(c.qty),
+                module_sdk_ledger::format::qty(c.qty),
                 self.title(c.source.recorder)?,
-                engine::format::amount(c.delta),
+                module_sdk_ledger::format::amount(c.delta),
             ),
         })
     }
@@ -247,29 +242,211 @@ impl CostingRun<'_, '_, '_> {
         Ok(Error::business(format!(
             "Документ «{}» списує {} «{}» сумою, заданою в самому документі, понад залишок або з товару, собівартість якого ще тимчасова (його списано понад залишок і надходження його ще не покрило): таку суму програма не може довести до ціни надходження. Оформіть списання документом, що списує за собівартістю",
             self.title(ev.recorder)?,
-            engine::format::qty(-*qty),
+            module_sdk_ledger::format::qty(-*qty),
             item,
         )))
     }
+}
 
-    /// A movement of a correction: zero quantity, the amount, at the moment of the receipt.
-    fn cover_movement(
+/// The correction of the cost of the issue `req` on `key` ([`CostingRun::cover_rows`]).
+struct Correction<'r, 'c, 't, 'a> {
+    run: &'r CostingRun<'c, 't, 'a>,
+    key: &'r StockKey,
+    req: &'r StoredCostingRequest,
+    cover: &'r Cover,
+    /// The document that covered the shortage, and when.
+    by: Id,
+    at: Moment,
+    /// The former rule for an issue of an earlier year ([`super::super::EARLIER_YEAR_COVER`]).
+    former: bool,
+}
+
+impl Correction<'_, '_, '_, '_> {
+    /// A reversal is a red storno of the cost (Дт 902 Кт 281 −): the card of the key shows it as a
+    /// negative issue, as the turnovers of the account have it.
+    fn is_storno(&self) -> bool {
+        self.cover.delta.is_negative() && !self.former
+    }
+
+    /// The movement on the key of the issue: the amount it loses (an additional charge) or gets
+    /// back.
+    fn on_issue(&self) -> Result<RegMovement> {
+        let c = self.cover;
+        let mut attrs = attr(COVER_OF, json!(self.by));
+        if self.is_storno() {
+            attrs[STORNO] = json!(true);
+        }
+        // Records the units and their provisional cost (its own shortage, or provisional units
+        // another key passed on), because the liabilities of п. 198.5 ПКУ on them follow the tax
+        // credit the receipt brings (`module_sdk_ledger::vat::conditional`).
+        if let Some(provisional) = c.provisional {
+            attrs[COVER_COST] = serde_json::to_value(module_sdk_ledger::stock::CoverCost {
+                qty: c.qty,
+                provisional,
+            })
+            .map_err(|e| Error::internal(format!("«{COVER_COST}»: {e}")))?;
+        }
+        let movement = if c.delta.is_positive() {
+            RegMovement::expense(self.key.register)
+        } else {
+            RegMovement::receipt(self.key.register)
+        };
+        Ok(self.movement(movement, self.key, c.delta)?.attrs(attrs))
+    }
+
+    /// The movement on the key that received the goods, if the issue moved them to another one.
+    fn on_receiver(&self, target: Option<&Target>) -> Result<Option<RegMovement>> {
+        let Some((to, units)) = receiver_units(target, self.cover) else {
+            return Ok(None);
+        };
+        let attrs = match target {
+            Some(Target::Transfer(to)) => transfer_origin(self.key, to),
+            Some(Target::Receive(_) | Target::Split(_)) | None => {
+                Value::Object(serde_json::Map::new())
+            }
+        };
+        self.receiver_movement(to, attrs, units, self.cover.delta)
+            .map(Some)
+    }
+
+    /// The movement on the key of a part of a split issue: its share of the correction.
+    fn on_part(&self, part: &SplitPart, change: Amount) -> Result<RegMovement> {
+        let attrs = Value::Object(serde_json::Map::new());
+        self.receiver_movement(&part.key, attrs, lot_units(self.cover, part.qty), change)
+    }
+
+    /// The correction by `change` on the key `to` that received the goods.
+    fn receiver_movement(
         &self,
-        m: RegMovement,
-        key: &StockKey,
-        amount: Amount,
-        req: &StoredCostingRequest,
-        at: Moment,
+        to: &StockKey,
+        mut attrs: Value,
+        units: CoverUnits,
+        change: Amount,
     ) -> Result<RegMovement> {
-        let layout = self.layout(key.register)?;
-        let mut m = m;
+        attrs[COVER_TO] = json!(self.by);
+        attrs[COVER_UNITS] = serde_json::to_value(units)
+            .map_err(|e| Error::internal(format!("«{COVER_UNITS}» коригування: {e}")))?;
+        if change.is_negative() && !self.former {
+            attrs[STORNO] = json!(true);
+        }
+        let movement = if change.is_positive() {
+            RegMovement::receipt(to.register)
+        } else {
+            RegMovement::expense(to.register)
+        };
+        Ok(self.movement(movement, to, change)?.attrs(attrs))
+    }
+
+    /// The subcontos of the stock account of the issue.
+    fn stock_sub(&self) -> Result<[Option<String>; 3]> {
+        let account = self.run.chart.get(&self.req.request.cr_account);
+        Ok(self.run.layout(self.key.register)?.subs(account, self.key))
+    }
+
+    /// The entry of the difference against the stock account of the issue.
+    fn entry(&self, target: Option<&Target>) -> Result<GlEntry> {
+        let r = &self.req.request;
+        let delta = self.cover.delta;
+        let stock = self.run.account(&r.cr_account)?;
+        let stock_sub = self.stock_sub()?;
+        if !self.former {
+            let (debit, debit_sub) = self.debit(target)?;
+            let mut entry = GlEntry::between(self.run.account(&debit)?, stock, delta);
+            entry.dr_sub = debit_sub;
+            entry.cr_sub = stock_sub;
+            return Ok(entry);
+        }
+        if delta.is_positive() {
+            let expense = acc::OTHER_OPERATING_EXPENSE_ITEMS.account();
+            let mut entry = GlEntry::between(expense, stock, delta);
+            entry.cr_sub = stock_sub;
+            Ok(entry)
+        } else {
+            let income = acc::OTHER_OPERATING_INCOME_ITEMS.account();
+            let mut entry = GlEntry::between(stock, income, delta.abs());
+            entry.dr_sub = stock_sub;
+            Ok(entry)
+        }
+    }
+
+    /// The account and the subcontos where the cost of the issue went.
+    fn debit(&self, target: Option<&Target>) -> Result<(String, [Option<String>; 3])> {
+        let r = &self.req.request;
+        let to = match target {
+            Some(Target::Transfer(to)) => to,
+            Some(Target::Receive(spec)) => match &spec.fixed {
+                Some(fixed) => return Ok((fixed.loss_account.clone(), fixed.loss_sub.clone())),
+                None => &spec.key,
+            },
+            Some(Target::Split(_)) | None => {
+                return Ok((r.dr_account.clone(), r.dr_sub.clone()));
+            }
+        };
+        let subs = if r.dr_sub.iter().all(Option::is_none) {
+            let account = self.run.chart.get(&r.dr_account);
+            self.run.layout(to.register)?.subs(account, to)
+        } else {
+            r.dr_sub.clone()
+        };
+        Ok((r.dr_account.clone(), subs))
+    }
+
+    /// The movement `m` of the correction on `key`: zero quantity, the amount `change`, at the
+    /// moment of the receipt.
+    fn movement(&self, mut m: RegMovement, key: &StockKey, change: Amount) -> Result<RegMovement> {
+        let layout = self.run.layout(key.register)?;
         for (name, value) in layout.dims(key, None) {
             m = m.dim(name, value);
         }
         Ok(m.qty(layout.qty_name, Qty::ZERO)
-            .amount(layout.amount_name, amount)
-            .line(req.request.line_no)
-            .at(at))
+            .amount(layout.amount_name, change.abs())
+            .line(self.req.request.line_no)
+            .at(self.at))
+    }
+}
+
+/// The key that received the goods of the issue that `c` corrects, and the units the correction
+/// concerns there. `None` if the goods left the stock, and for a split issue, whose parts have
+/// their own rows (`split_cover_rows`).
+pub(super) fn receiver_units<'t>(
+    target: Option<&'t Target>,
+    c: &Cover,
+) -> Option<(&'t StockKey, CoverUnits)> {
+    match target {
+        // The provisional units the correction concerns move on with the transfer: the
+        // receiving key passes the correction to whoever holds them (`domain::costing::chain`).
+        Some(Target::Transfer(to)) => Some((
+            to,
+            CoverUnits {
+                source: c.of,
+                positions: c.positions.clone(),
+                keep: c.keep.clone(),
+                provisional: c.provisional,
+                path: c.path.clone(),
+                whole: c.whole,
+                depth: c.depth,
+            },
+        )),
+        // Corrects the product of the issue: every unit of the lot takes its share.
+        Some(Target::Receive(spec)) if spec.fixed.is_none() => {
+            Some((&spec.key, lot_units(c, spec.qty)))
+        }
+        Some(Target::Receive(_) | Target::Split(_)) | None => None,
+    }
+}
+
+/// The units of a lot of `qty` received from the issue: every unit takes its share. The lot keeps
+/// the way of the correction: a kit taken apart where its parts were short returns them to cover
+/// that very shortage, and without the way the correction would go round the ring forever.
+fn lot_units(c: &Cover, qty: Qty) -> CoverUnits {
+    CoverUnits {
+        source: c.issue,
+        positions: Positions::span(qty),
+        keep: Positions::default(),
+        provisional: None,
+        path: c.path.clone(),
+        whole: true,
+        depth: c.depth,
     }
 }
 
@@ -279,7 +456,7 @@ fn target_is_expense(target: Option<&Target>) -> bool {
     match target {
         None => true,
         Some(Target::Receive(spec)) => spec.fixed.is_some(),
-        Some(Target::Transfer(_)) => false,
+        Some(Target::Transfer(_) | Target::Split(_)) => false,
     }
 }
 

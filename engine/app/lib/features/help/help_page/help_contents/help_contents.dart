@@ -5,7 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../sections/sections_provider.dart';
+import '../../../../core/menu.dart';
+import '../../../../core/models/org_profile.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../help_book.dart';
 import '../../help_markdown.dart';
@@ -199,11 +200,9 @@ class _HelpContentsState extends ConsumerState<HelpContents> {
 
   @override
   Widget build(BuildContext context) {
-    final features = widget.features;
     final current = widget.current;
     final headings = widget.headings;
     final onOpen = widget.onOpen;
-    final search = widget.search;
     final entryFocus = widget.entryFocus;
     final section = widget.section?.value;
     final featureNodes = <FocusNode>[];
@@ -217,12 +216,9 @@ class _HelpContentsState extends ConsumerState<HelpContents> {
       return n;
     }
 
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     final kind = ref.watch(orgProfileProvider).kind;
     final folded = ref.watch(helpFoldedPartsProvider);
     final bookAsync = ref.watch(bookIndexProvider);
-    final pages = features;
     var focusGiven = false;
     var selectedShown = false;
     FocusNode focusFor(String key, bool selected) {
@@ -249,79 +245,11 @@ class _HelpContentsState extends ConsumerState<HelpContents> {
             ),
     ];
 
-    final featureEntries = <Widget>[
-      if (pages != null)
-        for (final p in pages) ...[
-          HelpTocEntry(
-            key: Key('help-page-${p.id}'),
-            page: p.id,
-            focusNode: focusFor('page-${p.id}', p.id == current),
-            label: p.title,
-            selected: p.id == current,
-            muted: !(p.orgKinds.isEmpty || p.orgKinds.contains(kind.wire)),
-            trailing: StatusPill(
-              tone: switch (p.status) {
-                PageStatus.ready => StatusTone.success,
-                PageStatus.partial => StatusTone.warning,
-                PageStatus.planned => StatusTone.neutral,
-              },
-              label: p.status.label,
-            ),
-            onTap: () => onOpen(p.id),
-          ),
-          ...headingsOf(p.id),
-        ],
-    ];
+    final featureEntries = _featureEntries(kind, focusFor, headingsOf);
 
     sink = bookNodes;
     final book = bookAsync.value;
-    final currentArea = book is BookReady && current != null
-        ? book.areaOf(current)
-        : null;
-    final bookEntries = <Widget>[
-      if (book case final BookReady b) ...[
-        if (b.root case final root?) ...[
-          HelpTocEntry(
-            key: const Key('help-page-book'),
-            page: root.id,
-            focusNode: focusFor('page-${root.id}', root.id == current),
-            label: root.title,
-            selected: root.id == current,
-            onTap: () => onOpen(root.id),
-          ),
-          ...headingsOf(root.id),
-        ],
-        for (final area in b.areas) ...[
-          HelpTocEntry(
-            key: Key('help-page-${area.id}'),
-            page: area.id,
-            focusNode: focusFor('page-${area.id}', area.id == current),
-            label: area.title,
-            selected: area.id == current,
-            onTap: () => onOpen(area.id),
-          ),
-          ...headingsOf(area.id),
-          if (area.id == currentArea?.id)
-            for (final part in b.childrenOf(area.id)) ...[
-              HelpTocEntry(
-                key: Key('help-page-${part.id}'),
-                page: part.id,
-                focusNode: focusFor('page-${part.id}', part.id == current),
-                indent: 2,
-                label: b.shortTitle(part),
-                selected: part.id == current,
-                onTap: () => onOpen(part.id),
-              ),
-              ...headingsOf(part.id),
-            ],
-        ],
-      ] else if (bookAsync.hasError)
-        _Note(
-          key: const Key('help-book-note'),
-          text: 'Облікові правила не завантажено.',
-          onRetry: () => ref.invalidate(bookIndexProvider),
-        ),
-    ];
+    final bookEntries = _bookEntries(bookAsync, focusFor, headingsOf);
     // The book part appears only when the server provides it (a module of
     // another edition brings it): the open build, a server before login and an
     // older server show only «Можливості програми», with no title and no line
@@ -382,12 +310,109 @@ class _HelpContentsState extends ConsumerState<HelpContents> {
         unawaited(Scrollable.ensureVisible(ctx, alignment: 0.3));
       }
     });
+    return _frame(context, partsColumn);
+  }
+
+  /// «Можливості програми»: a page, and under the open one its headings.
+  List<Widget> _featureEntries(
+    OrgKind kind,
+    FocusNode Function(String key, bool selected) focusFor,
+    List<Widget> Function(String id) headingsOf,
+  ) {
+    final current = widget.current;
+    final onOpen = widget.onOpen;
+    final pages = widget.features;
+    return <Widget>[
+      if (pages != null)
+        for (final p in pages) ...[
+          HelpTocEntry(
+            key: Key('help-page-${p.id}'),
+            page: p.id,
+            focusNode: focusFor('page-${p.id}', p.id == current),
+            label: p.title,
+            selected: p.id == current,
+            muted: !(p.orgKinds.isEmpty || p.orgKinds.contains(kind.wire)),
+            trailing: StatusPill(
+              tone: switch (p.status) {
+                PageStatus.ready => StatusTone.success,
+                PageStatus.partial => StatusTone.warning,
+                PageStatus.planned => StatusTone.neutral,
+              },
+              label: p.status.label,
+            ),
+            onTap: () => onOpen(p.id),
+          ),
+          ...headingsOf(p.id),
+        ],
+    ];
+  }
+
+  /// «Книга правил»: its areas, and the parts of the open one.
+  List<Widget> _bookEntries(
+    AsyncValue<BookIndex> bookAsync,
+    FocusNode Function(String key, bool selected) focusFor,
+    List<Widget> Function(String id) headingsOf,
+  ) {
+    final current = widget.current;
+    final onOpen = widget.onOpen;
+    final book = bookAsync.value;
+    final currentArea = book is BookReady && current != null
+        ? book.areaOf(current)
+        : null;
+    return <Widget>[
+      if (book case final BookReady b) ...[
+        if (b.root case final root?) ...[
+          HelpTocEntry(
+            key: const Key('help-page-book'),
+            page: root.id,
+            focusNode: focusFor('page-${root.id}', root.id == current),
+            label: root.title,
+            selected: root.id == current,
+            onTap: () => onOpen(root.id),
+          ),
+          ...headingsOf(root.id),
+        ],
+        for (final area in b.areas) ...[
+          HelpTocEntry(
+            key: Key('help-page-${area.id}'),
+            page: area.id,
+            focusNode: focusFor('page-${area.id}', area.id == current),
+            label: area.title,
+            selected: area.id == current,
+            onTap: () => onOpen(area.id),
+          ),
+          ...headingsOf(area.id),
+          if (area.id == currentArea?.id)
+            for (final part in b.childrenOf(area.id)) ...[
+              HelpTocEntry(
+                key: Key('help-page-${part.id}'),
+                page: part.id,
+                focusNode: focusFor('page-${part.id}', part.id == current),
+                indent: 2,
+                label: b.shortTitle(part),
+                selected: part.id == current,
+                onTap: () => onOpen(part.id),
+              ),
+              ...headingsOf(part.id),
+            ],
+        ],
+      ] else if (bookAsync.hasError)
+        _Note(
+          key: const Key('help-book-note'),
+          text: 'Облікові правила не завантажено.',
+          onRetry: () => ref.invalidate(bookIndexProvider),
+        ),
+    ];
+  }
+
+  /// The search over the contents, and the parts that scroll under it.
+  Widget _frame(BuildContext context, Widget partsColumn) {
     return Container(
-      color: scheme.surfaceContainerLow,
+      color: Theme.of(context).colorScheme.surfaceContainerLow,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (search case final field?) ...[
+          if (widget.search case final field?) ...[
             Padding(padding: const EdgeInsets.all(DsSpace.lg), child: field),
             const Divider(),
           ],

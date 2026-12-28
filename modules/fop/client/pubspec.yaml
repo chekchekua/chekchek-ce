@@ -1,0 +1,27 @@
+# The client part of the module `fop`: its folders of the one client (lib/features/<x>/, test/features/<x>/) over the shell `oblik`.
+name: oblik_fop
+description: "chekchek: клієнт модуля «ФОП і єдиний податок»."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.5
+  flutter: ">=3.47.0"
+resolution: workspace
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^3.5.0
+  go_router: ^18.2.1
+  material_ui: ^1.14.0
+  oblik:
+    path: ../../../engine/app
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

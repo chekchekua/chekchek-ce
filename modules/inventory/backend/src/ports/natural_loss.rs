@@ -1,9 +1,9 @@
-//! `engine::ports::NaturalLossNorms` by the catalog «Норма природного убутку» of the module
-//! ([`crate::model::catalogs::natural_loss_norm`]): the write-off of a shop (`mod-retail`) reads
-//! the norms of its count through the port without depending on this crate.
+//! `module_sdk_ledger::ports::NaturalLossNorms` by the catalog «Норма природного убутку» of the
+//! module ([`crate::model::catalogs::natural_loss_norm`]): the write-off of a shop (`mod-retail`)
+//! reads the norms of its count through the port without depending on this crate.
 
-use engine::ports::{LossBase, LossNorm, NaturalLossNorms};
-use engine::prelude::*;
+use module_sdk_ledger::ports::{LossBase, LossNorm, NaturalLossNorms};
+use module_sdk_ledger::prelude::*;
 
 use crate::model::catalogs::natural_loss_norm;
 
@@ -17,7 +17,7 @@ impl NaturalLossNorms for InventoryLossNorms {
 
     fn in_effect(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         date: Date,
         base: LossBase,
         warehouse: Option<Id>,
@@ -27,7 +27,11 @@ impl NaturalLossNorms for InventoryLossNorms {
 
     /// Reads the field of the item card (`crate::extensions::item`), the same one the warehouse
     /// offset reads.
-    fn regrading_group(&self, ctx: &dyn engine::BoundedReads, item: &Id) -> Result<Option<String>> {
+    fn regrading_group(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        item: &Id,
+    ) -> Result<Option<String>> {
         match ctx.catalog_item_opt(item)? {
             Some(c) => crate::extensions::item::group_of(&c),
             None => Ok(None),

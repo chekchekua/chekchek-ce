@@ -2,7 +2,7 @@
 //! at the end of a day. They give the temporary differences of НП(С)БО 17 п. 3 for the deferred tax
 //! (the closing step `closing.deferred_tax` reads them through the method).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -20,7 +20,7 @@ pub struct TaxBaseRow {
     /// Carrying amount in accounting: cost − accumulated depreciation (+ held for sale, 286).
     pub carrying_amount: Amount,
     /// Tax base: tax cost − accumulated tax depreciation. For groups 10 and 11 (not fixed assets of
-    /// ПКУ пп. 14.1.138) it is the carrying amount. For an asset held for sale it is the carrying
+    /// ПКУ пп. 14.1.138) and for a non-production asset it is the carrying amount. For an asset held for sale it is the carrying
     /// amount − the book residual value on the day of the reclassification + the tax residual
     /// value.
     pub tax_base: Amount,
@@ -65,7 +65,9 @@ pub fn tax_bases(ctx: &dyn PostingReads, org: &Id, date: Date) -> Result<TaxBase
         let carrying = b.carrying_amount();
         // Groups 10 and 11 are not fixed assets of ПКУ пп. 14.1.138: their expense is the
         // accounting one, so the tax base is the carrying amount (НП(С)БО 17 п. 3).
-        let tax = if card.tax_group.outside_tax_differences() {
+        // A non-production asset is not depreciated for tax (ПКУ пп. 138.3.2), so its expense never
+        // reverses: a permanent difference, with no deferred tax (НП(С)БО 17 п. 3, unverified).
+        let tax = if card.tax_group.outside_tax_differences() || card.non_production_on(date) {
             carrying
         } else if held.contains(&id) {
             // At the disposal from 286, the carrying amount goes to the result and the two sums
@@ -95,7 +97,7 @@ pub fn tax_bases(ctx: &dyn PostingReads, org: &Id, date: Date) -> Result<TaxBase
     out.rows.sort_by_cached_key(|r| {
         (
             r.account.clone(),
-            engine::catalog::uk_sort_key(&r.name),
+            module_sdk_ledger::catalog::uk_sort_key(&r.name),
             r.asset,
         )
     });

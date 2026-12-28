@@ -199,8 +199,84 @@ pub fn app_plan(
 /// Runs the app mode over the modules of `composition` until it is stopped.
 pub fn run(opts: AppOptions, composition: &Composition) -> Result<Outcome, ServerError> {
     let env = &crate::config::process_env;
+    let (layout, portable) = prepare_data_dir(opts.data_dir.as_deref(), env)?;
+    crate::config::check_process_environment(crate::config::Started::App, &composition.vars())
+        .map_err(ServerError::Incomplete)?;
+    let settings = Settings::load(&layout);
+    let plan = app_plan(&opts, &settings, env)?;
+
+    let mut lock = match instance::acquire(&layout)? {
+        Acquire::Acquired(lock) => lock,
+        Acquire::Busy => return already_running(&layout, plan.open_browser),
+    };
+    let stdin_closed = if opts.exit_with_stdin {
+        Some(watch_stdin()?)
+    } else {
+        None
+    };
+
+    // Created on the first start and unchanged by restarts (`crate::local_token`).
+    let local_token = crate::local_token::for_app(&layout.secrets_file())?;
+    let listener = bind(plan.ip, plan.port)?;
+    let port = listener.local_addr()?.port();
+    remember_port(&layout, &settings, &plan, port);
+    let url = format!("http://127.0.0.1:{port}/");
+
+    let state = app_state(&opts, composition, &layout, &plan, port, &local_token)?;
+    lock.write_info(&InstanceInfo {
+        pid: std::process::id(),
+        port,
+        instance_id: state.instance_id().to_string(),
+    })?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = crate::BUILD,
+        port,
+        pid = std::process::id(),
+        portable = portable.is_some(),
+        "ledgerd app запущено"
+    );
+    let lan_url = (!plan.ip.is_loopback())
+        .then(crate::usecases::server::local_ip)
+        .flatten()
+        .map(|ip| format!("http://{ip}:{port}/"));
+    // Starts the service work as jobs in the single queue of the process: upgrading databases of an
+    // older build (and closing their months again; this is decided before the first request, and
+    // calls to a waiting database wait for it a little), the trial re-closing, the copies, the
+    // checkpoints and the pruning.
+    crate::jobs::start_service_work(&state, plan.reclose_after_update);
+    print_banner(
+        &url,
+        lan_url.as_deref(),
+        &layout,
+        portable.as_deref(),
+        web_source(&opts).is_available(),
+        &local_token,
+    );
+
+    // The address with the token, which the web client picks up (`crate::local_token`).
+    let open = plan
+        .open_browser
+        .then(|| crate::local_token::open_url(&url, &local_token));
+    let trusted = state.services().server().trusted_proxies.clone();
+    serve_until_stopped(listener, &state, plan.limits, trusted, stdin_closed, open)?;
+    // Shut down, not just closed: a request that outlived the runtime must not reopen a database
+    // after this, once the lock of the data directory is gone.
+    state.shutdown_bases();
+    tracing::info!("ledgerd app зупинено");
+    println!("chekchek зупинено. Дані збережено.");
+    drop(lock);
+    Ok(Outcome::Stopped)
+}
+
+/// The data directory of the app (`flag`: `--data-dir`), made and closed to other users, with the log
+/// started in it; and the file that makes the program portable, if one does.
+fn prepare_data_dir(
+    flag: Option<&std::path::Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Layout, Option<PathBuf>), ServerError> {
     let data_dir = paths::resolve_data_dir(
-        opts.data_dir.as_deref(),
+        flag,
         crate::portable::of_current_exe,
         env,
         paths::platform_data_dir,
@@ -242,50 +318,36 @@ pub fn run(opts: AppOptions, composition: &Composition) -> Result<Outcome, Serve
         }
         Some(Ok(false)) | None => {}
     }
-    crate::config::check_process_environment(crate::config::Started::App, &composition.vars())
-        .map_err(ServerError::Incomplete)?;
-    let settings = Settings::load(&layout);
-    let plan = app_plan(&opts, &settings, env)?;
-    let open_browser = plan.open_browser;
+    Ok((layout, portable))
+}
 
-    let mut lock = match instance::acquire(&layout)? {
-        Acquire::Acquired(lock) => lock,
-        Acquire::Busy => return already_running(&layout, open_browser),
-    };
-    let stdin_closed = if opts.exit_with_stdin {
-        Some(watch_stdin()?)
-    } else {
-        None
-    };
-
-    // Created on the first start and unchanged by restarts (`crate::local_token`).
-    let local_token = crate::local_token::for_app(&layout.secrets_file())?;
-    let ip = plan.ip;
-    let lan = !ip.is_loopback();
-    let listener = bind(ip, plan.port)?;
-    let port = listener.local_addr()?.port();
-    // The port of a start without --port / OBLIK_PORT is remembered: it is the origin of the
-    // browser (bookmarks, local storage). The first start also writes the defaults.
+/// Remembers the port of a start without `--port` and `OBLIK_PORT`: it is the origin of the browser
+/// (bookmarks, local storage). The first start also writes the defaults.
+fn remember_port(layout: &Layout, settings: &Settings, plan: &AppPlan, port: u16) {
     let remember = !plan.port_explicit && port != settings.port;
-    if remember || !layout.settings_file().exists() {
-        let mut s = settings.clone();
-        if remember {
-            s.port = port;
-        }
-        if let Err(e) = s.save(&layout) {
-            tracing::warn!("settings.json не записано: {e}");
-        }
+    if !remember && layout.settings_file().exists() {
+        return;
     }
-    let url = format!("http://127.0.0.1:{port}/");
+    let mut s = settings.clone();
+    if remember {
+        s.port = port;
+    }
+    if let Err(e) = s.save(layout) {
+        tracing::warn!("settings.json не записано: {e}");
+    }
+}
 
+/// The state of the app mode over `layout`, listening on `port`, with the settings of `plan`.
+fn app_state(
+    opts: &AppOptions,
+    composition: &Composition,
+    layout: &Layout,
+    plan: &AppPlan,
+    port: u16,
+    local_token: &crate::local_token::LocalToken,
+) -> Result<AppState, ServerError> {
     let mut origins = OriginPolicy::own_origin(port).and_origins(plan.allow_origins.clone());
     origins.any_local |= opts.allow_local_origins;
-    let web = opts
-        .web_dir
-        .clone()
-        // saturate: without a web directory in the options the client embedded in the binary is served
-        .map_or(WebSource::Embedded, WebSource::Dir);
-    let has_web = web.is_available();
     let state = open_state(
         composition.build_app(None)?,
         layout.clone(),
@@ -295,9 +357,9 @@ pub fn run(opts: AppOptions, composition: &Composition) -> Result<Outcome, Serve
     )?
     .with_channels_of(composition)?
     .with_extensions_of(composition)
-    .with_web_source(web)
+    .with_web_source(web_source(opts))
     .with_port(port)
-    .with_bind(ip)
+    .with_bind(plan.ip)
     .with_auth(crate::auth::AuthMode::Required)
     .with_local_token(local_token.clone());
     state
@@ -309,81 +371,72 @@ pub fn run(opts: AppOptions, composition: &Composition) -> Result<Outcome, Serve
         s.admin_password = plan.admin_password.clone();
     });
     let catalog = state.services().bases()?.catalog().clone();
+    let env = &crate::config::process_env;
     let state = state
         .with_bug_reports_of(start_bug_reports(layout.bug_reports_dir(), Some(catalog)))
         // The archives for download: the consent of the first start and the check for new versions,
         // of the build.
         .with_consent_asked(crate::consent::asked(env))
-        .with_updates_of(crate::update_check::configured(&layout, env));
-    let state = if lan {
-        state.with_lan(crate::LanHosts {
-            port,
-            hostnames: plan
-                .network
-                .hostnames
-                .iter()
-                .map(|h| h.to_lowercase())
-                .collect(),
-        })
-    } else {
-        state
-    };
-    lock.write_info(&InstanceInfo {
-        pid: std::process::id(),
+        .with_updates_of(crate::update_check::configured(layout, env));
+    if plan.ip.is_loopback() {
+        return Ok(state);
+    }
+    Ok(state.with_lan(crate::LanHosts {
         port,
-        instance_id: state.instance_id().to_string(),
-    })?;
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        build = crate::BUILD,
-        port,
-        pid = std::process::id(),
-        portable = portable.is_some(),
-        "ledgerd app запущено"
-    );
-    let lan_url = lan
-        .then(crate::usecases::server::local_ip)
-        .flatten()
-        .map(|ip| format!("http://{ip}:{port}/"));
-    // Starts the service work as jobs in the single queue of the process: upgrading databases of an
-    // older build (and closing their months again; this is decided before the first request, and
-    // calls to a waiting database are answered immediately), the trial re-closing, the copies, the
-    // checkpoints and the pruning.
-    crate::jobs::start_service_work(&state, plan.reclose_after_update);
-    print_banner(
-        &url,
-        lan_url.as_deref(),
-        &layout,
-        portable.as_deref(),
-        has_web,
-        &local_token,
-    );
+        hostnames: plan
+            .network
+            .hostnames
+            .iter()
+            .map(|h| h.to_lowercase())
+            .collect(),
+    }))
+}
 
+/// The web client the app serves.
+fn web_source(opts: &AppOptions) -> WebSource {
+    opts.web_dir
+        .clone()
+        // saturate: without a web directory in the options the client embedded in the binary is served
+        .map_or(WebSource::Embedded, WebSource::Dir)
+}
+
+/// Opens the browser at `address` once the server answers.
+async fn open_browser_soon(address: String) {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    if let Err(e) = desktop::open_browser(&address) {
+        tracing::warn!("браузер не відкрито: {e}");
+        println!("Відкрийте в браузері: {address}");
+    }
+}
+
+/// Serves `state` on `listener` until it is stopped (`stop_signal`), then waits for the requests in
+/// progress. With `open`, the browser is opened at that address.
+///
+/// Browser tabs hold no connection open (they poll `changes.since`), so the first SIGTERM / Ctrl+C
+/// stops the process once running requests are answered.
+fn serve_until_stopped(
+    listener: TcpListener,
+    state: &AppState,
+    limits: crate::serve::Limits,
+    trusted: TrustedProxies,
+    stdin_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+    open: Option<String>,
+) -> Result<(), ServerError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
-        if open_browser {
-            // The address with the token, which the web client picks up (`crate::local_token`).
-            let open = crate::local_token::open_url(&url, &local_token);
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Err(e) = desktop::open_browser(&open) {
-                    tracing::warn!("браузер не відкрито: {e}");
-                    println!("Відкрийте в браузері: {open}");
-                }
-            });
+        if let Some(address) = open {
+            tokio::spawn(open_browser_soon(address));
         }
         let stop = state.clone();
-        // Browser tabs hold no connection open (they poll `changes.since`), so the first SIGTERM /
-        // Ctrl+C stops the process once running requests are answered.
         serve(
             listener,
             router(state.clone()),
-            plan.limits,
-            state.services().server().trusted_proxies.clone(),
+            limits,
+            trusted,
             async move { stop_signal(&stop, stdin_closed).await },
         )
         .await?;
@@ -391,13 +444,7 @@ pub fn run(opts: AppOptions, composition: &Composition) -> Result<Outcome, Serve
     })?;
     // A request still running on a blocking thread must not hold the exit for ever.
     runtime.shutdown_timeout(STOP_TIMEOUT);
-    // Shut down, not just closed: a request that outlived the runtime must not reopen a database
-    // after this, once the lock of the data directory is gone.
-    state.shutdown_bases();
-    tracing::info!("ledgerd app зупинено");
-    println!("chekchek зупинено. Дані збережено.");
-    drop(lock);
-    Ok(Outcome::Stopped)
+    Ok(())
 }
 
 /// Opens the bug report outbox in `dir`, delivered as this process is configured
@@ -595,18 +642,7 @@ pub fn run_server(opts: ServerOptions, composition: &Composition) -> Result<(), 
     // Start the extensions of the composition that its variables switch on (`crate::extension`);
     // one may replace the server administrator password with its own.
     let started = start_extensions(composition, &layout)?;
-    let own_password = started.iter().find_map(|e| e.hooks.admin_password());
-    let admin_password = match own_password {
-        Some(own) => {
-            if opts.admin_password.is_some() {
-                tracing::warn!(
-                    "OBLIK_SERVER_ADMIN_PASSWORD не діє: пароль адміністратора програми задає розширення сервера, його знає лише сам процес"
-                );
-            }
-            Some(own)
-        }
-        None => opts.admin_password.clone(),
-    };
+    let admin_password = admin_password(&started, opts.admin_password.as_ref());
     let listener = TcpListener::bind(opts.addr).map_err(|e| {
         ServerError::Incomplete(format!(
             "Адресу {} не вдалося зайняти ({e}). Звільніть порт або вкажіть іншу адресу параметром --addr чи змінною OBLIK_ADDR",
@@ -660,36 +696,41 @@ pub fn run_server(opts: ServerOptions, composition: &Composition) -> Result<(), 
         "ledgerd serve запущено"
     );
     // Databases of an older build are upgraded (and, if requested, their months closed again) in
-    // the background, and calls to a waiting database are answered immediately; this is decided
+    // the background, and calls to a waiting database wait for it a little; this is decided
     // before the first request (`crate::upgrade`).
     if !opts.skip_instance_lock_for_tests {
         crate::jobs::start_service_work(&state, opts.reclose_after_update);
     }
     state.run_extensions();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(listener)?;
-        let stop = state.clone();
-        serve(
-            listener,
-            router(state.clone()),
-            opts.limits,
-            opts.trusted_proxies.clone(),
-            async move { stop_signal(&stop, None).await },
-        )
-        .await?;
-        Ok::<(), ServerError>(())
-    })?;
-    runtime.shutdown_timeout(STOP_TIMEOUT);
+    serve_until_stopped(
+        listener,
+        &state,
+        opts.limits,
+        opts.trusted_proxies.clone(),
+        None,
+        None,
+    )?;
     // Shut down, not just closed: a request that outlived the runtime must not reopen a database
     // after this, once the lock of the data directory is gone.
     state.shutdown_bases();
     tracing::info!("ledgerd serve зупинено");
     drop(lock);
     Ok(())
+}
+
+/// The password of the server administrator: that of an extension, else the one given in the
+/// environment.
+fn admin_password(
+    started: &[crate::extension::Started],
+    given: Option<&crate::config::Secret>,
+) -> Option<crate::config::Secret> {
+    let own = started.iter().find_map(|e| e.hooks.admin_password());
+    if own.is_some() && given.is_some() {
+        tracing::warn!(
+            "OBLIK_SERVER_ADMIN_PASSWORD не діє: пароль адміністратора програми задає розширення сервера, його знає лише сам процес"
+        );
+    }
+    own.or_else(|| given.cloned())
 }
 
 /// The data directory is served by another process: the refusal with what is known of it.

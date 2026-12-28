@@ -1,5 +1,5 @@
 // The fake server of the «Опис API» tests: real `api.*` responses stored in
-// `fixtures/` (written by `integration_api/api_docs_test.dart` with
+// `fixtures/` (written by `edition/client/integration_api/api_docs_test.dart` with
 // `API_DOCS_FIXTURES_UPDATE=1`), served by a `FakeRpc` the way the server does:
 // `ifNoneMatch` is answered by the `etag` (`FakeRpc`), and 1004 is returned for
 // what is not there.
@@ -158,10 +158,11 @@ FakeRpc apiDocsRpc({Map<String, JsonMap> schemas = const {}}) {
 const callerAccessHash = 'acc:0123456789abcdef';
 
 /// Why the user of [callerRpc] may not write VAT data.
-const callerReason =
-    'Немає права «Податкові накладні: Записати». Ваші ролі: Казначей (банк '
-    'і каса). Право дають ролі «Адміністратор». Зверніться до '
-    'адміністратора бази.';
+const callerReason = '$_callerLacks $_callerRoles';
+const _callerLacks = 'Немає права «Податкові накладні: Записати».';
+const _callerRoles =
+    'Ваші ролі: Казначей (банк і каса). Право дає роль «Адміністратор». '
+    'Зверніться до адміністратора бази.';
 
 /// [apiDocsRpc] as a user of the database reads it: the overview says who is
 /// asking and which sections the user does not see; in `vat` two methods are
@@ -224,16 +225,16 @@ FakeRpc callerRpc() {
       },
       'refusals': {
         'document:vat.tax_invoice:WRITE': {
-          'reason': callerReason,
+          'reason': _callerLacks,
           'need': {
             'permission': 'document:vat.tax_invoice:WRITE',
-            'grantedBy': [
-              {'code': 'admin', 'label': 'Адміністратор'},
-            ],
+            'grantedBy': ['admin'],
           },
+          'rolesText': '1',
           'methods': refused.toList(),
         },
       },
+      'rolesTexts': {'1': _callerRoles},
     };
   });
   wrap(

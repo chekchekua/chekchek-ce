@@ -3,7 +3,7 @@
 // `flutter build web -t ../../modules/sample/client/lib/main.dart`.
 import 'package:oblik/bootstrap.dart';
 import 'package:oblik/core/modules/compose.dart';
-import 'package:oblik/modules.dart';
+import 'package:oblik_community/modules.dart';
 
 import 'features/sample/sample_module.dart';
 

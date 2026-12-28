@@ -262,6 +262,22 @@ extension _WizardRows on _SetupWizardPageState {
     }
   }
 
+  /// The width of the first cell of a row, a list of long names: up to
+  /// [widest], but no more than the cells after it ([rest], the button that
+  /// deletes the row being the last) leave of [room], so that the row keeps one
+  /// line beside the menu too; a longer name takes two lines ([_rowChoice]). If
+  /// that is under 300, the last of [rest] go to the next line.
+  double _nameWidth(double room, double widest, List<double> rest) {
+    const narrowest = 300.0;
+    final cells = [...rest, DsSize.button];
+    while (cells.isNotEmpty) {
+      final left = cells.fold(room, (left, w) => left - w - DsSpace.md);
+      if (left >= narrowest) return math.min(left, widest);
+      cells.removeLast();
+    }
+    return widest;
+  }
+
   Widget _rowChoice(
     JsonMap row,
     String field,
@@ -269,6 +285,7 @@ extension _WizardRows on _SetupWizardPageState {
     List<(String, String)> options,
     double width, {
     ValueChanged<String?>? after,
+    int lines = 1,
   }) => _cell(
     field,
     width,
@@ -281,6 +298,7 @@ extension _WizardRows on _SetupWizardPageState {
         final v => options.any((o) => o.$1 == v) ? v : null,
       },
       label: label,
+      valueLines: lines,
       items: [
         for (final (v, l) in options)
           DropdownMenuItem(
@@ -356,7 +374,14 @@ extension _WizardRows on _SetupWizardPageState {
   /// label, kind, checks and hint: `counterparty.ipn`,
   /// `counterparty.vatPayer`), edited with the form editor. The value is the
   /// row's `[meta.name]`; a server error for it is shown under it.
-  Widget _rowField(String path, JsonMap row, FieldMeta meta, double width) {
+  /// [after] does what else the value changes.
+  Widget _rowField(
+    String path,
+    JsonMap row,
+    FieldMeta meta,
+    double width, {
+    ValueChanged<Object?>? after,
+  }) {
     final key = '$path.${row['uid']}.${meta.name}';
     return _cell(
       meta.name,
@@ -370,6 +395,7 @@ extension _WizardRows on _SetupWizardPageState {
         errorText: _fieldErrors[key],
         onChanged: (v, _, {required commit}) {
           row[meta.name] = v;
+          after?.call(v);
           _changed(key);
         },
       ),

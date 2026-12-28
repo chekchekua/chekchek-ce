@@ -20,14 +20,14 @@ pub mod print {
 
 pub(crate) use fill::fill_by_spec;
 
-use engine::analytics::CostAddress;
-use engine::document::Phase;
-use engine::kinds::{Division, Employee, ExpenseItem, Item, Warehouse};
-use engine::links::Executes;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::stock::MovesStock;
-use engine::typed::{
+use module_sdk_ledger::analytics::CostAddress;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kinds::{Division, Employee, ExpenseItem, Item, Warehouse};
+use module_sdk_ledger::links::Executes;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocInvariants, DocTables, DocTotals, FieldEnum, FieldSet, FromBasis, Kind,
     Link, Ref, Remainder, Taken, TypedRow,
 };
@@ -36,18 +36,19 @@ use super::common::{
     Issue, MaterialKeys, MaterialLine, check_division, check_materials, check_product,
     default_expense_item, estimate_issues, issue_requests, item, order_choices, path, row_msg,
 };
+use super::defect_act::{DefectAct, DefectActHeader, fixable_acts, read_act};
 use super::production_order::{ProductionOrder, ProductionOrderHeader};
 use crate::model::SECTION;
 use crate::model::fields;
 use crate::registers::IssueRecord;
 use crate::rules::notices::ProductionNotice;
-use engine::acc;
+use module_sdk_ledger::acc;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Накладна-вимога на відпуск матеріалів».
     pub MaterialIssue = "production.material_issue"
 );
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     MaterialIssue => header = MaterialIssueHeader, tables = MaterialIssueTables,
     totals = MaterialIssueTotals
 );
@@ -70,7 +71,7 @@ pub enum IssueAccount {
 }
 
 impl IssueAccount {
-    pub fn account(self) -> engine::typed::Account {
+    pub fn account(self) -> module_sdk_ledger::typed::Account {
         match self {
             IssueAccount::Production => acc::PRODUCTION.account(),
             IssueAccount::Overhead => acc::OVERHEADS.account(),
@@ -82,8 +83,8 @@ impl IssueAccount {
 /// Accounts a requisition may debit.
 pub const ISSUE_ACCOUNTS: &[(&str, &str)] = IssueAccount::OPTIONS;
 
-/// Why the material of a row was used above the norms (the reasons an accounting expert names,
-/// and one of the enterprise's own).
+/// Why the material of a row was used above the norms (the usual reasons, and one of
+/// the enterprise's own).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AboveNormReason {
     #[value(code = "DEFECT", label = "Брак")]
@@ -98,19 +99,6 @@ pub enum AboveNormReason {
     TechnologyBreach,
     #[value(code = "OTHER", label = "Інша причина")]
     Other,
-}
-
-impl AboveNormReason {
-    /// Whether the material itself is lost (spoiled, destroyed), so that its use may fall under
-    /// пп. «г» п. 198.5 ПКУ (unverified: the position of ДПС is about the final defect).
-    fn material_lost(self) -> bool {
-        match self {
-            AboveNormReason::Defect | AboveNormReason::Spoilage | AboveNormReason::Accident => true,
-            AboveNormReason::OperatorError
-            | AboveNormReason::TechnologyBreach
-            | AboveNormReason::Other => false,
-        }
-    }
 }
 
 /// The header of «Накладна-вимога».
@@ -132,7 +120,7 @@ pub struct MaterialIssueHeader {
     /// the order, and the dimensions of the register of issues.
     #[field(
         label = "Рахунок витрат",
-        default_value(engine::meta::address_default(IssueAccount::Production.code())),
+        default_value(module_sdk_ledger::meta::address_default(IssueAccount::Production.code())),
         hint = "23 — прямі витрати, 91 — загальновиробничі, 24 — виправлення браку",
         facet = "Облік",
         meta = issue_address
@@ -156,19 +144,38 @@ pub struct MaterialIssueHeader {
     /// issued for a semi-finished product of it).
     #[field(label = "Виробниче замовлення", facet = "Підстава", meta = order_of_issue)]
     pub order: Option<Link<Executes, ProductionOrder>>,
+    /// The act on the defect that the materials repair: the loss goes by the kind of this act
+    /// (НП(С)БО 16 п. 14).
+    #[field(
+        label = "Акт про брак",
+        hint = "Для рахунку 24: акт на виправний брак, який виправляють ці матеріали. За ним закриття місяця віднесе витрати до собівартості продукції (у межах норм) або на собівартість реалізації (понад норми)",
+        facet = "Підстава",
+        meta = act_of_issue
+    )]
+    pub defect_act: Option<Link<Executes, DefectAct>>,
+    /// The document the operation is based on, printed in the form. The earlier releases printed the
+    /// comment there.
+    #[field(
+        label = "Підстава",
+        ctor = text,
+        was_comment,
+        hint = "Документ, за яким відпускають матеріали, наприклад: лімітно-забірна картка № 4. Друкується в накладній-вимозі; коментар документа туди не потрапляє",
+        facet = "Підстава"
+    )]
+    pub basis: Option<String>,
     /// The persons of the requisition, as employee records working on the document date: who
     /// requested the materials, who allowed the issue, the storekeeper who issued them and who
     /// received them. Закон № 996-XIV ст. 9 ч. 2 requires the positions and names of the persons
     /// responsible for the operation; the four signatures follow the structure of the former
     /// standard form М-11 (наказ Мінстату № 193 lost force, наказ Держстату від 22.10.2021 № 266,
     /// п. 2; the form is free, unverified).
-    #[field(label = "Затребував", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Затребував", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub requested_by: Option<Ref<Employee>>,
-    #[field(label = "Дозволив", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Дозволив", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub approved_by: Option<Ref<Employee>>,
-    #[field(label = "Відпустив", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Відпустив", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub issued_by: Option<Ref<Employee>>,
-    #[field(label = "Одержав", facet = "Керівництво", meta = engine::people::signer)]
+    #[field(label = "Одержав", facet = "Керівництво", meta = module_sdk_ledger::people::signer)]
     pub received_by: Option<Ref<Employee>>,
 }
 
@@ -183,11 +190,20 @@ impl MaterialIssueHeader {
 /// The cost address of a requisition: the account out of [`IssueAccount`], a leaf.
 fn issue_address(f: FieldMeta) -> FieldMeta {
     let accounts: Vec<&str> = IssueAccount::ALL.iter().map(|a| a.code()).collect();
+    let account = MaterialIssueHeader::F.expense.name();
+    let order = MaterialIssueHeader::F.order.name();
     f.address_account(|a| {
-        a.choice(ChoiceParam::values(engine::meta::ACCOUNT_PARAM, &accounts).message(
+        a.choice(ChoiceParam::values(module_sdk_ledger::meta::ACCOUNT_PARAM, &accounts).message(
             "Рахунок {value} не підходить для відпуску матеріалів у виробництво: оберіть 23, 91 або 24",
         ))
     })
+    .address_part::<module_sdk_ledger::kinds::ExpenseItem>("Стаття витрат", |p| p)
+    // The materials of an order go to its cost object.
+    .derived_part(
+        super::derived::ORDER_OBJECT,
+        &format!("analytics.{}", crate::model::ORDER_TYPE),
+        &["date", order, account],
+    )
 }
 
 /// The order of a requisition belongs to its division and preferably to its product.
@@ -199,6 +215,17 @@ fn order_of_issue(f: FieldMeta) -> FieldMeta {
         )
         .soft()
         .message("{value} оформлено на інший продукт"),
+    )
+}
+
+/// The act of a requisition is on a defect of its division.
+fn act_of_issue(f: FieldMeta) -> FieldMeta {
+    fixable_acts(f).choice(
+        ChoiceParam::field(
+            DefectActHeader::F.division.name(),
+            MaterialIssueHeader::F.division,
+        )
+        .message("{value} оформлено для іншого підрозділу"),
     )
 }
 
@@ -271,8 +298,7 @@ impl From<&MaterialIssueLineDraft> for MaterialLine {
     fn from(l: &MaterialIssueLineDraft) -> Self {
         MaterialLine {
             item: l.item,
-            // saturate: a blank field of a draft counts as zero, as in the form and in the
-            // recalculation
+            // saturate: the shared checks refuse a material without a quantity, as one with zero
             qty: l.qty.unwrap_or(Qty::ZERO),
             product: l.product,
             expense_item: l.expense_item,
@@ -290,14 +316,14 @@ impl DocumentType for MaterialIssueType {
             "Накладна-вимога на відпуск матеріалів",
             "Накладні-вимоги",
 )
-.total_labels(&[engine::meta::total_labels::TOTAL]).moves(&[engine::stock::STOCK, IssueRecord::CODE, engine::vat::VAT_EVENTS])
+.total_labels(&[module_sdk_ledger::meta::total_labels::TOTAL]).moves(&[module_sdk_ledger::stock::STOCK, IssueRecord::CODE, module_sdk_ledger::vat::VAT_EVENTS])
         .number_prefix("ВН-")
         // The materials of a posted requisition cost what their entries show.
         .cost_column(
             MaterialIssueTables::F.materials.name(),
             MaterialIssueLine::F.amount_estimate.name(),
             MaterialIssueTotals::F.total.name(),
-            engine::stock::COSTING,
+            module_sdk_ledger::stock::COSTING,
         )
         .based_on_type::<ProductionOrder>()
         // A production order is a plan and accrues nothing that the issue would spend; the
@@ -307,7 +333,7 @@ impl DocumentType for MaterialIssueType {
         // product; the posting reads that field.
         .base_side_none("the production order only fills the field «Виробниче замовлення», the division and the product; the posting reads that field")
         // The production order names no deal.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         .command(
             DocumentCommand::new(crate::usecases::FILL_BY_SPEC, "Заповнити за специфікацією")
                 .hint("Рядки продукту шапки = норма специфікації × кількість продукції / кількість, на яку задано норми; рядки інших продуктів лишаються — змініть продукт і кількість і заповніть ще раз, щоб одна вимога була на кілька виробів")
@@ -322,7 +348,11 @@ impl DocumentType for MaterialIssueType {
     // The division is a derived field (`documents::derived::DIVISION`): of the order «на підставі»
     // which (`FromBasis<ProductionOrder>` below) the issue is made, else the default.
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         // The issue account defaults to 23 (`default_value`, a default of the metadata).
         let h = MaterialIssueHeader::read_draft(&doc.header).strict()?;
         let account = h
@@ -362,7 +392,7 @@ impl DocumentType for MaterialIssueType {
     /// does not charge them itself.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -374,10 +404,7 @@ impl DocumentType for MaterialIssueType {
         let table = MaterialIssueTables::F.materials;
         // saturate(input): `check` reads the input of a form or a draft before its save — the generic check of the save names a malformed field
         for (i, row) in doc.table_draft(table).value.iter().enumerate() {
-            if !row
-                .above_norm_reason
-                .is_some_and(AboveNormReason::material_lost)
-            {
+            if row.above_norm_reason.is_none() {
                 continue;
             }
             if !ctx.is_vat_payer(&doc.org, doc.date)? {
@@ -390,7 +417,7 @@ impl DocumentType for MaterialIssueType {
                     row_msg(
                         table.label(),
                         i,
-                        "матеріал втрачено понад норму: якщо його придбано з податковим кредитом, перевірте, чи потрібні ПЗ з ПДВ за пп. «г» п. 198.5 ПКУ від вартості придбання (п. 189.1). Накладна-вимога їх не нараховує",
+                        "матеріал витрачено понад норму: якщо його придбано з податковим кредитом і він зіпсований чи втрачений, перевірте, чи потрібні ПЗ з ПДВ за пп. «г» п. 198.5 ПКУ від вартості придбання (п. 189.1). Накладна-вимога їх не нараховує",
                     ),
                 ),
             ));
@@ -423,7 +450,7 @@ impl DocumentType for MaterialIssueType {
         })?;
         let issue = Issue {
             warehouse: h.warehouse,
-            expense: engine::analytics::CostAddress::new(
+            expense: module_sdk_ledger::analytics::CostAddress::new(
                 account.account(),
                 h.expense.analytics.clone(),
             ),
@@ -437,14 +464,14 @@ impl DocumentType for MaterialIssueType {
     }
 }
 
-/// The invariants of «Накладна-вимога» (`engine::typed::DocInvariants`): the division,
+/// The invariants of «Накладна-вимога» (`module_sdk_ledger::typed::DocInvariants`): the division,
 /// the products of production, the materials, the product the account requires or refuses.
 impl DocInvariants for MaterialIssue {
     type Reading = DocDraft<MaterialIssue>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         doc.strict_problems()?;
@@ -458,6 +485,7 @@ impl DocInvariants for MaterialIssue {
             .as_ref()
             .and_then(|a| IssueAccount::parse(a.account.code()));
         let header_product = h.product;
+        check_repaired_act(ctx, h, rows, account, errors)?;
         check_product(
             ctx,
             F.product.name(),
@@ -520,6 +548,42 @@ impl DocInvariants for MaterialIssue {
     }
 }
 
+/// «Акт про брак» is for the account of the defects, and every row is for the product of the act.
+fn check_repaired_act(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    h: &<MaterialIssueHeader as FieldSet>::Draft,
+    rows: &[MaterialIssueLineDraft],
+    account: Option<IssueAccount>,
+    errors: &mut Vec<FieldError>,
+) -> Result<()> {
+    let Some(link) = h.defect_act else {
+        return Ok(());
+    };
+    if account != Some(IssueAccount::Defects) {
+        errors.push(FieldError::new(
+            F.defect_act.name(),
+            "Акт про брак вказують лише для виправлення браку: оберіть рахунок 24 або приберіть акт",
+        ));
+        return Ok(());
+    }
+    let Some(act) = read_act(ctx, link.r())? else {
+        // The choice of the field names what is wrong with the act.
+        return Ok(());
+    };
+    let other =
+        |product: Option<Ref<Item>>| product.is_some_and(|p| Some(p.to_string()) != act.product);
+    if rows.iter().any(|row| other(row.product.or(h.product))) {
+        errors.push(FieldError::new(
+            F.defect_act.name(),
+            format!(
+                "Акт про брак {} — на інший продукт: оформіть матеріали іншого продукту окремою вимогою",
+                act.number
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The mark «понад норму» of row `i` of the table `(name, label)`: only for the direct costs of a
 /// product (23), «Інша причина» explained, no explanation without a reason.
 fn check_above_norm(
@@ -574,7 +638,7 @@ impl FromBasis<ProductionOrder> for MaterialIssue {
     fn from_basis(
         basis: &DocDraft<ProductionOrder>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let o = &basis.header;
@@ -585,8 +649,7 @@ impl FromBasis<ProductionOrder> for MaterialIssue {
         if let Some(p) = o.product {
             doc.header.write(F.product, p);
         }
-        // saturate: a blank field of a draft counts as zero, as in the form and in the
-        // recalculation
+        // saturate: a draft order without a quantity leaves zero to type over
         doc.header.write(F.output_qty, o.qty.unwrap_or(Qty::ZERO));
         Ok(taken.whole())
     }

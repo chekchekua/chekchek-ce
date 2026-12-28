@@ -1,9 +1,10 @@
-//! The parts of the demo templates that this module writes (`engine::demo`): the purchases and
-//! sales of every template (receipts, invoices, acts, returns, the offset of debts). A document
-//! that the cash module pays later is left as `payable.<role>` (`{doc, amount}`), and a receipt
-//! with a supplier's tax invoice as an `engine::demo::IncomingInvoice` for the VAT part (a typed
-//! hand-over, [`leave_incoming`]). The volume layer of every template is `volume.rs`: the Day parts
-//! of the purchases and sales for the volume master data of `engine::demo::vol`.
+//! The parts of the demo templates that this module writes (`module_sdk_ledger::demo`): the
+//! purchases and sales of every template (receipts, invoices, acts, returns, the offset of debts).
+//! A document that the cash module pays later is left as `payable.<role>` (`{doc, amount}`), and a
+//! receipt with a supplier's tax invoice as an `module_sdk_ledger::demo::IncomingInvoice` for the
+//! VAT part (a typed hand-over, [`leave_incoming`]). The volume layer of every template is
+//! `volume.rs`: the Day parts of the purchases and sales for the volume master data of
+//! `module_sdk_ledger::demo::vol`.
 //!
 //! The document structures write the document bodies ([`Body`]), with keys in a fixed order, so the
 //! demo databases stay byte for byte the same. What one part hands to another (`payable.<role>`,
@@ -17,10 +18,10 @@ mod trade;
 mod volume;
 
 use chrono::NaiveDate;
-use engine::demo::Demo;
-use engine::fields::Row;
-use engine::prelude::*;
-use engine::typed::{Body, Ref, TableId, TypedRow};
+use module_sdk_ledger::demo::Demo;
+use module_sdk_ledger::fields::Row;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Ref, TableId, TypedRow};
 use serde::Serialize;
 
 use crate::documents::model::{GoodsRow, LineFields, ServiceRow};
@@ -138,7 +139,7 @@ fn save_draft(
 }
 
 /// An amount one part of the seeding hands to another (`alfa.due`): missing or empty → zero, as
-/// `engine::demo::amount_of` reads a field of a response.
+/// `module_sdk_ledger::demo::amount_of` reads a field of a response.
 fn amount_in(v: &Value) -> Result<Amount> {
     match v {
         Value::Null => Ok(Amount::ZERO),
@@ -159,7 +160,7 @@ pub(super) fn days_after(date: NaiveDate, days: u32) -> NaiveDate {
 
 /// Picks one of the return reasons from the random stream.
 pub(super) fn pick_reason(
-    rng: &mut engine::demo::DemoRng,
+    rng: &mut module_sdk_ledger::demo::DemoRng,
     reasons: &[&'static str],
 ) -> &'static str {
     reasons[rng.index(reasons.len())]
@@ -167,7 +168,7 @@ pub(super) fn pick_reason(
 
 /// Whether the day is a working day (the volume layer acts on the working days).
 pub(super) fn working(d: NaiveDate) -> bool {
-    kernel::dates::is_weekday(d)
+    module_sdk_ledger::kernel::dates::is_weekday(d)
 }
 
 /// A price literal of a template (`"100000"`).
@@ -177,9 +178,9 @@ fn price_of(text: &str) -> Result<Price> {
 }
 
 /// Leaves the receipt `doc` for the VAT part, which registers its supplier's tax invoice
-/// ([`engine::demo::IncomingInvoice`]; `kind` is the role of the receipt in the story).
+/// ([`module_sdk_ledger::demo::IncomingInvoice`]; `kind` is the role of the receipt in the story).
 pub(crate) fn leave_incoming(demo: &mut Demo<'_, '_>, doc: Id, kind: &str) -> Result<()> {
-    demo.push_handover(&engine::demo::IncomingInvoice {
+    demo.push_handover(&module_sdk_ledger::demo::IncomingInvoice {
         doc,
         kind: kind.to_string(),
         date: None,
@@ -187,14 +188,14 @@ pub(crate) fn leave_incoming(demo: &mut Demo<'_, '_>, doc: Id, kind: &str) -> Re
 }
 
 /// Leaves the receipt `doc` of the volume with the date of its supplier's tax invoice for the VAT
-/// part ([`engine::demo::IncomingInvoice`]). The number of the tax invoice is the supplier's own,
-/// not the one of the consignment note: the VAT part gives it.
+/// part ([`module_sdk_ledger::demo::IncomingInvoice`]). The number of the tax invoice is the
+/// supplier's own, not the one of the consignment note: the VAT part gives it.
 pub(crate) fn leave_dated_incoming(
     demo: &mut Demo<'_, '_>,
     doc: Id,
     date: NaiveDate,
 ) -> Result<()> {
-    demo.push_handover(&engine::demo::IncomingInvoice {
+    demo.push_handover(&module_sdk_ledger::demo::IncomingInvoice {
         doc,
         kind: "vol".to_string(),
         date: Some(date),

@@ -41,13 +41,16 @@ pub(crate) fn remarks_of(
             document_title,
             date,
             sources,
+            source_labels,
+            changes,
+            changes_total,
         } = d;
         let mut r = Remark::of(
             Severity::Error,
             "engine.repost_difference",
             format!(
                 "Перепроведення документа «{document_title}» змінює рухи (джерела: {})",
-                sources.join(", ")
+                source_labels.join(", ")
             ),
         )
         .label_as("Чистота проведення")
@@ -56,10 +59,10 @@ pub(crate) fn remarks_of(
         .link(Link::Document { id: *document })
         .why(format!(
             "Рухи документа відрізняються від його перепроведення за джерелами: {}",
-            sources.join(", ")
+            source_labels.join(", ")
         ))
         .fix("Повідомте про помилку програми (Ctrl+Shift+B)")
-        .details(json!({"document": document, "document$": document_title, "date": date, "sources": sources, "run": run}))
+        .details(json!({"document": document, "document$": document_title, "date": date, "sources": sources, "sourceLabels": source_labels, "changes": changes, "changesTotal": changes_total, "run": run}))
         .defect(true);
         if let Some(date) = date {
             r = r.at(*date);

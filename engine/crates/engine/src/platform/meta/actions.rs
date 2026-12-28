@@ -30,6 +30,8 @@ use crate::fields::Fields;
 use crate::meta::{
     CatalogCommand, CommandMeta, CommandScope, DocumentCommand, DocumentTypeMeta, StandardCommand,
 };
+use crate::platform::api::openrpc::components::document_envelope;
+use crate::platform::api::openrpc::components::document_keys::DocumentKey;
 
 /// Method that creates a document draft (`CREATE`).
 pub const DOC_CREATE: &str = "doc.new";
@@ -1139,7 +1141,7 @@ pub fn decorate_document(ctx: &ReadCtx<'_>, doc: &Document, json: &mut Value) ->
     }
     let actions = document_actions(ctx, doc)?;
     if !actions.is_empty() {
-        json["availableActions"] = serde_json::to_value(actions)?;
+        DocumentKey::AvailableActions.set(json, serde_json::to_value(actions)?);
     }
     if let Some(meta) = ctx.app().document_meta(&doc.doc_type) {
         let fields = meta
@@ -1148,25 +1150,30 @@ pub fn decorate_document(ctx: &ReadCtx<'_>, doc: &Document, json: &mut Value) ->
             .chain(meta.tables.iter().flat_map(|t| t.fields.iter()));
         let refs = ref_access(ctx, fields);
         if !refs.is_empty() {
-            json["refAccess"] = serde_json::to_value(refs)?;
+            DocumentKey::RefAccess.set(json, serde_json::to_value(refs)?);
         }
         // «Розподілити рядок»: the part amounts of each split row, for the «Сума» hint of the
         // dialog; the server splits them the way posting does
         let parts = crate::platform::analytics::split::amounts_of(meta, doc)?;
         if !parts.is_empty() {
-            json["splitAmounts"] = serde_json::to_value(parts)?;
+            DocumentKey::SplitAmounts.set(json, serde_json::to_value(parts)?);
         }
         // The matrix figures that the grid shows around the cells.
         if let Ok(ty) = ctx.app().document_type(&doc.doc_type)
             && let Some(info) = super::matrix::document_info(ctx, meta, ty, doc)?
         {
-            json["matrixInfo"] = info;
+            DocumentKey::MatrixInfo.set(json, info);
         }
     }
     // Where the values the blocks «Аналітика» took by default come from.
     let defaults = crate::platform::analytics::doc::default_sources(ctx, doc)?;
     if !defaults.is_empty() {
-        json["analyticsDefaults"] = serde_json::to_value(defaults)?;
+        DocumentKey::AnalyticsDefaults.set(json, serde_json::to_value(defaults)?);
+    }
+    // The parties of the printed document are not those of the cards any more.
+    let changed = ctx.requisites_to_tell(doc)?;
+    if !changed.is_empty() {
+        DocumentKey::ChangedRequisites.set(json, serde_json::to_value(changed)?);
     }
     crate::field_states::decorate_document(ctx, doc, json)
 }
@@ -1197,13 +1204,13 @@ pub fn document_response(ctx: &dyn crate::InteractiveReads, doc: &Document) -> R
             merge(&mut damage, m);
             // The bare stored document: nothing derived from it can be read.
             let mut v = serde_json::to_value(&clean)?;
-            v["typeLabel"] = serde_json::json!(
-                ctx.app()
-                    .document_meta(&doc.doc_type)
-                    .map(|m| m.label.clone())
-                    // saturate: a stored document of a type no module registers shows its code only
-                    .unwrap_or_default()
-            );
+            let label = ctx
+                .app()
+                .document_meta(&doc.doc_type)
+                .map(|m| m.label.clone())
+                // saturate: a stored document of a type no module registers shows its code only
+                .unwrap_or_default();
+            DocumentKey::TypeLabel.set(&mut v, serde_json::json!(label));
             v
         }
     };
@@ -1224,14 +1231,14 @@ pub fn document_response(ctx: &dyn crate::InteractiveReads, doc: &Document) -> R
             }
         }
     }
-    v["damaged"] = serde_json::to_value(&damage)?;
+    DocumentKey::Damaged.set(&mut v, serde_json::to_value(&damage)?);
     Ok(v)
 }
 
 /// [`ReadCtx::document_json`] with [`decorate_document`].
 fn response_of(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Value> {
     let mut v = ctx.document_json(doc)?;
-    // A document of a module over the books the build lacks: read only, no state of a form (its
+    // A document of a module the build lacks: read only, no state of a form (its
     // type has no metadata in this build).
     if crate::platform::modules_seen::is_absent_type(ctx.conn(), ctx.app(), &doc.doc_type)? {
         crate::platform::modules_seen::mark_read_only(
@@ -1243,6 +1250,11 @@ fn response_of(ctx: &ReadCtx<'_>, doc: &Document) -> Result<Value> {
         return Ok(v);
     }
     decorate_document(ctx, doc, &mut v)?;
+    debug_assert!(
+        v.as_object()
+            .is_none_or(|m| m.keys().all(|k| document_envelope().knows(k))),
+        "the answer of a document has a key its description lacks (`DocumentKey`): {v}"
+    );
     Ok(v)
 }
 
@@ -1319,7 +1331,7 @@ pub fn catalog_item_response(
 ) -> Result<Value> {
     let ctx = crate::platform::api::interactive::platform_reads(ctx);
     let mut v = ctx.catalog_item_json(item)?;
-    // A card of a module over the books the build lacks: read only, no state of a form (its type
+    // A card of a module the build lacks: read only, no state of a form (its type
     // has no metadata in this build).
     if crate::platform::modules_seen::is_absent_type(ctx.conn(), ctx.app(), &item.catalog_type)? {
         crate::platform::modules_seen::mark_read_only(

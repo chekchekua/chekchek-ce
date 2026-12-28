@@ -1,18 +1,18 @@
 //! «Заява зі скаргою (Д6)» as a structure: the header [`ComplaintHeader`] and the Д6 table
 //! [`ComplaintTables`]. The form metadata is generated from them.
 
-use engine::kinds::Counterparty;
-use engine::links::Mentions;
-use engine::meta::{PartyMeta, PartyRole};
-use engine::prelude::*;
-use engine::typed::{AnyDoc, DocFields, DocTables, FieldEnum, Link, Ref};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::links::Mentions;
+use module_sdk_ledger::meta::{PartyMeta, PartyRole};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDoc, DocFields, DocTables, FieldEnum, Link, Ref};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Заява зі скаргою на продавця / покупця (Д6)» (`vat.complaint`). Posting makes no movements;
     /// the return for the month of its date includes it as annex Д6.
     pub Complaint = "vat.complaint"
 );
-engine::typed_document!(Complaint => header = ComplaintHeader, tables = ComplaintTables);
+module_sdk_ledger::typed_document!(Complaint => header = ComplaintHeader, tables = ComplaintTables);
 
 /// The kind of the document a row complains about (графа 2 of Д6).
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]

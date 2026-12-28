@@ -2,13 +2,13 @@
 //! entitled, used and unused by employee on a date (ст. 6, 9 Закону «Про відпустки»).
 
 use chrono::{Datelike, NaiveDate};
-use engine::kinds::{Division, Organization};
-use engine::prelude::*;
-use engine::report::params_object;
-use engine::typed::{FieldSet, Ref, ReportParams, TypedRow};
-use engine::typed::{ReportRow, ReportRowValues};
-use kernel::FractionalDays;
-use kernel::OnDate;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kinds::{Division, Organization};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::params_object;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, TypedRow};
+use module_sdk_ledger::typed::{ReportRow, ReportRowValues};
 
 use crate::hr::Employee as EmployeeCard;
 use crate::payroll::reports::common::payslip_drill;
@@ -67,7 +67,7 @@ pub struct VacationParams {
         label = "Працівник",
         choice(ChoiceParam::field("@employedOn", "date").soft())
     )]
-    pub employee: Option<Ref<engine::kinds::Employee>>,
+    pub employee: Option<Ref<module_sdk_ledger::kinds::Employee>>,
     #[field(label = "За робочими роками і видами", default_value(json!(false)))]
     pub by_work_year: bool,
 }
@@ -89,7 +89,7 @@ impl Report for VacationBalances {
         let env = crate::payroll::calc::Env::load(ctx, org)?;
         let mut result = ReportResult::new(
             "Залишки відпусток",
-            format!("на {}", kernel::format_date_ua(date)),
+            format!("на {}", module_sdk_ledger::kernel::format_date_ua(date)),
             VacationRow::columns(),
         );
         // A blank filter applies no filter; a damaged one is an error that names it.
@@ -125,7 +125,6 @@ impl Report for VacationBalances {
                 &env, &emp, &tl, date,
             )?;
             let r = crate::hr::vacation_rights(ctx, &org, &emp, &tl, date, None)?;
-            let dec = |d: FractionalDays| d.normalized().to_string();
             let compensated: FractionalDays = r
                 .work_years
                 .iter()
@@ -150,41 +149,7 @@ impl Report for VacationBalances {
                 );
             if by_year {
                 for y in &r.work_years {
-                    // The leave of ст. 19 is granted for a calendar year.
-                    let yr = ReportRow::new(1).style(RowStyle::Group);
-                    let mut yr = if y.calendar {
-                        yr.cell(
-                            C.name.name(),
-                            format!(
-                                "Календарний рік {} (ст. 19 Закону «Про відпустки»), з {}",
-                                y.from.year(),
-                                kernel::format_date_ua(y.from)
-                            ),
-                        )
-                    } else {
-                        yr.cell(
-                            C.name.name(),
-                            format!(
-                                "Робочий рік {}–{}",
-                                kernel::format_date_ua(y.from),
-                                kernel::format_date_ua(y.to)
-                            ),
-                        )
-                        .cell(C.counted_days.name(), y.counted)
-                    };
-                    for k in &y.kinds {
-                        yr = yr.child(
-                            ReportRow::new(2)
-                                .cell(C.name.name(), &k.kind_label)
-                                .cell(C.entitled.name(), dec(k.accrued + k.opening))
-                                .cell(C.used.name(), dec(k.used))
-                                .cell(C.unused.name(), dec(k.balance.positive_part()))
-                                .cell(C.compensated.name(), dec(k.compensated))
-                                .cell(C.deferred.name(), dec(k.deferred_martial))
-                                .cell(C.advance.name(), dec((-k.balance).positive_part())),
-                        );
-                    }
-                    row = row.child(yr);
+                    row = row.child(year_row(y));
                 }
             }
             result.rows.push(row);
@@ -192,4 +157,47 @@ impl Report for VacationBalances {
         result.totals.write(C.unused, total);
         Ok(result)
     }
+}
+
+/// The row of a working (calendar) year with the kinds of leave of it.
+fn year_row(y: &crate::hr::YearBalance) -> ReportRow {
+    // The leave of ст. 19 is granted for a calendar year.
+    let yr = ReportRow::new(1).style(RowStyle::Group);
+    let mut yr = if y.calendar {
+        yr.cell(
+            C.name.name(),
+            format!(
+                "Календарний рік {} (ст. 19 Закону «Про відпустки»), з {}",
+                y.from.year(),
+                module_sdk_ledger::kernel::format_date_ua(y.from)
+            ),
+        )
+    } else {
+        yr.cell(
+            C.name.name(),
+            format!(
+                "Робочий рік {}–{}",
+                module_sdk_ledger::kernel::format_date_ua(y.from),
+                module_sdk_ledger::kernel::format_date_ua(y.to)
+            ),
+        )
+        .cell(C.counted_days.name(), y.counted)
+    };
+    for k in &y.kinds {
+        yr = yr.child(
+            ReportRow::new(2)
+                .cell(C.name.name(), &k.kind_label)
+                .cell(C.entitled.name(), dec(k.accrued + k.opening))
+                .cell(C.used.name(), dec(k.used))
+                .cell(C.unused.name(), dec(k.balance.positive_part()))
+                .cell(C.compensated.name(), dec(k.compensated))
+                .cell(C.deferred.name(), dec(k.deferred_martial))
+                .cell(C.advance.name(), dec((-k.balance).positive_part())),
+        );
+    }
+    yr
+}
+
+fn dec(d: FractionalDays) -> String {
+    d.normalized().to_string()
 }

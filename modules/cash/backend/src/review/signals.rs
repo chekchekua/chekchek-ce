@@ -24,15 +24,16 @@
 //! The tone and the date follow the catalog: overdue is `ERROR`; within the horizon of the panel,
 //! or a fact to act on, is `WARNING`; the work of the area is `INFO`.
 
+use module_sdk_ledger::kernel;
 use std::collections::BTreeMap;
 
-use engine::Severity;
-use engine::access::{Perm, ProcAction};
-use engine::invariants::Area;
-use engine::platform::api::target::{Settings, Target};
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::{Perm, ProcAction};
+use module_sdk_ledger::invariants::Area;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target::{self, Screen};
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
 
 use crate::queries::accountable::unreported;
 use crate::queries::rates::rates_not_entered;
@@ -55,9 +56,9 @@ const ACCOUNTABLE_SUBJECTS: &[Perm] = &[Perm::report(ACCOUNTABLE_UNREPORTED)];
 const RATES_SUBJECTS: &[Perm] = &[Perm::processor(RATES_SCREEN, ProcAction::View)];
 
 /// The norms the cash limit reads (the salary cash of п. 18 розд. II Положення НБУ № 148).
-const DESK_NORMS: &[engine::norms::NormDef] = &[SALARY_CASH_DAYS.def()];
+const DESK_NORMS: &[module_sdk_ledger::norms::NormDef] = &[SALARY_CASH_DAYS.def()];
 /// The norms the deadlines of the advances read.
-const ACCOUNTABLE_NORMS: &[engine::norms::NormDef] = &[
+const ACCOUNTABLE_NORMS: &[module_sdk_ledger::norms::NormDef] = &[
     ISSUE_DAYS.def(),
     REPORT_MONTHS.def(),
     REPORT_BANKING_DAYS.def(),
@@ -65,17 +66,12 @@ const ACCOUNTABLE_NORMS: &[engine::norms::NormDef] = &[
 
 /// The link to a report of the area built with `params`: the tile and the report read the same rows
 /// on the same day.
-fn report(code: &str, params: &[(&str, Value)]) -> Target {
-    Target::Report {
-        code: code.to_string(),
-        params: Some(
-            params
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-        ),
-        run: true,
-    }
+fn report(code: &str, params: &[(&str, Value)]) -> Screen {
+    let params = params
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    target::formed_report(code, params)
 }
 
 /// Returns a line count as it is (it cannot exceed `u32::MAX`).
@@ -122,10 +118,10 @@ impl SignalSource for DeskOverLimit {
         let org = scope.org;
         // The days up to yesterday: the balance at the end of today is not final.
         let to = kernel::dates::prev_day(today);
-        let closed = engine::closing::recorded_closed_months(&read, &org)?;
+        let closed = module_sdk_ledger::closing::recorded_closed_months(&read, &org)?;
         // Counts from the first open month of the accounting in the program; if the accounting has
         // no start, from the first movement of a desk.
-        let from = match engine::closing::accounting_start(&read, &org)? {
+        let from = match module_sdk_ledger::closing::accounting_start(&read, &org)? {
             Some(start) => {
                 let mut p = Period::of(start);
                 while closed.contains(&p) && p.last_day() < to {
@@ -201,7 +197,7 @@ impl SignalSource for DeskOverLimit {
             "{who}: {days} {} понад ліміт з {}, найбільше перевищення — {}",
             kernel::words::plural(days, ["день", "дні", "днів"]),
             kernel::format_date_ua(first),
-            engine::format::money(largest)
+            module_sdk_ledger::format::money(largest)
         );
         Ok(SignalValue::new(
             count_of(desks.len()),
@@ -298,7 +294,10 @@ impl SignalSource for AccountableUnreported {
             (None, None) => {}
         }
         if !rows.is_empty() {
-            parts.push(format!("на суму {}", engine::format::money(amount)));
+            parts.push(format!(
+                "на суму {}",
+                module_sdk_ledger::format::money(amount)
+            ));
         }
         let mut v = SignalValue::new(
             count_of(rows.len()),
@@ -359,7 +358,7 @@ impl SignalSource for RatesNotEntered {
             count_of(list.len()),
             text,
             Severity::Warning,
-            Target::Settings(Settings::Rates { currency }),
+            target::rates(currency),
         ))
     }
 }

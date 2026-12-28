@@ -16,18 +16,27 @@
 //! employee with the personnel number and position, the certificate (ЕЛН), the period, the
 //! calculation, the total in words, and the positions and names of the accountants.
 
-use chrono::Days;
-use engine::prelude::*;
-use print::data::{self, Align, Col, Table};
-use print::{format, words};
+use chrono::{Days, NaiveDate};
+use module_sdk_ledger::explain::Tone;
+use module_sdk_ledger::explain::text;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::trace::Op;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::print::{format, words};
 
 use crate::hr::Employee;
 use crate::hr::preview_inputs;
 use crate::hr::{Timeline, doc_types};
 use crate::hr::{calendar_days, split_by_month};
 use crate::payroll::calc::average::AverageMonth;
+use crate::payroll::calc::sick::accrual_month_of;
 use crate::payroll::documents::sick_leave::{
-    IsolationPay, SickCause, SickLeaveHeader, full_pay::full_pay, isolation_pay,
+    IsolationPay, LighterWorkLine, SickCause, SickLeaveHeader, SickLeaveTables, full_pay::full_pay,
+    isolation_pay,
 };
 use crate::payroll::domain::rules;
 use crate::payroll::model::catalogs::accrual_kind::{
@@ -39,8 +48,8 @@ use crate::payroll::print::traced;
 use crate::print::common::{
     accountant_signatures, expect_document, hryvnias, kind_text, person, source, terms_on,
 };
-use engine::typed::{FieldSet, TypedRow};
-use kernel::{Exact, Percent};
+use module_sdk_ledger::kernel::{Exact, Percent};
+use module_sdk_ledger::typed::{FieldSet, TypedRow};
 
 pub const SICK_LEAVE_CALC: &str = "payroll.sick_leave_calc";
 
@@ -125,7 +134,7 @@ fn sick_months(
 ) -> Vec<(&'static str, chrono::NaiveDate, chrono::NaiveDate)> {
     let total = i64::from(calendar_days(start, end));
     let employer = total.min(employer_days.max(0));
-    let employer_to = kernel::dates::add_days(start, employer.max(1) - 1);
+    let employer_to = dates::add_days(start, employer.max(1) - 1);
     let mut out = Vec::new();
     for (_, f, t) in split_by_month(start, end) {
         let part_employer = if employer > 0 && f <= employer_to {
@@ -194,12 +203,15 @@ pub fn sick_parts(
 /// The amounts of the month parts of a payer from the stored trace of its sum: the parts of the sum
 /// (`n` of them) or the only part. `None` if the trace has a different shape (saved by an earlier
 /// version of the program); the parts are then read from the formula ([`traced::pay_parts`]).
-fn traced_amounts(trace: &kernel::trace::Trace, n: usize) -> Option<Vec<Amount>> {
+fn traced_amounts(
+    trace: &module_sdk_ledger::kernel::trace::Trace,
+    n: usize,
+) -> Option<Vec<Amount>> {
     let top = trace.formula();
     if n == 1 {
         return Some(vec![Amount::new(top.decimal())]);
     }
-    (top.op() == Some(kernel::trace::Op::Sum) && top.args().len() == n).then(|| {
+    (top.op() == Some(Op::Sum) && top.args().len() == n).then(|| {
         top.args()
             .iter()
             .map(|a| Amount::new(a.decimal()))
@@ -209,21 +221,24 @@ fn traced_amounts(trace: &kernel::trace::Trace, n: usize) -> Option<Vec<Amount>>
 
 /// The texts of the warnings of a trace (the reasons with tone «warning» in its rule): the Pension
 /// Fund may finance its sum differently.
-pub(crate) fn warning_texts(app: &engine::App, trace: &kernel::trace::Trace) -> Vec<String> {
+pub(crate) fn warning_texts(
+    app: &module_sdk_ledger::App,
+    trace: &module_sdk_ledger::kernel::trace::Trace,
+) -> Vec<String> {
     let rule = app.calc_rule(trace.rule());
     trace
         .reasons()
         .iter()
         .filter(|x| {
             rule.and_then(|r| r.reason_def(x.code()))
-                .is_some_and(|d| d.tone == engine::explain::Tone::Warning)
+                .is_some_and(|d| d.tone == Tone::Warning)
         })
-        .map(|x| engine::explain::text::reason_text(x, rule))
+        .map(|x| text::reason_text(x, rule))
         .collect()
 }
 
 /// The number of days in a field that the leave calculation wrote.
-fn days_of(d: Option<kernel::Days>) -> i64 {
+fn days_of(d: Option<module_sdk_ledger::kernel::Days>) -> i64 {
     match d {
         Some(d) => d.get(),
         // A leave not calculated yet has no such days.
@@ -254,29 +269,7 @@ impl PrintForm for SickLeaveCalc {
         let start = doc.header.read_req(f.start_date)?;
         let end = doc.header.read_req(f.end_date)?;
         let h = SickLeaveHeader::read_draft(&doc.header).strict()?;
-        let percent = match h.percent {
-            Some(p) => Some(Percent::new(p.pay_percent(ctx, start)?.value())),
-            None => {
-                // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                // was checked when posted)
-                let cause = h.cause.map_or("", SickCause::code);
-                match isolation_pay(ctx, Some(&emp), start, cause, h.isolation_profession)? {
-                    // The percent of the law regardless of the tenure.
-                    IsolationPay::Percent { percent, .. } => Some(percent),
-                    IsolationPay::Tenure | IsolationPay::NoQuarantine { .. } => {
-                        match emp.sick_percent {
-                            _ if full_pay(ctx, &emp, start)? => Some(Percent::new(
-                                SickPercent::Full.pay_percent(ctx, start)?.value(),
-                            )),
-                            Some(p) => Some(Percent::new(
-                                sick_pay_percent_of(ctx, Exact::new(p.value()), start)?.decimal(),
-                            )),
-                            None => None,
-                        }
-                    }
-                }
-            }
-        };
+        let percent = pay_percent(ctx, &h, &emp, start)?;
         let short_tenure = h.short_tenure.is_some_and(|b| b);
         // saturate: print: a missing or unreadable value prints as a blank cell (the document
         // was checked when posted)
@@ -293,61 +286,7 @@ impl PrintForm for SickLeaveCalc {
         let (average, parts, pay_norms, warnings) = match traces {
             (Some(avg), Some(employer), Some(pfu)) => {
                 let app = ctx.app();
-                // The month parts need the employer's days and the paid days that the document
-                // wrote (ч. 3, 4 ст. 15 Закону № 1105-XIV: nobody pays days of care beyond the
-                // legal limit).
-                let months = h.employer_days.map(|d| {
-                    let paid = d.get() + days_of(h.pfu_days);
-                    if paid > 0 {
-                        sick_months(
-                            start,
-                            kernel::dates::add_days(start, paid - 1).min(end),
-                            d.get(),
-                        )
-                    } else {
-                        Vec::new()
-                    }
-                });
-                let mut parts: Vec<SickPart> = Vec::new();
-                for (payer, t) in [(EMPLOYER_PAYER, &employer), (PFU_PAYER, &pfu)] {
-                    let mine: Vec<_> = months
-                        .iter()
-                        .flatten()
-                        .filter(|(p, _, _)| *p == payer)
-                        .collect();
-                    // The month parts of the payer's sum (the last takes the rest).
-                    if let Some(amounts) =
-                        months.as_ref().and_then(|_| traced_amounts(t, mine.len()))
-                    {
-                        for ((_, from, to), amount) in mine.into_iter().zip(amounts) {
-                            parts.push(SickPart {
-                                payer,
-                                from: *from,
-                                to: *to,
-                                days: i64::from(calendar_days(*from, *to)),
-                                amount,
-                            });
-                        }
-                        continue;
-                    }
-                    for p in traced::pay_parts(t) {
-                        parts.push(SickPart {
-                            payer,
-                            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                            // was checked when posted)
-                            from: p.from.unwrap_or(start),
-                            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                            // was checked when posted)
-                            to: p.to.unwrap_or(end),
-                            // saturate: print: a missing or unreadable value prints as a blank cell (the document
-                            // was checked when posted)
-                            days: p.days.decimal().trunc().to_string().parse().unwrap_or(0),
-                            amount: p.amount,
-                        });
-                    }
-                }
-                // By the days: the employer's days come first, then the Fund's, month by month.
-                parts.sort_by_key(|p| p.from);
+                let parts = traced_parts(&h, (start, end), &employer, &pfu);
                 (
                     traced::average_block(app, &avg, &[&avg], doc.date),
                     parts,
@@ -361,78 +300,16 @@ impl PrintForm for SickLeaveCalc {
                 (average, parts, norms, String::new())
             }
         };
-        let mut pay = Table::new(vec![
-            Col::text("Джерело виплати", 1),
-            Col::fixed("Період", 40, Align::Center),
-            Col::fixed("Календарних днів", 20, Align::Right),
-            Col::fixed("Середньоденна, грн", 22, Align::Right),
-            Col::fixed("Відсоток оплати", 18, Align::Right),
-            Col::fixed("Сума, грн", 22, Align::Right),
-        ])
-        .size(75);
-        let mut total = Amount::ZERO;
-        let mut employer_total = Amount::ZERO;
-        let mut days = 0i64;
-        for p in &parts {
-            total += p.amount;
-            days += p.days;
-            if p.payer == EMPLOYER_PAYER {
-                employer_total += p.amount;
-            }
-            pay.row(vec![
-                p.payer.to_string(),
-                format::date_range(p.from, p.to),
-                p.days.to_string(),
-                format::amount(stored_daily),
-                match percent {
-                    Some(p) => percent_cell(p),
-                    // Not known: a blank cell, never 100 %.
-                    None => String::new(),
-                },
-                format::amount(p.amount),
-            ]);
-        }
-        // A draft whose percentage is not entered yet has no amount: the print says so instead of a
-        // zero.
-        let unknown = percent.is_none() && parts.is_empty();
-        if !unknown {
-            pay.bold_row(vec![
-                "Разом".into(),
-                String::new(),
-                days.to_string(),
-                String::new(),
-                String::new(),
-                format::amount(total),
-            ]);
-        }
-        let (total_text, employer_text, pfu_text, words_text) = if unknown {
-            let text = "не розраховано: немає відсотка оплати".to_string();
-            (text, String::new(), String::new(), String::new())
-        } else {
-            (
-                hryvnias(total),
-                hryvnias(employer_total),
-                hryvnias(total - employer_total),
-                words::words_uah(total),
-            )
+        let lighter = lighter_work_parts(doc)?;
+        let (parts, warnings) = match lighter {
+            Some(parts) => (parts, LIGHTER_WORK_NOTE.to_string()),
+            None => (parts, warnings),
         };
-        pay.fit_width(data::PORTRAIT_WIDTH_MM);
-
+        let payments = payments_table(&parts, percent, stored_daily);
         // saturate: print: a missing or unreadable value prints as a blank cell (the document
         // was checked when posted)
         let cause_text = h.cause.map_or("", SickCause::label);
-        let percent_text = match percent {
-            Some(p) => {
-                let key = p.value().normalize().to_string();
-                SICK_PERCENTS
-                    .iter()
-                    .find(|(c, _)| *c == key)
-                    .map(|(_, l)| l.to_string())
-                    .unwrap_or_else(|| percent_cell(p))
-            }
-            // A draft: the percent is not entered yet.
-            None => String::new(),
-        };
+        let percent_text = percent_text(percent);
         let employee = person(ctx, &emp, &terms)?;
         // The first days of the employer: five, seventeen for an accident at work, or none.
         let cause = doc.header.read_code(SickLeaveHeader::F.cause)?;
@@ -461,6 +338,9 @@ impl PrintForm for SickLeaveCalc {
                     words::plural(u64::from(calendar_days(start, end)), ["календарний день", "календарні дні", "календарних днів"])
                 )],
                 ["Днів без оплати", match h.benefit_unpaid_days.map(|d| d.get()) {
+                    Some(n) if n > 0 && h.cause == Some(SickCause::LighterWork) => format!(
+                        "{n} — понад два місяці легшої роботи (ч. 8 ст. 15 Закону № 1105-XIV) або дні без роботи"
+                    ),
                     Some(n) if n > 0 => format!(
                         "{n} — догляд понад межу ч. {} ст. 15 Закону № 1105-XIV",
                         if h.cause == Some(SickCause::ChildCare) { 3 } else { 4 }
@@ -473,17 +353,246 @@ impl PrintForm for SickLeaveCalc {
                 } else { "" }],
             ],
             "average": average,
-            "payments": pay.to_json(),
+        "payments": payments.table.to_json(),
             "payNorms": pay_norms,
             "pfuWarnings": warnings,
-            "total": total_text,
-            "employerTotal": employer_text,
-            "pfuTotal": pfu_text,
-            "words": words_text,
-            "taxNote": format!("Допомогу призначає і виплачує роботодавець за основним місцем роботи: {payers} коштом Пенсійного фонду України, який фінансує її за заявою-розрахунком протягом 3 робочих днів (ч. 1 і 3 ст. 22, ст. 26 Закону № 1105-XIV). Допомогу нараховують у заробітній платі за місяць, у якому листок непрацездатності закрито, і виплачують у найближчий строк виплати заробітної плати (п. 1 ч. 2 ст. 24): з усієї суми утримуються ПДФО і військовий збір, на всю суму роботодавець своїм коштом нараховує єдиний внесок 22 %. Частину коштом ПФУ ({}) зазначають у заяві-розрахунку до ПФУ.", kind_text(&Kinds::load(ctx)?, kind_codes::SICK_PFU)?),
+        "total": payments.total_text,
+        "employerTotal": payments.employer_text,
+        "pfuTotal": payments.pfu_text,
+        "words": payments.words_text,
+            "taxNote": format!("Допомогу призначає і виплачує роботодавець за основним місцем роботи: {payers} коштом Пенсійного фонду України, який фінансує її за заявою-розрахунком протягом 3 робочих днів (ч. 1 і 3 ст. 22, ст. 26 Закону № 1105-XIV). Допомогу нараховують у заробітній платі за місяць{}, і виплачують у найближчий строк виплати заробітної плати (п. 1 ч. 2 ст. 24): з усієї суми утримуються ПДФО і військовий збір, на всю суму роботодавець своїм коштом нараховує єдиний внесок 22 %. Частину коштом ПФУ ({}) зазначають у заяві-розрахунку до ПФУ.", accrual_month_text(ctx, &doc.org, h.cause, (end, h.commission_date))?, kind_text(&Kinds::load(ctx)?, kind_codes::SICK_PFU)?),
             "signatures": accountant_signatures(&org),
         });
         Ok(source(TEMPLATE, data, data::document_file_name(title, doc)))
+    }
+}
+
+/// Which month's payroll accrues the benefit, after «за місяць».
+fn accrual_month_text(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    cause: Option<SickCause>,
+    (end, assigned): (NaiveDate, Option<NaiveDate>),
+) -> Result<String> {
+    if cause == Some(SickCause::LighterWork) {
+        return Ok(" після того, у якому листок непрацездатності закрито".into());
+    }
+    match assigned {
+        Some(day) if accrual_month_of(ctx, org, end, Some(day))? > Period::of(end) => Ok(format!(
+            ", у якому її призначено (рішення від {})",
+            format::date(day)
+        )),
+        Some(_) | None => Ok(", у якому листок непрацездатності закрито".into()),
+    }
+}
+
+/// What the form says about the sums of a transfer to a lighter work.
+const LIGHTER_WORK_NOTE: &str = "Допомогу за час легшої роботи обмежено: разом із заробітною платою за неї вона не перевищує заробітної плати до переведення (ч. 8 ст. 15 Закону № 1105-XIV).";
+
+/// The months of a transfer to a lighter work, as the document computed them (the limit by the wages
+/// is of each month). `None` for the other causes.
+fn lighter_work_parts(doc: &Document) -> Result<Option<Vec<SickPart>>> {
+    let rows = doc.rows(SickLeaveTables::F.lighter_work.name());
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let f = LighterWorkLine::F;
+    rows.iter()
+        .map(|row| {
+            Ok(SickPart {
+                payer: PFU_PAYER,
+                from: row.read_req(f.from)?,
+                to: row.read_req(f.to)?,
+                days: row.read_req(f.days)?,
+                amount: row.read_req(f.amount)?,
+            })
+        })
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// The percent of the payment: of the document, of the law for an isolation, by the tenure of the card.
+fn pay_percent(
+    ctx: &PrintCtx<'_>,
+    h: &<SickLeaveHeader as FieldSet>::Draft,
+    emp: &Employee,
+    start: chrono::NaiveDate,
+) -> Result<Option<Percent>> {
+    Ok(match h.percent {
+        Some(p) => Some(Percent::new(p.pay_percent(ctx, start)?.value())),
+        None => {
+            // saturate: print: a missing or unreadable value prints as a blank cell (the document
+            // was checked when posted)
+            let cause = h.cause.map_or("", SickCause::code);
+            match isolation_pay(ctx, Some(emp), start, cause, h.isolation_profession)? {
+                // The percent of the law regardless of the tenure.
+                IsolationPay::Percent { percent, .. } => Some(percent),
+                IsolationPay::Tenure | IsolationPay::NoQuarantine { .. } => {
+                    match emp.sick_percent {
+                        _ if full_pay(ctx, emp, start)? => Some(Percent::new(
+                            SickPercent::Full.pay_percent(ctx, start)?.value(),
+                        )),
+                        Some(p) => Some(Percent::new(
+                            sick_pay_percent_of(ctx, Exact::new(p.value()), start)?.decimal(),
+                        )),
+                        None => None,
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// The payments of the stored explanation by payer and month.
+fn traced_parts(
+    h: &<SickLeaveHeader as FieldSet>::Draft,
+    (start, end): (chrono::NaiveDate, chrono::NaiveDate),
+    employer: &module_sdk_ledger::kernel::trace::Trace,
+    pfu: &module_sdk_ledger::kernel::trace::Trace,
+) -> Vec<SickPart> {
+    // The month parts need the employer's days and the paid days that the document
+    // wrote (ч. 3, 4 ст. 15 Закону № 1105-XIV: nobody pays days of care beyond the
+    // legal limit).
+    let months = h.employer_days.map(|d| {
+        let paid = d.get() + days_of(h.pfu_days);
+        if paid > 0 {
+            sick_months(start, dates::add_days(start, paid - 1).min(end), d.get())
+        } else {
+            Vec::new()
+        }
+    });
+
+    let mut parts: Vec<SickPart> = Vec::new();
+    for (payer, t) in [(EMPLOYER_PAYER, employer), (PFU_PAYER, pfu)] {
+        let mine: Vec<_> = months
+            .iter()
+            .flatten()
+            .filter(|(p, _, _)| *p == payer)
+            .collect();
+        // The month parts of the payer's sum (the last takes the rest).
+        if let Some(amounts) = months.as_ref().and_then(|_| traced_amounts(t, mine.len())) {
+            for ((_, from, to), amount) in mine.into_iter().zip(amounts) {
+                parts.push(SickPart {
+                    payer,
+                    from: *from,
+                    to: *to,
+                    days: i64::from(calendar_days(*from, *to)),
+                    amount,
+                });
+            }
+            continue;
+        }
+        for p in traced::pay_parts(t) {
+            parts.push(SickPart {
+                payer,
+                // saturate: print: a missing or unreadable value prints as a blank cell (the document
+                // was checked when posted)
+                from: p.from.unwrap_or(start),
+                // saturate: print: a missing or unreadable value prints as a blank cell (the document
+                // was checked when posted)
+                to: p.to.unwrap_or(end),
+                // saturate: print: a missing or unreadable value prints as a blank cell (the document
+                // was checked when posted)
+                days: p.days.decimal().trunc().to_string().parse().unwrap_or(0),
+                amount: p.amount,
+            });
+        }
+    }
+    // By the days: the employer's days come first, then the Fund's, month by month.
+    parts.sort_by_key(|p| p.from);
+    parts
+}
+
+/// The table of the payments and its totals in figures and words.
+fn payments_table(parts: &[SickPart], percent: Option<Percent>, stored_daily: Amount) -> Payments {
+    let mut pay = Table::new(vec![
+        Col::text("Джерело виплати", 1),
+        Col::fixed("Період", 40, Align::Center),
+        Col::fixed("Календарних днів", 20, Align::Right),
+        Col::fixed("Середньоденна, грн", 22, Align::Right),
+        Col::fixed("Відсоток оплати", 18, Align::Right),
+        Col::fixed("Сума, грн", 22, Align::Right),
+    ])
+    .size(75);
+    let mut total = Amount::ZERO;
+    let mut employer_total = Amount::ZERO;
+    let mut days = 0i64;
+    for p in parts {
+        total += p.amount;
+        days += p.days;
+        if p.payer == EMPLOYER_PAYER {
+            employer_total += p.amount;
+        }
+        pay.row(vec![
+            p.payer.to_string(),
+            format::date_range(p.from, p.to),
+            p.days.to_string(),
+            format::amount(stored_daily),
+            match percent {
+                Some(p) => percent_cell(p),
+                // Not known: a blank cell, never 100 %.
+                None => String::new(),
+            },
+            format::amount(p.amount),
+        ]);
+    }
+    // A draft whose percentage is not entered yet has no amount: the print says so instead of a
+    // zero.
+    let unknown = percent.is_none() && parts.is_empty();
+    if !unknown {
+        pay.bold_row(vec![
+            "Разом".into(),
+            String::new(),
+            days.to_string(),
+            String::new(),
+            String::new(),
+            format::amount(total),
+        ]);
+    }
+    let (total_text, employer_text, pfu_text, words_text) = if unknown {
+        let text = "не розраховано: немає відсотка оплати".to_string();
+        (text, String::new(), String::new(), String::new())
+    } else {
+        (
+            hryvnias(total),
+            hryvnias(employer_total),
+            hryvnias(total - employer_total),
+            words::words_uah(total),
+        )
+    };
+    pay.fit_width(data::PORTRAIT_WIDTH_MM);
+
+    Payments {
+        table: pay,
+        total_text,
+        employer_text,
+        pfu_text,
+        words_text,
+    }
+}
+
+/// The payments as the form prints them.
+struct Payments {
+    table: Table,
+    total_text: String,
+    employer_text: String,
+    pfu_text: String,
+    words_text: String,
+}
+
+/// The percent by the tenure in the words of the catalogue.
+fn percent_text(percent: Option<Percent>) -> String {
+    match percent {
+        Some(p) => {
+            let key = p.value().normalize().to_string();
+            SICK_PERCENTS
+                .iter()
+                .find(|(c, _)| *c == key)
+                .map(|(_, l)| l.to_string())
+                .unwrap_or_else(|| percent_cell(p))
+        }
+        // A draft: the percent is not entered yet.
+        None => String::new(),
     }
 }
 
@@ -512,26 +621,24 @@ fn recomputed(
     // was checked when posted)
     let stored_daily = h.avg_daily.unwrap_or_default();
     // The base period of the insured case (for a continuation, that of its primary leave).
-    let case_start = crate::payroll::documents::sick_leave::sick_case_of(
+    let case = crate::payroll::documents::sick_leave::sick_case_of(
         &rc,
         doc,
         &emp.id,
-        start,
         // saturate: print: a missing or unreadable value prints as a blank cell (the document
         // was checked when posted)
-        h.cause.map_or("", SickCause::code),
-    )?
-    .start;
+        (start, h.cause.map_or("", SickCause::code)),
+    )?;
     let (avg, months) = preview_inputs(&rc, doc, emp, |i| {
         Ok((
-            i.order_1266(&rc, case_start, short_tenure)?.preliminary(),
-            i.months_1266(&rc, case_start)?,
+            case.average(&rc, i, short_tenure)?.preliminary(),
+            i.months_1266(&rc, case.start)?,
         ))
     })?;
     let average = if avg.daily == stored_daily {
         json!({
             "basePeriod": base_period_text(&avg),
-            "months": if avg.by_salary { Value::Null } else { months_table_1266(&months) },
+            "months": if avg.by_salary || avg.parts.entered.is_some() { Value::Null } else { months_table_1266(&months) },
             "lines": average_lines(&avg, terms.salary, terms.rate.value()),
             "text": "",
             "norms": "",
@@ -554,7 +661,7 @@ fn recomputed(
     // The payment of the document: from the unrounded daily average when the recomputed average is
     // the stored one, otherwise from the stored kopeck value.
     let daily = if avg.daily == stored_daily {
-        avg.daily_exact()
+        avg.day_rate().decimal()
     } else {
         stored_daily.decimal()
     };
@@ -567,7 +674,7 @@ fn recomputed(
     {
         sick_parts(
             start,
-            kernel::dates::add_days(start, paid - 1).min(end),
+            dates::add_days(start, paid - 1).min(end),
             employer_days,
             daily,
             percent.value(),

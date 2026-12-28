@@ -1,0 +1,18 @@
+# The zone `mod-inventory` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/inventory/backend/src/closing/costing_check.rs 2
+modules/inventory/backend/src/closing/inventory_nrv_writedown.rs 2
+modules/inventory/backend/src/documents/inventory_writedown/estimate.rs 2
+modules/inventory/backend/src/documents/regrading_offset/mod.rs 3
+modules/inventory/backend/src/documents/stock_surplus/mod.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/meta.rs 2
+modules/inventory/backend/src/documents/stock_writeoff/mod.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss.rs 1
+modules/inventory/backend/src/documents/stock_writeoff/natural_loss_kinds.rs 1
+modules/inventory/backend/src/lib.rs 2
+modules/inventory/backend/src/model/policy.rs 1
+modules/inventory/backend/src/ports/costing.rs 3
+modules/inventory/backend/src/ports/natural_loss.rs 1
+modules/inventory/backend/src/queries/costing_checkpoints.rs 2
+modules/inventory/backend/src/rules/return_within_sale.rs 2

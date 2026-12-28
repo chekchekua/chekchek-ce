@@ -1,9 +1,9 @@
 //! Parameters of the RPC methods that the templates call, as structures instead of `json!` objects
-//! keyed by parameter name. Card or document data inside them is an [`engine::typed::Body`] of its
-//! structure.
+//! keyed by parameter name. Card or document data inside them is an
+//! [`module_sdk_ledger::typed::Body`] of its structure.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use serde::Serialize;
 
 /// `catalog.save {type, item: {code?, name, data}}`.

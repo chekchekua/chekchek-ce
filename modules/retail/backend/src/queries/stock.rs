@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::typed::{Ref, RegisterRecord};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 use crate::domain::balance::Balance;
 use crate::registers::RetailStockRecord;
@@ -14,7 +15,7 @@ use crate::registers::RetailStockRecord;
 /// The `retail.stock` balances of a store warehouse by item just before `at` (a `None` key is the
 /// amount-only balance of a store without item accounting).
 pub fn stock_balances(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     at: MomentBound,
@@ -34,6 +35,43 @@ pub fn stock_balances(
             Ok((r.item, Balance::new(r.qty, r.sale)))
         })
         .collect()
+}
+
+/// The balance of an item in a store at cost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostBalance {
+    pub item: Option<Ref<Item>>,
+    pub qty: Qty,
+    pub cost: Amount,
+}
+
+/// The goods of a store at cost just before `at`: its warehouse in the core's `stock` register
+/// (281, 26 and the other stock accounts by warehouse), without the items of no balance.
+pub fn cost_balances(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    warehouse: Ref<Warehouse>,
+    at: MomentBound,
+) -> Result<Vec<CostBalance>> {
+    let rows = ctx.key_balance(
+        StockRecord::CODE,
+        org,
+        at,
+        &RegKey::of(warehouse.id()),
+        &[StockRecord::F.item.name()],
+    )?;
+    let mut balances = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let row = StockRecord::from_reg_row(row)?;
+        if !row.qty.is_zero() || !row.amount.is_zero() {
+            balances.push(CostBalance {
+                item: row.item,
+                qty: row.qty,
+                cost: row.amount,
+            });
+        }
+    }
+    Ok(balances)
 }
 
 /// The `retail.stock` balances of the stores for one month at many moments, reading each store once
@@ -129,7 +167,7 @@ impl<'a> MonthStock<'a> {
 
 /// Total balance of a store warehouse (all items).
 pub fn stock_total(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     warehouse: Ref<Warehouse>,
     at: MomentBound,
@@ -145,8 +183,8 @@ pub fn stock_total(
 }
 
 /// The moment at which a document reads balances: its own moment once it is saved, and the end of
-/// its day while it is new (the core's `engine::stock::stock_moment`).
-pub use engine::stock::stock_moment as doc_moment;
+/// its day while it is new (the core's `module_sdk_ledger::stock::stock_moment`).
+pub use module_sdk_ledger::stock::stock_moment as doc_moment;
 
 /// A position of `retail.stock` with a negative balance: a store warehouse and an item (`None`: the
 /// amount-only goods of a store without item accounting).

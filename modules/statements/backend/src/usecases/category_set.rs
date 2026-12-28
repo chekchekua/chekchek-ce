@@ -3,15 +3,15 @@
 //! computed one or, with `category`, a manual one with the reason (a «повніша»
 //! reporting framework is chosen in the organization card, ст. 11 Закону № 996-XIV).
 
-use engine::access::ProcAction;
-use engine::prelude::*;
-use engine::usecase::Access;
+use module_sdk_ledger::access::ProcAction;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
 
 use crate::domain::category::Category;
 use crate::queries::category::{Entered, compute_for_year};
 use crate::queries::store::{self, CategoryRecord};
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct SetCategoryInput {
         org: ["required", "uuid"],
@@ -26,7 +26,7 @@ engine::input! {
 
 pub struct CategorySet;
 
-engine::receipt! {
+module_sdk_ledger::receipt! {
     /// What `statements.category.set` wrote: the category of `org` for `year`.
     pub struct CategoryWritten {
         pub org: Id,
@@ -50,7 +50,8 @@ impl Command for CategorySet {
         ("employees", "Середня кількість працівників"),
     ];
     /// The journal group: a setting of the statements.
-    const AUDIT_KIND: Option<engine::audit::AuditKind> = Some(engine::audit::AuditKind::Reporting);
+    const AUDIT_KIND: Option<module_sdk_ledger::audit::AuditKind> =
+        Some(module_sdk_ledger::audit::AuditKind::Reporting);
     /// It writes the record of the register `org_category`.
     const EFFECT: WriteEffect = WriteEffect::Reporting;
     type Input = SetCategoryInput;
@@ -58,7 +59,7 @@ impl Command for CategorySet {
     type Output = CategoryWritten;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<CategoryRecord>()
+        module_sdk_ledger::usecase::result_schema_of::<CategoryRecord>()
     }
 
     fn respond(&self, done: &CategoryWritten, ctx: &dyn InteractiveReads) -> Result<Value> {

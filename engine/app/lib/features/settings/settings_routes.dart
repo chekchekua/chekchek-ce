@@ -5,7 +5,7 @@ import '../../core/ui/unload_guard.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/ui/page_frame/page_frame.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'numbering_page/numbering_page.dart';
 import 'settings_page/norms_view/norm_card_page/norm_card_page.dart';
 import 'settings_page/settings_page.dart';

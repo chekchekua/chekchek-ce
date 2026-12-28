@@ -50,6 +50,8 @@
 //! the VAT entries of this file ([`is_liability_entry`]). So a back-dated advance moves the VAT of
 //! a later shipment from 641 to 643 the same way it moves the debt from 361 to 681.
 
+use crate::accounting::kinds::{Contract, Counterparty};
+use crate::typed::Ref;
 use kernel::{Amount, CurAmount, Rounding};
 
 use crate::accounting::chart::acc;
@@ -350,10 +352,12 @@ pub fn vat_advance(
     Ok(cover.reach(invoice))
 }
 
-/// Returns the part of a return of goods of `gross` (with VAT) that frees money paid for them (the
-/// part of the payments above the remaining shipments, [`super::cover::Cover::give_back`]). If the
-/// return is marked [`super::cover::CREDIT_AS_ADVANCE`], this is the advance whose VAT is the new
-/// liability Дт 643 Кт 641 on the date of the return (п. 187.1 «а» ПКУ).
+/// Returns the part of a return of goods of `gross` (with VAT) that is a new advance when the
+/// return is marked [`super::cover::CREDIT_AS_ADVANCE`]. Its VAT is the new liability Дт 643 Кт 641
+/// on the date of the return (п. 187.1 «а» ПКУ). It is the money paid for the goods (the part of
+/// the payments above the remaining shipments, [`super::cover::Cover::give_back`]) less what that
+/// money settles of the deals it is credited to (`credit`,
+/// [`crate::accounting::settlements::credited_to`]; `None` means the deal of the return).
 pub fn freed_by_return(
     ctx: &dyn crate::PostingReads,
     org: &kernel::Id,
@@ -362,21 +366,21 @@ pub fn freed_by_return(
         &kernel::Id,
         crate::accounting::settlements::DealKey,
     ),
+    credit: Option<crate::accounting::settlements::DealKey>,
     before: kernel::MomentBound,
     gross: Amount,
     date: kernel::Date,
 ) -> Result<Amount> {
-    let mut cover = super::cover::replay(
+    Ok(return_of(
         ctx,
         org,
-        super::OUT,
-        crate::typed::Ref::new(*counterparty),
-        crate::typed::Ref::new(*contract),
+        (Ref::new(*counterparty), Ref::new(*contract), invoice),
+        credit,
         before,
-    )?;
-    let card = ctx.catalog_item_opt(counterparty)?;
-    let refund_first = super::cover::refund_first(card.as_ref().map(|c| &c.data), date)?;
-    Ok(cover.give_back(invoice, gross, refund_first))
+        gross,
+        date,
+    )?
+    .advance)
 }
 
 /// Returns the part of a return of goods of `gross` (with VAT) that decreases the first event of
@@ -384,6 +388,7 @@ pub fn freed_by_return(
 /// ([`super::cover::Cover::value`]). That is the whole return unless the payments stay (a buyer who
 /// is not a VAT payer, п. 192.2 ПКУ: the cover drops only with the refund). The VAT of this part
 /// waits for the adjustment («зменшення»), and the VAT of the rest is the VAT of an advance again.
+/// `credit` is the deal the money is credited to ([`freed_by_return`]).
 pub fn return_decrease(
     ctx: &dyn crate::PostingReads,
     org: &kernel::Id,
@@ -392,25 +397,77 @@ pub fn return_decrease(
         &kernel::Id,
         crate::accounting::settlements::DealKey,
     ),
+    credit: Option<crate::accounting::settlements::DealKey>,
     before: kernel::MomentBound,
     gross: Amount,
     date: kernel::Date,
 ) -> Result<Amount> {
-    let mut cover = super::cover::replay(
+    Ok(return_of(
         ctx,
         org,
-        super::OUT,
-        crate::typed::Ref::new(*counterparty),
-        crate::typed::Ref::new(*contract),
+        (Ref::new(*counterparty), Ref::new(*contract), invoice),
+        credit,
         before,
-    )?;
-    let card = ctx.catalog_item_opt(counterparty)?;
+        gross,
+        date,
+    )?
+    .decrease)
+}
+
+/// What a return of goods does to the first event of its contract.
+struct ReturnOfGoods {
+    /// The decrease of the cover (п. 192.1 ПКУ).
+    decrease: Amount,
+    /// The new advance of the money credited to other supplies (п. 187.1 «а» ПКУ).
+    advance: Amount,
+}
+
+/// The two events of a return of `gross` on the cover before `before` ([`freed_by_return`],
+/// [`return_decrease`]). The payment of a buyer who is not a VAT payer only moves between the deals
+/// (п. 192.2 ПКУ), so its two events are one.
+fn return_of(
+    ctx: &dyn crate::PostingReads,
+    org: &kernel::Id,
+    (counterparty, contract, invoice): (
+        Ref<Counterparty>,
+        Ref<Contract>,
+        crate::accounting::settlements::DealKey,
+    ),
+    credit: Option<crate::accounting::settlements::DealKey>,
+    before: kernel::MomentBound,
+    gross: Amount,
+    date: kernel::Date,
+) -> Result<ReturnOfGoods> {
+    let mut cover = super::cover::replay(ctx, org, super::OUT, counterparty, contract, before)?;
+    let card = ctx.catalog_item_opt(&counterparty.id())?;
     let refund_first = super::cover::refund_first(card.as_ref().map(|c| &c.data), date)?;
     let was = cover.value();
-    let _freed = cover.give_back(invoice, gross, refund_first);
-    Ok((was - cover.value())
-        .max_of(Amount::ZERO)
-        .min_of(gross.abs()))
+    let parts = cover.give_back_parts(invoice, gross, refund_first);
+    let returned = cover.value();
+    let freed: Vec<(Option<kernel::Id>, Amount)> = parts
+        .into_iter()
+        .map(|p| (p.0, cover.money_of_return(p, refund_first)))
+        .collect();
+    let Some(credit) = credit else {
+        return Ok(ReturnOfGoods {
+            decrease: (was - returned).max_of(Amount::ZERO).min_of(gross.abs()),
+            advance: if refund_first {
+                Amount::ZERO
+            } else {
+                freed.iter().map(|(_, a)| *a).sum()
+            },
+        });
+    };
+    let _paid = cover.credit_return(&freed, credit);
+    let (left, advance) = if refund_first {
+        (cover.value(), Amount::ZERO)
+    } else {
+        (returned, (cover.value() - returned).max_of(Amount::ZERO))
+    };
+    Ok(ReturnOfGoods {
+        decrease: (was - left).max_of(Amount::ZERO).min_of(gross.abs()),
+        advance,
+    })
 }
 
 /// Returns the part of a refund of `gross` to a buyer that decreases the first event of the
@@ -671,6 +728,18 @@ impl AdvanceVatBalance {
 
     pub fn vat(self) -> Amount {
         self.vat
+    }
+
+    /// The balance less a part of the advance `advance` with its VAT `vat`; an unknown one stays
+    /// unknown.
+    pub fn without(self, vat: Amount, advance: Amount) -> Self {
+        if self.vat.is_zero() {
+            return self;
+        }
+        AdvanceVatBalance {
+            vat: self.vat - vat,
+            advance: self.advance - advance,
+        }
     }
 }
 

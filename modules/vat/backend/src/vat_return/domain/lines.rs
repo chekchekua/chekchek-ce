@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::vat::VatRate;
-use kernel::{Form, FormLine};
-use regforms::forms::{Dec0, J0200126, Tag};
+use module_sdk_ledger::kernel::{Form, FormLine};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::xml::forms::{Dec0, J0200126, Tag};
 
 use crate::registers::vat_invoices::InvoiceBasis;
 
@@ -28,10 +28,15 @@ pub type Line = FormLine<VatReturn>;
 /// The codes of the lines in the order of the form.
 pub const CODES: &[&str] = &[
     "1.1", "1.2", "1.3", "2.1", "2.2", "2.3.1", "2.3.2", "2.3.3", "3", "4.1", "4.1.1", "4.2",
-    "4.2.1", "4.3", "4.3.1", "5", "5.1", "5.1.1", "6.1", "6.2", "7.1", "9", "10.1", "10.2", "10.3",
-    "10.4", "11.1", "11.2", "11.3", "13.1", "13.2", "14", "15", "16", "16.1", "16.2", "17", "18",
-    "19", "19.1", "20", "20.1", "20.2", "20.2.1", "20.2.2", "20.3", "21",
+    "4.2.1", "4.3", "4.3.1", "5", "5.1", "5.1.1", "6.1", "6.2", "7.1", "7.1.1", "7.2.1", "7.2.2",
+    "7.2.3", "9", "10.1", "10.2", "10.3", "10.4", "11.1", "11.2", "11.3", "11.4", "13.1", "13.2",
+    "14", "15", "16", "16.1", "16.2", "17", "18", "19", "19.1", "20", "20.1", "20.2", "20.2.1",
+    "20.2.2", "20.3", "21",
 ];
+
+/// The label of the service field of line 19.1 (Порядок № 21 розд. V п. 5 пп. 2): the amount it is
+/// compared with, not the line itself.
+pub const SEA_FIELD_LABEL: &str = "Службове поле (графа 3): сума за п. 200¹.3 ПКУ на момент подання. До формули рядка 20 не входить";
 
 pub const L1_1: Line = FormLine::of("1.1");
 pub const L1_2: Line = FormLine::of("1.2");
@@ -54,6 +59,10 @@ pub const L5_1_1: Line = FormLine::of("5.1.1");
 pub const L6_1: Line = FormLine::of("6.1");
 pub const L6_2: Line = FormLine::of("6.2");
 pub const L7_1: Line = FormLine::of("7.1");
+pub const L7_1_1: Line = FormLine::of("7.1.1");
+pub const L7_2_1: Line = FormLine::of("7.2.1");
+pub const L7_2_2: Line = FormLine::of("7.2.2");
+pub const L7_2_3: Line = FormLine::of("7.2.3");
 pub const L9: Line = FormLine::of("9");
 pub const L10_1: Line = FormLine::of("10.1");
 pub const L10_2: Line = FormLine::of("10.2");
@@ -62,6 +71,7 @@ pub const L10_4: Line = FormLine::of("10.4");
 pub const L11_1: Line = FormLine::of("11.1");
 pub const L11_2: Line = FormLine::of("11.2");
 pub const L11_3: Line = FormLine::of("11.3");
+pub const L11_4: Line = FormLine::of("11.4");
 pub const L13_1: Line = FormLine::of("13.1");
 pub const L13_2: Line = FormLine::of("13.2");
 pub const L14: Line = FormLine::of("14");
@@ -276,9 +286,40 @@ pub const LINES: &[LineDef] = &[
         tag_vat: Some(J0200126::R71GB),
         source: Source::Leaf,
     },
+    // Порядок № 21, розд. V п. 3 пп. 8 (ред. наказу № 400): 7.1.1 «(з рядка 7.1)» — коригування за
+    // нульовою ставкою; 7.2.1–7.2.3 — коригування за операціями з вивезення окремих видів товарів у
+    // випадках пп. 97.4 п. 97 підрозд. 2 розд. XX ПКУ, за ставкою 0 %, основною і 14 %
+    LineDef {
+        line: L7_1_1,
+        label: "З рядка 7.1 — коригування обсягів операцій, що оподатковуються за нульовою ставкою",
+        tag_base: Some(J0200126::R711GA),
+        tag_vat: None,
+        source: Source::Leaf,
+    },
+    LineDef {
+        line: L7_2_1,
+        label: "Коригування за вивезенням окремих видів товарів у митному режимі експорту: за нульовою ставкою (пп. 97.4 п. 97 підрозд. 2 розд. XX ПКУ)",
+        tag_base: Some(J0200126::R721GA),
+        tag_vat: None,
+        source: Source::Leaf,
+    },
+    LineDef {
+        line: L7_2_2,
+        label: "Коригування за вивезенням окремих видів товарів у митному режимі експорту: за основною ставкою (пп. 97.4 п. 97 підрозд. 2 розд. XX ПКУ)",
+        tag_base: Some(J0200126::R722GA),
+        tag_vat: Some(J0200126::R722GB),
+        source: Source::Leaf,
+    },
+    LineDef {
+        line: L7_2_3,
+        label: "Коригування за вивезенням окремих видів товарів у митному режимі експорту: за ставкою 14 % (пп. 97.4 п. 97 підрозд. 2 розд. XX ПКУ)",
+        tag_base: Some(J0200126::R723GA),
+        tag_vat: Some(J0200126::R723GB),
+        source: Source::Leaf,
+    },
     LineDef {
         line: L9,
-        label: "Усього податкових зобов'язань (р. 1.1 + 1.2 + 1.3 + 4.1 + 4.1.1 + 4.2 + 4.2.1 + 4.3 + 4.3.1 + 6.1 + 6.2 + 7.1)",
+        label: "Усього податкових зобов'язань (р. 1.1 + 1.2 + 1.3 + 2.3.2 + 2.3.3 + 4.1 + 4.1.1 + 4.2 + 4.2.1 + 4.3 + 4.3.1 + 6.1 + 6.2 + 7.1 + 7.2.2 + 7.2.3)",
         tag_base: None,
         tag_vat: Some(J0200126::R90GB),
         source: Source::Total(Total::R9),
@@ -330,6 +371,13 @@ pub const LINES: &[LineDef] = &[
         label: "Ввезення товарів за ставкою 14 %",
         tag_base: Some(J0200126::R113GA),
         tag_vat: Some(J0200126::R113GB),
+        source: Source::Leaf,
+    },
+    LineDef {
+        line: L11_4,
+        label: "Ввезення товарів без податку на додану вартість (митні декларації)",
+        tag_base: Some(J0200126::R114GA),
+        tag_vat: None,
         source: Source::Leaf,
     },
     LineDef {
@@ -404,7 +452,7 @@ pub const LINES: &[LineDef] = &[
     },
     LineDef {
         line: L19_1,
-        label: "Перевищення від'ємного значення над сумою за п. 200¹.3 ПКУ (графа 3 — сума за п. 200¹.3 на момент подання)",
+        label: "Перевищення від'ємного значення над сумою за п. 200¹.3 ПКУ (графа 3 — сума за п. 200¹.3 на момент подання, службове поле)",
         tag_base: Some(J0200126::R191G3),
         tag_vat: Some(J0200126::R191GB),
         source: Source::Total(Total::R19_1),
@@ -476,6 +524,7 @@ pub fn leaves() -> impl Iterator<Item = &'static Line> {
 /// Lines of the liabilities summed into line 9 (column B; the XSD formula of `R90GB`).
 pub(crate) const LIABILITIES: &[Line] = &[
     L1_1, L1_2, L1_3, L2_3_2, L2_3_3, L4_1, L4_1_1, L4_2, L4_2_1, L4_3, L4_3_1, L6_1, L6_2, L7_1,
+    L7_2_2, L7_2_3,
 ];
 /// Lines of the credit summed into line 17 (column B), line 16 apart.
 pub(crate) const CREDIT: &[Line] = &[
@@ -485,7 +534,7 @@ pub(crate) const CREDIT: &[Line] = &[
 /// turnovers of 641»: `Term::Lines` takes codes as text, and a test keeps the two equal.
 pub(crate) const SECTION_I_LINE_CODES: &[&str] = &[
     "1.1", "1.2", "1.3", "2.3.2", "2.3.3", "4.1", "4.1.1", "4.2", "4.2.1", "4.3", "4.3.1", "6.1",
-    "6.2", "7.1",
+    "6.2", "7.1", "7.2.2", "7.2.3",
 ];
 pub(crate) const SECTION_II_LINE_CODES: &[&str] = &[
     "10.1", "10.2", "10.3", "11.1", "11.2", "11.3", "13.1", "13.2", "14", "15",
@@ -581,8 +630,9 @@ pub fn in_line(basis: InvoiceBasis, rate: VatRate) -> Option<Line> {
 /// (пп. 7); of a п. 198.5 / 199.1 ПКУ tax invoice, to lines 4.1.1 / 4.2.1 / 4.3.1 (пп. 5); of the
 /// exempt rows of a «Без ПДВ» tax invoice, to line 5.1.1, together with lines 5 and 5.1 that it is
 /// part of ([`adjustment_lines`]; an advance «Без ПДВ» taken by goods with VAT leaves its tax
-/// invoice by an adjustment, −6 000,00 in lines 5, 5.1 and 5.1.1); the others go to line 7.1
-/// (пп. 8).
+/// invoice by an adjustment, −6 000,00 in lines 5, 5.1 and 5.1.1); a zero-rate supply, to line
+/// 7.1.1, together with line 7.1 that it is part of; the others go to line 7.1 (пп. 8). The
+/// adjustments of a type 22 tax invoice have lines of their own ([`special_export_line`]).
 pub fn adjustment_out_line(basis: InvoiceBasis, rate: VatRate) -> Line {
     use InvoiceBasis as B;
     use VatRate as R;
@@ -593,17 +643,33 @@ pub fn adjustment_out_line(basis: InvoiceBasis, rate: VatRate) -> Line {
         (B::NonBusiness, R::Twenty) => L4_1_1,
         (B::NonBusiness, R::Seven) => L4_2_1,
         (B::NonBusiness, R::Fourteen) => L4_3_1,
+        (_, R::ZeroExport | R::ZeroDomestic) => L7_1_1,
         // Every other basis and rate: «інші» adjustments (пп. 8).
         _ => L7_1,
     }
 }
 
+/// The line of an adjustment of a type 22 tax invoice (the export of separate kinds of goods) by the
+/// rate of its rows: Порядок № 21, розд. V п. 3 пп. 8, рядки 7.2.1–7.2.3. `None` for a rate such an
+/// export does not have.
+pub fn special_export_line(rate: VatRate) -> Option<Line> {
+    use VatRate as R;
+    match rate {
+        R::ZeroExport => Some(L7_2_1),
+        R::Twenty => Some(L7_2_2),
+        R::Fourteen => Some(L7_2_3),
+        R::Seven | R::ZeroDomestic | R::Exempt | R::NonPayer | R::NotObject => None,
+    }
+}
+
 /// The lines that an issued adjustment of `line` ([`adjustment_out_line`]) adds to: line 5.1.1 is
-/// part of line 5.1, which is part of line 5, so the adjustment adds to all three; any other adds
-/// only to its own.
+/// part of line 5.1, which is part of line 5, so the adjustment adds to all three; line 7.1.1 is
+/// part of line 7.1; any other adds only to its own.
 pub fn adjustment_lines(line: &Line) -> Vec<Line> {
     if *line == L5_1_1 {
         vec![L5, L5_1, L5_1_1]
+    } else if *line == L7_1_1 {
+        vec![L7_1, L7_1_1]
     } else {
         vec![line.clone()]
     }
@@ -628,17 +694,15 @@ pub fn adjustment_in_line(basis: InvoiceBasis, rate: VatRate) -> Line {
     }
 }
 
-/// Line of customs VAT by rate.
+/// The line of imported goods by the rate of their customs declaration; goods without VAT go to line
+/// 11.4 (Порядок № 21, розд. V п. 4 пп. 1).
 pub fn customs_line(rate: VatRate) -> Option<Line> {
     match rate {
         VatRate::Twenty => Some(L11_1),
         VatRate::Seven => Some(L11_2),
         VatRate::Fourteen => Some(L11_3),
-        VatRate::ZeroExport
-        | VatRate::ZeroDomestic
-        | VatRate::Exempt
-        | VatRate::NonPayer
-        | VatRate::NotObject => None,
+        VatRate::ZeroDomestic | VatRate::Exempt => Some(L11_4),
+        VatRate::ZeroExport | VatRate::NonPayer | VatRate::NotObject => None,
     }
 }
 
@@ -660,7 +724,7 @@ impl LineRef for Line {
 pub struct Figures {
     pub sums: BTreeMap<Line, (Amount, Amount)>,
     /// The remarks of the return, with catalogue codes.
-    pub notes: Vec<engine::notice::Notice>,
+    pub notes: Vec<module_sdk_ledger::notice::Notice>,
 }
 
 impl Figures {
@@ -716,7 +780,7 @@ pub fn rounding_bound() -> Amount {
 
 /// Rounds to whole hryvnias, half away from zero.
 pub fn round(a: Amount) -> Amount {
-    Amount::new(regforms::round_amount_uah(a))
+    Amount::new(module_sdk_ledger::xml::round_amount_uah(a))
 }
 
 /// The XML tag of a line column in the simplified view of earlier versions: `1.1` → `R011G3`
@@ -752,6 +816,10 @@ mod tests {
         assert_eq!(adjustment_out_line(B::Shipment, R::Twenty), L7_1);
         assert_eq!(adjustment_out_line(B::Payment, R::Exempt), L5_1_1);
         assert_eq!(adjustment_lines(&L5_1_1), vec![L5, L5_1, L5_1_1]);
+        assert_eq!(adjustment_out_line(B::Shipment, R::ZeroExport), L7_1_1);
+        assert_eq!(adjustment_lines(&L7_1_1), vec![L7_1, L7_1_1]);
+        assert_eq!(special_export_line(R::Fourteen), Some(L7_2_3));
+        assert_eq!(special_export_line(R::Seven), None);
         assert_eq!(adjustment_in_line(B::ReverseCharge, R::Twenty), L13_1);
         assert_eq!(adjustment_in_line(B::Other, R::Twenty), L14);
         assert_eq!(out_line(B::Shipment, R::ZeroExport), Some(L2_1));
@@ -763,7 +831,8 @@ mod tests {
         assert_eq!(in_line(B::ReverseCharge, R::Twenty), Some(L13_1));
         assert_eq!(in_line(B::Other, R::Exempt), Some(L10_4));
         assert_eq!(customs_line(R::Twenty), Some(L11_1));
-        assert_eq!(customs_line(R::Exempt), None);
+        assert_eq!(customs_line(R::Exempt), Some(L11_4));
+        assert_eq!(customs_line(R::NotObject), None);
     }
 
     #[test]
@@ -801,8 +870,10 @@ mod tests {
             assert!(!d.label.is_empty(), "{code}");
             assert!(d.tag_base.is_some() || d.tag_vat.is_some(), "{code}");
         }
-        // The export: + 2.2, 2.3.1, 2.3.2, 2.3.3; the change of the nomenclature: + 5.1.1.
-        assert_eq!(leaves().count(), 32);
+        // The export: + 2.2, 2.3.1, 2.3.2, 2.3.3; the change of the nomenclature: + 5.1.1; the
+        // adjustments of the zero rate and of the export of separate goods: + 7.1.1, 7.2.1, 7.2.2,
+        // 7.2.3; the imported goods without VAT: + 11.4.
+        assert_eq!(leaves().count(), 37);
         let codes = |l: &[Line]| l.iter().map(|l| l.as_str().to_string()).collect::<Vec<_>>();
         assert_eq!(codes(LIABILITIES), SECTION_I_LINE_CODES);
         assert_eq!(codes(CREDIT), SECTION_II_LINE_CODES);

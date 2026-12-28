@@ -25,8 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
 use crate::documents::retail_sales_report::ZReportHeader;
 
@@ -42,7 +42,7 @@ fn shift_of(d: &Document) -> (String, i64) {
         h.shift_number.unwrap_or(0),
     )
 }
-use engine::{
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -74,7 +74,10 @@ fn z_reports(ctx: &ReadCtx<'_>, org: &Id, to: Date) -> Result<Vec<Document>> {
 /// The working days strictly between two Z-reports of one PRRO whose shift numbers skip a number:
 /// the days of the shifts whose Z-reports are missing (`zs` holds every Z-report of the store
 /// through the month, in any order).
-fn days_of_missed_shifts(cal: &engine::calendar::NormCalendar, zs: &[&Document]) -> BTreeSet<Date> {
+fn days_of_missed_shifts(
+    cal: &module_sdk_ledger::calendar::NormCalendar,
+    zs: &[&Document],
+) -> BTreeSet<Date> {
     let mut by_prro: BTreeMap<String, Vec<(i64, Date)>> = BTreeMap::new();
     for d in zs {
         let (prro, number) = shift_of(d);
@@ -91,7 +94,7 @@ fn days_of_missed_shifts(cal: &engine::calendar::NormCalendar, zs: &[&Document])
             if b <= a + 1 {
                 continue;
             }
-            let mut day = kernel::dates::next_day(from);
+            let mut day = module_sdk_ledger::kernel::dates::next_day(from);
             while day < to {
                 if cal.is_working_day(day) {
                     out.insert(day);
@@ -124,7 +127,7 @@ fn missing_days(
         .collect();
     let days: BTreeSet<Date> = own.iter().map(|d| d.date).collect();
     let last = period.last_day().min(ctx.today());
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
+    let cal = module_sdk_ledger::calendar::NormCalendar::load(ctx)?;
     let missing: Vec<Date> = days_of_missed_shifts(&cal, &own)
         .into_iter()
         .filter(|d| period.contains(*d) && *d <= last && !days.contains(d))
@@ -132,7 +135,10 @@ fn missing_days(
     if missing.is_empty() {
         return Ok(());
     }
-    let list: Vec<String> = missing.iter().map(|d| kernel::format_date_ua(*d)).collect();
+    let list: Vec<String> = missing
+        .iter()
+        .map(|d| module_sdk_ledger::kernel::format_date_ua(*d))
+        .collect();
     out.push(
         Finding::new(format!(
             "Магазин «{}» (ПРРО {}): немає Z-звітів за робочі дні {}",
@@ -278,7 +284,7 @@ impl Invariant for ZComplete {
         area: &Area,
         out: &mut Vec<Finding>,
     ) -> Result<()> {
-        for (period, _) in engine::closing::closing_months_in(ctx, org, area)? {
+        for (period, _) in module_sdk_ledger::closing::closing_months_in(ctx, org, area)? {
             Self::month(ctx, org, period, out)?;
         }
         Ok(())

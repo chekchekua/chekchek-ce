@@ -5,8 +5,8 @@
 //! allocated ones to 23 and the unallocated fixed ones to 90 (НП(С)БО 16 п. 11, 16). The step
 //! `production.final_check` calls this rule (one check, one rule).
 
-use engine::prelude::*;
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{
     Area, Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RuleMeta,
 };
 
@@ -16,7 +16,7 @@ use super::json_of;
 use crate::closing::{link_card, money};
 use crate::domain::calc::Sub;
 use crate::registers;
-use engine::acc;
+use module_sdk_ledger::acc;
 
 /// The key of a finding: the division, the article of 91, the month.
 #[derive(Serialize)]
@@ -104,20 +104,20 @@ impl Invariant for OverheadFullyAllocated {
                         article.as_deref().map(|x| ctx.name(x)).unwrap_or_default()
                     ))
                     .fix("Перевірте проводки на 91 після закриття і перезакрийте місяць")
-                    .link(link_card(org, period, acc::OVERHEADS.code(), None))
+                    .link(link_card(org, period, acc::OVERHEADS.code(), None)?)
                     .at(period.last_day())
                     .key(json_of(&OverheadKey {
                         division: d,
                         article,
                         month: period.to_string(),
-                    }))
+                    })?)
                     .magnitude(a.decimal().abs())
                     .details(json_of(&OverheadDetails {
                         division: d,
                         article,
                         balance: *a,
                         month: period.to_string(),
-                    })),
+                    })?),
                 );
             }
         }

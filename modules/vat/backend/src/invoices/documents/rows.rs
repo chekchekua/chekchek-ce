@@ -2,18 +2,17 @@
 //! metadata, recalculation, validation and the details that ЄРПН requires. The sums by rate are
 //! computed by pure functions ([`crate::domain::rows`]).
 
-use engine::assets::FixedAsset;
-use engine::core_catalogs::{Item, ItemData, ItemKind, Unit, VAT_RATES};
-use engine::meta::Condition;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{
+use module_sdk_ledger::assets::FixedAsset;
+use module_sdk_ledger::core_catalogs::{ContractData, Item, ItemData, ItemKind, Unit, VAT_RATES};
+use module_sdk_ledger::kernel::{GrossAmount, NetAmount, ROUNDING, VatSplit};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{
     DocFields, DocTables, DocTotals, FieldId, FieldName, FieldSet, FieldValue, LineRef, Ref,
     TypedRow,
 };
-use engine::vat::VatRate;
-use kernel::values::unit_codes::{UnitCodeKind, UnitCodes};
-use kernel::{GrossAmount, NetAmount, VatSplit};
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::benefits::{contract_benefit_code, item_benefit_code};
 
 use crate::domain::rows::{RateSums, code_is_well_formed, sums_by_vat_rate, tolerance};
 use crate::invoices::documents::TAX_ADJUSTMENT;
@@ -21,6 +20,7 @@ use crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader;
 use crate::invoices::documents::tax_invoice::TaxInvoiceHeader;
 use crate::model::codes::{AdjustmentReason, FirstEvent, RowReason};
 use crate::model::reasons::ReasonType;
+use crate::rules::VatNotice;
 
 /// Name of the table part with goods and services.
 pub const ROWS: &str = InvoiceTables::F.goods.name();
@@ -100,23 +100,6 @@ pub struct InvoiceRow {
     pub vat: Amount,
     #[field(label = "Сума з ПДВ", read_only, default)]
     pub total: GrossAmount,
-    /// The VIN codes or IMEI of the units of the row (пп. «е» п. 201.1 ПКУ;
-    /// [`crate::invoices::documents::unit_codes`]): shown while the goods of a row need them
-    /// (`unitCodesShown` of the header of a tax invoice or an adjustment).
-    #[field(
-        label = "VIN / IMEI",
-        hint = "VIN-код кожного транспортного засобу (17 знаків) або IMEI кожного телефона (15 цифр) — через кому; кілька IMEI одного телефона — через «/» (пп. «е» п. 201.1 ПКУ). Друкуються й передаються в графі 2 після опису товару",
-        visible_when(Condition::field_in(TaxInvoiceHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes: Option<UnitCodes>,
-    /// The accountant confirms the codes of the row that have neither the format of a VIN nor
-    /// of an IMEI.
-    #[field(
-        label = "Нестандартні коди підтверджено",
-        hint = "Позначте, якщо VIN-код чи IMEI справді не має стандартного формату: старий чи саморобний транспортний засіб, телефон з нестандартним IMEI",
-        visible_when(Condition::field_in(TaxInvoiceHeader::F.unit_codes_shown, &["true"]))
-    )]
-    pub unit_codes_confirmed: bool,
 }
 
 impl InvoiceRow {
@@ -128,7 +111,7 @@ impl InvoiceRow {
 
     /// The price of the row (графа 7), zero when blank.
     pub fn unit_price(&self) -> InvoicePrice {
-        // saturate: a blank of a row of a tax invoice is zero, as the form shows it (an advance has no quantity or price: Порядок № 1307 п. 16, графи 5–7)
+        // saturate: as the quantity
         self.price.unwrap_or(InvoicePrice::ZERO)
     }
 
@@ -185,7 +168,7 @@ pub struct IncomingInvoiceTables {
 /// ([`crate::invoices::documents::tax_adjustment::groups::current_lines`]; Порядок № 1307 п. 23).
 pub struct TaxInvoiceLine;
 
-impl engine::typed::LineSpace for TaxInvoiceLine {
+impl module_sdk_ledger::typed::LineSpace for TaxInvoiceLine {
     const ROW: &'static str = "рядок податкової накладної";
 }
 
@@ -225,6 +208,12 @@ pub struct AdjustmentRow {
         hint = "Новий рядок з виправленими показниками отримує номер, якого не було в ПН (п. 23 Порядку № 1307)"
     )]
     pub new_line: Option<i64>,
+    #[field(
+        label = "Опис після коригування",
+        read_only,
+        hint = "Опис нового рядка (зі знаком «+»), якщо опис у рядку розрахунку змінено вручну; інакше новий рядок має опис рядка ПН"
+    )]
+    pub description_after: Option<String>,
     #[field(label = "Кількість після коригування", read_only)]
     pub qty_after: Option<InvoiceQty>,
     #[field(label = "Ціна після коригування", read_only)]
@@ -260,9 +249,9 @@ pub struct InvoiceTotals {
 impl InvoiceTotals {
     /// The labels of the totals (`meta.documentTypes[].totalLabels`).
     pub const LABELS: [(&'static str, &'static str); 4] = [
-        engine::meta::total_labels::AMOUNT,
-        engine::meta::total_labels::VAT,
-        engine::meta::total_labels::TOTAL,
+        module_sdk_ledger::meta::total_labels::AMOUNT,
+        module_sdk_ledger::meta::total_labels::VAT,
+        module_sdk_ledger::meta::total_labels::TOTAL,
         ("vatRounding", "Округлення ПДВ"),
     ];
 }
@@ -369,15 +358,16 @@ impl InvoiceQty {
     }
 }
 
-pub use kernel::{InvoicePrice, PRICE_MAX_SCALE};
+pub use module_sdk_ledger::kernel::{InvoicePrice, PRICE_MAX_SCALE};
 
-impl engine::typed::FieldValue for InvoiceQty {
-    const KINDS: &'static [engine::meta::FieldKind] = &[engine::meta::FieldKind::Decimal];
+impl module_sdk_ledger::typed::FieldValue for InvoiceQty {
+    const KINDS: &'static [module_sdk_ledger::meta::FieldKind] =
+        &[module_sdk_ledger::meta::FieldKind::Decimal];
     fn field_meta(name: &str, label: &str) -> FieldMeta {
         FieldMeta::decimal(name, label)
     }
     fn read_value(key: &str, v: Option<&Value>) -> Result<Option<Self>> {
-        Ok(engine::fields::value::opt_decimal(key, v)?.map(InvoiceQty::of))
+        Ok(module_sdk_ledger::fields::value::opt_decimal(key, v)?.map(InvoiceQty::of))
     }
     fn write_value(&self) -> Value {
         Value::String(self.text())
@@ -394,8 +384,12 @@ pub fn row_amount(row: &Row) -> Result<Amount> {
 
 /// The VAT of a row (графа 11), zero when blank.
 pub fn row_vat(row: &Row) -> Result<Amount> {
-    // saturate: a row without VAT (exempt or not an object, a blank on the form) bears zero
-    Ok(row.read(InvoiceRow::F.vat)?.unwrap_or(Amount::ZERO))
+    row.read_or_default(InvoiceRow::F.vat)
+}
+
+/// The volume with VAT of a row: a blank volume or VAT adds nothing.
+pub fn row_gross(row: &Row) -> Result<Amount> {
+    Ok(row_amount(row)? + row_vat(row)?)
 }
 
 /// The code of the rate of a row (графа 8; blank — `""`).
@@ -409,8 +403,7 @@ pub fn row_rate_code(row: &Row) -> Result<String> {
 
 /// The quantity of a row (графа 6), zero when blank.
 pub fn row_qty(row: &Row) -> Result<InvoiceQty> {
-    // saturate: a blank of a row of a tax invoice is zero, as the form shows it (an advance has no quantity or price: Порядок № 1307 п. 16, графи 5–7)
-    Ok(row.read(InvoiceRow::F.qty)?.unwrap_or(InvoiceQty::ZERO))
+    row.read_or_default(InvoiceRow::F.qty)
 }
 
 /// The stored text of a quantity ([`InvoiceQty::text`]).
@@ -444,15 +437,15 @@ pub fn set<T: FieldValue>(row: &mut Row, field: FieldId<T, impl Sized>, value: T
 
 /// Writes a derived field of a row (the description, the code, the unit, the rate, the code of the
 /// benefit: [`super::derived`]) that the module deliberately takes from a base document, an import
-/// or a command. The field gets the mark «змінено вручну», so its rule does not derive it again
-/// (`engine::meta::derived::set_manual_value`).
+/// or a command. The field is marked as taken, so its rule does not derive it again while the item of
+/// the row stays (`module_sdk_ledger::meta::derived::set_taken_value`).
 pub fn set_taken<T: FieldValue>(row: &mut Row, field: FieldId<T, impl Sized>, value: T) {
-    engine::meta::derived::set_manual_value(row, field.name(), value.write_value());
+    module_sdk_ledger::meta::derived::set_taken_value(row, field.name(), value.write_value());
 }
 
 /// Marks the derived fields of a row copied from a base document (the description, the code, the
-/// unit, the rate, the code of the benefit: [`super::derived`]) as taken on purpose, with «змінено
-/// вручну», so the rules of the fields keep the values of the base document.
+/// unit, the rate, the code of the benefit: [`super::derived`]) as taken on purpose, so
+/// the rules of the fields keep the values of the base document.
 pub fn mark_taken(row: &mut Row) {
     let f = InvoiceRow::F;
     for field in [
@@ -462,8 +455,8 @@ pub fn mark_taken(row: &mut Row) {
         f.vat_rate.name(),
         f.benefit_code.name(),
     ] {
-        if !engine::fields::value::is_blank(row.get(field)) {
-            engine::meta::derived::set_manual(row, field, true);
+        if !module_sdk_ledger::fields::value::is_blank(row.get(field)) {
+            module_sdk_ledger::meta::derived::take(row, field);
         }
     }
 }
@@ -478,7 +471,7 @@ pub fn copy_field(from: &Row, to: &mut Row, field: FieldName) {
 
 /// [`copy_field`] into a blank field only.
 pub fn fill_field(from: &Row, to: &mut Row, field: FieldName) {
-    if engine::fields::value::is_blank(to.get(field.as_ref())) {
+    if module_sdk_ledger::fields::value::is_blank(to.get(field.as_ref())) {
         copy_field(from, to, field);
     }
 }
@@ -495,7 +488,7 @@ pub fn remove_fields(row: &mut Row, fields: &[FieldName]) {
 /// (`contract.vatBenefitCode` of a contract without VAT), or else of the item card; `None` if none
 /// of them names one.
 pub fn benefit_code_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     row: &Row,
 ) -> Result<Option<String>> {
@@ -510,11 +503,48 @@ pub fn benefit_code_of(
         .header
         .read(TaxInvoiceHeader::F.contract)?
         .map(|c| c.id());
-    if let Some(code) = engine::vat::benefits::contract_benefit_code(ctx, contract.as_ref())? {
+    if let Some(code) = contract_benefit_code(ctx, contract.as_ref())? {
         return Ok(Some(code));
     }
     match row.read(InvoiceRow::F.item)? {
-        Some(i) => engine::vat::benefits::item_benefit_code(ctx, &i.id()),
+        Some(i) => item_benefit_code(ctx, &i.id()),
+        None => Ok(None),
+    }
+}
+
+/// Whether a row of `doc` bears the conditional code of a benefit that the handbooks of the ДПС do
+/// not have yet: the form then names the norm of the exemption (Порядок № 1307 п. 16 пп. 7).
+pub fn names_exemption_norm(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<bool> {
+    for row in doc.rows(ROWS) {
+        if row.read(InvoiceRow::F.vat_rate)? == Some(VatRate::Exempt)
+            && benefit_code_of(ctx, doc, row)?.as_deref()
+                == Some(module_sdk_ledger::vat::VAT_BENEFIT_CONDITIONAL)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The norm of the exemption that the tax invoice `invoice` names (Порядок № 1307
+/// п. 16 пп. 7): its own field, or else the basis of the contract (`contract.vatExemptBasis`).
+pub fn exemption_norm(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    invoice: &Document,
+) -> Result<Option<String>> {
+    let filled =
+        |text: Option<String>| text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if let Some(own) = filled(invoice.header.read(TaxInvoiceHeader::F.benefit_norm)?) {
+        return Ok(Some(own));
+    }
+    let Some(contract) = invoice.header.read(TaxInvoiceHeader::F.contract)? else {
+        return Ok(None);
+    };
+    match ctx.catalog_item_opt(&contract.id())? {
+        Some(card) => Ok(filled(card.data.read(ContractData::F.vat_exempt_basis)?)),
         None => Ok(None),
     }
 }
@@ -524,10 +554,35 @@ pub fn is_service(item: &CatalogItem) -> Result<bool> {
     Ok(item.data.read(ItemData::F.kind)? == Some(ItemKind::Service))
 }
 
+/// «Обсяг постачання без ПДВ» typed in a row with a price: the volume stays and the quantity is
+/// recalculated, amount ÷ price (графа 6 of a part of a supply is a decimal fraction, up to 12
+/// decimals). The advance of 16 666,67 for a service of 150 000,00 is 0,111111133333 of it.
+/// Otherwise the recalculation would take the typed volume for a stale one and put quantity × price
+/// over it. A row without a price or a quantity keeps the volume anyway ([`recalc_row`]).
+pub fn follow_typed_volume(doc: &mut Document, changed: &[String]) -> Result<()> {
+    let f = InvoiceRow::F;
+    for (i, row) in doc.rows_mut(ROWS).iter_mut().enumerate() {
+        let path = format!("{ROWS}[{i}].{}", f.amount.name());
+        if !changed.contains(&path) || row.blank_at(f.qty) {
+            continue;
+        }
+        let (price, volume) = (row.read_or_default(f.price)?, row_amount(row)?);
+        if !price.is_positive() || !volume.is_positive() {
+            continue;
+        }
+        if !price.gives(volume, row_qty(row)?.value()) {
+            let share =
+                (volume.decimal() / price.value()).round_dp_with_strategy(QTY_MAX_SCALE, ROUNDING);
+            set(row, f.qty, InvoiceQty::of(share));
+        }
+    }
+    Ok(())
+}
+
 /// Recomputes one row: amount from price × quantity, VAT and total.
 /// The description, the code, the unit and the rate of the item are derived fields the platform
 /// fills before ([`super::derived`]).
-pub fn recalc_row(rates: &engine::vat::VatRates, row: &mut Row) -> Result<()> {
+pub fn recalc_row(rates: &module_sdk_ledger::vat::VatRates, row: &mut Row) -> Result<()> {
     recalc_row_of(rates, row, false)
 }
 
@@ -535,14 +590,17 @@ pub fn recalc_row(rates: &engine::vat::VatRates, row: &mut Row) -> Result<()> {
 /// the difference of two volumes, each rounded to kopecks, so of a fractional quantity it may be a
 /// kopeck off the product: 0,125 кг × 218,37 = 27,30 and × 200,03 = 25,00 — 2,30, while
 /// 0,125 × 18,34 = 2,29.
-fn recalc_row_of(rates: &engine::vat::VatRates, row: &mut Row, price_change: bool) -> Result<()> {
+fn recalc_row_of(
+    rates: &module_sdk_ledger::vat::VatRates,
+    row: &mut Row,
+    price_change: bool,
+) -> Result<()> {
     let f = InvoiceRow::F;
     let qty = row_qty(row)?;
     if !row.blank_at(f.qty) {
         set(row, f.qty, qty);
     }
-    // saturate: a blank of a row of a tax invoice is zero, as the form shows it (an advance has no quantity or price: Порядок № 1307 п. 16, графи 5–7)
-    let price = row.read(f.price)?.unwrap_or(InvoicePrice::ZERO);
+    let price = row.read_or_default(f.price)?;
     if qty.is_positive() && price.is_positive() {
         // While the price gives the volume of the primary document at its own precision
         // ([`InvoicePrice::gives`]), графа 10 keeps that volume. A volume that the price cannot
@@ -566,18 +624,20 @@ fn recalc_row_of(rates: &engine::vat::VatRates, row: &mut Row, price_change: boo
             );
         }
     }
-    let amount = row
-        .read(f.amount)?
-        // saturate: a blank amount in a row is zero, as the form shows it
-        .unwrap_or(NetAmount::from_amount(Amount::ZERO));
+    let amount = NetAmount::from_amount(row_amount(row)?);
     // A code that is not a rate is the error of the field.
     let rate = row.read(f.vat_rate)?;
-    // saturate: a row without a rate computes no VAT (the check names it)
-    let computed_vat = rate.map_or(Amount::ZERO, |r| rates.on_net(r, amount).vat());
-    let vat = match row.read(f.vat)? {
-        _ if !rate.is_some_and(VatRate::is_taxed) => Amount::ZERO,
-        Some(v) if (v - computed_vat).abs() <= tolerance() => v,
-        _ => computed_vat,
+    let stored_vat = row.read(f.vat)?;
+    // A row without a rate computes no VAT: the check of the row names the blank rate.
+    let vat = match rate.filter(|r| r.is_taxed()) {
+        Some(rate) => {
+            let computed = rates.on_net(rate, amount).vat();
+            match stored_vat {
+                Some(v) if (v - computed).abs() <= tolerance() => v,
+                Some(_) | None => computed,
+            }
+        }
+        None => Amount::ZERO,
     };
     set(row, f.amount, amount);
     set(row, f.vat, vat);
@@ -587,14 +647,11 @@ fn recalc_row_of(rates: &engine::vat::VatRates, row: &mut Row, price_change: boo
 
 /// The base and the VAT of the rows of a table: `(base without VAT, VAT, total)`.
 pub fn row_totals(rows: &[Row]) -> Result<(Amount, Amount, Amount)> {
-    let f = InvoiceRow::F;
     let mut net = Amount::ZERO;
     let mut vat = Amount::ZERO;
     for r in rows {
-        // saturate: a blank amount of a row adds zero, as the form shows it
-        net += r.read(f.amount)?.map_or(Amount::ZERO, NetAmount::amount);
-        // saturate: a row without VAT (exempt, not an object) adds zero
-        vat += r.read(f.vat)?.unwrap_or(Amount::ZERO);
+        net += row_amount(r)?;
+        vat += row_vat(r)?;
     }
     Ok((net, vat, net + vat))
 }
@@ -605,13 +662,7 @@ pub fn rate_sums(rows: &[Row]) -> Result<Vec<(VatRate, RateSums)>> {
     let f = InvoiceRow::F;
     let mut lines = Vec::with_capacity(rows.len());
     for r in rows {
-        lines.push((
-            r.read_req(f.vat_rate)?,
-            // saturate: a blank amount in a row is zero, as the form shows it
-            r.read(f.amount)?.map_or(Amount::ZERO, NetAmount::amount),
-            // saturate: a row without VAT (exempt, not an object) is zero
-            r.read(f.vat)?.unwrap_or(Amount::ZERO),
-        ));
+        lines.push((r.read_req(f.vat_rate)?, row_amount(r)?, row_vat(r)?));
     }
     Ok(sums_by_vat_rate(lines))
 }
@@ -639,8 +690,11 @@ pub fn zero_change_rows(doc: &mut Document) {
 }
 
 /// Recalculates all rows and the totals (`amount`, `vat`, `total`) of a document.
-pub fn recalc_document_rows(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+pub fn recalc_document_rows(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &mut Document,
+) -> Result<()> {
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let price_change = doc.doc_type == TAX_ADJUSTMENT
         && doc.header.read(TaxAdjustmentHeader::F.reason)? == Some(AdjustmentReason::Price);
     for row in doc.rows_mut(ROWS) {
@@ -657,11 +711,14 @@ pub fn recalc_document_rows(ctx: &dyn engine::BoundedReads, doc: &mut Document) 
 /// постачання, зазначених у рядках VI–VIII», so row III = row VI × 20 % (and likewise for 7 %, 14
 /// %), not the sum of the row VAT amounts rounded to kopecks (графа 11 takes up to 6 decimals). The
 /// rows keep their VAT in kopecks: the VAT of the rate is distributed over them by the largest
-/// remainder, the rule of the documents of the supply ([`engine::vat::math::by_lines`]). Every row
-/// is its base × rate rounded down or up (within [`tolerance`]), and rows whose rounded VATs
-/// already add up keep them. The totals stay the sums of the rows
+/// remainder, the rule of the documents of the supply ([`module_sdk_ledger::vat::math::by_lines`]).
+/// Every row is its base × rate rounded down or up (within [`tolerance`]), and rows whose rounded
+/// VATs already add up keep them. The totals stay the sums of the rows
 /// (`engine.document_lines_equal_totals`). Call this before the totals are taken.
-pub fn balance_vat_to_rate_totals(rates: &engine::vat::VatRates, doc: &mut Document) -> Result<()> {
+pub fn balance_vat_to_rate_totals(
+    rates: &module_sdk_ledger::vat::VatRates,
+    doc: &mut Document,
+) -> Result<()> {
     let f = InvoiceRow::F;
     let mut idx = Vec::new();
     let mut lines: Vec<(&'static str, Amount)> = Vec::new();
@@ -669,14 +726,17 @@ pub fn balance_vat_to_rate_totals(rates: &engine::vat::VatRates, doc: &mut Docum
         let Some(rate) = r.read(f.vat_rate)? else {
             continue;
         };
-        // saturate: a blank amount in a row is zero, as the form shows it
-        let amount = r.read(f.amount)?.map_or(Amount::ZERO, NetAmount::amount);
+        let amount = row_amount(r)?;
         if rate.is_taxed() && amount.is_positive() {
             idx.push(i);
             lines.push((rate.code(), amount));
         }
     }
-    let vats = engine::vat::math::by_lines(rates, engine::vat::math::LinesBase::Net, &lines);
+    let vats = module_sdk_ledger::vat::math::by_lines(
+        rates,
+        module_sdk_ledger::vat::math::LinesBase::Net,
+        &lines,
+    );
     let rows = doc.rows_mut(ROWS);
     for ((i, (_, amount)), vat) in idx.into_iter().zip(lines).zip(vats) {
         if let Some(row) = rows.get_mut(i) {
@@ -699,10 +759,10 @@ pub fn balance_vat_to_rate_totals(rates: &engine::vat::VatRates, doc: &mut Docum
 /// event posts them itself (`vat.tax_invoice::post`), so 641 stays equal to the invoices of the
 /// declaration.
 pub fn recalc_issued_invoice_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
 ) -> Result<()> {
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     for row in doc.rows_mut(ROWS) {
         recalc_row(&rates, row)?;
     }
@@ -734,9 +794,9 @@ pub fn recalc_issued_invoice_rows(
 pub const VAT_ROUNDING: &str = InvoiceTotals::F.vat_rounding.name();
 
 /// Row checks shared by all document types, on the rows of a document read as a draft
-/// (`engine::typed::DocDraft`: an incoming invoice or an adjustment passes the [`InvoiceRow`] of
-/// its row, `line`). The paths are `goods[i].field`, and the texts read «Товари / послуги, рядок N:
-/// …».
+/// (`module_sdk_ledger::typed::DocDraft`: an incoming invoice or an adjustment passes the
+/// [`InvoiceRow`] of its row, `line`). The paths are `goods[i].field`, and the texts read «Товари /
+/// послуги, рядок N: …».
 pub fn check_rows<'a>(
     rows: impl ExactSizeIterator<Item = &'a <InvoiceRow as FieldSet>::Draft>,
     errors: &mut Vec<FieldError>,
@@ -753,6 +813,36 @@ pub enum Change {
     /// The rows of a change of the nomenclature (code 104). Each row has its own sign: the row of
     /// the tax invoice «−», the new rows «+». The VAT of a row has the sign of its volume.
     Signed,
+}
+
+/// A row of a change of the nomenclature ([`Change::Signed`]): a volume other than zero and a VAT
+/// of the same sign.
+fn check_signs(i: usize, row: &<InvoiceRow as FieldSet>::Draft, errors: &mut Vec<FieldError>) {
+    let (goods, f) = (InvoiceTables::F.goods, InvoiceRow::F);
+    // A blank volume or VAT means there is none, so it counts as zero.
+    let amount = match row.amount {
+        Some(a) => a.amount(),
+        None => Amount::ZERO,
+    };
+    let vat = match row.vat {
+        Some(v) => v,
+        None => Amount::ZERO,
+    };
+    if amount.is_zero() {
+        errors.push(goods.row_error(
+            i,
+            f.amount,
+            "обсяг рядка не може бути нульовим: рядок податкової накладної — зі знаком «−», новий рядок — зі знаком «+»",
+        ));
+    } else if (vat.is_negative() && amount.is_positive())
+        || (vat.is_positive() && amount.is_negative())
+    {
+        errors.push(goods.row_error(
+            i,
+            f.vat,
+            "ПДВ рядка має той самий знак, що й обсяг: рядок податкової накладної — обидва зі знаком «−», новий рядок — обидва зі знаком «+»",
+        ));
+    }
 }
 
 /// [`check_rows`] with the change the rows hold.
@@ -773,30 +863,7 @@ pub fn check_rows_of<'a>(
             errors.push(goods.row_error(i, f.amount, "обсяг постачання має бути більшим за нуль"));
         }
         if change == Change::Signed {
-            // A blank volume or VAT means there is none, so it counts as zero.
-            let amount = match row.amount {
-                Some(a) => a.amount(),
-                None => Amount::ZERO,
-            };
-            let vat = match row.vat {
-                Some(v) => v,
-                None => Amount::ZERO,
-            };
-            if amount.is_zero() {
-                errors.push(goods.row_error(
-                    i,
-                    f.amount,
-                    "обсяг рядка не може бути нульовим: рядок податкової накладної — зі знаком «−», новий рядок — зі знаком «+»",
-                ));
-            } else if (vat.is_negative() && amount.is_positive())
-                || (vat.is_positive() && amount.is_negative())
-            {
-                errors.push(goods.row_error(
-                    i,
-                    f.vat,
-                    "ПДВ рядка має той самий знак, що й обсяг: рядок податкової накладної — обидва зі знаком «−», новий рядок — обидва зі знаком «+»",
-                ));
-            }
+            check_signs(i, row, errors);
         }
         // A blank quantity means there is none (a service, or an amount without a quantity).
         if row.qty.is_some_and(InvoiceQty::is_negative) {
@@ -854,10 +921,14 @@ pub fn check_rows_of<'a>(
                     f.benefit_code,
                     "код пільги має містити лише цифри",
                 ));
-            } else if !engine::vat::is_vat_benefit_code(benefit) {
+            } else if !module_sdk_ledger::vat::is_vat_benefit_code(benefit) {
                 // The same benefit code from Довідник пільг goes into column 9 of the ПН and into
                 // column 3 of table 2 of Д4.
-                errors.push(goods.row_error(i, f.benefit_code, engine::vat::VAT_BENEFIT_CODE_TEXT));
+                errors.push(goods.row_error(
+                    i,
+                    f.benefit_code,
+                    module_sdk_ledger::vat::VAT_BENEFIT_CODE_TEXT,
+                ));
             }
         }
     }
@@ -877,21 +948,15 @@ pub enum Requisite {
     /// unit of a service (unverified: whether these графи are mandatory for such services). Only a
     /// warning: the ЄРПН simulator does not reject a document for it.
     Unit,
-    /// The VIN code or the IMEI of every unit of the goods that the list of the core names (пп. «е»
-    /// п. 201.1 ПКУ from 01.01.2027, [`crate::invoices::documents::unit_codes`]). Only a warning:
-    /// Порядок № 1307 does not yet say whether ЄРПН rejects a document without it (unverified:
-    /// check with the new redaction of the Порядок).
-    UnitCodes(UnitCodeKind),
 }
 
 impl Requisite {
     /// The catalogue code of the warning for a document that lacks this detail.
-    pub fn notice(self) -> crate::rules::VatNotice {
-        use crate::rules::VatNotice;
+    pub fn notice(self) -> VatNotice {
+        use VatNotice;
         match self {
             Requisite::ProductCode => VatNotice::ProductCodeMissing,
             Requisite::Unit => VatNotice::UnitMissing,
-            Requisite::UnitCodes(_) => VatNotice::UnitCodesMissing,
         }
     }
 
@@ -914,7 +979,6 @@ impl Missing {
         let f = match self.requisite {
             Requisite::ProductCode => InvoiceRow::F.uktzed.name(),
             Requisite::Unit => InvoiceRow::F.unit.name(),
-            Requisite::UnitCodes(_) => InvoiceRow::F.unit_codes.name(),
         };
         format!("{ROWS}[{}].{f}", self.row)
     }
@@ -929,9 +993,6 @@ impl Missing {
             Requisite::Unit => format!(
                 "Товари / послуги, рядок {n}: не зазначено одиницю виміру (графа 4 ПН, п. 16 пп. 3 Порядку № 1307). Заповніть її в рядку або в картці номенклатури"
             ),
-            Requisite::UnitCodes(kind) => {
-                crate::invoices::documents::unit_codes::missing_text(self.row, kind)
-            }
         }
     }
 }
@@ -942,11 +1003,13 @@ impl Missing {
 /// with an error in the УКТ ЗЕД code (п. 201.10 ПКУ), so it is an error before the registration. A
 /// consolidated tax invoice by tax invoices (п. 16 Порядку № 1307) carries no codes.
 pub fn check_codes<'a>(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     rows: impl Iterator<Item = &'a <InvoiceRow as FieldSet>::Draft>,
     errors: &mut Vec<FieldError>,
 ) -> Result<()> {
     use crate::domain::rows::{CodeBreach, FullCode, code_requirement};
+    use crate::extensions::item::CardCode;
+
     let (goods, f) = (InvoiceTables::F.goods, InvoiceRow::F);
     for (i, row) in rows.enumerate() {
         let card = match row.item {
@@ -954,21 +1017,9 @@ pub fn check_codes<'a>(
             None => None,
         };
         let card = card.as_ref();
-        // The code of the card: the ДКПП code of a service when it has one, else the УКТ ЗЕД one.
-        let (service, card_code) = match card {
-            Some(c) => {
-                let service = c.data.read(ItemData::F.kind)? == Some(ItemKind::Service);
-                let dkpp = c
-                    .data
-                    .read(ItemData::F.dkpp)?
-                    .filter(|d| !d.trim().is_empty());
-                let code = match (service, dkpp) {
-                    (true, Some(d)) => Some(d),
-                    (true, None) | (false, _) => c.data.read(ItemData::F.uktzed)?,
-                };
-                (service, code)
-            }
-            None => (false, None),
+        let card_code = match card {
+            Some(c) => CardCode::of(c)?,
+            None => CardCode::default(),
         };
         let own = row
             .uktzed
@@ -976,37 +1027,15 @@ pub fn check_codes<'a>(
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .map(str::to_string);
-        let code = match own.or(card_code) {
-            Some(c) => c.trim().to_string(),
-            None => String::new(),
-        };
-        // A mark of the card: blank means not set, and a value that is not a mark is an error of
-        // the field.
-        let full = if service {
-            None
-        } else if card
-            .map(|c| c.data.flag_at(ItemData::F.imported))
-            .transpose()?
-            == Some(true)
-        {
-            Some(FullCode::Imported)
-        } else if card
-            .map(|c| {
-                c.data
-                    .flag_at(crate::extensions::item::VatOnItem::F.excise_goods)
-            })
-            .transpose()?
-            == Some(true)
-        {
-            Some(FullCode::Excise)
-        } else {
-            None
+        // A row and a card without a code are named by the warning about missing details.
+        let Some(code) = own.or(card_code.code) else {
+            continue;
         };
         let name = match card {
             Some(c) => c.name.clone(),
             None => String::new(),
         };
-        let text = match code_requirement(&code, full) {
+        let text = match code_requirement(&code, card_code.full) {
             None => continue,
             Some(CodeBreach::ShortDkpp) => format!(
                 "код послуги за ДКПП — не менше ніж чотири перші цифри (пп. «і» п. 201.1 ПКУ). Зараз: {code}"
@@ -1033,11 +1062,18 @@ pub fn check_codes<'a>(
 /// ([`crate::invoices::registers::erpn::simulator`]) and the check of the J1201016 / J1201216 files
 /// (`regforms.preview`). The code of a row is the one its file carries: the row's own code or that
 /// of the item card ([`crate::invoices::regforms::codes_of`]).
-pub fn missing_requisites(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Missing>> {
+pub fn missing_requisites(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Missing>> {
     let mut out = Vec::new();
     // A consolidated tax invoice of п. 11 Порядку № 1307 (except type 13) has no codes and no units
     // (п. 16), and an adjustment to it repeats its rows (п. 21, 23).
     if rows_by_invoices(ctx, doc)? {
+        return Ok(out);
+    }
+    // Neither has a tax invoice of type 15 (п. 15, 16), nor an adjustment to it.
+    if of_excess(ctx, &doc.header)? {
         return Ok(out);
     }
     for (i, row) in doc.rows(ROWS).iter().enumerate() {
@@ -1055,16 +1091,54 @@ pub fn missing_requisites(ctx: &dyn engine::BoundedReads, doc: &Document) -> Res
             });
         }
     }
-    // The VIN codes or IMEI of the units (пп. «е» п. 201.1 ПКУ).
-    for (row, m) in crate::invoices::documents::unit_codes::missing(ctx, doc)? {
-        if let crate::invoices::documents::unit_codes::Missing::Codes(kind) = m {
-            out.push(Missing {
-                row,
-                requisite: Requisite::UnitCodes(kind),
-            });
-        }
-    }
     Ok(out)
+}
+
+/// Whether `header` is that of a tax invoice of type 15, drawn up for the excess of the taxable base
+/// over the price of the supply (п. 188.1, 189 ПКУ), or of an adjustment to one (`taxInvoice`). «У
+/// разі складання податкових накладних, особливості заповнення яких викладені у пункті 15 цього
+/// Порядку, графи 3.1, 3.2.1, 3.2.2, 3.3, 4, 5, не заповнюються» (Порядок № 1307 п. 16); the
+/// quantity and the price (графи 6, 7) stay obligatory. An adjustment repeats the row of the
+/// invoice (п. 23).
+pub fn of_excess(ctx: &dyn module_sdk_ledger::BoundedReads, header: &Row) -> Result<bool> {
+    let excess = |h: &Row| -> Result<bool> {
+        Ok(h.read(TaxInvoiceHeader::F.reason_type)? == Some(ReasonType::MinBase))
+    };
+    if excess(header)? {
+        return Ok(true);
+    }
+    match header.read(TaxAdjustmentHeader::F.tax_invoice)? {
+        Some(ti) => match ctx.document_opt(&ti.id())? {
+            Some(invoice) => excess(&invoice.header),
+            None => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+/// What графа 2 of a tax invoice of type 15 also says: «у цій графі також зазначається "перевищення
+/// бази оподаткування, визначеної відповідно до статей 188 і 189 Податкового кодексу України, над
+/// фактичною ціною постачання"» (Порядок № 1307 п. 16 пп. 1).
+pub const EXCESS_WORDS: &str = "перевищення бази оподаткування, визначеної відповідно до статей 188 і 189 Податкового кодексу України, над фактичною ціною постачання";
+
+/// Графа 2 of a tax invoice of type 15 for the goods `name`.
+pub fn excess_description(name: &str) -> String {
+    format!("{name}, {EXCESS_WORDS}")
+}
+
+/// The row whose goods the columns 3.1–3.3, 4 and 5 of a file describe. In a document
+/// [`of_excess`] these columns are blank: the card of the item does not fill them. A row that bears
+/// a code of its own (drawn up by an earlier version, or typed) is given as it is, for ЄРПН may
+/// already have it so.
+pub fn goods_columns(of_excess: bool, row: &Row) -> std::borrow::Cow<'_, Row> {
+    let f = InvoiceRow::F;
+    if !of_excess || !row.blank_at(f.uktzed) {
+        return std::borrow::Cow::Borrowed(row);
+    }
+    let mut blank = row.clone();
+    blank.unset(f.item);
+    blank.unset(f.unit);
+    std::borrow::Cow::Owned(blank)
 }
 
 /// Whether the rows of a tax invoice, or of the adjustment to one (`taxInvoice`), are those of a
@@ -1072,7 +1146,7 @@ pub fn missing_requisites(ctx: &dyn engine::BoundedReads, doc: &Document) -> Res
 /// ([`crate::model::reasons::consolidated_by_invoices`]). Such rows are the dates and numbers of
 /// the invoices on which the liabilities are charged, without codes, units, quantities and prices
 /// (п. 16). An adjustment is drawn up «аналогічно» and repeats the rows of the invoice (п. 21, 23).
-pub fn rows_by_invoices(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
+pub fn rows_by_invoices(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
     if doc.doc_type == crate::invoices::documents::TAX_ADJUSTMENT {
         let ti = crate::invoices::documents::tax_adjustment::TaxAdjustmentHeader::F.tax_invoice;
         return Ok(match doc.header.read(ti)? {
@@ -1101,7 +1175,7 @@ fn consolidated_rows(doc: &Document) -> Result<bool> {
 /// submission), but the accountant sees them on save and on posting, not only after «Надіслати в
 /// ЄРПН».
 pub fn registration_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
     Ok(missing_requisites(ctx, doc)?
@@ -1125,7 +1199,7 @@ pub fn registration_warnings(
 /// an error: the norm does not say whether ЄРПН rejects such a code (п. 201.1 ПКУ does not name the
 /// code among the mandatory details), and a handbook newer than the built-in one may have it.
 pub fn benefit_code_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
 ) -> Result<Vec<Notice>> {
     let mut out = Vec::new();
@@ -1137,7 +1211,7 @@ pub fn benefit_code_warnings(
             // In an exempt row, графа 9 bears the code of the benefit (Порядок № 1307, п. 16
             // пп. 7). The tax invoice itself says so, not only the check of its file.
             out.push(Notice::on(
-                crate::rules::VatNotice::BenefitCodeMissing,
+                VatNotice::BenefitCodeMissing,
                 FieldError::new(
                     format!("{ROWS}[{i}].{}", InvoiceRow::F.benefit_code.name()),
                     format!(
@@ -1150,13 +1224,23 @@ pub fn benefit_code_warnings(
         };
         if let Some(w) = crate::model::benefit_codes::handbook_warning(ctx, doc.date, &code)? {
             out.push(Notice::on(
-                crate::rules::VatNotice::BenefitCodeNotInHandbook,
+                VatNotice::BenefitCodeNotInHandbook,
                 FieldError::new(
                     format!("{ROWS}[{i}].{}", InvoiceRow::F.benefit_code.name()),
                     format!("Товари / послуги, рядок {}: {w}", i + 1),
                 ),
             ));
         }
+    }
+
+    let norm = TaxInvoiceHeader::F.benefit_norm;
+    if names_exemption_norm(ctx, doc)? && exemption_norm(ctx, doc)?.is_none() {
+        out.push(Notice::on(
+            VatNotice::BenefitNormMissing,
+            norm.error(
+                "Пільги з умовним кодом 99999999 немає в довідниках ДПС, тож у податковій накладній зазначають норму, за якою операцію звільнено від ПДВ (Порядок № 1307, п. 16 пп. 7) — заповніть «Норма звільнення від ПДВ» або «Підстава звільнення від ПДВ» у договорі",
+            ),
+        ));
     }
     Ok(out)
 }
@@ -1195,13 +1279,15 @@ pub fn quantity_price_warnings(doc: &Document) -> Result<Vec<Notice>> {
             (true, false) => "кількість (обсяг) постачання",
             _ => "ціну постачання без ПДВ",
         };
-        let tail = if advance {
+        let tail = if h.reason_type == Some(ReasonType::MinBase) {
+            " У ПН типу 15 кількість — та сама, що в постачанні, а ціна — перевищення бази на одиницю: обсяг без ПДВ / кількість."
+        } else if advance {
             " Для ПН на аванс зазначте частку майбутньої поставки за договором або рахунком: кількість = обсяг без ПДВ / ціна без ПДВ; якщо товар і ціна ще невідомі, рядок лишається без них."
         } else {
             ""
         };
         out.push(Notice::on(
-            crate::rules::VatNotice::QuantityPriceMissing,
+            VatNotice::QuantityPriceMissing,
             FieldError::new(
                 format!(
                     "{ROWS}[{i}].{}",
@@ -1228,7 +1314,7 @@ fn needs_unit(row: &Row) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::testing::{TestApp, amount};
+    use module_sdk_ledger::testing::{TestApp, amount};
 
     fn row(v: Value) -> Row {
         v.as_object().cloned().unwrap()
@@ -1241,7 +1327,9 @@ mod tests {
             // 3 × 33.3333 = 99.9999 → 100.00; VAT 20% = 20.00
             let mut r = row(json!({"qty": "3", "price": "33.3333", "vatRate": "20"}));
             recalc_row(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &mut r,
             )?;
             assert_eq!(
@@ -1260,7 +1348,9 @@ mod tests {
             // A generated split within one kopeck is kept: net 0.02 + VAT 0.01 = gross 0.03.
             let mut r = row(json!({"amount": "0.02", "vat": "0.01", "vatRate": "20"}));
             recalc_row(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &mut r,
             )?;
             assert_eq!(
@@ -1276,7 +1366,9 @@ mod tests {
             // A stale VAT (amount changed) is recomputed: 500 × 20% = 100.00.
             let mut r = row(json!({"amount": "500", "vat": "200", "vatRate": "20"}));
             recalc_row(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &mut r,
             )?;
             assert_eq!(
@@ -1286,7 +1378,9 @@ mod tests {
             // A changed quantity overrides a stale amount: 2 × 10 = 20.00; 7% = 1.40.
             let mut r = row(json!({"qty": "2", "price": "10", "amount": "100", "vatRate": "7"}));
             recalc_row(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &mut r,
             )?;
             assert_eq!(
@@ -1302,7 +1396,9 @@ mod tests {
             // Exempt rows carry no VAT even if a value was typed.
             let mut r = row(json!({"amount": "100", "vat": "20", "vatRate": "EXEMPT"}));
             recalc_row(
-                &engine::testing::vat_rates_on(kernel::date!(2026, 1, 1)),
+                &module_sdk_ledger::testing::vat_rates_on(module_sdk_ledger::kernel::date!(
+                    2026, 1, 1
+                )),
                 &mut r,
             )?;
             assert_eq!(r.read(InvoiceRow::F.vat)?.unwrap_or_default(), Amount::ZERO);

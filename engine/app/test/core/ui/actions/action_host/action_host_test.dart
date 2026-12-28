@@ -45,6 +45,64 @@ void main() {
     expect(log, ['create', 'save']);
   });
 
+  testWidgets(
+    'an action says itself what its key does while another one runs',
+    (tester) async {
+      final log = <String>[];
+      final saved = Completer<void>();
+      final screen = await pumpActionScreen(tester, [
+        AppAction(
+          id: 'save',
+          label: 'save',
+          shortcut: AppCommands.save,
+          run: () async {
+            await saved.future;
+            log.add('saved');
+            return null;
+          },
+        ),
+        AppAction(
+          id: 'print',
+          label: 'print',
+          shortcut: AppCommands.print,
+          // What could be printed before the save says nothing of after it.
+          enabled: false,
+          disabledReason: 'Спершу запишіть документ',
+          run: () async => null,
+          whileRunning: (running) => log.add('print waits for $running'),
+        ),
+      ]);
+      await screen.keys.chordNow([
+        LogicalKeyboardKey.controlLeft,
+      ], LogicalKeyboardKey.keyS);
+      await screen.keys.chordNow([
+        LogicalKeyboardKey.controlLeft,
+      ], LogicalKeyboardKey.keyP);
+      expect(log, ['print waits for save']);
+      saved.complete();
+      await screen.settle();
+      expect(log, ['print waits for save', 'saved']);
+    },
+  );
+
+  // The keys typed after a command wait a few frames for the page it may open;
+  // a chord kept so long would come after its Ctrl is up and do nothing.
+  testWidgets('a chord right after an action has finished runs its action', (
+    tester,
+  ) async {
+    final log = <String>[];
+    final screen = await pumpActionScreen(tester, [
+      logged(log, 'save', shortcut: AppCommands.save),
+      logged(log, 'print', shortcut: AppCommands.print),
+    ]);
+    await screen.first(DenseTableHarness.kind).focus();
+    for (final key in [LogicalKeyboardKey.keyS, LogicalKeyboardKey.keyP]) {
+      await screen.keys.chordNow([LogicalKeyboardKey.controlLeft], key);
+    }
+    await screen.settle();
+    expect(log, ['save', 'print']);
+  });
+
   // On a Mac the combination is Command+C, not Ctrl+C. The keys of the
   // program take ⌘ on a Mac.
   testWidgets('on a Mac ⌘S and ⌘↵ run their actions, Ctrl+S does not', (

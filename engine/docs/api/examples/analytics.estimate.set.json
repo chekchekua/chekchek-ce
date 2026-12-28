@@ -1,0 +1,122 @@
+{
+  "method": "analytics.estimate.set",
+  "examples": [
+    {
+      "name": "Акт 300 000,00 перевищив зароблений дохід 225 000,00: 75 000,00 — зобов'язання на 681, у січні сторно і донарахування 75 000,00",
+      "description": "Сценарій «Акт 300 000,00 перевищив зароблений дохід 225 000,00: 75 000,00 — зобов'язання на 681, у січні сторно і донарахування 75 000,00», крок 5",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "validFrom",
+          "value": "2026-11-01"
+        },
+        {
+          "name": "costObject",
+          "value": "$gamma"
+        },
+        {
+          "name": "expectedCosts",
+          "value": 400000
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "org": "$org",
+          "costObject": "$gamma",
+          "methods": [],
+          "estimates": [
+            {
+              "validFrom": "2026-11-01",
+              "expectedCosts": "400000.00"
+            }
+          ]
+        }
+      },
+      "x-source": {
+        "case": "closing/accrued-revenue-acts-ahead",
+        "step": 5,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Оцінка витрат для організації, якої немає, не записується",
+      "description": "Сценарій «Дохід за ступенем завершеності без акта: 225 000,00 у грудні, 175 000,00 у січні; акт у лютому — сторно 400 000,00 і собівартість 150 000,00», крок 13 «Оцінка витрат для організації, якої немає, не записується»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$id4"
+        },
+        {
+          "name": "validFrom",
+          "value": "2026-12-01"
+        },
+        {
+          "name": "costObject",
+          "value": "$gamma"
+        },
+        {
+          "name": "expectedCosts",
+          "value": 1000
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Елемент довідника «Організація» $id4 не знайдено",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "catalog",
+          "id": "$id4"
+        }
+      },
+      "x-source": {
+        "case": "closing/accrued-revenue-by-stage",
+        "step": 13,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Оцінка витрат з 01.12.2026 у закритому періоді — відмова",
+      "description": "Сценарій «Дохід у сумі відшкодовуваних витрат: 150 000,00 у грудні; зі зміною способу січень дає 250 000,00», крок 14 «Оцінка витрат з 01.12.2026 у закритому періоді — відмова»",
+      "params": [
+        {
+          "name": "org",
+          "value": "$org"
+        },
+        {
+          "name": "validFrom",
+          "value": "2026-12-01"
+        },
+        {
+          "name": "costObject",
+          "value": "$gamma"
+        },
+        {
+          "name": "expectedCosts",
+          "value": 500000
+        }
+      ],
+      "error": {
+        "code": 1002,
+        "message": "Період закрито: дата заборони змін 31.12.2026. Документи з датою 01.12.2026 змінювати не можна",
+        "data": {
+          "kind": "PERIOD_LOCKED",
+          "date": "2026-12-01",
+          "lockDate": "2026-12-31",
+          "lockedBy": null
+        }
+      },
+      "x-source": {
+        "case": "closing/accrued-revenue-recoverable-costs",
+        "step": 14,
+        "implicit": false
+      }
+    }
+  ],
+  "wrote": true
+}

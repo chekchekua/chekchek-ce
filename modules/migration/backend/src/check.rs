@@ -1,84 +1,36 @@
 //! Checks the dictionaries against the code and the metadata when the application is built (a
-//! contribution to the extension point `engine::app::BuildChecks`). The tables that map BAS to our
-//! fields are data (`dict/*.yaml`), but every name in them that is a name of the program must
-//! exist: a field of a table the code reads, a code of a card enumeration, a kind of subconto, an
-//! account, a tax. A name that does not exist is a startup error (and an error of every test that
-//! builds the application), rather than a column, a value or a balance that the migration silently
-//! drops.
+//! contribution to the extension point `module_sdk_ledger::app::BuildChecks`). The tables that map
+//! BAS to our fields are data (`dict/*.yaml`), but every name in them that is a name of the program
+//! must exist: a field of a table the code reads, a code of a card enumeration, a kind of subconto,
+//! an account, a tax. A name that does not exist is a startup error (and an error of every test
+//! that builds the application), rather than a column, a value or a balance that the migration
+//! silently drops.
 
 use std::collections::BTreeSet;
 
-use engine::app::BuildView;
-use engine::core_catalogs::{PURCHASE_CONTRACTS, SALE_CONTRACTS};
-use engine::kinds::Tax;
-use engine::typed::Kind;
 use indexmap::IndexMap;
+use module_sdk_ledger::app::BuildView;
+use module_sdk_ledger::core_catalogs::{PURCHASE_CONTRACTS, SALE_CONTRACTS};
+use module_sdk_ledger::kinds::Tax;
 
+use crate::contract;
 use crate::dict::{KindDef, VALUE_DICTIONARIES, dict};
 use crate::model::{ContractKindValue, SubcontoKind};
 use crate::sheet::fields::SheetKind;
 
-/// The check of `build`: the problems of the dictionaries and of the fields other modules add
-/// to the cards of the core that the migration writes ([`extension_problems`]).
+/// The check of `build`: the problems of the dictionaries and of the contract with the modules whose
+/// cards and documents the migration fills ([`contract::problems`]).
 pub(crate) fn build_check(view: &BuildView<'_>, errors: &mut Vec<String>) {
-    for p in problems().into_iter().chain(extension_problems(view)) {
+    for p in problems().into_iter().chain(contract::problems(view)) {
         errors.push(format!("module `migration`: {p}"));
     }
-}
-
-/// Checks the fields of the core's cards that the migration writes by name for another module
-/// ([`crate::run::ext`]: an employee's payroll fields, the depreciation of a fixed asset) against
-/// the card as the application builds it (its catalog extensions merged). A module that is not
-/// installed adds none of its fields, so there is nothing to check; one that adds only some of them
-/// has renamed or dropped the rest, and the migration would write a key the card refuses.
-fn extension_problems(view: &BuildView<'_>) -> Vec<String> {
-    use crate::run::ext;
-    let groups: [(&str, &str, &[&str]); 2] = [
-        (
-            engine::kinds::Employee::CODE,
-            "the payroll module",
-            &[
-                ext::EMPLOYMENT_TYPE,
-                ext::SALARY,
-                ext::WORK_RATE,
-                ext::EXPENSE,
-            ],
-        ),
-        (
-            engine::accounting::assets::FixedAsset::CODE,
-            "the assets module",
-            &[
-                ext::METHOD,
-                ext::USEFUL_LIFE,
-                ext::RESIDUAL_VALUE,
-                ext::TAX_USEFUL_LIFE,
-                ext::TAX_GROUP,
-            ],
-        ),
-    ];
-    let mut out = Vec::new();
-    for (catalog, module, names) in groups {
-        let Some(meta) = view.catalog_meta(catalog) else {
-            continue;
-        };
-        let has = |n: &str| meta.fields.iter().any(|f| f.name == n);
-        if !names.iter().any(|n| has(n)) {
-            continue;
-        }
-        for n in names.iter().filter(|n| !has(n)) {
-            out.push(format!(
-                "the field `{n}` of the card `{catalog}` ({module}) the migration writes is not a field of the card"
-            ));
-        }
-    }
-    out
 }
 
 /// Every problem of the dictionaries (empty — they agree with the code and the metadata).
 pub fn problems() -> Vec<String> {
     let d = dict();
     let mut out = d.problems.clone();
-    let chart = engine::accounts::chart_291();
+    let chart = module_sdk_ledger::accounts::chart_291();
     let accounts: BTreeSet<&str> = chart.iter().map(|a| a.code.as_str()).collect();
     let mut account = |what: &str, code: &str| {
         if !accounts.contains(code) {

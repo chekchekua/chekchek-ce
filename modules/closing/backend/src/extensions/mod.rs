@@ -9,11 +9,11 @@
 pub mod dividend_payment;
 pub mod tax_payment;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the extensions.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.extend::<dividend_payment::DividendAdvanceOnPayment<engine::ports::DividendPaymentBank>>()
-        .extend::<dividend_payment::DividendAdvanceOnPayment<engine::ports::DividendPaymentCash>>()
+    m.extend::<dividend_payment::DividendAdvanceOnPayment<module_sdk_ledger::ports::DividendPaymentBank>>()
+        .extend::<dividend_payment::DividendAdvanceOnPayment<module_sdk_ledger::ports::DividendPaymentCash>>()
         .extend::<tax_payment::ProfitTaxPaymentKind>();
 }

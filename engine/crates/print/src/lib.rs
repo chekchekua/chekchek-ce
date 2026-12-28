@@ -11,6 +11,8 @@
 //!   «Дт …» / «Кт …» only through it;
 //! * [`commission`]: parses the members of a commission from the free text of an act, the same way
 //!   for every form (ст. 9 Закону № 996-XIV);
+//! * [`signers`]: who signs a warehouse act and whether it has a commission, by the kind of the
+//!   organization;
 //! * [`data`]: building blocks of form data: the frame with a watermark for the document state,
 //!   signatures, tables with fitted column widths;
 //! * [`generic`]: the forms that are always present: `generic_document`, `generic_report`,
@@ -21,6 +23,7 @@
 //! * [`PrintModule`]: registers these forms and the RPC methods `print.form.list`,
 //!   `print.document`, `print.report`, `print.reportXlsx`, `print.catalogItem`;
 //! * [`xlsx`]: any report result as an XLSX workbook with grouped rows;
+//! * [`sheet`]: the form of a primary document no blank is approved for;
 //! * [`samples`]: builders of sample documents for the print samples of modules;
 //! * [`testing`]: PDF text extraction and page count in pure Rust, render helpers for tests.
 #![forbid(unsafe_code)]
@@ -40,6 +43,7 @@
 
 pub mod commission;
 pub mod correspondence;
+pub mod count_receipt;
 pub mod data;
 pub mod format;
 pub mod generic;
@@ -49,6 +53,8 @@ pub mod policy_order;
 pub mod registers;
 mod render;
 pub mod samples;
+pub mod sheet;
+pub mod signers;
 pub mod split;
 pub mod templates;
 pub mod testing;

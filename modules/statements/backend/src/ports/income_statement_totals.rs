@@ -4,9 +4,9 @@
 //! decides its regime (п. 137.5 ПКУ).
 
 use chrono::NaiveDate;
-use engine::ports::{IncomeStatementTotals, IncomeTotals};
-use engine::prelude::*;
-use engine::report::Drill;
+use module_sdk_ledger::ports::{IncomeStatementTotals, IncomeTotals};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::Drill;
 
 use crate::model::forms::is;
 use crate::queries::totals::compute_income_statement;

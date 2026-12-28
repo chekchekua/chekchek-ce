@@ -27,6 +27,10 @@ pub const ANALYTIC_TYPE: &str = "analytic_type";
 /// is written ([`super::resolve::WRITE_READS_CARDS`]).
 pub const ANALYTIC_OBJECT: &str = "analytic_object";
 
+/// «Може бути об'єктом витрат» of the card of a type, read by the core inside a query
+/// ([`super::dim_set::cost_object_in_set`]).
+pub const MAY_BE_COST_OBJECT: &str = "mayBeCostObject";
+
 /// Whether the application's modules declared type `code` regulated. These are the only types whose
 /// values a closing step may read from a set ([`crate::gl::CarriedDims::regulated`]).
 pub(crate) fn is_regulated(

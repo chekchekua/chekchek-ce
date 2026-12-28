@@ -4,7 +4,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -64,6 +64,26 @@ Future<CatalogItemHarness> _open(WidgetTester tester, FakeRpc rpc) async {
 }
 
 void main() {
+  testWidgets('a value typed while the command runs stays, the rest is that of '
+      'the server', (tester) async {
+    final gate = Completer<void>();
+    final rpc = _rpc()
+      ..on(_command, (_) async {
+        await gate.future;
+        return <String, Object?>{};
+      });
+    final card = await _open(tester, rpc);
+    HarnessSettle.framesOnly();
+    await card.commandButton(_command).tap();
+    await card.field('edrpou').enterText('44000055');
+    gate.complete();
+    HarnessSettle.reset();
+    await tester.pumpAndSettle();
+    expect(card.field('edrpou').value, '44000055');
+    expect(card, showsText('Альфа з баком'));
+    expect(card.isDirty, isTrue);
+  });
+
   testWidgets('the card shows the command of the module and runs it with '
       '{org, id}', (tester) async {
     final rpc = _rpc();

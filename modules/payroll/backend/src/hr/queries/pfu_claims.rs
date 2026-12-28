@@ -25,8 +25,13 @@
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, Ref, TypedRow};
+use module_sdk_ledger::explain::Lookup;
+use module_sdk_ledger::explain::Tone;
+use module_sdk_ledger::explain::text;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, TypedRow};
 
 use crate::hr::model::calendar::Calendar;
 use crate::hr::model::catalogs::employee::{Employee, EmploymentType};
@@ -130,7 +135,7 @@ impl Term {
     }
 
     pub fn text(&self, unknown: &str) -> String {
-        let f = kernel::format_date_ua;
+        let f = module_sdk_ledger::kernel::format_date_ua;
         match self {
             Term::Unknown => unknown.to_string(),
             Term::Pending(d) => format!("До {}", f(*d)),
@@ -200,10 +205,10 @@ fn pfu_warnings(
     subject: &'static str,
 ) -> Result<(Vec<String>, Option<&'static str>)> {
     let trace = match ctx.explanation(&d.id, d.version, subject)? {
-        engine::explain::Lookup::Explained { trace, .. } => trace,
-        engine::explain::Lookup::NoSet
-        | engine::explain::Lookup::NotCalculated { .. }
-        | engine::explain::Lookup::NotReproduced { .. } => return Ok((Vec::new(), None)),
+        Lookup::Explained { trace, .. } => trace,
+        Lookup::NoSet | Lookup::NotCalculated { .. } | Lookup::NotReproduced { .. } => {
+            return Ok((Vec::new(), None));
+        }
     };
     let rule = ctx.app().calc_rule(trace.rule());
     let texts = trace
@@ -211,9 +216,9 @@ fn pfu_warnings(
         .iter()
         .filter(|x| {
             rule.and_then(|r| r.reason_def(x.code()))
-                .is_some_and(|def| def.tone == engine::explain::Tone::Warning)
+                .is_some_and(|def| def.tone == Tone::Warning)
         })
-        .map(|x| engine::explain::text::reason_text(x, rule))
+        .map(|x| text::reason_text(x, rule))
         .collect();
     Ok((texts, Some(subject)))
 }
@@ -224,9 +229,7 @@ pub fn claim_deadline(cal: &Calendar, decision: NaiveDate, working_days: u32) ->
     let mut d = decision;
     let mut n = 0;
     while n < working_days {
-        // saturate: calendar arithmetic on a date the program accepts (kernel::MIN_YEAR…MAX_YEAR)
-        // cannot fail; the fallback is never taken
-        d = d.succ_opt().unwrap_or(d);
+        d = dates::next_day(d);
         if cal.is_working_day(d) {
             n += 1;
         }
@@ -236,8 +239,8 @@ pub fn claim_deadline(cal: &Calendar, decision: NaiveDate, working_days: u32) ->
 
 /// The deadline of the payment notice: `days` calendar days after the funds arrive (п. 11 Порядку
 /// № 28-1: 30, `hr.pfu_notice_days`).
-pub fn notice_deadline(funds: NaiveDate, days: kernel::Days) -> NaiveDate {
-    kernel::dates::add_days(funds, days.get())
+pub fn notice_deadline(funds: NaiveDate, days: module_sdk_ledger::kernel::Days) -> NaiveDate {
+    dates::add_days(funds, days.get())
 }
 
 /// The payment of the leave: the month in which the payroll accrued it, then the last posted salary
@@ -256,7 +259,7 @@ impl Payments {
         for (p, ids) in &docs.by_period {
             for id in ids {
                 let d = ctx.document(id)?;
-                // saturate: an open end (no «по» date) is treated as the date it is compared with
+                // saturate: a document without a month of its own is of the month it is listed in
                 let p = doc_period(&d)?.unwrap_or(*p);
                 for r in d.rows(T_ACCRUALS) {
                     if let Some(s) = r.read(AccrualLine::F.source_doc)? {
@@ -285,16 +288,21 @@ impl Payments {
                     };
                     paid.entry((emp.id(), p)).or_default().push((
                         d.date,
-                        engine::acc::OTHER_EMPLOYEE_PAYMENTS
+                        module_sdk_ledger::acc::OTHER_EMPLOYEE_PAYMENTS
                             .is(&r.text_at(PaymentLine::F.account)?),
                     ));
                 }
             }
         }
+
         Ok(Payments { accrued, paid })
     }
 
-    fn paid_on(&self, doc: AnyDocRef, emp: Ref<engine::kinds::Employee>) -> Option<NaiveDate> {
+    fn paid_on(
+        &self,
+        doc: AnyDocRef,
+        emp: Ref<module_sdk_ledger::kinds::Employee>,
+    ) -> Option<NaiveDate> {
         let p = self.accrued.get(&doc.id())?;
         let list = self.paid.get(&(emp.id(), *p))?;
         list.iter()
@@ -305,9 +313,9 @@ impl Payments {
     }
 }
 
-/// The fields a claim reads from both a sick leave and a maternity leave, each by the field of its
-/// document type (a blank one counts as none; a damaged one is an error of its field).
-struct Common {
+/// A posted leave as a claim reads it, each field by its document type (a blank one counts as none;
+/// a damaged one is an error of its field).
+struct Leave {
     employee: Option<Id>,
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
@@ -315,37 +323,107 @@ struct Common {
     commission_date: Option<NaiveDate>,
     funds_date: Option<NaiveDate>,
     payment_notice_date: Option<NaiveDate>,
+    tenure: Option<i64>,
     tenure12: Option<i64>,
+    section: Section,
+    cause: &'static str,
+    continuation: bool,
+    /// The days at the expense of the Fund; none means all the days of the leave.
+    pfu_days: Option<i64>,
+    amount: Amount,
+    pfu_amount: Amount,
+    claim_date: Option<NaiveDate>,
+    claim_ref: String,
+    /// The explanation subject of the sum at the expense of the Fund.
+    subject: &'static str,
 }
 
-impl Common {
-    fn of(d: &Document, sick: bool) -> Result<Self> {
-        let h = &d.header;
-        Ok(if sick {
-            let f = SickLeaveHeader::F;
-            Common {
-                employee: h.read(f.employee)?.map(|e| e.id()),
-                from: h.read(f.start_date)?,
-                to: h.read(f.end_date)?,
-                certificate: h.read_or_default(f.certificate)?,
-                commission_date: h.read(f.commission_date)?,
-                funds_date: h.read(f.funds_date)?,
-                payment_notice_date: h.read(f.payment_notice_date)?,
-                tenure12: h.read(f.tenure_months12)?,
-            }
+impl Leave {
+    fn of(d: &Document) -> Result<Self> {
+        if d.doc_type == doc_types::SICK_LEAVE {
+            Self::of_sick(d)
         } else {
-            let f = MaternityLeaveHeader::F;
-            Common {
-                employee: h.read(f.employee)?.map(|e| e.id()),
-                from: h.read(f.start_date)?,
-                to: h.read(f.end_date)?,
-                certificate: h.read_or_default(f.certificate)?,
-                commission_date: h.read(f.commission_date)?,
-                funds_date: h.read(f.funds_date)?,
-                payment_notice_date: h.read(f.payment_notice_date)?,
-                tenure12: h.read(f.tenure_months12)?,
-            }
+            Self::of_maternity(d)
+        }
+    }
+
+    fn of_sick(d: &Document) -> Result<Self> {
+        let (h, f) = (&d.header, SickLeaveHeader::F);
+        let cause = eln_cause_code(&h.text_at(f.cause)?);
+        let pfu_amount = h.read_or_default(f.pfu_amount)?;
+        Ok(Leave {
+            employee: h.read(f.employee)?.map(|e| e.id()),
+            from: h.read(f.start_date)?,
+            to: h.read(f.end_date)?,
+            certificate: h.read_or_default(f.certificate)?,
+            commission_date: h.read(f.commission_date)?,
+            funds_date: h.read(f.funds_date)?,
+            payment_notice_date: h.read(f.payment_notice_date)?,
+            tenure: h.read(f.tenure_months)?,
+            tenure12: h.read(f.tenure_months12)?,
+            section: if matches!(cause, "11" | "12") {
+                Section::Accident
+            } else {
+                Section::Sick
+            },
+            cause,
+            continuation: h.read_or_default(f.continuation)?,
+            // saturate: a sick leave without days of the fund claims none
+            pfu_days: Some(h.read(f.pfu_days)?.map_or(0, Days::get)),
+            amount: h.read_or_default(f.employer_amount)? + pfu_amount,
+            pfu_amount,
+            claim_date: h.read(f.claim_date)?,
+            claim_ref: h.read_or_default(f.claim_ref)?,
+            subject: PFU_AMOUNT_SUBJECT,
         })
+    }
+
+    /// The whole maternity benefit is financed by the Fund; ЕЛН code 2.
+    fn of_maternity(d: &Document) -> Result<Self> {
+        let (h, f) = (&d.header, MaternityLeaveHeader::F);
+        let amount = h.read_or_default(f.amount)?;
+        Ok(Leave {
+            employee: h.read(f.employee)?.map(|e| e.id()),
+            from: h.read(f.start_date)?,
+            to: h.read(f.end_date)?,
+            certificate: h.read_or_default(f.certificate)?,
+            commission_date: h.read(f.commission_date)?,
+            funds_date: h.read(f.funds_date)?,
+            payment_notice_date: h.read(f.payment_notice_date)?,
+            tenure: None,
+            tenure12: h.read(f.tenure_months12)?,
+            section: Section::Maternity,
+            cause: "2",
+            continuation: h.read(f.extends)?.is_some(),
+            pfu_days: None,
+            amount,
+            pfu_amount: amount,
+            claim_date: h.read(f.application_date)?,
+            claim_ref: h.read_or_default(f.application_number)?,
+            subject: MATERNITY_AMOUNT_SUBJECT,
+        })
+    }
+
+    /// The term of the claim, by the decision on the payment.
+    fn claim_term(&self, ctx: &ReadCtx<'_>, cal: &Calendar) -> Result<Term> {
+        let deadline = match self.commission_date {
+            Some(decision) => keys::PFU_CLAIM_WORKING_DAYS
+                .on(ctx, decision)?
+                .map(|days| claim_deadline(cal, decision, days)),
+            None => None,
+        };
+        Ok(Term::of(deadline, self.claim_date, ctx.today()))
+    }
+
+    /// The term of the payment notice, by the day the funds arrived.
+    fn notice_term(&self, ctx: &ReadCtx<'_>) -> Result<Term> {
+        let deadline = match self.funds_date {
+            Some(funds) => keys::PFU_NOTICE_DAYS
+                .on(ctx, funds)?
+                .map(|days| notice_deadline(funds, days)),
+            None => None,
+        };
+        Ok(Term::of(deadline, self.payment_notice_date, ctx.today()))
     }
 }
 
@@ -369,143 +447,58 @@ pub fn load(ctx: &ReadCtx<'_>, org: &Id) -> Result<Vec<ClaimRow>> {
         ..Default::default()
     })?;
     let cal = Calendar::load(ctx)?;
-    let today = ctx.today();
     let payments = Payments::load(ctx, org)?;
     let mut out = Vec::new();
     for d in docs {
-        let sick = d.doc_type == doc_types::SICK_LEAVE;
-        let common = Common::of(&d, sick)?;
-        let (Some(emp_id), Some(from)) = (common.employee, common.from) else {
+        let leave = Leave::of(&d)?;
+        let (Some(employee), Some(from)) = (leave.employee, leave.from) else {
             continue;
         };
-        // saturate: an open end (no «по» date) is treated as the date it is compared with
-        let to = common.to.unwrap_or(from);
-        let emp = Employee::load(ctx, &emp_id)?;
-        let person = PersonInfo::of(ctx, &emp)?;
-        let days = (to - from).num_days() + 1;
-        let (section, cause, continuation, pfu_days, amount, pfu_amount, tenure, claim_date) =
-            if sick {
-                let f = SickLeaveHeader::F;
-                let cause = eln_cause_code(&d.header.text_at(f.cause)?);
-                let section = if matches!(cause, "11" | "12") {
-                    Section::Accident
-                } else {
-                    Section::Sick
-                };
-                // saturate: a blank amount means none (0), as the form shows it
-                let employer = d.header.read(f.employer_amount)?.unwrap_or(Amount::ZERO);
-                // saturate: a blank amount means none (0), as the form shows it
-                let pfu = d.header.read(f.pfu_amount)?.unwrap_or(Amount::ZERO);
-                (
-                    section,
-                    cause,
-                    if d.header.read_or_default(f.continuation)? {
-                        "2"
-                    } else {
-                        "1"
-                    },
-                    // saturate: blank days mean none (0), as the form shows it
-                    d.header.read(f.pfu_days)?.map_or(0, kernel::Days::get),
-                    employer + pfu,
-                    pfu,
-                    d.header.read(f.tenure_months)?,
-                    d.header.read(f.claim_date)?,
-                )
-            } else {
-                // The whole maternity benefit is financed by the Fund; ЕЛН code 2.
-                let f = MaternityLeaveHeader::F;
-                // saturate: a blank amount means none (0), as the form shows it
-                let amount = d.header.read(f.amount)?.unwrap_or(Amount::ZERO);
-                let extends = d.header.read(f.extends)?.is_some();
-                (
-                    Section::Maternity,
-                    "2",
-                    if extends { "2" } else { "1" },
-                    days,
-                    amount,
-                    amount,
-                    None,
-                    d.header.read(f.application_date)?,
-                )
-            };
-        if !pfu_amount.is_positive() {
-            // Paid by the employer only: there is nothing to finance.
+        // Paid by the employer only: there is nothing to finance.
+        if !leave.pfu_amount.is_positive() {
             continue;
         }
-        let decision = common.commission_date;
-        let funds = common.funds_date;
-        let claim_ref = if sick {
-            d.header.read_or_default(SickLeaveHeader::F.claim_ref)?
-        } else {
-            d.header
-                .read_or_default(MaternityLeaveHeader::F.application_number)?
-        };
-        let (warnings, explained) = pfu_warnings(
-            ctx,
-            &d,
-            if sick {
-                PFU_AMOUNT_SUBJECT
-            } else {
-                MATERNITY_AMOUNT_SUBJECT
-            },
-        )?;
+        let emp = Employee::load(ctx, &employee)?;
+        // saturate: a leave without the last day is of one day
+        let to = leave.to.unwrap_or(from);
+        let days = (to - from).num_days() + 1;
+        let (warnings, explained) = pfu_warnings(ctx, &d, leave.subject)?;
         out.push(ClaimRow {
             doc: d.id,
             doc_number: d.number.clone(),
             doc_date: d.date,
-            section,
-            employee: emp_id,
+            section: leave.section,
+            employee,
             employment: employment_code(emp.employment),
-            certificate: common.certificate.trim().to_string(),
-            continuation,
-            cause,
+            certificate: leave.certificate.trim().to_string(),
+            continuation: if leave.continuation { "2" } else { "1" },
+            cause: leave.cause,
             from,
             to,
             days,
-            pfu_days,
-            amount,
-            pfu_amount,
-            tenure,
-            tenure12: common.tenure12,
-            decision,
-            claim: Term::of(
-                decision
-                    .map(|x| {
-                        keys::PFU_CLAIM_WORKING_DAYS
-                            .on(ctx, x)
-                            .map(|n| n.map(|n| claim_deadline(&cal, x, n)))
-                    })
-                    .transpose()?
-                    .flatten(),
-                claim_date,
-                today,
-            ),
-            claim_ref,
-            funds,
-            notice: Term::of(
-                funds
-                    .map(|x| {
-                        keys::PFU_NOTICE_DAYS
-                            .on(ctx, x)
-                            .map(|n| n.map(|n| notice_deadline(x, n)))
-                    })
-                    .transpose()?
-                    .flatten(),
-                common.payment_notice_date,
-                today,
-            ),
-            paid_on: payments.paid_on(AnyDocRef(d.id), Ref::new(emp_id)),
-            paid_amount: pfu_amount,
+            // saturate: the fund pays all the days of a leave that names no share of the employer
+            pfu_days: leave.pfu_days.unwrap_or(days),
+            amount: leave.amount,
+            pfu_amount: leave.pfu_amount,
+            tenure: leave.tenure,
+            tenure12: leave.tenure12,
+            decision: leave.commission_date,
+            claim: leave.claim_term(ctx, &cal)?,
+            funds: leave.funds_date,
+            notice: leave.notice_term(ctx)?,
+            claim_ref: leave.claim_ref,
+            paid_on: payments.paid_on(AnyDocRef(d.id), Ref::new(employee)),
+            paid_amount: leave.pfu_amount,
             warnings,
             explained,
-            person,
+            person: PersonInfo::of(ctx, &emp)?,
         });
     }
     out.sort_by_cached_key(|c| {
         (
             c.section,
             c.from,
-            engine::catalog::uk_sort_key(&c.person.last_name),
+            module_sdk_ledger::catalog::uk_sort_key(&c.person.last_name),
         )
     });
     Ok(out)
@@ -537,7 +530,7 @@ mod tests {
     #[test]
     fn the_notice_is_due_30_calendar_days_after_the_funds() {
         assert_eq!(
-            notice_deadline(day(2026, 8, 20), kernel::Days::new(30)),
+            notice_deadline(day(2026, 8, 20), module_sdk_ledger::kernel::Days::new(30)),
             day(2026, 9, 19)
         );
     }

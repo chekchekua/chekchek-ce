@@ -1,16 +1,16 @@
 //! `localtax.minimumTaxLiability.get {org, year}` — the minimum tax liability of the agricultural plots (ст. 38-1
 //! ПКУ): the source of the annex МПЗ of the profit tax return (п. 141.9 ПКУ).
 
-use engine::notice::Notices;
-use engine::prelude::*;
-use engine::usecase::Access;
-use engine::usecase::ErrorCode;
+use module_sdk_ledger::notice::Notices;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Access;
+use module_sdk_ledger::usecase::ErrorCode;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::queries::land::mpz_rows;
 
-engine::input! {
+module_sdk_ledger::input! {
     #[derive(Debug)]
     pub struct MpzInput {
         org: ["required", "uuid"],
@@ -60,15 +60,15 @@ impl Query for MinimumTaxLiabilityGet {
     const LABELS: &'static [(&'static str, &'static str)] = &[("year", "Рік")];
     /// An unknown organization or community; the coefficient of МПЗ not set on 1 January.
     const ERRORS: &'static [ErrorCode] = &[ErrorCode::NotFound, ErrorCode::Business];
-    type Speed = engine::usecase::SlowOnLargeData;
+    type Speed = module_sdk_ledger::usecase::SlowOnLargeData;
     type Input = MpzInput;
     type Output = MpzOutput;
 
     fn result_schema() -> Option<Value> {
-        engine::usecase::result_schema_of::<Self::Output>()
+        module_sdk_ledger::usecase::result_schema_of::<Self::Output>()
     }
 
-    fn execute(&self, input: MpzInput, ctx: &engine::ReadCtx<'_>) -> Result<MpzOutput> {
+    fn execute(&self, input: MpzInput, ctx: &module_sdk_ledger::ReadCtx<'_>) -> Result<MpzOutput> {
         super::require_org(ctx, &input.org)?;
         let (rows, problems) = mpz_rows(ctx, &input.org, super::year(input.year)?)?;
         let total = rows.iter().fold(Amount::ZERO, |a, r| a + r.mpz);

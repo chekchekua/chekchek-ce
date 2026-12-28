@@ -9,11 +9,15 @@ mod checks;
 pub(crate) mod contract;
 pub(crate) mod contract_defaults;
 mod counterparty;
+mod counterparty_branch;
 mod country;
 mod declarative;
 mod division;
 mod equity_movement;
+mod filled;
+mod income_tax;
 mod item;
+mod item_price;
 mod kved;
 mod kzep;
 mod names;
@@ -36,14 +40,22 @@ pub use contract_defaults::{
 use counterparty::*;
 pub use counterparty::{
     COUNTRY, CounterpartyData, CounterpartyKind, CounterpartyTaxSystem, FOP_REGISTRY,
-    FOP_REGISTRY_DATE, NonresidentKind, VAT_PAYER, VAT_PAYER_FROM, VAT_PAYER_UNTIL,
-    counterparty_vat_payer_on, fop_registration_confirmed, nonresident_card,
+    FOP_REGISTRY_DATE, NonresidentKind, PartyOfFile, VAT_PAYER, VAT_PAYER_FROM, VAT_PAYER_UNTIL,
+    counterparty_of_file, counterparty_vat_payer_on, counterparty_with_code,
+    fop_registration_confirmed, nonresident_card,
+};
+pub use counterparty_branch::{
+    BranchName, COUNTERPARTY_BRANCH, CounterpartyBranch, CounterpartyBranchData, branch_of_deal,
+    branch_ref, deal_branch_ref,
 };
 pub use country::*;
 pub use declarative::*;
 pub use division::*;
 pub use equity_movement::*;
+pub use filled::FilledInResponses;
+pub use income_tax::{IncomeTaxBudget, holds_payee_only, paid_settlement};
 pub use item::*;
+pub use item_price::{PriceTerms, PriceVat, item_price};
 pub use kved::*;
 pub use kzep::*;
 pub use names::*;
@@ -65,6 +77,8 @@ pub use crate::accounting::vat::rates::{
 use crate::accounting::assets::FIXED_ASSET;
 use crate::accounting::people::EMPLOYEE;
 use crate::app::CoreBuilder;
+use crate::platform::ext::delivery;
+use crate::platform::modules_seen;
 
 /// Registers core catalog types, subconto kinds and the upgrade of existing databases.
 pub(crate) fn register(app: &mut CoreBuilder<'_>) {
@@ -80,6 +94,10 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     ]);
     // «Довідкові дані не завантажено» on «Головне»
     app.signals(crate::platform::reference::signal::ReferenceDataMissing);
+    // «Модуль не підключено» on «Головне»
+    app.signals(modules_seen::signal::ModulesAbsent);
+    // «Події не доставлено» of an external service.
+    app.deadlines(delivery::UndeliveredEvents);
     // Card invariants on their structures (`impl CatalogInvariants`): `catalog.save` runs them
     // after the type's own `validate`. For organizations, choosing, reading and printing belong to
     // the `base` brick, and creating and changing to `setup`.
@@ -92,11 +110,18 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     // Registers the field classes of the card (`#[fields(classified)]`). Extension fields join them
     // when they are registered (`Of<Organization>`).
     organization::register_field_classes(app.app());
+    // What a document keeps of the cards of its parties when it is drawn up.
+    organization::register_requisites(app.app());
+    counterparty::register_requisites(app.app());
+    counterparty_branch::register_requisites(app.app());
     contract::register_field_classes(app.app());
     // The fields of an item the postings read replay its calculators, the rest not.
     item::register_field_classes(app.app());
     app.catalog(CounterpartyCatalog)
         .typed::<crate::kinds::Counterparty>()
+        .invariants();
+    app.catalog(counterparty_branch::CounterpartyBranchCatalog)
+        .typed::<CounterpartyBranch>()
         .invariants();
     app.catalog(ContractCatalog)
         .typed::<crate::kinds::Contract>()
@@ -107,6 +132,7 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     contract_defaults::register(app);
     crate::accounting::cash::receiving::register_rules(app);
     app.catalog(ItemCatalog).typed::<Item>().invariants();
+    app.app().catalog_warnings("item", item::item_warnings);
     app.catalog(DivisionCatalog)
         .typed::<Division>()
         .invariants();
@@ -139,7 +165,13 @@ pub(crate) fn register(app: &mut CoreBuilder<'_>) {
     declarative::register(app);
     // The card address is a composite field, returned as an object in the responses.
     address::register(app);
-    for catalog in ["organization", "counterparty", "person", "warehouse"] {
+    for catalog in [
+        "organization",
+        "counterparty",
+        COUNTERPARTY_BRANCH,
+        "person",
+        "warehouse",
+    ] {
         app.app()
             .catalog_computed(catalog, address::address_objects);
     }

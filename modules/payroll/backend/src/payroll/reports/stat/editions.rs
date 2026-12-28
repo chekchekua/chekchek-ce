@@ -23,8 +23,9 @@
 //! publishes it, not a release.
 
 use chrono::NaiveDate;
-use engine::prelude::*;
-use kernel::Form;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::kernel::Form;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::model::norms::{
     STAT_1PV_DUE_DAY, STAT_3BORG_DUE_DAY, STAT_DEADLINE_CALENDAR, StatCalendarRow,
@@ -71,7 +72,7 @@ impl DueDay {
             Error::internal(format!(
                 "норма «{}» не діє на {}, а редакція бланка за цей період є",
                 key.code(),
-                kernel::format_date_ua(last.last_day())
+                module_sdk_ledger::kernel::format_date_ua(last.last_day())
             ))
         })
     }
@@ -101,9 +102,9 @@ pub struct Edition {
 /// and the rows of the Держстат calendar for the year of the submission (`calendar` is `None`
 /// without one): the date in the calendar, otherwise the day of the form moved to the next working
 /// day of the core calendar `cal`, the core's rule for Держстат forms
-/// ([`engine::calendar::NormCalendar::stat_form_due`]).
+/// ([`module_sdk_ledger::calendar::NormCalendar::stat_form_due`]).
 pub fn due_from(
-    cal: &engine::calendar::NormCalendar,
+    cal: &module_sdk_ledger::calendar::NormCalendar,
     last: Period,
     row: &str,
     day: u32,
@@ -134,7 +135,7 @@ impl Edition {
         let calendar = STAT_DEADLINE_CALENDAR.version(ctx, next.first_day())?;
         let day = self.due_day.on(ctx, last)?;
         let (d, by_calendar) = due_from(
-            &engine::calendar::NormCalendar::load(ctx)?,
+            &NormCalendar::load(ctx)?,
             last,
             self.calendar_row,
             day,
@@ -255,7 +256,7 @@ pub fn edition(editions: &'static [Edition], p: Period) -> Result<&'static Editi
 /// Rows of № 1-ПВ (місячна), розділ I, графа 1 «За звітний місяць» (the same in № 128 and № 117):
 /// code, the name of the indicator on the form. № 1-ПВ (місячна): the lines of розділ I
 /// ([`PV_MONTHLY_ROWS`]). A line that the form does not have does not compile
-/// ([`kernel::FormLine::of`] in a `const`).
+/// ([`module_sdk_ledger::kernel::FormLine::of`] in a `const`).
 pub struct Pv1Monthly;
 
 impl Form for Pv1Monthly {
@@ -604,7 +605,7 @@ mod tests {
         ];
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2026, 10),
                 ROW_PV_MONTHLY,
                 7,
@@ -614,7 +615,7 @@ mod tests {
         );
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2026, 2),
                 ROW_PV_MONTHLY,
                 7,
@@ -624,7 +625,7 @@ mod tests {
         );
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2026, 10),
                 ROW_BORG3,
                 7,
@@ -635,7 +636,7 @@ mod tests {
         // A row that the calendar does not have takes the day of the form.
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2026, 9),
                 ROW_PV_QUARTERLY,
                 7,
@@ -651,7 +652,7 @@ mod tests {
         // 07.02.2027 is a Sunday.
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2027, 1),
                 ROW_PV_MONTHLY,
                 7,
@@ -662,7 +663,7 @@ mod tests {
         // 07.04.2027 is a Wednesday.
         assert_eq!(
             due_from(
-                &engine::calendar::NormCalendar::builtin(),
+                &module_sdk_ledger::calendar::NormCalendar::builtin(),
                 p(2027, 3),
                 ROW_PV_MONTHLY,
                 7,

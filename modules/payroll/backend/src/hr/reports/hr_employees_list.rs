@@ -2,17 +2,19 @@
 //! tenure.
 
 use chrono::{Datelike, NaiveDate};
-use engine::kinds::Division;
-use engine::prelude::*;
-use engine::typed::{FieldEnum, FieldSet, Ref, ReportParams, ReportRowValues};
-use kernel::OnDate;
+use module_sdk_ledger::core_catalogs::Sex;
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kinds::Division;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, FieldSet, Ref, ReportParams, ReportRowValues};
 
-use crate::domain::text::fmt_date;
+use crate::domain::text::{OrBlank, fmt_date};
 use crate::hr::model::catalogs::employee::{ContractKind, Employee, EmployeeTerms};
+use crate::hr::model::norms::keys as norms;
 use crate::hr::model::person::{PersonInfo, age_on, younger_than};
 use crate::hr::queries::employment::Timeline;
 use crate::hr::registers::payroll_hr::HrTermsRecord;
-use crate::hr::reports::common::{OrgParams, latest_hr, read_params};
+use crate::hr::reports::common::{OrgParams, latest_hr, read_params, repr};
 use crate::hr::reports::hr_personnel_history;
 
 /// The lists of «Списки працівників» (persons whom the КЗпП specially protects).
@@ -47,7 +49,7 @@ pub struct EmployeesListParams {
 }
 
 /// A row of «Списки працівників»: an employee on the date.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct EmployeesListRow {
     #[column(label = "Табельний номер")]
     pub tab_number: String,
@@ -77,7 +79,7 @@ pub struct EmployeesListRow {
 }
 
 /// The totals of «Списки працівників»: the number of employees.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 struct EmployeesListTotal {
     #[column(label = "Працівник")]
     name: String,
@@ -90,6 +92,63 @@ pub(crate) fn years_months(from: NaiveDate, to: NaiveDate) -> String {
     }
     let months = months.max(0);
     format!("{} р. {} міс.", months / 12, months % 12)
+}
+
+/// The filter of the list with the ages it needs on the date.
+struct Selection {
+    filter: ListFilter,
+    date: NaiveDate,
+    /// The guarantees of ч. 3 ст. 184, ст. 176 КЗпП: women with children under 3
+    /// (`hr.guarantee_child_age`).
+    guarantee_age: Option<u32>,
+    /// The minors of ст. 187 КЗпП (`hr.minor_age` on the date of the list).
+    minor_age: Option<i32>,
+}
+
+impl Selection {
+    fn of(ctx: &ReadCtx<'_>, filter: ListFilter, date: NaiveDate) -> Result<Self> {
+        let (mut guarantee_age, mut minor_age) = (None, None);
+        match filter {
+            ListFilter::WomenChildrenUnder3 => {
+                guarantee_age = Some(norms::GUARANTEE_CHILD_AGE.on(ctx, date)?);
+            }
+            ListFilter::Under18 => {
+                let age = i32::try_from(norms::MINOR_AGE.on(ctx, date)?)
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                minor_age = Some(age);
+            }
+            ListFilter::Disabled | ListFilter::FixedTerm | ListFilter::All => {}
+        }
+        Ok(Selection {
+            filter,
+            date,
+            guarantee_age,
+            minor_age,
+        })
+    }
+
+    fn keeps(&self, emp: &Employee, info: &PersonInfo, contract: Option<ContractKind>) -> bool {
+        let date = self.date;
+        match self.filter {
+            ListFilter::Under18 => info
+                .birth_date
+                .map(|birth| age_on(birth, date))
+                .zip(self.minor_age)
+                .is_some_and(|(age, minor)| age < minor),
+            ListFilter::Disabled => info.disabled_on(emp, date),
+            ListFilter::WomenChildrenUnder3 => {
+                info.female()
+                    && info.children.iter().any(|c| {
+                        c.birth <= date
+                            && self
+                                .guarantee_age
+                                .is_some_and(|age| younger_than(c.birth, date, age))
+                    })
+            }
+            ListFilter::FixedTerm => contract.is_some_and(ContractKind::has_end),
+            ListFilter::All => true,
+        }
+    }
 }
 
 /// `hr.employees_list` «Списки працівників».
@@ -105,31 +164,10 @@ impl Report for EmployeesList {
         let p: EmployeesListParams = read_params(params)?;
         let (org, date) = (p.org.id(), p.date);
         let division = p.division.map(|r| r.id());
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
+
+        // saturate: the default filter of the report is everybody
         let filter = p.filter.unwrap_or(ListFilter::All);
-        // The guarantees of ч. 3 ст. 184, ст. 176 КЗпП: women with children under 3
-        // (`hr.guarantee_child_age`).
-        let guarantee_age = match filter {
-            ListFilter::WomenChildrenUnder3 => {
-                Some(crate::hr::model::norms::keys::GUARANTEE_CHILD_AGE.on(ctx, date)?)
-            }
-            ListFilter::Under18
-            | ListFilter::Disabled
-            | ListFilter::FixedTerm
-            | ListFilter::All => None,
-        };
-        // The minors of ст. 187 КЗпП (`hr.minor_age` on the date of the list).
-        let minor_age = match filter {
-            ListFilter::Under18 => Some(
-                i32::try_from(crate::hr::model::norms::keys::MINOR_AGE.on(ctx, date)?)
-                    .map_err(|e| Error::internal(e.to_string()))?,
-            ),
-            ListFilter::WomenChildrenUnder3
-            | ListFilter::Disabled
-            | ListFilter::FixedTerm
-            | ListFilter::All => None,
-        };
+        let selection = Selection::of(ctx, filter, date)?;
         let mut result = ReportResult::new(
             "Списки працівників",
             format!("{}, на {}", filter.label(), fmt_date(date)),
@@ -149,7 +187,6 @@ impl Report for EmployeesList {
                 continue;
             }
             let info = PersonInfo::of(ctx, &emp)?;
-            let age = info.birth_date.map(|b| age_on(b, date));
             // The contract kind in the last order (`payroll.hr`, else the card).
             let contract = latest_hr(
                 ctx,
@@ -161,50 +198,30 @@ impl Report for EmployeesList {
                 ),
                 date,
             )?;
-            let keep = match filter {
-                ListFilter::Under18 => age.zip(minor_age).is_some_and(|(a, m)| a < m),
-                ListFilter::Disabled => info.disabled_on(&emp, date),
-                ListFilter::WomenChildrenUnder3 => {
-                    info.female()
-                        && info.children.iter().any(|c| {
-                            c.birth <= date
-                                && guarantee_age.is_some_and(|g| younger_than(c.birth, date, g))
-                        })
-                }
-                ListFilter::FixedTerm => contract.is_some_and(ContractKind::has_end),
-                ListFilter::All => true,
-            };
-            if !keep {
+            if !selection.keeps(&emp, &info, contract) {
                 continue;
             }
             let start = tl.employment_start(date);
-            let repr = |id: Option<Id>| {
-                // saturate: text for the user: a missing value shows as empty text
-                id.map(|i| ctx.repr(&i.to_string()).unwrap_or_default())
-                    // saturate: text for the user: a missing value shows as empty text
-                    .unwrap_or_default()
-            };
             let row = EmployeesListRow {
                 tab_number: emp.code.clone(),
                 name: emp.name.clone(),
                 birth_date: info.birth_date,
-                age: age.map(i64::from),
+                age: info.birth_date.map(|birth| age_on(birth, date).into()),
                 gender: match info.sex.card() {
-                    Some(engine::core_catalogs::Sex::Female) => "ж",
-                    Some(engine::core_catalogs::Sex::Male) => "ч",
+                    Some(Sex::Female) => "ж",
+                    Some(Sex::Male) => "ч",
                     None => "",
                 }
                 .to_string(),
-                division: repr(div),
-                position: repr(terms.position.or(emp.position)),
+                division: repr(ctx, div)?,
+                position: repr(ctx, terms.position.or(emp.position))?,
                 rate: terms.rate.value().normalize().to_string(),
-                // saturate: text for the user: a missing value shows as empty text
-                contract_kind: contract.map(|k| k.label()).unwrap_or_default().to_string(),
+                contract_kind: contract.map(|k| k.label()).or_blank().to_string(),
                 hire_date: start,
                 tenure: start.map(|s| years_months(s, date)),
             };
             rows.push((
-                engine::catalog::uk_sort_key(&emp.name),
+                module_sdk_ledger::catalog::uk_sort_key(&emp.name),
                 ReportRow::of(0, &row).drill(
                     EmployeesListRow::F.name,
                     hr_personnel_history::drill(org, emp.reference()),
@@ -227,7 +244,7 @@ mod tests {
 
     #[test]
     fn tenure_in_years_and_months() {
-        let d = |s| kernel::parse_date(s).unwrap();
+        let d = |s| module_sdk_ledger::kernel::parse_date(s).unwrap();
         assert_eq!(
             years_months(d("2025-01-01"), d("2026-11-01")),
             "1 р. 10 міс."

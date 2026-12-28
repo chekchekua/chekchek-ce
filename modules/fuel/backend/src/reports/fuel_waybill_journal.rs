@@ -3,19 +3,20 @@
 //! write-off act lists yet (the signal «Подорожні листи без акта списання ПММ» of «Склад» opens the
 //! journal this way).
 
-use engine::accounting::reports::PeriodParams;
-use engine::accounting::reports::params::read;
-use engine::core_catalogs::Vehicle;
-use engine::kinds::Employee;
-use engine::people::EMPLOYED_ON;
-use engine::prelude::*;
-use engine::report::period_subtitle;
-use engine::typed::{
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::people::EMPLOYED_ON;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::params::read;
+use module_sdk_ledger::report::period_subtitle;
+use module_sdk_ledger::typed::{
     FieldSet, Ref, ReportParams, ReportRow as TypedReportRow, ReportRowValues, TypedRow,
 };
 
 use super::{name_of, qty, waybills};
 use crate::domain::norms::{Km, Odometer};
+use crate::model::driver::driver_name;
 use crate::queries::waybills::in_writeoff_acts;
 
 /// The code of the report (the drill-down of «Витрата палива: норма і факт»).
@@ -113,7 +114,7 @@ impl Report for WaybillJournal {
                 number: w.doc.number.clone(),
                 date: w.doc.date,
                 vehicle: name_of(ctx, h.vehicle.map(|v| v.id()))?,
-                driver: name_of(ctx, h.driver.map(|d| d.id()))?,
+                driver: driver_name(ctx, &p.period.org(), h.driver)?,
                 // saturate: a blank odometer reading shows as zero
                 odometer_out: h.odometer_out.unwrap_or_default().normalized(),
                 // saturate: a blank odometer reading shows as zero

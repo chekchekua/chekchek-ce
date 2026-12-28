@@ -19,39 +19,44 @@ pub mod print {
 }
 
 use chrono::NaiveDate;
-use engine::document::Phase;
-use engine::explain::Subject;
-use engine::prelude::*;
-use kernel::Percent;
-use kernel::trace::{Calc, Reason, Source, Unit};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::explain::Subject;
+use module_sdk_ledger::kernel::trace::{Calc, Reason, Source, Trace, Unit, Val};
+use module_sdk_ledger::kernel::{Exact, Percent};
+use module_sdk_ledger::meta::total_labels;
+use module_sdk_ledger::prelude::*;
 use rust_decimal_macros::dec;
 
 use crate::domain::average_stamp::{self, CalcWarnings};
-use crate::domain::text::fmt_date;
+use crate::domain::text::{fmt_amount, fmt_date};
 use crate::hr::Employee;
 use crate::hr::HR_REGISTER;
-use crate::hr::{AbsenceKind, Timeline, doc_types};
+use crate::hr::{Absence, AbsenceKind, Timeline, doc_types};
 use crate::hr::{Calendar, split_by_month};
 use crate::hr::{average_gap_warning, check_absence, load_employee_opt, preview_inputs};
-use crate::payroll::calc::average::{AverageInputs, AverageResult};
+use crate::payroll::calc::average::{AverageInputs, AverageResult, PaidAverage};
+use crate::payroll::calc::salary::contract_pay;
 use crate::payroll::calc::{AccrualRow, Env};
+use crate::payroll::documents::piece_work::trip::TripOrders;
 use crate::payroll::domain::rules;
 use crate::payroll::domain::rules::average::avg_reasons as r;
 use crate::payroll::explain::average as rule;
-use crate::payroll::model::catalogs::accrual_kind::kind_codes;
-use crate::payroll::registers::payroll_accruals::history_bound;
-use engine::kinds;
-use engine::typed::{
+use crate::payroll::model::catalogs::accrual_kind::{AccrualKind, kind_codes};
+use crate::payroll::registers::payroll_accruals::{ACCRUALS, history_bound};
+use crate::payroll::rules::notices::PayrollDocNotice;
+use module_sdk_ledger::kernel::WorkingDays;
+use module_sdk_ledger::kinds;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::typed::{
     AnyDocRef, DocDraft, DocFields, DocInvariants, DocTotals, FieldEnum, Ref, TypedRow,
 };
-use kernel::WorkingDays;
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Оплата за середнім заробітком».
     pub AveragePayment = crate::hr::doc_types::AVERAGE_PAYMENT
 );
 
-engine::typed_document!(AveragePayment => header = AveragePaymentHeader, totals = AveragePaymentTotals);
+module_sdk_ledger::typed_document!(AveragePayment => header = AveragePaymentHeader, totals = AveragePaymentTotals);
 
 /// The reason the average earnings are kept.
 #[derive(FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -247,6 +252,8 @@ pub fn payroll_rows_t(
     let absences = env.absences(&emp.id)?;
     let paid: Vec<_> = absences
         .of(&emp.id)
+        .filter(|a| !absences.worked_trips.iter().any(|t| t.doc == a.doc))
+        .chain(&absences.worked_trips)
         .filter(|a| {
             matches!(
                 a.kind,
@@ -261,6 +268,7 @@ pub fn payroll_rows_t(
         return Ok(Vec::new());
     }
     let facts = facts.averaged(env)?;
+    let norm_hours = env.norm_hours(emp, tl);
     let inputs = AverageInputs {
         cal: &env.cal,
         kinds: &env.kinds,
@@ -272,20 +280,13 @@ pub fn payroll_rows_t(
         history_from: env.history_from,
         schedule_day: Some(&schedule_day),
         payroll_months: None,
+        norm_hours: &norm_hours,
     };
+    let orders = TripOrders::load(env.ctx, &env.org, &[emp.id], paid.iter().copied())?;
     let mut out = Vec::new();
     for a in paid {
         let doc = env.ctx.document(&a.doc)?;
-        // The business-trip order pays as the reason «відрядження».
-        let reason = if doc.doc_type == crate::hr::BUSINESS_TRIP {
-            AverageReason::BusinessTrip
-        } else {
-            // A blank or unknown reason counts as «інший випадок».
-            doc.header
-                .read(AveragePaymentHeader::F.reason)?
-                // saturate: a blank reason is «інший випадок», the default of the declaration
-                .unwrap_or(AverageReason::Other)
-        };
+        let reason = reason_of(&doc)?;
         // A call-up for military service before 19.07.2022 (ч. 3 ст. 119 КЗпП, the norm
         // `hr.military_service_keeps_average`) has its own kind with the flags of `average_other`.
         let kind_code = if a.kind == AbsenceKind::MilitaryAverage {
@@ -302,106 +303,310 @@ pub fn payroll_rows_t(
             if action != p || days == 0 {
                 continue;
             }
-            let mut c = Calc::on();
-            let n = c.days("days", i64::from(days), || Source::calendar(from, to));
-            let hundred = c.operand("percent", dec!(100), Unit::Percent, Source::Constant);
-            let by_average = avg.pay_t(&mut c, &n, &hundred);
-            let mut daily = avg.daily;
-            // КЗпП ч. 5 ст. 121: work on a business trip is paid «відповідно до умов, визначених
-            // трудовим або колективним договором, і розмір такої оплати праці не може бути нижчим
-            // середнього заробітку», that is, by the salary of these days if it is higher than the
-            // average, otherwise by the average. The average side is compared unrounded (the
-            // unrounded daily average × the days): a salary above it is never below the rounded
-            // average, and a salary not above it is never above that average.
-            let mut kind = kind;
-            let v = if reason == AverageReason::BusinessTrip {
-                let contract =
-                    crate::payroll::calc::salary::contract_pay(env, emp, tl, p, from, to)?;
-                let by_avg = by_average.amount();
-                let by_avg_exact = avg.daily_exact() * Decimal::from(days);
-                let id = emp.id;
-                if contract.decimal() > by_avg_exact {
-                    // Paid by the contract: this is pay for work done, so it has its own kind
-                    // (worked time in the share of the indexation).
-                    kind = env.kinds.by_code(kind_codes::BUSINESS_TRIP_CONTRACT)?;
-                    daily = Amount::new(contract.decimal() / Decimal::from(days));
-                    let cv = c.amount("contract", contract, || {
-                        Source::register(HR_REGISTER)
-                            .filter("employee", id)
-                            .filter("from", from)
-                            .filter("to", to)
-                    });
-                    // The salary of the days is not rounded per day, only the result (salary × days
-                    // / norm, once), so the salary taken off for the days of the trip and the pay
-                    // for them agree. The days of a month part are not zero (zero ones are skipped
-                    // above).
-                    let per_day = c.div(&cv, &n).ok_or_else(|| {
-                        Error::internal(format!(
-                            "середній заробіток: оплата за договором {contract} не ділиться на {days} дн."
-                        ))
-                    })?;
-                    let per_day = c.as_unit(per_day, Unit::Money);
-                    let pay = rules::average_pay_t(&mut c, &per_day, &n, &hundred);
-                    c.because(pay, || {
-                        Reason::new(r::TRIP_CONTRACT_HIGHER)
-                            .param("contract", contract)
-                            .param("byAverage", by_avg)
-                    })
-                } else {
-                    c.note(|| {
-                        Reason::new(r::TRIP_AVERAGE_NOT_LOWER)
-                            .param("contract", contract)
-                            .param("byAverage", by_avg)
-                    });
-                    by_average
-                }
-            } else {
-                by_average
-            };
-            let trace = c.finish(rule::AVERAGE_PAY, &v);
-            let explain = match trace
-                .as_ref()
-                .and_then(crate::payroll::explain::average::trip_choice)
-            {
-                Some((contract, by_average)) => format!(
-                    "за умовами трудового договору (оклад за ці дні) {} — більше, ніж за середнім {} ({}); ч. 5 ст. 121 КЗпП: оплата не нижче середнього заробітку",
-                    crate::domain::text::fmt_amount(contract),
-                    crate::domain::text::fmt_amount(by_average),
-                    avg.explain()
-                ),
-                None => avg.explain(),
-            };
-            let mut row = AccrualRow::new(emp.reference(), kind.reference(), action, v.amount());
-            row.from = Some(from);
-            row.to = Some(to);
-            row.days = i64::from(days);
-            row.base = Some(daily);
-            row.percent = Some(Percent::new(dec!(100)));
-            row.source = Some(a.doc);
-            row.note = format!(
-                "{} {} ({}–{}), {days} роб. дн.: {explain}",
-                kind.name,
-                a.number,
-                fmt_date(from),
-                fmt_date(to),
-            );
-            let mut traces: crate::payroll::calc::salary::RowTraces = Vec::new();
-            if on {
-                traces.extend(trace.map(|t| ("amount", t)));
-                if daily == avg.daily {
-                    traces.extend(avg.shown_trace().map(|t| ("base", t)));
-                }
-                let mut d = Calc::on();
-                let n = d.days("days", i64::from(days), Source::calendar(from, to));
-                traces.extend(d.finish(rule::AVERAGE_PAY, &n).map(|t| ("days", t)));
-                let mut d = Calc::on();
-                let pc = d.operand("percent", dec!(100), Unit::Percent, Source::Constant);
-                traces.extend(d.finish(rule::AVERAGE_PAY, &pc).map(|t| ("percent", t)));
-            }
-            out.push((row, traces));
+            out.extend(part_row_t(
+                (env, emp, tl),
+                (p, from, to, days),
+                (a, orders.of(emp.reference(), AnyDocRef(a.doc), p)),
+                &avg,
+                kind,
+                reason,
+                on,
+            )?);
         }
     }
     Ok(out)
+}
+
+/// The row of the days of a document that fall on the month, with its traces; `None` when the
+/// piece-rate orders of the trip (`orders`) have paid its days in full.
+fn part_row_t(
+    (env, emp, tl): (&Env<'_>, &Employee, &Timeline),
+    part: (Period, NaiveDate, NaiveDate, u32),
+    (a, orders): (&Absence, Option<Amount>),
+    avg: &PaidAverage,
+    kind: &AccrualKind,
+    reason: AverageReason,
+    on: bool,
+) -> Result<Option<(AccrualRow, crate::payroll::calc::salary::RowTraces)>> {
+    let (p, from, to, days) = part;
+    let mut c = Calc::on();
+    let n = c.days("days", i64::from(days), || Source::calendar(from, to));
+    let hundred = c.operand("percent", dec!(100), Unit::Percent, Source::Constant);
+    let by_average = avg.pay_t(&mut c, &n, &hundred);
+
+    let mut daily = avg.daily;
+    let mut daily_trace = if on { avg.shown_trace() } else { None };
+    let mut kind = kind;
+    let v = if reason == AverageReason::BusinessTrip {
+        let pay = trip_pay_t(
+            &mut c,
+            (env, emp, tl),
+            part,
+            (avg, orders),
+            by_average,
+            (&n, &hundred),
+        )?;
+        if pay.by_contract {
+            // Paid by the contract: this is pay for work done, so it has its own kind
+            // (worked time in the share of the indexation).
+            kind = env.kinds.by_code(kind_codes::BUSINESS_TRIP_CONTRACT)?;
+        }
+        if let Some(per_day) = pay.per_day {
+            (daily, daily_trace) = per_day;
+        }
+        pay.amount
+    } else {
+        by_average
+    };
+
+    if v.is_zero() && orders.is_some() {
+        return Ok(None);
+    }
+    let trace = c.finish(rule::AVERAGE_PAY, &v);
+    let explain = note_of(trace.as_ref(), avg);
+
+    let mut row = AccrualRow::new(emp.reference(), kind.reference(), p, v.amount());
+    row.from = Some(from);
+    row.to = Some(to);
+    row.days = i64::from(days);
+    row.base = Some(daily);
+    row.percent = Some(Percent::new(dec!(100)));
+    row.source = Some(a.doc);
+    row.note = format!(
+        "{} {} ({}–{}), {days} роб. дн.: {explain}",
+        kind.name,
+        a.number,
+        fmt_date(from),
+        fmt_date(to),
+    );
+
+    let traces = if on {
+        traces_of(trace, daily_trace, (from, to, days))
+    } else {
+        Vec::new()
+    };
+    Ok(Some((row, traces)))
+}
+
+/// The reason of the payment by the average.
+fn reason_of(doc: &Document) -> Result<AverageReason> {
+    // The business-trip order pays as the reason «відрядження».
+    Ok(if doc.doc_type == crate::hr::BUSINESS_TRIP {
+        AverageReason::BusinessTrip
+    } else {
+        // A blank or unknown reason counts as «інший випадок».
+        doc.header
+            .read(AveragePaymentHeader::F.reason)?
+            // saturate: a blank reason is «інший випадок», the default of the declaration
+            .unwrap_or(AverageReason::Other)
+    })
+}
+
+/// The pay for the days of a business trip, and the pay per day if it is that of the contract.
+///
+/// КЗпП ч. 5 ст. 121: work on a business trip is paid «відповідно до умов, визначених
+/// трудовим або колективним договором, і розмір такої оплати праці не може бути нижчим
+/// середнього заробітку», that is, by the salary of these days if it is higher than the
+/// average, otherwise by the average. The average side is compared unrounded (the
+/// unrounded daily average × the days): a salary above it is never below the rounded
+/// average, and a salary not above it is never above that average.
+fn trip_pay_t(
+    c: &mut Calc,
+    (env, emp, tl): (&Env<'_>, &Employee, &Timeline),
+    part: (Period, NaiveDate, NaiveDate, u32),
+    (avg, orders): (&PaidAverage, Option<Amount>),
+    by_average: Val,
+    (n, hundred): (&Val, &Val),
+) -> Result<TripPay> {
+    let (p, from, to, days) = part;
+    let contract = contract_pay(env, emp, tl, p, from, to)?;
+    let by_avg = by_average.amount();
+    let by_avg_exact = avg.day_rate() * Exact::new(days.into());
+
+    // The terms of the contract: the salary of the days and the orders of the trip.
+    let by_terms = match orders {
+        Some(orders) => contract + orders,
+        None => contract,
+    };
+    if by_terms.exact() > by_avg_exact {
+        return trip_by_contract_t(c, emp, part, (contract, orders, by_avg), (n, hundred));
+    }
+
+    if let Some(orders) = orders {
+        return Ok(trip_above_orders_t(c, emp, part, avg, (orders, by_average)));
+    }
+
+    c.note(|| beside_contract(Reason::new(r::TRIP_AVERAGE_NOT_LOWER), contract, by_avg));
+    Ok(TripPay {
+        amount: by_average,
+        per_day: None,
+        by_contract: false,
+    })
+}
+
+/// The reason with the salary of the days of the trip and their pay by the average.
+fn beside_contract(reason: Reason, contract: Amount, by_avg: Amount) -> Reason {
+    reason
+        .param("contract", contract)
+        .param("byAverage", by_avg)
+}
+
+/// The reason `code` with the pay by the orders of the trip.
+fn with_orders(code: &'static str, orders: Amount) -> Reason {
+    Reason::new(code).param("orders", orders)
+}
+
+/// The salary of the days of a trip: with its orders it is above the average.
+fn trip_by_contract_t(
+    c: &mut Calc,
+    emp: &Employee,
+    (_, from, to, days): (Period, NaiveDate, NaiveDate, u32),
+    (contract, orders, by_avg): (Amount, Option<Amount>, Amount),
+    (n, hundred): (&Val, &Val),
+) -> Result<TripPay> {
+    let id = emp.id;
+    let cv = c.amount("contract", contract, || {
+        Source::register(HR_REGISTER)
+            .filter("employee", id)
+            .filter("from", from)
+            .filter("to", to)
+    });
+
+    // The salary of the days is not rounded per day, only the result (salary × days / norm, once),
+    // so the salary taken off for the days of the trip and the pay for them agree. The days of a
+    // month part are not zero (the caller skips zero ones).
+    let per_day = c.div(&cv, n).ok_or_else(|| {
+        Error::internal(format!(
+            "середній заробіток: оплата за договором {contract} не ділиться на {days} дн."
+        ))
+    })?;
+    let per_day = c.as_unit(per_day, Unit::Money);
+    let pay = rules::average_pay_t(c, &per_day, n, hundred);
+
+    let amount = c.because(pay, || {
+        let higher = match orders {
+            Some(orders) => with_orders(r::TRIP_ORDERS_HIGHER, orders),
+            None => Reason::new(r::TRIP_CONTRACT_HIGHER),
+        };
+        beside_contract(higher, contract, by_avg)
+    });
+    Ok(TripPay {
+        amount,
+        per_day: Some((Amount::new(contract.decimal() / Decimal::from(days)), None)),
+        by_contract: true,
+    })
+}
+
+/// What the average of the days of a trip has above its orders.
+fn trip_above_orders_t(
+    c: &mut Calc,
+    emp: &Employee,
+    part: (Period, NaiveDate, NaiveDate, u32),
+    avg: &PaidAverage,
+    (orders, by_average): (Amount, Val),
+) -> TripPay {
+    let amount = rest_above_orders_t(c, emp, part.0, (orders, by_average));
+
+    let days = Decimal::from(part.3);
+    let per_day = Amount::new(amount.decimal() / days);
+    TripPay {
+        amount,
+        per_day: Some((per_day, rest_per_day_trace(emp, part, avg, orders))),
+        by_contract: false,
+    }
+}
+
+/// The average of the days less the orders of the trip.
+fn rest_above_orders_t(
+    c: &mut Calc,
+    emp: &Employee,
+    p: Period,
+    (orders, by_average): (Amount, Val),
+) -> Val {
+    let (id, by_avg) = (emp.id, by_average.amount());
+    let paid = c.amount("orders", orders, || {
+        Source::register(ACCRUALS)
+            .filter("employee", id)
+            .filter("actionPeriod", p)
+    });
+
+    let rest = c.sub(&by_average, &paid);
+    c.because(rest, || {
+        with_orders(r::TRIP_ORDERS_BELOW, orders).param("byAverage", by_avg)
+    })
+}
+
+/// The trace of what the average has above the orders, for a day: the cell `base` of the row.
+fn rest_per_day_trace(
+    emp: &Employee,
+    (p, from, to, days): (Period, NaiveDate, NaiveDate, u32),
+    avg: &PaidAverage,
+    orders: Amount,
+) -> Option<Trace> {
+    let mut c = Calc::on();
+    let n = c.days("days", i64::from(days), Source::calendar(from, to));
+    let hundred = c.operand("percent", dec!(100), Unit::Percent, Source::Constant);
+    let by_average = avg.pay_t(&mut c, &n, &hundred);
+    let rest = rest_above_orders_t(&mut c, emp, p, (orders, by_average));
+
+    let per_day = c.div(&rest, &n)?;
+    let per_day = c.as_unit(per_day, Unit::Money);
+    c.finish(rule::AVERAGE_PAY, &per_day)
+}
+
+/// What the payroll adds for the days of a trip besides its piece-rate orders.
+struct TripPay {
+    amount: Val,
+    /// The pay per day when it is not the average, with its trace; the pay per day of the contract
+    /// is an operand of the amount and has none.
+    per_day: Option<(Amount, Option<Trace>)>,
+    /// The pay by the terms of the contract, not by the average.
+    by_contract: bool,
+}
+
+/// The average (and the contract it was compared with) in the note of the row.
+fn note_of(trace: Option<&Trace>, avg: &PaidAverage) -> String {
+    if let Some((orders, by_average, below)) = trace.and_then(rule::trip_orders) {
+        let (orders, by_average) = (fmt_amount(orders), fmt_amount(by_average));
+        return if below {
+            format!(
+                "доплата до середнього заробітку: {by_average} − {orders} за нарядами відрядження; {} (ч. 5 ст. 121 КЗпП)",
+                avg.explain()
+            )
+        } else {
+            format!(
+                "оклад за ці дні; разом з нарядами відрядження ({orders}) — більше, ніж за середнім {by_average} ({}); ч. 5 ст. 121 КЗпП",
+                avg.explain()
+            )
+        };
+    }
+    match trace.and_then(rule::trip_choice) {
+        Some((contract, by_average)) => format!(
+            "за умовами трудового договору (оклад за ці дні) {} — більше, ніж за середнім {} ({}); ч. 5 ст. 121 КЗпП: оплата не нижче середнього заробітку",
+            fmt_amount(contract),
+            fmt_amount(by_average),
+            avg.explain()
+        ),
+        None => avg.explain(),
+    }
+}
+
+/// The traces of a filled row.
+fn traces_of(
+    trace: Option<Trace>,
+    daily: Option<Trace>,
+    (from, to, days): (NaiveDate, NaiveDate, u32),
+) -> crate::payroll::calc::salary::RowTraces {
+    let mut traces: crate::payroll::calc::salary::RowTraces = Vec::new();
+    traces.extend(trace.map(|t| ("amount", t)));
+    traces.extend(daily.map(|t| ("base", t)));
+    let mut d = Calc::on();
+    let n = d.days("days", i64::from(days), Source::calendar(from, to));
+    traces.extend(d.finish(rule::AVERAGE_PAY, &n).map(|t| ("days", t)));
+    let mut d = Calc::on();
+    let pc = d.operand("percent", dec!(100), Unit::Percent, Source::Constant);
+    traces.extend(d.finish(rule::AVERAGE_PAY, &pc).map(|t| ("percent", t)));
+    traces
 }
 
 /// «Оплата за середнім заробітком».
@@ -410,7 +615,7 @@ pub struct AveragePaymentType;
 /// The fill of the form ([`DocumentType::fill`]) and the computation the check of a document paid
 /// by an average repeats (`average_check`, `payroll.average_up_to_date`): one body over the
 /// bounded reads.
-pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Result<()> {
+pub(crate) fn compute(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &mut Document) -> Result<()> {
     let f = AveragePaymentHeader::F;
     doc.header.unset(f.working_days);
     doc.header.unset(f.avg_daily);
@@ -473,7 +678,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
         .map(crate::payroll::explain::average::pay_line)
         // saturate: an optional value that was not entered means none (0 / empty), as the form
         // shows it
-        .unwrap_or((avg.daily_exact(), Decimal::from(days), amount));
+        .unwrap_or((avg.day_rate().decimal(), Decimal::from(days), amount));
     doc.header.write(f.avg_daily, avg.daily);
     doc.header.write(f.amount, amount);
     // Shows the unrounded daily average so that the product gives the amount.
@@ -484,7 +689,7 @@ pub(crate) fn compute(ctx: &dyn engine::BoundedReads, doc: &mut Document) -> Res
             avg.explain(),
             crate::domain::text::fmt_exact(daily),
             days.normalize(),
-            crate::domain::text::fmt_amount(shown)
+            fmt_amount(shown)
         ),
     );
     let ex = ctx.explain();
@@ -512,7 +717,7 @@ impl DocumentType for AveragePaymentType {
             "Оплата за середнім заробітком",
             "Оплата за середнім заробітком",
         )
-        .total_labels(&[engine::meta::total_labels::TOTAL])
+        .total_labels(&[total_labels::TOTAL])
         .number_prefix("СЗ-")
         .printable()
         .header_of::<AveragePaymentHeader>()
@@ -532,19 +737,36 @@ impl DocumentType for AveragePaymentType {
         )
     }
 
-    fn new_draft(
+    fn fill(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
-        _b: Option<&Document>,
     ) -> Result<()> {
-        doc.header
-            .write(AveragePaymentHeader::F.start_date, doc.date);
-        Ok(())
+        compute(ctx, doc)
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
-        compute(ctx, doc)
+    /// Why the sum is zero: no working day of the employee in the period.
+    fn check(
+        &self,
+        _ctx: &dyn module_sdk_ledger::BoundedReads,
+        doc: &Document,
+        phase: Phase,
+        out: &mut DocChecks,
+    ) -> Result<()> {
+        match phase {
+            Phase::Edit => {}
+            Phase::Commit | Phase::Withdraw => return Ok(()),
+        }
+        let f = AveragePaymentHeader::F;
+        if doc.header.read(f.working_days)? == Some(WorkingDays::new(0)) {
+            out.notice(Notice::on(
+                PayrollDocNotice::AveragePaymentNoWorkingDays,
+                f.working_days.error(
+                    "У цьому періоді немає робочих днів за графіком працівника, тож оплати за середнім заробітком немає. Перевірте дати й графік роботи; роботу у вихідний оформіть документом «Робота понад норму»",
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Warns if the base period reaches months before the start of accounting that have no earnings
@@ -587,15 +809,15 @@ fn base_warnings(result: &AverageResult) -> Vec<FieldError> {
     result.gap_warnings(AveragePaymentHeader::F.avg_daily.name())
 }
 
-/// Invariants of pay at average earnings (`engine::typed::DocInvariants`): the absence is checked
-/// against the employment and the employee's other absences (`check_absence`, which is shared with
-/// the vacation and leave documents and reads the document itself).
+/// Invariants of pay at average earnings (`module_sdk_ledger::typed::DocInvariants`): the absence
+/// is checked against the employment and the employee's other absences (`check_absence`, which is
+/// shared with the vacation and leave documents and reads the document itself).
 impl DocInvariants for AveragePayment {
     type Reading = DocDraft<AveragePayment>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         check_absence(ctx, &doc.doc, errors, true)

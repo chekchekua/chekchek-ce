@@ -1,6 +1,6 @@
 //! `retail.markup_formula` (Т10 `StepRecompute`): a dry run of the closing of a closed month, on
 //! the same data, reproduces the markup of the goods sold that the closing step `retail.markup`
-//! (42) wrote off in that month.
+//! (44) wrote off in that month.
 //!
 //! **Basis.** НП(С)БО 9 «Запаси» п. 22: the cost of the goods sold at sale prices is their sale
 //! value less the markup of the goods sold, which is the sale value of the goods sold times the
@@ -18,11 +18,11 @@
 //! month was closed with: a step that reads the current date, a later month or a table outside the
 //! fingerprint of the month would give other entries.
 //!
-//! The violation case is the Rust test of the template (`engine::closing::recompute`): the public
-//! API cannot make a step read outside the fingerprint.
+//! The violation case is the Rust test of the template (`module_sdk_ledger::closing::recompute`):
+//! the public API cannot make a step read outside the fingerprint.
 
-use engine::closing::StepRecompute;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::closing::StepRecompute;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use crate::closing::MARKUP_STEP;
 
@@ -50,7 +50,7 @@ pub const MARKUP_FORMULA: StepRecompute = StepRecompute {
             .outcome(Outcome::Bug)
             .since("0.8.0")
             .cost(Cost::PerOrgPeriod)
-            .legal_paths(&[engine::closing::MONTH_CLOSING])
-            .violation_test(engine::closing::recompute::VIOLATION_TEST)
+            .legal_paths(&[module_sdk_ledger::closing::MONTH_CLOSING])
+            .violation_test(module_sdk_ledger::closing::recompute::VIOLATION_TEST)
     },
 };

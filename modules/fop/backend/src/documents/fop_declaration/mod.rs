@@ -4,7 +4,7 @@
 //!
 //! Posting writes no entries: a posted declaration marked filed is a snapshot of the filed rows.
 //! Whether it is filed, with the date and the receipt, is not a field of the document: the journal
-//! of submissions keeps it (`regforms::filing`; the mark is set by
+//! of submissions keeps it (`module_sdk_ledger::xml::filing`; the mark is set by
 //! `regforms.filing.set {document}`, and the document shows it as `extra.filing`). The next period
 //! takes rows 13 and 24 (J0103509: 09 and 20) from it, and a clarifying declaration compares with
 //! it (rows 15–20, 26–29; J0103509: 13–18, 22–25). A filed declaration cannot be changed or
@@ -24,17 +24,31 @@ pub use model::{
     LegalDeclaration,
 };
 
-use engine::app::{ItemRef, Menu};
-use engine::document::Phase;
-use engine::field_states::FieldState;
-use engine::notice::Notice;
-use engine::prelude::*;
+use std::sync::Arc;
+
+use module_sdk_ledger::app::{ItemRef, Menu};
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::kernel::{Year, format_amount_ua};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::status_doc;
+use module_sdk_ledger::xml::DocState;
+use module_sdk_ledger::xml::ReportPeriod;
+use module_sdk_ledger::xml::filing;
 
 use crate::rules::notices::FopNotice;
-use engine::typed::{DocDraft, DocInvariants, FieldId, FieldSet, FieldValue, Kind, TypedRow};
+use module_sdk_ledger::typed::{
+    DocDraft, DocInvariants, FieldId, FieldSet, FieldValue, Kind, TypedRow,
+};
 
-use crate::domain::declaration::Meaning;
+use crate::domain::calendar::year_field;
+use crate::domain::decl_period::DeclPeriod;
+use crate::domain::declaration::{DeclRows, Meaning};
+use crate::model::status::{Group, Timeline, org_kind};
 use crate::queries::declaration;
+use crate::queries::opening;
 
 pub struct DeclarationDoc {
     pub legal: bool,
@@ -57,15 +71,15 @@ fn table_rows<'a>(doc: &'a Document, table: &str) -> &'a [Row] {
 }
 
 /// Whether a declaration is filed with the ДПС: posted and marked in the journal of submissions
-/// (`regforms::filing`, the only home of the fact «подано»).
-pub fn is_filed(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<bool> {
-    Ok(doc.is_posted() && regforms::filing::document_filed(ctx, doc)?)
+/// (`module_sdk_ledger::xml::filing`, the only home of the fact «подано»).
+pub fn is_filed(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<bool> {
+    Ok(doc.is_posted() && filing::document_filed(ctx, doc)?)
 }
 
-/// The declaration as a report (`regforms::filing::FiledDocuments`): its form, its cumulative
-/// period and its state («звітна» 1, «звітна нова» 2, «уточнююча» 3; наказ № 729). A draft without
-/// a form or period, and a «довідково» declaration, is not a report.
-pub fn report_of(doc: &Document) -> Result<Option<regforms::filing::DocFiling>> {
+/// The declaration as a report (`module_sdk_ledger::xml::filing::FiledDocuments`): its form, its
+/// cumulative period and its state («звітна» 1, «звітна нова» 2, «уточнююча» 3; наказ № 729). A
+/// draft without a form or period, and a «довідково» declaration, is not a report.
+pub fn report_of(doc: &Document) -> Result<Option<module_sdk_ledger::xml::filing::DocFiling>> {
     let h = DeclarationHeader::F;
     let (Some((year, period)), Some(form), Some(kind)) = (
         period_of(doc)?,
@@ -75,19 +89,17 @@ pub fn report_of(doc: &Document) -> Result<Option<regforms::filing::DocFiling>> 
         return Ok(None);
     };
     let state = match kind {
-        DeclDocType::Report => regforms::DocState::Original,
-        DeclDocType::ReportNew => regforms::DocState::New,
-        DeclDocType::Clarifying => regforms::DocState::Clarifying,
+        DeclDocType::Report => DocState::Original,
+        DeclDocType::ReportNew => DocState::New,
+        DeclDocType::Clarifying => DocState::Clarifying,
         DeclDocType::Reference => return Ok(None),
     };
-    let year = crate::domain::calendar::year_field(year, h.year.name(), "Некоректний рік")?;
-    Ok(period
-        .tax_period(year)
-        .map(|p| regforms::filing::DocFiling {
-            form: form.code().to_string(),
-            period: regforms::ReportPeriod::from(p),
-            state,
-        }))
+    let year = year_field(year, h.year.name(), "Некоректний рік")?;
+    Ok(period.tax_period(year).map(|p| filing::DocFiling {
+        form: form.code().to_string(),
+        period: ReportPeriod::from(p),
+        state,
+    }))
 }
 
 /// A header field of a stored declaration; `None` if blank. A value that cannot be read is an error
@@ -103,7 +115,7 @@ pub fn stored_field<T: FieldValue>(
         Error::business(format!(
             "Декларація {} від {}: {e}. Значення в базі пошкоджене: перевірте базу або відновіть її з резервної копії",
             doc.number,
-            kernel::format_date_ua(doc.date)
+            module_sdk_ledger::kernel::format_date_ua(doc.date)
         ))
     })
 }
@@ -123,13 +135,17 @@ impl DocumentType for DeclarationDoc {
         Some(FILL_COMMAND)
     }
 
-    fn fill_check(&self, ctx: &dyn engine::InteractiveReads, doc: &Document) -> Result<()> {
+    fn fill_check(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &Document,
+    ) -> Result<()> {
         fill::fill_check(ctx, doc)
     }
 
     fn new_draft(
         &self,
-        ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
         _based_on: Option<&Document>,
     ) -> Result<()> {
@@ -147,9 +163,14 @@ impl DocumentType for DeclarationDoc {
         } else {
             p.quarter_start().prev()
         };
-        let p = crate::domain::decl_period::DeclPeriod::of_month(prev_q_end.month())
+        let year = prev_q_end.year_of();
+        let quarterly = DeclPeriod::of_month(prev_q_end.month())
             // saturate: the end of a quarter is a month of a period: the fallback to the year is unreachable
-            .unwrap_or(crate::domain::decl_period::DeclPeriod::Year);
+            .unwrap_or(DeclPeriod::Year);
+        let p = match annual_group(ctx, &doc.org, year)? {
+            Some(_) => DeclPeriod::Year,
+            None => quarterly,
+        };
         let h = DeclarationHeader::F;
         doc.header.write(h.year, i64::from(prev_q_end.year()));
         doc.header.write(h.period_type, p);
@@ -158,7 +179,11 @@ impl DocumentType for DeclarationDoc {
 
     /// A declaration that is not filed yet always shows the current data; a filed one keeps
     /// the rows it was filed with.
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let h = DeclarationHeader::F;
         let rows = DeclarationTables::F.rows.name();
         let stored = filed_unchanged(ctx, doc)?;
@@ -182,12 +207,16 @@ impl DocumentType for DeclarationDoc {
         Ok(())
     }
 
+    fn fill_on_save(&self, ctx: &dyn PostingReads, doc: &mut Document) -> Result<()> {
+        changed_to_not_annual(ctx, doc)
+    }
+
     /// A declaration posted as filed with the ДПС keeps the rows and the state it was filed with:
     /// `fill` refuses to change them (п. 50.1 ПКУ: an error is corrected by a new declaration,
     /// [`FILED_HINT`]).
     fn view(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         out: &mut DocView,
     ) -> Result<()> {
@@ -208,16 +237,19 @@ impl DocumentType for DeclarationDoc {
     /// «звітна нова» before the deadline, «уточнююча» after it), from the document itself.
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
     ) -> Result<()> {
         match phase {
-            Phase::Commit => correction_on_its_day(doc, out),
+            Phase::Commit => {
+                correction_on_its_day(doc, out)?;
+                annual_period(ctx, doc, out)
+            }
             // A declaration filed with the ДПС is not unposted (п. 50.1 ПКУ; its «подано» mark is
-            // the filing record of `regforms::filing`, read by the document's key). The form sees
-            // this rejection, so it does not offer «Скасувати проведення».
+            // the filing record of `module_sdk_ledger::xml::filing`, read by the document's key).
+            // The form sees this rejection, so it does not offer «Скасувати проведення».
             Phase::Withdraw if is_filed(ctx, doc)? => Err(Error::business(format!(
                 "Декларацію {} позначено поданою до ДПС: скасувати її проведення не можна. Для виправлення складіть «звітну нову» (до граничного строку) або уточнюючу декларацію (п. 50.1 ПКУ); якщо декларацію насправді не подано — спершу зніміть позначку «подано»",
                 doc.number
@@ -246,35 +278,34 @@ impl DocumentType for DeclarationDoc {
         let year = doc.header.read(DeclarationHeader::F.year)?;
         // A year out of the calendar is the error of the invariants, no warnings for it.
         let (Some(Ok(year)), Some(p)) = (
-            year.map(|y| {
-                crate::domain::calendar::year_field(y, DeclarationHeader::F.year.name(), "")
-            }),
+            year.map(|y| year_field(y, DeclarationHeader::F.year.name(), "")),
             h.value.period_type,
         ) else {
             return Ok(());
         };
         let h = h.value;
-        if let Some(n) = crate::queries::opening::missing_warning(ctx, &doc.org, year)? {
+        if let Some(n) = opening::missing_warning(ctx, &doc.org, year)? {
             out.notice(n.at(rows));
+        }
+        // The advances of groups 1–2 are in the annual declaration only.
+        if p == DeclPeriod::Year
+            && let Some(gap) = opening::RateGap::of_year(ctx, &doc.org, year)?
+        {
+            out.notice(gap.notice().at(rows));
         }
         // Warns when 3 % without VAT stays in force beyond the window of its cancellation within
         // the declaration period: its income is taxed at 3 % only if the register keeps that rate
         // (пп. 5 п. 293.8 ПКУ).
-        if let Some(o) = engine::tax_profile::status_doc::overdue_rate3(
-            ctx,
-            &doc.org,
-            year.first_day(),
-            p.end(year),
-        )? {
+        if let Some(o) = status_doc::overdue_rate3(ctx, &doc.org, year.first_day(), p.end(year))? {
             out.notice(o.notice(ctx)?.at(rows));
         }
         // Annex 1 of the annual declaration with the months before the start taken by default.
         if !crate::documents::stored_rows(doc, t.esv_annex).is_empty()
-            && let Some(m) = crate::queries::opening::esv_default_warning(ctx, &doc.org, year)?
+            && let Some(m) = opening::esv_default_warning(ctx, &doc.org, year)?
         {
             out.notice(m.at(t.esv_annex.name()));
         }
-        let filing = regforms::filing::document_filing(ctx, doc)?;
+        let filing = filing::document_filing(ctx, doc)?;
         if !filing.as_ref().is_some_and(|f| f.filed) {
             // The filed declaration of the previous period, whose rows this one takes, no longer
             // matches the data: file its clarifying declaration first.
@@ -283,43 +314,8 @@ impl DocumentType for DeclarationDoc {
             {
                 out.notice(n.at(rows));
             }
-            // A declaration not filed yet shows the data of the moment it was written: a change
-            // back-dated in the books afterwards makes it stale until it is written or filled
-            // again.
-            if doc.tables.get(rows).is_none_or(Vec::is_empty) {
-                return Ok(());
-            }
-            let mut fresh = doc.clone();
-            if engine::unless_refused(fill_document(ctx, &mut fresh))?.is_none() {
-                return Ok(());
-            }
-            let (saved, now) = (rows_of(doc)?, rows_of(&fresh)?);
-            let mut diffs = Vec::new();
-            let (tax_row, levy_row) = (
-                now.code(Meaning::TaxPayable),
-                now.code(Meaning::LevyPayable),
-            );
-            for (s, n) in saved.lines().into_iter().zip(now.lines()) {
-                let (code, a, b) = (n.code, s.value, n.value);
-                if a != b && (code == tax_row || code == levy_row || diffs.len() < 3) {
-                    diffs.push(format!(
-                        "ряд. {code}: у декларації {}, за даними обліку {}",
-                        kernel::format_amount_ua(a),
-                        kernel::format_amount_ua(b)
-                    ));
-                }
-            }
-            if !diffs.is_empty() {
-                out.notice(
-                    Notice::new(
-                        FopNotice::DeclarationChangedAfterSave,
-                        format!(
-                            "Дані обліку змінилися після запису декларації ({}): натисніть «Заповнити за даними обліку» або запишіть декларацію ще раз; друкується вже за даними обліку",
-                            diffs.join("; ")
-                        ),
-                    )
-                    .at(rows),
-                );
+            if let Some(n) = changed_after_save(ctx, doc, filing.as_ref())? {
+                out.notice(n.at(rows));
             }
             return Ok(());
         }
@@ -329,30 +325,38 @@ impl DocumentType for DeclarationDoc {
         Ok(())
     }
 
-    /// A filed declaration judges its saved version, since it is not posted again. So «Дані
-    /// змінилися після подання» is the document's kept verdict: the form shows it (`doc.get`), and
-    /// it is judged again only when a class of the data it read changes (documents of money and
-    /// income of the period, the journal of submissions).
+    /// A posted declaration judges its saved version, since it is not posted again. So «Дані
+    /// змінилися після подання», and for one not filed yet «Дані обліку змінилися після запису», is
+    /// the document's kept verdict: the form shows it (`doc.get`), and it is judged again only when
+    /// a class of the data it read changes (documents of money and income of the period, the
+    /// journal of submissions).
     fn judges(&self) -> bool {
         true
     }
 
-    fn judge(&self, ctx: &dyn PostingReads, doc: &Document) -> Result<engine::DocJudgement> {
+    fn judge(
+        &self,
+        ctx: &dyn PostingReads,
+        doc: &Document,
+    ) -> Result<module_sdk_ledger::DocJudgement> {
         let h = DeclarationHeader::read_draft(&doc.header);
         let year = doc.header.read(DeclarationHeader::F.year)?;
         let (Some(Ok(year)), Some(p)) = (
-            year.map(|y| {
-                crate::domain::calendar::year_field(y, DeclarationHeader::F.year.name(), "")
-            }),
+            year.map(|y| year_field(y, DeclarationHeader::F.year.name(), "")),
             h.value.period_type,
         ) else {
-            return Ok(engine::DocJudgement::default());
+            return Ok(module_sdk_ledger::DocJudgement::default());
         };
-        let filing = regforms::filing::document_filing(ctx, doc)?;
+        let filing = filing::document_filing(ctx, doc)?;
         if !filing.as_ref().is_some_and(|f| f.filed) {
-            return Ok(engine::DocJudgement::default());
+            let changed = changed_after_save(ctx, doc, filing.as_ref())?;
+            return Ok(module_sdk_ledger::DocJudgement {
+                stale_calculation: changed
+                    .map(|n| n.at(DeclarationTables::F.rows.name()).into_field_error()),
+                ..Default::default()
+            });
         }
-        Ok(engine::DocJudgement {
+        Ok(module_sdk_ledger::DocJudgement {
             stale_calculation: filed_correction(
                 ctx,
                 doc,
@@ -377,15 +381,15 @@ impl DocumentType for DeclarationDoc {
     /// submissions and its own part in it (`extra.filing`).
     fn extra_json(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
     ) -> Result<Option<serde_json::Value>> {
         /// `extra` of a declaration: its filing.
         #[derive(serde::Serialize)]
         struct FilingExtra {
-            filing: regforms::filing::DocumentFiling,
+            filing: filing::DocumentFiling,
         }
-        regforms::filing::document_filing(ctx, doc)?
+        filing::document_filing(ctx, doc)?
             .map(|filing| {
                 serde_json::to_value(FilingExtra { filing })
                     .map_err(|e| Error::internal(format!("стан подання декларації: {e}")))
@@ -398,13 +402,13 @@ impl DocumentType for DeclarationDoc {
     }
 }
 
-/// The structural invariants of both declarations (`engine::typed::DocInvariants`): the year of the
-/// reporting period, the filled rows and the date of filing. One document type serves both kinds
-/// ([`DeclarationDoc`]), so each kind registers the same checks; the pipeline runs them on posting
-/// with the generic checks, all errors at once (1001).
+/// The structural invariants of both declarations (`module_sdk_ledger::typed::DocInvariants`): the
+/// year of the reporting period, the filled rows and the date of filing. One document type serves
+/// both kinds ([`DeclarationDoc`]), so each kind registers the same checks; the pipeline runs them
+/// on posting with the generic checks, all errors at once (1001).
 fn check_declaration(
     header: &<DeclarationHeader as FieldSet>::Draft,
-    tables: &<DeclarationTables as engine::typed::TableSet>::Draft,
+    tables: &<DeclarationTables as module_sdk_ledger::typed::TableSet>::Draft,
     e: &mut Vec<FieldError>,
 ) {
     let f = DeclarationHeader::F;
@@ -439,11 +443,11 @@ fn correction_on_its_day(doc: &Document, out: &mut DocChecks) -> Result<()> {
     ) else {
         return Ok(());
     };
-    let wanted = regforms::filing::correction(by, doc.date);
-    let by_ua = kernel::format_date_ua(by);
-    let on = kernel::format_date_ua(doc.date);
+    let wanted = filing::correction(by, doc.date);
+    let by_ua = module_sdk_ledger::kernel::format_date_ua(by);
+    let on = module_sdk_ledger::kernel::format_date_ua(doc.date);
     match (kind, wanted) {
-        (DeclDocType::Clarifying, regforms::DocState::New) => {
+        (DeclDocType::Clarifying, DocState::New) => {
             out.error(FieldError::new(
                 f.doc_type.name(),
                 format!(
@@ -451,7 +455,7 @@ fn correction_on_its_day(doc: &Document, out: &mut DocChecks) -> Result<()> {
                 ),
             ));
         }
-        (DeclDocType::ReportNew, regforms::DocState::Clarifying) => {
+        (DeclDocType::ReportNew, DocState::Clarifying) => {
             out.error(FieldError::new(
                 f.doc_type.name(),
                 format!(
@@ -464,6 +468,90 @@ fn correction_on_its_day(doc: &Document, out: &mut DocChecks) -> Result<()> {
     Ok(())
 }
 
+/// The group of a FOP of groups 1–2 whose declaration of `year` is annual (п. 296.2 ПКУ); `None`
+/// for a legal entity, group 3 and a year of the quarterly term (a move to group 2 or 3, the
+/// general system).
+fn annual_group(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    year: Year,
+) -> Result<Option<Group>> {
+    if org_kind(ctx, org)? == OrgKind::Legal {
+        return Ok(None);
+    }
+    let timeline = Timeline::load(ctx, org)?;
+    if timeline.quarterly_year(year) {
+        return Ok(None);
+    }
+    Ok(timeline
+        .periods(year.first_day(), year.last_day())
+        .iter()
+        .rev()
+        .find_map(|(_, _, s)| s.group.filter(|g| s.is_single() && g.is_fixed())))
+}
+
+/// A declaration of groups 1–2 covers the year: another period is only for a certificate of income
+/// (п. 296.2, 296.8 ПКУ), so its type is «Довідково». Returns the message for a declaration that
+/// breaks this.
+fn not_annual(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<Option<String>> {
+    let f = DeclarationHeader::F;
+    let period = stored_field(doc, f.period_type)?;
+    let reference = stored_field(doc, f.doc_type)? == Some(DeclDocType::Reference);
+    if reference || period.is_none_or(|p| p == DeclPeriod::Year) {
+        return Ok(None);
+    }
+    Ok(
+        annual_group(ctx, &doc.org, fill::year_of(doc)?)?.map(|group| {
+            format!(
+                "ФОП групи {} подає декларацію за рік (п. 296.2 ПКУ): виберіть «Рік». За інший період — лише тип «Довідково», для довідки про доходи (п. 296.8 ПКУ). Якщо ви перейшли до іншої групи чи на загальну систему, спершу проведіть «Податковий статус»",
+                group.number()
+            )
+        }),
+    )
+}
+
+/// [`not_annual`] of a posting. A declaration of a quarter that is already posted is only named:
+/// its month is posted again after an update as it is. The stored document is here already the
+/// version being posted, so a change of the posted one is refused before it is stored
+/// ([`changed_to_not_annual`]).
+fn annual_period(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    out: &mut DocChecks,
+) -> Result<()> {
+    let Some(text) = not_annual(ctx, doc)? else {
+        return Ok(());
+    };
+    let field = DeclarationHeader::F.period_type.name();
+    if ctx.document_opt(&doc.id)?.is_some_and(|d| d.is_posted()) {
+        let notice = Notice::new(FopNotice::DeclarationPeriodOfAnnualGroup, text);
+        out.notice(notice.at(field));
+    } else {
+        out.error(FieldError::new(field, text));
+    }
+    Ok(())
+}
+
+/// Refuses a posted declaration whose organization, year, period or type is changed so that it is
+/// [`not_annual`], as a new one. Runs while the stored document is still the posted version.
+fn changed_to_not_annual(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<()> {
+    let f = DeclarationHeader::F;
+    let Some(posted) = ctx.document_opt(&doc.id)?.filter(Document::is_posted) else {
+        return Ok(());
+    };
+    let same = posted.org == doc.org
+        && stored_field(&posted, f.year)? == stored_field(doc, f.year)?
+        && stored_field(&posted, f.period_type)? == stored_field(doc, f.period_type)?
+        && stored_field(&posted, f.doc_type)? == stored_field(doc, f.doc_type)?;
+    if same {
+        return Ok(());
+    }
+    match not_annual(ctx, doc)? {
+        Some(text) => Err(Error::field(f.period_type.name(), text)),
+        None => Ok(()),
+    }
+}
+
 /// [`check_declaration`] for each kind of the declaration.
 macro_rules! declaration_invariants {
     ($($kind:ty),* $(,)?) => {$(
@@ -472,7 +560,7 @@ macro_rules! declaration_invariants {
 
             fn check_reads(
                 doc: &Self::Reading,
-                _ctx: &dyn engine::PostingReads,
+                _ctx: &dyn module_sdk_ledger::PostingReads,
                 errors: &mut Vec<FieldError>,
             ) -> Result<()> {
                 doc.strict_problems()?;
@@ -505,9 +593,10 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     // Both declarations mark their filing with a mark of the document in the journal of
     // submissions.
     for doc_type in [FopDeclaration::CODE, LegalDeclaration::CODE] {
-        m.contribute::<regforms::filing::FiledDocuments>(regforms::filing::FiledDocument {
+        m.contribute::<filing::FiledDocuments>(filing::FiledDocument {
             doc_type,
-            of: std::sync::Arc::new(|_, doc| report_of(doc)),
+            of: Arc::new(|_, doc| report_of(doc)),
+            figures: Arc::new(figures_of),
         });
     }
 }
@@ -523,7 +612,10 @@ fn filed_text(stored: &Document) -> String {
 /// The stored version of `doc`, if it is filed with the ДПС (fill runs before the document is
 /// written). A change to the rows of a filed declaration is rejected (п. 50.1 ПКУ). The filing is
 /// not a field of the document; the journal of submissions keeps it.
-fn filed_unchanged(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Option<Document>> {
+fn filed_unchanged(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Document>> {
     let rows = DeclarationTables::F.rows.name();
     let stored = match ctx.document_opt(&doc.id)? {
         Some(d) if is_filed(ctx, &d)? => d,
@@ -535,6 +627,103 @@ fn filed_unchanged(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opt
     Ok(Some(stored))
 }
 
+/// The tax and the levy to pay of the declaration, by the XSD tags of its form (the columns 3 % and
+/// 5 % of J0103509 are one sum in the document).
+fn figures_of(doc: &Document) -> Result<Vec<filing::Figure>> {
+    let columns: &[&str] = if doc.doc_type == LegalDeclaration::CODE {
+        &["G3", "G4"]
+    } else {
+        &["G3"]
+    };
+    let rows = rows_of(doc)?;
+    Ok([Meaning::TaxPayable, Meaning::LevyPayable]
+        .into_iter()
+        .map(|m| {
+            let line = rows.code(m);
+            filing::Figure {
+                tags: columns.iter().map(|c| format!("R0{line}{c}")).collect(),
+                amount: rows.get(m),
+                line,
+            }
+        })
+        .collect())
+}
+
+/// «Дані обліку змінилися після запису» of a declaration that is not marked filed: it keeps the
+/// rows of the moment it was written, while its print and its file take the books as they are, so a
+/// change of the books afterwards makes it stale until it is filled and posted again. When the
+/// report of the period is filed already, the changed data need a correction of the filed one
+/// (п. 50.1 ПКУ). `None` if the rows are those of the books.
+fn changed_after_save(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+    filing: Option<&filing::DocumentFiling>,
+) -> Result<Option<Notice>> {
+    if table_rows(doc, DeclarationTables::F.rows.name()).is_empty() {
+        return Ok(None);
+    }
+    let mut fresh = doc.clone();
+    if module_sdk_ledger::unless_refused(fill_document(ctx, &mut fresh))?.is_none() {
+        return Ok(None);
+    }
+
+    let (saved, now) = (rows_of(doc)?, rows_of(&fresh)?);
+    let mut diffs = Vec::new();
+    let (tax_row, levy_row) = (
+        now.code(Meaning::TaxPayable),
+        now.code(Meaning::LevyPayable),
+    );
+    for (s, n) in saved.lines().into_iter().zip(now.lines()) {
+        let (code, a, b) = (n.code, s.value, n.value);
+        if a != b && (code == tax_row || code == levy_row || diffs.len() < 3) {
+            diffs.push(format!(
+                "ряд. {code}: у декларації {}, за даними обліку {}",
+                module_sdk_ledger::kernel::format_amount_ua(a),
+                module_sdk_ledger::kernel::format_amount_ua(b)
+            ));
+        }
+    }
+    if diffs.is_empty() {
+        return Ok(None);
+    }
+
+    let diffs = diffs.join("; ");
+    let text = if filing.is_some_and(|f| f.report.is_filed()) {
+        format!(
+            "Звіт за цей період уже подано, а дані обліку змінилися після запису декларації ({diffs}). Якщо подано суми цієї декларації, позначте її поданою і складіть «звітну нову» (до граничного строку) або уточнюючу декларацію (п. 50.1 ПКУ)"
+        )
+    } else {
+        format!(
+            "Дані обліку змінилися після запису декларації ({diffs}): натисніть «Заповнити за даними обліку» і проведіть декларацію ще раз; друк і файл для ДПС — уже за даними обліку"
+        )
+    };
+    Ok(Some(Notice::new(
+        FopNotice::DeclarationChangedAfterSave,
+        text,
+    )))
+}
+
+/// What to do with a filed declaration whose period changed only by a refund recorded after it.
+fn refunded_text(
+    year: Year,
+    p: crate::domain::decl_period::DeclPeriod,
+    submit_by: Option<Date>,
+    diffs: &[String],
+) -> String {
+    let after = match submit_by {
+        Some(by) => format!(
+            "Після граничного строку подання {}",
+            module_sdk_ledger::kernel::format_date_ua(by)
+        ),
+        None => "Після граничного строку подання".to_string(),
+    };
+    format!(
+        "Аванс цього періоду повернуто після {}: подана декларація правильна, «звітна нова» не потрібна (ЗІР 107.01.07 № 44167). {after}, але до подання декларації за наступний період, складіть уточнюючу ({}) (ЗІР 107.01.07 № 42109)",
+        module_sdk_ledger::kernel::format_date_ua(p.end(year)),
+        diffs.join("; ")
+    )
+}
+
 /// «Дані змінилися після подання» of the filed declaration `doc`: the filed tax and levy rows are
 /// compared with the current data. A difference needs a correction, a «звітна нова» until the last
 /// day of filing and a clarifying one after it (п. 50.1 ПКУ, the same rule as in the journal of
@@ -543,41 +732,90 @@ fn filed_unchanged(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Opt
 fn filed_correction(
     ctx: &dyn PostingReads,
     doc: &Document,
-    year: kernel::Year,
+    year: Year,
     p: crate::domain::decl_period::DeclPeriod,
     submit_by: Option<Date>,
-    filing: Option<&regforms::filing::DocumentFiling>,
+    filing: Option<&module_sdk_ledger::xml::filing::DocumentFiling>,
 ) -> Result<Option<String>> {
     if filing.is_some_and(|f| f.superseded) {
         return Ok(None);
     }
     let now = declaration::declaration_current(ctx, &doc.org, year, p)?;
     let filed = rows_of(doc)?;
-    let mut diffs = Vec::new();
-    for m in [Meaning::TaxPayable, Meaning::LevyPayable] {
-        let (code, a, b) = (now.rows.code(m), filed.get(m), now.get(m));
-        if a != b {
-            diffs.push(format!(
-                "ряд. {code}: подано {}, за даними обліку {}",
-                kernel::format_amount_ua(a),
-                kernel::format_amount_ua(b)
-            ));
-        }
-    }
-    if diffs.is_empty() {
+    let changes = changes_of_payable(&filed, &now);
+    if changes.is_empty() {
         return Ok(None);
     }
-    // The check reads no business date: the rule (`regforms::filing::correction`) is named with its
-    // day.
+    let diffs: Vec<String> = changes.iter().map(ChangeOfPayable::rows).collect();
+    // The reporting declaration keeps an advance refunded after the period: a «звітна нова» would
+    // carry the same rows, only a clarifying one after the last day of filing takes it out
+    // (a provisional decision).
+    let reported = declaration::declaration(ctx, &doc.org, year, p)?;
+    if [Meaning::TaxPayable, Meaning::LevyPayable]
+        .iter()
+        .all(|m| reported.rows.get(*m) == filed.get(*m))
+    {
+        return Ok(Some(refunded_text(year, p, submit_by, &diffs)));
+    }
+    // The check reads no business date: the rule (`module_sdk_ledger::xml::filing::correction`) is
+    // named with its day.
     let before = match submit_by {
         Some(by) => format!(
             ", а до граничного строку подання {} — «звітна нова»",
-            kernel::format_date_ua(by)
+            module_sdk_ledger::kernel::format_date_ua(by)
         ),
         None => String::new(),
     };
+    let totals: Vec<String> = changes.iter().map(ChangeOfPayable::total).collect();
     Ok(Some(format!(
-        "Дані змінилися після подання: потрібна уточнююча декларація ({}){before} (п. 50.1 ПКУ)",
-        diffs.join("; ")
+        "Дані змінилися після подання: потрібна уточнююча декларація ({}){before} (п. 50.1 ПКУ). За даними обліку {}",
+        diffs.join("; "),
+        totals.join(", ")
     )))
+}
+
+/// A sum to pay of a filed declaration that differs from the books.
+struct ChangeOfPayable {
+    what: &'static str,
+    code: String,
+    filed: Amount,
+    now: Amount,
+}
+
+impl ChangeOfPayable {
+    fn rows(&self) -> String {
+        format!(
+            "ряд. {}: подано {}, за даними обліку {}",
+            self.code,
+            format_amount_ua(self.filed),
+            format_amount_ua(self.now)
+        )
+    }
+
+    fn total(&self) -> String {
+        if self.now < self.filed {
+            let less = format_amount_ua(self.filed - self.now);
+            format!("{} менший на {less}", self.what)
+        } else {
+            let more = format_amount_ua(self.now - self.filed);
+            format!("{} більший на {more}", self.what)
+        }
+    }
+}
+
+/// The tax and the levy to pay that differ between the filed rows and the books.
+fn changes_of_payable(filed: &DeclRows, now: &declaration::Declaration) -> Vec<ChangeOfPayable> {
+    [
+        (Meaning::TaxPayable, "єдиний податок"),
+        (Meaning::LevyPayable, "військовий збір"),
+    ]
+    .into_iter()
+    .map(|(m, what)| ChangeOfPayable {
+        what,
+        code: now.rows.code(m),
+        filed: filed.get(m),
+        now: now.get(m),
+    })
+    .filter(|c| c.filed != c.now)
+    .collect()
 }

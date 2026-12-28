@@ -1,2 +1,4 @@
 /target
 /print-samples
+# the resolution of the pub workspace (pubspec.yaml)
+/.dart_tool/

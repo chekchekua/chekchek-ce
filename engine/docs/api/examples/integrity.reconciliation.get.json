@@ -41,8 +41,8 @@
       }
     },
     {
-      "name": "Звірка на 31.03 — за кожним ключем регістр дорівнює рахункам",
-      "description": "Сценарій «Звірка регістрів з рахунками на 31.03 — 361 / 631 / 311 / 281 за ключами збігаються з регістрами, різниць немає», крок 2 «Звірка на 31.03 — за кожним ключем регістр дорівнює рахункам»",
+      "name": "Звірка — прес збігається, залишок без картки — різниця",
+      "description": "Сценарій «Звірка регістрів з рахунками показує залишок 125 / 133 без картки НМА, а прес із карткою збігається», крок 3 «Звірка — прес збігається, залишок без картки — різниця»",
       "params": [
         {
           "name": "org",
@@ -50,13 +50,13 @@
         },
         {
           "name": "date",
-          "value": "2026-03-31"
+          "value": "2026-11-30"
         }
       ],
       "result": {
         "name": "result",
         "value": {
-          "date": "2026-03-31",
+          "date": "2026-11-30",
           "registers": [
             "settlements",
             "cash",
@@ -64,79 +64,65 @@
           ],
           "rows": [
             {
-              "register": "settlements",
-              "registerLabel": "Розрахунки з контрагентами",
-              "resource": "amount",
-              "resourceLabel": "Сума, грн",
+              "register": "assets.fixed_assets",
+              "registerLabel": "Основні засоби",
+              "resource": "cost",
+              "resourceLabel": "Первісна вартість",
               "measure": "AMOUNT",
               "accounts": [
-                "361",
-                "362",
-                "681"
+                "104"
               ],
-              "key": "Сторона: Покупець; Контрагент: ТОВ «Покупець»; Договір: Договір продажу №9",
+              "key": "Прес гідравлічний",
               "keyValues": {
-                "side": "CUSTOMER",
-                "counterparty": "$customer",
-                "contract": "$sale"
+                "asset": "$press"
               },
-              "registerValue": "900.00",
-              "ledgerValue": "900.00",
+              "registerValue": "50000.00",
+              "ledgerValue": "50000.00",
               "difference": "0.00"
             },
             {
-              "register": "settlements",
-              "registerLabel": "Розрахунки з контрагентами",
-              "resource": "amount",
-              "resourceLabel": "Сума, грн",
+              "register": "assets.fixed_assets",
+              "registerLabel": "Основні засоби",
+              "resource": "depreciation",
+              "resourceLabel": "Знос",
               "measure": "AMOUNT",
               "accounts": [
-                "631",
-                "632",
-                "371"
+                "131"
               ],
-              "key": "Сторона: Постачальник; Контрагент: ТОВ «Постачальник»; Договір: Договір постачання №3",
+              "key": "Прес гідравлічний",
               "keyValues": {
-                "side": "SUPPLIER",
-                "counterparty": "$supplier",
-                "contract": "$purchase"
+                "asset": "$press"
               },
-              "registerValue": "800.00",
-              "ledgerValue": "800.00",
+              "registerValue": "20000.00",
+              "ledgerValue": "20000.00",
               "difference": "0.00"
             },
             {
-              "register": "settlements",
-              "registerLabel": "Розрахунки з контрагентами",
-              "resource": "curAmount",
-              "resourceLabel": "Сума у валюті",
-              "measure": "CURRENCY",
+              "register": "assets.intangible_assets",
+              "registerLabel": "Нематеріальні активи",
+              "resource": "cost",
+              "resourceLabel": "Первісна вартість",
+              "measure": "AMOUNT",
               "accounts": [
-                "361",
-                "362",
-                "681"
+                "125"
               ],
-              "key": "Сторона: Покупець; Контрагент: ТОВ «Покупець»; Договір: Договір продажу №9",
-              "keyValues": {
-                "side": "CUSTOMER",
-                "counterparty": "$customer",
-                "contract": "$sale"
-              },
-              "registerValue": "900.00",
-              "ledgerValue": "900.00",
-              "difference": "0.00"
+              "key": "Без картки об'єкта",
+              "keyValues": {},
+              "registerValue": "0.00",
+              "ledgerValue": "540000.00",
+              "difference": "-540000.00"
             }
           ],
-          "ok": true
+          "ok": false
         },
         "x-truncated": {
-          "/registers": 7,
-          "/rows": 5
+          "/registers": 9,
+          "/rows": 1
         }
       },
       "x-source": {
-        "case": "engine-core/register-reconciliation-report",
-        "step": 2,
+        "case": "assets/register-reconciliation-of-cards",
+        "step": 3,
         "implicit": false
       }
     }

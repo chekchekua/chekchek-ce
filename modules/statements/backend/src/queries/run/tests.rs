@@ -7,9 +7,11 @@ fn units_and_thousands() {
     assert_eq!(units_decimal(204, 1000), dec!(204));
     assert_eq!(units_decimal(-420, 100), dec!(-42.0));
     let th = |d| Thousands::as_filed(d);
-    assert_eq!(thousands_to_units(th(dec!(42.5)), 100), 425);
-    assert_eq!(thousands_to_units(th(dec!(204)), 1000), 204);
-    assert_eq!(thousands_to_units(th(dec!(1200.5)), 1000), 1201);
+    assert_eq!(thousands_to_units(th(dec!(42.5)), 100).unwrap(), 425);
+    assert_eq!(thousands_to_units(th(dec!(204)), 1000).unwrap(), 204);
+    assert_eq!(thousands_to_units(th(dec!(1200.5)), 1000).unwrap(), 1201);
+    // Over the range of the units: refused, not 0.
+    assert!(thousands_to_units(th(dec!(10000000000000000000)), 100).is_err());
 }
 
 #[test]
@@ -22,7 +24,7 @@ fn presented_sums_in_thousands() {
 
 #[test]
 fn periods() {
-    let d = |s: &str| kernel::parse_date(s).unwrap();
+    let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
     let p = StatementPeriod::year_to(d("2026-09-30"));
     assert_eq!(p.from, d("2026-01-01"));
     assert_eq!(p.begin_date(), d("2025-12-31"));
@@ -36,7 +38,7 @@ fn periods() {
 
 #[test]
 fn year_earlier_handles_leap_day() {
-    let d = |s: &str| kernel::parse_date(s).unwrap();
+    let d = |s: &str| module_sdk_ledger::kernel::parse_date(s).unwrap();
     assert_eq!(year_earlier(d("2026-03-31")), d("2025-03-31"));
     assert_eq!(year_earlier(d("2028-02-29")), d("2027-02-28"));
     assert_eq!(year_earlier(d("2029-02-28")), d("2028-02-29"));

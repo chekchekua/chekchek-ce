@@ -73,7 +73,7 @@ impl CheckCtx<'_> {
             };
             detail.insert(key.clone(), (*net, *qty, *cur));
         }
-        Ok(balance_rows(detail, q, &self.chart))
+        balance_rows(detail, q, &self.chart)
     }
 
     /// The monthly sums of the entries of `org` on `account` and its sub-accounts (empty: every

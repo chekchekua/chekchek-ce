@@ -6,10 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import '../../../core/api/assisted_edits.dart';
 import '../../../core/api/ledger_api.dart';
 import '../../../core/diagnostics/client_diagnostics.dart';
 import '../../../core/diagnostics/page_context_state.dart';
 import '../../../core/prepared_forms.dart';
+import '../../../core/ext_definitions.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/models/models.dart';
 import '../../../core/modules/active_modules.dart';
@@ -27,6 +29,7 @@ import '../../../core/ui/actions/app_action.dart';
 import '../../../core/ui/actions/app_commands.dart';
 import '../../../core/ui/actions/entry_menu_button/entry_menu_button.dart';
 import '../../../core/ui/app_dialog/app_dialog.dart';
+import '../../../core/ui/assisted_note/assisted_note.dart';
 import '../../../core/ui/async_view/async_view.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/editor_pause.dart';
@@ -49,12 +52,13 @@ import '../../../core/validation/error_stops.dart';
 import '../../../core/validation/form_validation.dart';
 import '../../../core/validation/validation_errors.dart';
 import '../../../shell/place_actions/place_actions.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../../shell/screen_context.dart' show ScreenObject;
 import '../../help/help_link.dart';
+import '../../../core/ui/help_topic/help_topic.dart';
 import '../../help/help_source.dart';
-import '../../print/print_actions.dart';
-import '../../print/print_button.dart';
+import '../../../core/print/print_actions.dart';
+import '../../../core/print/print_button.dart';
 import '../../sections/section_page/recent_block/recent_visits.dart';
 import '../../sections/sections_provider.dart';
 import '../../users/others_changes.dart';
@@ -66,14 +70,17 @@ import '../document_editor.dart';
 import '../document_extensions.dart';
 import '../document_screen_edits.dart';
 import '../document_slots.dart';
-import '../document_status.dart';
+import '../../../core/ui/document_status.dart';
 import '../document_totals.dart';
 import '../prepared_document.dart';
 import '../period_note.dart';
 import '../../../core/ui/form_builder/form_focus_place.dart';
-import '../table_section_grid.dart';
+import '../table_section_grid/table_section_grid.dart';
 import '../table_grid_source.dart';
 import 'document_panels/document_panels.dart';
+import 'document_panels/panel_doc.dart';
+import 'document_panels/postings_header/postings_header.dart';
+import 'requisites_dialog/requisites_dialog.dart';
 
 export '../../../core/ui/form_builder/form_focus_place.dart';
 
@@ -87,17 +94,11 @@ part 'document_postings.dart';
 part 'document_tables.dart';
 
 /// «Ввести на підставі» entries of a saved document (`doc.basedOnOption.list`),
-/// reloaded after every save / post. `null` when the server cannot answer
-/// (an older server): the form falls back to the static list of
-/// `DocumentTypeMeta.basedOn`.
+/// reloaded after every save / post.
 final basedOnOptionsProvider = FutureProvider.autoDispose
-    .family<List<BasedOnOption>?, PanelKey>((ref, key) async {
-      try {
-        return await ref.watch(apiProvider).docBasedOnOptions(key.id);
-      } on Object {
-        return null;
-      }
-    });
+    .family<List<BasedOnOption>, PanelKey>(
+      (ref, key) => ref.watch(apiProvider).docBasedOnOptions(key.id),
+    );
 
 /// Id of the divider between the document and the postings panel; one
 /// state for all document types.
@@ -217,6 +218,9 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
         PageContextState<DocumentFormPage> {
   DocumentEditor? _editor;
   Object? _initError;
+
+  /// The buttons the external services added to this document type.
+  List<ExtActionMeta> _serviceActions = const [];
   int _tableIndex = 0;
   final _gridKeys = <String, GlobalKey<TableSectionGridState>>{};
 
@@ -238,6 +242,10 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
   /// The names of the block values (id → name) that the form knows in this
   /// build ([_blockNamesOf]).
   Map<String, String> _blockNames = const {};
+
+  /// The last answer to «Ввести на підставі» of the document, kept while the
+  /// next one loads ([_DocumentMoreMenu._basedOnKinds]).
+  ({String id, List<BasedOnOption> options})? _basedOnAnswer;
 
   /// Selected tab of the postings panel (`docForm.panelTab.<type>`).
   String? _panelTab;
@@ -296,6 +304,11 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
 
   /// The number of flashes requested for the banner ([FormErrorNote.pulse]).
   int _errorNotePulse = 0;
+
+  /// The id of the document the server has saved in the last save or post;
+  /// whether «Друк» waits for that ([_printWhenSaved]).
+  String? _savedNow;
+  bool _printsSaved = false;
 
   /// The place of the errors that the form went to last ([ErrorStops.stops]);
   /// «Наступна помилка» (F8) continues from it.
@@ -361,6 +374,7 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
       title: '${e.meta.label} ${doc.number ?? '(новий)'}',
       data: {...doc.toJson(), 'unsavedChanges': e.dirty},
       applyEdits: _applyScreenEdits,
+      notEditable: whyDocumentNotEditable(doc, readOnly: _readOnly(e)),
       focusField: _focusScreenField,
     );
   }
@@ -399,6 +413,14 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
     return ScreenFocusCode.focused;
   }
 
+  /// Whether the whole form is read-only: a service document, one the server
+  /// locks as a whole (a closed period: `fieldStates[""]`), or one the user has
+  /// lost access to.
+  static bool _readOnly(DocumentEditor e) =>
+      e.meta.system ||
+      (e.doc?.fieldStates.stateOf('').isReadOnly ?? false) ||
+      e.accessLost != null;
+
   /// Puts a module's changes into this document as if typed
   /// (`ScreenContextReader.applyEdits`): all or nothing, without saving.
   Future<ScreenEditResult> _applyScreenEdits(ScreenEdits edits) async {
@@ -409,16 +431,11 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
         'На екрані інша форма — запитайте ще раз',
       );
     }
-    final doc = e.doc;
     return applyDocumentEdits(
       e,
       edits,
       typing: _typingNow,
-      // Uses the same read-only condition of the whole form as [_buildEditor].
-      readOnly:
-          e.meta.system ||
-          (doc?.fieldStates.stateOf('').isReadOnly ?? false) ||
-          e.accessLost != null,
+      readOnly: _readOnly(e),
       stampNow: () => switch (mounted ? pageContext : null) {
         final page? => ScreenObject.ofPage(page)?.stamp,
         null => null,
@@ -456,37 +473,13 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
     for (final key in _gridKeys.values) ?key.currentState?.editingPath,
   };
 
-  /// «Повернути, як було» (Ctrl+Z): restores the form as it was before the last
-  /// change of a module. In a text field it works only in a field of the form
-  /// with nothing typed into it since (the panel puts the cursor into the field
-  /// it filled, with its text selected). A field typed into, a search of a
-  /// reference, a cell being edited and a separate text field undo their own
-  /// typing.
+  /// «Повернути, як було» (Ctrl+Z, [undoAssistedOnKey]).
   KeyEventResult _onUndoKey(FocusNode _, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    final hw = HardwareKeyboard.instance;
-    final z =
-        event.logicalKey == LogicalKeyboardKey.keyZ ||
-        event.physicalKey == PhysicalKeyboardKey.keyZ;
-    if (!z ||
-        !AppCommands.primaryHeld ||
-        hw.isShiftPressed ||
-        hw.isAltPressed) {
-      return KeyEventResult.ignored;
-    }
     final e = _editor;
-    if (e == null || !e.canUndoAssisted) return KeyEventResult.ignored;
-    // A text field with its own typing undoes it. A user's edit after the
-    // change removes the offer by itself, but a search or a value not yet
-    // reported does not.
-    if (focusInText()) {
-      final focus = FocusManager.instance.primaryFocus;
-      if (focus == null || !EditorPause.untypedAt(focus)) {
-        return KeyEventResult.ignored;
-      }
-    }
-    e.undoAssisted();
-    return KeyEventResult.handled;
+    return undoAssistedOnKey(
+      event,
+      e == null || !e.canUndoAssisted ? null : e.undoAssisted,
+    );
   }
 
   @override
@@ -556,32 +549,75 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
     showInfoSnack(context, [for (final n in notices) n.line].join('\n'));
   }
 
-  /// A document opens on its first tabular section that has rows.
-  static int _firstTableWithRows(DocumentEditor e) {
+  /// A document opens on its first tabular section that has rows. In a new
+  /// document the rows of a section the program computes do not take the place
+  /// of an empty section to fill that stands before it.
+  static int _firstTableShown(DocumentEditor e) {
     final doc = e.doc;
     if (doc == null) return 0;
     final tables = e.tables;
-    for (var i = 0; i < tables.length; i++) {
-      if (doc.rows(tables[i].name).isNotEmpty) return i;
+    final shown = tables.indexWhere((t) => doc.rows(t.name).isNotEmpty);
+    if (shown < 0) return 0;
+    if (!doc.isNew || !tables[shown].isComputed) return shown;
+
+    final toFill = tables.indexWhere((t) => !t.isComputed);
+    return toFill >= 0 && toFill < shown ? toFill : shown;
+  }
+
+  /// `GoRoute.onExit` of the form's route ([LeaveGuards]). While «Закрити
+  /// документ?» is open, the navigation gets the answer to that dialog
+  /// ([_confirmLeave]). It stays in the class: two tear-offs of a method of an
+  /// extension are not equal, and [LeaveGuards.unregister] compares them.
+  FutureOr<bool> _onRouteExit() {
+    if (_closing) {
+      // The form's own close: already agreed.
+      _closing = false;
+      return _left(true);
     }
-    return 0;
+    _dropStaleLeave();
+    final answer = _confirmLeave();
+    if (answer is bool) return _left(answer);
+    return answer.then(_left);
+  }
+
+  /// Ctrl+P pressed while the page of the document just saved opens
+  /// ([SavedDocumentRoute]): the server has the document, so it is printed now.
+  bool _performsWhileOpening(SingleActivator chord) {
+    final saved = widget.initial;
+    if (saved == null || saved.id == null || saved.id != widget.id) {
+      return false;
+    }
+    if (AppCommands.hint(chord) != AppCommands.hint(AppCommands.print) ||
+        !saved.availableActions.isEnabled(_Ids.print)) {
+      return false;
+    }
+    unawaited(printTarget(DocumentPrint(saved.id!)));
+    return true;
   }
 
   Future<void> _init() async {
     setState(() => _initError = null);
     try {
       final api = ref.read(apiProvider);
+      final added = _addedByServices();
       final types = await ref.read(documentTypesProvider.future);
+      final services = await added;
       if (!mounted) return;
-      DocumentTypeMeta find(String code) => types.firstWhere(
-        (t) => t.code == code,
-        orElse: () => throw FormatException('Невідомий вид документа «$code»'),
+      // The type with the fields of the external services: the form, the table
+      // parts and the errors treat them as its own.
+      DocumentTypeMeta find(String code) => services.extendDocument(
+        types.firstWhere(
+          (t) => t.code == code,
+          orElse: () =>
+              throw FormatException('Невідомий вид документа «$code»'),
+        ),
       );
       final initial = widget.initial;
       DocumentEditor editor;
       if (initial != null && (widget.id == null || initial.id == widget.id)) {
         editor = DocumentEditor(api: api, meta: find(initial.type))
           ..open(initial);
+        if (initial.isNew && widget.basedOn != null) await editor.fillNew();
       } else if (widget.id != null) {
         // The print forms, the files and «Ввести на підставі» need only the id,
         // so they are requested together with the document, not after it.
@@ -598,20 +634,28 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
         if (org?.id == null) {
           throw const UserError('Спершу оберіть або створіть організацію');
         }
-        editor = DocumentEditor(api: api, meta: meta);
-        await editor.loadNew(
-          org: org!.id!,
-          basedOn: widget.basedOn,
+        String? date;
+        String? workDate;
+        if (widget.basedOn == null) {
           // The opening balances of the assets: on the date of the opening
           // balances, not in the working period.
-          date: widget.basedOn == null
-              ? openingDraftDate(meta, org) ?? (await _draftDate(org.id!)).date
-              : (await _draftDate(org.id!)).date,
+          date =
+              openingDraftDate(meta, org!) ?? (await _draftDate(org.id!)).date;
+        } else {
+          workDate = await _workDate(org!.id!);
+        }
+        if (!mounted) return;
+        editor = DocumentEditor(api: api, meta: meta);
+        await editor.loadNew(
+          org: org.id!,
+          basedOn: widget.basedOn,
+          date: date,
+          workDate: workDate,
         );
         if (editor.loadError != null) throw editor.loadError!;
       }
       // If the form is gone by the time the document arrives, it reads nothing
-      // more, because [_accountsLoaded] would read `ref`.
+      // more, because [loadChart] would read `ref`.
       if (!mounted) {
         editor.dispose();
         return;
@@ -622,7 +666,7 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
       // the page shows the error with «Повторити».
       if (_needsAccounts(editor.meta)) {
         try {
-          await _accountsLoaded();
+          await loadChart(ref);
         } on Object {
           editor.dispose();
           rethrow;
@@ -646,7 +690,8 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
           .get(UiPrefKeys.docFormPanelTab(editor.meta.code));
       setState(() {
         _editor = editor;
-        _tableIndex = _firstTableWithRows(editor);
+        _serviceActions = services.actionsOf(editor.meta.code);
+        _tableIndex = _firstTableShown(editor);
         _panelTab = stored is String ? stored : null;
       });
       _onEditorChanged();
@@ -674,6 +719,21 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
         _prepared = null;
       }
       if (mounted) setState(() => _initError = e);
+    }
+  }
+
+  /// What the external services added ([extDefinitionsProvider]). A document
+  /// opens without a service: if the list cannot be read, the form shows its own
+  /// fields (the server keeps the values it was not sent), and the next form
+  /// asks again.
+  Future<List<ExtDefinition>> _addedByServices() async {
+    if (ref.read(extDefinitionsProvider).hasError) {
+      ref.invalidate(extDefinitionsProvider);
+    }
+    try {
+      return await ref.read(extDefinitionsProvider.future);
+    } on Object {
+      return const [];
     }
   }
 
@@ -766,7 +826,7 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
     // clears what depends on them (the only contract of the counterparty) and
     // reports it, as for a typed value.
     final editor = DocumentEditor(api: api, meta: meta)
-      ..open(doc)
+      ..open(doc, typed: true)
       ..markChanged(parts.changed);
     await editor.recalc();
     final error = editor.actionError;
@@ -819,6 +879,14 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
 
   /// Date of a new draft from the working period ([newDraftDate]).
   Future<DraftDate> _draftDate(String org) => newDraftDate(ref, org);
+
+  /// The day of the working period for a document entered «на підставі». In a
+  /// period locked to its end it is the last day of the period: the server
+  /// moves the draft past the lock and past its base (`doc.new {workDate}`).
+  Future<String> _workDate(String org) async {
+    final period = ref.read(workingPeriodProvider);
+    return (await _draftDate(org)).date ?? period.toIso;
+  }
 
   GridLayoutChoice _layoutChoice(String table) =>
       _layoutChoices.putIfAbsent(table, () {
@@ -1077,9 +1145,20 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
     // of the transition would stop the page midway. Until then the page is
     // empty, with a spinner only past the loading threshold.
     if (editor == null || !pageEntered) {
-      return PageFrame(
-        title: editor?.meta.label ?? 'Документ',
-        child: const LoadingIndicator(label: 'Відкриття документа…'),
+      // Esc under the spinner pops the route itself, past the close of the form,
+      // so the form of an initial body takes that pop as its own close.
+      return PopScope(
+        canPop: !_opensPrepared && !(editor?.dirty ?? false),
+        onPopInvokedWithResult: (popped, _) {
+          if (!popped) unawaited(_close());
+        },
+        child: PageFrame(
+          title: editor?.meta.label ?? 'Документ',
+          child: LoadingIndicator(
+            label: 'Відкриття документа…',
+            performs: _performsWhileOpening,
+          ),
+        ),
       );
     }
     if (!_shown) {
@@ -1128,12 +1207,7 @@ class _DocumentFormPageState extends ConsumerState<DocumentFormPage>
       context: context,
       ref: ref,
       editor: e,
-      // A service document, or one the server locks as a whole (a closed
-      // period: `fieldStates[""]`).
-      readOnly:
-          meta.system ||
-          doc.fieldStates.stateOf('').isReadOnly ||
-          e.accessLost != null,
+      readOnly: _readOnly(e),
       ensureSaved: _ensureSaved,
       preparedKey: _prepared?.key,
     );

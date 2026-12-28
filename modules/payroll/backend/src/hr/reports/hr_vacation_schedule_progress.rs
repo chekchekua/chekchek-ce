@@ -2,10 +2,11 @@
 //! the vacation schedule against the posted vacations.
 
 use chrono::{Datelike, NaiveDate};
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
-use kernel::{Days, Year};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::{Days, Year};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::documents::vacation_schedule;
@@ -46,10 +47,10 @@ impl State {
     }
 
     /// The color of the word: red for an overdue notice, orange for a vacation not taken.
-    fn tone(self) -> Option<engine::Severity> {
+    fn tone(self) -> Option<module_sdk_ledger::Severity> {
         match self {
-            State::NoticeOverdue => Some(engine::Severity::Error),
-            State::NotTaken => Some(engine::Severity::Warning),
+            State::NoticeOverdue => Some(module_sdk_ledger::Severity::Error),
+            State::NotTaken => Some(module_sdk_ledger::Severity::Warning),
             State::Ok | State::Moved | State::Planned => None,
         }
     }
@@ -66,7 +67,7 @@ impl State {
 }
 
 /// A row of the report: a row of the posted schedule with the vacation taken.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct VacationProgressRow {
     #[column(label = "Працівник")]
     pub name: String,
@@ -108,6 +109,7 @@ pub(crate) fn progress(
     date: NaiveDate,
 ) -> Result<Vec<Progress>> {
     let plan = vacation_schedule::posted_rows(ctx, org, year)?;
+
     // The vacations of the year only, by the key of their ends: a vacation of the year (its start
     // in the year) overlaps the year.
     let jan1 = chrono::NaiveDate::from_ymd_opt(year, 1, 1)
@@ -116,7 +118,7 @@ pub(crate) fn progress(
         ctx,
         org,
         jan1,
-        Some(kernel::dates::last_day_of_year(jan1)),
+        Some(dates::last_day_of_year(jan1)),
     )?;
     let tolerance = VACATION_SCHEDULE_MATCH_DAYS.get(ctx)?.get();
     let mut out = Vec::new();
@@ -126,8 +128,8 @@ pub(crate) fn progress(
             .filter(|a| a.kind == crate::hr::queries::employment::AbsenceKind::PaidVacation)
             .filter(|a| a.from.year() == year)
             .filter(|a| {
-                a.from <= kernel::dates::add_days(r.end, tolerance)
-                    && kernel::dates::add_days(a.to, tolerance) >= r.start
+                a.from <= dates::add_days(r.end, tolerance)
+                    && dates::add_days(a.to, tolerance) >= r.start
             })
             .min_by_key(|a| (a.from - r.start).num_days().abs())
             .cloned();
@@ -149,6 +151,7 @@ pub(crate) fn progress(
             state,
         });
     }
+
     Ok(out)
 }
 
@@ -190,7 +193,7 @@ impl Report for VacationScheduleProgress {
                 overdue += 1;
             }
             let cells = VacationProgressRow {
-                name: name(ctx, Some(r.employee)),
+                name: name(ctx, Some(r.employee))?,
                 planned_start: r.start,
                 days: Days::new(r.days),
                 notify_by: r.notify_by,

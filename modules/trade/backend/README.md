@@ -2,11 +2,11 @@
 
 Обліковий модуль. Продаж і закупівля товарів і послуг: рахунки покупцям, реалізація, надходження, повернення, коригування цін, додаткові витрати, імпорт за митною декларацією, товарно-транспортні накладні, взаємозаліки, переведення боргу, відступлення права вимоги, правонаступництво контрагента й стан розрахунків з контрагентами.
 
-Самі розрахунки (регістр `settlements`, залік авансів, валюта договору, курсові різниці) належать рушію (`engine::settlements`, `engine::fx`), так само як запаси (`engine::stock`) і події ПДВ (`engine::vat`). Модуль лише записує запити на собівартість, тому постачальник собівартості йому не потрібен.
+Самі розрахунки (регістр `settlements`, залік авансів, валюта договору, курсові різниці) належать рушію (`module_sdk_ledger::settlements`, `module_sdk_ledger::fx`), так само як запаси (`module_sdk_ledger::stock`) і події ПДВ (`module_sdk_ledger::vat`). Модуль лише записує запити на собівартість, тому постачальник собівартості йому не потрібен.
 
-- **Залежить від:** `engine`, `kernel`, `print`, `regforms`; від інших модулів — ні.
+- **Залежить від:** контракту `module-sdk-ledger`; від інших модулів — ні.
 - **Точки розширення:** використовує, якщо є, `RetailPricing` (надає `mod-retail`), `PurchaseTaxInvoices`, `ReverseChargeStatus` (надає `mod-vat`) і `InvoicePayments`; надає `ImportVat`, `AssignedAdvances`, `VatPostingRoles`.
-- **Довідка:** `engine/docs/help/03-sales.md`, `04-purchases.md`, `17-print-forms.md`, `28-statistics.md`, `30-party-change.md`.
+- **Довідка:** `modules/trade/docs/help/03-sales.md`, `04-purchases.md`, `17-print-forms.md`, `28-statistics.md`, `30-party-change.md`.
 
 ## Що реєструє
 
@@ -18,7 +18,7 @@
 | Крок закриття (порядок) | `trade.settlements_check` (45) |
 | Звіти | `trade.reconciliation_act` — з друкованою формою; `trade.settlements`, `trade.sales_gross_profit`, `trade.customs_declarations`, `trade.min_base`, `trade.fx_settlement_terms`, `trade.unpaid_invoices`, `trade.stat_9zez` |
 | Форма Держстату | `S0500913` (№ 9-ЗЕЗ) |
-| Правила | `trade.customs_vat_matches_ledger`, `trade.mutual_debts_offset`, `trade.offset_within_limitation`, `trade.reconciliation_act_equals_ledger` |
+| Правила | `trade.customs_vat_matches_ledger`, `trade.mutual_debts_offset`, `trade.offset_within_limitation`, `trade.purchase_adjustment_own_price`, `trade.reconciliation_act_equals_ledger` |
 | Розширення довідників | розділ «Звітність» картки договору для № 9-ЗЕЗ; маса одиниці в картці номенклатури |
 | Розділи облікової політики | `trade`, `trade_accounts` |
 | Довідкові дані | `trade.pkv` |
@@ -53,4 +53,4 @@ templates/         шаблони Typst друкованих форм
 
 ## Тести
 
-`cargo test -p mod-trade`: unit-тести в `src/` — чисті розрахунки в `domain/`, рядки ПДВ і коригування документів, розділи облікової політики, № 9-ЗЕЗ, правило строку давності взаємозаліку, відповідність результатів методів RPC їхнім схемам. Інтеграційних тестів у крейті немає.
+`cargo test -p mod-trade`: unit-тести в `src/` — чисті розрахунки в `domain/`, рядки ПДВ і коригування документів, розділи облікової політики, № 9-ЗЕЗ, правило строку давності взаємозаліку, відповідність результатів методів RPC їхнім схемам. Проведення перевіряють інтеграційні тести `tests/it/` на `TestApp` з одним лише модулем торгівлі: надходження, реалізація, повернення покупця й постачальнику, коригування ціни, взаємозалік; числа пораховано вручну за нормою, розрахунок записано біля кожного тесту. Документи, які потребують інших модулів, перевіряють сценарії внутрішньої системи; у цьому репозиторії їх немає ([ENGINEERING.md](../../../ENGINEERING.md#тести--це-специфікація)).

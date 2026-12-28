@@ -1176,7 +1176,20 @@ async fn an_upgrade_is_preceded_by_a_backup() {
         "{copies:?}"
     );
     drop(state);
-    // Back on the older binary, the database now has an unknown migration and is rejected.
+    // Back on the older binary, which lacks the module, the database opens: its migration is kept
+    // (`engine::platform::modules_seen`).
+    let state = start(dir.path());
+    let users = ok(&state, "auth.user.list", json!({"baseId": id})).await;
+    assert!(!users.is_null());
+    drop(state);
+    // A migration of the core that the binary does not know is a newer database: rejected.
+    rusqlite::Connection::open(Layout::new(dir.path()).base_file(&id))
+        .unwrap()
+        .execute(
+            "INSERT INTO sys_core_migrations(id) VALUES ('engine_e9_999')",
+            [],
+        )
+        .unwrap();
     let state = start(dir.path());
     let e = err(&state, "auth.user.list", json!({"baseId": id})).await;
     assert!(
@@ -1317,10 +1330,12 @@ async fn demo_trade_base_for_2025_survives_a_restart() {
     // day of the opening balances (+1); the HR officer keeps the military registration of the
     // employees (Порядок № 1487): the notice of the driver's hire to the ТЦК on 9 February (абз. 5
     // п. 34) and, in October, the internal check of the lists and the reconciliation with the ТЦК
-    // (абз. 13 п. 34): +3
+    // (абз. 13 п. 34): +3; the ПДФО of the overspent accountable sum (пп. 170.9.1 ПКУ) is paid on 3
+    // October to the budget account of the income other than wages, apart from the ПДФО of the
+    // wages: +1
     assert_eq!(
-        total, 346,
-        "demo.seed of the trading company has 346 documents"
+        total, 347,
+        "demo.seed of the trading company has 347 documents"
     );
     let org =
         ok(&state, "catalog.list", json!({"type": "organization"})).await["items"][0]["id"].clone();

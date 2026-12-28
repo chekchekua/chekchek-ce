@@ -1,16 +1,16 @@
 //! The sample «Додаткові витрати на придбання» document for the print samples
-//! (`ledgerd print-samples`), made on demand (`print::samples::on_demand`) when a demo year has
-//! none: the delivery of the goods of a posted receipt from a resident supplier, billed by the same
-//! supplier on the day of the receipt and split by amount. Every call goes through the RPC methods
-//! the clients use; the server runs the builder in a savepoint it rolls back, so the demo database
-//! is never changed.
+//! (`ledgerd print-samples`), made on demand (`module_sdk_ledger::print::samples::on_demand`) when
+//! a demo year has none: the delivery of the goods of a posted receipt from a resident supplier,
+//! billed by the same supplier on the day of the receipt and split by amount. Every call goes
+//! through the RPC methods the clients use; the server runs the builder in a savepoint it rolls
+//! back, so the demo database is never changed.
 
 use std::collections::BTreeMap;
 
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::Kind;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
 use serde::Serialize;
 
 use crate::documents::additional_costs::AdditionalCostsHeader;
@@ -18,9 +18,9 @@ use crate::documents::codes::{ADDITIONAL_COSTS, PURCHASE_RECEIPT};
 use crate::documents::common::GOODS;
 use crate::documents::purchase_receipt::model::PurchaseReceiptHeader;
 
-/// The builder (to `print::samples::Samples`, on demand).
-pub(crate) fn sample() -> print::samples::SampleSet {
-    print::samples::on_demand(&[ADDITIONAL_COSTS], |ctx, org, _year| {
+/// The builder (to `module_sdk_ledger::print::samples::Samples`, on demand).
+pub(crate) fn sample() -> module_sdk_ledger::print::samples::SampleSet {
+    module_sdk_ledger::print::samples::on_demand(&[ADDITIONAL_COSTS], |ctx, org, _year| {
         Ok(match additional_costs(ctx, org)? {
             Some(id) => BTreeMap::from([(ADDITIONAL_COSTS, id)]),
             None => BTreeMap::new(),
@@ -50,13 +50,13 @@ struct Save<'a> {
 /// requires).
 fn resident_receipt(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Option<Value>> {
     let (h, c) = (PurchaseReceiptHeader::F, CounterpartyData::F);
-    for item in print::samples::posted(ctx, org, PURCHASE_RECEIPT, None, 1000)? {
-        let doc = print::samples::document(ctx, &item["id"])?;
+    for item in module_sdk_ledger::print::samples::posted(ctx, org, PURCHASE_RECEIPT, None, 1000)? {
+        let doc = module_sdk_ledger::print::samples::document(ctx, &item["id"])?;
         let cp = &doc["header"][h.counterparty.name()];
         if !cp.is_string() || doc["tables"][GOODS][0].is_null() {
             continue;
         }
-        let party = print::samples::catalog_item(ctx, Counterparty::CODE, cp)?;
+        let party = module_sdk_ledger::print::samples::catalog_item(ctx, Counterparty::CODE, cp)?;
         if party["data"][c.kind.name()] != CounterpartyKind::Nonresident.code() {
             return Ok(Some(doc));
         }
@@ -88,5 +88,5 @@ fn additional_costs(ctx: &mut WriteCtx<'_>, org: Id) -> Result<Option<Id>> {
             post: true,
         })?,
     )?;
-    Ok(Some(print::samples::id_of(&saved)?))
+    Ok(Some(module_sdk_ledger::print::samples::id_of(&saved)?))
 }

@@ -2,8 +2,10 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:oblik/core/models/sections.dart';
 import 'package:oblik/core/ui/typed_ahead.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
+import 'package:oblik/features/sections/section_page/section_search/section_search.dart';
 
 import '../../../../harness_core/harness.dart';
 import '../../../../support/fixtures.dart';
@@ -68,6 +70,87 @@ void main() {
     expect(app.location, startsWith('/reports/trade.reconciliation_act'));
   });
 
+  // «коміс» in «Продаж»: the transfer to commission is in «Склад». The search
+  // goes on over the program and says where the entry is.
+  testWidgets('what another section has is found too, with its section', (
+    tester,
+  ) async {
+    final rpc = standardRpc()..on('doc.list', (p) => page(const []));
+    fakeWorkspace(rpc);
+    fakeSignals(rpc, const {});
+    _asTheWeb();
+    final app = await pumpApp(tester, rpc, location: '/section/sales');
+    final page0 = app.harness(SectionPageHarness.kind);
+    await app.screen.keys.typeKeys('переміщення тов');
+    expect(page0.results.elsewhere, isShown);
+    expect(
+      page0.results.hits.first,
+      allOf(startsWith('Переміщення товарів'), contains('Розділ «Склад»')),
+    );
+    await app.screen.keys.enterAsTheBrowser();
+    expect(app.location, '/documents?type=inventory.stock_transfer');
+  });
+
+  group('elsewhereHits', () {
+    SectionItem item(String label, {bool visible = true, String? hint}) =>
+        SectionItem(
+          kind: MenuItemKind.document,
+          code: label,
+          label: label,
+          visible: visible,
+          hint: hint,
+        );
+    SectionInfo section(
+      String code,
+      List<SectionItem> items, {
+      bool visible = true,
+      String? hiddenReason,
+    }) => SectionInfo(
+      code: code,
+      label: code,
+      order: 1,
+      visible: visible,
+      hiddenReason: hiddenReason,
+      groups: [SectionGroup(code: 'g', label: 'g', items: items)],
+    );
+    final sales = section('Продаж', [item('Акт')]);
+
+    test('once each, the used ones first, at most five', () {
+      final found = elsewhereHits(sales, [
+        sales,
+        section('Склад', [
+          item('Акт'),
+          item('Акт списання', visible: false, hint: 'Не застосовується: так'),
+          for (var i = 1; i <= 6; i++) item('Акт $i'),
+        ]),
+        section('Каса', [item('Акт 1')]),
+      ], 'акт');
+      expect(
+        [for (final h in found) h.label],
+        [for (var i = 1; i <= 5; i++) 'Акт $i'],
+      );
+    });
+
+    test('a hidden one says why: its own reason, else that of its section', () {
+      final found = elsewhereHits(sales, [
+        section('Склад', [
+          item('Списання', visible: false, hint: 'Не застосовується: так'),
+        ]),
+        section(
+          'ПДВ',
+          [item('Списання ПДВ')],
+          visible: false,
+          hiddenReason: 'не використовується для ФОП',
+        ),
+      ], 'списання');
+      expect(
+        [for (final h in found) h.whyHidden],
+        ['Не застосовується: так', 'не використовується для ФОП'],
+      );
+      expect(found.first.place, 'Не для вашої організації');
+    });
+  });
+
   testWidgets('Enter in the field opens the first result', (tester) async {
     final rpc = standardRpc()..on('doc.list', (p) => page(const []));
     fakeWorkspace(rpc);
@@ -126,5 +209,26 @@ void main() {
     await app.screen.keys.escape();
     expect(page0.search.query, '');
     expect(big(), isEmpty, reason: 'after the results are gone');
+  });
+
+  testWidgets('a declaration is found in «Звітність» by a word of its name and '
+      'by the code of its form; one the organization does not file is not', (
+    tester,
+  ) async {
+    final rpc = standardRpc()
+      ..on('doc.list', (p) => page(const []))
+      ..on('regforms.form.list', (_) => filedForms);
+    fakeWorkspace(rpc);
+    fakeSignals(rpc, const {});
+    _asTheWeb();
+    final app = await pumpApp(tester, rpc, location: '/section/reporting');
+    final page0 = app.harness(SectionPageHarness.kind);
+    await app.screen.keys.typeKeys('акциз');
+    await app.screen.settle();
+    expect(page0.results.hits, [
+      'Декларація з акцизного податку Регламентована звітність',
+    ]);
+    await app.screen.keys.enterAsTheBrowser();
+    expect(app.location, '/regforms?module=retail');
   });
 }

@@ -136,10 +136,17 @@
 //! | day | 615 | assets | volume: on the first day the fixed assets in use at the start with a laptop per person (dated the day before); the receipts (a laptop for every hire), commissioning and liquidations of the assets |
 
 use chrono::NaiveDate;
-use engine::demo::vol::StaffKind;
-use engine::demo::{Demo, DemoPart, Volume, id_of};
-use engine::prelude::*;
-use engine::vat::VatRate;
+use module_sdk_ledger::assets::card::FixedAsset;
+use module_sdk_ledger::core_catalogs::Division;
+use module_sdk_ledger::demo::vol::StaffKind;
+use module_sdk_ledger::demo::{Demo, DemoPart, Volume, id_of};
+use module_sdk_ledger::kernel::Bic;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kernel::Currency as CurrencyCode;
+use module_sdk_ledger::kernel::Katottg;
+use module_sdk_ledger::meta::FieldCheck;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::VatRate;
 
 use super::DEMO_IT_DIIA;
 use super::cards::{self, *};
@@ -233,17 +240,14 @@ const EMPLOYEES: std::ops::Range<usize> = 0..3;
 /// (`step` 0), 0.10 more from the 15th (`step` 1) and 0.20 more on the last day (`step` 2).
 pub fn usd_rate(i: u32, step: u32) -> Result<Rate> {
     super::rate(
-        kernel::Currency::USD,
+        CurrencyCode::USD,
         super::kopecks(4150 + 20 * i64::from(i) + 10 * i64::from(step)),
     )
 }
 
 /// НБУ rate of the euro on the 1st of the seeded month with index `i`: 48.50 + 0.20 × i.
 pub fn eur_rate(i: u32) -> Result<Rate> {
-    super::rate(
-        kernel::Currency::EUR,
-        super::kopecks(4850 + 20 * i64::from(i)),
-    )
+    super::rate(CurrencyCode::EUR, super::kopecks(4850 + 20 * i64::from(i)))
 }
 
 /// The number of months from October of the first year (the first story month of a whole year) to
@@ -274,12 +278,12 @@ fn usd_points(period: Period) -> Result<Vec<(NaiveDate, Rate)>> {
             .copied()
             // saturate: demo database: the generator's own value, not an accounting fact
             .unwrap_or(0);
-        let rate = super::rate(kernel::Currency::USD, super::kopecks(base + wave))?;
+        let rate = super::rate(CurrencyCode::USD, super::kopecks(base + wave))?;
         return Ok(vec![(period.first_day(), rate)]);
     }
     let rate = |step: i64| {
         super::rate(
-            kernel::Currency::USD,
+            CurrencyCode::USD,
             super::kopecks(base + 20 * index + 10 * step),
         )
     };
@@ -308,7 +312,7 @@ fn eur_points(period: Period) -> Result<Vec<(NaiveDate, Rate)>> {
     };
     Ok(vec![(
         period.first_day(),
-        super::rate(kernel::Currency::EUR, rate)?,
+        super::rate(CurrencyCode::EUR, rate)?,
     )])
 }
 
@@ -376,12 +380,9 @@ pub(super) fn organization(
         )
         .set(
             f.edrpou,
-            super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
+            super::requisite(FieldCheck::EdrpouOrRnokpp, ORG_EDRPOU)?,
         )
-        .set(
-            f.ipn,
-            super::requisite(engine::meta::FieldCheck::Ipn, ORG_IPN)?,
-        )
+        .set(f.ipn, super::requisite(FieldCheck::Ipn, ORG_IPN)?)
         .set(f.vat_payer, true)
         .set(f.tax_system, OrgTaxSystem::General)
         .opt(f.tax_office, office.map(Ref::new))
@@ -396,20 +397,19 @@ pub(super) fn organization(
         .set(f.director_name, signature.into())
         .set(
             f.director_rnokpp,
-            super::requisite(engine::meta::FieldCheck::Rnokpp, director.rnokpp)?,
+            super::requisite(FieldCheck::Rnokpp, director.rnokpp)?,
         )
         .set(f.accountant, director.name.into())
         .set(f.accountant_name, signature.into())
         .set(
             f.accountant_rnokpp,
-            super::requisite(engine::meta::FieldCheck::Rnokpp, director.rnokpp)?,
+            super::requisite(FieldCheck::Rnokpp, director.rnokpp)?,
         )
         // The КАТОТТГ of the Печерський district of Kyiv: the district of the address and of the
         // accounts for the taxes paid to the district budget (`mod-cash` demo payees).
         .set(
             f.katottg,
-            kernel::Katottg::parse("UA80000000000624772")
-                .map_err(|e| Error::internal(e.message()))?,
+            Katottg::parse("UA80000000000624772").map_err(|e| Error::internal(e.message()))?,
         )
         .set(f.koatuu, "8036100000".into())
         .set(f.territory, "м. Київ".into())
@@ -477,25 +477,36 @@ fn opening_day(demo: &Demo<'_, '_>) -> Result<NaiveDate> {
 /// `item.development`, `item.subscription`, `item.rent`, `item.subcontract`;
 /// `expense.software`, `expense.subcontract`.
 fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
-    let org = demo.org;
-    let y = demo.year;
-    let first = demo.first;
-    let opening_day = opening_day(demo)?;
+    diia_city_status(demo)?;
+    let policy = super::with_sections(demo, AccountingPolicy::default());
+    demo.call(
+        "policy.set",
+        crate::rpc::policy_set(demo.org, demo.policy_from()?, &policy)?,
+    )?;
+    seed_rates_of_year(demo)?;
+    bank_accounts(demo)?;
+    customers(demo)?;
+    suppliers(demo)?;
+    holding(demo)?;
+    items(demo)?;
+    expense_items(demo)
+}
 
-    // The status: the company entered the register of Дія Сіті on 14 March of the previous year and
-    // was on the general conditions that year; the special conditions (the capital withdrawal tax)
-    // apply from 1 January of the demo year (ПКУ п. 141.10: from the start of the year after the
-    // choice). The status was acquired under ч. 3 ст. 5 Закону № 1667-IX (a newly registered
-    // company), so the year of the status and the next one are the transition period for the 9
-    // specialists (ПКУ пп. 170.14¹.6).
-    let day = |y: i32, m: u32, d: u32| {
-        NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| Error::internal("некоректний рік"))
-    };
-    let status_date = day(y - 1, 3, 14)?;
+fn day(year: i32, month: u32, day: u32) -> Result<NaiveDate> {
+    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| Error::internal("некоректний рік"))
+}
+
+/// The company entered the register of Дія Сіті on 14 March of the previous year and was on the
+/// general conditions that year; the special conditions (the capital withdrawal tax) apply from 1 January of the demo year (ПКУ п. 141.10: from the start of the year after the
+/// choice). The status was acquired under ч. 3 ст. 5 Закону № 1667-IX (a newly registered
+/// company), so the year of the status and the next one are the transition period for the 9
+/// specialists (ПКУ пп. 170.14¹.6).
+fn diia_city_status(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let status_date = day(demo.year - 1, 3, 14)?;
     for (valid_from, profit_regime) in [(status_date, "GENERAL"), (demo.policy_from()?, "SPECIAL")]
     {
         let status = crate::rpc::DiiaCityStatusSet {
-            org,
+            org: demo.org,
             valid_from,
             resident: true,
             status_date,
@@ -505,18 +516,19 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
         };
         demo.call("org.diiaCityStatus.set", status.params()?)?;
     }
-    let policy = super::with_sections(demo, AccountingPolicy::default());
-    demo.call(
-        "policy.set",
-        crate::rpc::policy_set(org, demo.policy_from()?, &policy)?,
-    )?;
+    Ok(())
+}
 
-    // The НБУ rates: USD on the opening day and on the 1st, the 15th and the last day of every
-    // month; EUR on 1 January (for the limit) and on the 1st of every month (for the average pay of
-    // the specialists «станом на перше число», Закон № 1667-IX ст. 5 ч. 1 п. 2). Every working day
-    // between these dates gets the latest of these rates.
+/// The НБУ rates: USD on the opening day and on the 1st, the 15th and the last day of every
+/// month; EUR on 1 January (for the limit) and on the 1st of every month (for the average pay of
+/// the specialists «станом на перше число», Закон № 1667-IX ст. 5 ч. 1 п. 2). Every working day
+/// between these dates gets the latest of these rates.
+fn seed_rates_of_year(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let first = demo.first;
+    let opening_day = opening_day(demo)?;
     let mut usd = vec![(opening_day, usd_rate(0, 0)?.to_string())];
     let mut eur = vec![(demo.date(1, 1)?, EUR_JANUARY.to_string())];
+
     for i in 0..MONTHS {
         let m = first + i;
         let last = demo.last_day(m)?;
@@ -547,18 +559,21 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
             );
         }
     }
+
     super::seed_rates(demo, "USD", &usd)?;
     super::seed_rates(demo, "EUR", &eur)?;
     if demo.volume().is_on() {
         volume::rates_seeded(demo)?;
     }
+    Ok(())
+}
 
+fn bank_accounts(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let org = demo.org;
     let usd_currency = demo.by_code(Currency::CODE, "USD")?;
-    let service = demo.by_code(Unit::CODE, "service")?;
     let b = BankAccountData::F;
-    let bic = |code: &str| {
-        kernel::Bic::parse(code).map_err(|e| Error::internal(format!("SWIFT шаблону: {e}")))
-    };
+    let bic =
+        |code: &str| Bic::parse(code).map_err(|e| Error::internal(format!("SWIFT шаблону: {e}")));
     let demo_bank = |iban: &str| {
         cards::bank_account(
             org,
@@ -568,6 +583,7 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
             BankAccountKind::Current,
         )
     };
+
     for (role, name, data) in [
         ("bank.current", "Поточний рахунок", demo_bank(CURRENT_IBAN)),
         (
@@ -601,113 +617,191 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
         let id = demo.catalog(BankAccount::CODE, name, data.into())?;
         demo.set_ref(role, id);
     }
+    Ok(())
+}
 
-    let (cp_f, c_f) = (CounterpartyData::F, ContractData::F);
-    let contract_date = day(y - 1, 12, 20)?;
-    let nonresident = |country: &str, address: &str| {
-        Body::new()
-            .set(cp_f.kind, CounterpartyKind::Nonresident)
-            .set(cp_f.vat_payer, false)
-            .set(cp_f.country, Code::new(country))
-            .set(cp_f.address, Address::from_text(address))
-    };
-    let payer = |edrpou: &str, ipn: &str, iban: &str, address: &str| -> Result<Body> {
-        Ok(Body::new()
-            .set(cp_f.kind, CounterpartyKind::Legal)
-            .set(
-                cp_f.edrpou,
-                super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, edrpou)?,
-            )
-            .set(
-                cp_f.ipn,
-                super::requisite(engine::meta::FieldCheck::Ipn, ipn)?,
-            )
-            .set(cp_f.vat_payer, true)
-            .set(cp_f.iban, iban.into())
-            .set(cp_f.address, Address::from_text(address)))
-    };
-    // The terms of a contract after its number and date: the kind, the currency, the VAT, the place
-    // of supply and the days to pay.
-    let terms = |kind: &str, currency: bool, vat: ContractVatMode, abroad: bool, days: bool| {
-        Body::new()
-            .set(c_f.kind, kind.into())
-            .opt(c_f.currency, currency.then(|| Ref::new(usd_currency)))
-            .set(c_f.vat_mode, vat)
-            .opt(c_f.supply_place_abroad, abroad.then_some(true))
-            .opt(c_f.payment_days, days.then_some(15))
-    };
-    for (role, name, data, number, extra) in [
-        (
-            "export",
-            "Fabrikam Digital Ltd",
-            // The country of registration (ПК КС): the form 9-ЗЕЗ гр. В/Г.
-            nonresident("GB", "1 Example Road, London, United Kingdom"),
-            "FD-2026/01",
-            terms("SALE", true, ContractVatMode::None, true, true),
-        ),
-        (
-            "domestic",
-            "ТОВ «Приклад Маркет»",
-            payer(
-                "44770022",
-                "447700226594",
-                "UA053052990000026000000000502",
-                "02094, м. Київ, вул. Торгова, 12",
-            )?,
-            "РПЗ-7",
-            terms("SALE", false, ContractVatMode::Excluded, false, true),
-        ),
-        (
-            "saas",
-            "Contoso Cloud Inc.",
-            nonresident("US", "100 Example Avenue, Wilmington, DE, USA"),
-            "CC-SUB-118",
-            terms("PURCHASE", true, ContractVatMode::None, false, false),
-        ),
-        (
-            "landlord",
-            "ТОВ «Приклад Нерухомість»",
-            payer(
-                "44770038",
-                LANDLORD_IPN,
-                "UA243052990000026007000000504",
-                "01001, м. Київ, вул. Прикладна, 21",
-            )?,
-            "ОР-5",
-            terms("PURCHASE", false, ContractVatMode::Excluded, false, false),
-        ),
-        (
-            "subcontractor",
-            "ФОП Бондаренко Віталій Андрійович",
-            // The card holds the copy of the ЄДР extract (п. 177.8 ПКУ): nothing is withheld, and
-            // 4ДФ shows ознака 157.
-            Body::new()
-                .set(cp_f.kind, CounterpartyKind::Fop)
-                .set(
-                    cp_f.edrpou,
-                    super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, "3299903458")?,
-                )
-                .set(cp_f.vat_payer, false)
-                .set(cp_f.fop_registry, "Витяг з ЄДР № 1003299034".into())
-                .set(cp_f.fop_registry_date, day(y - 1, 1, 10)?)
-                .set(
-                    cp_f.address,
-                    Address::from_text("08130, Київська обл., с. Прикладне, вул. Садова, 4"),
-                ),
-            "ПД-3",
-            terms("PURCHASE", false, ContractVatMode::None, false, false),
-        ),
-    ] {
+fn nonresident(country: &str, address: &str) -> Body {
+    let f = CounterpartyData::F;
+    Body::new()
+        .set(f.kind, CounterpartyKind::Nonresident)
+        .set(f.vat_payer, false)
+        .set(f.country, Code::new(country))
+        .set(f.address, Address::from_text(address))
+}
+
+/// A legal person that is a VAT payer.
+fn payer(edrpou: &str, ipn: &str, iban: &str, address: &str) -> Result<Body> {
+    let f = CounterpartyData::F;
+    Ok(Body::new()
+        .set(f.kind, CounterpartyKind::Legal)
+        .set(
+            f.edrpou,
+            super::requisite(FieldCheck::EdrpouOrRnokpp, edrpou)?,
+        )
+        .set(f.ipn, super::requisite(FieldCheck::Ipn, ipn)?)
+        .set(f.vat_payer, true)
+        .set(f.iban, iban.into())
+        .set(f.address, Address::from_text(address)))
+}
+
+/// A counterparty of the story with its contract.
+struct Party {
+    role: &'static str,
+    name: &'static str,
+    data: Body,
+    number: &'static str,
+    terms: Terms,
+}
+
+/// The terms of a contract after its number and date.
+struct Terms {
+    kind: &'static str,
+    /// The contract is in dollars.
+    usd: bool,
+    vat: ContractVatMode,
+    supply_abroad: bool,
+    payment_days: Option<i64>,
+}
+
+fn customers(demo: &mut Demo<'_, '_>) -> Result<()> {
+    parties(
+        demo,
+        vec![
+            Party {
+                role: "export",
+                name: "Fabrikam Digital Ltd",
+                // The country of registration (ПК КС): the form 9-ЗЕЗ гр. В/Г.
+                data: nonresident("GB", "1 Example Road, London, United Kingdom"),
+                number: "FD-2026/01",
+                terms: Terms {
+                    kind: "SALE",
+                    usd: true,
+                    vat: ContractVatMode::None,
+                    supply_abroad: true,
+                    payment_days: Some(15),
+                },
+            },
+            Party {
+                role: "domestic",
+                name: "ТОВ «Приклад Маркет»",
+                data: payer(
+                    "44770022",
+                    "447700226594",
+                    "UA053052990000026000000000502",
+                    "02094, м. Київ, вул. Торгова, 12",
+                )?,
+                number: "РПЗ-7",
+                terms: Terms {
+                    kind: "SALE",
+                    usd: false,
+                    vat: ContractVatMode::Excluded,
+                    supply_abroad: false,
+                    payment_days: Some(15),
+                },
+            },
+        ],
+    )
+}
+
+fn suppliers(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let cp_f = CounterpartyData::F;
+    let registry_date = day(demo.year - 1, 1, 10)?;
+    parties(
+        demo,
+        vec![
+            Party {
+                role: "saas",
+                name: "Contoso Cloud Inc.",
+                data: nonresident("US", "100 Example Avenue, Wilmington, DE, USA"),
+                number: "CC-SUB-118",
+                terms: Terms {
+                    kind: "PURCHASE",
+                    usd: true,
+                    vat: ContractVatMode::None,
+                    supply_abroad: false,
+                    payment_days: None,
+                },
+            },
+            Party {
+                role: "landlord",
+                name: "ТОВ «Приклад Нерухомість»",
+                data: payer(
+                    "44770038",
+                    LANDLORD_IPN,
+                    "UA243052990000026007000000504",
+                    "01001, м. Київ, вул. Прикладна, 21",
+                )?,
+                number: "ОР-5",
+                terms: Terms {
+                    kind: "PURCHASE",
+                    usd: false,
+                    vat: ContractVatMode::Excluded,
+                    supply_abroad: false,
+                    payment_days: None,
+                },
+            },
+            Party {
+                role: "subcontractor",
+                name: "ФОП Бондаренко Віталій Андрійович",
+                // The card holds the copy of the ЄДР extract (п. 177.8 ПКУ): nothing is withheld, and
+                // 4ДФ shows ознака 157.
+                data: Body::new()
+                    .set(cp_f.kind, CounterpartyKind::Fop)
+                    .set(
+                        cp_f.edrpou,
+                        super::requisite(FieldCheck::EdrpouOrRnokpp, "3299903458")?,
+                    )
+                    .set(cp_f.vat_payer, false)
+                    .set(cp_f.fop_registry, "Витяг з ЄДР № 1003299034".into())
+                    .set(cp_f.fop_registry_date, registry_date)
+                    .set(
+                        cp_f.address,
+                        Address::from_text("08130, Київська обл., с. Прикладне, вул. Садова, 4"),
+                    ),
+                number: "ПД-3",
+                terms: Terms {
+                    kind: "PURCHASE",
+                    usd: false,
+                    vat: ContractVatMode::None,
+                    supply_abroad: false,
+                    payment_days: None,
+                },
+            },
+        ],
+    )
+}
+
+/// Saves the counterparties, each followed by its contract of 20.12 of the previous year.
+fn parties(demo: &mut Demo<'_, '_>, parties: Vec<Party>) -> Result<()> {
+    let usd = demo.by_code(Currency::CODE, "USD")?;
+    let signed = day(demo.year - 1, 12, 20)?;
+    let f = ContractData::F;
+    for party in parties {
+        let Party {
+            role,
+            name,
+            data,
+            number,
+            terms,
+        } = party;
         let cp = demo.catalog(Counterparty::CODE, name, data.into())?;
-        let mut c = cards::contract(org, Ref::new(cp))
-            .set(c_f.number, number.into())
-            .set(c_f.date, contract_date)
-            .into_row();
-        c.extend(extra.into_row());
-        let contract = demo.catalog(Contract::CODE, &format!("Договір № {number}"), c.into())?;
+        let card = cards::contract(demo.org, Ref::new(cp))
+            .set(f.number, number.into())
+            .set(f.date, signed)
+            .set(f.kind, terms.kind.into())
+            .opt(f.currency, terms.usd.then(|| Ref::new(usd)))
+            .set(f.vat_mode, terms.vat)
+            .opt(f.supply_place_abroad, terms.supply_abroad.then_some(true))
+            .opt(f.payment_days, terms.payment_days);
+        let contract = demo.catalog(Contract::CODE, &format!("Договір № {number}"), card.into())?;
         demo.set_ref(&format!("cp.{role}"), cp);
         demo.set_ref(&format!("contract.{role}"), contract);
     }
+    Ok(())
+}
+
+fn holding(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let cp_f = CounterpartyData::F;
     let holding = demo.catalog(
         Counterparty::CODE,
         "ТОВ «Приклад Холдинг»",
@@ -715,7 +809,7 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
             .set(cp_f.kind, CounterpartyKind::Legal)
             .set(
                 cp_f.edrpou,
-                super::requisite(engine::meta::FieldCheck::EdrpouOrRnokpp, "44770043")?,
+                super::requisite(FieldCheck::EdrpouOrRnokpp, "44770043")?,
             )
             .set(cp_f.vat_payer, false)
             .set(
@@ -725,6 +819,11 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
             .into(),
     )?;
     demo.set_ref("cp.holding", holding);
+    Ok(())
+}
+
+fn items(demo: &mut Demo<'_, '_>) -> Result<()> {
+    let service = demo.by_code(Unit::CODE, "service")?;
     // The КЗЕП codes of foreign trade services (form 9-ЗЕЗ гр. А/Б): 09.02.01 for development to
     // order and 09.02.04 for a SaaS subscription for own use (the description of 08.02 of
     // КЗЕП-2022). The English name is for the bilingual print form to a non-resident.
@@ -774,6 +873,10 @@ fn master(demo: &mut Demo<'_, '_>) -> Result<()> {
         let id = demo.catalog(Item::CODE, name, data.into())?;
         demo.set_ref(role, id);
     }
+    Ok(())
+}
+
+fn expense_items(demo: &mut Demo<'_, '_>) -> Result<()> {
     for (role, name) in [
         (
             "expense.software",
@@ -817,7 +920,7 @@ fn people(demo: &mut Demo<'_, '_>) -> Result<()> {
     // some) would split its entries (the sums stay the same).
     let d = DivisionData::F;
     let office = demo.catalog(
-        engine::core_catalogs::Division::CODE,
+        Division::CODE,
         "Офіс",
         Body::new()
             .set(d.org, Ref::new(org))
@@ -837,12 +940,15 @@ fn people(demo: &mut Demo<'_, '_>) -> Result<()> {
                               "person": card, "expense": {"account": "92"}, "division": office,
                               "hireDate": format!("{}-04-01", y - 1)});
         if let Some((code, name)) = p.position {
-            let position = match demo.ctx.catalog_by_code(engine::people::POSITION, code)? {
+            let position = match demo
+                .ctx
+                .catalog_by_code(module_sdk_ledger::people::POSITION, code)?
+            {
                 Some(pos) => pos.id,
                 None => id_of(&demo.call(
                     "catalog.save",
                     crate::rpc::catalog_save(
-                        engine::people::POSITION,
+                        module_sdk_ledger::people::POSITION,
                         Some(code),
                         name,
                         json!({"baseSalary": p.pay[0]}),
@@ -855,7 +961,7 @@ fn people(demo: &mut Demo<'_, '_>) -> Result<()> {
             data["indexationBaseMonth"] = json!(base_month);
         }
         demo.leave(&p.employment)?;
-        let person = demo.catalog(engine::people::EMPLOYEE, p.name, data)?;
+        let person = demo.catalog(module_sdk_ledger::people::EMPLOYEE, p.name, data)?;
         demo.set_ref(&format!("person.{n}"), person);
         staff.push(StaffPaid {
             employee: person,
@@ -938,10 +1044,7 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
                     .set(c.kind, CashKind::Bank)
                     .set(c.bank_account, Ref::new(usd))
                     .set(c.currency, Ref::new(usd_currency))
-                    .cur(
-                        c.cur_amount,
-                        kernel::CurAmount::new(usd_cash, kernel::Currency::USD),
-                    )
+                    .cur(c.cur_amount, CurAmount::new(usd_cash, CurrencyCode::USD))
                     .set(c.amount, usd_cash.mul_dec(rate)),
             ],
         )
@@ -953,10 +1056,7 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
                     .set(se.contract, Ref::new(export_contract))
                     .set(se.side, OpeningSide::Customer)
                     .set(se.currency, Ref::new(usd_currency))
-                    .cur(
-                        se.cur_amount,
-                        kernel::CurAmount::new(export_usd, kernel::Currency::USD),
-                    )
+                    .cur(se.cur_amount, CurAmount::new(export_usd, CurrencyCode::USD))
                     .set(se.amount, export_usd.mul_dec(rate)),
                 Body::new()
                     .set(se.counterparty, Ref::new(domestic))
@@ -989,8 +1089,12 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
             amount: DOMESTIC_OPENING,
         },
     )?;
-    // The development server (104), 360 000 / 60 = 6 000.00 a month, 30 months depreciated; the
-    // laptops of the developers (104), 288 000 / 36 = 8 000.00, 20 months.
+    asset_cards(demo)
+}
+
+/// The development server (104), 360 000 / 60 = 6 000.00 a month, 30 months depreciated; the
+/// laptops of the developers (104), 288 000 / 36 = 8 000.00, 20 months.
+fn asset_cards(demo: &mut Demo<'_, '_>) -> Result<()> {
     for (role, name, number, life) in [
         ("asset.server", "Сервер розробки і тестування", "0001", 60),
         (
@@ -1004,7 +1108,7 @@ fn opening(demo: &mut Demo<'_, '_>) -> Result<()> {
         // which the demo module does not see. The method is the straight line that mod-assets fills
         // in every demo card (`DemoCard`).
         let id = demo.catalog(
-            engine::accounting::assets::card::FixedAsset::CODE,
+            FixedAsset::CODE,
             name,
             json!({"org": demo.org, "inventoryNumber": number, "account": "104",
                    "expense": {"account": "92"}, "usefulLife": life,

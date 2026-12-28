@@ -2,12 +2,12 @@
 //! `mod-demo/src/templates/fop3.rs`).
 
 use chrono::Datelike;
-use engine::acc;
-use engine::core_catalogs::IncomeItem;
-use engine::demo::{Demo, DemoPart};
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref, SubcontoValue};
-use kernel::{CurAmount, Currency};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::demo::{Demo, DemoPart};
+use module_sdk_ledger::kernel::{CurAmount, Currency};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref, SubcontoValue};
 
 use super::{bank_payment, bank_receipt, customer_purpose, pay_dues, pay_payable, uah, uah_text};
 use crate::documents::bank_payment::model::{

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart' hide LoadingIndicator;
 
+import '../../../core/menu.dart';
 import '../../../core/format/period.dart';
 import '../../../core/models/models.dart';
 import '../../../core/models/sections.dart';
@@ -22,12 +23,14 @@ import '../../../core/ui/page_frame/page_frame.dart';
 import '../../../core/ui/tab_order.dart';
 import '../../../core/ui/typed_ahead.dart';
 import '../../../shell/client_screens.dart';
-import '../../../shell/routes.dart';
+import '../../../core/routes.dart';
 import '../../../shell/target_place.dart';
 import '../../documents/document_journal_page/create_type_dialog/create_type_dialog.dart';
+import '../../regforms/regforms_api.dart';
+import '../../regforms/regforms_models.dart';
 import '../../reports/report_prefs.dart';
 import '../section_slots.dart';
-import '../recent_documents.dart';
+import '../../../core/ui/recent_documents/recent_documents.dart';
 import '../sections_provider.dart';
 import 'attention_block/attention_block.dart';
 import 'create_sheet/create_sheet.dart';
@@ -78,7 +81,15 @@ class SectionPage extends ConsumerWidget {
       );
     }
     final sections = async.value!;
-    final section = sections.where((s) => s.code == code).firstOrNull;
+    // A section the organization does not use opens too, with the reason under
+    // its name: Ctrl+K leads here.
+    final access = ref.watch(menuAccessProvider);
+    final section =
+        sections.where((s) => s.code == code).firstOrNull ??
+        access.value?.section(code);
+    if (section == null && access.isLoading && !access.hasValue) {
+      return const LoadingIndicator();
+    }
     if (section == null) {
       return PageFrame(
         title: 'Розділ',
@@ -305,7 +316,7 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
     await pushPage(context, location);
   }
 
-  Future<void> _runProcessor(SectionItem item) async {
+  Future<void> _runProcessor(SectionItem item, SectionInfo section) async {
     final route = item.route ?? '';
     if (route.isNotEmpty &&
         isClientRoute(route, ref.read(clientScreensProvider))) {
@@ -327,7 +338,7 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
       return;
     }
     if (item.method != null) {
-      await _go(AppRoutes.processor(_section.code, item.code));
+      await _go(AppRoutes.processor(section.code, item.code));
       return;
     }
     showErrorSnack(
@@ -336,7 +347,10 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
     );
   }
 
-  void _openItem(SectionItem item) {
+  void _openItem(SectionItem item) => _openItemOf(item, _section);
+
+  /// Opens [item] of [section] (this one, or another one the search found).
+  void _openItemOf(SectionItem item, SectionInfo section) {
     switch (item.kind) {
       case MenuItemKind.document:
         unawaited(_go(AppRoutes.documentJournal(type: item.code)));
@@ -345,7 +359,7 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
       case MenuItemKind.report:
         unawaited(_go(AppRoutes.report(item.code, params: item.params)));
       case MenuItemKind.processor:
-        unawaited(_runProcessor(item));
+        unawaited(_runProcessor(item, section));
     }
   }
 
@@ -558,12 +572,38 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
         }
       case ItemHit(:final item):
         _openItem(item);
+      case ElsewhereHit(:final item, :final section):
+        _openItemOf(item, section);
+      case ReportHit(:final report):
+        unawaited(_go(report.location));
     }
   }
 
+  /// The reports of «Регламентована звітність» the section leads to; none until
+  /// the server answers.
+  List<RegReport> _reports(AsyncValue<List<RegReport>> filed) =>
+      sectionReports(_section, filed.value ?? const []);
+
+  /// What the search finds: in the section first, then in the rest of the
+  /// program ([MenuAccess.sections]; nothing there until the menu is read).
+  List<SectionHit> _hits(
+    String text,
+    List<SignalInfo> signals, {
+    required AsyncValue<List<RegReport>> filed,
+    required MenuAccess? access,
+  }) => [
+    ...sectionHits(_section, _actions, signals, text, reports: _reports(filed)),
+    ...elsewhereHits(_section, access?.sections ?? const [], text),
+  ];
+
   /// Enter in the search: the first result.
   void _submitSearch(String text) {
-    final hits = sectionHits(_section, _actions, _signals, text);
+    final hits = _hits(
+      text,
+      _signals,
+      filed: ref.read(filedReportsProvider),
+      access: ref.read(menuAccessProvider).value,
+    );
     if (hits.isNotEmpty) {
       _openHit(hits.first);
       return;
@@ -639,10 +679,6 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
       columns: columns,
     );
 
-    void help() => context.go(
-      AppRoutes.help(section.help ?? section.code, section: section.code),
-    );
-
     final page = PageFrame(
       title: section.label,
       // The area's line under the name (one title bar, no separate band); a
@@ -654,49 +690,7 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
           : summary,
       copySubtitle: false,
       mark: phone ? null : _SectionMark(section),
-      actions: [
-        if (phone && summary != null)
-          ToolbarIconButton(
-            key: const Key('ws-about-button'),
-            icon: Icons.info_outline,
-            tooltip: summary,
-            touchTarget: true,
-            onPressed: () => unawaited(_about(summary)),
-          ),
-        // The section search in the title bar, first in Tab order.
-        if (!phone)
-          TabOrder.part(
-            _tabHeader,
-            SizedBox(
-              width: DsWorkspace.searchWidth,
-              child: _header(context, searching),
-            ),
-          ),
-        if (!phone)
-          TabOrder.part(
-            _tabTitleBar,
-            ToolbarIconButton(
-              key: const Key('ws-refresh'),
-              icon: Icons.refresh,
-              tooltip: AppCommands.withKey(
-                context,
-                'Оновити показники й нещодавні',
-                AppCommands.refresh,
-              ),
-              onPressed: _refreshAll,
-            ),
-          ),
-        TabOrder.part(
-          _tabTitleBar + 1,
-          ToolbarIconButton(
-            key: const Key('section-help'),
-            icon: Icons.help_outline,
-            tooltip: 'Можливості розділу',
-            touchTarget: phone,
-            onPressed: help,
-          ),
-        ),
-      ],
+      actions: [..._titleActions(context, phone: phone, searching: searching)],
       child: LayoutBuilder(
         builder: (context, box) {
           if (phone) {
@@ -759,58 +753,20 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
               ),
             );
           }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (final b in top)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(
-                    DsPage.gutter,
-                    DsPage.gutter,
-                    DsPage.gutter,
-                    0,
-                  ),
-                  child: b,
-                ),
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: _MainColumn(
-                        blocks: lower,
-                        recent: recent,
-                        footer: footer,
-                        first: top.isEmpty,
-                      ),
-                    ),
-                    SizedBox(
-                      width: side,
-                      child: SingleChildScrollView(
-                        padding: EdgeInsets.fromLTRB(
-                          0,
-                          top.isEmpty ? DsPage.gutter : DsWorkspace.blockGap,
-                          DsPage.gutter,
-                          DsPage.gutter,
-                        ),
-                        child: _indexCard(
-                          TabOrder.part(
-                            _tabIndex,
-                            index(
-                              columns: DsWorkspace.indexColumns(
-                                side -
-                                    DsPage.gutter -
-                                    2 * DsWorkspace.indexPadding,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+          return _beside(
+            top: top,
+            main: _MainColumn(
+              blocks: lower,
+              recent: recent,
+              footer: footer,
+              first: top.isEmpty,
+            ),
+            side: side,
+            index: index(
+              columns: DsWorkspace.indexColumns(
+                side - DsPage.gutter - 2 * DsWorkspace.indexPadding,
               ),
-            ],
+            ),
           );
         },
       ),
@@ -833,6 +789,109 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
           child: TabOrder.group(page),
         ),
       ),
+    );
+  }
+
+  /// The title bar: the search, «Оновити», the help; a phone keeps the last and
+  /// «ⓘ» with the area's line.
+  List<Widget> _titleActions(
+    BuildContext context, {
+    required bool phone,
+    required bool searching,
+  }) {
+    final summary = _section.workspace?.summary;
+    return [
+      if (phone && summary != null)
+        ToolbarIconButton(
+          key: const Key('ws-about-button'),
+          icon: Icons.info_outline,
+          tooltip: summary,
+          touchTarget: true,
+          onPressed: () => unawaited(_about(summary)),
+        ),
+      // The section search in the title bar, first in Tab order.
+      if (!phone)
+        TabOrder.part(
+          _tabHeader,
+          SizedBox(
+            width: DsWorkspace.searchWidth,
+            child: _header(context, searching),
+          ),
+        ),
+      if (!phone)
+        TabOrder.part(
+          _tabTitleBar,
+          ToolbarIconButton(
+            key: const Key('ws-refresh'),
+            icon: Icons.refresh,
+            tooltip: AppCommands.withKey(
+              context,
+              'Оновити показники й нещодавні',
+              AppCommands.refresh,
+            ),
+            onPressed: _refreshAll,
+          ),
+        ),
+      TabOrder.part(
+        _tabTitleBar + 1,
+        ToolbarIconButton(
+          key: const Key('section-help'),
+          icon: Icons.help_outline,
+          tooltip: 'Можливості розділу',
+          touchTarget: phone,
+          onPressed: () => context.go(
+            AppRoutes.help(
+              _section.help ?? _section.code,
+              section: _section.code,
+            ),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  /// A wide window: the [index] in a column of [side] beside the [main] one,
+  /// under the [top] blocks.
+  Widget _beside({
+    required List<Widget> top,
+    required Widget main,
+    required double side,
+    required Widget index,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final b in top)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(
+              DsPage.gutter,
+              DsPage.gutter,
+              DsPage.gutter,
+              0,
+            ),
+            child: b,
+          ),
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: main),
+              SizedBox(
+                width: side,
+                child: SingleChildScrollView(
+                  padding: EdgeInsets.fromLTRB(
+                    0,
+                    top.isEmpty ? DsPage.gutter : DsWorkspace.blockGap,
+                    DsPage.gutter,
+                    DsPage.gutter,
+                  ),
+                  child: _indexCard(TabOrder.part(_tabIndex, index)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -1050,7 +1109,12 @@ class _WorkspacePageState extends ConsumerState<_WorkspacePage> {
 
   Widget _searchResults(List<SignalInfo> signals, {bool compact = false}) {
     final text = _search.text;
-    final hits = sectionHits(_section, _actions, signals, text);
+    final hits = _hits(
+      text,
+      signals,
+      filed: ref.watch(filedReportsProvider),
+      access: ref.watch(menuAccessProvider).value,
+    );
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,

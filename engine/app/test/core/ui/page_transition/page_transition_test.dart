@@ -12,7 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:oblik/core/theme/app_theme.dart';
 import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/core/ui/page_transition/page_transition.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../proof/proof_fixtures.dart';

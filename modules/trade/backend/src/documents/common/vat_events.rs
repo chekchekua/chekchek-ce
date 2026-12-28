@@ -1,11 +1,11 @@
 //! The VAT events of a trade document, accumulated per rate and written as movements of the
-//! core register `vat_events` (`engine::vat::VatEvent`).
+//! core register `vat_events` (`module_sdk_ledger::vat::VatEvent`).
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::vat::attrs::VatEventAttrs;
-use engine::vat::{VAT_EVENT_NOT_OBJECT, VAT_NOT_OBJECT, VatEvent};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::vat::attrs::VatEventAttrs;
+use module_sdk_ledger::vat::{VAT_EVENT_NOT_OBJECT, VAT_NOT_OBJECT, VatEvent};
 
 use super::Deal;
 
@@ -54,6 +54,14 @@ impl VatEvents {
         out
     }
 
+    /// The base in hryvnias of the events of `rate`; zero if there are none.
+    pub fn base_of(&self, rate: &str) -> Amount {
+        match self.by_rate.get(rate) {
+            Some((base, _)) => *base,
+            None => Amount::ZERO,
+        }
+    }
+
     /// Adds the events of `other` to these, by rate.
     pub fn merged(mut self, other: &VatEvents) -> VatEvents {
         for (rate, (base, vat)) in &other.by_rate {
@@ -66,7 +74,7 @@ impl VatEvents {
     /// dimension). `attrs.vatRate` keeps the rate code to tell `0` from `exempt`.
     pub fn emit(
         self,
-        rates: &engine::vat::VatRates,
+        rates: &module_sdk_ledger::vat::VatRates,
         set: &mut MovementSet,
         deal: &Deal,
         direction: &str,
@@ -92,7 +100,7 @@ impl VatEvents {
     )]
     pub fn emit_with(
         self,
-        rates: &engine::vat::VatRates,
+        rates: &module_sdk_ledger::vat::VatRates,
         set: &mut MovementSet,
         deal: &Deal,
         direction: &str,

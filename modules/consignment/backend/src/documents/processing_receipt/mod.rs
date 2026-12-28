@@ -23,25 +23,25 @@ pub mod print {
     pub mod processing_receipt_act;
 }
 
-use engine::accounting::registers::vat_events::VatEventRecord;
-use engine::document::BasedOnCheck;
-use engine::kinds::{Contract, Counterparty, Item, Warehouse};
-use engine::prelude::*;
-use engine::settlements::register::SettlementRecord;
-use engine::stock::MovesStock;
-use engine::stock::register::StockRecord;
-use engine::typed::{
+use module_sdk_ledger::document::BasedOnCheck;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::vat_events::VatEventRecord;
+use module_sdk_ledger::settlements::register::SettlementRecord;
+use module_sdk_ledger::stock::MovesStock;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{
     DocDraft, DocFields, DocTables, DocTotals, FromBasis, Kind, Ref, Remainder, Taken, TypedRow,
 };
-use engine::vat::VatRate;
-use engine::vat::input::VatInput;
+use module_sdk_ledger::vat::VatRate;
+use module_sdk_ledger::vat::input::VatInput;
 
 use super::codes::{ProcessingReceipt, ProcessingTransfer};
 use super::common::{draft_rate, service_item, stock_item, stock_item_with};
 use crate::model::AgentKind;
 use crate::registers::AgentStockRecord;
 
-engine::typed_document!(
+module_sdk_ledger::typed_document!(
     ProcessingReceipt => header = ProcessingReceiptHeader, tables = ProcessingReceiptTables, totals = ProcessingReceiptTotals
 );
 
@@ -70,7 +70,7 @@ pub struct ProcessingReceiptHeader {
     /// The processor, the deal party; filled from the contract while blank.
     #[field(
         label = "Переробник",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = crate::model::roles::PROCESSOR, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -128,7 +128,7 @@ pub struct ServiceLine {
     #[field(
         label = "Ставка ПДВ",
         hint = "Береться з картки послуги й статусу переробника; змінену вручну програма не перезаписує",
-        derived(engine::vat::LINE_RATE_RULE, &["item", "counterparty", "contract"])
+        derived(module_sdk_ledger::vat::LINE_RATE_RULE, &["item", "counterparty", "contract"])
     )]
     pub vat_rate: Option<VatRate>,
     #[field(label = "ПДВ", default, read_only)]
@@ -209,13 +209,13 @@ impl DocumentType for ProcessingReceiptType {
         ])
         .capability(Cap::VatInput)
         // The processor sells its services: the rate of the lines follows its status.
-        .capability(Cap::VatSide(engine::caps::VatSide::SUPPLIER))
+        .capability(Cap::VatSide(module_sdk_ledger::caps::VatSide::SUPPLIER))
         .number_prefix("НЗП-")
         .printable()
         .based_on_type::<ProcessingTransfer>()
         // The transfer only fills the processor: the services are settled by the balance of the
         // contract.
-        .capability(engine::Cap::Basis(engine::caps::BasisDeal::Fills))
+        .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Fills))
         // The transfer only fills the rows: the goods at the processor form one pool per contract,
         // so a document may take goods of an earlier transfer. Stock control rejects taking more
         // than is there on the document's date.
@@ -231,7 +231,7 @@ impl DocumentType for ProcessingReceiptType {
     /// «На підставі» a transfer: the materials of the transfer as the materials used.
     fn based_on_check(
         &self,
-        _ctx: &dyn engine::InteractiveReads,
+        _ctx: &dyn module_sdk_ledger::InteractiveReads,
         src: &Document,
     ) -> Result<BasedOnCheck> {
         Ok(if src.is_posted() {
@@ -243,11 +243,15 @@ impl DocumentType for ProcessingReceiptType {
         })
     }
 
-    fn fill(&self, ctx: &dyn engine::InteractiveReads, doc: &mut Document) -> Result<()> {
+    fn fill(
+        &self,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
+        doc: &mut Document,
+    ) -> Result<()> {
         let t = ProcessingReceiptTables::F;
         let s = ServiceLine::F;
         let prices = posting::service_prices(ctx, doc)?;
-        let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
         let (mut total, mut vat_total) = (Amount::ZERO, Amount::ZERO);
         let mut services = std::mem::take(doc.rows_mut(t.services.name()));
         let mut lines = Vec::with_capacity(services.len());
@@ -296,9 +300,9 @@ impl DocumentType for ProcessingReceiptType {
 
 /// The input VAT of a receipt from processing: the services of the processor (п. 198.1, 198.6
 /// ПКУ).
-fn input_vat(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<VatInput> {
+fn input_vat(ctx: &dyn module_sdk_ledger::BoundedReads, doc: &Document) -> Result<VatInput> {
     let prices = posting::service_prices(ctx, doc)?;
-    let rates = engine::vat::VatRates::on(ctx, doc.date)?;
+    let rates = module_sdk_ledger::vat::VatRates::on(ctx, doc.date)?;
     let s = ServiceLine::F;
     let mut rows = Vec::new();
     let (mut gross_total, mut vat_total) = (Amount::ZERO, Amount::ZERO);
@@ -346,34 +350,35 @@ pub(super) fn register(m: &mut ModuleBuilder<'_>) {
         .moves_stock()
         // The receipt from processing (the services of the processor, 631) moves the settlements of
         // the core.
-        .legal_paths(engine::settlements::register::RULES);
-    // The rows of the supplier's tax invoice that carry its input VAT (`engine::vat::input`). By
-    // the capability `VAT_INPUT` the document is also a legal operation of the rule of mod-vat
-    // (D06): the fee of an agent or a processor who is not a VAT payer gives no input VAT (п. 198.6
-    // ПКУ).
-    let rows: engine::vat::input::InputRows = input_vat;
-    m.contribute::<engine::vat::input::VatInputRows>(
-        engine::app::ByDocType::of::<ProcessingReceipt>(rows),
+        .legal_paths(module_sdk_ledger::settlements::register::RULES);
+    // The rows of the supplier's tax invoice that carry its input VAT
+    // (`module_sdk_ledger::vat::input`). By the capability `VAT_INPUT` the document is also a legal
+    // operation of the rule of mod-vat (D06): the fee of an agent or a processor who is not a VAT
+    // payer gives no input VAT (п. 198.6 ПКУ).
+    let rows: module_sdk_ledger::vat::input::InputRows = input_vat;
+    m.contribute::<module_sdk_ledger::vat::input::VatInputRows>(
+        module_sdk_ledger::app::ByDocType::of::<ProcessingReceipt>(rows),
     );
 }
 
 /// «Надходження з переробки» на підставі «Передачі в переробку»: the processor, the contract,
-/// the warehouse and the materials of the transfer, each spent on the first product.
+/// the warehouse and what the processor still has of the materials, each spent on the first product.
 impl FromBasis<ProcessingTransfer> for ProcessingReceipt {
     fn from_basis(
         basis: &DocDraft<ProcessingTransfer>,
         taken: &Taken,
-        _ctx: &dyn engine::InteractiveReads,
+        ctx: &dyn module_sdk_ledger::InteractiveReads,
         doc: &mut Document,
     ) -> Result<Remainder<()>> {
         let f = ProcessingReceiptHeader::F;
         super::processing_transfer::copy_deal(basis, doc, f.counterparty, f.contract, f.warehouse);
-        super::processing_transfer::copy_materials(
+        super::processing_transfer::copy_materials_left(
+            ctx,
             basis,
+            taken,
             doc,
             ProcessingReceiptTables::F.materials,
             |row| row.write(MaterialLine::F.product_line, 1),
-        );
-        Ok(taken.whole())
+        )
     }
 }

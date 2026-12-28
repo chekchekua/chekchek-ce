@@ -13,9 +13,9 @@
 //! either kind (100, 102–109, 113–117, 131, 132), the program takes the entry for a fixed asset and
 //! reports it in [`RevaluationDifferences::assumed_without_card`] for a warning.
 
-use engine::acc;
-use engine::ports::{RevaluationDifferences, ReversalExcess};
-use engine::prelude::*;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::ports::{RevaluationDifferences, ReversalExcess};
+use module_sdk_ledger::prelude::*;
 
 use std::collections::BTreeMap;
 
@@ -84,7 +84,7 @@ fn opening_limits(ctx: &dyn PostingReads, org: &Id, to: Date) -> Result<Vec<Even
     }
     let mut out = Vec::new();
     for (asset, (moment, id, recorder)) in latest {
-        let doc = engine::typed::doc_of::<AssetOpening>(ctx.document(&recorder)?)?;
+        let doc = module_sdk_ledger::typed::doc_of::<AssetOpening>(ctx.document(&recorder)?)?;
         let Some(row) = doc.tables.assets.iter().find(|l| l.asset.id() == asset) else {
             continue;
         };
@@ -167,6 +167,14 @@ struct Reversals {
     cross: Amount,
 }
 
+impl Reversals {
+    fn add(&mut self, amount: Amount, reversed: &Reversed) {
+        self.reversal += amount;
+        self.excess += reversed.books_excess;
+        self.cross += reversed.cross;
+    }
+}
+
 /// A loss and its reversal, with a limit set by п. 138.2 абз. 4, 5 ПКУ: the write-down (Дт 975) and
 /// the revaluation within it (Кт 746), or the impairment loss (Дт 972) and the reversal within it
 /// (Кт 742).
@@ -222,30 +230,34 @@ impl Limit {
 }
 
 /// The differences from the write-down, the revaluation and the impairment of `org` for `from..=to`
-/// (the port `engine::ports::AssetTaxes`). A revaluation (Кт 746) and a reversal of an impairment
-/// (Кт 742) decrease the result only within the write-downs (impairment losses) of the same object
-/// included in the expenses before (п. 138.2 абз. 4, 5 ПКУ). The limit runs over the whole history
-/// through `to`, object by object (НП(С)БО 7 п. 20), and counts any loss in the expenses, even one
-/// from a year when the differences were not applied. The part above the limit is
-/// [`RevaluationDifferences::excesses`]. Storno entries keep their sign; an entry on the opposite
-/// side of the same accounts (Дт 10x Кт 975) reduces the figure.
+/// (the port `module_sdk_ledger::ports::AssetTaxes`). A revaluation (Кт 746) and a reversal of an
+/// impairment (Кт 742) decrease the result only within the write-downs (impairment losses) of the
+/// same object included in the expenses before (п. 138.2 абз. 4, 5 ПКУ). The limit runs over the
+/// whole history through `to`, object by object (НП(С)БО 7 п. 20), and counts any loss in the
+/// expenses, even one from a year when the differences were not applied. The part above the limit
+/// is [`RevaluationDifferences::excesses`]. Storno entries keep their sign; an entry on the
+/// opposite side of the same accounts (Дт 10x Кт 975) reduces the figure.
 pub fn revaluation_differences(
     ctx: &dyn PostingReads,
     org: &Id,
     from: Date,
     to: Date,
 ) -> Result<RevaluationDifferences> {
-    let entries = |dr: Option<&str>, cr: Option<&str>| {
-        ctx.gl_entries(&EntryQuery {
-            org: Some(*org),
-            to: Some(to),
-            dr: dr.map(str::to_string),
-            cr: cr.map(str::to_string),
-            ..Default::default()
-        })
-    };
-    let mut events: Vec<Event> = Vec::new();
-    for (pl, pair, loss) in [
+    let mut events = ledger_events(ctx, org, to)?;
+    events.extend(opening_limits(ctx, org, to)?);
+    events.sort_by_key(|e| e.at);
+
+    let mut count = Count::default();
+    for event in &events {
+        count.add(event, from);
+    }
+    Ok(count.finish(&ctx.names()))
+}
+
+/// The entries of the write-downs, the revaluations and the impairment of assets through `to`.
+fn ledger_events(ctx: &dyn PostingReads, org: &Id, to: Date) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    for (result, pair, loss) in [
         (acc::NONCURRENT_ASSET_MARKDOWN.code(), Pair::Markdown, true),
         (acc::IMPAIRMENT_LOSSES.code(), Pair::Impairment, true),
         (acc::OTHER_INCOME_ITEMS.code(), Pair::Markdown, false),
@@ -255,13 +267,18 @@ pub fn revaluation_differences(
             false,
         ),
     ] {
-        // A loss is on the debit of the P&L account, a reversal on its credit; the opposite side is
-        // the reverse entry.
-        for (dr, cr, sign) in [(Some(pl), None, 1), (None, Some(pl), -1)] {
-            let sign = if loss { sign } else { -sign };
-            for e in entries(dr, cr)? {
+        for debit in [true, false] {
+            let on_result = |side: bool| (side == debit).then(|| result.to_string());
+            let entries = ctx.gl_entries(&EntryQuery {
+                org: Some(*org),
+                to: Some(to),
+                dr: on_result(true),
+                cr: on_result(false),
+                ..Default::default()
+            })?;
+            for e in entries {
                 let x = &e.entry;
-                let (account, sub) = if dr.is_some() {
+                let (account, sub) = if debit {
                     (&x.cr, x.cr_sub[0].as_deref())
                 } else {
                     (&x.dr, x.dr_sub[0].as_deref())
@@ -275,7 +292,9 @@ pub fn revaluation_differences(
                     object: sub.map_or_else(|| account.to_string(), str::to_string),
                     pair,
                     loss,
-                    amount: if sign > 0 { x.amount } else { -x.amount },
+                    // A loss is on the debit of the P&L account, a reversal on its credit; the
+                    // opposite side is the reverse entry.
+                    amount: if debit == loss { x.amount } else { -x.amount },
                     side,
                     account: account.to_string(),
                     historical: false,
@@ -283,93 +302,125 @@ pub fn revaluation_differences(
             }
         }
     }
-    events.extend(opening_limits(ctx, org, to)?);
-    events.sort_by_key(|e| e.at);
-    let mut out = RevaluationDifferences::default();
-    let mut limits: BTreeMap<(String, Pair), Limit> = Default::default();
-    let mut books: BTreeMap<String, Books> = Default::default();
-    let mut period: BTreeMap<(String, Pair), Reversals> = Default::default();
-    for e in events {
+    Ok(events)
+}
+
+/// The limits of the objects through the history, and the figures of the period.
+#[derive(Default)]
+struct Count {
+    limits: BTreeMap<(String, Pair), Limit>,
+    books: BTreeMap<String, Books>,
+    reversals: BTreeMap<(String, Pair), Reversals>,
+    figures: RevaluationDifferences,
+}
+
+impl Count {
+    /// Applies an event to the limits of its object and, from the date `from`, to the figures.
+    fn add(&mut self, e: &Event, from: Date) {
         let in_period = e.at.0.date >= from;
         if e.side == Side::Outside {
-            if in_period {
-                if e.loss {
-                    out.outside_impairment += e.amount;
-                } else {
-                    out.outside_gain += e.amount;
-                }
+            if in_period && e.loss {
+                self.figures.outside_impairment += e.amount;
+            } else if in_period {
+                self.figures.outside_gain += e.amount;
             }
-            continue;
+            return;
         }
-        let book = books.entry(e.object.clone()).or_default();
-        let limit = limits.entry((e.object.clone(), e.pair)).or_default();
-        let (figure, books_limit, books_excess, cross) = if e.loss {
-            book.loss(e.pair, e.amount);
+
+        let books = self.books.entry(e.object.clone()).or_default();
+        let limit = self.limits.entry((e.object.clone(), e.pair)).or_default();
+        let (figure, reversed) = if e.loss {
+            books.loss(e.pair, e.amount);
             limit.available += e.amount;
-            (e.amount, Amount::ZERO, Amount::ZERO, Amount::ZERO)
+            (e.amount, None)
         } else {
-            let books_limit = book.limit(e.pair);
-            let books_excess = if e.amount.is_positive() {
-                (e.amount - books_limit).max_of(Amount::ZERO)
-            } else {
-                Amount::ZERO
-            };
-            book.reverse(e.pair, e.amount);
-            let (within, tax_excess) = limit.reverse(e.amount);
-            let cross = if e.amount.is_positive() {
-                (tax_excess - books_excess).max_of(Amount::ZERO)
-            } else {
-                Amount::ZERO
-            };
-            (within, books_limit, books_excess, cross)
+            let reversed = Reversed::of(e, books, limit);
+            (reversed.within, Some(reversed))
         };
         if !in_period || e.historical {
-            continue;
+            return;
         }
+
         if e.account == acc::INVESTMENT_PROPERTY.code() && e.pair == Pair::Markdown {
-            out.investment_property_revaluation += e.amount.abs();
+            self.figures.investment_property_revaluation += e.amount.abs();
         }
-        if !e.loss {
-            let p = period
+        if let Some(reversed) = reversed {
+            self.reversals
                 .entry((e.object.clone(), e.pair))
                 .or_insert_with(|| Reversals {
                     account: e.account.clone(),
-                    limit: books_limit,
+                    limit: reversed.books_limit,
                     ..Default::default()
-                });
-            p.reversal += e.amount;
-            p.excess += books_excess;
-            p.cross += cross;
+                })
+                .add(e.amount, &reversed);
         }
         match (e.loss, e.pair) {
-            (true, _) => out.impairment += figure,
-            (false, Pair::Markdown) => out.revaluation_gain += figure,
-            (false, Pair::Impairment) => out.impairment_reversal += figure,
+            (true, _) => self.figures.impairment += figure,
+            (false, Pair::Markdown) => self.figures.revaluation_gain += figure,
+            (false, Pair::Impairment) => self.figures.impairment_reversal += figure,
         }
         if e.side == Side::AssumedDifference {
-            out.assumed_without_card += e.amount.abs();
-            if !out.assumed_accounts.contains(&e.account) {
-                out.assumed_accounts.push(e.account.clone());
+            self.figures.assumed_without_card += e.amount.abs();
+            if !self.figures.assumed_accounts.contains(&e.account) {
+                self.figures.assumed_accounts.push(e.account.clone());
             }
         }
     }
-    out.assumed_accounts.sort();
-    let names = ctx.names();
-    for ((object, pair), r) in period {
-        if r.excess.is_zero() && r.cross.is_zero() {
-            continue;
+
+    /// The figures with the reversals above a limit, by object.
+    fn finish(self, names: &module_sdk_ledger::Names<'_>) -> RevaluationDifferences {
+        let mut figures = self.figures;
+        figures.assumed_accounts.sort();
+        for ((object, pair), r) in self.reversals {
+            if r.excess.is_zero() && r.cross.is_zero() {
+                continue;
+            }
+            figures.excesses.push(ReversalExcess {
+                card: (object != r.account).then(|| names.get(&object)),
+                account: r.account,
+                impairment: pair == Pair::Impairment,
+                reversal: r.reversal,
+                limit: r.limit,
+                excess: r.excess,
+                cross: r.cross,
+            });
         }
-        out.excesses.push(ReversalExcess {
-            card: (object != r.account).then(|| names.get(&object)),
-            account: r.account,
-            impairment: pair == Pair::Impairment,
-            reversal: r.reversal,
-            limit: r.limit,
-            excess: r.excess,
-            cross: r.cross,
-        });
+        figures
     }
-    Ok(out)
+}
+
+/// How a reversal falls within the limits of its object.
+struct Reversed {
+    /// Within the tax limit of the pair: a difference of п. 138.2 ПКУ.
+    within: Amount,
+    /// The accounting limit before it.
+    books_limit: Amount,
+    /// Above the limit of the accounting.
+    books_excess: Amount,
+    /// Within the limit of the accounting, above the tax limit.
+    cross: Amount,
+}
+
+impl Reversed {
+    /// Applies the reversal `e`. A storno (a negative amount) has no excess of its own.
+    fn of(e: &Event, books: &mut Books, limit: &mut Limit) -> Self {
+        let books_limit = books.limit(e.pair);
+        books.reverse(e.pair, e.amount);
+        let (within, tax_excess) = limit.reverse(e.amount);
+        let (books_excess, cross) = if e.amount.is_positive() {
+            let books_excess = (e.amount - books_limit).max_of(Amount::ZERO);
+            let cross = (tax_excess - books_excess).max_of(Amount::ZERO);
+            (books_excess, cross)
+        } else {
+            (Amount::ZERO, Amount::ZERO)
+        };
+        Reversed {
+            within,
+            books_limit,
+            books_excess,
+            cross,
+        }
+    }
 }
 
 #[cfg(test)]

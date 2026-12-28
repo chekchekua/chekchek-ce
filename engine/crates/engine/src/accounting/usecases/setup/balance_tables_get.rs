@@ -96,7 +96,9 @@ pub struct NewRow {
 #[schemars(rename = "SetupEquityBalances")]
 pub struct EquityBalances {
     /// The accounts to choose, in the order of the chart: the leaf accounts of class 4 a row
-    /// without analytics may hold, and the accounts of the modules ([`OpeningAccountOption`]).
+    /// without analytics may hold, the sub-accounts of 79 (the result since 1 January of an
+    /// enterprise that starts its books within a year and has not carried it to 44), and the
+    /// accounts of the modules ([`OpeningAccountOption`]).
     pub accounts: Vec<OpeningAccountOption>,
     pub new_row: NewRow,
 }
@@ -140,7 +142,7 @@ impl Query for BalanceTablesGet {
     /// A method of the wizard, as `setup.taxOption.list`.
     const ACCESS: crate::usecase::Access =
         crate::usecase::Access::processor("main.setup", crate::platform::access::ProcAction::View);
-    const DESCRIPTION: &'static str = "Таблиці «Інших залишків» майстра: рахунки «Капітал і інше», рахунки податків, рахунок і сторона нового рядка";
+    const DESCRIPTION: &'static str = "Таблиці «Інших залишків» майстра: рахунки й сторони рядків";
     const AUDIENCE: crate::usecase::Audience = crate::usecase::Audience::Client;
     type Speed = crate::usecase::SlowOnLargeData;
     type Input = NoInput;
@@ -160,7 +162,11 @@ impl Query for BalanceTablesGet {
             .collect();
         let accounts = chart
             .all()
-            .filter(|a| a.code.starts_with(EQUITY_CLASS) && chart.is_leaf(&a.code))
+            .filter(|a| {
+                let offered = a.code.starts_with(EQUITY_CLASS)
+                    || a.code.starts_with(acc::FINANCIAL_RESULTS.code());
+                offered && chart.is_leaf(&a.code)
+            })
             .filter_map(|a| {
                 let offer = offers.iter().find(|o| o.account == a.code);
                 // A row of «Капітал і інше» has no analytics: an account that requires one is

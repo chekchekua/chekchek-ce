@@ -222,7 +222,7 @@
 
 Помилки з випадків:
 
-- `1001` «Початок періоду пізніший за кінець» — Сценарій «Контролі закриття — баланс сходиться; 2350 = Δ44 лише після закриття результату на 44», крок 10
+- `1001` «Початок періоду пізніший за кінець» — Сценарій «Контролі закриття — баланс сходиться; 2350 = Δ44 лише після закриття результату на 44», крок 11
 
 ### statements.comparatives.get
 
@@ -259,9 +259,10 @@
 |---|---|---|---|---|
 | `org` | `Id` | так | Організація | `["required","uuid"]` |
 | `base64` | string | так | Файл XML (Base64) | `["required","string"]` |
+| `replaceEntered` | boolean |  | Замінити показники, внесені вручну (без ключа — так; false — відмовити й назвати їх кількість) | `["boolean"]` |
 
 Результат: об'єкт.
- Поля: `form`, `periodYear`, `periodMonth`, `lines`, `comparatives`.
+ Поля: `form`, `periodYear`, `periodMonth`, `lines`, `comparatives`, `replaced`.
 
 | Помилка | Код | Що робити |
 |---|---:|---|
@@ -271,7 +272,7 @@
 
 ```json
 {"org":"$newbook","base64":"PD94bWwgdmVyc2lv…"}
-→ {"form":"J0900108","periodYear":2026,"periodMonth":12,"lines":19,"comparatives":[{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1010","presented":"45","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"},{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1011","presented":"60","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"},{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1012","presented":"15","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"}]}
+→ {"form":"J0900108","periodYear":2026,"periodMonth":12,"lines":19,"comparatives":[{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1010","presented":"45","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"},{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1011","presented":"60","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"},{"form":"1","edition":"2013.1","year":2027,"month":0,"column":"begin","line":"1012","presented":"15","source":"IMPORT","comment":"Імпорт J0900108 за 2026 рік"}],"replaced":[]}
 ```
 
 Помилки з випадків:
@@ -293,6 +294,7 @@
 | `lines` | [об'єкт] | так | Рядки | `["required",{"list_of_objects":{"line":["trim","required","string"],"exact":["am…` |
 | `month` | 3 \| 6 \| 9 \| 12 |  | Місяць кінця періоду | `[{"default":12},{"one_of":[3,6,9,12]}]` |
 | `edition` | string |  | Видання форми | `["string"]` |
+| `removed` | [string] |  | Прибрати рядки (з цим переліком, навіть порожнім, решта рядків графи лишається; без нього рядки замінюють усю графу) | `{"list_of":["trim","required","string"]}` |
 
 Результат: [`StatementsComparative`].
 
@@ -351,7 +353,7 @@
 | `NOT_FOUND` | 1004 | Знайдіть id через *.list; не вигадуйте id |
 | `BUSINESS` | 1006 | Правило обліку не дозволяє: прочитайте message, без змін не повторюйте |
 
-Приклад (Сценарій «Перший рік діяльності, повна звітність — порожні порівняльні графи, внески до капіталу (4240/4245, 3300), контролі X1, X2, X3, 1300 = 1900, 4300 = 1495», крок 7):
+Приклад (Сценарій «Статутний капітал 500 000,00: реєстрація Дт 46 Кт 401, внески грошима, товарами й верстатом, ф. № 1 і № 4 за рік, 4ДФ з ознакою 178», крок 13):
 
 ```json
 {"org":"$org","form":"4","to":"2026-12-31"}

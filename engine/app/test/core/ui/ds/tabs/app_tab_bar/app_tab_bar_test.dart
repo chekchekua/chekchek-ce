@@ -150,6 +150,25 @@ void main() {
       );
     });
 
+    testWidgets('a focused strip without a current tab tints the first tab and '
+        'reports it, with no line under it', (tester) async {
+      final semantics = tester.ensureSemantics();
+      await _pump(tester, AppTabBar(tabs: _three, onSelected: (_) {}));
+      final screen = ScreenHarness(tester);
+      BoxDecoration? tint() =>
+          switch (screen.firstOfType<TabBar>().widgetAs<TabBar>().indicator) {
+            final BoxDecoration d => d,
+            _ => null,
+          };
+      expect(tint(), isNull);
+      await screen.first(AppTabBarHarness.kind).focus();
+      await tester.pumpAndSettle();
+      expect(tint()?.color, isNotNull);
+      expect((tint()?.border as Border?)?.bottom.color, Colors.transparent);
+      expect(screen.focusedSemanticsId, 'tab:t0');
+      semantics.dispose();
+    });
+
     testWidgets('a controlled strip reports the choice and may show none', (
       tester,
     ) async {

@@ -6,18 +6,23 @@ pub mod model;
 
 pub use model::{ReservationHeader, ReservationStatus, ReservationTermBasis};
 
-use engine::document::Phase;
-use engine::prelude::*;
-use engine::typed::{DocDraft, DocInvariants, FieldSet, TypedRow};
+use module_sdk_ledger::document::Phase;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocDraft, DocInvariants, FieldSet, TypedRow};
 
 use crate::domain::text::fmt_date;
 use crate::hr::model::catalogs::critical_decision::CriticalDecisionData;
 use crate::hr::model::catalogs::employee::Employee;
 use crate::hr::model::catalogs::person::{MilitaryCategory, military_row_on};
+use crate::hr::model::norms::keys::RESERVATION_QUOTA_PERCENT;
 use crate::hr::queries::employment::Timeline;
-use crate::hr::queries::military::person_item;
+use crate::hr::queries::military::{
+    comma, person_item, reservation_on, reserved_share, share_text,
+};
 use crate::hr::rules::notices::HrDocNotice as N;
-use engine::notice::Notice;
+use module_sdk_ledger::notice::Notice;
 
 pub const RESERVATION: &str = "hr.reservation";
 
@@ -29,7 +34,7 @@ pub const RESERVATION_STATUSES: &[(&str, &str)] = &[
     ("CANCELLED", "Анульовано"),
 ];
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Бронювання працівника».
     pub Reservation = RESERVATION
 );
@@ -47,7 +52,7 @@ impl DocumentType for Reservation {
 
     fn check(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         doc: &Document,
         phase: Phase,
         out: &mut DocChecks,
@@ -82,6 +87,7 @@ impl DocumentType for Reservation {
         {
             out.notices(term_limit_warnings(ctx, doc.date, &item, v)?);
         }
+        out.notices(quota_warning(ctx, doc)?);
         if let (Some(d), Some(v)) = (doc.header.read(f.decision)?, doc.header.read(f.valid_to)?)
             && let Some(item) = ctx.catalog_item_opt(&d.id())?
             && let Some(to) = item.data.read(CriticalDecisionData::F.valid_to)?
@@ -98,6 +104,7 @@ impl DocumentType for Reservation {
                 ),
             ));
         }
+
         Ok(())
     }
 
@@ -120,6 +127,53 @@ impl DocumentType for Reservation {
     }
 }
 
+/// Warns that with this reservation the enterprise has more reserved employees than the quota of
+/// абз. 1 п. 8 Порядку № 76 allows (`hr.reservation_quota_percent`): the count of the report
+/// «Контроль критеріїв бронювання» on the date of the document.
+fn quota_warning(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Option<Notice>> {
+    let f = ReservationHeader::F;
+    let granted = doc.header.read(f.status)? == Some(ReservationStatus::Granted);
+    let (true, Some(employee), Some(quota)) = (
+        granted,
+        doc.header.read(f.employee)?,
+        RESERVATION_QUOTA_PERCENT.on(ctx, doc.date)?,
+    ) else {
+        return Ok(None);
+    };
+    let (mut liable, mut reserved) = (0, 0);
+    for emp in Employee::list(ctx, &doc.org)? {
+        if emp.employment.is_contractor()
+            || !Timeline::load(ctx, &doc.org, &emp)?.is_employed_on(doc.date)
+        {
+            continue;
+        }
+        if military_row_on(&person_item(ctx, &emp)?, doc.date)?
+            .and_then(|m| m.category)
+            .is_some_and(MilitaryCategory::is_liable)
+        {
+            liable += 1;
+        }
+        // The employee of the document counts whether or not it is posted yet.
+        if emp.id == employee.id()
+            || reservation_on(ctx, &doc.org, emp.reference(), doc.date)?
+                .is_some_and(|r| r.status == "GRANTED")
+        {
+            reserved += 1;
+        }
+    }
+    let Some(share) = reserved_share(reserved, liable).filter(|s| *s > quota) else {
+        return Ok(None);
+    };
+    Ok(Some(Notice::on(N::ReservationQuotaOver, f.employee.error(format!(
+        "Разом із цим працівником заброньовано {reserved} з {liable} військовозобов'язаних ({}), а межа — {} % (абз. 1 п. 8 Порядку бронювання)",
+        share_text(share),
+        comma(quota.value())
+    )))))
+}
+
 /// Warns about a deferment longer than the limit, which depends on the kind of the decision on the
 /// date of the reservation (п. 3 Порядку бронювання № 76; до 01.12.2024 — п. 2). For an institution
 /// critical for the economy it is `hr.reservation_max_months` counted from that date (6; 12 from
@@ -128,7 +182,7 @@ impl DocumentType for Reservation {
 /// term ends on the same day of the month (ст. 241-1 КЗпП). It is only a warning, because the term
 /// is taken from the extract of Дія.
 fn term_limit_warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     date: chrono::NaiveDate,
     decision: &CatalogItem,
     valid_to: chrono::NaiveDate,
@@ -174,11 +228,12 @@ fn term_limit_warnings(
             f.valid_to.name(),
             format!(
                 "Строк відстрочки працівника критично важливої установи — не більше {}: до {} ({article})",
-                kernel::words::counted(u64::from(months), ["місяця", "місяців", "місяців"]),
+                words::counted(u64::from(months), ["місяця", "місяців", "місяців"]),
                 fmt_date(limit)
             ),
         )));
     }
+
     Ok(out)
 }
 
@@ -190,7 +245,10 @@ fn term_limit_warnings(
 /// ground is given «не більше одного разу на один календарний рік», so another posted reservation
 /// of the employee on this ground in the year of the document is warned about. These are only
 /// warnings, because the term is taken from the extract of Дія.
-fn new_hire_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+fn new_hire_warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     use crate::hr::model::norms::keys;
     let f = ReservationHeader::F;
     let mut out = Vec::new();
@@ -207,6 +265,7 @@ fn new_hire_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<V
     let Some(e) = doc.header.read(f.employee)? else {
         return Ok(out);
     };
+
     // The day of the labour contract is the start of the employment in force on the date of the
     // document, by the timeline (the card's «Дата прийняття» is its first version).
     let hire = match ctx.catalog_item_opt(&e.id())? {
@@ -217,13 +276,13 @@ fn new_hire_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<V
         None => None,
     };
     if let (Some(hire), Some(v)) = (hire, doc.header.read(f.valid_to)?) {
-        let limit = kernel::dates::add_days(hire, days.get());
+        let limit = dates::add_days(hire, days.get());
         if v > limit {
             out.push(Notice::on(N::ReservationNewHireTermOver, FieldError::new(
                 f.valid_to.name(),
                 format!(
                     "Строк відстрочки — не більше {} з дня укладення трудового договору ({}): до {} (абз. 10 п. 3 Порядку бронювання, абз. 2 п. 4 ч. 1 ст. 25 Закону про мобілізацію)",
-                    kernel::words::counted(
+                    words::counted(
                         days.get().unsigned_abs(),
                         ["календарного дня", "календарних днів", "календарних днів"]
                     ),
@@ -233,6 +292,7 @@ fn new_hire_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<V
             )));
         }
     }
+
     // «бронювання надається такому військовозобов'язаному працівнику не більше одного разу на один
     // календарний рік» (абз. 2 п. 4 ч. 1 ст. 25 Закону)
     let year = chrono::Datelike::year(&doc.date);
@@ -262,17 +322,18 @@ fn new_hire_warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<V
             break;
         }
     }
+
     Ok(out)
 }
 
-/// The invariants of the reservation (`engine::typed::DocInvariants`): the employee
+/// The invariants of the reservation (`module_sdk_ledger::typed::DocInvariants`): the employee
 /// works on the date, a granted deferment has its term, a cancellation its reason.
 impl DocInvariants for Reservation {
     type Reading = DocDraft<Reservation>;
 
     fn check_reads(
         doc: &Self::Reading,
-        ctx: &dyn engine::PostingReads,
+        ctx: &dyn module_sdk_ledger::PostingReads,
         errors: &mut Vec<FieldError>,
     ) -> Result<()> {
         let (f, h, date) = (ReservationHeader::F, &doc.header, doc.doc.date);

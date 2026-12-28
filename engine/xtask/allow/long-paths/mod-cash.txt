@@ -1,0 +1,40 @@
+# The zone `mod-cash` of the check `long-paths` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places long-paths <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists long-paths
+modules/cash/backend/src/closing/cash_control/mod.rs 1
+modules/cash/backend/src/documents/advance_report/mod.rs 3
+modules/cash/backend/src/documents/advance_report/posting.rs 4
+modules/cash/backend/src/documents/advance_report/print/advance_report.rs 1
+modules/cash/backend/src/documents/bank_payment/mod.rs 2
+modules/cash/backend/src/documents/bank_payment/print/payment_instruction.rs 6
+modules/cash/backend/src/documents/bank_payment/purpose.rs 3
+modules/cash/backend/src/documents/bank_payment/tax_payee.rs 3
+modules/cash/backend/src/documents/cash_expense/print/cash_payment_order.rs 1
+modules/cash/backend/src/documents/cash_receipt/print/cash_receipt_order.rs 1
+modules/cash/backend/src/documents/currency_exchange.rs 1
+modules/cash/backend/src/documents/currency_purchase/mod.rs 1
+modules/cash/backend/src/documents/currency_purchase/print/currency_application.rs 3
+modules/cash/backend/src/documents/mod.rs 3
+modules/cash/backend/src/documents/money_common/controls.rs 4
+modules/cash/backend/src/documents/money_common/dividends.rs 1
+modules/cash/backend/src/documents/money_common/draft.rs 1
+modules/cash/backend/src/documents/money_common/meta.rs 1
+modules/cash/backend/src/documents/money_common/mod.rs 4
+modules/cash/backend/src/documents/money_common/paid_vat.rs 1
+modules/cash/backend/src/documents/money_common/posting/settlement.rs 1
+modules/cash/backend/src/documents/money_common/recalc.rs 2
+modules/cash/backend/src/documents/money_common/validate.rs 2
+modules/cash/backend/src/domain/limits.rs 1
+modules/cash/backend/src/lib.rs 3
+modules/cash/backend/src/ports/accountable_deadlines.rs 1
+modules/cash/backend/src/ports/mod.rs 1
+modules/cash/backend/src/print/cash_order.rs 1
+modules/cash/backend/src/queries/client_bank.rs 1
+modules/cash/backend/src/reports/cash_book/print/cash_book_sheet.rs 2
+modules/cash/backend/src/reports/cash_settlements_limit.rs 4
+modules/cash/backend/src/rules/desk_limit.rs 2
+modules/cash/backend/src/rules/settlement_limit.rs 1
+modules/cash/backend/src/setup/demo/statement.rs 1
+modules/cash/backend/src/setup/demo/volume/suppliers.rs 1
+modules/cash/backend/src/statement/queries/analysis.rs 1
+modules/cash/backend/src/statement/queries/entered.rs 3

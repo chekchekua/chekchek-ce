@@ -17,9 +17,9 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
-use engine::stock::{RETURN_OF, REVALUE};
-use engine::{
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{RETURN_OF, REVALUE};
+use module_sdk_ledger::{
     Basis, CheckCtx, Cost, Finding, Gate, Invariant, InvariantKind, Level, Outcome, RecorderData,
     RuleMeta,
 };
@@ -99,7 +99,7 @@ impl Invariant for ReturnWithinSale {
             .cost(Cost::PerRecorder)
         // The legal operation is a customer return at the cost of its sale together with the sale
         // itself. Both are documents of another module, named by their capabilities
-        // (`Cap::SupplyReturn(Customer)`, `Cap::Supply(Customer)`, `super::register`), because this
+        // (`Cap::SupplyReturn(Customer)`, `Cap::GoodsSale`, `super::register`), because this
         // module names no document of another module.
     }
 
@@ -141,9 +141,10 @@ impl Invariant for ReturnWithinSale {
                 }
             }
             let mut sold: BTreeMap<Id, Qty> = BTreeMap::new();
-            if let Some(sale_id) =
-                engine::stored_id(Some(&sale), "документ продажу, товар якого повернено")?
-            {
+            if let Some(sale_id) = module_sdk_ledger::stored_id(
+                Some(&sale),
+                "документ продажу, товар якого повернено",
+            )? {
                 for r in ctx.recorder_costing_requests(&sale_id)?.iter() {
                     let attr = |k: &str| r.request.attrs.as_ref().and_then(|a| a.get(k)).is_some();
                     if attr(REVALUE) || attr(RETURN_OF) {
@@ -162,9 +163,9 @@ impl Invariant for ReturnWithinSale {
                     Finding::new(format!(
                         "«{}»: повернено {} — більше, ніж продано документом «{}» ({})",
                         ctx.name(&item.to_string()),
-                        kernel::format_qty_ua(qty),
+                        module_sdk_ledger::kernel::format_qty_ua(qty),
                         ctx.name(&sale),
-                        kernel::format_qty_ua(issued),
+                        module_sdk_ledger::kernel::format_qty_ua(issued),
                     ))
                     .field("goods")
                     .key(serde_json::to_value(ReturnKey { sale: &sale, item })?)

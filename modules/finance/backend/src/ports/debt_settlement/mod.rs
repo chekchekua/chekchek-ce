@@ -1,6 +1,6 @@
-//! The provider of the port `engine::ports::DebtSettlement`: the payments under financial contracts
-//! that the cash module's money documents post through it, and the current part of long-term
-//! liabilities for closing step 92 ([`current_portions`]).
+//! The provider of the port `module_sdk_ledger::ports::DebtSettlement`: the payments under
+//! financial contracts that the cash module's money documents post through it, and the current part
+//! of long-term liabilities for closing step 92 ([`current_portions`]).
 //!
 //! A repayment first accrues interest up to the payment date, then covers the interest, and only
 //! the remainder covers the principal (ЦКУ ст. 534: витрати → проценти → основна сума). The
@@ -16,25 +16,31 @@ mod natures;
 mod settler;
 
 use chrono::NaiveDate;
-use engine::core_catalogs::CashFlowActivity;
-use engine::ports::{CurrentPortion, DebtSettlement, Settlement, SettlementRequest};
-use engine::prelude::*;
-use engine::typed::TypedRow;
+use module_sdk_ledger::core_catalogs::CashFlowActivity;
+use module_sdk_ledger::ports::{
+    ContractMoney, CurrentPortion, DebtSettlement, Settlement, SettlementRequest,
+};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::rule_start::acts_on;
+use module_sdk_ledger::typed::TypedRow;
 
 use crate::extensions::contract::ContractTerms;
 use crate::model::at::At;
-use crate::model::contract;
+use crate::model::changed_rules::LEASE_INCOME_ONCE;
+use crate::model::contract::{self, FinContract};
 use crate::model::fin_kind::FinKind;
+use crate::queries::lessor_books::LessorBooks;
+use crate::queries::lessor_month;
 
 /// The contract field of a money document; the port's errors are bound to it.
-const CONTRACT: &str = <engine::kinds::Contract as engine::typed::Kind>::CODE;
+const CONTRACT: &str = <module_sdk_ledger::kinds::Contract as module_sdk_ledger::typed::Kind>::CODE;
 
 /// The finance module's implementation of the engine service.
 pub struct FinanceService;
 
 /// An operation of a money document the module settles: the closed list of the port
-/// ([`engine::ports::FinanceOperation`]), the direction included.
-pub(crate) use engine::ports::FinanceOperation as FinanceOp;
+/// ([`module_sdk_ledger::ports::FinanceOperation`]), the direction included.
+pub(crate) use module_sdk_ledger::ports::FinanceOperation as FinanceOp;
 
 /// Loan operations also work with an ordinary contract (without financial terms), as ordinary
 /// operations; the other operations need a financial contract.
@@ -85,9 +91,38 @@ fn wanted(op: FinanceOp) -> &'static str {
     }
 }
 
+/// The operating lease of a lessor whose acts are the income of the rent on `date`.
+fn lease_with_acts(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    contract: &Id,
+    date: NaiveDate,
+) -> Result<Option<FinContract>> {
+    let Some(c) = contract::load(ctx, contract)?.filter(|c| c.kind == FinKind::LeaseOutOperating)
+    else {
+        return Ok(None);
+    };
+    Ok(acts_on(ctx, &c.org, &LEASE_INCOME_ONCE, date)?.then_some(c))
+}
+
 impl DebtSettlement for FinanceService {
-    fn is_financial(&self, ctx: &dyn engine::BoundedReads, contract: &Id) -> Result<bool> {
+    fn is_financial(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        contract: &Id,
+    ) -> Result<bool> {
         Ok(contract::load(ctx, contract)?.is_some())
+    }
+
+    fn is_loan(&self, ctx: &dyn module_sdk_ledger::BoundedReads, contract: &Id) -> Result<bool> {
+        Ok(contract::load(ctx, contract)?.is_some_and(|c| {
+            matches!(
+                c.kind,
+                FinKind::LoanReceived
+                    | FinKind::AidReceived
+                    | FinKind::LoanIssued
+                    | FinKind::AidIssued
+            )
+        }))
     }
 
     fn kind_activity(&self, contract: &CatalogItem) -> Result<Option<CashFlowActivity>> {
@@ -97,9 +132,34 @@ impl DebtSettlement for FinanceService {
         Ok(TypedRow::read(&contract.data, ContractTerms::F.fin_kind)?.map(FinKind::activity))
     }
 
+    fn contract_money(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        contract: &Id,
+        incoming: bool,
+        date: NaiveDate,
+    ) -> Result<ContractMoney> {
+        let Some(c) = contract::load(ctx, contract)? else {
+            return Ok(ContractMoney::Ordinary);
+        };
+        if incoming
+            && lease_with_acts(ctx, contract, date)?.is_some()
+            && LessorBooks::of(ctx, &c)?.first_act()?.is_some()
+        {
+            return Ok(ContractMoney::ByActs);
+        }
+
+        Ok(ContractMoney::Settled(
+            FinanceOp::ALL
+                .into_iter()
+                .filter(|op| op.incoming() == incoming && accepts(*op).contains(&c.kind))
+                .collect(),
+        ))
+    }
+
     fn settle(
         &self,
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         req: &SettlementRequest<'_>,
     ) -> Result<Option<Settlement>> {
         let c = contract::load(ctx, &req.contract)?;
@@ -154,6 +214,28 @@ impl DebtSettlement for FinanceService {
             chart: ctx.chart()?,
         };
         s.run().map(Some)
+    }
+
+    fn lease_income_account(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        contract: &Id,
+        date: NaiveDate,
+    ) -> Result<Option<String>> {
+        Ok(lease_with_acts(ctx, contract, date)?
+            .map(|c| LessorBooks::income_account(&c).to_string()))
+    }
+
+    fn lease_act_refusal(
+        &self,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        contract: &Id,
+        date: NaiveDate,
+    ) -> Result<Option<String>> {
+        match lease_with_acts(ctx, contract, date)? {
+            Some(c) => lessor_month::act_refusal(ctx, &c, date),
+            None => Ok(None),
+        }
     }
 
     fn current_portions(

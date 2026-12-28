@@ -1,6 +1,6 @@
 //! `consignment.checks`: month-end diagnostics of our inventories at commission agents and
 //! processors; the step makes no entries. It runs after the month's costing (the milestone
-//! `engine::stock::COSTING_CLOSED`) and before the closing of the income and expenses
+//! `module_sdk_ledger::stock::COSTING_CLOSED`) and before the closing of the income and expenses
 //! (`close_income_expense`), when the month's cost is final. It names these steps (`after`,
 //! `before`), and the core gives it its number.
 //!
@@ -9,18 +9,19 @@
 //!   count of the inventories: Закон № 996-XIV ст. 10, the number of the part (unverified));
 //! * `agent_report_overdue` (warning): goods handed over more than `reportTermDays` days before the
 //!   end of the month are still at the agent (ЦКУ ст. 1022 ч. 1, 840 ч. 1–2; the term of the
-//!   contract).
+//!   contract);
+//! * the goods of committents that we sell as a commission agent: [`super::committent_checks`].
 
 use std::collections::{BTreeMap, VecDeque};
 
 use chrono::NaiveDate;
-use engine::accounting::reports::PeriodParams;
-use engine::closing::StepKind;
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{DimValue, FieldSet, Ref};
-use kernel::Days;
+use module_sdk_ledger::closing::StepKind;
+use module_sdk_ledger::kernel::Days;
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::typed::{DimValue, FieldSet, Ref};
 
 use crate::documents::common::Agent;
 use crate::model::AgentKind;
@@ -33,11 +34,11 @@ use crate::rules::notices::ConsignmentNotice;
 /// The step runs after the month's costing (the costing protocol milestone that the provider's step
 /// completes, so the balances at the agents are at cost) and before the income and expense accounts
 /// are closed. It has no number of its own; the core places it.
-pub const AFTER: &[&str] = &[engine::stock::COSTING_CLOSED];
+pub const AFTER: &[&str] = &[module_sdk_ledger::stock::COSTING_CLOSED];
 /// See [`AFTER`].
-pub const BEFORE: &[&str] = &[engine::closing::steps::code::CLOSE_INCOME_EXPENSE];
+pub const BEFORE: &[&str] = &[module_sdk_ledger::closing::steps::code::CLOSE_INCOME_EXPENSE];
 
-engine::closing_step_kind!(
+module_sdk_ledger::closing_step_kind!(
     /// `consignment.checks`.
     pub ConsignmentChecksStep = "consignment.checks"
 );
@@ -115,8 +116,9 @@ impl ClosingStep for ConsignmentChecks {
                 .push((item, qty, amount));
         }
         let mut out = StepOutcome::default();
+        let committents = super::committent_checks::run(&ctx, org, period, &mut out)?;
         if places.is_empty() {
-            out.skipped = true;
+            out.skipped = !committents;
             return Ok(out);
         }
         let names = ctx.names();
@@ -152,8 +154,8 @@ impl ClosingStep for ConsignmentChecks {
                         cp_name,
                         contract_name,
                         kind_label.to_lowercase(),
-                        engine::format::qty(qty),
-                        engine::format::money(amount)
+                        module_sdk_ledger::format::qty(qty),
+                        module_sdk_ledger::format::money(amount)
                     ),
                 )
                 .link(link.clone())
@@ -185,11 +187,11 @@ impl ClosingStep for ConsignmentChecks {
                             cp_name,
                             contract_name,
                             names.get(&item.id().to_string()),
-                            engine::format::qty(qty),
-                            engine::format::money(amount),
-                            engine::format::date(since),
+                            module_sdk_ledger::format::qty(qty),
+                            module_sdk_ledger::format::money(amount),
+                            module_sdk_ledger::format::date(since),
                             agent.report_term,
-                            engine::format::date(due)
+                            module_sdk_ledger::format::date(due)
                         ),
                     )
                     .cause("Контрагент не прозвітував про продаж чи використання переданих запасів у строк договору (ЦКУ ст. 1022 ч. 1, 840 ч. 1)")

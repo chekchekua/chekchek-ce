@@ -4,16 +4,17 @@
 //!
 //! * Shortage: Дт 91 [«Нестачі…», division] (НП(С)БО 16 п. 15.9) or Дт 947 [«Нестачі…»] Кт 23
 //!   [article, division, product] by articles; Дт 072 for its cost while the culprits are unknown
-//!   (Положення № 879 розд. IV п. 4; НП(С)БО 9 п. 27); with the mark, Дт 949 Кт 641 on the material
+//!   (Положення № 879 розд. IV п. 4; НП(С)БО 9 п. 27); with the mark, Дт 947 Кт 641 on the material
 //!   articles (пп. «г» п. 198.5, п. 189.1 ПКУ).
 //! * Surplus: Дт 23 [article, division, product] Кт 719 [«Оприбуткування лишків»] (Положення № 879
 //!   розд. IV п. 4: «лишки … підлягають оприбуткуванню … із зарахуванням на … доходи»).
 
-use engine::core_catalogs::IncomeItem;
-use engine::kinds::{Division, ExpenseItem, Item};
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldSet, Kind, Ref, TypedRow};
-use kernel::Share;
+use module_sdk_ledger::core_catalogs::IncomeItem;
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::kinds::{Division, ExpenseItem, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, TypedRow};
+use module_sdk_ledger::vat::compensated::{LossNature, LossRow};
 
 use super::{
     Completion, ITEMS, ShortageAccount, WipCountHeader, WipLine, WipLineDraft, planned_part,
@@ -22,9 +23,10 @@ use crate::documents::conditional::{self, Supply};
 use crate::model::articles::Attrs;
 use crate::model::divisions::{self, WipMethod};
 use crate::model::plan::planned;
+use crate::queries::loss_base::{Loss, LossBase, loss_base};
 use crate::rules::notices::ProductionNotice;
-use engine::acc;
-use engine::notice::Notice;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::notice::Notice;
 
 /// The method that values a difference: the WIP method of the division. A division that values no
 /// WIP (or values it by hand) values a difference at the planned cost: materials in full, the other
@@ -43,7 +45,7 @@ pub(crate) type ArticleAmounts = Vec<(Ref<ExpenseItem>, Amount)>;
 /// The planned cost of `qty` units of `product` at the degree of completion by articles (the
 /// articles with a zero amount left out); `None` without a planned cost on the date.
 pub(crate) fn difference_amounts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     date: Date,
     method: WipMethod,
@@ -86,7 +88,7 @@ pub(crate) fn has_shortage(doc: &Document) -> Result<bool> {
 /// shortage (91 by default) and the mark of the conditional supply are derived fields (see below):
 /// the mark is set for a VAT payer with a shortage, and what the accountant sets afterwards stays.
 pub(super) fn fill(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &mut Document,
     method: WipMethod,
 ) -> Result<()> {
@@ -127,7 +129,10 @@ pub(super) fn fill(
 }
 
 /// Warns about a shortage without the conditional supply mark.
-pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result<Vec<Notice>> {
+pub(super) fn warnings(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    doc: &Document,
+) -> Result<Vec<Notice>> {
     let mark = WipCountHeader::F.conditional_supply;
     if doc.header.read_or_default(mark)?
         || !has_shortage(doc)?
@@ -142,6 +147,81 @@ pub(super) fn warnings(ctx: &dyn engine::BoundedReads, doc: &Document) -> Result
             "Позначку «Нараховувати ПЗ з ПДВ на нестачу» знято. Нестача НЗВ без документів про знищення, крадіжку чи форс-мажор — використання не в господарській діяльності (пп. «г» п. 198.5 ПКУ): ПЗ з ПДВ від вартості матеріалів у нестачі і зведена ПН типу 13. Без позначки — лише якщо причину нестачі підтверджено документами",
         ),
     )])
+}
+
+/// The base of the liabilities on the shortage of a product: the stated one, or the calculated one.
+fn shortage_base(
+    ctx: &dyn PostingReads,
+    doc: &Document,
+    (product, stated): (Ref<Item>, Option<Amount>),
+    amounts: &[(Ref<ExpenseItem>, Amount)],
+) -> Result<LossBase> {
+    loss_base(
+        ctx,
+        &Loss {
+            org: &doc.org,
+            date: doc.date,
+            product,
+            amounts,
+            stated,
+        },
+    )
+}
+
+/// A shortage of a count with the base of its liabilities.
+struct Shortage {
+    /// The position of the row in the table.
+    row: usize,
+    product: Ref<Item>,
+    qty: Qty,
+    base: LossBase,
+}
+
+/// The shortages of a count that bears the liabilities; one that cannot be valued is not there.
+fn shortages(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Shortage>> {
+    let h = WipCountHeader::read_draft(&doc.header).strict()?;
+    if h.conditional_supply != Some(true) || !ctx.is_vat_payer(&doc.org, doc.date)? {
+        return Ok(Vec::new());
+    }
+    let method = divisions::settings(ctx, &doc.org, h.division, doc.date)?.wip_method;
+    let mut out = Vec::new();
+    for (row, line) in doc.table_draft(ITEMS).strict()?.into_iter().enumerate() {
+        let (Some(product), Some(diff)) = (line.product, difference_of(&line)) else {
+            continue;
+        };
+        if !diff.is_negative() {
+            continue;
+        }
+
+        let qty = diff.abs();
+        let lost = (product, qty, Completion::of_row(line.completion).share());
+        if let Some(amounts) = difference_amounts(ctx, &doc.org, doc.date, method, lost)? {
+            let base = shortage_base(ctx, doc, (product, line.conditional_base), &amounts)?;
+            out.push(Shortage {
+                row,
+                product,
+                qty,
+                base,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What the calculated bases of the shortages did not know, row by row.
+pub(super) fn base_notices(ctx: &dyn PostingReads, doc: &Document) -> Result<Vec<Notice>> {
+    let mut out = Vec::new();
+    for shortage in shortages(ctx, doc)? {
+        let at = format!(
+            "{}[{}].{}",
+            ITEMS.name(),
+            shortage.row,
+            WipLine::F.conditional_base.name()
+        );
+        let (product, base) = (shortage.product, &shortage.base);
+        out.extend(conditional::base_notices(ctx, product, base, &at)?);
+    }
+    Ok(out)
 }
 
 /// The entries for the differences of a posted count.
@@ -180,7 +260,7 @@ pub(super) fn post(
                 ),
             ));
         };
-        let line_no = kernel::count::line_no(i);
+        let line_no = module_sdk_ledger::kernel::count::line_no(i);
         let subs23 = |article: &Ref<ExpenseItem>| {
             [
                 (ExpenseItem::CODE, article.to_string()),
@@ -220,10 +300,8 @@ pub(super) fn post(
                 );
             }
             if charge_vat {
-                let base = conditional::materials_base(ctx, &amounts)?;
-                if let Some(s) = conditional::of_materials(ctx, doc.date, product, base)? {
-                    supplies.push(s);
-                }
+                let base = shortage_base(ctx, doc, (product, row.conditional_base), &amounts)?;
+                supplies.extend(conditional::of_loss(ctx, doc.date, &base)?);
             }
         } else {
             for (article, amount) in &amounts {
@@ -242,37 +320,20 @@ pub(super) fn post(
             }
         }
     }
-    conditional::book(ctx, set, &supplies, shortage_item, doc)
-}
-
-/// A goods row of a count's conditional supply (`engine::vat::conditional::SupplyRows`: `item` and
-/// `qty`).
-#[derive(DocFields, Debug, Clone, PartialEq)]
-struct SupplyRow {
-    #[field(no_meta)]
-    item: Option<Ref<Item>>,
-    #[field(no_meta, default)]
-    qty: Qty,
+    let expense = (LossNature::Shortage, shortage_item);
+    conditional::book(ctx, set, &supplies, expense, doc)
 }
 
 /// The goods of the consolidated tax invoice of type 13 of a count: the products of its
-/// shortages in the quantity of the shortage.
-pub(super) fn supply_rows(doc: &Document) -> Result<Vec<Row>> {
+/// shortages in the quantity of the shortage, by the rates of the purchases in them.
+pub(super) fn supply_rows(
+    ctx: &dyn module_sdk_ledger::PostingReads,
+    doc: &Document,
+) -> Result<Vec<Row>> {
     let mut out = Vec::new();
-    for r in doc.table_draft(ITEMS).strict()? {
-        let Some(diff) = difference_of(&r) else {
-            continue;
-        };
-        if !diff.is_negative() {
-            continue;
-        }
-        let mut row = Row::new();
-        SupplyRow {
-            item: r.product,
-            qty: diff.abs(),
-        }
-        .write(&mut row);
-        out.push(row);
+    for shortage in shortages(ctx, doc)? {
+        let lost = LossRow::of_product(shortage.product, shortage.qty, &shortage.base.by_rate)?;
+        out.extend(lost.supply_rows());
     }
     Ok(out)
 }

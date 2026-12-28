@@ -1,6 +1,6 @@
 //! The tax invoices a decrease of line 15 corrects: the rows of table 2.2 of Д1 (графи 3.1, 3.2).
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
 use super::{ReturnCredit, shares};
 
@@ -93,7 +93,7 @@ pub fn corrected_invoices(
 fn adjusted_key(ctx: &dyn PostingReads, id: &Id) -> Result<Option<(Option<Period>, bool)>> {
     use crate::invoices::documents::incoming_tax_adjustment::IncomingTaxAdjustmentHeader;
     use crate::invoices::documents::incoming_tax_invoice::{acquires_assets, drawn_on};
-    use engine::typed::TypedRow;
+    use module_sdk_ledger::typed::TypedRow;
     let Some(doc) = ctx.document_opt(id)? else {
         return Ok(None);
     };

@@ -4,12 +4,15 @@
 //! legal norms `assets.tax_min_term_<group>`, [`min_term_shortfall`]), a change of the estimates
 //! after depreciation (П(С)БО 7 п. 24) and the account that is fixed once the asset is in use.
 
-use engine::assets::FixedAssetData;
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldSet, Ref, TypedRow};
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::tax_profile::AccountingFloors;
+use module_sdk_ledger::typed::{DocFields, FieldSet, Ref, TypedRow};
 
+use super::accelerated;
 use super::estimate_history;
+use super::non_production;
 use super::{AssetCard, DepreciationAccountField, DepreciationFields};
 use crate::domain::method::Method;
 use crate::domain::term::Months;
@@ -21,7 +24,10 @@ use crate::queries::state;
 const MAX_LIFE_MONTHS: i64 = 1200;
 
 /// The rules of the depreciation (after the unique inventory number of the core card).
-pub(crate) fn validate(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<()> {
+pub(crate) fn validate(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    item: &CatalogItem,
+) -> Result<()> {
     let mut errors = check_data(&item.data);
     // The minimum in force on the date of commissioning of an asset put into use; a card not in use
     // yet is checked on today and again by the commissioning.
@@ -31,6 +37,7 @@ pub(crate) fn validate(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Re
         }
         None => None,
     };
+    // now: a card not in use yet has no date of commissioning; the commissioning checks it again.
     let on = commissioned_on.unwrap_or_else(|| ctx.app().today());
     errors.extend(free_term_errors(&item.data, || FreeTerm::on(ctx, on))?);
     let (core, dep) = (FixedAssetData::F, DepreciationFields::F);
@@ -69,11 +76,20 @@ pub(crate) fn validate(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Re
     if errors.is_empty() {
         errors.extend(estimate_history::check_change(ctx, item)?);
         let card = AssetCard::parse(item)?;
+        errors.extend(non_production::check_change(ctx, item, &card)?);
+        errors.extend(accelerated::check_change(ctx, item, &card)?);
+        if let Some(problem) = accelerated::commissioning_problem(ctx, &card, on)? {
+            errors.push(FieldError::new(
+                data_path(dep.accelerated.name()),
+                upper_first(&problem),
+            ));
+        }
         // ПКУ пп. 138.3.1 абз. 1: the production method in tax accounting is allowed for a
         // depreciation that starts after the switch `assets.tax_production_method`. The
         // depreciation starts on the day after the commissioning (НП(С)БО 7 п. 29 абз. 3); a card
         // not in use yet is checked against today, and again by the commissioning.
         if card.tax_method == Method::Production && !card.tax_one_off() {
+            // now: the commissioning checks the card again on its own date.
             let start = commissioned_on.map_or_else(|| ctx.app().today(), norms::production_start);
             if let Some(problem) = norms::tax_production_problem(ctx, start)? {
                 errors.push(FieldError::new(
@@ -95,14 +111,11 @@ pub(crate) fn validate(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Re
             ));
         }
         if let Some(problem) = tax_term_problem(ctx, &card, on)? {
+            // now: the note explains the regime of the organization at the time of the save.
+            let note = special_conditions_note(ctx, item.org.as_ref(), ctx.app().today())?;
             errors.push(FieldError::new(
                 data_path(dep.tax_useful_life.name()),
-                format!(
-                    "{}{}{}",
-                    problem.text(&card),
-                    special_conditions_note(ctx, item.org.as_ref(), ctx.app().today())?,
-                    problem.card_tail()
-                ),
+                format!("{}{}{}", problem.text(&card), note, problem.card_tail()),
             ));
         }
     }
@@ -135,7 +148,7 @@ pub(crate) fn validate(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Re
 /// bound itself (the table of п. 145.1 of 01.01.2011, with the same terms as пп. 138.3.3 from
 /// 2015), so a date without a version is a hole in the data, the error «Норму … не задано».
 pub fn min_term_years(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     group: &TaxGroup,
     on: Date,
 ) -> Result<Option<u32>> {
@@ -165,9 +178,9 @@ pub fn min_term_version(ctx: &dyn PostingReads, group: &TaxGroup, on: Date) -> R
 /// The date on which the minimum term of an asset put into use on `on` is read: that date, or the
 /// lower bound of the accounting for an earlier one (п. 6 підрозд. 4 розд. XX ПКУ, see
 /// [`min_term_years`]).
-pub fn min_term_on(ctx: &dyn engine::BoundedReads, on: Date) -> Result<Date> {
+pub fn min_term_on(ctx: &dyn module_sdk_ledger::BoundedReads, on: Date) -> Result<Date> {
     // The bound is a norm of the core with its date (`accounting_floor`).
-    Ok(on.max(engine::accounting::tax_profile::AccountingFloors::load(ctx)?.general))
+    Ok(on.max(AccountingFloors::load(ctx)?.general))
 }
 
 /// The minimum useful life (years) of the tax group of a card in force on `on` — the date the asset
@@ -186,7 +199,7 @@ pub fn min_term_on(ctx: &dyn engine::BoundedReads, on: Date) -> Result<Date> {
 /// special conditions would let it fall below the minimum by an edit after the commissioning and
 /// understate the profit tax after the return.
 pub fn min_term_shortfall(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &AssetCard,
     on: Date,
 ) -> Result<Option<u32>> {
@@ -205,7 +218,11 @@ pub fn min_term_shortfall(
 /// пп. 138.3.3 абз. 1 (Закон № 466-IX) applies: «(крім випадку застосування виробничого методу
 /// нарахування амортизації)». That exception uses the same switch as the method itself, read on the
 /// same day: the day the depreciation starts, after the commissioning.
-pub fn min_term_exempt(ctx: &dyn engine::BoundedReads, card: &AssetCard, on: Date) -> Result<bool> {
+pub fn min_term_exempt(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    card: &AssetCard,
+    on: Date,
+) -> Result<bool> {
     if let Some(org) = card.org
         && !by_article_138(ctx, &org, on)?
     {
@@ -223,7 +240,11 @@ pub fn min_term_exempt(ctx: &dyn engine::BoundedReads, card: &AssetCard, on: Dat
 /// furniture 5, not 2 and 4 of пп. 138.3.3), and only on the general system. The program keeps no
 /// such depreciation, so the minimum of ст. 138 binds no card of a ФОП (the tax fields of a ФОП are
 /// optional; the depreciation of a ФОП on the general system is not kept).
-pub fn by_article_138(ctx: &dyn engine::BoundedReads, org: &Id, on: Date) -> Result<bool> {
+pub fn by_article_138(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    on: Date,
+) -> Result<bool> {
     Ok(!ctx.tax_profile(org, on)?.is_fop())
 }
 
@@ -231,7 +252,7 @@ pub fn by_article_138(ctx: &dyn engine::BoundedReads, org: &Id, on: Date) -> Res
 /// on the financial result (on the special conditions of Дія Сіті or on the single tax, п. 297.1
 /// ПКУ): why a term that does not change the tax now still has to be lawful.
 pub fn special_conditions_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: Option<&Id>,
     on: Date,
 ) -> Result<&'static str> {
@@ -252,7 +273,7 @@ const SINGLE_TAX_NOTE: &str = ". Платник єдиного податку н
 /// Whether the organization is a legal entity on the simplified system (a group of the single tax)
 /// on `on`: it pays no profit tax (пп. 1 п. 297.1 ПКУ), and its tax depreciation is that of ст. 138
 /// from the return to the general system. A ФОП on the single tax is not one ([`by_article_138`]).
-fn single_tax(ctx: &dyn engine::BoundedReads, org: &Id, on: Date) -> Result<bool> {
+fn single_tax(ctx: &dyn module_sdk_ledger::BoundedReads, org: &Id, on: Date) -> Result<bool> {
     let p = ctx.tax_profile(org, on)?;
     Ok(!p.is_fop() && !p.tax_system.is_general())
 }
@@ -277,13 +298,14 @@ fn item_org(item: &CatalogItem) -> Result<Option<Id>> {
 
 /// The date on which the minimum term of a card is read: the date of commissioning of an asset put
 /// into use, or today for a card not in use yet (the same as the rule of the card).
-fn min_term_date(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<Date> {
+fn min_term_date(ctx: &dyn module_sdk_ledger::BoundedReads, item: &CatalogItem) -> Result<Date> {
     let commissioned_on = match item_org(item)? {
         Some(org) => {
             state::usage(ctx, &org, Ref::new(item.id), state::far_future())?.commissioned_on
         }
         None => None,
     };
+    // now: a card not in use yet has no date of commissioning; the commissioning checks it again.
     Ok(commissioned_on.unwrap_or_else(|| ctx.app().today()))
 }
 
@@ -291,7 +313,7 @@ fn min_term_date(ctx: &dyn engine::BoundedReads, item: &CatalogItem) -> Result<D
 /// commissioning of an asset put into use, or today for one not in use yet. `None` for a card that
 /// does not parse yet (it has its own errors) or one whose term the Code leaves to the card.
 pub fn lawful_term_of(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<LawfulTerm>> {
     let Ok(mut card) = AssetCard::parse(item) else {
@@ -312,7 +334,7 @@ pub fn lawful_term_of(
 /// accounting useful life, but not less than the minimum of the group in force on the date of
 /// commissioning ([`min_term_years`]). There is exactly one lawful term; a shorter one is lawful
 /// only under п. 43-1 підрозд. 4 розд. XX, which the program does not implement (it is stricter
-/// than the law, `engine/docs/help/09-assets.md`, «Обмеження»).
+/// than the law, `modules/assets/docs/help/09-assets.md`, «Обмеження»).
 ///
 /// `None` if the subparagraph does not fix it: an intangible asset (п. 138.3.4 has its own rule:
 /// the minimum and the title document, [`min_term_shortfall`], [`free_term_errors`]), a group
@@ -320,7 +342,7 @@ pub fn lawful_term_of(
 /// minimum ([`min_term_exempt`]), or an asset written off at once in accounting (111, 112: the card
 /// has no accounting useful life to compare with, so only the minimum applies).
 pub fn lawful_tax_life(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &AssetCard,
     on: Date,
 ) -> Result<Option<LawfulTerm>> {
@@ -411,13 +433,13 @@ impl TermProblem {
             TermProblem::BelowMinimum(years) => format!(
                 "мінімальний строк амортизації для групи «{}» на дату введення в експлуатацію {} — {}",
                 card.tax_group.label,
-                kernel::format_date_ua(on),
+                module_sdk_ledger::kernel::format_date_ua(on),
                 min_term_tail(card, *years)
             ),
             TermProblem::NotLawful(l) => format!(
                 "податковий строк для групи «{}» на дату введення в експлуатацію {} — {} міс., а не {} міс.: {} ({})",
                 card.tax_group.label,
-                kernel::format_date_ua(on),
+                module_sdk_ledger::kernel::format_date_ua(on),
                 l.months,
                 card.tax_life,
                 l.reason(card),
@@ -451,7 +473,7 @@ impl TermProblem {
 /// пп. 138.3.3 ([`lawful_tax_life`]; below the minimum when the minimum is the lawful one) or,
 /// where the Code fixes only a minimum, it is shorter than that ([`min_term_shortfall`]).
 pub fn tax_term_problem(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     card: &AssetCard,
     on: Date,
 ) -> Result<Option<TermProblem>> {
@@ -474,7 +496,7 @@ pub fn tax_term_problem(
 /// minimum of its group: the warning under the field while the term is the minimum and the
 /// accounting one is shorter.
 pub fn single_tax_term_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<String>> {
     let Some(org) = item_org(item)? else {
@@ -552,15 +574,15 @@ fn account_of(data: &Row) -> Result<String> {
         .map_or_else(String::new, |a| a.code().to_string()))
 }
 
-/// The warning for a card whose tax method differs from the accounting one (a provisional
-/// decision): «Розрахунок амортизації … здійснюється відповідно до національних положень
-/// (стандартів) бухгалтерського обліку» (ПКУ пп. 138.3.1). For now the program takes the accounting
-/// method; another one is the accountant's decision and is saved with this warning. There is no
-/// warning where the accounting method cannot be the tax one: the production method before the Code
+/// The warning for a card whose tax method differs from the accounting one: the taxpayer may choose
+/// it among the methods of the standards («При такому розрахунку застосовуються методи нарахування
+/// амортизації, передбачені національними положеннями (стандартами) бухгалтерського обліку», ПКУ
+/// пп. 138.3.1), and the two depreciations then differ. A blank field takes the accounting method.
+/// There is no warning where the accounting method cannot be the tax one: the production method before the Code
 /// allowed it (пп. 138.3.1 абз. 1 before 23.05.2020), or a card without monthly depreciation in one
 /// of the records.
 pub fn tax_method_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<String>> {
     let Ok(card) = AssetCard::parse(item) else {
@@ -580,18 +602,18 @@ pub fn tax_method_note(
         }
     }
     Ok(Some(format!(
-        "Податковий метод «{}» відрізняється від бухгалтерського «{}». Програма тимчасово (правило уточнюється) виходить з того, що податкова амортизація розраховується тим самим методом, що й бухгалтерська (пп. 138.3.1 ПКУ — «відповідно до національних положень (стандартів) бухгалтерського обліку»): інший метод — ваше рішення, з ризиком донарахування податку на прибуток під час перевірки",
+        "Податковий метод «{}» відрізняється від бухгалтерського «{}»: суми амортизації в двох обліках розійдуться, і різниці ст. 138 ПКУ змінять податок на прибуток. Кодекс вимагає лише, щоб метод був передбачений національними стандартами бухгалтерського обліку (пп. 138.3.1 ПКУ); прямо про те, що він може бути іншим, ніж у бухгалтерському обліку, не каже, а роз'яснення ДПС щодо цього немає (ЗІР 102.05 № 36177 відсилає до Мінфіну). Рішення закріпіть у наказі про облікову політику",
         card.tax_method.label(),
         card.method.label()
     )))
 }
 
 /// The warning for an intangible asset without a term in its title document (groups 1, 2, 3, 6)
-/// whose tax useful life is not the accounting one within the bounds of ПКУ п. 138.3.4 (2–10 years;
-/// a provisional decision). Until further notice the program takes the accounting term within the
-/// bounds; another term within them is the accountant's decision.
+/// whose tax useful life is not the accounting one within the bounds of ПКУ п. 138.3.4 (2–10 years):
+/// «визначається платником податку самостійно», so another term within them is allowed. A blank
+/// field takes the accounting term within the bounds.
 pub fn intangible_term_note(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
 ) -> Result<Option<String>> {
     let dep = DepreciationFields::read_draft(&item.data).strict()?;
@@ -613,12 +635,11 @@ pub fn intangible_term_note(
     if !(min..=max).contains(&tax_life) || life <= 0 {
         return Ok(None);
     }
-    let expected = life.clamp(min, max);
-    if tax_life == expected {
+    if tax_life == life.clamp(min, max) {
         return Ok(None);
     }
     Ok(Some(format!(
-        "Податковий строк {tax_life} міс. відрізняється від бухгалтерського {life} міс. (у межах {}): правовстановлюючий документ строку не встановлює. Програма тимчасово (правило уточнюється) бере бухгалтерський строк у межах п. 138.3.4 ПКУ — {expected} міс.; інший строк — ваше рішення, з ризиком донарахування податку на прибуток під час перевірки",
+        "Податковий строк {tax_life} міс. відрізняється від бухгалтерського {life} міс. Правовстановлюючий документ строку не встановлює, тож податковий строк ви визначаєте самостійно в межах {} (п. 138.3.4 ПКУ). Кодекс прямо не каже, що для одного активу він може бути іншим, ніж у бухгалтерському обліку, а роз'яснення ДПС щодо цього немає (ЗІР 102.05 № 28101 лише повторює норму). Рішення закріпіть у наказі про облікову політику",
         free.range_text()
     )))
 }
@@ -627,7 +648,7 @@ pub fn intangible_term_note(
 /// «Основні засоби — матеріальні активи … очікуваний строк корисного використання (експлуатації)
 /// яких більше одного року (або операційного циклу, якщо він довший за рік)» (НП(С)БО 7 п. 4; ПКУ
 /// пп. 14.1.138 — «понад один рік»). The program does not know of an operating cycle longer than a
-/// year, so the bound is the year (`engine/docs/help/09-assets.md`, «Обмеження»).
+/// year, so the bound is the year (`modules/assets/docs/help/09-assets.md`, «Обмеження»).
 pub fn one_year_months() -> i64 {
     i64::from(Months::of_years(1).get())
 }
@@ -729,8 +750,8 @@ impl ResidualProblem {
     /// не 0,00 …».
     pub fn text(&self, card: &AssetCard) -> String {
         let (lawful, entered) = (
-            kernel::format_amount_ua(self.lawful),
-            kernel::format_amount_ua(card.tax_residual),
+            module_sdk_ledger::kernel::format_amount_ua(self.lawful),
+            module_sdk_ledger::kernel::format_amount_ua(card.tax_residual),
         );
         if card.accounting_one_off() {
             return format!(
@@ -747,8 +768,8 @@ impl ResidualProblem {
     pub fn text_on(&self, card: &AssetCard) -> String {
         format!(
             "ліквідаційна вартість у податковому обліку {} не дорівнює бухгалтерській {} (пп. 138.3.1 ПКУ, НП(С)БО 7 п. 4)",
-            kernel::format_amount_ua(card.tax_residual),
-            kernel::format_amount_ua(self.lawful)
+            module_sdk_ledger::kernel::format_amount_ua(card.tax_residual),
+            module_sdk_ledger::kernel::format_amount_ua(self.lawful)
         )
     }
 }
@@ -785,7 +806,7 @@ pub struct FreeTerm {
 impl FreeTerm {
     /// The bounds in force on `on`. For an asset put into use before the lower bound of the
     /// accounting, those in force on that bound (п. 6 підрозд. 4 розд. XX ПКУ, [`min_term_on`]).
-    pub fn on(ctx: &dyn engine::BoundedReads, on: Date) -> Result<FreeTerm> {
+    pub fn on(ctx: &dyn module_sdk_ledger::BoundedReads, on: Date) -> Result<FreeTerm> {
         let at = min_term_on(ctx, on)?;
         let min_months = groups::INTANGIBLE_FREE_TERM_MIN_MONTHS.on(ctx, at)?;
         let max = groups::INTANGIBLE_FREE_TERM_MAX_MONTHS;
@@ -939,151 +960,180 @@ pub fn free_term_errors(
 /// value counts as blank, since the generic check reports it.
 pub fn check_data(data: &Row) -> Vec<FieldError> {
     let mut errors = Vec::new();
-    let (core_f, f) = (FixedAssetData::F, DepreciationFields::F);
-    // saturate(input): `check_data` reads a form, a card or a draft before it is saved; the generic
-    // check on save reports a malformed field
-    let core = FixedAssetData::read_draft(data).value;
-    // saturate(input): `check_data` reads a form, a card or a draft before it is saved; the generic
-    // check on save reports a malformed field
-    let dep = DepreciationFields::read_draft(data).value;
     let mut err = |field: &str, msg: String| {
         errors.push(FieldError::new(data_path(field), msg));
     };
+    // saturate(input): `check_data` reads a form, a card or a draft before it is saved; the generic
+    // check on save reports a malformed field
+    let core = FixedAssetData::read_draft(data).value;
+    // saturate(input): the same for the fields of the depreciation
+    let dep = DepreciationFields::read_draft(data).value;
     // saturate: a draft card with a blank account shows no account in the text
-    let account = core.account.as_ref().map_or("", |a| a.code()).to_string();
-    let class = groups::asset_class(&account);
+    let account = core.account.as_ref().map_or("", |a| a.code());
+    // saturate: a draft card with a blank account of expenses is refused as one of a wrong account
+    let expense = core.expense.as_ref().map_or("", |a| a.account.code());
+    // saturate: the field's own check reports a blank group
+    let group_code = dep.tax_group.as_deref().unwrap_or_default();
+    let group = groups::tax_group(group_code);
+    // Land is not depreciated in either record (НП(С)БО 7 п. 22; ПКУ пп. 14.1.138): its card has no
+    // method and no useful life.
+    let land = groups::is_land(account);
+    let one_off = groups::asset_class(account).is_some_and(|c| c.one_off);
+
+    check_accounts(&mut err, data, account, expense);
+    if dep.method.is_none() && !land {
+        err(
+            DepreciationFields::F.method.name(),
+            "Оберіть метод амортизації".to_string(),
+        );
+    }
+    if one_off {
+        check_one_off(&mut err, &dep);
+    } else if !land {
+        check_accounting_part(&mut err, &dep);
+    }
+    // Tax part: monthly depreciation unless the tax group is 10 or 11 (100 % or 50/50,
+    // ПКУ пп. 138.3.3); independent of the accounting class.
+    if !group.is_some_and(|g| g.kind == GroupKind::OneOff) && !land {
+        check_tax_part(&mut err, &dep, one_off);
+    }
+    non_production::check(&mut err, &dep, group, land);
+    accelerated::check(&mut err, &dep, group);
+    // A group of another class of accounts: the option of the field refuses it
+    // (`EnumValue::offered_when` of «Податкова група»).
+    if group.is_none() {
+        err(
+            DepreciationFields::F.tax_group.name(),
+            if group_code.is_empty() {
+                "Оберіть податкову групу".to_string()
+            } else {
+                format!("Невідома податкова група {group_code}")
+            },
+        );
+    }
+    errors
+}
+
+/// The fields of the depreciation of a card that may be incomplete.
+type DepreciationDraft = <DepreciationFields as FieldSet>::Draft;
+
+/// The account of the asset, the account of the expenses of the depreciation and the account of
+/// capital investments that a fixed asset chooses (151 or 152).
+fn check_accounts(err: &mut impl FnMut(&str, String), data: &Row, account: &str, expense: &str) {
+    let class = groups::asset_class(account);
     if class.is_none() {
         err(
-            core_f.account.name(),
+            FixedAssetData::F.account.name(),
             format!(
                 "Рахунок {account} не призначений для обліку необоротних активів. Допустимі рахунки: {ALLOWED_ACCOUNTS_TEXT}"
             ),
         );
     }
-    // saturate: a draft card with a blank account shows no account in the text
-    let expense = core.expense.as_ref().map_or("", |a| a.account.code());
     if !EXPENSE_ACCOUNTS.contains(&expense) {
         err(
-            &format!("{}.account", core_f.expense.name()),
+            &format!("{}.account", FixedAssetData::F.expense.name()),
             format!(
                 "Рахунок витрат на амортизацію має бути одним із: {}",
                 EXPENSE_ACCOUNTS.join(", ")
             ),
         );
     }
-    // The account of capital investments that a fixed asset chooses (151 or 152).
     if class.is_some()
         && let Some(chosen) = DepreciationAccountField::read_draft(data)
-            // saturate(input): `check_data` reads a form, a card or a draft before it is saved; the
-            // generic check on save reports a malformed field
+            // saturate(input): a form, a card or a draft before it is saved; the generic check on
+            // save reports a malformed field
             .value
             .capital_account
-        && let Some(problem) = groups::capital_account_problem(&account, chosen.code())
+        && let Some(problem) = groups::capital_account_problem(account, chosen.code())
     {
         err(DepreciationAccountField::F.capital_account.name(), problem);
     }
-    // Land is not depreciated in either record (НП(С)БО 7 п. 22; ПКУ пп. 14.1.138): its card has no
-    // method and no useful life. The tax group is checked below.
-    let land = groups::is_land(&account);
-    let method = dep.method;
-    if method.is_none() && !land {
-        err(f.method.name(), "Оберіть метод амортизації".to_string());
+}
+
+/// The accounting estimates of a low-value asset or a library fund: depreciated at once.
+fn check_one_off(err: &mut impl FnMut(&str, String), dep: &DepreciationDraft) {
+    if dep.residual_value.is_some_and(|r| !r.is_zero()) {
+        err(
+            DepreciationFields::F.residual_value.name(),
+            "Для МНМА і бібліотечних фондів ліквідаційна вартість не застосовується (амортизація 100 % або 50/50)".to_string(),
+        );
     }
-    let one_off = class.is_some_and(|c| c.one_off);
-    // saturate: the field's own check reports a blank group
-    let group_code = dep.tax_group.clone().unwrap_or_default();
-    let group = groups::tax_group(&group_code);
-    let tax_one_off = group.is_some_and(|g| g.kind == GroupKind::OneOff);
-    let residual = dep.residual_value;
-    let tax_residual = dep
-        .tax_residual_value
-        .or(if one_off { None } else { residual });
-    let life = dep.useful_life;
-    if one_off {
-        if residual.is_some_and(|r| !r.is_zero()) {
-            err(
-                f.residual_value.name(),
-                "Для МНМА і бібліотечних фондів ліквідаційна вартість не застосовується (амортизація 100 % або 50/50)".to_string(),
-            );
-        }
-    } else if !land {
-        check_life(&mut err, f.useful_life.name(), life, method, "");
-        if residual.is_some_and(Amount::is_negative) {
-            err(
-                f.residual_value.name(),
-                "Ліквідаційна вартість не може бути від'ємною".to_string(),
-            );
-        }
-        if method == Some(Method::ReducingBalance) && !residual.is_some_and(Amount::is_positive) {
-            err(
-                f.residual_value.name(),
-                "Для методу зменшення залишкової вартості ліквідаційна вартість має бути більшою за нуль".to_string(),
-            );
-        }
-        if method == Some(Method::Production) && !dep.expected_output.is_some_and(Qty::is_positive)
-        {
-            err(
-                f.expected_output.name(),
-                "Для виробничого методу вкажіть очікуваний обсяг продукції (робіт) більше нуля"
-                    .to_string(),
-            );
-        }
+}
+
+/// The accounting estimates of an asset depreciated by months: the useful life, the residual value
+/// and the output its method needs.
+fn check_accounting_part(err: &mut impl FnMut(&str, String), dep: &DepreciationDraft) {
+    let f = DepreciationFields::F;
+    let (method, residual) = (dep.method, dep.residual_value);
+    check_life(err, f.useful_life.name(), dep.useful_life, method, "");
+    if residual.is_some_and(Amount::is_negative) {
+        err(
+            f.residual_value.name(),
+            "Ліквідаційна вартість не може бути від'ємною".to_string(),
+        );
     }
-    // Tax part: monthly depreciation unless the tax group is 10 or 11 (100 % or 50/50,
-    // ПКУ пп. 138.3.3); independent of the accounting class.
-    if !tax_one_off && !land {
-        // A low-value asset in accounting has no accounting method for the tax to follow: the
-        // straight-line method by default (set by `before_save`).
-        let tax_method = dep.tax_method.or(if one_off {
-            Some(Method::StraightLine)
-        } else {
-            method
-        });
-        // The production method in the tax accounting is a rule of a date (ПКУ пп. 138.3.1 абз. 1,
-        // the switch `assets.tax_production_method`): `validate` checks it, not the structure.
-        let tax_life = dep.tax_useful_life.or(if one_off { None } else { life });
-        // A blank tax term follows the accounting one. While that is missing too, the error of
-        // «Строк корисного використання» reports it once.
-        if tax_life.is_some() || one_off {
-            check_life(
-                &mut err,
-                f.tax_useful_life.name(),
-                tax_life,
-                tax_method,
-                " (податковий облік)",
-            );
-        }
-        if tax_residual.is_some_and(Amount::is_negative) {
-            err(
-                f.tax_residual_value.name(),
-                "Ліквідаційна вартість не може бути від'ємною".to_string(),
-            );
-        }
-        // The tax residual value is the accounting one, so a method that needs a positive one is
-        // rejected on the tax method field, unless the accounting method already reports it.
-        if tax_method == Some(Method::ReducingBalance)
-            && !tax_residual.is_some_and(Amount::is_positive)
-            && !(method == Some(Method::ReducingBalance) && !one_off)
-        {
-            err(
-                f.tax_method.name(),
-                "Для методу зменшення залишкової вартості потрібна ліквідаційна вартість, більша за нуль, а в податковому обліку вона та сама, що в бухгалтерському: вкажіть ліквідаційну вартість або оберіть інший податковий метод (НП(С)БО 7 п. 26, пп. 138.3.1 ПКУ)".to_string(),
-            );
-        }
+    if method == Some(Method::ReducingBalance) && !residual.is_some_and(Amount::is_positive) {
+        err(
+            f.residual_value.name(),
+            "Для методу зменшення залишкової вартості ліквідаційна вартість має бути більшою за нуль".to_string(),
+        );
     }
-    match group {
-        None if group_code.is_empty() => {
-            err(f.tax_group.name(), "Оберіть податкову групу".to_string());
-        }
-        None => err(
-            f.tax_group.name(),
-            format!("Невідома податкова група {group_code}"),
-        ),
-        // A group of another class of accounts: the option of the field refuses it
-        // (`EnumValue::offered_when` of «Податкова група»).
-        Some(_) => {}
+    if method == Some(Method::Production) && !dep.expected_output.is_some_and(Qty::is_positive) {
+        err(
+            f.expected_output.name(),
+            "Для виробничого методу вкажіть очікуваний обсяг продукції (робіт) більше нуля"
+                .to_string(),
+        );
     }
-    errors
+}
+
+/// The tax estimates of an asset depreciated by months in the tax record; `one_off` is whether it is
+/// depreciated at once in the accounting one.
+///
+/// A blank estimate follows the accounting one. A low-value asset in accounting has none for the tax
+/// to follow: the straight-line method by default (set by `before_save`). The production method in
+/// the tax accounting is a rule of a date (ПКУ пп. 138.3.1 абз. 1, the switch
+/// `assets.tax_production_method`): `validate` checks it, not the structure.
+fn check_tax_part(err: &mut impl FnMut(&str, String), dep: &DepreciationDraft, one_off: bool) {
+    let f = DepreciationFields::F;
+    let (followed_method, followed_life, followed_residual) = if one_off {
+        (Some(Method::StraightLine), None, None)
+    } else {
+        (dep.method, dep.useful_life, dep.residual_value)
+    };
+    let method = dep.tax_method.or(followed_method);
+    let life = dep.tax_useful_life.or(followed_life);
+    let residual = dep.tax_residual_value.or(followed_residual);
+
+    // While the accounting term is missing too, the error of «Строк корисного використання» reports
+    // it once.
+    if life.is_some() || one_off {
+        check_life(
+            err,
+            f.tax_useful_life.name(),
+            life,
+            method,
+            " (податковий облік)",
+        );
+    }
+    if residual.is_some_and(Amount::is_negative) {
+        err(
+            f.tax_residual_value.name(),
+            "Ліквідаційна вартість не може бути від'ємною".to_string(),
+        );
+    }
+    // The tax residual value is the accounting one, so a method that needs a positive one is
+    // rejected on the tax method field, unless the accounting method already reports it.
+    let reported = dep.method == Some(Method::ReducingBalance) && !one_off;
+    if method == Some(Method::ReducingBalance)
+        && !residual.is_some_and(Amount::is_positive)
+        && !reported
+    {
+        err(
+            f.tax_method.name(),
+            "Для методу зменшення залишкової вартості потрібна ліквідаційна вартість, більша за нуль, а в податковому обліку вона та сама, що в бухгалтерському: вкажіть ліквідаційну вартість або оберіть інший податковий метод (НП(С)БО 7 п. 26, пп. 138.3.1 ПКУ)".to_string(),
+        );
+    }
 }
 
 fn check_life(

@@ -4,10 +4,11 @@ import 'package:material_ui/material_ui.dart';
 import '../../../core/json.dart';
 import '../../../core/models/models.dart';
 import '../../../core/providers.dart';
+import '../../../core/row_shift.dart';
 import '../../../core/ui/actions/app_commands.dart';
 import '../../../core/ui/ds/ds.dart';
 import '../../documents/table_grid_source.dart';
-import '../../documents/table_section_grid.dart';
+import '../../documents/table_section_grid/table_section_grid.dart';
 
 /// Rows of the table part [table] in catalog item [data] (`data.<table>`).
 /// Rows that are not objects are skipped; the list itself is left as it is.
@@ -77,11 +78,12 @@ JsonMap withCatalogRowMoved(JsonMap data, String table, int from, int to) =>
 
 /// Whether the server fills every column of [table] (the history of a fixed
 /// asset's depreciation parameters), which makes the grid read-only.
-bool catalogTableReadOnly(TableMeta table) =>
-    table.fields.every((f) => f.readOnly || f.hidden);
+bool catalogTableReadOnly(TableMeta table) => table.isComputed;
 
 /// The table parts the card shows for an item: all but a read-only table
-/// without rows (nothing to enter there and nothing to see) and a table the
+/// without rows (nothing to enter there and nothing to see), an empty table whose
+/// every column has a condition over the card that does not hold (the marks of
+/// the transport tax in the card of a lorry) and a table the
 /// server says is not for the item's organization ([states],
 /// `fieldStates.<table>.visible`), with the columns labeled for that
 /// organization ([FieldStates.wordedTable]).
@@ -91,7 +93,8 @@ List<TableMeta> catalogTablesShown(
   FieldStates states = FieldStates.unknown,
 ]) => [
   for (final t in states.shownTables(meta.tables))
-    if (!catalogTableReadOnly(t) || catalogTableRows(data, t.name).isNotEmpty)
+    if (catalogTableRows(data, t.name).isNotEmpty ||
+        (!catalogTableReadOnly(t) && t.fields.any((f) => f.isVisibleIn(data))))
       t,
 ];
 
@@ -134,9 +137,10 @@ Map<String, String> validateCatalogTables(
 /// The table parts of a catalog item card as a [TableGridSource].
 ///
 /// It reads the card's current item through [item] (an edit is visible
-/// immediately) and passes every change to [update]; [changed] is the path of a
-/// committed cell (`materials[0].item`) for `choice.links.calculate`, or `null`
-/// for an inserted, removed or moved row.
+/// immediately) and passes every change to [update]: with `changed`, the path
+/// of a committed cell (`materials[0].item`) for `choice.links.calculate`, or
+/// with `shift`, the new places of the rows after one is inserted, copied,
+/// removed or moved.
 class CatalogTableSource implements TableGridSource {
   CatalogTableSource({
     required this.meta,
@@ -148,7 +152,8 @@ class CatalogTableSource implements TableGridSource {
 
   final CatalogTypeMeta meta;
   final CatalogItem Function() item;
-  final void Function(CatalogItem next, {String? changed}) update;
+  final void Function(CatalogItem next, {String? changed, RowShift? shift})
+  update;
   final Map<String, String> Function() errors;
 
   /// The card's own choice context (form, organization, the item's data);
@@ -184,11 +189,12 @@ class CatalogTableSource implements TableGridSource {
 
   // The rows of [table] have shifted, so the server's cell states no longer
   // refer to the same rows.
-  void _setRows(String table, JsonMap data) => update(
+  void _setRows(RowShift shift, JsonMap data) => update(
     item().copyWith(
       data: data,
-      fieldStates: item().fieldStates.withoutRowsOf(table),
+      fieldStates: item().fieldStates.withoutRowsOf(shift.table),
     ),
+    shift: shift,
   );
 
   @override
@@ -197,9 +203,13 @@ class CatalogTableSource implements TableGridSource {
       for (final f in meta.table(table)?.fields ?? const <FieldMeta>[])
         if (f.defaultValue != null) f.name: f.defaultValue,
     };
-    final index = at ?? rows(table).length;
-    _setRows(table, withCatalogRowInserted(_data, table, index, row));
-    return index.clamp(0, rows(table).length - 1);
+    final count = rows(table).length;
+    final index = (at ?? count).clamp(0, count);
+    _setRows(
+      RowShift.inserted(table, index),
+      withCatalogRowInserted(_data, table, index, row),
+    );
+    return index;
   }
 
   @override
@@ -207,19 +217,23 @@ class CatalogTableSource implements TableGridSource {
     final list = rows(table);
     if (index < 0 || index >= list.length) return -1;
     _setRows(
-      table,
+      RowShift.copied(table, index),
       withCatalogRowInserted(_data, table, index + 1, list[index]),
     );
     return index + 1;
   }
 
   @override
-  void removeRow(String table, int index) =>
-      _setRows(table, withCatalogRowRemoved(_data, table, index));
+  void removeRow(String table, int index) => _setRows(
+    RowShift.removed(table, index),
+    withCatalogRowRemoved(_data, table, index),
+  );
 
   @override
-  void moveRow(String table, int from, int to) =>
-      _setRows(table, withCatalogRowMoved(_data, table, from, to));
+  void moveRow(String table, int from, int to) => _setRows(
+    RowShift.moved(table, from, to),
+    withCatalogRowMoved(_data, table, from, to),
+  );
 
   @override
   void setCell(
@@ -264,7 +278,26 @@ class CatalogTablesPanel extends ConsumerStatefulWidget {
     this.grows = false,
     this.onShown,
     this.onHeaderHeight,
+    this.folded = false,
+    this.onUnfold,
+    this.marked = const {},
   });
+
+  /// The cells a module put into the card, not saved yet
+  /// ([TableSectionGrid.marked]).
+  final Set<String> marked;
+
+  /// Only the tabs of the tables are shown, none as current: every table is
+  /// empty and few items fill it. Ins or «Додати рядок» opens the table with a
+  /// new row, → or a click on a tab opens it empty ([onUnfold]).
+  final bool folded;
+
+  /// Asks the card to show the grid of the [folded] panel.
+  final VoidCallback? onUnfold;
+
+  /// Height of the [folded] panel: the tab strip and the padding around it.
+  static const double foldedHeight =
+      DsSpace.sm + AppTabBar.height + DsPage.gutter;
 
   /// Receives the header height of the shown grid as laid out
   /// (`TableSectionGrid.onHeaderHeight`).
@@ -308,6 +341,12 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
   String? get selectedTable => _tables.isEmpty
       ? null
       : _tables[_index.clamp(0, _tables.length - 1)].name;
+
+  /// The cells being typed (`materials[0].qty`): their text belongs to the grid
+  /// until committed.
+  Set<String> get editingPaths => {
+    for (final key in _gridKeys.values) ?key.currentState?.editingPath,
+  };
 
   /// Writes an open cell edit into the item before saving; `false` when
   /// the typed text is invalid (the cell stays open with its error).
@@ -370,9 +409,48 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
 
   /// Shows the table [i] and tells the card.
   void _show(int i) {
+    if (widget.folded) widget.onUnfold?.call();
     setState(() => _index = i);
     final name = selectedTable;
     if (name != null) widget.onShown?.call(name);
+  }
+
+  /// The cell under the cursor of the shown table part while its grid has the
+  /// keyboard: the table, the row and the column.
+  (String, int, String)? get focusedCell {
+    final table = selectedTable;
+    if (table == null) return null;
+    return switch (_gridKeys[table]?.currentState?.focusedCell) {
+      (final row, final column) => (table, row, column),
+      null => null,
+    };
+  }
+
+  bool _isReadOnly(TableMeta table) =>
+      catalogTableReadOnly(table) ||
+      widget.source.fieldStates.isTableReadOnly(table.name);
+
+  /// Ins: adds a row to the table part shown now, also when its tab has just
+  /// been chosen. Returns `false` when there is nothing to add to.
+  bool insertRow() {
+    if (_tables.isEmpty) return false;
+    final i = _index.clamp(0, _tables.length - 1);
+    if (_isReadOnly(_tables[i])) return false;
+    _addRow(i);
+    return true;
+  }
+
+  /// Adds a row to the table [i]; a folded panel opens first, and a tab just
+  /// chosen comes in with the next frame.
+  void _addRow(int i) {
+    void add() => _gridKey(_tables[i].name).currentState?.addRow();
+    if (!widget.folded && _gridKey(_tables[i].name).currentState != null) {
+      return add();
+    }
+    if (widget.folded) _show(i);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) add();
+    });
   }
 
   /// After a failed save, once [revealErrors] has shown the table, puts the
@@ -416,9 +494,7 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
     final index = _index.clamp(0, tables.length - 1);
     final table = tables[index];
     // The server's state of this item wins (`fieldStates.<table>.readOnly`).
-    final readOnly =
-        catalogTableReadOnly(table) ||
-        widget.source.fieldStates.isTableReadOnly(table.name);
+    final readOnly = _isReadOnly(table);
     final needsAccounts = tables.any(
       (t) => t.fields.any((f) => f.subcontoOf != null),
     );
@@ -447,6 +523,7 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
             accounts: accounts,
             subcontoKinds: subcontoKinds,
             readOnly: readOnly,
+            marked: widget.marked,
             layoutChoice: widget.layoutChoiceOf?.call(table.name),
             onHeaderHeight: widget.onHeaderHeight,
           ),
@@ -461,12 +538,12 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
         DsPage.gutter,
       ),
       child: TableAreaKeys(
-        onInsert: readOnly
-            ? null
-            : () => _gridKey(table.name).currentState?.addRow(),
+        onInsert: insertRow,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: widget.grows ? MainAxisSize.min : MainAxisSize.max,
+          mainAxisSize: widget.grows || widget.folded
+              ? MainAxisSize.min
+              : MainAxisSize.max,
           children: [
             AppTabBar(
               tabs: [
@@ -480,34 +557,38 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
                         : null,
                   ),
               ],
-              selected: index,
+              selected: widget.folded ? null : index,
               onSelected: _select,
-              trailing: [if (!readOnly) _toolbar(table)],
+              trailing: [if (!readOnly) _toolbar(table, index)],
             ),
-            const SizedBox(height: DsSpace.sm),
-            if (widget.grows) grid else Expanded(child: grid),
+            if (!widget.folded) ...[
+              const SizedBox(height: DsSpace.sm),
+              if (widget.grows) grid else Expanded(child: grid),
+            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _toolbar(TableMeta table) {
+  Widget _toolbar(TableMeta table, int index) {
     Widget action(
       String tip,
       SingleActivator shortcut,
       IconData icon,
-      void Function(TableSectionGridState g) run, {
+      VoidCallback run, {
       Key? key,
     }) => ToolbarIconButton(
       key: key,
       tooltip: AppCommands.withKey(context, tip, shortcut),
       icon: icon,
-      onPressed: () {
-        final g = _gridKey(table.name).currentState;
-        if (g != null) run(g);
-      },
+      onPressed: run,
     );
+    void inGrid(void Function(TableSectionGridState g) run) {
+      final g = _gridKey(table.name).currentState;
+      if (g != null) run(g);
+    }
+
     // These are mouse helpers: the grid has their keys (Ins, F9, Del,
     // Ctrl+↑/↓), so Tab goes from the tabs straight into the grid.
     return ExcludeFocus(
@@ -518,37 +599,40 @@ class CatalogTablesPanelState extends ConsumerState<CatalogTablesPanel> {
             'Додати рядок',
             AppCommands.create,
             Icons.add,
-            (g) => g.addRow(),
+            () => _addRow(index),
             key: const Key('catalog-row-add'),
           ),
-          action(
-            'Скопіювати рядок',
-            AppCommands.copy,
-            Icons.content_copy_outlined,
-            (g) => g.copyRow(),
-            key: const Key('catalog-row-copy'),
-          ),
-          action(
-            'Видалити рядок',
-            AppCommands.markDeletion,
-            Icons.remove,
-            (g) => g.removeRow(),
-            key: const Key('catalog-row-remove'),
-          ),
-          action(
-            'Перемістити вгору',
-            AppCommands.moveRowUp,
-            Icons.arrow_upward,
-            (g) => g.moveRow(-1),
-            key: const Key('row-up'),
-          ),
-          action(
-            'Перемістити вниз',
-            AppCommands.moveRowDown,
-            Icons.arrow_downward,
-            (g) => g.moveRow(1),
-            key: const Key('row-down'),
-          ),
+          // Folded empty tables have nothing to copy, remove or move.
+          if (!widget.folded) ...[
+            action(
+              'Скопіювати рядок',
+              AppCommands.copy,
+              Icons.content_copy_outlined,
+              () => inGrid((g) => g.copyRow()),
+              key: const Key('catalog-row-copy'),
+            ),
+            action(
+              'Видалити рядок',
+              AppCommands.markDeletion,
+              Icons.remove,
+              () => inGrid((g) => g.removeRow()),
+              key: const Key('catalog-row-remove'),
+            ),
+            action(
+              'Перемістити вгору',
+              AppCommands.moveRowUp,
+              Icons.arrow_upward,
+              () => inGrid((g) => g.moveRow(-1)),
+              key: const Key('row-up'),
+            ),
+            action(
+              'Перемістити вниз',
+              AppCommands.moveRowDown,
+              Icons.arrow_downward,
+              () => inGrid((g) => g.moveRow(1)),
+              key: const Key('row-down'),
+            ),
+          ],
         ],
       ),
     );

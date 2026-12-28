@@ -2,8 +2,9 @@
 //! requirements of ст. 5 Закону № 1667-IX, computed by the closing step `payroll.diia_city_check`
 //! or entered by hand (the records of Мінцифри).
 
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::DataClass;
 
 /// Information register of the monthly compliance with the requirements.
 pub const COMPLIANCE: &str = "payroll.diia_city_compliance";
@@ -16,8 +17,8 @@ pub fn def() -> InfoRegisterDef {
     InfoRegisterDef::new(
         COMPLIANCE,
         "Дія Сіті: відповідність вимогам за місяць",
-        engine::Overlap::Exclusive,
-        engine::typed::DataClass::ClosingInput,
+        module_sdk_ledger::Overlap::Exclusive,
+        DataClass::ClosingInput,
     )
     .org_scoped()
     .value(FieldMeta::amount(

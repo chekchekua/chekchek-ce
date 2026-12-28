@@ -7,23 +7,30 @@
 //! database is never changed. In the same way the demo year gets a free transfer of stock to a
 //! military unit (`inventory.free_transfer`, posted) and an offset of a regrading of a count
 //! (`inventory.regrading_offset`, a draft on a draft count, because the demo items have no group of
-//! the offset).
+//! the offset), and a handover, a transfer and a disposal of low-value items in use.
+
+mod kits;
+mod low_value;
 
 use std::collections::BTreeMap;
 
-use engine::kinds::{Item, Warehouse};
-use engine::prelude::*;
-use engine::stock::register::StockRecord;
-use engine::typed::{Kind, Ref, RegisterRecord, TypedRow};
+use module_sdk_ledger::core_catalogs::{ItemData, ItemKind};
+use module_sdk_ledger::kinds::{Item, Warehouse};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::samples;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{AnyDocRef, Kind, Ref, RegisterRecord, TypedRow};
 use rust_decimal_macros::dec;
 use serde::Serialize;
 
 use crate::documents::free_receipt::{
     FreeReceipt, FreeReceiptHeader, FreeReceiptLine, FreeReceiptTables,
 };
+use crate::documents::free_receipt_return::{FreeReceiptReturn, FreeReceiptReturnHeader};
 use crate::documents::free_transfer::{
     FreeTransfer, FreeTransferHeader, FreeTransferLine, FreeTransferTables, RecipientKind,
 };
+use crate::documents::free_transfer_return::{FreeTransferReturn, FreeTransferReturnHeader};
 use crate::documents::inventory_count::{
     CountRow, InventoryCount, InventoryCountHeader, InventoryCountTables,
 };
@@ -31,25 +38,61 @@ use crate::documents::inventory_writedown::{
     FILL_WRITEDOWN, InventoryWritedown, WritedownHeader, WritedownLine, WritedownTables,
 };
 use crate::documents::regrading_offset::{RegradingOffset, RegradingOffsetTables, RegradingPair};
+use crate::documents::{
+    KitAssembly, KitDisassembly, LowValueDisposal, LowValueHandover, LowValueTransfer,
+};
 
 /// The document type of the sample.
 const WRITEDOWN: &str = InventoryWritedown::CODE;
 
 /// Registers the builder of the sample.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
-    m.contribute::<print::samples::Samples>(print::samples::sample(
+    m.contribute::<samples::Samples>(samples::sample(
         &[
             WRITEDOWN,
             FreeTransfer::CODE,
             FreeReceipt::CODE,
+            FreeTransferReturn::CODE,
+            FreeReceiptReturn::CODE,
             RegradingOffset::CODE,
+            KitAssembly::CODE,
+            KitDisassembly::CODE,
+            LowValueHandover::CODE,
+            LowValueTransfer::CODE,
+            LowValueDisposal::CODE,
         ],
         |ctx, org, year| {
+            let on = december_30(year)?;
+            let kits = kits::kits(ctx, org, on)?;
+            let low_value = low_value::low_value(ctx, org, on)?;
+            let transfer = free_transfer(ctx, org, year)?;
+            let receipt = free_receipt(ctx, org, year)?;
+            let returned = [
+                free_return::<FreeTransferReturn>(
+                    ctx,
+                    org,
+                    AnyDocRef(transfer),
+                    FreeTransferReturnHeader::F.supporting_document.name(),
+                )?,
+                free_return::<FreeReceiptReturn>(
+                    ctx,
+                    org,
+                    AnyDocRef(receipt),
+                    FreeReceiptReturnHeader::F.supporting_document.name(),
+                )?,
+            ];
             Ok(BTreeMap::from([
                 (WRITEDOWN, writedown(ctx, org, year)?),
-                (FreeTransfer::CODE, free_transfer(ctx, org, year)?),
-                (FreeReceipt::CODE, free_receipt(ctx, org, year)?),
+                (FreeTransfer::CODE, transfer),
+                (FreeReceipt::CODE, receipt),
+                (FreeTransferReturn::CODE, returned[0]),
+                (FreeReceiptReturn::CODE, returned[1]),
                 (RegradingOffset::CODE, regrading(ctx, org, year)?),
+                (KitAssembly::CODE, kits.assembly),
+                (KitDisassembly::CODE, kits.disassembly),
+                (LowValueHandover::CODE, low_value.handover),
+                (LowValueTransfer::CODE, low_value.transfer),
+                (LowValueDisposal::CODE, low_value.disposal),
             ]))
         },
     ));
@@ -65,6 +108,32 @@ struct DocNew<'a> {
     date: Date,
     #[serde(skip_serializing_if = "Option::is_none")]
     based_on: Option<Id>,
+}
+
+/// The params of `catalog.save` of a new item.
+#[derive(Serialize)]
+struct NewItem<'a> {
+    #[serde(rename = "type")]
+    catalog: &'a str,
+    item: NewItemCard<'a>,
+}
+
+#[derive(Serialize)]
+struct NewItemCard<'a> {
+    name: &'a str,
+    data: Row,
+}
+
+/// Saves a new item of the kind `kind`.
+fn new_item(ctx: &mut WriteCtx<'_>, name: &str, kind: ItemKind) -> Result<Ref<Item>> {
+    let mut data = Row::new();
+    data.write(ItemData::F.kind, kind);
+    let params = NewItem {
+        catalog: Item::CODE,
+        item: NewItemCard { name, data },
+    };
+    let saved = ctx.call_method("catalog.save", serde_json::to_value(params)?)?;
+    Ok(Ref::new(id_of(&saved)?))
 }
 
 /// Params of a fill command and of `doc.save` (`post` is used only by the save).
@@ -165,7 +234,7 @@ fn writedown(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     let nrv = price.decimal() * dec!(0.9);
     row.write(
         l.nrv_price,
-        Price::new(nrv.round_dp_with_strategy(2, kernel::ROUNDING)),
+        Price::new(nrv.round_dp_with_strategy(2, module_sdk_ledger::kernel::ROUNDING)),
     );
     d["tables"][goods] = Value::Array(vec![Value::Object(row)]);
     let save = DocParams {
@@ -175,11 +244,15 @@ fn writedown(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     id_of(&ctx.call_method("doc.save", serde_json::to_value(save)?)?)
 }
 
+/// The 30th of December of the demo year.
+fn december_30(year: i32) -> Result<Date> {
+    Date::from_ymd_opt(year, 12, 30).ok_or_else(|| Error::internal("зразок: некоректна дата"))
+}
+
 /// The 30th of December of the demo year, with the two largest balances of `stock` of one
 /// warehouse.
 fn two_goods(ctx: &WriteCtx<'_>, org: Id, year: i32) -> Result<(Date, Vec<StockRow>)> {
-    let on = Date::from_ymd_opt(year, 12, 30)
-        .ok_or_else(|| Error::internal("зразок: некоректна дата"))?;
+    let on = december_30(year)?;
     let stock = goods_in_stock(ctx, org, on)?;
     let Some(first) = stock.first().cloned() else {
         return Err(Error::business("у демо-даних на 30.12 немає запасів"));
@@ -201,7 +274,7 @@ fn free_transfer(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     };
     let recipient = ctx
         .read()
-        .catalog_items(<engine::kinds::Counterparty as Kind>::CODE, None)?
+        .catalog_items(<module_sdk_ledger::kinds::Counterparty as Kind>::CODE, None)?
         .into_iter()
         .find(|c| !c.is_group && !c.deletion_mark)
         .ok_or_else(|| Error::business("у демо-даних немає контрагентів"))?;
@@ -242,7 +315,7 @@ fn free_receipt(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
     };
     let donor = ctx
         .read()
-        .catalog_items(<engine::kinds::Counterparty as Kind>::CODE, None)?
+        .catalog_items(<module_sdk_ledger::kinds::Counterparty as Kind>::CODE, None)?
         .into_iter()
         .find(|c| !c.is_group && !c.deletion_mark)
         .ok_or_else(|| Error::business("у демо-даних немає контрагентів"))?;
@@ -269,6 +342,32 @@ fn free_receipt(ctx: &mut WriteCtx<'_>, org: Id, year: i32) -> Result<Id> {
         .ok_or_else(|| Error::internal("зразок: залишок без кількості"))?;
     row.write(l.fair_value, price);
     d["tables"][FreeReceiptTables::F.goods.name()] = Value::Array(vec![Value::Object(row)]);
+    let save = DocParams {
+        doc: &d,
+        post: Some(true),
+    };
+    id_of(&ctx.call_method("doc.save", serde_json::to_value(save)?)?)
+}
+
+/// Posts the return `K` of all the goods of the free transfer or receipt `base`, on its date.
+fn free_return<K: Kind>(
+    ctx: &mut WriteCtx<'_>,
+    org: Id,
+    base: AnyDocRef,
+    supporting_document: &str,
+) -> Result<Id> {
+    let date = ctx.read().document(&base.0)?.date;
+    let new = DocNew {
+        doc_type: K::CODE,
+        org,
+        date,
+        based_on: Some(base.0),
+    };
+    let mut d = ctx.call_method("doc.new", serde_json::to_value(new)?)?;
+    object(&mut d["header"])?.insert(
+        supporting_document.to_string(),
+        Value::from("Накладна на повернення № 2"),
+    );
     let save = DocParams {
         doc: &d,
         post: Some(true),

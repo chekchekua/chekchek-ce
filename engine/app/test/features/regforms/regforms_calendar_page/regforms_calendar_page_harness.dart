@@ -28,14 +28,6 @@ class RegformsCalendarPageHarness extends Harness {
   WidgetHarness get overdue =>
       byKey(WidgetHarness.kind, const Key('calendar-overdue'));
 
-  /// The message a ФОП sees in place of the table.
-  WidgetHarness get ownCalendar =>
-      byKey(WidgetHarness.kind, const Key('regforms-own-calendar'));
-
-  /// «Відкрити податковий календар» of [ownCalendar].
-  ButtonHarness get ownCalendarButton =>
-      button(const Key('regforms-own-calendar-open'));
-
   /// «Позначити поданим» / «Зняти позначку «подано»» (Ctrl+Enter).
   ButtonHarness get filedButton => button(const Key('action-calendar-filed'));
 

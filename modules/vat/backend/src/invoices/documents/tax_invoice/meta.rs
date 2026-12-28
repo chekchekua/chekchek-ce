@@ -1,13 +1,14 @@
 //! Metadata of `vat.tax_invoice`: fields, the table of goods, the choice conditions of the
 //! counterparty and the contract.
 
-use engine::core_catalogs::{
+use module_sdk_ledger::core_catalogs::{
     CUSTOMER_SIDE, ContractData, CounterpartyData, CounterpartyKind, PURCHASE_CONTRACTS,
 };
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::FieldSet;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::FieldSet;
 
+use super::contractor_act::CONTRACTOR_ACT;
 use super::model::TaxInvoiceHeader;
 use crate::invoices::documents::TAX_INVOICE;
 use crate::invoices::documents::rows::{self, InvoiceRow, InvoiceTables, InvoiceTotals};
@@ -87,7 +88,7 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .moves(&["vat.invoices", "vat_events"])
     // The tax invoice describes the first event of its base, so its events follow the deal of the
     // base.
-    .capability(engine::Cap::Basis(engine::caps::BasisDeal::Sets))
+    .capability(module_sdk_ledger::Cap::Basis(module_sdk_ledger::caps::BasisDeal::Sets))
     // One tax invoice on one first event (п. 201.1 ПКУ): the sums change by a calculation of
     // adjustment to it, a second one doubles the liability.
     .one_per_base(
@@ -97,14 +98,16 @@ pub(super) fn meta() -> DocumentTypeMeta {
     .number_prefix("ПН-")
     // The numbering of the tax invoices (`engine.document_numbering_continuous`, п. 6 Порядку
     // № 1307).
-    .capability(engine::caps::Cap::ContinuousNumbering)
+    .capability(module_sdk_ledger::caps::Cap::ContinuousNumbering)
     // This is the tax invoice the organization draws up: notices of other modules that ask to draw
     // one up point to it (`Fix::document_with`).
-    .capability(engine::caps::Cap::TaxInvoice(engine::settlements::Side::Customer))
+    .capability(module_sdk_ledger::caps::Cap::TaxInvoice(module_sdk_ledger::settlements::Side::Customer))
     .hryvnia_only()
-    // The sales and customer payments, then the purchases and payments of type 14.
+    // The sales and customer payments, then the purchases, the payments and the acts of natural
+    // persons of type 14.
     .based_on_capability(FIRST_EVENT)
     .based_on_capability(REVERSE_CHARGE)
+    .based_on_capability(CONTRACTOR_ACT)
     // A tax invoice is drawn up on the date of the first event that its base raises (п. 187.1,
     // 201.1, 201.10 ПКУ): before that date there is no tax liability.
     .base_date(
@@ -117,10 +120,22 @@ pub(super) fn meta() -> DocumentTypeMeta {
     // another buyer is entered on the basis of that buyer's own operation.
     .base_side(
         BaseSide::header(H.counterparty)
+            .of_capability(FIRST_EVENT)
+            .of_capability(REVERSE_CHARGE)
             .fixed()
             .message("Податкову накладну складено на підставі «{base}», де покупець — «{expected}»: вона описує постачання саме йому, а не «{value}»"),
     )
-    .base_side(BaseSide::header(H.contract).fixed())
+    // An act of a natural person has no counterparty, and its contract is of another catalog.
+    .base_side_none(
+        BaseSideNone::because("the performer of the act is a person: the supplier of the invoice is the counterparty of the contract of the act, which the invariants of the invoice compare (`contractor_act::other_supplier`)")
+            .of_capability(CONTRACTOR_ACT),
+    )
+    .base_side(
+        BaseSide::header(H.contract)
+            .of_capability(FIRST_EVENT)
+            .of_capability(REVERSE_CHARGE)
+            .fixed(),
+    )
     .header_of::<TaxInvoiceHeader>()
     // Semantic groups: the recipient, the contract, the serial number and the first event are the
     // invoice itself.

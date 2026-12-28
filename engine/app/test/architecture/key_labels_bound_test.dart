@@ -2,7 +2,7 @@
 // «Пояснення (F8)» of «Реєстр ПН» does nothing). A button label, tooltip or
 // hint gets its key from `AppCommands.withKey` (`key_texts_test.dart` covers
 // texts with a key outside it), and the key it names must be bound in the same
-// file:
+// library (a file with its parts):
 //
 // * an `AppAction` of the screen takes it (`shortcut: KEY`), and its
 //   `ActionHost` runs it wherever the focus is within the host (F-keys and Ins
@@ -125,8 +125,8 @@ bool keyBound(String key, String rest) {
 /// `shortcut: NAME`) or with a handler of their trigger.
 final Map<String, bool> _declaredBound = () {
   final out = <String, bool>{};
-  for (final (_, src) in libSources()) {
-    final code = blankCommentsAndStrings(src);
+  for (final (path, src) in libSources()) {
+    final code = '${blankCommentsAndStrings(src)}\n${otherPartsOf(path)}';
     for (final m in RegExp(
       r'const\s+(\w+)\s*=\s*(?:Primary|Single)Activator\(\s*'
       r'LogicalKeyboardKey\.(\w+)',
@@ -143,9 +143,41 @@ final Map<String, bool> _declaredBound = () {
   return out;
 }();
 
-/// The `withKey` calls of [src] whose key is not bound in the file: line
-/// and key.
-List<(int, String)> unboundKeyLabels(String src) {
+/// The code of the other files of the library of [path]: a label and the handler
+/// of its key may be in two parts of one library.
+String otherPartsOf(String path) => blankCommentsAndStrings(
+  [
+    for (final MapEntry(key: other, value: src) in _library(path).entries)
+      if (other != path) src,
+  ].join('\n'),
+);
+
+Map<String, String> _library(String path) {
+  final head = _heads[path] ?? path;
+  return {
+    for (final MapEntry(key: other, value: src) in _sources.entries)
+      if (other == head || _heads[other] == head) other: src,
+  };
+}
+
+final Map<String, String> _sources = {
+  for (final (path, src) in libSources()) path: src,
+};
+
+/// The library file of each part.
+final Map<String, String> _heads = {
+  for (final MapEntry(key: path, value: src) in _sources.entries)
+    if (RegExp(
+          r"^part of '([^']+)';",
+          multiLine: true,
+        ).firstMatch(src)?.group(1)
+        case final head?)
+      path: Uri.parse(path).resolve(head).path,
+};
+
+/// The `withKey` calls of [src] whose key is bound neither in the file nor in
+/// [parts] ([otherPartsOf]): line and key.
+List<(int, String)> unboundKeyLabels(String src, {String parts = ''}) {
   final code = blankComments(src);
   final logic = blankCommentsAndStrings(src);
   final out = <(int, String)>[];
@@ -155,7 +187,10 @@ List<(int, String)> unboundKeyLabels(String src) {
     final key = code.substring(args[2].$1, args[2].$2).trim();
     final end = closingOf(logic, open);
     final rest =
-        logic.substring(0, at) + ' ' * (end - at) + logic.substring(end);
+        logic.substring(0, at) +
+        ' ' * (end - at) +
+        logic.substring(end) +
+        parts;
     if (!keyBound(key, rest)) out.add((lineOf(src, at), key));
   }
   return out;
@@ -165,7 +200,11 @@ void main() {
   test('every key named by AppCommands.withKey is bound where it is shown', () {
     final unbound = [
       for (final (path, src) in libSources())
-        for (final (line, key) in unboundKeyLabels(src)) '$path:$line: $key',
+        for (final (line, key) in unboundKeyLabels(
+          src,
+          parts: otherPartsOf(path),
+        ))
+          '$path:$line: $key',
     ];
     expect(unbound, isEmpty);
   });

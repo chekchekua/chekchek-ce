@@ -2,9 +2,9 @@
 //! events with the changes of the terms.
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams, ReportRowValues};
 
 use crate::domain::text::fmt_date;
 use crate::hr::queries::events;
@@ -43,7 +43,7 @@ pub fn drill(org: Id, employee: Ref<Employee>) -> Drill {
 }
 
 /// A row of «Кадрова історія»: a personnel event.
-#[derive(engine::typed::ReportRow, Debug, Clone, PartialEq)]
+#[derive(module_sdk_ledger::typed::ReportRow, Debug, Clone, PartialEq)]
 pub struct PersonnelHistoryRow {
     #[column(label = "Діє з")]
     pub date: NaiveDate,
@@ -68,15 +68,13 @@ impl Report for PersonnelHistory {
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
         let p: PersonnelHistoryParams = read_params(params)?;
         let (org, employee) = (p.org.id(), p.employee.id());
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
+        // saturate: a history without «З» is from the first order
         let from = p.from.unwrap_or(NaiveDate::MIN);
-        // saturate: a report or a read method shows a missing value as empty (0 / blank); it writes
-        // nothing to the books
+        // saturate: a history without «По» is to the last order
         let to = p.to.unwrap_or(NaiveDate::MAX);
         let mut result = ReportResult::new(
             "Кадрова історія",
-            name(ctx, Some(employee)),
+            name(ctx, Some(employee))?,
             PersonnelHistoryRow::columns(),
         );
         for e in events::events(ctx, &org, from, to, Some(p.employee), &[])? {

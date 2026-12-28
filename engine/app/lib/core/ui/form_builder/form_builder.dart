@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../format/plural.dart';
 import '../../models/field_states.dart';
 import '../../models/meta.dart';
 import '../../models/quick_fields.dart';
@@ -13,6 +15,8 @@ import '../editor_pause.dart';
 import '../fields/field_editor/field_editor.dart';
 import '../form_grid/form_grid.dart';
 import '../input_mode/input_mode.dart';
+import '../typed_ahead.dart';
+import 'left_out_line.dart';
 
 export '../fields/field_editor/field_editor.dart'
     show EnterSubmits, RevealedPasswords;
@@ -40,6 +44,12 @@ typedef FormFieldChanged = void Function(
 ///   fields of [isQuickField], the fields the server gives a reason for
 ///   (`fieldStates.<field>.hint`) and the fields with an error, with «Усі
 ///   реквізити (ще N)» / «Лише основні» (Alt+A) under them;
+/// * **in a low window:** a form that names its main fields ([head]) shows them
+///   first when all its fields do not fit above the table parts ([FormRoom]):
+///   the main ones in their order, with the line «Ще 4 поля: рахунок
+///   організації, оплатити до…» that opens the rest (a click, Alt+A, or Tab and
+///   Enter from the last main field). A required empty field and a field with
+///   an error are never left out;
 /// * **where:** the groups of the model and the grid of [FormLayoutPolicy]; the
 ///   grid sets a field's width by its kind, and there is no width to pass;
 /// * **the editor:** a [FieldEditor] per field, key `field:<name>`: the value
@@ -73,6 +83,7 @@ class FormBuilder extends StatefulWidget {
     this.readOnly = false,
     this.quick = false,
     this.quickFields = const [],
+    this.head = const [],
     this.prefilled = const {},
     this.onAllFieldsChanged,
     this.org,
@@ -114,6 +125,10 @@ class FormBuilder extends StatefulWidget {
   /// from the conditions of the choice ([prefilled]).
   final List<String> quickFields;
   final Set<String> prefilled;
+
+  /// The names of the main fields, in the order a low window shows them; empty
+  /// means the form always shows all its fields.
+  final List<String> head;
 
   /// Called when the quick form opens all the fields (`true`) or goes back to
   /// the main ones, so that the surrounding view follows: a card grows and
@@ -175,8 +190,17 @@ class FormBuilderState extends State<FormBuilder> {
   /// of the start; empty if there is no period field.
   final _joined = <String, String>{};
 
-  /// «Усі реквізити» of the quick form is on.
+  /// «Усі реквізити» of the quick form is on, or the fields that a low window
+  /// left out are open.
   bool _all = false;
+
+  /// Whether the last layout left out the fields that are not in
+  /// [FormBuilder.head].
+  bool _low = false;
+
+  /// Whether the keyboard was in a field at the last frame: the way it came to
+  /// the line of the fields left out.
+  bool _fromFields = false;
 
   /// The number of flashes requested for each field ([showError],
   /// [DsAttentionFlash]).
@@ -184,6 +208,12 @@ class FormBuilderState extends State<FormBuilder> {
 
   /// The fields shown by the last build, in the order of the model.
   List<String> _shown = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _toggleFocus.addListener(_openByKeys);
+  }
 
   @override
   void dispose() {
@@ -194,7 +224,29 @@ class FormBuilderState extends State<FormBuilder> {
     super.dispose();
   }
 
-  bool get _quickNow => widget.quick && !_all;
+  bool get _quickNow => (widget.quick || _low) && !_all;
+
+  /// Tab or Enter came to the line of the fields left out by a low window: they
+  /// open, and the keyboard goes on to the first of them (to the last one when
+  /// it came from below).
+  void _openByKeys() {
+    if (!_toggleFocus.hasPrimaryFocus || !_low || _all) return;
+    final main = {..._shown};
+    final forward = _fromFields;
+    _setAll(true);
+    TypedWhileLoading.openingWhile(
+      WidgetsBinding.instance.endOfFrame.then((_) {
+        if (!mounted) return;
+        final opened = [
+          for (final name in _order())
+            if (!main.contains(name)) name,
+        ];
+        final to = forward ? opened.firstOrNull : opened.lastOrNull;
+        if (to != null) _focus(to);
+      }),
+      inField: true,
+    );
+  }
 
   /// Whether all the fields are shown: always in a form that is not quick,
   /// after «Усі реквізити» in a quick one.
@@ -363,17 +415,89 @@ class FormBuilderState extends State<FormBuilder> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (hadFocus != null && !_shown.contains(hadFocus)) {
-        _toggleFocus.requestFocus();
+        // The line of a low window opens the fields again once it has the
+        // keyboard ([_openByKeys]), so the first main field takes it.
+        _low ? _focus(_shown.first) : _toggleFocus.requestFocus();
       }
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    final room = FormRoom.maybeOf(context);
+    if (widget.head.isEmpty || room == null) {
+      _low = false;
+      return _form(context);
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // While the keyboard is in a field the form keeps its shape: a hint that
+        // appears under a field or a row added by a recalculation moves nothing
+        // under the hands.
+        if (focusedField == null) _low = !_fits(constraints.maxWidth, room);
+        return _form(context);
+      },
+    );
+  }
+
+  /// Whether all the fields of the form fit [width] and [room], as the rules of
+  /// the layout count it, with a line for each row that has a hint under it.
+  bool _fits(double width, double room) {
+    final noted = <String>{};
+    final all = _fieldsOf(
+      keep: (field, view) {
+        if (view.hint != null || _hasError(field)) noted.add(field.name);
+        return true;
+      },
+    );
+    final plan = FormLayoutPolicy.plan(all.groups, width);
+    var tallest = 0.0;
+    for (final column in plan.columns) {
+      var height = 0.0;
+      for (final (i, group) in column.indexed) {
+        height += group.height + (i > 0 ? DsForm.groupGap : 0);
+        for (final row in group.rows) {
+          if (row.any((c) => noted.contains(c.field.name))) {
+            height += DsLineHeight.body;
+          }
+        }
+      }
+      tallest = math.max(tallest, height);
+    }
+    return tallest + 2 * DsSpace.lg <= room;
+  }
+
+  bool _hasError(FieldMeta f) => widget.errors?.fieldMessage(f.name) != null;
+
+  /// The fields the folded form of a low window shows. While the keyboard is in
+  /// the form none of them goes, even once its error is corrected or its first
+  /// letter typed: the field would take the cursor away with it.
+  Set<String> _headNow = const {};
+
+  /// Whether the form with a choice of fields shows [f] now: the quick form by
+  /// [isQuickField], the one in a low window by [FormBuilder.head].
+  bool _isMain(FieldMeta f, FieldView view) {
+    if (_hasError(f)) return true;
+    if (_low) {
+      final value = widget.values[f.name];
+      return (focusedField != null && _headNow.contains(f.name)) ||
+          widget.head.contains(f.name) ||
+          widget.marked.contains(f.name) ||
+          (f.required && !f.computed && (value == null || value == ''));
+    }
+    // A field the server gives a reason for matters for this item, such as «Дія
+    // Сіті: вид діяльності» of an item of a resident.
+    return view.hint != null ||
+        isQuickField(f, quick: widget.quickFields, prefilled: widget.prefilled);
+  }
+
+  /// The fields that [keep] leaves in the form, in their groups, the names of
+  /// those shown, and the labels of those left out.
+  ({List<FormGridGroup> groups, List<String> shown, List<String> left})
+  _fieldsOf({required bool Function(FieldMeta field, FieldView view) keep}) {
     final states = widget.states ?? FieldStates.unknown;
-    final errors = widget.errors;
     final shown = <String>[];
-    var left = 0;
+    final left = <String>[];
     // A period field: both ends visible, drawn in the cell of the start.
     final pair = _periodPair(widget.fields);
     final period = switch (pair) {
@@ -397,9 +521,7 @@ class FormBuilderState extends State<FormBuilder> {
         // condition hides it, because the error is about its value and the
         // accountant clears it right there (a residual value typed on 104, then
         // the account changed to 112).
-        if (!view.visible && errors?.fieldMessage(field.name) == null) {
-          return null;
-        }
+        if (!view.visible && !_hasError(field)) return null;
         final f = view.meta;
         if (joined && field.name == pair!.$1.name) {
           final (fromView, toView) = period;
@@ -416,81 +538,147 @@ class FormBuilderState extends State<FormBuilder> {
             child: _period(fromView, toView),
           );
         }
-        // A field the server gives a reason for matters for this item, such as
-        // «Дія Сіті: вид діяльності» of an item of a resident.
-        final main =
-            isQuickField(
-              f,
-              quick: widget.quickFields,
-              prefilled: widget.prefilled,
-            ) ||
-            view.hint != null ||
-            errors?.fieldMessage(f.name) != null;
-        if (!main) left++;
-        if (_quickNow && !main) return null;
+        if (!keep(f, view)) {
+          left.add(f.label);
+          return null;
+        }
         shown.add(f.name);
         return FormGridField(meta: f, child: _editor(f, view));
       },
     );
-    _shown = shown;
-    final toggle = widget.quick && left > 0;
-    Widget body = FocusTraversalGroup(
-      child: FormGrid(key: _grid, groups: groups),
-    );
-    if (toggle) {
-      final quick = _quickNow;
-      body = Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        // Alt+A by the place of the key: the Ukrainian layout types «ф»
-        // there.
-        onKeyEvent: (_, event) {
-          if (event is! KeyDownEvent ||
-              !HardwareKeyboard.instance.isAltPressed ||
-              HardwareKeyboard.instance.isControlPressed) {
-            return KeyEventResult.ignored;
-          }
-          if (event.physicalKey != PhysicalKeyboardKey.keyA &&
-              event.logicalKey != LogicalKeyboardKey.keyA) {
-            return KeyEventResult.ignored;
-          }
-          _toggle();
-          return KeyEventResult.handled;
-        },
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            body,
-            const SizedBox(height: DsSpace.md),
-            FormUnit(
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: Tooltip(
-                  message: AppCommands.withKey(
-                    context,
-                    quick
-                        ? 'Показати всі реквізити'
-                        : 'Лишити основні реквізити',
-                    const SingleActivator(LogicalKeyboardKey.keyA, alt: true),
-                  ),
-                  child: TextButton.icon(
-                    key: FormBuilder.allFieldsKey,
-                    focusNode: _toggleFocus,
-                    onPressed: _toggle,
-                    icon: Icon(quick ? Icons.unfold_more : Icons.unfold_less),
-                    label: Text(
-                      quick ? 'Усі реквізити (ще $left)' : 'Лише основні',
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
+    return (groups: groups, shown: shown, left: left);
+  }
+
+  /// [groups] of a low window as one row of fields: the main ones in the order
+  /// of [FormBuilder.head], then what else must be seen.
+  List<FormGridGroup> _headOf(List<FormGridGroup> groups) {
+    final fields = [for (final g in groups) ...g.fields];
+    int place(FormGridField f) {
+      final i = widget.head.indexOf(f.name);
+      return i < 0 ? widget.head.length : i;
     }
-    return body;
+
+    return [
+      FormGridGroup(
+        fields: [
+          for (var i = 0; i <= widget.head.length; i++)
+            for (final f in fields)
+              if (place(f) == i) f,
+        ],
+      ),
+    ];
+  }
+
+  /// The form as it is now: its fields and, if some of them may be left out, the
+  /// switch under them.
+  Widget _form(BuildContext context) {
+    // How many the switch is about does not depend on whether it is on.
+    final left = _fieldsOf(keep: _isMain).left;
+    final now = _fieldsOf(keep: _quickNow ? _isMain : (_, _) => true);
+    _shown = now.shown;
+    _headNow = _low && _quickNow ? now.shown.toSet() : const {};
+    final grid = FocusTraversalGroup(
+      child: FormGrid(
+        key: _grid,
+        groups: _low && _quickNow ? _headOf(now.groups) : now.groups,
+      ),
+    );
+    if (!(widget.quick || _low) || left.isEmpty) return grid;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _onSwitchKey,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Focus(
+            canRequestFocus: false,
+            skipTraversal: true,
+            onFocusChange: (has) {
+              // After the frame, so that the line the keyboard has just come to
+              // still knows where it came from ([_openByKeys]).
+              WidgetsBinding.instance.addPostFrameCallback(
+                (_) => _fromFields = has,
+              );
+            },
+            child: grid,
+          ),
+          SizedBox(height: _low ? DsSpace.xs : DsSpace.md),
+          FormUnit(
+            child: Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: _switch(context, left),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Alt+A by the place of the key: the Ukrainian layout types «ф» there.
+  KeyEventResult _onSwitchKey(FocusNode _, KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        !HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isControlPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (event.physicalKey != PhysicalKeyboardKey.keyA &&
+        event.logicalKey != LogicalKeyboardKey.keyA) {
+      return KeyEventResult.ignored;
+    }
+    _toggle();
+    return KeyEventResult.handled;
+  }
+
+  /// The switch between the main fields and all of them. In a low window it
+  /// names the fields left out ([left]), and Tab passes it by once they are
+  /// open.
+  Widget _switch(BuildContext context, List<String> left) {
+    final quick = _quickNow;
+    final n = left.length;
+    _toggleFocus.skipTraversal = _low && !quick;
+    return Tooltip(
+      message: AppCommands.withKey(
+        context,
+        quick
+            ? 'Показати всі реквізити'
+            : _low
+            ? 'Лишити головні реквізити'
+            : 'Лишити основні реквізити',
+        const SingleActivator(LogicalKeyboardKey.keyA, alt: true),
+      ),
+      child: TextButton.icon(
+        key: FormBuilder.allFieldsKey,
+        focusNode: _toggleFocus,
+        onPressed: _toggle,
+        icon: Icon(quick ? Icons.unfold_more : Icons.unfold_less),
+        label: _low && quick
+            ? LeftOutLine(
+                head: 'Ще ${counted(n, 'поле', 'поля', 'полів')}',
+                names: [...left.map(_inSentence)],
+              )
+            : Text(
+                switch ((_low, quick)) {
+                  (true, _) => 'Лише головні',
+                  (false, true) => 'Усі реквізити (ще $n)',
+                  (false, false) => 'Лише основні',
+                },
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+      ),
+    );
+  }
+
+  /// A label inside a sentence: «Оплатити до» becomes «оплатити до», «ПДВ» and
+  /// «№ договору» stay.
+  static String _inSentence(String label) {
+    if (label.length < 2) return label;
+    final second = label[1];
+    return second == second.toLowerCase() && second != second.toUpperCase()
+        ? '${label[0].toLowerCase()}${label.substring(1)}'
+        : label;
   }
 
   /// The period field of the date fields [from] and [to]

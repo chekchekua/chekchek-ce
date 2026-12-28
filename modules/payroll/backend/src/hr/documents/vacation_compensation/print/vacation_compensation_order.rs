@@ -7,9 +7,10 @@
 //! and the sum), and the signatures of the head, the accountant and the employee.
 
 use crate::hr::print::common::data_value;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::words;
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::vacation_compensation::{CompensationBasis, VacationCompensationHeader};
@@ -38,6 +39,7 @@ impl PrintForm for VacationCompensationOrder {
 
     fn build(&self, ctx: &PrintCtx<'_>, input: PrintInput<'_>) -> Result<PrintSource> {
         let doc = expect_document(input, TITLE)?;
+
         // A draft prints too: the fields are read one by one.
         let f = VacationCompensationHeader::F;
         let mut d = OrderData::new(TITLE, true);
@@ -77,7 +79,7 @@ impl PrintForm for VacationCompensationOrder {
         }
         if let Some(c) = doc.header.read(f.compensation)? {
             d.line("Компенсація", format::amount(c), None);
-            d.words = ::print::words::words_uah(c);
+            d.words = words::words_uah(c);
         }
         let note = match basis {
             Some(CompensationBasis::PartReplacement) => {

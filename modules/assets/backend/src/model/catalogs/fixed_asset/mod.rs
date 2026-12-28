@@ -1,13 +1,16 @@
-//! The depreciation of the core card `fixed_asset` (Необоротні активи, `engine::assets`): its
-//! fields ([`DepreciationAccountField`], [`DepreciationFields`]), the rows of the estimate history
-//! ([`EstimateRow`]), the rules of the card (`validate.rs`), its typed view ([`AssetCard`],
+//! The depreciation of the core card `fixed_asset` (Необоротні активи,
+//! `module_sdk_ledger::assets`): its fields ([`DepreciationAccountField`], [`DepreciationFields`]),
+//! the rows of the estimate history ([`EstimateRow`]), the rules of the card (`validate.rs`), its
+//! typed view ([`AssetCard`],
 //! `card.rs`) and the history of the depreciation estimates it keeps (`estimate_history.rs`). The
 //! extensions that put them on the card (their places, the derived data written on save, the
 //! read-only account of an asset in use) are in `crate::extensions::fixed_asset`.
 
+pub(crate) mod accelerated;
 mod card;
 pub(crate) mod estimate_history;
 pub(crate) mod expense_history;
+pub(crate) mod non_production;
 pub(crate) mod validate;
 
 pub use card::AssetCard;
@@ -17,25 +20,28 @@ pub use validate::{
     residual_problem, tax_term_problem, term_error,
 };
 
-use engine::analytics::CostAddress;
-use engine::assets::FixedAssetData;
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::typed::{Account, CatalogFields, DocFields, TableId};
+use module_sdk_ledger::assets::FixedAssetData;
+use module_sdk_ledger::meta::ChoiceParam;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Account, CatalogFields, DocFields, TableId};
 
 use crate::domain::estimates::HISTORY;
 use crate::domain::method::{Method, MnmaMethod, TAX_METHODS};
 use crate::model::groups::{self};
 
-/// Catalog type code: the core's base card (`engine::assets`), which the module extends with
-/// depreciation.
-pub use engine::assets::FIXED_ASSET as CATALOG;
+/// Catalog type code: the core's base card (`module_sdk_ledger::assets`), which the module extends
+/// with depreciation.
+pub use module_sdk_ledger::assets::FIXED_ASSET as CATALOG;
 
 /// Group of the accounting depreciation estimates on the card (the dictionary name «Амортизація»).
 const DEPRECIATION: &str = "Амортизація";
 /// Group of the tax depreciation (п. 138.3 ПКУ): the dictionary name «Податки».
 const TAX: &str = "Податки";
-/// The group of accounts of the core card (`engine::assets`), which the depreciation account joins.
+/// Group of what the asset is by its use: whether it is meant for the business (пп. 138.3.2 ПКУ).
+const CHARACTERISTICS: &str = "Характеристики";
+/// The group of accounts of the core card (`module_sdk_ledger::assets`), which the depreciation
+/// account joins.
 const ACCOUNTING: &str = "Облік";
 
 /// The account of capital investments of a fixed asset (102–109): 151 or 152; if blank, it follows
@@ -43,18 +49,18 @@ const ACCOUNTING: &str = "Облік";
 fn capital_account_meta(f: FieldMeta) -> FieldMeta {
     f.visible_when(Condition::field_in(FixedAssetData::F.account, groups::CAPITAL_CHOICE_ACCOUNTS))
         .choice(
-            engine::meta::ChoiceParam::values(ACCOUNT_PARAM, &["151", "152"]).message(
+            ChoiceParam::values(ACCOUNT_PARAM, &["151", "152"]).message(
                 "Рахунок капітальних інвестицій основного засобу — 151 або 152 (Інструкція № 291), а не {value}",
             ),
         )
         .choice(
-            engine::meta::ChoiceParam::value(engine::meta::LEAF_PARAM, json!(true))
+            ChoiceParam::value(module_sdk_ledger::meta::LEAF_PARAM, json!(true))
                 .message("Рахунок {value} має субрахунки — оберіть субрахунок"),
         )
 }
 
-/// The parameter of the account choice (`engine::meta::ChoiceParam`): the account code («a leaf of
-/// the chart» is the kernel's `engine::meta::LEAF_PARAM`).
+/// The parameter of the account choice (`module_sdk_ledger::meta::ChoiceParam`): the account code
+/// («a leaf of the chart» is the kernel's `module_sdk_ledger::meta::LEAF_PARAM`).
 const ACCOUNT_PARAM: &str = "$account";
 
 /// The depreciation account for the class of the account, on the card after «Рахунок обліку». The
@@ -206,7 +212,8 @@ pub struct DepreciationFields {
     #[field(
         label = "Податкова група (пп. 138.3.3, п. 138.3.4 ПКУ)",
         ctor = self::tax_groups,
-        facet = TAX
+        facet = TAX,
+        derived(crate::extensions::fixed_asset::TAX_GROUP, &["account"])
     )]
     pub tax_group: String,
     #[field(
@@ -246,6 +253,39 @@ pub struct DepreciationFields {
         facet = TAX
     )]
     pub legal_term_months: Option<i64>,
+    /// The accelerated tax depreciation of п. 43-1 підрозд. 4 розд. XX ПКУ, chosen when the asset
+    /// is put into use (`accelerated.rs`). The tax method and useful life of the card stay those of
+    /// п. 138.3: they apply after a breach of the conditions.
+    #[field(
+        label = "Прискорена податкова амортизація (п. 43-1 підрозд. 4 розд. XX ПКУ)",
+        hint = "Прямолінійно за 2 роки (група 4 «Машини та обладнання», група 5 «Транспортні засоби») або за 5 років (передавальні пристрої групи 3, група 9), незалежно від строку в бухгалтерському обліку. Для об'єктів, уведених в експлуатацію з 01.01.2020 до 31.12.2030, які не були у використанні (під час воєнного стану — і для вживаних, уведених після 01.08.2024) і працюють лише у власній господарській діяльності. Обирають до першого нарахування амортизації",
+        facet = TAX
+    )]
+    pub accelerated: Option<bool>,
+    #[field(
+        label = "Умови прискореної амортизації порушено з дати",
+        hint = "Дата, з якої об'єкт здають в оренду, передано в безоплатне користування або від прискореної амортизації відмовилися. Програма поверне в оподаткування різницю з амортизацією за п. 138.3 ПКУ в цьому місяці. Продаж, ліквідацію й переведення до утримуваних для продажу враховують їхні документи",
+        visible_when(Condition::field_in(Self::F.accelerated, &["true"])),
+        facet = TAX
+    )]
+    pub accelerated_ended_on: Option<Date>,
+    /// An asset not meant for the business of the taxpayer (ПКУ пп. 138.3.2): no tax depreciation,
+    /// the differences of п. 138.1 абз. 5 and of the last paragraph of п. 138.2 at the disposal
+    /// (`non_production.rs`).
+    #[field(
+        label = "Невиробничий",
+        hint = "Об'єкт не призначений для використання в господарській діяльності (квартира чи автомобіль засновника): податкова амортизація не нараховується (пп. 138.3.2 ПКУ), під час продажу й ліквідації діють окремі різниці п. 138.1 і 138.2 ПКУ. Бухгалтерська амортизація не змінюється",
+        facet = CHARACTERISTICS
+    )]
+    pub non_production: Option<bool>,
+    #[field(
+        label = "Невиробничий з дати",
+        hint = "Дата документа, за яким об'єкт не призначений для господарської діяльності: для щойно придбаного — дата введення в експлуатацію або раніше, для переведеного з виробничих — дата переведення. Податкова амортизація припиняється з наступного місяця",
+        visible_when(Condition::field_in(Self::F.non_production, &["true"])),
+        required_when(Condition::field_in(Self::F.non_production, &["true"])),
+        facet = CHARACTERISTICS
+    )]
+    pub non_production_from: Option<Date>,
 }
 
 /// A row of the estimate history (`estimateHistory`, read-only): the estimates in effect from
@@ -280,32 +320,6 @@ pub struct EstimateRow {
     #[field(label = "Ліквідаційна вартість (податковий облік)", read_only)]
     pub tax_residual_value: Option<Amount>,
 }
-
-/// A row of the depreciation cost address history (`expenseHistory`, read-only): the address in
-/// effect from `validFrom` (the original one if blank). Written by the server
-/// (`expense_history::track`).
-#[derive(DocFields, Debug, Clone, PartialEq)]
-pub struct ExpenseRow {
-    #[field(
-        label = "Діє з місяця",
-        read_only,
-        hint = "Порожньо — первісна адреса; зміна діє з першого місяця, за який амортизацію ще не нараховано"
-    )]
-    pub valid_from: Option<Date>,
-    #[field(
-        label = "Рахунок витрат на амортизацію",
-        read_only,
-        meta = engine::assets::card::expense_address
-    )]
-    pub expense: Option<CostAddress>,
-}
-
-/// The table of the cost address history.
-pub const EXPENSE_HISTORY_TABLE: TableId<ExpenseRow> =
-    TableId::new(EXPENSE_HISTORY, || "Зміни рахунку витрат на амортизацію");
-
-/// The key of the cost address history in the data of the card.
-pub const EXPENSE_HISTORY: &str = "expenseHistory";
 
 /// The table of the estimate history.
 pub const HISTORY_TABLE: TableId<EstimateRow> =

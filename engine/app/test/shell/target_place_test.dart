@@ -4,7 +4,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/models/sections.dart';
 import 'package:oblik/core/models/target.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 import 'package:oblik/shell/target_place.dart';
 
 const _id = '0192f000-0000-7000-8000-00000000abcd';
@@ -192,6 +192,7 @@ void main() {
       _at(const AuditJournalTarget(entity: 'DOCUMENT', entityId: _id)),
       AppRoutes.auditJournal(entity: 'DOCUMENT', entityId: _id),
     );
+    expect(_at(const ServiceTarget('crm')), '/admin/services/crm');
   });
 
   test('a processor opens as the section page runs it: its screen, else the '

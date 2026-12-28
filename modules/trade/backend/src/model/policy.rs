@@ -7,7 +7,7 @@
 //! under state regulation, gas for the population, electricity priced on the market), and a row
 //! of the document claims its exemption itself (`minBaseExempt`). The law has no general switch,
 //! so the policy has none either: the minimum base applies to every VAT payer
-//! (`engine::vat::min_base::enabled`). Checked against the redaction of 01.11.2026.
+//! (`module_sdk_ledger::vat::min_base::enabled`). Checked against the redaction of 01.11.2026.
 
 //!
 //!
@@ -22,10 +22,10 @@
 //! 29.01.2024 and «зупиняється» from 30.01.2024 and do not say how the rest of the period is
 //! counted ([`LimitationCounting`]).
 
-use engine::app::{Policy, PolicyEntry};
-use engine::policy::PolicySection;
-use engine::prelude::*;
-use engine::typed::{DocFields, FieldEnum};
+use module_sdk_ledger::app::{Policy, PolicyEntry};
+use module_sdk_ledger::policy::PolicySection;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, FieldEnum};
 
 /// Option of how the limitation period of a debt is counted after the quarantine and the
 /// martial law ([`LimitationCounting`]).
@@ -74,12 +74,14 @@ pub enum SoldPart {
 
 /// The values removed from the options of the section: a stored record reads the legal code,
 /// `policy.set` writes it with a warning.
-pub const RETIRED: &[engine::policy::RetiredValue] = &[engine::policy::RetiredValue {
-    path: "purchaseAdjustmentSoldPart",
-    from: "OTHER_INCOME",
-    to: "COST_STORNO",
-    why: "зміна ціни вже проданого товару зменшує собівартість реалізації червоним сторно, а не визнається іншим операційним доходом (НП(С)БО 9 п. 9)",
-}];
+pub const RETIRED: &[module_sdk_ledger::policy::RetiredValue] = &[
+    module_sdk_ledger::policy::RetiredValue {
+        path: "purchaseAdjustmentSoldPart",
+        from: "OTHER_INCOME",
+        to: "COST_STORNO",
+        why: "зміна ціни вже проданого товару зменшує собівартість реалізації червоним сторно, а не визнається іншим операційним доходом (НП(С)БО 9 п. 9)",
+    },
+];
 
 /// The `trade` section of the accounting policy: its options are clauses 3.1 and 3.2 of the order,
 /// numbered and not printed (settings of the organization, not elements of the accounting policy,
@@ -146,7 +148,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     fn policy(section: Value) -> AccountingPolicy {
         let mut p = AccountingPolicy::default();
@@ -200,8 +202,8 @@ mod tests {
         assert_eq!(names, [LIMITATION_COUNTING_OPTION, SOLD_PART_OPTION]);
         assert!(uses.iter().all(|(_, u)| matches!(
             u,
-            engine::policy::OptionUse::Form {
-                class: engine::policy::OptionClass::OrgSetting,
+            module_sdk_ledger::policy::OptionUse::Form {
+                class: module_sdk_ledger::policy::OptionClass::OrgSetting,
                 setup: false,
                 group: false,
                 ..

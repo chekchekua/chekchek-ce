@@ -20,15 +20,23 @@
 //! item; a sale line without it is not qualified and is named in a notice. Not counted at all are
 //! the other operating income (71x except royalties), the financial and other income (72x–74x) and
 //! the exchange differences (714).
+//!
+//! The months of the period before the start of the books ([`super::before_books`]) are a part of
+//! the total income as well. Their turnovers come from the document «Обороти до початку обліку» by
+//! the same rule. An income of theirs without the kind of activity is not known to be qualified or
+//! not, so with it, or without the turnovers, the share is not determined
+//! ([`ShareVerdict::Open`]).
 
 use std::collections::BTreeMap;
 
 use crate::payroll::model::norms as keys;
+use crate::payroll::queries::diia::before_books::{BeforeBooks, IncomeBefore, before_books};
 use chrono::NaiveDate;
-use engine::gl::{CorrDetailRow, CorrQuery};
-use engine::prelude::*;
-use engine::typed::{CatalogFields, TypedRow};
-use kernel::{Exact, Percent, Rounding, Share};
+use module_sdk_ledger::gl::{CorrDetailRow, CorrQuery};
+use module_sdk_ledger::kernel::{Exact, Percent, Rounding, Share};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{CatalogFields, TypedRow};
+use module_sdk_ledger::year_frame::PreStartData;
 
 /// The field of the item and of the income item «Дія Сіті: вид діяльності» (ч. 4 ст. 5 Закону
 /// № 1667-IX), added by the extensions of the area ([`DiiaActivityOfItem`],
@@ -118,6 +126,7 @@ pub struct DiiaActivityOfItem {
         protected,
         label = "Дія Сіті: вид діяльності",
         ctor = enumeration(DIIA_ACTIVITIES),
+        meta = |f: module_sdk_ledger::meta::FieldMeta| f.applies(module_sdk_ledger::Visibility::flag(module_sdk_ledger::ProfileFlag::DiiaCityResident)),
         hint = "Для резидента Дія Сіті: чи дохід від реалізації — кваліфікований (ч. 4 ст. 5 Закону № 1667-IX); частка кваліфікованого доходу — не менше 90 % (п. 4 ч. 1 ст. 5)",
         facet = "Податки"
     )]
@@ -136,11 +145,21 @@ pub struct DiiaActivityOfIncomeItem {
     pub diia_activity: Option<String>,
 }
 
+/// What is known of the kind of activity of an income.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncomeKind {
+    /// The code from [`DIIA_ACTIVITIES`].
+    Activity(String),
+    /// Sold in the books without the kind of activity: not qualified, with a notice.
+    Unmarked,
+    /// Before the start of the books without the kind of activity: not known.
+    BeforeBooks,
+}
+
 /// The income of one kind of activity (or of the lines without a kind).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActivityIncome {
-    /// The code from [`DIIA_ACTIVITIES`], or `None` for the items without the field.
-    pub activity: Option<String>,
+    pub kind: IncomeKind,
     /// The net revenue (70x without VAT and the closing to 79).
     pub revenue: Amount,
     /// The royalties on 719.
@@ -152,18 +171,56 @@ impl ActivityIncome {
         self.revenue + self.royalty
     }
 
-    pub fn qualified(&self) -> bool {
-        self.activity.as_deref().is_some_and(is_qualified)
+    /// Whether the income is qualified, or `None` if it is not known.
+    pub fn qualified(&self) -> Option<bool> {
+        match &self.kind {
+            IncomeKind::Activity(code) => Some(is_qualified(code)),
+            IncomeKind::Unmarked => Some(false),
+            IncomeKind::BeforeBooks => None,
+        }
     }
 
     pub fn label(&self) -> String {
-        match &self.activity {
+        match &self.kind {
             // saturate: an optional value that was not entered means none (0 / empty), as the form
             // shows it
-            Some(code) => activity_label(code).unwrap_or(code).to_string(),
-            None => "Вид діяльності не вказано (вважається не кваліфікованим)".into(),
+            IncomeKind::Activity(code) => activity_label(code).unwrap_or(code).to_string(),
+            IncomeKind::Unmarked => {
+                "Вид діяльності не вказано (вважається не кваліфікованим)".into()
+            }
+            IncomeKind::BeforeBooks => {
+                "Дохід до початку обліку без виду діяльності (чи кваліфікований — не визначено)"
+                    .into()
+            }
         }
     }
+
+    /// The place of the line: the order of [`DIIA_ACTIVITIES`], then the lines without a kind.
+    fn order(&self) -> usize {
+        match &self.kind {
+            IncomeKind::Activity(code) => DIIA_ACTIVITIES
+                .iter()
+                .position(|(x, _)| x == code)
+                // saturate: an optional value that was not entered means none (0 / empty), as the
+                // form shows it
+                .unwrap_or(DIIA_ACTIVITIES.len()),
+            IncomeKind::Unmarked => DIIA_ACTIVITIES.len(),
+            IncomeKind::BeforeBooks => DIIA_ACTIVITIES.len() + 1,
+        }
+    }
+}
+
+/// What the program says about the requirement for the share.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShareVerdict {
+    /// The share in percent, rounded to hundredths (the report form has «___,__ відсотків»), and
+    /// whether the requirement is met.
+    Known { share: Percent, met: bool },
+    /// There is no total income.
+    NoIncome,
+    /// The income of these days before the start of the books is not known in full: the share is
+    /// not determined.
+    Open(BeforeBooks),
 }
 
 /// The share of the qualified income of a period.
@@ -173,17 +230,16 @@ pub struct QualifiedShare {
     pub to: NaiveDate,
     /// By kind of activity in the order of [`DIIA_ACTIVITIES`], the lines without a kind last.
     pub lines: Vec<ActivityIncome>,
+    /// The income known to be qualified.
     pub qualified: Amount,
     pub total: Amount,
-    /// The share in percent, rounded to hundredths (the report form has «___,__ відсотків»), or
-    /// `None` if there is no total income.
-    pub share: Option<Percent>,
+    pub verdict: ShareVerdict,
     /// The minimum share (90 %, `payroll.diia_min_qualified_share`).
     pub min_share: Share,
-    /// `None` if there is no total income.
-    pub ok: Option<bool>,
     /// The items sold without the kind of activity.
     pub unmarked: Vec<String>,
+    /// What the income before the start of the books has instead of an item with the kind of activity.
+    pub undetermined: Vec<String>,
 }
 
 /// The share of the qualified income of an organization from `from` to `to`.
@@ -193,12 +249,111 @@ pub fn qualified_share(
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<QualifiedShare> {
-    let mut by_kind: BTreeMap<Option<String>, ActivityIncome> = BTreeMap::new();
-    let mut unmarked: Vec<String> = Vec::new();
-    let mut kinds: BTreeMap<Option<Id>, Option<String>> = BTreeMap::new();
-    let mut kind_of = |id: Option<Id>, unmarked: &mut Vec<String>| -> Result<Option<String>> {
-        if let Some(k) = kinds.get(&id) {
-            return Ok(k.clone());
+    let mut income = Income::default();
+    income.add_sales(ctx, org, (from, to))?;
+    income.add_royalties(ctx, org, (from, to))?;
+    let mut before = before_books(ctx, org, from, to)?;
+    if let Some(IncomeBefore::Entered(data)) = before.as_ref().map(|b| &b.income) {
+        income.add_before_books(ctx, data)?;
+        // Every kind of activity is known: the days before the books are as those in the books.
+        before = before.filter(|_| !income.undetermined.is_empty());
+    }
+
+    let mut lines: Vec<ActivityIncome> = income.by_kind.into_values().collect();
+    lines.sort_by_key(ActivityIncome::order);
+    let total: Amount = lines.iter().map(ActivityIncome::total).sum();
+    let qualified: Amount = lines
+        .iter()
+        .filter(|l| l.qualified() == Some(true))
+        .map(ActivityIncome::total)
+        .sum();
+
+    // Before 01.01.2022 there is no regime of Дія Сіті: the norm is not in force.
+    let min_share = keys::DIIA_MIN_QUALIFIED_SHARE
+        .on(ctx, from)?
+        .ok_or_else(|| Error::business(keys::DIIA_BEFORE_2022))?;
+    let verdict = match before {
+        Some(days) => ShareVerdict::Open(days),
+        None => verdict_of(qualified, total, min_share),
+    };
+
+    Ok(QualifiedShare {
+        from,
+        to,
+        lines,
+        qualified,
+        total,
+        verdict,
+        min_share,
+        unmarked: sorted(income.unmarked),
+        undetermined: sorted(income.undetermined),
+    })
+}
+
+/// The share of an income known in full against the minimum.
+fn verdict_of(qualified: Amount, total: Amount, min_share: Share) -> ShareVerdict {
+    if !total.is_positive() {
+        return ShareVerdict::NoIncome;
+    }
+    ShareVerdict::Known {
+        // The percent to the hundredths, a half away from zero (the form: «___,__ відсотків»).
+        share: Percent::new(
+            Rounding::Kopeck
+                .apply(qualified.decimal() * Percent::HUNDRED.value() / total.decimal()),
+        ),
+        // The requirement is compared on the exact share, the rounding is of the form only.
+        met: qualified.exact() >= total.exact() * Exact::new(min_share.value()),
+    }
+}
+
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The turnover of an income account but for its closing to the financial results.
+fn revenue(r: &CorrDetailRow) -> Amount {
+    if r.corr
+        .starts_with(module_sdk_ledger::acc::FINANCIAL_RESULTS.code())
+    {
+        Amount::ZERO
+    } else {
+        r.cr - r.dr
+    }
+}
+
+/// The subject of a sale: the kind of activity of the item, or the name to show without it.
+#[derive(Debug, Clone)]
+enum Subject {
+    Activity(String),
+    NoActivity { name: String },
+}
+
+/// The income collected by its kind, with the names of what has no kind of activity.
+#[derive(Default)]
+struct Income {
+    by_kind: BTreeMap<IncomeKind, ActivityIncome>,
+    unmarked: Vec<String>,
+    undetermined: Vec<String>,
+    subjects: BTreeMap<Option<Id>, Subject>,
+}
+
+impl Income {
+    fn line(&mut self, kind: IncomeKind) -> &mut ActivityIncome {
+        self.by_kind
+            .entry(kind.clone())
+            .or_insert_with(|| ActivityIncome {
+                kind,
+                revenue: Amount::ZERO,
+                royalty: Amount::ZERO,
+            })
+    }
+
+    /// The subject of a sale by the first subconto of 70.
+    fn subject(&mut self, ctx: &ReadCtx<'_>, id: Option<Id>) -> Result<Subject> {
+        if let Some(known) = self.subjects.get(&id) {
+            return Ok(known.clone());
         }
         let item = match id {
             Some(id) => ctx.catalog_item_opt(&id)?,
@@ -209,121 +364,113 @@ pub fn qualified_share(
             .map(|i| i.data.text_at(DiiaActivityOfItem::F.diia_activity))
             .transpose()?
             .filter(|c| !c.is_empty());
-        if code.is_none() {
-            unmarked.push(
-                item.map(|i| i.name)
-                    // saturate: text for the user: a missing value shows as empty text
-                    .unwrap_or_else(|| "рядки без номенклатури".into()),
-            );
+        let subject = match (code, item) {
+            (Some(code), _) => Subject::Activity(code),
+            (None, Some(item)) => Subject::NoActivity { name: item.name },
+            (None, None) => Subject::NoActivity {
+                name: "рядки без номенклатури".into(),
+            },
+        };
+        self.subjects.insert(id, subject.clone());
+        Ok(subject)
+    }
+
+    /// The sales revenue of the books by the kind of the activity of the item sold.
+    fn add_sales(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        org: &Id,
+        (from, to): (NaiveDate, NaiveDate),
+    ) -> Result<()> {
+        let account = module_sdk_ledger::acc::SALES_REVENUE.code();
+        if ctx.account(account)?.is_none() {
+            return Ok(());
         }
-        kinds.insert(id, code.clone());
-        Ok(code)
-    };
-    let revenue = |r: &CorrDetailRow| {
-        if r.corr.starts_with(engine::acc::FINANCIAL_RESULTS.code()) {
-            Amount::ZERO
-        } else {
-            r.cr - r.dr
-        }
-    };
-    if ctx.account(engine::acc::SALES_REVENUE.code())?.is_some() {
-        for r in ctx.corr_turnovers_by_subconto(
-            org,
-            &CorrQuery::new(engine::acc::SALES_REVENUE.code(), from, to).by_subconto(1),
-        )? {
+        let query = CorrQuery::new(account, from, to).by_subconto(1);
+        for r in ctx.corr_turnovers_by_subconto(org, &query)? {
             let v = revenue(&r);
             if v.is_zero() {
                 continue;
             }
-            let item = engine::stored_id(r.sub[0].as_deref(), "аналітика рахунку доходу проводки")?;
-            let kind = kind_of(item, &mut unmarked)?;
-            by_kind
-                .entry(kind.clone())
-                .or_insert_with(|| ActivityIncome {
-                    activity: kind,
-                    revenue: Amount::ZERO,
-                    royalty: Amount::ZERO,
-                })
-                .revenue += v;
+            let kind = match self.subject(ctx, item_of(r.sub[0].as_deref())?)? {
+                Subject::Activity(code) => IncomeKind::Activity(code),
+                Subject::NoActivity { name } => {
+                    self.unmarked.push(name);
+                    IncomeKind::Unmarked
+                }
+            };
+            self.line(kind).revenue += v;
         }
+        Ok(())
     }
-    if ctx
-        .account(engine::acc::OTHER_OPERATING_INCOME_ITEMS.code())?
-        .is_some()
-    {
-        for r in ctx.corr_turnovers_by_subconto(
-            org,
-            &CorrQuery::new(engine::acc::OTHER_OPERATING_INCOME_ITEMS.code(), from, to)
-                .by_subconto(1),
-        )? {
-            let v = revenue(&r);
-            let what = "аналітика рахунку доходу проводки";
-            let Some(item) = engine::stored_id(r.sub[0].as_deref(), what)? else {
-                continue;
-            };
-            // An income item without the field is not a royalty.
-            let Some(kind) = ctx
-                .catalog_item_opt(&item)?
-                .map(|i| i.data.text_at(DiiaActivityOfIncomeItem::F.diia_activity))
-                .transpose()?
-                .filter(|c| !c.is_empty())
-            else {
-                continue;
-            };
-            if v.is_zero() {
-                continue;
+
+    /// The royalties of the books by the kind of the activity of the income item.
+    fn add_royalties(
+        &mut self,
+        ctx: &ReadCtx<'_>,
+        org: &Id,
+        (from, to): (NaiveDate, NaiveDate),
+    ) -> Result<()> {
+        let account = module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code();
+        if ctx.account(account)?.is_none() {
+            return Ok(());
+        }
+        let query = CorrQuery::new(account, from, to).by_subconto(1);
+        for r in ctx.corr_turnovers_by_subconto(org, &query)? {
+            self.add_royalty(ctx, r.sub[0].as_deref(), revenue(&r))?;
+        }
+        Ok(())
+    }
+
+    fn add_royalty(&mut self, ctx: &ReadCtx<'_>, sub: Option<&str>, v: Amount) -> Result<()> {
+        let Some(item) = item_of(sub)? else {
+            return Ok(());
+        };
+        let code = ctx
+            .catalog_item_opt(&item)?
+            .map(|i| i.data.text_at(DiiaActivityOfIncomeItem::F.diia_activity))
+            .transpose()?
+            .filter(|c| !c.is_empty());
+        // An income item without the field is not a royalty.
+        if let Some(code) = code.filter(|_| !v.is_zero()) {
+            self.line(IncomeKind::Activity(code)).royalty += v;
+        }
+        Ok(())
+    }
+
+    /// The turnovers «до початку обліку»: they have no corresponding accounts and no closing to 79,
+    /// so the net revenue of an item is Кт − Дт of 70.
+    fn add_before_books(&mut self, ctx: &ReadCtx<'_>, data: &PreStartData) -> Result<()> {
+        let mut sales: BTreeMap<Option<Id>, Amount> = BTreeMap::new();
+        for t in &data.turnovers {
+            let (sub, net) = (t.subs[0].as_deref(), t.cr - t.dr);
+            if t.account
+                .starts_with(module_sdk_ledger::acc::SALES_REVENUE.code())
+            {
+                *sales.entry(item_of(sub)?).or_insert(Amount::ZERO) += net;
+            } else if t
+                .account
+                .starts_with(module_sdk_ledger::acc::OTHER_OPERATING_INCOME_ITEMS.code())
+            {
+                self.add_royalty(ctx, sub, net)?;
             }
-            by_kind
-                .entry(Some(kind.clone()))
-                .or_insert_with(|| ActivityIncome {
-                    activity: Some(kind),
-                    revenue: Amount::ZERO,
-                    royalty: Amount::ZERO,
-                })
-                .royalty += v;
         }
+
+        for (item, net) in sales.into_iter().filter(|(_, net)| !net.is_zero()) {
+            let kind = match self.subject(ctx, item)? {
+                Subject::Activity(code) => IncomeKind::Activity(code),
+                Subject::NoActivity { name } => {
+                    self.undetermined.push(name);
+                    IncomeKind::BeforeBooks
+                }
+            };
+            self.line(kind).revenue += net;
+        }
+        Ok(())
     }
-    let order = |k: &Option<String>| -> usize {
-        k.as_deref()
-            .and_then(|c| DIIA_ACTIVITIES.iter().position(|(x, _)| *x == c))
-            // saturate: an optional value that was not entered means none (0 / empty), as the form
-            // shows it
-            .unwrap_or(DIIA_ACTIVITIES.len())
-    };
-    let mut lines: Vec<ActivityIncome> = by_kind.into_values().collect();
-    lines.sort_by_key(|l| order(&l.activity));
-    let total: Amount = lines.iter().map(ActivityIncome::total).sum();
-    let qualified: Amount = lines
-        .iter()
-        .filter(|l| l.qualified())
-        .map(ActivityIncome::total)
-        .sum();
-    // Before 01.01.2022 there is no regime of Дія Сіті: the norm is not in force.
-    let min_share = keys::DIIA_MIN_QUALIFIED_SHARE
-        .on(ctx, from)?
-        .ok_or_else(|| Error::business(keys::DIIA_BEFORE_2022))?;
-    // The percent to the hundredths, a half away from zero (the form: «___,__ відсотків»).
-    let share = total.is_positive().then(|| {
-        Percent::new(
-            Rounding::Kopeck
-                .apply(qualified.decimal() * Percent::HUNDRED.value() / total.decimal()),
-        )
-    });
-    // The requirement is compared on the exact share, the rounding is of the form only.
-    let ok = total
-        .is_positive()
-        .then(|| qualified.exact() >= total.exact() * Exact::new(min_share.value()));
-    unmarked.sort();
-    unmarked.dedup();
-    Ok(QualifiedShare {
-        from,
-        to,
-        lines,
-        qualified,
-        total,
-        share,
-        min_share,
-        ok,
-        unmarked,
-    })
+}
+
+/// The catalog item of the first subconto of an income account.
+fn item_of(sub: Option<&str>) -> Result<Option<Id>> {
+    module_sdk_ledger::stored_id(sub, "аналітика рахунку доходу проводки")
 }

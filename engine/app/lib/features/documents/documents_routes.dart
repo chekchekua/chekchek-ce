@@ -4,7 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/models/document.dart';
 import '../../core/ui/actions/push_page.dart';
 import '../../core/ui/unload_guard.dart';
-import '../../shell/routes.dart';
+import '../../core/routes.dart';
 import 'document_form_page/document_form_page.dart';
 import 'document_journal_page/document_journal_page.dart';
 import '../../core/ui/page_transition/page_transition.dart';

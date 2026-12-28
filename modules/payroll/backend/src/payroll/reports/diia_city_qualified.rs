@@ -3,15 +3,18 @@
 //! qualified and total income, and their share against 90 % (п. 4 ч. 1 ст. 5;
 //! [`crate::payroll::queries::diia::qualified`]).
 
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Ref, ReportParams};
-use engine::typed::{ReportRow, ReportRowValues, TypedRow};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Ref, ReportParams};
+use module_sdk_ledger::typed::{ReportRow, ReportRowValues, TypedRow};
 
 use crate::payroll::reports::common::read_params_dates;
 
-use crate::payroll::queries::diia::qualified::qualified_share;
-use crate::payroll::reports::diia_city_annual::{share_notice, unmarked_notice};
+use crate::payroll::queries::diia::qualified::{ActivityIncome, ShareVerdict, qualified_share};
+use crate::payroll::reports::diia_city_annual::notices::{
+    before_books_notice, share_notice, unmarked_notice,
+};
 use crate::payroll::rules::notices::PayrollReportNotice;
 
 /// Code of the report.
@@ -68,43 +71,42 @@ impl Report for QualifiedReport {
             "Дія Сіті: частка кваліфікованого доходу",
             format!(
                 "{} – {} (п. 4 ч. 1 ст. 5, ст. 1 ч. 1 п. 3, 5 Закону № 1667-IX)",
-                kernel::format_date_ua(from),
-                kernel::format_date_ua(to)
+                module_sdk_ledger::kernel::format_date_ua(from),
+                module_sdk_ledger::kernel::format_date_ua(to)
             ),
             QualifiedRow::columns(),
         );
-        for l in &s.lines {
-            result.rows.push(
-                ReportRow::new(0)
-                    .cell(C.label.name(), l.label())
-                    .amount(C.revenue.name(), l.revenue)
-                    .amount(C.royalty.name(), l.royalty)
-                    .amount(C.total.name(), l.total())
-                    .amount(
-                        C.qualified.name(),
-                        if l.qualified() {
-                            l.total()
-                        } else {
-                            Amount::ZERO
-                        },
-                    ),
-            );
-        }
+        result.rows.extend(s.lines.iter().map(line_row));
         let revenue: Amount = s.lines.iter().map(|l| l.revenue).sum();
         let royalty: Amount = s.lines.iter().map(|l| l.royalty).sum();
         result.totals.write(C.revenue, revenue);
         result.totals.write(C.royalty, royalty);
         result.totals.write(C.total, s.total);
         result.totals.write(C.qualified, s.qualified);
-        if let Some(share) = s.share {
+        if let ShareVerdict::Known { share, .. } = s.verdict {
             result
                 .totals
                 .put("share", share.value().normalize().to_string());
         }
         result.notice(share_notice(&s));
+        result.notices(before_books_notice(&s));
         result.notices(unmarked_notice(&s));
-        result.notice(engine::notice::Notice::new(PayrollReportNotice::ReportMethodNote, "Загальний дохід — чистий дохід від реалізації (обороти 70 без ПДВ і закриття на 79, як рядок 2000 ф. 2) і роялті на 719 за статтями доходів з ознакою «Дія Сіті: роялті від виду діяльності»; інші операційні, фінансові доходи й курсові різниці не враховуються. Висновок аудитора щодо частки програма не формує"));
+        result.notice(Notice::new(PayrollReportNotice::ReportMethodNote, "Загальний дохід — чистий дохід від реалізації (обороти 70 без ПДВ і закриття на 79, як рядок 2000 ф. 2) і роялті на 719 за статтями доходів з ознакою «Дія Сіті: роялті від виду діяльності»; інші операційні, фінансові доходи й курсові різниці не враховуються. Дохід року до початку обліку в програмі — з документа «Обороти до початку обліку». Висновок аудитора щодо частки програма не формує"));
         Ok(result)
+    }
+}
+
+/// The row of a kind of activity; an income of an unknown kind has no qualified amount, not a zero.
+fn line_row(l: &ActivityIncome) -> ReportRow {
+    let row = ReportRow::new(0)
+        .cell(C.label.name(), l.label())
+        .amount(C.revenue.name(), l.revenue)
+        .amount(C.royalty.name(), l.royalty)
+        .amount(C.total.name(), l.total());
+    match l.qualified() {
+        Some(true) => row.amount(C.qualified.name(), l.total()),
+        Some(false) => row.amount(C.qualified.name(), Amount::ZERO),
+        None => row,
     }
 }
 
@@ -112,10 +114,13 @@ impl Report for QualifiedReport {
 /// (the metadata do not place the type).
 pub(crate) fn placements() -> [Placement; 2] {
     [
-        Placement::new("payroll", "reports", 97)
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+        Placement::new("payroll", "reports", 97).visible(Visibility::flag(
+            module_sdk_ledger::ProfileFlag::DiiaCityResident,
+        )),
         Placement::new("reporting", "regulatory", 26)
             .label("Дія Сіті: частка кваліфікованого доходу")
-            .visible(Visibility::flag(engine::ProfileFlag::DiiaCityResident)),
+            .visible(Visibility::flag(
+                module_sdk_ledger::ProfileFlag::DiiaCityResident,
+            )),
     ]
 }

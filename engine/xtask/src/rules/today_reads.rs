@@ -22,7 +22,7 @@
 //!
 //! Reads the production units of `mod-*` and `engine::accounting`.
 
-use super::{Gate, Pending, Rule, Violation, Z4, Z5, Z6, ident};
+use super::{Gate, Rule, Violation, ident};
 use crate::lexer::Token;
 use crate::workspace::Input;
 
@@ -34,16 +34,8 @@ pub const RULE: Rule = Rule {
             (`norm.on(ctx, ctx.today())`) or as the default of an empty date \
             (`unwrap_or_else(|| ctx.today())`) — the date of the operation.",
     run,
-    gate: Gate::AllBut(PENDING),
+    gate: Gate::Everywhere,
 };
-
-const PENDING: &[Pending] = &[
-    Pending::zone("modules/assets/backend/", Z6),
-    Pending::zone("modules/finance/backend/", Z6),
-    Pending::zone("modules/localtax/backend/", Z6),
-    Pending::zone("modules/payroll/backend/", Z4),
-    Pending::zone("modules/vat/backend/", Z5),
-];
 
 /// The folders that hold views of «now» (see the module comment).
 const VIEWS: &[&str] = &[

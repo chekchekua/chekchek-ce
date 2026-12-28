@@ -1,6 +1,6 @@
-//! The parts of the demo templates that this module writes (`engine::demo`): the profit tax (the
-//! previous year's payable on the opening date, with its payments left due for the cash module,
-//! `TaxDue`) and the capital withdrawal tax on the dividends of `demo_it_diia`, entered «на
+//! The parts of the demo templates that this module writes (`module_sdk_ledger::demo`): the profit
+//! tax (the previous year's payable on the opening date, with its payments left due for the cash
+//! module, `TaxDue`) and the capital withdrawal tax on the dividends of `demo_it_diia`, entered «на
 //! підставі» each payment of them (the accrual is a document of the finance module). The month
 //! parts span several years: in a volume database the later years pay the profit tax that the
 //! closing accrued, quarter by quarter.
@@ -12,13 +12,15 @@
 //! заборгованості» lists the debts overdue by more than 90 days, and the closing of the quarter
 //! reserves them (step `closing.doubtful_debts_reserve`, Дт 944 Кт 38).
 
-use engine::acc;
-use engine::core_docs::AccountLine;
-use engine::demo::{Demo, DemoPart, TaxDue};
-use engine::kinds::{Counterparty, Tax};
-use engine::prelude::*;
-use engine::settlements::aging::aged_receivables;
-use engine::typed::{Body, FieldSet, Kind, Ref, SubcontoValue, TableSet, Tables, TypedRow};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_docs::AccountLine;
+use module_sdk_ledger::demo::{Demo, DemoPart, TaxDue};
+use module_sdk_ledger::kinds::{Counterparty, Tax};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::aging::aged_receivables;
+use module_sdk_ledger::typed::{
+    Body, FieldSet, Kind, Ref, SubcontoValue, TableSet, Tables, TypedRow,
+};
 use serde::Serialize;
 
 use crate::documents::CapitalWithdrawal;
@@ -26,6 +28,7 @@ use crate::documents::doubtful_debt_assessment::{
     AssessmentHeader, AssessmentTables, DOUBTFUL_ASSESSMENT, DebtRow,
 };
 use crate::model::policy::{ClosingPolicy, DoubtfulDebts, DoubtfulMethod, ReviewPeriod};
+use crate::queries::profit_tax_regime::set_prior_income;
 
 /// Builds the JSON of a header from its structure.
 fn header_json<H: FieldSet>(h: &H) -> Value {
@@ -86,7 +89,7 @@ pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
             "",
             70,
             "Податок на прибуток попереднього року на початок року",
-            |d| opening_row(d, 36_000),
+            trade_opening,
         ),
         DemoPart::month(
             "",
@@ -149,6 +152,15 @@ fn owe_profit_tax(demo: &mut Demo<'_, '_>, day: u32, due: Amount) -> Result<()> 
         let tax = demo.predefined(Tax::PROFIT_TAX)?;
         demo.owe(TaxDue::new(date, bank, tax, due)?);
     }
+    Ok(())
+}
+
+/// `demo_trade`: the profit tax of the previous year not paid yet and the income of that year, by
+/// which the payer is annual (below 40 млн грн, ПКУ п. 137.5).
+fn trade_opening(demo: &mut Demo<'_, '_>) -> Result<()> {
+    opening_row(demo, 36_000)?;
+    let (org, year) = (demo.org, demo.story_year() - 1);
+    set_prior_income(demo.ctx, &org, year, Some(Amount::from_int(4_200_000)))?;
     Ok(())
 }
 
@@ -218,7 +230,7 @@ fn accrued_in_quarter(demo: &mut Demo<'_, '_>, quarter_end: Period) -> Result<Am
 /// = 150 000.00 → 13 500.00 (Дт 981 Кт 641).
 fn it_diia_capital_withdrawal(demo: &mut Demo<'_, '_>) -> Result<()> {
     for payment in demo.list("payment.dividends") {
-        let id = engine::demo::id_in(&payment)?;
+        let id = module_sdk_ledger::demo::id_in(&payment)?;
         let draft = demo.based_on(CapitalWithdrawal::CODE, id)?;
         demo.post_json(draft)?;
     }
@@ -313,12 +325,18 @@ fn doubtful_debts(demo: &mut Demo<'_, '_>) -> Result<()> {
     let header = AssessmentHeader {
         basis: Some(format!(
             "Наказ про інвентаризацію розрахунків з дебіторами на {}",
-            kernel::format_date_ua(on)
+            module_sdk_ledger::kernel::format_date_ua(on)
         )),
     };
     // The commission: the employee records of the organization working on the date.
-    let commission =
-        engine::people::working_commission(&demo.ctx.read(), &demo.org, &[], None, on, 3)?;
+    let commission = module_sdk_ledger::people::working_commission(
+        &demo.ctx.read(),
+        &demo.org,
+        &[],
+        None,
+        on,
+        3,
+    )?;
     demo.post(
         DOUBTFUL_ASSESSMENT,
         on,

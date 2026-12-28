@@ -5,31 +5,39 @@
 //!   послуг (крім роялті), придбаного (придбаних) … у платників єдиного податку протягом
 //!   податкового (звітного) року, в розмірі, що перевищує 20 відсотків суми витрат від будь-якої
 //!   діяльності, визначених за показниками Звіту про фінансові результати … за попередній річний
-//!   звітний період»: the **purchases** ([`SingleTaxSettlements::purchases`], РІ 3.1.15);
+//!   звітний період»: the **purchases** ([`purchases`], РІ 3.1.15);
 //! * пп. 141.9¹.2.12, 135.2.1.15 ПКУ (a resident on the special conditions): «коштів та/або
 //!   вартості майна (крім податку на додану вартість, якщо він застосовується), виплачених
 //!   (переданого) у зв'язку з придбанням майна, робіт, послуг (крім роялті) у платників єдиного
 //!   податку протягом податкового (звітного) року в розмірі, що перевищує 20 відсотків суми витрат
-//!   …»: the **payments** ([`SingleTaxSettlements::payments`], рядок 33 додатка ДІЯ).
+//!   …»: the **payments** ([`payments_base`], рядок 33 додатка ДІЯ).
 //!
 //! The expenses «від будь-якої діяльності» are those of «операційною, фінансовою та інвестиційною
 //! діяльністю» (абз. 1 of both): line 2285 of form 2-м without the profit tax 2300. They are the
-//! previous year's figure from the single provider ([`engine::year_frame::prior_year::figure`]: the
-//! ledger, the comparatives of the statements or a value entered, with its source). An unknown
-//! figure is never read as «zero, so a new resident»: only a legal entity «зареєстровані протягом
-//! звітного (податкового) року (новостворені)» (абз. 2 of both) takes the expenses of the current
-//! year, by the date of its state registration on the organization card (`stateRegistrationDate`).
-//! A figure the program does not know leaves the limit unknown and says so
-//! ([`ExpensesBasis::Unknown`]).
+//! previous year's figure from the single provider
+//! ([`module_sdk_ledger::year_frame::prior_year::figure`]: the ledger, the comparatives of the
+//! statements or a value entered, with its source). An unknown figure is never read as «zero, so a
+//! new resident»: only a legal entity «зареєстровані протягом звітного (податкового) року
+//! (новостворені)» (абз. 2 of both) takes the expenses of the current year, by the date of its
+//! state registration on the organization card (`stateRegistrationDate`). A figure the program does
+//! not know leaves the limit unknown and says so ([`ExpensesBasis::Unknown`]).
+
+use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::core_catalogs::{CounterpartyData, CounterpartyTaxSystem, OrganizationData};
-use engine::kinds::Organization;
-use engine::prelude::*;
-use engine::typed::{Kind, TypedRow};
-use engine::year_frame::{PriorColumn, YearFrame, prior_year};
-use kernel::{PriorYearSource, Rounding, Share};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyTaxSystem, OrganizationData};
+use module_sdk_ledger::gl::{CorrDetailRow, CorrQuery};
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kernel::{PriorYearSource, Rounding, Share};
+use module_sdk_ledger::kinds::Organization;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::registers::MovementQuery;
+use module_sdk_ledger::registers::vat_events::{VatDirection, VatEventKind, VatEventRecord};
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{Kind, RegisterRecord as _, TypedRow};
+use module_sdk_ledger::vat::payment::paid_base;
+use module_sdk_ledger::year_frame::{PriorColumn, YearFrame, prior_year};
 use serde::Serialize;
 
 use crate::domain::format::money;
@@ -37,8 +45,8 @@ use crate::ports::income_statement;
 
 /// Settlement accounts of the purchases from suppliers (Інструкція № 291: 63, 685).
 const PURCHASE_ACCOUNTS: &[&str] = &[
-    engine::acc::SUPPLIERS_GROUP.code(),
-    engine::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::acc::SUPPLIERS_GROUP.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
 ];
 /// Prepayments issued to a supplier (Інструкція № 291: 371) are payments too.
 const PREPAYMENTS: &str = acc::ADVANCES_ISSUED.code();
@@ -47,75 +55,73 @@ const PREPAYMENTS: &str = acc::ADVANCES_ISSUED.code();
 /// the settlements themselves and the opening balances (00: a debt of the previous year, not a
 /// purchase of this one).
 const NOT_PURCHASE_CORR: &[&str] = &[
-    engine::acc::OPENING_BALANCES.code(),
-    engine::acc::CASH.code(),
-    engine::acc::BANK_ACCOUNTS.code(),
-    engine::acc::OTHER_FUNDS.code(),
-    engine::acc::TAXES.code(),
-    engine::acc::TAX_CREDIT.code(),
-    engine::acc::SUPPLIERS_GROUP.code(),
-    engine::acc::OTHER_CREDITORS.code(),
-    engine::acc::OTHER_DEBTORS_GROUP.code(),
+    module_sdk_ledger::acc::OPENING_BALANCES.code(),
+    module_sdk_ledger::acc::CASH.code(),
+    module_sdk_ledger::acc::BANK_ACCOUNTS.code(),
+    module_sdk_ledger::acc::OTHER_FUNDS.code(),
+    module_sdk_ledger::acc::TAXES.code(),
+    module_sdk_ledger::acc::TAX_CREDIT.code(),
+    module_sdk_ledger::acc::SUPPLIERS_GROUP.code(),
+    module_sdk_ledger::acc::OTHER_CREDITORS.code(),
+    module_sdk_ledger::acc::OTHER_DEBTORS_GROUP.code(),
 ];
 /// Corresponding accounts of a debit of 63 / 685 / 371 that pay the supplier: cash and the
 /// bank (пп. 137.10.4.1 ПКУ).
 const PAYMENT_CORR: &[&str] = &[
-    engine::acc::CASH.code(),
-    engine::acc::BANK_ACCOUNTS.code(),
-    engine::acc::OTHER_FUNDS.code(),
+    module_sdk_ledger::acc::CASH.code(),
+    module_sdk_ledger::acc::BANK_ACCOUNTS.code(),
+    module_sdk_ledger::acc::OTHER_FUNDS.code(),
 ];
 /// The tax credit of VAT among the purchases (641, 644): the VAT of a supplier on the single tax
 /// who is a VAT payer.
-const VAT_CORR: &[&str] = &[engine::acc::TAXES.code(), engine::acc::TAX_CREDIT.code()];
+const VAT_CORR: &[&str] = &[
+    module_sdk_ledger::acc::TAXES.code(),
+    module_sdk_ledger::acc::TAX_CREDIT.code(),
+];
 
-/// The settlements with the payers of the single tax for a period.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SingleTaxSettlements {
-    /// The value of the purchases without VAT (Кт 63, 685 against anything but cash, VAT, the
-    /// settlements and the opening balances).
-    pub purchases: Amount,
-    /// The payments without VAT (Дт 63, 685, 371 against cash; for a supplier with VAT in its
-    /// purchases, the payment less its share of VAT, a provisional decision).
-    pub payments: Amount,
-    /// The VAT taken out of the payments by that estimate.
-    pub payments_vat: Amount,
+/// What the ledger says of one supplier for a period.
+#[derive(Default)]
+struct Party {
+    /// The value of the purchases without VAT.
+    purchases: Amount,
+    /// The VAT of the purchases (Дт 641, 644).
+    vat: Amount,
+    /// The money paid less the money returned, by document.
+    money: BTreeMap<Id, Amount>,
 }
 
-/// The settlements of `org` with the counterparties whose card says «єдиний податок» (any group)
+impl Party {
+    /// Adds a turnover of `account` with the supplier.
+    fn add(&mut self, account: &str, r: &CorrDetailRow) {
+        let starts = |list: &[&str]| list.iter().any(|c| r.corr.starts_with(c));
+        if let (true, Some(document)) = (starts(PAYMENT_CORR), r.recorder) {
+            *self.money.entry(document).or_default() += r.dr - r.cr;
+        }
+        if account == PREPAYMENTS {
+            return;
+        }
+        if starts(VAT_CORR) {
+            self.vat += r.cr - r.dr;
+        } else if !starts(NOT_PURCHASE_CORR) {
+            self.purchases += r.cr - r.dr;
+        }
+    }
+}
+
+/// The turnovers of `org` with the counterparties whose card says «єдиний податок» (any group)
 /// for `from..=to`. The program does not tell apart the status of the supplier on the date of a
 /// prepayment (абз. 3) or the royalties (Обмеження).
-pub fn settlements(
-    ctx: &dyn engine::PostingReads,
+fn parties(
+    ctx: &dyn PostingReads,
     org: &Id,
     from: NaiveDate,
     to: NaiveDate,
-) -> Result<SingleTaxSettlements> {
-    #[derive(Default)]
-    struct Party {
-        purchases: Amount,
-        vat: Amount,
-        payments: Amount,
-    }
-    let mut single: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    let mut parties: std::collections::BTreeMap<String, Party> = std::collections::BTreeMap::new();
-    let mut is_single = |cp: &str| -> Result<bool> {
-        if let Some(v) = single.get(cp) {
-            return Ok(*v);
-        }
-        // The subconto of 631 / 632 / 371 is a counterparty id (the chart): a damaged one is an
-        // error of the books, as a failed read of the card.
-        let id = Id::parse(cp).map_err(|e| {
-            Error::internal(format!(
-                "аналітика «Контрагенти» — «{cp}», а не код контрагента: {e}"
-            ))
-        })?;
-        let v = match ctx.catalog_item_opt(&id)? {
-            Some(i) => is_single_tax(&i)?,
-            None => false,
-        };
-        single.insert(cp.to_string(), v);
-        Ok(v)
+) -> Result<BTreeMap<Id, Party>> {
+    let mut suppliers = Suppliers {
+        ctx,
+        single: BTreeMap::new(),
     };
+    let mut parties: BTreeMap<Id, Party> = BTreeMap::new();
     let accounts = PURCHASE_ACCOUNTS
         .iter()
         .chain(std::iter::once(&PREPAYMENTS));
@@ -123,45 +129,225 @@ pub fn settlements(
         if ctx.account(account)?.is_none() {
             continue;
         }
-        let q = engine::gl::CorrQuery::new(account, from, to).by_subconto(1);
+        let q = CorrQuery::new(account, from, to)
+            .by_subconto(1)
+            .by_recorder();
         for r in ctx.corr_turnovers_by_subconto(org, &q)? {
-            let Some(cp) = r.sub[0].clone() else { continue };
-            if r.corr.is_empty() || !is_single(&cp)? {
-                continue;
-            }
-            let p = parties.entry(cp).or_default();
-            let starts = |list: &[&str]| list.iter().any(|c| r.corr.starts_with(c));
-            if starts(PAYMENT_CORR) {
-                p.payments += r.dr - r.cr;
-            }
-            if *account == PREPAYMENTS {
-                continue;
-            }
-            if starts(VAT_CORR) {
-                p.vat += r.cr - r.dr;
-            } else if !starts(NOT_PURCHASE_CORR) {
-                p.purchases += r.cr - r.dr;
+            if let Some(supplier) = suppliers.on_single_tax(&r)? {
+                parties.entry(supplier).or_default().add(account, &r);
             }
         }
     }
-    let mut out = SingleTaxSettlements::default();
-    for p in parties.values() {
-        out.purchases += p.purchases;
-        // «крім податку на додану вартість, якщо він застосовується» (пп. 135.2.1.15): the payment
-        // to a supplier who charged VAT is taken without its share of VAT, which is the share of
-        // the VAT in what was bought from them in the period (unverified; the payment may settle a
-        // purchase of another period).
-        let gross = p.purchases + p.vat;
-        let vat_share = (p.vat > Amount::ZERO && gross > p.vat)
-            .then(|| Share::of(p.vat.exact(), gross.exact()))
-            .flatten()
-            .and_then(std::result::Result::ok);
-        let vat = match vat_share {
-            Some(share) => p.payments.part(share, Rounding::Kopeck),
-            None => Amount::ZERO,
+    Ok(parties)
+}
+
+/// The counterparties of the settlement accounts and whether each pays the single tax.
+struct Suppliers<'a> {
+    ctx: &'a dyn PostingReads,
+    single: BTreeMap<Id, bool>,
+}
+
+impl Suppliers<'_> {
+    /// The supplier of the turnover, when it is a payer of the single tax.
+    fn on_single_tax(&mut self, r: &CorrDetailRow) -> Result<Option<Id>> {
+        let Some(cp) = r.sub[0].as_deref().filter(|_| !r.corr.is_empty()) else {
+            return Ok(None);
         };
-        out.payments += p.payments - vat;
-        out.payments_vat += vat;
+        // The subconto of 631 / 632 / 371 is a counterparty id (the chart): a damaged one is an
+        // error of the books, as a failed read of the card.
+        let id = Id::parse(cp).map_err(|e| {
+            Error::internal(format!(
+                "аналітика «Контрагенти» — «{cp}», а не код контрагента: {e}"
+            ))
+        })?;
+        if let Some(single) = self.single.get(&id) {
+            return Ok(single.then_some(id));
+        }
+        let single = match self.ctx.catalog_item_opt(&id)? {
+            Some(card) => is_single_tax(&card)?,
+            None => false,
+        };
+        self.single.insert(id, single);
+        Ok(single.then_some(id))
+    }
+}
+
+/// The value of the purchases of `org` from the payers of the single tax without VAT (Кт 63, 685
+/// against anything but cash, VAT, the settlements and the opening balances), пп. 140.5.17.
+pub fn purchases(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Amount> {
+    Ok(parties(ctx, org, from, to)?
+        .values()
+        .map(|p| p.purchases)
+        .sum())
+}
+
+/// The money paid to one supplier who charges VAT: what the documents named by the payments say of
+/// its VAT, and the rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PaidMoney {
+    /// Paid for the goods and services of a document the payment names.
+    named: Amount,
+    /// The VAT of those goods and services.
+    named_vat: Amount,
+    /// Paid under a contract, by a payment that names no document.
+    other: Amount,
+}
+
+/// The VAT in the money paid to a supplier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct VatOfMoney {
+    /// By the documents paid.
+    exact: Amount,
+    /// An estimate for the payments that name no document.
+    estimated: Amount,
+}
+
+impl PaidMoney {
+    /// The VAT of the money, when the period's purchases from the supplier are `purchases` without
+    /// VAT and `vat`. A payment for the goods of a document has the VAT of these goods. A payment
+    /// that names no document pays, in the program's estimate, for what the documents leave
+    /// unpaid, at the share of VAT in it, so that a supplier paid in full gives the VAT of its
+    /// purchases. The law gives no rule for such a payment (a provisional decision).
+    fn vat(self, purchases: Amount, vat: Amount) -> VatOfMoney {
+        let all = purchases + vat;
+        let left = all - self.named;
+        let (part, whole) = if left > Amount::ZERO {
+            ((vat - self.named_vat).max_of(Amount::ZERO), left)
+        } else {
+            (vat, all)
+        };
+        VatOfMoney {
+            exact: self.named_vat,
+            estimated: share_of(self.other, part, whole),
+        }
+    }
+}
+
+/// The part of `money` at the share `part` / `whole`. Nothing but VAT in `whole` (a payment of
+/// another year took the rest) is no share of a supply, so the money has no VAT.
+fn share_of(money: Amount, part: Amount, whole: Amount) -> Amount {
+    if !part.is_positive() || whole <= part {
+        return Amount::ZERO;
+    }
+    match Share::of(part.exact(), whole.exact()) {
+        Some(Ok(share)) => money.part(share, Rounding::Kopeck),
+        Some(Err(_)) | None => Amount::ZERO,
+    }
+}
+
+/// The payments to the payers of the single tax for a period.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SingleTaxPayments {
+    /// The payments without VAT (Дт 63, 685, 371 against cash).
+    amount: Amount,
+    vat: Amount,
+    /// The part of `vat` that is an estimate ([`PaidMoney::vat`]).
+    vat_estimated: Amount,
+}
+
+/// The payments of `org` to the payers of the single tax, without the VAT in them. The VAT is
+/// taken out only here: «крім податку на додану вартість, якщо він застосовується» (пп.
+/// 135.2.1.15) read as said of the money too (a provisional decision).
+fn payments(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<SingleTaxPayments> {
+    let parties = parties(ctx, org, from, to)?;
+    let events = payment_vat(ctx, org, from, to)?;
+    let mut out = SingleTaxPayments::default();
+    for (supplier, p) in &parties {
+        let money: Amount = p.money.values().copied().sum();
+        let events = events.get(supplier);
+        let vat = if p.vat.is_positive() || events.is_some() {
+            paid_money(ctx, supplier, &p.money, events)?.vat(p.purchases, p.vat)
+        } else {
+            VatOfMoney::default()
+        };
+        let whole = vat.exact + vat.estimated;
+        out.amount += money - whole;
+        out.vat += whole;
+        out.vat_estimated += vat.estimated;
+    }
+    Ok(out)
+}
+
+/// The VAT of payments by document.
+type VatByDocument = BTreeMap<Id, Amount>;
+
+/// The VAT of the payments to each supplier: the first events of the tax credit (п. 198.2
+/// ПКУ), which the money documents compute at the rates of the goods paid for. A payment without
+/// VAT writes no event.
+fn payment_vat(
+    ctx: &dyn PostingReads,
+    org: &Id,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<BTreeMap<Id, VatByDocument>> {
+    let event = VatEventRecord::F;
+    let q = MovementQuery::new(VatEventRecord::CODE, *org)
+        .after(MomentBound::start_of_day(from))
+        .through(MomentBound::end_of_day(to))
+        .filter(
+            DimFilter::new()
+                .eq(event.direction.name(), VatDirection::In.code())
+                .eq(event.event.name(), VatEventKind::Payment.code()),
+        );
+    let mut out: BTreeMap<Id, VatByDocument> = BTreeMap::new();
+    for m in ctx.movements(&q)? {
+        let record = VatEventRecord::from_movement(&m)?;
+        let Some(supplier) = record.counterparty else {
+            continue;
+        };
+        let vat = record.vat_amount;
+        let documents = out.entry(supplier.id()).or_default();
+        *documents.entry(m.recorder_id).or_default() += if m.sign < 0 { -vat } else { vat };
+    }
+    Ok(out)
+}
+
+/// Splits the money of a supplier by whether its document names what it pays for (the supplier's
+/// invoice or the receipt). Money returned has the VAT of its own event, at the rates of the
+/// advance returned, when some of the payments name their documents.
+fn paid_money(
+    ctx: &dyn PostingReads,
+    supplier: &Id,
+    money: &BTreeMap<Id, Amount>,
+    events: Option<&VatByDocument>,
+) -> Result<PaidMoney> {
+    let vat_of = |document: &Id| match events.and_then(|e| e.get(document)) {
+        Some(vat) => *vat,
+        None => Amount::ZERO,
+    };
+    let mut out = PaidMoney::default();
+    let mut returned = Vec::new();
+    for (document, amount) in money {
+        if amount.is_negative() {
+            returned.push((document, *amount));
+            continue;
+        }
+        let payment = ctx.document(document)?;
+        if paid_base(ctx, &payment, Side::Supplier, supplier)?.is_some() {
+            out.named += *amount;
+            out.named_vat += vat_of(document);
+        } else {
+            out.other += *amount;
+        }
+    }
+    let named = !out.named.is_zero();
+    for (document, amount) in returned {
+        if named {
+            out.named += amount;
+            out.named_vat += vat_of(document);
+        } else {
+            out.other += amount;
+        }
     }
     Ok(out)
 }
@@ -253,13 +439,11 @@ impl SingleTaxLimit {
 
     /// The text about an unknown limit; `None` if the limit is known.
     pub fn unknown_text(&self, year: i32, amount: Amount, what: &str) -> Option<String> {
+        let prev = year - 1;
         (self.limit.is_none() && amount > Amount::ZERO).then(|| {
             format!(
-                "Межу 20 % для {what} у платників єдиного податку ({}) не визначено: витрати {} року невідомі — облік у програмі за {} рік не ведеться, порівняльних показників форми № 2 немає. Перевищення не враховано. Введіть показники звіту про фінансові результати за {} рік («Фінансова звітність» → «Порівняльні показники»), а для підприємства, зареєстрованого в {year} році, — дату державної реєстрації в картці організації",
+                "Межу 20 % для {what} у платників єдиного податку ({}) не визначено: витрати {prev} року невідомі — облік у програмі за {prev} рік не ведеться, а у порівняльних показниках форми № 2 за {prev} рік немає жодного рядка витрат. Перевищення не враховано. Внесіть рядки витрат або підсумок «Разом витрати» («Фінансова звітність» → «Порівняльні показники»); якщо витрат не було, внесіть 0,00. Для підприємства, зареєстрованого в {year} році, вкажіть дату державної реєстрації в картці організації",
                 money(amount),
-                year - 1,
-                year - 1,
-                year - 1,
             )
         })
     }
@@ -268,13 +452,13 @@ impl SingleTaxLimit {
 /// The limit for the year of `to` with `share`: the expenses of the previous year, or of the
 /// year to `to` for a legal entity registered in that year (see the module).
 pub fn limit(
-    ctx: &dyn engine::PostingReads,
+    ctx: &dyn module_sdk_ledger::PostingReads,
     org: &Id,
     share: Share,
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<SingleTaxLimit> {
-    let year = kernel::Year::of(to);
+    let year = Year::of(to);
     // Only the date of the state registration is read: another field of the card is not judged.
     let registered = ctx
         .catalog_item_of(Organization::CODE, org)?
@@ -317,8 +501,10 @@ pub struct SingleTaxPaymentsBase {
     pub to: NaiveDate,
     /// The payments without VAT to the payers of the single tax.
     pub payments: Amount,
-    /// The VAT taken out of the payments (an estimate).
+    /// The VAT taken out of the payments.
     pub payments_vat: Amount,
+    /// The part of it that is an estimate: the payments that name no document.
+    pub payments_vat_estimated: Amount,
     /// The day the books start when it is after `from` (the first day of the part of the year):
     /// payments before that day are not in the program.
     pub books_from: Option<NaiveDate>,
@@ -337,6 +523,29 @@ impl SingleTaxPaymentsBase {
         self.excess - self.declared
     }
 
+    /// The VAT taken out of the payments, and how it is found.
+    fn vat_text(&self) -> String {
+        // «крім податку на додану вартість» (пп. 135.2.1.15): the VAT of the documents paid, and
+        // an estimate for the payments that name none.
+        if self.payments_vat.is_zero() {
+            return String::new();
+        }
+        let how = if self.payments_vat_estimated.is_zero() {
+            "за оплаченими документами".to_string()
+        } else if self.payments_vat_estimated == self.payments_vat {
+            "оцінка: частка ПДВ у придбаному в постачальника — платника ПДВ".to_string()
+        } else {
+            format!(
+                "за оплаченими документами, з них {} — оцінка для оплат без документа: частка ПДВ у ще не оплаченому",
+                money(self.payments_vat_estimated)
+            )
+        };
+        format!(
+            " (без ПДВ {} — {how}, тимчасове рішення, правило уточнюється; ДПС відносить «крім ПДВ» до вартості майна, а не до коштів (ЗІР, категорія 102.24, № 44208), — тоді база більша на цю суму)",
+            money(self.payments_vat)
+        )
+    }
+
     /// The text of the computation (the step, the return).
     pub fn text(&self) -> String {
         let year = self.to.year();
@@ -350,27 +559,18 @@ impl SingleTaxPaymentsBase {
             ),
             _ => format!("межу не визначено: немає {}", self.limit.basis.text(year)),
         };
-        // «крім податку на додану вартість» (пп. 135.2.1.15): the VAT taken out of a payment is an
-        // estimate, the share of VAT in what was bought from that supplier.
-        let vat = if self.payments_vat.is_zero() {
-            String::new()
-        } else {
-            format!(
-                " (без ПДВ {} — оцінка: частка ПДВ у придбаному в постачальника — платника ПДВ, тимчасове рішення, правило уточнюється; ДПС відносить «крім ПДВ» до вартості майна, а не до коштів (ЗІР, категорія 102.24, № 44208), — тоді база більша на цю суму)",
-                money(self.payments_vat)
-            )
-        };
+        let vat = self.vat_text();
         let start = match self.books_from {
             Some(d) => format!(
                 "; облік у програмі ведеться з {}: оплати до цієї дати не враховано — база може бути заниженою",
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ),
             None => String::new(),
         };
         format!(
             "Оплата платникам єдиного податку з {} по {}: {}{vat}; {limit}; перевищення (база рядка 33 додатка ДІЯ, пп. 141.9¹.2.12 ПКУ) — {}; задекларовано операціями з виведення капіталу — {}{start}",
-            kernel::format_date_ua(self.from),
-            kernel::format_date_ua(self.to),
+            module_sdk_ledger::kernel::format_date_ua(self.from),
+            module_sdk_ledger::kernel::format_date_ua(self.to),
             money(self.payments),
             money(self.excess),
             money(self.declared)
@@ -422,11 +622,10 @@ pub fn payments_base(
         return Ok(None);
     }
     let from = part.from;
-    let paid = settlements(ctx, org, from, to)?;
-    let payments = paid.payments;
+    let paid = payments(ctx, org, from, to)?;
     let limit = limit(ctx, org, share, from, to)?;
     let books_from = books_after(ctx, org, from)?;
-    let excess = limit.excess(payments);
+    let excess = limit.excess(paid.amount);
     let declared = kind_totals(ctx, org, from, to)?
         .iter()
         .filter(|k| k.kind() == WithdrawalKind::SingleTaxPaymentsExcess)
@@ -435,8 +634,9 @@ pub fn payments_base(
     Ok(Some(SingleTaxPaymentsBase {
         from,
         to,
-        payments,
-        payments_vat: paid.payments_vat,
+        payments: paid.amount,
+        payments_vat: paid.vat,
+        payments_vat_estimated: paid.vat_estimated,
         books_from,
         limit,
         excess,
@@ -448,11 +648,59 @@ pub fn payments_base(
 /// started mid-year: the purchases and payments before that day are not in the program, so РІ
 /// 3.1.15 and рядок 33 may be understated.
 pub fn books_after(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     from: NaiveDate,
 ) -> Result<Option<NaiveDate>> {
-    let frame = YearFrame::of(ctx, org, kernel::Year::of(from))?;
+    let frame = YearFrame::of(ctx, org, Year::of(from))?;
     let books = frame.books_from();
     Ok((books > from).then_some(books))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paid(named: i64, named_vat: i64, other: i64) -> PaidMoney {
+        PaidMoney {
+            named: Amount::from_int(named),
+            named_vat: Amount::from_int(named_vat),
+            other: Amount::from_int(other),
+        }
+    }
+
+    /// Bought: 100 000 exempt and 50 000 + 10 000 of VAT.
+    fn vat(money: PaidMoney) -> (Amount, Amount) {
+        let v = money.vat(Amount::from_int(150_000), Amount::from_int(10_000));
+        (v.exact, v.estimated)
+    }
+
+    #[test]
+    fn a_payment_has_the_vat_of_the_document_it_names() {
+        let ten = Amount::from_int(10_000);
+        assert_eq!(vat(paid(60_000, 10_000, 0)), (ten, Amount::ZERO));
+        assert_eq!(vat(paid(100_000, 0, 0)), (Amount::ZERO, Amount::ZERO));
+    }
+
+    #[test]
+    fn a_payment_that_names_no_document_has_the_share_of_what_is_left_unpaid() {
+        let ten = Amount::from_int(10_000);
+        // No documents named: 60 000 × 10 / 160.
+        assert_eq!(
+            vat(paid(0, 0, 60_000)),
+            (Amount::ZERO, Amount::from_int(3_750))
+        );
+        // The exempt supply is paid by its document: the rest is the taxed one.
+        assert_eq!(vat(paid(100_000, 0, 60_000)), (Amount::ZERO, ten));
+        // The taxed supply is paid by its document: the rest has no VAT.
+        assert_eq!(vat(paid(60_000, 10_000, 100_000)), (ten, Amount::ZERO));
+    }
+
+    #[test]
+    fn money_above_the_purchases_takes_the_share_of_the_whole() {
+        assert_eq!(
+            vat(paid(160_000, 10_000, 16_000)),
+            (Amount::from_int(10_000), Amount::from_int(1_000))
+        );
+    }
 }

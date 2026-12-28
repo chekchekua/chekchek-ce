@@ -1,0 +1,93 @@
+{
+  "method": "webhook.delivery.run",
+  "examples": [
+    {
+      "name": "Спробувати доставити події знову",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 64 «Спробувати доставити події знову»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "service": {
+            "code": "wms",
+            "user": {
+              "id": "$user:Склад WMS",
+              "name": "Склад WMS",
+              "kind": "SERVICE",
+              "position": "",
+              "hasPassword": false,
+              "mustChangePassword": false,
+              "disabled": false,
+              "version": 1,
+              "createdAt": "2026-11-02T10:00:00Z",
+              "lastLoginAt": null
+            },
+            "contract": "1.0",
+            "webhook": {
+              "url": "https://wms.example.com/hook"
+            },
+            "createdAt": "2026-11-02T10:00:00Z"
+          }
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 64,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [
+    {
+      "name": "Сервіс з таким кодом не зареєстровано — відмова",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 74 «Сервіс з таким кодом не зареєстровано — відмова»",
+      "params": [
+        {
+          "name": "service",
+          "value": "erp"
+        }
+      ],
+      "error": {
+        "code": 1004,
+        "message": "Сервіс «erp» не зареєстровано",
+        "data": {
+          "kind": "NOT_FOUND",
+          "entity": "service",
+          "id": "erp"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 74,
+        "implicit": false
+      }
+    },
+    {
+      "name": "Доставка сервісу без адреси — відмова",
+      "description": "Сценарій «Рівень сервера: бази, вхід, сеанси, мережа», крок 71 «Доставка сервісу без адреси — відмова»",
+      "params": [
+        {
+          "name": "service",
+          "value": "wms"
+        }
+      ],
+      "error": {
+        "code": 1006,
+        "message": "Сервісу «Склад WMS» не задано адресу для повідомлень. Спершу задайте її",
+        "data": {
+          "kind": "BUSINESS"
+        }
+      },
+      "x-source": {
+        "case": "server_examples",
+        "step": 71,
+        "implicit": false
+      }
+    }
+  ]
+}

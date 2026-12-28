@@ -3,17 +3,17 @@
 //! [`DiscrepancyRow`].
 
 use chrono::NaiveDate;
-use engine::kinds::Employee;
-use engine::meta::Condition;
-use engine::people::person::Person;
-use engine::prelude::*;
-use engine::typed::{DocFields, DocTables, FieldEnum, Ref};
+use module_sdk_ledger::kinds::Employee;
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::people::person::Person;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{DocFields, DocTables, FieldEnum, Ref};
 
 use super::MilitaryReconciliation;
 use crate::hr::documents::common::employed_on_doc_date;
 use crate::hr::model::catalogs::tck::Tck;
 
-engine::typed_document!(MilitaryReconciliation => header = MilitaryReconciliationHeader, tables = MilitaryReconciliationTables);
+module_sdk_ledger::typed_document!(MilitaryReconciliation => header = MilitaryReconciliationHeader, tables = MilitaryReconciliationTables);
 
 /// The kind of the check (пп. 34, 45, 46 Порядку № 1487): the values of
 /// [`super::RECONCILIATION_KINDS`], in its order.
@@ -67,7 +67,7 @@ pub struct MilitaryReconciliationHeader {
     #[field(
         label = "Хто провів перевірку",
         hint = "Фізична особа — працівник на дату звіряння, а у ФОП — і сам підприємець; журнал перевірок бере посаду й ім'я з картки",
-        meta = engine::people::person_signer
+        meta = module_sdk_ledger::people::person_signer
     )]
     pub checked_by: Ref<Person>,
     #[field(
@@ -118,7 +118,7 @@ pub struct MilitaryReconciliationTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::typed::FieldSet;
+    use module_sdk_ledger::typed::FieldSet;
 
     #[test]
     fn the_fields_keep_their_names_and_the_kinds_their_codes() {

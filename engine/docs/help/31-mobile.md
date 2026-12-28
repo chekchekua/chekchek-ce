@@ -281,9 +281,9 @@ XML однакові на телефоні, планшеті й комп'юте�
   за адресою `https://`. {lim:mobile-clipboard-https | unproven "буфер обміну браузера потребує захищеного контексту, а віджет-тести браузера не мають"}
 - **Діапазону клітинок пальцем не виділити:** довгий натиск відкриває меню
   копіювання, а не виділення. Пальцем копіюють клітинку під курсором, рядок
-  чи всю таблицю. {lim:mobile-no-finger-range | client-test features/documents/table_section_grid_copy_test.dart::"a finger: a long press of a cell opens the same menu without keys; no editor, no range"}
+  чи всю таблицю. {lim:mobile-no-finger-range | client-test features/documents/table_section_grid/table_section_grid_copy_test.dart::"a finger: a long press of a cell opens the same menu without keys; no editor, no range"}
 - **Документи на сотні рядків** у картках відкриваються швидко: програма
   будує лише картки біля видимої частини екрана, а картки далеко за краєм
-  екрана — коли до них догорнути. {lim:mobile-lazy-cards | client-test features/documents/table_section_grid_layout_test.dart::"a document of 200 rows in cards on a phone: the cards lie in the scroll of the form and only those near the part in view are built (mobile backlog «Швидкодія карток»); the card far down expands, the keys go on from it; in a box of its own only the cards in view are built"}
+  екрана — коли до них догорнути. {lim:mobile-lazy-cards | client-test features/documents/table_section_grid/table_section_grid_layout_test.dart::"a document of 200 rows in cards on a phone: the cards lie in the scroll of the form and only those near the part in view are built (mobile backlog «Швидкодія карток»); the card far down expands, the keys go on from it; in a box of its own only the cards in view are built"}
 - **Позначок «змінене» і «тимчасове значення»** у клітинках і картках поки
   немає: сервер їх не передає. {lim:mobile-no-changed-marks | unproven "позначок клітинок немає ні в сервері, ні в клієнті, тест лише повторив би відсутність полів"}

@@ -1,13 +1,13 @@
 //! `fuel.tankBalance.get`: the fuel in the tank of a vehicle at the end of a day (without the
 //! movements of the document being edited) and the last posted waybill up to that day.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use engine::core_catalogs::Vehicle;
-use engine::stock::register::StockRecord;
-use engine::typed::{AnyDocRef, Ref, ResourceValue};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::stock::register::StockRecord;
+use module_sdk_ledger::typed::{AnyDocRef, Ref, ResourceValue};
 
 use super::waybills::{WaybillRef, vehicle_waybills};
 use crate::model::catalogs::load_vehicle;
@@ -31,7 +31,7 @@ pub struct TankState {
 
 /// The fuel in the tank of a vehicle at the end of `date` (`exclude` is the document being edited).
 pub fn tank_state(
-    ctx: &engine::ReadCtx<'_>,
+    ctx: &module_sdk_ledger::ReadCtx<'_>,
     org: &Id,
     vehicle: Ref<Vehicle>,
     date: Date,

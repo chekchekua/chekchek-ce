@@ -18,7 +18,7 @@ pub mod rules;
 
 pub use documents::{complaint, share_recalc};
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 /// Registers the document (with its print form), the report and the forms of the DPS of the
 /// area.

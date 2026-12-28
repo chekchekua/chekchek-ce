@@ -2,12 +2,12 @@
 //! consumption without the fuel write-off that the waybill always posts, a defect the public API
 //! cannot produce. The legal operations are accounting scenarios.
 
-use engine::prelude::*;
-use engine::stock::{CostingProvider, StockKey};
-use engine::testing::{FnDocument, TestApp};
-use engine::typed::{Ref, RegisterRecord};
 use mod_fuel::FuelModule;
 use mod_fuel::registers::VehicleFuelRecord;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::stock::{CostingProvider, StockKey};
+use module_sdk_ledger::testing::{FnDocument, TestApp};
+use module_sdk_ledger::typed::{Ref, RegisterRecord};
 
 /// The provider of the costing protocol the module requires (the test posts no issues).
 pub(crate) struct NoCosting;
@@ -15,11 +15,11 @@ pub(crate) struct NoCosting;
 impl CostingProvider for NoCosting {
     fn preview_issues(
         &self,
-        _: &dyn engine::BoundedReads,
+        _: &dyn module_sdk_ledger::BoundedReads,
         _: &Id,
         _: Moment,
         lines: &[(StockKey, Qty)],
-        _: Option<&engine::typed::AnyDocRef>,
+        _: Option<&module_sdk_ledger::typed::AnyDocRef>,
     ) -> Result<Vec<Amount>> {
         Ok(vec![Amount::ZERO; lines.len()])
     }
@@ -68,7 +68,7 @@ fn a_consumption_without_its_write_off_is_rolled_back() {
                         set.movement(
                             VehicleFuelRecord {
                                 vehicle: Ref::new(id("vehicle")),
-                                driver: Ref::new(id("driver")),
+                                driver: Some(Ref::new(id("driver"))),
                                 item: Ref::new(id("item")),
                                 norm_qty: Qty::ZERO,
                                 actual_qty: Qty::from_int(10),

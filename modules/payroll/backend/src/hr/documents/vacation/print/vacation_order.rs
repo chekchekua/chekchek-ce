@@ -4,10 +4,14 @@
 
 use crate::hr::print::common::data_value;
 use chrono::NaiveDate;
-use engine::prelude::*;
-use engine::typed::TypedRow;
-use print::data::{self, Align, Col, Table};
-use print::format;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::words;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Table},
+};
+use module_sdk_ledger::typed::TypedRow;
 use serde::Serialize;
 
 use crate::hr::documents::vacation::{
@@ -19,8 +23,8 @@ use crate::hr::queries::employment::{Timeline, doc_types};
 use crate::payroll::traced;
 use crate::payroll::{average_block, exact_daily};
 use crate::print::common::{
-    accountant_signatures, date_quoted, employee_of, expect_document, form_ref_489, head_signature,
-    hryvnias, org_block, person, source, terms_on,
+    accountant_signatures, date_quoted, division_name, employee_of, expect_document, form_ref_489,
+    head_signature, hryvnias, org_block, person, source, terms_on,
 };
 
 pub const VACATION_ORDER: &str = "hr.vacation_order";
@@ -52,12 +56,10 @@ fn work_years_of(doc: &Document) -> Result<(String, Vec<String>)> {
         let (Some(a), Some(b)) = (r.read(p.work_year_from)?, r.read(p.work_year_to)?) else {
             continue;
         };
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let days = r.read(p.days)?.unwrap_or_default().decimal().normalize();
+        let days = r.read_or_default(p.days)?.decimal().normalize();
         // A fraction governs the genitive singular: «2,5 календарного дня».
         let unit = match days.trunc().to_string().parse::<u64>() {
-            Ok(n) if days.fract().is_zero() => print::words::plural(
+            Ok(n) if days.fract().is_zero() => words::plural(
                 n,
                 ["календарний день", "календарні дні", "календарних днів"],
             ),
@@ -65,9 +67,7 @@ fn work_years_of(doc: &Document) -> Result<(String, Vec<String>)> {
         };
         lines.push(format!(
             "{}: з {} по {} — {} {unit}",
-            // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-            // checked when posted)
-            crate::hr::queries::vacation_rights::kind_label(&r.read(p.kind)?.unwrap_or_default()),
+            crate::hr::queries::vacation_rights::kind_label(&r.read_or_default(p.kind)?),
             format::date(a),
             format::date(b),
             format::decimal(days, 0, 2),
@@ -105,10 +105,8 @@ fn chornobyl_text(ctx: &ReadCtx<'_>, emp: &Employee, start: NaiveDate) -> Result
     } else {
         grounds.join(", ")
     };
-    let unit = print::words::plural(
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        u64::try_from(calendar).unwrap_or_default(),
+    let unit = words::plural(
+        calendar.unsigned_abs(),
         ["календарний день", "календарні дні", "календарних днів"],
     );
     Ok(format!(
@@ -146,6 +144,106 @@ fn additional_text(
     })
 }
 
+/// How the order names the vacation.
+fn kind_text(
+    ctx: &ReadCtx<'_>,
+    doc: &Document,
+    emp: &Employee,
+    kind: VacationKind,
+    start: NaiveDate,
+) -> Result<String> {
+    match kind {
+        VacationKind::Chornobyl => chornobyl_text(ctx, emp, start),
+        VacationKind::Additional => additional_text(ctx, doc, emp, start),
+        VacationKind::Veteran
+        | VacationKind::Birth
+        | VacationKind::Adoption
+        | VacationKind::Annual
+        | VacationKind::Children
+        | VacationKind::Study
+        | VacationKind::Unpaid
+        | VacationKind::UnpaidMandatory
+        | VacationKind::Childcare
+        | VacationKind::Childcare6
+        | VacationKind::Creative
+        | VacationKind::CreativeUnpaid
+        | VacationKind::UnpaidStudy
+        | VacationKind::UnpaidMartial
+        | VacationKind::UnpaidMartialIdp
+        | VacationKind::UnpaidOther => Ok(kind.order_text().to_string()),
+    }
+}
+
+/// The calculation of the vacation pay: the average of the stored explanation of the printed
+/// version, the accruals by month and the totals.
+fn pay_calculation(
+    ctx: &PrintCtx<'_>,
+    doc: &Document,
+    emp: &Employee,
+    tl: &Timeline,
+    start: NaiveDate,
+) -> Result<Value> {
+    let (f, h) = (VacationHeader::F, &doc.header);
+    // Prints the unrounded daily average, so that days × average gives the sum of the month
+    // («659,154929…», not «659,15», whose product is 9 228,10).
+    let daily = module_sdk_ledger::format::amount_exact(exact_daily(ctx, doc, emp, start)?);
+    let accruals = accruals_by_month(doc, start, &daily)?;
+    let pay = traced::field(ctx, doc, f.amount.name())?;
+    let mut block = average_block(ctx, doc, emp, tl, start, &[pay])?;
+    block["accruals"] = accruals;
+    let amount = |field| h.read_or_default(field).map(hryvnias);
+    block["totals"] = json!([
+        ["Нарахована оплата відпустки", amount(f.amount)?],
+        ["Утримано ПДФО", amount(f.pdfo)?],
+        ["Утримано військовий збір", amount(f.military_levy)?],
+        ["До виплати", amount(f.to_pay)?],
+    ]);
+    Ok(block)
+}
+
+/// The accrual rows of the document: the part of the vacation in each month at the daily average.
+fn accruals_by_month(doc: &Document, start: NaiveDate, daily: &str) -> Result<Value> {
+    let mut t = Table::new(vec![
+        Col::text("Місяць, на який припадає відпустка", 1),
+        Col::fixed("Дні відпустки", 44, Align::Center),
+        Col::fixed("Календарних днів", 20, Align::Right),
+        Col::fixed("Середньоденна, грн", 24, Align::Right),
+        Col::fixed("Сума, грн", 24, Align::Right),
+    ])
+    .size(75);
+    let mut total = Amount::ZERO;
+    for r in doc.rows(crate::payroll::T_ACCRUALS) {
+        let amount = r.get_amount("amount")?;
+        total += amount;
+        // A row without a month of its own is of the month of the start.
+        let period = match r.get_period("actionPeriod")? {
+            Some(period) => period,
+            None => Period::of(start),
+        };
+        let range = match (r.get_date("dateFrom")?, r.get_date("dateTo")?) {
+            (Some(a), Some(b)) => format::date_range(a, b),
+            _ => String::new(),
+        };
+        t.row(vec![
+            format::period(period),
+            range,
+            r.get_i64("days")?.to_string(),
+            daily.to_string(),
+            format::amount(amount),
+        ]);
+    }
+    let days = doc.header.read_or_default(VacationHeader::F.days)?;
+    t.bold_row(vec![
+        "Разом".into(),
+        String::new(),
+        days.get().to_string(),
+        String::new(),
+        format::amount(total),
+    ]);
+    t.fit_width(data::PORTRAIT_WIDTH_MM);
+    Ok(t.to_json())
+}
+
 /// The print form of «Відпустка»: типова форма № П-3 with the calculation of the vacation pay.
 pub struct VacationOrder;
 
@@ -159,6 +257,7 @@ struct VacationOrderData {
     number: String,
     date: String,
     employee: Value,
+    division: String,
     kind: String,
     /// Whether to print the line «за період роботи», which only the annual vacations have
     /// ([`VacationKind::for_work_year`]).
@@ -190,107 +289,19 @@ impl PrintForm for VacationOrder {
         let f = VacationHeader::F;
         let start = doc.header.read_req(f.start_date)?;
         let end = doc.header.read_req(f.end_date)?;
+
         // A blank kind means the annual main vacation, which is paid.
         let kind = doc.header.read(f.vacation_kind)?;
         let unpaid = !kind.is_none_or(VacationKind::is_paid);
-        // saturate: print: a blank kind is the annual main vacation, the default of the field
+
+        // saturate: the default kind of the document is the annual vacation
         let kind = kind.unwrap_or(VacationKind::Annual);
-        let kind_text = match kind {
-            VacationKind::Chornobyl => chornobyl_text(ctx, &emp, start)?,
-            VacationKind::Additional => additional_text(ctx, doc, &emp, start)?,
-            VacationKind::Veteran
-            | VacationKind::Birth
-            | VacationKind::Adoption
-            | VacationKind::Annual
-            | VacationKind::Children
-            | VacationKind::Study
-            | VacationKind::Unpaid
-            | VacationKind::UnpaidMandatory
-            | VacationKind::Childcare
-            | VacationKind::Childcare6
-            | VacationKind::Creative
-            | VacationKind::CreativeUnpaid
-            | VacationKind::UnpaidStudy
-            | VacationKind::UnpaidMartial
-            | VacationKind::UnpaidMartialIdp
-            | VacationKind::UnpaidOther => kind.order_text().to_string(),
-        };
         let (work_year, work_years) = work_years_of(doc)?;
-        // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-        // checked when posted)
-        let days = doc.header.read(f.days)?.unwrap_or_default().get();
         let terms = terms_on(&tl, &emp, start);
         let calc = if unpaid {
             Value::Null
         } else {
-            let mut by_month = Table::new(vec![
-                Col::text("Місяць, на який припадає відпустка", 1),
-                Col::fixed("Дні відпустки", 44, Align::Center),
-                Col::fixed("Календарних днів", 20, Align::Right),
-                Col::fixed("Середньоденна, грн", 24, Align::Right),
-                Col::fixed("Сума, грн", 24, Align::Right),
-            ])
-            .size(75);
-            // Prints the unrounded daily average, so that days × average gives the sum of the month
-            // («659,154929…», not «659,15», whose product is 9 228,10).
-            let daily = engine::format::amount_exact(exact_daily(ctx, doc, &emp, start)?);
-            let mut total = Amount::ZERO;
-            for r in doc.rows(crate::payroll::T_ACCRUALS) {
-                let amount = r.get_amount("amount")?;
-                total += amount;
-                let period: Period = r
-                    .get_period("actionPeriod")?
-                    .unwrap_or_else(|| Period::of(start));
-                let range = match (r.get_date("dateFrom")?, r.get_date("dateTo")?) {
-                    (Some(a), Some(b)) => format::date_range(a, b),
-                    _ => String::new(),
-                };
-                by_month.row(vec![
-                    format::period(period),
-                    range,
-                    r.get_i64("days")?.to_string(),
-                    daily.clone(),
-                    format::amount(amount),
-                ]);
-            }
-            by_month.bold_row(vec![
-                "Разом".into(),
-                String::new(),
-                days.to_string(),
-                String::new(),
-                format::amount(total),
-            ]);
-            by_month.fit_width(data::PORTRAIT_WIDTH_MM);
-            // The average and the vacation pay of the stored explanation of the printed version.
-            let pay = traced::field(ctx, doc, f.amount.name())?;
-            let mut block = average_block(ctx, doc, &emp, &tl, start, &[pay])?;
-            block["accruals"] = by_month.to_json();
-            block["totals"] = json!([
-                [
-                    "Нарахована оплата відпустки",
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    hryvnias(doc.header.read(f.amount)?.unwrap_or_default())
-                ],
-                [
-                    "Утримано ПДФО",
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    hryvnias(doc.header.read(f.pdfo)?.unwrap_or_default())
-                ],
-                [
-                    "Утримано військовий збір",
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    hryvnias(doc.header.read(f.military_levy)?.unwrap_or_default())
-                ],
-                [
-                    "До виплати",
-                    // saturate: print: a missing or unreadable value prints as a blank cell (the document was
-                    // checked when posted)
-                    hryvnias(doc.header.read(f.to_pay)?.unwrap_or_default())
-                ],
-            ]);
+            let mut block = pay_calculation(ctx, doc, &emp, &tl, start)?;
             block["signatures"] = accountant_signatures(&org);
             block
         };
@@ -301,7 +312,8 @@ impl PrintForm for VacationOrder {
             number: doc.number.clone(),
             date: format::date(doc.date),
             employee: person(ctx, &emp, &terms)?,
-            kind: kind_text,
+            division: division_name(ctx, &emp, &terms)?,
+            kind: kind_text(ctx, doc, &emp, kind, start)?,
             for_work_year: kind.for_work_year(),
             // Under ст. 19 the leave is for a calendar year.
             work_year_caption: if kind == VacationKind::Children {
@@ -311,16 +323,11 @@ impl PrintForm for VacationOrder {
             },
             work_year: json!(work_year),
             work_years: json!(work_years),
-            days: days.to_string(),
+            days: doc.header.read_or_default(f.days)?.get().to_string(),
             from: date_quoted(start),
             to: date_quoted(end),
-            // «Документ-підстава» (заява, довідка-виклик), or else the comment of the document
-            basis: doc
-                .header
-                .read(f.basis_doc)?
-                .map(|b| b.trim().to_string())
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| doc.comment.trim().to_string()),
+            // «Документ-підстава» (заява, довідка-виклик)
+            basis: doc.header.read_or_default(f.basis_doc)?.trim().to_string(),
             head: head_signature(&org),
             calc,
         });

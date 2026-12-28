@@ -1,0 +1,39 @@
+# The zone `mod-closing` of the check `dense-functions` (engine/xtask/README.md, «Переліки за ділянками»).
+# The list only shrinks. The places: cargo xtask places dense-functions <path>
+# Rewrite after a fix: cargo xtask check-deps --write-allowlists dense-functions
+modules/closing/backend/src/closing/deferred_tax.rs 1
+modules/closing/backend/src/closing/liabilities_reclassification.rs 1
+modules/closing/backend/src/closing/profit_tax.rs 2
+modules/closing/backend/src/documents/bad_debt_writeoff/mod.rs 1
+modules/closing/backend/src/documents/bad_debt_writeoff/print/bad_debt_writeoff_act.rs 1
+modules/closing/backend/src/documents/capital_withdrawal/mod.rs 4
+modules/closing/backend/src/documents/capital_withdrawal/print/capital_withdrawal_certificate.rs 2
+modules/closing/backend/src/documents/capital_withdrawal_return/mod.rs 2
+modules/closing/backend/src/documents/capital_withdrawal_return/print/capital_withdrawal_return_certificate.rs 1
+modules/closing/backend/src/documents/doubtful_debt_assessment/mod.rs 2
+modules/closing/backend/src/documents/doubtful_debt_assessment/print/doubtful_debt_assessment_act.rs 1
+modules/closing/backend/src/documents/loan_schedule/mod.rs 1
+modules/closing/backend/src/documents/loan_schedule/print/loan_schedule_print.rs 1
+modules/closing/backend/src/documents/service_wip_count/mod.rs 1
+modules/closing/backend/src/documents/service_wip_count/print/service_wip_list.rs 1
+modules/closing/backend/src/domain/receivables.rs 1
+modules/closing/backend/src/domain/services_cost.rs 1
+modules/closing/backend/src/extensions/dividend_payment.rs 2
+modules/closing/backend/src/model/policy.rs 2
+modules/closing/backend/src/queries/capital_tax.rs 4
+modules/closing/backend/src/queries/profit_tax_regime.rs 2
+modules/closing/backend/src/regforms/j0100130.rs 4
+modules/closing/backend/src/regforms/j0100130_dia.rs 1
+modules/closing/backend/src/regforms/j0110630.rs 1
+modules/closing/backend/src/regforms/j0111630.rs 1
+modules/closing/backend/src/reports/profit_tax_declaration/mod.rs 4
+modules/closing/backend/src/reports/profit_tax_declaration/print/profit_tax_print.rs 2
+modules/closing/backend/src/reports/vat_declaration/mod.rs 1
+modules/closing/backend/src/reports/vat_declaration/print/vat_declaration_print.rs 2
+modules/closing/backend/src/review/service_wip.rs 1
+modules/closing/backend/src/rules/dividend_advance_paid.rs 1
+modules/closing/backend/src/rules/dividends_capital_tax.rs 1
+modules/closing/backend/src/rules/tax_differences.rs 1
+modules/closing/backend/src/sections.rs 1
+modules/closing/backend/src/setup/demo.rs 1
+modules/closing/backend/src/setup/samples.rs 2

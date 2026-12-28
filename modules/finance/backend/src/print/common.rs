@@ -1,9 +1,13 @@
 //! Helpers shared by several of the module's print forms: a numeric column, the accountants'
 //! signatures and a financial contract's details.
 
-use engine::prelude::*;
-use print::data::{self, Align, Col, Width};
-use print::format;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::format;
+use module_sdk_ledger::print::{
+    data,
+    data::{Align, Col, Width},
+};
 
 use crate::model::contract::FinContract;
 
@@ -16,11 +20,19 @@ pub(crate) fn num(title: &str) -> Col {
     }
 }
 
+/// A field of a draft as text (blank when it is empty: the paper is filled in by hand).
+pub(crate) fn or_blank(value: Option<impl ToString>) -> String {
+    match value {
+        Some(value) => value.to_string(),
+        None => String::new(),
+    }
+}
+
 /// «Склав» is the accountant, «Перевірив» the organization's chief accountant.
 pub(crate) fn signatures(org: &Party) -> Value {
     json!([
-        data::signature("Склав", "Бухгалтер", &engine::kernel::SignatoryName::BLANK),
-        data::signature("Перевірив", "Головний бухгалтер", &org.accountant_name),
+        data::signature("Склав", "Бухгалтер", &kernel::SignatoryName::BLANK),
+        data::accountant_signature("Перевірив", org),
     ])
 }
 
@@ -48,4 +60,14 @@ pub(crate) fn contract_info(ctx: &PrintCtx<'_>, c: &FinContract) -> Vec<(String,
         v.push(("Строк".into(), format::date_range(s, m)));
     }
     v
+}
+
+/// The document a form prints.
+pub(crate) fn document<'a>(input: PrintInput<'a>, title: &str) -> Result<&'a Document> {
+    match input {
+        PrintInput::Document(doc) => Ok(doc),
+        PrintInput::Report { .. } | PrintInput::CatalogItem(_) => {
+            Err(Error::internal(format!("«{title}» друкується з документа")))
+        }
+    }
 }

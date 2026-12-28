@@ -9,7 +9,10 @@
 pub mod vehicle;
 pub mod warehouse;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::core_catalogs::VehicleData;
+use module_sdk_ledger::meta::derived;
+use module_sdk_ledger::stock::SpecialPlaces;
 
 /// Registers the extensions; the order is the order of the old registration functions they
 /// replace (the vehicle card, then «Склад»).
@@ -18,21 +21,19 @@ pub(crate) fn register_vehicle(m: &mut ModuleBuilder<'_>) {
     // The fuel expense item in the cost address of the vehicle card of the core is a derived part.
     m.derive_rule(
         vehicle::FUEL_ITEM_RULE,
-        engine::meta::derived::or_gone(vehicle::derive_fuel_item),
+        derived::or_gone(vehicle::derive_fuel_item),
     )
     .derive_field_part(
-        <engine::core_catalogs::Vehicle as engine::typed::Kind>::CODE,
-        engine::core_catalogs::VehicleData::F.expense.name(),
+        <module_sdk_ledger::core_catalogs::Vehicle as module_sdk_ledger::typed::Kind>::CODE,
+        VehicleData::F.expense.name(),
         &vehicle::fuel_item_part(),
         vehicle::FUEL_ITEM_RULE,
-        &[
-            engine::core_catalogs::VehicleData::F.expense.name(),
-            vehicle::FUEL_ACCOUNTING,
-        ],
+        &[VehicleData::F.expense.name(), vehicle::FUEL_ACCOUNTING],
     );
 }
 
 /// The extension of «Склад», registered after the catalogs of the module.
 pub(crate) fn register_warehouse(m: &mut ModuleBuilder<'_>) {
     m.extend::<warehouse::FuelOnWarehouse>();
+    m.contribute::<SpecialPlaces>(warehouse::NO_WAREHOUSE_OF_GOODS);
 }

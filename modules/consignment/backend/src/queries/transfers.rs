@@ -7,9 +7,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use engine::kinds::{Contract, Counterparty, Item};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldId, Kind, Ref, TableId, TypedRow};
+use module_sdk_ledger::kinds::{Contract, Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldId, Kind, Ref, TableId, TypedRow};
 
 use crate::documents::agent_stock_writeoff::{AgentStockWriteoffHeader, AgentStockWriteoffTables};
 use crate::documents::codes::{
@@ -116,12 +116,12 @@ pub type Layers = BTreeMap<(Ref<Contract>, Ref<Item>), VecDeque<Layer>>;
 /// excluded. The documents of the agent (the counterparty of `doc`, which owns the contract) are
 /// read through the index of the parties; the return form prices its rows by these parts.
 pub fn open_layers(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     doc: &Document,
     contract: Ref<Contract>,
     item: Ref<Item>,
 ) -> Result<VecDeque<Layer>> {
-    let at = engine::stock::stock_moment(doc);
+    let at = module_sdk_ledger::stock::stock_moment(doc);
     let Some(kind) = CommissionDoc::of(&doc.doc_type) else {
         return Err(Error::internal(format!(
             "частини передач на комісію читає документ модуля, а не «{}»",
@@ -165,7 +165,7 @@ pub fn layers_before(
 /// Folds the module's posted documents `docs` (in the order of the books) into the layers before
 /// `at`, leaving `exclude` out; only one contract when `contract` is given.
 fn fold_layers(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     docs: Vec<Document>,
     at: Moment,
     exclude: Option<AnyDocRef>,
@@ -186,7 +186,7 @@ fn fold_layers(
             continue;
         }
         let prices = prices(ctx, &d.org, d.date, Some(c))?;
-        let rates = engine::vat::VatRates::on(ctx, d.date)?;
+        let rates = module_sdk_ledger::vat::VatRates::on(ctx, d.date)?;
         // A transfer's VAT is computed on the total amount of its rows at each rate.
         let mut lines = Vec::new();
         for row in d.rows(kind.goods()) {

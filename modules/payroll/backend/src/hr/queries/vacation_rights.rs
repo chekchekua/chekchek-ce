@@ -62,23 +62,23 @@
 //! are allocated FIFO over the working years of the same kind; the part above the balance is an
 //! advance of the current year.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Days, NaiveDate};
-use engine::prelude::*;
-use engine::typed::{AnyDocRef, FieldEnum, RegisterRecord, TypedRow};
-use kernel::FractionalDays;
+use module_sdk_ledger::kernel::FractionalDays;
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{AnyDocRef, FieldEnum, RegisterRecord, TypedRow};
 use schemars::JsonSchema;
 use serde::Serialize;
 
+pub use super::vacation_balances::rights_of;
 use crate::domain::count::Tally;
 use crate::hr::documents::vacation::{VacationHeader, VacationKind};
+use crate::hr::documents::vacation_opening::VACATION_OPENING;
 use crate::hr::model::calendar::{Calendar, calendar_days, days};
 use crate::hr::model::catalogs::employee::Employee;
-use crate::hr::model::catalogs::employee::{
-    AlternativeRight, VACATION_RIGHTS, VacationRightKind, VacationRightRow, additional_year_days,
-    several_grounds,
-};
+use crate::hr::model::catalogs::employee::VacationRightKind;
 use crate::hr::model::norms;
 use crate::hr::model::person::{PersonInfo, younger_than};
 use crate::hr::model::policy::{HrPolicy, VacationDaysRounding};
@@ -131,7 +131,7 @@ pub fn kind_accumulates(kind: &str) -> bool {
 }
 
 /// Whether a kind code is earned for a calendar year ([`BalanceKind::by_calendar_year`]).
-fn kind_by_calendar_year(kind: &str) -> bool {
+pub(super) fn kind_by_calendar_year(kind: &str) -> bool {
     BalanceKind::parse(kind).is_some_and(BalanceKind::by_calendar_year)
 }
 
@@ -139,13 +139,13 @@ fn kind_by_calendar_year(kind: &str) -> bool {
 pub const BALANCE_KINDS: &[(&str, &str)] = BalanceKind::OPTIONS;
 
 pub(crate) fn kind_label(kind: &str) -> &'static str {
-    // saturate: an optional value that was not entered means none (0 / empty), as the form shows it
+    // saturate: a kind outside the list has the general name
     BalanceKind::parse(kind).map_or("Відпустка", BalanceKind::label)
 }
 
 /// The balance kind of a right in `employee.vacationRights` (a blank or unknown kind counts as an
 /// additional vacation).
-fn right_kind(kind: Option<VacationRightKind>) -> BalanceKind {
+pub(super) fn right_kind(kind: Option<VacationRightKind>) -> BalanceKind {
     match kind {
         Some(VacationRightKind::Children) => BalanceKind::Children,
         Some(
@@ -164,34 +164,6 @@ fn right_kind(kind: Option<VacationRightKind>) -> BalanceKind {
             | VacationRightKind::Other,
         )
         | None => BalanceKind::Additional,
-    }
-}
-
-/// A right row of the card, read once: a blank field counts as none (blank days as 0); a damaged
-/// one is an error of its field.
-struct RightRow {
-    kind: Option<VacationRightKind>,
-    /// The days a year.
-    days: i64,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
-}
-
-impl RightRow {
-    fn of(r: &Row) -> Result<Self> {
-        let f = VacationRightRow::F;
-        Ok(RightRow {
-            kind: r.read(f.kind)?,
-            // saturate: blank days mean none (0), as the form shows it
-            days: r.read(f.days)?.map_or(0, kernel::Days::get),
-            from: r.read(f.from)?,
-            to: r.read(f.to)?,
-        })
-    }
-
-    /// The balance kind of the row.
-    fn balance(&self) -> BalanceKind {
-        right_kind(self.kind)
     }
 }
 
@@ -260,8 +232,8 @@ fn unpaid_not_counted_at_all(kind: &str) -> bool {
 /// ч. 1 ст. 9 counted the time of the leave of ст. 26, then not more than 15 days a year), 0 from
 /// 24.12.2023 (ч. 4 ст. 26 у ред. Закону № 3494-IX, чинний з 24.12.2023). The days are taken by
 /// their dates, so a working year that spans the change applies each rule to its own days.
-fn unpaid_not_counted(
-    ctx: &dyn engine::BoundedReads,
+pub(super) fn unpaid_not_counted(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     days: &[NaiveDate],
     from: NaiveDate,
     to: NaiveDate,
@@ -271,7 +243,7 @@ fn unpaid_not_counted(
 
 /// The dates of [`unpaid_not_counted`].
 fn unpaid_not_counted_days(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     days: &[NaiveDate],
     from: NaiveDate,
     to: NaiveDate,
@@ -304,24 +276,53 @@ pub struct WorkYear {
     pub excluded: i64,
 }
 
+/// A posted vacation of an employee.
+#[derive(Debug, Clone)]
+pub struct PostedVacation {
+    pub doc: Id,
+    pub number: String,
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// The code of the vacation kind; empty for a blank one, which has no balance.
+    pub kind: String,
+}
+
+/// The days of a kind and a year that the register keeps.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RegisteredDays {
+    pub opening: FractionalDays,
+    pub compensated: FractionalDays,
+}
+
+/// The days of a posted vacation taken from the balance of a year (FIFO).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsedPart {
+    pub vacation: Id,
+    pub kind: String,
+    pub year_from: NaiveDate,
+    pub year_to: NaiveDate,
+    pub days: FractionalDays,
+}
+
 /// Employment data the computation reads.
+#[derive(Clone)]
 pub struct Subject<'a> {
     pub emp: &'a Employee,
     pub tl: &'a Timeline,
     pub person: PersonInfo,
-    /// `(from, to, vacation kind)` of the posted vacations, without one document.
-    pub vacations: Vec<(Id, String, NaiveDate, NaiveDate, String)>,
+    /// The posted vacations, without one document.
+    pub vacations: Vec<PostedVacation>,
     pub excluded_days: Vec<NaiveDate>,
     pub unpaid_days: Vec<NaiveDate>,
-    /// Movements of `hr.vacation_days` by (kind, workYear): (opening, compensated).
-    pub register: HashMap<(String, String), (FractionalDays, FractionalDays)>,
+    /// The movements of `hr.vacation_days` by the kind and the start of the working year.
+    pub register: HashMap<(String, NaiveDate), RegisteredDays>,
 }
 
 impl<'a> Subject<'a> {
     /// Loads the data of one employee: their documents through the party index and the register by
     /// its key, so the reads are bounded by the employee.
     pub fn load(
-        ctx: &dyn engine::BoundedReads,
+        ctx: &dyn module_sdk_ledger::BoundedReads,
         org: &Id,
         emp: &'a Employee,
         tl: &'a Timeline,
@@ -368,47 +369,15 @@ impl<'a> Subject<'a> {
             } else if unpaid_not_counted_at_all(&kind) {
                 excluded_days.extend(days(f, t));
             }
-            vacations.push((d.id, d.number.clone(), f, t, kind));
+            vacations.push(PostedVacation {
+                doc: d.id,
+                number: d.number.clone(),
+                from: f,
+                to: t,
+                kind,
+            });
         }
-        let mut register: HashMap<(String, String), (FractionalDays, FractionalDays)> =
-            HashMap::new();
-        if ctx.app().register_def(VACATION_DAYS).is_ok() {
-            // Every date reads the opening balances: «Введення залишків відпусток» is the state at
-            // the start of accounting, not a movement on its date (the need on 31.12 of the year
-            // before and the inventory of the reserve on 31.12 count the same days: НП(С)БО 11
-            // п. 17), so it is read whatever its date. The other movements are read up to the end
-            // of `on`. The employee is the lead dimension of the register's key.
-            let through = MomentBound::end_of_day(on);
-            let list = ctx.key_movements(VACATION_DAYS, org, &RegKey::of(emp.id), None, None)?;
-            for m in list {
-                if exclude.is_some_and(|x| x.id() == m.recorder_id) {
-                    continue;
-                }
-                let doc = ctx.document(&m.recorder_id)?;
-                if doc.doc_type == doc_types::VACATION {
-                    continue; // used days are allocated by FIFO from the documents
-                }
-                if doc.doc_type != crate::hr::documents::vacation_opening::VACATION_OPENING
-                    && !through.includes(m.moment)
-                {
-                    continue;
-                }
-                let mv = VacationDaysMove::from_reg_row(&m.row)?;
-                // The working year by its text in the dimension, as it is matched below.
-                let key = (mv.kind, mv.work_year.format("%Y-%m-%d").to_string());
-                let v = FractionalDays::new(mv.days.decimal() * Decimal::from(m.sign));
-                let e = register.entry(key).or_default();
-                // The compensated days: of a dismissal and of a compensation without one (ч. 2, 5
-                // ст. 24 Закону «Про відпустки»).
-                if doc.doc_type == doc_types::DISMISSAL
-                    || doc.doc_type == doc_types::VACATION_COMPENSATION
-                {
-                    e.1 -= v;
-                } else {
-                    e.0 += v;
-                }
-            }
-        }
+        let register = registered_days(ctx, org, emp, exclude, on)?;
         Ok(Subject {
             emp,
             tl,
@@ -424,7 +393,7 @@ impl<'a> Subject<'a> {
 /// Working years from the start of the continuous employment that includes `on` (or ends last
 /// before it) through the year containing `on`.
 pub fn work_years(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &Subject<'_>,
     on: NaiveDate,
 ) -> Result<Vec<WorkYear>> {
@@ -435,11 +404,7 @@ pub fn work_years(
     let mut start = start0;
     for _ in 0..80 {
         // «робочий рік, який відлічується з дня укладення трудового договору» (ч. 1 ст. 6)
-        let base_end = kernel::dates::checked_add_years(start, 1)
-            .and_then(|d| d.pred_opt())
-            // saturate: calendar arithmetic on a date the program accepts
-            // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-            .unwrap_or(start);
+        let base_end = dates::prev_day(dates::add_years(start, 1));
         let mut excluded = 0i64;
         let mut end = base_end;
         for _ in 0..20 {
@@ -449,7 +414,7 @@ pub fn work_years(
                 .filter(|d| **d >= start && **d <= end)
                 .tally();
             let total = ex + unpaid_not_counted(ctx, &s.unpaid_days, start, end)?;
-            let new_end = kernel::dates::add_days(base_end, total);
+            let new_end = dates::add_days(base_end, total);
             excluded = total;
             if new_end == end {
                 break;
@@ -466,6 +431,7 @@ pub fn work_years(
         }
         start = end + Days::new(1);
     }
+
     Ok(out)
 }
 
@@ -475,7 +441,7 @@ pub fn work_years(
 /// judged by the status at the start of the vacation). For a working year in which the status
 /// changes, [`year_annual_days`] gives the right.
 pub fn annual_days(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &Subject<'_>,
     start: NaiveDate,
 ) -> Result<(i64, bool)> {
@@ -517,18 +483,20 @@ pub fn annual_days(
         );
         special = true;
     }
-    // saturate: an optional value that was not entered means none (0 / empty), as the form shows it
-    Ok((law.max(s.emp.annual_days.unwrap_or(0)), special))
+
+    // saturate: a card that names no days has those of the law
+    let of_card = s.emp.annual_days.map_or(law, |days| days.max(law));
+    Ok((of_card, special))
 }
 
 /// A part of a working year with one status: `(from, to, days of the annual vacation)`.
-type StatusPart = (NaiveDate, NaiveDate, i64);
+pub(super) type StatusPart = (NaiveDate, NaiveDate, i64);
 
 /// Splits `from..=to` into parts with one [`annual_days`] duration: the status changes on the 18th
 /// birthday (ч. 8 ст. 6) and at the start of a disability and on the day after its end (ч. 7
 /// ст. 6). Returns `(from, to, days)`, with adjacent parts of equal days merged.
 fn status_parts(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &Subject<'_>,
     from: NaiveDate,
     to: NaiveDate,
@@ -542,7 +510,7 @@ fn status_parts(
     if let Some(b) = s.person.birth_date {
         // The 18th birthday (ч. 8 ст. 6): the age is the norm on the start of the part.
         let age = norms::keys::ANNUAL_LEAVE_MINOR_AGE.on(ctx, from)?;
-        if let Some(adult) = kernel::dates::checked_add_years(b, age) {
+        if let Some(adult) = dates::checked_add_years(b, age) {
             cut(adult);
         }
     }
@@ -556,28 +524,34 @@ fn status_parts(
     cuts.dedup();
     let mut out: Vec<StatusPart> = Vec::new();
     for (i, c) in cuts.iter().enumerate() {
-        // saturate: calendar arithmetic on a date the program accepts
-        // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-        let end = cuts.get(i + 1).and_then(|n| n.pred_opt()).unwrap_or(to);
+        let end = cuts
+            .get(i + 1)
+            // saturate: the last part ends with the whole period
+            .map_or(to, |next| dates::prev_day(*next));
         let (days, _) = annual_days(ctx, s, *c)?;
         match out.last_mut() {
             Some(last) if last.2 == days => last.1 = end,
             _ => out.push((*c, end, days)),
         }
     }
+
     Ok(out)
 }
 
 /// The days of a working year counted for the vacation (ст. 9): without the excluded days, the
 /// unpaid days not counted and the holidays (none under martial law).
-struct CountedDays {
+pub(super) struct CountedDays {
     excluded: HashSet<NaiveDate>,
     unpaid_not_counted: HashSet<NaiveDate>,
     unpaid: HashSet<NaiveDate>,
 }
 
 impl CountedDays {
-    fn load(ctx: &dyn engine::BoundedReads, s: &Subject<'_>, y: &WorkYear) -> Result<Self> {
+    fn load(
+        ctx: &dyn module_sdk_ledger::BoundedReads,
+        s: &Subject<'_>,
+        y: &WorkYear,
+    ) -> Result<Self> {
         Ok(CountedDays {
             excluded: s.excluded_days.iter().copied().collect(),
             unpaid_not_counted: unpaid_not_counted_days(ctx, &s.unpaid_days, y.from, y.to)?
@@ -594,7 +568,7 @@ impl CountedDays {
     }
 
     /// Σ over the status parts of the duration × the counted days of the part in `from..=to`.
-    fn weighted(
+    pub(super) fn weighted(
         &self,
         cal: &Calendar,
         parts: &[StatusPart],
@@ -617,8 +591,8 @@ impl CountedDays {
 /// removed, earns the duration of each status in proportion to its days:
 /// `Σ (days of the status × counted days of the part) / divisor`, with the divisor and the rounding
 /// of an incomplete year, rounded once on the sum. `None` means one status for the whole year.
-fn mixed_status(
-    ctx: &dyn engine::BoundedReads,
+pub(super) fn mixed_status(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     s: &Subject<'_>,
     y: &WorkYear,
 ) -> Result<Option<(Vec<StatusPart>, CountedDays)>> {
@@ -632,7 +606,7 @@ fn mixed_status(
 /// The right to the annual main vacation for a full working year `y` (ст. 6): the duration by the
 /// status, or, when the status changes inside the year, in proportion to the days of each status.
 pub fn year_annual_days(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     s: &Subject<'_>,
     y: &WorkYear,
@@ -649,7 +623,7 @@ pub fn year_annual_days(
     // A whole number of days after the rounding, far within `i64`.
     round_days(exact, rounding)
         .whole_days()
-        .map(kernel::Days::get)
+        .map(module_sdk_ledger::kernel::Days::get)
         .ok_or_else(|| Error::internal(format!("днів відпустки за рік {exact} — не ціле число")))
 }
 
@@ -720,9 +694,28 @@ pub struct Rights {
     // the leave of ст. 19 (`YearBalance::calendar`), ordered by start date.
     pub work_years: Vec<YearBalance>,
     pub totals: Vec<KindTotal>,
-    /// FIFO parts of the posted vacations: `(doc, kind, workYear from, to, days)`.
+    /// The posted vacations by the years whose balances they take.
     #[serde(skip)]
-    pub parts: Vec<(Id, String, NaiveDate, NaiveDate, FractionalDays)>,
+    pub parts: Vec<UsedPart>,
+}
+
+impl YearBalance {
+    /// The balance of `kind`; none if the year gives no such leave and none was taken in it.
+    pub fn kind(&self, kind: BalanceKind) -> Option<&KindBalance> {
+        self.kinds.iter().find(|k| k.kind == kind.code())
+    }
+
+    /// The days of `kind` for the full year: zero without the right.
+    pub fn entitled(&self, kind: BalanceKind) -> FractionalDays {
+        // saturate: a year without the kind gives no days of it
+        self.kind(kind).map_or(FractionalDays::ZERO, |k| k.entitled)
+    }
+
+    /// The days of `kind` taken from the year.
+    pub fn used(&self, kind: BalanceKind) -> FractionalDays {
+        // saturate: a year without the kind has none of its days used
+        self.kind(kind).map_or(FractionalDays::ZERO, |k| k.used)
+    }
 }
 
 impl Rights {
@@ -766,7 +759,7 @@ impl Rights {
 
 /// Days earned of `days` for a working year: `days × counted / divisor`, rounded to a whole day
 /// by the policy; not more than `days`.
-fn accrued_days(
+pub(super) fn accrued_days(
     days: i64,
     counted: i64,
     divisor: i64,
@@ -779,9 +772,63 @@ fn accrued_days(
     round_days(exact, rounding).min_of(whole(days))
 }
 
+/// The days of the register by kind and working year: the opening balances and the compensations.
+///
+/// Every date reads the opening balances: «Введення залишків відпусток» is the state at the start
+/// of accounting, not a movement on its date (the need on 31.12 of the year before and the
+/// inventory of the reserve on 31.12 count the same days: НП(С)БО 11 п. 17), so it is read whatever
+/// its date. The other movements are read up to the end of `on`. The employee is the lead dimension
+/// of the register's key.
+fn registered_days(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    org: &Id,
+    emp: &Employee,
+    exclude: Option<AnyDocRef>,
+    on: NaiveDate,
+) -> Result<HashMap<(String, NaiveDate), RegisteredDays>> {
+    let mut register: HashMap<(String, NaiveDate), RegisteredDays> = HashMap::new();
+    if ctx.app().register_def(VACATION_DAYS).is_err() {
+        return Ok(register);
+    }
+    let through = MomentBound::end_of_day(on);
+    for m in ctx.key_movements(VACATION_DAYS, org, &RegKey::of(emp.id), None, None)? {
+        if exclude.is_some_and(|x| x.id() == m.recorder_id) {
+            continue;
+        }
+        let doc = ctx.document(&m.recorder_id)?;
+        // The days used by a vacation are allocated by FIFO from the documents.
+        if doc.doc_type == doc_types::VACATION {
+            continue;
+        }
+        if doc.doc_type != VACATION_OPENING && !through.includes(m.moment) {
+            continue;
+        }
+
+        let mv = VacationDaysMove::from_reg_row(&m.row)?;
+        let moved = FractionalDays::new(mv.days.decimal() * Decimal::from(m.sign));
+        let days = register.entry((mv.kind, mv.work_year)).or_default();
+        // The compensated days: of a dismissal and of a compensation without one (ч. 2, 5 ст. 24
+        // Закону «Про відпустки»).
+        if doc.doc_type == doc_types::DISMISSAL || doc.doc_type == doc_types::VACATION_COMPENSATION
+        {
+            days.compensated -= moved;
+        } else {
+            days.opening += moved;
+        }
+    }
+    Ok(register)
+}
+
 /// Whole calendar days as days with a fraction.
 pub fn whole(days: i64) -> FractionalDays {
     FractionalDays::new(Decimal::from(days))
+}
+
+/// The whole days of a day count that has no fraction: an entitlement, a rounded number of days, a
+/// sum of such numbers. A fraction is an error of the program.
+pub(crate) fn whole_days(d: FractionalDays) -> Result<i64> {
+    let days = d.whole_days().map(module_sdk_ledger::kernel::Days::get);
+    days.ok_or_else(|| Error::internal(format!("очікували цілу кількість днів, а є {d}")))
 }
 
 /// Rounds to a whole day by the policy `hr.vacationDaysRounding`; the vacation reserve inventory
@@ -796,12 +843,8 @@ pub fn round_days(exact: FractionalDays, rounding: VacationDaysRounding) -> Frac
 /// The divisor for the days earned in working year `y`: the calendar days of the twelve months from
 /// its start (365 or 366), less the holidays observed in them (none under martial law, ст. 6 ч. 6
 /// Закону № 2136-IX).
-fn year_divisor(cal: &Calendar, y: &WorkYear) -> i64 {
-    let nominal_end = kernel::dates::checked_add_years(y.from, 1)
-        .and_then(|d| d.pred_opt())
-        // saturate: calendar arithmetic on a date the program accepts
-        // (kernel::MIN_YEAR…MAX_YEAR) cannot fail; the fallback is never taken
-        .unwrap_or(y.from);
+pub(super) fn year_divisor(cal: &Calendar, y: &WorkYear) -> i64 {
+    let nominal_end = dates::prev_day(dates::add_years(y.from, 1));
     i64::from(calendar_days(y.from, nominal_end))
         - i64::from(cal.observed_holidays(y.from, nominal_end))
 }
@@ -817,7 +860,7 @@ fn year_divisor(cal: &Calendar, y: &WorkYear) -> i64 {
 /// at most its accrued days; the days already used or compensated in the year are taken from that
 /// part first. This is the only place of the rule.
 pub fn days_before_2024(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     r: &Rights,
     days: FractionalDays,
     rounding: VacationDaysRounding,
@@ -839,19 +882,12 @@ pub fn days_before_2024(
                 FractionalDays::ZERO
             } else {
                 // The days of the year earned by 31.12.2023.
-                let nominal_end =
-                    match kernel::dates::checked_add_years(y.from, 1).and_then(|d| d.pred_opt()) {
-                        Some(d) => d,
-                        None => y.to,
-                    };
+                let nominal_end = dates::prev_day(dates::add_years(y.from, 1));
                 let divisor = i64::from(calendar_days(y.from, nominal_end))
                     - i64::from(cal.observed_holidays(y.from, nominal_end));
                 let counted = i64::from(calendar_days(y.from, cut))
                     - i64::from(cal.observed_holidays(y.from, cut));
-                let entitled = match k.entitled.whole_days() {
-                    Some(d) => d.get(),
-                    None => 0,
-                };
+                let entitled = whole_days(k.entitled)?;
                 let earned = accrued_days(entitled, counted, divisor, rounding).min_of(k.accrued);
                 // The used and compensated days of the year (a negative opening balance is days
                 // used before the start of accounting) come out of its earlier part first.
@@ -872,7 +908,7 @@ pub(crate) fn vacation_days(cal: &Calendar, from: NaiveDate, to: NaiveDate) -> i
 /// The rights and balances of an employee on `on`, the vacations posted before or on `on`,
 /// without one document (`exclude`).
 pub fn rights(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     tl: &Timeline,
@@ -887,7 +923,7 @@ pub fn rights(
 /// Закон «Про відпустки» is of employees (its preamble); a gig specialist has the annual paid break
 /// of his contract instead (ч. 4 ст. 21 Закону № 1667-IX), kept by the acts (`payroll.gph_act`).
 pub fn employee_rights(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     emp: &Employee,
     tl: &Timeline,
@@ -905,372 +941,6 @@ pub fn employee_rights(
     rights(ctx, org, emp, tl, on, None)
 }
 
-pub fn rights_of(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    s: &Subject<'_>,
-    on: NaiveDate,
-) -> Result<Rights> {
-    let cal = Calendar::load(ctx)?;
-    let rounding = HrPolicy::for_org(ctx, org, on)?.vacation_days_rounding;
-    let years = work_years(ctx, s, on)?;
-    let item = ctx.catalog_item_opt(&s.emp.id)?;
-    let rights_rows: Vec<RightRow> = item
-        .as_ref()
-        .and_then(|i| {
-            i.data
-                .get(VACATION_RIGHTS)
-                .and_then(Value::as_array)
-                .cloned()
-        })
-        // saturate: an optional value that was not entered means none (0 / empty), as the form shows it
-        .unwrap_or_default()
-        .iter()
-        .filter_map(Value::as_object)
-        .map(RightRow::of)
-        .collect::<Result<_>>()?;
-    // With the card flag «*» (постанова КМУ № 1290 п. 1 абз. 4), ст. 7 and п. 1 ч. 1 ст. 8 add up.
-    let several = match &item {
-        Some(i) => several_grounds(i)?,
-        None => false,
-    };
-    // Per year: kind → (entitled, accrued).
-    let mut table: Table = Vec::new();
-    for y in &years {
-        let end = on.min(y.to);
-        // saturate: an open end (no «по» date) is treated as the date it is compared with
-        let employed_end = s.tl.employment_end(y.from).map_or(end, |e| e.min(end));
-        let counted_raw = i64::from(calendar_days(y.from, employed_end));
-        let excluded_to_on = s
-            .excluded_days
-            .iter()
-            .filter(|d| **d >= y.from && **d <= employed_end)
-            .tally()
-            + unpaid_not_counted(ctx, &s.unpaid_days, y.from, employed_end)?;
-        let counted = (counted_raw - excluded_to_on).max(0);
-        // The holidays among the counted days leave the numerator as they leave the divisor (ст. 5
-        // ч. 2 Закону «Про відпустки»; none under martial law).
-        let holidays_counted = days(y.from, employed_end)
-            .filter(|d| {
-                cal.is_observed_holiday(*d)
-                    && !s.excluded_days.contains(d)
-                    && !s.unpaid_days.contains(d)
-            })
-            .tally();
-        let counted_days = (counted - holidays_counted).max(0);
-        let divisor = year_divisor(&cal, y);
-        let full = employed_end >= y.to;
-        let mut kinds: BTreeMap<String, KindBalance> = BTreeMap::new();
-        let put = |kinds: &mut BTreeMap<String, KindBalance>,
-                   kind: BalanceKind,
-                   entitled: i64,
-                   proportional: bool| {
-            let accrued = if full || !proportional {
-                whole(entitled)
-            } else {
-                accrued_days(entitled, counted_days, divisor, rounding)
-            };
-            let k = kind_entry(kinds, kind.code());
-            k.entitled += whole(entitled);
-            k.accrued += accrued;
-        };
-        if let Some((parts, cd)) = mixed_status(ctx, s, y)? {
-            // Takes the duration of each status for its days and rounds once, on the sum.
-            let annual = year_annual_days(ctx, org, s, y)?;
-            put(&mut kinds, BalanceKind::Annual, annual, true);
-            if !full && let Some(k) = kinds.get_mut(BalanceKind::Annual.code()) {
-                let exact = FractionalDays::new(
-                    Decimal::from(cd.weighted(&cal, &parts, y.from, employed_end))
-                        / Decimal::from(divisor.max(1)),
-                );
-                k.accrued = round_days(exact, rounding).min_of(whole(annual));
-            }
-        } else {
-            let (annual, _) = annual_days(ctx, s, y.from)?;
-            put(&mut kinds, BalanceKind::Annual, annual, true);
-        }
-        // The rights of ст. 7, п. 1 і п. 2 ч. 1 ст. 8 are alternatives (ч. 1 ст. 10): one right per
-        // working year, collected here. The others add up.
-        let mut alternative: Vec<AlternativeRight> = Vec::new();
-        for r in &rights_rows {
-            let kind = r.balance();
-            if kind.by_calendar_year() {
-                continue; // by calendar years (ст. 19; ЧАЕС; ст. 16-2), below
-            }
-            let (from, to) = (r.from, r.to);
-            if from.is_some_and(|f| f > y.to) || to.is_some_and(|t| t < y.from) {
-                continue;
-            }
-            let days = r.days;
-            if days <= 0 {
-                continue;
-            }
-            if let Some(right) = r.kind
-                && right.is_alternative_ground()
-            {
-                // The days of the year within the period of the right (grounds are compared by the
-                // days they give for the working year).
-                let first = match from {
-                    Some(f) => f.max(y.from),
-                    None => y.from,
-                };
-                let last = match to {
-                    Some(t) => t.min(y.to),
-                    None => y.to,
-                };
-                let in_year = i64::from(calendar_days(first, last));
-                alternative.push(AlternativeRight {
-                    kind: right,
-                    days,
-                    weight: days * in_year,
-                });
-                continue;
-            }
-            // The collective agreement and the other rights are granted for the time worked, each
-            // rounded separately.
-            put(&mut kinds, kind, days, true);
-        }
-        // ст. 7, 8 give the one right of the year, for the time worked (rounded on its own).
-        let chosen = additional_year_days(&alternative, several);
-        if chosen > 0 {
-            put(&mut kinds, BalanceKind::Additional, chosen, true);
-        }
-        table.push((y.clone(), counted, kinds));
-    }
-    // The leave of ст. 19 is given for each calendar year of the employment, in full regardless of
-    // the time worked.
-    let cyears = children_years(s, on);
-    let mut ctable: Table = Vec::new();
-    for y in &cyears {
-        let employed_end =
-            s.tl.employment_end(y.from)
-                // saturate: an open end (no «по» date) is treated as the date it is compared with
-                .map_or(on.min(y.to), |e| e.min(on.min(y.to)));
-        let counted = days(y.from, employed_end)
-            .filter(|d| !s.excluded_days.contains(d))
-            .tally();
-        let mut kinds: BTreeMap<String, KindBalance> = BTreeMap::new();
-        if counted > 0 {
-            let mut entitled = 0i64;
-            let mut by_right = false;
-            for r in rights_rows
-                .iter()
-                .filter(|r| r.balance() == BalanceKind::Children)
-            {
-                let (from, to) = (r.from, r.to);
-                if from.is_some_and(|f| f > y.to) || to.is_some_and(|t| t < y.from) {
-                    continue;
-                }
-                let days = r.days;
-                if days > 0 {
-                    entitled += days;
-                    by_right = true;
-                }
-            }
-            if !by_right
-                && children_ground(ctx, &s.person, employed_end)?
-                && in_children_leave_scope(ctx, &s.person, employed_end)?
-            {
-                entitled = norms::keys::CHILDREN_LEAVE_DAYS.on(ctx, y.from)?.get();
-            }
-            if entitled > 0 {
-                let k = kind_entry(&mut kinds, BalanceKind::Children.code());
-                k.entitled = whole(entitled);
-                k.accrued = whole(entitled);
-            }
-            // The Chornobyl leave (a provisional decision) and the leave of ст. 16-2 take the right
-            // of the card in force in the year, in full regardless of the time worked; one leave a
-            // year whatever the grounds, the longest.
-            for balance in [BalanceKind::Chornobyl, BalanceKind::Veteran] {
-                let days = rights_rows
-                    .iter()
-                    .filter(|r| r.balance() == balance)
-                    .filter(|r| {
-                        !(r.from.is_some_and(|f| f > y.to) || r.to.is_some_and(|t| t < y.from))
-                    })
-                    .map(|r| r.days)
-                    .max()
-                    // saturate: a missing key or an empty list adds nothing, so the total is zero
-                    .unwrap_or(0);
-                if days > 0 {
-                    let k = kind_entry(&mut kinds, balance.code());
-                    k.entitled = whole(days);
-                    k.accrued = whole(days);
-                }
-            }
-        }
-        ctable.push((y.clone(), counted, kinds));
-    }
-    // Opening and compensated movements: ст. 19 and ЧАЕС go to the calendar year that contains the
-    // date.
-    for ((kind, wy), (opening, compensated)) in &s.register {
-        let Ok(start) = wy.parse::<NaiveDate>() else {
-            continue;
-        };
-        let t = if kind_by_calendar_year(kind) && !ctable.is_empty() {
-            &mut ctable
-        } else {
-            &mut table
-        };
-        let idx = t
-            .iter()
-            .position(|(y, _, _)| y.from <= start && start <= y.to)
-            // saturate: an optional value that was not entered means none (0 / empty), as the form shows it
-            .unwrap_or(0);
-        if let Some((_, _, kinds)) = t.get_mut(idx) {
-            let k = kind_entry(kinds, kind);
-            k.opening += *opening;
-            k.compensated += *compensated;
-        }
-    }
-    for (_, _, kinds) in table.iter_mut().chain(ctable.iter_mut()) {
-        for k in kinds.values_mut() {
-            k.balance = k.accrued + k.opening - k.compensated;
-        }
-    }
-    // FIFO of the used days: ст. 19 over the calendar years, the rest over the working years; the
-    // Chornobyl leave only from the calendar year of its start (it is not carried over).
-    let mut parts = Vec::new();
-    let mut vacs = s.vacations.clone();
-    vacs.sort_by_key(|v| v.2);
-    for (doc, _, f, t, kind) in vacs {
-        if f > on || BalanceKind::parse(&kind).is_none() {
-            continue;
-        }
-        if s.tl.employment_start(f) != years.first().map(|y| y.from) {
-            continue;
-        }
-        let (tab, periods) = if kind_by_calendar_year(&kind) && !ctable.is_empty() {
-            (&mut ctable, &cyears)
-        } else {
-            (&mut table, &years)
-        };
-        let carried = kind_accumulates(&kind);
-        let mut left = whole(vacation_days(&cal, f, t.min(t)));
-        let n = tab.len();
-        for (i, (y, _, kinds)) in tab.iter_mut().enumerate() {
-            if !left.is_positive() {
-                break;
-            }
-            if y.from > f {
-                break;
-            }
-            let last = i + 1 == n || table_next_after(f, periods, i);
-            if !carried && !last {
-                continue;
-            }
-            let k = kind_entry(kinds, &kind);
-            let take = if last {
-                left
-            } else {
-                left.min_of(k.balance.positive_part())
-            };
-            if take.is_positive() {
-                k.used += take;
-                k.balance -= take;
-                parts.push((doc, kind.clone(), y.from, y.to, take));
-                left -= take;
-            }
-            if last {
-                break;
-            }
-        }
-    }
-    // Martial-law limit of the current working year (ч. 1 ст. 12 Закону № 2136-IX).
-    let policy = HrPolicy::for_org(ctx, org, on)?;
-    if policy.martial_annual_cap
-        && cal.is_martial(on)
-        && let Some(cap) = norms::keys::MARTIAL_ANNUAL_CAP_DAYS.on(ctx, on)?
-    {
-        let cap = whole(cap.get());
-        if let Some((y, _, kinds)) = table.last_mut() {
-            // The longer duration of a minor or a person with a disability goes by the status on
-            // the date.
-            let (_, special) = annual_days(ctx, s, on.min(y.to).max(y.from))?;
-            if !special && let Some(k) = kinds.get_mut(BalanceKind::Annual.code()) {
-                let available_now = (cap - k.used).positive_part();
-                k.deferred_martial = (k.balance - available_now).positive_part();
-            }
-        }
-    }
-    let mut totals: BTreeMap<String, KindTotal> = BTreeMap::new();
-    let mut work_years = Vec::new();
-    let calendar_rows = ctable
-        .into_iter()
-        .filter(|(_, _, kinds)| !kinds.is_empty())
-        .map(|row| (row, true));
-    for ((y, counted, kinds), calendar) in table
-        .into_iter()
-        .map(|row| (row, false))
-        .chain(calendar_rows)
-    {
-        // The balance of a kind that is not carried over counts only in the year of the date.
-        let current = y.from <= on && on <= y.to;
-        for k in kinds.values() {
-            if !kind_accumulates(&k.kind) && !current {
-                continue;
-            }
-            let t = totals.entry(k.kind.clone()).or_insert_with(|| KindTotal {
-                kind: k.kind.clone(),
-                kind_label: k.kind_label.clone(),
-                balance: FractionalDays::ZERO,
-                deferred_martial: FractionalDays::ZERO,
-                advance: FractionalDays::ZERO,
-            });
-            t.balance += k.balance;
-            t.deferred_martial += k.deferred_martial;
-        }
-        work_years.push(YearBalance {
-            from: y.from,
-            to: y.to,
-            excluded: y.excluded,
-            counted,
-            kinds: kinds.into_values().collect(),
-            calendar,
-        });
-    }
-    // By the start date, a working year before a calendar year that starts with it.
-    work_years.sort_by_key(|y| (y.from, y.calendar));
-    let mut totals: Vec<KindTotal> = totals.into_values().collect();
-    for t in totals.iter_mut() {
-        if t.balance.is_negative() {
-            t.advance = -t.balance;
-        }
-    }
-    // In the order of the kinds (an unknown one last).
-    totals.sort_by_key(|t| {
-        let kind = BalanceKind::parse(&t.kind);
-        (kind.is_none(), kind)
-    });
-    Ok(Rights {
-        employee: s.emp.id,
-        date: on,
-        work_years,
-        totals,
-        parts,
-    })
-}
-
-/// The years of [`rights_of`] being built: the period, its counted days and the balances by kind.
-type Table = Vec<(WorkYear, i64, BTreeMap<String, KindBalance>)>;
-
-/// The balance of `kind` in a year, an empty one when the year has none yet.
-fn kind_entry<'a>(kinds: &'a mut BTreeMap<String, KindBalance>, kind: &str) -> &'a mut KindBalance {
-    kinds
-        .entry(kind.to_string())
-        .or_insert_with(|| KindBalance {
-            kind: kind.to_string(),
-            kind_label: kind_label(kind).to_string(),
-            entitled: FractionalDays::ZERO,
-            accrued: FractionalDays::ZERO,
-            opening: FractionalDays::ZERO,
-            used: FractionalDays::ZERO,
-            compensated: FractionalDays::ZERO,
-            balance: FractionalDays::ZERO,
-            deferred_martial: FractionalDays::ZERO,
-        })
-}
-
 /// The periods of the leave of ст. 19: the calendar years of the continuous employment that
 /// includes `on`, from the year of its start (from the start date) through the year of `on`.
 /// `excluded` is none: the days not counted only decide whether the year earns the leave at all.
@@ -1281,7 +951,7 @@ pub fn children_years(s: &Subject<'_>, on: NaiveDate) -> Vec<WorkYear> {
     (start.year()..=on.year())
         .filter_map(|year| {
             let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)?;
-            let dec31 = kernel::dates::year_last_day(year)?;
+            let dec31 = dates::year_last_day(year)?;
             Some(WorkYear {
                 from: jan1.max(start),
                 to: dec31,
@@ -1291,17 +961,11 @@ pub fn children_years(s: &Subject<'_>, on: NaiveDate) -> Vec<WorkYear> {
         .collect()
 }
 
-/// Whether the working year containing `f` is the year `i` (the last year that started on or
-/// before the vacation).
-fn table_next_after(f: NaiveDate, years: &[WorkYear], i: usize) -> bool {
-    years.get(i + 1).is_none_or(|n| n.from > f)
-}
-
 /// Grounds of ст. 19 from the children on the person card: two or more children under 15
 /// (`hr.children_leave_child_age`), or a child with a disability (a child is under 18,
 /// `hr.child_age`). Other grounds come from the right row of the employee.
 pub fn children_ground(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     p: &PersonInfo,
     on: NaiveDate,
 ) -> Result<bool> {
@@ -1325,8 +989,8 @@ pub fn children_ground(
 /// (`hr.children_leave_scope`): from 09.05.2021 one of the parents; before that a woman, or a
 /// father who raises the children without the mother (the mark of a single parent of the social tax
 /// benefit). A card without the sex keeps the right.
-fn in_children_leave_scope(
-    ctx: &dyn engine::BoundedReads,
+pub(super) fn in_children_leave_scope(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     p: &PersonInfo,
     on: NaiveDate,
 ) -> Result<bool> {

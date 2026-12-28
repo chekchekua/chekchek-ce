@@ -1,0 +1,6 @@
+code = "excise"
+name = "Оптова торгівля підакцизними товарами"
+tier = "ledger"
+type = "ExciseModule"
+sdk = "2.x"
+order = 226

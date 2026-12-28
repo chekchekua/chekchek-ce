@@ -2,13 +2,14 @@
 //! its `hash`.
 
 use indexmap::IndexMap;
-use kernel::{Amount, Id, Qty};
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::kernel::{Amount, Id, Qty};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use engine::notice::NoticeCatalog;
+use module_sdk_ledger::notice::NoticeCatalog;
 
 pub use crate::notices::MigrationNotice;
 
@@ -166,16 +167,46 @@ pub struct ItemRecord {
     pub counterparty_matched_by: Option<String>,
 }
 
+impl ItemRecord {
+    /// The record of the row at `place`; what the action does not have stays blank.
+    pub(crate) fn of(place: &Place, ty: &str, action: &str, source: &str, name: &str) -> Self {
+        ItemRecord {
+            file: place.file.clone(),
+            sheet: place.sheet,
+            row: place.row,
+            object_type: ty.to_string(),
+            action: action.to_string(),
+            source_text: source.to_string(),
+            name: name.to_string(),
+            matched_by: None,
+            id: None,
+            changes: Vec::new(),
+            conflicts: Vec::new(),
+            duplicate_of: None,
+            message: None,
+            counterparty: None,
+            counterparty_matched_by: None,
+        }
+    }
+}
+
 /// One line of the account map.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "MigrationAccountLine")]
 pub struct AccountLine {
     pub from: String,
+    /// The analytics the line is for, on an account of the simplified chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     pub from_name: Option<String>,
     pub to: Option<String>,
-    /// `user`, `skip`, `same`, `parent`, `tax` (the tax's settlement account), `error`
+    /// `user`, `skip`, `same`, `parent`, `tax` (the tax's settlement account), `analytics` (an
+    /// account of the simplified chart by the analytics of its rows), `choose` (the analytics does
+    /// not say: the accountant chooses one of `choices`), `error`
     pub rule: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     pub sub: Option<Value>,
     pub dr: Amount,
     pub cr: Amount,
@@ -204,7 +235,7 @@ pub struct CurrencyTotal {
     pub dr: Amount,
     pub cr: Amount,
     /// Dt − Ct in the currency.
-    pub cur_amount: kernel::CurAmount,
+    pub cur_amount: module_sdk_ledger::kernel::CurAmount,
 }
 
 #[derive(Debug, Clone, Serialize, Default, JsonSchema)]
@@ -220,7 +251,8 @@ pub struct DocAccounts {
 pub struct DocReport {
     #[serde(rename = "type")]
     pub doc_type: String,
-    /// `create`, `update`, `unchanged`
+    /// `create`, `update`, `unchanged`; `withdraw`: the deletion mark, because the replaced balances
+    /// have fewer batches of the stock
     pub action: String,
     pub id: Option<Id>,
     pub number: Option<String>,
@@ -275,7 +307,7 @@ pub struct Report {
     pub errors: Vec<Issue>,
     pub warnings: Vec<Issue>,
     /// Engine errors that decide the error code of an import (1002 of a locked period).
-    pub period_lock: Option<engine::Error>,
+    pub period_lock: Option<module_sdk_ledger::Error>,
 }
 
 impl Report {
@@ -304,6 +336,18 @@ impl Report {
     pub fn error(&mut self, issue: Issue) {
         if !self.errors.contains(&issue) {
             self.errors.push(issue);
+        }
+    }
+
+    /// The changes of a created card that a later step of the run has completed (the stock account
+    /// by the balances).
+    pub fn changes_of_created(&mut self, ty: &str, name: &str, changes: Vec<FieldChange>) {
+        let record = self
+            .items
+            .iter_mut()
+            .find(|i| i.action == "create" && i.object_type == ty && i.name == name);
+        if let Some(record) = record {
+            record.changes = changes;
         }
     }
 
@@ -382,7 +426,8 @@ pub struct MigrationReport {
     pub balances: Balances,
     pub errors: Vec<Issue>,
     pub warnings: Vec<Issue>,
-    /// SHA-256 of the report without ids, numbers and time.
+    /// SHA-256 of the report without ids and numbers: the same files give the same one while the
+    /// database does not change.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hash: String,
     /// `migration.import`: the batch in the migration journal.
@@ -390,25 +435,57 @@ pub struct MigrationReport {
     pub batch: Option<Id>,
 }
 
+/// The length of an id as text.
+const ID_LEN: usize = 36;
+
 fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && Id::parse(s).is_ok()
+    s.len() == ID_LEN && s.as_bytes().get(8) == Some(&b'-') && Id::parse(s).is_ok()
 }
 
-/// Removes what differs between a preview and an import of the same plan: ids and numbers of
-/// objects and documents.
+/// The text without the ids inside it (a value of the card that has no words of its own).
+fn without_ids(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        if let Some((id, tail)) = rest.split_at_checked(ID_LEN)
+            && is_uuid(id)
+        {
+            rest = tail;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let Some(c) = chars.next() else { break };
+        out.push(c);
+        rest = chars.as_str();
+    }
+    out
+}
+
+/// Whether the value says nothing of the plan: it is blank or it is only an id. An object of the run
+/// has an id in an import and none in a preview, so the two are the same.
+fn is_blank_or_id(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => is_uuid(s),
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+/// Removes what differs between a preview and an import of the same plan: the ids and the numbers of
+/// the objects and the documents, wherever the report has them. A run gives its new objects new ids,
+/// so no id may tell one plan from another; the names, the actions and the amounts do.
 fn canonical(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(
             m.iter()
                 .filter(|(k, _)| !matches!(k.as_str(), "id" | "number" | "hash"))
+                .filter(|(_, v)| !is_blank_or_id(v))
                 .map(|(k, v)| (k.clone(), canonical(v)))
                 .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
-        Value::String(s) if is_uuid(s) => Value::String(String::new()),
-        other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => {
-            other.clone()
-        }
+        Value::String(s) => Value::String(without_ids(s)),
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_)) => other.clone(),
     }
 }
 
@@ -419,7 +496,7 @@ pub fn hash(report: &Value) -> String {
 
 /// «1 помилка», «4 помилки», «9 помилок».
 pub fn errors_text(n: usize) -> String {
-    kernel::words::counted(n, ["помилка", "помилки", "помилок"])
+    words::counted(n, ["помилка", "помилки", "помилок"])
 }
 
 #[cfg(test)]
@@ -437,14 +514,58 @@ mod tests {
         assert_eq!(errors_text(12), "12 помилок");
     }
 
+    /// A report of the objects and the documents of a run.
+    fn plan(items: Value, documents: Value) -> Value {
+        json!({"items": items, "documents": documents})
+    }
+
     #[test]
     fn hash_ignores_ids_and_numbers() {
-        let a = json!({"items": [{"id": Id::new(), "name": "x", "counterparty": Id::new().to_string()}],
-                       "documents": [{"number": "ВЗ-000001", "action": "create"}]});
-        let b = json!({"items": [{"id": null, "name": "x", "counterparty": Id::new().to_string()}],
-                       "documents": [{"number": null, "action": "create"}]});
+        let a = plan(
+            json!([{"id": Id::new(), "name": "x", "counterparty": Id::new().to_string()}]),
+            json!([{"number": "ВЗ-000001", "action": "create"}]),
+        );
+        let b = plan(
+            json!([{"id": null, "name": "x", "counterparty": Id::new().to_string()}]),
+            json!([{"number": null, "action": "create"}]),
+        );
         assert_eq!(hash(&a), hash(&b));
-        let c = json!({"items": [{"id": null, "name": "y"}], "documents": [{"action": "create"}]});
+        let c = plan(
+            json!([{"id": null, "name": "y"}]),
+            json!([{"action": "create"}]),
+        );
         assert_ne!(hash(&a), hash(&c));
+    }
+
+    /// A contract of a counterparty that the same run creates: the preview has no id to show for the
+    /// owner, the import has one.
+    #[test]
+    fn hash_does_not_tell_an_id_from_no_id() {
+        let preview = plan(
+            json!([{"type": "contract", "name": "№ 1", "matchedBy": "link"}]),
+            json!([]),
+        );
+        let import = plan(
+            json!([{"type": "contract", "name": "№ 1", "matchedBy": "link",
+                    "counterparty": Id::new().to_string()}]),
+            json!([]),
+        );
+        assert_eq!(hash(&preview), hash(&import));
+    }
+
+    /// An id inside a text or an analytics block is an id too; the words around it are the plan.
+    #[test]
+    fn hash_ignores_ids_inside_texts() {
+        let of = |account: &str| {
+            let id = Id::new().to_string();
+            json!({"text": format!("рахунок {account}, підрозділ {id}: «Цех»"),
+                   "to": {"account": account, "analytics": {"division": id}}})
+        };
+        assert_eq!(hash(&of("23")), hash(&of("23")));
+        assert_ne!(hash(&of("23")), hash(&of("91")));
+        assert_eq!(
+            without_ids("Склад № 1 — «Основний»"),
+            "Склад № 1 — «Основний»"
+        );
     }
 }

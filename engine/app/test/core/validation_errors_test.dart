@@ -4,6 +4,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oblik/core/json.dart';
 import 'package:oblik/core/models/models.dart';
+import 'package:oblik/core/row_shift.dart';
 import 'package:oblik/core/rpc/rpc_exception.dart';
 import 'package:oblik/core/validation/form_validation.dart';
 import 'package:oblik/core/validation/validation_errors.dart';
@@ -209,6 +210,21 @@ void main() {
     });
   });
 
+  test(
+    'the key of a field of an external service has dots and is one name',
+    () {
+      final e = ValidationErrors.of(
+        _error([
+          _m('header.ext.crm.stage', 'Немає такого значення'),
+          _m('goods[1].ext.crm.note', 'Задовгий текст'),
+        ]),
+        form: ValidationForm.document,
+      );
+      expect(e.fieldMessage('ext.crm.stage'), 'Немає такого значення');
+      expect(e.cellMessage('goods', 1, 'ext.crm.note'), 'Задовгий текст');
+    },
+  );
+
   group('both shapes give the same place', () {
     ValidationError one(JsonMap message, ValidationForm form) =>
         ValidationErrors.of(_error([message]), form: form).all.single;
@@ -332,6 +348,54 @@ void main() {
       expect((e.key, e.fieldPath), ('edrpou', 'data.edrpou'));
       expect(one(_m('', 'х'), ValidationForm.params).fieldPath, isNull);
     });
+  });
+
+  group('the rows of a table part shift: an error follows its row', () {
+    final errors = ValidationErrors.parsed(const [
+      {'field': 'date', 'message': 'Заповніть дату'},
+      {
+        'field': 'goods[1].qty',
+        'pointer': '/tables/goods/1/qty',
+        'message': 'Товари, рядок 2: не заповнено поле «Кількість»',
+      },
+      {
+        'field': 'services[1].qty',
+        'message': 'Послуги, рядок 2: не заповнено поле «Кількість»',
+      },
+    ], form: ValidationForm.document);
+    const services =
+        'services[1].qty: Послуги, рядок 2: не заповнено поле «Кількість»';
+    String goods(int row) =>
+        'goods[$row].qty: Товари, рядок ${row + 1}: не заповнено поле '
+        '«Кількість»';
+
+    for (final (what, shift, rows) in [
+      ('a new row above', RowShift.inserted('goods', 0), [2]),
+      ('a new row below', RowShift.inserted('goods', 2), [1]),
+      ('copied', RowShift.copied('goods', 1), [1, 2]),
+      ('moved', RowShift.moved('goods', 1, 0), [0]),
+      ('a row above removed', RowShift.removed('goods', 0), [0]),
+      ('removed itself', RowShift.removed('goods', 1), <int>[]),
+    ]) {
+      test(what, () {
+        final after = errors.following(shift);
+        expect(
+          [for (final e in after.all) '$e'],
+          [
+            'date: Заповніть дату',
+            for (final row in rows) goods(row),
+            services,
+          ],
+        );
+        expect(
+          [for (final e in after.forTable('goods')) (e.fieldPath, e.pointer)],
+          [
+            for (final row in rows)
+              ('goods[$row].qty', '/tables/goods/$row/qty'),
+          ],
+        );
+      });
+    }
   });
 
   group('lookups', () {

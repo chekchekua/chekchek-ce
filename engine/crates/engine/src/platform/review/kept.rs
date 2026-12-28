@@ -180,7 +180,8 @@ pub(crate) fn deadlines_unit(
 }
 
 /// The deadlines of the source `entry` of `org` on `today` up to `to`: the stored ones while they
-/// are still valid, otherwise the source runs now ([`super::run::source_deadlines`]).
+/// are still valid, otherwise the source runs now ([`super::run::source_deadlines`]). A source of
+/// the program's state runs at every read ([`super::DeadlineMeta`]).
 pub(crate) fn deadlines(
     read: &ReadCtx<'_>,
     entry: &DeadlineEntry,
@@ -190,6 +191,9 @@ pub(crate) fn deadlines(
     horizon: i64,
     miss: Miss,
 ) -> Result<SourceDeadlines> {
+    if entry.meta.of_program {
+        return super::run::source_deadlines(read, entry, org, today, to, horizon);
+    }
     memo::remembered(
         read,
         &deadlines_unit(org, &entry.meta.code, today, to, horizon),

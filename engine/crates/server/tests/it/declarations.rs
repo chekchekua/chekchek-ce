@@ -37,21 +37,22 @@ fn no_module_of_the_application_is_the_registrations_of_a_test() {
 /// The document types without a print form of their own (`Manifest::unprinted`, D13) are a closed
 /// list in the manifests. `build` keeps it exact (listing a type that prints, or that the module
 /// does not register, is an error), and this test lets it only shrink. Remove the line when a type
-/// gets its form; a new document type must have one. The same applies to modules without an
+/// gets its form; a new document type must have one, or a new line with its reason that a review
+/// accepts. The same applies to modules without an
 /// `api.guide` recipe (`Manifest::without_guide`, D13): a new module provides a recipe. No list of
 /// codes without a prefix exists: every module code is `<space>.<name>`, and D03 of `build` has no
 /// exception.
 #[test]
 fn the_unprinted_types_and_the_modules_without_a_recipe_only_shrink() {
     // The lists are compared exactly: comparing only totals would let a new entry replace a removed
-    // one. The lines are `<module> unprinted <code>` and `<module> without_guide`. `D13_UPDATE=1`
+    // one. The lines are `<module> unprinted <code> <reason>` and `<module> without_guide`. `D13_UPDATE=1`
     // rewrites the file when the lists have only shrunk.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/d13_exceptions.txt");
     let app = crate::app_builder().build().expect("server build");
     let mut now: Vec<String> = Vec::new();
     for m in app.manifests() {
-        for (code, _) in &m.unprinted {
-            now.push(format!("{} unprinted {code}", m.code));
+        for (code, reason) in &m.unprinted {
+            now.push(format!("{} unprinted {code} {reason:?}", m.code));
         }
         // A module an agent sees without a recipe of api.guide (`Manifest::without_guide`, D13):
         // the agent finds its way by `api.module` alone.
@@ -81,7 +82,7 @@ fn the_unprinted_types_and_the_modules_without_a_recipe_only_shrink() {
     if !gone.is_empty() && std::env::var_os("D13_UPDATE").is_some() {
         let mut out = String::from(
             "# The exceptions of D13 (server/tests/it/declarations.rs): the document types \
-             without a print form of their own (`Manifest::unprinted`) and the modules without \
+             without a print form of their own with the reason (`Manifest::unprinted`, `NoPrintForm`) and the modules without \
              a recipe of api.guide (`Manifest::without_guide`). They only shrink.\n",
         );
         for l in &now {

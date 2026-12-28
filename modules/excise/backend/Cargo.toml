@@ -1,0 +1,31 @@
+[package]
+name = "mod-excise"
+description = "Wholesale of excisable goods: the monthly report № 1-ОП of a holder of a wholesale licence for alcohol, tobacco or liquids for electronic cigarettes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The contract: everything of the program the module may use. A module depends on no other `mod-*`
+# (`cargo xtask check-deps deps contract`, dev-dependencies included).
+module-sdk-ledger = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Typed use case inputs (`module_sdk_ledger::input!`)
+livr = { workspace = true }
+# Typed outputs of the use cases (the JSON Schema of the OpenRPC document)
+schemars = { workspace = true, features = ["chrono04"] }
+
+[dev-dependencies]
+# The harness of the tests: only in their builds
+module-sdk-ledger = { workspace = true, features = ["test-stubs"] }
+pretty_assertions = { workspace = true }
+
+[lints]
+workspace = true

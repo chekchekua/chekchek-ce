@@ -6,7 +6,8 @@
 //! The check counts calls of `prepare_cached(` in the production code of `engine` and `server`
 //! whose first string literal is a write (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, any case), or
 //! that name a constant holding such a text (one of the same crates, or the generated
-//! `BookColumns::INSERT`). The platform has one exception of its own, not counted, and only once:
+//! `BookColumns::INSERT`) or a variable of the same function bound with it
+//! (`let sql = format!("INSERT …")`). The platform has one exception of its own, not counted, and only once:
 //! [`ROW_OF_THE_BOOKS`] (why it is safe there is explained there). The list is empty and stays so
 //! (a ban). Key: file, count of statements.
 
@@ -87,6 +88,32 @@ fn names_one(toks: &[Token], open: usize, constants: &BTreeSet<&str>) -> bool {
     })
 }
 
+/// Whether the arguments of the call whose `(` is at `toks[open]` name a variable of the same
+/// function whose last `let` before the call holds the text of a write.
+fn names_a_written_variable(toks: &[Token], open: usize) -> bool {
+    let start = toks[..open]
+        .iter()
+        .rposition(|t| t.is_ident("fn"))
+        .unwrap_or_default();
+    let before = &toks[start..open];
+    let bound = |name: &str| {
+        let at = (1..before.len()).rev().find(|&i| {
+            before[i].is_ident(name)
+                && (before[i - 1].is_ident("let")
+                    || i > 1 && before[i - 1].is_ident("mut") && before[i - 2].is_ident("let"))
+        })?;
+        Some(before[at..].iter().take_while(|t| !t.is_punct(';')))
+    };
+    let end = skip_group(toks, open);
+    toks.get(open + 1..end).is_some_and(|args| {
+        args.iter()
+            .filter_map(Token::ident)
+            .filter_map(bound)
+            .flatten()
+            .any(|t| matches!(&t.tok, Tok::Str(s) if writes(s)))
+    })
+}
+
 pub fn run(input: &Input) -> Result<Findings, String> {
     let mut out = Findings::new();
     let constants = written_constants(input);
@@ -108,7 +135,10 @@ pub fn run(input: &Input) -> Result<Findings, String> {
                     excepted = true;
                     continue;
                 }
-                if named || first_literal(toks, i + 1).is_some_and(writes) {
+                if named
+                    || first_literal(toks, i + 1).is_some_and(writes)
+                    || names_a_written_variable(toks, i + 1)
+                {
                     count(&mut out, &u.path, format!("{}:{}", u.path, toks[i].line));
                 }
             }
@@ -155,6 +185,24 @@ mod tests { fn t() { conn.prepare_cached("DELETE FROM t").unwrap(); } }
             ["engine/crates/engine/src/feed.rs"]
         );
         assert_eq!(found["engine/crates/engine/src/feed.rs"].count, Some(2));
+    }
+
+    #[test]
+    fn a_cached_write_in_a_variable_is_found() {
+        let code = r#"
+fn put(conn: &Connection) {
+    let sql = format!("INSERT INTO {TABLE}(org) VALUES (?1)");
+    conn.prepare_cached(&sql)?.execute([1])?;
+    let mut text: String = "UPDATE sys_core_base_meta SET value = 1".into();
+    conn.prepare_cached(text.as_str())?;
+    let sql = format!("SELECT org FROM {TABLE}");
+    conn.prepare_cached(&sql)?;
+}
+fn get(conn: &Connection, text: &str) { conn.prepare_cached(text)?; }
+"#;
+        let input = fake::input(vec![fake::krate("engine")], &[("engine", "store.rs", code)]);
+        let found = run(&input).unwrap();
+        assert_eq!(found["engine/crates/engine/src/store.rs"].count, Some(2));
     }
 
     #[test]

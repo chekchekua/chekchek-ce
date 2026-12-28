@@ -11,14 +11,18 @@
 //! and «Не кваліфікований» is a value.
 
 use chrono::NaiveDate;
-use engine::extension::{Checks, States};
-use engine::field_states::FieldState;
-use engine::prelude::*;
+use module_sdk_ledger::extension::{Checks, States};
+use module_sdk_ledger::field_states::FieldState;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::payroll::queries::diia::qualified::{ACTIVITY_FIELD, DiiaActivityOfItem};
 
 /// The first organization in the database that is a Дія Сіті resident on `date`.
-fn resident(ctx: &dyn engine::BoundedReads, date: NaiveDate) -> Result<Option<CatalogItem>> {
+fn resident(
+    ctx: &dyn module_sdk_ledger::BoundedReads,
+    date: NaiveDate,
+) -> Result<Option<CatalogItem>> {
     for org in ctx.organizations()? {
         if ctx.tax_regime(&org.id, date)?.is_resident() {
             return Ok(Some(org));
@@ -41,13 +45,14 @@ fn blank(item: &CatalogItem) -> bool {
 /// Adds the reason under a blank field of an item when the database has a resident; the quick card
 /// shows it (`states` of the extension `crate::payroll::extensions::item`).
 pub(crate) fn field_states(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
     out: &mut States<DiiaActivityOfItem>,
 ) -> Result<()> {
     if !blank(item) {
         return Ok(());
     }
+    // now: the card of an item has no date: the hint is for whoever sells it from today on
     if let Some(org) = resident(ctx, ctx.app().today())? {
         out.state(
             ACTIVITY_FIELD,
@@ -59,15 +64,16 @@ pub(crate) fn field_states(
 
 /// Warns about a saved item without a kind of activity when the database has a resident.
 pub(crate) fn warnings(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     item: &CatalogItem,
     out: &mut Checks<DiiaActivityOfItem>,
 ) -> Result<()> {
     if !blank(item) || ctx.catalog_item_opt(&item.id)?.is_none() {
         return Ok(());
     }
+    // now: the card of an item has no date: the hint is for whoever sells it from today on
     if let Some(org) = resident(ctx, ctx.app().today())? {
-        out.notice(engine::notice::Notice::on(
+        out.notice(Notice::on(
             crate::payroll::rules::notices::PayrollCardNotice::ItemDiiaActivityMissing,
             FieldError::new(
             format!("data.{ACTIVITY_FIELD}"),

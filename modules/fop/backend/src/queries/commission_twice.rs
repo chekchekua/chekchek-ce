@@ -7,11 +7,12 @@
 //! update. The program does not change them, so the income that nobody entered by hand is named
 //! ([`missed`]).
 
-use engine::format;
-use engine::kinds::Counterparty;
-use engine::notice::Notice;
-use engine::prelude::*;
-use engine::typed::{FieldSet, Kind, Ref, RegisterRecord};
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel::Year;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldSet, Kind, Ref, RegisterRecord};
 
 use crate::calculators::commission_income::{self, CALC};
 use crate::documents::fop_income_entry::{IncomeEntry, IncomeEntryHeader, IncomeEntryKind};
@@ -43,15 +44,15 @@ impl Booked {
 }
 
 /// A record made by hand.
-struct ByHand {
-    document: Id,
-    date: Date,
-    agent: Option<Ref<Counterparty>>,
-    amount: Amount,
+pub(crate) struct ByHand {
+    pub document: Id,
+    pub date: Date,
+    pub agent: Option<Ref<Counterparty>>,
+    pub amount: Amount,
 }
 
 /// The quarter of a date, the shortest period of a declaration of the single tax.
-fn quarter(d: Date) -> (i32, u32) {
+pub(crate) fn quarter(d: Date) -> (i32, u32) {
     use chrono::Datelike;
     (d.year(), d.month0() / 3)
 }
@@ -68,10 +69,7 @@ fn same_income(r: &ByHand, b: &Booked) -> bool {
 /// calculator booked in their years. A record taken back by «Коригування» of the same amount says
 /// nothing any more.
 pub fn notices(ctx: &ReadCtx<'_>, org: &Id, from: Date, to: Date) -> Result<Vec<Notice>> {
-    let (first, last) = (
-        kernel::Year::of(from).first_day(),
-        kernel::Year::of(to).last_day(),
-    );
+    let (first, last) = (Year::of(from).first_day(), Year::of(to).last_day());
     let mut out = missed(ctx, org, from, to)?;
     let booked = booked(ctx, org, first, last)?;
     if booked.is_empty() {
@@ -79,10 +77,10 @@ pub fn notices(ctx: &ReadCtx<'_>, org: &Id, from: Date, to: Date) -> Result<Vec<
     }
     let (records, mut corrections) = by_hand(ctx, org, first, last)?;
     for r in records {
-        let year = kernel::Year::of(r.date);
+        let year = Year::of(r.date);
         let mut same: Vec<&Booked> = booked
             .iter()
-            .filter(|b| kernel::Year::of(b.date) == year && same_income(&r, b))
+            .filter(|b| Year::of(b.date) == year && same_income(&r, b))
             .collect();
         // The document of the same amount alone, when there is one.
         if same.iter().any(|b| b.is(r.amount)) {
@@ -126,7 +124,8 @@ pub fn notices(ctx: &ReadCtx<'_>, org: &Id, from: Date, to: Date) -> Result<Vec<
     Ok(out)
 }
 
-fn title(ctx: &ReadCtx<'_>, document: &Id) -> Result<String> {
+/// The title of a document for a message.
+pub(crate) fn title(ctx: &ReadCtx<'_>, document: &Id) -> Result<String> {
     // saturate: a document without a title (deleted) shows blank
     Ok(ctx.document_title(document)?.unwrap_or_default())
 }
@@ -172,14 +171,14 @@ fn missed(ctx: &ReadCtx<'_>, org: &Id, from: Date, to: Date) -> Result<Vec<Notic
     let (records, _) = by_hand(
         ctx,
         org,
-        kernel::Year::of(from).first_day(),
-        kernel::Year::of(until).last_day(),
+        Year::of(from).first_day(),
+        Year::of(until).last_day(),
     )?;
     let mut out = Vec::new();
     for b in income {
         if records
             .iter()
-            .any(|r| kernel::Year::of(r.date) == kernel::Year::of(b.date) && same_income(r, &b))
+            .any(|r| Year::of(r.date) == Year::of(b.date) && same_income(r, &b))
         {
             continue;
         }
@@ -271,7 +270,7 @@ fn booked(ctx: &ReadCtx<'_>, org: &Id, from: Date, to: Date) -> Result<Vec<Booke
 }
 
 /// The posted records of an income made by hand, and the corrections that take an income back.
-fn by_hand(
+pub(crate) fn by_hand(
     ctx: &ReadCtx<'_>,
     org: &Id,
     from: Date,
@@ -301,7 +300,9 @@ fn by_hand(
             | IncomeEntryKind::NonMonetary
             | IncomeEntryKind::Correction => records.push(entry),
             // Goods got for free and a refund are other events.
-            IncomeEntryKind::FreeGoods | IncomeEntryKind::ManualRefund => {}
+            IncomeEntryKind::FreeGoods
+            | IncomeEntryKind::ManualRefund
+            | IncomeEntryKind::PlatformLimit => {}
         }
     }
     Ok((records, corrections))
@@ -319,7 +320,7 @@ mod tests {
         Date::from_ymd_opt(2027, m, d).expect("a date")
     }
 
-    /// The example of the expert: 1 000,00 withheld and 9 000,00 offset on 31.03.2027.
+    /// 1 000,00 withheld and 9 000,00 offset on 31.03.2027.
     #[test]
     fn a_record_of_the_same_agent_or_the_same_amount_may_be_the_same_income() {
         let (agent, other) = (Ref::new(Id::new()), Ref::new(Id::new()));

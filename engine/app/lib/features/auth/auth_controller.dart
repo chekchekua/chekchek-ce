@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/signed_in_user.dart';
 import '../../core/config/server_config.dart';
 import '../../core/models/notification.dart';
 import '../../core/models/server_enums.g.dart';
@@ -685,9 +686,4 @@ class AuthController extends Notifier<AuthState> {
 
 final authProvider = NotifierProvider<AuthController, AuthState>(
   AuthController.new,
-);
-
-/// The signed-in user (`null` without users or before the login).
-final currentUserProvider = Provider<SessionUser?>(
-  (ref) => ref.watch(authProvider).user,
 );

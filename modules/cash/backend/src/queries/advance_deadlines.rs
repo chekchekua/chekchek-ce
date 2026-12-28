@@ -1,7 +1,7 @@
 //! Deadlines and coverage of the advances to accountable persons: one computation shared by the
 //! rule `cash.accountable_overdue_is_income` (its closing check), the port
-//! `engine::ports::AccountableDeadlines` (the reserve for doubtful debts on 372) and the indicator
-//! «Підзвітні суми без звіту» ([`crate::queries::accountable`]).
+//! `module_sdk_ledger::ports::AccountableDeadlines` (the reserve for doubtful debts on 372) and the
+//! indicator «Підзвітні суми без звіту» ([`crate::queries::accountable`]).
 //!
 //! **Basis** (the rule's documentation has the quotes): ПКУ пп. 170.9.3, 170.9.4 (from 01.04.2023,
 //! to the end of the month after the month the trip or the action ends, norm [`REPORT_MONTHS`]);
@@ -14,14 +14,17 @@
 //! judges the other advances. The port and the indicator read them from the database and return the
 //! error «Норму … не задано» ([`NormOn::required`]).
 
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::tax_profile::AccountingFloors;
+use module_sdk_ledger::typed::Ref;
 use std::collections::{BTreeMap, HashMap};
 
-use engine::accountable::AccountableRecord;
-use engine::calendar::NormCalendar;
-use engine::invariants::Event;
-use engine::norms::{NormOn, NormSource};
-use engine::prelude::*;
-use engine::typed::{Kind, RegisterRecord, TypedRow};
+use module_sdk_ledger::accountable::AccountableRecord;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::invariants::Event;
+use module_sdk_ledger::norms::{NormOn, NormSource};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, RegisterRecord, TypedRow};
 
 use crate::documents::advance_report::card_terms::CardTerms;
 use crate::documents::advance_report::model::{AdvanceReportHeader, AdvanceReportKind};
@@ -30,8 +33,8 @@ use crate::setup::norms::{
     REPORT_CARD_EXTENSION_MAX_BANKING_DAYS, REPORT_CARD_PAYMENT_BANKING_DAYS, REPORT_MONTHS,
 };
 
-/// The core register of the accountable persons (`engine::accountable`).
-const ACCOUNTABLE: &str = engine::accountable::REGISTER;
+/// The core register of the accountable persons (`module_sdk_ledger::accountable`).
+const ACCOUNTABLE: &str = module_sdk_ledger::accountable::REGISTER;
 
 /// The documents that open the accounting: their advances have no known date of issue.
 const OPENING: &str = "opening_balance";
@@ -156,7 +159,7 @@ impl Term {
         if let NormOn::InForce(n) = src.norm_on(REPORT_BANKING_DAYS, end)? {
             return Ok(NormOn::InForce(n.map(Term::BankingDays)));
         }
-        let floor = engine::accounting::tax_profile::AccountingFloors::load(src.reads())?.general;
+        let floor = AccountingFloors::load(src.reads())?.general;
         if end < floor {
             return Err(Error::validation(format!(
                 "Строк звіту про кошти під звіт на {} програма не визначає: дата раніша за нижню межу обліку {}",
@@ -174,7 +177,7 @@ impl Term {
             REPORT_BANKING_DAYS.def()
         };
         // A norm «не діє» read as «не задано»: the check records the finding Т11.
-        let gap = engine::norms::NormGap {
+        let gap = module_sdk_ledger::norms::NormGap {
             code: def.code,
             label: def.label,
             date: end,
@@ -290,7 +293,7 @@ pub(crate) fn compute<S: NormSource + ?Sized>(
     }
     let mut by_person: BTreeMap<Id, Vec<StoredMovement>> = BTreeMap::new();
     for m in read.movements(&q)? {
-        if let Some(e) = employee_of(&m) {
+        if let Some(e) = employee_of(&m)? {
             by_person.entry(e).or_default().push(m);
         }
     }
@@ -310,17 +313,17 @@ pub(crate) fn compute<S: NormSource + ?Sized>(
 /// closed (`crate::queries::accountable`), and that month is not later than the month of the
 /// moment. So when the moment is at the end of a month among the closed months from the start of
 /// the accounting (`closed`), nothing that the walk leaves out would be shown. The persons are
-/// those with a balance now ([`engine::accountable::open_balances`]) and those with movements after
-/// the closed months; all others have a zero balance at the end of the closed months and nothing
-/// after it.
+/// those with a balance now ([`module_sdk_ledger::accountable::open_balances`]) and those with
+/// movements after the closed months; all others have a zero balance at the end of the closed
+/// months and nothing after it.
 fn indicator_movements(
     read: &ReadCtx<'_>,
     org: &Id,
     date: Date,
     closed: &std::collections::BTreeSet<Period>,
 ) -> Result<Option<BTreeMap<Id, Vec<StoredMovement>>>> {
-    let open = engine::accountable::open_balances(read, org)?;
-    let Some(start) = engine::closing::accounting_start(read, org)? else {
+    let open = module_sdk_ledger::accountable::open_balances(read, org)?;
+    let Some(start) = module_sdk_ledger::closing::accounting_start(read, org)? else {
         return Ok(None);
     };
     // The last month of the closed months from the start of the accounting, before the month of the
@@ -339,7 +342,7 @@ fn indicator_movements(
     // months is the current balance less these movements.
     let mut after: BTreeMap<Id, Vec<StoredMovement>> = BTreeMap::new();
     for m in read.movements(&MovementQuery::new(ACCOUNTABLE, *org).after(end))? {
-        if let Some(e) = employee_of(&m) {
+        if let Some(e) = employee_of(&m)? {
             after.entry(e).or_default().push(m);
         }
     }
@@ -366,10 +369,10 @@ fn indicator_movements(
             // with a zero balance.
             let mut b = at_end;
             let mut zero: Option<Period> = None;
-            engine::accountable::months_back(
+            module_sdk_ledger::accountable::months_back(
                 read,
                 org,
-                engine::typed::Ref::new(person),
+                Ref::new(person),
                 last,
                 |p, net| {
                     b -= net;
@@ -396,123 +399,178 @@ fn walk<S: NormSource + ?Sized>(
     norms: &S,
     by_person: BTreeMap<Id, Vec<StoredMovement>>,
 ) -> Result<Vec<Advance>> {
-    let mut trips = Trips::default();
-    let cal = &NormCalendar::load(read)?;
-    let names = read.names();
-    let mut out: Vec<Pending> = Vec::new();
+    let mut walk = Walk {
+        read,
+        norms,
+        cal: NormCalendar::load(read)?,
+        names: read.names(),
+        trips: Trips::default(),
+        found: Vec::new(),
+    };
     for (person, movements) in by_person {
-        let mut open: Vec<Open> = Vec::new();
-        let mut surplus = Amount::ZERO;
-        for m in movements {
-            let amount = AccountableRecord::from_movement(&m)?.amount;
-            let date = m.moment.date;
+        let mut account = Account::default();
+        for m in &movements {
             if m.sign > 0 {
-                // An advance first reimburses what the person spent beyond the earlier advances.
-                let take = surplus.min_of(amount);
-                surplus -= take;
-                let rest = amount - take;
-                if !rest.is_positive() {
-                    continue;
-                }
-                let opening = read
-                    .document_opt(&m.recorder_id)?
-                    .is_none_or(|d| d.doc_type == OPENING);
-                let slot = if opening {
-                    None
-                } else {
-                    let title = read
-                        .document_title(&m.recorder_id)?
-                        .unwrap_or_else(|| kernel::format_date_ua(date));
-                    out.push(Pending {
-                        event: Event {
-                            key: serde_json::to_value(AdvanceKey {
-                                advance: m.recorder_id,
-                                employee: person,
-                                line: m.line_no,
-                            })?,
-                            date,
-                            document: Some(m.recorder_id),
-                            amount: kernel::Exact::new(rest.decimal()),
-                            label: format!(
-                                "{title}: аванс {} особі {}",
-                                engine::format::money(rest),
-                                names.get(&person.to_string())
-                            ),
-                            deadline: None,
-                        },
-                        employee: person,
-                        deadline: None,
-                        covered: Amount::ZERO,
-                        outstanding: rest,
-                    });
-                    Some(out.len() - 1)
-                };
-                open.push(Open {
-                    slot,
-                    date,
-                    document: m.recorder_id,
-                    remaining: rest,
-                    deadline: None,
-                });
+                walk.advance(person, &mut account, m)?;
             } else {
-                // The oldest advance first; the first cover of an advance fixes its deadline.
-                let trip = trips.of(read, m.recorder_id)?;
-                let mut rest = amount;
-                for o in open.iter_mut() {
-                    if !rest.is_positive() {
-                        break;
-                    }
-                    let take = rest.min_of(o.remaining);
-                    o.remaining -= take;
-                    rest -= take;
-                    let deadline = match &o.deadline {
-                        Some(d) => d.clone(),
-                        None => {
-                            let d = deadline_of_open(read, norms, cal, o, trip)?;
-                            o.deadline = Some(d.clone());
-                            if let Some(i) = o.slot {
-                                out[i].deadline = Some(d.clone());
-                            }
-                            d
-                        }
-                    };
-                    if let Some(i) = o.slot {
-                        out[i].outstanding -= take;
-                        if let NormOn::InForce(d) = deadline
-                            && date <= *d.value()
-                        {
-                            out[i].covered += take;
-                        }
-                    }
-                }
-                open.retain(|o| o.remaining.is_positive());
-                surplus += rest;
+                walk.cover(&mut account, m)?;
             }
         }
     }
-    // Advances whose deadline no cover has fixed get the deadline of an advance for the economic
-    // needs.
-    out.into_iter()
-        .map(|p| {
-            let deadline = match (p.deadline, p.event.document) {
-                (Some(d), _) => d,
-                (None, Some(doc)) => deadline_of(&norms.about(doc), cal, p.event.date, None)?,
-                (None, None) => deadline_of(read, cal, p.event.date, None)?,
-            };
-            let mut event = p.event;
-            event.deadline = match &deadline {
-                NormOn::InForce(d) => Some(*d.value()),
-                NormOn::Unset(_) | NormOn::NotInForce(_) => None,
-            };
-            Ok(Advance {
+    walk.finish()
+}
+
+/// What a person holds at a moment of the walk: never both an open advance and an overspending.
+#[derive(Default)]
+struct Account {
+    /// The advances not covered yet, the oldest first.
+    open: Vec<Open>,
+    /// What the person spent beyond the advances.
+    surplus: Amount,
+}
+
+struct Walk<'a, S: NormSource + ?Sized> {
+    read: &'a ReadCtx<'a>,
+    norms: &'a S,
+    cal: NormCalendar,
+    names: module_sdk_ledger::Names<'a>,
+    trips: Trips,
+    found: Vec<Pending>,
+}
+
+impl<S: NormSource + ?Sized> Walk<'_, S> {
+    /// An advance first reimburses what the person spent beyond the earlier advances; the rest is
+    /// open. An opening balance is covered in its turn but is not an advance of the result.
+    fn advance(&mut self, person: Id, account: &mut Account, m: &StoredMovement) -> Result<()> {
+        let amount = AccountableRecord::from_movement(m)?.amount;
+        let date = m.moment.date;
+        let reimbursed = account.surplus.min_of(amount);
+        account.surplus -= reimbursed;
+        let rest = amount - reimbursed;
+        if !rest.is_positive() {
+            return Ok(());
+        }
+
+        let opening = self
+            .read
+            .document_opt(&m.recorder_id)?
+            .is_none_or(|d| d.doc_type == OPENING);
+        let slot = if opening {
+            None
+        } else {
+            let event = self.event(person, m, rest)?;
+            self.found.push(Pending {
                 event,
-                employee: p.employee,
-                deadline,
-                covered: p.covered,
-                outstanding: p.outstanding,
-            })
+                employee: person,
+                deadline: None,
+                covered: Amount::ZERO,
+                outstanding: rest,
+            });
+            Some(self.found.len() - 1)
+        };
+        account.open.push(Open {
+            slot,
+            date,
+            document: m.recorder_id,
+            remaining: rest,
+            deadline: None,
+        });
+        Ok(())
+    }
+
+    fn event(&self, person: Id, m: &StoredMovement, rest: Amount) -> Result<Event> {
+        let date = m.moment.date;
+        let title = match self.read.document_title(&m.recorder_id)? {
+            Some(title) => title,
+            None => kernel::format_date_ua(date),
+        };
+        Ok(Event {
+            key: serde_json::to_value(AdvanceKey {
+                advance: m.recorder_id,
+                employee: person,
+                line: m.line_no,
+            })?,
+            date,
+            document: Some(m.recorder_id),
+            amount: kernel::Exact::new(rest.decimal()),
+            label: format!(
+                "{title}: аванс {} особі {}",
+                module_sdk_ledger::format::money(rest),
+                self.names.get(&person.to_string())
+            ),
+            deadline: None,
         })
-        .collect()
+    }
+
+    /// A report or a return covers the oldest advance first; the first cover of an advance fixes
+    /// its deadline.
+    fn cover(&mut self, account: &mut Account, m: &StoredMovement) -> Result<()> {
+        let mut rest = AccountableRecord::from_movement(m)?.amount;
+        let date = m.moment.date;
+        let trip = self.trips.of(self.read, m.recorder_id)?;
+        for open in &mut account.open {
+            if !rest.is_positive() {
+                break;
+            }
+            let take = rest.min_of(open.remaining);
+            open.remaining -= take;
+            rest -= take;
+            let deadline = match &open.deadline {
+                Some(deadline) => deadline.clone(),
+                None => {
+                    let deadline = deadline_of_open(self.read, self.norms, &self.cal, open, trip)?;
+                    open.deadline = Some(deadline.clone());
+                    deadline
+                }
+            };
+            if let Some(found) = open.slot.and_then(|slot| self.found.get_mut(slot)) {
+                found.outstanding -= take;
+                if let NormOn::InForce(day) = &deadline
+                    && date <= *day.value()
+                {
+                    found.covered += take;
+                }
+                found.deadline = Some(deadline);
+            }
+        }
+        account.open.retain(|o| o.remaining.is_positive());
+        account.surplus += rest;
+        Ok(())
+    }
+
+    /// Advances whose deadline no cover has fixed get the deadline of an advance for the economic
+    /// needs.
+    fn finish(self) -> Result<Vec<Advance>> {
+        let Walk {
+            read,
+            norms,
+            cal,
+            found,
+            ..
+        } = self;
+        found
+            .into_iter()
+            .map(|p| {
+                let deadline = match (p.deadline, p.event.document) {
+                    (Some(d), _) => d,
+                    (None, Some(doc)) => deadline_of(&norms.about(doc), &cal, p.event.date, None)?,
+                    (None, None) => deadline_of(read, &cal, p.event.date, None)?,
+                };
+                let mut event = p.event;
+                event.deadline = match &deadline {
+                    NormOn::InForce(d) => Some(*d.value()),
+                    NormOn::Unset(_) | NormOn::NotInForce(_) => None,
+                };
+                Ok(Advance {
+                    event,
+                    employee: p.employee,
+                    deadline,
+                    covered: p.covered,
+                    outstanding: p.outstanding,
+                })
+            })
+            .collect()
+    }
 }
 
 /// An advance while its covers are read: the deadline once the first cover fixed it.
@@ -525,17 +583,17 @@ struct Pending {
 }
 
 /// The deadline of every advance of `org` issued up to `to`, for the port
-/// `engine::ports::AccountableDeadlines` (the reserve for doubtful debts on 372). These are the
-/// same deadlines the rule judges; a date without a term is the error «Норму … не задано».
+/// `module_sdk_ledger::ports::AccountableDeadlines` (the reserve for doubtful debts on 372). These
+/// are the same deadlines the rule judges; a date without a term is the error «Норму … не задано».
 pub(crate) fn deadlines(
     read: &ReadCtx<'_>,
     org: &Id,
     to: Date,
-) -> Result<Vec<engine::ports::AdvanceDeadline>> {
+) -> Result<Vec<module_sdk_ledger::ports::AdvanceDeadline>> {
     compute(read, read, org, Some(to))?
         .into_iter()
         .map(|a| {
-            Ok(engine::ports::AdvanceDeadline {
+            Ok(module_sdk_ledger::ports::AdvanceDeadline {
                 employee: a.employee,
                 issued: a.event.date,
                 deadline: a.deadline.required()?.into_value(),
@@ -599,13 +657,14 @@ pub(crate) fn advance_states(
         .collect()
 }
 
-/// The accountable person of a movement in the register of the accountable persons.
-fn employee_of(m: &StoredMovement) -> Option<Id> {
-    AccountableRecord::from_movement(m)
-        // saturate: a movement whose person cannot be read belongs to no one; the register's own
-        // rule (`engine.accountable_matches_ledger`) reports the damaged row
-        .ok()
-        .map(|r| r.employee.id())
+/// The accountable person of a movement in the register of the accountable persons; `None` for a
+/// movement without a person, which belongs to no one's advances. A damaged row is an error: the
+/// advances without it would show a wrong debt.
+fn employee_of(m: &StoredMovement) -> Result<Option<Id>> {
+    match m.row.dim(AccountableRecord::F.employee.name()) {
+        None | Some("") => Ok(None),
+        Some(_) => Ok(Some(AccountableRecord::from_movement(m)?.employee.id())),
+    }
 }
 
 #[cfg(test)]

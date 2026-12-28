@@ -41,17 +41,18 @@
 //! norms through the check: a day without a term is the finding «норму … на … не задано» about the
 //! document of the advance, and the other advances are still judged.
 
+use module_sdk_ledger::kernel;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::{Days, NaiveDate};
-use engine::invariants::{
+use module_sdk_ledger::invariants::{
     Area, CheckCtx, CoverageByDeadline, Deadline, Event, ReportFrom, Uncovered,
 };
-use engine::norms::NormOn;
-use engine::prelude::*;
-use engine::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
+use module_sdk_ledger::norms::NormOn;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::{Basis, Cost, Gate, Level, Outcome, RuleMeta};
 
 use super::{NBU148, SINCE};
 use crate::documents::{BANK_PAYMENT, BANK_RECEIPT, CASH_EXPENSE, CASH_RECEIPT};
@@ -60,8 +61,8 @@ use crate::queries::advance_deadlines::{self, Advance};
 /// Code of the rule.
 pub const CODE: &str = "cash.accountable_overdue_is_income";
 
-/// The register of the accountable persons (the core, `engine::accountable`).
-const ACCOUNTABLE: &str = engine::accountable::REGISTER;
+/// The register of the accountable persons (the core, `module_sdk_ledger::accountable`).
+const ACCOUNTABLE: &str = module_sdk_ledger::accountable::REGISTER;
 
 /// An organization's advances with their coverage, computed once per check; a database error is
 /// kept as it was, not turned into an internal error with its text.
@@ -128,7 +129,7 @@ fn message(u: &Uncovered<'_>) -> String {
     format!(
         "{}: не покрито авансовим звітом чи поверненням {} до граничного строку {} — дохід особи (пп. 164.2.11 ПКУ), що оподатковується ПДФО і військовим збором",
         u.event.label,
-        engine::format::money(Amount::new(u.missing.decimal())),
+        module_sdk_ledger::format::money(Amount::new(u.missing.decimal())),
         kernel::format_date_ua(u.deadline)
     )
 }

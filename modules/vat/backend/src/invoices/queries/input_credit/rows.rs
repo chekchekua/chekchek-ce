@@ -5,11 +5,11 @@
 
 use std::collections::BTreeMap;
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
 
-use engine::acc;
-use engine::typed::TypedRow;
-use engine::vat::VatRate;
+use module_sdk_ledger::acc;
+use module_sdk_ledger::typed::TypedRow;
+use module_sdk_ledger::vat::VatRate;
 
 use crate::domain::rows::RateSums;
 use crate::invoices::documents::common::vat_tax_ref;
@@ -25,8 +25,7 @@ pub fn content(doc: &Document, first_event: Option<chrono::NaiveDate>) -> Result
     let h = IncomingTaxInvoiceHeader::F;
     let base = format!(
         "ПДВ: податковий кредит за ПН № {} від {}",
-        // saturate: an invoice without the supplier's number names none in the content
-        doc.header.read(h.supplier_number)?.unwrap_or_default(),
+        doc.header.read_or_default(h.supplier_number)?,
         doc.header
             .read(h.supplier_date)?
             .map(ua_date)

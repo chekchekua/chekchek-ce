@@ -21,12 +21,12 @@
 //! **Negative balance control**: the owner gets back no more than they left
 //! ([`RegisterDef::control_negative`] on the quantity by owner and item, 1003 at stage 7).
 
-use engine::core_docs::OpeningBalance;
-use engine::invariants::mirror::From;
-use engine::kinds::{Counterparty, Item};
-use engine::prelude::*;
-use engine::typed::{Kind, Ref, RegisterRecord};
-use engine::{
+use module_sdk_ledger::core_docs::OpeningBalance;
+use module_sdk_ledger::invariants::mirror::From;
+use module_sdk_ledger::kinds::{Counterparty, Item};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Kind, Ref, RegisterRecord};
+use module_sdk_ledger::{
     Allow, Basis, Cost, EntryPolicy, Gate, Level, Measure, Mirror, Outcome, RuleDecl, RuleMeta,
 };
 

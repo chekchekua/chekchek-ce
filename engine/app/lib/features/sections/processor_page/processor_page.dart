@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import 'package:livr/livr.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/menu.dart';
 import '../../../core/format/formatters.dart';
 import '../../../core/json.dart';
 import '../../../core/models/api_docs.dart';
@@ -19,7 +20,7 @@ import '../../../core/ui/actions/action_buttons/action_buttons.dart';
 import '../../../core/ui/actions/action_host/action_host.dart';
 import '../../../core/ui/actions/app_action.dart';
 import '../../../core/ui/actions/app_commands.dart';
-import '../../../core/ui/async_view/async_view.dart';
+import '../../../core/ui/async_view/async_view.dart' hide LoadingIndicator;
 import '../../../core/ui/ds/ds.dart';
 import '../../../core/ui/form_builder/form_builder.dart';
 import '../../../core/ui/page_frame/page_frame.dart';
@@ -27,8 +28,7 @@ import '../../../core/validation/form_validation.dart';
 import '../../../core/validation/livr_messages.dart';
 import '../../../core/validation/livr_rules.dart';
 import '../../../core/validation/validation_errors.dart';
-import '../../../shell/routes.dart';
-import '../sections_provider.dart';
+import '../../../core/routes.dart';
 import '../../../core/session_epoch.dart';
 
 /// A server method: a Method Object from the server's OpenRPC document, as
@@ -240,10 +240,18 @@ class ProcessorPage extends ConsumerWidget {
       value: sections,
       onRetry: () => ref.invalidate(sectionsProvider),
       data: (list) {
-        final s = list.where((s) => s.code == section).firstOrNull;
-        final item = s?.items
+        SectionItem? itemOf(SectionInfo? s) => s?.items
             .where((i) => i.kind == MenuItemKind.processor && i.code == code)
             .firstOrNull;
+        // A processor the organization does not use opens too: Ctrl+K finds it
+        // and says why the menu does not have it.
+        final access = ref.watch(menuAccessProvider);
+        var s = list.where((s) => s.code == section).firstOrNull;
+        if (itemOf(s) == null) s = access.value?.section(section);
+        final item = itemOf(s);
+        if (item == null && access.isLoading && !access.hasValue) {
+          return const LoadingIndicator();
+        }
         if (item == null || item.method == null) {
           return PageFrame(
             title: 'Обробка',

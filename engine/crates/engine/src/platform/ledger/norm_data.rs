@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use super::norms::{BasisKind, NormDef, NormKind, NormVersion, Origin, WithoutVersion};
 use crate::ctx::WriteCtx;
 use crate::error::Result;
+use crate::platform::modules_seen;
 
 /// A data file of the built-in versions of a module ([`norm_data!`](crate::norm_data)): its path
 /// from the crates directory (for the messages of `build`) and its text, compiled in.
@@ -345,7 +346,13 @@ pub(crate) fn sync(ctx: &mut WriteCtx<'_>) -> Result<()> {
             Some(_) => {}
         }
     }
+    // The norms of a module the build lacks stay in the database: the months it was used in keep the
+    // values they were calculated by, and a build with the module finds them as it left them.
+    let lacking = modules_seen::any_absent(ctx.conn(), ctx.app())?;
     for (k, v) in &stored {
+        if lacking && ctx.app().norm_def(&v.code).is_none() {
+            continue;
+        }
         if !wanted.contains_key(k) {
             ctx.remove_builtin_norm_version(v)?;
             removed.push(change(v));

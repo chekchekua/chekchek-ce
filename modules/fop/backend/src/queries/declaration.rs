@@ -6,15 +6,17 @@
 //! Every function computes from the data (income book, statuses, holidays, ЄСВ bases), never
 //! from the accruals already posted, so a re-run of a closing step gives the same result.
 
-use engine::core_catalogs::OrgKind;
-use engine::kinds::Kved;
-use engine::notice::Notice;
-use engine::prelude::*;
+use module_sdk_ledger::calendar::NormCalendar;
+use module_sdk_ledger::core_catalogs::OrgKind;
+use module_sdk_ledger::kernel::Share;
+use module_sdk_ledger::kinds::Kved;
+use module_sdk_ledger::notice::Notice;
+use module_sdk_ledger::prelude::*;
 
 use crate::rules::notices::FopNotice;
-use engine::typed::{Ref, TypedRow};
-use kernel::OnDate;
-use kernel::{Percent, Year, dates};
+use module_sdk_ledger::kernel::OnDate;
+use module_sdk_ledger::kernel::{Percent, Year, dates};
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use crate::documents::fop_declaration::model::{
     DeclKvedLine, DeclarationHeader, DeclarationTables,
@@ -28,15 +30,18 @@ use crate::documents::{FOP_DECLARATION, LEGAL_DECLARATION};
 use crate::domain::calendar::{self, DeclarationDeadlines, jan1};
 use crate::domain::decl_period::DeclPeriod;
 use crate::domain::declaration::{
-    Columns, DeclRows, Meaning, fop_rows, legal_columns, split_columns,
+    Columns, DeclRows, IncomeByRows, Meaning, add_minimum_tax, add_minimum_tax_columns, fop_rows,
+    legal_columns, split_columns,
 };
 use crate::model::declaration_rows::{fop, legal as legal_line};
-use crate::model::rates::YearRates;
-use crate::model::status::{self, System, Timeline};
-use crate::queries::esv::{EsvMonth, esv_month};
-use crate::queries::fixed_month::fixed_month_as_of;
-use crate::queries::income::{income_by_rows, income_by_rows_as_of};
-use crate::queries::limit::limit_state;
+use crate::model::rates::{FOP_LEGAL_DECLARATION_FORM, YearRates};
+use crate::model::status::{self, System, ThirdGroupRate, Timeline};
+use crate::queries::esv::{EsvMonth, esv_month, opening_month};
+use crate::queries::fixed_month::{before_start_month, fixed_month_as_of};
+use crate::queries::income::{Known, income_by_rows, income_by_rows_as_of};
+use crate::queries::limit::limit_state_as_of;
+use crate::queries::minimum_tax;
+use crate::queries::obligations::filed_by_quarterly_form;
 use crate::queries::opening::{self, Opening};
 use crate::queries::staff;
 
@@ -97,7 +102,8 @@ pub struct Declaration {
     /// Annex 1 (ЄСВ), only in the annual declaration and at termination.
     pub esv: Vec<EsvMonth>,
     /// Row 10: the КВЕД codes with income, main first, as `(code, name, main)`.
-    pub kveds: Vec<(String, String, bool)>,
+    #[schemars(with = "Vec<(String, String, bool)>")]
+    pub kveds: Vec<Activity>,
     /// Row 9 / `HNACTL`: the largest number of employees in a month of the period.
     pub employees: i64,
     pub termination: bool,
@@ -122,6 +128,28 @@ pub struct Declaration {
     pub pay: Date,
     /// The tax status on the last day of the period.
     pub status: Option<String>,
+}
+
+impl Declaration {
+    /// The main kind of activity, or the first one when none is marked as main.
+    pub fn main_activity(&self) -> Option<&Activity> {
+        self.kveds.iter().find(|k| k.main).or(self.kveds.first())
+    }
+}
+
+/// A kind of activity (КВЕД) of row 10; the answer of the server has it as `[code, name, main]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "(String, String, bool)")]
+pub struct Activity {
+    pub code: String,
+    pub name: String,
+    pub main: bool,
+}
+
+impl From<Activity> for (String, String, bool) {
+    fn from(a: Activity) -> Self {
+        (a.code, a.name, a.main)
+    }
 }
 
 /// The single tax advances of group 1 or 2 accrued for the months of a quarter (розд. II / III of a
@@ -160,7 +188,7 @@ pub enum PrevSource {
 }
 
 /// The code of a value of a list, as the JSON had it when the field was text.
-fn code_of<T: engine::typed::FieldEnum, S: serde::Serializer>(
+fn code_of<T: module_sdk_ledger::typed::FieldEnum, S: serde::Serializer>(
     v: &T,
     s: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -203,13 +231,20 @@ impl Declaration {
 /// The КВЕД of row 10 computed from the income of `from..=end`: the activities of the income book
 /// records (a blank one is the main one), main first. Without income it is the main activity of the
 /// status.
+///
+/// Row 10 «Види підприємницької діяльності у звітному періоді» (in J0103509, розд. I row 4) is named
+/// «у звітному періоді» (наказ № 578 у ред. № 57), so it lists only the activities actually carried
+/// on in the reporting period (cumulative from 1 January), including activities outside the status
+/// (15 %, п. 293.4 ПКУ). Without income for the period, the main activity is listed (unverified: the
+/// requirements of Електронного кабінету for an empty row 10). For rows the accountant adds or
+/// removes in the declaration document, see [`apply_kved_edits`].
 fn computed_kveds(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     timeline: &Timeline,
     income_kveds: &[Option<Ref<Kved>>],
     from: Date,
     end: Date,
-) -> Result<Vec<(String, String, bool)>> {
+) -> Result<Vec<Activity>> {
     let periods = timeline.periods(from, end);
     let main = periods.last().and_then(|(_, _, s)| s.main_kved());
     let mut ids: Vec<Ref<Kved>> = Vec::new();
@@ -231,7 +266,11 @@ fn computed_kveds(
         // The error names an activity whose card cannot be read: row 10 without it would make the
         // return wrong.
         let item = ctx.catalog_item(&id.id())?;
-        kveds.push((item.code.clone(), item.name.clone(), Some(id) == main));
+        kveds.push(Activity {
+            code: item.code.clone(),
+            name: item.name.clone(),
+            main: Some(id) == main,
+        });
     }
     Ok(kveds)
 }
@@ -239,11 +278,11 @@ fn computed_kveds(
 /// The КВЕД of row 10 for a period, computed from the data without a document's edits (the list the
 /// declaration document merges its table with).
 pub fn used_kveds(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
     period: DeclPeriod,
-) -> Result<Vec<(String, String, bool)>> {
+) -> Result<Vec<Activity>> {
     let timeline = Timeline::load(ctx, org)?;
     let (from, end) = (jan1(year), period.end(year));
     let inc = income_by_rows(ctx, org, &timeline, from, end)?;
@@ -306,10 +345,7 @@ fn doc_type_of(doc: &Document) -> Result<Option<DeclDocType>> {
 /// are left out; rows added by hand (`manual`, a КВЕД without income in the period) are kept.
 /// `computed` is the КВЕД of the income, main first. A blank mark is «ні» and a blank text is
 /// empty; a damaged value is an error of its field.
-pub fn apply_kved_edits(
-    computed: &[(String, String, bool)],
-    rows: &[Row],
-) -> Result<Vec<(String, String, bool)>> {
+pub fn apply_kved_edits(computed: &[Activity], rows: &[Row]) -> Result<Vec<Activity>> {
     let k = DeclKvedLine::F;
     let mut excluded: Vec<String> = Vec::new();
     for r in rows {
@@ -317,9 +353,9 @@ pub fn apply_kved_edits(
             excluded.push(r.read_or_default(k.code)?);
         }
     }
-    let mut out: Vec<(String, String, bool)> = computed
+    let mut out: Vec<Activity> = computed
         .iter()
-        .filter(|(c, _, _)| !excluded.contains(c))
+        .filter(|k| !excluded.contains(&k.code))
         .cloned()
         .collect();
     for r in rows {
@@ -327,9 +363,13 @@ pub fn apply_kved_edits(
         if r.read_or_default(k.manual)?
             && !r.read_or_default(k.excluded)?
             && !code.is_empty()
-            && !out.iter().any(|(c, _, _)| *c == code)
+            && !out.iter().any(|k| k.code == code)
         {
-            out.push((code, r.read_or_default(k.name)?, false));
+            out.push(Activity {
+                code,
+                name: r.read_or_default(k.name)?,
+                main: false,
+            });
         }
     }
     Ok(out)
@@ -337,7 +377,7 @@ pub fn apply_kved_edits(
 
 /// Rows of the filed declaration of a period (document `fop.declaration` with status `filed`).
 fn filed_rows(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     doc_type: &str,
     year: Year,
@@ -346,7 +386,7 @@ fn filed_rows(
     // Read the posted declarations dated from the first day of the year onwards (a declaration for
     // a period of the year is dated in that year or later) through the index of documents by
     // period.
-    let docs = ctx.documents_of_period(org, doc_type, year.first_day(), kernel::dates::OPEN_END)?;
+    let docs = ctx.documents_of_period(org, doc_type, year.first_day(), dates::OPEN_END)?;
     let mut found: Option<DeclRows> = None;
     for d in docs {
         let Some(full) = ctx.document_opt(&d.id)? else {
@@ -382,7 +422,7 @@ pub fn declaration(
         org,
         year,
         period,
-        Cut::filed(Some(period.end(year)), edits),
+        Cut::filed(Known::reporting(period.end(year)), edits),
     )
 }
 
@@ -395,7 +435,7 @@ pub fn declaration_current(
     period: DeclPeriod,
 ) -> Result<Declaration> {
     let edits = kved_edits(ctx, org, year, period)?;
-    declaration_with(ctx, org, year, period, Cut::filed(None, edits))
+    declaration_with(ctx, org, year, period, Cut::filed(Known::ALL, edits))
 }
 
 /// [`declaration_current`] for a clarifying declaration, [`declaration`] otherwise.
@@ -417,14 +457,18 @@ pub fn declaration_for(
 /// the period come without the edits of the declaration documents: the form merges the edits of its
 /// own document (`fop_declaration::fill_document`).
 pub fn declaration_of_form(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
     period: DeclPeriod,
     clarifying: bool,
 ) -> Result<Declaration> {
-    let known_through = (!clarifying).then(|| period.end(year));
-    declaration_with(ctx, org, year, period, Cut::filed(known_through, None))
+    let known = if clarifying {
+        Known::ALL
+    } else {
+        Known::reporting(period.end(year))
+    };
+    declaration_with(ctx, org, year, period, Cut::filed(known, None))
 }
 
 /// The accountant's КВЕД edits in the declaration document of the period (in any status,
@@ -435,28 +479,24 @@ fn kved_edits(
     year: Year,
     period: DeclPeriod,
 ) -> Result<Option<Vec<Row>>> {
-    let doc_type = if status::org_kind(ctx, org)? == OrgKind::Legal {
-        LEGAL_DECLARATION
-    } else {
-        FOP_DECLARATION
-    };
+    let doc_type = declaration_type(status::org_kind(ctx, org)? == OrgKind::Legal);
     kved_edit_rows(ctx, org, doc_type, year, period)
 }
 
 /// The declaration computed entirely from the data (rows 13 and 24 recomputed, not taken from a
 /// filed declaration): the closing steps base their accruals on it.
 pub fn declaration_computed(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
     period: DeclPeriod,
 ) -> Result<Declaration> {
-    declaration_with(ctx, org, year, period, Cut::computed(None))
+    declaration_with(ctx, org, year, period, Cut::computed(Known::ALL))
 }
 
-/// [`declaration_computed`] with the data as they stood at the end of `known_through`: refunds of
-/// the advances of the period recorded later are left out (such a refund reduces the income of the
-/// period of the receipt). The closing steps compute with it, so re-running a closing step gives
+/// [`declaration_computed`] with the data as they stood at the end of `known_through`: the refunds
+/// of the advances of the period and the corrections of its income recorded later are left out (they
+/// change the income of the period of the receipt). The closing steps compute with it, so re-running a closing step gives
 /// the same result whatever was recorded afterwards.
 pub fn declaration_as_of(
     ctx: &ReadCtx<'_>,
@@ -465,288 +505,444 @@ pub fn declaration_as_of(
     period: DeclPeriod,
     known_through: Date,
 ) -> Result<Declaration> {
-    declaration_with(ctx, org, year, period, Cut::computed(Some(known_through)))
+    let known = Known::through(known_through);
+    declaration_with(ctx, org, year, period, Cut::computed(known))
+}
+
+/// The declaration whose tax is owed for a period, from the data: with the corrections of its income
+/// that it has, those recorded by the day it was `filed`, or all while it is not filed (п. 57.1 ПКУ:
+/// the payer pays what the filed declaration says).
+pub fn declaration_owed(
+    ctx: &ReadCtx<'_>,
+    org: &Id,
+    year: Year,
+    period: DeclPeriod,
+    filed: Option<Date>,
+) -> Result<Declaration> {
+    let end = period.end(year);
+    let known = match filed {
+        Some(day) => Known::filed(end, day),
+        None => Known::reporting(end),
+    };
+    declaration_with(ctx, org, year, period, Cut::computed(known))
 }
 
 /// What a declaration is computed from. `use_filed` takes rows 13 / 24 (J0103509 — 09 / 20) from a
-/// filed declaration; `known_through` limits the refunds of advances to those recorded up to that
-/// day (`None` takes them all); `kved_edits` are the КВЕД edits of the declaration document of the
+/// filed declaration; `known` says which later changes of the income of the period are taken;
+/// `kved_edits` are the КВЕД edits of the declaration document of the
 /// period ([`kved_edits`]).
 #[derive(Debug, Clone, PartialEq)]
 struct Cut {
     use_filed: bool,
-    known_through: Option<Date>,
+    known: Known,
     kved_edits: Option<Vec<Row>>,
 }
 
 impl Cut {
-    fn filed(known_through: Option<Date>, kved_edits: Option<Vec<Row>>) -> Self {
+    fn filed(known: Known, kved_edits: Option<Vec<Row>>) -> Self {
         Cut {
             use_filed: true,
-            known_through,
+            known,
             kved_edits,
         }
     }
 
-    fn computed(known_through: Option<Date>) -> Self {
+    fn computed(known: Known) -> Self {
         Cut {
             use_filed: false,
-            known_through,
+            known,
             kved_edits: None,
         }
     }
 }
 
 fn declaration_with(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
     period: DeclPeriod,
     cut: Cut,
 ) -> Result<Declaration> {
-    let known_through = cut.known_through;
-    let timeline = Timeline::load(ctx, org)?;
-    let legal = status::org_kind(ctx, org)? == OrgKind::Legal;
-    let from = jan1(year);
-    let end = period.end(year);
-    let rates = YearRates::load(ctx, year)?;
-    let inc = income_by_rows_as_of(ctx, org, &timeline, from, end, known_through)?;
-    let quarterly = timeline.quarterly_year(year);
-    let form = if legal {
-        DeclForm::J0103509
-    } else if quarterly {
-        DeclForm::F0103309
-    } else {
-        DeclForm::F0103407
-    };
-    let opening = opening::of_year(ctx, org, year)?;
-    let (prev, prev_source, prev_computed) =
-        prev_rows(ctx, org, legal, year, period, &cut, opening.as_ref())?;
-    // J0103509 is filed by columns (3 % / 5 %), and the filed declaration keeps the sum of a row,
-    // so rows 08 / 19 of the previous period are split by the columns computed from the data.
-    let mut columns = Columns::default();
-    let mut columns_assumed = false;
-    let mut rows = if legal {
-        let five = !(inc.d5 + inc.double5).is_zero() || (inc.d3 + inc.double3).is_zero();
-        let mut prev_cols = Columns::default();
-        if let Some(p) = prev.as_ref() {
-            let p = p.legal_rows()?;
-            // `prev_rows` computes the columns of the previous period of a legal entity always
-            let computed = prev_computed.as_ref().ok_or_else(|| {
-                Error::internal(
-                    "графи попереднього періоду декларації юридичної особи не розраховано",
-                )
-            })?;
-            for line in [legal_line::R08, legal_line::R19] {
-                let (v, assumed) = split_columns(p.get(&line), computed.get(&line), five);
-                columns_assumed |= assumed;
-                prev_cols.set(line, v);
-            }
-        }
-        columns = legal_columns(&inc, &rates, prev.as_ref().map(|_| &prev_cols));
-        DeclRows::Legal(columns.rows())
-    } else {
-        let prev = prev.as_ref().map(DeclRows::fop_rows).transpose()?;
-        DeclRows::Fop(fop_rows(&inc, &rates, prev))
-    };
+    let c = Computation::load(ctx, org, year, period, cut.known)?;
+    let income = income_by_rows_as_of(ctx, org, &c.timeline, c.from, c.end, c.known)?;
+    let previous = c.previous_rows(&cut)?;
+    let prev_source = previous.source;
+    let (mut rows, columns) = c.rows(&income, previous)?;
+
     // A period that ended before the start of accounting: its tax and levy are those of the
     // declaration the payer filed (document «Вступні дані єдиного податку»), not recomputed.
-    let declared = opening
+    let declared = c
+        .opening
         .as_ref()
         .filter(|o| o.prev_period == Some(period))
         .map(|o| (o.single_tax, o.military_levy));
-    if let Some(o) = opening.as_ref().filter(|_| declared.is_some()) {
-        rows.set_accrued(o.single_tax, o.military_levy);
+    if let Some((tax, levy)) = declared {
+        rows.set_accrued(tax, levy);
     }
-    // ВЗ 1–2 груп (ряд. 22) і позначки місяців
-    let mut ml_months = Vec::new();
-    let mut ml_total = Amount::ZERO;
-    let mut advances: Vec<FixedAdvance> = Vec::new();
-    if !legal {
-        let mut accrued: Vec<(u32, Amount)> = Vec::new();
-        for p in period.months(year) {
-            let m = p.month();
-            let Some(f) = fixed_month_as_of(ctx, org, &timeline, p, known_through)?
-                // For a month before the start of the books, the advances and the levy are facts
-                // from the opening data, because the annual declaration covers the whole year (row
-                // 22 = 864,70 × 12; розд. II / III cover every quarter).
-                .or_before_start(|f| crate::queries::fixed_month::before_start_month(&f))
-            else {
-                continue;
-            };
-            if !f.military_levy.is_zero() {
-                accrued.push((m, f.military_levy));
-            }
-            // розд. II / III: авансові внески, нараховані за місяці кварталу, незалежно від
-            // сплати (пп. 296.5.2, п. 295.1 ПКУ)
-            if !f.single_tax.is_zero() {
-                let quarter = m.div_ceil(3);
-                match advances
-                    .iter_mut()
-                    .find(|a| a.group == f.group && a.quarter == quarter)
-                {
-                    Some(a) => a.amount += f.single_tax,
-                    None => advances.push(FixedAdvance {
-                        group: f.group,
-                        quarter,
-                        amount: f.single_tax,
-                    }),
-                }
-            }
-        }
-        // Row 22 and the «Х» marks cover the months for which the military levy is accrued, whether
-        // paid or not. For groups 1–2 the object of the levy is a monthly amount, the tax authority
-        // charges the advances, and non-payment carries a fine of 50 % of the rate (пп. 2 пп. 1.2,
-        // пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ; row 22 of the form reads «× кількість місяців
-        // перебування на першій, другій групах»). The obligation «за періоди, за які був сплачений»
-        // (абз. 4 пп. 1.12) applies only to territories of combat actions, where the levy of the
-        // month is already 0 under the status exemption (there is no «сплачені місяці» option).
-        for (m, a) in accrued {
-            ml_months.push(m);
-            ml_total += a;
-        }
-    }
+    let fixed = c.fixed_months()?;
+    let termination = c.terminated();
+    let esv = c.annex_esv(termination)?;
     if let DeclRows::Fop(r) = &mut rows {
-        r.set(fop::R22, ml_total);
+        r.set(fop::R22, fixed.levy);
+        r.set(fop::R21, esv.iter().map(|e| e.esv).sum());
     }
-    // Annex 1 and row 21 appear in the annual declaration and at termination.
-    let termination = timeline.records.iter().any(|s| {
-        s.reason == Some(status::StatusReason::Termination)
-            && s.termination_date
-                .is_some_and(|d| year.contains(d) && d <= end)
-    });
-    // Row 8.2, the transition to the general system: it is mandatory after the limit is exceeded,
-    // or comes from a status in force from the day after the end of the period or earlier.
-    let after_end = dates::next_day(end);
-    let to_general =
-        timeline.records.iter().any(|s| {
-            s.system == System::General && s.valid_from > from && s.valid_from <= after_end
-        }) || exceeded_in(ctx, org, &timeline, &rates, year, end)?;
-    let mut esv = Vec::new();
-    if !legal && (period == DeclPeriod::Year || termination) {
-        // A provisional decision: a month of an earlier stretch of the year on the single tax
-        // (before a transition to the general system or a termination) was declared with its own
-        // annex 1, so annex 1 and row 21 take the last stretch only.
-        let last_run = timeline.last_single_run(crate::domain::calendar::jan1(year), end);
-        let earlier_stretch = |p: Period| {
-            last_run.is_some_and(|(run_from, _)| {
-                p.last_day() < run_from
-                    && timeline
-                        .periods(p.first_day(), p.last_day())
-                        .iter()
-                        .any(|(_, _, s)| s.is_single())
-            })
-        };
-        for p in period.months(year).filter(|p| !earlier_stretch(*p)) {
-            // A month before accounting started comes from «Вступні дані єдиного податку», because
-            // annex 1 and row 21 cover the whole year (п. 296.3 ПКУ, ч. 8 ст. 9 Закону № 2464-VI).
-            let month = if let Some(o) = opening.as_ref().and_then(|o| o.esv_of(p)) {
-                Some(crate::queries::esv::opening_month(ctx, o)?)
-            } else {
-                esv_month(ctx, org, &timeline, p)?
-            };
-            if let Some(mut e) = month {
-                // The month of the state registration of the 1st or the 2nd group is on the general
-                // system (пп. 298.1.2 абз. 1 ПКУ). Its contribution, when there was income and a
-                // base, is accrued and paid. Annex 1, though, covers only the period on the
-                // simplified system with category code 6 (наказ № 578, додаток 1, п. 8, примітка
-                // 11; row 21 is its total). This month belongs in annex ЄСВ1 of the declaration of
-                // property and income (code 5, наказ № 859 розд. IV п. 6 пп. 7, 12), which chekchek
-                // does not prepare, so the row of annex 1 stays empty.
-                if timeline
-                    .records
-                    .iter()
-                    .any(|s| s.fixed_group_registration_month(p))
-                {
-                    e.base = Amount::ZERO;
-                    e.esv = Amount::ZERO;
-                    e.days = 0;
-                    e.share = kernel::Share::ZERO;
-                    e.exempt = Some(crate::domain::esv::REGISTRATION_MONTH.to_string());
-                }
-                esv.push(e);
-            }
-        }
-    }
-    if let DeclRows::Fop(r) = &mut rows {
-        let r21: Amount = esv.iter().map(|e| e.esv).fold(Amount::ZERO, |a, b| a + b);
-        r.set(fop::R21, r21);
-    }
-    // The КВЕД of row 10 «Види підприємницької діяльності у звітному періоді» (in J0103509, розд. I
-    // row 4). The row is named «у звітному періоді» (наказ № 578 у ред. № 57), so it lists only the
-    // activities actually carried on in the reporting period (cumulative from 1 January). These are
-    // the КВЕД of the income book records (the field «Вид діяльності» of a receipt or a manual
-    // record; without it, the main activity of the status), including activities outside the status
-    // (15 %, п. 293.4 ПКУ), with the main one first. Without income for the period, the main
-    // activity is listed (unverified: the requirements of Електронного кабінету for an empty row
-    // 10). For rows the accountant adds or removes in the declaration document, see
-    // [`apply_kved_edits`].
-    let mut kveds = computed_kveds(ctx, &timeline, &inc.kveds, from, end)?;
+
+    let form = c.form()?;
+    let deadlines = c.deadlines()?;
+    let mut kveds = computed_kveds(ctx, &c.timeline, &income.kveds, c.from, c.end)?;
     // Apply the accountant's edits in the declaration document of the period ([`kved_edits`]).
     if let Some(rows) = &cut.kved_edits {
         kveds = apply_kved_edits(&kveds, rows)?;
     }
-    let list = staff::employments(ctx, org, from, end)?;
-    let mut employees = 0;
-    for p in period.months(year) {
-        employees = employees.max(staff::max_simultaneous(&list, p.first_day(), p.last_day()));
-    }
-    // The 10 days for payment count from the unmoved deadline unless the policy says otherwise.
-    let count = crate::model::policy::payment_count(ctx, org, end)?;
-    let cal = engine::calendar::NormCalendar::load(ctx)?;
-    let dl: DeclarationDeadlines = if form == DeclForm::F0103407 {
-        calendar::annual(&cal, year, count)?
-    } else {
-        calendar::quarterly(&cal, end, count)?
-    };
-    let lines = rows
-        .lines()
+    Ok(Declaration {
+        lines: lines_of(&rows),
+        year: year.get(),
+        period,
+        period_label: period.label_of(year),
+        form,
+        legal: c.legal,
+        edition: c.edition()?,
+        rows,
+        ml_months: fixed.levy_months,
+        advances: fixed.advances,
+        columns: columns.columns,
+        column_split: columns.split,
+        esv,
+        kveds,
+        employees: c.employees()?,
+        termination,
+        to_general: c.to_general()?,
+        prev_source,
+        declared,
+        deadline: deadlines.deadline,
+        submit: deadlines.submit,
+        pay: deadlines.pay,
+        status: c
+            .timeline
+            .on(c.end)
+            .map(OnDate::into_value)
+            .map(|s| s.label_on(ctx, c.end))
+            .transpose()?,
+    })
+}
+
+fn lines_of(rows: &DeclRows) -> Vec<DeclLine> {
+    rows.lines()
         .into_iter()
         .map(|l| DeclLine {
             code: l.code.to_string(),
             label: l.label.to_string(),
             value: l.value,
         })
-        .collect();
-    Ok(Declaration {
-        lines,
-        year: year.get(),
-        period,
-        period_label: period.label_of(year),
-        form,
-        legal,
-        edition: if legal {
-            crate::model::rates::FOP_LEGAL_DECLARATION_FORM
-                .version(ctx, end)?
-                .map(|(f, _)| f.edition().to_string())
+        .collect()
+}
+
+/// The payer and the period of a declaration while it is computed.
+struct Computation<'a> {
+    ctx: &'a dyn module_sdk_ledger::BoundedReads,
+    org: &'a Id,
+    year: Year,
+    period: DeclPeriod,
+    /// The first and the last day of the cumulative period.
+    from: Date,
+    end: Date,
+    known: Known,
+    timeline: Timeline,
+    legal: bool,
+    rates: YearRates,
+    /// «Вступні дані єдиного податку» of the year.
+    opening: Option<Opening>,
+}
+
+/// What groups 1–2 accrue by the month.
+#[derive(Default)]
+struct FixedMonths {
+    /// The months with the military levy: the «Х» marks of row 22.
+    levy_months: Vec<u32>,
+    levy: Amount,
+    advances: Vec<FixedAdvance>,
+}
+
+/// The columns of the rows of J0103509 and how those of the previous period were found.
+#[derive(Default)]
+struct LegalColumns {
+    columns: Columns,
+    split: ColumnSplit,
+}
+
+impl<'a> Computation<'a> {
+    fn load(
+        ctx: &'a dyn module_sdk_ledger::BoundedReads,
+        org: &'a Id,
+        year: Year,
+        period: DeclPeriod,
+        known: Known,
+    ) -> Result<Self> {
+        Ok(Computation {
+            ctx,
+            org,
+            year,
+            period,
+            from: jan1(year),
+            end: period.end(year),
+            known,
+            timeline: Timeline::load(ctx, org)?,
+            legal: status::org_kind(ctx, org)? == OrgKind::Legal,
+            rates: YearRates::load(ctx, year)?,
+            opening: opening::of_year(ctx, org, year)?,
+        })
+    }
+
+    /// The form of the declaration: of a year already filed by F0103309, the same form, so that a
+    /// correction goes by the form it corrects.
+    fn form(&self) -> Result<DeclForm> {
+        if self.legal {
+            return Ok(DeclForm::J0103509);
+        }
+
+        let quarterly = self.timeline.quarterly_year(self.year)
+            || (self.period == DeclPeriod::Year
+                && filed_by_quarterly_form(self.ctx, self.org, self.year)?);
+        Ok(if quarterly {
+            DeclForm::F0103309
+        } else {
+            DeclForm::F0103407
+        })
+    }
+
+    /// For a legal entity, the edition of the form in force on the last day of the period.
+    fn edition(&self) -> Result<Option<String>> {
+        if !self.legal {
+            return Ok(None);
+        }
+        let version = FOP_LEGAL_DECLARATION_FORM.version(self.ctx, self.end)?;
+        Ok(version.map(|(form, _)| form.edition().to_string()))
+    }
+
+    /// The term follows the statuses of the year, not the form it was filed by (п. 296.2 ПКУ).
+    /// The 10 days for payment count from the unmoved deadline unless the policy says otherwise.
+    fn deadlines(&self) -> Result<DeclarationDeadlines> {
+        let count = crate::model::policy::payment_count(self.ctx, self.org, self.end)?;
+        let cal = NormCalendar::load(self.ctx)?;
+        if !self.legal && !self.timeline.quarterly_year(self.year) {
+            calendar::annual(&cal, self.year, count)
+        } else {
+            calendar::quarterly(&cal, self.end, count)
+        }
+    }
+
+    /// The rows of the tax and the levy from the income of the period.
+    fn rows(&self, income: &IncomeByRows, previous: Previous) -> Result<(DeclRows, LegalColumns)> {
+        // Row 14.2 (J0103509 — 11) is in the declaration for the year only (п. 297-1.7 ПКУ).
+        let minimum_tax = if self.period == DeclPeriod::Year {
+            minimum_tax::increase(self.ctx, self.org, &self.timeline, self.year)?
         } else {
             None
-        },
-        rows,
-        ml_months,
-        advances,
-        columns,
-        column_split: if columns_assumed {
-            ColumnSplit::Assumed
-        } else {
-            ColumnSplit::Exact
-        },
-        esv,
-        kveds,
-        employees,
-        termination,
-        to_general,
-        prev_source,
-        declared,
-        deadline: dl.deadline,
-        submit: dl.submit,
-        pay: dl.pay,
-        status: timeline
-            .on(end)
-            .map(OnDate::into_value)
-            .map(|s| s.label_on(ctx, end))
-            .transpose()?,
-    })
+        };
+        if self.legal {
+            let mut columns = self.legal_columns(income, &previous)?;
+            if let Some(increase) = minimum_tax {
+                // The rate with VAT is графа 3, the rate without it графа 4.
+                let five = self
+                    .timeline
+                    .single_on(self.end)
+                    .map(OnDate::into_value)
+                    .is_none_or(|s| s.rate != Some(ThirdGroupRate::Three));
+                add_minimum_tax_columns(&mut columns.columns, increase, five);
+            }
+            return Ok((DeclRows::Legal(columns.columns.rows()), columns));
+        }
+        let prev = previous.rows.as_ref().map(DeclRows::fop_rows).transpose()?;
+        let mut rows = fop_rows(income, &self.rates, prev);
+        if let Some(increase) = minimum_tax {
+            add_minimum_tax(&mut rows, increase);
+        }
+        Ok((DeclRows::Fop(rows), LegalColumns::default()))
+    }
+
+    /// J0103509 is filed by columns (3 % / 5 %), and the filed declaration keeps the sum of a row,
+    /// so rows 08 / 19 of the previous period are split by the columns computed from the data.
+    fn legal_columns(&self, income: &IncomeByRows, previous: &Previous) -> Result<LegalColumns> {
+        let Some(filed) = previous.rows.as_ref() else {
+            return Ok(LegalColumns {
+                columns: legal_columns(income, &self.rates, None),
+                split: ColumnSplit::Exact,
+            });
+        };
+        let filed = filed.legal_rows()?;
+        // `previous_rows` computes the columns of the previous period of a legal entity always.
+        let computed = previous.columns.as_ref().ok_or_else(|| {
+            Error::internal("графи попереднього періоду декларації юридичної особи не розраховано")
+        })?;
+
+        let five =
+            !(income.d5 + income.double5).is_zero() || (income.d3 + income.double3).is_zero();
+        let mut split = ColumnSplit::Exact;
+        let mut before = Columns::default();
+        for line in [legal_line::R08, legal_line::R19] {
+            let (value, assumed) = split_columns(filed.get(&line), computed.get(&line), five);
+            if assumed {
+                split = ColumnSplit::Assumed;
+            }
+            before.set(line, value);
+        }
+        Ok(LegalColumns {
+            columns: legal_columns(income, &self.rates, Some(&before)),
+            split,
+        })
+    }
+
+    /// ВЗ 1–2 груп (ряд. 22) і позначки місяців; розд. II / III: авансові внески, нараховані за
+    /// місяці кварталу, незалежно від сплати (пп. 296.5.2, п. 295.1 ПКУ).
+    ///
+    /// Row 22 and the «Х» marks cover the months for which the military levy is accrued, whether
+    /// paid or not. For groups 1–2 the object of the levy is a monthly amount, the tax authority
+    /// charges the advances, and non-payment carries a fine of 50 % of the rate (пп. 2 пп. 1.2,
+    /// пп. 1.11 п. 16¹ підрозд. 10 розд. XX ПКУ; row 22 of the form reads «× кількість місяців
+    /// перебування на першій, другій групах»). The obligation «за періоди, за які був сплачений»
+    /// (абз. 4 пп. 1.12) applies only to territories of combat actions, where the levy of the month
+    /// is already 0 under the status exemption (there is no «сплачені місяці» option).
+    fn fixed_months(&self) -> Result<FixedMonths> {
+        let mut out = FixedMonths::default();
+        if self.legal {
+            return Ok(out);
+        }
+        for p in self.period.months(self.year) {
+            let month = fixed_month_as_of(self.ctx, self.org, &self.timeline, p, self.known)?
+                // For a month before the start of the books, the advances and the levy are facts
+                // from the opening data, because the annual declaration covers the whole year
+                // (row 22 = 864,70 × 12; розд. II / III cover every quarter).
+                .or_before_start(|f| before_start_month(&f));
+            let Some(month) = month else {
+                continue;
+            };
+            if !month.military_levy.is_zero() {
+                out.levy_months.push(p.month());
+                out.levy += month.military_levy;
+            }
+            if !month.single_tax.is_zero() {
+                out.advance(month.group, p.quarter(), month.single_tax);
+            }
+        }
+        Ok(out)
+    }
+
+    fn terminated(&self) -> bool {
+        self.timeline.records.iter().any(|s| {
+            s.reason == Some(status::StatusReason::Termination)
+                && s.termination_date
+                    .is_some_and(|d| self.year.contains(d) && d <= self.end)
+        })
+    }
+
+    /// Row 8.2, the transition to the general system: it is mandatory after the limit is exceeded,
+    /// or comes from a status in force from the day after the end of the period or earlier.
+    fn to_general(&self) -> Result<bool> {
+        let after_end = dates::next_day(self.end);
+        let by_status = self.timeline.records.iter().any(|s| {
+            s.system == System::General && s.valid_from > self.from && s.valid_from <= after_end
+        });
+        if by_status {
+            return Ok(true);
+        }
+        let limit = limit_state_as_of(
+            self.ctx,
+            self.org,
+            &self.timeline,
+            &self.rates,
+            (self.year, self.end),
+            self.known,
+        )?;
+        Ok(limit.exceeded_on.is_some())
+    }
+
+    /// Annex 1 (row 21 is its total) in the annual declaration and at termination.
+    fn annex_esv(&self, termination: bool) -> Result<Vec<EsvMonth>> {
+        let mut esv = Vec::new();
+        if self.legal || !(self.period == DeclPeriod::Year || termination) {
+            return Ok(esv);
+        }
+
+        // A provisional decision: a month of an earlier stretch of the year on the single tax
+        // (before a transition to the general system or a termination) was declared with its own
+        // annex 1, so annex 1 and row 21 take the last stretch only.
+        let last_run = self.timeline.last_single_run(self.from, self.end);
+        let earlier_stretch = |p: Period| {
+            last_run.is_some_and(|(run_from, _)| {
+                p.last_day() < run_from
+                    && self
+                        .timeline
+                        .periods(p.first_day(), p.last_day())
+                        .iter()
+                        .any(|(_, _, s)| s.is_single())
+            })
+        };
+        for p in self.period.months(self.year) {
+            if !earlier_stretch(p) {
+                esv.extend(self.annex_month(p)?);
+            }
+        }
+        Ok(esv)
+    }
+
+    fn annex_month(&self, p: Period) -> Result<Option<EsvMonth>> {
+        // A month before accounting started comes from «Вступні дані єдиного податку», because
+        // annex 1 and row 21 cover the whole year (п. 296.3 ПКУ, ч. 8 ст. 9 Закону № 2464-VI).
+        let month = match self.opening.as_ref().and_then(|o| o.esv_of(p)) {
+            Some(opening) => Some(opening_month(self.ctx, opening)?),
+            None => esv_month(self.ctx, self.org, &self.timeline, p)?,
+        };
+        // The month of the state registration of the 1st or the 2nd group is on the general system
+        // (пп. 298.1.2 абз. 1 ПКУ). Its contribution, when there was income and a base, is accrued
+        // and paid. Annex 1, though, covers only the period on the simplified system with category
+        // code 6 (наказ № 578, додаток 1, п. 8, примітка 11; row 21 is its total). This month
+        // belongs in annex ЄСВ1 of the declaration of property and income (code 5, наказ № 859
+        // розд. IV п. 6 пп. 7, 12), which chekchek does not prepare, so the row of annex 1 stays
+        // empty.
+        let registration = self
+            .timeline
+            .records
+            .iter()
+            .any(|s| s.fixed_group_registration_month(p));
+        Ok(month.map(|month| {
+            if !registration {
+                return month;
+            }
+            EsvMonth {
+                base: Amount::ZERO,
+                esv: Amount::ZERO,
+                days: 0,
+                share: Share::ZERO,
+                exempt: Some(crate::domain::esv::REGISTRATION_MONTH.to_string()),
+                ..month
+            }
+        }))
+    }
+
+    /// Row 9 / `HNACTL`: the largest number of employees in a month of the period.
+    fn employees(&self) -> Result<i64> {
+        let list = staff::employments(self.ctx, self.org, self.from, self.end)?;
+        let most = self
+            .period
+            .months(self.year)
+            .map(|p| staff::max_simultaneous(&list, p.first_day(), p.last_day()))
+            .fold(0, i64::max);
+        Ok(most)
+    }
+}
+
+impl FixedMonths {
+    fn advance(&mut self, group: u8, quarter: u32, amount: Amount) {
+        let same = |a: &&mut FixedAdvance| a.group == group && a.quarter == quarter;
+        match self.advances.iter_mut().find(same) {
+            Some(a) => a.amount += amount,
+            None => self.advances.push(FixedAdvance {
+                group,
+                quarter,
+                amount,
+            }),
+        }
+    }
 }
 
 /// Whether the filed declaration of the previous period of the year no longer matches the data: its
@@ -756,7 +952,7 @@ fn declaration_with(
 /// accountant to file the clarifying declaration of that period first, so that the rows of the
 /// previous period are taken from it; `None` if they match or no declaration was filed.
 pub fn stale_previous(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     year: Year,
     period: DeclPeriod,
@@ -765,12 +961,7 @@ pub fn stale_previous(
         return Ok(None);
     };
     let legal = status::org_kind(ctx, org)? == OrgKind::Legal;
-    let doc_type = if legal {
-        LEGAL_DECLARATION
-    } else {
-        FOP_DECLARATION
-    };
-    let Some(filed) = filed_rows(ctx, org, doc_type, year, p)? else {
+    let Some(filed) = filed_rows(ctx, org, declaration_type(legal), year, p)? else {
         return Ok(None);
     };
     let now = declaration_computed(ctx, org, year, p)?;
@@ -784,8 +975,8 @@ pub fn stale_previous(
         if a != b {
             diffs.push(format!(
                 "{what} (ряд. {code}) — подано {}, за даними обліку {}",
-                kernel::format_amount_ua(a),
-                kernel::format_amount_ua(b)
+                module_sdk_ledger::kernel::format_amount_ua(a),
+                module_sdk_ledger::kernel::format_amount_ua(b)
             ));
         }
     }
@@ -802,77 +993,76 @@ pub fn stale_previous(
     )))
 }
 
-/// Rows of the previous declaration period of the year: from the filed declaration (`snapshot`)
-/// or computed from the data (`computed`); the first period has none.
-fn prev_rows(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    legal: bool,
-    year: Year,
-    period: DeclPeriod,
-    cut: &Cut,
-    opening: Option<&Opening>,
-) -> Result<(Option<DeclRows>, PrevSource, Option<Columns>)> {
-    let (use_filed, known_through) = (cut.use_filed, cut.known_through);
-    let doc_type = if legal {
+/// The rows of the previous declaration period of the year.
+struct Previous {
+    /// `None` for the first period of the year.
+    rows: Option<DeclRows>,
+    source: PrevSource,
+    /// For a legal entity, the columns of the period computed from the data (J0103509 is filed by
+    /// columns), whatever the source of its rows.
+    columns: Option<Columns>,
+}
+
+impl Computation<'_> {
+    /// The rows of the previous period from the filed declaration, from the opening data or computed
+    /// from the data.
+    fn previous_rows(&self, cut: &Cut) -> Result<Previous> {
+        let Some(p) = self.period.prev() else {
+            return Ok(Previous {
+                rows: None,
+                source: PrevSource::None,
+                columns: None,
+            });
+        };
+        // A previous reporting declaration that was not filed is computed as the data stood at the
+        // end of its period; a closing step and the current data keep their own cut-off.
+        let known = if cut.use_filed && cut.known != Known::ALL {
+            cut.known.of_earlier(p.end(self.year))
+        } else {
+            cut.known
+        };
+        let compute = || declaration_with(self.ctx, self.org, self.year, p, Cut::computed(known));
+        let computed = if self.legal { Some(compute()?) } else { None };
+        let columns = computed.as_ref().map(|d| d.columns.clone());
+
+        let doc_type = declaration_type(self.legal);
+        let filed = filed_rows(self.ctx, self.org, doc_type, self.year, p)?;
+        if let Some(rows) = filed.filter(|_| cut.use_filed) {
+            return Ok(Previous {
+                rows: Some(rows),
+                source: PrevSource::Snapshot,
+                columns,
+            });
+        }
+        // The previous period ended before the start of accounting: rows 12 / 23 of the declaration
+        // the payer filed for it (document «Вступні дані єдиного податку»).
+        let opening = self.opening.as_ref();
+        if let Some(o) = opening.filter(|o| o.prev_period == Some(p)) {
+            return Ok(Previous {
+                rows: Some(o.prev_rows(self.legal)),
+                source: PrevSource::Opening,
+                columns,
+            });
+        }
+        let computed = match computed {
+            Some(d) => d,
+            None => compute()?,
+        };
+        Ok(Previous {
+            rows: Some(computed.rows),
+            source: PrevSource::Computed,
+            columns,
+        })
+    }
+}
+
+/// The type of the declaration document of the payer.
+fn declaration_type(legal: bool) -> &'static str {
+    if legal {
         LEGAL_DECLARATION
     } else {
         FOP_DECLARATION
-    };
-    let Some(p) = period.prev() else {
-        return Ok((None, PrevSource::None, None));
-    };
-    // A previous reporting declaration that was not filed is computed as the data stood at the end
-    // of its period; a closing step and the current data keep their own cut-off.
-    let known_through = if use_filed {
-        known_through.map(|_| p.end(year))
-    } else {
-        known_through
-    };
-    // A legal entity needs the columns of the previous period computed from the data (J0103509 is
-    // filed by columns), whatever the source of its totals.
-    let computed = if legal {
-        Some(declaration_with(
-            ctx,
-            org,
-            year,
-            p,
-            Cut::computed(known_through),
-        )?)
-    } else {
-        None
-    };
-    let columns = computed.as_ref().map(|d| d.columns.clone());
-    Ok(match filed_rows(ctx, org, doc_type, year, p)? {
-        Some(f) if use_filed => (Some(f), PrevSource::Snapshot, columns),
-        _ => match opening.filter(|o| o.prev_period == Some(p)) {
-            // The previous period ended before the start of accounting: rows 12 / 23 of the
-            // declaration the payer filed for it (document «Вступні дані єдиного податку»).
-            Some(o) => (Some(o.prev_rows(legal)), PrevSource::Opening, columns),
-            None => {
-                let rows = match computed {
-                    Some(d) => d.rows,
-                    None => declaration_with(ctx, org, year, p, Cut::computed(known_through))?.rows,
-                };
-                (Some(rows), PrevSource::Computed, columns)
-            }
-        },
-    })
-}
-
-/// The limit of the group was exceeded within the year up to a date (forced transition,
-/// row 8.2 of the annual declaration).
-fn exceeded_in(
-    ctx: &dyn engine::BoundedReads,
-    org: &Id,
-    timeline: &Timeline,
-    rates: &YearRates,
-    year: Year,
-    end: Date,
-) -> Result<bool> {
-    Ok(limit_state(ctx, org, timeline, rates, year, end)?
-        .exceeded_on
-        .is_some())
+    }
 }
 
 /// The monthly declaration of the 2 % regime (п. 9 підрозд. 8 розд. XX ПКУ; the form of the
@@ -899,7 +1089,7 @@ pub const MARTIAL_EDITION: &str = "наказ Мінфіну від 26.04.2022 �
 /// The income of the month `period` charged at 2 % and its tax. `None` means the month is outside
 /// the regime (no version of the norm on its first day).
 pub fn martial_month(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     timeline: &Timeline,
     period: Period,
@@ -920,7 +1110,7 @@ pub fn martial_month(
 
 /// [`MartialDeclaration`] of a month.
 pub fn martial_declaration(
-    ctx: &dyn engine::BoundedReads,
+    ctx: &dyn module_sdk_ledger::BoundedReads,
     org: &Id,
     period: Period,
 ) -> Result<MartialDeclaration> {
@@ -934,7 +1124,7 @@ pub fn martial_declaration(
             ),
         ));
     };
-    let legal = crate::model::status::org_kind(ctx, org)? == engine::core_catalogs::OrgKind::Legal;
+    let legal = crate::model::status::org_kind(ctx, org)? == OrgKind::Legal;
     let mut rows = std::collections::BTreeMap::new();
     rows.insert("01".to_string(), income);
     rows.insert("02".to_string(), tax);

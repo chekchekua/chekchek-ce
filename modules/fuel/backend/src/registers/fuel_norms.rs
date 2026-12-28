@@ -7,10 +7,10 @@
 //! with its coefficients ([`stored_value`]), in the JSON that the posting has always written: an
 //! empty norm is `null`, the source and the number of the order are strings.
 
-use engine::core_catalogs::Vehicle;
-use engine::info_meta::InfoRegisterDef;
-use engine::prelude::*;
-use engine::typed::{InfoRecordValue, Ref, RegisterRecord};
+use module_sdk_ledger::core_catalogs::Vehicle;
+use module_sdk_ledger::info_meta::InfoRegisterDef;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{InfoRecordValue, Ref, RegisterRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::norms::{LitresPerHour, Number, PerHundredKm, PerHundredTkm, Tonnes};
@@ -175,7 +175,7 @@ mod tests {
             .collect();
         assert_eq!(ckeys, ["code", "percent", "dateFrom", "dateTo", "comment"]);
         assert_eq!(stored_coefficients(&v).unwrap(), vec![c]);
-        let back = NormsRecord::from_parts(&engine::typed::InfoParts {
+        let back = NormsRecord::from_parts(&module_sdk_ledger::typed::InfoParts {
             dims: &record.dims(),
             value: &v,
         })

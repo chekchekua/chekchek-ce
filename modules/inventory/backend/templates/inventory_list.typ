@@ -16,11 +16,13 @@
   ("Дата інвентаризації", d.asOf),
 )
 
-#section("Розписка")
-#keep({
-  statement(d.receiptBefore)
-  signatures(d.responsibleSignature, columns: 2)
-})
+#if present(d.receiptBefore) {
+  section("Розписка")
+  keep({
+    statement(d.receiptBefore)
+    signatures(d.responsibleSignature, columns: 2)
+  })
+}
 
 #v(4pt)
 #grouped-table(d.lines, d.groups)
@@ -31,11 +33,13 @@
   signatures(d.commission, columns: 2)
 })
 
-#keep({
-  v(6pt)
-  statement(d.receiptAfter)
-  signatures(d.responsibleSignature, columns: 2)
-  v(6pt)
-  statement(d.checkedText)
-  signatures(d.checked, columns: 2)
-})
+#v(6pt)
+#count-receipts(d.receiptsAfter)
+
+#if d.checked.len() > 0 {
+  keep({
+    v(6pt)
+    statement(d.checkedText)
+    signatures(d.checked, columns: 2)
+  })
+}

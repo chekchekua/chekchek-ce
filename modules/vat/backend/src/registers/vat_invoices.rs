@@ -13,10 +13,10 @@
 //! The record is the structure [`VatInvoiceRecord`]: the definition of the register is generated
 //! from it, the documents write it, the readers of the module read their rows back as it.
 
-use engine::kinds::{Contract, Counterparty};
-use engine::prelude::*;
-use engine::typed::{FieldEnum, Ref, RegisterRecord};
-use engine::vat::VatRate;
+use module_sdk_ledger::kinds::{Contract, Counterparty};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{FieldEnum, Ref, RegisterRecord};
+use module_sdk_ledger::vat::VatRate;
 
 use crate::domain::rows::RateSums;
 use crate::model::codes::FirstEvent;
@@ -40,7 +40,7 @@ pub enum InvoiceKind {
     Adjustment,
 }
 
-engine::labelled_codes!(InvoiceKind, "VatInvoiceKind");
+module_sdk_ledger::labelled_codes!(InvoiceKind, "VatInvoiceKind");
 
 /// What the liabilities of a tax invoice arise from (the dimension `basis`,
 /// [`crate::invoices::documents::common::invoice_basis`]): the first event of a supply (п. 187.1
@@ -112,6 +112,16 @@ pub struct VatInvoiceRecord {
 
 pub const REGISTER: &str = VatInvoiceRecord::CODE;
 
+/// The rates without VAT: an incoming tax invoice at one of them gives the volume of line 10.4 and
+/// no credit.
+pub const UNTAXED: [VatRate; 5] = [
+    VatRate::ZeroExport,
+    VatRate::ZeroDomestic,
+    VatRate::Exempt,
+    VatRate::NonPayer,
+    VatRate::NotObject,
+];
+
 pub fn register_def() -> RegisterDef {
     VatInvoiceRecord::register_def()
 }
@@ -151,18 +161,6 @@ pub fn movements(m: &InvoiceMovement, sums: &[(VatRate, RateSums)]) -> Vec<RegMo
             }
         })
         .collect()
-}
-
-/// The movements `IN` (the tax credit) of a counterparty and contract.
-pub fn credit_filter(
-    counterparty: Option<Ref<Counterparty>>,
-    contract: Option<Ref<Contract>>,
-) -> DimFilter {
-    let r = VatInvoiceRecord::F;
-    DimFilter::new()
-        .dim(r.direction, &InvoiceDirection::In)
-        .dim_opt(r.counterparty, counterparty.as_ref())
-        .dim_opt(r.contract, contract.as_ref())
 }
 
 /// The base plus the VAT of a row of the register.

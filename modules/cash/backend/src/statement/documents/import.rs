@@ -2,31 +2,35 @@
 //! statement (posted if `post` is set) and, with `createCounterparties`, a counterparty for an
 //! unknown ЄДРПОУ / РНОКПП code. Lines imported before are skipped with a link to their document.
 
-use engine::cash::Holder;
-use engine::prelude::*;
+use module_sdk_ledger::cash::Holder;
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::usecase::Messages;
 
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::kinds::Counterparty;
-use engine::typed::{Kind, Link, Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::{
+    CounterpartyData, CounterpartyKind, PartyOfFile, counterparty_of_file,
+};
+use module_sdk_ledger::typed::{Kind, Link, Ref, TypedRow};
 
 use crate::documents::currency_purchase::model::{CurrencyPurchase, CurrencyPurchaseHeader};
 use crate::documents::money_common::MoneyDocSpec;
 use crate::documents::money_common::model::BankRequisites;
 use crate::documents::money_common::shared::{BankAmount, MoneyShared, PaymentRate};
-use crate::documents::{BANK_RECEIPT, money_spec};
+use crate::documents::{BANK_PAYMENT, BANK_RECEIPT, money_spec};
+use crate::model::ops::Direction;
 use crate::statement::analysis::{AnalyzedLine, StatementParams, analyze};
-use crate::statement::matcher::LineMatch;
+use crate::statement::matcher::{KnownParty, LineMatch, Lookup};
 use crate::statement::output::{StatementImported, line_notice};
 use crate::statement::parser;
 
-/// Creates a counterparty for a statement line (`createCounterparties`). Returns `Ok(Ok(card))`, or
-/// `Ok(Err(why))` if the card is not created: the line is then imported without it (to be chosen by
-/// hand) and the reason goes to the errors of the import. A database failure is the error of the
-/// call (`WriteCtx::try_savepoint`).
+/// The counterparty of a statement line that no card matches (`createCounterparties`): its card is
+/// created ([`counterparty_of_file`]). `Ok(Err(why))` if there is none: the line is then imported
+/// without it (to be chosen by hand) and the reason goes to the errors of the import. A database
+/// failure is the error of the call.
 fn create_counterparty(
     ctx: &mut WriteCtx<'_>,
     party: &parser::Party,
-) -> Result<std::result::Result<(Id, String), String>> {
+) -> Result<std::result::Result<PartyCard, String>> {
     let code = party.code.trim();
     let name = party.name.trim().to_string();
     let digits = code.chars().all(|c| c.is_ascii_digit());
@@ -58,18 +62,80 @@ fn create_counterparty(
     if let Some(account) = party.account() {
         data.write(f.iban, account.iban().as_str().to_string());
     }
-    Ok(
-        match ctx.try_savepoint(|c| {
-            c.create_catalog_item(Counterparty::CODE, "", &name, Value::Object(data))
-        })? {
-            Ok(item) => Ok((item.id, item.name)),
-            // The checks of the card reject it: the line stays without a counterparty.
-            Err(e) if e.is_refusal() => Err(format!(
-                "Контрагента «{name}» (код {code}) не створено: {e} — оберіть контрагента вручну"
-            )),
-            Err(e) => return Err(e),
-        },
-    )
+    Ok(match counterparty_of_file(ctx, &name, data)? {
+        PartyOfFile::Created(card) => Ok(PartyCard {
+            id: card.id,
+            name: card.name,
+            created: true,
+        }),
+        PartyOfFile::Found(card) => Ok(PartyCard {
+            id: card.id,
+            name: card.name,
+            created: false,
+        }),
+        // The checks of the card reject it: the line stays without a counterparty.
+        PartyOfFile::Refused(e) => Err(format!(
+            "Контрагента «{name}» (код {code}) не створено: {e} — оберіть контрагента вручну"
+        )),
+    })
+}
+
+/// The card of the other party of a line, created now or found by its code.
+struct PartyCard {
+    id: Id,
+    name: String,
+    created: bool,
+}
+
+/// The counterparties the import created and the lines it could not do it for.
+#[derive(Default)]
+struct NewParties {
+    created: Vec<Id>,
+    errors: Vec<FieldError>,
+}
+
+/// Recognizes again the line `line` of an unknown party (`createCounterparties`): an earlier line
+/// may have created the card of the same party. If there is still none, the card is created and the
+/// line is matched with it. `None` leaves the line without a counterparty.
+fn recognize_new_party(
+    ctx: &mut WriteCtx<'_>,
+    lookup: &mut Lookup,
+    line: &AnalyzedLine,
+    dir: Direction,
+    parties: &mut NewParties,
+) -> Result<Option<LineMatch>> {
+    let again = lookup.recognize(&ctx.read(), &line.doc, dir)?;
+    if again.kind != "unknown" {
+        return Ok(Some(again));
+    }
+
+    let party = line.other();
+    let card = match create_counterparty(ctx, party)? {
+        Ok(card) => card,
+        Err(why) => {
+            parties.errors.push(line_notice(line.doc.index, None, why)?);
+            return Ok(None);
+        }
+    };
+    lookup.remember_counterparty(card.id, &card.name, party);
+    let known = KnownParty {
+        id: card.id,
+        name: &card.name,
+        how: "за кодом ЄДРПОУ/РНОКПП",
+    };
+    let purpose = line.doc.purpose.to_lowercase();
+    let mut found = lookup.counterparty_match(&ctx.read(), &line.doc, dir, known, &purpose)?;
+    found.vat_rate = again.vat_rate;
+    if card.created {
+        parties.created.push(card.id);
+        found.created_counterparty = true;
+        found.confidence = found.confidence.min(50);
+        found.reason = format!(
+            "Створено нового контрагента «{}»; {}",
+            card.name, found.reason
+        );
+    }
+    Ok(Some(found))
 }
 
 fn fill_draft(
@@ -115,10 +181,12 @@ fn fill_draft(
         if let Some(id) = m.target {
             h.write(f.target_bank_account, Ref::new(id));
         }
-        if let Some(inv) = m.invoice
-            && m.doc_type == BANK_RECEIPT.code
-        {
-            h.write(f.invoice, Link::new(inv));
+        if let Some(inv) = m.invoice {
+            if m.doc_type == BANK_RECEIPT.code {
+                h.write(f.invoice, Link::new(inv));
+            } else if m.doc_type == BANK_PAYMENT.code {
+                h.write(f.supplier_invoice, Link::new(inv));
+            }
         }
         if let Some(rate) = m.vat_rate.and_then(PaymentRate::of_code) {
             h.write(f.vat_rate, rate);
@@ -136,6 +204,20 @@ fn fill_draft(
     doc.comment = format!("Імпорт виписки: {}", m.reason);
 }
 
+/// Posts the document of a line; `Ok(Err(why))` if it stays a draft: its checks refuse it, or the line
+/// does not tell its operation or contract ([`LineMatch::check`]).
+fn post_line(
+    ctx: &mut WriteCtx<'_>,
+    saved: &Document,
+    m: &LineMatch,
+) -> Result<std::result::Result<(), String>> {
+    if m.check {
+        return Ok(Err(m.reason.clone()));
+    }
+    let posted = ctx.try_savepoint(|c| c.post_document(&saved.id))?;
+    Ok(posted.map(|_| ()).map_err(|e| e.to_string()))
+}
+
 /// `cash.bankStatement.import`: creates draft documents for new lines (optionally posts them).
 pub fn import_statement(ctx: &mut WriteCtx<'_>, p: &StatementParams) -> Result<StatementImported> {
     let read = ctx.read();
@@ -143,8 +225,7 @@ pub fn import_statement(ctx: &mut WriteCtx<'_>, p: &StatementParams) -> Result<S
     let mut created = Vec::new();
     let mut posted = Vec::new();
     let mut skipped = Vec::new();
-    let mut errors = Vec::new();
-    let mut counterparties = Vec::new();
+    let mut parties = NewParties::default();
     for i in 0..a.lines.len() {
         let line = &a.lines[i];
         if let Some(reason) = &line.skip_reason {
@@ -169,32 +250,10 @@ pub fn import_statement(ctx: &mut WriteCtx<'_>, p: &StatementParams) -> Result<S
             && m.kind == "unknown"
             && let Some(dir) = line.direction
         {
-            let party = line.other().clone();
-            let index = line.doc.index;
-            let created = match create_counterparty(ctx, &party)? {
-                Ok(card) => Some(card),
-                Err(why) => {
-                    errors.push(line_notice(index, None, why)?);
-                    None
-                }
-            };
-            if let Some((id, name)) = created {
-                counterparties.push(id);
-                a.lookup.remember_counterparty(id, &name, &party);
-                let purpose = line.doc.purpose.to_lowercase();
-                let party = crate::statement::matcher::KnownParty {
-                    id,
-                    name: &name,
-                    how: "за кодом ЄДРПОУ/РНОКПП",
-                };
-                let mut nm =
-                    a.lookup
-                        .counterparty_match(&ctx.read(), &line.doc, dir, party, &purpose)?;
-                nm.created_counterparty = true;
-                nm.confidence = nm.confidence.min(50);
-                nm.reason = format!("Створено нового контрагента «{name}»; {}", nm.reason);
-                nm.vat_rate = m.vat_rate;
-                m = nm;
+            let line = line.clone();
+            if let Some(found) = recognize_new_party(ctx, &mut a.lookup, &line, dir, &mut parties)?
+            {
+                m = found;
             }
         }
         a.lines[i].matched = Some(m.clone());
@@ -207,18 +266,23 @@ pub fn import_statement(ctx: &mut WriteCtx<'_>, p: &StatementParams) -> Result<S
         let saved = match ctx.try_savepoint(|c| c.save_document(doc, false))? {
             Ok(d) => d,
             Err(e) => {
-                errors.push(line_notice(line.doc.index, None, e.to_string())?);
+                parties
+                    .errors
+                    .push(line_notice(line.doc.index, None, e.to_string())?);
                 continue;
             }
         };
         created.push(saved.id);
         if p.post {
-            match ctx.try_savepoint(|c| c.post_document(&saved.id))? {
-                Ok(_) => posted.push(saved.id),
-                Err(e) => errors.push(line_notice(
+            match post_line(ctx, &saved, &m)? {
+                Ok(()) => posted.push(saved.id),
+                Err(why) => parties.errors.push(line_notice(
                     line.doc.index,
                     Some(saved.id),
-                    format!("Чернетку {} збережено, але не проведено: {e}", saved.number),
+                    format!(
+                        "Чернетку {} збережено, але не проведено: {why}",
+                        saved.number
+                    ),
                 )?),
             }
         }
@@ -227,8 +291,8 @@ pub fn import_statement(ctx: &mut WriteCtx<'_>, p: &StatementParams) -> Result<S
     Ok(StatementImported {
         created,
         posted,
-        counterparties,
-        skipped: engine::usecase::Messages::new(skipped),
-        errors: engine::usecase::Messages::new(errors),
+        counterparties: parties.created,
+        skipped: Messages::new(skipped),
+        errors: Messages::new(parties.errors),
     })
 }

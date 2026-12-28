@@ -1,40 +1,25 @@
-//! Balances → rows of the documents: the account map, the subconto by kind, the
-//! aggregation by (account, subconto, currency), the route by our account, VAT inside debts and
-//! advances, fixed assets.
-
-use std::collections::BTreeMap;
+//! The balances of the files: every row on our account (`run/line.rs`), the rows with the same
+//! account, subconto and currency summed, the route by our account into the rows of the documents
+//! (`run/plan.rs`), and the controls of the result.
 
 use chrono::{Datelike, NaiveDate};
-use engine::acc;
-use engine::core_catalogs::EquityMovement;
-use engine::core_docs::{
-    AccountLine as AccountRow, CashKind, CashLine, OpeningSide, SettlementLine, StockLine,
-};
-use engine::kinds::CashFlowItem;
-use engine::opening::{OpeningDebt, debt_vat_default};
-use engine::prelude::*;
-
-use crate::report::{MigrationNotice as N, Noticed};
-use engine::typed::{Account as AccountCode, Kind, Ref, SubcontoValue, TypedRow};
-use kernel::{CurAmount, GrossAmount, Rounding};
+use module_sdk_ledger::acc;
+use module_sdk_ledger::core_docs::OpeningBalance;
+use module_sdk_ledger::kernel::CurAmount;
+use module_sdk_ledger::kernel::words;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::Kind;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use super::Run;
 use super::chart::Mapped;
-use super::documents::{DocRow, DocTable, Owed, Plan, settlement_account};
-use super::refs::RowCtx;
-use crate::dict::dict;
-use crate::model::{Level, SubcontoKind};
-use crate::report::{AccountLine, Issue, Place};
+use super::documents::{DocRow, DocTable};
+use super::line::AccountMap;
+use super::stock_batches::Batch;
+use crate::model::SubcontoKind;
+use crate::report::{Issue, MigrationNotice as N, Noticed, Place};
 use crate::sheet::{BalanceRow, Sheet};
-
-/// The chart's subconto kinds that are not transferred (their amounts are summed into the rest of
-/// the row): the cash flow items, the equity movements and «Документи розрахунків» (a kind of the
-/// core without a catalog marker).
-const NOT_TRANSFERRED: &[&str] = &[
-    CashFlowItem::CODE,
-    EquityMovement::CODE,
-    "settlement_document",
-];
 
 /// The subconto values of a row by the positions of our account: the items found or created.
 pub(super) type Subs = [Option<Id>; 3];
@@ -66,7 +51,7 @@ const SUPPLIER: [&str; 3] = [
 ];
 
 /// The position of a kind of subconto on an account.
-fn position(account: &Account, kind: SubcontoKind) -> Option<usize> {
+pub(super) fn position(account: &Account, kind: SubcontoKind) -> Option<usize> {
     account.subconto.iter().position(|k| k == kind.code())
 }
 
@@ -102,11 +87,11 @@ impl Run<'_> {
 
 /// A row's foreign currency: its card in the database and the amount in it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct InCurrency {
+pub(super) struct InCurrency {
     /// The card of the currency.
-    card: Id,
+    pub(super) card: Id,
     /// The amount in the currency (zero when the file gives none).
-    amount: CurAmount,
+    pub(super) amount: CurAmount,
 }
 
 /// A balance row after the account map and the resolution of its subconto.
@@ -117,26 +102,65 @@ pub(super) struct Line {
     /// The items by the positions of our account.
     pub(super) subs: Subs,
     /// Dr − Cr, in hryvnias.
-    amount: Amount,
-    qty: Option<Qty>,
+    pub(super) amount: Amount,
+    pub(super) qty: Option<Qty>,
     /// A currency account's foreign currency (НП(С)БО 21 п. 4–7); `None` for hryvnias.
-    cur: Option<InCurrency>,
+    pub(super) cur: Option<InCurrency>,
     /// Values beyond the subconto of our account (batches, documents of settlements).
-    extra: bool,
+    pub(super) extra: bool,
+    /// Those values and the ones of levels that are not transferred, normalized.
+    pub(super) other: Vec<String>,
 }
 
 /// Lines with the same key, summed.
 #[derive(Debug, Clone)]
-struct Group {
-    place: Place,
-    account: String,
-    subs: Subs,
-    amount: Amount,
-    qty: Qty,
+pub(super) struct Group {
+    pub(super) place: Place,
+    pub(super) account: String,
+    pub(super) subs: Subs,
+    pub(super) amount: Amount,
+    pub(super) qty: Qty,
     /// The sum in the currency of the key, signed as `amount`.
-    cur: Option<InCurrency>,
-    rows: usize,
-    extra: bool,
+    pub(super) cur: Option<InCurrency>,
+    pub(super) rows: usize,
+    pub(super) extra: bool,
+    /// The rows by the values beyond the subconto of our account; their sums make the group.
+    pub(super) batches: Vec<Batch>,
+}
+
+impl Group {
+    /// The group of its first line.
+    fn of(l: &Line, cur: Option<InCurrency>) -> Group {
+        let mut group = Group {
+            place: l.place.clone(),
+            account: l.account.clone(),
+            subs: l.subs,
+            amount: l.amount,
+            qty: signed_qty(l.qty, l.amount.is_negative()),
+            cur,
+            rows: 1,
+            extra: l.extra,
+            batches: Vec::new(),
+        };
+        group.add_batch(l);
+        group
+    }
+
+    fn add_batch(&mut self, l: &Line) {
+        let qty = signed_qty(l.qty, l.amount.is_negative());
+        match self.batches.iter_mut().find(|b| b.names == l.other) {
+            Some(b) => {
+                b.amount += l.amount;
+                b.qty += qty;
+            }
+            None => self.batches.push(Batch {
+                place: l.place.clone(),
+                names: l.other.clone(),
+                amount: l.amount,
+                qty,
+            }),
+        }
+    }
 }
 
 fn signed_qty(q: Option<Qty>, negative: bool) -> Qty {
@@ -146,7 +170,7 @@ fn signed_qty(q: Option<Qty>, negative: bool) -> Qty {
 }
 
 /// The sum in the currency with the sign of the hryvnia amount of its row.
-fn signed_cur(c: InCurrency, negative: bool) -> InCurrency {
+pub(super) fn signed_cur(c: InCurrency, negative: bool) -> InCurrency {
     let a = c.amount.abs();
     InCurrency {
         card: c.card,
@@ -162,8 +186,7 @@ fn signed_cur(c: InCurrency, negative: bool) -> InCurrency {
 /// whose sum is zero. Currency amounts are added only within their currency.
 fn aggregate(lines: Vec<Line>) -> Result<Vec<Group>> {
     let mut groups: Vec<Group> = Vec::new();
-    let mut index: std::collections::HashMap<(String, Subs, Option<Id>), usize> =
-        std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<(String, Subs, Option<Id>), usize> = HashMap::new();
     for l in lines {
         let negative = l.amount.is_negative();
         let cur = l.cur.map(|c| signed_cur(c, negative));
@@ -178,19 +201,11 @@ fn aggregate(lines: Vec<Line>) -> Result<Vec<Group>> {
                 }
                 g.rows += 1;
                 g.extra |= l.extra;
+                g.add_batch(&l);
             }
             None => {
                 index.insert(key, groups.len());
-                groups.push(Group {
-                    place: l.place.clone(),
-                    account: l.account.clone(),
-                    subs: l.subs,
-                    amount: l.amount,
-                    qty: signed_qty(l.qty, negative),
-                    cur,
-                    rows: 1,
-                    extra: l.extra,
-                });
+                groups.push(Group::of(&l, cur));
             }
         }
     }
@@ -198,29 +213,122 @@ fn aggregate(lines: Vec<Line>) -> Result<Vec<Group>> {
     Ok(groups)
 }
 
+/// What tells one row of items from another in a sheet: the account of the file, the items found and
+/// the values that are not transferred.
+type ItemRowKey = (String, usize, String, Subs, Option<Id>, Vec<String>);
+
+/// The rows of items already read, by what the file says of them.
+#[derive(Default)]
+struct ItemRows(std::collections::HashMap<ItemRowKey, usize>);
+
+impl ItemRows {
+    /// The earlier row of the sheet with the same analytics as this one, if there is one.
+    fn earlier(&mut self, row: &BalanceRow, line: &Line) -> Option<usize> {
+        let key = (
+            row.file.clone(),
+            row.sheet,
+            row.account.clone(),
+            line.subs,
+            line.cur.map(|c| c.card),
+            line.other.clone(),
+        );
+        match self.0.entry(key) {
+            Entry::Occupied(first) => Some(*first.get()),
+            Entry::Vacant(free) => {
+                free.insert(row.row);
+                None
+            }
+        }
+    }
+}
+
 impl Run<'_> {
+    /// Two rows of one item. BAS has one row for one card of its catalog, so two rows with the same
+    /// analytics are two cards with one name. The unit of stock accounting is its name or a uniform
+    /// group (НП(С)БО 9 п. 7): only the enterprise may decide that the two are one, and their
+    /// quantities may be in different units.
+    fn same_item_twice(&self, rows: &mut ItemRows, row: &BalanceRow, line: &Line) -> Option<Issue> {
+        let account = self.chart.get(&line.account)?;
+        let item = line.subs[position(account, SubcontoKind::Item)?]?;
+        let first = rows.earlier(row, line)?;
+        let mut issue = line.place.at(
+            "ambiguous_name",
+            format!(
+                "«{}» уже є в рядку {first} з тією самою аналітикою — якщо це різні позиції номенклатури, дайте їм різні назви або вкажіть замість назви артикул; якщо одна, зведіть рядки в один",
+                self.name_of(Some(item))
+            ),
+        );
+        issue.account = Some(line.account.clone());
+        Some(issue)
+    }
+
+    /// Puts an amount without a side on the side where its account has a balance: Dt of an active
+    /// account, Ct of a passive one (a negative amount is on the other side). An account that may
+    /// have either is an error: the program does not choose between a debt to the enterprise and
+    /// its own debt. An account that is not known yet keeps the amount off: the account map reports
+    /// it.
+    fn put_on_side(&mut self, row: &mut BalanceRow) {
+        let Some(amount) = row.unsided.filter(|a| !a.is_zero()) else {
+            return;
+        };
+        match self.side_of(&row.account) {
+            Some(AccountKind::Active) => row.dr = amount,
+            Some(AccountKind::Passive) => row.cr = amount,
+            Some(AccountKind::ActivePassive) => {
+                let mut issue = row.place().at(
+                    "side_unknown",
+                    format!(
+                        "рахунок {} може мати сальдо і за дебетом, і за кредитом, а таблиця має одну колонку суми — додайте колонку «Сторона» зі значенням «Дт» або «Кт»",
+                        row.account
+                    ),
+                );
+                issue.account = Some(row.account.clone());
+                self.report.error(issue);
+            }
+            None => {}
+        }
+    }
+
+    /// The kind of the account of the file: of ours that it maps to, otherwise of the group of our
+    /// chart it belongs to. `None` if the account is left out or not known.
+    fn side_of(&self, account: &str) -> Option<AccountKind> {
+        let ours = match self.map_account(account) {
+            Mapped::To(ours, _) => ours,
+            Mapped::Choose(_) | Mapped::Error(..) => account.to_string(),
+            Mapped::Skip => return None,
+        };
+        self.chart.get(&ours).map(|a| a.kind)
+    }
+
     pub(super) fn balances(
         &mut self,
         ctx: &mut WriteCtx<'_>,
         sheets: &[Sheet],
         date: NaiveDate,
     ) -> Result<()> {
-        let rows: Vec<BalanceRow> = sheets
+        let mut rows: Vec<BalanceRow> = sheets
             .iter()
             .filter(|s| s.is_balances())
             .flat_map(|s| s.balances.clone())
             .collect();
-        let mut map: BTreeMap<String, AccountLine> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
+        for row in &mut rows {
+            self.put_on_side(row);
+        }
+        let mut map = AccountMap::default();
         let mut lines = Vec::new();
+        let mut items = ItemRows::default();
         for row in &rows {
-            let line = self.line(ctx, row, date, &mut map, &mut order)?;
-            if let Some(l) = line {
-                lines.push(l);
+            let Some(line) = self.line(ctx, row, date, &mut map)? else {
+                continue;
+            };
+            match self.same_item_twice(&mut items, row, &line) {
+                Some(issue) => self.report.error(issue),
+                None => lines.push(line),
             }
         }
-        self.report.account_map = order.iter().filter_map(|k| map.remove(k)).collect();
+        self.report.account_map = map.into_lines();
         let groups = aggregate(lines)?;
+        self.card_stock_accounts(ctx, &groups, date)?;
         let mut plan = self.plan(ctx, &groups, date)?;
         // The data from 1 January (the turnovers of classes 7–9, the cash flows, the changes of
         // equity) go into one document, «Обороти до початку обліку».
@@ -231,766 +339,6 @@ impl Run<'_> {
             .extend(self.cash_flow_rows(ctx, sheets, date, with_turnovers)?);
         plan.pre_start.extend(self.equity_rows(sheets, date)?);
         self.write_documents(ctx, plan, date)
-    }
-
-    /// One balance row: the account map, the checks, the subconto values (also one side of a
-    /// row of the turnovers, `run/turnovers.rs`).
-    pub(super) fn line(
-        &mut self,
-        ctx: &mut WriteCtx<'_>,
-        row: &BalanceRow,
-        date: NaiveDate,
-        map: &mut BTreeMap<String, AccountLine>,
-        order: &mut Vec<String>,
-    ) -> Result<Option<Line>> {
-        let place = Place {
-            file: row.file.clone(),
-            sheet: row.sheet,
-            row: row.row,
-        };
-        let mapped = self.map_account(&row.account);
-        let from = row.account.clone();
-        // The accountant's mapping is kept as given; otherwise a tax moves to its settlement
-        // account.
-        let by_user = matches!(&mapped, Mapped::To(_, "user"));
-        if !map.contains_key(&from) {
-            order.push(from.clone());
-            let (mut to, mut rule) = match &mapped {
-                Mapped::To(a, r) => (Some(a.clone()), *r),
-                Mapped::Skip => (None, "skip"),
-                Mapped::Error(..) => (None, "error"),
-            };
-            let tax = match &mapped {
-                Mapped::To(a, _)
-                    if self
-                        .chart
-                        .get(a)
-                        .is_some_and(|acc| position(acc, SubcontoKind::Tax).is_some()) =>
-                {
-                    self.account_tax(&from, row.account_name.as_deref())
-                }
-                Mapped::To(..) | Mapped::Skip | Mapped::Error(..) => None,
-            };
-            if let (Some(t), Mapped::To(a, _)) = (&tax, &mapped)
-                && !by_user
-                && let Some(id) = self.ref_tax(&ctx.read(), t)?
-                && let Some(settlement) = self.tax_settlement(&id, a)?
-            {
-                to = Some(settlement.account);
-                rule = "tax";
-            }
-            map.insert(
-                from.clone(),
-                AccountLine {
-                    from: from.clone(),
-                    from_name: row.account_name.clone(),
-                    to,
-                    rule: rule.to_string(),
-                    sub: tax.map(|t| {
-                        let mut sub = Row::new();
-                        sub.insert(SubcontoKind::Tax.code().to_string(), json!(t));
-                        Value::Object(sub)
-                    }),
-                    dr: Amount::ZERO,
-                    cr: Amount::ZERO,
-                },
-            );
-        }
-        if let Some(m) = map.get_mut(&from) {
-            m.dr += row.dr;
-            m.cr += row.cr;
-        }
-        let to = match mapped {
-            Mapped::Skip => return Ok(None),
-            Mapped::Error(code, text) => {
-                let mut i = place.at(code, text);
-                i.account = Some(from);
-                self.report.error(i);
-                return Ok(None);
-            }
-            Mapped::To(a, _) => a,
-        };
-        let amount = row.dr - row.cr;
-        if amount.is_zero() {
-            return Ok(None);
-        }
-        let Some(account) = self.chart.get(&to).cloned() else {
-            return Ok(None);
-        };
-        let route = self.route(&account);
-        let err = |code: &str, text: String| {
-            let mut i = place.at(code, text);
-            i.account = Some(to.clone());
-            i
-        };
-        // The subconto values by kind.
-        let kinds = &account.subconto;
-        let mut placed: [Option<String>; 3] = [None, None, None];
-        let mut extra = false;
-        let mut currency_text = row.currency.clone();
-        let mut dropped_warn = false;
-        match &row.kinds {
-            Some(file_kinds) => {
-                for (i, v) in row.subs.iter().enumerate() {
-                    let Some(v) = v else { continue };
-                    match file_kinds.get(i).copied().flatten() {
-                        Some(Level::Currency) => {
-                            if currency_text.is_none() {
-                                currency_text = Some(v.clone());
-                            }
-                        }
-                        Some(Level::Drop) | None => {}
-                        Some(Level::Batch) => extra = true,
-                        // «Документи розрахунків»: summed, with a warning
-                        Some(Level::DropWarn) => {
-                            extra = true;
-                            dropped_warn = true;
-                        }
-                        Some(Level::Kind(k)) => match position(&account, k) {
-                            Some(j) if j < 3 => placed[j] = Some(v.clone()),
-                            _ => {
-                                extra = true;
-                                dropped_warn = true;
-                            }
-                        },
-                    }
-                }
-            }
-            None => {
-                for (i, v) in row.subs.iter().enumerate() {
-                    let Some(v) = v else { continue };
-                    if i < kinds.len().min(3) {
-                        placed[i] = Some(v.clone());
-                    } else {
-                        extra = true;
-                        dropped_warn = true;
-                    }
-                }
-            }
-        }
-        if dropped_warn && route != Route::Stock && !self.report.warned(N::LevelDropped, Some(&to))
-        {
-            let mut w = place.notice_at(N::LevelDropped,
-                format!(
-                    "рахунок {to} нашого плану не має такої аналітики (наприклад, «Документи розрахунків») — суми за ним додано"
-                ),
-            );
-            w.account = Some(to.clone());
-            self.report.notice(w);
-        }
-        // checks of the row
-        if route == Route::Stock && row.qty.is_none() {
-            self.report.error(err(
-                "missing_qty",
-                format!(
-                    "рахунок {to} веде кількісний облік — вкажіть кількість (колонка «Кількість»)"
-                ),
-            ));
-            return Ok(None);
-        }
-        let foreign_only = dict().foreign_currency_accounts.contains(&to);
-        let currency: Option<Id> = match currency_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-        {
-            Some(c) => match self.currency(&ctx.read(), c)? {
-                Ok(id) => id,
-                Err(()) => {
-                    self.report
-                        .error(err("currency_unknown", format!("невідома валюта «{c}»")));
-                    return Ok(None);
-                }
-            },
-            None => None,
-        };
-        if foreign_only && (currency.is_none() || row.cur_amount.is_none()) {
-            self.report.error(err(
-                "missing_currency",
-                format!("рахунок {to} веде валютний облік — вкажіть валюту і суму у валюті"),
-            ));
-            return Ok(None);
-        }
-        let currency = currency.filter(|_| account.currency || foreign_only);
-        // The amount in the row's currency; the hryvnias stay those of the file.
-        let cur = currency.map(|card| {
-            let code = self.currency_of(Some(&card));
-            InCurrency {
-                card,
-                amount: row
-                    .cur_amount
-                    // saturate: a row without a currency amount has none in its currency
-                    .map_or(CurAmount::zero(code), |c| c.in_currency(code)),
-            }
-        });
-        if let Some(c) = cur.filter(|_| row.cur_amount.is_some()) {
-            let code = c.amount.currency();
-            if let Some(rate) = ctx.rates().opt(code, date)? {
-                let expected = rate.convert(c.amount.abs())?;
-                // A one-kopeck rounding difference in the file does not count.
-                if (expected - amount.abs()).abs() > Amount::from_scaled(1) {
-                    self.report.notice(Noticed::of(N::RateMismatch, err(
-                        "",
-                        format!(
-                            "{} {code} за курсом НБУ {} на {} — {}, у файлі {} (НП(С)БО 21 п. 5–7); сума в гривні взята з файлу",
-                            kernel::format_amount_ua(c.amount.abs().amount()),
-                            rate.rate(),
-                            kernel::format_date_ua(date),
-                            kernel::format_amount_ua(expected),
-                            kernel::format_amount_ua(amount.abs())
-                        ),
-                    )));
-                }
-            }
-        }
-        // the values → objects
-        let rc = RowCtx {
-            place: &place,
-            account: &to,
-            currency,
-        };
-        let mut subs: Subs = [None; 3];
-        let mut cp: Option<Id> = None;
-        // The settlement account of the row's tax, if it is not `to`: the analytics are the same,
-        // so the values placed for `to` still apply.
-        let mut moved: Option<String> = None;
-        for (j, kind) in kinds.iter().enumerate().take(3) {
-            let value = placed[j].as_deref();
-            let r = match SubcontoKind::parse(kind) {
-                Some(SubcontoKind::Counterparty) => match value {
-                    Some(v) => match self.ref_counterparty(ctx, &rc, v)? {
-                        Ok(id) => {
-                            cp = Some(id);
-                            Some(id)
-                        }
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None if matches!(route, Route::Customer | Route::Supplier) => {
-                        self.report.error(err(
-                            "not_found",
-                            format!(
-                                "рахунок {to}: не вказано контрагента (аналітика «Контрагенти»)"
-                            ),
-                        ));
-                        return Ok(None);
-                    }
-                    None => None,
-                },
-                Some(SubcontoKind::Contract) => match cp {
-                    Some(c) => match self.ref_contract(ctx, &rc, &c, value)? {
-                        Ok(id) => Some(id),
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None => None,
-                },
-                Some(SubcontoKind::Item) => match value {
-                    Some(v) => match self.ref_item(ctx, &rc, v)? {
-                        Ok(id) => Some(id),
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None if route == Route::Stock => {
-                        self.report
-                            .error(err("not_found", "не вказано номенклатуру".to_string()));
-                        return Ok(None);
-                    }
-                    None => None,
-                },
-                Some(SubcontoKind::Warehouse) => match value {
-                    Some(v) => match self.ref_warehouse(ctx, &rc, v)? {
-                        Ok(id) => Some(id),
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None if route == Route::Stock => {
-                        self.report
-                            .error(err("not_found", "не вказано склад".to_string()));
-                        return Ok(None);
-                    }
-                    None => None,
-                },
-                Some(SubcontoKind::FixedAsset) => match value {
-                    Some(v) => match self.ref_asset(&ctx.read(), &rc, v)? {
-                        Ok(id) => Some(id),
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None if matches!(route, Route::AssetCost | Route::AssetDepreciation) => {
-                        self.report.error(err(
-                            "asset_card_missing",
-                            "не вказано необоротний актив (аналітика «Основні засоби»)".to_string(),
-                        ));
-                        return Ok(None);
-                    }
-                    None => None,
-                },
-                Some(SubcontoKind::Employee) => match value {
-                    Some(v) => match self.ref_employee(&ctx.read(), &rc, v)? {
-                        Ok(id) => Some(id),
-                        Err(e) => {
-                            self.report.error(e);
-                            return Ok(None);
-                        }
-                    },
-                    None => None,
-                },
-                Some(SubcontoKind::BankAccount) => {
-                    if value.is_none() && route != Route::Bank {
-                        None
-                    } else {
-                        match self.ref_bank_account(ctx, &rc, value)? {
-                            Ok(id) => Some(id),
-                            Err(e) => {
-                                self.report.error(e);
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
-                Some(SubcontoKind::CashDesk) => {
-                    if value.is_none() && route != Route::Cash {
-                        None
-                    } else {
-                        match self.ref_cash_desk(ctx, &rc, value)? {
-                            Ok(id) => Some(id),
-                            Err(e) => {
-                                self.report.error(e);
-                                return Ok(None);
-                            }
-                        }
-                    }
-                }
-                Some(SubcontoKind::Tax) => {
-                    let Some(found) = self.tax_of(&from, value, row.account_name.as_deref()) else {
-                        let i = self.tax_unknown(&place, &from, &to, row.account_name.as_deref());
-                        self.report.error(i);
-                        return Ok(None);
-                    };
-                    match self.ref_tax(&ctx.read(), &found.code)? {
-                        Some(id) => {
-                            if found.by_default {
-                                self.fop_tax_default(&place, &from, value, id);
-                            }
-                            if let Some(settlement) = self.tax_settlement(&id, &to)? {
-                                if by_user {
-                                    let i =
-                                        self.tax_account_refused(&place, &from, &to, &settlement);
-                                    self.report.error(i);
-                                    return Ok(None);
-                                } else {
-                                    self.tax_account_moved(&place, &from, &settlement);
-                                    moved = Some(settlement.account);
-                                }
-                            }
-                            Some(id)
-                        }
-                        None => {
-                            let i =
-                                self.tax_unknown(&place, &from, &to, row.account_name.as_deref());
-                            self.report.error(i);
-                            return Ok(None);
-                        }
-                    }
-                }
-                // The items of a catalog by name or code: expense and income items, divisions, the
-                // kinds of the modules.
-                Some(
-                    SubcontoKind::ExpenseItem | SubcontoKind::IncomeItem | SubcontoKind::Division,
-                ) => match value {
-                    Some(v) => self.ref_plain(&ctx.read(), kind, v)?,
-                    None => None,
-                },
-                // «Вид залишку ПДВ» by the sub-account of BAS the balance came
-                // from (6431 / 6432 / …), before it collapsed into 643
-                None if kind == engine::vat::balance_kind::VAT_BALANCE_KIND => {
-                    self.vat643_kind(&ctx.read(), &from, &place, value, amount, subs[1])?
-                }
-                None if NOT_TRANSFERRED.contains(&kind.as_str()) => None,
-                None => match value {
-                    Some(v) => self.ref_plain(&ctx.read(), kind, v)?,
-                    None => None,
-                },
-            };
-            subs[j] = r;
-        }
-        // The row moved to the settlement account of its tax.
-        let account = match moved {
-            Some(settlement) => settlement,
-            None => to,
-        };
-        Ok(Some(Line {
-            place,
-            account,
-            subs,
-            amount,
-            qty: row.qty,
-            cur,
-            extra,
-        }))
-    }
-
-    /// The kind of a 643 balance. If the file value names a kind (a file prepared for the program),
-    /// that kind. Otherwise it follows the BAS sub-account: 6432 on the debit is «зменшення, що
-    /// чекає реєстрації РК» (in BAS, a tax invoice without an event document or a return without
-    /// «Додаток 2»; the accountant confirms it); 6433–6435 are normally zero, so they get «не
-    /// визначено» with a warning; 6431 and 643 itself get the typical kind of opening balances
-    /// («ПДВ авансу», or «товари в комісіонера» for a contract with a commission agent,
-    /// `balance_kind::default_kind`). The names of the BAS sub-accounts come from secondary sources
-    /// **(unverified)**; the credit of 6432 is an open question, not a kind.
-    fn vat643_kind(
-        &mut self,
-        ctx: &ReadCtx<'_>,
-        from: &str,
-        place: &Place,
-        value: Option<&str>,
-        amount: Amount,
-        contract: Option<Id>,
-    ) -> Result<Option<Id>> {
-        use engine::vat::balance_kind::{Kind643, VAT_BALANCE_KIND, default_kind, kind_ref};
-        if let Some(v) = value
-            && let Some(id) = self.ref_plain(ctx, VAT_BALANCE_KIND, v)?
-        {
-            return Ok(Some(id));
-        }
-        let code = from.replace('.', "");
-        let bas_kind = crate::dict::dict().vat_643_kind(&code);
-        let (kind, text) = if bas_kind == Some(Kind643::PendingAdjustment) && amount.is_positive() {
-            (
-                Kind643::PendingAdjustment,
-                format!(
-                    "дебетове сальдо {from} перенесено на 643 з видом «Зменшення, що чекає реєстрації РК»: у BAS це ПДВ повернення або зменшення ціни без зареєстрованого розрахунку коригування — підтвердіть це після реєстрації РК"
-                ),
-            )
-        } else if bas_kind == Some(Kind643::Undefined) {
-            (
-                Kind643::Undefined,
-                format!(
-                    "сальдо {from} перенесено на 643 з видом «Не визначено»: у BAS цей субрахунок зазвичай нульовий — визначте, що це за залишок, і перенесіть його ручною операцією Дт 643 <вид> Кт 643 «Не визначено»"
-                ),
-            )
-        } else {
-            let kind = default_kind(
-                ctx,
-                !amount.is_negative(),
-                engine::core_docs::OPENING_ACCOUNT,
-                contract.as_ref(),
-            )?;
-            return Ok(Some(kind_ref(ctx, kind)?.id()));
-        };
-        let mut w = place.notice_at(N::Vat643Kind, text);
-        w.account = Some(from.to_string());
-        self.report.notice(w);
-        Ok(Some(kind_ref(ctx, kind)?.id()))
-    }
-
-    /// Routes the groups into rows of the two documents.
-    fn plan(&mut self, ctx: &mut WriteCtx<'_>, groups: &[Group], date: NaiveDate) -> Result<Plan> {
-        let mut plan = Plan::default();
-        // VAT of advances: Dt 643 / Ct 644 of the same counterparty and contract. A 643 balance of
-        // a kind other than «ПДВ авансу» is not the VAT of an advance (644 has no kind).
-        let advance_kind = Some(
-            engine::vat::balance_kind::kind_ref(&ctx.read(), engine::vat::Kind643::Advance)?.id(),
-        );
-        let of_advance = |g: &Group| g.subs[2].is_none() || g.subs[2] == advance_kind;
-        let vat_of = |acc: &str, cp: Option<Id>, contract: Option<Id>, negative: bool| {
-            groups
-                .iter()
-                .find(|g| {
-                    g.account == acc
-                        && g.subs[0] == cp
-                        && g.subs[1] == contract
-                        && of_advance(g)
-                        && g.cur.is_none()
-                        && g.amount.is_negative() == negative
-                })
-                .map(|g| g.amount.abs())
-        };
-        let (advance_vat, credit_vat) = (acc::TAX_LIABILITIES.code(), acc::TAX_CREDIT.code());
-        let mut used_vat: Vec<(&str, Option<Id>, Option<Id>)> = Vec::new();
-        // The basic rate on the date of the balances (the row «основна» of the list `vat_rates`).
-        let vat_rate = engine::vat::VatRates::on(&ctx.read(), date)?.standard_percent()?;
-        for g in groups {
-            let Some(account) = self.chart.get(&g.account).cloned() else {
-                continue;
-            };
-            let route = self.route(&account);
-            let negative = g.amount.is_negative();
-            let abs = g.amount.abs();
-            let our_account = AccountCode::new(g.account.clone());
-            match route {
-                Route::Stock => {
-                    if negative {
-                        let mut i = g.place.at(
-                            "negative_stock",
-                            format!(
-                                "кредитове (від'ємне) сальдо запасів на рахунку {} не переноситься — виправте залишок у BAS",
-                                g.account
-                            ),
-                        );
-                        i.account = Some(g.account.clone());
-                        self.report.error(i);
-                        continue;
-                    }
-                    self.area_profile_hint(HiddenArea::Stock, AreaHintAt::Place(&g.place));
-                    // saturate: the map of the account names its subconto of the item; an account without one has it first
-                    let item_pos = position(&account, SubcontoKind::Item).unwrap_or(0);
-                    // saturate: the map of the account names its subconto of the warehouse; an account without one has it second
-                    let wh_pos = position(&account, SubcontoKind::Warehouse).unwrap_or(1);
-                    if g.rows > 1 && g.extra {
-                        let item = self.name_of(g.subs[item_pos]);
-                        let wh = self.name_of(g.subs[wh_pos]);
-                        let price = abs
-                            .unit_price(g.qty.abs())
-                            .map(|p| p.to_string())
-                            // saturate: a zero quantity has no price
-                            .unwrap_or_default();
-                        let mut w = g.place.notice_at(N::BatchesMerged,
-                            format!(
-                                "{} партії «{item}» на складі «{wh}» зведено в одну: {} на {}, {} за одиницю — далі ФІФО рахує від середньої ціни залишку",
-                                g.rows,
-                                g.qty.abs(),
-                                kernel::format_amount_ua(abs),
-                                price.replace('.', ",")
-                            ),
-                        );
-                        w.account = Some(g.account.clone());
-                        self.report.notice(w);
-                    }
-                    let f = StockLine::F;
-                    let mut row = Row::new();
-                    row.write_opt(f.warehouse, g.subs[wh_pos].map(Ref::new));
-                    row.write_opt(f.item, g.subs[item_pos].map(Ref::new));
-                    row.write(f.qty, g.qty.abs());
-                    row.write(f.amount, abs);
-                    row.write_opt(f.account, Some(our_account));
-                    plan.opening.push(DocRow::new(
-                        DocTable::Stock,
-                        &g.account,
-                        row,
-                        g.place.clone(),
-                    ));
-                }
-                Route::Cash | Route::Bank if !negative => {
-                    let f = CashLine::F;
-                    let (kind, holder) = if route == Route::Bank {
-                        (CashKind::Bank, SubcontoKind::BankAccount)
-                    } else {
-                        (CashKind::Cash, SubcontoKind::CashDesk)
-                    };
-                    // saturate: the map of the account names the subconto of the holder; an account without one has it first
-                    let pos = position(&account, holder).unwrap_or(0);
-                    let mut row = Row::new();
-                    row.write(f.kind, kind);
-                    row.write(f.amount, abs);
-                    row.write_opt(f.account, Some(our_account));
-                    match kind {
-                        CashKind::Bank => row.write_opt(f.bank_account, g.subs[pos].map(Ref::new)),
-                        CashKind::Cash => row.write_opt(f.cash_desk, g.subs[pos].map(Ref::new)),
-                    }
-                    if let Some(c) = g.cur {
-                        row.write(f.currency, Ref::new(c.card));
-                        row.write_cur_opt(f.cur_amount, Some(c.amount.abs()));
-                    }
-                    plan.opening.push(DocRow::new(
-                        DocTable::Cash,
-                        &g.account,
-                        row,
-                        g.place.clone(),
-                    ));
-                }
-                Route::Customer | Route::Supplier => {
-                    let side = if route == Route::Customer {
-                        OpeningSide::Customer
-                    } else {
-                        OpeningSide::Supplier
-                    };
-                    // A debt is Dt for a customer and Ct for a supplier; an advance or overpayment
-                    // is the opposite side.
-                    let owed = match (side, negative) {
-                        (OpeningSide::Customer, false) | (OpeningSide::Supplier, true) => {
-                            Owed::Debt
-                        }
-                        (OpeningSide::Customer, true) | (OpeningSide::Supplier, false) => {
-                            Owed::Advance
-                        }
-                    };
-                    let amount = if owed == Owed::Debt { abs } else { -abs };
-                    let contract = g.subs[1];
-                    let Some(cp) = g.subs[0] else {
-                        continue;
-                    };
-                    let currency = g.cur.map(|c| c.card);
-                    let vat = if !self.org_vat_payer {
-                        Amount::ZERO
-                    } else if owed == Owed::Debt {
-                        debt_vat_default(
-                            &ctx.read(),
-                            &OpeningDebt {
-                                org_vat_payer: self.org_vat_payer,
-                                counterparty: &cp,
-                                contract: contract.as_ref(),
-                                side: side.code(),
-                                currency: currency.as_ref(),
-                                amount: abs,
-                                on: date,
-                            },
-                        )?
-                    } else if side == OpeningSide::Customer {
-                        // An advance received: its VAT is the Dt 643 of the same contract (ПКУ
-                        // п. 187.1).
-                        let v = vat_of(advance_vat, g.subs[0], g.subs[1], false)
-                            // saturate: an advance VAT missing from the file counts as zero
-                            .unwrap_or(Amount::ZERO);
-                        if !v.is_zero() {
-                            used_vat.push((advance_vat, g.subs[0], g.subs[1]));
-                            // The VAT inside the advance at the standard rate, to the kopeck (п. 4
-                            // абз. 2 Порядку № 1307).
-                            let expected = GrossAmount::from_amount(abs)
-                                .split_vat(vat_rate, Rounding::Kopeck)
-                                .vat();
-                            if v != expected {
-                                let mut w = g.place.notice_at(N::AdvanceVatMismatch,
-                                    format!(
-                                        "ПДВ з авансу {} (сальдо 643) не дорівнює {} × 20/120 = {} (ПКУ п. 187.1)",
-                                        kernel::format_amount_ua(v),
-                                        kernel::format_amount_ua(abs),
-                                        kernel::format_amount_ua(expected)
-                                    ),
-                                );
-                                w.account = Some(g.account.clone());
-                                self.report.notice(w);
-                            }
-                        }
-                        v
-                    } else {
-                        // The advance paid: VAT = Ct 644 (the tax credit of a registered tax
-                        // invoice, ПКУ п. 198.6).
-                        let v =
-                            // saturate: a VAT credit missing from the file counts as zero
-                            vat_of(credit_vat, g.subs[0], g.subs[1], true).unwrap_or(Amount::ZERO);
-                        if !v.is_zero() {
-                            used_vat.push((credit_vat, g.subs[0], g.subs[1]));
-                        }
-                        v
-                    };
-                    // «Введення залишків» picks the default account by the counterparty, not the
-                    // currency: 362 / 632 for a nonresident, 361 / 631 for a domestic party, even
-                    // in a foreign currency. Any other account is stored explicitly.
-                    let party = engine::settlements::foreign_accounts(&ctx.read(), &cp)?;
-                    let default_account = settlement_account(side, owed, party);
-                    let f = SettlementLine::F;
-                    let mut row = Row::new();
-                    row.write(f.counterparty, Ref::new(cp));
-                    row.write(f.side, side);
-                    row.write(f.amount, amount);
-                    row.write(f.vat_amount, vat);
-                    row.write_opt(f.contract, contract.map(Ref::new));
-                    if let Some(c) = g.cur {
-                        row.write(f.currency, Ref::new(c.card));
-                        let cur = signed_cur(c, amount.is_negative()).amount;
-                        row.write_cur_opt(f.cur_amount, Some(cur));
-                    }
-                    if g.account != default_account {
-                        row.write_opt(f.account, Some(our_account));
-                    }
-                    plan.opening.push(DocRow::new(
-                        DocTable::Settlements,
-                        &g.account,
-                        row,
-                        g.place.clone(),
-                    ));
-                }
-                Route::AssetCost | Route::AssetDepreciation => {
-                    self.area_profile_hint(HiddenArea::Assets, AreaHintAt::Place(&g.place));
-                    // saturate: the map of the account names the subconto of the asset; an account without one has it first
-                    let pos = position(&account, SubcontoKind::FixedAsset).unwrap_or(0);
-                    let Some(asset) = g.subs[pos] else {
-                        continue;
-                    };
-                    let e = plan.assets.entry(asset).or_default();
-                    if route == Route::AssetCost {
-                        e.cost += g.amount;
-                        e.cost_place.get_or_insert(g.place.clone());
-                    } else {
-                        e.accumulated += -g.amount;
-                        e.acc_place.get_or_insert(g.place.clone());
-                    }
-                }
-                // The own funds of a ФОП are the difference of the balances (run/fop.rs).
-                Route::Cash | Route::Bank | Route::Accounts
-                    if self.org_fop() && g.account == super::fop::OWN_FUNDS_ACCOUNT =>
-                {
-                    // saturate: a blank amount of own funds in the file counts as zero
-                    let net = self.fop_file_own_funds.unwrap_or(Amount::ZERO) - g.amount;
-                    self.fop_file_own_funds = Some(net);
-                }
-                // A credit balance of money and every other account go to «Залишки по рахунках».
-                Route::Cash | Route::Bank | Route::Accounts => {
-                    let f = AccountRow::F;
-                    let mut row = Row::new();
-                    row.write(f.account, our_account);
-                    for (field, s) in [f.sub1, f.sub2, f.sub3].into_iter().zip(g.subs) {
-                        row.write_opt(field, s.map(SubcontoValue::Ref));
-                    }
-                    if negative {
-                        row.write(f.cr, abs);
-                    } else {
-                        row.write(f.dr, abs);
-                    }
-                    if !g.qty.is_zero() {
-                        row.write_opt(f.qty, Some(g.qty.abs()));
-                    }
-                    if let Some(c) = g.cur {
-                        row.write(f.currency, Ref::new(c.card));
-                        row.write_cur_opt(f.cur_amount, Some(c.amount.abs()));
-                    }
-                    if g.account == credit_vat && !negative {
-                        let mut w = g.place.notice_at(N::VatUnconfirmed,
-                            "дебетове сальдо 644 (податковий кредит без зареєстрованої ПН) перенесено як є — перевірте його після реєстрації ПН",
-                        );
-                        w.account = Some(credit_vat.into());
-                        self.report.notice(w);
-                    }
-                    plan.opening.push(DocRow::new(
-                        DocTable::Accounts,
-                        &g.account,
-                        row,
-                        g.place.clone(),
-                    ));
-                }
-            }
-        }
-        // Warns about a 643 balance with no advance received on the same contract.
-        for g in groups
-            .iter()
-            .filter(|g| g.account == advance_vat && !g.amount.is_negative() && of_advance(g))
-        {
-            if !used_vat
-                .iter()
-                .any(|(a, c, k)| *a == advance_vat && *c == g.subs[0] && *k == g.subs[1])
-            {
-                let mut w = g.place.notice_at(
-                    N::VatWithoutAdvance,
-                    "сальдо 643 без авансу одержаного (681) того самого договору — перенесено як є",
-                );
-                w.account = Some(advance_vat.into());
-                self.report.notice(w);
-            }
-        }
-        self.asset_rows(&mut plan);
-        Ok(plan)
     }
 
     /// Balances or a list of an area that the organization's profile switches off are transferred,
@@ -1018,140 +366,6 @@ impl Run<'_> {
         self.report.notice(w);
     }
 
-    fn name_of(&self, id: Option<Id>) -> String {
-        let Some(id) = id else {
-            return String::new();
-        };
-        self.cache
-            .values()
-            .flat_map(|v| v.iter())
-            .find(|i| i.id == id)
-            .map(|i| i.name.clone())
-            // saturate: a key not seen yet has none in the cache
-            .unwrap_or_default()
-    }
-
-    /// Rows of `assets.opening`: amounts from the balances of 10x–13x or from the list.
-    fn asset_rows(&mut self, plan: &mut Plan) {
-        let mut ids: Vec<Id> = plan.assets.keys().copied().collect();
-        for id in self.assets.keys() {
-            if !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        let has_balances = !plan.assets.is_empty();
-        let mut tax_default = false;
-        for id in ids {
-            let info = self.assets.get(&id).cloned();
-            let from_balances = plan.assets.get(&id).cloned();
-            let name = self.name_of(Some(id));
-            let place = from_balances
-                .as_ref()
-                .and_then(|b| b.cost_place.clone().or(b.acc_place.clone()))
-                .or_else(|| info.as_ref().map(|i| i.place.clone()))
-                // saturate: a place not in the balances has none
-                .unwrap_or_default();
-            let (cost, accumulated) = match (&from_balances, &info) {
-                (Some(b), Some(i)) => {
-                    for (given, actual, what) in [
-                        (i.cost, b.cost, "первісна вартість"),
-                        (i.accumulated, b.accumulated, "знос"),
-                    ] {
-                        if let Some(g) = given
-                            && g != actual
-                        {
-                            self.report.error(i.place.at(
-                                "asset_amount_mismatch",
-                                format!(
-                                    "«{name}»: {what} у списку ОЗ {} не дорівнює сальдо {}",
-                                    kernel::format_amount_ua(g),
-                                    kernel::format_amount_ua(actual)
-                                ),
-                            ));
-                        }
-                    }
-                    (b.cost, b.accumulated)
-                }
-                (Some(b), None) => (b.cost, b.accumulated),
-                (None, Some(i)) if !has_balances => (
-                    // saturate: a blank cost in the file counts as zero
-                    i.cost.unwrap_or(Amount::ZERO),
-                    // saturate: a blank accumulated depreciation in the file counts as zero
-                    i.accumulated.unwrap_or(Amount::ZERO),
-                ),
-                _ => (Amount::ZERO, Amount::ZERO),
-            };
-            if cost.is_zero() {
-                if info.is_some() {
-                    self.report.notice(place.notice_at(N::AssetWithoutBalance,
-                        format!("«{name}»: залишку первісної вартості немає — картку створено, у введення залишків ОЗ не включено"),
-                    ));
-                }
-                continue;
-            }
-            let Some(commissioned) = info.as_ref().and_then(|i| i.commissioned_on) else {
-                self.report.error(place.at(
-                    "asset_card_missing",
-                    format!("необоротний актив «{name}»: невідома дата введення в експлуатацію — додайте файл зі списком ОЗ (дата введення, строк, метод)"),
-                ));
-                continue;
-            };
-            // If the file gives no accumulated tax depreciation, it stays empty, and «Введення
-            // залишків необоротних активів» fills it by its own rule: the accounting one when the
-            // tax estimates match the accounting ones, otherwise the planned one by the tax
-            // estimates, with a warning. The document and the import share this rule; whether to
-            // block the row for a payer of the differences is an open question.
-            let (tax_cost, tax_acc) = match &info {
-                Some(i) if i.tax_cost.is_some() || i.tax_accumulated.is_some() => {
-                    if i.tax_accumulated.is_none() {
-                        tax_default = true;
-                    }
-                    // saturate: a blank tax cost takes the accounting one (the hint of the field)
-                    (i.tax_cost.unwrap_or(cost), i.tax_accumulated)
-                }
-                _ => {
-                    tax_default = true;
-                    (cost, None)
-                }
-            };
-            // A row of the document of the assets module (`Cap::AssetOpening`): its fields are that
-            // module's data (`documents::asset_row`).
-            use super::documents::asset_row as ar;
-            let mut row = Row::new();
-            row.insert(ar::ASSET.into(), json!(id));
-            row.insert(ar::COMMISSIONED_ON.into(), json!(commissioned));
-            row.insert(ar::COST.into(), json!(cost));
-            row.insert(ar::ACCUMULATED.into(), json!(accumulated));
-            row.insert(ar::TAX_COST.into(), json!(tax_cost));
-            if let Some(v) = tax_acc {
-                row.insert(ar::TAX_ACCUMULATED.into(), json!(v));
-            }
-            // The limits of п. 138.2 абз. 4, 5 ПКУ before the balances.
-            for (key, v) in [
-                (
-                    ar::PRIOR_WRITEDOWNS,
-                    info.as_ref().and_then(|i| i.prior_writedowns),
-                ),
-                (
-                    ar::PRIOR_IMPAIRMENT,
-                    info.as_ref().and_then(|i| i.prior_impairment),
-                ),
-            ] {
-                if let Some(v) = v.filter(|v| !v.is_zero()) {
-                    row.insert(key.into(), json!(v));
-                }
-            }
-            plan.opening_assets
-                .push(DocRow::new(DocTable::Assets, &id.to_string(), row, place));
-        }
-        if tax_default {
-            self.report.notice(Noticed::of(N::TaxAmountsDefault, Issue {
-                message: "накопичена податкова амортизація у файлах не задана — у введенні залишків ОЗ вона дорівнює бухгалтерському зносу, коли податкові вартість, метод, строк і ліквідаційна вартість картки ті самі, інакше — плановій за податковим строком картки (перевірте, якщо в BAS вона відрізнялася)".into(),
-                ..Default::default()
-            }));
-        }
-    }
-
     /// The controls that do not block the migration.
     pub(super) fn controls(
         &mut self,
@@ -1165,9 +379,9 @@ impl Run<'_> {
             self.report.notice(Noticed::of(N::Unbalanced, Issue {
                 message: format!(
                     "Залишки не збалансовані: Дт {}, Кт {}, різниця Дт − Кт {} — на рахунку 00 лишиться сальдо (часткове перенесення — нормальна ситуація)",
-                    kernel::format_amount_ua(dr),
-                    kernel::format_amount_ua(cr),
-                    kernel::format_amount_ua(diff)
+                    module_sdk_ledger::kernel::format_amount_ua(dr),
+                    module_sdk_ledger::kernel::format_amount_ua(cr),
+                    module_sdk_ledger::kernel::format_amount_ua(diff)
                 ),
                 ..Default::default()
             }));
@@ -1184,13 +398,13 @@ impl Run<'_> {
             self.report.notice(Noticed::of(N::OpeningExists, Issue {
                 message: format!(
                     "В організації вже є проведений документ «{}» {} від {} — перевірте, чи залишки не задвоюються",
-                    if d.doc_type == engine::core_docs::OpeningBalance::CODE {
+                    if d.doc_type == OpeningBalance::CODE {
                         "Введення залишків"
                     } else {
                         "Введення залишків необоротних активів"
                     },
                     d.number,
-                    kernel::format_date_ua(d.date)
+                    module_sdk_ledger::kernel::format_date_ua(d.date)
                 ),
                 ..Default::default()
             }));
@@ -1222,7 +436,7 @@ impl Run<'_> {
             self.report.notice(Noticed::of(N::DocumentsBefore, Issue {
                 message: format!(
                     "В організації є {more}{} до {} включно — залишки на цю дату вже можуть їх враховувати",
-                    kernel::words::counted(
+                    words::counted(
                         n,
                         [
                             "проведений документ, датований",
@@ -1230,7 +444,7 @@ impl Run<'_> {
                             "проведених документів, датованих"
                         ]
                     ),
-                    kernel::format_date_ua(date)
+                    module_sdk_ledger::kernel::format_date_ua(date)
                 ),
                 ..Default::default()
             }));
@@ -1274,6 +488,7 @@ mod tests {
             qty: None,
             cur: None,
             extra: false,
+            other: Vec::new(),
         }
     }
 
@@ -1324,10 +539,10 @@ pub(super) enum HiddenArea {
 
 impl HiddenArea {
     /// The card flag that opens the area.
-    fn flag(self) -> engine::ProfileFlag {
+    fn flag(self) -> module_sdk_ledger::ProfileFlag {
         match self {
-            HiddenArea::Stock => engine::ProfileFlag::HasInventory,
-            HiddenArea::Assets => engine::ProfileFlag::HasFixedAssets,
+            HiddenArea::Stock => module_sdk_ledger::ProfileFlag::HasInventory,
+            HiddenArea::Assets => module_sdk_ledger::ProfileFlag::HasFixedAssets,
         }
     }
 

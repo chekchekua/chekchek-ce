@@ -30,6 +30,7 @@
             "normalCapacity": null,
             "fixedOverheadNorm": null,
             "outputKind": "PRODUCTS",
+            "serves": [],
             "source": null
           },
           {
@@ -45,6 +46,7 @@
             "normalCapacity": null,
             "fixedOverheadNorm": null,
             "outputKind": "PRODUCTS",
+            "serves": [],
             "source": null
           }
         ]

@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::{Check, Mode};
 use crate::app::{App, AppBuilder, CoreBuilder, Menu, Module};
 use crate::meta::{CatalogTypeMeta, ChoiceParam, DocumentTypeMeta, FieldMeta, ReportMeta};
+use crate::platform::manifest::NoPrintForm;
 use crate::platform::meta::sections::{AccountingArea, ItemKind, ProcessorMeta, SectionMeta};
 use crate::testing::FnDocument;
 
@@ -653,7 +654,7 @@ fn a_module_without_its_obligations_is_an_error() {
     );
 }
 
-/// A type that does not print yet is named with its finding (`Manifest::unprinted`); an exception
+/// A type without a print form is named with the reason (`Manifest::unprinted`); an exception
 /// for a type that does print, or that the module does not register, fails `build`. Test
 /// registrations (`of_tests`) have no obligations.
 #[test]
@@ -661,9 +662,9 @@ fn the_exceptions_of_the_print_are_exact() {
     let err = error_of(AppBuilder::new().module(App1(
         "mini",
         |m| {
-            m.unprinted("mini_act", "звіт §3")
-                .unprinted("mini_gone", "звіт §3")
-                .unprinted("mini_printed", "звіт §3")
+            m.unprinted("mini_act", NoPrintForm::NotPrimary)
+                .unprinted("mini_gone", NoPrintForm::NotPrimary)
+                .unprinted("mini_printed", NoPrintForm::NotPrimary)
         },
         |app| {
             app.document(doc(DocumentTypeMeta::new("mini_act", "Акт", "Акти", "")));

@@ -10,7 +10,7 @@ import '../../../../core/ui/dense_table/dense_table.dart';
 import '../../../../core/ui/ds/ds.dart';
 import '../../../../core/ui/list_builder/list_builder.dart';
 import '../../../../core/ui_prefs.dart';
-import '../../../../shell/routes.dart';
+import '../../../../core/routes.dart';
 import '../../access_api.dart';
 import '../../users_slots.dart';
 import '../../../../core/models/server_enums.g.dart';

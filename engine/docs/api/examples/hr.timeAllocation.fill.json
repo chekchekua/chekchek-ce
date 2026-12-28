@@ -1,0 +1,149 @@
+{
+  "method": "hr.timeAllocation.fill",
+  "examples": [
+    {
+      "name": "«Заповнити з табеля» — по рядку на працівника з годинами явки",
+      "description": "Сценарій «Облік часу за об'єктами витрат: заповнення з табеля 3 × 160 год, розподіл 260 / 200 / 20, друк, години понад табель — попередження», крок 11 ««Заповнити з табеля» — по рядку на працівника з годинами явки»",
+      "params": [
+        {
+          "name": "doc",
+          "value": {
+            "type": "hr.time_allocation",
+            "org": "$org",
+            "date": "2026-02-28",
+            "header": {
+              "period": "2026-02"
+            }
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "value": {
+          "id": "$id4",
+          "type": "hr.time_allocation",
+          "org": "$org",
+          "number": "",
+          "date": "2026-02-28",
+          "seq": 0,
+          "status": "DRAFT",
+          "deletionMark": false,
+          "version": 0,
+          "basedOn": null,
+          "comment": "",
+          "header": {
+            "period": "2026-02",
+            "derivedValues": {
+              "period": "2026-02"
+            }
+          },
+          "tables": {
+            "rows": [
+              {
+                "employee": "$koval",
+                "hours": "160",
+                "employee$": "Коваль Олена Іванівна",
+                "employee$role": "EMPLOYEE",
+                "employee$role$": "Працівник"
+              },
+              {
+                "employee": "$melnyk",
+                "hours": "160",
+                "employee$": "Мельник Ігор Петрович",
+                "employee$role": "EMPLOYEE",
+                "employee$role$": "Працівник"
+              },
+              {
+                "employee": "$savchuk",
+                "hours": "160",
+                "employee$": "Савчук Ганна Олексіївна",
+                "employee$role": "EMPLOYEE",
+                "employee$role$": "Працівник"
+              }
+            ]
+          },
+          "totals": {
+            "hours": "480",
+            "unallocatedHours": "480"
+          },
+          "parties": [
+            {
+              "field": "employee",
+              "table": "rows",
+              "row": 0,
+              "role": "EMPLOYEE",
+              "role$": "Працівник",
+              "side": null,
+              "settles": false,
+              "id": "$koval",
+              "name": "Коваль Олена Іванівна"
+            },
+            {
+              "field": "employee",
+              "table": "rows",
+              "row": 1,
+              "role": "EMPLOYEE",
+              "role$": "Працівник",
+              "side": null,
+              "settles": false,
+              "id": "$melnyk",
+              "name": "Мельник Ігор Петрович"
+            },
+            {
+              "field": "employee",
+              "table": "rows",
+              "row": 2,
+              "role": "EMPLOYEE",
+              "role$": "Працівник",
+              "side": null,
+              "settles": false,
+              "id": "$savchuk",
+              "name": "Савчук Ганна Олексіївна"
+            }
+          ],
+          "typeLabel": "Облік часу за об'єктами витрат",
+          "org$": "ТОВ «Тестова організація»",
+          "availableActions": [
+            {
+              "id": "create",
+              "enabled": true
+            },
+            {
+              "id": "copy",
+              "enabled": false,
+              "reason": "Документ ще не записано"
+            },
+            {
+              "id": "edit",
+              "enabled": true
+            }
+          ],
+          "fieldStates": {
+            "number": {
+              "readOnly": true
+            },
+            "rows/0/analytics": {
+              "visible": false
+            },
+            "rows/1/analytics": {
+              "visible": false
+            },
+            "rows/2/analytics": {
+              "visible": false
+            }
+          }
+        },
+        "x-truncated": {
+          "/availableActions": 5
+        }
+      },
+      "x-source": {
+        "case": "hr/time/time-allocation-by-cost-objects",
+        "step": 11,
+        "implicit": false
+      }
+    }
+  ],
+  "errorExamples": [],
+  "wrote": false
+}

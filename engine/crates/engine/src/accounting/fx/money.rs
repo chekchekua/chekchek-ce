@@ -114,7 +114,7 @@ pub fn written_off_difference(balance: Valued, out: Valued) -> Result<Amount> {
     let share = |a: Amount, b: Amount, c: Amount| {
         (Exact::from(a) * Exact::from(b))
             .checked_div(Exact::from(c))
-            // saturate: no turnover to compare: zero
+            // saturate: both amounts it divides by are positive (checked above)
             .unwrap_or(Exact::ZERO)
             .round(Rounding::Kopeck)
     };
@@ -126,11 +126,6 @@ pub fn written_off_difference(balance: Valued, out: Valued) -> Result<Amount> {
     }
     let book = share(balance.uah(), out_cur.amount(), bal_cur.amount());
     Ok(out.uah() - book)
-}
-
-/// The currency of a holder; a catalog code that is not in ISO 4217 is an error.
-fn holder_currency(holder: &Holder) -> Result<Currency> {
-    Currency::parse(holder.currency.trim()).map_err(|e| Error::validation(e.to_string()))
 }
 
 /// What the entries of the differences read once per run of the calculator, not once per write-off:
@@ -216,7 +211,7 @@ pub(crate) fn book_difference(
     if !holder.is_foreign() || !out.cur().is_positive() || diff.is_zero() {
         return Ok(());
     }
-    let currency = holder_currency(holder)?;
+    let currency = holder.iso_currency()?;
     // НП(С)БО 21 п. 8 абз. 2: the differences of money are always operating (714 / 945), whatever
     // the policy list of non-operating items says (the one rule of the core).
     let super::FxTargets {
@@ -270,8 +265,7 @@ pub(crate) fn book_difference(
     };
     set.entry(entry.content(content).line(line));
     // The exchange difference is in hryvnias only, with nothing in the currency (НП(С)БО 21 п. 8).
-    let difference = Valued::new(CurAmount::zero(currency), diff.abs())
-        .unwrap_or_else(|| Valued::zero(currency));
+    let difference = hryvnias_only(currency, diff.abs())?;
     // An exchange difference is no income of a single tax payer (ПКУ п. 292.5).
     set.regs.extend(
         holder
@@ -289,18 +283,92 @@ pub(crate) fn book_difference(
 /// The calculator «Курсова різниця коштів» (`fx_money`): see the module documentation.
 pub struct MoneyDifference;
 
-/// What one recorder did to a holder since a change moment: its write-off (the primary movements of
-/// `cash` that take currency away), all its movements of the holder except the calculator's own
-/// (what the balance of the holder moves by) and the lines of the calculator's own movements on the
-/// holder.
+/// What one recorder did to a holder since a change moment.
 #[derive(Debug)]
 struct Step {
-    /// The currency written off with its hryvnias (`None` if nothing is written off).
+    recorder: Recorder,
+    /// Its write-off, the primary movements of `cash` that take currency away, with the hryvnias
+    /// (`None` if nothing is written off).
     out: Option<Valued>,
-    /// The movements of the holder except the calculator's own, signed: a receipt adds, a write-off
-    /// subtracts.
+    /// All its movements of the holder except the calculator's own, signed: a receipt adds, a
+    /// write-off subtracts. The balance of the holder moves by them.
     moved: Valued,
+    /// The lines of the calculator's own movements on the holder.
     own_lines: Vec<i64>,
+}
+
+/// The movements of a holder from a moment on, joined by recorder in moment order.
+struct Replay {
+    steps: Vec<Step>,
+    /// Every movement at that moment itself, the calculator's own included: the balance through the
+    /// moment minus them is the balance just before it.
+    at_start: Valued,
+}
+
+impl Replay {
+    /// `own` is the source of the calculator's own movements.
+    fn of(
+        movements: &[StoredMovement],
+        start: Moment,
+        currency: Currency,
+        own: &str,
+    ) -> Result<Replay> {
+        let f = CashRecord::F;
+        let mut at_start = Valued::zero(currency);
+        let mut steps: BTreeMap<(Moment, Id), Step> = BTreeMap::new();
+        for m in movements {
+            let cur = CurAmount::new(m.row.amount(f.cur_amount.name())?, currency);
+            let part = valued(cur, m.row.amount(f.amount.name())?)?;
+            let part = if m.sign < 0 { part.negated() } else { part };
+            if m.moment == start {
+                at_start = at_start.checked_add(part)?;
+            }
+            let step = steps
+                .entry((m.moment, m.recorder_id))
+                .or_insert_with(|| Step {
+                    recorder: m.recorder(),
+                    out: None,
+                    moved: Valued::zero(currency),
+                    own_lines: Vec::new(),
+                });
+            if m.source == own {
+                step.own_lines.push(m.line_no);
+                continue;
+            }
+            step.moved = step.moved.checked_add(part)?;
+            // A primary movement that takes currency away is a write-off.
+            if m.source == "primary" && m.sign < 0 && part.cur().is_negative() {
+                let out = part.negated();
+                step.out = Some(match step.out {
+                    Some(sum) => sum.checked_add(out)?,
+                    None => out,
+                });
+            }
+        }
+        Ok(Replay {
+            steps: steps.into_values().collect(),
+            at_start,
+        })
+    }
+
+    /// With nothing written off and no difference stored, there is nothing to replay.
+    fn is_idle(&self) -> bool {
+        self.steps
+            .iter()
+            .all(|s| s.out.is_none() && s.own_lines.is_empty())
+    }
+}
+
+/// An amount in a foreign currency with its hryvnias. Only hryvnias can differ from themselves, and
+/// a hryvnia holder is never replayed.
+fn valued(cur: CurAmount, uah: Amount) -> Result<Valued> {
+    Valued::new(cur, uah)
+        .ok_or_else(|| Error::internal("курсова різниця коштів: дві різні суми у гривнях"))
+}
+
+/// A movement of the hryvnias of a holder alone.
+fn hryvnias_only(currency: Currency, uah: Amount) -> Result<Valued> {
+    valued(CurAmount::zero(currency), uah)
 }
 
 impl MoneyDifference {
@@ -344,67 +412,20 @@ impl MoneyDifference {
         };
         let f = CashRecord::F;
         // The key itself (`Holder::cash_filter` of the key's holder).
-        let filter = DimFilter::new()
+        let key = DimFilter::new()
             .eq(f.kind.name(), kind.code())
             .eq(f.account.name(), id)
             .eq(f.currency.name(), code);
         // The movements of the key from `from` on.
         let movements = tx.movements(
             &MovementQuery::new(super::super::cash::REGISTER, *org)
-                .filter(filter.clone())
+                .filter(key.clone())
                 .after(MomentBound::Before(from)),
         )?;
         let own = tx.code().to_string();
-        let signed = |m: &StoredMovement| -> Result<Option<Valued>> {
-            let cur = m.row.amount(f.cur_amount.name())?;
-            let uah = m.row.amount(f.amount.name())?;
-            Ok(Valued::new(CurAmount::new(cur, currency), uah)
-                .map(|v| if m.sign < 0 { v.negated() } else { v }))
-        };
-        // Every movement at the moment `from` itself, the calculator's own included: the balance
-        // through `from` minus them is the balance just before it.
-        let mut at_from = Valued::zero(currency);
-        let mut steps: BTreeMap<(Moment, Id), (Recorder, Step)> = BTreeMap::new();
-        for m in movements {
-            let part = signed(&m)?;
-            if m.moment == from
-                && let Some(part) = part
-            {
-                at_from = at_from.checked_add(part)?;
-            }
-            let entry = steps.entry((m.moment, m.recorder_id)).or_insert_with(|| {
-                (
-                    m.recorder(),
-                    Step {
-                        out: None,
-                        moved: Valued::zero(currency),
-                        own_lines: Vec::new(),
-                    },
-                )
-            });
-            if m.source == own {
-                entry.1.own_lines.push(m.line_no);
-                continue;
-            }
-            let Some(part) = part else {
-                continue;
-            };
-            entry.1.moved = entry.1.moved.checked_add(part)?;
-            // A primary movement that takes currency away is a write-off.
-            if m.source == "primary" && m.sign < 0 && part.cur().is_negative() {
-                let out = part.negated();
-                entry.1.out = Some(match entry.1.out {
-                    Some(sum) => sum.checked_add(out)?,
-                    None => out,
-                });
-            }
-        }
-        // With nothing written off and no difference stored, there is nothing to replay, so the
-        // holder is not read.
-        if steps
-            .values()
-            .all(|(_, s)| s.out.is_none() && s.own_lines.is_empty())
-        {
+        let replay = Replay::of(&movements, from, currency, &own)?;
+        // The holder is not read if there is nothing to replay.
+        if replay.is_idle() {
             return Ok(());
         }
         // A holder of another organization, or one removed from the catalog, has nothing to value.
@@ -417,9 +438,9 @@ impl MoneyDifference {
         else {
             return Ok(());
         };
-        // saturate: a holder whose currency cannot be read is not of this currency, so there is no
-        // difference
-        if !holder.is_foreign() || holder_currency(&holder).ok() != Some(currency) {
+        // A holder whose card names a currency outside ISO 4217 is an error: without the difference
+        // the write-off would silently stay at the wrong rate.
+        if !holder.is_foreign() || holder.iso_currency()? != currency {
             return Ok(());
         }
         // The balance of the holder just before `from`, read once, before the rows of the
@@ -432,77 +453,81 @@ impl MoneyDifference {
             super::super::cash::REGISTER,
             org,
             MomentBound::Through(from),
-            &filter,
+            &key,
         )?;
-        let start = Valued::new(
-            CurAmount::new(through.amount(f.cur_amount.name())?, currency),
-            through.amount(f.amount.name())?,
-        )
-        .unwrap_or_else(|| Valued::zero(currency))
-        .checked_sub(at_from)?;
-        // The balance just before the step being replayed: `start` and what the steps before it
-        // moved the holder by, with the differences just computed.
-        let mut moved = Valued::zero(currency);
-        for (recorder, step) in steps.into_values() {
-            let moved_before = moved;
-            moved = moved.checked_add(step.moved)?;
+        let cur = CurAmount::new(through.amount(f.cur_amount.name())?, currency);
+        // The balance just before the step being replayed: the steps before it move it, with the
+        // differences just computed.
+        let mut balance =
+            valued(cur, through.amount(f.amount.name())?)?.checked_sub(replay.at_start)?;
+        for step in &replay.steps {
+            let recorder = &step.recorder;
             // The rows of this holder only: a recorder may write off another holder too; the entry
             // and the movements of a difference share its line.
             for line in &step.own_lines {
                 tx.delete_movements(&recorder.id, Some(*line))?;
                 tx.delete_gl_entries(&recorder.id, Some(*line))?;
             }
-            let Some(out) = step.out.filter(|o| o.cur().is_positive()) else {
-                continue;
-            };
-            let kind = tx.recorder_type(&recorder.id)?;
-            if kind.as_deref().is_some_and(|k| AS_ENTERED.contains(&k)) {
-                continue;
-            }
-            let diff = written_off_difference(start.checked_add(moved_before)?, out)?;
-            if diff.is_zero() {
-                continue;
-            }
-            // The line of the stored difference, or a new line of the calculator's own on the
-            // recorder (after the lines of the other holders it writes off).
-            let line = match step.own_lines.first() {
-                Some(line) => *line,
-                None => {
-                    tx.recorder_movements(&recorder.id)?
-                        .iter()
-                        .filter(|m| m.source == own)
-                        .map(|m| m.line_no)
-                        .fold(0, i64::max)
-                        + 1
-                }
-            };
-            let mut set = MovementSet::new();
-            book_difference(
-                tx,
-                &mut set,
-                org,
-                refs,
-                &holder,
-                Booking {
-                    date: recorder.moment.date,
-                    line,
-                    diff,
-                },
-                out,
-            )?;
-            let chart = refs.chart(tx)?;
-            for e in &set.gl {
-                tx.insert_gl_entry(&recorder, e, chart)?;
-            }
-            for m in set.regs {
-                tx.insert_movement(&recorder, &m)?;
-            }
+            let diff = Self::book_step(tx, refs, &holder, step, balance)?;
             // The difference moves the balance of the holder: hryvnias only.
-            let signed = Valued::new(CurAmount::zero(currency), diff)
-                .unwrap_or_else(|| Valued::zero(currency));
-            moved = moved.checked_add(signed)?;
+            balance = balance
+                .checked_add(step.moved)?
+                .checked_add(hryvnias_only(currency, diff)?)?;
         }
         Ok(())
+    }
+
+    /// Books the difference of the write-off of a step against `balance`, the holder just before it.
+    /// Returns the difference (zero if nothing is booked).
+    fn book_step(
+        tx: &mut DerivedTx<'_, '_>,
+        refs: &mut Refs,
+        holder: &Holder,
+        step: &Step,
+        balance: Valued,
+    ) -> Result<Amount> {
+        let recorder = &step.recorder;
+        let Some(out) = step.out.filter(|o| o.cur().is_positive()) else {
+            return Ok(Amount::ZERO);
+        };
+        let kind = tx.recorder_type(&recorder.id)?;
+        if kind.as_deref().is_some_and(|k| AS_ENTERED.contains(&k)) {
+            return Ok(Amount::ZERO);
+        }
+        let diff = written_off_difference(balance, out)?;
+        if diff.is_zero() {
+            return Ok(diff);
+        }
+
+        // The line of the stored difference, or a new line of the calculator's own on the recorder
+        // (after the lines of the other holders it writes off).
+        let line = match step.own_lines.first() {
+            Some(line) => *line,
+            None => {
+                let own = tx.code().to_string();
+                tx.recorder_movements(&recorder.id)?
+                    .iter()
+                    .filter(|m| m.source == own)
+                    .map(|m| m.line_no)
+                    .fold(0, i64::max)
+                    + 1
+            }
+        };
+        let mut set = MovementSet::new();
+        let booking = Booking {
+            date: recorder.moment.date,
+            line,
+            diff,
+        };
+        book_difference(tx, &mut set, &recorder.org, refs, holder, booking, out)?;
+        let chart = refs.chart(tx)?;
+        for e in &set.gl {
+            tx.insert_gl_entry(recorder, e, chart)?;
+        }
+        for m in &set.regs {
+            tx.insert_movement(recorder, m)?;
+        }
+        Ok(diff)
     }
 }
 
@@ -627,5 +652,40 @@ mod tests {
     fn two_currencies_are_no_write_off() {
         let eur = Valued::new(CurAmount::new(a("10"), Currency::EUR), a("450")).unwrap();
         assert!(written_off_difference(m("100", "4100"), eur).is_err());
+    }
+
+    proptest::proptest! {
+        /// Write-offs that spend a holder's whole currency balance take exactly its hryvnias,
+        /// whatever the rates of the days (НП(С)БО 21 п. 8: the difference is the day's value less
+        /// the book value), and never more than what is left.
+        #[test]
+        fn write_offs_take_exactly_the_book_value(
+            balance in (1i64..1_000_000_000, 1i64..40_000_000_000),
+            outs in proptest::collection::vec((1i64..300_000_000, 1i64..50_000_000_000), 0..12),
+            last_uah in 1i64..50_000_000_000,
+        ) {
+            let usd = |cur: i64, uah: i64| {
+                Valued::new(
+                    CurAmount::new(Amount::from_scaled(cur), Currency::USD),
+                    Amount::from_scaled(uah),
+                )
+                .unwrap()
+            };
+            let mut left = usd(balance.0, balance.1);
+            let mut write_off = |out: Valued| {
+                let book = out.uah() - written_off_difference(left, out).unwrap();
+                assert!(!book.is_negative() && book <= left.uah(), "{out:?} of {left:?}: {book}");
+                left = left.checked_sub(Valued::new(out.cur(), book).unwrap()).unwrap();
+                left
+            };
+            let mut rest = usd(balance.0, balance.1);
+            for (cur, uah) in outs {
+                if Amount::from_scaled(cur) < rest.cur().amount() {
+                    rest = write_off(usd(cur, uah));
+                }
+            }
+            let rest = write_off(Valued::new(rest.cur(), Amount::from_scaled(last_uah)).unwrap());
+            proptest::prop_assert_eq!(rest, Valued::zero(Currency::USD));
+        }
     }
 }

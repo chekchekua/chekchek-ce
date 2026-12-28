@@ -19,7 +19,7 @@ import '../settings_api.dart';
 import 'accounting_policy_card/accounting_policy_card.dart';
 
 export 'accounting_policy_card/accounting_policy_card.dart'
-    show AccountingPolicyCard, defaultPolicyValidFrom, policyOptionsProvider;
+    show AccountingPolicyCard, defaultPolicyValidFrom;
 
 /// Period lock date and accounting policy of the active organization.
 class PeriodPolicyView extends ConsumerWidget {

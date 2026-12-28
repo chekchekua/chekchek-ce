@@ -6,10 +6,14 @@
 //! creditor, the contract and the account, the repayments by date with the total and the total in
 //! words, the signatures of the persons who drew it up.
 
-use engine::prelude::*;
-use engine::typed::FieldSet;
-use print::data::{self, Col, Frame, Signature, Table};
-use print::{format, words};
+use module_sdk_ledger::kernel::SignatoryName;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::{
+    data,
+    data::{Col, Frame, Signature, Table},
+};
+use module_sdk_ledger::print::{format, words};
+use module_sdk_ledger::typed::FieldSet;
 use serde::Serialize;
 
 use crate::documents::LOAN_SCHEDULE;
@@ -38,7 +42,7 @@ pub struct ScheduleData {
     payments: Table,
     words: String,
     note: &'static str,
-    signatures: [Signature; 2],
+    signatures: [Option<Signature>; 2],
 }
 
 /// Form data.
@@ -99,8 +103,8 @@ pub fn schedule_data(ctx: &PrintCtx<'_>, doc: &Document) -> Result<ScheduleData>
         words: words::words_uah(total),
         note: "На кожну квартальну дату балансу частина заборгованості, що погашається протягом 12 місяців після неї, переноситься на субрахунок 611 «Поточна заборгованість за довгостроковими зобов'язаннями в національній валюті».",
         signatures: [
-            Signature::new("Склав", "Бухгалтер", &engine::kernel::SignatoryName::BLANK),
-            Signature::new("Перевірив", "Головний бухгалтер", &org.accountant_name),
+            Some(Signature::new("Склав", "Бухгалтер", &SignatoryName::BLANK)),
+            Signature::accountant("Перевірив", &org),
         ],
         org,
     })

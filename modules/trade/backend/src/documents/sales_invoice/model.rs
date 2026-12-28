@@ -2,21 +2,23 @@
 //! [`SalesInvoiceTables`] and the totals of a trade document ([`TradeTotals`]). The metadata of the
 //! form is generated from them.
 
-use engine::analytics::Analytics;
-use engine::kinds::{BankAccount, Contract, Counterparty, Warehouse};
-use engine::meta::Condition;
-use engine::prelude::*;
-use engine::settlements::Side;
-use engine::typed::{DocFields, DocTables, Ref};
+use module_sdk_ledger::analytics::Analytics;
+use module_sdk_ledger::kinds::{
+    BankAccount, Contract, Counterparty, CounterpartyBranch, Warehouse,
+};
+use module_sdk_ledger::meta::Condition;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::settlements::Side;
+use module_sdk_ledger::typed::{DocFields, DocTables, Ref};
 
 use crate::documents::fields;
 use crate::documents::model::{PricesFields, SaleGoodsRow, SaleServiceRow, TradeTotals};
 
-engine::document_kind!(
+module_sdk_ledger::document_kind!(
     /// «Реалізація товарів і послуг».
     pub SalesInvoice = "trade.sales_invoice"
 );
-engine::typed_document!(SalesInvoice => header = SalesInvoiceHeader, tables = SalesInvoiceTables, totals = TradeTotals);
+module_sdk_ledger::typed_document!(SalesInvoice => header = SalesInvoiceHeader, tables = SalesInvoiceTables, totals = TradeTotals);
 
 /// The header of «Реалізація товарів і послуг».
 #[derive(DocFields, Debug, Clone, PartialEq)]
@@ -25,7 +27,7 @@ pub struct SalesInvoiceHeader {
     #[field(
         key,
         label = "Покупець",
-        ctor = engine::core_catalogs::counterparty_ref(Self::F.contract.name()),
+        ctor = module_sdk_ledger::core_catalogs::counterparty_ref(Self::F.contract.name()),
         party(role = BUYER, settles)
     )]
     pub counterparty: Ref<Counterparty>,
@@ -34,9 +36,20 @@ pub struct SalesInvoiceHeader {
         key,
         label = "Договір",
         ctor = fields::deal_contract(Self::F.counterparty.name(), Side::Customer),
-        meta = engine::settlements::main_contract::deal_field
+        meta = module_sdk_ledger::settlements::main_contract::deal_field
     )]
     pub contract: Ref<Contract>,
+    /// The branch of the buyer that is the party of the deal: the tax invoice names it (Порядок
+    /// № 1307, п. 1, 7). The debt stays with the buyer.
+    #[field(
+        label = "Філія покупця",
+        ctor = module_sdk_ledger::core_catalogs::deal_branch_ref(
+            Self::F.counterparty.name(),
+            Self::F.contract.name()
+        ),
+        hint = "Якщо товари чи послуги отримує філія покупця: її номер і назва йдуть у накладну й податкову накладну. Новий документ бере філію з договору"
+    )]
+    pub buyer_branch: Option<Ref<CounterpartyBranch>>,
     /// «Банківський рахунок організації»: the account the buyer pays to.
     #[field(
         label = "Банківський рахунок організації",
@@ -46,7 +59,7 @@ pub struct SalesInvoiceHeader {
     #[field(
         label = "Склад",
         meta = fields::sale_warehouse,
-        hint = "Обов'язковий, якщо є товари",
+        hint = "Обов'язковий, якщо є товари. Типові склади вказують у картці організації",
         derived(crate::documents::common::returns::WAREHOUSE_RULE, &["date"])
     )]
     pub warehouse: Option<Ref<Warehouse>>,
@@ -74,10 +87,6 @@ pub struct SalesInvoiceHeader {
     /// The sale is an export of goods (`common::is_export_sale`).
     #[field(label = "Експорт товарів", read_only, hidden)]
     pub export_sale: bool,
-    /// The goods of a row need the VIN codes or IMEI of their units (`unit_codes::shown`): shows
-    /// the column «VIN / IMEI» of the goods.
-    #[field(label = "Товари з VIN-кодом або IMEI", read_only, hidden)]
-    pub unit_codes_shown: bool,
     /// The «Аналітика» block: the values of the organization's analytic types for the whole
     /// document. The core puts each on the sides whose account the type's rule allows (the revenue
     /// 70x, the cost of sales 90x: the point of sale, the project) and nowhere on the others (the

@@ -5,6 +5,8 @@
 //!
 //! * **«Рахунки покупцям без оплати»** — [`crate::queries::unpaid_invoices`], the report
 //!   `trade.unpaid_invoices`;
+//! * **«Рахунки постачальників до оплати»** — [`crate::queries::supplier_invoices`], the report
+//!   `trade.supplier_invoices_to_pay` with the filter «Лише ті, строк оплати яких настав»;
 //! * **«Прострочена заборгованість покупців»** and **«Прострочена заборгованість постачальникам»**
 //!   — the debts overdue beyond the first interval of `trade.aging_intervals_days`
 //!   ([`crate::queries::settlement_debts`]), the report «Стан розрахунків з контрагентами» with the
@@ -14,25 +16,33 @@
 //!   «Контроль граничних строків розрахунків ЗЕД» by the kind of the operation. An export of
 //!   services is under no limit term (Постанова НБУ № 67 п. 1 пп. 5) and is not counted.
 
-use engine::Severity;
-use engine::access::Perm;
-use engine::platform::api::target::Target;
-use engine::prelude::*;
-use engine::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
-use engine::sections::Section;
-use kernel::words::counted;
+use std::collections::BTreeMap;
+
+use module_sdk_ledger::Severity;
+use module_sdk_ledger::access::Perm;
+use module_sdk_ledger::format;
+use module_sdk_ledger::kernel::words::counted;
+use module_sdk_ledger::kernel::{Currency, format_date_ua};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::review::target::{Screen, formed_report};
+use module_sdk_ledger::review::{ReviewCtx, SignalMeta, SignalScope, SignalSource, SignalValue};
+use module_sdk_ledger::sections::Section;
 use serde_json::json;
 
 use crate::documents::common::Side;
 use crate::model::settings::AGING_INTERVALS_DAYS;
 use crate::queries::fx_supervision::{FxKind, open_operations};
 use crate::queries::settlement_debts::{contract_debts, overdue_days, overdue_over};
+use crate::queries::supplier_invoices::invoices_to_pay;
 use crate::queries::unpaid_invoices::unpaid_invoices;
 use crate::reports::settlements::OVERDUE_BEYOND_FIRST;
-use crate::reports::{FX_SETTLEMENT_TERMS, SETTLEMENTS, UNPAID_INVOICES};
+use crate::reports::supplier_invoices_to_pay::{self, DUE_ONLY};
+use crate::reports::{FX_SETTLEMENT_TERMS, SETTLEMENTS, SUPPLIER_INVOICES_TO_PAY, UNPAID_INVOICES};
 
 /// The code of «Рахунки покупцям без оплати».
 pub const UNPAID_INVOICES_SIGNAL: &str = "trade.unpaid_invoices";
+/// The code of «Рахунки постачальників до оплати».
+pub const SUPPLIER_INVOICES_SIGNAL: &str = SUPPLIER_INVOICES_TO_PAY;
 /// The code of «Прострочена заборгованість покупців».
 pub const CUSTOMER_DEBTS: &str = "trade.overdue_receivables";
 /// The code of «Прострочена заборгованість постачальникам».
@@ -43,6 +53,7 @@ pub const FX_EXPORT: &str = "trade.fx_export_terms";
 pub const FX_IMPORT: &str = "trade.fx_import_terms";
 
 const UNPAID_SUBJECTS: &[Perm] = &[Perm::report(UNPAID_INVOICES)];
+const TO_PAY_SUBJECTS: &[Perm] = &[Perm::report(SUPPLIER_INVOICES_TO_PAY)];
 const SETTLEMENTS_SUBJECTS: &[Perm] = &[Perm::report(SETTLEMENTS)];
 const FX_SUBJECTS: &[Perm] = &[Perm::report(FX_SETTLEMENT_TERMS)];
 
@@ -50,17 +61,12 @@ const FX_SUBJECTS: &[Perm] = &[Perm::report(FX_SETTLEMENT_TERMS)];
 const DAYS: [&str; 3] = ["день", "дні", "днів"];
 
 /// A report for today, generated immediately.
-fn report(code: &str, params: &[(&str, Value)]) -> Target {
-    Target::Report {
-        code: code.to_string(),
-        params: Some(
-            params
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), v.clone()))
-                .collect(),
-        ),
-        run: true,
-    }
+fn report(code: &str, params: &[(&str, Value)]) -> Screen {
+    let params = params
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    formed_report(code, params)
 }
 
 /// «Рахунки покупцям без оплати».
@@ -91,34 +97,17 @@ impl SignalSource for UnpaidInvoices {
         if count == 0 {
             return Ok(SignalValue::new(0, "", Severity::Warning, target));
         }
-        let uah: Vec<_> = lines
-            .iter()
-            .filter(|u| !engine::fx::is_foreign(&u.currency))
-            .collect();
+        let uah: Vec<_> = lines.iter().filter(|u| u.currency.is_uah()).collect();
         let amount: Amount = uah.iter().map(|u| u.rest).sum();
         let oldest = lines.iter().map(|u| u.due).min();
         let mut text = match oldest {
             Some(d) => format!(
                 "Рахунків — {count}, найдавніший строк оплати — {}",
-                kernel::format_date_ua(d)
+                module_sdk_ledger::kernel::format_date_ua(d)
             ),
             None => format!("Рахунків — {count}"),
         };
-        // The invoices in a currency: counted, their rests not added to the hryvnias.
-        let mut foreign: std::collections::BTreeMap<&str, (u32, Amount)> = Default::default();
-        for u in lines.iter().filter(|u| engine::fx::is_foreign(&u.currency)) {
-            let e = foreign
-                .entry(u.currency.as_str())
-                .or_insert((0, Amount::ZERO));
-            e.0 += 1;
-            e.1 += u.rest;
-        }
-        for (cur, (n, rest)) in &foreign {
-            text.push_str(&format!(
-                "; у валюті {cur} — {n} на {}",
-                engine::format::amount(*rest)
-            ));
-        }
+        text.push_str(&in_currencies(lines.iter().map(|u| (u.currency, u.rest))));
         let hinted = lines
             .iter()
             .filter(|u| u.unreferenced_advance.is_positive())
@@ -137,6 +126,72 @@ impl SignalSource for UnpaidInvoices {
             v = v.date(d);
         }
         Ok(v)
+    }
+}
+
+/// The invoices in a currency, by currency: counted, their rests not added to the hryvnias («; у
+/// валюті USD — 1 на 600,00»). Blank without them.
+fn in_currencies(rests: impl Iterator<Item = (Currency, Amount)>) -> String {
+    let mut foreign: BTreeMap<String, (u32, Amount)> = BTreeMap::new();
+    for (currency, rest) in rests.filter(|(currency, _)| !currency.is_uah()) {
+        let e = foreign
+            .entry(currency.as_str().to_string())
+            .or_insert((0, Amount::ZERO));
+        e.0 += 1;
+        e.1 += rest;
+    }
+    let mut text = String::new();
+    for (currency, (n, rest)) in &foreign {
+        text.push_str(&format!(
+            "; у валюті {currency} — {n} на {}",
+            format::amount(*rest)
+        ));
+    }
+    text
+}
+
+/// «Рахунки постачальників до оплати».
+struct SupplierInvoicesToPay;
+
+impl SignalSource for SupplierInvoicesToPay {
+    fn meta(&self) -> SignalMeta {
+        SignalMeta::new(
+            SUPPLIER_INVOICES_SIGNAL,
+            supplier_invoices_to_pay::TITLE,
+            "Рахунки постачальників, строк оплати яких сьогодні або вже минув, із залишком, який не \
+             оплачено документами оплати з посиланням на рахунок. Строк — «Оплатити до», без неї — \
+             за договором, інакше дата рахунку. Оплата за договором без посилання на рахунок рахунку \
+             не гасить. Рахунок не первинний документ: облік розрахунків веде договір",
+            TO_PAY_SUBJECTS,
+        )
+        .place(Section::Purchases, 15)
+        .today()
+        .heavy()
+    }
+
+    fn count(&self, ctx: &ReviewCtx<'_>, scope: &SignalScope) -> Result<SignalValue> {
+        let read = ctx.read();
+        let lines = invoices_to_pay(&read, &scope.org, scope.today, true)?;
+        let target = report(
+            SUPPLIER_INVOICES_TO_PAY,
+            &[("date", json!(scope.today)), (DUE_ONLY, json!(true))],
+        );
+        let count = u32::try_from(lines.len()).map_err(Error::internal)?;
+        let Some(oldest) = lines.iter().map(|i| i.due).min() else {
+            return Ok(SignalValue::new(0, "", Severity::Warning, target));
+        };
+        let mut text = format!(
+            "Рахунків — {count}, найдавніший строк оплати — {}",
+            format_date_ua(oldest)
+        );
+        text.push_str(&in_currencies(lines.iter().map(|i| (i.currency, i.rest))));
+        let uah: Vec<_> = lines.iter().filter(|i| i.currency.is_uah()).collect();
+        let v = SignalValue::new(count, text, Severity::Warning, target).date(oldest);
+        Ok(if uah.is_empty() {
+            v
+        } else {
+            v.amount(uah.iter().map(|i| i.rest).sum())
+        })
     }
 }
 
@@ -287,13 +342,13 @@ impl SignalSource for FxTerms {
         ahead.sort();
         let count = u32::try_from(overdue.len() + ahead.len()).map_err(Error::internal)?;
         let n_overdue = u32::try_from(overdue.len()).map_err(Error::internal)?;
-        let horizon = kernel::dates::add_days(on, scope.horizon_days);
+        let horizon = module_sdk_ledger::kernel::dates::add_days(on, scope.horizon_days);
         let (text, severity, date) = match (overdue.first(), ahead.first()) {
             (None, None) => (String::new(), Severity::Info, None),
             (Some(d), _) => (
                 format!(
                     "Прострочено — {n_overdue}, найдавніший граничний строк — {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 Severity::Error,
                 Some(*d),
@@ -301,7 +356,7 @@ impl SignalSource for FxTerms {
             (None, Some(d)) => (
                 format!(
                     "Найближчий граничний строк — {}",
-                    kernel::format_date_ua(*d)
+                    module_sdk_ledger::kernel::format_date_ua(*d)
                 ),
                 if *d <= horizon {
                     Severity::Warning
@@ -325,6 +380,7 @@ impl SignalSource for FxTerms {
 /// Registers the signals.
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.signals(UnpaidInvoices);
+    m.signals(SupplierInvoicesToPay);
     m.signals(OverdueDebts {
         side: Side::Customer,
     });

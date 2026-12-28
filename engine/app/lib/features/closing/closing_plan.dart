@@ -158,6 +158,7 @@ class PlanStepReport {
     this.reopened = const [],
     this.next,
     this.code,
+    this.stopped,
   });
 
   factory PlanStepReport.fromJson(JsonMap json) {
@@ -177,6 +178,7 @@ class PlanStepReport {
           ? ClosingPlanStep.fromJson(asJsonMap(next, 'next'))
           : null,
       code: r.optString('code'),
+      stopped: r.optString('stopped'),
     );
   }
 
@@ -202,6 +204,10 @@ class PlanStepReport {
   final ClosingPlanStep? next;
   final String? code;
 
+  /// Why the plan stops here with months still to close, although this step is
+  /// done.
+  final String? stopped;
+
   /// The step's closing failed, so the plan stopped there.
   bool get failed => month?.notClosed ?? false;
 
@@ -214,6 +220,7 @@ class PlanStepReport {
     reopened: reopened,
     next: next,
     code: code,
+    stopped: stopped,
   );
 }
 

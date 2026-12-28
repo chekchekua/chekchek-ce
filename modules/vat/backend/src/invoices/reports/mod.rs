@@ -8,12 +8,12 @@ pub mod vat_register_credit_documents;
 pub mod vat_register_in;
 pub mod vat_register_out;
 
-use engine::ModuleBuilder;
-use engine::accounting::reports::PeriodParams;
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::report::ColumnKey;
-use engine::typed::{Ref, ReportParams};
+use module_sdk_ledger::ModuleBuilder;
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::ColumnKey;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::typed::{Ref, ReportParams};
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     m.report(vat_register_out::RegisterOut);

@@ -13,7 +13,7 @@
 
 #labeled([*Звільнити*], d.dismissalDate, caption: "дата звільнення (останній день роботи)")
 #v(2mm)
-#employee-lines(d.employee)
+#employee-lines(d.employee, department: d.division)
 #labeled([Причина та підстава звільнення], d.reason, caption: "згідно із законодавством, з посиланням на статтю (пункт) КЗпП України")
 #labeled([Компенсація], d.compensation)
 #labeled([Утримати], "", caption: "за дні використаної авансом відпустки (кількість днів)")

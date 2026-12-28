@@ -17,12 +17,12 @@
 //!   № 67 п. 1-2 – 1-5): a list whose version is chosen by the date of the operation, like the term
 //!   itself; a good in no row has the term [`FX_TERM_DAYS`].
 
-use engine::norms::keys::def;
-use engine::norms::{
+use module_sdk_ledger::kernel::{Amount, Days, Percent};
+use module_sdk_ledger::norms::keys::def;
+use module_sdk_ledger::norms::{
     NUMBER as KD, Norm, NormChoice, NormColumn, NormDef, NormGroup, NormKind, NormList, NormRow,
     NormSwitch, NormUnit, NormVariant, NormVariants, NotInForce, in_group,
 };
-use kernel::{Amount, Days, Percent};
 
 use crate::domain::fx_term::TermCount;
 

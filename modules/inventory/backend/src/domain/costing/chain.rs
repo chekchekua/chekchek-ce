@@ -40,11 +40,11 @@
 //! come. The pass that writes the rows of the source knows that moment (`until`), and the tags and
 //! records of the source are dropped after it ([`CostState::prune`]).
 
-use kernel::{Amount, Moment, Qty};
+use module_sdk_ledger::kernel::{Amount, Moment, Qty};
 use serde::{Deserialize, Serialize};
 
 use super::state::{CostState, Cover, IssueRef};
-use engine::InventoryMethod;
+use module_sdk_ledger::InventoryMethod;
 
 /// A set of positions of provisional units: disjoint half-open ranges `[lo, hi)` in units,
 /// in ascending order.
@@ -235,6 +235,86 @@ impl Taken {
         }
         self.positions.remove(p);
     }
+
+    /// The correction of the issue `by` that holds these positions, for its `share` of the
+    /// correction `units`, and the amount that stays with the stock of the key. The issue passes on
+    /// the same positions of the source or, if the units stood for its own provisional ones, those
+    /// of its own, except those it has passed on already (a ring): their share stays here.
+    fn pass_on(
+        &self,
+        by: IssueRef,
+        units: &CoverUnits,
+        share: &Share<'_>,
+    ) -> (Option<Cover>, Amount) {
+        let cover = |of, positions: Positions, keep, delta, provisional, path| Cover {
+            issue: by,
+            source: units.source,
+            of,
+            qty: positions.len(),
+            positions,
+            keep,
+            whole: units.whole && self.alias.is_empty(),
+            delta,
+            prices: None,
+            provisional,
+            path,
+            depth: units.depth + 1,
+            standing: Vec::new(),
+        };
+        if self.alias.is_empty() {
+            let keep = if units.whole {
+                Positions::default()
+            } else {
+                share.positions.intersect(&units.keep)
+            };
+            let same = cover(
+                units.source,
+                share.positions.clone(),
+                keep,
+                share.amount,
+                share.provisional,
+                units.path.clone(),
+            );
+            return (Some(same), Amount::ZERO);
+        }
+
+        let own = self.positions.map_onto(&self.alias, share.positions);
+        let mut passed_before = Positions::default();
+        for earlier in units.path.iter().filter(|x| x.issue == by) {
+            passed_before.add(earlier.positions.clone());
+        }
+        let mut onward = own.clone();
+        onward.remove(&passed_before);
+        let (go, all) = (onward.len(), own.len());
+        let delta = go.share_of(all, share.amount);
+        let stays = share.amount - delta;
+        if delta.is_zero() {
+            return (None, stays);
+        }
+
+        let keep = if units.whole {
+            onward.clone()
+        } else {
+            self.positions
+                .map_onto(&self.alias, &share.positions.intersect(&units.keep))
+                .intersect(&onward)
+        };
+        let mut path = units.path.clone();
+        note_passed(&mut path, by, onward.clone());
+        let provisional = share.provisional.map(|x| go.share_of(all, x));
+        (
+            Some(cover(by, onward, keep, delta, provisional, path)),
+            stays,
+        )
+    }
+}
+
+/// The share of a correction that falls on the positions one holder has.
+struct Share<'p> {
+    positions: &'p Positions,
+    amount: Amount,
+    /// The provisional cost of the positions ([`CoverUnits::provisional`]).
+    provisional: Option<Amount>,
 }
 
 /// The issues of a key that took provisional positions of `source`, in the order they took them.
@@ -250,7 +330,7 @@ pub struct Chain {
 }
 
 /// The value of the attribute `coverUnits` of a correction on the receiving key
-/// (`engine::stock::COVER_UNITS`): which provisional units of which issue it is about.
+/// (`module_sdk_ledger::stock::COVER_UNITS`): which provisional units of which issue it is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverUnits {
@@ -264,7 +344,7 @@ pub struct CoverUnits {
     pub keep: Positions,
     /// The provisional cost of the units at these positions (what the issues that hold them wrote
     /// off): the liabilities of п. 198.5 ПКУ on them follow the tax credit the covering receipt
-    /// brings (`engine::vat::conditional`). `None` for the product of an issue.
+    /// brings (`module_sdk_ledger::vat::conditional`). `None` for the product of an issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisional: Option<Amount>,
     /// The issues that passed the correction on as their own provisional positions
@@ -287,6 +367,42 @@ pub struct CoverUnits {
 pub struct Passed {
     pub issue: IssueRef,
     pub positions: Positions,
+}
+
+/// How many steps of the way of a correction are listed one by one ([`CoverUnits::path`]). A way
+/// that listed every step of a long ring would make the rows of the ring grow with the square of
+/// its length. Changing the number changes the rows of the books.
+pub const LISTED_STEPS: usize = 64;
+
+/// Adds to the way of a correction that `issue` passed on `positions` of its own. After
+/// [`LISTED_STEPS`] entries the first entry of the issue takes them: only the set of the positions
+/// matters ([`Taken::pass_on`]). The mark without positions ([`CostState::stay`]) is always an entry
+/// of its own.
+fn note_passed(path: &mut Vec<Passed>, issue: IssueRef, positions: Positions) {
+    if path.len() >= LISTED_STEPS
+        && !positions.is_empty()
+        && let Some(entry) = path
+            .iter_mut()
+            .find(|p| p.issue == issue && !p.positions.is_empty())
+    {
+        entry.positions.add(positions);
+    } else {
+        path.push(Passed { issue, positions });
+    }
+}
+
+impl CoverUnits {
+    /// The units with the way as it is written now. An earlier version listed every step of a way of
+    /// any length; the two forms say the same.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if self.path.len() > LISTED_STEPS {
+            for passed in std::mem::take(&mut self.path) {
+                note_passed(&mut self.path, passed.issue, passed.positions);
+            }
+        }
+        self
+    }
 }
 
 fn is_zero(d: &u32) -> bool {
@@ -492,143 +608,97 @@ impl CostState {
         units: &CoverUnits,
         amount: Amount,
     ) -> Vec<Cover> {
-        let CoverUnits {
-            source,
-            positions: q,
-            keep,
-            whole,
-            provisional,
-            path,
-            depth,
-        } = units;
-        let (source, whole, provisional, depth) = (*source, *whole, *provisional, *depth);
-        let mut holders: Vec<(Holder, Positions)> = Vec::new();
-        if let Some(ci) = self.chains.iter().position(|c| c.source == source) {
-            for (ti, t) in self.chains[ci].takers.iter().enumerate() {
-                let p = t.positions.intersect(q);
-                if !p.is_empty() {
-                    holders.push((Holder::Taker(ci, ti), p));
-                }
-            }
-        }
-        for (li, l) in self.layers.iter().enumerate() {
-            for (gi, g) in l.tags.iter().enumerate() {
-                if g.source == source {
-                    let p = g.positions.intersect(q);
-                    if !p.is_empty() {
-                        holders.push((Holder::Layer(li, gi), p));
-                    }
-                }
-            }
-        }
-        // Splits over all the positions of `q`: those that nobody here holds any more (a defect of
-        // the data) leave their share with the stock of the key.
-        let mut left_qty: Qty = q.len();
+        let holders = self.holders(units);
+        // Splits over all the positions of `units`: those that nobody here holds any more (a defect
+        // of the data) leave their share with the stock of the key.
+        let mut left_qty = units.positions.len();
         if left_qty.is_zero() || holders.is_empty() {
-            let out = self.stay(method, amount, path, depth).into_iter().collect();
+            let stays = self.stay(method, amount, &units.path, units.depth);
             self.remember_average(method);
-            return out;
+            return stays.into_iter().collect();
         }
+
         let mut left = amount;
-        let mut left_provisional = provisional;
-        let mut out = Vec::new();
+        let mut left_provisional = units.provisional;
+        let mut covers = Vec::new();
         let mut on_hand = Amount::ZERO;
-        for (h, p) in &holders {
-            let n = p.len();
-            let part = n.share_of(left_qty, left);
-            let part_provisional = left_provisional.map(|l| n.share_of(left_qty, l));
-            left -= part;
-            if let (Some(l), Some(x)) = (left_provisional.as_mut(), part_provisional) {
-                *l -= x;
-            }
+        for (holder, positions) in &holders {
+            let n = positions.len();
+            let share = Share {
+                positions,
+                amount: n.share_of(left_qty, left),
+                provisional: left_provisional.map(|l| n.share_of(left_qty, l)),
+            };
+            left -= share.amount;
+            left_provisional = left_provisional.zip(share.provisional).map(|(l, x)| l - x);
             left_qty -= n;
-            match *h {
-                Holder::Taker(ci, ti) => {
-                    let t = &self.chains[ci].takers[ti];
-                    match t.by {
-                        Some(by) if !part.is_zero() => {
-                            // What the issue passes on: the same positions of `source` or, if the
-                            // units stood for its own provisional ones, those of its own, except
-                            // those it has passed on already (a ring); their share stays here.
-                            let mut passed = path.clone();
-                            let (of, positions, kept, delta, carried, qty) = if t.alias.is_empty() {
-                                let kept = if whole {
-                                    Positions::default()
-                                } else {
-                                    p.intersect(keep)
-                                };
-                                (source, p.clone(), kept, part, part_provisional, n)
-                            } else {
-                                let mapped = t.positions.map_onto(&t.alias, p);
-                                let mut before = Positions::default();
-                                for x in path.iter().filter(|x| x.issue == by) {
-                                    before.add(x.positions.clone());
-                                }
-                                let mut onward = mapped.clone();
-                                onward.remove(&before);
-                                let (go, all) = (onward.len(), mapped.len());
-                                let delta = go.share_of(all, part);
-                                on_hand += part - delta;
-                                let carried = part_provisional.map(|x| go.share_of(all, x));
-                                let kept = if whole {
-                                    onward.clone()
-                                } else {
-                                    t.positions
-                                        .map_onto(&t.alias, &p.intersect(keep))
-                                        .intersect(&onward)
-                                };
-                                passed.push(Passed {
-                                    issue: by,
-                                    positions: onward.clone(),
-                                });
-                                (by, onward, kept, delta, carried, go)
-                            };
-                            if !delta.is_zero() {
-                                out.push(Cover {
-                                    issue: by,
-                                    source,
-                                    of,
-                                    positions,
-                                    keep: kept,
-                                    whole: whole && t.alias.is_empty(),
-                                    qty,
-                                    delta,
-                                    prices: None,
-                                    provisional: carried,
-                                    path: passed,
-                                    depth: depth + 1,
-                                    standing: Vec::new(),
-                                });
-                            }
-                        }
-                        Some(_) => {}
+            match *holder {
+                Holder::Layer(layer, _) => self.layers[layer].amount += share.amount,
+                Holder::Taker(chain, taker) => {
+                    let taken = &self.chains[chain].takers[taker];
+                    let Some(by) = taken.by else {
                         // A movement of another source (the run rejects it): the stock takes it.
-                        None => on_hand += part,
+                        on_hand += share.amount;
+                        continue;
+                    };
+                    if !share.amount.is_zero() {
+                        let (cover, stays) = taken.pass_on(by, units, &share);
+                        on_hand += stays;
+                        covers.extend(cover);
                     }
                 }
-                Holder::Layer(li, _) => self.layers[li].amount += part,
             }
         }
-        if !whole {
-            for (h, p) in &holders {
-                let mut gone = p.clone();
-                gone.remove(keep);
-                match *h {
-                    Holder::Taker(ci, ti) => self.chains[ci].takers[ti].remove(&gone),
-                    Holder::Layer(li, gi) => self.layers[li].tags[gi].positions.remove(&gone),
+
+        if !units.whole {
+            self.settle(&holders, &units.keep);
+        }
+        covers.extend(self.stay(method, on_hand + left, &units.path, units.depth));
+        self.remember_average(method);
+        covers
+    }
+
+    /// Who holds the positions of `units` now, the issues of the key first.
+    fn holders(&self, units: &CoverUnits) -> Vec<(Holder, Positions)> {
+        let mut holders = Vec::new();
+        if let Some(ci) = self.chains.iter().position(|c| c.source == units.source) {
+            for (ti, taken) in self.chains[ci].takers.iter().enumerate() {
+                let held = taken.positions.intersect(&units.positions);
+                if !held.is_empty() {
+                    holders.push((Holder::Taker(ci, ti), held));
                 }
             }
-            for c in &mut self.chains {
-                c.takers.retain(|t| !t.positions.is_empty());
-            }
-            for l in &mut self.layers {
-                l.tags.retain(|t| !t.positions.is_empty());
+        }
+        for (li, layer) in self.layers.iter().enumerate() {
+            for (gi, tag) in layer.tags.iter().enumerate() {
+                if tag.source != units.source {
+                    continue;
+                }
+                let held = tag.positions.intersect(&units.positions);
+                if !held.is_empty() {
+                    holders.push((Holder::Layer(li, gi), held));
+                }
             }
         }
-        on_hand += left;
-        out.extend(self.stay(method, on_hand, path, depth));
-        self.remember_average(method);
-        out
+        holders
+    }
+
+    /// The positions corrected leave their `holders`, except those of `keep`.
+    fn settle(&mut self, holders: &[(Holder, Positions)], keep: &Positions) {
+        for (holder, positions) in holders {
+            let mut gone = positions.clone();
+            gone.remove(keep);
+            match *holder {
+                Holder::Taker(ci, ti) => self.chains[ci].takers[ti].remove(&gone),
+                Holder::Layer(li, gi) => self.layers[li].tags[gi].positions.remove(&gone),
+            }
+        }
+        for chain in &mut self.chains {
+            chain.takers.retain(|t| !t.positions.is_empty());
+        }
+        for layer in &mut self.layers {
+            layer.tags.retain(|t| !t.positions.is_empty());
+        }
     }
 
     /// The part of a correction that stays at the key (positions nobody here holds, the share of a
@@ -711,7 +781,7 @@ mod tests {
     }
 
     use crate::domain::costing::state::Portion;
-    use kernel::{Amount, Id};
+    use module_sdk_ledger::kernel::{Amount, Id};
 
     const FIFO: InventoryMethod = InventoryMethod::Fifo;
 
@@ -881,7 +951,7 @@ mod tests {
         assert_eq!(qty_share(q("10"), q("40"), q("30")), q("7.5"));
         assert_eq!(qty_share(q("40"), q("40"), q("30")), q("30"));
         let source = IssueRef {
-            recorder: kernel::Id::from_u128(7),
+            recorder: module_sdk_ledger::kernel::Id::from_u128(7),
             line: 1,
             moment: Moment::start_of(chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap()),
         };
@@ -896,5 +966,43 @@ mod tests {
         assert_eq!(tags[0].positions, p(&[("15", "30")]));
         add_tags(&mut tags, out);
         assert_eq!(tags[0].positions, Positions::span(q("30")));
+    }
+
+    #[test]
+    fn a_long_way_keeps_one_entry_for_all_that_an_issue_passed_on() {
+        let issue = |n| IssueRef {
+            recorder: Id::from_u128(n),
+            line: 1,
+            moment: Moment::new(chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), 1),
+        };
+        let step = |n, to| Passed {
+            issue: issue(n),
+            positions: Positions::span(Qty::from_scaled(to)),
+        };
+        let units = CoverUnits {
+            source: issue(1),
+            positions: Positions::default(),
+            whole: false,
+            keep: Positions::default(),
+            provisional: None,
+            path: vec![step(1, 5), step(2, 3), step(1, 8)],
+            depth: 4,
+        };
+        // A short way lists every step.
+        assert_eq!(units.clone().normalized(), units);
+
+        let ring = |steps: usize| (0..steps).map(|_| step(2, 3));
+        let mut long = units;
+        long.path.extend(ring(LISTED_STEPS - 3));
+        assert_eq!(long.clone().normalized(), long);
+        // The mark of the last units of the issue 1, and an issue that is not in the way yet.
+        let after = [step(1, 9), step(1, 0), step(3, 4), step(3, 6), step(1, 0)];
+        let mut listed = long.clone();
+        listed.path.extend(after);
+
+        long.path[0] = step(1, 9);
+        long.path.extend([step(1, 0), step(3, 6), step(1, 0)]);
+        assert_eq!(listed.normalized(), long);
+        assert_eq!(long.clone().normalized(), long);
     }
 }

@@ -1,12 +1,11 @@
 //! The command «Заповнити за залишками» of the write-down form (`inventory.writedown.fill`).
 
-use engine::core_catalogs::Item;
-use engine::prelude::*;
-use engine::typed::{Ref, TypedRow};
+use module_sdk_ledger::core_catalogs::Item;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Ref, TypedRow};
 
 use super::meta::{WritedownHeader, WritedownLine, WritedownTables};
-use crate::documents::common::stock_moment;
-use crate::queries::book_balances::{book_balances, unit_cost};
+use crate::queries::book_balances::WarehouseBooks;
 
 /// Fills the document with every item in stock in its warehouse (`inventory.writedown.fill`):
 /// existing rows stay, and new rows get the book quantity, with the book unit cost as the NRV.
@@ -16,7 +15,8 @@ pub fn fill_writedown(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
         .header
         .read(f.warehouse)?
         .ok_or_else(|| Error::field(f.warehouse.name(), "Оберіть склад, щоб заповнити уцінку"))?;
-    let books = book_balances(ctx, &doc.org, warehouse, stock_moment(doc))?;
+    let stock = WarehouseBooks::of(doc, warehouse);
+    let books = stock.balances(ctx)?;
     let goods = WritedownTables::F.goods;
     let l = WritedownLine::F;
     let mut present: Vec<Ref<Item>> = Vec::new();
@@ -33,7 +33,7 @@ pub fn fill_writedown(ctx: &ReadCtx<'_>, doc: &mut Document) -> Result<()> {
         .collect();
     missing.sort();
     for (_, item, qty, amount) in missing {
-        let price = unit_cost(ctx, item, qty, amount)?;
+        let price = stock.unit_cost(ctx, item, (qty, amount))?;
         let mut row = Row::new();
         row.write(l.item, item);
         row.write(l.qty, qty);

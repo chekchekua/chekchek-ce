@@ -1,10 +1,10 @@
 //! «Розрахунки з бюджетом за місцевими податками» `localtax.settlements`: the debt to the budget
 //! by tax and community for a period — the register `localtax.settlements`.
 
-use engine::accounting::reports::PeriodParams;
-use engine::prelude::*;
-use engine::report::{ColumnKey, period_subtitle};
-use engine::typed::{FieldSet, ReportParams};
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::PeriodParams;
+use module_sdk_ledger::report::{ColumnKey, period_subtitle};
+use module_sdk_ledger::typed::{FieldSet, ReportParams};
 
 use super::place;
 use crate::registers::localtax_settlements::{self as settlements, LocalTaxSettlement};
@@ -80,7 +80,7 @@ impl Report for Settlements {
         keys.dedup();
         let names = |id: &Option<String>| -> Result<String> {
             Ok(
-                match engine::stored_id(id.as_deref(), "вимір регістра розрахунків")?
+                match module_sdk_ledger::stored_id(id.as_deref(), "вимір регістра розрахунків")?
                 {
                     Some(i) => ctx
                         .catalog_item_opt(&i)?

@@ -7,7 +7,7 @@
 //! list in force (п. 8) is 01–15, 21, 22: the single type 15 replaced types 16 and 17 (наказ
 //! № 276), and 20 is for adjustments only.
 
-use engine::meta::PartyRole;
+use module_sdk_ledger::meta::PartyRole;
 
 use crate::model::codes::Consolidated;
 
@@ -16,7 +16,9 @@ use crate::model::codes::Consolidated;
 /// 01.10.2024, z0137-16), except that 01 and 12 omit the references «для податкових накладних,
 /// особливості заповнення яких викладені в пункті 13 / 10 цього Порядку». A blank type means a
 /// buyer that is a VAT payer.
-#[derive(engine::typed::FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    module_sdk_ledger::typed::FieldEnum, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 pub enum ReasonType {
     #[value(
         code = "01",
@@ -247,11 +249,11 @@ impl ReasonType {
 }
 
 /// The role of the recipient of a tax invoice (`tax_invoice.counterparty`, the deal party) by its
-/// reason type (`engine::meta::PartyMeta::by_value`): the buyer, whether a VAT payer (a blank type)
-/// or not (п. 8 Порядку № 1307); the nonresident supplier of the services for a tax invoice of type
-/// 14 drawn up by their recipient (п. 208.2 ПКУ; Порядок № 1307, п. 12 абз. 4); none for a tax
-/// invoice whose recipient is the payer itself ([`ReasonType::own_recipient`]: the counterparty
-/// stays blank).
+/// reason type (`module_sdk_ledger::meta::PartyMeta::by_value`): the buyer, whether a VAT payer (a
+/// blank type) or not (п. 8 Порядку № 1307); the nonresident supplier of the services for a tax
+/// invoice of type 14 drawn up by their recipient (п. 208.2 ПКУ; Порядок № 1307, п. 12 абз. 4);
+/// none for a tax invoice whose recipient is the payer itself ([`ReasonType::own_recipient`]: the
+/// counterparty stays blank).
 pub fn recipient_role(t: Option<ReasonType>) -> Option<PartyRole> {
     match t {
         None

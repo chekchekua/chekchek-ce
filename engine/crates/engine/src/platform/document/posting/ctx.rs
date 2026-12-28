@@ -13,7 +13,9 @@ use crate::ctx::ReadCtx;
 use crate::document::{Document, DocumentType, MovementSet};
 use crate::error::{Error, Result};
 use crate::gl::{AccBalanceRow, AccountQuery};
+use crate::platform::ext::{outbound, values};
 use crate::platform::ledger::registers::{DimFilter, Exclude, RegRow, ResValue, ResourceKind};
+use crate::typed::AnyDocRef;
 
 use super::PostingReads;
 
@@ -148,8 +150,13 @@ impl<'a> PostingCtx<'a> {
     /// Account balance just before the document.
     pub fn account_balance(&self, q: &AccountQuery) -> Result<Vec<AccBalanceRow>> {
         let chart = self.ctx.chart()?;
-        self.ctx
-            .account_balance_with(&self.doc.org, q, self.at(), Some(&self.doc.id), &chart)
+        self.ctx.account_balance_with(
+            &self.doc.org,
+            q,
+            self.at(),
+            Some(AnyDocRef(self.doc.id)),
+            &chart,
+        )
     }
 
     /// Net account balance (debit − credit) just before the document.
@@ -182,7 +189,21 @@ impl<'a> PostingCtx<'a> {
     /// helper or through `call_read`), and it is reported as an internal error naming the document
     /// type, even if `post()` swallowed the rejection. Every caller of `DocumentType::post` goes
     /// through here.
+    ///
+    /// The posting gets the document without the values of the external services
+    /// (`platform::ext::values`), whoever calls it.
     pub fn build<T: DocumentType + ?Sized>(&self, ty: &T) -> Result<MovementSet> {
+        let bare = values::without_values(self.doc);
+        PostingCtx {
+            ctx: self.ctx,
+            doc: &bare,
+        }
+        .build_bare(ty)
+    }
+
+    /// [`PostingCtx::build`] of a document without values of the services.
+    fn build_bare<T: DocumentType + ?Sized>(&self, ty: &T) -> Result<MovementSet> {
+        let _in_transaction = outbound::enter();
         let conn = self.ctx.conn();
         // Flushing the buffer of the folds is a write of the platform, not of `post()`, so it is
         // done before the count.

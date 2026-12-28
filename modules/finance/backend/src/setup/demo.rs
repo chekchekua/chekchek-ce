@@ -1,15 +1,17 @@
-//! This module's part of the demo template `demo_it_diia` (`engine::demo`): in the third month the
-//! participants decide on the previous year's dividends with the document «Нарахування дивідендів».
-//! The cash part pays them on the 23rd (`payable.dividends`), and the closing part enters the tax
-//! on withdrawn capital «на підставі» each payment (`payment.dividends`). The part spans several
-//! years: in a volume database the participants decide on dividends once a year, in the same month.
+//! This module's part of the demo template `demo_it_diia` (`module_sdk_ledger::demo`): in the third
+//! month the participants decide on the previous year's dividends with the document «Нарахування
+//! дивідендів». The cash part pays them on the 23rd (`payable.dividends`), and the closing part
+//! enters the tax on withdrawn capital «на підставі» each payment (`payment.dividends`). The part
+//! spans several years: in a volume database the participants decide on dividends once a year, in
+//! the same month.
 
-use engine::core_catalogs::{CounterpartyData, CounterpartyKind};
-use engine::demo::{Demo, DemoPart, amount_of, id_in};
-use engine::kinds::Counterparty;
-use engine::prelude::*;
-use engine::typed::{Body, Kind, Ref};
-use kernel::{Address, Percent};
+use module_sdk_ledger::core_catalogs::{CounterpartyData, CounterpartyKind};
+use module_sdk_ledger::demo::{Demo, DemoPart, amount_of, id_in};
+use module_sdk_ledger::kernel;
+use module_sdk_ledger::kernel::{Address, Percent};
+use module_sdk_ledger::kinds::Counterparty;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::typed::{Body, Kind, Ref};
 use serde::Serialize;
 
 use crate::documents::dividends_accrual::{
@@ -168,7 +170,7 @@ fn it_diia_dividends(demo: &mut Demo<'_, '_>) -> Result<()> {
 fn yearly_dividends(demo: &Demo<'_, '_>, on: chrono::NaiveDate) -> Result<Amount> {
     let net = demo.ctx.read().account_net(
         &demo.org,
-        &AccountQuery::new(engine::acc::RETAINED_EARNINGS.code()),
+        &AccountQuery::new(module_sdk_ledger::acc::RETAINED_EARNINGS.code()),
         MomentBound::start_of_day(on),
     )?;
     // In thousandths of a kopeck: the share of the retained earnings down to whole steps.

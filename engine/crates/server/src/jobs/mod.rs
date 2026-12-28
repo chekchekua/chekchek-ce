@@ -27,7 +27,9 @@
 //! the pool. A job keeps a weak handle to the server ([`Server`]), so the queue never keeps the
 //! services alive.
 
+pub mod events;
 pub mod heavy;
+pub mod looks;
 pub mod maintenance;
 pub mod service_writes;
 
@@ -44,6 +46,7 @@ pub use heavy::{HeavyPermit, HeavyPermits};
 pub use service_writes::{ServiceWrite, ServiceWrites};
 
 use crate::services::Services;
+use crate::webhooks::delivery;
 
 /// A job's priority; the queue follows the order of the variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -98,6 +101,12 @@ pub enum JobKind {
     /// Checks the databases and queues any maintenance that is due (daily copies, checkpoints,
     /// pruning).
     Schedule,
+    /// Sends the events of the open databases to the external services
+    /// (`crate::webhooks::delivery`).
+    Webhooks,
+    /// Hands the events of the open databases to the modules that listen to them
+    /// ([`events::EventDelivery`]).
+    DeliverEvents,
     /// The work of an extension of the server (`crate::extension::ExtensionHooks::run`).
     Extension,
 }
@@ -113,6 +122,8 @@ impl JobKind {
             | JobKind::UpdateCheck
             | JobKind::Warmup
             | JobKind::Schedule
+            | JobKind::Webhooks
+            | JobKind::DeliverEvents
             | JobKind::Extension => Priority::Background,
             JobKind::DailyCopy
             | JobKind::CatalogCopy
@@ -736,6 +747,14 @@ pub fn start_service_work(state: &crate::AppState, reclose: bool) {
     services
         .jobs
         .submit(maintenance::Schedule::new(state.job_server()));
+    if state.app.listens_to_events() {
+        services
+            .jobs
+            .submit(events::EventDelivery::new(state.job_server(), events::TICK));
+    }
+    services
+        .jobs
+        .submit(delivery::Sender::new(state.job_server(), delivery::TICK));
     if let Some(reporter) = services.bug_reports() {
         services.jobs.submit_after(
             crate::bug_report::Retry::new(reporter),

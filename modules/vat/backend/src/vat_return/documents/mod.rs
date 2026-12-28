@@ -4,9 +4,10 @@
 
 pub mod complaint;
 pub mod share_recalc;
+mod shown;
 pub mod vat_correction;
 
-use engine::ModuleBuilder;
+use module_sdk_ledger::ModuleBuilder;
 
 pub(crate) fn register(m: &mut ModuleBuilder<'_>) {
     vat_correction::register(m);

@@ -3,9 +3,9 @@
 //! content of the operation in units and in money, the amount in words, the persons responsible and
 //! their signatures), the return act and the draft marker.
 
-use engine::prelude::*;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::print::testing::{assert_text, document_source, render_document};
 use pretty_assertions::assert_eq;
-use print::testing::{assert_text, document_source, render_document};
 
 use super::support::{operation, post, receipt, world};
 

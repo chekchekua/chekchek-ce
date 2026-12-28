@@ -39,9 +39,11 @@ pub mod invariants;
 pub mod key_balances;
 pub mod kinds;
 pub mod movable_sale;
+pub(crate) mod next_steps;
 pub mod norms;
 pub mod people;
 pub mod policy;
+pub(crate) mod policy_scope;
 pub mod ports;
 pub mod print_party;
 pub mod profile_flags;
@@ -57,6 +59,7 @@ pub mod settlements;
 pub mod setup;
 pub mod stock;
 pub mod tax_profile;
+pub mod tax_treaty;
 /// The test harness, compiled only into test builds (the engine's own `cfg(test)`, or the
 /// `test-stubs` feature that only `[dev-dependencies]` enable, checked by
 /// `cargo xtask check-deps deps`), never into the release `ledgerd`.
@@ -66,7 +69,9 @@ pub mod usecases;
 pub mod vat;
 pub mod year_frame;
 
-use crate::app::CoreBuilder;
+use std::sync::Arc;
+
+use crate::app::{CoreBuilder, Seed};
 use crate::platform;
 
 /// Registers the engine module ([`crate::EngineModule`]), both layers in one order. The order of
@@ -117,7 +122,7 @@ pub(crate) fn register_engine(app: &mut CoreBuilder<'_>) {
     app.app()
         .slot_mut::<crate::document::SealDependents>()
         .0
-        .push(std::sync::Arc::new(vat::compensated::cover_dependents));
+        .push(Arc::new(vat::compensated::cover_dependents));
     // In every document with a seller, the VAT rate of the lines follows the VAT treatment: it is
     // the derived line field `vatRate` (`vat::derive_line_rate`). Document types whose rate is not
     // derived yet keep the recalculation rule.
@@ -125,14 +130,25 @@ pub(crate) fn register_engine(app: &mut CoreBuilder<'_>) {
         vat::LINE_RATE_RULE,
         crate::meta::derived::or_gone(vat::derive_line_rate),
     );
-    app.derive_force(
-        vat::LINE_RATE_RULE,
-        std::sync::Arc::new(vat::force_line_rate),
-    );
+    app.derive_force(vat::LINE_RATE_RULE, Arc::new(vat::force_line_rate));
     app.app()
         .slot_mut::<crate::document::RecalcRules>()
         .0
-        .push(std::sync::Arc::new(vat::apply_line_rates));
+        .push(Arc::new(vat::apply_line_rates));
+    // A document written under another tax status is computed anew when it is reposted, and the
+    // posting of «Податковий статус» names such documents.
+    app.app()
+        .slot_mut::<crate::document::StaleDocuments>()
+        .0
+        .push(Arc::new(|ctx, org, scope| {
+            Ok(tax_profile::status_doc::former::former(ctx, org, scope)?
+                .into_iter()
+                .map(|d| d.id)
+                .collect())
+        }));
+    let posted = &mut app.app().slot_mut::<crate::document::PostedNotices>().0;
+    posted.push(Arc::new(invariants::posted_status_notice));
+    posted.push(Arc::new(people::chairman_notice));
     // The typical policy of a new organization and the details of its approval.
     policy::register(app);
     settlements::kinds::register(app);
@@ -149,6 +165,8 @@ pub(crate) fn register_engine(app: &mut CoreBuilder<'_>) {
     // The calculators and closing steps of the core services: the core registers them before the
     // modules, so `settlement_split` runs first in every round.
     settlements::register(app);
+    // Which document usually follows which: the head of the menu «Ввести на підставі».
+    next_steps::register(app);
     fx::register(app);
     // The share of transport costs of a batch whose goods have left stock or moved (registered
     // after the costing it reads).
@@ -185,37 +203,39 @@ pub(crate) fn register_engine(app: &mut CoreBuilder<'_>) {
     for (catalog, code) in catalogs::seeded_item_codes() {
         app.predefined(catalog, [code]);
     }
-    app.seed(crate::app::Seed::run(
-        "engine.chart_of_accounts",
-        chart::seed_chart,
-    ))
-    // The reference chart attributes in a database seeded by an earlier version: updated once per
-    // revision of the reference chart, for accounts without entries (531 currency).
-    .seed(crate::app::Seed::revised(
-        chart::CHART_SYNC,
-        chart::reference_revision,
-        chart::sync_chart,
-    ))
-    .seed(crate::app::Seed::run(
-        "engine.catalogs",
-        catalogs::seed_catalogs,
-    ))
-    .seed(crate::app::Seed::run(
-        "engine.rule_start.fx_sold_asset_debt",
-        fx::revaluation::seed_rule_start,
-    ))
-    // The built-in norm versions of every module: the program's layer is brought in line with the
-    // data files once per revision of the files; the accountant's layer is not touched.
-    .seed(crate::app::Seed::revised(
-        "engine.norms_sync",
-        |app| platform::ledger::norm_data::revision(app.builtin_norm_versions()),
-        platform::ledger::norm_data::sync,
-    ))
-    // The system roles of the seed: written into a new database, and updated by their codes when a
-    // release changes the seed.
-    .seed(crate::app::Seed::revised(
-        platform::access::seed::ROLES_SEEDER,
-        platform::access::seed::revision,
-        platform::access::seed::sync_roles,
-    ));
+    register_seeders(app);
+}
+
+/// The seeders of the core, in the order they run.
+fn register_seeders(app: &mut CoreBuilder<'_>) {
+    app.seed(Seed::run("engine.chart_of_accounts", chart::seed_chart))
+        // The reference chart attributes in a database seeded by an earlier version: updated once per
+        // revision of the reference chart, for accounts without entries (531 currency).
+        .seed(Seed::revised(
+            chart::CHART_SYNC,
+            chart::reference_revision,
+            chart::sync_chart,
+        ))
+        .seed(Seed::run("engine.catalogs", catalogs::seed_catalogs))
+        .seed(Seed::run(
+            catalogs::INCOME_TAX_BUDGETS,
+            catalogs::seed_income_tax_budgets,
+        ));
+    fx::revaluation::register_changed_rules(app);
+    app
+        // The built-in norm versions of every module: the program's layer is brought in line with the
+        // data files once per revision of the files; the accountant's layer is not touched.
+        .seed(Seed::revised(
+            "engine.norms_sync",
+            |app| platform::ledger::norm_data::revision(app.builtin_norm_versions()),
+            platform::ledger::norm_data::sync,
+        ))
+        // The system roles of the seed: written into a new database, and updated by their codes when a
+        // release changes the seed.
+        .seed(Seed::revised(
+            platform::access::seed::ROLES_SEEDER,
+            platform::access::seed::revision,
+            platform::access::seed::sync_roles,
+        ));
+    vat::retired_unit_codes::register(app);
 }

@@ -1,15 +1,16 @@
-//! «Податковий календар платника єдиного податку» `fop.tax_calendar`: what is due in the year, with
-//! the amounts accrued, paid and the balance (`queries::obligations`).
+//! «Податковий календар» `fop.tax_calendar`: what is due in the year, with the amounts accrued,
+//! paid and the balance (`queries::obligations`).
 
-use engine::prelude::*;
-use engine::report::std_params;
-use engine::typed::{FieldSet, ReportRow as TypedRow, ReportRowValues};
+use module_sdk_ledger::kernel::dates;
+use module_sdk_ledger::prelude::*;
+use module_sdk_ledger::report::std_params;
+use module_sdk_ledger::typed::{FieldSet, ReportRow as TypedRow, ReportRowValues};
 
 use super::params::{DeclarationParams, YearParams, value_of};
 use super::{in_order, nz, payer_line, read_year, typed_row, year_range};
 use crate::domain::decl_period::DeclPeriod;
 use crate::model::status::Timeline;
-use crate::model::visibility::for_single_tax;
+use crate::model::visibility::for_payers;
 use crate::queries::obligations::{self, ObligationKind};
 
 /// An obligation of the calendar.
@@ -32,7 +33,8 @@ struct CalendarRow {
     status: Option<String>,
 }
 
-/// «Податковий календар ФОП»: deadlines, accrued, paid, balance.
+/// «Податковий календар»: the deadlines of the taxes of the module (the single tax or the ПДФО of a
+/// FOP on the general system, the military levy, ЄСВ за себе), accrued, paid, balance.
 pub struct TaxCalendar;
 
 impl TaxCalendar {
@@ -42,8 +44,7 @@ impl TaxCalendar {
 
 impl Report for TaxCalendar {
     fn meta(&self) -> ReportMeta {
-        ReportMeta::of(Self::CODE, "Податковий календар платника єдиного податку")
-            .params(YearParams::field_metas())
+        ReportMeta::of(Self::CODE, "Податковий календар").params(YearParams::field_metas())
     }
 
     fn run(&self, ctx: &ReadCtx<'_>, params: &Value) -> Result<ReportResult> {
@@ -68,7 +69,7 @@ impl Report for TaxCalendar {
                 paid: nz(o.paid),
                 // A declaration is a deadline, not a debt: it has no balance to show.
                 balance: (o.kind != ObligationKind::Declaration).then_some(o.balance),
-                status: Some(o.status.label().to_string()),
+                status: Some(o.state_label()),
             };
             // The calendar keeps its established order of cells, with the balance last.
             let mut row = in_order(
@@ -93,10 +94,10 @@ impl Report for TaxCalendar {
                             &org,
                             year_range(year).0,
                             // 31 December of the next year
-                            kernel::dates::add_years(year.last_day(), 1),
-                            super::account_card_params(&engine::core_catalogs::settlement_of(
-                                &tax,
-                            )?),
+                            dates::add_years(year.last_day(), 1),
+                            super::account_card_params(
+                                &module_sdk_ledger::core_catalogs::settlement_of(&tax)?,
+                            ),
                         ),
                     ),
                 );
@@ -132,5 +133,5 @@ impl Report for TaxCalendar {
 pub(crate) fn placements() -> [Placement; 1] {
     [Placement::new("main", "reports", 61)
         .label("Податки й платежі")
-        .visible(for_single_tax())]
+        .visible(for_payers())]
 }

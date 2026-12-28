@@ -3,6 +3,9 @@
 // context, `choice.links.calculate` on a cell, columns by `hidden` /
 // `visibleWhen` / `required`, the rows in `catalog.save` and the server's 1001
 // at `data.<table>[i].<field>`.
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
@@ -15,12 +18,13 @@ import 'package:oblik/core/rpc/rpc_exception.dart';
 import 'package:oblik/core/session.dart';
 import 'package:oblik/core/storage/key_value_store.dart';
 import 'package:oblik/core/ui/catalog_card.dart';
+import 'package:oblik/core/ui/ds/ds.dart';
 import 'package:oblik/features/catalogs/catalog_item_dialog/catalog_item_dialog.dart';
 import 'package:oblik/features/catalogs/catalog_item_page/catalog_item_page.dart';
 import 'package:oblik/features/catalogs/catalog_item_page/catalog_tables.dart';
 import 'package:oblik/features/history/diff_view.dart';
 import 'package:oblik/features/history/history_models.dart';
-import 'package:oblik/shell/routes.dart';
+import 'package:oblik/core/routes.dart';
 
 import '../../../harness_core/harness.dart';
 import '../../../support/fake_rpc.dart';
@@ -253,6 +257,145 @@ void main() {
     expect(grid, hidesText('Цукор'));
   });
 
+  testWidgets('Ins in a field of the card adds a row to the table part shown', (
+    tester,
+  ) async {
+    final card = await _pumpForm(tester, _rpc(), 'production.bom', id: bomId);
+    await card.field('qtyBase').focus();
+    await card.keys.press(LogicalKeyboardKey.insert);
+    expect(card.tables.tab('materials').text, 'Матеріали (2)');
+    expect(card.tables.grid.currentCell, (1, 0));
+  });
+
+  testWidgets('Ins at once after another tab is chosen adds the row to that '
+      'table part', (tester) async {
+    final card = await _pumpForm(tester, _rpc(), 'production.bom', id: bomId);
+    final tables = card.tables;
+    await tables.tab('materials').tap();
+    await card.keys.pressBeforeFrame(LogicalKeyboardKey.arrowRight);
+    await card.keys.pressBeforeFrame(LogicalKeyboardKey.insert);
+    await card.settle();
+    expect(tables.tab('materials').text, 'Матеріали (1)');
+    expect(tables.tab('waste').text, 'Зворотні відходи (1)');
+  });
+
+  testWidgets('a new item: after the first Ctrl+S the keyboard is in the same '
+      'cell of the same table part', (tester) async {
+    JsonMap? stored;
+    final rpc = _rpc()
+      ..on('catalog.new', (_) {
+        final json = bomJson()..remove('id');
+        asJsonMap(json['data'])['waste'] = [
+          {'item': flourId, r'item$': 'Борошно пшеничне', 'qty': '0.010'},
+        ];
+        return {'item': json};
+      });
+    final get = rpc.handlerOf('catalog.get')!;
+    rpc
+      ..on('catalog.save', (p) {
+        return stored = {...asJsonMap(p['item']), 'id': bomId, 'version': 1};
+      })
+      ..on(
+        'catalog.get',
+        (p) => p['id'] == bomId && stored != null ? stored : get(p),
+      );
+    final app = await pumpApp(
+      tester,
+      rpc,
+      location: AppRoutes.newCatalogItem('production.bom'),
+    );
+    final tables = app.catalogItem.tables;
+    await tables.show('waste');
+    await tables.grid.select(0, 'Кількість');
+    final cell = tables.grid.currentCell;
+    await app.catalogItem.save();
+    expect(app.location, AppRoutes.catalogItem('production.bom', bomId));
+    final after = app.catalogItem.tables;
+    expect(after.grid.currentCell, cell);
+    expect(after.grid.hasFocus, isTrue);
+    expect(after.tab('waste').text, 'Зворотні відходи (1)');
+    expect(after.grid.columns, isNot(contains('Норма *')));
+  });
+
+  testWidgets('«Група» is reached by Tab and chosen by F4', (tester) async {
+    final card = await _pumpForm(tester, _rpc(), 'item', id: sugarId);
+    await card.code.focus();
+    await card.keys.shiftTab();
+    final group = card.first(DsValueFieldHarness.kind);
+    expect(group.label, 'Група');
+    expect(group.hasFocus, isTrue);
+    await card.keys.activator(DsValueField.chooseKey);
+    expect(card.screen.picker, isShown);
+  });
+
+  testWidgets('Ctrl+↑ before the links of a changed cell arrive: they are '
+      'applied to its row at the new place', (tester) async {
+    final late = Completer<void>();
+    final rpc = _rpc()
+      ..on('choice.links.calculate', (p) async {
+        await late.future;
+        return {
+          'changes': [
+            for (final path in asJsonList(p['changed']))
+              {
+                'path': '$path'.replaceFirst('.qty', '.service'),
+                'value': 'за нормою',
+              },
+          ],
+          'notices': <Object?>[],
+        };
+      });
+    final card = await _pumpForm(tester, rpc, 'production.bom', id: bomId);
+    final grid = card.tables.grid;
+    await grid.select(0, 'Норма');
+    await grid.copyRow();
+    await grid.typeInto(1, 'Норма', '0,7');
+    await grid.select(1, 'Норма');
+    await grid.moveRowUp();
+    late.complete();
+    await tester.pumpAndSettle();
+
+    expect(rpc.lastParams('choice.links.calculate')['changed'], [
+      'materials[0].qty',
+    ]);
+    expect(
+      [for (final r in grid.rowData) (r['qty'], r['service'])],
+      [('0.700', 'за нормою'), ('0.650', null)],
+    );
+  });
+
+  testWidgets('a cell changed while the links of another are on their way: the '
+      'links of both are applied', (tester) async {
+    final late = Completer<void>();
+    final rpc = _rpc()
+      ..on('choice.links.calculate', (p) async {
+        final changed = asJsonList(p['changed']);
+        if (changed.length == 1) await late.future;
+        return {
+          'changes': [
+            for (final path in changed)
+              {
+                'path': '$path'.replaceFirst('.qty', '.service'),
+                'value': 'за нормою',
+              },
+          ],
+          'notices': <Object?>[],
+        };
+      });
+    final card = await _pumpForm(tester, rpc, 'production.bom', id: bomId);
+    final grid = card.tables.grid;
+    await grid.select(0, 'Норма');
+    await grid.copyRow();
+    await grid.typeInto(0, 'Норма', '0,7');
+    await grid.typeInto(1, 'Норма', '0,8');
+    late.complete();
+    await tester.pumpAndSettle();
+    expect(
+      [for (final r in grid.rowData) (r['qty'], r['service'])],
+      [('0.700', 'за нормою'), ('0.800', 'за нормою')],
+    );
+  });
+
   testWidgets('typing in a reference cell of a table part opens the list '
       'under the cell with the row\'s choice; Enter goes on to «Норма»', (
     tester,
@@ -403,6 +546,16 @@ void main() {
     const wrong = 'Матеріали, рядок 1: поле «Норма»: некоректна кількість';
     expect(tables.grid.cellError(0, 'Норма'), wrong);
     expect(card.screen, showsTooltip(wrong));
+
+    // Moved below a new row: the mark goes with its row, its words too.
+    await tables.grid.insertRow();
+    await tables.grid.select(0, 'Норма');
+    await tables.grid.moveRowDown();
+    expect(tables.grid.cellError(0, 'Норма'), isNull);
+    expect(
+      tables.grid.cellError(1, 'Норма'),
+      'Матеріали, рядок 2: поле «Норма»: некоректна кількість',
+    );
   });
 
   testWidgets('a failed save leads through its errors: the field first, F8 '

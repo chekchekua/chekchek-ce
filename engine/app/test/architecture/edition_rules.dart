@@ -14,6 +14,7 @@
 import 'dart:io';
 
 import 'source_scanner.dart';
+import 'workspace_sources.dart';
 
 /// `kind value` lines of a file of markers (`token`, `text`, `source`).
 Map<String, List<String>> readMarkers(String text, {String file = 'markers'}) {
@@ -141,6 +142,17 @@ const _skipped = {
   '.idea',
   '.git',
 };
+
+/// The text files of every client package of the program, as [textFiles] of
+/// each: the shell (its folder is [shell]), the packages of the modules, the
+/// composition. [top] — only this folder of each package.
+List<(String, String)> programTextFiles({String shell = '.', String? top}) => [
+  for (final package in workspacePackages(shell: shell))
+    if (top == null)
+      ...textFiles(package)
+    else if (Directory('$package/$top').existsSync())
+      ...textFiles('$package/$top'),
+];
 
 /// Every text file under [root] as (path relative to [root], text); files that
 /// are not UTF-8 (a font, an image) are not text and are left out.
